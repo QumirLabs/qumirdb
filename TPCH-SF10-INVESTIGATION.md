@@ -317,3 +317,101 @@ and order keys, and customers with no qualifying orders. The measured gain
 comes from changing the SQL. An optimizer pass could apply the general
 rewrite to the original query.
 The SQL, paired runs and operator profiles are under `build/tpch-next/`.
+
+## Q13: push grouped counts below the outer join
+
+The optimizer now applies the preaggregation to the original Q13 SQL.
+It consults statistics on the join keys and requires a fourfold estimated
+reduction. The outer join attaches counts to preserved rows, the existing
+customer grouping sums them, and a final projection restores zero for
+groups without a match. [Optimizer rule](docs/arch/optimizations.md#211-count-before-an-outer-join)
+
+The baseline was `ef2e87ef`. Five paired runs on the same SF10 data used
+12 workers, `RelWithDebInfo` binaries, CSV output, and the persistent JIT
+cache. All five pairs returned identical CSV. The median CLI execution
+time was **1.571 s before and 1.098 s after**. Individual timings are in
+`build/tpch-total/push-count/runs.csv`.
+
+## SF10 experiments for a further three-second reduction
+
+The 22-query profile at `ef2e87ef` recorded 103 summed CPU seconds in
+Parquet sources, 75 in hash exchanges and 33 in runtime filters. These
+are instrumented operator CPU times. In Q19 the `lineitem` scan read
+59.99 million rows and emitted 2.66 GB of logical payload. Its busiest
+of 12 scan lanes read 3.6% above the mean. The existing morsel queue was
+enabled in every experiment.
+
+| Experiment | Queries | Baseline total (s) | Candidate total (s) |
+| --- | ---: | ---: | ---: |
+| Force 12 shuffle partitions | 13 | 13.774 | 14.030 |
+| Raise the shuffle byte target to 8 MiB and queue depth to 2 | 12 | 12.616 | 12.248 |
+| Q13 rewrite and faster shuffle routing and copies | 22 | 18.910 | 18.178 |
+| Add mmap, 64K scan batches and sparse projection to the previous prototype | 14 | 13.297 | 13.369 |
+
+Totals sum per-query execution medians against each experiment's own
+baseline. The 22-query comparison had
+three paired runs per query. Each subset had two. All pairs returned
+identical CSV. The shuffle prototype regressed Q17 in all three pairs.
+The settings stayed at their defaults and both prototypes were removed
+from the working version. Plans, profiles and individual timing files
+are under `build/tpch-total/`.
+
+### LIKE wildcard backtracking
+
+Q13's pattern `%special%packages%` and Q16's `%Customer%Complaints%`
+use the general LIKE matcher. After a mismatch beyond a `%`, the matcher
+can look for the next occurrence of the search literal's first byte.
+The previous matcher retried at every byte. The underscore wildcard
+still retries at every position. [LIKE patterns](docs/arch/optimizations.md#412-like-patterns)
+
+With the Q13 rewrite on both sides, five paired runs saved **0.083 s**
+in the sum of Q13 and Q16 execution medians. Q13 improved from 0.849 s
+to 0.799 s and Q16 from 0.283 s to 0.250 s. CSV matched in every run.
+The individual runs are in `build/tpch-total/like/runs.csv`.
+
+### Full run with the two retained changes
+
+Three paired runs per query on the original SQL and the same SF10 data
+reduced the sum of the 22 execution medians from **18.224 s to 17.290 s**,
+a saving of **0.935 s** against `ef2e87ef`. Both binaries used a
+`RelWithDebInfo` build, 12 workers, CSV output, and the same persistent
+JIT cache. The CSV matched in all 66 pairs. Q13 was the only changed
+optimized plan. The pair-by-pair execution sums were:
+
+| Round | Baseline (s) | Candidate (s) |
+| --- | ---: | ---: |
+| 1 | 17.697 | 17.434 |
+| 2 | 18.626 | 17.664 |
+| 3 | 18.261 | 16.922 |
+
+Q13's median moved from 1.727 s to 0.948 s and was lower in all three
+pairs. Q16's median in this suite moved from 0.272 s to 0.294 s, in the
+opposite direction from the isolated LIKE comparison. The individual
+timings are in `build/tpch-total/final/runs.csv`.
+
+The target still needs about 2.1 s. In Q19 the predicate and runtime
+filter reduced the 59.99 million decoded `lineitem` rows to 2,550 rows
+before the join. On this dataset the string predicate columns use
+Parquet dictionary encoding. Evaluating those predicates on dictionary
+entries and decoding payload after selection would reduce per-morsel
+work on Q19 and other selective scans.
+
+### One fewer `lineitem` scan in Q17 and Q21
+
+In Q17, a semi join first selects the wanted part keys and a window
+computes the quantity average on those lines. The final `part` join
+preserves the multiplicity of matching part rows. This replaces the
+separate `lineitem` scan used by the correlated average.
+
+In Q21, both existence tests can use the same per-order summaries.
+The minimum and maximum supplier keys across all lines reveal whether
+another supplier took part. The corresponding extrema for late lines
+reveal whether another supplier was late. Each candidate row was itself
+late, so its supplier occurs in both summaries.
+
+Three isolated pairs per query, on the same final binary, returned
+identical CSV. Execution medians went from **0.611 s to 0.464 s** for Q17
+and from **1.490 s to 1.197 s** for Q21, a total of **0.440 s**. The gain
+comes from changing the SQL and is separate from the full-suite result.
+The SQL and samples are in `build/tpch-total/sql-rewrites/` and
+`build/tpch-total/shared-lineitem/`.
