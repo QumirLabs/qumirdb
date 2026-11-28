@@ -349,9 +349,11 @@ The `u` branch, the union and the filter all disappear.
 
 Turns a cross-join chain into a connected order, threading equalities down the
 chain; with the CBO on, DPccp picks the order by estimated cost using
-`EstimateStats` cardinalities. Every join it considers is estimated by the
-rules that estimate the plan, residuals included, and a set of relations keeps
-the largest estimate of its splits. See [join_reorder.md](join_reorder.md).
+`EstimateStats` cardinalities. Equalities implied by an inner join region
+also connect relations in its search. Every join it considers is estimated
+by the rules that estimate the plan, residuals included, and a set of
+relations keeps the largest estimate of its splits.
+See [join_reorder.md](join_reorder.md).
 
 Column demand is propagated before cost-based enumeration, so unused source
 payload does not inflate a join input's width. Predicate-only columns remain

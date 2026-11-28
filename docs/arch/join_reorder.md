@@ -31,10 +31,15 @@ best(A union B) = min over connected splits:
 A candidate join is estimated as the plan will estimate it ("Join cardinality"
 in [optimizations.md](optimizations.md)). The equalities form equivalence
 classes of columns, and the join has the keys that `ExtractEquiJoins` will give
-it: one pair for each class with columns in both subsets. Its residual is the
-other `WHERE` conjuncts over relations of both subsets and of no other
-relation, so a residual counts once, at the join that brings its relations
-together. The estimate reads the statistics of
+it: one pair for each class with columns in both subsets. The same classes
+define connectivity. For example, `a.k = b.k AND b.k = c.k` lets the search
+join `a` to `c` first on `a.k = c.k`. Every result of the inner join
+chain already satisfies that equality. Later joins still enforce the
+class equalities for all its columns.
+
+A candidate's residual contains the other `WHERE` conjuncts over relations
+of both subsets and of no other relation, so a residual counts once at
+the join that brings its relations together. The estimate reads the statistics of
 the two subplans, which depend on the joins inside them: a dimension key that a
 join with a filtered table has already selected is matched within the range
 of the fact it joins next. Fixed selectivities per relation pair cannot express

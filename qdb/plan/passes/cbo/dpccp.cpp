@@ -154,8 +154,6 @@ private:
             if (la == owner.end() || lb == owner.end() || la->second == lb->second) {
                 continue;
             }
-            Neighbors_[la->second] |= TSubset{1} << lb->second;
-            Neighbors_[lb->second] |= TSubset{1} << la->second;
             classes.Union(e.LeftCol, e.RightCol);
             for (const auto& column : {e.LeftCol, e.RightCol}) {
                 if (seen.insert(column).second) {
@@ -172,6 +170,17 @@ private:
             const size_t leaf = owner.at(column);
             Classes_[it->second].push_back({leaf, column, ColumnWidth(Leaves_[leaf], column)});
             EstimatedColumns_.insert(column);
+        }
+        // ExtractEquiJoins can connect any two members of a class, even
+        // before the subtree contains the columns that imply their equality.
+        for (const auto& members : Classes_) {
+            TSubset leaves = 0;
+            for (const auto& member : members) {
+                leaves |= TSubset{1} << member.Leaf;
+            }
+            for (const auto& member : members) {
+                Neighbors_[member.Leaf] |= leaves & ~(TSubset{1} << member.Leaf);
+            }
         }
         for (const auto& predicate : residuals) {
             TSubset leaves = 0;
