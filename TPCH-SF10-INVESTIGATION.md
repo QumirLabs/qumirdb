@@ -415,3 +415,82 @@ and from **1.490 s to 1.197 s** for Q21, a total of **0.440 s**. The gain
 comes from changing the SQL and is separate from the full-suite result.
 The SQL and samples are in `build/tpch-total/sql-rewrites/` and
 `build/tpch-total/shared-lineitem/`.
+
+## Hash-table layouts on the i5-11400F
+
+Measured at `89cfe269`, with the original SF10 SQL, 12 workers, CSV
+output and the persistent JIT cache. The machine has six physical cores,
+512 KiB of L2 per core and 12 MiB of shared L3. The timings use the CLI
+execution interval. Profiles ran separately from timing.
+
+`aggregate:table=auto` starts each eligible table in Swiss and changes
+layout when the table would grow and already holds at least the crossover
+number of groups. The bound is `8 MiB / (row_bytes * state_words^1.5)`,
+rounded down. Swiss capacities are powers of two, so the actual growth
+boundary can be above the bound. `join:table=row` instead chooses a row
+table at plan time for supported joins with a fixed build side. Changing
+that option can also change the build-side policy.
+[Aggregate table policy](docs/arch/aggregation.md#choosing-the-layout)
+
+Three trials per layout over Q1, Q2, Q9, Q10, Q13, Q15, Q16, Q17
+and Q18 gave the following execution medians. All three layouts returned
+identical CSV in each comparison.
+
+| Scope | Auto (s) | Swiss (s) | Row (s) |
+| --- | ---: | ---: | ---: |
+| Nine-query sum of medians | 8.275 | 8.621 | 8.158 |
+| Q10 | 1.235 | 1.312 | 1.404 |
+| Q13 | 0.936 | 0.968 | 0.978 |
+| Q18 | 1.355 | 1.655 | 1.312 |
+
+Two paired trials across Q3, Q5, Q7, Q9, Q10, Q13, Q18 and Q21 gave
+**8.786 s** with row joins and **10.088 s** with legacy joins. Results
+matched in every pair. These totals cover the selected queries.
+
+With the aggregate mode kept on `auto`, two experimental binaries
+changed only the 8 MiB constant. In three rounds over Q1, Q2, Q10,
+Q13, Q15 and Q18, the totals at 1, 8 and 32 MiB were **5.714 s**,
+**5.892 s** and **5.900 s** respectively. Q18 was faster at 1 MiB in one
+of the three pairs, and at 8 MiB in all three pairs against 32 MiB. The
+separate Q18 profiles show where the layout mattered. The aggregate that
+groups 59.99 million rows by order used:
+
+| Layout | Aggregate CPU (s) | Row tasks | Rehashes |
+| --- | ---: | ---: | ---: |
+| Swiss | 6.671 | 0/12 | 0 |
+| Auto, 32 MiB | 5.755 | 12/12 | 12 |
+| Auto, 8 MiB | 4.088 | 12/12 | 12 |
+| Auto, 1 MiB | 4.131 | 12/12 | 12 |
+| Row | 3.692 | 12/12 | 0 |
+
+The existing 8 MiB constant gave nearly the same aggregate CPU time as
+the earlier switch. Starting in rows avoided one migration per task, with
+a 0.043 s difference in whole-query medians. The default stays at 8 MiB.
+
+### Native code generation
+
+The LLVM backend uses the detected host target (`rocketlake` here). The
+actual Q18 JIT code uses `vpcmpeqb` with an AVX-512 mask register for
+Swiss control-byte matching, followed by `kmovd` and `tzcnt` in the
+probe. The Bloom probe uses `vpgatherqq`. Swiss probes cover 16 bytes
+per group on x86. Cross-compiling the same Swiss matcher to generic
+arm64-macOS produced an 8-byte NEON `cmeq.8b`. That comparison covers
+the emitted instructions, with execution measured on x86 only.
+
+The row table's primary entry walk is scalar. A prototype prefetched the
+home entry 16 rows ahead for entry arrays of at least 1 MiB. Across
+three paired rounds on Q9, Q10, Q13, Q18 and Q21 the sum of execution
+medians moved from 6.314 s to 6.258 s, with mixed results by query and
+matching CSV throughout. The prototype stays outside the engine.
+
+In the Q18 profile the exchange before aggregation handled 59.99 million
+rows and used 6.464 CPU seconds, compared with 4.088 for the aggregate.
+A single-threaded read of the Parquet file in storage order found 15
+million runs of equal `l_orderkey` with no decreases. This points to a
+partial aggregate over adjacent equal keys before the first exchange.
+It can combine each contiguous run without a local hash table. The final
+aggregate would still combine a key split across batches or morsels.
+There is no timing for this plan yet.
+
+Samples, operator profiles, threshold builds and assembly are under
+`build/tpch-hash-layouts/`.
