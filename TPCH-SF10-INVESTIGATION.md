@@ -255,3 +255,65 @@ keys, and a single NULL group when grouping by the null-extended side of a
 left join. Both graphs also run from their serialized specs. The native SQL
 regressions and browser plan-export integration passed. Five distributed
 tests needed a separate run with loopback sockets enabled and passed there.
+
+## Q5: enumerate joins on implied equalities
+
+The Q5 predicates equate the customer's nation with the supplier's nation
+and the supplier's nation with the `nation` key. That also lets the
+optimizer join `customer` directly to the nations selected by `region`.
+DPccp already used this equality to estimate candidate joins and to derive
+their keys. Its connectivity check only admitted joins supported by a
+written predicate, excluding the early customer join. Using the same
+equality classes to check connectivity lets the optimizer consider it.
+[Join reordering](docs/arch/join_reorder.md)
+
+With the early region filter, the join between `orders` and `lineitem`
+emits 1.82 million rows instead of 9.11 million. Of the 22 SF10 plans,
+only Q5 and Q9 changed. In Q9 the filtered parts now join to `partsupp`
+and `supplier` before the plan brings in `lineitem`.
+
+The baseline includes the preceding Q4, Q21 and Q13 improvements. Both
+binaries ran the original SQL on the same SF10 Parquet data, with the same
+`RelWithDebInfo` build configuration, 12 workers, CSV output and persistent
+JIT cache. Each query had one warmup per binary and seven paired runs in
+the sandbox, varying which binary ran first. The output matched in every
+pair. Times below are CLI execution times after compilation. Operator
+profiles ran separately.
+
+| Query | Baseline median (s) | Candidate median (s) | Median within-pair improvement | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Q5 | 1.193 | 0.741 | 37.9% | 7 of 7 |
+| Q9 | 1.685 | 1.613 | 10.3% | 4 of 7 |
+
+Q5 median execution CPU time fell from 13.282 s to 7.837 s. Median
+planning time went from 6.6 ms to 6.9 ms. Q9's elapsed improvement varied
+by pair, with median execution CPU time falling from 17.678 s to 16.802 s.
+The comparison timed only the two queries with changed plans. Individual
+runs, plans and profiles are under `build/tpch-q5-transitive-cbo/`.
+
+## Experiment: count orders before the left join in Q13
+
+An equivalent SQL rewrite groups the qualifying orders by customer key
+and computes `COUNT(o_orderkey)` before joining to customers. The join
+then attaches each count to each matching customer row. The outer
+grouping sums these counts, with zero for an unmatched customer. Keeping
+this grouping preserves the original result even when the customer input
+contains duplicate keys. Counting the nullable order key also preserves
+the original treatment of NULL order keys.
+
+The outer join emitted 1.50 million rows instead of 15.34 million.
+With the earlier exchange optimization already in the baseline, seven
+paired runs on the same build and SF10 data gave:
+
+| Q13 form | Median execution (s) | Median within-pair improvement |
+| --- | ---: | ---: |
+| Original SQL | 1.434 | |
+| Preaggregate orders, retaining the customer grouping | 0.894 | 38.2% |
+| Preaggregate orders, assuming a unique customer key | 0.836 | 41.0% |
+
+All three forms returned identical CSV on SF10. The general rewrite also
+matched the original on a small fixture with duplicate customers, NULL join
+and order keys, and customers with no qualifying orders. The measured gain
+comes from changing the SQL. An optimizer pass could apply the general
+rewrite to the original query.
+The SQL, paired runs and operator profiles are under `build/tpch-next/`.

@@ -138,10 +138,6 @@ struct TModel {
         std::vector<std::set<std::string>> classes;
         std::vector<std::string> columns;
         for (const auto& e : edges) {
-            size_t a = owner.at(e.LeftCol);
-            size_t b = owner.at(e.RightCol);
-            Neighbors[a] |= TSubset{1} << b;
-            Neighbors[b] |= TSubset{1} << a;
             for (const auto& column : {e.LeftCol, e.RightCol}) {
                 if (std::ranges::find(columns, column) == columns.end()) {
                     columns.push_back(column);
@@ -169,6 +165,15 @@ struct TModel {
             }
             size_t leaf = owner.at(column);
             Classes[it->second].push_back({leaf, column, NQdb::ColumnWidth(Leaves[leaf], column)});
+        }
+        for (const auto& members : Classes) {
+            for (const auto& from : members) {
+                for (const auto& to : members) {
+                    if (from.Leaf != to.Leaf) {
+                        Neighbors[from.Leaf] |= TSubset{1} << to.Leaf;
+                    }
+                }
+            }
         }
         for (const auto& predicate : residuals) {
             TSubset mask = 0;
@@ -377,6 +382,20 @@ TEST(Cbo, ChainOptimal) {
     fx.Add({100, {{"d_a", 100}}});
     // a-b, b-c, a-d
     ExpectOptimal(fx, {{"a_id", "b_a"}, {"b_c", "c_id"}, {"a_id", "d_a"}});
+}
+
+TEST(Cbo, JoinsSmallInputsThroughAnImpliedEquality) {
+    TFixture fx;
+    fx.Add({100, {{"a_id", 100}}});
+    const auto fact = fx.Add({1'000'000, {{"b_id", 100'000}}});
+    fx.Add({50, {{"c_id", 50}}});
+    TConstFolder folder(TestTypes(), TestAnnotation());
+    const auto plan = NCbo::DpccpJoinOrder(TestTypes(), fx.Leaves,
+        {{"a_id", "b_id"}, {"b_id", "c_id"}}, {}, folder);
+    const auto join = TMaybeOp<TJoinOperator>(plan);
+    ASSERT_TRUE(join);
+    EXPECT_TRUE(join.Cast()->Left() == fact || join.Cast()->Right() == fact)
+        << "the two small inputs can join on a_id = c_id before reading the fact";
 }
 
 TEST(Cbo, StarOptimal) {
