@@ -714,11 +714,11 @@ if each group is guaranteed to stay on one lane. It then runs one complete
 aggregate per input lane and skips the aggregate exchange.
 See [aggregation.md](aggregation.md#partial-aggregate-plan).
 
-For equi-semi joins, the runtime filter pass can choose either input to
-publish a filter before physical lowering. When the small side is the left
-input, the right input can discard rows whose keys are absent from the left
-before repartitioning. The join still tests the keys and emits each matching
-left row once, including duplicate left rows.
+The runtime filter pass can use left build keys to drop right rows before
+repartitioning in a semi join, including one with a residual, or an anti
+join with a residual. Those right rows cannot mark any left row as matched.
+The join still checks key equality and the residual and makes its original
+per-row decision for every left row.
 
 ```
 SELECT big.c, u.d FROM big, u WHERE big.a = u.a;   -- threaded, 4 scan tasks
