@@ -161,6 +161,7 @@ install(FILES
 install(FILES
     kernel/instrumentation.oz
     kernel/row_table.oz
+    kernel/aggregation/sum_runs.oz
     DESTINATION ${QDB_MODULES_DIR}
     COMPONENT engine)
 

@@ -771,6 +771,11 @@ does a grouping without aggregates. See
 
 ### 4.10 Partial aggregate decided at run time
 
+A direct scan with clustered integer keys can use
+[partial sums over adjacent keys](aggregation.md#partial-sums-over-adjacent-keys)
+before the repartition. The final aggregate combines the partial sums with
+the ordinary grouping rules.
+
 A grouped aggregate over parallel input gets a lane-local partial phase before
 the repartition unless statistics rule it out: the keys that have statistics
 already estimate fewer than 8x fewer groups than rows (a key without statistics

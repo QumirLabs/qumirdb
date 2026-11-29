@@ -494,3 +494,50 @@ There is no timing for this plan yet.
 
 Samples, operator profiles, threshold builds and assembly are under
 `build/tpch-hash-layouts/`.
+
+## Q18: partial sums before the exchange
+
+The original Q18 SQL now uses a streaming partial aggregate before the
+first `lineitem` repartition. It folds adjacent equal keys in each batch.
+The final aggregate combines the sums across batches and lanes, including
+the 176 extra partial rows at batch boundaries.
+[Partial sums over adjacent keys](docs/arch/aggregation.md#partial-sums-over-adjacent-keys)
+
+The first exchange dropped from **59,986,052 to 15,000,176 rows** and
+from **720 MB to 300 MB** of logical payload. In the separate operator
+profiles, CPU time for the exchange and aggregation stages combined fell
+from 10.552 s to 5.524 s. The new partial phase itself used 0.712 CPU s.
+
+Against the preceding QDB build at `831bbfc5`, the median execution time
+on the original SF10 SQL fell from **1.285 s to 0.876 s**, a reduction of
+**31.8%**. The candidate won all seven pairs and returned identical CSV.
+Both binaries used the same data, `RelWithDebInfo` configuration, 12
+workers, CSV output and persistent JIT cache. The samples are in
+`build/tpch-q18-runs/paired/runs.csv`.
+
+A separate seven-pair comparison of the optimized QDB and DuckDB 1.5.5
+used the same Parquet files, 12 threads and the QDB SQL with
+`HAVING SUM(l_quantity) > 315` for both engines. After warmup,
+the first engine alternated in each pair. QDB's median was **0.856 s** and
+DuckDB's was **0.838 s**, 18 ms apart. All 75 rows matched in every pair
+after normalizing numeric output. DuckDB execution is estimated from its
+detailed profile as latency minus planning and optimizer time, using the
+same method as the initial comparison. Raw profiles and samples are in
+`build/tpch-q18-runs/duckdb/`.
+
+| Pair | QDB baseline (s) | QDB with partial sums (s) | QDB in DuckDB comparison (s) | DuckDB (s) |
+|---:|---:|---:|---:|---:|
+| 1 | 1.312580 | 0.928143 | 0.863390 | 0.839057 |
+| 2 | 1.278670 | 0.845178 | 0.893928 | 0.979674 |
+| 3 | 1.322820 | 0.883387 | 0.844234 | 0.836435 |
+| 4 | 1.202790 | 0.946243 | 0.909980 | 0.838402 |
+| 5 | 1.212510 | 0.843946 | 0.849400 | 0.824729 |
+| 6 | 1.284920 | 0.851096 | 0.823930 | 0.814081 |
+| 7 | 1.348420 | 0.876066 | 0.856245 | 0.857015 |
+
+An equivalent SQL rewrite also reuses the per-order sum to omit Q18's
+second `lineitem` scan. With the new partial phase it ran in 0.765 s versus
+1.295 s for the old binary and original SQL in five paired trials. The
+CSV matched. This result applies to the SQL rewrite. Its inputs and
+samples are in `build/tpch-q18-runs/rewritten/` and
+`build/tpch-q18-runs/combined/`.

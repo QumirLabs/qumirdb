@@ -4,6 +4,7 @@
 #include <unordered_set>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include <qumir/parser/ast.h>
 #include <qdb/scheduler/lowering/scan_split.h>
@@ -31,6 +32,9 @@ struct ITable {
     virtual const std::string& Path() const = 0;
     // Random access by physical row locator; null if the table has none.
     virtual std::unique_ptr<IRowLookupSource> MakeLookupSource() const = 0;
+
+    // A locality hint. It says nothing about order within each row group.
+    virtual bool HasOrderedIntegerRanges(std::string_view, bool) const { return false; }
 
     virtual std::vector<NScheduler::TScanRowGroup> PruneRowGroups(
         NQumir::NAst::TTypeFactory& types,

@@ -604,6 +604,48 @@ TAggregateKernels CompileWithRows(
     return TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileAggregate(spec);
 }
 
+TEST_F(AggregateTable, RunSumsRespectSelectionAndKeepSeparatedRuns) {
+    auto& types = TestTypes();
+    const auto& input = *types.MakeStruct({
+        {"k", types.MakeInteger(TIntegerType::I32)},
+        {"v", MakeDecimalType(types, {18, 0})},
+    });
+    auto spec = NKernel::BuildAggregateKernelSpec(types, TestAnnotation(), input,
+        {"k"}, {Agg("s", "sum", "v")});
+    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()})
+        .CompileSumRuns(spec);
+    auto process = MakeSumRunsProcess(kernel.Slot, 4, 16);
+    TUnaryStreamingKernelState state;
+
+    TBatch first({EValue::I32, EValue::I64});
+    constexpr int64_t value = 999'999'999'999'999'999;
+    for (int i = 0; i < 11; ++i) {
+        first.Add({-2, value});
+    }
+    first.Add({7, 10}, false);
+    first.Add({-2, -100});
+    first.Add({5, 3});
+    first.Add({-2, 8});
+    auto output = first.RowSet();
+    process(output, state);
+    ASSERT_EQ(output.RowCount, 3);
+    const auto* keys = reinterpret_cast<const int32_t*>(output.Columns[0].Data);
+    const auto* sums = reinterpret_cast<const __int128*>(output.Columns[1].Data);
+    EXPECT_EQ((std::vector<int32_t>{keys, keys + 3}), (std::vector<int32_t>{-2, 5, -2}));
+    EXPECT_TRUE(sums[0] == static_cast<__int128>(value) * 11 - 100);
+    EXPECT_TRUE(sums[1] == 3);
+    EXPECT_TRUE(sums[2] == 8);
+    Release(&output);
+
+    TBatch second({EValue::I32, EValue::I64});
+    second.Add({-2, -1200});
+    output = second.RowSet();
+    process(output, state);
+    ASSERT_EQ(output.RowCount, 1);
+    EXPECT_TRUE(reinterpret_cast<const __int128*>(output.Columns[1].Data)[0] == -1200);
+    Release(&output);
+}
+
 struct TRun {
     // The output rows in output order, one string per row.
     std::vector<std::string> Rows;
