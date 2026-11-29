@@ -2556,6 +2556,48 @@ int64_t TKernelCompiler::THeapTopKDispatch::operator()(
     return Slot->Call<THeapTopKFn>(0, store, rowIds, size, limit);
 }
 
+TGeneratedKernel TKernelCompiler::CompileSumRuns(const NKernel::TOperatorKernelSpec& spec)
+{
+    namespace Oz = NKernel::NOz;
+    using namespace NQumir::NAst;
+    const auto output = TMaybeType<TStructType>(spec.OutputSchema);
+    if (spec.Keys.size() != 1 || spec.Keys.front().Columns.size() != 1 ||
+        spec.Aggregates.size() != 1 || spec.Aggregates.front().Func != "sum" ||
+        !spec.Aggregates.front().HasArg || !output || output.Cast()->Fields.size() != 2)
+    {
+        throw NQumir::TError("CompileSumRuns: expected a sum grouped by one column");
+    }
+    auto& types = *Types_;
+    const auto& key = spec.Keys.front().Columns.front();
+    const auto& arg = spec.Aggregates.front().Arg;
+    auto i64 = types.MakeInteger();
+    auto rowSet = types.MakeReference(QumirDbNamedType(types, "TRowSet"));
+    auto witness = [&](const TTypePtr& type) {
+        auto physical = HasBinIntLayout(type) ? types.MakeInteger(TIntegerType::I128)
+            : PhysicalValueType(types, type);
+        return Oz::Cast(Oz::TypedInt(types, 0, i64), types.MakePointer(physical));
+    };
+
+    auto program = Annotation_.Modules->KernelLibrary("aggregation", "sum_runs.oz");
+    if (!program) {
+        throw program.error();
+    }
+    Oz::TFunBuilder entry("sum_runs");
+    entry.Param("input", rowSet).Param("output", rowSet).Return(i64)
+        .Stmt(Oz::Return(Oz::Call("aggregate_sum_runs", {
+            Oz::Ident("input"), Oz::Ident("output"),
+            Oz::TypedInt(types, key.Index, i64), Oz::TypedInt(types, arg.Index, i64),
+            witness(key.Type), witness(arg.Type),
+            witness(output.Cast()->Fields[1].second),
+        })));
+    program->push_back(std::move(entry).Build());
+    auto ast = Oz::Block(std::move(*program));
+    PrintKernelAst(Diagnostics_, "sum-runs", ast);
+    auto kernel = EmitKernel("sum-runs", {"sum_runs"}, std::move(ast));
+    FinishKernelDiagnostics(Diagnostics_);
+    return kernel;
+}
+
 TAggregateKernels TKernelCompiler::CompileAggregate(
     const NKernel::TOperatorKernelSpec& spec)
 {

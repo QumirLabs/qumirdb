@@ -11,6 +11,7 @@
 #include <qdb/exec/window_exec.h>
 #include <qdb/io/row_layouts.h>
 #include <qdb/kernel/annotate_type.h>
+#include <qdb/kernel/column_value.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/finalize.h>
 #include <qdb/kernel/spec.h>
@@ -283,6 +284,59 @@ bool CanAggregateOnJoinPartitions(const TAggregateOperator& aggregate) {
         default:
             return false;
     }
+}
+
+bool ShouldUseSumRuns(
+    NQumir::NAst::TTypeFactory& types, const TAggregateOperator& aggregate,
+    const NScheduler::TSettings& settings)
+{
+    using namespace NQumir::NAst;
+    if (!settings.Aggregate.EnablePartial || aggregate.IsGlobal() ||
+        !aggregate.GroupingSets().empty() || aggregate.GroupKeys().size() != 1 ||
+        aggregate.Aggs().size() != 1 || aggregate.Aggs().front().Func != "sum")
+    {
+        return false;
+    }
+    const auto source = TMaybeOp<TSourceOperator>(aggregate.Input());
+    if (!source) {
+        return false;
+    }
+    const auto stats = aggregate.Input()->Stats_;
+    if (!stats || stats->RowCount < settings.Aggregate.PartialMinInputRows) {
+        return false;
+    }
+    const auto groups = EstimateAggregateGroupCount(aggregate);
+    if (!groups || *groups > stats->RowCount / 2) {
+        return false;
+    }
+
+    const auto& key = aggregate.GroupKeys().front();
+    const auto schema = aggregate.Input()->OutputColumns();
+    auto keyType = FieldType(schema, key);
+    const auto integer = TMaybeType<TIntegerType>(keyType);
+    if (!integer || integer.Cast()->BitWidth() > 64) {
+        return false;
+    }
+    const auto arg = TMaybeNode<TIdentExpr>(aggregate.Aggs().front().Arg);
+    if (!arg) {
+        return false;
+    }
+    const auto argType = FieldType(schema, arg.Cast()->Name);
+    if (!argType || IsNullableType(argType)) {
+        return false;
+    }
+    const auto argInteger = TMaybeType<TIntegerType>(PhysicalValueType(types, argType));
+    if (!argInteger || argInteger.Cast()->BitWidth() > 64) {
+        return false;
+    }
+    const auto keyWidth = NKernel::FixedValueWidth(keyType);
+    const auto rawWidth = keyWidth + (key == arg.Cast()->Name ? 0 : NKernel::FixedValueWidth(argType));
+    const auto sumWidth = keyWidth + NKernel::FixedValueWidth(AggregateResultType(types, "sum", argType));
+    if (static_cast<double>(*groups) * sumWidth >= static_cast<double>(stats->RowCount) * rawWidth) {
+        return false;
+    }
+    return source.Cast()->GetTable()->HasOrderedIntegerRanges(
+        BareColumnName(key), integer.Cast()->IsSigned());
 }
 
 class TSchedulerGraphLowerer {
@@ -1507,6 +1561,28 @@ private:
         };
     }
 
+    TUnaryNodeStage<NScheduler::TSumRunsNode> BuildSumRunsStage(
+        const NQumir::NAst::TTypePtr& childType,
+        const TAggregateOperator& aggregate,
+        const std::string& group,
+        TExecStageId stageId)
+    {
+        const auto spec = NKernel::BuildAggregateKernelSpec(
+            *Types_, *Annotation_, AggregateInputType(childType), aggregate.GroupKeys(), aggregate.Aggs());
+        const auto* schema = static_cast<const NQumir::NAst::TStructType*>(spec.OutputSchema);
+        TKernelCompiler compiler(KernelOptions(group, stageId));
+        const auto kernel = compiler.CompileSumRuns(spec);
+        return {
+            .Node = {
+                .Kernel = kernel.Index,
+                .KeyWidth = static_cast<uint32_t>(NKernel::FixedValueWidth(schema->Fields[0].second)),
+                .SumWidth = static_cast<uint32_t>(NKernel::FixedValueWidth(schema->Fields[1].second)),
+            },
+            .OutputType = spec.OutputSchema,
+            .LabelDetail = " [adjacent keys]",
+        };
+    }
+
     // A plain aggregate stage; grouping sets take BuildGroupingSetsAggregateStage.
     TUnaryNodeStage<NScheduler::TAggregateNode> BuildAggregateStage(
         const NQumir::NAst::TTypePtr& childType,
@@ -1707,7 +1783,8 @@ private:
         TAggregateOperator& aggregate,
         size_t childLanes,
         NScheduler::IConnection& outConn,
-        size_t outLaneOffset)
+        size_t outLaneOffset,
+        bool sumRuns)
     {
         const size_t parts = AggregatePartitions(aggregate, childLanes);
         auto& childRef = AddConn<NScheduler::TOneToOneConnection>(
@@ -1718,9 +1795,14 @@ private:
             &aggregate, EAggregatePhase::Partial);
         const auto partialGroup = StageLabel(
             "aggregate-partial", partialStageId);
+        using TPartialStage = std::variant<TUnaryNodeStage<NScheduler::TPartialAggregateNode>,
+            TUnaryNodeStage<NScheduler::TSumRunsNode>>;
         auto partialStage =
-            [&]() {
+            [&]() -> TPartialStage {
                 TStageDiagnosticsScope diagnosticsScope(Diagnostics_, partialGroup);
+                if (sumRuns) {
+                    return BuildSumRunsStage(childOut.OutputType, aggregate, partialGroup, partialStageId);
+                }
                 return BuildPartialAggregateStage(
                     childOut.OutputType,
                     aggregate,
@@ -1728,7 +1810,7 @@ private:
                     partialStageId,
                     EstimateAggregateTask(aggregate, childLanes));
             }();
-        auto partialType = partialStage.OutputType;
+        auto partialType = std::visit([](const auto& stage) { return stage.OutputType; }, partialStage);
         auto* partialStruct = static_cast<const NQumir::NAst::TStructType*>(
             partialType);
         if (!partialStruct) {
@@ -1742,9 +1824,10 @@ private:
         partialOut.OutputType = partialType;
         partialOut.Producers.reserve(childLanes);
         for (size_t lane = 0; lane < childLanes; ++lane) {
-            auto& node = AddStageNode(
-                partialStage, "aggregate", "aggregate partial", partialStageId,
-                childRef, lane, partialRef, lane);
+            auto& node = std::visit([&](const auto& stage) -> NScheduler::TTaskNode& {
+                return AddStageNode(stage, "aggregate", "aggregate partial", partialStageId,
+                    childRef, lane, partialRef, lane);
+            }, partialStage);
             Graph_.AddEdge(
                 *childOut.Producers[lane], node, childRef, lane, lane);
             partialOut.Producers.push_back(&node);
@@ -1884,9 +1967,10 @@ private:
                 outLaneOffset);
         }
 
-        if (NScheduler::ShouldUsePartialAggregate(aggregate, Settings_)) {
+        const bool sumRuns = ShouldUseSumRuns(*Types_, aggregate, Settings_);
+        if (sumRuns || NScheduler::ShouldUsePartialAggregate(aggregate, Settings_)) {
             return LowerGroupedAggregateCascade(
-                aggregate, childLanes, outConn, outLaneOffset);
+                aggregate, childLanes, outConn, outLaneOffset, sumRuns);
         }
 
         // Grouped aggregate: hash-shuffle the input by group key into `parts`

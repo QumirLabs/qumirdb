@@ -667,6 +667,8 @@ public:
     TAggregateKernels CompileAggregate(
         const NKernel::TOperatorKernelSpec& spec);
 
+    TGeneratedKernel CompileSumRuns(const NKernel::TOperatorKernelSpec& spec);
+
     // Compiles the symmetric hash join kernels described by `spec`.
     TJoinKernels CompileJoin(
         const NKernel::TOperatorKernelSpec& spec);
