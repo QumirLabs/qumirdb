@@ -264,8 +264,9 @@ row while it fits in the cache.
 
 - With S state words per group and rows of R bytes, rows are faster from a table
   of about 8 MiB / S^1.5 bytes (groups * R >= 8 MiB / S^1.5). The bound G is that
-  number of groups. The swiss table starts with at most the slots whose 7/8 load
-  holds G groups, so it has to grow, and rehash, exactly when it reaches G.
+  number of groups. The initial Swiss capacity is capped at the smallest power
+  of two whose 7/8 load can hold G groups. The actual switch occurs at that
+  capacity's growth boundary, which can be above G.
 - At that rehash the table moves to rows. The rehash would rewrite the table
   anyway, so the move costs about as much: the groups move in their dense order
   and the rest of the batch continues in rows. There is no move back.
