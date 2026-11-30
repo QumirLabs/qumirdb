@@ -31,19 +31,29 @@ void TCompileThread::Attach(TNodeId node, TActorSystem& system)
     Deliveries_.emplace(node, std::make_unique<TQueuedDelivery>(system));
 }
 
+void TCompileThread::Free(std::shared_ptr<void> object)
+{
+    Push([object = std::move(object)] {});
+}
+
 void TCompileThread::Submit(TActorId to, TMessageId messageId, std::function<std::optional<TBlob>()> job)
+{
+    Push([&delivery = *Deliveries_.at(to.NodeId()), to, messageId, job = std::move(job)] {
+        auto blob = job();
+        if (!blob) {
+            return;
+        }
+        auto batch = std::make_unique<TEnvelopeBatch>();
+        batch->Envelopes.push_back({.Sender = to, .Recipient = to, .MessageId = messageId, .Blob = std::move(*blob)});
+        delivery.Deliver(std::move(batch));
+    });
+}
+
+void TCompileThread::Push(std::function<void()> job)
 {
     {
         std::lock_guard lock(Mutex_);
-        Jobs_.push_back([&delivery = *Deliveries_.at(to.NodeId()), to, messageId, job = std::move(job)] {
-            auto blob = job();
-            if (!blob) {
-                return;
-            }
-            auto batch = std::make_unique<TEnvelopeBatch>();
-            batch->Envelopes.push_back({.Sender = to, .Recipient = to, .MessageId = messageId, .Blob = std::move(*blob)});
-            delivery.Deliver(std::move(batch));
-        });
+        Jobs_.push_back(std::move(job));
     }
     HasWork_.notify_one();
 }

@@ -38,6 +38,10 @@ public:
     // outlives this thread. Called on the thread of the system before its loop runs.
     void Attach(NNet::NActors::TNodeId node, NNet::NActors::TActorSystem& system);
 
+    // Frees `object` here after the jobs queued before it: the plan of a big query takes
+    // tens of ms to free.
+    void Free(std::shared_ptr<void> object);
+
     // Runs `job` after the jobs queued before it; the message it returns, if any, goes to `to`.
     // Called on the thread of the actor system of `to`.
     template <class TMessage>
@@ -62,6 +66,7 @@ public:
 private:
     void Submit(NNet::NActors::TActorId to, NNet::NActors::TMessageId messageId,
         std::function<std::optional<NNet::NActors::TBlob>()> job);
+    void Push(std::function<void()> job);
     void Loop();
 
     std::map<NNet::NActors::TNodeId, std::unique_ptr<NNet::NActors::TQueuedDelivery>> Deliveries_;

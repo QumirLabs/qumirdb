@@ -4865,17 +4865,18 @@ struct THeldCompiler {
 // A cancel answers each at once. Released, the first compile ends and its result is dropped;
 // the second never compiles. Both plans are freed off the actor thread, and no node is asked.
 TEST(DistributedScheduler, QueryActorCancelledWhileItCompilesAnswersAtOnce) {
-    TTestCluster cluster;
-    const auto worker = cluster.AddWorker(true, 10);
-    cluster.Ping(worker);
+    // The compilers outlive the compile thread; a failed check releases them before it stops.
     TDecimalsCompiler compiler;
-    NQdb::NScheduler::TSettings settings;
+    std::array<THeldCompiler, 2> held;
+    TTestCluster cluster;
     std::promise<void> release;
     const auto released = release.get_future().share();
-    std::array<THeldCompiler, 2> held;
     for (auto& compile : held) {
         compile.Released = released;
     }
+    const auto worker = cluster.AddWorker(true, 10);
+    cluster.Ping(worker);
+    NQdb::NScheduler::TSettings settings;
     std::vector<TExecuteQueryResponse> answers;
     const auto client = cluster.Follower.Register(std::make_unique<TAnswersProbe>(answers));
     const auto actors = cluster.Follower.ActorsSize();
@@ -4915,6 +4916,29 @@ TEST(DistributedScheduler, QueryActorCancelledWhileItCompilesAnswersAtOnce) {
     }
     EXPECT_EQ(answers.size(), 2u);
     EXPECT_FALSE(cluster.Worker(worker).LastRequest);
+}
+
+// The plan of an answered query is freed on the compile thread, not with the actor.
+TEST(DistributedScheduler, QueryActorFreesItsPlanOnTheCompileThread) {
+    TDecimalsCompiler compiler;
+    THeldCompiler held;
+    TTestCluster cluster;
+    std::promise<void> release;
+    held.Released = release.get_future().share();
+    release.set_value();
+    std::vector<TExecuteQueryResponse> answers;
+    const auto client = cluster.Follower.Register(std::make_unique<TAnswersProbe>(answers));
+    const auto query = cluster.Follower.Register(std::unique_ptr<IActor>(CreateQueryActor(
+        [&] { return held.Make(compiler); }, NQdb::NScheduler::TSettings{}, cluster.Compile, [](const std::string&) {})));
+    cluster.Follower.Send<TExecuteQuery>(client, query, TExecuteQuery{.Query = "EXPLAIN SELECT id FROM t"});
+    cluster.PumpUntil([&] {
+        return held.Destroyed.load();
+    });
+    ASSERT_EQ(answers.size(), 1u);
+    ASSERT_TRUE(answers.front().Response) << answers.front().Response.error().ToString();
+    EXPECT_TRUE(held.Opened.load());
+    EXPECT_TRUE(held.Destroyed.load());
+    EXPECT_NE(held.DestroyedOn.load(), std::this_thread::get_id());
 }
 
 // Joins whose build lanes and probes the split puts on both nodes: each node's

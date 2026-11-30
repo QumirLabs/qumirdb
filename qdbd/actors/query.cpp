@@ -51,8 +51,8 @@ uint64_t SelectedRows(const TRowSet& rows)
         [](uint8_t keep) { return keep != 0; }));
 }
 
-// What the compile thread builds for a query. A job owns it while it runs, and the actor
-// reads it once the job's message comes; a job that outlives the actor frees it.
+// What the compile thread builds for a query, and frees: a job owns it while it runs,
+// and the actor reads it once the job's message comes.
 struct TQueryBuild {
     // Owns the table sources the lowered plan reads: declared before Lowered.
     std::unique_ptr<NCompiler::TQueryCompiler> Compiler;
@@ -211,7 +211,7 @@ struct TQueryState {
     TActorId Collector;
     // Stopped when the query completes.
     std::vector<TActorId> ComputeActors;
-    // Shared with the compile job in flight; declared before Sink, which reads its schema.
+    // Shared with the compile job in flight; outlives Sink, which reads its schema.
     std::shared_ptr<TQueryBuild> Build;
     std::ostringstream Out;
     std::unique_ptr<TCsvSink> Sink;
@@ -458,6 +458,12 @@ struct TQueryActor : public IBehaviorActor {
         void HandleUnknownMessage(TMessageId, TBlob, TActorContext::TPtr) {
         }
     };
+
+    // On TPoison only: at shutdown the compile thread stops first, and the system frees its actors itself.
+    void BeforeUnregister(TActorContext::TPtr) override {
+        State.Sink.reset();
+        State.Compile->Free(std::move(State.Build));
+    }
 
     TQueryState State;
     TStartQuery StartQuery;
