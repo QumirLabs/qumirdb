@@ -24,8 +24,9 @@ constexpr size_t MaxRelations = 12;
 
 // Work budget of the enumeration with implied-equality edges, in emitted
 // csg-cmp pairs; TPC-H and TPC-DS SF1 need at most 1874. Past it the order is
-// solved with written edges only, as in Neumann and Radke,
-// https://doi.org/10.1145/3183713.3183733
+// solved with written edges only, following the idea of switching the search
+// strategy by problem size (Neumann and Radke, SIGMOD 2018,
+// https://doi.org/10.1145/3183713.3183733).
 constexpr size_t CsgCmpPairBudget = 5000;
 
 // What a DpccpJoinOrder call spent.

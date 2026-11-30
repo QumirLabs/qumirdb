@@ -314,10 +314,16 @@ TOperatorPtr BuildChain(
 
     // Optimal subtree per component; cross-join components smallest-first.
     std::vector<std::pair<size_t, TOperatorPtr>> subtrees;
+    size_t csgCmpPairs = 0;
+    bool fellBack = false;
     for (int c = 0; c < components; ++c) {
+        NCbo::TDpccpStats stats;
         TOperatorPtr tree = compLeaves[c].size() == 1
             ? compLeaves[c].front()
-            : NCbo::DpccpJoinOrder(types, compLeaves[c], compEdges[c], predicates.Residuals, ctx.Folder);
+            : NCbo::DpccpJoinOrder(
+                types, compLeaves[c], compEdges[c], predicates.Residuals, ctx.Folder, &stats);
+        csgCmpPairs += stats.CsgCmpPairs;
+        fellBack = fellBack || stats.FellBack;
         if (!tree) {
             RecordJoinReorderChain(
                 ctx, leaves.size(), graphEdges.size(), false, "heuristic",
@@ -327,7 +333,10 @@ TOperatorPtr BuildChain(
         subtrees.push_back({compLeaves[c].size(), std::move(tree)});
     }
     RecordJoinReorderChain(
-        ctx, leaves.size(), graphEdges.size(), true, "cbo");
+        ctx, leaves.size(), graphEdges.size(), true, "cbo",
+        fellBack ? "csg-cmp pair budget exceeded after " + std::to_string(csgCmpPairs)
+                + " pairs; searched written edges only"
+                 : std::string{});
     std::stable_sort(subtrees.begin(), subtrees.end(),
         [](const auto& a, const auto& b) { return a.first < b.first; });
 

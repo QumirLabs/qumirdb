@@ -66,7 +66,8 @@ Connectivity through implied equalities makes every pair of columns of a class
 an edge, which can enlarge the search sharply. The search counts the connected
 subset pairs it emits (`CsgCmpPairBudget`); when the count passes the budget, it
 restarts with only the written predicates as edges, which keeps the planning time
-bounded as before. The budget follows the bounded search of Neumann and Radke,
+bounded as before. This follows the idea of switching the search strategy by
+problem size in Neumann and Radke,
 [Adaptive Optimization of Very Large Join Queries (SIGMOD
 2018)](https://doi.org/10.1145/3183713.3183733).
 
