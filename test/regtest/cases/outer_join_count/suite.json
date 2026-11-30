@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "fixtures": {
+    "preserved": {"json": "tables/preserved.json"},
+    "optional": {"json": "tables/optional.json"}
+  },
+  "tables": {"preserved": "preserved", "matches": "optional"},
+  "variants": ["single", "threaded", "js"],
+  "cases": {
+    "count_left.sql": {},
+    "count_right.sql": {}
+  }
+}

@@ -11,6 +11,7 @@
 #include <qdb/plan/passes/cte_reuse.h>
 #include <qdb/plan/passes/top_sort.h>
 #include <qdb/plan/passes/push_limit.h>
+#include <qdb/plan/passes/push_outer_join_count.h>
 #include <qdb/plan/passes/window_top_k.h>
 #include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/passes/row_group_predicate.h>
@@ -101,6 +102,12 @@ void OptimizeOne(
     }
 
     EstimateStats(plan, folder);
+    if (PushOuterJoinCount(types, plan)) {
+        stage("PushOuterJoinCount");
+        AnnotateTypes(types, plan, options.Annotation);
+        ApplyColumnPruning(types, plan);
+        EstimateStats(plan, folder);
+    }
 }
 
 template <class TFn>
