@@ -7,6 +7,7 @@
 #include <qdb/scheduler/impl/worker_pool.h>
 #include <qdb/scheduler/settings/settings.h>
 #include <qdbd/scheduler/graph_cleaner.h>
+#include <qdbd/actors/handler_times.h>
 
 namespace NQdb {
 namespace NRemote {
@@ -29,6 +30,8 @@ struct TRuntimeResources {
     NScheduler::TWorkerPool Workers;
     // Destroys the graphs of stopped compute actors; null destroys them on the actor thread.
     std::shared_ptr<NScheduler::TGraphCleaner> GraphCleaner;
+    // instrumentation:actor_handlers: counts the handlers of the actors the node creates.
+    THandlerTimes* HandlerTimes = nullptr;
 };
 
 } // namespace NRemote

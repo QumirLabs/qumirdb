@@ -4,6 +4,7 @@ add_library(qumirdb_remote
     actors/collector.cpp
     actors/compute.cpp
     actors/gateway.cpp
+    actors/handler_times.cpp
     actors/local_scheduler.cpp
     actors/pinger.cpp
     actors/query.cpp

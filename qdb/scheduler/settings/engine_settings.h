@@ -24,6 +24,7 @@ struct TEngineSettings {
     // Read by qdbd only.
     EPollerBackend Poller = EPollerBackend::Auto;
     uint32_t IoThreads = 0;
+    bool ActorHandlerTimes = false;
 };
 
 // The one table of settings the config accepts: every section and key with its

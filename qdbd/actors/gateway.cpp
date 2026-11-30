@@ -3,6 +3,7 @@
 #include <qdbd/serialization.h>
 #include <sstream>
 #include "gateway.h"
+#include "handler_times.h"
 #include "query.h"
 
 
@@ -18,14 +19,16 @@ struct TGatewayActor : public IBehaviorActor {
         TDefaultBehavior(
             TCompilerFactory compilerFactory,
             NScheduler::TSettings settings,
-            std::function<void(const std::string&)> logger)
+            std::function<void(const std::string&)> logger,
+            THandlerTimes* handlerTimes)
             : CompilerFactory(std::move(compilerFactory))
             , Settings(std::move(settings))
             , Logger(logger)
+            , HandlerTimes(handlerTimes)
         { }
 
         void Receive(TSpawnQueryActor&&, TBlob, TActorContext::TPtr ctx) {
-            auto* queryActor = CreateQueryActor(CompilerFactory, Settings, Logger);
+            auto* queryActor = TimeHandlers(HandlerTimes, "query", CreateQueryActor(CompilerFactory, Settings, Logger));
             auto queryActorId = ctx->Register(std::unique_ptr<IActor>(queryActor));
             Logger("Gateway: got request");
             ctx->Send<TSpawnQueryActorResponse>(ctx->Sender(), TSpawnQueryActorResponse{.ActorId = queryActorId});
@@ -40,13 +43,15 @@ struct TGatewayActor : public IBehaviorActor {
         TCompilerFactory CompilerFactory;
         NScheduler::TSettings Settings;
         std::function<void(const std::string&)> Logger;
+        THandlerTimes* HandlerTimes;
     };
 
     TGatewayActor(
         TCompilerFactory compilerFactory,
         NScheduler::TSettings settings,
-        std::function<void(const std::string&)> logger)
-        : Behavior(std::move(compilerFactory), std::move(settings), logger)
+        std::function<void(const std::string&)> logger,
+        THandlerTimes* handlerTimes)
+        : Behavior(std::move(compilerFactory), std::move(settings), logger, handlerTimes)
     {
         Become(&Behavior);
     }
@@ -59,9 +64,10 @@ struct TGatewayActor : public IBehaviorActor {
 NNet::NActors::IActor* CreateGatewayActor(
     TCompilerFactory compilerFactory,
     NScheduler::TSettings settings,
-    std::function<void(const std::string&)> logger)
+    std::function<void(const std::string&)> logger,
+    THandlerTimes* handlerTimes)
 {
-    return new TGatewayActor(std::move(compilerFactory), std::move(settings), logger);
+    return new TGatewayActor(std::move(compilerFactory), std::move(settings), logger, handlerTimes);
 }
 
 } // namespace NRemote
