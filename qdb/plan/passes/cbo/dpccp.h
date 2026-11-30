@@ -22,6 +22,21 @@ struct TJoinEdge {
 
 constexpr size_t MaxRelations = 12;
 
+// Work budget of the enumeration with implied-equality edges, in emitted
+// csg-cmp pairs; TPC-H and TPC-DS SF1 need at most 1874. Past it the order is
+// solved with written edges only, as in Neumann and Radke,
+// https://doi.org/10.1145/3183713.3183733
+constexpr size_t CsgCmpPairBudget = 5000;
+
+// What a DpccpJoinOrder call spent.
+struct TDpccpStats {
+    // Connected subset pairs the enumeration with implied-equality edges
+    // emitted; it stops counting at the budget.
+    size_t CsgCmpPairs = 0;
+    // The budget ran out and the order was solved with written-predicate edges only.
+    bool FellBack = false;
+};
+
 // Optimal bushy inner-join tree minimizing the planner cost stored in Stats_;
 // joins are key-less (ExtractEquiJoins keys them later). nullptr when DP does
 // not apply (n > MaxRelations or disconnected graph). Leaves must carry Stats_.
@@ -34,7 +49,8 @@ TOperatorPtr DpccpJoinOrder(
     const std::vector<TOperatorPtr>& leaves,
     const std::vector<TJoinEdge>& edges,
     const std::vector<NQumir::NAst::TExprPtr>& residuals,
-    TConstFolder& folder);
+    TConstFolder& folder,
+    TDpccpStats* stats = nullptr);
 
 } // namespace NCbo
 } // namespace NQdb

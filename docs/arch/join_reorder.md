@@ -62,6 +62,14 @@ QDB uses a bounded subset search over that space, rather than the paper's full
 specialized pair-enumeration procedure. Disconnected components are planned
 separately and then cross-joined.
 
+Connectivity through implied equalities makes every pair of columns of a class
+an edge, which can enlarge the search sharply. The search counts the connected
+subset pairs it emits (`CsgCmpPairBudget`); when the count passes the budget, it
+restarts with only the written predicates as edges, which keeps the planning time
+bounded as before. The budget follows the bounded search of Neumann and Radke,
+[Adaptive Optimization of Very Large Join Queries (SIGMOD
+2018)](https://doi.org/10.1145/3183713.3183733).
+
 The greedy connected-order algorithm below remains the fallback when CBO is
 disabled, rows or key NDVs are missing, there are no equality edges, a component
 exceeds the current 12-relation bound, or search produces no tree. Its examples
