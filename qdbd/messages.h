@@ -18,6 +18,12 @@ struct TWakeUp {
     static constexpr NNet::NActors::TMessageId MessageId = 10;
 };
 
+// The compute actor to itself: its notification queues have entries to drain.
+struct TNotify {
+    static constexpr NNet::NActors::TMessageId MessageId = 11;
+    using LocalMessage = void;
+};
+
 struct TPing {
     static constexpr NNet::NActors::TMessageId MessageId = 100;
     uint64_t TotalSlots = 0;
