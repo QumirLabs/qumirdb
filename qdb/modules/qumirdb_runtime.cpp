@@ -327,9 +327,19 @@ int64_t qdb_string_view_sql_like(qdb_string_view str, qdb_string_view pattern)
             ++p;
             ++s;
         } else if (last_percent) {
-            // backtrack: let previous % consume one more char
+            // After %, a literal can only match at its next occurrence.
+            ++s_after_percent;
+            if (*last_percent != '_') {
+                const auto* next = static_cast<const uint8_t*>(std::memchr(
+                    str.Data + s_after_percent, *last_percent,
+                    static_cast<size_t>(str.Size - s_after_percent)));
+                if (!next) {
+                    return 0;
+                }
+                s_after_percent = next - str.Data;
+            }
             p = last_percent;
-            s = ++s_after_percent;
+            s = s_after_percent;
         } else {
             return 0;
         }
