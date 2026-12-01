@@ -500,6 +500,14 @@ TEST(QumirDbStringOps, SqlLikeBacktracksOverPercent) {
     EXPECT_EQ(like(View("abbbc"), View("a%b%c")), 1);
     EXPECT_EQ(like(View("abbbc"), View("a%bc")), 1);
     EXPECT_EQ(like(View("abbbc"), View("a%d")), 0);
+    EXPECT_EQ(like(View("abc"), View("%_c")), 1);
+    EXPECT_EQ(like(View("bbbababa"), View("%aba")), 1);
+    EXPECT_EQ(like(View("aaxc"), View("%a_c")), 1);
+    EXPECT_EQ(like(View("aabxabyc"), View("%a_b%c")), 1);
+    EXPECT_EQ(like(View("aabxabyc"), View("%a_b%d")), 0);
+    EXPECT_EQ(like(View("aabxabyc"), View("%a_b%_c")), 1);
+    EXPECT_EQ(like(View("xaybxbxb"), View("%a_b")), 0);
+    EXPECT_EQ(like(View("xaybxabb"), View("%a_b")), 1);
     EXPECT_EQ(like(View("mississippi"), View("m%iss%ppi")), 1);
 }
 

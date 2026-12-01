@@ -806,6 +806,15 @@ converts both sides to, strings by their bytes. The other items (columns, NULL,
 NaN) stay comparisons ORed with the lookup, so three-valued logic, `NOT IN` and a
 NULL `x` behave as before.
 
+### 4.12 LIKE patterns
+
+Simple constant patterns compile to equality, prefix, suffix or substring
+checks. The general matcher resumes after the most recent `%` when a
+match fails. When the next pattern byte is a literal, it searches for
+that byte with `memchr`, skipping positions where the match cannot resume.
+An underscore can consume any byte, so the matcher tries each position
+when an underscore follows the `%`.
+
 ## 5. Helpers that are not optimizations
 
 - `TConstFolder` is a helper, not a pipeline pass. UNION ALL pushdown uses it
