@@ -2247,6 +2247,51 @@ uint64_t CountedBytes(int64_t rows) {
     return 32 + (rows * 8 + 15) / 16 * 16;
 }
 
+// A burst of pushes from several threads sends few wakeups and loses none: the consumer
+// releases the wakeup before it drains, so every entry is drained before the last wakeup ends.
+TEST(DistributedScheduler, NotificationBurstsCoalesceWithoutLosingEntries) {
+    using namespace NQdb::NScheduler;
+    constexpr size_t Producers = 4;
+    constexpr size_t PerProducer = 5000;
+    constexpr size_t Total = Producers * PerProducer;
+    TActorNotificationChannel channel(std::make_unique<TFakeNotifier>(), Total, 1);
+    std::atomic<size_t> wakeups = 0;
+    std::atomic<size_t> handled = 0;
+    std::vector<std::thread> producers;
+    for (size_t i = 0; i < Producers; ++i) {
+        producers.emplace_back([&] {
+            for (size_t n = 0; n < PerProducer; ++n) {
+                channel.Notify(static_cast<TRemoteSinkState*>(nullptr)); // only the queue sees it
+                if (channel.ClaimWakeup()) {
+                    ++wakeups;
+                }
+            }
+        });
+    }
+    size_t drained = 0;
+    while (drained < Total) {
+        if (handled.load() < wakeups.load()) {
+            channel.ReleaseWakeup();
+            ++handled;
+            TRemoteSinkState* state = nullptr;
+            while (channel.SinkQueue().TryPop(state)) {
+                ++drained;
+            }
+        }
+    }
+    for (auto& producer : producers) {
+        producer.join();
+    }
+    EXPECT_EQ(drained, Total);
+    EXPECT_LT(wakeups.load(), Total);
+    // A wakeup claimed after its entry was drained is still in flight: handling it clears the flag.
+    if (handled.load() < wakeups.load()) {
+        EXPECT_FALSE(channel.ClaimWakeup());
+        channel.ReleaseWakeup();
+    }
+    EXPECT_TRUE(channel.ClaimWakeup());
+}
+
 // The sink packs what is queued into chunks of about ChunkBytes and keeps at
 // most WindowBytes and WindowChunks of them unconfirmed.
 TEST(DistributedScheduler, RemoteSinkPacksRowSetsIntoAByteWindow) {

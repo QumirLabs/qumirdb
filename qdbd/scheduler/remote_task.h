@@ -12,6 +12,7 @@
 #include <qdbd/messages.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <deque>
 #include <memory>
@@ -71,6 +72,20 @@ public:
         co_return co_await Notifier->Wait();
     }
 
+    // True for the caller that must send the actor a TNotify; the others find one in flight.
+    bool ClaimWakeup() {
+        // Pairs with the fence in ReleaseWakeup: the queue push before it and the flag read cannot both miss.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return !WakeupInFlight.exchange(true, std::memory_order_acq_rel);
+    }
+
+    // The actor calls it before it drains the queues, so a push after the drain sends a new wakeup.
+    void ReleaseWakeup() {
+        WakeupInFlight.store(false, std::memory_order_release);
+        // Store-then-load against the queue pops: needs a full fence, or a push and this clear can miss each other.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+
 private:
     template <class TState>
     void Push(TMPSCQueue<TState*>& queue, TState* state) {
@@ -80,6 +95,7 @@ private:
     }
 
     std::unique_ptr<NNet::INotifier> Notifier;
+    std::atomic<bool> WakeupInFlight{false};
     TMPSCQueue<TRemoteSinkState*> SinkReady;
     TMPSCQueue<TRemoteSourceState*> SourceReady;
     TMPSCQueue<TRuntimeFilterSinkState*> FilterSinkReady;

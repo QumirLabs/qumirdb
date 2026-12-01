@@ -46,7 +46,7 @@ struct TRetiredGraph {
 
 struct TComputeActor : public IBehaviorActor {
     struct TDefaultBehavior : public TBehavior<TDefaultBehavior, TTaskGraphMessage, TDataChunk, TDataConfirm, TFinish,
-        TFilterPartial, TWakeUp>
+        TFilterPartial, TWakeUp, TNotify>
     {
         TDefaultBehavior(TComputeActor* parent)
             : Parent(parent)
@@ -74,6 +74,10 @@ struct TComputeActor : public IBehaviorActor {
 
         void Receive(TWakeUp&&, TBlob, TActorContext::TPtr ctx) {
             Parent->SendStatus(ctx);
+        }
+
+        void Receive(TNotify&&, TBlob, TActorContext::TPtr ctx) {
+            Parent->ProcessNotifications(ctx);
         }
 
         void HandleUnknownMessage(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx)
@@ -109,10 +113,8 @@ struct TComputeActor : public IBehaviorActor {
     void AfterRegister(TActorContext::TPtr ctx) override { }
 
     void ProcessNotifications(TActorContext::TPtr& ctx) {
-        // TODO: need to implement it through a separate actor
-        // e.g. ComputeActorNotifier -> consumer notification queue -> send to ComputeActor
-        // need to do it if we move Actors to multithreaded model
-
+        // Before the drain: a push after it sends a new TNotify.
+        ActorChannel->ReleaseWakeup();
         if (Failed) {
             return;
         }
@@ -297,12 +299,17 @@ struct TComputeActor : public IBehaviorActor {
         }
         ScheduleStatus(ctx);
         // The closure of a coroutine lambda dies after this statement: no captures.
-        NotificationTask = [](TComputeActor* self, TActorContext::TPtr ctx) -> TVoidSuspendedTask {
+        // The coroutine only turns a notifier wakeup into a TNotify to the actor, one at a time.
+        NotificationTask = [](NScheduler::TActorNotificationChannel* channel, TActorContext::TPtr ctx)
+            -> TVoidSuspendedTask
+        {
             while (true) {
-                co_await self->ActorChannel->Wait();
-                self->ProcessNotifications(ctx);
+                co_await channel->Wait();
+                if (channel->ClaimWakeup()) {
+                    ctx->Send<TNotify>(ctx->Self(), TNotify{});
+                }
             }
-        }(this, std::move(ctx));
+        }(ActorChannel.get(), std::move(ctx));
     }
 
     // A chunk that is not pushed releases its rows itself.
