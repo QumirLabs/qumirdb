@@ -31,8 +31,8 @@ struct TLocalSchedulerActor : public IBehaviorActor {
             try {
                 response.ActorIds.reserve(request.Count);
                 for (uint32_t i = 0; i < request.Count; ++i) {
-                    response.ActorIds.push_back(ctx->Register(
-                        std::unique_ptr<IActor>(CreateComputeActor(Resources))));
+                    response.ActorIds.push_back(ctx->Register(std::unique_ptr<IActor>(
+                        TimeHandlers(Resources->HandlerTimes, "compute", CreateComputeActor(Resources)))));
                 }
             } catch (const std::exception& error) {
                 for (const auto actor : response.ActorIds) {
@@ -50,7 +50,7 @@ struct TLocalSchedulerActor : public IBehaviorActor {
 
         void StartPinger(TActorContext::TPtr& ctx) {
             auto pinger = CreatePinger(Resources, ctx->Self(), WellKnownActorId(EWellKnownActors::Scheduler, Leader), PingPeriodMs);
-            PingerActorId = ctx->Register(std::unique_ptr<IActor>(pinger));
+            PingerActorId = ctx->Register(std::unique_ptr<IActor>(TimeHandlers(Resources->HandlerTimes, "pinger", pinger)));
         }
 
         void StopPinger(TActorContext::TPtr& ctx) {

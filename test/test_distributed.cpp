@@ -6,6 +6,7 @@
 #include <qdbd/actors/compute.h>
 #include <qdbd/actors/collector.h>
 #include <qdbd/actors/gateway.h>
+#include <qdbd/actors/handler_times.h>
 #include <qdbd/actors/runtime_resources.h>
 #include <qdbd/actors/query.h>
 #include <qdbd/actors/local_scheduler.h>
@@ -1912,6 +1913,69 @@ TEST(DistributedAllocation, ComputeActorReleasesItsCounterExactlyOnce) {
         EXPECT_EQ(resources->UsedSlots.load(), 1);
     }
     EXPECT_EQ(resources->UsedSlots.load(), 0);
+}
+
+namespace {
+
+// Spends at least `delay` in each handler and in its destructor.
+class TSlowProbe : public IActor {
+public:
+    TSlowProbe(std::chrono::milliseconds delay, int& received)
+        : Delay_(delay)
+        , Received_(received)
+    {}
+
+    ~TSlowProbe() override
+    {
+        std::this_thread::sleep_for(Delay_);
+    }
+
+    void Receive(TMessageId, TBlob, TActorContext::TPtr) override
+    {
+        std::this_thread::sleep_for(Delay_);
+        ++Received_;
+    }
+
+private:
+    std::chrono::milliseconds Delay_;
+    int& Received_;
+};
+
+} // namespace
+
+// Each handler counts under its message, the teardown on TPoison under TPoison; without
+// the counter the actor is left as it is.
+TEST(DistributedAllocation, HandlerTimesCountEachHandlerAndTheTeardown) {
+    TTestCluster cluster;
+    THandlerTimes times;
+    constexpr auto delay = std::chrono::milliseconds(2);
+    int received = 0;
+    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(
+        TimeHandlers(&times, "probe", new TSlowProbe(delay, received))));
+    for (int i = 0; i < 3; ++i) {
+        cluster.Follower.Send<TWakeUp>(cluster.Client, actor, TWakeUp{});
+    }
+    cluster.Follower.Send<TPoison>(cluster.Client, actor, TPoison{});
+    cluster.Pump();
+    EXPECT_EQ(received, 3);
+    const auto& kind = times.Kind("probe");
+    ASSERT_EQ(kind.size(), 2u);
+    for (const auto [message, count] : {std::pair{TWakeUp::MessageId, 3u}, std::pair{TPoison::MessageId, 1u}}) {
+        SCOPED_TRACE(message);
+        const auto& row = kind.at(message);
+        EXPECT_EQ(row.Count, count);
+        EXPECT_GE(row.Max, delay);
+        EXPECT_EQ(std::accumulate(row.Buckets.begin(), row.Buckets.end(), uint64_t{0}), count);
+        // At least 2 ms: none in the buckets up to 0.1 and 1 ms.
+        EXPECT_EQ(row.Buckets[0] + row.Buckets[1], 0u);
+    }
+    std::ostringstream report;
+    times.Report(report);
+    EXPECT_NE(report.str().find("probe " + std::to_string(TWakeUp::MessageId) + " 3 "), std::string::npos);
+
+    auto* plain = new TSlowProbe(std::chrono::milliseconds(0), received);
+    EXPECT_EQ(TimeHandlers(nullptr, "probe", plain), plain);
+    delete plain;
 }
 
 TEST(DistributedHttp, UnknownRoutesReturnNotFound) {

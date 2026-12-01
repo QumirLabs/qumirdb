@@ -7,6 +7,7 @@
 #include <coroio/actors/actorsystem.hpp>
 #include <qdbd/http/router.h>
 #include <qdbd/actors/gateway.h>
+#include <qdbd/actors/handler_times.h>
 #include <qdbd/actors/scheduler.h>
 #include <qdbd/actors/local_scheduler.h>
 #include <qdbd/actors/runtime_resources.h>
@@ -128,6 +129,11 @@ int RunDaemon(const TDaemonOptions& options, const char* pollerName)
     resources->PerfJit = EngineSettings.Scheduler.Jit.Perf;
     // Frees the graphs of finished queries off the actor thread; at most two wait for it.
     resources->GraphCleaner = std::make_shared<NScheduler::TGraphCleaner>(2);
+    // Declared before the actor system: its actors count in it until they are destroyed.
+    std::optional<THandlerTimes> handlerTimes;
+    if (EngineSettings.ActorHandlerTimes) {
+        resources->HandlerTimes = &handlerTimes.emplace();
+    }
     // At exit the actor system stops the compute actors, whose workers are back in the pool then;
     // the cleaner frees the retired graphs, and resources->Workers joins its threads last. A failed
     // I/O loop aborts the process (io_threads.cpp) and joins nothing.
@@ -224,7 +230,9 @@ int RunDaemon(const TDaemonOptions& options, const char* pollerName)
         std::cerr << "[QumirDB] " << msg << "\n";
     };
 
-    auto gatewayActorId = sys.RegisterWellKnown(TLocalActorId(EWellKnownActors::Gateway), IActor::TPtr(CreateGatewayActor(compilerFactory, EngineSettings.Scheduler, logger)));
+    auto* times = resources->HandlerTimes;
+    auto gatewayActorId = sys.RegisterWellKnown(TLocalActorId(EWellKnownActors::Gateway), IActor::TPtr(TimeHandlers(times, "gateway",
+        CreateGatewayActor(compilerFactory, EngineSettings.Scheduler, logger, times))));
     auto router = NHttp::CreateRouter(&sys, gatewayActorId);
 
     TWebServer<TSocket> server(std::move(*httpListenSocket), *router, logger);
@@ -238,10 +246,22 @@ int RunDaemon(const TDaemonOptions& options, const char* pollerName)
     }
 
     TTimeSource timeSource;
-    sys.RegisterWellKnown(TLocalActorId(EWellKnownActors::Scheduler), IActor::TPtr(CreateSchedulerActor(&timeSource, leaderId, logger)));
+    sys.RegisterWellKnown(TLocalActorId(EWellKnownActors::Scheduler), IActor::TPtr(TimeHandlers(times, "scheduler",
+        CreateSchedulerActor(&timeSource, leaderId, logger))));
 
     uint64_t pingPeriodMs = 1000;
-    sys.RegisterWellKnown(TLocalActorId(EWellKnownActors::LocalScheduler), IActor::TPtr(CreateLocalScheduler(leaderId, pingPeriodMs, resources)));
+    sys.RegisterWellKnown(TLocalActorId(EWellKnownActors::LocalScheduler), IActor::TPtr(TimeHandlers(times, "local_scheduler",
+        CreateLocalScheduler(leaderId, pingPeriodMs, resources))));
+
+    TFuture<void> handlerReport;
+    if (times) {
+        handlerReport = [](THandlerTimes& times, TPoller& poller) -> TFuture<void> {
+            while (true) {
+                co_await poller.Sleep(std::chrono::seconds(5));
+                times.Report(std::cerr);
+            }
+        }(*times, loop.Poller());
+    }
 
     std::cerr << "QumirDB poller: " << pollerName << "\n";
     std::cerr << "QumirDB I/O threads: " << EngineSettings.IoThreads << "\n";

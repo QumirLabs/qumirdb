@@ -215,6 +215,8 @@ TEngineConfigBuilder BuildEngineConfig() {
         "Report per-operator statistics to stderr.");
     b.Bool("row_group_predicate", [](auto& s) -> auto& { return s.Scheduler.Instrumentation.RowGroupPredicate; },
         "Report row group predicate decisions to stderr.");
+    b.Bool("actor_handlers", [](auto& s) -> auto& { return s.ActorHandlerTimes; },
+        "qdbd: report to stderr every 5 s how long the handlers of each kind of actor have run.");
 
     b.Section("late_materialization");
     b.Bool("enabled", [](auto& s) -> auto& { return s.Optimizer.LateMaterialization.Enabled; },
