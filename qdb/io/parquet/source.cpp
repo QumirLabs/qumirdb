@@ -1008,6 +1008,34 @@ std::vector<NScheduler::TScanRowGroup> TParquetFile::ScanRowGroups() const
     return ScanRowGroupsForColumns(nullptr);
 }
 
+bool TParquetFile::HasOrderedIntegerRanges(std::string_view column, bool isSigned) const
+{
+    const auto field = std::ranges::find(Data_->FileNames, column);
+    if (field == Data_->FileNames.end()) {
+        return false;
+    }
+    const size_t index = field - Data_->FileNames.begin();
+    auto normalize = [isSigned](unsigned __int128 value) {
+        // Signed integer bounds are sign-extended to 64 bits by the reader.
+        return static_cast<uint64_t>(value) ^ (isSigned ? (uint64_t{1} << 63) : 0);
+    };
+
+    uint64_t previousMax = 0;
+    size_t nonemptyGroups = 0;
+    for (const auto& ranges : Data_->RowGroupRanges) {
+        const auto& range = ranges[index];
+        if (!range.MayBeValue && !range.MayBeNull) {
+            continue;
+        }
+        if (!range.HasBounds || range.MayBeNull || normalize(range.MinValue) < previousMax) {
+            return false;
+        }
+        previousMax = normalize(range.MaxValue);
+        ++nonemptyGroups;
+    }
+    return nonemptyGroups >= 2;
+}
+
 std::vector<NScheduler::TScanRowGroup> TParquetFile::ScanRowGroups(
     const std::unordered_set<std::string>& columnNames) const
 {

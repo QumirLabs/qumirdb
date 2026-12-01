@@ -77,6 +77,7 @@ constexpr std::pair<const char*, const char*> KernelLibraryFiles[] = {
     {"aggregation", "robin_hood_dual_key.oz"},
     {"aggregation", "robin_hood_rehash_generic.oz"},
     {"aggregation", "string_ops.oz"},
+    {"aggregation", "sum_runs.oz"},
     {"aggregation", "swiss_group.oz"},
     {"join", "join_cross.oz"},
     {"join", "join_mark.oz"},

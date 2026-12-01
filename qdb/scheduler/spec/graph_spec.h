@@ -653,6 +653,23 @@ struct TRuntimeFilterSourceNode {
     }
 };
 
+struct TSumRunsNode {
+    TPortSpec In;
+    TPortSpec Out;
+    uint32_t Kernel = 0;
+    uint32_t KeyWidth = 0;
+    uint32_t SumWidth = 0;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.In);
+        v(self.Out);
+        v(self.Kernel);
+        v(self.KeyWidth);
+        v(self.SumWidth);
+    }
+};
+
 using TNodeBody = std::variant<
     TForwardNode, TRemoteSourceNode, TRemoteSinkNode, TSinkWriterNode,
     TParquetScanNode, TOneRowNode, TFilterNode, TProjectNode, TSortNode, TSortMergeNode,
@@ -661,7 +678,7 @@ using TNodeBody = std::variant<
     TCteProducerNode, TCtePublishNode, TCteConsumerNode, TCteSinkNode, TCteSourceNode,
     TPartialAggregateNode, TGroupingSetsAggregateNode, TRuntimeFilterNode,
     TRuntimeFilterSinkNode, TRuntimeFilterSourceNode,
-    TWindowSampleNode, TWindowRouteNode, TWindowRangeNode>;
+    TWindowSampleNode, TWindowRouteNode, TWindowRangeNode, TSumRunsNode>;
 
 struct TNodeSpec {
     uint64_t ExecStageId = InvalidExecStageId;

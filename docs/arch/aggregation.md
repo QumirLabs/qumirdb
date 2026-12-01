@@ -264,8 +264,9 @@ row while it fits in the cache.
 
 - With S state words per group and rows of R bytes, rows are faster from a table
   of about 8 MiB / S^1.5 bytes (groups * R >= 8 MiB / S^1.5). The bound G is that
-  number of groups. The swiss table starts with at most the slots whose 7/8 load
-  holds G groups, so it has to grow, and rehash, exactly when it reaches G.
+  number of groups. The initial Swiss capacity is capped at the smallest power
+  of two whose 7/8 load can hold G groups. The actual switch occurs at that
+  capacity's growth boundary, which can be above G.
 - At that rehash the table moves to rows. The rehash would rewrite the table
   anyway, so the move costs about as much: the groups move in their dense order
   and the rest of the batch continues in rows. There is no move back.
@@ -376,6 +377,22 @@ for its `partial -> gather -> final` plan: `[aggregate] cascade_global = auto` u
 it when the estimated input rows reach the same bound, and gathers the lanes into
 one aggregate below it or without statistics; `true` and `false` force one plan.
 SQL grouping sets always use their special two-phase plan.
+
+### Partial sums over adjacent keys
+
+A direct scan can collapse consecutive rows with the same key before the
+exchange by maintaining one running sum per input batch. The lowerer uses
+this for a single non-null integer key and a non-null integer or narrow
+decimal argument when the aggregate and the table's statistics predict
+fewer rows and bytes in the exchange. Successive Parquet row-group key
+ranges that ascend without overlap beyond a boundary value provide the
+locality hint.
+
+The kernel emits a separate partial sum for each run. Exact integer and
+decimal sums use the same result widths as the hash aggregate. The final
+aggregate still hashes and combines all partial rows, including runs of one
+key separated by other keys, batches or morsels. Order affects how much the
+partial phase reduces the input. The final grouping is correct for any order.
 
 ### Adaptive partial phase
 

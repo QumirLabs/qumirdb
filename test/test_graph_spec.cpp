@@ -143,6 +143,26 @@ TEST(GraphSpec, SerializesAndDeserializes)
     EXPECT_EQ(decoded.Externals[0].Id, 5u);
 }
 
+TEST(GraphSpec, SumRunsNodeRoundTrip)
+{
+    TGraphSpec spec;
+    spec.Nodes.push_back(Node("sum_runs", "partial", TSumRunsNode{
+        .In = {0, 1}, .Out = {2, 3}, .Kernel = 6, .KeyWidth = 8, .SumWidth = 16}));
+    const auto bytes = SerializeGraphSpec(spec);
+    const auto back = DeserializeGraphSpec(bytes);
+    EXPECT_EQ(SerializeGraphSpec(back), bytes);
+    ASSERT_EQ(back.Nodes.size(), 1u);
+    const auto* node = std::get_if<TSumRunsNode>(&back.Nodes[0].Body);
+    ASSERT_NE(node, nullptr);
+    EXPECT_EQ(node->In.Connection, 0u);
+    EXPECT_EQ(node->In.Lane, 1u);
+    EXPECT_EQ(node->Out.Connection, 2u);
+    EXPECT_EQ(node->Out.Lane, 3u);
+    EXPECT_EQ(node->Kernel, 6u);
+    EXPECT_EQ(node->KeyWidth, 8u);
+    EXPECT_EQ(node->SumWidth, 16u);
+}
+
 TEST(GraphSpec, RowLayoutWidthKeepsInt32)
 {
     auto spec = FanOutSpec();
