@@ -487,7 +487,12 @@ void TBaseBehavior::Execute(TExecuteQuery&& req, TActorContext::TPtr& ctx)
             if (build->Answered.load(std::memory_order_relaxed)) {
                 return std::nullopt;
             }
-            return TQueryLowered{.Answer = LowerQuery(*build, text)};
+            // The lexer and the planner's checks throw; an exception here would end the process.
+            try {
+                return TQueryLowered{.Answer = LowerQuery(*build, text)};
+            } catch (const std::exception& e) {
+                return TQueryLowered{.Answer = std::unexpected(Error(e.what()))};
+            }
         });
     Parent->Become(&static_cast<TQueryActor*>(Parent)->LowerQuery);
 }

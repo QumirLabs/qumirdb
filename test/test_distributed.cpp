@@ -4918,6 +4918,25 @@ TEST(DistributedScheduler, QueryActorCancelledWhileItCompilesAnswersAtOnce) {
     EXPECT_FALSE(cluster.Worker(worker).LastRequest);
 }
 
+// The lexer throws on an unterminated comment: the query answers with the error,
+// and the node serves the next query.
+TEST(DistributedScheduler, QueryActorAnswersAnErrorThrownWhileItCompiles) {
+    TQueryCluster cluster;
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TDecimalsCompiler compiler;
+    std::vector<std::string> log;
+    const auto failed = cluster.Run(compiler, "/* unterminated", std::nullopt, log);
+    ASSERT_TRUE(failed);
+    ASSERT_FALSE(failed->Response);
+    EXPECT_NE(failed->Response.error().ToString().find("unterminated block comment"), std::string::npos)
+        << failed->Response.error().ToString();
+    const std::string next = "SELECT id, d9 FROM t WHERE id % 3 <> 0 ORDER BY id DESC LIMIT 10";
+    const auto answer = cluster.Run(compiler, next, std::nullopt, log);
+    ASSERT_TRUE(answer);
+    ASSERT_TRUE(answer->Response) << answer->Response.error().ToString();
+    EXPECT_EQ(*answer->Response, RunLocally(next, cluster.Settings));
+}
+
 // The plan of an answered query is freed on the compile thread, not with the actor.
 TEST(DistributedScheduler, QueryActorFreesItsPlanOnTheCompileThread) {
     TDecimalsCompiler compiler;
