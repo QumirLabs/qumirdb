@@ -269,7 +269,12 @@ struct TComputeActor : public IBehaviorActor {
                 if (stopped->load(std::memory_order_relaxed)) {
                     return std::nullopt;
                 }
-                return MakeGraph(message, tables, perf);
+                auto built = MakeGraph(message, tables, perf);
+                // An actor stopped during the build: its graph is freed here, not on the actor thread.
+                if (stopped->load(std::memory_order_relaxed)) {
+                    return std::nullopt;
+                }
+                return built;
             });
     }
 
@@ -505,7 +510,7 @@ struct TComputeActor : public IBehaviorActor {
     TActorId QueryActorId;
     // Between the graph message and its build from the compile thread.
     bool Building = false;
-    // Tells a build that has not started that the actor is gone.
+    // Tells the build that the actor is gone.
     std::shared_ptr<std::atomic<bool>> Stopped = std::make_shared<std::atomic<bool>>(false);
     // What peers send while the actor awaits its graph waits here until the sources are bound.
     std::vector<TDataChunk> EarlyChunks;
