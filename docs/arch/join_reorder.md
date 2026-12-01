@@ -31,10 +31,15 @@ best(A union B) = min over connected splits:
 A candidate join is estimated as the plan will estimate it ("Join cardinality"
 in [optimizations.md](optimizations.md)). The equalities form equivalence
 classes of columns, and the join has the keys that `ExtractEquiJoins` will give
-it: one pair for each class with columns in both subsets. Its residual is the
-other `WHERE` conjuncts over relations of both subsets and of no other
-relation, so a residual counts once, at the join that brings its relations
-together. The estimate reads the statistics of
+it: one pair for each class with columns in both subsets. The same classes
+define connectivity. For example, `a.k = b.k AND b.k = c.k` lets the search
+join `a` to `c` first on `a.k = c.k`. Every result of the inner join
+chain already satisfies that equality. Later joins still enforce the
+class equalities for all its columns.
+
+A candidate's residual contains the other `WHERE` conjuncts over relations
+of both subsets and of no other relation, so a residual counts once at
+the join that brings its relations together. The estimate reads the statistics of
 the two subplans, which depend on the joins inside them: a dimension key that a
 join with a filtered table has already selected is matched within the range
 of the fact it joins next. Fixed selectivities per relation pair cannot express
@@ -56,6 +61,15 @@ Algorithm for the Generation of Optimal Bushy Join Trees without Cross Products
 QDB uses a bounded subset search over that space, rather than the paper's full
 specialized pair-enumeration procedure. Disconnected components are planned
 separately and then cross-joined.
+
+Connectivity through implied equalities makes every pair of columns of a class
+an edge, which can enlarge the search sharply. The search counts the connected
+subset pairs it emits (`CsgCmpPairBudget`); when the count passes the budget, it
+restarts with only the written predicates as edges, which keeps the planning time
+bounded as before. This follows the idea of switching the search strategy by
+problem size in Neumann and Radke,
+[Adaptive Optimization of Very Large Join Queries (SIGMOD
+2018)](https://doi.org/10.1145/3183713.3183733).
 
 The greedy connected-order algorithm below remains the fallback when CBO is
 disabled, rows or key NDVs are missing, there are no equality edges, a component

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -53,14 +54,26 @@ public:
         const std::vector<TOperatorPtr>& leaves,
         const std::vector<TJoinEdge>& edges,
         const std::vector<NQumir::NAst::TExprPtr>& residuals,
-        TConstFolder& folder)
+        TConstFolder& folder,
+        bool impliedEdges,
+        size_t pairBudget)
         : Types_(types)
         , Leaves_(leaves)
         , N_(leaves.size())
         , Neighbors_(leaves.size(), 0)
         , Folder_(folder)
+        , PairBudget_(pairBudget)
     {
-        BuildGraph(edges, residuals);
+        BuildGraph(edges, residuals, impliedEdges);
+    }
+
+    // Set when Solve stopped after emitting more pairs than the budget.
+    bool OverBudget() const {
+        return OverBudget_;
+    }
+
+    size_t CsgCmpPairs() const {
+        return CsgCmpPairs_;
     }
 
     TOperatorPtr Solve() {
@@ -99,6 +112,10 @@ public:
                 if (!dp[s1].Tree || !dp[s2].Tree) {
                     continue; // a side is disconnected
                 }
+                if (++CsgCmpPairs_ > PairBudget_) {
+                    OverBudget_ = true;
+                    return nullptr;
+                }
                 const double jw = width[s1] + width[s2];
                 const double cost = EstimateJoinCost(
                     dp[s1].Cost,
@@ -130,7 +147,8 @@ public:
 private:
     void BuildGraph(
         const std::vector<TJoinEdge>& edges,
-        const std::vector<NQumir::NAst::TExprPtr>& residuals)
+        const std::vector<NQumir::NAst::TExprPtr>& residuals,
+        bool impliedEdges)
     {
         std::unordered_map<std::string, size_t> owner;
         for (size_t i = 0; i < N_; ++i) {
@@ -172,6 +190,20 @@ private:
             const size_t leaf = owner.at(column);
             Classes_[it->second].push_back({leaf, column, ColumnWidth(Leaves_[leaf], column)});
             EstimatedColumns_.insert(column);
+        }
+        // ExtractEquiJoins can connect any two members of a class, even
+        // before the subtree contains the columns that imply their equality.
+        for (const auto& members : Classes_) {
+            if (!impliedEdges) {
+                break;
+            }
+            TSubset leaves = 0;
+            for (const auto& member : members) {
+                leaves |= TSubset{1} << member.Leaf;
+            }
+            for (const auto& member : members) {
+                Neighbors_[member.Leaf] |= leaves & ~(TSubset{1} << member.Leaf);
+            }
         }
         for (const auto& predicate : residuals) {
             TSubset leaves = 0;
@@ -328,6 +360,9 @@ private:
     // classes and of the residuals. A subset's statistics keep only them.
     std::unordered_set<std::string> EstimatedColumns_;
     TConstFolder& Folder_;
+    size_t PairBudget_;
+    size_t CsgCmpPairs_ = 0;
+    bool OverBudget_ = false;
 };
 
 } // namespace
@@ -337,7 +372,8 @@ TOperatorPtr DpccpJoinOrder(
     const std::vector<TOperatorPtr>& leaves,
     const std::vector<TJoinEdge>& edges,
     const std::vector<NQumir::NAst::TExprPtr>& residuals,
-    TConstFolder& folder)
+    TConstFolder& folder,
+    TDpccpStats* stats)
 {
     if (leaves.empty()) {
         return nullptr;
@@ -348,7 +384,15 @@ TOperatorPtr DpccpJoinOrder(
     if (leaves.size() > MaxRelations) {
         return nullptr;
     }
-    return TDpccp(types, leaves, edges, residuals, folder).Solve();
+    TDpccp implied(types, leaves, edges, residuals, folder, true, CsgCmpPairBudget);
+    auto tree = implied.Solve();
+    if (stats) {
+        *stats = {.CsgCmpPairs = implied.CsgCmpPairs(), .FellBack = implied.OverBudget()};
+    }
+    if (!implied.OverBudget()) {
+        return tree;
+    }
+    return TDpccp(types, leaves, edges, residuals, folder, false, std::numeric_limits<size_t>::max()).Solve();
 }
 
 } // namespace NCbo

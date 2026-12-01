@@ -138,10 +138,6 @@ struct TModel {
         std::vector<std::set<std::string>> classes;
         std::vector<std::string> columns;
         for (const auto& e : edges) {
-            size_t a = owner.at(e.LeftCol);
-            size_t b = owner.at(e.RightCol);
-            Neighbors[a] |= TSubset{1} << b;
-            Neighbors[b] |= TSubset{1} << a;
             for (const auto& column : {e.LeftCol, e.RightCol}) {
                 if (std::ranges::find(columns, column) == columns.end()) {
                     columns.push_back(column);
@@ -169,6 +165,15 @@ struct TModel {
             }
             size_t leaf = owner.at(column);
             Classes[it->second].push_back({leaf, column, NQdb::ColumnWidth(Leaves[leaf], column)});
+        }
+        for (const auto& members : Classes) {
+            for (const auto& from : members) {
+                for (const auto& to : members) {
+                    if (from.Leaf != to.Leaf) {
+                        Neighbors[from.Leaf] |= TSubset{1} << to.Leaf;
+                    }
+                }
+            }
         }
         for (const auto& predicate : residuals) {
             TSubset mask = 0;
@@ -377,6 +382,58 @@ TEST(Cbo, ChainOptimal) {
     fx.Add({100, {{"d_a", 100}}});
     // a-b, b-c, a-d
     ExpectOptimal(fx, {{"a_id", "b_a"}, {"b_c", "c_id"}, {"a_id", "d_a"}});
+}
+
+TEST(Cbo, JoinsSmallInputsThroughAnImpliedEquality) {
+    TFixture fx;
+    fx.Add({100, {{"a_id", 100}}});
+    const auto fact = fx.Add({1'000'000, {{"b_id", 100'000}}});
+    fx.Add({50, {{"c_id", 50}}});
+    TConstFolder folder(TestTypes(), TestAnnotation());
+    const auto plan = NCbo::DpccpJoinOrder(TestTypes(), fx.Leaves,
+        {{"a_id", "b_id"}, {"b_id", "c_id"}}, {}, folder);
+    const auto join = TMaybeOp<TJoinOperator>(plan);
+    ASSERT_TRUE(join);
+    EXPECT_TRUE(join.Cast()->Left() == fact || join.Cast()->Right() == fact)
+        << "the two small inputs can join on a_id = c_id before reading the fact";
+}
+
+TEST(Cbo, ImpliedConnectivityStaysUnderTheBudget) {
+    TFixture fx;
+    fx.Add({100, {{"a_id", 100}}});
+    fx.Add({1'000'000, {{"b_id", 100'000}}});
+    fx.Add({50, {{"c_id", 50}}});
+    TConstFolder folder(TestTypes(), TestAnnotation());
+    NCbo::TDpccpStats stats;
+    ASSERT_NE(NCbo::DpccpJoinOrder(TestTypes(), fx.Leaves,
+        {{"a_id", "b_id"}, {"b_id", "c_id"}}, {}, folder, &stats), nullptr);
+    EXPECT_FALSE(stats.FellBack);
+    EXPECT_GT(stats.CsgCmpPairs, 0u);
+    EXPECT_LE(stats.CsgCmpPairs, NCbo::CsgCmpPairBudget);
+}
+
+TEST(Cbo, FallsBackToWrittenEdgesPastTheBudget) {
+    // Two classes over all 12 leaves make every pair of leaves an implied edge.
+    constexpr size_t n = NCbo::MaxRelations;
+    TFixture fx;
+    std::vector<NCbo::TJoinEdge> edges;
+    for (size_t i = 0; i < n; ++i) {
+        const auto id = std::to_string(i);
+        fx.Add({1000 + i, {{"k" + id, 100}, {"j" + id, 50}}});
+        if (i > 0) {
+            const auto prev = std::to_string(i - 1);
+            edges.push_back({"k" + prev, "k" + id});
+            edges.push_back({"j" + prev, "j" + id});
+        }
+    }
+    TConstFolder folder(TestTypes(), TestAnnotation());
+    NCbo::TDpccpStats stats;
+    const auto tree = NCbo::DpccpJoinOrder(TestTypes(), fx.Leaves, edges, {}, folder, &stats);
+    EXPECT_TRUE(stats.FellBack);
+    EXPECT_EQ(stats.CsgCmpPairs, NCbo::CsgCmpPairBudget + 1);
+    ASSERT_NE(tree, nullptr);
+    TModel model(fx.Leaves, edges, {});
+    EXPECT_EQ(model.Eval(tree).Mask, (TSubset{1} << n) - 1) << "the plan misses a relation";
 }
 
 TEST(Cbo, StarOptimal) {
