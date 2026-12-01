@@ -113,6 +113,7 @@ TEST(EngineSettings, OverridesReachTheirFields) {
              "aggregate:partial=false",
              "aggregate:table=row",
              "instrumentation:operators=true",
+             "instrumentation:actor_handlers=true",
              "late_materialization:enabled=false",
              "late_materialization:max_rows=9",
              "late_materialization:min_savings=3.5",
@@ -150,6 +151,7 @@ TEST(EngineSettings, OverridesReachTheirFields) {
     EXPECT_EQ(settings.Scheduler.Aggregate.Table, NScheduler::EAggregateTableKind::Row);
     EXPECT_TRUE(settings.Scheduler.Instrumentation.Operators);
     EXPECT_EQ(settings.Scheduler.Instrumentation.Output, &std::cerr);
+    EXPECT_TRUE(settings.ActorHandlerTimes);
     EXPECT_FALSE(settings.Optimizer.LateMaterialization.Enabled);
     EXPECT_EQ(settings.Optimizer.LateMaterialization.MaxOutputRows, 9u);
     EXPECT_EQ(settings.Optimizer.LateMaterialization.MinSavingsFactor, 3.5);
