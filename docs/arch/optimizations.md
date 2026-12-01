@@ -529,6 +529,21 @@ source u.parquet AS u (cost≈96)         source u.parquet AS u (cost≈32)
 
 `t` has three columns and only `a` survives; the scan cost drops fourfold.
 
+### 2.11 Count before an outer join
+
+For a left or right equi-join, a grouped `COUNT` of a column from the
+null-extended side can be computed per join key before joining. The optimizer
+uses this rewrite when the grouping columns come from the preserved side,
+all counts read a column of the other side, and the join has no residual
+predicate. It uses the input row and distinct-value estimates to require a
+fourfold reduction to pay for the additional aggregate and exchange.
+
+After the join, the original groups sum the attached counts. Each duplicate
+preserved row still contributes its own count and a NULL input value never
+contributes to `COUNT(column)`. If the sum is NULL because none of the rows
+matched, the final projection returns zero. The pass runs after join key
+extraction, key coercion and estimation of the pruned plan.
+
 ## 3. CTE phase
 
 Runs once after every plan (main plus each definition) has been optimized.
