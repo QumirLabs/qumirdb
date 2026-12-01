@@ -28,7 +28,8 @@ struct TGatewayActor : public IBehaviorActor {
         { }
 
         void Receive(TSpawnQueryActor&&, TBlob, TActorContext::TPtr ctx) {
-            auto* queryActor = TimeHandlers(HandlerTimes, "query", CreateQueryActor(CompilerFactory, Settings, Logger));
+            auto* queryActor = TimeHandlers(HandlerTimes, "query",
+                CreateQueryActor(CompilerFactory, Settings, Logger, HandlerTimes));
             auto queryActorId = ctx->Register(std::unique_ptr<IActor>(queryActor));
             Logger("Gateway: got request");
             ctx->Send<TSpawnQueryActorResponse>(ctx->Sender(), TSpawnQueryActorResponse{.ActorId = queryActorId});

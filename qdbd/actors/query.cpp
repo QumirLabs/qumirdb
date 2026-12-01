@@ -20,6 +20,7 @@
 
 #include "query.h"
 #include "collector.h"
+#include "handler_times.h"
 #include "qdb/compiler/query.h"
 #include "qumir/error.h"
 
@@ -50,6 +51,8 @@ uint64_t SelectedRows(const TRowSet& rows)
 }
 
 struct TQueryState {
+    // instrumentation:actor_handlers: counts the handlers of the collector.
+    THandlerTimes* HandlerTimes = nullptr;
     TActorId RespondTo;
     TActorId Collector;
     // Stopped when the query completes.
@@ -273,8 +276,8 @@ struct TQueryActor : public IBehaviorActor {
                 return;
             }
             const auto count = static_cast<uint32_t>(req.ActorIds.size());
-            State->Collector = ctx->Register(std::unique_ptr<IActor>(CreateActorsCollector(
-                ctx->Self(), std::move(req.ActorIds), count)));
+            State->Collector = ctx->Register(std::unique_ptr<IActor>(TimeHandlers(State->HandlerTimes, "collector",
+                CreateActorsCollector(ctx->Self(), std::move(req.ActorIds), count))));
             Parent->Become(&static_cast<TQueryActor*>(Parent)->WaitComputeActors);
         }
 
@@ -357,8 +360,9 @@ struct TQueryActor : public IBehaviorActor {
     TQueryActor(
         TCompilerFactory compilerFactory,
         NScheduler::TSettings settings,
-        std::function<void(const std::string&)> logger)
-        : State{.Compiler = compilerFactory(), .Settings = std::move(settings)}
+        std::function<void(const std::string&)> logger,
+        THandlerTimes* handlerTimes)
+        : State{.HandlerTimes = handlerTimes, .Compiler = compilerFactory(), .Settings = std::move(settings)}
         , StartQuery(&State, this, logger)
         , WaitComputeActors(&State, this, logger)
         , MonitorQuery(&State, this, logger)
@@ -403,9 +407,10 @@ void TBaseBehavior::Complete(const std::expected<std::string, NQumir::TError>& r
 NNet::NActors::IActor* CreateQueryActor(
     TCompilerFactory compilerFactory,
     NScheduler::TSettings settings,
-    std::function<void(const std::string&)> logger)
+    std::function<void(const std::string&)> logger,
+    THandlerTimes* handlerTimes)
 {
-    return new TQueryActor(std::move(compilerFactory), std::move(settings), logger);
+    return new TQueryActor(std::move(compilerFactory), std::move(settings), logger, handlerTimes);
 }
 
 } // namespace NRemote
