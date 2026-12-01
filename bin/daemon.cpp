@@ -6,6 +6,7 @@
 #include <coroio/all.hpp>
 #include <coroio/actors/actorsystem.hpp>
 #include <qdbd/http/router.h>
+#include <qdbd/actors/compile_thread.h>
 #include <qdbd/actors/gateway.h>
 #include <qdbd/actors/handler_times.h>
 #include <qdbd/actors/scheduler.h>
@@ -230,9 +231,14 @@ int RunDaemon(const TDaemonOptions& options, const char* pollerName)
         std::cerr << "[QumirDB] " << msg << "\n";
     };
 
+    // Declared after the actor system: it stops before the system and its actors go.
+    TCompileThread compile;
+    compile.Attach(myNodeId, sys);
+    resources->Compile = &compile;
+
     auto* times = resources->HandlerTimes;
     auto gatewayActorId = sys.RegisterWellKnown(TLocalActorId(EWellKnownActors::Gateway), IActor::TPtr(TimeHandlers(times, "gateway",
-        CreateGatewayActor(compilerFactory, EngineSettings.Scheduler, logger, times))));
+        CreateGatewayActor(compilerFactory, EngineSettings.Scheduler, compile, logger, times))));
     auto router = NHttp::CreateRouter(&sys, gatewayActorId);
 
     TWebServer<TSocket> server(std::move(*httpListenSocket), *router, logger);

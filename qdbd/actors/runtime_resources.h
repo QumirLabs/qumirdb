@@ -7,6 +7,7 @@
 #include <qdb/scheduler/impl/worker_pool.h>
 #include <qdb/scheduler/settings/settings.h>
 #include <qdbd/scheduler/graph_cleaner.h>
+#include <qdbd/actors/compile_thread.h>
 #include <qdbd/actors/handler_times.h>
 
 namespace NQdb {
@@ -30,6 +31,8 @@ struct TRuntimeResources {
     NScheduler::TWorkerPool Workers;
     // Destroys the graphs of stopped compute actors; null destroys them on the actor thread.
     std::shared_ptr<NScheduler::TGraphCleaner> GraphCleaner;
+    // Links the kernel images and builds the graphs of the compute actors that get one.
+    TCompileThread* Compile = nullptr;
     // instrumentation:actor_handlers: counts the handlers of the actors the node creates.
     THandlerTimes* HandlerTimes = nullptr;
 };

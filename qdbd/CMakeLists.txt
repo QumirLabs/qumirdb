@@ -2,6 +2,7 @@ add_library(qumirdb_remote
     serialization.cpp
     io_threads.cpp
     actors/collector.cpp
+    actors/compile_thread.cpp
     actors/compute.cpp
     actors/gateway.cpp
     actors/handler_times.cpp

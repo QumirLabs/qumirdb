@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <iostream>
 #include <chrono>
 #include <memory>
@@ -44,16 +45,52 @@ struct TRetiredGraph {
     TStates<NScheduler::TRuntimeFilterSourceState> FilterSourceStates;
 };
 
+// Links the kernel image of `message` and builds its graph, which its endpoints must fit.
+TGraphBuilt MakeGraph(TTaskGraphMessage& message, const std::shared_ptr<TTableCache>& tables, bool perf)
+{
+    TGraphBuilt built{.Endpoints = std::move(message.Endpoints)};
+    try {
+        const auto spec = NScheduler::DeserializeGraphSpec(message.Spec);
+        const auto image = DeserializeKernelImage(message.KernelImage);
+        std::vector<std::shared_ptr<TKernelSlot>> slots;
+        for (size_t i = 0; i < image.Entrypoints.size(); ++i) {
+            slots.push_back(std::make_shared<TKernelSlot>());
+        }
+        // An image without kernels has nothing to link.
+        if (!slots.empty()) {
+            LoadKernelImage(image, slots, perf);
+        }
+        // No sink: a compute actor's results leave through its remote sinks.
+        built.Graph = NScheduler::MaterializeGraph(spec, nullptr, std::move(slots), nullptr, tables);
+        built.Sealed = built.Graph->Seal(&built.Error);
+    } catch (const std::exception& e) {
+        built.Error = e.what();
+    }
+    if (built.Error.empty()) {
+        built.Error = NScheduler::ValidateEndpoints(built.Sealed, built.Endpoints);
+    }
+    if (!built.Error.empty()) {
+        // Freed here, off the actor thread.
+        built.Sealed = {};
+        built.Graph.reset();
+    }
+    return built;
+}
+
 struct TComputeActor : public IBehaviorActor {
-    struct TDefaultBehavior : public TBehavior<TDefaultBehavior, TTaskGraphMessage, TDataChunk, TDataConfirm, TFinish,
-        TFilterPartial, TWakeUp, TNotify>
+    struct TDefaultBehavior : public TBehavior<TDefaultBehavior, TTaskGraphMessage, TGraphBuilt, TDataChunk, TDataConfirm,
+        TFinish, TFilterPartial, TWakeUp, TNotify>
     {
         TDefaultBehavior(TComputeActor* parent)
             : Parent(parent)
         { }
 
         void Receive(TTaskGraphMessage&& message, TBlob, TActorContext::TPtr ctx) {
-            Parent->StartGraph(std::move(message), std::move(ctx));
+            Parent->BuildGraph(std::move(message), ctx);
+        }
+
+        void Receive(TGraphBuilt&& built, TBlob, TActorContext::TPtr ctx) {
+            Parent->StartGraph(std::move(built), std::move(ctx));
         }
 
         void Receive(TDataChunk&& message, TBlob, TActorContext::TPtr ctx) {
@@ -178,6 +215,7 @@ struct TComputeActor : public IBehaviorActor {
     }
 
     void ReleaseSlot() {
+        Stopped->store(true, std::memory_order_relaxed);
         // The scheduler runs on Resources->Workers, so it is stopped while they exist.
         if (Resources) {
             StopScheduler();
@@ -206,45 +244,40 @@ struct TComputeActor : public IBehaviorActor {
         }));
     }
 
-    void StartGraph(TTaskGraphMessage&& message, TActorContext::TPtr ctx) {
+    // The compile thread links the image and builds the graph, while the actor keeps what its peers send.
+    void BuildGraph(TTaskGraphMessage&& message, TActorContext::TPtr& ctx) {
         // A compute actor runs one graph.
-        if (Scheduler) {
+        if (Building || Scheduler) {
             ctx->Send<TComputeError>(ctx->Sender(), TComputeError{.Message = "graph is already started"});
             return;
         }
         QueryActorId = ctx->Sender();
-        std::unique_ptr<NScheduler::TTaskGraph> graph;
-        NScheduler::TSealedTaskGraph sealed;
-        std::string error;
-        try {
-            const auto spec = NScheduler::DeserializeGraphSpec(message.Spec);
-            const auto image = DeserializeKernelImage(message.KernelImage);
-            std::vector<std::shared_ptr<TKernelSlot>> slots;
-            for (size_t i = 0; i < image.Entrypoints.size(); ++i) {
-                slots.push_back(std::make_shared<TKernelSlot>());
-            }
-            // An image without kernels has nothing to link.
-            if (!slots.empty()) {
-                LoadKernelImage(image, slots, Resources->PerfJit);
-            }
-            // No sink: a compute actor's results leave through its remote sinks.
-            graph = NScheduler::MaterializeGraph(
-                spec, nullptr, std::move(slots), nullptr, Resources->Tables);
-            sealed = graph->Seal(&error);
-        } catch (const std::exception& e) {
-            error = e.what();
-        }
-        if (error.empty()) {
-            error = NScheduler::ValidateEndpoints(sealed, message.Endpoints);
-        }
-        if (!error.empty()) {
-            SendError(ctx, "cannot start graph: " + error);
+        Building = true;
+        Resources->Compile->Run<TGraphBuilt>(ctx->Self(),
+            [message = std::move(message), tables = Resources->Tables, perf = Resources->PerfJit, stopped = Stopped]()
+                mutable -> std::optional<TGraphBuilt> {
+                if (stopped->load(std::memory_order_relaxed)) {
+                    return std::nullopt;
+                }
+                auto built = MakeGraph(message, tables, perf);
+                // An actor stopped during the build: its graph is freed here, not on the actor thread.
+                if (stopped->load(std::memory_order_relaxed)) {
+                    return std::nullopt;
+                }
+                return built;
+            });
+    }
+
+    void StartGraph(TGraphBuilt&& built, TActorContext::TPtr ctx) {
+        Building = false;
+        if (!built.Error.empty()) {
+            SendError(ctx, "cannot start graph: " + built.Error);
             return;
         }
-        OwnedGraph = std::move(graph);
-        Graph = sealed;
+        OwnedGraph = std::move(built.Graph);
+        Graph = built.Sealed;
         auto count = [&](ERemoteEndpointKind kind) {
-            return static_cast<size_t>(std::ranges::count(message.Endpoints, kind, &TRemoteEndpoint::Kind));
+            return static_cast<size_t>(std::ranges::count(built.Endpoints, kind, &TRemoteEndpoint::Kind));
         };
         // CTE sinks and sources move their batches as remote sinks and sources do.
         ActorChannel = std::make_unique<NScheduler::TActorNotificationChannel>(
@@ -252,7 +285,7 @@ struct TComputeActor : public IBehaviorActor {
             count(ERemoteEndpointKind::Sink) + count(ERemoteEndpointKind::CteSink),
             count(ERemoteEndpointKind::Source) + count(ERemoteEndpointKind::CteSource),
             count(ERemoteEndpointKind::FilterSink));
-        for (const auto& endpoint : message.Endpoints) {
+        for (const auto& endpoint : built.Endpoints) {
             auto* node = Graph.ExternalNode(endpoint.Id);
             switch (endpoint.Kind) {
                 case ERemoteEndpointKind::Source:
@@ -312,9 +345,14 @@ struct TComputeActor : public IBehaviorActor {
         }(ActorChannel.get(), std::move(ctx));
     }
 
+    // A peer may send before this actor gets its graph or while the graph is built.
+    bool AwaitsGraph() const {
+        return !QueryActorId || Building;
+    }
+
     // A chunk that is not pushed releases its rows itself.
     void OnDataChunk(TDataChunk&& chunk, TActorContext::TPtr& ctx) {
-        if (!QueryActorId) {
+        if (AwaitsGraph()) {
             EarlyChunks.push_back(std::move(chunk));
             return;
         }
@@ -338,7 +376,7 @@ struct TComputeActor : public IBehaviorActor {
     }
 
     void OnFinish(const TFinish& finish, TActorContext::TPtr& ctx) {
-        if (!QueryActorId) {
+        if (AwaitsGraph()) {
             EarlyFinishes.push_back(finish);
             return;
         }
@@ -353,7 +391,7 @@ struct TComputeActor : public IBehaviorActor {
     }
 
     void OnFilterPartial(TFilterPartial&& message, TActorContext::TPtr& ctx) {
-        if (!QueryActorId) {
+        if (AwaitsGraph()) {
             EarlyFilterPartials.push_back(std::move(message));
             return;
         }
@@ -460,8 +498,11 @@ struct TComputeActor : public IBehaviorActor {
     TStates<NScheduler::TRuntimeFilterSourceState> FilterSourceStates;
     TVoidSuspendedTask NotificationTask;
     TActorId QueryActorId;
-    // A peer may send before this actor gets its graph, which sets QueryActorId;
-    // its chunks, finishes and filter partials wait here until the sources are bound.
+    // Between the graph message and its build from the compile thread.
+    bool Building = false;
+    // Tells the build that the actor is gone.
+    std::shared_ptr<std::atomic<bool>> Stopped = std::make_shared<std::atomic<bool>>(false);
+    // What peers send while the actor awaits its graph waits here until the sources are bound.
     std::vector<TDataChunk> EarlyChunks;
     std::vector<TFinish> EarlyFinishes;
     std::vector<TFilterPartial> EarlyFilterPartials;

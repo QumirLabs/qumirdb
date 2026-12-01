@@ -11,6 +11,7 @@
 #include <qdb/scheduler/spec/graph_spec.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <limits>
 #include <memory>
@@ -50,14 +51,9 @@ uint64_t SelectedRows(const TRowSet& rows)
         [](uint8_t keep) { return keep != 0; }));
 }
 
-struct TQueryState {
-    // instrumentation:actor_handlers: counts the handlers of the collector.
-    THandlerTimes* HandlerTimes = nullptr;
-    TActorId RespondTo;
-    TActorId Collector;
-    // Stopped when the query completes.
-    std::vector<TActorId> ComputeActors;
-
+// What the compile thread builds for a query, and frees: a job owns it while it runs,
+// and the actor reads it once the job's message comes.
+struct TQueryBuild {
     // Owns the table sources the lowered plan reads: declared before Lowered.
     std::unique_ptr<NCompiler::TQueryCompiler> Compiler;
     NScheduler::TSettings Settings;
@@ -66,9 +62,144 @@ struct TQueryState {
     NScheduler::TSealedTaskGraph Sealed;
     // The sink keeps a reference to the schema.
     TSchema Schema;
+    TQueryTiming Timing;
+    // Set by the answer: a job that has not started skips its work.
+    std::atomic<bool> Answered = false;
+};
+
+NQumir::TError Error(std::string message)
+{
+    return NQumir::TError(NQumir::TLocation{}, std::move(message));
+}
+
+// The rows leave the graph through a remote sink to the query actor.
+void Lower(TQueryBuild& build, const NCompiler::TPreparedQuery& query)
+{
+    auto& lowered = build.Lowered.emplace(NScheduler::LowerPlanToGraph(
+        query.Plan, query.Types, build.Settings, nullptr, query.Annotation));
+    lowered.Graph->MarkExternal(NScheduler::AttachRemoteSink(lowered), ResultSinkId);
+    std::string error;
+    build.Sealed = lowered.Graph->Seal(&error);
+    if (!build.Sealed) {
+        throw std::runtime_error(error);
+    }
+    for (const auto& [name, type] : static_cast<const NQumir::NAst::TStructType&>(*lowered.OutputType).Fields) {
+        build.Schema.Columns.push_back({.Name = name, .Type = type});
+    }
+}
+
+// Parses, plans and lowers `text` into `build`; returns the answer of a query that ends here.
+std::optional<std::expected<std::string, NQumir::TError>> LowerQuery(TQueryBuild& build, const std::string& text)
+{
+    std::istringstream input(text);
+    auto parseResult = build.Compiler->Parse(input);
+    if (!parseResult) {
+        return std::unexpected(parseResult.error());
+    }
+    const auto planStart = TClock::now();
+    if (parseResult->Explain) {
+        std::ostringstream explainOutput;
+        for (auto& statement : parseResult.value().Statements) {
+            auto prepareResult = build.Compiler->Prepare(statement, parseResult->Explain);
+            if (!prepareResult) {
+                return std::unexpected(prepareResult.error());
+            }
+            NCompiler::Explain(explainOutput, prepareResult->value().Plan, NCompiler::EExplainMode::Text);
+        }
+        return explainOutput.str();
+    }
+
+    std::optional<NCompiler::TPreparedQuery> query;
+    for (auto& statement : parseResult->Statements) {
+        auto prepared = build.Compiler->Prepare(statement);
+        if (!prepared) {
+            return std::unexpected(prepared.error());
+        }
+        if (!*prepared) {
+            continue;
+        }
+        if (query) {
+            return std::unexpected(Error("distributed execution runs one SELECT statement"));
+        }
+        query = std::move(**prepared);
+    }
+    if (!query) {
+        return std::unexpected(Error("no SELECT statement to run"));
+    }
+    build.Timing.Planning = Seconds(planStart);
+    try {
+        const auto buildStart = TClock::now();
+        Lower(build, *query);
+        build.Timing.KernelBuild = Seconds(buildStart);
+    } catch (const std::exception& e) {
+        return std::unexpected(Error(e.what()));
+    }
+    return std::nullopt;
+}
+
+// Splits the graph into one fragment per compute actor (fewer when the
+// graph is small): fragment c runs on actors[c].
+std::vector<TTaskGraphMessage> SplitGraph(TQueryBuild& build, const std::vector<TActorId>& actors, TActorId self)
+{
+    const auto buildStart = TClock::now();
+    auto& lowered = *build.Lowered;
+    NScheduler::TPartitioner partitioner(build.Sealed, static_cast<int>(actors.size()));
+    partitioner.Do();
+    const auto split = NScheduler::ApplySplit(lowered, partitioner.TakePlan());
+    const auto fragments = NScheduler::ExtractFragmentSpecs(lowered);
+    build.Timing.KernelBuild += Seconds(buildStart);
+    const auto jitStart = TClock::now();
+    const auto image = SerializeKernelImage(CompileKernelImage(
+        lowered.Kernels, *lowered.Annotation.Modules, build.Settings.Kernel.Backend,
+        build.Settings.Jit.CacheDir));
+    build.Timing.JitLLVM = Seconds(jitStart);
+    std::vector<TTaskGraphMessage> messages(fragments.size());
+    for (size_t i = 0; i < fragments.size(); ++i) {
+        messages[i].Spec = NScheduler::SerializeGraphSpec(fragments[i]);
+        messages[i].KernelImage = image;
+        for (const auto& external : fragments[i].Externals) {
+            if (external.Id == ResultSinkId) {
+                messages[i].Endpoints.push_back({
+                    .Id = ResultSinkId, .Kind = ERemoteEndpointKind::Sink, .PeerActor = self});
+            }
+        }
+    }
+    std::unordered_map<const NScheduler::TTaskNode*, uint64_t> ids;
+    for (const auto& external : lowered.Graph->Externals()) {
+        ids.emplace(external.Node, external.Id);
+    }
+    // The colors are dense, so the fragment of color c is Graphs()[c].
+    for (const auto& cut : split.Cuts()) {
+        const auto sink = ids.at(cut.Sink);
+        const auto source = ids.at(cut.Source);
+        auto sinkKind = ERemoteEndpointKind::FilterSink;
+        auto sourceKind = ERemoteEndpointKind::FilterSource;
+        if (cut.Kind == NScheduler::ETaskEdgeKind::Rowset) {
+            const bool cte = std::holds_alternative<NScheduler::TCteSinkNode>(
+                lowered.NodeSpecs[cut.Sink->ExecutionSlot]->Body);
+            sinkKind = cte ? ERemoteEndpointKind::CteSink : ERemoteEndpointKind::Sink;
+            sourceKind = cte ? ERemoteEndpointKind::CteSource : ERemoteEndpointKind::Source;
+        }
+        messages[cut.SinkColor].Endpoints.push_back({
+            .Id = sink, .Kind = sinkKind, .PeerActor = actors[cut.SourceColor], .PeerTaskId = source});
+        messages[cut.SourceColor].Endpoints.push_back({
+            .Id = source, .Kind = sourceKind, .PeerActor = actors[cut.SinkColor], .PeerTaskId = sink});
+    }
+    return messages;
+}
+
+struct TQueryState {
+    TCompileThread* Compile = nullptr;
+    // instrumentation:actor_handlers: counts the handlers of the collector.
+    THandlerTimes* HandlerTimes = nullptr;
+    TActorId RespondTo;
+    TActorId Collector;
+    // Stopped when the query completes.
+    std::vector<TActorId> ComputeActors;
+    // Shared with the compile job in flight; outlives Sink, which reads its schema.
+    std::shared_ptr<TQueryBuild> Build;
     std::ostringstream Out;
     std::unique_ptr<TCsvSink> Sink;
-    TQueryTiming Timing;
     TClock::time_point ExecuteStart;
     // Set by a cancel that comes while the collector gathers the compute actors.
     bool Cancelled = false;
@@ -87,12 +218,13 @@ struct TBaseBehavior {
         Logger(str.str());
     }
 
-    // The one answer of the query; defined after TQueryActor, whose terminal behavior it takes.
+    // The one answer of the query. It and the steps below are defined after TQueryActor,
+    // whose behaviors they take.
     void Complete(const std::expected<std::string, NQumir::TError>& res, TActorContext::TPtr& ctx, bool unavailable = false,
         std::optional<TQueryTiming> timing = std::nullopt);
 
     void Fail(std::string message, TActorContext::TPtr& ctx) {
-        Complete(std::unexpected(NQumir::TError(NQumir::TLocation{}, std::move(message))), ctx);
+        Complete(std::unexpected(Error(std::move(message))), ctx);
     }
 
     void Cancel(TActorContext::TPtr& ctx) {
@@ -100,156 +232,23 @@ struct TBaseBehavior {
         Fail("query cancelled: nobody waits for the answer", ctx);
     }
 
-    void Execute(TExecuteQuery& req, TActorContext::TPtr& ctx) {
-        Logger("Query: compiling");
-        State->RespondTo = ctx->Sender();
-        std::istringstream input(req.Query);
-        auto parseResult = State->Compiler->Parse(input);
-        if (!parseResult) {
-            Complete(std::unexpected(parseResult.error()), ctx);
-            return;
-        }
-        const auto planStart = TClock::now();
-        if (parseResult->Explain) {
-            std::ostringstream explainOutput;
-            for (auto& statement : parseResult.value().Statements) {
-                auto prepareResult = State->Compiler->Prepare(statement, parseResult->Explain);
-                if (!prepareResult) {
-                    Complete(std::unexpected(prepareResult.error()), ctx);
-                    return;
-                }
-                NCompiler::Explain(explainOutput, prepareResult->value().Plan, NCompiler::EExplainMode::Text);
-            }
-            Complete(explainOutput.str(), ctx);
-            return;
-        }
+    // The compile thread lowers the query, while the actor takes other messages, such as a cancel.
+    void Execute(TExecuteQuery&& req, TActorContext::TPtr& ctx);
 
-        std::optional<NCompiler::TPreparedQuery> query;
-        for (auto& statement : parseResult->Statements) {
-            auto prepared = State->Compiler->Prepare(statement);
-            if (!prepared) {
-                Complete(std::unexpected(prepared.error()), ctx);
-                return;
-            }
-            if (!*prepared) {
-                continue;
-            }
-            if (query) {
-                Fail("distributed execution runs one SELECT statement", ctx);
-                return;
-            }
-            query = std::move(**prepared);
-        }
-        if (!query) {
-            Fail("no SELECT statement to run", ctx);
-            return;
-        }
-        State->Timing.Planning = Seconds(planStart);
-        if (req.PlanWidth) {
-            State->Settings.Scheduler.WorkerCount = *req.PlanWidth;
-        }
-        Logger("Query: lowering for " + std::to_string(State->Settings.Scheduler.WorkerCount) + " workers");
-        try {
-            const auto buildStart = TClock::now();
-            Lower(*query);
-            State->Timing.KernelBuild = Seconds(buildStart);
-        } catch (const std::exception& e) {
-            Fail(e.what(), ctx);
-            return;
-        }
-        // One compute actor per live node: the scheduler caps the count at the node count.
-        ctx->Send<TSpawnComputeActor>(
-            WellKnownActorId(EWellKnownActors::Scheduler, ctx->Self().NodeId()),
-            TSpawnComputeActor{.Count = std::numeric_limits<uint32_t>::max()});
-    }
+    // The compile thread splits the graph over `actorIds` and builds its kernel image.
+    void Split(std::vector<TActorId> actorIds, TActorContext::TPtr& ctx);
 
-    // The rows leave the graph through a remote sink to this actor.
-    void Lower(const NCompiler::TPreparedQuery& query) {
-        auto& lowered = State->Lowered.emplace(NScheduler::LowerPlanToGraph(
-            query.Plan, query.Types, State->Settings, nullptr, query.Annotation));
-        lowered.Graph->MarkExternal(NScheduler::AttachRemoteSink(lowered), ResultSinkId);
-        std::string error;
-        State->Sealed = lowered.Graph->Seal(&error);
-        if (!State->Sealed) {
-            throw std::runtime_error(error);
-        }
-        for (const auto& [name, type] : static_cast<const NQumir::NAst::TStructType&>(*lowered.OutputType).Fields) {
-            State->Schema.Columns.push_back({.Name = name, .Type = type});
-        }
-        State->Sink = std::make_unique<TCsvSink>(State->Schema, State->Out);
-    }
-
-    // Splits the graph into one fragment per compute actor (fewer when the
-    // graph is small): fragment c runs on actors[c].
-    std::vector<TTaskGraphMessage> SplitGraph(const std::vector<TActorId>& actors, TActorId self) {
-        const auto buildStart = TClock::now();
-        auto& lowered = *State->Lowered;
-        NScheduler::TPartitioner partitioner(State->Sealed, static_cast<int>(actors.size()));
-        partitioner.Do();
-        const auto split = NScheduler::ApplySplit(lowered, partitioner.TakePlan());
-        const auto fragments = NScheduler::ExtractFragmentSpecs(lowered);
-        State->Timing.KernelBuild += Seconds(buildStart);
-        const auto jitStart = TClock::now();
-        const auto image = SerializeKernelImage(CompileKernelImage(
-            lowered.Kernels, *lowered.Annotation.Modules, State->Settings.Kernel.Backend,
-            State->Settings.Jit.CacheDir));
-        State->Timing.JitLLVM = Seconds(jitStart);
-        std::vector<TTaskGraphMessage> messages(fragments.size());
-        for (size_t i = 0; i < fragments.size(); ++i) {
-            messages[i].Spec = NScheduler::SerializeGraphSpec(fragments[i]);
-            messages[i].KernelImage = image;
-            for (const auto& external : fragments[i].Externals) {
-                if (external.Id == ResultSinkId) {
-                    messages[i].Endpoints.push_back({
-                        .Id = ResultSinkId, .Kind = ERemoteEndpointKind::Sink, .PeerActor = self});
-                }
-            }
-        }
-        std::unordered_map<const NScheduler::TTaskNode*, uint64_t> ids;
-        for (const auto& external : lowered.Graph->Externals()) {
-            ids.emplace(external.Node, external.Id);
-        }
-        // The colors are dense, so the fragment of color c is Graphs()[c].
-        for (const auto& cut : split.Cuts()) {
-            const auto sink = ids.at(cut.Sink);
-            const auto source = ids.at(cut.Source);
-            auto sinkKind = ERemoteEndpointKind::FilterSink;
-            auto sourceKind = ERemoteEndpointKind::FilterSource;
-            if (cut.Kind == NScheduler::ETaskEdgeKind::Rowset) {
-                const bool cte = std::holds_alternative<NScheduler::TCteSinkNode>(
-                    lowered.NodeSpecs[cut.Sink->ExecutionSlot]->Body);
-                sinkKind = cte ? ERemoteEndpointKind::CteSink : ERemoteEndpointKind::Sink;
-                sourceKind = cte ? ERemoteEndpointKind::CteSource : ERemoteEndpointKind::Source;
-            }
-            messages[cut.SinkColor].Endpoints.push_back({
-                .Id = sink, .Kind = sinkKind, .PeerActor = actors[cut.SourceColor], .PeerTaskId = source});
-            messages[cut.SourceColor].Endpoints.push_back({
-                .Id = source, .Kind = sourceKind, .PeerActor = actors[cut.SinkColor], .PeerTaskId = sink});
-        }
-        return messages;
-    }
-
-    // Returns whether the fragments are sent; otherwise the query is completed.
-    bool StartGraph(const std::vector<TActorId>& actorIds, TActorContext::TPtr& ctx) {
-        State->ComputeActors = actorIds;
-        std::vector<TTaskGraphMessage> messages;
-        try {
-            messages = SplitGraph(actorIds, ctx->Self());
-        } catch (const std::exception& e) {
-            Fail(std::string("cannot start the query: ") + e.what(), ctx);
-            return false;
-        }
+    void StartFragments(std::vector<TTaskGraphMessage>& messages, TActorContext::TPtr& ctx) {
         // The actors past the fragments have nothing to run.
-        for (size_t i = messages.size(); i < actorIds.size(); ++i) {
-            ctx->Send<TPoison>(actorIds[i], TPoison{});
+        for (size_t i = messages.size(); i < State->ComputeActors.size(); ++i) {
+            ctx->Send<TPoison>(State->ComputeActors[i], TPoison{});
         }
         State->ComputeActors.resize(messages.size());
         State->ExecuteStart = TClock::now();
         for (size_t i = 0; i < messages.size(); ++i) {
-            ctx->Send<TTaskGraphMessage>(actorIds[i], std::move(messages[i]));
+            ctx->Send<TTaskGraphMessage>(State->ComputeActors[i], std::move(messages[i]));
         }
         Logger("Query: started " + std::to_string(messages.size()) + " fragments");
-        return true;
     }
 
     TQueryState* State;
@@ -259,15 +258,55 @@ struct TBaseBehavior {
 
 struct TQueryActor : public IBehaviorActor {
     struct TStartQuery : public TBaseBehavior,
-        public TBehavior<TStartQuery, TExecuteQuery, TSpawnComputeActorResponse, TCancelQuery>
+        public TBehavior<TStartQuery, TExecuteQuery, TCancelQuery>
     {
         TStartQuery(TQueryState* state, IBehaviorActor* parent, std::function<void(const std::string&)> logger)
             : TBaseBehavior(state, parent, logger)
         { }
 
         void Receive(TExecuteQuery&& req, TBlob, TActorContext::TPtr ctx) {
-            Execute(req, ctx);
+            Execute(std::move(req), ctx);
         }
+
+        void Receive(TCancelQuery&&, TBlob, TActorContext::TPtr ctx) {
+            Cancel(ctx);
+        }
+    };
+
+    struct TLowerQuery : public TBaseBehavior,
+        public TBehavior<TLowerQuery, TQueryLowered, TCancelQuery>
+    {
+        TLowerQuery(TQueryState* state, IBehaviorActor* parent, std::function<void(const std::string&)> logger)
+            : TBaseBehavior(state, parent, logger)
+        { }
+
+        void Receive(TQueryLowered&& lowered, TBlob, TActorContext::TPtr ctx) {
+            if (lowered.Answer) {
+                Complete(*lowered.Answer, ctx);
+                return;
+            }
+            const auto& build = *State->Build;
+            Logger("Query: lowered for " + std::to_string(build.Settings.Scheduler.WorkerCount) + " workers");
+            State->Sink = std::make_unique<TCsvSink>(build.Schema, State->Out);
+            // One compute actor per live node: the scheduler caps the count at the node count.
+            ctx->Send<TSpawnComputeActor>(
+                WellKnownActorId(EWellKnownActors::Scheduler, ctx->Self().NodeId()),
+                TSpawnComputeActor{.Count = std::numeric_limits<uint32_t>::max()});
+            Parent->Become(&static_cast<TQueryActor*>(Parent)->PlaceQuery);
+        }
+
+        // A job that has not started skips its work; the message of a running one meets the terminal behavior.
+        void Receive(TCancelQuery&&, TBlob, TActorContext::TPtr ctx) {
+            Cancel(ctx);
+        }
+    };
+
+    struct TPlaceQuery : public TBaseBehavior,
+        public TBehavior<TPlaceQuery, TSpawnComputeActorResponse, TCancelQuery>
+    {
+        TPlaceQuery(TQueryState* state, IBehaviorActor* parent, std::function<void(const std::string&)> logger)
+            : TBaseBehavior(state, parent, logger)
+        { }
 
         // The scheduler's live nodes: one compute actor on each.
         void Receive(TSpawnComputeActorResponse&& req, TBlob, TActorContext::TPtr ctx) {
@@ -306,14 +345,34 @@ struct TQueryActor : public IBehaviorActor {
                 Cancel(ctx);
                 return;
             }
-            if (StartGraph(response.ActorIds, ctx)) {
-                Parent->Become(&static_cast<TQueryActor*>(Parent)->MonitorQuery);
-            }
+            Split(std::move(response.ActorIds), ctx);
         }
 
         // Stopping now would leave the actors of the replies still on their way.
         void Receive(TCancelQuery&&, TBlob, TActorContext::TPtr) {
             State->Cancelled = true;
+        }
+    };
+
+    struct TSplitQuery : public TBaseBehavior,
+        public TBehavior<TSplitQuery, TQueryFragments, TCancelQuery>
+    {
+        TSplitQuery(TQueryState* state, IBehaviorActor* parent, std::function<void(const std::string&)> logger)
+            : TBaseBehavior(state, parent, logger)
+        { }
+
+        void Receive(TQueryFragments&& split, TBlob, TActorContext::TPtr ctx) {
+            if (!split.Fragments) {
+                Fail("cannot start the query: " + split.Fragments.error(), ctx);
+                return;
+            }
+            StartFragments(*split.Fragments, ctx);
+            Parent->Become(&static_cast<TQueryActor*>(Parent)->MonitorQuery);
+        }
+
+        // The compute actors are known: the answer stops them.
+        void Receive(TCancelQuery&&, TBlob, TActorContext::TPtr ctx) {
+            Cancel(ctx);
         }
     };
 
@@ -330,7 +389,7 @@ struct TQueryActor : public IBehaviorActor {
             try {
                 for (const auto& rowSet : chunk.RowSets) {
                     State->Sink->Write(rowSet);
-                    State->Timing.Rows += SelectedRows(rowSet);
+                    State->Build->Timing.Rows += SelectedRows(rowSet);
                 }
             } catch (const std::exception& e) {
                 Fail(e.what(), ctx);
@@ -341,8 +400,9 @@ struct TQueryActor : public IBehaviorActor {
 
         void Receive(TFinish&&, TBlob, TActorContext::TPtr ctx) {
             State->Sink->Flush();
-            State->Timing.Execute = Seconds(State->ExecuteStart);
-            Complete(State->Out.str(), ctx, false, State->Timing);
+            auto& timing = State->Build->Timing;
+            timing.Execute = Seconds(State->ExecuteStart);
+            Complete(State->Out.str(), ctx, false, timing);
         }
 
         void Receive(TComputeStatus&&, TBlob, TActorContext::TPtr) {
@@ -360,13 +420,19 @@ struct TQueryActor : public IBehaviorActor {
     TQueryActor(
         TCompilerFactory compilerFactory,
         NScheduler::TSettings settings,
+        TCompileThread& compile,
         std::function<void(const std::string&)> logger,
         THandlerTimes* handlerTimes)
-        : State{.HandlerTimes = handlerTimes, .Compiler = compilerFactory(), .Settings = std::move(settings)}
+        : State{.Compile = &compile, .HandlerTimes = handlerTimes, .Build = std::make_shared<TQueryBuild>()}
         , StartQuery(&State, this, logger)
+        , LowerQuery(&State, this, logger)
+        , PlaceQuery(&State, this, logger)
         , WaitComputeActors(&State, this, logger)
+        , SplitQuery(&State, this, logger)
         , MonitorQuery(&State, this, logger)
     {
+        State.Build->Compiler = compilerFactory();
+        State.Build->Settings = std::move(settings);
         Become(&StartQuery);
     }
 
@@ -378,16 +444,65 @@ struct TQueryActor : public IBehaviorActor {
         }
     };
 
+    // On TPoison only: at shutdown the compile thread stops first, and the system frees its actors itself.
+    void BeforeUnregister(TActorContext::TPtr) override {
+        State.Sink.reset();
+        State.Compile->Free(std::move(State.Build));
+    }
+
     TQueryState State;
     TStartQuery StartQuery;
+    TLowerQuery LowerQuery;
+    TPlaceQuery PlaceQuery;
     TWaitComputeActors WaitComputeActors;
+    TSplitQuery SplitQuery;
     TMonitorQuery MonitorQuery;
     TCompleted Completed;
 };
 
+void TBaseBehavior::Execute(TExecuteQuery&& req, TActorContext::TPtr& ctx)
+{
+    Logger("Query: compiling");
+    State->RespondTo = ctx->Sender();
+    if (req.PlanWidth) {
+        State->Build->Settings.Scheduler.WorkerCount = *req.PlanWidth;
+    }
+    State->Compile->Run<TQueryLowered>(ctx->Self(),
+        [build = State->Build, text = std::move(req.Query)]() -> std::optional<TQueryLowered> {
+            if (build->Answered.load(std::memory_order_relaxed)) {
+                return std::nullopt;
+            }
+            // The lexer and the planner's checks throw; an exception here would end the process.
+            try {
+                return TQueryLowered{.Answer = LowerQuery(*build, text)};
+            } catch (const std::exception& e) {
+                return TQueryLowered{.Answer = std::unexpected(Error(e.what()))};
+            }
+        });
+    Parent->Become(&static_cast<TQueryActor*>(Parent)->LowerQuery);
+}
+
+void TBaseBehavior::Split(std::vector<TActorId> actorIds, TActorContext::TPtr& ctx)
+{
+    State->ComputeActors = actorIds;
+    State->Compile->Run<TQueryFragments>(ctx->Self(),
+        [build = State->Build, actorIds = std::move(actorIds), self = ctx->Self()]() -> std::optional<TQueryFragments> {
+            if (build->Answered.load(std::memory_order_relaxed)) {
+                return std::nullopt;
+            }
+            try {
+                return TQueryFragments{.Fragments = SplitGraph(*build, actorIds, self)};
+            } catch (const std::exception& e) {
+                return TQueryFragments{.Fragments = std::unexpected(std::string(e.what()))};
+            }
+        });
+    Parent->Become(&static_cast<TQueryActor*>(Parent)->SplitQuery);
+}
+
 void TBaseBehavior::Complete(const std::expected<std::string, NQumir::TError>& res, TActorContext::TPtr& ctx,
     bool unavailable, std::optional<TQueryTiming> timing)
 {
+    State->Build->Answered.store(true, std::memory_order_relaxed);
     // The reply goes first; the stops to other nodes leave with the network drain after this pass.
     ctx->Send<TExecuteQueryResponse>(State->RespondTo, TExecuteQueryResponse {
         .Response = res,
@@ -407,10 +522,11 @@ void TBaseBehavior::Complete(const std::expected<std::string, NQumir::TError>& r
 NNet::NActors::IActor* CreateQueryActor(
     TCompilerFactory compilerFactory,
     NScheduler::TSettings settings,
+    TCompileThread& compile,
     std::function<void(const std::string&)> logger,
     THandlerTimes* handlerTimes)
 {
-    return new TQueryActor(std::move(compilerFactory), std::move(settings), logger, handlerTimes);
+    return new TQueryActor(std::move(compilerFactory), std::move(settings), compile, logger, handlerTimes);
 }
 
 } // namespace NRemote
