@@ -67,21 +67,6 @@ struct TQueryBuild {
     std::atomic<bool> Answered = false;
 };
 
-// Internal to this actor: the compile thread's answers to its jobs.
-// The plan is lowered into the build, or the query ends with Answer, the EXPLAIN text or the error.
-struct TQueryLowered {
-    static constexpr TMessageId MessageId = 1100;
-    using LocalMessage = void;
-    std::optional<std::expected<std::string, NQumir::TError>> Answer;
-};
-
-// One graph message per fragment, or why the graph cannot be split.
-struct TQueryFragments {
-    static constexpr TMessageId MessageId = 1101;
-    using LocalMessage = void;
-    std::expected<std::vector<TTaskGraphMessage>, std::string> Fragments;
-};
-
 NQumir::TError Error(std::string message)
 {
     return NQumir::TError(NQumir::TLocation{}, std::move(message));

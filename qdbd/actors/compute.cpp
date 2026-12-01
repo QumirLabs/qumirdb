@@ -45,16 +45,6 @@ struct TRetiredGraph {
     TStates<NScheduler::TRuntimeFilterSourceState> FilterSourceStates;
 };
 
-// Internal to this actor: the graph of its TTaskGraphMessage from the compile thread, or why it cannot run.
-struct TGraphBuilt {
-    static constexpr TMessageId MessageId = 1102;
-    using LocalMessage = void;
-    std::unique_ptr<NScheduler::TTaskGraph> Graph;
-    NScheduler::TSealedTaskGraph Sealed;
-    std::vector<TRemoteEndpoint> Endpoints;
-    std::string Error;
-};
-
 // Links the kernel image of `message` and builds its graph, which its endpoints must fit.
 TGraphBuilt MakeGraph(TTaskGraphMessage& message, const std::shared_ptr<TTableCache>& tables, bool perf)
 {

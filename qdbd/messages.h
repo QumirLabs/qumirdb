@@ -3,9 +3,12 @@
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/io/io.h>
 #include <qdb/io/rowset_ops.h>
+#include <qdb/scheduler/graph.h>
 
 #include <qumir/error.h>
 
+#include <expected>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -244,6 +247,32 @@ struct TExecuteQueryResponse {
     bool Unavailable = false;
     // Set for an executed query only.
     std::optional<TQueryTiming> Timing;
+};
+
+// The compile thread -> an actor that sent it a job (qdbd/actors/compile_thread.h).
+// Query actor: the plan is lowered into the query's build, or the query ends with
+// Answer, the EXPLAIN text or the error.
+struct TQueryLowered {
+    static constexpr NNet::NActors::TMessageId MessageId = 1100;
+    using LocalMessage = void;
+    std::optional<std::expected<std::string, NQumir::TError>> Answer;
+};
+
+// Query actor: one graph message per fragment, or why the graph cannot be split.
+struct TQueryFragments {
+    static constexpr NNet::NActors::TMessageId MessageId = 1101;
+    using LocalMessage = void;
+    std::expected<std::vector<TTaskGraphMessage>, std::string> Fragments;
+};
+
+// Compute actor: the graph of its TTaskGraphMessage, or why it cannot run.
+struct TGraphBuilt {
+    static constexpr NNet::NActors::TMessageId MessageId = 1102;
+    using LocalMessage = void;
+    std::unique_ptr<NScheduler::TTaskGraph> Graph;
+    NScheduler::TSealedTaskGraph Sealed;
+    std::vector<TRemoteEndpoint> Endpoints;
+    std::string Error;
 };
 
 template<typename TMessagesFactory>
