@@ -15,6 +15,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1249,6 +1250,44 @@ TEST(GraphSpec, MaterializationsReuseCachedTableUntilFileIdentityChanges)
     EXPECT_EQ(fs::last_write_time(path), mtime);
     EXPECT_NE(cache->Open(path).get(), before);
     fs::remove(path);
+}
+
+TEST(GraphSpec, TableCacheOpensConcurrently)
+{
+    namespace fs = std::filesystem;
+    std::vector<std::string> paths;
+    for (const char* name : {"a", "b"}) {
+        paths.push_back((fs::temp_directory_path() / (std::string("graph_spec_cache_threads_") + name + ".parquet")).string());
+        fs::copy_file(QDB_TEST_DATA_DIR "/regtest/cases/decimal_parquet/tables/decimals.parquet", paths.back(),
+            fs::copy_options::overwrite_existing);
+    }
+    TTableCache cache;
+    constexpr size_t Threads = 8;
+    std::vector<std::vector<std::shared_ptr<const ITable>>> opened(Threads);
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < Threads; ++i) {
+        threads.emplace_back([&, i] {
+            for (int round = 0; round < 20; ++round) {
+                for (const auto& path : paths) {
+                    opened[i].push_back(cache.Open(path));
+                }
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    // Every thread ends with the one table that is stored for the path.
+    for (size_t p = 0; p < paths.size(); ++p) {
+        const auto stored = cache.Open(paths[p]);
+        EXPECT_NE(stored, cache.Open(paths[1 - p]));
+        for (const auto& list : opened) {
+            EXPECT_EQ(list[2 * 19 + p], stored);
+        }
+    }
+    for (const auto& path : paths) {
+        fs::remove(path);
+    }
 }
 
 int main(int argc, char** argv)

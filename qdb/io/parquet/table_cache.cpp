@@ -23,11 +23,21 @@ TTableCache::TFileIdentity TTableCache::GetFileIdentity(const std::string& path)
 std::shared_ptr<const ITable> TTableCache::Open(const std::string& path)
 {
     const auto identity = GetFileIdentity(path);
-    auto& entry = Tables_[path];
-    if (!entry.Table || entry.Identity != identity) {
-        // Keep the old entry if the open throws.
-        entry = {std::make_shared<TParquetFile>(path), identity};
+    {
+        std::lock_guard lock(Mutex_);
+        const auto it = Tables_.find(path);
+        if (it != Tables_.end() && it->second.Identity == identity) {
+            return it->second.Table;
+        }
     }
+    // Opened outside the lock; of two racing opens the first stored one wins.
+    auto table = std::make_shared<TParquetFile>(path);
+    std::lock_guard lock(Mutex_);
+    auto& entry = Tables_[path];
+    if (entry.Table && entry.Identity == identity) {
+        return entry.Table;
+    }
+    entry = {std::move(table), identity};
     return entry.Table;
 }
 

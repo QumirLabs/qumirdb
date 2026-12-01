@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -13,8 +14,8 @@
 namespace NQdb {
 
 // Opened parquet tables by path, shared by planning and by the graphs a node
-// materializes. An entry is reused while the file's identity is unchanged. Not
-// thread-safe: the daemon's actors all run on its one event-loop thread.
+// materializes. An entry is reused while the file's identity is unchanged.
+// Thread-safe: the map is under a mutex, which is not held while a file is opened.
 class TTableCache {
 public:
     // Throws on a file that cannot be opened.
@@ -38,6 +39,7 @@ private:
 
     static TFileIdentity GetFileIdentity(const std::string& path);
 
+    std::mutex Mutex_;
     std::unordered_map<std::string, TEntry> Tables_;
 };
 
