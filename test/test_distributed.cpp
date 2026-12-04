@@ -3433,8 +3433,6 @@ struct TIoThreadReceiver {
 
 } // namespace
 
-// The I/O threads opt TDataChunk in on both sides: its nodes write chunks there, and the
-// inbound parses them there into Near chunks.
 namespace {
 
 // Keeps every chunk it gets, as a sort or the build of a join keeps its input until it ends.
@@ -3483,6 +3481,8 @@ TEST(DistributedScheduler, PoolReceiverHoldsWhatItReceived) {
     received.clear();
 }
 
+// The I/O threads opt TDataChunk in on both sides: its nodes write chunks there, and the
+// inbound parses them there into Near chunks.
 TEST(DistributedScheduler, IoThreadsSerializeAndParseChunks) {
     NNet::TLoop<NNet::TDefaultPoller> loop;
     TMessagesFactory factory;

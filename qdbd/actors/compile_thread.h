@@ -46,7 +46,7 @@ public:
     void Free(std::shared_ptr<void> object);
 
     // Runs `job` after the jobs queued before it; the message it returns, if any, goes to `to`.
-    // Called on the thread of the actor system of `to`.
+    // Called by the handlers of `to`'s system, from several loops at once on a pool.
     template <class TMessage>
     void Run(NNet::NActors::TActorId to, std::function<std::optional<TMessage>()> job)
     {

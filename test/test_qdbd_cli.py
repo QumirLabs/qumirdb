@@ -197,6 +197,31 @@ class TestQdbdCli(unittest.TestCase):
                         p.kill()
                         p.wait()
 
+    def test_two_peers_on_one_loop_serve_a_query(self):
+        # With one loop, the nodes to both peers write on it and share its resolver.
+        ports = [free_port() for _ in range(6)]
+        nodes = [arg for i in range(3) for arg in ("--node", f"127.0.0.1:{ports[i]}:{i + 1}")]
+        procs = []
+        try:
+            for node_id in (1, 2, 3):
+                args = [QDBD, *nodes, "--node-id", str(node_id), "--leader-id", "1",
+                        "--http-port", str(ports[2 + node_id]), "--data", TABLES, "--actors:threads=1"]
+                procs.append(subprocess.Popen(args, stderr=subprocess.DEVNULL))
+            for port in ports:
+                self.assertTrue(listens(port))
+            status, body = None, ""
+            for _ in range(20):  # the compute actors may still be joining
+                status, body = query(ports[3], "SELECT COUNT(*) FROM decimals")
+                if status != 503:
+                    break
+                time.sleep(0.25)
+            self.assertEqual(status, 200, body)
+            self.assertIn("256", body)
+        finally:
+            for p in procs:
+                p.kill()
+                p.wait()
+
     def test_unavailable_poller_lists_the_available_ones(self):
         missing = "kqueue" if sys.platform.startswith("linux") else "epoll"
         r = run(f"--net:poller={missing}", "--node", f"127.0.0.1:{free_port()}:1")

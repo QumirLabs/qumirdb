@@ -276,17 +276,17 @@ int RunDaemon(const TDaemonOptions& options, const char* pollerName)
         return std::make_unique<NCompiler::TQueryCompiler>(base, catalog, tableFactory, EngineSettings.Optimizer);
     };
 
-    TAddress httpAddress{"::", httpPort};
-
-    using TSocket = typename TPoller::TSocket;
-    TLoop<TPoller> loop;
-    TResolver resolver(loop.Poller());
-
     TMessagesFactory factory;
     RegisterMessages(factory);
     if (EngineSettings.ActorThreads > 0) {
         return RunOnPool<TPoller>(options, pollerName, factory, resources, compilerFactory);
     }
+
+    TAddress httpAddress{"::", httpPort};
+
+    using TSocket = typename TPoller::TSocket;
+    TLoop<TPoller> loop;
+    TResolver resolver(loop.Poller());
 
     // Declared before the actor system: it destroys its nodes first.
     std::unique_ptr<IIoThreads> io;
