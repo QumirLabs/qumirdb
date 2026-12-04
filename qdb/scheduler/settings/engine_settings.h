@@ -24,6 +24,7 @@ struct TEngineSettings {
     // Read by qdbd only.
     EPollerBackend Poller = EPollerBackend::Auto;
     uint32_t IoThreads = 0;
+    uint32_t ActorThreads = 0;
     bool ActorHandlerTimes = false;
 };
 

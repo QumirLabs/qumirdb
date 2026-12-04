@@ -31,6 +31,11 @@ void TCompileThread::Attach(TNodeId node, TActorSystem& system)
     Deliveries_.emplace(node, std::make_unique<TQueuedDelivery>(system));
 }
 
+void TCompileThread::Attach(TNodeId node, IActorRuntime& runtime)
+{
+    Runtimes_.emplace(node, &runtime);
+}
+
 void TCompileThread::Free(std::shared_ptr<void> object)
 {
     Push([object = std::move(object)] {});
@@ -38,6 +43,14 @@ void TCompileThread::Free(std::shared_ptr<void> object)
 
 void TCompileThread::Submit(TActorId to, TMessageId messageId, std::function<std::optional<TBlob>()> job)
 {
+    if (const auto runtime = Runtimes_.find(to.NodeId()); runtime != Runtimes_.end()) {
+        Push([&runtime = *runtime->second, to, messageId, job = std::move(job)] {
+            if (auto blob = job()) {
+                runtime.Send(to, to, messageId, std::move(*blob));
+            }
+        });
+        return;
+    }
     Push([&delivery = *Deliveries_.at(to.NodeId()), to, messageId, job = std::move(job)] {
         auto blob = job();
         if (!blob) {

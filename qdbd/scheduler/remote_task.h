@@ -44,6 +44,16 @@ public:
         , FilterSinkReady(std::max<size_t>(filterSinks, 2))
     { }
 
+    // For an actor of a TPoolActorSystem: the worker that queues a state sends `actor` the
+    // TNotify itself, through `runtime`, the pool's Home(), whose Send takes any thread.
+    TActorNotificationChannel(NNet::NActors::IActorRuntime& runtime, NNet::NActors::TActorId actor,
+        size_t sinks, size_t sources, size_t filterSinks = 0)
+        : TActorNotificationChannel(nullptr, sinks, sources, filterSinks)
+    {
+        Runtime = &runtime;
+        Actor = actor;
+    }
+
     TMPSCQueue<TRemoteSinkState*>& SinkQueue() {
         return SinkReady;
     }
@@ -91,10 +101,17 @@ private:
     void Push(TMPSCQueue<TState*>& queue, TState* state) {
         [[maybe_unused]] const bool pushed = queue.TryPush(std::move(state));
         assert(pushed);
-        Notifier->Notify();
+        if (Notifier) {
+            Notifier->Notify();
+        } else if (ClaimWakeup()) {
+            Runtime->Send<NRemote::TNotify>(Actor, Actor, NRemote::TNotify{});
+        }
     }
 
+    // One of the two: the notifier, or the runtime and the actor that the workers send TNotify to.
     std::unique_ptr<NNet::INotifier> Notifier;
+    NNet::NActors::IActorRuntime* Runtime = nullptr;
+    NNet::NActors::TActorId Actor;
     std::atomic<bool> WakeupInFlight{false};
     TMPSCQueue<TRemoteSinkState*> SinkReady;
     TMPSCQueue<TRemoteSourceState*> SourceReady;
