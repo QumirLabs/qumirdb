@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <ostream>
 #include <string>
 
@@ -13,7 +14,8 @@ namespace NQdb {
 namespace NRemote {
 
 // How long the handlers of a node's actors run, by actor kind and message: a long
-// handler stalls every actor and socket of its thread. Used on the actor thread only.
+// handler stalls every actor and socket of its thread. The loops of a TPoolActorSystem
+// add at once, so it takes a lock.
 class THandlerTimes {
 public:
     // The upper bounds of the buckets; the last bucket has none.
@@ -43,6 +45,7 @@ public:
     void Report(std::ostream& out) const;
 
 private:
+    mutable std::mutex Mutex_;
     std::map<std::string, TKind> Kinds_;
 };
 

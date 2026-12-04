@@ -1,5 +1,5 @@
 #include <coroio/http/httpd.hpp>
-#include <coroio/actors/actorsystem.hpp>
+#include <coroio/actors/actor.hpp>
 
 #include <qdbd/actors.h>
 #include <qdbd/messages.h>
@@ -38,8 +38,8 @@ std::optional<size_t> ParsePlanWidth(std::string_view text) {
 }
 
 struct TRouter final : public IRouter {
-    explicit TRouter(TActorSystem* actorSystem, TActorId gatewayId)
-        : ActorSystem(actorSystem)
+    explicit TRouter(IActorRuntime* runtime, TActorId gatewayId)
+        : Runtime(runtime)
         , GatewayId(gatewayId)
     {
     }
@@ -77,9 +77,9 @@ struct TRouter final : public IRouter {
                 }
             }
 
-            const auto query = (co_await ActorSystem->Ask<TSpawnQueryActorResponse>(
+            const auto query = (co_await Runtime->Ask<TSpawnQueryActorResponse>(
                 GatewayId, TSpawnQueryActor{})).ActorId;
-            auto reply = ActorSystem->Ask<TExecuteQueryResponse>(query, TExecuteQuery {
+            auto reply = Runtime->Ask<TExecuteQueryResponse>(query, TExecuteQuery {
                 .Query = std::move(body),
                 .PlanWidth = planWidth,
             });
@@ -113,7 +113,7 @@ struct TRouter final : public IRouter {
         } catch (const std::system_error&) {
             co_return;
         }
-        ActorSystem->Send<TCancelQuery>(TActorId{}, query, TCancelQuery{});
+        Runtime->Send<TCancelQuery>(TActorId{}, query, TCancelQuery{});
     }
 
     TFuture<void> SendText(
@@ -130,14 +130,14 @@ struct TRouter final : public IRouter {
         co_await response.WriteBodyFull(body);
     }
 
-    TActorSystem* ActorSystem;
+    IActorRuntime* Runtime;
     TActorId GatewayId;
 };
 
 } // namespace
 
-std::unique_ptr<IRouter> CreateRouter(TActorSystem* actorSystem, TActorId actorId) {
-    return std::unique_ptr<IRouter>(new TRouter(actorSystem, actorId));
+std::unique_ptr<IRouter> CreateRouter(IActorRuntime* runtime, TActorId actorId) {
+    return std::unique_ptr<IRouter>(new TRouter(runtime, actorId));
 }
 
 } // namespace NHttp

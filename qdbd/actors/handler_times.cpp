@@ -69,11 +69,13 @@ private:
 
 THandlerTimes::TKind& THandlerTimes::Kind(const std::string& name)
 {
+    std::lock_guard lock(Mutex_);
     return Kinds_[name];
 }
 
 void THandlerTimes::Add(TKind& kind, TMessageId message, std::chrono::nanoseconds duration)
 {
+    std::lock_guard lock(Mutex_);
     auto& row = kind[message];
     ++row.Count;
     row.Max = std::max(row.Max, duration);
@@ -85,6 +87,7 @@ void THandlerTimes::Add(TKind& kind, TMessageId message, std::chrono::nanosecond
 
 void THandlerTimes::Report(std::ostream& out) const
 {
+    std::lock_guard lock(Mutex_);
     out << "[QumirDB] actor handlers: kind message count max_ms, then the count up to";
     for (const auto bound : Bounds) {
         out << ' ' << Milliseconds(bound);

@@ -22,8 +22,12 @@ struct TRuntimeResources {
     NScheduler::TTransportSettings Transport;
     // Tables opened by the node's earlier queries; null opens every file anew.
     std::shared_ptr<TTableCache> Tables;
-    // net:io_threads > 0: the I/O threads serialize the chunks the compute actors send.
+    // net:io_threads > 0: the I/O threads serialize the chunks the compute actors send;
+    // actors:threads > 0: the loops of their sockets do.
     bool SerializeOnIoThreads = false;
+    // actors:threads > 0: the Home() of the pool, whose Send takes any thread; the scheduler
+    // workers wake the compute actors through it. Null with one actor thread: a notifier wakes them.
+    NNet::NActors::IActorRuntime* Runtime = nullptr;
     // jit:perf: the kernel image links write perf jitdump records.
     bool PerfJit = false;
     // The threads of the compute actors' schedulers, kept between queries. Declared

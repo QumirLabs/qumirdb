@@ -280,11 +280,17 @@ struct TComputeActor : public IBehaviorActor {
             return static_cast<size_t>(std::ranges::count(built.Endpoints, kind, &TRemoteEndpoint::Kind));
         };
         // CTE sinks and sources move their batches as remote sinks and sources do.
-        ActorChannel = std::make_unique<NScheduler::TActorNotificationChannel>(
-            ctx->CreateNotifier(),
-            count(ERemoteEndpointKind::Sink) + count(ERemoteEndpointKind::CteSink),
-            count(ERemoteEndpointKind::Source) + count(ERemoteEndpointKind::CteSource),
-            count(ERemoteEndpointKind::FilterSink));
+        const auto sinks = count(ERemoteEndpointKind::Sink) + count(ERemoteEndpointKind::CteSink);
+        const auto sources = count(ERemoteEndpointKind::Source) + count(ERemoteEndpointKind::CteSource);
+        const auto filterSinks = count(ERemoteEndpointKind::FilterSink);
+        if (Resources->Runtime) {
+            // On the pool the workers send the TNotify: a notifier belongs to one loop, the actor to none.
+            ActorChannel = std::make_unique<NScheduler::TActorNotificationChannel>(
+                *Resources->Runtime, ctx->Self(), sinks, sources, filterSinks);
+        } else {
+            ActorChannel = std::make_unique<NScheduler::TActorNotificationChannel>(
+                ctx->CreateNotifier(), sinks, sources, filterSinks);
+        }
         for (const auto& endpoint : built.Endpoints) {
             auto* node = Graph.ExternalNode(endpoint.Id);
             switch (endpoint.Kind) {
@@ -331,6 +337,9 @@ struct TComputeActor : public IBehaviorActor {
             OnFilterPartial(std::move(partial), ctx);
         }
         ScheduleStatus(ctx);
+        if (Resources->Runtime) {
+            return;
+        }
         // The closure of a coroutine lambda dies after this statement: no captures.
         // The coroutine only turns a notifier wakeup into a TNotify to the actor, one at a time.
         NotificationTask = [](NScheduler::TActorNotificationChannel* channel, TActorContext::TPtr ctx)

@@ -1,10 +1,14 @@
 #include <charconv>
+#include <cstdio>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <filesystem>
 
 #include <coroio/all.hpp>
 #include <coroio/actors/actorsystem.hpp>
+#include <coroio/actors/pool_actorsystem.hpp>
+#include <coroio/loop_pool.hpp>
 #include <qdbd/http/router.h>
 #include <qdbd/actors/compile_thread.h>
 #include <qdbd/actors/gateway.h>
@@ -89,6 +93,9 @@ void PrintUsage(std::ostream& out, const char* program)
         << "                        --net:io_threads=n I/O threads of the sockets, which also serialize and parse the\n"
         << "                          data chunks: 0 on the actor thread, 1 for writes and reads, 2 for writes on one\n"
         << "                          and reads on the other (default 0)\n"
+        << "                        --actors:threads=n loops of a thread pool that runs the actors and their\n"
+        << "                          sockets, which also serialize and parse the data chunks; 0 runs the actors\n"
+        << "                          on one thread (default 0); excludes --net:io_threads\n"
         << "  --help                print this text\n";
 }
 
@@ -100,6 +107,122 @@ struct TDaemonOptions {
     std::string DataDir;
     TEngineSettings Engine;
 };
+
+// actors:threads: the actors, their sockets and the HTTP server run on the loops of one pool.
+// A data chunk goes to a node as an object: the loop of the node's socket writes it, and the
+// loop of an inbound connection parses it.
+template <typename TPoller>
+int RunOnPool(const TDaemonOptions& options, const char* pollerName, TMessagesFactory& factory,
+    const std::shared_ptr<TRuntimeResources>& resources, const TCompilerFactory& compilerFactory)
+{
+    using TSocket = typename TPoller::TSocket;
+    const auto myNodeId = options.MyNodeId;
+    // The loops log at once: one call per line, as operator<< on std::cerr from two threads races in libc++.
+    auto logger = [](const std::string& msg) {
+        std::fprintf(stderr, "[QumirDB] %s\n", msg.c_str());
+    };
+    factory.RegisterPayloadWriter<TDataChunk>();
+    factory.RegisterDeserializer<TDataChunk>();
+    resources->SerializeOnIoThreads = true;
+
+    TLoopPool<TPoller> pool(options.Engine.ActorThreads);
+    // One per loop with a node, on its poller.
+    std::vector<std::unique_ptr<TResolver>> resolvers(pool.Size());
+    TPoolActorSystem<TPoller> sys(pool, myNodeId, logger);
+    resources->Runtime = &sys.Home();
+
+    // This node listens on the port of its own --node entry.
+    std::optional<int> port;
+    size_t peers = 0;
+    for (const auto& [host, nodePort, nodeId] : options.AllHosts) {
+        if (nodeId == myNodeId) {
+            port = nodePort;
+            continue;
+        }
+        std::cerr << "Adding node with id: " << nodeId << "\n";
+        // Loop 0 reads the first inbound connection, so the first node writes on loop 1.
+        const size_t home = ++peers % pool.Size();
+        auto& poller = pool.Poller(home);
+        if (!resolvers[home]) {
+            resolvers[home] = std::make_unique<TResolver>(poller);
+        }
+        try {
+            sys.AddNode(nodeId, std::make_unique<TPoolNode<TPoller>>(pool, home, factory, *resolvers[home],
+                [&poller](const TAddress& addr) {
+                    return TSocket(poller, addr.Domain());
+                },
+                THostPort(host, nodePort)));
+        } catch (const std::invalid_argument& e) {
+            // The pool takes a node id once.
+            std::cerr << "Cannot add node with id " << nodeId << ": " << e.what() << "\n";
+            return 1;
+        }
+    }
+    if (!port) {
+        std::cerr << "Node with id: " << myNodeId << " is not registered. Pass --node host:port:id for it.\n";
+        return 1;
+    }
+
+    // The listeners and the HTTP server are on loop 0; like the rest, they are set up before the pool starts.
+    const TAddress httpAddress{"::", options.HttpPort};
+    const TAddress actorSysAddress{"::", *port};
+    std::optional<TSocket> httpListenSocket;
+    std::optional<TSocket> actorSysListenSocket;
+    try {
+        httpListenSocket.emplace(pool.Poller(0), httpAddress.Domain());
+        httpListenSocket->Bind(httpAddress);
+        httpListenSocket->Listen();
+        actorSysListenSocket.emplace(pool.Poller(0), actorSysAddress.Domain());
+        actorSysListenSocket->Bind(actorSysAddress);
+        actorSysListenSocket->Listen();
+    } catch (const std::exception& e) {
+        std::cerr << "Cannot listen on http port " << options.HttpPort << " and actor port " << *port << ": "
+                  << e.what() << "\n";
+        return 1;
+    }
+    const auto httpListenAddress = httpListenSocket->LocalAddr()->ToString();
+    const auto actorSysListenAddress = actorSysListenSocket->LocalAddr()->ToString();
+    sys.Serve(std::move(*actorSysListenSocket), factory);
+
+    // Declared after the actor system: it stops before the system and its actors go.
+    TCompileThread compile;
+    compile.Attach(myNodeId, sys.Home());
+    resources->Compile = &compile;
+
+    auto* times = resources->HandlerTimes;
+    const auto& settings = options.Engine;
+    auto gatewayActorId = sys.RegisterWellKnown(TLocalActorId(EWellKnownActors::Gateway), IActor::TPtr(TimeHandlers(times, "gateway",
+        CreateGatewayActor(compilerFactory, settings.Scheduler, compile, logger, times))));
+    TTimeSource timeSource;
+    sys.RegisterWellKnown(TLocalActorId(EWellKnownActors::Scheduler), IActor::TPtr(TimeHandlers(times, "scheduler",
+        CreateSchedulerActor(&timeSource, options.LeaderId, logger))));
+    uint64_t pingPeriodMs = 1000;
+    sys.RegisterWellKnown(TLocalActorId(EWellKnownActors::LocalScheduler), IActor::TPtr(TimeHandlers(times, "local_scheduler",
+        CreateLocalScheduler(options.LeaderId, pingPeriodMs, resources))));
+
+    // The requests run on loop 0, where the Asks of Home() resume.
+    auto router = NHttp::CreateRouter(&sys.Home(), gatewayActorId);
+    TWebServer<TSocket> server(std::move(*httpListenSocket), *router, logger);
+    server.Start();
+
+    TFuture<void> handlerReport;
+    if (times) {
+        handlerReport = [](THandlerTimes& times, TPoller& poller) -> TFuture<void> {
+            while (true) {
+                co_await poller.Sleep(std::chrono::seconds(5));
+                times.Report(std::cerr);
+            }
+        }(*times, pool.Poller(0));
+    }
+
+    std::cerr << "QumirDB poller: " << pollerName << "\n";
+    std::cerr << "QumirDB actor threads: " << pool.Size() << "\n";
+    std::cerr << "QumirDB listening on " << httpListenAddress << ", " << actorSysListenAddress << "\n";
+    pool.Start();
+    // The loops run until the process is killed.
+    pool.Join();
+    return 0;
+}
 
 template <typename TPoller>
 int RunDaemon(const TDaemonOptions& options, const char* pollerName)
@@ -161,6 +284,9 @@ int RunDaemon(const TDaemonOptions& options, const char* pollerName)
 
     TMessagesFactory factory;
     RegisterMessages(factory);
+    if (EngineSettings.ActorThreads > 0) {
+        return RunOnPool<TPoller>(options, pollerName, factory, resources, compilerFactory);
+    }
 
     // Declared before the actor system: it destroys its nodes first.
     std::unique_ptr<IIoThreads> io;
@@ -362,6 +488,11 @@ int main(int argc, char** argv)
     }
     TEngineSettings engineSettings;
     ApplyEngineConfig(engineConfig, engineSettings);
+    // Two transports, until the pool replaces the I/O threads.
+    if (engineSettings.ActorThreads > 0 && engineSettings.IoThreads > 0) {
+        std::cerr << "actors:threads and net:io_threads exclude each other: set one of them\n";
+        return 1;
+    }
     const TDaemonOptions options{myNodeId, leaderId, httpPort, std::move(allHosts), std::move(dataDir), std::move(engineSettings)};
 
     switch (options.Engine.Poller) {

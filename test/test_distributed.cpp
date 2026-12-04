@@ -39,7 +39,9 @@
 
 #include <coroio/all.hpp>
 #include <coroio/actors/actorsystem.hpp>
+#include <coroio/actors/pool_actorsystem.hpp>
 #include <coroio/actors/threaded_node.hpp>
+#include <coroio/loop_pool.hpp>
 #include <coroio/loop_thread.hpp>
 
 #include <gtest/gtest.h>
@@ -58,6 +60,7 @@
 #include <limits>
 #include <optional>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <set>
 #include <span>
@@ -701,6 +704,30 @@ TEST(DistributedSerialization, RejectsInvalidSourceBatches) {
 
 namespace {
 
+// With --actors:threads the actors run on the loops of the pools while the test thread reads what
+// the probes write: they write under ProbeLock, which a pool cluster holds except while it pumps.
+// Once it is closing they write nothing, as what they write to may be gone.
+std::mutex ProbeLock;
+bool ProbesClosed = false;
+
+// The lock of a probe that may write; not owned once a pool cluster is closing.
+std::unique_lock<std::mutex> ProbeWrite() {
+    std::unique_lock lock(ProbeLock);
+    if (ProbesClosed) {
+        lock.unlock();
+    }
+    return lock;
+}
+
+// A logger of the query actors that writes into `log`.
+std::function<void(const std::string&)> ProbeLog(std::vector<std::string>& log) {
+    return [&log](const std::string& line) {
+        if (auto lock = ProbeWrite()) {
+            log.push_back(line);
+        }
+    };
+}
+
 struct TFakeTimeSource : ITimeSource {
     NNet::TTime Now{};
 
@@ -777,7 +804,9 @@ public:
 
     void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr) override {
         ASSERT_EQ(messageId, TSpawnComputeActorResponse::MessageId);
-        Responses_.push_back(ReadMessage<TSpawnComputeActorResponse>(blob));
+        if (auto lock = ProbeWrite()) {
+            Responses_.push_back(ReadMessage<TSpawnComputeActorResponse>(blob));
+        }
     }
 
 private:
@@ -883,6 +912,140 @@ int FreePort() {
 // Set by --net:io_threads=N: the query tests then run over loopback sockets with the
 // transport of qdbd for N, instead of through memory.
 std::optional<uint32_t> QueryIoThreads;
+// Set by --actors:threads=N: the query tests then run each node on a pool of N loops, with the
+// sockets of the pool, as qdbd does.
+std::optional<uint32_t> QueryActorThreads;
+
+// A node of a test cluster: a TActorSystem on the loop of the test or, with `threads`, a
+// TPoolActorSystem on a pool of its own.
+class TTestNode {
+public:
+    using TPoller = NNet::TDefaultPoller;
+
+    TTestNode(NNet::TLoop<TPoller>& loop, TNodeId id, std::optional<uint32_t> threads)
+        : Id_(id)
+    {
+        if (threads) {
+            Pool_ = std::make_unique<NNet::TLoopPool<TPoller>>(*threads);
+            Pooled_ = std::make_unique<TPoolActorSystem<TPoller>>(*Pool_, id);
+        } else {
+            Single_ = std::make_unique<TActorSystem>(&loop.Poller(), id);
+        }
+    }
+
+    ~TTestNode() {
+        Stop();
+    }
+
+    bool Pooled() const {
+        return Pooled_ != nullptr;
+    }
+
+    // Without a pool only.
+    TActorSystem& Single() {
+        return *Single_;
+    }
+
+    // What code outside the handlers sends through: on a pool its Home(), whose Send takes any thread.
+    IActorRuntime& Runtime() {
+        if (Pooled_) {
+            return Pooled_->Home();
+        }
+        return *Single_;
+    }
+
+    void Attach(TCompileThread& compile) {
+        if (Pooled_) {
+            compile.Attach(Id_, Pooled_->Home());
+        } else {
+            compile.Attach(Id_, *Single_);
+        }
+    }
+
+    TActorId Register(IActor::TPtr actor) {
+        return Pooled_ ? Pooled_->Register(std::move(actor)) : Single_->Register(std::move(actor));
+    }
+
+    TActorId RegisterWellKnown(TLocalActorId id, IActor::TPtr actor) {
+        return Pooled_ ? Pooled_->RegisterWellKnown(id, std::move(actor)) : Single_->RegisterWellKnown(id, std::move(actor));
+    }
+
+    template <class T, class... TArgs>
+    void Send(TActorId sender, TActorId recipient, TArgs&&... args) {
+        if (Pooled_) {
+            Pooled_->template Send<T>(sender, recipient, std::forward<TArgs>(args)...);
+        } else {
+            Single_->template Send<T>(sender, recipient, std::forward<TArgs>(args)...);
+        }
+    }
+
+    size_t ActorsSize() const {
+        return Pooled_ ? Pooled_->ActorsSize() : Single_->ActorsSize();
+    }
+
+    // A pool, before Start(): listens on `port` on loop 0.
+    void Listen(int port) {
+        const NNet::TAddress address{"::", port};
+        Listener_.emplace(Pool_->Poller(0), address.Domain());
+        Listener_->Bind(address);
+        Listener_->Listen();
+    }
+
+    // A pool, after Listen(): as qdbd wires a node, the node of `peer` writes on loop 1 (mod the loops)
+    // and the inbound connections parse the chunks.
+    void Connect(TNodeId peer, const NNet::THostPort& hostPort, TMessagesFactory& factory) {
+        const size_t home = 1 % Pool_->Size();
+        auto& poller = Pool_->Poller(home);
+        Resolver_ = std::make_unique<NNet::TResolver>(poller);
+        Pooled_->AddNode(peer, std::make_unique<TPoolNode<TPoller>>(*Pool_, home, factory, *Resolver_,
+            [&poller](const NNet::TAddress& addr) {
+                return TPoller::TSocket(poller, addr.Domain());
+            },
+            hostPort));
+        Pooled_->Serve(std::move(*Listener_), factory);
+        Listener_.reset();
+    }
+
+    void Start() {
+        Pool_->Start();
+    }
+
+    // Runs `call` where the Asks of Runtime() resume: on loop 0 of a pool, or here.
+    void RunOnHome(std::function<void()> call) {
+        if (Pool_) {
+            Pool_->Submit(0, Call(std::move(call)));
+        } else {
+            call();
+        }
+    }
+
+    // Stops and joins the loops of a pool; its actors stay until the node goes.
+    void Stop() {
+        if (!Pool_) {
+            return;
+        }
+        Pool_->Stop();
+        try {
+            Pool_->Join();
+        } catch (const std::exception& e) {
+            ADD_FAILURE() << "a loop of node " << Id_ << " failed: " << e.what();
+        }
+    }
+
+private:
+    static NNet::TFuture<void, NNet::TLazyDetachedPolicy> Call(std::function<void()> call) {
+        call();
+        co_return;
+    }
+
+    TNodeId Id_;
+    std::unique_ptr<NNet::TLoopPool<TPoller>> Pool_;
+    // The node of the pool resolves on its home loop; declared after the pool and before the system.
+    std::unique_ptr<NNet::TResolver> Resolver_;
+    std::optional<TPoller::TSocket> Listener_;
+    std::unique_ptr<TPoolActorSystem<TPoller>> Pooled_;
+    std::unique_ptr<TActorSystem> Single_;
+};
 
 struct TTestCluster {
     NNet::TLoop<NNet::TDefaultPoller> Loop;
@@ -894,28 +1057,33 @@ struct TTestCluster {
     TMessagesFactory Factory;
     std::optional<NNet::TResolver> Resolver;
     std::vector<std::unique_ptr<IIoThreads>> IoThreads;
-    TActorSystem Leader;
-    TActorSystem Follower;
+    TTestNode Leader;
+    TTestNode Follower;
     TActorId LeaderScheduler;
     TActorId FollowerScheduler;
     TActorId Client;
     // Of both nodes, as one process has one; declared after the systems, so it stops first.
     TCompileThread Compile;
+    // Held on pools except while the test pumps, see ProbeLock.
+    std::unique_lock<std::mutex> Probes;
 
-    explicit TTestCluster(TNodeId leaderId = 2, std::optional<uint32_t> ioThreads = std::nullopt)
-        : Leader(&Loop.Poller(), leaderId)
-        , Follower(&Loop.Poller(), leaderId == 1 ? 2 : 1)
+    explicit TTestCluster(TNodeId leaderId = 2, std::optional<uint32_t> ioThreads = std::nullopt,
+        std::optional<uint32_t> actorThreads = std::nullopt)
+        : Leader(Loop, leaderId, actorThreads)
+        , Follower(Loop, leaderId == 1 ? 2 : 1, actorThreads)
     {
-        Compile.Attach(leaderId, Leader);
-        Compile.Attach(leaderId == 1 ? 2 : 1, Follower);
+        Leader.Attach(Compile);
+        Follower.Attach(Compile);
         Loop.Poller().SetMaxDuration(std::chrono::milliseconds(0));
-        if (ioThreads) {
+        if (actorThreads) {
+            ConnectPools(leaderId);
+        } else if (ioThreads) {
             ConnectBySockets(leaderId, *ioThreads);
         } else {
-            Leader.AddNode(leaderId == 1 ? 2 : 1, std::make_unique<TMemoryNode>(Follower));
-            Follower.AddNode(leaderId, std::make_unique<TMemoryNode>(Leader));
-            Leader.Serve();
-            Follower.Serve();
+            Leader.Single().AddNode(leaderId == 1 ? 2 : 1, std::make_unique<TMemoryNode>(Follower.Single()));
+            Follower.Single().AddNode(leaderId, std::make_unique<TMemoryNode>(Leader.Single()));
+            Leader.Single().Serve();
+            Follower.Single().Serve();
         }
         auto logger = [](const std::string&) {};
         LeaderScheduler = Leader.RegisterWellKnown(
@@ -925,12 +1093,43 @@ struct TTestCluster {
             static_cast<TLocalActorId>(EWellKnownActors::Scheduler),
             std::unique_ptr<IActor>(CreateSchedulerActor(&Clock, leaderId, logger)));
         Client = Follower.Register(std::make_unique<TResponseProbe>(Responses));
+        if (actorThreads) {
+            Probes = std::unique_lock(ProbeLock);
+        }
     }
 
     ~TTestCluster() {
+        if (Probes.owns_lock()) {
+            ProbesClosed = true;
+            Probes.unlock();
+            Follower.Stop();
+            Leader.Stop();
+            std::lock_guard lock(ProbeLock);
+            ProbesClosed = false;
+        }
         // The inbound sides deliver to the actor systems, so they go first.
         for (auto& io : IoThreads) {
             io->Stop();
+        }
+    }
+
+    // As qdbd connects its nodes for actors:threads.
+    void ConnectPools(TNodeId leaderId) {
+        RegisterMessages(Factory);
+        Factory.RegisterPayloadWriter<TDataChunk>();
+        Factory.RegisterDeserializer<TDataChunk>();
+        const std::array<TTestNode*, 2> nodes{&Leader, &Follower};
+        const std::array<TNodeId, 2> ids{leaderId, static_cast<TNodeId>(leaderId == 1 ? 2 : 1)};
+        const std::array<int, 2> ports{FreePort(), FreePort()};
+        // Both listen before either connects, so no connect waits for the reconnect back-off.
+        for (size_t i = 0; i < 2; ++i) {
+            nodes[i]->Listen(ports[i]);
+        }
+        for (size_t i = 0; i < 2; ++i) {
+            nodes[i]->Connect(ids[1 - i], NNet::THostPort("127.0.0.1", ports[1 - i]), Factory);
+        }
+        for (auto* node : nodes) {
+            node->Start();
         }
     }
 
@@ -939,7 +1138,7 @@ struct TTestCluster {
         using TSocket = NNet::TDefaultPoller::TSocket;
         RegisterMessages(Factory);
         Resolver.emplace(Loop.Poller());
-        const std::array<TActorSystem*, 2> systems{&Leader, &Follower};
+        const std::array<TActorSystem*, 2> systems{&Leader.Single(), &Follower.Single()};
         const std::array<TNodeId, 2> ids{leaderId, static_cast<TNodeId>(leaderId == 1 ? 2 : 1)};
         const std::array<int, 2> ports{FreePort(), FreePort()};
         // Both listen before either connects, so no connect waits for the reconnect back-off.
@@ -977,7 +1176,23 @@ struct TTestCluster {
     }
 
     void Pump() {
+        if (Probes.owns_lock()) {
+            // The loops of the pools run by themselves: the probes write while the lock is free.
+            Probes.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Probes.lock();
+            return;
+        }
         for (int i = 0; i < 4; ++i) {
+            Loop.Step();
+        }
+    }
+
+    // One step of the loop, or on pools a pump.
+    void Step() {
+        if (Probes.owns_lock()) {
+            Pump();
+        } else {
             Loop.Step();
         }
     }
@@ -1048,7 +1263,7 @@ struct TTestCluster {
             destination ? destination : FollowerScheduler, TSpawnComputeActor{.Count = count});
         const auto deadline = NNet::TClock::now() + std::chrono::seconds(2);
         while (Responses.size() == before && NNet::TClock::now() < deadline) {
-            Loop.Step();
+            Step();
         }
         ASSERT_EQ(Responses.size(), before + 1);
         Pump();
@@ -2031,7 +2246,7 @@ TEST(DistributedHttp, QueryResultAndErrorKeepTheirStatusCodes) {
         SCOPED_TRACE(static_cast<int>(mode));
         TTestCluster cluster;
         const auto gateway = cluster.Follower.Register(std::make_unique<TQueryReplyProbe>(mode));
-        auto router = NHttp::CreateRouter(&cluster.Follower, gateway);
+        auto router = NHttp::CreateRouter(&cluster.Follower.Runtime(), gateway);
         NNet::TRequest request("POST /api/run HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
             [](char*, size_t) -> NNet::TFuture<ssize_t> { co_return 0; });
         std::string output;
@@ -2110,7 +2325,7 @@ TEST(DistributedHttp, PlanWidthHeaderReachesTheQuery) {
         TTestCluster cluster;
         std::vector<std::optional<size_t>> widths;
         const auto gateway = cluster.Follower.Register(std::make_unique<TPlanWidthProbe>(widths));
-        auto router = NHttp::CreateRouter(&cluster.Follower, gateway);
+        auto router = NHttp::CreateRouter(&cluster.Follower.Runtime(), gateway);
         NNet::TRequest request("POST /api/run HTTP/1.1\r\n" + c.Header + "Content-Length: 0\r\n\r\n",
             [](char*, size_t) -> NNet::TFuture<ssize_t> { co_return 0; });
         std::string output;
@@ -3220,6 +3435,54 @@ struct TIoThreadReceiver {
 
 // The I/O threads opt TDataChunk in on both sides: its nodes write chunks there, and the
 // inbound parses them there into Near chunks.
+namespace {
+
+// Keeps every chunk it gets, as a sort or the build of a join keeps its input until it ends.
+class TChunkHoarder : public IActor {
+public:
+    explicit TChunkHoarder(std::vector<TDataChunk>& chunks)
+        : Chunks_(chunks)
+    {}
+
+    void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr) override {
+        ASSERT_EQ(messageId, TDataChunk::MessageId);
+        // Parsed on the loop of the connection, so its row sets point into the read buffers.
+        ASSERT_EQ(blob.Type, TBlob::PointerType::Near);
+        auto chunk = std::move(*static_cast<TDataChunk*>(blob.Data.get()));
+        if (auto lock = ProbeWrite()) {
+            Chunks_.push_back(std::move(chunk));
+        }
+    }
+
+private:
+    std::vector<TDataChunk>& Chunks_;
+};
+
+} // namespace
+
+// On pools, a receiver keeps what it received, as a sort or a join build does, and the connection
+// reads on, though the received row sets keep 80 MiB of its 16 MiB read chunks.
+TEST(DistributedScheduler, PoolReceiverHoldsWhatItReceived) {
+    constexpr int64_t Rows = 128 << 10;
+    constexpr uint64_t Chunks = 80;
+    static const std::vector<int64_t> values(Rows, 7);
+    static TColumn column{.Data = reinterpret_cast<char*>(const_cast<int64_t*>(values.data()))};
+    const std::vector<NQdb::TValueLayout> layouts{{.Width = 8}};
+    std::vector<TDataChunk> received;
+    TTestCluster cluster(2, std::nullopt, 2);
+    const auto hoarder = cluster.Follower.Register(std::make_unique<TChunkHoarder>(received));
+    for (uint64_t seq = 1; seq <= Chunks; ++seq) {
+        // A view with RefCount 0: the chunk never releases it.
+        const TRowSet rows{.Columns = &column, .ColumnCount = 1, .RowCount = Rows};
+        cluster.Leader.Send<TDataChunk>(hoarder, hoarder, TDataChunk(1, seq, {rows}, layouts.data()));
+    }
+    cluster.PumpUntil([&] {
+        return received.size() == Chunks;
+    });
+    EXPECT_EQ(received.size(), Chunks);
+    received.clear();
+}
+
 TEST(DistributedScheduler, IoThreadsSerializeAndParseChunks) {
     NNet::TLoop<NNet::TDefaultPoller> loop;
     TMessagesFactory factory;
@@ -3958,7 +4221,9 @@ public:
 
     void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr) override {
         ASSERT_EQ(messageId, TExecuteQueryResponse::MessageId);
-        Answer_ = DeserializeNear<TExecuteQueryResponse>(blob);
+        if (auto lock = ProbeWrite()) {
+            Answer_ = DeserializeNear<TExecuteQueryResponse>(blob);
+        }
     }
 
 private:
@@ -4323,7 +4588,7 @@ namespace {
 // Query actors over the two nodes of a test cluster, one compute actor on each.
 struct TQueryCluster {
     NQdb::NScheduler::TSettings Settings;
-    TTestCluster Cluster{2, QueryIoThreads};
+    TTestCluster Cluster{2, QueryIoThreads, QueryActorThreads};
     size_t LeaderActors = 0;
     // As in qdbd, each node destroys the graphs of finished queries on its cleaner's thread.
     size_t RetiredGraphs = 2;
@@ -4345,7 +4610,10 @@ struct TQueryCluster {
             Cleaners.push_back(std::make_shared<NQdb::NScheduler::TGraphCleaner>(RetiredGraphs));
             auto resources = std::make_shared<TRuntimeResources>();
             resources->Scheduler = Settings.Scheduler;
-            resources->SerializeOnIoThreads = QueryIoThreads.value_or(0) > 0;
+            resources->SerializeOnIoThreads = QueryIoThreads.value_or(0) > 0 || system->Pooled();
+            if (system->Pooled()) {
+                resources->Runtime = &system->Runtime();
+            }
             resources->GraphCleaner = Cleaners.back();
             resources->Compile = &Cluster.Compile;
             Resources.push_back(resources);
@@ -4377,8 +4645,7 @@ struct TQueryCluster {
         for (size_t i = 0; i < sqls.size(); ++i) {
             clients.push_back(Cluster.Follower.Register(std::make_unique<TAnswerProbe>(answers[i])));
             const auto query = Cluster.Follower.Register(std::unique_ptr<IActor>(CreateQueryActor(
-                [&] { return compiler.MakeQueryCompiler(); }, Settings, Cluster.Compile,
-                [&](const std::string& line) { log.push_back(line); })));
+                [&] { return compiler.MakeQueryCompiler(); }, Settings, Cluster.Compile, ProbeLog(log))));
             Cluster.Follower.Send<TExecuteQuery>(
                 clients.back(), query, TExecuteQuery{.Query = sqls[i], .PlanWidth = width});
         }
@@ -4614,7 +4881,9 @@ public:
 
     void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr) override {
         ASSERT_EQ(messageId, TExecuteQueryResponse::MessageId);
-        Answers_.push_back(DeserializeNear<TExecuteQueryResponse>(blob));
+        if (auto lock = ProbeWrite()) {
+            Answers_.push_back(DeserializeNear<TExecuteQueryResponse>(blob));
+        }
     }
 
 private:
@@ -4632,13 +4901,29 @@ struct THangUp {
 
     void await_suspend(std::coroutine_handle<> waiter) noexcept
     {
-        Waiter = waiter;
+        if (auto lock = ProbeWrite()) {
+            Waiter = waiter;
+        }
     }
 
     void await_resume() const noexcept
     {
     }
 };
+
+// Handles `request` and then sets `handled`, which a test that does not run the loop can read.
+NNet::TFuture<void> HandleAndNote(NNet::IRouter& router, NNet::TRequest& request, NNet::TResponse& response,
+    bool& handled, std::exception_ptr& failure)
+{
+    try {
+        co_await router.HandleRequest(request, response);
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (auto lock = ProbeWrite()) {
+        handled = true;
+    }
+}
 
 } // namespace
 
@@ -4651,10 +4936,9 @@ TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUp) {
     std::vector<std::string> log;
     auto& follower = cluster.Cluster.Follower;
     const auto gateway = follower.Register(std::unique_ptr<IActor>(CreateGatewayActor(
-        [&] { return compiler.MakeQueryCompiler(); }, cluster.Settings, cluster.Cluster.Compile,
-        [&](const std::string& line) { log.push_back(line); })));
+        [&] { return compiler.MakeQueryCompiler(); }, cluster.Settings, cluster.Cluster.Compile, ProbeLog(log))));
     const auto followerActors = follower.ActorsSize();
-    auto router = NHttp::CreateRouter(&follower, gateway);
+    auto router = NHttp::CreateRouter(&follower.Runtime(), gateway);
     const std::string sql = EndlessCrossJoinSql;
     std::string_view body = sql;
     THangUp hangUp;
@@ -4674,25 +4958,33 @@ TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUp) {
         output.append(static_cast<const char*>(data), size);
         co_return size;
     });
-    auto handled = router->HandleRequest(request, response);
+    // The request runs where the Asks of the router resume: loop 0 of a pool.
+    bool handled = false;
+    std::exception_ptr failure;
+    NNet::TFuture<void> serving;
+    follower.RunOnHome([&] {
+        serving = HandleAndNote(*router, request, response, handled, failure);
+    });
     const auto started = [&] {
         return std::ranges::contains(log, std::string("Query: started 2 fragments"));
     };
     // The deadlines only guard against a hang.
     auto deadline = NNet::TClock::now() + std::chrono::seconds(60);
-    while (!started() && !handled.done() && NNet::TClock::now() < deadline) {
+    while (!started() && !handled && NNet::TClock::now() < deadline) {
         cluster.Cluster.Pump();
     }
     ASSERT_TRUE(started());
-    ASSERT_FALSE(handled.done());
+    ASSERT_FALSE(handled);
     ASSERT_TRUE(hangUp.Waiter);
-    std::exchange(hangUp.Waiter, {}).resume();
+    follower.RunOnHome([&] {
+        std::exchange(hangUp.Waiter, {}).resume();
+    });
     deadline = NNet::TClock::now() + std::chrono::seconds(60);
-    while (!handled.done() && NNet::TClock::now() < deadline) {
+    while (!handled && NNet::TClock::now() < deadline) {
         cluster.Cluster.Pump();
     }
-    ASSERT_TRUE(handled.done());
-    ASSERT_NO_THROW(handled.await_resume());
+    ASSERT_TRUE(handled);
+    ASSERT_FALSE(failure);
     EXPECT_EQ(response.StatusCode(), 400);
     EXPECT_NE(output.find("query cancelled"), std::string::npos);
     EXPECT_TRUE(std::ranges::contains(log, std::string("Query: cancelled")));
@@ -4764,8 +5056,7 @@ TEST(DistributedScheduler, QueryActorAnswersOnceWhenItsEndMeetsACancel) {
         const auto followerActors = follower.ActorsSize();
         const auto client = follower.Register(std::make_unique<TAnswersProbe>(answers));
         const auto query = follower.Register(std::unique_ptr<IActor>(CreateQueryActor(
-            [&] { return compiler.MakeQueryCompiler(); }, cluster.Settings, cluster.Cluster.Compile,
-            [&](const std::string& line) { log.push_back(line); })));
+            [&] { return compiler.MakeQueryCompiler(); }, cluster.Settings, cluster.Cluster.Compile, ProbeLog(log))));
         follower.Send<TExecuteQuery>(client, query, TExecuteQuery{.Query = EndlessCrossJoinSql});
         const auto started = [&] {
             return std::ranges::contains(log, std::string("Query: started 2 fragments"));
@@ -4788,7 +5079,7 @@ TEST(DistributedScheduler, QueryActorAnswersOnceWhenItsEndMeetsACancel) {
         do {
             cluster.Cluster.Pump();
         } while ((cluster.Cluster.Leader.ActorsSize() != cluster.LeaderActors
-                     || follower.ActorsSize() != followerActors + 1)
+                     || follower.ActorsSize() != followerActors + 1 || answers.empty())
             && NNet::TClock::now() < deadline);
         ASSERT_EQ(answers.size(), 1u);
         EXPECT_EQ(answers.front().Response.has_value(), !failed);
@@ -5097,8 +5388,9 @@ int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     std::vector<std::string> overrides;
     for (int i = 1; i < argc; ++i) {
-        // The only engine setting the tests read; any other would be silently ignored.
-        if (!std::string_view(argv[i]).starts_with("--net:io_threads=")) {
+        // The only engine settings the tests read; any other would be silently ignored.
+        const std::string_view arg = argv[i];
+        if (!arg.starts_with("--net:io_threads=") && !arg.starts_with("--actors:threads=")) {
             std::cerr << "Unknown argument: " << argv[i] << "\n";
             return 1;
         }
@@ -5109,10 +5401,17 @@ int main(int argc, char** argv) {
         std::cerr << loaded.error() << "\n";
         return 1;
     }
+    NQdb::TEngineSettings settings;
+    NQdb::ApplyEngineConfig(config, settings);
     if (config.IsSet("net", "io_threads")) {
-        NQdb::TEngineSettings settings;
-        NQdb::ApplyEngineConfig(config, settings);
         QueryIoThreads = settings.IoThreads;
+    }
+    if (settings.ActorThreads > 0) {
+        if (QueryIoThreads) {
+            std::cerr << "--net:io_threads and --actors:threads exclude each other\n";
+            return 1;
+        }
+        QueryActorThreads = settings.ActorThreads;
     }
     NQumir::NCodeGen::TLLVMInitializer initializer;
     return RUN_ALL_TESTS();
