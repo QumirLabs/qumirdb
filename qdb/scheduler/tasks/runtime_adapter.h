@@ -458,9 +458,12 @@ private:
     struct TDestinationBuffer;
     struct TPendingOutput;
     struct TInstrumentationState;
+    struct TRouter;
 
     bool BatchingEnabled() const;
-    size_t OutputOf(uint64_t hash) const;
+    // Calls fn(row, output) for each selected row, in row order.
+    template <typename TFn>
+    void RouteRows(const TRowSet& input, std::span<const uint64_t> hashes, TFn&& fn);
     std::shared_ptr<uint64_t> ComputeHashes(const std::shared_ptr<TRowSet>& input);
     void AccumulateFilter(const TRowSet& rowSet, std::span<const uint64_t> hashes);
     void EnsureBuffers(size_t outputs);
@@ -484,6 +487,7 @@ private:
     std::shared_ptr<const THashShuffleCode> Code_;
     TInputPort Input_;
     std::vector<TOutputPort> Outputs_;
+    std::unique_ptr<TRouter> Router_;
     std::unique_ptr<TInstrumentationState> ResourceInstrumentation_;
     std::optional<TRuntimeFilterBuilder> FilterBuilder_;
     std::vector<std::unique_ptr<TDestinationBuffer>> Buffers_;
