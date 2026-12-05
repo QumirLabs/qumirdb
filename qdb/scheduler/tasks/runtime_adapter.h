@@ -114,10 +114,9 @@ struct THashShuffleCode {
     THash Hash;
     // One per input column; without them the task forwards views of its input.
     std::vector<TValueLayout> InputLayouts;
+    // An output rowset goes downstream once it reaches one of these.
     size_t TargetOutputBatchRows = 0;
     size_t MaxOutputBatchRows = 0;
-    // Also bounds the full visible input payload referenced by each buffer.
-    // Shared references are charged conservatively; one input may exceed it.
     size_t TargetOutputBatchBytes = 0;
     // Build lanes share a producer binding; each publishes one partial.
     std::shared_ptr<IRuntimeFilterProducer> ProducedFilter;
@@ -454,31 +453,27 @@ public:
     bool RebindPort(const TPortRebind& rebind) override;
 
 private:
-    struct TBufferedBatch;
-    struct TDestinationBuffer;
+    struct TOpenOutput;
     struct TPendingOutput;
     struct TInstrumentationState;
     struct TRouter;
 
     bool BatchingEnabled() const;
+    bool ManyToOne() const;
+    void Prepare();
     // Calls fn(row, output) for each selected row, in row order.
     template <typename TFn>
     void RouteRows(const TRowSet& input, std::span<const uint64_t> hashes, TFn&& fn);
     std::shared_ptr<uint64_t> ComputeHashes(const std::shared_ptr<TRowSet>& input);
     void AccumulateFilter(const TRowSet& rowSet, std::span<const uint64_t> hashes);
-    void EnsureBuffers(size_t outputs);
     void Scatter(TRowSet& rowSet);
-    void ScatterBuffered(const std::shared_ptr<TRowSet>& input);
+    void ScatterCopies(const std::shared_ptr<TRowSet>& input);
     void ScatterViews(const std::shared_ptr<TRowSet>& input);
-    void AddBufferedRows(
-        size_t dst,
-        const std::shared_ptr<TRowSet>& input,
-        std::vector<int32_t>&& rows,
-        size_t bytes,
-        const std::shared_ptr<uint64_t>& hashes,
-        size_t inputBytes);
-    void FlushBuffer(size_t dst, bool releaseInputs = false);
-    void FlushAllBuffers();
+    void ForwardInput(const std::shared_ptr<TRowSet>& input);
+    void ReserveOutput(size_t dst, size_t rows, bool hashed);
+    void AppendRows(size_t dst, const TRowSet& input, std::span<const int32_t> rows,
+        const uint64_t* hashes);
+    void EmitOutput(size_t dst);
     ETaskResult PushPending();
     void ClearPending();
     void ObserveInstrumentation();
@@ -490,7 +485,12 @@ private:
     std::unique_ptr<TRouter> Router_;
     std::unique_ptr<TInstrumentationState> ResourceInstrumentation_;
     std::optional<TRuntimeFilterBuilder> FilterBuilder_;
-    std::vector<std::unique_ptr<TDestinationBuffer>> Buffers_;
+    std::vector<TOpenOutput> Open_;
+    size_t FixedRowBytes_ = 1;
+    size_t RowsPerOutput_ = 1;
+    // Per-batch scratch: the selected rows of each output, computed hashes.
+    std::vector<std::vector<int32_t>> Rows_;
+    std::vector<uint64_t> Hashes_;
     std::vector<TPendingOutput> Pending_;
     size_t PendingIndex_ = 0;
     bool InputFinished_ = false;
