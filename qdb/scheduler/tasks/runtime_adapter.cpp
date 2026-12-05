@@ -1002,7 +1002,7 @@ ETaskResult THashShuffleTask::Execute() {
         return ETaskResult::FINISHED;
     }
 
-    if (PendingIndex_ < Pending_.size()) {
+    if (!Pending_.empty()) {
         return PushPending();
     }
 
@@ -1068,8 +1068,8 @@ void THashShuffleTask::ObserveInstrumentation() {
     for (const auto& open : Open_) {
         bytes += open.Allocated;
     }
-    for (size_t i = PendingIndex_; i < Pending_.size(); ++i) {
-        const auto& rowSet = Pending_[i].RowSet;
+    for (const auto& pending : Pending_) {
+        const auto& rowSet = pending.RowSet;
         if (rowSet.Destroy == DestroyHashShuffleRowSet) {
             const auto* view = static_cast<const THashShuffleRowSetData*>(rowSet.Private);
             retain(view->Input.get(), *view->Input);
@@ -1474,29 +1474,32 @@ void THashShuffleTask::ScatterViews(const std::shared_ptr<TRowSet>& input) {
     }
 }
 
+// A full lane does not hold back the others: their rowsets go on, and the full
+// lane keeps its own, in order, for the next call.
 ETaskResult THashShuffleTask::PushPending() {
-    while (PendingIndex_ < Pending_.size()) {
-        auto& pending = Pending_[PendingIndex_];
-        const auto& output = Outputs_[pending.Destination];
-        if (!output.CanPush() || !output.Push(std::move(pending.RowSet))) {
-            return ETaskResult::BLOCKED_OUTPUT;
+    BlockedLanes_.assign(Outputs_.size(), 0);
+    size_t kept = 0;
+    for (auto& pending : Pending_) {
+        const size_t dst = pending.Destination;
+        const auto& output = Outputs_[dst];
+        if (!BlockedLanes_[dst] && output.CanPush() && output.Push(std::move(pending.RowSet))) {
+            continue;
         }
-        ++PendingIndex_;
-        ObserveInstrumentation();
+        BlockedLanes_[dst] = 1;
+        Pending_[kept++] = pending;
     }
-    ClearPending();
+    Pending_.resize(kept);
     ObserveInstrumentation();
-    return ETaskResult::OK;
+    return kept == 0 ? ETaskResult::OK : ETaskResult::BLOCKED_OUTPUT;
 }
 
 void THashShuffleTask::ClearPending() {
-    for (size_t i = PendingIndex_; i < Pending_.size(); ++i) {
-        if (Pending_[i].RowSet.RefCount) {
-            Release(&Pending_[i].RowSet);
+    for (auto& pending : Pending_) {
+        if (pending.RowSet.RefCount) {
+            Release(&pending.RowSet);
         }
     }
     Pending_.clear();
-    PendingIndex_ = 0;
 }
 
 void TSourceTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
