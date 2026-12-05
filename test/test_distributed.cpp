@@ -890,23 +890,47 @@ private:
     std::shared_ptr<TWorkerState> State_;
 };
 
-// A port nobody listens on now, as test_qdbd_cli.py picks them.
-int FreePort() {
-    const int fd = ::socket(AF_INET6, SOCK_STREAM, 0);
+// Whether a fresh socket of `family` binds to `address`, which then holds the bound address.
+bool Binds(int family, sockaddr* address, socklen_t size) {
+    const int fd = ::socket(family, SOCK_STREAM, 0);
     if (fd < 0) {
         throw std::runtime_error("cannot pick a free port");
     }
-    sockaddr_in6 address{};
-    address.sin6_family = AF_INET6;
-    socklen_t size = sizeof(address);
-    const bool bound =
-        ::bind(fd, reinterpret_cast<sockaddr*>(&address), size) == 0 &&
-        ::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &size) == 0;
+    const bool bound = ::bind(fd, address, size) == 0 && ::getsockname(fd, address, &size) == 0;
     ::close(fd);
-    if (!bound) {
-        throw std::runtime_error("cannot pick a free port");
+    return bound;
+}
+
+// A port nobody listens on now, as test_qdbd_cli.py picks them: free on "::", where the nodes
+// listen, and on 127.0.0.1, where they connect. macOS gives a port of "::" that a socket on
+// 127.0.0.1 holds, and that socket then gets the connections.
+int FreePort() {
+    while (true) {
+        sockaddr_in6 any{};
+        any.sin6_family = AF_INET6;
+        if (!Binds(AF_INET6, reinterpret_cast<sockaddr*>(&any), sizeof(any))) {
+            throw std::runtime_error("cannot pick a free port");
+        }
+        sockaddr_in loopback{};
+        loopback.sin_family = AF_INET;
+        loopback.sin_port = any.sin6_port;
+        loopback.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (Binds(AF_INET, reinterpret_cast<sockaddr*>(&loopback), sizeof(loopback))) {
+            return ntohs(any.sin6_port);
+        }
     }
-    return ntohs(address.sin6_port);
+}
+
+// N distinct free ports: Linux picks a port at random and may give one it gave a moment ago.
+template <size_t N>
+std::array<int, N> FreePorts() {
+    std::array<int, N> ports{};
+    for (size_t i = 0; i < N; ++i) {
+        do {
+            ports[i] = FreePort();
+        } while (std::find(ports.begin(), ports.begin() + i, ports[i]) != ports.begin() + i);
+    }
+    return ports;
 }
 
 // Set by --net:io_threads=N: the query tests then run over loopback sockets with the
@@ -1120,7 +1144,7 @@ struct TTestCluster {
         Factory.RegisterDeserializer<TDataChunk>();
         const std::array<TTestNode*, 2> nodes{&Leader, &Follower};
         const std::array<TNodeId, 2> ids{leaderId, static_cast<TNodeId>(leaderId == 1 ? 2 : 1)};
-        const std::array<int, 2> ports{FreePort(), FreePort()};
+        const auto ports = FreePorts<2>();
         // Both listen before either connects, so no connect waits for the reconnect back-off.
         for (size_t i = 0; i < 2; ++i) {
             nodes[i]->Listen(ports[i]);
@@ -1140,7 +1164,7 @@ struct TTestCluster {
         Resolver.emplace(Loop.Poller());
         const std::array<TActorSystem*, 2> systems{&Leader.Single(), &Follower.Single()};
         const std::array<TNodeId, 2> ids{leaderId, static_cast<TNodeId>(leaderId == 1 ? 2 : 1)};
-        const std::array<int, 2> ports{FreePort(), FreePort()};
+        const auto ports = FreePorts<2>();
         // Both listen before either connects, so no connect waits for the reconnect back-off.
         std::array<std::optional<TSocket>, 2> listeners;
         for (size_t i = 0; i < 2; ++i) {
