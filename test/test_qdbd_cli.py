@@ -73,18 +73,24 @@ class Node:
 
 @contextlib.contextmanager
 def cluster(count, *args):
-    """Starts nodes 1..count with `args`, node 1 the leader, and waits until each listens on its
-    --node and --http-port ports; yields these ports, the node ports first, and the nodes.
-    A later free_port(), here or in a parallel test, may return a picked port again: a node that
-    then exits with "Cannot listen" starts the nodes again on new ports."""
+    """Starts nodes 1..count and waits until each listens; yields their --node ports, --http-port
+    ports and the nodes. When another process took a port, the nodes start again on new ones."""
     for attempt in range(1, 6):
-        ports = [free_port() for _ in range(2 * count)]
+        # Distinct: Linux picks a port at random and may give one it gave a moment ago
+        ports = []
+        while len(ports) < 2 * count:
+            if (port := free_port()) not in ports:
+                ports.append(port)
         hosts = [arg for i in range(count) for arg in ("--node", f"127.0.0.1:{ports[i]}:{i + 1}")]
-        nodes = [Node(*hosts, "--node-id", str(i + 1), "--leader-id", "1", "--http-port", str(ports[count + i]), *args)
-                 for i in range(count)]
+        nodes = []
         try:
+            for i in range(count):
+                nodes.append(Node(*hosts, "--node-id", str(i + 1), "--leader-id", "1",
+                                  "--http-port", str(ports[count + i]), *args))
             down = next(((i, port) for i, node in enumerate(nodes)
                          for port in (ports[i], ports[count + i]) if not node.listens(port)), None)
+            # A node that lost its bind may have passed: another process accepts on its port
+            down = down or next(((i, ports[i]) for i, node in enumerate(nodes) if node.proc.poll() is not None), None)
             if down is None:
                 yield ports, nodes
                 return

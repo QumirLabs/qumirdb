@@ -3514,9 +3514,10 @@ TEST(DistributedScheduler, IoThreadsSerializeAndParseChunks) {
     EXPECT_EQ(factory.PayloadWriter(TDataChunk::MessageId), nullptr);
     auto io = MakeIoThreads<NNet::TDefaultPoller>(1);
     TActorSystem system(&loop.Poller(), 1);
-    system.AddNode(2, io->MakeNode(factory, NNet::THostPort("127.0.0.1", FreePort())));
+    const auto ports = FreePorts<2>();
+    system.AddNode(2, io->MakeNode(factory, NNet::THostPort("127.0.0.1", ports[0])));
     EXPECT_NE(factory.PayloadWriter(TDataChunk::MessageId), nullptr);
-    io->ServeInbound(system, 1, NNet::TAddress{"::", FreePort()}, factory);
+    io->ServeInbound(system, 1, NNet::TAddress{"::", ports[1]}, factory);
 
     std::atomic<bool> intact = false;
     const std::vector<NQdb::TValueLayout> layouts{{.Width = 8}};
