@@ -275,7 +275,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateMeasureAst(
 // funcs[i] selects the body ("count"|"sum"|"min"|"max"), generated under the
 // positional name reduce_i. N is exactly funcs.size(), not a fixed builtin set.
 //
-// The result is meant for static injection via MergeKernelLibrary before
+// The result is meant for static injection into the kernel block before
 // kernel compilation: generated table code calls reduce_0..reduce_{N-1}
 // directly by name (no function pointers, no runtime dispatch on Func).
 std::vector<NQumir::NAst::TExprPtr> GenReducerFunDecls(
