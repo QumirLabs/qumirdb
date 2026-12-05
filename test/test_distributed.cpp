@@ -1444,7 +1444,9 @@ TEST(DistributedScheduler, HeartbeatsAdvertiseLocalSchedulersAndAllowAllocation)
         }
         EXPECT_GE(onLeader, 2);
         EXPECT_GE(onFollower, 2);
-        cluster.Pump();
+        cluster.PumpUntil([&] {
+            return cluster.Leader.ActorsSize() == leaderActors && cluster.Follower.ActorsSize() == followerActors;
+        });
         EXPECT_EQ(cluster.Leader.ActorsSize(), leaderActors);
         EXPECT_EQ(cluster.Follower.ActorsSize(), followerActors);
     }
@@ -1469,7 +1471,9 @@ TEST(DistributedScheduler, LocalSchedulerCreatesIndependentActors) {
             EXPECT_TRUE(unique.insert(actor.ToString()).second);
             cluster.Follower.Send<TPoison>(cluster.Client, actor, TPoison{});
         }
-        cluster.Pump();
+        cluster.PumpUntil([&] {
+            return cluster.Follower.ActorsSize() == before;
+        });
         EXPECT_EQ(cluster.Follower.ActorsSize(), before);
     }
 }
@@ -1798,7 +1802,9 @@ TEST(DistributedAllocation, LocalSchedulerAllowsOversubscription) {
     for (const auto actor : cluster.Responses.back().ActorIds) {
         cluster.Follower.Send<TPoison>(cluster.Client, actor, TPoison{});
     }
-    cluster.Pump();
+    cluster.PumpUntil([&] {
+        return cluster.Follower.ActorsSize() == before;
+    });
     EXPECT_EQ(cluster.Follower.ActorsSize(), before);
 }
 
@@ -4821,7 +4827,9 @@ TEST(DistributedScheduler, CleanerTakesAGraphStoppedWhileItRuns) {
         EXPECT_LT(released, produced);
         const auto actors = cluster.Follower.ActorsSize();
         cluster.Follower.Send<TPoison>(query, actor, TPoison{});
-        cluster.Pump();
+        cluster.PumpUntil([&] {
+            return cluster.Follower.ActorsSize() == actors - 1;
+        });
         EXPECT_EQ(cluster.Follower.ActorsSize(), actors - 1);
         EXPECT_EQ(destroyed.load(), released);
     }
@@ -5089,8 +5097,12 @@ TEST(DistributedScheduler, QueryActorAnswersOnceWhenItsEndMeetsACancel) {
         for (const auto& resources : cluster.Resources) {
             EXPECT_EQ(resources->UsedSlots.load(), 0u);
         }
+        // On the pool one pump does not process the poison; the next iteration's baseline must not count the client.
         follower.Send<TPoison>(client, client, TPoison{});
-        cluster.Cluster.Pump();
+        cluster.Cluster.PumpUntil([&] {
+            return follower.ActorsSize() == followerActors;
+        });
+        EXPECT_EQ(follower.ActorsSize(), followerActors);
     }
 }
 
