@@ -18,4 +18,5 @@ jobs:
     - name: Test
       env:
         RUSTUP_TOOLCHAIN: 1.98.1
-      run: ctest --test-dir build -L variant -j "$(nproc)" --output-on-failure
+      # One at a time: parallel test_reg processes race on a temp file (#824).
+      run: ctest --test-dir build -L variant --output-on-failure
