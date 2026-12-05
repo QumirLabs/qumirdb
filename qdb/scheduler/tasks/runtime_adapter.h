@@ -461,8 +461,9 @@ private:
     struct TRouter;
 
     bool BatchingEnabled() const;
-    // Sets the output of every selected row and the row count of each output.
-    void RouteRows(const TRowSet& input, std::span<const uint64_t> hashes);
+    // Calls fn(row, output) for each selected row, in row order.
+    template <typename TFn>
+    void RouteRows(const TRowSet& input, std::span<const uint64_t> hashes, TFn&& fn);
     std::shared_ptr<uint64_t> ComputeHashes(const std::shared_ptr<TRowSet>& input);
     void AccumulateFilter(const TRowSet& rowSet, std::span<const uint64_t> hashes);
     void EnsureBuffers(size_t outputs);

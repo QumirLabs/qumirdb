@@ -2356,13 +2356,13 @@ uint64_t NextRandom(uint64_t& state) {
     return state;
 }
 
-// The output of a row is hash mod partitions, through Routes when there are
-// more partitions than outputs: divisors with and without a power of two, and
-// hashes at the 32- and 64-bit edges and next to multiples of the divisor.
+// The partition of a row is hash mod partitions: divisors with and without a
+// power of two, hashes at the 32- and 64-bit edges and next to multiples of the
+// divisor. Above 32 partitions, Routes send partition p to digit k of p in base
+// 7, and six runs read the whole partition back.
 TEST(SchedulerRuntimeAdapter, HashShuffleRoutesEveryHashModPartitions) {
-    for (uint64_t partitions : {1, 2, 3, 7, 16, 18, 32, 1000, 65521, 65539}) {
+    for (uint64_t partitions : {1, 2, 3, 7, 16, 18, 32, 1000, 1024, 65521, 65536, 65539}) {
         SCOPED_TRACE(partitions);
-        const size_t outputs = partitions <= 32 ? partitions : 7;
         std::vector<uint64_t> hashes = {0, 1, 2, 3, 31, 32, 33, 0xffffffffull, 1ull << 32,
             (1ull << 32) + 1, (1ull << 63) - 1, 1ull << 63, (1ull << 63) + 1, ~0ull - 1, ~0ull};
         const std::initializer_list<uint64_t> multiples = {
@@ -2374,52 +2374,65 @@ TEST(SchedulerRuntimeAdapter, HashShuffleRoutesEveryHashModPartitions) {
         while (hashes.size() < 4096) {
             hashes.push_back(NextRandom(state));
         }
-        auto expected = [&](uint64_t hash) {
-            return (hash % partitions) % outputs;
+
+        // The output of every row; `outputs` for a row that got none.
+        auto scatter = [&](size_t outputs, std::vector<uint32_t> routes) {
+            std::atomic<int> destroyed = 0;
+            TOneToOneConnection input(1);
+            TShuffleOutputs output(1, outputs);
+            auto rowSet = MakeRowSet(static_cast<int64_t>(hashes.size()), &destroyed);
+            rowSet.Hash = hashes.data();
+            EXPECT_TRUE(input.Push(0, std::move(rowSet)));
+            input.Finish(0);
+            auto code = std::make_shared<THashShuffleCode>([](TRowSet*, uint64_t*) {
+                ADD_FAILURE() << "shuffle recomputed input hashes";
+                return false;
+            });
+            code->UseInputHash = true;
+            code->Routes = std::move(routes);
+            THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
+            EXPECT_EQ(task.Execute(), ETaskResult::OK);
+            std::vector<uint64_t> routed(hashes.size(), outputs);
+            for (size_t dst = 0; dst < outputs; ++dst) {
+                TRowSet batch{};
+                if (output[dst].Fetch(0, batch) != EFetchResult::OK) {
+                    continue;
+                }
+                for (int64_t row = 0; row < batch.RowCount; ++row) {
+                    if (!batch.Selection || batch.Selection[row] != 0) {
+                        routed[row] = dst;
+                    }
+                }
+                Release(&batch);
+            }
+            EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
+            return routed;
         };
 
-        std::atomic<int> destroyed = 0;
-        TOneToOneConnection input(1);
-        TShuffleOutputs output(1, outputs);
-        auto rowSet = MakeRowSet(static_cast<int64_t>(hashes.size()), &destroyed);
-        rowSet.Hash = hashes.data();
-        ASSERT_TRUE(input.Push(0, std::move(rowSet)));
-        input.Finish(0);
-        auto code = std::make_shared<THashShuffleCode>([](TRowSet*, uint64_t*) {
-            ADD_FAILURE() << "shuffle recomputed input hashes";
-            return false;
-        });
-        code->UseInputHash = true;
-        if (partitions > outputs) {
-            for (uint64_t partition = 0; partition < partitions; ++partition) {
-                code->Routes.push_back(static_cast<uint32_t>(partition % outputs));
-            }
-        }
-        THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
-        EXPECT_EQ(task.Execute(), ETaskResult::OK);
-
-        std::vector<size_t> routed(hashes.size(), outputs);
-        for (size_t dst = 0; dst < outputs; ++dst) {
-            TRowSet batch{};
-            if (output[dst].Fetch(0, batch) != EFetchResult::OK) {
-                continue;
-            }
-            for (int64_t row = 0; row < batch.RowCount; ++row) {
-                if (!batch.Selection || batch.Selection[row] != 0) {
-                    routed[row] = dst;
+        std::vector<uint64_t> partitionOf(hashes.size(), 0);
+        if (partitions <= 32) {
+            partitionOf = scatter(partitions, {});
+        } else {
+            uint64_t scale = 1;
+            for (int digit = 0; digit < 6; ++digit, scale *= 7) {
+                std::vector<uint32_t> routes(partitions);
+                for (uint64_t partition = 0; partition < partitions; ++partition) {
+                    routes[partition] = static_cast<uint32_t>(partition / scale % 7);
+                }
+                const auto routed = scatter(7, std::move(routes));
+                for (size_t row = 0; row < hashes.size(); ++row) {
+                    partitionOf[row] += routed[row] * scale;
                 }
             }
-            Release(&batch);
         }
         size_t wrong = 0;
         for (size_t row = 0; row < hashes.size(); ++row) {
-            if (routed[row] != expected(hashes[row]) && wrong++ == 0) {
-                ADD_FAILURE() << "hash " << hashes[row] << " went to " << routed[row]
-                    << " instead of " << expected(hashes[row]);
+            if (partitionOf[row] != hashes[row] % partitions && wrong++ == 0) {
+                ADD_FAILURE() << "hash " << hashes[row] << " went to partition " << partitionOf[row]
+                    << " instead of " << hashes[row] % partitions;
             }
         }
         EXPECT_EQ(wrong, 0u);
-        EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
     }
 }
 
@@ -2491,8 +2504,8 @@ TRowSet MakeWideBatch(int64_t rows, uint64_t seed, bool nullable, EWideSelection
     data->Data[7].assign(text.begin(), text.end());
     data->Data[8].assign(text.rbegin(), text.rend());
     for (size_t column = 0; column < WideLayouts.size(); ++column) {
-        // The bitmap column's validity starts at bit 5, its values at bit 3.
-        const int32_t maskOffset = WideLayouts[column].Bitmap ? 5 : 0;
+        // Validity starts at bit 5 in every column, bitmap values at bit 3.
+        const int32_t maskOffset = 5;
         TColumn col{
             .Data = data->Data[column].data(),
             .DataBitOffset = WideLayouts[column].Bitmap ? 3 : 0,
