@@ -58,9 +58,6 @@ TAnnotationContext MakeAnnotationContext(
 
 // Kernels read a DATE as its storage integer, as qumirdb.oz declares DATE columns, so a
 // plan AST is erased before Qumir compiles it: every kernel and planning-time function.
-NQumir::NAst::TTypePtr EraseDateType(
-    NQumir::NAst::TTypeFactory& types,
-    const NQumir::NAst::TTypePtr& type);
 void EraseDateTypes(NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TExprPtr& ast);
 
 // Lightweight SQL type inference for a Project/filter/aggregate expression over

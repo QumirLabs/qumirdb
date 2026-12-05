@@ -410,10 +410,6 @@ TTypePtr TExternalTypingResolver::QumirdbReturnType(const std::string& name) {
     return Impl_->Typing().ExternReturnType(name);
 }
 
-TTypePtr EraseDateType(NQumir::NAst::TTypeFactory& types, const TTypePtr& type) {
-    return TDateEraser(types).Erase(type);
-}
-
 void EraseDateTypes(NQumir::NAst::TTypeFactory& types, const TExprPtr& ast) {
     TDateEraser(types).Erase(ast);
 }

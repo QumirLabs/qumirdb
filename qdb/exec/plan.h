@@ -38,15 +38,6 @@ enum class EAggregatePhase {
     Final,
 };
 
-inline std::string_view AggregatePhaseName(EAggregatePhase phase) {
-    switch (phase) {
-        case EAggregatePhase::Single: return "single";
-        case EAggregatePhase::Partial: return "partial";
-        case EAggregatePhase::Final: return "final";
-    }
-    return "unknown";
-}
-
 inline std::string_view ExecPlanNodeKindName(EExecPlanNodeKind kind) {
     switch (kind) {
         case EExecPlanNodeKind::Source: return "source";
