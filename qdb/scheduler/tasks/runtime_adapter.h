@@ -473,7 +473,7 @@ private:
     void ReserveOutput(size_t dst, size_t rows, bool hashed);
     void AppendRows(size_t dst, const TRowSet& input, std::span<const int32_t> rows,
         const uint64_t* hashes);
-    void EmitOutput(size_t dst);
+    void EmitOutput(size_t dst, bool shrink = false);
     ETaskResult PushPending();
     void ClearPending();
     void ObserveInstrumentation();

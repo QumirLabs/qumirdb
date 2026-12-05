@@ -227,16 +227,10 @@ flowchart LR
     A1 --> Parent
 ```
 
-The shuffle computes hashes first and sends each row to the output of
-partition `hash mod partitions`. With batching on, it appends the selected rows
-of an input to the rowsets of their outputs at once, column by column, while
-the input is still in cache, and releases the input: no output references it.
-A row is copied once, and no input is pinned until the output fills or EOF.
-An output rowset goes downstream when it reaches the configured row or byte
-threshold, and at EOF. A many-to-one shuffle forwards a dense input that fills
-an output alone as it is. Without batching the shuffle emits selection views of
-its input, which keep the input alive until consumed. Pending output is drained
-before reading another input, so backpressure does not grow the buffered set.
+The shuffle sends each row to the output of partition `hash mod partitions`
+and emits an output rowset when it reaches the configured row or byte
+threshold, and at EOF. Pending output is drained before reading another input,
+so backpressure does not grow the buffered set.
 Aggregate tasks own separate hash table state; compiled aggregate kernels are
 shared.
 

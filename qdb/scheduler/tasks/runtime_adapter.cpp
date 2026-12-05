@@ -169,6 +169,38 @@ void ReservePayload(TShuffleColumnData& column, size_t used, size_t bytes) {
     column.PayloadCapacity = capacity;
 }
 
+// Moves the first `count` elements of a buffer into one of exactly that size.
+template <typename T>
+void ShrinkBuffer(std::unique_ptr<T[]>& buffer, size_t count) {
+    if (!buffer) {
+        return;
+    }
+    auto exact = std::make_unique_for_overwrite<T[]>(count);
+    if (count > 0) {
+        std::memcpy(exact.get(), buffer.get(), count * sizeof(T));
+    }
+    buffer = std::move(exact);
+}
+
+void ShrinkOutput(TMaterializedShuffleRowSetData& data, std::span<const TValueLayout> layouts,
+    size_t rows)
+{
+    for (size_t colIdx = 0; colIdx < layouts.size(); ++colIdx) {
+        const auto& layout = layouts[colIdx];
+        auto& column = data.Gathered[colIdx];
+        if (layout.IsString()) {
+            ShrinkBuffer(column.Data, static_cast<size_t>(column.Offsets[rows]));
+            ShrinkBuffer(column.Offsets, rows + 1);
+        } else if (layout.Bitmap) {
+            ShrinkBuffer(column.Data, (rows + 7) / 8);
+        } else {
+            ShrinkBuffer(column.Data, rows * static_cast<size_t>(layout.Width));
+        }
+        ShrinkBuffer(column.Mask, (rows + 7) / 8);
+    }
+    ShrinkBuffer(data.Hashes, rows);
+}
+
 // The bytes of a row outside string payload; a bitmap counts as one byte.
 size_t FixedRowBytes(std::span<const TValueLayout> layouts) {
     size_t total = 0;
@@ -918,7 +950,10 @@ struct THashShuffleTask::TOpenOutput {
     std::unique_ptr<TMaterializedShuffleRowSetData> Data;
     size_t Rows = 0;
     size_t Capacity = 0;
+    // The bytes of its rows, against the output targets.
     size_t Bytes = 0;
+    // The bytes of its buffers, for instrumentation.
+    size_t Allocated = 0;
 };
 
 // Partition = hash mod Partitions on every node, computed without a division:
@@ -988,8 +1023,10 @@ ETaskResult THashShuffleTask::Execute() {
                 Code_->ProducedFilter->FinishProducer(std::move(builder).TakePartial());
                 FilterBuilder_.reset();
             }
+            // A tail would keep the slack of its buffers in a consumer that
+            // retains its input.
             for (size_t dst = 0; dst < Open_.size(); ++dst) {
-                EmitOutput(dst);
+                EmitOutput(dst, /*shrink=*/true);
             }
         }
         auto result = PushPending();
@@ -1028,6 +1065,9 @@ void THashShuffleTask::ObserveInstrumentation() {
         }
         bytes += found->second;
     };
+    for (const auto& open : Open_) {
+        bytes += open.Allocated;
+    }
     for (size_t i = PendingIndex_; i < Pending_.size(); ++i) {
         const auto& rowSet = Pending_[i].RowSet;
         if (rowSet.Destroy == DestroyHashShuffleRowSet) {
@@ -1256,15 +1296,19 @@ void THashShuffleTask::ReserveOutput(size_t dst, size_t rows, bool hashed) {
         if (layout.IsString()) {
             column.Offsets = std::make_unique_for_overwrite<int64_t[]>(open.Capacity + 1);
             column.Offsets[0] = 0;
+            open.Allocated += (open.Capacity + 1) * sizeof(int64_t);
         } else if (layout.Bitmap) {
             column.Data = std::make_unique<char[]>((open.Capacity + 7) / 8);
+            open.Allocated += (open.Capacity + 7) / 8;
         } else {
-            column.Data = std::make_unique_for_overwrite<char[]>(
-                open.Capacity * static_cast<size_t>(layout.Width));
+            const size_t bytes = open.Capacity * static_cast<size_t>(layout.Width);
+            column.Data = std::make_unique_for_overwrite<char[]>(bytes);
+            open.Allocated += bytes;
         }
     }
     if (hashed) {
         data.Hashes = std::make_unique_for_overwrite<uint64_t[]>(open.Capacity);
+        open.Allocated += open.Capacity * sizeof(uint64_t);
     }
 }
 
@@ -1289,7 +1333,9 @@ void THashShuffleTask::AppendRows(size_t dst, const TRowSet& input,
             }
             const auto used = static_cast<size_t>(offsets[0]);
             const auto bytes = static_cast<size_t>(offsets[rows.size()]);
+            const size_t capacity = out.PayloadCapacity;
             ReservePayload(out, used, bytes);
+            open.Allocated += out.PayloadCapacity - capacity;
             open.Bytes += bytes - used;
             for (size_t i = 0; i < rows.size(); ++i) {
                 const int64_t length = offsets[i + 1] - offsets[i];
@@ -1315,6 +1361,7 @@ void THashShuffleTask::AppendRows(size_t dst, const TRowSet& input,
             const size_t maskBytes = (open.Capacity + 7) / 8;
             out.Mask = std::make_unique_for_overwrite<uint8_t[]>(maskBytes);
             std::memset(out.Mask.get(), 0xff, maskBytes);
+            open.Allocated += maskBytes;
         }
         for (size_t i = 0; i < rows.size(); ++i) {
             if (!SourceValid(col, rows[i])) {
@@ -1336,13 +1383,17 @@ void THashShuffleTask::AppendRows(size_t dst, const TRowSet& input,
     open.Bytes += rows.size() * FixedRowBytes_;
 }
 
-void THashShuffleTask::EmitOutput(size_t dst) {
+void THashShuffleTask::EmitOutput(size_t dst, bool shrink) {
     auto& open = Open_[dst];
     if (!open.Data) {
         return;
     }
     const auto& layouts = Code_->InputLayouts;
     auto* data = open.Data.release();
+    const size_t rows = open.Rows;
+    if (shrink && rows < open.Capacity) {
+        ShrinkOutput(*data, layouts, rows);
+    }
     for (size_t colIdx = 0; colIdx < layouts.size(); ++colIdx) {
         auto& column = data->Gathered[colIdx];
         data->Columns[colIdx] = TColumn{
