@@ -1,3 +1,4 @@
+import contextlib
 import itertools
 import os
 import re
@@ -14,24 +15,86 @@ QDBD = sys.argv.pop(1)
 
 
 def free_port():
-    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
-        s.bind(("::", 0))
-        return s.getsockname()[1]
+    # Free on "::", where qdbd listens, and on 127.0.0.1, where the nodes and the test connect:
+    # macOS gives a port of "::" that a socket on 127.0.0.1 holds, and that socket then gets the
+    # connections.
+    while True:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::", 0))
+            port = s.getsockname()[1]
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                pass
 
 
 def run(*args):
     return subprocess.run([QDBD, *args], capture_output=True, text=True, timeout=20)
 
 
-def listens(port, timeout=10):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            socket.create_connection(("127.0.0.1", port), timeout=1).close()
-            return True
-        except OSError:
+def connects(port):
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
+class Node:
+    """A qdbd process. Its stderr goes to a file, so that a failure can show it."""
+
+    def __init__(self, *args):
+        self.args = args
+        self.log = tempfile.TemporaryFile()
+        self.proc = subprocess.Popen([QDBD, *args], stderr=self.log)
+
+    def listens(self, port, timeout=10):
+        deadline = time.time() + timeout
+        while time.time() < deadline and self.proc.poll() is None:
+            if connects(port):
+                return True
             time.sleep(0.1)
-    return False
+        return False
+
+    def stderr(self):
+        self.log.seek(0)
+        return self.log.read().decode(errors="replace")
+
+    def stop(self):
+        self.proc.kill()
+        self.proc.wait()
+        self.log.close()
+
+    def __str__(self):
+        return f"qdbd {' '.join(self.args)}\nexit code: {self.proc.poll()}\nstderr:\n{self.stderr()[-4000:]}"
+
+
+@contextlib.contextmanager
+def cluster(count, *args):
+    """Starts nodes 1..count with `args`, node 1 the leader, and waits until each listens on its
+    --node and --http-port ports; yields these ports, the node ports first, and the nodes.
+    A later free_port(), here or in a parallel test, may return a picked port again: a node that
+    then exits with "Cannot listen" starts the nodes again on new ports."""
+    for attempt in range(1, 6):
+        ports = [free_port() for _ in range(2 * count)]
+        hosts = [arg for i in range(count) for arg in ("--node", f"127.0.0.1:{ports[i]}:{i + 1}")]
+        nodes = [Node(*hosts, "--node-id", str(i + 1), "--leader-id", "1", "--http-port", str(ports[count + i]), *args)
+                 for i in range(count)]
+        try:
+            down = next(((i, port) for i, node in enumerate(nodes)
+                         for port in (ports[i], ports[count + i]) if not node.listens(port)), None)
+            if down is None:
+                yield ports, nodes
+                return
+            i, port = down
+            if attempt == 5 or nodes[i].proc.poll() != 1 or "Cannot listen" not in nodes[i].stderr():
+                raise AssertionError(f"node {i + 1} does not listen on port {port}: {nodes[i]}")
+            print(f"node {i + 1}: {nodes[i].stderr().splitlines()[-1]}; starting again", file=sys.stderr)
+        finally:
+            for node in nodes:
+                node.stop()
 
 
 TABLES = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -50,38 +113,17 @@ def query(http_port, sql):
 
 class TestQdbdCli(unittest.TestCase):
     def test_node_ports_define_the_listen_ports(self):
-        ports = [free_port() for _ in range(4)]
-        nodes = [f"127.0.0.1:{ports[0]}:1", f"127.0.0.1:{ports[1]}:2"]
-        procs = []
-        try:
-            for node_id, http_port in ((1, ports[2]), (2, ports[3])):
-                args = [QDBD, "--node", nodes[0], "--node", nodes[1], "--node-id", str(node_id),
-                        "--leader-id", "1", "--http-port", str(http_port)]
-                procs.append(subprocess.Popen(args, stderr=subprocess.DEVNULL))
-            self.assertTrue(listens(ports[0]), "node 1 must listen on its --node port")
-            self.assertTrue(listens(ports[1]), "node 2 must listen on its --node port")
-            for p in procs:
-                self.assertIsNone(p.poll(), "a node exited")
-        finally:
-            for p in procs:
-                p.kill()
-                p.wait()
+        with cluster(2) as (ports, nodes):
+            self.assertTrue(connects(ports[0]), "node 1 must listen on its --node port")
+            self.assertTrue(connects(ports[1]), "node 2 must listen on its --node port")
+            for node in nodes:
+                self.assertIsNone(node.proc.poll(), f"a node exited: {node}")
 
     def test_jit_cache_dir_is_filled_by_the_first_query_and_hit_by_the_second(self):
-        ports = [free_port() for _ in range(4)]
-        nodes = [f"127.0.0.1:{ports[0]}:1", f"127.0.0.1:{ports[1]}:2"]
         sql = "SELECT id % 7 AS k, SUM(d15) AS total FROM decimals GROUP BY id % 7"
-        procs = []
         with tempfile.TemporaryDirectory() as tmp:
             cache = os.path.join(tmp, "missing", "jit")  # created by the daemon
-            try:
-                for node_id, http_port in ((1, ports[2]), (2, ports[3])):
-                    args = [QDBD, "--node", nodes[0], "--node", nodes[1], "--node-id", str(node_id),
-                            "--leader-id", "1", "--http-port", str(http_port), "--data", TABLES,
-                            f"--jit:cache_dir={cache}"]
-                    procs.append(subprocess.Popen(args, stderr=subprocess.DEVNULL))
-                for port in ports:
-                    self.assertTrue(listens(port))
+            with cluster(2, "--data", TABLES, f"--jit:cache_dir={cache}") as (ports, _):
 
                 def files():
                     return {os.path.join(d, f): os.stat(os.path.join(d, f)).st_mtime_ns
@@ -102,22 +144,9 @@ class TestQdbdCli(unittest.TestCase):
                 self.assertTrue(snapshots[0], "the first query must write cache files")
                 self.assertEqual(snapshots[0], snapshots[1], "the second query must only hit the cache")
                 self.assertEqual(bodies[0], bodies[1])
-            finally:
-                for p in procs:
-                    p.kill()
-                    p.wait()
 
     def test_queries_do_not_share_pruned_table_sources(self):
-        ports = [free_port() for _ in range(4)]
-        nodes = [f"127.0.0.1:{ports[0]}:1", f"127.0.0.1:{ports[1]}:2"]
-        procs = []
-        try:
-            for node_id, http_port in ((1, ports[2]), (2, ports[3])):
-                args = [QDBD, "--node", nodes[0], "--node", nodes[1], "--node-id", str(node_id),
-                        "--leader-id", "1", "--http-port", str(http_port), "--data", TABLES]
-                procs.append(subprocess.Popen(args, stderr=subprocess.DEVNULL))
-            for port in ports:
-                self.assertTrue(listens(port))
+        with cluster(2, "--data", TABLES) as (ports, _):
             # The first query prunes "decimals" to id and d15; the second reads more of them.
             for sql, lines in (
                 ("SELECT id % 7 AS k, SUM(d15) AS total FROM decimals GROUP BY id % 7", None),
@@ -132,23 +161,14 @@ class TestQdbdCli(unittest.TestCase):
                 self.assertEqual(status, 200, body)
                 if lines is not None:
                     self.assertEqual(len(body.splitlines()), lines, body[:200])
-        finally:
-            for p in procs:
-                p.kill()
-                p.wait()
 
     def test_replaced_table_file_with_the_same_mtime_is_reopened(self):
-        ports = [free_port() for _ in range(2)]
         amounts = os.path.join(os.path.dirname(TABLES), "..", "decimal_input", "tables", "amounts.parquet")
         with tempfile.TemporaryDirectory() as tmp:
             table = os.path.join(tmp, "t.parquet")
             shutil.copyfile(os.path.join(TABLES, "decimals.parquet"), table)
             stat = os.stat(table)
-            p = subprocess.Popen([QDBD, "--node", f"127.0.0.1:{ports[0]}:1", "--node-id", "1",
-                                  "--leader-id", "1", "--http-port", str(ports[1]), "--data", tmp],
-                                 stderr=subprocess.DEVNULL)
-            try:
-                self.assertTrue(listens(ports[1]))
+            with cluster(1, "--data", tmp) as (ports, _):
                 bodies = []
                 for step in range(2):
                     if step:
@@ -163,52 +183,26 @@ class TestQdbdCli(unittest.TestCase):
                     self.assertEqual(status, 200, body)
                     bodies.append(body)
                 self.assertNotEqual(bodies[0], bodies[1])
-            finally:
-                p.kill()
-                p.wait()
 
     def test_every_poller_and_transport_serves_a_query(self):
         pollers = re.search(r"--net:poller=name .*one of: ([^(]*)", run("--help").stdout).group(1)
         transports = ("--net:io_threads=0", "--net:io_threads=1", "--net:io_threads=2",
                       "--actors:threads=1", "--actors:threads=3")
         for poller, transport in itertools.product([p.strip() for p in pollers.split(",")], transports):
-            with self.subTest(poller=poller, transport=transport):
-                ports = [free_port() for _ in range(4)]
-                nodes = [f"127.0.0.1:{ports[0]}:1", f"127.0.0.1:{ports[1]}:2"]
-                procs = []
-                try:
-                    for node_id, http_port in ((1, ports[2]), (2, ports[3])):
-                        args = [QDBD, "--node", nodes[0], "--node", nodes[1], "--node-id", str(node_id),
-                                "--leader-id", "1", "--http-port", str(http_port), "--data", TABLES,
-                                f"--net:poller={poller}", transport]
-                        procs.append(subprocess.Popen(args, stderr=subprocess.DEVNULL))
-                    for port in ports:
-                        self.assertTrue(listens(port))
-                    status, body = None, ""
-                    for _ in range(20):  # the compute actors may still be joining
-                        status, body = query(ports[2], "SELECT COUNT(*) FROM decimals")
-                        if status != 503:
-                            break
-                        time.sleep(0.25)
-                    self.assertEqual(status, 200, body)
-                    self.assertIn("256", body)
-                finally:
-                    for p in procs:
-                        p.kill()
-                        p.wait()
+            with self.subTest(poller=poller, transport=transport), \
+                    cluster(2, "--data", TABLES, f"--net:poller={poller}", transport) as (ports, _):
+                status, body = None, ""
+                for _ in range(20):  # the compute actors may still be joining
+                    status, body = query(ports[2], "SELECT COUNT(*) FROM decimals")
+                    if status != 503:
+                        break
+                    time.sleep(0.25)
+                self.assertEqual(status, 200, body)
+                self.assertIn("256", body)
 
     def test_two_peers_on_one_loop_serve_a_query(self):
         # With one loop, the nodes to both peers write on it and share its resolver.
-        ports = [free_port() for _ in range(6)]
-        nodes = [arg for i in range(3) for arg in ("--node", f"127.0.0.1:{ports[i]}:{i + 1}")]
-        procs = []
-        try:
-            for node_id in (1, 2, 3):
-                args = [QDBD, *nodes, "--node-id", str(node_id), "--leader-id", "1",
-                        "--http-port", str(ports[2 + node_id]), "--data", TABLES, "--actors:threads=1"]
-                procs.append(subprocess.Popen(args, stderr=subprocess.DEVNULL))
-            for port in ports:
-                self.assertTrue(listens(port))
+        with cluster(3, "--data", TABLES, "--actors:threads=1") as (ports, _):
             status, body = None, ""
             for _ in range(20):  # the compute actors may still be joining
                 status, body = query(ports[3], "SELECT COUNT(*) FROM decimals")
@@ -217,10 +211,6 @@ class TestQdbdCli(unittest.TestCase):
                 time.sleep(0.25)
             self.assertEqual(status, 200, body)
             self.assertIn("256", body)
-        finally:
-            for p in procs:
-                p.kill()
-                p.wait()
 
     def test_unavailable_poller_lists_the_available_ones(self):
         missing = "kqueue" if sys.platform.startswith("linux") else "epoll"
