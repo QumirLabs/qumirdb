@@ -227,19 +227,16 @@ flowchart LR
     A1 --> Parent
 ```
 
-The shuffle computes hashes first, then either emits selection-view rowsets or
-materializes accumulated rows when batching crosses the configured thresholds.
-The byte threshold also bounds the full visible input payload referenced by
-each destination buffer. A sparse selection can retain far more input than its
-selected output contains; counting only output would pin scan batches until
-EOF. References shared across destinations are charged conservatively. A single
-input at the retention limit is copied when its view selects only part of the
-input, so a downstream blocking operator does not inherit the large owner.
-Dense single-input batches can remain views. One oversized input can exceed
-the threshold. Queued dense views keep their input alive until consumed.
-Pending output is drained before reading another input,
-so backpressure does not grow the buffered set. This bounds visible references,
-not opaque source allocations or process RSS.
+The shuffle computes hashes first and sends each row to the output of
+partition `hash mod partitions`. With batching on, it appends the selected rows
+of an input to the rowsets of their outputs at once, column by column, while
+the input is still in cache, and releases the input: no output references it.
+A row is copied once, and no input is pinned until the output fills or EOF.
+An output rowset goes downstream when it reaches the configured row or byte
+threshold, and at EOF. A many-to-one shuffle forwards a dense input that fills
+an output alone as it is. Without batching the shuffle emits selection views of
+its input, which keep the input alive until consumed. Pending output is drained
+before reading another input, so backpressure does not grow the buffered set.
 Aggregate tasks own separate hash table state; compiled aggregate kernels are
 shared.
 
