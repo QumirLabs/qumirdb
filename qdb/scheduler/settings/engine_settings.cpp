@@ -181,7 +181,7 @@ TEngineConfigBuilder BuildEngineConfig() {
     b.Size("max_rows", [](auto& s) -> auto& { return s.Scheduler.HashShuffle.MaxOutputBatchRows; },
         "Maximum rows per materialized shuffle batch.", 1);
     b.Size("target_bytes", [](auto& s) -> auto& { return s.Scheduler.HashShuffle.TargetOutputBatchBytes; },
-        "Byte target for shuffle output and retained inputs.", 1);
+        "Byte target per materialized shuffle batch.", 1);
 
     b.Section("aggregate");
     b.Enum("cascade_global", NScheduler::GlobalCascadeModeNames, NScheduler::ParseGlobalCascadeMode,

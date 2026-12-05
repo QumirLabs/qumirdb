@@ -15,6 +15,7 @@
 namespace NQdb {
 
 struct TColumn {
+    // Fixed-width values and bits cover every row: a null's value is unspecified but readable.
     char* Data;
     int32_t DataBitOffset = 0; // bit offset for bitmap-backed columns (bool)
     const uint8_t* Mask; // Arrow null bitmap; nullptr if all valid
