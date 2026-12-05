@@ -2556,23 +2556,33 @@ uint64_t WideKeyOf(const TRowSet& rowSet, int64_t row) {
     return key;
 }
 
-// Dense, sparse and empty batches, with and without nulls, copied into one
-// rowset per partition: every value of every layout arrives unchanged in the
-// partition of its key, and a copied null has a zero value.
+// Dense, sparse and empty batches, with and without nulls, in both orders (so
+// a mask can start after rows without nulls), and row and byte targets small
+// enough to emit and reopen outputs mid-stream: every value of every layout
+// arrives unchanged and in order in the partition of its key, and a copied null
+// has a zero value. A many-to-one shuffle forwards a dense batch that fills an
+// output alone.
 TEST(SchedulerRuntimeAdapter, HashShuffleCopiesEveryValueLayout) {
     const std::vector<std::pair<EWideSelection, bool>> batches = {
         {EWideSelection::Dense, true}, {EWideSelection::Sparse, true},
         {EWideSelection::Empty, true}, {EWideSelection::Dense, false},
         {EWideSelection::Sparse, false},
     };
-    for (size_t partitions : {1, 2, 16, 18, 32}) {
-        SCOPED_TRACE(partitions);
+    struct TTargets {
+        size_t Rows;
+        size_t Bytes;
+    };
+    auto check = [&](TTargets targets, bool reversed, size_t partitions) {
+        SCOPED_TRACE(testing::Message() << "rows " << targets.Rows << " bytes " << targets.Bytes
+            << " reversed " << reversed << " partitions " << partitions);
         std::atomic<int> destroyed = 0;
         TOneToOneConnection input(batches.size());
-        TShuffleOutputs output(1, partitions);
+        TShuffleOutputs output(1024, partitions);
         std::vector<std::vector<TWideRow>> expected(partitions);
         std::vector<std::vector<uint64_t>> expectedHashes(partitions);
-        for (size_t i = 0; i < batches.size(); ++i) {
+        std::vector<const TColumn*> inputColumns;
+        for (size_t n = 0; n < batches.size(); ++n) {
+            const size_t i = reversed ? batches.size() - 1 - n : n;
             auto rowSet = MakeWideBatch(300, 1000 + i, batches[i].second, batches[i].first, &destroyed);
             for (int64_t row = 0; row < rowSet.RowCount; ++row) {
                 if (rowSet.Selection && rowSet.Selection[row] == 0) {
@@ -2582,6 +2592,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleCopiesEveryValueLayout) {
                 expected[key % partitions].push_back(WideRow(rowSet, row));
                 expectedHashes[key % partitions].push_back(key);
             }
+            inputColumns.push_back(rowSet.Columns);
             ASSERT_TRUE(input.Push(0, std::move(rowSet)));
         }
         input.Finish(0);
@@ -2595,20 +2606,23 @@ TEST(SchedulerRuntimeAdapter, HashShuffleCopiesEveryValueLayout) {
                 }
                 return true;
             },
-            WideLayouts, 4096, 4096, 0);
+            WideLayouts, targets.Rows, targets.Rows, targets.Bytes);
         THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
         for (size_t i = 0; i < batches.size(); ++i) {
             EXPECT_EQ(task.Execute(), ETaskResult::OK);
         }
         EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
 
-        size_t copied = 0;
+        size_t emitted = 0;
         for (size_t dst = 0; dst < partitions; ++dst) {
             std::vector<TWideRow> rows;
             std::vector<uint64_t> hashes;
             TRowSet result{};
             while (output[dst].Fetch(0, result) == EFetchResult::OK) {
-                copied += result.Selection == nullptr;
+                ++emitted;
+                const bool forwarded = std::ranges::find(inputColumns, result.Columns) != inputColumns.end();
+                EXPECT_TRUE(!forwarded || partitions == 1);
+                EXPECT_TRUE(forwarded || result.Selection == nullptr);
                 for (int64_t row = 0; row < result.RowCount; ++row) {
                     if (result.Selection && result.Selection[row] == 0) {
                         continue;
@@ -2618,7 +2632,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleCopiesEveryValueLayout) {
                         hashes.push_back(result.Hash[row]);
                     }
                     for (size_t column = 0; column < WideLayouts.size(); ++column) {
-                        if (result.Selection || rows.back()[column]) {
+                        if (forwarded || rows.back()[column]) {
                             continue;
                         }
                         const auto& col = result.Columns[column];
@@ -2640,9 +2654,48 @@ TEST(SchedulerRuntimeAdapter, HashShuffleCopiesEveryValueLayout) {
                 EXPECT_EQ(hashes, expectedHashes[dst]) << "partition " << dst;
             }
         }
-        EXPECT_EQ(copied, partitions);
+        EXPECT_GE(emitted, partitions);
         EXPECT_EQ(destroyed.load(), static_cast<int>(batches.size()));
+    };
+    for (const auto targets : {TTargets{4096, 0}, TTargets{7, 0}, TTargets{64, 1000}}) {
+        for (bool reversed : {false, true}) {
+            for (size_t partitions : {1, 2, 16, 18, 32}) {
+                check(targets, reversed, partitions);
+            }
+        }
     }
+}
+
+// String payload counts against the byte target: three 40-byte strings fill a
+// 100-byte output long before its 12-row cap.
+TEST(SchedulerRuntimeAdapter, HashShuffleEmitsAtTheByteTargetOfItsStrings) {
+    std::atomic<int> destroyed = 0;
+    TOneToOneConnection input(1);
+    TShuffleOutputs output(1, 1);
+    const std::vector<TValueLayout> layouts = {TValueLayout{}};
+    auto code = std::make_shared<THashShuffleCode>(
+        [](TRowSet*, uint64_t*) {
+            ADD_FAILURE() << "a one-partition shuffle does not need hashes";
+            return false;
+        }, layouts, 64, 64, 100);
+    THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
+    auto data = std::make_unique<TShufflePayload>();
+    data->Destroyed = &destroyed;
+    data->Data = std::string(160, 'y');
+    data->Offsets32 = {0, 40, 80, 120, 160};
+    data->Column = {.Data = data->Data.data(), .Offsets = data->Offsets32.data(), .OffsetWidth = 4};
+    auto rowSet = PayloadRowSet(std::move(data), 4);
+    std::vector<uint8_t> selection = {1, 1, 0, 1};
+    rowSet.Selection = selection.data();
+    ASSERT_TRUE(input.Push(0, std::move(rowSet)));
+    EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    TRowSet result{};
+    ASSERT_EQ(output[0].Fetch(0, result), EFetchResult::OK);
+    EXPECT_EQ(result.RowCount, 3);
+    EXPECT_EQ(static_cast<const int64_t*>(result.Columns[0].Offsets)[3], 120);
+    Release(&result);
+    input.Finish(0);
+    EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
 }
 
 // The row counts of the batches a state hands out, in claim order.

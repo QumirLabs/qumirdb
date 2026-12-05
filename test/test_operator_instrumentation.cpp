@@ -457,7 +457,10 @@ TEST(OperatorInstrumentation, UnionShufflesKeepTheirOwnInputSchemas) {
     }
 }
 
-TEST(OperatorInstrumentation, ShuffleAccountsSparseRetainedOwnersOnceAcrossPartitions) {
+// Two selected rows of a 160000-byte input go to two partitions. The shuffle
+// copies them and releases the input: it retains the buffers of its open
+// outputs, sized for the output target, and then its pending outputs.
+TEST(OperatorInstrumentation, ShuffleAccountsTheBuffersOfItsOpenOutputs) {
     for (size_t retentionBudget : {1048576u, 1u}) {
         SCOPED_TRACE(retentionBudget);
         TTaskNode node;
@@ -502,12 +505,13 @@ TEST(OperatorInstrumentation, ShuffleAccountsSparseRetainedOwnersOnceAcrossParti
         input.Finish(0);
         EXPECT_EQ(task.Execute(), ETaskResult::OK);
         EXPECT_EQ(node.Instrumentation->Inputs[0].Rows, 2u);
-        const bool flushedBeforeEof = retentionBudget < 160000;
-        // A pending copied row can overlap the original shared input owner.
-        const uint64_t expectedPeak = flushedBeforeEof ? 160016u : 160000u;
-        EXPECT_EQ(node.Instrumentation->Output.Rows, flushedBeforeEof ? 2u : 0u);
-        EXPECT_EQ(node.Instrumentation->RetainedInputBytes, flushedBeforeEof ? 0u : 160000u);
-        EXPECT_EQ(node.Instrumentation->RetainedInputPeakBytes, expectedPeak);
+        // A 1 MiB target opens two outputs of 16384 rows: two columns and the
+        // hash, 8 bytes each. A one-byte target emits each row at once: two
+        // pending one-row outputs of 16 bytes.
+        const bool open = retentionBudget > 1;
+        const uint64_t expectedPeak = open ? 2u * 16384u * 24u : 32u;
+        EXPECT_EQ(node.Instrumentation->Output.Rows, open ? 0u : 2u);
+        EXPECT_EQ(node.Instrumentation->RetainedInputBytes, open ? expectedPeak : 0u);
         EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
         EXPECT_EQ(node.Instrumentation->Output.Rows, 2u);
         EXPECT_EQ(node.Instrumentation->RetainedInputBytes, 0u);
@@ -516,8 +520,8 @@ TEST(OperatorInstrumentation, ShuffleAccountsSparseRetainedOwnersOnceAcrossParti
         for (size_t partition = 0; partition < 4; ++partition) {
             TRowSet rowSet{};
             while (output[partition]->Fetch(0, rowSet) == EFetchResult::OK) {
-                EXPECT_EQ(rowSet.RowCount, flushedBeforeEof ? 1 : 10000);
-                EXPECT_EQ(rowSet.Selection == nullptr, flushedBeforeEof);
+                EXPECT_EQ(rowSet.RowCount, 1);
+                EXPECT_EQ(rowSet.Selection, nullptr);
                 Release(&rowSet);
             }
         }
