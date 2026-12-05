@@ -77,11 +77,29 @@ processor, port, and callback.
 The scheduler never executes the same task concurrently, so its heap's list of
 live allocations has one writer. Allocation headers contain their owner and
 intrusive list links; tracking uses neither a pointer map nor an extra
-allocation for each record. Tracking adds no lock to local allocation and free;
-the backing allocator is still `malloc`/`free`. A free
-from another task reads the allocation's original owner and sends the block
-to that owner's MPSC return queue with an atomic push. The owner drains this
-queue when pinned, when allocating, and before unpinning.
+allocation for each record. Tracking itself adds no lock to local allocation
+and free. A free from another task reads the allocation's original owner and
+sends the block to that owner's MPSC return queue with an atomic push. The
+owner drains this queue when pinned, when allocating, and before unpinning.
+
+Small blocks come from `malloc`. Blocks of 64 KiB and more come from a
+process-wide pool of segregated free lists, four size classes per power of two
+(Wilson et al., [Dynamic storage allocation: a survey and critical
+review](https://doi.org/10.1007/3-540-60368-9_19), 1995). A freed large block
+goes to the list of its class instead of back to the system: unmapping it would
+hold the address-space lock for writing and stall the page faults of every
+other worker. A later allocation of that class, in any task, takes it again.
+This covers the tables a stage destroys at its end, the slots a rehash leaves,
+and the buffers of a released rowset, which may be freed on any thread. A list
+is locked only for one push or pop per large block. Reused memory is not
+cleared: like `malloc`, the allocator promises no contents, and kernels
+initialize what they read.
+
+The pool keeps a freed block only while the blocks it hands out and keeps fit
+in half of physical memory. An allocation that does not fit first returns
+retained blocks, the largest first, so the pool never adds to the footprint of
+a query that needs that much itself. When the last task table of the process
+is destroyed, between queries, the pool returns every retained block.
 
 Materialized rowsets use a faster ownership transfer. Before publishing a
 rowset, the producer detaches every buffer in its owners list from the task

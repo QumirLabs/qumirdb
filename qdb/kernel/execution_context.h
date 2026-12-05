@@ -41,6 +41,7 @@ public:
 private:
     struct TBlock;
     static TBlock* NewBlock(size_t size) noexcept;
+    static void DeleteBlock(TBlock* block) noexcept;
     void Unlink(TBlock* block) noexcept;
 
     TBlock* Head_ = nullptr;
@@ -52,6 +53,7 @@ private:
 class TExecutionState {
 public:
     explicit TExecutionState(size_t taskCount);
+    ~TExecutionState();
     TKernelHeap& Heap(size_t task);
 
 private:

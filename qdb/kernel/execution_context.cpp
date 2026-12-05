@@ -1,5 +1,7 @@
 #include <qdb/kernel/execution_context.h>
 
+#include <qdb/kernel/block_pool.h>
+
 #include <cassert>
 #include <cstdlib>
 #include <limits>
@@ -37,11 +39,23 @@ TKernelHeap::TBlock* TKernelHeap::NewBlock(size_t size) noexcept {
     if (size > std::numeric_limits<size_t>::max() - sizeof(TBlock)) {
         return nullptr;
     }
-    auto* memory = std::malloc(sizeof(TBlock) + size);
+    const size_t bytes = sizeof(TBlock) + size;
+    auto* memory = TBlockPool::Takes(bytes)
+        ? TBlockPool::Process().Allocate(bytes)
+        : std::malloc(bytes);
     if (!memory) {
         return nullptr;
     }
     return new (memory) TBlock{.Size = size};
+}
+
+void TKernelHeap::DeleteBlock(TBlock* block) noexcept {
+    const size_t bytes = sizeof(TBlock) + block->Size;
+    if (TBlockPool::Takes(bytes)) {
+        TBlockPool::Process().Release(block, bytes);
+    } else {
+        std::free(block);
+    }
 }
 
 void* TKernelHeap::AllocateUnowned(size_t size) noexcept {
@@ -87,10 +101,10 @@ void TKernelHeap::Free(void* ptr) noexcept {
     auto* block = static_cast<TBlock*>(ptr) - 1;
     auto* owner = block->Owner;
     if (!owner) {
-        std::free(block);
+        DeleteBlock(block);
     } else if (owner == CurrentHeap()) {
         owner->Unlink(block);
-        std::free(block);
+        DeleteBlock(block);
     } else {
         auto* head = owner->Returned_.load(std::memory_order_relaxed);
         do {
@@ -121,7 +135,7 @@ void TKernelHeap::Collect() noexcept {
     while (block) {
         auto* next = block->ReturnedNext;
         Unlink(block);
-        std::free(block);
+        DeleteBlock(block);
         block = next;
     }
 }
@@ -131,7 +145,7 @@ void TKernelHeap::Reset() noexcept {
     while (Head_) {
         auto* block = Head_;
         Head_ = block->Next;
-        std::free(block);
+        DeleteBlock(block);
     }
     Bytes_ = 0;
 }
@@ -139,7 +153,15 @@ void TKernelHeap::Reset() noexcept {
 TExecutionState::TExecutionState(size_t taskCount)
     : TaskCount_(taskCount)
     , Heaps_(std::make_unique<TKernelHeap[]>(taskCount))
-{}
+{
+    TBlockPool::Process().BeginRun();
+}
+
+TExecutionState::~TExecutionState() {
+    // The heaps return their blocks first, so that the end of the run trims them.
+    Heaps_.reset();
+    TBlockPool::Process().EndRun();
+}
 
 TKernelHeap& TExecutionState::Heap(size_t task) {
     if (task >= TaskCount_) {
