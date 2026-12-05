@@ -23,8 +23,7 @@ struct TEngineSettings {
     EArrowMemoryPool ArrowMemoryPool = EArrowMemoryPool::Auto;
     // Read by qdbd only.
     EPollerBackend Poller = EPollerBackend::Auto;
-    uint32_t IoThreads = 0;
-    uint32_t ActorThreads = 0;
+    uint32_t ActorThreads = 3;
     bool ActorHandlerTimes = false;
 };
 

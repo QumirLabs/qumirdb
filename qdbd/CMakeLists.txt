@@ -1,6 +1,5 @@
 add_library(qumirdb_remote
     serialization.cpp
-    io_threads.cpp
     actors/collector.cpp
     actors/compile_thread.cpp
     actors/compute.cpp
@@ -12,7 +11,6 @@ add_library(qumirdb_remote
     actors/scheduler.cpp
     partitioner/partitioner.cpp
     scheduler/graph_cleaner.cpp
-    scheduler/io_thread_chunk.cpp
     scheduler/remote_task.cpp
     http/router.cpp
 )

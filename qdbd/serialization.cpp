@@ -364,7 +364,7 @@ size_t PartSize(const TRowSet& rowSet, const TValueLayout* descriptor) {
         if (rows != 0 && !IsStringLayout(layout) && !column.Data) {
             Invalid(layout.Bitmap ? "missing bitmap" : "missing buffer");
         }
-        // Checked here and not by the writer: the write may run on an I/O thread, where it must not fail.
+        // Checked here and not by the writer: the write may run on the loop of the socket, where it must not fail.
         if (rows != 0 && ((layout.Bitmap && column.DataBitOffset < 0) || (column.Mask && column.MaskBitOffset < 0))) {
             Invalid("negative bitmap offset");
         }

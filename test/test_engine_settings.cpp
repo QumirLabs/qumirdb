@@ -48,8 +48,7 @@ TEST(EngineSettings, SchemaDefaultsAreTheDefaultsOfTheSettings) {
     EXPECT_FALSE(config.GetBool("jit", "perf"));
     EXPECT_EQ(config.GetString("kernel", "backend"), "llvm");
     EXPECT_EQ(config.GetString("net", "poller"), "auto");
-    EXPECT_EQ(config.GetInt("net", "io_threads"), 0);
-    EXPECT_EQ(config.GetInt("actors", "threads"), 0);
+    EXPECT_EQ(config.GetInt("actors", "threads"), 3);
 }
 
 TEST(EngineSettings, PollerIsParsed) {
@@ -70,26 +69,17 @@ TEST(EngineSettings, ScanStrategyRejectsRemovedValue) {
     EXPECT_NE(result.error().find("one of: auto, serial_read"), std::string::npos);
 }
 
-TEST(EngineSettings, IoThreadsIsBounded) {
-    auto config = MakeConfig();
-    TEngineSettings settings;
-    ASSERT_TRUE(config.Override("net:io_threads=2").has_value());
-    ApplyEngineConfig(config, settings);
-    EXPECT_EQ(settings.IoThreads, 2u);
-    const auto result = config.Override("net:io_threads=3");
-    ASSERT_FALSE(result.has_value());
-    EXPECT_NE(result.error().find("an integer in 0..2"), std::string::npos);
-}
-
 TEST(EngineSettings, ActorThreadsIsBounded) {
     auto config = MakeConfig();
     TEngineSettings settings;
     ASSERT_TRUE(config.Override("actors:threads=64").has_value());
     ApplyEngineConfig(config, settings);
     EXPECT_EQ(settings.ActorThreads, 64u);
-    const auto result = config.Override("actors:threads=65");
-    ASSERT_FALSE(result.has_value());
-    EXPECT_NE(result.error().find("an integer in 0..64"), std::string::npos);
+    for (const auto* value : {"actors:threads=0", "actors:threads=65"}) {
+        const auto result = config.Override(value);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().find("an integer in 1..64"), std::string::npos);
+    }
 }
 
 TEST(EngineSettings, EveryDefaultSurvivesApplyingTheWholeDump) {

@@ -190,13 +190,11 @@ class TestQdbdCli(unittest.TestCase):
                     bodies.append(body)
                 self.assertNotEqual(bodies[0], bodies[1])
 
-    def test_every_poller_and_transport_serves_a_query(self):
+    def test_every_poller_and_pool_size_serves_a_query(self):
         pollers = re.search(r"--net:poller=name .*one of: ([^(]*)", run("--help").stdout).group(1)
-        transports = ("--net:io_threads=0", "--net:io_threads=1", "--net:io_threads=2",
-                      "--actors:threads=1", "--actors:threads=3")
-        for poller, transport in itertools.product([p.strip() for p in pollers.split(",")], transports):
-            with self.subTest(poller=poller, transport=transport), \
-                    cluster(2, "--data", TABLES, f"--net:poller={poller}", transport) as (ports, _):
+        for poller, threads in itertools.product([p.strip() for p in pollers.split(",")], (1, 3)):
+            with self.subTest(poller=poller, threads=threads), \
+                    cluster(2, "--data", TABLES, f"--net:poller={poller}", f"--actors:threads={threads}") as (ports, _):
                 status, body = None, ""
                 for _ in range(20):  # the compute actors may still be joining
                     status, body = query(ports[2], "SELECT COUNT(*) FROM decimals")
@@ -236,9 +234,9 @@ class TestQdbdCli(unittest.TestCase):
             (["--config"], "--config requires a value"),
             (["--transport:window_chunks=0"], "an integer >= 1"),
             (["--net:poller=iocp"], "one of: auto"),
-            (["--net:io_threads=3"], "an integer in 0..2"),
-            (["--actors:threads=65"], "an integer in 0..64"),
-            (["--actors:threads=2", "--net:io_threads=1"], "exclude each other"),
+            (["--net:io_threads=2"], "unknown key 'io_threads' in [net]"),
+            (["--actors:threads=0"], "an integer in 1..64"),
+            (["--actors:threads=65"], "an integer in 1..64"),
             (["--node", "127.0.0.1:1:1", "--node", "127.0.0.1:2:2", "--node", "127.0.0.1:3:2",
               "--actors:threads=2"], "Cannot add node with id 2"),
         ):
@@ -254,9 +252,7 @@ class TestQdbdCli(unittest.TestCase):
             busy_port = busy.getsockname()[1]
             for args in (
                 ["--node", f"127.0.0.1:{free_port()}:1", "--http-port", str(busy_port)],
-                # The actor port, bound on an I/O thread, with a node to a peer on it.
-                ["--node", f"127.0.0.1:{busy_port}:1", "--node", f"127.0.0.1:{free_port()}:2",
-                 "--http-port", str(free_port()), "--net:io_threads=2"],
+                # The actor port, with a node to a peer.
                 ["--node", f"127.0.0.1:{busy_port}:1", "--node", f"127.0.0.1:{free_port()}:2",
                  "--http-port", str(free_port()), "--actors:threads=2"],
             ):
@@ -273,7 +269,6 @@ class TestQdbdCli(unittest.TestCase):
                 self.assertRegex(r.stdout, rf"(?m)^\s*{flag}(\s|$)")
         self.assertIn("required", r.stdout)
         self.assertIn("--net:poller", r.stdout)
-        self.assertIn("--net:io_threads", r.stdout)
         self.assertIn("--actors:threads", r.stdout)
 
     def test_unregistered_node_id_exits_with_one(self):
