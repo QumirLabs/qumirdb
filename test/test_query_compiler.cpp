@@ -351,6 +351,79 @@ TEST(QueryCompiler, InvalidInputAndExplainKeywordBoundary) {
     EXPECT_TRUE(empty->Statements.empty());
 }
 
+namespace {
+
+// Every operator gets `rows` estimated rows and an NDV of rows / 2 per column.
+void InjectStats(const TOperatorPtr& op, uint64_t rows) {
+    auto stats = std::make_shared<TStats>();
+    stats->RowCount = rows;
+    if (const auto columns = op->OutputColumns()) {
+        for (const auto& [name, type] : columns->Fields) {
+            auto column = std::make_shared<TStats::TColumnStats>();
+            column->Ndv = rows / 2;
+            stats->ColumnStats[name] = std::move(column);
+        }
+    }
+    op->Stats_ = std::move(stats);
+    for (const auto& input : op->Inputs()) {
+        InjectStats(input, rows);
+    }
+}
+
+} // namespace
+
+// Lowered with 100M estimated rows everywhere and 4 workers: windows, the
+// grouping-sets combine and the join under the partial take 4 partitions,
+// while a plain join and a string-key aggregate keep min(lanes, workers / 2).
+TEST(QueryCompiler, EstimatedRowsWidenWindowAndGroupingSetsShuffles) {
+    auto string = TestTypes().Make<NQumir::NAst::TStringType>();
+    TMockSource facts({"k", "v", "s"}, std::vector<TRowSet>{}, {nullptr, nullptr, string});
+    TMockSource dims({"k", "g"});
+    TExternalModuleCatalog catalog;
+    TTableSourceFactory sources = [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
+        -> std::expected<TOperatorPtr, NQumir::TError>
+    {
+        return NQumir::MakeIntrusive<TSourceOperator>(
+            types, Borrow(table == "f" ? facts : dims), std::string(table));
+    };
+    TQueryCompiler compiler(TestModuleBase(), catalog, sources);
+    // Union branches are one lane each, so the union has four.
+    const std::string four = "(SELECT k, v, s FROM f UNION ALL SELECT k, v, s FROM f UNION ALL "
+        "SELECT k, v, s FROM f UNION ALL SELECT k, v, s FROM f) u";
+    // Tasks of the given kind whose label does not start with `skip`.
+    const auto tasks = [&](const std::string& sql, std::string_view kind, std::string_view skip = "-") {
+        std::istringstream input(sql);
+        auto query = compiler.Parse(input);
+        if (!query) {
+            ADD_FAILURE() << query.error().ToString();
+            return size_t{0};
+        }
+        auto prepared = compiler.Prepare(query->Statements[0]);
+        if (!prepared || !*prepared) {
+            ADD_FAILURE() << sql;
+            return size_t{0};
+        }
+        InjectStats((**prepared).Plan, 100'000'000);
+        NScheduler::TSettings settings;
+        settings.Scheduler.WorkerCount = 4;
+        auto lowered = NScheduler::LowerPlanToGraph(
+            (**prepared).Plan, (**prepared).Types, settings, nullptr, (**prepared).Annotation);
+        size_t count = 0;
+        for (const auto& node : lowered.Graph->Nodes()) {
+            count += node->DebugKind == kind && !node->DebugLabel.starts_with(skip);
+        }
+        return count;
+    };
+
+    const std::string rollup = "SELECT d.g, f.k, sum(f.v) FROM f JOIN d ON f.k = d.k GROUP BY ROLLUP(d.g, f.k);";
+    EXPECT_EQ(tasks(rollup, "join"), 4u);
+    EXPECT_EQ(tasks(rollup, "aggregate", "aggregate partial"), 4u);
+    EXPECT_EQ(tasks("SELECT f.v, d.g FROM f JOIN d ON f.k = d.k;", "join"), 1u);
+    EXPECT_EQ(tasks("SELECT v, rank() OVER (PARTITION BY k ORDER BY v) FROM " + four + ";", "window"), 4u);
+    EXPECT_EQ(tasks("SELECT s, count(*) FROM " + four + " GROUP BY s;", "aggregate", "aggregate partial"), 2u);
+    EXPECT_EQ(tasks("SELECT k, count(*) FROM " + four + " GROUP BY k;", "aggregate", "aggregate partial"), 4u);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
