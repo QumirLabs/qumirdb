@@ -129,7 +129,7 @@ TRuntimeFilterPartial KeyPartial(const IRuntimeFilterProducer& producer, uint64_
 TEST_F(SchedulerRuntimeFilter, FilterSinkSendsTheMergeOnceEveryProducerDelivered) {
     auto filter = std::make_shared<TRuntimeFilter>(Context_, 16, 1024);
     filter->SetProducerCount(3);
-    auto lanes = std::make_shared<TRuntimeFilterExport>(Context_, filter, /*forward=*/false, /*producers=*/2);
+    auto lanes = std::make_shared<TRuntimeFilterExport>(filter, /*forward=*/false, /*producers=*/2);
     TTaskNode first;
     TTaskNode second;
     TTaskNode node;
@@ -173,7 +173,7 @@ TEST_F(SchedulerRuntimeFilter, FilterSinkSendsTheMergeOnceEveryProducerDelivered
 TEST_F(SchedulerRuntimeFilter, FilterSinkPassesAllAfterAnAbandonedLaneFinishes) {
     auto filter = std::make_shared<TRuntimeFilter>(Context_);
     filter->SetProducerCount(2);
-    auto lanes = std::make_shared<TRuntimeFilterExport>(Context_, filter, /*forward=*/false, /*producers=*/2);
+    auto lanes = std::make_shared<TRuntimeFilterExport>(filter, /*forward=*/false, /*producers=*/2);
     TTaskNode first;
     TTaskNode second;
     TTaskNode node;
@@ -221,7 +221,7 @@ TEST_F(SchedulerRuntimeFilter, FilterSourceHandsTheArrivedPartialToItsFilter) {
     EXPECT_EQ(source.Execute(), ETaskResult::WAITING);
     filter->FinishProducer(KeyPartial(*filter, 11));
     // The other fragment's two lanes arrive as one partial.
-    TRuntimeFilterExport remote(Context_, filter, /*forward=*/false, /*producers=*/2);
+    TRuntimeFilterExport remote(filter, /*forward=*/false, /*producers=*/2);
     remote.FinishProducer(KeyPartial(*filter, 22));
     remote.FinishProducer(KeyPartial(*filter, 33));
     inbox = remote.Merged();
@@ -1688,7 +1688,7 @@ TEST_F(SchedulerRuntimeFilter, FilterSinkSendsBeforeItsBuildLaneDrains) {
             return true;
         }, layouts, 16, 64, 1024 * 1024);
     auto filter = std::make_shared<TRuntimeFilter>(Context_);
-    auto lanes = std::make_shared<TRuntimeFilterExport>(Context_, filter, /*forward=*/false, /*producers=*/1);
+    auto lanes = std::make_shared<TRuntimeFilterExport>(filter, /*forward=*/false, /*producers=*/1);
     code->ProducedFilter = lanes;
     THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
     TTaskNode lane;
@@ -1744,7 +1744,7 @@ TEST_F(SchedulerRuntimeFilter, FilterSinkSendsPassAllWhenItsBuildLaneIsAbandoned
         SCOPED_TRACE(workers);
         std::atomic<int> destroyed = 0;
         auto filter = std::make_shared<TRuntimeFilter>(Context_);
-        auto lanes = std::make_shared<TRuntimeFilterExport>(Context_, filter, /*forward=*/false, /*producers=*/1);
+        auto lanes = std::make_shared<TRuntimeFilterExport>(filter, /*forward=*/false, /*producers=*/1);
         std::vector<TRuntimeFilterPartial> sent;
         TTaskGraph graph;
         auto& in = graph.AddConnection(std::make_unique<TOneToOneConnection>(1));

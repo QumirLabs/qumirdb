@@ -212,26 +212,25 @@ std::unordered_set<const TSourceOperator*> SourcesFeedingJoins(
     return sources;
 }
 
-size_t ChooseRuntimeBloomBytes(const TJoinOperator& join,
-    EJoinFilterSide buildSide, size_t producerCount)
-{
-    constexpr size_t totalBudget = 128u << 20;
-    const size_t maximum = std::bit_floor(std::max<size_t>(
-        64, totalBudget / (producerCount + 1)));
-    const size_t minimum = std::min(
-        TRuntimeFilter::DefaultBloomBytes, maximum);
+// Twelve bits per key keep false positives of the blocked Bloom near 0.4%;
+// rounding up to a power of two gives 12 to 24 bits.
+constexpr size_t RuntimeBloomBitsPerRow = 12;
+// A process keeps one filter for all its build lanes and sends it to every
+// other process that probes it. 64 MiB keeps 12 bits per row up to 44M rows.
+constexpr size_t MaxRuntimeBloomBytes = 64u << 20;
+
+size_t ChooseRuntimeBloomBytes(const TJoinOperator& join, EJoinFilterSide buildSide) {
     const auto& build = buildSide == EJoinFilterSide::Left
         ? join.Left() : join.Right();
     if (!build->Stats_) {
-        return minimum;
+        return TRuntimeFilter::DefaultBloomBytes;
     }
-    // The builder needs a fixed size before its lanes begin. Reserve up to
-    // twelve bits per estimated build row, bounded across all lane-local
-    // fragments and the merged filter. A saturated filter is disabled later.
+    // The lanes need a fixed size before they begin. A saturated filter is
+    // disabled at publication.
     const auto estimatedBytes = static_cast<size_t>(std::min<long double>(
-        static_cast<long double>(maximum),
-        static_cast<long double>(build->Stats_->RowCount) * 1.5L));
-    return std::bit_ceil(std::clamp(estimatedBytes, minimum, maximum));
+        static_cast<long double>(MaxRuntimeBloomBytes),
+        static_cast<long double>(build->Stats_->RowCount) * RuntimeBloomBitsPerRow / 8));
+    return std::bit_ceil(std::clamp(estimatedBytes, TRuntimeFilter::DefaultBloomBytes, MaxRuntimeBloomBytes));
 }
 
 bool CanReuseRuntimeFilterHash(const TOperatorPtr& probe, uint32_t filterId) {
@@ -2690,7 +2689,7 @@ private:
             FilterBindingSpecs_.push_back({
                 .Id = runtimeFilter->Id,
                 .ProducerCount = static_cast<uint32_t>(producerCount),
-                .BloomBytes = ChooseRuntimeBloomBytes(join, runtimeFilter->BuildSide, producerCount),
+                .BloomBytes = ChooseRuntimeBloomBytes(join, runtimeFilter->BuildSide),
             });
             NScheduler::AppendRuntimeFilterBindings(FilterBindingSpecs_, *RuntimeFilterBindings_, TaskContext_);
             (buildIsLeft ? leftFilter : rightFilter).ProducedFilter = filterIndex;
