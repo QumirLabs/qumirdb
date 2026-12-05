@@ -67,32 +67,6 @@ uint64_t RadixKey(double x) {
     return u ^ mask;
 }
 
-template<typename T>
-void CountSortIndices(T* dest, uint32_t* indices, uint32_t* work, int n, int digit)
-{
-    // base-16, 8 bits
-    uint32_t counts[256] = {0};
-    // count digits
-    for (int i = 0; i < n; i++) {
-        counts[(RadixKey(dest[indices[i]]) >> digit) & 0xffU]++;
-    }
-    // counts -> places
-    for (int i = 1; i < 256; i++) {
-        counts[i] += counts[i - 1];
-    }
-
-    for (int i = n-1; i >= 0; --i) {
-        auto index = (RadixKey(dest[indices[i]]) >> digit) & 0xffU;
-        auto place = counts[index]-1;
-        work[place] = indices[i];
-        counts[index]--;
-    }
-
-    for (int i = 0; i < n; i++) {
-        indices[i] = work[i];
-    }
-}
-
 struct TStringKey {
     uint64_t Prefix;
     uint32_t RowIndex;
@@ -221,55 +195,6 @@ void SortStrings(std::vector<std::string_view>& strings, std::vector<uint32_t>& 
     }
     for (int i = 0; i < n; i++) {
         indices[i] = keys[i].RowIndex;
-    }
-}
-
-template<typename T>
-void RadixSortIndices(T* dest, uint32_t* indices, uint32_t* work, int n) {
-    for (int i = 0; i < sizeof(T) * 8; i += 8) {
-        CountSortIndices(dest, indices, work, n, i);
-    }
-}
-
-void CountSort(uint32_t* dest, uint32_t* work, int n, int digit)
-{
-    // base-16, 8 bits
-    uint32_t counts[256] = {0};
-    // count digits
-    for (int i = 0; i < n; i++) {
-        counts[(dest[i] >> digit) & 0xffU]++;
-    }
-    // counts -> places
-    for (int i = 1; i < 256; i++) {
-        counts[i] += counts[i - 1];
-    }
-
-    for (int i = n-1; i >= 0; --i) {
-        auto index = (dest[i] >> digit) & 0xffU;
-        auto place = counts[index]-1;
-        work[place] = dest[i];
-        counts[index]--;
-    }
-
-    for (int i = 0; i < n; i++) {
-        dest[i] = work[i];
-    }
-}
-
-void RadixSort(uint32_t* dest, uint32_t* work, int n) {
-    for (int i = 0; i < sizeof(uint32_t) * 8; i += 8) {
-        CountSort(dest, work, n, i);
-    }
-}
-
-int RandomInt(int* seed) {
-    *seed = (static_cast<uint32_t>(*seed) * 1103515245u + 12345u) & 0x7fffffff;
-    return *seed;
-}
-
-void GenerateColumn(uint32_t* column, int n, int* seed) {
-    for (int i = 0; i < n; i++) {
-        column[i] = RandomInt(seed) % 15;
     }
 }
 
@@ -441,229 +366,7 @@ std::vector<uint32_t> StableSortedIndices(const std::vector<T>& values) {
     return expected;
 }
 
-struct Pick {
-    uint8_t src; // 0 = state, 1 = temp
-    uint32_t idx;
-};
-
-template<typename T>
-struct TTopSortScratch {
-    std::vector<T> State;
-    std::vector<T> NextState;
-    std::vector<uint32_t> TempIndices;
-    std::vector<uint32_t> Work;
-    std::vector<Pick> Picks;
-
-    void Prepare(size_t tempSize, size_t limit) {
-        if (TempIndices.size() != tempSize) {
-            TempIndices.resize(tempSize);
-        }
-        if (Work.size() != tempSize) {
-            Work.resize(tempSize);
-        }
-        if (Picks.size() != limit) {
-            Picks.resize(limit);
-        }
-        if (NextState.size() != limit) {
-            NextState.resize(limit);
-        }
-    }
-};
-
-template<typename T>
-size_t MergeTopSortPicks(const T* state, size_t stateSize,
-    const T* temp, const uint32_t* tempIndices, size_t tempSize,
-    Pick* picks, size_t limit)
-{
-    size_t left = 0;
-    size_t right = 0;
-    size_t out = 0;
-    while (out < limit && (left < stateSize || right < tempSize)) {
-        if (right == tempSize) {
-            picks[out++] = Pick{0, static_cast<uint32_t>(left++)};
-            continue;
-        }
-        if (left == stateSize) {
-            picks[out++] = Pick{1, tempIndices[right++]};
-            continue;
-        }
-
-        const uint32_t tempIndex = tempIndices[right];
-        if (temp[tempIndex] < state[left]) {
-            picks[out++] = Pick{1, tempIndex};
-            ++right;
-        } else {
-            picks[out++] = Pick{0, static_cast<uint32_t>(left++)};
-        }
-    }
-
-    return out;
-}
-
-template<typename T>
-void GatherTopSortState(const T* state, const T* temp, const Pick* picks,
-    size_t pickCount, T* nextState)
-{
-    for (size_t i = 0; i < pickCount; ++i) {
-        const Pick& pick = picks[i];
-        nextState[i] = pick.src == 0 ? state[pick.idx] : temp[pick.idx];
-    }
-}
-
-struct TTopSortColumns {
-    std::vector<std::vector<int32_t>> StateColumns;
-    std::vector<std::vector<int32_t>> NextStateColumns;
-    std::vector<std::vector<int32_t>> TempColumns;
-};
-
-void PrepareNextStateColumns(TTopSortColumns& columns, size_t columnCount, size_t limit) {
-    if (columns.NextStateColumns.size() != columnCount) {
-        columns.NextStateColumns.resize(columnCount);
-    }
-    for (auto& column : columns.NextStateColumns) {
-        if (column.size() != limit) {
-            column.resize(limit);
-        }
-    }
-}
-
 } // namespace
-
-TEST(SortTest, Basic) {
-    std::vector<uint32_t> ar = {2345, 123498, 123, 1, 2, 555, 10};
-    std::vector<uint32_t> work; work.resize(ar.size());
-    RadixSort(ar.data(), work.data(), ar.size());
-    EXPECT_TRUE(std::is_sorted(ar.begin(), ar.end()));
-}
-
-TEST(SortTest, BasicIndices) {
-    std::vector<uint32_t> ar = {2345, 123498, 123, 1, 2, 555, 10};
-    std::vector<uint32_t> work; work.resize(ar.size());
-    std::vector<uint32_t> indices; indices.resize(ar.size());
-    std::iota(indices.begin(), indices.end(), 0);
-    RadixSortIndices(ar.data(), indices.data(), work.data(), ar.size());
-    EXPECT_EQ(indices, StableSortedIndices(ar));
-}
-
-TEST(SortTest, BasicIndicesSigned) {
-    std::vector<int32_t> ar = {-2345, 123498, -123, 1, -2, 555, 10};
-    std::vector<uint32_t> work; work.resize(ar.size());
-    std::vector<uint32_t> indices; indices.resize(ar.size());
-    std::iota(indices.begin(), indices.end(), 0);
-    RadixSortIndices(ar.data(), indices.data(), work.data(), ar.size());
-    EXPECT_EQ(indices, StableSortedIndices(ar));
-}
-
-TEST(SortTest, BasicIndicesDouble) {
-    std::vector<double> ar = {-2345.6, 123498.1, -123.5, 1.2, -2.5, 555.99, 10.12344};
-    std::vector<uint32_t> work; work.resize(ar.size());
-    std::vector<uint32_t> indices; indices.resize(ar.size());
-    std::iota(indices.begin(), indices.end(), 0);
-    RadixSortIndices(ar.data(), indices.data(), work.data(), ar.size());
-    EXPECT_EQ(indices, StableSortedIndices(ar));
-}
-
-TEST(SortTest, RowSet) {
-    int n = 16;
-    int seed = 42;
-    std::vector<uint32_t> col1(n);
-    std::vector<uint32_t> col2(n);
-    std::vector<uint32_t> col3(n);
-
-    std::vector<uint32_t> work; work.resize(n);
-    std::vector<uint32_t> indices; indices.resize(n);
-    std::iota(indices.begin(), indices.end(), 0);
-
-    GenerateColumn(col1.data(), n, &seed);
-    GenerateColumn(col2.data(), n, &seed);
-    GenerateColumn(col3.data(), n, &seed);
-
-    RadixSortIndices(col3.data(), indices.data(), work.data(), n);
-    RadixSortIndices(col2.data(), indices.data(), work.data(), n);
-    RadixSortIndices(col1.data(), indices.data(), work.data(), n);
-
-    std::vector<uint32_t> expected(n);
-    std::iota(expected.begin(), expected.end(), 0);
-    std::stable_sort(expected.begin(), expected.end(), [&](uint32_t lhs, uint32_t rhs) {
-        return std::tuple(col1[lhs], col2[lhs], col3[lhs])
-            < std::tuple(col1[rhs], col2[rhs], col3[rhs]);
-    });
-    EXPECT_EQ(indices, expected);
-}
-
-TEST(SortTest, TopSortMergesSortedStateAndRadixSortedBatch) {
-    constexpr size_t limit = 5;
-    TTopSortScratch<int32_t> scratch;
-    scratch.State = {1, 4, 8, 10, 15};
-    std::vector<int32_t> temp = {6, 3, 12, 0, 4, 9};
-    scratch.Prepare(temp.size(), limit);
-    std::iota(scratch.TempIndices.begin(), scratch.TempIndices.end(), 0);
-
-    RadixSortIndices(temp.data(), scratch.TempIndices.data(), scratch.Work.data(), temp.size());
-    const size_t pickCount = MergeTopSortPicks(
-        scratch.State.data(), scratch.State.size(),
-        temp.data(), scratch.TempIndices.data(), scratch.TempIndices.size(),
-        scratch.Picks.data(), limit);
-    GatherTopSortState(
-        scratch.State.data(), temp.data(), scratch.Picks.data(), pickCount,
-        scratch.NextState.data());
-
-    ASSERT_EQ(pickCount, limit);
-    EXPECT_EQ(scratch.NextState, (std::vector<int32_t>{0, 1, 3, 4, 4}));
-    EXPECT_EQ(scratch.Picks[0].src, 1);
-    EXPECT_EQ(scratch.Picks[0].idx, 3u);
-    EXPECT_EQ(scratch.Picks[1].src, 0);
-    EXPECT_EQ(scratch.Picks[1].idx, 0u);
-    EXPECT_EQ(scratch.Picks[3].src, 0);
-    EXPECT_EQ(scratch.Picks[3].idx, 1u);
-    EXPECT_EQ(scratch.Picks[4].src, 1);
-    EXPECT_EQ(scratch.Picks[4].idx, 4u);
-}
-
-TEST(SortTest, TopSortGathersMultipleColumnsByPickSelector) {
-    constexpr size_t limit = 4;
-    TTopSortScratch<int32_t> scratch;
-    TTopSortColumns columns{
-        .StateColumns = {
-            {1, 4, 8, 10},
-            {10, 40, 80, 100},
-            {-1, -4, -8, -10},
-        },
-        .TempColumns = {
-            {6, 3, 12, 0, 4},
-            {60, 30, 120, 0, 41},
-            {-6, -3, -12, 0, -41},
-        },
-    };
-    scratch.State = columns.StateColumns[0];
-    scratch.Prepare(columns.TempColumns[0].size(), limit);
-    PrepareNextStateColumns(columns, columns.StateColumns.size(), limit);
-    std::iota(scratch.TempIndices.begin(), scratch.TempIndices.end(), 0);
-
-    RadixSortIndices(
-        columns.TempColumns[0].data(),
-        scratch.TempIndices.data(),
-        scratch.Work.data(),
-        columns.TempColumns[0].size());
-    const size_t pickCount = MergeTopSortPicks(
-        scratch.State.data(), scratch.State.size(),
-        columns.TempColumns[0].data(), scratch.TempIndices.data(),
-        scratch.TempIndices.size(), scratch.Picks.data(), limit);
-
-    ASSERT_EQ(pickCount, limit);
-    for (size_t column = 0; column < columns.StateColumns.size(); ++column) {
-        GatherTopSortState(
-            columns.StateColumns[column].data(),
-            columns.TempColumns[column].data(),
-            scratch.Picks.data(),
-            pickCount,
-            columns.NextStateColumns[column].data());
-    }
-
-    EXPECT_EQ(columns.NextStateColumns[0], (std::vector<int32_t>{0, 1, 3, 4}));
-    EXPECT_EQ(columns.NextStateColumns[1], (std::vector<int32_t>{0, 10, 30, 40}));
-    EXPECT_EQ(columns.NextStateColumns[2], (std::vector<int32_t>{0, -1, -3, -4}));
-}
 
 TEST(SortTopSortOz, MergesAndGathersMultipleColumns) {
     const std::string entrySource = R"(
@@ -709,15 +412,12 @@ TEST(SortTopSortOz, MergesAndGathersMultipleColumns) {
     std::vector<int32_t> tempKey = {6, 3, 12, 0, 4};
     std::vector<int32_t> tempCol1 = {60, 30, 120, 0, 41};
     std::vector<int32_t> tempCol2 = {-6, -3, -12, 0, -41};
-    std::vector<uint32_t> tempIndices(tempKey.size());
-    std::vector<uint32_t> work(tempKey.size());
+    std::vector<uint32_t> tempIndices = StableSortedIndices(tempKey);
     std::vector<uint8_t> pickSrc(limit);
     std::vector<uint32_t> pickIdx(limit);
     std::vector<int32_t> outKey(limit);
     std::vector<int32_t> outCol1(limit);
     std::vector<int32_t> outCol2(limit);
-    std::iota(tempIndices.begin(), tempIndices.end(), 0);
-    RadixSortIndices(tempKey.data(), tempIndices.data(), work.data(), tempKey.size());
 
     const int64_t n = topSort(
         stateKey.data(), stateCol1.data(), stateCol2.data(), stateKey.size(),
