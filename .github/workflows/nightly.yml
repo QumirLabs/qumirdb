@@ -1,0 +1,21 @@
+name: Nightly regression variants
+
+on:
+  schedule:
+  - cron: "23 2 * * *"
+  workflow_dispatch:
+
+jobs:
+  variants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/setup-qdb
+      with:
+        cmake-args: -DQDB_TEST_REG_VARIANTS=ON
+    - name: Test
+      env:
+        RUSTUP_TOOLCHAIN: 1.98.1
+      run: ctest --test-dir build -L variant -j "$(nproc)" --output-on-failure
