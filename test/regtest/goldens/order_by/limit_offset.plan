@@ -1,4 +1,4 @@
 limit
 └─ top-sort [a desc nulls-last, id asc] limit 4
-   └─ project (a, id) (rows≈6 cost≈192)
-      └─ source t AS t (rows≈6 cost≈96)
+   └─ project (a, id)
+      └─ source t AS t

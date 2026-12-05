@@ -1,10 +1,10 @@
-project (ux, tx, y) (rows≈3 cost≈4.7K)
-└─ join inner [t.y = u.y] (rows≈3 cost≈4.6K)
-   ├─ project (t.x, t.y) (rows≈3 cost≈240)
-   │  └─ project (x, y) (rows≈3 cost≈192)
-   │     └─ project (u.x, u.y) (rows≈3 cost≈144)
-   │        └─ project (x, y) (rows≈3 cost≈96)
-   │           └─ source t AS t (rows≈3 cost≈48)
-   └─ project (u.x, u.y) (rows≈3 cost≈144)
-      └─ project (x, y) (rows≈3 cost≈96)
-         └─ source t AS t (rows≈3 cost≈48)
+project (ux, tx, y)
+└─ join inner [t.y = u.y]
+   ├─ project (t.x, t.y)
+   │  └─ project (x, y)
+   │     └─ project (u.x, u.y)
+   │        └─ project (x, y)
+   │           └─ source t AS t
+   └─ project (u.x, u.y)
+      └─ project (x, y)
+         └─ source t AS t

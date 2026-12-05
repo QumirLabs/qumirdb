@@ -1,10 +1,10 @@
 sort [g asc]
-└─ project (g, d) (rows≈4 cost≈4.4K)
-   └─ join left (rows≈4 cost≈4.4K)
-      ├─ aggregate keys=[gb_0] (rows≈4 cost≈96)
-      │  └─ project (gb_0) (rows≈4 cost≈64)
-      │     └─ source t AS t (rows≈4 cost≈32)
-      └─ project (__scalar_0__) (rows≈1 cost≈128)
-         └─ aggregate keys=[__group__] aggs=[max_0=max] (rows≈1 cost≈120)
-            └─ project (u.x, __group__) (rows≈3 cost≈72)
-               └─ source u AS u (rows≈3 cost≈24)
+└─ project (g, d)
+   └─ join left
+      ├─ aggregate keys=[gb_0]
+      │  └─ project (gb_0)
+      │     └─ source t AS t
+      └─ project (__scalar_0__)
+         └─ aggregate keys=[__group__] aggs=[max_0=max]
+            └─ project (u.x, __group__)
+               └─ source u AS u

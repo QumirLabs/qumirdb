@@ -1,6 +1,6 @@
-project (id, x, p, q, id, r) (rows≈3 cost≈9K)
-└─ join inner [w.x = t.x] (rows≈3 cost≈8.9K)
-   ├─ join inner [w.x = u.x] (rows≈3 cost≈4.5K)
-   │  ├─ source w AS w (rows≈3 cost≈60)
-   │  └─ source u AS u (rows≈3 cost≈72)
-   └─ source t AS t (rows≈3 cost≈72)
+project (id, x, p, q, id, r)
+└─ join inner [w.x = t.x]
+   ├─ join inner [w.x = u.x]
+   │  ├─ source w AS w
+   │  └─ source u AS u
+   └─ source t AS t

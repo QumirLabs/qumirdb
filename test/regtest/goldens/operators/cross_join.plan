@@ -1,4 +1,4 @@
-project (k, w) (rows≈4 cost≈4.3K)
-└─ join inner residual (< |l.v| |r.w|) (rows≈4 cost≈4.3K)
-   ├─ source l AS l (rows≈4 cost≈64)
-   └─ source r AS r (rows≈2 cost≈16)
+project (k, w)
+└─ join inner residual (< |l.v| |r.w|)
+   ├─ source l AS l
+   └─ source r AS r

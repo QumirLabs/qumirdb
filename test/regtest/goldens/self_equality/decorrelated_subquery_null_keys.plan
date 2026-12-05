@@ -1,7 +1,7 @@
-project (value) (rows≈1 cost≈4.5K)
-└─ join inner [__corr_0_0__ = t.key] residual (> |t.value| __scalar_0__) (rows≈1 cost≈4.4K)
-   ├─ project (__corr_0_0__, __scalar_0__) (rows≈2 cost≈208)
-   │  └─ aggregate keys=[u.key] aggs=[min_0=min] (rows≈2 cost≈176)
-   │     └─ filter (! (call qdb_is_null |u.key|)) (rows≈3 cost≈128)
-   │        └─ source u AS u row-groups (! (call qdb_is_null |u.key|)) (rows≈4 cost≈64)
-   └─ source t AS t (rows≈4 cost≈64)
+project (value)
+└─ join inner [__corr_0_0__ = t.key] residual (> |t.value| __scalar_0__)
+   ├─ project (__corr_0_0__, __scalar_0__)
+   │  └─ aggregate keys=[u.key] aggs=[min_0=min]
+   │     └─ filter (! (call qdb_is_null |u.key|))
+   │        └─ source u AS u row-groups (! (call qdb_is_null |u.key|))
+   └─ source t AS t

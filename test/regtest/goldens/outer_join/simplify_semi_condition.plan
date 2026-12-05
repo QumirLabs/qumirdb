@@ -1,6 +1,6 @@
-project (cv, ov) (rows≈11 cost≈10.4K)
-└─ join inner [o.ok = c.ck] (rows≈11 cost≈10.2K)
-   ├─ join left_semi [o.flag = p.pk] (rows≈20 cost≈5.3K)
-   │  ├─ source o AS o (rows≈20 cost≈480)
-   │  └─ source p AS p (rows≈6 cost≈48)
-   └─ source c AS c (rows≈8 cost≈128)
+project (cv, ov)
+└─ join inner [o.ok = c.ck]
+   ├─ join left_semi [o.flag = p.pk]
+   │  ├─ source o AS o
+   │  └─ source p AS p
+   └─ source c AS c

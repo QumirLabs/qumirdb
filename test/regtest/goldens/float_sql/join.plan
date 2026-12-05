@@ -1,29 +1,29 @@
 sort [kind asc, a_id asc, b_id asc]
-└─ union-all (rows≈4 cost≈19.2K)
-   ├─ project (kind, a_id, b_id) (rows≈1 cost≈4.6K)
-   │  └─ join inner [a.f = b.f2] (rows≈1 cost≈4.6K)
-   │     ├─ project (a.id, a.f) (rows≈10 cost≈200)
-   │     │  └─ source t AS t (rows≈10 cost≈120)
-   │     └─ project (b.id, b.f2) (rows≈10 cost≈200)
-   │        └─ source t AS t_1 (rows≈10 cost≈120)
-   ├─ project (__scope_0, __scope_1, __scope_2) (rows≈1 cost≈4.7K)
-   │  └─ join inner [__join_key_0__ = b.d] (rows≈1 cost≈4.7K)
-   │     ├─ project (a.id, __join_key_0__) (rows≈10 cost≈320)
-   │     │  └─ project (a.id, a.f) (rows≈10 cost≈200)
-   │     │     └─ source t AS t_2 (rows≈10 cost≈120)
-   │     └─ source t AS b (rows≈10 cost≈120)
-   ├─ project (__scope_0, __scope_1, __scope_2) (rows≈1 cost≈4.8K)
-   │  └─ join inner [__join_key_1__ = __join_key_2__] (rows≈1 cost≈4.8K)
-   │     ├─ project (a.id, __join_key_1__) (rows≈10 cost≈320)
-   │     │  └─ project (a.id, a.f) (rows≈10 cost≈200)
-   │     │     └─ source t AS t_3 (rows≈10 cost≈120)
-   │     └─ project (b.id, __join_key_2__) (rows≈10 cost≈200)
-   │        └─ source t AS b (rows≈10 cost≈80)
-   └─ project (__scope_0, __scope_1, __scope_2) (rows≈1 cost≈5K)
-      └─ join inner [__join_key_3__ = __join_key_4__] (rows≈1 cost≈5K)
-         ├─ project (a.id, __join_key_3__) (rows≈10 cost≈320)
-         │  └─ project (a.id, a.g) (rows≈10 cost≈200)
-         │     └─ source t AS t_4 (rows≈10 cost≈120)
-         └─ project (b.id, __join_key_4__) (rows≈10 cost≈360)
-            └─ project (b.id, b.x) (rows≈10 cost≈240)
-               └─ source t AS t_5 (rows≈10 cost≈120)
+└─ union-all
+   ├─ project (kind, a_id, b_id)
+   │  └─ join inner [a.f = b.f2]
+   │     ├─ project (a.id, a.f)
+   │     │  └─ source t AS t
+   │     └─ project (b.id, b.f2)
+   │        └─ source t AS t_1
+   ├─ project (__scope_0, __scope_1, __scope_2)
+   │  └─ join inner [__join_key_0__ = b.d]
+   │     ├─ project (a.id, __join_key_0__)
+   │     │  └─ project (a.id, a.f)
+   │     │     └─ source t AS t_2
+   │     └─ source t AS b
+   ├─ project (__scope_0, __scope_1, __scope_2)
+   │  └─ join inner [__join_key_1__ = __join_key_2__]
+   │     ├─ project (a.id, __join_key_1__)
+   │     │  └─ project (a.id, a.f)
+   │     │     └─ source t AS t_3
+   │     └─ project (b.id, __join_key_2__)
+   │        └─ source t AS b
+   └─ project (__scope_0, __scope_1, __scope_2)
+      └─ join inner [__join_key_3__ = __join_key_4__]
+         ├─ project (a.id, __join_key_3__)
+         │  └─ project (a.id, a.g)
+         │     └─ source t AS t_4
+         └─ project (b.id, __join_key_4__)
+            └─ project (b.id, b.x)
+               └─ source t AS t_5

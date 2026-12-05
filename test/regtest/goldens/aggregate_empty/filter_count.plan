@@ -1,5 +1,5 @@
-project (c, cn) (rows≈1 cost≈120)
-└─ aggregate keys=[__group__] aggs=[count_0=count, count_1=count] (rows≈1 cost≈104)
-   └─ project (t.n, __group__) (rows≈1 cost≈80)
-      └─ filter (> |t.n| 100) (rows≈1 cost≈64)
-         └─ source t AS t row-groups (> |t.n| 100) (rows≈4 cost≈32)
+project (c, cn)
+└─ aggregate keys=[__group__] aggs=[count_0=count, count_1=count]
+   └─ project (t.n, __group__)
+      └─ filter (> |t.n| 100)
+         └─ source t AS t row-groups (> |t.n| 100)

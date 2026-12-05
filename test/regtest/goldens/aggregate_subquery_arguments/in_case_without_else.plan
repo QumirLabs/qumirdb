@@ -1,14 +1,14 @@
-project (c, total, mean) (rows≈1 cost≈9.3K)
-└─ aggregate keys=[__group__] aggs=[count_0=count, sum_0=sum, sum_1=sum, count_1=count] (rows≈1 cost≈9.3K)
-   └─ project (arg_0, arg_1, __group__) (rows≈5 cost≈9.1K)
-      └─ join left [t.a = __in_mark_1__] (rows≈5 cost≈9K)
-         ├─ join left [t.a = __in_mark_0__] (rows≈5 cost≈4.5K)
-         │  ├─ source t AS t (rows≈5 cost≈80)
-         │  └─ project (__in_mark_0__) (rows≈3 cost≈144)
-         │     └─ aggregate keys=[__in_mark_0__] (rows≈3 cost≈120)
-         │        └─ project (__in_mark_0__) (rows≈5 cost≈80)
-         │           └─ source s AS s (rows≈5 cost≈40)
-         └─ project (__in_mark_1__) (rows≈3 cost≈144)
-            └─ aggregate keys=[__in_mark_1__] (rows≈3 cost≈120)
-               └─ project (__in_mark_1__) (rows≈5 cost≈80)
-                  └─ source s AS s_1 (rows≈5 cost≈40)
+project (c, total, mean)
+└─ aggregate keys=[__group__] aggs=[count_0=count, sum_0=sum, sum_1=sum, count_1=count]
+   └─ project (arg_0, arg_1, __group__)
+      └─ join left [t.a = __in_mark_1__]
+         ├─ join left [t.a = __in_mark_0__]
+         │  ├─ source t AS t
+         │  └─ project (__in_mark_0__)
+         │     └─ aggregate keys=[__in_mark_0__]
+         │        └─ project (__in_mark_0__)
+         │           └─ source s AS s
+         └─ project (__in_mark_1__)
+            └─ aggregate keys=[__in_mark_1__]
+               └─ project (__in_mark_1__)
+                  └─ source s AS s_1

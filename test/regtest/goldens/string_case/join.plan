@@ -1,13 +1,13 @@
 sort [k asc, id asc]
-└─ union-all (rows≈2 cost≈10.8K)
-   ├─ project (k, id) (rows≈1 cost≈5.5K)
-   │  └─ join inner [__join_expr_0__ = __join_expr_1__] (rows≈1 cost≈5.5K)
-   │     ├─ project (t.k, __join_expr_0__) (rows≈14 cost≈672)
-   │     │  └─ source t AS t (rows≈14 cost≈336)
-   │     └─ project (n.id, __join_expr_1__) (rows≈7 cost≈336)
-   │        └─ source n AS n (rows≈7 cost≈168)
-   └─ project (k, id) (rows≈1 cost≈5.3K)
-      └─ join inner [__join_expr_2__ = n_1.name] (rows≈1 cost≈5.3K)
-         ├─ project (t_1.k, __join_expr_2__) (rows≈14 cost≈672)
-         │  └─ source t AS t_1 (rows≈14 cost≈336)
-         └─ source n AS n_1 (rows≈7 cost≈168)
+└─ union-all
+   ├─ project (k, id)
+   │  └─ join inner [__join_expr_0__ = __join_expr_1__]
+   │     ├─ project (t.k, __join_expr_0__)
+   │     │  └─ source t AS t
+   │     └─ project (n.id, __join_expr_1__)
+   │        └─ source n AS n
+   └─ project (k, id)
+      └─ join inner [__join_expr_2__ = n_1.name]
+         ├─ project (t_1.k, __join_expr_2__)
+         │  └─ source t AS t_1
+         └─ source n AS n_1

@@ -1,4 +1,4 @@
-project (c, s, m) (rows≈1 cost≈204)
-└─ aggregate keys=[__group__] aggs=[count_0=count, sum_0=sum, min_0=min] (rows≈1 cost≈180)
-   └─ project (arg_0, __group__) (rows≈4 cost≈52)
-      └─ source t AS t (rows≈4 cost≈4)
+project (c, s, m)
+└─ aggregate keys=[__group__] aggs=[count_0=count, sum_0=sum, min_0=min]
+   └─ project (arg_0, __group__)
+      └─ source t AS t

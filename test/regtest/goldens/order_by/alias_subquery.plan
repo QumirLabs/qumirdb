@@ -1,9 +1,9 @@
 project (id, d)
 └─ sort [__sort_0 asc, id asc]
-   └─ project (id, d, __sort_0) (rows≈6 cost≈4.6K)
-      └─ join left (rows≈6 cost≈4.5K)
-         ├─ source t AS t (rows≈6 cost≈72)
-         └─ project (__scalar_0__) (rows≈1 cost≈200)
-            └─ aggregate keys=[__group__] aggs=[min_0=min] (rows≈1 cost≈192)
-               └─ project (t_1.b, __group__) (rows≈6 cost≈96)
-                  └─ source t AS t_1 (rows≈6 cost≈24)
+   └─ project (id, d, __sort_0)
+      └─ join left
+         ├─ source t AS t
+         └─ project (__scalar_0__)
+            └─ aggregate keys=[__group__] aggs=[min_0=min]
+               └─ project (t_1.b, __group__)
+                  └─ source t AS t_1

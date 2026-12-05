@@ -23,15 +23,22 @@ std::string SortPlanLabel(
     const std::vector<TSortKey>& keys,
     std::optional<int64_t> limit = std::nullopt);
 std::string PlanLabel(const TOperatorPtr& op);
+
+struct TPlanPrintOptions {
+    // The row and cost estimates of each operator, as EXPLAIN prints them.
+    bool Estimates = true;
+};
+
 void PrintPlanTree(
     std::ostream& out,
     const TOperatorPtr& op,
+    TPlanPrintOptions options = {},
     const std::string& prefix = "",
     bool isLast = true,
     bool isRoot = true);
 
 // Prints each CTE definition tree followed by the main tree, so references
 // (cte-ref/cte-consumer #id) can be looked up.
-void PrintPlanTreeWithCtes(std::ostream& out, const TOperatorPtr& plan);
+void PrintPlanTreeWithCtes(std::ostream& out, const TOperatorPtr& plan, TPlanPrintOptions options = {});
 
 } // namespace NQdb

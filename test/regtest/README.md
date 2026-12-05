@@ -17,6 +17,9 @@ The manifest format, fixture types, statistics and canonization are described
 in the [SQL regression tests](https://github.com/QumirLabs/qumirdb/wiki/SQL-regression-tests)
 wiki page.
 
+Plan goldens show the row and cost estimates (`rows≈ cost≈`) only in suites
+that set `"estimates": true`.
+
 ## Variants
 
 `"variants"` lists where the executed cases of a suite run:

@@ -1,4 +1,4 @@
-project (a, c) (rows≈4 cost≈232)
-└─ aggregate keys=[g.a] aggs=[count_0=count] (rows≈4 cost≈168)
-   └─ project (g.a) (rows≈3 cost≈48)
-      └─ source g AS g (rows≈3 cost≈24)
+project (a, c)
+└─ aggregate keys=[g.a] aggs=[count_0=count]
+   └─ project (g.a)
+      └─ source g AS g

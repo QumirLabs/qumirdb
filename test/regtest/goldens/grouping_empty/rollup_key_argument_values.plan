@@ -1,4 +1,4 @@
-project (s, m, c) (rows≈3 cost≈936)
-└─ aggregate keys=[t.s] aggs=[max_0=max, count_0=count] (rows≈3 cost≈816)
-   └─ project (t.s, arg_0) (rows≈6 cost≈288)
-      └─ source t AS t (rows≈6 cost≈96)
+project (s, m, c)
+└─ aggregate keys=[t.s] aggs=[max_0=max, count_0=count]
+   └─ project (t.s, arg_0)
+      └─ source t AS t

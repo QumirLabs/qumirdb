@@ -779,6 +779,9 @@ struct TSuite {
     };
 
     fs::path Manifest;
+    // Plan goldens show row and cost estimates only in suites about them
+    // ("estimates": true): elsewhere every estimator change would rewrite them.
+    bool Estimates = false;
     std::unique_ptr<TTempDir> Temp;
     std::map<std::string, TFixture> Fixtures;
     std::map<fs::path, std::shared_ptr<arrow::Table>> Parsed;
@@ -867,13 +870,14 @@ std::vector<TQueryCase> CollectCases(const fs::path& root, const fs::path& golde
         try {
             auto json = ReadJson(manifest);
             const auto& object = Object(json);
-            Fields(object, {"version", "fixtures", "tables", "variants", "cases", "execute", "tol", "expect_error"});
+            Fields(object, {"version", "fixtures", "tables", "variants", "cases", "execute", "tol", "expect_error", "estimates"});
             const bool suiteExpectError = BoolOption(object, "expect_error", false);
             Version(object);
             const auto suiteExecute = ExecuteOption(object, {}, "suite");
             const auto suiteTol = ToleranceOption(object, {});
             auto suite = std::make_shared<TSuite>();
             suite->Manifest = manifest;
+            suite->Estimates = BoolOption(object, "estimates", false);
             const auto dir = manifest.parent_path();
             for (const auto& [name, value] : Object(Required(object, "fixtures"))) {
                 const auto& fixture = Object(value);
@@ -1405,7 +1409,7 @@ TCaseResult CheckCase(const TQueryCase& test, bool canonize, const TRegTestOptio
     if (planError) {
         planOutput << *planError;
     } else {
-        PrintPlanTreeWithCtes(planOutput, plan);
+        PrintPlanTreeWithCtes(planOutput, plan, {.Estimates = test.Suite->Estimates});
     }
     const auto planComparison = ComparePlan(test, planOutput.str(), canonize);
     const auto planGoldenMs = mark();

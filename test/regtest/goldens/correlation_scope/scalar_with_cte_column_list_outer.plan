@@ -1,8 +1,8 @@
-project (x, y) (rows≈1 cost≈4.6K)
-└─ join inner [t.x = __corr_0_0__] residual (< |t.y| __scalar_0__) (rows≈1 cost≈4.6K)
-   ├─ source t AS t (rows≈5 cost≈80)
-   └─ project (__corr_0_0__, __scalar_0__) (rows≈4 cost≈320)
-      └─ aggregate keys=[c.k] aggs=[max_0=max] (rows≈4 cost≈256)
-         └─ project (c.k, c.v) (rows≈4 cost≈192)
-            └─ project (k, v) (rows≈4 cost≈128)
-               └─ source u AS u (rows≈4 cost≈64)
+project (x, y)
+└─ join inner [t.x = __corr_0_0__] residual (< |t.y| __scalar_0__)
+   ├─ source t AS t
+   └─ project (__corr_0_0__, __scalar_0__)
+      └─ aggregate keys=[c.k] aggs=[max_0=max]
+         └─ project (c.k, c.v)
+            └─ project (k, v)
+               └─ source u AS u

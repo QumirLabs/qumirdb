@@ -1,6 +1,6 @@
-project (k) (rows≈1 cost≈4.6K)
-└─ project (sa.k) (rows≈1 cost≈4.6K)
-   └─ join left_anti [__join_expr_0__ = sb.s] (rows≈1 cost≈4.6K)
-      ├─ project (sa.k, __join_expr_0__) (rows≈4 cost≈192)
-      │  └─ source sa AS sa (rows≈4 cost≈96)
-      └─ source sb AS sb (rows≈6 cost≈96)
+project (k)
+└─ project (sa.k)
+   └─ join left_anti [__join_expr_0__ = sb.s]
+      ├─ project (sa.k, __join_expr_0__)
+      │  └─ source sa AS sa
+      └─ source sb AS sb

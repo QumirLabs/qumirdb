@@ -1,4 +1,4 @@
 sort [id asc]
-└─ project (id, v) (rows≈5 cost≈180)
-   └─ project (id, v) (rows≈5 cost≈120)
-      └─ source t AS t (rows≈5 cost≈60)
+└─ project (id, v)
+   └─ project (id, v)
+      └─ source t AS t
