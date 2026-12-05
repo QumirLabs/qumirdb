@@ -235,7 +235,6 @@ TRunResult RunQuery(
 
     std::ostringstream diagnostics;
     NScheduler::TSettings settings;
-    settings.ScanSplit.Strategy = NScheduler::EScanSplitStrategy::RowGroupRange;
     settings.ScanSplit.MaxScanTasks = 3;
     if (autoTasks) {
         settings.Scheduler.Mode = NScheduler::EExecutionMode::ThreadedScheduler;

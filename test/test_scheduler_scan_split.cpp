@@ -32,7 +32,6 @@ TEST(SchedulerScanSplit, DefaultsToSingleSerialSplit) {
 TEST(SchedulerScanSplit, SplitsOnePerRowGroupWhenTasksAllow) {
     // 4 row groups, 4 tasks -> one row group per split.
     TScanSplitSettings settings;
-    settings.Strategy = EScanSplitStrategy::RowGroupRange;
     settings.MaxScanTasks = 4;
 
     auto splits = BuildScanSplits(RowGroups(), settings);
@@ -47,7 +46,6 @@ TEST(SchedulerScanSplit, SplitsOnePerRowGroupWhenTasksAllow) {
 TEST(SchedulerScanSplit, SplitsEvenlyAndCapsAtMaxTasks) {
     // 4 row groups, 2 tasks -> two even contiguous splits of 2.
     TScanSplitSettings settings;
-    settings.Strategy = EScanSplitStrategy::RowGroupRange;
     settings.MaxScanTasks = 2;
 
     auto splits = BuildScanSplits(RowGroups(), settings);
@@ -73,7 +71,6 @@ TEST(SchedulerScanSplit, KeepsTinyInputsSerial) {
 
 TEST(SchedulerScanSplit, SplitsContiguousRangesEvenly) {
     TScanSplitSettings settings;
-    settings.Strategy = EScanSplitStrategy::RowGroupRange;
     settings.MaxScanTasks = 2;
 
     auto rowGroups = RowGroups();
@@ -90,7 +87,6 @@ TEST(SchedulerScanSplit, SplitsContiguousRangesEvenly) {
 
 TEST(SchedulerScanSplit, PreservesSparseRowGroupIds) {
     TScanSplitSettings settings;
-    settings.Strategy = EScanSplitStrategy::RowGroupRange;
     settings.MaxScanTasks = 2;
     std::vector<TScanRowGroup> sparse{
         {.RowGroup = 0, .RowCount = 10, .ByteSize = 100},
@@ -109,7 +105,6 @@ TEST(SchedulerScanSplit, PreservesSparseRowGroupIds) {
 
 TEST(SchedulerScanSplit, CutsEverySplitIntoMorselsOfWholeRowGroups) {
     TScanSplitSettings settings;
-    settings.Strategy = EScanSplitStrategy::RowGroupRange;
     settings.MaxScanTasks = 2;
     settings.MorselRows = 25;
     auto rowGroups = RowGroups();

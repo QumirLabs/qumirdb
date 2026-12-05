@@ -190,8 +190,6 @@ NScheduler::TSettings MultiSettings() {
     settings.Scheduler.Mode =
         NScheduler::EExecutionMode::ThreadedScheduler;
     settings.Scheduler.WorkerCount = 4;
-    settings.ScanSplit.Strategy =
-        NScheduler::EScanSplitStrategy::RowGroupRange;
     settings.ScanSplit.MaxScanTasks = 4;
     settings.HashShuffle.PartitionCount = 2;
     settings.HashShuffle.MaxPartitionCount = 2;
