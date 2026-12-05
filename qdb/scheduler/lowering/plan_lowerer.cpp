@@ -3298,6 +3298,34 @@ bool ShouldCascadeGlobalAggregate(
         inputStats->RowCount >= settings.Aggregate.PartialMinInputRows;
 }
 
+namespace {
+
+// `[shuffle] partitions` when set, else `wanted` partitions between
+// min(input lanes, workers / 2) and `cap`; `[shuffle] max_partitions` caps both.
+size_t ShufflePartitions(
+    size_t inputLanes,
+    uint64_t wanted,
+    size_t cap,
+    const TSettings& settings)
+{
+    const size_t workers = std::max<size_t>(settings.Scheduler.WorkerCount, 1);
+    size_t partitions = settings.HashShuffle.PartitionCount;
+    if (partitions == 0) {
+        const size_t floor = std::min(inputLanes, std::max<size_t>(workers / 2, 1));
+        partitions = static_cast<size_t>(std::clamp<uint64_t>(wanted, floor, std::max(cap, floor)));
+    }
+    if (settings.HashShuffle.MaxPartitionCount != 0) {
+        partitions = std::min(partitions, settings.HashShuffle.MaxPartitionCount);
+    }
+    return std::max<size_t>(partitions, 1);
+}
+
+uint64_t DivideRoundingUp(uint64_t value, uint64_t divisor) {
+    return value / divisor + (value % divisor != 0);
+}
+
+} // namespace
+
 size_t ChooseShufflePartitionCount(
     size_t inputLanes,
     std::optional<uint64_t> rows,
@@ -3306,19 +3334,11 @@ size_t ChooseShufflePartitionCount(
     // About 50 ms of work per task at the 16-35 ns per row of join stages on
     // an M5 Pro; windows and grouping sets cost more per row.
     constexpr uint64_t TargetRowsPerPartition = 1ull << 21;
-    const size_t workers = std::max<size_t>(settings.Scheduler.WorkerCount, 1);
-    size_t partitions = settings.HashShuffle.PartitionCount;
-    if (partitions == 0) {
-        partitions = std::min(inputLanes, std::max<size_t>(workers / 2, 1));
-        if (rows) {
-            const uint64_t wanted = *rows / TargetRowsPerPartition + (*rows % TargetRowsPerPartition != 0);
-            partitions = static_cast<size_t>(std::clamp<uint64_t>(wanted, partitions, workers));
-        }
-    }
-    if (settings.HashShuffle.MaxPartitionCount != 0) {
-        partitions = std::min(partitions, settings.HashShuffle.MaxPartitionCount);
-    }
-    return std::max<size_t>(partitions, 1);
+    return ShufflePartitions(
+        inputLanes,
+        rows ? DivideRoundingUp(*rows, TargetRowsPerPartition) : 0,
+        std::max<size_t>(settings.Scheduler.WorkerCount, 1),
+        settings);
 }
 
 size_t ChooseAggregatePartitionCount(
@@ -3326,77 +3346,52 @@ size_t ChooseAggregatePartitionCount(
     size_t inputLanes,
     const TSettings& settings)
 {
-    const size_t workers = std::max<size_t>(settings.Scheduler.WorkerCount, 1);
-    const size_t base = std::min(inputLanes, std::max<size_t>(workers / 2, 1));
-
-    // An explicit [shuffle] partitions is an exact user override, matching the
-    // existing join behavior.
-    if (settings.HashShuffle.PartitionCount != 0) {
-        const size_t maxPartitions = settings.HashShuffle.MaxPartitionCount == 0
-            ? settings.HashShuffle.PartitionCount
-            : settings.HashShuffle.MaxPartitionCount;
-        return std::max<size_t>(
-            std::min(settings.HashShuffle.PartitionCount, maxPartitions),
-            1);
-    }
-
-    auto result = std::max<size_t>(base, 1);
-    const auto inputStats = aggregate.Input()->Stats_;
-    const auto estimatedGroups = EstimateAggregateGroupCount(aggregate);
-    if (!inputStats || !estimatedGroups || *estimatedGroups == 0 ||
-        !aggregate.Input()->Type)
-    {
-        return result;
-    }
-
-    const auto inputStruct = aggregate.Input()->OutputColumns();
-    if (!inputStruct) {
-        return result;
-    }
-
-    // String shuffle copies payload bytes and showed mixed results at full
-    // fanout. Start with the statistically predictable fixed-width case.
-    for (const auto& key : aggregate.GroupKeys()) {
-        auto type = FieldType(inputStruct, key);
-        if (!type) {
-            return result;
-        }
-        const bool isDecimal = IsDecimalType(
-            UnwrapNullableType(type));
-        type = UnwrapNamedValueType(
-            UnwrapNullableType(type));
-        const bool fixedWidth =
-            static_cast<bool>(NQumir::NAst::TMaybeType<
-                NQumir::NAst::TIntegerType>(type)) ||
-            static_cast<bool>(NQumir::NAst::TMaybeType<
-                NQumir::NAst::TFloatType>(type)) ||
-            static_cast<bool>(NQumir::NAst::TMaybeType<
-                NQumir::NAst::TBoolType>(type)) ||
-            isDecimal;
-        if (!fixedWidth) {
-            return result;
-        }
-    }
-
     constexpr uint64_t TargetGroupsPerPartition = 1ull << 20;
-    // For smaller/filtered inputs the extra scheduler and hash-shuffle fanout
-    // outweighed the added aggregate parallelism in ClickBench. Require at
-    // least two target-sized chunks of input per worker before widening.
-    if (inputStats->RowCount / TargetGroupsPerPartition < 2 * workers) {
-        return result;
-    }
-
-    const uint64_t desiredFromGroups =
-        *estimatedGroups / TargetGroupsPerPartition +
-        (*estimatedGroups % TargetGroupsPerPartition != 0);
-    const size_t maxPartitions = std::min(inputLanes, workers);
-    result = std::min<size_t>(
-        std::max<uint64_t>(desiredFromGroups, result),
-        maxPartitions);
-    if (settings.HashShuffle.MaxPartitionCount != 0) {
-        result = std::min(result, settings.HashShuffle.MaxPartitionCount);
-    }
-    return std::max<size_t>(result, 1);
+    const size_t workers = std::max<size_t>(settings.Scheduler.WorkerCount, 1);
+    // The estimated groups when the aggregate may widen beyond the lower bound.
+    const auto groups = [&]() -> std::optional<uint64_t> {
+        const auto inputStats = aggregate.Input()->Stats_;
+        const auto estimatedGroups = EstimateAggregateGroupCount(aggregate);
+        const auto inputStruct = aggregate.Input()->OutputColumns();
+        if (!inputStats || !estimatedGroups || !inputStruct) {
+            return std::nullopt;
+        }
+        // String shuffle copies payload bytes and showed mixed results at full
+        // fanout. Start with the statistically predictable fixed-width case.
+        for (const auto& key : aggregate.GroupKeys()) {
+            auto type = FieldType(inputStruct, key);
+            if (!type) {
+                return std::nullopt;
+            }
+            const bool isDecimal = IsDecimalType(
+                UnwrapNullableType(type));
+            type = UnwrapNamedValueType(
+                UnwrapNullableType(type));
+            const bool fixedWidth =
+                static_cast<bool>(NQumir::NAst::TMaybeType<
+                    NQumir::NAst::TIntegerType>(type)) ||
+                static_cast<bool>(NQumir::NAst::TMaybeType<
+                    NQumir::NAst::TFloatType>(type)) ||
+                static_cast<bool>(NQumir::NAst::TMaybeType<
+                    NQumir::NAst::TBoolType>(type)) ||
+                isDecimal;
+            if (!fixedWidth) {
+                return std::nullopt;
+            }
+        }
+        // For smaller/filtered inputs the extra scheduler and hash-shuffle fanout
+        // outweighed the added aggregate parallelism in ClickBench. Require at
+        // least two target-sized chunks of input per worker before widening.
+        if (inputStats->RowCount / TargetGroupsPerPartition < 2 * workers) {
+            return std::nullopt;
+        }
+        return estimatedGroups;
+    }();
+    return ShufflePartitions(
+        inputLanes,
+        groups ? DivideRoundingUp(*groups, TargetGroupsPerPartition) : 0,
+        std::min(inputLanes, workers),
+        settings);
 }
 
 namespace {
