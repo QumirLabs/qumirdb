@@ -2365,7 +2365,9 @@ TEST(SchedulerRuntimeAdapter, HashShuffleRoutesEveryHashModPartitions) {
         const size_t outputs = partitions <= 32 ? partitions : 7;
         std::vector<uint64_t> hashes = {0, 1, 2, 3, 31, 32, 33, 0xffffffffull, 1ull << 32,
             (1ull << 32) + 1, (1ull << 63) - 1, 1ull << 63, (1ull << 63) + 1, ~0ull - 1, ~0ull};
-        for (uint64_t multiple : {partitions, partitions * 1000003, ~0ull / partitions * partitions}) {
+        const std::initializer_list<uint64_t> multiples = {
+            partitions, partitions * 1000003, ~uint64_t{0} / partitions * partitions};
+        for (uint64_t multiple : multiples) {
             hashes.insert(hashes.end(), {multiple - 1, multiple, multiple + 1});
         }
         uint64_t state = 88172645463325252ull;
