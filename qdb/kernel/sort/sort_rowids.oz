@@ -909,7 +909,7 @@
       (call sr_pairs_to_row_ids pairs row_ids n)))
 
   ;; Nullable stable counting pass from pairs into work: bucket 0 or 256 holds
-  ;; nulls per nulls_first (mirrors radix_nullable.oz).
+  ;; nulls per nulls_first.
   (fun sr_pair_count_pass_nullable
        ((var store <ptr TRowSet>)
         (var column_idx i64)

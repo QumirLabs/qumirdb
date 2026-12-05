@@ -366,7 +366,7 @@
           (= i (+ i (: 1 i64)))))))
 
   ;; Nullable stable counting pass over pairs: bucket 0 or 256 holds nulls per
-  ;; nulls_first (mirrors radix_nullable.oz).
+  ;; nulls_first.
   (fun sv_pair_count_pass_nullable
        ((var pairs <ptr u64>)
         (var work <ptr u64>)
