@@ -154,7 +154,7 @@ struct TComputeActor : public IBehaviorActor {
         if (Failed) {
             return;
         }
-        // An exception must not leave the coroutine: it would stop silently.
+        // A send that throws fails the graph and tells the query actor instead of leaving the handler.
         try {
             auto& queue = ActorChannel->SinkQueue();
             NQdb::NScheduler::TRemoteSinkState* state = nullptr;

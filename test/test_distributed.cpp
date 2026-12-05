@@ -969,14 +969,11 @@ public:
         Pool_.Submit(0, Call(std::move(call)));
     }
 
-    // Stops and joins the loops; the actors stay until the node goes.
+    // Stops and joins the loops; the actors stay until the node goes. A loop that throws prints
+    // the exception and aborts the test binary (the default hook of TLoopPool::Start).
     void Stop() {
         Pool_.Stop();
-        try {
-            Pool_.Join();
-        } catch (const std::exception& e) {
-            ADD_FAILURE() << "a loop of node " << Id_ << " failed: " << e.what();
-        }
+        Pool_.Join();
     }
 
 private:
@@ -1130,13 +1127,19 @@ struct TTestCluster : TProbePump {
         Pump();
     }
 
+    // Returns once the leader's scheduler has taken the ping, so a later clock advance does not
+    // stamp it: a Spawn(0) from the follower is behind it in each mailbox and on the connection.
     void Ping(TActorId worker) {
         if (worker.NodeId() == LeaderScheduler.NodeId()) {
             Leader.Send<TPing>(worker, LeaderScheduler, TPing{});
         } else {
             Follower.Send<TPing>(worker, FollowerScheduler, TPing{});
         }
-        Pump();
+        const size_t before = Responses.size();
+        Spawn(0);
+        if (Responses.size() > before) {
+            Responses.pop_back();
+        }
     }
 
     void Evict() {
@@ -1569,11 +1572,11 @@ TEST(DistributedAllocation, DuplicateRepliesDoNotReplaceAMissingNode) {
         return cluster.Worker(first).LastResponse && cluster.Worker(second).LastResponse;
     });
     ASSERT_TRUE(cluster.Worker(first).LastRequest.has_value());
-    // Time for the collector to take both replies of the first node.
-    cluster.PumpFor(std::chrono::milliseconds(50));
     EXPECT_TRUE(cluster.Responses.empty());
     cluster.Clock.Advance(std::chrono::seconds(5));
-    cluster.Wake(collector);
+    // From the first node: behind both of its replies on the connection, so the collector has
+    // taken them when it wakes.
+    cluster.Leader.Send<TWakeUp>(cluster.Client, collector, TWakeUp{});
     cluster.AwaitResponses(1);
     ASSERT_EQ(cluster.Responses.size(), 1);
     EXPECT_EQ(cluster.Responses.back().Error, "compute actor allocation timed out");
@@ -2259,6 +2262,9 @@ NNet::TFuture<void> HandleAndNote(NNet::IRouter& router, NNet::TRequest& request
 TEST(DistributedHttp, QueryResultAndErrorKeepTheirStatusCodes) {
     for (const auto mode : {EReply::Result, EReply::QueryError, EReply::Unavailable}) {
         SCOPED_TRACE(static_cast<int>(mode));
+        // Declared before the cluster: it goes once the loops are joined, as loop 0 may still
+        // be finishing the request after it sets `handled`.
+        NNet::TFuture<void> serving;
         TTestCluster cluster;
         const auto gateway = cluster.Follower.Register(std::make_unique<TQueryReplyProbe>(mode));
         auto router = NHttp::CreateRouter(&cluster.Follower.Runtime(), gateway);
@@ -2272,7 +2278,6 @@ TEST(DistributedHttp, QueryResultAndErrorKeepTheirStatusCodes) {
         // The request runs where the Asks of the router resume: loop 0.
         bool handled = false;
         std::exception_ptr failure;
-        NNet::TFuture<void> serving;
         cluster.Follower.RunOnHome([&] {
             serving = HandleAndNote(*router, request, response, handled, failure);
         });
@@ -2344,6 +2349,9 @@ TEST(DistributedHttp, PlanWidthHeaderReachesTheQuery) {
     };
     for (const auto& c : cases) {
         SCOPED_TRACE(c.Header);
+        // Declared before the cluster: it goes once the loops are joined, as loop 0 may still
+        // be finishing the request after it sets `handled`.
+        NNet::TFuture<void> serving;
         TTestCluster cluster;
         std::vector<std::optional<size_t>> widths;
         const auto gateway = cluster.Follower.Register(std::make_unique<TPlanWidthProbe>(widths));
@@ -2358,7 +2366,6 @@ TEST(DistributedHttp, PlanWidthHeaderReachesTheQuery) {
         // The request runs where the Asks of the router resume: loop 0.
         bool handled = false;
         std::exception_ptr failure;
-        NNet::TFuture<void> serving;
         cluster.Follower.RunOnHome([&] {
             serving = HandleAndNote(*router, request, response, handled, failure);
         });
@@ -4968,6 +4975,9 @@ struct THangUp {
 // A client that hangs up while its query runs cancels it: the compute actors of both
 // nodes stop, and their workers are back in the pools for the next query.
 TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUp) {
+    // Declared before the cluster: it goes once the loops are joined, as loop 0 may still
+    // be finishing the request after it sets `handled`.
+    NNet::TFuture<void> serving;
     TQueryCluster cluster;
     ASSERT_NO_FATAL_FAILURE(cluster.Start());
     TDecimalsCompiler compiler;
@@ -4999,7 +5009,6 @@ TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUp) {
     // The request runs where the Asks of the router resume: loop 0 of a pool.
     bool handled = false;
     std::exception_ptr failure;
-    NNet::TFuture<void> serving;
     follower.RunOnHome([&] {
         serving = HandleAndNote(*router, request, response, handled, failure);
     });
