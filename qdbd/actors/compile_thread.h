@@ -15,8 +15,6 @@
 namespace NNet {
 namespace NActors {
 class IActorRuntime;
-class TActorSystem;
-class TQueuedDelivery;
 } // namespace NActors
 } // namespace NNet
 
@@ -35,10 +33,8 @@ public:
     TCompileThread(const TCompileThread&) = delete;
     TCompileThread& operator=(const TCompileThread&) = delete;
 
-    // The messages of jobs for the actors of `node` go through the loop of `system`, which
-    // outlives this thread. Called on the thread of the system before its loop runs.
-    void Attach(NNet::NActors::TNodeId node, NNet::NActors::TActorSystem& system);
-    // The same for the actors of a TPoolActorSystem: `runtime` is its Home(), whose Send takes any thread.
+    // The messages of jobs for the actors of `node` go through `runtime`, the Home() of its
+    // TPoolActorSystem, whose Send takes any thread; it outlives this thread. Called before the pool runs.
     void Attach(NNet::NActors::TNodeId node, NNet::NActors::IActorRuntime& runtime);
 
     // Frees `object` here after the jobs queued before it: the plan of a big query takes
@@ -72,7 +68,6 @@ private:
     void Push(std::function<void()> job);
     void Loop();
 
-    std::map<NNet::NActors::TNodeId, std::unique_ptr<NNet::NActors::TQueuedDelivery>> Deliveries_;
     std::map<NNet::NActors::TNodeId, NNet::NActors::IActorRuntime*> Runtimes_;
     std::mutex Mutex_;
     std::condition_variable HasWork_;

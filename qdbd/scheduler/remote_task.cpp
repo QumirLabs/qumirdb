@@ -3,7 +3,6 @@
 
 #include <qdbd/messages.h>
 #include <qdbd/serialization.h>
-#include <qdbd/scheduler/io_thread_chunk.h>
 
 #include <coroio/actors/actorsystem.hpp>
 
@@ -15,6 +14,23 @@ namespace NQdb {
 namespace NScheduler {
 
 using namespace NRemote;
+
+namespace {
+
+// The loop of the node's socket writes and destroys it, maybe after the task is gone: it keeps
+// the layouts, and its row sets are its own copies that own their data (see AdoptKernelOwnedRowSet).
+struct TChunkWithLayouts : TDataChunk {
+    TChunkWithLayouts(TDataChunk&& chunk, std::shared_ptr<const std::vector<TValueLayout>> layouts)
+        : TDataChunk(std::move(chunk))
+        , Layouts(std::move(layouts))
+    {
+        Descriptor = Layouts->data();
+    }
+
+    std::shared_ptr<const std::vector<TValueLayout>> Layouts;
+};
+
+} // namespace
 
 TRemoteSinkState::TRemoteSinkState(
     uint64_t id,
@@ -30,11 +46,8 @@ TRemoteSinkState::TRemoteSinkState(
     , ActorChannel(actorChannel)
     , Limits(limits)
     , Outbox(limits.OutboxCapacity)
-{
-    if (limits.SerializeOnIoThreads) {
-        OwnedDescriptor = std::make_shared<const std::vector<TValueLayout>>(descriptor.begin(), descriptor.end());
-    }
-}
+    , OwnedDescriptor(std::make_shared<const std::vector<TValueLayout>>(descriptor.begin(), descriptor.end()))
+{ }
 
 TRemoteSinkState::~TRemoteSinkState() {
     TQueued queued;
@@ -114,11 +127,17 @@ void TRemoteSinkState::SendChunk(NNet::NActors::TActorContext::TPtr& ctx, TDataC
             throw std::runtime_error("remote sink " + std::to_string(Id) + ": row set columns do not match layouts");
         }
     }
-    if (Limits.SerializeOnIoThreads) {
-        SendToIoThread(*ctx, ActorId, std::move(chunk), OwnedDescriptor);
-        return;
-    }
-    ctx->Send<TDataChunk>(ActorId, std::move(chunk));
+    using NNet::NActors::TBlob;
+    // As an object: the loop of the node's socket serializes it, the payload writer of TDataChunk.
+    TDataChunk* message = new TChunkWithLayouts(std::move(chunk), OwnedDescriptor);
+    TBlob blob{
+        TBlob::TRawPtr(message, NNet::NActors::TBlobDeleter{[](void* ptr) {
+            delete static_cast<TChunkWithLayouts*>(static_cast<TDataChunk*>(ptr));
+        }}),
+        sizeof(TDataChunk),
+        TBlob::PointerType::Near,
+    };
+    ctx->Send(ActorId, TDataChunk::MessageId, std::move(blob));
 }
 
 void TRemoteSinkState::SendFinish(NNet::NActors::TActorContext::TPtr& ctx) {

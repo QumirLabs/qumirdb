@@ -6,8 +6,8 @@
 namespace NQdb {
 namespace NHttp {
 
-// Asks the actors through `runtime`, so the requests run on its loop: the loop of a
-// TActorSystem, or the home loop of a TPoolActorSystem (Home()).
+// Asks the actors through `runtime`, the Home() of a TPoolActorSystem, so the requests run on
+// its home loop.
 std::unique_ptr<NNet::IRouter> CreateRouter(NNet::NActors::IActorRuntime* runtime, NNet::NActors::TActorId actorId);
 
 } // namespace NHttp

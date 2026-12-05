@@ -1,5 +1,5 @@
 #include <coroio/all.hpp>
-#include <coroio/actors/threaded_inbound.hpp>
+#include <coroio/actors/actor.hpp>
 
 #include "compile_thread.h"
 
@@ -26,11 +26,6 @@ TCompileThread::~TCompileThread()
     Thread_.join();
 }
 
-void TCompileThread::Attach(TNodeId node, TActorSystem& system)
-{
-    Deliveries_.emplace(node, std::make_unique<TQueuedDelivery>(system));
-}
-
 void TCompileThread::Attach(TNodeId node, IActorRuntime& runtime)
 {
     Runtimes_.emplace(node, &runtime);
@@ -43,22 +38,10 @@ void TCompileThread::Free(std::shared_ptr<void> object)
 
 void TCompileThread::Submit(TActorId to, TMessageId messageId, std::function<std::optional<TBlob>()> job)
 {
-    if (const auto runtime = Runtimes_.find(to.NodeId()); runtime != Runtimes_.end()) {
-        Push([&runtime = *runtime->second, to, messageId, job = std::move(job)] {
-            if (auto blob = job()) {
-                runtime.Send(to, to, messageId, std::move(*blob));
-            }
-        });
-        return;
-    }
-    Push([&delivery = *Deliveries_.at(to.NodeId()), to, messageId, job = std::move(job)] {
-        auto blob = job();
-        if (!blob) {
-            return;
+    Push([&runtime = *Runtimes_.at(to.NodeId()), to, messageId, job = std::move(job)] {
+        if (auto blob = job()) {
+            runtime.Send(to, to, messageId, std::move(*blob));
         }
-        auto batch = std::make_unique<TEnvelopeBatch>();
-        batch->Envelopes.push_back({.Sender = to, .Recipient = to, .MessageId = messageId, .Blob = std::move(*blob)});
-        delivery.Deliver(std::move(batch));
     });
 }
 

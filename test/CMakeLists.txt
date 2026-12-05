@@ -29,12 +29,7 @@ if(QDB_BUILD_DAEMON)
     target_sources(test_distributed PRIVATE test_partitioner.cpp)
     target_link_libraries(test_distributed qumirdb_remote)
     target_compile_definitions(test_distributed PRIVATE QDB_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-    # The query tests over loopback sockets, with each transport of qdbd.
-    foreach(io_threads 0 1 2)
-        add_test(NAME test_distributed_io_threads_${io_threads}
-            COMMAND test_distributed --net:io_threads=${io_threads} --gtest_filter=DistributedScheduler.QueryActor*
-                --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_distributed_io_threads_${io_threads}.xml)
-    endforeach()
+    # The query tests on pools of other sizes than the default.
     foreach(actor_threads 1 2 4)
         add_test(NAME test_distributed_actors_threads_${actor_threads}
             COMMAND test_distributed --actors:threads=${actor_threads} --gtest_filter=DistributedScheduler.QueryActor*

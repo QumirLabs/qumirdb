@@ -20,7 +20,6 @@
 #include <string>
 #include <vector>
 
-#include <coroio/notifier.hpp>
 #include <coroio/actors/actor.hpp>
 
 namespace NQdb {
@@ -36,23 +35,16 @@ struct TRuntimeFilterSinkState;
 // sized by the number of states never fill up.
 class TActorNotificationChannel {
 public:
-    TActorNotificationChannel(
-        std::unique_ptr<NNet::INotifier> notifier, size_t sinks, size_t sources, size_t filterSinks = 0)
-        : Notifier(std::move(notifier))
+    // The worker that queues a state sends `actor` the TNotify itself, through `runtime`, the
+    // pool's Home(), whose Send takes any thread.
+    TActorNotificationChannel(NNet::NActors::IActorRuntime& runtime, NNet::NActors::TActorId actor,
+        size_t sinks, size_t sources, size_t filterSinks = 0)
+        : Runtime(runtime)
+        , Actor(actor)
         , SinkReady(std::max<size_t>(sinks, 2)) // 2 is the queue minimum
         , SourceReady(std::max<size_t>(sources, 2))
         , FilterSinkReady(std::max<size_t>(filterSinks, 2))
     { }
-
-    // For an actor of a TPoolActorSystem: the worker that queues a state sends `actor` the
-    // TNotify itself, through `runtime`, the pool's Home(), whose Send takes any thread.
-    TActorNotificationChannel(NNet::NActors::IActorRuntime& runtime, NNet::NActors::TActorId actor,
-        size_t sinks, size_t sources, size_t filterSinks = 0)
-        : TActorNotificationChannel(nullptr, sinks, sources, filterSinks)
-    {
-        Runtime = &runtime;
-        Actor = actor;
-    }
 
     TMPSCQueue<TRemoteSinkState*>& SinkQueue() {
         return SinkReady;
@@ -78,17 +70,6 @@ public:
         Push(FilterSinkReady, state);
     }
 
-    NNet::TFuture<void> Wait() {
-        co_return co_await Notifier->Wait();
-    }
-
-    // True for the caller that must send the actor a TNotify; the others find one in flight.
-    bool ClaimWakeup() {
-        // Pairs with the fence in ReleaseWakeup: the queue push before it and the flag read cannot both miss.
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        return !WakeupInFlight.exchange(true, std::memory_order_acq_rel);
-    }
-
     // The actor calls it before it drains the queues, so a push after the drain sends a new wakeup.
     void ReleaseWakeup() {
         WakeupInFlight.store(false, std::memory_order_release);
@@ -101,16 +82,19 @@ private:
     void Push(TMPSCQueue<TState*>& queue, TState* state) {
         [[maybe_unused]] const bool pushed = queue.TryPush(std::move(state));
         assert(pushed);
-        if (Notifier) {
-            Notifier->Notify();
-        } else if (ClaimWakeup()) {
-            Runtime->Send<NRemote::TNotify>(Actor, Actor, NRemote::TNotify{});
+        if (ClaimWakeup()) {
+            Runtime.Send<NRemote::TNotify>(Actor, Actor, NRemote::TNotify{});
         }
     }
 
-    // One of the two: the notifier, or the runtime and the actor that the workers send TNotify to.
-    std::unique_ptr<NNet::INotifier> Notifier;
-    NNet::NActors::IActorRuntime* Runtime = nullptr;
+    // True for the caller that must send the actor a TNotify; the others find one in flight.
+    bool ClaimWakeup() {
+        // Pairs with the fence in ReleaseWakeup: the queue push before it and the flag read cannot both miss.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return !WakeupInFlight.exchange(true, std::memory_order_acq_rel);
+    }
+
+    NNet::NActors::IActorRuntime& Runtime;
     NNet::NActors::TActorId Actor;
     std::atomic<bool> WakeupInFlight{false};
     TMPSCQueue<TRemoteSinkState*> SinkReady;
@@ -133,8 +117,6 @@ struct TRemoteStreamLimits {
     // Send a partial chunk only when the outbox is full or the input has
     // finished: for a stream its receiver reads after the finish (a CTE spool).
     bool FullChunks = false;
-    // Hand each chunk to the node as an object that its I/O thread serializes.
-    bool SerializeOnIoThreads = false;
 
     static TRemoteStreamLimits From(const TTransportSettings& settings) {
         return {
@@ -250,8 +232,8 @@ struct TRemoteSinkState {
     uint64_t InFlightBytes = 0;
     bool Parked = false;
     bool FinishSent = false;
-    // With SerializeOnIoThreads: a copy of Descriptor that the chunks keep until the I/O
-    // thread has written them, which may be after the task is gone.
+    // A copy of Descriptor that the chunks keep until the loop of the node's socket has
+    // written them, which may be after the task is gone.
     std::shared_ptr<const std::vector<TValueLayout>> OwnedDescriptor;
 
 private:
