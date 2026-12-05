@@ -290,7 +290,6 @@ TEST(CteMaterialize, ParallelSpoolKeepsDefinitionLanes) {
 
         NScheduler::TSettings settings;
         settings.Queue.RowsetCapacityPerLane = 1;
-        settings.ScanSplit.Strategy = NScheduler::EScanSplitStrategy::RowGroupRange;
         settings.ScanSplit.MaxScanTasks = 4;
         if (threaded) {
             settings.Scheduler.Mode = NScheduler::EExecutionMode::ThreadedScheduler;

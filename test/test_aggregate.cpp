@@ -310,7 +310,6 @@ TEST(AggregateE2E, AutoCascadeFollowsTheParquetEstimate) {
 
         NScheduler::TSettings settings;
         settings.Scheduler.WorkerCount = 4;
-        settings.ScanSplit.Strategy = NScheduler::EScanSplitStrategy::RowGroupRange;
         settings.ScanSplit.MaxScanTasks = 4;
         settings.Aggregate.PartialMinInputRows = bound;
         ASSERT_EQ(settings.Aggregate.CascadeGlobal, NScheduler::EGlobalCascadeMode::Auto);

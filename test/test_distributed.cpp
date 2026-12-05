@@ -4039,7 +4039,6 @@ TEST(DistributedScheduler, SplitsALoweredPlanIntoFragmentSpecs) {
     using namespace NQdb::NScheduler;
     TParquetFile source(DecimalsPath);
     TSettings settings;
-    settings.ScanSplit.Strategy = EScanSplitStrategy::RowGroupRange;
     settings.ScanSplit.MaxScanTasks = 4;
     auto lowered = LowerSql("SELECT a.id, b.id AS bid FROM t a JOIN t b ON a.id = b.id WHERE a.id % 5 = 0",
         source, settings);
@@ -4114,7 +4113,6 @@ TEST(DistributedScheduler, SplitsTheMorselsOfAScanByFragment) {
     using namespace NQdb::NScheduler;
     TParquetFile source(DecimalsPath);
     TSettings settings;
-    settings.ScanSplit.Strategy = EScanSplitStrategy::RowGroupRange;
     settings.ScanSplit.MaxScanTasks = 4;
     settings.ScanSplit.MorselRows = 1;
     auto lowered = LowerSql("SELECT a.id, b.id AS bid FROM t a JOIN t b ON a.id = b.id WHERE a.id % 5 = 0",
@@ -4164,7 +4162,6 @@ TEST(DistributedScheduler, SplitsEachShuffleLaneIntoOneStreamPerFragment) {
     TParquetFile source(DecimalsPath);
     TSettings settings;
     settings.Scheduler.WorkerCount = 8;
-    settings.ScanSplit.Strategy = EScanSplitStrategy::RowGroupRange;
     settings.ScanSplit.MaxScanTasks = 4;
     auto lowered = LowerSql("SELECT a.id, b.id AS bid FROM t a JOIN t b ON a.id = b.id WHERE a.id % 5 = 0",
         source, settings);
@@ -4328,7 +4325,6 @@ TEST(DistributedScheduler, SplitsALateLookupWithTheLayoutsOfItsColumns) {
     TParquetFile source(DecimalsPath);
     TSettings settings;
     settings.Scheduler.WorkerCount = 2;
-    settings.ScanSplit.Strategy = EScanSplitStrategy::RowGroupRange;
     settings.ScanSplit.MaxScanTasks = 4;
     auto lowered = LowerSql(LateLookupSql, source, settings);
     TNoSink sink;
@@ -4363,7 +4359,6 @@ TEST(DistributedScheduler, SplitsRuntimeFiltersSoEveryProbeMergesEveryBuildLane)
     TParquetFile source(DecimalsPath);
     TSettings settings;
     settings.Scheduler.WorkerCount = 4;
-    settings.ScanSplit.Strategy = EScanSplitStrategy::RowGroupRange;
     settings.ScanSplit.MaxScanTasks = 4;
     auto lowered = LowerSql(RuntimeFilterJoinSql, source, settings, WithRuntimeFilters);
     ASSERT_FALSE(lowered.RuntimeFilterBindings.empty());
@@ -4466,7 +4461,6 @@ TEST(DistributedScheduler, SplitsACteIntoSegmentAndSpoolCuts) {
     TParquetFile source(DecimalsPath);
     TSettings settings;
     settings.Scheduler.WorkerCount = 4;
-    settings.ScanSplit.Strategy = EScanSplitStrategy::RowGroupRange;
     settings.ScanSplit.MaxScanTasks = 4;
     auto lowered = LowerSql(CteSql, source, settings);
     ASSERT_EQ(lowered.CteSpools.size(), 1u);
@@ -4599,7 +4593,6 @@ struct TQueryCluster {
     TQueryCluster() {
         using namespace NQdb::NScheduler;
         Settings.Scheduler.WorkerCount = 2;
-        Settings.ScanSplit.Strategy = EScanSplitStrategy::RowGroupRange;
         Settings.ScanSplit.MaxScanTasks = 4;
     }
 

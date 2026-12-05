@@ -1360,7 +1360,6 @@ TCaseResult CheckCase(const TQueryCase& test, bool canonize, const TRegTestOptio
         ? NScheduler::EExecutionMode::SingleThreadedScheduler
         : NScheduler::EExecutionMode::ThreadedScheduler;
     variant.Scheduler.WorkerCount = test.Variant == "single" ? 1 : 4;
-    variant.ScanSplit.Strategy = NScheduler::EScanSplitStrategy::RowGroupRange;
     variant.ScanSplit.MaxScanTasks = test.Variant == "single" ? 1 : 4;
     variant.Kernel.Backend = *ParseKernelBackend(test.Backend);
     ApplyEngineConfig(options.Engine, engine);

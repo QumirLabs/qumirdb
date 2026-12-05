@@ -63,6 +63,13 @@ TEST(EngineSettings, PollerIsParsed) {
     EXPECT_NE(result.error().find("one of: auto, epoll, uring, kqueue, poll, select"), std::string::npos);
 }
 
+TEST(EngineSettings, ScanStrategyRejectsRemovedValue) {
+    auto config = MakeConfig();
+    const auto result = config.Override("scan:strategy=row_group_range");
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().find("one of: auto, serial_read"), std::string::npos);
+}
+
 TEST(EngineSettings, IoThreadsIsBounded) {
     auto config = MakeConfig();
     TEngineSettings settings;

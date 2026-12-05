@@ -29,15 +29,13 @@ inline std::optional<EExecutionMode> ParseExecutionMode(std::string_view name) {
 
 enum class EScanSplitStrategy {
     Auto = 0,
-    RowGroupRange = 1,
-    SerialRead = 2,
+    SerialRead = 1,
 };
 
-inline constexpr std::string_view ScanSplitStrategyNames = "auto, row_group_range, serial_read";
+inline constexpr std::string_view ScanSplitStrategyNames = "auto, serial_read";
 
 inline std::optional<EScanSplitStrategy> ParseScanSplitStrategy(std::string_view name) {
     if (name == "auto") return EScanSplitStrategy::Auto;
-    if (name == "row_group_range") return EScanSplitStrategy::RowGroupRange;
     if (name == "serial_read") return EScanSplitStrategy::SerialRead;
     return std::nullopt;
 }
