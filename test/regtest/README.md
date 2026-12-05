@@ -14,7 +14,7 @@ A case's SQL file may start with `CREATE MODULE` and `CREATE FUNCTION`
 definitions; both runners plan and execute the final query against them.
 
 The manifest format, fixture types, statistics and canonization are described
-in the [SQL regression tests](https://github.com/resetius/qumirdb/wiki/SQL-regression-tests)
+in the [SQL regression tests](https://github.com/QumirLabs/qumirdb/wiki/SQL-regression-tests)
 wiki page.
 
 ## Variants

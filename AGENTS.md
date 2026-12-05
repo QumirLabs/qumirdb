@@ -218,7 +218,7 @@ checks, not an engine rebuild or benchmark.
 | [docs/arch/](docs/arch/README.md) | Fundamental architecture and algorithms for human readers |
 | [docs/building.md](docs/building.md) | Build requirements and ordinary build/run instructions |
 | [docs/benchmarks/](docs/benchmarks/README.md) | Benchmark methodology and results, organized by benchmark |
-| [Project wiki](https://github.com/resetius/qumirdb/wiki) | Detailed implementation explanations, local workflows, configuration, test infrastructure, troubleshooting, and operational notes |
+| [Project wiki](https://github.com/QumirLabs/qumirdb/wiki) | Detailed implementation explanations, local workflows, configuration, test infrastructure, troubleshooting, and operational notes |
 | GitHub issues and PRs | Work plans, progress, review, and validation evidence |
 
 Wiki navigation belongs in the wiki. Do not turn the repository README or the
