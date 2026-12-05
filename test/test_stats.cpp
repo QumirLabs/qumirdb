@@ -508,6 +508,28 @@ TEST(StatsTest, ExplicitShufflePartitionsOverrideAggregateHeuristic) {
         aggregate, 4, settings), 7);
 }
 
+// A window or grouping-sets stage gets one partition per 2M input rows, from
+// min(lanes, workers / 2) up to the workers.
+TEST(StatsTest, ShufflePartitionsFollowEstimatedRows) {
+    NQdb::NScheduler::TSettings settings;
+    settings.Scheduler.WorkerCount = 18;
+    const auto choose = [&](size_t lanes, std::optional<uint64_t> rows) {
+        return NQdb::NScheduler::ChooseShufflePartitionCount(lanes, rows, settings);
+    };
+    EXPECT_EQ(choose(18, 100'000'000), 18u);
+    EXPECT_EQ(choose(4, 100'000'000), 18u);
+    EXPECT_EQ(choose(18, 30'000'000), 15u);
+    EXPECT_EQ(choose(18, 6'000'000), 9u);
+    EXPECT_EQ(choose(4, 6'000'000), 4u);
+    EXPECT_EQ(choose(18, std::nullopt), 9u);
+
+    settings.HashShuffle.MaxPartitionCount = 12;
+    EXPECT_EQ(choose(18, 100'000'000), 12u);
+    settings.HashShuffle.PartitionCount = 7;
+    settings.HashShuffle.MaxPartitionCount = 0;
+    EXPECT_EQ(choose(18, 100'000'000), 7u);
+}
+
 TEST(StatsTest, PartialAggregateRequiresLargeEstimatedReduction) {
     NQdb::NScheduler::TSettings settings;
 
