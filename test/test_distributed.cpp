@@ -1675,7 +1675,9 @@ TEST(DistributedAllocation, DuplicateSuccessfulReplyDoesNotStopAllocatedActors) 
     for (const auto actor : cluster.Responses.back().ActorIds) {
         cluster.Follower.Send<TPoison>(cluster.Client, actor, TPoison{});
     }
-    cluster.Pump();
+    cluster.PumpUntil([&] {
+        return cluster.Worker(worker).Resources->UsedSlots.load() == 0;
+    });
     EXPECT_EQ(cluster.Worker(worker).Resources->UsedSlots.load(), 0);
 }
 
@@ -2152,7 +2154,9 @@ TEST(DistributedAllocation, ComputeActorReleasesItsCounterExactlyOnce) {
         auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
         EXPECT_EQ(resources->UsedSlots.load(), 1);
         cluster.Follower.Send<TPoison>(cluster.Client, actor, TPoison{});
-        cluster.Pump();
+        cluster.PumpUntil([&] {
+            return resources->UsedSlots.load() == 0;
+        });
         EXPECT_EQ(resources->UsedSlots.load(), 0);
     }
     EXPECT_EQ(resources->UsedSlots.load(), 0);
