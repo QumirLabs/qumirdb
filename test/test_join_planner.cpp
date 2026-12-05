@@ -55,9 +55,9 @@ public:
         uint32_t id, size_t producerCount, size_t bloomBytes,
         std::shared_ptr<TRuntimeContext> runtimeContext) override {
         (void)id;
-        (void)bloomBytes;
         ++Created;
         ProducerCount = producerCount;
+        RequestedBloomBytes = bloomBytes;
         Filter = std::make_shared<TRuntimeFilter>(
             std::move(runtimeContext), MaxKeys_, BloomBytes_);
         Filter->SetProducerCount(producerCount);
@@ -66,6 +66,7 @@ public:
 
     size_t Created = 0;
     size_t ProducerCount = 0;
+    size_t RequestedBloomBytes = 0;
     std::shared_ptr<TRuntimeFilter> Filter;
 
 private:
@@ -860,6 +861,56 @@ TEST(JoinPlanner, RuntimeFilterMergesTwoBuildLanesBeforeProbing) {
     ASSERT_TRUE(bindings->Filter);
     EXPECT_TRUE(bindings->Filter->UsesBloom());
     EXPECT_EQ(bindings->Filter->StatsSnapshot().ProbeRows, 4u);
+    EXPECT_EQ(bindings->Filter->StatsSnapshot().RejectedRows, 2u);
+}
+
+// The lanes share one Bloom filter, so its size follows the build estimate and
+// not the lane count (#232). Split per lane, 64 lanes left 1 MiB for q9's
+// 4.35M-row build, which saturates it.
+TEST(JoinPlanner, RuntimeFilterBloomSizeDoesNotShrinkWithBuildLanes) {
+    constexpr size_t Lanes = 64;
+    std::vector<int64_t> lk = {1, 2, 3, 4}, lv = {10, 20, 30, 40};
+    std::vector<TColumn> lcols;
+    TMockSource left({"lk", "lv"}, {KeyValBatch(lk.data(), lv.data(), 4, lcols)});
+    std::vector<int64_t> rk(Lanes), rv(Lanes);
+    std::vector<std::vector<TColumn>> rcols(Lanes);
+    std::vector<std::unique_ptr<TMockSource>> rights;
+    std::unordered_map<std::string, ITable*> sources{{"L", &left}};
+    std::string build = "(rel union-all";
+    for (size_t lane = 0; lane < Lanes; ++lane) {
+        rk[lane] = static_cast<int64_t>(lane % 2 ? 1 : 3);
+        rv[lane] = static_cast<int64_t>(lane);
+        rights.push_back(std::make_unique<TMockSource>(std::vector<std::string>{"rk", "rv"},
+            std::vector<TRowSet>{KeyValBatch(&rk[lane], &rv[lane], 1, rcols[lane])}));
+        const auto name = "R" + std::to_string(lane);
+        sources.emplace(name, rights.back().get());
+        build += " (rel source \"" + name + "\")";
+    }
+    build += ")";
+    NScheduler::TSettings settings;
+    settings.Scheduler.Mode = NScheduler::EExecutionMode::ThreadedScheduler;
+    settings.Scheduler.WorkerCount = 4;
+    settings.HashShuffle.PartitionCount = 2;
+    settings.HashShuffle.MaxPartitionCount = 2;
+    auto bindings = std::make_shared<TCountingFilterBindingFactory>();
+
+    auto plan = PlanJoinMany(
+        "(rel join (rel source \"L\") " + build + " ((lk rk)) (inner) (emit-filter 7 right))",
+        sources, settings, bindings, [](const TOperatorPtr& root) {
+            auto stats = std::make_shared<TStats>();
+            stats->RowCount = 4'350'000;
+            TMaybeOp<TJoinOperator>(root).Cast()->Right()->Stats_ = std::move(stats);
+        });
+
+    size_t rows = 0;
+    TRowSet out{};
+    while (plan->Next(out)) {
+        rows += static_cast<size_t>(out.RowCount);
+        Release(&out);
+    }
+    EXPECT_EQ(rows, Lanes);
+    EXPECT_EQ(bindings->ProducerCount, Lanes);
+    EXPECT_EQ(bindings->RequestedBloomBytes, size_t{8} << 20);
     EXPECT_EQ(bindings->Filter->StatsSnapshot().RejectedRows, 2u);
 }
 

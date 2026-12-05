@@ -102,20 +102,26 @@ void ExpectContainsAll(IRuntimeFilterProbe& filter, std::span<const uint64_t> ke
     EXPECT_EQ(Kept(ProbeRuntimeFilter(filter, keys)), keys.size());
 }
 
+std::vector<uint64_t> BloomWords(const TRuntimeFilterPartial& partial) {
+    return partial.Bloom ? partial.Bloom->Copy() : std::vector<uint64_t>{};
+}
+
 void ExpectSamePartial(const TRuntimeFilterPartial& actual, const TRuntimeFilterPartial& expected) {
     EXPECT_EQ(actual.Hashes, expected.Hashes);
-    EXPECT_EQ(actual.BloomWords, expected.BloomWords);
+    EXPECT_EQ(BloomWords(actual), BloomWords(expected));
     EXPECT_EQ(actual.ExactSetOverflowed, expected.ExactSetOverflowed);
     EXPECT_EQ(actual.BuildRows, expected.BuildRows);
 }
 
 class RuntimeFilter : public NTest::TRuntimeFilterTest {
 protected:
+    // A lane with a Bloom filter of its own.
     TRuntimeFilterPartial BuildPartial(size_t maxKeys, size_t bloomBytes,
         std::span<const uint64_t> hashes, size_t batchRows,
         std::span<const uint8_t> selection = {})
     {
-        TRuntimeFilterBuilder builder(Context_, maxKeys, bloomBytes);
+        TRuntimeFilterBuilder builder(
+            Context_, maxKeys, std::make_shared<TRuntimeFilterBloom>(Context_, bloomBytes));
         for (size_t row = 0; row < hashes.size(); row += batchRows) {
             const size_t rows = std::min(batchRows, hashes.size() - row);
             builder.Add(hashes.subspan(row, rows),
@@ -153,7 +159,8 @@ TEST(RuntimeFilterKernel, BindsWhenTheQueryIsFinalized) {
 TEST_F(RuntimeFilter, RequiresTheKernel) {
     EXPECT_THROW(TRuntimeFilter(nullptr), std::invalid_argument);
     EXPECT_THROW(TRuntimeFilter(std::make_shared<TRuntimeContext>()), std::invalid_argument);
-    EXPECT_THROW(TRuntimeFilterBuilder(nullptr, 8, 512), std::invalid_argument);
+    EXPECT_THROW(TRuntimeFilterBuilder(nullptr, 8, nullptr), std::invalid_argument);
+    EXPECT_THROW(TRuntimeFilterBuilder(Context_, 8, nullptr), std::invalid_argument);
 }
 
 TEST_F(RuntimeFilter, NeverRejectsAKeyItWasGiven) {
@@ -505,7 +512,7 @@ TEST_F(RuntimeFilter, BloomLayoutIsStable) {
     const std::vector<uint64_t> keys = {0, 1, 2, 0xfedcba9876543210ULL};
     const auto partial = BuildPartial(/*maxKeys=*/0, /*bloomBytes=*/128, keys, keys.size());
     EXPECT_TRUE(partial.ExactSetOverflowed);
-    EXPECT_EQ(partial.BloomWords, (std::vector<uint64_t>{
+    EXPECT_EQ(BloomWords(partial), (std::vector<uint64_t>{
         0x0000800000004000ULL, 0x0000000000402000ULL,
         0x0000000020800000ULL, 0x0800000010000000ULL,
         0x0200000040000000ULL, 0x0020010000000000ULL,
@@ -583,8 +590,8 @@ TEST_F(RuntimeFilter, CappedCountAtPublicationKeepsTheFilter) {
             EXPECT_EQ(filter.StatsSnapshot().ExactKeys, Cap);
             continue;
         }
-        TRuntimeFilter direct(Context_, Cap, /*bloomBytes=*/4096);
-        direct.FinishProducer(BuildPartial(/*maxKeys=*/0, /*bloomBytes=*/4096, all, all.size()));
+        TRuntimeFilter direct(Context_, /*maxKeys=*/0, /*bloomBytes=*/4096);
+        PublishKeys(direct, all);
         EXPECT_EQ(filter.StatsSnapshot().BloomSetBits, direct.StatsSnapshot().BloomSetBits);
         EXPECT_EQ(Flags(ProbeRuntimeFilter(filter, probes)), Flags(ProbeRuntimeFilter(direct, probes)));
     }
@@ -603,7 +610,7 @@ TEST_F(RuntimeFilter, BloomFragmentsMergeFromSeveralProducers) {
         builder.Add(part);
         auto partial = std::move(builder).TakePartial();
         ASSERT_TRUE(partial.ExactSetOverflowed);
-        ASSERT_FALSE(partial.BloomWords.empty());
+        ASSERT_TRUE(partial.Bloom);
         filter.FinishProducer(std::move(partial));
         if (i + 1 < Producers) {
             EXPECT_FALSE(filter.Ready());
@@ -614,7 +621,7 @@ TEST_F(RuntimeFilter, BloomFragmentsMergeFromSeveralProducers) {
     builder.Add(allKeys);
     auto whole = std::move(builder).TakePartial();
     size_t setBits = 0;
-    for (uint64_t word : whole.BloomWords) {
+    for (uint64_t word : BloomWords(whole)) {
         setBits += std::popcount(word);
     }
     single.FinishProducer(std::move(whole));
@@ -629,6 +636,47 @@ TEST_F(RuntimeFilter, BloomFragmentsMergeFromSeveralProducers) {
     const auto answers = ProbeRuntimeFilter(filter, probes);
     EXPECT_EQ(Flags(answers), Flags(ProbeRuntimeFilter(single, probes)));
     EXPECT_LT(Kept(answers), 2000u);
+}
+
+// Lanes on several threads queue their keys into the filter's one Bloom, also
+// while they move their exact keys there, and it matches the Bloom that
+// publication builds from the same keys given exactly.
+TEST_F(RuntimeFilter, ConcurrentLanesBuildOneSharedBloom) {
+    constexpr size_t Lanes = 8;
+    constexpr size_t KeysPerLane = 60000;
+    constexpr size_t BloomBytes = 1u << 20;
+    TRuntimeFilter filter(Context_, /*maxKeys=*/20000, BloomBytes);
+    filter.SetProducerCount(Lanes);
+    std::vector<std::thread> workers;
+    for (size_t lane = 0; lane < Lanes; ++lane) {
+        workers.emplace_back([&filter, lane] {
+            const auto keys = Hashes(KeysPerLane, lane + 90);
+            auto builder = filter.MakeBuilder();
+            for (size_t row = 0; row < keys.size(); row += 1000) {
+                builder.Add(std::span(keys).subspan(row, 1000));
+            }
+            filter.FinishProducer(std::move(builder).TakePartial());
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    TRuntimeFilter exact(Context_, /*maxKeys=*/KeysPerLane, BloomBytes);
+    exact.SetProducerCount(Lanes);
+    std::vector<uint64_t> keys;
+    for (size_t lane = 0; lane < Lanes; ++lane) {
+        const auto part = Hashes(KeysPerLane, lane + 90);
+        keys.insert(keys.end(), part.begin(), part.end());
+        PublishKeys(exact, part);
+    }
+
+    ASSERT_TRUE(filter.UsesBloom());
+    ASSERT_TRUE(exact.UsesBloom());
+    EXPECT_EQ(filter.StatsSnapshot().BuildRows, keys.size());
+    EXPECT_EQ(filter.StatsSnapshot().BloomSetBits, exact.StatsSnapshot().BloomSetBits);
+    ExpectContainsAll(filter, keys);
+    const auto probes = Hashes(20000, 99);
+    EXPECT_EQ(Flags(ProbeRuntimeFilter(filter, probes)), Flags(ProbeRuntimeFilter(exact, probes)));
 }
 
 TEST_F(RuntimeFilter, MergesExactEmptyAndBloomContributionsWithoutLosingZeroHash) {
@@ -648,16 +696,26 @@ TEST_F(RuntimeFilter, MergesExactEmptyAndBloomContributionsWithoutLosingZeroHash
     ExpectContainsAll(filter, keys);
 }
 
+// Words of another size, or the shared Bloom of another filter.
 TEST_F(RuntimeFilter, IncompatibleBloomContributionPassesEverything) {
-    TRuntimeFilter filter(Context_, /*maxKeys=*/8, /*bloomBytes=*/512);
-    TRuntimeFilterBuilder builder(Context_, /*maxKeys=*/8, /*bloomBytes=*/64);
-    builder.Add(Hashes(64, 72));
-    filter.FinishProducer(std::move(builder).TakePartial());
+    TRuntimeFilter other(Context_, /*maxKeys=*/8, /*bloomBytes=*/512);
+    for (bool shared : {false, true}) {
+        TRuntimeFilter filter(Context_, /*maxKeys=*/8, /*bloomBytes=*/512);
+        auto builder = shared ? other.MakeBuilder()
+            : TRuntimeFilterBuilder(Context_, 8, std::make_shared<TRuntimeFilterBloom>(Context_, 64));
+        builder.Add(Hashes(64, 72));
+        auto partial = std::move(builder).TakePartial();
+        if (!shared) {
+            partial.BloomWords = BloomWords(partial);
+            partial.Bloom.reset();
+        }
+        filter.FinishProducer(std::move(partial));
 
-    ASSERT_TRUE(filter.Ready());
-    EXPECT_TRUE(filter.StatsSnapshot().BloomDisabled);
-    EXPECT_TRUE(RuntimeFilterMayContain(filter, 0));
-    EXPECT_TRUE(RuntimeFilterMayContain(filter, 1234567));
+        ASSERT_TRUE(filter.Ready());
+        EXPECT_TRUE(filter.StatsSnapshot().BloomDisabled);
+        EXPECT_TRUE(RuntimeFilterMayContain(filter, 0));
+        EXPECT_TRUE(RuntimeFilterMayContain(filter, 1234567));
+    }
 }
 
 TEST_F(RuntimeFilter, SaturatedBloomPassesEverything) {
@@ -775,19 +833,21 @@ TEST_F(RuntimeFilter, MergedLanesOfAnotherFragmentPublishLikeTheLanes) {
         const auto whole = filter();
         const auto first = filter();
         const auto second = filter();
-        TRuntimeFilterExport firstLanes(Context_, first, /*forward=*/true, /*producers=*/2);
-        TRuntimeFilterExport secondLanes(Context_, second, /*forward=*/true, /*producers=*/2);
+        TRuntimeFilterExport firstLanes(first, /*forward=*/true, /*producers=*/2);
+        TRuntimeFilterExport secondLanes(second, /*forward=*/true, /*producers=*/2);
         std::vector<uint64_t> keys;
         for (size_t lane = 0; lane < Lanes; ++lane) {
             const auto part = Hashes(keysPerLane, lane + 80);
             keys.insert(keys.end(), part.begin(), part.end());
             auto& lanes = lane < 2 ? firstLanes : secondLanes;
-            auto builder = lanes.MakeBuilder();
-            builder.Add(part);
-            auto partial = std::move(builder).TakePartial();
-            EXPECT_EQ(partial.ExactSetOverflowed, keysPerLane == 100);
-            whole->FinishProducer(TRuntimeFilterPartial(partial));
-            lanes.FinishProducer(std::move(partial));
+            for (IRuntimeFilterProducer* producer : {static_cast<IRuntimeFilterProducer*>(whole.get()),
+                     static_cast<IRuntimeFilterProducer*>(&lanes)}) {
+                auto builder = producer->MakeBuilder();
+                builder.Add(part);
+                auto partial = std::move(builder).TakePartial();
+                EXPECT_EQ(partial.ExactSetOverflowed, keysPerLane == 100);
+                producer->FinishProducer(std::move(partial));
+            }
         }
         EXPECT_TRUE(firstLanes.Complete());
         EXPECT_EQ(firstLanes.Merged().Producers, 2u);
@@ -812,7 +872,7 @@ TEST_F(RuntimeFilter, MergedLanesOfAnotherFragmentPublishLikeTheLanes) {
 // Without forwarding, the export only merges: the fragment does not probe.
 TEST_F(RuntimeFilter, ExportKeepsTheMergeWithoutForwarding) {
     auto filter = std::make_shared<TRuntimeFilter>(Context_, /*maxKeys=*/8);
-    TRuntimeFilterExport lanes(Context_, filter, /*forward=*/false, /*producers=*/2);
+    TRuntimeFilterExport lanes(filter, /*forward=*/false, /*producers=*/2);
     for (uint64_t key : {11, 22}) {
         EXPECT_FALSE(lanes.Complete());
         auto builder = lanes.MakeBuilder();

@@ -14,6 +14,12 @@ namespace {
 // A Bloom filter is a power-of-two number of 64-byte blocks.
 constexpr size_t BloomBytesPerBlock = 8 * sizeof(uint64_t);
 
+// A lane queues up to 128 hashes for each of up to 128 stripes, 128 KiB: the
+// stripe locks stay uncontended and an insert stays within 1/128 of the
+// words. Relaxed atomic ORs into the shared words cost twice as much per key.
+constexpr size_t BloomStripes = 128;
+constexpr size_t BloomQueueRows = 128;
+
 // Smaller batches use the scalar Bloom probe.
 constexpr size_t VectorProbeRows = 8192;
 
@@ -52,7 +58,7 @@ struct TFilterData {
     int64_t WordCount;
 };
 
-static_assert(sizeof(TRuntimeFilterBuildState) == 12 * sizeof(int64_t));
+static_assert(sizeof(TRuntimeFilterBuildState) == 16 * sizeof(int64_t));
 static_assert(sizeof(TPartialView) == 4 * sizeof(int64_t));
 static_assert(sizeof(TPublishState) == 13 * sizeof(int64_t));
 static_assert(sizeof(TFilterData) == 3 * sizeof(int64_t));
@@ -61,13 +67,13 @@ using EMode = TRuntimeFilterBuildState::EMode;
 using EWant = TRuntimeFilterBuildState::EWant;
 
 // Parallel to RuntimeFilterKernelEntrypoints.
-enum EEntry : size_t { Build, Publish, Probe, Merge };
+enum EEntry : size_t { Build, Publish, Probe, Insert };
 
 using TBuild = int64_t (*)(TRuntimeFilterBuildState*, const uint64_t*, const uint8_t*, int64_t);
 using TPublish = void (*)(TPublishState*, const TPartialView*, int64_t);
 using TProbe = int64_t (*)(const TFilterData*, const uint64_t*, const uint8_t*, uint8_t*,
     int64_t, int64_t, uint64_t*, uint8_t*);
-using TMerge = void (*)(uint64_t*, const uint64_t*, int64_t);
+using TInsert = void (*)(uint64_t*, int64_t, const uint64_t*, int64_t);
 
 template <typename T, typename... TArgs>
 auto CallEntry(const TRuntimeContext& context, EEntry entry, TArgs... args) {
@@ -118,12 +124,39 @@ bool IRuntimeFilterProbe::BeginBatch(TRuntimeFilterProbeState& state, size_t row
     return rows != 0;
 }
 
-TRuntimeFilterBuilder::TRuntimeFilterBuilder(
-    std::shared_ptr<TRuntimeContext> runtimeContext, size_t maxKeys, size_t bloomBytes)
+TRuntimeFilterBloom::TRuntimeFilterBloom(
+    std::shared_ptr<TRuntimeContext> runtimeContext, size_t bytes)
     : RuntimeContext_(std::move(runtimeContext))
-    , BloomBytes_(NormalizeBloomBytes(bloomBytes))
 {
     CheckKernels(RuntimeContext_);
+    const size_t blocks = NormalizeBloomBytes(bytes) / BloomBytesPerBlock;
+    WordCount_ = blocks * BloomBytesPerBlock / sizeof(uint64_t);
+    Stripes_ = std::min(BloomStripes, blocks);
+    StripeShift_ = Stripes_ ? std::countr_zero(blocks) - std::countr_zero(Stripes_) : 0;
+    Locks_ = std::make_unique<TStripeLock[]>(Stripes_);
+}
+
+void TRuntimeFilterBloom::Allocate() {
+    std::call_once(Allocated_, [this] {
+        Words_.assign(WordCount_, 0);
+    });
+}
+
+void TRuntimeFilterBloom::Insert(size_t stripe, std::span<const uint64_t> hashes) {
+    std::lock_guard lock(Locks_[stripe].Mutex);
+    CallEntry<TInsert>(*RuntimeContext_, EEntry::Insert, Words_.data(),
+        static_cast<int64_t>(Words_.size()), hashes.data(), static_cast<int64_t>(hashes.size()));
+}
+
+TRuntimeFilterBuilder::TRuntimeFilterBuilder(std::shared_ptr<TRuntimeContext> runtimeContext,
+    size_t maxKeys, std::shared_ptr<TRuntimeFilterBloom> bloom)
+    : RuntimeContext_(std::move(runtimeContext))
+    , Bloom_(std::move(bloom))
+{
+    CheckKernels(RuntimeContext_);
+    if (!Bloom_) {
+        throw std::invalid_argument("runtime filter builder requires a Bloom filter");
+    }
     State_.MaxKeys = static_cast<int64_t>(maxKeys);
 }
 
@@ -133,8 +166,12 @@ void TRuntimeFilterBuilder::Add(
     CheckBatchSizes(hashes.size(), hashes.size(), selection.size());
     BuildRows_ += SelectedRows(hashes.size(), selection);
     size_t row = 0;
-    // The kernel stops only to ask for storage, and continues from that row.
+    // The kernel stops only to ask for storage or an insert, and continues
+    // from that row.
     do {
+        if (State_.Want == EWant::Insert) {
+            InsertQueue(static_cast<size_t>(State_.Stripe));
+        }
         ProvideStorage(hashes.size() - row);
         row += static_cast<size_t>(CallEntry<TBuild>(*RuntimeContext_, EEntry::Build,
             &State_, hashes.data() + row,
@@ -163,8 +200,12 @@ void TRuntimeFilterBuilder::ProvideStorage(size_t rows) {
         SetSlots_.resize(capacity);
         State_.SetCapacity = static_cast<int64_t>(capacity);
     } else if (State_.Want == EWant::BloomStorage) {
-        BloomWords_.assign(BloomBytes_ / sizeof(uint64_t), 0);
-        State_.BloomWords = static_cast<int64_t>(BloomWords_.size());
+        Bloom_->Allocate();
+        Queues_.resize(Bloom_->Stripes() * BloomQueueRows);
+        QueueCounts_.assign(Bloom_->Stripes(), 0);
+        State_.BloomWords = static_cast<int64_t>(Bloom_->WordCount());
+        State_.StripeShift = Bloom_->StripeShift();
+        State_.QueueRows = static_cast<int64_t>(BloomQueueRows);
     }
     const size_t keyRoom = static_cast<size_t>(State_.KeyCount) + rows;
     if (State_.Mode != EMode::Bloom && Keys_.size() < keyRoom) {
@@ -175,14 +216,28 @@ void TRuntimeFilterBuilder::ProvideStorage(size_t rows) {
     State_.SetSlots = SetSlots_.data();
     State_.SortOrder = SortOrder_.data();
     State_.SortKeys = SortKeys_.data();
-    State_.Bloom = BloomWords_.data();
+    State_.Queues = Queues_.data();
+    State_.QueueCounts = QueueCounts_.data();
+}
+
+void TRuntimeFilterBuilder::InsertQueue(size_t stripe) {
+    auto& count = QueueCounts_[stripe];
+    Bloom_->Insert(stripe, std::span(Queues_).subspan(stripe * BloomQueueRows, static_cast<size_t>(count)));
+    count = 0;
 }
 
 TRuntimeFilterPartial TRuntimeFilterBuilder::TakePartial() && {
+    for (size_t stripe = 0; stripe < QueueCounts_.size(); ++stripe) {
+        if (QueueCounts_[stripe]) {
+            InsertQueue(stripe);
+        }
+    }
     Keys_.resize(static_cast<size_t>(State_.KeyCount));
+    // Without Bloom words an overflowed lane has nothing that answers for its keys.
+    const bool inBloom = Overflowed() && Bloom_->WordCount() != 0;
     return TRuntimeFilterPartial{
         .Hashes = std::move(Keys_),
-        .BloomWords = std::move(BloomWords_),
+        .Bloom = inBloom ? std::move(Bloom_) : nullptr,
         .ExactSetOverflowed = Overflowed(),
         .BuildRows = BuildRows_,
     };
@@ -192,9 +247,8 @@ TRuntimeFilter::TRuntimeFilter(std::shared_ptr<TRuntimeContext> runtimeContext,
     size_t maxKeys, size_t bloomBytes)
     : RuntimeContext_(std::move(runtimeContext))
     , MaxKeys_(maxKeys)
-    , BloomBytes_(NormalizeBloomBytes(bloomBytes))
+    , Bloom_(std::make_shared<TRuntimeFilterBloom>(RuntimeContext_, bloomBytes))
 {
-    CheckKernels(RuntimeContext_);
     SetProducerCount(1);
 }
 
@@ -225,14 +279,15 @@ void TRuntimeFilter::FinishProducer(TRuntimeFilterPartial&& partial) {
 }
 
 void TRuntimeFilter::BuildPublishedData() {
+    const size_t bloomWords = Bloom_->WordCount();
     bool incomplete = false;
     size_t exactHashes = 0;
     for (const auto& partial : Partials_) {
         Data_.Stats.BuildRows += partial.BuildRows;
         exactHashes += partial.Hashes.size();
-        incomplete |= partial.ExactSetOverflowed && partial.BloomWords.empty();
-        incomplete |= !partial.BloomWords.empty()
-            && partial.BloomWords.size() != BloomBytes_ / sizeof(uint64_t);
+        incomplete |= partial.ExactSetOverflowed && !partial.Bloom && partial.BloomWords.empty();
+        incomplete |= partial.Bloom && partial.Bloom != Bloom_;
+        incomplete |= !partial.BloomWords.empty() && partial.BloomWords.size() != bloomWords;
     }
     if (incomplete) {
         // A missing contribution or a transport/configuration mismatch must
@@ -247,13 +302,16 @@ void TRuntimeFilter::BuildPublishedData() {
     std::vector<uint64_t> keys;
     std::vector<uint8_t> setCtrl;
     std::vector<uint64_t> setSlots;
-    // Reuse one producer's Bloom allocation instead of allocating and OR-ing
-    // an initially empty global filter.
+    // The lanes' shared Bloom, or else another fragment's words, holds the
+    // result; the other contributions are OR-ed or added into it.
+    if (Bloom_->Allocated()) {
+        bloom = Bloom_->Take();
+        state.BloomSeeded = 1;
+    }
     for (auto& partial : Partials_) {
-        if (!partial.BloomWords.empty()) {
+        if (!state.BloomSeeded && !partial.BloomWords.empty()) {
             bloom.swap(partial.BloomWords);
             state.BloomSeeded = 1;
-            break;
         }
     }
     if (!state.BloomSeeded) {
@@ -264,7 +322,7 @@ void TRuntimeFilter::BuildPublishedData() {
         setSlots.resize(setCtrl.size());
         table.assign(std::bit_ceil(std::max<size_t>(8, exactKeys * 2)), 0);
         if (exactHashes > MaxKeys_) {
-            bloom.assign(BloomBytes_ / sizeof(uint64_t), 0);
+            bloom.assign(bloomWords, 0);
         }
     }
     std::vector<TPartialView> partials;
@@ -410,33 +468,32 @@ TRuntimeFilterStats TRuntimeFilter::StatsSnapshot() const {
     return stats;
 }
 
-TRuntimeFilterExport::TRuntimeFilterExport(std::shared_ptr<TRuntimeContext> runtimeContext,
+TRuntimeFilterExport::TRuntimeFilterExport(
     std::shared_ptr<IRuntimeFilterProducer> filter, bool forward, size_t producers)
-    : RuntimeContext_(std::move(runtimeContext))
-    , Filter_(std::move(filter))
+    : Filter_(std::move(filter))
     , Forward_(forward)
     , Producers_(producers)
     , Complete_(producers == 0)
-{
-    CheckKernels(RuntimeContext_);
-}
+{}
 
 void TRuntimeFilterExport::FinishProducer(TRuntimeFilterPartial&& partial) {
     {
         std::lock_guard lock(Mutex_);
         Merged_.Hashes.insert(Merged_.Hashes.end(), partial.Hashes.begin(), partial.Hashes.end());
-        if (Merged_.BloomWords.empty()) {
-            Merged_.BloomWords = Forward_ ? partial.BloomWords : std::move(partial.BloomWords);
-        } else if (!partial.BloomWords.empty()) {
-            // The builders of one filter size their fragments alike.
-            assert(partial.BloomWords.size() == Merged_.BloomWords.size());
-            CallEntry<TMerge>(*RuntimeContext_, EEntry::Merge, Merged_.BloomWords.data(),
-                partial.BloomWords.data(), static_cast<int64_t>(Merged_.BloomWords.size()));
+        if (partial.Bloom) {
+            Merged_.Bloom = partial.Bloom;
         }
         Merged_.ExactSetOverflowed |= partial.ExactSetOverflowed;
         Merged_.BuildRows += partial.BuildRows;
         Merged_.Producers += partial.Producers;
         if (Merged_.Producers == Producers_) {
+            // Every lane has inserted its keys, and the filter cannot publish,
+            // which adds other fragments' bits to the words, before this
+            // lane's forward below.
+            if (Merged_.Bloom) {
+                Merged_.BloomWords = Forward_ ? Merged_.Bloom->Copy() : Merged_.Bloom->Take();
+                Merged_.Bloom.reset();
+            }
             Complete_.store(true, std::memory_order_release);
         }
     }

@@ -327,7 +327,7 @@ void AddRuntimeFilterExports(const std::vector<TNodeSpec>& nodes, TNodeTaskConte
     for (size_t i = 0; i < filters; ++i) {
         if (sinks[i]) {
             context.RuntimeFilterExports[i] = std::make_shared<TRuntimeFilterExport>(
-                context.Runtime, context.RuntimeFilterBindings[i].Producer, probes[i] != 0, lanes[i]);
+                context.RuntimeFilterBindings[i].Producer, probes[i] != 0, lanes[i]);
         }
     }
 }

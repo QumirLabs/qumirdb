@@ -4,7 +4,7 @@
   ;;   rf_build    adds a batch of hashes to a producer's contribution;
   ;;   rf_publish  merges the contributions into the published filter;
   ;;   rf_probe    tests a batch of hashes against the published filter;
-  ;;   rf_merge    merges the Bloom fragments of two contributions.
+  ;;   rf_insert   inserts a producer's queue into the shared Bloom filter.
   ;; C++ (qdb/exec/runtime_filter.cpp) provides the storage that the state
   ;; structs below point to, and owns publication and probe policy.
   ;; Conventions:
@@ -22,10 +22,16 @@
   ;;                         duplicate-heavy input;
   ;;       1 deduplicating   Keys holds distinct hashes, at most MaxKeys;
   ;;       2 overflowing     more than MaxKeys distinct hashes wait for Bloom
-  ;;                         storage;
-  ;;       3 Bloom           Bloom holds every hash seen.
-  ;; rf_build stops early when it needs storage it was not given and names
-  ;; it in Want: 1 SortOrder, SortKeys and the set; 2 Bloom (BloomWords >= 0).
+  ;;                         storage, then move to the queues;
+  ;;       3 Bloom           every hash goes to the Bloom filter.
+  ;; The producers of a filter share its Bloom words (BloomWords of them), and
+  ;; oz-lang has no atomics, so rf_build does not write them. It queues each
+  ;; hash for the stripe of its block, block >> StripeShift: Queues holds
+  ;; QueueRows hashes per stripe and QueueCounts their counts. C++ inserts a
+  ;; full queue under the stripe's lock.
+  ;; rf_build stops early when it needs C++ and names the need in Want:
+  ;; 1 SortOrder, SortKeys and the set; 2 Bloom storage (BloomWords >= 0, 0 for
+  ;; none, which drops the hashes); 3 the insertion of the full queue of Stripe.
   ;; Keys always has room for the rows of the current batch.
   (type RuntimeFilterBuild <struct
     (MaxKeys i64)
@@ -38,10 +44,15 @@
     (SetCapacity i64)
     (SortOrder <ptr u32>)
     (SortKeys <ptr u64>)
-    (Bloom <ptr u64>)
-    (BloomWords i64)>)
+    (BloomWords i64)
+    (StripeShift i64)
+    (Queues <ptr u64>)
+    (QueueCounts <ptr i64>)
+    (QueueRows i64)
+    (Stripe i64)>)
 
-  ;; A finished contribution: exact keys, or a Bloom fragment.
+  ;; A finished contribution: exact keys, and the Bloom words of another
+  ;; process's producers.
   (type RuntimeFilterPartial <struct
     (Keys <ptr u64>)
     (KeyCount i64)
@@ -151,7 +162,7 @@
                   (= word (+ word 1))))))
           (= row (+ row 1))))))
 
-  ;; Fragments of one filter use the same bit positions, so they merge by OR.
+  ;; Filters of one size use the same bit positions, so they merge by OR.
   (fun rf_bloom_or
        ((var target <ptr u64>) (var source <ptr u64>) (var count i64))
     (block
@@ -415,6 +426,24 @@
                             (index keys i)))
           (= i (+ i 1))))))
 
+  ;; ---- Bloom queues ----
+
+  ;; Appends hash to the queue of its stripe. Returns that stripe when the
+  ;; queue is now full, and -1 otherwise.
+  (fun rf_queue
+       ((var queues <ptr u64>) (var counts <ptr i64>) (var queue_rows i64)
+        (var stripe_shift u64) (var block_mask u64) (var hash u64)) -> i64
+       (attrs inline)
+    (block
+      (var stripe = (cast (>> (& (call rf_mix hash) block_mask) stripe_shift) i64))
+      (var used = (index counts stripe))
+      (= queues [(+ (* stripe queue_rows) used)] hash)
+      (= used (+ used 1))
+      (= counts [stripe] used)
+      (if (< used queue_rows)
+        (block (return -1)))
+      (return stripe)))
+
   ;; ---- Entry points ----
 
   ;; Adds the selected hashes to a producer's contribution. Returns the number
@@ -478,26 +507,54 @@
           (if (<= used max_keys)
             (block (return row)))
           (field_assign state Mode 2)))
-      (var bloom = (field state Bloom))
       (var bloom_words = (field state BloomWords))
       (if (== (field state Mode) 2)
         (block
           (if (< bloom_words 0)
             (block
               (field_assign state Want 2)
-              (return row)))
-          (if (> bloom_words 0)
+              (return row)))))
+      (if (== bloom_words 0)
+        (block
+          (field_assign state KeyCount 0)
+          (field_assign state Mode 3)
+          (return count)))
+      (var queues = (field state Queues))
+      (var counts = (field state QueueCounts))
+      (var queue_rows = (field state QueueRows))
+      (var stripe_shift = (cast (field state StripeShift) u64))
+      (var block_mask = (call rf_bloom_block_mask bloom_words))
+      (var stripe = -1)
+      (if (== (field state Mode) 2)
+        (block
+          ;; The distinct keys go first, the last one first, so that KeyCount
+          ;; counts the ones still to queue.
+          (var left = (field state KeyCount))
+          (while (> left 0)
             (block
-              (call rf_bloom_add bloom (call rf_bloom_block_mask bloom_words)
-                keys (cast (: 0 i64) <ptr u8>) (field state KeyCount))))
+              (= left (- left 1))
+              (= stripe (call rf_queue queues counts queue_rows stripe_shift
+                          block_mask (index keys left)))
+              (if (>= stripe 0)
+                (block
+                  (field_assign state KeyCount left)
+                  (field_assign state Want 3)
+                  (field_assign state Stripe stripe)
+                  (return row)))))
           (field_assign state KeyCount 0)
           (field_assign state Mode 3)))
-      ;; Bloom storage arrives between calls, so no row of this batch has
-      ;; been consumed yet.
-      (if (> bloom_words 0)
+      (while (< row count)
         (block
-          (call rf_bloom_add bloom (call rf_bloom_block_mask bloom_words)
-            hashes selection count)))
+          (if (call rf_selected selection row)
+            (block
+              (= stripe (call rf_queue queues counts queue_rows stripe_shift
+                          block_mask (index hashes row)))
+              (if (>= stripe 0)
+                (block
+                  (field_assign state Want 3)
+                  (field_assign state Stripe stripe)
+                  (return (+ row 1))))))
+          (= row (+ row 1))))
       (return count)))
 
   ;; Merges the contributions of every producer.
@@ -586,8 +643,11 @@
       (return (call rf_bloom_probe_scalar words block_mask hashes selection
                 output count))))
 
-  ;; Folds the Bloom fragment `source` into `target`; C++ appends the exact keys.
-  (fun rf_merge
-       ((var target <ptr u64>) (var source <ptr u64>) (var count i64))
+  ;; Inserts count queued hashes into the Bloom words; C++ holds the lock of
+  ;; their stripe.
+  (fun rf_insert
+       ((var words <ptr u64>) (var word_count i64) (var hashes <ptr u64>)
+        (var count i64))
     (block
-      (call rf_bloom_or target source count))))
+      (call rf_bloom_add words (call rf_bloom_block_mask word_count) hashes
+        (cast (: 0 i64) <ptr u8>) count))))
