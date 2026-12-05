@@ -2095,6 +2095,7 @@ TEST(DistributedAllocation, ComputeActorRejectsASecondGraph) {
 TEST(DistributedAllocation, ComputeActorReportsGraphsItCannotBuild) {
     using namespace NQdb::NScheduler;
     auto resources = std::make_shared<TRuntimeResources>();
+    resources->Scheduler.StatusPeriodMs = 5;
     TTestCluster cluster;
     int statuses = 0;
     std::vector<std::string> errors;
@@ -2122,9 +2123,12 @@ TEST(DistributedAllocation, ComputeActorReportsGraphsItCannotBuild) {
         EXPECT_NE(error.find("cannot start graph"), std::string::npos);
     }
 
-    // Nothing has started, so a valid graph still runs.
+    // Nothing has started, so a valid graph still runs: its first status comes.
     cluster.Follower.Send<TTaskGraphMessage>(probe, actor, GraphMessage(RelaySpec(), RelayEndpoints()));
-    cluster.Pump();
+    cluster.PumpUntil([&] {
+        return statuses > 0 || errors.size() > 3;
+    });
+    EXPECT_GT(statuses, 0) << "the valid graph did not start";
     EXPECT_EQ(errors.size(), 3u);
     cluster.Follower.Send<TPoison>(probe, actor, TPoison{});
     cluster.Pump();
@@ -3873,8 +3877,12 @@ TEST(DistributedScheduler, RemoteSinkChunkToAStoppedActorIsReleased) {
     std::vector<std::string> errors;
     const auto query = cluster.Follower.Register(std::make_unique<TReportProbe>(statuses, errors));
     const auto dead = cluster.Follower.Register(std::make_unique<TBlackHole>());
+    const auto alive = cluster.Follower.ActorsSize();
     cluster.Follower.Send<TPoison>(query, dead, TPoison{});
-    cluster.Pump();
+    cluster.PumpUntil([&] {
+        return cluster.Follower.ActorsSize() < alive;
+    });
+    ASSERT_EQ(cluster.Follower.ActorsSize(), alive - 1) << "the peer did not stop";
     const auto confirms = cluster.Follower.Register(std::make_unique<TBlackHole>());
     cluster.Attach(*resources, cluster.Follower);
     const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
@@ -5068,8 +5076,7 @@ TEST(DistributedScheduler, QueryActorCancelledWhileItGathersComputeActorsStopsTh
     std::optional<TExecuteQueryResponse> answer;
     const auto client = cluster.Follower.Register(std::make_unique<TAnswerProbe>(answer));
     const auto query = cluster.Follower.Register(std::unique_ptr<IActor>(CreateQueryActor(
-        [&] { return compiler.MakeQueryCompiler(); }, settings, cluster.Compile,
-        [&](const std::string& line) { log.push_back(line); })));
+        [&] { return compiler.MakeQueryCompiler(); }, settings, cluster.Compile, ProbeLog(log))));
     cluster.Follower.Send<TExecuteQuery>(client, query, TExecuteQuery{.Query = "SELECT id FROM t"});
     const auto deadline = NNet::TClock::now() + std::chrono::seconds(10);
     while (!cluster.Worker(worker).LastResponse && NNet::TClock::now() < deadline) {
@@ -5077,12 +5084,14 @@ TEST(DistributedScheduler, QueryActorCancelledWhileItGathersComputeActorsStopsTh
     }
     ASSERT_TRUE(cluster.Worker(worker).LastResponse);
     cluster.Follower.Send<TCancelQuery>(client, query, TCancelQuery{});
-    cluster.Pump();
+    cluster.PumpFor(std::chrono::milliseconds(20));
     EXPECT_FALSE(answer);
     EXPECT_EQ(cluster.Worker(worker).Resources->UsedSlots.load(), 1u);
     cluster.Reply(worker, *cluster.Worker(worker).LastResponse);
-    cluster.Pump();
-    ASSERT_TRUE(answer);
+    cluster.PumpUntil([&] {
+        return answer && cluster.Worker(worker).Resources->UsedSlots.load() == 0;
+    });
+    ASSERT_TRUE(answer) << "the cancelled query did not answer";
     ASSERT_FALSE(answer->Response);
     EXPECT_NE(answer->Response.error().ToString().find("query cancelled"), std::string::npos);
     EXPECT_FALSE(std::ranges::contains(log, std::string("Query: started 1 fragments")));
@@ -5161,11 +5170,12 @@ TEST(DistributedScheduler, QueryActorCancelledBeforeItsPlacementAsksNoNode) {
     cluster.Follower.Send<TExecuteQuery>(client, query, TExecuteQuery{.Query = "SELECT id FROM t"});
     cluster.Follower.Send<TCancelQuery>(client, query, TCancelQuery{});
     cluster.Follower.Send<TSpawnComputeActorResponse>(client, query, TSpawnComputeActorResponse{.ActorIds = {worker}});
+    cluster.PumpUntil([&] {
+        return !answers.empty();
+    });
     // A collector would ask the worker within a few steps.
-    for (int i = 0; i < 20; ++i) {
-        cluster.Pump();
-    }
-    ASSERT_EQ(answers.size(), 1u);
+    cluster.PumpFor(std::chrono::milliseconds(20));
+    ASSERT_EQ(answers.size(), 1u) << "the cancelled query did not answer once";
     ASSERT_FALSE(answers.front().Response);
     EXPECT_NE(answers.front().Response.error().ToString().find("query cancelled"), std::string::npos);
     EXPECT_FALSE(cluster.Worker(worker).LastRequest);
@@ -5235,8 +5245,10 @@ TEST(DistributedScheduler, QueryActorCancelledWhileItCompilesAnswersAtOnce) {
     for (const auto query : queries) {
         cluster.Follower.Send<TCancelQuery>(client, query, TCancelQuery{});
     }
-    cluster.Pump();
-    ASSERT_EQ(answers.size(), 2u);
+    cluster.PumpUntil([&] {
+        return answers.size() >= 2 && cluster.Follower.ActorsSize() == actors;
+    });
+    ASSERT_EQ(answers.size(), 2u) << "a cancel did not answer at once";
     for (const auto& answer : answers) {
         ASSERT_FALSE(answer.Response);
         EXPECT_NE(answer.Response.error().ToString().find("query cancelled"), std::string::npos);
@@ -5253,9 +5265,7 @@ TEST(DistributedScheduler, QueryActorCancelledWhileItCompilesAnswersAtOnce) {
     }
     EXPECT_FALSE(held[1].Opened.load());
     // A result taken for a live query would ask the scheduler for compute actors.
-    for (int i = 0; i < 20; ++i) {
-        cluster.Pump();
-    }
+    cluster.PumpFor(std::chrono::milliseconds(20));
     EXPECT_EQ(answers.size(), 2u);
     EXPECT_FALSE(cluster.Worker(worker).LastRequest);
 }
@@ -5292,10 +5302,11 @@ TEST(DistributedScheduler, QueryActorFreesItsPlanOnTheCompileThread) {
     const auto query = cluster.Follower.Register(std::unique_ptr<IActor>(CreateQueryActor(
         [&] { return held.Make(compiler); }, NQdb::NScheduler::TSettings{}, cluster.Compile, [](const std::string&) {})));
     cluster.Follower.Send<TExecuteQuery>(client, query, TExecuteQuery{.Query = "EXPLAIN SELECT id FROM t"});
+    // The answer and the free on the compile thread may come in either order.
     cluster.PumpUntil([&] {
-        return held.Destroyed.load();
+        return held.Destroyed.load() && !answers.empty();
     });
-    ASSERT_EQ(answers.size(), 1u);
+    ASSERT_EQ(answers.size(), 1u) << "the query did not answer";
     ASSERT_TRUE(answers.front().Response) << answers.front().Response.error().ToString();
     EXPECT_TRUE(held.Opened.load());
     EXPECT_TRUE(held.Destroyed.load());
