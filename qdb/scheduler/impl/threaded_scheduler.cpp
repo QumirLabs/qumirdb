@@ -1,3 +1,4 @@
+#include <qdb/kernel/block_cache.h>
 #include <qdb/scheduler/instrumentation/task.h>
 #include <qdb/scheduler/impl/threaded_scheduler.h>
 
@@ -204,7 +205,8 @@ void TThreadedScheduler::ScheduleOutput(TTaskNode* node, EWake wake) {
 }
 
 void TThreadedScheduler::Work() {
-    TExecutionContext context{.State = &Execution_};
+    TBlockCache blocks(TBlockCache::WorkerLimit(WorkerCount_));
+    TExecutionContext context{.State = &Execution_, .Blocks = &blocks};
     // Terminate once every root is Finished: all output the graph needs has
     // been produced. Nodes still unfinished then feed only finished roots and
     // were abandoned by early termination (a satisfied LIMIT stops pulling,

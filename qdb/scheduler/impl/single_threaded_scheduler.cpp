@@ -1,3 +1,4 @@
+#include <qdb/kernel/block_cache.h>
 #include <qdb/scheduler/instrumentation/task.h>
 #include <qdb/scheduler/impl/single_threaded_scheduler.h>
 
@@ -36,7 +37,8 @@ bool TSingleThreadedScheduler::Run(std::string* error) {
     Ready_.clear();
     Scheduled_.clear();
     Stats_ = {};
-    TExecutionContext context{.State = &Execution_};
+    TBlockCache blocks(TBlockCache::WorkerLimit(1));
+    TExecutionContext context{.State = &Execution_, .Blocks = &blocks};
     // Every root pulls its own inputs; the run ends when all of them finish.
     size_t unfinishedRoots = 0;
     for (const auto& graph : Graph_.Graphs()) {

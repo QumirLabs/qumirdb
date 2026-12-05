@@ -1,6 +1,6 @@
 #include <qdb/kernel/execution_context.h>
 
-#include <qdb/kernel/block_pool.h>
+#include <qdb/kernel/block_cache.h>
 
 #include <cassert>
 #include <cstdlib>
@@ -16,6 +16,12 @@ thread_local TExecutionContext* CurrentContext = nullptr;
 TKernelHeap* CurrentHeap() noexcept {
     return CurrentContext
         ? CurrentContext->Heap
+        : nullptr;
+}
+
+TBlockCache* CurrentBlocks() noexcept {
+    return CurrentContext
+        ? CurrentContext->Blocks
         : nullptr;
 }
 
@@ -40,19 +46,27 @@ TKernelHeap::TBlock* TKernelHeap::NewBlock(size_t size) noexcept {
         return nullptr;
     }
     const size_t bytes = sizeof(TBlock) + size;
-    auto* memory = TBlockPool::Takes(bytes)
-        ? TBlockPool::Process().Allocate(bytes)
-        : std::malloc(bytes);
+    void* memory = nullptr;
+    if (!TBlockCache::Takes(bytes)) {
+        memory = std::malloc(bytes);
+    } else if (auto* blocks = CurrentBlocks()) {
+        memory = blocks->Allocate(bytes);
+    } else {
+        memory = std::malloc(TBlockCache::Capacity(bytes));
+    }
     if (!memory) {
         return nullptr;
     }
     return new (memory) TBlock{.Size = size};
 }
 
+// The freeing thread's cache takes the block: a worker is the only user of its
+// cache. Other threads, and frees outside a task, return it to the OS.
 void TKernelHeap::DeleteBlock(TBlock* block) noexcept {
     const size_t bytes = sizeof(TBlock) + block->Size;
-    if (TBlockPool::Takes(bytes)) {
-        TBlockPool::Process().Release(block, bytes);
+    auto* blocks = CurrentBlocks();
+    if (blocks && TBlockCache::Takes(bytes)) {
+        blocks->Release(block, bytes);
     } else {
         std::free(block);
     }
@@ -153,15 +167,7 @@ void TKernelHeap::Reset() noexcept {
 TExecutionState::TExecutionState(size_t taskCount)
     : TaskCount_(taskCount)
     , Heaps_(std::make_unique<TKernelHeap[]>(taskCount))
-{
-    TBlockPool::Process().BeginRun();
-}
-
-TExecutionState::~TExecutionState() {
-    // The heaps return their blocks first, so that the end of the run trims them.
-    Heaps_.reset();
-    TBlockPool::Process().EndRun();
-}
+{}
 
 TKernelHeap& TExecutionState::Heap(size_t task) {
     if (task >= TaskCount_) {

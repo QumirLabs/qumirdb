@@ -14,6 +14,7 @@ struct TFunction;
 
 namespace NQdb {
 
+class TBlockCache;
 struct TVmProgram;
 class TVmExecutionState;
 
@@ -53,7 +54,6 @@ private:
 class TExecutionState {
 public:
     explicit TExecutionState(size_t taskCount);
-    ~TExecutionState();
     TKernelHeap& Heap(size_t task);
 
 private:
@@ -65,6 +65,8 @@ private:
 struct TExecutionContext {
     TExecutionState* State = nullptr;
     TKernelHeap* Heap = nullptr;
+    // The worker's free large blocks; null allocates and frees them with malloc.
+    TBlockCache* Blocks = nullptr;
     // Lazy interpreter state belongs to the worker, independently of the
     // task's heap. Migrating tasks reuse prepared code on their next worker.
     std::shared_ptr<TVmExecutionState> Vm;
