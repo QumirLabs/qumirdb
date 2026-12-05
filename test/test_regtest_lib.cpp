@@ -136,7 +136,8 @@ TEST(RegTestOptions, ExemptionsAreNotErrors) {
 }
 
 TEST(RegTestOptions, ConfigTakesAFileInBothForms) {
-    const auto path = std::filesystem::temp_directory_path() / "qdb_test_reg_options.ini";
+    const TCaseDirectory directory;
+    const auto path = directory.Root / "options.ini";
     {
         std::ofstream out(path);
         out << "[scan]\nmax_tasks = 7\n";
@@ -148,11 +149,11 @@ TEST(RegTestOptions, ConfigTakesAFileInBothForms) {
     {
         EXPECT_EQ(ParseOptions(arguments).Engine.GetInt("scan", "max_tasks"), 7);
     }
-    std::filesystem::remove(path);
 }
 
 TEST(RegTestOptions, ConfigFileComesBeforeOverridesInAnyPosition) {
-    const auto path = std::filesystem::temp_directory_path() / "qdb_test_reg_order.ini";
+    const TCaseDirectory directory;
+    const auto path = directory.Root / "order.ini";
     {
         std::ofstream out(path);
         out << "[scan]\nmax_tasks = 7\n[queue]\ndepth = 2\n";
@@ -160,7 +161,6 @@ TEST(RegTestOptions, ConfigFileComesBeforeOverridesInAnyPosition) {
     const auto options = ParseOptions({"--scan:max_tasks=9", "--config", path.string()});
     EXPECT_EQ(options.Engine.GetInt("scan", "max_tasks"), 9);
     EXPECT_EQ(options.Engine.GetInt("queue", "depth"), 2);
-    std::filesystem::remove(path);
 }
 
 TEST(RegTestOptions, ValueOptionRejectsMissingEmptyOrFollowingOption) {
