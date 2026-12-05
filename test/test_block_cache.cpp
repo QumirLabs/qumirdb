@@ -53,14 +53,15 @@ TEST(BlockCache, ClassesSplitEachDoublingInFour) {
         EXPECT_EQ(TBlockCache::Capacity(bytes), capacity) << bytes;
     }
 
-    // A block of another class is not reused.
+    // A block of another class is not reused: the miss returns it to the system.
     TBlockCache cache(64 * MiB);
     auto* small = cache.Allocate(64 * KiB);
     cache.Release(small, 64 * KiB);
     auto* larger = cache.Allocate(80 * KiB);
-    EXPECT_NE(larger, small);
+    ASSERT_NE(larger, nullptr);
+    EXPECT_EQ(cache.RetainedBytes(), 0);
     cache.Release(larger, 80 * KiB);
-    EXPECT_EQ(cache.RetainedBytes(), 144 * KiB);
+    EXPECT_EQ(cache.RetainedBytes(), 80 * KiB);
 }
 
 TEST(BlockCache, LimitReturnsTheExcessToTheSystem) {
