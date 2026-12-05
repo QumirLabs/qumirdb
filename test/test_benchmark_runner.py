@@ -198,7 +198,7 @@ class BenchmarkTest(unittest.TestCase):
         self.assertIn("Missing timings", manifest["error"])
 
     def test_diagnostic_environment_cannot_enter_timed_runs(self):
-        result, _ = self.campaign(env={**os.environ, "QDB_DEBUG_ROW_GROUP_PREDICATE": "1"})
+        result, _ = self.campaign(env={**os.environ, "QDB_JIT_CACHE_STATS": "1"})
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Diagnostic environment", result.stderr)
 
