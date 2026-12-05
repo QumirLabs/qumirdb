@@ -4,11 +4,13 @@
 #include <qdb/scheduler/instrumentation/task.h>
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <unordered_map>
@@ -48,16 +50,15 @@ struct THashShuffleRowSetData {
 };
 
 struct TShuffleColumnData {
-    std::vector<char> Data;
-    std::vector<int64_t> Offsets;
-    std::vector<uint8_t> Mask;
-    TColumn Column{};
+    std::unique_ptr<char[]> Data;
+    std::unique_ptr<int64_t[]> Offsets;
+    std::unique_ptr<uint8_t[]> Mask;
 };
 
 struct TMaterializedShuffleRowSetData {
     std::vector<TShuffleColumnData> Gathered;
     std::vector<TColumn> Columns;
-    std::vector<uint64_t> Hashes;
+    std::unique_ptr<uint64_t[]> Hashes;
 };
 
 void DestroyHashShuffleRowSet(TRowSet* rowSet) {
@@ -99,8 +100,55 @@ bool BoolAt(const TColumn& col, int32_t row) {
     return ((bits[bit / 8] >> (bit % 8)) & 1) != 0;
 }
 
-void ClearBit(std::vector<uint8_t>& mask, size_t i) {
+void ClearBit(uint8_t* mask, size_t i) {
     mask[i / 8] &= ~(uint8_t(1) << (i % 8));
+}
+
+// A constant width makes each copy one load and store. memcpy with a runtime
+// width was a libc call per value: 27% of TPC-H q3 cycles on x86.
+template <size_t Width>
+char* GatherValues(char* dst, const char* src, std::span<const int32_t> rows) {
+    for (const int32_t row : rows) {
+        std::memcpy(dst, src + static_cast<size_t>(row) * Width, Width);
+        dst += Width;
+    }
+    return dst;
+}
+
+char* GatherValues(char* dst, const char* src, std::span<const int32_t> rows, size_t width) {
+    switch (width) {
+    case 1:
+        return GatherValues<1>(dst, src, rows);
+    case 2:
+        return GatherValues<2>(dst, src, rows);
+    case 4:
+        return GatherValues<4>(dst, src, rows);
+    case 8:
+        return GatherValues<8>(dst, src, rows);
+    case 16:
+        return GatherValues<16>(dst, src, rows);
+    default:
+        break;
+    }
+    for (const int32_t row : rows) {
+        std::memcpy(dst, src + static_cast<size_t>(row) * width, width);
+        dst += width;
+    }
+    return dst;
+}
+
+// offsets[i + 1] = offsets[i] + the length of string rows[i]; a null has none.
+template <typename TOffset>
+void GatherStringOffsets(const TColumn& col, std::span<const int32_t> rows, int64_t* offsets) {
+    const auto* src = static_cast<const TOffset*>(col.Offsets);
+    int64_t end = offsets[0];
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const int32_t row = rows[i];
+        if (SourceValid(col, row)) {
+            end += static_cast<int64_t>(src[row + 1]) - static_cast<int64_t>(src[row]);
+        }
+        offsets[i + 1] = end;
+    }
 }
 
 size_t EstimateShuffleRowBytes(std::span<const TValueLayout> layouts) {
@@ -894,6 +942,38 @@ struct THashShuffleTask::TDestinationBuffer {
     size_t ReferencedInputBytes = 0;
 };
 
+// Partition = hash mod Partitions on every node, computed without a division:
+// a mask for a power of two, else the round-up method of Granlund and
+// Montgomery (doi:10.1145/178243.178249), exact for every 64-bit hash.
+struct THashShuffleTask::TRouter {
+    explicit TRouter(uint64_t partitions)
+        : Partitions(partitions)
+    {
+        if (!std::has_single_bit(partitions)) {
+            const int bits = std::bit_width(partitions - 1);
+            const auto numerator = ((static_cast<unsigned __int128>(1) << bits) - partitions) << 64;
+            Magic = static_cast<uint64_t>(numerator / partitions) + 1;
+            Shift = bits - 1;
+        }
+    }
+
+    uint64_t PartitionOf(uint64_t hash) const
+    {
+        const auto high = static_cast<uint64_t>(
+            (static_cast<unsigned __int128>(hash) * Magic) >> 64);
+        const uint64_t quotient = (high + ((hash - high) >> 1)) >> Shift;
+        return hash - quotient * Partitions;
+    }
+
+    uint64_t Partitions = 1;
+    uint64_t Magic = 0;
+    int Shift = 0;
+    // The output of each selected row of the current batch.
+    std::vector<uint16_t> Outputs;
+    // The selected rows of each output.
+    std::vector<uint32_t> Counts;
+};
+
 THashShuffleTask::THashShuffleTask(
     std::shared_ptr<const THashShuffleCode> code,
     TInputPort input,
@@ -901,7 +981,11 @@ THashShuffleTask::THashShuffleTask(
     : Code_(std::move(code))
     , Input_(input)
     , Outputs_(std::move(outputs))
-{}
+{
+    if (Outputs_.size() > std::numeric_limits<uint16_t>::max()) {
+        throw std::runtime_error("hash shuffle has more than 65535 outputs");
+    }
+}
 
 THashShuffleTask::~THashShuffleTask() {
     ClearPending();
@@ -995,19 +1079,38 @@ bool THashShuffleTask::BatchingEnabled() const {
     return !Code_->InputLayouts.empty() && Code_->TargetOutputBatchRows > 0;
 }
 
-size_t THashShuffleTask::OutputOf(uint64_t hash) const {
+void THashShuffleTask::RouteRows(const TRowSet& input, std::span<const uint64_t> hashes) {
+    auto& router = *Router_;
     const auto& routes = Code_->Routes;
-    if (routes.empty()) {
-        return hash % Outputs_.size();
+    const size_t outputs = Outputs_.size();
+    router.Outputs.resize(hashes.size());
+    router.Counts.assign(outputs, 0);
+    uint16_t* outputOf = router.Outputs.data();
+    uint32_t* counts = router.Counts.data();
+    const uint8_t* selection = input.Selection;
+
+    auto route = [&](auto partitionOf) {
+        for (size_t row = 0; row < hashes.size(); ++row) {
+            if (selection && selection[row] == 0) {
+                continue;
+            }
+            const uint64_t partition = partitionOf(hashes[row]);
+            const size_t output = routes.empty() ? partition : routes[partition];
+            // A partition routed nowhere (NoRoute) belongs to another node.
+            if (output >= outputs) [[unlikely]] {
+                throw std::runtime_error("hash shuffle got a row of partition "
+                    + std::to_string(partition) + ", which it routes nowhere");
+            }
+            outputOf[row] = static_cast<uint16_t>(output);
+            ++counts[output];
+        }
+    };
+    if (std::has_single_bit(router.Partitions)) {
+        const uint64_t mask = router.Partitions - 1;
+        route([mask](uint64_t hash) { return hash & mask; });
+    } else {
+        route([&router](uint64_t hash) { return router.PartitionOf(hash); });
     }
-    const size_t partition = hash % routes.size();
-    const size_t output = routes[partition];
-    // A partition routed nowhere (NoRoute) belongs to another node.
-    if (output >= Outputs_.size()) [[unlikely]] {
-        throw std::runtime_error(
-            "hash shuffle got a row of partition " + std::to_string(partition) + ", which it routes nowhere");
-    }
-    return output;
 }
 
 std::shared_ptr<uint64_t> THashShuffleTask::ComputeHashes(
@@ -1017,11 +1120,15 @@ std::shared_ptr<uint64_t> THashShuffleTask::ComputeHashes(
         // Share the input owner without copying its already computed hashes.
         return std::shared_ptr<uint64_t>(input, input->Hash);
     }
-    auto hashes = std::make_shared<std::vector<uint64_t>>(input->RowCount);
-    if (!Code_->Hash(input.get(), hashes->data())) {
+    // The kernel writes the hashes of selected rows only; zero the others.
+    const auto rows = static_cast<size_t>(input->RowCount);
+    auto hashes = input->Selection
+        ? std::make_shared<uint64_t[]>(rows)
+        : std::make_shared_for_overwrite<uint64_t[]>(rows);
+    if (!Code_->Hash(input.get(), hashes.get())) {
         throw std::runtime_error("hash shuffle hash kernel failed");
     }
-    return std::shared_ptr<uint64_t>(hashes, hashes->data());
+    return std::shared_ptr<uint64_t>(hashes, hashes.get());
 }
 
 void THashShuffleTask::AccumulateFilter(
@@ -1055,6 +1162,11 @@ void THashShuffleTask::Scatter(TRowSet& rowSet) {
     }
     auto input = std::shared_ptr<TRowSet>(new TRowSet(rowSet), DestroySharedRowSet);
     rowSet = {};
+    if (!Router_) {
+        // The constructor does not read the code.
+        const auto& routes = Code_->Routes;
+        Router_ = std::make_unique<TRouter>(routes.empty() ? Outputs_.size() : routes.size());
+    }
     if (BatchingEnabled()) {
         ScatterBuffered(input);
     } else {
@@ -1096,12 +1208,17 @@ void THashShuffleTask::ScatterBuffered(const std::shared_ptr<TRowSet>& input) {
     auto hashes = ComputeHashes(input);
     const std::span<const uint64_t> hashValues(hashes.get(), input->RowCount);
     AccumulateFilter(*input, hashValues);
+    RouteRows(*input, hashValues);
 
+    const auto& router = *Router_;
+    for (size_t dst = 0; dst < outputs; ++dst) {
+        rows[dst].reserve(router.Counts[dst]);
+    }
     for (int64_t row = 0; row < input->RowCount; ++row) {
         if (!RowSelected(*input, row)) {
             continue;
         }
-        rows[OutputOf(hashValues[row])].push_back(static_cast<int32_t>(row));
+        rows[router.Outputs[row]].push_back(static_cast<int32_t>(row));
     }
 
     const size_t inputBytes = ReferencedInputBytes(*input, layouts, hashes);
@@ -1141,19 +1258,21 @@ void THashShuffleTask::ScatterViews(const std::shared_ptr<TRowSet>& input) {
     auto hashes = ComputeHashes(input);
     const std::span<const uint64_t> hashValues(hashes.get(), input->RowCount);
     AccumulateFilter(*input, hashValues);
+    RouteRows(*input, hashValues);
 
+    const auto& router = *Router_;
+    const auto& counts = router.Counts;
     std::vector<std::vector<uint8_t>> selections(outputs);
-    std::vector<size_t> counts(outputs, 0);
-    for (auto& selection : selections) {
-        selection.assign(input->RowCount, uint8_t{0});
+    for (size_t dst = 0; dst < outputs; ++dst) {
+        if (counts[dst] != 0) {
+            selections[dst].assign(input->RowCount, uint8_t{0});
+        }
     }
     for (int64_t row = 0; row < input->RowCount; ++row) {
         if (!RowSelected(*input, row)) {
             continue;
         }
-        const size_t dst = OutputOf(hashValues[row]);
-        selections[dst][row] = 0xff;
-        ++counts[dst];
+        selections[router.Outputs[row]][row] = 0xff;
     }
 
     ClearPending();
@@ -1259,119 +1378,114 @@ void THashShuffleTask::FlushBuffer(size_t dst, bool releaseInputs) {
     }
 
     const auto& layouts = Code_->InputLayouts;
+    const size_t rowCount = buffer.RowCount;
     auto* data = new TMaterializedShuffleRowSetData;
     data->Gathered.resize(layouts.size());
     data->Columns.resize(layouts.size());
     if (std::all_of(buffer.Batches.begin(), buffer.Batches.end(),
             [](const auto& batch) { return static_cast<bool>(batch.Hashes); })) {
-        data->Hashes.reserve(buffer.RowCount);
+        data->Hashes = std::make_unique_for_overwrite<uint64_t[]>(rowCount);
+        auto* hashes = reinterpret_cast<char*>(data->Hashes.get());
         for (const auto& batch : buffer.Batches) {
-            for (int32_t row : batch.Rows) {
-                data->Hashes.push_back(batch.Hashes.get()[row]);
-            }
+            hashes = GatherValues<sizeof(uint64_t)>(hashes,
+                reinterpret_cast<const char*>(batch.Hashes.get()), batch.Rows);
         }
     }
 
     for (size_t colIdx = 0; colIdx < layouts.size(); ++colIdx) {
         const auto& layout = layouts[colIdx];
-        const bool isString = layout.IsString();
-        const bool isBool = layout.Bitmap;
         const size_t width = static_cast<size_t>(layout.Width);
         auto& out = data->Gathered[colIdx];
-        const size_t rowCount = buffer.RowCount;
-
-        out.Data.clear();
-        out.Offsets.clear();
-        out.Mask.assign((rowCount + 7) / 8, 0xff);
+        const bool nullable = std::any_of(buffer.Batches.begin(), buffer.Batches.end(),
+            [colIdx](const auto& batch) { return batch.Input->Columns[colIdx].Mask != nullptr; });
+        if (nullable) {
+            out.Mask = std::make_unique_for_overwrite<uint8_t[]>((rowCount + 7) / 8);
+            std::memset(out.Mask.get(), 0xff, (rowCount + 7) / 8);
+        }
         bool anyNull = false;
 
-        auto markNull = [&](size_t row) {
-            ClearBit(out.Mask, row);
-            anyNull = true;
-        };
-
-        size_t outRow = 0;
-        if (isString) {
-            out.Offsets.resize(rowCount + 1);
-            out.Offsets[0] = 0;
-            for (const auto& batch : buffer.Batches) {
-                const TColumn& col = batch.Input->Columns[colIdx];
-                for (int32_t row : batch.Rows) {
-                    int64_t len = 0;
-                    if (!SourceValid(col, row)) {
-                        markNull(outRow);
-                    } else {
-                        len = OffsetAt(col, row + 1) - OffsetAt(col, row);
-                    }
-                    out.Offsets[outRow + 1] = out.Offsets[outRow] + len;
-                    ++outRow;
+        // Clears the validity of each null row of a batch, whose first row is
+        // `outRow` in the output, and calls onNull with its output row.
+        auto markNulls = [&](const TColumn& col, std::span<const int32_t> rows,
+            size_t outRow, auto onNull)
+        {
+            if (!col.Mask) {
+                return;
+            }
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (!SourceValid(col, rows[i])) {
+                    ClearBit(out.Mask.get(), outRow + i);
+                    anyNull = true;
+                    onNull(outRow + i);
                 }
             }
-            out.Data.resize(static_cast<size_t>(out.Offsets[rowCount]));
+        };
+        auto noValue = [](size_t) {};
+
+        TColumn& column = data->Columns[colIdx];
+        size_t outRow = 0;
+        if (layout.IsString()) {
+            out.Offsets = std::make_unique_for_overwrite<int64_t[]>(rowCount + 1);
+            int64_t* offsets = out.Offsets.get();
+            offsets[0] = 0;
+            for (const auto& batch : buffer.Batches) {
+                const TColumn& col = batch.Input->Columns[colIdx];
+                if (col.OffsetWidth == 8) {
+                    GatherStringOffsets<int64_t>(col, batch.Rows, offsets + outRow);
+                } else {
+                    GatherStringOffsets<int32_t>(col, batch.Rows, offsets + outRow);
+                }
+                markNulls(col, batch.Rows, outRow, noValue);
+                outRow += batch.Rows.size();
+            }
+            out.Data = std::make_unique_for_overwrite<char[]>(static_cast<size_t>(offsets[rowCount]));
             outRow = 0;
             for (const auto& batch : buffer.Batches) {
                 const TColumn& col = batch.Input->Columns[colIdx];
-                for (int32_t row : batch.Rows) {
-                    if (SourceValid(col, row)) {
-                        const int64_t begin = OffsetAt(col, row);
-                        const int64_t len = OffsetAt(col, row + 1) - begin;
-                        if (len > 0) {
-                            std::memcpy(out.Data.data() + out.Offsets[outRow],
-                                col.Data + begin,
-                                static_cast<size_t>(len));
-                        }
+                for (const int32_t row : batch.Rows) {
+                    const int64_t len = offsets[outRow + 1] - offsets[outRow];
+                    if (len > 0) {
+                        std::memcpy(out.Data.get() + offsets[outRow],
+                            col.Data + OffsetAt(col, row), static_cast<size_t>(len));
                     }
                     ++outRow;
                 }
             }
-            out.Column = TColumn{
-                .Data = out.Data.data(),
-                .Mask = anyNull ? out.Mask.data() : nullptr,
-                .Offsets = out.Offsets.data(),
+            column = TColumn{
+                .Data = out.Data.get(),
+                .Offsets = offsets,
                 .OffsetWidth = 8,
             };
-        } else if (isBool) {
-            out.Data.assign((rowCount + 7) / 8, 0);
+        } else if (layout.Bitmap) {
+            const size_t bytes = (rowCount + 7) / 8;
+            out.Data = std::make_unique<char[]>(bytes);
             for (const auto& batch : buffer.Batches) {
                 const TColumn& col = batch.Input->Columns[colIdx];
-                for (int32_t row : batch.Rows) {
-                    if (!SourceValid(col, row)) {
-                        markNull(outRow);
-                    } else if (BoolAt(col, row)) {
+                markNulls(col, batch.Rows, outRow, noValue);
+                for (const int32_t row : batch.Rows) {
+                    if (SourceValid(col, row) && BoolAt(col, row)) {
                         out.Data[outRow / 8] |= char(uint8_t(1) << (outRow % 8));
                     }
                     ++outRow;
                 }
             }
-            out.Column = TColumn{
-                .Data = out.Data.data(),
-                .Mask = anyNull ? out.Mask.data() : nullptr,
-            };
+            column = TColumn{.Data = out.Data.get()};
         } else {
-            out.Data.assign(rowCount * width, 0);
+            out.Data = std::make_unique_for_overwrite<char[]>(rowCount * width);
+            char* values = out.Data.get();
             for (const auto& batch : buffer.Batches) {
                 const TColumn& col = batch.Input->Columns[colIdx];
-                for (int32_t row : batch.Rows) {
-                    if (!SourceValid(col, row)) {
-                        markNull(outRow);
-                    } else {
-                        std::memcpy(out.Data.data() + outRow * width,
-                            col.Data + static_cast<int64_t>(row) * width,
-                            width);
-                    }
-                    ++outRow;
-                }
+                GatherValues(values + outRow * width, col.Data, batch.Rows, width);
+                // Zero the value under a null, as before, so the output bytes
+                // do not depend on what the input holds there.
+                markNulls(col, batch.Rows, outRow, [values, width](size_t nullRow) {
+                    std::memset(values + nullRow * width, 0, width);
+                });
+                outRow += batch.Rows.size();
             }
-            out.Column = TColumn{
-                .Data = out.Data.data(),
-                .Mask = anyNull ? out.Mask.data() : nullptr,
-            };
+            column = TColumn{.Data = values};
         }
-
-        if (!anyNull) {
-            out.Mask.clear();
-        }
-        data->Columns[colIdx] = out.Column;
+        column.Mask = anyNull ? out.Mask.get() : nullptr;
     }
 
     Pending_.push_back(TPendingOutput{
@@ -1381,7 +1495,7 @@ void THashShuffleTask::FlushBuffer(size_t dst, bool releaseInputs) {
             .ColumnCount = static_cast<int64_t>(data->Columns.size()),
             .RowCount = static_cast<int64_t>(buffer.RowCount),
             .Selection = nullptr,
-            .Hash = data->Hashes.empty() ? nullptr : data->Hashes.data(),
+            .Hash = data->Hashes.get(),
             .Destroy = DestroyMaterializedShuffleRowSet,
             .Private = data,
             .RefCount = 1,

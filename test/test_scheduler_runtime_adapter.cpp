@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <memory>
@@ -2345,6 +2346,326 @@ TEST(SchedulerRuntimeAdapter, HashShuffleTreatsFullSelectionAsNoSelection) {
         const auto odd = FetchSelectedRows(output[1], 0);
         EXPECT_EQ(odd.Values, (std::vector<int64_t>{3, 5})) << withSelection;
         EXPECT_EQ(odd.Hashes, (std::vector<uint64_t>{3, 5})) << withSelection;
+    }
+}
+
+uint64_t NextRandom(uint64_t& state) {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return state;
+}
+
+// The output of a row is hash mod partitions, through Routes when there are
+// more partitions than outputs: divisors with and without a power of two, and
+// hashes at the 32- and 64-bit edges and next to multiples of the divisor.
+TEST(SchedulerRuntimeAdapter, HashShuffleRoutesEveryHashModPartitions) {
+    for (uint64_t partitions : {1, 2, 3, 7, 16, 18, 32, 1000, 65521, 65539}) {
+        SCOPED_TRACE(partitions);
+        const size_t outputs = partitions <= 32 ? partitions : 7;
+        std::vector<uint64_t> hashes = {0, 1, 2, 3, 31, 32, 33, 0xffffffffull, 1ull << 32,
+            (1ull << 32) + 1, (1ull << 63) - 1, 1ull << 63, (1ull << 63) + 1, ~0ull - 1, ~0ull};
+        for (uint64_t multiple : {partitions, partitions * 1000003, ~0ull / partitions * partitions}) {
+            hashes.insert(hashes.end(), {multiple - 1, multiple, multiple + 1});
+        }
+        uint64_t state = 88172645463325252ull;
+        while (hashes.size() < 4096) {
+            hashes.push_back(NextRandom(state));
+        }
+        auto expected = [&](uint64_t hash) {
+            return (hash % partitions) % outputs;
+        };
+
+        std::atomic<int> destroyed = 0;
+        TOneToOneConnection input(1);
+        TShuffleOutputs output(1, outputs);
+        auto rowSet = MakeRowSet(static_cast<int64_t>(hashes.size()), &destroyed);
+        rowSet.Hash = hashes.data();
+        ASSERT_TRUE(input.Push(0, std::move(rowSet)));
+        input.Finish(0);
+        auto code = std::make_shared<THashShuffleCode>([](TRowSet*, uint64_t*) {
+            ADD_FAILURE() << "shuffle recomputed input hashes";
+            return false;
+        });
+        code->UseInputHash = true;
+        if (partitions > outputs) {
+            for (uint64_t partition = 0; partition < partitions; ++partition) {
+                code->Routes.push_back(static_cast<uint32_t>(partition % outputs));
+            }
+        }
+        THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
+        EXPECT_EQ(task.Execute(), ETaskResult::OK);
+
+        std::vector<size_t> routed(hashes.size(), outputs);
+        for (size_t dst = 0; dst < outputs; ++dst) {
+            TRowSet batch{};
+            if (output[dst].Fetch(0, batch) != EFetchResult::OK) {
+                continue;
+            }
+            for (int64_t row = 0; row < batch.RowCount; ++row) {
+                if (!batch.Selection || batch.Selection[row] != 0) {
+                    routed[row] = dst;
+                }
+            }
+            Release(&batch);
+        }
+        size_t wrong = 0;
+        for (size_t row = 0; row < hashes.size(); ++row) {
+            if (routed[row] != expected(hashes[row]) && wrong++ == 0) {
+                ADD_FAILURE() << "hash " << hashes[row] << " went to " << routed[row]
+                    << " instead of " << expected(hashes[row]);
+            }
+        }
+        EXPECT_EQ(wrong, 0u);
+        EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
+    }
+}
+
+// Fixed widths 1, 2, 4, 8 (the key, whose value is the hash), 16 and 3, a
+// bitmap, and strings with 32- and 64-bit offsets.
+const std::vector<TValueLayout> WideLayouts = {
+    {.Width = 1}, {.Width = 2}, {.Width = 4}, {.Width = 8}, {.Width = 16}, {.Width = 3},
+    {.Bitmap = true}, {}, {},
+};
+constexpr size_t WideKey = 3;
+
+struct TWideBatch {
+    std::vector<std::vector<char>> Data;
+    std::vector<std::vector<uint8_t>> Masks;
+    std::vector<int32_t> Offsets32;
+    std::vector<int64_t> Offsets64;
+    std::vector<uint8_t> Selection;
+    std::vector<TColumn> Columns;
+    std::atomic<int>* Destroyed = nullptr;
+};
+
+enum class EWideSelection { Dense, Sparse, Empty };
+
+// Every column but the key has nulls when `nullable`; a null holds nonzero
+// bytes and a nonzero string length, which the gather must not copy.
+TRowSet MakeWideBatch(int64_t rows, uint64_t seed, bool nullable, EWideSelection selection,
+    std::atomic<int>* destroyed)
+{
+    auto data = std::make_unique<TWideBatch>();
+    data->Destroyed = destroyed;
+    data->Data.resize(WideLayouts.size());
+    data->Masks.resize(WideLayouts.size());
+    auto isNull = [&](size_t column, int64_t row) {
+        return nullable && column != WideKey && (row + static_cast<int64_t>(column)) % 5 == 0;
+    };
+    for (size_t column = 0; column < WideLayouts.size(); ++column) {
+        const auto& layout = WideLayouts[column];
+        auto& values = data->Data[column];
+        if (layout.IsString()) {
+            continue;
+        }
+        if (layout.Bitmap) {
+            values.assign((rows + 3 + 7) / 8, 0);
+            for (auto& byte : values) {
+                byte = static_cast<char>(NextRandom(seed));
+            }
+        } else {
+            values.resize(static_cast<size_t>(rows * layout.Width));
+            for (int64_t row = 0; row < rows; ++row) {
+                for (int32_t byte = 0; byte < layout.Width; ++byte) {
+                    values[row * layout.Width + byte] = isNull(column, row)
+                        ? char(0xab)
+                        : static_cast<char>(NextRandom(seed));
+                }
+            }
+        }
+    }
+    std::string text;
+    data->Offsets32.push_back(0);
+    data->Offsets64.push_back(0);
+    for (int64_t row = 0; row < rows; ++row) {
+        const size_t length = NextRandom(seed) % 13;
+        for (size_t i = 0; i < length; ++i) {
+            text.push_back(static_cast<char>('a' + NextRandom(seed) % 26));
+        }
+        data->Offsets32.push_back(static_cast<int32_t>(text.size()));
+        data->Offsets64.push_back(static_cast<int64_t>(text.size()));
+    }
+    data->Data[7].assign(text.begin(), text.end());
+    data->Data[8].assign(text.rbegin(), text.rend());
+    for (size_t column = 0; column < WideLayouts.size(); ++column) {
+        // The bitmap column's validity starts at bit 5, its values at bit 3.
+        const int32_t maskOffset = WideLayouts[column].Bitmap ? 5 : 0;
+        TColumn col{
+            .Data = data->Data[column].data(),
+            .DataBitOffset = WideLayouts[column].Bitmap ? 3 : 0,
+            .Mask = nullptr,
+            .Offsets = nullptr,
+            .OffsetWidth = 0,
+        };
+        if (nullable && column != WideKey) {
+            auto& mask = data->Masks[column];
+            mask.assign((rows + maskOffset + 7) / 8, 0xff);
+            for (int64_t row = 0; row < rows; ++row) {
+                if (isNull(column, row)) {
+                    const int64_t bit = row + maskOffset;
+                    mask[bit / 8] &= ~(uint8_t(1) << (bit % 8));
+                }
+            }
+            col.Mask = mask.data();
+            col.MaskBitOffset = maskOffset;
+        }
+        if (column == 7) {
+            col.Offsets = data->Offsets32.data();
+            col.OffsetWidth = 4;
+        } else if (column == 8) {
+            col.Offsets = data->Offsets64.data();
+            col.OffsetWidth = 8;
+        }
+        data->Columns.push_back(col);
+    }
+    if (selection != EWideSelection::Dense) {
+        data->Selection.assign(rows, 0);
+        for (int64_t row = 3; selection == EWideSelection::Sparse && row < rows; row += 8) {
+            data->Selection[row] = 1;
+        }
+    }
+    auto* batch = data.release();
+    return TRowSet{
+        .Columns = batch->Columns.data(),
+        .ColumnCount = static_cast<int64_t>(batch->Columns.size()),
+        .RowCount = rows,
+        .Selection = batch->Selection.empty() ? nullptr : batch->Selection.data(),
+        .Destroy = [](TRowSet* rowSet) {
+            auto* batch = static_cast<TWideBatch*>(rowSet->Private);
+            ++*batch->Destroyed;
+            delete batch;
+        },
+        .Private = batch,
+        .RefCount = 1,
+    };
+}
+
+// The values of one row, nullopt for a null.
+using TWideRow = std::vector<std::optional<std::string>>;
+
+TWideRow WideRow(const TRowSet& rowSet, int64_t row) {
+    TWideRow out;
+    for (size_t column = 0; column < WideLayouts.size(); ++column) {
+        const auto& layout = WideLayouts[column];
+        const TColumn& col = rowSet.Columns[column];
+        if (col.Mask) {
+            const int64_t bit = col.MaskBitOffset + row;
+            if (((col.Mask[bit / 8] >> (bit % 8)) & 1) == 0) {
+                out.emplace_back();
+                continue;
+            }
+        }
+        if (layout.IsString()) {
+            auto offset = [&](int64_t i) {
+                return col.OffsetWidth == 8
+                    ? static_cast<const int64_t*>(col.Offsets)[i]
+                    : static_cast<const int32_t*>(col.Offsets)[i];
+            };
+            out.emplace_back(std::string(col.Data + offset(row), col.Data + offset(row + 1)));
+        } else if (layout.Bitmap) {
+            const int64_t bit = col.DataBitOffset + row;
+            out.emplace_back(((col.Data[bit / 8] >> (bit % 8)) & 1) ? "1" : "0");
+        } else {
+            out.emplace_back(std::string(col.Data + row * layout.Width, layout.Width));
+        }
+    }
+    return out;
+}
+
+uint64_t WideKeyOf(const TRowSet& rowSet, int64_t row) {
+    uint64_t key = 0;
+    std::memcpy(&key, rowSet.Columns[WideKey].Data + row * 8, sizeof(key));
+    return key;
+}
+
+// Dense, sparse and empty batches, with and without nulls, gathered into one
+// rowset per partition at EOF: every value of every layout arrives unchanged in
+// the partition of its key, and a gathered null has a zero value.
+TEST(SchedulerRuntimeAdapter, HashShuffleGathersEveryValueLayout) {
+    const std::vector<std::pair<EWideSelection, bool>> batches = {
+        {EWideSelection::Dense, true}, {EWideSelection::Sparse, true},
+        {EWideSelection::Empty, true}, {EWideSelection::Dense, false},
+        {EWideSelection::Sparse, false},
+    };
+    for (size_t partitions : {1, 2, 16, 18, 32}) {
+        SCOPED_TRACE(partitions);
+        std::atomic<int> destroyed = 0;
+        TOneToOneConnection input(batches.size());
+        TShuffleOutputs output(1, partitions);
+        std::vector<std::vector<TWideRow>> expected(partitions);
+        std::vector<std::vector<uint64_t>> expectedHashes(partitions);
+        for (size_t i = 0; i < batches.size(); ++i) {
+            auto rowSet = MakeWideBatch(300, 1000 + i, batches[i].second, batches[i].first, &destroyed);
+            for (int64_t row = 0; row < rowSet.RowCount; ++row) {
+                if (rowSet.Selection && rowSet.Selection[row] == 0) {
+                    continue;
+                }
+                const uint64_t key = WideKeyOf(rowSet, row);
+                expected[key % partitions].push_back(WideRow(rowSet, row));
+                expectedHashes[key % partitions].push_back(key);
+            }
+            ASSERT_TRUE(input.Push(0, std::move(rowSet)));
+        }
+        input.Finish(0);
+
+        auto code = std::make_shared<THashShuffleCode>(
+            [](TRowSet* batch, uint64_t* hashes) {
+                for (int64_t row = 0; row < batch->RowCount; ++row) {
+                    if (!batch->Selection || batch->Selection[row] != 0) {
+                        hashes[row] = WideKeyOf(*batch, row);
+                    }
+                }
+                return true;
+            },
+            WideLayouts, 1 << 20, 1 << 20, 0);
+        THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
+        for (size_t i = 0; i < batches.size(); ++i) {
+            EXPECT_EQ(task.Execute(), ETaskResult::OK);
+        }
+        EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
+
+        size_t gathered = 0;
+        for (size_t dst = 0; dst < partitions; ++dst) {
+            std::vector<TWideRow> rows;
+            std::vector<uint64_t> hashes;
+            TRowSet result{};
+            while (output[dst].Fetch(0, result) == EFetchResult::OK) {
+                gathered += result.Selection == nullptr;
+                for (int64_t row = 0; row < result.RowCount; ++row) {
+                    if (result.Selection && result.Selection[row] == 0) {
+                        continue;
+                    }
+                    rows.push_back(WideRow(result, row));
+                    if (result.Hash) {
+                        hashes.push_back(result.Hash[row]);
+                    }
+                    for (size_t column = 0; column < WideLayouts.size(); ++column) {
+                        if (result.Selection || rows.back()[column]) {
+                            continue;
+                        }
+                        const auto& col = result.Columns[column];
+                        const int32_t width = WideLayouts[column].Width;
+                        if (WideLayouts[column].IsString()) {
+                            const auto* offsets = static_cast<const int64_t*>(col.Offsets);
+                            EXPECT_EQ(offsets[row + 1], offsets[row]) << "column " << column;
+                        } else if (width > 0) {
+                            EXPECT_EQ(std::string(col.Data + row * width, width), std::string(width, '\0'))
+                                << "column " << column;
+                        }
+                    }
+                }
+                Release(&result);
+                result = {};
+            }
+            EXPECT_EQ(rows, expected[dst]) << "partition " << dst;
+            if (partitions > 1) {
+                EXPECT_EQ(hashes, expectedHashes[dst]) << "partition " << dst;
+            }
+        }
+        // Every partition has rows of two or more batches, so it gathers them.
+        EXPECT_EQ(gathered, partitions);
+        EXPECT_EQ(destroyed.load(), static_cast<int>(batches.size()));
     }
 }
 
