@@ -1,4 +1,4 @@
-project (value) (rows≈1 cost≈4.2K)
-└─ join left_anti [s.key = r.key] residual (> |s.value| |r.value|) (rows≈1 cost≈4.2K)
-   ├─ source sales AS s (rows≈2 cost≈32)
-   └─ source returns AS r (rows≈2 cost≈32)
+project (value)
+└─ join left_anti [s.key = r.key] residual (> |s.value| |r.value|)
+   ├─ source sales AS s
+   └─ source returns AS r

@@ -209,6 +209,7 @@ std::string PlanLabel(const TOperatorPtr& op) {
 void PrintPlanTree(
     std::ostream& out,
     const TOperatorPtr& op,
+    TPlanPrintOptions options,
     const std::string& prefix,
     bool isLast,
     bool isRoot)
@@ -228,7 +229,7 @@ void PrintPlanTree(
         }
         out << ']';
     }
-    if (op->Stats_) {
+    if (options.Estimates && op->Stats_) {
         out << " (rows≈" << op->Stats_->RowCount
             << " cost≈" << FormatEstimate(op->Stats_->Cost) << ")";
     }
@@ -237,28 +238,28 @@ void PrintPlanTree(
     auto children = op->Inputs();
     std::string childPrefix = isRoot ? prefix : prefix + (isLast ? "   " : "│  ");
     for (size_t i = 0; i < children.size(); ++i) {
-        PrintPlanTree(out, children[i], childPrefix, i + 1 == children.size(), false);
+        PrintPlanTree(out, children[i], options, childPrefix, i + 1 == children.size(), false);
     }
 }
 
-void PrintPlanTreeWithCtes(std::ostream& out, const TOperatorPtr& plan) {
+void PrintPlanTreeWithCtes(std::ostream& out, const TOperatorPtr& plan, TPlanPrintOptions options) {
     // Pre-reuse plans carry TCteRef definitions; post-reuse plans carry
     // TCteConsumer nodes over shared materializations. Print whichever applies.
     auto defs = CollectCteDefinitions(plan);
     for (const auto& def : defs) {
         out << "cte #" << def->Id << ":\n";
-        PrintPlanTree(out, def->Plan);
+        PrintPlanTree(out, def->Plan, options);
     }
     auto mats = CollectMaterializations(plan);
     for (const auto& mat : mats) {
         out << "cte #" << mat.Id << " (materialized, ×"
             << mat.Materialization->RefCount << "):\n";
-        PrintPlanTree(out, mat.Materialization->Plan);
+        PrintPlanTree(out, mat.Materialization->Plan, options);
     }
     if (!defs.empty() || !mats.empty()) {
         out << "main:\n";
     }
-    PrintPlanTree(out, plan);
+    PrintPlanTree(out, plan, options);
 }
 
 } // namespace NQdb

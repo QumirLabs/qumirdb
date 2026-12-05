@@ -1,5 +1,5 @@
 sort [a asc]
-└─ project (a, s) (rows≈5 cost≈320)
-   └─ aggregate keys=[gb_0] aggs=[sum_0=sum] (rows≈5 cost≈240)
-      └─ project (gb_0, t.y) (rows≈5 cost≈160)
-         └─ source t AS t (rows≈5 cost≈80)
+└─ project (a, s)
+   └─ aggregate keys=[gb_0] aggs=[sum_0=sum]
+      └─ project (gb_0, t.y)
+         └─ source t AS t

@@ -1,5 +1,5 @@
-project (cv, ov) (rows≈7 cost≈5.4K)
-└─ join left [c.ck = o.ok] (rows≈7 cost≈5.3K)
-   ├─ filter (<= |c.grp| 2) (rows≈5 cost≈384)
-   │  └─ source c AS c row-groups (<= |c.grp| 2) (rows≈8 cost≈192)
-   └─ source o AS o (rows≈20 cost≈320)
+project (cv, ov)
+└─ join left [c.ck = o.ok]
+   ├─ filter (<= |c.grp| 2)
+   │  └─ source c AS c row-groups (<= |c.grp| 2)
+   └─ source o AS o

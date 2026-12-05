@@ -4,5 +4,5 @@ project (n)
       └─ project (u.k)
          └─ project (k)
             └─ limit
-               └─ filter (>= |t.k| 2) (rows≈10 cost≈192)
-                  └─ source t AS t row-groups (>= |t.k| 2) (rows≈12 cost≈96)
+               └─ filter (>= |t.k| 2)
+                  └─ source t AS t row-groups (>= |t.k| 2)

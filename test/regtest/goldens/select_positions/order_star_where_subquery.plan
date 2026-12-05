@@ -1,8 +1,8 @@
 sort [y asc]
-└─ project (x, y, n) (rows≈2 cost≈4.5K)
-   └─ join inner residual (> |t.x| __scalar_0__) (rows≈2 cost≈4.5K)
-      ├─ source t AS t (rows≈5 cost≈120)
-      └─ project (__scalar_0__) (rows≈1 cost≈208)
-         └─ aggregate keys=[__group__] aggs=[min_0=min] (rows≈1 cost≈200)
-            └─ project (t_1.x, __group__) (rows≈5 cost≈120)
-               └─ source t AS t_1 (rows≈5 cost≈40)
+└─ project (x, y, n)
+   └─ join inner residual (> |t.x| __scalar_0__)
+      ├─ source t AS t
+      └─ project (__scalar_0__)
+         └─ aggregate keys=[__group__] aggs=[min_0=min]
+            └─ project (t_1.x, __group__)
+               └─ source t AS t_1

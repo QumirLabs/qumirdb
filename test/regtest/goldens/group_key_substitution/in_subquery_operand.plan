@@ -1,10 +1,10 @@
 sort [g asc]
-└─ project (g, m) (rows≈4 cost≈4.4K)
-   └─ join left [gb_0 = __in_mark_0__] (rows≈4 cost≈4.4K)
-      ├─ aggregate keys=[gb_0] (rows≈4 cost≈96)
-      │  └─ project (gb_0) (rows≈4 cost≈64)
-      │     └─ source t AS t (rows≈4 cost≈32)
-      └─ project (__in_mark_0__) (rows≈3 cost≈96)
-         └─ aggregate keys=[__in_mark_0__] (rows≈3 cost≈72)
-            └─ project (__in_mark_0__) (rows≈3 cost≈48)
-               └─ source u AS u (rows≈3 cost≈24)
+└─ project (g, m)
+   └─ join left [gb_0 = __in_mark_0__]
+      ├─ aggregate keys=[gb_0]
+      │  └─ project (gb_0)
+      │     └─ source t AS t
+      └─ project (__in_mark_0__)
+         └─ aggregate keys=[__in_mark_0__]
+            └─ project (__in_mark_0__)
+               └─ source u AS u

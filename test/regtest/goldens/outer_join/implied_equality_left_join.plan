@@ -1,8 +1,8 @@
-project (cv, ov, pv, sn) (rows≈24 cost≈16.6K)
-└─ join inner [p.pk = c.ck] (rows≈24 cost≈15.8K)
-   ├─ join inner [s.sk = p.pk] (rows≈9 cost≈4.9K)
-   │  ├─ source s AS s (rows≈16 cost≈256)
-   │  └─ source p AS p (rows≈6 cost≈96)
-   └─ join left [c.ck = o.ok] (rows≈11 cost≈5.1K)
-      ├─ source c AS c (rows≈8 cost≈128)
-      └─ source o AS o (rows≈20 cost≈320)
+project (cv, ov, pv, sn)
+└─ join inner [p.pk = c.ck]
+   ├─ join inner [s.sk = p.pk]
+   │  ├─ source s AS s
+   │  └─ source p AS p
+   └─ join left [c.ck = o.ok]
+      ├─ source c AS c
+      └─ source o AS o

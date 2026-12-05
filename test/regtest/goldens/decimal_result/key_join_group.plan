@@ -1,8 +1,8 @@
 sort [k asc]
-└─ project (k, c, s) (rows≈5 cost≈5K)
-   └─ aggregate keys=[x.k] aggs=[count_0=count, sum_0=sum] (rows≈5 cost≈4.9K)
-      └─ join left [x.k = y.k] (rows≈5 cost≈4.7K)
-         ├─ project (x.k) (rows≈5 cost≈120)
-         │  └─ source t AS t (rows≈5 cost≈40)
-         └─ project (y.id, y.k) (rows≈5 cost≈160)
-            └─ source t AS t_1 (rows≈5 cost≈60)
+└─ project (k, c, s)
+   └─ aggregate keys=[x.k] aggs=[count_0=count, sum_0=sum]
+      └─ join left [x.k = y.k]
+         ├─ project (x.k)
+         │  └─ source t AS t
+         └─ project (y.id, y.k)
+            └─ source t AS t_1

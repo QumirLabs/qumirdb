@@ -1,3 +1,3 @@
 sort [id asc]
-└─ project (id, m, c) (rows≈6 cost≈96)
-   └─ source t AS t (rows≈6 cost≈24)
+└─ project (id, m, c)
+   └─ source t AS t

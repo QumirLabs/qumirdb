@@ -3,4 +3,4 @@ sort [g asc, r asc, id asc]
    └─ project (x.g, x.i, x.id, x.r)
       └─ filter (>= w_0 80)
          └─ window partition=[big.g] order=[big.i asc] fns=[w_0=rank]
-            └─ source big AS big (rows≈400 cost≈9.6K)
+            └─ source big AS big

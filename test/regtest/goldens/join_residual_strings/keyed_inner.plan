@@ -1,5 +1,5 @@
-project (k, s) (rows≈1 cost≈4.7K)
-└─ join inner [sb.k = sa.k, sb.s = __join_expr_0__] (rows≈1 cost≈4.7K)
-   ├─ source sb AS sb (rows≈6 cost≈144)
-   └─ project (sa.k, __join_expr_0__) (rows≈4 cost≈192)
-      └─ source sa AS sa (rows≈4 cost≈96)
+project (k, s)
+└─ join inner [sb.k = sa.k, sb.s = __join_expr_0__]
+   ├─ source sb AS sb
+   └─ project (sa.k, __join_expr_0__)
+      └─ source sa AS sa

@@ -1,8 +1,8 @@
 sort [g asc]
-└─ project (g, values_count) (rows≈5 cost≈6.1K)
-   └─ project (p.g, count_0) (rows≈5 cost≈6K)
-      └─ aggregate keys=[p.g] aggs=[count_0=sum] (rows≈5 cost≈5.9K)
-         └─ join right [m.k = p.k] (rows≈8 cost≈5.8K)
-            ├─ aggregate keys=[m.k] aggs=[__join_count_0__=count] (rows≈2 cost≈1.2K)
-            │  └─ source matches AS m (rows≈38 cost≈608)
-            └─ source preserved AS p (rows≈8 cost≈128)
+└─ project (g, values_count)
+   └─ project (p.g, count_0)
+      └─ aggregate keys=[p.g] aggs=[count_0=sum]
+         └─ join right [m.k = p.k]
+            ├─ aggregate keys=[m.k] aggs=[__join_count_0__=count]
+            │  └─ source matches AS m
+            └─ source preserved AS p

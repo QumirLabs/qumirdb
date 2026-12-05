@@ -426,7 +426,7 @@ TEST(RegSuiteInfrastructure, NoManifestRejectsUnknownFixtureTable) {
 TEST(RegSuiteInfrastructure, PlanOnlyKeepsRealSchemasAndDoesNotReadOrCanonizeResults) {
     TCaseDirectory dir;
     dir.Write("suite.json", R"({
-        "version":1,"execute":false,
+        "version":1,"execute":false,"estimates":true,
         "fixtures":{"data":{"json":"table.json"}},
         "tables":{"t":"data"},"variants":["single","threaded"],
         "cases":{"query.sql":{}}
@@ -450,6 +450,25 @@ TEST(RegSuiteInfrastructure, PlanOnlyKeepsRealSchemasAndDoesNotReadOrCanonizeRes
     const auto checked = NRegTest::CheckCase(tests[0], false);
     EXPECT_TRUE(checked.Plan.Matches);
     EXPECT_FALSE(checked.Result);
+}
+
+// The plan prints estimates only with "estimates": true, as in the test above.
+TEST(RegSuiteInfrastructure, PlanOmitsEstimatesByDefault) {
+    TCaseDirectory dir;
+    auto manifest = [](std::string_view estimates) {
+        return R"({"version":1,"execute":false,)" + std::string(estimates) + R"(
+            "fixtures":{"data":{"json":"table.json"}},
+            "tables":{"t":"data"},"variants":["single"],
+            "cases":{"query.sql":{}}})";
+    };
+    dir.Write("suite.json", manifest(""));
+    const auto tests = dir.Collect();
+    NRegTest::PrepareCases(tests);
+    const auto result = NRegTest::CheckCase(tests.at(0), true);
+    EXPECT_NE(result.Plan.Actual.find("source t"), std::string::npos);
+    EXPECT_EQ(result.Plan.Actual.find("rows≈"), std::string::npos);
+    dir.Write("suite.json", manifest(R"("estimates":1,)"));
+    EXPECT_THROW(dir.Collect(), std::runtime_error);
 }
 
 std::string ErrorManifest(std::string_view options) {

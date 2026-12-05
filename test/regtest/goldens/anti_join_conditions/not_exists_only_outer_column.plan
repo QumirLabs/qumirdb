@@ -1,4 +1,4 @@
-project (id) (rows≈1 cost≈4.2K)
-└─ join left_anti residual (== |t.a| 1) (rows≈1 cost≈4.2K)
-   ├─ source t AS t (rows≈4 cost≈64)
-   └─ source s AS s (rows≈5 cost≈5)
+project (id)
+└─ join left_anti residual (== |t.a| 1)
+   ├─ source t AS t
+   └─ source s AS s

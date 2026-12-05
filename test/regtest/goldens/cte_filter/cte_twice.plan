@@ -1,12 +1,12 @@
 cte #0 (materialized, ×2):
-project (k, v) (rows≈215 cost≈13K)
-└─ filter (> |r.v| 0) (rows≈215 cost≈9.6K)
-   └─ source r AS r (rows≈300 cost≈4.8K)
+project (k, v)
+└─ filter (> |r.v| 0)
+   └─ source r AS r
 main:
-project (k, v) (rows≈184 cost≈52.8K)
-└─ join inner [y.k = x.k, y.v = x.v] (rows≈184 cost≈49.8K)
-   ├─ project (y.k, y.v) (rows≈215 cost≈16.5K)
+project (k, v)
+└─ join inner [y.k = x.k, y.v = x.v]
+   ├─ project (y.k, y.v)
    │  └─ cte-consumer #0 (×2)
-   └─ project (x.k, x.v) (rows≈107 cost≈18.2K)
-      └─ filter (! (call qdb_is_null k)) (rows≈107 cost≈16.5K)
+   └─ project (x.k, x.v)
+      └─ filter (! (call qdb_is_null k))
          └─ cte-consumer #0 (×2)

@@ -1,7 +1,7 @@
-project (cv) (rows≈1 cost≈10.7K)
-└─ join left_anti [c.ck = o.ok] (rows≈1 cost≈10.7K)
-   ├─ source c AS c (rows≈8 cost≈128)
-   └─ join inner [p.pk = o.flag] (rows≈40 cost≈6.1K)
-      ├─ filter (> |p.pv| 0) (rows≈4 cost≈192)
-      │  └─ source p AS p row-groups (> |p.pv| 0) (rows≈6 cost≈96)
-      └─ source o AS o (rows≈20 cost≈320)
+project (cv)
+└─ join left_anti [c.ck = o.ok]
+   ├─ source c AS c
+   └─ join inner [p.pk = o.flag]
+      ├─ filter (> |p.pv| 0)
+      │  └─ source p AS p row-groups (> |p.pv| 0)
+      └─ source o AS o
