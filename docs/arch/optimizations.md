@@ -817,6 +817,14 @@ that byte with `memchr`, skipping positions where the match cannot resume.
 An underscore can consume any byte, so the matcher tries each position
 when an underscore follows the `%`.
 
+### 4.13 Reuse of large kernel blocks
+
+Hash table slots, rowset buffers and other kernel blocks of 64 KiB and more
+are freed into the size-classed free lists of the worker and reused by later
+tasks and stages on it, instead of being unmapped while other workers run. A
+run's caches keep at most half of physical memory and end with the run. See
+[scheduler_runtime.md](scheduler_runtime.md#execution-context-and-allocation-ownership).
+
 ## 5. Helpers that are not optimizations
 
 - `TConstFolder` is a helper, not a pipeline pass. UNION ALL pushdown uses it

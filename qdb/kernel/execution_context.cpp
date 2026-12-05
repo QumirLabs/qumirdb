@@ -1,5 +1,7 @@
 #include <qdb/kernel/execution_context.h>
 
+#include <qdb/kernel/block_cache.h>
+
 #include <cassert>
 #include <cstdlib>
 #include <limits>
@@ -14,6 +16,12 @@ thread_local TExecutionContext* CurrentContext = nullptr;
 TKernelHeap* CurrentHeap() noexcept {
     return CurrentContext
         ? CurrentContext->Heap
+        : nullptr;
+}
+
+TBlockCache* CurrentBlocks() noexcept {
+    return CurrentContext
+        ? CurrentContext->Blocks
         : nullptr;
 }
 
@@ -37,11 +45,31 @@ TKernelHeap::TBlock* TKernelHeap::NewBlock(size_t size) noexcept {
     if (size > std::numeric_limits<size_t>::max() - sizeof(TBlock)) {
         return nullptr;
     }
-    auto* memory = std::malloc(sizeof(TBlock) + size);
+    const size_t bytes = sizeof(TBlock) + size;
+    void* memory = nullptr;
+    if (!TBlockCache::Takes(bytes)) {
+        memory = std::malloc(bytes);
+    } else if (auto* blocks = CurrentBlocks()) {
+        memory = blocks->Allocate(bytes);
+    } else {
+        memory = std::malloc(TBlockCache::Capacity(bytes));
+    }
     if (!memory) {
         return nullptr;
     }
     return new (memory) TBlock{.Size = size};
+}
+
+// The freeing thread's cache takes the block: a worker is the only user of its
+// cache. Other threads, and frees outside a task, return it to the OS.
+void TKernelHeap::DeleteBlock(TBlock* block) noexcept {
+    const size_t bytes = sizeof(TBlock) + block->Size;
+    auto* blocks = CurrentBlocks();
+    if (blocks && TBlockCache::Takes(bytes)) {
+        blocks->Release(block, bytes);
+    } else {
+        std::free(block);
+    }
 }
 
 void* TKernelHeap::AllocateUnowned(size_t size) noexcept {
@@ -87,10 +115,10 @@ void TKernelHeap::Free(void* ptr) noexcept {
     auto* block = static_cast<TBlock*>(ptr) - 1;
     auto* owner = block->Owner;
     if (!owner) {
-        std::free(block);
+        DeleteBlock(block);
     } else if (owner == CurrentHeap()) {
         owner->Unlink(block);
-        std::free(block);
+        DeleteBlock(block);
     } else {
         auto* head = owner->Returned_.load(std::memory_order_relaxed);
         do {
@@ -121,7 +149,7 @@ void TKernelHeap::Collect() noexcept {
     while (block) {
         auto* next = block->ReturnedNext;
         Unlink(block);
-        std::free(block);
+        DeleteBlock(block);
         block = next;
     }
 }
@@ -131,7 +159,7 @@ void TKernelHeap::Reset() noexcept {
     while (Head_) {
         auto* block = Head_;
         Head_ = block->Next;
-        std::free(block);
+        DeleteBlock(block);
     }
     Bytes_ = 0;
 }

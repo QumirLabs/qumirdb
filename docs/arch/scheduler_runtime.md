@@ -77,11 +77,38 @@ processor, port, and callback.
 The scheduler never executes the same task concurrently, so its heap's list of
 live allocations has one writer. Allocation headers contain their owner and
 intrusive list links; tracking uses neither a pointer map nor an extra
-allocation for each record. Tracking adds no lock to local allocation and free;
-the backing allocator is still `malloc`/`free`. A free
-from another task reads the allocation's original owner and sends the block
-to that owner's MPSC return queue with an atomic push. The owner drains this
-queue when pinned, when allocating, and before unpinning.
+allocation for each record. Tracking adds no lock to local allocation and free.
+A free from another task reads the allocation's original owner and sends the
+block to that owner's MPSC return queue with an atomic push. The owner drains
+this queue when pinned, when allocating, and before unpinning.
+
+Small blocks come from `malloc`. Blocks of 64 KiB and more come from the
+worker's block cache: segregated free lists, four size classes per power of two
+(Wilson et al., [Dynamic storage allocation: a survey and critical
+review](https://doi.org/10.1007/3-540-60368-9_19), 1995). A freed large block
+goes to the list of its class instead of back to the system: unmapping it would
+hold the address-space lock for writing and stall the page faults of every
+other worker. The next allocation of that class on the worker, by any task,
+takes it again. This covers the tables a stage destroys at its end, the slots a
+rehash leaves, and the buffers of a released rowset.
+
+The cache belongs to the worker, not to the task: tasks of the next stage run on
+the same workers and reuse what the previous stage freed, while a task's own
+freelist would keep blocks the task never needs again. Only the worker's thread
+touches its cache, so it takes no lock. A block always goes to the cache of the
+thread that frees it: its own task frees it directly, another task sends it
+through the owner's return queue and the owner's worker collects it, and a
+rowset buffer goes to the worker that releases the rowset. A free outside a
+task returns the block to the system. Every large block is allocated at the
+full size of its class, so any cache can take it. Reused memory is not cleared:
+like `malloc`, the allocator promises no contents, and kernels initialize what
+they read.
+
+The caches of a run keep at most half of physical memory, split evenly among
+its workers. A miss first returns the worker's retained blocks of other
+classes, the largest first, so what a worker keeps turns into what it needs
+instead of adding to the footprint. The caches end with the run, so a process
+keeps no freed blocks between queries.
 
 Materialized rowsets use a faster ownership transfer. Before publishing a
 rowset, the producer detaches every buffer in its owners list from the task
