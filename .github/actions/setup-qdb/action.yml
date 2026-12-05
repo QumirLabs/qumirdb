@@ -1,0 +1,74 @@
+name: Build QumirDB
+description: Install the dependencies, configure and build QumirDB with the tests.
+
+inputs:
+  cmake-args:
+    description: Extra arguments for the cmake configure step
+    default: ''
+  store-cache:
+    description: Whether this run saves the ccache cache
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+  - name: Set up Node.js
+    uses: actions/setup-node@v4
+    with:
+      node-version: '24'
+  - name: Checkout submodules
+    shell: bash
+    run: git submodule update --init --recursive
+  - name: Install Arrow apt source
+    shell: bash
+    run: |
+      sudo apt-get install -y ca-certificates lsb-release wget
+      CODENAME=$(lsb_release --codename --short)
+      wget "https://apache.jfrog.io/artifactory/arrow/ubuntu/apache-arrow-apt-source-latest-${CODENAME}.deb"
+      sudo apt-get install -y "./apache-arrow-apt-source-latest-${CODENAME}.deb"
+  - name: apt-get update
+    shell: bash
+    run: sudo apt-get update
+  - name: Install packages
+    shell: bash
+    run: |
+      # A slow mirror can stall the download for tens of minutes. Each retry
+      # keeps the packages that were already fetched.
+      for attempt in 1 2 3; do
+        sudo timeout 300 apt-get install -y ccache cmake ninja-build pkg-config llvm-22-dev lld libgtest-dev libarrow-dev libparquet-dev libreadline-dev liburing-dev g++-16 && exit 0
+        sudo dpkg --configure -a || true
+      done
+      exit 1
+  - name: Set up ccache
+    uses: Chocobo1/setup-ccache-action@a4d08616f5b614053bce228ddf881592f69d61d4 # v1.5.9
+    with:
+      install_ccache: false
+      update_packager_index: false
+      prepend_symlinks_to_path: false
+      # Only pushes to master save the cache; pull requests restore it.
+      store_cache: ${{ inputs.store-cache == 'true' }}
+      remove_stale_cache: false
+      ccache_options: |
+        max_size=2G
+  - name: Configure
+    shell: bash
+    run: |
+      cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+        -DLLVM_DIR="$(llvm-config-22 --cmakedir)" \
+        -DCMAKE_PREFIX_PATH="$(llvm-config-22 --prefix)" \
+        -DCMAKE_CXX_COMPILER=g++-16 \
+        -DCMAKE_C_COMPILER=gcc-16 \
+        -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+        -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+        -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+        -DQDB_LLVM_LINK_SHARED=ON \
+        -DQDB_BUILD_TESTS=ON \
+        -DQDB_BUILD_DAEMON=ON \
+        -DQDB_JIT_CACHE_DIR="$GITHUB_WORKSPACE/build/jit-cache" \
+        ${{ inputs.cmake-args }}
+  - name: Build
+    shell: bash
+    run: cmake --build build
+  - name: Install Rust LLVM 22 toolchain
+    shell: bash
+    run: rustup toolchain install 1.98.1 --profile minimal --component rust-src

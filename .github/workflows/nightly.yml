@@ -1,0 +1,70 @@
+name: Nightly regression variants
+
+on:
+  schedule:
+  - cron: "23 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  variants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    outputs:
+      failed: ${{ steps.failed.outputs.tests }}
+
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/setup-qdb
+      with:
+        cmake-args: -DQDB_TEST_REG_VARIANTS=ON
+    - name: Test
+      env:
+        RUSTUP_TOOLCHAIN: 1.98.1
+      run: ctest --test-dir build -L variant -j "$(nproc)" --output-on-failure
+    - name: List failed tests
+      id: failed
+      if: failure()
+      run: |
+        # ctest lists "<number>:<name>" per failed test; empty when the build failed.
+        log=build/Testing/Temporary/LastTestsFailed.log
+        tests=$( [ -f "$log" ] && cut -d: -f2 "$log" | paste -sd, - || true )
+        echo "tests=$tests" >> "$GITHUB_OUTPUT"
+
+  report:
+    needs: variants
+    # failure() is false when the test job is cancelled by its timeout (a hang).
+    if: ${{ always() && (needs.variants.result == 'failure' || needs.variants.result == 'cancelled') }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+    - name: Report the failure in the nightly issue
+      env:
+        FAILED: ${{ needs.variants.outputs.failed }}
+        RESULT: ${{ needs.variants.result }}
+      run: |
+        run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs?status=success&per_page=1" \
+          --jq '.workflow_runs[0].head_sha // "none"')
+        {
+          echo "Run: $run_url"
+          echo "Result: $RESULT (cancelled means a timeout, a hang, or a manual cancel)"
+          echo "Tested SHA: $GITHUB_SHA"
+          echo "Failed tests: ${FAILED:-none listed (the build or the setup failed)}"
+          echo "Last green run SHA: $green"
+        } > body.md
+        gh label create nightly --color D93F0B \
+          --description "The nightly regression variants failed" 2>/dev/null || true
+        issue=$(gh issue list --label nightly --state open --json number --jq '.[0].number // empty')
+        if [ -n "$issue" ]; then
+          gh issue comment "$issue" --body-file body.md
+        else
+          gh issue create --label nightly --title "Nightly regression variants failed" --body-file body.md
+        fi
