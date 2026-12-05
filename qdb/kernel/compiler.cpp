@@ -3384,7 +3384,7 @@ TJoinKernels TKernelCompiler::CompileJoin(
                 columnType, rowSetType, stringViewType);
         }
 
-        // Program order follows BuildGenericAggregateProgramAst: type decls,
+        // Program order follows BuildGenericAggregateFusedProgramAst: type decls,
         // string ops (callees of the key-ops overloads), per-key overloads
         // (rh_hash / rh_key_equal / key_owned_bytes / key_clone_owned), the
         // generic dual-key HashTable helpers they instantiate, then the join

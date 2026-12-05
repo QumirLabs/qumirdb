@@ -219,17 +219,6 @@ ParseFunctionLibrary(
     return result;
 }
 
-NQumir::NAst::TExprPtr MergeKernelLibrary(
-    std::vector<NQumir::NAst::TExprPtr> library,
-    NQumir::NAst::TExprPtr entry)
-{
-    using namespace NQumir;
-    using namespace NQumir::NAst;
-
-    library.push_back(std::move(entry));
-    return NQumir::MakeIntrusive<TBlockExpr>(TLocation{}, std::move(library));
-}
-
 std::expected<NQumir::NAst::TExprPtr, NQumir::TError>
 BuildFilterProgramAst(
     NQumir::NAst::TTypeFactory& types,
@@ -264,141 +253,6 @@ BuildFilterProgramAst(
     }
 
     return entry;
-}
-
-std::expected<NQumir::NAst::TExprPtr, NQumir::TError>
-BuildGenericAggregateProgramAst(
-    TQueryModules& modules,
-    const NQumir::NAst::TStructType& inputType,
-    const TAggregateKeyDescriptor& key,
-    const TAggReducerLayout& layout,
-    NQumir::NAst::TTypePtr columnType,
-    NQumir::NAst::TTypePtr rowSetType,
-    NQumir::NAst::TTypePtr hashTableType)
-{
-    auto& types = modules.Types();
-    std::vector<NQumir::NAst::TExprPtr> stmts;
-    if (!key.LookupTypeName.empty()) {
-        stmts.push_back(NQumir::MakeIntrusive<NQumir::NAst::TTypeDeclStmt>(
-            NQumir::TLocation{}, key.LookupType));
-    }
-    if (!key.StoredTypeName.empty()) {
-        stmts.push_back(NQumir::MakeIntrusive<NQumir::NAst::TTypeDeclStmt>(
-            NQumir::TLocation{}, key.StoredType));
-    } else if (NQumir::NAst::TMaybeType<NQumir::NAst::TNamedType>(key.KeyType)) {
-        stmts.push_back(NQumir::MakeIntrusive<NQumir::NAst::TTypeDeclStmt>(
-            NQumir::TLocation{}, key.KeyType));
-    }
-
-    if (key.HasDistinctLookupType()) {
-        auto stringOperations = modules.KernelLibrary("aggregation", "string_ops.oz");
-        if (!stringOperations) {
-            return std::unexpected(NQumir::TError(
-                "string_ops.oz: " + stringOperations.error().ToString()));
-        }
-        stmts.insert(
-            stmts.end(), stringOperations->begin(), stringOperations->end());
-    }
-    if (auto error = AddStringReducerLibrary(modules, stmts, layout)) {
-        return std::unexpected(*error);
-    }
-    auto keyOperations = GenKeyOperationFunDecls(types, key);
-    stmts.insert(stmts.end(), keyOperations.begin(), keyOperations.end());
-    auto ownership = GenKeyOwnershipFunDecls(types, key);
-    stmts.insert(stmts.end(), ownership.begin(), ownership.end());
-    auto reducerDecls = GenReducerFunDecls(types, layout);
-    stmts.insert(stmts.end(), reducerDecls.begin(), reducerDecls.end());
-    stmts.push_back(GenApplyReducersFunDecl(types, layout));
-
-    auto swissGroup = modules.KernelLibrary("aggregation", "swiss_group.oz");
-    if (!swissGroup) {
-        return std::unexpected(NQumir::TError(
-            "swiss_group.oz: " + swissGroup.error().ToString()));
-    }
-    stmts.insert(stmts.end(), swissGroup->begin(), swissGroup->end());
-
-    auto arenaLifecycle = modules.KernelLibrary("aggregation", "owned_arena_lifecycle.oz");
-    if (!arenaLifecycle) {
-        return std::unexpected(NQumir::TError(
-            "owned_arena_lifecycle.oz: " +
-            arenaLifecycle.error().ToString()));
-    }
-    stmts.insert(stmts.end(), arenaLifecycle->begin(), arenaLifecycle->end());
-
-    auto lifecycle = modules.KernelLibrary(
-        "aggregation", "aggregation_hashtable_generic.oz",
-        {"rh_lookup_slot", "rh_insert_displace", "aht_rehash", "aht_update"});
-    if (!lifecycle) {
-        return std::unexpected(NQumir::TError(
-            "aggregation_hashtable_generic.oz: " +
-            lifecycle.error().ToString()));
-    }
-    stmts.insert(stmts.end(), lifecycle->begin(), lifecycle->end());
-
-    for (const char* name : {"owned_blocks.oz", "robin_hood_dual_key.oz"}) {
-        auto parsed = modules.KernelLibrary("aggregation", name);
-        if (!parsed) {
-            return std::unexpected(NQumir::TError(
-                std::string(name) + ": " + parsed.error().ToString()));
-        }
-        stmts.insert(stmts.end(), parsed->begin(), parsed->end());
-    }
-
-    auto entry = GenGenericAggregateDispatchAst(
-        types, inputType, key, layout, std::move(columnType),
-        std::move(rowSetType), std::move(hashTableType));
-    auto block = NQumir::NAst::TMaybeNode<NQumir::NAst::TBlockExpr>(entry);
-    if (!block || block.Cast()->Stmts.size() != 1) {
-        return std::unexpected(NQumir::TError(
-            "generic aggregate dispatch generator returned an invalid entry block"));
-    }
-    stmts.push_back(block.Cast()->Stmts.front());
-    return NQumir::MakeIntrusive<NQumir::NAst::TBlockExpr>(
-        NQumir::TLocation{}, std::move(stmts));
-}
-
-std::expected<NQumir::NAst::TExprPtr, NQumir::TError>
-BuildGenericAggregateFinalizeProgramAst(
-    TQueryModules& modules,
-    const TAggregateKeyDescriptor& key,
-    const TAggReducerLayout& layout,
-    NQumir::NAst::TTypePtr hashTableType,
-    NQumir::NAst::TTypePtr columnType)
-{
-    auto& types = modules.Types();
-    auto parsed = modules.KernelLibrary("aggregation", "aggregation_finalize_states.oz");
-    if (!parsed) {
-        return std::unexpected(NQumir::TError(
-            "aggregation_finalize_states.oz: " + parsed.error().ToString()));
-    }
-    if (key.HasDistinctLookupType()) {
-        auto stringOperations = modules.KernelLibrary("aggregation", "string_ops.oz");
-        if (!stringOperations) {
-            return std::unexpected(NQumir::TError(
-                "string_ops.oz: " + stringOperations.error().ToString()));
-        }
-        parsed->insert(parsed->end(),
-            stringOperations->begin(), stringOperations->end());
-    }
-    if (auto error = AddStringReducerLibrary(modules, *parsed, layout)) {
-        return std::unexpected(*error);
-    }
-    auto entry = GenGenericAggregateFinalizeAst(
-        types, key, layout, std::move(hashTableType), std::move(columnType));
-    auto block = NQumir::NAst::TMaybeNode<NQumir::NAst::TBlockExpr>(entry);
-    if (!block || block.Cast()->Stmts.size() != 1) {
-        return std::unexpected(NQumir::TError(
-            "generic aggregate finalize generator returned an invalid entry block"));
-    }
-    if (!key.StoredTypeName.empty() ||
-        NQumir::NAst::TMaybeType<NQumir::NAst::TNamedType>(key.KeyType)) {
-        parsed->insert(parsed->begin(),
-            NQumir::MakeIntrusive<NQumir::NAst::TTypeDeclStmt>(
-                NQumir::TLocation{}, key.KeyType));
-    }
-    parsed->push_back(block.Cast()->Stmts.front());
-    return NQumir::MakeIntrusive<NQumir::NAst::TBlockExpr>(
-        NQumir::TLocation{}, std::move(*parsed));
 }
 
 std::expected<NQumir::NAst::TExprPtr, NQumir::TError>
@@ -536,35 +390,6 @@ BuildGenericAggregateFusedProgramAst(
     }
 
     return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(stmts));
-}
-
-std::expected<NQumir::NAst::TExprPtr, NQumir::TError>
-BuildGenericAggregateMeasureProgramAst(
-    TQueryModules& modules,
-    const TAggregateKeyDescriptor& key,
-    const TAggReducerLayout& layout,
-    NQumir::NAst::TTypePtr hashTableType)
-{
-    auto& types = modules.Types();
-    std::vector<NQumir::NAst::TExprPtr> stmts;
-    if (auto error = AddStringReducerLibrary(modules, stmts, layout)) {
-        return std::unexpected(*error);
-    }
-    if (!key.StoredTypeName.empty() ||
-        NQumir::NAst::TMaybeType<NQumir::NAst::TNamedType>(key.StoredType)) {
-        stmts.push_back(NQumir::MakeIntrusive<NQumir::NAst::TTypeDeclStmt>(
-            NQumir::TLocation{}, key.StoredType));
-    }
-    auto entry = GenGenericAggregateMeasureAst(
-        types, key, layout, std::move(hashTableType));
-    auto block = NQumir::NAst::TMaybeNode<NQumir::NAst::TBlockExpr>(entry);
-    if (!block || block.Cast()->Stmts.size() != 1) {
-        return std::unexpected(NQumir::TError(
-            "generic aggregate measure generator returned an invalid entry block"));
-    }
-    stmts.push_back(block.Cast()->Stmts.front());
-    return NQumir::MakeIntrusive<NQumir::NAst::TBlockExpr>(
-        NQumir::TLocation{}, std::move(stmts));
 }
 
 } // namespace NKernel

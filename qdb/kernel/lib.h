@@ -60,19 +60,12 @@ BuildJoinDualKeyLibrary(TQueryModules& modules);
 // Parses `source` as a top-level (block (fun ...) ...) and returns its
 // FunDecl statements, in order.
 // The result is unresolved/unannotated, like GenFilterKernelAst's output:
-// callers merge it with a generated entry point via MergeKernelLibrary and
-// pass the combined block to TLLVMRunner::CompileKernelAst, which resolves
-// and lowers everything together.
+// callers combine it with a generated entry point into one block and
+// pass it to TLLVMRunner::CompileKernelAst, which resolves and lowers everything together.
 std::expected<std::vector<NQumir::NAst::TExprPtr>, NQumir::TError>
 ParseFunctionLibrary(
     NQumir::NAst::TTypeFactory& types,
     const std::string& source);
-
-// Builds (block <library...> <entry>). Callers select the compiled entry point
-// explicitly by its source function name.
-NQumir::NAst::TExprPtr MergeKernelLibrary(
-    std::vector<NQumir::NAst::TExprPtr> library,
-    NQumir::NAst::TExprPtr entry);
 
 std::expected<NQumir::NAst::TExprPtr, NQumir::TError>
 BuildFilterProgramAst(
@@ -83,35 +76,6 @@ BuildFilterProgramAst(
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
     NQumir::NAst::TTypePtr stringViewType);
-
-// Composes one generic aggregation update program in dependency order:
-// key operations, reducers, generic rehash/table libraries, then the named
-// dispatch entry. The returned AST is unresolved and must be compiled with
-// AllowOverloads=true and explicit entry name "agg_dispatch".
-std::expected<NQumir::NAst::TExprPtr, NQumir::TError>
-BuildGenericAggregateProgramAst(
-    TQueryModules& modules,
-    const NQumir::NAst::TStructType& inputType,
-    const TAggregateKeyDescriptor& key,
-    const TAggReducerLayout& layout,
-    NQumir::NAst::TTypePtr columnType,
-    NQumir::NAst::TTypePtr rowSetType,
-    NQumir::NAst::TTypePtr hashTableType);
-
-std::expected<NQumir::NAst::TExprPtr, NQumir::TError>
-BuildGenericAggregateFinalizeProgramAst(
-    TQueryModules& modules,
-    const TAggregateKeyDescriptor& key,
-    const TAggReducerLayout& layout,
-    NQumir::NAst::TTypePtr hashTableType,
-    NQumir::NAst::TTypePtr columnType = nullptr);
-
-std::expected<NQumir::NAst::TExprPtr, NQumir::TError>
-BuildGenericAggregateMeasureProgramAst(
-    TQueryModules& modules,
-    const TAggregateKeyDescriptor& key,
-    const TAggReducerLayout& layout,
-    NQumir::NAst::TTypePtr hashTableType);
 
 // One program with aggregate update/finalize entries sharing a single copy of
 // the type decls and libraries. Internal measure/finalize helpers stay in the
