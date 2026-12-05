@@ -113,7 +113,7 @@ or in the wiki; architectural chapters should explain the algorithms themselves.
 | Runtime filters | `qdb/plan/passes/runtime_filters.cpp`, `qdb/exec/runtime_filter.cpp`, `qdb/kernel/join/runtime_filter.oz` |
 | Parquet scans and late lookup | `qdb/io/parquet/source.cpp`, `qdb/io/parquet/row_reader.cpp`, `qdb/plan/passes/late_materialization.cpp` |
 | Execution-plan export and browser dispatch | `qdb/exec/plan_builder.cpp`, `bin/plan_export.cpp`, `service/static/` |
-| Regression tests and focused operator tests | `test/test_reg.cpp`, `test/test_aggregate.cpp`, `test/test_join_kernel.cpp`, `test/test_join_exec.cpp` |
+| Regression tests and focused operator tests | `test/test_reg.cpp`, `test/test_aggregate.cpp`, `test/test_join_kernel.cpp` |
 
 ## Building and running qdb
 
