@@ -821,7 +821,7 @@ TEST(IOTest, SinksPrintEveryValueKind) {
         "NULL |                 NULL |                            NULL |    NULL | NULL       | NULL       |   NULL |                             NULL | NULL  | NULL  | ?\n");
 }
 
-// A scan reads decimal columns itself (TDecimalColumnScan): INT32, INT64 and
+// A scan reads decimal columns itself (TParquetColumnScan): INT32, INT64 and
 // FIXED_LEN_BYTE_ARRAY decimals with NULLs come out at their storage width, also
 // when a batch spans several row groups.
 TEST(IOTest, ScanDecimalColumnsInTheirStorage) {
@@ -1036,6 +1036,152 @@ TEST(IOTest, ScanDecimalPagesOfEveryPhysicalType) {
                 }
             }
             EXPECT_EQ(mismatches, 0) << label;
+        }
+    }
+}
+
+// String columns are read by the column scan: STRING with 32-bit and LARGE_STRING with 64-bit
+// offsets, REQUIRED and with NULLs, from dictionary pages that fall back to PLAIN, PLAIN v1 and v2
+// pages, and DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY pages (whose decoder hands out pointers
+// into its own buffer). Values are empty, 1 to 23 bytes long and longer than a page; a row group
+// is all NULL (all empty when REQUIRED). With an Arrow column beside it, a batch crosses row groups
+// and ends inside a page; alone, every row group is a batch.
+TEST(IOTest, ScanStringPagesOfEveryLayout) {
+    constexpr int64_t rows = 300007;
+    const std::vector<int64_t> rowGroupEnds = {120000, 150000, rows};
+    struct TEncoding {
+        std::string Name;
+        bool Dictionary;
+        // The encoding of the data pages that are not dictionary-encoded.
+        parquet::Encoding::type Values;
+        parquet::ParquetDataPageVersion Version;
+    };
+    for (const auto& type : {arrow::utf8(), arrow::large_utf8()}) {
+        for (const bool nullable : {true, false}) {
+            auto expected = [&](int64_t row) -> std::optional<std::string> {
+                const bool middleGroup = row >= rowGroupEnds[0] && row < rowGroupEnds[1];
+                if (nullable && (middleGroup || row % 13 == 5)) {
+                    return std::nullopt;
+                }
+                if (middleGroup || row % 17 == 3) {
+                    return std::string();
+                }
+                if (row % 50021 == 7) {
+                    return std::string(100000 + row % 100, static_cast<char>('a' + row % 26));
+                }
+                return row % 5 == 0
+                    ? "row-" + std::to_string(row)
+                    : std::string(1 + row % 23, static_cast<char>('a' + row % 7));
+            };
+            for (const auto& encoding : std::vector<TEncoding>{
+                {"dictionary", true, parquet::Encoding::PLAIN, parquet::ParquetDataPageVersion::V1},
+                {"plain", false, parquet::Encoding::PLAIN, parquet::ParquetDataPageVersion::V1},
+                {"plain v2", false, parquet::Encoding::PLAIN, parquet::ParquetDataPageVersion::V2},
+                {"delta length", false, parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY, parquet::ParquetDataPageVersion::V1},
+                {"delta v2", false, parquet::Encoding::DELTA_BYTE_ARRAY, parquet::ParquetDataPageVersion::V2},
+            }) {
+                const std::string label = type->ToString() + (nullable ? " nullable " : " required ") + encoding.Name;
+                const std::string path = "/tmp/test_io_qdb_string_pages.parquet";
+                {
+                    auto schema = arrow::schema({
+                        arrow::field("s", type, nullable),
+                        arrow::field("i", arrow::int64(), false),
+                    });
+                    parquet::WriterProperties::Builder properties;
+                    properties.data_pagesize(1000)->write_batch_size(128)->data_page_version(encoding.Version);
+                    if (encoding.Dictionary) {
+                        properties.enable_dictionary()->dictionary_pagesize_limit(2000);
+                    } else {
+                        properties.disable_dictionary()->encoding("s", encoding.Values);
+                    }
+                    auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+                    auto writer = parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), output,
+                        properties.build(), parquet::ArrowWriterProperties::Builder().store_schema()->build()).ValueOrDie();
+                    int64_t begin = 0;
+                    for (const int64_t end : rowGroupEnds) {
+                        std::unique_ptr<arrow::ArrayBuilder> strings;
+                        ASSERT_TRUE(arrow::MakeBuilder(arrow::default_memory_pool(), type, &strings).ok());
+                        arrow::Int64Builder numbers;
+                        for (int64_t row = begin; row < end; ++row) {
+                            const auto value = expected(row);
+                            if (!value) {
+                                ASSERT_TRUE(strings->AppendNull().ok());
+                            } else if (type->id() == arrow::Type::STRING) {
+                                ASSERT_TRUE(static_cast<arrow::StringBuilder&>(*strings).Append(*value).ok());
+                            } else {
+                                ASSERT_TRUE(static_cast<arrow::LargeStringBuilder&>(*strings).Append(*value).ok());
+                            }
+                            ASSERT_TRUE(numbers.Append(row).ok());
+                        }
+                        auto table = arrow::Table::Make(schema,
+                            {strings->Finish().ValueOrDie(), numbers.Finish().ValueOrDie()});
+                        ASSERT_TRUE(writer->WriteTable(*table, end - begin).ok());
+                        begin = end;
+                    }
+                    ASSERT_TRUE(writer->Close().ok());
+                    ASSERT_TRUE(output->Close().ok());
+                }
+
+                {
+                    // With a dictionary, the high-cardinality values overflow its page limit mid-chunk.
+                    int64_t dictionaryPages = 0;
+                    int64_t valuePages = 0;
+                    auto metadata = parquet::ParquetFileReader::OpenFile(path)->metadata();
+                    for (int group = 0; group < metadata->num_row_groups(); ++group) {
+                        for (const auto& stats : metadata->RowGroup(group)->ColumnChunk(0)->encoding_stats()) {
+                            if (stats.page_type == parquet::PageType::DATA_PAGE ||
+                                stats.page_type == parquet::PageType::DATA_PAGE_V2)
+                            {
+                                (stats.encoding == encoding.Values ? valuePages : dictionaryPages) += stats.count;
+                            }
+                        }
+                    }
+                    EXPECT_EQ(dictionaryPages > 0, encoding.Dictionary) << label;
+                    EXPECT_GT(valuePages, 0) << label;
+                }
+
+                for (const auto& columns : {TColumnNames{"s", "i"}, TColumnNames{"s"}}) {
+                    const std::string read = label + (columns.size() == 2 ? " with i" : " alone");
+                    NQdb::TParquetFile file(path);
+                    auto source = file.MakeSource(std::nullopt, columns);
+                    int64_t row = 0;
+                    int64_t mismatches = 0;
+                    int64_t allNullBatches = 0;
+                    TRowSet rowSet{};
+                    while (source->Next(rowSet)) {
+                        const auto& column = rowSet.Columns[0];
+                        EXPECT_EQ(column.OffsetWidth, type->id() == arrow::Type::STRING ? 4 : 8) << read;
+                        int64_t nulls = 0;
+                        for (int64_t i = 0; i < rowSet.RowCount; ++i, ++row) {
+                            const int64_t bit = column.MaskBitOffset + i;
+                            const bool valid = !column.Mask || (column.Mask[bit / 8] >> (bit % 8) & 1);
+                            auto offset = [&](int64_t at) {
+                                return column.OffsetWidth == 4
+                                    ? int64_t{static_cast<const int32_t*>(column.Offsets)[at]}
+                                    : static_cast<const int64_t*>(column.Offsets)[at];
+                            };
+                            const auto scanned = valid
+                                ? std::optional<std::string>(std::in_place,
+                                    column.Data + offset(i) - offset(0), offset(i + 1) - offset(i))
+                                : std::nullopt;
+                            nulls += !valid;
+                            if (scanned != expected(row) && mismatches++ < 5) {
+                                ADD_FAILURE() << read << " row " << row;
+                            }
+                            if (columns.size() == 2) {
+                                EXPECT_EQ(reinterpret_cast<const int64_t*>(rowSet.Columns[1].Data)[i], row) << read;
+                            }
+                        }
+                        allNullBatches += nulls == rowSet.RowCount;
+                        NQdb::Release(&rowSet);
+                    }
+                    EXPECT_EQ(row, rows) << read;
+                    EXPECT_EQ(mismatches, 0) << read;
+                    if (nullable && columns.size() == 1) {
+                        EXPECT_EQ(allNullBatches, 1) << read;
+                    }
+                }
+            }
         }
     }
 }
