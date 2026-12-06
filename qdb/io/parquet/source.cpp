@@ -1,5 +1,5 @@
 #include <qdb/io/parquet/source.h>
-#include <qdb/io/parquet/decimal_scan.h>
+#include <qdb/io/parquet/column_scan.h>
 #include <qdb/io/parquet/decimal_storage.h>
 #include <qdb/io/parquet/row_reader.h>
 #include <qdb/io/parquet/row_id.h>
@@ -275,8 +275,8 @@ struct TParquetFileData {
     std::shared_ptr<parquet::arrow::FileReader> FileReader;
     std::shared_ptr<arrow::Schema> FileSchema;
     std::vector<std::string> FileNames;
-    // Per field: the leaf column TDecimalColumnScan reads, else -1 (read by Arrow).
-    std::vector<int> DecimalScanColumns;
+    // Per field: the leaf column TParquetColumnScan reads, else -1 (read by Arrow).
+    std::vector<int> ColumnScanColumns;
     std::vector<NScheduler::TScanRowGroup> RowGroups;
     std::vector<std::vector<TRowGroupColumnRange>> RowGroupRanges;
     TStatsPtr Stats;
@@ -364,20 +364,18 @@ void TParquetFileData::Open()
     }
 
     const auto& manifest = FileReader->manifest();
-    DecimalScanColumns.assign(static_cast<size_t>(FileSchema->num_fields()), -1);
+    ColumnScanColumns.assign(static_cast<size_t>(FileSchema->num_fields()), -1);
     for (size_t field = 0; field < manifest.schema_fields.size() &&
-        field < DecimalScanColumns.size(); ++field)
+        field < ColumnScanColumns.size(); ++field)
     {
         const auto& schemaField = manifest.schema_fields[field];
-        if (!schemaField.is_leaf()
-            || FileSchema->field(static_cast<int>(field))->type()->id() != arrow::Type::DECIMAL128)
-        {
+        if (!schemaField.is_leaf()) {
             continue;
         }
         const auto* descriptor =
             FileReader->parquet_reader()->metadata()->schema()->Column(schemaField.column_index);
-        if (TDecimalColumnScan::Supports(*descriptor)) {
-            DecimalScanColumns[field] = schemaField.column_index;
+        if (TParquetColumnScan::Supports(*descriptor, *FileSchema->field(static_cast<int>(field))->type())) {
+            ColumnScanColumns[field] = schemaField.column_index;
         }
     }
 
@@ -665,17 +663,18 @@ void TParquetSource::SelectColumns() {
             SelectedColumns_.push_back(i);
         }
     }
-    DecimalScans_.clear();
+    ColumnScans_.clear();
     for (size_t position = 0; position < SelectedColumns_.size(); ++position) {
         const int field = SelectedColumns_[position];
-        const int leaf = File_->DecimalScanColumns[static_cast<size_t>(field)];
+        const int leaf = File_->ColumnScanColumns[static_cast<size_t>(field)];
         if (leaf < 0) {
             continue;
         }
-        DecimalScans_.push_back({
+        ColumnScans_.push_back({
             .Position = position,
-            .Scan = std::make_unique<TDecimalColumnScan>(
-                *File_->FileReader->parquet_reader(), leaf, rowGroups, GetMemoryPool()),
+            .Scan = std::make_unique<TParquetColumnScan>(
+                *File_->FileReader->parquet_reader(), leaf, File_->FileSchema->field(field)->type(),
+                rowGroups, GetMemoryPool()),
         });
     }
     Reader_.reset();
@@ -685,11 +684,11 @@ void TParquetSource::SelectColumns() {
 void TParquetSource::ResetReader()
 {
     auto rowGroups = EffectiveRowGroups();
-    // Decimal columns bypass Arrow's per-value Decimal128 conversion (TDecimalColumnScan).
+    // Decimal and string columns bypass Arrow's per-value builders (TParquetColumnScan).
     std::vector<int> arrowColumns;
     for (size_t position = 0; position < SelectedColumns_.size(); ++position) {
         const int field = SelectedColumns_[position];
-        const int leaf = File_->DecimalScanColumns[static_cast<size_t>(field)];
+        const int leaf = File_->ColumnScanColumns[static_cast<size_t>(field)];
         if (leaf < 0) {
             arrowColumns.push_back(field);
         }
@@ -723,8 +722,8 @@ void TParquetSource::RefreshSchema()
     size_t nextScan = 0;
     for (size_t position = 0; position < SelectedColumns_.size(); ++position) {
         auto field = File_->FileSchema->field(SelectedColumns_[position]);
-        if (nextScan < DecimalScans_.size() && DecimalScans_[nextScan].Position == position) {
-            field = field->WithType(DecimalScans_[nextScan++].Scan->Type());
+        if (nextScan < ColumnScans_.size() && ColumnScans_[nextScan].Position == position) {
+            field = field->WithType(ColumnScans_[nextScan++].Scan->Type());
         }
         fields.push_back(std::move(field));
     }
@@ -1242,20 +1241,27 @@ bool TParquetSource::Next(TRowSet& rowSet) {
     if (!Reader_->ReadNext(&batch).ok() || !batch) {
         return false;
     }
-    if (!DecimalScans_.empty()) {
-        // The decimal columns take their positions among the columns Arrow read.
+    if (!ColumnScans_.empty()) {
+        // The scanned columns take their positions among the columns Arrow read.
         std::vector<std::shared_ptr<arrow::Array>> columns;
         columns.reserve(SelectedColumns_.size());
+        auto schema = BatchSchema_;
         int arrowColumn = 0;
         size_t nextScan = 0;
         for (size_t position = 0; position < SelectedColumns_.size(); ++position) {
-            if (nextScan < DecimalScans_.size() && DecimalScans_[nextScan].Position == position) {
-                columns.push_back(DecimalScans_[nextScan++].Scan->Read(batch->num_rows()));
+            if (nextScan < ColumnScans_.size() && ColumnScans_[nextScan].Position == position) {
+                auto column = ColumnScans_[nextScan++].Scan->Read(batch->num_rows());
+                const auto field = schema->field(static_cast<int>(position));
+                if (column->type_id() != field->type()->id()) {
+                    // A STRING read past 2 GiB comes as LARGE_STRING.
+                    schema = schema->SetField(static_cast<int>(position), field->WithType(column->type())).ValueOrDie();
+                }
+                columns.push_back(std::move(column));
             } else {
                 columns.push_back(batch->column(arrowColumn++));
             }
         }
-        batch = arrow::RecordBatch::Make(BatchSchema_, batch->num_rows(), std::move(columns));
+        batch = arrow::RecordBatch::Make(std::move(schema), batch->num_rows(), std::move(columns));
     }
     if (RowIdRequested()) {
         arrow::UInt64Builder rowIds(GetMemoryPool());

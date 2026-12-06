@@ -15,7 +15,7 @@ add_library(qumirdb
     modules/qumirdb.cpp
     modules/qumirdb_runtime.cpp
     kernel/execution_context.cpp
-    io/parquet/decimal_scan.cpp
+    io/parquet/column_scan.cpp
     io/parquet/decimal_storage.cpp
     io/parquet/source.cpp
     io/parquet/table_cache.cpp
