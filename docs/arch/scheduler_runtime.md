@@ -399,15 +399,11 @@ most 2 x (limit + 1) slots, 576 KiB) instead of 24 bytes per received hash.
 Bloom sizes are powers of two so both scalar and vector probes use a block mask
 instead of division.
 
-The Bloom filter is sized by the build estimate, about 12 bits per row, and does
-not depend on the number of build lanes: lanes never keep copies of it. oz-lang
-has no atomic operations, so lanes do not OR bits into the shared words
-directly. A lane queues each hash for the stripe of its block, one of up to
-128 ranges of blocks, and inserts a full queue of 128 hashes under that
-stripe's lock. Locks then stay uncontended, and each insert touches one stripe,
-which is the cache-friendly order of a partitioned build. In a distributed
-query each fragment sends a copy of its process's Bloom words to every fragment
-that probes the filter.
+Lanes never keep copies of the Bloom filter: a process has one per filter,
+sized by the build estimate and not by the number of build lanes. oz-lang has
+no atomic operations, so lanes queue their hashes by stripe, a range of blocks,
+and insert them under the stripe's lock. In a distributed query each fragment
+sends a copy of its process's Bloom to every fragment that probes the filter.
 
 Each probe task owns its counters, selection scratch buffers, and weak-Bloom
 pause policy. Worker migration does not move this state between tasks. Aggregate

@@ -887,6 +887,39 @@ TEST_F(RuntimeFilter, ExportKeepsTheMergeWithoutForwarding) {
     EXPECT_EQ(merged.Producers, 2u);
 }
 
+// An overflowed lane leaves its keys in the shared Bloom of the filter, which a
+// non-probing fragment does not publish: the merge takes those words, the Bloom
+// one builder makes of the lane's keys.
+TEST_F(RuntimeFilter, ExportWithoutForwardingTakesTheSharedBloom) {
+    auto filter = std::make_shared<TRuntimeFilter>(Context_, /*maxKeys=*/8, /*bloomBytes=*/4096);
+    TRuntimeFilterExport lanes(filter, /*forward=*/false, /*producers=*/2);
+    const auto overflowing = Hashes(300, 110);
+    const auto exact = Hashes(3, 111);
+    for (const auto* keys : {&overflowing, &exact}) {
+        auto builder = lanes.MakeBuilder();
+        builder.Add(*keys);
+        lanes.FinishProducer(std::move(builder).TakePartial());
+    }
+    ASSERT_TRUE(lanes.Complete());
+    EXPECT_FALSE(filter->Ready());
+
+    const auto merged = lanes.Merged();
+    EXPECT_FALSE(merged.Bloom);
+    EXPECT_TRUE(merged.ExactSetOverflowed);
+    EXPECT_EQ(merged.Hashes, exact);
+    EXPECT_EQ(merged.BuildRows, overflowing.size() + exact.size());
+    EXPECT_EQ(merged.BloomWords,
+        BloomWords(BuildPartial(/*maxKeys=*/8, /*bloomBytes=*/4096, overflowing, overflowing.size())));
+
+    // A probing fragment publishes every key from it.
+    TRuntimeFilter remote(Context_, /*maxKeys=*/8, /*bloomBytes=*/4096);
+    remote.SetProducerCount(2);
+    remote.FinishProducer(TRuntimeFilterPartial(merged));
+    ASSERT_TRUE(remote.UsesBloom());
+    ExpectContainsAll(remote, overflowing);
+    ExpectContainsAll(remote, exact);
+}
+
 TEST_F(RuntimeFilter, LocalBindingKeepsProducerAndProbeInSync) {
     TLocalRuntimeFilterBindingFactory factory;
     auto binding = factory.Create(/*id=*/7, /*producerCount=*/2,

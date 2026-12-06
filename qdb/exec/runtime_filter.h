@@ -43,10 +43,9 @@ struct TRuntimeFilterBuildState {
     int64_t Stripe = 0;
 };
 
-// The Bloom filter that every build lane of a runtime filter in one process
-// sets. A lane queues its hashes per stripe, a range of blocks, and inserts a
-// full queue under the stripe's lock: the kernel has no atomics, and one
-// insert stays within one stripe of the words.
+// The Bloom filter that all build lanes of a runtime filter in a process fill.
+// The kernel has no atomics: lanes queue hashes per stripe, a range of blocks,
+// and insert a full queue under that stripe's lock.
 class TRuntimeFilterBloom {
 public:
     // bytes rounds down to a power of two, or to 0 below one block.
@@ -266,9 +265,8 @@ private:
 };
 
 // The producer of a fragment's `producers` build lanes when other fragments
-// probe the filter: keeps the merge of their partials for the fragment's
-// runtime filter sinks and, if `forward`, also hands each partial on to `filter`.
-// The lanes build into the shared Bloom of `filter`, which the merge copies.
+// probe the filter: merges their partials, copying the Bloom they share in
+// `filter`, for the sinks and, if `forward`, also hands each partial to `filter`.
 class TRuntimeFilterExport final : public IRuntimeFilterProducer {
 public:
     TRuntimeFilterExport(std::shared_ptr<IRuntimeFilterProducer> filter, bool forward, size_t producers);
