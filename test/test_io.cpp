@@ -1041,16 +1041,19 @@ TEST(IOTest, ScanDecimalPagesOfEveryPhysicalType) {
 }
 
 // String columns are read by the column scan: STRING with 32-bit and LARGE_STRING with 64-bit
-// offsets, REQUIRED and with NULLs, from dictionary pages that fall back to PLAIN and from PLAIN
-// v1 and v2 pages. Values are empty, 1 to 23 bytes long and longer than a page; a row group is all NULL
-// (all empty when REQUIRED). With an Arrow column beside it, a batch crosses row groups and ends
-// inside a page; alone, every row group is a batch.
+// offsets, REQUIRED and with NULLs, from dictionary pages that fall back to PLAIN, PLAIN v1 and v2
+// pages, and DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY pages (whose decoder hands out pointers
+// into its own buffer). Values are empty, 1 to 23 bytes long and longer than a page; a row group
+// is all NULL (all empty when REQUIRED). With an Arrow column beside it, a batch crosses row groups
+// and ends inside a page; alone, every row group is a batch.
 TEST(IOTest, ScanStringPagesOfEveryLayout) {
     constexpr int64_t rows = 300007;
     const std::vector<int64_t> rowGroupEnds = {120000, 150000, rows};
     struct TEncoding {
         std::string Name;
         bool Dictionary;
+        // The encoding of the data pages that are not dictionary-encoded.
+        parquet::Encoding::type Values;
         parquet::ParquetDataPageVersion Version;
     };
     for (const auto& type : {arrow::utf8(), arrow::large_utf8()}) {
@@ -1071,9 +1074,11 @@ TEST(IOTest, ScanStringPagesOfEveryLayout) {
                     : std::string(1 + row % 23, static_cast<char>('a' + row % 7));
             };
             for (const auto& encoding : std::vector<TEncoding>{
-                {"dictionary", true, parquet::ParquetDataPageVersion::V1},
-                {"plain", false, parquet::ParquetDataPageVersion::V1},
-                {"plain v2", false, parquet::ParquetDataPageVersion::V2},
+                {"dictionary", true, parquet::Encoding::PLAIN, parquet::ParquetDataPageVersion::V1},
+                {"plain", false, parquet::Encoding::PLAIN, parquet::ParquetDataPageVersion::V1},
+                {"plain v2", false, parquet::Encoding::PLAIN, parquet::ParquetDataPageVersion::V2},
+                {"delta length", false, parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY, parquet::ParquetDataPageVersion::V1},
+                {"delta v2", false, parquet::Encoding::DELTA_BYTE_ARRAY, parquet::ParquetDataPageVersion::V2},
             }) {
                 const std::string label = type->ToString() + (nullable ? " nullable " : " required ") + encoding.Name;
                 const std::string path = "/tmp/test_io_qdb_string_pages.parquet";
@@ -1087,7 +1092,7 @@ TEST(IOTest, ScanStringPagesOfEveryLayout) {
                     if (encoding.Dictionary) {
                         properties.enable_dictionary()->dictionary_pagesize_limit(2000);
                     } else {
-                        properties.disable_dictionary();
+                        properties.disable_dictionary()->encoding("s", encoding.Values);
                     }
                     auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
                     auto writer = parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), output,
@@ -1117,20 +1122,22 @@ TEST(IOTest, ScanStringPagesOfEveryLayout) {
                     ASSERT_TRUE(output->Close().ok());
                 }
 
-                if (encoding.Dictionary) {
-                    // The high-cardinality values overflow the dictionary page limit mid-chunk.
+                {
+                    // With a dictionary, the high-cardinality values overflow its page limit mid-chunk.
                     int64_t dictionaryPages = 0;
-                    int64_t plainPages = 0;
+                    int64_t valuePages = 0;
                     auto metadata = parquet::ParquetFileReader::OpenFile(path)->metadata();
                     for (int group = 0; group < metadata->num_row_groups(); ++group) {
                         for (const auto& stats : metadata->RowGroup(group)->ColumnChunk(0)->encoding_stats()) {
-                            if (stats.page_type == parquet::PageType::DATA_PAGE) {
-                                (stats.encoding == parquet::Encoding::PLAIN ? plainPages : dictionaryPages) += stats.count;
+                            if (stats.page_type == parquet::PageType::DATA_PAGE ||
+                                stats.page_type == parquet::PageType::DATA_PAGE_V2)
+                            {
+                                (stats.encoding == encoding.Values ? valuePages : dictionaryPages) += stats.count;
                             }
                         }
                     }
-                    EXPECT_GT(dictionaryPages, 0) << label;
-                    EXPECT_GT(plainPages, 0) << label;
+                    EXPECT_EQ(dictionaryPages > 0, encoding.Dictionary) << label;
+                    EXPECT_GT(valuePages, 0) << label;
                 }
 
                 for (const auto& columns : {TColumnNames{"s", "i"}, TColumnNames{"s"}}) {

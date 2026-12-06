@@ -97,8 +97,38 @@ struct TNulls {
     int64_t Count = 0;
 };
 
+// Reads `rows` values in chunks of at most one page and ChunkRows rows, and marks their NULLs.
+// `reader` returns the column reader of the current row group with values left, `valuesAt(row)`
+// where the chunk starting at `row` is decoded to, and `store(row, levels, valuesRead, defLevels)`
+// takes the chunk: `valuesRead` dense values for `levels` rows.
+template <typename TDType, typename TReader, typename TValuesAt, typename TStore>
+void ReadChunks(
+    int64_t rows,
+    int16_t maxDef,
+    TReader&& reader,
+    TValuesAt&& valuesAt,
+    TNulls& nulls,
+    TStore&& store)
+{
+    std::vector<int16_t> defLevels(maxDef > 0 ? ChunkRows : 0);
+    for (int64_t row = 0; row < rows;) {
+        auto& typed = static_cast<parquet::TypedColumnReader<TDType>&>(reader());
+        int64_t valuesRead = 0;
+        const int64_t levels = typed.ReadBatch(
+            std::min(rows - row, ChunkRows),
+            maxDef > 0 ? defLevels.data() : nullptr,
+            nullptr,
+            valuesAt(row),
+            &valuesRead);
+        if (valuesRead != levels) {
+            nulls.Mark(row, defLevels.data(), maxDef, levels);
+        }
+        store(row, levels, valuesRead, defLevels.data());
+        row += levels;
+    }
+}
+
 // Reads `rows` values into `out`, decoding each raw value with `decode`; a NULL row stores zero.
-// `reader` returns the column reader of the current row group with values left.
 template <typename TDType, typename TStorage, typename TReader, typename TDecode>
 void ReadRows(
     int64_t rows,
@@ -112,29 +142,25 @@ void ReadRows(
     // INT64 at i64 storage: the page decoder writes straight into the output.
     constexpr bool direct = std::is_same_v<TValue, TStorage>;
     std::vector<TValue> chunk(direct ? 0 : ChunkRows);
-    std::vector<int16_t> defLevels(maxDef > 0 ? ChunkRows : 0);
-    for (int64_t row = 0; row < rows;) {
-        auto& typed = static_cast<parquet::TypedColumnReader<TDType>&>(reader());
-        TValue* values = chunk.data();
+    auto valuesAt = [&](int64_t row) -> TValue* {
         if constexpr (direct) {
-            values = out + row;
-        }
-        int64_t valuesRead = 0;
-        const int64_t levels = typed.ReadBatch(
-            std::min(rows - row, ChunkRows),
-            maxDef > 0 ? defLevels.data() : nullptr,
-            nullptr,
-            values,
-            &valuesRead);
-        TStorage* target = out + row;
-        if (valuesRead == levels) {
-            if constexpr (!direct) {
-                for (int64_t i = 0; i < levels; ++i) {
-                    target[i] = static_cast<TStorage>(decode(values[i]));
-                }
-            }
+            return out + row;
         } else {
-            nulls.Mark(row, defLevels.data(), maxDef, levels);
+            return chunk.data();
+        }
+    };
+    ReadChunks<TDType>(rows, maxDef, reader, valuesAt, nulls,
+        [&](int64_t row, int64_t levels, int64_t valuesRead, const int16_t* defLevels) {
+            const TValue* values = valuesAt(row);
+            TStorage* target = out + row;
+            if (valuesRead == levels) {
+                if constexpr (!direct) {
+                    for (int64_t i = 0; i < levels; ++i) {
+                        target[i] = static_cast<TStorage>(decode(values[i]));
+                    }
+                }
+                return;
+            }
             // Dense values move to their rows; from the back, so a direct read is spread in place.
             int64_t next = valuesRead;
             for (int64_t i = levels; i-- > 0;) {
@@ -142,9 +168,7 @@ void ReadRows(
                     ? static_cast<TStorage>(decode(values[--next]))
                     : TStorage{0};
             }
-        }
-        row += levels;
-    }
+        });
 }
 
 // Copies a value of up to 16 bytes with fixed-size loads inside it: a memcpy call per value was
@@ -351,47 +375,41 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadStrings(int64_t rows) {
     int64_t bytes = 0;
     TNulls nulls{.Rows = rows, .MemoryPool = MemoryPool_};
     std::vector<parquet::ByteArray> values(ChunkRows);
-    std::vector<int16_t> defLevels(maxDef > 0 ? ChunkRows : 0);
-    for (int64_t row = 0; row < rows;) {
-        auto& typed = static_cast<parquet::TypedColumnReader<parquet::ByteArrayType>&>(Reader());
-        int64_t valuesRead = 0;
-        const int64_t levels = typed.ReadBatch(
-            std::min(rows - row, ChunkRows),
-            maxDef > 0 ? defLevels.data() : nullptr,
-            nullptr,
-            values.data(),
-            &valuesRead);
-        int64_t chunkBytes = 0;
-        for (int64_t i = 0; i < valuesRead; ++i) {
-            chunkBytes += values[i].len;
-        }
-        if (!wide && bytes + chunkBytes > std::numeric_limits<int32_t>::max()) {
-            // Past 2 GiB the read goes on with 64-bit offsets, as LARGE_STRING.
-            auto widened = Allocate((rows + 1) * static_cast<int64_t>(sizeof(int64_t)), MemoryPool_);
-            const auto* narrow = reinterpret_cast<const int32_t*>(offsets->data());
-            std::copy(narrow, narrow + row + 1, reinterpret_cast<int64_t*>(widened->mutable_data()));
-            offsets = std::move(widened);
-            wide = true;
-        }
-        if (bytes + chunkBytes > data->capacity()) {
-            if (auto status = data->Reserve(std::max(bytes + chunkBytes, 2 * data->capacity())); !status.ok()) {
-                throw std::runtime_error(status.ToString());
+    auto reader = [this]() -> parquet::ColumnReader& {
+        return Reader();
+    };
+    auto valuesAt = [&](int64_t) {
+        return values.data();
+    };
+    ReadChunks<parquet::ByteArrayType>(rows, maxDef, reader, valuesAt, nulls,
+        [&](int64_t row, int64_t levels, int64_t valuesRead, const int16_t* defLevels) {
+            int64_t chunkBytes = 0;
+            for (int64_t i = 0; i < valuesRead; ++i) {
+                chunkBytes += values[i].len;
             }
-        }
-        if (valuesRead != levels) {
-            nulls.Mark(row, defLevels.data(), maxDef, levels);
-        }
-        auto store = [&]<typename TOffset>(TOffset* out) {
-            StoreStrings(values.data(), valuesRead, defLevels.data(), maxDef, levels, out + row, data->mutable_data());
-        };
-        if (wide) {
-            store(reinterpret_cast<int64_t*>(offsets->mutable_data()));
-        } else {
-            store(reinterpret_cast<int32_t*>(offsets->mutable_data()));
-        }
-        bytes += chunkBytes;
-        row += levels;
-    }
+            if (!wide && bytes + chunkBytes > std::numeric_limits<int32_t>::max()) {
+                // Past 2 GiB the read goes on with 64-bit offsets, as LARGE_STRING.
+                auto widened = Allocate((rows + 1) * static_cast<int64_t>(sizeof(int64_t)), MemoryPool_);
+                const auto* narrow = reinterpret_cast<const int32_t*>(offsets->data());
+                std::copy(narrow, narrow + row + 1, reinterpret_cast<int64_t*>(widened->mutable_data()));
+                offsets = std::move(widened);
+                wide = true;
+            }
+            if (bytes + chunkBytes > data->capacity()) {
+                if (auto status = data->Reserve(std::max(bytes + chunkBytes, 2 * data->capacity())); !status.ok()) {
+                    throw std::runtime_error(status.ToString());
+                }
+            }
+            auto store = [&]<typename TOffset>(TOffset* out) {
+                StoreStrings(values.data(), valuesRead, defLevels, maxDef, levels, out + row, data->mutable_data());
+            };
+            if (wide) {
+                store(reinterpret_cast<int64_t*>(offsets->mutable_data()));
+            } else {
+                store(reinterpret_cast<int32_t*>(offsets->mutable_data()));
+            }
+            bytes += chunkBytes;
+        });
     if (auto status = data->Resize(bytes, /*shrink_to_fit=*/false); !status.ok()) {
         throw std::runtime_error(status.ToString());
     }
