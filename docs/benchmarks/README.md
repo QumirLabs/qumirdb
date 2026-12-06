@@ -53,13 +53,13 @@ if that cost needs to be added back.
 
 | Benchmark | Scale | qdb (s) | DuckDB (s) | DataFusion (s) | ClickHouse (s) | qdb ÷ DuckDB | qdb ÷ DataFusion | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| ClickBench | — | 11.577 | 14.44 | — | 14.95 | 0.80× | — | qdb: one SQL run |
-| TPC-H | 1 | 0.777 | 1.17 | 0.96 | 2.610 | 0.66× | 0.81× | qdb: one SQL run |
-| TPC-H | 10 | 3.864 | 4.03 | 4.18 | 8.510 | 0.96× | 0.92× | qdb: one SQL run |
-| TPC-H | 100 | 32.843 | 32.10 | 62.68 | 360.240 | 1.02× | 0.52× | qdb: one SQL run |
-| TPC-DS | 1 | 5.120 | 5.13 | — | — | 1.00× | — | qdb: one SQL run |
-| TPC-DS | 10 | 27.406 | 15.89 | — | — | 1.72× | — | qdb: one SQL run |
-| TPC-DS | 100 | 212.676 | 117.86 | — | — | 1.80× | — | qdb: one SQL run |
+| ClickBench | — | 10.729 | 14.44 | — | 14.95 | 0.74× | — | qdb: one SQL run |
+| TPC-H | 1 | 0.732 | 1.17 | 0.96 | 2.610 | 0.63× | 0.76× | qdb: one SQL run |
+| TPC-H | 10 | 3.097 | 4.03 | 4.18 | 8.510 | 0.77× | 0.74× | qdb: one SQL run |
+| TPC-H | 100 | 26.306 | 32.10 | 62.68 | 360.240 | 0.82× | 0.42× | qdb: one SQL run |
+| TPC-DS | 1 | 4.508 | 5.13 | — | — | 0.88× | — | qdb: one SQL run |
+| TPC-DS | 10 | 19.081 | 15.89 | — | — | 1.20× | — | qdb: one SQL run |
+| TPC-DS | 100 | 169.711 | 117.86 | — | — | 1.44× | — | qdb: one SQL run |
 
 Totals cover the queries each engine completed. Rows with failures or skipped
 queries compare different subsets, as indicated in the Notes column.
