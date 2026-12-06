@@ -1,6 +1,8 @@
 #include <qdb/scheduler/instrumentation/task.h>
 #include <qdb/scheduler/impl/threaded_scheduler.h>
 
+#include <qdb/kernel/extent_cache.h>
+
 #include <algorithm>
 #include <cassert>
 #include <exception>
@@ -204,7 +206,8 @@ void TThreadedScheduler::ScheduleOutput(TTaskNode* node, EWake wake) {
 }
 
 void TThreadedScheduler::Work() {
-    TExecutionContext context{.State = &Execution_};
+    TKernelExtentCache cache;
+    TExecutionContext context{.State = &Execution_, .ExtentCache = &cache};
     // Terminate once every root is Finished: all output the graph needs has
     // been produced. Nodes still unfinished then feed only finished roots and
     // were abandoned by early termination (a satisfied LIMIT stops pulling,

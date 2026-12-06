@@ -2,6 +2,7 @@
 
 #include <qdb/exec/kernel_rowset.h>
 #include <qdb/kernel/execution_context.h>
+#include <qdb/kernel/extent_cache.h>
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/graph.h>
@@ -115,7 +116,7 @@ TEST(ExecutionContext, TransferredAllocationOutlivesQueryAndWorker) {
         std::thread([&] {
             TExecutionContext worker{.State = &state};
             TTaskExecutionGuard pin(worker, 0);
-            block = qdb_alloc(64);
+            block = qdb_alloc(1 << 20);
             *static_cast<uint64_t*>(block) = 123;
             TKernelHeap::Detach(block);
             EXPECT_EQ(worker.Heap->Bytes(), 0);
@@ -215,6 +216,63 @@ TEST(ExecutionContext, AllocationAlignmentAndFailure) {
     qdb_free(nullptr);
     EXPECT_EQ(heap.Bytes(), 0);
 }
+
+#if UINTPTR_MAX > UINT32_MAX && (defined(__linux__) || defined(__APPLE__))
+
+TEST(ExecutionContext, GlobalExtentsSplitBestFitAndCoalesce) {
+    constexpr size_t mib = 1 << 20;
+    constexpr size_t guardBytes = 64 << 10;
+    auto* small = TKernelExtentCache::Allocate(mib, nullptr);
+    auto* middle = TKernelExtentCache::Allocate(guardBytes, nullptr);
+    auto* large = TKernelExtentCache::Allocate(2 * mib, nullptr);
+    auto* guard = TKernelExtentCache::Allocate(guardBytes, nullptr);
+    ASSERT_NE(small, nullptr);
+    ASSERT_NE(middle, nullptr);
+    ASSERT_NE(large, nullptr);
+    ASSERT_NE(guard, nullptr);
+    TKernelExtentCache::Release(small, mib, nullptr);
+    TKernelExtentCache::Release(large, 2 * mib, nullptr);
+
+    auto* first = TKernelExtentCache::Allocate(3 * mib / 4, nullptr);
+    auto* rest = TKernelExtentCache::Allocate(mib / 4, nullptr);
+    EXPECT_EQ(first, small);
+    EXPECT_EQ(rest, static_cast<std::byte*>(small) + 3 * mib / 4);
+    TKernelExtentCache::Release(first, 3 * mib / 4, nullptr);
+    TKernelExtentCache::Release(rest, mib / 4, nullptr);
+    TKernelExtentCache::Release(middle, guardBytes, nullptr);
+
+    auto* merged = TKernelExtentCache::Allocate(3 * mib + guardBytes, nullptr);
+    EXPECT_EQ(merged, small);
+    TKernelExtentCache::Release(merged, 3 * mib + guardBytes, nullptr);
+    TKernelExtentCache::Release(guard, guardBytes, nullptr);
+}
+
+TEST(ExecutionContext, WorkerCachesLargeReturnsForTheNextTask) {
+    constexpr int64_t bytes = 256 << 10;
+    TExecutionState state(2);
+    TKernelExtentCache cache;
+    TExecutionContext worker{.State = &state, .ExtentCache = &cache};
+    void* original;
+    {
+        TTaskExecutionGuard pin(worker, 0);
+        original = qdb_alloc(bytes);
+        ASSERT_NE(original, nullptr);
+        std::thread([&] { qdb_free(original); }).join();
+        EXPECT_EQ(worker.Heap->Bytes(), bytes);
+    }
+    EXPECT_EQ(state.Heap(0).Bytes(), 0);
+    auto* shared = qdb_alloc(bytes);
+    EXPECT_NE(shared, original);
+    {
+        TTaskExecutionGuard pin(worker, 1);
+        auto* reused = qdb_alloc(bytes);
+        EXPECT_EQ(reused, original);
+        qdb_free(reused);
+    }
+    qdb_free(shared);
+}
+
+#endif
 
 namespace {
 
