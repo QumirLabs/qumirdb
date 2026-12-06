@@ -376,9 +376,9 @@ an emitted filter, `LowerPlanToGraph` uses hash-shuffle tasks to build and apply
 it, including when there is only one lane and no partition redistribution. It
 asks an `IRuntimeFilterBindingFactory` for separate producer and probe endpoints.
 The default local factory binds both to one `TRuntimeFilter`. A producer hands
-off a value-only `TRuntimeFilterPartial`
-containing exact hashes or a 64-byte blocked Bloom fragment. Exact sets are
-used up to 16K distinct hashes; larger contributions switch to Bloom. Partials
+off a `TRuntimeFilterPartial` with its exact hashes. Exact sets are used up to
+16K distinct hashes; a larger contribution goes to the filter's Bloom filter of
+64-byte blocks, one per process that all its build lanes share. Partials
 merge into one partial that stands for all their producers, and a filter
 publishes once its partials cover every producer. Consumer tasks wait for
 publication before reading rows. When a split puts build lanes and consumers in
@@ -389,14 +389,21 @@ use the same join-key hash representation for filter publication and probing.
 Locally, each producer moves its contribution into a separate slot at input
 EOF, before waiting for buffered shuffle output to drain. The last producer
 merges the contributions and publishes immutable filter data with a release
-store; probes acquire it before reading. No merger mutex is needed. One Bloom
-fragment supplies the result's storage, and the other fragments are OR-ed into
-it. Exact hashes are counted in a hash set only up to the first distinct one
-over the exact limit; then every hash goes to the Bloom filter. That is one
-pass over the hashes instead of the eight scatter passes of a radix sort, in
-memory bounded by the limit (a set of at most 2 x (limit + 1) slots, 576 KiB)
-instead of 24 bytes per received hash. Bloom sizes are powers of two so both
-scalar and vector probes use a block mask instead of division.
+store; probes acquire it before reading. No merger mutex is needed. The shared
+Bloom supplies the result's storage; the Bloom words of other fragments are
+OR-ed into it, and exact hashes are added. Exact hashes are counted in a hash
+set only up to the first distinct one over the exact limit; then every hash
+goes to the Bloom filter. That is one pass over the hashes instead of the eight
+scatter passes of a radix sort, in memory bounded by the limit (a set of at
+most 2 x (limit + 1) slots, 576 KiB) instead of 24 bytes per received hash.
+Bloom sizes are powers of two so both scalar and vector probes use a block mask
+instead of division.
+
+Lanes never keep copies of the Bloom filter: a process has one per filter,
+sized by the build estimate and not by the number of build lanes. oz-lang has
+no atomic operations, so lanes queue their hashes by stripe, a range of blocks,
+and insert them under the stripe's lock. In a distributed query each fragment
+sends a copy of its process's Bloom to every fragment that probes the filter.
 
 Each probe task owns its counters, selection scratch buffers, and weak-Bloom
 pause policy. Worker migration does not move this state between tasks. Aggregate
@@ -413,12 +420,12 @@ kernels when the first join with a filter is lowered. The query's
 `TRuntimeContext` holds it and is passed to the binding factory, so a filter
 cannot be created without it.
 
-The kernel has four entry points, each called once per batch: `rf_build` adds
-a batch to a producer's contribution, `rf_publish` merges the contributions,
-`rf_probe` tests a batch, and `rf_merge` ORs one Bloom fragment into another
-when partials merge into one. They work on state structs that point to storage
-provided by C++. `rf_build` returns early when it needs storage it was not
-given, such as the Bloom words on overflow, and continues from the same row.
+The kernel has four entry points: `rf_build` adds a batch to a producer's
+contribution, `rf_publish` merges the contributions, `rf_probe` tests a batch,
+and `rf_insert` inserts a full queue into the shared Bloom words. They work on
+state structs that point to storage provided by C++. `rf_build` returns early
+when it needs C++, for storage such as the queues on overflow or for the
+insertion of a full queue, and continues from the same row.
 `TRuntimeFilter` keeps the buffers, producer completion, publication, counters
 and the pause policy. Bloom probes of fewer than 8192 selected rows are scalar;
 larger batches use the vector probe, which first packs the selected hashes so

@@ -18,12 +18,12 @@ struct TRuntimeContext;
 // every operation on filter contents; these are its entry points, in
 // TKernelSlot::Fns order. C++ provides the storage and calls it once per batch.
 inline constexpr std::array<const char*, 4> RuntimeFilterKernelEntrypoints = {
-    "rf_build", "rf_publish", "rf_probe", "rf_merge"};
+    "rf_build", "rf_publish", "rf_probe", "rf_insert"};
 
 // Mirrors RuntimeFilterBuild in the kernel, which documents the fields.
 struct TRuntimeFilterBuildState {
     enum class EMode : int64_t { Collecting, Deduplicating, Overflowing, Bloom };
-    enum class EWant : int64_t { Nothing, CompactionStorage, BloomStorage };
+    enum class EWant : int64_t { Nothing, CompactionStorage, BloomStorage, Insert };
 
     int64_t MaxKeys = 0;
     EMode Mode = EMode::Collecting;
@@ -35,14 +35,68 @@ struct TRuntimeFilterBuildState {
     int64_t SetCapacity = 0;
     uint32_t* SortOrder = nullptr;
     uint64_t* SortKeys = nullptr;
-    uint64_t* Bloom = nullptr;
     int64_t BloomWords = -1;
+    int64_t StripeShift = 0;
+    uint64_t* Queues = nullptr;
+    int64_t* QueueCounts = nullptr;
+    int64_t QueueRows = 0;
+    int64_t Stripe = 0;
 };
 
-// Value-only contribution, suitable for transfer to another fragment.
+// The Bloom filter that all build lanes of a runtime filter in a process fill.
+// The kernel has no atomics: lanes queue hashes per stripe, a range of blocks,
+// and insert a full queue under that stripe's lock.
+class TRuntimeFilterBloom {
+public:
+    // bytes rounds down to a power of two, or to 0 below one block.
+    TRuntimeFilterBloom(std::shared_ptr<TRuntimeContext> runtimeContext, size_t bytes);
+
+    size_t WordCount() const {
+        return WordCount_;
+    }
+    size_t Stripes() const {
+        return Stripes_;
+    }
+    // The stripe of block b is b >> StripeShift().
+    int64_t StripeShift() const {
+        return StripeShift_;
+    }
+    // Zeroes the words on the first call, before any lane inserts.
+    void Allocate();
+    // hashes all belong to stripe.
+    void Insert(size_t stripe, std::span<const uint64_t> hashes);
+    // The rest only once no lane inserts any more.
+    bool Allocated() const {
+        return !Words_.empty();
+    }
+    std::vector<uint64_t> Copy() const {
+        return Words_;
+    }
+    std::vector<uint64_t> Take() {
+        return std::move(Words_);
+    }
+
+private:
+    struct alignas(64) TStripeLock {
+        std::mutex Mutex;
+    };
+
+    std::shared_ptr<TRuntimeContext> RuntimeContext_;
+    size_t WordCount_ = 0;
+    size_t Stripes_ = 0;
+    int64_t StripeShift_ = 0;
+    std::unique_ptr<TStripeLock[]> Locks_;
+    std::once_flag Allocated_;
+    std::vector<uint64_t> Words_;
+};
+
+// A producer's contribution. A build lane's keys are in Hashes, or, once the
+// exact set overflowed, in Bloom, its filter's shared Bloom in this process.
+// For transfer to another fragment, BloomWords hold a copy of those words.
 struct TRuntimeFilterPartial {
     std::vector<uint64_t> Hashes;
     std::vector<uint64_t> BloomWords;
+    std::shared_ptr<TRuntimeFilterBloom> Bloom;
     bool ExactSetOverflowed = false;
     uint64_t BuildRows = 0;
     // The producers whose contributions this one merges.
@@ -50,29 +104,32 @@ struct TRuntimeFilterPartial {
 };
 
 // Filters may return false positives, never false negatives. Builders are
-// task-local; consumer tasks wait for the complete merged filter.
-// runtimeContext must hold the runtime-filter kernel.
+// task-local and share the Bloom filter; consumer tasks wait for the complete
+// merged filter. runtimeContext must hold the runtime-filter kernel.
 class TRuntimeFilterBuilder {
 public:
     TRuntimeFilterBuilder(std::shared_ptr<TRuntimeContext> runtimeContext,
-        size_t maxKeys, size_t bloomBytes);
+        size_t maxKeys, std::shared_ptr<TRuntimeFilterBloom> bloom);
     // An empty selection selects every row.
     void Add(std::span<const uint64_t> hashes, std::span<const uint8_t> selection = {});
     bool Overflowed() const { return State_.Mode == TRuntimeFilterBuildState::EMode::Bloom; }
+    // Inserts the queued hashes first.
     TRuntimeFilterPartial TakePartial() &&;
 
 private:
     void ProvideStorage(size_t rows);
+    void InsertQueue(size_t stripe);
 
     std::shared_ptr<TRuntimeContext> RuntimeContext_;
-    size_t BloomBytes_;
+    std::shared_ptr<TRuntimeFilterBloom> Bloom_;
     TRuntimeFilterBuildState State_;
     std::vector<uint64_t> Keys_;
     std::vector<uint8_t> SetCtrl_;
     std::vector<uint64_t> SetSlots_;
     std::vector<uint32_t> SortOrder_;
     std::vector<uint64_t> SortKeys_;
-    std::vector<uint64_t> BloomWords_;
+    std::vector<uint64_t> Queues_;
+    std::vector<int64_t> QueueCounts_;
     uint64_t BuildRows_ = 0;
 };
 
@@ -160,7 +217,7 @@ public:
         size_t bloomBytes = DefaultBloomBytes);
 
     TRuntimeFilterBuilder MakeBuilder() const override {
-        return TRuntimeFilterBuilder(RuntimeContext_, MaxKeys_, BloomBytes_);
+        return TRuntimeFilterBuilder(RuntimeContext_, MaxKeys_, Bloom_);
     }
 
     // Configure before execution. A standalone filter defaults to one producer.
@@ -196,7 +253,7 @@ private:
 
     std::shared_ptr<TRuntimeContext> RuntimeContext_;
     size_t MaxKeys_;
-    size_t BloomBytes_;
+    std::shared_ptr<TRuntimeFilterBloom> Bloom_;
     std::vector<TRuntimeFilterPartial> Partials_;
     std::atomic<size_t> NextPartial_{0};
     std::atomic<size_t> PendingProducers_{0};
@@ -208,12 +265,11 @@ private:
 };
 
 // The producer of a fragment's `producers` build lanes when other fragments
-// probe the filter: keeps the merge of their partials for the fragment's
-// runtime filter sinks and, if `forward`, also hands each partial on to `filter`.
+// probe the filter: merges their partials, copying the Bloom they share in
+// `filter`, for the sinks and, if `forward`, also hands each partial to `filter`.
 class TRuntimeFilterExport final : public IRuntimeFilterProducer {
 public:
-    TRuntimeFilterExport(std::shared_ptr<TRuntimeContext> runtimeContext,
-        std::shared_ptr<IRuntimeFilterProducer> filter, bool forward, size_t producers);
+    TRuntimeFilterExport(std::shared_ptr<IRuntimeFilterProducer> filter, bool forward, size_t producers);
 
     TRuntimeFilterBuilder MakeBuilder() const override {
         return Filter_->MakeBuilder();
@@ -232,7 +288,6 @@ public:
     TRuntimeFilterPartial PassAll() const;
 
 private:
-    std::shared_ptr<TRuntimeContext> RuntimeContext_;
     std::shared_ptr<IRuntimeFilterProducer> Filter_;
     bool Forward_;
     size_t Producers_;
