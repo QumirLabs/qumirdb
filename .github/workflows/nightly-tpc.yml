@@ -1,0 +1,145 @@
+name: Nightly TPC
+
+# TPC-H and TPC-DS at SF1 against DuckDB reference answers kept in the private
+# QumirLabs/qumirdb-heavy repository. Manual only for now; HEAVY_READ_TOKEN is a
+# read-only token for that repository.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag or SHA of QumirLabs/qumirdb to test (default: the dispatched ref)'
+        type: string
+        default: ''
+
+jobs:
+  build:
+    # deb.yml declares contents: write for its release job, so the caller must allow it.
+    permissions:
+      contents: write
+    uses: ./.github/workflows/deb.yml
+    with:
+      ref: ${{ inputs.ref }}
+      publish: false
+
+  tpc:
+    needs: build
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [single, threaded]
+    env:
+      HEAVY_TOKEN: ${{ secrets.HEAVY_READ_TOKEN }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: QumirLabs/qumirdb
+        ref: ${{ inputs.ref }}
+        path: qumirdb
+        sparse-checkout: benchmark
+
+    - uses: actions/checkout@v4
+      with:
+        repository: QumirLabs/qumirdb-heavy
+        token: ${{ secrets.HEAVY_READ_TOKEN }}
+        path: heavy
+
+    - uses: actions/download-artifact@v4
+      with:
+        name: qumirdb-amd64
+        path: debs
+
+    - name: Install Arrow apt source
+      run: |
+        sudo apt-get install -y ca-certificates lsb-release wget
+        CODENAME=$(lsb_release --codename --short)
+        wget "https://apache.jfrog.io/artifactory/arrow/ubuntu/apache-arrow-apt-source-latest-${CODENAME}.deb"
+        sudo apt-get install -y "./apache-arrow-apt-source-latest-${CODENAME}.deb"
+        sudo apt-get update
+
+    - name: Install qdb
+      run: sudo apt-get install -y ./debs/qumirdb_*.deb
+
+    - uses: actions/cache@v4
+      with:
+        path: |
+          heavy/data/tpch
+          heavy/data/tpcds
+        key: tpc-data-${{ hashFiles('heavy/data/SHA256SUMS') }}
+
+    - name: Fetch data
+      env:
+        GH_TOKEN: ${{ secrets.HEAVY_READ_TOKEN }}
+      run: heavy/tools/fetch_data.sh heavy/data
+
+    - name: Render queries
+      run: heavy/tools/render_queries.sh qumirdb queries
+
+    - name: Run and compare
+      shell: bash
+      run: |
+        case "${{ matrix.mode }}" in
+          single) args=(--scheduler:mode=single) ;;
+          threaded) args=(--scheduler:mode=threaded --scheduler:workers=4) ;;
+        esac
+        mkdir -p report
+        git -C qumirdb rev-parse HEAD > report/sha.txt
+        failed=0
+        for suite in tpch tpcds; do
+          QDB=qdb heavy/tools/run_suite.sh "$suite" "queries/$suite" heavy/data "run/$suite" "${args[@]}"
+          python3 heavy/tools/compare.py --suite "$suite" --results "run/$suite" --root heavy \
+            | sed "s/^/$suite\t/" >> report/statuses.tsv || failed=1
+        done
+        {
+          echo "### TPC SF1, ${{ matrix.mode }}"
+          echo "| suite | query | status | detail |"
+          echo "|---|---|---|---|"
+          awk -F'\t' '{printf "| %s | %s | %s | %s |\n", $1, $2, $3, $4}' report/statuses.tsv
+        } >> "$GITHUB_STEP_SUMMARY"
+        exit $failed
+
+    # Statuses and short diffs only: the repository is private, so no answer files.
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: tpc-${{ matrix.mode }}
+        path: report
+        retention-days: 14
+
+  report:
+    needs: tpc
+    if: ${{ always() && needs.tpc.result == 'failure' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: tpc-*
+        path: report
+
+    - name: File or update the issue
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        {
+          echo "Nightly TPC run failed: $RUN_URL"
+          for dir in report/tpc-*; do
+            echo
+            echo "### ${dir#report/tpc-} (qumirdb $(cut -c1-12 "$dir/sha.txt" 2>/dev/null))"
+            echo '```'
+            grep -vP '\t(equal|equal-ties|known-deviation|stale-deviation)\t' "$dir/statuses.tsv" || true
+            echo '```'
+          done
+        } > body.md
+        gh label create nightly-tpc --color D93F0B --description "Nightly TPC run failed" -R "$REPO" 2>/dev/null || true
+        number=$(gh issue list -R "$REPO" -l nightly-tpc -s open --json number -q '.[0].number')
+        if [ -z "$number" ]; then
+          gh issue create -R "$REPO" -l nightly-tpc --title "Nightly TPC run failed" --body-file body.md
+        else
+          gh issue comment "$number" -R "$REPO" --body-file body.md
+        fi
