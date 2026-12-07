@@ -1257,37 +1257,37 @@ NQumir::NAst::TExprPtr BuildWindowCarriedRunAst(
     return std::move(builder).Build();
 }
 
+// Appends the statements of the kernel library `kind`/`name` to `program`. A
+// program that already carries an earlier library of the same set asks for its
+// `use` statements to be skipped. A missing library throws, naming `caller`.
+void AppendKernelLibrary(
+    NKernel::TQueryModules& modules,
+    std::vector<NQumir::NAst::TExprPtr>& program,
+    const std::string& kind,
+    const std::string& name,
+    const std::string& caller,
+    bool skipUse = false)
+{
+    using namespace NQumir::NAst;
+    auto library = modules.KernelLibrary(kind, name);
+    if (!library) {
+        throw NQumir::TError(caller + ": " + library.error().ToString());
+    }
+    for (auto& stmt : *library) {
+        if (skipUse && TMaybeNode<TUseExpr>(stmt)) {
+            continue;
+        }
+        program.push_back(std::move(stmt));
+    }
+}
+
 void AddSortMaterializeLibrary(
     NKernel::TQueryModules& modules,
     std::vector<NQumir::NAst::TExprPtr>& programStmts,
     const char* errorPrefix)
 {
-    using namespace NQumir::NAst;
-    for (const auto& name : {"materialize.oz"}) {
-        auto library = modules.KernelLibrary("sort", name);
-        if (!library) {
-            throw NQumir::TError(
-                std::string(errorPrefix) + ": " + library.error().ToString());
-        }
-        for (auto& stmt : *library) {
-            if (TMaybeNode<TUseExpr>(stmt)) {
-                continue;
-            }
-            programStmts.push_back(std::move(stmt));
-        }
-    }
-    auto stringOps = modules.KernelLibrary("aggregation", "string_ops.oz");
-    if (!stringOps) {
-        throw NQumir::TError(
-            std::string(errorPrefix) + ": string_ops.oz: " +
-            stringOps.error().ToString());
-    }
-    for (auto& stmt : *stringOps) {
-        if (TMaybeNode<TUseExpr>(stmt)) {
-            continue;
-        }
-        programStmts.push_back(std::move(stmt));
-    }
+    AppendKernelLibrary(modules, programStmts, "sort", "materialize.oz", errorPrefix, true);
+    AppendKernelLibrary(modules, programStmts, "aggregation", "string_ops.oz", errorPrefix, true);
 }
 
 // The accumulator of a sum or max window filler: decimal sums and BinInt maxima
@@ -1889,13 +1889,7 @@ void AppendJoinKeyDecls(
         program.push_back(std::move(f));
     }
     if (hasString || keyDesc.HasDistinctLookupType()) {
-        auto stringOps = modules.KernelLibrary("aggregation", "string_ops.oz");
-        if (!stringOps) {
-            throw NQumir::TError(caller + ": string_ops.oz: " + stringOps.error().ToString());
-        }
-        for (auto& f : *stringOps) {
-            program.push_back(std::move(f));
-        }
+        AppendKernelLibrary(modules, program, "aggregation", "string_ops.oz", caller);
     }
     for (auto& f : NKernel::GenJoinKeyOpsFunDecls(modules.Types(), keyDesc)) {
         program.push_back(std::move(f));
@@ -1984,16 +1978,8 @@ NQumir::NAst::TExprPtr BuildHeapTopKProgramAst(
         throw NQumir::TError("BuildHeapTopKProgramAst: empty key list");
     }
 
-    auto library = modules.KernelLibrary("sort", "heap.oz");
-    if (!library) {
-        throw NQumir::TError(
-            "BuildHeapTopKProgramAst: " + library.error().ToString());
-    }
-
     std::vector<TExprPtr> programStmts;
-    for (auto& stmt : *library) {
-        programStmts.push_back(std::move(stmt));
-    }
+    AppendKernelLibrary(modules, programStmts, "sort", "heap.oz", "BuildHeapTopKProgramAst");
     programStmts.push_back(BuildSortRowIdLessAst(types, keys));
     programStmts.push_back(BuildHeapTopKEntryAst(types));
     return NQumir::MakeIntrusive<TBlockExpr>(
@@ -2015,34 +2001,22 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
         throw NQumir::TError("BuildWindowProgramAst: empty key list");
     }
     std::vector<TExprPtr> programStmts;
-    auto addLibrary = [&](const std::string& name, bool skipUse) {
-        auto library = modules.KernelLibrary("sort", name);
-        if (!library) {
-            throw NQumir::TError("BuildWindowProgramAst: " + library.error().ToString());
-        }
-        for (auto& stmt : *library) {
-            if (skipUse && TMaybeNode<TUseExpr>(stmt)) {
-                continue;
-            }
-            programStmts.push_back(std::move(stmt));
-        }
-    };
-    addLibrary("radix.oz", false);
-    addLibrary("sort_rowids.oz", true);
+    AppendKernelLibrary(modules, programStmts, "sort", "radix.oz", "BuildWindowProgramAst");
+    AppendKernelLibrary(modules, programStmts, "sort", "sort_rowids.oz", "BuildWindowProgramAst", true);
     AddSortMaterializeLibrary(modules, programStmts, "BuildWindowProgramAst");
     programStmts.push_back(BuildWindowKeyComparatorAst(
         types, "window_same_partition", partitionKeys));
     programStmts.push_back(BuildWindowKeyComparatorAst(
         types, "window_same_order", orderKeys));
-    addLibrary("window.oz", true);
+    AppendKernelLibrary(modules, programStmts, "sort", "window.oz", "BuildWindowProgramAst", true);
     if (rangeEntries) {
         // The routing orders rows as the radix sort does, so a range holds
         // whole peer groups (wiki Window-parallelism).
         programStmts.push_back(BuildRowIdLessAst(types, keys, "window_key_less", false));
-        addLibrary("window_carry.oz", true);
+        AppendKernelLibrary(modules, programStmts, "sort", "window_carry.oz", "BuildWindowProgramAst", true);
         programStmts.push_back(BuildWindowTailAddAst(types, inputType, funcs));
         programStmts.push_back(BuildWindowCarryStepAst(types, inputType, funcs));
-        addLibrary("window_range.oz", true);
+        AppendKernelLibrary(modules, programStmts, "sort", "window_range.oz", "BuildWindowProgramAst", true);
     }
     programStmts.push_back(BuildWindowMaterializeWrapperAst(
         types, inputType, funcs, rangeEntries));
@@ -2065,7 +2039,8 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
 NQumir::NAst::TExprPtr BuildRadixSortProgramAst(
     NKernel::TQueryModules& modules,
     const std::vector<TSortRadixKeyInput>& keys,
-    const NQumir::NAst::TStructType* materializeType)
+    const NQumir::NAst::TStructType* materializeType,
+    bool nullable)
 {
     using namespace NQumir::NAst;
     auto& types = modules.Types();
@@ -2073,61 +2048,13 @@ NQumir::NAst::TExprPtr BuildRadixSortProgramAst(
         throw NQumir::TError("BuildRadixSortProgramAst: empty key list");
     }
     std::vector<TExprPtr> programStmts;
-    auto addLibrary = [&](const std::string& name, bool skipUse) {
-        auto library = modules.KernelLibrary("sort", name);
-        if (!library) {
-            throw NQumir::TError(
-                "BuildRadixSortProgramAst: " + library.error().ToString());
-        }
-        for (auto& stmt : *library) {
-            if (skipUse && TMaybeNode<TUseExpr>(stmt)) {
-                continue;
-            }
-            programStmts.push_back(std::move(stmt));
-        }
-    };
-    addLibrary("radix.oz", false);
-    addLibrary("sort_rowids.oz", true);
-    programStmts.push_back(BuildRadixCompositeWrapperAst(types, keys, false));
+    AppendKernelLibrary(modules, programStmts, "sort", "radix.oz", "BuildRadixSortProgramAst");
+    AppendKernelLibrary(modules, programStmts, "sort", "sort_rowids.oz", "BuildRadixSortProgramAst", true);
+    programStmts.push_back(BuildRadixCompositeWrapperAst(types, keys, nullable));
     if (materializeType) {
         AddSortMaterializeLibrary(modules, programStmts, "BuildRadixSortProgramAst");
         programStmts.push_back(BuildSortMaterializeWrapperAst(types, *materializeType));
-        programStmts.push_back(BuildSortRunWrapperAst(types, "qdb_sort_run", keys, false, "sort_materialize_row_ids"));
-    }
-    return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(programStmts));
-}
-
-NQumir::NAst::TExprPtr BuildRadixSortNullableProgramAst(
-    NKernel::TQueryModules& modules,
-    const std::vector<TSortRadixKeyInput>& keys,
-    const NQumir::NAst::TStructType* materializeType)
-{
-    using namespace NQumir::NAst;
-    auto& types = modules.Types();
-    if (keys.empty()) {
-        throw NQumir::TError("BuildRadixSortNullableProgramAst: empty key list");
-    }
-    std::vector<TExprPtr> programStmts;
-    auto addLibrary = [&](const std::string& name, bool skipUse) {
-        auto library = modules.KernelLibrary("sort", name);
-        if (!library) {
-            throw NQumir::TError(
-                "BuildRadixSortNullableProgramAst: " + library.error().ToString());
-        }
-        for (auto& stmt : *library) {
-            if (skipUse && TMaybeNode<TUseExpr>(stmt)) {
-                continue;
-            }
-            programStmts.push_back(std::move(stmt));
-        }
-    };
-    addLibrary("radix.oz", false);
-    addLibrary("sort_rowids.oz", true);
-    programStmts.push_back(BuildRadixCompositeWrapperAst(types, keys, true));
-    if (materializeType) {
-        AddSortMaterializeLibrary(modules, programStmts, "BuildRadixSortNullableProgramAst");
-        programStmts.push_back(BuildSortMaterializeWrapperAst(types, *materializeType));
-        programStmts.push_back(BuildSortRunWrapperAst(types, "qdb_sort_run", keys, true, "sort_materialize_row_ids"));
+        programStmts.push_back(BuildSortRunWrapperAst(types, "qdb_sort_run", keys, nullable, "sort_materialize_row_ids"));
     }
     return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(programStmts));
 }
@@ -2143,21 +2070,8 @@ NQumir::NAst::TExprPtr BuildTopSortMergeProgramAst(
         throw NQumir::TError("BuildTopSortMergeProgramAst: empty key list");
     }
     std::vector<TExprPtr> programStmts;
-    auto addLibrary = [&](const std::string& name, bool skipUse) {
-        auto library = modules.KernelLibrary("sort", name);
-        if (!library) {
-            throw NQumir::TError(
-                "BuildTopSortMergeProgramAst: " + library.error().ToString());
-        }
-        for (auto& stmt : *library) {
-            if (skipUse && TMaybeNode<TUseExpr>(stmt)) {
-                continue;
-            }
-            programStmts.push_back(std::move(stmt));
-        }
-    };
-    addLibrary("radix.oz", false);
-    addLibrary("sort_rowids.oz", true);
+    AppendKernelLibrary(modules, programStmts, "sort", "radix.oz", "BuildTopSortMergeProgramAst");
+    AppendKernelLibrary(modules, programStmts, "sort", "sort_rowids.oz", "BuildTopSortMergeProgramAst", true);
     if (materializeType) {
         AddSortMaterializeLibrary(modules, programStmts, "BuildTopSortMergeProgramAst");
         programStmts.push_back(BuildSortMaterializeWrapperAst(types, *materializeType));
@@ -2348,7 +2262,7 @@ TKernelCompiler::TSortRadixCompositeDispatch TKernelCompiler::CompileRadixSortCo
         throw NQumir::TError("CompileRadixSortComposite: materialize schema is required");
     }
 
-    auto program = BuildRadixSortProgramAst(*Annotation_.Modules, keys, materializeType);
+    auto program = BuildRadixSortProgramAst(*Annotation_.Modules, keys, materializeType, false);
     PrintKernelAst(Diagnostics_, "sort.run.fused", program);
 
     auto kernel = EmitKernel(
@@ -2411,7 +2325,7 @@ TKernelCompiler::CompileRadixSortCompositeNullable(
         throw NQumir::TError("CompileRadixSortCompositeNullable: materialize schema is required");
     }
 
-    auto program = BuildRadixSortNullableProgramAst(*Annotation_.Modules, keys, materializeType);
+    auto program = BuildRadixSortProgramAst(*Annotation_.Modules, keys, materializeType, true);
     PrintKernelAst(Diagnostics_, "sort.run.nullable.fused", program);
 
     auto kernel = EmitKernel(
@@ -2921,15 +2835,7 @@ TCrossJoinKernels TKernelCompiler::CompileCrossJoin(
                     rightType.Cast()->Fields.begin(), rightType.Cast()->Fields.end(), isString);
         }();
         if (hasStringOutput) {
-            auto stringOps = Annotation_.Modules->KernelLibrary("aggregation", "string_ops.oz");
-            if (!stringOps) {
-                throw NQumir::TError(
-                    "CompileCrossJoin: string_ops.oz: " +
-                    stringOps.error().ToString());
-            }
-            for (auto& f : *stringOps) {
-                program.push_back(std::move(f));
-            }
+            AppendKernelLibrary(*Annotation_.Modules, program, "aggregation", "string_ops.oz", "CompileCrossJoin");
         }
 
         program.push_back(NKernel::GenCrossJoinDispatchAst(
@@ -3036,12 +2942,7 @@ TJoinHashKernels TKernelCompiler::CompileJoinHash(
         // String keys hash as StringView: the rh_hash overload calls
         // qdb_string_hash from string_ops.oz.
         if (keyDesc.HasDistinctLookupType()) {
-            auto stringOps = Annotation_.Modules->KernelLibrary("aggregation", "string_ops.oz");
-            if (!stringOps) {
-                throw NQumir::TError(
-                    "CompileJoinHash: string_ops.oz: " + stringOps.error().ToString());
-            }
-            for (auto& f : *stringOps) program.push_back(std::move(f));
+            AppendKernelLibrary(*Annotation_.Modules, program, "aggregation", "string_ops.oz", "CompileJoinHash");
         }
         for (auto& f : NKernel::GenJoinKeyOpsFunDecls(types, keyDesc)) {
             program.push_back(std::move(f));
@@ -3115,12 +3016,7 @@ TKernelCompiler::TAggregateHashDispatch TKernelCompiler::CompileAggregateHash(
             program.push_back(std::move(f));
         }
         if (keyDesc.HasDistinctLookupType()) {
-            auto stringOps = Annotation_.Modules->KernelLibrary("aggregation", "string_ops.oz");
-            if (!stringOps) {
-                throw NQumir::TError(
-                    "CompileAggregateHash: string_ops.oz: " + stringOps.error().ToString());
-            }
-            for (auto& f : *stringOps) program.push_back(std::move(f));
+            AppendKernelLibrary(*Annotation_.Modules, program, "aggregation", "string_ops.oz", "CompileAggregateHash");
         }
         for (auto& f : NKernel::GenKeyOperationFunDecls(types, keyDesc)) {
             program.push_back(std::move(f));
