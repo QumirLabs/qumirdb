@@ -1,10 +1,20 @@
 name: Debian packages
 
-# Manual only: github.run_number then increments once per deliberate build,
-# giving 0.1.1, 0.1.2, 0.1.3 without gaps.
+# Manual or called from another workflow, never on push: github.run_number
+# then increments once per deliberate build, giving 0.1.1, 0.1.2, 0.1.3 without gaps.
 on:
   workflow_dispatch:
     inputs:
+      publish:
+        description: 'Publish a GitHub Release with the packages'
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Branch, tag or SHA of QumirLabs/qumirdb to build (default: the caller ref)'
+        type: string
+        default: ''
       publish:
         description: 'Publish a GitHub Release with the packages'
         type: boolean
@@ -26,6 +36,8 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
+        repository: QumirLabs/qumirdb
+        ref: ${{ inputs.ref }}
         submodules: recursive
 
     # `update = none` makes the recursive checkout skip externals/tpde.
@@ -93,6 +105,9 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
+      with:
+        repository: QumirLabs/qumirdb
+        ref: ${{ inputs.ref }}
 
     - name: read version
       id: version
