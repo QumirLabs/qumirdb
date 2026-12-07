@@ -1,3 +1,0 @@
-SELECT a FROM t
-UNION
-SELECT a FROM s;
