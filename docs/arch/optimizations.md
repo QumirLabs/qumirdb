@@ -513,7 +513,34 @@ limit 2                                project (a)
       └─ source t AS t                       └─ source t AS t
 ```
 
-### 2.10 ApplyColumnPruning
+### 2.10 ApplyWindowTopK
+
+A filter that bounds a ranking window (`rank`, `dense_rank`, `row_number`) by a
+constant, such as `rank <= 3`, keeps only the rows of the first ranks of each
+partition. A row whose rank among the rows of its own lane is already above the
+bound cannot reach a lower rank once all lanes meet, so each lane may drop it
+before the exchange into the window. The pass adds below the window a partial
+copy of the ranking function and a filter on its local rank; the original window
+and filter stay and decide the final ranks. It applies when every function of
+the window is a ranking one and the conjunct is `rank <= K`, `rank < K`,
+`K >= rank`, `K > rank` or `rank = K` with a constant `K`. Without `ORDER BY`
+every row is a peer, so only `row_number` qualifies.
+
+```sql
+SELECT id, r FROM (SELECT id, rank() OVER (PARTITION BY id % 3 ORDER BY d9) AS r FROM t) WHERE r <= 3;
+```
+
+```
+before                          after
+filter (<= w_0 3)               filter (<= w_0 3)
+└─ window fns=[w_0=rank]        └─ window fns=[w_0=rank]
+   └─ project                      └─ filter (<= __topk_0__ 3)
+      └─ source t                     └─ window partial fns=[__topk_0__=rank]
+                                         └─ project
+                                            └─ source t
+```
+
+### 2.11 ApplyColumnPruning
 
 Narrows each operator's required input columns, which for a Parquet source means
 fewer column chunks are read. It does not change the tree shape, so it shows up
@@ -531,7 +558,7 @@ source u.parquet AS u (cost≈96)         source u.parquet AS u (cost≈32)
 
 `t` has three columns and only `a` survives; the scan cost drops fourfold.
 
-### 2.11 Count before an outer join
+### 2.12 Count before an outer join
 
 For a left or right equi-join, a grouped `COUNT` of a column from the
 null-extended side can be computed per join key before joining. The optimizer
@@ -648,7 +675,7 @@ data, whichever yields more tasks. The limit is capped at the number of row
 groups and at the worker count for sources feeding a join, or twice the worker
 count otherwise. Single-threaded execution stays serial by default. Positive
 `max_tasks` values preserve the explicit limit. See
-[Scan parallelism](scan_parallelism.md), including the comparison with DuckDB.
+[Scan parallelism](scan_parallelism.md).
 
 ### 4.3 Hash-shuffled grouped aggregate
 

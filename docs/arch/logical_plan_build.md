@@ -259,8 +259,11 @@ aggregate keys=[p_brand] aggs=[count_0=count(ps_suppkey)]
    └─ ...
 ```
 
-Only `count(distinct <single column>)` is supported; mixing distinct and
-non-distinct aggregates, or distinct over several columns, is rejected.
+Only `count(distinct <single column>)` is supported; distinct over several
+columns is rejected. A distinct count may be mixed with plain `sum`, `count`,
+`min` and `max` over columns: the inner aggregate computes the plain ones per
+(group keys, distinct column) and the outer one merges them, so the input is
+still scanned once.
 
 ### SELECT DISTINCT
 
