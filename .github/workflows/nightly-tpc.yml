@@ -30,8 +30,6 @@ jobs:
       fail-fast: false
       matrix:
         mode: [single, threaded]
-    env:
-      HEAVY_TOKEN: ${{ secrets.HEAVY_READ_TOKEN }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -39,12 +37,14 @@ jobs:
         ref: ${{ inputs.ref }}
         path: qumirdb
         sparse-checkout: benchmark
+        persist-credentials: false
 
     - uses: actions/checkout@v4
       with:
         repository: QumirLabs/qumirdb-heavy
         token: ${{ secrets.HEAVY_READ_TOKEN }}
         path: heavy
+        persist-credentials: false
 
     - uses: actions/download-artifact@v4
       with:

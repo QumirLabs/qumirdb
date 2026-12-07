@@ -33,12 +33,17 @@ jobs:
 
     runs-on: ${{ matrix.runner }}
 
+    # The compiled code is the tested ref, so the job never holds a write token.
+    permissions:
+      contents: read
+
     steps:
     - uses: actions/checkout@v4
       with:
         repository: QumirLabs/qumirdb
         ref: ${{ inputs.ref }}
         submodules: recursive
+        persist-credentials: false
 
     # `update = none` makes the recursive checkout skip externals/tpde.
     - name: Check out TPDE
@@ -108,6 +113,7 @@ jobs:
       with:
         repository: QumirLabs/qumirdb
         ref: ${{ inputs.ref }}
+        persist-credentials: false
 
     - name: read version
       id: version
