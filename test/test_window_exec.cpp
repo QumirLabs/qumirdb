@@ -2,6 +2,7 @@
 #include "mock_source.h"
 #include "plan_runner.h"
 #include "test_types.h"
+#include "test_util.h"
 
 #include <qdb/plan/ops/operator.h>
 #include <qdb/plan/ops/source.h>
@@ -57,14 +58,6 @@ TOperatorPtr ParsePlan(const std::string& sexp, ITable& source) {
     AnnotateTypes(TestTypes(), root, TestAnnotation());
     ApplyColumnPruning(TestTypes(), root);
     return root;
-}
-
-bool IsValid(const TColumn& column, int64_t row) {
-    if (!column.Mask) {
-        return true;
-    }
-    const int64_t bit = column.MaskBitOffset + row;
-    return ((column.Mask[bit / 8] >> (bit % 8)) & 1) != 0;
 }
 
 } // namespace

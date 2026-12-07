@@ -2,6 +2,7 @@
 #include "mock_source.h"
 #include "plan_runner.h"
 #include "test_types.h"
+#include "sql_plan.h"
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 
@@ -69,30 +70,12 @@ std::unique_ptr<TTable> MakeTable(int64_t rows, size_t batches) {
     return t;
 }
 
-TOperatorPtr BuildSqlPlan(
+// The plan of `sql` over `sources`, with the default plan passes.
+TOperatorPtr BuildOptimizedPlan(
     const std::string& sql,
     const std::unordered_map<std::string, ITable*>& sources)
 {
-    std::istringstream in(sql);
-    NSql::TTokenStream ts(in);
-    NSql::TParser parser(TestTypes());
-    auto parsed = parser.Parse(ts);
-    if (!parsed) {
-        throw std::runtime_error(parsed.error().ToString());
-    }
-    auto root = BuildPlan(TestTypes(), TestAnnotation(), *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
-        -> std::expected<TOperatorPtr, NQumir::TError>
-    {
-        auto it = sources.find(std::string(table));
-        if (it == sources.end()) {
-            return std::unexpected(NQumir::TError("unknown table: " + std::string(table)));
-        }
-        return NQumir::MakeIntrusive<TSourceOperator>(types, Borrow(*it->second), std::string(table));
-    });
-    if (!root) {
-        throw std::runtime_error(root.error().ToString());
-    }
-    TOperatorPtr plan = *root;
+    TOperatorPtr plan = BuildSqlPlan(sql, sources);
     ApplyPlanPasses(TestTypes(), plan, {.Annotation = TestAnnotation()});
     return plan;
 }
@@ -102,7 +85,7 @@ std::unique_ptr<TTestRuntime> RunSql(
     const std::unordered_map<std::string, ITable*>& sources,
     NScheduler::TSettings settings = {})
 {
-    return RunPlan(BuildSqlPlan(sql, sources), settings);
+    return RunPlan(BuildOptimizedPlan(sql, sources), settings);
 }
 
 NQumir::TIntrusivePtr<TFilterOperator> FindFilter(const TOperatorPtr& op) {
@@ -250,7 +233,7 @@ TEST(CteMaterialize, RuntimeFilterAfterSharedReaderDoesNotDeadlock) {
         auto table = MakeTable(/*rows=*/40, /*batches=*/20);
         TMockSource t({"k", "v"}, std::move(table->Batches));
         std::unordered_map<std::string, ITable*> sources = {{"t", &t}};
-        auto plan = BuildSqlPlan(
+        auto plan = BuildOptimizedPlan(
             "WITH x AS (SELECT k, v FROM t) "
             "SELECT p.k FROM x p JOIN "
             "(SELECT k FROM x WHERE k <= 10) q ON p.k = q.k",
@@ -296,7 +279,7 @@ TEST(CteMaterialize, ParallelSpoolKeepsDefinitionLanes) {
             settings.Scheduler.WorkerCount = 4;
         }
         auto lowered = NScheduler::LowerPlanToGraph(
-            BuildSqlPlan(sql, sources), SharedTestTypes(), settings, nullptr, TestAnnotation());
+            BuildOptimizedPlan(sql, sources), SharedTestTypes(), settings, nullptr, TestAnnotation());
         EXPECT_EQ(CountTasks(*lowered.Graph, "source"), 4u);
         EXPECT_EQ(CountTasks(*lowered.Graph, "cte-producer"), 4u);
         EXPECT_EQ(CountTasks(*lowered.Graph, "cte-consumer"), 8u);
@@ -462,7 +445,7 @@ TEST(CteMaterialize, CountStarWithFilterKeepsTechnicalColumn) {
 TEST(CteMaterialize, FilterDropsPredicateOnlyColumnFromOutput) {
     TMockSource t({"id", "flag"});
     std::unordered_map<std::string, ITable*> sources = {{"t", &t}};
-    auto plan = BuildSqlPlan("SELECT id FROM t WHERE flag = 1", sources);
+    auto plan = BuildOptimizedPlan("SELECT id FROM t WHERE flag = 1", sources);
 
     auto filter = FindFilter(plan);
     ASSERT_TRUE(filter);

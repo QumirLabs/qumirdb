@@ -3,6 +3,7 @@
 #include "mock_source.h"
 #include "plan_runner.h"
 #include "test_types.h"
+#include "sql_plan.h"
 
 #include <qdb/exec/plan_builder.h>
 #include <qdb/io/parquet/source.h>
@@ -73,24 +74,6 @@ private:
     };
 };
 
-std::expected<TOperatorPtr, NQumir::TError> BuildSqlPlan(
-    std::string_view sql,
-    ITable& source)
-{
-    std::istringstream input{std::string(sql)};
-    NSql::TTokenStream tokens(input);
-    NSql::TParser parser(TestTypes());
-    auto parsed = parser.Parse(tokens);
-    if (!parsed) {
-        return std::unexpected(parsed.error());
-    }
-    return BuildPlan(TestTypes(), TestAnnotation(), *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
-        -> std::expected<TOperatorPtr, NQumir::TError>
-    {
-        return NQumir::MakeIntrusive<TSourceOperator>(types, Borrow(source), std::string(table));
-    });
-}
-
 TPlanPassOptions LateMaterializationOptions(
     TPlanPassDiagnostics* diagnostics = nullptr)
 {
@@ -139,7 +122,7 @@ NQumir::TIntrusivePtr<TLateMaterializeOperator> FindLateMaterialize(
 
 TEST(LateMaterialization, CanBeDisabledInPlanPipeline) {
     TLookupMockSource source;
-    auto plan = BuildSqlPlan("SELECT * FROM hits LIMIT 10", source);
+    auto plan = TryBuildSqlPlan("SELECT * FROM hits LIMIT 10", source);
     ASSERT_TRUE(plan) << (plan ? "" : plan.error().ToString());
 
     ApplyPlanPasses(TestTypes(), *plan, {
@@ -153,7 +136,7 @@ TEST(LateMaterialization, CanBeDisabledInPlanPipeline) {
 
 TEST(LateMaterialization, RewritesWideFilteredTopK) {
     TLookupMockSource source;
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT * FROM hits WHERE \"URL\" LIKE '%google%' "
         "ORDER BY \"EventTime\" LIMIT 10",
         source);
@@ -185,7 +168,7 @@ TEST(LateMaterialization, RewritesWideFilteredTopK) {
 
 TEST(LateMaterialization, RewritesDirectAliasedColumnsWithPlainLimit) {
     TLookupMockSource source;
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT \"URL\" AS u, \"Payload0\" AS p FROM hits LIMIT 10",
         source);
     ASSERT_TRUE(plan) << (plan ? "" : plan.error().ToString());
@@ -202,7 +185,7 @@ TEST(LateMaterialization, RewritesDirectAliasedColumnsWithPlainLimit) {
 
 TEST(LateMaterialization, FetchesOnlyOutputWhenSortKeyIsHidden) {
     TLookupMockSource source;
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT \"Payload0\" AS p FROM hits "
         "ORDER BY \"EventTime\" LIMIT 10",
         source);
@@ -227,7 +210,7 @@ TEST(LateMaterialization, FetchesOnlyOutputWhenSortKeyIsHidden) {
     EXPECT_EQ(narrow.Cast()->Projections()[1].Name, "__row_id__");
 
     TLookupMockSource offsetSource;
-    auto offsetPlan = BuildSqlPlan(
+    auto offsetPlan = TryBuildSqlPlan(
         "SELECT \"Payload0\" AS p FROM hits "
         "ORDER BY \"EventTime\" DESC LIMIT 10 OFFSET 5",
         offsetSource);
@@ -246,13 +229,13 @@ TEST(LateMaterialization, FetchesOnlyOutputWhenSortKeyIsHidden) {
 
 TEST(LateMaterialization, RejectsLargeLimitAndComputedOutput) {
     TLookupMockSource source;
-    auto large = BuildSqlPlan("SELECT * FROM hits LIMIT 101", source);
+    auto large = TryBuildSqlPlan("SELECT * FROM hits LIMIT 101", source);
     ASSERT_TRUE(large);
     ApplyPlanPasses(TestTypes(), *large, LateMaterializationOptions());
     EXPECT_FALSE(TMaybeOp<TLateMaterializeOperator>(*large));
 
     TLookupMockSource computedSource;
-    auto computed = BuildSqlPlan(
+    auto computed = TryBuildSqlPlan(
         "SELECT \"Payload0\" + 1 AS p FROM hits LIMIT 10",
         computedSource);
     ASSERT_TRUE(computed);
@@ -262,7 +245,7 @@ TEST(LateMaterialization, RejectsLargeLimitAndComputedOutput) {
 
 TEST(LateMaterialization, BindsRepeatedLabelsBeforeLookupRewrite) {
     TLookupMockSource source;
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT \"EventTime\" AS a, \"Payload0\" AS a FROM hits ORDER BY \"Payload0\" LIMIT 10",
         source);
     ASSERT_TRUE(plan) << plan.error().ToString();
@@ -284,7 +267,7 @@ TEST(LateMaterialization, BindsRepeatedLabelsBeforeLookupRewrite) {
 
 TEST(LateMaterialization, AppliesAfterCteOutputPruning) {
     TLookupMockSource source;
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "WITH x AS (SELECT * FROM hits ORDER BY \"EventTime\" LIMIT 10) "
         "SELECT \"EventTime\" FROM x",
         source);
@@ -300,7 +283,7 @@ TEST(LateMaterialization, AppliesAfterCteOutputPruning) {
 
 TEST(LateMaterialization, SExpressionRoundTripBindsOutsideParser) {
     TLookupMockSource source;
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT * FROM hits WHERE \"URL\" LIKE '%google%' "
         "ORDER BY \"EventTime\" LIMIT 10",
         source);
@@ -397,7 +380,7 @@ TEST(LateMaterialization, ExecutesParquetLookupAfterGlobalTopK) {
                        size_t workerCount)
     {
         TParquetFile source(path);
-        auto plan = BuildSqlPlan(sql, source);
+        auto plan = TryBuildSqlPlan(sql, source);
         EXPECT_TRUE(plan) << (plan ? "" : plan.error().ToString());
         if (!plan) return std::vector<int64_t>{};
         TPlanPassDiagnostics diagnostics;

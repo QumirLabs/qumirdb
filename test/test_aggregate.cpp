@@ -8,7 +8,9 @@
 #include <qumir/parser/type.h>
 
 #include "plan_runner.h"
+#include "sql_plan.h"
 #include "test_types.h"
+#include "test_util.h"
 #include <qdb/exec/aggregate_exec.h>
 #include <qdb/io/io.h>
 #include <qdb/io/parquet/source.h>
@@ -83,29 +85,6 @@ TOperatorPtr ParsePlan(const std::string& sexp, ITable& source) {
     return root;
 }
 
-TOperatorPtr BuildSqlPlan(const std::string& sql, const TTableSourceFactory& sources) {
-    std::istringstream in(sql);
-    NSql::TTokenStream tokens(in);
-    NSql::TParser parser(TestTypes());
-    auto parsed = parser.Parse(tokens);
-    if (!parsed) {
-        throw std::runtime_error(parsed.error().ToString());
-    }
-    auto plan = BuildPlan(TestTypes(), TestAnnotation(), *parsed, sources);
-    if (!plan) {
-        throw std::runtime_error(plan.error().ToString());
-    }
-    return std::move(*plan);
-}
-
-TOperatorPtr BuildSqlPlan(const std::string& sql, ITable& source) {
-    return BuildSqlPlan(sql, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
-        -> std::expected<TOperatorPtr, NQumir::TError>
-    {
-        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(source), std::string(table));
-    });
-}
-
 NQumir::TIntrusivePtr<TAggregateOperator> FindAggregate(const TOperatorPtr& op) {
     if (auto aggregate = TMaybeOp<TAggregateOperator>(op)) {
         return aggregate.Cast();
@@ -149,14 +128,6 @@ constexpr const char* PlanSexp =
     "(rel aggregate (rel source \"data.parquet\") (keys k) "
     "(agg c count) (agg s sum v) (agg mn min v) (agg mx max v))";
 
-bool IsValid(const TColumn& column, int64_t row) {
-    if (!column.Mask) {
-        return true;
-    }
-    const int64_t bit = column.MaskBitOffset + row;
-    return ((column.Mask[bit / 8] >> (bit % 8)) & 1) != 0;
-}
-
 // Wide column data is only 8-byte aligned, so read it with memcpy.
 __int128 LoadWide(const TColumn& column, int64_t row) {
     __int128 value;
@@ -169,33 +140,6 @@ std::string StringAt(const TColumn& column, int64_t row) {
     const auto* offsets = static_cast<const int64_t*>(column.Offsets);
     return {column.Data + offsets[row], column.Data + offsets[row + 1]};
 }
-
-// Parquet fixture directory, removed with the test.
-class TTempDir {
-public:
-    TTempDir() {
-        auto pattern = (std::filesystem::temp_directory_path() / "qdb-aggregate-XXXXXX").string();
-        std::vector<char> writable(pattern.begin(), pattern.end());
-        writable.push_back('\0');
-        const char* created = ::mkdtemp(writable.data());
-        if (!created) {
-            throw std::runtime_error("failed to create temporary directory");
-        }
-        Path_ = created;
-    }
-
-    ~TTempDir() {
-        std::error_code error;
-        std::filesystem::remove_all(Path_, error);
-    }
-
-    const std::filesystem::path& Path() const {
-        return Path_;
-    }
-
-private:
-    std::filesystem::path Path_;
-};
 
 // Writes 0..rows-1 as the int64 column `v`, `rowGroupRows` per row group.
 void WriteValueParquet(const std::string& path, int64_t rows, int64_t rowGroupRows) {

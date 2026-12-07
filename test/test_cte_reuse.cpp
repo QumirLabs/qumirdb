@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "mock_source.h"
 #include "test_types.h"
+#include "sql_plan.h"
 
 #include <qdb/plan/build.h>
 #include <qdb/plan/ops/aggregate.h>
@@ -28,26 +29,6 @@
 using namespace NQdb;
 
 namespace {
-
-TOperatorPtr BuildSqlPlan(std::string_view sql, const std::map<std::string, ITable*>& tables) {
-    std::istringstream in{std::string(sql)};
-    NSql::TTokenStream ts(in);
-    NSql::TParser parser(TestTypes());
-    auto parsed = parser.Parse(ts);
-    EXPECT_TRUE(parsed.has_value()) << (parsed ? "" : parsed.error().ToString());
-    auto factory = [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
-        -> std::expected<TOperatorPtr, NQumir::TError>
-    {
-        auto it = tables.find(std::string(table));
-        if (it == tables.end()) {
-            return std::unexpected(NQumir::TError("unknown table: " + std::string(table)));
-        }
-        return NQumir::MakeIntrusive<TSourceOperator>(types, Borrow(*it->second), std::string(table));
-    };
-    auto plan = BuildPlan(TestTypes(), TestAnnotation(), parsed.value(), factory);
-    EXPECT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
-    return plan.value();
-}
 
 void Annotate(const TOperatorPtr& plan) {
     AssignSourceAliases(TestTypes(), plan);

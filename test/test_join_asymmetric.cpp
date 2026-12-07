@@ -2,6 +2,7 @@
 #include "mock_source.h"
 #include "plan_runner.h"
 #include "test_types.h"
+#include "test_util.h"
 
 #include <qdb/exec/join_exec.h>
 #include <qdb/exec/planner_helpers.h>
@@ -46,12 +47,6 @@ TTypePtr KeyValSchema(const std::string& key, const std::string& val, bool nulla
     return TestTypes().MakeStruct(std::vector<std::pair<std::string, TTypePtr>>{
         {key, nullableKey ? MakeNullableType(TestTypes(), I64Type()) : I64Type()},
         {val, I64Type()}});
-}
-
-TRowSet KeyValBatch(int64_t* keys, int64_t* vals, int64_t rows, std::vector<TColumn>& cols) {
-    cols = {TColumn{.Data = reinterpret_cast<char*>(keys)},
-            TColumn{.Data = reinterpret_cast<char*>(vals)}};
-    return TRowSet{.Columns = cols.data(), .ColumnCount = 2, .RowCount = rows, .RefCount = 1};
 }
 
 struct TOut4 {

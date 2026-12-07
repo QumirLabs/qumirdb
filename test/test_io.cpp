@@ -28,24 +28,13 @@
 #include <parquet/file_writer.h>
 
 #include "test_types.h"
+#include "test_util.h"
 
 using namespace NQdb;
 
 namespace {
 
 using TColumnNames = std::unordered_set<std::string>;
-
-void WriteParquet(
-    const std::string& path,
-    std::shared_ptr<arrow::RecordBatch> batch,
-    int64_t chunkSize = 1024)
-{
-    auto outfile = arrow::io::FileOutputStream::Open(path).ValueOrDie();
-    auto table = arrow::Table::FromRecordBatches({batch}).ValueOrDie();
-    auto status = parquet::arrow::WriteTable(
-        *table, arrow::default_memory_pool(), outfile, chunkSize);
-    ASSERT_TRUE(status.ok()) << status.ToString();
-}
 
 // Scans the first column of a parquet file, a decimal, at the width of its storage.
 std::vector<std::optional<__int128>> ScanDecimalStorage(const std::string& path, NQdb::TDecimalSpec spec) {
