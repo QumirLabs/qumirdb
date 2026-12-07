@@ -239,8 +239,10 @@ std::vector<TOut4> ExpectedInner() {
     return e;
 }
 
-// The symmetric table keeps the asymmetry rule that most of these tests check.
-constexpr auto LegacyTable = NScheduler::EJoinTableKind::Legacy;
+// Most tests choose a build side on the default table; a few check the ratio
+// rule that only the symmetric table keeps.
+const auto DefaultTable = NScheduler::TJoinSettings{}.Table;
+constexpr auto SymmetricTable = NScheduler::EJoinTableKind::Legacy;
 
 // Minimal operator carrying a schema and Stats_, to exercise ChooseJoinBuildSide.
 class TFakeSource : public IOperator {
@@ -319,14 +321,14 @@ TEST(AttachRuntimeFilters, EmitsFromTheSideWithFewerDistinctKeys) {
     ASSERT_TRUE(emitted.has_value());
     EXPECT_EQ(emitted->Id, 1u);
     EXPECT_EQ(emitted->BuildSide, EJoinFilterSide::Right);
-    EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Right);
+    EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Right);
 
     j->Left()->Stats_ = RowsWithKeyNdv(40000, "lk", 10000);
     j->Right()->Stats_ = RowsWithKeyNdv(400000, "rk", 400000);
     emitted = AttachTo(join);
     ASSERT_TRUE(emitted.has_value());
     EXPECT_EQ(emitted->BuildSide, EJoinFilterSide::Left);
-    EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Left);
+    EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Left);
 }
 
 TEST(AttachRuntimeFilters, JudgesDistinctKeysNotRows) {
@@ -568,7 +570,7 @@ TEST(AttachRuntimeFilters, LeftOuterFiltersOnlyNullableRightInput) {
     auto emitted = AttachTo(join);
     ASSERT_TRUE(emitted);
     EXPECT_EQ(emitted->BuildSide, EJoinFilterSide::Left);
-    EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Left);
+    EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Left);
     EXPECT_TRUE(j->Left()->RuntimeFilterUses.empty());
     ASSERT_EQ(j->Right()->RuntimeFilterUses.size(), 1u);
     EXPECT_EQ(j->Right()->RuntimeFilterUses[0].ProbeKeys,
@@ -1041,18 +1043,18 @@ TEST(ChooseJoinBuildSide, SemiAntiBuildsTheSmallerSide) {
 
         j->Left()->Stats_ = Rows(big);
         j->Right()->Stats_ = Rows(small);
-        EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Right);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Right);
 
         j->Left()->Stats_ = Rows(small);
         j->Right()->Stats_ = Rows(big);
-        EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Left);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Left);
 
         j->Left()->Stats_ = Rows(small);
         j->Right()->Stats_ = Rows(small * 2);
-        EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Auto);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Auto);
 
         j->Right()->Stats_ = nullptr;
-        EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Auto);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Auto);
     }
 }
 
@@ -1066,15 +1068,15 @@ TEST(ChooseJoinBuildSide, SemiAntiWithResidualBuildsLeft) {
         auto* j = static_cast<TJoinOperator*>(join.Get());
         j->Left()->Stats_ = Rows(1000000);
         j->Right()->Stats_ = Rows(1);
-        ASSERT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Right);
+        ASSERT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Right);
 
         j->MutableFilter() = NQumir::MakeIntrusive<TBinaryExpr>(
             NQumir::TLocation{}, "!="_op,
             NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "lv"),
             NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "rv"));
-        EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Left);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Left);
         j->Left()->Stats_ = nullptr;
-        EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Left);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Left);
     }
 }
 
@@ -1090,11 +1092,11 @@ TEST(ChooseJoinBuildSide, PicksSmallerSideWhenRatioMet) {
 
     j->Left()->Stats_ = Rows(big);
     j->Right()->Stats_ = Rows(small);
-    EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Right);
+    EXPECT_EQ(ChooseJoinBuildSide(*j, SymmetricTable), EJoinBuildSide::Right);
 
     j->Left()->Stats_ = Rows(small);
     j->Right()->Stats_ = Rows(big);
-    EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Left);
+    EXPECT_EQ(ChooseJoinBuildSide(*j, SymmetricTable), EJoinBuildSide::Left);
 }
 
 // An outer join builds its smaller input: the preserved one with matched
@@ -1116,14 +1118,14 @@ TEST(ChooseJoinBuildSide, OuterBuildsTheSmallerSide) {
 
         preserved->Stats_ = Rows(1000);
         other->Stats_ = Rows(1000);
-        EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), preservedSide);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), preservedSide);
 
         other->Stats_ = Rows(999);
-        EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), otherSide)
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), otherSide)
             << "the null-supplying side is smaller";
 
         other->Stats_ = nullptr;
-        EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Auto);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Auto);
     }
 
     auto full = JoinOfType(EJoinType::Full);
@@ -1131,7 +1133,7 @@ TEST(ChooseJoinBuildSide, OuterBuildsTheSmallerSide) {
     auto* f = static_cast<TJoinOperator*>(full.Get());
     f->Left()->Stats_ = Rows(1);
     f->Right()->Stats_ = Rows(1000);
-    EXPECT_EQ(ChooseJoinBuildSide(*f, LegacyTable), EJoinBuildSide::Auto);
+    EXPECT_EQ(ChooseJoinBuildSide(*f, DefaultTable), EJoinBuildSide::Auto);
 }
 
 // The general path finds unmatched rows by key alone and the row join table
@@ -1146,18 +1148,18 @@ TEST(ChooseJoinBuildSide, OuterWithResidualBuildsThePreservedSide) {
         const bool isLeft = type == EJoinType::Left;
         (isLeft ? j->Left() : j->Right())->Stats_ = Rows(1000);
         (isLeft ? j->Right() : j->Left())->Stats_ = Rows(10);
-        ASSERT_EQ(ChooseJoinBuildSide(*j, LegacyTable),
+        ASSERT_EQ(ChooseJoinBuildSide(*j, DefaultTable),
             isLeft ? EJoinBuildSide::Right : EJoinBuildSide::Left);
 
         j->MutableFilter() = NQumir::MakeIntrusive<TBinaryExpr>(
             NQumir::TLocation{}, "<"_op,
             NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "lv"),
             NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "rv"));
-        EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable),
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable),
             isLeft ? EJoinBuildSide::Left : EJoinBuildSide::Right);
 
         (isLeft ? j->Left() : j->Right())->Stats_ = nullptr;
-        EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable),
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable),
             isLeft ? EJoinBuildSide::Left : EJoinBuildSide::Right)
             << "the choice must not depend on statistics";
     }
@@ -1171,11 +1173,11 @@ TEST(ChooseJoinBuildSide, OuterWithRuntimeFilterBuildsItsProducerSide) {
     auto* j = static_cast<TJoinOperator*>(join.Get());
     j->Left()->Stats_ = Rows(1000);
     j->Right()->Stats_ = Rows(10);
-    ASSERT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Right);
+    ASSERT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Right);
 
     j->MutableRuntimeFilter() = TRuntimeFilterSpec{
         .Id = 7, .BuildSide = EJoinFilterSide::Left};
-    EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Left);
+    EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Left);
 }
 
 TEST(ChooseJoinBuildSide, AutoWhenBalancedOrStatsMissing) {
@@ -1186,11 +1188,11 @@ TEST(ChooseJoinBuildSide, AutoWhenBalancedOrStatsMissing) {
     // Equal sizes: ratio (>1) is never met.
     j->Left()->Stats_ = Rows(1000);
     j->Right()->Stats_ = Rows(1000);
-    EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Auto);
+    EXPECT_EQ(ChooseJoinBuildSide(*j, SymmetricTable), EJoinBuildSide::Auto);
 
     // Missing stats fall back to the adaptive symmetric path.
     j->Right()->Stats_ = nullptr;
-    EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Auto);
+    EXPECT_EQ(ChooseJoinBuildSide(*j, SymmetricTable), EJoinBuildSide::Auto);
 }
 
 // The row join table needs a fixed build side, so an inner equi-join on it
@@ -1205,7 +1207,7 @@ TEST(ChooseJoinBuildSide, RowTableBuildsTheSmallerSideAtAnyRatio) {
     j->Left()->Stats_ = Rows(1200);
     j->Right()->Stats_ = Rows(1000);
     EXPECT_EQ(ChooseJoinBuildSide(*j, row), EJoinBuildSide::Right);
-    EXPECT_EQ(ChooseJoinBuildSide(*j, LegacyTable), EJoinBuildSide::Auto)
+    EXPECT_EQ(ChooseJoinBuildSide(*j, SymmetricTable), EJoinBuildSide::Auto)
         << "the symmetric table keeps its ratio";
 
     j->Left()->Stats_ = Rows(999);
@@ -1710,7 +1712,7 @@ TEST(OuterStreamJoinPlan, MatchesGeneralPathAcrossPartitions) {
         }
         const auto preserved =
             isLeft ? EJoinBuildSide::Left : EJoinBuildSide::Right;
-        EXPECT_EQ(ChooseJoinBuildSide(*join, LegacyTable),
+        EXPECT_EQ(ChooseJoinBuildSide(*join, DefaultTable),
             streaming ? preserved : EJoinBuildSide::Auto);
 
         NScheduler::TSettings settings;
