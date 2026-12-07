@@ -1876,6 +1876,28 @@ struct TNoSink : ISink {
     {}
 };
 
+// `sql` lowered over decimals.parquet as table t, with a sink, to be split
+// into fragments.
+struct TSplitQuery {
+    TSplitQuery(const std::string& sql, const NQdb::NScheduler::TSettings& settings,
+        TPlanPassOptions options = {.EnableCbo = false})
+        : Lowered(LowerSql(sql, Source, settings, options))
+    {
+        AttachSink(Lowered, Sink);
+    }
+
+    NQdb::NScheduler::TSplitPlan Partition(size_t fragments)
+    {
+        NQdb::NScheduler::TPartitioner partitioner(Lowered.Graph->Seal(), fragments);
+        partitioner.Do();
+        return partitioner.TakePlan();
+    }
+
+    TParquetFile Source{DecimalsPath};
+    TNoSink Sink;
+    NQdb::NScheduler::TLoweredPlan Lowered;
+};
+
 // Lowers `sql` over decimals.parquet as table t and turns the query's sink
 // writer into remote sink 1. The kernels are compiled only into the image.
 TLoweredFragment LowerFragment(const std::string& sql)
@@ -4112,21 +4134,18 @@ TEST(DistributedScheduler, ComputeActorFinishesARootWhileAnotherWaitsOnItsSource
     EXPECT_TRUE(senderIntact[1].load());
 }
 
+constexpr const char* JoinSql = "SELECT a.id, b.id AS bid FROM t a JOIN t b ON a.id = b.id WHERE a.id % 5 = 0";
+
 // A join over four scan lanes per side, colored into three fragments. Each
 // fragment spec stands alone: the ports of its records, including those Apply
 // moved, match its edges, and it holds the placeholders of its side of each cut.
 TEST(DistributedScheduler, SplitsALoweredPlanIntoFragmentSpecs) {
     using namespace NQdb::NScheduler;
-    TParquetFile source(DecimalsPath);
     TSettings settings;
     settings.ScanSplit.MaxScanTasks = 4;
-    auto lowered = LowerSql("SELECT a.id, b.id AS bid FROM t a JOIN t b ON a.id = b.id WHERE a.id % 5 = 0",
-        source, settings);
-    TNoSink sink;
-    AttachSink(lowered, sink);
-    TPartitioner partitioner(lowered.Graph->Seal(), 3);
-    partitioner.Do();
-    auto plan = partitioner.TakePlan();
+    TSplitQuery query(JoinSql, settings);
+    auto& lowered = query.Lowered;
+    auto plan = query.Partition(3);
     std::set<EReboundPort> rebound;
     for (const auto& split : plan.Splits) {
         rebound.insert(split.ReboundPort);
@@ -4150,7 +4169,7 @@ TEST(DistributedScheduler, SplitsALoweredPlanIntoFragmentSpecs) {
     for (const auto& fragment : fragments) {
         const auto bytes = SerializeGraphSpec(fragment);
         EXPECT_EQ(SerializeGraphSpec(DeserializeGraphSpec(bytes)), bytes);
-        auto& graph = graphs.emplace_back(MaterializeGraph(DeserializeGraphSpec(bytes), &sink, slots));
+        auto& graph = graphs.emplace_back(MaterializeGraph(DeserializeGraphSpec(bytes), &query.Sink, slots));
         std::string error;
         sealed.push_back(graph->Seal(&error));
         ASSERT_TRUE(sealed.back()) << error;
@@ -4191,17 +4210,12 @@ TEST(DistributedScheduler, SplitsALoweredPlanIntoFragmentSpecs) {
 // each fragment's queue holds its own lanes' row groups and no other's.
 TEST(DistributedScheduler, SplitsTheMorselsOfAScanByFragment) {
     using namespace NQdb::NScheduler;
-    TParquetFile source(DecimalsPath);
     TSettings settings;
     settings.ScanSplit.MaxScanTasks = 4;
     settings.ScanSplit.MorselRows = 1;
-    auto lowered = LowerSql("SELECT a.id, b.id AS bid FROM t a JOIN t b ON a.id = b.id WHERE a.id % 5 = 0",
-        source, settings);
-    TNoSink sink;
-    AttachSink(lowered, sink);
-    TPartitioner partitioner(lowered.Graph->Seal(), 3);
-    partitioner.Do();
-    ApplySplit(lowered, partitioner.TakePlan());
+    TSplitQuery query(JoinSql, settings);
+    auto& lowered = query.Lowered;
+    ApplySplit(lowered, query.Partition(3));
     const auto fragments = ExtractFragmentSpecs(lowered);
     ASSERT_EQ(fragments.size(), 3u);
 
@@ -4239,16 +4253,12 @@ TEST(DistributedScheduler, SplitsTheMorselsOfAScanByFragment) {
 // consumers by the same hash and partition count.
 TEST(DistributedScheduler, SplitsEachShuffleLaneIntoOneStreamPerFragment) {
     using namespace NQdb::NScheduler;
-    TParquetFile source(DecimalsPath);
     TSettings settings;
     settings.Scheduler.WorkerCount = 8;
     settings.ScanSplit.MaxScanTasks = 4;
-    auto lowered = LowerSql("SELECT a.id, b.id AS bid FROM t a JOIN t b ON a.id = b.id WHERE a.id % 5 = 0",
-        source, settings);
-    TNoSink sink;
-    AttachSink(lowered, sink);
-    TPartitioner partitioner(lowered.Graph->Seal(), 3);
-    partitioner.Do();
+    TSplitQuery query(JoinSql, settings);
+    auto& lowered = query.Lowered;
+    auto plan = query.Partition(3);
     // The partition count of each shuffle lane, by slot.
     std::map<size_t, size_t> partitions;
     for (size_t slot = 0; slot < lowered.NodeSpecs.size(); ++slot) {
@@ -4257,7 +4267,7 @@ TEST(DistributedScheduler, SplitsEachShuffleLaneIntoOneStreamPerFragment) {
             partitions.emplace(slot, shuffle->Out.size());
         }
     }
-    const auto split = ApplySplit(lowered, partitioner.TakePlan());
+    const auto split = ApplySplit(lowered, std::move(plan));
 
     std::set<std::pair<const TTaskNode*, int>> streams;
     size_t relays = 0;
@@ -4402,16 +4412,12 @@ constexpr const char* LateLookupSql = "SELECT id, d9, d15, d18, d38, s FROM t OR
 // merge carries the layouts of the columns that lookup reads.
 TEST(DistributedScheduler, SplitsALateLookupWithTheLayoutsOfItsColumns) {
     using namespace NQdb::NScheduler;
-    TParquetFile source(DecimalsPath);
     TSettings settings;
     settings.Scheduler.WorkerCount = 2;
     settings.ScanSplit.MaxScanTasks = 4;
-    auto lowered = LowerSql(LateLookupSql, source, settings);
-    TNoSink sink;
-    AttachSink(lowered, sink);
-    TPartitioner partitioner(lowered.Graph->Seal(), 2);
-    partitioner.Do();
-    const auto split = ApplySplit(lowered, partitioner.TakePlan());
+    TSplitQuery query(LateLookupSql, settings);
+    auto& lowered = query.Lowered;
+    const auto split = ApplySplit(lowered, query.Partition(2));
     size_t lookupCuts = 0;
     for (const auto& cut : split.Cuts()) {
         const auto& edge = *cut.Sink->Inbound.front();
@@ -4436,17 +4442,13 @@ constexpr const char* RuntimeFilterJoinSql =
 // lanes, the merge of that fragment's lanes.
 TEST(DistributedScheduler, SplitsRuntimeFiltersSoEveryProbeMergesEveryBuildLane) {
     using namespace NQdb::NScheduler;
-    TParquetFile source(DecimalsPath);
     TSettings settings;
     settings.Scheduler.WorkerCount = 4;
     settings.ScanSplit.MaxScanTasks = 4;
-    auto lowered = LowerSql(RuntimeFilterJoinSql, source, settings, WithRuntimeFilters);
+    TSplitQuery query(RuntimeFilterJoinSql, settings, WithRuntimeFilters);
+    auto& lowered = query.Lowered;
     ASSERT_FALSE(lowered.RuntimeFilterBindings.empty());
-    TNoSink sink;
-    AttachSink(lowered, sink);
-    TPartitioner partitioner(lowered.Graph->Seal(), 3);
-    partitioner.Do();
-    const auto split = ApplySplit(lowered, partitioner.TakePlan());
+    const auto split = ApplySplit(lowered, query.Partition(3));
     const auto fragments = ExtractFragmentSpecs(lowered);
     ASSERT_EQ(fragments.size(), 3u);
 
@@ -4510,7 +4512,7 @@ TEST(DistributedScheduler, SplitsRuntimeFiltersSoEveryProbeMergesEveryBuildLane)
     }
     LoadKernelImage(image, slots);
     for (const auto& fragment : fragments) {
-        const auto graph = MaterializeGraph(DeserializeGraphSpec(SerializeGraphSpec(fragment)), &sink, slots);
+        const auto graph = MaterializeGraph(DeserializeGraphSpec(SerializeGraphSpec(fragment)), &query.Sink, slots);
         std::string error;
         const auto sealed = graph->Seal(&error);
         ASSERT_TRUE(sealed) << error;
@@ -4538,19 +4540,15 @@ constexpr const char* CteSql =
 // of its consumer lanes, which its CTE source seals.
 TEST(DistributedScheduler, SplitsACteIntoSegmentAndSpoolCuts) {
     using namespace NQdb::NScheduler;
-    TParquetFile source(DecimalsPath);
     TSettings settings;
     settings.Scheduler.WorkerCount = 4;
     settings.ScanSplit.MaxScanTasks = 4;
-    auto lowered = LowerSql(CteSql, source, settings);
+    TSplitQuery query(CteSql, settings);
+    auto& lowered = query.Lowered;
     ASSERT_EQ(lowered.CteSpools.size(), 1u);
     const auto segments = lowered.CteSpools[0].Segments;
     ASSERT_GT(segments, 1u);
-    TNoSink sink;
-    AttachSink(lowered, sink);
-    TPartitioner partitioner(lowered.Graph->Seal(), 3);
-    partitioner.Do();
-    const auto split = ApplySplit(lowered, partitioner.TakePlan());
+    const auto split = ApplySplit(lowered, query.Partition(3));
     const auto fragments = ExtractFragmentSpecs(lowered);
     ASSERT_EQ(fragments.size(), 3u);
 
@@ -4641,7 +4639,7 @@ TEST(DistributedScheduler, SplitsACteIntoSegmentAndSpoolCuts) {
     }
     LoadKernelImage(image, slots);
     for (const auto& fragment : fragments) {
-        const auto graph = MaterializeGraph(DeserializeGraphSpec(SerializeGraphSpec(fragment)), &sink, slots);
+        const auto graph = MaterializeGraph(DeserializeGraphSpec(SerializeGraphSpec(fragment)), &query.Sink, slots);
         std::string error;
         const auto sealed = graph->Seal(&error);
         ASSERT_TRUE(sealed) << error;
@@ -4737,6 +4735,18 @@ struct TQueryCluster {
             Cluster.Follower.Send<TPoison>(client, client, TPoison{});
         }
         return answers;
+    }
+
+    // Runs `sql` on the cluster; it must start two fragments and return the rows of a local run.
+    void ExpectRowsOfLocalRun(TDecimalsCompiler& compiler, const std::string& sql,
+        std::optional<size_t> width, const NQdb::NScheduler::TSettings& local)
+    {
+        std::vector<std::string> log;
+        const auto answer = Run(compiler, sql, width, log);
+        ASSERT_TRUE(answer);
+        ASSERT_TRUE(answer->Response) << answer->Response.error().ToString();
+        EXPECT_TRUE(std::ranges::contains(log, std::string("Query: started 2 fragments")));
+        EXPECT_EQ(*answer->Response, RunLocally(sql, local));
     }
 
     // The threads of the leader's and the follower's worker pools.
@@ -5325,12 +5335,7 @@ TEST(DistributedScheduler, QueryActorRunsRuntimeFiltersAcrossNodes) {
              "SELECT a.id, b.s FROM t a JOIN t b ON a.id = b.id WHERE b.id < 0 ORDER BY a.id"}) {
         for (const std::optional<size_t> width : {std::optional<size_t>(), std::optional<size_t>(4)}) {
             SCOPED_TRACE(sql + " width " + std::to_string(width.value_or(2)));
-            std::vector<std::string> log;
-            const auto answer = cluster.Run(compiler, sql, width, log);
-            ASSERT_TRUE(answer);
-            ASSERT_TRUE(answer->Response) << answer->Response.error().ToString();
-            EXPECT_TRUE(std::ranges::contains(log, std::string("Query: started 2 fragments")));
-            EXPECT_EQ(*answer->Response, RunLocally(sql, cluster.Settings));
+            ASSERT_NO_FATAL_FAILURE(cluster.ExpectRowsOfLocalRun(compiler, sql, width, cluster.Settings));
         }
     }
 }
@@ -5352,12 +5357,7 @@ TEST(DistributedScheduler, QueryActorRunsScanMorselsOnEveryNode) {
          }) {
         for (const std::optional<size_t> width : {std::optional<size_t>(), std::optional<size_t>(4)}) {
             SCOPED_TRACE(sql + " width " + std::to_string(width.value_or(2)));
-            std::vector<std::string> log;
-            const auto answer = cluster.Run(compiler, sql, width, log);
-            ASSERT_TRUE(answer);
-            ASSERT_TRUE(answer->Response) << answer->Response.error().ToString();
-            EXPECT_TRUE(std::ranges::contains(log, std::string("Query: started 2 fragments")));
-            EXPECT_EQ(*answer->Response, RunLocally(sql, staticRanges));
+            ASSERT_NO_FATAL_FAILURE(cluster.ExpectRowsOfLocalRun(compiler, sql, width, staticRanges));
         }
     }
 }
@@ -5379,12 +5379,7 @@ TEST(DistributedScheduler, QueryActorRunsShufflesThroughRelays) {
              }) {
             SCOPED_TRACE(sql);
             EXPECT_GT(RelayCuts(compiler, sql, cluster.Settings, 4), 0u);
-            std::vector<std::string> log;
-            const auto answer = cluster.Run(compiler, sql, 4, log);
-            ASSERT_TRUE(answer);
-            ASSERT_TRUE(answer->Response) << answer->Response.error().ToString();
-            EXPECT_TRUE(std::ranges::contains(log, std::string("Query: started 2 fragments")));
-            EXPECT_EQ(*answer->Response, RunLocally(sql, cluster.Settings));
+            ASSERT_NO_FATAL_FAILURE(cluster.ExpectRowsOfLocalRun(compiler, sql, 4, cluster.Settings));
         }
     }
 }
@@ -5403,15 +5398,11 @@ TEST(DistributedScheduler, QueryActorRunsCtesAcrossNodes) {
 
     // At width 4 both kinds of CTE cut run: segments to the publish task and
     // copies of the spool to the other node's consumer lanes.
-    TParquetFile table(DecimalsPath);
     auto settings = cluster.Settings;
     settings.Scheduler.WorkerCount = 4;
-    auto lowered = LowerSql(CteSql, table, settings, WithoutRuntimeFilters);
-    TNoSink sink;
-    AttachSink(lowered, sink);
-    TPartitioner partitioner(lowered.Graph->Seal(), 2);
-    partitioner.Do();
-    ApplySplit(lowered, partitioner.TakePlan());
+    TSplitQuery query(CteSql, settings, WithoutRuntimeFilters);
+    auto& lowered = query.Lowered;
+    ApplySplit(lowered, query.Partition(2));
     size_t copies = 0;
     size_t segmentCuts = 0;
     for (const auto& record : lowered.NodeSpecs) {
@@ -5436,12 +5427,7 @@ TEST(DistributedScheduler, QueryActorRunsCtesAcrossNodes) {
          }) {
         for (const std::optional<size_t> width : {std::optional<size_t>(), std::optional<size_t>(4)}) {
             SCOPED_TRACE(sql + " width " + std::to_string(width.value_or(2)));
-            std::vector<std::string> log;
-            const auto answer = cluster.Run(compiler, sql, width, log);
-            ASSERT_TRUE(answer);
-            ASSERT_TRUE(answer->Response) << answer->Response.error().ToString();
-            EXPECT_TRUE(std::ranges::contains(log, std::string("Query: started 2 fragments")));
-            EXPECT_EQ(*answer->Response, RunLocally(sql, cluster.Settings));
+            ASSERT_NO_FATAL_FAILURE(cluster.ExpectRowsOfLocalRun(compiler, sql, width, cluster.Settings));
         }
     }
 }
