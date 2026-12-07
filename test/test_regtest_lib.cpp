@@ -119,11 +119,11 @@ std::string OptionError(std::vector<std::string> arguments) {
 TEST(RegTestOptions, ParsesOptionsAndKeepsTheOthers) {
     int remaining = 0;
     const auto options = ParseOptions(
-        {"root", "--timing", "--join:table=legacy", "--gtest_filter=*", "--print", "--canonize", "--help"},
+        {"root", "--timing", "--join:table=symmetric", "--gtest_filter=*", "--print", "--canonize", "--help"},
         &remaining);
     EXPECT_TRUE(options.Timing);
     EXPECT_TRUE(options.Engine.IsSet("join", "table"));
-    EXPECT_EQ(options.Engine.GetString("join", "table"), "legacy");
+    EXPECT_EQ(options.Engine.GetString("join", "table"), "symmetric");
     // test_reg, root, --gtest_filter, --print, --canonize, --help remain for main and gtest.
     EXPECT_EQ(remaining, 6);
 }
@@ -188,7 +188,7 @@ TEST(RegTestOptions, UnknownOptionFailsAndListsKnownOptionsFromTheTable) {
 
 TEST(RegTestOptions, BadOverrideNamesTheKeyAndAcceptedValues) {
     const auto error = OptionError({"--join:table=hash"});
-    EXPECT_NE(error.find("one of: row, legacy"), std::string::npos) << error;
+    EXPECT_NE(error.find("one of: row, symmetric"), std::string::npos) << error;
     EXPECT_NE(OptionError({"--join:tabel=row"}).find("accepted keys"), std::string::npos);
 }
 

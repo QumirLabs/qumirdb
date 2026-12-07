@@ -9,7 +9,7 @@ namespace NQdb {
 
 namespace {
 
-// Rows per materialized output batch. Larger than the legacy join's 1024:
+// Rows per materialized output batch. Larger than the symmetric join's 1024:
 // every batch is one hop through the downstream queue.
 constexpr int64_t RowJoinOutputBatchRows = 16384;
 

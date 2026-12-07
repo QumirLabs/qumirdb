@@ -1136,7 +1136,7 @@ std::vector<uint32_t> JoinHashEntries(const NScheduler::TGraphSpec& spec)
 TEST(ExecPlanBuilder, HashJoinGraphRunsFromItsSerializedSpec) {
     auto settings = MultiSettings();
     // The symmetric table; the row table would take this inner join.
-    settings.Join.Table = NScheduler::EJoinTableKind::Legacy;
+    settings.Join.Table = NScheduler::EJoinTableKind::Symmetric;
     const auto rows = ExpectQueryFromSpec(
         "SELECT a.id, b.d9, a.s FROM t a JOIN t b ON a.id = b.id WHERE a.id % 3 <> 0",
         settings, false, [](const NScheduler::TGraphSpec& spec) {
@@ -1226,9 +1226,9 @@ void ExpectRuntimeFilterJoinFromSpec(NScheduler::EJoinTableKind table)
     const auto rows = ExpectQueryFromSpec(
         "SELECT a.id, a.d9, b.s FROM t a JOIN (SELECT id, s FROM t WHERE id % 4 = 0) b ON a.id = b.id",
         settings, false, [table](const NScheduler::TGraphSpec& spec) {
-            const bool legacy = table == NScheduler::EJoinTableKind::Legacy;
-            EXPECT_EQ(CountNodes<NScheduler::THashJoinNode>(spec), legacy ? 2u : 0u);
-            EXPECT_EQ(CountNodes<NScheduler::TRowJoinNode>(spec), legacy ? 0u : 2u);
+            const bool symmetric = table == NScheduler::EJoinTableKind::Symmetric;
+            EXPECT_EQ(CountNodes<NScheduler::THashJoinNode>(spec), symmetric ? 2u : 0u);
+            EXPECT_EQ(CountNodes<NScheduler::TRowJoinNode>(spec), symmetric ? 0u : 2u);
             ASSERT_EQ(spec.RuntimeFilterBindings.size(), 1u);
             EXPECT_EQ(spec.RuntimeFilterBindings[0].ProducerCount, 4u);
             EXPECT_TRUE(spec.RuntimeFilterKernel);
@@ -1284,7 +1284,7 @@ void ExpectRuntimeFilterJoinFromSpec(NScheduler::EJoinTableKind table)
 }
 
 TEST(ExecPlanBuilder, RuntimeFilterHashJoinGraphRunsFromItsSerializedSpec) {
-    ExpectRuntimeFilterJoinFromSpec(NScheduler::EJoinTableKind::Legacy);
+    ExpectRuntimeFilterJoinFromSpec(NScheduler::EJoinTableKind::Symmetric);
 }
 
 TEST(ExecPlanBuilder, RuntimeFilterRowJoinGraphRunsFromItsSerializedSpec) {

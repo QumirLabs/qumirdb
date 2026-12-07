@@ -198,12 +198,12 @@ ctest --test-dir build -R '^test_reg_[0-9]$' -j 4 --output-on-failure
 overrides its location. Run settings are arguments, never environment variables:
 the runner's own `--timing` and `--trace-fixtures`, and the engine settings of the
 same config as `qdb`, as `--config <path>` and `--section:key=value` (for example
-`--join:table=legacy`, `--optimizer:dump_passes=true`, `--io:arrow_memory_pool=system`).
+`--join:table=symmetric`, `--optimizer:dump_passes=true`, `--io:arrow_memory_pool=system`).
 `test_reg` does not read the default config file, so a run does not depend on the
 home directory. An unknown key or value fails at once and lists the accepted ones.
 `ctest` passes the CMake variable `QDB_JIT_CACHE_DIR` as `--jit:cache_dir=`, and
-`-DQDB_TEST_REG_VARIANTS=ON` adds `test_reg_legacy_join`, the full suite over the
-legacy join table, `test_reg_row_aggregate`, the full suite with
+`-DQDB_TEST_REG_VARIANTS=ON` adds `test_reg_symmetric_join`, the full suite over the
+symmetric join table, `test_reg_row_aggregate`, the full suite with
 `--aggregate:table=row`, and `test_reg_cascade_global`, the full suite with
 `--aggregate:cascade_global=true`. Use `--canonize` only for understood, intended expectation
 changes, then review the golden diff and check the affected cases again. Do not

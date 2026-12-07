@@ -85,18 +85,18 @@ struct TScanSplitSettings {
 
 // Which hash table an inner equi-join with a fixed build side uses. Row is the
 // arena of build rows behind a salted pointer table (kernel/join/join_rows.oz);
-// Legacy is the symmetric Robin Hood table with per-key row-id buckets.
+// Symmetric is the symmetric Robin Hood table with per-key row-id buckets.
 enum class EJoinTableKind {
     Row = 0,
-    Legacy = 1,
+    Symmetric = 1,
 };
 
 // The names the config accepts.
-inline constexpr std::string_view JoinTableKindNames = "row, legacy";
+inline constexpr std::string_view JoinTableKindNames = "row, symmetric";
 
 inline std::optional<EJoinTableKind> ParseJoinTableKind(std::string_view name) {
     if (name == "row") return EJoinTableKind::Row;
-    if (name == "legacy") return EJoinTableKind::Legacy;
+    if (name == "symmetric") return EJoinTableKind::Symmetric;
     return std::nullopt;
 }
 

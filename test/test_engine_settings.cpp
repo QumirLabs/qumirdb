@@ -21,11 +21,11 @@ TEST(EngineSettings, UnsetKeysLeaveSettingsAlone) {
     auto config = MakeConfig();
     TEngineSettings settings;
     settings.Scheduler.Scheduler.WorkerCount = 3;
-    settings.Scheduler.Join.Table = NScheduler::EJoinTableKind::Legacy;
+    settings.Scheduler.Join.Table = NScheduler::EJoinTableKind::Symmetric;
     settings.Optimizer.EnableCbo = false;
     ApplyEngineConfig(config, settings);
     EXPECT_EQ(settings.Scheduler.Scheduler.WorkerCount, 3u);
-    EXPECT_EQ(settings.Scheduler.Join.Table, NScheduler::EJoinTableKind::Legacy);
+    EXPECT_EQ(settings.Scheduler.Join.Table, NScheduler::EJoinTableKind::Symmetric);
     EXPECT_FALSE(settings.Optimizer.EnableCbo);
 }
 
@@ -113,7 +113,7 @@ TEST(EngineSettings, OverridesReachTheirFields) {
              "queue:debug_counters=true",
              "scan:strategy=serial_read",
              "scan:max_tasks=5",
-             "join:table=legacy",
+             "join:table=symmetric",
              "join:runtime_filters=false",
              "join:force_runtime_filters=true",
              "shuffle:partitions=6",
@@ -150,7 +150,7 @@ TEST(EngineSettings, OverridesReachTheirFields) {
     EXPECT_TRUE(settings.Scheduler.Queue.EnableDebugCounters);
     EXPECT_EQ(settings.Scheduler.ScanSplit.Strategy, NScheduler::EScanSplitStrategy::SerialRead);
     EXPECT_EQ(settings.Scheduler.ScanSplit.MaxScanTasks, 5u);
-    EXPECT_EQ(settings.Scheduler.Join.Table, NScheduler::EJoinTableKind::Legacy);
+    EXPECT_EQ(settings.Scheduler.Join.Table, NScheduler::EJoinTableKind::Symmetric);
     EXPECT_FALSE(settings.Optimizer.EnableRuntimeFilters);
     EXPECT_TRUE(settings.Optimizer.ForceRuntimeFilters);
     EXPECT_EQ(settings.Scheduler.HashShuffle.PartitionCount, 6u);
@@ -184,7 +184,7 @@ TEST(EngineSettings, BadSettingsAreErrorsThatListTheAccepted) {
         EXPECT_FALSE(result.has_value()) << spec;
         return result ? std::string() : result.error();
     };
-    EXPECT_NE(message("join:table=hash").find("one of: row, legacy"), std::string::npos);
+    EXPECT_NE(message("join:table=hash").find("one of: row, symmetric"), std::string::npos);
     EXPECT_NE(message("aggregate:table=rows").find("one of: auto, swiss, row"), std::string::npos);
     EXPECT_NE(message("kernel:backend=jit").find("one of: llvm, vm"), std::string::npos);
     EXPECT_NE(message("aggregate:cascade_global=yes").find("one of: auto, true, false"), std::string::npos);

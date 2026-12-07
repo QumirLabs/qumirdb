@@ -89,7 +89,7 @@ namespace {
 using namespace NQdb;
 
 // The browser runtime drives only the symmetric join table.
-constexpr auto BrowserJoinTable = NQdb::NScheduler::EJoinTableKind::Legacy;
+constexpr auto BrowserJoinTable = NQdb::NScheduler::EJoinTableKind::Symmetric;
 
 constexpr int64_t WasmPageSize = 65536;
 constexpr int64_t WasmSlot0 = 1 << 20;
@@ -942,7 +942,7 @@ NQdb::NScheduler::TSettings ParseSchedulerSettings(const llvm::json::Object& roo
     // The browser runtime drives the symmetric join protocol
     // (service/static/browser_runtime.js); the row join table is native-only
     // until it is ported there.
-    settings.Join.Table = NQdb::NScheduler::EJoinTableKind::Legacy;
+    settings.Join.Table = NQdb::NScheduler::EJoinTableKind::Symmetric;
     // It also keeps every aggregate in the swiss table.
     settings.Aggregate.Table = NQdb::NScheduler::EAggregateTableKind::Swiss;
 

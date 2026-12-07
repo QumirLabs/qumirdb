@@ -242,7 +242,7 @@ std::vector<TOut4> ExpectedInner() {
 // Most tests choose a build side on the default table; a few check the ratio
 // rule that only the symmetric table keeps.
 const auto DefaultTable = NScheduler::TJoinSettings{}.Table;
-constexpr auto SymmetricTable = NScheduler::EJoinTableKind::Legacy;
+constexpr auto SymmetricTable = NScheduler::EJoinTableKind::Symmetric;
 
 // Minimal operator carrying a schema and Stats_, to exercise ChooseJoinBuildSide.
 class TFakeSource : public IOperator {
