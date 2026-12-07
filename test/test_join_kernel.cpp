@@ -741,7 +741,7 @@ TEST_F(JoinKeyHash, JoinWithPrecomputedHashesSkipsUnselectedRows) {
     Prepare(left, Hash_.Left);
     Prepare(right, Hash_.Right);
 
-    Spec_.HasPrecomputedHash = true;
+    Spec_.HasPrecomputedHash = {true, true};
     auto kernels = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileJoin(Spec_);
     THashTable leftTable{}, rightTable{};
     TPairBuffer pairs{};
@@ -2572,7 +2572,7 @@ TEST_F(MarkJoinKernel, ReadsPrecomputedLeftHashes) {
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
     auto spec = MarkJoinSpec(leftType, rightType, {{"lk", "rk"}});
     auto hash = compiler.CompileJoinHash(spec);
-    spec.HasPrecomputedHash = true;
+    spec.HasPrecomputedHash = {true, true};
     auto kernels = compiler.CompileJoin(spec);
 
     uint32_t seed = 99;

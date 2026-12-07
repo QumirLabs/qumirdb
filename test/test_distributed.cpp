@@ -5390,6 +5390,9 @@ TEST(DistributedScheduler, QueryActorRunsShufflesThroughRelays) {
                      "WHERE id % 3 <> 0 GROUP BY id % 7 ORDER BY k"),
                  std::string(RuntimeFilterJoinSql),
                  std::string("SELECT id, d9 FROM t WHERE id IN (SELECT id FROM t WHERE id % 7 = 0) ORDER BY id"),
+                 // Without filters, the second join reads the first one's lanes wherever the split puts them.
+                 std::string("SELECT a.id, c.d9 FROM t a JOIN t b ON a.id = b.id JOIN t c ON a.id = c.id "
+                     "WHERE a.id % 5 = 0 ORDER BY a.id"),
              }) {
             SCOPED_TRACE(sql);
             EXPECT_GT(RelayCuts(compiler, sql, cluster.Settings, 4), 0u);

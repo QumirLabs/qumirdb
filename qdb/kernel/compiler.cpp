@@ -2659,7 +2659,7 @@ TAggregateKernels TKernelCompiler::CompileAggregate(
         : std::nullopt;
     auto program = NKernel::BuildGenericAggregateFusedProgramAst(
         *Annotation_.Modules, inputType, keyDescriptor, layout,
-        columnType, rowSetType, hashTableType, spec.HasPrecomputedHash, spec.EmptyInputGroups,
+        columnType, rowSetType, hashTableType, spec.HasPrecomputedHash[0], spec.EmptyInputGroups,
         rows);
     if (!program) {
         throw NQumir::TError(
@@ -3165,17 +3165,19 @@ TRowJoinKernels TKernelCompiler::CompileRowJoin(
         for (auto& f : *library) {
             program.push_back(std::move(f));
         }
+        const bool buildHashed = spec.HasPrecomputedHash[buildIsLeft ? 0 : 1];
+        const bool probeHashed = spec.HasPrecomputedHash[buildIsLeft ? 1 : 0];
         program.push_back(NKernel::GenRowJoinAppendAst(
-            types, keyDesc, layout, "jr_append_batch", joinTypes, spec.HasPrecomputedHash,
+            types, keyDesc, layout, "jr_append_batch", joinTypes, buildHashed,
             /*nullKeys=*/false));
         if (keepsNullKeyRows) {
             program.push_back(NKernel::GenRowJoinAppendAst(
-                types, keyDesc, layout, "jr_append_null_keys", joinTypes, spec.HasPrecomputedHash,
+                types, keyDesc, layout, "jr_append_null_keys", joinTypes, buildHashed,
                 /*nullKeys=*/true));
         }
         program.push_back(NKernel::GenRowJoinProbeAst(
             types, keyDesc, layout, /*probeIsLeft=*/!buildIsLeft, onMatch, emitUnmatched,
-            "jr_probe_batch", joinTypes, spec.HasPrecomputedHash));
+            "jr_probe_batch", joinTypes, probeHashed));
         program.push_back(NKernel::GenRowJoinDispatchAst(types, keyDesc, layout, joinTypes, spec.JoinType));
         program.push_back(NKernel::GenRowJoinMaterializeAst(
             types, *leftType, *rightType, buildIsLeft,
@@ -3250,7 +3252,7 @@ TJoinKernels TKernelCompiler::CompileJoin(
     const NQumir::NAst::TExprPtr& residualPredicate,
     const NQumir::NAst::TStructType* innerType,
     size_t leftFieldCount,
-    bool hasPrecomputedHash)
+    std::array<bool, 2> hasPrecomputedHash)
 {
     auto& types = *Types_;
     using namespace NQumir::NAst;
@@ -3341,27 +3343,27 @@ TJoinKernels TKernelCompiler::CompileJoin(
         const bool markBoth = type == EJoinType::Full && residualPredicate;
         program.push_back(NKernel::GenJoinProcessAst(types, keyDesc, /*isLeft=*/true,
             "jt_process_left", columnType, rowSetType, hashTableType, pairBufferType,
-            stringViewType, hasPrecomputedHash, markBoth));
+            stringViewType, hasPrecomputedHash[0], markBoth));
         program.push_back(NKernel::GenJoinProcessAst(types, keyDesc, /*isLeft=*/false,
             "jt_process_right", columnType, rowSetType, hashTableType, pairBufferType,
-            stringViewType, hasPrecomputedHash, markBoth));
+            stringViewType, hasPrecomputedHash[1], markBoth));
         // A streaming outer join builds its preserved side, so the stream of
         // the other side marks the build rows it matches.
         program.push_back(NKernel::GenJoinProbeAst(types, keyDesc, /*isLeft=*/true,
             "jt_probe_left_stream", columnType, rowSetType, hashTableType, pairBufferType,
-            stringViewType, hasPrecomputedHash, /*markMatched=*/type == EJoinType::Right));
+            stringViewType, hasPrecomputedHash[0], /*markMatched=*/type == EJoinType::Right));
         program.push_back(NKernel::GenJoinProbeAst(types, keyDesc, /*isLeft=*/false,
             "jt_probe_right_stream", columnType, rowSetType, hashTableType, pairBufferType,
-            stringViewType, hasPrecomputedHash, /*markMatched=*/type == EJoinType::Left));
+            stringViewType, hasPrecomputedHash[1], /*markMatched=*/type == EJoinType::Left));
         if (isSemiAnti) {
             program.push_back(NKernel::GenJoinInsertRowsOnlyAst(
                 types, keyDesc, /*isLeft=*/true, "jt_insert_left_only",
                 columnType, rowSetType, hashTableType, pairBufferType,
-                stringViewType, hasPrecomputedHash));
+                stringViewType, hasPrecomputedHash[0]));
             program.push_back(NKernel::GenJoinProbeMarkAst(
                 types, keyDesc, /*keyDecides=*/!residualPredicate, "jt_probe_right_mark",
                 columnType, rowSetType, hashTableType, pairBufferType,
-                stringViewType, hasPrecomputedHash));
+                stringViewType, hasPrecomputedHash[1]));
         }
         if (isSemiAnti && !residualPredicate) {
             program.push_back(NKernel::GenJoinInsertKeyOnlyAst(
@@ -3374,7 +3376,7 @@ TJoinKernels TKernelCompiler::CompileJoin(
             program.push_back(NKernel::GenJoinProbeSemiAst(
                 types, keyDesc, /*isAnti=*/type == EJoinType::LeftAnti,
                 "jt_probe_left_semi", columnType, rowSetType, hashTableType,
-                pairBufferType, stringViewType, hasPrecomputedHash));
+                pairBufferType, stringViewType, hasPrecomputedHash[0]));
         }
         if (isOuter) {
             // jt_finalize_outer: same logic as ANTI (emit own rows with no opp match)
@@ -3386,14 +3388,14 @@ TJoinKernels TKernelCompiler::CompileJoin(
             program.push_back(NKernel::GenJoinInsertRowsOnlyAst(
                 types, keyDesc, /*isLeft=*/true, "jt_insert_left_only",
                 columnType, rowSetType, hashTableType, pairBufferType,
-                stringViewType, hasPrecomputedHash));
+                stringViewType, hasPrecomputedHash[0]));
             program.push_back(NKernel::GenJoinInsertKeyOnlyAst(
                 types, keyDesc, "jt_insert_key_only",
                 columnType, rowSetType, hashTableType, pairBufferType,
                 stringViewType));
             program.push_back(NKernel::GenMarkJoinProbeAst(
                 types, keyDesc, "mj_probe_left", columnType, rowSetType, hashTableType,
-                pairBufferType, stringViewType, hasPrecomputedHash));
+                pairBufferType, stringViewType, hasPrecomputedHash[0]));
         }
         program.push_back(NKernel::GenJoinDispatchAst(
             types, keyDesc, type, static_cast<bool>(residualPredicate),

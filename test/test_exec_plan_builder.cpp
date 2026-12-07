@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <expected>
 #include <functional>
+#include <initializer_list>
 #include <numeric>
 #include <optional>
 #include <ranges>
@@ -219,9 +220,10 @@ struct TBuiltPlan {
 TBuiltPlan Lower(
     std::string_view sql,
     const std::unordered_map<std::string, ITable*>& sources,
-    NScheduler::TSettings settings)
+    NScheduler::TSettings settings,
+    TPlanPassOptions passes = {.EnableCbo = false})
 {
-    auto logical = BuildSqlPlan(sql, sources);
+    auto logical = BuildSqlPlan(sql, sources, std::move(passes));
     auto lowered = NScheduler::LowerPlanToGraph(logical, SharedTestTypes(), settings, nullptr, TestAnnotation());
     auto exec = BuildExecPlan(lowered);
     if (!exec) {
@@ -1067,7 +1069,7 @@ constexpr std::string_view GroupedLeftJoinInput =
     " FROM (SELECT id % 8 AS k FROM t) a "
     "LEFT JOIN (SELECT id % 8 AS k FROM t WHERE id % 2 = 0) b ON a.k = b.k";
 
-TEST(ExecPlanBuilder, GroupedAggregateReusesPreservedJoinPartitions) {
+TEST(ExecPlanBuilder, AggregateReusesJoinPartitions) {
     auto settings = MultiSettings();
     settings.Aggregate.PartialMinInputRows = 0;
     const auto rows = ExpectQueryFromSpec(
@@ -1104,6 +1106,213 @@ TEST(ExecPlanBuilder, GroupedAggregateExchangesNullExtendedJoinKeys) {
         });
     EXPECT_EQ(rows, (std::vector<std::string>{
         "0,1024", "2,1024", "4,1024", "6,1024", "NULL,128", "k,n"}));
+}
+
+// The inputs of the partitioning tests: 32 rows per key value over four scan
+// lanes. b keeps the even keys, c the keys 0 and 4, d eight rows of key 0.
+constexpr std::string_view PartitionedA = "(SELECT id % 8 AS ak, id % 4 AS av FROM t) a";
+constexpr std::string_view PartitionedB = "(SELECT id % 8 AS bk FROM t WHERE id % 2 = 0) b";
+constexpr std::string_view PartitionedC = "(SELECT id % 8 AS ck, id % 4 AS cv FROM t WHERE id % 4 = 0) c";
+constexpr std::string_view PartitionedD = "(SELECT id % 8 AS dk FROM t WHERE id % 32 = 0) d";
+
+std::string PartitionedSql(std::string_view select, std::initializer_list<std::string_view> from)
+{
+    std::string sql(select);
+    for (const auto part : from) {
+        sql += " ";
+        sql += part;
+    }
+    return sql;
+}
+
+// The inputs of TNodes tasks that come lane to lane, not from a hash shuffle.
+template <class... TNodes>
+size_t LaneToLaneInputs(const NScheduler::TGraphSpec& spec)
+{
+    return std::ranges::count_if(spec.Edges, [&](const NScheduler::TEdgeSpec& edge) {
+        const auto& dst = spec.Nodes[edge.Dst].Body;
+        return (std::holds_alternative<TNodes>(dst) || ...)
+            && !std::holds_alternative<NScheduler::THashShuffleNode>(spec.Nodes[edge.Src].Body);
+    });
+}
+
+size_t JoinLaneToLaneInputs(const NScheduler::TGraphSpec& spec)
+{
+    return LaneToLaneInputs<NScheduler::THashJoinNode, NScheduler::TRowJoinNode>(spec);
+}
+
+// Two partitions without runtime filters, which keep a join's own shuffles;
+// the rows must match the plan without any exchange.
+std::vector<std::string> ExpectPartitionedQuery(
+    const std::string& sql, const std::function<void(const NScheduler::TGraphSpec&)>& checkSpec)
+{
+    auto settings = MultiSettings();
+    settings.Aggregate.EnablePartial = false;
+    const TPlanPassOptions passes{.EnableCbo = false, .EnableRuntimeFilters = false};
+    const auto rows = ExpectQueryFromSpec(sql, settings, false, checkSpec, passes);
+    EXPECT_EQ(rows, ExpectQueryFromSpec(sql, SingleSettings(), false, [](const NScheduler::TGraphSpec&) {}, passes));
+    return rows;
+}
+
+TEST(ExecPlanBuilder, JoinReusesLeftJoinPartitions) {
+    const auto rows = ExpectPartitionedQuery(
+        PartitionedSql("SELECT COUNT(*) AS n FROM", {
+            PartitionedA, "JOIN", PartitionedB, "ON ak = bk JOIN", PartitionedC, "ON ak = ck"}),
+        [](const NScheduler::TGraphSpec& spec) {
+            // a, b and c shuffle; the first join's lanes feed the second.
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 12u);
+            EXPECT_EQ(JoinLaneToLaneInputs(spec), 2u);
+        });
+    EXPECT_EQ(rows, (std::vector<std::string>{"65536", "n"}));
+}
+
+TEST(ExecPlanBuilder, JoinReusesRightJoinPartitions) {
+    const auto rows = ExpectPartitionedQuery(
+        PartitionedSql("SELECT COUNT(*) AS n FROM", {
+            PartitionedC, "JOIN (SELECT ak FROM", PartitionedA, "JOIN", PartitionedB, "ON ak = bk) ab ON ck = ak"}),
+        [](const NScheduler::TGraphSpec& spec) {
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 12u);
+            EXPECT_EQ(JoinLaneToLaneInputs(spec), 2u);
+        });
+    EXPECT_EQ(rows, (std::vector<std::string>{"65536", "n"}));
+}
+
+TEST(ExecPlanBuilder, JoinReusesBothJoinPartitions) {
+    const auto rows = ExpectPartitionedQuery(
+        PartitionedSql("SELECT COUNT(*) AS n FROM (SELECT ak FROM", {
+            PartitionedA, "JOIN", PartitionedB, "ON ak = bk) ab JOIN (SELECT ck FROM",
+            PartitionedC, "JOIN", PartitionedD, "ON ck = dk) cd ON ak = ck"}),
+        [](const NScheduler::TGraphSpec& spec) {
+            // Only the scans shuffle.
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 16u);
+            EXPECT_EQ(JoinLaneToLaneInputs(spec), 4u);
+        });
+    EXPECT_EQ(rows, (std::vector<std::string>{"262144", "n"}));
+}
+
+TEST(ExecPlanBuilder, JoinExchangesDifferentKeys) {
+    const auto rows = ExpectPartitionedQuery(
+        PartitionedSql("SELECT COUNT(*) AS n FROM", {
+            PartitionedA, "JOIN", PartitionedB, "ON ak = bk JOIN", PartitionedC, "ON av = ck"}),
+        [](const NScheduler::TGraphSpec& spec) {
+            // The first join's lanes are partitioned on ak, not av.
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 14u);
+            EXPECT_EQ(JoinLaneToLaneInputs(spec), 0u);
+        });
+    EXPECT_EQ(rows, (std::vector<std::string>{"65536", "n"}));
+}
+
+TEST(ExecPlanBuilder, JoinReusesPartitionsOnSubsetOfKeys) {
+    const auto rows = ExpectPartitionedQuery(
+        PartitionedSql("SELECT COUNT(*) AS n FROM", {
+            PartitionedA, "JOIN", PartitionedB, "ON ak = bk JOIN", PartitionedC, "ON ak = ck AND av = cv"}),
+        [](const NScheduler::TGraphSpec& spec) {
+            // c shuffles on ck alone, as the first join's lanes are.
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 12u);
+            EXPECT_EQ(JoinLaneToLaneInputs(spec), 2u);
+        });
+    EXPECT_EQ(rows, (std::vector<std::string>{"65536", "n"}));
+}
+
+TEST(ExecPlanBuilder, JoinReusesPartitionsThroughProjection) {
+    const auto renamed = ExpectPartitionedQuery(
+        PartitionedSql("SELECT COUNT(*) AS n FROM (SELECT ak AS k, ak + 4 AS nk FROM", {
+            PartitionedA, "JOIN", PartitionedB, "ON ak = bk) ab JOIN", PartitionedC, "ON k = ck"}),
+        [](const NScheduler::TGraphSpec& spec) {
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 12u);
+            EXPECT_EQ(JoinLaneToLaneInputs(spec), 2u);
+        });
+    EXPECT_EQ(renamed, (std::vector<std::string>{"65536", "n"}));
+    // A computed column is not a key.
+    const auto computed = ExpectPartitionedQuery(
+        PartitionedSql("SELECT COUNT(*) AS n FROM (SELECT ak AS k, ak + 4 AS nk FROM", {
+            PartitionedA, "JOIN", PartitionedB, "ON ak = bk) ab JOIN", PartitionedC, "ON nk = ck"}),
+        [](const NScheduler::TGraphSpec& spec) {
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 14u);
+            EXPECT_EQ(JoinLaneToLaneInputs(spec), 0u);
+        });
+    EXPECT_EQ(computed, (std::vector<std::string>{"32768", "n"}));
+}
+
+TEST(ExecPlanBuilder, JoinExchangesNullExtendedKeys) {
+    const auto preserved = ExpectPartitionedQuery(
+        PartitionedSql("SELECT COUNT(*) AS n FROM", {
+            PartitionedA, "LEFT JOIN", PartitionedB, "ON ak = bk JOIN", PartitionedC, "ON ak = ck"}),
+        [](const NScheduler::TGraphSpec& spec) {
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 12u);
+            EXPECT_EQ(JoinLaneToLaneInputs(spec), 2u);
+        });
+    EXPECT_EQ(preserved, (std::vector<std::string>{"65536", "n"}));
+    // Unmatched rows carry a NULL bk from the lane of their ak.
+    const auto extended = ExpectPartitionedQuery(
+        PartitionedSql("SELECT COUNT(*) AS n FROM", {
+            PartitionedA, "LEFT JOIN", PartitionedB, "ON ak = bk LEFT JOIN", PartitionedC, "ON bk = ck"}),
+        [](const NScheduler::TGraphSpec& spec) {
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 14u);
+            EXPECT_EQ(JoinLaneToLaneInputs(spec), 0u);
+        });
+    EXPECT_EQ(extended, (std::vector<std::string>{"67712", "n"}));
+}
+
+TEST(ExecPlanBuilder, AggregateReusesAggregatePartitions) {
+    const auto rows = ExpectPartitionedQuery(
+        PartitionedSql("SELECT ak, n, COUNT(*) AS m FROM (SELECT ak, COUNT(*) AS n FROM", {
+            PartitionedA, "GROUP BY ak) g GROUP BY ak, n"}),
+        [](const NScheduler::TGraphSpec& spec) {
+            // Equal (ak, n) groups share their ak lane.
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 4u);
+            EXPECT_EQ(LaneToLaneInputs<NScheduler::TAggregateNode>(spec), 2u);
+        });
+    EXPECT_EQ(rows, (std::vector<std::string>{
+        "0,32,1", "1,32,1", "2,32,1", "3,32,1", "4,32,1", "5,32,1", "6,32,1", "7,32,1", "ak,n,m"}));
+}
+
+TEST(ExecPlanBuilder, WindowReusesJoinPartitions) {
+    const auto rows = ExpectPartitionedQuery(
+        PartitionedSql("SELECT COUNT(*) AS n, MAX(r) AS top FROM (SELECT SUM(bk) OVER (PARTITION BY ak) AS r FROM", {
+            PartitionedA, "JOIN", PartitionedB, "ON ak = bk) w"}),
+        [](const NScheduler::TGraphSpec& spec) {
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 8u);
+            EXPECT_EQ(LaneToLaneInputs<NScheduler::TWindowNode>(spec), 2u);
+        });
+    EXPECT_EQ(rows, (std::vector<std::string>{"4096,6144", "n,top"}));
+}
+
+TEST(ExecPlanBuilder, JoinExchangesDifferentPartitionCounts) {
+    // With partitions chosen per exchange, the large aggregate takes four and
+    // the join two.
+    TStatsSplitMockSource g(100'000'000, 50'000'000);
+    TStatsSplitMockSource l(100'000'000, 50'000'000);
+    TStatsSplitMockSource r(100'000'000, 50'000'000);
+    const std::unordered_map<std::string, ITable*> sources{{"g", &g}, {"l", &l}, {"r", &r}};
+    auto settings = MultiSettings();
+    settings.HashShuffle.PartitionCount = 0;
+    settings.HashShuffle.MaxPartitionCount = 0;
+    settings.Aggregate.EnablePartial = false;
+    const auto built = Lower(
+        "SELECT gk FROM (SELECT k AS gk FROM g GROUP BY k) x "
+        "JOIN (SELECT l.k AS jk FROM l JOIN r ON l.k = r.k) y ON gk = jk",
+        sources, settings, {.EnableCbo = false, .EnableRuntimeFilters = false});
+    ASSERT_EQ(built.Repartitions.size(), 4u);
+    EXPECT_EQ(built.Repartitions[0].Destinations, 4u);
+    EXPECT_EQ(built.Repartitions[1].Destinations, 2u);
+    EXPECT_EQ(built.Repartitions[2].Destinations, 2u);
+    // The aggregate's four lanes go into the join's two partitions.
+    EXPECT_EQ(built.Repartitions[3].Sources, 4u);
+    EXPECT_EQ(built.Repartitions[3].Destinations, 2u);
+}
+
+TEST(ExecPlanBuilder, JoinPublishingRuntimeFilterKeepsItsShuffles) {
+    TStatsSplitMockSource a(100'000'000, 50'000'000);
+    TStatsSplitMockSource b(100'000'000, 50'000'000);
+    TStatsSplitMockSource c(100'000'000, 50'000'000);
+    const std::unordered_map<std::string, ITable*> sources{{"a", &a}, {"b", &b}, {"c", &c}};
+    constexpr std::string_view sql = "SELECT a.k FROM a JOIN b ON a.k = b.k JOIN c ON a.k = c.k";
+    EXPECT_EQ(Lower(sql, sources, MultiSettings(), {.EnableCbo = false, .EnableRuntimeFilters = false})
+        .Repartitions.size(), 3u);
+    // The build side's shuffle publishes the filter (stage 2 decouples them).
+    EXPECT_EQ(Lower(sql, sources, MultiSettings(), {.EnableCbo = false, .ForceRuntimeFilters = true})
+        .Repartitions.size(), 4u);
 }
 
 // The grouped cascade: a partial aggregate per scan lane, the shuffle, then

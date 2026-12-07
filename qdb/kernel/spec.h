@@ -7,6 +7,7 @@
 #include <qumir/parser/ast.h>
 #include <qumir/parser/type.h>
 
+#include <array>
 #include <cstddef>
 #include <iosfwd>
 #include <string>
@@ -77,10 +78,10 @@ struct TOperatorKernelSpec {
     std::vector<TKernelEntrypointSpec> Entrypoints;
     std::vector<std::string> SourceModules;
 
-    // Set by the caller (plan_lowerer.cpp) when this operator sits directly
-    // downstream of a hash shuffle keyed on the same columns: the generated
-    // dispatch reads batch.Hash[i] instead of recomputing rh_hash(key).
-    bool HasPrecomputedHash = false;
+    // Per input, indexed like InputSchemas. Set by the caller (plan_lowerer.cpp)
+    // for an input that comes straight from a hash shuffle keyed on the same
+    // columns: the generated code reads batch.Hash[i] instead of rh_hash(key).
+    std::array<bool, 2> HasPrecomputedHash{};
 
     // Groups that exist over an empty input, created by the generated init without
     // consuming a row or updating reducers. Each entry is the value of the leading
