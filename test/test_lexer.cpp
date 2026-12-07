@@ -289,48 +289,11 @@ TEST(SqlParser, StructProjectionColumnAliases) {
 
 namespace {
 
-// Records which Visit overload Accept dispatched to.
-struct TNameVisitor : ISqlVisitor {
-    std::string Name;
-
-#define VISIT(T) \
-    void Visit(T&) override \
-    { \
-        Name = #T; \
-    }
-    VISIT(TSqlCte)
-    VISIT(TSqlWithClause)
-    VISIT(TSqlOrderItem)
-    VISIT(TSqlOrder)
-    VISIT(TSqlSelectItem)
-    VISIT(TSqlTableName)
-    VISIT(TSqlSubqueryTable)
-    VISIT(TIdentList)
-    VISIT(TJoinCondition)
-    VISIT(TSqlJoin)
-    VISIT(TSqlQuery)
-    VISIT(TSqlSelectList)
-    VISIT(TSqlFrameBound)
-    VISIT(TSqlWindowFrame)
-    VISIT(TSqlWindowSpec)
-    VISIT(TSqlRollUp)
-    VISIT(TSqlCube)
-    VISIT(TSqlGroupingExprOrList)
-    VISIT(TSqlGroupingSet)
-    VISIT(TSqlGroupBy)
-    VISIT(TSqlFrom)
-    VISIT(TSqlSelect)
-    VISIT(TSqlSetOp)
-    VISIT(TSqlExternalModule)
-    VISIT(TSqlExternalFunction)
-#undef VISIT
-};
-
-std::string Dispatch(TSqlNode& node)
+std::vector<TSqlChild> ChildrenOf(const TSqlNode& node)
 {
-    TNameVisitor visitor;
-    node.Accept(visitor);
-    return visitor.Name;
+    std::vector<TSqlChild> children;
+    node.Children(children);
+    return children;
 }
 
 // The error of parsing `sql`, empty if it parses.
@@ -353,7 +316,7 @@ std::string Repeat(const std::string& text, size_t count) {
 
 } // namespace
 
-TEST(SqlAst, AcceptDispatchesToTheNodeOverload) {
+TEST(SqlAst, ChildrenListsTheClausesAndExpressionsUnderANode) {
     std::istringstream in("SELECT a FROM t JOIN u ON t.a = u.a UNION SELECT b FROM v;");
     TTokenStream tokens(in);
     TParser parser(NQdb::TestTypes());
@@ -362,17 +325,30 @@ TEST(SqlAst, AcceptDispatchesToTheNodeOverload) {
 
     auto query = NQdb::NSql::TMaybeNode<TSqlQuery>(*parsed);
     ASSERT_TRUE(query);
-    EXPECT_EQ(Dispatch(*query.Cast()), "TSqlQuery");
     auto setOp = NQdb::NSql::TMaybeNode<TSqlSetOp>(query.Cast()->Body);
     ASSERT_TRUE(setOp);
-    EXPECT_EQ(Dispatch(*setOp.Cast()), "TSqlSetOp");
+    // The query's only child is its body; a set operation has its two branches.
+    auto children = ChildrenOf(*query.Cast());
+    ASSERT_EQ(children.size(), 1u);
+    EXPECT_EQ(children[0].Clause, setOp.Cast().get());
+    children = ChildrenOf(*setOp.Cast());
+    ASSERT_EQ(children.size(), 2u);
     auto select = NQdb::NSql::TMaybeNode<TSqlSelect>(setOp.Cast()->Left);
     ASSERT_TRUE(select);
-    EXPECT_EQ(Dispatch(*select.Cast()), "TSqlSelect");
+    EXPECT_EQ(children[0].Clause, select.Cast().get());
+    // A select lists its select-list expression, then its FROM item.
+    children = ChildrenOf(*select.Cast());
+    ASSERT_EQ(children.size(), 2u);
+    EXPECT_NE(children[0].Expr, nullptr);
     auto join = NQdb::NSql::TMaybeNode<TSqlJoin>(select.Cast()->From->Items[0]);
     ASSERT_TRUE(join);
-    EXPECT_EQ(Dispatch(*join.Cast()), "TSqlJoin");
-    EXPECT_EQ(Dispatch(*join.Cast()->Left), "TSqlTableName");
+    EXPECT_EQ(children[1].Clause, join.Cast().get());
+    // A join lists both tables, then its ON expression; a table name has no children.
+    children = ChildrenOf(*join.Cast());
+    ASSERT_EQ(children.size(), 3u);
+    EXPECT_EQ(children[0].Clause, join.Cast()->Left.get());
+    EXPECT_NE(children[2].Expr, nullptr);
+    EXPECT_TRUE(ChildrenOf(*join.Cast()->Left).empty());
 }
 
 // A tree is freed by a destructor that recurses once per node, so a chain of 300000

@@ -3,31 +3,103 @@
 namespace NQdb {
 namespace NSql {
 
-void TSqlCte::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlWithClause::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlOrderItem::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlOrder::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlSelectItem::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlTableName::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlSubqueryTable::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TIdentList::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TJoinCondition::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlJoin::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlQuery::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlSelectList::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlFrameBound::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlWindowFrame::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlWindowSpec::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlRollUp::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlCube::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlGroupingExprOrList::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlGroupingSet::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlGroupBy::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlFrom::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlSelect::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlSetOp::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlExternalModule::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
-void TSqlExternalFunction::Accept(ISqlVisitor& visitor) { visitor.Visit(*this); }
+namespace {
+
+void AddClause(std::vector<TSqlChild>& out, const TSqlNodePtr& node)
+{
+    if (node) {
+        out.push_back({.Clause = node.get()});
+    }
+}
+
+void AddExpr(std::vector<TSqlChild>& out, const NQumir::NAst::TExprPtr& node)
+{
+    if (node) {
+        out.push_back({.Expr = node.Get()});
+    }
+}
+
+} // namespace
+
+void TSqlQuery::Children(std::vector<TSqlChild>& out) const
+{
+    if (WithClause) {
+        for (const auto& cte : WithClause->Ctes) {
+            AddClause(out, cte->Query);
+        }
+    }
+    AddClause(out, Body);
+    if (OrderBy) {
+        for (const auto& orderItem : OrderBy->Items) {
+            AddExpr(out, orderItem->Expr);
+        }
+    }
+    AddExpr(out, Limit);
+    AddExpr(out, Offset);
+}
+
+void TSqlSelect::Children(std::vector<TSqlChild>& out) const
+{
+    if (SelectList) {
+        for (const auto& selectItem : SelectList->Items) {
+            AddExpr(out, selectItem->Expr);
+        }
+    }
+    if (From) {
+        for (const auto& table : From->Items) {
+            AddClause(out, table);
+        }
+    }
+    AddExpr(out, Where);
+    if (GroupBy) {
+        for (const auto& grouping : GroupBy->Items) {
+            AddClause(out, grouping);
+        }
+    }
+    AddExpr(out, Having);
+}
+
+void TSqlSetOp::Children(std::vector<TSqlChild>& out) const
+{
+    AddClause(out, Left);
+    AddClause(out, Right);
+}
+
+void TSqlJoin::Children(std::vector<TSqlChild>& out) const
+{
+    AddClause(out, Left);
+    AddClause(out, Right);
+    if (Condition) {
+        AddExpr(out, Condition->On);
+    }
+}
+
+void TSqlSubqueryTable::Children(std::vector<TSqlChild>& out) const
+{
+    AddClause(out, Query);
+}
+
+void TSqlGroupingSet::Children(std::vector<TSqlChild>& out) const
+{
+    for (const auto& grouping : Items) {
+        AddClause(out, grouping);
+    }
+}
+
+void TSqlRollUp::Children(std::vector<TSqlChild>& out) const
+{
+    AddExpr(out, Exprs);
+}
+
+void TSqlCube::Children(std::vector<TSqlChild>& out) const
+{
+    AddExpr(out, Exprs);
+}
+
+void TSqlGroupingExprOrList::Children(std::vector<TSqlChild>& out) const
+{
+    AddExpr(out, Exprs);
+}
 
 namespace {
 

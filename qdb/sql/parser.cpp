@@ -422,190 +422,12 @@ struct TDepthItem {
     size_t Depth = 0;
 };
 
-// Pushes the children of a clause node onto the walk's stack; Accept is the one-level
-// dispatch and FindTooDeep's loop drives, so the walk stays iterative.
-class TPushChildren : public ISqlVisitor {
-public:
-    explicit TPushChildren(std::vector<TDepthItem>& stack)
-        : Stack(stack)
-    { }
-
-    void Push(TSqlNode& node, size_t depth)
-    {
-        Depth = depth;
-        node.Accept(*this);
-    }
-
-    void Visit(TSqlQuery& query) override
-    {
-        if (query.WithClause) {
-            for (const auto& cte : query.WithClause->Ctes) {
-                Clause(cte->Query);
-            }
-        }
-        Clause(query.Body);
-        if (query.OrderBy) {
-            for (const auto& orderItem : query.OrderBy->Items) {
-                Expr(orderItem->Expr);
-            }
-        }
-        Expr(query.Limit);
-        Expr(query.Offset);
-    }
-
-    void Visit(TSqlSelect& select) override
-    {
-        if (select.SelectList) {
-            for (const auto& selectItem : select.SelectList->Items) {
-                Expr(selectItem->Expr);
-            }
-        }
-        if (select.From) {
-            for (const auto& table : select.From->Items) {
-                Clause(table);
-            }
-        }
-        Expr(select.Where);
-        if (select.GroupBy) {
-            for (const auto& grouping : select.GroupBy->Items) {
-                Clause(grouping);
-            }
-        }
-        Expr(select.Having);
-    }
-
-    void Visit(TSqlSetOp& setOp) override
-    {
-        Clause(setOp.Left);
-        Clause(setOp.Right);
-    }
-
-    void Visit(TSqlJoin& join) override
-    {
-        Clause(join.Left);
-        Clause(join.Right);
-        if (join.Condition) {
-            Expr(join.Condition->On);
-        }
-    }
-
-    void Visit(TSqlSubqueryTable& table) override
-    {
-        Clause(table.Query);
-    }
-
-    void Visit(TSqlGroupingSet& set) override
-    {
-        for (const auto& grouping : set.Items) {
-            Clause(grouping);
-        }
-    }
-
-    void Visit(TSqlRollUp& rollUp) override
-    {
-        Expr(rollUp.Exprs);
-    }
-
-    void Visit(TSqlCube& cube) override
-    {
-        Expr(cube.Exprs);
-    }
-
-    void Visit(TSqlGroupingExprOrList& list) override
-    {
-        Expr(list.Exprs);
-    }
-
-    // The other clause nodes are reached only through the ones above, which look inside them.
-    void Visit(TSqlCte&) override
-    {
-    }
-
-    void Visit(TSqlWithClause&) override
-    {
-    }
-
-    void Visit(TSqlOrderItem&) override
-    {
-    }
-
-    void Visit(TSqlOrder&) override
-    {
-    }
-
-    void Visit(TSqlSelectItem&) override
-    {
-    }
-
-    void Visit(TSqlTableName&) override
-    {
-    }
-
-    void Visit(TIdentList&) override
-    {
-    }
-
-    void Visit(TJoinCondition&) override
-    {
-    }
-
-    void Visit(TSqlSelectList&) override
-    {
-    }
-
-    void Visit(TSqlFrameBound&) override
-    {
-    }
-
-    void Visit(TSqlWindowFrame&) override
-    {
-    }
-
-    void Visit(TSqlWindowSpec&) override
-    {
-    }
-
-    void Visit(TSqlGroupBy&) override
-    {
-    }
-
-    void Visit(TSqlFrom&) override
-    {
-    }
-
-    void Visit(TSqlExternalModule&) override
-    {
-    }
-
-    void Visit(TSqlExternalFunction&) override
-    {
-    }
-
-private:
-    void Clause(const TSqlNodePtr& node)
-    {
-        if (node) {
-            Stack.push_back({.Clause = node.get(), .Depth = Depth});
-        }
-    }
-
-    void Expr(const NQumir::NAst::TExprPtr& node)
-    {
-        if (node) {
-            Stack.push_back({.Expr = node.Get(), .Depth = Depth});
-        }
-    }
-
-    std::vector<TDepthItem>& Stack;
-    size_t Depth = 0;
-};
-
 // Later passes recurse once per node, so the limit bounds the tree too, counting every
 // SQL clause and expression node; the parser's counters see only some of them. A clause
 // node has no location of its own.
 std::optional<TLocation> FindTooDeep(const TSqlNodePtr& statement, const TLocation& clauseLocation) {
     std::vector<TDepthItem> stack;
-    TPushChildren pushChildren(stack);
+    std::vector<TSqlChild> children;
     stack.push_back({.Clause = statement.get(), .Depth = 1});
     while (!stack.empty()) {
         const auto item = stack.back();
@@ -615,7 +437,11 @@ std::optional<TLocation> FindTooDeep(const TSqlNodePtr& statement, const TLocati
         }
         const size_t depth = item.Depth + 1;
         if (!item.Expr) {
-            pushChildren.Push(*item.Clause, depth);
+            children.clear();
+            item.Clause->Children(children);
+            for (const auto& child : children) {
+                stack.push_back({.Clause = child.Clause, .Expr = child.Expr, .Depth = depth});
+            }
             continue;
         }
         for (const auto& child : item.Expr->Children()) {
