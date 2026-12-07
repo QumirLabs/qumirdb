@@ -86,7 +86,7 @@ Detailed algorithm docs:
 Physical execution:
 
 - [Scan parallelism](scan_parallelism.md) - automatic per-source scan sizing,
-  join fan-in, explicit limits, and the comparison with DuckDB.
+  join fan-in, and explicit limits.
 - [Aggregation](aggregation.md) - aggregation planning, generated Qumir AST,
   generic Oz kernels, type-specific hash injection, runtime ABI and memory.
 - [Join](join.md) - supported join forms, adaptive symmetric/probe-only hash

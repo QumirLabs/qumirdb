@@ -276,8 +276,10 @@ flowchart LR
     J1 --> O
 ```
 
-Each join partition owns its own `TInnerJoinProcessor`, two hash tables and row
-stores. The compiled join kernels are shared between partition states.
+Each join partition owns its own join processor (`TRowJoinProcessor` on the
+row table, the default; `TInnerJoinProcessor` on the symmetric table) with its
+hash tables and row stores. The compiled join kernels are shared between
+partition states.
 
 ### Partitioned sort / top-sort
 

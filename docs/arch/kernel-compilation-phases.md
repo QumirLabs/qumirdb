@@ -62,18 +62,23 @@ operator pointer, debug label, or target is an identity in this phase.
   generated computation through the interpreter; LLVM remains the default.
   External modules that require linked LLVM bitcode or native code are rejected
   before their compilation begins.
+- TPDE (experimental, `QDB_ENABLE_TPDE` builds): the same finalizer and the same
+  runner, but the native code comes from the TPDE backend of Qumir instead of
+  the LLVM JIT code generator. There is no persistent JIT object cache.
 - Wasm: `WasmFinalizeKernels`  — register an `ast` artifact
   per exported kernel, apply the same deduplication and `BuildFusedProgram`, and
-  compile one query-level module through `CompileKernelAstToWasm64` with
-  `TargetTriple=wasm64-unknown-unknown`, linked by `wasm-ld -mwasm64`. The
+  compile one query-level module through `CompileKernelAstToWasm` with
+  `TargetTriple=wasm64-unknown-unknown`, linked by `wasm-ld -mwasm64`
+  (`wasm32-unknown-unknown` when the request asks for 32-bit pointers). The
   exporter records fused entrypoint names per `ExecStageId`; slots stay unbound
   and the exporter never executes the native graph.
 
 All targets share source-module composition, name resolution, and oz-lang
 transforms. LLVM and WebAssembly then use the LLVM runner; the VM lowers the
 transformed program to Qumir IR. The browser runtime instantiates
-WebAssembly Memory64, matching the exporter and the kernel ABI's 8-byte
-pointers; no wasm32 fallback is supported.
+WebAssembly Memory64, matching the kernel ABI's 8-byte pointers; for browsers
+without Memory64 the exporter can emit a wasm32 module with 4-byte pointers and
+linear memory capped at 4 GiB.
 
 Compilation fusion leaves task boundaries and mutable operator state intact.
 It does not imply a single row loop through the whole query. A VM program is
