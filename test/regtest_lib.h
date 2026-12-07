@@ -25,11 +25,13 @@ struct TRegTestOptions {
     bool Timing = false;
     // Trace the loading of fixtures to stderr.
     bool TraceFixtures = false;
+    // Write the generated fixtures with dictionary-encoded columns, as most writers do.
+    bool DictionaryFixtures = false;
     // The JIT cache directory in use; set by InitializeJitCache from [jit] cache_dir.
     std::string JitCacheDir;
 };
 
-// Parses and removes the run flags from argv: --timing, --trace-fixtures,
+// Parses and removes the run flags from argv: --timing, --trace-fixtures, --dictionary-fixtures,
 // --config <path> (`--config=path` too) and the engine settings
 // --section:key=value. Other arguments are left for the caller and for gtest.
 // Throws std::invalid_argument with the accepted names or values on a bad setting.

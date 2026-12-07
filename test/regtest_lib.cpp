@@ -674,6 +674,7 @@ constexpr TRunOption RunOptions[] = {
     { "--config", true, false },
     { "--timing", false, false },
     { "--trace-fixtures", false, false },
+    { "--dictionary-fixtures", false, false },
     { "--canonize", false, true },
     { "--print", false, true },
     { "--help", false, true },
@@ -737,6 +738,8 @@ TRegTestOptions ParseRegTestOptions(int& argc, char** argv) {
             options.Timing = true;
         } else if (name == "--trace-fixtures") {
             options.TraceFixtures = true;
+        } else if (name == "--dictionary-fixtures") {
+            options.DictionaryFixtures = true;
         }
     }
     argc = kept;
@@ -793,7 +796,8 @@ struct TSuite {
     // Result goldens of the cases checked in canonize mode; a filter skips the rest.
     std::set<fs::path> Ran;
 
-    void Prepare(const std::string& name, bool traceFixtures) {
+    void Prepare(const std::string& name, const TRegTestOptions& options) {
+        const bool traceFixtures = options.TraceFixtures;
         auto& fixture = Fixtures.at(name);
         if (fixture.File || !fixture.Error.empty()) return;
         try {
@@ -816,7 +820,9 @@ struct TSuite {
                 auto output = ArrowValue(arrow::io::FileOutputStream::Open(path.string()));
                 parquet::WriterProperties::Builder properties;
                 properties.compression(parquet::Compression::UNCOMPRESSED);
-                properties.disable_dictionary();
+                if (!options.DictionaryFixtures) {
+                    properties.disable_dictionary();
+                }
                 properties.enable_statistics();
                 if (fixture.DecimalAsInteger) properties.enable_store_decimal_as_integer();
                 auto writer = ArrowValue(parquet::arrow::FileWriter::Open(*table->schema(),
@@ -973,7 +979,7 @@ void PrepareCases(std::span<const TQueryCase> tests, const TRegTestOptions& opti
     for (const auto& test : tests) {
         if (!test.Suite) continue;
         for (const auto& [table, fixture] : test.Tables) {
-            if (selected[test.Suite.get()].insert(fixture).second) test.Suite->Prepare(fixture, options.TraceFixtures);
+            if (selected[test.Suite.get()].insert(fixture).second) test.Suite->Prepare(fixture, options);
         }
     }
     if (options.TraceFixtures) {

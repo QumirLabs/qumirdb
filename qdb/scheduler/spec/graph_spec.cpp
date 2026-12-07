@@ -158,12 +158,13 @@ std::unique_ptr<ITask> MakeParquetScanTask(
         auto state = std::make_shared<TMorselSourceState>(TMorselSourceState{
             .Table = table,
             .Columns = std::move(columns),
+            .DictionaryColumns = node.DictionaryColumns,
             .Queue = AddScanMorsels(node, context),
         });
         return std::make_unique<TSourceTask>(MakeMorselSourceCode(), std::move(state), output);
     }
     auto state = std::make_shared<NLowering::TSchedulerSourceState>();
-    state->OwnedSource = table->MakeSource(node.RowGroups, std::move(columns));
+    state->OwnedSource = table->MakeSource(node.RowGroups, std::move(columns), node.DictionaryColumns);
     state->Source = state->OwnedSource.get();
     return std::make_unique<TSourceTask>(NLowering::MakeSourceCode(), std::move(state), output);
 }

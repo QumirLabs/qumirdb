@@ -155,6 +155,8 @@ struct TParquetScanNode {
     std::optional<std::vector<int32_t>> RowGroups;
     // Requires RowGroups; nullopt reads them on this lane.
     std::optional<TScanMorselsSpec> Morsels;
+    // String columns read as dictionary codes, as the lowering chose them from the footer.
+    std::vector<TDictionaryColumn> DictionaryColumns;
 
     void Fields(this auto& self, auto& v)
     {
@@ -163,6 +165,7 @@ struct TParquetScanNode {
         v(self.Columns);
         v(self.RowGroups);
         v(self.Morsels);
+        v(self.DictionaryColumns);
     }
 };
 

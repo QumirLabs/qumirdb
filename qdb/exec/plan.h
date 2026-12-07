@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -30,6 +31,8 @@ enum class EExecPlanNodeKind {
     Limit,
     LateMaterialize,
     UnionAll,
+    // Decodes the dictionary codes of a scan into dense strings.
+    DictDecode,
 };
 
 enum class EAggregatePhase {
@@ -58,6 +61,7 @@ inline std::string_view ExecPlanNodeKindName(EExecPlanNodeKind kind) {
         case EExecPlanNodeKind::Limit: return "limit";
         case EExecPlanNodeKind::LateMaterialize: return "late-materialize";
         case EExecPlanNodeKind::UnionAll: return "union-all";
+        case EExecPlanNodeKind::DictDecode: return "dict-decode";
     }
     return "unknown";
 }
@@ -71,6 +75,8 @@ struct TLoweredExecStage {
     TOperatorPtr OperatorOwner;
     EAggregatePhase AggregatePhase = EAggregatePhase::Single;
     std::optional<TRuntimeFilterUseSpec> RuntimeFilterUse;
+    // The string columns a source reads as dictionary codes (DictString).
+    std::vector<std::string> DictionaryColumns;
 };
 
 using TExecPlanNodeId = size_t;

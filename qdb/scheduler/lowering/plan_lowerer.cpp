@@ -1472,6 +1472,41 @@ private:
         connection.SetRowLayouts(RowLayouts(type));
     }
 
+    // The string columns of a scan's row that it reads as dictionary codes, chosen from the
+    // footer of the row groups it reads.
+    std::vector<TDictionaryColumn> ChooseDictionaryColumns(
+        const TSourceOperator& src,
+        const NQumir::NAst::TTypePtr& rowType,
+        const TSourceSplits& splitPlan) const
+    {
+        if (!Settings_.Scan.DictionaryStrings) {
+            return {};
+        }
+        std::vector<std::string> strings;
+        for (const auto& [name, type] : static_cast<const NQumir::NAst::TStructType*>(rowType)->Fields) {
+            if (NQumir::NAst::TMaybeType<NQumir::NAst::TStringType>(UnwrapNullableType(type))) {
+                strings.push_back(BareColumnName(name));
+            }
+        }
+        std::optional<std::vector<int>> rowGroups;
+        if (splitPlan) {
+            rowGroups.emplace();
+            for (const auto& split : *splitPlan) {
+                if (split.RowGroups.empty()) {
+                    rowGroups.reset();
+                    break;
+                }
+                rowGroups->insert(rowGroups->end(), split.RowGroups.begin(), split.RowGroups.end());
+            }
+        }
+        std::vector<TDictionaryColumn> chosen;
+        for (auto& name : src.GetTable()->DictionaryColumns(strings, rowGroups)) {
+            // The stage after the scan decodes the codes, so no consumer reads the hashes.
+            chosen.push_back({.Name = std::move(name), .NeedHashes = false});
+        }
+        return chosen;
+    }
+
     TLoweredOutput LowerSource(
         TSourceOperator& src,
         NScheduler::IConnection& outConn,
@@ -1488,6 +1523,21 @@ private:
 
         const size_t lanes = std::max<size_t>(
             splitPlan ? splitPlan->size() : 0, 1);
+        // Dictionary codes go to a stage that decodes them: no other task reads DictString yet.
+        const auto dictionaryColumns = ChooseDictionaryColumns(src, outputType, splitPlan);
+        NScheduler::IConnection* scanConn = &outConn;
+        size_t scanLaneOffset = outLaneOffset;
+        NQumir::NAst::TTypePtr scanType = outputType;
+        if (!dictionaryColumns.empty()) {
+            auto& stage = ExecStages_[execStageId - 1];
+            for (const auto& column : dictionaryColumns) {
+                stage.DictionaryColumns.push_back(column.Name);
+            }
+            scanType = DictionaryScanType(*Types_, outputType, stage.DictionaryColumns);
+            scanConn = &AddConn<NScheduler::TOneToOneConnection>(lanes, lanes, "dict-decode-input");
+            scanLaneOffset = 0;
+            SetRowType(*scanConn, scanType);
+        }
         const auto morselQueue = ScanMorselQueues_++;
         std::vector<NScheduler::TTaskNode*> morselLanes;
         TLoweredOutput result;
@@ -1516,11 +1566,12 @@ private:
                 .DebugKind = "source",
                 .DebugLabel = label,
                 .Body = NScheduler::TParquetScanNode{
-                    .Out = PortSpec(Graph_, &outConn, p + outLaneOffset),
+                    .Out = PortSpec(Graph_, scanConn, p + scanLaneOffset),
                     .Path = table->Path(),
                     .Columns = columns,
                     .RowGroups = std::move(rowGroups),
                     .Morsels = std::move(morsels),
+                    .DictionaryColumns = dictionaryColumns,
                 },
             });
             result.Producers.push_back(&node);
@@ -1530,6 +1581,29 @@ private:
         }
         if (!morselLanes.empty()) {
             MorselScans_.push_back({.Source = &src, .Lanes = std::move(morselLanes)});
+        }
+        if (dictionaryColumns.empty()) {
+            return result;
+        }
+
+        const auto decodeStageId = NewExecStage(&src, EExecPlanNodeKind::DictDecode);
+        const auto decodeLabel = StageLabel("dict-decode", decodeStageId);
+        TStageDiagnosticsScope diagnosticsScope(Diagnostics_, decodeLabel);
+        auto decode = BuildDictDecodePlan(*Types_, scanType, KernelOptions(decodeLabel, decodeStageId));
+        for (size_t p = 0; p < lanes; ++p) {
+            auto& node = AddNode({
+                .ExecStageId = decodeStageId,
+                .TaskGroupId = decodeStageId,
+                .DebugKind = "dict-decode",
+                .DebugLabel = "dict-decode",
+                .Body = NScheduler::TProjectNode{
+                    .In = PortSpec(Graph_, scanConn, p),
+                    .Out = PortSpec(Graph_, &outConn, p + outLaneOffset),
+                    .Plan = decode.Plan,
+                },
+            });
+            Graph_.AddEdge(*result.Producers[p], node, *scanConn, p, p);
+            result.Producers[p] = &node;
         }
         return result;
     }

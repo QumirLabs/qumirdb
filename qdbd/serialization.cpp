@@ -48,6 +48,10 @@ size_t BitmapSize(uint64_t rows) {
 }
 
 void ValidateLayout(const TValueLayout& layout) {
+    // Codes index a dictionary of this process: rows cross as dense strings (option A).
+    if (layout.Dictionary) {
+        Invalid("dictionary column on the wire");
+    }
     if (layout.Bitmap) {
         if (layout.Width != 0) {
             Invalid("bitmap column must have width 0");

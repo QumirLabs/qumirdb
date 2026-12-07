@@ -40,7 +40,11 @@ public:
     // nullopt columns read every file column.
     std::unique_ptr<ISource> MakeSource(
         std::optional<std::vector<int>> rowGroups = std::nullopt,
-        std::optional<std::unordered_set<std::string>> restrictedColumns = std::nullopt) const override;
+        std::optional<std::unordered_set<std::string>> restrictedColumns = std::nullopt,
+        std::vector<TDictionaryColumn> dictionaryColumns = {}) const override;
+    std::vector<std::string> DictionaryColumns(
+        std::span<const std::string> columns,
+        const std::optional<std::vector<int>>& rowGroups) const override;
 
     TSchema Schema(NQumir::NAst::TTypeFactory& types) const override;
     const TStatsPtr Stats() const override;
@@ -81,7 +85,8 @@ private:
     TParquetSource(
         std::shared_ptr<TParquetFileData> file,
         std::optional<std::vector<int>> rowGroups,
-        std::optional<std::unordered_set<std::string>> restrictedColumns);
+        std::optional<std::unordered_set<std::string>> restrictedColumns,
+        std::vector<TDictionaryColumn> dictionaryColumns);
 
     void ResetReader();
     std::vector<int> EffectiveRowGroups() const;
@@ -96,6 +101,8 @@ private:
     // nullopt means the full file; an engaged empty vector is an empty scan.
     std::optional<std::vector<int>> RowGroups_;
     std::optional<std::unordered_set<std::string>> RestrictedColumns_;
+    // String columns read as codes; each must be a column that ColumnScans_ read.
+    std::vector<TDictionaryColumn> DictionaryColumns_;
     std::shared_ptr<arrow::RecordBatchReader> Reader_;
     // File fields in output order; the decimal and string ones are read by ColumnScans_.
     std::vector<int> SelectedColumns_;

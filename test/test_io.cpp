@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <qdb/io/parquet/column_scan.h>
 #include <qdb/io/parquet/decimal_storage.h>
 #include <qdb/io/parquet/row_id.h>
 #include <qdb/io/parquet/source.h>
@@ -8,12 +9,16 @@
 #include <qdb/io/text/sink.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/types/date.h>
+#include <qdb/modules/qumirdb.h>
+#include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/plan/types/decimal.h>
+#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -35,6 +40,17 @@ using namespace NQdb;
 namespace {
 
 using TColumnNames = std::unordered_set<std::string>;
+
+// The entry of a dictionary string column that row `row` codes.
+std::string DictionaryEntry(const TColumn& column, int64_t row) {
+    const auto code = reinterpret_cast<const int32_t*>(column.Data)[row];
+    const auto& dictionary = *column.Dictionary;
+    EXPECT_GE(code, 0);
+    EXPECT_LT(code, dictionary.Size);
+    const auto begin = dictionary.Offsets[code];
+    return {reinterpret_cast<const char*>(dictionary.Data) + begin,
+        static_cast<size_t>(dictionary.Offsets[code + 1] - begin)};
+}
 
 // Scans the first column of a parquet file, a decimal, at the width of its storage.
 std::vector<std::optional<__int128>> ScanDecimalStorage(const std::string& path, NQdb::TDecimalSpec spec) {
@@ -419,7 +435,7 @@ TEST(IOTest, SplitSourceRebuildsFromItsFileAndScanParameters) {
 
     // A scan task makes its split from the spec's row groups and columns.
     auto split = table.MakeSource(
-        std::vector<int>{1}, TColumnNames{"id", std::string(InternalRowIdColumnName)});
+        std::vector<int>{1}, TColumnNames{"id", std::string(InternalRowIdColumnName)}, {});
     std::vector<int64_t> ids;
     EXPECT_EQ(DrainRowIds(*split, 1, &ids), (std::vector<TPhysicalRowId>{
         MakeParquetRowId(1, 0),
@@ -714,8 +730,17 @@ TEST(IOTest, ValueTypeOfDescribesHowTasksReadAColumn) {
     check(TestTypes().MakeFloat(TFloatType::F32), EValueKind::Float, 4);
     check(MakeNullableType(TestTypes(), TestTypes().Make<TBoolType>()), EValueKind::Bool, 0);
     check(TestTypes().Make<TStringType>(), EValueKind::String, 0);
+    check(MakeNullableType(TestTypes(), MakeDictStringType(TestTypes())), EValueKind::DictString, 4);
     EXPECT_FALSE(ValueTypeOf(TestTypes().MakeStruct(
         std::vector<std::pair<std::string, TTypePtr>>{{"x", TestTypes().MakeInteger()}})));
+    // Codes are four-byte values that only stay in their process.
+    const auto layouts = RowLayouts(TestTypes().MakeStruct(std::vector<std::pair<std::string, TTypePtr>>{
+        {"s", MakeDictStringType(TestTypes())}, {"t", TestTypes().Make<TStringType>()}}));
+    ASSERT_EQ(layouts.size(), 2u);
+    EXPECT_EQ(layouts[0].Width, 4);
+    EXPECT_TRUE(layouts[0].Dictionary);
+    EXPECT_FALSE(layouts[1].Dictionary);
+    EXPECT_TRUE(layouts[1].IsString());
 }
 
 // An f32 column holds 4-byte values and prints as the shortest text that reads back as
@@ -1051,7 +1076,8 @@ TEST(IOTest, ScanDecimalPagesOfEveryPhysicalType) {
 // pages, and DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY pages (whose decoder hands out pointers
 // into its own buffer). Values are empty, 1 to 23 bytes long and longer than a page; a row group
 // is all NULL (all empty when REQUIRED). With an Arrow column beside it, a batch crosses row groups
-// and ends inside a page; alone, every row group is a batch.
+// and ends inside a page; alone, every row group is a batch. Read as dictionary codes, the chunks
+// that are not all dictionary-encoded give batch dictionaries of their values.
 TEST(IOTest, ScanStringPagesOfEveryLayout) {
     constexpr int64_t rows = 300007;
     const std::vector<int64_t> rowGroupEnds = {120000, 150000, rows};
@@ -1146,17 +1172,30 @@ TEST(IOTest, ScanStringPagesOfEveryLayout) {
                     EXPECT_GT(valuePages, 0) << label;
                 }
 
-                for (const auto& columns : {TColumnNames{"s", "i"}, TColumnNames{"s"}}) {
-                    const std::string read = label + (columns.size() == 2 ? " with i" : " alone");
+                for (const auto& [columns, codes] : std::vector<std::pair<TColumnNames, bool>>{
+                    {{"s", "i"}, false}, {{"s"}, false}, {{"s", "i"}, true}, {{"s"}, true}})
+                {
+                    const std::string read = label + (columns.size() == 2 ? " with i" : " alone")
+                        + (codes ? " as codes" : "");
                     NQdb::TParquetFile file(path);
-                    auto source = file.MakeSource(std::nullopt, columns);
+                    std::vector<TDictionaryColumn> dictionaryColumns;
+                    if (codes) {
+                        dictionaryColumns.push_back({.Name = "s"});
+                    }
+                    auto source = file.MakeSource(std::nullopt, columns, dictionaryColumns);
                     int64_t row = 0;
                     int64_t mismatches = 0;
                     int64_t allNullBatches = 0;
                     TRowSet rowSet{};
                     while (source->Next(rowSet)) {
                         const auto& column = rowSet.Columns[0];
-                        EXPECT_EQ(column.OffsetWidth, type->id() == arrow::Type::STRING ? 4 : 8) << read;
+                        if (codes) {
+                            ASSERT_TRUE(column.Dictionary) << read;
+                            EXPECT_GE(column.Dictionary->Size, 1) << read;
+                            EXPECT_FALSE(column.Offsets) << read;
+                        } else {
+                            EXPECT_EQ(column.OffsetWidth, type->id() == arrow::Type::STRING ? 4 : 8) << read;
+                        }
                         int64_t nulls = 0;
                         for (int64_t i = 0; i < rowSet.RowCount; ++i, ++row) {
                             const int64_t bit = column.MaskBitOffset + i;
@@ -1166,10 +1205,14 @@ TEST(IOTest, ScanStringPagesOfEveryLayout) {
                                     ? int64_t{static_cast<const int32_t*>(column.Offsets)[at]}
                                     : static_cast<const int64_t*>(column.Offsets)[at];
                             };
-                            const auto scanned = valid
-                                ? std::optional<std::string>(std::in_place,
-                                    column.Data + offset(i) - offset(0), offset(i + 1) - offset(i))
-                                : std::nullopt;
+                            std::optional<std::string> scanned;
+                            if (valid && codes) {
+                                scanned = DictionaryEntry(column, i);
+                            } else if (valid) {
+                                scanned.emplace(column.Data + offset(i) - offset(0), offset(i + 1) - offset(i));
+                            } else if (codes) {
+                                EXPECT_EQ(reinterpret_cast<const int32_t*>(column.Data)[i], 0) << read;
+                            }
                             nulls += !valid;
                             if (scanned != expected(row) && mismatches++ < 5) {
                                 ADD_FAILURE() << read << " row " << row;
@@ -1190,4 +1233,198 @@ TEST(IOTest, ScanStringPagesOfEveryLayout) {
             }
         }
     }
+}
+
+namespace {
+
+std::vector<parquet::ByteArray> ByteArrays(const std::vector<std::string>& values) {
+    std::vector<parquet::ByteArray> entries;
+    for (const auto& value : values) {
+        entries.emplace_back(static_cast<uint32_t>(value.size()), reinterpret_cast<const uint8_t*>(value.data()));
+    }
+    return entries;
+}
+
+std::string HandleEntry(const TStringDictionary& dictionary, int64_t index) {
+    return {reinterpret_cast<const char*>(dictionary.Data) + dictionary.Offsets[index],
+        static_cast<size_t>(dictionary.Offsets[index + 1] - dictionary.Offsets[index])};
+}
+
+uint64_t EntryHash(const TStringDictionary& dictionary, int64_t index) {
+    const auto entry = HandleEntry(dictionary, index);
+    return static_cast<uint64_t>(qdb_string_hash_bytes(
+        reinterpret_cast<const uint8_t*>(entry.data()), static_cast<int64_t>(entry.size())));
+}
+
+} // namespace
+
+// The scan, the kernels (qumirdb.oz) and the browser layout agree on one TColumn.
+TEST(IOTest, ColumnDictionaryEndsTheColumnAbi) {
+    using namespace NQumir::NAst;
+    EXPECT_EQ(offsetof(TColumn, Dictionary), 48u);
+    EXPECT_EQ(sizeof(TColumn), 56u);
+    auto column = TMaybeType<TStructType>(UnwrapNamedType(NQumir::NRegistry::QumirDbNamedType(TestTypes(), "TColumn")));
+    ASSERT_TRUE(column);
+    const auto& fields = column.Cast()->Fields;
+    ASSERT_EQ(fields.size(), 7u);
+    EXPECT_EQ(fields.back().first, "Dictionary");
+    EXPECT_EQ(fields.back().second, TestTypes().MakePointer(StringDictionaryType(TestTypes())));
+}
+
+// A copied chunk dictionary checks that its entries are distinct, comparing the bytes of
+// entries with equal hashes, and keeps the hashes only when asked.
+TEST(IOTest, CopiedDictionaryKnowsWhetherItsEntriesAreDistinct) {
+    const std::vector<std::string> distinct = {"a", "b", "", "abc", std::string(40, 'x')};
+    auto copy = CopyChunkDictionary(ByteArrays(distinct), /*keepHashes=*/false);
+    const auto& handle = copy->Handle;
+    ASSERT_EQ(handle.Size, 5);
+    EXPECT_TRUE(handle.Unique);
+    EXPECT_FALSE(handle.Hashes);
+    EXPECT_EQ(handle.Offsets[0], 0);
+    for (int64_t i = 0; i < handle.Size; ++i) {
+        EXPECT_EQ(HandleEntry(handle, i), distinct[static_cast<size_t>(i)]);
+    }
+
+    auto hashed = CopyChunkDictionary(ByteArrays(distinct), /*keepHashes=*/true);
+    ASSERT_TRUE(hashed->Handle.Hashes);
+    for (int64_t i = 0; i < hashed->Handle.Size; ++i) {
+        EXPECT_EQ(hashed->Handle.Hashes[i], EntryHash(hashed->Handle, i));
+    }
+
+    EXPECT_FALSE(CopyChunkDictionary(ByteArrays({"a", "b", "a"}), false)->Handle.Unique);
+    EXPECT_FALSE(CopyChunkDictionary(ByteArrays({"", "x", ""}), true)->Handle.Unique);
+
+    // An empty dictionary gets one empty entry: code 0 of a NULL row stays in bounds.
+    auto empty = CopyChunkDictionary({}, true);
+    ASSERT_EQ(empty->Handle.Size, 1);
+    EXPECT_EQ(HandleEntry(empty->Handle, 0), "");
+    EXPECT_TRUE(empty->Handle.Unique);
+    ASSERT_TRUE(empty->Handle.Hashes);
+    EXPECT_EQ(empty->Handle.Hashes[0], EntryHash(empty->Handle, 0));
+}
+
+// A column whose chunks are all dictionary-encoded comes as int32 codes into the dictionary
+// of its chunk: a NULL row has code 0, and a batch across row groups indexes one dictionary
+// that joins theirs. The entries are hashed only when the scan is asked to.
+TEST(IOTest, ScanDictionaryStringsAsCodes) {
+    constexpr int64_t rowGroupRows = 1000;
+    constexpr int64_t rows = 3 * rowGroupRows;
+    const std::vector<std::vector<std::string>> values = {{"alpha", "b", ""}, {"b", "delta"}};
+    // The last row group is all NULL.
+    auto expected = [&](int64_t row) -> std::optional<std::string> {
+        const auto group = static_cast<size_t>(row / rowGroupRows);
+        if (group == values.size() || row % 7 == 3) {
+            return std::nullopt;
+        }
+        return values[group][static_cast<size_t>(row) % values[group].size()];
+    };
+    const std::string path = "/tmp/test_io_qdb_dictionary_codes.parquet";
+    {
+        arrow::StringBuilder strings;
+        arrow::Int64Builder numbers;
+        for (int64_t row = 0; row < rows; ++row) {
+            const auto value = expected(row);
+            ASSERT_TRUE((value ? strings.Append(*value) : strings.AppendNull()).ok());
+            ASSERT_TRUE(numbers.Append(row).ok());
+        }
+        auto schema = arrow::schema({arrow::field("s", arrow::utf8()), arrow::field("i", arrow::int64(), false)});
+        auto table = arrow::Table::Make(schema, {strings.Finish().ValueOrDie(), numbers.Finish().ValueOrDie()});
+        auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+        ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, rowGroupRows).ok());
+    }
+    NQdb::TParquetFile file(path);
+    const std::vector<std::string> names = {"s", "i"};
+    EXPECT_EQ(file.DictionaryColumns(names, std::vector<int>{0, 1}), std::vector<std::string>{"s"});
+
+    for (const bool hashes : {false, true}) {
+        for (const auto& columns : {TColumnNames{"s"}, TColumnNames{"s", "i"}}) {
+            const bool alone = columns.size() == 1;
+            const std::string read = std::string(alone ? "alone" : "with i") + (hashes ? " hashed" : "");
+            auto source = file.MakeSource(std::nullopt, columns, {{.Name = "s", .NeedHashes = hashes}});
+            int64_t row = 0;
+            size_t batch = 0;
+            TRowSet rowSet{};
+            while (source->Next(rowSet)) {
+                const auto& column = rowSet.Columns[0];
+                ASSERT_TRUE(column.Dictionary) << read;
+                const auto& dictionary = *column.Dictionary;
+                if (alone) {
+                    // A row group per batch: the dictionary of its chunk.
+                    EXPECT_EQ(rowSet.RowCount, rowGroupRows) << read;
+                    const auto size = batch < values.size() ? values[batch].size() : 1;
+                    EXPECT_EQ(dictionary.Size, static_cast<int64_t>(size)) << read << " batch " << batch;
+                    EXPECT_TRUE(dictionary.Unique) << read << " batch " << batch;
+                } else {
+                    EXPECT_EQ(rowSet.RowCount, rows) << read;
+                    EXPECT_FALSE(dictionary.Unique) << read;
+                }
+                EXPECT_EQ(static_cast<bool>(dictionary.Hashes), hashes) << read << " batch " << batch;
+                for (int64_t i = 0; dictionary.Hashes && i < dictionary.Size; ++i) {
+                    EXPECT_EQ(dictionary.Hashes[i], EntryHash(dictionary, i)) << read;
+                }
+                for (int64_t i = 0; i < rowSet.RowCount; ++i, ++row) {
+                    const int64_t bit = column.MaskBitOffset + i;
+                    const bool valid = !column.Mask || (column.Mask[bit / 8] >> (bit % 8) & 1);
+                    if (!valid) {
+                        EXPECT_FALSE(expected(row)) << read << " row " << row;
+                        EXPECT_EQ(reinterpret_cast<const int32_t*>(column.Data)[i], 0) << read << " row " << row;
+                        continue;
+                    }
+                    EXPECT_EQ(DictionaryEntry(column, i), expected(row)) << read << " row " << row;
+                }
+                ++batch;
+                NQdb::Release(&rowSet);
+            }
+            EXPECT_EQ(row, rows) << read;
+        }
+    }
+}
+
+// The scan reads a string column as codes only when the footer proves it for every chunk
+// it reads: a dictionary page, only dictionary-encoded data pages, and a dictionary of less
+// than half the chunk.
+TEST(IOTest, DictionaryColumnsComeFromTheFooter) {
+    constexpr int64_t rowGroupRows = 2000;
+    const std::string path = "/tmp/test_io_qdb_dictionary_rule.parquet";
+    {
+        arrow::StringBuilder low;
+        arrow::StringBuilder distinct;
+        arrow::StringBuilder fallback;
+        arrow::StringBuilder plain;
+        arrow::Int64Builder numbers;
+        for (int64_t row = 0; row < 2 * rowGroupRows; ++row) {
+            ASSERT_TRUE(low.Append(row % 3 == 0 ? "MAIL" : "AIR").ok());
+            ASSERT_TRUE(distinct.Append("row-" + std::to_string(row)).ok());
+            // 200 KB of distinct values per row group: the dictionary falls back to PLAIN at 64 KB.
+            ASSERT_TRUE(fallback.Append(std::string(100, static_cast<char>('a' + row % 26)) + std::to_string(row)).ok());
+            ASSERT_TRUE(plain.Append(row % 2 == 0 ? "x" : "y").ok());
+            ASSERT_TRUE(numbers.Append(row).ok());
+        }
+        auto schema = arrow::schema({
+            arrow::field("low", arrow::utf8(), false),
+            arrow::field("distinct", arrow::utf8(), false),
+            arrow::field("fallback", arrow::utf8(), false),
+            arrow::field("plain", arrow::utf8(), false),
+            arrow::field("i", arrow::int64(), false),
+        });
+        auto table = arrow::Table::Make(schema, {low.Finish().ValueOrDie(), distinct.Finish().ValueOrDie(),
+            fallback.Finish().ValueOrDie(), plain.Finish().ValueOrDie(), numbers.Finish().ValueOrDie()});
+        parquet::WriterProperties::Builder properties;
+        properties.disable_dictionary("plain")->dictionary_pagesize_limit(64 << 10);
+        auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+        ASSERT_TRUE(parquet::arrow::WriteTable(
+            *table, arrow::default_memory_pool(), output, rowGroupRows, properties.build()).ok());
+    }
+    bool fellBack = false;
+    auto metadata = parquet::ParquetFileReader::OpenFile(path)->metadata();
+    for (const auto& stats : metadata->RowGroup(0)->ColumnChunk(2)->encoding_stats()) {
+        fellBack = fellBack || (stats.page_type != parquet::PageType::DICTIONARY_PAGE && stats.encoding == parquet::Encoding::PLAIN);
+    }
+    ASSERT_TRUE(fellBack);
+
+    NQdb::TParquetFile file(path);
+    const std::vector<std::string> names = {"low", "distinct", "fallback", "plain", "i", "missing"};
+    EXPECT_EQ(file.DictionaryColumns(names, std::nullopt), std::vector<std::string>{"low"});
+    EXPECT_EQ(file.DictionaryColumns(names, std::vector<int>{1}), std::vector<std::string>{"low"});
+    EXPECT_TRUE(file.DictionaryColumns(names, std::vector<int>{}).empty());
 }

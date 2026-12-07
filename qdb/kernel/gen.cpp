@@ -1,6 +1,7 @@
 #include <qdb/kernel/gen.h>
 #include <qdb/kernel/builder.h>
 #include <qdb/kernel/column_value.h>
+#include <qdb/io/io.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/date.h>
@@ -2855,10 +2856,10 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
     const char* destroy = rowLayout ? "agr_destroy" : "aht_destroy";
 
     // Conservative (native/wasm64) sizes, used only for qdb_alloc calls.
-    // Real strides can be smaller under wasm32 (24 and 4 bytes), never
+    // Real strides can be smaller under wasm32 (28 and 4 bytes), never
     // larger, so this never under-allocates. Never use these for address
     // math - use column() below, which qumir scales to the real target size.
-    constexpr int64_t ColumnSize = 48;
+    constexpr int64_t ColumnSize = sizeof(TColumn);
     constexpr int64_t PtrSize = 8;
 
     auto i64Type = types.MakeInteger(TIntegerType::I64);

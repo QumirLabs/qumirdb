@@ -17,13 +17,24 @@
 
   (type null_tag <struct (Tag i8)>)
 
+  ;; The entries of a dictionary string column (TStringDictionary in io.h).
+  (type StringDictionary <struct
+    (Size i64)
+    (Offsets <ptr i64>)
+    (Data <ptr u8>)
+    (Hashes <ptr u64>)
+    (Unique bool)>)
+  ;; A row of a dictionary string column: its code into the batch's dictionary.
+  (type DictString <struct (Code i32) (Dict <ptr StringDictionary>)>)
+
   (type TColumn <struct
     (Data <ptr i8>)
     (DataBitOffset i32)
     (Mask <ptr u8>)
     (MaskBitOffset i32)
     (Offsets <ptr i64>)
-    (OffsetWidth u8)>)
+    (OffsetWidth u8)
+    (Dictionary <ptr StringDictionary>)>)
 
   (type TRowSet <struct
     (Columns <ptr TColumn>)
@@ -308,6 +319,19 @@
   (fun qdb_sv_from_ptr ((var data <ptr u8>) (var size i64)) -> StringView
     (attrs inline)
     (block (return (cast (struct ((Data data) (Size size))) StringView))))
+
+  ;; The entry of a dictionary string, without a copy: the view lives as long as the batch.
+  (fun qdb_dict_view ((var v DictString)) -> StringView
+    (attrs inline)
+    (block
+      (var handle = (field v Dict))
+      (var dict = (index handle 0))
+      (var offsets = (field dict Offsets))
+      (var code = (cast (field v Code) i64))
+      (var start = (index offsets code))
+      (return (call qdb_sv_from_ptr
+        (cast (+ (cast (field dict Data) i64) start) <ptr u8>)
+        (- (index offsets (+ code 1)) start)))))
 
   ;; x IN a long list of constants: a binary search in the sorted table of the
   ;; distinct values that ExpandInList writes into a string literal. The table

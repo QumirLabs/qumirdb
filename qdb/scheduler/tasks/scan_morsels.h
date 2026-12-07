@@ -55,6 +55,7 @@ private:
 struct TMorselSourceState {
     std::shared_ptr<const ITable> Table;
     std::optional<std::unordered_set<std::string>> Columns;
+    std::vector<TDictionaryColumn> DictionaryColumns;
     std::shared_ptr<TScanMorselQueue> Queue;
     std::unique_ptr<ISource> Source;
     std::vector<std::shared_ptr<TRuntimeFilterProbeState>> FilterStates;

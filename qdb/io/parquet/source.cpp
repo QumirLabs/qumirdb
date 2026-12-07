@@ -82,6 +82,8 @@ struct TBatchData {
     std::vector<TColumn> Columns;
     // Decimal values copied to the width of their storage.
     std::vector<std::shared_ptr<arrow::Buffer>> DecimalValues;
+    // Per column: the dictionary that its codes index, else null.
+    std::vector<std::shared_ptr<const TScanDictionary>> Dictionaries;
 };
 
 void DestroyBatch(TRowSet* rs) {
@@ -97,9 +99,11 @@ char* NumericData(const std::shared_ptr<arrow::Array>& arr) {
 
 arrow::MemoryPool* GetMemoryPool();
 
+// `dictionaries` holds the dictionary of each column read as codes, by position.
 void RecordBatchToRowSet(
     std::shared_ptr<arrow::RecordBatch> batch,
-    TRowSet& rowSet)
+    TRowSet& rowSet,
+    std::vector<std::shared_ptr<const TScanDictionary>> dictionaries = {})
 {
     int32_t numCols = static_cast<int32_t>(batch->num_columns());
     int64_t len = batch->num_rows();
@@ -107,6 +111,7 @@ void RecordBatchToRowSet(
     auto* data = new TBatchData;
     data->Batch = std::move(batch);
     data->Columns.resize(numCols);
+    data->Dictionaries = std::move(dictionaries);
 
     for (int32_t i = 0; i < numCols; ++i) {
         auto arr = data->Batch->column(i);
@@ -174,6 +179,9 @@ void RecordBatchToRowSet(
                 col.Data = nullptr;
                 break;
             }
+        }
+        if (static_cast<size_t>(i) < data->Dictionaries.size() && data->Dictionaries[i]) {
+            col.Dictionary = &data->Dictionaries[i]->Handle;
         }
     }
 
@@ -604,19 +612,83 @@ TParquetFile::~TParquetFile() = default;
 
 std::unique_ptr<ISource> TParquetFile::MakeSource(
     std::optional<std::vector<int>> rowGroups,
-    std::optional<std::unordered_set<std::string>> restrictedColumns) const
+    std::optional<std::unordered_set<std::string>> restrictedColumns,
+    std::vector<TDictionaryColumn> dictionaryColumns) const
 {
-    return std::unique_ptr<ISource>(
-        new TParquetSource(Data_, std::move(rowGroups), std::move(restrictedColumns)));
+    return std::unique_ptr<ISource>(new TParquetSource(
+        Data_, std::move(rowGroups), std::move(restrictedColumns), std::move(dictionaryColumns)));
+}
+
+namespace {
+
+// Arrow exposes the codes of a chunk whose encoding stats show a dictionary page and only
+// dictionary-encoded data pages. The dictionary must also be under half the chunk: the
+// threshold of the #233 measurements, where reading a dictionary paid off from about four
+// repeats of each value on and lost at two.
+bool ReadsAsCodes(const parquet::ColumnChunkMetaData& chunk) {
+    const auto& pages = chunk.encoding_stats();
+    if (!chunk.has_dictionary_page() || pages.empty()) {
+        return false;
+    }
+    for (const auto& page : pages) {
+        const bool dictionaryPage = page.page_type == parquet::PageType::DICTIONARY_PAGE;
+        const bool codes = page.encoding == parquet::Encoding::RLE_DICTIONARY
+            || page.encoding == parquet::Encoding::PLAIN_DICTIONARY;
+        if (!dictionaryPage && !codes) {
+            return false;
+        }
+    }
+    return 2 * (chunk.data_page_offset() - chunk.dictionary_page_offset()) < chunk.total_compressed_size();
+}
+
+} // namespace
+
+std::vector<std::string> TParquetFile::DictionaryColumns(
+    std::span<const std::string> columns,
+    const std::optional<std::vector<int>>& rowGroups) const
+{
+    const auto metadata = Data_->FileReader->parquet_reader()->metadata();
+    std::vector<int> scanned;
+    if (rowGroups) {
+        scanned = *rowGroups;
+    } else {
+        scanned.resize(static_cast<size_t>(metadata->num_row_groups()));
+        std::iota(scanned.begin(), scanned.end(), 0);
+    }
+    std::vector<std::string> result;
+    if (scanned.empty()) {
+        return result;
+    }
+    for (const auto& name : columns) {
+        const auto found = std::ranges::find(Data_->FileNames, name);
+        if (found == Data_->FileNames.end()) {
+            continue;
+        }
+        const auto field = static_cast<size_t>(found - Data_->FileNames.begin());
+        const int leaf = Data_->ColumnScanColumns[field];
+        const auto typeId = Data_->FileSchema->field(static_cast<int>(field))->type()->id();
+        if (leaf < 0 || (typeId != arrow::Type::STRING && typeId != arrow::Type::LARGE_STRING)) {
+            continue;
+        }
+        const bool codes = std::ranges::all_of(scanned, [&](int rowGroup) {
+            return ReadsAsCodes(*metadata->RowGroup(rowGroup)->ColumnChunk(leaf));
+        });
+        if (codes) {
+            result.push_back(name);
+        }
+    }
+    return result;
 }
 
 TParquetSource::TParquetSource(
     std::shared_ptr<TParquetFileData> file,
     std::optional<std::vector<int>> rowGroups,
-    std::optional<std::unordered_set<std::string>> restrictedColumns)
+    std::optional<std::unordered_set<std::string>> restrictedColumns,
+    std::vector<TDictionaryColumn> dictionaryColumns)
     : File_(std::move(file))
     , RowGroups_(std::move(rowGroups))
     , RestrictedColumns_(std::move(restrictedColumns))
+    , DictionaryColumns_(std::move(dictionaryColumns))
 {
     SelectColumns();
 }
@@ -653,14 +725,25 @@ void TParquetSource::SelectColumns() {
     for (size_t position = 0; position < SelectedColumns_.size(); ++position) {
         const int field = SelectedColumns_[position];
         const int leaf = File_->ColumnScanColumns[static_cast<size_t>(field)];
+        const auto& name = File_->FileNames[static_cast<size_t>(field)];
+        const auto dictionary = std::ranges::find(DictionaryColumns_, name, &TDictionaryColumn::Name);
         if (leaf < 0) {
+            if (dictionary != DictionaryColumns_.end()) {
+                throw std::runtime_error("parquet scan: '" + name + "' cannot be read as dictionary codes");
+            }
             continue;
+        }
+        auto strings = TParquetColumnScan::EStrings::Values;
+        if (dictionary != DictionaryColumns_.end()) {
+            strings = dictionary->NeedHashes
+                ? TParquetColumnScan::EStrings::CodesWithHashes
+                : TParquetColumnScan::EStrings::Codes;
         }
         ColumnScans_.push_back({
             .Position = position,
             .Scan = std::make_unique<TParquetColumnScan>(
                 *File_->FileReader->parquet_reader(), leaf, File_->FileSchema->field(field)->type(),
-                rowGroups, GetMemoryPool()),
+                rowGroups, GetMemoryPool(), strings),
         });
     }
     Reader_.reset();
@@ -1244,6 +1327,7 @@ bool TParquetSource::Next(TRowSet& rowSet) {
     if (!Reader_->ReadNext(&batch).ok() || !batch) {
         return false;
     }
+    std::vector<std::shared_ptr<const TScanDictionary>> dictionaries;
     if (!ColumnScans_.empty()) {
         // The scanned columns take their positions among the columns Arrow read.
         std::vector<std::shared_ptr<arrow::Array>> columns;
@@ -1253,11 +1337,16 @@ bool TParquetSource::Next(TRowSet& rowSet) {
         size_t nextScan = 0;
         for (size_t position = 0; position < SelectedColumns_.size(); ++position) {
             if (nextScan < ColumnScans_.size() && ColumnScans_[nextScan].Position == position) {
-                auto column = ColumnScans_[nextScan++].Scan->Read(batch->num_rows());
+                auto read = ColumnScans_[nextScan++].Scan->Read(batch->num_rows());
+                auto& column = read.Values;
                 const auto field = schema->field(static_cast<int>(position));
                 if (column->type_id() != field->type()->id()) {
                     // A STRING read past 2 GiB comes as LARGE_STRING.
                     schema = schema->SetField(static_cast<int>(position), field->WithType(column->type())).ValueOrDie();
+                }
+                if (read.Dictionary) {
+                    dictionaries.resize(SelectedColumns_.size());
+                    dictionaries[position] = std::move(read.Dictionary);
                 }
                 columns.push_back(std::move(column));
             } else {
@@ -1312,7 +1401,7 @@ bool TParquetSource::Next(TRowSet& rowSet) {
         }
         batch = std::move(*withRowIds);
     }
-    RecordBatchToRowSet(std::move(batch), rowSet);
+    RecordBatchToRowSet(std::move(batch), rowSet, std::move(dictionaries));
     return true;
 }
 

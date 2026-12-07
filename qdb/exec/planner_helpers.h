@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <iosfwd>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -146,6 +147,18 @@ void PrintRuntimePlan(
 
 NQumir::NAst::TTypePtr BuildSourceRuntimeType(NQumir::NAst::TTypeFactory& types, TSourceOperator& src);
 
+// The row a scan emits when it reads `dictionaryColumns` (file column names) as codes:
+// DictString in place of their VARCHAR, nullability kept.
+NQumir::NAst::TTypePtr DictionaryScanType(
+    NQumir::NAst::TTypeFactory& types,
+    const NQumir::NAst::TTypePtr& rowType,
+    std::span<const std::string> dictionaryColumns);
+
+// The row with every DictString column decoded to its VARCHAR.
+NQumir::NAst::TTypePtr DecodedRowType(
+    NQumir::NAst::TTypeFactory& types,
+    const NQumir::NAst::TTypePtr& rowType);
+
 // Build-side selection for a join. Shared by native lowering and the browser
 // plan export so the JoinAsymmetryRatio threshold has one home (C++). An
 // inner join on the symmetric table, which the browser runtime drives, fixes
@@ -206,6 +219,13 @@ TFilterPlan BuildFilterPlan(
 TProjectPlan BuildProjectPlan(
     NQumir::NAst::TTypeFactory& types,
     TProjectOperator& project,
+    const NQumir::NAst::TTypePtr& inputType,
+    TKernelCompilerOptions options);
+
+// The project that decodes the DictString columns of `inputType` into dense strings,
+// views of their entries that the project copies, and passes the other columns through.
+TProjectPlan BuildDictDecodePlan(
+    NQumir::NAst::TTypeFactory& types,
     const NQumir::NAst::TTypePtr& inputType,
     TKernelCompilerOptions options);
 

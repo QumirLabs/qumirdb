@@ -16,6 +16,7 @@
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/window.h>
 #include <qdb/plan/pipeline.h>
+#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/plan_print.h>
 #include <qdb/plan/passes/runtime_filters.h>
 #include <qdb/scheduler/impl/executor.h>
@@ -33,6 +34,7 @@
 #include <numeric>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -62,6 +64,19 @@ public:
             {.RowGroup = 2, .RowCount = 100, .ByteSize = 800},
             {.RowGroup = 3, .RowCount = 100, .ByteSize = 800},
         };
+    }
+};
+
+// Reads every string column it is asked about as dictionary codes.
+class TDictionaryMockSource final : public TMockSource {
+public:
+    using TMockSource::TMockSource;
+
+    std::vector<std::string> DictionaryColumns(
+        std::span<const std::string> columns,
+        const std::optional<std::vector<int>>&) const override
+    {
+        return {columns.begin(), columns.end()};
     }
 };
 
@@ -326,6 +341,33 @@ TEST(ExecPlanBuilder, SingleAndMultiCollapseJoinToSameSemanticDag) {
     ExpectKernelBindings(multi);
     EXPECT_EQ(CountKind(single.Exec, EExecPlanNodeKind::Join), 1u);
     EXPECT_EQ(CountKind(multi.Exec, EExecPlanNodeKind::Join), 1u);
+}
+
+// A scan types the columns it reads as codes DictString, and the stage after it
+// hands the same row on with dense strings.
+TEST(ExecPlanBuilder, DictionaryScanFeedsItsDecodeStage) {
+    using namespace NQumir::NAst;
+    TDictionaryMockSource source({"s", "k"}, {}, {TestTypes().Make<TStringType>()});
+    const std::unordered_map<std::string, ITable*> sources{{"t", &source}};
+    auto settings = MultiSettings();
+    settings.Scan.DictionaryStrings = true;
+    auto plan = Lower("SELECT s, k FROM t", sources, settings);
+    ASSERT_EQ(CountKind(plan.Exec, EExecPlanNodeKind::DictDecode), 1u);
+    const auto decode = std::ranges::find(plan.Exec.Nodes, EExecPlanNodeKind::DictDecode, &TExecPlanNode::Kind);
+    ASSERT_EQ(decode->Inputs.size(), 1u);
+    const auto& scan = plan.Exec.Nodes[decode->Inputs[0]];
+    EXPECT_EQ(scan.Kind, EExecPlanNodeKind::Source);
+    const auto& scanFields = static_cast<const TStructType*>(scan.OutputType)->Fields;
+    const auto& decodedFields = static_cast<const TStructType*>(decode->OutputType)->Fields;
+    ASSERT_EQ(scanFields.size(), 2u);
+    ASSERT_EQ(decodedFields.size(), 2u);
+    EXPECT_TRUE(IsDictStringType(scanFields[0].second));
+    EXPECT_TRUE(TMaybeType<TStringType>(UnwrapNullableType(decodedFields[0].second)));
+    EXPECT_EQ(scanFields[1].second, decodedFields[1].second);
+    ExpectKernelBindings(plan);
+
+    settings.Scan.DictionaryStrings = false;
+    EXPECT_EQ(CountKind(Lower("SELECT s, k FROM t", sources, settings).Exec, EExecPlanNodeKind::DictDecode), 0u);
 }
 
 TEST(ExecPlanBuilder, CostedRuntimeFilterIsPlacedBeforeLowering) {

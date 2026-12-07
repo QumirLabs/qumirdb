@@ -20,7 +20,7 @@
         (cast (call qdb_alloc (* (+ owned_ptr_count (: 1 i64)) (: 8 i64)))
               <ptr i64>))
       (var columns =
-        (cast (call qdb_alloc (* alloc_column_count (: 48 i64)))
+        (cast (call qdb_alloc (* alloc_column_count (: 56 i64)))
               <ptr TColumn>))
       (= owners [(: 0 i64)] owned_ptr_count)
       (= owners [(: 1 i64)] (cast columns i64))
