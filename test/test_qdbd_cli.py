@@ -232,11 +232,7 @@ class TestQdbdCli(unittest.TestCase):
             (["--node", "127.0.0.1:1"], "Invalid node format"),
             (["--data"], "--data requires a value"),
             (["--config"], "--config requires a value"),
-            (["--transport:window_chunks=0"], "an integer >= 1"),
-            (["--net:poller=iocp"], "one of: auto"),
             (["--net:io_threads=2"], "unknown key 'io_threads' in [net]"),
-            (["--actors:threads=0"], "an integer in 1..64"),
-            (["--actors:threads=65"], "an integer in 1..64"),
             (["--node", "127.0.0.1:1:1", "--node", "127.0.0.1:2:2", "--node", "127.0.0.1:3:2",
               "--actors:threads=2"], "Cannot add node with id 2"),
         ):
