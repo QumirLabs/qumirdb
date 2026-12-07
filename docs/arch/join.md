@@ -41,8 +41,8 @@ budget the join asks for the build side only, as it did before the hold. A
 batch is taken while the held bytes are below the budget, so the batch that
 crosses it is still accepted (a batch larger than the budget too, when nothing
 is held) and the peak can exceed the budget by one batch per task. A residual
-join, which runs on the symmetric table, and the legacy table (`[join] table =
-legacy`, the browser) fix an inner build side only at a 10:1 asymmetry.
+join, which runs on the symmetric table, and a join configured with `[join] table =
+symmetric` (the browser) fix an inner build side only at a 10:1 asymmetry.
 LEFT/RIGHT outer joins build whichever input is estimated smaller. SEMI/ANTI
 joins choose among the right side (key-only table), the left side and the
 symmetric path by the same 10:1 margin; a left build side stores the left rows,

@@ -487,7 +487,7 @@ EJoinBuildSide ChooseJoinBuildSide(
     //
     // The row join table has no adaptive mode: it needs a fixed build side, so
     // an inner join it serves builds its smaller input at any ratio. The
-    // symmetric inner path (a residual, or the legacy table) stops storing the
+    // symmetric inner path (a residual, or the symmetric table) stops storing the
     // other input once one ends, and a fixed build side there makes the probe
     // input wait, so it fixes a build side only at JoinAsymmetryRatio. SEMI/ANTI
     // uses the same margin. Its symmetric path stores the left rows and the
