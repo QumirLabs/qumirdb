@@ -493,13 +493,15 @@ TEST(SortRadixOz, F32KeyMatchesPrototypeAndKeepsFloatOrder) {
     EXPECT_EQ(f32Key(negNan), f32Key(nan));
 }
 
-TEST(SortRadixOz, SortsU32IndicesAscending) {
+// Sorts `values` ascending through the oz entry `name` and expects the stable order.
+template <class T>
+void ExpectRadixSortsAscending(const char* name, std::vector<T> values)
+{
     void* entry = nullptr;
-    auto runner = CompileRadixOperation("test_radix_sort_indices_u32", entry);
+    auto runner = CompileRadixOperation(name, entry);
     ASSERT_NE(entry, nullptr);
-    auto sort = reinterpret_cast<void(*)(uint32_t*, uint32_t*, uint32_t*, uint32_t*, int64_t, bool)>(entry);
+    auto sort = reinterpret_cast<void(*)(T*, uint32_t*, uint32_t*, uint32_t*, int64_t, bool)>(entry);
 
-    std::vector<uint32_t> values = {7, 3, 7, 1, 9, 3, 0, 7};
     std::vector<uint32_t> indices(values.size());
     std::vector<uint32_t> work(values.size());
     std::vector<uint32_t> counts(256);
@@ -507,70 +509,28 @@ TEST(SortRadixOz, SortsU32IndicesAscending) {
 
     sort(values.data(), indices.data(), work.data(), counts.data(), values.size(), false);
     EXPECT_EQ(indices, StableSortedIndices(values));
+}
+
+TEST(SortRadixOz, SortsU32IndicesAscending) {
+    ExpectRadixSortsAscending<uint32_t>("test_radix_sort_indices_u32", {7, 3, 7, 1, 9, 3, 0, 7});
 }
 
 TEST(SortRadixOz, SortsU8IndicesAscending) {
-    void* entry = nullptr;
-    auto runner = CompileRadixOperation("test_radix_sort_indices_u8", entry);
-    ASSERT_NE(entry, nullptr);
-    auto sort = reinterpret_cast<void(*)(uint8_t*, uint32_t*, uint32_t*, uint32_t*, int64_t, bool)>(entry);
-
-    std::vector<uint8_t> values = {7, 3, 7, 1, 255, 3, 0, 7};
-    std::vector<uint32_t> indices(values.size());
-    std::vector<uint32_t> work(values.size());
-    std::vector<uint32_t> counts(256);
-    std::iota(indices.begin(), indices.end(), 0);
-
-    sort(values.data(), indices.data(), work.data(), counts.data(), values.size(), false);
-    EXPECT_EQ(indices, StableSortedIndices(values));
+    ExpectRadixSortsAscending<uint8_t>("test_radix_sort_indices_u8", {7, 3, 7, 1, 255, 3, 0, 7});
 }
 
 TEST(SortRadixOz, SortsI8IndicesAscending) {
-    void* entry = nullptr;
-    auto runner = CompileRadixOperation("test_radix_sort_indices_i8", entry);
-    ASSERT_NE(entry, nullptr);
-    auto sort = reinterpret_cast<void(*)(int8_t*, uint32_t*, uint32_t*, uint32_t*, int64_t, bool)>(entry);
-
-    std::vector<int8_t> values = {-7, 3, -7, 1, 127, 3, 0, std::numeric_limits<int8_t>::min()};
-    std::vector<uint32_t> indices(values.size());
-    std::vector<uint32_t> work(values.size());
-    std::vector<uint32_t> counts(256);
-    std::iota(indices.begin(), indices.end(), 0);
-
-    sort(values.data(), indices.data(), work.data(), counts.data(), values.size(), false);
-    EXPECT_EQ(indices, StableSortedIndices(values));
+    ExpectRadixSortsAscending<int8_t>("test_radix_sort_indices_i8",
+        {-7, 3, -7, 1, 127, 3, 0, std::numeric_limits<int8_t>::min()});
 }
 
 TEST(SortRadixOz, SortsU16IndicesAscending) {
-    void* entry = nullptr;
-    auto runner = CompileRadixOperation("test_radix_sort_indices_u16", entry);
-    ASSERT_NE(entry, nullptr);
-    auto sort = reinterpret_cast<void(*)(uint16_t*, uint32_t*, uint32_t*, uint32_t*, int64_t, bool)>(entry);
-
-    std::vector<uint16_t> values = {700, 3, 700, 1, 65535, 3, 0, 7};
-    std::vector<uint32_t> indices(values.size());
-    std::vector<uint32_t> work(values.size());
-    std::vector<uint32_t> counts(256);
-    std::iota(indices.begin(), indices.end(), 0);
-
-    sort(values.data(), indices.data(), work.data(), counts.data(), values.size(), false);
-    EXPECT_EQ(indices, StableSortedIndices(values));
+    ExpectRadixSortsAscending<uint16_t>("test_radix_sort_indices_u16", {700, 3, 700, 1, 65535, 3, 0, 7});
 }
 
 TEST(SortRadixOz, SortsI16IndicesAscending) {
-    void* entry = nullptr;
-    auto runner = CompileRadixOperation("test_radix_sort_indices_i16", entry);
-    ASSERT_NE(entry, nullptr);
-    auto sort = reinterpret_cast<void(*)(int16_t*, uint32_t*, uint32_t*, uint32_t*, int64_t, bool)>(entry);
-
-    std::vector<int16_t> values = {-700, 3, -700, 1, 32767, 3, 0, std::numeric_limits<int16_t>::min()};
-    std::vector<uint32_t> indices(values.size());
-    std::vector<uint32_t> work(values.size());
-    std::vector<uint32_t> counts(256);
-    std::iota(indices.begin(), indices.end(), 0);
-
-    sort(values.data(), indices.data(), work.data(), counts.data(), values.size(), false);
-    EXPECT_EQ(indices, StableSortedIndices(values));
+    ExpectRadixSortsAscending<int16_t>("test_radix_sort_indices_i16",
+        {-700, 3, -700, 1, 32767, 3, 0, std::numeric_limits<int16_t>::min()});
 }
 
 TEST(SortRadixOz, SortsU32IndicesDescendingStably) {
