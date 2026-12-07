@@ -166,13 +166,8 @@ std::expected<std::vector<NQumir::NAst::TExprPtr>, NQumir::TError>
 BuildJoinDualKeyLibrary(TQueryModules& modules) {
     std::vector<NQumir::NAst::TExprPtr> library;
     for (const char* name : {"owned_blocks.oz", "robin_hood_dual_key.oz"}) {
-        auto parsed = modules.KernelLibrary("aggregation", name);
-        if (!parsed) {
-            return std::unexpected(NQumir::TError(
-                std::string(name) + ": " + parsed.error().ToString()));
-        }
-        for (auto& fn : *parsed) {
-            library.push_back(std::move(fn));
+        if (auto error = AddParsedKernel(modules, library, "aggregation", name)) {
+            return std::unexpected(*error);
         }
     }
     return library;
@@ -285,13 +280,9 @@ BuildGenericAggregateFusedProgramAst(
     }
 
     if (key.HasDistinctLookupType()) {
-        auto stringOperations = modules.KernelLibrary("aggregation", "string_ops.oz");
-        if (!stringOperations) {
-            return std::unexpected(NQumir::TError(
-                "string_ops.oz: " + stringOperations.error().ToString()));
+        if (auto error = AddParsedKernel(modules, stmts, "aggregation", "string_ops.oz")) {
+            return std::unexpected(*error);
         }
-        stmts.insert(
-            stmts.end(), stringOperations->begin(), stringOperations->end());
     }
     if (auto error = AddStringReducerLibrary(modules, stmts, layout)) {
         return std::unexpected(*error);
@@ -304,40 +295,22 @@ BuildGenericAggregateFusedProgramAst(
     stmts.insert(stmts.end(), reducerDecls.begin(), reducerDecls.end());
     stmts.push_back(GenApplyReducersFunDecl(types, layout));
 
-    auto swissGroup = modules.KernelLibrary("aggregation", "swiss_group.oz");
-    if (!swissGroup) {
-        return std::unexpected(NQumir::TError(
-            "swiss_group.oz: " + swissGroup.error().ToString()));
+    if (auto error = AddParsedKernel(modules, stmts, "aggregation", "swiss_group.oz")) {
+        return std::unexpected(*error);
     }
-    stmts.insert(stmts.end(), swissGroup->begin(), swissGroup->end());
-
-    auto arenaLifecycle = modules.KernelLibrary("aggregation", "owned_arena_lifecycle.oz");
-    if (!arenaLifecycle) {
-        return std::unexpected(NQumir::TError(
-            "owned_arena_lifecycle.oz: " +
-            arenaLifecycle.error().ToString()));
+    if (auto error = AddParsedKernel(modules, stmts, "aggregation", "owned_arena_lifecycle.oz")) {
+        return std::unexpected(*error);
     }
-    stmts.insert(stmts.end(), arenaLifecycle->begin(), arenaLifecycle->end());
-
-    auto lifecycle = modules.KernelLibrary(
-        "aggregation", "aggregation_hashtable_generic.oz",
-        {"rh_lookup_slot", "rh_insert_displace", "aht_rehash", "aht_update"});
-    if (!lifecycle) {
-        return std::unexpected(NQumir::TError(
-            "aggregation_hashtable_generic.oz: " +
-            lifecycle.error().ToString()));
+    if (auto error = AddParsedKernel(modules, stmts, "aggregation", "aggregation_hashtable_generic.oz",
+            {"rh_lookup_slot", "rh_insert_displace", "aht_rehash", "aht_update"})) {
+        return std::unexpected(*error);
     }
-    stmts.insert(stmts.end(), lifecycle->begin(), lifecycle->end());
-
     for (const char* name :
          {"owned_blocks.oz", "robin_hood_dual_key.oz",
           "aggregation_finalize_states.oz"}) {
-        auto parsed = modules.KernelLibrary("aggregation", name);
-        if (!parsed) {
-            return std::unexpected(NQumir::TError(
-                std::string(name) + ": " + parsed.error().ToString()));
+        if (auto error = AddParsedKernel(modules, stmts, "aggregation", name)) {
+            return std::unexpected(*error);
         }
-        stmts.insert(stmts.end(), parsed->begin(), parsed->end());
     }
     if (rows) {
         if (auto error = AddRowLayoutLibrary(modules, stmts)) {
