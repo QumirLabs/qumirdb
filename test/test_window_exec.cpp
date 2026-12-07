@@ -313,9 +313,13 @@ TEST(WindowExec, RankResetsPerStringAndI64Partition) {
     EXPECT_FALSE(runtime->Next(second));
 }
 
-TEST(WindowExec, AvgI64BroadcastsPerPartition) {
+// AVG over an integer column of type T gives every row of a partition the
+// partition's f64 mean.
+template <class T>
+void ExpectAvgBroadcastsPerPartition(NQumir::NAst::TTypePtr valueType)
+{
     std::array<int64_t, 5> keys = {2, 1, 1, 2, 1};
-    std::array<int64_t, 5> values = {10, 3, 6, 30, 12};
+    std::array<T, 5> values = {10, 3, 6, 30, 12};
 
     std::vector<TColumn> columns = {
         TColumn{.Data = reinterpret_cast<char*>(keys.data())},
@@ -328,7 +332,7 @@ TEST(WindowExec, AvgI64BroadcastsPerPartition) {
         .Selection = nullptr,
         .RefCount = 1,
     }};
-    TMockSource source({"k", "v"}, std::move(batches));
+    TMockSource source({"k", "v"}, std::move(batches), {TestTypes().MakeInteger(), valueType});
 
     auto root = ParsePlan(
         "(rel window (rel source \"data.parquet\") "
@@ -344,11 +348,11 @@ TEST(WindowExec, AvgI64BroadcastsPerPartition) {
     ASSERT_EQ(result.RowCount, 5);
 
     auto* outKeys = reinterpret_cast<int64_t*>(result.Columns[0].Data);
-    auto* outValues = reinterpret_cast<int64_t*>(result.Columns[1].Data);
+    auto* outValues = reinterpret_cast<T*>(result.Columns[1].Data);
     auto* outAvg = reinterpret_cast<double*>(result.Columns[2].Data);
 
     const std::array<int64_t, 5> expectedKeys = {1, 1, 1, 2, 2};
-    const std::array<int64_t, 5> expectedValues = {3, 6, 12, 10, 30};
+    const std::array<T, 5> expectedValues = {3, 6, 12, 10, 30};
     const std::array<double, 5> expectedAvg = {7.0, 7.0, 7.0, 20.0, 20.0};
 
     for (int64_t row = 0; row < result.RowCount; ++row) {
@@ -364,57 +368,12 @@ TEST(WindowExec, AvgI64BroadcastsPerPartition) {
     EXPECT_FALSE(runtime->Next(second));
 }
 
+TEST(WindowExec, AvgI64BroadcastsPerPartition) {
+    ExpectAvgBroadcastsPerPartition<int64_t>(TestTypes().MakeInteger());
+}
+
 TEST(WindowExec, AvgI32BroadcastsF64PerPartition) {
-    std::array<int64_t, 5> keys = {2, 1, 1, 2, 1};
-    std::array<int32_t, 5> values = {10, 3, 6, 30, 12};
-
-    std::vector<TColumn> columns = {
-        TColumn{.Data = reinterpret_cast<char*>(keys.data())},
-        TColumn{.Data = reinterpret_cast<char*>(values.data())},
-    };
-    std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
-        .ColumnCount = 2,
-        .RowCount = static_cast<int64_t>(keys.size()),
-        .Selection = nullptr,
-        .RefCount = 1,
-    }};
-    TMockSource source(
-        {"k", "v"},
-        std::move(batches),
-        {TestTypes().MakeInteger(),
-         TestTypes().MakeInteger(
-             NQumir::NAst::TIntegerType::I32)});
-
-    auto root = ParsePlan(
-        "(rel window (rel source \"data.parquet\") "
-        "(partition k) "
-        "(fn avg_v avg v))",
-        source);
-
-    auto runtime = RunPlan(root);
-
-    TRowSet result{};
-    ASSERT_TRUE(runtime->Next(result));
-    ASSERT_EQ(result.ColumnCount, 3);
-    ASSERT_EQ(result.RowCount, 5);
-
-    auto* outValues = reinterpret_cast<int32_t*>(result.Columns[1].Data);
-    auto* outAvg = reinterpret_cast<double*>(result.Columns[2].Data);
-
-    const std::array<int32_t, 5> expectedValues = {3, 6, 12, 10, 30};
-    const std::array<double, 5> expectedAvg = {7.0, 7.0, 7.0, 20.0, 20.0};
-
-    for (int64_t row = 0; row < result.RowCount; ++row) {
-        EXPECT_EQ(outValues[row], expectedValues[row]) << "row " << row;
-        EXPECT_TRUE(IsValid(result.Columns[2], row)) << "row " << row;
-        EXPECT_DOUBLE_EQ(outAvg[row], expectedAvg[row]) << "row " << row;
-    }
-
-    Release(&result);
-
-    TRowSet second{};
-    EXPECT_FALSE(runtime->Next(second));
+    ExpectAvgBroadcastsPerPartition<int32_t>(TestTypes().MakeInteger(NQumir::NAst::TIntegerType::I32));
 }
 
 TEST(WindowExec, AvgDecimalBroadcastsPerPartition) {
@@ -1236,24 +1195,23 @@ TEST(WindowExec, SumDecimalBroadcastsNullForAllNullPartition) {
     EXPECT_FALSE(runtime->Next(second));
 }
 
-TEST(WindowExec, PrefixSumDecimalSkipsNullsAndKeepsNullUntilFirstValue) {
+// A running `fn` (sum or max) over a nullable decimal(15,2) column, per partition
+// ordered by `o`. The result is NULL until the first non-NULL value; `check`
+// compares the result of a valid row with the expected value.
+template <class TExpected, class TCheck>
+void ExpectPrefixDecimal(const char* fn, const std::array<int64_t, 5>& values, unsigned nullBits,
+    const std::array<TExpected, 5>& expected, TCheck check)
+{
     std::array<int64_t, 5> keys = {1, 1, 2, 1, 2};
     std::array<int64_t, 5> order = {1, 2, 1, 3, 2};
-    std::array<int64_t, 5> values = {
-        10,
-        500,
-        70,
-        30,
-        700,
-    };
-    std::array<uint8_t, 1> valueMask = {0};
-    valueMask[0] = static_cast<uint8_t>((1u << 1) | (1u << 4));
+    std::array<int64_t, 5> data = values;
+    std::array<uint8_t, 1> valueMask = {static_cast<uint8_t>(nullBits)};
 
     std::vector<TColumn> columns = {
         TColumn{.Data = reinterpret_cast<char*>(keys.data())},
         TColumn{.Data = reinterpret_cast<char*>(order.data())},
         TColumn{
-            .Data = reinterpret_cast<char*>(values.data()),
+            .Data = reinterpret_cast<char*>(data.data()),
             .Mask = valueMask.data(),
         },
     };
@@ -1274,11 +1232,11 @@ TEST(WindowExec, PrefixSumDecimalSkipsNullsAndKeepsNullUntilFirstValue) {
         });
 
     auto root = ParsePlan(
-        "(rel window (rel source \"data.parquet\") "
-        "(partition k) "
-        "(order (o asc nulls-default)) "
-        "(frame rows (start unbounded-preceding) (end current-row)) "
-        "(fn running_sum sum v))",
+        std::string("(rel window (rel source \"data.parquet\") "
+            "(partition k) "
+            "(order (o asc nulls-default)) "
+            "(frame rows (start unbounded-preceding) (end current-row)) "
+            "(fn running_") + fn + " " + fn + " v))",
         source);
 
     auto runtime = RunPlan(root);
@@ -1290,20 +1248,17 @@ TEST(WindowExec, PrefixSumDecimalSkipsNullsAndKeepsNullUntilFirstValue) {
 
     auto* outKeys = reinterpret_cast<int64_t*>(result.Columns[0].Data);
     auto* outOrder = reinterpret_cast<int64_t*>(result.Columns[1].Data);
-    auto* outSum = reinterpret_cast<qdb_bin_int*>(result.Columns[3].Data);
 
     const std::array<int64_t, 5> expectedKeys = {1, 1, 1, 2, 2};
     const std::array<int64_t, 5> expectedOrder = {1, 2, 3, 1, 2};
     const std::array<bool, 5> expectedValid = {false, true, true, false, true};
-    const std::array<uint64_t, 5> expectedSum = {0, 500, 500, 0, 700};
 
     for (int64_t row = 0; row < result.RowCount; ++row) {
         EXPECT_EQ(outKeys[row], expectedKeys[row]) << "row " << row;
         EXPECT_EQ(outOrder[row], expectedOrder[row]) << "row " << row;
         EXPECT_EQ(IsValid(result.Columns[3], row), expectedValid[row]) << "row " << row;
         if (expectedValid[row]) {
-            EXPECT_EQ(outSum[row].Lo, expectedSum[row]) << "row " << row;
-            EXPECT_EQ(outSum[row].Hi, 0u) << "row " << row;
+            check(result.Columns[3], row, expected[row]);
         }
     }
 
@@ -1313,80 +1268,20 @@ TEST(WindowExec, PrefixSumDecimalSkipsNullsAndKeepsNullUntilFirstValue) {
     EXPECT_FALSE(runtime->Next(second));
 }
 
-TEST(WindowExec, PrefixMaxDecimalSkipsNullsAndKeepsNullUntilFirstValue) {
-    std::array<int64_t, 5> keys = {1, 1, 2, 1, 2};
-    std::array<int64_t, 5> order = {1, 2, 1, 3, 2};
-    std::array<int64_t, 5> values = {
-        10,
-        300,
-        70,
-        200,
-        700,
-    };
-    std::array<uint8_t, 1> valueMask = {0};
-    valueMask[0] = static_cast<uint8_t>((1u << 1) | (1u << 3) | (1u << 4));
-
-    std::vector<TColumn> columns = {
-        TColumn{.Data = reinterpret_cast<char*>(keys.data())},
-        TColumn{.Data = reinterpret_cast<char*>(order.data())},
-        TColumn{
-            .Data = reinterpret_cast<char*>(values.data()),
-            .Mask = valueMask.data(),
-        },
-    };
-    std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
-        .ColumnCount = 3,
-        .RowCount = static_cast<int64_t>(keys.size()),
-        .Selection = nullptr,
-        .RefCount = 1,
-    }};
-    TMockSource source(
-        {"k", "o", "v"},
-        std::move(batches),
-        {
-            TestTypes().MakeInteger(),
-            TestTypes().MakeInteger(),
-            MakeNullableType(TestTypes(), MakeDecimalType(TestTypes(), {15, 2})),
+TEST(WindowExec, PrefixSumDecimalSkipsNullsAndKeepsNullUntilFirstValue) {
+    ExpectPrefixDecimal<uint64_t>("sum", {10, 500, 70, 30, 700}, (1u << 1) | (1u << 4),
+        {0, 500, 500, 0, 700}, [](const TColumn& column, int64_t row, uint64_t expected) {
+            auto* sum = reinterpret_cast<qdb_bin_int*>(column.Data);
+            EXPECT_EQ(sum[row].Lo, expected) << "row " << row;
+            EXPECT_EQ(sum[row].Hi, 0u) << "row " << row;
         });
+}
 
-    auto root = ParsePlan(
-        "(rel window (rel source \"data.parquet\") "
-        "(partition k) "
-        "(order (o asc nulls-default)) "
-        "(frame rows (start unbounded-preceding) (end current-row)) "
-        "(fn running_max max v))",
-        source);
-
-    auto runtime = RunPlan(root);
-
-    TRowSet result{};
-    ASSERT_TRUE(runtime->Next(result));
-    ASSERT_EQ(result.ColumnCount, 4);
-    ASSERT_EQ(result.RowCount, 5);
-
-    auto* outKeys = reinterpret_cast<int64_t*>(result.Columns[0].Data);
-    auto* outOrder = reinterpret_cast<int64_t*>(result.Columns[1].Data);
-    auto* outMax = reinterpret_cast<int64_t*>(result.Columns[3].Data);
-
-    const std::array<int64_t, 5> expectedKeys = {1, 1, 1, 2, 2};
-    const std::array<int64_t, 5> expectedOrder = {1, 2, 3, 1, 2};
-    const std::array<bool, 5> expectedValid = {false, true, true, false, true};
-    const std::array<int64_t, 5> expectedMax = {0, 300, 300, 0, 700};
-
-    for (int64_t row = 0; row < result.RowCount; ++row) {
-        EXPECT_EQ(outKeys[row], expectedKeys[row]) << "row " << row;
-        EXPECT_EQ(outOrder[row], expectedOrder[row]) << "row " << row;
-        EXPECT_EQ(IsValid(result.Columns[3], row), expectedValid[row]) << "row " << row;
-        if (expectedValid[row]) {
-            EXPECT_EQ(outMax[row], expectedMax[row]) << "row " << row;
-        }
-    }
-
-    Release(&result);
-
-    TRowSet second{};
-    EXPECT_FALSE(runtime->Next(second));
+TEST(WindowExec, PrefixMaxDecimalSkipsNullsAndKeepsNullUntilFirstValue) {
+    ExpectPrefixDecimal<int64_t>("max", {10, 300, 70, 200, 700}, (1u << 1) | (1u << 3) | (1u << 4),
+        {0, 300, 300, 0, 700}, [](const TColumn& column, int64_t row, int64_t expected) {
+            EXPECT_EQ(reinterpret_cast<int64_t*>(column.Data)[row], expected) << "row " << row;
+        });
 }
 
 TEST(WindowExec, PrefixSumGroupsNullPartitionKey) {

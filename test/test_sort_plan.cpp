@@ -1234,7 +1234,11 @@ TEST(SortExec, MaterializesNullableDecimalPayload) {
     Release(&out);
 }
 
-TEST(SortExec, NullableNumericKeysUseRadixNullOrdering) {
+// Sorts a nullable i64 key (rows 1 and 3 are NULL) and expects the payload
+// order and, per output row, whether the key is valid.
+void ExpectNullableKeyOrder(ESortDirection direction, ESortNulls nulls,
+    const std::vector<int64_t>& payloadOrder, const std::vector<bool>& valid)
+{
     using namespace NQumir::NAst;
 
     int64_t keys[] = {30, 1000, 10, -999, 20};
@@ -1259,7 +1263,7 @@ TEST(SortExec, NullableNumericKeysUseRadixNullOrdering) {
 
     auto sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(source), "t");
     auto sort = NQumir::MakeIntrusive<TSortOperator>(TestTypes(), sourceOp, std::vector<TSortKey>{
-        {.Column = "k", .Direction = ESortDirection::Asc, .Nulls = ESortNulls::First},
+        {.Column = "k", .Direction = direction, .Nulls = nulls},
     });
 
     auto runtime = RunPlan(sort);
@@ -1269,59 +1273,21 @@ TEST(SortExec, NullableNumericKeysUseRadixNullOrdering) {
     ASSERT_EQ(out.RowCount, 5);
     ASSERT_NE(out.Columns[0].Mask, nullptr);
     auto* outPayload = reinterpret_cast<int64_t*>(out.Columns[1].Data);
-    EXPECT_EQ(std::vector<int64_t>(outPayload, outPayload + out.RowCount),
-        (std::vector<int64_t>{2, 4, 3, 5, 1}));
-    EXPECT_FALSE(MaskBit(out.Columns[0], 0));
-    EXPECT_FALSE(MaskBit(out.Columns[0], 1));
-    EXPECT_TRUE(MaskBit(out.Columns[0], 2));
-    EXPECT_TRUE(MaskBit(out.Columns[0], 3));
-    EXPECT_TRUE(MaskBit(out.Columns[0], 4));
+    EXPECT_EQ(std::vector<int64_t>(outPayload, outPayload + out.RowCount), payloadOrder);
+    for (size_t row = 0; row < valid.size(); ++row) {
+        EXPECT_EQ(MaskBit(out.Columns[0], row), valid[row]) << row;
+    }
     Release(&out);
 }
 
+TEST(SortExec, NullableNumericKeysUseRadixNullOrdering) {
+    ExpectNullableKeyOrder(ESortDirection::Asc, ESortNulls::First,
+        {2, 4, 3, 5, 1}, {false, false, true, true, true});
+}
+
 TEST(SortExec, NullableNumericKeysRespectDescNullsLast) {
-    using namespace NQumir::NAst;
-
-    int64_t keys[] = {30, 1000, 10, -999, 20};
-    int64_t payload[] = {1, 2, 3, 4, 5};
-    uint8_t keyMask[] = {0b00010101}; // rows 1 and 3 are NULL.
-    std::vector<TColumn> columns = {
-        TColumn{.Data = reinterpret_cast<char*>(keys), .Mask = keyMask},
-        TColumn{.Data = reinterpret_cast<char*>(payload)},
-    };
-    TRowSet batch{
-        .Columns = columns.data(),
-        .ColumnCount = 2,
-        .RowCount = 5,
-        .RefCount = 1,
-    };
-
-    auto i64 = TestTypes().MakeInteger();
-    NQdb::TMockSource source(
-        TMockColumns{},
-        {{"k", MakeNullableType(TestTypes(), i64)}, {"payload", i64}},
-        {batch});
-
-    auto sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(source), "t");
-    auto sort = NQumir::MakeIntrusive<TSortOperator>(TestTypes(), sourceOp, std::vector<TSortKey>{
-        {.Column = "k", .Direction = ESortDirection::Desc, .Nulls = ESortNulls::Last},
-    });
-
-    auto runtime = RunPlan(sort);
-
-    TRowSet out{};
-    ASSERT_TRUE(runtime->Next(out));
-    ASSERT_EQ(out.RowCount, 5);
-    ASSERT_NE(out.Columns[0].Mask, nullptr);
-    auto* outPayload = reinterpret_cast<int64_t*>(out.Columns[1].Data);
-    EXPECT_EQ(std::vector<int64_t>(outPayload, outPayload + out.RowCount),
-        (std::vector<int64_t>{1, 5, 3, 2, 4}));
-    EXPECT_TRUE(MaskBit(out.Columns[0], 0));
-    EXPECT_TRUE(MaskBit(out.Columns[0], 1));
-    EXPECT_TRUE(MaskBit(out.Columns[0], 2));
-    EXPECT_FALSE(MaskBit(out.Columns[0], 3));
-    EXPECT_FALSE(MaskBit(out.Columns[0], 4));
-    Release(&out);
+    ExpectNullableKeyOrder(ESortDirection::Desc, ESortNulls::Last,
+        {1, 5, 3, 2, 4}, {true, true, true, false, false});
 }
 
 TEST(SortExec, RespectsInputSelection) {

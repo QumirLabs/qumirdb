@@ -1519,14 +1519,29 @@ TEST(AggregateE2E, TwoStringKeysFinalizeIndependentColumns) {
     Release(&result);
 }
 
-TEST(AggregateE2E, ScalarF64KeyCanonicalizesSignedZero) {
-    const double nan1 = std::numeric_limits<double>::quiet_NaN();
-    const double nan2 = std::bit_cast<double>(UINT64_C(0x7ff0000000000001));
-    std::vector<double> keys = {
-        0.0, -0.0, 1.5, -2.25, 3.0, 4.5,
-        1.5, 5.75, -2.25, 6.0, nan1, nan2};
-    std::vector<int64_t> values = {
-        5, 7, 11, 13, 17, 19, 3, 23, -2, 29, 31, 37};
+// The bits of a float key with every zero and every NaN folded into one value.
+template <class TFloat, class TBits>
+TBits CanonicalFloatBits(TFloat value)
+{
+    constexpr TBits signMask = TBits{1} << (sizeof(TBits) * 8 - 1);
+    constexpr int fractionBits = std::numeric_limits<TFloat>::digits - 1;
+    constexpr TBits fractionMask = (TBits{1} << fractionBits) - 1;
+    constexpr TBits exponentMask = (signMask - 1) & ~fractionMask;
+    const TBits bits = std::bit_cast<TBits>(value);
+    if ((bits & ~signMask) == 0) {
+        return 0;
+    }
+    if ((bits & exponentMask) == exponentMask && (bits & fractionMask) != 0) {
+        return exponentMask | (TBits{1} << (fractionBits - 1));
+    }
+    return bits;
+}
+
+// COUNT and SUM grouped by a scalar float key: +0 and -0 form one group, and so do all NaNs.
+template <class TFloat, class TBits>
+void ExpectFloatKeyCanonicalizesZeroAndNaN(std::vector<TFloat> keys, std::vector<int64_t> values,
+    TTypePtr keyType)
+{
     std::vector<TColumn> columns = {
         TColumn{.Data = reinterpret_cast<char*>(keys.data())},
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
@@ -1542,31 +1557,16 @@ TEST(AggregateE2E, ScalarF64KeyCanonicalizesSignedZero) {
     }};
     NQdb::TMockSource source(
         {"k", "v"}, std::move(batches),
-        {TestTypes().MakeFloat(),
-         TestTypes().MakeInteger(TIntegerType::I64)});
+        {keyType, TestTypes().MakeInteger(TIntegerType::I64)});
     auto root = ParsePlan(
         "(rel aggregate (rel source \"data.parquet\") (keys k) "
         "(agg c count) (agg s sum v))",
         source);
     auto runtime = RunPlan(root);
 
-    auto canonicalBits = [](double value) {
-        uint64_t bits = std::bit_cast<uint64_t>(value);
-        constexpr uint64_t signMask = UINT64_C(0x8000000000000000);
-        constexpr uint64_t exponentMask = UINT64_C(0x7ff0000000000000);
-        constexpr uint64_t fractionMask = UINT64_C(0x000fffffffffffff);
-        if ((bits & ~signMask) == 0) {
-            return UINT64_C(0);
-        }
-        if ((bits & exponentMask) == exponentMask &&
-            (bits & fractionMask) != 0) {
-            return UINT64_C(0x7ff8000000000000);
-        }
-        return bits;
-    };
-    std::map<uint64_t, std::pair<int64_t, int64_t>> reference;
+    std::map<TBits, std::pair<int64_t, int64_t>> reference;
     for (size_t i = 0; i < keys.size(); ++i) {
-        auto& state = reference[canonicalBits(keys[i])];
+        auto& state = reference[CanonicalFloatBits<TFloat, TBits>(keys[i])];
         state.first += 1;
         state.second += values[i];
     }
@@ -1575,16 +1575,25 @@ TEST(AggregateE2E, ScalarF64KeyCanonicalizesSignedZero) {
     ASSERT_TRUE(runtime->Next(result));
     ASSERT_EQ(result.ColumnCount, 3);
     ASSERT_EQ(result.RowCount, static_cast<int64_t>(reference.size()));
-    auto* outKeys = reinterpret_cast<double*>(result.Columns[0].Data);
+    auto* outKeys = reinterpret_cast<TFloat*>(result.Columns[0].Data);
     auto* outCounts = reinterpret_cast<int64_t*>(result.Columns[1].Data);
     auto* outSums = reinterpret_cast<int64_t*>(result.Columns[2].Data);
     for (int64_t i = 0; i < result.RowCount; ++i) {
-        auto it = reference.find(canonicalBits(outKeys[i]));
+        auto it = reference.find(CanonicalFloatBits<TFloat, TBits>(outKeys[i]));
         ASSERT_NE(it, reference.end());
         EXPECT_EQ(outCounts[i], it->second.first);
         EXPECT_EQ(outSums[i], it->second.second);
     }
     Release(&result);
+}
+
+TEST(AggregateE2E, ScalarF64KeyCanonicalizesSignedZero) {
+    const double nan1 = std::numeric_limits<double>::quiet_NaN();
+    const double nan2 = std::bit_cast<double>(UINT64_C(0x7ff0000000000001));
+    ExpectFloatKeyCanonicalizesZeroAndNaN<double, uint64_t>(
+        {0.0, -0.0, 1.5, -2.25, 3.0, 4.5, 1.5, 5.75, -2.25, 6.0, nan1, nan2},
+        {5, 7, 11, 13, 17, 19, 3, 23, -2, 29, 31, 37},
+        TestTypes().MakeFloat());
 }
 
 TEST(AggregateE2E, MixedI32F64CompositeKeyPreservesLayoutAndTypedColumns) {
@@ -1651,60 +1660,10 @@ TEST(AggregateE2E, MixedI32F64CompositeKeyPreservesLayoutAndTypedColumns) {
 TEST(AggregateE2E, ScalarF32KeyCanonicalizesSignedZeroAndNaN) {
     const float nan1 = std::numeric_limits<float>::quiet_NaN();
     const float nan2 = std::bit_cast<float>(UINT32_C(0x7f800001));
-    std::vector<float> keys = {
-        0.0f, -0.0f, 1.5f, -2.25f, 3.0f, 1.5f, -2.25f, nan1, nan2, 4.5f};
-    std::vector<int64_t> values = {5, 7, 11, 13, 17, 3, -2, 31, 37, 19};
-    std::vector<TColumn> columns = {
-        TColumn{.Data = reinterpret_cast<char*>(keys.data())},
-        TColumn{.Data = reinterpret_cast<char*>(values.data())},
-    };
-    std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
-        .ColumnCount = 2,
-        .RowCount = static_cast<int64_t>(keys.size()),
-        .RefCount = 1,
-    }};
-    NQdb::TMockSource source(
-        {"k", "v"}, std::move(batches),
-        {TestTypes().MakeFloat(TFloatType::F32),
-         TestTypes().MakeInteger(TIntegerType::I64)});
-    auto root = ParsePlan(
-        "(rel aggregate (rel source \"data.parquet\") (keys k) "
-        "(agg c count) (agg s sum v))",
-        source);
-    auto runtime = RunPlan(root);
-
-    auto canonicalBits = [](float value) {
-        const uint32_t bits = std::bit_cast<uint32_t>(value);
-        if ((bits & 0x7fffffffu) == 0) {
-            return uint32_t{0};
-        }
-        if ((bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu) != 0) {
-            return uint32_t{0x7fc00000};
-        }
-        return bits;
-    };
-    std::map<uint32_t, std::pair<int64_t, int64_t>> reference;
-    for (size_t i = 0; i < keys.size(); ++i) {
-        auto& state = reference[canonicalBits(keys[i])];
-        state.first += 1;
-        state.second += values[i];
-    }
-
-    TRowSet result{};
-    ASSERT_TRUE(runtime->Next(result));
-    ASSERT_EQ(result.ColumnCount, 3);
-    ASSERT_EQ(result.RowCount, static_cast<int64_t>(reference.size()));
-    auto* outKeys = reinterpret_cast<float*>(result.Columns[0].Data);
-    auto* outCounts = reinterpret_cast<int64_t*>(result.Columns[1].Data);
-    auto* outSums = reinterpret_cast<int64_t*>(result.Columns[2].Data);
-    for (int64_t i = 0; i < result.RowCount; ++i) {
-        auto it = reference.find(canonicalBits(outKeys[i]));
-        ASSERT_NE(it, reference.end());
-        EXPECT_EQ(outCounts[i], it->second.first);
-        EXPECT_EQ(outSums[i], it->second.second);
-    }
-    Release(&result);
+    ExpectFloatKeyCanonicalizesZeroAndNaN<float, uint32_t>(
+        {0.0f, -0.0f, 1.5f, -2.25f, 3.0f, 1.5f, -2.25f, nan1, nan2, 4.5f},
+        {5, 7, 11, 13, 17, 3, -2, 31, 37, 19},
+        TestTypes().MakeFloat(TFloatType::F32));
 }
 
 TEST(AggregateE2E, NullableF32KeyGroupsNullSeparately) {
