@@ -150,17 +150,12 @@ NQumir::NAst::TExprPtr BuildHeapTopKProgramAst(
 // Radix composite sort program. With a materialize schema it exports one
 // stage-level entry qdb_sort_run: optionally sorts packed TRowId values
 // in-place, then materializes a requested slice into a kernel-owned TRowSet.
-// Throws on an unsupported key/output type.
+// `nullable` picks the null-aware key order. Throws on an unsupported key/output type.
 NQumir::NAst::TExprPtr BuildRadixSortProgramAst(
     NKernel::TQueryModules& modules,
     const std::vector<TSortRadixKeyInput>& keys,
-    const NQumir::NAst::TStructType* materializeType = nullptr);
-
-// Nullable-key variant of qdb_sort_run.
-NQumir::NAst::TExprPtr BuildRadixSortNullableProgramAst(
-    NKernel::TQueryModules& modules,
-    const std::vector<TSortRadixKeyInput>& keys,
-    const NQumir::NAst::TStructType* materializeType = nullptr);
+    const NQumir::NAst::TStructType* materializeType = nullptr,
+    bool nullable = false);
 
 // Top-sort program (entry qdb_top_sort_update): optionally sorts incoming batch
 // row ids with the same radix cascade as full sort, merges the current top-K
