@@ -1,1 +1,0 @@
-(rel union-all (rel project (rel source "t" "t") (a |t.a|)) (rel project (rel source "s" "s") (a |s.a|)))
