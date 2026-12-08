@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (p_partkey i32) (p_name string) (p_mfgr string) (p_brand string) (p_type string) (p_size i32) (p_container string) (p_retailprice f64) (p_comment string)>"
+}

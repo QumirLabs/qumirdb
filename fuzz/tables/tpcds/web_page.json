@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (wp_web_page_sk i32) (wp_web_page_id string) (wp_rec_start_date <named Nullable [i32]>) (wp_rec_end_date <named Nullable [i32]>) (wp_creation_date_sk <named Nullable [i32]>) (wp_access_date_sk <named Nullable [i32]>) (wp_autogen_flag <named Nullable [string]>) (wp_customer_sk <named Nullable [i32]>) (wp_url <named Nullable [string]>) (wp_type <named Nullable [string]>) (wp_char_count <named Nullable [i32]>) (wp_link_count <named Nullable [i32]>) (wp_image_count <named Nullable [i32]>) (wp_max_ad_count <named Nullable [i32]>)>"
+}

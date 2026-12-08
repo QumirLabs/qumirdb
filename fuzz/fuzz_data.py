@@ -2,7 +2,7 @@
 """Generates the data of the fuzz targets from the repository.
 
 tables <repo> <out.inc>  C++ initializers {name, schema} of every regression
-                         fixture table and of fuzz/tables/*.json.
+                         fixture table and of fuzz/tables/**/*.json.
 corpus <repo> <out-dir>  One seed file per distinct SQL query of the regression,
                          TPC-H, TPC-DS and ClickBench suites.
 """
@@ -37,7 +37,7 @@ def tables(repo, out):
             json_path = fixtures.get(fixture, {}).get("json")
             if json_path:
                 entries.add((table, schema_of(suite.parent / json_path)))
-    for path in sorted((repo / "fuzz/tables").glob("*.json")):
+    for path in sorted((repo / "fuzz/tables").rglob("*.json")):
         entries.add((path.stem, schema_of(path)))
     # json.dumps of ASCII text is a valid C++ string literal.
     text = "".join(f"{{{json.dumps(name)}, {json.dumps(schema)}}},\n" for name, schema in sorted(entries))

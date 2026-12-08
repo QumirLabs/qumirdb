@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (w_warehouse_sk i32) (w_warehouse_id string) (w_warehouse_name <named Nullable [string]>) (w_warehouse_sq_ft <named Nullable [i32]>) (w_street_number <named Nullable [string]>) (w_street_name <named Nullable [string]>) (w_street_type <named Nullable [string]>) (w_suite_number <named Nullable [string]>) (w_city <named Nullable [string]>) (w_county <named Nullable [string]>) (w_state <named Nullable [string]>) (w_zip <named Nullable [string]>) (w_country <named Nullable [string]>) (w_gmt_offset <named Nullable [f64]>)>"
+}

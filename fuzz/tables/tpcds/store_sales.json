@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (ss_sold_date_sk <named Nullable [i32]>) (ss_sold_time_sk <named Nullable [i32]>) (ss_item_sk i32) (ss_customer_sk <named Nullable [i32]>) (ss_cdemo_sk <named Nullable [i32]>) (ss_hdemo_sk <named Nullable [i32]>) (ss_addr_sk <named Nullable [i32]>) (ss_store_sk <named Nullable [i32]>) (ss_promo_sk <named Nullable [i32]>) (ss_ticket_number i32) (ss_quantity <named Nullable [i32]>) (ss_wholesale_cost <named Nullable [f64]>) (ss_list_price <named Nullable [f64]>) (ss_sales_price <named Nullable [f64]>) (ss_ext_discount_amt <named Nullable [f64]>) (ss_ext_sales_price <named Nullable [f64]>) (ss_ext_wholesale_cost <named Nullable [f64]>) (ss_ext_list_price <named Nullable [f64]>) (ss_ext_tax <named Nullable [f64]>) (ss_coupon_amt <named Nullable [f64]>) (ss_net_paid <named Nullable [f64]>) (ss_net_paid_inc_tax <named Nullable [f64]>) (ss_net_profit <named Nullable [f64]>)>"
+}

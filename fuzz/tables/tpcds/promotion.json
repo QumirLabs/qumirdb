@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (p_promo_sk i32) (p_promo_id string) (p_start_date_sk <named Nullable [i32]>) (p_end_date_sk <named Nullable [i32]>) (p_item_sk <named Nullable [i32]>) (p_cost <named Nullable [f64]>) (p_response_target <named Nullable [i32]>) (p_promo_name <named Nullable [string]>) (p_channel_dmail <named Nullable [string]>) (p_channel_email <named Nullable [string]>) (p_channel_catalog <named Nullable [string]>) (p_channel_tv <named Nullable [string]>) (p_channel_radio <named Nullable [string]>) (p_channel_press <named Nullable [string]>) (p_channel_event <named Nullable [string]>) (p_channel_demo <named Nullable [string]>) (p_channel_details <named Nullable [string]>) (p_purpose <named Nullable [string]>) (p_discount_active <named Nullable [string]>)>"
+}

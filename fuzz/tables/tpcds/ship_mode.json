@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (sm_ship_mode_sk i32) (sm_ship_mode_id string) (sm_type <named Nullable [string]>) (sm_code <named Nullable [string]>) (sm_carrier <named Nullable [string]>) (sm_contract <named Nullable [string]>)>"
+}

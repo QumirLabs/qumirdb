@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (ib_income_band_sk i32) (ib_lower_bound <named Nullable [i32]>) (ib_upper_bound <named Nullable [i32]>)>"
+}

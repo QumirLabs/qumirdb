@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (s_suppkey i32) (s_name string) (s_address string) (s_nationkey i32) (s_phone string) (s_acctbal f64) (s_comment string)>"
+}
