@@ -65,6 +65,7 @@ private:
 struct TExecutionContext {
     TExecutionState* State = nullptr;
     TKernelHeap* Heap = nullptr;
+    // Null keeps every kernel block on malloc.
     TKernelExtentCache* ExtentCache = nullptr;
     // Lazy interpreter state belongs to the worker, independently of the
     // task's heap. Migrating tasks reuse prepared code on their next worker.

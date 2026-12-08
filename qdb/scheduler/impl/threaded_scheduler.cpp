@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cassert>
 #include <exception>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -25,7 +26,8 @@ TThreadedScheduler::TThreadedScheduler(
     TSealedTaskGraph graph,
     TWorkerPool& workers,
     size_t workerCount,
-    size_t readyQueueCapacity)
+    size_t readyQueueCapacity,
+    bool extentAllocator)
     : Graph_(graph)
     , Workers_(workers)
     , Execution_(graph.TaskCount())
@@ -34,6 +36,7 @@ TThreadedScheduler::TThreadedScheduler(
         graph.TaskCount(),
         size_t{2}}))
     , WorkerCount_(std::max<size_t>(workerCount, 1))
+    , ExtentAllocator_(extentAllocator)
 {}
 
 TThreadedScheduler::~TThreadedScheduler()
@@ -206,8 +209,11 @@ void TThreadedScheduler::ScheduleOutput(TTaskNode* node, EWake wake) {
 }
 
 void TThreadedScheduler::Work() {
-    TKernelExtentCache cache;
-    TExecutionContext context{.State = &Execution_, .ExtentCache = &cache};
+    std::optional<TKernelExtentCache> cache;
+    if (ExtentAllocator_) {
+        cache.emplace();
+    }
+    TExecutionContext context{.State = &Execution_, .ExtentCache = cache ? &*cache : nullptr};
     // Terminate once every root is Finished: all output the graph needs has
     // been produced. Nodes still unfinished then feed only finished roots and
     // were abandoned by early termination (a satisfied LIMIT stops pulling,

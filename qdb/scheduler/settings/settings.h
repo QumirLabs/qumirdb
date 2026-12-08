@@ -47,6 +47,9 @@ struct TSchedulerSettings {
     size_t ReadyQueueCapacity = 1024;
     // Period of the compute actor's TComputeStatus to the query actor.
     size_t StatusPeriodMs = 1000;
+    // Large kernel blocks come from the process-wide extent arena (Linux);
+    // otherwise, and on other platforms, from malloc.
+    bool ExtentAllocator = false;
 };
 
 // Flow control of one remote stream between qdbd nodes, in serialized bytes;

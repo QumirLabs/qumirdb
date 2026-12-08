@@ -33,6 +33,8 @@ struct alignas(std::max_align_t) TKernelHeap::TBlock {
     TBlock* Next = nullptr;
     TBlock* ReturnedNext = nullptr;
     size_t Size = 0;
+    // Taken through a worker's extent cache; it may still have fallen back to malloc.
+    bool Extent = false;
 };
 
 static_assert(std::atomic<void*>::is_always_lock_free);
@@ -46,19 +48,20 @@ TKernelHeap::TBlock* TKernelHeap::NewBlock(size_t size) noexcept {
         return nullptr;
     }
     const size_t bytes = sizeof(TBlock) + size;
-    auto* memory = (bytes >= TKernelExtentCache::MinBytes)
-        ? TKernelExtentCache::Allocate(bytes, CurrentExtentCache())
+    auto* cache = CurrentExtentCache();
+    const bool extent = cache && bytes >= TKernelExtentCache::MinBytes;
+    auto* memory = extent
+        ? TKernelExtentCache::Allocate(bytes, cache)
         : std::malloc(bytes);
     if (!memory) {
         return nullptr;
     }
-    return new (memory) TBlock{.Size = size};
+    return new (memory) TBlock{.Size = size, .Extent = extent};
 }
 
 void TKernelHeap::DeleteBlock(TBlock* block) noexcept {
-    const size_t bytes = sizeof(TBlock) + block->Size;
-    if (bytes >= TKernelExtentCache::MinBytes) {
-        TKernelExtentCache::Release(block, bytes, CurrentExtentCache());
+    if (block->Extent) {
+        TKernelExtentCache::Release(block, sizeof(TBlock) + block->Size, CurrentExtentCache());
     } else {
         std::free(block);
     }

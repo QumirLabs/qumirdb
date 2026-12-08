@@ -5,6 +5,7 @@
 
 #include <exception>
 #include <format>
+#include <optional>
 #include <utility>
 
 namespace NQdb {
@@ -19,9 +20,10 @@ void SetError(std::string* error, std::string message) {
 
 } // namespace
 
-TSingleThreadedScheduler::TSingleThreadedScheduler(TSealedTaskGraph graph)
+TSingleThreadedScheduler::TSingleThreadedScheduler(TSealedTaskGraph graph, bool extentAllocator)
     : Graph_(graph)
     , Execution_(graph.TaskCount())
+    , ExtentAllocator_(extentAllocator)
 {}
 
 bool TSingleThreadedScheduler::Run(std::string* error) {
@@ -38,8 +40,11 @@ bool TSingleThreadedScheduler::Run(std::string* error) {
     Ready_.clear();
     Scheduled_.clear();
     Stats_ = {};
-    TKernelExtentCache cache;
-    TExecutionContext context{.State = &Execution_, .ExtentCache = &cache};
+    std::optional<TKernelExtentCache> cache;
+    if (ExtentAllocator_) {
+        cache.emplace();
+    }
+    TExecutionContext context{.State = &Execution_, .ExtentCache = cache ? &*cache : nullptr};
     // Every root pulls its own inputs; the run ends when all of them finish.
     size_t unfinishedRoots = 0;
     for (const auto& graph : Graph_.Graphs()) {

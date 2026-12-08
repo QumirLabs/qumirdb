@@ -114,7 +114,8 @@ TEST(ExecutionContext, TransferredAllocationOutlivesQueryAndWorker) {
     {
         TExecutionState state(1);
         std::thread([&] {
-            TExecutionContext worker{.State = &state};
+            TKernelExtentCache cache;
+            TExecutionContext worker{.State = &state, .ExtentCache = &cache};
             TTaskExecutionGuard pin(worker, 0);
             block = qdb_alloc(1 << 20);
             *static_cast<uint64_t*>(block) = 123;

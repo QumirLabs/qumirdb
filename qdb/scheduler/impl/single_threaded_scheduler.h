@@ -12,7 +12,8 @@ namespace NScheduler {
 
 class TSingleThreadedScheduler {
 public:
-    explicit TSingleThreadedScheduler(TSealedTaskGraph graph);
+    // extentAllocator takes large kernel blocks through an extent cache (Linux).
+    explicit TSingleThreadedScheduler(TSealedTaskGraph graph, bool extentAllocator = false);
 
     bool Run(std::string* error = nullptr);
     TSchedulerRunStats Stats() const;
@@ -28,6 +29,7 @@ private:
     std::list<TTaskNode*> Ready_;
     std::unordered_set<TTaskNode*> Scheduled_;
     TSchedulerRunStats Stats_;
+    bool ExtentAllocator_;
     bool HasRun_ = false;
 };
 
