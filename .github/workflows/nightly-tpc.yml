@@ -151,10 +151,12 @@ jobs:
           cat failed.txt
           for dir in report/tpc-*; do
             [ -d "$dir" ] || continue
+            rows=$(grep -vP '\t(equal|equal-ties|known-deviation|stale-deviation)\t' "$dir/statuses.tsv" 2>/dev/null || true)
+            [ -n "$rows" ] || continue
             echo
             echo "### ${dir#report/tpc-} (qumirdb $(cut -c1-12 "$dir/sha.txt" 2>/dev/null))"
             echo '```'
-            grep -vP '\t(equal|equal-ties|known-deviation|stale-deviation)\t' "$dir/statuses.tsv" || true
+            echo "$rows"
             echo '```'
           done
         } > body.md
