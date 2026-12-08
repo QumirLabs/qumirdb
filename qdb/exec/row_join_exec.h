@@ -21,11 +21,14 @@ namespace NQdb {
 // rows without a match, so the output of a probe batch is complete when it is
 // released and nothing is left to emit at the end.
 //
-// A SEMI/ANTI join builds its preserved left side instead. The probe kernel
-// marks the build rows the stream matches and emits nothing; once the probe
-// side ends, the processor emits the marked rows (SEMI) or the unmarked ones
-// (ANTI), each once. An ANTI join also keeps the build rows whose key is NULL,
-// which match nothing, in an arena of their own and emits them with the rest.
+// A SEMI/ANTI join that builds its right side stores the right keys alone,
+// and the probe kernel emits each left row once, on a match (SEMI) or without
+// one (ANTI), so it streams like an outer join. One that builds its preserved
+// left side has the probe kernel mark the build rows the stream matches and
+// emit nothing; once the probe side ends, the processor emits the marked rows
+// (SEMI) or the unmarked ones (ANTI), each once. An ANTI join also keeps the
+// build rows whose key is NULL, which match nothing, in an arena of their own
+// and emits them with the rest.
 //
 // While the build side has no batch ready, probe batches are pulled and kept
 // until the table exists, so the probe pipeline does not stall on a slow build

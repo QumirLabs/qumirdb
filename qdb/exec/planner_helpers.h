@@ -149,8 +149,8 @@ NQumir::NAst::TTypePtr BuildSourceRuntimeType(NQumir::NAst::TTypeFactory& types,
 // Build-side selection for a join. Shared by native lowering and the browser
 // plan export so the JoinAsymmetryRatio threshold has one home (C++). An
 // inner join on the symmetric table, which the browser runtime drives, fixes
-// its build side only at that ratio; an inner equi-join on the row join table
-// builds the smaller side whenever both inputs have estimates.
+// its build side only at that ratio; an inner or SEMI/ANTI equi-join on the
+// row join table builds the smaller side whenever both inputs have estimates.
 EJoinBuildSide ChooseJoinBuildSide(
     const TJoinOperator& join,
     NScheduler::EJoinTableKind table);
@@ -188,9 +188,9 @@ EKeylessJoinStrategy ChooseKeylessInnerJoin(
 
 // Whether the row join table (kernel/join/join_rows.oz) serves a join under
 // this table setting and build side: an equi-join without a residual that is
-// inner, outer with a null-supplying build side, or SEMI/ANTI with its left
-// side built (a preserved outer build side needs matched marks). The table has
-// no adaptive mode, so the build side is fixed.
+// inner, SEMI/ANTI, or outer with a null-supplying build side (a preserved
+// outer build side needs matched marks). The table has no adaptive mode, so
+// the build side is fixed.
 bool RowJoinTableServes(
     const TJoinOperator& join,
     NScheduler::EJoinTableKind table,

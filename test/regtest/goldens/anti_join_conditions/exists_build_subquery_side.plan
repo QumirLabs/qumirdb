@@ -1,0 +1,70 @@
+union-all
+├─ project (kind, v)
+│  └─ project (kind, v)
+│     └─ join left_semi [w.k = t.a]
+│        ├─ source w AS w
+│        └─ source t AS t
+├─ project (kind, v)
+│  └─ project (kind, v)
+│     └─ join left_anti [w_1.k = t_1.a]
+│        ├─ source w AS w_1
+│        └─ source t AS t_1
+├─ project (kind, v)
+│  └─ project (kind, v)
+│     └─ join left_semi [w_2.k = t_2.a, w_2.v = t_2.id] emit-filter 1 from right
+│        ├─ source w AS w_2 use-filter 1 keys=[w_2.k, w_2.v]
+│        └─ source t AS t_2
+├─ project (kind, v)
+│  └─ project (kind, v)
+│     └─ join left_anti [w_3.k = t_3.a, w_3.v = t_3.id]
+│        ├─ source w AS w_3
+│        └─ source t AS t_3
+├─ project (kind, v)
+│  └─ project (kind, v)
+│     └─ join left_semi [w_4.k = t_4.a]
+│        ├─ source w AS w_4
+│        └─ filter (< (* |t_4.id| |t_4.b|) 0)
+│           └─ source t AS t_4 row-groups (< (* |t_4.id| |t_4.b|) 0)
+├─ project (kind, v)
+│  └─ project (kind, v)
+│     └─ join left_anti [w_5.k = t_5.a]
+│        ├─ source w AS w_5
+│        └─ filter (< (* |t_5.id| |t_5.b|) 0)
+│           └─ source t AS t_5 row-groups (< (* |t_5.id| |t_5.b|) 0)
+├─ project (kind, v)
+│  └─ project (kind, v)
+│     └─ join left_semi [ws.k = __qdb_in__k]
+│        ├─ source ws AS ws
+│        └─ project (__qdb_in__k)
+│           └─ source ts AS ts
+├─ project (kind, v)
+│  └─ project (kind, v)
+│     └─ join left_anti [ws_1.k = ts_1.k]
+│        ├─ source ws AS ws_1
+│        └─ source ts AS ts_1
+├─ project (kind, v)
+│  └─ project (kind, v)
+│     └─ join left_semi [ws_2.k = ts_2.k, ws_2.m = ts_2.m]
+│        ├─ source ws AS ws_2
+│        └─ source ts AS ts_2
+├─ project (kind, col1)
+│  └─ join left_semi [k IS NOT DISTINCT FROM k]
+│     ├─ project (k)
+│     │  └─ aggregate keys=[k]
+│     │     └─ project (k)
+│     │        └─ source ws AS ws_3
+│     └─ project (k)
+│        └─ aggregate keys=[k]
+│           └─ project (k)
+│              └─ source ts AS ts_3
+└─ project (kind, col1)
+   └─ project (kind, col1)
+      └─ join left_anti [k IS NOT DISTINCT FROM k]
+         ├─ project (k)
+         │  └─ aggregate keys=[k]
+         │     └─ project (k)
+         │        └─ source ws AS ws_4
+         └─ project (k)
+            └─ aggregate keys=[k]
+               └─ project (k)
+                  └─ source ts AS ts_4

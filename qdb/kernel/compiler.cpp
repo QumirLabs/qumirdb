@@ -232,7 +232,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // sort_rowids.oz gains sort_float_rowids, which sorts (key, row id) pairs.
 // sort_fixed_rowids sorts (key, row id) arrays for every fixed-width key; sort_float_rowids goes.
 // sort_fixed_rowids keeps keys of at most 32 bits in u32 arrays.
-constexpr const char* KernelLibVersion = "73";
+// join_rows.oz: jr_probe_candidates takes an on_match action (ERowJoinMatch).
+constexpr const char* KernelLibVersion = "74";
 } // namespace
 
 NQumir::NCodeGen::TLlvmRunner::TLinkedModule CompileKernelAstCached(
@@ -3074,23 +3075,39 @@ TRowJoinKernels TKernelCompiler::CompileRowJoin(
     const bool streamsPreserved = buildIsLeft
         ? spec.JoinType == EJoinType::Right
         : spec.JoinType == EJoinType::Left;
-    // A SEMI/ANTI join that builds its left side marks the rows it matches.
-    const bool marksBuild = buildIsLeft
-        && (spec.JoinType == EJoinType::LeftSemi || spec.JoinType == EJoinType::LeftAnti);
-    if ((spec.JoinType != EJoinType::Inner && !streamsPreserved && !marksBuild)
+    const bool semiAnti = spec.JoinType == EJoinType::LeftSemi
+        || spec.JoinType == EJoinType::LeftAnti;
+    // A SEMI/ANTI join that builds its left side marks the rows it matches;
+    // one that builds its right side keeps the set of right keys.
+    const bool marksBuild = buildIsLeft && semiAnti;
+    const bool keySet = !buildIsLeft && semiAnti;
+    if ((spec.JoinType != EJoinType::Inner && !streamsPreserved && !semiAnti)
         || !spec.Expressions.empty() || spec.JoinKeys.empty()) {
         throw NQumir::TError(
             "CompileRowJoin: only inner joins, outer joins that build their null-supplying "
-            "side and semi/anti joins that build their left side are supported, as "
-            "equi-joins without a residual");
+            "side and semi/anti joins are supported, as equi-joins without a residual");
     }
 
     const auto keyDesc = JoinKeyDescriptorOf(types, *leftType, *rightType, JoinKeysOf(spec));
     const auto& buildType = buildIsLeft
         ? *leftType
         : *rightType;
-    const auto layout = NKernel::BuildRowJoinLayout(types, buildType, keyDesc, marksBuild);
+    const auto& payloadType = keySet
+        ? *types.MakeStruct({})
+        : buildType;
+    const auto layout = NKernel::BuildRowJoinLayout(types, payloadType, keyDesc, marksBuild);
     const bool keepsNullKeyRows = marksBuild && spec.JoinType == EJoinType::LeftAnti;
+    auto onMatch = NKernel::ERowJoinMatch::Pairs;
+    if (marksBuild) {
+        onMatch = NKernel::ERowJoinMatch::Mark;
+    } else if (keySet) {
+        onMatch = spec.JoinType == EJoinType::LeftSemi
+            ? NKernel::ERowJoinMatch::ProbeRow
+            : NKernel::ERowJoinMatch::Skip;
+    }
+    // ANTI over the key set emits the left rows without a match.
+    const bool emitUnmatched = streamsPreserved
+        || (keySet && spec.JoinType == EJoinType::LeftAnti);
 
     TRowJoinKernelMeta kernels;
     for (const auto& field : keyDesc.Fields) {
@@ -3145,13 +3162,12 @@ TRowJoinKernels TKernelCompiler::CompileRowJoin(
                 /*nullKeys=*/true));
         }
         program.push_back(NKernel::GenRowJoinProbeAst(
-            types, keyDesc, layout, /*probeIsLeft=*/!buildIsLeft,
-            /*emitUnmatched=*/streamsPreserved, "jr_probe_batch", joinTypes,
-            spec.HasPrecomputedHash));
+            types, keyDesc, layout, /*probeIsLeft=*/!buildIsLeft, onMatch, emitUnmatched,
+            "jr_probe_batch", joinTypes, spec.HasPrecomputedHash));
         program.push_back(NKernel::GenRowJoinDispatchAst(types, keyDesc, layout, joinTypes, spec.JoinType));
         program.push_back(NKernel::GenRowJoinMaterializeAst(
             types, *leftType, *rightType, buildIsLeft,
-            marksBuild ? NKernel::EJoinOutputColumns::Left : NKernel::EJoinOutputColumns::LeftRight,
+            semiAnti ? NKernel::EJoinOutputColumns::Left : NKernel::EJoinOutputColumns::LeftRight,
             layout, joinTypes));
         return program;
     };

@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "schema": "<struct (k <named Nullable [string]>) (m <named Nullable [i64]>) (v i64)>",
+  "rows": [
+    ["apple", "0", "1"],
+    ["pear", "1", "2"],
+    ["plum", "2", "3"],
+    ["fig", "3", "4"],
+    [null, "4", "5"],
+    ["a-key-longer-than-twelve-bytes", null, "6"],
+    ["apple", "1", "7"],
+    ["kiwi", "2", "8"],
+    ["apple", "3", "9"],
+    ["pear", "4", "10"],
+    ["plum", "0", "11"],
+    ["fig", null, "12"],
+    [null, "2", "13"],
+    ["a-key-longer-than-twelve-bytes", "3", "14"],
+    ["apple", "4", "15"],
+    ["kiwi", "0", "16"],
+    ["apple", "1", "17"],
+    ["pear", null, "18"],
+    ["plum", "3", "19"],
+    ["fig", "4", "20"],
+    [null, "0", "21"],
+    ["a-key-longer-than-twelve-bytes", "1", "22"],
+    ["apple", "2", "23"],
+    ["kiwi", null, "24"]
+  ]
+}

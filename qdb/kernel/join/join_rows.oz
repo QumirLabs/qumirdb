@@ -19,6 +19,10 @@
   ;; nothing, so the arena keeps only rows with a valid key; an ANTI join keeps
   ;; its NULL-key rows in a second arena that no table indexes.
   ;;
+  ;; A SEMI / ANTI join that builds its right side stores the right keys alone,
+  ;; so its table is the set of distinct keys. A left probe row is emitted
+  ;; once, on a match (SEMI) or without one (ANTI, NULL keys included).
+  ;;
   ;; Row layout, fixed per join and generated in join_gen.cpp:
   ;;   [0, 8)        hash of the key while the arena is built, then the pointer
   ;;                 to the next row with an equal key (0 ends the chain);
@@ -113,7 +117,8 @@
       (return #t)))
 
   ;; Emits pair (stream row `row`, `build`) in (left, right) order; a null
-  ;; `build` pads an unmatched probe row of an outer join.
+  ;; `build` pads an unmatched probe row of an outer join, or comes with a
+  ;; SEMI / ANTI probe row, which emits no build columns.
   (fun jr_push_pair ((var pairs <ref PairBuffer>) (var row i64) (var build <ptr u8>)
                      (var probe_is_left bool)) -> bool
     (attrs inline)
@@ -137,17 +142,18 @@
           (= cur (call jr_row_next cur))))))
 
   ;; Key pass of the probe over Entries[0, count), after rt_seek_all. Keys[j]
-  ;; is the key of probe row Rows[j]. A match emits the whole chain, or marks
-  ;; it when mark_offset is not negative; a salt collision advances the row's
-  ;; offset and seeks again, until every row reached an empty entry. A row that
-  ;; reaches one without a match is emitted with a null row pointer when
-  ;; emit_unmatched is set. Pairs are (stream row id, row pointer) in
-  ;; (left, right) order.
+  ;; is the key of probe row Rows[j]. A match does what on_match says
+  ;; (ERowJoinMatch, join_gen.h): 0 emits the whole chain, 1 marks it at
+  ;; mark_offset, 2 emits the probe row once with a null row pointer, 3 does
+  ;; nothing. A salt collision advances the row's offset and seeks again, until
+  ;; every row reached an empty entry. A row that reaches one without a match
+  ;; is emitted with a null row pointer when emit_unmatched is set. Pairs are
+  ;; (stream row id, row pointer) in (left, right) order.
   (fun jr_probe_candidates [Key] ((var table <ref RowTable>) (var s <ref RowScratch>)
                                   (var pairs <ref PairBuffer>) (var count i64)
                                   (var key_offset i64) (var probe_is_left bool)
-                                  (var emit_unmatched bool) (var mark_offset i64)
-                                  (var witness <ptr Key>)) -> bool
+                                  (var emit_unmatched bool) (var on_match i64)
+                                  (var mark_offset i64) (var witness <ptr Key>)) -> bool
     (block
       (var keys = (cast (field s Keys) <ptr Key>))
       (var rows = (field s Rows))
@@ -172,15 +178,20 @@
                   (var row_key = (cast (+ (cast row i64) key_offset) <ptr Key>))
                   (if (call rh_key_equal (index row_key 0) (index keys j))
                     (block
-                      (if (>= mark_offset 0)
-                        (block (call jr_mark_chain row mark_offset))
+                      (if (== on_match 0)
                         (block
                           (var cur = row)
                           (while (!= (cast cur i64) 0)
                             (block
                               (if (! (call jr_push_pair pairs (index rows j) cur probe_is_left))
                                 (block (return #f)))
-                              (= cur (call jr_row_next cur)))))))
+                              (= cur (call jr_row_next cur))))))
+                      (if (== on_match 1)
+                        (block (call jr_mark_chain row mark_offset)))
+                      (if (&& (== on_match 2)
+                              (! (call jr_push_pair pairs (index rows j) (cast 0 <ptr u8>)
+                                       probe_is_left)))
+                        (block (return #f))))
                     (block
                       (= offsets [j] (& (+ (index offsets j) (: 1 u64)) mask))
                       (= work [m] j)

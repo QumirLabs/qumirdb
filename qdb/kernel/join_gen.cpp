@@ -2016,19 +2016,21 @@ TTypePtr RefType(NQumir::NAst::TTypeFactory& types, const char* name, const TTyp
 
 TRowJoinLayout BuildRowJoinLayout(
     NQumir::NAst::TTypeFactory& types,
-    const TStructType& buildType,
+    const TStructType& payloadType,
     const TJoinKeyDescriptor& key,
     bool marked)
 {
     TRowJoinLayout layout;
+    // A string LookupKey is a StringView into the input batch.
+    layout.HasString = key.HasDistinctLookupType();
     bool hasBinInt = false;
     int64_t cursor = 0;
     std::vector<std::pair<int64_t, int64_t>> sizes;
-    for (int32_t i = 0; i < static_cast<int32_t>(buildType.Fields.size()); ++i) {
+    for (int32_t i = 0; i < static_cast<int32_t>(payloadType.Fields.size()); ++i) {
         TRowJoinColumn col{.SrcColIdx = i};
         int64_t size = 0;
         int64_t alignment = 1;
-        ClassifyRowJoinColumn(types, buildType.Fields[i].second, col, size, alignment);
+        ClassifyRowJoinColumn(types, payloadType.Fields[i].second, col, size, alignment);
         hasBinInt = hasBinInt || col.Kind == TRowJoinColumn::EKind::BinInt;
         layout.HasString = layout.HasString || col.Kind == TRowJoinColumn::EKind::String;
         layout.Columns.push_back(std::move(col));
@@ -2044,7 +2046,7 @@ TRowJoinLayout BuildRowJoinLayout(
     layout.KeyOffset = AlignUpI64(8, rowAlignment);
     cursor = layout.KeyOffset + static_cast<int64_t>(key.Size);
     for (size_t i = 0; i < layout.Columns.size(); ++i) {
-        if (IsNullableType(buildType.Fields[i].second)) {
+        if (IsNullableType(payloadType.Fields[i].second)) {
             layout.Columns[i].ValidOffset = cursor++;
         }
     }
@@ -2163,6 +2165,7 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
     const TJoinKeyDescriptor& key,
     const TRowJoinLayout& layout,
     bool probeIsLeft,
+    ERowJoinMatch onMatch,
     bool emitUnmatched,
     const std::string& funcName,
     const TRowJoinGenTypes& joinTypes,
@@ -2221,7 +2224,7 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
     valid.push_back(Oz::Assign("cnt", Oz::Add(Oz::Ident("cnt"), number(1))));
     TExprPtr nullKey;
     if (emitUnmatched) {
-        // A NULL key matches nothing, so its preserved row is padded at once.
+        // A NULL key matches nothing, so its row is emitted at once.
         auto padded = Oz::Call(
             "jr_push_pair",
             {
@@ -2263,6 +2266,7 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
                         number(layout.KeyOffset),
                         Oz::Bool(types, probeIsLeft),
                         Oz::Bool(types, emitUnmatched),
+                        number(static_cast<int64_t>(onMatch)),
                         number(layout.MarkOffset),
                         Oz::Cast(number(0), ptrKeyType),
                     })));
@@ -2393,9 +2397,11 @@ NQumir::NAst::TExprPtr GenRowJoinMaterializeAst(
     const auto& probeType = buildIsLeft
         ? rightType
         : leftType;
-    const auto probeColumns = output == EJoinOutputColumns::LeftRight
-        ? BuildJoinOutputColumns(types, probeType, probeType, EJoinOutputColumns::Left)
-        : std::vector<TJoinOutputColumn>{};
+    // A Left-only output reads the build rows when the left side is built, else
+    // the stream; a right build side then keeps no columns (BuildRowJoinLayout).
+    const auto probeColumns = output == EJoinOutputColumns::Left && buildIsLeft
+        ? std::vector<TJoinOutputColumn>{}
+        : BuildJoinOutputColumns(types, probeType, probeType, EJoinOutputColumns::Left);
     const int64_t probePair = buildIsLeft
         ? 1
         : 0;

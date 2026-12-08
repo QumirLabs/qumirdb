@@ -3668,32 +3668,34 @@ std::vector<TSemiAntiRow> SemiAntiRows(std::vector<TRowSet> outputs) {
 
 } // namespace
 
-// A SEMI/ANTI join that builds its left side marks the build rows the probe
-// matches and emits them once the probe side ends: SEMI the marked rows, ANTI
-// the others. Key 1 has two build rows and four probe rows in two batches, and
-// each build row comes out once. A NULL key matches nothing, on either side:
-// ANTI emits its build rows, NOT EXISTS style, with their string and nullable
+// A SEMI/ANTI join emits each selected left row at most once, whichever side
+// it builds. A left build side marks the rows the right stream matches and
+// emits them once the stream ends: SEMI the marked rows, ANTI the others. A
+// right build side keeps the set of right keys and emits each left row as it
+// streams. Key 1 has two left rows and four right rows in two batches, and
+// each left row comes out once. A NULL key matches nothing, on either side:
+// ANTI emits its left rows, NOT EXISTS style, with their string and nullable
 // payloads. Unselected rows of both sides take no part.
-TEST_F(RowJoinProcessor, SemiAntiBuildLeftEmitsEachLeftRowOnce) {
+TEST_F(RowJoinProcessor, SemiAntiEmitsEachLeftRowOnceFromEitherBuildSide) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     auto nullableI64 = MakeNullableType(TestTypes(), i64);
     const auto& leftType = *TestTypes().MakeStruct({{"lk", nullableI64}, {"lname", TestTypes().Make<TStringType>()}, {"lv", nullableI64}});
     const auto& rightType = *TestTypes().MakeStruct({{"rk", nullableI64}});
 
-    // Build batch 1: (1, "a", 10), (2, "bb", NULL), (NULL, "n", 30), (1, "c", 40).
+    // Left batch 1: (1, "a", 10), (2, "bb", NULL), (NULL, "n", 30), (1, "c", 40).
     TNullableColumn<int64_t> lk1({1, 2, std::nullopt, 1});
     TStringColumn lname1({"a", "bb", "n", "c"});
     TNullableColumn<int64_t> lv1({10, std::nullopt, 30, 40});
     std::vector<TColumn> lcols1 = {lk1.Column(), lname1.Column(), lv1.Column()};
-    TRowSet build1{.Columns = lcols1.data(), .ColumnCount = 3, .RowCount = 4, .RefCount = 1};
-    // Build batch 2: (5, "e", 50), (7, "z", 70) unselected, (NULL, "m", NULL), (2, "d", 80).
+    TRowSet left1{.Columns = lcols1.data(), .ColumnCount = 3, .RowCount = 4, .RefCount = 1};
+    // Left batch 2: (5, "e", 50), (7, "z", 70) unselected, (NULL, "m", NULL), (2, "d", 80).
     TNullableColumn<int64_t> lk2({5, 7, std::nullopt, 2});
     TStringColumn lname2({"e", "z", "m", "d"});
     TNullableColumn<int64_t> lv2({50, 70, std::nullopt, 80});
     std::vector<uint8_t> selection2 = {1, 0, 1, 1};
     std::vector<TColumn> lcols2 = {lk2.Column(), lname2.Column(), lv2.Column()};
-    TRowSet build2{
+    TRowSet left2{
         .Columns = lcols2.data(),
         .ColumnCount = 3,
         .RowCount = 4,
@@ -3701,41 +3703,44 @@ TEST_F(RowJoinProcessor, SemiAntiBuildLeftEmitsEachLeftRowOnce) {
         .RefCount = 1,
     };
 
-    // Probe batch 1: 1, 1, NULL, 9. Probe batch 2: 1, 2, 5 (unselected), 1, NULL.
+    // Right batch 1: 1, 1, NULL, 9. Right batch 2: 1, 2, 5 (unselected), 1, NULL.
     TNullableColumn<int64_t> rk1({1, 1, std::nullopt, 9});
     std::vector<TColumn> rcols1 = {rk1.Column()};
-    TRowSet probe1{.Columns = rcols1.data(), .ColumnCount = 1, .RowCount = 4, .RefCount = 1};
+    TRowSet right1{.Columns = rcols1.data(), .ColumnCount = 1, .RowCount = 4, .RefCount = 1};
     TNullableColumn<int64_t> rk2({1, 2, 5, 1, std::nullopt});
-    std::vector<uint8_t> probeSelection2 = {1, 1, 0, 1, 1};
+    std::vector<uint8_t> rightSelection2 = {1, 1, 0, 1, 1};
     std::vector<TColumn> rcols2 = {rk2.Column()};
-    TRowSet probe2{
+    TRowSet right2{
         .Columns = rcols2.data(),
         .ColumnCount = 1,
         .RowCount = 5,
-        .Selection = probeSelection2.data(),
+        .Selection = rightSelection2.data(),
         .RefCount = 1,
     };
 
     const auto null = std::nullopt;
-    for (auto type : {EJoinType::LeftSemi, EJoinType::LeftAnti}) {
-        SCOPED_TRACE(JoinTypeName(type));
-        for (auto* batch : {&build1, &build2, &probe1, &probe2}) {
-            batch->RefCount = 1;
+    for (auto buildSide : {EJoinBuildSide::Left, EJoinBuildSide::Right}) {
+        SCOPED_TRACE(buildSide == EJoinBuildSide::Left ? "build left" : "build right");
+        for (auto type : {EJoinType::LeftSemi, EJoinType::LeftAnti}) {
+            SCOPED_TRACE(JoinTypeName(type));
+            for (auto* batch : {&left1, &left2, &right1, &right2}) {
+                batch->RefCount = 1;
+            }
+            auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, type);
+            auto got = SemiAntiRows(RunRowJoin(spec, buildSide, {left1, left2}, {right1, right2}));
+            std::vector<TSemiAntiRow> expected = type == EJoinType::LeftSemi
+                ? std::vector<TSemiAntiRow>{{1, "a", 10}, {1, "c", 40}, {2, "bb", null}, {2, "d", 80}}
+                : std::vector<TSemiAntiRow>{{null, "m", null}, {null, "n", 30}, {5, "e", 50}};
+            std::sort(expected.begin(), expected.end());
+            EXPECT_EQ(got, expected);
         }
-        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, type);
-        auto got = SemiAntiRows(
-            RunRowJoin(spec, EJoinBuildSide::Left, {build1, build2}, {probe1, probe2}));
-        std::vector<TSemiAntiRow> expected = type == EJoinType::LeftSemi
-            ? std::vector<TSemiAntiRow>{{1, "a", 10}, {1, "c", 40}, {2, "bb", null}, {2, "d", 80}}
-            : std::vector<TSemiAntiRow>{{null, "m", null}, {null, "n", 30}, {5, "e", 50}};
-        std::sort(expected.begin(), expected.end());
-        EXPECT_EQ(got, expected);
     }
 }
 
-// Without probe rows SEMI emits nothing and ANTI every selected build row,
-// NULL keys included; without build rows neither emits anything.
-TEST_F(RowJoinProcessor, SemiAntiBuildLeftEmptySides) {
+// Without right rows SEMI emits nothing and ANTI every selected left row,
+// NULL keys included; without left rows neither emits anything. Either side
+// may be the build side.
+TEST_F(RowJoinProcessor, SemiAntiEmptySides) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     auto nullableI64 = MakeNullableType(TestTypes(), i64);
@@ -3746,39 +3751,43 @@ TEST_F(RowJoinProcessor, SemiAntiBuildLeftEmptySides) {
     TStringColumn lname({"x", "y", "z"});
     TNullableColumn<int64_t> lv({1, 2, std::nullopt});
     std::vector<TColumn> lcols = {lk.Column(), lname.Column(), lv.Column()};
-    TRowSet build{.Columns = lcols.data(), .ColumnCount = 3, .RowCount = 3, .RefCount = 1};
+    TRowSet left{.Columns = lcols.data(), .ColumnCount = 3, .RowCount = 3, .RefCount = 1};
     TNullableColumn<int64_t> rk({4});
     std::vector<TColumn> rcols = {rk.Column()};
-    TRowSet probe{.Columns = rcols.data(), .ColumnCount = 1, .RowCount = 1, .RefCount = 1};
+    TRowSet right{.Columns = rcols.data(), .ColumnCount = 1, .RowCount = 1, .RefCount = 1};
 
     const auto null = std::nullopt;
-    for (auto type : {EJoinType::LeftSemi, EJoinType::LeftAnti}) {
-        SCOPED_TRACE(JoinTypeName(type));
-        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, type);
-        build.RefCount = 1;
-        const auto got = SemiAntiRows(RunRowJoin(spec, EJoinBuildSide::Left, {build}, {}));
-        const std::vector<TSemiAntiRow> expected = type == EJoinType::LeftSemi
-            ? std::vector<TSemiAntiRow>{}
-            : std::vector<TSemiAntiRow>{{null, "y", 2}, {4, "x", 1}, {4, "z", null}};
-        EXPECT_EQ(got, expected);
-        probe.RefCount = 1;
-        EXPECT_TRUE(RunRowJoin(spec, EJoinBuildSide::Left, {}, {probe}).empty());
+    for (auto buildSide : {EJoinBuildSide::Left, EJoinBuildSide::Right}) {
+        SCOPED_TRACE(buildSide == EJoinBuildSide::Left ? "build left" : "build right");
+        for (auto type : {EJoinType::LeftSemi, EJoinType::LeftAnti}) {
+            SCOPED_TRACE(JoinTypeName(type));
+            auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, type);
+            left.RefCount = 1;
+            const auto got = SemiAntiRows(RunRowJoin(spec, buildSide, {left}, {}));
+            const std::vector<TSemiAntiRow> expected = type == EJoinType::LeftSemi
+                ? std::vector<TSemiAntiRow>{}
+                : std::vector<TSemiAntiRow>{{null, "y", 2}, {4, "x", 1}, {4, "z", null}};
+            EXPECT_EQ(got, expected);
+            right.RefCount = 1;
+            EXPECT_TRUE(RunRowJoin(spec, buildSide, {}, {right}).empty());
+        }
     }
 }
 
-// 40,000 unique dense keys fill three arena blocks, and the emit scan must
-// read the full ones and the partly filled last one. Every third key is probed
-// three times, in batches that each match it once, so a SEMI row is emitted
-// once however often its key is matched.
-TEST_F(RowJoinProcessor, SemiAntiBuildLeftManyBlocksUniqueKeys) {
+// 40,000 unique dense left keys; every third key comes three times on the
+// right, in batches that each match it once. Built on the left, the keys fill
+// three arena blocks, and the emit scan must read the full ones and the partly
+// filled last one; built on the right, the 40,002 duplicated keys do. A SEMI
+// row is emitted once however often its key is matched.
+TEST_F(RowJoinProcessor, SemiAntiManyBlocks) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lv", i64}});
     const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}});
 
-    constexpr int64_t buildRows = 40000;
-    std::vector<int64_t> lk(buildRows), lv(buildRows);
-    for (int64_t i = 0; i < buildRows; ++i) {
+    constexpr int64_t leftRows = 40000;
+    std::vector<int64_t> lk(leftRows), lv(leftRows);
+    for (int64_t i = 0; i < leftRows; ++i) {
         lk[i] = i;
         lv[i] = i * 10;
     }
@@ -3786,43 +3795,110 @@ TEST_F(RowJoinProcessor, SemiAntiBuildLeftManyBlocksUniqueKeys) {
         TColumn{.Data = reinterpret_cast<char*>(lk.data())},
         TColumn{.Data = reinterpret_cast<char*>(lv.data())},
     };
-    TRowSet build{.Columns = lcols.data(), .ColumnCount = 2, .RowCount = buildRows, .RefCount = 1};
+    TRowSet left{.Columns = lcols.data(), .ColumnCount = 2, .RowCount = leftRows, .RefCount = 1};
     std::vector<int64_t> rk;
-    for (int64_t i = 0; i < buildRows; i += 3) {
+    for (int64_t i = 0; i < leftRows; i += 3) {
         rk.push_back(i);
     }
-    const auto probeRows = static_cast<int64_t>(rk.size());
+    const auto rightRows = static_cast<int64_t>(rk.size());
     std::vector<TColumn> rcols = {TColumn{.Data = reinterpret_cast<char*>(rk.data())}};
 
-    for (auto type : {EJoinType::LeftSemi, EJoinType::LeftAnti}) {
-        SCOPED_TRACE(JoinTypeName(type));
-        build.RefCount = 1;
-        std::vector<TRowSet> probes(3, TRowSet{
-            .Columns = rcols.data(), .ColumnCount = 1, .RowCount = probeRows, .RefCount = 1});
-        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, type);
-        std::vector<int64_t> got;
-        for (auto& out : RunRowJoin(spec, EJoinBuildSide::Left, {build}, probes)) {
-            for (int64_t i = 0; i < out.RowCount; ++i) {
-                const auto key = *I64At(out.Columns[0], i);
-                EXPECT_EQ(*I64At(out.Columns[1], i), key * 10);
-                got.push_back(key);
+    for (auto buildSide : {EJoinBuildSide::Left, EJoinBuildSide::Right}) {
+        SCOPED_TRACE(buildSide == EJoinBuildSide::Left ? "build left" : "build right");
+        for (auto type : {EJoinType::LeftSemi, EJoinType::LeftAnti}) {
+            SCOPED_TRACE(JoinTypeName(type));
+            left.RefCount = 1;
+            std::vector<TRowSet> rights(3, TRowSet{
+                .Columns = rcols.data(), .ColumnCount = 1, .RowCount = rightRows, .RefCount = 1});
+            auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, type);
+            std::vector<int64_t> got;
+            for (auto& out : RunRowJoin(spec, buildSide, {left}, rights)) {
+                for (int64_t i = 0; i < out.RowCount; ++i) {
+                    const auto key = *I64At(out.Columns[0], i);
+                    EXPECT_EQ(*I64At(out.Columns[1], i), key * 10);
+                    got.push_back(key);
+                }
+                Release(&out);
             }
-            Release(&out);
-        }
-        std::vector<int64_t> expected;
-        for (int64_t i = 0; i < buildRows; ++i) {
-            if ((i % 3 == 0) == (type == EJoinType::LeftSemi)) {
-                expected.push_back(i);
+            std::vector<int64_t> expected;
+            for (int64_t i = 0; i < leftRows; ++i) {
+                if ((i % 3 == 0) == (type == EJoinType::LeftSemi)) {
+                    expected.push_back(i);
+                }
             }
+            // EmitByMark scans the arena in build order; the probe keeps the
+            // stream order.
+            EXPECT_EQ(got, expected);
         }
-        // EmitByMark scans the arena in build order.
-        EXPECT_EQ(got, expected);
     }
 }
 
-// The row join table marks only the left rows of a SEMI/ANTI join and runs no
-// residual, so it cannot build the preserved side of an outer join, the right
-// side of a SEMI/ANTI join, or decide a residual's matches.
+// The right build side of a SEMI/ANTI join keeps its keys alone. A string key
+// is a view into the right batch, so the batch outlives the join: its destroy
+// callback overwrites the strings, and a released batch would match nothing.
+// The key has two columns, and the right side repeats one of its keys.
+TEST_F(RowJoinProcessor, SemiAntiBuildRightRetainsStringKeys) {
+    using namespace NQumir::NAst;
+    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
+    auto str = TestTypes().Make<TStringType>();
+    const auto& leftType = *TestTypes().MakeStruct({{"lname", str}, {"lk", i64}, {"lv", i64}});
+    const auto& rightType = *TestTypes().MakeStruct({{"rname", str}, {"rk", i64}});
+
+    TStringColumn lname({"a", "a", "b", "c", "b"});
+    std::vector<int64_t> lk = {1, 2, 1, 3, 2};
+    std::vector<int64_t> lv = {10, 20, 30, 40, 50};
+    std::vector<TColumn> lcols = {
+        lname.Column(),
+        TColumn{.Data = reinterpret_cast<char*>(lk.data())},
+        TColumn{.Data = reinterpret_cast<char*>(lv.data())},
+    };
+    TStringColumn rname({"a", "a", "b", "a"});
+    std::vector<int64_t> rk = {1, 1, 2, 2};
+    std::vector<TColumn> rcols = {
+        rname.Column(),
+        TColumn{.Data = reinterpret_cast<char*>(rk.data())},
+    };
+    auto scribble = [](TRowSet* rs) {
+        auto* bytes = static_cast<std::string*>(rs->Private);
+        std::fill(bytes->begin(), bytes->end(), '#');
+    };
+
+    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    for (auto type : {EJoinType::LeftSemi, EJoinType::LeftAnti}) {
+        SCOPED_TRACE(JoinTypeName(type));
+        TStringColumn rnameCopy = rname;
+        rcols[0] = rnameCopy.Column();
+        TRowSet left{.Columns = lcols.data(), .ColumnCount = 3, .RowCount = 5, .RefCount = 1};
+        TRowSet right{
+            .Columns = rcols.data(),
+            .ColumnCount = 2,
+            .RowCount = 4,
+            .Destroy = scribble,
+            .Private = &rnameCopy.Bytes,
+            .RefCount = 1,
+        };
+        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType,
+            {{"lname", "rname"}, {"lk", "rk"}}, type);
+        EXPECT_TRUE(compiler.CompileRowJoin(spec, /*buildIsLeft=*/false).RetainsBuildBatches);
+        std::vector<int64_t> got;
+        for (auto& out : RunRowJoin(spec, EJoinBuildSide::Right, {left}, {right})) {
+            EXPECT_EQ(out.ColumnCount, 3);
+            for (int64_t i = 0; i < out.RowCount; ++i) {
+                got.push_back(*I64At(out.Columns[2], i));
+            }
+            Release(&out);
+        }
+        const std::vector<int64_t> expected = type == EJoinType::LeftSemi
+            ? std::vector<int64_t>{10, 20, 50}
+            : std::vector<int64_t>{30, 40};
+        EXPECT_EQ(got, expected);
+        EXPECT_EQ(rnameCopy.Bytes, "####") << "the right batch is released with the join";
+    }
+}
+
+// The row join table runs no residual and marks only the build rows of a
+// SEMI/ANTI join, so it cannot build the preserved side of an outer join or
+// decide a residual's matches.
 TEST_F(RowJoinProcessor, RejectsJoinsItCannotStream) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
@@ -3838,10 +3914,6 @@ TEST_F(RowJoinProcessor, RejectsJoinsItCannotStream) {
     EXPECT_THROW(compiler.CompileRowJoin(spec(EJoinType::Right), /*buildIsLeft=*/false),
         NQumir::TError);
     EXPECT_THROW(compiler.CompileRowJoin(spec(EJoinType::Full), /*buildIsLeft=*/false),
-        NQumir::TError);
-    EXPECT_THROW(compiler.CompileRowJoin(spec(EJoinType::LeftSemi), /*buildIsLeft=*/false),
-        NQumir::TError);
-    EXPECT_THROW(compiler.CompileRowJoin(spec(EJoinType::LeftAnti), /*buildIsLeft=*/false),
         NQumir::TError);
     using namespace NQumir::NAst::NLiterals;
     auto residual = NQumir::MakeIntrusive<TBinaryExpr>(
