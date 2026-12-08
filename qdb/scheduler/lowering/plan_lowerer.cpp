@@ -3157,6 +3157,9 @@ private:
                 const bool joinHashAlike =
                     std::ranges::equal(exchange.KeyOrder, std::views::iota(size_t{0}, join.Keys().size()))
                     && exchange.Hash == JoinKeyHashName(*Types_, *leftStruct, *rightStruct, join.Keys());
+                // A rowset carries one hash. When it is not the join's, the shuffle routes by
+                // it and passes it on, so the join hashes again: a filter build side that
+                // shuffles here hashes its key three times (permuted keys or another key type).
                 kernelSpec.HasPrecomputedHash[side] = joinHashAlike;
                 shuffles[side] = BuildRepartitionExchange(*outs[side], *pipes[side], lanes[side], joinParts,
                     hash, labels[side], reuseInputHash[side] && joinHashAlike);

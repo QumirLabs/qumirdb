@@ -1424,6 +1424,57 @@ TEST(ExecPlanBuilder, JoinsPublishingRuntimeFiltersReusePartitions) {
     EXPECT_EQ(both, (std::vector<std::string>{"262144", "n"}));
 }
 
+// One lane on each side: each filter build task feeds its join directly.
+TEST(ExecPlanBuilder, SingleLaneJoinsPublishRuntimeFilters) {
+    const auto sql = PartitionedSql("SELECT COUNT(*) AS n FROM", {
+        PartitionedA, "JOIN", PartitionedB, "ON ak = bk JOIN", PartitionedC, "ON ak = ck"});
+    const auto rows = ExpectQueryFromSpec(sql, SingleSettings(), false, [](const NScheduler::TGraphSpec& spec) {
+        EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 0u);
+        EXPECT_EQ(CountNodes<NScheduler::TRuntimeFilterBuildNode>(spec), 2u);
+        EXPECT_EQ(JoinLaneToLaneInputs(spec), 4u);
+    }, {.EnableCbo = false, .ForceRuntimeFilters = true});
+    EXPECT_EQ(rows, ExpectQueryFromSpec(sql, SingleSettings(), false, [](const NScheduler::TGraphSpec&) {},
+        {.EnableCbo = false, .EnableRuntimeFilters = false}));
+    EXPECT_EQ(rows, (std::vector<std::string>{"65536", "n"}));
+}
+
+size_t ShufflesReusingInputHash(const NScheduler::TGraphSpec& spec)
+{
+    return std::ranges::count_if(spec.Nodes, [](const NScheduler::TNodeSpec& node) {
+        const auto* shuffle = std::get_if<NScheduler::THashShuffleNode>(&node.Body);
+        return shuffle && shuffle->UseInputHash;
+    });
+}
+
+// g keeps its (av, ak) partitions. c builds the filter and shuffles by g's
+// hash, not the join's, so its shuffle cannot reuse the build lanes' hashes.
+TEST(ExecPlanBuilder, FilterBuildSideShufflesByTheKeptSidesHash) {
+    const auto rows = ExpectPartitionedQuery(
+        PartitionedSql("SELECT COUNT(*) AS n FROM (SELECT av, ak, COUNT(*) AS c FROM", {
+            PartitionedA, "GROUP BY av, ak) g JOIN", PartitionedC, "ON ak = ck AND av = cv"}),
+        [](const NScheduler::TGraphSpec& spec) {
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 8u);
+            EXPECT_EQ(JoinLaneToLaneInputs(spec), 2u);
+            EXPECT_EQ(CountNodes<NScheduler::TRuntimeFilterBuildNode>(spec), 4u);
+            EXPECT_EQ(ShufflesReusingInputHash(spec), 0u);
+        }, {.EnableCbo = false, .ForceRuntimeFilters = true});
+    EXPECT_EQ(rows, (std::vector<std::string>{"64", "n"}));
+}
+
+// g, kept lane to lane, builds the filter and has no rows at run time: its
+// build lanes publish empty partials, and the join returns nothing.
+TEST(ExecPlanBuilder, EmptyKeptBuildSidePublishesItsFilter) {
+    const auto rows = ExpectPartitionedQuery(
+        PartitionedSql("SELECT COUNT(*) AS n FROM (SELECT ak, COUNT(*) AS c FROM", {
+            PartitionedA, "WHERE av = 9 GROUP BY ak) g JOIN (SELECT id AS xk FROM t) x ON ak = xk"}),
+        [](const NScheduler::TGraphSpec& spec) {
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 8u);
+            EXPECT_EQ(JoinLaneToLaneInputs(spec), 2u);
+            EXPECT_EQ(CountNodes<NScheduler::TRuntimeFilterBuildNode>(spec), 2u);
+        }, {.EnableCbo = false, .ForceRuntimeFilters = true});
+    EXPECT_EQ(rows, (std::vector<std::string>{"0", "n"}));
+}
+
 // The grouped cascade: a partial aggregate per scan lane, the shuffle, then
 // two final aggregates.
 std::vector<std::string> ExpectPartialAggregateFromSpec(NScheduler::TSettings settings)
