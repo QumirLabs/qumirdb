@@ -1340,7 +1340,8 @@ private:
             return found->second;
         }
         const size_t parts = JoinPartitions(join);
-        // Stage 1: a runtime filter publishes from its build side's shuffle.
+        // A runtime filter is built in the build side's shuffle, so a filtered
+        // join keeps both shuffles.
         auto exchange = join.RuntimeFilter() ? std::nullopt : KeptJoinExchange(join, parts);
         if (!exchange) {
             exchange.emplace(TJoinExchange{
