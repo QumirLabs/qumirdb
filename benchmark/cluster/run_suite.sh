@@ -15,7 +15,7 @@ out="$(cd "$out" && pwd)"
 
 case "$suite" in
     tpch) ready="SELECT count(*) FROM lineitem" ;;
-    tpcds) ready="SELECT count(*) FROM item" ;;
+    tpcds) ready="SELECT count(*) FROM store_sales" ;;
     *) echo "unknown suite $suite" >&2; exit 1 ;;
 esac
 
