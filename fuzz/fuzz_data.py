@@ -4,7 +4,7 @@
 tables <repo> <out.inc>  C++ initializers {name, schema} of every regression
                          fixture table and of fuzz/tables/**/*.json.
 corpus <repo> <out-dir>  One seed file per distinct SQL query of the regression,
-                         TPC-H, TPC-DS and ClickBench suites.
+                         fuzz/seeds, TPC-H, TPC-DS and ClickBench suites.
 """
 
 import hashlib
@@ -15,6 +15,7 @@ from pathlib import Path
 
 QUERY_DIRS = (
     "test/regtest/cases",
+    "fuzz/seeds",
     "benchmark/tpch/queries/sql",
     "benchmark/tpcds/queries/sql",
     "benchmark/clickbench/queries/sql",
