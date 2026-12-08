@@ -22,7 +22,10 @@ esac
 export DATA_DIR="$data/$suite/sf1" QDBD_BIN="${QDBD_BIN:-qdbd}" CLUSTER_DIR="$out/cluster" READY_QUERY="$ready"
 export QDBD_ARGS="${QDBD_ARGS:---actors:threads=2}"
 trap 'bash "$HERE/cluster.sh" stop' EXIT
-bash "$HERE/cluster.sh" start "$nodes" "$threads" || exit 1
+if ! bash "$HERE/cluster.sh" start "$nodes" "$threads"; then
+    tail -n 30 "$CLUSTER_DIR"/node*.log >&2
+    exit 1
+fi
 
 for q in "$queries"/q*.sql; do
     name="$(basename "$q" .sql)"
