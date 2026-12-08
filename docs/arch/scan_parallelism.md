@@ -66,7 +66,5 @@ creates `M * N` queues, and the two shuffles of a join `(M_left + M_right) * N`.
 Increasing scan lanes therefore increases graph and queue costs even when `N`
 stays constant.
 
-By default the planner chooses `N` from the input lanes, the estimated rows of
-the stage the exchange feeds and the worker count. `[shuffle] partitions` sets
-`N` for every exchange and may exceed the input lane counts;
-`[shuffle] max_partitions` bounds it.
+By default the planner chooses `N` from the plan. `[shuffle] partitions`
+overrides it for every exchange and `[shuffle] max_partitions` bounds it.

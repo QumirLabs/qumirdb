@@ -345,7 +345,12 @@ std::optional<uint64_t> GroupingSetsRows(const TAggregateOperator& aggregate)
     if (!stats) {
         return std::nullopt;
     }
-    return stats->RowCount * aggregate.GroupingSets().size();
+    // Saturates: a CUBE has 2^keys sets.
+    const uint64_t sets = aggregate.GroupingSets().size();
+    if (sets != 0 && stats->RowCount > std::numeric_limits<uint64_t>::max() / sets) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return stats->RowCount * sets;
 }
 
 // The keyed joins whose lanes also run the partial of a grouping-sets aggregate
@@ -3307,7 +3312,8 @@ bool ShouldCascadeGlobalAggregate(
         inputStats->RowCount >= settings.Aggregate.PartialMinInputRows;
 }
 
-// The default grain of a scan task ([scan] target_rows_per_task).
+// Rows, or aggregate groups, per partition: the default grain of a scan task
+// ([scan] target_rows_per_task).
 constexpr uint64_t ShuffleRowsPerPartition = 1u << 20;
 
 size_t ChooseShufflePartitionCount(
@@ -3331,37 +3337,24 @@ size_t ChooseShufflePartitionCount(
     return std::max<size_t>(partitions, 1);
 }
 
-size_t ChooseAggregatePartitionCount(
+namespace {
+
+// The groups a plain grouped aggregate sizes its exchange by, or nullopt to keep
+// the lane-based count.
+std::optional<uint64_t> AggregateWideningGroups(
     const TAggregateOperator& aggregate,
     size_t inputLanes,
     const TSettings& settings)
 {
-    const size_t workers = std::max<size_t>(settings.Scheduler.WorkerCount, 1);
-    const size_t base = std::min(inputLanes, std::max<size_t>(workers / 2, 1));
-
-    // An explicit [shuffle] partitions is an exact user override, matching the
-    // existing join behavior.
-    if (settings.HashShuffle.PartitionCount != 0) {
-        const size_t maxPartitions = settings.HashShuffle.MaxPartitionCount == 0
-            ? settings.HashShuffle.PartitionCount
-            : settings.HashShuffle.MaxPartitionCount;
-        return std::max<size_t>(
-            std::min(settings.HashShuffle.PartitionCount, maxPartitions),
-            1);
-    }
-
-    auto result = std::max<size_t>(base, 1);
     const auto inputStats = aggregate.Input()->Stats_;
     const auto estimatedGroups = EstimateAggregateGroupCount(aggregate);
-    if (!inputStats || !estimatedGroups || *estimatedGroups == 0 ||
-        !aggregate.Input()->Type)
-    {
-        return result;
+    if (!inputStats || !estimatedGroups || !aggregate.Input()->Type) {
+        return std::nullopt;
     }
 
     const auto inputStruct = aggregate.Input()->OutputColumns();
     if (!inputStruct) {
-        return result;
+        return std::nullopt;
     }
 
     // String shuffle copies payload bytes and showed mixed results at full
@@ -3369,7 +3362,7 @@ size_t ChooseAggregatePartitionCount(
     for (const auto& key : aggregate.GroupKeys()) {
         auto type = FieldType(inputStruct, key);
         if (!type) {
-            return result;
+            return std::nullopt;
         }
         const bool isDecimal = IsDecimalType(
             UnwrapNullableType(type));
@@ -3384,29 +3377,30 @@ size_t ChooseAggregatePartitionCount(
                 NQumir::NAst::TBoolType>(type)) ||
             isDecimal;
         if (!fixedWidth) {
-            return result;
+            return std::nullopt;
         }
     }
 
-    constexpr uint64_t TargetGroupsPerPartition = 1ull << 20;
     // For smaller/filtered inputs the extra scheduler and hash-shuffle fanout
     // outweighed the added aggregate parallelism in ClickBench. Require at
     // least two target-sized chunks of input per worker before widening.
-    if (inputStats->RowCount / TargetGroupsPerPartition < 2 * workers) {
-        return result;
+    const size_t workers = std::max<size_t>(settings.Scheduler.WorkerCount, 1);
+    if (inputStats->RowCount / ShuffleRowsPerPartition < 2 * workers) {
+        return std::nullopt;
     }
+    // At most one partition per input lane.
+    return std::min<uint64_t>(*estimatedGroups, inputLanes * ShuffleRowsPerPartition);
+}
 
-    const uint64_t desiredFromGroups =
-        *estimatedGroups / TargetGroupsPerPartition +
-        (*estimatedGroups % TargetGroupsPerPartition != 0);
-    const size_t maxPartitions = std::min(inputLanes, workers);
-    result = std::min<size_t>(
-        std::max<uint64_t>(desiredFromGroups, result),
-        maxPartitions);
-    if (settings.HashShuffle.MaxPartitionCount != 0) {
-        result = std::min(result, settings.HashShuffle.MaxPartitionCount);
-    }
-    return std::max<size_t>(result, 1);
+} // namespace
+
+size_t ChooseAggregatePartitionCount(
+    const TAggregateOperator& aggregate,
+    size_t inputLanes,
+    const TSettings& settings)
+{
+    return ChooseShufflePartitionCount(
+        inputLanes, AggregateWideningGroups(aggregate, inputLanes, settings), settings);
 }
 
 namespace {
