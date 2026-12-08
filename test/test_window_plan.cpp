@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "mock_source.h"
 #include "test_types.h"
+#include "sql_plan.h"
 
 #include <qdb/plan/build.h>
 #include <qdb/plan/ops/join.h>
@@ -25,28 +26,6 @@
 using namespace NQdb;
 
 namespace {
-
-std::expected<TOperatorPtr, NQumir::TError> BuildSqlPlan(
-    std::string_view sql, const std::map<std::string, ITable*>& tables)
-{
-    std::istringstream in{std::string(sql)};
-    NSql::TTokenStream ts(in);
-    NSql::TParser parser(TestTypes());
-    auto parsed = parser.Parse(ts);
-    if (!parsed) {
-        return std::unexpected(parsed.error());
-    }
-    auto factory = [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
-        -> std::expected<TOperatorPtr, NQumir::TError>
-    {
-        auto it = tables.find(std::string(table));
-        if (it == tables.end()) {
-            return std::unexpected(NQumir::TError("unknown table: " + std::string(table)));
-        }
-        return NQumir::MakeIntrusive<TSourceOperator>(types, Borrow(*it->second), std::string(table));
-    };
-    return BuildPlan(TestTypes(), TestAnnotation(), parsed.value(), factory);
-}
 
 const TWindowOperator* FindWindow(const IOperator* op) {
     if (auto* window = dynamic_cast<const TWindowOperator*>(op)) {
@@ -111,7 +90,7 @@ TEST(WindowPlan, SingleSpecStructure) {
     NQdb::TMockSource t({"a", "b", "c"});
     std::map<std::string, ITable*> tables = {{"t", &t}};
 
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT rank() OVER (PARTITION BY a ORDER BY b DESC) AS r FROM t", tables);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
 
@@ -138,7 +117,7 @@ TEST(WindowPlan, DistinctSpecsStack) {
 
     // Two functions share the (partition a) spec -> one node; a different spec
     // (partition b) -> a second, stacked node.
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT rank() OVER (PARTITION BY a) AS r1, "
         "sum(x) OVER (PARTITION BY a) AS s1, "
         "rank() OVER (PARTITION BY b) AS r2 FROM t", tables);
@@ -152,7 +131,7 @@ TEST(WindowPlan, FullPipelineOverJoin) {
     NQdb::TMockSource customer({"c_custkey", "c_name"});
     std::map<std::string, ITable*> tables = {{"orders", &orders}, {"customer", &customer}};
 
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT c_name, "
         "rank() OVER (PARTITION BY c_custkey ORDER BY o_total DESC) AS r "
         "FROM orders, customer WHERE o_custkey = c_custkey", tables);
@@ -173,7 +152,7 @@ TEST(WindowPlan, RankFilterAddsOnePartialTopK) {
     NQdb::TMockSource t({"a", "b"});
     std::map<std::string, ITable*> tables = {{"t", &t}};
 
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT * FROM (SELECT a, rank() OVER (PARTITION BY a ORDER BY b) AS r FROM t) x "
         "WHERE r <= 3", tables);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
@@ -215,7 +194,7 @@ TEST(WindowPlan, CteWindowAggregateArgsAreIndependentPerInline) {
     NQdb::TMockSource t({"k", "v"});
     std::map<std::string, ITable*> tables = {{"t", &t}};
 
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "WITH w AS ("
         "  SELECT k, sum(v) AS s, avg(sum(v)) OVER (PARTITION BY k) AS a "
         "  FROM t GROUP BY k"
@@ -236,7 +215,7 @@ TEST(WindowPlan, HavingScalarSubqueryIgnoresFunctionCalleeForCorrelation) {
     });
     std::map<std::string, ITable*> tables = {{"store_sales", &storeSales}};
 
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT item_sk, rank() OVER (ORDER BY rank_col ASC) AS r "
         "FROM ("
         "  SELECT ss_item_sk AS item_sk, avg(ss_net_profit) AS rank_col "
@@ -276,7 +255,7 @@ TEST(WindowPlan, ColumnListAliasesSurviveTyping) {
         "SELECT q.renamed FROM (SELECT x + 1 FROM t) AS q(renamed)",
         "WITH q(renamed) AS (SELECT x + 1 FROM t) SELECT renamed FROM q",
     }) {
-        auto plan = BuildSqlPlan(sql, tables);
+        auto plan = TryBuildSqlPlan(sql, tables);
         ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
         ApplyPlanPasses(TestTypes(), *plan, {.Annotation = TestAnnotation()});
         auto* output = static_cast<const NQumir::NAst::TStructType*>(
@@ -299,7 +278,7 @@ TEST(WindowPlan, ScalarSubqueryIgnoresInListTemporaryForCorrelation) {
         {"orders", &orders},
     };
 
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT cntrycode, count(*) AS numcust, sum(c_acctbal) AS totacctbal "
         "FROM ("
         "  SELECT substring(c_phone FROM 1 FOR 2) AS cntrycode, c_acctbal "
@@ -327,17 +306,17 @@ TEST(WindowPlan, WindowOutsideSelectListRejected) {
 
     // Windows are only valid in the SELECT list / ORDER BY; elsewhere they must
     // yield a clean error rather than crashing in later passes.
-    auto inWhere = BuildSqlPlan(
+    auto inWhere = TryBuildSqlPlan(
         "SELECT a FROM t WHERE rank() OVER (ORDER BY b) > 1", tables);
     EXPECT_FALSE(inWhere.has_value());
 
-    auto inHaving = BuildSqlPlan(
+    auto inHaving = TryBuildSqlPlan(
         "SELECT a FROM t GROUP BY a HAVING rank() OVER (ORDER BY a) > 1", tables);
     EXPECT_FALSE(inHaving.has_value());
 
     // A window inside an independent subquery in WHERE is that subquery's own,
     // and must NOT be rejected here.
-    auto inSubqueryOk = BuildSqlPlan(
+    auto inSubqueryOk = TryBuildSqlPlan(
         "SELECT a FROM t WHERE a IN "
         "(SELECT b FROM (SELECT b, rank() OVER (ORDER BY b) rk FROM t) s WHERE rk = 1)",
         tables);

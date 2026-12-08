@@ -4,6 +4,7 @@
 #include <qdb/io/schema.h>
 #include "plan_runner.h"
 #include "test_types.h"
+#include "sql_plan.h"
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/plan/build.h>
 #include <qdb/plan/ops/aggregate.h>
@@ -45,24 +46,6 @@ using namespace NQdb;
 namespace {
 
 
-
-std::expected<TOperatorPtr, NQumir::TError> BuildSqlPlan(std::string_view sql, ITable& source) {
-    std::istringstream in{std::string(sql)};
-    NSql::TTokenStream ts(in);
-    NSql::TParser parser(TestTypes());
-    auto parsed = parser.Parse(ts);
-    if (!parsed) {
-        return std::unexpected(parsed.error());
-    }
-
-    auto factory = [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
-        -> std::expected<TOperatorPtr, NQumir::TError>
-    {
-        return NQumir::MakeIntrusive<TSourceOperator>(types, Borrow(source), std::string(table));
-    };
-
-    return BuildPlan(TestTypes(), TestAnnotation(), parsed.value(), factory);
-}
 
 TRowSet MakeStringI64Batch(const std::string& names, int64_t* offsets, int64_t* values,
     int64_t rows, std::vector<TColumn>& columns, uint8_t* selection = nullptr)
@@ -126,7 +109,7 @@ std::vector<std::string> FieldNames(const NQumir::NAst::TTypePtr& type) {
 TEST(SortPlan, BuildPlanWrapsOrderByAfterProjection) {
     auto i64 = TestTypes().MakeInteger();
     NQdb::TMockSource source(TMockColumns{}, {{"a", i64}, {"b", i64}});
-    auto plan = BuildSqlPlan("SELECT a AS k FROM t ORDER BY k DESC NULLS LAST", source);
+    auto plan = TryBuildSqlPlan("SELECT a AS k FROM t ORDER BY k DESC NULLS LAST", source);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
 
     auto sort = TMaybeOp<TSortOperator>(*plan);
@@ -145,7 +128,7 @@ TEST(SortPlan, BuildPlanWrapsOrderByAfterProjection) {
 TEST(SortPlan, BuildPlanKeepsLimitAboveSort) {
     auto i64 = TestTypes().MakeInteger();
     NQdb::TMockSource source(TMockColumns{}, {{"a", i64}, {"b", i64}});
-    auto plan = BuildSqlPlan("SELECT a FROM t ORDER BY a LIMIT 3", source);
+    auto plan = TryBuildSqlPlan("SELECT a FROM t ORDER BY a LIMIT 3", source);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
 
     auto limit = TMaybeOp<TLimitOperator>(*plan);
@@ -161,7 +144,7 @@ TEST(SortPlan, BuildPlanKeepsLimitAboveSort) {
 TEST(SortPlan, TopSortPassRewritesLimitOverSort) {
     auto i64 = TestTypes().MakeInteger();
     NQdb::TMockSource source(TMockColumns{}, {{"a", i64}, {"b", i64}});
-    auto plan = BuildSqlPlan("SELECT a FROM t ORDER BY a DESC LIMIT 3", source);
+    auto plan = TryBuildSqlPlan("SELECT a FROM t ORDER BY a DESC LIMIT 3", source);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
 
     auto optimized = ApplyTopSort(TestTypes(), *plan);
@@ -179,7 +162,7 @@ TEST(SortPlan, TopSortPassRewritesLimitOverSort) {
 TEST(SortPlan, LimitPushdownEnablesTopSortThroughStripProjection) {
     auto i64 = TestTypes().MakeInteger();
     NQdb::TMockSource source(TMockColumns{}, {{"a", i64}, {"b", i64}});
-    auto plan = BuildSqlPlan("SELECT a FROM t ORDER BY b LIMIT 3", source);
+    auto plan = TryBuildSqlPlan("SELECT a FROM t ORDER BY b LIMIT 3", source);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
 
     ASSERT_TRUE(TMaybeOp<TLimitOperator>(*plan));
@@ -197,7 +180,7 @@ TEST(SortPlan, LimitPushdownEnablesTopSortThroughStripProjection) {
 TEST(SortPlan, LimitPushdownStaysAboveOtherOperators) {
     auto i64 = TestTypes().MakeInteger();
     NQdb::TMockSource source(TMockColumns{}, {{"a", i64}});
-    auto plan = BuildSqlPlan("SELECT a FROM t", source);
+    auto plan = TryBuildSqlPlan("SELECT a FROM t", source);
     ASSERT_TRUE(plan.has_value());
     auto filter = MakeFilter(TestTypes(), *plan, "(> a 0)");
     ASSERT_TRUE(filter.has_value());
@@ -236,8 +219,8 @@ TEST(SortPlan, LimitPushdownStaysAboveOtherOperators) {
 TEST(SortPlan, LimitAndTopSortPassesTraverseUnionUnderTopSort) {
     auto i64 = TestTypes().MakeInteger();
     NQdb::TMockSource source(TMockColumns{}, {{"a", i64}, {"b", i64}});
-    auto first = BuildSqlPlan("SELECT a FROM t ORDER BY b LIMIT 3", source);
-    auto second = BuildSqlPlan("SELECT a FROM t ORDER BY b LIMIT 5", source);
+    auto first = TryBuildSqlPlan("SELECT a FROM t ORDER BY b LIMIT 3", source);
+    auto second = TryBuildSqlPlan("SELECT a FROM t ORDER BY b LIMIT 5", source);
     ASSERT_TRUE(first.has_value());
     ASSERT_TRUE(second.has_value());
 
@@ -292,7 +275,7 @@ TEST(SortPlan, QualifyColumnsUpdatesTopSortKeys) {
 TEST(SortPlan, BuildPlanSortsOrderByExpressionViaHiddenColumn) {
     auto i64 = TestTypes().MakeInteger();
     NQdb::TMockSource source(TMockColumns{}, {{"a", i64}, {"b", i64}});
-    auto plan = BuildSqlPlan("SELECT a FROM t ORDER BY a + b", source);
+    auto plan = TryBuildSqlPlan("SELECT a FROM t ORDER BY a + b", source);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
 
     // strip projection restores the user-visible output (just "a")
@@ -320,7 +303,7 @@ TEST(SortPlan, BuildPlanRejectsOrderByAggregateMissingFromSelectList) {
     // The item is rejected without lowering its aggregate, so a malformed one
     // reports the same error.
     for (const char* orderBy : {"sum(b) + 1", "sum(DISTINCT b)"}) {
-        auto plan = BuildSqlPlan(std::string("SELECT a FROM t GROUP BY a ORDER BY ") + orderBy, source);
+        auto plan = TryBuildSqlPlan(std::string("SELECT a FROM t GROUP BY a ORDER BY ") + orderBy, source);
         ASSERT_FALSE(plan.has_value()) << orderBy;
         EXPECT_NE(plan.error().ToString().find(
             "ORDER BY on an aggregate not in the select list is not supported"),
@@ -333,7 +316,7 @@ TEST(SortPlan, OrderByInputNameReusesSelectedGroupKey) {
     // list does, so it sorts on the selected output instead of a hidden column.
     auto i64 = TestTypes().MakeInteger();
     NQdb::TMockSource source(TMockColumns{}, {{"a", i64}, {"b", i64}});
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT d1.a AS x, count(*) AS c FROM t d1 GROUP BY d1.a ORDER BY a", source);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
 
@@ -346,7 +329,7 @@ TEST(SortPlan, OrderByInputNameReusesSelectedGroupKey) {
 TEST(SortPlan, GroupByExpressionMaterializesKeyAndSubstitutesRefs) {
     auto i64 = TestTypes().MakeInteger();
     NQdb::TMockSource source(TMockColumns{}, {{"a", i64}, {"b", i64}});
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT a + b AS k, count(*) AS c FROM t GROUP BY a + b HAVING a + b > 5", source);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
 
@@ -377,7 +360,7 @@ TEST(SortPlan, GroupByExpressionMaterializesKeyAndSubstitutesRefs) {
 TEST(SortPlan, GroupBySelectAliasMaterializesAliasedExpression) {
     auto i64 = TestTypes().MakeInteger();
     NQdb::TMockSource source(TMockColumns{}, {{"a", i64}, {"b", i64}});
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT a + b AS k, count(*) AS c FROM t src GROUP BY k", source);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
 
@@ -409,7 +392,7 @@ TEST(SortPlan, GroupBySelectAliasMaterializesAliasedExpression) {
 TEST(SortPlan, GroupByColumnAliasUsesInputColumnDirectly) {
     auto i64 = TestTypes().MakeInteger();
     NQdb::TMockSource source(TMockColumns{}, {{"a", i64}});
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT a AS k, count(*) AS c FROM t GROUP BY k", source);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
 
@@ -428,7 +411,7 @@ TEST(SortPlan, GroupByColumnAliasUsesInputColumnDirectly) {
 TEST(SortPlan, GroupByDropsConstantFromCompositeKey) {
     auto i64 = TestTypes().MakeInteger();
     NQdb::TMockSource source(TMockColumns{}, {{"url", i64}});
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT 1, url, count(*) AS c FROM t GROUP BY 1, url", source);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
 
@@ -452,7 +435,7 @@ TEST(SortPlan, GroupByDropsConstantFromCompositeKey) {
 TEST(SortPlan, GroupByDropsAffineKeysDeterminedByRetainedColumn) {
     auto i64 = TestTypes().MakeInteger();
     NQdb::TMockSource source(TMockColumns{}, {{"client_ip", i64}});
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT client_ip, client_ip - 1, client_ip - 2, client_ip - 3, "
         "count(*) AS c FROM t GROUP BY client_ip, client_ip - 1, "
         "client_ip - 2, client_ip - 3",
@@ -481,7 +464,7 @@ TEST(SortPlan, GroupByDropsAffineKeysDeterminedByRetainedColumn) {
 TEST(SortPlan, GroupByKeepsAffineKeyWithoutItsBaseKey) {
     auto i64 = TestTypes().MakeInteger();
     NQdb::TMockSource source(TMockColumns{}, {{"client_ip", i64}});
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT client_ip - 1, count(*) AS c FROM t GROUP BY client_ip - 1",
         source);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
@@ -628,7 +611,7 @@ std::vector<int64_t> SortFloatKeyPayload(const char* sql, bool topSort) {
         {{"k", MakeNullableType(TestTypes(), floatType)},
          {"payload", TestTypes().MakeInteger()}},
         {batch1, batch2});
-    auto plan = BuildSqlPlan(sql, source);
+    auto plan = TryBuildSqlPlan(sql, source);
     EXPECT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
     if (!plan) {
         return {};
@@ -707,7 +690,7 @@ std::vector<int64_t> SortIntKeyPayload(const std::vector<TInt>& keys, uint8_t nu
         {{"k", MakeNullableType(TestTypes(), intType)},
          {"payload", TestTypes().MakeInteger()}},
         {batch1, batch2});
-    auto plan = BuildSqlPlan(std::string("SELECT k, payload FROM t ORDER BY ") + order, source);
+    auto plan = TryBuildSqlPlan(std::string("SELECT k, payload FROM t ORDER BY ") + order, source);
     EXPECT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
     if (!plan) {
         return {};
@@ -825,7 +808,7 @@ TEST(SortExec, TopSortReturnsLimitFromOneBatch) {
         TMockColumns{},
         {{"k", i64}, {"payload", i64}},
         {batch});
-    auto plan = BuildSqlPlan("SELECT k, payload FROM t ORDER BY k LIMIT 2", source);
+    auto plan = TryBuildSqlPlan("SELECT k, payload FROM t ORDER BY k LIMIT 2", source);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
     auto optimized = ApplyTopSort(TestTypes(), *plan);
     ASSERT_TRUE(TMaybeOp<TTopSortOperator>(optimized));
@@ -897,7 +880,7 @@ TEST(SortExec, TopSortHonorsDescDirection) {
         TMockColumns{},
         {{"k", i64}, {"payload", i64}},
         {batch});
-    auto plan = BuildSqlPlan("SELECT k, payload FROM t ORDER BY k DESC LIMIT 2", source);
+    auto plan = TryBuildSqlPlan("SELECT k, payload FROM t ORDER BY k DESC LIMIT 2", source);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
     auto optimized = ApplyTopSort(TestTypes(), *plan);
     ASSERT_TRUE(TMaybeOp<TTopSortOperator>(optimized));
@@ -934,7 +917,7 @@ TEST(SortExec, TopSortMergesBatchesStably) {
         TMockColumns{},
         {{"k", i64}, {"payload", i64}},
         {batch1, batch2});
-    auto plan = BuildSqlPlan("SELECT k, payload FROM t ORDER BY k LIMIT 5", source);
+    auto plan = TryBuildSqlPlan("SELECT k, payload FROM t ORDER BY k LIMIT 5", source);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
     auto optimized = ApplyTopSort(TestTypes(), *plan);
     ASSERT_TRUE(TMaybeOp<TTopSortOperator>(optimized));
@@ -1035,7 +1018,7 @@ TEST(SortExec, TopSortHandlesNullableNumericKeys) {
         TMockColumns{},
         {{"k", MakeNullableType(TestTypes(), i64)}, {"payload", i64}},
         {batch});
-    auto plan = BuildSqlPlan(
+    auto plan = TryBuildSqlPlan(
         "SELECT k, payload FROM t ORDER BY k NULLS FIRST LIMIT 3", source);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
     auto optimized = ApplyTopSort(TestTypes(), *plan);

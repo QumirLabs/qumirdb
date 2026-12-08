@@ -8,6 +8,7 @@
 
 #include "plan_runner.h"
 #include "test_types.h"
+#include "test_util.h"
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/io/io.h>
 #include <qdb/plan/ops/source.h>
@@ -37,12 +38,6 @@ using namespace NQumir::NAst;
 
 namespace {
 
-
-TRowSet KeyValBatch(int64_t* keys, int64_t* vals, int64_t rows, std::vector<TColumn>& cols) {
-    cols = {TColumn{.Data = reinterpret_cast<char*>(keys)},
-            TColumn{.Data = reinterpret_cast<char*>(vals)}};
-    return TRowSet{.Columns = cols.data(), .ColumnCount = 2, .RowCount = rows, .RefCount = 1};
-}
 
 class TCountingFilterBindingFactory final : public IRuntimeFilterBindingFactory {
 public:

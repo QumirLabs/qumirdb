@@ -8,6 +8,7 @@
 
 #include "plan_runner.h"
 #include "test_types.h"
+#include "test_util.h"
 #include <qdb/exec/filter_exec.h>
 #include <qdb/exec/planner_helpers.h>
 #include <qdb/exec/project_exec.h>
@@ -111,14 +112,6 @@ std::unique_ptr<TTestRuntime> SqlPlan(
 
 
 } // namespace
-
-bool IsValid(const TColumn& column, int64_t row) {
-    if (!column.Mask) {
-        return true;
-    }
-    const int64_t bit = column.MaskBitOffset + row;
-    return ((column.Mask[bit / 8] >> (bit % 8)) & 1) != 0;
-}
 
 TEST(ProjectE2E, NamedStructProjectionFreezesItsFlattenedLayout) {
     auto i64 = TestTypes().MakeInteger();

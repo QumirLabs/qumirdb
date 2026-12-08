@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "mock_source.h"
 #include "test_types.h"
+#include "test_util.h"
 
 #include <qdb/io/parquet/source.h>
 #include <qdb/exec/planner_helpers.h>
@@ -35,6 +36,7 @@
 #include <parquet/arrow/writer.h>
 
 using NQdb::TStats;
+using NQdb::WriteParquet;
 using TColumnStats = NQdb::TStats::TColumnStats;
 
 namespace {
@@ -54,18 +56,6 @@ std::vector<uint64_t> Hist(std::initializer_list<T> values) {
         out.push_back(std::bit_cast<uint64_t>(v));
     }
     return out;
-}
-
-void WriteParquet(
-    const std::string& path,
-    std::shared_ptr<arrow::RecordBatch> batch,
-    int64_t rowGroupRows = 1024)
-{
-    auto outfile = arrow::io::FileOutputStream::Open(path).ValueOrDie();
-    auto table = arrow::Table::FromRecordBatches({batch}).ValueOrDie();
-    auto status = parquet::arrow::WriteTable(
-        *table, arrow::default_memory_pool(), outfile, rowGroupRows);
-    ASSERT_TRUE(status.ok()) << status.ToString();
 }
 
 } // namespace

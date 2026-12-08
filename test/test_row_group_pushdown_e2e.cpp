@@ -2,6 +2,8 @@
 #include "mock_source.h"
 
 #include "plan_runner.h"
+#include "sql_plan.h"
+#include "test_util.h"
 #include "test_types.h"
 
 #include <qdb/io/parquet/source.h>
@@ -38,34 +40,6 @@ void CheckArrow(const arrow::Status& status) {
         throw std::runtime_error(status.ToString());
     }
 }
-
-class TTempDir {
-public:
-    TTempDir() {
-        auto pattern =
-            (std::filesystem::temp_directory_path()
-                / "qdb-row-group-pushdown-XXXXXX").string();
-        std::vector<char> writable(pattern.begin(), pattern.end());
-        writable.push_back('\0');
-        const char* created = ::mkdtemp(writable.data());
-        if (!created) {
-            throw std::runtime_error("failed to create temporary directory");
-        }
-        Path_ = created;
-    }
-
-    ~TTempDir() {
-        std::error_code error;
-        std::filesystem::remove_all(Path_, error);
-    }
-
-    const std::filesystem::path& Path() const {
-        return Path_;
-    }
-
-private:
-    std::filesystem::path Path_;
-};
 
 void WriteFixture(const std::string& path, bool storeDecimalAsInteger = false) {
     arrow::Int64Builder id;
@@ -165,32 +139,18 @@ NQumir::TIntrusivePtr<TSourceOperator> FindSource(const TOperatorPtr& node) {
     return nullptr;
 }
 
-TOperatorPtr BuildSqlPlan(
+// The plan of `sql` over the tables `sources`, optimized without the cost-based passes.
+TOperatorPtr BuildOptimizedPlan(
     std::string_view sql,
     const std::unordered_map<std::string, ITable*>& sources)
 {
-    std::istringstream input{std::string(sql)};
-    NSql::TTokenStream tokens(input);
-    NSql::TParser parser(TestTypes());
-    auto parsed = parser.Parse(tokens);
-    if (!parsed) {
-        throw std::runtime_error(parsed.error().ToString());
-    }
-    auto plan = BuildPlan(TestTypes(), TestAnnotation(), *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
-        -> std::expected<TOperatorPtr, NQumir::TError>
-    {
-        return NQumir::MakeIntrusive<TSourceOperator>(types,
-            Borrow(*sources.at(std::string(table))), std::string(table));
-    });
-    if (!plan) {
-        throw std::runtime_error(plan.error().ToString());
-    }
-    ApplyPlanPasses(TestTypes(), *plan, {.EnableCbo = false, .Annotation = TestAnnotation()});
-    return *plan;
+    auto plan = BuildSqlPlan(sql, sources);
+    ApplyPlanPasses(TestTypes(), plan, {.EnableCbo = false, .Annotation = TestAnnotation()});
+    return plan;
 }
 
-TOperatorPtr BuildSqlPlan(std::string_view sql, TParquetFile& source) {
-    return BuildSqlPlan(sql, {{"t", &source}});
+TOperatorPtr BuildOptimizedPlan(std::string_view sql, TParquetFile& source) {
+    return BuildOptimizedPlan(sql, {{"t", &source}});
 }
 
 std::vector<int64_t> ReadIds(TTestRuntime& runtime) {
@@ -221,7 +181,7 @@ TRunResult RunQuery(
     bool autoTasks = false)
 {
     TParquetFile source(path);
-    auto plan = BuildSqlPlan(sql, source);
+    auto plan = BuildOptimizedPlan(sql, source);
     auto sourceOp = FindSource(plan);
     if (!sourceOp) {
         throw std::runtime_error("test plan has no parquet source");
@@ -411,7 +371,7 @@ TEST(RowGroupPushdownE2E, AutoJoinRunsWithUnequalSourceWidths) {
     WriteFixture(path);
     TParquetFile file(path);
     // The id filter prunes r to one row group, so the join inputs differ in width.
-    auto plan = BuildSqlPlan(
+    auto plan = BuildOptimizedPlan(
         "SELECT l.id FROM l JOIN r ON l.signed_value = r.signed_value "
         "WHERE r.id >= 2 AND r.id <= 3",
         {{"l", &file}, {"r", &file}});
