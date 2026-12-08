@@ -46,7 +46,7 @@ TKernelHeap::~TKernelHeap() {
 }
 
 TKernelHeap::TBlock* TKernelHeap::NewBlock(size_t size) noexcept {
-    // The source sits in the header's padding.
+    // The source keeps the header at 48 bytes with the 16-byte alignment on every platform.
     static_assert(sizeof(TBlock) == 48);
     if (size > std::numeric_limits<size_t>::max() - sizeof(TBlock)) {
         return nullptr;

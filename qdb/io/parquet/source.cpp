@@ -303,7 +303,7 @@ void TParquetFileData::Open()
     // That concurrency contract relies on a ReadableFile, disabled Arrow
     // pre-buffering, and lookup code that uses neither page-index nor bloom-
     // filter readers. Revisit sharing if any of those conditions changes.
-    auto infileResult = arrow::io::ReadableFile::Open(Path);
+    auto infileResult = arrow::io::ReadableFile::Open(Path, GetMemoryPool());
     if (!infileResult.ok()) {
         throw std::runtime_error(infileResult.status().ToString());
     }
@@ -320,7 +320,7 @@ void TParquetFileData::Open()
     auto status = builder
         .memory_pool(GetMemoryPool())
         ->properties(arrowProps)
-        ->Open(infile);
+        ->Open(infile, parquet::ReaderProperties(GetMemoryPool()));
     if (!status.ok()) {
         throw std::runtime_error(status.ToString());
     }

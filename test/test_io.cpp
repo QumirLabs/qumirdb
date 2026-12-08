@@ -134,6 +134,23 @@ TEST(IOTest, ParquetRoundtrip) {
     ASSERT_FALSE(source->Next(rowSet));
 }
 
+TEST(IOTest, ParquetReadsDoNotTouchArrowDefaultPoolUnderSystemAllocator) {
+    const std::string path = "/tmp/test_io_qdb_pool.parquet";
+    arrow::Int64Builder ids;
+    ASSERT_TRUE(ids.AppendValues({1, 2, 3}).ok());
+    WriteParquet(path, arrow::RecordBatch::Make(
+        arrow::schema({arrow::field("id", arrow::int64(), false)}), 3, {ids.Finish().ValueOrDie()}));
+
+    auto* pool = arrow::default_memory_pool();
+    const int64_t total = pool->total_bytes_allocated();
+    auto source = NQdb::TParquetFile(path).MakeSource();
+    TRowSet rowSet = {};
+    ASSERT_TRUE(source->Next(rowSet));
+    EXPECT_EQ(rowSet.RowCount, 3);
+    NQdb::Release(&rowSet);
+    EXPECT_EQ(pool->total_bytes_allocated(), total);
+}
+
 TEST(IOTest, NullsInColumn) {
     const std::string path = "/tmp/test_io_qdb_nulls.parquet";
 

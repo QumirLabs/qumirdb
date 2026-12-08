@@ -242,31 +242,45 @@ TEST(ExecutionContext, ArrowAllocatorTakesEveryBlockFromArrow) {
 #if defined(__linux__)
 
 TEST(ExecutionContext, GlobalExtentsSplitBestFitAndCoalesce) {
-    constexpr size_t mib = 1 << 20;
-    constexpr size_t guardBytes = 64 << 10;
-    auto* small = TKernelExtentCache::Allocate(mib, nullptr);
-    auto* middle = TKernelExtentCache::Allocate(guardBytes, nullptr);
-    auto* large = TKernelExtentCache::Allocate(2 * mib, nullptr);
-    auto* guard = TKernelExtentCache::Allocate(guardBytes, nullptr);
+    // Earlier tests leave free extents in the process arena. Every size here is far
+    // above anything they allocate, so the only free extent that can serve a request
+    // is the one this test carves itself (or the untouched tail of the arena).
+    constexpr size_t unit = size_t{64} << 20;
+    constexpr size_t guardBytes = unit / 4;
+    // The leading block keeps a small free extent of an earlier test from coalescing
+    // with the first hole.
+    auto* lead = static_cast<std::byte*>(TKernelExtentCache::Allocate(guardBytes, nullptr));
+    auto* small = static_cast<std::byte*>(TKernelExtentCache::Allocate(unit, nullptr));
+    auto* middle = static_cast<std::byte*>(TKernelExtentCache::Allocate(guardBytes, nullptr));
+    auto* large = static_cast<std::byte*>(TKernelExtentCache::Allocate(2 * unit, nullptr));
+    auto* guard = static_cast<std::byte*>(TKernelExtentCache::Allocate(guardBytes, nullptr));
+    ASSERT_NE(lead, nullptr);
     ASSERT_NE(small, nullptr);
     ASSERT_NE(middle, nullptr);
     ASSERT_NE(large, nullptr);
     ASSERT_NE(guard, nullptr);
-    TKernelExtentCache::Release(small, mib, nullptr);
-    TKernelExtentCache::Release(large, 2 * mib, nullptr);
+    EXPECT_EQ(small, lead + guardBytes);
+    EXPECT_EQ(middle, small + unit);
+    EXPECT_EQ(large, middle + guardBytes);
+    EXPECT_EQ(guard, large + 2 * unit);
+    TKernelExtentCache::Release(small, unit, nullptr);
+    TKernelExtentCache::Release(large, 2 * unit, nullptr);
 
-    auto* first = TKernelExtentCache::Allocate(3 * mib / 4, nullptr);
-    auto* rest = TKernelExtentCache::Allocate(mib / 4, nullptr);
+    // Best fit: the 1-unit hole serves both requests and is split.
+    auto* first = TKernelExtentCache::Allocate(3 * unit / 4, nullptr);
+    auto* rest = TKernelExtentCache::Allocate(unit / 4, nullptr);
     EXPECT_EQ(first, small);
-    EXPECT_EQ(rest, static_cast<std::byte*>(small) + 3 * mib / 4);
-    TKernelExtentCache::Release(first, 3 * mib / 4, nullptr);
-    TKernelExtentCache::Release(rest, mib / 4, nullptr);
+    EXPECT_EQ(rest, small + 3 * unit / 4);
+    TKernelExtentCache::Release(first, 3 * unit / 4, nullptr);
+    TKernelExtentCache::Release(rest, unit / 4, nullptr);
     TKernelExtentCache::Release(middle, guardBytes, nullptr);
 
-    auto* merged = TKernelExtentCache::Allocate(3 * mib + guardBytes, nullptr);
+    // Both holes and the guard between them coalesce into one extent.
+    auto* merged = TKernelExtentCache::Allocate(3 * unit + guardBytes, nullptr);
     EXPECT_EQ(merged, small);
-    TKernelExtentCache::Release(merged, 3 * mib + guardBytes, nullptr);
+    TKernelExtentCache::Release(merged, 3 * unit + guardBytes, nullptr);
     TKernelExtentCache::Release(guard, guardBytes, nullptr);
+    TKernelExtentCache::Release(lead, guardBytes, nullptr);
 }
 
 TEST(ExecutionContext, WorkerCachesLargeReturnsForTheNextTask) {
@@ -329,6 +343,27 @@ TEST(ExecutionContext, ExtentArrowPoolSplitsBuffersBySize) {
     EXPECT_GE(pool->max_memory(), before + small + 2 * large);
     EXPECT_EQ(pool->num_allocations(), allocations + 4);
     EXPECT_EQ(pool->total_bytes_allocated(), total + 2 * small + 3 * large);
+
+    // Zero size is a valid empty allocation.
+    uint8_t* empty = nullptr;
+    ASSERT_TRUE(pool->Allocate(0, &empty).ok());
+    pool->Free(empty, 0);
+    // An alignment above 64 is served by the system pool, not the arena.
+    uint8_t* aligned = nullptr;
+    ASSERT_TRUE(pool->Allocate(2 * large, 128, &aligned).ok());
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(aligned) % 128, 0);
+    EXPECT_EQ(system->bytes_allocated(), systemBefore + 2 * large);
+    pool->Free(aligned, 2 * large, 128);
+    EXPECT_EQ(system->bytes_allocated(), systemBefore);
+    // Growing inside the arena keeps the contents.
+    uint8_t* grown = nullptr;
+    ASSERT_TRUE(pool->Allocate(large, &grown).ok());
+    grown[large - 1] = 9;
+    ASSERT_TRUE(pool->Reallocate(large, 4 * large, &grown).ok());
+    EXPECT_EQ(grown[large - 1], 9);
+    EXPECT_EQ(system->bytes_allocated(), systemBefore);
+    pool->Free(grown, 4 * large);
+    EXPECT_EQ(pool->bytes_allocated(), before);
 }
 
 #endif
