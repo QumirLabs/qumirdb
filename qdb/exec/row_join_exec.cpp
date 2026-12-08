@@ -33,9 +33,8 @@ TRowJoinProcessor::TRowJoinProcessor(
 }
 
 TRowJoinProcessor::~TRowJoinProcessor() {
-    while (!ReadyOutput_.empty()) {
-        Release(&ReadyOutput_.front());
-        ReadyOutput_.pop_front();
+    if (HasProbed_) {
+        Release(&Probed_);
     }
     for (auto& batch : BuildBatches_) {
         Release(&batch);
@@ -98,12 +97,28 @@ bool TRowJoinProcessor::Dispatch(ERowJoinKernelOp op, TRowSet* batch, TArenaStat
     return Kernels_.Dispatch(&arena, &Table_, &Scratch_, &PairBuffer_, batch, RowJoinOp(op));
 }
 
-bool TRowJoinProcessor::DrainReadyOutput(TRowSet& rowSet) {
-    if (ReadyOutput_.empty()) {
+bool TRowJoinProcessor::EmitProbedMatches(TRowSet& rowSet) {
+    if (!HasProbed_) {
         return false;
     }
-    rowSet = ReadyOutput_.front();
-    ReadyOutput_.pop_front();
+    // One output batch per call, so the consumer reads it while it is cache-warm:
+    // materializing all matches of a multi-million-row lane-to-lane batch at once
+    // cost TPC-DS q78 SF100 2-5% (M5 Pro).
+    TRowSet out{};
+    const int64_t produced = Kernels_.Materialize(
+        &PairBuffer_, &Probed_, ProbedCursor_, RowJoinOutputBatchRows, &out);
+    if (produced <= 0) {
+        throw std::runtime_error("row join materialize failed");
+    }
+    AdoptKernelOwnedRowSet(out);
+    ProbedCursor_ += produced;
+    if (ProbedCursor_ >= PairBuffer_.Count) {
+        PairBuffer_.Count = 0;
+        Release(&Probed_);
+        Probed_ = {};
+        HasProbed_ = false;
+    }
+    rowSet = out;
     return true;
 }
 
@@ -168,23 +183,14 @@ void TRowJoinProcessor::ProbeBatch(TRowSet& batch) {
         Release(&batch);
         throw std::runtime_error("row join probe failed");
     }
-    // The pairs refer to this batch, so its matches are materialized before
-    // it is released.
-    int64_t cursor = 0;
-    while (cursor < PairBuffer_.Count) {
-        TRowSet out{};
-        const int64_t produced = Kernels_.Materialize(
-            &PairBuffer_, &batch, cursor, RowJoinOutputBatchRows, &out);
-        if (produced <= 0) {
-            Release(&batch);
-            throw std::runtime_error("row join materialize failed");
-        }
-        AdoptKernelOwnedRowSet(out);
-        ReadyOutput_.push_back(out);
-        cursor += produced;
+    if (PairBuffer_.Count == 0) {
+        Release(&batch);
+        return;
     }
-    PairBuffer_.Count = 0;
-    Release(&batch);
+    // The pairs refer to this batch: it lives until they are materialized.
+    Probed_ = batch;
+    ProbedCursor_ = 0;
+    HasProbed_ = true;
 }
 
 // The output of a SEMI/ANTI join is known only once the probe side has ended.
@@ -226,7 +232,7 @@ EJoinProcessorResult TRowJoinProcessor::Process(
 {
     TKernelHeapScope scope(StandaloneHeap_);
     EnsureInit();
-    if (DrainReadyOutput(output)) {
+    if (EmitProbedMatches(output)) {
         return EJoinProcessorResult::OK;
     }
     const TFetch& build = BuildSide_ == EJoinBuildSide::Left ? left : right;
@@ -252,7 +258,7 @@ EJoinProcessorResult TRowJoinProcessor::Process(
                 - Instrumentation_->InputPayloadBytes(batch, input));
         }
         ProbeBatch(batch);
-        if (DrainReadyOutput(output)) {
+        if (EmitProbedMatches(output)) {
             return EJoinProcessorResult::OK;
         }
     }
@@ -262,7 +268,7 @@ EJoinProcessorResult TRowJoinProcessor::Process(
     if (!PullProbeBatch(probe)) {
         return EJoinProcessorResult::NEED_DATA;
     }
-    if (DrainReadyOutput(output)) {
+    if (EmitProbedMatches(output)) {
         return EJoinProcessorResult::OK;
     }
     return ProbeDone_ ? Finish(output) : EJoinProcessorResult::NEED_DATA;

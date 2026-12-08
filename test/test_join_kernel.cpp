@@ -3416,6 +3416,94 @@ TEST_F(RowJoinProcessor, ReleasesHeldProbeBatchesWhenDestroyedBeforeTheBuild) {
     EXPECT_EQ(destroyed, 2);
 }
 
+// Two probe batches of 20,000 matching rows are held while the build side is not
+// ready. Each comes out as output batches of 16,384 and 3,616 rows, the second
+// batch only after all of the first.
+TEST_F(RowJoinProcessor, HeldProbeBatchesEmitTheirMatchesBatchByBatch) {
+    using namespace NQumir::NAst;
+    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
+    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}});
+    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}, {"rv", i64}});
+
+    constexpr int64_t rows = 40000;
+    constexpr int64_t probeBatchRows = rows / 2;
+    std::vector<int64_t> keys(rows);
+    std::vector<int64_t> rv(rows);
+    for (int64_t i = 0; i < rows; ++i) {
+        keys[i] = i;
+        rv[i] = 3 * i;
+    }
+    std::vector<TColumn> rcols = {
+        TColumn{.Data = reinterpret_cast<char*>(keys.data())},
+        TColumn{.Data = reinterpret_cast<char*>(rv.data())},
+    };
+    std::vector<std::vector<TColumn>> lcols = {
+        {TColumn{.Data = reinterpret_cast<char*>(keys.data())}},
+        {TColumn{.Data = reinterpret_cast<char*>(keys.data() + probeBatchRows)}},
+    };
+
+    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
+    TRowJoinProcessor processor(
+        compiler.CompileRowJoin(spec, /*buildIsLeft=*/false),
+        EJoinBuildSide::Right,
+        TestProbeHoldBytes);
+
+    size_t nextProbe = 0;
+    size_t probesBeforeBuild = 0;
+    int buildStep = 0;
+    bool buildFinished = false;
+    auto left = [&](TRowSet& rowSet) {
+        if (nextProbe == lcols.size()) {
+            return EJoinFetchResult::FINISHED;
+        }
+        probesBeforeBuild += buildFinished ? 0 : 1;
+        rowSet = TRowSet{
+            .Columns = lcols[nextProbe++].data(), .ColumnCount = 1, .RowCount = probeBatchRows, .RefCount = 1};
+        return EJoinFetchResult::OK;
+    };
+    auto right = [&](TRowSet& rowSet) {
+        if (buildStep < 4) {
+            ++buildStep;
+            return EJoinFetchResult::NO_DATA;
+        }
+        if (buildStep++ == 4) {
+            rowSet = TRowSet{.Columns = rcols.data(), .ColumnCount = 2, .RowCount = rows, .RefCount = 1};
+            return EJoinFetchResult::OK;
+        }
+        buildFinished = true;
+        return EJoinFetchResult::FINISHED;
+    };
+
+    std::vector<int64_t> batchRows;
+    std::vector<int64_t> got;
+    int64_t wrong = 0;
+    for (int calls = 0; calls < 100; ++calls) {
+        TRowSet out{};
+        const auto result = processor.Process(left, right, out);
+        if (result == EJoinProcessorResult::FINISHED) {
+            break;
+        }
+        if (result != EJoinProcessorResult::OK) {
+            continue;
+        }
+        const auto* c0 = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
+        const auto* c1 = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
+        const auto* c2 = reinterpret_cast<const int64_t*>(out.Columns[2].Data);
+        for (int64_t i = 0; i < out.RowCount; ++i) {
+            wrong += c0[i] != c1[i] || c2[i] != 3 * c1[i];
+            got.push_back(c0[i]);
+        }
+        batchRows.push_back(out.RowCount);
+        Release(&out);
+    }
+
+    EXPECT_EQ(probesBeforeBuild, 2u);
+    EXPECT_EQ(batchRows, (std::vector<int64_t>{16384, 3616, 16384, 3616}));
+    EXPECT_EQ(wrong, 0);
+    EXPECT_EQ(got, keys);
+}
+
 // A build side of 500,000 rows spans 31 arena blocks of 16,384 rows and fills
 // its 2^20-entry table to 0.48. Two million probe keys, three quarters of them
 // absent, meet about thirty entries whose salt matches a different key; the
