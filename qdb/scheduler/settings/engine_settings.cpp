@@ -246,8 +246,10 @@ TEngineConfigBuilder BuildEngineConfig() {
         "Where generated kernels run: llvm (native code), vm (the Qumir interpreter, "
         "experimental) or tpde (native code from TPDE, experimental, QDB_ENABLE_TPDE builds "
         "only, no JIT cache).");
-    b.Bool("extent_allocator", [](auto& s) -> auto& { return s.Scheduler.Scheduler.ExtentAllocator; },
-        "Take large kernel blocks from a process-wide extent arena instead of malloc (Linux only).");
+    b.Enum("allocator", NScheduler::KernelAllocatorNames, NScheduler::ParseKernelAllocator,
+        [](auto& s) -> auto& { return s.Scheduler.Scheduler.KernelAllocator; },
+        "Where large kernel blocks come from: malloc, or extent (a process-wide extent arena, "
+        "Linux only; malloc elsewhere).");
 
     b.Section("io");
     b.Enum("arrow_memory_pool", ArrowMemoryPoolNames, ParseArrowMemoryPool,

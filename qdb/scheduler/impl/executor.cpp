@@ -25,8 +25,9 @@ TSchedulerExecutor::TSchedulerExecutor(TSealedTaskGraph graph, TSettings setting
 {}
 
 bool TSchedulerExecutor::Run(std::string* error) {
+    const bool extentAllocator = Settings_.Scheduler.KernelAllocator == EKernelAllocator::Extent;
     if (Settings_.Scheduler.Mode == EExecutionMode::SingleThreadedScheduler) {
-        TSingleThreadedScheduler scheduler(Graph_, Settings_.Scheduler.ExtentAllocator);
+        TSingleThreadedScheduler scheduler(Graph_, extentAllocator);
         const bool ok = scheduler.Run(error);
         Stats_ = scheduler.Stats();
         return ok;
@@ -38,7 +39,7 @@ bool TSchedulerExecutor::Run(std::string* error) {
             Workers_,
             std::max<size_t>(Settings_.Scheduler.WorkerCount, 1),
             Settings_.Scheduler.ReadyQueueCapacity,
-            Settings_.Scheduler.ExtentAllocator);
+            extentAllocator);
         const bool ok = scheduler.Run(error);
         Stats_ = scheduler.Stats();
         return ok;

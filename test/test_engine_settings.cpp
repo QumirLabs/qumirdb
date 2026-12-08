@@ -47,8 +47,8 @@ TEST(EngineSettings, SchemaDefaultsAreTheDefaultsOfTheSettings) {
     EXPECT_EQ(config.GetString("jit", "cache_dir"), "");
     EXPECT_FALSE(config.GetBool("jit", "perf"));
     EXPECT_EQ(config.GetString("kernel", "backend"), "llvm");
-    EXPECT_FALSE(config.GetBool("kernel", "extent_allocator"));
-    EXPECT_FALSE(defaults.Scheduler.Scheduler.ExtentAllocator);
+    EXPECT_EQ(config.GetString("kernel", "allocator"), "malloc");
+    EXPECT_EQ(defaults.Scheduler.Scheduler.KernelAllocator, NScheduler::EKernelAllocator::Malloc);
     EXPECT_EQ(config.GetString("net", "poller"), "auto");
     EXPECT_EQ(config.GetInt("actors", "threads"), 3);
 }
@@ -133,7 +133,7 @@ TEST(EngineSettings, OverridesReachTheirFields) {
              "jit:cache_dir=/tmp/jit",
              "jit:perf=true",
              "kernel:backend=vm",
-             "kernel:extent_allocator=true",
+             "kernel:allocator=extent",
              "io:arrow_memory_pool=system",
              "transport:outbox_row_sets=3",
              "transport:outbox_bytes=4096",
@@ -172,7 +172,7 @@ TEST(EngineSettings, OverridesReachTheirFields) {
     EXPECT_EQ(settings.Scheduler.Jit.CacheDir, "/tmp/jit");
     EXPECT_TRUE(settings.Scheduler.Jit.Perf);
     EXPECT_EQ(settings.Scheduler.Kernel.Backend, EKernelBackend::Vm);
-    EXPECT_TRUE(settings.Scheduler.Scheduler.ExtentAllocator);
+    EXPECT_EQ(settings.Scheduler.Scheduler.KernelAllocator, NScheduler::EKernelAllocator::Extent);
     EXPECT_EQ(settings.ArrowMemoryPool, EArrowMemoryPool::System);
     EXPECT_EQ(settings.Scheduler.Transport.OutboxRowSets, 3u);
     EXPECT_EQ(settings.Scheduler.Transport.OutboxBytes, 4096u);

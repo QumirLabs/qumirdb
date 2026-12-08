@@ -309,7 +309,7 @@ struct TComputeActor : public IBehaviorActor {
         }
         Scheduler = std::make_unique<NScheduler::TThreadedScheduler>(
             Graph, Resources->Workers, SchedulerSettings.WorkerCount, SchedulerSettings.ReadyQueueCapacity,
-            SchedulerSettings.ExtentAllocator
+            SchedulerSettings.KernelAllocator == NScheduler::EKernelAllocator::Extent
         );
         SchedulerChannel = std::make_unique<NScheduler::TSchedulerChannel>(
             *Scheduler

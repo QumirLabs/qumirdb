@@ -40,6 +40,24 @@ inline std::optional<EScanSplitStrategy> ParseScanSplitStrategy(std::string_view
     return std::nullopt;
 }
 
+enum class EKernelAllocator {
+    Malloc = 0,
+    // Large blocks from the process-wide extent arena (Linux); malloc elsewhere.
+    Extent = 1,
+};
+
+inline constexpr std::string_view KernelAllocatorNames = "malloc, extent";
+
+inline std::optional<EKernelAllocator> ParseKernelAllocator(std::string_view name) {
+    if (name == "malloc") {
+        return EKernelAllocator::Malloc;
+    }
+    if (name == "extent") {
+        return EKernelAllocator::Extent;
+    }
+    return std::nullopt;
+}
+
 struct TSchedulerSettings {
     EExecutionMode Mode = EExecutionMode::ThreadedScheduler;
     // hardware_concurrency may be unknown (zero); always keep one worker.
@@ -47,9 +65,7 @@ struct TSchedulerSettings {
     size_t ReadyQueueCapacity = 1024;
     // Period of the compute actor's TComputeStatus to the query actor.
     size_t StatusPeriodMs = 1000;
-    // Large kernel blocks come from the process-wide extent arena (Linux);
-    // otherwise, and on other platforms, from malloc.
-    bool ExtentAllocator = false;
+    EKernelAllocator KernelAllocator = EKernelAllocator::Malloc;
 };
 
 // Flow control of one remote stream between qdbd nodes, in serialized bytes;
