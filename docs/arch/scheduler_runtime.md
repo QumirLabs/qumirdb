@@ -373,9 +373,9 @@ control, error recovery, and a placement policy. It does not need to find the
 aggregate keys again or change a single aggregate after worker placement.
 
 Runtime join filters use a query-scoped id in the logical join. For a join with
-an emitted filter, `LowerPlanToGraph` uses hash-shuffle tasks to build and apply
-it, including when there is only one lane and no partition redistribution. It
-asks an `IRuntimeFilterBindingFactory` for separate producer and probe endpoints.
+an emitted filter, `LowerPlanToGraph` builds it from each build lane before any
+exchange of the join, so the join can still keep the partitions of its inputs.
+It asks an `IRuntimeFilterBindingFactory` for separate producer and probe endpoints.
 The default local factory binds both to one `TRuntimeFilter`. A producer hands
 off a `TRuntimeFilterPartial` with its exact hashes. Exact sets are used up to
 16K distinct hashes; a larger contribution goes to the filter's Bloom filter of
@@ -388,7 +388,7 @@ in the task graph, like rowsets. Every worker must
 use the same join-key hash representation for filter publication and probing.
 
 Locally, each producer moves its contribution into a separate slot at input
-EOF, before waiting for buffered shuffle output to drain. The last producer
+EOF. The last producer
 merges the contributions and publishes immutable filter data with a release
 store; probes acquire it before reading. No merger mutex is needed. The shared
 Bloom supplies the result's storage; the Bloom words of other fragments are

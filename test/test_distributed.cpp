@@ -4292,7 +4292,6 @@ TEST(DistributedScheduler, SplitsEachShuffleLaneIntoOneStreamPerFragment) {
         ASSERT_EQ(sender.Routes.size(), partitions.at(lane->ExecutionSlot));
         ASSERT_EQ(relay.Routes.size(), sender.Routes.size());
         EXPECT_EQ(relay.Out.size(), cut.Relay->Outbound.size());
-        EXPECT_FALSE(relay.ProducedFilter);
         EXPECT_FALSE(relay.UseInputHash);
         for (size_t partition = 0; partition < relay.Routes.size(); ++partition) {
             EXPECT_EQ(relay.Routes[partition] != THashShuffleNode::NoRoute,
@@ -4495,8 +4494,8 @@ TEST(DistributedScheduler, SplitsRuntimeFiltersSoEveryProbeMergesEveryBuildLane)
             const auto& nodes = fragments[fragment].Nodes;
             for (uint32_t node = 0; node < nodes.size(); ++node) {
                 const auto& body = nodes[node].Body;
-                if (const auto* shuffle = std::get_if<THashShuffleNode>(&body)) {
-                    local += shuffle->ProducedFilter == filter;
+                if (const auto* build = std::get_if<TRuntimeFilterBuildNode>(&body)) {
+                    local += build->Filter == filter;
                 } else if (const auto* probe = std::get_if<TRuntimeFilterNode>(&body)) {
                     probes += probe->Filter == filter;
                 } else if (const auto* from = std::get_if<TRuntimeFilterSourceNode>(&body)) {

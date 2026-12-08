@@ -389,26 +389,26 @@ TEST(ExecPlanBuilder, LowererUsesInjectedRuntimeFilterBindings) {
         }
     }
     EXPECT_EQ(dependencies, 16u);
-    // The build shuffles publish into the table entry the filter tasks probe.
+    // The build lanes publish into the table entry the filter tasks probe.
     ASSERT_EQ(lowered.RuntimeFilterBindings.size(), 1u);
     EXPECT_EQ(lowered.RuntimeFilterBindings[0].Id, 17u);
     EXPECT_EQ(lowered.RuntimeFilterBindings[0].ProducerCount, 4u);
     const auto& nodes = lowered.Graph->Nodes();
     ASSERT_EQ(lowered.NodeSpecs.size(), nodes.size());
-    size_t buildShuffles = 0;
+    size_t buildLanes = 0;
     for (size_t i = 0; i < nodes.size(); ++i) {
         const auto& record = lowered.NodeSpecs[i];
         ASSERT_TRUE(record.has_value()) << nodes[i]->DebugKind;
-        if (nodes[i]->DebugLabel == "join-right-repartition") {
-            ++buildShuffles;
-            const auto& filter = std::get<NScheduler::THashShuffleNode>(record->Body).ProducedFilter;
-            ASSERT_TRUE(filter);
-            EXPECT_EQ(*filter, 0u);
+        if (const auto* build = std::get_if<NScheduler::TRuntimeFilterBuildNode>(&record->Body)) {
+            ++buildLanes;
+            EXPECT_EQ(build->Filter, 0u);
+            // The right side builds.
+            EXPECT_EQ(build->Hash.Entry, 1u);
         } else if (nodes[i]->DebugKind == "runtime-filter") {
             EXPECT_EQ(std::get<NScheduler::TRuntimeFilterNode>(record->Body).Filter, 0u);
         }
     }
-    EXPECT_EQ(buildShuffles, 4u);
+    EXPECT_EQ(buildLanes, 4u);
     auto exec = BuildExecPlan(lowered);
     ASSERT_TRUE(exec.has_value()) << exec.error();
     ASSERT_EQ(CountKind(*exec, EExecPlanNodeKind::RuntimeFilter), 1u);
@@ -1141,14 +1141,14 @@ size_t JoinLaneToLaneInputs(const NScheduler::TGraphSpec& spec)
     return LaneToLaneInputs<NScheduler::THashJoinNode, NScheduler::TRowJoinNode>(spec);
 }
 
-// Two partitions without runtime filters, which keep a join's own shuffles;
-// the rows must match the plan without any exchange.
+// Two partitions, without runtime filters by default; the rows must match the
+// plan without any exchange.
 std::vector<std::string> ExpectPartitionedQuery(
-    const std::string& sql, const std::function<void(const NScheduler::TGraphSpec&)>& checkSpec)
+    const std::string& sql, const std::function<void(const NScheduler::TGraphSpec&)>& checkSpec,
+    const TPlanPassOptions& passes = {.EnableCbo = false, .EnableRuntimeFilters = false})
 {
     auto settings = MultiSettings();
     settings.Aggregate.EnablePartial = false;
-    const TPlanPassOptions passes{.EnableCbo = false, .EnableRuntimeFilters = false};
     const auto rows = ExpectQueryFromSpec(sql, settings, false, checkSpec, passes);
     EXPECT_EQ(rows, ExpectQueryFromSpec(sql, SingleSettings(), false, [](const NScheduler::TGraphSpec&) {}, passes));
     return rows;
@@ -1386,7 +1386,9 @@ TEST(ExecPlanBuilder, JoinExchangesDifferentPartitionCounts) {
     EXPECT_EQ(built.Repartitions[3].Destinations, 2u);
 }
 
-TEST(ExecPlanBuilder, JoinPublishingRuntimeFilterKeepsItsShuffles) {
+// The build lanes of a runtime filter publish it before the join's exchange,
+// so a filtered join keeps the partitions of its inputs too.
+TEST(ExecPlanBuilder, JoinPublishingRuntimeFilterReusesPartitions) {
     TStatsSplitMockSource a(100'000'000, 50'000'000);
     TStatsSplitMockSource b(100'000'000, 50'000'000);
     TStatsSplitMockSource c(100'000'000, 50'000'000);
@@ -1394,10 +1396,32 @@ TEST(ExecPlanBuilder, JoinPublishingRuntimeFilterKeepsItsShuffles) {
     constexpr std::string_view sql = "SELECT a.k FROM a JOIN b ON a.k = b.k JOIN c ON a.k = c.k";
     EXPECT_EQ(Lower(sql, sources, MultiSettings(), {.EnableCbo = false, .EnableRuntimeFilters = false})
         .Repartitions.size(), 3u);
-    // The build side's shuffle builds the filter, so the second join shuffles
-    // its kept side too.
     EXPECT_EQ(Lower(sql, sources, MultiSettings(), {.EnableCbo = false, .ForceRuntimeFilters = true})
-        .Repartitions.size(), 4u);
+        .Repartitions.size(), 3u);
+}
+
+TEST(ExecPlanBuilder, JoinsPublishingRuntimeFiltersReusePartitions) {
+    const TPlanPassOptions filters{.EnableCbo = false, .ForceRuntimeFilters = true};
+    const auto chain = ExpectPartitionedQuery(
+        PartitionedSql("SELECT COUNT(*) AS n FROM", {
+            PartitionedA, "JOIN", PartitionedB, "ON ak = bk JOIN", PartitionedC, "ON ak = ck"}),
+        [](const NScheduler::TGraphSpec& spec) {
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 12u);
+            EXPECT_EQ(JoinLaneToLaneInputs(spec), 2u);
+            EXPECT_EQ(CountNodes<NScheduler::TRuntimeFilterBuildNode>(spec), 8u);
+        }, filters);
+    EXPECT_EQ(chain, (std::vector<std::string>{"65536", "n"}));
+    const auto both = ExpectPartitionedQuery(
+        PartitionedSql("SELECT COUNT(*) AS n FROM (SELECT ak FROM", {
+            PartitionedA, "JOIN", PartitionedB, "ON ak = bk) ab JOIN (SELECT ck FROM",
+            PartitionedC, "JOIN", PartitionedD, "ON ck = dk) cd ON ak = ck"}),
+        [](const NScheduler::TGraphSpec& spec) {
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 16u);
+            EXPECT_EQ(JoinLaneToLaneInputs(spec), 4u);
+            // Four scan lanes build each lower filter, two join lanes the top one.
+            EXPECT_EQ(CountNodes<NScheduler::TRuntimeFilterBuildNode>(spec), 10u);
+        }, filters);
+    EXPECT_EQ(both, (std::vector<std::string>{"262144", "n"}));
 }
 
 // The grouped cascade: a partial aggregate per scan lane, the shuffle, then
@@ -1589,7 +1613,7 @@ TEST(ExecPlanBuilder, KeylessInnerJoinWithAnEmptyInput) {
         "SELECT b.id, z.id AS zid FROM t b CROSS JOIN " + zero, false, 0);
 }
 
-// A forced runtime filter: the build shuffles of b publish it, and the filter
+// A forced runtime filter: the build lanes of b publish it, and the filter
 // tasks on the scan lanes of a wait for them, then pass the matching rows.
 void ExpectRuntimeFilterJoinFromSpec(NScheduler::EJoinTableKind table)
 {
@@ -1610,19 +1634,18 @@ void ExpectRuntimeFilterJoinFromSpec(NScheduler::EJoinTableKind table)
             size_t hashReuses = 0;
             for (uint32_t i = 0; i < spec.Nodes.size(); ++i) {
                 const auto& body = spec.Nodes[i].Body;
-                if (const auto* shuffle = std::get_if<NScheduler::THashShuffleNode>(&body)) {
-                    if (shuffle->ProducedFilter) {
-                        EXPECT_EQ(*shuffle->ProducedFilter, 0u);
-                        producers.push_back(i);
-                    }
+                if (const auto* build = std::get_if<NScheduler::TRuntimeFilterBuildNode>(&body)) {
+                    EXPECT_EQ(build->Filter, 0u);
+                    producers.push_back(i);
+                } else if (const auto* shuffle = std::get_if<NScheduler::THashShuffleNode>(&body)) {
                     hashReuses += shuffle->UseInputHash;
                 } else if (std::holds_alternative<NScheduler::TRuntimeFilterNode>(body)) {
                     filters.push_back(i);
                 }
             }
             EXPECT_EQ(producers.size(), 4u);
-            // The probe shuffles reuse the hashes of the filter tasks.
-            EXPECT_EQ(hashReuses, 4u);
+            // The shuffles of both sides reuse the hashes of the filter tasks.
+            EXPECT_EQ(hashReuses, 8u);
             ASSERT_EQ(filters.size(), 4u);
             std::vector<std::pair<uint32_t, uint32_t>> expectedDependencies;
             for (const auto producer : producers) {

@@ -754,12 +754,11 @@ TEST(GraphSpec, RuntimeFilterRecordsAndTableRoundTrip)
         .Hash = {.Kernel = 5, .Entry = 1, .KeyColumns = {2, 0}},
         .Filter = 1,
     }));
-    spec.Nodes.push_back(Node("hash-shuffle", "join-right-repartition", THashShuffleNode{
+    spec.Nodes.push_back(Node("runtime-filter-build", "runtime-filter-build 3", TRuntimeFilterBuildNode{
         .In = {2, 1},
-        .Out = {{3, 0}},
-        .Hash = TJoinHashPlanData{.Kernel = 5, .Entry = 1, .KeyColumns = {0}},
-        .InputLayouts = {{.Width = 8}},
-        .ProducedFilter = 0,
+        .Out = {3, 0},
+        .Hash = {.Kernel = 5, .Entry = 0, .KeyColumns = {1}},
+        .Filter = 0,
         .KeyRanges = true,
     }));
     spec.Nodes.push_back(Node("runtime-filter-sink", "", TRuntimeFilterSinkNode{.Filter = 1}));
@@ -794,11 +793,13 @@ TEST(GraphSpec, RuntimeFilterRecordsAndTableRoundTrip)
     EXPECT_EQ(filter.Hash.KeyColumns, (std::vector<int64_t>{2, 0}));
     EXPECT_EQ(filter.Filter, 1u);
 
-    const auto& shuffle = std::get<THashShuffleNode>(back.Nodes[1].Body);
-    ASSERT_TRUE(shuffle.ProducedFilter);
-    EXPECT_EQ(*shuffle.ProducedFilter, 0u);
-    EXPECT_TRUE(shuffle.KeyRanges);
-    EXPECT_FALSE(shuffle.UseInputHash);
+    const auto& build = std::get<TRuntimeFilterBuildNode>(back.Nodes[1].Body);
+    EXPECT_EQ(build.In.Lane, 1u);
+    EXPECT_EQ(build.Out.Connection, 3u);
+    EXPECT_EQ(build.Hash.Entry, 0u);
+    EXPECT_EQ(build.Hash.KeyColumns, (std::vector<int64_t>{1}));
+    EXPECT_EQ(build.Filter, 0u);
+    EXPECT_TRUE(build.KeyRanges);
 }
 
 TEST(GraphSpec, MaterializedGraphMatchesHandBuiltGraph)
@@ -984,8 +985,13 @@ TEST(GraphSpec, RejectsInvalidSpecs)
     EXPECT_THROW(MaterializeGraph(spec, &sink, slots), std::runtime_error);
     spec.RuntimeFilterKernel = 0;
     EXPECT_NO_THROW(MaterializeGraph(spec, &sink, slots));
-    spec.Nodes[1].Body = THashShuffleNode{.In = {0, 0}, .Out = {{1, 0}}, .ProducedFilter = 1};
+    spec.Nodes[1].Body = TRuntimeFilterBuildNode{.In = {0, 0}, .Out = {1, 0}, .Filter = 1};
     EXPECT_THROW(MaterializeGraph(spec, &sink, slots), std::runtime_error);
+    spec.Nodes[1].Body = TRuntimeFilterBuildNode{.In = {0, 0}, .Out = {1, 0}};
+    {
+        const auto graph = MaterializeGraph(spec, &sink, slots);
+        EXPECT_TRUE(dynamic_cast<TRuntimeFilterBuildTask*>(graph->Nodes()[1]->Task));
+    }
     spec.Nodes[1].Body = TRuntimeFilterNode{.In = {0, 0}, .Out = {1, 0}, .Filter = 1};
     EXPECT_THROW(MaterializeGraph(spec, &sink, slots), std::runtime_error);
     spec.Nodes[1].Body = TRuntimeFilterNode{.In = {0, 0}, .Out = {1, 0}};

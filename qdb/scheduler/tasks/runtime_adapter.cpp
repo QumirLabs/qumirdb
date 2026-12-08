@@ -519,6 +519,82 @@ ETaskResult TRuntimeFilterTask::Execute() {
     return ETaskResult::OK;
 }
 
+TRuntimeFilterBuildTask::TRuntimeFilterBuildTask(
+    std::shared_ptr<const TRuntimeFilterBuildCode> code,
+    TInputPort input,
+    TOutputPort output)
+    : Code_(std::move(code))
+    , Input_(input)
+    , Output_(output)
+{}
+
+TRuntimeFilterBuildTask::~TRuntimeFilterBuildTask() {
+    if (HasInput_) {
+        Release(&CurrentInput_);
+    }
+}
+
+TRuntimeFilterBuilder TRuntimeFilterBuildTask::MakeBuilder() const
+{
+    auto builder = Code_->Producer->MakeBuilder();
+    // A lane without rows still sizes its ranges: no ranges would leave the
+    // merged filter without any.
+    builder.KeyRanges().resize(Code_->KeyRangeKeys);
+    return builder;
+}
+
+ETaskResult TRuntimeFilterBuildTask::Execute() {
+    if (OutputFinished_) {
+        return ETaskResult::FINISHED;
+    }
+    if (!HasInput_) {
+        TRowSet input{};
+        const auto fetch = Input_.Fetch(input);
+        if (fetch == EFetchResult::NO_DATA) {
+            return ETaskResult::NEED_DATA;
+        }
+        if (fetch == EFetchResult::FINISHED) {
+            auto builder = Builder_ ? std::move(*Builder_) : MakeBuilder();
+            Code_->Producer->FinishProducer(std::move(builder).TakePartial());
+            Builder_.reset();
+            OutputFinished_ = true;
+            Output_.Finish();
+            return ETaskResult::FINISHED;
+        }
+        const size_t rows = static_cast<size_t>(input.RowCount);
+        auto data = std::make_unique<TRuntimeFilterRowSetData>();
+        data->Hashes.resize(rows);
+        if (!Code_->Hash(&input, data->Hashes.data())) {
+            throw std::runtime_error("runtime filter build hash kernel failed");
+        }
+        if (!Builder_) {
+            Builder_.emplace(MakeBuilder());
+        }
+        Builder_->Add(data->Hashes, input.Selection
+            ? std::span<const uint8_t>(input.Selection, rows)
+            : std::span<const uint8_t>{});
+        static_assert(sizeof(TRuntimeFilterKeyRange) == 2 * sizeof(int64_t));
+        if (Code_->KeyRange
+            && !Code_->KeyRange(&input, reinterpret_cast<int64_t*>(Builder_->KeyRanges().data())))
+        {
+            throw std::runtime_error("runtime filter build key-range kernel failed");
+        }
+        data->Input = input;
+        CurrentInput_ = input;
+        CurrentInput_.Hash = data->Hashes.data();
+        CurrentInput_.Destroy = DestroyRuntimeFilterRowSet;
+        CurrentInput_.Private = data.release();
+        CurrentInput_.RefCount = 1;
+        HasInput_ = true;
+    }
+    if (!Output_.Push(std::move(CurrentInput_))) {
+        return ETaskResult::BLOCKED_OUTPUT;
+    }
+    CurrentInput_ = {};
+    HasInput_ = false;
+    return ETaskResult::OK;
+}
+
 namespace {
 
 // A lane retired without finishing was abandoned (see Retire), maybe before it
@@ -1014,15 +1090,6 @@ ETaskResult THashShuffleTask::Execute() {
     if (fetch == EFetchResult::FINISHED) {
         if (!InputFinished_) {
             InputFinished_ = true;
-            if (Code_->ProducedFilter) {
-                // All input keys have been collected. Publish before waiting
-                // for buffered output, which cannot change this contribution.
-                auto builder = FilterBuilder_
-                    ? std::move(*FilterBuilder_)
-                    : MakeFilterBuilder();
-                Code_->ProducedFilter->FinishProducer(std::move(builder).TakePartial());
-                FilterBuilder_.reset();
-            }
             // A tail would keep the slack of its buffers in a consumer that
             // retains its input.
             for (size_t dst = 0; dst < Open_.size(); ++dst) {
@@ -1141,35 +1208,6 @@ std::shared_ptr<uint64_t> THashShuffleTask::ComputeHashes(
     return std::shared_ptr<uint64_t>(hashes, hashes.get());
 }
 
-TRuntimeFilterBuilder THashShuffleTask::MakeFilterBuilder() const
-{
-    auto builder = Code_->ProducedFilter->MakeBuilder();
-    // A lane without rows still sizes its ranges: no ranges would leave the
-    // merged filter without any.
-    builder.KeyRanges().resize(Code_->KeyRangeKeys);
-    return builder;
-}
-
-void THashShuffleTask::AccumulateFilter(
-    TRowSet& rowSet, std::span<const uint64_t> hashes)
-{
-    if (!Code_->ProducedFilter) {
-        return;
-    }
-    if (!FilterBuilder_) {
-        FilterBuilder_.emplace(MakeFilterBuilder());
-    }
-    FilterBuilder_->Add(hashes, rowSet.Selection
-        ? std::span<const uint8_t>(rowSet.Selection, hashes.size())
-        : std::span<const uint8_t>{});
-    static_assert(sizeof(TRuntimeFilterKeyRange) == 2 * sizeof(int64_t));
-    if (Code_->KeyRange
-        && !Code_->KeyRange(&rowSet, reinterpret_cast<int64_t*>(FilterBuilder_->KeyRanges().data())))
-    {
-        throw std::runtime_error("hash shuffle key-range kernel failed");
-    }
-}
-
 // Called on the first batch: the qdbd partitioner builds relay tasks without
 // code, so the constructor does not read it.
 void THashShuffleTask::Prepare() {
@@ -1204,7 +1242,7 @@ void THashShuffleTask::Scatter(TRowSet& rowSet) {
 }
 
 bool THashShuffleTask::ManyToOne() const {
-    return Outputs_.size() == 1 && Code_->Routes.empty() && !Code_->ProducedFilter;
+    return Outputs_.size() == 1 && Code_->Routes.empty();
 }
 
 void THashShuffleTask::ForwardInput(const std::shared_ptr<TRowSet>& input) {
@@ -1264,7 +1302,6 @@ void THashShuffleTask::ScatterCopies(const std::shared_ptr<TRowSet>& input) {
             hashes = Hashes_.data();
         }
         const std::span<const uint64_t> hashValues(hashes, rows);
-        AccumulateFilter(*input, hashValues);
         // Each output then gathers its rows from the batch while it is hot. A
         // radix scatter through a per-row output array was 5-15% slower on
         // sparse batches, 14% faster on dense ones at P=32 (Apple M5).
@@ -1449,7 +1486,6 @@ void THashShuffleTask::ScatterViews(const std::shared_ptr<TRowSet>& input) {
 
     auto hashes = ComputeHashes(input);
     const std::span<const uint64_t> hashValues(hashes.get(), input->RowCount);
-    AccumulateFilter(*input, hashValues);
     std::vector<std::vector<uint8_t>> selections(outputs);
     std::vector<size_t> counts(outputs, 0);
     RouteRows(*input, hashValues, [&](size_t row, size_t output) {
@@ -1523,6 +1559,11 @@ void TRuntimeFilterTask::ConfigureInstrumentation(TTaskInstrumentationSetup& set
     setup.Output(Output_);
 }
 
+void TRuntimeFilterBuildTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
+    setup.Input(Input_);
+    setup.Output(Output_);
+}
+
 void TUnaryTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
     setup.Input(Input_);
     setup.Output(Output_);
@@ -1577,6 +1618,10 @@ bool TSourceTask::RebindPort(const TPortRebind& rebind) {
 }
 
 bool TRuntimeFilterTask::RebindPort(const TPortRebind& rebind) {
+    return rebind.Apply(Input_) || rebind.Apply(Output_);
+}
+
+bool TRuntimeFilterBuildTask::RebindPort(const TPortRebind& rebind) {
     return rebind.Apply(Input_) || rebind.Apply(Output_);
 }
 

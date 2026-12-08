@@ -1628,69 +1628,65 @@ TEST(SchedulerRuntimeAdapter, HashShuffleTaskBatchesRowsUntilFinish) {
     EXPECT_EQ(destroyCount.load(std::memory_order_relaxed), 2);
 }
 
-TEST_F(SchedulerRuntimeFilter, PublishesRuntimeFilterBeforeBufferedOutputDrains) {
+// Stands in for the hash kernel over one i64 column: the hash is the value,
+// and an unselected row gets none.
+bool HashSelectedValues(TRowSet* batch, uint64_t* hashes) {
+    auto* values = reinterpret_cast<int64_t*>(batch->Columns[0].Data);
+    for (int64_t row = 0; row < batch->RowCount; ++row) {
+        if (!batch->Selection || batch->Selection[row] != 0) {
+            hashes[row] = static_cast<uint64_t>(values[row]);
+        }
+    }
+    return true;
+}
+
+// A build lane passes its rows on with their hashes and publishes its partial
+// at its input end.
+TEST_F(SchedulerRuntimeFilter, RuntimeFilterBuildPublishesAtItsInputEnd) {
     std::atomic<int> destroyCount = 0;
     TOneToOneConnection input(1);
-    TShuffleOutputs output(1, 1);
+    TOneToOneConnection output(1);
     ASSERT_TRUE(input.Push(0, MakeInt64RowSet({11, 22}, &destroyCount)));
     input.Finish(0);
-    ASSERT_TRUE(output[0].Push(0, MakeRowSet(1, &destroyCount)));
-
-    const std::vector<TValueLayout> layouts = {{.Width = 8}};
-    auto code = std::make_shared<THashShuffleCode>(
-        [](TRowSet* batch, uint64_t* hashes) {
-            auto* values = reinterpret_cast<int64_t*>(batch->Columns[0].Data);
-            for (int64_t row = 0; row < batch->RowCount; ++row) {
-                hashes[row] = static_cast<uint64_t>(values[row]);
-            }
-            return true;
-        }, layouts, 16, 64, 1024 * 1024);
+    ASSERT_TRUE(output.Push(0, MakeRowSet(1, &destroyCount)));
     auto filter = std::make_shared<TRuntimeFilter>(Context_);
-    code->ProducedFilter = filter;
-    THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
+    TRuntimeFilterBuildTask task(
+        std::make_shared<TRuntimeFilterBuildCode>(TRuntimeFilterBuildCode{.Hash = HashSelectedValues, .Producer = filter}),
+        TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
 
+    EXPECT_EQ(task.Execute(), ETaskResult::BLOCKED_OUTPUT);
+    TRowSet out{};
+    ASSERT_EQ(output.Fetch(0, out), EFetchResult::OK);
+    Release(&out);
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_FALSE(filter->Ready());
-    EXPECT_EQ(task.Execute(), ETaskResult::BLOCKED_OUTPUT);
+    EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
     ASSERT_TRUE(filter->Ready());
     EXPECT_TRUE(NTest::RuntimeFilterMayContain(*filter, 11));
     EXPECT_TRUE(NTest::RuntimeFilterMayContain(*filter, 22));
     EXPECT_EQ(filter->StatsSnapshot().BuildRows, 2u);
 
-    TRowSet out{};
-    ASSERT_EQ(output[0].Fetch(0, out), EFetchResult::OK);
+    ASSERT_EQ(output.Fetch(0, out), EFetchResult::OK);
+    ASSERT_NE(out.Hash, nullptr);
+    EXPECT_EQ(std::vector<uint64_t>(out.Hash, out.Hash + out.RowCount), (std::vector<uint64_t>{11, 22}));
     Release(&out);
-    EXPECT_EQ(task.Execute(), ETaskResult::OK);
-    EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
-    EXPECT_EQ(filter->StatsSnapshot().BuildRows, 2u);
-    ASSERT_EQ(output[0].Fetch(0, out), EFetchResult::OK);
-    Release(&out);
-    EXPECT_EQ(output[0].Fetch(0, out), EFetchResult::FINISHED);
+    EXPECT_EQ(output.Fetch(0, out), EFetchResult::FINISHED);
     EXPECT_EQ(destroyCount.load(), 2);
 }
 
-// A build lane at its input end with its output still full: the runtime filter
-// sink already sends, though the lane cannot finish yet.
-TEST_F(SchedulerRuntimeFilter, FilterSinkSendsBeforeItsBuildLaneDrains) {
+// The runtime filter sink sends the partial of its build lane once the lane has
+// published it.
+TEST_F(SchedulerRuntimeFilter, FilterSinkSendsOnceItsBuildLanePublishes) {
     std::atomic<int> destroyCount = 0;
     TOneToOneConnection input(1);
-    TShuffleOutputs output(1, 1);
+    TOneToOneConnection output(1);
     ASSERT_TRUE(input.Push(0, MakeInt64RowSet({11, 22}, &destroyCount)));
     input.Finish(0);
-    ASSERT_TRUE(output[0].Push(0, MakeRowSet(1, &destroyCount)));
-    const std::vector<TValueLayout> layouts = {{.Width = 8}};
-    auto code = std::make_shared<THashShuffleCode>(
-        [](TRowSet* batch, uint64_t* hashes) {
-            auto* values = reinterpret_cast<int64_t*>(batch->Columns[0].Data);
-            for (int64_t row = 0; row < batch->RowCount; ++row) {
-                hashes[row] = static_cast<uint64_t>(values[row]);
-            }
-            return true;
-        }, layouts, 16, 64, 1024 * 1024);
     auto filter = std::make_shared<TRuntimeFilter>(Context_);
     auto lanes = std::make_shared<TRuntimeFilterExport>(filter, /*forward=*/false, /*producers=*/1);
-    code->ProducedFilter = lanes;
-    THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
+    TRuntimeFilterBuildTask task(
+        std::make_shared<TRuntimeFilterBuildCode>(TRuntimeFilterBuildCode{.Hash = HashSelectedValues, .Producer = lanes}),
+        TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
     TTaskNode lane;
     TTaskNode node;
     std::vector<TTaskEdge> edges;
@@ -1705,7 +1701,8 @@ TEST_F(SchedulerRuntimeFilter, FilterSinkSendsBeforeItsBuildLaneDrains) {
     lane.State.store(ETaskState::Running);
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_FALSE(sink.TryNotifyDependency());
-    EXPECT_EQ(task.Execute(), ETaskResult::BLOCKED_OUTPUT);
+    EXPECT_EQ(sink.Execute(), ETaskResult::NEED_DATA);
+    EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
     // The scheduler notifies the lane's dependency consumers after this run.
     EXPECT_TRUE(sink.TryNotifyDependency());
     EXPECT_EQ(sink.Execute(), ETaskResult::FINISHED);
@@ -1714,25 +1711,9 @@ TEST_F(SchedulerRuntimeFilter, FilterSinkSendsBeforeItsBuildLaneDrains) {
     EXPECT_EQ(sent[0].BuildRows, 2u);
 
     TRowSet out{};
-    ASSERT_EQ(output[0].Fetch(0, out), EFetchResult::OK);
+    ASSERT_EQ(output.Fetch(0, out), EFetchResult::OK);
     Release(&out);
-    EXPECT_EQ(task.Execute(), ETaskResult::OK);
-    EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
-    ASSERT_EQ(output[0].Fetch(0, out), EFetchResult::OK);
-    Release(&out);
-    EXPECT_EQ(destroyCount.load(), 2);
-}
-
-// Stands in for the hash kernel over one i64 column: the hash is the value,
-// and an unselected row gets none.
-bool HashSelectedValues(TRowSet* batch, uint64_t* hashes) {
-    auto* values = reinterpret_cast<int64_t*>(batch->Columns[0].Data);
-    for (int64_t row = 0; row < batch->RowCount; ++row) {
-        if (!batch->Selection || batch->Selection[row] != 0) {
-            hashes[row] = static_cast<uint64_t>(values[row]);
-        }
-    }
-    return true;
+    EXPECT_EQ(destroyCount.load(), 1);
 }
 
 // The only reader of a build lane stops at once, like a satisfied LIMIT, so the
@@ -1761,10 +1742,10 @@ TEST_F(SchedulerRuntimeFilter, FilterSinkSendsPassAllWhenItsBuildLaneIsAbandoned
             }),
             std::make_shared<TSourceState>(TSourceState{.Next = 1, .End = 4}),
             TOutputPort{.Connection = &in}));
-        auto code = std::make_shared<THashShuffleCode>(HashSelectedValues);
-        code->ProducedFilter = lanes;
-        auto& lane = graph.AddOwnedNode(std::make_unique<THashShuffleTask>(
-            code, TInputPort{.Connection = &in}, std::vector<TOutputPort>{TOutputPort{.Connection = &gather}}));
+        auto& lane = graph.AddOwnedNode(std::make_unique<TRuntimeFilterBuildTask>(
+            std::make_shared<TRuntimeFilterBuildCode>(TRuntimeFilterBuildCode{
+                .Hash = HashSelectedValues, .Producer = lanes}),
+            TInputPort{.Connection = &in}, TOutputPort{.Connection = &gather}));
         auto& stop = graph.AddOwnedNode(std::make_unique<TBlockingTask>(
             std::make_shared<TBlockingCode>([](ITaskState&, TInputPort&, TRowSet&) {
                 return ETaskResult::FINISHED;
@@ -2212,8 +2193,8 @@ TEST(SchedulerRuntimeAdapter, HashShuffleCancellationReleasesInputOwners) {
 
 // Two batches with sparse selections, repartitioned by value parity. The slot
 // of an unselected row holds no hash: a shuffle that read it would route the
-// row and add the slot's value to the filter.
-TEST_F(SchedulerRuntimeFilter, HashShuffleReadsHashesOfSelectedRowsOnly) {
+// row.
+TEST(SchedulerRuntimeAdapter, HashShuffleReadsHashesOfSelectedRowsOnly) {
     std::atomic<int> destroyCount = 0;
     TOneToOneConnection input(2);
     TShuffleOutputs output(4, 2);
@@ -2231,8 +2212,6 @@ TEST_F(SchedulerRuntimeFilter, HashShuffleReadsHashesOfSelectedRowsOnly) {
     const std::vector<TValueLayout> layouts = {{.Width = 8}};
     auto code = std::make_shared<THashShuffleCode>(
         HashSelectedValues, layouts, 16, 64, 1024 * 1024);
-    auto filter = std::make_shared<TRuntimeFilter>(Context_);
-    code->ProducedFilter = filter;
     THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
 
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
@@ -2245,7 +2224,42 @@ TEST_F(SchedulerRuntimeFilter, HashShuffleReadsHashesOfSelectedRowsOnly) {
     const auto odd = FetchSelectedRows(output[1], 0);
     EXPECT_EQ(odd.Values, (std::vector<int64_t>{21, 3}));
     EXPECT_EQ(odd.Hashes, (std::vector<uint64_t>{21, 3}));
+    EXPECT_EQ(destroyCount.load(), 2);
+}
 
+// A build lane adds only the hashes of selected rows, none of a batch whose
+// selection is empty, and passes the rows on with their selection.
+TEST_F(SchedulerRuntimeFilter, RuntimeFilterBuildAddsHashesOfSelectedRowsOnly) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(3);
+    TOneToOneConnection output(3);
+    std::vector<uint8_t> firstSelection = {0xff, 0, 1, 0, 2};
+    std::vector<uint8_t> secondSelection = {0, 0, 1, 0xff};
+    std::vector<uint8_t> emptySelection = {0, 0, 0};
+    auto first = MakeInt64RowSet({12, 13, 2, 5, 21}, &destroyCount);
+    first.Selection = firstSelection.data();
+    auto second = MakeInt64RowSet({7, 9, 4, 3}, &destroyCount);
+    second.Selection = secondSelection.data();
+    auto empty = MakeInt64RowSet({6, 8, 10}, &destroyCount);
+    empty.Selection = emptySelection.data();
+    ASSERT_TRUE(input.Push(0, std::move(first)));
+    ASSERT_TRUE(input.Push(0, std::move(second)));
+    ASSERT_TRUE(input.Push(0, std::move(empty)));
+    input.Finish(0);
+    auto filter = std::make_shared<TRuntimeFilter>(Context_);
+    TRuntimeFilterBuildTask task(
+        std::make_shared<TRuntimeFilterBuildCode>(TRuntimeFilterBuildCode{
+            .Hash = HashSelectedValues, .Producer = filter}),
+        TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
+
+    for (int batch = 0; batch < 3; ++batch) {
+        EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    }
+    EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
+
+    const auto rows = FetchSelectedRows(output, 0);
+    EXPECT_EQ(rows.Values, (std::vector<int64_t>{12, 2, 21, 4, 3}));
+    EXPECT_EQ(rows.Hashes, (std::vector<uint64_t>{12, 2, 21, 4, 3}));
     ASSERT_TRUE(filter->Ready());
     const auto stats = filter->StatsSnapshot();
     EXPECT_EQ(stats.BuildRows, 5u);
@@ -2253,13 +2267,13 @@ TEST_F(SchedulerRuntimeFilter, HashShuffleReadsHashesOfSelectedRowsOnly) {
     for (uint64_t key : {12, 2, 21, 4, 3}) {
         EXPECT_TRUE(NTest::RuntimeFilterMayContain(*filter, key)) << key;
     }
-    for (uint64_t key : {0, 13, 5, 7, 9}) {
+    for (uint64_t key : {0, 13, 5, 7, 9, 6, 8, 10}) {
         EXPECT_FALSE(NTest::RuntimeFilterMayContain(*filter, key)) << key;
     }
-    EXPECT_EQ(destroyCount.load(), 2);
+    EXPECT_EQ(destroyCount.load(), 3);
 }
 
-TEST_F(SchedulerRuntimeFilter, HashShuffleDropsBatchWithEmptySelection) {
+TEST(SchedulerRuntimeAdapter, HashShuffleDropsBatchWithEmptySelection) {
     std::atomic<int> destroyCount = 0;
     TOneToOneConnection input(1);
     TShuffleOutputs output(2, 2);
@@ -2271,8 +2285,6 @@ TEST_F(SchedulerRuntimeFilter, HashShuffleDropsBatchWithEmptySelection) {
     input.Finish(0);
 
     auto code = std::make_shared<THashShuffleCode>(HashSelectedValues);
-    auto filter = std::make_shared<TRuntimeFilter>(Context_);
-    code->ProducedFilter = filter;
     THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
 
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
@@ -2280,8 +2292,6 @@ TEST_F(SchedulerRuntimeFilter, HashShuffleDropsBatchWithEmptySelection) {
 
     EXPECT_TRUE(FetchSelectedRows(output[0], 0).Values.empty());
     EXPECT_TRUE(FetchSelectedRows(output[1], 0).Values.empty());
-    ASSERT_TRUE(filter->Ready());
-    EXPECT_EQ(filter->StatsSnapshot().BuildRows, 0u);
     EXPECT_EQ(destroyCount.load(), 1);
 }
 
