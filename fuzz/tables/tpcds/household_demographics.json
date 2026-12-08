@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (hd_demo_sk i32) (hd_income_band_sk <named Nullable [i32]>) (hd_buy_potential <named Nullable [string]>) (hd_dep_count <named Nullable [i32]>) (hd_vehicle_count <named Nullable [i32]>)>"
+}

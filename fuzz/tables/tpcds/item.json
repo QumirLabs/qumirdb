@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (i_item_sk i32) (i_item_id string) (i_rec_start_date <named Nullable [i32]>) (i_rec_end_date <named Nullable [i32]>) (i_item_desc <named Nullable [string]>) (i_current_price <named Nullable [f64]>) (i_wholesale_cost <named Nullable [f64]>) (i_brand_id <named Nullable [i32]>) (i_brand <named Nullable [string]>) (i_class_id <named Nullable [i32]>) (i_class <named Nullable [string]>) (i_category_id <named Nullable [i32]>) (i_category <named Nullable [string]>) (i_manufact_id <named Nullable [i32]>) (i_manufact <named Nullable [string]>) (i_size <named Nullable [string]>) (i_formulation <named Nullable [string]>) (i_color <named Nullable [string]>) (i_units <named Nullable [string]>) (i_container <named Nullable [string]>) (i_manager_id <named Nullable [i32]>) (i_product_name <named Nullable [string]>)>"
+}

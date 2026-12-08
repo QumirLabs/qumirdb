@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (ps_partkey i32) (ps_suppkey i32) (ps_availqty i32) (ps_supplycost f64) (ps_comment string)>"
+}

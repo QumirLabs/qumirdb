@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (t_time_sk i32) (t_time_id string) (t_time i32) (t_hour <named Nullable [i32]>) (t_minute <named Nullable [i32]>) (t_second <named Nullable [i32]>) (t_am_pm <named Nullable [string]>) (t_shift <named Nullable [string]>) (t_sub_shift <named Nullable [string]>) (t_meal_time <named Nullable [string]>)>"
+}

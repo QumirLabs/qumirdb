@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (c_custkey i32) (c_name string) (c_address string) (c_nationkey i32) (c_phone string) (c_acctbal f64) (c_mktsegment string) (c_comment string)>"
+}

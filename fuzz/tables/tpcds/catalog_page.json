@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (cp_catalog_page_sk i32) (cp_catalog_page_id string) (cp_start_date_sk <named Nullable [i32]>) (cp_end_date_sk <named Nullable [i32]>) (cp_department <named Nullable [string]>) (cp_catalog_number <named Nullable [i32]>) (cp_catalog_page_number <named Nullable [i32]>) (cp_description <named Nullable [string]>) (cp_type <named Nullable [string]>)>"
+}

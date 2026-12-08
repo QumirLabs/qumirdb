@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (n_nationkey i32) (n_name string) (n_regionkey i32) (n_comment string)>"
+}

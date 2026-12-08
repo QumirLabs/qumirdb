@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (inv_date_sk i32) (inv_item_sk i32) (inv_warehouse_sk i32) (inv_quantity_on_hand <named Nullable [i32]>)>"
+}

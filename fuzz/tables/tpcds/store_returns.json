@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (sr_returned_date_sk <named Nullable [i32]>) (sr_return_time_sk <named Nullable [i32]>) (sr_item_sk i32) (sr_customer_sk <named Nullable [i32]>) (sr_cdemo_sk <named Nullable [i32]>) (sr_hdemo_sk <named Nullable [i32]>) (sr_addr_sk <named Nullable [i32]>) (sr_store_sk <named Nullable [i32]>) (sr_reason_sk <named Nullable [i32]>) (sr_ticket_number i32) (sr_return_quantity <named Nullable [i32]>) (sr_return_amt <named Nullable [f64]>) (sr_return_tax <named Nullable [f64]>) (sr_return_amt_inc_tax <named Nullable [f64]>) (sr_fee <named Nullable [f64]>) (sr_return_ship_cost <named Nullable [f64]>) (sr_refunded_cash <named Nullable [f64]>) (sr_reversed_charge <named Nullable [f64]>) (sr_store_credit <named Nullable [f64]>) (sr_net_loss <named Nullable [f64]>)>"
+}

@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "schema": "<struct (cd_demo_sk i32) (cd_gender <named Nullable [string]>) (cd_marital_status <named Nullable [string]>) (cd_education_status <named Nullable [string]>) (cd_purchase_estimate <named Nullable [i32]>) (cd_credit_rating <named Nullable [string]>) (cd_dep_count <named Nullable [i32]>) (cd_dep_employed_count <named Nullable [i32]>) (cd_dep_college_count <named Nullable [i32]>)>"
+}
