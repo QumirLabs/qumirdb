@@ -489,12 +489,8 @@ EJoinBuildSide ChooseJoinBuildSide(
     // an inner or SEMI/ANTI join it serves builds its smaller input at any
     // ratio. The symmetric inner path (a residual, or the symmetric table) stops
     // storing the other input once one ends, and a fixed build side there makes
-    // the probe input wait, so it fixes a build side only at JoinAsymmetryRatio.
-    // SEMI/ANTI with the symmetric table uses the same margin. Its symmetric
-    // path stores the left rows and the distinct right keys; a right build side
-    // stores the right keys alone, and a left build side stores the left rows,
-    // marks the ones the right stream matches and emits the marked (SEMI) or
-    // unmarked (ANTI) ones at its end.
+    // the probe input wait, so it fixes a build side only at JoinAsymmetryRatio;
+    // SEMI/ANTI on the symmetric table uses the same margin.
     const bool rowTable = (type == EJoinType::Inner || semiAnti)
         && RowJoinTableServes(join, table, EJoinBuildSide::Left);
     const double margin = outer || rowTable ? 1.0 : JoinAsymmetryRatio;

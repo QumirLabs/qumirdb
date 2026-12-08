@@ -44,13 +44,10 @@ is held) and the peak can exceed the budget by one batch per task. A residual
 join, which runs on the symmetric table, and a join configured with `[join] table =
 symmetric` (the browser) fix an inner build side only at a 10:1 asymmetry.
 LEFT/RIGHT outer joins build whichever input is estimated smaller, and so do
-SEMI/ANTI joins without a residual on the row join table. With `[join] table =
-symmetric` they choose among the right side (key-only table), the left side and
-the symmetric path by the same 10:1 margin; a left build side stores the left
-rows, marks the ones the right stream matches and emits the marked (SEMI) or
-unmarked (ANTI) rows when the stream ends. A runtime filter may also require completing
-its build input first. The build side finishes before the probe stream starts;
-poor estimates can still affect work and memory.
+SEMI/ANTI joins without a residual on the row join table; with `[join] table =
+symmetric` SEMI/ANTI uses the same 10:1 margin. A runtime filter may also
+require completing its build input first. The build side finishes before the
+probe stream starts; poor estimates can still affect work and memory.
 
 ## Supported join forms
 
@@ -197,12 +194,9 @@ A semi or anti join emits each left row at most once, so a right row counts
 only through its key, or through the pairs a residual accepts. It has three
 plans:
 
-- Building the right side keeps the set of distinct right keys and no right
-  column: the symmetric hash join inserts the keys into its right table through
-  `InsertKeyOnly`, the row join table stores them as rows whose pointer table
-  holds each key once. Every left stream row then probes the key set and is
-  emitted at once when it has a match (semi) or none (anti). No left row is
-  stored.
+- Building the right side keeps only the set of distinct right keys. Every left
+  stream row then probes the key set and is emitted at once when it has a match
+  (semi) or none (anti). No left row is stored.
 - Building the left side stores and hashes the left rows. Every right stream
   row probes them and marks each left row it matches; the right batch is
   released at once, and nothing is emitted while the stream runs. When the
