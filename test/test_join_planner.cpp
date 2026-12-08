@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -861,85 +862,65 @@ TEST(JoinPlanner, RuntimeFilterMergesTwoBuildLanesBeforeProbing) {
 
 // The lanes share one Bloom filter, so its size follows the build estimate and
 // not the lane count (#232). Split per lane, 64 lanes left 1 MiB for q9's
-// 4.35M-row build, which saturates it.
-TEST(JoinPlanner, RuntimeFilterBloomSizeDoesNotShrinkWithBuildLanes) {
+// 4.35M-row build, which saturates it. Every probe reads one random block of the
+// filter, so the size stays within a quarter of the cache.
+TEST(JoinPlanner, RuntimeFilterBloomSize) {
     constexpr size_t Lanes = 64;
     std::vector<int64_t> lk = {1, 2, 3, 4}, lv = {10, 20, 30, 40};
-    std::vector<TColumn> lcols;
-    TMockSource left({"lk", "lv"}, {KeyValBatch(lk.data(), lv.data(), 4, lcols)});
     std::vector<int64_t> rk(Lanes), rv(Lanes);
-    std::vector<std::vector<TColumn>> rcols(Lanes);
-    std::vector<std::unique_ptr<TMockSource>> rights;
-    std::unordered_map<std::string, ITable*> sources{{"L", &left}};
-    std::string build = "(rel union-all";
     for (size_t lane = 0; lane < Lanes; ++lane) {
         rk[lane] = static_cast<int64_t>(lane % 2 ? 1 : 3);
         rv[lane] = static_cast<int64_t>(lane);
-        rights.push_back(std::make_unique<TMockSource>(std::vector<std::string>{"rk", "rv"},
-            std::vector<TRowSet>{KeyValBatch(&rk[lane], &rv[lane], 1, rcols[lane])}));
-        const auto name = "R" + std::to_string(lane);
-        sources.emplace(name, rights.back().get());
-        build += " (rel source \"" + name + "\")";
     }
-    build += ")";
-    NScheduler::TSettings settings;
-    settings.Scheduler.Mode = NScheduler::EExecutionMode::ThreadedScheduler;
-    settings.Scheduler.WorkerCount = 4;
-    settings.HashShuffle.PartitionCount = 2;
-    settings.HashShuffle.MaxPartitionCount = 2;
-    auto bindings = std::make_shared<TCountingFilterBindingFactory>();
-
-    auto plan = PlanJoinMany(
-        "(rel join (rel source \"L\") " + build + " ((lk rk)) (inner) (emit-filter 7 right))",
-        sources, settings, bindings, [](const TOperatorPtr& root) {
-            auto stats = std::make_shared<TStats>();
-            stats->RowCount = 4'350'000;
-            TMaybeOp<TJoinOperator>(root).Cast()->Right()->Stats_ = std::move(stats);
-        });
-
-    size_t rows = 0;
-    TRowSet out{};
-    while (plan->Next(out)) {
-        rows += static_cast<size_t>(out.RowCount);
-        Release(&out);
-    }
-    EXPECT_EQ(rows, Lanes);
-    EXPECT_EQ(bindings->ProducerCount, Lanes);
-    EXPECT_EQ(bindings->RequestedBloomBytes, size_t{8} << 20);
-    EXPECT_EQ(bindings->Filter->StatsSnapshot().RejectedRows, 2u);
-}
-
-// Every probe reads one random block of the filter, so the filter stays within
-// a quarter of the cache whatever the build estimate.
-TEST(JoinPlanner, RuntimeFilterBloomStaysWithinAQuarterOfTheCache) {
-    std::vector<int64_t> lk = {1, 2}, lv = {10, 20};
-    std::vector<int64_t> rk = {1}, rv = {100};
     struct TCase {
         size_t CacheBytes;
+        std::optional<uint64_t> BuildRows;
         size_t BloomBytes;
     };
-    // 30M estimated rows would take 64 MiB at 12 bits per row.
-    for (const auto& [cacheBytes, bloomBytes] : {
-             TCase{NScheduler::TSchedulerSettings{}.CacheBytes, size_t{8} << 20},
-             TCase{size_t{64} << 20, size_t{16} << 20},
-             TCase{size_t{4} << 20, size_t{1} << 20},
+    const size_t defaultCacheBytes = NScheduler::TSchedulerSettings{}.CacheBytes;
+    for (const auto& [cacheBytes, buildRows, bloomBytes] : {
+             // 12 bits per row: 6.5 MB, rounded up to a power of two.
+             TCase{size_t{64} << 20, 4'350'000, size_t{8} << 20},
+             // 45 MB, capped at a quarter of the cache.
+             TCase{defaultCacheBytes, 30'000'000, size_t{8} << 20},
+             TCase{size_t{64} << 20, 30'000'000, size_t{16} << 20},
+             TCase{size_t{4} << 20, 30'000'000, size_t{1} << 20},
+             // No estimate: 2 MiB, or the cap when it is smaller.
+             TCase{defaultCacheBytes, std::nullopt, size_t{2} << 20},
+             TCase{size_t{4} << 20, std::nullopt, size_t{1} << 20},
          })
     {
-        SCOPED_TRACE(cacheBytes);
-        std::vector<TColumn> lcols, rcols;
-        TMockSource left({"lk", "lv"}, {KeyValBatch(lk.data(), lv.data(), 2, lcols)});
-        TMockSource right({"rk", "rv"}, {KeyValBatch(rk.data(), rv.data(), 1, rcols)});
-        const std::unordered_map<std::string, ITable*> sources{{"L", &left}, {"R", &right}};
+        SCOPED_TRACE(testing::Message() << cacheBytes << " " << buildRows.value_or(0));
+        std::vector<TColumn> lcols;
+        TMockSource left({"lk", "lv"}, {KeyValBatch(lk.data(), lv.data(), 4, lcols)});
+        std::vector<std::vector<TColumn>> rcols(Lanes);
+        std::vector<std::unique_ptr<TMockSource>> rights;
+        std::unordered_map<std::string, ITable*> sources{{"L", &left}};
+        std::string build = "(rel union-all";
+        for (size_t lane = 0; lane < Lanes; ++lane) {
+            rights.push_back(std::make_unique<TMockSource>(std::vector<std::string>{"rk", "rv"},
+                std::vector<TRowSet>{KeyValBatch(&rk[lane], &rv[lane], 1, rcols[lane])}));
+            const auto name = "R" + std::to_string(lane);
+            sources.emplace(name, rights.back().get());
+            build += " (rel source \"" + name + "\")";
+        }
+        build += ")";
         NScheduler::TSettings settings;
         settings.Scheduler.Mode = NScheduler::EExecutionMode::ThreadedScheduler;
-        settings.Scheduler.WorkerCount = 2;
+        settings.Scheduler.WorkerCount = 4;
         settings.Scheduler.CacheBytes = cacheBytes;
+        settings.HashShuffle.PartitionCount = 2;
+        settings.HashShuffle.MaxPartitionCount = 2;
         auto bindings = std::make_shared<TCountingFilterBindingFactory>();
+
         auto plan = PlanJoinMany(
-            "(rel join (rel source \"L\") (rel source \"R\") ((lk rk)) (inner) (emit-filter 7 right))",
-            sources, settings, bindings, [](const TOperatorPtr& root) {
-                auto stats = std::make_shared<TStats>();
-                stats->RowCount = 30'000'000;
+            "(rel join (rel source \"L\") " + build + " ((lk rk)) (inner) (emit-filter 7 right))",
+            sources, settings, bindings, [rows = buildRows](const TOperatorPtr& root) {
+                std::shared_ptr<TStats> stats;
+                if (rows) {
+                    stats = std::make_shared<TStats>();
+                    stats->RowCount = *rows;
+                }
                 TMaybeOp<TJoinOperator>(root).Cast()->Right()->Stats_ = std::move(stats);
             });
 
@@ -949,8 +930,10 @@ TEST(JoinPlanner, RuntimeFilterBloomStaysWithinAQuarterOfTheCache) {
             rows += static_cast<size_t>(out.RowCount);
             Release(&out);
         }
-        EXPECT_EQ(rows, 1u);
+        EXPECT_EQ(rows, Lanes);
+        EXPECT_EQ(bindings->ProducerCount, Lanes);
         EXPECT_EQ(bindings->RequestedBloomBytes, bloomBytes);
+        EXPECT_EQ(bindings->Filter->StatsSnapshot().RejectedRows, 2u);
     }
 }
 
