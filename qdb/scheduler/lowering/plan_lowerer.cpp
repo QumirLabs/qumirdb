@@ -338,6 +338,67 @@ bool ShouldUseSumRuns(
         BareColumnName(key), integer.Cast()->IsSigned());
 }
 
+// The rows a grouping-sets partial emits: one per input row and set.
+std::optional<uint64_t> GroupingSetsRows(const TAggregateOperator& aggregate)
+{
+    const auto stats = aggregate.Input()->Stats_;
+    if (!stats) {
+        return std::nullopt;
+    }
+    return stats->RowCount * aggregate.GroupingSets().size();
+}
+
+// The keyed joins whose lanes also run the aggregate or partial window above
+// them (through filters and projects), with the rows that operator processes.
+std::unordered_map<const IOperator*, uint64_t> RowsOnJoinLanes(
+    const TOperatorPtr& root, const NScheduler::TSettings& settings)
+{
+    std::unordered_map<const IOperator*, uint64_t> joins;
+    std::unordered_set<const IOperator*> visited;
+    std::function<void(const TOperatorPtr&)> visit = [&](const TOperatorPtr& op) {
+        if (!op || !visited.insert(op.Get()).second) {
+            return;
+        }
+        // A grouping-sets partial, an aggregate on join partitions and a
+        // grouped partial aggregate run on their input lanes.
+        TOperatorPtr input;
+        std::optional<uint64_t> rows;
+        if (auto aggregate = TMaybeOp<TAggregateOperator>(op)) {
+            const auto& agg = *aggregate.Cast();
+            if (!agg.GroupingSets().empty()) {
+                input = agg.Input();
+                rows = GroupingSetsRows(agg);
+            } else if (CanAggregateOnJoinPartitions(agg) ||
+                (!agg.IsGlobal() && NScheduler::ShouldUsePartialAggregate(agg, settings)))
+            {
+                input = agg.Input();
+            }
+        } else if (auto window = TMaybeOp<TWindowOperator>(op); window && window.Cast()->Partial()) {
+            input = window.Cast()->Input();
+        }
+        if (input && !rows && input->Stats_) {
+            rows = input->Stats_->RowCount;
+        }
+        if (rows) {
+            auto below = input;
+            while (TMaybeOp<TFilterOperator>(below) || TMaybeOp<TProjectOperator>(below)) {
+                below = below->Inputs().front();
+            }
+            if (auto join = TMaybeOp<TJoinOperator>(below); join && !join.Cast()->Keys().empty()) {
+                joins[join.Cast().Get()] = *rows;
+            }
+        }
+        if (auto consumer = TMaybeOp<TCteConsumer>(op)) {
+            visit(consumer.Cast()->Materialization()->Plan);
+        }
+        for (const auto& child : op->Inputs()) {
+            visit(child);
+        }
+    };
+    visit(root);
+    return joins;
+}
+
 class TSchedulerGraphLowerer {
 public:
     struct TFilterConsumerTasks {
@@ -380,6 +441,7 @@ public:
         , SourcesFeedingJoins_(Settings_.ScanSplit.MaxScanTasks == 0
             ? SourcesFeedingJoins(root)
             : std::unordered_set<const TSourceOperator*>{})
+        , RowsOnJoinLanes_(RowsOnJoinLanes(root, Settings_))
     {}
 
     // Kernel options for one stage: generation only (deferred finalization),
@@ -434,7 +496,7 @@ public:
             {
                 return n.Cast()->GroupingSets().empty()
                     ? AggregatePartitions(*n.Cast(), childLanes)
-                    : JoinPartitions(childLanes);
+                    : GroupingSetsPartitions(*n.Cast(), childLanes);
             }
             return 1;
         }
@@ -447,7 +509,7 @@ public:
             if (childLanes > 1 &&
                 (!window->PartitionKeys().empty() || UsesWindowRanges(*window, childLanes)))
             {
-                return JoinPartitions(childLanes);
+                return WindowPartitions(*window, childLanes);
             }
             return 1;
         }
@@ -480,7 +542,7 @@ public:
             if (leftLanes == 0 || rightLanes == 0) {
                 return 0;
             }
-            return JoinPartitions(std::max(leftLanes, rightLanes));
+            return JoinPartitions(*join);
         }
         if (auto n = TMaybeOp<TUnionAllOperator>(op)) {
             size_t total = 0;
@@ -1043,28 +1105,25 @@ private:
         return RowJoinTableServes(join, Settings_.Join.Table, buildSide);
     }
 
-    // Number of hash-shuffle partitions for a shuffled operator (grouped
-    // aggregate / equi-join). Defaults to the input's own parallelism
-    // (`inputLanes` - its scan-split lane count, a data-size proxy) capped at
-    // half the worker count: small inputs stay narrow, large inputs fan out, and
-    // the half-worker cap guards against shuffle over-sharding on big inputs
-    // (measured to regress a few queries at cap = WorkerCount).
-    // `[shuffle] partitions` overrides.
-    size_t JoinPartitions(size_t inputLanes) const {
-        auto partitions = Settings_.HashShuffle.PartitionCount;
-        if (partitions == 0) {
-            auto cap = std::max<size_t>(Settings_.Scheduler.WorkerCount / 2, 1);
-            partitions = std::min(inputLanes, cap);
-        }
+    size_t WindowPartitions(const TWindowOperator& window, size_t inputLanes) const {
+        const auto stats = window.Input()->Stats_;
+        return NScheduler::ChooseShufflePartitionCount(
+            inputLanes, stats ? std::optional<uint64_t>(stats->RowCount) : std::nullopt, Settings_);
+    }
 
-        auto maxPartitions = Settings_.HashShuffle.MaxPartitionCount;
-        if (maxPartitions == 0) {
-            maxPartitions = partitions;
-        }
+    size_t GroupingSetsPartitions(const TAggregateOperator& aggregate, size_t inputLanes) const {
+        return NScheduler::ChooseShufflePartitionCount(inputLanes, GroupingSetsRows(aggregate), Settings_);
+    }
 
-        return std::max<size_t>(
-            std::min(partitions, maxPartitions),
-            1);
+    // A join does little work per row, and each partition adds output rowsets
+    // to every producer lane: only the rows of an aggregate or window that runs
+    // on its lanes widen it.
+    size_t JoinPartitions(const TJoinOperator& join) const {
+        const auto rows = RowsOnJoinLanes_.find(&join);
+        return NScheduler::ChooseShufflePartitionCount(
+            std::max(OutputLanes(join.Left()), OutputLanes(join.Right())),
+            rows == RowsOnJoinLanes_.end() ? std::nullopt : std::optional<uint64_t>(rows->second),
+            Settings_);
     }
 
     size_t AggregatePartitions(
@@ -1695,7 +1754,7 @@ private:
         // nothing to shuffle by, so the partials gather (N->1) into one global
         // group and the aggregate stays single-lane.
         const size_t parts =
-            aggregate.GroupKeys().empty() ? 1 : JoinPartitions(childLanes);
+            aggregate.GroupKeys().empty() ? 1 : GroupingSetsPartitions(aggregate, childLanes);
 
         auto& childRef = AddConn<NScheduler::TOneToOneConnection>(
             childLanes, childLanes, "grouping-sets-partial-input");
@@ -2593,7 +2652,7 @@ private:
         using namespace NQumir::NAst;
         const size_t leftLanes = OutputLanes(join.Left());
         const size_t rightLanes = OutputLanes(join.Right());
-        const size_t joinParts = JoinPartitions(std::max(leftLanes, rightLanes));
+        const size_t joinParts = JoinPartitions(join);
         auto& leftPipeRef = AddConn<NScheduler::TOneToOneConnection>(
             leftLanes, leftLanes, "join-left-input");
         auto leftOut = Lower(join.Left(), leftPipeRef);
@@ -2780,7 +2839,7 @@ private:
         }
         constexpr uint64_t MinPartitionsPerTask = 16;
         const auto partitions = EstimateWindowPartitionCount(window);
-        return partitions && *partitions < MinPartitionsPerTask * JoinPartitions(childLanes);
+        return partitions && *partitions < MinPartitionsPerTask * WindowPartitions(window, childLanes);
     }
 
     TLoweredOutput LowerWindow(
@@ -2825,7 +2884,7 @@ private:
                 outLaneOffset);
         }
 
-        const size_t parts = JoinPartitions(childLanes);
+        const size_t parts = WindowPartitions(window, childLanes);
         auto& childConnRef = AddConn<NScheduler::TOneToOneConnection>(
             childLanes, childLanes, "window-shuffle-input");
         auto childOut = Lower(window.Input(), childConnRef);
@@ -2886,7 +2945,7 @@ private:
         NScheduler::IConnection& outConn,
         size_t outLaneOffset)
     {
-        const size_t ranges = JoinPartitions(lanes);
+        const size_t ranges = WindowPartitions(window, lanes);
         auto& childConn = AddConn<NScheduler::TOneToOneConnection>(
             lanes, lanes, "window-sample-input");
         auto childOut = Lower(window.Input(), childConn);
@@ -3171,6 +3230,7 @@ private:
     // Slots follow KernelSink_; Tables reuses the plan's opened tables.
     NScheduler::TNodeTaskContext TaskContext_;
     std::unordered_set<const TSourceOperator*> SourcesFeedingJoins_;
+    std::unordered_map<const IOperator*, uint64_t> RowsOnJoinLanes_;
     // Split planning includes Parquet predicate compilation and evaluation;
     // OutputLanes and LowerSource both query it. nullopt means "use the original
     // source", while an engaged empty vector is a proven empty scan.
@@ -3264,82 +3324,44 @@ bool ShouldCascadeGlobalAggregate(
         inputStats->RowCount >= settings.Aggregate.PartialMinInputRows;
 }
 
+// The default grain of a scan task ([scan] target_rows_per_task).
+constexpr uint64_t ShuffleRowsPerPartition = 1u << 20;
+
+size_t ChooseShufflePartitionCount(
+    size_t inputLanes,
+    std::optional<uint64_t> rows,
+    const TSettings& settings)
+{
+    size_t partitions = settings.HashShuffle.PartitionCount;
+    if (partitions == 0) {
+        const size_t workers = std::max<size_t>(settings.Scheduler.WorkerCount, 1);
+        // The input lanes, a size proxy, give the count without an estimate.
+        partitions = std::min(inputLanes, std::max<size_t>(workers / 2, 1));
+        if (rows) {
+            const uint64_t wanted = *rows / ShuffleRowsPerPartition + (*rows % ShuffleRowsPerPartition != 0);
+            partitions = std::max<size_t>(partitions, std::min<uint64_t>(wanted, workers));
+        }
+    }
+    if (settings.HashShuffle.MaxPartitionCount != 0) {
+        partitions = std::min(partitions, settings.HashShuffle.MaxPartitionCount);
+    }
+    return std::max<size_t>(partitions, 1);
+}
+
 size_t ChooseAggregatePartitionCount(
     const TAggregateOperator& aggregate,
     size_t inputLanes,
     const TSettings& settings)
 {
-    const size_t workers = std::max<size_t>(settings.Scheduler.WorkerCount, 1);
-    const size_t base = std::min(inputLanes, std::max<size_t>(workers / 2, 1));
-
-    // An explicit [shuffle] partitions is an exact user override, matching the
-    // existing join behavior.
-    if (settings.HashShuffle.PartitionCount != 0) {
-        const size_t maxPartitions = settings.HashShuffle.MaxPartitionCount == 0
-            ? settings.HashShuffle.PartitionCount
-            : settings.HashShuffle.MaxPartitionCount;
-        return std::max<size_t>(
-            std::min(settings.HashShuffle.PartitionCount, maxPartitions),
-            1);
-    }
-
-    auto result = std::max<size_t>(base, 1);
+    // The exchange carries the input rows, or at most the groups of each lane
+    // when a partial aggregate reduces them first.
+    std::optional<uint64_t> rows;
     const auto inputStats = aggregate.Input()->Stats_;
-    const auto estimatedGroups = EstimateAggregateGroupCount(aggregate);
-    if (!inputStats || !estimatedGroups || *estimatedGroups == 0 ||
-        !aggregate.Input()->Type)
-    {
-        return result;
+    if (const auto groups = EstimateAggregateGroupCount(aggregate); inputStats && groups) {
+        const uint64_t lanes = std::max<size_t>(inputLanes, 1);
+        rows = *groups > inputStats->RowCount / lanes ? inputStats->RowCount : *groups * lanes;
     }
-
-    const auto inputStruct = aggregate.Input()->OutputColumns();
-    if (!inputStruct) {
-        return result;
-    }
-
-    // String shuffle copies payload bytes and showed mixed results at full
-    // fanout. Start with the statistically predictable fixed-width case.
-    for (const auto& key : aggregate.GroupKeys()) {
-        auto type = FieldType(inputStruct, key);
-        if (!type) {
-            return result;
-        }
-        const bool isDecimal = IsDecimalType(
-            UnwrapNullableType(type));
-        type = UnwrapNamedValueType(
-            UnwrapNullableType(type));
-        const bool fixedWidth =
-            static_cast<bool>(NQumir::NAst::TMaybeType<
-                NQumir::NAst::TIntegerType>(type)) ||
-            static_cast<bool>(NQumir::NAst::TMaybeType<
-                NQumir::NAst::TFloatType>(type)) ||
-            static_cast<bool>(NQumir::NAst::TMaybeType<
-                NQumir::NAst::TBoolType>(type)) ||
-            isDecimal;
-        if (!fixedWidth) {
-            return result;
-        }
-    }
-
-    constexpr uint64_t TargetGroupsPerPartition = 1ull << 20;
-    // For smaller/filtered inputs the extra scheduler and hash-shuffle fanout
-    // outweighed the added aggregate parallelism in ClickBench. Require at
-    // least two target-sized chunks of input per worker before widening.
-    if (inputStats->RowCount / TargetGroupsPerPartition < 2 * workers) {
-        return result;
-    }
-
-    const uint64_t desiredFromGroups =
-        *estimatedGroups / TargetGroupsPerPartition +
-        (*estimatedGroups % TargetGroupsPerPartition != 0);
-    const size_t maxPartitions = std::min(inputLanes, workers);
-    result = std::min<size_t>(
-        std::max<uint64_t>(desiredFromGroups, result),
-        maxPartitions);
-    if (settings.HashShuffle.MaxPartitionCount != 0) {
-        result = std::min(result, settings.HashShuffle.MaxPartitionCount);
-    }
-    return std::max<size_t>(result, 1);
+    return ChooseShufflePartitionCount(inputLanes, rows, settings);
 }
 
 namespace {

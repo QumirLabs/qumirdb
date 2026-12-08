@@ -67,9 +67,18 @@ struct TLoweredPlan {
     std::vector<TRuntimeFilterBindingSpec> RuntimeFilterBindings;
 };
 
-// Choose hash-shuffle fanout for a plain grouped aggregate. Explicit shuffle
-// settings win; auto mode may use aggregate statistics to exceed the
-// conservative join/default fanout.
+// The partition count of a hash exchange from `inputLanes` lanes into a stage
+// that reads about `rows` estimated rows (nullopt without an estimate):
+// min(inputLanes, workers / 2), widened to one partition per 2^20 rows up to
+// the workers. [shuffle] partitions overrides it and [shuffle] max_partitions
+// bounds it.
+size_t ChooseShufflePartitionCount(
+    size_t inputLanes,
+    std::optional<uint64_t> rows,
+    const TSettings& settings);
+
+// ChooseShufflePartitionCount for the exchange of a plain grouped aggregate,
+// from the rows its partial aggregate or its input sends.
 size_t ChooseAggregatePartitionCount(
     const TAggregateOperator& aggregate,
     size_t inputLanes,

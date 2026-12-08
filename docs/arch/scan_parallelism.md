@@ -58,17 +58,15 @@ On several nodes each fragment's queue holds the morsels of its own lanes, so
 the work is balanced within a node, and the share of a node is still the
 static ranges of its lanes.
 
-## Scan lanes and join partitions
+## Scan lanes and exchange partitions
 
-A hash-shuffled join can take `M_left` and `M_right` input lanes and produce `N`
-join partitions. Each key maps to one output partition independently of its
-source lane. The two shuffles create `(M_left + M_right) * N`
-queues. Increasing scan lanes therefore increases graph and queue costs even
-when `N` stays constant.
+A hash exchange takes `M` input lanes and produces `N` partitions. Each key maps
+to one output partition independently of its source lane, so the exchange
+creates `M * N` queues, and the two shuffles of a join `(M_left + M_right) * N`.
+Increasing scan lanes therefore increases graph and queue costs even when `N`
+stays constant.
 
-Automatic join partitioning remains
-`max(1, min(max(M_left, M_right), max(1, W / 2)))`.
-`[shuffle] partitions` overrides this count and may choose `N` larger than the
-input lane counts. It also affects other shuffled operators. Scan sizing does
-not change this rule; size-based join partitioning would need a separate
-estimate of build/probe work and partition memory.
+By default the planner chooses `N` from the input lanes, the estimated rows of
+the stage the exchange feeds and the worker count. `[shuffle] partitions` sets
+`N` for every exchange and may exceed the input lane counts;
+`[shuffle] max_partitions` bounds it.

@@ -441,47 +441,52 @@ TEST(StatsTest, AggregateGroupCountUsesNdvProductAndRowCountCap) {
     EXPECT_FALSE(NQdb::EstimateAggregateGroupCount(missingStats).has_value());
 }
 
-TEST(StatsTest, AggregatePartitionsExpandForLargeFixedWidthCardinality) {
-    TStatsSource src({{"x", 100'000'000}}, 100'000'000);
-    auto input = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(src), "t");
-    input->Stats_ = src.Stats_;
-    NQdb::TAggregateOperator aggregate(NQdb::TestTypes(), input, {"x"}, {});
-
+TEST(StatsTest, ShufflePartitionsFollowEstimatedRows) {
+    using NQdb::NScheduler::ChooseShufflePartitionCount;
     NQdb::NScheduler::TSettings settings;
     settings.Scheduler.WorkerCount = 18;
-    EXPECT_EQ(NQdb::NScheduler::ChooseAggregatePartitionCount(
-        aggregate, 32, settings), 18);
+
+    // Without an estimate, or below the lane count, min(lanes, workers / 2) stays.
+    EXPECT_EQ(ChooseShufflePartitionCount(32, std::nullopt, settings), 9u);
+    EXPECT_EQ(ChooseShufflePartitionCount(4, std::nullopt, settings), 4u);
+    EXPECT_EQ(ChooseShufflePartitionCount(32, 6'000'000, settings), 9u);
+    // One partition per 2^20 rows up to the workers, from any number of lanes.
+    EXPECT_EQ(ChooseShufflePartitionCount(4, 12'000'000, settings), 12u);
+    EXPECT_EQ(ChooseShufflePartitionCount(1, 100'000'000, settings), 18u);
 
     settings.HashShuffle.MaxPartitionCount = 12;
-    EXPECT_EQ(NQdb::NScheduler::ChooseAggregatePartitionCount(
-        aggregate, 32, settings), 12);
+    EXPECT_EQ(ChooseShufflePartitionCount(32, 100'000'000, settings), 12u);
+    settings.HashShuffle.MaxPartitionCount = 4;
+    EXPECT_EQ(ChooseShufflePartitionCount(32, std::nullopt, settings), 4u);
+    settings.HashShuffle.PartitionCount = 3;
+    settings.HashShuffle.MaxPartitionCount = 0;
+    EXPECT_EQ(ChooseShufflePartitionCount(32, 100'000'000, settings), 3u);
 }
 
-TEST(StatsTest, AggregatePartitionsKeepBaseForUncertainOrCheapCases) {
+TEST(StatsTest, AggregatePartitionsFollowTheRowsOfTheExchange) {
     NQdb::NScheduler::TSettings settings;
     settings.Scheduler.WorkerCount = 18;
+    auto partitions = [&](TStatsSource& src) {
+        auto input = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(src), "t");
+        input->Stats_ = src.Stats_;
+        NQdb::TAggregateOperator aggregate(NQdb::TestTypes(), input, {"x"}, {});
+        return NQdb::NScheduler::ChooseAggregatePartitionCount(aggregate, 32, settings);
+    };
 
-    TStatsSource lowGroups({{"x", 1000}}, 100'000'000);
-    auto lowInput = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(lowGroups), "t");
-    lowInput->Stats_ = lowGroups.Stats_;
-    NQdb::TAggregateOperator lowAggregate(NQdb::TestTypes(), lowInput, {"x"}, {});
-    EXPECT_EQ(NQdb::NScheduler::ChooseAggregatePartitionCount(
-        lowAggregate, 32, settings), 9);
-
-    TStatsSource filtered({{"x", 30'000'000}}, 30'000'000);
-    auto filteredInput = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(filtered), "t");
-    filteredInput->Stats_ = filtered.Stats_;
-    NQdb::TAggregateOperator filteredAggregate(NQdb::TestTypes(), filteredInput, {"x"}, {});
-    EXPECT_EQ(NQdb::NScheduler::ChooseAggregatePartitionCount(
-        filteredAggregate, 32, settings), 9);
-
+    // Without a partial aggregate the exchange carries every input row, string keys too.
+    TStatsSource unique({{"x", 100'000'000}}, 100'000'000);
+    EXPECT_EQ(partitions(unique), 18u);
+    TStatsSource filtered({{"x", 12'000'000}}, 12'000'000);
+    EXPECT_EQ(partitions(filtered), 12u);
     TStatsSource strings({{"x", 100'000'000}}, 100'000'000);
     strings.Cols[0].Type = NQdb::TestTypes().Make<NQumir::NAst::TStringType>();
-    auto stringInput = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(strings), "t");
-    stringInput->Stats_ = strings.Stats_;
-    NQdb::TAggregateOperator stringAggregate(NQdb::TestTypes(), stringInput, {"x"}, {});
-    EXPECT_EQ(NQdb::NScheduler::ChooseAggregatePartitionCount(
-        stringAggregate, 32, settings), 9);
+    EXPECT_EQ(partitions(strings), 18u);
+
+    // A partial aggregate sends at most its groups from each of the 32 lanes.
+    TStatsSource lowGroups({{"x", 1000}}, 100'000'000);
+    EXPECT_EQ(partitions(lowGroups), 9u);
+    TStatsSource someGroups({{"x", 500'000}}, 100'000'000);
+    EXPECT_EQ(partitions(someGroups), 16u);
 }
 
 TEST(StatsTest, ExplicitShufflePartitionsOverrideAggregateHeuristic) {
