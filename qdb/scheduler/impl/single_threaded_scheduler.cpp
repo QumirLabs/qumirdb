@@ -20,10 +20,10 @@ void SetError(std::string* error, std::string message) {
 
 } // namespace
 
-TSingleThreadedScheduler::TSingleThreadedScheduler(TSealedTaskGraph graph, bool extentAllocator)
+TSingleThreadedScheduler::TSingleThreadedScheduler(TSealedTaskGraph graph, EMemoryAllocator allocator)
     : Graph_(graph)
     , Execution_(graph.TaskCount())
-    , ExtentAllocator_(extentAllocator)
+    , Allocator_(allocator)
 {}
 
 bool TSingleThreadedScheduler::Run(std::string* error) {
@@ -41,10 +41,10 @@ bool TSingleThreadedScheduler::Run(std::string* error) {
     Scheduled_.clear();
     Stats_ = {};
     std::optional<TKernelExtentCache> cache;
-    if (ExtentAllocator_) {
+    if (Allocator_ == EMemoryAllocator::Extent) {
         cache.emplace();
     }
-    TExecutionContext context{.State = &Execution_, .ExtentCache = cache ? &*cache : nullptr};
+    TExecutionContext context{.State = &Execution_, .Allocator = Allocator_, .ExtentCache = cache ? &*cache : nullptr};
     // Every root pulls its own inputs; the run ends when all of them finish.
     size_t unfinishedRoots = 0;
     for (const auto& graph : Graph_.Graphs()) {

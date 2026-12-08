@@ -10,6 +10,7 @@
 #include <qdb/scheduler/impl/threaded_scheduler.h>
 #include <qdb/scheduler/port.h>
 
+#include <arrow/memory_pool.h>
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -115,7 +116,7 @@ TEST(ExecutionContext, TransferredAllocationOutlivesQueryAndWorker) {
         TExecutionState state(1);
         std::thread([&] {
             TKernelExtentCache cache;
-            TExecutionContext worker{.State = &state, .ExtentCache = &cache};
+            TExecutionContext worker{.State = &state, .Allocator = EMemoryAllocator::Extent, .ExtentCache = &cache};
             TTaskExecutionGuard pin(worker, 0);
             block = qdb_alloc(1 << 20);
             *static_cast<uint64_t*>(block) = 123;
@@ -218,6 +219,26 @@ TEST(ExecutionContext, AllocationAlignmentAndFailure) {
     EXPECT_EQ(heap.Bytes(), 0);
 }
 
+TEST(ExecutionContext, ArrowAllocatorTakesEveryBlockFromArrow) {
+    auto* pool = arrow::default_memory_pool();
+    const int64_t before = pool->bytes_allocated();
+    TExecutionState state(1);
+    TExecutionContext worker{.State = &state, .Allocator = EMemoryAllocator::Arrow};
+    TTaskExecutionGuard pin(worker, 0);
+    auto* small = qdb_alloc(64);
+    auto* large = qdb_alloc(1 << 20);
+    ASSERT_NE(small, nullptr);
+    ASSERT_NE(large, nullptr);
+    EXPECT_GE(pool->bytes_allocated() - before, 64 + (1 << 20));
+    // An owned block returns to its heap; a detached one is freed without a context.
+    std::thread([&] { qdb_free(small); }).join();
+    TKernelHeap::Detach(large);
+    std::thread([&] { qdb_free(large); }).join();
+    worker.Heap->Collect();
+    EXPECT_EQ(worker.Heap->Bytes(), 0);
+    EXPECT_EQ(pool->bytes_allocated(), before);
+}
+
 #if defined(__linux__)
 
 TEST(ExecutionContext, GlobalExtentsSplitBestFitAndCoalesce) {
@@ -252,7 +273,7 @@ TEST(ExecutionContext, WorkerCachesLargeReturnsForTheNextTask) {
     constexpr int64_t bytes = 256 << 10;
     TExecutionState state(2);
     TKernelExtentCache cache;
-    TExecutionContext worker{.State = &state, .ExtentCache = &cache};
+    TExecutionContext worker{.State = &state, .Allocator = EMemoryAllocator::Extent, .ExtentCache = &cache};
     void* original;
     {
         TTaskExecutionGuard pin(worker, 0);
@@ -271,6 +292,43 @@ TEST(ExecutionContext, WorkerCachesLargeReturnsForTheNextTask) {
         qdb_free(reused);
     }
     qdb_free(shared);
+}
+
+TEST(ExecutionContext, ExtentArrowPoolSplitsBuffersBySize) {
+    constexpr int64_t small = 4096;
+    constexpr int64_t large = TKernelExtentCache::MinBytes;
+    auto* pool = ExtentMemoryPool();
+    auto* system = arrow::system_memory_pool();
+    EXPECT_EQ(pool->backend_name(), "extent");
+    const int64_t before = pool->bytes_allocated();
+    const int64_t total = pool->total_bytes_allocated();
+    const int64_t allocations = pool->num_allocations();
+    const int64_t systemBefore = system->bytes_allocated();
+
+    uint8_t* buffer = nullptr;
+    uint8_t* extent = nullptr;
+    ASSERT_TRUE(pool->Allocate(small, &buffer).ok());
+    ASSERT_TRUE(pool->Allocate(large, &extent).ok());
+    EXPECT_EQ(system->bytes_allocated(), systemBefore + small);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(extent) % arrow::kDefaultBufferAlignment, 0);
+    EXPECT_EQ(pool->bytes_allocated(), before + small + large);
+
+    // Crossing the threshold moves the bytes between the system pool and the arena.
+    buffer[small - 1] = 7;
+    ASSERT_TRUE(pool->Reallocate(small, 2 * large, &buffer).ok());
+    EXPECT_EQ(buffer[small - 1], 7);
+    EXPECT_EQ(system->bytes_allocated(), systemBefore);
+    ASSERT_TRUE(pool->Reallocate(2 * large, small, &buffer).ok());
+    EXPECT_EQ(buffer[small - 1], 7);
+    EXPECT_EQ(system->bytes_allocated(), systemBefore + small);
+
+    pool->Free(buffer, small);
+    pool->Free(extent, large);
+    EXPECT_EQ(system->bytes_allocated(), systemBefore);
+    EXPECT_EQ(pool->bytes_allocated(), before);
+    EXPECT_GE(pool->max_memory(), before + small + 2 * large);
+    EXPECT_EQ(pool->num_allocations(), allocations + 4);
+    EXPECT_EQ(pool->total_bytes_allocated(), total + 2 * small + 3 * large);
 }
 
 #endif

@@ -77,9 +77,8 @@ processor, port, and callback.
 The scheduler never executes the same task concurrently, so its heap's list of
 live allocations has one writer. Allocation headers contain their owner and
 intrusive list links; tracking uses neither a pointer map nor an extra
-allocation for each record. Tracking adds no lock to local allocation and free;
-the backing allocator is still `malloc`/`free`. A free
-from another task reads the allocation's original owner and sends the block
+allocation for each record. Tracking adds no lock to local allocation and free.
+A free from another task reads the allocation's original owner and sends the block
 to that owner's MPSC return queue with an atomic push. The owner drains this
 queue when pinned, when allocating, and before unpinning.
 

@@ -168,7 +168,7 @@ class TEnvironment {
 public:
     TEnvironment() {
         // The system pool lets ASan see every Arrow buffer.
-        SetArrowMemoryPool(EArrowMemoryPool::System);
+        SetArrowMemoryPool(EMemoryAllocator::System);
         auto pattern = (fs::temp_directory_path() / "qdb-fuzz-XXXXXX").string();
         if (!mkdtemp(pattern.data())) {
             throw std::runtime_error("cannot create a temporary directory");

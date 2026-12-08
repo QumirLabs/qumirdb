@@ -1,6 +1,5 @@
 #pragma once
 
-#include <qdb/io/parquet/source.h>
 #include <qdb/plan/pipeline.h>
 #include <qdb/scheduler/settings/poller.h>
 #include <qdb/scheduler/settings/settings.h>
@@ -19,8 +18,6 @@ namespace NQdb {
 struct TEngineSettings {
     NScheduler::TSettings Scheduler;
     TPlanPassOptions Optimizer;
-    // Arrow memory pools are process singletons: apply it once at startup.
-    EArrowMemoryPool ArrowMemoryPool = EArrowMemoryPool::Auto;
     // Read by qdbd only.
     EPollerBackend Poller = EPollerBackend::Auto;
     uint32_t ActorThreads = 3;

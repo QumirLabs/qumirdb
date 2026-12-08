@@ -198,7 +198,7 @@ ctest --test-dir build -R '^test_reg_[0-9]$' -j 4 --output-on-failure
 overrides its location. Run settings are arguments, never environment variables:
 the runner's own `--timing` and `--trace-fixtures`, and the engine settings of the
 same config as `qdb`, as `--config <path>` and `--section:key=value` (for example
-`--join:table=symmetric`, `--optimizer:dump_passes=true`, `--io:arrow_memory_pool=system`).
+`--join:table=symmetric`, `--optimizer:dump_passes=true`, `--memory:allocator=system`).
 `test_reg` does not read the default config file, so a run does not depend on the
 home directory. An unknown key or value fails at once and lists the accepted ones.
 `ctest` passes the CMake variable `QDB_JIT_CACHE_DIR` as `--jit:cache_dir=`, and

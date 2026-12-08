@@ -4,6 +4,7 @@
 #include <qdb/io/parquet/row_reader.h>
 #include <qdb/io/parquet/row_id.h>
 #include <qdb/io/parquet/row_group_predicate.h>
+#include <qdb/kernel/extent_cache.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
@@ -215,48 +216,27 @@ private:
     TParquetRowReader Reader_;
 };
 
-std::atomic<EArrowMemoryPool> ConfiguredMemoryPool{EArrowMemoryPool::Auto};
+std::atomic<EMemoryAllocator> ConfiguredAllocator{EMemoryAllocator::System};
 
 arrow::MemoryPool* GetMemoryPool() {
     static arrow::MemoryPool* pool = []() -> arrow::MemoryPool* {
-        switch (ConfiguredMemoryPool.load()) {
-        case EArrowMemoryPool::System:
-            return arrow::system_memory_pool();
-        case EArrowMemoryPool::Default:
-            return arrow::default_memory_pool();
-        case EArrowMemoryPool::Mimalloc: {
-            arrow::MemoryPool* mimalloc = nullptr;
-            if (arrow::mimalloc_memory_pool(&mimalloc).ok() && mimalloc) {
-                return mimalloc;
-            }
-            return arrow::default_memory_pool();
-        }
-        case EArrowMemoryPool::Jemalloc:
-        case EArrowMemoryPool::Auto:
+        switch (ConfiguredAllocator.load()) {
+        case EMemoryAllocator::System:
             break;
+        case EMemoryAllocator::Extent:
+            return ExtentMemoryPool();
+        case EMemoryAllocator::Arrow:
+            return arrow::default_memory_pool();
         }
-        arrow::MemoryPool* jemalloc = nullptr;
-        if (arrow::jemalloc_memory_pool(&jemalloc).ok() && jemalloc) {
-            return jemalloc;
-        }
-        return arrow::default_memory_pool();
+        return arrow::system_memory_pool();
     }();
     return pool;
 }
 
 } // namespace
 
-std::optional<EArrowMemoryPool> ParseArrowMemoryPool(std::string_view name) {
-    if (name == "auto") return EArrowMemoryPool::Auto;
-    if (name == "system") return EArrowMemoryPool::System;
-    if (name == "default") return EArrowMemoryPool::Default;
-    if (name == "jemalloc") return EArrowMemoryPool::Jemalloc;
-    if (name == "mimalloc") return EArrowMemoryPool::Mimalloc;
-    return std::nullopt;
-}
-
-void SetArrowMemoryPool(EArrowMemoryPool pool) {
-    ConfiguredMemoryPool.store(pool);
+void SetArrowMemoryPool(EMemoryAllocator allocator) {
+    ConfiguredAllocator.store(allocator);
 }
 
 struct TParquetFileData {

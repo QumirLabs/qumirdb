@@ -2,6 +2,8 @@
 
 #include <qdb/kernel/extent_cache.h>
 
+#include <arrow/memory_pool.h>
+
 #include <cassert>
 #include <cstdlib>
 #include <limits>
@@ -33,8 +35,8 @@ struct alignas(std::max_align_t) TKernelHeap::TBlock {
     TBlock* Next = nullptr;
     TBlock* ReturnedNext = nullptr;
     size_t Size = 0;
-    // Taken through a worker's extent cache; it may still have fallen back to malloc.
-    bool Extent = false;
+    // Frees go back to the source from any thread, with or without a context.
+    EMemoryAllocator Source = EMemoryAllocator::System;
 };
 
 static_assert(std::atomic<void*>::is_always_lock_free);
@@ -44,26 +46,55 @@ TKernelHeap::~TKernelHeap() {
 }
 
 TKernelHeap::TBlock* TKernelHeap::NewBlock(size_t size) noexcept {
+    // The source sits in the header's padding.
+    static_assert(sizeof(TBlock) == 48);
     if (size > std::numeric_limits<size_t>::max() - sizeof(TBlock)) {
         return nullptr;
     }
     const size_t bytes = sizeof(TBlock) + size;
-    auto* cache = CurrentExtentCache();
-    const bool extent = cache && bytes >= TKernelExtentCache::MinBytes;
-    auto* memory = extent
-        ? TKernelExtentCache::Allocate(bytes, cache)
-        : std::malloc(bytes);
+    auto source = CurrentContext
+        ? CurrentContext->Allocator
+        : EMemoryAllocator::System;
+    void* memory = nullptr;
+    switch (source) {
+    case EMemoryAllocator::System:
+        memory = std::malloc(bytes);
+        break;
+    case EMemoryAllocator::Extent:
+        // Small blocks and those the arena cannot serve stay on malloc.
+        memory = TKernelExtentCache::Allocate(bytes, CurrentContext->ExtentCache);
+        if (!memory) {
+            source = EMemoryAllocator::System;
+            memory = std::malloc(bytes);
+        }
+        break;
+    case EMemoryAllocator::Arrow: {
+        uint8_t* buffer = nullptr;
+        if (arrow::default_memory_pool()->Allocate(static_cast<int64_t>(bytes), alignof(TBlock), &buffer).ok()) {
+            memory = buffer;
+        }
+        break;
+    }
+    }
     if (!memory) {
         return nullptr;
     }
-    return new (memory) TBlock{.Size = size, .Extent = extent};
+    return new (memory) TBlock{.Size = size, .Source = source};
 }
 
 void TKernelHeap::DeleteBlock(TBlock* block) noexcept {
-    if (block->Extent) {
-        TKernelExtentCache::Release(block, sizeof(TBlock) + block->Size, CurrentExtentCache());
-    } else {
+    const size_t bytes = sizeof(TBlock) + block->Size;
+    switch (block->Source) {
+    case EMemoryAllocator::System:
         std::free(block);
+        break;
+    case EMemoryAllocator::Extent:
+        TKernelExtentCache::Release(block, bytes, CurrentExtentCache());
+        break;
+    case EMemoryAllocator::Arrow:
+        arrow::default_memory_pool()->Free(
+            reinterpret_cast<uint8_t*>(block), static_cast<int64_t>(bytes), alignof(TBlock));
+        break;
     }
 }
 

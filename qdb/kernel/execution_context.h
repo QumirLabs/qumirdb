@@ -1,5 +1,7 @@
 #pragma once
 
+#include <qdb/kernel/allocator.h>
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -65,7 +67,9 @@ private:
 struct TExecutionContext {
     TExecutionState* State = nullptr;
     TKernelHeap* Heap = nullptr;
-    // Null keeps every kernel block on malloc.
+    // Where new kernel blocks come from; each block records its own source for the free.
+    EMemoryAllocator Allocator = EMemoryAllocator::System;
+    // The worker's free extents with Extent; null returns them straight to the arena.
     TKernelExtentCache* ExtentCache = nullptr;
     // Lazy interpreter state belongs to the worker, independently of the
     // task's heap. Migrating tasks reuse prepared code on their next worker.

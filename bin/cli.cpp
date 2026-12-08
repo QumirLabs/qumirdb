@@ -622,7 +622,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     NQdb::ApplyEngineConfig(engineConfig, config.Engine);
-    NQdb::SetArrowMemoryPool(config.Engine.ArrowMemoryPool);
+    NQdb::SetArrowMemoryPool(config.Engine.Scheduler.Scheduler.MemoryAllocator);
     if (config.Verbose) {
         std::cerr << "========== SETTINGS ==========\n" << engineConfig.Dump()
             << "==============================\n";

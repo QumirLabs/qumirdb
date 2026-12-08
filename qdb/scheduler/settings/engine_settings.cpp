@@ -246,15 +246,13 @@ TEngineConfigBuilder BuildEngineConfig() {
         "Where generated kernels run: llvm (native code), vm (the Qumir interpreter, "
         "experimental) or tpde (native code from TPDE, experimental, QDB_ENABLE_TPDE builds "
         "only, no JIT cache).");
-    b.Enum("allocator", NScheduler::KernelAllocatorNames, NScheduler::ParseKernelAllocator,
-        [](auto& s) -> auto& { return s.Scheduler.Scheduler.KernelAllocator; },
-        "Where large kernel blocks come from: malloc, or extent (a process-wide extent arena, "
-        "Linux only; malloc elsewhere).");
 
-    b.Section("io");
-    b.Enum("arrow_memory_pool", ArrowMemoryPoolNames, ParseArrowMemoryPool,
-        [](auto& s) -> auto& { return s.ArrowMemoryPool; },
-        "Allocator behind parquet reads.");
+    b.Section("memory");
+    b.Enum("allocator", MemoryAllocatorNames, ParseMemoryAllocator,
+        [](auto& s) -> auto& { return s.Scheduler.Scheduler.MemoryAllocator; },
+        "Memory of the kernel heap and of parquet reads, for the whole process: system (malloc and "
+        "Arrow's system pool), extent (blocks of 64 KiB and more from a process-wide extent arena, "
+        "smaller ones as system; Linux only, system elsewhere) or arrow (Arrow's default pool for both).");
 
     b.Section("net");
     b.Enum("poller", PollerBackendNames, ParsePollerBackend,

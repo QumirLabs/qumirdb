@@ -1,14 +1,19 @@
 #include <qdb/kernel/extent_cache.h>
 
+#include <arrow/memory_pool.h>
+
+#include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
-#include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <new>
 #include <set>
+#include <string>
 #include <utility>
 
 // The extent arena runs only on Linux; other platforms keep the system allocator.
@@ -160,6 +165,94 @@ TKernelExtentArena* ProcessArena() noexcept {
     return arena;
 }
 
+bool InArena(void* memory) noexcept {
+    auto* arena = ProcessArena();
+    return arena && arena->Owns(memory);
+}
+
+// Arrow frees buffers on any thread, so they bypass the worker caches.
+class TExtentMemoryPool final : public arrow::MemoryPool {
+public:
+    arrow::Status Allocate(int64_t size, int64_t alignment, uint8_t** out) override {
+        // Extents are page-aligned, which covers Arrow's default alignment.
+        void* memory = size >= 0 && alignment <= arrow::kDefaultBufferAlignment
+            ? TKernelExtentCache::Allocate(static_cast<size_t>(size), nullptr)
+            : nullptr;
+        if (memory) {
+            *out = static_cast<uint8_t*>(memory);
+        } else {
+            ARROW_RETURN_NOT_OK(System_->Allocate(size, alignment, out));
+        }
+        DidAllocate(size);
+        return arrow::Status::OK();
+    }
+
+    arrow::Status Reallocate(int64_t oldSize, int64_t newSize, int64_t alignment, uint8_t** ptr) override {
+        // A buffer moves between the system pool and the arena by a copy.
+        if (!InArena(*ptr) && newSize < static_cast<int64_t>(TKernelExtentCache::MinBytes)) {
+            ARROW_RETURN_NOT_OK(System_->Reallocate(oldSize, newSize, alignment, ptr));
+            DidFree(oldSize);
+            DidAllocate(newSize);
+            return arrow::Status::OK();
+        }
+        uint8_t* memory = nullptr;
+        ARROW_RETURN_NOT_OK(Allocate(newSize, alignment, &memory));
+        std::memcpy(memory, *ptr, static_cast<size_t>(std::min(oldSize, newSize)));
+        Free(*ptr, oldSize, alignment);
+        *ptr = memory;
+        return arrow::Status::OK();
+    }
+
+    void Free(uint8_t* buffer, int64_t size, int64_t alignment) override {
+        if (InArena(buffer)) {
+            TKernelExtentCache::Release(buffer, static_cast<size_t>(size), nullptr);
+        } else {
+            System_->Free(buffer, size, alignment);
+        }
+        DidFree(size);
+    }
+
+    int64_t bytes_allocated() const override {
+        return Bytes_.load(std::memory_order_relaxed);
+    }
+
+    int64_t max_memory() const override {
+        return MaxBytes_.load(std::memory_order_relaxed);
+    }
+
+    int64_t total_bytes_allocated() const override {
+        return TotalBytes_.load(std::memory_order_relaxed);
+    }
+
+    int64_t num_allocations() const override {
+        return Allocations_.load(std::memory_order_relaxed);
+    }
+
+    std::string backend_name() const override {
+        return "extent";
+    }
+
+private:
+    void DidAllocate(int64_t size) noexcept {
+        const int64_t bytes = Bytes_.fetch_add(size, std::memory_order_relaxed) + size;
+        TotalBytes_.fetch_add(size, std::memory_order_relaxed);
+        Allocations_.fetch_add(1, std::memory_order_relaxed);
+        int64_t peak = MaxBytes_.load(std::memory_order_relaxed);
+        while (peak < bytes && !MaxBytes_.compare_exchange_weak(peak, bytes, std::memory_order_relaxed)) {
+        }
+    }
+
+    void DidFree(int64_t size) noexcept {
+        Bytes_.fetch_sub(size, std::memory_order_relaxed);
+    }
+
+    arrow::MemoryPool* const System_ = arrow::system_memory_pool();
+    std::atomic<int64_t> Bytes_ = 0;
+    std::atomic<int64_t> MaxBytes_ = 0;
+    std::atomic<int64_t> TotalBytes_ = 0;
+    std::atomic<int64_t> Allocations_ = 0;
+};
+
 } // namespace
 
 TKernelExtentCache::~TKernelExtentCache() {
@@ -196,6 +289,9 @@ bool TKernelExtentCache::Keep(void* memory, size_t bytes) noexcept {
 }
 
 void* TKernelExtentCache::Allocate(size_t bytes, TKernelExtentCache* cache) noexcept {
+    if (bytes < MinBytes) {
+        return nullptr;
+    }
     if (auto* arena = ProcessArena()) {
         if (const size_t capacity = arena->Round(bytes)) {
             auto* memory = cache ? cache->Take(capacity) : nullptr;
@@ -209,19 +305,23 @@ void* TKernelExtentCache::Allocate(size_t bytes, TKernelExtentCache* cache) noex
             }
         }
     }
-    return std::malloc(bytes);
+    return nullptr;
 }
 
 void TKernelExtentCache::Release(void* memory, size_t bytes, TKernelExtentCache* cache) noexcept {
-    if (auto* arena = ProcessArena(); arena && arena->Owns(memory)) {
-        const size_t capacity = arena->Round(bytes);
-        ASAN_POISON_MEMORY_REGION(memory, capacity);
-        if (!cache || !cache->Keep(memory, capacity)) {
-            arena->Release(memory);
-        }
-        return;
+    auto& arena = *ProcessArena();
+    assert(arena.Owns(memory));
+    const size_t capacity = arena.Round(bytes);
+    ASAN_POISON_MEMORY_REGION(memory, capacity);
+    if (!cache || !cache->Keep(memory, capacity)) {
+        arena.Release(memory);
     }
-    std::free(memory);
+}
+
+arrow::MemoryPool* ExtentMemoryPool() {
+    // Arrow buffers can still be freed during static destruction.
+    static auto* const pool = new TExtentMemoryPool;
+    return pool;
 }
 
 } // namespace NQdb
@@ -232,12 +332,17 @@ namespace NQdb {
 
 TKernelExtentCache::~TKernelExtentCache() = default;
 
-void* TKernelExtentCache::Allocate(size_t bytes, TKernelExtentCache*) noexcept {
-    return std::malloc(bytes);
+void* TKernelExtentCache::Allocate(size_t, TKernelExtentCache*) noexcept {
+    return nullptr;
 }
 
-void TKernelExtentCache::Release(void* memory, size_t, TKernelExtentCache*) noexcept {
-    std::free(memory);
+void TKernelExtentCache::Release(void*, size_t, TKernelExtentCache*) noexcept {
+    // Allocate lends nothing without the arena.
+    assert(false);
+}
+
+arrow::MemoryPool* ExtentMemoryPool() {
+    return arrow::system_memory_pool();
 }
 
 } // namespace NQdb

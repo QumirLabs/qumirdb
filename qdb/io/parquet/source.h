@@ -2,6 +2,7 @@
 
 #include <qdb/io/io.h>
 #include <qdb/io/table.h>
+#include <qdb/kernel/allocator.h>
 #include <qdb/plan/ops/stats.h>
 #include <qdb/scheduler/lowering/scan_split.h>
 
@@ -23,24 +24,9 @@ namespace NQdb {
 class TParquetColumnScan;
 struct TParquetFileData;
 
-// Allocator behind Arrow's parquet reads. Auto prefers jemalloc and falls back
-// to Arrow's default pool; the others fall back to it when not compiled in.
-enum class EArrowMemoryPool {
-    Auto,
-    System,
-    Default,
-    Jemalloc,
-    Mimalloc,
-};
-
-// The names the config accepts.
-inline constexpr std::string_view ArrowMemoryPoolNames = "auto, system, default, jemalloc, mimalloc";
-
-std::optional<EArrowMemoryPool> ParseArrowMemoryPool(std::string_view name);
-
 // Arrow memory pools are process singletons, so the choice is process-wide.
 // Call it once at startup, before the first parquet file is opened.
-void SetArrowMemoryPool(EArrowMemoryPool pool);
+void SetArrowMemoryPool(EMemoryAllocator allocator);
 
 // A parquet table: the opened file shared by all of its scan sources. The file
 // schema and statistics are loaded once; each source creates its own

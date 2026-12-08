@@ -27,7 +27,7 @@ TThreadedScheduler::TThreadedScheduler(
     TWorkerPool& workers,
     size_t workerCount,
     size_t readyQueueCapacity,
-    bool extentAllocator)
+    EMemoryAllocator allocator)
     : Graph_(graph)
     , Workers_(workers)
     , Execution_(graph.TaskCount())
@@ -36,7 +36,7 @@ TThreadedScheduler::TThreadedScheduler(
         graph.TaskCount(),
         size_t{2}}))
     , WorkerCount_(std::max<size_t>(workerCount, 1))
-    , ExtentAllocator_(extentAllocator)
+    , Allocator_(allocator)
 {}
 
 TThreadedScheduler::~TThreadedScheduler()
@@ -210,10 +210,10 @@ void TThreadedScheduler::ScheduleOutput(TTaskNode* node, EWake wake) {
 
 void TThreadedScheduler::Work() {
     std::optional<TKernelExtentCache> cache;
-    if (ExtentAllocator_) {
+    if (Allocator_ == EMemoryAllocator::Extent) {
         cache.emplace();
     }
-    TExecutionContext context{.State = &Execution_, .ExtentCache = cache ? &*cache : nullptr};
+    TExecutionContext context{.State = &Execution_, .Allocator = Allocator_, .ExtentCache = cache ? &*cache : nullptr};
     // Terminate once every root is Finished: all output the graph needs has
     // been produced. Nodes still unfinished then feed only finished roots and
     // were abandoned by early termination (a satisfied LIMIT stops pulling,
