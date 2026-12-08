@@ -14,6 +14,8 @@ READY_TIMEOUT="${READY_TIMEOUT:-60}"
 HOSTS="${HOSTS:-}"
 # Extra qdbd arguments for every node, space-separated (e.g. "--transport:window_chunks=2").
 QDBD_ARGS="${QDBD_ARGS:-}"
+# Query the readiness probe sends; it must read a table that exists in DATA_DIR.
+READY_QUERY="${READY_QUERY:-SELECT count(*) FROM lineitem}"
 
 stop() {
     local pidfile pid
@@ -86,7 +88,7 @@ start() {
     local deadline=$((SECONDS + READY_TIMEOUT)) code before log="$CLUSTER_DIR/node1.log"
     while :; do
         before="$(grep -c 'Query: started' "$log" || true)"
-        code="$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' --data-binary 'SELECT count(*) FROM lineitem' \
+        code="$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' --data-binary "$READY_QUERY" \
             "http://${hosts[0]}:$((HTTP_PORT_BASE + 1))/api/run")" || code=000
         if [[ "$code" == 200 && "$(grep -c 'Query: started' "$log" || true)" -gt "$before" ]] \
             && grep 'Query: started' "$log" | tail -n 1 | grep -q "started $nodes fragments"; then
