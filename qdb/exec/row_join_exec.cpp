@@ -114,6 +114,7 @@ bool TRowJoinProcessor::EmitProbedMatches(TRowSet& rowSet) {
     ProbedCursor_ += produced;
     if (ProbedCursor_ >= PairBuffer_.Count) {
         PairBuffer_.Count = 0;
+        UnretainProbe(Probed_);
         Release(&Probed_);
         Probed_ = {};
         HasProbed_ = false;
@@ -188,9 +189,21 @@ void TRowJoinProcessor::ProbeBatch(TRowSet& batch) {
         return;
     }
     // The pairs refer to this batch: it lives until they are materialized.
+    if (Instrumentation_) {
+        Instrumentation_->RetainInput(batch, BuildSide_ == EJoinBuildSide::Left ? 1 : 0);
+    }
     Probed_ = batch;
     ProbedCursor_ = 0;
     HasProbed_ = true;
+}
+
+void TRowJoinProcessor::UnretainProbe(const TRowSet& batch) {
+    if (Instrumentation_) {
+        const size_t input = BuildSide_ == EJoinBuildSide::Left ? 1 : 0;
+        Instrumentation_->SetRetainedInputBytes(
+            Instrumentation_->RetainedInputBytes
+            - Instrumentation_->InputPayloadBytes(batch, input));
+    }
 }
 
 // The output of a SEMI/ANTI join is known only once the probe side has ended.
@@ -251,12 +264,7 @@ EJoinProcessorResult TRowJoinProcessor::Process(
         TRowSet batch = PendingProbe_.front().Batch;
         HeldProbeBytes_ -= PendingProbe_.front().Bytes;
         PendingProbe_.pop_front();
-        if (Instrumentation_) {
-            const size_t input = BuildSide_ == EJoinBuildSide::Left ? 1 : 0;
-            Instrumentation_->SetRetainedInputBytes(
-                Instrumentation_->RetainedInputBytes
-                - Instrumentation_->InputPayloadBytes(batch, input));
-        }
+        UnretainProbe(batch);
         ProbeBatch(batch);
         if (EmitProbedMatches(output)) {
             return EJoinProcessorResult::OK;

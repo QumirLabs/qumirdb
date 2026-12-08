@@ -117,6 +117,8 @@ private:
     // Looks the batch up and keeps it as Probed_ while it has matches to
     // materialize; releases it otherwise.
     void ProbeBatch(TRowSet& batch);
+    // Takes a held probe batch out of the instrumentation's retained input.
+    void UnretainProbe(const TRowSet& batch);
     // The probe side may be read ahead of the build: the budget is not reached.
     bool CanHoldProbe() const;
     // Payload bytes of the batch, by the instrumentation measure kernel.
