@@ -48,6 +48,7 @@ TEST(EngineSettings, SchemaDefaultsAreTheDefaultsOfTheSettings) {
     EXPECT_EQ(config.GetString("kernel", "backend"), "llvm");
     EXPECT_EQ(config.GetString("memory", "allocator"), "system");
     EXPECT_EQ(defaults.Scheduler.Scheduler.MemoryAllocator, EMemoryAllocator::System);
+    EXPECT_EQ(config.GetInt("memory", "cache_bytes"), 32 << 20);
     EXPECT_EQ(config.GetString("net", "poller"), "auto");
     EXPECT_EQ(config.GetInt("actors", "threads"), 3);
 }
@@ -133,6 +134,7 @@ TEST(EngineSettings, OverridesReachTheirFields) {
              "jit:perf=true",
              "kernel:backend=vm",
              "memory:allocator=extent",
+             "memory:cache_bytes=67108864",
              "transport:outbox_row_sets=3",
              "transport:outbox_bytes=4096",
              "transport:chunk_bytes=1024",
@@ -171,6 +173,7 @@ TEST(EngineSettings, OverridesReachTheirFields) {
     EXPECT_TRUE(settings.Scheduler.Jit.Perf);
     EXPECT_EQ(settings.Scheduler.Kernel.Backend, EKernelBackend::Vm);
     EXPECT_EQ(settings.Scheduler.Scheduler.MemoryAllocator, EMemoryAllocator::Extent);
+    EXPECT_EQ(settings.Scheduler.Scheduler.CacheBytes, size_t{64} << 20);
     EXPECT_EQ(settings.Scheduler.Transport.OutboxRowSets, 3u);
     EXPECT_EQ(settings.Scheduler.Transport.OutboxBytes, 4096u);
     EXPECT_EQ(settings.Scheduler.Transport.ChunkBytes, 1024u);
@@ -197,6 +200,7 @@ TEST(EngineSettings, BadSettingsAreErrorsThatListTheAccepted) {
     EXPECT_NE(message("scheduler:workers=0").find("an integer >= 1"), std::string::npos);
     EXPECT_NE(message("late_materialization:min_savings=0.5").find("a number >= 1"), std::string::npos);
     EXPECT_NE(message("memory:allocator=mimalloc").find("one of: system, extent, arrow"), std::string::npos);
+    EXPECT_NE(message("memory:cache_bytes=4096").find("an integer >= 1048576"), std::string::npos);
 }
 
 namespace {

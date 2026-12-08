@@ -253,6 +253,9 @@ TEngineConfigBuilder BuildEngineConfig() {
         "Memory of the kernel heap and of parquet reads, for the whole process: system (malloc and "
         "Arrow's system pool), extent (blocks of 64 KiB and more from a process-wide extent arena, "
         "smaller ones as system; Linux only, system elsewhere) or arrow (Arrow's default pool for both).");
+    b.Size("cache_bytes", [](auto& s) -> auto& { return s.Scheduler.Scheduler.CacheBytes; },
+        "Last-level cache one core shares with its neighbours; a runtime Bloom filter takes at most a "
+        "quarter of it. The default is the L3 of an AMD Zen 3 CCX.", 1 << 20);
 
     b.Section("net");
     b.Enum("poller", PollerBackendNames, ParsePollerBackend,

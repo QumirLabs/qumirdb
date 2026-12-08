@@ -401,7 +401,12 @@ Bloom sizes are powers of two so both scalar and vector probes use a block mask
 instead of division.
 
 Lanes never keep copies of the Bloom filter: a process has one per filter,
-sized by the build estimate and not by the number of build lanes. oz-lang has
+sized by the build estimate and not by the number of build lanes. Every probe
+reads one random 64-byte block, so a filter that does not fit the cache costs a
+memory miss per probed row. The size is therefore capped at a quarter of the
+last-level cache that one core shares with its neighbours (`[memory] cache_bytes`);
+a larger build gets more false positives, and a filter that saturates is disabled
+at publication. oz-lang has
 no atomic operations, so lanes queue their hashes by stripe, a range of blocks,
 and insert them under the stripe's lock. In a distributed query each fragment
 sends a copy of its process's Bloom to every fragment that probes the filter.

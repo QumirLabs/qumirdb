@@ -50,6 +50,9 @@ struct TSchedulerSettings {
     size_t StatusPeriodMs = 1000;
     // Process-wide: qdb and qdbd also pass it to SetArrowMemoryPool at startup.
     EMemoryAllocator MemoryAllocator = EMemoryAllocator::System;
+    // The last-level cache one core shares with its neighbours. 32 MiB is an AMD
+    // Zen 3 CCX's L3; an Apple M5 Pro cluster has 8 or 16 MiB of L2 and a system cache.
+    size_t CacheBytes = 32 << 20;
 };
 
 // Flow control of one remote stream between qdbd nodes, in serialized bytes;

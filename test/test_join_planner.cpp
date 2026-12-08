@@ -909,6 +909,51 @@ TEST(JoinPlanner, RuntimeFilterBloomSizeDoesNotShrinkWithBuildLanes) {
     EXPECT_EQ(bindings->Filter->StatsSnapshot().RejectedRows, 2u);
 }
 
+// Every probe reads one random block of the filter, so the filter stays within
+// a quarter of the cache whatever the build estimate.
+TEST(JoinPlanner, RuntimeFilterBloomStaysWithinAQuarterOfTheCache) {
+    std::vector<int64_t> lk = {1, 2}, lv = {10, 20};
+    std::vector<int64_t> rk = {1}, rv = {100};
+    struct TCase {
+        size_t CacheBytes;
+        size_t BloomBytes;
+    };
+    // 30M estimated rows would take 64 MiB at 12 bits per row.
+    for (const auto& [cacheBytes, bloomBytes] : {
+             TCase{NScheduler::TSchedulerSettings{}.CacheBytes, size_t{8} << 20},
+             TCase{size_t{64} << 20, size_t{16} << 20},
+             TCase{size_t{4} << 20, size_t{1} << 20},
+         })
+    {
+        SCOPED_TRACE(cacheBytes);
+        std::vector<TColumn> lcols, rcols;
+        TMockSource left({"lk", "lv"}, {KeyValBatch(lk.data(), lv.data(), 2, lcols)});
+        TMockSource right({"rk", "rv"}, {KeyValBatch(rk.data(), rv.data(), 1, rcols)});
+        const std::unordered_map<std::string, ITable*> sources{{"L", &left}, {"R", &right}};
+        NScheduler::TSettings settings;
+        settings.Scheduler.Mode = NScheduler::EExecutionMode::ThreadedScheduler;
+        settings.Scheduler.WorkerCount = 2;
+        settings.Scheduler.CacheBytes = cacheBytes;
+        auto bindings = std::make_shared<TCountingFilterBindingFactory>();
+        auto plan = PlanJoinMany(
+            "(rel join (rel source \"L\") (rel source \"R\") ((lk rk)) (inner) (emit-filter 7 right))",
+            sources, settings, bindings, [](const TOperatorPtr& root) {
+                auto stats = std::make_shared<TStats>();
+                stats->RowCount = 30'000'000;
+                TMaybeOp<TJoinOperator>(root).Cast()->Right()->Stats_ = std::move(stats);
+            });
+
+        size_t rows = 0;
+        TRowSet out{};
+        while (plan->Next(out)) {
+            rows += static_cast<size_t>(out.RowCount);
+            Release(&out);
+        }
+        EXPECT_EQ(rows, 1u);
+        EXPECT_EQ(bindings->RequestedBloomBytes, bloomBytes);
+    }
+}
+
 TEST(JoinPlanner, RuntimeFilterUsesEachUnionBranchKeyName) {
     std::vector<int64_t> lk1 = {1, 2}, lv1 = {10, 20};
     std::vector<int64_t> lk2 = {3, 4}, lv2 = {30, 40};
