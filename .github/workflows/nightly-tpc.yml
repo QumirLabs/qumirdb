@@ -37,6 +37,7 @@ jobs:
         - {arch: amd64, runner: ubuntu-26.04, backend: llvm, mode: threaded, job_timeout: 40, query_timeout: 180}
         - {arch: amd64, runner: ubuntu-26.04, backend: tpde, mode: threaded, job_timeout: 40, query_timeout: 180}
         - {arch: amd64, runner: ubuntu-26.04, backend: vm, mode: threaded, job_timeout: 60, query_timeout: 300}
+        - {arch: amd64, runner: ubuntu-26.04, backend: llvm, mode: cluster, job_timeout: 40, query_timeout: 300}
         - {arch: arm64, runner: ubuntu-26.04-arm, backend: llvm, mode: threaded, job_timeout: 40, query_timeout: 180}
         - {arch: arm64, runner: ubuntu-26.04-arm, backend: tpde, mode: threaded, job_timeout: 40, query_timeout: 180}
     steps:
@@ -69,7 +70,11 @@ jobs:
         sudo apt-get update
 
     - name: Install qdb
-      run: sudo apt-get install -y ./debs/qumirdb_*.deb
+      run: |
+        sudo apt-get install -y ./debs/qumirdb_*.deb
+        if [ "${{ matrix.mode }}" = cluster ]; then
+          sudo apt-get install -y ./debs/qumirdb-daemon_*.deb
+        fi
 
     - uses: actions/cache@v4
       with:
@@ -91,16 +96,22 @@ jobs:
       env:
         QUERY_TIMEOUT: ${{ matrix.query_timeout }}
       run: |
+        # cluster: two qdbd on 127.0.0.1 with --actors:threads=2, queries through /api/run.
         case "${{ matrix.mode }}" in
           single) args=(--scheduler:mode=single) ;;
           threaded) args=(--scheduler:mode=threaded --scheduler:workers=4) ;;
+          cluster) args=(--actors:threads=2) ;;
         esac
         args+=(--kernel:backend=${{ matrix.backend }})
+        run_suite=heavy/tools/run_suite.sh
+        if [ "${{ matrix.mode }}" = cluster ]; then
+          run_suite=qumirdb/benchmark/cluster/run_suite.sh
+        fi
         mkdir -p report
         git -C qumirdb rev-parse HEAD > report/sha.txt
         failed=0
         for suite in tpch tpcds; do
-          QDB=qdb heavy/tools/run_suite.sh "$suite" "queries/$suite" heavy/data "run/$suite" "${args[@]}"
+          QDB=qdb QDBD_BIN=qdbd "$run_suite" "$suite" "queries/$suite" heavy/data "run/$suite" "${args[@]}"
           python3 heavy/tools/compare.py --suite "$suite" --results "run/$suite" --root heavy \
             | sed "s/^/$suite\t/" >> report/statuses.tsv || failed=1
         done
@@ -111,6 +122,14 @@ jobs:
           awk -F'\t' '{printf "| %s | %s | %s | %s |\n", $1, $2, $3, $4}' report/statuses.tsv
         } >> "$GITHUB_STEP_SUMMARY"
         exit $failed
+
+    - name: Collect the node logs
+      if: failure() && matrix.mode == 'cluster'
+      run: |
+        mkdir -p report/node-logs
+        for f in run/*/cluster/node*.log; do
+          cp "$f" "report/node-logs/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$f")"
+        done
 
     # Statuses and short diffs only: the repository is private, so no answer files.
     - uses: actions/upload-artifact@v4

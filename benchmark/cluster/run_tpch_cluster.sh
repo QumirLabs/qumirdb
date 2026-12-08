@@ -36,8 +36,8 @@ else
     MODE=sql OUT_DIR="$OUT_DIR/local" RENDER_ONLY=1 bash "$ROOT/benchmark/tpch/run_tpch.sh" "$BASE_DIR" "$SF" "$QUERY_FILTER" > /dev/null
 fi
 
-trap 'bash "$HERE/cluster.sh" stop' EXIT
-bash "$HERE/cluster.sh" start "$NODES" "$THREADS"
+source "$HERE/cluster_lib.sh"
+cluster_start "$HERE" "$NODES" "$THREADS"
 
 TIMES="$OUT_DIR/times.tsv"
 : > "$TIMES"
@@ -51,8 +51,7 @@ for q in $(seq 1 22); do
     headers="$OUT_DIR/q${q}.headers"
     if [[ "$EXPLAIN" == 1 ]]; then { echo "EXPLAIN"; cat "$sql"; } > "$body"; else cp "$sql" "$body"; fi
     rm -f "$out" "$headers"
-    code_time="$(curl -s -o "$out" -D "$headers" -H "X-Qdb-Plan-Width: $PLAN_WIDTH" -w '%{http_code} %{time_total}' --max-time 3600 \
-        --data-binary "@$body" "http://$FIRST_HOST:$((HTTP_PORT_BASE + 1))/api/run")" || code_time="000 0"
+    code_time="$(cluster_query "$body" "$out" "$headers" 3600 "$PLAN_WIDTH" "$FIRST_HOST:$((HTTP_PORT_BASE + 1))")" || code_time="000 0"
     read -r code wall <<< "$code_time"
     # Server-side timings from the response headers; "-" when a header is absent.
     server=""
