@@ -1,0 +1,71 @@
+union-all
+├─ project (kind, v)
+│  └─ project (kind, v)
+│     └─ join left_semi [ws.k = ts.k]
+│        ├─ source ws AS ws
+│        └─ source ts AS ts
+├─ project (kind, v)
+│  └─ project (kind, v)
+│     └─ join left_anti [ws_1.k = ts_1.k]
+│        ├─ source ws AS ws_1
+│        └─ source ts AS ts_1
+├─ project (kind, v)
+│  └─ project (kind, v)
+│     └─ join left_semi [ws_2.k = __qdb_in__k]
+│        ├─ source ws AS ws_2
+│        └─ project (__qdb_in__k)
+│           └─ source ts AS ts_2
+├─ project (kind, v)
+│  └─ project (kind, v)
+│     └─ join left_semi [ws_3.m = __qdb_in__m]
+│        ├─ source ws AS ws_3
+│        └─ project (__qdb_in__m)
+│           └─ source ts AS ts_3
+├─ project (kind, v)
+│  └─ project (kind, v)
+│     └─ join left_semi [ws_4.k = ts_4.k, ws_4.m = ts_4.m]
+│        ├─ source ws AS ws_4
+│        └─ source ts AS ts_4
+├─ project (kind, col1)
+│  └─ join left_semi [k IS NOT DISTINCT FROM k]
+│     ├─ project (k)
+│     │  └─ aggregate keys=[k]
+│     │     └─ project (k)
+│     │        └─ source ws AS ws_5
+│     └─ project (k)
+│        └─ aggregate keys=[k]
+│           └─ project (k)
+│              └─ source ts AS ts_5
+├─ project (kind, col1)
+│  └─ project (kind, col1)
+│     └─ join left_anti [k IS NOT DISTINCT FROM k]
+│        ├─ project (k)
+│        │  └─ aggregate keys=[k]
+│        │     └─ project (k)
+│        │        └─ source ws AS ws_6
+│        └─ project (k)
+│           └─ aggregate keys=[k]
+│              └─ project (k)
+│                 └─ source ts AS ts_6
+├─ project (kind, col1)
+│  └─ project (kind, col1)
+│     └─ join left_semi [m IS NOT DISTINCT FROM m]
+│        ├─ project (m)
+│        │  └─ aggregate keys=[m]
+│        │     └─ project (m)
+│        │        └─ source ws AS ws_7
+│        └─ project (m)
+│           └─ aggregate keys=[m]
+│              └─ project (m)
+│                 └─ source ts AS ts_7
+└─ project (kind, col1)
+   └─ project (kind, col1)
+      └─ join left_anti [m IS NOT DISTINCT FROM m]
+         ├─ project (m)
+         │  └─ aggregate keys=[m]
+         │     └─ project (m)
+         │        └─ source ws AS ws_8
+         └─ project (m)
+            └─ aggregate keys=[m]
+               └─ project (m)
+                  └─ source ts AS ts_8

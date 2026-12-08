@@ -3,9 +3,11 @@
   "fixtures": {
     "t": {"json": "tables/t.json", "parquet": {"row_group_rows": 2}},
     "s": {"json": "tables/s.json", "parquet": {"row_group_rows": 2}},
-    "w": {"json": "tables/w.json", "parquet": {"row_group_rows": 8}}
+    "w": {"json": "tables/w.json", "parquet": {"row_group_rows": 8}},
+    "ws": {"json": "tables/ws.json", "parquet": {"row_group_rows": 8}},
+    "ts": {"json": "tables/ts.json", "parquet": {"row_group_rows": 2}}
   },
-  "tables": {"t": "t", "s": "s", "w": "w"},
+  "tables": {"t": "t", "s": "s", "w": "w", "ws": "ws", "ts": "ts"},
   "variants": ["single", "threaded"],
   "cases": {
     "not_exists_false.sql": {"order": "unordered"},
@@ -18,6 +20,7 @@
     "not_exists_filter_above.sql": {"order": "unordered"},
     "exists_outer_column.sql": {"order": "unordered"},
     "exists_build_outer_side.sql": {"order": "unordered", "variants": ["single", "threaded", "js"]},
-    "exists_build_subquery_side.sql": {"order": "unordered"}
+    "exists_build_subquery_side.sql": {"order": "unordered"},
+    "semi_anti_row_keys.sql": {"order": "unordered"}
   }
 }

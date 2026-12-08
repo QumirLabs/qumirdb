@@ -232,7 +232,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // sort_rowids.oz gains sort_float_rowids, which sorts (key, row id) pairs.
 // sort_fixed_rowids sorts (key, row id) arrays for every fixed-width key; sort_float_rowids goes.
 // sort_fixed_rowids keeps keys of at most 32 bits in u32 arrays.
-constexpr const char* KernelLibVersion = "73";
+// join_rows.oz: the row join probe takes the key lookup type.
+constexpr const char* KernelLibVersion = "74";
 } // namespace
 
 NQumir::NCodeGen::TLlvmRunner::TLinkedModule CompileKernelAstCached(
