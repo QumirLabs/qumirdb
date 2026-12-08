@@ -343,31 +343,161 @@ TEST(ExecPlanBuilder, SingleAndMultiCollapseJoinToSameSemanticDag) {
     EXPECT_EQ(CountKind(multi.Exec, EExecPlanNodeKind::Join), 1u);
 }
 
-// A scan types the columns it reads as codes DictString, and the stage after it
-// hands the same row on with dense strings.
-TEST(ExecPlanBuilder, DictionaryScanFeedsItsDecodeStage) {
+bool HasDictString(const NQumir::NAst::TTypePtr& type) {
+    const auto* row = static_cast<const NQumir::NAst::TStructType*>(type);
+    return row && std::ranges::any_of(row->Fields, [](const auto& field) {
+        return IsDictStringType(field.second);
+    });
+}
+
+// The stages that read DictString columns: the others take dense strings.
+bool ReadsCodes(EExecPlanNodeKind kind) {
+    switch (kind) {
+        case EExecPlanNodeKind::Filter:
+        case EExecPlanNodeKind::Project:
+        case EExecPlanNodeKind::Limit:
+        case EExecPlanNodeKind::RuntimeFilter:
+        case EExecPlanNodeKind::Aggregate:
+        case EExecPlanNodeKind::DictDecode:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void ExpectStringReadersGetStrings(const TExecPlan& plan, std::string_view sql) {
+    for (const auto& node : plan.Nodes) {
+        if (ReadsCodes(node.Kind)) {
+            continue;
+        }
+        for (const auto input : node.Inputs) {
+            EXPECT_FALSE(HasDictString(plan.Nodes[input].OutputType))
+                << ExecPlanNodeKindName(node.Kind) << " reads codes in " << sql;
+        }
+    }
+    EXPECT_FALSE(HasDictString(plan.Nodes[plan.Root].OutputType)) << sql;
+}
+
+const TExecPlanNode& OnlyNode(const TExecPlan& plan, EExecPlanNodeKind kind) {
+    const auto node = std::ranges::find(plan.Nodes, kind, &TExecPlanNode::Kind);
+    EXPECT_NE(node, plan.Nodes.end());
+    return *node;
+}
+
+// Scans of every string column as codes: t (s, k) and u (k, v).
+struct TDictionaryTables {
+    TDictionaryMockSource T{{"s", "k"}, {}, {TestTypes().Make<NQumir::NAst::TStringType>()}};
+    TDictionaryMockSource U{{"k", "v"}, {}, {TestTypes().MakeInteger(), TestTypes().Make<NQumir::NAst::TStringType>()}};
+    std::unordered_map<std::string, ITable*> Sources{{"t", &T}, {"u", &U}};
+
+    TBuiltPlan Plan(std::string_view sql, NScheduler::TSettings settings) const {
+        settings.Scan.DictionaryStrings = true;
+        return Lower(sql, Sources, std::move(settings));
+    }
+};
+
+// A column the filter reads and the plan then drops is never decoded.
+TEST(ExecPlanBuilder, DictionaryCodesOfDroppedColumnsAreNeverDecoded) {
+    TDictionaryTables tables;
+    for (const auto& settings : {SingleSettings(), MultiSettings()}) {
+        auto plan = tables.Plan("SELECT k FROM t WHERE s = 'x'", settings);
+        EXPECT_EQ(CountKind(plan.Exec, EExecPlanNodeKind::DictDecode), 0u);
+        EXPECT_TRUE(HasDictString(OnlyNode(plan.Exec, EExecPlanNodeKind::Source).OutputType));
+        ExpectStringReadersGetStrings(plan.Exec, "dropped");
+        ExpectKernelBindings(plan);
+    }
+}
+
+// The codes pass the filter and are decoded for the sink, not right after the scan.
+TEST(ExecPlanBuilder, DictionaryCodesAreDecodedAfterTheFilter) {
     using namespace NQumir::NAst;
-    TDictionaryMockSource source({"s", "k"}, {}, {TestTypes().Make<TStringType>()});
-    const std::unordered_map<std::string, ITable*> sources{{"t", &source}};
-    auto settings = MultiSettings();
-    settings.Scan.DictionaryStrings = true;
-    auto plan = Lower("SELECT s, k FROM t", sources, settings);
+    TDictionaryTables tables;
+    auto plan = tables.Plan("SELECT s, k FROM t WHERE k > 1", MultiSettings());
     ASSERT_EQ(CountKind(plan.Exec, EExecPlanNodeKind::DictDecode), 1u);
-    const auto decode = std::ranges::find(plan.Exec.Nodes, EExecPlanNodeKind::DictDecode, &TExecPlanNode::Kind);
-    ASSERT_EQ(decode->Inputs.size(), 1u);
-    const auto& scan = plan.Exec.Nodes[decode->Inputs[0]];
-    EXPECT_EQ(scan.Kind, EExecPlanNodeKind::Source);
-    const auto& scanFields = static_cast<const TStructType*>(scan.OutputType)->Fields;
-    const auto& decodedFields = static_cast<const TStructType*>(decode->OutputType)->Fields;
-    ASSERT_EQ(scanFields.size(), 2u);
-    ASSERT_EQ(decodedFields.size(), 2u);
-    EXPECT_TRUE(IsDictStringType(scanFields[0].second));
-    EXPECT_TRUE(TMaybeType<TStringType>(UnwrapNullableType(decodedFields[0].second)));
-    EXPECT_EQ(scanFields[1].second, decodedFields[1].second);
+    const auto& decode = OnlyNode(plan.Exec, EExecPlanNodeKind::DictDecode);
+    ASSERT_EQ(decode.Inputs.size(), 1u);
+    const auto& input = plan.Exec.Nodes[decode.Inputs[0]];
+    EXPECT_NE(input.Kind, EExecPlanNodeKind::Source);
+    EXPECT_TRUE(HasDictString(input.OutputType));
+    const auto& decoded = static_cast<const TStructType*>(decode.OutputType)->Fields;
+    ASSERT_EQ(decoded.size(), 2u);
+    EXPECT_TRUE(TMaybeType<TStringType>(UnwrapNullableType(decoded[0].second)));
+    EXPECT_TRUE(HasDictString(OnlyNode(plan.Exec, EExecPlanNodeKind::Source).OutputType));
+    ExpectKernelBindings(plan);
+}
+
+// A scan whose rows go to a string reader with every row reads strings: codes decoded
+// in full would only cost more.
+TEST(ExecPlanBuilder, DictionaryScanOfAStringReaderReadsStrings) {
+    TDictionaryTables tables;
+    for (const auto* sql : {"SELECT s, k FROM t", "SELECT s, k FROM t ORDER BY s"}) {
+        auto plan = tables.Plan(sql, MultiSettings());
+        EXPECT_EQ(CountKind(plan.Exec, EExecPlanNodeKind::DictDecode), 0u) << sql;
+        EXPECT_FALSE(HasDictString(OnlyNode(plan.Exec, EExecPlanNodeKind::Source).OutputType)) << sql;
+    }
+}
+
+// An aggregate on a one-to-one input groups by the codes and has the scan hash the entries.
+TEST(ExecPlanBuilder, DictionaryCodesReachTheAggregateWithTheirHashes) {
+    TDictionaryTables tables;
+    const auto* sql = "SELECT s, count(*) AS c, min(s) AS lo FROM t WHERE k > 1 GROUP BY s";
+    auto plan = tables.Plan(sql, SingleSettings());
+    EXPECT_EQ(CountKind(plan.Exec, EExecPlanNodeKind::DictDecode), 0u);
+    const auto& aggregate = OnlyNode(plan.Exec, EExecPlanNodeKind::Aggregate);
+    EXPECT_TRUE(HasDictString(plan.Exec.Nodes[aggregate.Inputs[0]].OutputType));
+    ExpectStringReadersGetStrings(plan.Exec, sql);
     ExpectKernelBindings(plan);
 
+    auto logical = BuildSqlPlan(sql, tables.Sources);
+    auto settings = SingleSettings();
+    settings.Scan.DictionaryStrings = true;
+    auto lowered = NScheduler::LowerPlanToGraph(logical, SharedTestTypes(), settings, nullptr, TestAnnotation());
+    std::vector<TDictionaryColumn> columns;
+    for (const auto& record : lowered.NodeSpecs) {
+        if (const auto* scan = record ? std::get_if<NScheduler::TParquetScanNode>(&record->Body) : nullptr) {
+            columns.insert(columns.end(), scan->DictionaryColumns.begin(), scan->DictionaryColumns.end());
+        }
+    }
+    ASSERT_EQ(columns.size(), 1u);
+    EXPECT_EQ(columns[0].Name, "s");
+    EXPECT_TRUE(columns[0].NeedHashes);
+}
+
+// Joins, sorts, windows, unions, CTEs, shuffles and the sink take strings, whatever
+// the stages before them read.
+TEST(ExecPlanBuilder, DictionaryCodesAreDecodedBeforeEveryStringReader) {
+    TDictionaryTables tables;
+    const char* queries[] = {
+        "SELECT t.s, u.v FROM t JOIN u ON t.k = u.k WHERE t.k > 1 AND u.k > 1",
+        "SELECT t.k FROM t JOIN u ON t.s = u.v WHERE t.k > 1",
+        "SELECT s, k FROM t WHERE k > 1 ORDER BY s",
+        "SELECT s, k FROM t WHERE k > 1 ORDER BY s LIMIT 3",
+        "SELECT s FROM t WHERE k > 1 LIMIT 5",
+        "SELECT s, rank() OVER (PARTITION BY s ORDER BY k) AS r FROM t WHERE k > 1",
+        "SELECT s FROM t WHERE k > 1 UNION ALL SELECT v FROM u WHERE k > 1",
+        "WITH c AS (SELECT s, k FROM t WHERE k > 1) SELECT a.s, b.k FROM c a JOIN c b ON a.k = b.k",
+        "SELECT k, min(s) AS lo, max(s) AS hi, count(DISTINCT s) AS n FROM t WHERE k > 1 GROUP BY k",
+        "SELECT s, sum(k) AS total FROM t WHERE k > 1 GROUP BY s",
+        "SELECT s, k FROM t WHERE k > 1 AND s IN (SELECT v FROM u WHERE k > 2)",
+    };
+    for (const auto* sql : queries) {
+        for (const auto& settings : {SingleSettings(), MultiSettings()}) {
+            auto plan = tables.Plan(sql, settings);
+            ExpectStringReadersGetStrings(plan.Exec, sql);
+            ExpectKernelBindings(plan);
+        }
+    }
+}
+
+TEST(ExecPlanBuilder, DictionaryStringsOffReadStrings) {
+    TDictionaryTables tables;
+    auto settings = MultiSettings();
     settings.Scan.DictionaryStrings = false;
-    EXPECT_EQ(CountKind(Lower("SELECT s, k FROM t", sources, settings).Exec, EExecPlanNodeKind::DictDecode), 0u);
+    auto plan = Lower("SELECT s, k FROM t WHERE k > 1", tables.Sources, settings);
+    EXPECT_EQ(CountKind(plan.Exec, EExecPlanNodeKind::DictDecode), 0u);
+    for (const auto& node : plan.Exec.Nodes) {
+        EXPECT_FALSE(HasDictString(node.OutputType));
+    }
 }
 
 TEST(ExecPlanBuilder, CostedRuntimeFilterIsPlacedBeforeLowering) {

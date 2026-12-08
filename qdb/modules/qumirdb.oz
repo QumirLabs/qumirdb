@@ -333,6 +333,32 @@
         (cast (+ (cast (field dict Data) i64) start) <ptr u8>)
         (- (index offsets (+ code 1)) start)))))
 
+  ;; Equals qdb_string_hash of the view bit for bit: the scan hashed the entries with the
+  ;; same function, so dictionary and dense keys meet in one table and one partition.
+  (fun qdb_dict_hash ((var v DictString)) -> i64
+    (attrs inline)
+    (block
+      (var handle = (field v Dict))
+      (var dict = (index handle 0))
+      (var hashes = (field dict Hashes))
+      (if (!= (cast hashes i64) 0)
+        (block (return (cast (index hashes (cast (field v Code) i64)) i64))))
+      (var view = (call qdb_dict_view v))
+      (return (call qdb_string_hash_bytes (field view Data) (field view Size)))))
+
+  ;; One code of one dictionary is one string; two codes are two strings only in a
+  ;; dictionary the scan proved Unique (Parquet allows duplicate entries).
+  (fun qdb_dict_eq ((var a DictString) (var b DictString)) -> bool
+    (attrs inline)
+    (block
+      (var handle = (field a Dict))
+      (if (== (cast handle i64) (cast (field b Dict) i64))
+        (block
+          (if (== (field a Code) (field b Code)) (block (return #t)))
+          (var dict = (index handle 0))
+          (if (field dict Unique) (block (return #f)))))
+      (return (== (call qdb_dict_view a) (call qdb_dict_view b)))))
+
   ;; x IN a long list of constants: a binary search in the sorted table of the
   ;; distinct values that ExpandInList writes into a string literal. The table
   ;; holds n little-endian i64 (an f64 by its bits); a literal is not aligned,

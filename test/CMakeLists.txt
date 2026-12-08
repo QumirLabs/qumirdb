@@ -137,7 +137,7 @@ if(QDB_TEST_REG_VARIANTS)
     add_test(NAME test_reg_cascade_global COMMAND test_reg ${QDB_REG_ARGS} --aggregate:cascade_global=true
         --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_cascade_global.xml)
     set_tests_properties(test_reg_cascade_global PROPERTIES COST 400 LABELS variant)
-    # Dictionary-encoded fixtures read as dictionary codes (DictString) and decoded after the scan.
+    # Dictionary-encoded fixtures read as dictionary codes (DictString), decoded before the stages that read strings.
     add_test(NAME test_reg_dictionary_strings COMMAND test_reg ${QDB_REG_ARGS}
         --dictionary-fixtures --scan:dictionary_strings=true
         --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_dictionary_strings.xml)

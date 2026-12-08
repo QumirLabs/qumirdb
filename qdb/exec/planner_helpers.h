@@ -44,6 +44,7 @@ struct TFilterColumnPlan {
 // Compilation-free filter output layout shared by native execution and the
 // typed exec-plan builder.
 TFilterColumnPlan BuildFilterColumnPlan(
+    NQumir::NAst::TTypeFactory& types,
     const TFilterOperator& filter,
     const NQumir::NAst::TTypePtr& inputType);
 
@@ -133,11 +134,13 @@ struct TProjectColumnPlan {
     NQumir::NAst::TTypePtr OutputType = nullptr;
 };
 
+// With decodeCodes a DictString column the project would pass through becomes a string.
 TProjectColumnPlan BuildProjectColumnPlan(
     NQumir::NAst::TTypeFactory& types,
     TProjectOperator& project,
     const NQumir::NAst::TStructType& inputStruct,
-    const NKernel::TAnnotationContext& annotation);
+    const NKernel::TAnnotationContext& annotation,
+    bool decodeCodes = false);
 
 // Print a human-readable runtime-plan tree for diagnostics (--verbose).
 void PrintRuntimePlan(
@@ -220,7 +223,8 @@ TProjectPlan BuildProjectPlan(
     NQumir::NAst::TTypeFactory& types,
     TProjectOperator& project,
     const NQumir::NAst::TTypePtr& inputType,
-    TKernelCompilerOptions options);
+    TKernelCompilerOptions options,
+    bool decodeCodes = false);
 
 // The project that decodes the DictString columns of `inputType` into dense strings,
 // views of their entries that the project copies, and passes the other columns through.

@@ -4273,8 +4273,8 @@ TEST(DistributedScheduler, SplitsTheMorselsOfAScanByFragment) {
     }
 }
 
-// With dictionary strings on, each scan lane hands its codes to the stage that decodes
-// them in the same fragment: every cut carries dense rows, which the wire takes.
+// With dictionary strings on, each scan lane hands its codes to its filter and the stage
+// that decodes them in the same fragment: every cut carries dense rows, which the wire takes.
 TEST(DistributedScheduler, CutsOnlyDenseRowsOfDictionaryScans) {
     using namespace NQdb::NScheduler;
     const std::string path = ::testing::TempDir() + "qdb_dictionary_split.parquet";
@@ -4294,7 +4294,7 @@ TEST(DistributedScheduler, CutsOnlyDenseRowsOfDictionaryScans) {
     TSettings settings;
     settings.ScanSplit.MaxScanTasks = 4;
     settings.Scan.DictionaryStrings = true;
-    auto lowered = LowerSql("SELECT s, count(*) FROM t GROUP BY s", source, settings);
+    auto lowered = LowerSql("SELECT s, count(*) FROM t WHERE id % 7 <> 0 GROUP BY s", source, settings);
     auto carriesCodes = [](const IConnection& connection) {
         return std::ranges::any_of(connection.RowLayouts(), &TValueLayout::Dictionary);
     };
@@ -4302,7 +4302,8 @@ TEST(DistributedScheduler, CutsOnlyDenseRowsOfDictionaryScans) {
     for (const auto& connection : lowered.Graph->Connections()) {
         codeConnections += carriesCodes(*connection);
     }
-    ASSERT_EQ(codeConnections, 1u);
+    // Scan to filter, filter to decode.
+    ASSERT_EQ(codeConnections, 2u);
     TNoSink sink;
     AttachSink(lowered, sink);
     TPartitioner partitioner(lowered.Graph->Seal(), 3);

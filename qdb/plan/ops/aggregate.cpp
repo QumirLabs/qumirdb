@@ -3,6 +3,7 @@
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
+#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 
 #include <qumir/error.h>
@@ -75,8 +76,13 @@ TTypePtr ComputeAggregateOutputType(
     if (nullableKeys) {
         outFields.emplace_back("__grouping_id__", types.MakeInteger(TIntegerType::I32));
     }
+    // A dictionary code column groups and aggregates as the strings it stands for.
+    auto sqlType = [&](const std::string& name) {
+        auto type = FieldType(inputStruct, name);
+        return type ? SqlValueType(types, type) : type;
+    };
     for (const auto& key : groupKeys) {
-        auto type = FieldType(inputStruct, key);
+        auto type = sqlType(key);
         if (nullableKeys && type && !IsNullableType(type)) {
             type = MakeNullableType(types, std::move(type));
         }
@@ -86,7 +92,7 @@ TTypePtr ComputeAggregateOutputType(
         TTypePtr argType = nullptr;
         if (agg.Arg) {
             if (auto ident = TMaybeNode<TIdentExpr>(agg.Arg)) {
-                argType = FieldType(inputStruct, ident.Cast()->Name);
+                argType = sqlType(ident.Cast()->Name);
             }
         }
         auto resultType = AggregateResultType(types, agg.Func, argType);

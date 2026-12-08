@@ -605,7 +605,7 @@ TFilterPlan BuildFilterPlan(
     TKernelCompiler compiler(std::move(options));
     auto dispatch = compiler.CompileFilter(spec);
 
-    auto columnPlan = BuildFilterColumnPlan(filter, inputType);
+    auto columnPlan = BuildFilterColumnPlan(types, filter, inputType);
     TFilterPlanData data{
         .Kernel = dispatch.Kernel,
         .KeptInputColumns = std::move(columnPlan.KeptInputColumns),
@@ -617,6 +617,7 @@ TFilterPlan BuildFilterPlan(
 }
 
 TFilterColumnPlan BuildFilterColumnPlan(
+    NQumir::NAst::TTypeFactory& types,
     const TFilterOperator& filter,
     const NQumir::NAst::TTypePtr& inputType)
 {
@@ -639,6 +640,9 @@ TFilterColumnPlan BuildFilterColumnPlan(
     if (outputStruct && !outputStruct->Fields.empty()) {
         std::vector<int32_t> keptIndices;
         keptIndices.reserve(outputStruct->Fields.size());
+        // The logical type says VARCHAR where the input carries dictionary codes.
+        auto fields = outputStruct->Fields;
+        bool dictionaryCodes = false;
         bool subsetOfInput = true;
         bool identity =
             outputStruct->Fields.size() == inputStruct->Fields.size();
@@ -658,11 +662,15 @@ TFilterColumnPlan BuildFilterColumnPlan(
             if (static_cast<size_t>(index) != o) {
                 identity = false;
             }
+            if (IsDictStringType(inputStruct->Fields[index].second)) {
+                fields[o].second = inputStruct->Fields[index].second;
+                dictionaryCodes = true;
+            }
             keptIndices.push_back(index);
         }
         if (subsetOfInput && !identity) {
             return {
-                .OutputType = std::move(outputType),
+                .OutputType = dictionaryCodes ? types.MakeStruct(std::move(fields)) : outputType,
                 .KeptInputColumns = std::move(keptIndices),
             };
         }
@@ -677,7 +685,8 @@ TProjectColumnPlan BuildProjectColumnPlan(
     NQumir::NAst::TTypeFactory& types,
     TProjectOperator& project,
     const NQumir::NAst::TStructType& inputStruct,
-    const NKernel::TAnnotationContext& annotation)
+    const NKernel::TAnnotationContext& annotation,
+    bool decodeCodes)
 {
     TProjectColumnPlan plan;
     std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>> outFields;
@@ -688,8 +697,11 @@ TProjectColumnPlan BuildProjectColumnPlan(
          ++projectionIndex)
     {
         const auto& projection = project.Projections()[projectionIndex];
-        if (auto identNode = NQumir::NAst::TMaybeNode<NQumir::NAst::TIdentExpr>(
-                projection.Expression)) {
+        auto identNode = NQumir::NAst::TMaybeNode<NQumir::NAst::TIdentExpr>(projection.Expression);
+        // A decoding project computes the string of a code column instead of passing it.
+        const bool passThrough = identNode && !(decodeCodes
+            && IsDictStringType(FieldType(&inputStruct, identNode.Cast()->Name)));
+        if (passThrough) {
             const std::string& exprName = identNode.Cast()->Name;
             auto it = std::find_if(
                 inputStruct.Fields.begin(), inputStruct.Fields.end(),
@@ -779,7 +791,8 @@ TProjectPlan BuildProjectPlan(
     NQumir::NAst::TTypeFactory& types,
     TProjectOperator& project,
     const NQumir::NAst::TTypePtr& inputType,
-    TKernelCompilerOptions options)
+    TKernelCompilerOptions options,
+    bool decodeCodes)
 {
     if (!options.RuntimeContext) {
         options.RuntimeContext = std::make_shared<TRuntimeContext>();
@@ -789,7 +802,7 @@ TProjectPlan BuildProjectPlan(
         throw std::runtime_error("project input must have TStructType");
     }
 
-    auto plan = BuildProjectColumnPlan(types, project, *inputStruct, options.Annotation);
+    auto plan = BuildProjectColumnPlan(types, project, *inputStruct, options.Annotation, decodeCodes);
 
     std::optional<uint32_t> kernel;
     if (!plan.ComputedExprs.empty()) {
@@ -827,6 +840,7 @@ TProjectPlan BuildDictDecodePlan(
     const auto* input = static_cast<const TStructType*>(inputType);
     NQumir::TLocation loc{};
     TProjectPlan plan{.OutputType = DecodedRowType(types, inputType)};
+    plan.Plan.SelectedRowsOnly = true;
     std::vector<TExprPtr> views;
     std::vector<TTypePtr> viewTypes;
     for (size_t i = 0; i < input->Fields.size(); ++i) {
@@ -837,9 +851,8 @@ TProjectPlan BuildDictDecodePlan(
         }
         const auto decoded = SqlValueType(types, type);
         plan.Plan.Columns.push_back({.Computed = true, .Index = static_cast<int32_t>(views.size())});
-        views.push_back(NQumir::MakeIntrusive<TCallExpr>(loc,
-            NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_dict_view"),
-            std::vector<TExprPtr>{NQumir::MakeIntrusive<TIdentExpr>(loc, name)}));
+        // ExpandDictString reads the column through qdb_dict_view.
+        views.push_back(NQumir::MakeIntrusive<TIdentExpr>(loc, name));
         viewTypes.push_back(ProjectJitType(types, decoded));
         plan.Plan.ComputedWidths.push_back(ProjectColumnWidth(decoded));
         plan.Plan.ComputedIsString.push_back(true);

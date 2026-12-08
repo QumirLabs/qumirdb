@@ -22,6 +22,7 @@
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/pipeline.h>
 #include <qdb/plan/types/decimal.h>
+#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/sexp/parser.h>
 #include <qdb/sql/parser.h>
@@ -243,6 +244,48 @@ TEST(ProjectE2E, FilterKeepAllRebuildsFromPlanDataAndSlot) {
         .Slot = kernel.Slot, .Runtime = kernel.RuntimeContext});
     EXPECT_EQ(RunProcess(rebuilt, data.Batch()),
         (std::vector<std::vector<int64_t>>{{3, 20}, {5, 30}}));
+}
+
+// A decode copies the entries of the rows the batch selects: the others become empty
+// strings and copy no bytes.
+TEST(ProjectE2E, DictDecodeCopiesOnlyTheSelectedRows) {
+    const std::string bytes = "abchello";
+    const std::array<int64_t, 4> entries = {0, 0, 3, 8};
+    const TStringDictionary dictionary{
+        .Size = 3, .Offsets = entries.data(),
+        .Data = reinterpret_cast<const uint8_t*>(bytes.data()), .Hashes = nullptr, .Unique = true};
+    std::array<int32_t, 4> codes = {2, 1, 1, 2};
+    std::array<int64_t, 4> keys = {7, 8, 9, 10};
+    std::array<uint8_t, 4> selection = {0, 1, 1, 0};
+    std::array<TColumn, 2> columns = {
+        TColumn{.Data = reinterpret_cast<char*>(codes.data()), .Dictionary = &dictionary},
+        TColumn{.Data = reinterpret_cast<char*>(keys.data())},
+    };
+    TRowSet batch{.Columns = columns.data(), .ColumnCount = 2, .RowCount = 4,
+        .Selection = selection.data(), .RefCount = 1};
+    auto rowType = TestTypes().MakeStruct({
+        {"s", MakeDictStringType(TestTypes())},
+        {"k", TestTypes().MakeInteger()},
+    });
+
+    std::vector<TGeneratedKernel> kernels;
+    auto decode = BuildDictDecodePlan(TestTypes(), rowType,
+        {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels});
+    ASSERT_EQ(kernels.size(), 1u);
+    const auto& kernel = kernels[*decode.Plan.Kernel];
+    auto process = MakeProjectProcess(decode.Plan, BindProject(kernel.Slot, kernel.RuntimeContext));
+    TUnaryStreamingKernelState state;
+    process(batch, state);
+
+    ASSERT_EQ(batch.ColumnCount, 2);
+    const auto& strings = batch.Columns[0];
+    ASSERT_EQ(strings.OffsetWidth, 8);
+    const auto* offsets = static_cast<const int64_t*>(strings.Offsets);
+    EXPECT_EQ((std::vector<int64_t>{offsets, offsets + 5}), (std::vector<int64_t>{0, 0, 3, 6, 6}));
+    EXPECT_EQ(std::string(strings.Data, 6), "abcabc");
+    EXPECT_EQ(batch.Selection, selection.data());
+    EXPECT_EQ(batch.Columns[1].Data, reinterpret_cast<char*>(keys.data()));
+    Release(&batch);
 }
 
 TEST(ProjectE2E, ProjectWithoutComputedColumnsRebuildsFromPlanData) {

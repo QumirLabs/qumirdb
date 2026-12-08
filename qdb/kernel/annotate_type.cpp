@@ -9,6 +9,7 @@
 #include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
+#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/type_text.h>
 #include <qdb/utils/module_path.h>
@@ -3175,6 +3176,64 @@ bool SchemaHasDecimal(const TStructType& inputType) {
     }
     return false;
 }
+
+bool IsDictStringColumn(const TExprPtr& e, const TStructType& inputType) {
+    auto id = TMaybeNode<TIdentExpr>(e);
+    if (!id) {
+        return false;
+    }
+    for (const auto& [name, type] : inputType.Fields) {
+        if (name == id.Cast()->Name) {
+            return IsDictStringType(type);
+        }
+    }
+    return false;
+}
+
+TExprPtr DictCall(const char* name, std::vector<TExprPtr> args, TLocation loc) {
+    return NQumir::MakeIntrusive<TCallExpr>(loc, Ident(name, loc), std::move(args));
+}
+
+// Every operation reads a DictString column through the view of its entry, so the later
+// passes see VARCHAR; only equality of two such columns compares their codes first.
+void ExpandDictString(TExprPtr& e, const TStructType& inputType) {
+    if (auto bin = TMaybeNode<TBinaryExpr>(e)) {
+        auto node = bin.Cast();
+        const TOperator op = node->Operator;
+        if ((op == "==" || op == "!=") && IsDictStringColumn(node->Left(), inputType)
+            && IsDictStringColumn(node->Right(), inputType))
+        {
+            const auto loc = e->Location;
+            auto eq = DictCall("qdb_dict_eq", {node->Left(), node->Right()}, loc);
+            e = op == "==" ? eq : Not(std::move(eq), loc);
+            return;
+        }
+    }
+    if (IsDictStringColumn(e, inputType)) {
+        const auto loc = e->Location;
+        e = DictCall("qdb_dict_view", {e}, loc);
+        return;
+    }
+    if (auto call = TMaybeNode<TCallExpr>(e)) {
+        for (auto& arg : call.Cast()->Args()) {
+            if (arg) {
+                ExpandDictString(arg, inputType);
+            }
+        }
+        return;
+    }
+    for (auto& child : e->MutableChildren()) {
+        if (child) {
+            ExpandDictString(child, inputType);
+        }
+    }
+}
+
+bool SchemaHasDictString(const TStructType& inputType) {
+    return std::ranges::any_of(inputType.Fields, [](const auto& field) {
+        return IsDictStringType(field.second);
+    });
+}
 } // namespace
 
 std::pair<TExprPtr, TTypePtr> ExpandNullable(
@@ -3212,8 +3271,12 @@ std::pair<TExprPtr, TTypePtr> ExpandKernelExpr(NQumir::NAst::TTypeFactory& types
     const TAnnotationContext& annotation)
 {
     TExprPtr coerced = expr;
-    if (InvolvesReal(types, expr, inputType)) {
+    if (SchemaHasDictString(inputType)) {
         coerced = CloneExpr(expr);
+        ExpandDictString(coerced, inputType);
+    }
+    if (InvolvesReal(types, coerced, inputType)) {
+        coerced = coerced == expr ? CloneExpr(expr) : coerced;
         CoerceRealOperands(types, annotation, coerced, inputType);
     }
     auto nullable = ExpandNullable(types, coerced, inputType, annotation);

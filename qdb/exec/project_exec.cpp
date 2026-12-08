@@ -37,7 +37,8 @@ TUnaryStreamProcess MakeProjectProcess(
         computeDispatch = std::move(computeDispatch),
         computedWidths = std::move(plan.ComputedWidths),
         computedIsString = std::move(plan.ComputedIsString),
-        computedIsNullable = std::move(plan.ComputedIsNullable)](
+        computedIsNullable = std::move(plan.ComputedIsNullable),
+        selectedRowsOnly = plan.SelectedRowsOnly](
         TRowSet& rowSet,
         TUnaryStreamingKernelState&)
     {
@@ -72,7 +73,7 @@ TUnaryStreamProcess MakeProjectProcess(
             bool failed = false;
             {
                 TRowErrorDeferral deferral;
-                computeDispatch(&rowSet, outBuffers.data(), &arena);
+                computeDispatch(&rowSet, outBuffers.data(), &arena, selectedRowsOnly ? selection : nullptr);
                 failed = deferral.Deferred();
             }
             if (failed) {

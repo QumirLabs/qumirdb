@@ -317,7 +317,7 @@ private:
             case EExecPlanNodeKind::Filter: {
                 auto* filter = static_cast<const TFilterOperator*>(stage.Operator);
                 auto columnPlan = BuildFilterColumnPlan(
-                    *filter, inputs[0].OutputType);
+                    *Lowered_.Types, *filter, inputs[0].OutputType);
                 outputType = std::move(columnPlan.OutputType);
                 keptColumns = std::move(columnPlan.KeptInputColumns);
                 break;

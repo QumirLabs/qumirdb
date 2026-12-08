@@ -5,6 +5,7 @@
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/date.h>
+#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/type_text.h>
@@ -248,10 +249,13 @@ NQumir::NAst::TExprPtr HashKeyValue(
     NQumir::TLocation loc{};
     auto named = TMaybeType<TNamedType>(originalType);
     if (named && (named.Cast()->Name == "StringView" ||
-                  named.Cast()->Name == "OwnedString")) {
+                  named.Cast()->Name == "OwnedString" ||
+                  named.Cast()->Name == "DictString")) {
+        // qdb_dict_hash equals qdb_string_hash of the entry: a code meets its stored string.
+        const char* hash = named.Cast()->Name == "DictString" ? "qdb_dict_hash" : "qdb_string_hash";
         return NQumir::MakeIntrusive<TCastExpr>(loc,
             NQumir::MakeIntrusive<TCallExpr>(loc,
-                NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_string_hash"),
+                NQumir::MakeIntrusive<TIdentExpr>(loc, hash),
                 std::vector<TExprPtr>{KeyValueExpr(root, path)}),
             types.MakeInteger(TIntegerType::U64));
     }
@@ -404,15 +408,31 @@ NQumir::NAst::TExprPtr EqualKeyValue(
         return NQumir::MakeIntrusive<TBinaryExpr>(
             loc, TOperator(op), std::move(left), std::move(right));
     };
-    if (leftString || rightString) {
-        if (!leftString || !rightString) {
+    const bool leftCode = IsDictStringValueType(leftType);
+    const bool rightCode = IsDictStringValueType(rightType);
+    if (leftCode && rightCode) {
+        return NQumir::MakeIntrusive<TCallExpr>(loc,
+            NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_dict_eq"),
+            std::vector<TExprPtr>{
+                KeyValueExpr("left", path), KeyValueExpr("right", path)});
+    }
+    if (leftString || rightString || leftCode || rightCode) {
+        if (!(leftString || leftCode) || !(rightString || rightCode)) {
             throw std::invalid_argument(
                 "GenKeyOperationFunDecls: mismatched string key leaves");
         }
+        // A code compares with a string through the view of its entry.
+        auto side = [&](const char* root, bool code) -> TExprPtr {
+            auto value = KeyValueExpr(root, path);
+            return code
+                ? NQumir::MakeIntrusive<TCallExpr>(loc,
+                    NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_dict_view"),
+                    std::vector<TExprPtr>{std::move(value)})
+                : value;
+        };
         return NQumir::MakeIntrusive<TCallExpr>(loc,
             NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_string_equal"),
-            std::vector<TExprPtr>{
-                KeyValueExpr("left", path), KeyValueExpr("right", path)});
+            std::vector<TExprPtr>{side("left", leftCode), side("right", rightCode)});
     }
     if (IsBinIntStorageType(leftType) || IsBinIntStorageType(rightType)) {
         if (!IsBinIntStorageType(leftType) || !IsBinIntStorageType(rightType)) {
@@ -544,6 +564,13 @@ NQumir::NAst::TExprPtr KeyOwnedBytesExpr(
         return NQumir::MakeIntrusive<TFieldAccessExpr>(
             loc, KeyValueExpr(root, path), "Size");
     }
+    if (IsDictStringValueType(originalType)) {
+        return NQumir::MakeIntrusive<TFieldAccessExpr>(loc,
+            NQumir::MakeIntrusive<TCallExpr>(loc,
+                NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_dict_view"),
+                std::vector<TExprPtr>{KeyValueExpr(root, path)}),
+            "Size");
+    }
     if (IsBinIntStorageType(originalType)) {
         return zero();
     }
@@ -587,7 +614,8 @@ NQumir::NAst::TExprPtr CloneKeyValue(
     const std::string& root,
     std::vector<std::string>& path,
     std::vector<NQumir::NAst::TExprPtr>& body,
-    size_t& nextTemporary)
+    size_t& nextTemporary,
+    const std::vector<std::string>& validPath = {})
 {
     using namespace NQumir::NAst;
     NQumir::TLocation loc{};
@@ -597,12 +625,35 @@ NQumir::NAst::TExprPtr CloneKeyValue(
     auto ident = [&](const std::string& name) -> TExprPtr {
         return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
     };
+    // A code is copied as the string of its entry. A NULL row has code 0, whose entry
+    // may be any string: it copies nothing, as KeyOwnedBytesExpr counts nothing for it.
+    const bool code = IsDictStringValueType(lookupType);
+    std::string viewName;
+    if (code && IsStringHandleType(storedType)) {
+        viewName = "owned_view_" + std::to_string(nextTemporary++);
+        auto view = NQumir::MakeIntrusive<TCallExpr>(loc, ident("qdb_dict_view"),
+            std::vector<TExprPtr>{KeyValueExpr(root, path)});
+        body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, viewName,
+            NQumir::NRegistry::QumirDbNamedType(types, "StringView")));
+        if (validPath.empty()) {
+            body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, viewName, std::move(view)));
+        } else {
+            auto zero = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types);
+            zero->Type = i64Type;
+            body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, viewName,
+                NQumir::MakeIntrusive<TCallExpr>(loc, ident("qdb_sv_from_ptr"),
+                    std::vector<TExprPtr>{
+                        NQumir::MakeIntrusive<TCastExpr>(loc, zero, ptrU8Type), zero})));
+            body.push_back(NQumir::MakeIntrusive<TIfExpr>(loc, KeyValueExpr(root, validPath),
+                NQumir::MakeIntrusive<TAssignExpr>(loc, viewName, std::move(view)), nullptr));
+        }
+    }
     auto field = [&](const std::string& name) -> TExprPtr {
         return NQumir::MakeIntrusive<TFieldAccessExpr>(
-            loc, KeyValueExpr(root, path), name);
+            loc, viewName.empty() ? KeyValueExpr(root, path) : ident(viewName), name);
     };
 
-    if (IsStringHandleType(lookupType) && IsStringHandleType(storedType)) {
+    if ((IsStringHandleType(lookupType) || code) && IsStringHandleType(storedType)) {
         const std::string dataName =
             "owned_data_" + std::to_string(nextTemporary++);
         const std::string valueName =
@@ -657,9 +708,21 @@ NQumir::NAst::TExprPtr CloneKeyValue(
                 throw std::invalid_argument(
                     "GenKeyOwnershipFunDecls: mismatched struct key fields");
             }
+            const std::string validityName = fieldName.starts_with("key_")
+                ? "valid_" + fieldName.substr(std::string("key_").size())
+                : std::string{};
+            const bool hasValidity = !validityName.empty() && std::ranges::any_of(
+                lookupStruct.Cast()->Fields,
+                [&](const auto& field) { return field.first == validityName; });
+            auto validPath = path;
+            if (hasValidity) {
+                validPath.push_back(validityName);
+            } else {
+                validPath.clear();
+            }
             path.push_back(fieldName);
             fields.push_back(CloneKeyValue(types, lookupField->second, fieldType,
-                root, path, body, nextTemporary));
+                root, path, body, nextTemporary, validPath));
             path.pop_back();
         }
         return NQumir::MakeIntrusive<TStructConstructExpr>(
@@ -1703,6 +1766,8 @@ public:
             const auto valueType = UnwrapNullableType(ac.Type);
             if (IsBinIntValueType(valueType)) {
                 ac.ValueKind = EAggValueKind::BinInt;
+            } else if (IsDictStringValueType(valueType)) {
+                ac.ValueKind = EAggValueKind::String;
             } else if (TMaybeType<TFloatType>(UnwrapNamedValueType(valueType))) {
                 ac.ValueKind = EAggValueKind::Float64;
             } else if (TMaybeType<TStringType>(UnwrapNamedValueType(valueType))) {
@@ -1774,9 +1839,9 @@ public:
         std::vector<TColumnValueAst> keyFields;
         keyFields.reserve(Key_.Fields.size());
         for (size_t fieldIndex = 0; fieldIndex < Key_.Fields.size(); ++fieldIndex) {
-            auto logicalType = Key_.Fields[fieldIndex].IsNullable
-                ? MakeNullableType(Types_, Key_.Fields[fieldIndex].Type)
-                : Key_.Fields[fieldIndex].Type;
+            const auto& keyField = Key_.Fields[fieldIndex];
+            auto logicalType = KeyColumnType(
+                Types_, keyField.LookupType, keyField.Type, keyField.IsNullable);
             keyFields.push_back(BuildColumnValueAst(
                 Types_, "key_column_" + std::to_string(fieldIndex), row,
                 "key_value_" + std::to_string(fieldIndex),
@@ -1870,7 +1935,9 @@ public:
             };
             TExprPtr valExpr;
             if (mat) {
-                if (ac.ValueKind == EAggValueKind::BinInt ||
+                if (IsDictStringType(ac.Type)) {
+                    valExpr = NOz::Call("qdb_dict_view", {mat->Value});
+                } else if (ac.ValueKind == EAggValueKind::BinInt ||
                     ac.ValueKind == EAggValueKind::String) {
                     valExpr = mat->Value;
                 } else if (ac.ValueKind == EAggValueKind::Float64) {

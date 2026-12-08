@@ -37,6 +37,14 @@ size_t AlignUp(size_t value, size_t alignment);
 // unsupported types.
 TRepresentedKeyType RepresentKeyType(NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TTypePtr& original);
 
+// The type a kernel reads a key column as: the DictString codes a lookup key holds,
+// otherwise the key type; Nullable when the key is.
+NQumir::NAst::TTypePtr KeyColumnType(
+    NQumir::NAst::TTypeFactory& types,
+    const NQumir::NAst::TTypePtr& lookupType,
+    const NQumir::NAst::TTypePtr& type,
+    bool nullable);
+
 // Shared physical key type name for aggregation and join descriptors. The name
 // is structural: component type, nullability, and order only.
 std::string PhysicalKeyTypeName(

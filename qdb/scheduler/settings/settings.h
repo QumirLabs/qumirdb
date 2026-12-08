@@ -88,7 +88,8 @@ struct TScanSplitSettings {
 
 struct TScanSettings {
     // Read the string columns whose chunks are all dictionary-encoded as codes into their
-    // dictionaries (DictString); a stage right after the scan decodes them.
+    // dictionaries (DictString); filters, projections and aggregates read the codes, and a
+    // stage before the first other reader decodes them.
     bool DictionaryStrings = false;
 };
 

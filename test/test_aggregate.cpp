@@ -26,6 +26,7 @@
 #include <qdb/plan/pipeline.h>
 #include <qdb/sexp/parser.h>
 #include <qdb/plan/types/decimal.h>
+#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/sql/parser.h>
 
@@ -41,6 +42,7 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <map>
 #include <set>
 #include <sstream>
@@ -2319,6 +2321,156 @@ TEST(AggregateE2E, NullableReducerArgumentWithNullStringKey) {
             EXPECT_EQ(sums[row], 5);
         }
         EXPECT_TRUE(IsValid(result.Columns[3], row));
+    }
+    Release(&result);
+}
+
+namespace {
+
+// A dictionary over its own buffers; with hashes, those a scan keeps for its consumers.
+struct TTestDictionary {
+    std::vector<int64_t> Offsets{0};
+    std::string Data;
+    std::vector<uint64_t> Hashes;
+    TStringDictionary Dictionary{};
+
+    TTestDictionary(const std::vector<std::string>& entries, bool hashes, bool unique) {
+        for (const auto& entry : entries) {
+            Data += entry;
+            Offsets.push_back(static_cast<int64_t>(Data.size()));
+            Hashes.push_back(static_cast<uint64_t>(qdb_string_hash_bytes(
+                reinterpret_cast<const uint8_t*>(entry.data()), static_cast<int64_t>(entry.size()))));
+        }
+        Dictionary = {
+            .Size = static_cast<int64_t>(entries.size()),
+            .Offsets = Offsets.data(),
+            .Data = reinterpret_cast<const uint8_t*>(Data.data()),
+            .Hashes = hashes ? Hashes.data() : nullptr,
+            .Unique = unique,
+        };
+    }
+};
+
+} // namespace
+
+// A code key hashes as its string does, from the scan's hashes or from its entry.
+TEST(AggregateE2E, DictionaryKeysHashAsTheirStrings) {
+    const std::vector<std::string> entries = {"", "alpha", "beta", "мир"};
+    const TTestDictionary hashed(entries, true, true);
+    const TTestDictionary plain(entries, false, true);
+    std::array<int32_t, 4> codes = {0, 1, 2, 3};
+    std::string data;
+    std::vector<int64_t> offsets{0};
+    for (const auto& entry : entries) {
+        data += entry;
+        offsets.push_back(static_cast<int64_t>(data.size()));
+    }
+    auto& types = TestTypes();
+    auto hashOf = [&](const TTypePtr& keyType, TColumn column) {
+        auto hash = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()})
+            .CompileAggregateHash(*types.MakeStruct({{"k", keyType}}), {"k"});
+        TRowSet batch{.Columns = &column, .ColumnCount = 1, .RowCount = 4, .RefCount = 1};
+        std::vector<uint64_t> hashes(4);
+        EXPECT_TRUE(hash(&batch, hashes.data()));
+        return hashes;
+    };
+    const auto expected = hashOf(types.Make<TStringType>(),
+        TColumn{.Data = data.data(), .Offsets = offsets.data(), .OffsetWidth = 8});
+    for (const auto* dictionary : {&hashed.Dictionary, &plain.Dictionary}) {
+        EXPECT_EQ(hashOf(MakeDictStringType(types),
+            TColumn{.Data = reinterpret_cast<char*>(codes.data()), .Dictionary = dictionary}), expected);
+    }
+}
+
+// Codes of several dictionaries, with and without hashes and with repeated entries, meet
+// in the groups of their strings while the table grows; MIN and MAX read a code argument
+// as its string.
+TEST(AggregateE2E, DictionaryKeysGroupByTheirStrings) {
+    auto& types = TestTypes();
+    const auto& input = *types.MakeStruct({
+        {"k", MakeNullableType(types, MakeDictStringType(types))},
+        {"m", MakeDictStringType(types)},
+        {"v", types.MakeInteger()},
+    });
+    auto ident = [](const char* name) {
+        return NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, name);
+    };
+    const std::vector<TAggregateSpec> aggs = {
+        {.Name = "s", .Func = "sum", .Arg = ident("v")},
+        {.Name = "lo", .Func = "min", .Arg = ident("m")},
+        {.Name = "hi", .Func = "max", .Arg = ident("m")},
+    };
+    TAggregateProcessor processor(
+        TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileAggregate(
+            NKernel::BuildAggregateKernelSpec(types, TestAnnotation(), input, {"k"}, aggs)),
+        {.InitialCapacity = 8});
+
+    struct TGroup {
+        int64_t Sum = 0;
+        std::optional<std::string> Min;
+        std::string Max;
+    };
+    std::map<std::optional<std::string>, TGroup> expected;
+    std::vector<std::string> letters;
+    for (char c = 'a'; c <= 'z'; ++c) {
+        letters.emplace_back(1, c);
+    }
+    const TTestDictionary mValues(letters, false, true);
+    for (int batch = 0; batch < 6; ++batch) {
+        // Code 0, which a NULL row reads, is an entry like any other; an odd batch
+        // repeats an entry.
+        std::vector<std::string> entries = {"first_entry_" + std::to_string(batch), ""};
+        for (int key = 0; key < 120; ++key) {
+            entries.push_back("key_" + std::to_string((key * 37 + batch * 11) % 120));
+        }
+        if (batch % 2) {
+            entries.push_back(entries[5]);
+        }
+        const TTestDictionary keys(entries, batch % 3 != 0, batch % 2 == 0);
+        std::vector<int32_t> keyCodes, mCodes;
+        std::vector<int64_t> values;
+        std::vector<uint8_t> mask(64, 0);
+        for (int row = 0; row < 200; ++row) {
+            const int32_t code = static_cast<int32_t>((row * 7 + batch) % static_cast<int>(entries.size()));
+            const bool valid = row % 13 != 0;
+            keyCodes.push_back(valid ? code : 0);
+            mCodes.push_back((row + batch * 3) % 26);
+            values.push_back(row + batch * 1000);
+            if (valid) {
+                mask[row / 8] |= static_cast<uint8_t>(1u << (row % 8));
+            }
+            auto& group = expected[valid ? std::optional(entries[code]) : std::nullopt];
+            const auto& m = letters[mCodes.back()];
+            group.Min = std::min(group.Min.value_or(m), m);
+            group.Max = std::max(group.Max, m);
+            group.Sum += values.back();
+        }
+        std::array<TColumn, 3> columns = {
+            TColumn{.Data = reinterpret_cast<char*>(keyCodes.data()), .Mask = mask.data(),
+                .Dictionary = &keys.Dictionary},
+            TColumn{.Data = reinterpret_cast<char*>(mCodes.data()), .Dictionary = &mValues.Dictionary},
+            TColumn{.Data = reinterpret_cast<char*>(values.data())},
+        };
+        TRowSet rows{.Columns = columns.data(), .ColumnCount = 3, .RowCount = 200, .RefCount = 1};
+        processor.Add(rows);
+    }
+
+    TRowSet result{};
+    processor.Finish(result);
+    ASSERT_EQ(result.RowCount, static_cast<int64_t>(expected.size()));
+    auto stringAt = [&](int column, int64_t row) {
+        const auto* offsets = static_cast<const int64_t*>(result.Columns[column].Offsets);
+        return std::string(result.Columns[column].Data + offsets[row],
+            result.Columns[column].Data + offsets[row + 1]);
+    };
+    const auto* sums = reinterpret_cast<const int64_t*>(result.Columns[1].Data);
+    for (int64_t row = 0; row < result.RowCount; ++row) {
+        const auto key = IsValid(result.Columns[0], row) ? std::optional(stringAt(0, row)) : std::nullopt;
+        ASSERT_TRUE(expected.contains(key)) << key.value_or("NULL");
+        const auto& group = expected.at(key);
+        EXPECT_EQ(sums[row], group.Sum) << key.value_or("NULL");
+        EXPECT_EQ(stringAt(2, row), group.Min.value_or("")) << key.value_or("NULL");
+        EXPECT_EQ(stringAt(3, row), group.Max) << key.value_or("NULL");
     }
     Release(&result);
 }
