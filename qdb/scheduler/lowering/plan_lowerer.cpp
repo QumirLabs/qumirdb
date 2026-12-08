@@ -348,10 +348,9 @@ std::optional<uint64_t> GroupingSetsRows(const TAggregateOperator& aggregate)
     return stats->RowCount * aggregate.GroupingSets().size();
 }
 
-// The keyed joins whose lanes also run the aggregate or partial window above
-// them (through filters and projects), with the rows that operator processes.
-std::unordered_map<const IOperator*, uint64_t> RowsOnJoinLanes(
-    const TOperatorPtr& root, const NScheduler::TSettings& settings)
+// The keyed joins whose lanes also run the partial of a grouping-sets aggregate
+// above them (through filters and projects), with the rows that partial emits.
+std::unordered_map<const IOperator*, uint64_t> RowsOnJoinLanes(const TOperatorPtr& root)
 {
     std::unordered_map<const IOperator*, uint64_t> joins;
     std::unordered_set<const IOperator*> visited;
@@ -359,28 +358,12 @@ std::unordered_map<const IOperator*, uint64_t> RowsOnJoinLanes(
         if (!op || !visited.insert(op.Get()).second) {
             return;
         }
-        // A grouping-sets partial, an aggregate on join partitions and a
-        // grouped partial aggregate run on their input lanes.
-        TOperatorPtr input;
-        std::optional<uint64_t> rows;
-        if (auto aggregate = TMaybeOp<TAggregateOperator>(op)) {
-            const auto& agg = *aggregate.Cast();
-            if (!agg.GroupingSets().empty()) {
-                input = agg.Input();
-                rows = GroupingSetsRows(agg);
-            } else if (CanAggregateOnJoinPartitions(agg) ||
-                (!agg.IsGlobal() && NScheduler::ShouldUsePartialAggregate(agg, settings)))
-            {
-                input = agg.Input();
-            }
-        } else if (auto window = TMaybeOp<TWindowOperator>(op); window && window.Cast()->Partial()) {
-            input = window.Cast()->Input();
-        }
-        if (input && !rows && input->Stats_) {
-            rows = input->Stats_->RowCount;
-        }
+        const auto aggregate = TMaybeOp<TAggregateOperator>(op);
+        const auto rows = aggregate && !aggregate.Cast()->GroupingSets().empty()
+            ? GroupingSetsRows(*aggregate.Cast())
+            : std::nullopt;
         if (rows) {
-            auto below = input;
+            auto below = aggregate.Cast()->Input();
             while (TMaybeOp<TFilterOperator>(below) || TMaybeOp<TProjectOperator>(below)) {
                 below = below->Inputs().front();
             }
@@ -441,7 +424,7 @@ public:
         , SourcesFeedingJoins_(Settings_.ScanSplit.MaxScanTasks == 0
             ? SourcesFeedingJoins(root)
             : std::unordered_set<const TSourceOperator*>{})
-        , RowsOnJoinLanes_(RowsOnJoinLanes(root, Settings_))
+        , RowsOnJoinLanes_(RowsOnJoinLanes(root))
     {}
 
     // Kernel options for one stage: generation only (deferred finalization),
@@ -1115,9 +1098,9 @@ private:
         return NScheduler::ChooseShufflePartitionCount(inputLanes, GroupingSetsRows(aggregate), Settings_);
     }
 
-    // A join does little work per row, and each partition adds output rowsets
-    // to every producer lane: only the rows of an aggregate or window that runs
-    // on its lanes widen it.
+    // A join, or a plain partial aggregate on its lanes, does too little work
+    // per row to repay more output rowsets per producer lane (+8% on 8M rows
+    // into a 50-group aggregate): only a grouping-sets partial widens it.
     size_t JoinPartitions(const TJoinOperator& join) const {
         const auto rows = RowsOnJoinLanes_.find(&join);
         return NScheduler::ChooseShufflePartitionCount(

@@ -948,8 +948,8 @@ TEST(ExecPlanBuilder, ExchangesWidenWithTheEstimatedRows) {
         {"SELECT id, rank() OVER (PARTITION BY id % 8 ORDER BY d9) AS r FROM t", {4}},
         // The rollup's partial runs on the join's lanes, so the join widens too.
         {"SELECT a.k, a.s, count(*) AS n" + joined + " GROUP BY ROLLUP(a.k, a.s)", {4, 4, 4}},
-        // A join that no aggregate or window runs on keeps its lanes.
-        {"SELECT a.k, a.s" + joined, {2, 2}},
+        // A join under a plain grouped aggregate keeps its lanes.
+        {"SELECT a.s, count(*) AS n" + joined + " GROUP BY a.s", {2, 2, 2}},
     };
     for (const auto& [sql, wide] : cases) {
         SCOPED_TRACE(sql);
