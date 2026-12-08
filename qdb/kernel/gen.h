@@ -115,11 +115,6 @@ NQumir::NAst::TExprPtr KernelParamIdent(
     NQumir::NAst::TTypeFactory& types, const std::string& name, NQumir::TLocation loc);
 bool IsKernelParamIdent(const NQumir::NAst::TIdentExpr& ident);
 
-void SubstFieldsInPlace(
-    NQumir::NAst::TExprPtr& expr,
-    const std::unordered_set<std::string>& fieldNames,
-    const NQumir::NAst::TExprPtr& indexIdent);
-
 // Builds a vectorized filter kernel that takes (ref TRowSet) directly.
 // fieldIndices maps each field name to its index in TRowSet.Columns.
 // Signature: void <kernel>(rowSet, arena, regexHandles, inputSelection).
