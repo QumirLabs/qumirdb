@@ -11,23 +11,15 @@
 #include <set>
 #include <utility>
 
-#if UINTPTR_MAX > UINT32_MAX && (defined(__linux__) || defined(__APPLE__))
+// The extent arena runs only on Linux; other platforms keep the system allocator.
+#if defined(__linux__)
+
+#include <sanitizer/asan_interface.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
-#if __has_include(<sanitizer/asan_interface.h>)
-#include <sanitizer/asan_interface.h>
-#endif
-#ifndef ASAN_POISON_MEMORY_REGION
-#define ASAN_POISON_MEMORY_REGION(addr, size) ((void)(addr), (void)(size))
-#define ASAN_UNPOISON_MEMORY_REGION(addr, size) ((void)(addr), (void)(size))
-#endif
-#endif
-
 namespace NQdb {
 namespace {
-
-#if UINTPTR_MAX > UINT32_MAX && (defined(__linux__) || defined(__APPLE__))
 
 class TKernelExtentArena {
 public:
@@ -45,11 +37,8 @@ public:
             return;
         }
         const size_t bytes = pages * PageSize_ * reservationFactor;
-        int flags = MAP_PRIVATE | MAP_ANONYMOUS;
-#ifdef MAP_NORESERVE
-        flags |= MAP_NORESERVE;
-#endif
-        auto* memory = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
+        auto* memory = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (memory != MAP_FAILED) {
             Base_ = static_cast<std::byte*>(memory);
             Capacity_ = bytes;
@@ -171,19 +160,15 @@ TKernelExtentArena* ProcessArena() noexcept {
     return arena;
 }
 
-#endif
-
 } // namespace
 
 TKernelExtentCache::~TKernelExtentCache() {
-#if UINTPTR_MAX > UINT32_MAX && (defined(__linux__) || defined(__APPLE__))
     if (Count_ != 0) {
         auto& arena = *ProcessArena();
         for (size_t i = 0; i < Count_; ++i) {
             arena.Release(Extents_[i].Memory);
         }
     }
-#endif
 }
 
 void* TKernelExtentCache::Take(size_t bytes) noexcept {
@@ -211,7 +196,6 @@ bool TKernelExtentCache::Keep(void* memory, size_t bytes) noexcept {
 }
 
 void* TKernelExtentCache::Allocate(size_t bytes, TKernelExtentCache* cache) noexcept {
-#if UINTPTR_MAX > UINT32_MAX && (defined(__linux__) || defined(__APPLE__))
     if (auto* arena = ProcessArena()) {
         if (const size_t capacity = arena->Round(bytes)) {
             auto* memory = cache ? cache->Take(capacity) : nullptr;
@@ -225,12 +209,10 @@ void* TKernelExtentCache::Allocate(size_t bytes, TKernelExtentCache* cache) noex
             }
         }
     }
-#endif
     return std::malloc(bytes);
 }
 
 void TKernelExtentCache::Release(void* memory, size_t bytes, TKernelExtentCache* cache) noexcept {
-#if UINTPTR_MAX > UINT32_MAX && (defined(__linux__) || defined(__APPLE__))
     if (auto* arena = ProcessArena(); arena && arena->Owns(memory)) {
         const size_t capacity = arena->Round(bytes);
         ASAN_POISON_MEMORY_REGION(memory, capacity);
@@ -239,8 +221,25 @@ void TKernelExtentCache::Release(void* memory, size_t bytes, TKernelExtentCache*
         }
         return;
     }
-#endif
     std::free(memory);
 }
 
 } // namespace NQdb
+
+#else
+
+namespace NQdb {
+
+TKernelExtentCache::~TKernelExtentCache() = default;
+
+void* TKernelExtentCache::Allocate(size_t bytes, TKernelExtentCache*) noexcept {
+    return std::malloc(bytes);
+}
+
+void TKernelExtentCache::Release(void* memory, size_t, TKernelExtentCache*) noexcept {
+    std::free(memory);
+}
+
+} // namespace NQdb
+
+#endif

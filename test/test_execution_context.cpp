@@ -217,7 +217,7 @@ TEST(ExecutionContext, AllocationAlignmentAndFailure) {
     EXPECT_EQ(heap.Bytes(), 0);
 }
 
-#if UINTPTR_MAX > UINT32_MAX && (defined(__linux__) || defined(__APPLE__))
+#if defined(__linux__)
 
 TEST(ExecutionContext, GlobalExtentsSplitBestFitAndCoalesce) {
     constexpr size_t mib = 1 << 20;
