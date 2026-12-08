@@ -16,6 +16,7 @@ add_custom_command(
 # The seed corpus: one file per distinct query of the SQL suites.
 file(GLOB_RECURSE QDB_FUZZ_QUERIES CONFIGURE_DEPENDS
     ${CMAKE_SOURCE_DIR}/test/regtest/cases/*.sql
+    ${CMAKE_CURRENT_SOURCE_DIR}/seeds/*/*.sql
     ${CMAKE_SOURCE_DIR}/benchmark/*.sql)
 add_custom_command(
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/corpus.stamp
