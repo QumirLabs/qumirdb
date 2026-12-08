@@ -3336,15 +3336,77 @@ size_t ChooseAggregatePartitionCount(
     size_t inputLanes,
     const TSettings& settings)
 {
-    // The exchange carries the input rows, or at most the groups of each lane
-    // when a partial aggregate reduces them first.
-    std::optional<uint64_t> rows;
-    const auto inputStats = aggregate.Input()->Stats_;
-    if (const auto groups = EstimateAggregateGroupCount(aggregate); inputStats && groups) {
-        const uint64_t lanes = std::max<size_t>(inputLanes, 1);
-        rows = *groups > inputStats->RowCount / lanes ? inputStats->RowCount : *groups * lanes;
+    const size_t workers = std::max<size_t>(settings.Scheduler.WorkerCount, 1);
+    const size_t base = std::min(inputLanes, std::max<size_t>(workers / 2, 1));
+
+    // An explicit [shuffle] partitions is an exact user override, matching the
+    // existing join behavior.
+    if (settings.HashShuffle.PartitionCount != 0) {
+        const size_t maxPartitions = settings.HashShuffle.MaxPartitionCount == 0
+            ? settings.HashShuffle.PartitionCount
+            : settings.HashShuffle.MaxPartitionCount;
+        return std::max<size_t>(
+            std::min(settings.HashShuffle.PartitionCount, maxPartitions),
+            1);
     }
-    return ChooseShufflePartitionCount(inputLanes, rows, settings);
+
+    auto result = std::max<size_t>(base, 1);
+    const auto inputStats = aggregate.Input()->Stats_;
+    const auto estimatedGroups = EstimateAggregateGroupCount(aggregate);
+    if (!inputStats || !estimatedGroups || *estimatedGroups == 0 ||
+        !aggregate.Input()->Type)
+    {
+        return result;
+    }
+
+    const auto inputStruct = aggregate.Input()->OutputColumns();
+    if (!inputStruct) {
+        return result;
+    }
+
+    // String shuffle copies payload bytes and showed mixed results at full
+    // fanout. Start with the statistically predictable fixed-width case.
+    for (const auto& key : aggregate.GroupKeys()) {
+        auto type = FieldType(inputStruct, key);
+        if (!type) {
+            return result;
+        }
+        const bool isDecimal = IsDecimalType(
+            UnwrapNullableType(type));
+        type = UnwrapNamedValueType(
+            UnwrapNullableType(type));
+        const bool fixedWidth =
+            static_cast<bool>(NQumir::NAst::TMaybeType<
+                NQumir::NAst::TIntegerType>(type)) ||
+            static_cast<bool>(NQumir::NAst::TMaybeType<
+                NQumir::NAst::TFloatType>(type)) ||
+            static_cast<bool>(NQumir::NAst::TMaybeType<
+                NQumir::NAst::TBoolType>(type)) ||
+            isDecimal;
+        if (!fixedWidth) {
+            return result;
+        }
+    }
+
+    constexpr uint64_t TargetGroupsPerPartition = 1ull << 20;
+    // For smaller/filtered inputs the extra scheduler and hash-shuffle fanout
+    // outweighed the added aggregate parallelism in ClickBench. Require at
+    // least two target-sized chunks of input per worker before widening.
+    if (inputStats->RowCount / TargetGroupsPerPartition < 2 * workers) {
+        return result;
+    }
+
+    const uint64_t desiredFromGroups =
+        *estimatedGroups / TargetGroupsPerPartition +
+        (*estimatedGroups % TargetGroupsPerPartition != 0);
+    const size_t maxPartitions = std::min(inputLanes, workers);
+    result = std::min<size_t>(
+        std::max<uint64_t>(desiredFromGroups, result),
+        maxPartitions);
+    if (settings.HashShuffle.MaxPartitionCount != 0) {
+        result = std::min(result, settings.HashShuffle.MaxPartitionCount);
+    }
+    return std::max<size_t>(result, 1);
 }
 
 namespace {

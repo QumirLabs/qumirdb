@@ -77,8 +77,9 @@ size_t ChooseShufflePartitionCount(
     std::optional<uint64_t> rows,
     const TSettings& settings);
 
-// ChooseShufflePartitionCount for the exchange of a plain grouped aggregate,
-// from the rows its partial aggregate or its input sends.
+// Choose hash-shuffle fanout for a plain grouped aggregate. Explicit shuffle
+// settings win; auto mode may use aggregate statistics to exceed the
+// conservative join/default fanout.
 size_t ChooseAggregatePartitionCount(
     const TAggregateOperator& aggregate,
     size_t inputLanes,
