@@ -1,0 +1,25 @@
+{
+  "schema": "<struct (part string) (s <named Nullable [string]>) (n i64) (lo i64)>",
+  "rows": [
+    ["distinct", "", "0", "0"],
+    ["distinct", "blue", "0", "0"],
+    ["distinct", "green", "0", "0"],
+    ["distinct", "plum", "0", "0"],
+    ["distinct", "red", "0", "0"],
+    ["distinct", "teal", "0", "0"],
+    ["distinct", null, "0", "0"],
+    ["group", "", "2", "11"],
+    ["group", "blue", "3", "6"],
+    ["group", "green", "4", "4"],
+    ["group", "plum", "4", "25"],
+    ["group", "red", "3", "3"],
+    ["group", "teal", "5", "9"],
+    ["group", null, "11", "1"],
+    ["join", "", "4", "11"],
+    ["join", "blue", "9", "6"],
+    ["join", "green", "12", "4"],
+    ["join", "plum", "16", "25"],
+    ["join", "red", "9", "3"],
+    ["join", "teal", "20", "9"]
+  ]
+}

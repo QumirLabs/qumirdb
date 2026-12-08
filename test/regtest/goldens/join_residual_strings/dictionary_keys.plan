@@ -1,0 +1,16 @@
+union-all
+├─ project (part, s, n, lo)
+│  └─ aggregate keys=[sd.s] aggs=[count_0=count, min_0=min]
+│     └─ source sd AS sd
+├─ project (col0, s, col2, col3)
+│  └─ project (d.s)
+│     └─ aggregate keys=[s]
+│        └─ project (s)
+│           └─ source sd AS sd_1
+└─ project (col0, s, col2, col3)
+   └─ aggregate keys=[a.s] aggs=[count_0=count, min_0=min]
+      └─ join inner [a.s = b.s]
+         ├─ project (a.s)
+         │  └─ filter (!= (% |sd_2.k| 7) 0)
+         │     └─ source sd AS sd_2 row-groups (!= (% |sd_2.k| 7) 0)
+         └─ source sd AS b
