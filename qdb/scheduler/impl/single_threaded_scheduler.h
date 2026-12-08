@@ -12,7 +12,7 @@ namespace NScheduler {
 
 class TSingleThreadedScheduler {
 public:
-    explicit TSingleThreadedScheduler(TSealedTaskGraph graph);
+    explicit TSingleThreadedScheduler(TSealedTaskGraph graph, EMemoryAllocator allocator = EMemoryAllocator::System);
 
     bool Run(std::string* error = nullptr);
     TSchedulerRunStats Stats() const;
@@ -28,6 +28,7 @@ private:
     std::list<TTaskNode*> Ready_;
     std::unordered_set<TTaskNode*> Scheduled_;
     TSchedulerRunStats Stats_;
+    EMemoryAllocator Allocator_;
     bool HasRun_ = false;
 };
 

@@ -1,8 +1,11 @@
 #include <qdb/scheduler/instrumentation/task.h>
 #include <qdb/scheduler/impl/single_threaded_scheduler.h>
 
+#include <qdb/kernel/extent_cache.h>
+
 #include <exception>
 #include <format>
+#include <optional>
 #include <utility>
 
 namespace NQdb {
@@ -17,9 +20,10 @@ void SetError(std::string* error, std::string message) {
 
 } // namespace
 
-TSingleThreadedScheduler::TSingleThreadedScheduler(TSealedTaskGraph graph)
+TSingleThreadedScheduler::TSingleThreadedScheduler(TSealedTaskGraph graph, EMemoryAllocator allocator)
     : Graph_(graph)
     , Execution_(graph.TaskCount())
+    , Allocator_(allocator)
 {}
 
 bool TSingleThreadedScheduler::Run(std::string* error) {
@@ -36,7 +40,11 @@ bool TSingleThreadedScheduler::Run(std::string* error) {
     Ready_.clear();
     Scheduled_.clear();
     Stats_ = {};
-    TExecutionContext context{.State = &Execution_};
+    std::optional<TKernelExtentCache> cache;
+    if (Allocator_ == EMemoryAllocator::Extent) {
+        cache.emplace();
+    }
+    TExecutionContext context{.State = &Execution_, .Allocator = Allocator_, .ExtentCache = cache ? &*cache : nullptr};
     // Every root pulls its own inputs; the run ends when all of them finish.
     size_t unfinishedRoots = 0;
     for (const auto& graph : Graph_.Graphs()) {

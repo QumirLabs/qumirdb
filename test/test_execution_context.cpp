@@ -2,6 +2,7 @@
 
 #include <qdb/exec/kernel_rowset.h>
 #include <qdb/kernel/execution_context.h>
+#include <qdb/kernel/extent_cache.h>
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/graph.h>
@@ -9,6 +10,7 @@
 #include <qdb/scheduler/impl/threaded_scheduler.h>
 #include <qdb/scheduler/port.h>
 
+#include <arrow/memory_pool.h>
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -113,9 +115,10 @@ TEST(ExecutionContext, TransferredAllocationOutlivesQueryAndWorker) {
     {
         TExecutionState state(1);
         std::thread([&] {
-            TExecutionContext worker{.State = &state};
+            TKernelExtentCache cache;
+            TExecutionContext worker{.State = &state, .Allocator = EMemoryAllocator::Extent, .ExtentCache = &cache};
             TTaskExecutionGuard pin(worker, 0);
-            block = qdb_alloc(64);
+            block = qdb_alloc(1 << 20);
             *static_cast<uint64_t*>(block) = 123;
             TKernelHeap::Detach(block);
             EXPECT_EQ(worker.Heap->Bytes(), 0);
@@ -215,6 +218,155 @@ TEST(ExecutionContext, AllocationAlignmentAndFailure) {
     qdb_free(nullptr);
     EXPECT_EQ(heap.Bytes(), 0);
 }
+
+TEST(ExecutionContext, ArrowAllocatorTakesEveryBlockFromArrow) {
+    auto* pool = arrow::default_memory_pool();
+    const int64_t before = pool->bytes_allocated();
+    TExecutionState state(1);
+    TExecutionContext worker{.State = &state, .Allocator = EMemoryAllocator::Arrow};
+    TTaskExecutionGuard pin(worker, 0);
+    auto* small = qdb_alloc(64);
+    auto* large = qdb_alloc(1 << 20);
+    ASSERT_NE(small, nullptr);
+    ASSERT_NE(large, nullptr);
+    EXPECT_GE(pool->bytes_allocated() - before, 64 + (1 << 20));
+    // An owned block returns to its heap; a detached one is freed without a context.
+    std::thread([&] { qdb_free(small); }).join();
+    TKernelHeap::Detach(large);
+    std::thread([&] { qdb_free(large); }).join();
+    worker.Heap->Collect();
+    EXPECT_EQ(worker.Heap->Bytes(), 0);
+    EXPECT_EQ(pool->bytes_allocated(), before);
+}
+
+#if defined(__linux__)
+
+TEST(ExecutionContext, GlobalExtentsSplitBestFitAndCoalesce) {
+    // Earlier tests leave free extents in the process arena. Every size here is far
+    // above anything they allocate, so the only free extent that can serve a request
+    // is the one this test carves itself (or the untouched tail of the arena).
+    constexpr size_t unit = size_t{64} << 20;
+    constexpr size_t guardBytes = unit / 4;
+    // The leading block keeps a small free extent of an earlier test from coalescing
+    // with the first hole.
+    auto* lead = static_cast<std::byte*>(TKernelExtentCache::Allocate(guardBytes, nullptr));
+    auto* small = static_cast<std::byte*>(TKernelExtentCache::Allocate(unit, nullptr));
+    auto* middle = static_cast<std::byte*>(TKernelExtentCache::Allocate(guardBytes, nullptr));
+    auto* large = static_cast<std::byte*>(TKernelExtentCache::Allocate(2 * unit, nullptr));
+    auto* guard = static_cast<std::byte*>(TKernelExtentCache::Allocate(guardBytes, nullptr));
+    ASSERT_NE(lead, nullptr);
+    ASSERT_NE(small, nullptr);
+    ASSERT_NE(middle, nullptr);
+    ASSERT_NE(large, nullptr);
+    ASSERT_NE(guard, nullptr);
+    EXPECT_EQ(small, lead + guardBytes);
+    EXPECT_EQ(middle, small + unit);
+    EXPECT_EQ(large, middle + guardBytes);
+    EXPECT_EQ(guard, large + 2 * unit);
+    TKernelExtentCache::Release(small, unit, nullptr);
+    TKernelExtentCache::Release(large, 2 * unit, nullptr);
+
+    // Best fit: the 1-unit hole serves both requests and is split.
+    auto* first = TKernelExtentCache::Allocate(3 * unit / 4, nullptr);
+    auto* rest = TKernelExtentCache::Allocate(unit / 4, nullptr);
+    EXPECT_EQ(first, small);
+    EXPECT_EQ(rest, small + 3 * unit / 4);
+    TKernelExtentCache::Release(first, 3 * unit / 4, nullptr);
+    TKernelExtentCache::Release(rest, unit / 4, nullptr);
+    TKernelExtentCache::Release(middle, guardBytes, nullptr);
+
+    // Both holes and the guard between them coalesce into one extent.
+    auto* merged = TKernelExtentCache::Allocate(3 * unit + guardBytes, nullptr);
+    EXPECT_EQ(merged, small);
+    TKernelExtentCache::Release(merged, 3 * unit + guardBytes, nullptr);
+    TKernelExtentCache::Release(guard, guardBytes, nullptr);
+    TKernelExtentCache::Release(lead, guardBytes, nullptr);
+}
+
+TEST(ExecutionContext, WorkerCachesLargeReturnsForTheNextTask) {
+    constexpr int64_t bytes = 256 << 10;
+    TExecutionState state(2);
+    TKernelExtentCache cache;
+    TExecutionContext worker{.State = &state, .Allocator = EMemoryAllocator::Extent, .ExtentCache = &cache};
+    void* original;
+    {
+        TTaskExecutionGuard pin(worker, 0);
+        original = qdb_alloc(bytes);
+        ASSERT_NE(original, nullptr);
+        std::thread([&] { qdb_free(original); }).join();
+        EXPECT_EQ(worker.Heap->Bytes(), bytes);
+    }
+    EXPECT_EQ(state.Heap(0).Bytes(), 0);
+    auto* shared = qdb_alloc(bytes);
+    EXPECT_NE(shared, original);
+    {
+        TTaskExecutionGuard pin(worker, 1);
+        auto* reused = qdb_alloc(bytes);
+        EXPECT_EQ(reused, original);
+        qdb_free(reused);
+    }
+    qdb_free(shared);
+}
+
+TEST(ExecutionContext, ExtentArrowPoolSplitsBuffersBySize) {
+    constexpr int64_t small = 4096;
+    constexpr int64_t large = TKernelExtentCache::MinBytes;
+    auto* pool = ExtentMemoryPool();
+    auto* system = arrow::system_memory_pool();
+    EXPECT_EQ(pool->backend_name(), "extent");
+    const int64_t before = pool->bytes_allocated();
+    const int64_t total = pool->total_bytes_allocated();
+    const int64_t allocations = pool->num_allocations();
+    const int64_t systemBefore = system->bytes_allocated();
+
+    uint8_t* buffer = nullptr;
+    uint8_t* extent = nullptr;
+    ASSERT_TRUE(pool->Allocate(small, &buffer).ok());
+    ASSERT_TRUE(pool->Allocate(large, &extent).ok());
+    EXPECT_EQ(system->bytes_allocated(), systemBefore + small);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(extent) % arrow::kDefaultBufferAlignment, 0);
+    EXPECT_EQ(pool->bytes_allocated(), before + small + large);
+
+    // Crossing the threshold moves the bytes between the system pool and the arena.
+    buffer[small - 1] = 7;
+    ASSERT_TRUE(pool->Reallocate(small, 2 * large, &buffer).ok());
+    EXPECT_EQ(buffer[small - 1], 7);
+    EXPECT_EQ(system->bytes_allocated(), systemBefore);
+    ASSERT_TRUE(pool->Reallocate(2 * large, small, &buffer).ok());
+    EXPECT_EQ(buffer[small - 1], 7);
+    EXPECT_EQ(system->bytes_allocated(), systemBefore + small);
+
+    pool->Free(buffer, small);
+    pool->Free(extent, large);
+    EXPECT_EQ(system->bytes_allocated(), systemBefore);
+    EXPECT_EQ(pool->bytes_allocated(), before);
+    EXPECT_GE(pool->max_memory(), before + small + 2 * large);
+    EXPECT_EQ(pool->num_allocations(), allocations + 4);
+    EXPECT_EQ(pool->total_bytes_allocated(), total + 2 * small + 3 * large);
+
+    // Zero size is a valid empty allocation.
+    uint8_t* empty = nullptr;
+    ASSERT_TRUE(pool->Allocate(0, &empty).ok());
+    pool->Free(empty, 0);
+    // An alignment above 64 is served by the system pool, not the arena.
+    uint8_t* aligned = nullptr;
+    ASSERT_TRUE(pool->Allocate(2 * large, 128, &aligned).ok());
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(aligned) % 128, 0);
+    EXPECT_EQ(system->bytes_allocated(), systemBefore + 2 * large);
+    pool->Free(aligned, 2 * large, 128);
+    EXPECT_EQ(system->bytes_allocated(), systemBefore);
+    // Growing inside the arena keeps the contents.
+    uint8_t* grown = nullptr;
+    ASSERT_TRUE(pool->Allocate(large, &grown).ok());
+    grown[large - 1] = 9;
+    ASSERT_TRUE(pool->Reallocate(large, 4 * large, &grown).ok());
+    EXPECT_EQ(grown[large - 1], 9);
+    EXPECT_EQ(system->bytes_allocated(), systemBefore);
+    pool->Free(grown, 4 * large);
+    EXPECT_EQ(pool->bytes_allocated(), before);
+}
+
+#endif
 
 namespace {
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <qdb/kernel/allocator.h>
 #include <qdb/kernel/backend.h>
 
 #include <algorithm>
@@ -47,6 +48,8 @@ struct TSchedulerSettings {
     size_t ReadyQueueCapacity = 1024;
     // Period of the compute actor's TComputeStatus to the query actor.
     size_t StatusPeriodMs = 1000;
+    // Process-wide: qdb and qdbd also pass it to SetArrowMemoryPool at startup.
+    EMemoryAllocator MemoryAllocator = EMemoryAllocator::System;
 };
 
 // Flow control of one remote stream between qdbd nodes, in serialized bytes;

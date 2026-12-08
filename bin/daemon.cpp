@@ -22,6 +22,7 @@
 
 #include <qdb/utils/config.h>
 #include <qdb/compiler/query.h>
+#include <qdb/io/parquet/source.h>
 #include <qdb/io/parquet/table_cache.h>
 #include <qdb/kernel/query_modules.h>
 #include <qdb/plan/ops/source.h>
@@ -346,6 +347,7 @@ int main(int argc, char** argv)
     }
     TEngineSettings engineSettings;
     ApplyEngineConfig(engineConfig, engineSettings);
+    SetArrowMemoryPool(engineSettings.Scheduler.Scheduler.MemoryAllocator);
     const TDaemonOptions options{myNodeId, leaderId, httpPort, std::move(allHosts), std::move(dataDir), std::move(engineSettings)};
 
     switch (options.Engine.Poller) {

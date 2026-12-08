@@ -247,10 +247,12 @@ TEngineConfigBuilder BuildEngineConfig() {
         "experimental) or tpde (native code from TPDE, experimental, QDB_ENABLE_TPDE builds "
         "only, no JIT cache).");
 
-    b.Section("io");
-    b.Enum("arrow_memory_pool", ArrowMemoryPoolNames, ParseArrowMemoryPool,
-        [](auto& s) -> auto& { return s.ArrowMemoryPool; },
-        "Allocator behind parquet reads.");
+    b.Section("memory");
+    b.Enum("allocator", MemoryAllocatorNames, ParseMemoryAllocator,
+        [](auto& s) -> auto& { return s.Scheduler.Scheduler.MemoryAllocator; },
+        "Memory of the kernel heap and of parquet reads, for the whole process: system (malloc and "
+        "Arrow's system pool), extent (blocks of 64 KiB and more from a process-wide extent arena, "
+        "smaller ones as system; Linux only, system elsewhere) or arrow (Arrow's default pool for both).");
 
     b.Section("net");
     b.Enum("poller", PollerBackendNames, ParsePollerBackend,

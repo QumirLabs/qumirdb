@@ -752,8 +752,8 @@ TRegTestOptions ParseRegTestOptions(int& argc, char** argv) {
             throw std::invalid_argument(applied.error());
         }
     }
-    if (options.Engine.IsSet("io", "arrow_memory_pool")) {
-        SetArrowMemoryPool(*ParseArrowMemoryPool(options.Engine.GetString("io", "arrow_memory_pool")));
+    if (options.Engine.IsSet("memory", "allocator")) {
+        SetArrowMemoryPool(*ParseMemoryAllocator(options.Engine.GetString("memory", "allocator")));
     }
     return options;
 }

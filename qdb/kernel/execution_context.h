@@ -1,5 +1,7 @@
 #pragma once
 
+#include <qdb/kernel/allocator.h>
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +16,7 @@ struct TFunction;
 
 namespace NQdb {
 
+class TKernelExtentCache;
 struct TVmProgram;
 class TVmExecutionState;
 
@@ -41,6 +44,7 @@ public:
 private:
     struct TBlock;
     static TBlock* NewBlock(size_t size) noexcept;
+    static void DeleteBlock(TBlock* block) noexcept;
     void Unlink(TBlock* block) noexcept;
 
     TBlock* Head_ = nullptr;
@@ -63,6 +67,10 @@ private:
 struct TExecutionContext {
     TExecutionState* State = nullptr;
     TKernelHeap* Heap = nullptr;
+    // Where new kernel blocks come from; each block records its own source for the free.
+    EMemoryAllocator Allocator = EMemoryAllocator::System;
+    // The worker's free extents with Extent; null returns them straight to the arena.
+    TKernelExtentCache* ExtentCache = nullptr;
     // Lazy interpreter state belongs to the worker, independently of the
     // task's heap. Migrating tasks reuse prepared code on their next worker.
     std::shared_ptr<TVmExecutionState> Vm;

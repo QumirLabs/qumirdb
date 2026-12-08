@@ -1,9 +1,12 @@
 #include <qdb/scheduler/instrumentation/task.h>
 #include <qdb/scheduler/impl/threaded_scheduler.h>
 
+#include <qdb/kernel/extent_cache.h>
+
 #include <algorithm>
 #include <cassert>
 #include <exception>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -23,7 +26,8 @@ TThreadedScheduler::TThreadedScheduler(
     TSealedTaskGraph graph,
     TWorkerPool& workers,
     size_t workerCount,
-    size_t readyQueueCapacity)
+    size_t readyQueueCapacity,
+    EMemoryAllocator allocator)
     : Graph_(graph)
     , Workers_(workers)
     , Execution_(graph.TaskCount())
@@ -32,6 +36,7 @@ TThreadedScheduler::TThreadedScheduler(
         graph.TaskCount(),
         size_t{2}}))
     , WorkerCount_(std::max<size_t>(workerCount, 1))
+    , Allocator_(allocator)
 {}
 
 TThreadedScheduler::~TThreadedScheduler()
@@ -204,7 +209,11 @@ void TThreadedScheduler::ScheduleOutput(TTaskNode* node, EWake wake) {
 }
 
 void TThreadedScheduler::Work() {
-    TExecutionContext context{.State = &Execution_};
+    std::optional<TKernelExtentCache> cache;
+    if (Allocator_ == EMemoryAllocator::Extent) {
+        cache.emplace();
+    }
+    TExecutionContext context{.State = &Execution_, .Allocator = Allocator_, .ExtentCache = cache ? &*cache : nullptr};
     // Terminate once every root is Finished: all output the graph needs has
     // been produced. Nodes still unfinished then feed only finished roots and
     // were abandoned by early termination (a satisfied LIMIT stops pulling,

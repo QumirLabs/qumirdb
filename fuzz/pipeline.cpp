@@ -167,8 +167,8 @@ void WriteTable(const fs::path& path, const TFields& fields) {
 class TEnvironment {
 public:
     TEnvironment() {
-        // The system pool lets ASan see every Arrow buffer.
-        SetArrowMemoryPool(EArrowMemoryPool::System);
+        // The system pool lets ASan see the Arrow buffers of the reads.
+        SetArrowMemoryPool(EMemoryAllocator::System);
         auto pattern = (fs::temp_directory_path() / "qdb-fuzz-XXXXXX").string();
         if (!mkdtemp(pattern.data())) {
             throw std::runtime_error("cannot create a temporary directory");

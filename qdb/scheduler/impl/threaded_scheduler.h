@@ -30,7 +30,8 @@ public:
         TSealedTaskGraph graph,
         TWorkerPool& workers,
         size_t workerCount,
-        size_t readyQueueCapacity = 0);
+        size_t readyQueueCapacity = 0,
+        EMemoryAllocator allocator = EMemoryAllocator::System);
     // Stops and waits for a run that was started, so no worker outlives the graph.
     ~TThreadedScheduler() override;
 
@@ -84,6 +85,7 @@ private:
     std::atomic<uint64_t> ReadyPushRetries_ = 0;
     std::atomic<uint64_t> EmptyReadyPolls_ = 0;
     size_t WorkerCount_;
+    EMemoryAllocator Allocator_;
     bool HasRun_ = false;
     bool Waited_ = false;
 };
