@@ -22,14 +22,23 @@ jobs:
       publish: false
 
   tpc:
+    name: tpc (${{ matrix.arch }}, ${{ matrix.backend }}, ${{ matrix.mode }})
     needs: build
-    runs-on: ubuntu-26.04
+    runs-on: ${{ matrix.runner }}
+    # The VM is the slow path (about 10 minutes on a runner); a timeout is a failure.
+    timeout-minutes: ${{ matrix.job_timeout }}
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        mode: [single, threaded]
+        include:
+        - {arch: amd64, runner: ubuntu-26.04, backend: llvm, mode: single, job_timeout: 40, query_timeout: 180}
+        - {arch: amd64, runner: ubuntu-26.04, backend: llvm, mode: threaded, job_timeout: 40, query_timeout: 180}
+        - {arch: amd64, runner: ubuntu-26.04, backend: tpde, mode: threaded, job_timeout: 40, query_timeout: 180}
+        - {arch: amd64, runner: ubuntu-26.04, backend: vm, mode: threaded, job_timeout: 60, query_timeout: 300}
+        - {arch: arm64, runner: ubuntu-26.04-arm, backend: llvm, mode: threaded, job_timeout: 40, query_timeout: 180}
+        - {arch: arm64, runner: ubuntu-26.04-arm, backend: tpde, mode: threaded, job_timeout: 40, query_timeout: 180}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -48,7 +57,7 @@ jobs:
 
     - uses: actions/download-artifact@v4
       with:
-        name: qumirdb-amd64
+        name: qumirdb-${{ matrix.arch }}
         path: debs
 
     - name: Install Arrow apt source
@@ -79,11 +88,14 @@ jobs:
 
     - name: Run and compare
       shell: bash
+      env:
+        QUERY_TIMEOUT: ${{ matrix.query_timeout }}
       run: |
         case "${{ matrix.mode }}" in
           single) args=(--scheduler:mode=single) ;;
           threaded) args=(--scheduler:mode=threaded --scheduler:workers=4) ;;
         esac
+        args+=(--kernel:backend=${{ matrix.backend }})
         mkdir -p report
         git -C qumirdb rev-parse HEAD > report/sha.txt
         failed=0
@@ -93,7 +105,7 @@ jobs:
             | sed "s/^/$suite\t/" >> report/statuses.tsv || failed=1
         done
         {
-          echo "### TPC SF1, ${{ matrix.mode }}"
+          echo "### TPC SF1, ${{ matrix.backend }}, ${{ matrix.arch }}, ${{ matrix.mode }}"
           echo "| suite | query | status | detail |"
           echo "|---|---|---|---|"
           awk -F'\t' '{printf "| %s | %s | %s | %s |\n", $1, $2, $3, $4}' report/statuses.tsv
@@ -104,18 +116,21 @@ jobs:
     - uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: tpc-${{ matrix.mode }}
+        name: tpc-${{ matrix.arch }}-${{ matrix.backend }}-${{ matrix.mode }}
         path: report
         retention-days: 14
 
   report:
-    needs: tpc
-    if: ${{ always() && needs.tpc.result == 'failure' }}
+    needs: [build, tpc]
+    if: ${{ always() && (contains(fromJSON('["failure","cancelled"]'), needs.build.result) || contains(fromJSON('["failure","cancelled"]'), needs.tpc.result)) }}
     runs-on: ubuntu-latest
     permissions:
       issues: write
+      actions: read
     steps:
+    # A job that timed out or died early has no artifact, so failed jobs come from the API.
     - uses: actions/download-artifact@v4
+      continue-on-error: true
       with:
         pattern: tpc-*
         path: report
@@ -126,16 +141,31 @@ jobs:
         REPO: ${{ github.repository }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       run: |
+        gh api --paginate "repos/$REPO/actions/runs/${{ github.run_id }}/jobs?per_page=100" \
+          --jq '.jobs[] | select(.name | test("^(tpc \\(|build /)")) | select(.conclusion != "success" and .conclusion != "skipped") | "- \(.name): \(.conclusion)"' > failed.txt
+        [ -s failed.txt ] || exit 0
         {
           echo "Nightly TPC run failed: $RUN_URL"
+          echo
+          echo "Failed jobs:"
+          cat failed.txt
           for dir in report/tpc-*; do
+            [ -d "$dir" ] || continue
+            rows=$(grep -vP '\t(equal|equal-ties|known-deviation|stale-deviation)\t' "$dir/statuses.tsv" 2>/dev/null || true)
+            [ -n "$rows" ] || continue
             echo
             echo "### ${dir#report/tpc-} (qumirdb $(cut -c1-12 "$dir/sha.txt" 2>/dev/null))"
             echo '```'
-            grep -vP '\t(equal|equal-ties|known-deviation|stale-deviation)\t' "$dir/statuses.tsv" || true
+            echo "$rows"
             echo '```'
           done
         } > body.md
+        # An issue body is limited to 65536 characters.
+        if [ "$(wc -c < body.md)" -gt 60000 ]; then
+          head -c 60000 body.md > body.cut
+          printf '\n\n(truncated, see the run: %s)\n' "$RUN_URL" >> body.cut
+          mv body.cut body.md
+        fi
         gh label create nightly-tpc --color D93F0B --description "Nightly TPC run failed" -R "$REPO" 2>/dev/null || true
         number=$(gh issue list -R "$REPO" -l nightly-tpc -s open --json number -q '.[0].number')
         if [ -z "$number" ]; then
