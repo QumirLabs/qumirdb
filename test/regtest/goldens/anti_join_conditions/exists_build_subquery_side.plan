@@ -1,0 +1,27 @@
+union-all
+├─ project (kind, v)
+│  └─ join left_semi [w.k = t.a]
+│     ├─ source w AS w
+│     └─ source t AS t
+├─ project (kind, v)
+│  └─ join left_anti [w_1.k = t_1.a]
+│     ├─ source w AS w_1
+│     └─ source t AS t_1
+├─ project (kind, v)
+│  └─ join left_semi [w_2.k = t_2.a, w_2.v = t_2.id] emit-filter 1 from right
+│     ├─ source w AS w_2 use-filter 1 keys=[w_2.k, w_2.v]
+│     └─ source t AS t_2
+├─ project (kind, v)
+│  └─ join left_anti [w_3.k = t_3.a, w_3.v = t_3.id]
+│     ├─ source w AS w_3
+│     └─ source t AS t_3
+├─ project (kind, v)
+│  └─ join left_semi [w_4.k = t_4.a]
+│     ├─ source w AS w_4
+│     └─ filter (< (* |t_4.id| |t_4.b|) 0)
+│        └─ source t AS t_4 row-groups (< (* |t_4.id| |t_4.b|) 0)
+└─ project (kind, v)
+   └─ join left_anti [w_5.k = t_5.a]
+      ├─ source w AS w_5
+      └─ filter (< (* |t_5.id| |t_5.b|) 0)
+         └─ source t AS t_5 row-groups (< (* |t_5.id| |t_5.b|) 0)

@@ -70,11 +70,33 @@ struct TOut2 {
     auto operator<=>(const TOut2&) const = default;
 };
 
-// Duplicate right keys must not duplicate SEMI output.
+// A way to run a SEMI/ANTI join: the symmetric table builds either side or
+// both (Auto), the row join table either side.
+struct TSemiAntiPlan {
+    EJoinBuildSide BuildSide;
+    bool RowTable = false;
+};
+
+const std::array<TSemiAntiPlan, 5> SemiAntiPlans = {{
+    {EJoinBuildSide::Auto},
+    {EJoinBuildSide::Left},
+    {EJoinBuildSide::Right},
+    {EJoinBuildSide::Left, true},
+    {EJoinBuildSide::Right, true},
+}};
+
+std::string SemiAntiPlanName(const TSemiAntiPlan& plan) {
+    return std::string(plan.RowTable ? "row" : "symmetric") + " table, build "
+        + std::string(JoinBuildSideName(plan.BuildSide));
+}
+
+// Duplicate right keys must not duplicate SEMI output. The row join table holds
+// no probe batch here, so neither processor reads its probe side early.
 std::vector<TOut2> RunSemiAnti(
-    EJoinType type, EJoinBuildSide buildSide, bool nullableKeys = false,
+    EJoinType type, TSemiAntiPlan plan, bool nullableKeys = false,
     bool nullsEqual = false)
 {
+    const auto buildSide = plan.BuildSide;
     std::vector<int64_t> lk0 = {1, 2}, lv0 = {10, 20};
     std::vector<int64_t> lk1 = {1, 3}, lv1 = {30, 40};
     std::vector<int64_t> rk0 = {1, 1}, rv0 = {100, 200};
@@ -98,8 +120,24 @@ std::vector<TOut2> RunSemiAnti(
     }
 
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto kernels = CompileJoin(compiler, leftType, rightType, type, nullsEqual);
-    TInnerJoinProcessor processor(std::move(kernels), type, buildSide);
+    std::optional<TInnerJoinProcessor> symmetric;
+    std::optional<TRowJoinProcessor> row;
+    if (plan.RowTable) {
+        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
+            static_cast<const TStructType&>(*leftType),
+            static_cast<const TStructType&>(*rightType),
+            {{"lk", "rk", nullsEqual}}, type, nullptr);
+        row.emplace(
+            compiler.CompileRowJoin(spec, buildSide == EJoinBuildSide::Left),
+            buildSide,
+            /*probeHoldBytes=*/0);
+    } else {
+        symmetric.emplace(
+            CompileJoin(compiler, leftType, rightType, type, nullsEqual), type, buildSide);
+    }
+    auto requiredInputSide = [&] {
+        return row ? row->RequiredInputSide() : symmetric->RequiredInputSide();
+    };
 
     int leftFetches = 0;
     int rightFetches = 0;
@@ -122,14 +160,16 @@ std::vector<TOut2> RunSemiAnti(
     TRowSet out{};
     for (;;) {
         if (buildSide == EJoinBuildSide::Right &&
-            processor.RequiredInputSide() == EJoinBuildSide::Right) {
+            requiredInputSide() == EJoinBuildSide::Right) {
             EXPECT_EQ(leftFetches, 0) << "left streamed before the right was built";
         }
         if (buildSide == EJoinBuildSide::Left &&
-            processor.RequiredInputSide() == EJoinBuildSide::Left) {
+            requiredInputSide() == EJoinBuildSide::Left) {
             EXPECT_EQ(rightFetches, 0) << "right streamed before the left was built";
         }
-        auto result = processor.Process(left, right, out);
+        auto result = row
+            ? row->Process(left, right, out)
+            : symmetric->Process(left, right, out);
         if (result == EJoinProcessorResult::NEED_DATA) continue;
         if (result == EJoinProcessorResult::FINISHED) break;
         EXPECT_EQ(out.ColumnCount, 2) << "semi/anti emits left columns only";
@@ -929,12 +969,12 @@ INSTANTIATE_TEST_SUITE_P(
     });
 
 // Building the right keys, building the left rows and the symmetric path give
-// the same rows: a left key matched by two right rows comes out once, and each
-// left duplicate of a matched key comes out.
+// the same rows on either table: a left key matched by two right rows comes
+// out once, and each left duplicate of a matched key comes out.
 TEST_P(SemiAntiOrientation, BuildRightMatchesBuildLeft) {
-    for (auto buildSide : {EJoinBuildSide::Auto, EJoinBuildSide::Left, EJoinBuildSide::Right}) {
-        SCOPED_TRACE(JoinBuildSideName(buildSide));
-        EXPECT_EQ(RunSemiAnti(GetParam(), buildSide), ExpectedSemiAnti(GetParam()));
+    for (const auto& plan : SemiAntiPlans) {
+        SCOPED_TRACE(SemiAntiPlanName(plan));
+        EXPECT_EQ(RunSemiAnti(GetParam(), plan), ExpectedSemiAnti(GetParam()));
     }
 }
 
@@ -944,9 +984,9 @@ TEST_P(SemiAntiOrientation, NullKeysNeverMatchInEitherOrientation) {
     const std::vector<TOut2> expected = GetParam() == EJoinType::LeftAnti
         ? std::vector<TOut2>{{0, 20}, {0, 40}}
         : std::vector<TOut2>{{1, 10}, {1, 30}};
-    for (auto buildSide : {EJoinBuildSide::Auto, EJoinBuildSide::Left, EJoinBuildSide::Right}) {
-        SCOPED_TRACE(JoinBuildSideName(buildSide));
-        EXPECT_EQ(RunSemiAnti(GetParam(), buildSide, true), expected);
+    for (const auto& plan : SemiAntiPlans) {
+        SCOPED_TRACE(SemiAntiPlanName(plan));
+        EXPECT_EQ(RunSemiAnti(GetParam(), plan, true), expected);
     }
 }
 
@@ -954,9 +994,9 @@ TEST_P(SemiAntiOrientation, NullEqualKeysMatchInEitherOrientation) {
     const std::vector<TOut2> expected = GetParam() == EJoinType::LeftSemi
         ? std::vector<TOut2>{{0, 20}, {0, 40}, {1, 10}, {1, 30}}
         : std::vector<TOut2>{};
-    for (auto buildSide : {EJoinBuildSide::Auto, EJoinBuildSide::Left, EJoinBuildSide::Right}) {
-        SCOPED_TRACE(JoinBuildSideName(buildSide));
-        EXPECT_EQ(RunSemiAnti(GetParam(), buildSide, true, true), expected);
+    for (const auto& plan : SemiAntiPlans) {
+        SCOPED_TRACE(SemiAntiPlanName(plan));
+        EXPECT_EQ(RunSemiAnti(GetParam(), plan, true, true), expected);
     }
 }
 

@@ -299,8 +299,8 @@ struct TJoinKernelMeta {
 // The plain data of compiled row join kernels (TRowJoinKernels without its
 // callables), so BindRowJoinKernels can rebind them from their slots.
 struct TRowJoinKernelMeta {
-    // String payload rows point into the build batches, which the caller then
-    // keeps alive until the processor is released.
+    // Build rows with a string key or payload point into the build batches,
+    // which the caller then keeps alive until the processor is released.
     bool RetainsBuildBatches = false;
     // The build side is the left side of a SEMI/ANTI join: the probe marks its
     // rows, and EmitByMark emits the output once the probe side has ended.

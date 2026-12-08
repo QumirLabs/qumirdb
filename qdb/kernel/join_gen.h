@@ -247,7 +247,7 @@ NQumir::NAst::TExprPtr GenJoinDispatchAst(
     NQumir::NAst::TTypePtr pairBufferType);
 
 // Row join table (kernel/join/join_rows.oz): the layout of one build row.
-// Every field of the build side is a payload column, in field order; the
+// Every field of the payload type is a payload column, in field order; the
 // LookupKey struct sits at KeyOffset, after the hash/next word.
 struct TRowJoinColumn {
     enum class EKind {
@@ -269,6 +269,7 @@ struct TRowJoinColumn {
 struct TRowJoinLayout {
     int64_t KeyOffset = 8;
     int64_t RowBytes = 0;
+    // A row points into its input batch: it has a string key or payload.
     bool HasString = false;
     std::vector<TRowJoinColumn> Columns;
     // Byte offset of the mark byte of a SEMI/ANTI build side, which a probe
@@ -276,10 +277,12 @@ struct TRowJoinLayout {
     int64_t MarkOffset = -1;
 };
 
+// `payloadType` holds the build columns the rows keep: all of the build side,
+// or none for the key set of a SEMI/ANTI join that builds its right side.
 // `marked` gives the rows a mark byte.
 TRowJoinLayout BuildRowJoinLayout(
     NQumir::NAst::TTypeFactory& types,
-    const NQumir::NAst::TStructType& buildType,
+    const NQumir::NAst::TStructType& payloadType,
     const TJoinKeyDescriptor& key,
     bool marked);
 
@@ -308,20 +311,31 @@ NQumir::NAst::TExprPtr GenRowJoinAppendAst(
     bool hasPrecomputedHash,
     bool nullKeys);
 
+// What a probe row does on a key match (on_match of jr_probe_candidates).
+enum class ERowJoinMatch : int64_t {
+    // A pair per build row of the key: inner and outer joins.
+    Pairs = 0,
+    // Marks the build rows of the key: SEMI/ANTI building its left side.
+    Mark = 1,
+    // One pair with a null row pointer: SEMI building its right keys.
+    ProbeRow = 2,
+    // Nothing: ANTI building its right keys.
+    Skip = 3,
+};
+
 // jr_probe_batch(table, scratch, batch, key_columns, pairs) -> bool: reads the
 // key and hash of every selected probe row into the scratch, then runs the
 // pointer pass of the row table (rt_seek_all) and the key pass of join_rows.oz
-// (jr_probe_candidates), which push one (left, right) pair per matching build
-// row. With emitUnmatched, the probe side is the preserved side of an outer
-// join: a selected row without a match, NULL keys included, gets one pair with
-// a null row pointer. When the layout has a mark, the build side is the
-// preserved side of a SEMI/ANTI join: a match marks the build rows and pushes
-// no pair.
+// (jr_probe_candidates), which acts on a match by onMatch. With emitUnmatched,
+// a selected row without a match, NULL keys included, gets one pair with a
+// null row pointer: the preserved side of an outer join, or the left side of
+// an ANTI join that builds its right keys.
 NQumir::NAst::TExprPtr GenRowJoinProbeAst(
     NQumir::NAst::TTypeFactory& types,
     const TJoinKeyDescriptor& key,
     const TRowJoinLayout& layout,
     bool probeIsLeft,
+    ERowJoinMatch onMatch,
     bool emitUnmatched,
     const std::string& funcName,
     const TRowJoinGenTypes& joinTypes,
@@ -341,7 +355,7 @@ NQumir::NAst::TExprPtr GenRowJoinDispatchAst(
 // jr_materialize(pairs, stream, start, limit, out) -> i64: the probe side's
 // columns come from the stream batch through the jt_materialize_* workers,
 // the build side's from the rows through the jr_gather_* workers. A SEMI/ANTI
-// join outputs the Left columns only, which it builds.
+// join outputs the Left columns only, from whichever side holds them.
 NQumir::NAst::TExprPtr GenRowJoinMaterializeAst(
     NQumir::NAst::TTypeFactory& types,
     const NQumir::NAst::TStructType& leftType,

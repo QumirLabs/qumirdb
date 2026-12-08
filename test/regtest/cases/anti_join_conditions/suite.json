@@ -17,6 +17,7 @@
     "not_exists_outer_equality.sql": {"order": "unordered"},
     "not_exists_filter_above.sql": {"order": "unordered"},
     "exists_outer_column.sql": {"order": "unordered"},
-    "exists_build_outer_side.sql": {"order": "unordered", "variants": ["single", "threaded", "js"]}
+    "exists_build_outer_side.sql": {"order": "unordered", "variants": ["single", "threaded", "js"]},
+    "exists_build_subquery_side.sql": {"order": "unordered"}
   }
 }

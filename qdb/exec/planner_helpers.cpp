@@ -428,10 +428,10 @@ bool RowJoinTableServes(
 {
     const auto type = join.JoinType();
     const bool rowTableType = type == EJoinType::Inner
+        || type == EJoinType::LeftSemi
+        || type == EJoinType::LeftAnti
         || (type == EJoinType::Left && buildSide == EJoinBuildSide::Right)
-        || (type == EJoinType::Right && buildSide == EJoinBuildSide::Left)
-        || ((type == EJoinType::LeftSemi || type == EJoinType::LeftAnti)
-            && buildSide == EJoinBuildSide::Left);
+        || (type == EJoinType::Right && buildSide == EJoinBuildSide::Left);
     return table == NScheduler::EJoinTableKind::Row
         && rowTableType
         && !join.Filter()

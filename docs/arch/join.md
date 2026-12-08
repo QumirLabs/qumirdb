@@ -7,7 +7,7 @@ join modes.
 
 QDB implements equi-joins with a JIT-compiled hash join. An inner join with a
 fixed build side, a LEFT or RIGHT join that builds its null-supplying side, and
-a semi or anti join without a residual that builds its left side use the row
+a semi or anti join without a residual and with a fixed build side use the row
 join table, an arena of build rows behind a salted pointer table
 ([wiki](https://github.com/QumirLabs/qumirdb/wiki/Join-implementation#row-join-table));
 the other forms use the symmetric hash join described here. The runtime
@@ -195,10 +195,12 @@ A semi or anti join emits each left row at most once, so a right row counts
 only through its key, or through the pairs a residual accepts. It has three
 plans:
 
-- Building the right side inserts the distinct right keys into the right table
-  through `InsertKeyOnly` and releases each right batch at once. Every left
-  stream row then probes the key set and is emitted at once when it has a match
-  (semi) or none (anti). No left row is stored.
+- Building the right side keeps the set of distinct right keys and no right
+  column: the symmetric hash join inserts the keys into its right table through
+  `InsertKeyOnly`, the row join table stores them as rows whose pointer table
+  holds each key once. Every left stream row then probes the key set and is
+  emitted at once when it has a match (semi) or none (anti). No left row is
+  stored.
 - Building the left side stores and hashes the left rows. Every right stream
   row probes them and marks each left row it matches; the right batch is
   released at once, and nothing is emitted while the stream runs. When the
