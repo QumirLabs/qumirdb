@@ -100,7 +100,7 @@ jobs:
         case "${{ matrix.mode }}" in
           single) args=(--scheduler:mode=single) ;;
           threaded) args=(--scheduler:mode=threaded --scheduler:workers=4) ;;
-          cluster) args=() ;;
+          cluster) args=(--actors:threads=2) ;;
         esac
         args+=(--kernel:backend=${{ matrix.backend }})
         run_suite=heavy/tools/run_suite.sh
@@ -122,6 +122,14 @@ jobs:
           awk -F'\t' '{printf "| %s | %s | %s | %s |\n", $1, $2, $3, $4}' report/statuses.tsv
         } >> "$GITHUB_STEP_SUMMARY"
         exit $failed
+
+    - name: Collect the node logs
+      if: failure() && matrix.mode == 'cluster'
+      run: |
+        mkdir -p report/node-logs
+        for f in run/*/cluster/node*.log; do
+          cp "$f" "report/node-logs/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$f")"
+        done
 
     # Statuses and short diffs only: the repository is private, so no answer files.
     - uses: actions/upload-artifact@v4
