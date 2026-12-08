@@ -1064,7 +1064,9 @@ TEST_P(SemiAntiOrientation, LeftBuildMarksOnlyPairsTheResidualAccepts) {
 }
 
 // Every join type has the same three options: build the left input, build the
-// right one, or run symmetric. SEMI/ANTI builds the side estimated
+// right one, or run symmetric. On the row join table SEMI/ANTI builds its
+// smaller input at any ratio, the right one on a tie, which it stores as keys
+// alone; on the symmetric table it builds the side estimated
 // JoinAsymmetryRatio times smaller, like an inner join.
 TEST(ChooseJoinBuildSide, SemiAntiBuildsTheSmallerSide) {
     const uint64_t small = 1000;
@@ -1076,17 +1078,26 @@ TEST(ChooseJoinBuildSide, SemiAntiBuildsTheSmallerSide) {
         ASSERT_TRUE(join);
         auto* j = static_cast<TJoinOperator*>(join.Get());
 
-        j->Left()->Stats_ = Rows(big);
-        j->Right()->Stats_ = Rows(small);
-        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Right);
+        for (auto table : {DefaultTable, SymmetricTable}) {
+            j->Left()->Stats_ = Rows(big);
+            j->Right()->Stats_ = Rows(small);
+            EXPECT_EQ(ChooseJoinBuildSide(*j, table), EJoinBuildSide::Right);
 
-        j->Left()->Stats_ = Rows(small);
-        j->Right()->Stats_ = Rows(big);
-        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Left);
+            j->Left()->Stats_ = Rows(small);
+            j->Right()->Stats_ = Rows(big);
+            EXPECT_EQ(ChooseJoinBuildSide(*j, table), EJoinBuildSide::Left);
+        }
 
         j->Left()->Stats_ = Rows(small);
         j->Right()->Stats_ = Rows(small * 2);
-        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Auto);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Left);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, SymmetricTable), EJoinBuildSide::Auto);
+
+        j->Left()->Stats_ = Rows(small * 2 - 1);
+        j->Right()->Stats_ = Rows(small * 2);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Left);
+        j->Left()->Stats_ = Rows(small * 2);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Right);
 
         j->Right()->Stats_ = nullptr;
         EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Auto);

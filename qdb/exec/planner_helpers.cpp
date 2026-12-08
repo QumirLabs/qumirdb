@@ -486,23 +486,25 @@ EJoinBuildSide ChooseJoinBuildSide(
     // unmatched stream row at once.
     //
     // The row join table has no adaptive mode: it needs a fixed build side, so
-    // an inner join it serves builds its smaller input at any ratio. The
-    // symmetric inner path (a residual, or the symmetric table) stops storing the
-    // other input once one ends, and a fixed build side there makes the probe
-    // input wait, so it fixes a build side only at JoinAsymmetryRatio. SEMI/ANTI
-    // uses the same margin. Its symmetric path stores the left rows and the
-    // distinct right keys; a right build side stores the right keys alone, and
-    // a left build side stores the left rows, marks the ones the right stream
-    // matches and emits the marked (SEMI) or unmarked (ANTI) ones at its end.
-    const bool rowTableInner = type == EJoinType::Inner
+    // an inner or SEMI/ANTI join it serves builds its smaller input at any
+    // ratio. The symmetric inner path (a residual, or the symmetric table) stops
+    // storing the other input once one ends, and a fixed build side there makes
+    // the probe input wait, so it fixes a build side only at JoinAsymmetryRatio.
+    // SEMI/ANTI with the symmetric table uses the same margin. Its symmetric
+    // path stores the left rows and the distinct right keys; a right build side
+    // stores the right keys alone, and a left build side stores the left rows,
+    // marks the ones the right stream matches and emits the marked (SEMI) or
+    // unmarked (ANTI) ones at its end.
+    const bool rowTable = (type == EJoinType::Inner || semiAnti)
         && RowJoinTableServes(join, table, EJoinBuildSide::Left);
-    const double margin = outer || rowTableInner ? 1.0 : JoinAsymmetryRatio;
+    const double margin = outer || rowTable ? 1.0 : JoinAsymmetryRatio;
     const double l = static_cast<double>(leftStats->RowCount);
     const double r = static_cast<double>(rightStats->RowCount);
     auto rows = [&](EJoinBuildSide side) {
         return side == EJoinBuildSide::Left ? l : r;
     };
-    // The side checked first wins a tie: the preserved side of an outer join.
+    // The side checked first wins a tie: the preserved side of an outer join,
+    // else the right side, which SEMI/ANTI stores as keys alone.
     const auto first = type == EJoinType::Left
         ? EJoinBuildSide::Left
         : EJoinBuildSide::Right;

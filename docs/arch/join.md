@@ -43,11 +43,12 @@ crosses it is still accepted (a batch larger than the budget too, when nothing
 is held) and the peak can exceed the budget by one batch per task. A residual
 join, which runs on the symmetric table, and a join configured with `[join] table =
 symmetric` (the browser) fix an inner build side only at a 10:1 asymmetry.
-LEFT/RIGHT outer joins build whichever input is estimated smaller. SEMI/ANTI
-joins choose among the right side (key-only table), the left side and the
-symmetric path by the same 10:1 margin; a left build side stores the left rows,
-marks the ones the right stream matches and emits the marked (SEMI) or unmarked
-(ANTI) rows when the stream ends. A runtime filter may also require completing
+LEFT/RIGHT outer joins build whichever input is estimated smaller, and so do
+SEMI/ANTI joins without a residual on the row join table. With `[join] table =
+symmetric` they choose among the right side (key-only table), the left side and
+the symmetric path by the same 10:1 margin; a left build side stores the left
+rows, marks the ones the right stream matches and emits the marked (SEMI) or
+unmarked (ANTI) rows when the stream ends. A runtime filter may also require completing
 its build input first. The build side finishes before the probe stream starts;
 poor estimates can still affect work and memory.
 
@@ -172,14 +173,15 @@ side ends, so the outer build-side rule needs no large asymmetry margin.
 Unknown estimates keep the symmetric path, and so does FULL.
 
 Semi and anti joins have the same three options: build the right input, build
-the left one, or run symmetric. Lowering builds the input estimated
-`JoinAsymmetryRatio` (10) times smaller, as for an inner join, and runs the
-symmetric path otherwise or without estimates. A residual requires the left
-build side. A semi join without a residual can publish a runtime filter from
-either input, making its producer the build side. A semi or anti join with a
-residual can publish from its left build side. The filter removes right rows
-whose keys cannot mark any left row. A key match still has to pass the
-residual before the join marks the left row.
+the left one, or run symmetric. On the row join table lowering builds the input
+estimated smaller, the right one on a tie, as for an inner join. With `[join]
+table = symmetric` it builds the input estimated `JoinAsymmetryRatio` (10) times
+smaller and runs the symmetric path otherwise. Without estimates it runs the
+symmetric path. A residual requires the left build side. A semi join without a
+residual can publish a runtime filter from either input, making its producer the
+build side. A semi or anti join with a residual can publish from its left build
+side. The filter removes right rows whose keys cannot mark any left row. A key
+match still has to pass the residual before the join marks the left row.
 
 ## Execution by join type
 
