@@ -692,6 +692,8 @@ NQumir::NAst::TExprPtr KernelParamIdent(
     return ident;
 }
 
+// Contract: a kernel parameter is an identifier with Type set and a column reference never has
+// one, so create parameters only through KernelParamIdent and never type a column identifier.
 bool IsKernelParamIdent(const NQumir::NAst::TIdentExpr& ident)
 {
     return ident.Type != nullptr;
