@@ -1,6 +1,7 @@
 #include <qdb/kernel/spec.h>
 
 #include <qdb/kernel/annotate_type.h>
+#include <qdb/kernel/gen.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/plan/clone_expr.h>
 #include <qdb/plan/passes/unbound_vars.h>
@@ -81,13 +82,13 @@ void LowerRegexCalls(
         call.Cast()->Location, static_cast<int64_t>(id), types);
     auto handle = NQumir::MakeIntrusive<TIndexExpr>(
         call.Cast()->Location,
-        NQumir::MakeIntrusive<TIdentExpr>(call.Cast()->Location, "__regexes__"),
+        KernelParamIdent(types, "__regexes__", call.Cast()->Location),
         std::move(index));
     auto lowered = NQumir::MakeIntrusive<TCallExpr>(
         call.Cast()->Location,
         NQumir::MakeIntrusive<TIdentExpr>(call.Cast()->Location, "qdb_regexp_replace"),
         std::vector<TExprPtr>{
-            NQumir::MakeIntrusive<TIdentExpr>(call.Cast()->Location, "__arena__"),
+            KernelParamIdent(types, "__arena__", call.Cast()->Location),
             std::move(handle),
             call.Cast()->Args()[0],
         });

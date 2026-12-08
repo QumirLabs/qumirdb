@@ -106,8 +106,15 @@ void QualifyExpr(TExprPtr& expr, const TStructType& schema) {
         ident.Cast()->Name = QualifyIdent(schema, ident.Cast()->Name);
         return;
     }
+    // A call's callee names a function, not a column.
+    const TExpr* callee = nullptr;
+    if (auto call = TMaybeNode<TCallExpr>(expr)) {
+        callee = call.Cast()->Callee().Get();
+    }
     for (auto& child : expr->MutableChildren()) {
-        QualifyExpr(child, schema);
+        if (child.Get() != callee) {
+            QualifyExpr(child, schema);
+        }
     }
 }
 

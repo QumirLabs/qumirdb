@@ -2,6 +2,7 @@
 
 #include <qdb/catalog/external_module.h>
 #include <qdb/kernel/cast_rules.h>
+#include <qdb/kernel/gen.h>
 #include <qdb/kernel/query_modules.h>
 #include <qdb/kernel/vm_function.h>
 #include <qdb/plan/clone_expr.h>
@@ -1268,6 +1269,9 @@ TTypePtr InferType(
             : types.MakeInteger();
     }
     if (auto id = TMaybeNode<TIdentExpr>(e)) {
+        if (IsKernelParamIdent(*id.Cast())) {
+            return id.Cast()->Type;
+        }
         const std::string& n = id.Cast()->Name;
         for (const auto& [fn, ft] : schema.Fields) {
             if (fn == n) return ft;
@@ -2285,8 +2289,8 @@ TTypePtr Expand(
                 ops.emplace_back(arg, !t || IsNullableType(t));
             }
             TLocation loc = node->Location;
-            auto apply = [loc, runtimeName](std::vector<TExprPtr> a) -> TExprPtr {
-                std::vector<TExprPtr> callArgs = { NQumir::MakeIntrusive<TIdentExpr>(loc, "__arena__") };
+            auto apply = [&types, loc, runtimeName](std::vector<TExprPtr> a) -> TExprPtr {
+                std::vector<TExprPtr> callArgs = { KernelParamIdent(types, "__arena__", loc) };
                 for (auto& x : a) callArgs.push_back(std::move(x));
                 return NQumir::MakeIntrusive<TCallExpr>(loc,
                     NQumir::MakeIntrusive<TIdentExpr>(loc, runtimeName), std::move(callArgs));
@@ -2528,6 +2532,9 @@ TTypePtr ExpandDecimalNode(
             : types.MakeInteger();
     }
     if (auto id = TMaybeNode<TIdentExpr>(e)) {
+        if (IsKernelParamIdent(*id.Cast())) {
+            return id.Cast()->Type;
+        }
         return LookupIdentType(id.Cast()->Name, inputType, env);
     }
     if (auto fa = TMaybeNode<TFieldAccessExpr>(e)) {
