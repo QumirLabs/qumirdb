@@ -1,4 +1,5 @@
 #include <qdb/kernel/cast_rules.h>
+#include <qdb/kernel/gen.h>
 
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/type_text.h>
@@ -113,7 +114,7 @@ TExprPtr IntegerToString(NQumir::NAst::TTypeFactory& types, const TExprPtr& oper
     auto wide = NQumir::MakeIntrusive<TCastExpr>(loc, operand,
         types.MakeInteger(isSigned ? TIntegerType::I64 : TIntegerType::U64));
     return Call(isSigned ? "qdb_string_from_i64" : "qdb_string_from_u64",
-        {Ident("__arena__", loc), std::move(wide)}, loc);
+        {KernelParamIdent(types, "__arena__", loc), std::move(wide)}, loc);
 }
 
 // qdb_sql_date is the `cast` operator StringView -> DATE of qumirdb.oz; the rule keeps a
@@ -130,7 +131,7 @@ TExprPtr StringToDate(NQumir::NAst::TTypeFactory& types, const TExprPtr& operand
 // operator of qumirdb.oz restores the type the function takes.
 TExprPtr DateToString(NQumir::NAst::TTypeFactory& types, const TExprPtr& operand, const TTypePtr&, const TTypePtr&, TLocation loc) {
     auto date = NQumir::MakeIntrusive<TCastExpr>(loc, operand, DateCastTarget(types));
-    return Call("qdb_string_from_date", {Ident("__arena__", loc), std::move(date)}, loc);
+    return Call("qdb_string_from_date", {KernelParamIdent(types, "__arena__", loc), std::move(date)}, loc);
 }
 
 bool IsDecimal64(const TTypePtr& type) {

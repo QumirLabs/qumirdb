@@ -1,0 +1,16 @@
+sort [i asc]
+└─ project (i, c, s, u)
+   └─ aggregate keys=[b.i] aggs=[count_0=count, sum_0=sum, max_0=max]
+      └─ project (b.i, arg_0, arg_1)
+         └─ join inner [a.cols = b.k] residual (> (+ (+ |a.n| |b.i|) |b.rowset|) 6)
+            ├─ project (a.n, a.cols, a.selection, a.left_row, a.upper)
+            │  └─ filter (&& (&& (&& (&& (&& (> n 1) (!= cols (cast "z" <named StringView>))) (> __c0_value 2)) (> __arena__ 3)) (!= (call strcat cols (cast "y" <named StringView>)) (cast "zz" <named StringView>))) (!= (call regexp_replace cols (cast "x" <named StringView>) (cast "q" <named StringView>)) (cast "q" <named StringView>)))
+            │     └─ top-sort [n asc] limit 10
+            │        └─ project (n, cols, selection, left_row, __c0_value, __arena__, upper)
+            │           └─ source kernel_locals AS kernel_locals
+            └─ project (b.i, b.k, b.rowset)
+               └─ filter (>= __regexes__ 0)
+                  └─ project (i, k, rowset, __regexes__)
+                     └─ top-sort [__sort_0 asc] limit 11
+                        └─ project (i, k, rowset, __regexes__, __sort_0)
+                           └─ source kernel_locals AS kernel_locals_1

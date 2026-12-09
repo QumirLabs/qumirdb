@@ -108,10 +108,11 @@ std::vector<NQumir::NAst::TExprPtr> GenKeyOwnershipFunDecls(
 // StoredKey template type at dual-key call sites.
 NQumir::NAst::TExprPtr ZeroValueExpr(NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TTypePtr& type);
 
-void SubstFieldsInPlace(
-    NQumir::NAst::TExprPtr& expr,
-    const std::unordered_set<std::string>& fieldNames,
-    const NQumir::NAst::TExprPtr& indexIdent);
+// A reference to a kernel parameter (`__arena__`, `__regexes__`) inside an expression. Its
+// pointer type tells it from a column reference, so a column of the same name stays a column.
+NQumir::NAst::TExprPtr KernelParamIdent(
+    NQumir::NAst::TTypeFactory& types, const std::string& name, NQumir::TLocation loc);
+bool IsKernelParamIdent(const NQumir::NAst::TIdentExpr& ident);
 
 // Builds a vectorized filter kernel that takes (ref TRowSet) directly.
 // fieldIndices maps each field name to its index in TRowSet.Columns.

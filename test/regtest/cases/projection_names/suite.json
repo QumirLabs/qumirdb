@@ -1,13 +1,15 @@
 {
   "version": 1,
   "fixtures": {
-    "rows": {"json": "tables/t.json"}
+    "rows": {"json": "tables/t.json"},
+    "locals": {"json": "tables/kernel_locals.json"}
   },
   "tables": {"t": "rows"},
   "variants": ["single", "threaded", "js"],
   "cases": {
     "pruned_subquery_column.sql": {"order": "unordered"},
     "pruned_cte_column.sql": {"order": "unordered"},
-    "subquery_over_shared_names.sql": {"tables": {"u": "rows"}, "order": "unordered"}
+    "subquery_over_shared_names.sql": {"tables": {"u": "rows"}, "order": "unordered"},
+    "kernel_local_names.sql": {"tables": {"kernel_locals": "locals"}, "order": "ordered"}
   }
 }

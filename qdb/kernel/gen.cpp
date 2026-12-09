@@ -109,26 +109,25 @@ std::vector<NQumir::NAst::TExprPtr> StringCleanupCalls(
     return result;
 }
 
-// Rewrites string-column TIdentExpr nodes to their pre-materialized StringView
-// variable names (e.g. "col" -> "col_value"). String literals and operator
-// comparisons are left as-is - the qumirdb module registers == / != overloads
-// for (Named("StringView"), Named("StringView")) and
-// (Named("StringView"), TStringType) that the Qumir type-checker resolves.
-void SpecializeFilterPredicate(
+// Binds every column reference of `expr` to the variable holding its value, in one pass:
+// the names it introduces are not visited again. Callees and kernel parameters are not
+// column references. String literals and comparisons stay as they are - the qumirdb module
+// registers == / != overloads for (StringView, StringView) and (StringView, string).
+void BindColumnRefs(
     NQumir::NAst::TTypeFactory& types,
     NQumir::NAst::TExprPtr& expr,
-    const std::unordered_set<std::string>& stringFields,
-    const std::unordered_map<std::string, std::string>& stringValues)
+    const std::unordered_map<std::string, std::string>& values)
 {
     using namespace NQumir::NAst;
     if (auto ident = TMaybeNode<TIdentExpr>(expr)) {
-        if (stringFields.contains(ident.Cast()->Name)) {
-            expr = NQumir::MakeIntrusive<TIdentExpr>(
-                expr->Location, stringValues.at(ident.Cast()->Name));
+        if (auto it = values.find(ident.Cast()->Name);
+            it != values.end() && !IsKernelParamIdent(*ident.Cast()))
+        {
+            expr = NQumir::MakeIntrusive<TIdentExpr>(expr->Location, it->second);
         }
         return;
     }
-    // cast("lit", StringView) would call qdb_lit_to_sv (strlen) on every row.
+    // cast("lit", StringView) would call qdb_sv_from_ptr (strlen) on every row.
     if (auto cast = TMaybeNode<TCastExpr>(expr)) {
         auto literal = TMaybeNode<TStringLiteralExpr>(cast.Cast()->Operand);
         auto target = TMaybeType<TNamedType>(cast.Cast()->Type);
@@ -146,8 +145,14 @@ void SpecializeFilterPredicate(
             return;
         }
     }
+    const TExpr* callee = nullptr;
+    if (auto call = TMaybeNode<TCallExpr>(expr)) {
+        callee = call.Cast()->Callee().Get();
+    }
     for (auto& child : expr->MutableChildren()) {
-        SpecializeFilterPredicate(types, child, stringFields, stringValues);
+        if (child.Get() != callee) {
+            BindColumnRefs(types, child, values);
+        }
     }
 }
 
@@ -664,7 +669,35 @@ NQumir::NAst::TExprPtr CloneKeyValue(
         SqlTypeName(lookupType));
 }
 
+// A user column name never becomes an oz identifier: it could meet a local of the
+// kernel (n, i, cols). Input column `idx` binds as __c<idx>, its value as __c<idx>_value.
+std::string ColumnBindingName(int32_t idx)
+{
+    return "__c" + std::to_string(idx);
+}
+
+std::string ColumnValueName(int32_t idx)
+{
+    return ColumnBindingName(idx) + "_value";
+}
+
 } // namespace
+
+NQumir::NAst::TExprPtr KernelParamIdent(
+    NQumir::NAst::TTypeFactory& types, const std::string& name, NQumir::TLocation loc)
+{
+    auto ptrI8Type = types.MakePointer(types.MakeInteger(NQumir::NAst::TIntegerType::I8));
+    auto ident = NQumir::MakeIntrusive<NQumir::NAst::TIdentExpr>(loc, name);
+    ident->Type = name == "__regexes__" ? types.MakePointer(ptrI8Type) : ptrI8Type;
+    return ident;
+}
+
+// A kernel parameter is a raw pointer and an SQL value never is, so a column reference stays
+// one even when annotation has typed it. Create parameters only through KernelParamIdent.
+bool IsKernelParamIdent(const NQumir::NAst::TIdentExpr& ident)
+{
+    return NQumir::NAst::TMaybeType<NQumir::NAst::TPointerType>(ident.Type);
+}
 
 NQumir::NAst::TExprPtr ZeroValueExpr(
     NQumir::NAst::TTypeFactory& types,
@@ -822,27 +855,6 @@ std::vector<NQumir::NAst::TExprPtr> GenKeyOwnershipFunDecls(
     return {std::move(bytes), std::move(clone)};
 }
 
-void SubstFieldsInPlace(
-    NQumir::NAst::TExprPtr& expr,
-    const std::unordered_map<std::string, std::string>& fieldValues)
-{
-    if (!expr) {
-        return;
-    }
-    if (auto node = NQumir::NAst::TMaybeNode<NQumir::NAst::TIdentExpr>(expr)) {
-        if (auto it = fieldValues.find(node.Cast()->Name);
-            it != fieldValues.end()) {
-            expr = NQumir::MakeIntrusive<NQumir::NAst::TIdentExpr>(
-                expr->Location, it->second);
-            return;
-        }
-        return;
-    }
-    for (auto& child : expr->MutableChildren()) {
-        SubstFieldsInPlace(child, fieldValues);
-    }
-}
-
 bool UsesNullableValue(
     const NQumir::NAst::TExprPtr& expr,
     const std::unordered_map<std::string, std::string>& validityNames)
@@ -926,22 +938,13 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     // columns, a dead StringView build the wasm -O3 backend miscompiles.
     const auto referenced = FindUnboundVars(predicate);
 
-    std::unordered_map<std::string, std::string> fixedValues;
-    std::unordered_set<std::string> stringFields;
-    std::unordered_map<std::string, std::string> stringValues;
+    std::unordered_map<std::string, std::string> values;
     for (const auto& [name, type] : inputType.Fields) {
-        if (TMaybeType<TStringType>(
-                UnwrapNamedValueType(UnwrapNullableType(type)))) {
-            stringFields.insert(name);
-            stringValues.emplace(name, name + "_value");
-        } else {
-            fixedValues.emplace(name, name + "_value");
-        }
+        const auto valueName = ColumnValueName(fieldIndices.at(name));
+        values.emplace(name, valueName);
     }
 
-    SpecializeFilterPredicate(
-        types, predicate, stringFields, stringValues);
-    SubstFieldsInPlace(predicate, fixedValues);
+    BindColumnRefs(types, predicate, values);
 
     // Single param: (var rowSet <ref TRowSet>) - raw struct type, no TNamedType wrapper
     auto rowSetRefType = types.MakeReference(rowSetType);
@@ -978,18 +981,16 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
         auto colElem = NQumir::MakeIntrusive<TIndexExpr>(loc,
             NQumir::MakeIntrusive<TIdentExpr>(loc, "cols"),
             NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t(idx), types));
-        bodyStmts.push_back(NOz::Var(name, columnValueType));
-        bodyStmts.push_back(NOz::Assign(name, colElem));
-        const std::string prefix = name + "_filter";
+        const auto binding = ColumnBindingName(idx);
+        bodyStmts.push_back(NOz::Var(binding, columnValueType));
+        bodyStmts.push_back(NOz::Assign(binding, colElem));
+        const std::string prefix = binding + "_filter";
         auto materialized = BuildColumnValueAst(
-            types, name, "i", prefix, type, stringViewType);
+            types, binding, "i", prefix, type, stringViewType);
         loopSetup.insert(loopSetup.end(),
             std::make_move_iterator(materialized.Setup.begin()),
             std::make_move_iterator(materialized.Setup.end()));
-        const std::string valueName = TMaybeType<TStringType>(
-            UnwrapNamedValueType(UnwrapNullableType(type)))
-            ? stringValues.at(name)
-            : fixedValues.at(name);
+        const std::string valueName = values.at(name);
         if (IsNullableType(type)) {
             // Bind as Nullable[T] so predicate operators resolve to the .oz nullable
             // overloads (comparisons -> Nullable[bool], qdb_is_null -> bool).
@@ -1111,7 +1112,7 @@ void CollectIdentNames(
 }
 
 // Deep-copies a filter predicate AST so the in-place rewrites
-// (SpecializeFilterPredicate / SubstFieldsInPlace) don't mutate a predicate
+// (BindColumnRefs) don't mutate a predicate
 // shared across multiple compilations (CompileJoin compiles each entry from a
 // fresh program). Covers the node kinds that appear in filter predicates.
 NQumir::NAst::TExprPtr CloneFilterExpr(NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TExprPtr& expr) {
@@ -1203,24 +1204,18 @@ NQumir::NAst::TExprPtr GenJoinResidualFilterAst(
     predicate = CloneFilterExpr(types, predicate);
 
     // Per-field value-variable names (matching GenFilterKernelAst's scheme).
-    std::unordered_map<std::string, std::string> fixedValues;
-    std::unordered_set<std::string> stringFields;
-    std::unordered_map<std::string, std::string> stringValues;
+    std::unordered_map<std::string, std::string> values;
+    int32_t valueIndex = 0;
     for (const auto& [name, type] : innerType.Fields) {
-        if (TMaybeType<TStringType>(UnwrapNamedValueType(UnwrapNullableType(type)))) {
-            stringFields.insert(name);
-            stringValues.emplace(name, name + "_value");
-        } else {
-            fixedValues.emplace(name, name + "_value");
-        }
+        const auto valueName = ColumnValueName(valueIndex++);
+        values.emplace(name, valueName);
     }
 
     // Which columns the predicate actually touches (collect before renaming).
     std::unordered_set<std::string> referenced;
     CollectIdentNames(predicate, referenced);
 
-    SpecializeFilterPredicate(types, predicate, stringFields, stringValues);
-    SubstFieldsInPlace(predicate, fixedValues);
+    BindColumnRefs(types, predicate, values);
 
     auto rowSetPtrType = types.MakePointer(
         AsNamed(types, "TRowSet", rowSetType));
@@ -1310,18 +1305,16 @@ NQumir::NAst::TExprPtr GenJoinResidualFilterAst(
 
         auto colElem = NQumir::MakeIntrusive<TIndexExpr>(loc,
             ident(colsVar), numI64(colIdx));
-        body.push_back(var(name, columnValueType));
-        body.push_back(assign(name, colElem));
+        const auto binding = ColumnBindingName(idx);
+        body.push_back(var(binding, columnValueType));
+        body.push_back(assign(binding, colElem));
 
-        const std::string prefix = name + "_residual";
-        auto materialized = BuildColumnValueAst(types, name, rowVar, prefix, type, stringViewType);
+        const std::string prefix = binding + "_residual";
+        auto materialized = BuildColumnValueAst(types, binding, rowVar, prefix, type, stringViewType);
         body.insert(body.end(),
             std::make_move_iterator(materialized.Setup.begin()),
             std::make_move_iterator(materialized.Setup.end()));
-        const std::string valueName = TMaybeType<TStringType>(
-            UnwrapNamedValueType(UnwrapNullableType(type)))
-            ? stringValues.at(name)
-            : fixedValues.at(name);
+        const std::string valueName = values.at(name);
         if (IsNullableType(type)) {
             validityNames.emplace(valueName, prefix + "_valid");
             auto nt = MakeNullableType(types, materialized.ValueType);
@@ -1432,20 +1425,13 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
     }
 
     // Value-variable naming, identical to the filter kernel.
-    std::unordered_map<std::string, std::string> fixedValues;
-    std::unordered_set<std::string> stringFields;
-    std::unordered_map<std::string, std::string> stringValues;
+    std::unordered_map<std::string, std::string> values;
     for (const auto& [name, type] : inputType.Fields) {
-        if (TMaybeType<TStringType>(UnwrapNamedValueType(UnwrapNullableType(type)))) {
-            stringFields.insert(name);
-            stringValues.emplace(name, name + "_value");
-        } else {
-            fixedValues.emplace(name, name + "_value");
-        }
+        const auto valueName = ColumnValueName(fieldIndices.at(name));
+        values.emplace(name, valueName);
     }
     for (auto& expr : computedExprs) {
-        SpecializeFilterPredicate(types, expr, stringFields, stringValues);
-        SubstFieldsInPlace(expr, fixedValues);
+        BindColumnRefs(types, expr, values);
     }
 
     auto rowSetRefType = types.MakeReference(rowSetType);
@@ -1483,14 +1469,14 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
         }
         const int32_t idx = fieldIndices.at(name);
         auto colElem = NQumir::MakeIntrusive<TIndexExpr>(loc, ident("cols"), numI64(idx));
-        bodyStmts.push_back(var(name, columnValueType));
-        bodyStmts.push_back(assign(name, colElem));
-        auto materialized = BuildColumnValueAst(types, name, "i", name + "_proj", type, stringViewType);
+        const auto binding = ColumnBindingName(idx);
+        bodyStmts.push_back(var(binding, columnValueType));
+        bodyStmts.push_back(assign(binding, colElem));
+        auto materialized = BuildColumnValueAst(types, binding, "i", binding + "_proj", type, stringViewType);
         loopSetup.insert(loopSetup.end(),
             std::make_move_iterator(materialized.Setup.begin()),
             std::make_move_iterator(materialized.Setup.end()));
-        const std::string valueName = stringFields.contains(name)
-            ? stringValues.at(name) : fixedValues.at(name);
+        const std::string valueName = values.at(name);
         if (IsNullableType(type)) {
             // Bind the column as a Nullable[T] struct so nullable operators apply.
             loopSetup.push_back(var(valueName, nullableType(materialized.ValueType)));
