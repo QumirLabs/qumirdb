@@ -8,7 +8,7 @@ placeholder substitution. Tables are referenced by bare name and resolved by
 `qdb --data <dir>` to `<dir>/<table>.parquet`. Parameterization per scale factor
 can be layered on later, mirroring `../../tpch/run_tpch.sh`.
 
-The queries are the same set mirrored in `test/regtest/cases/tpcds/` (q01–q99).
+The `nightly-tpc` workflow runs these queries on SF1 and compares the results with DuckDB.
 
 ## Usage
 
