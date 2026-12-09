@@ -71,12 +71,6 @@ These are plans, not features yet.
 - Streaming
 - Hybrid execution that mixes the WebAssembly, TPDE and LLVM tiers
 
-In progress: dictionary-encoded strings
-([#862](https://github.com/QumirLabs/qumirdb/pull/862)), filters inside the
-Parquet scan ([#468](https://github.com/QumirLabs/qumirdb/pull/468)) and a
-general decorrelation pipeline
-([#350](https://github.com/QumirLabs/qumirdb/pull/350)).
-
 ### Later
 
 - Storage
