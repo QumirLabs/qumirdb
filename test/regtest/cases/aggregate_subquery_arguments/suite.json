@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "execute": ["llvm", "vm"],
   "fixtures": {
     "t": {"json": "tables/t.json", "parquet": {"row_group_rows": 2}},
     "s": {"json": "tables/s.json", "parquet": {"row_group_rows": 2}},

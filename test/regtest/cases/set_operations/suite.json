@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "execute": ["llvm", "vm"],
   "fixtures": {
     "l": {"json": "tables/l.json"},
     "r": {"json": "tables/r.json"},
