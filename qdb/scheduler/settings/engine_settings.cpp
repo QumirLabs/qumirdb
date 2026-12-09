@@ -171,7 +171,7 @@ TEngineConfigBuilder BuildEngineConfig() {
 
     b.Section("shuffle");
     b.Size("partitions", [](auto& s) -> auto& { return s.Scheduler.HashShuffle.PartitionCount; },
-        "Partition count of a hash shuffle; 0 chooses from the input lanes and workers.");
+        "Partition count of a hash shuffle; 0 chooses from the input lanes, the estimated rows and the workers.");
     b.Size("max_partitions", [](auto& s) -> auto& { return s.Scheduler.HashShuffle.MaxPartitionCount; },
         "Upper bound of the partition count; 0 means no bound beyond partitions.");
     b.Size("queue", [](auto& s) -> auto& { return s.Scheduler.HashShuffle.MaxQueuedRowsetsPerLane; },

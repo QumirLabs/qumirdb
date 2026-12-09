@@ -441,6 +441,28 @@ TEST(StatsTest, AggregateGroupCountUsesNdvProductAndRowCountCap) {
     EXPECT_FALSE(NQdb::EstimateAggregateGroupCount(missingStats).has_value());
 }
 
+TEST(StatsTest, ShufflePartitionsFollowEstimatedRows) {
+    using NQdb::NScheduler::ChooseShufflePartitionCount;
+    NQdb::NScheduler::TSettings settings;
+    settings.Scheduler.WorkerCount = 18;
+
+    // Without an estimate, or below the lane count, min(lanes, workers / 2) stays.
+    EXPECT_EQ(ChooseShufflePartitionCount(32, std::nullopt, settings), 9u);
+    EXPECT_EQ(ChooseShufflePartitionCount(4, std::nullopt, settings), 4u);
+    EXPECT_EQ(ChooseShufflePartitionCount(32, 6'000'000, settings), 9u);
+    // One partition per 2^20 rows up to the workers, from any number of lanes.
+    EXPECT_EQ(ChooseShufflePartitionCount(4, 12'000'000, settings), 12u);
+    EXPECT_EQ(ChooseShufflePartitionCount(1, 100'000'000, settings), 18u);
+
+    settings.HashShuffle.MaxPartitionCount = 12;
+    EXPECT_EQ(ChooseShufflePartitionCount(32, 100'000'000, settings), 12u);
+    settings.HashShuffle.MaxPartitionCount = 4;
+    EXPECT_EQ(ChooseShufflePartitionCount(32, std::nullopt, settings), 4u);
+    settings.HashShuffle.PartitionCount = 3;
+    settings.HashShuffle.MaxPartitionCount = 0;
+    EXPECT_EQ(ChooseShufflePartitionCount(32, 100'000'000, settings), 3u);
+}
+
 TEST(StatsTest, AggregatePartitionsExpandForLargeFixedWidthCardinality) {
     TStatsSource src({{"x", 100'000'000}}, 100'000'000);
     auto input = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(src), "t");

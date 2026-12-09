@@ -37,6 +37,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 using namespace NQdb;
@@ -660,17 +661,22 @@ std::vector<std::string> RunCsv(
 // original graph, then destroys the plan, the source and the lowered graph.
 // Only the bytes and the kernel slots survive, and the rebuilt graph must give
 // the same rows on both schedulers (in the same order when `ordered`). The
-// rebuilt graphs create their runtime filters through `filterBindings`.
+// rebuilt graphs create their runtime filters through `filterBindings`;
+// `prepare` may change the plan before lowering.
 std::vector<std::string> ExpectQueryFromSpec(
     const std::string& sql, const NScheduler::TSettings& settings, bool ordered,
     const std::function<void(const NScheduler::TGraphSpec&)>& checkSpec,
     TPlanPassOptions passes = {.EnableCbo = false},
-    std::shared_ptr<IRuntimeFilterBindingFactory> filterBindings = nullptr)
+    std::shared_ptr<IRuntimeFilterBindingFactory> filterBindings = nullptr,
+    const std::function<void(const TOperatorPtr&)>& prepare = {})
 {
     auto source = std::make_unique<TParquetFile>(
         QDB_TEST_DATA_DIR "/regtest/cases/decimal_parquet/tables/decimals.parquet");
     const std::unordered_map<std::string, ITable*> sources{{"t", source.get()}};
     auto plan = BuildSqlPlan(sql, sources, std::move(passes));
+    if (prepare) {
+        prepare(plan);
+    }
     auto lowered = std::make_unique<NScheduler::TLoweredPlan>(
         NScheduler::LowerPlanToGraph(plan, SharedTestTypes(), settings, nullptr, TestAnnotation()));
 
@@ -892,6 +898,73 @@ TEST(ExecPlanBuilder, WindowRangeAutoRule) {
     settings.Window.RangeMinRows = 1000;
     EXPECT_EQ(WindowRoutes(global, settings), 0u);
     EXPECT_EQ(WindowRoutes(partitioned, settings, 3), 0u);
+}
+
+// Scales the estimates of every operator of `plan` to `rows` rows, its
+// column NDVs alike, as if the table were that large.
+void ScaleEstimates(const TOperatorPtr& plan, uint64_t rows)
+{
+    if (plan->Stats_ && plan->Stats_->RowCount != 0) {
+        auto stats = std::make_shared<TStats>(*plan->Stats_);
+        const double scale = static_cast<double>(rows) / static_cast<double>(stats->RowCount);
+        stats->RowCount = rows;
+        for (auto& [name, column] : stats->ColumnStats) {
+            if (column && column->Ndv) {
+                auto scaled = std::make_shared<TStats::TColumnStats>(*column);
+                scaled->Ndv = std::min<uint64_t>(rows, static_cast<uint64_t>(static_cast<double>(*column->Ndv) * scale));
+                column = std::move(scaled);
+            }
+        }
+        plan->Stats_ = std::move(stats);
+    }
+    for (const auto& input : plan->Inputs()) {
+        ScaleEstimates(input, rows);
+    }
+}
+
+// The partition count of each hash exchange of `spec`, in node order.
+std::vector<size_t> ExchangeWidths(const NScheduler::TGraphSpec& spec)
+{
+    std::vector<size_t> widths;
+    std::unordered_set<NScheduler::TTaskGroupId> exchanges;
+    for (const auto& node : spec.Nodes) {
+        const auto* shuffle = std::get_if<NScheduler::THashShuffleNode>(&node.Body);
+        if (shuffle && exchanges.insert(node.TaskGroupId).second) {
+            widths.push_back(shuffle->Out.size());
+        }
+    }
+    return widths;
+}
+
+TEST(ExecPlanBuilder, ExchangesWidenWithTheEstimatedRows) {
+    // Four workers and four scan lanes: an exchange takes min(4, 4 / 2) = 2
+    // partitions, and one partition per 2^20 estimated rows up to 4.
+    auto settings = MultiSettings();
+    settings.HashShuffle.PartitionCount = 0;
+    settings.HashShuffle.MaxPartitionCount = 0;
+    const std::string joined =
+        " FROM (SELECT id % 8 AS k, s FROM t) a JOIN (SELECT id % 8 AS k FROM t WHERE id % 2 = 0) b ON a.k = b.k";
+    const std::vector<std::pair<std::string, std::vector<size_t>>> cases{
+        {"SELECT id, rank() OVER (PARTITION BY id % 8 ORDER BY d9) AS r FROM t", {4}},
+        // The rollup's partial runs on the join's lanes, so the join widens too.
+        {"SELECT a.k, a.s, count(*) AS n" + joined + " GROUP BY ROLLUP(a.k, a.s)", {4, 4, 4}},
+        // A join under a plain grouped aggregate keeps its lanes.
+        {"SELECT a.s, count(*) AS n" + joined + " GROUP BY a.s", {2, 2, 2}},
+    };
+    for (const auto& [sql, wide] : cases) {
+        SCOPED_TRACE(sql);
+        auto expectWidths = [](std::vector<size_t> expected) {
+            return [expected](const NScheduler::TGraphSpec& spec) {
+                EXPECT_EQ(ExchangeWidths(spec), expected);
+            };
+        };
+        const auto narrow = ExpectQueryFromSpec(
+            sql, settings, false, expectWidths(std::vector<size_t>(wide.size(), 2)));
+        const auto widened = ExpectQueryFromSpec(
+            sql, settings, false, expectWidths(wide), {.EnableCbo = false}, nullptr,
+            [](const TOperatorPtr& plan) { ScaleEstimates(plan, 100'000'000); });
+        EXPECT_EQ(widened, narrow);
+    }
 }
 
 TEST(ExecPlanBuilder, ParallelTopSortLimitGraphRunsFromItsSerializedSpec) {
