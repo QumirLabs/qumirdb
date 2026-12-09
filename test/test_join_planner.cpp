@@ -977,7 +977,11 @@ TEST(JoinPlanner, RuntimeFilterUsesEachUnionBranchKeyName) {
     EXPECT_EQ(bindings->Filter->StatsSnapshot().RejectedRows, 3u);
 }
 
-TEST(JoinPlanner, RuntimeFilterCrossesOnlySameSideInnerJoinKeys) {
+// A filter enters the join input that holds its key if the join preserves that
+// input (targetSide 0 or 1) and stays above the join otherwise (2). The parent
+// matches NULLs, as INTERSECT does, and its build holds one: a filter in a
+// null-extended input would add the NULL-extended rows to the result.
+TEST(JoinPlanner, RuntimeFilterCrossesJoinsIntoPreservedKeyInput) {
     for (const auto& [nestedType, parentKey, matchKey, targetSide, mode] : {
              std::tuple{EJoinType::Inner, "av", int64_t{10}, 0,
                  NScheduler::EExecutionMode::SingleThreadedScheduler},
@@ -985,18 +989,40 @@ TEST(JoinPlanner, RuntimeFilterCrossesOnlySameSideInnerJoinKeys) {
                  NScheduler::EExecutionMode::ThreadedScheduler},
              std::tuple{EJoinType::Inner, "bv", int64_t{100}, 1,
                  NScheduler::EExecutionMode::ThreadedScheduler},
+             std::tuple{EJoinType::Left, "av", int64_t{10}, 0,
+                 NScheduler::EExecutionMode::ThreadedScheduler},
              std::tuple{EJoinType::Left, "bv", int64_t{100}, 2,
+                 NScheduler::EExecutionMode::ThreadedScheduler},
+             std::tuple{EJoinType::Right, "bv", int64_t{100}, 1,
+                 NScheduler::EExecutionMode::ThreadedScheduler},
+             std::tuple{EJoinType::Right, "av", int64_t{10}, 2,
+                 NScheduler::EExecutionMode::ThreadedScheduler},
+             std::tuple{EJoinType::Full, "av", int64_t{10}, 2,
+                 NScheduler::EExecutionMode::ThreadedScheduler},
+             std::tuple{EJoinType::LeftSemi, "av", int64_t{10}, 0,
+                 NScheduler::EExecutionMode::ThreadedScheduler},
+             std::tuple{EJoinType::LeftAnti, "av", int64_t{10}, 0,
                  NScheduler::EExecutionMode::ThreadedScheduler}}) {
         SCOPED_TRACE(parentKey);
         SCOPED_TRACE(JoinTypeName(nestedType));
         SCOPED_TRACE(static_cast<int>(mode));
         std::vector<int64_t> ak = {1, 2, 3}, av = {10, 20, 30};
-        std::vector<int64_t> bk = {1, 2, 3}, bv = {100, 200, 300};
-        std::vector<int64_t> rk = {matchKey}, rv = {1000};
+        // The anti join keeps the rows of `a` that `b` does not match.
+        std::vector<int64_t> bk = nestedType == EJoinType::LeftAnti
+            ? std::vector<int64_t>{4, 5, 6} : std::vector<int64_t>{1, 2, 3};
+        std::vector<int64_t> bv = {100, 200, 300};
+        std::vector<int64_t> rk = {matchKey, 0}, rv = {1000, 2000};
         std::vector<TColumn> ac, bc, rc;
-        TMockSource a({"ak", "av"}, {KeyValBatch(ak.data(), av.data(), 3, ac)});
-        TMockSource b({"bk", "bv"}, {KeyValBatch(bk.data(), bv.data(), 3, bc)});
-        TMockSource r({"rk", "rv"}, {KeyValBatch(rk.data(), rv.data(), 1, rc)});
+        uint8_t rValidity = 0b01;
+        // Nullable values keep their type under NULL extension, as Parquet
+        // columns do, so only the join type decides.
+        const auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
+        const std::vector<TTypePtr> types = {i64, MakeNullableType(TestTypes(), i64)};
+        TMockSource a({"ak", "av"}, {KeyValBatch(ak.data(), av.data(), 3, ac)}, types);
+        TMockSource b({"bk", "bv"}, {KeyValBatch(bk.data(), bv.data(), 3, bc)}, types);
+        auto rBatch = KeyValBatch(rk.data(), rv.data(), 2, rc);
+        rc[0].Mask = &rValidity;
+        TMockSource r({"rk", "rv"}, {rBatch}, {types[1], i64});
         auto aSource = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(a), "A");
         auto bSource = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(b), "B");
         auto nested = NQumir::MakeIntrusive<TJoinOperator>(TestTypes(), aSource, bSource,
@@ -1007,8 +1033,8 @@ TEST(JoinPlanner, RuntimeFilterCrossesOnlySameSideInnerJoinKeys) {
         }
         auto parent = NQumir::MakeIntrusive<TJoinOperator>(TestTypes(), nested,
             NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(r), "R"),
-            std::vector<TJoinKey>{{parentKey, "rk"}},
-            EJoinType::Inner, nullptr);
+            std::vector<TJoinKey>{{parentKey, "rk", true}},
+            EJoinType::LeftSemi, nullptr);
         parent->MutableRuntimeFilter() = TRuntimeFilterSpec{
             .Id = 7, .BuildSide = EJoinFilterSide::Right};
         TOperatorPtr root = parent;

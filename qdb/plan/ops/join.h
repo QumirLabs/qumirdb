@@ -29,6 +29,12 @@ struct TJoinKey {
 std::string_view JoinTypeName(EJoinType type);
 std::optional<EJoinType> ParseJoinType(std::string_view name);
 
+// The inputs whose rows reach the output without NULL extension, so their
+// columns keep their values: both of INNER, the left one of LEFT and left
+// semi/anti joins, the right one mirrored; neither of FULL and LeftMark.
+bool PreservesLeftInput(EJoinType type);
+bool PreservesRightInput(EJoinType type);
+
 // Runtime filters require a fixed build side; Auto is invalid.
 enum class EJoinFilterSide { Left, Right };
 

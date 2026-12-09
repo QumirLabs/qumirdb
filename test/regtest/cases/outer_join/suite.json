@@ -54,6 +54,7 @@
     "simplify_in_item_keeps_left.sql": {"order": "unordered", "execute": true},
     "key_transfer.sql": {"order": "ordered"},
     "implied_equality_left_join.sql": {"order": "unordered", "execute": true},
-    "key_range_row_groups.sql": {"order": "unordered"}
+    "key_range_row_groups.sql": {"order": "unordered"},
+    "runtime_filter_preserved_side.sql": {"order": "unordered"}
   }
 }

@@ -272,18 +272,9 @@ bool CanAggregateOnJoinPartitions(const TAggregateOperator& aggregate) {
     };
     // Equal group keys must imply equal partition keys. Null extension can
     // erase the keys that routed unmatched rows, so only use preserved sides.
-    switch (join.Cast()->JoinType()) {
-        case EJoinType::Inner:
-            return containsPartitionKeys(&TJoinKey::Left) || containsPartitionKeys(&TJoinKey::Right);
-        case EJoinType::Left:
-        case EJoinType::LeftSemi:
-        case EJoinType::LeftAnti:
-            return containsPartitionKeys(&TJoinKey::Left);
-        case EJoinType::Right:
-            return containsPartitionKeys(&TJoinKey::Right);
-        default:
-            return false;
-    }
+    const auto type = join.Cast()->JoinType();
+    return (PreservesLeftInput(type) && containsPartitionKeys(&TJoinKey::Left))
+        || (PreservesRightInput(type) && containsPartitionKeys(&TJoinKey::Right));
 }
 
 bool ShouldUseSumRuns(
