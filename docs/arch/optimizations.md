@@ -731,7 +731,9 @@ lanes below it or without an estimate; `true` and `false` force one shape.
 
 ROLLUP/GROUPING SETS over parallel input always use `partial → shuffle →
 combine`, keyed by a synthetic `__grouping_id__` so masked-NULL sets stay
-distinct. Unlike the global cascade this one is not behind a flag.
+distinct. Unlike the global cascade this one is not behind a flag. Each partial
+reads its input once into the finest sets and folds every coarser set from the
+groups of its smallest superset ([Aggregation](aggregation.md#grouping-sets)).
 
 ### 4.6 Asymmetric hash join
 

@@ -1158,6 +1158,12 @@ void ExpectGroupingSetsFromSpec(const std::string& groupBy, size_t groups)
     const auto cascade = ExpectQueryFromSpec(
         sql, MultiSettings(), false, [](const NScheduler::TGraphSpec& spec) {
             EXPECT_EQ(CountNodes<NScheduler::TGroupingSetsAggregateNode>(spec), 4u);
+            // Each partial folds a subset from its superset with its own kernel.
+            for (const auto& node : spec.Nodes) {
+                if (const auto* sets = std::get_if<NScheduler::TGroupingSetsAggregateNode>(&node.Body)) {
+                    EXPECT_NE(sets->Merge.Kernel, sets->Meta.Kernel);
+                }
+            }
             EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 4u);
             // The combines, by __grouping_id__ and the keys.
             EXPECT_EQ(CountNodes<NScheduler::TAggregateNode>(spec), 2u);

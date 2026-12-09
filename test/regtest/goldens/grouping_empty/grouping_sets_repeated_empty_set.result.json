@@ -1,0 +1,7 @@
+{
+  "schema": "<struct (k <named Nullable [i32]>) (s <named Nullable [string]>) (c i64) (sv <named Nullable [i64]>)>",
+  "rows": [
+    [null, null, "0", null],
+    [null, null, "0", null]
+  ]
+}

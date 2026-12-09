@@ -6,7 +6,9 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <functional>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 
@@ -110,6 +112,20 @@ TAggregateProcessor::TAggregateProcessor(
     }
 }
 
+TAggregateProcessor::TAggregateProcessor(
+    TAggregateKernels kernels,
+    TAggregateTablePlan plan,
+    std::optional<int64_t> seedGroup)
+    : TAggregateProcessor(std::move(kernels), plan)
+{
+    // SeedGroup inserts into the swiss table; it may move to rows later.
+    if (seedGroup && Plan_.Layout == EAggregateTableLayout::Row) {
+        throw std::invalid_argument("a seeded aggregate table starts swiss");
+    }
+    OwnSeed_ = true;
+    SeedGroup_ = seedGroup;
+}
+
 // Deferred so a processor can be constructed before its kernels are finalized.
 void TAggregateProcessor::EnsureInit()
 {
@@ -119,9 +135,12 @@ void TAggregateProcessor::EnsureInit()
     void* table = HashTable_.data();
     const bool initialized = Plan_.Layout == EAggregateTableLayout::Row
         ? Dispatch(Kernels_, table, nullptr, Plan_.InitialGroups, EAggregateKernelOp::InitRows) != 0
-        : Dispatch(Kernels_, table, nullptr, Plan_.InitialCapacity, EAggregateKernelOp::Init) != 0;
-    if (!initialized) {
-        // A failing init frees what it allocated.
+        : Dispatch(Kernels_, table, nullptr, Plan_.InitialCapacity,
+            OwnSeed_ ? EAggregateKernelOp::InitUnseeded : EAggregateKernelOp::Init) != 0;
+    // A failing init or seed frees what the table allocated.
+    if (!initialized
+        || (SeedGroup_ && Dispatch(Kernels_, table, nullptr, *SeedGroup_, EAggregateKernelOp::SeedGroup) == 0))
+    {
         throw std::runtime_error("aggregate initialization failed");
     }
     Initialized_ = true;
@@ -133,16 +152,20 @@ void TAggregateProcessor::EnsureInit()
         Dispatch(Kernels_, table, nullptr, Plan_.RowExpectedGroups, EAggregateKernelOp::ExpectRowGroups);
     }
     if (Instrumentation_) {
-        Instrumentation_->ObserveHash(HashTable_.data(), 0, false, Kernels_.StringMetadataBuffers);
+        Instrumentation_->ObserveHash(
+            HashTable_.data(), InstrumentationTable_, false, Kernels_.StringMetadataBuffers);
     }
 }
 
-void TAggregateProcessor::SetInstrumentation(TOperatorInstrumentation* instrumentation) {
+void TAggregateProcessor::SetInstrumentation(TOperatorInstrumentation* instrumentation, size_t table) {
     Instrumentation_ = instrumentation;
+    InstrumentationTable_ = table;
 }
 
 void TGroupingSetsAggregateProcessor::SetInstrumentation(TOperatorInstrumentation* instrumentation) {
-    Inner_.SetInstrumentation(instrumentation);
+    for (size_t set = 0; set < Tables_.size(); ++set) {
+        Tables_[set]->SetInstrumentation(instrumentation, set);
+    }
 }
 
 void TAggregateProcessor::Add(TRowSet& rowSet)
@@ -156,7 +179,8 @@ void TAggregateProcessor::Add(TRowSet& rowSet)
         throw std::runtime_error("aggregate update failed");
     }
     if (Instrumentation_) {
-        Instrumentation_->ObserveHash(HashTable_.data(), 0, false, Kernels_.StringMetadataBuffers);
+        Instrumentation_->ObserveHash(
+            HashTable_.data(), InstrumentationTable_, false, Kernels_.StringMetadataBuffers);
     }
 }
 
@@ -173,6 +197,9 @@ bool TAggregateProcessor::Finish(TRowSet& rowSet)
     const int64_t finalized = Kernels_.FinishRowSet(HashTable_.data(), &rowSet);
     if (finalized != size) {
         throw std::runtime_error("aggregate finalize returned an unexpected row count");
+    }
+    if (Instrumentation_) {
+        Instrumentation_->ReleaseHash(InstrumentationTable_);
     }
 
     AdoptKernelOwnedRowSet(rowSet);
@@ -279,57 +306,108 @@ bool TPartialAggregateProcessor::Finish(TRowSet& rowSet)
 TGroupingSetsAggregateProcessor::TGroupingSetsAggregateProcessor(
     TAggregateKernels kernels,
     TAggregateTablePlan plan,
+    TAggregateKernels merge,
+    TAggregateTablePlan mergePlan,
     std::vector<std::vector<size_t>> sets,
     size_t numKeys)
-    : Inner_(std::move(kernels), plan)
-    , Sets_(std::move(sets))
+    : Sets_(std::move(sets))
     , NumKeys_(numKeys)
+    , Order_(Sets_.size())
+    , Parents_(Sets_.size())
 {
+    std::iota(Order_.begin(), Order_.end(), size_t{0});
+    std::ranges::stable_sort(Order_, std::ranges::greater{}, [&](size_t set) { return Sets_[set].size(); });
+    std::vector<std::vector<size_t>> sorted = Sets_;
+    for (auto& keys : sorted) {
+        std::ranges::sort(keys);
+    }
+    for (size_t i = 0; i < Order_.size(); ++i) {
+        const size_t set = Order_[i];
+        for (size_t j = 0; j < i; ++j) {
+            const size_t candidate = Order_[j];
+            if (std::ranges::includes(sorted[candidate], sorted[set])
+                && (!Parents_[set] || Sets_[candidate].size() < Sets_[*Parents_[set]].size()))
+            {
+                Parents_[set] = candidate;
+            }
+        }
+    }
+    // A table holds the empty-input group of its own set only, so an empty set
+    // is emitted once. Seeding takes the swiss table, and that table holds one
+    // group.
+    Tables_.reserve(Sets_.size());
+    for (size_t set = 0; set < Sets_.size(); ++set) {
+        std::optional<int64_t> seed;
+        if (Sets_[set].empty()) {
+            seed = static_cast<int64_t>(set);
+        }
+        const auto& tablePlan = seed ? TAggregateTablePlan{} : (Parents_[set] ? mergePlan : plan);
+        Tables_.push_back(std::make_unique<TAggregateProcessor>(
+            Parents_[set] ? merge : kernels, tablePlan, seed));
+    }
+}
+
+TRowSet TGroupingSetsAggregateProcessor::MaskedView(const TRowSet& rows, size_t set, size_t skip)
+{
+    const int64_t count = rows.RowCount;
+    if (static_cast<int64_t>(SetIdBuf_.size()) < count) {
+        SetIdBuf_.resize(count);
+    }
+    const size_t maskBytes = static_cast<size_t>((count + 7) / 8);
+    if (NullMask_.size() < maskBytes) {
+        NullMask_.assign(maskBytes, 0); // all bits 0 => every row NULL
+    }
+    const size_t columns = static_cast<size_t>(rows.ColumnCount) - skip;
+    Cols_.resize(columns + 1);
+
+    std::fill_n(SetIdBuf_.begin(), count, static_cast<int32_t>(set));
+    Cols_[0] = TColumn{};
+    Cols_[0].Data = reinterpret_cast<char*>(SetIdBuf_.data());
+    Cols_[0].Mask = nullptr;
+    const auto& keys = Sets_[set];
+    for (size_t c = 0; c < columns; ++c) {
+        TColumn col = rows.Columns[c + skip];
+        if (c < NumKeys_ && std::find(keys.begin(), keys.end(), c) == keys.end()) {
+            col.Mask = NullMask_.data();
+            col.MaskBitOffset = 0;
+        }
+        Cols_[c + 1] = col;
+    }
+
+    TRowSet masked = rows;
+    masked.Columns = Cols_.data();
+    masked.ColumnCount = static_cast<int64_t>(columns + 1);
+    masked.Destroy = nullptr;
+    masked.Private = nullptr;
+    masked.RefCount = 1;
+    return masked;
 }
 
 void TGroupingSetsAggregateProcessor::Add(TRowSet& batch)
 {
-    const int64_t rows = batch.RowCount;
-    if (static_cast<int64_t>(SetIdBuf_.size()) < rows) {
-        SetIdBuf_.resize(rows);
-    }
-    const size_t maskBytes = static_cast<size_t>((rows + 7) / 8);
-    if (NullMask_.size() < maskBytes) {
-        NullMask_.assign(maskBytes, 0); // all bits 0 => every row NULL
-    }
-    Cols_.resize(static_cast<size_t>(batch.ColumnCount) + 1);
-
-    for (size_t si = 0; si < Sets_.size(); ++si) {
-        std::fill_n(SetIdBuf_.begin(), rows, static_cast<int32_t>(si));
-        Cols_[0] = TColumn{};
-        Cols_[0].Data = reinterpret_cast<char*>(SetIdBuf_.data());
-        Cols_[0].Mask = nullptr;
-
-        const auto& set = Sets_[si];
-        for (int64_t c = 0; c < batch.ColumnCount; ++c) {
-            TColumn col = batch.Columns[c];
-            if (c < static_cast<int64_t>(NumKeys_) &&
-                std::find(set.begin(), set.end(), static_cast<size_t>(c)) == set.end())
-            {
-                col.Mask = NullMask_.data();
-                col.MaskBitOffset = 0;
-            }
-            Cols_[static_cast<size_t>(c) + 1] = col;
+    for (size_t set = 0; set < Sets_.size(); ++set) {
+        if (!Parents_[set]) {
+            auto masked = MaskedView(batch, set, 0);
+            Tables_[set]->Add(masked);
         }
-
-        TRowSet masked = batch;
-        masked.Columns = Cols_.data();
-        masked.ColumnCount = batch.ColumnCount + 1;
-        masked.Destroy = nullptr;
-        masked.Private = nullptr;
-        masked.RefCount = 1;
-        Inner_.Add(masked);
     }
 }
 
 bool TGroupingSetsAggregateProcessor::Finish(TRowSet& rowSet)
 {
-    return Inner_.Finish(rowSet);
+    if (Emitted_ == Order_.size()) {
+        return false;
+    }
+    const size_t set = Order_[Emitted_++];
+    Tables_[set]->Finish(rowSet);
+    // The groups of `set`, with its id in their leading column, feed its subsets.
+    for (size_t subset = 0; subset < Sets_.size(); ++subset) {
+        if (Parents_[subset] == set) {
+            auto masked = MaskedView(rowSet, subset, 1);
+            Tables_[subset]->Add(masked);
+        }
+    }
+    return true;
 }
 
 } // namespace NQdb

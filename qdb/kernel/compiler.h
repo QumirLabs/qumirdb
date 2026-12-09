@@ -206,11 +206,12 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
 using TAggregateDispatch = std::function<int64_t(void* ht, TRowSet* batch, int64_t arg, int64_t op)>;
 
 // The agg_dispatch operations; arg is ignored unless an operation names it.
-// Init and InitRows return 0 on failure, Update a negative value. An
-// operation the kernel does not serve returns 0 and leaves the table as it
-// is.
+// The Init operations and SeedGroup return 0 on failure, Update a negative
+// value. An operation the kernel does not serve returns 0 and leaves the
+// table as it is.
 enum class EAggregateKernelOp : int64_t {
-    // A swiss table of `arg` slots, a power of two of at least 8.
+    // A swiss table of `arg` slots, a power of two of at least 8, that holds
+    // the groups which exist over an empty input.
     Init = 0,
     Update = 1,
     // A table in the row layout (kernel/aggregation/aggregation_rows.oz) with
@@ -222,6 +223,11 @@ enum class EAggregateKernelOp : int64_t {
     // That move sizes the row layout's entries for `arg` groups when that is
     // more than twice the groups it moves. Only for kernels with RowBytes > 0.
     ExpectRowGroups = 5,
+    // Init without those groups.
+    InitUnseeded = 6,
+    // Adds the empty-input group whose leading key is `arg` to a table from
+    // InitUnseeded. Only for kernels with empty-input groups.
+    SeedGroup = 7,
 };
 
 // Finalizes ht into a complete TRowSet and destroys ht.

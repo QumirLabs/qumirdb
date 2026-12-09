@@ -64,8 +64,9 @@ struct TPartialAggregateBlockingState : TProcessorTaskState<TPartialAggregateBlo
 struct TGroupingSetsBlockingState : TProcessorTaskState<TGroupingSetsBlockingState> {
     TGroupingSetsBlockingState(
         TAggregateKernels kernels, TAggregateTablePlan plan,
+        TAggregateKernels merge, TAggregateTablePlan mergePlan,
         std::vector<std::vector<size_t>> sets, size_t numKeys)
-        : Processor(std::move(kernels), plan, std::move(sets), numKeys)
+        : Processor(std::move(kernels), plan, std::move(merge), mergePlan, std::move(sets), numKeys)
     {}
 
     TGroupingSetsAggregateProcessor Processor;
@@ -73,7 +74,8 @@ struct TGroupingSetsBlockingState : TProcessorTaskState<TGroupingSetsBlockingSta
 };
 
 // Blocking code that feeds every input row to the processor of TState (an
-// aggregate or grouping-sets state), then emits the groups.
+// aggregate or grouping-sets state), then emits the groups: one batch per
+// Finish call that returns true.
 template <class TState>
 std::shared_ptr<const NScheduler::TBlockingCode> MakeAggregateBlockingCode()
 {
@@ -81,7 +83,9 @@ std::shared_ptr<const NScheduler::TBlockingCode> MakeAggregateBlockingCode()
         [](NScheduler::ITaskState& state, NScheduler::TInputPort& input, TRowSet& output) {
             auto* s = &static_cast<TState&>(state);
             if (s->Done) {
-                return NScheduler::ETaskResult::FINISHED;
+                return s->Processor.Finish(output)
+                    ? NScheduler::ETaskResult::OK
+                    : NScheduler::ETaskResult::FINISHED;
             }
             TRowSet rowSet{};
             while (true) {

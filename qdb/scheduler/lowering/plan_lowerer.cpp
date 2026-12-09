@@ -1558,18 +1558,34 @@ private:
         TKernelCompiler compiler(
             KernelOptions(std::move(stage), execStageId));
         TAggregateKernelMeta meta = compiler.CompileAggregate(spec);
-        // The sets share one table and have no group estimate.
+        auto outputType = ComputeAggregateOutputType(
+            *Types_, childType, aggregate.GroupKeys(), aggregate.Aggs(), true,
+            !aggregate.EmptyInputGroups().empty());
+
+        // A set aggregated from a superset folds that set's output rows like
+        // the combine phase, and seeds its group when it is an empty set.
+        auto merge = BuildGroupingSetsCombineAggregate(aggregate);
+        auto mergeSpec = NKernel::BuildAggregateKernelSpec(
+            *Types_, *Annotation_, AggregateInputType(outputType), merge->GroupKeys(), merge->Aggs(),
+            aggregate.EmptyInputGroups());
+        mergeSpec.AggregateRowLayout = AggregateMayUseRowLayout(Settings_.Aggregate.Table, *merge);
+        TAggregateKernelMeta mergeMeta = compiler.CompileAggregate(mergeSpec);
+        if (!SameFields(mergeSpec.OutputSchema, outputType)) {
+            throw std::logic_error("grouping-sets merge must emit the rows it folds");
+        }
+        // The sets have no group estimates.
         const auto plan = PlanAggregateTable({}, meta, Settings_.Aggregate.Table);
+        const auto mergePlan = PlanAggregateTable({}, mergeMeta, Settings_.Aggregate.Table);
         return {
             .Node = {
                 .Meta = std::move(meta),
                 .Table = plan,
+                .Merge = std::move(mergeMeta),
+                .MergeTable = mergePlan,
                 .Sets = aggregate.GroupingSets(),
                 .NumKeys = numKeys,
             },
-            .OutputType = ComputeAggregateOutputType(
-                *Types_, childType, aggregate.GroupKeys(), aggregate.Aggs(), true,
-                !aggregate.EmptyInputGroups().empty()),
+            .OutputType = outputType,
             .LabelDetail = AggregateTableLabel(plan),
         };
     }

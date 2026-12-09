@@ -424,6 +424,10 @@ TEST(StatsTest, AggregateInitialCapacityUsesNdvAndPartitionCount) {
     EXPECT_FALSE(NQdb::AggregateMayUseRowLayout(Swiss, aggregate));
     EXPECT_TRUE(NQdb::AggregateMayUseRowLayout(Auto, counted));
     EXPECT_FALSE(NQdb::AggregateMayUseRowLayout(Swiss, counted));
+    // A global aggregate's one group is seeded by the swiss Init.
+    NQdb::TAggregateOperator global(
+        NQdb::TestTypes(), input, {}, {NQdb::TAggregateSpec{.Name = "c", .Func = "count"}}, true);
+    EXPECT_FALSE(NQdb::AggregateMayUseRowLayout(Row, global));
 }
 
 TEST(StatsTest, AggregateGroupCountUsesNdvProductAndRowCountCap) {

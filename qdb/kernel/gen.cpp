@@ -1647,12 +1647,11 @@ TAggReducerLayout BuildAggReducerLayout(
 
 std::optional<TAggRowLayout> BuildAggRowLayout(
     const TAggregateKeyDescriptor& key,
-    const TAggReducerLayout& layout,
-    bool hasEmptyInputGroups)
+    const TAggReducerLayout& layout)
 {
     // A string key is a fixed-width handle in the row, with its bytes in the
     // owned arena; a string reducer's state is not.
-    if (HasStringReducer(layout) || hasEmptyInputGroups) {
+    if (HasStringReducer(layout)) {
         return std::nullopt;
     }
     TAggRowLayout rows;
@@ -2210,11 +2209,15 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
         loc, binary("<", ident("i"), ident("n")), std::move(loop)));
     update.push_back(numI64(0));
 
-    TExprPtr init = cast(call("aht_init", {
-        ident("ht"), ident("arg"),
-        numI64(static_cast<int64_t>(layout.NumAggBuffers)),
-        numI64(static_cast<int64_t>(key.Size)),
-    }), i64Type);
+    auto plainInit = [&]() {
+        return cast(call("aht_init", {
+            ident("ht"), ident("arg"),
+            numI64(static_cast<int64_t>(layout.NumAggBuffers)),
+            numI64(static_cast<int64_t>(key.Size)),
+        }), i64Type);
+    };
+    TExprPtr init = plainInit();
+    TExprPtr seedGroup = nullptr;
     if (!emptyInputGroups.empty()) {
         // Seed the groups that exist over an empty input, without pretending an input
         // row arrived. The leading key column holds the group's id and every other key
@@ -2233,39 +2236,53 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
         if (!seedKeyStruct) {
             throw std::invalid_argument("GenGenericAggregateDispatchAst: key must be a struct");
         }
-        std::vector<TExprPtr> seed = {
-            var("initialized", i64Type),
-            assign("initialized", std::move(init)),
-            NQumir::MakeIntrusive<TIfExpr>(loc,
-                binary("==", ident("initialized"), numI64(0)),
-                block({NQumir::MakeIntrusive<TReturnExpr>(loc, numI64(0))}), nullptr),
-            var("seed_key", key.LookupType),
-            var("stored_witness", key.StoredType),
-            assign("stored_witness", ZeroValueExpr(types, key.StoredType)),
-            var("is_new", i64Type),
-            assign("is_new", numI64(0)),
-            var("state_slot", i64Type),
+        auto seedDeclarations = [&]() {
+            return std::vector<TExprPtr>{
+                var("seed_key", key.LookupType),
+                var("stored_witness", key.StoredType),
+                assign("stored_witness", ZeroValueExpr(types, key.StoredType)),
+                var("is_new", i64Type),
+                assign("is_new", numI64(0)),
+                var("state_slot", i64Type),
+            };
         };
-        for (const int64_t id : emptyInputGroups) {
+        // Upserts the group `id`; a failure destroys the table and returns 0.
+        auto seed = [&](std::vector<TExprPtr>& out, TExprPtr id) {
             std::vector<TExprPtr> fields;
             for (const auto& [fieldName, fieldType] : seedKeyStruct.Cast()->Fields) {
-                fields.push_back(fieldName == "key_0"
-                    ? number(id, key.Fields[0].Type)
-                    : ZeroValueExpr(types, fieldType));
+                fields.push_back(fieldName == "key_0" ? id : ZeroValueExpr(types, fieldType));
             }
-            seed.push_back(assign("seed_key", NQumir::MakeIntrusive<TStructConstructExpr>(
+            out.push_back(assign("seed_key", NQumir::MakeIntrusive<TStructConstructExpr>(
                 loc, key.LookupType, std::move(fields))));
-            seed.push_back(assign("state_slot", call(upsertName, {
+            out.push_back(assign("state_slot", call(upsertName, {
                 ident("ht"), ident("seed_key"), ident("stored_witness"),
                 ident("is_new"), cast(call("rh_hash", {ident("seed_key")}), u64Type),
             })));
-            seed.push_back(NQumir::MakeIntrusive<TIfExpr>(loc,
+            out.push_back(NQumir::MakeIntrusive<TIfExpr>(loc,
                 binary("<", ident("state_slot"), numI64(0)),
                 block({call("aht_destroy", {ident("ht")}),
                     NQumir::MakeIntrusive<TReturnExpr>(loc, numI64(0))}), nullptr));
+        };
+        std::vector<TExprPtr> seeded = {
+            var("initialized", i64Type),
+            assign("initialized", plainInit()),
+            NQumir::MakeIntrusive<TIfExpr>(loc,
+                binary("==", ident("initialized"), numI64(0)),
+                block({NQumir::MakeIntrusive<TReturnExpr>(loc, numI64(0))}), nullptr),
+        };
+        for (auto& declaration : seedDeclarations()) {
+            seeded.push_back(std::move(declaration));
         }
-        seed.push_back(numI64(1));
-        init = block(std::move(seed));
+        for (const int64_t id : emptyInputGroups) {
+            seed(seeded, number(id, key.Fields[0].Type));
+        }
+        seeded.push_back(numI64(1));
+        init = block(std::move(seeded));
+
+        auto one = seedDeclarations();
+        seed(one, cast(ident("arg"), key.Fields[0].Type));
+        one.push_back(numI64(1));
+        seedGroup = block(std::move(one));
     }
     // The operations of EAggregateKernelOp (compiler.h); any other returns 0.
     auto opIs = [&](int64_t op) {
@@ -2289,6 +2306,10 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
             }), i64Type),
             std::move(dispatch));
     }
+    if (seedGroup) {
+        dispatch = NOz::If(opIs(7), std::move(seedGroup), std::move(dispatch));
+    }
+    dispatch = NOz::If(opIs(6), plainInit(), std::move(dispatch));
     dispatch = NOz::If(opIs(1), block(std::move(update)), std::move(dispatch));
     dispatch = NOz::If(opIs(0), std::move(init), std::move(dispatch));
     auto body = NQumir::MakeIntrusive<TBlockExpr>(loc,

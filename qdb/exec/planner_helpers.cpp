@@ -345,6 +345,10 @@ bool AggregateMayUseRowLayout(NScheduler::EAggregateTableKind table, const TAggr
     // than the control bytes. The bound was measured from one state word up
     // and grows without limit as the words go to zero, so auto keeps such a
     // table swiss.
+    // A global aggregate holds one group, which its swiss Init seeds.
+    if (aggregate.IsGlobal()) {
+        return false;
+    }
     return table == Row || (table == Auto && !aggregate.Aggs().empty());
 }
 

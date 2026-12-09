@@ -6,6 +6,7 @@
 #include <qdb/plan/types/nullable.h>
 
 #include <algorithm>
+#include <numeric>
 #include <stdexcept>
 
 namespace NQdb {
@@ -55,7 +56,7 @@ void TOperatorInstrumentation::SetRetainedInputBytes(uint64_t bytes) {
     RetainedInputBytes = bytes;
     RetainedInputPeakBytes = std::max(RetainedInputPeakBytes, bytes);
     HasBuildMemory = true;
-    BuildMemoryPeakBytes = std::max(BuildMemoryPeakBytes, bytes + Memory_[0] + Memory_[1]);
+    BuildMemoryPeakBytes = std::max(BuildMemoryPeakBytes, bytes + std::accumulate(Memory_.begin(), Memory_.end(), uint64_t{0}));
 }
 
 void TOperatorInstrumentation::RetainInput(const TRowSet& rowSet, size_t input, bool append) {
@@ -75,7 +76,8 @@ void TOperatorInstrumentation::ObserveHash(
         table, join, stringBuffers.data(), stringBuffers.size(), values);
     HasHash = true;
     HasBuildMemory = true;
-    RowLayout = values[3] != 0;
+    Grow(side);
+    RowLayout = RowLayout || values[3] != 0;
     const uint64_t capacity = values[1];
     const uint64_t rowRebuilds = values[4];
     if (Capacities_[side]) {
@@ -99,10 +101,7 @@ void TOperatorInstrumentation::ObserveHash(
     Capacities_[side] = capacity;
     Groups_[side] = values[0];
     Memory_[side] = values[2];
-    Groups = Groups_[0] + Groups_[1];
-    HashCapacity = Capacities_[0] + Capacities_[1];
-    HashMemoryPeakBytes = std::max(HashMemoryPeakBytes, Memory_[0] + Memory_[1]);
-    BuildMemoryPeakBytes = std::max(BuildMemoryPeakBytes, RetainedInputBytes + Memory_[0] + Memory_[1]);
+    Update();
 }
 
 void TOperatorInstrumentation::ObserveBuildTable(
@@ -114,13 +113,38 @@ void TOperatorInstrumentation::ObserveBuildTable(
     HasHash = true;
     HasBuildMemory = true;
     RowLayout = true;
+    Grow(side);
     Capacities_[side] = capacity;
     Groups_[side] = keys;
     Memory_[side] = bytes;
-    Groups = Groups_[0] + Groups_[1];
-    HashCapacity = Capacities_[0] + Capacities_[1];
-    HashMemoryPeakBytes = std::max(HashMemoryPeakBytes, Memory_[0] + Memory_[1]);
-    BuildMemoryPeakBytes = std::max(BuildMemoryPeakBytes, RetainedInputBytes + Memory_[0] + Memory_[1]);
+    Update();
+}
+
+void TOperatorInstrumentation::ReleaseHash(size_t side)
+{
+    if (side < Memory_.size()) {
+        Memory_[side] = 0;
+        Update();
+    }
+}
+
+void TOperatorInstrumentation::Grow(size_t side)
+{
+    if (side >= Capacities_.size()) {
+        Capacities_.resize(side + 1);
+        Groups_.resize(side + 1);
+        Memory_.resize(side + 1);
+        RowRebuilds_.resize(side + 1);
+    }
+}
+
+void TOperatorInstrumentation::Update()
+{
+    Groups = std::accumulate(Groups_.begin(), Groups_.end(), uint64_t{0});
+    HashCapacity = std::accumulate(Capacities_.begin(), Capacities_.end(), uint64_t{0});
+    const uint64_t memory = std::accumulate(Memory_.begin(), Memory_.end(), uint64_t{0});
+    HashMemoryPeakBytes = std::max(HashMemoryPeakBytes, memory);
+    BuildMemoryPeakBytes = std::max(BuildMemoryPeakBytes, RetainedInputBytes + memory);
 }
 
 } // namespace NQdb

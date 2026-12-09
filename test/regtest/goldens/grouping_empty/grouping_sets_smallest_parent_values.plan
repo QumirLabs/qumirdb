@@ -1,0 +1,4 @@
+project (k, s, c, ck, sv, ms, mv, gk, gs)
+└─ aggregate keys=[t.s, t.k] aggs=[count_0=count, count_1=count, sum_0=sum, min_0=min, max_0=max]
+   └─ project (t.s, t.k, arg_0, t.v, arg_1)
+      └─ source t AS t

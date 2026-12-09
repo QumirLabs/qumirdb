@@ -456,11 +456,15 @@ TEST(GraphSpec, PartialAndGroupingSetsAggregateRecordsRoundTrip)
         .Out = {1, 1},
         .Meta = meta,
     }));
+    auto merge = meta;
+    merge.Kernel = 7;
     spec.Nodes.push_back(Node("aggregate", "aggregate", TGroupingSetsAggregateNode{
         .In = {1, 0},
         .Out = {2, 0},
         .Meta = meta,
         .Table = {.Layout = EAggregateTableLayout::Row, .InitialGroups = 12},
+        .Merge = merge,
+        .MergeTable = {.InitialCapacity = 64},
         .Sets = {{0, 1}, {0}, {}},
         .NumKeys = 2,
     }));
@@ -501,6 +505,8 @@ TEST(GraphSpec, PartialAndGroupingSetsAggregateRecordsRoundTrip)
     EXPECT_EQ(sets.Meta.NumAggs, 1u);
     EXPECT_EQ(sets.Table.Layout, EAggregateTableLayout::Row);
     EXPECT_EQ(sets.Table.InitialGroups, 12);
+    EXPECT_EQ(sets.Merge.Kernel, 7u);
+    EXPECT_EQ(sets.MergeTable.InitialCapacity, 64);
     EXPECT_EQ(sets.Sets, (std::vector<std::vector<size_t>>{{0, 1}, {0}, {}}));
     EXPECT_EQ(sets.NumKeys, 2u);
 }

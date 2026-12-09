@@ -336,13 +336,17 @@ struct TPartialAggregateNode {
     }
 };
 
-// One aggregate table over all grouping sets: each batch is replayed once per
-// set, with the keys outside the set masked NULL.
+// An aggregate table per grouping set (TGroupingSetsAggregateProcessor): the
+// sets without a superset aggregate the input, the others the groups of their
+// smallest superset with Merge.
 struct TGroupingSetsAggregateNode {
     TPortSpec In;
     TPortSpec Out;
     TAggregateKernelMeta Meta;
     TAggregateTablePlan Table;
+    // Folds the groups of a superset: the combine phase's aggregate.
+    TAggregateKernelMeta Merge;
+    TAggregateTablePlan MergeTable;
     // The key indexes of each set.
     std::vector<std::vector<size_t>> Sets;
     // The leading input columns that are group keys.
@@ -354,6 +358,8 @@ struct TGroupingSetsAggregateNode {
         v(self.Out);
         v(self.Meta);
         v(self.Table);
+        v(self.Merge);
+        v(self.MergeTable);
         v(self.Sets);
         v(self.NumKeys);
     }
