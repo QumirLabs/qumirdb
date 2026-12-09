@@ -1349,6 +1349,46 @@ body.docs-page {
   max-width: 100%;
 }
 
+/* index.md is the landing page: a large title and lists as grids of cards. */
+.docs-index h1 {
+  margin-bottom: 4px;
+  border-bottom: 0;
+  font-size: 40px;
+}
+
+.docs-index h1 + p {
+  font-size: 20px;
+}
+
+.docs-index h1 + p + p a {
+  display: inline-block;
+  margin-right: 8px;
+  padding: 6px 14px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  text-decoration: none;
+}
+
+.docs-index ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+  padding: 0;
+  list-style: none;
+}
+
+/* The four key points under the title. */
+.docs-index h1 ~ ul:first-of-type {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+}
+
+.docs-index li {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+}
+
 @media (max-width: 720px) {
   .docs-layout {
     grid-template-columns: 1fr;

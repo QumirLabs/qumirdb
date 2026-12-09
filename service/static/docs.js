@@ -57,6 +57,7 @@ async function render() {
       throw new Error(`HTTP ${response.status}`);
     }
     content.innerHTML = marked.parse(await response.text());
+    content.classList.toggle('docs-index', doc === 'index.md');
   } catch (error) {
     content.textContent = `Cannot load ${doc}: ${error.message}`;
     return;
