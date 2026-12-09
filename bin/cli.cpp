@@ -120,7 +120,7 @@ std::optional<EExplainMode> ParseExplainMode(std::string_view value) {
 }
 
 struct TCliOptions {
-    ESyntax Syntax = ESyntax::Sexpr;
+    ESyntax Syntax = ESyntax::Sql;
     std::string DataDir = ".";
     TFormatSpec Format;
     bool Verbose = false;
@@ -502,8 +502,8 @@ void PrintHelp() {
         "qdb [options] [--section:key=value ...]\n"
         "Options:\n"
         "  -i <file>                    Input query file; without it, interactive mode\n"
-        "  --sexpr                      Input file is an s-expression plan (default)\n"
-        "  --sql                        Input file is SQL (built into a plan)\n"
+        "  --sexpr                      Input is an s-expression plan\n"
+        "  --sql                        Input is SQL (default)\n"
         "  --data <dir>                 Directory of <table>.parquet files for SQL (default: .)\n"
         "  --format <spec>              Output format (default: console)\n"
         "    console                    Aligned table (PostgreSQL style)\n"

@@ -216,7 +216,7 @@ for scale in "${SCALES[@]}"; do
         if [[ "$MODE" == "sql" ]]; then
             read -r seconds cpu plan build jit rc <<< "$(run_query "Q${q_num} sf${sf_num}" ${EXTRA_QDB_ARGS[@]+"${EXTRA_QDB_ARGS[@]}"} --sql -i "$query" --data "$data_dir")"
         else
-            read -r seconds cpu plan build jit rc <<< "$(run_query "Q${q_num} sf${sf_num}" ${EXTRA_QDB_ARGS[@]+"${EXTRA_QDB_ARGS[@]}"} -i "$query")"
+            read -r seconds cpu plan build jit rc <<< "$(run_query "Q${q_num} sf${sf_num}" ${EXTRA_QDB_ARGS[@]+"${EXTRA_QDB_ARGS[@]}"} --sexpr -i "$query")"
         fi
 
         total_s=$(python3 -c "print(round($total_s + $seconds, 3))")
