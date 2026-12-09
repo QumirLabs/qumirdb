@@ -320,8 +320,8 @@ void AddRuntimeFilterExports(const std::vector<TNodeSpec>& nodes, TNodeTaskConte
             count(probes, probe->Filter);
         } else if (const auto* sink = std::get_if<TRuntimeFilterSinkNode>(&node.Body)) {
             count(sinks, sink->Filter);
-        } else if (const auto* lane = std::get_if<THashShuffleNode>(&node.Body); lane && lane->ProducedFilter) {
-            count(lanes, *lane->ProducedFilter);
+        } else if (const auto* lane = std::get_if<TRuntimeFilterBuildNode>(&node.Body)) {
+            count(lanes, lane->Filter);
         }
     }
     context.RuntimeFilterExports.resize(filters);
@@ -353,17 +353,6 @@ std::unique_ptr<ITask> MakeHashShuffleTask(
     auto code = std::make_shared<THashShuffleCode>(
         BindShuffleHash(node.Hash, context), node.InputLayouts,
         node.TargetOutputBatchRows, node.MaxOutputBatchRows, node.TargetOutputBatchBytes);
-    if (node.ProducedFilter) {
-        code->ProducedFilter = RuntimeFilterProducerAt(context, *node.ProducedFilter);
-    }
-    if (node.KeyRanges) {
-        const auto* hash = std::get_if<TJoinHashPlanData>(&node.Hash);
-        if (!node.ProducedFilter || !hash) {
-            Invalid("key ranges need a produced filter and a join hash");
-        }
-        code->KeyRange = BindJoinKeyRange(SlotAt(context, hash->Kernel), hash->KeyColumns);
-        code->KeyRangeKeys = hash->KeyColumns.size();
-    }
     code->UseInputHash = node.UseInputHash;
     code->Routes = node.Routes;
     return std::make_unique<THashShuffleTask>(
@@ -627,6 +616,17 @@ std::unique_ptr<ITask> MakeNodeTask(
         } else if constexpr (std::is_same_v<TNode, TRuntimeFilterNode>) {
             return std::make_unique<TRuntimeFilterTask>(
                 nullptr, InputPort(connections, node.In), OutputPort(connections, node.Out));
+        } else if constexpr (std::is_same_v<TNode, TRuntimeFilterBuildNode>) {
+            auto code = std::make_shared<TRuntimeFilterBuildCode>(TRuntimeFilterBuildCode{
+                .Hash = BindJoinHashPlan(node.Hash, context),
+                .Producer = RuntimeFilterProducerAt(context, node.Filter),
+            });
+            if (node.KeyRanges) {
+                code->KeyRange = BindJoinKeyRange(SlotAt(context, node.Hash.Kernel), node.Hash.KeyColumns);
+                code->KeyRangeKeys = node.Hash.KeyColumns.size();
+            }
+            return std::make_unique<TRuntimeFilterBuildTask>(
+                std::move(code), InputPort(connections, node.In), OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TRuntimeFilterSinkNode>) {
             // AddRuntimeFilterExports made the export of every sink's filter.
             return std::make_unique<TRuntimeFilterSinkTask>(context.RuntimeFilterExports[node.Filter]);

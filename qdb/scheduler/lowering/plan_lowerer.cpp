@@ -42,6 +42,7 @@
 #include <qdb/scheduler/spec/graph_spec.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <format>
@@ -120,14 +121,6 @@ struct TUnaryNodeStage {
     NQumir::NAst::TTypePtr OutputType = nullptr;
     // Appended to the label of the tasks, e.g. an aggregate's table.
     std::string LabelDetail;
-};
-
-// A shuffle's part in a runtime filter: it publishes into ProducedFilter, or it
-// reuses the hashes of the filter task before it.
-struct TShuffleRuntimeFilter {
-    std::optional<uint32_t> ProducedFilter;
-    bool KeyRanges = false;
-    bool UseInputHash = false;
 };
 
 class TStageDiagnosticsScope {
@@ -1342,9 +1335,7 @@ private:
             return found->second;
         }
         const size_t parts = JoinPartitions(join);
-        // A runtime filter is built in the build side's shuffle, so a filtered
-        // join keeps both shuffles.
-        auto exchange = join.RuntimeFilter() ? std::nullopt : KeptJoinExchange(join, parts);
+        auto exchange = KeptJoinExchange(join, parts);
         if (!exchange) {
             exchange.emplace(TJoinExchange{
                 .Partitions = parts,
@@ -3054,14 +3045,94 @@ private:
             }, record);
         };
 
-        // A filtered join still needs the hash-shuffle tasks to publish and
-        // apply the filter, even when both inputs have only one lane.
-        if (leftLanes == 1 && rightLanes == 1 && joinParts == 1
-            && !join.RuntimeFilter()) {
-            auto& node = addJoinNode(compileJoin(), leftPipeRef, 0, rightPipeRef, 0, 0);
-            Graph_.AddEdge(*leftOut.Producers[0], node, leftPipeRef, 0, 0);
-            Graph_.AddEdge(
-                *rightOut.Producers[0], node, rightPipeRef, 0, 0, 1);
+        // Index 0 is the left side. A runtime filter's build lanes come first.
+        std::array<TLoweredOutput*, 2> outs{&leftOut, &rightOut};
+        std::array<NScheduler::IConnection*, 2> pipes{&leftPipeRef, &rightPipeRef};
+        const std::array<size_t, 2> lanes{leftLanes, rightLanes};
+        // Whether a side's shuffle may reuse the join hashes on its input.
+        std::array<bool, 2> reuseInputHash{};
+        // The probe side is lowered, so its consumers know their scans.
+        const bool keyRanges = join.RuntimeFilter() && HasFilterScans(join.RuntimeFilter()->Id);
+        std::optional<TJoinHashKernels> hashKernels;
+        if (join.RuntimeFilter() || (!exchange.KeepLeft && !exchange.KeepRight)) {
+            hashKernels = compiler.CompileJoinHash(kernelSpec, keyRanges);
+        }
+        auto joinHash = [&](size_t side) {
+            return TJoinHashPlanData{
+                .Kernel = hashKernels->Kernel,
+                .Entry = static_cast<uint32_t>(side),
+                .KeyColumns = side == 0 ? hashKernels->LeftKeyColumns : hashKernels->RightKeyColumns,
+            };
+        };
+        if (const auto& runtimeFilter = join.RuntimeFilter()) {
+            if (!RuntimeContext_->RuntimeFilterKernels) {
+                const auto kernel = compiler.CompileRuntimeFilter();
+                RuntimeContext_->RuntimeFilterKernels = kernel.Slot;
+                RuntimeContext_->RuntimeFilterKernel = kernel.Kernel;
+            }
+            if (!RuntimeFilterBindings_) {
+                RuntimeFilterBindings_ =
+                    std::make_shared<TLocalRuntimeFilterBindingFactory>();
+            }
+            const size_t build = runtimeFilter->BuildSide == EJoinFilterSide::Left ? 0 : 1;
+            const auto filterIndex = static_cast<uint32_t>(FilterBindingSpecs_.size());
+            // Every build lane contributes before publication. Probe tasks
+            // wait for the complete filter.
+            FilterBindingSpecs_.push_back({
+                .Id = runtimeFilter->Id,
+                .ProducerCount = static_cast<uint32_t>(lanes[build]),
+                .BloomBytes = ChooseRuntimeBloomBytes(join, runtimeFilter->BuildSide),
+            });
+            NScheduler::AppendRuntimeFilterBindings(FilterBindingSpecs_, *RuntimeFilterBindings_, TaskContext_);
+            auto& published = AddConn<NScheduler::TOneToOneConnection>(
+                lanes[build], lanes[build], "runtime-filter-build");
+            SetRowType(published, outs[build]->OutputType);
+            const auto group = NewTaskGroup();
+            std::vector<NScheduler::TTaskNode*> nodes;
+            for (size_t lane = 0; lane < lanes[build]; ++lane) {
+                auto& node = AddNode({
+                    .TaskGroupId = group,
+                    .DebugKind = "runtime-filter-build",
+                    .DebugLabel = "runtime-filter-build " + std::to_string(runtimeFilter->Id),
+                    .Body = NScheduler::TRuntimeFilterBuildNode{
+                        .In = PortSpec(Graph_, pipes[build], lane),
+                        .Out = PortSpec(Graph_, &published, lane),
+                        .Hash = joinHash(build),
+                        .Filter = filterIndex,
+                        .KeyRanges = keyRanges,
+                    },
+                });
+                Graph_.AddEdge(*outs[build]->Producers[lane], node, *pipes[build], lane, lane);
+                nodes.push_back(&node);
+            }
+            outs[build]->Producers = nodes;
+            pipes[build] = &published;
+            // The build lanes pass their join hashes on.
+            kernelSpec.HasPrecomputedHash[build] = true;
+            reuseInputHash[build] = true;
+            // TRowSet::Hash has no key identity. Another consumer on this
+            // path may leave a hash for a different join key, and a nested
+            // join may produce its own hash-bearing rowsets. Recompute in
+            // those cases before partitioning this join.
+            reuseInputHash[1 - build] = CanReuseRuntimeFilterHash(
+                build == 0 ? join.Right() : join.Left(), runtimeFilter->Id);
+            FilterProducers_.push_back(TFilterProducerTasks{
+                .Id = runtimeFilter->Id,
+                .KernelSpec = kernelSpec,
+                .HashKernels = *hashKernels,
+                .Filter = filterIndex,
+                .Nodes = std::move(nodes),
+                .BuildSide = runtimeFilter->BuildSide,
+                .ExecStageId = execStageId,
+                .Group = joinGroup,
+                .KeyRanges = keyRanges,
+            });
+        }
+
+        if (leftLanes == 1 && rightLanes == 1 && joinParts == 1) {
+            auto& node = addJoinNode(compileJoin(), *pipes[0], 0, *pipes[1], 0, 0);
+            Graph_.AddEdge(*outs[0]->Producers[0], node, *pipes[0], 0, 0);
+            Graph_.AddEdge(*outs[1]->Producers[0], node, *pipes[1], 0, 0, 1);
             return TLoweredOutput{
                 .Producers = {&node},
                 .OutputType = kernelSpec.OutputSchema,
@@ -3069,132 +3140,64 @@ private:
         }
 
         // A kept side reads its own lanes; the other sides shuffle.
-        std::optional<TRepartitionExchange> leftShuf;
-        std::optional<TRepartitionExchange> rightShuf;
-        std::optional<TJoinNode> joinNode;
+        const std::array<std::string, 2> labels{"join-left-repartition", "join-right-repartition"};
+        std::array<std::optional<TRepartitionExchange>, 2> shuffles;
         if (exchange.KeepLeft || exchange.KeepRight) {
-            std::optional<NScheduler::THashShuffleNode::THash> hash;
-            const bool shuffleLeft = !exchange.KeepLeft;
-            if (shuffleLeft || !exchange.KeepRight) {
+            const size_t side = exchange.KeepLeft ? 1 : 0;
+            if (!exchange.KeepLeft || !exchange.KeepRight) {
                 // The kept side's hash over this side's keys in its order.
                 std::vector<std::string> columns;
                 for (const auto position : exchange.KeyOrder) {
                     const auto& key = join.Keys()[position];
-                    columns.push_back(shuffleLeft ? key.Left : key.Right);
+                    columns.push_back(side == 0 ? key.Left : key.Right);
                 }
-                const auto& schema = shuffleLeft ? *leftStruct : *rightStruct;
-                hash = AggregateHashPlan(compiler.CompileAggregateHash(schema, columns));
+                const auto& schema = side == 0 ? *leftStruct : *rightStruct;
+                const auto hash = AggregateHashPlan(compiler.CompileAggregateHash(schema, columns));
                 // It is the join's own hash when it hashes the whole join key.
-                kernelSpec.HasPrecomputedHash[shuffleLeft ? 0 : 1] =
+                const bool joinHashAlike =
                     std::ranges::equal(exchange.KeyOrder, std::views::iota(size_t{0}, join.Keys().size()))
                     && exchange.Hash == JoinKeyHashName(*Types_, *leftStruct, *rightStruct, join.Keys());
-            }
-            joinNode = compileJoin();
-            if (!exchange.KeepLeft) {
-                leftShuf = BuildRepartitionExchange(
-                    leftOut, leftPipeRef, leftLanes, joinParts, *hash, "join-left-repartition");
-            }
-            if (!exchange.KeepRight) {
-                rightShuf = BuildRepartitionExchange(
-                    rightOut, rightPipeRef, rightLanes, joinParts, *hash, "join-right-repartition");
+                // A rowset carries one hash. When it is not the join's, the shuffle routes by
+                // it and passes it on, so the join hashes again: a filter build side that
+                // shuffles here hashes its key three times (permuted keys or another key type).
+                kernelSpec.HasPrecomputedHash[side] = joinHashAlike;
+                shuffles[side] = BuildRepartitionExchange(*outs[side], *pipes[side], lanes[side], joinParts,
+                    hash, labels[side], reuseInputHash[side] && joinHashAlike);
             }
         } else {
-            // The probe side is lowered, so its consumers know their scans.
-            const bool keyRanges = join.RuntimeFilter() && HasFilterScans(join.RuntimeFilter()->Id);
-            auto hashKernels = compiler.CompileJoinHash(kernelSpec, keyRanges);
             kernelSpec.HasPrecomputedHash = {true, true};
-            joinNode = compileJoin();
-            TShuffleRuntimeFilter leftFilter;
-            TShuffleRuntimeFilter rightFilter;
-            bool filterBuildIsLeft = false;
-            const auto filterIndex = static_cast<uint32_t>(FilterBindingSpecs_.size());
-            if (const auto& runtimeFilter = join.RuntimeFilter()) {
-                if (!RuntimeContext_->RuntimeFilterKernels) {
-                    const auto kernel = compiler.CompileRuntimeFilter();
-                    RuntimeContext_->RuntimeFilterKernels = kernel.Slot;
-                    RuntimeContext_->RuntimeFilterKernel = kernel.Kernel;
-                }
-                if (!RuntimeFilterBindings_) {
-                    RuntimeFilterBindings_ =
-                        std::make_shared<TLocalRuntimeFilterBindingFactory>();
-                }
-                const bool buildIsLeft =
-                    runtimeFilter->BuildSide == EJoinFilterSide::Left;
-                filterBuildIsLeft = buildIsLeft;
-                // Every build repartition lane contributes before publication.
-                // Probe tasks wait for the complete filter.
-                const size_t producerCount = buildIsLeft ? leftLanes : rightLanes;
-                FilterBindingSpecs_.push_back({
-                    .Id = runtimeFilter->Id,
-                    .ProducerCount = static_cast<uint32_t>(producerCount),
-                    .BloomBytes = ChooseRuntimeBloomBytes(join, runtimeFilter->BuildSide),
-                });
-                NScheduler::AppendRuntimeFilterBindings(FilterBindingSpecs_, *RuntimeFilterBindings_, TaskContext_);
-                (buildIsLeft ? leftFilter : rightFilter).ProducedFilter = filterIndex;
-                (buildIsLeft ? leftFilter : rightFilter).KeyRanges = keyRanges;
-                // TRowSet::Hash has no key identity. Another consumer on this
-                // path may leave a hash for a different join key, and a nested
-                // join may produce its own hash-bearing rowsets. Recompute in
-                // those cases before partitioning this join.
-                (buildIsLeft ? rightFilter : leftFilter).UseInputHash = CanReuseRuntimeFilterHash(
-                    buildIsLeft ? join.Right() : join.Left(), runtimeFilter->Id);
-            }
-            leftShuf = BuildRepartitionExchange(
-                leftOut,
-                leftPipeRef,
-                leftLanes,
-                joinParts,
-                TJoinHashPlanData{.Kernel = hashKernels.Kernel, .Entry = 0, .KeyColumns = hashKernels.LeftKeyColumns},
-                "join-left-repartition",
-                std::move(leftFilter));
-            rightShuf = BuildRepartitionExchange(
-                rightOut,
-                rightPipeRef,
-                rightLanes,
-                joinParts,
-                TJoinHashPlanData{.Kernel = hashKernels.Kernel, .Entry = 1, .KeyColumns = hashKernels.RightKeyColumns},
-                "join-right-repartition",
-                std::move(rightFilter));
-
-            if (join.RuntimeFilter()) {
-                const auto& buildNodes = filterBuildIsLeft
-                    ? leftShuf->Nodes : rightShuf->Nodes;
-                FilterProducers_.push_back(TFilterProducerTasks{
-                    .Id = join.RuntimeFilter()->Id,
-                    .KernelSpec = kernelSpec,
-                    .HashKernels = hashKernels,
-                    .Filter = filterIndex,
-                    .Nodes = buildNodes,
-                    .BuildSide = join.RuntimeFilter()->BuildSide,
-                    .ExecStageId = execStageId,
-                    .Group = joinGroup,
-                    .KeyRanges = keyRanges,
-                });
+            for (size_t side = 0; side < 2; ++side) {
+                shuffles[side] = BuildRepartitionExchange(*outs[side], *pipes[side], lanes[side], joinParts,
+                    joinHash(side), labels[side], reuseInputHash[side]);
             }
         }
+        const auto joinNode = compileJoin();
 
         // Partition j of a kept side is its lane j; of a shuffled side, the
         // gather of its shuffle tasks. Exec input 0 is the left side.
-        auto connect = [&](NScheduler::TTaskNode& node, size_t j, const TLoweredOutput& side,
-            NScheduler::IConnection& pipe, const std::optional<TRepartitionExchange>& shuffle, size_t execInput)
-        {
-            if (!shuffle) {
-                Graph_.AddEdge(*side.Producers[j], node, pipe, j, j, execInput);
-                return;
+        auto port = [&](size_t side, size_t j) -> std::pair<NScheduler::IConnection*, size_t> {
+            if (shuffles[side]) {
+                return {shuffles[side]->Partitions[j], 0};
             }
-            for (size_t s = 0; s < shuffle->Nodes.size(); ++s) {
-                Graph_.AddEdge(*shuffle->Nodes[s], node, *shuffle->Partitions[j], s, 0, execInput);
-            }
+            return {pipes[side], j};
         };
         TLoweredOutput result;
         result.OutputType = kernelSpec.OutputSchema;
         result.Producers.reserve(joinParts);
         for (size_t j = 0; j < joinParts; ++j) {
-            auto& node = addJoinNode(*joinNode,
-                leftShuf ? *leftShuf->Partitions[j] : leftPipeRef, leftShuf ? 0 : j,
-                rightShuf ? *rightShuf->Partitions[j] : rightPipeRef, rightShuf ? 0 : j, j);
-            connect(node, j, leftOut, leftPipeRef, leftShuf, 0);
-            connect(node, j, rightOut, rightPipeRef, rightShuf, 1);
+            const auto [left, leftLane] = port(0, j);
+            const auto [right, rightLane] = port(1, j);
+            auto& node = addJoinNode(joinNode, *left, leftLane, *right, rightLane, j);
+            for (size_t side = 0; side < 2; ++side) {
+                if (!shuffles[side]) {
+                    Graph_.AddEdge(*outs[side]->Producers[j], node, *pipes[side], j, j, side);
+                    continue;
+                }
+                const auto& shuffle = *shuffles[side];
+                for (size_t s = 0; s < shuffle.Nodes.size(); ++s) {
+                    Graph_.AddEdge(*shuffle.Nodes[s], node, *shuffle.Partitions[j], s, 0, side);
+                }
+            }
             result.Producers.push_back(&node);
         }
         return result;
@@ -3466,7 +3469,7 @@ private:
         size_t partitions,
         NScheduler::THashShuffleNode::THash hash,
         const std::string& label,
-        TShuffleRuntimeFilter runtimeFilter = {})
+        bool useInputHash = false)
     {
         TRepartitionExchange side;
         const auto layouts = RowLayouts(input.OutputType);
@@ -3496,9 +3499,7 @@ private:
                     .TargetOutputBatchRows = Settings_.HashShuffle.TargetOutputBatchRows,
                     .MaxOutputBatchRows = Settings_.HashShuffle.MaxOutputBatchRows,
                     .TargetOutputBatchBytes = Settings_.HashShuffle.TargetOutputBatchBytes,
-                    .UseInputHash = runtimeFilter.UseInputHash,
-                    .ProducedFilter = runtimeFilter.ProducedFilter,
-                    .KeyRanges = runtimeFilter.KeyRanges,
+                    .UseInputHash = useInputHash,
                 },
             };
             auto& node = AddNode(std::move(record));
@@ -4092,10 +4093,8 @@ void RecordRelayCut(TLoweredPlan& lowered, const TCut& cut) {
     body.In = relayPort;
     body.Out.clear();
     body.Routes.assign(sender.Out.size(), THashShuffleNode::NoRoute);
-    // The relay recomputes the hash and publishes no filter of its own.
+    // The relay recomputes the hash.
     body.UseInputHash = false;
-    body.ProducedFilter.reset();
-    body.KeyRanges = false;
     for (size_t partition = 0; partition < sender.Out.size(); ++partition) {
         auto& port = sender.Out[partition];
         if (relayed.contains({port.Connection, port.Lane})) {

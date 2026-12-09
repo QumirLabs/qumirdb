@@ -386,10 +386,6 @@ struct THashShuffleNode {
     uint64_t TargetOutputBatchBytes = 0;
     // Reuses the hashes a runtime filter task left on the input for this key.
     bool UseInputHash = false;
-    // The runtime filter this build lane publishes a partial into.
-    std::optional<uint32_t> ProducedFilter;
-    // The partial carries key ranges, from the key-range entry of the join hash.
-    bool KeyRanges = false;
 
     void Fields(this auto& self, auto& v)
     {
@@ -402,8 +398,6 @@ struct THashShuffleNode {
         v(self.MaxOutputBatchRows);
         v(self.TargetOutputBatchBytes);
         v(self.UseInputHash);
-        v(self.ProducedFilter);
-        v(self.KeyRanges);
     }
 };
 
@@ -660,6 +654,27 @@ struct TRuntimeFilterNode {
     }
 };
 
+// A build lane of Filter: adds the key hashes of In's rows to the filter, passes
+// the rows to Out with those hashes and publishes its partial when In ends.
+struct TRuntimeFilterBuildNode {
+    TPortSpec In;
+    TPortSpec Out;
+    // The build side of the join hash over In's key columns.
+    TJoinHashPlanData Hash;
+    uint32_t Filter = 0;
+    // The partial carries key ranges, from the key-range entry of the join hash.
+    bool KeyRanges = false;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.In);
+        v(self.Out);
+        v(self.Hash);
+        v(self.Filter);
+        v(self.KeyRanges);
+    }
+};
+
 // Sends the merged partial of Filter's build lanes in this graph, the sources
 // of its dependency edges, to a remote fragment through code the compute actor
 // binds.
@@ -706,7 +721,7 @@ using TNodeBody = std::variant<
     TWindowNode, TAggregateNode, THashShuffleNode, THashJoinNode, TRowJoinNode,
     TCrossJoinNode, TLimitNode, TLateLookupNode, TLateMergeNode,
     TCteProducerNode, TCtePublishNode, TCteConsumerNode, TCteSinkNode, TCteSourceNode,
-    TPartialAggregateNode, TGroupingSetsAggregateNode, TRuntimeFilterNode,
+    TPartialAggregateNode, TGroupingSetsAggregateNode, TRuntimeFilterNode, TRuntimeFilterBuildNode,
     TRuntimeFilterSinkNode, TRuntimeFilterSourceNode,
     TWindowSampleNode, TWindowRouteNode, TWindowRangeNode, TSumRunsNode>;
 

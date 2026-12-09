@@ -469,8 +469,8 @@ TEST(RowGroupPushdownE2E, RuntimeFilterKeyRangeBindsProbeScan) {
                 {.Filter = 0, .Key = 0, .Column = "unsigned_value"}}));
             ++filteredLanes;
         }
-        if (const auto* shuffle = std::get_if<NScheduler::THashShuffleNode>(&node->Body);
-            shuffle && shuffle->KeyRanges)
+        if (const auto* build = std::get_if<NScheduler::TRuntimeFilterBuildNode>(&node->Body);
+            build && build->KeyRanges)
         {
             ++rangeLanes;
         }

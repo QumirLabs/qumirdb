@@ -118,12 +118,6 @@ struct THashShuffleCode {
     size_t TargetOutputBatchRows = 0;
     size_t MaxOutputBatchRows = 0;
     size_t TargetOutputBatchBytes = 0;
-    // Build lanes share a producer binding; each publishes one partial.
-    std::shared_ptr<IRuntimeFilterProducer> ProducedFilter;
-    // With ProducedFilter: widens the partial's KeyRangeKeys key ranges by each
-    // batch, for the scans the filter's probe side reads.
-    std::function<bool(TRowSet*, int64_t*)> KeyRange;
-    size_t KeyRangeKeys = 0;
     // Reuse hashes produced by a preceding runtime-filter task for this key.
     bool UseInputHash = false;
     // Partition p = hash mod Routes.size() goes to output Routes[p]; without
@@ -155,6 +149,16 @@ struct TRuntimeFilterCode {
     THashShuffleCode::THash Hash;
     std::shared_ptr<IRuntimeFilterProbe> Probe;
     std::shared_ptr<TAuxInput> AuxInput;
+};
+
+struct TRuntimeFilterBuildCode {
+    THashShuffleCode::THash Hash;
+    // Build lanes share a producer binding; each publishes one partial.
+    std::shared_ptr<IRuntimeFilterProducer> Producer;
+    // When set: widens the partial's KeyRangeKeys key ranges by each batch, for
+    // the scans the filter's probe side reads.
+    std::function<bool(TRowSet*, int64_t*)> KeyRange;
+    size_t KeyRangeKeys = 0;
 };
 
 struct TRuntimeFilterSinkCode {
@@ -238,6 +242,33 @@ private:
     bool InputFinished_ = false;
     bool OutputFinished_ = false;
     std::atomic<bool> DependencyNotified_ = false;
+};
+
+// A build lane of a runtime filter: adds the key hashes of its rows to the
+// filter, passes the rows on with those hashes and publishes its partial when
+// its input ends.
+class TRuntimeFilterBuildTask final : public ITask {
+public:
+    TRuntimeFilterBuildTask(
+        std::shared_ptr<const TRuntimeFilterBuildCode> code,
+        TInputPort input,
+        TOutputPort output);
+    ~TRuntimeFilterBuildTask() override;
+
+    ETaskResult Execute() override;
+    void ConfigureInstrumentation(TTaskInstrumentationSetup& setup) override;
+    bool RebindPort(const TPortRebind& rebind) override;
+
+private:
+    TRuntimeFilterBuilder MakeBuilder() const;
+
+    std::shared_ptr<const TRuntimeFilterBuildCode> Code_;
+    TInputPort Input_;
+    TOutputPort Output_;
+    std::optional<TRuntimeFilterBuilder> Builder_;
+    TRowSet CurrentInput_ = {};
+    bool HasInput_ = false;
+    bool OutputFinished_ = false;
 };
 
 // Sends the merged partial of one filter's build lanes in this graph, the
@@ -469,8 +500,6 @@ private:
     template <typename TFn>
     void RouteRows(const TRowSet& input, std::span<const uint64_t> hashes, TFn&& fn);
     std::shared_ptr<uint64_t> ComputeHashes(const std::shared_ptr<TRowSet>& input);
-    TRuntimeFilterBuilder MakeFilterBuilder() const;
-    void AccumulateFilter(TRowSet& rowSet, std::span<const uint64_t> hashes);
     void Scatter(TRowSet& rowSet);
     void ScatterCopies(const std::shared_ptr<TRowSet>& input);
     void ScatterViews(const std::shared_ptr<TRowSet>& input);
@@ -489,7 +518,6 @@ private:
     std::vector<TOutputPort> Outputs_;
     std::unique_ptr<TRouter> Router_;
     std::unique_ptr<TInstrumentationState> ResourceInstrumentation_;
-    std::optional<TRuntimeFilterBuilder> FilterBuilder_;
     std::vector<TOpenOutput> Open_;
     size_t FixedRowBytes_ = 1;
     size_t RowsPerOutput_ = 1;
