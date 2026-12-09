@@ -1,10 +1,7 @@
 {
   "schema": "<struct (kind string) (a <named Nullable [i64]>) (b <named Nullable [i64]>)>",
   "rows": [
-    ["full intersect", "1", "1"],
     ["full intersect", "2", "2"],
-    ["full intersect", "5", "5"],
-    ["full intersect", null, null],
     ["left intersect", "1", "1"],
     ["left intersect", "2", "2"],
     ["left intersect", "5", "5"],

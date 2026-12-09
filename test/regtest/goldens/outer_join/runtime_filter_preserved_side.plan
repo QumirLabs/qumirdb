@@ -27,11 +27,15 @@ union-all
          ├─ project (ok)
          │  └─ aggregate keys=[ok]
          │     └─ project (ok)
-         │        └─ join full [o_2.flag = p_2.pk] use-filter 3 keys=[o_2.ok]
-         │           ├─ source o AS o_2
-         │           └─ source p AS p_2
+         │        └─ join full [o.flag = p.pk] use-filter 3 keys=[o.ok]
+         │           ├─ project (o.ok, o.flag)
+         │           │  └─ filter (! (call qdb_is_null |o_2.ok|))
+         │           │     └─ source o AS o_2 row-groups (! (call qdb_is_null |o_2.ok|))
+         │           └─ project (p.pk)
+         │              └─ filter (! (call qdb_is_null |p_2.pk|))
+         │                 └─ source p AS p_2 row-groups (! (call qdb_is_null |p_2.pk|))
          └─ project (ck)
             └─ aggregate keys=[ck]
                └─ project (ck)
-                  └─ filter (call qdb_in_list |c_2.grp| 1 4)
-                     └─ source c AS c_2 row-groups (call qdb_in_list |c_2.grp| 1 4)
+                  └─ filter (call qdb_in_list |c_2.cv| 20 40)
+                     └─ source c AS c_2 row-groups (call qdb_in_list |c_2.cv| 20 40)

@@ -536,11 +536,8 @@ std::optional<std::vector<std::vector<std::string>>> UnionBranchKeys(
 TOperatorPtr JoinKeyInput(const TJoinOperator& join,
     const std::vector<std::string>& keys)
 {
-    const auto type = join.JoinType();
-    const bool leftPreserved = type == EJoinType::Inner || type == EJoinType::Left
-        || type == EJoinType::LeftSemi || type == EJoinType::LeftAnti;
-    const bool rightPreserved = type == EJoinType::Inner || type == EJoinType::Right
-        || type == EJoinType::RightSemi || type == EJoinType::RightAnti;
+    const bool leftPreserved = PreservesLeftInput(join.JoinType());
+    const bool rightPreserved = PreservesRightInput(join.JoinType());
     if ((!leftPreserved && !rightPreserved) || !join.Type
         || !join.Left()->Type || !join.Right()->Type) {
         return nullptr;

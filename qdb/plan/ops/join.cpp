@@ -82,6 +82,16 @@ std::optional<EJoinType> ParseJoinType(std::string_view name) {
     return std::nullopt;
 }
 
+bool PreservesLeftInput(EJoinType type) {
+    return type == EJoinType::Inner || type == EJoinType::Left
+        || type == EJoinType::LeftSemi || type == EJoinType::LeftAnti;
+}
+
+bool PreservesRightInput(EJoinType type) {
+    return type == EJoinType::Inner || type == EJoinType::Right
+        || type == EJoinType::RightSemi || type == EJoinType::RightAnti;
+}
+
 std::expected<TTypePtr, NQumir::TError> ComputeJoinOutputType(
     NQumir::NAst::TTypeFactory& types,
     const TTypePtr& left, const TTypePtr& right, EJoinType type)
