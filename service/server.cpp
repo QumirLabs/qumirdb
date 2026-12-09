@@ -45,6 +45,7 @@ struct TOptions {
     std::function<TPipe(const std::string&, const std::vector<std::string>&, bool)> PipeFactory;
     NNet::TPollerBase* Poller = nullptr;
     std::string StaticDir = QDB_SERVICE_STATIC_DIR;
+    std::string DocsDir = QDB_SERVICE_DOCS_DIR;
     std::string BinaryDir = QDB_BUILD_BIN_DIR;
     std::string CacheDir;
     std::string SharedLinksDir = "shared";
@@ -528,6 +529,10 @@ public:
         if (ec || StaticBase_.empty()) {
             StaticBase_ = std::filesystem::path(Options_.StaticDir).lexically_normal();
         }
+        DocsBase_ = std::filesystem::weakly_canonical(Options_.DocsDir, ec);
+        if (ec || DocsBase_.empty()) {
+            DocsBase_ = std::filesystem::path(Options_.DocsDir).lexically_normal();
+        }
         BinaryBase_ = std::filesystem::weakly_canonical(Options_.BinaryDir, ec);
         if (ec || BinaryBase_.empty()) {
             BinaryBase_ = std::filesystem::path(Options_.BinaryDir).lexically_normal();
@@ -588,6 +593,10 @@ private:
         }
         if (path.starts_with("/api/local-data/")) {
             co_await ServeLocalData(response, path);
+            co_return;
+        }
+        if (path.starts_with("/docs/")) {
+            co_await ServeDocs(response, path);
             co_return;
         }
         co_await ServeStatic(response, path);
@@ -1192,10 +1201,29 @@ private:
     }
 
     TFuture<void> ServeStatic(TResponse& response, std::string uriPath) {
-        namespace fs = std::filesystem;
         if (uriPath.empty() || uriPath == "/") {
             uriPath = "/index.html";
         }
+        co_await ServeFile(response, std::move(uriPath), StaticBase_);
+    }
+
+    // The docs directory is the repository's docs/ tree: serve its Markdown only.
+    TFuture<void> ServeDocs(TResponse& response, const std::string& uriPath) {
+        constexpr std::string_view prefix = "/docs";
+        if (std::filesystem::path(uriPath).extension() != ".md") {
+            response.SetStatus(404);
+            co_await SendText(response, "Not Found", "text/plain; charset=utf-8");
+            co_return;
+        }
+        co_await ServeFile(response, uriPath.substr(prefix.size()), DocsBase_);
+    }
+
+    TFuture<void> ServeFile(
+        TResponse& response,
+        std::string uriPath,
+        const std::filesystem::path& base)
+    {
+        namespace fs = std::filesystem;
         if (!uriPath.empty() && uriPath.front() == '/') {
             uriPath.erase(0, 1);
         }
@@ -1209,7 +1237,7 @@ private:
             co_return;
         }
 
-        fs::path target = StaticBase_ / rel;
+        fs::path target = base / rel;
         std::error_code ec;
         target = fs::canonical(target, ec);
         if (ec || !fs::exists(target) || !fs::is_regular_file(target)) {
@@ -1238,6 +1266,7 @@ private:
             {".json", "application/json; charset=utf-8"},
             {".svg", "image/svg+xml"},
             {".txt", "text/plain; charset=utf-8"},
+            {".md", "text/markdown; charset=utf-8"},
             {".parquet", "application/vnd.apache.parquet"},
         };
         auto it = types.find(ext);
@@ -1307,6 +1336,7 @@ private:
 
     TOptions Options_;
     std::filesystem::path StaticBase_;
+    std::filesystem::path DocsBase_;
     std::filesystem::path BinaryBase_;
     std::filesystem::path SharedLinksBase_;
     std::vector<TServerDataset> ServerDatasets_;
@@ -1326,6 +1356,8 @@ int main(int argc, char** argv) {
             port = std::atoi(argv[++i]);
         } else if (!std::strcmp(argv[i], "--static-dir") && i + 1 < argc) {
             options.StaticDir = argv[++i];
+        } else if (!std::strcmp(argv[i], "--docs-dir") && i + 1 < argc) {
+            options.DocsDir = argv[++i];
         } else if (!std::strcmp(argv[i], "--binary-dir") && i + 1 < argc) {
             options.BinaryDir = argv[++i];
         } else if (!std::strcmp(argv[i], "--cache") && i + 1 < argc) {
@@ -1340,7 +1372,7 @@ int main(int argc, char** argv) {
             options.DataRoots.push_back(argv[++i]);
         } else if (!std::strcmp(argv[i], "--help")) {
             std::cout << "Usage: " << argv[0]
-                      << " [--port n] [--static-dir dir] [--binary-dir dir]"
+                      << " [--port n] [--static-dir dir] [--docs-dir dir] [--binary-dir dir]"
                       << " [--cache dir]"
                       << " [--shared-links-dir dir] [--data-dir dir ...]"
                       << " [--data 'dir [alias]' ...] [--local-data 'dir [alias]' ...]\n"

@@ -7,6 +7,7 @@ target_link_libraries(qdb_web PUBLIC coroio qumirdb)
 target_include_directories(qdb_web PRIVATE ${LLVM_INCLUDE_DIRS}) # json
 target_compile_definitions(qdb_web PRIVATE
     QDB_SERVICE_STATIC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/static"
+    QDB_SERVICE_DOCS_DIR="${CMAKE_SOURCE_DIR}/docs"
     QDB_BUILD_BIN_DIR="$<TARGET_FILE_DIR:qdb>"
     QDB_VERSION_STRING="${QDB_VERSION_STRING}"
 )
@@ -19,6 +20,11 @@ install(PROGRAMS $<TARGET_FILE:qdb_web>
 install(DIRECTORY static/
     DESTINATION share/qumirdb-service/static
     COMPONENT service)
+
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/docs/
+    DESTINATION share/qumirdb-service/docs
+    COMPONENT service
+    FILES_MATCHING PATTERN "*.md")
 
 install(PROGRAMS github_stats.py
     DESTINATION ${QDB_PRIVATE_DIR}/tools
