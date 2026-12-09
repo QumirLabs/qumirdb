@@ -1,9 +1,11 @@
 name: Nightly TPC
 
 # TPC-H and TPC-DS at SF1 against DuckDB reference answers kept in the private
-# QumirLabs/qumirdb-heavy repository. Manual only for now; HEAVY_READ_TOKEN is a
-# read-only token for that repository.
+# QumirLabs/qumirdb-heavy repository. Runs nightly on master and by hand;
+# HEAVY_READ_TOKEN is a read-only token for that repository.
 on:
+  schedule:
+  - cron: "47 0 * * *"
   workflow_dispatch:
     inputs:
       ref:
