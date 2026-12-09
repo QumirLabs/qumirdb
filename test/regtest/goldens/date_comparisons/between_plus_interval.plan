@@ -1,5 +1,5 @@
 project (n)
 └─ aggregate keys=[__group__] aggs=[count_0=count]
    └─ project (__group__)
-      └─ filter (&& (<= (cast (cast "1998-08-04" <named StringView>) <named DATE>) |spans.d|) (<= |spans.d| (+ (cast (cast "1998-08-04" <named StringView>) <named DATE>) (: 14 i32))))
-         └─ source spans AS spans row-groups (&& (<= (cast (cast "1998-08-04" <named StringView>) <named DATE>) |spans.d|) (<= |spans.d| (+ (cast (cast "1998-08-04" <named StringView>) <named DATE>) (: 14 i32))))
+      └─ filter (&& (<= (: 10442 <named DATE [i32]>) |spans.d|) (<= |spans.d| (+ (: 10442 <named DATE [i32]>) (: 14 i32))))
+         └─ source spans AS spans row-groups (&& (<= (: 10442 <named DATE [i32]>) |spans.d|) (<= |spans.d| (+ (: 10442 <named DATE [i32]>) (: 14 i32))))

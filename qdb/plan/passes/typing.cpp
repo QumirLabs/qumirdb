@@ -729,6 +729,14 @@ const TStringLiteralExpr* QuotedLiteral(const TExprPtr& expr) {
     return target && target.Cast()->Name == "StringView" && literal ? literal.Cast() : nullptr;
 }
 
+void ReplaceWithDate(NQumir::NAst::TTypeFactory& types, TExprPtr& expr, const TStringLiteralExpr& literal) {
+    auto date = ParseDateLiteral(types, expr->Location, literal.Value);
+    if (!date) {
+        throw NQumir::TError(expr->Location, date.error());
+    }
+    expr = std::move(*date);
+}
+
 void CoerceToDate(
     NQumir::NAst::TTypeFactory& types,
     TExprPtr& operand,
@@ -737,14 +745,9 @@ void CoerceToDate(
     const NKernel::TAnnotationContext& context)
 {
     const auto* literal = QuotedLiteral(operand);
-    if (!literal || !IsDateType(NKernel::AnnotateExprType(types, other, schema, context))) {
-        return;
+    if (literal && IsDateType(NKernel::AnnotateExprType(types, other, schema, context))) {
+        ReplaceWithDate(types, operand, *literal);
     }
-    auto date = ParseDateLiteral(types, operand->Location, literal->Value);
-    if (!date) {
-        throw NQumir::TError(operand->Location, date.error());
-    }
-    operand = std::move(*date);
 }
 
 void CoerceStringLiterals(
@@ -758,6 +761,14 @@ void CoerceStringLiterals(
     }
     for (auto& child : expr->MutableChildren()) {
         CoerceStringLiterals(types, child, schema, context);
+    }
+    if (auto cast = TMaybeNode<TCastExpr>(expr)) {
+        auto target = TMaybeType<TNamedType>(cast.Cast()->Type);
+        const auto* literal = QuotedLiteral(cast.Cast()->Operand);
+        if (target && target.Cast()->Name == "DATE" && literal) {
+            ReplaceWithDate(types, expr, *literal);
+        }
+        return;
     }
     if (auto maybeBinary = TMaybeNode<TBinaryExpr>(expr)) {
         auto binary = maybeBinary.Cast();
