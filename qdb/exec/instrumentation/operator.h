@@ -4,7 +4,6 @@
 #include <qdb/io/rowset_ops.h>
 #include <qdb/kernel/generated.h>
 
-#include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -41,8 +40,8 @@ struct TOperatorInstrumentation {
     uint64_t RetainedInputPeakBytes = 0;
     uint64_t BuildMemoryPeakBytes = 0;
     bool HasHash = false;
-    // The hash table is a row table (kernel/row_table.oz): a row join
-    // table, or an aggregate table in the row layout.
+    // A hash table of the operator is a row table (kernel/row_table.oz): a
+    // row join table, or an aggregate table in the row layout.
     bool RowLayout = false;
     bool HasBuildMemory = false;
     bool MaterializesOutput = false;
@@ -51,6 +50,8 @@ struct TOperatorInstrumentation {
     void SetRetainedInputBytes(uint64_t bytes);
     void RetainInput(const TRowSet& rowSet, size_t input, bool append = true);
 
+    // `side` numbers the hash tables of the operator: the sides of a join, or
+    // the sets of a grouping-sets aggregate.
     void ObserveHash(
         void* table,
         size_t side,
@@ -62,13 +63,19 @@ struct TOperatorInstrumentation {
     // rehashes to count.
     void ObserveBuildTable(size_t side, uint64_t keys, uint64_t capacity, uint64_t bytes);
 
+    // The table of `side` was emitted and freed: its memory no longer counts.
+    void ReleaseHash(size_t side);
+
 private:
-    std::array<uint64_t, 2> Capacities_ = {};
-    std::array<uint64_t, 2> Groups_ = {};
-    std::array<uint64_t, 2> Memory_ = {};
+    void Grow(size_t side);
+    void Update();
+
+    std::vector<uint64_t> Capacities_;
+    std::vector<uint64_t> Groups_;
+    std::vector<uint64_t> Memory_;
     // The rebuilds of an aggregate table in the row layout at the last
     // observation; 0 while it is swiss.
-    std::array<uint64_t, 2> RowRebuilds_ = {};
+    std::vector<uint64_t> RowRebuilds_;
 };
 
 } // namespace NQdb

@@ -383,6 +383,14 @@ TEST(StatsTest, AggregateStatsAccountForGroupingSets) {
         + 2.0 * src.Stats_->RowCount * NQdb::EstimateTypeWidth(aggregate->OutputColumns()));
     EXPECT_TRUE(stats->ColumnStats.at("t.x")->Histogram.empty());
     EXPECT_TRUE(stats->ColumnStats.at("t.y")->Histogram.empty());
+
+    // ROLLUP(x, y) reads the input once; (x) and () fold their parents.
+    aggregate->MutableGroupingSets() = {{0, 1}, {0}, {}};
+    stats = Estimate(aggregate);
+    ASSERT_TRUE(stats);
+    EXPECT_DOUBLE_EQ(stats->Cost, input->Stats_->Cost
+        + (src.Stats_->RowCount + static_cast<double>(stats->RowCount))
+            * NQdb::EstimateTypeWidth(aggregate->OutputColumns()));
 }
 
 TEST(StatsTest, AggregateInitialCapacityUsesNdvAndPartitionCount) {
@@ -424,6 +432,10 @@ TEST(StatsTest, AggregateInitialCapacityUsesNdvAndPartitionCount) {
     EXPECT_FALSE(NQdb::AggregateMayUseRowLayout(Swiss, aggregate));
     EXPECT_TRUE(NQdb::AggregateMayUseRowLayout(Auto, counted));
     EXPECT_FALSE(NQdb::AggregateMayUseRowLayout(Swiss, counted));
+    // A global aggregate's one group is seeded by the swiss Init.
+    NQdb::TAggregateOperator global(
+        NQdb::TestTypes(), input, {}, {NQdb::TAggregateSpec{.Name = "c", .Func = "count"}}, true);
+    EXPECT_FALSE(NQdb::AggregateMayUseRowLayout(Row, global));
 }
 
 TEST(StatsTest, AggregateGroupCountUsesNdvProductAndRowCountCap) {

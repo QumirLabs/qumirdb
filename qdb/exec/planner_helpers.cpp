@@ -338,6 +338,10 @@ int64_t AggregateRowLayoutMinGroups(int64_t rowBytes, size_t stateWords)
 bool AggregateMayUseRowLayout(NScheduler::EAggregateTableKind table, const TAggregateOperator& aggregate)
 {
     using enum NScheduler::EAggregateTableKind;
+    // A global aggregate holds one group, which its swiss Init seeds.
+    if (aggregate.IsGlobal()) {
+        return false;
+    }
     // Every aggregate has a state word, so a grouping without aggregates has
     // none. The row layout saves the state reads of the swiss table, and
     // without states it saves nothing: a swiss hit reads a control group and

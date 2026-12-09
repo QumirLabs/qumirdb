@@ -175,9 +175,8 @@ struct TAggregateKernelMeta {
     // The i64 state words of a group, one swiss state array each.
     size_t StateWords = 0;
     // Bytes of a group in the row layout, or 0 when the kernel has none: the
-    // spec does not ask for it (TOperatorKernelSpec::AggregateRowLayout), its
-    // key or a reducer holds a string, or it has groups that exist over an
-    // empty input.
+    // spec does not ask for it (TOperatorKernelSpec::AggregateRowLayout), or
+    // its key or a reducer holds a string.
     int64_t RowBytes = 0;
     std::vector<int64_t> StringMetadataBuffers;
     std::vector<TAggregateOutputKey> OutputKeys;

@@ -227,6 +227,34 @@ TEST(OperatorInstrumentation, ObservesEveryGeometricGrowthInsideABatch) {
     EXPECT_EQ(counters.Groups, 100u);
 }
 
+TEST(OperatorInstrumentation, CountsSwissGrowthAfterAnotherTableMovesToRows) {
+    // A grouping-sets operator observes a table per set; a row-layout table
+    // must not hide the doublings of a swiss one.
+    auto i64 = TestTypes().MakeInteger();
+    const auto& inputType = *TestTypes().MakeStruct({{"k", i64}});
+    auto spec = NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), inputType, {"k"}, {{.Name = "n", .Func = "count"}});
+    spec.AggregateRowLayout = true;
+    auto kernels = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileAggregate(spec);
+    TOperatorInstrumentation counters;
+    counters.Kernel = MeasurementKernel();
+    TAggregateProcessor rows(kernels, {.Layout = EAggregateTableLayout::Row, .InitialGroups = 128});
+    TAggregateProcessor swiss(kernels, {.InitialCapacity = 8});
+    rows.SetInstrumentation(&counters, 0);
+    swiss.SetInstrumentation(&counters, 1);
+    std::array<int64_t, 100> keys;
+    std::iota(keys.begin(), keys.end(), 0);
+    TColumn column{.Data = reinterpret_cast<char*>(keys.data())};
+    TRowSet batch{.Columns = &column, .ColumnCount = 1, .RowCount = 0, .RefCount = 1};
+    rows.Add(batch);
+    swiss.Add(batch);
+    ASSERT_TRUE(counters.RowLayout);
+    const auto rehashes = counters.Rehashes;
+    batch.RowCount = 100;
+    swiss.Add(batch);
+    EXPECT_GT(counters.Rehashes, rehashes);
+    EXPECT_EQ(counters.Rehashes, counters.HashGrowthEvents);
+}
+
 TEST(OperatorInstrumentation, StringStateMemoryCountsOnlyTheGroupsAfterRehash) {
     // The string reducer buffers are indexed by dense group; a rehash leaves
     // the entries past Size uninitialized, so measuring up to the capacity

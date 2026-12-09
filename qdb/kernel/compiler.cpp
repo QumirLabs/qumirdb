@@ -2655,7 +2655,7 @@ TAggregateKernels TKernelCompiler::CompileAggregate(
     auto hashTableType = QumirDbNamedType(types, "HashTable");
 
     const auto rows = spec.AggregateRowLayout
-        ? NKernel::BuildAggRowLayout(keyDescriptor, layout, !spec.EmptyInputGroups.empty())
+        ? NKernel::BuildAggRowLayout(keyDescriptor, layout)
         : std::nullopt;
     auto program = NKernel::BuildGenericAggregateFusedProgramAst(
         *Annotation_.Modules, inputType, keyDescriptor, layout,

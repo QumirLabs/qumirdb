@@ -890,7 +890,7 @@ TEST_F(AggregateTable, RowLayoutAlignsKeysThatHoldADecimal) {
              {"d"}, {"d", "b"}, {"d", "b", "k"}})
     {
         const auto key = NKernel::BuildAggregateKeyDescriptor(TestTypes(), input, keys);
-        const auto rows = NKernel::BuildAggRowLayout(key, states, false);
+        const auto rows = NKernel::BuildAggRowLayout(key, states);
         ASSERT_TRUE(rows);
         EXPECT_EQ(rows->KeyAlignment, 16);
         EXPECT_EQ(rows->KeyOffset % 16, 0);
@@ -901,7 +901,7 @@ TEST_F(AggregateTable, RowLayoutAlignsKeysThatHoldADecimal) {
         EXPECT_GE(rows->RowBytes, rows->StateOffset + 16);
     }
     const auto narrow = NKernel::BuildAggRowLayout(
-        NKernel::BuildAggregateKeyDescriptor(TestTypes(), input, {"k", "b"}), states, false);
+        NKernel::BuildAggregateKeyDescriptor(TestTypes(), input, {"k", "b"}), states);
     ASSERT_TRUE(narrow);
     EXPECT_EQ(narrow->KeyOffset, 8);
     EXPECT_EQ(narrow->KeyStride, 16);
@@ -977,8 +977,7 @@ TEST_F(AggregateTable, RowLayoutNeedsTheSpecFlag) {
     const auto rows = NKernel::BuildAggRowLayout(
         NKernel::BuildAggregateKeyDescriptor(TestTypes(), input, {"k"}),
         NKernel::BuildAggReducerLayout(
-            {"count", "sum"}, {NKernel::TAggArg{}, NKernel::TAggArg{.ColumnIndex = 1}}),
-        false);
+            {"count", "sum"}, {NKernel::TAggArg{}, NKernel::TAggArg{.ColumnIndex = 1}}));
     ASSERT_TRUE(rows);
     const auto swissFunctions = ProgramFunctions(input, {"k"}, std::nullopt);
     const auto rowFunctions = ProgramFunctions(input, {"k"}, rows);
@@ -1082,28 +1081,39 @@ TEST_F(AggregateTable, CompositeAndNullStringKeysAgreeAcrossLayouts) {
     EXPECT_TRUE(std::ranges::any_of(swiss.Rows, [](const auto& row) { return row.contains("|NULL|"); }));
 }
 
-TEST_F(AggregateTable, StringReducersAndEmptyInputGroupsKeepTheSwissTable) {
+// A string reducer keeps the swiss table. The groups that exist over an empty
+// input are seeded by the swiss Init, or one at a time by SeedGroup into a
+// swiss table from InitUnseeded.
+TEST_F(AggregateTable, StringReducersKeepTheSwissTableAndSeededTablesStartSwiss) {
     auto i64 = TestTypes().MakeInteger();
     const auto& numbers = *TestTypes().MakeStruct({{"k", i64}, {"s", TestTypes().Make<TStringType>()}});
     EXPECT_EQ(CompileWithRows(numbers, {"k"}, {Agg("m", "min", "s")}).RowBytes, 0);
     auto seeded = NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(),
-        numbers, {"k"}, {Agg("c", "count")}, {1});
+        numbers, {"k"}, {Agg("c", "count")}, {1, 2});
     seeded.AggregateRowLayout = true;
     const auto seededKernels = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileAggregate(seeded);
-    EXPECT_EQ(seededKernels.RowBytes, 0);
+    EXPECT_GT(seededKernels.RowBytes, 0);
     EXPECT_THROW(
-        TAggregateProcessor(seededKernels, {.Layout = EAggregateTableLayout::Row}),
+        TAggregateProcessor(seededKernels, {.Layout = EAggregateTableLayout::Row}, 2),
         std::invalid_argument);
-    EXPECT_THROW(TAggregateProcessor(seededKernels, {.RowSwitchGroups = 10}), std::invalid_argument);
-    EXPECT_THROW(TAggregateProcessor(seededKernels, {.RowExpectedGroups = 10}), std::invalid_argument);
-    // So the planner keeps it swiss under every setting.
-    using enum NScheduler::EAggregateTableKind;
-    for (const auto kind : {Auto, Swiss, Row}) {
-        const auto plan = PlanAggregateTable({.Groups = 1u << 20}, seededKernels, kind);
-        EXPECT_EQ(plan.Layout, EAggregateTableLayout::Swiss);
-        EXPECT_EQ(plan.RowSwitchGroups, 0);
-        EXPECT_EQ(plan.RowExpectedGroups, 0);
-    }
+
+    auto groups = [](TAggregateProcessor& processor) {
+        TRowSet result{};
+        EXPECT_TRUE(processor.Finish(result));
+        std::vector<std::string> rows;
+        for (int64_t row = 0; row < result.RowCount; ++row) {
+            rows.push_back(Render(result.Columns[0], EValue::I64, row) + "|"
+                + Render(result.Columns[1], EValue::I64, row));
+        }
+        Release(&result);
+        return Sorted(std::move(rows));
+    };
+    TAggregateProcessor init(seededKernels);
+    EXPECT_EQ(groups(init), (std::vector<std::string>{"1|0", "2|0"}));
+    TAggregateProcessor one(seededKernels, {}, 2);
+    EXPECT_EQ(groups(one), (std::vector<std::string>{"2|0"}));
+    TAggregateProcessor none(seededKernels, {}, std::nullopt);
+    EXPECT_TRUE(groups(none).empty());
 }
 
 // The move sizes its entries for the groups the caller expects when that is

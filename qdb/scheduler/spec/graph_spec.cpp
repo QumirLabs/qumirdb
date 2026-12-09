@@ -254,8 +254,9 @@ std::unique_ptr<ITask> MakeGroupingSetsAggregateTask(
     const TNodeTaskContext& context)
 {
     auto state = std::make_shared<NLowering::TGroupingSetsBlockingState>(
-        BindAggregateKernels(SlotAt(context, node.Meta.Kernel), node.Meta), node.Table, node.Sets,
-        node.NumKeys);
+        BindAggregateKernels(SlotAt(context, node.Meta.Kernel), node.Meta), node.Table,
+        BindAggregateKernels(SlotAt(context, node.Merge.Kernel), node.Merge), node.MergeTable,
+        node.Sets, node.NumKeys);
     return std::make_unique<TBlockingTask>(
         NLowering::MakeAggregateBlockingCode<NLowering::TGroupingSetsBlockingState>(), std::move(state),
         InputPort(connections, node.In), OutputPort(connections, node.Out));

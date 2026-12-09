@@ -1,0 +1,13 @@
+{
+  "schema": "<struct (k <named Nullable [i32]>) (s <named Nullable [string]>) (c i64) (sv <named Nullable [i64]>)>",
+  "rows": [
+    [1, null, "2", "30"],
+    [2, null, "2", "80"],
+    [null, "a", "3", "80"],
+    [null, "b", "1", "20"],
+    [null, null, "2", "100"],
+    [null, null, "2", "110"],
+    [null, null, "6", "210"],
+    [null, null, "6", "210"]
+  ]
+}

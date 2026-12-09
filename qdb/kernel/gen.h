@@ -183,12 +183,11 @@ struct TAggRowLayout {
 };
 
 // The row layout of an aggregate, or nullopt when it cannot have one: a
-// reducer holds a string, or it has groups that exist over an empty input. A
-// string key is a handle in the row, with its bytes in the owned arena.
+// reducer holds a string. A string key is a handle in the row, with its bytes
+// in the owned arena.
 std::optional<TAggRowLayout> BuildAggRowLayout(
     const TAggregateKeyDescriptor& key,
-    const TAggReducerLayout& layout,
-    bool hasEmptyInputGroups);
+    const TAggReducerLayout& layout);
 
 // Builds the generic aggregation initialization/update dispatch entry. Key
 // extraction uses the common TColumn materializer and the descriptor's borrowed

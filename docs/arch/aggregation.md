@@ -157,11 +157,28 @@ A SUM that merges partial COUNT states preserves COUNT's zero identity; an
 ordinary SQL SUM remains NULL over an empty global input.
 
 The empty grouping set of ROLLUP and CUBE (the grand total) has the same property.
-Grouping sets share one table keyed by the set index followed by the group keys, so
-its group is the key `(index, NULL, ...)`. The generated initialization seeds it for
-every empty set, in each partial aggregate of a parallel cascade as well. The
-combine stage then needs no special case, and ROLLUP over an empty input returns the
+Its group is the key `(index, NULL, ...)` of the next section, and the table of
+the set seeds it, in each partial aggregate of a parallel cascade as well. A set
+listed twice has a table, and so a grand-total row, per occurrence. The combine
+stage then needs no special case, and ROLLUP over an empty input returns the
 grand-total row, as `SELECT count(*)` does.
+
+## Grouping sets
+
+A grouping-sets aggregate keeps a table per set, keyed by the set index followed
+by the group keys, with the keys outside the set NULL. Only the sets without a
+superset read the input rows. Every other set is aggregated from the groups of a
+superset once that table is finished, by the smallest-parent rule of Gray et al.
+(Data Mining and Knowledge Discovery 1(1), 1997, doi:10.1023/A:1009726021843),
+which Agarwal et al. named and evaluated ("On the Computation of Multidimensional
+Aggregates", VLDB 1996, pp. 506-521). They take the superset with the fewest
+groups. The executor has no group estimate per set, so the key count stands in
+for the size: the parent is the superset with the fewest keys, and of equal ones
+the first in SQL order. `ROLLUP(a, b, c)` thus reads each input row once rather
+than four times. The groups a set folds are partial states, so it folds them with
+a second kernel, as the combine stage does: COUNT states merge with SUM. The
+browser runtime keeps all sets in one table that reads every input row once per
+set.
 
 ## Hash table
 
@@ -251,9 +268,9 @@ the rows do not move. Finalization scans the arena.
 
 The row layout serves keys of integers, dates, decimals, `f64`, booleans and
 strings, alone or together, with the fixed-width states of COUNT, SUM, MIN,
-MAX and the AVG built from them. A string reducer, and the groups that a
-global aggregate or an empty grouping set has over an empty input, keep the
-swiss table. The browser runtime uses the swiss table only.
+MAX and the AVG built from them. A string reducer, a global aggregate and the
+table of an empty grouping set keep the swiss table, whose initialization seeds
+their group. The browser runtime uses the swiss table only.
 
 ### Choosing the layout
 
