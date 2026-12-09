@@ -74,8 +74,10 @@ void AttachPlacement(const TConsumerPlacement& placement, uint32_t id);
 void RemoveFilterUse(const TOperatorPtr& root, uint32_t id);
 void ReuseRuntimeFilters(const TOperatorPtr& root);
 
+// Attach places an enclosing join's filters before it decides this join, so a
+// runtime filter below the build counts too: row estimates ignore it.
 bool HasFilteredBuildInput(const TOperatorPtr& op) {
-    if (TMaybeOp<TFilterOperator>(op)) {
+    if (TMaybeOp<TFilterOperator>(op) || !op->RuntimeFilterUses.empty()) {
         return true;
     }
     if (auto source = TMaybeOp<TSourceOperator>(op)) {
@@ -99,9 +101,10 @@ bool HasFilteredBuildInput(const TOperatorPtr& op) {
 bool FilteredBuildCandidate(const TOperatorPtr& build,
     double buildRows, double probeRows)
 {
-    // A filter or HAVING below the build can make row-count estimates very
-    // pessimistic. Admit a smaller, explicitly filtered build and let the
-    // runtime probe pause if the published filter has weak selectivity.
+    // A filter, HAVING or runtime filter below the build can make row-count
+    // estimates very pessimistic. Admit a smaller, explicitly filtered build
+    // and let the runtime probe pause if the published filter has weak
+    // selectivity.
     return probeRows >= FilteredBuildMinProbeRows
         && buildRows <= probeRows * FilteredBuildMaxProbeRatio
         && HasFilteredBuildInput(build);

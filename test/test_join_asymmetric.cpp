@@ -878,6 +878,33 @@ TEST(AttachRuntimeFilters, AdmitsLargeFilteredBuilds) {
         << "small probe inputs should use the NDV cost path";
 }
 
+TEST(AttachRuntimeFilters, RuntimeFilteredBuildChainsAnotherFilter) {
+    auto inner = JoinOfType(EJoinType::Inner);
+    ASSERT_TRUE(inner);
+    auto* j = static_cast<TJoinOperator*>(inner.Get());
+    j->Left()->Stats_ = RowsWithKeyNdv(80000000, "lk", 80000000);
+    j->Right()->Stats_ = RowsWithKeyNdv(30000000, "rk", 30000000);
+    inner->Stats_ = RowsWithKeyNdv(30000000, "rk", 30000000);
+
+    // An enclosing join filters the inner build side through rk.
+    auto dim = NQumir::MakeIntrusive<TFakeSource>(
+        std::vector<std::pair<std::string, TTypePtr>>{{"dk", I64Type()}});
+    auto filteredDim = MakeFilter(TestTypes(), dim, "(> dk 0)");
+    ASSERT_TRUE(filteredDim.has_value());
+    auto outer = MakeJoin(TestTypes(), inner, *filteredDim, {{"rk", "dk"}}, EJoinType::LeftSemi);
+    ASSERT_TRUE(outer.has_value());
+    dim->Stats_ = RowsWithKeyNdv(1000, "dk", 1000, true);
+    (*filteredDim)->Stats_ = RowsWithKeyNdv(10, "dk", 10, true);
+
+    uint32_t nextId = 1;
+    AttachRuntimeFilters(*outer, nextId);
+    ASSERT_FALSE(j->Right()->RuntimeFilterUses.empty())
+        << "the selective dimension filters the inner build";
+    ASSERT_TRUE(j->RuntimeFilter().has_value());
+    EXPECT_EQ(j->RuntimeFilter()->BuildSide, EJoinFilterSide::Right);
+    EXPECT_FALSE(j->Left()->RuntimeFilterUses.empty());
+}
+
 TEST(AttachRuntimeFilters, FilteredBuildCanCompensateForUnknownNdv) {
     auto join = JoinOfType(EJoinType::LeftSemi);
     ASSERT_TRUE(join);
