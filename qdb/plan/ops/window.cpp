@@ -199,8 +199,8 @@ std::unordered_set<std::string> TWindowOperator::RequiredColumnsForChild(
 
 const std::string TWindowOperator::ToString() const {
     std::string s = "(rel window " + Input_->ToString();
-    if (Partial_) {
-        s += " (partial)";
+    if (TopK_) {
+        s += " (partial " + std::to_string(*TopK_) + ")";
     }
     if (!PartitionKeys_.empty()) {
         s += " (partition";

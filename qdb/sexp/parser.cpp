@@ -635,7 +635,7 @@ TNodeParserMap MakeRelParsers(TRelParserOptions options) {
             std::vector<TSortKey> orderKeys;
             std::optional<TWindowFrame> frame;
             std::vector<TWindowFunc> funcs;
-            bool partial = false;
+            std::optional<int64_t> topK;
 
             while (true) {
                 auto tok = h.Next();
@@ -650,8 +650,12 @@ TNodeParserMap MakeRelParsers(TRelParserOptions options) {
                 }
 
                 if (*section == "partial") {
+                    auto topTok = h.Next();
+                    if (topTok.Type != TToken::Integer) {
+                        co_return IParseHandle::MakeError(topTok, "expected integer partial window bound");
+                    }
+                    topK = topTok.Value.i64;
                     co_await h.Take(')');
-                    partial = true;
                 } else if (*section == "partition") {
                     while (true) {
                         auto keyTok = h.Next();
@@ -744,7 +748,7 @@ TNodeParserMap MakeRelParsers(TRelParserOptions options) {
             auto window = NQumir::MakeIntrusive<TWindowOperator>(
                 h.Types(), std::move(input), std::move(partitionKeys), std::move(orderKeys),
                 std::move(frame), std::move(funcs));
-            window->MutablePartial() = partial;
+            window->MutableTopK() = topK;
             co_return window;
         }
 

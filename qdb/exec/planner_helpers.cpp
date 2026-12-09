@@ -1032,7 +1032,7 @@ TWindowPlanData BuildWindowPlanData(
     const size_t sinkBefore = sink ? sink->size() : 0;
     TKernelCompiler compiler(std::move(options));
     auto dispatch = compiler.CompileWindow(
-        radixKeys, *inputStruct, partitionRadixKeys, orderRadixKeys, funcs, rangeEntries);
+        radixKeys, *inputStruct, partitionRadixKeys, orderRadixKeys, funcs, rangeEntries, window.Partial());
     const uint32_t kernelIndex = dispatch.Kernel;
     auto keyColumns = SortColumnRefs(radixKeys);
     if (sink) {
@@ -1046,6 +1046,7 @@ TWindowPlanData BuildWindowPlanData(
         .Keys = std::move(keys),
         .KeyColumns = std::move(keyColumns),
         .Kernel = kernelIndex,
+        .TopK = window.TopK(),
     };
     if (rangeEntries) {
         for (const auto width : WindowCarryWidths(types, *inputStruct, funcs)) {

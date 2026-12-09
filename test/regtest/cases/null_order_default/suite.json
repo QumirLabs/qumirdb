@@ -53,6 +53,7 @@
     "window_sum_running_desc.sql": {"order": "ordered"},
     "window_top_rank.sql": {"order": "ordered"},
     "window_top_rank_lt.sql": {"order": "ordered"},
+    "window_top_rank_fraction.sql": {"order": "ordered"},
     "window_top_rank_ge.sql": {"order": "ordered"},
     "window_top_rank_gt.sql": {"order": "ordered"},
     "window_top_rank_eq.sql": {"order": "ordered"},

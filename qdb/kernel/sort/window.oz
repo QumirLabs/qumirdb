@@ -362,6 +362,44 @@
           (= data [i] rank)
           (= i (+ i (: 1 i64)))))))
 
+  ;; A partial window's compaction: keeps, of the sorted row ids, the rows that
+  ;; rank() (row_number() when by_position) puts at most k inside their
+  ;; partition, and returns their count. They lead their partitions, so they
+  ;; stay sorted and rank as before.
+  (fun window_keep_top
+       ((var store <ptr TRowSet>)
+        (var row_ids <ptr i64>)
+        (var n i64)
+        (var by_position bool)
+        (var k i64)) -> i64
+    (block
+      (var kept = 0)
+      (var rank = 0)
+      (var pos = 0)
+      (var prev = 0)
+      (var i = 0)
+      (while (< i n)
+        (block
+          (var row_id = (index row_ids i))
+          (var same = #f)
+          (if (> i 0)
+            (block (= same (call window_same_partition store prev row_id))))
+          (if same
+            (block
+              (= pos (+ pos 1))
+              (if (|| by_position (! (call window_same_order store prev row_id)))
+                (block (= rank pos))))
+            (block
+              (= pos 1)
+              (= rank 1)))
+          (if (<= rank k)
+            (block
+              (= row_ids [kept] row_id)
+              (= kept (+ kept 1))))
+          (= prev row_id)
+          (= i (+ i 1))))
+      (return kept)))
+
   ;; row_number() OVER (PARTITION BY ... [ORDER BY ...]): the 1-based row
   ;; position inside the partition; peers get distinct numbers. rows_before as
   ;; in window_fill_rank.

@@ -3,6 +3,7 @@
 #include <qdb/plan/ops/operator.h>
 #include <qdb/plan/ops/sort.h>
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -113,15 +114,20 @@ public:
         return Functions_;
     }
 
-    // A partial window computes its functions over each lane's share of the
-    // input, so its own result depends on the lane split. It is meaningful only
-    // under the top-K filter and window that ApplyWindowTopK puts above it.
+    // A partial window ranks each lane's share of the input with its one
+    // ranking function and keeps the rows ranked at most TopK, so its result
+    // depends on the lane split. It is meaningful only under the window that
+    // ApplyWindowTopK puts above it.
     bool Partial() const {
-        return Partial_;
+        return TopK_.has_value();
     }
 
-    bool& MutablePartial() {
-        return Partial_;
+    const std::optional<int64_t>& TopK() const {
+        return TopK_;
+    }
+
+    std::optional<int64_t>& MutableTopK() {
+        return TopK_;
     }
 
     std::span<const TOperatorPtr> Inputs() const override {
@@ -138,7 +144,7 @@ private:
     std::vector<TSortKey> OrderKeys_;
     std::optional<TWindowFrame> Frame_;
     std::vector<TWindowFunc> Functions_;
-    bool Partial_ = false;
+    std::optional<int64_t> TopK_;
 };
 
 // Output schema = input fields ++ one field per window function (type derived

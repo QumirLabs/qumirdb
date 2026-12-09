@@ -176,7 +176,7 @@ TEST(WindowPlan, RankFilterAddsOnePartialTopK) {
             NQumir::NAst::NCore::TTokenStream tokens(in);
             auto parsed = parser.Parse(tokens);
             ASSERT_TRUE(parsed.has_value()) << printed.str();
-            ASSERT_NE(printed.str().find("(partial)"), std::string::npos) << printed.str();
+            ASSERT_NE(printed.str().find("(partial 3)"), std::string::npos) << printed.str();
             current = NQumir::StaticPointerCast<IOperator>(*parsed);
         }
         ApplyPlanPasses(TestTypes(), current, {.Annotation = TestAnnotation()});
@@ -184,9 +184,10 @@ TEST(WindowPlan, RankFilterAddsOnePartialTopK) {
         auto* window = FindWindow(current.Get());
         ASSERT_NE(window, nullptr);
         EXPECT_FALSE(window->Partial());
-        auto* partial = FindWindow(window->Input().Get());
+        // The partial window keeps the rows that may pass: no filter between.
+        auto* partial = dynamic_cast<TWindowOperator*>(window->Input().Get());
         ASSERT_NE(partial, nullptr);
-        EXPECT_TRUE(partial->Partial());
+        EXPECT_EQ(partial->TopK(), 3);
     }
 }
 
