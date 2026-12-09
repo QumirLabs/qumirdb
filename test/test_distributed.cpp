@@ -5330,14 +5330,23 @@ TEST(DistributedScheduler, QueryActorFreesItsPlanOnTheCompileThread) {
 
 // Joins whose build lanes and probes the split puts on both nodes: each node's
 // filter merges every build lane, so the rows are those of a local run without
-// filters. One build side is empty.
+// filters. One build side is empty; one key range, [40, 50], leaves the scan
+// lanes of `a` two of t's 16 row groups.
 TEST(DistributedScheduler, QueryActorRunsRuntimeFiltersAcrossNodes) {
     TQueryCluster cluster;
     ASSERT_NO_FATAL_FAILURE(cluster.Start());
     TDecimalsCompiler compiler(WithRuntimeFilters);
-    for (const std::string sql : {RuntimeFilterJoinSql,
-             "SELECT id, d9 FROM t WHERE id IN (SELECT id FROM t WHERE id % 7 = 0) ORDER BY id",
-             "SELECT a.id, b.s FROM t a JOIN t b ON a.id = b.id WHERE b.id < 0 ORDER BY a.id"}) {
+    const std::string boundedSql =
+        "SELECT a.id, b.s FROM t a JOIN t b ON a.id = b.id WHERE b.id BETWEEN 40 AND 50 ORDER BY a.id";
+    TSplitQuery bounded(boundedSql, cluster.Settings, WithRuntimeFilters);
+    EXPECT_TRUE(std::ranges::any_of(bounded.Lowered.NodeSpecs, [](const auto& node) {
+        const auto* scan = node ? std::get_if<NQdb::NScheduler::TParquetScanNode>(&node->Body) : nullptr;
+        return scan && scan->Morsels && !scan->Morsels->RuntimeFilters.empty();
+    }));
+    for (const std::string sql : {std::string(RuntimeFilterJoinSql),
+             std::string("SELECT id, d9 FROM t WHERE id IN (SELECT id FROM t WHERE id % 7 = 0) ORDER BY id"),
+             std::string("SELECT a.id, b.s FROM t a JOIN t b ON a.id = b.id WHERE b.id < 0 ORDER BY a.id"),
+             boundedSql}) {
         for (const std::optional<size_t> width : {std::optional<size_t>(), std::optional<size_t>(4)}) {
             SCOPED_TRACE(sql + " width " + std::to_string(width.value_or(2)));
             ASSERT_NO_FATAL_FAILURE(cluster.ExpectRowsOfLocalRun(compiler, sql, width, cluster.Settings));

@@ -514,11 +514,14 @@ TEST_F(CompileJoinHash, KeyRangesCoverSelectedIntegerKeys) {
     auto i32 = [] { return MakeNullableType(TestTypes(), TestTypes().MakeInteger(TIntegerType::I32)); };
     auto f64 = [] { return TestTypes().MakeFloat(TFloatType::F64); };
     auto i64 = [] { return TestTypes().MakeInteger(TIntegerType::I64); };
-    const auto& leftType = *TestTypes().MakeStruct({{"li", i32()}, {"lf", f64()}, {"ll", i64()}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rl", i64()}, {"rf", f64()}, {"ri", i32()}});
+    auto d15 = [] { return MakeDecimalType(TestTypes(), {15, 2}); };
+    const auto& leftType = *TestTypes().MakeStruct({{"li", i32()}, {"lf", f64()}, {"ll", i64()}, {"ld", d15()}});
+    const auto& rightType = *TestTypes().MakeStruct({{"rl", i64()}, {"rf", f64()}, {"ri", i32()}, {"rd", d15()}});
     std::vector<int32_t> ri = {5, -7, 100, 3};
     std::vector<double> rf = {1.0, 2.0, 3.0, 4.0};
     std::vector<int64_t> rl = {10, 20, 30, 40};
+    // Unscaled, as Parquet statistics hold a DECIMAL.
+    std::vector<int64_t> rd = {150, -250, 999, 7};
     // Row 1 is NULL; row 2 is not selected.
     uint8_t valid = 0b1101;
     std::vector<uint8_t> selection = {1, 1, 0, 1};
@@ -526,18 +529,19 @@ TEST_F(CompileJoinHash, KeyRangesCoverSelectedIntegerKeys) {
         TColumn{.Data = reinterpret_cast<char*>(rl.data())},
         TColumn{.Data = reinterpret_cast<char*>(rf.data())},
         TColumn{.Data = reinterpret_cast<char*>(ri.data()), .Mask = &valid},
+        TColumn{.Data = reinterpret_cast<char*>(rd.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 3, .RowCount = 4, .Selection = selection.data(), .RefCount = 1};
+    TRowSet batch{.Columns = cols.data(), .ColumnCount = 4, .RowCount = 4, .Selection = selection.data(), .RefCount = 1};
 
     for (const bool nullsEqual : {false, true}) {
         SCOPED_TRACE(nullsEqual);
         auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
-            leftType, rightType, {{"li", "ri"}, {"lf", "rf"}, {"ll", "rl"}}, EJoinType::Inner);
+            leftType, rightType, {{"li", "ri"}, {"lf", "rf"}, {"ll", "rl"}, {"ld", "rd"}}, EJoinType::Inner);
         spec.JoinKeys[0].NullsEqual = nullsEqual;
         TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
         auto kernels = compiler.CompileJoinHash(spec, /*keyRanges=*/true);
         const auto widen = BindJoinKeyRange(kernels.Slot, kernels.RightKeyColumns);
-        std::vector<TRuntimeFilterKeyRange> ranges(3);
+        std::vector<TRuntimeFilterKeyRange> ranges(4);
         ranges[2] = {.Min = 0, .Max = 0};
         ASSERT_TRUE(widen(&batch, reinterpret_cast<int64_t*>(ranges.data())));
 
@@ -549,6 +553,8 @@ TEST_F(CompileJoinHash, KeyRangesCoverSelectedIntegerKeys) {
         EXPECT_EQ(ranges[1].Max, highest);
         EXPECT_EQ(ranges[2].Min, 0);
         EXPECT_EQ(ranges[2].Max, 40);
+        EXPECT_EQ(ranges[3].Min, -250);
+        EXPECT_EQ(ranges[3].Max, 150);
     }
 }
 

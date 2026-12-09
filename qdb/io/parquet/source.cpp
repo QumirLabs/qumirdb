@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <unordered_map>
@@ -498,6 +499,7 @@ void TParquetFileData::LoadRowGroupRanges()
                         range.MinValue = std::bit_cast<uint64_t>(lo);
                         range.MaxValue = std::bit_cast<uint64_t>(hi);
                         range.HasBounds = true;
+                        range.I64Bounds = true;
                     }
                     break;
                 }
@@ -513,6 +515,7 @@ void TParquetFileData::LoadRowGroupRanges()
                         range.MinValue = std::bit_cast<uint64_t>(lo);
                         range.MaxValue = std::bit_cast<uint64_t>(hi);
                         range.HasBounds = true;
+                        range.I64Bounds = true;
                     }
                     break;
                 }
@@ -529,6 +532,7 @@ void TParquetFileData::LoadRowGroupRanges()
                         range.MinValue = lo;
                         range.MaxValue = hi;
                         range.HasBounds = true;
+                        range.I64Bounds = true;
                     }
                     break;
                 }
@@ -580,6 +584,8 @@ void TParquetFileData::LoadRowGroupRanges()
                         range.MinValue = static_cast<unsigned __int128>(bounds->first);
                         range.MaxValue = static_cast<unsigned __int128>(bounds->second);
                         range.HasBounds = true;
+                        range.I64Bounds = bounds->first >= std::numeric_limits<int64_t>::min()
+                            && bounds->second <= std::numeric_limits<int64_t>::max();
                     }
                     break;
                 }
@@ -1023,26 +1029,10 @@ bool TParquetFile::MayContainIntegers(int rowGroup, std::string_view column, int
     {
         return true;
     }
-    const size_t index = field - Data_->FileNames.begin();
-    switch (Data_->FileSchema->field(static_cast<int>(index))->type()->id()) {
-        case arrow::Type::INT8:
-        case arrow::Type::INT16:
-        case arrow::Type::INT32:
-        case arrow::Type::INT64:
-        case arrow::Type::DATE32:
-        case arrow::Type::UINT8:
-        case arrow::Type::UINT16:
-        case arrow::Type::UINT32:
-            break;
-        default:
-            // The bounds of other types are not the integers the scan reads.
-            return true;
-    }
-    const auto& range = Data_->RowGroupRanges[static_cast<size_t>(rowGroup)][index];
-    if (!range.HasBounds) {
+    const auto& range = Data_->RowGroupRanges[static_cast<size_t>(rowGroup)][field - Data_->FileNames.begin()];
+    if (!range.HasBounds || !range.I64Bounds) {
         return true;
     }
-    // Signed bounds are sign-extended, unsigned ones below 2^32: both read as i64.
     const auto lo = static_cast<int64_t>(static_cast<uint64_t>(range.MinValue));
     const auto hi = static_cast<int64_t>(static_cast<uint64_t>(range.MaxValue));
     return lo <= max && min <= hi;

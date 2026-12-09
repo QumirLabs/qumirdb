@@ -11,6 +11,11 @@ namespace NQdb {
 
 namespace {
 
+std::string QualifiedName(const std::string& alias, std::string_view column)
+{
+    return alias.empty() ? std::string(column) : alias + "." + std::string(column);
+}
+
 NQumir::NAst::TTypePtr SourceOutputType(
     NQumir::NAst::TTypeFactory& types,
     const TSchema& schema,
@@ -22,14 +27,10 @@ NQumir::NAst::TTypePtr SourceOutputType(
     const auto& columns = schema.Columns;
     fields.reserve(columns.size() + (emitRowId ? 1 : 0));
     for (const auto& col : columns) {
-        auto name = std::string(col.Name);
-        fields.emplace_back(alias.empty() ? name : alias + "." + name, col.Type);
+        fields.emplace_back(QualifiedName(alias, col.Name), col.Type);
     }
     if (emitRowId) {
-        const std::string rowIdName(InternalRowIdColumnName);
-        fields.emplace_back(
-            alias.empty() ? rowIdName : alias + "." + rowIdName,
-            types.MakeInteger(TIntegerType::U64));
+        fields.emplace_back(QualifiedName(alias, InternalRowIdColumnName), types.MakeInteger(TIntegerType::U64));
     }
     return types.MakeStruct(std::move(fields));
 }
@@ -71,9 +72,12 @@ void TSourceOperator::EnableRowId(NQumir::NAst::TTypeFactory& types) {
     }
 }
 
+std::string TSourceOperator::OutputColumnName(std::string_view column) const {
+    return QualifiedName(Alias_, column);
+}
+
 std::string TSourceOperator::RowIdColumn() const {
-    const std::string rowIdName(InternalRowIdColumnName);
-    return Alias_.empty() ? rowIdName : Alias_ + "." + rowIdName;
+    return OutputColumnName(InternalRowIdColumnName);
 }
 
 void TSourceOperator::RestrictColumns(const std::unordered_set<std::string>& names) {

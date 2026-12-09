@@ -26,6 +26,9 @@ struct TRowGroupColumnRange {
     unsigned __int128 MinValue = 0;
     unsigned __int128 MaxValue = 0;
     bool HasBounds = false;
+    // The bounds are the values the scan reads as i64 (DECIMAL unscaled): any
+    // integer column but u64, or a DECIMAL whose bounds fit.
+    bool I64Bounds = false;
     bool MayBeNull = true;
     bool MayBeValue = true;
     bool MayBeNaN = false;

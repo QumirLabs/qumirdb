@@ -836,12 +836,9 @@ std::vector<TRuntimeFilterScanKey> RuntimeFilterScanKeys(
             continue;
         }
         const auto source = maybeSource.Cast();
-        const auto& alias = source->GetAlias();
         for (size_t key = 0; key < target.ProbeKeys.size(); ++key) {
             for (const auto& column : source->TableSchema().Columns) {
-                // A source qualifies its columns by its alias.
-                const auto name = alias.empty() ? std::string(column.Name) : alias + "." + std::string(column.Name);
-                if (name == target.ProbeKeys[key]) {
+                if (source->OutputColumnName(column.Name) == target.ProbeKeys[key]) {
                     keys.push_back({.Source = source.Get(), .Key = key, .Column = std::string(column.Name)});
                 }
             }

@@ -1,12 +1,9 @@
 (block
   (pragma language overloads)
 
-  ;; Key ranges of a runtime filter's build lane, which jt_key_range (generated
-  ;; in join_gen.cpp) widens by each batch. ranges holds the (min, max) i64 pair
-  ;; of each join key, as TRuntimeFilterKeyRange; (i64 max, i64 min) while no
-  ;; key was seen. Scans skip the row groups whose min/max statistics miss it,
-  ;; as small materialized aggregates skip blocks (Lang et al., "Data Blocks",
-  ;; SIGMOD 2016).
+  ;; The (min, max) i64 pair per join key of a build lane, as TRuntimeFilterKeyRange,
+  ;; that probe scans compare with row-group statistics; (i64 max, i64 min) while
+  ;; no key was seen.
 
   ;; A key the range cannot describe: every value may match.
   (fun jt_unbounded_key_range ((var ranges <ptr i64>) (var key i64)) -> void

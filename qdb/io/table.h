@@ -37,8 +37,8 @@ struct ITable {
     // A locality hint. It says nothing about order within each row group.
     virtual bool HasOrderedIntegerRanges(std::string_view, bool) const { return false; }
 
-    // False only when the statistics of the row group bound the values of its
-    // integer column outside [min, max].
+    // False only when the statistics of the row group bound the column's values,
+    // as the scan reads them into i64 (DECIMAL unscaled), outside [min, max].
     virtual bool MayContainIntegers(int, std::string_view, int64_t, int64_t) const {
         return true;
     }

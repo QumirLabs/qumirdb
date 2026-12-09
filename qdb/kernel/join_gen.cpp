@@ -1690,7 +1690,7 @@ NQumir::NAst::TExprPtr GenJoinKeyRangeAst(
         auto index = Oz::Int(types, static_cast<int64_t>(k));
         auto integer = MaybeIntegerType(field.Type);
         // A range holds i64, so a wider or u64 key stays unbounded.
-        if (!integer || DecimalSpecOf(field.Type) || integer.Cast()->BitWidth() > 64
+        if (!integer || integer.Cast()->BitWidth() > 64
             || integer.Cast()->Width == TIntegerType::U64)
         {
             builder.Stmt(Oz::Call("jt_unbounded_key_range", {Oz::Ident("ranges"), std::move(index)}));

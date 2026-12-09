@@ -17,8 +17,8 @@ namespace NQdb::NScheduler {
 struct TSourceCode;
 
 // Once its filter is ready, skips the row groups whose Column statistics miss
-// the filter's range of key Key, as small materialized aggregates skip blocks
-// (Lang et al., "Data Blocks", SIGMOD 2016).
+// the filter's range of key Key, as small materialized aggregates skip buckets
+// (Moerkotte, "Small Materialized Aggregates", VLDB 1998).
 struct TScanRuntimeFilter {
     std::shared_ptr<IRuntimeFilterProbe> Probe;
     size_t Key = 0;

@@ -424,7 +424,15 @@ TEST(RowGroupPushdownE2E, KeyRangeSkipsRowGroupsByIntegerStatistics) {
     // NULLs alone, other types and unknown columns or row groups stay.
     EXPECT_TRUE(file.MayContainIntegers(0, "nullable_value", 5, 5));
     EXPECT_TRUE(file.MayContainIntegers(0, "float_value", 1000, 2000));
-    EXPECT_TRUE(file.MayContainIntegers(0, "decimal_value", 1000000, 2000000));
+    // decimal_value is unscaled {50, 150}, {10050, 10150}, {-1000, -900};
+    // wide_value bounds do not fit i64.
+    EXPECT_FALSE(file.MayContainIntegers(0, "decimal_value", 151, 10049));
+    EXPECT_TRUE(file.MayContainIntegers(1, "decimal_value", 10150, 10200));
+    EXPECT_FALSE(file.MayContainIntegers(2, "decimal_value", -899, 0));
+    EXPECT_TRUE(file.MayContainIntegers(0, "wide_value", 0, 0));
+    const std::string integerPath = (tempDir.Path() / "key-range-int64.parquet").string();
+    WriteFixture(integerPath, /*storeDecimalAsInteger=*/true);
+    EXPECT_FALSE(TParquetFile(integerPath).MayContainIntegers(0, "decimal_value", 151, 10049));
     EXPECT_TRUE(file.MayContainIntegers(0, "missing", 1000, 2000));
     EXPECT_TRUE(file.MayContainIntegers(3, "signed_value", 1000, 2000));
 }

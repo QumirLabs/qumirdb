@@ -180,8 +180,9 @@ NQumir::NAst::TExprPtr GenJoinHashEntrypointAst(
     NQumir::NAst::TTypePtr rowSetType);
 
 // The key-range entry of a runtime filter's build lanes (key_range.oz): widens
-// one (min, max) i64 pair per key by the batch's keys; a key that is not an
-// integer of at most 64 bits, u64 excluded, is unbounded.
+// one (min, max) i64 pair per key by the batch's keys, a DECIMAL by its
+// unscaled values; a key that is not an integer of at most 64 bits, u64
+// excluded, is unbounded.
 NQumir::NAst::TExprPtr GenJoinKeyRangeAst(
     NQumir::NAst::TTypeFactory& types,
     const TJoinKeyDescriptor& key,
