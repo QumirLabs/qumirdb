@@ -59,7 +59,7 @@ if that cost needs to be added back.
 | TPC-H | 100 | 26.306 | 32.10 | 62.68 | 360.240 | 0.82× | 0.42× | qdb: one SQL run |
 | TPC-DS | 1 | 4.508 | 5.13 | — | — | 0.88× | — | qdb: one SQL run |
 | TPC-DS | 10 | 19.081 | 15.89 | — | — | 1.20× | — | qdb: one SQL run |
-| TPC-DS | 100 | 169.711 | 117.86 | — | — | 1.44× | — | qdb: one SQL run |
+| TPC-DS | 100 | 120.023 | 117.86 | — | — | 1.02× | — | qdb: one SQL run |
 
 Totals cover the queries each engine completed. Rows with failures or skipped
 queries compare different subsets, as indicated in the Notes column.
