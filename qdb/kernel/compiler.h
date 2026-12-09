@@ -23,6 +23,7 @@
 #include <ostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -191,6 +192,7 @@ std::vector<int32_t> WindowCarryWidths(
 // sorts the packed TRowId permutation by `keys`, then materializes the [start,
 // limit) slice into a kernel-owned TRowSet whose columns are the input columns
 // (in sorted order) followed by one computed column per window function.
+// A topFunc ("rank" or "row_number") adds qdb_window_top for a partial window.
 NQumir::NAst::TExprPtr BuildWindowProgramAst(
     NKernel::TQueryModules& modules,
     const std::vector<TSortRadixKeyInput>& keys,
@@ -198,7 +200,8 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
     const std::vector<TSortRadixKeyInput>& partitionKeys,
     const std::vector<TSortRadixKeyInput>& orderKeys,
     const std::vector<TWindowFuncInput>& funcs,
-    bool rangeEntries = false);
+    bool rangeEntries = false,
+    std::string_view topFunc = {});
 
 // agg_dispatch(ref HashTable ht, ref TRowSet batch, i64 arg, i64 op) -> i64,
 // with op an EAggregateKernelOp. `ht` must point to a caller-owned,
@@ -578,6 +581,22 @@ public:
         std::shared_ptr<TKernelSlot> Slot;
     };
 
+    // The entry of a partial window's program after qdb_window_run: entry 1,
+    // since CompileWindow gives a partial window no range entries.
+    struct TWindowTopDispatch {
+        // Sorts the n row ids and keeps those ranked at most k; returns their count.
+        int64_t operator()(
+            TRowSet* store, int64_t* rowIds, int64_t* work, uint32_t* counts,
+            int64_t n, bool* descs, bool* nullsFirsts, int64_t k) const;
+
+        explicit operator bool() const
+        {
+            return Slot != nullptr;
+        }
+
+        std::shared_ptr<TKernelSlot> Slot;
+    };
+
     struct TTopSortDispatch {
         int64_t operator()(
             TRowSet* state, TRowSet* batch, int64_t* rowIds, int64_t* work,
@@ -661,14 +680,16 @@ public:
     // Window kernel (entry qdb_window_run, reuses the sort dispatch ABI): sorts
     // by `keys` (partition ++ order), then materializes input columns followed
     // by one column per window function.
-    // With rangeEntries the program also has the TWindowRangeDispatch entries.
+    // With rangeEntries the program also has the TWindowRangeDispatch entries,
+    // with a topFunc the TWindowTopDispatch one (not both).
     TSortRadixCompositeDispatch CompileWindow(
         const std::vector<TSortRadixKeyInput>& keys,
         const NQumir::NAst::TStructType& inputType,
         const std::vector<TSortRadixKeyInput>& partitionKeys,
         const std::vector<TSortRadixKeyInput>& orderKeys,
         const std::vector<TWindowFuncInput>& funcs,
-        bool rangeEntries = false);
+        bool rangeEntries = false,
+        std::string_view topFunc = {});
 
     // Compiles the per-query generic update and finalize programs for `aggs`
     // grouped by `groupKeys`, over rows of `inputType`.
@@ -771,6 +792,9 @@ TKernelCompiler::TSortRadixCompositeDispatch BindSortRadixComposite(
     std::shared_ptr<TKernelSlot> slot);
 
 TKernelCompiler::TWindowRangeDispatch BindWindowRange(
+    std::shared_ptr<TKernelSlot> slot);
+
+TKernelCompiler::TWindowTopDispatch BindWindowTop(
     std::shared_ptr<TKernelSlot> slot);
 
 TKernelCompiler::TTopSortDispatch BindTopSort(

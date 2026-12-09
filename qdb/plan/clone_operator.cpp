@@ -160,7 +160,7 @@ TOperatorPtr Reconstruct(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& 
         auto clone = NQumir::MakeIntrusive<TWindowOperator>(
             types, StructuralClone(types, window->Input()), window->PartitionKeys(),
             window->OrderKeys(), window->Frame(), window->Functions());
-        clone->MutablePartial() = window->Partial();
+        clone->MutableTopK() = window->TopK();
         return clone;
     }
     throw std::runtime_error(

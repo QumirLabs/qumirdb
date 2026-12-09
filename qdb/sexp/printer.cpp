@@ -282,7 +282,7 @@ void PrintRelBody(NQumir::NAst::TExpr& expr, TPrinter& printer, TPrintFrame fram
         printer.PrintExpr(window.Input(), frame.AllowTypeWrap, frame.Level + 1);
         if (window.Partial()) {
             printer.Separator(frame.Level + 1);
-            out << "(partial)";
+            out << "(partial " << window.TopK()->Func << ' ' << window.TopK()->K << ')';
         }
         if (!window.PartitionKeys().empty()) {
             printer.Separator(frame.Level + 1);

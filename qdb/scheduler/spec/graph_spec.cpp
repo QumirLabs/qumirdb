@@ -486,11 +486,15 @@ std::unique_ptr<ITask> MakeNodeTask(
                 std::move(inputs), OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TWindowNode>) {
             const auto& plan = node.Plan;
-            auto kernel = MakeWindowKernel(BindSortRadixComposite(SlotAt(context, plan.Kernel)));
+            const auto& slot = SlotAt(context, plan.Kernel);
+            auto state = plan.TopK
+                ? std::make_shared<NLowering::TWindowBlockingState>(
+                    plan.Keys, plan.KeyColumns, MakeWindowKernel(BindSortRadixComposite(slot)),
+                    BindWindowTop(slot), *plan.TopK)
+                : std::make_shared<NLowering::TWindowBlockingState>(
+                    plan.Keys, plan.KeyColumns, MakeWindowKernel(BindSortRadixComposite(slot)));
             return std::make_unique<TBlockingTask>(
-                NLowering::MakeDrainBlockingCode<NLowering::TWindowBlockingState>(),
-                std::make_shared<NLowering::TWindowBlockingState>(
-                    plan.Keys, plan.KeyColumns, std::move(kernel)),
+                NLowering::MakeDrainBlockingCode<NLowering::TWindowBlockingState>(), std::move(state),
                 InputPort(connections, node.In), OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TWindowSampleNode>) {
             if (node.Out.size() != 2) {

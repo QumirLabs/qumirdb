@@ -129,6 +129,8 @@ struct TWindowPlanData {
     uint32_t Kernel = 0;
     // The columns of the range scheme's carries; empty without its entries.
     std::vector<TValueLayout> CarryLayouts;
+    // A partial window's bound (TWindowOperator::TopK), kept by qdb_window_top.
+    std::optional<int64_t> TopK;
 
     void Fields(this auto& self, auto& v)
     {
@@ -136,6 +138,7 @@ struct TWindowPlanData {
         v(self.KeyColumns);
         v(self.Kernel);
         v(self.CarryLayouts);
+        v(self.TopK);
     }
 };
 

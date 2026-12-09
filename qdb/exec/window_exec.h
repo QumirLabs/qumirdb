@@ -22,6 +22,11 @@ TSortRadixKernel MakeWindowKernel(TKernelCompiler::TSortRadixCompositeDispatch d
 //
 // With a range kernel it is the task of one key range of the range scheme
 // (wiki Window-parallelism): Next folds the partial carries of AddCarry.
+//
+// A partial window keeps only the rows ranked at most topK. It compacts its
+// rows by `top` whenever the rows added since the last compaction reach
+// TopChunkRows and the rows it kept, so it sorts cache-sized runs and
+// materializes only the rows it keeps.
 class TWindowProcessor {
 public:
     TWindowProcessor(
@@ -29,6 +34,12 @@ public:
         std::vector<TSortColumnRef> keyColumns,
         TSortRadixKernel kernel,
         TKernelCompiler::TWindowRangeDispatch rangeKernel = {});
+    TWindowProcessor(
+        std::vector<TSortKey> keys,
+        std::vector<TSortColumnRef> keyColumns,
+        TSortRadixKernel kernel,
+        TKernelCompiler::TWindowTopDispatch top,
+        int64_t topK);
 
     void Add(TRowSet& rowSet);
     void AddCarry(TRowSet& carry);
@@ -39,11 +50,28 @@ public:
     void Finish();
     bool Next(TRowSet& rowSet);
 
+    static constexpr size_t TopChunkRows = 16384;
+
 private:
+    // Sorts Rows_ and keeps the rows ranked at most TopK_.
+    void Keep();
+
     std::vector<TSortKey> Keys_;
     std::vector<TSortColumnRef> KeyColumns_;
     TSortRadixKernel Kernel_;
     TKernelCompiler::TWindowRangeDispatch RangeKernel_;
+    TKernelCompiler::TWindowTopDispatch Top_;
+    int64_t TopK_ = 0;
+    // The leading rows of Rows_ that the last compaction kept.
+    size_t Kept_ = 0;
+    // False once a compaction kept most of its rows.
+    bool Compacting_ = true;
+
+    // The radix sort's scratch of the compactions, and the keys' directions.
+    std::vector<TRowId> Work_;
+    std::vector<uint32_t> Counts_;
+    std::unique_ptr<bool[]> Descs_;
+    std::unique_ptr<bool[]> NullsFirsts_;
 
     TRowStore Store_;
     TRowStore Carries_;

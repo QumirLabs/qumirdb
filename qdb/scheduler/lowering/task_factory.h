@@ -142,6 +142,20 @@ struct TWindowBlockingState : TProcessorTaskState<TWindowBlockingState> {
             std::move(keyColumns),
             std::move(radixKernel))
     {}
+    // A partial window's task.
+    TWindowBlockingState(
+        std::vector<TSortKey> keys,
+        std::vector<TSortColumnRef> keyColumns,
+        TSortRadixKernel radixKernel,
+        TKernelCompiler::TWindowTopDispatch top,
+        int64_t topK)
+        : Processor(
+            std::move(keys),
+            std::move(keyColumns),
+            std::move(radixKernel),
+            std::move(top),
+            topK)
+    {}
 
     TWindowProcessor Processor;
     bool InputFinished = false;

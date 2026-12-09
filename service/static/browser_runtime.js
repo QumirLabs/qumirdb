@@ -3137,7 +3137,8 @@ function runSortKernelRowSets(
   rowSets,
   radixKeys,
   limit,
-  outputShape = null) {
+  outputShape = null,
+  top = null) {
   const arena = kernel.holder.arena;
   const output = outputShape || outputShapeFromRowSets(rowSets);
 
@@ -3205,6 +3206,23 @@ function runSortKernelRowSets(
   }
 
   try {
+    // A partial window: qdb_window_top sorts the row ids and keeps the rows
+    // ranked at most k in front, so the run only materializes them.
+    let rows = n;
+    if (top) {
+      rows = Number(top.fn(
+        toWasmPtr(store.dataPtr()),
+        toWasmPtr(rowIdsPtr),
+        toWasmPtr(workPtr),
+        toWasmPtr(countsPtr),
+        BigInt(n),
+        toWasmPtr(descsPtr),
+        toWasmPtr(nullsFirstsPtr),
+        BigInt(top.k)));
+      if (rows === 0) {
+        return emptyBatchForOutput(output);
+      }
+    }
     // wasm64: every pointer/count is an i64 param. wasm32 narrows pointer
     // params to i32 (doSort stays a plain i32 bool on both — see
     // TSortRadixCompositeDispatch in qdb/kernel/compiler.h).
@@ -3213,12 +3231,12 @@ function runSortKernelRowSets(
       toWasmPtr(rowIdsPtr),
       toWasmPtr(workPtr),
       toWasmPtr(countsPtr),
-      BigInt(n),
+      BigInt(rows),
       toWasmPtr(descsPtr),
       toWasmPtr(nullsFirstsPtr),
-      1,
+      top ? 0 : 1,
       0n,
-      BigInt(keep),
+      BigInt(top ? rows : keep),
       toWasmPtr(outRowSetPtr)));
     if (out <= 0) {
       return emptyBatchForOutput(output);
@@ -3263,6 +3281,8 @@ export function runRadixSort(kernel, layout, batch, selection, radixKeys, limit)
 }
 
 function runWindowKernelRowSets(kernel, layout, rowSets, stage) {
+  const top = stage.topK == null ? null
+    : { fn: kernelExport(kernel, stage, 'qdb_window_top'), k: stage.topK };
   try {
     return runSortKernelRowSets(
       kernel,
@@ -3270,7 +3290,8 @@ function runWindowKernelRowSets(kernel, layout, rowSets, stage) {
       rowSets,
       stage.radixKeys,
       null,
-      stage.output || []);
+      stage.output || [],
+      top);
   } finally {
     for (const rowSet of rowSets) {
       releaseWasmRowSet(rowSet);

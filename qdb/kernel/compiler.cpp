@@ -1258,6 +1258,42 @@ NQumir::NAst::TExprPtr BuildWindowCarriedRunAst(
     return std::move(builder).Build();
 }
 
+// qdb_window_top: a partial window's compaction. Sorts the n row ids and keeps
+// those ranked at most k (window_keep_top); returns their count.
+NQumir::NAst::TExprPtr BuildWindowTopAst(
+    NQumir::NAst::TTypeFactory& types,
+    const std::vector<TSortRadixKeyInput>& keys,
+    bool nullable,
+    bool byPosition)
+{
+    using namespace NQumir::NAst;
+    namespace Oz = NKernel::NOz;
+
+    auto i64Type = types.MakeInteger();
+    Oz::TFunBuilder builder("qdb_window_top");
+    builder
+        .Param("store", Ptr(types, QumirDbNamedType(types, "TRowSet")))
+        .Param("row_ids", Ptr(types, i64Type))
+        .Param("work", Ptr(types, i64Type))
+        .Param("counts", Ptr(types, types.MakeInteger(TIntegerType::U32)))
+        .Param("n", i64Type)
+        .Param("descs", Ptr(types, types.Make<TBoolType>()))
+        .Param("nulls_firsts", Ptr(types, types.Make<TBoolType>()))
+        .Param("k", i64Type)
+        .Return(i64Type);
+    for (auto& stmt : BuildRowIdSortStmts(types, keys, nullable)) {
+        builder.Stmt(std::move(stmt));
+    }
+    builder.Stmt(Oz::Return(Oz::Call("window_keep_top", {
+        Oz::Ident("store"),
+        Oz::Ident("row_ids"),
+        Oz::Ident("n"),
+        Oz::Bool(types, byPosition),
+        Oz::Ident("k"),
+    })));
+    return std::move(builder).Build();
+}
+
 // Appends the statements of the kernel library `kind`/`name` to `program`. A
 // program that already carries an earlier library of the same set asks for its
 // `use` statements to be skipped. A missing library throws, naming `caller`.
@@ -1994,7 +2030,8 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
     const std::vector<TSortRadixKeyInput>& partitionKeys,
     const std::vector<TSortRadixKeyInput>& orderKeys,
     const std::vector<TWindowFuncInput>& funcs,
-    bool rangeEntries)
+    bool rangeEntries,
+    std::string_view topFunc)
 {
     using namespace NQumir::NAst;
     auto& types = modules.Types();
@@ -2033,6 +2070,14 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
         programStmts.push_back(BuildWindowCarriedRunAst(types, keys, nullable));
         programStmts.push_back(BuildSortMaterializeWrapperAst(
             types, inputType, "qdb_window_range_gather"));
+    }
+    if (!topFunc.empty()) {
+        // window_keep_top keeps rank or row_number; a dense_rank bound would
+        // need more rows than rank keeps.
+        if (topFunc != "rank" && topFunc != "row_number") {
+            throw NQumir::TError("BuildWindowProgramAst: no partial window for " + std::string(topFunc));
+        }
+        programStmts.push_back(BuildWindowTopAst(types, keys, nullable, topFunc == "row_number"));
     }
     return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(programStmts));
 }
@@ -2284,15 +2329,20 @@ TKernelCompiler::CompileWindow(
     const std::vector<TSortRadixKeyInput>& partitionKeys,
     const std::vector<TSortRadixKeyInput>& orderKeys,
     const std::vector<TWindowFuncInput>& funcs,
-    bool rangeEntries)
+    bool rangeEntries,
+    std::string_view topFunc)
 {
     using namespace NQumir::NAst;
     if (keys.empty()) {
         throw NQumir::TError("CompileWindow: empty key list");
     }
+    // TWindowTopDispatch calls entry 1.
+    if (rangeEntries && !topFunc.empty()) {
+        throw NQumir::TError("CompileWindow: a partial window has no range entries");
+    }
 
     auto program = BuildWindowProgramAst(
-        *Annotation_.Modules, keys, inputType, partitionKeys, orderKeys, funcs, rangeEntries);
+        *Annotation_.Modules, keys, inputType, partitionKeys, orderKeys, funcs, rangeEntries, topFunc);
     PrintKernelAst(Diagnostics_, "window.run.fused", program);
 
     std::vector<std::string> entries = {"qdb_window_run"};
@@ -2304,6 +2354,9 @@ TKernelCompiler::CompileWindow(
             "qdb_window_range_carries",
             "qdb_window_range_gather",
         });
+    }
+    if (!topFunc.empty()) {
+        entries.push_back("qdb_window_top");
     }
     auto kernel = EmitKernel(
         "window.run.fused",
@@ -2391,6 +2444,11 @@ TKernelCompiler::TWindowRangeDispatch BindWindowRange(std::shared_ptr<TKernelSlo
     return {.Slot = std::move(slot)};
 }
 
+TKernelCompiler::TWindowTopDispatch BindWindowTop(std::shared_ptr<TKernelSlot> slot)
+{
+    return {.Slot = std::move(slot)};
+}
+
 TKernelCompiler::TTopSortDispatch BindTopSort(std::shared_ptr<TKernelSlot> slot)
 {
     return {.Slot = std::move(slot)};
@@ -2449,6 +2507,14 @@ int64_t TKernelCompiler::TWindowRangeDispatch::Gather(
 {
     using TFn = int64_t(*)(TRowSet*, int64_t*, int64_t, int64_t, TRowSet*);
     return Slot->Call<TFn>(4, store, rowIds, start, limit, output);
+}
+
+int64_t TKernelCompiler::TWindowTopDispatch::operator()(
+    TRowSet* store, int64_t* rowIds, int64_t* work, uint32_t* counts,
+    int64_t n, bool* descs, bool* nullsFirsts, int64_t k) const
+{
+    using TFn = int64_t(*)(TRowSet*, int64_t*, int64_t*, uint32_t*, int64_t, bool*, bool*, int64_t);
+    return Slot->Call<TFn>(1, store, rowIds, work, counts, n, descs, nullsFirsts, k);
 }
 
 int64_t TKernelCompiler::TTopSortDispatch::operator()(

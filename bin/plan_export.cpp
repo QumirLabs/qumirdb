@@ -2284,7 +2284,7 @@ std::optional<llvm::json::Object> BuildWindowStageJson(
         });
     }
 
-    return llvm::json::Object{
+    llvm::json::Object encoded{
         {"entrypoints", EntrypointsJson(*wasmKernel)},
         {"radixNullable", anyNullableKey},
         {"partitionKeys", StringArray(window.PartitionKeys())},
@@ -2293,6 +2293,10 @@ std::optional<llvm::json::Object> BuildWindowStageJson(
         {"output", StructColumnsJson(outputStruct)},
         {"input", StructColumnsJson(inputStruct)},
     };
+    if (window.TopK()) {
+        encoded["topK"] = window.TopK()->K;
+    }
+    return encoded;
 }
 
 struct TExecPlanCodec {

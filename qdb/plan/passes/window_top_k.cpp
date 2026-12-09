@@ -1,11 +1,12 @@
 #include <qdb/plan/passes/window_top_k.h>
 
-#include <qdb/plan/clone_expr.h>
 #include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/window.h>
 #include <qdb/plan/passes/flatten_conjuncts.h>
 
 #include <algorithm>
+#include <cmath>
+#include <optional>
 #include <string>
 
 namespace NQdb {
@@ -15,18 +16,17 @@ using namespace NQumir::NAst::NLiterals;
 
 namespace {
 
-// The partial filter for `conjunct`, or null. It bounds `local` from above by K
-// when the conjunct is `rank <= K`, `rank < K`, `K >= rank`, `K > rank` or
-// `rank = K` (which keeps `local <= K`) for a constant K.
-TExprPtr LocalRankBound(
+// The greatest rank that `conjunct` lets pass, or nullopt: the conjunct bounds
+// `rank` from above by a constant number, as `rank <= K`, `rank < K`,
+// `K >= rank`, `K > rank` or `rank = K`.
+std::optional<int64_t> RankBound(
     const TExprPtr& conjunct,
     const std::string& rank,
-    const std::string& local,
     TConstFolder& folder)
 {
     auto maybeBinary = TMaybeNode<TBinaryExpr>(conjunct);
     if (!maybeBinary) {
-        return nullptr;
+        return std::nullopt;
     }
     auto binary = maybeBinary.Cast();
     auto isRank = [&](const TExprPtr& expr) {
@@ -34,33 +34,42 @@ TExprPtr LocalRankBound(
         return maybeIdent && maybeIdent.Cast()->Name == rank;
     };
     const auto op = binary->Operator;
-    TExprPtr column = NQumir::MakeIntrusive<TIdentExpr>(binary->Location, local);
     TExprPtr bound;
-    TExprPtr predicate;
+    bool strict = false;
     if ((op == "<="_op || op == "<"_op) && isRank(binary->Left())) {
-        bound = CloneExpr(binary->Right());
-        predicate = NQumir::MakeIntrusive<TBinaryExpr>(binary->Location, op, column, bound);
+        bound = binary->Right();
+        strict = op == "<"_op;
     } else if ((op == ">="_op || op == ">"_op) && isRank(binary->Right())) {
-        bound = CloneExpr(binary->Left());
-        predicate = NQumir::MakeIntrusive<TBinaryExpr>(binary->Location, op, bound, column);
+        bound = binary->Left();
+        strict = op == ">"_op;
     } else if (op == "=="_op && (isRank(binary->Left()) || isRank(binary->Right()))) {
-        bound = CloneExpr(isRank(binary->Left()) ? binary->Right() : binary->Left());
-        predicate = NQumir::MakeIntrusive<TBinaryExpr>(binary->Location, "<="_op, column, bound);
+        bound = isRank(binary->Left()) ? binary->Right() : binary->Left();
     }
-    if (!predicate || !folder.FoldNumber(bound)) {
-        return nullptr;
+    auto number = bound ? folder.FoldNumber(bound) : nullptr;
+    if (!number) {
+        return std::nullopt;
     }
-    return predicate;
+    if (number->IsFloat()) {
+        const double value = strict ? std::ceil(number->FloatValue) - 1 : std::floor(number->FloatValue);
+        // How a NaN bound compares is an open question (#449), so no rewrite.
+        if (std::isnan(value)) {
+            return std::nullopt;
+        }
+        return static_cast<int64_t>(std::clamp(value, 0.0, 0x1p62));
+    }
+    if (!TMaybeType<TIntegerType>(number->Type)) {
+        return std::nullopt;
+    }
+    const int64_t value = number->IntValue;
+    if (value <= 0) {
+        return 0;
+    }
+    return strict ? value - 1 : value;
 }
 
 // A plan optimized before (a sexpr query pasted from EXPLAIN) already has one.
 bool HasPartialTopK(const TWindowOperator& window) {
-    auto maybeFilter = TMaybeOp<TFilterOperator>(window.Input());
-    if (!maybeFilter) {
-        return false;
-    }
-    auto filter = maybeFilter.Cast();
-    auto maybePartial = TMaybeOp<TWindowOperator>(filter->Input());
+    auto maybePartial = TMaybeOp<TWindowOperator>(window.Input());
     return maybePartial && maybePartial.Cast()->Partial();
 }
 
@@ -68,10 +77,9 @@ void Rewrite(
     TTypeFactory& types,
     TFilterOperator& filter,
     TWindowOperator& window,
-    TConstFolder& folder,
-    uint32_t& nextId)
+    TConstFolder& folder)
 {
-    // Any other function (sum, max, ...) reads rows the partial filter drops.
+    // Any other function (sum, max, ...) reads rows the partial window drops.
     const auto& functions = window.Functions();
     if (window.Partial() || HasPartialTopK(window)
         || !std::ranges::all_of(functions, [](const TWindowFunc& func) {
@@ -82,28 +90,32 @@ void Rewrite(
     }
     std::vector<TExprPtr> conjuncts;
     FlattenConjuncts(filter.Predicate(), conjuncts);
-    const std::string local = "__topk_" + std::to_string(nextId) + "__";
+    // The tightest bound of a rank or row_number; window_keep_top has no
+    // dense_rank, whose bound keeps rows that rank cuts.
+    std::optional<TWindowTopK> top;
     for (const auto& conjunct : conjuncts) {
         for (const auto& func : functions) {
-            // Without ORDER BY every row is a peer: rank and dense_rank are all 1.
-            if (window.OrderKeys().empty() && func.Func != "row_number") {
+            // Without ORDER BY every row is a peer: rank is 1 for all of them.
+            if ((func.Func != "rank" && func.Func != "row_number")
+                || (window.OrderKeys().empty() && func.Func == "rank"))
+            {
                 continue;
             }
-            auto bound = LocalRankBound(conjunct, func.Name, local, folder);
-            if (!bound) {
-                continue;
+            const auto bound = RankBound(conjunct, func.Name, folder);
+            if (bound && (!top || *bound < top->K)) {
+                top = TWindowTopK{.Func = func.Func, .K = *bound};
             }
-            // Ranking functions ignore the frame.
-            auto partial = NQumir::MakeIntrusive<TWindowOperator>(
-                types, window.Input(), window.PartitionKeys(), window.OrderKeys(),
-                std::nullopt, std::vector<TWindowFunc>{{.Name = local, .Func = func.Func}});
-            partial->MutablePartial() = true;
-            window.MutableInput() = NQumir::MakeIntrusive<TFilterOperator>(
-                types, std::move(partial), std::move(bound));
-            ++nextId;
-            return;
         }
     }
+    if (!top) {
+        return;
+    }
+    // Ranking functions ignore the frame.
+    auto partial = NQumir::MakeIntrusive<TWindowOperator>(
+        types, window.Input(), window.PartitionKeys(), window.OrderKeys(), std::nullopt,
+        std::vector<TWindowFunc>{});
+    partial->MutableTopK() = std::move(top);
+    window.MutableInput() = std::move(partial);
 }
 
 } // namespace
@@ -111,14 +123,13 @@ void Rewrite(
 void ApplyWindowTopK(
     TTypeFactory& types,
     const TOperatorPtr& root,
-    TConstFolder& folder,
-    uint32_t& nextId)
+    TConstFolder& folder)
 {
     if (!root) {
         return;
     }
     for (const auto& input : root->Inputs()) {
-        ApplyWindowTopK(types, input, folder, nextId);
+        ApplyWindowTopK(types, input, folder);
     }
     auto maybeFilter = TMaybeOp<TFilterOperator>(root);
     if (!maybeFilter) {
@@ -130,7 +141,7 @@ void ApplyWindowTopK(
         return;
     }
     auto window = maybeWindow.Cast();
-    Rewrite(types, *filter, *window, folder, nextId);
+    Rewrite(types, *filter, *window, folder);
 }
 
 } // namespace NQdb

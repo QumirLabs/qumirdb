@@ -4,6 +4,7 @@
 #include "test_types.h"
 #include "test_util.h"
 
+#include <qdb/exec/window_exec.h>
 #include <qdb/plan/ops/operator.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/window.h>
@@ -19,10 +20,14 @@
 #include <qumir/parser/core/lexer.h>
 #include <qumir/parser/core/parser.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <functional>
 #include <limits>
+#include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1060,6 +1065,84 @@ TEST(WindowExec, RankI64WithoutPartition) {
 
     TRowSet second{};
     EXPECT_FALSE(runtime->Next(second));
+}
+
+// A partial window keeps the rows ranked at most K per partition. Batches
+// larger than TopChunkRows compact while rows arrive, in the middle of a batch;
+// one row per partition stops the compactions, which then keep everything. The
+// order key is nullable: the first rows are NULL, which rank first (DESC).
+TEST(WindowExec, PartialRankKeepsTopKAcrossCompactions) {
+    constexpr int64_t K = 5;
+    constexpr int64_t Rows = 3 * TWindowProcessor::TopChunkRows + 1000;
+    constexpr int64_t Batches = 3;
+    constexpr int64_t NullRows = 6;
+    // A NULL order sorts as the greatest value.
+    constexpr int64_t Null = std::numeric_limits<int64_t>::max();
+    for (const int64_t partitions : {int64_t{3}, Rows}) {
+        std::vector<std::array<std::vector<int64_t>, 2>> data(Batches);
+        std::vector<std::vector<uint8_t>> masks(Batches);
+        std::vector<std::vector<TColumn>> columns(Batches);
+        std::vector<TRowSet> batches;
+        std::map<int64_t, std::vector<int64_t>> byPartition;
+        for (int64_t i = 0; i < Rows; ++i) {
+            // Peers of two rows; the best orders arrive last.
+            const int64_t k = i % partitions;
+            const int64_t o = i < NullRows ? Null : i / (2 * partitions);
+            auto& batch = data[i * Batches / Rows];
+            auto& mask = masks[i * Batches / Rows];
+            const size_t row = batch[0].size();
+            if (row % 8 == 0) {
+                mask.push_back(0);
+            }
+            if (o != Null) {
+                mask.back() |= static_cast<uint8_t>(1u << (row % 8));
+            }
+            batch[0].push_back(k);
+            batch[1].push_back(o == Null ? 0 : o);
+            byPartition[k].push_back(o);
+        }
+        for (size_t b = 0; b < data.size(); ++b) {
+            columns[b] = {
+                TColumn{.Data = reinterpret_cast<char*>(data[b][0].data())},
+                TColumn{.Data = reinterpret_cast<char*>(data[b][1].data()), .Mask = masks[b].data()},
+            };
+            batches.push_back(TRowSet{
+                .Columns = columns[b].data(),
+                .ColumnCount = 2,
+                .RowCount = static_cast<int64_t>(data[b][0].size()),
+                .RefCount = 1,
+            });
+        }
+        std::multiset<std::pair<int64_t, int64_t>> expected;
+        for (auto& [k, orders] : byPartition) {
+            std::ranges::sort(orders, std::greater{});
+            for (size_t pos = 0; pos < orders.size(); ++pos) {
+                const auto first = std::ranges::find(orders, orders[pos]) - orders.begin();
+                if (first < K) {
+                    expected.emplace(k, orders[pos]);
+                }
+            }
+        }
+        auto i64 = TestTypes().MakeInteger();
+        TMockSource source({"k", "o"}, std::move(batches), {i64, MakeNullableType(TestTypes(), i64)});
+        auto root = ParsePlan(
+            "(rel window (rel source \"data.parquet\") (partial rank " + std::to_string(K) + ") "
+            "(partition k) (order (o desc nulls-default)))",
+            source);
+        auto runtime = RunPlan(root);
+        std::multiset<std::pair<int64_t, int64_t>> kept;
+        TRowSet result{};
+        while (runtime->Next(result)) {
+            ASSERT_EQ(result.ColumnCount, 2);
+            const auto* keys = reinterpret_cast<const int64_t*>(result.Columns[0].Data);
+            const auto* orders = reinterpret_cast<const int64_t*>(result.Columns[1].Data);
+            for (int64_t row = 0; row < result.RowCount; ++row) {
+                kept.emplace(keys[row], IsValid(result.Columns[1], row) ? orders[row] : Null);
+            }
+            Release(&result);
+        }
+        EXPECT_EQ(kept, expected) << partitions;
+    }
 }
 
 TEST(WindowExec, RankDecimalWithoutPartition) {
