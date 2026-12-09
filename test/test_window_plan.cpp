@@ -154,10 +154,11 @@ TEST(WindowPlan, RankFilterAddsOnePartialTopK) {
 
     auto plan = TryBuildSqlPlan(
         "SELECT * FROM (SELECT a, rank() OVER (PARTITION BY a ORDER BY b) AS r FROM t) x "
-        "WHERE r <= 3", tables);
+        "WHERE r <= 10 AND r < 4", tables);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
 
-    // Optimizing the sexpr plan EXPLAIN prints keeps the one partial window.
+    // The tightest conjunct bounds the partial window. Optimizing the sexpr
+    // plan EXPLAIN prints keeps the one partial window.
     TOperatorPtr current = *plan;
     for (int pass = 0; pass < 2; ++pass) {
         if (pass > 0) {
@@ -176,7 +177,7 @@ TEST(WindowPlan, RankFilterAddsOnePartialTopK) {
             NQumir::NAst::NCore::TTokenStream tokens(in);
             auto parsed = parser.Parse(tokens);
             ASSERT_TRUE(parsed.has_value()) << printed.str();
-            ASSERT_NE(printed.str().find("(partial 3)"), std::string::npos) << printed.str();
+            ASSERT_NE(printed.str().find("(partial rank 3)"), std::string::npos) << printed.str();
             current = NQumir::StaticPointerCast<IOperator>(*parsed);
         }
         ApplyPlanPasses(TestTypes(), current, {.Annotation = TestAnnotation()});
@@ -187,7 +188,10 @@ TEST(WindowPlan, RankFilterAddsOnePartialTopK) {
         // The partial window keeps the rows that may pass: no filter between.
         auto* partial = dynamic_cast<TWindowOperator*>(window->Input().Get());
         ASSERT_NE(partial, nullptr);
-        EXPECT_EQ(partial->TopK(), 3);
+        ASSERT_TRUE(partial->TopK());
+        EXPECT_EQ(partial->TopK()->Func, "rank");
+        EXPECT_EQ(partial->TopK()->K, 3);
+        EXPECT_TRUE(partial->Functions().empty());
     }
 }
 

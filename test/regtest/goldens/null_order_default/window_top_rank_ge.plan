@@ -3,6 +3,6 @@ sort [g asc, m asc nulls-first, r asc, id asc]
    └─ project (x.g, x.m, x.f, x.id, x.r)
       └─ filter (>= 2 w_0)
          └─ window partition=[big.g, wk_0] order=[big.f desc, big.id asc] fns=[w_0=rank]
-            └─ window partial top=2 partition=[big.g, wk_0] order=[big.f desc, big.id asc] fns=[__topk_0__=rank]
+            └─ window partial rank top=2 partition=[big.g, wk_0] order=[big.f desc, big.id asc]
                └─ project (big.id, big.g, big.i, big.f, wk_0)
                   └─ source big AS big

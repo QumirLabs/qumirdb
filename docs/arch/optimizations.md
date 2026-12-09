@@ -515,26 +515,29 @@ limit 2                                project (a)
 
 ### 2.10 ApplyWindowTopK
 
-A filter that bounds a ranking window (`rank`, `dense_rank`, `row_number`) by a
-constant, such as `rank <= 3`, keeps only the rows of the first ranks of each
-partition. A row whose rank among the rows of its own lane is already above the
-bound cannot reach a lower rank once all lanes meet, so each lane may drop it
-before the exchange into the window. The pass adds below the window a partial
-copy of the ranking function that keeps only the rows it ranks at most `K`; the
-original window and filter stay and decide the final ranks. It applies when
-every function of the window is a ranking one and the conjunct is `rank <= K`,
-`rank < K`, `K >= rank`, `K > rank` or `rank = K` with a constant `K`. Without
-`ORDER BY` every row is a peer, so only `row_number` qualifies.
+A filter that bounds a ranking window (`rank`, `row_number`) by a constant, such
+as `rank <= 3`, keeps only the rows of the first ranks of each partition. A row
+whose rank among the rows of its own lane is already above the bound cannot
+reach a lower rank once all lanes meet, so each lane may drop it before the
+exchange into the window. The pass adds below the window a partial window that
+computes no column: it keeps the rows that the ranking function ranks at most
+`K`, and the original window and filter stay and decide the final ranks. It
+applies when every function of the window is a ranking one and a conjunct is
+`f <= K`, `f < K`, `K >= f`, `K > f` or `f = K` for a `rank` or `row_number`
+column `f` and a constant `K`; of several such conjuncts the smallest `K` wins.
+A `dense_rank` bound gives no partial window: it would keep more rows than
+`rank` does. Without `ORDER BY` every row is a peer, so only `row_number`
+qualifies.
 
 The partial window does not sort its whole lane. Whenever the rows that arrived
 since its last compaction reach both 16384 and the number of rows it kept, it
 sorts them together with the kept rows and keeps the first `K` ranks of each
 partition, which lead their partitions in sorted order and so rank the same as
-over all rows. With few partitions it holds
-a few times `K` rows per partition, sorts runs that fit in the cache and
-materializes only the rows it keeps. A compaction that keeps most of its rows
-(many small partitions) stops further ones, and the lane is sorted once at its
-end.
+over all rows. With few partitions it holds a few times `K` row ids per
+partition, sorts runs that fit in the cache and materializes only the rows it
+keeps; the arrived batches stay in its row store until the end. A compaction
+that keeps most of its rows (many small partitions) stops further ones, and the
+lane is sorted once at its end.
 
 ```sql
 SELECT id, r FROM (SELECT id, rank() OVER (PARTITION BY id % 3 ORDER BY d9) AS r FROM t) WHERE r <= 3;
@@ -544,7 +547,7 @@ SELECT id, r FROM (SELECT id, rank() OVER (PARTITION BY id % 3 ORDER BY d9) AS r
 before                          after
 filter (<= w_0 3)               filter (<= w_0 3)
 └─ window fns=[w_0=rank]        └─ window fns=[w_0=rank]
-   └─ project                      └─ window partial top=3 fns=[__topk_0__=rank]
+   └─ project                      └─ window partial rank top=3
       └─ source t                     └─ project
                                          └─ source t
 ```

@@ -635,7 +635,7 @@ TNodeParserMap MakeRelParsers(TRelParserOptions options) {
             std::vector<TSortKey> orderKeys;
             std::optional<TWindowFrame> frame;
             std::vector<TWindowFunc> funcs;
-            std::optional<int64_t> topK;
+            std::optional<TWindowTopK> topK;
 
             while (true) {
                 auto tok = h.Next();
@@ -650,11 +650,15 @@ TNodeParserMap MakeRelParsers(TRelParserOptions options) {
                 }
 
                 if (*section == "partial") {
+                    auto funcTok = h.Next();
+                    if (funcTok.Type != TToken::Identifier) {
+                        co_return IParseHandle::MakeError(funcTok, "expected partial window ranking function");
+                    }
                     auto topTok = h.Next();
                     if (topTok.Type != TToken::Integer) {
                         co_return IParseHandle::MakeError(topTok, "expected integer partial window bound");
                     }
-                    topK = topTok.Value.i64;
+                    topK = TWindowTopK{.Func = funcTok.Name, .K = topTok.Value.i64};
                     co_await h.Take(')');
                 } else if (*section == "partition") {
                     while (true) {

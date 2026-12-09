@@ -51,8 +51,9 @@ std::optional<int64_t> RankBound(
     }
     if (number->IsFloat()) {
         const double value = strict ? std::ceil(number->FloatValue) - 1 : std::floor(number->FloatValue);
+        // How a NaN bound compares is an open question (#449), so no rewrite.
         if (std::isnan(value)) {
-            return 0;
+            return std::nullopt;
         }
         return static_cast<int64_t>(std::clamp(value, 0.0, 0x1p62));
     }
@@ -76,8 +77,7 @@ void Rewrite(
     TTypeFactory& types,
     TFilterOperator& filter,
     TWindowOperator& window,
-    TConstFolder& folder,
-    uint32_t& nextId)
+    TConstFolder& folder)
 {
     // Any other function (sum, max, ...) reads rows the partial window drops.
     const auto& functions = window.Functions();
@@ -90,25 +90,32 @@ void Rewrite(
     }
     std::vector<TExprPtr> conjuncts;
     FlattenConjuncts(filter.Predicate(), conjuncts);
+    // The tightest bound of a rank or row_number; window_keep_top has no
+    // dense_rank, whose bound keeps rows that rank cuts.
+    std::optional<TWindowTopK> top;
     for (const auto& conjunct : conjuncts) {
         for (const auto& func : functions) {
-            // Without ORDER BY every row is a peer: rank and dense_rank are all 1.
-            if (window.OrderKeys().empty() && func.Func != "row_number") {
+            // Without ORDER BY every row is a peer: rank is 1 for all of them.
+            if ((func.Func != "rank" && func.Func != "row_number")
+                || (window.OrderKeys().empty() && func.Func == "rank"))
+            {
                 continue;
             }
             const auto bound = RankBound(conjunct, func.Name, folder);
-            if (!bound) {
-                continue;
+            if (bound && (!top || *bound < top->K)) {
+                top = TWindowTopK{.Func = func.Func, .K = *bound};
             }
-            // Ranking functions ignore the frame.
-            auto partial = NQumir::MakeIntrusive<TWindowOperator>(
-                types, window.Input(), window.PartitionKeys(), window.OrderKeys(), std::nullopt,
-                std::vector<TWindowFunc>{{.Name = "__topk_" + std::to_string(nextId++) + "__", .Func = func.Func}});
-            partial->MutableTopK() = *bound;
-            window.MutableInput() = std::move(partial);
-            return;
         }
     }
+    if (!top) {
+        return;
+    }
+    // Ranking functions ignore the frame.
+    auto partial = NQumir::MakeIntrusive<TWindowOperator>(
+        types, window.Input(), window.PartitionKeys(), window.OrderKeys(), std::nullopt,
+        std::vector<TWindowFunc>{});
+    partial->MutableTopK() = std::move(top);
+    window.MutableInput() = std::move(partial);
 }
 
 } // namespace
@@ -116,14 +123,13 @@ void Rewrite(
 void ApplyWindowTopK(
     TTypeFactory& types,
     const TOperatorPtr& root,
-    TConstFolder& folder,
-    uint32_t& nextId)
+    TConstFolder& folder)
 {
     if (!root) {
         return;
     }
     for (const auto& input : root->Inputs()) {
-        ApplyWindowTopK(types, input, folder, nextId);
+        ApplyWindowTopK(types, input, folder);
     }
     auto maybeFilter = TMaybeOp<TFilterOperator>(root);
     if (!maybeFilter) {
@@ -135,7 +141,7 @@ void ApplyWindowTopK(
         return;
     }
     auto window = maybeWindow.Cast();
-    Rewrite(types, *filter, *window, folder, nextId);
+    Rewrite(types, *filter, *window, folder);
 }
 
 } // namespace NQdb

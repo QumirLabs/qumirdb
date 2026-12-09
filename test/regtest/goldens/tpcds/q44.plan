@@ -7,7 +7,7 @@ top-sort [rnk asc] limit 100
       │  │  │  └─ project (v11.item_sk, v11.rnk)
       │  │  │     └─ filter (< w_0 11)
       │  │  │        └─ window order=[v1.rank_col asc] fns=[w_0=rank]
-      │  │  │           └─ window partial top=10 order=[v1.rank_col asc] fns=[__topk_0__=rank]
+      │  │  │           └─ window partial rank top=10 order=[v1.rank_col asc]
       │  │  │              └─ project (v1.item_sk, v1.rank_col) (rows≈1 cost≈4.9K)
       │  │  │                 └─ join inner residual (> (/ sum_1 (cast count_1 f64)) (* 0.90000000000000002 __scalar_0__)) (rows≈1 cost≈4.8K)
       │  │  │                    ├─ aggregate keys=[ss1.ss_item_sk] aggs=[sum_0=sum, count_0=count, sum_1=sum, count_1=count] (rows≈1 cost≈356)
@@ -21,7 +21,7 @@ top-sort [rnk asc] limit 100
       │  │     └─ project (v21.item_sk, v21.rnk)
       │  │        └─ filter (< w_0 11)
       │  │           └─ window order=[v2.rank_col desc] fns=[w_0=rank]
-      │  │              └─ window partial top=10 order=[v2.rank_col desc] fns=[__topk_1__=rank]
+      │  │              └─ window partial rank top=10 order=[v2.rank_col desc]
       │  │                 └─ project (v2.item_sk, v2.rank_col) (rows≈1 cost≈4.9K)
       │  │                    └─ join inner residual (> (/ sum_1 (cast count_1 f64)) (* 0.90000000000000002 __scalar_0__)) (rows≈1 cost≈4.8K)
       │  │                       ├─ aggregate keys=[ss1.ss_item_sk] aggs=[sum_0=sum, count_0=count, sum_1=sum, count_1=count] (rows≈1 cost≈356)

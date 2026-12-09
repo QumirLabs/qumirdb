@@ -49,6 +49,13 @@ struct TWindowFrame {
     TFrameBound End;
 };
 
+// The bound of a partial window: it keeps the rows of its lane that Func
+// ("rank" or "row_number") ranks at most K.
+struct TWindowTopK {
+    std::string Func;
+    int64_t K = 0;
+};
+
 // A window operator applies one or more window functions that share a single
 // spec (PARTITION BY + ORDER BY + frame). Unlike aggregate, it PRESERVES every
 // input row and column and APPENDS one output column per function; queries with
@@ -114,19 +121,18 @@ public:
         return Functions_;
     }
 
-    // A partial window ranks each lane's share of the input with its one
-    // ranking function and keeps the rows ranked at most TopK, so its result
-    // depends on the lane split. It is meaningful only under the window that
-    // ApplyWindowTopK puts above it.
+    // A partial window has no functions: it keeps the rows of each lane that
+    // TopK ranks at most K, so its result depends on the lane split. It is
+    // meaningful only under the window that ApplyWindowTopK puts above it.
     bool Partial() const {
         return TopK_.has_value();
     }
 
-    const std::optional<int64_t>& TopK() const {
+    const std::optional<TWindowTopK>& TopK() const {
         return TopK_;
     }
 
-    std::optional<int64_t>& MutableTopK() {
+    std::optional<TWindowTopK>& MutableTopK() {
         return TopK_;
     }
 
@@ -144,7 +150,7 @@ private:
     std::vector<TSortKey> OrderKeys_;
     std::optional<TWindowFrame> Frame_;
     std::vector<TWindowFunc> Functions_;
-    std::optional<int64_t> TopK_;
+    std::optional<TWindowTopK> TopK_;
 };
 
 // Output schema = input fields ++ one field per window function (type derived

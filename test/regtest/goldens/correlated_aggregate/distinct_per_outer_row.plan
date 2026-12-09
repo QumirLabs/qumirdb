@@ -18,7 +18,7 @@ project (a, c, k, found, next_k)
    └─ project (__corr_2_0__, __scalar_2__)
       └─ filter (<= __row_number_0 2)
          └─ window partition=[__corr_2_0__] fns=[__row_number_0=row_number]
-            └─ window partial top=2 partition=[__corr_2_0__] fns=[__topk_0__=row_number]
+            └─ window partial row_number top=2 partition=[__corr_2_0__]
                └─ project (__corr_2_0__, col1)
                   └─ aggregate keys=[__corr_2_0__, col1]
                      └─ project (__corr_2_0__, col1)

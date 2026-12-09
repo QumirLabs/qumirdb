@@ -3,5 +3,5 @@ sort [r asc, id asc]
    └─ project (x.i, x.id, x.r)
       └─ filter (<= w_0 5)
          └─ window order=[big.i asc] fns=[w_0=rank]
-            └─ window partial top=5 order=[big.i asc] fns=[__topk_0__=rank]
+            └─ window partial rank top=5 order=[big.i asc]
                └─ source big AS big

@@ -3,6 +3,6 @@ sort [g asc, r asc, id asc]
    └─ project (x.g, x.i, x.id, x.total, x.r)
       └─ filter (<= w_1 2)
          └─ window partition=[big.g] order=[big.i asc] fns=[w_1=rank]
-            └─ window partial top=2 partition=[big.g] order=[big.i asc] fns=[__topk_0__=rank]
+            └─ window partial rank top=2 partition=[big.g] order=[big.i asc]
                └─ window partition=[big.g] fns=[w_0=sum]
                   └─ source big AS big

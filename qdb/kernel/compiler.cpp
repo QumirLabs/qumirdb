@@ -2031,7 +2031,7 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
     const std::vector<TSortRadixKeyInput>& orderKeys,
     const std::vector<TWindowFuncInput>& funcs,
     bool rangeEntries,
-    bool topEntry)
+    std::string_view topFunc)
 {
     using namespace NQumir::NAst;
     auto& types = modules.Types();
@@ -2071,8 +2071,13 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
         programStmts.push_back(BuildSortMaterializeWrapperAst(
             types, inputType, "qdb_window_range_gather"));
     }
-    if (topEntry) {
-        programStmts.push_back(BuildWindowTopAst(types, keys, nullable, funcs.at(0).Func == "row_number"));
+    if (!topFunc.empty()) {
+        // window_keep_top keeps rank or row_number; a dense_rank bound would
+        // need more rows than rank keeps.
+        if (topFunc != "rank" && topFunc != "row_number") {
+            throw NQumir::TError("BuildWindowProgramAst: no partial window for " + std::string(topFunc));
+        }
+        programStmts.push_back(BuildWindowTopAst(types, keys, nullable, topFunc == "row_number"));
     }
     return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(programStmts));
 }
@@ -2325,15 +2330,19 @@ TKernelCompiler::CompileWindow(
     const std::vector<TSortRadixKeyInput>& orderKeys,
     const std::vector<TWindowFuncInput>& funcs,
     bool rangeEntries,
-    bool topEntry)
+    std::string_view topFunc)
 {
     using namespace NQumir::NAst;
     if (keys.empty()) {
         throw NQumir::TError("CompileWindow: empty key list");
     }
+    // TWindowTopDispatch calls entry 1.
+    if (rangeEntries && !topFunc.empty()) {
+        throw NQumir::TError("CompileWindow: a partial window has no range entries");
+    }
 
     auto program = BuildWindowProgramAst(
-        *Annotation_.Modules, keys, inputType, partitionKeys, orderKeys, funcs, rangeEntries, topEntry);
+        *Annotation_.Modules, keys, inputType, partitionKeys, orderKeys, funcs, rangeEntries, topFunc);
     PrintKernelAst(Diagnostics_, "window.run.fused", program);
 
     std::vector<std::string> entries = {"qdb_window_run"};
@@ -2346,7 +2355,7 @@ TKernelCompiler::CompileWindow(
             "qdb_window_range_gather",
         });
     }
-    if (topEntry) {
+    if (!topFunc.empty()) {
         entries.push_back("qdb_window_top");
     }
     auto kernel = EmitKernel(

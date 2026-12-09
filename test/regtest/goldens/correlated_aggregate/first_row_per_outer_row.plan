@@ -7,28 +7,28 @@ project (a, c, low_e, second_e, tied, none)
    │  │  │  └─ project (__corr_0_0__, __scalar_0__)
    │  │  │     └─ filter (<= __row_number_0 1)
    │  │  │        └─ window partition=[__corr_0_0__] order=[e asc] fns=[__row_number_0=row_number]
-   │  │  │           └─ window partial top=1 partition=[__corr_0_0__] order=[e asc] fns=[__topk_0__=row_number]
+   │  │  │           └─ window partial row_number top=1 partition=[__corr_0_0__] order=[e asc]
    │  │  │              └─ project (__corr_0_0__, e)
    │  │  │                 └─ filter (! (call qdb_is_null |v.a|))
    │  │  │                    └─ source v AS v row-groups (! (call qdb_is_null |v.a|))
    │  │  └─ project (__corr_1_0__, __scalar_1__)
    │  │     └─ filter (&& (<= __row_number_0 2) (> __row_number_0 1))
    │  │        └─ window partition=[__corr_1_0__] order=[e desc] fns=[__row_number_0=row_number]
-   │  │           └─ window partial top=2 partition=[__corr_1_0__] order=[e desc] fns=[__topk_1__=row_number]
+   │  │           └─ window partial row_number top=2 partition=[__corr_1_0__] order=[e desc]
    │  │              └─ project (__corr_1_0__, e)
    │  │                 └─ filter (! (call qdb_is_null |v_1.a|))
    │  │                    └─ source v AS v_1 row-groups (! (call qdb_is_null |v_1.a|))
    │  └─ project (__corr_2_0__, __scalar_2__)
    │     └─ filter (<= __row_number_0 1)
    │        └─ window partition=[__corr_2_0__] order=[__corr_2_0__ asc] fns=[__row_number_0=row_number]
-   │           └─ window partial top=1 partition=[__corr_2_0__] order=[__corr_2_0__ asc] fns=[__topk_2__=row_number]
+   │           └─ window partial row_number top=1 partition=[__corr_2_0__] order=[__corr_2_0__ asc]
    │              └─ project (__corr_2_0__, a)
    │                 └─ filter (! (call qdb_is_null |v_2.a|))
    │                    └─ source v AS v_2 row-groups (! (call qdb_is_null |v_2.a|))
    └─ project (__corr_3_0__, __scalar_3__)
       └─ filter (<= __row_number_0 0)
          └─ window partition=[__corr_3_0__] order=[e asc] fns=[__row_number_0=row_number]
-            └─ window partial top=0 partition=[__corr_3_0__] order=[e asc] fns=[__topk_3__=row_number]
+            └─ window partial row_number top=0 partition=[__corr_3_0__] order=[e asc]
                └─ project (__corr_3_0__, e)
                   └─ filter (! (call qdb_is_null |v_3.a|))
                      └─ source v AS v_3 row-groups (! (call qdb_is_null |v_3.a|))

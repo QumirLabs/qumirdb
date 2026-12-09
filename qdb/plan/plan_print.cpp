@@ -129,7 +129,9 @@ std::string SortPlanLabel(
 }
 
 std::string WindowPlanLabel(const TWindowOperator& window) {
-    std::string label = window.Partial() ? "window partial top=" + std::to_string(*window.TopK()) : "window";
+    std::string label = window.Partial()
+        ? "window partial " + window.TopK()->Func + " top=" + std::to_string(window.TopK()->K)
+        : "window";
     const auto& parts = window.PartitionKeys();
     for (size_t i = 0; i < parts.size(); ++i) {
         label += (i ? ", " : " partition=[") + parts[i];

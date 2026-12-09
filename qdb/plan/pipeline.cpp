@@ -31,8 +31,7 @@ void OptimizeOne(
     NQumir::NAst::TTypeFactory& types,
     TOperatorPtr& plan,
     TPlanPassOptions& options,
-    TConstFolder& folder,
-    uint32_t& nextTopKId)
+    TConstFolder& folder)
 {
     std::ostream* const dump = options.DumpPasses;
     auto stage = [&](const char* name) {
@@ -86,7 +85,7 @@ void OptimizeOne(
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: limit moved below strip projections
     plan = ApplyTopSort(types, plan);
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: top-sort replaces limit(sort(...))
-    ApplyWindowTopK(types, plan, folder, nextTopKId); stage("ApplyWindowTopK");
+    ApplyWindowTopK(types, plan, folder); stage("ApplyWindowTopK");
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: partial ranking windows sit below windows
     CoerceSetOpBranches(types, plan, options.Annotation); stage("CoerceSetOpBranches");
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: coercion added cast projections on union branches
@@ -125,9 +124,8 @@ void ForEachPlan(TOperatorPtr& main, TFn&& fn, bool includeMain = true) {
 
 void ApplyPlanPasses(NQumir::NAst::TTypeFactory& types, TOperatorPtr& plan, TPlanPassOptions options) {
     TConstFolder folder(types, options.Annotation); // one per query: see TConstFolder
-    uint32_t nextTopKId = 0;
     ForEachPlan(plan, [&](TOperatorPtr& current, TCteDefinition* def) {
-        OptimizeOne(types, current, options, folder, nextTopKId);
+        OptimizeOne(types, current, options, folder);
         if (def) {
             def->OutputType = current->OutputColumns();
         }

@@ -21,7 +21,7 @@ project (a, c, max_e, matches, skipped, top_e)
    └─ project (__corr_3_0__, __scalar_3__)
       └─ filter (<= __row_number_0 1)
          └─ window partition=[__corr_3_0__] order=[e desc] fns=[__row_number_0=row_number]
-            └─ window partial top=1 partition=[__corr_3_0__] order=[e desc] fns=[__topk_0__=row_number]
+            └─ window partial row_number top=1 partition=[__corr_3_0__] order=[e desc]
                └─ project (__corr_3_0__, e)
                   └─ aggregate keys=[v_3.e, v_3.a]
                      └─ filter (! (call qdb_is_null |v_3.a|))

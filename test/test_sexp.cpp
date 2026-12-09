@@ -436,8 +436,8 @@ TEST(SexpParser, WindowPartialRoundtrip) {
     auto sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src));
 
     const std::string input =
-        "(rel window (rel source \"data.parquet\") (partial 3) (partition a) "
-        "(order (b asc nulls-default)) (fn w_0 rank))";
+        "(rel window (rel source \"data.parquet\") (partial row_number 3) (partition a) "
+        "(order (b asc nulls-default)))";
 
     TRelParserOptions opts;
     opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
@@ -449,11 +449,16 @@ TEST(SexpParser, WindowPartialRoundtrip) {
     auto expr = Parse(p, input);
     ASSERT_NE(expr, nullptr);
     auto& window = static_cast<TWindowOperator&>(*expr);
-    EXPECT_EQ(window.TopK(), 3);
+    ASSERT_TRUE(window.TopK());
+    EXPECT_EQ(window.TopK()->Func, "row_number");
+    EXPECT_EQ(window.TopK()->K, 3);
+    EXPECT_TRUE(window.Functions().empty());
     auto clone = CloneOperator(TestTypes(), NQumir::StaticPointerCast<IOperator>(expr));
     auto* cloned = dynamic_cast<TWindowOperator*>(clone.Get());
     ASSERT_NE(cloned, nullptr);
-    EXPECT_EQ(cloned->TopK(), 3);
+    ASSERT_TRUE(cloned->TopK());
+    EXPECT_EQ(cloned->TopK()->Func, "row_number");
+    EXPECT_EQ(cloned->TopK()->K, 3);
 
     auto printed = PrintAst(NQumir::StaticPointerCast<TExpr>(expr), MakePrintOpts());
     EXPECT_EQ(printed, input);
