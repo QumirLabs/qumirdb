@@ -5330,8 +5330,8 @@ TEST(DistributedScheduler, QueryActorFreesItsPlanOnTheCompileThread) {
 
 // Joins whose build lanes and probes the split puts on both nodes: each node's
 // filter merges every build lane, so the rows are those of a local run without
-// filters. One build side is empty; one key range, [40, 50], leaves the scan
-// lanes of `a` two of t's 16 row groups.
+// filters. One build side is empty; one key range, [40, 50], lets the scan
+// lanes of `a` skip all but two of t's 16 row groups.
 TEST(DistributedScheduler, QueryActorRunsRuntimeFiltersAcrossNodes) {
     TQueryCluster cluster;
     ASSERT_NO_FATAL_FAILURE(cluster.Start());
