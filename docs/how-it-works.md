@@ -81,10 +81,18 @@ datasets, with no server round trip per row. In the
 [workbench](https://db.qumir.dev) you create browser datasets by uploading
 `.parquet` files, or download a dataset from the server into OPFS.
 
-The web version runs a simplified single-threaded engine. Runtime join filters,
-Parquet row-group pruning, late materialization and multi-threaded execution
-are not applied there. Every SQL construct the native engine runs also runs in
-the web version.
+The web version runs a simplified single-threaded engine, so these native
+optimizations are not applied:
+
+- runtime join filters (build-side keys filter the probe scan);
+- Parquet row-group pruning by min/max statistics;
+- late materialization of wide columns;
+- multi-threaded execution, scan splitting and hash shuffle.
+
+Every SQL construct the native engine runs also runs in the web version.
+One caveat: the native engine compiles regular expressions with PCRE2 and the
+browser uses JavaScript's ECMAScript `RegExp`, so some patterns can behave
+differently ([SQL pseudo-calls](arch/sql_pseudo_calls.md#expansion-only-calls)).
 
 ## User-defined functions
 

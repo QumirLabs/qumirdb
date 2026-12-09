@@ -33,7 +33,7 @@ Where QumirDB fits today.
 | Exploration in the browser | Data in OPFS, WebAssembly, no server round trip per row |
 | SQL with custom Rust logic | Rust UDF bitcode is inlined into the compiled query |
 | Analytics on a small cluster | `qdbd` compiles once and streams rows between nodes |
-| Teaching and research on query compilation | The workbench shows the plans and the generated code of each node |
+| Teaching and research on query compilation | The workbench shows the plans and the oz-lang kernels of each node |
 
 ## What already works
 
@@ -54,8 +54,8 @@ All 22 TPC-H, 99 TPC-DS and 43 ClickBench queries run.
   shuffles, adaptive hash joins.
 - [**Distributed execution**](how-it-works.md#distributed-execution): TPC-H
   and TPC-DS on a 4-node `qdbd` cluster.
-- [**Browser workbench**](how-it-works.md#in-the-browser): plans, generated
-  code, and runs on the server or in the browser.
+- [**Browser workbench**](how-it-works.md#in-the-browser): plans, oz-lang
+  kernels, and runs on the server or in the browser.
 - [**Rust UDF modules**](how-it-works.md#user-defined-functions):
   `CREATE MODULE`, then call the functions from SQL.
 
