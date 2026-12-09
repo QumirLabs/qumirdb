@@ -1,4 +1,4 @@
 sort [id asc]
-└─ project (id)
+└─ project (id, due)
    └─ filter (|| (&& (<= (: 18262 <named DATE [i32]>) |date_values.d|) (<= |date_values.d| (+ (: 18262 <named DATE [i32]>) 30))) (call qdb_in_list |date_values.d| (: 10956 <named DATE [i32]>) (: 10957 <named DATE [i32]>)))
       └─ source date_values AS date_values row-groups (|| (&& (<= (: 18262 <named DATE [i32]>) |date_values.d|) (<= |date_values.d| (+ (: 18262 <named DATE [i32]>) 30))) (call qdb_in_list |date_values.d| (: 10956 <named DATE [i32]>) (: 10957 <named DATE [i32]>)))
