@@ -167,15 +167,18 @@ grand-total row, as `SELECT count(*)` does.
 
 A grouping-sets aggregate keeps a table per set, keyed by the set index followed
 by the group keys, with the keys outside the set NULL. Only the sets without a
-superset read the input rows. Every other set is aggregated from the groups of its
-smallest superset, the one with the fewest keys, once that table is finished: the
-smallest-parent rule of Agarwal et al., "On the Computation of Multidimensional
-Aggregates", VLDB 1996, pp. 506-521, for the cube of Gray et al., Data Mining and
-Knowledge Discovery 1(1), 1997, doi:10.1023/A:1009726021843. `ROLLUP(a, b, c)`
-thus reads each input row once rather than four times. The groups a set folds are
-partial states, so it folds them with a second kernel, as the combine stage does:
-COUNT states merge with SUM. The browser runtime keeps all sets in one table that
-reads every input row once per set.
+superset read the input rows. Every other set is aggregated from the groups of a
+superset once that table is finished, by the smallest-parent rule of Gray et al.
+(Data Mining and Knowledge Discovery 1(1), 1997, doi:10.1023/A:1009726021843),
+which Agarwal et al. named and evaluated ("On the Computation of Multidimensional
+Aggregates", VLDB 1996, pp. 506-521). They take the superset with the fewest
+groups. The executor has no group estimate per set, so the key count stands in
+for the size: the parent is the superset with the fewest keys, and of equal ones
+the first in SQL order. `ROLLUP(a, b, c)` thus reads each input row once rather
+than four times. The groups a set folds are partial states, so it folds them with
+a second kernel, as the combine stage does: COUNT states merge with SUM. The
+browser runtime keeps all sets in one table that reads every input row once per
+set.
 
 ## Hash table
 

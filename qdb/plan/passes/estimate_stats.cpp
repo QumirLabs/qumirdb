@@ -1760,11 +1760,29 @@ TStatsPtr ComputeAggregateStats(const NQumir::TIntrusivePtr<TAggregateOperator>&
 
     auto outputStats = std::make_shared<TStats>();
     outputStats->RowCount = std::max<uint64_t>(1, static_cast<uint64_t>(rows));
-    const double inputPasses = aggregate->GroupingSets().empty()
-        ? 1.0
-        : static_cast<double>(aggregate->GroupingSets().size());
+    // A grouping set reads the input when no other set contains it (an equal
+    // one only counts once); the other sets fold the groups of a superset, at
+    // most the output rows (TGroupingSetsAggregateProcessor).
+    double inputPasses = 1.0;
+    double foldedRows = 0.0;
+    if (const auto& sets = aggregate->GroupingSets(); !sets.empty()) {
+        auto sorted = sets;
+        for (auto& set : sorted) {
+            std::ranges::sort(set);
+        }
+        inputPasses = 0.0;
+        for (size_t i = 0; i < sorted.size(); ++i) {
+            bool folds = false;
+            for (size_t j = 0; j < sorted.size() && !folds; ++j) {
+                folds = j != i && std::ranges::includes(sorted[j], sorted[i])
+                    && (sorted[j].size() > sorted[i].size() || j < i);
+            }
+            inputPasses += folds ? 0.0 : 1.0;
+        }
+        foldedRows = inputPasses < static_cast<double>(sets.size()) ? rows : 0.0;
+    }
     outputStats->Cost = inputStats->Cost
-        + inputRows * inputPasses * std::max(OutputRowWidth(aggregate), 1.0);
+        + (inputRows * inputPasses + foldedRows) * std::max(OutputRowWidth(aggregate), 1.0);
 
     for (const auto& key : keys) {
         auto it = inputStats->ColumnStats.find(key);

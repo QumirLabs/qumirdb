@@ -339,7 +339,8 @@ bool ShouldUseSumRuns(
         BareColumnName(key), integer.Cast()->IsSigned());
 }
 
-// The rows a grouping-sets partial emits: one per input row and set.
+// A bound on the rows a grouping-sets partial emits: a set has at most one
+// group per input row.
 std::optional<uint64_t> GroupingSetsRows(const TAggregateOperator& aggregate)
 {
     const auto stats = aggregate.Input()->Stats_;
@@ -1168,7 +1169,8 @@ private:
 
     // A join, or a plain partial aggregate on its lanes, does too little work
     // per row to repay more output rowsets per producer lane (+8% on 8M rows
-    // into a 50-group aggregate): only a grouping-sets partial widens it.
+    // into a 50-group aggregate): only a grouping-sets partial widens it. With
+    // a table per set it still pays: without it q22 SF100 +24%, q67 SF100 +7%.
     size_t JoinPartitions(const TJoinOperator& join) const {
         const auto rows = RowsOnJoinLanes_.find(&join);
         return NScheduler::ChooseShufflePartitionCount(
@@ -1555,8 +1557,7 @@ private:
             *Types_, *Annotation_, *extInput, extKeys, aggregate.Aggs(),
             aggregate.EmptyInputGroups());
         spec.AggregateRowLayout = AggregateMayUseRowLayout(Settings_.Aggregate.Table, aggregate);
-        TKernelCompiler compiler(
-            KernelOptions(std::move(stage), execStageId));
+        TKernelCompiler compiler(KernelOptions(stage, execStageId));
         TAggregateKernelMeta meta = compiler.CompileAggregate(spec);
         auto outputType = ComputeAggregateOutputType(
             *Types_, childType, aggregate.GroupKeys(), aggregate.Aggs(), true,
@@ -1569,9 +1570,19 @@ private:
             *Types_, *Annotation_, AggregateInputType(outputType), merge->GroupKeys(), merge->Aggs(),
             aggregate.EmptyInputGroups());
         mergeSpec.AggregateRowLayout = AggregateMayUseRowLayout(Settings_.Aggregate.Table, *merge);
-        TAggregateKernelMeta mergeMeta = compiler.CompileAggregate(mergeSpec);
+        // browser_runtime.js keeps one table per grouping-sets stage and runs the
+        // kernel named "aggregate", so the merge kernel stays out of its bundle:
+        // out of the wasm and of the stage diagnostics the bundle carries.
+        auto mergeOptions = KernelOptions(std::move(stage), execStageId);
+        mergeOptions.Diagnostics = nullptr;
+        TAggregateKernelMeta mergeMeta = TKernelCompiler(std::move(mergeOptions)).CompileAggregate(mergeSpec);
         if (!SameFields(mergeSpec.OutputSchema, outputType)) {
             throw std::logic_error("grouping-sets merge must emit the rows it folds");
+        }
+        if (KernelSink_) {
+            auto& kernel = (*KernelSink_)[mergeMeta.Kernel];
+            kernel.Name = "aggregate.merge";
+            kernel.ExportArtifacts = false;
         }
         // The sets have no group estimates.
         const auto plan = PlanAggregateTable({}, meta, Settings_.Aggregate.Table);

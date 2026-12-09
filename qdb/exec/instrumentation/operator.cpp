@@ -77,7 +77,8 @@ void TOperatorInstrumentation::ObserveHash(
     HasHash = true;
     HasBuildMemory = true;
     Grow(side);
-    RowLayout = RowLayout || values[3] != 0;
+    const bool rowLayout = values[3] != 0;
+    RowLayout = RowLayout || rowLayout;
     const uint64_t capacity = values[1];
     const uint64_t rowRebuilds = values[4];
     if (Capacities_[side]) {
@@ -88,7 +89,7 @@ void TOperatorInstrumentation::ObserveHash(
         // own rebuilds: the move, then each growth of its entries. Initial
         // reservation is not a rehash.
         const bool wasSwiss = RowRebuilds_[side] == 0;
-        const uint64_t swissEnd = !RowLayout ? capacity
+        const uint64_t swissEnd = !rowLayout ? capacity
             : (wasSwiss ? static_cast<uint64_t>(values[5]) : 0);
         for (auto old = Capacities_[side]; old < swissEnd; old *= 2) {
             ++HashGrowthEvents;
