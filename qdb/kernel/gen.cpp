@@ -692,11 +692,11 @@ NQumir::NAst::TExprPtr KernelParamIdent(
     return ident;
 }
 
-// Contract: a kernel parameter is an identifier with Type set and a column reference never has
-// one, so create parameters only through KernelParamIdent and never type a column identifier.
+// A kernel parameter is a raw pointer and an SQL value never is, so a column reference stays
+// one even when annotation has typed it. Create parameters only through KernelParamIdent.
 bool IsKernelParamIdent(const NQumir::NAst::TIdentExpr& ident)
 {
-    return ident.Type != nullptr;
+    return NQumir::NAst::TMaybeType<NQumir::NAst::TPointerType>(ident.Type);
 }
 
 NQumir::NAst::TExprPtr ZeroValueExpr(

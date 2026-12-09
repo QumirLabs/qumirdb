@@ -108,9 +108,8 @@ std::vector<NQumir::NAst::TExprPtr> GenKeyOwnershipFunDecls(
 // StoredKey template type at dual-key call sites.
 NQumir::NAst::TExprPtr ZeroValueExpr(NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TTypePtr& type);
 
-// A reference to a kernel parameter (`__arena__`, `__regexes__`) inside an expression. The
-// type tells it from a column reference, which has none, so a column of the same name stays
-// a column.
+// A reference to a kernel parameter (`__arena__`, `__regexes__`) inside an expression. Its
+// pointer type tells it from a column reference, so a column of the same name stays a column.
 NQumir::NAst::TExprPtr KernelParamIdent(
     NQumir::NAst::TTypeFactory& types, const std::string& name, NQumir::TLocation loc);
 bool IsKernelParamIdent(const NQumir::NAst::TIdentExpr& ident);
