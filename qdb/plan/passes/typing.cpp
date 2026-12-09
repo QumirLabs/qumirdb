@@ -30,6 +30,7 @@
 namespace NQdb {
 
 using namespace NQumir::NAst;
+using namespace NQumir::NAst::NLiterals;
 
 namespace {
 
@@ -717,11 +718,109 @@ void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root, size_
     }
 }
 
+// The literal the parser writes for a quoted string; a CAST to VARCHAR is typed and stays one.
+const TStringLiteralExpr* QuotedLiteral(const TExprPtr& expr) {
+    auto cast = TMaybeNode<TCastExpr>(expr);
+    if (!cast) {
+        return nullptr;
+    }
+    auto target = TMaybeType<TNamedType>(cast.Cast()->Type);
+    auto literal = TMaybeNode<TStringLiteralExpr>(cast.Cast()->Operand);
+    return target && target.Cast()->Name == "StringView" && literal ? literal.Cast() : nullptr;
+}
+
+void CoerceToDate(
+    NQumir::NAst::TTypeFactory& types,
+    TExprPtr& operand,
+    const TExprPtr& other,
+    const TStructType& schema,
+    const NKernel::TAnnotationContext& context)
+{
+    const auto* literal = QuotedLiteral(operand);
+    if (!literal || !IsDateType(NKernel::AnnotateExprType(types, other, schema, context))) {
+        return;
+    }
+    auto date = ParseDateLiteral(types, operand->Location, literal->Value);
+    if (!date) {
+        throw NQumir::TError(operand->Location, date.error());
+    }
+    operand = std::move(*date);
+}
+
+void CoerceStringLiterals(
+    NQumir::NAst::TTypeFactory& types,
+    TExprPtr& expr,
+    const TStructType& schema,
+    const NKernel::TAnnotationContext& context)
+{
+    if (!expr) {
+        return;
+    }
+    for (auto& child : expr->MutableChildren()) {
+        CoerceStringLiterals(types, child, schema, context);
+    }
+    if (auto maybeBinary = TMaybeNode<TBinaryExpr>(expr)) {
+        auto binary = maybeBinary.Cast();
+        const TOperator op = binary->Operator;
+        if (op == "=="_op || op == "!="_op || op == "<"_op || op == "<="_op || op == ">"_op || op == ">="_op) {
+            CoerceToDate(types, binary->Left(), binary->Right(), schema, context);
+            CoerceToDate(types, binary->Right(), binary->Left(), schema, context);
+        }
+        return;
+    }
+    auto call = TMaybeNode<TCallExpr>(expr);
+    if (!call) {
+        return;
+    }
+    auto callee = TMaybeNode<TIdentExpr>(call.Cast()->Callee());
+    if (callee && callee.Cast()->Name == "qdb_in_list") {
+        auto args = call.Cast()->Args();
+        for (size_t i = 1; i < args.size(); ++i) {
+            CoerceToDate(types, args[i], args[0], schema, context);
+        }
+    }
+}
+
+// A join filter reads the columns of both inputs.
+const TStructType* JoinFilterSchema(NQumir::NAst::TTypeFactory& types, const TJoinOperator& join) {
+    auto fields = join.Left()->OutputColumns()->Fields;
+    const auto& right = join.Right()->OutputColumns()->Fields;
+    fields.insert(fields.end(), right.begin(), right.end());
+    return types.MakeStruct(std::move(fields));
+}
+
 } // namespace
 
 void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root) {
     size_t aliasCounter = 0;
     CoerceJoinKeys(types, root, aliasCounter);
+}
+
+void CoerceStringLiterals(
+    NQumir::NAst::TTypeFactory& types,
+    const TOperatorPtr& root,
+    const NKernel::TAnnotationContext& context)
+{
+    for (const auto& input : root->Inputs()) {
+        CoerceStringLiterals(types, input, context);
+    }
+    if (auto filter = TMaybeOp<TFilterOperator>(root)) {
+        CoerceStringLiterals(types, filter.Cast()->MutablePredicate(), *filter.Cast()->Input()->OutputColumns(), context);
+    } else if (auto project = TMaybeOp<TProjectOperator>(root)) {
+        for (auto& spec : project.Cast()->MutableProjections()) {
+            CoerceStringLiterals(types, spec.Expression, *project.Cast()->Input()->OutputColumns(), context);
+        }
+    } else if (auto aggregate = TMaybeOp<TAggregateOperator>(root)) {
+        for (auto& spec : aggregate.Cast()->MutableAggs()) {
+            CoerceStringLiterals(types, spec.Arg, *aggregate.Cast()->Input()->OutputColumns(), context);
+        }
+    } else if (auto window = TMaybeOp<TWindowOperator>(root)) {
+        for (auto& func : window.Cast()->MutableFunctions()) {
+            CoerceStringLiterals(types, func.Arg, *window.Cast()->Input()->OutputColumns(), context);
+        }
+    } else if (auto join = TMaybeOp<TJoinOperator>(root)) {
+        CoerceStringLiterals(types, join.Cast()->MutableFilter(), *JoinFilterSchema(types, *join.Cast()), context);
+    }
 }
 
 } // namespace NQdb

@@ -47,6 +47,7 @@ void OptimizeOne(
     AssignSourceAliases(types, plan); stage("AssignSourceAliases");
     QualifyColumns(types, plan); stage("QualifyColumns");
     AnnotateTypes(types, plan, options.Annotation);
+    CoerceStringLiterals(types, plan, options.Annotation); stage("CoerceStringLiterals");
     // Before inner-join flattening, so that a join narrowed to INNER joins its
     // inner region, where join ordering, pushdown and runtime filters apply.
     if (SimplifyOuterJoins(types, plan)) {
