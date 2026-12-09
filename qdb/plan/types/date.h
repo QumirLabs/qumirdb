@@ -2,12 +2,16 @@
 
 #include <qdb/plan/types/nullable.h>
 
+#include <qumir/location.h>
+#include <qumir/parser/ast.h>
 #include <qumir/parser/type.h>
 #include <qumir/parser/type_factory.h>
 
 #include <cstdint>
 #include <cstdio>
+#include <expected>
 #include <string>
+#include <string_view>
 
 namespace NQdb {
 
@@ -87,5 +91,12 @@ inline std::string FormatDate(int64_t days) {
         static_cast<long long>(year < 0 ? -year : year), month, day);
     return std::string(buf, static_cast<size_t>(size));
 }
+
+// A DATE constant: its day count, typed DATE.
+NQumir::NAst::TExprPtr MakeDateLiteral(NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, int32_t days);
+
+// The DATE constant of a date string, or the error PostgreSQL reports for an invalid one.
+std::expected<NQumir::NAst::TExprPtr, std::string> ParseDateLiteral(
+    NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, std::string_view text);
 
 } // namespace NQdb

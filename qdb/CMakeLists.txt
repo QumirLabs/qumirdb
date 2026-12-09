@@ -72,6 +72,7 @@ add_library(qumirdb
     plan/passes/cte_reuse.cpp
     plan/pipeline.cpp
     plan/plan_print.cpp
+    plan/types/date.cpp
     plan/types/type_text.cpp
     plan/build.cpp
     plan/sql_lowering.cpp

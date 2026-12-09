@@ -8,6 +8,7 @@
   "cases": {
     "output_types.sql": {"order": "ordered"},
     "date_difference.sql": {"order": "ordered"},
+    "string_literal_bounds.sql": {"order": "ordered"},
     "error_times_integer.sql": {"expect_error": true},
     "error_plus_double.sql": {"expect_error": true},
     "integer_day_operands.sql": {"order": "ordered"},

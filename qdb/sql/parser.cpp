@@ -696,12 +696,6 @@ NQumir::NAst::TExprPtr i32_literal(NQumir::NAst::TTypeFactory& types, TLocation 
     return ret;
 }
 
-NQumir::NAst::TExprPtr date_literal(NQumir::NAst::TTypeFactory& types, TLocation loc, int32_t days) {
-    auto ret = NQumir::MakeIntrusive<NQumir::NAst::TNumberExpr>(loc, static_cast<int64_t>(days), types);
-    ret->Type = MakeDateType(types);
-    return ret;
-}
-
 NQumir::NAst::TExprPtr cast(TLocation loc, NQumir::NAst::TExprPtr expr, NQumir::NAst::TTypePtr type) {
     return NQumir::MakeIntrusive<NQumir::NAst::TCastExpr>(loc, std::move(expr), std::move(type));
 }
@@ -1973,7 +1967,7 @@ NQumir::NAst::TExprPtr AddMonths(NQumir::NAst::TTypeFactory& types, TLocation lo
     auto dateNumber = NQumir::NAst::TMaybeNode<NQumir::NAst::TNumberExpr>(date);
     if (monthsNumber && dateNumber) {
         const int64_t n = monthsNumber.Cast()->IntValue;
-        return date_literal(types, loc, qdb_sql_date_add_months(
+        return MakeDateLiteral(types, loc, qdb_sql_date_add_months(
             static_cast<int32_t>(dateNumber.Cast()->IntValue), negate ? -n : n));
     }
     return cast(loc, call(loc, negate ? "qdb_date_sub_months" : "qdb_date_add_months", {date, months}),
@@ -2235,11 +2229,11 @@ TAstExprTask primary_expr(TParserContext& ctx) {
         }
         // TODO: constant functions should be expanded by Qumir constant folding,
         // not special-cased in the SQL parser.
-        int32_t days = 0;
-        if (!qdb_try_parse_date(AsStringView(value.Name), &days)) {
-            co_return Error(value, "invalid input syntax for type date: \"" + value.Name + "\"");
+        auto date = ParseDateLiteral(ctx.Types, loc, value.Name);
+        if (!date) {
+            co_return Error(value, date.error());
         }
-        co_return date_literal(ctx.Types, loc, days);
+        co_return *date;
     }
 
     // <interval_literal> ::= "INTERVAL" <string_literal> <unit>
