@@ -616,32 +616,6 @@ TEST(Cbo, CompositeKeyThroughAnEquatedColumn) {
 
 namespace {
 
-class TWidthSource final : public TMockSource {
-public:
-    TWidthSource(
-        std::vector<std::string> names,
-        std::vector<NQumir::NAst::TTypePtr> types,
-        uint64_t rows,
-        std::vector<uint64_t> ndvs)
-        : TMockSource(std::move(names), {}, std::move(types))
-        , Stats_(std::make_shared<TStats>())
-    {
-        Stats_->RowCount = rows;
-        for (size_t i = 0; i < Names.size(); ++i) {
-            auto column = std::make_shared<TStats::TColumnStats>();
-            column->Ndv = ndvs[i];
-            Stats_->ColumnStats[Names[i]] = std::move(column);
-        }
-    }
-
-    const TStatsPtr Stats() const override {
-        return Stats_;
-    }
-
-private:
-    TStatsPtr Stats_;
-};
-
 struct TWidthPlan {
     std::string Text;
     std::set<std::string> FirstPair;
@@ -666,9 +640,9 @@ TWidthPlan PlanWithPayload(size_t payloadColumns, bool demandPayload) {
             select += ", a." + name;
         }
     }
-    TWidthSource a(std::move(aNames), std::move(aTypes), 100, std::move(aNdvs));
-    TWidthSource b({"a_id", "c_id"}, {integer, integer}, 1000, {100, 1000});
-    TWidthSource c({"id", "payload"}, {integer, string}, 1000, {1000, 1000});
+    TNdvMockSource a(std::move(aNames), std::move(aTypes), 100, std::move(aNdvs));
+    TNdvMockSource b({"a_id", "c_id"}, {integer, integer}, 1000, {100, 1000});
+    TNdvMockSource c({"id", "payload"}, {integer, string}, 1000, {1000, 1000});
     std::map<std::string, ITable*> sources{{"a", &a}, {"b", &b}, {"c", &c}};
     std::istringstream sql(select
         + " from a, b, c where a.id = b.a_id and b.c_id = c.id");

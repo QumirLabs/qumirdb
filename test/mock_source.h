@@ -158,4 +158,31 @@ private:
     }
 };
 
+// A mock table whose statistics give the planner a row count and per-column NDVs.
+class TNdvMockSource final : public TMockSource {
+public:
+    TNdvMockSource(
+        std::vector<std::string> names,
+        std::vector<NQumir::NAst::TTypePtr> types,
+        uint64_t rows,
+        std::vector<uint64_t> ndvs)
+        : TMockSource(std::move(names), {}, std::move(types))
+        , Stats_(std::make_shared<TStats>())
+    {
+        Stats_->RowCount = rows;
+        for (size_t i = 0; i < Names.size(); ++i) {
+            auto column = std::make_shared<TStats::TColumnStats>();
+            column->Ndv = ndvs[i];
+            Stats_->ColumnStats[Names[i]] = std::move(column);
+        }
+    }
+
+    const TStatsPtr Stats() const override {
+        return Stats_;
+    }
+
+private:
+    TStatsPtr Stats_;
+};
+
 } // namespace NQdb

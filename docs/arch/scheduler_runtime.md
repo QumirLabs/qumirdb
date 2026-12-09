@@ -344,8 +344,8 @@ and the last view downstream is released.
 
 The spool is still a pipeline breaker: no reference starts before the whole
 definition is written, while inlined copies run concurrently and can receive
-their own pushed filters. `ChooseCteReuse` weighs recomputation against spool
-traffic only.
+their own pushed filters. `ChooseCteReuse` weighs recomputation, cut by the
+runtime filters the inlined copies would get, against spool traffic.
 
 ## JavaScript/WASM Runtime Boundary
 

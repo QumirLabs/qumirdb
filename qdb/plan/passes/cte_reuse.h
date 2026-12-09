@@ -41,8 +41,12 @@ void PushConsumerPredicatesIntoDefinitions(
     const NKernel::TAnnotationContext& context,
     TConstFolder& folder);
 
-// >=2 references -> Materialize, else Inline.
-TCteReuseDecisions ChooseCteReuse(const TCteUsageMap& usage);
+// Cost-based: a definition referenced once is inlined; a shared one is
+// materialized unless re-running it per reference is cheaper. With
+// `runtimeFilters`, an inlined reference is costed under the most selective
+// runtime filter that a join of `main` or of a definition would place on it.
+TCteReuseDecisions ChooseCteReuse(
+    const TOperatorPtr& main, const TCteUsageMap& usage, bool runtimeFilters);
 
 // Realizes each TCteRef per its decision: Inline splices a private clone,
 // Materialize leaves a TCteConsumer sharing one TCteMaterialization.

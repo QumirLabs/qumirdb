@@ -5,11 +5,14 @@
 #include <qdb/plan/passes/equijoin.h>
 #include <qdb/plan/passes/estimate_stats.h>
 #include <qdb/plan/passes/predicate_requirements.h>
+#include <qdb/plan/passes/runtime_filters.h>
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/project.h>
 
+#include <algorithm>
 #include <cassert>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -153,6 +156,59 @@ double OutputBytes(const TCteDefinition& def, const std::unordered_set<std::stri
     return rows * width;
 }
 
+// The cost of `op` when a runtime filter keeps `pass` of the rows that leave
+// `targets`: an operator above a target does its own work for those rows only,
+// the rest runs in full. Nullopt when no target is below `op`.
+std::optional<double> FilteredCost(
+    const TOperatorPtr& op, const std::vector<TOperatorPtr>& targets, double pass)
+{
+    if (!op->Stats_) {
+        return std::nullopt;
+    }
+    if (std::ranges::find(targets, op) != targets.end()) {
+        return op->Stats_->Cost;
+    }
+    double inputs = 0.0;
+    double filteredInputs = 0.0;
+    bool reached = false;
+    for (const auto& input : op->Inputs()) {
+        const double full = input->Stats_ ? input->Stats_->Cost : 0.0;
+        const auto filtered = FilteredCost(input, targets, pass);
+        inputs += full;
+        filteredInputs += filtered.value_or(full);
+        reached |= filtered.has_value();
+    }
+    if (!reached) {
+        return std::nullopt;
+    }
+    return filteredInputs + pass * std::max(0.0, op->Stats_->Cost - inputs);
+}
+
+// A runtime filter reaches an inlined copy at its deepest placement. A spool
+// must be complete before a consumer's filter applies, so it never gets one.
+double InlinedCopyCost(const TCteDefinition& def, const std::optional<TRuntimeFilterReach>& reach) {
+    const double cost = def.Plan->Stats_->Cost;
+    if (!reach) {
+        return cost;
+    }
+    const auto targets = DeepestRuntimeFilterTargets(def.Plan, reach->ProbeKeys);
+    return FilteredCost(def.Plan, targets, reach->PassFraction).value_or(cost);
+}
+
+// The references to each definition, each with the plan root that holds it.
+using TReferences = std::unordered_map<
+    TCteDefinition*, std::vector<std::pair<TOperatorPtr, const IOperator*>>>;
+
+void CollectReferences(const TOperatorPtr& root, const TOperatorPtr& op, TReferences& out) {
+    if (auto maybeRef = TMaybeOp<TCteRef>(op)) {
+        out[maybeRef.Cast()->Def().get()].emplace_back(root, op.Get());
+        return;
+    }
+    for (const auto& input : op->Inputs()) {
+        CollectReferences(root, input, out);
+    }
+}
+
 // Inline re-executes the definition per reference; materialize runs it once and
 // pays spool traffic (one write + one read per consumer). Pick whichever is
 // cheaper. Without a cost estimate keep the safe reuse rule (materialize).
@@ -162,7 +218,9 @@ double OutputBytes(const TCteDefinition& def, const std::unordered_set<std::stri
 // (inlining a parent multiplies how often its dependencies run) and the reverse
 // (materializing a dependency lowers a parent's real cost). A later pass can
 // compute effective multiplicity and recompute decisions dependency-aware.
-ECteReuseMode ChooseMode(const TCteDefinition& def, const TCteUsageInfo& usage) {
+ECteReuseMode ChooseMode(const TCteDefinition& def, const TCteUsageInfo& usage,
+    const std::vector<double>& copyCosts)
+{
     if (usage.StaticRefCount < 2) {
         return ECteReuseMode::Inline;
     }
@@ -172,7 +230,10 @@ ECteReuseMode ChooseMode(const TCteDefinition& def, const TCteUsageInfo& usage) 
     }
     const double n = static_cast<double>(usage.StaticRefCount);
     const double bytes = OutputBytes(def, usage.RequiredOutputs);
-    const double inlineCost = n * stats->Cost;
+    double inlineCost = 0.0;
+    for (size_t i = 0; i < usage.StaticRefCount; ++i) {
+        inlineCost += i < copyCosts.size() ? copyCosts[i] : stats->Cost;
+    }
     const double materializeCost = stats->Cost
         + bytes * (SpoolWriteCostPerByte + n * SpoolReadCostPerByte);
     return materializeCost < inlineCost
@@ -268,14 +329,29 @@ void PushConsumerPredicatesIntoDefinitions(
     }
 }
 
-TCteReuseDecisions ChooseCteReuse(const TCteUsageMap& usage) {
+TCteReuseDecisions ChooseCteReuse(
+    const TOperatorPtr& main, const TCteUsageMap& usage, bool runtimeFilters)
+{
+    TReferences references;
+    if (runtimeFilters) {
+        CollectReferences(main, main, references);
+        for (const auto& def : CollectCteDefinitions(main)) {
+            CollectReferences(def->Plan, def->Plan, references);
+        }
+    }
     TCteReuseDecisions decisions;
     for (const auto& [def, info] : usage) {
         if (info.StaticRefCount == 0) {
             throw std::runtime_error("cte reuse: definition recorded with no references");
         }
+        std::vector<double> copyCosts;
+        if (info.StaticRefCount > 1 && def->Plan && def->Plan->Stats_) {
+            for (const auto& [root, ref] : references[def]) {
+                copyCosts.push_back(InlinedCopyCost(*def, ExpectedRuntimeFilterReach(root, *ref)));
+            }
+        }
         decisions.emplace(def, TCteReuseDecision{
-            .Mode = ChooseMode(*def, info),
+            .Mode = ChooseMode(*def, info, copyCosts),
             .RequiredOutputs = info.RequiredOutputs,
         });
     }

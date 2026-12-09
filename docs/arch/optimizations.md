@@ -637,6 +637,17 @@ estimate. See [late_materialization.md](late_materialization.md).
 Cost-based: a definition used once (or cheap enough to recompute) is inlined,
 otherwise it stays a materialized `cte-ref` shared by consumers.
 
+Each inlined copy is costed under the most selective runtime filter that an
+enclosing join would place on the reference (section 4.6): the work above the
+filter's deepest placement inside the copy shrinks to the rows the filter
+keeps. A spool gets no such filter, because it is complete before any
+reference reads it. This extends the per-reference costing of
+[El-Helw et al., "Optimization of Common Table Expressions in MPP Database
+Systems" (PVLDB 8(12), 2015)](https://doi.org/10.14778/2824032.2824068), where
+an inlined copy can use the predicates of its own context, to predicates that
+exist only at run time ([Ives and Taylor, "Sideways Information Passing for
+Push-Style Query Processing" (ICDE 2008)](https://doi.org/10.1109/ICDE.2008.4497486)).
+
 ```sql
 WITH w AS (SELECT a, c FROM t) SELECT w.a FROM w, u WHERE w.a = u.a AND w.c > 20;
 ```

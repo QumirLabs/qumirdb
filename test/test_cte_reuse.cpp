@@ -14,6 +14,7 @@
 #include <qdb/plan/passes/qualify_columns.h>
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/pipeline.h>
+#include <qdb/plan/plan_print.h>
 #include <qdb/sql/parser.h>
 
 #include <qumir/parser/core/printer.h>
@@ -155,7 +156,7 @@ TEST(CteReuse, RefcountDecidesMode) {
     usage[single.get()].StaticRefCount = 1;
     usage[shared.get()].StaticRefCount = 3;
 
-    auto decisions = ChooseCteReuse(usage);
+    auto decisions = ChooseCteReuse(nullptr, usage, false);
     EXPECT_EQ(decisions.at(single.get()).Mode, ECteReuseMode::Inline);
     EXPECT_EQ(decisions.at(shared.get()).Mode, ECteReuseMode::Materialize);
 }
@@ -196,7 +197,8 @@ TEST(CteReuse, ApplyRemovesEveryCteRef) {
     auto plan = BuildSqlPlan(
         "WITH x AS (SELECT a FROM t) SELECT p.a FROM x p JOIN x q ON p.a = q.a", tables);
     auto usage = Analyze(plan);
-    auto resolved = ApplyCteReuse(TestTypes(), std::move(plan), ChooseCteReuse(usage));
+    auto decisions = ChooseCteReuse(plan, usage, true);
+    auto resolved = ApplyCteReuse(TestTypes(), std::move(plan), decisions);
     EXPECT_FALSE(ContainsCteRef(resolved));
 }
 
@@ -210,7 +212,8 @@ TEST(CteReuse, MaterializeNarrowsSpoolAndSourceToDemand) {
     auto plan = BuildSqlPlan(
         "WITH x AS (SELECT a, b FROM t) SELECT p.a FROM x p JOIN x q ON p.a = q.a", tables);
     auto usage = Analyze(plan);
-    auto resolved = ApplyCteReuse(TestTypes(), std::move(plan), ChooseCteReuse(usage));
+    auto decisions = ChooseCteReuse(plan, usage, true);
+    auto resolved = ApplyCteReuse(TestTypes(), std::move(plan), decisions);
 
     auto consumers = FindConsumers(resolved);
     ASSERT_EQ(consumers.size(), 2u);
@@ -235,7 +238,8 @@ TEST(CteReuse, BoundaryProjectionNarrowsUnionSpool) {
         "WITH x AS (SELECT a, b FROM t UNION ALL SELECT a, b FROM t) "
         "SELECT p.a FROM x p JOIN x q ON p.a = q.a", tables);
     auto usage = Analyze(plan);
-    auto resolved = ApplyCteReuse(TestTypes(), std::move(plan), ChooseCteReuse(usage));
+    auto decisions = ChooseCteReuse(plan, usage, true);
+    auto resolved = ApplyCteReuse(TestTypes(), std::move(plan), decisions);
 
     auto consumers = FindConsumers(resolved);
     ASSERT_EQ(consumers.size(), 2u);
@@ -252,7 +256,8 @@ TEST(CteReuse, AggregateOutputPruningDropsOnlyUnusedAggregate) {
         "WITH x AS (SELECT a, count(*) AS c, sum(b) AS s FROM t GROUP BY a) "
         "SELECT p.a, p.c FROM x p JOIN x q ON p.a = q.a", tables);
     auto usage = Analyze(plan);
-    auto resolved = ApplyCteReuse(TestTypes(), std::move(plan), ChooseCteReuse(usage));
+    auto decisions = ChooseCteReuse(plan, usage, true);
+    auto resolved = ApplyCteReuse(TestTypes(), std::move(plan), decisions);
 
     auto consumers = FindConsumers(resolved);
     ASSERT_FALSE(consumers.empty());
@@ -275,7 +280,8 @@ TEST(CteReuse, AggregateOutputPruningKeepsHavingAggregate) {
         "GROUP BY a HAVING count(*) > 1) "
         "SELECT p.a FROM x p JOIN x q ON p.a = q.a", tables);
     auto usage = Analyze(plan);
-    auto resolved = ApplyCteReuse(TestTypes(), std::move(plan), ChooseCteReuse(usage));
+    auto decisions = ChooseCteReuse(plan, usage, true);
+    auto resolved = ApplyCteReuse(TestTypes(), std::move(plan), decisions);
 
     auto consumers = FindConsumers(resolved);
     ASSERT_FALSE(consumers.empty());
@@ -307,11 +313,11 @@ TEST(CteReuse, CostBasedReuseDecision) {
 
     setCost(100.0);
     EXPECT_EQ(
-        ChooseCteReuse(usage).at(defs[0].get()).Mode, ECteReuseMode::Inline);
+        ChooseCteReuse(plan, usage, true).at(defs[0].get()).Mode, ECteReuseMode::Inline);
 
     setCost(10'000'000.0);
     EXPECT_EQ(
-        ChooseCteReuse(usage).at(defs[0].get()).Mode, ECteReuseMode::Materialize);
+        ChooseCteReuse(plan, usage, true).at(defs[0].get()).Mode, ECteReuseMode::Materialize);
 }
 
 // The union keeps the definition's four-column output (branch pruning can't
@@ -336,7 +342,31 @@ TEST(CteReuse, CostBasedUsesNarrowedSpoolBytes) {
     defs[0]->Plan->Stats_->Cost = 50'000.0;
 
     EXPECT_EQ(
-        ChooseCteReuse(usage).at(defs[0].get()).Mode, ECteReuseMode::Materialize);
+        ChooseCteReuse(plan, usage, true).at(defs[0].get()).Mode, ECteReuseMode::Materialize);
+}
+
+// The self-join is costly to run twice, but the selective dimension's runtime
+// filter reaches each inlined copy at its source; a spool would get none.
+TEST(CteReuse, RuntimeFilterOnReferencesFavorsInline) {
+    auto integer = TestTypes().MakeInteger();
+    NQdb::TNdvMockSource t({"o", "w"}, {integer, integer}, 1'000'000, {100'000, 10});
+    NQdb::TNdvMockSource d({"k", "f"}, {integer, integer}, 1'000, {1'000, 100});
+    std::map<std::string, ITable*> tables = {{"t", &t}, {"d", &d}};
+    const std::string sql =
+        "WITH x AS (SELECT p.o FROM t p JOIN t q ON p.o = q.o WHERE p.w <> q.w) "
+        "SELECT d.k FROM d WHERE d.f = 1 "
+        "AND d.k IN (SELECT o FROM x) AND d.k IN (SELECT o FROM x)";
+
+    for (const bool runtimeFilters : {false, true}) {
+        auto plan = BuildSqlPlan(sql, tables);
+        ApplyPlanPasses(TestTypes(), plan, {
+            .EnableRuntimeFilters = runtimeFilters,
+            .Annotation = TestAnnotation(),
+        });
+        std::ostringstream text;
+        PrintPlanTreeWithCtes(text, plan);
+        EXPECT_EQ(FindConsumers(plan).empty(), runtimeFilters) << text.str();
+    }
 }
 
 // Every reference filters b, so their disjunction (deduped to b = 1) is pushed

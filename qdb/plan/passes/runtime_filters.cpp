@@ -65,6 +65,8 @@ struct TFilterDecision {
     EJoinFilterSide BuildSide;
     TConsumerPlacement Targets;
     double Benefit = 0.0;
+    // Estimated from key NDVs; unknown for the filtered-build fallback.
+    std::optional<double> PassFraction;
 };
 
 std::vector<TConsumerPlacement> PlacementCandidates(
@@ -340,7 +342,8 @@ std::optional<TFilterDecision> ChooseRuntimeFilter(
             decision = TFilterDecision{
                 .BuildSide = side,
                 .Targets = std::move(placement->Targets),
-                .Benefit = placement->Benefit};
+                .Benefit = placement->Benefit,
+                .PassFraction = buildKey ? passFraction : std::nullopt};
         }
     };
     if (allowRight && leftNdv && rightNdv) {
@@ -832,6 +835,53 @@ void PlaceRuntimeFilterConsumers(const TOperatorPtr& root) {
     auto candidates = PlacementCandidates(probe,
         ProbeKeys(*join.Cast(), filter.BuildSide));
     AttachPlacement(candidates.back(), filter.Id);
+}
+
+namespace {
+
+void CollectRuntimeFilterReach(const TOperatorPtr& node, const IOperator& input,
+    std::optional<TRuntimeFilterReach>& best)
+{
+    if (auto join = TMaybeOp<TJoinOperator>(node)) {
+        const auto decision = ChooseRuntimeFilter(*join.Cast(), false);
+        if (decision && decision->PassFraction
+            && (!best || *decision->PassFraction < best->PassFraction)) {
+            for (const auto& placement : PlacementCandidates(
+                    ProbeInput(*join.Cast(), decision->BuildSide),
+                    ProbeKeys(*join.Cast(), decision->BuildSide))) {
+                for (const auto& target : placement) {
+                    if (target.Operator.Get() == &input) {
+                        best = TRuntimeFilterReach{
+                            .PassFraction = *decision->PassFraction,
+                            .ProbeKeys = target.ProbeKeys};
+                    }
+                }
+            }
+        }
+    }
+    for (const auto& child : node->Inputs()) {
+        CollectRuntimeFilterReach(child, input, best);
+    }
+}
+
+} // namespace
+
+std::optional<TRuntimeFilterReach> ExpectedRuntimeFilterReach(
+    const TOperatorPtr& root, const IOperator& input)
+{
+    std::optional<TRuntimeFilterReach> best;
+    CollectRuntimeFilterReach(root, input, best);
+    return best;
+}
+
+std::vector<TOperatorPtr> DeepestRuntimeFilterTargets(
+    const TOperatorPtr& op, const std::vector<std::string>& probeKeys)
+{
+    std::vector<TOperatorPtr> targets;
+    for (const auto& target : PlacementCandidates(op, probeKeys).back()) {
+        targets.push_back(target.Operator);
+    }
+    return targets;
 }
 
 std::vector<TRuntimeFilterScanKey> RuntimeFilterScanKeys(

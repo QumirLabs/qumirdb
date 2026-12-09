@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,23 @@ void AttachRuntimeFilters(
 // Place consumers for hand-written or parsed emit-filter plans that do not
 // already carry a use-filter annotation. Idempotent during lowering.
 void PlaceRuntimeFilterConsumers(const TOperatorPtr& root);
+
+// A runtime filter that a join would publish and could place on an operator's
+// output: the share of its rows the filter keeps and the keys it tests there.
+struct TRuntimeFilterReach {
+    double PassFraction = 1.0;
+    std::vector<std::string> ProbeKeys;
+};
+
+// The most selective filter that a join in `root` would publish and could place
+// on the output of `input`, by the NDV estimates of AttachRuntimeFilters.
+std::optional<TRuntimeFilterReach> ExpectedRuntimeFilterReach(
+    const TOperatorPtr& root, const IOperator& input);
+
+// The operators that the deepest placement of a filter on `probeKeys` of the
+// output of `op` would filter.
+std::vector<TOperatorPtr> DeepestRuntimeFilterTargets(
+    const TOperatorPtr& op, const std::vector<std::string>& probeKeys);
 
 // A file column of a source whose values a runtime filter's probe key Key carries.
 struct TRuntimeFilterScanKey {
