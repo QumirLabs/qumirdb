@@ -1202,7 +1202,8 @@ private:
 
         fs::path rel = fs::path(uriPath).lexically_normal();
         const auto relStr = rel.generic_string();
-        if (relStr.find("..") != std::string::npos) {
+        // "//etc/hosts" leaves an absolute path, and base / absolute drops the base.
+        if (rel.is_absolute() || relStr.find("..") != std::string::npos) {
             response.SetStatus(404);
             co_await SendText(response, "Not Found", "text/plain; charset=utf-8");
             co_return;
