@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <unordered_map>
@@ -498,6 +499,7 @@ void TParquetFileData::LoadRowGroupRanges()
                         range.MinValue = std::bit_cast<uint64_t>(lo);
                         range.MaxValue = std::bit_cast<uint64_t>(hi);
                         range.HasBounds = true;
+                        range.I64Bounds = true;
                     }
                     break;
                 }
@@ -513,6 +515,7 @@ void TParquetFileData::LoadRowGroupRanges()
                         range.MinValue = std::bit_cast<uint64_t>(lo);
                         range.MaxValue = std::bit_cast<uint64_t>(hi);
                         range.HasBounds = true;
+                        range.I64Bounds = true;
                     }
                     break;
                 }
@@ -529,6 +532,7 @@ void TParquetFileData::LoadRowGroupRanges()
                         range.MinValue = lo;
                         range.MaxValue = hi;
                         range.HasBounds = true;
+                        range.I64Bounds = true;
                     }
                     break;
                 }
@@ -580,6 +584,8 @@ void TParquetFileData::LoadRowGroupRanges()
                         range.MinValue = static_cast<unsigned __int128>(bounds->first);
                         range.MaxValue = static_cast<unsigned __int128>(bounds->second);
                         range.HasBounds = true;
+                        range.I64Bounds = bounds->first >= std::numeric_limits<int64_t>::min()
+                            && bounds->second <= std::numeric_limits<int64_t>::max();
                     }
                     break;
                 }
@@ -1013,6 +1019,23 @@ bool TParquetFile::HasOrderedIntegerRanges(std::string_view column, bool isSigne
         ++nonemptyGroups;
     }
     return nonemptyGroups >= 2;
+}
+
+bool TParquetFile::MayContainIntegers(int rowGroup, std::string_view column, int64_t min, int64_t max) const
+{
+    const auto field = std::ranges::find(Data_->FileNames, column);
+    if (field == Data_->FileNames.end() || rowGroup < 0
+        || static_cast<size_t>(rowGroup) >= Data_->RowGroupRanges.size())
+    {
+        return true;
+    }
+    const auto& range = Data_->RowGroupRanges[static_cast<size_t>(rowGroup)][field - Data_->FileNames.begin()];
+    if (!range.HasBounds || !range.I64Bounds) {
+        return true;
+    }
+    const auto lo = static_cast<int64_t>(static_cast<uint64_t>(range.MinValue));
+    const auto hi = static_cast<int64_t>(static_cast<uint64_t>(range.MaxValue));
+    return lo <= max && min <= hi;
 }
 
 std::vector<NScheduler::TScanRowGroup> TParquetFile::ScanRowGroups(

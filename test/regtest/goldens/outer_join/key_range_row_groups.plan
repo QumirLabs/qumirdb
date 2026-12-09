@@ -1,0 +1,34 @@
+union-all
+├─ project (kind, a, b)
+│  └─ project (kind, a, b)
+│     └─ join left [c.ck = o.ok] emit-filter 1 from left
+│        ├─ filter (== |c.grp| 1)
+│        │  └─ source c AS c row-groups (== |c.grp| 1)
+│        └─ source o AS o use-filter 1 keys=[o.ok]
+├─ project (kind, cv, ov)
+│  └─ project (kind, cv, ov)
+│     └─ join left [c_1.ck = o_1.ok] emit-filter 2 from left
+│        ├─ filter (== |c_1.grp| 4)
+│        │  └─ source c AS c_1 row-groups (== |c_1.grp| 4)
+│        └─ source o AS o_1 use-filter 2 keys=[o_1.ok]
+├─ project (kind, col1, col2)
+│  └─ project (kind, col1, col2)
+│     └─ aggregate keys=[__group__] aggs=[count_0=count, sum_0=sum]
+│        └─ project (o_2.ov, __group__)
+│           └─ join inner [c_2.ck = o_2.ok] emit-filter 3 from left
+│              ├─ filter (== |c_2.grp| 3)
+│              │  └─ source c AS c_2 row-groups (== |c_2.grp| 3)
+│              └─ source o AS o_2 use-filter 3 keys=[o_2.ok]
+├─ project (kind, ok, ov)
+│  └─ project (kind, ok, ov)
+│     └─ join left_semi [o_3.ok = __qdb_in__ck] emit-filter 4 from right
+│        ├─ source o AS o_3 use-filter 4 keys=[o_3.ok]
+│        └─ project (__qdb_in__ck)
+│           └─ filter (== |c_3.grp| 1)
+│              └─ source c AS c_3 row-groups (== |c_3.grp| 1)
+└─ project (kind, ok, ov)
+   └─ project (kind, ok, ov)
+      └─ join left_anti [o_4.ok = c_4.ck]
+         ├─ source o AS o_4
+         └─ filter (== |c_4.grp| 1)
+            └─ source c AS c_4 row-groups (== |c_4.grp| 1)

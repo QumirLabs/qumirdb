@@ -53,6 +53,7 @@
     "simplify_case_keeps_left.sql": {"order": "unordered", "execute": true},
     "simplify_in_item_keeps_left.sql": {"order": "unordered", "execute": true},
     "key_transfer.sql": {"order": "ordered"},
-    "implied_equality_left_join.sql": {"order": "unordered", "execute": true}
+    "implied_equality_left_join.sql": {"order": "unordered", "execute": true},
+    "key_range_row_groups.sql": {"order": "unordered"}
   }
 }

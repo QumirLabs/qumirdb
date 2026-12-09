@@ -111,16 +111,37 @@ struct TSinkWriterNode {
 
 // The lanes of one scan that run in one graph put their morsels into one
 // queue, and each lane reads the morsels it takes from there.
+// A runtime filter whose key range skips the row groups of a scan's morsels
+// that Column's statistics show outside it.
+struct TScanRuntimeFilterSpec {
+    uint32_t Filter = 0;
+    // The position of the column's key among the filter's join keys.
+    uint32_t Key = 0;
+    std::string Column;
+
+    bool operator==(const TScanRuntimeFilterSpec&) const = default;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.Filter);
+        v(self.Key);
+        v(self.Column);
+    }
+};
+
 struct TScanMorselsSpec {
     // Query-scoped: the lanes of one scan share it.
     uint32_t Queue = 0;
     // Morsel i of the lane is RowGroups[Ends[i - 1], Ends[i]).
     std::vector<uint32_t> Ends;
+    // The lanes of one scan list the same filters.
+    std::vector<TScanRuntimeFilterSpec> RuntimeFilters;
 
     void Fields(this auto& self, auto& v)
     {
         v(self.Queue);
         v(self.Ends);
+        v(self.RuntimeFilters);
     }
 };
 
@@ -361,6 +382,8 @@ struct THashShuffleNode {
     bool UseInputHash = false;
     // The runtime filter this build lane publishes a partial into.
     std::optional<uint32_t> ProducedFilter;
+    // The partial carries key ranges, from the key-range entry of the join hash.
+    bool KeyRanges = false;
 
     void Fields(this auto& self, auto& v)
     {
@@ -374,6 +397,7 @@ struct THashShuffleNode {
         v(self.TargetOutputBatchBytes);
         v(self.UseInputHash);
         v(self.ProducedFilter);
+        v(self.KeyRanges);
     }
 };
 
@@ -806,7 +830,8 @@ void AppendRuntimeFilterBindings(
 // Builds the task of one node; port connections index `connections`. The
 // lowerer builds the tasks of these kinds through this too. A runtime filter
 // task stays unbound until BindRuntimeFilterTask, a runtime filter sink until
-// TRuntimeFilterSinkTask::BindNode. Throws std::runtime_error on an invalid body.
+// TRuntimeFilterSinkTask::BindNode, a scan's runtime filters until
+// BindScanRuntimeFilters. Throws std::runtime_error on an invalid body.
 std::unique_ptr<ITask> MakeNodeTask(
     const TNodeBody& body, const std::vector<IConnection*>& connections, TNodeTaskContext& context);
 
@@ -814,6 +839,10 @@ std::unique_ptr<ITask> MakeNodeTask(
 // graph node `task` that holds it. Throws std::runtime_error on an invalid record.
 void BindRuntimeFilterTask(
     const TRuntimeFilterNode& node, TTaskNode& task, const TNodeTaskContext& context);
+
+// Adds the runtime filters of a scan lane, which MakeNodeTask leaves out, to
+// the morsel queue of its scan.
+void BindScanRuntimeFilters(const TParquetScanNode& node, const TNodeTaskContext& context);
 
 // Builds an unsealed graph: node i has ExecutionSlot i. Remote source and sink
 // tasks, runtime filter and CTE sources and sinks among them, have empty code,

@@ -355,6 +355,14 @@ std::unique_ptr<ITask> MakeHashShuffleTask(
     if (node.ProducedFilter) {
         code->ProducedFilter = RuntimeFilterProducerAt(context, *node.ProducedFilter);
     }
+    if (node.KeyRanges) {
+        const auto* hash = std::get_if<TJoinHashPlanData>(&node.Hash);
+        if (!node.ProducedFilter || !hash) {
+            Invalid("key ranges need a produced filter and a join hash");
+        }
+        code->KeyRange = BindJoinKeyRange(SlotAt(context, hash->Kernel), hash->KeyColumns);
+        code->KeyRangeKeys = hash->KeyColumns.size();
+    }
     code->UseInputHash = node.UseInputHash;
     code->Routes = node.Routes;
     return std::make_unique<THashShuffleTask>(
@@ -676,6 +684,20 @@ void AppendRuntimeFilterBindings(
     }
 }
 
+void BindScanRuntimeFilters(const TParquetScanNode& node, const TNodeTaskContext& context)
+{
+    if (!node.Morsels) {
+        return;
+    }
+    for (const auto& filter : node.Morsels->RuntimeFilters) {
+        context.ScanMorselQueues.at(node.Morsels->Queue)->AddRuntimeFilter({
+            .Probe = RuntimeFilterAt(context, filter.Filter).Probe,
+            .Key = filter.Key,
+            .Column = filter.Column,
+        });
+    }
+}
+
 void BindRuntimeFilterTask(
     const TRuntimeFilterNode& node, TTaskNode& task, const TNodeTaskContext& context)
 {
@@ -748,6 +770,8 @@ std::unique_ptr<TTaskGraph> MaterializeGraph(
     for (size_t i = 0; i < spec.Nodes.size(); ++i) {
         if (const auto* filter = std::get_if<TRuntimeFilterNode>(&spec.Nodes[i].Body)) {
             BindRuntimeFilterTask(*filter, *nodes[i], context);
+        } else if (const auto* scan = std::get_if<TParquetScanNode>(&spec.Nodes[i].Body)) {
+            BindScanRuntimeFilters(*scan, context);
         } else if (std::holds_alternative<TRuntimeFilterSinkNode>(spec.Nodes[i].Body)) {
             static_cast<TRuntimeFilterSinkTask*>(nodes[i]->Task)->BindNode(*nodes[i]);
         }

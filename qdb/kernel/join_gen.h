@@ -179,6 +179,17 @@ NQumir::NAst::TExprPtr GenJoinHashEntrypointAst(
     const std::string& funcName,
     NQumir::NAst::TTypePtr rowSetType);
 
+// The key-range entry of a runtime filter's build lanes (key_range.oz): widens
+// one (min, max) i64 pair per key by the batch's keys, a DECIMAL by its
+// unscaled values; a key that is not an integer of at most 64 bits, u64
+// excluded, is unbounded.
+NQumir::NAst::TExprPtr GenJoinKeyRangeAst(
+    NQumir::NAst::TTypeFactory& types,
+    const TJoinKeyDescriptor& key,
+    const std::string& funcName,
+    NQumir::NAst::TTypePtr columnType,
+    NQumir::NAst::TTypePtr rowSetType);
+
 // Generates the rh_hash / rh_key_equal overloads for the join key type, reusing
 // the aggregation key-ops generator (GenKeyOperationFunDecls).
 std::vector<NQumir::NAst::TExprPtr> GenJoinKeyOpsFunDecls(NQumir::NAst::TTypeFactory& types, const TJoinKeyDescriptor& key);

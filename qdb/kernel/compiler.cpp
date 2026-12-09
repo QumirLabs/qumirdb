@@ -2902,7 +2902,7 @@ TCrossJoinKernels BindCrossJoinKernels(
 }
 
 TJoinHashKernels TKernelCompiler::CompileJoinHash(
-    const NKernel::TOperatorKernelSpec& spec)
+    const NKernel::TOperatorKernelSpec& spec, bool keyRanges)
 {
     auto& types = *Types_;
     using namespace NQumir::NAst;
@@ -2921,15 +2921,8 @@ TJoinHashKernels TKernelCompiler::CompileJoinHash(
         throw NQumir::TError("CompileJoinHash: input schemas must be structs");
     }
 
-    std::vector<std::pair<std::string, std::string>> keys;
-    keys.reserve(spec.JoinKeys.size());
-    for (const auto& key : spec.JoinKeys) {
-        keys.emplace_back(key.Left.Name, key.Right.Name);
-    }
-    const auto keyDesc = NKernel::BuildJoinKeyDescriptor(
-        types, *leftType.Cast(),
-        *rightType.Cast(),
-        keys);
+    // The key ranges need each key's NULL-safe flag.
+    const auto keyDesc = JoinKeyDescriptorOf(types, *leftType.Cast(), *rightType.Cast(), JoinKeysOf(spec));
 
     auto columnType = QumirDbNamedType(types, "TColumn");
     auto rowSetType = QumirDbNamedType(types, "TRowSet");
@@ -2954,14 +2947,21 @@ TJoinHashKernels TKernelCompiler::CompileJoinHash(
             types, keyDesc, "jt_hash_left", rowSetType));
         program.push_back(NKernel::GenJoinHashEntrypointAst(
             types, keyDesc, "jt_hash_right", rowSetType));
+        if (keyRanges) {
+            AppendKernelLibrary(*Annotation_.Modules, program, "join", "key_range.oz", "CompileJoinHash");
+            program.push_back(NKernel::GenJoinKeyRangeAst(types, keyDesc, "jt_key_range", columnType, rowSetType));
+        }
         return program;
     };
 
     auto program = NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, buildProgram());
     PrintKernelAst(Diagnostics_, "join_hash", program);
 
-    auto kernel = EmitKernel(
-        "join_hash", {"jt_hash_left", "jt_hash_right"}, std::move(program));
+    std::vector<std::string> entries{"jt_hash_left", "jt_hash_right"};
+    if (keyRanges) {
+        entries.push_back("jt_key_range");
+    }
+    auto kernel = EmitKernel("join_hash", std::move(entries), std::move(program));
     FinishKernelDiagnostics(Diagnostics_);
 
     TJoinHashKernels kernels;
@@ -2995,6 +2995,18 @@ TJoinHashKernels::TDispatch BindJoinHash(
             keyColumns = std::make_shared<const std::vector<int64_t>>(std::move(keyColumns))](
         TRowSet* batch, uint64_t* hashes) {
         return slot->Call<THashFn>(entry, batch, hashes, keyColumns->data());
+    };
+}
+
+TJoinHashKernels::TKeyRangeDispatch BindJoinKeyRange(
+    std::shared_ptr<TKernelSlot> slot,
+    std::vector<int64_t> keyColumns)
+{
+    using TKeyRangeFn = bool(*)(TRowSet*, const int64_t*, int64_t*);
+    return [slot = std::move(slot),
+            keyColumns = std::make_shared<const std::vector<int64_t>>(std::move(keyColumns))](
+        TRowSet* batch, int64_t* ranges) {
+        return slot->Call<TKeyRangeFn>(TJoinHashKernels::KeyRangeEntry, batch, keyColumns->data(), ranges);
     };
 }
 

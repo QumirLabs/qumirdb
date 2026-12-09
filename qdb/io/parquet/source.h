@@ -48,6 +48,7 @@ public:
     std::unique_ptr<IRowLookupSource> MakeLookupSource() const override;
     std::vector<NScheduler::TScanRowGroup> ScanRowGroups() const;
     bool HasOrderedIntegerRanges(std::string_view column, bool isSigned) const override;
+    bool MayContainIntegers(int rowGroup, std::string_view column, int64_t min, int64_t max) const override;
     // Estimate a planned projection without opening a reader.
     std::vector<NScheduler::TScanRowGroup> ScanRowGroups(
         const std::unordered_set<std::string>& columnNames) const;

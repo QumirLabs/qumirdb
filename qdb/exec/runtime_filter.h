@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -90,6 +91,14 @@ private:
     std::vector<uint64_t> Words_;
 };
 
+// The smallest and largest build value of one integer join key, which scans
+// compare with row-group statistics. The join hash kernel's key-range entry
+// widens it; Min > Max while no key was seen.
+struct TRuntimeFilterKeyRange {
+    int64_t Min = std::numeric_limits<int64_t>::max();
+    int64_t Max = std::numeric_limits<int64_t>::min();
+};
+
 // A producer's contribution. A build lane's keys are in Hashes, or, once the
 // exact set overflowed, in Bloom, its filter's shared Bloom in this process.
 // For transfer to another fragment, BloomWords hold a copy of those words.
@@ -97,6 +106,8 @@ struct TRuntimeFilterPartial {
     std::vector<uint64_t> Hashes;
     std::vector<uint64_t> BloomWords;
     std::shared_ptr<TRuntimeFilterBloom> Bloom;
+    // One per join key; empty when the producer did not track them.
+    std::vector<TRuntimeFilterKeyRange> KeyRanges;
     bool ExactSetOverflowed = false;
     uint64_t BuildRows = 0;
     // The producers whose contributions this one merges.
@@ -113,6 +124,11 @@ public:
     // An empty selection selects every row.
     void Add(std::span<const uint64_t> hashes, std::span<const uint8_t> selection = {});
     bool Overflowed() const { return State_.Mode == TRuntimeFilterBuildState::EMode::Bloom; }
+    // Empty unless the lane tracks key ranges: then it sizes them, one per key,
+    // and its key-range kernel widens them by each batch.
+    std::vector<TRuntimeFilterKeyRange>& KeyRanges() {
+        return KeyRanges_;
+    }
     // Inserts the queued hashes first.
     TRuntimeFilterPartial TakePartial() &&;
 
@@ -130,6 +146,7 @@ private:
     std::vector<uint64_t> SortKeys_;
     std::vector<uint64_t> Queues_;
     std::vector<int64_t> QueueCounts_;
+    std::vector<TRuntimeFilterKeyRange> KeyRanges_;
     uint64_t BuildRows_ = 0;
 };
 
@@ -140,6 +157,8 @@ struct alignas(64) TRuntimeFilterProbeState {
     uint64_t RejectedRows = 0;
     uint64_t SkippedProbeRows = 0;
     uint64_t PausedProbeRows = 0;
+    // Row groups a scan lane skipped by the filter's key ranges.
+    uint64_t SkippedRowGroups = 0;
     uint64_t SampleRows = 0;
     uint64_t SampleAccepted = 0;
     size_t SampleBatches = 0;
@@ -176,6 +195,11 @@ public:
         std::span<uint8_t> output,
         TRuntimeFilterProbeState& state,
         std::span<const uint8_t> selection = {}) const = 0;
+    // Once Ready(): one range per join key, or none when a producer did not
+    // track them.
+    virtual std::span<const TRuntimeFilterKeyRange> KeyRanges() const {
+        return {};
+    }
 };
 
 struct TRuntimeFilterBinding {
@@ -199,6 +223,7 @@ struct TRuntimeFilterStats {
     uint64_t RejectedRows = 0;
     uint64_t SkippedProbeRows = 0;
     uint64_t PausedProbeRows = 0;
+    uint64_t SkippedRowGroups = 0;
     size_t BloomBytes = 0;
     size_t BloomSetBits = 0;
     size_t ExactKeys = 0;
@@ -230,6 +255,7 @@ public:
         std::span<uint8_t> output,
         TRuntimeFilterProbeState& state,
         std::span<const uint8_t> selection = {}) const override;
+    std::span<const TRuntimeFilterKeyRange> KeyRanges() const override;
 
     bool Ready() const override { return Ready_.load(std::memory_order_acquire); }
     bool UsesBloom() const { return Ready() && Data_.Kind == EKind::Bloom; }
@@ -245,6 +271,8 @@ private:
         EKind Kind = EKind::PassAll;
         // The exact table or the Bloom words.
         std::vector<uint64_t> Words;
+        // Valid even when Kind is PassAll: every producer contributed them.
+        std::vector<TRuntimeFilterKeyRange> KeyRanges;
         TRuntimeFilterStats Stats;
     };
 

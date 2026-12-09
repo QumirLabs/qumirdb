@@ -1447,6 +1447,7 @@ TEST(DistributedSerialization, FilterPartialRoundTrip) {
         SCOPED_TRACE(bloom);
         TFilterPartial original{.DstTaskId = 17, .Partial = {
             .Hashes = {0, 5, std::numeric_limits<uint64_t>::max()},
+            .KeyRanges = {{.Min = -3, .Max = 7}, {}},
             .ExactSetOverflowed = bloom,
             .BuildRows = 1000,
             .Producers = 3,
@@ -1460,6 +1461,10 @@ TEST(DistributedSerialization, FilterPartialRoundTrip) {
         EXPECT_EQ(decoded.DstTaskId, 17u);
         EXPECT_EQ(decoded.Partial.Hashes, original.Partial.Hashes);
         EXPECT_EQ(decoded.Partial.BloomWords, original.Partial.BloomWords);
+        ASSERT_EQ(decoded.Partial.KeyRanges.size(), 2u);
+        EXPECT_EQ(decoded.Partial.KeyRanges[0].Min, -3);
+        EXPECT_EQ(decoded.Partial.KeyRanges[0].Max, 7);
+        EXPECT_GT(decoded.Partial.KeyRanges[1].Min, decoded.Partial.KeyRanges[1].Max);
         EXPECT_EQ(decoded.Partial.ExactSetOverflowed, bloom);
         EXPECT_EQ(decoded.Partial.BuildRows, 1000u);
         EXPECT_EQ(decoded.Partial.Producers, 3u);
@@ -5325,14 +5330,23 @@ TEST(DistributedScheduler, QueryActorFreesItsPlanOnTheCompileThread) {
 
 // Joins whose build lanes and probes the split puts on both nodes: each node's
 // filter merges every build lane, so the rows are those of a local run without
-// filters. One build side is empty.
+// filters. One build side is empty; one key range, [40, 50], lets the scan
+// lanes of `a` skip all but two of t's 16 row groups.
 TEST(DistributedScheduler, QueryActorRunsRuntimeFiltersAcrossNodes) {
     TQueryCluster cluster;
     ASSERT_NO_FATAL_FAILURE(cluster.Start());
     TDecimalsCompiler compiler(WithRuntimeFilters);
-    for (const std::string sql : {RuntimeFilterJoinSql,
-             "SELECT id, d9 FROM t WHERE id IN (SELECT id FROM t WHERE id % 7 = 0) ORDER BY id",
-             "SELECT a.id, b.s FROM t a JOIN t b ON a.id = b.id WHERE b.id < 0 ORDER BY a.id"}) {
+    const std::string boundedSql =
+        "SELECT a.id, b.s FROM t a JOIN t b ON a.id = b.id WHERE b.id BETWEEN 40 AND 50 ORDER BY a.id";
+    TSplitQuery bounded(boundedSql, cluster.Settings, WithRuntimeFilters);
+    EXPECT_TRUE(std::ranges::any_of(bounded.Lowered.NodeSpecs, [](const auto& node) {
+        const auto* scan = node ? std::get_if<NQdb::NScheduler::TParquetScanNode>(&node->Body) : nullptr;
+        return scan && scan->Morsels && !scan->Morsels->RuntimeFilters.empty();
+    }));
+    for (const std::string sql : {std::string(RuntimeFilterJoinSql),
+             std::string("SELECT id, d9 FROM t WHERE id IN (SELECT id FROM t WHERE id % 7 = 0) ORDER BY id"),
+             std::string("SELECT a.id, b.s FROM t a JOIN t b ON a.id = b.id WHERE b.id < 0 ORDER BY a.id"),
+             boundedSql}) {
         for (const std::optional<size_t> width : {std::optional<size_t>(), std::optional<size_t>(4)}) {
             SCOPED_TRACE(sql + " width " + std::to_string(width.value_or(2)));
             ASSERT_NO_FATAL_FAILURE(cluster.ExpectRowsOfLocalRun(compiler, sql, width, cluster.Settings));

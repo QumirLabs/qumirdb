@@ -844,6 +844,7 @@ TEST_F(RuntimeFilter, MergedLanesOfAnotherFragmentPublishLikeTheLanes) {
                      static_cast<IRuntimeFilterProducer*>(&lanes)}) {
                 auto builder = producer->MakeBuilder();
                 builder.Add(part);
+                builder.KeyRanges() = {{.Min = static_cast<int64_t>(lane), .Max = static_cast<int64_t>(lane * keysPerLane)}};
                 auto partial = std::move(builder).TakePartial();
                 EXPECT_EQ(partial.ExactSetOverflowed, keysPerLane == 100);
                 producer->FinishProducer(std::move(partial));
@@ -865,7 +866,40 @@ TEST_F(RuntimeFilter, MergedLanesOfAnotherFragmentPublishLikeTheLanes) {
             EXPECT_EQ(stats.BloomSetBits, whole->StatsSnapshot().BloomSetBits);
             ExpectContainsAll(*merged, keys);
             EXPECT_EQ(Flags(ProbeRuntimeFilter(*merged, probes)), Flags(ProbeRuntimeFilter(*whole, probes)));
+            ASSERT_EQ(merged->KeyRanges().size(), 1u);
+            EXPECT_EQ(merged->KeyRanges()[0].Min, 0);
+            EXPECT_EQ(merged->KeyRanges()[0].Max, static_cast<int64_t>(3 * keysPerLane));
         }
+    }
+}
+
+// The published range of a key covers those of every producer, a producer that
+// saw no key included; one producer without ranges leaves the filter none.
+TEST_F(RuntimeFilter, KeyRangesCoverEveryProducer) {
+    for (const bool everyLaneTracks : {true, false}) {
+        SCOPED_TRACE(everyLaneTracks);
+        TRuntimeFilter filter(Context_);
+        filter.SetProducerCount(3);
+        for (int64_t lane = 0; lane < 3; ++lane) {
+            EXPECT_TRUE(filter.KeyRanges().empty());
+            auto builder = filter.MakeBuilder();
+            if (everyLaneTracks || lane != 1) {
+                builder.KeyRanges().resize(2);
+            }
+            if (lane != 2 && !builder.KeyRanges().empty()) {
+                builder.KeyRanges()[0] = {.Min = lane * 10 - 5, .Max = lane * 10};
+            }
+            filter.FinishProducer(std::move(builder).TakePartial());
+        }
+        ASSERT_TRUE(filter.Ready());
+        if (!everyLaneTracks) {
+            EXPECT_TRUE(filter.KeyRanges().empty());
+            continue;
+        }
+        ASSERT_EQ(filter.KeyRanges().size(), 2u);
+        EXPECT_EQ(filter.KeyRanges()[0].Min, -5);
+        EXPECT_EQ(filter.KeyRanges()[0].Max, 10);
+        EXPECT_GT(filter.KeyRanges()[1].Min, filter.KeyRanges()[1].Max);
     }
 }
 

@@ -420,6 +420,10 @@ TRowJoinKernels BindRowJoinKernels(
 
 struct TJoinHashKernels {
     using TDispatch = std::function<bool(TRowSet* batch, uint64_t* hashes)>;
+    // Widens one (min, max) i64 pair per key by the batch; see GenJoinKeyRangeAst.
+    using TKeyRangeDispatch = std::function<bool(TRowSet* batch, int64_t* ranges)>;
+    // The kernel's entry of the key-range function, when it has one.
+    static constexpr uint32_t KeyRangeEntry = 2;
 
     // Left runs entry 0 of the kernel, Right entry 1.
     TDispatch Left;
@@ -442,6 +446,11 @@ TJoinHashKernels BindJoinHashKernels(
 TJoinHashKernels::TDispatch BindJoinHash(
     std::shared_ptr<TKernelSlot> slot,
     uint32_t entry,
+    std::vector<int64_t> keyColumns);
+
+// Binds the key-range entry of a join hash kernel to one side's key columns.
+TJoinHashKernels::TKeyRangeDispatch BindJoinKeyRange(
+    std::shared_ptr<TKernelSlot> slot,
     std::vector<int64_t> keyColumns);
 
 // The runtime-filter kernel of a query: its slot and its index in the sink
@@ -684,9 +693,10 @@ public:
 
     // Compiles rowset-wide hash helpers for the join keys described by `spec`.
     // Each dispatch fills one uint64 hash per selected input row; the slots of
-    // unselected rows are not written and must not be read.
+    // unselected rows are not written and must not be read. With keyRanges,
+    // the kernel also has the key-range entry of a runtime filter's build lanes.
     TJoinHashKernels CompileJoinHash(
-        const NKernel::TOperatorKernelSpec& spec);
+        const NKernel::TOperatorKernelSpec& spec, bool keyRanges = false);
 
     // Same rh_hash generator as CompileAggregate's own table, for shuffling.
     TAggregateHashDispatch CompileAggregateHash(

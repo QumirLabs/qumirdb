@@ -113,6 +113,20 @@ void CheckBatchSizes(size_t rows, size_t output, size_t selection) {
     }
 }
 
+// Widens `into` by `from`; a contribution without ranges leaves none.
+void MergeKeyRanges(
+    std::vector<TRuntimeFilterKeyRange>& into, std::span<const TRuntimeFilterKeyRange> from)
+{
+    if (into.size() != from.size()) {
+        into.clear();
+        return;
+    }
+    for (size_t key = 0; key < into.size(); ++key) {
+        into[key].Min = std::min(into[key].Min, from[key].Min);
+        into[key].Max = std::max(into[key].Max, from[key].Max);
+    }
+}
+
 } // namespace
 
 std::shared_ptr<TRuntimeFilterProbeState> IRuntimeFilterProbe::CreateProbeState() {
@@ -238,6 +252,7 @@ TRuntimeFilterPartial TRuntimeFilterBuilder::TakePartial() && {
     return TRuntimeFilterPartial{
         .Hashes = std::move(Keys_),
         .Bloom = inBloom ? std::move(Bloom_) : nullptr,
+        .KeyRanges = std::move(KeyRanges_),
         .ExactSetOverflowed = Overflowed(),
         .BuildRows = BuildRows_,
     };
@@ -282,6 +297,12 @@ void TRuntimeFilter::BuildPublishedData() {
     const size_t bloomWords = Bloom_->WordCount();
     bool incomplete = false;
     size_t exactHashes = 0;
+    // A merged partial fills one slot for several producers; the rest stay empty.
+    const auto delivered = std::span(Partials_).first(NextPartial_.load(std::memory_order_relaxed));
+    Data_.KeyRanges = delivered.front().KeyRanges;
+    for (const auto& partial : delivered) {
+        MergeKeyRanges(Data_.KeyRanges, partial.KeyRanges);
+    }
     for (const auto& partial : Partials_) {
         Data_.Stats.BuildRows += partial.BuildRows;
         exactHashes += partial.Hashes.size();
@@ -457,6 +478,13 @@ void TRuntimeFilterProbeState::RecordBloomBatch(size_t rows, size_t accepted) {
     SampleBatches = 0;
 }
 
+std::span<const TRuntimeFilterKeyRange> TRuntimeFilter::KeyRanges() const {
+    if (!Ready()) {
+        return {};
+    }
+    return Data_.KeyRanges;
+}
+
 TRuntimeFilterStats TRuntimeFilter::StatsSnapshot() const {
     TRuntimeFilterStats stats = Ready() ? Data_.Stats : TRuntimeFilterStats{};
     for (const auto& state : ProbeStates_) {
@@ -464,6 +492,7 @@ TRuntimeFilterStats TRuntimeFilter::StatsSnapshot() const {
         stats.RejectedRows += state->RejectedRows;
         stats.SkippedProbeRows += state->SkippedProbeRows;
         stats.PausedProbeRows += state->PausedProbeRows;
+        stats.SkippedRowGroups += state->SkippedRowGroups;
     }
     return stats;
 }
@@ -479,6 +508,10 @@ TRuntimeFilterExport::TRuntimeFilterExport(
 void TRuntimeFilterExport::FinishProducer(TRuntimeFilterPartial&& partial) {
     {
         std::lock_guard lock(Mutex_);
+        if (Merged_.Producers == 0) {
+            Merged_.KeyRanges = partial.KeyRanges;
+        }
+        MergeKeyRanges(Merged_.KeyRanges, partial.KeyRanges);
         Merged_.Hashes.insert(Merged_.Hashes.end(), partial.Hashes.begin(), partial.Hashes.end());
         if (partial.Bloom) {
             Merged_.Bloom = partial.Bloom;

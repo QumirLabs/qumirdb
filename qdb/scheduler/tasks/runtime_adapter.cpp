@@ -1019,7 +1019,7 @@ ETaskResult THashShuffleTask::Execute() {
                 // for buffered output, which cannot change this contribution.
                 auto builder = FilterBuilder_
                     ? std::move(*FilterBuilder_)
-                    : Code_->ProducedFilter->MakeBuilder();
+                    : MakeFilterBuilder();
                 Code_->ProducedFilter->FinishProducer(std::move(builder).TakePartial());
                 FilterBuilder_.reset();
             }
@@ -1141,18 +1141,33 @@ std::shared_ptr<uint64_t> THashShuffleTask::ComputeHashes(
     return std::shared_ptr<uint64_t>(hashes, hashes.get());
 }
 
+TRuntimeFilterBuilder THashShuffleTask::MakeFilterBuilder() const
+{
+    auto builder = Code_->ProducedFilter->MakeBuilder();
+    // A lane without rows still sizes its ranges: no ranges would leave the
+    // merged filter without any.
+    builder.KeyRanges().resize(Code_->KeyRangeKeys);
+    return builder;
+}
+
 void THashShuffleTask::AccumulateFilter(
-    const TRowSet& rowSet, std::span<const uint64_t> hashes)
+    TRowSet& rowSet, std::span<const uint64_t> hashes)
 {
     if (!Code_->ProducedFilter) {
         return;
     }
     if (!FilterBuilder_) {
-        FilterBuilder_.emplace(Code_->ProducedFilter->MakeBuilder());
+        FilterBuilder_.emplace(MakeFilterBuilder());
     }
     FilterBuilder_->Add(hashes, rowSet.Selection
         ? std::span<const uint8_t>(rowSet.Selection, hashes.size())
         : std::span<const uint8_t>{});
+    static_assert(sizeof(TRuntimeFilterKeyRange) == 2 * sizeof(int64_t));
+    if (Code_->KeyRange
+        && !Code_->KeyRange(&rowSet, reinterpret_cast<int64_t*>(FilterBuilder_->KeyRanges().data())))
+    {
+        throw std::runtime_error("hash shuffle key-range kernel failed");
+    }
 }
 
 // Called on the first batch: the qdbd partitioner builds relay tasks without

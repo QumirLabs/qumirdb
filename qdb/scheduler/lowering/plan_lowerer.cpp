@@ -123,6 +123,7 @@ struct TUnaryNodeStage {
 // reuses the hashes of the filter task before it.
 struct TShuffleRuntimeFilter {
     std::optional<uint32_t> ProducedFilter;
+    bool KeyRanges = false;
     bool UseInputHash = false;
 };
 
@@ -389,11 +390,26 @@ std::unordered_map<const IOperator*, uint64_t> RowsOnJoinLanes(const TOperatorPt
 
 class TSchedulerGraphLowerer {
 public:
+    // A scan whose morsels may skip the row groups that a filter's key range
+    // rules out in Column, the column of key Key.
+    struct TFilterScan {
+        size_t Scan = 0;
+        uint32_t Key = 0;
+        std::string Column;
+    };
+
     struct TFilterConsumerTasks {
         std::vector<NScheduler::TTaskNode*> Nodes;
         std::vector<std::string> ProbeKeys;
         NQumir::NAst::TTypePtr OutputType = nullptr;
         bool AtSource = false;
+        // Indexes MorselScans_.
+        std::vector<TFilterScan> Scans;
+    };
+
+    struct TMorselScan {
+        const TSourceOperator* Source = nullptr;
+        std::vector<NScheduler::TTaskNode*> Lanes;
     };
 
     struct TFilterProducerTasks {
@@ -406,6 +422,7 @@ public:
         EJoinFilterSide BuildSide;
         TExecStageId ExecStageId;
         std::string Group;
+        bool KeyRanges = false;
     };
 
     TSchedulerGraphLowerer(
@@ -620,6 +637,7 @@ public:
         const size_t lanes = OutputLanes(op);
         auto& firstInput = AddConn<NScheduler::TOneToOneConnection>(
             lanes, lanes, "runtime-filter-input");
+        const size_t firstScan = MorselScans_.size();
         auto lowered = LowerRaw(op, firstInput, 0);
         SetRowType(firstInput, lowered.OutputType);
         NScheduler::IConnection* input = &firstInput;
@@ -638,6 +656,7 @@ public:
                 .ProbeKeys = use.ProbeKeys,
                 .OutputType = lowered.OutputType,
                 .AtSource = static_cast<bool>(TMaybeOp<TSourceOperator>(op)),
+                .Scans = FilterScans(op, use.ProbeKeys, firstScan),
             };
             consumer.Nodes.reserve(lanes);
             const auto group = NewTaskGroup();
@@ -661,6 +680,31 @@ public:
             input = output;
         }
         return lowered;
+    }
+
+    // The morsel scans lowered with `op`, from firstScan on, that may skip the
+    // rows a filter of these probe keys at `op` rejects.
+    std::vector<TFilterScan> FilterScans(
+        const TOperatorPtr& op, const std::vector<std::string>& probeKeys, size_t firstScan) const
+    {
+        std::vector<TFilterScan> scans;
+        for (const auto& key : RuntimeFilterScanKeys(op, probeKeys)) {
+            for (size_t scan = firstScan; scan < MorselScans_.size(); ++scan) {
+                if (MorselScans_[scan].Source == key.Source) {
+                    scans.push_back({.Scan = scan, .Key = static_cast<uint32_t>(key.Key), .Column = key.Column});
+                }
+            }
+        }
+        return scans;
+    }
+
+    // A consumer lowered so far has a scan for the key ranges of filter `id`.
+    bool HasFilterScans(uint32_t id) const {
+        const auto found = FilterConsumers_.find(id);
+        return found != FilterConsumers_.end()
+            && std::ranges::any_of(found->second, [](const auto& consumer) {
+                return !consumer.Scans.empty();
+            });
     }
 
     TLoweredOutput LowerRaw(
@@ -876,6 +920,9 @@ public:
                         Graph_.AddDependencyEdge(*buildNode, *probeNode);
                     }
                 }
+                if (producer.KeyRanges) {
+                    BindFilterScans(producer.Filter, consumer.Scans);
+                }
             }
             RuntimeFilters_.push_back({
                 .Id = producer.Id,
@@ -883,6 +930,22 @@ public:
                 .AtSource = std::all_of(consumers.begin(), consumers.end(),
                     [](const auto& consumer) { return consumer.AtSource; }),
             });
+        }
+    }
+
+    // No dependency edge: a scan never waits for the filter.
+    void BindFilterScans(uint32_t filterIndex, const std::vector<TFilterScan>& scans) {
+        for (const auto& scan : scans) {
+            for (auto* lane : MorselScans_[scan.Scan].Lanes) {
+                auto& record = std::get<NScheduler::TParquetScanNode>(NodeSpecs_[lane->ExecutionSlot]->Body);
+                auto& filters = record.Morsels->RuntimeFilters;
+                const NScheduler::TScanRuntimeFilterSpec filter{
+                    .Filter = filterIndex, .Key = scan.Key, .Column = scan.Column};
+                if (std::ranges::find(filters, filter) == filters.end()) {
+                    filters.push_back(filter);
+                }
+                NScheduler::BindScanRuntimeFilters(record, TaskContext_);
+            }
         }
     }
 
@@ -1177,6 +1240,7 @@ private:
         const size_t lanes = std::max<size_t>(
             splitPlan ? splitPlan->size() : 0, 1);
         const auto morselQueue = ScanMorselQueues_++;
+        std::vector<NScheduler::TTaskNode*> morselLanes;
         TLoweredOutput result;
         result.OutputType = std::move(outputType);
         result.Producers.reserve(lanes);
@@ -1211,6 +1275,12 @@ private:
                 },
             });
             result.Producers.push_back(&node);
+            if (split && !split->MorselEnds.empty()) {
+                morselLanes.push_back(&node);
+            }
+        }
+        if (!morselLanes.empty()) {
+            MorselScans_.push_back({.Source = &src, .Lanes = std::move(morselLanes)});
         }
         return result;
     }
@@ -2710,7 +2780,9 @@ private:
             };
         }
 
-        auto hashKernels = compiler.CompileJoinHash(kernelSpec);
+        // The probe side is lowered, so its consumers know their scans.
+        const bool keyRanges = join.RuntimeFilter() && HasFilterScans(join.RuntimeFilter()->Id);
+        auto hashKernels = compiler.CompileJoinHash(kernelSpec, keyRanges);
         kernelSpec.HasPrecomputedHash = true;
         const auto joinNode = compileJoin();
         TShuffleRuntimeFilter leftFilter;
@@ -2740,6 +2812,7 @@ private:
             });
             NScheduler::AppendRuntimeFilterBindings(FilterBindingSpecs_, *RuntimeFilterBindings_, TaskContext_);
             (buildIsLeft ? leftFilter : rightFilter).ProducedFilter = filterIndex;
+            (buildIsLeft ? leftFilter : rightFilter).KeyRanges = keyRanges;
             // TRowSet::Hash has no key identity. Another consumer on this
             // path may leave a hash for a different join key, and a nested
             // join may produce its own hash-bearing rowsets. Recompute in
@@ -2776,6 +2849,7 @@ private:
                 .BuildSide = join.RuntimeFilter()->BuildSide,
                 .ExecStageId = execStageId,
                 .Group = joinGroup,
+                .KeyRanges = keyRanges,
             });
         }
 
@@ -3093,6 +3167,7 @@ private:
                     .TargetOutputBatchBytes = Settings_.HashShuffle.TargetOutputBatchBytes,
                     .UseInputHash = runtimeFilter.UseInputHash,
                     .ProducedFilter = runtimeFilter.ProducedFilter,
+                    .KeyRanges = runtimeFilter.KeyRanges,
                 },
             };
             auto& node = AddNode(std::move(record));
@@ -3225,6 +3300,7 @@ private:
     mutable std::unordered_map<const TSourceOperator*, TSourceSplits>
         ScanSplitCache_;
     std::unordered_map<uint32_t, std::vector<TFilterConsumerTasks>> FilterConsumers_;
+    std::vector<TMorselScan> MorselScans_;
     std::vector<TFilterProducerTasks> FilterProducers_;
     std::unordered_map<const TCteMaterialization*, TMaterializedProducer> Materialized_;
     TNodeSpecs NodeSpecs_;
@@ -3684,6 +3760,7 @@ void RecordRelayCut(TLoweredPlan& lowered, const TCut& cut) {
     // The relay recomputes the hash and publishes no filter of its own.
     body.UseInputHash = false;
     body.ProducedFilter.reset();
+    body.KeyRanges = false;
     for (size_t partition = 0; partition < sender.Out.size(); ++partition) {
         auto& port = sender.Out[partition];
         if (relayed.contains({port.Connection, port.Lane})) {
@@ -3873,6 +3950,7 @@ bool RunPlanIntoSink(
                 << " rejected=" << stats.RejectedRows
                 << " skipped_probe=" << stats.SkippedProbeRows
                 << " paused_probe=" << stats.PausedProbeRows
+                << " skipped_row_groups=" << stats.SkippedRowGroups
                 << " exact_keys=" << stats.ExactKeys
                 << " bloom_bytes=" << stats.BloomBytes
                 << " bloom_set_bits=" << stats.BloomSetBits

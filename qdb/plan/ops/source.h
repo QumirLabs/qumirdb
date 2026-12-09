@@ -5,6 +5,7 @@
 
 #include <unordered_set>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace NQdb {
@@ -37,6 +38,8 @@ public:
     // references to these physical names and two aliases of one table do not
     // collide.
     void SetAlias(NQumir::NAst::TTypeFactory& types, std::string alias);
+    // The output name of a table column: alias.column, or column without an alias.
+    std::string OutputColumnName(std::string_view column) const;
     void EnableRowId(NQumir::NAst::TTypeFactory& types);
     bool EmitsRowId() const { return EmitRowId_; }
     std::string RowIdColumn() const;
