@@ -8,6 +8,7 @@
 #include <qdb/plan/passes/runtime_filters.h>
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/ops/filter.h>
+#include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/project.h>
 
 #include <algorithm>
@@ -158,7 +159,8 @@ double OutputBytes(const TCteDefinition& def, const std::unordered_set<std::stri
 
 // The cost of `op` when a runtime filter keeps `pass` of the rows that leave
 // `targets`: an operator above a target does its own work for those rows only,
-// the rest runs in full. Nullopt when no target is below `op`.
+// but a join still reads its other input in full. Nullopt when no target is
+// below `op`.
 std::optional<double> FilteredCost(
     const TOperatorPtr& op, const std::vector<TOperatorPtr>& targets, double pass)
 {
@@ -170,43 +172,41 @@ std::optional<double> FilteredCost(
     }
     double inputs = 0.0;
     double filteredInputs = 0.0;
+    std::vector<double> costs;
+    std::vector<double> rows;
     bool reached = false;
     for (const auto& input : op->Inputs()) {
         const double full = input->Stats_ ? input->Stats_->Cost : 0.0;
+        const double inputRows = input->Stats_
+            ? static_cast<double>(input->Stats_->RowCount) : 0.0;
         const auto filtered = FilteredCost(input, targets, pass);
         inputs += full;
         filteredInputs += filtered.value_or(full);
+        costs.push_back(filtered.value_or(full));
+        rows.push_back(filtered ? pass * inputRows : inputRows);
         reached |= filtered.has_value();
     }
     if (!reached) {
         return std::nullopt;
     }
+    if (auto join = TMaybeOp<TJoinOperator>(op)) {
+        return EstimateJoinCost(costs[0], costs[1], rows[0], rows[1],
+            pass * static_cast<double>(op->Stats_->RowCount),
+            EstimateTypeWidth(op->OutputColumns()),
+            JoinKeyWidth(join.Cast()->Left(), join.Cast()->Right(), join.Cast()->Keys()));
+    }
     return filteredInputs + pass * std::max(0.0, op->Stats_->Cost - inputs);
 }
 
-// A runtime filter reaches an inlined copy at its deepest placement. A spool
-// must be complete before a consumer's filter applies, so it never gets one.
-double InlinedCopyCost(const TCteDefinition& def, const std::optional<TRuntimeFilterReach>& reach) {
-    const double cost = def.Plan->Stats_->Cost;
-    if (!reach) {
-        return cost;
+// A spool must be complete before a consumer's filter applies, so only an
+// inlined copy gets the filters of its consumers.
+double InlinedCopyCost(const TCteDefinition& def, const std::vector<TRuntimeFilterReach>& filters) {
+    double cost = def.Plan->Stats_->Cost;
+    for (const auto& filter : filters) {
+        cost = std::min(cost, FilteredCost(def.Plan, filter.Targets, filter.PassFraction)
+            .value_or(cost));
     }
-    const auto targets = DeepestRuntimeFilterTargets(def.Plan, reach->ProbeKeys);
-    return FilteredCost(def.Plan, targets, reach->PassFraction).value_or(cost);
-}
-
-// The references to each definition, each with the plan root that holds it.
-using TReferences = std::unordered_map<
-    TCteDefinition*, std::vector<std::pair<TOperatorPtr, const IOperator*>>>;
-
-void CollectReferences(const TOperatorPtr& root, const TOperatorPtr& op, TReferences& out) {
-    if (auto maybeRef = TMaybeOp<TCteRef>(op)) {
-        out[maybeRef.Cast()->Def().get()].emplace_back(root, op.Get());
-        return;
-    }
-    for (const auto& input : op->Inputs()) {
-        CollectReferences(root, input, out);
-    }
+    return cost;
 }
 
 // Inline re-executes the definition per reference; materialize runs it once and
@@ -332,11 +332,17 @@ void PushConsumerPredicatesIntoDefinitions(
 TCteReuseDecisions ChooseCteReuse(
     const TOperatorPtr& main, const TCteUsageMap& usage, bool runtimeFilters)
 {
-    TReferences references;
+    std::unordered_map<TCteDefinition*, std::vector<double>> copyCosts;
     if (runtimeFilters) {
-        CollectReferences(main, main, references);
+        auto filters = InlinedReferenceRuntimeFilters(main);
         for (const auto& def : CollectCteDefinitions(main)) {
-            CollectReferences(def->Plan, def->Plan, references);
+            filters.merge(InlinedReferenceRuntimeFilters(def->Plan));
+        }
+        for (const auto& [ref, reaches] : filters) {
+            const auto& def = ref->Def();
+            if (def->Plan && def->Plan->Stats_) {
+                copyCosts[def.get()].push_back(InlinedCopyCost(*def, reaches));
+            }
         }
     }
     TCteReuseDecisions decisions;
@@ -344,14 +350,8 @@ TCteReuseDecisions ChooseCteReuse(
         if (info.StaticRefCount == 0) {
             throw std::runtime_error("cte reuse: definition recorded with no references");
         }
-        std::vector<double> copyCosts;
-        if (info.StaticRefCount > 1 && def->Plan && def->Plan->Stats_) {
-            for (const auto& [root, ref] : references[def]) {
-                copyCosts.push_back(InlinedCopyCost(*def, ExpectedRuntimeFilterReach(root, *ref)));
-            }
-        }
         decisions.emplace(def, TCteReuseDecision{
-            .Mode = ChooseMode(*def, info, copyCosts),
+            .Mode = ChooseMode(*def, info, copyCosts[def]),
             .RequiredOutputs = info.RequiredOutputs,
         });
     }

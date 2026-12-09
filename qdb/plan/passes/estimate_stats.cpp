@@ -129,12 +129,6 @@ double ColumnWidth(const TOperatorPtr& op, const std::string& name) {
         : 8.0;
 }
 
-namespace {
-
-double OutputRowWidth(const TOperatorPtr& op) {
-    return op ? EstimateTypeWidth(op->OutputColumns()) : 1.0;
-}
-
 double JoinKeyWidth(const TOperatorPtr& left, const TOperatorPtr& right,
     const std::vector<TJoinKey>& keys)
 {
@@ -145,6 +139,12 @@ double JoinKeyWidth(const TOperatorPtr& left, const TOperatorPtr& right,
             ColumnWidth(right, key.Right));
     }
     return total;
+}
+
+namespace {
+
+double OutputRowWidth(const TOperatorPtr& op) {
+    return op ? EstimateTypeWidth(op->OutputColumns()) : 1.0;
 }
 
 constexpr double LikeSelectivity = 0.05;

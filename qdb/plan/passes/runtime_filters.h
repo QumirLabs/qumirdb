@@ -4,12 +4,13 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace NQdb {
 
+class TCteRef;
 class TSourceOperator;
 
 // Share nextId across plan roots to keep filter ids unique.
@@ -23,22 +24,20 @@ void AttachRuntimeFilters(
 // already carry a use-filter annotation. Idempotent during lowering.
 void PlaceRuntimeFilterConsumers(const TOperatorPtr& root);
 
-// A runtime filter that a join would publish and could place on an operator's
-// output: the share of its rows the filter keeps and the keys it tests there.
+// A runtime filter inside an inlined CTE reference: the share of rows it keeps
+// by the key NDVs and the operators of the definition's plan it tests.
 struct TRuntimeFilterReach {
     double PassFraction = 1.0;
-    std::vector<std::string> ProbeKeys;
+    std::vector<TOperatorPtr> Targets;
 };
 
-// The most selective filter that a join in `root` would publish and could place
-// on the output of `input`, by the NDV estimates of AttachRuntimeFilters.
-std::optional<TRuntimeFilterReach> ExpectedRuntimeFilterReach(
-    const TOperatorPtr& root, const IOperator& input);
+using TReferenceRuntimeFilters =
+    std::unordered_map<const TCteRef*, std::vector<TRuntimeFilterReach>>;
 
-// The operators that the deepest placement of a filter on `probeKeys` of the
-// output of `op` would filter.
-std::vector<TOperatorPtr> DeepestRuntimeFilterTargets(
-    const TOperatorPtr& op, const std::vector<std::string>& probeKeys);
+// For each CTE reference in `root`, the filters that AttachRuntimeFilters would
+// place inside it for the joins of `root`, had the reference been inlined. Run
+// before ApplyCteReuse; filters without an NDV estimate are left out.
+TReferenceRuntimeFilters InlinedReferenceRuntimeFilters(const TOperatorPtr& root);
 
 // A file column of a source whose values a runtime filter's probe key Key carries.
 struct TRuntimeFilterScanKey {

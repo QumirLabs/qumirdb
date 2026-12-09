@@ -131,6 +131,14 @@ std::vector<std::string> FieldNames(const TOperatorPtr& op) {
     return names;
 }
 
+size_t FilteredSources(const TOperatorPtr& op) {
+    size_t count = TMaybeOp<TSourceOperator>(op) && !op->RuntimeFilterUses.empty() ? 1 : 0;
+    for (const auto& child : op->Inputs()) {
+        count += FilteredSources(child);
+    }
+    return count;
+}
+
 bool ContainsCteRef(const TOperatorPtr& op) {
     if (!op) {
         return false;
@@ -366,7 +374,31 @@ TEST(CteReuse, RuntimeFilterOnReferencesFavorsInline) {
         std::ostringstream text;
         PrintPlanTreeWithCtes(text, plan);
         EXPECT_EQ(FindConsumers(plan).empty(), runtimeFilters) << text.str();
+        EXPECT_EQ(FilteredSources(plan), runtimeFilters ? 2u : 0u) << text.str();
     }
+}
+
+// The dimension join keeps half of t, so the filter on t's key stays on the
+// join's output in each copy: inlined, every reference would scan and join t.
+TEST(CteReuse, RuntimeFilterAboveCopyJoinKeepsSpool) {
+    auto integer = TestTypes().MakeInteger();
+    NQdb::TNdvMockSource t({"o", "w"}, {integer, integer}, 1'000'000, {100'000, 10});
+    NQdb::TNdvMockSource g({"w", "f"}, {integer, integer}, 10, {10, 2});
+    NQdb::TNdvMockSource d({"k", "f"}, {integer, integer}, 1'000, {1'000, 100});
+    std::map<std::string, ITable*> tables = {{"t", &t}, {"g", &g}, {"d", &d}};
+    const std::string sql =
+        "WITH x AS (SELECT t.o FROM t JOIN g ON t.w = g.w WHERE g.f <> 0) "
+        "SELECT d.k FROM d WHERE d.f = 1 "
+        "AND d.k IN (SELECT o FROM x) AND d.k IN (SELECT o FROM x)";
+
+    auto plan = BuildSqlPlan(sql, tables);
+    ApplyPlanPasses(TestTypes(), plan, {
+        .EnableRuntimeFilters = true,
+        .Annotation = TestAnnotation(),
+    });
+    std::ostringstream text;
+    PrintPlanTreeWithCtes(text, plan);
+    EXPECT_EQ(FindConsumers(plan).size(), 2u) << text.str();
 }
 
 // Every reference filters b, so their disjunction (deduped to b = 1) is pushed

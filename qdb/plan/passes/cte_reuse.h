@@ -43,8 +43,8 @@ void PushConsumerPredicatesIntoDefinitions(
 
 // Cost-based: a definition referenced once is inlined; a shared one is
 // materialized unless re-running it per reference is cheaper. With
-// `runtimeFilters`, an inlined reference is costed under the most selective
-// runtime filter that a join of `main` or of a definition would place on it.
+// `runtimeFilters`, each inlined copy is costed under the runtime filters that
+// AttachRuntimeFilters would place inside it.
 TCteReuseDecisions ChooseCteReuse(
     const TOperatorPtr& main, const TCteUsageMap& usage, bool runtimeFilters);
 

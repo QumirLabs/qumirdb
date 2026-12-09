@@ -49,6 +49,10 @@ double EstimateTypeWidth(const NQumir::NAst::TTypePtr& type);
 // Width of a named output column of `op` (8.0 when unknown).
 double ColumnWidth(const TOperatorPtr& op, const std::string& name);
 
+// The key width EstimateJoinCost takes for a join of `left` and `right` on `keys`.
+double JoinKeyWidth(const TOperatorPtr& left, const TOperatorPtr& right,
+    const std::vector<TJoinKey>& keys);
+
 // Browser/native neutral join work model. Units are abstract byte-ish work:
 // child costs + key scan work + materialized output width + per-output-batch
 // overhead. The batch overhead intentionally mirrors the browser join

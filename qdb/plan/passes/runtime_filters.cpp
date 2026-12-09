@@ -2,6 +2,7 @@
 
 #include <qdb/exec/join_exec.h>
 #include <qdb/plan/ops/aggregate.h>
+#include <qdb/plan/ops/cte_ref.h>
 #include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/project.h>
@@ -665,6 +666,14 @@ std::vector<TConsumerPlacement> PlacementCandidates(
                 std::make_move_iterator(deeper.begin()),
                 std::make_move_iterator(deeper.end()));
         }
+    } else if (auto ref = TMaybeOp<TCteRef>(target)) {
+        // References exist only before ApplyCteReuse. An inlined copy replaces
+        // the reference, which does no work of its own.
+        const auto& plan = ref.Cast()->Def()->Plan;
+        if (plan && PreservesKeys(target, plan, probeKeys)) {
+            AppendUpstreamCandidates(candidates, target, plan, probeKeys,
+                buildKey, /*workPerRow=*/0.0);
+        }
     }
     return candidates;
 }
@@ -839,49 +848,43 @@ void PlaceRuntimeFilterConsumers(const TOperatorPtr& root) {
 
 namespace {
 
-void CollectRuntimeFilterReach(const TOperatorPtr& node, const IOperator& input,
-    std::optional<TRuntimeFilterReach>& best)
+void CollectReferenceRuntimeFilters(const TOperatorPtr& node,
+    TReferenceRuntimeFilters& out)
 {
     if (auto join = TMaybeOp<TJoinOperator>(node)) {
+        // The decision sees through references, as Attach sees the copies.
         const auto decision = ChooseRuntimeFilter(*join.Cast(), false);
-        if (decision && decision->PassFraction
-            && (!best || *decision->PassFraction < best->PassFraction)) {
-            for (const auto& placement : PlacementCandidates(
-                    ProbeInput(*join.Cast(), decision->BuildSide),
-                    ProbeKeys(*join.Cast(), decision->BuildSide))) {
-                for (const auto& target : placement) {
-                    if (target.Operator.Get() == &input) {
-                        best = TRuntimeFilterReach{
-                            .PassFraction = *decision->PassFraction,
-                            .ProbeKeys = target.ProbeKeys};
+        if (decision && decision->PassFraction) {
+            std::unordered_map<const TCteRef*, TRuntimeFilterReach> reaches;
+            for (const auto& target : decision->Targets) {
+                // Stages run from the target up. Only the outermost reference
+                // is in `node`'s plan: the inner ones are inlined only with it.
+                for (auto stage = target.UpstreamStages.rbegin();
+                    stage != target.UpstreamStages.rend(); ++stage) {
+                    if (auto ref = TMaybeOp<TCteRef>(stage->Operator)) {
+                        auto& reach = reaches[ref.Cast().Get()];
+                        reach.PassFraction = *decision->PassFraction;
+                        reach.Targets.push_back(target.Operator);
+                        break;
                     }
                 }
+            }
+            for (auto& [ref, reach] : reaches) {
+                out[ref].push_back(std::move(reach));
             }
         }
     }
     for (const auto& child : node->Inputs()) {
-        CollectRuntimeFilterReach(child, input, best);
+        CollectReferenceRuntimeFilters(child, out);
     }
 }
 
 } // namespace
 
-std::optional<TRuntimeFilterReach> ExpectedRuntimeFilterReach(
-    const TOperatorPtr& root, const IOperator& input)
-{
-    std::optional<TRuntimeFilterReach> best;
-    CollectRuntimeFilterReach(root, input, best);
-    return best;
-}
-
-std::vector<TOperatorPtr> DeepestRuntimeFilterTargets(
-    const TOperatorPtr& op, const std::vector<std::string>& probeKeys)
-{
-    std::vector<TOperatorPtr> targets;
-    for (const auto& target : PlacementCandidates(op, probeKeys).back()) {
-        targets.push_back(target.Operator);
-    }
-    return targets;
+TReferenceRuntimeFilters InlinedReferenceRuntimeFilters(const TOperatorPtr& root) {
+    TReferenceRuntimeFilters filters;
+    CollectReferenceRuntimeFilters(root, filters);
+    return filters;
 }
 
 std::vector<TRuntimeFilterScanKey> RuntimeFilterScanKeys(
