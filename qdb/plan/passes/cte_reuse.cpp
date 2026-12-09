@@ -10,6 +10,7 @@
 #include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/project.h>
+#include <qdb/plan/ops/source.h>
 
 #include <algorithm>
 #include <cassert>
@@ -162,17 +163,54 @@ struct TFilteredCost {
     double Pass = 1.0; // the share of the operator's output rows left
 };
 
-// The cost of `op` when a runtime filter keeps `pass` of the rows that leave
-// `targets`: an operator above a target does its own work for the rows left.
-// Nullopt when no target is below `op`.
-std::optional<TFilteredCost> FilteredCost(
-    const TOperatorPtr& op, const std::vector<TOperatorPtr>& targets, double pass)
+// CPU per unit of these costs (TPC-DS SF10, --instrumentation:operators=true): 1.5-2.0 ns
+// for a scan that tests a runtime filter, 0.3-0.7 ns for an aggregate; 3 is the low end.
+constexpr double ScanWeight = 3.0;
+
+struct TScanCosts {
+    const TCteUsageMap& Usage;
+    std::unordered_map<const TCteDefinition*, double> Definitions;
+};
+
+// The cost of the scans below `op`, those of a definition read once included:
+// it is inlined into every copy, while a shared one may be a spool. Each
+// definition is walked once.
+double ScanCost(const TOperatorPtr& op, TScanCosts& scans) {
+    if (auto ref = TMaybeOp<TCteRef>(op)) {
+        auto* def = ref.Cast()->Def().get();
+        auto it = scans.Definitions.find(def);
+        if (it == scans.Definitions.end()) {
+            const bool inlined = scans.Usage.at(def).StaticRefCount < 2;
+            it = scans.Definitions.emplace(def,
+                inlined && def->Plan ? ScanCost(def->Plan, scans) : 0.0).first;
+        }
+        return it->second;
+    }
+    if (TMaybeOp<TSourceOperator>(op)) {
+        return op->Stats_ ? op->Stats_->Cost : 0.0;
+    }
+    double cost = 0.0;
+    for (const auto& input : op->Inputs()) {
+        cost += ScanCost(input, scans);
+    }
+    return cost;
+}
+
+double WeightedCost(const TOperatorPtr& op, TScanCosts& scans) {
+    return (op->Stats_ ? op->Stats_->Cost : 0.0) + (ScanWeight - 1.0) * ScanCost(op, scans);
+}
+
+// The cost of `op`, scans weighted, when a runtime filter keeps `pass` of the
+// rows that leave `targets`: an operator above a target does its own work for
+// the rows left. Nullopt when no target is below `op`.
+std::optional<TFilteredCost> FilteredCost(const TOperatorPtr& op,
+    const std::vector<TOperatorPtr>& targets, double pass, TScanCosts& scans)
 {
     if (!op->Stats_) {
         return std::nullopt;
     }
     if (std::ranges::find(targets, op) != targets.end()) {
-        return TFilteredCost{.Cost = op->Stats_->Cost, .Pass = pass};
+        return TFilteredCost{.Cost = WeightedCost(op, scans), .Pass = pass};
     }
     double inputs = 0.0;
     double filteredInputs = 0.0;
@@ -182,12 +220,11 @@ std::optional<TFilteredCost> FilteredCost(
     std::vector<double> rows;
     bool reached = false;
     for (const auto& input : op->Inputs()) {
-        const double full = input->Stats_ ? input->Stats_->Cost : 0.0;
         rows.push_back(input->Stats_ ? static_cast<double>(input->Stats_->RowCount) : 0.0);
-        const auto cost = FilteredCost(input, targets, pass);
-        filtered.push_back(cost.value_or(TFilteredCost{.Cost = full}));
+        auto cost = FilteredCost(input, targets, pass, scans);
         reached |= cost.has_value();
-        inputs += full;
+        filtered.push_back(cost ? *cost : TFilteredCost{.Cost = WeightedCost(input, scans)});
+        inputs += input->Stats_ ? input->Stats_->Cost : 0.0;
         filteredInputs += filtered.back().Cost;
         inputRows += rows.back();
         filteredRows += filtered.back().Pass * rows.back();
@@ -217,16 +254,20 @@ std::optional<TFilteredCost> FilteredCost(
 }
 
 // A spool must be complete before a consumer's filter applies, so only an
-// inlined copy gets the filters of its consumers.
-double InlinedCopyCost(const TCteDefinition& def, const std::vector<TRuntimeFilterReach>& filters) {
-    double cost = def.Plan->Stats_->Cost;
+// inlined copy gets the filters of its consumers. The copy keeps the share of
+// the definition's weighted cost that its filters leave.
+double InlinedCopyCost(const TCteDefinition& def,
+    const std::vector<TRuntimeFilterReach>& filters, TScanCosts& scans)
+{
+    const double full = WeightedCost(def.Plan, scans);
+    double share = 1.0;
     for (const auto& filter : filters) {
-        const auto filtered = FilteredCost(def.Plan, filter.Targets, filter.PassFraction);
-        if (filtered) {
-            cost = std::min(cost, filtered->Cost);
+        const auto filtered = FilteredCost(def.Plan, filter.Targets, filter.PassFraction, scans);
+        if (filtered && full > 0.0) {
+            share = std::min(share, filtered->Cost / full);
         }
     }
-    return cost;
+    return share * def.Plan->Stats_->Cost;
 }
 
 // Inline re-executes the definition per reference; materialize runs it once and
@@ -353,6 +394,7 @@ TCteReuseDecisions ChooseCteReuse(
     const TOperatorPtr& main, const TCteUsageMap& usage, bool runtimeFilters)
 {
     std::unordered_map<TCteDefinition*, std::vector<double>> copyCosts;
+    TScanCosts scans{.Usage = usage};
     if (runtimeFilters) {
         auto filters = InlinedReferenceRuntimeFilters(main);
         for (const auto& def : CollectCteDefinitions(main)) {
@@ -361,7 +403,7 @@ TCteReuseDecisions ChooseCteReuse(
         for (const auto& [ref, reaches] : filters) {
             const auto& def = ref->Def();
             if (def->Plan && def->Plan->Stats_) {
-                copyCosts[def.get()].push_back(InlinedCopyCost(*def, reaches));
+                copyCosts[def.get()].push_back(InlinedCopyCost(*def, reaches, scans));
             }
         }
     }

@@ -382,10 +382,11 @@ TEST(CteReuse, RuntimeFilterOnReferencesFavorsInline) {
 // Inlined, each reference would still scan t and probe the join in full: the
 // filter stays on the join's output when the dimension keeps half of t, and it
 // lands on the dimension, the join's build side, when the definition groups by
-// the dimension key. A spool does that work once.
+// the dimension key. A spool does that work once. t stays below
+// FilteredBuildMinProbeRows, so the copy's join publishes no filter into t.
 TEST(CteReuse, RuntimeFilterSparingNoFactWorkKeepsSpool) {
     auto integer = TestTypes().MakeInteger();
-    NQdb::TNdvMockSource t({"o", "w"}, {integer, integer}, 1'000'000, {100'000, 1'000});
+    NQdb::TNdvMockSource t({"o", "w"}, {integer, integer}, 999'999, {100'000, 1'000});
     NQdb::TNdvMockSource g({"w", "f"}, {integer, integer}, 1'000, {1'000, 2});
     NQdb::TNdvMockSource d({"k", "f"}, {integer, integer}, 1'000, {1'000, 100});
     std::map<std::string, ITable*> tables = {{"t", &t}, {"g", &g}, {"d", &d}};
@@ -403,6 +404,56 @@ TEST(CteReuse, RuntimeFilterSparingNoFactWorkKeepsSpool) {
         std::ostringstream text;
         PrintPlanTreeWithCtes(text, plan);
         EXPECT_EQ(FindConsumers(plan).size(), 2u) << definition << "\n" << text.str();
+    }
+}
+
+// With a million rows in t, the copy's join publishes the filter that reaches g
+// into t, so the copies read t's matching rows only up from the scan.
+TEST(CteReuse, RuntimeFilterChainedIntoFactFavorsInline) {
+    auto integer = TestTypes().MakeInteger();
+    NQdb::TNdvMockSource t({"o", "w"}, {integer, integer}, 1'000'000, {100'000, 1'000});
+    NQdb::TNdvMockSource g({"w", "f"}, {integer, integer}, 1'000, {1'000, 2});
+    NQdb::TNdvMockSource d({"k", "f"}, {integer, integer}, 1'000, {1'000, 100});
+    std::map<std::string, ITable*> tables = {{"t", &t}, {"g", &g}, {"d", &d}};
+    auto plan = BuildSqlPlan("WITH x AS ("
+        "SELECT g.w AS o, count(*) AS n FROM t JOIN g ON t.w = g.w GROUP BY g.w) "
+        "SELECT d.k FROM d WHERE d.f = 1 "
+        "AND d.k IN (SELECT o FROM x) AND d.k IN (SELECT o FROM x)", tables);
+    ApplyPlanPasses(TestTypes(), plan, {
+        .EnableRuntimeFilters = true,
+        .Annotation = TestAnnotation(),
+    });
+    std::ostringstream text;
+    PrintPlanTreeWithCtes(text, plan);
+    EXPECT_TRUE(FindConsumers(plan).empty()) << text.str();
+    EXPECT_EQ(FilteredSources(plan), 4u) << text.str(); // g and t in each copy
+}
+
+// The filter reaches each copy's scan of t, but the copy still reads all of t
+// while the aggregate above it is what the filter saves (TPC-DS n4 of the #904
+// review: 1.38x master at SF10 when inlined). A spool reads t once. The same
+// holds when t is read through a definition that is inlined into each copy.
+TEST(CteReuse, RuntimeFilterBelowWideAggregateKeepsSpool) {
+    auto integer = TestTypes().MakeInteger();
+    NQdb::TNdvMockSource t({"k", "a", "b", "c", "e", "g", "h", "m"},
+        std::vector<NQumir::NAst::TTypePtr>(8, integer), 1'000'000,
+        {100'000, 1'000, 1'000, 1'000, 1'000, 1'000, 1'000, 1'000});
+    NQdb::TNdvMockSource d({"k", "f"}, {integer, integer}, 1'000, {1'000, 100});
+    std::map<std::string, ITable*> tables = {{"t", &t}, {"d", &d}};
+    const std::string aggregate = "SELECT k, count(*) AS n, sum(a) AS sa, sum(b) AS sb, "
+        "sum(c) AS sc, sum(e) AS se, max(g) AS mg, min(h) AS mh FROM ";
+    for (const std::string definitions : {
+            "x AS (" + aggregate + "t GROUP BY k)",
+            "s AS (SELECT * FROM t), x AS (" + aggregate + "s GROUP BY k)"}) {
+        auto plan = BuildSqlPlan("WITH " + definitions + " SELECT d.k FROM d WHERE d.f = 1 "
+            "AND d.k IN (SELECT k FROM x) AND d.k IN (SELECT k FROM x)", tables);
+        ApplyPlanPasses(TestTypes(), plan, {
+            .EnableRuntimeFilters = true,
+            .Annotation = TestAnnotation(),
+        });
+        std::ostringstream text;
+        PrintPlanTreeWithCtes(text, plan);
+        EXPECT_EQ(FindConsumers(plan).size(), 2u) << definitions << "\n" << text.str();
     }
 }
 
