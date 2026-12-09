@@ -872,8 +872,9 @@ when an underscore follows the `%`.
   `CoerceSetOpBranches`, `unbound_vars`, `typing` — normalization and checking.
 - `CoerceStringLiterals` runs once after the first `AnnotateTypes`. The parser
   types a quoted literal as VARCHAR; PostgreSQL gives it the type of the operand
-  it is compared with. A literal compared with a DATE, or an IN-list item of a
-  DATE, becomes its DATE constant, as `DATE '...'` does in the parser. Estimates
+  it is compared with. A literal compared with a DATE, an IN-list item of a
+  DATE, or a literal cast to DATE becomes its DATE constant, as `DATE '...'`
+  does in the parser. Estimates
   and pruning then see a constant bound, and kernels do not parse the string
   on every row. An invalid date is a planning error, as in PostgreSQL.
 - `EstimateStats` — produces the row counts,
