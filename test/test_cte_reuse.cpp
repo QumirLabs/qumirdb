@@ -19,6 +19,7 @@
 
 #include <qumir/parser/core/printer.h>
 
+#include <chrono>
 #include <expected>
 #include <map>
 #include <memory>
@@ -378,27 +379,57 @@ TEST(CteReuse, RuntimeFilterOnReferencesFavorsInline) {
     }
 }
 
-// The dimension join keeps half of t, so the filter on t's key stays on the
-// join's output in each copy: inlined, every reference would scan and join t.
-TEST(CteReuse, RuntimeFilterAboveCopyJoinKeepsSpool) {
+// Inlined, each reference would still scan t and probe the join in full: the
+// filter stays on the join's output when the dimension keeps half of t, and it
+// lands on the dimension, the join's build side, when the definition groups by
+// the dimension key. A spool does that work once.
+TEST(CteReuse, RuntimeFilterSparingNoFactWorkKeepsSpool) {
     auto integer = TestTypes().MakeInteger();
-    NQdb::TNdvMockSource t({"o", "w"}, {integer, integer}, 1'000'000, {100'000, 10});
-    NQdb::TNdvMockSource g({"w", "f"}, {integer, integer}, 10, {10, 2});
+    NQdb::TNdvMockSource t({"o", "w"}, {integer, integer}, 1'000'000, {100'000, 1'000});
+    NQdb::TNdvMockSource g({"w", "f"}, {integer, integer}, 1'000, {1'000, 2});
     NQdb::TNdvMockSource d({"k", "f"}, {integer, integer}, 1'000, {1'000, 100});
     std::map<std::string, ITable*> tables = {{"t", &t}, {"g", &g}, {"d", &d}};
-    const std::string sql =
-        "WITH x AS (SELECT t.o FROM t JOIN g ON t.w = g.w WHERE g.f <> 0) "
-        "SELECT d.k FROM d WHERE d.f = 1 "
-        "AND d.k IN (SELECT o FROM x) AND d.k IN (SELECT o FROM x)";
 
+    for (const std::string definition : {
+            "SELECT t.o FROM t JOIN g ON t.w = g.w WHERE g.f <> 0",
+            "SELECT g.w AS o, count(*) AS n FROM t JOIN g ON t.w = g.w GROUP BY g.w"}) {
+        auto plan = BuildSqlPlan("WITH x AS (" + definition + ") "
+            "SELECT d.k FROM d WHERE d.f = 1 "
+            "AND d.k IN (SELECT o FROM x) AND d.k IN (SELECT o FROM x)", tables);
+        ApplyPlanPasses(TestTypes(), plan, {
+            .EnableRuntimeFilters = true,
+            .Annotation = TestAnnotation(),
+        });
+        std::ostringstream text;
+        PrintPlanTreeWithCtes(text, plan);
+        EXPECT_EQ(FindConsumers(plan).size(), 2u) << definition << "\n" << text.str();
+    }
+}
+
+// Each definition reads the previous one twice. The reuse decision looks into a
+// reference but not into the references inside it, so planning stays linear.
+TEST(CteReuse, DefinitionChainPlansInLinearTime) {
+    auto integer = TestTypes().MakeInteger();
+    NQdb::TNdvMockSource t({"o", "w"}, {integer, integer}, 1'000'000, {100'000, 1'000});
+    NQdb::TNdvMockSource d({"k", "f"}, {integer, integer}, 1'000, {1'000, 100});
+    std::map<std::string, ITable*> tables = {{"t", &t}, {"d", &d}};
+    constexpr int Depth = 20;
+    std::string sql = "WITH x1 AS (SELECT o AS k FROM t WHERE w = 7)";
+    for (int i = 2; i <= Depth; ++i) {
+        const auto prev = "x" + std::to_string(i - 1);
+        sql += ", x" + std::to_string(i) + " AS (SELECT k FROM " + prev
+            + " UNION ALL SELECT k FROM " + prev + ")";
+    }
+    sql += " SELECT count(*) FROM x" + std::to_string(Depth) + " x, d WHERE x.k = d.k AND d.f = 1";
+
+    const auto start = std::chrono::steady_clock::now();
     auto plan = BuildSqlPlan(sql, tables);
     ApplyPlanPasses(TestTypes(), plan, {
         .EnableRuntimeFilters = true,
         .Annotation = TestAnnotation(),
     });
-    std::ostringstream text;
-    PrintPlanTreeWithCtes(text, plan);
-    EXPECT_EQ(FindConsumers(plan).size(), 2u) << text.str();
+    // Walking the chain once per path takes minutes.
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(10));
 }
 
 // Every reference filters b, so their disjunction (deduped to b = 1) is pushed

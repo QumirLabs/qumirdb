@@ -13,6 +13,7 @@
     "cte_like.sql": {"order": "unordered"},
     "cte_twice.sql": {"order": "unordered"},
     "cte_computed.sql": {"order": "unordered"},
-    "cte_group_key_join.sql": {"order": "unordered"}
+    "cte_group_key_join.sql": {"order": "unordered"},
+    "cte_inlined_runtime_filter.sql": {"order": "unordered"}
   }
 }

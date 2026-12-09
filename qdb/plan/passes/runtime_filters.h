@@ -34,9 +34,11 @@ struct TRuntimeFilterReach {
 using TReferenceRuntimeFilters =
     std::unordered_map<const TCteRef*, std::vector<TRuntimeFilterReach>>;
 
-// For each CTE reference in `root`, the filters that AttachRuntimeFilters would
-// place inside it for the joins of `root`, had the reference been inlined. Run
-// before ApplyCteReuse; filters without an NDV estimate are left out.
+// For each CTE reference in `root`, the runtime filters that AttachRuntimeFilters
+// would place inside it, had it been inlined: the targets that a join of `root`
+// chooses there and those that the copy's own joins chain from them. A reference
+// inside the definition is a target, not entered. Run before ApplyCteReuse;
+// filters without an NDV estimate are left out.
 TReferenceRuntimeFilters InlinedReferenceRuntimeFilters(const TOperatorPtr& root);
 
 // A file column of a source whose values a runtime filter's probe key Key carries.

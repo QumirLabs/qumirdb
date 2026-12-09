@@ -72,7 +72,8 @@ struct TFilterDecision {
 
 std::vector<TConsumerPlacement> PlacementCandidates(
     TOperatorPtr target, std::vector<std::string> probeKeys,
-    std::optional<TKeyEstimate> buildKey = std::nullopt);
+    std::optional<TKeyEstimate> buildKey = std::nullopt,
+    bool inReference = false);
 void AttachPlacement(const TConsumerPlacement& placement, uint32_t id);
 void RemoveFilterUse(const TOperatorPtr& root, uint32_t id);
 void ReuseRuntimeFilters(const TOperatorPtr& root);
@@ -575,10 +576,10 @@ TOperatorPtr JoinKeyInput(const TJoinOperator& join,
 void AppendUpstreamCandidates(std::vector<TConsumerPlacement>& candidates,
     const TOperatorPtr& target, const TOperatorPtr& input,
     const std::vector<std::string>& inputKeys,
-    std::optional<TKeyEstimate> buildKey,
+    std::optional<TKeyEstimate> buildKey, bool inReference,
     double workPerRow = UpstreamOperatorWork)
 {
-    auto deeper = PlacementCandidates(input, inputKeys, buildKey);
+    auto deeper = PlacementCandidates(input, inputKeys, buildKey, inReference);
     for (auto& placement : deeper) {
         for (auto& consumer : placement) {
             consumer.UpstreamStages.push_back({
@@ -593,7 +594,7 @@ void AppendUpstreamCandidates(std::vector<TConsumerPlacement>& candidates,
 
 std::vector<TConsumerPlacement> PlacementCandidates(
     TOperatorPtr target, std::vector<std::string> probeKeys,
-    std::optional<TKeyEstimate> buildKey)
+    std::optional<TKeyEstimate> buildKey, bool inReference)
 {
     std::vector<TConsumerPlacement> candidates{
         TConsumerPlacement{{.Operator = target, .ProbeKeys = probeKeys}}};
@@ -601,13 +602,13 @@ std::vector<TConsumerPlacement> PlacementCandidates(
         auto input = predicate.Cast()->Input();
         if (PreservesKeys(target, input, probeKeys)) {
             AppendUpstreamCandidates(candidates, target, input, probeKeys,
-                buildKey);
+                buildKey, inReference);
         }
     } else if (auto project = TMaybeOp<TProjectOperator>(target)) {
         auto inputKeys = ProjectInputKeys(*project.Cast(), probeKeys);
         if (inputKeys) {
             AppendUpstreamCandidates(candidates, target,
-                project.Cast()->Input(), *inputKeys, buildKey);
+                project.Cast()->Input(), *inputKeys, buildKey, inReference);
         }
     } else if (auto aggregate = TMaybeOp<TAggregateOperator>(target)) {
         const auto& groupKeys = aggregate.Cast()->GroupKeys();
@@ -623,7 +624,7 @@ std::vector<TConsumerPlacement> PlacementCandidates(
                         != groupKeys.end();
                 })) {
             AppendUpstreamCandidates(candidates, target, input, probeKeys,
-                buildKey, AggregateRowWork);
+                buildKey, inReference, AggregateRowWork);
         }
     } else if (auto un = TMaybeOp<TUnionAllOperator>(target)) {
         auto branches = UnionBranchKeys(*un.Cast(), probeKeys);
@@ -633,7 +634,7 @@ std::vector<TConsumerPlacement> PlacementCandidates(
             for (size_t i = 0; i < branches->size(); ++i) {
                 auto branch = PlacementCandidates(
                     un.Cast()->Inputs()[i],
-                    std::move((*branches)[i]), buildKey);
+                    std::move((*branches)[i]), buildKey, inReference);
                 size_t bestIndex = 0;
                 std::optional<double> bestScore;
                 for (size_t candidate = 0; candidate < branch.size(); ++candidate) {
@@ -661,18 +662,20 @@ std::vector<TConsumerPlacement> PlacementCandidates(
         auto input = JoinKeyInput(*join.Cast(), probeKeys);
         if (input) {
             auto deeper = PlacementCandidates(
-                std::move(input), std::move(probeKeys), buildKey);
+                std::move(input), std::move(probeKeys), buildKey, inReference);
             candidates.insert(candidates.end(),
                 std::make_move_iterator(deeper.begin()),
                 std::make_move_iterator(deeper.end()));
         }
-    } else if (auto ref = TMaybeOp<TCteRef>(target)) {
+    } else if (auto ref = TMaybeOp<TCteRef>(target); ref && !inReference) {
         // References exist only before ApplyCteReuse. An inlined copy replaces
-        // the reference, which does no work of its own.
+        // the reference, which does no work of its own. A reference inside the
+        // definition stays a target: entering it too would walk a chain of
+        // definitions once per path through it.
         const auto& plan = ref.Cast()->Def()->Plan;
         if (plan && PreservesKeys(target, plan, probeKeys)) {
             AppendUpstreamCandidates(candidates, target, plan, probeKeys,
-                buildKey, /*workPerRow=*/0.0);
+                buildKey, /*inReference=*/true, /*workPerRow=*/0.0);
         }
     }
     return candidates;
@@ -848,6 +851,49 @@ void PlaceRuntimeFilterConsumers(const TOperatorPtr& root) {
 
 namespace {
 
+// Marks the operators at or above a target.
+bool MarkFiltered(const TOperatorPtr& op, const std::vector<TOperatorPtr>& targets,
+    std::unordered_set<const IOperator*>& filtered)
+{
+    bool reached = std::ranges::find(targets, op) != targets.end();
+    for (const auto& child : op->Inputs()) {
+        reached |= MarkFiltered(child, targets, filtered);
+    }
+    if (reached) {
+        filtered.insert(op.Get());
+    }
+    return reached;
+}
+
+// Attach decides the joins of a copy after it places the enclosing join's
+// filter there. A join that publishes a filter from the input it reaches
+// carries it into the other input, which then keeps the same share of rows.
+// A target inside a definition that the copy reads counts at its reference.
+void ChainRuntimeFilters(const TOperatorPtr& op,
+    const std::unordered_set<const IOperator*>& filtered,
+    std::vector<TOperatorPtr>& targets)
+{
+    if (auto join = TMaybeOp<TJoinOperator>(op)) {
+        const bool left = filtered.contains(join.Cast()->Left().Get());
+        if (left != filtered.contains(join.Cast()->Right().Get())) {
+            const auto decision = ChooseRuntimeFilter(*join.Cast(), false);
+            if (decision && (decision->BuildSide == EJoinFilterSide::Left) == left) {
+                for (const auto& target : decision->Targets) {
+                    const auto ref = std::ranges::find_if(target.UpstreamStages,
+                        [](const auto& stage) { return TMaybeOp<TCteRef>(stage.Operator); });
+                    targets.push_back(ref == target.UpstreamStages.end()
+                        ? target.Operator : ref->Operator);
+                }
+            }
+        }
+    }
+    for (const auto& child : op->Inputs()) {
+        if (filtered.contains(child.Get())) {
+            ChainRuntimeFilters(child, filtered, targets);
+        }
+    }
+}
+
 void CollectReferenceRuntimeFilters(const TOperatorPtr& node,
     TReferenceRuntimeFilters& out)
 {
@@ -855,21 +901,27 @@ void CollectReferenceRuntimeFilters(const TOperatorPtr& node,
         // The decision sees through references, as Attach sees the copies.
         const auto decision = ChooseRuntimeFilter(*join.Cast(), false);
         if (decision && decision->PassFraction) {
-            std::unordered_map<const TCteRef*, TRuntimeFilterReach> reaches;
+            std::unordered_map<const TCteRef*, TConsumerPlacement> placements;
             for (const auto& target : decision->Targets) {
-                // Stages run from the target up. Only the outermost reference
-                // is in `node`'s plan: the inner ones are inlined only with it.
-                for (auto stage = target.UpstreamStages.rbegin();
-                    stage != target.UpstreamStages.rend(); ++stage) {
-                    if (auto ref = TMaybeOp<TCteRef>(stage->Operator)) {
-                        auto& reach = reaches[ref.Cast().Get()];
-                        reach.PassFraction = *decision->PassFraction;
-                        reach.Targets.push_back(target.Operator);
-                        break;
+                // Placement enters one reference at most.
+                for (const auto& stage : target.UpstreamStages) {
+                    if (auto ref = TMaybeOp<TCteRef>(stage.Operator)) {
+                        placements[ref.Cast().Get()].push_back(target);
                     }
                 }
             }
-            for (auto& [ref, reach] : reaches) {
+            for (const auto& [ref, placement] : placements) {
+                const auto& plan = ref->Def()->Plan;
+                TRuntimeFilterReach reach{.PassFraction = *decision->PassFraction};
+                for (const auto& target : placement) {
+                    reach.Targets.push_back(target.Operator);
+                }
+                std::unordered_set<const IOperator*> filtered;
+                MarkFiltered(plan, reach.Targets, filtered);
+                // Id 0 is never published: the uses only inform the decisions.
+                AttachPlacement(placement, 0);
+                ChainRuntimeFilters(plan, filtered, reach.Targets);
+                RemoveFilterUse(plan, 0);
                 out[ref].push_back(std::move(reach));
             }
         }

@@ -639,11 +639,16 @@ otherwise it stays a materialized `cte-ref` shared by consumers.
 
 With runtime filters on, each inlined copy is costed under the filters that
 `AttachRuntimeFilters` would place inside it: its placement choice sees the
-reference as its definition's plan. The operators above a filter's target do
-their work only for the rows the filter keeps; a join with the target below one
-input still reads the other input in full. A filter that stays on the copy's
-output saves nothing inside it. A spool gets no such filter, because it is
-complete before any reference reads it. This extends the per-reference costing of
+reference as its definition's plan, but not the references inside that plan.
+Attach decides the copy's own joins after it places the enclosing join's filter,
+so a copy's join that publishes a filter from the input the first one reaches
+carries it into its other input. The operators above a filter's target do their
+work only for the rows the filter keeps. A join whose filtered input is the
+smaller one, its build side, still reads, shuffles and probes the larger input
+in full; the costs rate that work low next to the join's output, so nothing
+above such a join is credited. A filter that stays on the copy's output saves
+nothing inside it. A spool gets no such filter, because it is complete before
+any reference reads it. This extends the per-reference costing of
 [El-Helw et al., "Optimization of Common Table Expressions in MPP Database
 Systems" (PVLDB 8(12), 2015)](https://doi.org/10.14778/2824032.2824068), where
 an inlined copy can use the predicates of its own context, to predicates that

@@ -157,45 +157,63 @@ double OutputBytes(const TCteDefinition& def, const std::unordered_set<std::stri
     return rows * width;
 }
 
+struct TFilteredCost {
+    double Cost = 0.0;
+    double Pass = 1.0; // the share of the operator's output rows left
+};
+
 // The cost of `op` when a runtime filter keeps `pass` of the rows that leave
-// `targets`: an operator above a target does its own work for those rows only,
-// but a join still reads its other input in full. Nullopt when no target is
-// below `op`.
-std::optional<double> FilteredCost(
+// `targets`: an operator above a target does its own work for the rows left.
+// Nullopt when no target is below `op`.
+std::optional<TFilteredCost> FilteredCost(
     const TOperatorPtr& op, const std::vector<TOperatorPtr>& targets, double pass)
 {
     if (!op->Stats_) {
         return std::nullopt;
     }
     if (std::ranges::find(targets, op) != targets.end()) {
-        return op->Stats_->Cost;
+        return TFilteredCost{.Cost = op->Stats_->Cost, .Pass = pass};
     }
     double inputs = 0.0;
     double filteredInputs = 0.0;
-    std::vector<double> costs;
+    double inputRows = 0.0;
+    double filteredRows = 0.0;
+    std::vector<TFilteredCost> filtered;
     std::vector<double> rows;
     bool reached = false;
     for (const auto& input : op->Inputs()) {
         const double full = input->Stats_ ? input->Stats_->Cost : 0.0;
-        const double inputRows = input->Stats_
-            ? static_cast<double>(input->Stats_->RowCount) : 0.0;
-        const auto filtered = FilteredCost(input, targets, pass);
+        rows.push_back(input->Stats_ ? static_cast<double>(input->Stats_->RowCount) : 0.0);
+        const auto cost = FilteredCost(input, targets, pass);
+        filtered.push_back(cost.value_or(TFilteredCost{.Cost = full}));
+        reached |= cost.has_value();
         inputs += full;
-        filteredInputs += filtered.value_or(full);
-        costs.push_back(filtered.value_or(full));
-        rows.push_back(filtered ? pass * inputRows : inputRows);
-        reached |= filtered.has_value();
+        filteredInputs += filtered.back().Cost;
+        inputRows += rows.back();
+        filteredRows += filtered.back().Pass * rows.back();
     }
     if (!reached) {
         return std::nullopt;
     }
     if (auto join = TMaybeOp<TJoinOperator>(op)) {
-        return EstimateJoinCost(costs[0], costs[1], rows[0], rows[1],
-            pass * static_cast<double>(op->Stats_->RowCount),
-            EstimateTypeWidth(op->OutputColumns()),
-            JoinKeyWidth(join.Cast()->Left(), join.Cast()->Right(), join.Cast()->Keys()));
+        // A filter below the smaller input, the build side, leaves the larger
+        // one to be read, shuffled and probed in full. These costs underrate
+        // that work next to the output's, so nothing above the join is credited.
+        const size_t larger = rows[0] > rows[1] ? 0 : 1;
+        const double out = rows[0] == rows[1]
+            ? std::min(filtered[0].Pass, filtered[1].Pass) : filtered[larger].Pass;
+        return TFilteredCost{
+            .Cost = EstimateJoinCost(filtered[0].Cost, filtered[1].Cost,
+                filtered[0].Pass * rows[0], filtered[1].Pass * rows[1],
+                out * static_cast<double>(op->Stats_->RowCount),
+                EstimateTypeWidth(op->OutputColumns()),
+                JoinKeyWidth(join.Cast()->Left(), join.Cast()->Right(), join.Cast()->Keys())),
+            .Pass = out};
     }
-    return filteredInputs + pass * std::max(0.0, op->Stats_->Cost - inputs);
+    const double share = inputRows > 0.0 ? filteredRows / inputRows : 1.0;
+    return TFilteredCost{
+        .Cost = filteredInputs + share * std::max(0.0, op->Stats_->Cost - inputs),
+        .Pass = share};
 }
 
 // A spool must be complete before a consumer's filter applies, so only an
@@ -203,8 +221,10 @@ std::optional<double> FilteredCost(
 double InlinedCopyCost(const TCteDefinition& def, const std::vector<TRuntimeFilterReach>& filters) {
     double cost = def.Plan->Stats_->Cost;
     for (const auto& filter : filters) {
-        cost = std::min(cost, FilteredCost(def.Plan, filter.Targets, filter.PassFraction)
-            .value_or(cost));
+        const auto filtered = FilteredCost(def.Plan, filter.Targets, filter.PassFraction);
+        if (filtered) {
+            cost = std::min(cost, filtered->Cost);
+        }
     }
     return cost;
 }
