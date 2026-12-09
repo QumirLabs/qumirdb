@@ -107,15 +107,18 @@ private:
     // Runs `op` on Arena_, or on `arena`.
     bool Dispatch(ERowJoinKernelOp op, TRowSet* batch);
     bool Dispatch(ERowJoinKernelOp op, TRowSet* batch, TArenaState& arena);
-    bool DrainReadyOutput(TRowSet& rowSet);
+    // Materializes the next output batch of Probed_; false when none is left.
+    bool EmitProbedMatches(TRowSet& rowSet);
     // Pulls one build batch; true when the build side made progress or ended.
     bool PullBuildBatch(const TFetch& build);
     // Pulls one probe batch: kept in PendingProbe_ while the table is not
     // built, probed otherwise. True when the probe side made progress or ended.
     bool PullProbeBatch(const TFetch& probe);
-    // Looks the batch up, materializes its matches into ReadyOutput_ and
-    // releases it.
+    // Looks the batch up and keeps it as Probed_ while it has matches to
+    // materialize; releases it otherwise.
     void ProbeBatch(TRowSet& batch);
+    // Takes a held probe batch out of the instrumentation's retained input.
+    void UnretainProbe(const TRowSet& batch);
     // The probe side may be read ahead of the build: the budget is not reached.
     bool CanHoldProbe() const;
     // Payload bytes of the batch, by the instrumentation measure kernel.
@@ -144,7 +147,10 @@ private:
     std::deque<THeldProbe> PendingProbe_;
     size_t ProbeHoldBytes_;
     uint64_t HeldProbeBytes_ = 0;
-    std::deque<TRowSet> ReadyOutput_;
+    // The probed batch whose matches from ProbedCursor_ on are not yet materialized.
+    TRowSet Probed_{};
+    bool HasProbed_ = false;
+    int64_t ProbedCursor_ = 0;
     bool Initialized_ = false;
     bool BuildDone_ = false;
     // The probe input ended; batches may still wait in PendingProbe_.
