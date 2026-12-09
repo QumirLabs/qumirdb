@@ -977,7 +977,9 @@ TEST(JoinPlanner, RuntimeFilterUsesEachUnionBranchKeyName) {
     EXPECT_EQ(bindings->Filter->StatsSnapshot().RejectedRows, 3u);
 }
 
-TEST(JoinPlanner, RuntimeFilterCrossesOnlySameSideInnerJoinKeys) {
+// A filter enters the join input that holds its key if the join preserves that
+// input (targetSide 0 or 1) and stays above the join otherwise (2).
+TEST(JoinPlanner, RuntimeFilterCrossesJoinsIntoPreservedKeyInput) {
     for (const auto& [nestedType, parentKey, matchKey, targetSide, mode] : {
              std::tuple{EJoinType::Inner, "av", int64_t{10}, 0,
                  NScheduler::EExecutionMode::SingleThreadedScheduler},
@@ -985,7 +987,17 @@ TEST(JoinPlanner, RuntimeFilterCrossesOnlySameSideInnerJoinKeys) {
                  NScheduler::EExecutionMode::ThreadedScheduler},
              std::tuple{EJoinType::Inner, "bv", int64_t{100}, 1,
                  NScheduler::EExecutionMode::ThreadedScheduler},
+             std::tuple{EJoinType::Left, "av", int64_t{10}, 0,
+                 NScheduler::EExecutionMode::ThreadedScheduler},
              std::tuple{EJoinType::Left, "bv", int64_t{100}, 2,
+                 NScheduler::EExecutionMode::ThreadedScheduler},
+             std::tuple{EJoinType::Right, "bv", int64_t{100}, 1,
+                 NScheduler::EExecutionMode::ThreadedScheduler},
+             std::tuple{EJoinType::Right, "av", int64_t{10}, 2,
+                 NScheduler::EExecutionMode::ThreadedScheduler},
+             std::tuple{EJoinType::Full, "av", int64_t{10}, 2,
+                 NScheduler::EExecutionMode::ThreadedScheduler},
+             std::tuple{EJoinType::LeftSemi, "av", int64_t{10}, 0,
                  NScheduler::EExecutionMode::ThreadedScheduler}}) {
         SCOPED_TRACE(parentKey);
         SCOPED_TRACE(JoinTypeName(nestedType));
@@ -994,8 +1006,12 @@ TEST(JoinPlanner, RuntimeFilterCrossesOnlySameSideInnerJoinKeys) {
         std::vector<int64_t> bk = {1, 2, 3}, bv = {100, 200, 300};
         std::vector<int64_t> rk = {matchKey}, rv = {1000};
         std::vector<TColumn> ac, bc, rc;
-        TMockSource a({"ak", "av"}, {KeyValBatch(ak.data(), av.data(), 3, ac)});
-        TMockSource b({"bk", "bv"}, {KeyValBatch(bk.data(), bv.data(), 3, bc)});
+        // Nullable values keep their type under NULL extension, as Parquet
+        // columns do, so only the join type decides.
+        const auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
+        const std::vector<TTypePtr> types = {i64, MakeNullableType(TestTypes(), i64)};
+        TMockSource a({"ak", "av"}, {KeyValBatch(ak.data(), av.data(), 3, ac)}, types);
+        TMockSource b({"bk", "bv"}, {KeyValBatch(bk.data(), bv.data(), 3, bc)}, types);
         TMockSource r({"rk", "rv"}, {KeyValBatch(rk.data(), rv.data(), 1, rc)});
         auto aSource = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(a), "A");
         auto bSource = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(b), "B");

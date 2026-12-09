@@ -530,10 +530,18 @@ std::optional<std::vector<std::vector<std::string>>> UnionBranchKeys(
     return branches;
 }
 
-TOperatorPtr InnerJoinKeyInput(const TJoinOperator& join,
+// The input holding every key, where a WHERE predicate on the keys goes: either
+// input of an inner join, the preserved input of an outer, semi or anti join
+// (Galindo-Legaria and Rosenthal, ACM TODS 1997), never a null-extended one.
+TOperatorPtr JoinKeyInput(const TJoinOperator& join,
     const std::vector<std::string>& keys)
 {
-    if (join.JoinType() != EJoinType::Inner || !join.Type
+    const auto type = join.JoinType();
+    const bool leftPreserved = type == EJoinType::Inner || type == EJoinType::Left
+        || type == EJoinType::LeftSemi || type == EJoinType::LeftAnti;
+    const bool rightPreserved = type == EJoinType::Inner || type == EJoinType::Right
+        || type == EJoinType::RightSemi || type == EJoinType::RightAnti;
+    if ((!leftPreserved && !rightPreserved) || !join.Type
         || !join.Left()->Type || !join.Right()->Type) {
         return nullptr;
     }
@@ -546,8 +554,8 @@ TOperatorPtr InnerJoinKeyInput(const TJoinOperator& join,
 
     TOperatorPtr input;
     for (const auto& key : keys) {
-        const bool fromLeft = SameKeyType(*output, key, *left, key);
-        const bool fromRight = SameKeyType(*output, key, *right, key);
+        const bool fromLeft = leftPreserved && SameKeyType(*output, key, *left, key);
+        const bool fromRight = rightPreserved && SameKeyType(*output, key, *right, key);
         if (fromLeft == fromRight) {
             return nullptr;
         }
@@ -646,7 +654,7 @@ std::vector<TConsumerPlacement> PlacementCandidates(
             candidates.push_back(std::move(fanout));
         }
     } else if (auto join = TMaybeOp<TJoinOperator>(target)) {
-        auto input = InnerJoinKeyInput(*join.Cast(), probeKeys);
+        auto input = JoinKeyInput(*join.Cast(), probeKeys);
         if (input) {
             auto deeper = PlacementCandidates(
                 std::move(input), std::move(probeKeys), buildKey);

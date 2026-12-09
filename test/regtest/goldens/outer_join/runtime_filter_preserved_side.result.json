@@ -1,0 +1,31 @@
+{
+  "schema": "<struct (kind string) (a <named Nullable [i64]>) (b <named Nullable [i64]>)>",
+  "rows": [
+    ["full intersect", "1", "1"],
+    ["full intersect", "2", "2"],
+    ["full intersect", "5", "5"],
+    ["full intersect", null, null],
+    ["left intersect", "1", "1"],
+    ["left intersect", "2", "2"],
+    ["left intersect", "5", "5"],
+    ["left intersect", null, null],
+    ["left", "100", "1"],
+    ["left", "100", "1"],
+    ["left", "100", null],
+    ["left", "100", null],
+    ["left", "101", "1"],
+    ["left", "101", "1"],
+    ["left", "101", "2"],
+    ["left", "101", "2"],
+    ["left", "102", "1"],
+    ["left", "102", "1"],
+    ["left", "102", null],
+    ["left", "102", null],
+    ["left", "200", "1"],
+    ["left", "200", "2"],
+    ["left", "500", "1"],
+    ["left", "500", null],
+    ["left", "501", "1"],
+    ["left", "501", "2"]
+  ]
+}
