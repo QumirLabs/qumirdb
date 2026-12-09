@@ -44,8 +44,22 @@
         </span>
         <button id="share-button" class="icon-button" type="button" title="Copy shared link" aria-label="Copy shared link"><i data-lucide="share-2"></i></button>
         <button id="datasets-toggle" class="icon-button" type="button" title="Datasets" aria-label="Datasets"><i data-lucide="database"></i></button>
+        <button id="web-limits-toggle" class="icon-button" type="button" title="What the web version lacks" aria-label="What the web version lacks" onclick="document.getElementById('web-limits').showModal()"><i data-lucide="help-circle"></i></button>
       </div>
     </header>
+
+    <dialog id="web-limits" class="version-dialog">
+      <h3>Optimizations missing in the web version</h3>
+      <p>The web version runs a simplified single-threaded engine, so these native optimizations are not applied:</p>
+      <ul>
+        <li>Runtime join filters (build-side keys filter the probe scan).</li>
+        <li>Parquet row-group pruning by min/max statistics.</li>
+        <li>Late materialization of wide columns.</li>
+        <li>Multi-threaded execution, scan splitting and hash shuffle.</li>
+      </ul>
+      <p>Every SQL construct the native engine runs also runs in the web version.</p>
+      <form method="dialog"><button type="submit">Close</button></form>
+    </dialog>
 
     <aside id="queries-pane" class="drawer drawer-left" aria-label="Saved queries">
       <div class="drawer-header">
