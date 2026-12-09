@@ -14,6 +14,7 @@
 #include <qumir/parser/type.h>
 #include <qumir/runner/runner_llvm.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -727,7 +728,7 @@ private:
         const NQumir::NAst::TExprPtr& residualPredicate = nullptr,
         const NQumir::NAst::TStructType* innerType = nullptr,
         size_t leftFieldCount = 0,
-        bool hasPrecomputedHash = false);
+        std::array<bool, 2> hasPrecomputedHash = {});
 
     // Emits the instrumentation kernel; CompileInstrumentation returns its slot.
     TGeneratedKernel EmitInstrumentation();

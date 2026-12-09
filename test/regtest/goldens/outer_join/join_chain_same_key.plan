@@ -1,0 +1,9 @@
+sort [ck asc, cv asc, ov asc, pv asc, sname asc]
+└─ project (ck, cv, ov, pv, sname)
+   └─ join left [o.ok = s.sk]
+      ├─ join inner [p.pk = c.ck]
+      │  ├─ source p AS p
+      │  └─ join left [c.ck = o.ok]
+      │     ├─ source c AS c
+      │     └─ source o AS o
+      └─ source s AS s

@@ -10,10 +10,12 @@
 #include <qdb/exec/sort_exec.h>
 #include <qdb/exec/window_exec.h>
 #include <qdb/io/row_layouts.h>
+#include <qdb/kernel/aggregate_key.h>
 #include <qdb/kernel/annotate_type.h>
 #include <qdb/kernel/column_value.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/finalize.h>
+#include <qdb/kernel/join_key.h>
 #include <qdb/kernel/spec.h>
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/filter.h>
@@ -49,6 +51,7 @@
 #include <numeric>
 #include <optional>
 #include <ostream>
+#include <ranges>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -251,31 +254,101 @@ bool CanReuseRuntimeFilterHash(const TOperatorPtr& probe, uint32_t filterId) {
     return true;
 }
 
-bool CanAggregateOnJoinPartitions(const TAggregateOperator& aggregate) {
-    if (aggregate.IsGlobal() || aggregate.GroupKeys().empty() || !aggregate.GroupingSets().empty()) {
-        return false;
-    }
-    auto input = aggregate.Input();
-    while (auto filter = TMaybeOp<TFilterOperator>(input)) {
-        input = filter.Cast()->Input();
-    }
-    auto join = TMaybeOp<TJoinOperator>(input);
-    if (!join || join.Cast()->Keys().empty()) {
-        return false;
-    }
+// The hash partitioning of an operator's lanes: a row lies on lane
+// rh_hash(key) mod Partitions, where the key takes one column of each class
+// of Keys, in order. The columns of a class hold one value, as both keys of an
+// inner join do. rh_hash is generated from the key type that Hash names
+// (NKernel::PhysicalKeyTypeName), so equal names hash equal keys alike.
+struct THashPartitioning {
+    std::vector<std::vector<std::string>> Keys;
+    size_t Partitions = 0;
+    std::string Hash;
+};
 
-    const auto& groups = aggregate.GroupKeys();
-    auto containsPartitionKeys = [&](auto keyColumn) {
-        return std::ranges::all_of(join.Cast()->Keys(), [&](const std::string& key) {
-            return std::ranges::find(groups, key) != groups.end();
-        }, keyColumn);
-    };
-    // Equal group keys must imply equal partition keys. Null extension can
-    // erase the keys that routed unmatched rows, so only use preserved sides.
-    const auto type = join.Cast()->JoinType();
-    return (PreservesLeftInput(type) && containsPartitionKeys(&TJoinKey::Left))
-        || (PreservesRightInput(type) && containsPartitionKeys(&TJoinKey::Right));
+// For each key class, the position in `columns` of one of its columns; none if
+// a class has no column there. Rows with equal `columns` then share a lane.
+std::optional<std::vector<size_t>> MatchKeys(
+    const THashPartitioning& partitioning, const std::vector<std::string>& columns)
+{
+    std::vector<size_t> positions;
+    for (const auto& key : partitioning.Keys) {
+        const auto found = std::ranges::find_if(columns, [&](const std::string& column) {
+            return std::ranges::find(key, column) != key.end();
+        });
+        if (found == columns.end()) {
+            return std::nullopt;
+        }
+        positions.push_back(static_cast<size_t>(found - columns.begin()));
+    }
+    return positions;
 }
+
+// The partitioning with only the key columns that `keep` accepts; none once a
+// class has no column left.
+template <class TKeep>
+std::optional<THashPartitioning> KeepKeyColumns(THashPartitioning partitioning, TKeep&& keep) {
+    for (auto& key : partitioning.Keys) {
+        std::erase_if(key, [&](const std::string& column) { return !keep(column); });
+        if (key.empty()) {
+            return std::nullopt;
+        }
+    }
+    return partitioning;
+}
+
+// A projection renames the key columns it passes through as plain columns.
+std::optional<THashPartitioning> ProjectPartitioning(
+    const TProjectOperator& project, THashPartitioning partitioning)
+{
+    for (auto& key : partitioning.Keys) {
+        std::vector<std::string> renamed;
+        for (const auto& projection : project.Projections()) {
+            const auto column = NQumir::NAst::TMaybeNode<NQumir::NAst::TIdentExpr>(projection.Expression);
+            if (column && projection.ColumnAliases.empty()
+                && std::ranges::find(key, column.Cast()->Name) != key.end())
+            {
+                renamed.push_back(projection.Name);
+            }
+        }
+        if (renamed.empty()) {
+            return std::nullopt;
+        }
+        key = std::move(renamed);
+    }
+    return partitioning;
+}
+
+// The key type the aggregate hash of `columns` hashes.
+std::string KeyHashName(
+    NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TStructType& schema,
+    const std::vector<std::string>& columns)
+{
+    return NKernel::BuildAggregateKeyDescriptor(types, schema, columns).TypeName;
+}
+
+// The key type of a join's own hash: nullable where either side's key is.
+std::string JoinKeyHashName(
+    NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TStructType& left,
+    const NQumir::NAst::TStructType& right, const std::vector<TJoinKey>& keys)
+{
+    std::vector<std::pair<std::string, std::string>> pairs;
+    for (const auto& key : keys) {
+        pairs.emplace_back(key.Left, key.Right);
+    }
+    return NKernel::BuildJoinKeyDescriptor(types, left, right, pairs).TypeName;
+}
+
+// How a keyed join brings matching rows onto one lane. A kept side is already
+// partitioned for the join and connects lane to lane; the other side shuffles
+// into Partitions by the hash of its keys at KeyOrder (positions in the join
+// keys, in hash order).
+struct TJoinExchange {
+    bool KeepLeft = false;
+    bool KeepRight = false;
+    std::vector<size_t> KeyOrder;
+    size_t Partitions = 1;
+    std::string Hash;
+};
 
 bool ShouldUseSumRuns(
     NQumir::NAst::TTypeFactory& types, const TAggregateOperator& aggregate,
@@ -483,7 +556,7 @@ public:
             if (childLanes == 0) {
                 return 0;
             }
-            if (CanAggregateOnJoinPartitions(*n.Cast())) {
+            if (KeptInputPartitioning(*n.Cast())) {
                 return childLanes;
             }
             // Grouped aggregates keep their shuffle width. Global aggregates
@@ -500,7 +573,7 @@ public:
         if (auto n = TMaybeOp<TWindowOperator>(op)) {
             auto window = n.Cast();
             const size_t childLanes = OutputLanes(window->Input());
-            if (childLanes == 0 || window->Partial()) {
+            if (childLanes == 0 || window->Partial() || KeepsInputPartitions(*window)) {
                 return childLanes;
             }
             if (childLanes > 1 &&
@@ -534,12 +607,10 @@ public:
             if (!supportedType) {
                 return 0;
             }
-            const size_t leftLanes = OutputLanes(join->Left());
-            const size_t rightLanes = OutputLanes(join->Right());
-            if (leftLanes == 0 || rightLanes == 0) {
+            if (OutputLanes(join->Left()) == 0 || OutputLanes(join->Right()) == 0) {
                 return 0;
             }
-            return JoinPartitions(*join);
+            return JoinExchange(*join).Partitions;
         }
         if (auto n = TMaybeOp<TUnionAllOperator>(op)) {
             size_t total = 0;
@@ -1178,6 +1249,200 @@ private:
             aggregate, inputLanes, Settings_);
     }
 
+    // The hash partitioning of an operator's lanes, from the logical plan: it
+    // decides lane counts before the operator is lowered.
+    const std::optional<THashPartitioning>& OutputPartitioning(const TOperatorPtr& op) const {
+        if (auto found = Partitionings_.find(op.Get()); found != Partitionings_.end()) {
+            return found->second;
+        }
+        auto partitioning = OutputLanes(op) > 1 ? DerivePartitioning(op) : std::nullopt;
+        return Partitionings_.insert_or_assign(op.Get(), std::move(partitioning)).first->second;
+    }
+
+    std::optional<THashPartitioning> DerivePartitioning(const TOperatorPtr& op) const {
+        if (auto n = TMaybeOp<TFilterOperator>(op)) {
+            return OutputPartitioning(n.Cast()->Input());
+        }
+        if (auto n = TMaybeOp<TProjectOperator>(op)) {
+            const auto& input = OutputPartitioning(n.Cast()->Input());
+            return input ? ProjectPartitioning(*n.Cast(), *input) : std::nullopt;
+        }
+        if (auto n = TMaybeOp<TAggregateOperator>(op)) {
+            const auto& aggregate = *n.Cast();
+            if (const auto* input = KeptInputPartitioning(aggregate)) {
+                return KeepKeyColumns(*input, [&](const std::string& column) {
+                    return std::ranges::find(aggregate.GroupKeys(), column) != aggregate.GroupKeys().end();
+                });
+            }
+            // Grouping sets shuffle by their set id, which the output drops.
+            if (aggregate.IsGlobal() || !aggregate.GroupingSets().empty()) {
+                return std::nullopt;
+            }
+            return ShuffledPartitioning(*aggregate.Input()->OutputColumns(), aggregate.GroupKeys(),
+                AggregatePartitions(aggregate, OutputLanes(aggregate.Input())));
+        }
+        if (auto n = TMaybeOp<TWindowOperator>(op)) {
+            const auto& window = *n.Cast();
+            if (window.Partial() || KeepsInputPartitions(window)) {
+                return OutputPartitioning(window.Input());
+            }
+            const size_t childLanes = OutputLanes(window.Input());
+            if (window.PartitionKeys().empty() || UsesWindowRanges(window, childLanes)) {
+                return std::nullopt;
+            }
+            return ShuffledPartitioning(*window.Input()->OutputColumns(), window.PartitionKeys(),
+                WindowPartitions(window, childLanes));
+        }
+        if (auto n = TMaybeOp<TJoinOperator>(op); n && !n.Cast()->Keys().empty()) {
+            return JoinPartitioning(*n.Cast());
+        }
+        // Sources, unions, keyless joins, and CTE references: a spool cut
+        // between nodes deals its batches over every segment.
+        return std::nullopt;
+    }
+
+    // The partitioning a shuffle of `schema` rows by the aggregate hash of
+    // `keys` makes.
+    THashPartitioning ShuffledPartitioning(
+        const NQumir::NAst::TStructType& schema, const std::vector<std::string>& keys,
+        size_t partitions) const
+    {
+        THashPartitioning result{.Partitions = partitions, .Hash = KeyHashName(*Types_, schema, keys)};
+        for (const auto& key : keys) {
+            result.Keys.push_back({key});
+        }
+        return result;
+    }
+
+    // The input partitioning a grouped aggregate runs on, without an exchange,
+    // when each group lies on one lane.
+    const THashPartitioning* KeptInputPartitioning(const TAggregateOperator& aggregate) const {
+        if (aggregate.IsGlobal() || aggregate.GroupKeys().empty() || !aggregate.GroupingSets().empty()) {
+            return nullptr;
+        }
+        const auto& input = OutputPartitioning(aggregate.Input());
+        return input && MatchKeys(*input, aggregate.GroupKeys()) ? &*input : nullptr;
+    }
+
+    // A hash-partitioned window runs on its input lanes when each window
+    // partition lies on one lane.
+    bool KeepsInputPartitions(const TWindowOperator& window) const {
+        const size_t childLanes = OutputLanes(window.Input());
+        if (window.Partial() || window.PartitionKeys().empty() || childLanes <= 1
+            || UsesWindowRanges(window, childLanes))
+        {
+            return false;
+        }
+        const auto& input = OutputPartitioning(window.Input());
+        return input && MatchKeys(*input, window.PartitionKeys());
+    }
+
+    const TJoinExchange& JoinExchange(const TJoinOperator& join) const {
+        if (auto found = JoinExchanges_.find(&join); found != JoinExchanges_.end()) {
+            return found->second;
+        }
+        const size_t parts = JoinPartitions(join);
+        // A runtime filter is built in the build side's shuffle, so a filtered
+        // join keeps both shuffles.
+        auto exchange = join.RuntimeFilter() ? std::nullopt : KeptJoinExchange(join, parts);
+        if (!exchange) {
+            exchange.emplace(TJoinExchange{
+                .Partitions = parts,
+                .Hash = JoinKeyHashName(
+                    *Types_, *join.Left()->OutputColumns(), *join.Right()->OutputColumns(), join.Keys()),
+            });
+            exchange->KeyOrder.resize(join.Keys().size());
+            std::iota(exchange->KeyOrder.begin(), exchange->KeyOrder.end(), size_t{0});
+        }
+        return JoinExchanges_.insert_or_assign(&join, std::move(*exchange)).first->second;
+    }
+
+    // Keeps the partitions of both sides when they agree, else of one side
+    // when the other side's keys hash to its key type: the larger side by
+    // estimate if both can. Kept partitions are never fewer than `parts`.
+    std::optional<TJoinExchange> KeptJoinExchange(const TJoinOperator& join, size_t parts) const {
+        std::vector<std::string> leftKeys;
+        std::vector<std::string> rightKeys;
+        for (const auto& key : join.Keys()) {
+            leftKeys.push_back(key.Left);
+            rightKeys.push_back(key.Right);
+        }
+        auto match = [&](const std::optional<THashPartitioning>& side, const std::vector<std::string>& keys) {
+            return side && side->Partitions >= parts ? MatchKeys(*side, keys) : std::nullopt;
+        };
+        const auto& left = OutputPartitioning(join.Left());
+        const auto& right = OutputPartitioning(join.Right());
+        const auto leftOrder = match(left, leftKeys);
+        const auto rightOrder = match(right, rightKeys);
+        if (leftOrder && rightOrder && *leftOrder == *rightOrder
+            && left->Partitions == right->Partitions && left->Hash == right->Hash)
+        {
+            return TJoinExchange{
+                .KeepLeft = true, .KeepRight = true, .KeyOrder = *leftOrder,
+                .Partitions = left->Partitions, .Hash = left->Hash};
+        }
+        auto hashesAlike = [&](const THashPartitioning& kept, const std::vector<size_t>& order,
+            const TOperatorPtr& other, const std::vector<std::string>& otherKeys)
+        {
+            std::vector<std::string> columns;
+            for (const auto position : order) {
+                columns.push_back(otherKeys[position]);
+            }
+            return KeyHashName(*Types_, *other->OutputColumns(), columns) == kept.Hash;
+        };
+        const bool keepLeft = leftOrder && hashesAlike(*left, *leftOrder, join.Right(), rightKeys);
+        const bool keepRight = rightOrder && hashesAlike(*right, *rightOrder, join.Left(), leftKeys);
+        auto rows = [](const TOperatorPtr& op) {
+            return op->Stats_ ? op->Stats_->RowCount : 0;
+        };
+        if (keepLeft && (!keepRight || rows(join.Left()) >= rows(join.Right()))) {
+            return TJoinExchange{
+                .KeepLeft = true, .KeyOrder = *leftOrder, .Partitions = left->Partitions, .Hash = left->Hash};
+        }
+        if (keepRight) {
+            return TJoinExchange{
+                .KeepRight = true, .KeyOrder = *rightOrder, .Partitions = right->Partitions, .Hash = right->Hash};
+        }
+        return std::nullopt;
+    }
+
+    // Both keys of a pair hold one value in a matched row. Null extension
+    // leaves only the preserved side's keys; a FULL join has none.
+    std::optional<THashPartitioning> JoinPartitioning(const TJoinOperator& join) const {
+        const auto& exchange = JoinExchange(join);
+        const auto& left = OutputPartitioning(join.Left());
+        const auto& right = OutputPartitioning(join.Right());
+        const bool keepsLeft = PreservesLeftInput(join.JoinType());
+        const bool keepsRight = PreservesRightInput(join.JoinType());
+        if (!keepsLeft && !keepsRight) {
+            return std::nullopt;
+        }
+        THashPartitioning result{.Partitions = exchange.Partitions, .Hash = exchange.Hash};
+        for (size_t i = 0; i < exchange.KeyOrder.size(); ++i) {
+            const auto& pair = join.Keys()[exchange.KeyOrder[i]];
+            std::vector<std::string> key;
+            auto add = [&](const std::string& column) {
+                if (std::ranges::find(key, column) == key.end()) {
+                    key.push_back(column);
+                }
+            };
+            if (keepsLeft) {
+                add(pair.Left);
+                if (exchange.KeepLeft) {
+                    std::ranges::for_each(left->Keys[i], add);
+                }
+            }
+            if (keepsRight) {
+                add(pair.Right);
+                if (exchange.KeepRight) {
+                    std::ranges::for_each(right->Keys[i], add);
+                }
+            }
+            result.Keys.push_back(std::move(key));
+        }
+        return result;
+    }
+
     size_t ShuffleQueueCapacity() const {
         return std::max<size_t>(
             Settings_.HashShuffle.MaxQueuedRowsetsPerLane,
@@ -1619,7 +1884,7 @@ private:
         auto spec = NKernel::BuildAggregateKernelSpec(
             *Types_, *Annotation_, inputType, aggregate.GroupKeys(), aggregate.Aggs(),
             aggregate.EmptyInputGroups());
-        spec.HasPrecomputedHash = hasPrecomputedHash;
+        spec.HasPrecomputedHash[0] = hasPrecomputedHash;
         // Only a table that may take the row layout needs its kernels.
         spec.AggregateRowLayout = AggregateMayUseRowLayout(Settings_.Aggregate.Table, aggregate);
         TKernelCompiler compiler(
@@ -2084,7 +2349,8 @@ private:
                 outLaneOffset);
         }
 
-        if (CanAggregateOnJoinPartitions(aggregate)) {
+        // Each group lies on one input lane: one complete aggregate per lane.
+        if (KeptInputPartitioning(aggregate)) {
             const auto execStageId = NewExecStage(&aggregate, EExecPlanNodeKind::Aggregate);
             auto group = StageLabel("aggregate", execStageId);
             return LowerUnary(
@@ -2653,7 +2919,7 @@ private:
         crossNodes.reserve(lanes);
         for (size_t m = 0; m < lanes; ++m) {
             auto& node = AddJoinNode(
-                crossNode, leftInput, rightInput, m, *crossOut, m, crossStageId, JoinDebugLabel(join));
+                crossNode, leftInput, m, rightInput, m, *crossOut, m, crossStageId, JoinDebugLabel(join));
             if (gatherVector) {
                 for (size_t s = 0; s < vectorLanes; ++s) {
                     Graph_.AddEdge(
@@ -2728,7 +2994,8 @@ private:
         using namespace NQumir::NAst;
         const size_t leftLanes = OutputLanes(join.Left());
         const size_t rightLanes = OutputLanes(join.Right());
-        const size_t joinParts = JoinPartitions(join);
+        const auto& exchange = JoinExchange(join);
+        const size_t joinParts = exchange.Partitions;
         auto& leftPipeRef = AddConn<NScheduler::TOneToOneConnection>(
             leftLanes, leftLanes, "join-left-input");
         auto leftOut = Lower(join.Left(), leftPipeRef);
@@ -2771,16 +3038,19 @@ private:
                 .BuildSide = buildSide,
             };
         };
-        // Partition `lane` reads lane 0 of its own `left` and `right` inputs.
+        // Partition `lane` reads `leftLane` of `left` and `rightLane` of `right`.
         auto addJoinNode = [&](
             const TJoinNode& record,
             NScheduler::IConnection& left,
+            size_t leftLane,
             NScheduler::IConnection& right,
+            size_t rightLane,
             size_t lane) -> NScheduler::TTaskNode&
         {
             return std::visit([&](const auto& body) -> NScheduler::TTaskNode& {
                 return AddJoinNode(
-                    body, left, right, 0, outConn, lane + outLaneOffset, execStageId, JoinDebugLabel(join));
+                    body, left, leftLane, right, rightLane, outConn, lane + outLaneOffset, execStageId,
+                    JoinDebugLabel(join));
             }, record);
         };
 
@@ -2788,7 +3058,7 @@ private:
         // apply the filter, even when both inputs have only one lane.
         if (leftLanes == 1 && rightLanes == 1 && joinParts == 1
             && !join.RuntimeFilter()) {
-            auto& node = addJoinNode(compileJoin(), leftPipeRef, rightPipeRef, 0);
+            auto& node = addJoinNode(compileJoin(), leftPipeRef, 0, rightPipeRef, 0, 0);
             Graph_.AddEdge(*leftOut.Producers[0], node, leftPipeRef, 0, 0);
             Graph_.AddEdge(
                 *rightOut.Producers[0], node, rightPipeRef, 0, 0, 1);
@@ -2798,91 +3068,133 @@ private:
             };
         }
 
-        // The probe side is lowered, so its consumers know their scans.
-        const bool keyRanges = join.RuntimeFilter() && HasFilterScans(join.RuntimeFilter()->Id);
-        auto hashKernels = compiler.CompileJoinHash(kernelSpec, keyRanges);
-        kernelSpec.HasPrecomputedHash = true;
-        const auto joinNode = compileJoin();
-        TShuffleRuntimeFilter leftFilter;
-        TShuffleRuntimeFilter rightFilter;
-        bool filterBuildIsLeft = false;
-        const auto filterIndex = static_cast<uint32_t>(FilterBindingSpecs_.size());
-        if (const auto& runtimeFilter = join.RuntimeFilter()) {
-            if (!RuntimeContext_->RuntimeFilterKernels) {
-                const auto kernel = compiler.CompileRuntimeFilter();
-                RuntimeContext_->RuntimeFilterKernels = kernel.Slot;
-                RuntimeContext_->RuntimeFilterKernel = kernel.Kernel;
+        // A kept side reads its own lanes; the other sides shuffle.
+        std::optional<TRepartitionExchange> leftShuf;
+        std::optional<TRepartitionExchange> rightShuf;
+        std::optional<TJoinNode> joinNode;
+        if (exchange.KeepLeft || exchange.KeepRight) {
+            std::optional<NScheduler::THashShuffleNode::THash> hash;
+            const bool shuffleLeft = !exchange.KeepLeft;
+            if (shuffleLeft || !exchange.KeepRight) {
+                // The kept side's hash over this side's keys in its order.
+                std::vector<std::string> columns;
+                for (const auto position : exchange.KeyOrder) {
+                    const auto& key = join.Keys()[position];
+                    columns.push_back(shuffleLeft ? key.Left : key.Right);
+                }
+                const auto& schema = shuffleLeft ? *leftStruct : *rightStruct;
+                hash = AggregateHashPlan(compiler.CompileAggregateHash(schema, columns));
+                // It is the join's own hash when it hashes the whole join key.
+                kernelSpec.HasPrecomputedHash[shuffleLeft ? 0 : 1] =
+                    std::ranges::equal(exchange.KeyOrder, std::views::iota(size_t{0}, join.Keys().size()))
+                    && exchange.Hash == JoinKeyHashName(*Types_, *leftStruct, *rightStruct, join.Keys());
             }
-            if (!RuntimeFilterBindings_) {
-                RuntimeFilterBindings_ =
-                    std::make_shared<TLocalRuntimeFilterBindingFactory>();
+            joinNode = compileJoin();
+            if (!exchange.KeepLeft) {
+                leftShuf = BuildRepartitionExchange(
+                    leftOut, leftPipeRef, leftLanes, joinParts, *hash, "join-left-repartition");
             }
-            const bool buildIsLeft =
-                runtimeFilter->BuildSide == EJoinFilterSide::Left;
-            filterBuildIsLeft = buildIsLeft;
-            // Every build repartition lane contributes before publication.
-            // Probe tasks wait for the complete filter.
-            const size_t producerCount = buildIsLeft ? leftLanes : rightLanes;
-            FilterBindingSpecs_.push_back({
-                .Id = runtimeFilter->Id,
-                .ProducerCount = static_cast<uint32_t>(producerCount),
-                .BloomBytes = ChooseRuntimeBloomBytes(join, runtimeFilter->BuildSide),
-            });
-            NScheduler::AppendRuntimeFilterBindings(FilterBindingSpecs_, *RuntimeFilterBindings_, TaskContext_);
-            (buildIsLeft ? leftFilter : rightFilter).ProducedFilter = filterIndex;
-            (buildIsLeft ? leftFilter : rightFilter).KeyRanges = keyRanges;
-            // TRowSet::Hash has no key identity. Another consumer on this
-            // path may leave a hash for a different join key, and a nested
-            // join may produce its own hash-bearing rowsets. Recompute in
-            // those cases before partitioning this join.
-            (buildIsLeft ? rightFilter : leftFilter).UseInputHash = CanReuseRuntimeFilterHash(
-                buildIsLeft ? join.Right() : join.Left(), runtimeFilter->Id);
-        }
-        auto leftShuf = BuildRepartitionExchange(
-            leftOut,
-            leftPipeRef,
-            leftLanes,
-            joinParts,
-            TJoinHashPlanData{.Kernel = hashKernels.Kernel, .Entry = 0, .KeyColumns = hashKernels.LeftKeyColumns},
-            "join-left-repartition",
-            std::move(leftFilter));
-        auto rightShuf = BuildRepartitionExchange(
-            rightOut,
-            rightPipeRef,
-            rightLanes,
-            joinParts,
-            TJoinHashPlanData{.Kernel = hashKernels.Kernel, .Entry = 1, .KeyColumns = hashKernels.RightKeyColumns},
-            "join-right-repartition",
-            std::move(rightFilter));
+            if (!exchange.KeepRight) {
+                rightShuf = BuildRepartitionExchange(
+                    rightOut, rightPipeRef, rightLanes, joinParts, *hash, "join-right-repartition");
+            }
+        } else {
+            // The probe side is lowered, so its consumers know their scans.
+            const bool keyRanges = join.RuntimeFilter() && HasFilterScans(join.RuntimeFilter()->Id);
+            auto hashKernels = compiler.CompileJoinHash(kernelSpec, keyRanges);
+            kernelSpec.HasPrecomputedHash = {true, true};
+            joinNode = compileJoin();
+            TShuffleRuntimeFilter leftFilter;
+            TShuffleRuntimeFilter rightFilter;
+            bool filterBuildIsLeft = false;
+            const auto filterIndex = static_cast<uint32_t>(FilterBindingSpecs_.size());
+            if (const auto& runtimeFilter = join.RuntimeFilter()) {
+                if (!RuntimeContext_->RuntimeFilterKernels) {
+                    const auto kernel = compiler.CompileRuntimeFilter();
+                    RuntimeContext_->RuntimeFilterKernels = kernel.Slot;
+                    RuntimeContext_->RuntimeFilterKernel = kernel.Kernel;
+                }
+                if (!RuntimeFilterBindings_) {
+                    RuntimeFilterBindings_ =
+                        std::make_shared<TLocalRuntimeFilterBindingFactory>();
+                }
+                const bool buildIsLeft =
+                    runtimeFilter->BuildSide == EJoinFilterSide::Left;
+                filterBuildIsLeft = buildIsLeft;
+                // Every build repartition lane contributes before publication.
+                // Probe tasks wait for the complete filter.
+                const size_t producerCount = buildIsLeft ? leftLanes : rightLanes;
+                FilterBindingSpecs_.push_back({
+                    .Id = runtimeFilter->Id,
+                    .ProducerCount = static_cast<uint32_t>(producerCount),
+                    .BloomBytes = ChooseRuntimeBloomBytes(join, runtimeFilter->BuildSide),
+                });
+                NScheduler::AppendRuntimeFilterBindings(FilterBindingSpecs_, *RuntimeFilterBindings_, TaskContext_);
+                (buildIsLeft ? leftFilter : rightFilter).ProducedFilter = filterIndex;
+                (buildIsLeft ? leftFilter : rightFilter).KeyRanges = keyRanges;
+                // TRowSet::Hash has no key identity. Another consumer on this
+                // path may leave a hash for a different join key, and a nested
+                // join may produce its own hash-bearing rowsets. Recompute in
+                // those cases before partitioning this join.
+                (buildIsLeft ? rightFilter : leftFilter).UseInputHash = CanReuseRuntimeFilterHash(
+                    buildIsLeft ? join.Right() : join.Left(), runtimeFilter->Id);
+            }
+            leftShuf = BuildRepartitionExchange(
+                leftOut,
+                leftPipeRef,
+                leftLanes,
+                joinParts,
+                TJoinHashPlanData{.Kernel = hashKernels.Kernel, .Entry = 0, .KeyColumns = hashKernels.LeftKeyColumns},
+                "join-left-repartition",
+                std::move(leftFilter));
+            rightShuf = BuildRepartitionExchange(
+                rightOut,
+                rightPipeRef,
+                rightLanes,
+                joinParts,
+                TJoinHashPlanData{.Kernel = hashKernels.Kernel, .Entry = 1, .KeyColumns = hashKernels.RightKeyColumns},
+                "join-right-repartition",
+                std::move(rightFilter));
 
-        if (join.RuntimeFilter()) {
-            const auto& buildNodes = filterBuildIsLeft
-                ? leftShuf.Nodes : rightShuf.Nodes;
-            FilterProducers_.push_back(TFilterProducerTasks{
-                .Id = join.RuntimeFilter()->Id,
-                .KernelSpec = kernelSpec,
-                .HashKernels = hashKernels,
-                .Filter = filterIndex,
-                .Nodes = buildNodes,
-                .BuildSide = join.RuntimeFilter()->BuildSide,
-                .ExecStageId = execStageId,
-                .Group = joinGroup,
-                .KeyRanges = keyRanges,
-            });
+            if (join.RuntimeFilter()) {
+                const auto& buildNodes = filterBuildIsLeft
+                    ? leftShuf->Nodes : rightShuf->Nodes;
+                FilterProducers_.push_back(TFilterProducerTasks{
+                    .Id = join.RuntimeFilter()->Id,
+                    .KernelSpec = kernelSpec,
+                    .HashKernels = hashKernels,
+                    .Filter = filterIndex,
+                    .Nodes = buildNodes,
+                    .BuildSide = join.RuntimeFilter()->BuildSide,
+                    .ExecStageId = execStageId,
+                    .Group = joinGroup,
+                    .KeyRanges = keyRanges,
+                });
+            }
         }
 
+        // Partition j of a kept side is its lane j; of a shuffled side, the
+        // gather of its shuffle tasks. Exec input 0 is the left side.
+        auto connect = [&](NScheduler::TTaskNode& node, size_t j, const TLoweredOutput& side,
+            NScheduler::IConnection& pipe, const std::optional<TRepartitionExchange>& shuffle, size_t execInput)
+        {
+            if (!shuffle) {
+                Graph_.AddEdge(*side.Producers[j], node, pipe, j, j, execInput);
+                return;
+            }
+            for (size_t s = 0; s < shuffle->Nodes.size(); ++s) {
+                Graph_.AddEdge(*shuffle->Nodes[s], node, *shuffle->Partitions[j], s, 0, execInput);
+            }
+        };
         TLoweredOutput result;
         result.OutputType = kernelSpec.OutputSchema;
         result.Producers.reserve(joinParts);
         for (size_t j = 0; j < joinParts; ++j) {
-            auto& node = addJoinNode(joinNode, *leftShuf.Partitions[j], *rightShuf.Partitions[j], j);
-            for (size_t s = 0; s < leftLanes; ++s) {
-                Graph_.AddEdge(*leftShuf.Nodes[s], node, *leftShuf.Partitions[j], s, 0);
-            }
-            for (size_t s = 0; s < rightLanes; ++s) {
-                Graph_.AddEdge(
-                    *rightShuf.Nodes[s], node, *rightShuf.Partitions[j], s, 0, 1);
-            }
+            auto& node = addJoinNode(*joinNode,
+                leftShuf ? *leftShuf->Partitions[j] : leftPipeRef, leftShuf ? 0 : j,
+                rightShuf ? *rightShuf->Partitions[j] : rightPipeRef, rightShuf ? 0 : j, j);
+            connect(node, j, leftOut, leftPipeRef, leftShuf, 0);
+            connect(node, j, rightOut, rightPipeRef, rightShuf, 1);
             result.Producers.push_back(&node);
         }
         return result;
@@ -2932,8 +3244,9 @@ private:
             &window, EExecPlanNodeKind::Window);
         const auto windowGroup = StageLabel("window", execStageId);
 
-        // A partial window ranks the rows of its own lane, before any exchange.
-        if (window.Partial()) {
+        // A partial window ranks the rows of its own lane, before any exchange;
+        // input lanes that hold whole window partitions need none either.
+        if (window.Partial() || KeepsInputPartitions(window)) {
             return LowerUnary(
                 window.Input(),
                 "window",
@@ -3201,21 +3514,22 @@ private:
         return {.Kernel = hash.Kernel, .KeyColumns = hash.KeyColumns};
     }
 
-    // Adds one task of a join stage from its record: lane `lane` of both
-    // inputs, lane `outputLane` of `output`.
+    // Adds one task of a join stage from its record: lane `leftLane` of
+    // `left`, lane `rightLane` of `right`, lane `outputLane` of `output`.
     template <class TJoinNode>
     NScheduler::TTaskNode& AddJoinNode(
         TJoinNode body,
         NScheduler::IConnection& left,
+        size_t leftLane,
         NScheduler::IConnection& right,
-        size_t lane,
+        size_t rightLane,
         NScheduler::IConnection& output,
         size_t outputLane,
         TExecStageId execStageId,
         std::string label)
     {
-        body.Left = PortSpec(Graph_, &left, lane);
-        body.Right = PortSpec(Graph_, &right, lane);
+        body.Left = PortSpec(Graph_, &left, leftLane);
+        body.Right = PortSpec(Graph_, &right, rightLane);
         body.Out = PortSpec(Graph_, &output, outputLane);
         return AddNode({
             .ExecStageId = execStageId,
@@ -3317,6 +3631,9 @@ private:
     // source", while an engaged empty vector is a proven empty scan.
     mutable std::unordered_map<const TSourceOperator*, TSourceSplits>
         ScanSplitCache_;
+    // OutputLanes and the lowering read them; both memoize their subtree.
+    mutable std::unordered_map<const IOperator*, std::optional<THashPartitioning>> Partitionings_;
+    mutable std::unordered_map<const TJoinOperator*, TJoinExchange> JoinExchanges_;
     std::unordered_map<uint32_t, std::vector<TFilterConsumerTasks>> FilterConsumers_;
     std::vector<TMorselScan> MorselScans_;
     std::vector<TFilterProducerTasks> FilterProducers_;

@@ -765,10 +765,9 @@ subquery. The symmetric path stores the left rows and the distinct right keys.
 A residual requires the left build side, whose marks only accepted pairs set.
 See [join.md](join.md).
 
-During physical lowering, a grouped aggregate can reuse the join partitions
-if each group is guaranteed to stay on one lane. It then runs one complete
-aggregate per input lane and skips the aggregate exchange.
-See [aggregation.md](aggregation.md#partial-aggregate-plan).
+During physical lowering, a join, grouped aggregate or window whose input is
+already hash-partitioned on its keys reads that input lane to lane instead of
+shuffling it.
 
 The runtime filter pass can use left build keys to drop right rows before
 repartitioning in a semi join, including one with a residual, or an anti

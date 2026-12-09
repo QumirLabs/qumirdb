@@ -340,19 +340,8 @@ also releases initialized state and any pending output.
 
 ## Partial aggregate plan
 
-An equi-join already sends rows with the same join key to one lane. A
-following plain grouped aggregate can use those lanes directly if it groups by
-all the partition keys from either side of an inner join, the preserved
-side of a left or right join, or the output side of a semi or anti join.
-A filter between the join and aggregate preserves this guarantee. The
-lowerer connects each join lane to one complete aggregate with a
-one-to-one connection. Each aggregate computes its own table hashes.
-
-Null extension can erase the partition key from unmatched rows. Grouping
-by the right key of a left join can put all unmatched rows in one NULL
-group even though they arrived from several lanes. The planner still
-repartitions in that case, after a full join, and when it cannot prove
-that each group stays on one lane.
+When the input lanes already keep each group on one lane, the lowerer runs
+one complete aggregate per lane and skips the exchange.
 
 When a grouped aggregate needs an exchange, the threaded scheduler can
 send raw rows to partitions. Each partition then builds complete groups:
