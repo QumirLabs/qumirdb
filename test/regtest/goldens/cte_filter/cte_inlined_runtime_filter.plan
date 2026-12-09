@@ -1,0 +1,23 @@
+union-all
+├─ project (g, k, n)
+│  └─ aggregate keys=[x.k] aggs=[count_0=count]
+│     └─ join left_semi [x.k = __qdb_in__k] emit-filter 1 from right
+│        ├─ project (x.k)
+│        │  └─ project (k)
+│        │     └─ join inner [q.k = p.k] residual (!= |p.v| |q.v|)
+│        │        ├─ source r AS q
+│        │        └─ source r AS p use-filter 1 keys=[p.k]
+│        └─ project (__qdb_in__k)
+│           └─ filter (== |i.v| 10)
+│              └─ source i AS i row-groups (== |i.v| 10)
+└─ project (g, k, n)
+   └─ aggregate keys=[x.k] aggs=[count_0=count]
+      └─ join left_semi [x.k = __qdb_in__k] emit-filter 2 from right
+         ├─ project (x.k)
+         │  └─ project (k)
+         │     └─ join inner [q.k = p.k] residual (!= |p.v| |q.v|)
+         │        ├─ source r AS q
+         │        └─ source r AS p use-filter 2 keys=[p.k]
+         └─ project (__qdb_in__k)
+            └─ filter (== |i_1.v| 3)
+               └─ source i AS i_1 row-groups (== |i_1.v| 3)

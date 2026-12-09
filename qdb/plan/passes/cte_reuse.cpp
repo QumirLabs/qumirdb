@@ -5,11 +5,16 @@
 #include <qdb/plan/passes/equijoin.h>
 #include <qdb/plan/passes/estimate_stats.h>
 #include <qdb/plan/passes/predicate_requirements.h>
+#include <qdb/plan/passes/runtime_filters.h>
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/ops/filter.h>
+#include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/project.h>
+#include <qdb/plan/ops/source.h>
 
+#include <algorithm>
 #include <cassert>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -153,6 +158,118 @@ double OutputBytes(const TCteDefinition& def, const std::unordered_set<std::stri
     return rows * width;
 }
 
+struct TFilteredCost {
+    double Cost = 0.0;
+    double Pass = 1.0; // the share of the operator's output rows left
+};
+
+// CPU per unit of these costs (TPC-DS SF10, --instrumentation:operators=true): 1.5-2.0 ns
+// for a scan that tests a runtime filter, 0.3-0.7 ns for an aggregate; 3 is the low end.
+constexpr double ScanWeight = 3.0;
+
+struct TScanCosts {
+    const TCteUsageMap& Usage;
+    std::unordered_map<const TCteDefinition*, double> Definitions;
+};
+
+// The cost of the scans below `op`, those of a definition read once included:
+// it is inlined into every copy, while a shared one may be a spool. Each
+// definition is walked once.
+double ScanCost(const TOperatorPtr& op, TScanCosts& scans) {
+    if (auto ref = TMaybeOp<TCteRef>(op)) {
+        auto* def = ref.Cast()->Def().get();
+        auto it = scans.Definitions.find(def);
+        if (it == scans.Definitions.end()) {
+            const bool inlined = scans.Usage.at(def).StaticRefCount < 2;
+            it = scans.Definitions.emplace(def,
+                inlined && def->Plan ? ScanCost(def->Plan, scans) : 0.0).first;
+        }
+        return it->second;
+    }
+    if (TMaybeOp<TSourceOperator>(op)) {
+        return op->Stats_ ? op->Stats_->Cost : 0.0;
+    }
+    double cost = 0.0;
+    for (const auto& input : op->Inputs()) {
+        cost += ScanCost(input, scans);
+    }
+    return cost;
+}
+
+double WeightedCost(const TOperatorPtr& op, TScanCosts& scans) {
+    return (op->Stats_ ? op->Stats_->Cost : 0.0) + (ScanWeight - 1.0) * ScanCost(op, scans);
+}
+
+// The cost of `op`, scans weighted, when a runtime filter keeps `pass` of the
+// rows that leave `targets`: an operator above a target does its own work for
+// the rows left. Nullopt when no target is below `op`.
+std::optional<TFilteredCost> FilteredCost(const TOperatorPtr& op,
+    const std::vector<TOperatorPtr>& targets, double pass, TScanCosts& scans)
+{
+    if (!op->Stats_) {
+        return std::nullopt;
+    }
+    if (std::ranges::find(targets, op) != targets.end()) {
+        return TFilteredCost{.Cost = WeightedCost(op, scans), .Pass = pass};
+    }
+    double inputs = 0.0;
+    double filteredInputs = 0.0;
+    double inputRows = 0.0;
+    double filteredRows = 0.0;
+    std::vector<TFilteredCost> filtered;
+    std::vector<double> rows;
+    bool reached = false;
+    for (const auto& input : op->Inputs()) {
+        rows.push_back(input->Stats_ ? static_cast<double>(input->Stats_->RowCount) : 0.0);
+        auto cost = FilteredCost(input, targets, pass, scans);
+        reached |= cost.has_value();
+        filtered.push_back(cost ? *cost : TFilteredCost{.Cost = WeightedCost(input, scans)});
+        inputs += input->Stats_ ? input->Stats_->Cost : 0.0;
+        filteredInputs += filtered.back().Cost;
+        inputRows += rows.back();
+        filteredRows += filtered.back().Pass * rows.back();
+    }
+    if (!reached) {
+        return std::nullopt;
+    }
+    if (auto join = TMaybeOp<TJoinOperator>(op)) {
+        // A filter below the smaller input, the build side, leaves the larger
+        // one to be read, shuffled and probed in full. These costs underrate
+        // that work next to the output's, so nothing above the join is credited.
+        const size_t larger = rows[0] > rows[1] ? 0 : 1;
+        const double out = rows[0] == rows[1]
+            ? std::min(filtered[0].Pass, filtered[1].Pass) : filtered[larger].Pass;
+        return TFilteredCost{
+            .Cost = EstimateJoinCost(filtered[0].Cost, filtered[1].Cost,
+                filtered[0].Pass * rows[0], filtered[1].Pass * rows[1],
+                out * static_cast<double>(op->Stats_->RowCount),
+                EstimateTypeWidth(op->OutputColumns()),
+                JoinKeyWidth(join.Cast()->Left(), join.Cast()->Right(), join.Cast()->Keys())),
+            .Pass = out};
+    }
+    const double share = inputRows > 0.0 ? filteredRows / inputRows : 1.0;
+    return TFilteredCost{
+        .Cost = filteredInputs + share * std::max(0.0, op->Stats_->Cost - inputs),
+        .Pass = share};
+}
+
+// A spool must be complete before a consumer's filter applies, so only an
+// inlined copy gets the filters of its consumers. The copy keeps the share of
+// the definition's weighted cost that its filters leave.
+double InlinedCopyCost(const TCteDefinition& def,
+    const std::vector<TRuntimeFilterReach>& filters, TScanCosts& scans)
+{
+    const double full = WeightedCost(def.Plan, scans);
+    double share = 1.0;
+    for (const auto& filter : filters) {
+        const auto filtered = FilteredCost(def.Plan, filter.Targets, filter.PassFraction, scans);
+        if (filtered && full > 0.0) {
+            share = std::min(share, filtered->Cost / full);
+        }
+    }
+    return share * def.Plan->Stats_->Cost;
+}
+
 // Inline re-executes the definition per reference; materialize runs it once and
 // pays spool traffic (one write + one read per consumer). Pick whichever is
 // cheaper. Without a cost estimate keep the safe reuse rule (materialize).
@@ -162,7 +279,9 @@ double OutputBytes(const TCteDefinition& def, const std::unordered_set<std::stri
 // (inlining a parent multiplies how often its dependencies run) and the reverse
 // (materializing a dependency lowers a parent's real cost). A later pass can
 // compute effective multiplicity and recompute decisions dependency-aware.
-ECteReuseMode ChooseMode(const TCteDefinition& def, const TCteUsageInfo& usage) {
+ECteReuseMode ChooseMode(const TCteDefinition& def, const TCteUsageInfo& usage,
+    const std::vector<double>& copyCosts)
+{
     if (usage.StaticRefCount < 2) {
         return ECteReuseMode::Inline;
     }
@@ -172,7 +291,10 @@ ECteReuseMode ChooseMode(const TCteDefinition& def, const TCteUsageInfo& usage) 
     }
     const double n = static_cast<double>(usage.StaticRefCount);
     const double bytes = OutputBytes(def, usage.RequiredOutputs);
-    const double inlineCost = n * stats->Cost;
+    double inlineCost = 0.0;
+    for (size_t i = 0; i < usage.StaticRefCount; ++i) {
+        inlineCost += i < copyCosts.size() ? copyCosts[i] : stats->Cost;
+    }
     const double materializeCost = stats->Cost
         + bytes * (SpoolWriteCostPerByte + n * SpoolReadCostPerByte);
     return materializeCost < inlineCost
@@ -268,14 +390,30 @@ void PushConsumerPredicatesIntoDefinitions(
     }
 }
 
-TCteReuseDecisions ChooseCteReuse(const TCteUsageMap& usage) {
+TCteReuseDecisions ChooseCteReuse(
+    const TOperatorPtr& main, const TCteUsageMap& usage, bool runtimeFilters)
+{
+    std::unordered_map<TCteDefinition*, std::vector<double>> copyCosts;
+    TScanCosts scans{.Usage = usage};
+    if (runtimeFilters) {
+        auto filters = InlinedReferenceRuntimeFilters(main);
+        for (const auto& def : CollectCteDefinitions(main)) {
+            filters.merge(InlinedReferenceRuntimeFilters(def->Plan));
+        }
+        for (const auto& [ref, reaches] : filters) {
+            const auto& def = ref->Def();
+            if (def->Plan && def->Plan->Stats_) {
+                copyCosts[def.get()].push_back(InlinedCopyCost(*def, reaches, scans));
+            }
+        }
+    }
     TCteReuseDecisions decisions;
     for (const auto& [def, info] : usage) {
         if (info.StaticRefCount == 0) {
             throw std::runtime_error("cte reuse: definition recorded with no references");
         }
         decisions.emplace(def, TCteReuseDecision{
-            .Mode = ChooseMode(*def, info),
+            .Mode = ChooseMode(*def, info, copyCosts[def]),
             .RequiredOutputs = info.RequiredOutputs,
         });
     }

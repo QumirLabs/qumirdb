@@ -174,7 +174,7 @@ void ApplyPlanPasses(NQumir::NAst::TTypeFactory& types, TOperatorPtr& plan, TPla
     if (options.Diagnostics) {
         options.Diagnostics->LateMaterialization = std::move(lateDiagnostics);
     }
-    auto decisions = ChooseCteReuse(usage);
+    auto decisions = ChooseCteReuse(plan, usage, options.EnableRuntimeFilters);
     plan = ApplyCteReuse(types, std::move(plan), decisions);
     ForEachPlan(plan, [](TOperatorPtr& current, TCteDefinition*) {
         AttachRowGroupPredicates(current);

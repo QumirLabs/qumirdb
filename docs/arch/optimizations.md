@@ -637,6 +637,27 @@ estimate. See [late_materialization.md](late_materialization.md).
 Cost-based: a definition used once (or cheap enough to recompute) is inlined,
 otherwise it stays a materialized `cte-ref` shared by consumers.
 
+With runtime filters on, each inlined copy is costed under the filters that
+`AttachRuntimeFilters` would place inside it: its placement choice sees the
+reference as its definition's plan, but not the references inside that plan.
+Attach decides the copy's own joins after it places the enclosing join's filter,
+so a copy's join that publishes a filter from the input the first one reaches
+carries it into its other input. The operators above a filter's target do their
+work only for the rows the filter keeps. A join whose filtered input is the
+smaller one, its build side, still reads, shuffles and probes the larger input
+in full; the costs rate that work low next to the join's output, so nothing
+above such a join is credited. Every copy still reads its scans in full, and
+measured per cost unit a scan that tests a runtime filter takes three to seven
+times the CPU of an aggregate, so the copy keeps the share of the definition's
+cost with the scans weighted three times. A filter that stays on the copy's output saves
+nothing inside it. A spool gets no such filter, because it is complete before
+any reference reads it. This extends the per-reference costing of
+[El-Helw et al., "Optimization of Common Table Expressions in MPP Database
+Systems" (PVLDB 8(12), 2015)](https://doi.org/10.14778/2824032.2824068), where
+an inlined copy can use the predicates of its own context, to predicates that
+exist only at run time ([Ives and Taylor, "Sideways Information Passing for
+Push-Style Query Processing" (ICDE 2008)](https://doi.org/10.1109/ICDE.2008.4497486)).
+
 ```sql
 WITH w AS (SELECT a, c FROM t) SELECT w.a FROM w, u WHERE w.a = u.a AND w.c > 20;
 ```

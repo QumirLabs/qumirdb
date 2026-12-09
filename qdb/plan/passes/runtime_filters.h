@@ -5,10 +5,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace NQdb {
 
+class TCteRef;
 class TSourceOperator;
 
 // Share nextId across plan roots to keep filter ids unique.
@@ -21,6 +23,23 @@ void AttachRuntimeFilters(
 // Place consumers for hand-written or parsed emit-filter plans that do not
 // already carry a use-filter annotation. Idempotent during lowering.
 void PlaceRuntimeFilterConsumers(const TOperatorPtr& root);
+
+// A runtime filter inside an inlined CTE reference: the share of rows it keeps
+// by the key NDVs and the operators of the definition's plan it tests.
+struct TRuntimeFilterReach {
+    double PassFraction = 1.0;
+    std::vector<TOperatorPtr> Targets;
+};
+
+using TReferenceRuntimeFilters =
+    std::unordered_map<const TCteRef*, std::vector<TRuntimeFilterReach>>;
+
+// For each CTE reference in `root`, the runtime filters that AttachRuntimeFilters
+// would place inside it, had it been inlined: the targets that a join of `root`
+// chooses there and those that the copy's own joins chain from them. A reference
+// inside the definition is a target, not entered. Run before ApplyCteReuse;
+// filters without an NDV estimate are left out.
+TReferenceRuntimeFilters InlinedReferenceRuntimeFilters(const TOperatorPtr& root);
 
 // A file column of a source whose values a runtime filter's probe key Key carries.
 struct TRuntimeFilterScanKey {
