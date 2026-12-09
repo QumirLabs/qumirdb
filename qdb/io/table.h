@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <vector>
 #include <unordered_set>
 #include <optional>
@@ -35,6 +36,12 @@ struct ITable {
 
     // A locality hint. It says nothing about order within each row group.
     virtual bool HasOrderedIntegerRanges(std::string_view, bool) const { return false; }
+
+    // False only when the statistics of the row group bound the values of its
+    // integer column outside [min, max].
+    virtual bool MayContainIntegers(int, std::string_view, int64_t, int64_t) const {
+        return true;
+    }
 
     virtual std::vector<NScheduler::TScanRowGroup> PruneRowGroups(
         NQumir::NAst::TTypeFactory& types,

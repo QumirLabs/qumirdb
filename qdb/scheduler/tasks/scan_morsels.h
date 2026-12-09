@@ -1,5 +1,6 @@
 #pragma once
 
+#include <qdb/exec/runtime_filter.h>
 #include <qdb/io/io.h>
 #include <qdb/io/table.h>
 
@@ -15,18 +16,38 @@ namespace NQdb::NScheduler {
 
 struct TSourceCode;
 
+// Once its filter is ready, skips the row groups whose Column statistics miss
+// the filter's range of key Key, as small materialized aggregates skip blocks
+// (Lang et al., "Data Blocks", SIGMOD 2016).
+struct TScanRuntimeFilter {
+    std::shared_ptr<IRuntimeFilterProbe> Probe;
+    size_t Key = 0;
+    std::string Column;
+
+    bool operator==(const TScanRuntimeFilter&) const = default;
+};
+
 // The morsels of one scan in one graph: runs of whole row groups that its
 // lanes take in turn, so a lane that falls behind leaves the rest to the
 // others (Leis et al., "Morsel-driven parallelism", SIGMOD 2014).
-// Lanes add their morsels while the graph is built and take them once it runs.
+// Lanes add their morsels and filters while the graph is built and take the
+// morsels once it runs.
 class TScanMorselQueue {
 public:
     void Add(std::vector<std::vector<int>> morsels);
+    // Each lane of the scan adds the same filters; the queue keeps one of each.
+    void AddRuntimeFilter(TScanRuntimeFilter filter);
     // nullopt once every morsel is taken. Safe from any worker.
     std::optional<std::vector<int>> Take();
+    // Drops the row groups of `morsel` that a ready filter rules out, counting
+    // them in the lane's `states`, one per filter.
+    void Prune(
+        const ITable& table, std::vector<int>& morsel,
+        std::vector<std::shared_ptr<TRuntimeFilterProbeState>>& states) const;
 
 private:
     std::vector<std::vector<int>> Morsels_;
+    std::vector<TScanRuntimeFilter> Filters_;
     std::atomic<size_t> Next_ = 0;
 };
 
@@ -36,6 +57,7 @@ struct TMorselSourceState {
     std::optional<std::unordered_set<std::string>> Columns;
     std::shared_ptr<TScanMorselQueue> Queue;
     std::unique_ptr<ISource> Source;
+    std::vector<std::shared_ptr<TRuntimeFilterProbeState>> FilterStates;
 };
 
 // Source code that reads TMorselSourceState until its queue is empty.

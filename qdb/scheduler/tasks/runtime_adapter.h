@@ -120,6 +120,10 @@ struct THashShuffleCode {
     size_t TargetOutputBatchBytes = 0;
     // Build lanes share a producer binding; each publishes one partial.
     std::shared_ptr<IRuntimeFilterProducer> ProducedFilter;
+    // With ProducedFilter: widens the partial's KeyRangeKeys key ranges by each
+    // batch, for the scans the filter's probe side reads.
+    std::function<bool(TRowSet*, int64_t*)> KeyRange;
+    size_t KeyRangeKeys = 0;
     // Reuse hashes produced by a preceding runtime-filter task for this key.
     bool UseInputHash = false;
     // Partition p = hash mod Routes.size() goes to output Routes[p]; without
@@ -465,7 +469,8 @@ private:
     template <typename TFn>
     void RouteRows(const TRowSet& input, std::span<const uint64_t> hashes, TFn&& fn);
     std::shared_ptr<uint64_t> ComputeHashes(const std::shared_ptr<TRowSet>& input);
-    void AccumulateFilter(const TRowSet& rowSet, std::span<const uint64_t> hashes);
+    TRuntimeFilterBuilder MakeFilterBuilder() const;
+    void AccumulateFilter(TRowSet& rowSet, std::span<const uint64_t> hashes);
     void Scatter(TRowSet& rowSet);
     void ScatterCopies(const std::shared_ptr<TRowSet>& input);
     void ScatterViews(const std::shared_ptr<TRowSet>& input);

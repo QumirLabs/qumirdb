@@ -86,6 +86,7 @@ constexpr std::pair<const char*, const char*> KernelLibraryFiles[] = {
     {"join", "join_semi_anti.oz"},
     {"join", "join_table.oz"},
     {"join", "join_update.oz"},
+    {"join", "key_range.oz"},
     {"join", "materialize.oz"},
     {"join", "runtime_filter.oz"},
     {"sort", "heap.oz"},

@@ -660,6 +660,15 @@ filter (> |t.c| 40)                 filter (> |t.c| 40)
 
 See [predicate_pushdown.md](predicate_pushdown.md#parquet-row-group-pruning).
 
+A join's runtime filter also prunes row groups at run time. Its build lanes
+record the smallest and largest value of each integer join key, and the morsel
+scans below the filter's deepest consumer placement skip the row groups whose
+statistics of the probe key column miss that range, as small materialized
+aggregates skip blocks (Lang et al., "Data Blocks", SIGMOD 2016,
+[doi:10.1145/2882903.2882925](https://doi.org/10.1145/2882903.2882925)). A scan
+never waits for the filter: it checks each morsel it takes once the filter is
+published.
+
 ### 4.2 Scan splitting
 
 With the threaded scheduler a Parquet source is split into up to `[scan] max_tasks`

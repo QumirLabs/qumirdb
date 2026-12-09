@@ -826,4 +826,28 @@ void PlaceRuntimeFilterConsumers(const TOperatorPtr& root) {
     AttachPlacement(candidates.back(), filter.Id);
 }
 
+std::vector<TRuntimeFilterScanKey> RuntimeFilterScanKeys(
+    const TOperatorPtr& consumer, const std::vector<std::string>& probeKeys)
+{
+    std::vector<TRuntimeFilterScanKey> keys;
+    for (const auto& target : PlacementCandidates(consumer, probeKeys).back()) {
+        auto maybeSource = TMaybeOp<TSourceOperator>(target.Operator);
+        if (!maybeSource) {
+            continue;
+        }
+        const auto source = maybeSource.Cast();
+        const auto& alias = source->GetAlias();
+        for (size_t key = 0; key < target.ProbeKeys.size(); ++key) {
+            for (const auto& column : source->TableSchema().Columns) {
+                // A source qualifies its columns by its alias.
+                const auto name = alias.empty() ? std::string(column.Name) : alias + "." + std::string(column.Name);
+                if (name == target.ProbeKeys[key]) {
+                    keys.push_back({.Source = source.Get(), .Key = key, .Column = std::string(column.Name)});
+                }
+            }
+        }
+    }
+    return keys;
+}
+
 } // namespace NQdb

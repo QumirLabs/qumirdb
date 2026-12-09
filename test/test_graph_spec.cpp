@@ -202,7 +202,8 @@ TEST(GraphSpec, ScanFilterProjectRecordsRoundTrip)
     spec.Nodes.push_back(Node("source", "u", TParquetScanNode{.Path = "/data/u.parquet"}));
     spec.Nodes.push_back(Node("source", "t", TParquetScanNode{
         .Path = "/data/t.parquet", .RowGroups = std::vector<int32_t>{4, 5, 6},
-        .Morsels = TScanMorselsSpec{.Queue = 7, .Ends = {1, 3}}}));
+        .Morsels = TScanMorselsSpec{
+            .Queue = 7, .Ends = {1, 3}, .RuntimeFilters = {{.Filter = 2, .Key = 1, .Column = "b"}}}}));
     spec.Nodes.push_back(Node("filter", "", TFilterNode{.In = {0, 2}, .Out = {1, 2}, .Plan = {.Kernel = 2}}));
     spec.Nodes.push_back(Node("filter", "", TFilterNode{
         .Plan = {.Kernel = 3, .KeptInputColumns = std::vector<int32_t>{2, 0}}}));
@@ -238,6 +239,8 @@ TEST(GraphSpec, ScanFilterProjectRecordsRoundTrip)
     ASSERT_TRUE(morsels);
     EXPECT_EQ(morsels->Queue, 7u);
     EXPECT_EQ(morsels->Ends, (std::vector<uint32_t>{1, 3}));
+    EXPECT_EQ(morsels->RuntimeFilters,
+        (std::vector<TScanRuntimeFilterSpec>{{.Filter = 2, .Key = 1, .Column = "b"}}));
 
     EXPECT_EQ(std::get<TFilterNode>(back.Nodes[5].Body).Plan.Kernel, 2u);
     EXPECT_FALSE(std::get<TFilterNode>(back.Nodes[5].Body).Plan.KeptInputColumns);
@@ -750,6 +753,7 @@ TEST(GraphSpec, RuntimeFilterRecordsAndTableRoundTrip)
         .Hash = TJoinHashPlanData{.Kernel = 5, .Entry = 1, .KeyColumns = {0}},
         .InputLayouts = {{.Width = 8}},
         .ProducedFilter = 0,
+        .KeyRanges = true,
     }));
     spec.Nodes.push_back(Node("runtime-filter-sink", "", TRuntimeFilterSinkNode{.Filter = 1}));
     spec.Nodes.push_back(Node("runtime-filter-source", "", TRuntimeFilterSourceNode{.Filter = 0}));
@@ -786,6 +790,7 @@ TEST(GraphSpec, RuntimeFilterRecordsAndTableRoundTrip)
     const auto& shuffle = std::get<THashShuffleNode>(back.Nodes[1].Body);
     ASSERT_TRUE(shuffle.ProducedFilter);
     EXPECT_EQ(*shuffle.ProducedFilter, 0u);
+    EXPECT_TRUE(shuffle.KeyRanges);
     EXPECT_FALSE(shuffle.UseInputHash);
 }
 
@@ -1134,6 +1139,29 @@ TNodeSpec MorselLane(uint32_t lane, std::vector<int32_t> rowGroups, std::vector<
         .Morsels = TScanMorselsSpec{.Queue = 3, .Ends = std::move(ends)}});
 }
 
+// A probe of fixed key ranges, ready once the test says so.
+struct TKeyRangeProbe final : IRuntimeFilterProbe {
+    bool Ready() const override
+    {
+        return IsReady;
+    }
+
+    size_t MayContainBatch(
+        std::span<const uint64_t>, std::span<uint8_t>, TRuntimeFilterProbeState&,
+        std::span<const uint8_t>) const override
+    {
+        return 0;
+    }
+
+    std::span<const TRuntimeFilterKeyRange> KeyRanges() const override
+    {
+        return Ranges;
+    }
+
+    bool IsReady = false;
+    std::vector<TRuntimeFilterKeyRange> Ranges;
+};
+
 } // namespace
 
 // A lane that runs alone takes the morsels another lane put into the queue,
@@ -1170,6 +1198,35 @@ TEST(GraphSpec, ScanLanesShareTheMorselsOfTheirScan)
     EXPECT_EQ(fastIds, RowGroupIds({2, 7, 9}));
     EXPECT_EQ(read(slow, slowIds), ETaskResult::FINISHED);
     EXPECT_EQ(slowIds, RowGroupIds({0, 1}));
+}
+
+// A lane reads whole the morsels it takes before the filter is ready; after
+// that it skips their row groups whose id statistics miss the key range.
+TEST(GraphSpec, ScanLanesSkipRowGroupsOutsideAReadyFilterRange)
+{
+    auto table = std::make_shared<TParquetFile>(DecimalsPath);
+    auto probe = std::make_shared<TKeyRangeProbe>();
+    probe->Ranges = {{.Min = 16 * 5 + 3, .Max = 16 * 7}};
+    auto queue = std::make_shared<TScanMorselQueue>();
+    queue->Add({{0, 1}, {2}, {5, 7}, {9}});
+    for (int lane = 0; lane < 2; ++lane) {
+        queue->AddRuntimeFilter({.Probe = probe, .Key = 0, .Column = "id"});
+    }
+    TMorselSourceState lane{.Table = table, .Columns = std::unordered_set<std::string>{"id"}, .Queue = queue};
+    const auto code = MakeMorselSourceCode();
+    std::vector<int32_t> ids;
+    TRowSet rowSet{};
+    ASSERT_EQ(code->Next(&lane, rowSet), ETaskResult::OK);
+    AppendIds(rowSet, ids);
+    Release(&rowSet);
+    probe->IsReady = true;
+    while (code->Next(&lane, rowSet) == ETaskResult::OK) {
+        AppendIds(rowSet, ids);
+        Release(&rowSet);
+    }
+    EXPECT_EQ(ids, RowGroupIds({0, 1, 5, 7}));
+    ASSERT_EQ(lane.FilterStates.size(), 1u);
+    EXPECT_EQ(lane.FilterStates[0]->SkippedRowGroups, 2u);
 }
 
 // The lanes of one scan in a materialized graph fill one queue: together they

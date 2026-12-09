@@ -182,7 +182,8 @@ void Write(TWriter& writer, const TTaskGraphMessage& message) {
     }
 }
 
-// The partial's counts, then the hashes and the Bloom words, each after its length.
+// The partial's counts, then the hashes, the Bloom words and the key ranges,
+// each after its length.
 void Write(TWriter& writer, const TFilterPartial& message) {
     const auto& partial = message.Partial;
     writer.Value<uint64_t>(message.DstTaskId);
@@ -193,6 +194,11 @@ void Write(TWriter& writer, const TFilterPartial& message) {
         const auto bytes = ByteSize(words->size(), sizeof(uint64_t));
         writer.Value<uint32_t>(words->size());
         writer.Bytes(words->data(), bytes);
+    }
+    writer.Value<uint32_t>(partial.KeyRanges.size());
+    for (const auto& range : partial.KeyRanges) {
+        writer.Value(std::bit_cast<uint64_t>(range.Min));
+        writer.Value(std::bit_cast<uint64_t>(range.Max));
     }
 }
 
@@ -857,6 +863,15 @@ void DeserializeFrom(TFilterPartial& message, TBlob& blob) {
         if (count != 0) {
             std::memcpy(words->data(), bytes.data(), bytes.size());
         }
+    }
+    const auto ranges = reader.Value<uint32_t>();
+    if (ranges > reader.Remaining() / (2 * sizeof(int64_t))) {
+        Invalid("truncated filter partial");
+    }
+    partial.KeyRanges.resize(ranges);
+    for (auto& range : partial.KeyRanges) {
+        range.Min = std::bit_cast<int64_t>(reader.Value<uint64_t>());
+        range.Max = std::bit_cast<int64_t>(reader.Value<uint64_t>());
     }
     reader.Finish();
     message = std::move(result);

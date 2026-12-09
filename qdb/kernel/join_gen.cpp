@@ -1667,6 +1667,53 @@ NQumir::NAst::TExprPtr GenJoinHashEntrypointAst(
         std::move(rowSetType));
 }
 
+NQumir::NAst::TExprPtr GenJoinKeyRangeAst(
+    NQumir::NAst::TTypeFactory& types,
+    const TJoinKeyDescriptor& key,
+    const std::string& funcName,
+    NQumir::NAst::TTypePtr columnType,
+    NQumir::NAst::TTypePtr rowSetType)
+{
+    namespace Oz = NKernel::NOz;
+    auto ptrI64Type = types.MakePointer(types.MakeInteger());
+    auto ptrColumnType = ColumnPointerType(types, columnType, rowSetType);
+    Oz::TFunBuilder builder(funcName);
+    builder
+        .Param("batch", types.MakeReference(AsNamed(types, "TRowSet", rowSetType)))
+        .Param("key_columns", ptrI64Type)
+        .Param("ranges", ptrI64Type)
+        .Return(types.Make<TBoolType>())
+        .Var("cols", ptrColumnType)
+        .Assign("cols", Oz::Field("batch", "Columns"));
+    for (size_t k = 0; k < key.Fields.size(); ++k) {
+        const auto& field = key.Fields[k];
+        auto index = Oz::Int(types, static_cast<int64_t>(k));
+        auto integer = MaybeIntegerType(field.Type);
+        // A range holds i64, so a wider or u64 key stays unbounded.
+        if (!integer || DecimalSpecOf(field.Type) || integer.Cast()->BitWidth() > 64
+            || integer.Cast()->Width == TIntegerType::U64)
+        {
+            builder.Stmt(Oz::Call("jt_unbounded_key_range", {Oz::Ident("ranges"), std::move(index)}));
+            continue;
+        }
+        const auto column = "key_column_" + std::to_string(k);
+        builder
+            .Var(column, PointerPointeeOr(types, ptrColumnType, columnType))
+            .Assign(column, Oz::Index("cols", Oz::Index("key_columns", Oz::Int(types, static_cast<int64_t>(k)))))
+            .Stmt(Oz::Call("jt_widen_key_range", {
+                Oz::Ident(column),
+                Oz::Field("batch", "Selection"),
+                Oz::Field("batch", "RowCount"),
+                Oz::Ident("ranges"),
+                std::move(index),
+                Oz::Bool(types, field.NullsEqual),
+                Oz::NullPtr(types, types.MakePointer(integer.Cast())),
+            }));
+    }
+    builder.Stmt(Oz::Return(Oz::Bool(types, true)));
+    return std::move(builder).Build();
+}
+
 namespace {
 
 // One output column of the generated materializer: which side it reads,

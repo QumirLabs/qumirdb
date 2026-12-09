@@ -1447,6 +1447,7 @@ TEST(DistributedSerialization, FilterPartialRoundTrip) {
         SCOPED_TRACE(bloom);
         TFilterPartial original{.DstTaskId = 17, .Partial = {
             .Hashes = {0, 5, std::numeric_limits<uint64_t>::max()},
+            .KeyRanges = {{.Min = -3, .Max = 7}, {}},
             .ExactSetOverflowed = bloom,
             .BuildRows = 1000,
             .Producers = 3,
@@ -1460,6 +1461,10 @@ TEST(DistributedSerialization, FilterPartialRoundTrip) {
         EXPECT_EQ(decoded.DstTaskId, 17u);
         EXPECT_EQ(decoded.Partial.Hashes, original.Partial.Hashes);
         EXPECT_EQ(decoded.Partial.BloomWords, original.Partial.BloomWords);
+        ASSERT_EQ(decoded.Partial.KeyRanges.size(), 2u);
+        EXPECT_EQ(decoded.Partial.KeyRanges[0].Min, -3);
+        EXPECT_EQ(decoded.Partial.KeyRanges[0].Max, 7);
+        EXPECT_GT(decoded.Partial.KeyRanges[1].Min, decoded.Partial.KeyRanges[1].Max);
         EXPECT_EQ(decoded.Partial.ExactSetOverflowed, bloom);
         EXPECT_EQ(decoded.Partial.BuildRows, 1000u);
         EXPECT_EQ(decoded.Partial.Producers, 3u);

@@ -1015,6 +1015,39 @@ bool TParquetFile::HasOrderedIntegerRanges(std::string_view column, bool isSigne
     return nonemptyGroups >= 2;
 }
 
+bool TParquetFile::MayContainIntegers(int rowGroup, std::string_view column, int64_t min, int64_t max) const
+{
+    const auto field = std::ranges::find(Data_->FileNames, column);
+    if (field == Data_->FileNames.end() || rowGroup < 0
+        || static_cast<size_t>(rowGroup) >= Data_->RowGroupRanges.size())
+    {
+        return true;
+    }
+    const size_t index = field - Data_->FileNames.begin();
+    switch (Data_->FileSchema->field(static_cast<int>(index))->type()->id()) {
+        case arrow::Type::INT8:
+        case arrow::Type::INT16:
+        case arrow::Type::INT32:
+        case arrow::Type::INT64:
+        case arrow::Type::DATE32:
+        case arrow::Type::UINT8:
+        case arrow::Type::UINT16:
+        case arrow::Type::UINT32:
+            break;
+        default:
+            // The bounds of other types are not the integers the scan reads.
+            return true;
+    }
+    const auto& range = Data_->RowGroupRanges[static_cast<size_t>(rowGroup)][index];
+    if (!range.HasBounds) {
+        return true;
+    }
+    // Signed bounds are sign-extended, unsigned ones below 2^32: both read as i64.
+    const auto lo = static_cast<int64_t>(static_cast<uint64_t>(range.MinValue));
+    const auto hi = static_cast<int64_t>(static_cast<uint64_t>(range.MaxValue));
+    return lo <= max && min <= hi;
+}
+
 std::vector<NScheduler::TScanRowGroup> TParquetFile::ScanRowGroups(
     const std::unordered_set<std::string>& columnNames) const
 {

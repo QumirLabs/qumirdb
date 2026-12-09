@@ -23,12 +23,14 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -396,6 +398,83 @@ TEST(RowGroupPushdownE2E, AutoJoinRunsWithUnequalSourceWidths) {
     serialSettings.Scheduler.Mode = NScheduler::EExecutionMode::SingleThreadedScheduler;
     auto serial = RunPlan(plan, serialSettings);
     EXPECT_EQ(ReadIds(*serial), (std::vector<int64_t>{2, 3}));
+}
+
+// A runtime filter's key range skips a row group only when the statistics of
+// an integer column bound it outside the range.
+TEST(RowGroupPushdownE2E, KeyRangeSkipsRowGroupsByIntegerStatistics) {
+    TTempDir tempDir;
+    const std::string path = (tempDir.Path() / "key-range.parquet").string();
+    WriteFixture(path);
+    TParquetFile file(path);
+    constexpr auto lowest = std::numeric_limits<int64_t>::min();
+    constexpr auto highest = std::numeric_limits<int64_t>::max();
+
+    // signed_value has {0, 1}, {100, 101}, {0, 1}.
+    EXPECT_FALSE(file.MayContainIntegers(0, "signed_value", 2, 99));
+    EXPECT_FALSE(file.MayContainIntegers(0, "signed_value", -5, -1));
+    EXPECT_TRUE(file.MayContainIntegers(0, "signed_value", -5, 0));
+    EXPECT_TRUE(file.MayContainIntegers(1, "signed_value", 101, 500));
+    EXPECT_FALSE(file.MayContainIntegers(1, "signed_value", 102, 500));
+    // unsigned_value has {4000000000, 4000000001} in row group 2.
+    EXPECT_TRUE(file.MayContainIntegers(2, "unsigned_value", 4000000001, 4000000001));
+    EXPECT_FALSE(file.MayContainIntegers(2, "unsigned_value", 0, 3999999999));
+    // A range of no keys meets no row group with bounds.
+    EXPECT_FALSE(file.MayContainIntegers(1, "id", highest, lowest));
+    // NULLs alone, other types and unknown columns or row groups stay.
+    EXPECT_TRUE(file.MayContainIntegers(0, "nullable_value", 5, 5));
+    EXPECT_TRUE(file.MayContainIntegers(0, "float_value", 1000, 2000));
+    EXPECT_TRUE(file.MayContainIntegers(0, "decimal_value", 1000000, 2000000));
+    EXPECT_TRUE(file.MayContainIntegers(0, "missing", 1000, 2000));
+    EXPECT_TRUE(file.MayContainIntegers(3, "signed_value", 1000, 2000));
+}
+
+// The scan lanes of the probe side get the filter of its build keys {100, 101}
+// on the source column of the key, which is not l's first projected column.
+TEST(RowGroupPushdownE2E, RuntimeFilterKeyRangeBindsProbeScan) {
+    TTempDir tempDir;
+    const std::string path = (tempDir.Path() / "runtime-filter.parquet").string();
+    WriteFixture(path);
+    TParquetFile file(path);
+    auto plan = BuildSqlPlan(
+        "SELECT l.id FROM l JOIN r ON l.unsigned_value = r.unsigned_value "
+        "WHERE r.id >= 2 AND r.id <= 3",
+        std::unordered_map<std::string, ITable*>{{"l", &file}, {"r", &file}});
+    ApplyPlanPasses(TestTypes(), plan,
+        {.EnableCbo = false, .ForceRuntimeFilters = true, .Annotation = TestAnnotation()});
+    NScheduler::TSettings settings;
+    settings.Scheduler.Mode = NScheduler::EExecutionMode::ThreadedScheduler;
+    settings.Scheduler.WorkerCount = 2;
+    settings.ScanSplit.TargetRowsPerTask = 1;
+    settings.ScanSplit.TargetBytesPerTask = 0;
+    auto lowered = NScheduler::LowerPlanToGraph(plan, SharedTestTypes(), settings, nullptr, TestAnnotation());
+    size_t filteredLanes = 0;
+    size_t rangeLanes = 0;
+    for (const auto& node : lowered.NodeSpecs) {
+        if (!node) {
+            continue;
+        }
+        if (const auto* scan = std::get_if<NScheduler::TParquetScanNode>(&node->Body);
+            scan && scan->Morsels && !scan->Morsels->RuntimeFilters.empty())
+        {
+            EXPECT_EQ(scan->Morsels->RuntimeFilters, (std::vector<NScheduler::TScanRuntimeFilterSpec>{
+                {.Filter = 0, .Key = 0, .Column = "unsigned_value"}}));
+            ++filteredLanes;
+        }
+        if (const auto* shuffle = std::get_if<NScheduler::THashShuffleNode>(&node->Body);
+            shuffle && shuffle->KeyRanges)
+        {
+            ++rangeLanes;
+        }
+    }
+    const auto probeLanes = std::ranges::count_if(lowered.Graph->Nodes(), [](const auto& node) {
+        return node->DebugLabel == "source l";
+    });
+    EXPECT_GT(probeLanes, 1);
+    EXPECT_EQ(static_cast<std::ptrdiff_t>(filteredLanes), probeLanes);
+    EXPECT_GT(rangeLanes, 0u);
+    auto runtime = RunPlan(plan, settings);
+    EXPECT_EQ(ReadIds(*runtime), (std::vector<int64_t>{2, 3}));
 }
 
 int main(int argc, char** argv) {
