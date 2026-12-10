@@ -139,27 +139,27 @@ ClickHouse complete-run total: 360.240 s.
 
 ## Distributed runs (4 nodes)
 
-Distributed runs on a 4-node cluster were made on 2026-11-14 at scales 10 and
+Distributed runs on a 4-node cluster were made on 2026-12-10 at scales 10 and
 100. They are separate from the single-machine results above and are not
-included in the benchmark index summary.
+included in the benchmark index summary. ClickHouse was not rerun: its columns
+come from the 2026-11-14/15 run with ClickHouse 26.8.37 (the LTS series), and
+the ratios are recomputed from the new qdb values.
 
 ### Cluster
 
 - **Hardware:** 4 × Hetzner Cloud CCX13 (2 dedicated vCPU, 8 GB RAM, about
   75 GB usable local disk each), location fsn1, private network between the
   nodes (MTU 1450), image ubuntu-26.04.
-- **CPU and OS:** AMD EPYC Milan (`lscpu`: `AMD EPYC-Milan Processor`). The
-  2 vCPU are one core with 2 SMT threads, with 512 KiB L2 and 32 MiB L3; no
-  AVX-512. Ubuntu 26.04.1 LTS, kernel 7.0.0-30-generic. The CPU model was not
-  recorded during the runs. These values come from another CCX13 created in
-  fsn1 on 2026-11-15; Hetzner places CCX servers on either Milan or Genoa
-  hosts.
+- **CPU and OS:** AMD EPYC Milan (`lscpu`: `AMD EPYC-Milan Processor`) on all
+  four nodes. The 2 vCPU are one core with 2 SMT threads, with 512 KiB L2 and
+  32 MiB L3; no AVX-512. Ubuntu 26.04.1 LTS, kernel 7.0.0-44-generic.
 - **Data:** TPC-H Parquet with decimals stored as INT64 (the decimal datasets),
   a full copy on every node.
-- **qdb:** `qdbd` from master `b54159d0`, Debian packages 0.5.1-22 from
-  Actions run 43645114019, one 4-node cluster, network poller epoll
-  (`--net:poller=epoll`). Queries are the `benchmark/tpch` templates with
-  Q11 FRACTION = 0.0001/SF (#621). qdb runs the original TPC-H SQL.
+- **qdb:** `qdbd` from master `da415a01`, Debian packages 0.5.2-54 from
+  Actions run 48420238079, one 4-node cluster, network poller epoll
+  (`--net:poller=epoll`), extent memory allocator
+  (`--memory:allocator=extent`). Queries are the `benchmark/tpch` templates
+  with Q11 FRACTION = 0.0001/SF (#621). qdb runs the original TPC-H SQL.
 - **ClickHouse:** 26.8.37, MergeTree tables, set up following the
   [ClickHouse TPC-H guide](https://clickhouse.com/docs/getting-started/example-datasets/tpch)
   and the DDL from ClickHouse's `tests/benchmarks/tpc-h` (UInt32/Int32,
@@ -183,95 +183,110 @@ included in the benchmark index summary.
 
 ### Scale 10
 
-All 22 queries completed on both systems. 21 of 22 qdb answers match DuckDB
-on the same Parquet and queries; q17 differs in the last printed digit
-(decimal quotient scale #405 and truncation #623).
+All 22 queries completed on both systems. 20 of 22 qdb answers match DuckDB
+2.0.1 on the same Parquet and queries; q11 and q17 differ as noted under the
+table. Peak `qdbd` RSS per node: 0.7-0.8 GiB.
 
 | Query | qdb (s) | ClickHouse (s) | qdb ÷ ClickHouse |
 | --- | --- | --- | --- |
-| q1 | 0.863 | 0.335 | 2.58× |
-| q2\* | 0.227 | 0.421 | 0.54× |
-| q3 | 0.654 | 4.601 | 0.14× |
-| q4\* | 0.430 | 0.521 | 0.83× |
-| q5 | 0.884 | 1.657 | 0.53× |
-| q6 | 0.201 | 0.143 | 1.41× |
-| q7 | 0.634 | 0.973 | 0.65× |
-| q8 | 0.576 | 1.235 | 0.47× |
-| q9 | 1.425 | 23.279 | 0.06× |
-| q10 | 1.470 | 1.554 | 0.95× |
-| q11 | 0.140 | 0.175 | 0.80× |
-| q12 | 0.679 | 0.180 | 3.77× |
-| q13 | 1.069 | 1.363 | 0.78× |
-| q14 | 0.323 | 0.168 | 1.92× |
-| q15 | 0.246 | 0.424 | 0.58× |
-| q16 | 0.445 | 0.277 | 1.61× |
-| q17\* | 0.606 | 0.933 | 0.65× |
-| q18 | 0.940 | 4.489 | 0.21× |
-| q19 | 0.950 | 0.341 | 2.79× |
-| q20\* | 0.377 | 0.431 | 0.87× |
-| q21\* | 1.468 | 2.382 | 0.62× |
-| q22\* | 0.265 | 0.226 | 1.17× |
-| **total** | **14.87** | **46.11** | **0.32×** |
+| q1 | 0.667 | 0.335 | 1.99× |
+| q2\* | 0.185 | 0.421 | 0.44× |
+| q3 | 0.678 | 4.601 | 0.15× |
+| q4\* | 0.402 | 0.521 | 0.77× |
+| q5 | 0.625 | 1.657 | 0.38× |
+| q6 | 0.250 | 0.143 | 1.75× |
+| q7 | 0.630 | 0.973 | 0.65× |
+| q8 | 0.566 | 1.235 | 0.46× |
+| q9 | 1.120 | 23.279 | 0.05× |
+| q10 | 0.957 | 1.554 | 0.62× |
+| q11 | 0.122† | 0.175 | 0.70× |
+| q12 | 0.581 | 0.180 | 3.23× |
+| q13 | 0.601 | 1.363 | 0.44× |
+| q14 | 0.348 | 0.168 | 2.07× |
+| q15 | 0.300 | 0.424 | 0.71× |
+| q16 | 0.243 | 0.277 | 0.88× |
+| q17\* | 0.551‡ | 0.933 | 0.59× |
+| q18 | 0.562 | 4.489 | 0.13× |
+| q19 | 0.577 | 0.341 | 1.69× |
+| q20\* | 0.384 | 0.431 | 0.89× |
+| q21\* | 1.269 | 2.382 | 0.53× |
+| q22\* | 0.258 | 0.226 | 1.14× |
+| **total** | **11.88** | **46.11** | **0.26×** |
 
 \* Decorrelated rewrite for ClickHouse; qdb runs the original SQL.
 
+† Same rows as DuckDB; rows with equal `value` (the `ORDER BY` key) come in a
+different order.
+
+‡ Differs in the last printed digit (decimal quotient scale #405 and
+truncation #623).
+
 ### Scale 100
 
-No answer check was made at scale 100. Peak memory: `qdbd` about 4 GB per
-node, `clickhouse-server` 5.8-6.3 GB RSS per node. Loading into MergeTree took
-282 s, plus 80 s for `OPTIMIZE TABLE ... FINAL`; both are excluded from the
-times.
+The qdb answers were compared with an earlier qdb run on the same data (no
+DuckDB check at scale 100): all equal, except q11 (‡). Peak memory: `qdbd`
+5.4-5.6 GiB RSS per node, `clickhouse-server` 5.8-6.3 GB RSS per node.
+Loading into MergeTree took 282 s, plus 80 s for `OPTIMIZE TABLE ... FINAL`;
+both are excluded from the times.
 
 | Query | qdb (s) | ClickHouse (s) | qdb ÷ ClickHouse |
 | --- | --- | --- | --- |
-| q1 | 8.401 | 3.234 | 2.60× |
-| q2\* | 2.153 | 5.110 | 0.42× |
-| q3 | 6.999 | 67.810 | 0.10× |
-| q4\* | 4.605 | 7.908 | 0.58× |
-| q5 | 17.994 | 16.768 | 1.07× |
-| q6 | 1.905 | 1.406 | 1.35× |
-| q7 | 8.204 | 29.908 | 0.27× |
-| q8 | 6.104 | 13.575 | 0.45× |
-| q9 | 15.840 | `MEMORY_LIMIT_EXCEEDED`† | — |
-| q10 | 13.591 | 55.289 | 0.25× |
-| q11 | 1.312 | 2.004 | 0.65× |
-| q12 | 6.483 | 2.072 | 3.13× |
-| q13 | 13.787 | 46.637 | 0.30× |
-| q14 | 2.824 | 1.872 | 1.51× |
-| q15 | 2.635 | 2.705 | 0.97× |
-| q16 | 3.093 | 3.437 | 0.90× |
-| q17\* | 5.279 | 18.793 | 0.28× |
-| q18 | 11.334 | `MEMORY_LIMIT_EXCEEDED`† | — |
-| q19 | 9.034 | 3.611 | 2.50× |
-| q20\* | 3.795 | 4.322 | 0.88× |
-| q21\* | 18.309 | 90.729 | 0.20× |
-| q22\* | 3.041 | 3.895 | 0.78× |
-| **total, 20 queries completed by both** | **139.55** | **381.08** | **0.37×** |
+| q1 | 5.913 | 3.234 | 1.83× |
+| q2\* | 1.808 | 5.110 | 0.35× |
+| q3 | 6.393 | 67.810 | 0.09× |
+| q4\* | 5.126 | 7.908 | 0.65× |
+| q5 | 7.696 | 16.768 | 0.46× |
+| q6 | 2.111 | 1.406 | 1.50× |
+| q7 | 7.580 | 29.908 | 0.25× |
+| q8 | 6.530 | 13.575 | 0.48× |
+| q9 | 13.761 | `MEMORY_LIMIT_EXCEEDED`† | — |
+| q10 | 8.044 | 55.289 | 0.15× |
+| q11 | 1.118‡ | 2.004 | 0.56× |
+| q12 | 5.111 | 2.072 | 2.47× |
+| q13 | 5.239 | 46.637 | 0.11× |
+| q14 | 2.939 | 1.872 | 1.57× |
+| q15 | 2.622 | 2.705 | 0.97× |
+| q16 | 1.849 | 3.437 | 0.54× |
+| q17\* | 5.343 | 18.793 | 0.28× |
+| q18 | 6.120 | `MEMORY_LIMIT_EXCEEDED`† | — |
+| q19 | 5.456 | 3.611 | 1.51× |
+| q20\* | 3.439 | 4.322 | 0.80× |
+| q21\* | 16.432 | 90.729 | 0.18× |
+| q22\* | 2.947 | 3.895 | 0.76× |
+| **total, 20 queries completed by both** | **103.69** | **381.08** | **0.27×** |
 
 \* Decorrelated rewrite for ClickHouse; qdb runs the original SQL.
 
 † ClickHouse failed with `MEMORY_LIMIT_EXCEEDED` (server limit 5.71 GiB, 90% of
 RAM). For q9 the cold run passed in 81.2 s and all 3 hot runs failed; q18
 failed in all runs. The totals cover the 20 queries both systems completed;
-qdb over all 22 queries: 166.72 s.
+qdb over all 22 queries: 123.58 s.
+
+‡ Same rows as the earlier run; rows with equal `value` (the `ORDER BY` key)
+come in a different order.
 
 ## Distributed runs, TPDE (1, 2 and 4 × CCX53)
 
-Runs on 1, 2 and 4 Hetzner CCX53 nodes were made on 2026-11-27 and 2026-11-28
+Runs on 1, 2 and 4 Hetzner CCX53 nodes were made on 2026-12-09 and 2026-12-10
 at scale 100, qdb only. They are separate from the single-machine results above
 and are not included in the benchmark index summary.
 
 ### Cluster
 
 - **Hardware:** Hetzner Cloud CCX53 (32 dedicated vCPU, 128 GB RAM), location
-  fsn1, private network between the nodes, image ubuntu-26.04 (kernel
-  7.0.0-44). The same stand ran 4 nodes, then 2 (nodes 3 and 4 removed), then
-  1. The CPU model was not recorded.
+  fsn1, private network between the nodes (MTU 1450), image ubuntu-26.04. The
+  same stand ran 4 nodes, then 2 (nodes 3 and 4 removed), then 1.
+- **CPU and OS:** AMD EPYC Milan (`lscpu`: `AMD EPYC-Milan Processor`) on all
+  nodes. The 32 vCPU are 16 cores with 2 SMT threads each, with 512 KiB L2 per
+  core and 32 MiB L3; no AVX-512. Ubuntu 26.04.1 LTS, kernel 7.0.0-44-generic.
 - **Data:** TPC-H SF100 Parquet with decimals stored as INT64 (the decimal
   datasets), a full copy on every node.
-- **qdb:** `qdbd` from master `e559e317`, Debian packages 0.5.1-38 from
-  Actions run 46073444784, flags `--kernel:backend=tpde --net:io_threads=2`
-  (kernels built by TPDE, two network I/O threads). The plan width is
+- **qdb:** `qdbd` from master `da415a01`, Debian packages 0.5.2-54 from
+  Actions run 48420238079, flags `--kernel:backend=tpde --actors:threads=3
+  --memory:allocator=extent` (kernels built by TPDE, three actor threads,
+  extent memory allocator). `--net:io_threads` was removed in #837 and
+  replaced by the actor thread budget: `--actors:threads=3` (the default) has
+  the threads of the former `--net:io_threads=2`. The plan width is
   nodes × 32. The 1-node runs use the same `qdbd` cluster with one node.
   Queries are the `benchmark/tpch` templates; qdb runs the original TPC-H SQL.
 - **Measurement:** execution time only (`X-Qdb-Execute-Seconds`). Each query
@@ -285,32 +300,35 @@ and are not included in the benchmark index summary.
 
 All 22 queries completed in all three configurations. The answers were
 compared with an earlier qdb run on the same data (no DuckDB check at scale
-100): all equal, except that on 1 and 2 nodes q11 returns ties in a different
-order. Peak `qdbd` RSS per node: 13.3 GiB on 1 node, 11.3 GiB on 2, 10.6 GiB
-on 4.
+100): all equal, except q11 on 1 and 2 nodes (†). Peak `qdbd` RSS per node:
+18.0 GiB on 1 node, 11.1 GiB on 2, 7.2 GiB on 4; the extent allocator does
+not return memory to the system.
 
 | Query | 1 node (s) | 2 nodes (s) | 4 nodes (s) | 1 node ÷ 4 nodes |
 | --- | --- | --- | --- | --- |
-| q1 | 10.581 | 5.373 | 2.727 | 3.88× |
-| q2 | 1.166 | 0.859 | 0.681 | 1.71× |
-| q3 | 3.215 | 4.055 | 2.717 | 1.18× |
-| q4 | 2.311 | 1.823 | 1.426 | 1.62× |
-| q5 | 5.668 | 7.808 | 4.755 | 1.19× |
-| q6 | 1.346 | 0.702 | 0.365 | 3.69× |
-| q7 | 3.147 | 1.809 | 1.048 | 3.00× |
-| q8 | 1.979 | 1.314 | 1.028 | 1.93× |
-| q9 | 6.309 | 4.178 | 3.061 | 2.06× |
-| q10 | 3.761 | 5.463 | 4.093 | 0.92× |
-| q11 | 0.508 | 0.374 | 0.262 | 1.94× |
-| q12 | 2.674 | 1.455 | 1.985 | 1.35× |
-| q13 | 8.899 | 4.598 | 2.315 | 3.84× |
-| q14 | 1.280 | 0.887 | 0.476 | 2.69× |
-| q15 | 1.926 | 1.196 | 0.655 | 2.94× |
-| q16 | 1.303 | 1.048 | 0.731 | 1.78× |
-| q17 | 1.746 | 0.952 | 0.616 | 2.83× |
-| q18 | 5.241 | 6.203 | 3.351 | 1.56× |
-| q19 | 5.691 | 3.014 | 1.688 | 3.37× |
-| q20 | 1.376 | 0.817 | 0.663 | 2.08× |
-| q21 | 9.825 | 6.779 | 4.481 | 2.19× |
-| q22 | 1.532 | 1.177 | 1.050 | 1.46× |
-| **total** | **81.48** | **61.88** | **40.18** | **2.03×** |
+| q1 | 9.395 | 4.776 | 2.428 | 3.87× |
+| q2 | 0.950 | 0.905 | 0.660 | 1.44× |
+| q3 | 2.029 | 1.304 | 0.967 | 2.10× |
+| q4 | 1.502 | 0.889 | 0.591 | 2.54× |
+| q5 | 2.270 | 1.448 | 0.936 | 2.43× |
+| q6 | 1.266 | 0.653 | 0.345 | 3.67× |
+| q7 | 2.583 | 1.553 | 0.973 | 2.65× |
+| q8 | 1.735 | 1.106 | 0.778 | 2.23× |
+| q9 | 5.167 | 4.012 | 2.596 | 1.99× |
+| q10 | 2.885 | 3.136 | 2.120 | 1.36× |
+| q11† | 0.442 | 0.352 | 0.223 | 1.98× |
+| q12 | 2.004 | 1.133 | 0.731 | 2.74× |
+| q13 | 2.550 | 1.872 | 1.192 | 2.14× |
+| q14 | 1.212 | 0.749 | 0.566 | 2.14× |
+| q15 | 1.829 | 1.213 | 0.633 | 2.89× |
+| q16 | 0.798 | 0.732 | 0.537 | 1.49× |
+| q17 | 1.599 | 0.905 | 0.541 | 2.96× |
+| q18 | 2.547 | 2.514 | 1.413 | 1.80× |
+| q19 | 4.221 | 2.262 | 1.311 | 3.22× |
+| q20 | 1.247 | 0.798 | 0.699 | 1.78× |
+| q21 | 4.642 | 2.802 | 1.841 | 2.52× |
+| q22 | 1.476 | 1.403 | 0.988 | 1.49× |
+| **total** | **54.35** | **36.52** | **23.07** | **2.36×** |
+
+† On 1 and 2 nodes q11 returns the same rows as the reference, but rows with
+equal `value` (the `ORDER BY` key) come in a different order.
