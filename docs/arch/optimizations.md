@@ -643,10 +643,11 @@ reference as its definition's plan, but not the references inside that plan.
 Attach decides the copy's own joins after it places the enclosing join's filter,
 so a copy's join that publishes a filter from the input the first one reaches
 carries it into its other input. The operators above a filter's target do their
-work only for the rows the filter keeps. Every copy still reads its scans in full, and
-measured per cost unit a scan that tests a runtime filter takes three to seven
-times the CPU of an aggregate, so the copy keeps the share of the definition's
-cost with the scans weighted three times. A filter that stays on the copy's output saves
+work only for the rows the filter keeps. Every copy still reads its scans in
+full, and measured per cost unit a scan that tests a runtime filter takes three
+to seven times the CPU of an aggregate, so the copy keeps the share of the
+definition's cost with the scans weighted three times. A filter that stays on
+the copy's output saves
 nothing inside it. A spool gets no such filter, because it is complete before
 any reference reads it. This extends the per-reference costing of
 [El-Helw et al., "Optimization of Common Table Expressions in MPP Database
