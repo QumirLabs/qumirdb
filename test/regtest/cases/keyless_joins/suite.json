@@ -15,6 +15,7 @@
     "in_expression_operand.sql": {"order": "unordered"},
     "in_expression_marker.sql": {"order": "unordered"},
     "in_expression_under_or.sql": {"order": "unordered"},
+    "in_expression_null_values.sql": {"order": "unordered"},
     "exists_uncorrelated.sql": {"order": "unordered"},
     "not_exists_uncorrelated_empty.sql": {"order": "unordered"},
     "exists_non_equality.sql": {"order": "unordered"},

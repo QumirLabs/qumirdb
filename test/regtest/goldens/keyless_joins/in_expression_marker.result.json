@@ -1,5 +1,5 @@
 {
-  "schema": "<struct (id i64) (m bool)>",
+  "schema": "<struct (id i64) (m <named Nullable [bool]>)>",
   "rows": [
     ["1", false],
     ["2", false],
