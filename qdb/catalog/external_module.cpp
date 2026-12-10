@@ -513,13 +513,13 @@ std::expected<std::monostate, TError> EnsureRustRuntime(
     if (state.RustRuntime->Loader) {
         return std::monostate{};
     }
-    try {
-        state.RustRuntime->Loader = std::make_shared<NUtils::TRustStdLoader>();
-        return std::monostate{};
-    } catch (const std::exception& e) {
+    auto loader = NUtils::TRustStdLoader::Load();
+    if (!loader) {
         return std::unexpected(TError(
-            "cannot load the native Rust std runtime: " + std::string(e.what())));
+            "cannot load the native Rust std runtime: " + std::string(loader.error().what())));
     }
+    state.RustRuntime->Loader = std::move(*loader);
+    return std::monostate{};
 }
 
 std::shared_ptr<TExternalCatalogSnapshot::TState::TModule> CloneModule(
