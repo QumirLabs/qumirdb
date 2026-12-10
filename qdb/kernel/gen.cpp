@@ -1242,6 +1242,106 @@ NQumir::NAst::TExprPtr CloneFilterExpr(NQumir::NAst::TTypeFactory& types, const 
 
 } // namespace
 
+NQumir::NAst::TExprPtr GenPairPredicateAst(
+    NQumir::NAst::TTypeFactory& types,
+    NQumir::NAst::TExprPtr predicate,
+    const NQumir::NAst::TStructType& innerType,
+    const std::string& name,
+    std::vector<NQumir::NAst::TParam> params,
+    std::vector<NQumir::NAst::TExprPtr> prologue,
+    const TPairFieldLoader& load)
+{
+    using namespace NQumir::NAst;
+    NQumir::TLocation loc{};
+
+    auto boolType = types.Make<TBoolType>();
+
+    // Work on a private copy - a compiler builds each entry from a fresh
+    // program, so the shared predicate must not be mutated in place.
+    predicate = CloneFilterExpr(types, predicate);
+
+    // Per-field value-variable names (matching GenFilterKernelAst's scheme).
+    std::unordered_map<std::string, std::string> values;
+    int32_t valueIndex = 0;
+    for (const auto& [name, type] : innerType.Fields) {
+        const auto valueName = ColumnValueName(valueIndex++);
+        values.emplace(name, valueName);
+    }
+
+    // Which columns the predicate actually touches (collect before renaming).
+    std::unordered_set<std::string> referenced;
+    CollectIdentNames(predicate, referenced);
+
+    BindColumnRefs(types, predicate, values);
+
+    auto ident = [&](const std::string& name) -> TExprPtr {
+        return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
+    };
+    auto var = [&](const std::string& name, TTypePtr type) -> TExprPtr {
+        return NQumir::MakeIntrusive<TVarStmt>(loc, name, std::move(type));
+    };
+    auto assign = [&](const std::string& name, TExprPtr value) -> TExprPtr {
+        return NQumir::MakeIntrusive<TAssignExpr>(loc, name, std::move(value));
+    };
+
+    std::vector<TExprPtr> body = std::move(prologue);
+    // Load only the referenced columns.
+    std::unordered_map<std::string, std::string> validityNames;
+    int32_t fieldIndex = 0;
+    for (const auto& [name, type] : innerType.Fields) {
+        const int32_t idx = fieldIndex++;
+        if (!referenced.contains(name)) {
+            continue;
+        }
+        const auto binding = ColumnBindingName(idx);
+        auto materialized = load(idx, type, binding);
+        body.insert(body.end(),
+            std::make_move_iterator(materialized.Setup.begin()),
+            std::make_move_iterator(materialized.Setup.end()));
+        const std::string valueName = values.at(name);
+        if (IsNullableType(type)) {
+            validityNames.emplace(valueName, binding + "_residual_valid");
+            auto nt = MakeNullableType(types, materialized.ValueType);
+            body.push_back(var(valueName, nt));
+            body.push_back(assign(valueName, BuildNullableStruct(
+                types, std::move(materialized.Value), std::move(materialized.IsValid),
+                materialized.ValueType)));
+        } else {
+            body.push_back(var(valueName, materialized.ValueType));
+            body.push_back(assign(valueName, std::move(materialized.Value)));
+        }
+    }
+
+    // Evaluate the predicate (with three-valued-logic truth when nullable).
+    TExprPtr result;
+    if (!HasNullableBoolCast(predicate) &&
+        (validityNames.empty() || !UsesNullableValue(predicate, validityNames)))
+    {
+        result = std::move(predicate);
+    } else {
+        result = NQumir::MakeIntrusive<TCallExpr>(loc,
+            NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_is_true"),
+            std::vector<TExprPtr>{std::move(predicate)});
+    }
+    TExprPtr castedResult = NQumir::MakeIntrusive<TCastExpr>(loc, std::move(result), boolType);
+    if (referenced.contains("__arena__")) {
+        // The strings of one pair are dead once its truth is known. Releasing
+        // them keeps the scratch of a kernel call at one pair, however many
+        // pairs the call evaluates.
+        body.push_back(var("pair_matched", boolType));
+        body.push_back(assign("pair_matched", std::move(castedResult)));
+        body.push_back(NQumir::MakeIntrusive<TCallExpr>(loc,
+            ident("qdb_string_arena_reset"), std::vector<TExprPtr>{ident("__arena__")}));
+        castedResult = ident("pair_matched");
+    }
+    body.push_back(NQumir::MakeIntrusive<TReturnExpr>(loc, std::move(castedResult)));
+
+    return NQumir::MakeIntrusive<TFunDecl>(loc, name,
+        std::vector<TGenericParam>{},
+        std::move(params), NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(body)),
+        boolType);
+}
+
 // Residual join filter: evaluates `predicate` on a single (left_row, right_row)
 // pair. Columns are read directly from the two row stores (contiguous TRowSet
 // arrays) by decoding the packed row IDs. Mirrors GenFilterKernelAst's column
@@ -1261,25 +1361,6 @@ NQumir::NAst::TExprPtr GenJoinResidualFilterAst(
     NQumir::TLocation loc{};
 
     auto i64Type = types.MakeInteger();
-    auto boolType = types.Make<TBoolType>();
-
-    // Work on a private copy - CompileJoin compiles each entry from a fresh
-    // program, so the shared predicate must not be mutated in place.
-    predicate = CloneFilterExpr(types, predicate);
-
-    // Per-field value-variable names (matching GenFilterKernelAst's scheme).
-    std::unordered_map<std::string, std::string> values;
-    int32_t valueIndex = 0;
-    for (const auto& [name, type] : innerType.Fields) {
-        const auto valueName = ColumnValueName(valueIndex++);
-        values.emplace(name, valueName);
-    }
-
-    // Which columns the predicate actually touches (collect before renaming).
-    std::unordered_set<std::string> referenced;
-    CollectIdentNames(predicate, referenced);
-
-    BindColumnRefs(types, predicate, values);
 
     auto rowSetPtrType = types.MakePointer(
         AsNamed(types, "TRowSet", rowSetType));
@@ -1322,16 +1403,16 @@ NQumir::NAst::TExprPtr GenJoinResidualFilterAst(
     auto ptrColumnType = ColumnPointerType(types, columnType, rowSetType);
     auto columnValueType = PointerPointeeOr(types, ptrColumnType, columnType);
 
-    std::vector<TExprPtr> body;
+    std::vector<TExprPtr> prologue;
     // Decode packed row IDs: batch = id >> 32, row = id & 0xffffffff.
-    body.push_back(var("left_batch", i64Type));
-    body.push_back(assign("left_batch", binary(">>", ident("left_row_id"), numI64(32))));
-    body.push_back(var("left_row", i64Type));
-    body.push_back(assign("left_row", binary("&", ident("left_row_id"), numI64(0xffffffff))));
-    body.push_back(var("right_batch", i64Type));
-    body.push_back(assign("right_batch", binary(">>", ident("right_row_id"), numI64(32))));
-    body.push_back(var("right_row", i64Type));
-    body.push_back(assign("right_row", binary("&", ident("right_row_id"), numI64(0xffffffff))));
+    prologue.push_back(var("left_batch", i64Type));
+    prologue.push_back(assign("left_batch", binary(">>", ident("left_row_id"), numI64(32))));
+    prologue.push_back(var("left_row", i64Type));
+    prologue.push_back(assign("left_row", binary("&", ident("left_row_id"), numI64(0xffffffff))));
+    prologue.push_back(var("right_batch", i64Type));
+    prologue.push_back(assign("right_batch", binary(">>", ident("right_row_id"), numI64(32))));
+    prologue.push_back(var("right_row", i64Type));
+    prologue.push_back(assign("right_row", binary("&", ident("right_row_id"), numI64(0xffffffff))));
 
     // Per-side Columns pointers. Batch index -1 means the side is the current
     // stream batch and is not present in the row store.
@@ -1342,84 +1423,51 @@ NQumir::NAst::TExprPtr GenJoinResidualFilterAst(
     auto streamColumns = [&](const char* streamBatch) -> TExprPtr {
         return NQumir::MakeIntrusive<TFieldAccessExpr>(loc, ident(streamBatch), "Columns");
     };
-    body.push_back(var("left_cols", ptrColumnType));
-    body.push_back(NQumir::MakeIntrusive<TIfExpr>(loc,
+    prologue.push_back(var("left_cols", ptrColumnType));
+    prologue.push_back(NQumir::MakeIntrusive<TIfExpr>(loc,
         binary("==", ident("left_batch"), numI64(-1)),
         block({assign("left_cols", streamColumns("stream_left_batch"))}),
         block({assign("left_cols", storeColumns("left_store", "left_batch"))})));
-    body.push_back(var("right_cols", ptrColumnType));
-    body.push_back(NQumir::MakeIntrusive<TIfExpr>(loc,
+    prologue.push_back(var("right_cols", ptrColumnType));
+    prologue.push_back(NQumir::MakeIntrusive<TIfExpr>(loc,
         binary("==", ident("right_batch"), numI64(-1)),
         block({assign("right_cols", streamColumns("stream_right_batch"))}),
         block({assign("right_cols", storeColumns("right_store", "right_batch"))})));
 
     // Bind only the referenced columns through the shared materializer.
-    std::unordered_map<std::string, std::string> validityNames;
-    int32_t fieldIndex = 0;
-    for (const auto& [name, type] : innerType.Fields) {
-        const int32_t idx = fieldIndex++;
-        if (!referenced.contains(name)) {
-            continue;
-        }
+    auto load = [&](int32_t idx, const TTypePtr& type, const std::string& binding) {
         const bool isLeft = static_cast<size_t>(idx) < leftFieldCount;
-        const char* colsVar = isLeft ? "left_cols" : "right_cols";
-        const char* rowVar = isLeft ? "left_row" : "right_row";
         const int32_t colIdx = isLeft ? idx
             : idx - static_cast<int32_t>(leftFieldCount);
+        return BindColumnValueAst(types, isLeft ? "left_cols" : "right_cols", colIdx,
+            isLeft ? "left_row" : "right_row", binding, type, columnValueType, stringViewType);
+    };
+    return GenPairPredicateAst(types, std::move(predicate), innerType, "jt_residual_filter",
+        std::move(params), std::move(prologue), load);
+}
 
-        auto colElem = NQumir::MakeIntrusive<TIndexExpr>(loc,
-            ident(colsVar), numI64(colIdx));
-        const auto binding = ColumnBindingName(idx);
-        body.push_back(var(binding, columnValueType));
-        body.push_back(assign(binding, colElem));
-
-        const std::string prefix = binding + "_residual";
-        auto materialized = BuildColumnValueAst(types, binding, rowVar, prefix, type, stringViewType);
-        body.insert(body.end(),
-            std::make_move_iterator(materialized.Setup.begin()),
-            std::make_move_iterator(materialized.Setup.end()));
-        const std::string valueName = values.at(name);
-        if (IsNullableType(type)) {
-            validityNames.emplace(valueName, prefix + "_valid");
-            auto nt = MakeNullableType(types, materialized.ValueType);
-            body.push_back(var(valueName, nt));
-            body.push_back(assign(valueName, BuildNullableStruct(
-                types, std::move(materialized.Value), std::move(materialized.IsValid),
-                materialized.ValueType)));
-        } else {
-            body.push_back(var(valueName, materialized.ValueType));
-            body.push_back(assign(valueName, std::move(materialized.Value)));
-        }
-    }
-
-    // Evaluate the predicate (with three-valued-logic truth when nullable).
-    TExprPtr result;
-    if (!HasNullableBoolCast(predicate) &&
-        (validityNames.empty() || !UsesNullableValue(predicate, validityNames)))
-    {
-        result = std::move(predicate);
-    } else {
-        result = NQumir::MakeIntrusive<TCallExpr>(loc,
-            NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_is_true"),
-            std::vector<TExprPtr>{std::move(predicate)});
-    }
-    TExprPtr castedResult = NQumir::MakeIntrusive<TCastExpr>(loc, std::move(result), boolType);
-    if (referenced.contains("__arena__")) {
-        // The strings of one pair are dead once its truth is known. Releasing
-        // them keeps the scratch of a kernel call at one pair, however many
-        // pairs the call evaluates.
-        body.push_back(var("pair_matched", boolType));
-        body.push_back(assign("pair_matched", std::move(castedResult)));
-        body.push_back(NQumir::MakeIntrusive<TCallExpr>(loc,
-            ident("qdb_string_arena_reset"), std::vector<TExprPtr>{ident("__arena__")}));
-        castedResult = ident("pair_matched");
-    }
-    body.push_back(NQumir::MakeIntrusive<TReturnExpr>(loc, std::move(castedResult)));
-
-    return NQumir::MakeIntrusive<TFunDecl>(loc, "jt_residual_filter",
-        std::vector<TGenericParam>{},
-        std::move(params), NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(body)),
-        boolType);
+TColumnValueAst BindColumnValueAst(
+    NQumir::NAst::TTypeFactory& types,
+    const std::string& columnsName,
+    int32_t columnIndex,
+    const std::string& rowName,
+    const std::string& binding,
+    const NQumir::NAst::TTypePtr& logicalType,
+    const NQumir::NAst::TTypePtr& columnValueType,
+    const NQumir::NAst::TTypePtr& stringViewType)
+{
+    using namespace NQumir::NAst;
+    NQumir::TLocation loc{};
+    auto column = NQumir::MakeIntrusive<TIndexExpr>(loc,
+        NQumir::MakeIntrusive<TIdentExpr>(loc, columnsName),
+        NOz::TypedInt(types, columnIndex, types.MakeInteger()));
+    auto materialized = BuildColumnValueAst(
+        types, binding, rowName, binding + "_residual", logicalType, stringViewType);
+    materialized.Setup.insert(materialized.Setup.begin(), {
+        NQumir::MakeIntrusive<TVarStmt>(loc, binding, columnValueType),
+        NQumir::MakeIntrusive<TAssignExpr>(loc, binding, std::move(column)),
+    });
+    return materialized;
 }
 
 // Project kernel for COMPUTED columns. Mirrors GenFilterKernelAst's column

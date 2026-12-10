@@ -387,10 +387,10 @@ enum class ERowJoinKernelOp : int64_t {
     EmitByMark = 6,
 };
 
-// jr_dispatch(arena, table, scratch, pairs, batch, key_columns, op) -> bool.
-// The bound closure passes the build-side key columns for Append and
-// AppendNullKeys and the probe-side key columns for Probe; the other
-// operations ignore `batch`.
+// jr_dispatch(arena, table, scratch, pairs, batch, key_columns, strings, op)
+// -> bool. The bound closure passes the build-side key columns for Append and
+// AppendNullKeys and the probe-side key columns for Probe, and a string arena
+// for the residual; the other operations ignore `batch`.
 using TRowJoinDispatch = std::function<bool(
     void* arena,
     void* table,
@@ -705,12 +705,12 @@ public:
     TJoinKernels CompileJoin(
         const NKernel::TOperatorKernelSpec& spec);
 
-    // Compiles the row join table kernels for an equi-join without a residual
-    // whose build side is fixed to the left (buildIsLeft) or right input; the
-    // other input is probed as a stream. The join is inner; LEFT / RIGHT with
-    // its null-supplying side built, whose preserved probe rows that match
-    // nothing are emitted with NULLs for the build side; or SEMI / ANTI with
-    // its left side built, whose rows the probe marks.
+    // Compiles the row join table kernels for an equi-join whose build side is
+    // fixed to the left (buildIsLeft) or right input; the other input is
+    // probed as a stream. The join is inner; LEFT / RIGHT with its
+    // null-supplying side built, whose preserved probe rows that match nothing
+    // are emitted with NULLs for the build side; or SEMI / ANTI, whose left
+    // rows the probe marks when it builds them. A residual decides each pair.
     TRowJoinKernels CompileRowJoin(
         const NKernel::TOperatorKernelSpec& spec,
         bool buildIsLeft);

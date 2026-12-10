@@ -7,8 +7,7 @@ join modes.
 
 QDB implements equi-joins with a JIT-compiled hash join. An inner join with a
 fixed build side, a LEFT or RIGHT join that builds its null-supplying side, and
-a semi or anti join without a residual and with a fixed build side use the row
-join table, an arena of build rows behind a salted pointer table
+a semi or anti join with a fixed build side use the row join table, an arena of build rows behind a salted pointer table
 ([wiki](https://github.com/QumirLabs/qumirdb/wiki/Join-implementation#row-join-table));
 the other forms use the symmetric hash join described here. The runtime
 owns row storage, hash table headers, pair buffers, and output materialization.
@@ -28,8 +27,8 @@ reaches EOF:
   stream batch is still alive.
 
 This can avoid materializing the large side without a cardinality estimate.
-Lowering can also choose build-first execution. An inner equi-join without a
-residual builds the smaller input whenever both inputs have estimates, the
+Lowering can also choose build-first execution. An inner equi-join builds the
+smaller input whenever both inputs have estimates, the
 classic choice of build input for a hash join ([Graefe, "Query Evaluation
 Techniques for Large Databases", ACM Computing Surveys 25(2), 1993](https://doi.org/10.1145/152610.152611)):
 storing one input and streaming the other costs less than storing both, and the
@@ -40,12 +39,11 @@ task by `[join] row_probe_hold_bytes` (16 MiB by default, 0 disables it): at the
 budget the join asks for the build side only, as it did before the hold. A
 batch is taken while the held bytes are below the budget, so the batch that
 crosses it is still accepted (a batch larger than the budget too, when nothing
-is held) and the peak can exceed the budget by one batch per task. A residual
-join, which runs on the symmetric table, and a join configured with `[join] table =
-symmetric` (the browser) fix an inner build side only at a 10:1 asymmetry.
-LEFT/RIGHT outer joins build whichever input is estimated smaller, and so do
-SEMI/ANTI joins without a residual on the row join table; with `[join] table =
-symmetric` SEMI/ANTI uses the same 10:1 margin. A runtime filter may also
+is held) and the peak can exceed the budget by one batch per task. A join
+configured with `[join] table = symmetric` (the browser) fixes an inner build
+side only at a 10:1 asymmetry. LEFT/RIGHT outer joins build whichever input is
+estimated smaller, and so do SEMI/ANTI joins on the row join table; with
+`[join] table = symmetric` SEMI/ANTI uses the same 10:1 margin. A runtime filter may also
 require completing its build input first. The build side finishes before the
 probe stream starts; poor estimates can still affect work and memory.
 
@@ -66,12 +64,14 @@ Current production support:
 | No equi-keys | Supported except `RightSemi` / `RightAnti` / `LeftMark` | Nested-loop `TCrossJoinProcessor` path |
 
 Residual predicates are supported for every join type above except `LeftMark`,
-which still rejects a residual. A `Left`, `Right`, `LeftSemi` or `LeftAnti`
-join with a residual always takes the streaming path with its preserved side as
-the build side, because the row join table and the key-only right table of a
-semi or anti join evaluate no residual. A build row is marked only after the
-residual accepted a pair, so a row whose key matches were all rejected is
-emitted as unmatched.
+which still rejects a residual. The row join table runs the residual on each
+key match, so a residual leaves its choice of build side unchanged. On the
+symmetric table a `Left`, `Right`, `LeftSemi` or `LeftAnti` join with a
+residual takes the streaming path with its preserved side as the build side,
+because the general outer path and the key-only right table of a semi or anti
+join evaluate no residual; without estimates both tables build that side. A
+build row is marked only after the residual accepted a pair, so a row whose key
+matches were all rejected is emitted as unmatched.
 The general outer path finds unmatched rows by key alone and cannot run a
 residual, so a `Full` join with a residual marks the rows of both tables on its
 symmetric path (see [Full outer](#full-outer)).
@@ -159,9 +159,10 @@ When one side returns EOF:
 Completion requires EOF on both build and stream inputs.
 
 LEFT/RIGHT outer joins can build either input to EOF and stream the other.
-Without a residual or runtime filter, lowering builds the input with the
-smaller estimate, the preserved one on a tie. A residual or a runtime filter,
-which is published from the preserved side, requires the preserved build side.
+Without a runtime filter, lowering builds the input with the smaller estimate,
+the preserved one on a tie. A runtime filter, which is published from the
+preserved side, requires the preserved build side, and so does a residual on
+the symmetric table or without estimates.
 
 Build-first execution delays the other input, but retains and hashes only one
 of them. The symmetric outer path avoids that initial wait and retains both
@@ -174,7 +175,8 @@ the left one, or run symmetric. On the row join table lowering builds the input
 estimated smaller, the right one on a tie, as for an inner join. With `[join]
 table = symmetric` it builds the input estimated `JoinAsymmetryRatio` (10) times
 smaller and runs the symmetric path otherwise. Without estimates it runs the
-symmetric path. A residual requires the left build side. A semi join without a
+symmetric path. A residual requires the left build side on the symmetric
+table and without estimates. A semi join without a
 residual can publish a runtime filter from either input, making its producer the
 build side. A semi or anti join with a residual can publish from its left build
 side. The filter removes right rows whose keys cannot mark any left row. A key
@@ -194,9 +196,10 @@ A semi or anti join emits each left row at most once, so a right row counts
 only through its key, or through the pairs a residual accepts. It has three
 plans:
 
-- Building the right side keeps only the set of distinct right keys. Every left
-  stream row then probes the key set and is emitted at once when it has a match
-  (semi) or none (anti). No left row is stored.
+- Building the right side keeps only the set of distinct right keys, or the
+  right rows when the row join table runs a residual. Every left stream row
+  then probes them and is emitted at once when it has a match (semi) or none
+  (anti). No left row is stored.
 - Building the left side stores and hashes the left rows. Every right stream
   row probes them and marks each left row it matches; the right batch is
   released at once, and nothing is emitted while the stream runs. When the
@@ -219,8 +222,8 @@ key that the stream matches again costs one mark check. With a residual the
 probe evaluates each candidate pair and marks a left row only when the residual
 accepts it, as a streaming outer join marks its preserved build rows; a row
 already marked needs no further residual call. A residual needs right rows,
-which the key-only right table lacks, so a semi or anti join with a residual
-always builds its left side.
+which the key-only right table of the symmetric table lacks, so there a semi or
+anti join with a residual always builds its left side.
 
 On the symmetric table a mark is the sign bit of the stored row id, as for
 outer joins. The row join table gives each build row a mark byte. Its arena

@@ -470,7 +470,6 @@ bool RowJoinTableServes(
         || (type == EJoinType::Right && buildSide == EJoinBuildSide::Left);
     return table == NScheduler::EJoinTableKind::Row
         && rowTableType
-        && !join.Filter()
         && !join.Keys().empty()
         && buildSide != EJoinBuildSide::Auto;
 }
@@ -495,20 +494,23 @@ EJoinBuildSide ChooseJoinBuildSide(
     if ((type != EJoinType::Inner && !outer && !semiAnti) || join.Keys().empty()) {
         return EJoinBuildSide::Auto;
     }
-    // A residual decides each pair, not each key. Only the row marks of a
+    // A residual decides each pair, not each key. The row join table runs it
+    // on every key match. On the symmetric table only the row marks of a
     // preserved build side know that a residual rejected every key match: the
     // general outer path and the key-only right table of SEMI/ANTI decide by
-    // key alone, and the row join table runs no residual.
-    if (join.Filter() && type != EJoinType::Inner) {
-        return type == EJoinType::Right
-            ? EJoinBuildSide::Right
-            : EJoinBuildSide::Left;
+    // key alone.
+    const auto preserved = type == EJoinType::Right
+        ? EJoinBuildSide::Right
+        : EJoinBuildSide::Left;
+    const bool residualDecides = join.Filter() && type != EJoinType::Inner;
+    if (residualDecides && table == NScheduler::EJoinTableKind::Symmetric) {
+        return preserved;
     }
     auto leftStats = join.Left()->Stats_;
     auto rightStats = join.Right()->Stats_;
     if (!leftStats || !rightStats
         || leftStats->RowCount == 0 || rightStats->RowCount == 0) {
-        return EJoinBuildSide::Auto;
+        return residualDecides ? preserved : EJoinBuildSide::Auto;
     }
     // Every join type above can build either input and stream the other, or
     // run symmetric. Building one input stores and hashes it alone but makes
@@ -523,10 +525,10 @@ EJoinBuildSide ChooseJoinBuildSide(
     //
     // The row join table has no adaptive mode: it needs a fixed build side, so
     // an inner or SEMI/ANTI join it serves builds its smaller input at any
-    // ratio. The symmetric inner path (a residual, or the symmetric table) stops
-    // storing the other input once one ends, and a fixed build side there makes
-    // the probe input wait, so it fixes a build side only at JoinAsymmetryRatio;
-    // SEMI/ANTI on the symmetric table uses the same margin.
+    // ratio. The symmetric inner path stops storing the other input once one
+    // ends, and a fixed build side there makes the probe input wait, so it
+    // fixes a build side only at JoinAsymmetryRatio; SEMI/ANTI on the
+    // symmetric table uses the same margin.
     const bool rowTable = (type == EJoinType::Inner || semiAnti)
         && RowJoinTableServes(join, table, EJoinBuildSide::Left);
     const double margin = outer || rowTable ? 1.0 : JoinAsymmetryRatio;
@@ -536,7 +538,8 @@ EJoinBuildSide ChooseJoinBuildSide(
         return side == EJoinBuildSide::Left ? l : r;
     };
     // The side checked first wins a tie: the preserved side of an outer join,
-    // else the right side, which SEMI/ANTI stores as keys alone.
+    // else the right side, which SEMI/ANTI without a residual stores as keys
+    // alone.
     const auto first = type == EJoinType::Left
         ? EJoinBuildSide::Left
         : EJoinBuildSide::Right;

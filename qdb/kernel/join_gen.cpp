@@ -13,6 +13,7 @@
 #include <qumir/error.h>
 
 #include <algorithm>
+#include <span>
 
 namespace NQdb::NKernel {
 
@@ -2214,6 +2215,7 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
     bool probeIsLeft,
     ERowJoinMatch onMatch,
     bool emitUnmatched,
+    bool hasResidual,
     const std::string& funcName,
     const TRowJoinGenTypes& joinTypes,
     bool hasPrecomputedHash)
@@ -2233,6 +2235,7 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
         .Param("batch", RefType(types, "TRowSet", joinTypes.RowSet))
         .Param("key_columns", types.MakePointer(i64Type))
         .Param("pairs", RefType(types, "PairBuffer", joinTypes.PairBuffer))
+        .Param("strings", types.MakePointer(types.MakeInteger(TIntegerType::I8)))
         .Return(boolType);
     GenBatchPrologue(types, builder, key, joinTypes, hasPrecomputedHash);
     builder
@@ -2309,12 +2312,15 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
                         Oz::Ident("table"),
                         Oz::Ident("scratch"),
                         Oz::Ident("pairs"),
+                        Oz::Ident("batch"),
                         Oz::Ident("cnt"),
                         number(layout.KeyOffset),
                         Oz::Bool(types, probeIsLeft),
                         Oz::Bool(types, emitUnmatched),
                         number(static_cast<int64_t>(onMatch)),
                         number(layout.MarkOffset),
+                        Oz::Bool(types, hasResidual),
+                        Oz::Ident("strings"),
                         Oz::Cast(number(0), ptrKeyType),
                     })));
     return std::move(builder).Build();
@@ -2345,6 +2351,7 @@ NQumir::NAst::TExprPtr GenRowJoinDispatchAst(
         .Param("pairs", RefType(types, "PairBuffer", joinTypes.PairBuffer))
         .Param("batch", RefType(types, "TRowSet", joinTypes.RowSet))
         .Param("key_columns", types.MakePointer(i64Type))
+        .Param("strings", types.MakePointer(types.MakeInteger(TIntegerType::I8)))
         .Param("op", i64Type)
         .Return(boolType)
         .Stmt(
@@ -2392,6 +2399,7 @@ NQumir::NAst::TExprPtr GenRowJoinDispatchAst(
                                 Oz::Ident("batch"),
                                 Oz::Ident("key_columns"),
                                 Oz::Ident("pairs"),
+                                Oz::Ident("strings"),
                             })),
                 })));
     if (layout.MarkOffset >= 0) {
@@ -2425,6 +2433,70 @@ NQumir::NAst::TExprPtr GenRowJoinDispatchAst(
     return std::move(builder).Build();
 }
 
+NQumir::NAst::TExprPtr GenRowJoinResidualAst(
+    NQumir::NAst::TTypeFactory& types,
+    NQumir::NAst::TExprPtr predicate,
+    const TStructType& innerType,
+    size_t leftFieldCount,
+    bool buildIsLeft,
+    const TRowJoinLayout& layout,
+    const TRowJoinGenTypes& joinTypes)
+{
+    auto i64Type = types.MakeInteger(TIntegerType::I64);
+    auto u8Type = types.MakeInteger(TIntegerType::U8);
+    auto number = [&](int64_t value) {
+        return Oz::TypedInt(types, value, i64Type);
+    };
+    auto byteSet = [&](int64_t offset) {
+        return Oz::Bin(
+            TOperator("!="), Oz::Index("row", number(offset)), Oz::TypedInt(types, 0, u8Type));
+    };
+    auto ptrColumnType = ColumnPointerType(types, joinTypes.Column, joinTypes.RowSet);
+    auto columnValueType = PointerPointeeOr(types, ptrColumnType, joinTypes.Column);
+    auto param = [&](const char* name, TTypePtr type) {
+        return NQumir::MakeIntrusive<TVarStmt>(NQumir::TLocation{}, name, std::move(type));
+    };
+    std::vector<TParam> params = {
+        param("row", types.MakePointer(u8Type)),
+        param("batch", RefType(types, "TRowSet", joinTypes.RowSet)),
+        param("probe_row", i64Type),
+        param("__arena__", types.MakePointer(types.MakeInteger(TIntegerType::I8))),
+    };
+    std::vector<TExprPtr> prologue = {
+        Oz::Var("probe_cols", ptrColumnType),
+        Oz::Assign("probe_cols", Oz::Field("batch", "Columns")),
+    };
+    auto load = [&](int32_t idx, const TTypePtr& type, const std::string& binding) -> TColumnValueAst {
+        const bool isLeft = static_cast<size_t>(idx) < leftFieldCount;
+        const int32_t colIdx = isLeft
+            ? idx
+            : idx - static_cast<int32_t>(leftFieldCount);
+        if (isLeft != buildIsLeft) {
+            return BindColumnValueAst(types, "probe_cols", colIdx, "probe_row", binding, type,
+                columnValueType, joinTypes.StringView);
+        }
+        // jr_store_* wrote the build value with a zero for NULL.
+        const auto& col = layout.Columns[colIdx];
+        TColumnValueAst value{
+            .IsValid = col.ValidOffset < 0 ? Oz::Bool(types, true) : byteSet(col.ValidOffset),
+            .ValueType = ColumnValueType(types, type, joinTypes.StringView),
+        };
+        if (col.Kind == TRowJoinColumn::EKind::Bool) {
+            value.Value = byteSet(col.Offset);
+            return value;
+        }
+        const auto slot = binding + "_slot";
+        value.Setup = {
+            Oz::Var(slot, types.MakePointer(value.ValueType)),
+            Oz::Assign(slot, RowFieldPointer(types, "row", col.Offset, value.ValueType)),
+        };
+        value.Value = Oz::Index(slot, number(0));
+        return value;
+    };
+    return GenPairPredicateAst(types, std::move(predicate), innerType, "jr_residual",
+        std::move(params), std::move(prologue), load);
+}
+
 NQumir::NAst::TExprPtr GenRowJoinMaterializeAst(
     NQumir::NAst::TTypeFactory& types,
     const TStructType& leftType,
@@ -2445,10 +2517,13 @@ NQumir::NAst::TExprPtr GenRowJoinMaterializeAst(
         ? rightType
         : leftType;
     // A Left-only output reads the build rows when the left side is built, else
-    // the stream; a right build side then keeps no columns (BuildRowJoinLayout).
+    // the stream; the rows of a right build side then serve the residual alone.
     const auto probeColumns = output == EJoinOutputColumns::Left && buildIsLeft
         ? std::vector<TJoinOutputColumn>{}
         : BuildJoinOutputColumns(types, probeType, probeType, EJoinOutputColumns::Left);
+    const auto buildColumns = output == EJoinOutputColumns::Left && !buildIsLeft
+        ? std::span<const TRowJoinColumn>{}
+        : std::span<const TRowJoinColumn>{layout.Columns};
     const int64_t probePair = buildIsLeft
         ? 1
         : 0;
@@ -2465,7 +2540,7 @@ NQumir::NAst::TExprPtr GenRowJoinMaterializeAst(
             ? 3
             : 2;
     }
-    for (const auto& column : layout.Columns) {
+    for (const auto& column : buildColumns) {
         ownedPtrCount += column.Kind == TRowJoinColumn::EKind::String
             ? 3
             : 2;
@@ -2577,7 +2652,7 @@ NQumir::NAst::TExprPtr GenRowJoinMaterializeAst(
     // Output order is left columns then right columns, whichever side is built.
     int64_t outIndex = 0;
     if (buildIsLeft) {
-        for (const auto& column : layout.Columns) {
+        for (const auto& column : buildColumns) {
             emitBuildColumn(column, outIndex++);
         }
         for (const auto& column : probeColumns) {
@@ -2587,7 +2662,7 @@ NQumir::NAst::TExprPtr GenRowJoinMaterializeAst(
         for (const auto& column : probeColumns) {
             emitProbeColumn(column, outIndex++);
         }
-        for (const auto& column : layout.Columns) {
+        for (const auto& column : buildColumns) {
             emitBuildColumn(column, outIndex++);
         }
     }

@@ -1,11 +1,13 @@
 #pragma once
 
 #include <qdb/kernel/aggregate_key.h>
+#include <qdb/kernel/column_value.h>
 
 #include <qumir/parser/ast.h>
 #include <qumir/parser/type.h>
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -128,6 +130,37 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
     NQumir::NAst::TTypePtr stringViewType);
+
+// Loads field `fieldIndex` of logical `type` of a pair predicate's input row:
+// the statements, value and validity of BuildColumnValueAst. `binding` is a
+// name prefix unique to the field.
+using TPairFieldLoader = std::function<TColumnValueAst(
+    int32_t fieldIndex, const NQumir::NAst::TTypePtr& type, const std::string& binding)>;
+
+// Builds `name(params) -> bool`, which runs `prologue`, loads the fields of
+// `innerType` that `predicate` reads by `load`, and accepts the pair only when
+// the predicate is TRUE. A `__arena__` parameter holds the strings the
+// predicate builds (`||`); they are released before the function returns.
+NQumir::NAst::TExprPtr GenPairPredicateAst(
+    NQumir::NAst::TTypeFactory& types,
+    NQumir::NAst::TExprPtr predicate,
+    const NQumir::NAst::TStructType& innerType,
+    const std::string& name,
+    std::vector<NQumir::NAst::TParam> params,
+    std::vector<NQumir::NAst::TExprPtr> prologue,
+    const TPairFieldLoader& load);
+
+// A pair predicate's field from column `columnIndex` of the `columnsName`
+// array at row `rowName`, through BuildColumnValueAst.
+TColumnValueAst BindColumnValueAst(
+    NQumir::NAst::TTypeFactory& types,
+    const std::string& columnsName,
+    int32_t columnIndex,
+    const std::string& rowName,
+    const std::string& binding,
+    const NQumir::NAst::TTypePtr& logicalType,
+    const NQumir::NAst::TTypePtr& columnValueType,
+    const NQumir::NAst::TTypePtr& stringViewType);
 
 // Builds `jt_residual_filter` evaluating `predicate` on one (left,right) row
 // pair, replacing the always-true default (join/join_residual_default.oz) in the

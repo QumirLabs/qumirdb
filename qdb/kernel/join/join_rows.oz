@@ -23,6 +23,10 @@
   ;; so its table is the set of distinct keys. A left probe row is emitted
   ;; once, on a match (SEMI) or without one (ANTI, NULL keys included).
   ;;
+  ;; A residual decides each pair: a build row matches a probe row of its key
+  ;; only when jr_residual accepts the pair. Such a join keeps its build
+  ;; columns in the rows, the right ones of SEMI / ANTI included.
+  ;;
   ;; Row layout, fixed per join and generated in join_gen.cpp:
   ;;   [0, 8)        hash of the key while the arena is built, then the pointer
   ;;                 to the next row with an equal key (0 ends the chain);
@@ -129,31 +133,71 @@
         (block (return (call pb_push pairs stream_id (cast build i64)))))
       (return (call pb_push pairs (cast build i64) stream_id))))
 
-  ;; Marks the rows of the chain that starts at `row`. A probe marks a whole
-  ;; chain at once, so the walk stops at the first marked row: a chain matched
-  ;; before costs one byte read.
-  (fun jr_mark_chain ((var row <ptr u8>) (var mark_offset i64))
+  ;; Whether the residual accepts build row `row` with row `probe_row` of the
+  ;; probe batch; `strings` is the TStringArena of the strings it builds.
+  ;; CompileRowJoin replaces this default with the join's residual.
+  (fun jr_residual ((var row <ptr u8>) (var batch <ref TRowSet>) (var probe_row i64)
+                    (var strings <ptr i8>)) -> bool
+    (block (return #t)))
+
+  ;; Does what on_match says (ERowJoinMatch, join_gen.h) with the rows of the
+  ;; chain at `row` that probe row `probe_row` matches: 0 emits a pair per row,
+  ;; 1 marks the rows at mark_offset, 2 emits the probe row once with a null
+  ;; row pointer, 3 does nothing. 2 and 3 stop at the first match. Returns 1
+  ;; when a row matched, 0 when none did, -1 when the pair buffer is full.
+  ;; Without a residual every row matches and a probe marks a whole chain, so
+  ;; the walk stops at the first marked row: a chain matched before costs one
+  ;; byte read.
+  (fun jr_match_chain ((var pairs <ref PairBuffer>) (var row <ptr u8>)
+                       (var batch <ref TRowSet>) (var probe_row i64) (var probe_is_left bool)
+                       (var on_match i64) (var mark_offset i64) (var has_residual bool)
+                       (var strings <ptr i8>)) -> i64
     (attrs inline)
     (block
+      (var matched = #f)
       (var cur = row)
-      (while (&& (!= (cast cur i64) 0) (== (index cur mark_offset) (: 0 u8)))
+      (while (!= (cast cur i64) 0)
         (block
-          (= cur [mark_offset] (: 1 u8))
-          (= cur (call jr_row_next cur))))))
+          (var next = (call jr_row_next cur))
+          (var marked = (&& (== on_match 1) (!= (index cur mark_offset) (: 0 u8))))
+          (if (&& marked (! has_residual))
+            (block
+              (= matched #t)
+              (= next (cast 0 <ptr u8>))))
+          (if (&& (! marked)
+                  (|| (! has_residual) (call jr_residual cur batch probe_row strings)))
+            (block
+              (= matched #t)
+              (if (&& (== on_match 0)
+                      (! (call jr_push_pair pairs probe_row cur probe_is_left)))
+                (block (return -1)))
+              (if (== on_match 1)
+                (block (= cur [mark_offset] (: 1 u8))))
+              (if (>= on_match 2)
+                (block (= next (cast 0 <ptr u8>))))))
+          (= cur next)))
+      (if (&& matched (== on_match 2)
+              (! (call jr_push_pair pairs probe_row (cast 0 <ptr u8>) probe_is_left)))
+        (block (return -1)))
+      (if matched (block (return 1)))
+      (return 0)))
 
   ;; Key pass of the probe over Entries[0, count), after rt_seek_all. Keys[j]
-  ;; is the key of probe row Rows[j]. A match does what on_match says
-  ;; (ERowJoinMatch, join_gen.h): 0 emits the whole chain, 1 marks it at
-  ;; mark_offset, 2 emits the probe row once with a null row pointer, 3 does
-  ;; nothing. A salt collision advances the row's offset and seeks again, until
-  ;; every row reached an empty entry. A row that reaches one without a match
-  ;; is emitted with a null row pointer when emit_unmatched is set. Pairs are
-  ;; (stream row id, row pointer) in (left, right) order.
+  ;; is the key of probe row Rows[j] of `batch`; a key match acts on its chain
+  ;; by jr_match_chain. A salt collision advances the row's offset and seeks
+  ;; again, until every row reached an empty entry. A row without a match is
+  ;; emitted with a null row pointer when emit_unmatched is set. Pairs are
+  ;; (stream row id, row pointer) in (left, right) order. Inlined into the
+  ;; generated jr_probe_batch so that its constant arguments fold away in
+  ;; jr_match_chain: left as checks per chain row they cost an inner join 6%.
   (fun jr_probe_candidates [Key] ((var table <ref RowTable>) (var s <ref RowScratch>)
-                                  (var pairs <ref PairBuffer>) (var count i64)
-                                  (var key_offset i64) (var probe_is_left bool)
-                                  (var emit_unmatched bool) (var on_match i64)
-                                  (var mark_offset i64) (var witness <ptr Key>)) -> bool
+                                  (var pairs <ref PairBuffer>) (var batch <ref TRowSet>)
+                                  (var count i64) (var key_offset i64)
+                                  (var probe_is_left bool) (var emit_unmatched bool)
+                                  (var on_match i64) (var mark_offset i64)
+                                  (var has_residual bool) (var strings <ptr i8>)
+                                  (var witness <ptr Key>)) -> bool
+    (attrs inline)
     (block
       (var keys = (cast (field s Keys) <ptr Key>))
       (var rows = (field s Rows))
@@ -178,17 +222,11 @@
                   (var row_key = (cast (+ (cast row i64) key_offset) <ptr Key>))
                   (if (call rh_key_equal (index row_key 0) (index keys j))
                     (block
-                      (if (== on_match 0)
-                        (block
-                          (var cur = row)
-                          (while (!= (cast cur i64) 0)
-                            (block
-                              (if (! (call jr_push_pair pairs (index rows j) cur probe_is_left))
-                                (block (return #f)))
-                              (= cur (call jr_row_next cur))))))
-                      (if (== on_match 1)
-                        (block (call jr_mark_chain row mark_offset)))
-                      (if (&& (== on_match 2)
+                      (var matched = (call jr_match_chain pairs row batch (index rows j)
+                                       probe_is_left on_match mark_offset has_residual
+                                       strings))
+                      (if (< matched 0) (block (return #f)))
+                      (if (&& emit_unmatched (== matched 0)
                               (! (call jr_push_pair pairs (index rows j) (cast 0 <ptr u8>)
                                        probe_is_left)))
                         (block (return #f))))

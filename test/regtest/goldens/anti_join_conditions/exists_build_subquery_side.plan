@@ -21,16 +21,26 @@ union-all
 │        └─ source t AS t_3
 ├─ project (kind, v)
 │  └─ project (kind, v)
-│     └─ join left_semi [w_4.k = t_4.a]
+│     └─ join left_semi [w_4.v = t_4.id] residual (!= |t_4.a| |w_4.k|)
 │        ├─ source w AS w_4
-│        └─ filter (< (* |t_4.id| |t_4.b|) 0)
-│           └─ source t AS t_4 row-groups (< (* |t_4.id| |t_4.b|) 0)
+│        └─ source t AS t_4
 ├─ project (kind, v)
 │  └─ project (kind, v)
-│     └─ join left_anti [w_5.k = t_5.a]
+│     └─ join left_anti [w_5.v = t_5.id] residual (!= |t_5.a| |w_5.k|)
 │        ├─ source w AS w_5
-│        └─ filter (< (* |t_5.id| |t_5.b|) 0)
-│           └─ source t AS t_5 row-groups (< (* |t_5.id| |t_5.b|) 0)
+│        └─ source t AS t_5
+├─ project (kind, v)
+│  └─ project (kind, v)
+│     └─ join left_semi [w_6.k = t_6.a]
+│        ├─ source w AS w_6
+│        └─ filter (< (* |t_6.id| |t_6.b|) 0)
+│           └─ source t AS t_6 row-groups (< (* |t_6.id| |t_6.b|) 0)
+├─ project (kind, v)
+│  └─ project (kind, v)
+│     └─ join left_anti [w_7.k = t_7.a]
+│        ├─ source w AS w_7
+│        └─ filter (< (* |t_7.id| |t_7.b|) 0)
+│           └─ source t AS t_7 row-groups (< (* |t_7.id| |t_7.b|) 0)
 ├─ project (kind, v)
 │  └─ project (kind, v)
 │     └─ join left_semi [ws.k = __qdb_in__k]

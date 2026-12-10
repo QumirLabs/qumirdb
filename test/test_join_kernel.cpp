@@ -4136,36 +4136,23 @@ TEST_F(RowJoinProcessor, ReleasesHeldProbeBatchesWhenDestroyedMidway) {
     }
 }
 
-// The row join table runs no residual and marks only the build rows of a
-// SEMI/ANTI join, so it cannot build the preserved side of an outer join or
-// decide a residual's matches.
+// The row join table marks only the build rows of a SEMI/ANTI join, so it
+// cannot build the preserved side of an outer join.
 TEST_F(RowJoinProcessor, RejectsJoinsItCannotStream) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lv", i64}});
     const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}, {"rv", i64}});
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto spec = [&](EJoinType type, TExprPtr residual = nullptr) {
+    auto spec = [&](EJoinType type) {
         return NKernel::BuildJoinKernelSpec(TestTypes(),
-            leftType, rightType, {{"lk", "rk"}}, type, residual);
+            leftType, rightType, {{"lk", "rk"}}, type, nullptr);
     };
     EXPECT_THROW(compiler.CompileRowJoin(spec(EJoinType::Left), /*buildIsLeft=*/true),
         NQumir::TError);
     EXPECT_THROW(compiler.CompileRowJoin(spec(EJoinType::Right), /*buildIsLeft=*/false),
         NQumir::TError);
     EXPECT_THROW(compiler.CompileRowJoin(spec(EJoinType::Full), /*buildIsLeft=*/false),
-        NQumir::TError);
-    using namespace NQumir::NAst::NLiterals;
-    auto residual = NQumir::MakeIntrusive<TBinaryExpr>(
-        NQumir::TLocation{},
-        "<"_op,
-        NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "lv"),
-        NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "rv"));
-    EXPECT_THROW(
-        compiler.CompileRowJoin(spec(EJoinType::Left, residual), /*buildIsLeft=*/false),
-        NQumir::TError);
-    EXPECT_THROW(
-        compiler.CompileRowJoin(spec(EJoinType::LeftSemi, residual), /*buildIsLeft=*/true),
         NQumir::TError);
 }
 
