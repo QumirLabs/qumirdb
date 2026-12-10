@@ -94,9 +94,9 @@ TKeyReadAst GenKeyReadAst(
     std::vector<TColumnValueAst> keyFields;
     keyFields.reserve(key.Fields.size());
     for (size_t fieldIndex = 0; fieldIndex < key.Fields.size(); ++fieldIndex) {
-        auto logicalType = key.Fields[fieldIndex].IsNullable
-            ? MakeNullableType(types, key.Fields[fieldIndex].Type)
-            : key.Fields[fieldIndex].Type;
+        const auto& keyField = key.Fields[fieldIndex];
+        auto logicalType = KeyColumnType(
+            types, keyField.LookupType, keyField.Type, keyField.IsNullable);
         keyFields.push_back(BuildColumnValueAst(
             types, "key_column_" + std::to_string(fieldIndex),
             rowVar,
