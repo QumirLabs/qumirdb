@@ -3,6 +3,7 @@
 #include <qdb/io/physical_row_id.h>
 
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <optional>
 #include <span>
@@ -11,6 +12,8 @@
 
 #include <qdb/io/schema.h>
 #include <qdb/plan/ops/stats.h>
+
+#include <qumir/error.h>
 
 namespace NQdb {
 
@@ -80,10 +83,9 @@ class IPhysicalRowReader {
 public:
     virtual ~IPhysicalRowReader() = default;
 
-    virtual bool ReadRows(
+    virtual std::expected<void, NQumir::TError> ReadRows(
         std::span<const TPhysicalRowId> rowIds,
-        TRowSet& output,
-        std::string* error) const = 0;
+        TRowSet& output) const = 0;
 };
 
 inline constexpr std::string_view InternalRowIdColumnName = "__row_id__";

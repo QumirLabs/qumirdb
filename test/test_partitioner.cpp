@@ -6,6 +6,8 @@
 
 #include <gtest/gtest.h>
 
+#include "expected_result.h"
+
 #include <algorithm>
 #include <array>
 #include <deque>
@@ -22,6 +24,7 @@
 namespace {
 
 using namespace NQdb::NScheduler;
+using NQdb::Unwrap;
 
 // Holds the ports of its edges for Apply to rebind; never runs.
 class TNoopTask final : public ITask {
@@ -287,9 +290,7 @@ protected:
 
 TEST_F(TPartitionerTest, SingleNodeHasNoCuts) {
     auto& root = AddNode();
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
 
     for (int partitions : {1, 2, 4}) {
         SCOPED_TRACE(partitions);
@@ -307,9 +308,7 @@ TEST_F(TPartitionerTest, ChainKeepsOneColor) {
     auto& root = AddNode();
     Connect(source, middle);
     Connect(middle, root);
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
 
     for (int partitions : {1, 2, 4}) {
         SCOPED_TRACE(partitions);
@@ -343,9 +342,7 @@ TEST_P(TPartitionerGatherTest, GatherBalancesItsProducers) {
     for (size_t lane = 0; lane < sourceCount; ++lane) {
         AddEdge(*sources[lane], root, gather, lane, 0);
     }
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
 
     TPartitioner partitioner(sealed, partitions);
     partitioner.Do();
@@ -382,9 +379,7 @@ TEST_F(TPartitionerTest, DictionaryCodesStayWithTheirDecoder) {
         AddEdge(decode, root, gather, lane, 0);
         scans[lane] = {&scan, &decode};
     }
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
 
     TPartitioner partitioner(sealed, 3);
     partitioner.Do();
@@ -410,9 +405,7 @@ TEST_F(TPartitionerTest, DiamondHasOnlyFinalColorCuts) {
     Connect(source, right);
     Connect(left, root);
     Connect(right, root);
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
 
     TPartitioner partitioner(sealed, 2);
     partitioner.Do();
@@ -429,9 +422,7 @@ TEST_F(TPartitionerTest, ShortcutPreservesTopologicalLevels) {
     Connect(source, root);
     Connect(source, middle);
     Connect(middle, root);
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
 
     TPartitioner partitioner(sealed, 2);
     partitioner.Do();
@@ -461,9 +452,7 @@ TEST_F(TPartitionerTest, ShuffleFindsCutsForEachLane) {
     for (size_t lane = 0; lane < consumers.size(); ++lane) {
         AddEdge(*consumers[lane], root, gather, lane, 0);
     }
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
 
     TPartitioner partitioner(sealed, 2);
     partitioner.Do();
@@ -490,9 +479,7 @@ TEST_F(TPartitionerTest, SharedSourceWithTwoRootsColorsEveryNode) {
     auto& second = AddNode();
     Connect(source, first);
     Connect(source, second);
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
     ASSERT_EQ(sealed.Graphs().front().size(), 2u);
 
     TPartitioner partitioner(sealed, 2);
@@ -510,9 +497,7 @@ TEST_F(TPartitionerTest, DisjointRootsAreAllColored) {
     Connect(a, first);
     Connect(b, first);
     Connect(c, second);
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
 
     TPartitioner partitioner(sealed, 2);
     partitioner.Do();
@@ -527,9 +512,7 @@ TEST_F(TPartitionerTest, RootBehindDependencyEdgeIsColored) {
     auto& gated = AddNode();
     Connect(source, root);
     Graph_.AddDependencyEdge(source, gated);
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
 
     TPartitioner partitioner(sealed, 2);
     partitioner.Do();
@@ -542,9 +525,7 @@ TEST_F(TPartitionerTest, RootBehindDependencyEdgeInOneColorApplies) {
     auto& gated = AddNode();
     Connect(source, root);
     Graph_.AddDependencyEdge(source, gated);
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
 
     TPartitioner partitioner(sealed, 1);
     partitioner.Do();
@@ -557,9 +538,7 @@ TEST_F(TPartitionerTest, PlanFollowsNodeSlotOrder) {
     for (int i = 0; i < 8; ++i) {
         Connect(AddNode(), root);
     }
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
 
     TPartitioner partitioner(sealed, 4);
     partitioner.Do();
@@ -574,9 +553,7 @@ TEST_F(TPartitionerTest, PlanFollowsNodeSlotOrder) {
 
 TEST_F(TPartitionerTest, RejectsNonPositivePartitions) {
     AddNode();
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
     EXPECT_THROW(TPartitioner(sealed, 0), std::invalid_argument);
     EXPECT_THROW(TPartitioner(sealed, -1), std::invalid_argument);
 }
@@ -588,9 +565,7 @@ TEST_F(TPartitionerTest, IncludesCrossPartitionDependency) {
     Connect(left, root);
     Connect(right, root);
     auto& dependency = Graph_.AddDependencyEdge(left, right);
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
 
     TPartitioner partitioner(sealed, 2);
     partitioner.Do();
@@ -627,9 +602,7 @@ TEST_F(TPartitionerTest, GroupsRuntimeFilterGatesByFilterAndColors) {
             }
         }
     }
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
 
     TPartitioner partitioner(sealed, 2);
     partitioner.Do();
@@ -683,9 +656,7 @@ TEST_F(TPartitionerTest, OneToOneSplitRebindsDestinationLane) {
     auto& original = Graph_.AddConnection(std::move(connection));
     AddEdge(left, root, original, 3, 3, 1);
     AddEdge(right, root, original, 5, 5, 2);
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
 
     TPartitioner partitioner(sealed, 2);
     partitioner.Do();
@@ -734,9 +705,7 @@ TEST_F(TPartitionerTest, GatherSplitRebindsSourceAndWaitsForRemoteEof) {
     auto& original = Graph_.AddConnection(std::move(connection));
     AddEdge(left, root, original, 0, 0, 1);
     AddEdge(right, root, original, 1, 0, 1);
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
 
     TPartitioner partitioner(sealed, 2);
     partitioner.Do();
@@ -792,9 +761,7 @@ TEST_F(TPartitionerTest, BroadcastSplitPreservesLocalAndRemoteCopies) {
     AddEdge(producer, right, original, 0, 1, 1);
     Connect(left, root);
     Connect(right, root);
-    std::string error;
-    const auto sealed = Graph_.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(Graph_.Seal());
 
     TPartitioner partitioner(sealed, 2);
     partitioner.Do();

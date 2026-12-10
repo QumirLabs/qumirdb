@@ -254,8 +254,8 @@ TEST(IOTest, ParquetRowGroupRangeSource) {
         MakeParquetRowId(1, 0),
     };
     TRowSet lookupRows{};
-    std::string error;
-    ASSERT_TRUE(reader->ReadRows(rowIds, lookupRows, &error)) << error;
+    const auto read = reader->ReadRows(rowIds, lookupRows);
+    ASSERT_TRUE(read) << read.error().what();
     ASSERT_EQ(lookupRows.RowCount, 3);
     ASSERT_EQ(lookupRows.ColumnCount, 3);
     const auto* outPayload =
@@ -459,8 +459,8 @@ TEST(IOTest, ScannedRowIdsResolveBackToTheirRows) {
     const std::vector<std::string> columns{"payload", "id"};
     auto reader = file.MakeLookupSource()->CompileReader(columns);
     TRowSet lookup = {};
-    std::string error;
-    ASSERT_TRUE(reader->ReadRows(rowIds, lookup, &error)) << error;
+    const auto read = reader->ReadRows(rowIds, lookup);
+    ASSERT_TRUE(read) << read.error().what();
     ASSERT_EQ(lookup.RowCount, 7);
     ASSERT_EQ(lookup.ColumnCount, 2);
     const auto* payload = reinterpret_cast<const int64_t*>(lookup.Columns[0].Data);
@@ -650,8 +650,8 @@ TEST(IOTest, FloatColumnIsReadAsFloat) {
 
                 const std::vector<std::string> columns{"f"};
                 TRowSet lookup = {};
-                std::string error;
-                ASSERT_TRUE(file.MakeLookupSource()->CompileReader(columns)->ReadRows(rowIds, lookup, &error)) << error;
+                const auto read = file.MakeLookupSource()->CompileReader(columns)->ReadRows(rowIds, lookup);
+                ASSERT_TRUE(read) << read.error().what();
                 expectRead(FloatCells(lookup.Columns[0], lookup.RowCount));
                 Release(&lookup);
             }

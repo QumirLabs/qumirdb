@@ -76,12 +76,7 @@ TOperatorPtr ParsePlan(const std::string& sexp, ITable& source) {
 
     std::istringstream in(sexp);
     NQumir::NAst::NCore::TTokenStream ts(in);
-    auto result = parser.Parse(ts);
-    if (!result.has_value()) {
-        throw std::runtime_error(result.error().ToString());
-    }
-
-    auto root = NQumir::StaticPointerCast<IOperator>(result.value());
+    auto root = NQumir::StaticPointerCast<IOperator>(NQdb::Unwrap(parser.Parse(ts)));
     AnnotateTypes(TestTypes(), root, TestAnnotation());
     ApplyColumnPruning(TestTypes(), root);
     return root;

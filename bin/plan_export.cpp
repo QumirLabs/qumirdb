@@ -670,7 +670,6 @@ std::expected<TCompiledWasm64Module, std::string> CompileKernelAstToWasm(
     std::vector<std::filesystem::path> temporaryObjects;
     std::vector<std::string> objectBlobs;
 
-    std::string err;
     std::optional<NQumir::NFrontend::TComposeResult> externalProgram;
     if (externalCatalog) {
         auto composed = externalCatalog->ComposeReferenced(
@@ -683,24 +682,27 @@ std::expected<TCompiledWasm64Module, std::string> CompileKernelAstToWasm(
     auto& modules = *annotation.Modules;
     if (externalProgram) {
         auto object = NQdb::CompileKernelAstToObject(
-            runner, modules, std::move(*externalProgram), entryNames, &err);
+            runner, modules, std::move(*externalProgram), entryNames);
         if (!object) {
+            const std::string err = object.error().what();
             return std::unexpected(
                 err.empty() ? "wasm kernel compilation failed" : err);
         }
         objectBlobs.push_back(std::move(*object));
     } else if (cacheDir.empty()) {
         auto object = NQdb::CompileKernelAstToObject(
-            runner, modules, {.Ast = std::move(ast)}, entryNames, &err);
+            runner, modules, {.Ast = std::move(ast)}, entryNames);
         if (!object) {
+            const std::string err = object.error().what();
             return std::unexpected(
                 err.empty() ? "wasm kernel compilation failed" : err);
         }
         objectBlobs.push_back(std::move(*object));
     } else {
         auto compiled = NQdb::CompileKernelAstToObjectsCached(
-            runner, modules, std::move(ast), entryNames, cacheDir, &err);
+            runner, modules, std::move(ast), entryNames, cacheDir);
         if (!compiled) {
+            const std::string err = compiled.error().what();
             return std::unexpected(
                 err.empty() ? "cached wasm kernel compilation failed" : err);
         }
@@ -2927,14 +2929,13 @@ llvm::json::Object BuildBundle(
         }
         // Validate and freeze the same graph that native execution runs.
         NQdb::NScheduler::AttachSink(lowered, unusedSink);
-        std::string sealError;
-        const auto sealed = lowered.Graph->Seal(&sealError);
+        const auto sealed = lowered.Graph->Seal();
         if (!sealed) {
             typedExecPlan.reset();
-            throw std::runtime_error(sealError);
+            throw std::runtime_error(sealed.error().what());
         }
         // The browser runs one result: the attached sink must be the only root.
-        const auto graphs = sealed.Graphs();
+        const auto graphs = sealed->Graphs();
         if (graphs.front().size() != 1) {
             typedExecPlan.reset();
             throw std::runtime_error("exported task graph must have one root, the sink");

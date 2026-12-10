@@ -22,12 +22,6 @@ namespace NQdb {
 namespace NScheduler {
 namespace {
 
-void SetError(std::string* error, std::string message) {
-    if (error) {
-        *error = std::move(message);
-    }
-}
-
 bool IsRowsetEdge(const TTaskEdge* edge) {
     return edge->Kind == ETaskEdgeKind::Rowset;
 }
@@ -439,11 +433,11 @@ void TTaskGraph::Build() {
     }
 }
 
-TSealedTaskGraph TTaskGraph::Seal(std::string* error) {
+std::expected<TSealedTaskGraph, NQumir::TError> TTaskGraph::Seal() {
     if (!Sealed_) {
         Build();
-        if (!Validate(error)) {
-            return {};
+        if (auto valid = Validate(); !valid) {
+            return std::unexpected(std::move(valid.error()));
         }
         // One subgraph of all roots; only Apply() splits it.
         Graphs_.assign(1, {});
@@ -551,9 +545,8 @@ TSealedTaskGraph TTaskGraph::Apply(TSplitPlan&& plan) {
     }
     Edges_ = std::move(edges);
     Build();
-    std::string error;
-    if (!Validate(&error)) {
-        throw std::logic_error("split plan breaks the task graph: " + error);
+    if (auto valid = Validate(); !valid) {
+        throw std::logic_error(std::string("split plan breaks the task graph: ") + valid.error().what());
     }
     Graphs_ = GroupByColor(Nodes_, Edges_, colors);
     Split_ = true;
@@ -567,10 +560,9 @@ void TTaskGraph::CheckMutable() const {
     }
 }
 
-bool TTaskGraph::Validate(std::string* error) const {
+std::expected<void, NQumir::TError> TTaskGraph::Validate() const {
     if (Nodes_.empty()) {
-        SetError(error, "task graph is empty");
-        return false;
+        return std::unexpected(NQumir::TError("task graph is empty"));
     }
 
     std::unordered_set<const TTaskNode*> nodes;
@@ -578,8 +570,7 @@ bool TTaskGraph::Validate(std::string* error) const {
     size_t leafCount = 0;
     for (auto& node : Nodes_) {
         if (!node->Task) {
-            SetError(error, "task graph contains a node without a task");
-            return false;
+            return std::unexpected(NQumir::TError("task graph contains a node without a task"));
         }
         nodes.insert(node.get());
         if (std::ranges::none_of(node->Inbound, IsRowsetEdge)) {
@@ -590,44 +581,36 @@ bool TTaskGraph::Validate(std::string* error) const {
     assert(std::ranges::is_sorted(Externals_, {}, &TExternalNode::Id));
     for (size_t i = 1; i < Externals_.size(); ++i) {
         if (Externals_[i].Id == Externals_[i - 1].Id) {
-            SetError(error, std::format(
-                "task graph has duplicate external node id {}", Externals_[i].Id));
-            return false;
+            return std::unexpected(NQumir::TError(std::format(
+                "task graph has duplicate external node id {}", Externals_[i].Id)));
         }
     }
 
     if (leafCount == 0) {
-        SetError(error, "task graph has no source leaf");
-        return false;
+        return std::unexpected(NQumir::TError("task graph has no source leaf"));
     }
 
     for (auto& edge : Edges_) {
         if (!edge->Src || !edge->Dst) {
-            SetError(error, "task graph contains an edge without endpoints");
-            return false;
+            return std::unexpected(NQumir::TError("task graph contains an edge without endpoints"));
         }
         if (!nodes.contains(edge->Src) || !nodes.contains(edge->Dst)) {
-            SetError(error, "task graph contains an edge with unknown endpoints");
-            return false;
+            return std::unexpected(NQumir::TError("task graph contains an edge with unknown endpoints"));
         }
         if (edge->Kind == ETaskEdgeKind::Dependency) {
             if (edge->Connection) {
-                SetError(error, "dependency edge must not carry a rowset connection");
-                return false;
+                return std::unexpected(NQumir::TError("dependency edge must not carry a rowset connection"));
             }
             continue;
         }
         if (!edge->Connection) {
-            SetError(error, "task graph contains an edge without a connection");
-            return false;
+            return std::unexpected(NQumir::TError("task graph contains an edge without a connection"));
         }
         if (edge->SrcLane >= edge->Connection->SrcCount()) {
-            SetError(error, "task graph contains an invalid source lane id");
-            return false;
+            return std::unexpected(NQumir::TError("task graph contains an invalid source lane id"));
         }
         if (edge->DstLane >= edge->Connection->DstCount()) {
-            SetError(error, "task graph contains an invalid destination lane id");
-            return false;
+            return std::unexpected(NQumir::TError("task graph contains an invalid destination lane id"));
         }
     }
 
@@ -656,11 +639,10 @@ bool TTaskGraph::Validate(std::string* error) const {
         }
     }
     if (visited != Nodes_.size()) {
-        SetError(error, "task graph contains a scheduling cycle");
-        return false;
+        return std::unexpected(NQumir::TError("task graph contains a scheduling cycle"));
     }
 
-    return true;
+    return {};
 }
 
 void TTaskGraph::SetConnectionStatsEnabled(bool enabled) {

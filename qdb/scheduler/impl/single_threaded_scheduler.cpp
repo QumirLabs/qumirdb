@@ -10,30 +10,18 @@
 
 namespace NQdb {
 namespace NScheduler {
-namespace {
-
-void SetError(std::string* error, std::string message) {
-    if (error) {
-        *error = std::move(message);
-    }
-}
-
-} // namespace
-
 TSingleThreadedScheduler::TSingleThreadedScheduler(TSealedTaskGraph graph, EMemoryAllocator allocator)
     : Graph_(graph)
     , Execution_(graph.TaskCount())
     , Allocator_(allocator)
 {}
 
-bool TSingleThreadedScheduler::Run(std::string* error) {
+std::expected<void, NQumir::TError> TSingleThreadedScheduler::Run() {
     if (!Graph_) {
-        SetError(error, "task graph is not sealed");
-        return false;
+        return std::unexpected(NQumir::TError("task graph is not sealed"));
     }
     if (HasRun_) {
-        SetError(error, "single-threaded scheduler cannot run twice");
-        return false;
+        return std::unexpected(NQumir::TError("single-threaded scheduler cannot run twice"));
     }
     HasRun_ = true;
 
@@ -69,11 +57,9 @@ bool TSingleThreadedScheduler::Run(std::string* error) {
         try {
             state = ExecuteTask(*node, context);
         } catch (const std::exception& e) {
-            SetError(error, e.what());
-            return false;
+            return std::unexpected(NQumir::TError(e.what()));
         } catch (...) {
-            SetError(error, "scheduler task failed with an unknown exception");
-            return false;
+            return std::unexpected(NQumir::TError("scheduler task failed with an unknown exception"));
         }
         ++Stats_.Executed;
         if (state == ETaskResult::NEED_DATA) {
@@ -100,8 +86,7 @@ bool TSingleThreadedScheduler::Run(std::string* error) {
             }
             ScheduleOutput(node, state == ETaskResult::FINISHED);
         } else if (state == ETaskResult::WAITING) {
-            SetError(error, "single-threaded scheduler does not support external waits");
-            return false;
+            return std::unexpected(NQumir::TError("single-threaded scheduler does not support external waits"));
         } else if (state == ETaskResult::OK) {
             ++Stats_.Ok;
             Schedule(node);
@@ -111,11 +96,10 @@ bool TSingleThreadedScheduler::Run(std::string* error) {
 
     // Nothing can run, yet a root has not finished: its output is incomplete.
     if (unfinishedRoots != 0) {
-        SetError(error, std::format(
-            "single-threaded scheduler stalled with {} of {} roots unfinished", unfinishedRoots, roots));
-        return false;
+        return std::unexpected(NQumir::TError(std::format(
+            "single-threaded scheduler stalled with {} of {} roots unfinished", unfinishedRoots, roots)));
     }
-    return true;
+    return {};
 }
 
 void TSingleThreadedScheduler::Schedule(TTaskNode* node) {

@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "expected_result.h"
 #include "test_types.h"
 
 using namespace NQdb;
@@ -1070,8 +1071,7 @@ TEST(GraphSpec, SubgraphRenumbersItsNodesConnectionsAndExternals)
     EXPECT_EQ(part.Externals[1].Id, 3u);
     EXPECT_EQ(part.Externals[1].Node, 2u);
     EXPECT_EQ(part.CteSpools.size(), 1u);
-    std::string error;
-    EXPECT_TRUE(MaterializeGraph(part)->Seal(&error)) << error;
+    EXPECT_TRUE(Succeeded(MaterializeGraph(part)->Seal()));
 
     // Edges must not cross the subgraph's border; the tasks of a CTE spool may,
     // as CTE sinks and sources carry its rows.
@@ -1112,12 +1112,10 @@ TEST(GraphSpec, ForwardChainRunsRows)
             return ETaskResult::OK;
         }),
         nullptr);
-    const auto sealed = graph->Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph->Seal());
 
     TSingleThreadedScheduler scheduler(sealed);
-    std::string error;
-    ASSERT_TRUE(scheduler.Run(&error)) << error;
+    ASSERT_TRUE(Succeeded(scheduler.Run()));
     EXPECT_EQ(sink.Rows, 10 + 11 + 12);
 }
 
@@ -1269,11 +1267,9 @@ TEST(GraphSpec, MaterializedScanLanesFillOneMorselQueue)
 
     TIdSink sink;
     auto graph = MaterializeGraph(DeserializeGraphSpec(SerializeGraphSpec(spec)), &sink);
-    const auto sealed = graph->Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph->Seal());
     TSingleThreadedScheduler scheduler(sealed);
-    std::string error;
-    ASSERT_TRUE(scheduler.Run(&error)) << error;
+    ASSERT_TRUE(Succeeded(scheduler.Run()));
     std::ranges::sort(sink.Ids);
     EXPECT_EQ(sink.Ids, RowGroupIds({0, 1, 2, 5, 7, 9}));
 

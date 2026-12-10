@@ -182,38 +182,41 @@ std::expected<NQumir::NFrontend::TComposeResult, NQumir::TError> ComposeKernelPr
 
 namespace {
 
-// Composes the program with qumirdb.oz and hands it to `compile`; on a compose error sets
-// *error and returns an empty result.
-template <class TResult, class TCompile>
-TResult CompileComposed(
+// Composes the program with qumirdb.oz and hands it to `compile`, which returns an expected;
+// a compose error becomes its error.
+template <class TCompile>
+auto CompileComposed(
     NKernel::TQueryModules& modules,
     NQumir::NFrontend::TComposeResult program,
-    std::string* error,
     TCompile&& compile)
 {
+    using TResult = std::invoke_result_t<TCompile, NQumir::NFrontend::TComposeResult>;
     auto composed = ComposeKernelProgram(modules, std::move(program));
     if (!composed) {
-        if (error) {
-            *error = composed.error().ToString();
-        }
-        return {};
+        return TResult(std::unexpected(std::move(composed.error())));
     }
     return compile(std::move(*composed));
 }
 
 } // namespace
 
-std::unordered_map<std::string, void*> CompileKernelAst(
+std::expected<std::unordered_map<std::string, void*>, NQumir::TError> CompileKernelAst(
     NQumir::TLLVMRunner& runner,
     NKernel::TQueryModules& modules,
     NQumir::NFrontend::TComposeResult program,
-    const std::vector<std::string>& entryNames,
-    std::string* error)
+    const std::vector<std::string>& entryNames)
 {
+    using TResult = std::expected<std::unordered_map<std::string, void*>, NQumir::TError>;
     NQumir::NRegistry::EnsureQumirDbRuntimeSymbolsLinked();
-    return CompileComposed<std::unordered_map<std::string, void*>>(
-        modules, std::move(program), error, [&](NQumir::NFrontend::TComposeResult composed) {
-            return runner.CompileKernelAst(std::move(composed), entryNames, error);
+    return CompileComposed(
+        modules, std::move(program), [&](NQumir::NFrontend::TComposeResult composed) -> TResult {
+            // The runner reports a failure as an empty result and an error text.
+            std::string error;
+            auto fns = runner.CompileKernelAst(std::move(composed), entryNames, &error);
+            if (fns.empty() && !error.empty()) {
+                return std::unexpected(NQumir::TError(error));
+            }
+            return fns;
         });
 }
 
@@ -248,24 +251,29 @@ constexpr const char* CacheSchemaVersion = "v1";
 constexpr const char* KernelLibVersion = "76";
 } // namespace
 
-NQumir::NCodeGen::TLlvmRunner::TLinkedModule CompileKernelAstCached(
+std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
     NQumir::TLLVMRunner& runner,
     NKernel::TQueryModules& modules,
     NQumir::NAst::TExprPtr ast,
     const std::vector<std::string>& entryNames,
-    const std::string& cacheDir,
-    std::string* error)
+    const std::string& cacheDir)
 {
+    using TResult = std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError>;
     NQumir::NRegistry::EnsureQumirDbRuntimeSymbolsLinked();
-    return CompileComposed<NQumir::NCodeGen::TLlvmRunner::TLinkedModule>(
-        modules, {.Ast = std::move(ast)}, error, [&](NQumir::NFrontend::TComposeResult composed) {
-            return runner.CompileFusedKernelsCached(
+    return CompileComposed(
+        modules, {.Ast = std::move(ast)}, [&](NQumir::NFrontend::TComposeResult composed) -> TResult {
+            std::string error;
+            auto linked = runner.CompileFusedKernelsCached(
                 std::move(composed.Ast),
                 entryNames,
                 cacheDir,
                 CacheSchemaVersion,
                 KernelLibVersion,
-                error);
+                &error);
+            if (linked.Entries.empty() && !error.empty()) {
+                return std::unexpected(NQumir::TError(error));
+            }
+            return linked;
         });
 }
 
@@ -323,37 +331,47 @@ NQumir::TLLVMRunnerOptions KernelRunnerOptions() {
     return opts;
 }
 
-std::optional<std::string> CompileKernelAstToObject(
+std::expected<std::string, NQumir::TError> CompileKernelAstToObject(
     NQumir::TLLVMRunner& runner,
     NKernel::TQueryModules& modules,
     NQumir::NFrontend::TComposeResult program,
-    const std::vector<std::string>& entryNames,
-    std::string* error)
+    const std::vector<std::string>& entryNames)
 {
-    return CompileComposed<std::optional<std::string>>(
-        modules, std::move(program), error, [&](NQumir::NFrontend::TComposeResult composed) {
-            return runner.CompileKernelAstToObject(std::move(composed), entryNames, error);
+    using TResult = std::expected<std::string, NQumir::TError>;
+    return CompileComposed(
+        modules, std::move(program), [&](NQumir::NFrontend::TComposeResult composed) -> TResult {
+            std::string error;
+            auto object = runner.CompileKernelAstToObject(std::move(composed), entryNames, &error);
+            if (!object) {
+                return std::unexpected(NQumir::TError(error));
+            }
+            return std::move(*object);
         });
 }
 
-std::optional<NQumir::TLLVMRunner::TCachedObjectModule>
+std::expected<NQumir::TLLVMRunner::TCachedObjectModule, NQumir::TError>
 CompileKernelAstToObjectsCached(
     NQumir::TLLVMRunner& runner,
     NKernel::TQueryModules& modules,
     NQumir::NAst::TExprPtr ast,
     const std::vector<std::string>& entryNames,
-    const std::string& cacheDir,
-    std::string* error)
+    const std::string& cacheDir)
 {
-    return CompileComposed<std::optional<NQumir::TLLVMRunner::TCachedObjectModule>>(
-        modules, {.Ast = std::move(ast)}, error, [&](NQumir::NFrontend::TComposeResult composed) {
-            return runner.CompileFusedKernelsToObjectsCached(
+    using TResult = std::expected<NQumir::TLLVMRunner::TCachedObjectModule, NQumir::TError>;
+    return CompileComposed(
+        modules, {.Ast = std::move(ast)}, [&](NQumir::NFrontend::TComposeResult composed) -> TResult {
+            std::string error;
+            auto object = runner.CompileFusedKernelsToObjectsCached(
                 std::move(composed.Ast),
                 entryNames,
                 cacheDir,
                 CacheSchemaVersion,
                 KernelLibVersion,
-                error);
+                &error);
+            if (!object) {
+                return std::unexpected(NQumir::TError(error));
+            }
+            return std::move(*object);
         });
 }
 

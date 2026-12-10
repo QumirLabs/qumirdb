@@ -109,10 +109,9 @@ inline std::unique_ptr<TTestRuntime> RunPlan(
     }
 
     NTestDetail::TCollectingSink sink;
-    std::string error;
-    if (!NScheduler::RunPlanIntoSink(
-            std::move(lowered), sink, settings, TestWorkerPool(), nullptr, &error)) {
-        throw std::runtime_error(error);
+    if (auto run = NScheduler::RunPlanIntoSink(
+            std::move(lowered), sink, settings, TestWorkerPool(), nullptr); !run) {
+        throw std::runtime_error(run.error().what());
     }
     if (timings) {
         timings->ExecuteMs = std::chrono::duration<double, std::milli>(TClock::now() - started).count();

@@ -71,13 +71,16 @@ CompileRowIdSort(const std::vector<NQdb::TSortRadixKeyInput>& keys) {
     auto runner = std::make_unique<NQumir::TLLVMRunner>(options, nullptr, &NQdb::TestTypes());
     auto program = NQumir::MakeIntrusive<NQumir::NAst::TBlockExpr>(
         NQumir::TLocation{}, std::move(statements));
-    std::string error;
     NQdb::NKernel::TQueryModules modules(NQdb::TestTypes(), NQdb::TestModuleBase());
     auto entries = NQdb::CompileKernelAst(*runner, modules, {.Ast = std::move(program)},
-                                          {"test_sort_row_ids"}, &error);
-    auto entry = entries.find("test_sort_row_ids");
-    if (entry == entries.end() || !entry->second) {
-        ADD_FAILURE() << error;
+                                          {"test_sort_row_ids"});
+    if (!entries) {
+        ADD_FAILURE() << entries.error().what();
+        return {.Runner = std::move(runner)};
+    }
+    auto entry = entries->find("test_sort_row_ids");
+    if (entry == entries->end() || !entry->second) {
+        ADD_FAILURE() << "entry test_sort_row_ids is missing";
         return {.Runner = std::move(runner)};
     }
     return {

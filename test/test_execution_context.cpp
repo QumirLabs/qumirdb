@@ -1,3 +1,4 @@
+#include "expected_result.h"
 #include "test_worker_pool.h"
 
 #include <qdb/exec/kernel_rowset.h>
@@ -456,11 +457,9 @@ TEST(ExecutionContext, SchedulerPinsAllocationDomain) {
     TTaskGraph graph;
     TAllocatingTask task;
     graph.AddNode(task);
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
     TThreadedScheduler scheduler(sealed, TestWorkerPool(), 2);
-    std::string error;
-    ASSERT_TRUE(scheduler.Run(&error)) << error;
+    ASSERT_TRUE(Succeeded(scheduler.Run()));
     EXPECT_EQ(task.Bytes, 96u);
     EXPECT_EQ(TryExecutionContext(), nullptr);
 }
@@ -475,14 +474,13 @@ TEST(ExecutionContext, SchedulersCreateExecutionStateFromTaskCount) {
         auto& sourceNode = graph.AddNode(source);
         auto& root = graph.AddNode(task);
         graph.AddOwnedEdge(sourceNode, root, std::make_unique<TOneToOneConnection>());
-        const auto sealed = graph.Seal();
+        const auto sealed = Unwrap(graph.Seal());
         ASSERT_EQ(sealed.TaskCount(), 2u);
 
-        std::string error;
-        const bool ok = threaded
-            ? TThreadedScheduler(sealed, TestWorkerPool(), 2).Run(&error)
-            : TSingleThreadedScheduler(sealed).Run(&error);
-        ASSERT_TRUE(ok) << error;
+        const auto run = threaded
+            ? TThreadedScheduler(sealed, TestWorkerPool(), 2).Run()
+            : TSingleThreadedScheduler(sealed).Run();
+        ASSERT_TRUE(Succeeded(run));
         EXPECT_EQ(root.State.load(), ETaskState::Finished);
         EXPECT_EQ(task.Bytes, 96u);
         EXPECT_EQ(TryExecutionContext(), nullptr);
@@ -496,13 +494,11 @@ TEST(ExecutionContext, PublishedBatchOutlivesSchedulerAndGraph) {
         {
             TTaskGraph graph;
             graph.AddOwnedNode(std::make_unique<TMaterializingTask>(batch));
-            const auto sealed = graph.Seal();
-            ASSERT_TRUE(sealed);
-            std::string error;
-            const bool ok = threaded
-                ? TThreadedScheduler(sealed, TestWorkerPool(), 2).Run(&error)
-                : TSingleThreadedScheduler(sealed).Run(&error);
-            ASSERT_TRUE(ok) << error;
+            const auto sealed = Unwrap(graph.Seal());
+            const auto run = threaded
+                ? TThreadedScheduler(sealed, TestWorkerPool(), 2).Run()
+                : TSingleThreadedScheduler(sealed).Run();
+            ASSERT_TRUE(Succeeded(run));
         }
         EXPECT_EQ(*reinterpret_cast<int64_t*>(batch.Columns[0].Data), 456);
         Release(&batch);
@@ -521,14 +517,12 @@ TEST(ExecutionContext, AbandonedTaskHeapIsReclaimedBeforeGraphTeardown) {
         auto& sink = graph.AddOwnedNode(std::move(consumerTask));
         auto& edge = graph.AddOwnedEdge(source, sink, std::make_unique<TOneToOneConnection>());
         producer->Output = {.Connection = edge.Connection};
-        const auto sealed = graph.Seal();
-        ASSERT_TRUE(sealed);
+        const auto sealed = Unwrap(graph.Seal());
 
-        std::string error;
-        const bool ok = threaded
-            ? TThreadedScheduler(sealed, TestWorkerPool(), 2).Run(&error)
-            : TSingleThreadedScheduler(sealed).Run(&error);
-        ASSERT_TRUE(ok) << error;
+        const auto run = threaded
+            ? TThreadedScheduler(sealed, TestWorkerPool(), 2).Run()
+            : TSingleThreadedScheduler(sealed).Run();
+        ASSERT_TRUE(Succeeded(run));
         EXPECT_EQ(source.State.load(), ETaskState::Idle);
         EXPECT_EQ(consumer->HeapBytes, 64u);
         EXPECT_NE(producer->Block, nullptr);

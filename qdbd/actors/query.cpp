@@ -78,11 +78,11 @@ void Lower(TQueryBuild& build, const NCompiler::TPreparedQuery& query)
     auto& lowered = build.Lowered.emplace(NScheduler::LowerPlanToGraph(
         query.Plan, query.Types, build.Settings, nullptr, query.Annotation));
     lowered.Graph->MarkExternal(NScheduler::AttachRemoteSink(lowered), ResultSinkId);
-    std::string error;
-    build.Sealed = lowered.Graph->Seal(&error);
-    if (!build.Sealed) {
-        throw std::runtime_error(error);
+    auto sealed = lowered.Graph->Seal();
+    if (!sealed) {
+        throw std::runtime_error(sealed.error().what());
     }
+    build.Sealed = *sealed;
     for (const auto& [name, type] : static_cast<const NQumir::NAst::TStructType&>(*lowered.OutputType).Fields) {
         build.Schema.Columns.push_back({.Name = name, .Type = type});
     }

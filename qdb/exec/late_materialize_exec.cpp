@@ -56,9 +56,8 @@ bool TLateMaterializeProcessor::Next(TRowSet& output) {
     if (RowIds_.empty()) {
         return false;
     }
-    std::string error;
-    if (!Reader_->ReadRows(RowIds_, output, &error)) {
-        throw std::runtime_error("late materialize: " + error);
+    if (auto read = Reader_->ReadRows(RowIds_, output); !read) {
+        throw std::runtime_error(std::string("late materialize: ") + read.error().what());
     }
     return true;
 }

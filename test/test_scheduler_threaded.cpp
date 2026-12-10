@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "expected_result.h"
 #include "test_worker_pool.h"
 
 #include <qdb/scheduler/channel.h>
@@ -23,6 +24,9 @@
 #include <vector>
 
 using namespace NQdb::NScheduler;
+using NQdb::ErrorOf;
+using NQdb::Succeeded;
+using NQdb::Unwrap;
 
 namespace {
 
@@ -246,14 +250,12 @@ TEST(SchedulerExternal, WakeDuringExecuteIsRetained) {
         TSelfWakeTask task;
         TTaskGraph graph;
         auto& node = graph.AddNode(task);
-        const auto sealed = graph.Seal();
-        ASSERT_TRUE(sealed);
+        const auto sealed = Unwrap(graph.Seal());
         TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), workers);
         TSchedulerChannel channel(scheduler);
         task.Channel = &channel;
         task.Node = &node;
-        std::string error;
-        EXPECT_TRUE(scheduler.Run(&error)) << error;
+        EXPECT_TRUE(Succeeded(scheduler.Run()));
         EXPECT_EQ(task.Calls, 2);
         EXPECT_EQ(scheduler.Stats().Executed, 2);
         EXPECT_EQ(scheduler.Stats().Waiting, 1);
@@ -261,12 +263,11 @@ TEST(SchedulerExternal, WakeDuringExecuteIsRetained) {
 }
 
 void CheckWakeAfterWaiting(TThreadedScheduler& scheduler, TTaskNode& node, TExternalTask& task) {
-    std::string error;
-    bool success = false;
+    std::expected<void, NQumir::TError> result;
     std::atomic<bool> returned = false;
     TSchedulerChannel channel(scheduler);
     std::thread runner([&] {
-        success = scheduler.Run(&error);
+        result = scheduler.Run();
         returned.store(true, std::memory_order_release);
     });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -281,7 +282,7 @@ void CheckWakeAfterWaiting(TThreadedScheduler& scheduler, TTaskNode& node, TExte
     task.Ready.store(true, std::memory_order_release);
     channel.Notify(&node);
     runner.join();
-    EXPECT_TRUE(success) << error;
+    EXPECT_TRUE(Succeeded(result));
     EXPECT_EQ(task.Calls, 2);
     EXPECT_EQ(scheduler.Stats().Waiting, 1);
 }
@@ -292,18 +293,16 @@ TEST(SchedulerExternal, EmptyReadyQueueWaitsForExternalCompletion) {
         TTaskGraph graph;
         TExternalTask task;
         auto& node = graph.AddNode(task);
-        const auto sealed = graph.Seal();
-        ASSERT_TRUE(sealed);
+        const auto sealed = Unwrap(graph.Seal());
         TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), workers);
         CheckWakeAfterWaiting(scheduler, node, task);
     }
 }
 
 void CheckConcurrentWakes(TThreadedScheduler& scheduler, TTaskNode& node, THeldExternalTask& task) {
-    std::string error;
-    bool success = false;
+    std::expected<void, NQumir::TError> result;
     TSchedulerChannel channel(scheduler);
-    std::thread runner([&] { success = scheduler.Run(&error); });
+    std::thread runner([&] { result = scheduler.Run(); });
     task.Entered.wait();
     std::vector<std::thread> producers;
     for (int i = 0; i < 4; ++i) {
@@ -318,7 +317,7 @@ void CheckConcurrentWakes(TThreadedScheduler& scheduler, TTaskNode& node, THeldE
     }
     task.Return.count_down();
     runner.join();
-    EXPECT_TRUE(success) << error;
+    EXPECT_TRUE(Succeeded(result));
     EXPECT_EQ(task.Calls, 2);
     EXPECT_EQ(task.Violations.load(std::memory_order_relaxed), 0);
     EXPECT_EQ(scheduler.Stats().Waiting, 1);
@@ -330,8 +329,7 @@ TEST(SchedulerExternal, ConcurrentDuplicateWakesDoNotExecuteTaskConcurrently) {
         TTaskGraph graph;
         THeldExternalTask task;
         auto& node = graph.AddNode(task);
-        const auto sealed = graph.Seal();
-        ASSERT_TRUE(sealed);
+        const auto sealed = Unwrap(graph.Seal());
         TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), workers);
         CheckConcurrentWakes(scheduler, node, task);
     }
@@ -341,12 +339,10 @@ TEST(SchedulerExternal, FinishedTaskIgnoresExternalWakes) {
     TFinishTask task;
     TTaskGraph graph;
     auto& node = graph.AddNode(task);
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
     TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), 2);
     TSchedulerChannel channel(scheduler);
-    std::string error;
-    ASSERT_TRUE(scheduler.Run(&error)) << error;
+    ASSERT_TRUE(Succeeded(scheduler.Run()));
     const auto scheduled = scheduler.Stats().Scheduled;
     channel.Notify(&node);
     channel.Notify(nullptr);
@@ -354,9 +350,8 @@ TEST(SchedulerExternal, FinishedTaskIgnoresExternalWakes) {
 }
 
 void CheckEarlyCompletion(TThreadedScheduler& scheduler, TTaskNode& source, TTaskNode& root) {
-    std::string error;
-    bool success = false;
-    std::thread runner([&] { success = scheduler.Run(&error); });
+    std::expected<void, NQumir::TError> result;
+    std::thread runner([&] { result = scheduler.Run(); });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (source.State.load(std::memory_order_acquire) != ETaskState::Waiting
         && std::chrono::steady_clock::now() < deadline)
@@ -367,7 +362,7 @@ void CheckEarlyCompletion(TThreadedScheduler& scheduler, TTaskNode& source, TTas
     TSchedulerChannel channel(scheduler);
     channel.Notify(&root);
     runner.join();
-    EXPECT_TRUE(success) << error;
+    EXPECT_TRUE(Succeeded(result));
     EXPECT_EQ(root.State.load(std::memory_order_acquire), ETaskState::Finished);
     EXPECT_EQ(source.State.load(std::memory_order_acquire), ETaskState::Waiting);
 }
@@ -381,8 +376,7 @@ TEST(SchedulerExternal, RootCompletionAbandonsExternalWaits) {
         auto& source = graph.AddNode(sourceTask);
         auto& root = graph.AddNode(sinkTask);
         graph.AddOwnedEdge(source, root, std::make_unique<TOneToOneConnection>());
-        const auto sealed = graph.Seal();
-        ASSERT_TRUE(sealed);
+        const auto sealed = Unwrap(graph.Seal());
         TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), workers);
         CheckEarlyCompletion(scheduler, source, root);
     }
@@ -392,16 +386,14 @@ TEST(SchedulerExternal, SingleThreadedRejectsExternalWaits) {
     TTaskGraph graph;
     TExternalTask task;
     graph.AddNode(task);
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
     TSingleThreadedScheduler scheduler(sealed);
-    std::string error;
-    EXPECT_FALSE(scheduler.Run(&error));
+    const std::string error = ErrorOf(scheduler.Run());
     EXPECT_EQ(error, "single-threaded scheduler does not support external waits");
 }
 
 // Cancels a run that stalls, so a lost wakeup fails the test instead of hanging it.
-bool RunOrCancel(TThreadedScheduler& scheduler, std::string* error) {
+std::expected<void, NQumir::TError> RunOrCancel(TThreadedScheduler& scheduler) {
     std::mutex mutex;
     std::condition_variable done;
     bool returned = false;
@@ -411,14 +403,14 @@ bool RunOrCancel(TThreadedScheduler& scheduler, std::string* error) {
             scheduler.Cancel();
         }
     });
-    const bool ok = scheduler.Run(error);
+    auto result = scheduler.Run();
     {
         std::lock_guard lock(mutex);
         returned = true;
     }
     done.notify_one();
     watchdog.join();
-    return ok;
+    return result;
 }
 
 NQdb::TRowSet OneRow() {
@@ -512,13 +504,11 @@ TEST(SchedulerExternal, WaitingTaskIsNotRunForEveryPush) {
         auto& edge = graph.AddOwnedEdge(producer, gateNode, std::make_unique<TOneToOneConnection>(rows));
         static_cast<TPushTask*>(producer.Task)->Output = {.Connection = edge.Connection};
         gate.Input = {.Connection = edge.Connection};
-        const auto sealed = graph.Seal();
-        ASSERT_TRUE(sealed);
+        const auto sealed = Unwrap(graph.Seal());
         TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), workers);
         TSchedulerChannel channel(scheduler);
-        std::string error;
-        bool success = false;
-        std::thread runner([&] { success = RunOrCancel(scheduler, &error); });
+        std::expected<void, NQumir::TError> result;
+        std::thread runner([&] { result = RunOrCancel(scheduler); });
         EXPECT_TRUE(SpinUntil([&] {
             return producer.State.load() == ETaskState::Finished && gateNode.State.load() == ETaskState::Waiting;
         }));
@@ -527,7 +517,7 @@ TEST(SchedulerExternal, WaitingTaskIsNotRunForEveryPush) {
         gate.Ready.store(true, std::memory_order_release);
         channel.Notify(&gateNode);
         runner.join();
-        EXPECT_TRUE(success) << error;
+        EXPECT_TRUE(Succeeded(result));
         EXPECT_EQ(gate.Rows, rows);
         EXPECT_LE(gate.Calls.load(), 4);
     }
@@ -615,13 +605,11 @@ TEST(SchedulerExternal, NeighbourWakeDuringARunDoesNotEndAWait) {
         producer.Output = {.Connection = edge.Connection};
         consumer.Node = &consumerNode;
         consumer.Input = {.Connection = edge.Connection};
-        const auto sealed = graph.Seal();
-        ASSERT_TRUE(sealed);
+        const auto sealed = Unwrap(graph.Seal());
         TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), workers);
         TSchedulerChannel channel(scheduler);
-        std::string error;
-        bool success = false;
-        std::thread runner([&] { success = RunOrCancel(scheduler, &error); });
+        std::expected<void, NQumir::TError> result;
+        std::thread runner([&] { result = RunOrCancel(scheduler); });
         EXPECT_TRUE(SpinUntil([&] {
             return consumer.Calls.load() == 2 && consumerNode.State.load() == ETaskState::Waiting;
         }));
@@ -631,7 +619,7 @@ TEST(SchedulerExternal, NeighbourWakeDuringARunDoesNotEndAWait) {
         consumer.Ready.store(true, std::memory_order_release);
         channel.Notify(&consumerNode);
         runner.join();
-        EXPECT_TRUE(success) << error;
+        EXPECT_TRUE(Succeeded(result));
         EXPECT_TRUE(consumer.Woken);
         EXPECT_EQ(consumer.Calls.load(), 3);
         EXPECT_EQ(consumer.Rows, 2);
@@ -654,14 +642,12 @@ TEST(SchedulerExternal, EventAfterANeighbourWakeInOneRunRunsItAgain) {
         consumer.Node = &consumerNode;
         consumer.Input = {.Connection = edge.Connection};
         consumer.Ready.store(true, std::memory_order_release);
-        const auto sealed = graph.Seal();
-        ASSERT_TRUE(sealed);
+        const auto sealed = Unwrap(graph.Seal());
         TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), workers);
         TSchedulerChannel channel(scheduler);
         consumer.Channel = &channel;
-        std::string error;
         // Reschedule then Notified in the run that returns WAITING: it runs again at once.
-        EXPECT_TRUE(RunOrCancel(scheduler, &error)) << error;
+        EXPECT_TRUE(Succeeded(RunOrCancel(scheduler)));
         EXPECT_TRUE(consumer.Woken);
         EXPECT_TRUE(consumer.Notified);
         EXPECT_EQ(consumer.Calls.load(), 3);
@@ -731,13 +717,11 @@ TEST(SchedulerExternal, ConsumerDemandDoesNotRunAWaitingSource) {
         sourceTask.Output = {.Connection = &gather, .Lane = 0};
         static_cast<TPushTask*>(producer.Task)->Output = {.Connection = &gather, .Lane = 1};
         consumer.Input = {.Connection = &gather};
-        const auto sealed = graph.Seal();
-        ASSERT_TRUE(sealed);
+        const auto sealed = Unwrap(graph.Seal());
         TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), workers);
         TSchedulerChannel channel(scheduler);
-        std::string error;
-        bool success = false;
-        std::thread runner([&] { success = RunOrCancel(scheduler, &error); });
+        std::expected<void, NQumir::TError> result;
+        std::thread runner([&] { result = RunOrCancel(scheduler); });
         EXPECT_TRUE(SpinUntil([&] {
             return producer.State.load() == ETaskState::Finished && source.State.load() == ETaskState::Waiting
                 && consumerNode.State.load() == ETaskState::Idle;
@@ -747,7 +731,7 @@ TEST(SchedulerExternal, ConsumerDemandDoesNotRunAWaitingSource) {
         sourceTask.Ready.store(true, std::memory_order_release);
         channel.Notify(&source);
         runner.join();
-        EXPECT_TRUE(success) << error;
+        EXPECT_TRUE(Succeeded(result));
         EXPECT_EQ(consumer.Rows, rows + 1);
         EXPECT_EQ(sourceTask.Calls.load(), 2);
     }
@@ -802,13 +786,11 @@ TEST(SchedulerExternal, EveryCreditWakesAWaitingSink) {
             auto& edge = graph.AddOwnedEdge(producer, sinkNode, std::make_unique<TOneToOneConnection>(2));
             static_cast<TPushTask*>(producer.Task)->Output = {.Connection = edge.Connection};
             sink.Input = {.Connection = edge.Connection};
-            const auto sealed = graph.Seal();
-            ASSERT_TRUE(sealed);
+            const auto sealed = Unwrap(graph.Seal());
             TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), workers);
             TSchedulerChannel channel(scheduler);
-            std::string error;
-            bool success = false;
-            std::thread runner([&] { success = RunOrCancel(scheduler, &error); });
+            std::expected<void, NQumir::TError> result;
+            std::thread runner([&] { result = RunOrCancel(scheduler); });
             for (int i = 0; i < rows; ++i) {
                 sink.Credits.fetch_add(1, std::memory_order_acq_rel);
                 channel.Notify(&sinkNode);
@@ -817,7 +799,7 @@ TEST(SchedulerExternal, EveryCreditWakesAWaitingSink) {
                 }
             }
             runner.join();
-            ASSERT_TRUE(success) << error;
+            ASSERT_TRUE(Succeeded(result));
             EXPECT_EQ(sink.Rows, rows);
         }
     }
@@ -835,12 +817,10 @@ TEST(SchedulerThreaded, RunsSmallGraph) {
     auto& source = graph.AddOwnedNode(std::move(sourceTask));
     auto& sink = graph.AddOwnedNode(std::move(sinkTask));
     graph.AddOwnedEdge(source, sink, std::make_unique<TOneToOneConnection>());
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
 
     TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), 4);
-    std::string error;
-    ASSERT_TRUE(scheduler.Run(&error)) << error;
+    ASSERT_TRUE(Succeeded(scheduler.Run()));
     EXPECT_EQ(sourcePtr->Produced.load(std::memory_order_acquire), total);
     EXPECT_TRUE(sourcePtr->Finished.load(std::memory_order_acquire));
     EXPECT_EQ(sinkPtr->Consumed(), total);
@@ -849,14 +829,13 @@ TEST(SchedulerThreaded, RunsSmallGraph) {
 TEST(SchedulerThreaded, OneWorkerMatchesSingleThreadedScheduler) {
     TRepeatTask* singleTask = nullptr;
     auto singleGraph = MakeRepeatGraph(singleTask, 10);
-    TSingleThreadedScheduler singleScheduler(singleGraph->Seal());
-    std::string error;
-    ASSERT_TRUE(singleScheduler.Run(&error)) << error;
+    TSingleThreadedScheduler singleScheduler(Unwrap(singleGraph->Seal()));
+    ASSERT_TRUE(Succeeded(singleScheduler.Run()));
 
     TRepeatTask* threadedTask = nullptr;
     auto threadedGraph = MakeRepeatGraph(threadedTask, 10);
-    TThreadedScheduler threadedScheduler(threadedGraph->Seal(), NQdb::TestWorkerPool(), 1);
-    ASSERT_TRUE(threadedScheduler.Run(&error)) << error;
+    TThreadedScheduler threadedScheduler(Unwrap(threadedGraph->Seal()), NQdb::TestWorkerPool(), 1);
+    ASSERT_TRUE(Succeeded(threadedScheduler.Run()));
 
     EXPECT_EQ(threadedTask->Calls(), singleTask->Calls());
 }
@@ -873,12 +852,10 @@ TEST(SchedulerThreaded, StressProducerConsumerWakeups) {
     auto& source = graph.AddOwnedNode(std::move(sourceTask));
     auto& sink = graph.AddOwnedNode(std::move(sinkTask));
     graph.AddOwnedEdge(source, sink, std::make_unique<TOneToOneConnection>());
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
 
     TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), 4);
-    std::string error;
-    ASSERT_TRUE(scheduler.Run(&error)) << error;
+    ASSERT_TRUE(Succeeded(scheduler.Run()));
     EXPECT_EQ(sinkPtr->Consumed(), total);
 }
 
@@ -888,12 +865,10 @@ TEST(SchedulerThreaded, DoesNotExecuteSameTaskConcurrently) {
 
     TTaskGraph graph;
     graph.AddOwnedNode(std::move(task));
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
 
     TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), 8);
-    std::string error;
-    ASSERT_TRUE(scheduler.Run(&error)) << error;
+    ASSERT_TRUE(Succeeded(scheduler.Run()));
     EXPECT_EQ(taskPtr->Violations.load(std::memory_order_relaxed), 0);
 }
 
@@ -913,27 +888,23 @@ TEST(SchedulerThreaded, ReadyQueueCapacityIsAtLeastNodeCount) {
             sink,
             std::make_unique<TOneToOneConnection>());
     }
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
 
     TThreadedScheduler scheduler(
         sealed,
         NQdb::TestWorkerPool(),
         4,
         /*readyQueueCapacity=*/1);
-    std::string error;
-    ASSERT_TRUE(scheduler.Run(&error)) << error;
+    ASSERT_TRUE(Succeeded(scheduler.Run()));
 }
 
 TEST(SchedulerThreaded, SingleTaskWithReadyQueueCapacityOne) {
     TTaskGraph graph;
     graph.AddOwnedNode(std::make_unique<TFinishTask>());
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
 
     TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), 2, /*readyQueueCapacity=*/1);
-    std::string error;
-    ASSERT_TRUE(scheduler.Run(&error)) << error;
+    ASSERT_TRUE(Succeeded(scheduler.Run()));
 }
 
 TEST(SchedulerThreaded, RechecksConsumerWhenInputsAlreadyFinished) {
@@ -948,38 +919,31 @@ TEST(SchedulerThreaded, RechecksConsumerWhenInputsAlreadyFinished) {
         source,
         sink,
         std::make_unique<TOneToOneConnection>());
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
 
     TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), 1);
-    std::string error;
-    ASSERT_TRUE(scheduler.Run(&error)) << error;
+    ASSERT_TRUE(Succeeded(scheduler.Run()));
     EXPECT_EQ(sinkPtr->Calls(), 3);
 }
 
 TEST(SchedulerThreaded, CannotRunTwice) {
     TRepeatTask* task = nullptr;
     auto graph = MakeRepeatGraph(task, 1);
-    TThreadedScheduler scheduler(graph->Seal(), NQdb::TestWorkerPool(), 2);
+    TThreadedScheduler scheduler(Unwrap(graph->Seal()), NQdb::TestWorkerPool(), 2);
 
-    std::string error;
-    ASSERT_TRUE(scheduler.Run(&error)) << error;
-    EXPECT_FALSE(scheduler.Run(&error));
-    EXPECT_NE(error.find("cannot run twice"), std::string::npos);
+    ASSERT_TRUE(Succeeded(scheduler.Run()));
+    EXPECT_NE(ErrorOf(scheduler.Run()).find("cannot run twice"), std::string::npos);
 }
 
 TEST(SchedulerThreaded, ReportsTaskExceptions) {
     auto run = [](bool threaded) {
         TTaskGraph graph;
         graph.AddOwnedNode(std::make_unique<TThrowTask>());
-        const auto sealed = graph.Seal();
-        ASSERT_TRUE(sealed);
-        std::string error;
-        const bool ok = threaded
-            ? TThreadedScheduler(sealed, NQdb::TestWorkerPool(), 2).Run(&error)
-            : TSingleThreadedScheduler(sealed).Run(&error);
-        EXPECT_FALSE(ok);
-        EXPECT_EQ(error, "expected task failure");
+        const auto sealed = Unwrap(graph.Seal());
+        const auto result = threaded
+            ? TThreadedScheduler(sealed, NQdb::TestWorkerPool(), 2).Run()
+            : TSingleThreadedScheduler(sealed).Run();
+        EXPECT_EQ(ErrorOf(result), "expected task failure");
     };
 
     run(false);
@@ -991,9 +955,8 @@ TEST(SchedulerThreaded, BackToBackRunsReuseThePoolThreads) {
     for (int run = 0; run < 20; ++run) {
         TRepeatTask* task = nullptr;
         auto graph = MakeRepeatGraph(task, 10);
-        TThreadedScheduler scheduler(graph->Seal(), pool, 4);
-        std::string error;
-        ASSERT_TRUE(scheduler.Run(&error)) << error;
+        TThreadedScheduler scheduler(Unwrap(graph->Seal()), pool, 4);
+        ASSERT_TRUE(Succeeded(scheduler.Run()));
         EXPECT_EQ(pool.Threads(), 4u);
     }
 }
@@ -1032,15 +995,14 @@ TEST(SchedulerThreaded, RunsThatWaitForEachOtherGetTheirOwnThreads) {
     for (int run = 0; run < 2; ++run) {
         auto& graph = *graphs.emplace_back(std::make_unique<TTaskGraph>());
         graph.AddOwnedNode(std::make_unique<TRendezvousTask>(both, &hold));
-        schedulers.push_back(std::make_unique<TThreadedScheduler>(graph.Seal(), pool, 2));
+        schedulers.push_back(std::make_unique<TThreadedScheduler>(Unwrap(graph.Seal()), pool, 2));
         EXPECT_TRUE(schedulers.back()->Start());
     }
     // The tasks are held, so no thread has left yet.
     EXPECT_EQ(pool.Threads(), 4u);
     hold.count_down();
     for (auto& scheduler : schedulers) {
-        std::string error;
-        EXPECT_TRUE(scheduler->Wait(&error)) << error;
+        EXPECT_TRUE(Succeeded(scheduler->Wait()));
     }
     // A thread over the idle cap leaves the pool in the step that ends its run.
     EXPECT_EQ(pool.Threads(), 2u);
@@ -1161,16 +1123,16 @@ std::unique_ptr<TFanOutGraph> MakeFanOut(size_t producers, size_t consumers, int
 }
 
 // Zero workers runs the single-threaded scheduler.
-bool RunGraph(TTaskGraph& graph, size_t workers, std::string* error) {
-    const auto sealed = graph.Seal(error);
+std::expected<void, NQumir::TError> RunGraph(TTaskGraph& graph, size_t workers) {
+    const auto sealed = graph.Seal();
     if (!sealed) {
-        return false;
+        return std::unexpected(sealed.error());
     }
     if (workers == 0) {
-        return TSingleThreadedScheduler(sealed).Run(error);
+        return TSingleThreadedScheduler(*sealed).Run();
     }
-    TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), workers);
-    return RunOrCancel(scheduler, error);
+    TThreadedScheduler scheduler(*sealed, NQdb::TestWorkerPool(), workers);
+    return RunOrCancel(scheduler);
 }
 
 TEST(SchedulerWakeups, FanOutDeliversEveryRow) {
@@ -1181,8 +1143,7 @@ TEST(SchedulerWakeups, FanOutDeliversEveryRow) {
         for (int round = 0; round < 10; ++round) {
             SCOPED_TRACE(testing::Message() << "workers " << workers << " round " << round);
             auto fanOut = MakeFanOut(producers, consumers, rows, /*burst=*/3, consumers);
-            std::string error;
-            ASSERT_TRUE(RunGraph(fanOut->Graph, workers, &error)) << error;
+            ASSERT_TRUE(Succeeded(RunGraph(fanOut->Graph, workers)));
             int64_t received = 0;
             for (const auto* consumer : fanOut->Consumers) {
                 received += consumer->Rows;
@@ -1197,8 +1158,7 @@ TEST(SchedulerWakeups, PushesToOtherLanesDoNotRunAConsumer) {
         SCOPED_TRACE(workers);
         // The producer sends all rows to the first consumer.
         auto fanOut = MakeFanOut(/*producers=*/1, /*consumers=*/2, /*rows=*/1000, /*burst=*/1, /*lanes=*/1);
-        std::string error;
-        ASSERT_TRUE(RunGraph(fanOut->Graph, workers, &error)) << error;
+        ASSERT_TRUE(Succeeded(RunGraph(fanOut->Graph, workers)));
         EXPECT_EQ(fanOut->Consumers[0]->Rows, 1000);
         EXPECT_EQ(fanOut->Consumers[1]->Rows, 0);
         // Its first run asks for data, the last sees the finish.
@@ -1272,8 +1232,7 @@ TEST(SchedulerWakeups, ConsumerThatSkipsAFullLaneGetsEveryRow) {
                 producer.Outputs.push_back({.Connection = edge.Connection});
                 *input = {.Connection = edge.Connection};
             }
-            std::string error;
-            ASSERT_TRUE(RunGraph(graph, workers, &error)) << error;
+            ASSERT_TRUE(Succeeded(RunGraph(graph, workers)));
             EXPECT_EQ(consumer.Rows, 2 * rows);
         }
     }
