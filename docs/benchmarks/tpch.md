@@ -284,9 +284,7 @@ and are not included in the benchmark index summary.
 - **qdb:** `qdbd` from master `da415a01`, Debian packages 0.5.2-54 from
   Actions run 48420238079, flags `--kernel:backend=tpde --actors:threads=3
   --memory:allocator=extent` (kernels built by TPDE, three actor threads,
-  extent memory allocator). `--net:io_threads` was removed in #837 and
-  replaced by the actor thread budget: `--actors:threads=3` (the default) has
-  the threads of the former `--net:io_threads=2`. The plan width is
+  extent memory allocator). The plan width is
   nodes × 32. The 1-node runs use the same `qdbd` cluster with one node.
   Queries are the `benchmark/tpch` templates; qdb runs the original TPC-H SQL.
 - **Measurement:** execution time only (`X-Qdb-Execute-Seconds`). Each query
