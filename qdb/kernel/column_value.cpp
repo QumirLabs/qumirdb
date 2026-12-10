@@ -40,6 +40,40 @@ int64_t FixedValueWidth(const NQumir::NAst::TTypePtr& type) {
     return 0;
 }
 
+namespace {
+
+// The type a column of `logicalType` loads as, before BinInt and string views:
+// without nullability, and a decimal as its storage, a BinInt or the plain i64
+// of p <= 18.
+NQumir::NAst::TTypePtr LoadedValueType(
+    NQumir::NAst::TTypeFactory& types,
+    const NQumir::NAst::TTypePtr& logicalType)
+{
+    auto valueType = IsNullableType(logicalType) ? UnwrapNullableType(logicalType) : logicalType;
+    if (auto decimal = DecimalSpecOfValueType(valueType)) {
+        valueType = DecimalStorageType(types, *decimal);
+    }
+    return valueType;
+}
+
+} // namespace
+
+NQumir::NAst::TTypePtr ColumnValueType(
+    NQumir::NAst::TTypeFactory& types,
+    const NQumir::NAst::TTypePtr& logicalType,
+    const NQumir::NAst::TTypePtr& stringViewType)
+{
+    using namespace NQumir::NAst;
+    auto valueType = LoadedValueType(types, logicalType);
+    if (IsBinIntStorageType(valueType)) {
+        return BinIntStorageType(types);
+    }
+    if (TMaybeType<TStringType>(UnwrapNamedValueType(valueType))) {
+        return AsNamed(types, "StringView", stringViewType);
+    }
+    return valueType;
+}
+
 TColumnValueAst BuildColumnValueAst(
     NQumir::NAst::TTypeFactory& types,
     const std::string& columnName,
@@ -82,11 +116,7 @@ TColumnValueAst BuildColumnValueAst(
     };
 
     const bool nullable = IsNullableType(logicalType);
-    auto valueType = nullable ? UnwrapNullableType(logicalType) : logicalType;
-    // A decimal loads as its storage: a BinInt, or the plain i64 of p <= 18.
-    if (auto decimal = DecimalSpecOfValueType(valueType)) {
-        valueType = DecimalStorageType(types, *decimal);
-    }
+    auto valueType = LoadedValueType(types, logicalType);
     const bool isBinIntValue = IsBinIntStorageType(valueType);
     auto type = isBinIntValue ? BinIntStorageType(types) : UnwrapNamedValueType(valueType);
     const std::string validName = temporaryPrefix + "_valid";

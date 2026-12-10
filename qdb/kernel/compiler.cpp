@@ -67,9 +67,9 @@ NQumir::NAst::TExprPtr ClonePredicate(
     return CloneExpr(predicate);
 }
 
-// A join residual prepared for the generated jt_residual_filter, which reads
-// the inner join row (left fields ++ right fields, split at LeftFieldCount)
-// from both row stores. Predicate is null when the join has no residual.
+// A join residual prepared for the generated jt_residual_filter or
+// jr_residual, which read the inner join row (left fields ++ right fields,
+// split at LeftFieldCount). Predicate is null when the join has no residual.
 struct TJoinResidual {
     NQumir::NAst::TExprPtr Predicate;
     NQumir::NAst::TTypePtr InnerType = nullptr;
@@ -106,8 +106,23 @@ TJoinResidual PrepareJoinResidual(
     };
 }
 
-// Replaces the library's default jt_residual_filter (join_residual_default.oz)
-// with the generated one, keeping its position before the helpers that call it.
+// Replaces the library's always-true residual `name` with the generated one,
+// keeping its position before the helpers that call it.
+void ReplaceDefaultResidual(
+    std::vector<NQumir::NAst::TExprPtr>& library,
+    const std::string& name,
+    NQumir::NAst::TExprPtr generated)
+{
+    for (auto& f : library) {
+        auto fun = NQumir::NAst::TMaybeNode<NQumir::NAst::TFunDecl>(f);
+        if (fun && fun.Cast()->Name == name) {
+            f = std::move(generated);
+            return;
+        }
+    }
+}
+
+// The default jt_residual_filter is join_residual_default.oz.
 void InjectJoinResidualFilter(
     NQumir::NAst::TTypeFactory& types,
     std::vector<NQumir::NAst::TExprPtr>& library,
@@ -118,15 +133,8 @@ void InjectJoinResidualFilter(
     const NQumir::NAst::TTypePtr& rowSetType,
     const NQumir::NAst::TTypePtr& stringViewType)
 {
-    for (auto& f : library) {
-        auto fun = NQumir::NAst::TMaybeNode<NQumir::NAst::TFunDecl>(f);
-        if (fun && fun.Cast()->Name == "jt_residual_filter") {
-            f = NKernel::GenJoinResidualFilterAst(
-                types, predicate, innerType, leftFieldCount,
-                columnType, rowSetType, stringViewType);
-            return;
-        }
-    }
+    ReplaceDefaultResidual(library, "jt_residual_filter", NKernel::GenJoinResidualFilterAst(
+        types, predicate, innerType, leftFieldCount, columnType, rowSetType, stringViewType));
 }
 
 } // namespace
@@ -236,7 +244,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // join_rows.oz: jr_probe_candidates takes an on_match action (ERowJoinMatch).
 // TColumn grows to 56 bytes with the dictionary of a DictString column.
 // qumirdb.oz gains qdb_dict_hash and qdb_dict_eq; aggregate keys read DictString codes.
-constexpr const char* KernelLibVersion = "75";
+// join_rows.oz: jr_match_chain decides a key match by the residual (jr_residual).
+constexpr const char* KernelLibVersion = "76";
 } // namespace
 
 NQumir::NCodeGen::TLlvmRunner::TLinkedModule CompileKernelAstCached(
@@ -3164,17 +3173,19 @@ TRowJoinKernels TKernelCompiler::CompileRowJoin(
     const bool marksBuild = buildIsLeft && semiAnti;
     const bool keySet = !buildIsLeft && semiAnti;
     if ((spec.JoinType != EJoinType::Inner && !streamsPreserved && !semiAnti)
-        || !spec.Expressions.empty() || spec.JoinKeys.empty()) {
+        || spec.JoinKeys.empty()) {
         throw NQumir::TError(
             "CompileRowJoin: only inner joins, outer joins that build their null-supplying "
-            "side and semi/anti joins are supported, as equi-joins without a residual");
+            "side and semi/anti joins are supported, as equi-joins");
     }
+    const auto residual = PrepareJoinResidual(types, spec, Annotation_, "CompileRowJoin");
 
     const auto keyDesc = JoinKeyDescriptorOf(types, *leftType, *rightType, JoinKeysOf(spec));
     const auto& buildType = buildIsLeft
         ? *leftType
         : *rightType;
-    const auto& payloadType = keySet
+    // The key set keeps the right rows only for the residual to read.
+    const auto& payloadType = keySet && !residual.Predicate
         ? *types.MakeStruct({})
         : buildType;
     const auto layout = NKernel::BuildRowJoinLayout(types, payloadType, keyDesc, marksBuild);
@@ -3232,6 +3243,11 @@ TRowJoinKernels TKernelCompiler::CompileRowJoin(
         // and the generated functions.
         std::vector<TExprPtr> program;
         AppendJoinKeyDecls(*Annotation_.Modules, program, keyDesc, hasString, "CompileRowJoin");
+        if (residual.Predicate) {
+            ReplaceDefaultResidual(*library, "jr_residual", NKernel::GenRowJoinResidualAst(
+                types, residual.Predicate, *residual.Inner(), residual.LeftFieldCount, buildIsLeft,
+                layout, joinTypes));
+        }
         for (auto& f : *library) {
             program.push_back(std::move(f));
         }
@@ -3247,7 +3263,8 @@ TRowJoinKernels TKernelCompiler::CompileRowJoin(
         }
         program.push_back(NKernel::GenRowJoinProbeAst(
             types, keyDesc, layout, /*probeIsLeft=*/!buildIsLeft, onMatch, emitUnmatched,
-            "jr_probe_batch", joinTypes, probeHashed));
+            /*hasResidual=*/static_cast<bool>(residual.Predicate), "jr_probe_batch", joinTypes,
+            probeHashed));
         program.push_back(NKernel::GenRowJoinDispatchAst(types, keyDesc, layout, joinTypes, spec.JoinType));
         program.push_back(NKernel::GenRowJoinMaterializeAst(
             types, *leftType, *rightType, buildIsLeft,
@@ -3278,7 +3295,7 @@ TRowJoinKernels BindRowJoinKernels(
     TRowJoinKernelMeta meta)
 {
     using TDispatchFn = bool(*)(
-        void*, void*, void*, void*, TRowSet*, const int64_t*, int64_t);
+        void*, void*, void*, void*, TRowSet*, const int64_t*, void*, int64_t);
     using TMaterializeFn = int64_t(*)(void*, TRowSet*, int64_t, int64_t, TRowSet*);
 
     TRowJoinKernels kernels{std::move(meta)};
@@ -3298,8 +3315,10 @@ TRowJoinKernels BindRowJoinKernels(
             || op == static_cast<int64_t>(ERowJoinKernelOp::AppendNullKeys);
         const auto* keyColumns = appends
             ? buildKeyColumns->data() : probeKeyColumns->data();
+        // Scratch of the residual's strings, which do not outlive the call.
+        TStringArena strings;
         return slot->Call<TDispatchFn>(0,
-            arena, table, scratch, pairs, batch, keyColumns, op);
+            arena, table, scratch, pairs, batch, keyColumns, &strings, op);
     };
     kernels.Materialize = [slot](
         void* pairs,

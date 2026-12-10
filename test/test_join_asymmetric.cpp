@@ -1028,23 +1028,14 @@ TEST_P(SemiAntiOrientation, NullEqualKeysMatchInEitherOrientation) {
 }
 
 // A residual decides each pair: a left build row is marked only by a right row
-// the residual accepts, so a left row whose key matches only rejected pairs is
-// unmatched. The second right batch matches key 1 again, which a marked row
-// must survive without a second output row.
-TEST_P(SemiAntiOrientation, LeftBuildMarksOnlyPairsTheResidualAccepts) {
+// the residual accepts, and a left probe row matches only such a right build
+// row, so a left row whose key matches only rejected pairs is unmatched. The
+// second right batch matches key 1 again, which a marked row must survive
+// without a second output row.
+TEST_P(SemiAntiOrientation, ResidualDecidesEachPair) {
     const auto type = GetParam();
-    std::vector<int64_t> lk = {1, 1, 2, 3}, lv = {10, 20, 30, 40};
-    std::vector<int64_t> rk0 = {1, 2}, rv0 = {10, 30};
-    std::vector<int64_t> rk1 = {1, 1, 4}, rv1 = {30, 30, 0};
-    std::vector<TColumn> lcols, rcols0, rcols1;
     auto leftType = KeyValSchema("lk", "lv");
     auto rightType = KeyValSchema("rk", "rv");
-    std::deque<TRowSet> leftBatches = {KeyValBatch(lk.data(), lv.data(), 4, lcols)};
-    std::deque<TRowSet> rightBatches = {
-        KeyValBatch(rk0.data(), rv0.data(), 2, rcols0),
-        KeyValBatch(rk1.data(), rv1.data(), 3, rcols1),
-    };
-
     auto residual = NQumir::MakeIntrusive<TBinaryExpr>(
         NQumir::TLocation{}, "!="_op,
         NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "lv"),
@@ -1054,40 +1045,71 @@ TEST_P(SemiAntiOrientation, LeftBuildMarksOnlyPairsTheResidualAccepts) {
         static_cast<const TStructType&>(*rightType),
         {{"lk", "rk"}}, type, residual);
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    TInnerJoinProcessor processor(compiler.CompileJoin(spec), type, EJoinBuildSide::Left);
-
-    auto fetch = [](std::deque<TRowSet>& batches) {
-        return [&batches](TRowSet& rowSet) {
-            if (batches.empty()) {
-                return EJoinFetchResult::FINISHED;
-            }
-            rowSet = batches.front();
-            batches.pop_front();
-            return EJoinFetchResult::OK;
-        };
-    };
-    auto left = fetch(leftBatches);
-    auto right = fetch(rightBatches);
-    std::vector<TOut2> got;
-    TRowSet out{};
-    for (;;) {
-        auto result = processor.Process(left, right, out);
-        if (result == EJoinProcessorResult::NEED_DATA) continue;
-        if (result == EJoinProcessorResult::FINISHED) break;
-        const auto* c0 = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
-        const auto* c1 = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            got.push_back({c0[i], c1[i]});
-        }
-        Release(&out);
-    }
-    std::sort(got.begin(), got.end());
     // (1, 10) is rejected by right row (1, 10) and accepted by (1, 30); (2, 30)
     // meets only (2, 30); (3, 40) has no key match.
     const std::vector<TOut2> expected = type == EJoinType::LeftSemi
         ? std::vector<TOut2>{{1, 10}, {1, 20}}
         : std::vector<TOut2>{{2, 30}, {3, 40}};
-    EXPECT_EQ(got, expected);
+
+    const std::array<TSemiAntiPlan, 3> plans = {{
+        {EJoinBuildSide::Left},
+        {EJoinBuildSide::Left, true},
+        {EJoinBuildSide::Right, true},
+    }};
+    for (const auto& plan : plans) {
+        SCOPED_TRACE(SemiAntiPlanName(plan));
+        std::vector<int64_t> lk = {1, 1, 2, 3}, lv = {10, 20, 30, 40};
+        std::vector<int64_t> rk0 = {1, 2}, rv0 = {10, 30};
+        std::vector<int64_t> rk1 = {1, 1, 4}, rv1 = {30, 30, 0};
+        std::vector<TColumn> lcols, rcols0, rcols1;
+        std::deque<TRowSet> leftBatches = {KeyValBatch(lk.data(), lv.data(), 4, lcols)};
+        std::deque<TRowSet> rightBatches = {
+            KeyValBatch(rk0.data(), rv0.data(), 2, rcols0),
+            KeyValBatch(rk1.data(), rv1.data(), 3, rcols1),
+        };
+        std::optional<TInnerJoinProcessor> symmetric;
+        std::optional<TRowJoinProcessor> row;
+        if (plan.RowTable) {
+            row.emplace(compiler.CompileRowJoin(spec, plan.BuildSide == EJoinBuildSide::Left),
+                plan.BuildSide, /*probeHoldBytes=*/0);
+        } else {
+            symmetric.emplace(compiler.CompileJoin(spec), type, plan.BuildSide);
+        }
+
+        auto fetch = [](std::deque<TRowSet>& batches) {
+            return [&batches](TRowSet& rowSet) {
+                if (batches.empty()) {
+                    return EJoinFetchResult::FINISHED;
+                }
+                rowSet = batches.front();
+                batches.pop_front();
+                return EJoinFetchResult::OK;
+            };
+        };
+        TInnerJoinProcessor::TFetch left = fetch(leftBatches);
+        TInnerJoinProcessor::TFetch right = fetch(rightBatches);
+        std::vector<TOut2> got;
+        TRowSet out{};
+        for (;;) {
+            auto result = row
+                ? row->Process(left, right, out)
+                : symmetric->Process(left, right, out);
+            if (result == EJoinProcessorResult::NEED_DATA) {
+                continue;
+            }
+            if (result == EJoinProcessorResult::FINISHED) {
+                break;
+            }
+            const auto* c0 = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
+            const auto* c1 = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
+            for (int64_t i = 0; i < out.RowCount; ++i) {
+                got.push_back({c0[i], c1[i]});
+            }
+            Release(&out);
+        }
+        std::sort(got.begin(), got.end());
+        EXPECT_EQ(got, expected);
+    }
 }
 
 // Every join type has the same three options: build the left input, build the
@@ -1131,9 +1153,12 @@ TEST(ChooseJoinBuildSide, SemiAntiBuildsTheSmallerSide) {
     }
 }
 
-// A residual needs right rows, which the key-only right table discards, so a
-// residual SEMI/ANTI builds its preserved left side whatever the estimates.
-TEST(ChooseJoinBuildSide, SemiAntiWithResidualBuildsLeft) {
+// The row join table runs a residual on either build side, so a residual
+// SEMI/ANTI builds its smaller side there. The key-only right table of the
+// symmetric one discards the right rows a residual reads, so there it builds
+// its preserved left side whatever the estimates, as both tables do without
+// estimates.
+TEST(ChooseJoinBuildSide, SemiAntiWithResidual) {
     for (auto type : {EJoinType::LeftSemi, EJoinType::LeftAnti}) {
         SCOPED_TRACE(JoinTypeName(type));
         auto join = JoinOfType(type);
@@ -1141,15 +1166,15 @@ TEST(ChooseJoinBuildSide, SemiAntiWithResidualBuildsLeft) {
         auto* j = static_cast<TJoinOperator*>(join.Get());
         j->Left()->Stats_ = Rows(1000000);
         j->Right()->Stats_ = Rows(1);
-        ASSERT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Right);
-
         j->MutableFilter() = NQumir::MakeIntrusive<TBinaryExpr>(
             NQumir::TLocation{}, "!="_op,
             NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "lv"),
             NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "rv"));
-        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Left);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Right);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, SymmetricTable), EJoinBuildSide::Left);
         j->Left()->Stats_ = nullptr;
         EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), EJoinBuildSide::Left);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, SymmetricTable), EJoinBuildSide::Left);
     }
 }
 
@@ -1209,32 +1234,31 @@ TEST(ChooseJoinBuildSide, OuterBuildsTheSmallerSide) {
     EXPECT_EQ(ChooseJoinBuildSide(*f, DefaultTable), EJoinBuildSide::Auto);
 }
 
-// The general path finds unmatched rows by key alone and the row join table
-// runs no residual, so a residual predicate needs the preserved build side
-// whatever the sizes are.
-TEST(ChooseJoinBuildSide, OuterWithResidualBuildsThePreservedSide) {
+// The general path finds unmatched rows by key alone, so on the symmetric
+// table a residual predicate needs the preserved build side whatever the sizes
+// are. The row join table runs the residual for its null-supplying build side,
+// so there the smaller side is built, and the preserved one without estimates.
+TEST(ChooseJoinBuildSide, OuterWithResidual) {
     for (auto type : {EJoinType::Left, EJoinType::Right}) {
         SCOPED_TRACE(JoinTypeName(type));
         auto join = JoinOfType(type);
         ASSERT_TRUE(join);
         auto* j = static_cast<TJoinOperator*>(join.Get());
         const bool isLeft = type == EJoinType::Left;
+        const auto preservedSide = isLeft ? EJoinBuildSide::Left : EJoinBuildSide::Right;
+        const auto otherSide = isLeft ? EJoinBuildSide::Right : EJoinBuildSide::Left;
         (isLeft ? j->Left() : j->Right())->Stats_ = Rows(1000);
         (isLeft ? j->Right() : j->Left())->Stats_ = Rows(10);
-        ASSERT_EQ(ChooseJoinBuildSide(*j, DefaultTable),
-            isLeft ? EJoinBuildSide::Right : EJoinBuildSide::Left);
-
         j->MutableFilter() = NQumir::MakeIntrusive<TBinaryExpr>(
             NQumir::TLocation{}, "<"_op,
             NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "lv"),
             NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "rv"));
-        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable),
-            isLeft ? EJoinBuildSide::Left : EJoinBuildSide::Right);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), otherSide);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, SymmetricTable), preservedSide);
 
         (isLeft ? j->Left() : j->Right())->Stats_ = nullptr;
-        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable),
-            isLeft ? EJoinBuildSide::Left : EJoinBuildSide::Right)
-            << "the choice must not depend on statistics";
+        EXPECT_EQ(ChooseJoinBuildSide(*j, DefaultTable), preservedSide);
+        EXPECT_EQ(ChooseJoinBuildSide(*j, SymmetricTable), preservedSide);
     }
 }
 
@@ -1269,8 +1293,8 @@ TEST(ChooseJoinBuildSide, AutoWhenBalancedOrStatsMissing) {
 }
 
 // The row join table needs a fixed build side, so an inner equi-join on it
-// builds its smaller input at any ratio. Missing estimates and a residual,
-// which runs on the symmetric table, keep the adaptive build-up.
+// builds its smaller input at any ratio, with a residual too. Missing
+// estimates keep the adaptive build-up.
 TEST(ChooseJoinBuildSide, RowTableBuildsTheSmallerSideAtAnyRatio) {
     const auto row = NScheduler::EJoinTableKind::Row;
     auto join = InnerJoin();
@@ -1297,7 +1321,7 @@ TEST(ChooseJoinBuildSide, RowTableBuildsTheSmallerSideAtAnyRatio) {
         NQumir::TLocation{}, "<"_op,
         NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "lv"),
         NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "rv"));
-    EXPECT_EQ(ChooseJoinBuildSide(*j, row), EJoinBuildSide::Auto);
+    EXPECT_EQ(ChooseJoinBuildSide(*j, row), EJoinBuildSide::Left);
 }
 
 namespace {

@@ -203,10 +203,10 @@ EKeylessJoinStrategy ChooseKeylessInnerJoin(
     const TKeylessJoinSide& right);
 
 // Whether the row join table (kernel/join/join_rows.oz) serves a join under
-// this table setting and build side: an equi-join without a residual that is
-// inner, SEMI/ANTI, or outer with a null-supplying build side (a preserved
-// outer build side needs matched marks). The table has no adaptive mode, so
-// the build side is fixed.
+// this table setting and build side: an equi-join that is inner, SEMI/ANTI,
+// or outer with a null-supplying build side (a preserved outer build side
+// needs matched marks). The table has no adaptive mode, so the build side is
+// fixed.
 bool RowJoinTableServes(
     const TJoinOperator& join,
     NScheduler::EJoinTableKind table,

@@ -289,11 +289,12 @@ bool CanPublishRuntimeFilter(const TJoinOperator& join, EJoinFilterSide side) {
             // Only the right input can drop rows of a left outer join.
             return side == EJoinFilterSide::Left;
         case EJoinType::LeftSemi:
-            // A residual needs the left row marks rather than a table of right keys.
+            // The producer becomes the build side, and the symmetric table runs a
+            // residual only with the left side built.
             return side == EJoinFilterSide::Left || !join.Filter();
         case EJoinType::LeftAnti:
-            // This path already builds the left input to evaluate the residual.
-            // A right row with no left key cannot mark any left row.
+            // A right row with no left key cannot mark any left row. The symmetric
+            // table builds the left side of a residual join anyway.
             return side == EJoinFilterSide::Left && join.Filter();
         default:
             return false;
