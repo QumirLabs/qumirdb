@@ -643,10 +643,7 @@ reference as its definition's plan, but not the references inside that plan.
 Attach decides the copy's own joins after it places the enclosing join's filter,
 so a copy's join that publishes a filter from the input the first one reaches
 carries it into its other input. The operators above a filter's target do their
-work only for the rows the filter keeps. A join whose filtered input is the
-smaller one, its build side, still reads, shuffles and probes the larger input
-in full; the costs rate that work low next to the join's output, so nothing
-above such a join is credited. Every copy still reads its scans in full, and
+work only for the rows the filter keeps. Every copy still reads its scans in full, and
 measured per cost unit a scan that tests a runtime filter takes three to seven
 times the CPU of an aggregate, so the copy keeps the share of the definition's
 cost with the scans weighted three times. A filter that stays on the copy's output saves

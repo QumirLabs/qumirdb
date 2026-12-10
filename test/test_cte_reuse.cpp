@@ -457,6 +457,27 @@ TEST(CteReuse, RuntimeFilterBelowWideAggregateKeepsSpool) {
     }
 }
 
+// n3 of the #904 review: a three-aggregate GROUP BY over a narrow scan. The
+// copy keeps 0.71 of the definition with scans weighted 3 and 0.62 with 2,
+// where inlining wins; this pins the weight at 3 or more.
+TEST(CteReuse, RuntimeFilterBelowNarrowAggregateKeepsSpool) {
+    auto integer = TestTypes().MakeInteger();
+    NQdb::TNdvMockSource t({"k", "a", "g"}, std::vector<NQumir::NAst::TTypePtr>(3, integer),
+        1'000'000, {250'000, 1'000, 1'000});
+    NQdb::TNdvMockSource d({"k", "f"}, {integer, integer}, 1'000, {1'000, 100});
+    std::map<std::string, ITable*> tables = {{"t", &t}, {"d", &d}};
+    auto plan = BuildSqlPlan("WITH x AS (SELECT k, count(*) AS n, sum(a) AS sa, max(g) AS mg "
+        "FROM t GROUP BY k) SELECT d.k FROM d WHERE d.f = 1 "
+        "AND d.k IN (SELECT k FROM x) AND d.k IN (SELECT k FROM x)", tables);
+    ApplyPlanPasses(TestTypes(), plan, {
+        .EnableRuntimeFilters = true,
+        .Annotation = TestAnnotation(),
+    });
+    std::ostringstream text;
+    PrintPlanTreeWithCtes(text, plan);
+    EXPECT_EQ(FindConsumers(plan).size(), 2u) << text.str();
+}
+
 // Each definition reads the previous one twice. The reuse decision looks into a
 // reference but not into the references inside it, so planning stays linear.
 TEST(CteReuse, DefinitionChainPlansInLinearTime) {
