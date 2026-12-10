@@ -207,7 +207,7 @@ struct TSqlPrinter {
                 // read its state first.
                 auto [it, inserted] = rendered->try_emplace(&sub);
                 if (inserted) {
-                    it->second = PrintAst(std::static_pointer_cast<TSqlNode>(sub.Query));
+                    it->second = PrintAst(sub.Query);
                 }
                 const std::string& text = it->second;
                 auto& out = p.GetOut();
@@ -240,7 +240,7 @@ struct TSqlPrinter {
         }
     }
 
-    void IdentList(int ind, std::string_view head, const TSqlPtr<TIdentList>& list) {
+    void IdentList(int ind, std::string_view head, const TIdentList* list) {
         std::string s(head);
         if (list) {
             s += ' ';
@@ -250,61 +250,61 @@ struct TSqlPrinter {
         Line(ind, s);
     }
 
-    void Query(int ind, const TSqlPtr<TSqlQuery>& q) {
+    void Query(int ind, const TSqlQuery* q) {
         if (!q) {
             Line(ind, "(query null)");
             return;
         }
         Line(ind, "(query");
-        if (q->WithClause) {
-            With(ind + 2, q->WithClause);
+        if (q->WithClause()) {
+            With(ind + 2, *q->WithClause());
         }
-        Body(ind + 2, q->Body);
-        if (q->OrderBy) {
-            Order(ind + 2, q->OrderBy);
+        Body(ind + 2, q->Body());
+        if (q->OrderBy()) {
+            Order(ind + 2, *q->OrderBy());
         }
-        if (q->Limit) {
+        if (q->Limit()) {
             Line(ind + 2, "(limit");
-            Expr(ind + 4, q->Limit);
+            Expr(ind + 4, q->Limit());
             Line(ind + 2, ")");
         }
-        if (q->Offset) {
+        if (q->Offset()) {
             Line(ind + 2, "(offset");
-            Expr(ind + 4, q->Offset);
+            Expr(ind + 4, q->Offset());
             Line(ind + 2, ")");
         }
         Line(ind, ")");
     }
 
-    void With(int ind, const TSqlPtr<TSqlWithClause>& w) {
-        Line(ind, w->Recursive ? "(with recursive" : "(with");
-        for (const auto& cte : w->Ctes) {
-            Cte(ind + 2, cte);
+    void With(int ind, const TSqlWithClause& w) {
+        Line(ind, w.Recursive ? "(with recursive" : "(with");
+        for (const auto* cte : w.Ctes()) {
+            Cte(ind + 2, *cte);
         }
         Line(ind, ")");
     }
 
-    void Cte(int ind, const TSqlPtr<TSqlCte>& c) {
-        std::string head = "(cte " + c->Name;
-        if (c->Columns) {
-            head += " cols: " + Join(c->Columns->Items, ' ');
+    void Cte(int ind, const TSqlCte& c) {
+        std::string head = "(cte " + c.Name;
+        if (c.Columns()) {
+            head += " cols: " + Join(c.Columns()->Items, ' ');
         }
         Line(ind, head);
-        Query(ind + 2, c->Query);
+        Query(ind + 2, c.Query());
         Line(ind, ")");
     }
 
-    void Body(int ind, const TSqlNodePtr& body) {
+    void Body(int ind, TSqlNode* body) {
         if (auto select = TMaybeNode<TSqlSelect>(body)) {
-            Select(ind, select.Cast());
+            Select(ind, *select.Cast());
             return;
         }
         if (auto maybeSetOp = TMaybeNode<TSqlSetOp>(body)) {
             auto setOp = maybeSetOp.Cast();
             Line(ind, "(" + SetOpName(setOp->Op) +
                 (setOp->Quantifier == ESetQuantifier::Distinct ? " distinct" : " all"));
-            Body(ind + 2, setOp->Left);
-            Body(ind + 2, setOp->Right);
+            Body(ind + 2, setOp->Left());
+            Body(ind + 2, setOp->Right());
             Line(ind, ")");
             return;
         }
@@ -315,33 +315,33 @@ struct TSqlPrinter {
         Line(ind, "(unknown-body)");
     }
 
-    void Select(int ind, const TSqlPtr<TSqlSelect>& s) {
-        Line(ind, s->Quantifier == ESetQuantifier::Distinct ? "(select distinct" : "(select");
-        if (s->SelectList) {
-            SelectList(ind + 2, s->SelectList);
+    void Select(int ind, const TSqlSelect& s) {
+        Line(ind, s.Quantifier == ESetQuantifier::Distinct ? "(select distinct" : "(select");
+        if (s.SelectList()) {
+            SelectList(ind + 2, *s.SelectList());
         }
-        if (s->From) {
-            From(ind + 2, s->From);
+        if (s.From()) {
+            From(ind + 2, *s.From());
         }
-        if (s->Where) {
+        if (s.Where()) {
             Line(ind + 2, "(where");
-            Expr(ind + 4, s->Where);
+            Expr(ind + 4, s.Where());
             Line(ind + 2, ")");
         }
-        if (s->GroupBy) {
-            GroupBy(ind + 2, s->GroupBy);
+        if (s.GroupBy()) {
+            GroupBy(ind + 2, *s.GroupBy());
         }
-        if (s->Having) {
+        if (s.Having()) {
             Line(ind + 2, "(having");
-            Expr(ind + 4, s->Having);
+            Expr(ind + 4, s.Having());
             Line(ind + 2, ")");
         }
         Line(ind, ")");
     }
 
-    void SelectList(int ind, const TSqlPtr<TSqlSelectList>& list) {
+    void SelectList(int ind, const TSqlSelectList& list) {
         Line(ind, "(select-list");
-        for (const auto& item : list->Items) {
+        for (const auto* item : list.Items()) {
             if (item->Star) {
                 std::string star = item->StarPrefix.empty()
                     ? "*"
@@ -355,22 +355,22 @@ struct TSqlPrinter {
                     head += " as (" + Join(item->ColumnAliases, ',') + ")";
                 }
                 Line(ind + 2, head);
-                Expr(ind + 4, item->Expr);
+                Expr(ind + 4, item->Expr());
                 Line(ind + 2, ")");
             }
         }
         Line(ind, ")");
     }
 
-    void From(int ind, const TSqlPtr<TSqlFrom>& from) {
+    void From(int ind, const TSqlFrom& from) {
         Line(ind, "(from");
-        for (const auto& ref : from->Items) {
+        for (auto* ref : from.Items()) {
             TableRef(ind + 2, ref);
         }
         Line(ind, ")");
     }
 
-    void TableRef(int ind, const TSqlPtr<TSqlTableRef>& ref) {
+    void TableRef(int ind, TSqlTableRef* ref) {
         if (auto table = TMaybeNode<TSqlTableName>(ref)) {
             auto name = table.Cast();
             std::string head = "(table " + Join(name->Name, '.');
@@ -387,68 +387,68 @@ struct TSqlPrinter {
             if (sub->Alias) {
                 head += " as " + *sub->Alias;
             }
-            if (sub->ColumnAliases) {
-                head += " cols: " + Join(sub->ColumnAliases->Items, ' ');
+            if (sub->ColumnAliases()) {
+                head += " cols: " + Join(sub->ColumnAliases()->Items, ' ');
             }
             Line(ind, head);
-            Query(ind + 2, sub->Query);
+            Query(ind + 2, sub->Query());
             Line(ind, ")");
             return;
         }
         if (auto join = TMaybeNode<TSqlJoin>(ref)) {
-            JoinNode(ind, join.Cast());
+            JoinNode(ind, *join.Cast());
             return;
         }
         Line(ind, "(unknown-table)");
     }
 
-    void JoinNode(int ind, const TSqlPtr<TSqlJoin>& j) {
-        Line(ind, std::string("(join ") + (j->Natural ? "natural " : "") + JoinTypeName(j->Type));
-        TableRef(ind + 2, j->Left);
-        TableRef(ind + 2, j->Right);
-        if (j->Condition) {
-            if (j->Condition->On) {
+    void JoinNode(int ind, const TSqlJoin& j) {
+        Line(ind, std::string("(join ") + (j.Natural ? "natural " : "") + JoinTypeName(j.Type));
+        TableRef(ind + 2, j.Left());
+        TableRef(ind + 2, j.Right());
+        if (const TJoinCondition* condition = j.Condition()) {
+            if (condition->On()) {
                 Line(ind + 2, "(on");
-                Expr(ind + 4, j->Condition->On);
+                Expr(ind + 4, condition->On());
                 Line(ind + 2, ")");
-            } else if (j->Condition->UsingColumns) {
-                IdentList(ind + 2, "(using", j->Condition->UsingColumns);
+            } else if (condition->UsingColumns()) {
+                IdentList(ind + 2, "(using", condition->UsingColumns());
             }
         }
         Line(ind, ")");
     }
 
-    void GroupingElement(int ind, const TSqlNodePtr& item) {
+    void GroupingElement(int ind, TSqlNode* item) {
         if (auto e = TMaybeNode<TSqlGroupingExprOrList>(item)) {
-            Expr(ind, e.Cast()->Exprs);
+            Expr(ind, e.Cast()->List());
         } else if (auto r = TMaybeNode<TSqlRollUp>(item)) {
             Line(ind, "(rollup");
-            Expr(ind + 2, r.Cast()->Exprs);
+            Expr(ind + 2, r.Cast()->List());
             Line(ind, ")");
         } else if (auto c = TMaybeNode<TSqlCube>(item)) {
             Line(ind, "(cube");
-            Expr(ind + 2, c.Cast()->Exprs);
+            Expr(ind + 2, c.Cast()->List());
             Line(ind, ")");
         } else if (auto gs = TMaybeNode<TSqlGroupingSet>(item)) {
             Line(ind, "(grouping-sets");
-            for (const auto& set : gs.Cast()->Items) {
+            for (auto* set : gs.Cast()->Items()) {
                 GroupingElement(ind + 2, set);
             }
             Line(ind, ")");
         }
     }
 
-    void GroupBy(int ind, const TSqlPtr<TSqlGroupBy>& gb) {
+    void GroupBy(int ind, const TSqlGroupBy& gb) {
         Line(ind, "(group-by");
-        for (const auto& item : gb->Items) {
+        for (auto* item : gb.Items()) {
             GroupingElement(ind + 2, item);
         }
         Line(ind, ")");
     }
 
-    void Order(int ind, const TSqlPtr<TSqlOrder>& order) {
+    void Order(int ind, const TSqlOrder& order) {
         Line(ind, "(order-by");
-        for (const auto& item : order->Items) {
+        for (const auto* item : order.Items()) {
             std::string head = item->Desc ? "(order desc" : "(order asc";
             if (item->NullOrder == TSqlOrderItem::ENullOrder::First) {
                 head += " nulls-first";
@@ -456,7 +456,7 @@ struct TSqlPrinter {
                 head += " nulls-last";
             }
             Line(ind + 2, head);
-            Expr(ind + 4, item->Expr);
+            Expr(ind + 4, item->Expr());
             Line(ind + 2, ")");
         }
         Line(ind, ")");
@@ -472,7 +472,7 @@ std::string PrintAst(const TSqlNodePtr& node) {
     if (auto query = TMaybeNode<TSqlQuery>(node)) {
         printer.Query(0, query.Cast());
     } else if (node) {
-        printer.Body(0, node);
+        printer.Body(0, node.Get());
     } else {
         out << "(null)\n";
     }

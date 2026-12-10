@@ -25,11 +25,11 @@ NQumir::NAst::TExprPtr Predicate(const std::string& where) {
         throw std::runtime_error("not a query");
     }
     auto query = maybeQuery.Cast();
-    auto maybeSelect = NSql::TMaybeNode<NSql::TSqlSelect>(query->Body);
+    auto maybeSelect = NSql::TMaybeNode<NSql::TSqlSelect>(query->Body());
     if (!maybeSelect) {
         throw std::runtime_error("not a select");
     }
-    return maybeSelect.Cast()->Where;
+    return maybeSelect.Cast()->Where();
 }
 
 // The columns of r are the null-extended side, as in `s LEFT JOIN r`.

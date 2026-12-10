@@ -278,60 +278,16 @@ TEST(SqlParser, StructProjectionColumnAliases) {
 
     auto query = NQdb::NSql::TMaybeNode<TSqlQuery>(*parsed);
     ASSERT_TRUE(query);
-    auto select = NQdb::NSql::TMaybeNode<TSqlSelect>(query.Cast()->Body);
+    auto select = NQdb::NSql::TMaybeNode<TSqlSelect>(query.Cast()->Body());
     ASSERT_TRUE(select);
-    ASSERT_TRUE(select.Cast()->SelectList);
-    ASSERT_EQ(select.Cast()->SelectList->Items.size(), 1u);
-    const auto& aliases = select.Cast()->SelectList->Items[0]->ColumnAliases;
+    ASSERT_TRUE(select.Cast()->SelectList());
+    ASSERT_EQ(select.Cast()->SelectList()->Items().size(), 1u);
+    const auto& aliases = select.Cast()->SelectList()->Items()[0]->ColumnAliases;
     EXPECT_EQ(aliases,
         (std::vector<std::string>{"position_x", "position_y", "position_z"}));
 }
 
 namespace {
-
-// Records which Visit overload Accept dispatched to.
-struct TNameVisitor : ISqlVisitor {
-    std::string Name;
-
-#define VISIT(T) \
-    void Visit(T&) override \
-    { \
-        Name = #T; \
-    }
-    VISIT(TSqlCte)
-    VISIT(TSqlWithClause)
-    VISIT(TSqlOrderItem)
-    VISIT(TSqlOrder)
-    VISIT(TSqlSelectItem)
-    VISIT(TSqlTableName)
-    VISIT(TSqlSubqueryTable)
-    VISIT(TIdentList)
-    VISIT(TJoinCondition)
-    VISIT(TSqlJoin)
-    VISIT(TSqlQuery)
-    VISIT(TSqlSelectList)
-    VISIT(TSqlFrameBound)
-    VISIT(TSqlWindowFrame)
-    VISIT(TSqlWindowSpec)
-    VISIT(TSqlRollUp)
-    VISIT(TSqlCube)
-    VISIT(TSqlGroupingExprOrList)
-    VISIT(TSqlGroupingSet)
-    VISIT(TSqlGroupBy)
-    VISIT(TSqlFrom)
-    VISIT(TSqlSelect)
-    VISIT(TSqlSetOp)
-    VISIT(TSqlExternalModule)
-    VISIT(TSqlExternalFunction)
-#undef VISIT
-};
-
-std::string Dispatch(TSqlNode& node)
-{
-    TNameVisitor visitor;
-    node.Accept(visitor);
-    return visitor.Name;
-}
 
 // The error of parsing `sql`, empty if it parses.
 std::string ParseError(const std::string& sql) {
@@ -353,26 +309,56 @@ std::string Repeat(const std::string& text, size_t count) {
 
 } // namespace
 
-TEST(SqlAst, AcceptDispatchesToTheNodeOverload) {
+TEST(SqlAst, ClausesAndExprsViewTheChildrenOfANode) {
     std::istringstream in("SELECT a FROM t JOIN u ON t.a = u.a UNION SELECT b FROM v;");
     TTokenStream tokens(in);
     TParser parser(NQdb::TestTypes());
     auto parsed = parser.Parse(tokens);
     ASSERT_TRUE(parsed) << parsed.error().ToString();
 
+    // A query has WITH, its body and ORDER BY as clauses, LIMIT and OFFSET as
+    // expressions; the absent ones are null slots.
     auto query = NQdb::NSql::TMaybeNode<TSqlQuery>(*parsed);
     ASSERT_TRUE(query);
-    EXPECT_EQ(Dispatch(*query.Cast()), "TSqlQuery");
-    auto setOp = NQdb::NSql::TMaybeNode<TSqlSetOp>(query.Cast()->Body);
+    const auto queryClauses = query.Cast()->Clauses();
+    ASSERT_EQ(queryClauses.size(), 3u);
+    EXPECT_FALSE(queryClauses[0]);
+    EXPECT_FALSE(queryClauses[2]);
+    ASSERT_EQ(query.Cast()->Exprs().size(), 2u);
+    EXPECT_FALSE(query.Cast()->Exprs()[0]);
+    auto setOp = NQdb::NSql::TMaybeNode<TSqlSetOp>(queryClauses[1]);
     ASSERT_TRUE(setOp);
-    EXPECT_EQ(Dispatch(*setOp.Cast()), "TSqlSetOp");
-    auto select = NQdb::NSql::TMaybeNode<TSqlSelect>(setOp.Cast()->Left);
+
+    // A set operation has its two branches.
+    ASSERT_EQ(setOp.Cast()->Clauses().size(), 2u);
+    EXPECT_TRUE(setOp.Cast()->Exprs().empty());
+    auto select = NQdb::NSql::TMaybeNode<TSqlSelect>(setOp.Cast()->Clauses()[0]);
     ASSERT_TRUE(select);
-    EXPECT_EQ(Dispatch(*select.Cast()), "TSqlSelect");
-    auto join = NQdb::NSql::TMaybeNode<TSqlJoin>(select.Cast()->From->Items[0]);
+    EXPECT_FALSE(select.Cast()->IsHolder());
+
+    // The select list holds its items, an item holds its expression; holders add no level.
+    const TSqlSelectList* list = select.Cast()->SelectList();
+    ASSERT_EQ(select.Cast()->Clauses()[0].Get(), list);
+    EXPECT_TRUE(list->IsHolder());
+    ASSERT_EQ(list->Clauses().size(), 1u);
+    const TSqlSelectItem* item = list->Items()[0];
+    EXPECT_EQ(list->Clauses()[0].Get(), item);
+    ASSERT_EQ(item->Exprs().size(), 1u);
+    EXPECT_EQ(item->Exprs()[0].Get(), item->Expr().Get());
+
+    // A join has both tables and its condition, which holds the ON expression; a
+    // table name has no children.
+    auto join = NQdb::NSql::TMaybeNode<TSqlJoin>(select.Cast()->From()->Items()[0]);
     ASSERT_TRUE(join);
-    EXPECT_EQ(Dispatch(*join.Cast()), "TSqlJoin");
-    EXPECT_EQ(Dispatch(*join.Cast()->Left), "TSqlTableName");
+    const auto joinClauses = join.Cast()->Clauses();
+    ASSERT_EQ(joinClauses.size(), 3u);
+    ASSERT_TRUE(NQdb::NSql::TMaybeNode<TSqlTableName>(joinClauses[0]));
+    EXPECT_TRUE(joinClauses[0]->Clauses().empty());
+    EXPECT_TRUE(joinClauses[0]->Exprs().empty());
+    const TJoinCondition* condition = join.Cast()->Condition();
+    EXPECT_EQ(joinClauses[2].Get(), condition);
+    ASSERT_EQ(condition->Exprs().size(), 1u);
+    EXPECT_TRUE(condition->Exprs()[0]);
 }
 
 // A tree is freed by a destructor that recurses once per node, so a chain of 300000
