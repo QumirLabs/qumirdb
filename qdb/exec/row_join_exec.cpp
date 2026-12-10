@@ -221,10 +221,10 @@ bool TRowJoinProcessor::PullBuildBatch(const TFetch& build) {
         // The build task publishes the sealed table by finishing this input.
         if (fetch == EJoinFetchResult::OK) {
             Release(&batch);
-            throw std::runtime_error("a shared row join table is published with rows");
+            throw std::logic_error("a shared row join table is published with rows");
         }
         if (!Table_->Sealed()) {
-            throw std::runtime_error("a shared row join table is published before it is sealed");
+            throw std::logic_error("a shared row join table is published before it is sealed");
         }
         BuildDone_ = true;
         return true;
