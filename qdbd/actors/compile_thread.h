@@ -74,6 +74,7 @@ private:
     std::condition_variable HasWork_;
     std::deque<std::function<void()>> Jobs_;
     bool Stopping_ = false;
+    // Started last, once the members it uses exist.
     pthread_t Thread_;
 };
 
