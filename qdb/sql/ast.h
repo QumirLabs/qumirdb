@@ -248,6 +248,8 @@ struct TSqlTableName : TSqlChildren<TSqlTableName, TSqlTableRef, TClauseSlots<0>
     static constexpr TSqlNodeId NodeId{"TblName"};
 
     std::vector<std::string> Name; // schema.table
+    // Of the first part; the nesting error of a CTE reference points here.
+    NQumir::TLocation Location;
 };
 
 struct TSqlSubqueryTable : TSqlChildren<TSqlSubqueryTable, TSqlTableRef, TClauseSlots<2>, TExprSlots<0>> {

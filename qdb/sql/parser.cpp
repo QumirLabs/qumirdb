@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <deque>
 #include <map>
 #include <optional>
 #include <set>
@@ -415,49 +416,132 @@ TError NestingError(TParserContext& ctx) {
     return NestingError(token.Location);
 }
 
-// A walk item is a clause node or an expression node, with its depth.
+std::string ToLowerStr(std::string s) {
+    for (auto& c : s) {
+        c = std::tolower(c);
+    }
+    return s;
+}
+
+// A CTE seen below its WITH; a CTE body sees only the CTEs before it, as in the binder.
+struct TCteScope {
+    std::string Name;
+    // The levels of the body, which a reference adds as if the body were written there.
+    size_t Height = 0;
+    const TCteScope* Outer = nullptr;
+};
+
+// The CTE that a one-part table name reads, matched case-insensitively as the binder does.
+const TCteScope* FindCte(const TCteScope* ctes, const std::vector<std::string>& name) {
+    if (name.size() != 1) {
+        return nullptr;
+    }
+    const auto lower = ToLowerStr(name[0]);
+    for (; ctes; ctes = ctes->Outer) {
+        if (ctes->Name == lower) {
+            return ctes;
+        }
+    }
+    return nullptr;
+}
+
+// A walk item is a clause node or an expression node, with its depth and the CTEs it sees.
+// The root of a CTE body opens a measurement that an item without a node closes.
 struct TDepthItem {
     const TSqlNode* Clause = nullptr;
     const NQumir::NAst::TExpr* Expr = nullptr;
     size_t Depth = 0;
+    const TCteScope* Ctes = nullptr;
+    bool OpensCte = false;
+    TCteScope* ClosesCte = nullptr;
 };
 
 // Later passes recurse once per node, so the limit bounds the tree too, counting every
 // SQL clause and expression node but holders; the parser's counters see only some of
-// them. A clause node has no location of its own.
+// them. The binder inlines a CTE where it is read, so a reference counts the levels of
+// the CTE's body, as a subquery written there would; each body is measured once, where
+// it is defined. A clause node has no location of its own.
 std::optional<TLocation> FindTooDeep(const TSqlNode& statement, const TLocation& clauseLocation) {
     std::vector<TDepthItem> stack;
     stack.push_back({.Clause = &statement, .Depth = 1});
-    auto pushExprs = [&](std::span<const NQumir::NAst::TExprPtr> exprs, size_t depth) {
+    std::deque<TCteScope> scopes;
+    // The deepest level reached in the CTE body being measured, and in the bodies around it.
+    size_t peak = 0;
+    std::vector<size_t> outerPeaks;
+    auto pushExprs = [&](std::span<const NQumir::NAst::TExprPtr> exprs, size_t depth, const TCteScope* ctes) {
         for (const auto& child : exprs) {
             if (child) {
-                stack.push_back({.Expr = child.Get(), .Depth = depth});
+                stack.push_back({.Expr = child.Get(), .Depth = depth, .Ctes = ctes});
             }
         }
     };
     while (!stack.empty()) {
         const auto item = stack.back();
         stack.pop_back();
+        if (item.ClosesCte) {
+            item.ClosesCte->Height = peak + 1 - item.Depth;
+            peak = std::max(peak, outerPeaks.back());
+            outerPeaks.pop_back();
+            continue;
+        }
+        if (item.OpensCte) {
+            outerPeaks.push_back(peak);
+            peak = 0;
+        }
         if (item.Depth > MaxNesting) {
             return item.Expr ? item.Expr->Location : clauseLocation;
         }
+        peak = std::max(peak, item.Depth);
         const size_t depth = item.Depth + 1;
         if (!item.Expr) {
-            for (const auto& child : item.Clause->Clauses()) {
-                if (child) {
-                    // A holder passes its parent's level on to its children.
-                    stack.push_back({.Clause = child.Get(), .Depth = child->IsHolder() ? item.Depth : depth});
+            if (item.Clause->NodeName() == TSqlTableName::NodeId) {
+                const auto& table = static_cast<const TSqlTableName&>(*item.Clause);
+                if (const auto* cte = FindCte(item.Ctes, table.Name)) {
+                    const size_t reach = item.Depth + cte->Height;
+                    if (reach > MaxNesting) {
+                        return table.Location;
+                    }
+                    peak = std::max(peak, reach);
                 }
             }
-            pushExprs(item.Clause->Exprs(), depth);
+            const TCteScope* ctes = item.Ctes;
+            const TSqlWithClause* with = nullptr;
+            std::vector<std::pair<const TSqlQuery*, TCteScope*>> bodies;
+            if (item.Clause->NodeName() == TSqlQuery::NodeId) {
+                with = static_cast<const TSqlQuery&>(*item.Clause).WithClause();
+            }
+            if (with) {
+                for (const auto* cte : with->Ctes()) {
+                    auto& scope = scopes.emplace_back(TCteScope{.Name = ToLowerStr(cte->Name), .Outer = ctes});
+                    bodies.emplace_back(cte->Query(), &scope);
+                    ctes = &scope;
+                }
+            }
+            for (const auto& child : item.Clause->Clauses()) {
+                if (child && child.Get() != with) {
+                    // A holder passes its parent's level on to its children.
+                    stack.push_back({
+                        .Clause = child.Get(),
+                        .Depth = child->IsHolder() ? item.Depth : depth,
+                        .Ctes = ctes});
+                }
+            }
+            pushExprs(item.Clause->Exprs(), depth, ctes);
+            // The bodies go first, in order, so a reference finds the height of what it reads.
+            for (auto it = bodies.rbegin(); it != bodies.rend(); ++it) {
+                if (it->first) {
+                    stack.push_back({.Depth = depth, .ClosesCte = it->second});
+                    stack.push_back({.Clause = it->first, .Depth = depth, .Ctes = it->second->Outer, .OpensCte = true});
+                }
+            }
             continue;
         }
-        pushExprs(item.Expr->Children(), depth);
+        pushExprs(item.Expr->Children(), depth, item.Ctes);
         // The only bridge from an expression back into SQL clauses.
         if (item.Expr->Kind == TSubqueryExpr::NodeId) {
             const auto& subquery = static_cast<const TSubqueryExpr&>(*item.Expr);
             if (subquery.Query) {
-                stack.push_back({.Clause = subquery.Query.Get(), .Depth = depth});
+                stack.push_back({.Clause = subquery.Query.Get(), .Depth = depth, .Ctes = item.Ctes});
             }
         }
     }
@@ -478,13 +562,6 @@ bool IsOp(const TToken& token, TOperator op) {
 
 bool IsKeyword(const TToken& tok, const std::string& kw) {
     return tok.Type == TToken::Keyword && tok.Name == kw;
-}
-
-std::string ToLowerStr(std::string s) {
-    for (auto& c : s) {
-        c = std::tolower(c);
-    }
-    return s;
 }
 
 bool IsWord(const TToken& tok, const std::string& word) {
@@ -1469,6 +1546,7 @@ TAstTask<TSqlTableRef> table_factor(TParserContext& ctx) {
     ctx.Stream.Unget(token);
 
     auto table = MakeSql<TSqlTableName>();
+    table->Location = token.Location;
     table->Name = co_await qualified_name(ctx);
     table->Alias = co_await opt_alias(ctx);
     co_return table;
