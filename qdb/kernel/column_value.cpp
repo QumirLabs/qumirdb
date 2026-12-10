@@ -313,7 +313,7 @@ TColumnValueAst BuildColumnValueAst(
         };
     }
 
-    throw std::invalid_argument(
+    throw std::logic_error(
         "BuildColumnValueAst: unsupported logical type " +
         SqlTypeName(logicalType));
 }

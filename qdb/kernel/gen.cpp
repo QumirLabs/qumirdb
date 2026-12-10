@@ -179,7 +179,7 @@ NQumir::NAst::TIntegerType::EKind UnsignedIntegerKind(
         case TIntegerType::U128:
             return TIntegerType::U128;
     }
-    throw std::invalid_argument("unsupported integer kind");
+    throw std::logic_error("unsupported integer kind");
 }
 
 NQumir::NAst::TExprPtr KeyValueExpr(
@@ -383,7 +383,7 @@ NQumir::NAst::TExprPtr HashKeyValue(
         return ident(name);
     }
 
-    throw std::invalid_argument(
+    throw std::logic_error(
         "GenKeyOperationFunDecls: unsupported key leaf type " +
         SqlTypeName(originalType));
 }
@@ -418,7 +418,7 @@ NQumir::NAst::TExprPtr EqualKeyValue(
     }
     if (leftString || rightString || leftCode || rightCode) {
         if (!(leftString || leftCode) || !(rightString || rightCode)) {
-            throw std::invalid_argument(
+            throw std::logic_error(
                 "GenKeyOperationFunDecls: mismatched string key leaves");
         }
         // A code compares with a string through the view of its entry.
@@ -436,7 +436,7 @@ NQumir::NAst::TExprPtr EqualKeyValue(
     }
     if (IsBinIntStorageType(leftType) || IsBinIntStorageType(rightType)) {
         if (!IsBinIntStorageType(leftType) || !IsBinIntStorageType(rightType)) {
-            throw std::invalid_argument(
+            throw std::logic_error(
                 "GenKeyOperationFunDecls: mismatched BinInt key leaves");
         }
         return binary("==", KeyValueExpr("left", path), KeyValueExpr("right", path));
@@ -451,7 +451,7 @@ NQumir::NAst::TExprPtr EqualKeyValue(
     }
     if (TMaybeType<TFloatType>(left) && TMaybeType<TFloatType>(right)) {
         if (FixedValueWidth(left) != FixedValueWidth(right)) {
-            throw std::invalid_argument(
+            throw std::logic_error(
                 "GenKeyOperationFunDecls: mismatched float key widths");
         }
         return binary("==",
@@ -461,7 +461,7 @@ NQumir::NAst::TExprPtr EqualKeyValue(
     if (auto leftStruct = TMaybeType<TStructType>(left)) {
         auto rightStruct = TMaybeType<TStructType>(right);
         if (!rightStruct) {
-            throw std::invalid_argument(
+            throw std::logic_error(
                 "GenKeyOperationFunDecls: mismatched struct key leaves");
         }
         TExprPtr result;
@@ -470,7 +470,7 @@ NQumir::NAst::TExprPtr EqualKeyValue(
                 rightStruct.Cast()->Fields.begin(), rightStruct.Cast()->Fields.end(),
                 [&](const auto& field) { return field.first == fieldName; });
             if (rightField == rightStruct.Cast()->Fields.end()) {
-                throw std::invalid_argument(
+                throw std::logic_error(
                     "GenKeyOperationFunDecls: mismatched struct key fields");
             }
             path.push_back(fieldName);
@@ -495,12 +495,12 @@ NQumir::NAst::TExprPtr EqualKeyValue(
                 : std::move(fieldEqual);
         }
         if (!result) {
-            throw std::invalid_argument(
+            throw std::logic_error(
                 "GenKeyOperationFunDecls: empty struct keys are not supported");
         }
         return result;
     }
-    throw std::invalid_argument(
+    throw std::logic_error(
         "GenKeyOperationFunDecls: unsupported equality leaf type " +
         SqlTypeName(leftType));
 }
@@ -602,7 +602,7 @@ NQumir::NAst::TExprPtr KeyOwnedBytesExpr(
         }
         return result;
     }
-    throw std::invalid_argument(
+    throw std::logic_error(
         "GenKeyOwnershipFunDecls: unsupported key leaf type " +
         SqlTypeName(originalType));
 }
@@ -695,7 +695,7 @@ NQumir::NAst::TExprPtr CloneKeyValue(
     if (auto storedStruct = TMaybeType<TStructType>(stored)) {
         auto lookupStruct = TMaybeType<TStructType>(lookup);
         if (!lookupStruct) {
-            throw std::invalid_argument(
+            throw std::logic_error(
                 "GenKeyOwnershipFunDecls: mismatched struct key types");
         }
         std::vector<TExprPtr> fields;
@@ -705,7 +705,7 @@ NQumir::NAst::TExprPtr CloneKeyValue(
                 lookupStruct.Cast()->Fields.begin(), lookupStruct.Cast()->Fields.end(),
                 [&](const auto& item) { return item.first == fieldName; });
             if (lookupField == lookupStruct.Cast()->Fields.end()) {
-                throw std::invalid_argument(
+                throw std::logic_error(
                     "GenKeyOwnershipFunDecls: mismatched struct key fields");
             }
             const std::string validityName = fieldName.starts_with("key_")
@@ -728,7 +728,7 @@ NQumir::NAst::TExprPtr CloneKeyValue(
         return NQumir::MakeIntrusive<TStructConstructExpr>(
             loc, storedType, std::move(fields));
     }
-    throw std::invalid_argument(
+    throw std::logic_error(
         "GenKeyOwnershipFunDecls: unsupported clone type " +
         SqlTypeName(lookupType));
 }
@@ -799,7 +799,7 @@ NQumir::NAst::TExprPtr ZeroValueExpr(
         return NQumir::MakeIntrusive<TStructConstructExpr>(
             loc, originalType, std::move(fields));
     }
-    throw std::invalid_argument(
+    throw std::logic_error(
         "ZeroValueExpr: unsupported type " +
         SqlTypeName(originalType));
 }
@@ -1903,7 +1903,7 @@ public:
             ? TMaybeType<TStructType>(namedKey.Cast()->UnderlyingType())
             : TMaybeType<TStructType>(Key_.LookupType);
         if (!keyStruct) {
-            throw std::invalid_argument(
+            throw std::logic_error(
                 "GenGenericAggregateDispatchAst: key must be a struct");
         }
         std::vector<TExprPtr> fields;
@@ -1912,13 +1912,13 @@ public:
             const bool validity = fieldName.starts_with("valid_");
             const std::string_view prefix = validity ? "valid_" : "key_";
             if (!fieldName.starts_with(prefix)) {
-                throw std::invalid_argument(
+                throw std::logic_error(
                     "GenGenericAggregateDispatchAst: unexpected key field '" +
                     fieldName + "'");
             }
             const size_t fieldIndex = std::stoull(fieldName.substr(prefix.size()));
             if (fieldIndex >= Key_.Fields.size()) {
-                throw std::invalid_argument(
+                throw std::logic_error(
                     "GenGenericAggregateDispatchAst: invalid key field '" +
                     fieldName + "'");
             }
@@ -2328,7 +2328,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
         if (key.Fields.empty() || key.Fields[0].IsNullable ||
             !MaybeIntegerType(UnwrapNamedValueType(key.Fields[0].Type)))
         {
-            throw std::invalid_argument(
+            throw std::logic_error(
                 "an aggregate with empty-input groups requires a leading integer key");
         }
         auto namedSeedKey = TMaybeType<TNamedType>(key.LookupType);
@@ -2336,7 +2336,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
             ? TMaybeType<TStructType>(namedSeedKey.Cast()->UnderlyingType())
             : TMaybeType<TStructType>(key.LookupType);
         if (!seedKeyStruct) {
-            throw std::invalid_argument("GenGenericAggregateDispatchAst: key must be a struct");
+            throw std::logic_error("GenGenericAggregateDispatchAst: key must be a struct");
         }
         auto seedDeclarations = [&]() {
             return std::vector<TExprPtr>{
@@ -2638,7 +2638,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
         swiss.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "phys", numI64(0)));
     }
     if (!ptrColumnType) {
-        throw std::invalid_argument(
+        throw std::logic_error(
             "GenGenericAggregateFinalizeAst: missing TColumn type");
     }
     for (size_t fieldIndex = 0; fieldIndex < key.Fields.size(); ++fieldIndex) {
@@ -3311,7 +3311,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateMeasureAst(
         const auto logical = UnwrapNamedValueType(key.Fields[fieldIndex].Type);
         if (ContainsLogicalString(key.Fields[fieldIndex].Type) &&
             !TMaybeType<TStringType>(logical)) {
-            throw std::invalid_argument(
+            throw std::logic_error(
                 "GenGenericAggregateMeasureAst: nested variable-width output "
                 "is not supported");
         }
@@ -3513,7 +3513,7 @@ std::vector<NQumir::NAst::TExprPtr> GenReducerFunDecls(
                     binary(">", ident("value"), ident("prev")),
                     ident("value"), ident("prev")));
         }
-        throw std::invalid_argument(
+        throw std::logic_error(
             "GenReducerFunDecls: unsupported BinInt aggregate: " + func);
     };
 
@@ -3608,7 +3608,7 @@ std::vector<NQumir::NAst::TExprPtr> GenReducerFunDecls(
                         NQumir::MakeIntrusive<TIfExpr>(loc, binary(">", valueF, prevF),
                             valueF, prevF)), i64Type);
                 } else {
-                    throw std::invalid_argument(
+                    throw std::logic_error(
                         "GenReducerFunDecls: unsupported float aggregate: " + func);
                 }
             } else if (func == "count") {
@@ -3624,7 +3624,7 @@ std::vector<NQumir::NAst::TExprPtr> GenReducerFunDecls(
                     NQumir::MakeIntrusive<TIfExpr>(loc, binary(">", ident("value"), ident("prev")),
                         ident("value"), ident("prev")));
             } else {
-                throw std::invalid_argument(
+                throw std::logic_error(
                     "GenReducerFunDecls: unknown aggregate function: " + func);
             }
             auto body = block({NQumir::MakeIntrusive<TReturnExpr>(loc, std::move(resultExpr))});
@@ -3678,7 +3678,7 @@ std::vector<NQumir::NAst::TExprPtr> GenReducerFunDecls(
                 accumulate = NQumir::MakeIntrusive<TIfExpr>(loc, binary(">", valueF, prevF),
                     block({storeSlot("buf", ident("value"))}), nullptr);
             } else {
-                throw std::invalid_argument(
+                throw std::logic_error(
                     "GenReducerFunDecls: unsupported float aggregate: " + func);
             }
         } else if (func == "sum") {
@@ -3692,7 +3692,7 @@ std::vector<NQumir::NAst::TExprPtr> GenReducerFunDecls(
                 binary(">", ident("value"), slotOf("buf")),
                 block({storeSlot("buf", ident("value"))}), nullptr);
         } else {
-            throw std::invalid_argument(
+            throw std::logic_error(
                 "GenReducerFunDecls: unknown aggregate function: " + func);
         }
         auto seedOrAccumulate = NQumir::MakeIntrusive<TIfExpr>(loc,
