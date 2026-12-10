@@ -212,15 +212,15 @@ TEST(SqlParser, CreateOrReplaceExternalFunction) {
     ASSERT_TRUE(external);
     EXPECT_TRUE(external.Cast()->Replace);
     EXPECT_EQ(external.Cast()->ModuleName, "orbital");
-    ASSERT_TRUE(external.Cast()->Func);
-    EXPECT_EQ(external.Cast()->Func->Name, "orbit_position");
-    EXPECT_EQ(external.Cast()->Func->MangledName, "orbit_position");
-    ASSERT_EQ(external.Cast()->Func->Params.size(), 2u);
-    EXPECT_EQ(external.Cast()->Func->Params[0]->Name, "a");
-    EXPECT_EQ(external.Cast()->Func->Params[1]->Name, "__external_arg_1");
+    ASSERT_TRUE(external.Cast()->Func());
+    EXPECT_EQ(external.Cast()->Func()->Name, "orbit_position");
+    EXPECT_EQ(external.Cast()->Func()->MangledName, "orbit_position");
+    ASSERT_EQ(external.Cast()->Func()->Params.size(), 2u);
+    EXPECT_EQ(external.Cast()->Func()->Params[0]->Name, "a");
+    EXPECT_EQ(external.Cast()->Func()->Params[1]->Name, "__external_arg_1");
 
     auto returnType = NQumir::NAst::TMaybeType<NQumir::NAst::TStructType>(
-        external.Cast()->Func->RetType);
+        external.Cast()->Func()->RetType);
     ASSERT_TRUE(returnType);
     ASSERT_EQ(returnType.Cast()->Fields.size(), 3u);
     EXPECT_EQ(returnType.Cast()->Fields[0].first, "field1");
@@ -241,11 +241,11 @@ TEST(SqlParser, CreateExternalFunctionWithScalarReturn) {
     ASSERT_TRUE(external);
     EXPECT_FALSE(external.Cast()->Replace);
     EXPECT_EQ(external.Cast()->ModuleName, "orbital");
-    ASSERT_TRUE(external.Cast()->Func);
-    EXPECT_EQ(external.Cast()->Func->Name, "orbit_distance");
-    EXPECT_EQ(external.Cast()->Func->MangledName, "orbit_distance");
+    ASSERT_TRUE(external.Cast()->Func());
+    EXPECT_EQ(external.Cast()->Func()->Name, "orbit_distance");
+    EXPECT_EQ(external.Cast()->Func()->MangledName, "orbit_distance");
     EXPECT_TRUE(NQumir::NAst::TMaybeType<NQumir::NAst::TFloatType>(
-        external.Cast()->Func->RetType));
+        external.Cast()->Func()->RetType));
 }
 
 TEST(SqlParser, ParseAllExternalModuleFunctionAndQuery) {

@@ -876,7 +876,7 @@ std::expected<std::monostate, TError> TExternalModuleCatalog::Apply(
     const NSql::TSqlExternalFunction& definition)
 {
     std::lock_guard lock(Mutex_);
-    if (!definition.Func) {
+    if (!definition.Func()) {
         return std::unexpected(TError("external function declaration is empty"));
     }
     auto targetModule = State_->Modules.find(definition.ModuleName);
@@ -889,7 +889,7 @@ std::expected<std::monostate, TError> TExternalModuleCatalog::Apply(
             "CREATE FUNCTION is not required for `" +
             targetModule->second->Language + "' modules"));
     }
-    const std::string key = FunctionKey(*definition.Func);
+    const std::string key = FunctionKey(*definition.Func());
 
     std::optional<std::string> oldModule;
     for (const auto& [moduleName, module] : State_->Modules) {
@@ -912,7 +912,7 @@ std::expected<std::monostate, TError> TExternalModuleCatalog::Apply(
     }
     auto targetCopy = CloneModule(next->Modules.at(definition.ModuleName), true);
     targetCopy->FunctionKeys.insert(key);
-    targetCopy->Declarations[key] = DeclarationText(*definition.Func);
+    targetCopy->Declarations[key] = DeclarationText(*definition.Func());
     next->Modules[definition.ModuleName] = std::move(targetCopy);
     State_ = std::move(next);
     return std::monostate{};

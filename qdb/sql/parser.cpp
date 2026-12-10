@@ -929,7 +929,7 @@ TAstTask<TSqlExternalFunction> create_function_stmt(TParserContext& ctx) {
 
     auto result = MakeSql<TSqlExternalFunction>(replace);
     result->ModuleName = std::move(*moduleName);
-    result->Func = std::move(function);
+    result->Func() = std::move(function);
     co_return result;
 }
 
