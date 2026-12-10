@@ -47,7 +47,6 @@ struct IOperator : NQumir::NAst::TExpr {
     std::vector<TRuntimeFilterUseSpec> RuntimeFilterUses;
 
     virtual std::string_view RelName() const = 0;
-    void Accept(NQumir::NAst::IVisitor& visitor) override { visitor.VisitOtherwise(*this); }
 
     // Columns referenced in this node's own keys and expressions, in the order
     // they appear. Excludes what input operators produce - only own references.

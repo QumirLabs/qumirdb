@@ -453,10 +453,6 @@ struct TWindowExpr : NQumir::NAst::TExpr {
     std::span<NQumir::NAst::TExprPtr> MutableChildren() override {
         return Operands;
     }
-
-    void Accept(NQumir::NAst::IVisitor& visitor) override {
-        visitor.VisitOtherwise(*this);
-    }
 };
 
 struct TSqlRollUp : TSqlChildren<TSqlNode, TClauseSlots<0>, TExprSlots<1>> {
@@ -646,7 +642,7 @@ struct TSqlExternalFunction : TSqlChildren<TSqlNode, TClauseSlots<0>, TExprSlots
 };
 
 // A subquery used inside an expression. Bridges a SQL query into the Qumir
-// expression tree; visitors handle it through IVisitor::VisitOtherwise.
+// expression tree.
 struct TSubqueryExpr : NQumir::NAst::TExpr {
     static constexpr NQumir::NAst::TExprNodeId NodeId{"Subquery"};
 
@@ -672,10 +668,6 @@ struct TSubqueryExpr : NQumir::NAst::TExpr {
 
     std::span<NQumir::NAst::TExprPtr> MutableChildren() override {
         return { &Operand, Operand ? 1u : 0u };
-    }
-
-    void Accept(NQumir::NAst::IVisitor& visitor) override {
-        visitor.VisitOtherwise(*this);
     }
 };
 
