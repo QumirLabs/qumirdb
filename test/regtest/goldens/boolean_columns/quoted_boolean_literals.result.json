@@ -1,0 +1,10 @@
+{
+  "schema": "<struct (x i64) (yes bool) (listed <named Nullable [bool]>)>",
+  "rows": [
+    ["1", true, true],
+    ["5", true, true],
+    ["7", true, true],
+    ["11", true, true],
+    ["13", true, true]
+  ]
+}

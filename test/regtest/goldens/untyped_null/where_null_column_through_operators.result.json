@@ -1,0 +1,10 @@
+{
+  "schema": "<struct (q string) (id i64)>",
+  "rows": [
+    ["cte", "1"],
+    ["distinct", "1"],
+    ["group", "1"],
+    ["limit", "1"],
+    ["union", "1"]
+  ]
+}

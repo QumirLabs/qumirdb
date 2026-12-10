@@ -1,0 +1,2 @@
+Error: function substr(BIGINT, BIGINT, BIGINT) does not exist @ Line: 1, Byte: 23, Column: 23
+

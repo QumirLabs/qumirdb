@@ -1,0 +1,7 @@
+sort [x asc]
+└─ project (x, yes, listed)
+   └─ join inner [b.x = a.x] emit-filter 1 from right
+      ├─ filter (!= |b.n| #f) use-filter 1 keys=[b.x]
+      │  └─ source t AS b row-groups (!= |b.n| #f)
+      └─ filter (&& (< |a.x| 16) (== |a.b| #t))
+         └─ source t AS a row-groups (&& (== |a.b| #t) (< |a.x| 16))

@@ -1,0 +1,34 @@
+sort [q asc, id asc]
+└─ union-all
+   ├─ project (q, id)
+   │  └─ project (d.id)
+   │     └─ aggregate keys=[x, id]
+   │        └─ project (x, id)
+   │           └─ filter (|| (< |t.id| 2) (== (call qdb_sql_null) (cast "a" <named StringView>)))
+   │              └─ source t AS t row-groups (|| (< |t.id| 2) (== (call qdb_sql_null) (cast "a" <named StringView>)))
+   ├─ project (col0, id)
+   │  └─ project (g.id)
+   │     └─ aggregate keys=[gb_0, t_1.id]
+   │        └─ project (gb_0, t_1.id)
+   │           └─ filter (|| (< |t_1.id| 2) (== (call qdb_sql_null) (cast "a" <named StringView>)))
+   │              └─ source t AS t_1 row-groups (|| (< |t_1.id| 2) (== (call qdb_sql_null) (cast "a" <named StringView>)))
+   ├─ project (col0, id)
+   │  └─ project (l.id)
+   │     └─ filter (|| (< id 2) (== x (cast "a" <named StringView>)))
+   │        └─ top-sort [id asc] limit 3
+   │           └─ project (x, id)
+   │              └─ source t AS t_2
+   ├─ project (col0, id)
+   │  └─ project (c.id)
+   │     └─ filter (|| (< id 2) (call qdb_in_list x (cast "a" <named StringView>) (cast "b" <named StringView>)))
+   │        └─ project (x, id)
+   │           └─ source t AS t
+   └─ project (col0, id)
+      └─ project (u.id)
+         └─ union-all
+            ├─ project (x, id)
+            │  └─ filter (|| (< |t_3.id| 2) (== (call qdb_sql_null) (cast "a" <named StringView>)))
+            │     └─ source t AS t_3 row-groups (|| (< |t_3.id| 2) (== (call qdb_sql_null) (cast "a" <named StringView>)))
+            └─ project (col0, col1)
+               └─ filter (|| (< 9 2) (== (call qdb_sql_null) (cast "a" <named StringView>)))
+                  └─ one-row

@@ -116,10 +116,17 @@ std::string SqlTypeName(const TTypePtr& type) {
     }
     const TTypePtr plain = UnwrapNamedValueType(value);
     if (auto integer = TMaybeType<TIntegerType>(plain)) {
-        return integer.Cast()->BitWidth() == 64 ? "BIGINT" : "INTEGER";
+        const auto bits = integer.Cast()->BitWidth();
+        return bits == 64 ? "BIGINT" : bits == 16 ? "SMALLINT" : "INTEGER";
     }
     if (auto floating = TMaybeType<TFloatType>(plain)) {
         return floating.Cast()->Width == TFloatType::F32 ? "REAL" : "DOUBLE";
+    }
+    if (TMaybeType<TBoolType>(plain)) {
+        return "BOOLEAN";
+    }
+    if (TMaybeType<TStringType>(plain) || IsDictStringValueType(plain)) {
+        return "VARCHAR";
     }
     return TypeDiagnosticName(value);
 }

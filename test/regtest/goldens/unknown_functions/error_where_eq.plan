@@ -1,3 +1,2 @@
-project (k)
-└─ filter (== (call nosuchfn |ta.k|) 1)
-   └─ source ta AS ta row-groups (== (call nosuchfn |ta.k|) 1)
+Error: unknown function: nosuchfn @ Line: 1, Byte: 24, Column: 24
+

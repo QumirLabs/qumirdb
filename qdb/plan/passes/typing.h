@@ -40,10 +40,10 @@ void CoerceSetOpBranches(
 void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root);
 
 // PostgreSQL gives a quoted literal the type of the operand it is compared with; the parser
-// types it VARCHAR. A string literal compared with a DATE, an IN-list item of a DATE, or a
-// string literal cast to DATE becomes its DATE constant, so estimates and kernels see a
-// constant, not a string parsed per row. An invalid date is a planning error, as in
-// PostgreSQL. Run after AnnotateTypes.
+// types it VARCHAR. A string literal compared with a DATE or a BOOLEAN, an IN-list item of
+// one, or a string literal cast to DATE becomes its constant, so estimates and kernels see
+// a constant, not a string parsed per row. Run after AnnotateTypes, which reports invalid
+// text, as PostgreSQL does.
 void CoerceStringLiterals(
     NQumir::NAst::TTypeFactory& types,
     const TOperatorPtr& root,

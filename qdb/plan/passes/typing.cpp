@@ -22,7 +22,10 @@
 #include <qumir/parser/type.h>
 
 #include <algorithm>
+#include <functional>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -140,6 +143,95 @@ void RequireInputColumns(const TOperatorPtr& op) {
     }
 }
 
+// A join filter reads the columns of both inputs.
+const TStructType* JoinFilterSchema(NQumir::NAst::TTypeFactory& types, const TJoinOperator& join) {
+    auto fields = join.Left()->OutputColumns()->Fields;
+    const auto& right = join.Right()->OutputColumns()->Fields;
+    fields.insert(fields.end(), right.begin(), right.end());
+    return types.MakeStruct(std::move(fields));
+}
+
+TTypePtr ColumnType(const TOperatorPtr& input, const std::string& column) {
+    for (const auto& [name, type] : static_cast<const TStructType*>(input->OutputColumns())->Fields) {
+        if (name == column) {
+            return type;
+        }
+    }
+    return nullptr;
+}
+
+using TVisitedColumns = std::set<std::pair<const IOperator*, std::string>>;
+
+// Calls `visit` with each expression that computes `column` in the rows of `op`, one per
+// UNION ALL branch, through the renaming projections and the operators that pass an input
+// column on; with null where no projection computes it. Stops, returning false, as soon as
+// `visit` does. A column met again, as in a chain of CTEs that each unite the previous one
+// with itself, is not walked again: its definitions were visited and passed.
+bool VisitDefinitions(
+    const TOperatorPtr& op,
+    const std::string& column,
+    const std::function<bool(const TExprPtr&)>& visit,
+    TVisitedColumns& visited)
+{
+    if (!visited.emplace(op.Get(), column).second) {
+        return true;
+    }
+    if (auto project = TMaybeOp<TProjectOperator>(op)) {
+        for (const auto& projection : project.Cast()->Projections()) {
+            if (projection.Name != column) {
+                continue;
+            }
+            auto ident = TMaybeNode<TIdentExpr>(projection.Expression);
+            return ident
+                ? VisitDefinitions(project.Cast()->Input(), ident.Cast()->Name, visit, visited)
+                : visit(projection.Expression);
+        }
+    } else if (TMaybeOp<TUnionAllOperator>(op)) {
+        const auto& fields = op->OutputColumns()->Fields;
+        const auto position = std::ranges::find(fields, column, [](const auto& field) { return field.first; })
+            - fields.begin();
+        return std::ranges::all_of(op->Inputs(), [&](const TOperatorPtr& input) {
+            return VisitDefinitions(input, input->OutputColumns()->Fields[position].first, visit, visited);
+        });
+    } else if (auto cte = TMaybeOp<TCteRef>(op)) {
+        return VisitDefinitions(cte.Cast()->Def()->Plan, column, visit, visited);
+    } else if (auto aggregate = TMaybeOp<TAggregateOperator>(op);
+        !aggregate || std::ranges::contains(aggregate.Cast()->GroupKeys(), column))
+    {
+        // Joins, filters, sorts, limits, windows and group keys keep the name of an input column.
+        for (const auto& input : op->Inputs()) {
+            if (ColumnType(input, column)) {
+                return VisitDefinitions(input, column, visit, visited);
+            }
+        }
+    }
+    return visit(nullptr);
+}
+
+// The expression that computes `column` in the rows of `op`, or null: also for a column
+// of a UNION ALL whose branches compute it apart.
+TExprPtr DefiningExpression(const TOperatorPtr& op, const std::string& column) {
+    std::vector<TExprPtr> definitions;
+    TVisitedColumns visited;
+    VisitDefinitions(op, column, [&](const TExprPtr& definition) {
+        definitions.push_back(definition);
+        return definitions.size() == 1;
+    }, visited);
+    return definitions.size() == 1 ? definitions.front() : nullptr;
+}
+
+// `context` for expressions over the rows of `input`.
+NKernel::TAnnotationContext InputContext(const NKernel::TAnnotationContext& context, const TOperatorPtr& input) {
+    auto result = context;
+    result.IsNullColumn = [input](const std::string& column) {
+        TVisitedColumns visited;
+        return VisitDefinitions(input, column, [](const TExprPtr& definition) {
+            return definition && NKernel::IsNullOnly(definition);
+        }, visited);
+    };
+    return result;
+}
+
 // Which output columns of a UNION branch are untyped NULLs: a projected expression that
 // derives from bare NULLs only (see NKernel::IsUntypedNullValue).
 std::vector<bool> UntypedNullColumns(
@@ -225,6 +317,11 @@ void AnnotateOperatorType(
 
     if (auto maybe = TMaybeOp<TFilterOperator>(root)) {
         auto schema = maybe.Cast()->Input()->OutputColumns();
+        // Typing the predicate reports its operand type errors before a pass moves it.
+        if (schema) {
+            NKernel::AnnotateExprType(
+                types, maybe.Cast()->Predicate(), *schema, InputContext(context, maybe.Cast()->Input()));
+        }
         root->Type = types.MakeFunction(
             std::vector<TTypePtr>{schema},
             schema);
@@ -275,6 +372,7 @@ void AnnotateOperatorType(
         auto&& inputStruct = proj->Input()->OutputColumns();
         std::vector<std::pair<std::string, TTypePtr>> outFields;
         if (inputStruct) {
+            const auto inputContext = InputContext(context, proj->Input());
             for (auto& spec : proj->MutableProjections()) {
                 TTypePtr fieldType = nullptr;
                 if (auto ident = TMaybeNode<TIdentExpr>(spec.Expression)) {
@@ -284,7 +382,7 @@ void AnnotateOperatorType(
                 } else {
                     // Computed column: rule-based SQL type inference (no rewrite).
                     fieldType = NKernel::AnnotateExprType(
-                        types, spec.Expression, *inputStruct, context);
+                        types, spec.Expression, *inputStruct, inputContext);
                 }
                 auto structType = TMaybeType<TStructType>(
                     UnwrapNamedValueType(UnwrapNullableType(fieldType)));
@@ -372,6 +470,10 @@ void AnnotateOperatorType(
         auto join = maybe.Cast();
         auto leftSchema = join->Left()->OutputColumns();
         auto rightSchema = join->Right()->OutputColumns();
+        if (join->Filter() && leftSchema && rightSchema) {
+            NKernel::AnnotateExprType(
+                types, join->Filter(), *JoinFilterSchema(types, *join), InputContext(context, root));
+        }
         auto output = ComputeJoinOutputType(types, leftSchema, rightSchema, join->JoinType());
         root->Type = types.MakeFunction(
             std::vector<TTypePtr>{leftSchema, rightSchema},
@@ -510,15 +612,6 @@ TOperatorPtr AddCastedKey(
     return NQumir::MakeIntrusive<TProjectOperator>(types, input, std::move(projections));
 }
 
-TTypePtr ColumnType(const TOperatorPtr& input, const std::string& column) {
-    for (const auto& [name, type] : static_cast<const TStructType*>(input->OutputColumns())->Fields) {
-        if (name == column) {
-            return type;
-        }
-    }
-    return nullptr;
-}
-
 // Decimal digits an integer type needs, so that it fits DECIMAL(digits, 0).
 int32_t IntegerDecimalDigits(const TIntegerType& type) {
     switch (type.BitWidth()) {
@@ -570,31 +663,6 @@ TTypePtr CommonKeyType(NQumir::NAst::TTypeFactory& types, const TTypePtr& left, 
             " have no common DECIMAL type within " + std::to_string(MaxDecimalPrecision) + " digits");
     }
     return MakeDecimalType(types, {integerDigits + scale, scale});
-}
-
-// The expression that computes `column` in the rows of `op`, through the joins, filters
-// and renaming projections that pass it on; null for a column no projection computes.
-TExprPtr DefiningExpression(const TOperatorPtr& op, const std::string& column) {
-    if (auto maybeJoin = TMaybeOp<TJoinOperator>(op)) {
-        auto join = maybeJoin.Cast();
-        return DefiningExpression(ColumnType(join->Left(), column) ? join->Left() : join->Right(), column);
-    }
-    if (auto maybeFilter = TMaybeOp<TFilterOperator>(op)) {
-        return DefiningExpression(maybeFilter.Cast()->Input(), column);
-    }
-    if (auto maybeProject = TMaybeOp<TProjectOperator>(op)) {
-        auto project = maybeProject.Cast();
-        for (const auto& projection : project->Projections()) {
-            if (projection.Name != column) {
-                continue;
-            }
-            if (auto ident = TMaybeNode<TIdentExpr>(projection.Expression)) {
-                return DefiningExpression(project->Input(), ident.Cast()->Name);
-            }
-            return projection.Expression;
-        }
-    }
-    return nullptr;
 }
 
 // The integer that holds the day count of a DATE key or of a TIMESTAMP key, else null.
@@ -718,26 +786,15 @@ void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root, size_
     }
 }
 
-// The literal the parser writes for a quoted string; a CAST to VARCHAR is typed and stays one.
-const TStringLiteralExpr* QuotedLiteral(const TExprPtr& expr) {
-    auto cast = TMaybeNode<TCastExpr>(expr);
-    if (!cast) {
-        return nullptr;
+// AnnotateTypes has checked the text of every literal read as a constant.
+void ReplaceWithConstant(TExprPtr& expr, std::expected<TExprPtr, std::string> constant) {
+    if (!constant) {
+        throw std::logic_error("unchecked literal: " + constant.error());
     }
-    auto target = TMaybeType<TNamedType>(cast.Cast()->Type);
-    auto literal = TMaybeNode<TStringLiteralExpr>(cast.Cast()->Operand);
-    return target && target.Cast()->Name == "StringView" && literal ? literal.Cast() : nullptr;
+    expr = std::move(*constant);
 }
 
-void ReplaceWithDate(NQumir::NAst::TTypeFactory& types, TExprPtr& expr, const TStringLiteralExpr& literal) {
-    auto date = ParseDateLiteral(types, expr->Location, literal.Value);
-    if (!date) {
-        throw NQumir::TError(expr->Location, date.error());
-    }
-    expr = std::move(*date);
-}
-
-void CoerceToDate(
+void CoerceQuotedLiteral(
     NQumir::NAst::TTypeFactory& types,
     TExprPtr& operand,
     const TExprPtr& other,
@@ -745,8 +802,14 @@ void CoerceToDate(
     const NKernel::TAnnotationContext& context)
 {
     const auto* literal = QuotedLiteral(operand);
-    if (literal && IsDateType(NKernel::AnnotateExprType(types, other, schema, context))) {
-        ReplaceWithDate(types, operand, *literal);
+    if (!literal) {
+        return;
+    }
+    const auto type = UnwrapNullableType(NKernel::AnnotateExprType(types, other, schema, context));
+    if (IsDateType(type)) {
+        ReplaceWithConstant(operand, ParseDateLiteral(types, operand->Location, literal->Value));
+    } else if (TMaybeType<TBoolType>(type)) {
+        ReplaceWithConstant(operand, ParseBoolLiteral(types, operand->Location, literal->Value));
     }
 }
 
@@ -766,7 +829,7 @@ void CoerceStringLiterals(
         auto target = TMaybeType<TNamedType>(cast.Cast()->Type);
         const auto* literal = QuotedLiteral(cast.Cast()->Operand);
         if (target && target.Cast()->Name == "DATE" && literal) {
-            ReplaceWithDate(types, expr, *literal);
+            ReplaceWithConstant(expr, ParseDateLiteral(types, expr->Location, literal->Value));
         }
         return;
     }
@@ -774,8 +837,8 @@ void CoerceStringLiterals(
         auto binary = maybeBinary.Cast();
         const TOperator op = binary->Operator;
         if (op == "=="_op || op == "!="_op || op == "<"_op || op == "<="_op || op == ">"_op || op == ">="_op) {
-            CoerceToDate(types, binary->Left(), binary->Right(), schema, context);
-            CoerceToDate(types, binary->Right(), binary->Left(), schema, context);
+            CoerceQuotedLiteral(types, binary->Left(), binary->Right(), schema, context);
+            CoerceQuotedLiteral(types, binary->Right(), binary->Left(), schema, context);
         }
         return;
     }
@@ -787,17 +850,9 @@ void CoerceStringLiterals(
     if (callee && callee.Cast()->Name == "qdb_in_list") {
         auto args = call.Cast()->Args();
         for (size_t i = 1; i < args.size(); ++i) {
-            CoerceToDate(types, args[i], args[0], schema, context);
+            CoerceQuotedLiteral(types, args[i], args[0], schema, context);
         }
     }
-}
-
-// A join filter reads the columns of both inputs.
-const TStructType* JoinFilterSchema(NQumir::NAst::TTypeFactory& types, const TJoinOperator& join) {
-    auto fields = join.Left()->OutputColumns()->Fields;
-    const auto& right = join.Right()->OutputColumns()->Fields;
-    fields.insert(fields.end(), right.begin(), right.end());
-    return types.MakeStruct(std::move(fields));
 }
 
 } // namespace

@@ -6,6 +6,7 @@
 #include <qumir/parser/ast.h>
 #include <qumir/parser/type.h>
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -38,6 +39,12 @@ public:
     // The return type of a qumirdb.oz function, or null for an unknown name.
     NQumir::NAst::TTypePtr QumirdbReturnType(const std::string& name);
 
+    // The return type of a call of the qumirdb.oz function `name` on `argTypes`, as the
+    // annotator that compiles kernels resolves its overload; null when none takes them.
+    NQumir::NAst::TTypePtr ResolveQumirdbCall(
+        const std::string& name,
+        const std::vector<NQumir::NAst::TTypePtr>& argTypes);
+
 private:
     struct TImpl;
     std::shared_ptr<TImpl> Impl_;
@@ -51,6 +58,9 @@ struct TAnnotationContext {
     std::shared_ptr<TQueryModules> Modules;
     // sql:max_nesting, which also bounds the trees the expansions build.
     size_t MaxNesting = DefaultMaxNesting;
+    // Whether an input column holds only an untyped NULL (`SELECT NULL AS x` below), which
+    // is typed INTEGER; a quoted literal beside it is not read as a date. Unset: none does.
+    std::function<bool(const std::string&)> IsNullColumn;
 };
 
 // The context of a query whose factory `types` is a child of `base`.
@@ -128,6 +138,9 @@ std::pair<NQumir::NAst::TExprPtr, NQumir::NAst::TTypePtr> ExpandKernelExpr(
     const NQumir::NAst::TExprPtr& expr,
     const NQumir::NAst::TStructType& inputType,
     const TAnnotationContext& annotation);
+
+// Whether every value of `expr` derives from bare NULLs (`NULL`, `CASE WHEN c THEN NULL END`).
+bool IsNullOnly(const NQumir::NAst::TExprPtr& expr);
 
 // Whether `expr` is an untyped NULL value (`NULL`, `CASE WHEN c THEN NULL END`): AnnotateExprType
 // types it NULL[INTEGER] only because nothing else gives it a type. A UNION takes the type of
