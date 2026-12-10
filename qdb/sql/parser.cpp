@@ -449,8 +449,8 @@ const TCteScope* FindCte(const TCteScope* ctes, const std::vector<std::string>& 
 // A walk item is a clause node or an expression node, with its depth and the CTEs it sees.
 // The root of a CTE body opens a measurement that an item without a node closes.
 struct TDepthItem {
-    const TSqlNode* Clause = nullptr;
-    const NQumir::NAst::TExpr* Expr = nullptr;
+    TSqlNode* Clause = nullptr;
+    NQumir::NAst::TExpr* Expr = nullptr;
     size_t Depth = 0;
     const TCteScope* Ctes = nullptr;
     bool OpensCte = false;
@@ -462,7 +462,7 @@ struct TDepthItem {
 // them. The binder inlines a CTE where it is read, so a reference counts the levels of
 // the CTE's body, as a subquery written there would; each body is measured once, where
 // it is defined. A clause node has no location of its own.
-std::optional<TLocation> FindTooDeep(const TSqlNode& statement, const TLocation& clauseLocation) {
+std::optional<TLocation> FindTooDeep(TSqlNode& statement, const TLocation& clauseLocation) {
     std::vector<TDepthItem> stack;
     stack.push_back({.Clause = &statement, .Depth = 1});
     std::deque<TCteScope> scopes;
@@ -495,21 +495,21 @@ std::optional<TLocation> FindTooDeep(const TSqlNode& statement, const TLocation&
         peak = std::max(peak, item.Depth);
         const size_t depth = item.Depth + 1;
         if (!item.Expr) {
-            if (item.Clause->Kind == TSqlTableName::NodeId) {
-                const auto& table = static_cast<const TSqlTableName&>(*item.Clause);
-                if (const auto* cte = FindCte(item.Ctes, table.Name)) {
+            if (auto maybeTable = TMaybeNode<TSqlTableName>(item.Clause)) {
+                const auto* table = maybeTable.Cast();
+                if (const auto* cte = FindCte(item.Ctes, table->Name)) {
                     const size_t reach = item.Depth + cte->Height;
                     if (reach > MaxNesting) {
-                        return table.Location;
+                        return table->Location;
                     }
                     peak = std::max(peak, reach);
                 }
             }
             const TCteScope* ctes = item.Ctes;
             const TSqlWithClause* with = nullptr;
-            std::vector<std::pair<const TSqlQuery*, TCteScope*>> bodies;
-            if (item.Clause->Kind == TSqlQuery::NodeId) {
-                with = static_cast<const TSqlQuery&>(*item.Clause).WithClause();
+            std::vector<std::pair<TSqlQuery*, TCteScope*>> bodies;
+            if (auto maybeQuery = TMaybeNode<TSqlQuery>(item.Clause)) {
+                with = maybeQuery.Cast()->WithClause();
             }
             if (with) {
                 for (const auto* cte : with->Ctes()) {
@@ -539,10 +539,10 @@ std::optional<TLocation> FindTooDeep(const TSqlNode& statement, const TLocation&
         }
         pushExprs(item.Expr->Children(), depth, item.Ctes);
         // The only bridge from an expression back into SQL clauses.
-        if (item.Expr->Kind == TSubqueryExpr::NodeId) {
-            const auto& subquery = static_cast<const TSubqueryExpr&>(*item.Expr);
-            if (subquery.Query) {
-                stack.push_back({.Clause = subquery.Query.Get(), .Depth = depth, .Ctes = item.Ctes});
+        if (auto maybeSubquery = NQumir::NAst::TMaybeNode<TSubqueryExpr>(item.Expr)) {
+            const auto* subquery = maybeSubquery.Cast();
+            if (subquery->Query) {
+                stack.push_back({.Clause = subquery->Query.Get(), .Depth = depth, .Ctes = item.Ctes});
             }
         }
     }
