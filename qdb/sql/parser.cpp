@@ -480,11 +480,12 @@ bool IsKeyword(const TToken& tok, const std::string& kw) {
     return tok.Type == TToken::Keyword && tok.Name == kw;
 }
 
-std::string ToLowerStr(std::string s) {
-    for (auto& c : s) {
-        c = std::tolower(c);
+std::string ToLowerStr(const std::string& s) {
+    std::string lower = s;
+    for (auto& c : lower) {
+        c = std::tolower(static_cast<unsigned char>(c));
     }
-    return s;
+    return lower;
 }
 
 bool IsWord(const TToken& tok, const std::string& word) {
