@@ -6,7 +6,6 @@
 #include <array>
 #include <ranges>
 #include <span>
-#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -21,6 +20,9 @@ using TSqlNodePtr = NQumir::TIntrusivePtr<TSqlNode>;
 template <class T>
 using TSqlPtr = NQumir::TIntrusivePtr<T>;
 
+// A node kind: up to 8 bytes of a name packed into an integer, as NAst::TExprNodeId.
+using TSqlNodeId = NQumir::NAst::TOperator;
+
 // Users create nodes only through MakeSql, so the pointer type is spelled here alone.
 template <class T, class... TArgs>
 TSqlPtr<T> MakeSql(TArgs&&... args) {
@@ -31,10 +33,13 @@ TSqlPtr<T> MakeSql(TArgs&&... args) {
 // them as spans, here two: clause nodes and expressions. An absent optional child
 // is a null slot.
 struct TSqlNode : NQumir::TRefCounted<TSqlNode> {
+    TSqlNodeId Kind;
+
+    explicit TSqlNode(TSqlNodeId kind)
+        : Kind(kind)
+    {}
+
     virtual ~TSqlNode() = default;
-    // Identifies the concrete node for TMaybeNode; defaults to "" for nodes
-    // that are never downcast to.
-    virtual std::string_view NodeName() const { return {}; }
 
     // A holder only groups children of its parent, such as the items of a select
     // list, so it is no level of the tree that the nesting limit bounds.
@@ -52,11 +57,11 @@ struct TSqlNode : NQumir::TRefCounted<TSqlNode> {
 };
 
 // Non-owning view of a node as kind T, or null, in the style of NAst::TMaybeNode:
-// it succeeds only when the node's NodeName() matches T::NodeId.
+// it succeeds only when the node's Kind is T::NodeId.
 template <class T>
 struct TMaybeNode {
     TMaybeNode(TSqlNode* node)
-        : Node(node && std::string_view(T::NodeId) == node->NodeName()
+        : Node(node && T::NodeId == node->Kind
             ? static_cast<T*>(node)
             : nullptr)
     {}
@@ -89,8 +94,14 @@ using TClauseList = std::vector<TSqlNodePtr>;
 template <size_t N>
 using TExprSlots = std::array<NQumir::NAst::TExprPtr, N>;
 
-template <class TBase, class TClauseStorage, class TExprStorage>
+// Every concrete node derives from TSqlChildren and names itself as TNode, so its
+// NodeId becomes its Kind.
+template <class TNode, class TBase, class TClauseStorage, class TExprStorage>
 struct TSqlChildren : TBase {
+    TSqlChildren()
+        : TBase(TNode::NodeId)
+    {}
+
     TClauseStorage ClauseChildren{};
     TExprStorage ExprChildren{};
 
@@ -103,8 +114,8 @@ struct TSqlChildren : TBase {
     }
 };
 
-template <class TClauseStorage, class TExprStorage>
-struct TSqlHolder : TSqlChildren<TSqlNode, TClauseStorage, TExprStorage> {
+template <class TNode, class TClauseStorage, class TExprStorage>
+struct TSqlHolder : TSqlChildren<TNode, TSqlNode, TClauseStorage, TExprStorage> {
     bool IsHolder() const override {
         return true;
     }
@@ -159,7 +170,9 @@ enum ESetQuantifier {
 struct TIdentList;
 struct TSqlQuery;
 
-struct TSqlCte : TSqlHolder<TClauseSlots<2>, TExprSlots<0>> {
+struct TSqlCte : TSqlHolder<TSqlCte, TClauseSlots<2>, TExprSlots<0>> {
+    static constexpr TSqlNodeId NodeId{"Cte"};
+
     std::string Name;
 
     // optional column name list
@@ -172,7 +185,9 @@ struct TSqlCte : TSqlHolder<TClauseSlots<2>, TExprSlots<0>> {
     }
 };
 
-struct TSqlWithClause : TSqlHolder<TClauseList, TExprSlots<0>> {
+struct TSqlWithClause : TSqlHolder<TSqlWithClause, TClauseList, TExprSlots<0>> {
+    static constexpr TSqlNodeId NodeId{"With"};
+
     bool Recursive = false;
 
     auto Ctes(this auto& self) {
@@ -180,7 +195,9 @@ struct TSqlWithClause : TSqlHolder<TClauseList, TExprSlots<0>> {
     }
 };
 
-struct TSqlOrderItem : TSqlHolder<TClauseSlots<0>, TExprSlots<1>> {
+struct TSqlOrderItem : TSqlHolder<TSqlOrderItem, TClauseSlots<0>, TExprSlots<1>> {
+    static constexpr TSqlNodeId NodeId{"OrdItem"};
+
     bool Desc = false;
 
     enum class ENullOrder {
@@ -195,13 +212,17 @@ struct TSqlOrderItem : TSqlHolder<TClauseSlots<0>, TExprSlots<1>> {
     }
 };
 
-struct TSqlOrder : TSqlHolder<TClauseList, TExprSlots<0>> {
+struct TSqlOrder : TSqlHolder<TSqlOrder, TClauseList, TExprSlots<0>> {
+    static constexpr TSqlNodeId NodeId{"Order"};
+
     auto Items(this auto& self) {
         return ListAs<TSqlOrderItem>(self.ClauseChildren);
     }
 };
 
-struct TSqlSelectItem : TSqlHolder<TClauseSlots<0>, TExprSlots<1>> {
+struct TSqlSelectItem : TSqlHolder<TSqlSelectItem, TClauseSlots<0>, TExprSlots<1>> {
+    static constexpr TSqlNodeId NodeId{"SelItem"};
+
     std::optional<std::string> Alias;
     // PostgreSQL-style aliases for fields flattened from a struct expression:
     // `SELECT expression AS (x, y, z)`.
@@ -218,19 +239,19 @@ struct TSqlSelectItem : TSqlHolder<TClauseSlots<0>, TExprSlots<1>> {
 };
 
 struct TSqlTableRef : TSqlNode {
+    using TSqlNode::TSqlNode;
+
     std::optional<std::string> Alias;
 };
 
-struct TSqlTableName : TSqlTableRef {
-    static constexpr const char* NodeId = "TableName";
-    std::string_view NodeName() const override { return NodeId; }
+struct TSqlTableName : TSqlChildren<TSqlTableName, TSqlTableRef, TClauseSlots<0>, TExprSlots<0>> {
+    static constexpr TSqlNodeId NodeId{"TblName"};
 
     std::vector<std::string> Name; // schema.table
 };
 
-struct TSqlSubqueryTable : TSqlChildren<TSqlTableRef, TClauseSlots<2>, TExprSlots<0>> {
-    static constexpr const char* NodeId = "SubqueryTable";
-    std::string_view NodeName() const override { return NodeId; }
+struct TSqlSubqueryTable : TSqlChildren<TSqlSubqueryTable, TSqlTableRef, TClauseSlots<2>, TExprSlots<0>> {
+    static constexpr TSqlNodeId NodeId{"SubqTbl"};
 
     auto Query(this auto& self) {
         return SlotAs<TSqlQuery>(self.ClauseChildren[0]);
@@ -252,11 +273,15 @@ enum class ESqlJoinType {
     Cross,
 };
 
-struct TIdentList : TSqlNode {
+struct TIdentList : TSqlChildren<TIdentList, TSqlNode, TClauseSlots<0>, TExprSlots<0>> {
+    static constexpr TSqlNodeId NodeId{"Idents"};
+
     std::vector<std::string> Items;
 };
 
-struct TJoinCondition : TSqlHolder<TClauseSlots<1>, TExprSlots<1>> {
+struct TJoinCondition : TSqlHolder<TJoinCondition, TClauseSlots<1>, TExprSlots<1>> {
+    static constexpr TSqlNodeId NodeId{"JoinCond"};
+
     auto UsingColumns(this auto& self) {
         return SlotAs<TIdentList>(self.ClauseChildren[0]);
     }
@@ -266,9 +291,8 @@ struct TJoinCondition : TSqlHolder<TClauseSlots<1>, TExprSlots<1>> {
     }
 };
 
-struct TSqlJoin : TSqlChildren<TSqlTableRef, TClauseSlots<3>, TExprSlots<0>> {
-    static constexpr const char* NodeId = "Join";
-    std::string_view NodeName() const override { return NodeId; }
+struct TSqlJoin : TSqlChildren<TSqlJoin, TSqlTableRef, TClauseSlots<3>, TExprSlots<0>> {
+    static constexpr TSqlNodeId NodeId{"Join"};
 
     ESqlJoinType Type = ESqlJoinType::Inner;
 
@@ -290,9 +314,8 @@ struct TSqlJoin : TSqlChildren<TSqlTableRef, TClauseSlots<3>, TExprSlots<0>> {
     }
 };
 
-struct TSqlQuery : TSqlChildren<TSqlNode, TClauseSlots<3>, TExprSlots<2>> {
-    static constexpr const char* NodeId = "Query";
-    std::string_view NodeName() const override { return NodeId; }
+struct TSqlQuery : TSqlChildren<TSqlQuery, TSqlNode, TClauseSlots<3>, TExprSlots<2>> {
+    static constexpr TSqlNodeId NodeId{"Query"};
 
     auto WithClause(this auto& self) {
         return SlotAs<TSqlWithClause>(self.ClauseChildren[0]);
@@ -316,7 +339,9 @@ struct TSqlQuery : TSqlChildren<TSqlNode, TClauseSlots<3>, TExprSlots<2>> {
     }
 };
 
-struct TSqlSelectList : TSqlHolder<TClauseList, TExprSlots<0>> {
+struct TSqlSelectList : TSqlHolder<TSqlSelectList, TClauseList, TExprSlots<0>> {
+    static constexpr TSqlNodeId NodeId{"SelList"};
+
     // Leading items a rewrite adds for outputs of its own, such as the correlation
     // keys of a decorrelated subquery. SQL positions do not count them.
     size_t HelperItems = 0;
@@ -326,9 +351,8 @@ struct TSqlSelectList : TSqlHolder<TClauseList, TExprSlots<0>> {
     }
 };
 
-struct TSqlFrameBound : TSqlChildren<TSqlNode, TClauseSlots<0>, TExprSlots<1>> {
-    static constexpr const char* NodeId = "FrameBound";
-    std::string_view NodeName() const override { return NodeId; }
+struct TSqlFrameBound : TSqlChildren<TSqlFrameBound, TSqlNode, TClauseSlots<0>, TExprSlots<1>> {
+    static constexpr TSqlNodeId NodeId{"FrmBound"};
 
     enum class EType {
         UnboundedPreceding,
@@ -351,9 +375,8 @@ struct TSqlFrameBound : TSqlChildren<TSqlNode, TClauseSlots<0>, TExprSlots<1>> {
     }
 };
 
-struct TSqlWindowFrame : TSqlChildren<TSqlNode, TClauseSlots<2>, TExprSlots<0>> {
-    static constexpr const char* NodeId = "WindowFrame";
-    std::string_view NodeName() const override { return NodeId; }
+struct TSqlWindowFrame : TSqlChildren<TSqlWindowFrame, TSqlNode, TClauseSlots<2>, TExprSlots<0>> {
+    static constexpr TSqlNodeId NodeId{"WinFrame"};
 
     enum class EType {
         Rows,
@@ -378,9 +401,8 @@ struct TSqlWindowFrame : TSqlChildren<TSqlNode, TClauseSlots<2>, TExprSlots<0>> 
     }
 };
 
-struct TSqlWindowSpec : TSqlChildren<TSqlNode, TClauseSlots<2>, TExprSlots<1>> {
-    static constexpr const char* NodeId = "WindowSpec";
-    std::string_view NodeName() const override { return NodeId; }
+struct TSqlWindowSpec : TSqlChildren<TSqlWindowSpec, TSqlNode, TClauseSlots<2>, TExprSlots<1>> {
+    static constexpr TSqlNodeId NodeId{"WinSpec"};
 
     // optional "PARTITION" "BY" <expr_list>
     auto& PartitionBy(this auto& self) {
@@ -455,9 +477,8 @@ struct TWindowExpr : NQumir::NAst::TExpr {
     }
 };
 
-struct TSqlRollUp : TSqlChildren<TSqlNode, TClauseSlots<0>, TExprSlots<1>> {
-    static constexpr const char* NodeId = "RollUp";
-    std::string_view NodeName() const override { return NodeId; }
+struct TSqlRollUp : TSqlChildren<TSqlRollUp, TSqlNode, TClauseSlots<0>, TExprSlots<1>> {
+    static constexpr TSqlNodeId NodeId{"RollUp"};
 
     // BlockExpr
     auto& List(this auto& self) {
@@ -469,9 +490,8 @@ struct TSqlRollUp : TSqlChildren<TSqlNode, TClauseSlots<0>, TExprSlots<1>> {
     }
 };
 
-struct TSqlCube : TSqlChildren<TSqlNode, TClauseSlots<0>, TExprSlots<1>> {
-    static constexpr const char* NodeId = "Cube";
-    std::string_view NodeName() const override { return NodeId; }
+struct TSqlCube : TSqlChildren<TSqlCube, TSqlNode, TClauseSlots<0>, TExprSlots<1>> {
+    static constexpr TSqlNodeId NodeId{"Cube"};
 
     // BlockExpr
     auto& List(this auto& self) {
@@ -483,9 +503,8 @@ struct TSqlCube : TSqlChildren<TSqlNode, TClauseSlots<0>, TExprSlots<1>> {
     }
 };
 
-struct TSqlGroupingExprOrList : TSqlChildren<TSqlNode, TClauseSlots<0>, TExprSlots<1>> {
-    static constexpr const char* NodeId = "GroupingExprOrList";
-    std::string_view NodeName() const override { return NodeId; }
+struct TSqlGroupingExprOrList : TSqlChildren<TSqlGroupingExprOrList, TSqlNode, TClauseSlots<0>, TExprSlots<1>> {
+    static constexpr TSqlNodeId NodeId{"GrpExpr"};
 
     // BlockExpr for a list, or a single expr
     auto& List(this auto& self) {
@@ -497,9 +516,8 @@ struct TSqlGroupingExprOrList : TSqlChildren<TSqlNode, TClauseSlots<0>, TExprSlo
     }
 };
 
-struct TSqlGroupingSet : TSqlChildren<TSqlNode, TClauseList, TExprSlots<0>> {
-    static constexpr const char* NodeId = "GroupingSet";
-    std::string_view NodeName() const override { return NodeId; }
+struct TSqlGroupingSet : TSqlChildren<TSqlGroupingSet, TSqlNode, TClauseList, TExprSlots<0>> {
+    static constexpr TSqlNodeId NodeId{"GrpSet"};
 
     // TSqlGroupingExprOrList or TSqlRollUp or TSqlCube
     auto Items(this auto& self) {
@@ -507,7 +525,9 @@ struct TSqlGroupingSet : TSqlChildren<TSqlNode, TClauseList, TExprSlots<0>> {
     }
 };
 
-struct TSqlGroupBy : TSqlHolder<TClauseList, TExprSlots<0>> {
+struct TSqlGroupBy : TSqlHolder<TSqlGroupBy, TClauseList, TExprSlots<0>> {
+    static constexpr TSqlNodeId NodeId{"GroupBy"};
+
     // TSqlGroupingExprOrList or
     // TSqlRollUp or
     // TSqlCube or
@@ -517,15 +537,16 @@ struct TSqlGroupBy : TSqlHolder<TClauseList, TExprSlots<0>> {
     }
 };
 
-struct TSqlFrom : TSqlHolder<TClauseList, TExprSlots<0>> {
+struct TSqlFrom : TSqlHolder<TSqlFrom, TClauseList, TExprSlots<0>> {
+    static constexpr TSqlNodeId NodeId{"From"};
+
     auto Items(this auto& self) {
         return ListAs<TSqlTableRef>(self.ClauseChildren);
     }
 };
 
-struct TSqlSelect : TSqlChildren<TSqlNode, TClauseSlots<3>, TExprSlots<2>> {
-    static constexpr const char* NodeId = "Select";
-    std::string_view NodeName() const override { return NodeId; }
+struct TSqlSelect : TSqlChildren<TSqlSelect, TSqlNode, TClauseSlots<3>, TExprSlots<2>> {
+    static constexpr TSqlNodeId NodeId{"Select"};
 
     ESetQuantifier Quantifier = ESetQuantifier::All;
 
@@ -550,9 +571,8 @@ struct TSqlSelect : TSqlChildren<TSqlNode, TClauseSlots<3>, TExprSlots<2>> {
     }
 };
 
-struct TSqlSetOp : TSqlChildren<TSqlNode, TClauseSlots<2>, TExprSlots<0>> {
-    static constexpr const char* NodeId = "SetOp";
-    std::string_view NodeName() const override { return NodeId; }
+struct TSqlSetOp : TSqlChildren<TSqlSetOp, TSqlNode, TClauseSlots<2>, TExprSlots<0>> {
+    static constexpr TSqlNodeId NodeId{"SetOp"};
 
     enum class EOp {
         Union,
@@ -580,9 +600,8 @@ struct TSqlSetOp : TSqlChildren<TSqlNode, TClauseSlots<2>, TExprSlots<0>> {
     }
 };
 
-struct TSqlExternalModule : TSqlNode {
-    static constexpr const char* NodeId = "ExternalModule";
-    std::string_view NodeName() const override { return NodeId; }
+struct TSqlExternalModule : TSqlChildren<TSqlExternalModule, TSqlNode, TClauseSlots<0>, TExprSlots<0>> {
+    static constexpr TSqlNodeId NodeId{"ExtMod"};
 
     std::string Name;
     std::string Language;
@@ -597,7 +616,7 @@ struct TSqlExternalModule : TSqlNode {
     { }
 };
 
-struct TSqlExternalFunction : TSqlChildren<TSqlNode, TClauseSlots<0>, TExprSlots<1>> {
+struct TSqlExternalFunction : TSqlChildren<TSqlExternalFunction, TSqlNode, TClauseSlots<0>, TExprSlots<1>> {
     /*
     argnames -> optional
     CREATE [OR REPLACE] FUNCTION orbit_position(
@@ -617,8 +636,7 @@ struct TSqlExternalFunction : TSqlChildren<TSqlNode, TClauseSlots<0>, TExprSlots
     [ SET SYMBOL TO orbit_position ] // SET SYMBOL = orbit_position also possible
     ;
     */
-    static constexpr const char* NodeId = "ExternalFunction";
-    std::string_view NodeName() const override { return NodeId; }
+    static constexpr TSqlNodeId NodeId{"ExtFunc"};
 
     std::string ModuleName;
 
@@ -640,6 +658,45 @@ struct TSqlExternalFunction : TSqlChildren<TSqlNode, TClauseSlots<0>, TExprSlots
         : Replace(replace)
     { }
 };
+
+// TMaybeNode tells nodes apart by NodeId alone, so no two nodes may share one.
+static_assert([] {
+    const std::array ids{
+        TSqlCte::NodeId,
+        TSqlWithClause::NodeId,
+        TSqlOrderItem::NodeId,
+        TSqlOrder::NodeId,
+        TSqlSelectItem::NodeId,
+        TSqlTableName::NodeId,
+        TSqlSubqueryTable::NodeId,
+        TIdentList::NodeId,
+        TJoinCondition::NodeId,
+        TSqlJoin::NodeId,
+        TSqlQuery::NodeId,
+        TSqlSelectList::NodeId,
+        TSqlFrameBound::NodeId,
+        TSqlWindowFrame::NodeId,
+        TSqlWindowSpec::NodeId,
+        TSqlRollUp::NodeId,
+        TSqlCube::NodeId,
+        TSqlGroupingExprOrList::NodeId,
+        TSqlGroupingSet::NodeId,
+        TSqlGroupBy::NodeId,
+        TSqlFrom::NodeId,
+        TSqlSelect::NodeId,
+        TSqlSetOp::NodeId,
+        TSqlExternalModule::NodeId,
+        TSqlExternalFunction::NodeId,
+    };
+    for (size_t i = 0; i < ids.size(); ++i) {
+        for (size_t j = i + 1; j < ids.size(); ++j) {
+            if (ids[i] == ids[j]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}());
 
 // A subquery used inside an expression. Bridges a SQL query into the Qumir
 // expression tree.
