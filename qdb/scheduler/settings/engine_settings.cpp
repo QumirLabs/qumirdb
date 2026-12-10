@@ -229,6 +229,11 @@ TEngineConfigBuilder BuildEngineConfig() {
     b.Double("min_savings", [](auto& s) -> auto& { return s.Optimizer.LateMaterialization.MinSavingsFactor; },
         "Factor by which the fetched bytes must shrink.", 1.0);
 
+    b.Section("sql");
+    b.Size("max_nesting", [](auto& s) -> auto& { return s.Optimizer.MaxNesting; },
+        "Deepest nesting of a query; a deeper one gets an error. Compilation recurses once per level, "
+        "so a higher limit needs a larger thread stack.", 1);
+
     b.Section("optimizer");
     b.Bool("cbo", [](auto& s) -> auto& { return s.Optimizer.EnableCbo; },
         "Reorder joins by cost.");

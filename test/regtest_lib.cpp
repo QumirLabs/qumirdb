@@ -74,9 +74,12 @@ void WriteAll(const fs::path& path, const std::string& contents) {
     }
 }
 
+// The goldens are recorded at the nesting limit of Linux, on every platform.
+constexpr size_t GoldenMaxNesting = 256;
+
 std::string BuildAst(std::istream& input) {
     NSql::TTokenStream tokens(input);
-    NSql::TParser parser(TestTypes());
+    NSql::TParser parser(TestTypes(), GoldenMaxNesting);
     auto parsed = parser.Parse(tokens);
     if (!parsed) return parsed.error().ToString() + "\n";
     return NSql::PrintAst(*parsed);
@@ -107,7 +110,7 @@ std::unique_ptr<TMockSource> MakePlanSource(std::string_view table) {
 // The plan text, or the text of the planning error.
 std::expected<std::string, std::string> BuildPlanText(std::istream& input) {
     NSql::TTokenStream tokens(input);
-    NSql::TParser parser(TestTypes());
+    NSql::TParser parser(TestTypes(), GoldenMaxNesting);
     auto parsed = parser.Parse(tokens);
     if (!parsed) return std::unexpected(parsed.error().ToString() + "\n");
     std::vector<std::unique_ptr<TMockSource>> sources;
@@ -1016,10 +1019,12 @@ struct TParsedQuery {
 
 // A suite query may follow CREATE MODULE and CREATE FUNCTION definitions, as in
 // the CLI and the plan exporter; planning and execution use their catalog.
-TParsedQuery ParseQuery(const std::shared_ptr<TTypeFactory>& types, const fs::path& sql) {
+TParsedQuery ParseQuery(
+    const std::shared_ptr<TTypeFactory>& types, const fs::path& sql, size_t maxNesting)
+{
     std::istringstream input(ReadAll(sql));
     NSql::TTokenStream tokens(input);
-    NSql::TParser parser(*types);
+    NSql::TParser parser(*types, maxNesting);
     auto statements = parser.ParseAll(tokens);
     if (!statements) throw statements.error();
     if (statements->empty()) throw std::runtime_error("SQL file has no query");
@@ -1038,8 +1043,8 @@ TParsedQuery ParseQuery(const std::shared_ptr<TTypeFactory>& types, const fs::pa
     }
     return {
         .Query = statements->back(),
-        .Annotation = NKernel::MakeAnnotationContext(
-            *types, TestModuleBase(), statements->size() > 1 ? catalog.Snapshot(types) : nullptr),
+        .Annotation = NKernel::MakeAnnotationContext(*types, TestModuleBase(),
+            statements->size() > 1 ? catalog.Snapshot(types) : nullptr, maxNesting),
     };
 }
 
@@ -1372,6 +1377,7 @@ TCaseResult CheckCase(const TQueryCase& test, bool canonize, const TRegTestOptio
     variant.Scheduler.WorkerCount = test.Variant == "single" ? 1 : 4;
     variant.ScanSplit.MaxScanTasks = test.Variant == "single" ? 1 : 4;
     variant.Kernel.Backend = *ParseKernelBackend(test.Backend);
+    engine.Optimizer.MaxNesting = GoldenMaxNesting;
     ApplyEngineConfig(options.Engine, engine);
     // The query's type factory: its plan, kernels and result schema are its types.
     const auto types = NKernel::MakeQueryTypes(*TestModuleBase());
@@ -1383,7 +1389,7 @@ TCaseResult CheckCase(const TQueryCase& test, bool canonize, const TRegTestOptio
     double buildMs = 0;
     double optimizeMs = 0;
     const auto planError = CaptureError([&] {
-        parsed.emplace(ParseQuery(types, test.Sql));
+        parsed.emplace(ParseQuery(types, test.Sql, engine.Optimizer.MaxNesting));
         parseMs = mark();
         auto built = BuildPlan(*types, parsed->Annotation, parsed->Query, [&](TTypeFactory& queryTypes, std::string_view table)
             -> std::expected<TOperatorPtr, NQumir::TError>

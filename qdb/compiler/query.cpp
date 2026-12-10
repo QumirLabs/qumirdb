@@ -55,10 +55,10 @@ std::expected<TOperatorPtr, NQumir::TError> ParseSexpr(
 }
 
 std::expected<std::vector<NSql::TSqlNodePtr>, NQumir::TError>
-ParseSqlStatements(NQumir::NAst::TTypeFactory& types, std::istream& in)
+ParseSqlStatements(NQumir::NAst::TTypeFactory& types, std::istream& in, size_t maxNesting)
 {
     NSql::TTokenStream tokens(in);
-    NSql::TParser parser(types);
+    NSql::TParser parser(types, maxNesting);
     return parser.ParseAll(tokens);
 }
 
@@ -95,7 +95,7 @@ std::expected<TParsedQuery, NQumir::TError> TQueryCompiler::Parse(
     query.Explain = StripExplain(text);
     std::istringstream stream(text);
     if (syntax == ESyntax::Sql) {
-        auto statements = ParseSqlStatements(*Types_, stream);
+        auto statements = ParseSqlStatements(*Types_, stream, Options_.MaxNesting);
         if (!statements) {
             return std::unexpected(statements.error());
         }
@@ -150,7 +150,8 @@ std::expected<std::optional<TPreparedQuery>, NQumir::TError> TQueryCompiler::Pre
     }
     TPreparedQuery prepared{
         .Types = Types_,
-        .Annotation = NKernel::MakeAnnotationContext(*Types_, Base_, Catalog_.Snapshot(Types_)),
+        .Annotation = NKernel::MakeAnnotationContext(
+            *Types_, Base_, Catalog_.Snapshot(Types_), Options_.MaxNesting),
     };
     if (sql) {
         auto plan = BuildPlan(*Types_, prepared.Annotation, *sql, Sources_);

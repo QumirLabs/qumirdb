@@ -351,6 +351,23 @@ TEST(QueryCompiler, InvalidInputAndExplainKeywordBoundary) {
     EXPECT_TRUE(empty->Statements.empty());
 }
 
+// sql:max_nesting reaches the parser: a lower limit rejects a query the default accepts.
+TEST(QueryCompiler, LowerNestingLimitRejectsEarlier) {
+    std::string sql = "1";
+    for (int i = 0; i < 20; ++i) {
+        sql = "abs(" + sql + ")";
+    }
+    sql = "SELECT " + sql + ";";
+    TFixture fixture;
+    auto accepted = fixture.Parse(sql);
+    ASSERT_TRUE(accepted) << accepted.error().ToString();
+    TQueryCompiler lower(TestModuleBase(), fixture.Catalog, fixture.Sources, {.MaxNesting = 16});
+    std::istringstream input(sql);
+    auto rejected = lower.Parse(input);
+    ASSERT_FALSE(rejected);
+    EXPECT_NE(rejected.error().ToString().find("query nesting is too deep (limit 16)"), std::string::npos);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <qdb/plan/types/decimal.h>
+#include <qdb/utils/nesting.h>
 
 #include <qumir/parser/ast.h>
 #include <qumir/parser/type.h>
@@ -48,13 +49,16 @@ struct TAnnotationContext {
     std::shared_ptr<const TExternalCatalogSnapshot> ExternalCatalog;
     std::shared_ptr<TExternalTypingResolver> Resolver;
     std::shared_ptr<TQueryModules> Modules;
+    // sql:max_nesting, which also bounds the trees the expansions build.
+    size_t MaxNesting = DefaultMaxNesting;
 };
 
 // The context of a query whose factory `types` is a child of `base`.
 TAnnotationContext MakeAnnotationContext(
     NQumir::NAst::TTypeFactory& types,
     std::shared_ptr<const TModuleBase> base,
-    std::shared_ptr<const TExternalCatalogSnapshot> catalog);
+    std::shared_ptr<const TExternalCatalogSnapshot> catalog,
+    size_t maxNesting);
 
 // Kernels read a DATE as its storage integer, as qumirdb.oz declares DATE columns, so a
 // plan AST is erased before Qumir compiles it: every kernel and planning-time function.

@@ -33,7 +33,7 @@ namespace {
 std::vector<TSqlNodePtr> ParseAll(const std::string& sql) {
     std::istringstream in(sql);
     TTokenStream tokens(in);
-    TParser parser(TestTypes());
+    TParser parser(TestTypes(), DefaultMaxNesting);
     auto parsed = parser.ParseAll(tokens);
     if (!parsed) {
         throw std::runtime_error(parsed.error().ToString());
@@ -188,7 +188,7 @@ TEST(ExternalModuleCatalog, RustFunctionRunsThroughSqlPlan) {
     TMockSource source(
         {"x"}, {TestTypes().MakeFloat()}, {batch});
     auto snapshot = catalog.Snapshot(SharedTestTypes());
-    auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot);
+    auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot, DefaultMaxNesting);
     auto plan = BuildPlan(TestTypes(), annotation, statements[3], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
@@ -274,7 +274,7 @@ TEST(ExternalModuleCatalog, DerivedTableQualifiesStructAliasGroup) {
         "AS (vector_x, vector_y, vector_z) FROM points) d;");
     ApplyDefinitions(catalog, {statements[0], statements[1]});
     auto snapshot = catalog.Snapshot(SharedTestTypes());
-    auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot);
+    auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot, DefaultMaxNesting);
 
     // Runs a query over points(x) = {1, 2, 1} and returns its rows sorted.
     auto run = [&](const TSqlNodePtr& statement) {
@@ -360,7 +360,7 @@ TEST(ExternalModuleCatalog, KumirFunctionsAreExportedAndRunWithoutCreateFunction
     };
     TMockSource source(
         {"x"}, {TestTypes().MakeFloat()}, {batch});
-    auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot);
+    auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot, DefaultMaxNesting);
     auto plan = BuildPlan(TestTypes(), annotation, statements[1], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
@@ -413,7 +413,7 @@ TEST(ExternalModuleCatalog, OzlangFunctionsAreExportedAndRunWithoutCreateFunctio
     TMockSource source(
         {"x"}, {TestTypes().MakeFloat()}, {batch});
     auto snapshot = catalog.Snapshot(SharedTestTypes());
-    auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot);
+    auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot, DefaultMaxNesting);
     auto plan = BuildPlan(TestTypes(), annotation, statements[1], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
@@ -462,7 +462,7 @@ TEST(ExternalModuleCatalog, VmBackendRejectsExternalModules) {
     TMockSource source(
         {"x"}, {TestTypes().MakeFloat()}, {batch});
     auto snapshot = catalog.Snapshot(SharedTestTypes());
-    auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot);
+    auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot, DefaultMaxNesting);
     auto plan = BuildPlan(TestTypes(), annotation, statements[2], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
@@ -525,7 +525,7 @@ TEST(ExternalModuleCatalog, StddevArgumentTypesExternalFunctions) {
         << untyped.error().ToString();
 
     auto snapshot = catalog.Snapshot(SharedTestTypes());
-    auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot);
+    auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot, DefaultMaxNesting);
     auto plan = build(annotation);
     ASSERT_TRUE(plan) << plan.error().ToString();
     ApplyPlanPasses(TestTypes(), *plan, {
@@ -560,7 +560,7 @@ TEST(ExternalModuleCatalog, DistinctStructProjectionNamesFieldsByColumnAliases) 
         {{"x", TestTypes().MakeFloat()}});
     auto build = [&](const TSqlNodePtr& statement) {
         const auto annotation = NKernel::MakeAnnotationContext(
-            TestTypes(), TestModuleBase(), catalog.Snapshot(SharedTestTypes()));
+            TestTypes(), TestModuleBase(), catalog.Snapshot(SharedTestTypes()), DefaultMaxNesting);
         return BuildPlan(TestTypes(), annotation, statement, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
             -> std::expected<TOperatorPtr, NQumir::TError>
         {
@@ -574,7 +574,8 @@ TEST(ExternalModuleCatalog, DistinctStructProjectionNamesFieldsByColumnAliases) 
     auto aliased = build(statements[2]);
     ASSERT_TRUE(aliased) << aliased.error().ToString();
     AnnotateTypes(TestTypes(), *aliased,
-        NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), catalog.Snapshot(SharedTestTypes())));
+        NKernel::MakeAnnotationContext(
+            TestTypes(), TestModuleBase(), catalog.Snapshot(SharedTestTypes()), DefaultMaxNesting));
     auto* output = static_cast<const TStructType*>((*aliased)->OutputColumns());
     ASSERT_TRUE(output);
     ASSERT_EQ(output->Fields.size(), 3u);
@@ -614,7 +615,8 @@ TEST(ExternalModuleCatalog, RustFunctionRunsInFilter) {
         {"x"},
         {MakeNullableType(TestTypes(), TestTypes().MakeFloat())},
         {batch});
-    const auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), catalog.Snapshot(SharedTestTypes()));
+    const auto annotation = NKernel::MakeAnnotationContext(
+        TestTypes(), TestModuleBase(), catalog.Snapshot(SharedTestTypes()), DefaultMaxNesting);
     auto plan = BuildPlan(TestTypes(), annotation, statements[2], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {

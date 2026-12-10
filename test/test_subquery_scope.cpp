@@ -23,7 +23,7 @@ std::string PlanningError(std::string_view sql) {
     TMockSource t({"x", "y"});
     std::istringstream in{std::string(sql)};
     NSql::TTokenStream ts(in);
-    NSql::TParser parser(TestTypes());
+    NSql::TParser parser(TestTypes(), DefaultMaxNesting);
     auto parsed = parser.Parse(ts);
     if (!parsed) {
         return parsed.error().ToString();

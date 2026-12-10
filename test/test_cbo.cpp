@@ -647,7 +647,7 @@ TWidthPlan PlanWithPayload(size_t payloadColumns, bool demandPayload) {
     std::istringstream sql(select
         + " from a, b, c where a.id = b.a_id and b.c_id = c.id");
     NSql::TTokenStream tokens(sql);
-    auto parsed = NSql::TParser(TestTypes()).Parse(tokens);
+    auto parsed = NSql::TParser(TestTypes(), DefaultMaxNesting).Parse(tokens);
     if (!parsed) {
         throw std::runtime_error(parsed.error().ToString());
     }

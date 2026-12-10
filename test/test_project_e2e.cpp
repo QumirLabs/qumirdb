@@ -84,7 +84,7 @@ std::unique_ptr<TTestRuntime> SqlPlan(
 {
     std::istringstream in(sql);
     NSql::TTokenStream ts(in);
-    NSql::TParser parser(TestTypes());
+    NSql::TParser parser(TestTypes(), DefaultMaxNesting);
     auto parsed = parser.Parse(ts);
     if (!parsed) {
         throw std::runtime_error(parsed.error().ToString());

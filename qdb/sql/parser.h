@@ -6,6 +6,8 @@
 #include <expected>
 #include <vector>
 
+#include <qdb/utils/nesting.h>
+
 #include <qumir/error.h>
 
 namespace NQdb {
@@ -13,8 +15,9 @@ namespace NSql {
 
 class TParser {
 public:
-    explicit TParser(NQumir::NAst::TTypeFactory& types)
+    TParser(NQumir::NAst::TTypeFactory& types, size_t maxNesting)
         : Types_(types)
+        , MaxNesting_(maxNesting)
     { }
 
     std::expected<TSqlNodePtr, NQumir::TError> Parse(TTokenStream& stream);
@@ -23,6 +26,7 @@ public:
 
 private:
     NQumir::NAst::TTypeFactory& Types_;
+    size_t MaxNesting_;
 };
 
 } // namespace NSql
