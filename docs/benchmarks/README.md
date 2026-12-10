@@ -3,8 +3,8 @@
 Results are organized by benchmark:
 
 - [ClickBench](clickbench.md) — 43 queries over `hits.parquet`.
-- [TPC-H](tpch.md) — 22 queries at scale factors 1, 10, and 100, plus 4-node distributed runs at scales 10 and 100.
-- [TPC-DS](tpcds.md) — 99 queries at scale factors 1, 10, and 100, plus a 4-node distributed run at scale 10.
+- [TPC-H](tpch.md) — 22 queries at scale factors 1, 10, and 100, plus distributed runs on 4 small nodes at scales 10 and 100 and on 1, 2 and 4 large nodes at scale 100.
+- [TPC-DS](tpcds.md) — 99 queries at scale factors 1, 10, and 100, plus distributed runs on 4 small nodes at scale 10 and on 1, 2 and 4 large nodes at scale 100.
 
 All runs on one machine: an Apple M5 Pro with 18 cores and 64 GB of memory,
 with engines configured for 18-way execution (DataFusion uses 18 target
