@@ -1,0 +1,11 @@
+project (c)
+└─ join left_semi [t.a = __exists_key__] emit-filter 1 from left
+   ├─ filter (call qdb_in_list |t.a| 1 2)
+   │  └─ source t AS t row-groups (call qdb_in_list |t.a| 1 2)
+   └─ union-all
+      ├─ project (__exists_key__)
+      │  └─ filter (! (call qdb_is_null |v.a|))
+      │     └─ source v AS v row-groups (! (call qdb_is_null |v.a|)) use-filter 1 keys=[v.a]
+      └─ project (__exists_key__)
+         └─ filter (! (call qdb_is_null |v_1.a|))
+            └─ source v AS v_1 row-groups (! (call qdb_is_null |v_1.a|)) use-filter 1 keys=[v_1.a]

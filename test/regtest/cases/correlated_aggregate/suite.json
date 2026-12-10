@@ -39,6 +39,11 @@
     },
     "distinct_per_outer_row.sql": {"order": "unordered"},
     "distinct_filter.sql": {"order": "unordered"},
-    "grouped_several_rows_per_outer_row.sql": {"expect_error": true}
+    "grouped_several_rows_per_outer_row.sql": {"expect_error": true},
+    "exists_over_aggregate.sql": {"order": "unordered"},
+    "exists_or_exists.sql": {"order": "unordered"},
+    "exists_unsupported_aggregate.sql": {"expect_error": true},
+    "exists_outer_aggregate.sql": {"expect_error": true},
+    "exists_outer_aggregate_grouped.sql": {"expect_error": true}
   }
 }

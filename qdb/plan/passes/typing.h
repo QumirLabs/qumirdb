@@ -24,6 +24,10 @@ void AnnotateOperatorType(
     const TOperatorPtr& root,
     const NKernel::TAnnotationContext& context);
 
+// `context` for expressions over the rows of `input`: it tells the columns of untyped
+// NULLs (TAnnotationContext::IsNullColumn).
+NKernel::TAnnotationContext InputContext(const NKernel::TAnnotationContext& context, const TOperatorPtr& input);
+
 // Inserts cast projections on UNION ALL branches so every branch produces the unified
 // column layout. Run after AnnotateTypes (needs the union's unified output type), then
 // re-annotate.
@@ -38,6 +42,11 @@ void CoerceSetOpBranches(
 // that side and re-points the key at the casted column. Run after AnnotateTypes, then
 // re-annotate. A semi or anti join (INTERSECT, EXCEPT, IN) keeps its original output columns.
 void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root);
+
+// Whether `expr`, of `type` over the rows of `input`, holds a day count: a DATE, or an
+// INTEGER computed by a cast to TIMESTAMP, which only that cast tells apart (#958).
+bool HoldsDayCount(
+    const NQumir::NAst::TTypePtr& type, const NQumir::NAst::TExprPtr& expr, const TOperatorPtr& input);
 
 // PostgreSQL gives a quoted literal the type of the operand it is compared with; the parser
 // types it VARCHAR. A string literal compared with a DATE or a BOOLEAN, an IN-list item of

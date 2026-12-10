@@ -220,18 +220,6 @@ TExprPtr DefiningExpression(const TOperatorPtr& op, const std::string& column) {
     return definitions.size() == 1 ? definitions.front() : nullptr;
 }
 
-// `context` for expressions over the rows of `input`.
-NKernel::TAnnotationContext InputContext(const NKernel::TAnnotationContext& context, const TOperatorPtr& input) {
-    auto result = context;
-    result.IsNullColumn = [input](const std::string& column) {
-        TVisitedColumns visited;
-        return VisitDefinitions(input, column, [](const TExprPtr& definition) {
-            return definition && NKernel::IsNullOnly(definition);
-        }, visited);
-    };
-    return result;
-}
-
 // Which output columns of a UNION branch are untyped NULLs: a projected expression that
 // derives from bare NULLs only (see NKernel::IsUntypedNullValue).
 std::vector<bool> UntypedNullColumns(
@@ -277,6 +265,17 @@ bool AnnotateSubtree(
 }
 
 } // namespace
+
+NKernel::TAnnotationContext InputContext(const NKernel::TAnnotationContext& context, const TOperatorPtr& input) {
+    auto result = context;
+    result.IsNullColumn = [input](const std::string& column) {
+        TVisitedColumns visited;
+        return VisitDefinitions(input, column, [](const TExprPtr& definition) {
+            return definition && NKernel::IsNullOnly(definition);
+        }, visited);
+    };
+    return result;
+}
 
 void AnnotateTypes(
     NQumir::NAst::TTypeFactory& types,
@@ -856,6 +855,11 @@ void CoerceStringLiterals(
 }
 
 } // namespace
+
+bool HoldsDayCount(const TTypePtr& type, const TExprPtr& expr, const TOperatorPtr& input) {
+    auto ident = TMaybeNode<TIdentExpr>(expr);
+    return DayCount(UnwrapNullableType(type), ident ? DefiningExpression(input, ident.Cast()->Name) : expr);
+}
 
 void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root) {
     size_t aliasCounter = 0;
