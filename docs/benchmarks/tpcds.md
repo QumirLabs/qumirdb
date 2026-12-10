@@ -673,7 +673,7 @@ on 4; the extent allocator does not return memory to the system.
 | **total** | **262.19** | **232.89** | **151.50** | **1.73×** |
 
 † Same rows as the reference; rows that tie in `ORDER BY` come in a different
-order (q73 on 1 and 2 nodes, q77 on 1 node).
+order (q31 on 1, 2 and 4 nodes, q73 on 1 and 2 nodes, q77 on 1 node).
 
 ‡ Same rows as the reference; the order follows `ext_price` values that differ
 only in the last digits of the double (for example 8077.44 and

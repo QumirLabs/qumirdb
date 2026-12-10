@@ -253,7 +253,7 @@ both are excluded from the times.
 | q20\* | 3.439 | 4.322 | 0.80× |
 | q21\* | 16.432 | 90.729 | 0.18× |
 | q22\* | 2.947 | 3.895 | 0.76× |
-| **total, 20 queries completed by both** | **103.69** | **381.08** | **0.27×** |
+| **total, 20 queries completed by both** | **103.70** | **381.08** | **0.27×** |
 
 \* Decorrelated rewrite for ClickHouse; qdb runs the original SQL.
 
