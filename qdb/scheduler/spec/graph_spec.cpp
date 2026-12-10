@@ -535,11 +535,29 @@ std::unique_ptr<ITask> MakeNodeTask(
                 node.JoinType, node.BuildSide);
         } else if constexpr (std::is_same_v<TNode, TRowJoinNode>) {
             const auto& kernels = node.Kernels;
+            auto bound = BindRowJoinKernels(
+                SlotAt(context, kernels.Kernel), SlotAt(context, kernels.ProbeMeasureKernel), kernels);
+            if (node.Table) {
+                const auto table = context.RowJoinTables.find(*node.Table);
+                if (table == context.RowJoinTables.end()) {
+                    Invalid("a row join probes a table that no earlier node of its graph builds");
+                }
+                return MakeJoinTask<NLowering::TSchedulerRowJoinState>(
+                    node, connections, std::move(bound), table->second, node.BuildSide, node.ProbeHoldBytes);
+            }
             return MakeJoinTask<NLowering::TSchedulerRowJoinState>(
-                node, connections,
-                BindRowJoinKernels(
-                    SlotAt(context, kernels.Kernel), SlotAt(context, kernels.ProbeMeasureKernel), kernels),
-                node.BuildSide, node.ProbeHoldBytes);
+                node, connections, std::move(bound), node.BuildSide, node.ProbeHoldBytes);
+        } else if constexpr (std::is_same_v<TNode, TRowJoinBuildNode>) {
+            const auto& kernels = node.Kernels;
+            auto& table = context.RowJoinTables[node.Table];
+            if (table) {
+                Invalid("a row join table has two build nodes");
+            }
+            table = std::make_shared<TRowJoinTable>(BindRowJoinKernels(
+                SlotAt(context, kernels.Kernel), SlotAt(context, kernels.ProbeMeasureKernel), kernels));
+            return std::make_unique<TBlockingTask>(
+                NLowering::MakeRowJoinBuildCode(), std::make_shared<NLowering::TRowJoinBuildState>(table),
+                InputPort(connections, node.In), OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TCrossJoinNode>) {
             return MakeJoinTask<NLowering::TSchedulerCrossJoinState>(
                 node, connections,

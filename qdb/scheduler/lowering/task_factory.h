@@ -311,9 +311,33 @@ struct TSchedulerRowJoinState : TProcessorTaskState<TSchedulerRowJoinState> {
     TSchedulerRowJoinState(TRowJoinKernels kernels, EJoinBuildSide buildSide, size_t probeHoldBytes)
         : Processor(std::move(kernels), buildSide, probeHoldBytes)
     {}
+    TSchedulerRowJoinState(
+        TRowJoinKernels kernels,
+        std::shared_ptr<TRowJoinTable> table,
+        EJoinBuildSide buildSide,
+        size_t probeHoldBytes)
+        : Processor(std::move(kernels), std::move(table), buildSide, probeHoldBytes)
+    {}
 
     TRowJoinProcessor Processor;
 };
+
+// The task that builds a row join table for the probe lanes of its join.
+struct TRowJoinBuildState : NScheduler::ITaskState {
+    explicit TRowJoinBuildState(std::shared_ptr<TRowJoinTable> table)
+        : Table(std::move(table))
+    {}
+
+    void ConfigureInstrumentation(TOperatorInstrumentation* instrumentation) override {
+        Table->SetInstrumentation(instrumentation, 0);
+    }
+
+    std::shared_ptr<TRowJoinTable> Table;
+};
+
+// Blocking code for TRowJoinBuildState: adds every input batch to the table,
+// then seals it and finishes, which publishes it to the probe lanes.
+std::shared_ptr<const NScheduler::TBlockingCode> MakeRowJoinBuildCode();
 
 struct TSchedulerCrossJoinState : TProcessorTaskState<TSchedulerCrossJoinState> {
     TSchedulerCrossJoinState(TCrossJoinKernels kernels, EJoinType joinType, bool streamRight)

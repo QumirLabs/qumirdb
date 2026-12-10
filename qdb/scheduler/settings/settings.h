@@ -125,6 +125,10 @@ struct TJoinSettings {
     // same time and peak RSS there, so the default is the one that keeps the
     // worst case small: 16 partitions hold about 256 MiB.
     size_t RowJoinProbeHoldBytes = 16 * 1024 * 1024;
+    // Estimated bytes of a row join table up to which one task builds it for
+    // every probe lane, which then probes it without a shuffle; 0 partitions
+    // every join. A local execution choice: one process must hold the table.
+    size_t SharedBuildBytes = 0;
 };
 
 struct THashShuffleSettings {
