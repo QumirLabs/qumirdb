@@ -1,5 +1,6 @@
 #pragma once
 
+#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 
 #include <qumir/location.h>
@@ -50,9 +51,10 @@ inline bool IsDateType(const NQumir::NAst::TTypePtr& type) {
 }
 
 // Qumir's UnwrapNamedType that keeps a DATE: a DATE is an integer to move and compare,
-// but its rules and output are its own.
+// but its rules and output are its own. A DictString is kept too: code that does not know
+// dictionaries then fails on an unsupported type instead of reading codes as a struct.
 inline NQumir::NAst::TTypePtr UnwrapNamedValueType(const NQumir::NAst::TTypePtr& type) {
-    return DateStorageType(type) ? type : NQumir::NAst::UnwrapNamedType(type);
+    return DateStorageType(type) || IsDictStringValueType(type) ? type : NQumir::NAst::UnwrapNamedType(type);
 }
 
 // An integer type, or the storage integer of a DATE: DATE moves and compares as one.

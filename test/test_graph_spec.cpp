@@ -169,15 +169,18 @@ TEST(GraphSpec, RowLayoutWidthKeepsInt32)
     auto spec = FanOutSpec();
     spec.Connections[0].RowLayouts[0].Width = 0x7fffffff;
     spec.Connections[0].RowLayouts[1].Width = -5;
+    spec.Connections[0].RowLayouts[1].Dictionary = true;
     const auto bytes = SerializeGraphSpec(spec);
     const auto back = DeserializeGraphSpec(bytes);
     EXPECT_EQ(back.Connections[0].RowLayouts[0].Width, 0x7fffffff);
     EXPECT_EQ(back.Connections[0].RowLayouts[1].Width, -5);
+    EXPECT_FALSE(back.Connections[0].RowLayouts[0].Dictionary);
+    EXPECT_TRUE(back.Connections[0].RowLayouts[1].Dictionary);
     EXPECT_EQ(SerializeGraphSpec(back), bytes);
-    // Each layout is a 4-byte width plus a 1-byte bitmap flag.
+    // Each layout is a 4-byte width plus 1-byte bitmap and dictionary flags.
     auto bare = spec;
     bare.Connections[0].RowLayouts.clear();
-    EXPECT_EQ(bytes.size() - SerializeGraphSpec(bare).size(), 2 * (4 + 1));
+    EXPECT_EQ(bytes.size() - SerializeGraphSpec(bare).size(), 2 * (4 + 1 + 1));
 }
 
 TEST(GraphSpec, RejectsTruncatedInput)
@@ -203,7 +206,8 @@ TEST(GraphSpec, ScanFilterProjectRecordsRoundTrip)
     spec.Nodes.push_back(Node("source", "t", TParquetScanNode{
         .Path = "/data/t.parquet", .RowGroups = std::vector<int32_t>{4, 5, 6},
         .Morsels = TScanMorselsSpec{
-            .Queue = 7, .Ends = {1, 3}, .RuntimeFilters = {{.Filter = 2, .Key = 1, .Column = "b"}}}}));
+            .Queue = 7, .Ends = {1, 3}, .RuntimeFilters = {{.Filter = 2, .Key = 1, .Column = "b"}}},
+        .DictionaryColumns = {{.Name = "a"}, {.Name = "b", .NeedHashes = true}}}));
     spec.Nodes.push_back(Node("filter", "", TFilterNode{.In = {0, 2}, .Out = {1, 2}, .Plan = {.Kernel = 2}}));
     spec.Nodes.push_back(Node("filter", "", TFilterNode{
         .Plan = {.Kernel = 3, .KeptInputColumns = std::vector<int32_t>{2, 0}}}));
@@ -241,6 +245,9 @@ TEST(GraphSpec, ScanFilterProjectRecordsRoundTrip)
     EXPECT_EQ(morsels->Ends, (std::vector<uint32_t>{1, 3}));
     EXPECT_EQ(morsels->RuntimeFilters,
         (std::vector<TScanRuntimeFilterSpec>{{.Filter = 2, .Key = 1, .Column = "b"}}));
+    EXPECT_EQ(std::get<TParquetScanNode>(back.Nodes[4].Body).DictionaryColumns,
+        (std::vector<TDictionaryColumn>{{.Name = "a"}, {.Name = "b", .NeedHashes = true}}));
+    EXPECT_TRUE(std::get<TParquetScanNode>(back.Nodes[2].Body).DictionaryColumns.empty());
 
     EXPECT_EQ(std::get<TFilterNode>(back.Nodes[5].Body).Plan.Kernel, 2u);
     EXPECT_FALSE(std::get<TFilterNode>(back.Nodes[5].Body).Plan.KeptInputColumns);

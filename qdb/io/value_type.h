@@ -15,6 +15,8 @@ enum class EValueKind : uint8_t {
     Date,
     // An unscaled signed integer.
     Decimal,
+    // An int32 code into the column's TStringDictionary.
+    DictString,
 };
 
 // How host code on a task reads the values of a column. It is computed from

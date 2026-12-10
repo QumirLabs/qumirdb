@@ -233,7 +233,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // sort_fixed_rowids sorts (key, row id) arrays for every fixed-width key; sort_float_rowids goes.
 // sort_fixed_rowids keeps keys of at most 32 bits in u32 arrays.
 // join_rows.oz: jr_probe_candidates takes an on_match action (ERowJoinMatch).
-constexpr const char* KernelLibVersion = "74";
+// TColumn grows to 56 bytes with the dictionary of a DictString column.
+constexpr const char* KernelLibVersion = "75";
 } // namespace
 
 NQumir::NCodeGen::TLlvmRunner::TLinkedModule CompileKernelAstCached(

@@ -126,7 +126,7 @@ set_tests_properties(test_reg_window_range PROPERTIES COST 50)
 # the fixtures are too small for auto to choose it). A full pass costs as much as
 # test_reg_0..3 together, so they are registered only on request.
 option(QDB_TEST_REG_VARIANTS
-    "Register the regression suite variants (test_reg_symmetric_join, test_reg_row_aggregate, test_reg_cascade_global)" OFF)
+    "Register the regression suite variants (test_reg_symmetric_join, test_reg_row_aggregate, test_reg_cascade_global, test_reg_dictionary_strings)" OFF)
 if(QDB_TEST_REG_VARIANTS)
     add_test(NAME test_reg_symmetric_join COMMAND test_reg ${QDB_REG_ARGS} --join:table=symmetric
         --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_symmetric_join.xml)
@@ -137,6 +137,11 @@ if(QDB_TEST_REG_VARIANTS)
     add_test(NAME test_reg_cascade_global COMMAND test_reg ${QDB_REG_ARGS} --aggregate:cascade_global=true
         --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_cascade_global.xml)
     set_tests_properties(test_reg_cascade_global PROPERTIES COST 400 LABELS variant)
+    # Dictionary-encoded fixtures read as dictionary codes (DictString) and decoded after the scan.
+    add_test(NAME test_reg_dictionary_strings COMMAND test_reg ${QDB_REG_ARGS}
+        --dictionary-fixtures --scan:dictionary_strings=true
+        --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_dictionary_strings.xml)
+    set_tests_properties(test_reg_dictionary_strings PROPERTIES COST 400 LABELS variant)
 endif()
 ut(test_equijoin test_equijoin.cpp)
 ut(test_outer_join_to_anti test_outer_join_to_anti.cpp)

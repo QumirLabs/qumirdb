@@ -1,6 +1,7 @@
 #include "qumirdb.h"
 
 #include <qdb/modules/qumirdb_runtime.h>
+#include <qdb/plan/types/dict_string.h>
 
 #include <qumir/parser/ast.h>
 
@@ -66,6 +67,7 @@ TTypePtr ColumnType(TTypeFactory& types) {
         {"MaskBitOffset", i32Type},
         {"Offsets", types.MakePointer(i64Type)},
         {"OffsetWidth", u8Type},
+        {"Dictionary", types.MakePointer(NQdb::StringDictionaryType(types))},
     });
 }
 
@@ -192,6 +194,8 @@ constexpr TTypeBuilder QumirDbTypeBuilders[] = {
     {"RowScratch", RowScratchType},
     {"StringView", StringHandleType},
     {"OwnedString", StringHandleType},
+    {"StringDictionary", NQdb::StringDictionaryLayout},
+    {"DictString", NQdb::DictStringLayout},
 };
 
 } // namespace

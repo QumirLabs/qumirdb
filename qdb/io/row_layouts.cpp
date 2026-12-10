@@ -1,6 +1,7 @@
 #include "row_layouts.h"
 
 #include <qdb/plan/types/date.h>
+#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/type_text.h>
@@ -21,7 +22,11 @@ std::vector<TValueLayout> RowLayouts(const NQumir::NAst::TTypePtr& type) {
         if (!value) {
             throw std::runtime_error("unsupported row column: " + SqlTypeName(field));
         }
-        layouts.push_back({.Width = value->Width, .Bitmap = value->Kind == EValueKind::Bool});
+        layouts.push_back({
+            .Width = value->Width,
+            .Bitmap = value->Kind == EValueKind::Bool,
+            .Dictionary = value->Kind == EValueKind::DictString,
+        });
     }
     return layouts;
 }
@@ -40,6 +45,9 @@ std::optional<TValueType> ValueTypeOf(const NQumir::NAst::TTypePtr& type) {
     }
     if (const auto* date = DateStorageType(value)) {
         return TValueType{.Kind = EValueKind::Date, .Width = date->BitWidth() / 8, .Nullable = nullable};
+    }
+    if (IsDictStringValueType(value)) {
+        return TValueType{.Kind = EValueKind::DictString, .Width = 4, .Nullable = nullable};
     }
     if (IsBinIntStorageType(value)) {
         return TValueType{.Kind = EValueKind::Signed, .Width = 16, .Nullable = nullable};

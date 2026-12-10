@@ -67,7 +67,7 @@ std::shared_ptr<const TSourceCode> MakeMorselSourceCode()
                 if (morsel->empty()) {
                     continue;
                 }
-                lane.Source = lane.Table->MakeSource(std::move(morsel), lane.Columns);
+                lane.Source = lane.Table->MakeSource(std::move(morsel), lane.Columns, lane.DictionaryColumns);
             }
             if (lane.Source->Next(rowSet)) {
                 return ETaskResult::OK;

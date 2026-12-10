@@ -217,6 +217,9 @@ int CompareValues(const TColumn& left, int32_t leftRow,
             return CompareScalar(BoolAt(left, leftRow), BoolAt(right, rightRow));
         case EValueKind::String:
             return StringAt(left, leftRow).compare(StringAt(right, rightRow));
+        case EValueKind::DictString:
+            // Dictionary codes are not ordered: they are decoded before a sort.
+            break;
     }
     throw std::runtime_error("sort: unsupported key kind");
 }

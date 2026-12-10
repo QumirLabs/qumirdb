@@ -36,6 +36,10 @@
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 
+#include <arrow/api.h>
+#include <arrow/io/api.h>
+#include <parquet/arrow/writer.h>
+
 #include <coroio/all.hpp>
 #include <coroio/actors/pool_actorsystem.hpp>
 #include <coroio/loop_pool.hpp>
@@ -649,6 +653,22 @@ TEST(DistributedSerialization, RejectsInvalidDimensionsAndLayouts) {
     auto flag = Encode(empty);
     Replace(flag, 40, uint64_t{2});
     EXPECT_THROW(TDecodedChunk{flag}, std::runtime_error);
+}
+
+// Dictionary codes index a dictionary of their process: a chunk carries dense rows only.
+TEST(DistributedSerialization, RejectsDictionaryColumns) {
+    std::array<int32_t, 3> codes{0, 1, 0};
+    TValueLayout layout{.Width = 4, .Dictionary = true};
+    TColumn column{.Data = reinterpret_cast<char*>(codes.data())};
+    TDataChunk message;
+    message.Descriptor = &layout;
+    message.RowSets = {{.Columns = &column, .ColumnCount = 1, .RowCount = 3}};
+    try {
+        Encode(message);
+        ADD_FAILURE() << "a dictionary column was encoded";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string(error.what()).find("dictionary column on the wire"), std::string::npos) << error.what();
+    }
 }
 
 TEST(DistributedSerialization, RejectsInvalidStringOffsets) {
@@ -4251,6 +4271,66 @@ TEST(DistributedScheduler, SplitsTheMorselsOfAScanByFragment) {
         std::iota(expected.begin(), expected.end(), 0);
         EXPECT_EQ(all, expected) << "queue " << queue;
     }
+}
+
+// With dictionary strings on, each scan lane hands its codes to the stage that decodes
+// them in the same fragment: every cut carries dense rows, which the wire takes.
+TEST(DistributedScheduler, CutsOnlyDenseRowsOfDictionaryScans) {
+    using namespace NQdb::NScheduler;
+    const std::string path = ::testing::TempDir() + "qdb_dictionary_split.parquet";
+    {
+        arrow::StringBuilder modes;
+        arrow::Int64Builder ids;
+        for (int64_t row = 0; row < 4000; ++row) {
+            ASSERT_TRUE(modes.Append(row % 3 == 0 ? "MAIL" : "AIR").ok());
+            ASSERT_TRUE(ids.Append(row).ok());
+        }
+        auto schema = arrow::schema({arrow::field("s", arrow::utf8(), false), arrow::field("id", arrow::int64(), false)});
+        auto table = arrow::Table::Make(schema, {modes.Finish().ValueOrDie(), ids.Finish().ValueOrDie()});
+        auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+        ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, 500).ok());
+    }
+    TParquetFile source(path);
+    TSettings settings;
+    settings.ScanSplit.MaxScanTasks = 4;
+    settings.Scan.DictionaryStrings = true;
+    auto lowered = LowerSql("SELECT s, count(*) FROM t GROUP BY s", source, settings);
+    auto carriesCodes = [](const IConnection& connection) {
+        return std::ranges::any_of(connection.RowLayouts(), &TValueLayout::Dictionary);
+    };
+    size_t codeConnections = 0;
+    for (const auto& connection : lowered.Graph->Connections()) {
+        codeConnections += carriesCodes(*connection);
+    }
+    ASSERT_EQ(codeConnections, 1u);
+    TNoSink sink;
+    AttachSink(lowered, sink);
+    TPartitioner partitioner(lowered.Graph->Seal(), 3);
+    partitioner.Do();
+    const auto split = ApplySplit(lowered, partitioner.TakePlan());
+    ASSERT_FALSE(split.Cuts().empty());
+    for (const auto& cut : split.Cuts()) {
+        for (const auto* edge : cut.Sink->Inbound) {
+            EXPECT_FALSE(carriesCodes(*edge->Connection)) << edge->Src->DebugKind;
+        }
+    }
+    const auto fragments = ExtractFragmentSpecs(lowered);
+    ASSERT_EQ(fragments.size(), 3u);
+    size_t scans = 0;
+    for (const auto& fragment : fragments) {
+        size_t fragmentScans = 0;
+        size_t decoders = 0;
+        for (const auto& node : fragment.Nodes) {
+            if (const auto* scan = std::get_if<TParquetScanNode>(&node.Body)) {
+                EXPECT_EQ(scan->DictionaryColumns, (std::vector<TDictionaryColumn>{{.Name = "s"}}));
+                ++fragmentScans;
+            }
+            decoders += node.DebugKind == "dict-decode";
+        }
+        EXPECT_EQ(fragmentScans, decoders);
+        scans += fragmentScans;
+    }
+    EXPECT_EQ(scans, 4u);
 }
 
 // The partitions of one shuffle lane in another fragment cross in one stream:

@@ -25,6 +25,11 @@ bool IsCteEdge(const TTaskEdge& edge) {
         || dynamic_cast<const TCtePublishTask*>(edge.Dst->Task);
 }
 
+// Dictionary codes index a dictionary of their process: only dense rows cross a cut.
+bool CarriesDictionaryCodes(const IConnection& connection) {
+    return std::ranges::any_of(connection.RowLayouts(), &TValueLayout::Dictionary);
+}
+
 } // namespace
 
 TPartitioner::TPartitioner(const TSealedTaskGraph& graph, int partitions)
@@ -277,11 +282,20 @@ void TPartitioner::Color() {
             int color = invalidColor;
             int colorUsage = std::numeric_limits<int>::max();
 
+            bool pinned = false;
             for (auto* edge : node->Outbound) {
                 if (edge->Kind == ETaskEdgeKind::Rowset) {
                     auto* parent = edge->Dst;
                     auto it = Colors_.find(parent);
-                    if (it != Colors_.end() && colorUsage > budget[it->second]) {
+                    if (it == Colors_.end()) {
+                        continue;
+                    }
+                    if (CarriesDictionaryCodes(*edge->Connection)) {
+                        color = it->second;
+                        pinned = true;
+                        break;
+                    }
+                    if (colorUsage > budget[it->second]) {
                         color = it->second;
                         colorUsage = budget[it->second];
                     }
@@ -291,7 +305,7 @@ void TPartitioner::Color() {
             auto it = std::min_element(budget.begin(), budget.end());
             int globalMin = it - budget.begin();
 
-            if (color == invalidColor || budget[color] != budget[globalMin]) {
+            if (!pinned && (color == invalidColor || budget[color] != budget[globalMin])) {
                 color = globalMin;
             }
 

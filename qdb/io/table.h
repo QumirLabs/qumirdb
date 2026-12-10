@@ -1,11 +1,12 @@
 #pragma once
 
 #include <cstdint>
-#include <vector>
-#include <unordered_set>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
+#include <vector>
 
 #include <qumir/parser/ast.h>
 #include <qdb/scheduler/lowering/scan_split.h>
@@ -20,12 +21,40 @@ namespace NKernel {
 struct TAnnotationContext;
 }
 
+// A string column that a scan reads as dictionary codes (DictString).
+struct TDictionaryColumn {
+    std::string Name;
+    // Whether the scan hashes the entries of each dictionary: a consumer of the column
+    // hashes it (a group-by, join, shuffle or runtime filter key).
+    bool NeedHashes = false;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.Name);
+        v(self.NeedHashes);
+    }
+
+    bool operator==(const TDictionaryColumn&) const = default;
+};
+
 struct ITable {
     virtual ~ITable() = default;
 
+    // The scan reads `dictionaryColumns`, which DictionaryColumns chose, as codes.
     virtual std::unique_ptr<ISource> MakeSource(
         std::optional<std::vector<int>> rowGroups,
-        std::optional<std::unordered_set<std::string>> restrictedColumns) const = 0;
+        std::optional<std::unordered_set<std::string>> restrictedColumns,
+        std::vector<TDictionaryColumn> dictionaryColumns) const = 0;
+
+    // The string columns among `columns` that a scan of `rowGroups` (nullopt: all) reads as
+    // dictionary codes: every data page of each of their chunks is dictionary-encoded, with a
+    // dictionary of less than half the chunk.
+    virtual std::vector<std::string> DictionaryColumns(
+        std::span<const std::string> /*columns*/,
+        const std::optional<std::vector<int>>& /*rowGroups*/) const
+    {
+        return {};
+    }
 
     virtual const TStatsPtr Stats() const = 0;
     virtual TSchema Schema(NQumir::NAst::TTypeFactory& types) const = 0;

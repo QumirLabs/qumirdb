@@ -364,6 +364,43 @@ TEST_P(TPartitionerGatherTest, GatherBalancesItsProducers) {
 
 INSTANTIATE_TEST_SUITE_P(Partitions, TPartitionerGatherTest, testing::Values(1, 2, 3, 10));
 
+// A scan that reads dictionary codes stays with the task that decodes them: codes index a
+// dictionary of their process, so cuts fall only on dense rows.
+TEST_F(TPartitionerTest, DictionaryCodesStayWithTheirDecoder) {
+    constexpr size_t lanes = 7;
+    auto connection = std::make_unique<TGatherConnection>();
+    connection->Resize(lanes, 1);
+    auto& gather = Graph_.AddConnection(std::move(connection));
+    auto& root = AddNode();
+    std::array<std::pair<TTaskNode*, TTaskNode*>, lanes> scans;
+    for (size_t lane = 0; lane < lanes; ++lane) {
+        auto& scan = AddNode();
+        auto& decode = AddNode();
+        auto& codes = Graph_.AddConnection(std::make_unique<TOneToOneConnection>());
+        codes.SetRowLayouts({{.Width = 4, .Dictionary = true}, {.Width = 8}});
+        AddEdge(scan, decode, codes);
+        AddEdge(decode, root, gather, lane, 0);
+        scans[lane] = {&scan, &decode};
+    }
+    std::string error;
+    const auto sealed = Graph_.Seal(&error);
+    ASSERT_TRUE(sealed) << error;
+
+    TPartitioner partitioner(sealed, 3);
+    partitioner.Do();
+    ASSERT_NO_FATAL_FAILURE(CheckResult(partitioner, 3));
+    std::set<int> colors;
+    for (const auto& [scan, decode] : scans) {
+        EXPECT_EQ(partitioner.Colors().at(scan), partitioner.Colors().at(decode));
+        colors.insert(partitioner.Colors().at(scan));
+    }
+    EXPECT_EQ(colors.size(), 3u);
+    for (const auto* edge : partitioner.SplitEdges()) {
+        EXPECT_FALSE(std::ranges::any_of(edge->Connection->RowLayouts(), &NQdb::TValueLayout::Dictionary));
+    }
+    ASSERT_NO_FATAL_FAILURE(ApplyPlan(partitioner));
+}
+
 TEST_F(TPartitionerTest, DiamondHasOnlyFinalColorCuts) {
     auto& source = AddNode();
     auto& left = AddNode();

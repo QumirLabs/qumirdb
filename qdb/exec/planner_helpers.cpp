@@ -15,6 +15,7 @@
 #include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
+#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/type_text.h>
 
@@ -398,7 +399,7 @@ NQumir::NAst::TTypePtr BuildSourceRuntimeType(NQumir::NAst::TTypeFactory& types,
             cols.insert(dot != std::string::npos ? name.substr(dot + 1) : name);
         }
         src.RestrictColumns(cols);
-        narrowed = table->MakeSource(std::nullopt, std::move(cols));
+        narrowed = table->MakeSource(std::nullopt, std::move(cols), {});
     }
 
     auto&& qualSt = src.OutputColumns();
@@ -421,6 +422,37 @@ NQumir::NAst::TTypePtr BuildSourceRuntimeType(NQumir::NAst::TTypeFactory& types,
         } else {
             fields.emplace_back(bare, col.Type);
         }
+    }
+    return types.MakeStruct(std::move(fields));
+}
+
+NQumir::NAst::TTypePtr DictionaryScanType(
+    NQumir::NAst::TTypeFactory& types,
+    const NQumir::NAst::TTypePtr& rowType,
+    std::span<const std::string> dictionaryColumns)
+{
+    const auto* row = static_cast<const NQumir::NAst::TStructType*>(rowType);
+    auto fields = row->Fields;
+    for (auto& [name, type] : fields) {
+        const auto dot = name.rfind('.');
+        const auto bare = dot != std::string::npos ? name.substr(dot + 1) : name;
+        if (std::ranges::find(dictionaryColumns, bare) == dictionaryColumns.end()) {
+            continue;
+        }
+        const auto dictString = MakeDictStringType(types);
+        type = IsNullableType(type) ? MakeNullableType(types, dictString) : dictString;
+    }
+    return types.MakeStruct(std::move(fields));
+}
+
+NQumir::NAst::TTypePtr DecodedRowType(
+    NQumir::NAst::TTypeFactory& types,
+    const NQumir::NAst::TTypePtr& rowType)
+{
+    const auto* row = static_cast<const NQumir::NAst::TStructType*>(rowType);
+    auto fields = row->Fields;
+    for (auto& [_, type] : fields) {
+        type = SqlValueType(types, type);
     }
     return types.MakeStruct(std::move(fields));
 }
@@ -781,6 +813,43 @@ TProjectPlan BuildProjectPlan(
             .ComputedIsNullable = std::move(plan.ComputedIsNullable),
         },
     };
+}
+
+TProjectPlan BuildDictDecodePlan(
+    NQumir::NAst::TTypeFactory& types,
+    const NQumir::NAst::TTypePtr& inputType,
+    TKernelCompilerOptions options)
+{
+    using namespace NQumir::NAst;
+    if (!options.RuntimeContext) {
+        options.RuntimeContext = std::make_shared<TRuntimeContext>();
+    }
+    const auto* input = static_cast<const TStructType*>(inputType);
+    NQumir::TLocation loc{};
+    TProjectPlan plan{.OutputType = DecodedRowType(types, inputType)};
+    std::vector<TExprPtr> views;
+    std::vector<TTypePtr> viewTypes;
+    for (size_t i = 0; i < input->Fields.size(); ++i) {
+        const auto& [name, type] = input->Fields[i];
+        if (!IsDictStringType(type)) {
+            plan.Plan.Columns.push_back({.Index = static_cast<int32_t>(i)});
+            continue;
+        }
+        const auto decoded = SqlValueType(types, type);
+        plan.Plan.Columns.push_back({.Computed = true, .Index = static_cast<int32_t>(views.size())});
+        views.push_back(NQumir::MakeIntrusive<TCallExpr>(loc,
+            NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_dict_view"),
+            std::vector<TExprPtr>{NQumir::MakeIntrusive<TIdentExpr>(loc, name)}));
+        viewTypes.push_back(ProjectJitType(types, decoded));
+        plan.Plan.ComputedWidths.push_back(ProjectColumnWidth(decoded));
+        plan.Plan.ComputedIsString.push_back(true);
+        plan.Plan.ComputedIsNullable.push_back(IsNullableType(decoded));
+    }
+    auto spec = NKernel::BuildProjectKernelSpec(
+        types, options.Annotation, *input, views, viewTypes, "<project>", options.RuntimeContext.get());
+    TKernelCompiler compiler(std::move(options));
+    plan.Plan.Kernel = compiler.CompileProject(spec).Kernel;
+    return plan;
 }
 
 TSortPlanData BuildSortPlanData(

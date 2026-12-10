@@ -1,4 +1,5 @@
 #include <qdb/io/parquet/column_scan.h>
+#include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/plan/types/decimal.h>
 
 #include <parquet/column_reader.h>
@@ -8,7 +9,9 @@
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -98,27 +101,27 @@ struct TNulls {
 };
 
 // Reads `rows` values in chunks of at most one page and ChunkRows rows, and marks their NULLs.
-// `reader` returns the column reader of the current row group with values left, `valuesAt(row)`
-// where the chunk starting at `row` is decoded to, and `store(row, levels, valuesRead, defLevels)`
+// `reader` returns the column reader of the current row group with values left;
+// `read(reader, row, batch, defLevels, valuesRead)` reads at most `batch` rows of the chunk
+// starting at `row` and returns their levels; `store(row, levels, valuesRead, defLevels)`
 // takes the chunk: `valuesRead` dense values for `levels` rows.
-template <typename TDType, typename TReader, typename TValuesAt, typename TStore>
+template <typename TReader, typename TRead, typename TStore>
 void ReadChunks(
     int64_t rows,
     int16_t maxDef,
     TReader&& reader,
-    TValuesAt&& valuesAt,
+    TRead&& read,
     TNulls& nulls,
     TStore&& store)
 {
     std::vector<int16_t> defLevels(maxDef > 0 ? ChunkRows : 0);
     for (int64_t row = 0; row < rows;) {
-        auto& typed = static_cast<parquet::TypedColumnReader<TDType>&>(reader());
         int64_t valuesRead = 0;
-        const int64_t levels = typed.ReadBatch(
+        const int64_t levels = read(
+            reader(),
+            row,
             std::min(rows - row, ChunkRows),
             maxDef > 0 ? defLevels.data() : nullptr,
-            nullptr,
-            valuesAt(row),
             &valuesRead);
         if (valuesRead != levels) {
             nulls.Mark(row, defLevels.data(), maxDef, levels);
@@ -126,6 +129,55 @@ void ReadChunks(
         store(row, levels, valuesRead, defLevels.data());
         row += levels;
     }
+}
+
+// The read of ReadChunks that decodes the values of the chunk starting at `row` to `valuesAt(row)`.
+template <typename TDType, typename TValuesAt>
+auto ReadValuesTo(TValuesAt& valuesAt) {
+    return [&valuesAt](
+        parquet::ColumnReader& reader, int64_t row, int64_t batch, int16_t* defLevels, int64_t* valuesRead)
+    {
+        return static_cast<parquet::TypedColumnReader<TDType>&>(reader).ReadBatch(
+            batch, defLevels, nullptr, valuesAt(row), valuesRead);
+    };
+}
+
+std::string_view Entry(const TScanDictionary& dictionary, int64_t index) {
+    const auto begin = dictionary.Offsets[index];
+    return {reinterpret_cast<const char*>(dictionary.Data.data()) + begin,
+        static_cast<size_t>(dictionary.Offsets[index + 1] - begin)};
+}
+
+std::vector<uint64_t> HashEntries(const TScanDictionary& dictionary) {
+    std::vector<uint64_t> hashes(static_cast<size_t>(dictionary.Size()));
+    for (size_t i = 0; i < hashes.size(); ++i) {
+        const auto entry = Entry(dictionary, static_cast<int64_t>(i));
+        hashes[i] = static_cast<uint64_t>(qdb_string_hash_bytes(
+            reinterpret_cast<const uint8_t*>(entry.data()), static_cast<int64_t>(entry.size())));
+    }
+    return hashes;
+}
+
+// Whether the entries are distinct: those whose hashes are equal compare by their bytes.
+bool Distinct(const TScanDictionary& dictionary, const std::vector<uint64_t>& hashes) {
+    std::vector<int64_t> order(hashes.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::ranges::sort(order, {}, [&](int64_t index) { return hashes[index]; });
+    for (size_t first = 0; first < order.size();) {
+        size_t end = first + 1;
+        while (end < order.size() && hashes[order[end]] == hashes[order[first]]) {
+            ++end;
+        }
+        for (size_t i = first; i < end; ++i) {
+            for (size_t j = i + 1; j < end; ++j) {
+                if (Entry(dictionary, order[i]) == Entry(dictionary, order[j])) {
+                    return false;
+                }
+            }
+        }
+        first = end;
+    }
+    return true;
 }
 
 // Reads `rows` values into `out`, decoding each raw value with `decode`; a NULL row stores zero.
@@ -149,7 +201,7 @@ void ReadRows(
             return chunk.data();
         }
     };
-    ReadChunks<TDType>(rows, maxDef, reader, valuesAt, nulls,
+    ReadChunks(rows, maxDef, reader, ReadValuesTo<TDType>(valuesAt), nulls,
         [&](int64_t row, int64_t levels, int64_t valuesRead, const int16_t* defLevels) {
             const TValue* values = valuesAt(row);
             TStorage* target = out + row;
@@ -233,21 +285,77 @@ TDecimalSpec DecimalSpecOf(const parquet::ColumnDescriptor& descriptor) {
     return {.Precision = descriptor.type_precision(), .Scale = descriptor.type_scale()};
 }
 
+bool IsStringType(const arrow::DataType& type) {
+    return type.id() == arrow::Type::STRING || type.id() == arrow::Type::LARGE_STRING;
+}
+
 } // namespace
+
+int64_t TScanDictionary::Size() const {
+    return static_cast<int64_t>(Offsets.size()) - 1;
+}
+
+void TScanDictionary::Append(const uint8_t* data, int64_t size) {
+    Data.insert(Data.end(), data, data + size);
+    Offsets.push_back(static_cast<int64_t>(Data.size()));
+}
+
+void TScanDictionary::Seal(bool unique) {
+    Handle = {
+        .Size = Size(),
+        .Offsets = Offsets.data(),
+        .Data = Data.data(),
+        .Hashes = Hashes.empty() ? nullptr : Hashes.data(),
+        .Unique = unique,
+    };
+}
+
+std::shared_ptr<const TScanDictionary> CopyChunkDictionary(
+    std::span<const parquet::ByteArray> entries, bool keepHashes)
+{
+    auto dictionary = std::make_shared<TScanDictionary>();
+    int64_t bytes = 0;
+    for (const auto& entry : entries) {
+        bytes += entry.len;
+    }
+    dictionary->Data.reserve(static_cast<size_t>(bytes));
+    dictionary->Offsets.reserve(entries.size() + 1);
+    for (const auto& entry : entries) {
+        dictionary->Append(entry.ptr, entry.len);
+    }
+    if (entries.empty()) {
+        dictionary->Append(nullptr, 0);
+    }
+    auto hashes = HashEntries(*dictionary);
+    const bool unique = Distinct(*dictionary, hashes);
+    if (keepHashes) {
+        dictionary->Hashes = std::move(hashes);
+    }
+    dictionary->Seal(unique);
+    return dictionary;
+}
 
 TParquetColumnScan::TParquetColumnScan(
     parquet::ParquetFileReader& file,
     int column,
     const std::shared_ptr<arrow::DataType>& fieldType,
     std::vector<int> rowGroups,
-    arrow::MemoryPool* memoryPool)
+    arrow::MemoryPool* memoryPool,
+    EStrings strings)
     : File_(file)
     , Column_(column)
     , RowGroups_(std::move(rowGroups))
     , MemoryPool_(memoryPool)
     , Descriptor_(File_.metadata()->schema()->Column(Column_))
     , Type_(fieldType)
+    , Strings_(strings)
 {
+    if (Strings_ != EStrings::Values) {
+        if (!IsStringType(*Type_)) {
+            throw std::runtime_error("parquet column scan: dictionary codes of a column that is not a string");
+        }
+        Type_ = arrow::int32();
+    }
     if (Type_->id() == arrow::Type::DECIMAL128) {
         const auto spec = DecimalSpecOf(*Descriptor_);
         Type_ = DecimalStorageOf(spec) == EDecimalStorage::I64
@@ -293,14 +401,14 @@ const std::shared_ptr<arrow::DataType>& TParquetColumnScan::Type() const {
     return Type_;
 }
 
-std::shared_ptr<arrow::Array> TParquetColumnScan::Read(int64_t rows) {
-    switch (Type_->id()) {
-        case arrow::Type::STRING:
-        case arrow::Type::LARGE_STRING:
-            return ReadStrings(rows);
-        default:
-            return ReadDecimals(rows);
+TColumnRead TParquetColumnScan::Read(int64_t rows) {
+    if (Strings_ != EStrings::Values) {
+        return ReadCodes(rows);
     }
+    if (IsStringType(*Type_)) {
+        return {.Values = ReadStrings(rows)};
+    }
+    return {.Values = ReadDecimals(rows)};
 }
 
 parquet::ColumnReader& TParquetColumnScan::Reader() {
@@ -309,8 +417,11 @@ parquet::ColumnReader& TParquetColumnScan::Reader() {
             throw std::runtime_error("parquet column scan ran past its row groups");
         }
         auto rowGroup = File_.RowGroup(RowGroups_[NextRowGroup_++]);
-        Reader_ = parquet::ColumnReader::Make(
-            Descriptor_, rowGroup->GetColumnPageReader(Column_), MemoryPool_);
+        ChunkDictionary_.reset();
+        // Arrow exposes the dictionary only when the encoding stats prove every data page uses it.
+        Reader_ = Strings_ == EStrings::Values
+            ? parquet::ColumnReader::Make(Descriptor_, rowGroup->GetColumnPageReader(Column_), MemoryPool_)
+            : rowGroup->ColumnWithExposeEncoding(Column_, parquet::ExposedEncoding::DICTIONARY);
     }
     return *Reader_;
 }
@@ -381,7 +492,7 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadStrings(int64_t rows) {
     auto valuesAt = [&](int64_t) {
         return values.data();
     };
-    ReadChunks<parquet::ByteArrayType>(rows, maxDef, reader, valuesAt, nulls,
+    ReadChunks(rows, maxDef, reader, ReadValuesTo<parquet::ByteArrayType>(valuesAt), nulls,
         [&](int64_t row, int64_t levels, int64_t valuesRead, const int16_t* defLevels) {
             int64_t chunkBytes = 0;
             for (int64_t i = 0; i < valuesRead; ++i) {
@@ -418,6 +529,117 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadStrings(int64_t rows) {
         : Type_;
     return arrow::MakeArray(arrow::ArrayData::Make(
         std::move(type), rows, {std::move(nulls.Bitmap), std::move(offsets), std::move(data)}, nulls.Count));
+}
+
+TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
+    const int16_t maxDef = Descriptor_->max_definition_level();
+    const bool keepHashes = Strings_ == EStrings::CodesWithHashes;
+    auto buffer = Allocate(rows * static_cast<int64_t>(sizeof(int32_t)), MemoryPool_);
+    auto* codes = reinterpret_cast<int32_t*>(buffer->mutable_data());
+    TNulls nulls{.Rows = rows, .MemoryPool = MemoryPool_};
+    // The rows of one row group and the dictionary their codes index.
+    struct TPart {
+        size_t RowGroup = 0;
+        int64_t FirstRow = 0;
+        std::shared_ptr<const TScanDictionary> Dictionary;
+        // The values of a row group read without its dictionary.
+        std::shared_ptr<TScanDictionary> Values;
+    };
+    std::vector<TPart> parts;
+    std::vector<parquet::ByteArray> values;
+    auto reader = [this]() -> parquet::ColumnReader& {
+        return Reader();
+    };
+    auto read = [&](parquet::ColumnReader& column, int64_t row, int64_t batch, int16_t* defLevels,
+        int64_t* valuesRead) -> int64_t
+    {
+        if (parts.empty() || parts.back().RowGroup != NextRowGroup_) {
+            parts.push_back({.RowGroup = NextRowGroup_, .FirstRow = row});
+        }
+        auto& part = parts.back();
+        auto& typed = static_cast<parquet::TypedColumnReader<parquet::ByteArrayType>&>(column);
+        if (column.GetExposedEncoding() == parquet::ExposedEncoding::DICTIONARY) {
+            const parquet::ByteArray* entries = nullptr;
+            int32_t size = 0;
+            const int64_t levels = typed.ReadBatchWithDictionary(
+                batch, defLevels, nullptr, codes + row, valuesRead, &entries, &size);
+            if (!ChunkDictionary_) {
+                // The page of the dictionary belongs to the reader: it is copied once per chunk.
+                ChunkDictionary_ = CopyChunkDictionary({entries, static_cast<size_t>(size)}, keepHashes);
+            }
+            part.Dictionary = ChunkDictionary_;
+            return levels;
+        }
+        values.resize(ChunkRows);
+        const int64_t levels = typed.ReadBatch(batch, defLevels, nullptr, values.data(), valuesRead);
+        if (!part.Values) {
+            part.Values = std::make_shared<TScanDictionary>();
+        }
+        for (int64_t i = 0; i < *valuesRead; ++i) {
+            codes[row + i] = static_cast<int32_t>(part.Values->Size());
+            part.Values->Append(values[i].ptr, values[i].len);
+        }
+        return levels;
+    };
+    ReadChunks(rows, maxDef, reader, read, nulls,
+        [&](int64_t row, int64_t levels, int64_t valuesRead, const int16_t* defLevels) {
+            if (valuesRead == levels) {
+                return;
+            }
+            // Dense codes move to their rows from the back, so in place; a NULL row takes code 0.
+            int32_t* target = codes + row;
+            int64_t next = valuesRead;
+            for (int64_t i = levels; i-- > 0;) {
+                target[i] = defLevels[i] == maxDef ? target[--next] : 0;
+            }
+        });
+    for (auto& part : parts) {
+        if (!part.Values) {
+            continue;
+        }
+        auto& entries = *part.Values;
+        if (entries.Size() == 0) {
+            entries.Append(nullptr, 0);
+        }
+        if (keepHashes) {
+            entries.Hashes = HashEntries(entries);
+        }
+        entries.Seal(/*unique=*/false);
+        part.Dictionary = std::move(part.Values);
+    }
+
+    std::shared_ptr<const TScanDictionary> dictionary;
+    if (parts.size() == 1) {
+        dictionary = parts.front().Dictionary;
+    } else {
+        // A batch has one dictionary: rows of several row groups index the join of theirs.
+        auto joined = std::make_shared<TScanDictionary>();
+        for (size_t k = 0; k < parts.size(); ++k) {
+            const auto& entries = *parts[k].Dictionary;
+            const auto shift = static_cast<int32_t>(joined->Size());
+            const int64_t end = k + 1 < parts.size() ? parts[k + 1].FirstRow : rows;
+            for (int64_t row = parts[k].FirstRow; row < end; ++row) {
+                if (!nulls.Bitmap || arrow::bit_util::GetBit(nulls.Bitmap->data(), row)) {
+                    codes[row] += shift;
+                }
+            }
+            const auto base = static_cast<int64_t>(joined->Data.size());
+            joined->Data.insert(joined->Data.end(), entries.Data.begin(), entries.Data.end());
+            for (size_t i = 1; i < entries.Offsets.size(); ++i) {
+                joined->Offsets.push_back(base + entries.Offsets[i]);
+            }
+            if (keepHashes) {
+                joined->Hashes.insert(joined->Hashes.end(), entries.Hashes.begin(), entries.Hashes.end());
+            }
+        }
+        joined->Seal(/*unique=*/false);
+        dictionary = std::move(joined);
+    }
+    return {
+        .Values = arrow::MakeArray(arrow::ArrayData::Make(
+            Type_, rows, {std::move(nulls.Bitmap), std::move(buffer)}, nulls.Count)),
+        .Dictionary = std::move(dictionary),
+    };
 }
 
 } // namespace NQdb

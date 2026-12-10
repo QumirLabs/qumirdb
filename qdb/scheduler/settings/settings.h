@@ -86,6 +86,12 @@ struct TScanSplitSettings {
     size_t MorselRows = 1 << 18;
 };
 
+struct TScanSettings {
+    // Read the string columns whose chunks are all dictionary-encoded as codes into their
+    // dictionaries (DictString); a stage right after the scan decodes them.
+    bool DictionaryStrings = false;
+};
+
 // Which hash table an inner equi-join with a fixed build side uses. Row is the
 // arena of build rows behind a salted pointer table (kernel/join/join_rows.oz);
 // Symmetric is the symmetric Robin Hood table with per-key row-id buckets.
@@ -298,6 +304,7 @@ struct TSettings {
     TTransportSettings Transport;
     TQueueSettings Queue;
     TScanSplitSettings ScanSplit;
+    TScanSettings Scan;
     THashShuffleSettings HashShuffle;
     TJoinSettings Join;
     TAggregateSettings Aggregate;

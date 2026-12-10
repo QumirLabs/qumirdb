@@ -14,6 +14,18 @@
 
 namespace NQdb {
 
+// The entries of a dictionary-encoded string column of one batch. A scan copies
+// the dictionary of a Parquet column chunk once and shares it with its batches.
+struct TStringDictionary {
+    int64_t Size; // entries, at least 1: a code of any row is in bounds
+    const int64_t* Offsets; // Size + 1 offsets into Data, from 0
+    const uint8_t* Data;
+    // qdb_string_hash_bytes of each entry; null when no consumer asked for them.
+    const uint64_t* Hashes;
+    // The scan checked that the entries are distinct.
+    bool Unique;
+};
+
 struct TColumn {
     // Fixed-width values and bits cover every row: a null's value is unspecified but readable.
     char* Data;
@@ -22,7 +34,15 @@ struct TColumn {
     int32_t MaskBitOffset = 0;
     void* Offsets; // raw offsets buffer for variable-length types; null for fixed-width
     uint8_t OffsetWidth; // 4 for STRING, 8 for LARGE_STRING, 0 otherwise
+    // The dictionary of a DictString column, whose Data holds an int32 code per row (0 for
+    // a NULL row). Only such a column reads it, as only a bool column reads DataBitOffset.
+    const TStringDictionary* Dictionary = nullptr;
 };
+
+// Mirrored by TColumn in qumirdb.oz, ColumnType in qumirdb.cpp and the exported browser layout.
+// join/materialize.oz and sort/materialize.oz allocate columns with this literal size.
+static_assert(sizeof(TColumn) == 56);
+static_assert(sizeof(TStringDictionary) == 40);
 
 struct TRowSet {
     TColumn* Columns;

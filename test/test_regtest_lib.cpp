@@ -178,7 +178,7 @@ TEST(RegTestOptions, FlagRejectsAValue) {
 
 TEST(RegTestOptions, UnknownOptionFailsAndListsKnownOptionsFromTheTable) {
     const auto error = OptionError({"--trace-fixture"});
-    for (const char* name : {"--config", "--timing", "--trace-fixtures", "--canonize", "--print", "--help",
+    for (const char* name : {"--config", "--timing", "--trace-fixtures", "--dictionary-fixtures", "--canonize", "--print", "--help",
         "--section:key=value", "--gtest_"})
     {
         EXPECT_NE(error.find(name), std::string::npos) << name << " in: " << error;

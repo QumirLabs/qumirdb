@@ -259,7 +259,8 @@ public:
 
     std::unique_ptr<NQdb::ISource> MakeSource(
         std::optional<std::vector<int>>,
-        std::optional<std::unordered_set<std::string>> names) const override
+        std::optional<std::unordered_set<std::string>> names,
+        std::vector<NQdb::TDictionaryColumn>) const override
     {
         std::vector<NQdb::TColumnSchema> columns;
         for (const auto& column : AllColumns_) {
@@ -945,6 +946,8 @@ NQdb::NScheduler::TSettings ParseSchedulerSettings(const llvm::json::Object& roo
     settings.Join.Table = NQdb::NScheduler::EJoinTableKind::Symmetric;
     // It also keeps every aggregate in the swiss table.
     settings.Aggregate.Table = NQdb::NScheduler::EAggregateTableKind::Swiss;
+    // Its sources are read in the browser, which has no dictionary codes.
+    settings.Scan.DictionaryStrings = false;
 
     const auto* optionsValue = root.get("options");
     const auto* options = optionsValue ? optionsValue->getAsObject() : nullptr;
@@ -1883,13 +1886,14 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
         layout = llvm::json::Object{
             {"pointerSize", 4},
             {"column", llvm::json::Object{
-                {"size", 24},
+                {"size", 28},
                 {"data", 0},
                 {"dataBitOffset", 4},
                 {"mask", 8},
                 {"maskBitOffset", 12},
                 {"offsets", 16},
                 {"offsetWidth", 20},
+                {"dictionary", 24},
             }},
             {"rowset", llvm::json::Object{
                 {"size", 48},
@@ -1920,13 +1924,14 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
         layout = llvm::json::Object{
             {"pointerSize", 8},
             {"column", llvm::json::Object{
-                {"size", 48},
+                {"size", 56},
                 {"data", 0},
                 {"dataBitOffset", 8},
                 {"mask", 16},
                 {"maskBitOffset", 24},
                 {"offsets", 32},
                 {"offsetWidth", 40},
+                {"dictionary", 48},
             }},
             {"rowset", llvm::json::Object{
                 {"size", 64},
@@ -2735,6 +2740,11 @@ struct TExecPlanCodec {
             case NQdb::EExecPlanNodeKind::LateMaterialize: {
                 Unsupported = UnsupportedExec(
                     "late-materialize is only supported by the native runtime");
+                return;
+            }
+            case NQdb::EExecPlanNodeKind::DictDecode: {
+                Unsupported = UnsupportedExec(
+                    "dict-decode is only supported by the native runtime");
                 return;
             }
             case NQdb::EExecPlanNodeKind::UnionAll:

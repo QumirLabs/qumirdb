@@ -304,9 +304,12 @@ private:
 
         switch (stage.Kind) {
             case EExecPlanNodeKind::Source:
-                outputType = BuildSourceRuntimeType(
+                outputType = DictionaryScanType(*Lowered_.Types, BuildSourceRuntimeType(
                     *Lowered_.Types, *const_cast<TSourceOperator*>(
-                        static_cast<const TSourceOperator*>(stage.Operator)));
+                        static_cast<const TSourceOperator*>(stage.Operator))), stage.DictionaryColumns);
+                break;
+            case EExecPlanNodeKind::DictDecode:
+                outputType = DecodedRowType(*Lowered_.Types, inputs[0].OutputType);
                 break;
             case EExecPlanNodeKind::OneRow:
                 outputType = stage.Operator->OutputColumns();

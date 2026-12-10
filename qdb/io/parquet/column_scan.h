@@ -1,12 +1,46 @@
 #pragma once
 
+#include <qdb/io/io.h>
+
 #include <arrow/api.h>
 #include <parquet/file_reader.h>
 
+#include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace NQdb {
+
+// The entries of a string dictionary and the TStringDictionary handle over them. Sealed
+// once, then shared by the batches whose codes index it.
+struct TScanDictionary {
+    std::vector<int64_t> Offsets{0};
+    std::vector<uint8_t> Data;
+    // A qdb_string_hash_bytes per entry, or none.
+    std::vector<uint64_t> Hashes;
+    TStringDictionary Handle{};
+
+    TScanDictionary() = default;
+    TScanDictionary(const TScanDictionary&) = delete;
+    TScanDictionary& operator=(const TScanDictionary&) = delete;
+
+    int64_t Size() const;
+    void Append(const uint8_t* data, int64_t size);
+    // Points Handle at the entries, of which there is at least one: code 0 of a NULL row.
+    void Seal(bool unique);
+};
+
+// The copy of a Parquet column chunk's dictionary. Unique compares the bytes of the
+// entries whose hashes are equal; the hashes stay only when `keepHashes`.
+std::shared_ptr<const TScanDictionary> CopyChunkDictionary(
+    std::span<const parquet::ByteArray> entries, bool keepHashes);
+
+// What a Read returns: the values, or the codes and the one dictionary they index.
+struct TColumnRead {
+    std::shared_ptr<arrow::Array> Values;
+    std::shared_ptr<const TScanDictionary> Dictionary;
+};
 
 // Reads one flat column of a scan with the Parquet column reader instead of Arrow's FileReader,
 // whose builders convert and append the values one by one. The values are taken from where the
@@ -14,32 +48,48 @@ namespace NQdb {
 // - a DECIMAL comes out in the storage of its precision (DecimalStorageOf): an INT64 column at i64
 //   storage is written straight into the output, INT32 is widened, and (FIXED_LEN_)BYTE_ARRAY is
 //   decoded from its big-endian bytes;
-// - a string (BYTE_ARRAY) is copied into the offsets and data of its Arrow type, STRING or LARGE_STRING.
+// - a string (BYTE_ARRAY) is copied into the offsets and data of its Arrow type, STRING or LARGE_STRING;
+// - or, for a dictionary string column, a string comes as its int32 code (see ReadCodes).
 class TParquetColumnScan {
 public:
+    // How a string column is read.
+    enum class EStrings {
+        Values,
+        // Codes into a dictionary, with the hashes of its entries or without.
+        Codes,
+        CodesWithHashes,
+    };
+
     TParquetColumnScan(
         parquet::ParquetFileReader& file,
         int column,
         const std::shared_ptr<arrow::DataType>& fieldType,
         std::vector<int> rowGroups,
-        arrow::MemoryPool* memoryPool);
+        arrow::MemoryPool* memoryPool,
+        EStrings strings = EStrings::Values);
     ~TParquetColumnScan();
 
     // Whether the scan reads this column, the leaf of a top-level field of Arrow type `fieldType`.
     static bool Supports(const parquet::ColumnDescriptor& descriptor, const arrow::DataType& fieldType);
 
-    // The Arrow type of the arrays Read returns: Decimal64 or Decimal128 by storage, or the string type.
+    // The Arrow type of the arrays Read returns: Decimal64 or Decimal128 by storage, the string
+    // type, or int32 codes.
     const std::shared_ptr<arrow::DataType>& Type() const;
 
     // The next `rows` values of the column, continuing across row groups. A STRING read of more
     // than 2 GiB comes as LARGE_STRING, where Arrow would split the batch.
-    std::shared_ptr<arrow::Array> Read(int64_t rows);
+    TColumnRead Read(int64_t rows);
 
 private:
     // The column reader of the current row group with values left.
     parquet::ColumnReader& Reader();
     std::shared_ptr<arrow::Array> ReadDecimals(int64_t rows);
     std::shared_ptr<arrow::Array> ReadStrings(int64_t rows);
+    // The codes of the rows into one dictionary, NULL rows code 0. A row group whose data
+    // pages are all dictionary-encoded gives the codes of its chunk's dictionary; any other
+    // gives its values a batch dictionary of their own. Rows of several row groups take a
+    // dictionary that joins theirs.
+    TColumnRead ReadCodes(int64_t rows);
 
     parquet::ParquetFileReader& File_;
     const int Column_;
@@ -48,8 +98,11 @@ private:
     arrow::MemoryPool* MemoryPool_;
     const parquet::ColumnDescriptor* Descriptor_;
     std::shared_ptr<arrow::DataType> Type_;
+    const EStrings Strings_;
     // The reader of the current row group.
     std::shared_ptr<parquet::ColumnReader> Reader_;
+    // The copy of the dictionary of the current row group's chunk, once read.
+    std::shared_ptr<const TScanDictionary> ChunkDictionary_;
 };
 
 } // namespace NQdb

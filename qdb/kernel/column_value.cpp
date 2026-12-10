@@ -1,6 +1,7 @@
 #include <qdb/kernel/column_value.h>
 #include <qdb/kernel/gen.h>
 #include <qdb/plan/types/date.h>
+#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/type_text.h>
@@ -22,6 +23,9 @@ int64_t FixedValueWidth(const NQumir::NAst::TTypePtr& type) {
     // Tasks call this, so it reads the storage width without building a storage type.
     if (auto decimal = DecimalSpecOf(type)) {
         return DecimalStorageBytes(*decimal);
+    }
+    if (IsDictStringType(type)) {
+        return 4;
     }
     const auto& valueType = UnwrapNamedValueType(UnwrapNullableType(type));
     if (auto integer = MaybeIntegerType(valueType)) {
@@ -117,6 +121,24 @@ TColumnValueAst BuildColumnValueAst(
             std::vector<std::string>{"V"});
     };
 
+    if (IsDictStringValueType(valueType)) {
+        // A NULL row has code 0, which every dictionary has: the code is read unconditionally.
+        const std::string codesName = temporaryPrefix + "_codes";
+        auto pointerType = types.MakePointer(i32Type);
+        commonSetup.insert(commonSetup.end(), {
+            NQumir::MakeIntrusive<TVarStmt>(loc, codesName, pointerType),
+            NQumir::MakeIntrusive<TAssignExpr>(loc, codesName,
+                cast(cast(field("Data"), i64Type), pointerType)),
+        });
+        auto value = NQumir::MakeIntrusive<TStructConstructExpr>(loc, valueType,
+            std::vector<TExprPtr>{index(ident(codesName), ident(rowName)), field("Dictionary")});
+        return {
+            .Setup = std::move(commonSetup),
+            .Value = std::move(value),
+            .IsValid = std::move(validity),
+            .ValueType = valueType,
+        };
+    }
     if (MaybeIntegerType(type) || TMaybeType<TFloatType>(type) ||
         isBinIntValue)
     {

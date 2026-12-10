@@ -157,6 +157,8 @@ TEngineConfigBuilder BuildEngineConfig() {
         "Scans of at most this many rows are not split; 0 splits every scan.");
     b.Size("morsel_rows", [](auto& s) -> auto& { return s.Scheduler.ScanSplit.MorselRows; },
         "Least rows of a morsel that the lanes of a split scan take in turn; 0 keeps static ranges.");
+    b.Bool("dictionary_strings", [](auto& s) -> auto& { return s.Scheduler.Scan.DictionaryStrings; },
+        "Read dictionary-encoded string columns as dictionary codes and decode them after the scan.");
 
     b.Section("join");
     b.Enum("table", NScheduler::JoinTableKindNames, NScheduler::ParseJoinTableKind,
