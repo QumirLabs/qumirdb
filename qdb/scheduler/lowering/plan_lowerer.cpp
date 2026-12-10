@@ -1615,13 +1615,44 @@ private:
         return probe;
     }
 
-    // The estimated bytes of the row join table of `join`: per build row, the
-    // kept columns (the keys alone for a SEMI/ANTI join without a residual),
-    // the 8-byte chain word and 2 to 4 table entries of 8 bytes.
+    // The rows a table built from `build` may hold: the estimate, but a join under
+    // it (through filters and projections) counts with its larger input. A join
+    // estimate can be off by orders of magnitude (TPC-H q9 SF10: 119 rows for
+    // 3.2 M on a composite key), and one task builds a shared table.
+    static std::optional<uint64_t> BuildRowsBound(const TOperatorPtr& build) {
+        if (!build->Stats_) {
+            return std::nullopt;
+        }
+        uint64_t rows = build->Stats_->RowCount;
+        std::vector<TOperatorPtr> pending{build};
+        while (!pending.empty()) {
+            auto op = std::move(pending.back());
+            pending.pop_back();
+            const auto join = TMaybeOp<TJoinOperator>(op);
+            if (!join && !TMaybeOp<TFilterOperator>(op) && !TMaybeOp<TProjectOperator>(op)) {
+                continue;
+            }
+            for (const auto& input : op->Inputs()) {
+                if (join) {
+                    if (!input->Stats_) {
+                        return std::nullopt;
+                    }
+                    rows = std::max(rows, input->Stats_->RowCount);
+                }
+                pending.push_back(input);
+            }
+        }
+        return rows;
+    }
+
+    // The estimated bytes of the row join table of `join`: per build row
+    // (BuildRowsBound), the kept columns (the keys alone for a SEMI/ANTI join
+    // without a residual), the 8-byte chain word and 2 to 4 table entries of 8 bytes.
     static std::optional<double> RowJoinTableBytes(const TJoinOperator& join, EJoinBuildSide buildSide) {
         const bool buildLeft = buildSide == EJoinBuildSide::Left;
         const auto& build = buildLeft ? join.Left() : join.Right();
-        if (!build->Stats_) {
+        const auto rows = BuildRowsBound(build);
+        if (!rows) {
             return std::nullopt;
         }
         const bool keysOnly = (join.JoinType() == EJoinType::LeftSemi || join.JoinType() == EJoinType::LeftAnti)
@@ -1635,7 +1666,7 @@ private:
             width = EstimateTypeWidth(build->OutputColumns());
         }
         constexpr double RowOverheadBytes = 8.0 + 3 * 8.0;
-        return static_cast<double>(build->Stats_->RowCount) * (width + RowOverheadBytes);
+        return static_cast<double>(*rows) * (width + RowOverheadBytes);
     }
 
     // Keeps the partitions of both sides when they agree, else of one side
