@@ -62,7 +62,11 @@ TGraphBuilt MakeGraph(TTaskGraphMessage& message, const std::shared_ptr<TTableCa
         }
         // No sink: a compute actor's results leave through its remote sinks.
         built.Graph = NScheduler::MaterializeGraph(spec, nullptr, std::move(slots), nullptr, tables);
-        built.Sealed = built.Graph->Seal(&built.Error);
+        if (auto sealed = built.Graph->Seal(); sealed) {
+            built.Sealed = *sealed;
+        } else {
+            built.Error = sealed.error().what();
+        }
     } catch (const std::exception& e) {
         built.Error = e.what();
     }

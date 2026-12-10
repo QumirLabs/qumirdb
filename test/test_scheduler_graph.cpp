@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "expected_result.h"
 #include "test_worker_pool.h"
 
 #include <qdb/scheduler/connection.h>
@@ -22,6 +23,9 @@
 #include <vector>
 
 using namespace NQdb::NScheduler;
+using NQdb::ErrorOf;
+using NQdb::Succeeded;
+using NQdb::Unwrap;
 
 namespace {
 
@@ -142,16 +146,14 @@ void CheckControlDependency(bool threaded) {
     graph.AddOwnedEdge(build, root, std::make_unique<TOneToOneConnection>());
     graph.AddOwnedEdge(probe, root, std::make_unique<TOneToOneConnection>());
     graph.AddDependencyEdge(build, probe);
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
 
-    std::string error;
     if (threaded) {
         TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), 2);
-        ASSERT_TRUE(scheduler.Run(&error)) << error;
+        ASSERT_TRUE(Succeeded(scheduler.Run()));
     } else {
         TSingleThreadedScheduler scheduler(sealed);
-        ASSERT_TRUE(scheduler.Run(&error)) << error;
+        ASSERT_TRUE(Succeeded(scheduler.Run()));
     }
     EXPECT_TRUE(probePtr->RanAfterPrerequisite);
     EXPECT_EQ(root.State.load(), ETaskState::Finished);
@@ -162,8 +164,7 @@ TEST(SchedulerGraph, BuildsAdjacencyAndValidates) {
     auto& source = graph.AddOwnedNode(std::make_unique<TNoopTask>());
     auto& sink = graph.AddOwnedNode(std::make_unique<TNoopTask>());
     graph.AddOwnedEdge(source, sink, std::make_unique<TOneToOneConnection>());
-    std::string error;
-    EXPECT_EQ(graph.Seal(&error).TaskCount(), 2u) << error;
+    EXPECT_EQ(Unwrap(graph.Seal()).TaskCount(), 2u);
     ASSERT_EQ(graph.Leaves().size(), 1u);
     EXPECT_EQ(graph.Leaves()[0], &source);
     EXPECT_EQ(graph.Graphs(), TGraphs{{&sink}});
@@ -197,8 +198,7 @@ TEST(SchedulerGraph, ExposesConnectionsAndExternals) {
 
 TEST(SchedulerGraph, RejectsEmptyGraph) {
     TTaskGraph graph;
-    std::string error;
-    EXPECT_FALSE(graph.Seal(&error));
+    const std::string error = ErrorOf(graph.Seal());
     EXPECT_EQ(error, "task graph is empty");
 }
 
@@ -209,7 +209,7 @@ TEST(SchedulerGraph, SealFreezesStructure) {
     auto& sink = graph.AddNode(task);
     auto& connection = graph.AddConnection(std::make_unique<TOneToOneConnection>());
     graph.AddEdge(source, sink, connection);
-    ASSERT_EQ(graph.Seal().TaskCount(), 2u);
+    ASSERT_EQ(Unwrap(graph.Seal()).TaskCount(), 2u);
 
     EXPECT_THROW(graph.AddNode(task), std::logic_error);
     EXPECT_THROW(graph.AddOwnedNode(std::make_unique<TNoopTask>()), std::logic_error);
@@ -230,9 +230,7 @@ TEST(SchedulerGraph, ExternalNodeLookup) {
     graph.AddOwnedEdge(source, sink, std::make_unique<TOneToOneConnection>());
     graph.MarkExternal(sink, 9);
     graph.MarkExternal(source, 3);
-    std::string error;
-    const auto sealed = graph.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(graph.Seal());
 
     EXPECT_EQ(sealed.ExternalNode(3), &source);
     EXPECT_EQ(sealed.ExternalNode(9), &sink);
@@ -247,8 +245,7 @@ TEST(SchedulerGraph, RejectsDuplicateExternalIds) {
     graph.AddOwnedEdge(source, sink, std::make_unique<TOneToOneConnection>());
     graph.MarkExternal(source, 5);
     graph.MarkExternal(sink, 5);
-    std::string error;
-    EXPECT_FALSE(graph.Seal(&error));
+    const std::string error = ErrorOf(graph.Seal());
     EXPECT_EQ(error, "task graph has duplicate external node id 5");
 }
 
@@ -271,8 +268,7 @@ TEST(SchedulerGraph, RepeatedSealKeepsExternalNodes) {
     graph.MarkExternal(source, 3);
     ASSERT_TRUE(graph.Seal());
 
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
     EXPECT_EQ(sealed.ExternalNode(3), &source);
     EXPECT_EQ(sealed.ExternalNode(9), &sink);
 }
@@ -284,8 +280,7 @@ TEST(SchedulerGraph, RepeatedSealPreservesTaskState) {
     ASSERT_TRUE(graph.Seal());
     root.State.store(ETaskState::Finished);
 
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
     EXPECT_EQ(Graphs(sealed), TGraphs{{&root}});
     EXPECT_EQ(sealed.TaskCount(), 1u);
     EXPECT_EQ(root.State.load(), ETaskState::Finished);
@@ -299,8 +294,7 @@ TEST(SchedulerGraph, FailedSealDoesNotFreezeStructure) {
     auto& source = graph.AddNode(task);
     auto& sink = graph.AddNode(task);
     graph.AddOwnedEdge(source, sink, std::make_unique<TOneToOneConnection>());
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
     EXPECT_EQ(Graphs(sealed), TGraphs{{&sink}});
     EXPECT_EQ(sealed.TaskCount(), 2u);
 }
@@ -314,9 +308,7 @@ TEST(SchedulerGraph, SealPutsEveryRootIntoOneGraph) {
     auto& lonely = graph.AddOwnedNode(std::make_unique<TNoopTask>());
     graph.AddOwnedEdge(firstSource, firstSink, std::make_unique<TOneToOneConnection>());
     graph.AddOwnedEdge(secondSource, secondSink, std::make_unique<TOneToOneConnection>());
-    std::string error;
-    const auto sealed = graph.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(graph.Seal());
     EXPECT_EQ(Graphs(sealed), (TGraphs{{&secondSink, &firstSink, &lonely}}));
     // A view of the graph's own lists.
     EXPECT_EQ(sealed.Graphs().data(), graph.Graphs().data());
@@ -333,9 +325,7 @@ TEST(SchedulerGraph, NodeWithOnlyADependencyOutputIsARoot) {
     auto& sink = graph.AddOwnedNode(std::make_unique<TNoopTask>());
     graph.AddOwnedEdge(probe, sink, std::make_unique<TOneToOneConnection>());
     graph.AddDependencyEdge(build, probe);
-    std::string error;
-    const auto sealed = graph.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(graph.Seal());
     EXPECT_EQ(Graphs(sealed), (TGraphs{{&build, &sink}}));
 }
 
@@ -353,8 +343,7 @@ TEST(SchedulerGraph, RetireAbandonsADependencyProducerWithItsLastConsumer) {
     graph.AddOwnedEdge(c2, r2, std::make_unique<TOneToOneConnection>());
     graph.AddDependencyEdge(p, c2);
     graph.AddDependencyEdge(q, c2);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
 
     Retire(r1);
     EXPECT_TRUE(c1.Retired.load());
@@ -381,8 +370,7 @@ TEST(SchedulerGraph, RetireIgnoresADependencyEdgeIntoARoot) {
     graph.AddOwnedEdge(d, r2, std::make_unique<TOneToOneConnection>());
     graph.AddDependencyEdge(p, d);
     graph.AddDependencyEdge(p, s);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
     EXPECT_EQ(p.LiveConsumers.load(), 2u);
 
     std::vector<TTaskNode*> abandoned;
@@ -412,8 +400,7 @@ TEST(SchedulerGraph, RetireCountsEveryEdgeToOneConsumer) {
     graph.AddOwnedEdge(p, d, std::make_unique<TOneToOneConnection>());
     graph.AddOwnedEdge(c, r1, std::make_unique<TOneToOneConnection>());
     graph.AddOwnedEdge(d, r2, std::make_unique<TOneToOneConnection>());
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
     EXPECT_EQ(p.LiveConsumers.load(), 3u);
 
     Retire(r1);
@@ -437,8 +424,7 @@ TEST(SchedulerGraph, RejectsCycleBesideAValidSubgraph) {
     graph.AddOwnedEdge(source, sink, std::make_unique<TOneToOneConnection>());
     graph.AddOwnedEdge(left, right, std::make_unique<TOneToOneConnection>());
     graph.AddOwnedEdge(right, left, std::make_unique<TOneToOneConnection>());
-    std::string error;
-    EXPECT_FALSE(graph.Seal(&error));
+    const std::string error = ErrorOf(graph.Seal());
     EXPECT_NE(error.find("scheduling cycle"), std::string::npos);
 }
 
@@ -582,8 +568,7 @@ TEST(SchedulerGraph, ApplyMovesTheDestinationOfAOneToOneCut) {
         {});
     graph.AddEdge(left.Node, root.Node, original, 3, 3, 1);
     auto& cut = graph.AddEdge(right.Node, root.Node, original, 5, 5, 2);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
 
     const auto sealed = graph.Apply(Plan(Split(cut, EReboundPort::DestinationInput, 1, 0)));
     ASSERT_EQ(graph.Nodes().size(), 5u);
@@ -623,8 +608,7 @@ TEST(SchedulerGraph, ApplyMovesTheSourceOfAGatherCut) {
     auto root = AddPortsNode(graph, {{.Connection = &original}}, {});
     graph.AddEdge(left.Node, root.Node, original, 0, 0, 1);
     auto& cut = graph.AddEdge(right.Node, root.Node, original, 1, 0, 1);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
 
     const auto sealed = graph.Apply(Plan(Split(cut, EReboundPort::SourceOutput, 1, 0)));
     ASSERT_EQ(graph.Nodes().size(), 5u);
@@ -666,8 +650,7 @@ TEST(SchedulerGraph, ApplyMovesTheDestinationOfABroadcastCut) {
     auto right = AddPortsNode(graph, {{.Connection = &original, .Lane = 1}}, {});
     graph.AddEdge(producer.Node, left.Node, original, 0, 0, 1);
     auto& cut = graph.AddEdge(producer.Node, right.Node, original, 0, 1, 1);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
 
     const auto sealed = graph.Apply(Plan(Split(cut, EReboundPort::DestinationInput, 0, 1)));
     ASSERT_EQ(graph.Nodes().size(), 5u);
@@ -715,8 +698,7 @@ TEST(SchedulerGraph, ApplyCutsEdgesOfOneGatherIntoOneSinkAndSource) {
     graph.AddEdge(first.Node, root.Node, original, 0, 0, 1);
     auto& secondCut = graph.AddEdge(second.Node, root.Node, original, 1, 0, 1);
     auto& thirdCut = graph.AddEdge(third.Node, root.Node, original, 2, 0, 1);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
 
     auto added = std::make_unique<TGatherConnection>();
     added->Resize(2, 1);
@@ -771,8 +753,7 @@ TEST(SchedulerGraph, ApplyCutsEdgesOfOneBroadcastIntoOneSinkAndSource) {
     graph.AddEdge(producer.Node, left.Node, original, 0, 0, 1);
     auto& middleCut = graph.AddEdge(producer.Node, middle.Node, original, 0, 1, 1);
     auto& rightCut = graph.AddEdge(producer.Node, right.Node, original, 0, 2, 1);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
 
     auto added = std::make_unique<TBroadcastConnection>();
     added->Resize(1, 2);
@@ -833,8 +814,7 @@ TEST(SchedulerGraph, ApplyRelaysTheEdgesOfOneSourceIntoOneColor) {
     graph.AddEdge(shuffle.Node, local.Node, *partitions[0]);
     auto& firstCut = graph.AddEdge(shuffle.Node, first.Node, *partitions[1], 0, 0, 1);
     auto& secondCut = graph.AddEdge(shuffle.Node, second.Node, *partitions[2], 0, 0, 1);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
 
     auto sinkTask = Placeholder(1, 0);
     auto sourceTask = Placeholder(0, 1);
@@ -906,8 +886,7 @@ TEST(SchedulerGraph, ApplyGroupsPiecesOfOneColorIntoOneGraph) {
     auto& in = graph.AddEdge(source.Node, middle.Node, first);
     auto& out = graph.AddEdge(middle.Node, root.Node, second);
     auto& gate = graph.AddDependencyEdge(source.Node, root.Node);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
     EXPECT_EQ(Graphs(graph.Apply({})), (TGraphs{{&root.Node}}));
 
     // Only the middle moves to color 1; color 0 keeps two pieces joined by the gate.
@@ -967,8 +946,7 @@ void BuildTwoCuts(
     if (sourceId) {
         g.Graph.MarkExternal(source.Node, *sourceId);
     }
-    std::string error;
-    ASSERT_TRUE(g.Graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(g.Graph.Seal()));
 }
 
 TEST(SchedulerGraph, ApplyRecordsCutsInPlanOrderWithExternalIds) {
@@ -1037,8 +1015,7 @@ TEST(SchedulerGraph, ApplyRejectsADependencyAcrossColors) {
     auto& cut = graph.AddEdge(build.Node, root.Node, first);
     graph.AddEdge(probe.Node, root.Node, second);
     graph.AddDependencyEdge(build.Node, probe.Node);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
     EXPECT_EQ(
         ApplyError(graph, Plan(Split(cut, EReboundPort::DestinationInput, 1, 0))),
         "split plan: dependency edge n0 -> n1 crosses colors 1 and 0");
@@ -1099,8 +1076,7 @@ void BuildFilterGraph(TFilterGraph& g) {
             }
         }
     }
-    std::string error;
-    ASSERT_TRUE(g.Graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(g.Graph.Seal()));
 }
 
 // The sources, or else the destinations, of the dependency edges among `edges`.
@@ -1191,8 +1167,7 @@ TEST(SchedulerGraph, ApplyRejectsATaskWithoutTheCutPort) {
     auto source = AddPortsNode(graph, {}, {{.Connection = &connection}});
     auto& sink = graph.AddOwnedNode(std::make_unique<TNoopTask>());
     auto& cut = graph.AddEdge(source.Node, sink, connection);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
     EXPECT_EQ(
         ApplyError(graph, Plan(Split(cut, EReboundPort::DestinationInput, 0, 1))),
         "split plan: task n1 has no input port to rebind");
@@ -1208,8 +1183,7 @@ TEST(SchedulerGraph, ApplyRejectsInvalidPlans) {
     EXPECT_EQ(
         ApplyError(graph, Plan(Split(edge, EReboundPort::DestinationInput, 0, 1))),
         "split plan applies only to a sealed task graph");
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
     EXPECT_EQ(
         ApplyError(graph, Plan(Split(gate, EReboundPort::DestinationInput, 0, 1))),
         "split plan cuts a dependency edge as a rowset edge");
@@ -1233,8 +1207,7 @@ TEST(SchedulerGraph, ApplyRejectsTwoColorsInOnePiece) {
     auto root = AddPortsNode(graph, {{.Connection = &first}, {.Connection = &second}}, {});
     auto& cut = graph.AddEdge(source.Node, root.Node, first);
     graph.AddEdge(source.Node, root.Node, second);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
     // The uncut second path keeps the sink and the source in one piece.
     EXPECT_EQ(
         ApplyError(graph, Plan(Split(cut, EReboundPort::DestinationInput, 0, 1))),
@@ -1251,8 +1224,7 @@ TEST(SchedulerGraph, ApplyRejectsAPieceWithoutColor) {
     auto otherRoot = AddPortsNode(graph, {{.Connection = &second}}, {});
     auto& cut = graph.AddEdge(source.Node, root.Node, first);
     graph.AddEdge(other.Node, otherRoot.Node, second);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
     EXPECT_EQ(
         ApplyError(graph, Plan(Split(cut, EReboundPort::DestinationInput, 0, 1))),
         "split plan leaves task n2 without a color");
@@ -1264,8 +1236,7 @@ TEST(SchedulerGraph, ApplyRejectsAPlanThatBreaksTheGraph) {
     auto source = AddPortsNode(graph, {}, {{.Connection = &connection}});
     auto root = AddPortsNode(graph, {{.Connection = &connection}}, {});
     auto& cut = graph.AddEdge(source.Node, root.Node, connection);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
     auto split = Split(cut, EReboundPort::DestinationInput, 0, 1);
     split.NewConnection->Resize(0, 0);
     EXPECT_EQ(
@@ -1279,8 +1250,7 @@ TEST(SchedulerGraph, ApplyRejectsAnIncompleteSplit) {
     auto source = AddPortsNode(graph, {}, {{.Connection = &connection}});
     auto root = AddPortsNode(graph, {{.Connection = &connection}}, {});
     auto& cut = graph.AddEdge(source.Node, root.Node, connection);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
     auto split = Split(cut, EReboundPort::DestinationInput, 0, 1);
     split.SourceTask.reset();
     EXPECT_EQ(ApplyError(graph, Plan(std::move(split))), "split plan has an incomplete split");
@@ -1303,8 +1273,7 @@ TEST(SchedulerGraph, ApplyRejectsColorsWithGaps) {
     auto source = AddPortsNode(graph, {}, {{.Connection = &connection}});
     auto root = AddPortsNode(graph, {{.Connection = &connection}}, {});
     auto& cut = graph.AddEdge(source.Node, root.Node, connection);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
     const auto gaps = "split plan colors must be 0..K-1 without gaps";
     EXPECT_EQ(ApplyError(graph, Plan(Split(cut, EReboundPort::DestinationInput, 0, 2))), gaps);
     EXPECT_EQ(ApplyError(graph, Plan(Split(cut, EReboundPort::DestinationInput, 1, 2))), gaps);
@@ -1317,8 +1286,7 @@ TEST(SchedulerGraph, ApplyRejectsASecondSplit) {
     auto source = AddPortsNode(graph, {}, {{.Connection = &connection}});
     auto root = AddPortsNode(graph, {{.Connection = &connection}}, {});
     auto& cut = graph.AddEdge(source.Node, root.Node, connection);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
     graph.Apply(Plan(Split(cut, EReboundPort::DestinationInput, 0, 1)));
     auto& again = *graph.Edges().front();
     EXPECT_EQ(
@@ -1336,8 +1304,7 @@ TEST(SchedulerGraph, FailedApplyLeavesTheGraphDestroyable) {
     auto& sink = graph.AddOwnedNode(std::make_unique<TNoopTask>());
     graph.AddEdge(source.Node, middle.Node, first);
     auto& cut = graph.AddEdge(middle.Node, sink, second);
-    std::string error;
-    ASSERT_TRUE(graph.Seal(&error)) << error;
+    ASSERT_TRUE(Succeeded(graph.Seal()));
     // The sink has no input port, so Apply throws after it has moved the kept edge.
     EXPECT_EQ(
         ApplyError(graph, Plan(Split(cut, EReboundPort::DestinationInput, 0, 1))),
@@ -1365,11 +1332,10 @@ TEST(SchedulerGraph, SchedulersRunTheRootsOfEverySubgraph) {
         auto& remoteSinkNode = *graph.Nodes()[2];
         ASSERT_EQ(Graphs(sealed), (TGraphs{{&remoteSinkNode}, {&sink.Node}}));
 
-        std::string error;
         if (threaded) {
-            ASSERT_TRUE(TThreadedScheduler(sealed, NQdb::TestWorkerPool(), 2).Run(&error)) << error;
+            ASSERT_TRUE(Succeeded(TThreadedScheduler(sealed, NQdb::TestWorkerPool(), 2).Run()));
         } else {
-            ASSERT_TRUE(TSingleThreadedScheduler(sealed).Run(&error)) << error;
+            ASSERT_TRUE(Succeeded(TSingleThreadedScheduler(sealed).Run()));
         }
         EXPECT_EQ(remoteSinkNode.State.load(), ETaskState::Finished);
         EXPECT_EQ(sink.Node.State.load(), ETaskState::Finished);
@@ -1377,15 +1343,11 @@ TEST(SchedulerGraph, SchedulersRunTheRootsOfEverySubgraph) {
 }
 
 TEST(SchedulerGraph, SchedulersRejectFailedSeal) {
-    TTaskGraph graph;
-    const auto sealed = graph.Seal();
-    ASSERT_FALSE(sealed);
-    std::string error;
-    EXPECT_FALSE(TSingleThreadedScheduler(sealed).Run(&error));
-    EXPECT_EQ(error, "task graph is not sealed");
-    error.clear();
-    EXPECT_FALSE(TThreadedScheduler(sealed, NQdb::TestWorkerPool(), 2).Run(&error));
-    EXPECT_EQ(error, "task graph is not sealed");
+    const TSealedTaskGraph sealed;
+    EXPECT_EQ(ErrorOf(TSingleThreadedScheduler(sealed).Run()), "task graph is not sealed");
+    EXPECT_EQ(
+        ErrorOf(TThreadedScheduler(sealed, NQdb::TestWorkerPool(), 2).Run()),
+        "task graph is not sealed");
 }
 
 TEST(SchedulerGraph, RejectsMissingConnection) {
@@ -1393,8 +1355,7 @@ TEST(SchedulerGraph, RejectsMissingConnection) {
     auto& source = graph.AddOwnedNode(std::make_unique<TNoopTask>());
     auto& sink = graph.AddOwnedNode(std::make_unique<TNoopTask>());
     graph.AddOwnedEdge(source, sink, {});
-    std::string error;
-    EXPECT_FALSE(graph.Seal(&error));
+    const std::string error = ErrorOf(graph.Seal());
     EXPECT_NE(error.find("without a connection"), std::string::npos);
 }
 
@@ -1403,8 +1364,7 @@ TEST(SchedulerGraph, RejectsInvalidLaneIds) {
     auto& source = graph.AddOwnedNode(std::make_unique<TNoopTask>());
     auto& sink = graph.AddOwnedNode(std::make_unique<TNoopTask>());
     graph.AddOwnedEdge(source, sink, std::make_unique<TOneToOneConnection>(), 1, 0);
-    std::string error;
-    EXPECT_FALSE(graph.Seal(&error));
+    const std::string error = ErrorOf(graph.Seal());
     EXPECT_NE(error.find("source lane"), std::string::npos);
 }
 
@@ -1435,8 +1395,7 @@ TEST(SchedulerGraph, RejectsDependencyCycle) {
     auto& sink = graph.AddOwnedNode(std::make_unique<TNoopTask>());
     graph.AddOwnedEdge(source, sink, std::make_unique<TOneToOneConnection>());
     graph.AddDependencyEdge(sink, source);
-    std::string error;
-    EXPECT_FALSE(graph.Seal(&error));
+    const std::string error = ErrorOf(graph.Seal());
     EXPECT_NE(error.find("scheduling cycle"), std::string::npos);
 }
 
@@ -1477,12 +1436,10 @@ TEST(SchedulerGraph, SingleThreadedSchedulerRunsSmallGraph) {
     auto& source = graph.AddOwnedNode(std::move(sourceTask));
     auto& sink = graph.AddOwnedNode(std::move(sinkTask));
     graph.AddOwnedEdge(source, sink, std::make_unique<TOneToOneConnection>());
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
 
     TSingleThreadedScheduler scheduler(sealed);
-    std::string error;
-    ASSERT_TRUE(scheduler.Run(&error)) << error;
+    ASSERT_TRUE(Succeeded(scheduler.Run()));
     EXPECT_TRUE(sourcePtr->Finished);
     EXPECT_TRUE(sinkPtr->Consumed());
     EXPECT_TRUE(sinkPtr->Finished);
@@ -1491,14 +1448,11 @@ TEST(SchedulerGraph, SingleThreadedSchedulerRunsSmallGraph) {
 TEST(SchedulerGraph, SingleThreadedSchedulerCannotRunTwice) {
     TTaskGraph graph;
     graph.AddOwnedNode(std::make_unique<TNoopTask>());
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
 
     TSingleThreadedScheduler scheduler(sealed);
-    std::string error;
-    ASSERT_TRUE(scheduler.Run(&error)) << error;
-    EXPECT_FALSE(scheduler.Run(&error));
-    EXPECT_NE(error.find("cannot run twice"), std::string::npos);
+    ASSERT_TRUE(Succeeded(scheduler.Run()));
+    EXPECT_NE(ErrorOf(scheduler.Run()).find("cannot run twice"), std::string::npos);
 }
 
 // One root finishes, the other waits for input that never comes: the ready
@@ -1507,11 +1461,9 @@ TEST(SchedulerGraph, SingleThreadedSchedulerReportsAStall) {
     TTaskGraph graph;
     auto& done = graph.AddOwnedNode(std::make_unique<TNoopTask>());
     auto& starved = graph.AddOwnedNode(std::make_unique<TStarvedTask>());
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
 
-    std::string error;
-    EXPECT_FALSE(TSingleThreadedScheduler(sealed).Run(&error));
+    const std::string error = ErrorOf(TSingleThreadedScheduler(sealed).Run());
     EXPECT_EQ(error, "single-threaded scheduler stalled with 1 of 2 roots unfinished");
     EXPECT_EQ(done.State.load(), ETaskState::Finished);
     EXPECT_NE(starved.State.load(), ETaskState::Finished);

@@ -12,16 +12,6 @@
 
 namespace NQdb {
 namespace NScheduler {
-namespace {
-
-void SetError(std::string* error, std::string message) {
-    if (error) {
-        *error = std::move(message);
-    }
-}
-
-} // namespace
-
 TThreadedScheduler::TThreadedScheduler(
     TSealedTaskGraph graph,
     TWorkerPool& workers,
@@ -49,18 +39,19 @@ TThreadedScheduler::~TThreadedScheduler()
     }
 }
 
-bool TThreadedScheduler::Run(std::string* error) {
-    return Start(error) && Wait(error);
+std::expected<void, NQumir::TError> TThreadedScheduler::Run() {
+    if (auto started = Start(); !started) {
+        return started;
+    }
+    return Wait();
 }
 
-bool TThreadedScheduler::Start(std::string* error) {
+std::expected<void, NQumir::TError> TThreadedScheduler::Start() {
     if (!Graph_) {
-        SetError(error, "task graph is not sealed");
-        return false;
+        return std::unexpected(NQumir::TError("task graph is not sealed"));
     }
     if (HasRun_) {
-        SetError(error, "threaded scheduler cannot run twice");
-        return false;
+        return std::unexpected(NQumir::TError("threaded scheduler cannot run twice"));
     }
     HasRun_ = true;
 
@@ -85,18 +76,17 @@ bool TThreadedScheduler::Start(std::string* error) {
         Workers_.Wait(WorkersRun_);
         throw;
     }
-    return true;
+    return {};
 }
 
-bool TThreadedScheduler::Wait(std::string* error) {
+std::expected<void, NQumir::TError> TThreadedScheduler::Wait() {
     Workers_.Wait(WorkersRun_);
     Waited_ = true;
     if (Failed_.load(std::memory_order_acquire)) {
         std::lock_guard lock(ErrorMutex_);
-        SetError(error, Error_);
-        return false;
+        return std::unexpected(NQumir::TError(Error_));
     }
-    return true;
+    return {};
 }
 
 void TThreadedScheduler::Cancel() {

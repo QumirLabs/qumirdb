@@ -137,15 +137,13 @@ TSealedTaskGraph ApplySplit(TLoweredPlan& lowered, TSplitPlan&& plan);
 std::vector<TGraphSpec> ExtractFragmentSpecs(const TLoweredPlan& lowered);
 
 // Attach a terminal sink that writes every output rowset to `sink`, then run the
-// graph on the configured scheduler, whose workers come from `workers`. Returns
-// false and sets `error` on failure.
-bool RunPlanIntoSink(
+// graph on the configured scheduler, whose workers come from `workers`.
+std::expected<void, NQumir::TError> RunPlanIntoSink(
     TLoweredPlan lowered,
     ISink& sink,
     TSettings settings,
     TWorkerPool& workers,
-    std::ostream* diagnostics,
-    std::string* error);
+    std::ostream* diagnostics);
 
 } // namespace NScheduler
 } // namespace NQdb

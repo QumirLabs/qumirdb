@@ -8,28 +8,18 @@
 
 namespace NQdb {
 namespace NScheduler {
-namespace {
-
-void SetError(std::string* error, std::string message) {
-    if (error) {
-        *error = std::move(message);
-    }
-}
-
-} // namespace
-
 TSchedulerExecutor::TSchedulerExecutor(TSealedTaskGraph graph, TSettings settings, TWorkerPool& workers)
     : Graph_(graph)
     , Settings_(settings)
     , Workers_(workers)
 {}
 
-bool TSchedulerExecutor::Run(std::string* error) {
+std::expected<void, NQumir::TError> TSchedulerExecutor::Run() {
     if (Settings_.Scheduler.Mode == EExecutionMode::SingleThreadedScheduler) {
         TSingleThreadedScheduler scheduler(Graph_, Settings_.Scheduler.MemoryAllocator);
-        const bool ok = scheduler.Run(error);
+        auto result = scheduler.Run();
         Stats_ = scheduler.Stats();
-        return ok;
+        return result;
     }
 
     if (Settings_.Scheduler.Mode == EExecutionMode::ThreadedScheduler) {
@@ -39,13 +29,12 @@ bool TSchedulerExecutor::Run(std::string* error) {
             std::max<size_t>(Settings_.Scheduler.WorkerCount, 1),
             Settings_.Scheduler.ReadyQueueCapacity,
             Settings_.Scheduler.MemoryAllocator);
-        const bool ok = scheduler.Run(error);
+        auto result = scheduler.Run();
         Stats_ = scheduler.Stats();
-        return ok;
+        return result;
     }
 
-    SetError(error, "unknown scheduler execution mode");
-    return false;
+    return std::unexpected(NQumir::TError("unknown scheduler execution mode"));
 }
 
 TSchedulerRunStats TSchedulerExecutor::Stats() const {

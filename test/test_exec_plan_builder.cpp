@@ -3,6 +3,7 @@
 
 #include "mock_source.h"
 #include "test_types.h"
+#include "expected_result.h"
 #include "test_worker_pool.h"
 
 #include <qdb/exec/plan_builder.h>
@@ -811,15 +812,8 @@ std::vector<std::string> RunCsv(
     NScheduler::TTaskGraph& graph, const std::ostringstream& out, const NScheduler::TSettings& settings,
     bool ordered)
 {
-    std::string error;
-    auto sealed = graph.Seal(&error);
-    if (!sealed) {
-        throw std::runtime_error(error);
-    }
-    NScheduler::TSchedulerExecutor executor(sealed, settings, TestWorkerPool());
-    if (!executor.Run(&error)) {
-        throw std::runtime_error(error);
-    }
+    NScheduler::TSchedulerExecutor executor(Unwrap(graph.Seal()), settings, TestWorkerPool());
+    Unwrap(executor.Run());
     std::vector<std::string> rows;
     std::istringstream lines(out.str());
     for (std::string line; std::getline(lines, line);) {

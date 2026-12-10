@@ -2,6 +2,7 @@
 
 #include "runtime_filter_test_util.h"
 #include "test_types.h"
+#include "expected_result.h"
 #include "test_worker_pool.h"
 
 #include <qdb/scheduler/channel.h>
@@ -404,10 +405,9 @@ TPipeline MakePipeline() {
 
 TEST(SchedulerRuntimeAdapter, RunsSourceFilterProjectSinkSingleThreaded) {
     auto pipeline = MakePipeline();
-    TSingleThreadedScheduler scheduler(pipeline.Graph->Seal());
+    TSingleThreadedScheduler scheduler(Unwrap(pipeline.Graph->Seal()));
 
-    std::string error;
-    ASSERT_TRUE(scheduler.Run(&error)) << error;
+    ASSERT_TRUE(Succeeded(scheduler.Run()));
     EXPECT_EQ(pipeline.FilterState->Calls, 4);
     EXPECT_EQ(pipeline.ProjectState->Calls, 4);
     EXPECT_EQ(pipeline.SinkState->Batches, 4);
@@ -417,10 +417,9 @@ TEST(SchedulerRuntimeAdapter, RunsSourceFilterProjectSinkSingleThreaded) {
 
 TEST(SchedulerRuntimeAdapter, RunsSourceFilterProjectSinkThreaded) {
     auto pipeline = MakePipeline();
-    TThreadedScheduler scheduler(pipeline.Graph->Seal(), TestWorkerPool(), 4);
+    TThreadedScheduler scheduler(Unwrap(pipeline.Graph->Seal()), TestWorkerPool(), 4);
 
-    std::string error;
-    ASSERT_TRUE(scheduler.Run(&error)) << error;
+    ASSERT_TRUE(Succeeded(scheduler.Run()));
     EXPECT_EQ(pipeline.FilterState->Calls, 4);
     EXPECT_EQ(pipeline.ProjectState->Calls, 4);
     EXPECT_EQ(pipeline.SinkState->Batches, 4);
@@ -459,9 +458,7 @@ void RunWaitingGraph(
     if (wakeByExternalId) {
         graph.MarkExternal(wakeSink ? sink : source, externalId);
     }
-    std::string error;
-    const auto sealed = graph.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(graph.Seal());
 
     TThreadedScheduler scheduler(sealed, TestWorkerPool(), 2);
     TSchedulerChannel channel(scheduler);
@@ -474,9 +471,9 @@ void RunWaitingGraph(
         }
         channel.Notify(wake);
     });
-    const bool ok = scheduler.Run(&error);
+    const auto run = scheduler.Run();
     waker.join();
-    ASSERT_TRUE(ok) << error;
+    ASSERT_TRUE(Succeeded(run));
     *stats = scheduler.Stats();
 }
 
@@ -641,13 +638,10 @@ TEST(SchedulerRuntimeAdapter, SingleThreadedSchedulerRejectsExternalWait) {
     auto& sink = graph.AddOwnedNode(std::make_unique<TSinkTask>(
         sinkCode, state, TInputPort{.Connection = connectionPtr}));
     graph.AddOwnedEdge(source, sink, std::move(connection));
-    std::string error;
-    const auto sealed = graph.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(graph.Seal());
 
     TSingleThreadedScheduler scheduler(sealed);
-    EXPECT_FALSE(scheduler.Run(&error));
-    EXPECT_EQ(error, "single-threaded scheduler does not support external waits");
+    EXPECT_EQ(ErrorOf(scheduler.Run()), "single-threaded scheduler does not support external waits");
 }
 
 TEST(SchedulerRuntimeAdapter, ThreadedRunCompletesWithAbandonedWaitingBranch) {
@@ -726,9 +720,7 @@ TEST(SchedulerRuntimeAdapter, ThreadedRunCompletesWithAbandonedWaitingBranch) {
     graph.AddOwnedEdge(left, binary, std::move(leftToBinary));
     graph.AddOwnedEdge(right, binary, std::move(rightToBinary));
     graph.AddOwnedEdge(binary, sink, std::move(binaryToSink));
-    std::string error;
-    const auto sealed = graph.Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(graph.Seal());
 
     // A regression would hang Run(); the watchdog turns the hang into a failure.
     std::atomic<bool> finished = false;
@@ -742,10 +734,10 @@ TEST(SchedulerRuntimeAdapter, ThreadedRunCompletesWithAbandonedWaitingBranch) {
         }
     });
     TThreadedScheduler scheduler(sealed, TestWorkerPool(), 2);
-    const bool ok = scheduler.Run(&error);
+    const auto run = scheduler.Run();
     finished.store(true);
     watchdog.join();
-    ASSERT_TRUE(ok) << error;
+    ASSERT_TRUE(Succeeded(run));
     EXPECT_TRUE(waitState->Waited.load());
     EXPECT_EQ(sinkState->Batches, 1);
     EXPECT_EQ(scheduler.Stats().Waiting, 1u);
@@ -829,15 +821,15 @@ struct TMultiRootGraph {
     }
 
     // No workers selects the single-threaded scheduler.
-    bool Run(size_t workers, std::string& error) {
-        const auto sealed = Graph->Seal(&error);
+    std::expected<void, NQumir::TError> Run(size_t workers) {
+        const auto sealed = Graph->Seal();
         if (!sealed) {
-            return false;
+            return std::unexpected(sealed.error());
         }
         if (workers == 0) {
-            return TSingleThreadedScheduler(sealed).Run(&error);
+            return TSingleThreadedScheduler(*sealed).Run();
         }
-        return TThreadedScheduler(sealed, TestWorkerPool(), workers).Run(&error);
+        return TThreadedScheduler(*sealed, TestWorkerPool(), workers).Run();
     }
 };
 
@@ -853,8 +845,7 @@ TEST(SchedulerMultiRoot, RunsTwoIndependentChains) {
         auto& second = graph.Connect(std::make_unique<TOneToOneConnection>());
         const auto firstSink = graph.AddSink(graph.AddSource(first, 3), first);
         const auto secondSink = graph.AddSink(graph.AddSource(second, 5), second);
-        std::string error;
-        ASSERT_TRUE(graph.Run(workers, error)) << error;
+        ASSERT_TRUE(Succeeded(graph.Run(workers)));
         EXPECT_EQ(firstSink->Rows, 6);
         EXPECT_EQ(secondSink->Rows, 15);
         EXPECT_EQ(graph.DestroyCount->load(), 8);
@@ -870,8 +861,7 @@ TEST(SchedulerMultiRoot, RootsSharingAnUpstreamGetEveryRow) {
         auto& source = graph.AddSource(broadcast, 5);
         const auto left = graph.AddSink(source, broadcast, 0);
         const auto right = graph.AddSink(source, broadcast, 1);
-        std::string error;
-        ASSERT_TRUE(graph.Run(workers, error)) << error;
+        ASSERT_TRUE(Succeeded(graph.Run(workers)));
         EXPECT_EQ(left->Rows, 15);
         EXPECT_EQ(right->Rows, 15);
         EXPECT_EQ(graph.DestroyCount->load(), 5);
@@ -900,8 +890,7 @@ TEST(SchedulerMultiRoot, LimitRootsFinishWhileAnotherRootKeepsReading) {
         const auto endlessLimit = graph.AddSink(
             graph.AddLimit(endlessSource, endless, 0, endlessLimited, 2), endlessLimited);
 
-        std::string error;
-        ASSERT_TRUE(graph.Run(workers, error)) << error;
+        ASSERT_TRUE(Succeeded(graph.Run(workers)));
         EXPECT_EQ(sharedLimit->Rows, 3);
         EXPECT_EQ(full->Rows, batches * (batches + 1) / 2);
         EXPECT_EQ(endlessLimit->Rows, 3);
@@ -989,8 +978,7 @@ TEST(SchedulerMultiRoot, BranchFeedingOnlyAFinishedRootStops) {
             chainCode, std::make_shared<TSourceState>(), TOutputPort{.Connection = &chain}));
         const auto rootB = graph.AddSink(chainSource, chain);
 
-        std::string error;
-        ASSERT_TRUE(graph.Run(workers, error)) << error;
+        ASSERT_TRUE(Succeeded(graph.Run(workers)));
         EXPECT_EQ(rootA->Batches, 1);
         EXPECT_EQ(rootA->Rows, 1);
         EXPECT_GE(rootB->Batches, batchesAfterA);
@@ -1008,9 +996,7 @@ TEST(SchedulerMultiRoot, ErrorInOneBranchFailsTheRun) {
         auto& failing = graph.Connect(std::make_unique<TOneToOneConnection>());
         graph.AddSink(graph.AddSource(endless, -1), endless);
         graph.AddSink(graph.AddSource(failing, 1, true), failing);
-        std::string error;
-        EXPECT_FALSE(graph.Run(workers, error));
-        EXPECT_EQ(error, "expected task failure");
+        EXPECT_EQ(ErrorOf(graph.Run(workers)), "expected task failure");
     }
 }
 
@@ -1148,11 +1134,9 @@ TEST(SchedulerRuntimeAdapter, RunsBinaryBlockingTask) {
     graph->AddOwnedEdge(left, binary, std::move(leftToBinary));
     graph->AddOwnedEdge(right, binary, std::move(rightToBinary));
     graph->AddOwnedEdge(binary, sink, std::move(binaryToSink));
-    std::string error;
-    const auto sealed = graph->Seal(&error);
-    ASSERT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(graph->Seal());
     TThreadedScheduler scheduler(sealed, TestWorkerPool(), 3);
-    ASSERT_TRUE(scheduler.Run(&error)) << error;
+    ASSERT_TRUE(Succeeded(scheduler.Run()));
     EXPECT_EQ(binaryState->LeftRows, 3);
     EXPECT_EQ(binaryState->RightRows, 21);
     EXPECT_EQ(sinkState->Batches, 1);
@@ -1252,13 +1236,11 @@ TEST(SchedulerRuntimeAdapter, BroadcastFeedsTheLiveLaneAfterALimitFinishes) {
                 graph.AddEdge(source, pass, broadcast, 0, 1);
                 graph.AddEdge(limit, sink, gather, 0, 0);
                 graph.AddEdge(pass, sink, gather, 1, 0);
-                std::string error;
-                const auto sealed = graph.Seal(&error);
-                ASSERT_TRUE(sealed) << error;
-                const bool ok = workers == 0
-                    ? TSingleThreadedScheduler(sealed).Run(&error)
-                    : TThreadedScheduler(sealed, TestWorkerPool(), workers).Run(&error);
-                ASSERT_TRUE(ok) << error;
+                const auto sealed = Unwrap(graph.Seal());
+                const auto run = workers == 0
+                    ? TSingleThreadedScheduler(sealed).Run()
+                    : TThreadedScheduler(sealed, TestWorkerPool(), workers).Run();
+                ASSERT_TRUE(Succeeded(run));
             }
             EXPECT_EQ(sinkState->Batches, 2 + batches);
             EXPECT_EQ(sinkState->Rows, 3 + batches * (batches + 1) / 2);
@@ -1384,11 +1366,9 @@ TGateResult RunAsymmetricGateGraph(bool gate) {
     graph->AddOwnedEdge(probe, binary, std::move(leftToBinary));
     graph->AddOwnedEdge(build, binary, std::move(rightToBinary));
     graph->AddOwnedEdge(binary, sink, std::move(binaryToSink));
-    std::string error;
-    const auto sealed = graph->Seal(&error);
-    EXPECT_TRUE(sealed) << error;
+    const auto sealed = Unwrap(graph->Seal());
     TSingleThreadedScheduler scheduler(sealed);
-    EXPECT_TRUE(scheduler.Run(&error)) << error;
+    EXPECT_TRUE(Succeeded(scheduler.Run()));
 
     return {
         .ProbePulledEarly = probeEarly->load(std::memory_order_relaxed),
@@ -1766,13 +1746,11 @@ TEST_F(SchedulerRuntimeFilter, FilterSinkSendsPassAllWhenItsBuildLaneIsAbandoned
         graph.AddEdge(lane, stop, gather);
         graph.AddEdge(stop, result, out);
         graph.AddDependencyEdge(lane, sinkNode);
-        std::string error;
-        const auto sealed = graph.Seal(&error);
-        ASSERT_TRUE(sealed) << error;
+        const auto sealed = Unwrap(graph.Seal());
 
-        bool ok = false;
+        std::expected<void, NQumir::TError> run;
         if (workers == 0) {
-            ok = TSingleThreadedScheduler(sealed).Run(&error);
+            run = TSingleThreadedScheduler(sealed).Run();
         } else {
             // A regression hangs Run(); the watchdog cancels it.
             TThreadedScheduler scheduler(sealed, TestWorkerPool(), workers);
@@ -1785,11 +1763,11 @@ TEST_F(SchedulerRuntimeFilter, FilterSinkSendsPassAllWhenItsBuildLaneIsAbandoned
                     scheduler.Cancel();
                 }
             });
-            ok = scheduler.Run(&error);
+            run = scheduler.Run();
             returned.store(true);
             watchdog.join();
         }
-        ASSERT_TRUE(ok) << error;
+        ASSERT_TRUE(Succeeded(run));
         EXPECT_EQ(sinkNode.State.load(), ETaskState::Finished);
         ASSERT_EQ(sent.size(), 1u);
         EXPECT_EQ(sent[0].Producers, 1u);

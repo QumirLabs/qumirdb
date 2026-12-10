@@ -1,6 +1,7 @@
 #include <qdbd/serialization.h>
 #include "mock_source.h"
 #include "test_types.h"
+#include "expected_result.h"
 #include "test_worker_pool.h"
 #include <qdbd/actors.h>
 #include <qdbd/actors/compile_thread.h>
@@ -1913,7 +1914,7 @@ struct TSplitQuery {
 
     NQdb::NScheduler::TSplitPlan Partition(size_t fragments)
     {
-        NQdb::NScheduler::TPartitioner partitioner(Lowered.Graph->Seal(), fragments);
+        NQdb::NScheduler::TPartitioner partitioner(Unwrap(Lowered.Graph->Seal()), fragments);
         partitioner.Do();
         return partitioner.TakePlan();
     }
@@ -2536,8 +2537,7 @@ void RunRemotePipeline(const TRemotePipeline& options) {
         nullptr, nullptr, TInputPort{.Connection = producerToSinkPtr}));
     graphA.AddOwnedEdge(producer, sink, std::move(producerToSink));
     graphA.MarkExternal(sink, sinkState->Id);
-    const auto sealedA = graphA.Seal();
-    ASSERT_TRUE(sealedA);
+    const auto sealedA = Unwrap(graphA.Seal());
     static_cast<TSinkTask*>(sink.Task)->BindCode(sinkCode, sinkState);
 
     // An inbox of exactly the window must never overflow.
@@ -2557,8 +2557,7 @@ void RunRemotePipeline(const TRemotePipeline& options) {
         collectorCode, collectorState, TInputPort{.Connection = sourceToCollectorPtr}));
     graphB.AddOwnedEdge(source, collector, std::move(sourceToCollector));
     graphB.MarkExternal(source, sourceState->Id);
-    const auto sealedB = graphB.Seal();
-    ASSERT_TRUE(sealedB);
+    const auto sealedB = Unwrap(graphB.Seal());
     static_cast<TSourceTask*>(source.Task)->BindCode(sourceCode, sourceState);
 
     TThreadedScheduler schedulerA(sealedA, TestWorkerPool(), options.Workers);
@@ -2624,19 +2623,17 @@ void RunRemotePipeline(const TRemotePipeline& options) {
         }
     });
 
-    std::string errorA;
-    std::string errorB;
-    bool okA = false;
-    bool okB = false;
-    std::thread runA([&] { okA = schedulerA.Run(&errorA); });
-    std::thread runB([&] { okB = schedulerB.Run(&errorB); });
+    std::expected<void, NQumir::TError> resultA;
+    std::expected<void, NQumir::TError> resultB;
+    std::thread runA([&] { resultA = schedulerA.Run(); });
+    std::thread runB([&] { resultB = schedulerB.Run(); });
     runA.join();
     runB.join();
     stop.store(true, std::memory_order_release);
     actors.join();
 
-    EXPECT_TRUE(okA) << errorA;
-    EXPECT_TRUE(okB) << errorB;
+    EXPECT_TRUE(Succeeded(resultA));
+    EXPECT_TRUE(Succeeded(resultB));
     ASSERT_EQ(collectorState->Rows.size(), static_cast<size_t>(options.Total));
     for (int64_t i = 0; i < options.Total; ++i) {
         ASSERT_EQ(collectorState->Rows[i], i + 1);
@@ -3112,8 +3109,7 @@ TEST(DistributedScheduler, ValidatesRemoteEndpoints) {
     graph.AddOwnedEdge(source, sink, std::move(connection));
     graph.MarkExternal(sink, 1);
     graph.MarkExternal(source, 2);
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
 
     auto endpoint = [](uint64_t id, ERemoteEndpointKind kind) {
         return TRemoteEndpoint{.Id = id, .Kind = kind};
@@ -3160,8 +3156,7 @@ TEST(DistributedScheduler, ValidatesCteEndpoints) {
     graph.AddOwnedEdge(source, sink, std::move(connection));
     graph.MarkExternal(sink, 1);
     graph.MarkExternal(source, 2);
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
     EXPECT_EQ(static_cast<TCteSinkTask*>(sink.Task)->RowLayouts().size(), 1u);
 
     const std::vector<TRemoteEndpoint> good{
@@ -3193,8 +3188,7 @@ TEST(DistributedScheduler, ValidatesRemoteEndpointsOfEveryRoot) {
         endpoints.push_back({.Id = sinkId, .Kind = ERemoteEndpointKind::Sink});
         endpoints.push_back({.Id = sinkId + 1, .Kind = ERemoteEndpointKind::Source});
     }
-    const auto sealed = graph.Seal();
-    ASSERT_TRUE(sealed);
+    const auto sealed = Unwrap(graph.Seal());
     ASSERT_EQ(sealed.Graphs().size(), 1u);
     ASSERT_EQ(sealed.Graphs().front().size(), 2u);
     EXPECT_EQ(ValidateEndpoints(sealed, endpoints), "");
@@ -4195,9 +4189,7 @@ TEST(DistributedScheduler, SplitsALoweredPlanIntoFragmentSpecs) {
         const auto bytes = SerializeGraphSpec(fragment);
         EXPECT_EQ(SerializeGraphSpec(DeserializeGraphSpec(bytes)), bytes);
         auto& graph = graphs.emplace_back(MaterializeGraph(DeserializeGraphSpec(bytes), &query.Sink, slots));
-        std::string error;
-        sealed.push_back(graph->Seal(&error));
-        ASSERT_TRUE(sealed.back()) << error;
+        sealed.push_back(Unwrap(graph->Seal()));
         nodes += graph->Nodes().size();
         // A no-op rebind finds a task's port bound to the lane of its edge.
         for (const auto& edge : graph->Edges()) {
@@ -4306,7 +4298,7 @@ TEST(DistributedScheduler, CutsOnlyDenseRowsOfDictionaryScans) {
     ASSERT_EQ(codeConnections, 2u);
     TNoSink sink;
     AttachSink(lowered, sink);
-    TPartitioner partitioner(lowered.Graph->Seal(), 3);
+    TPartitioner partitioner(Unwrap(lowered.Graph->Seal()), 3);
     partitioner.Do();
     const auto split = ApplySplit(lowered, partitioner.TakePlan());
     ASSERT_FALSE(split.Cuts().empty());
@@ -4463,9 +4455,8 @@ std::string RunLocally(const std::string& sql, const NQdb::NScheduler::TSettings
     const TSchema schema{columns};
     std::ostringstream out;
     TCsvSink sink(schema, out);
-    std::string error;
-    if (!RunPlanIntoSink(std::move(lowered), sink, settings, TestWorkerPool(), nullptr, &error)) {
-        throw std::runtime_error(error);
+    if (auto run = RunPlanIntoSink(std::move(lowered), sink, settings, TestWorkerPool(), nullptr); !run) {
+        throw std::runtime_error(run.error().what());
     }
     return out.str();
 }
@@ -4480,7 +4471,7 @@ size_t RelayCuts(TDecimalsCompiler& compiler, const std::string& sql,
     const auto prepared = PlanQuery(compiler, sql);
     auto lowered = LowerPlanToGraph(prepared.Plan, prepared.Types, settings, nullptr, prepared.Annotation);
     AttachRemoteSink(lowered);
-    TPartitioner partitioner(lowered.Graph->Seal(), 2);
+    TPartitioner partitioner(Unwrap(lowered.Graph->Seal()), 2);
     partitioner.Do();
     const auto split = ApplySplit(lowered, partitioner.TakePlan());
     return std::ranges::count_if(split.Cuts(), [](const TCut& cut) {
@@ -4598,9 +4589,7 @@ TEST(DistributedScheduler, SplitsRuntimeFiltersSoEveryProbeMergesEveryBuildLane)
     LoadKernelImage(image, slots);
     for (const auto& fragment : fragments) {
         const auto graph = MaterializeGraph(DeserializeGraphSpec(SerializeGraphSpec(fragment)), &query.Sink, slots);
-        std::string error;
-        const auto sealed = graph->Seal(&error);
-        ASSERT_TRUE(sealed) << error;
+        const auto sealed = Unwrap(graph->Seal());
         for (const auto& external : fragment.Externals) {
             const auto* task = sealed.ExternalNode(external.Id)->Task;
             const auto& body = fragment.Nodes[external.Node].Body;
@@ -4725,9 +4714,7 @@ TEST(DistributedScheduler, SplitsACteIntoSegmentAndSpoolCuts) {
     LoadKernelImage(image, slots);
     for (const auto& fragment : fragments) {
         const auto graph = MaterializeGraph(DeserializeGraphSpec(SerializeGraphSpec(fragment)), &query.Sink, slots);
-        std::string error;
-        const auto sealed = graph->Seal(&error);
-        ASSERT_TRUE(sealed) << error;
+        const auto sealed = Unwrap(graph->Seal());
         for (const auto& external : fragment.Externals) {
             const auto* task = sealed.ExternalNode(external.Id)->Task;
             const auto& node = fragment.Nodes[external.Node].Body;

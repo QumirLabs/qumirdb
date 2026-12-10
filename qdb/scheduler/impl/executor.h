@@ -19,7 +19,7 @@ public:
     // slots the tasks share before Run(). The threaded scheduler takes its workers from `workers`.
     TSchedulerExecutor(TSealedTaskGraph graph, TSettings settings, TWorkerPool& workers);
 
-    bool Run(std::string* error = nullptr);
+    std::expected<void, NQumir::TError> Run();
     TSchedulerRunStats Stats() const;
 
 private:

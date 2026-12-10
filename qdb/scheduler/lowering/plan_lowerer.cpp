@@ -4460,18 +4460,17 @@ std::vector<TGraphSpec> ExtractFragmentSpecs(const TLoweredPlan& lowered) {
     return fragments;
 }
 
-bool RunPlanIntoSink(
+std::expected<void, NQumir::TError> RunPlanIntoSink(
     TLoweredPlan lowered,
     ISink& sink,
     TSettings settings,
     TWorkerPool& workers,
-    std::ostream* diagnostics,
-    std::string* error)
+    std::ostream* diagnostics)
 {
     AttachSink(lowered, sink);
-    const auto sealed = lowered.Graph->Seal(error);
+    const auto sealed = lowered.Graph->Seal();
     if (!sealed) {
-        return false;
+        return std::unexpected(sealed.error());
     }
     if (settings.Instrumentation.Operators) {
         EnableOperatorInstrumentation(lowered);
@@ -4493,9 +4492,9 @@ bool RunPlanIntoSink(
         }
     }
 
-    TSchedulerExecutor executor(sealed, settings, workers);
-    if (!executor.Run(error)) {
-        return false;
+    TSchedulerExecutor executor(*sealed, settings, workers);
+    if (auto run = executor.Run(); !run) {
+        return run;
     }
     if (settings.Instrumentation.Operators && settings.Instrumentation.Output) {
         PrintOperatorInstrumentation(*settings.Instrumentation.Output, *lowered.Graph);
@@ -4525,7 +4524,7 @@ bool RunPlanIntoSink(
                 << '\n';
         }
     }
-    return true;
+    return {};
 }
 
 } // namespace NScheduler

@@ -205,20 +205,16 @@ public:
         : Reader_(std::move(reader), columnNames, memoryPool)
     {}
 
-    bool ReadRows(
+    std::expected<void, NQumir::TError> ReadRows(
         std::span<const TPhysicalRowId> rowIds,
-        TRowSet& output,
-        std::string* error) const override
+        TRowSet& output) const override
     {
         auto batch = Reader_.ReadRows(rowIds);
         if (!batch.ok()) {
-            if (error) {
-                *error = batch.status().ToString();
-            }
-            return false;
+            return std::unexpected(NQumir::TError(batch.status().ToString()));
         }
         RecordBatchToRowSet(std::move(*batch), output);
-        return true;
+        return {};
     }
 
 private:

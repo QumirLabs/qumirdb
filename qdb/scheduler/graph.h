@@ -8,12 +8,15 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <iosfwd>
 #include <memory>
 #include <span>
 #include <string>
 #include <vector>
+
+#include <qumir/error.h>
 
 namespace NQdb {
 namespace NScheduler {
@@ -202,8 +205,8 @@ public:
     // Names a node that is woken from outside the graph; ids must be unique.
     void MarkExternal(TTaskNode& node, uint64_t id);
 
-    // Builds adjacency, validates and freezes the graph; empty on error.
-    TSealedTaskGraph Seal(std::string* error = nullptr);
+    // Builds adjacency, validates and freezes the graph.
+    std::expected<TSealedTaskGraph, NQumir::TError> Seal();
     // Cuts the plan's edges of a sealed graph, once, into one subgraph per color
     // (0..K-1). Throws std::logic_error on a bad plan, then the graph may only be
     // destroyed. Sealed views taken before Apply become invalid.
@@ -231,7 +234,7 @@ public:
 private:
     void CheckMutable() const;
     void Build();
-    bool Validate(std::string* error) const;
+    std::expected<void, NQumir::TError> Validate() const;
 
     // Task-local observers and ports remain valid through task destruction.
     std::vector<std::unique_ptr<TTaskNode>> Nodes_;

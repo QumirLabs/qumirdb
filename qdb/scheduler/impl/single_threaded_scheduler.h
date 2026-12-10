@@ -14,7 +14,7 @@ class TSingleThreadedScheduler {
 public:
     explicit TSingleThreadedScheduler(TSealedTaskGraph graph, EMemoryAllocator allocator = EMemoryAllocator::System);
 
-    bool Run(std::string* error = nullptr);
+    std::expected<void, NQumir::TError> Run();
     TSchedulerRunStats Stats() const;
 
 private:

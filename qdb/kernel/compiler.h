@@ -17,6 +17,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -71,43 +72,39 @@ std::expected<NQumir::NFrontend::TComposeResult, NQumir::TError> ComposeKernelPr
 
 // Native-JIT kernel compilation (composes the program with `modules`, links runtime
 // symbols); one function pointer per entry. The pointers live as long as `runner`.
-std::unordered_map<std::string, void*> CompileKernelAst(
+std::expected<std::unordered_map<std::string, void*>, NQumir::TError> CompileKernelAst(
     NQumir::TLLVMRunner& runner,
     NKernel::TQueryModules& modules,
     NQumir::NFrontend::TComposeResult program,
-    const std::vector<std::string>& entryNames,
-    std::string* error);
+    const std::vector<std::string>& entryNames);
 
 // Cache-backed native-JIT compilation: cacheable dependency symbols are loaded
 // from / persisted to `cacheDir`; the query kernel is recompiled and linked.
 // Entries stay valid while the returned lifetime handle is held.
-NQumir::NCodeGen::TLlvmRunner::TLinkedModule CompileKernelAstCached(
+std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
     NQumir::TLLVMRunner& runner,
     NKernel::TQueryModules& modules,
     NQumir::NAst::TExprPtr ast,
     const std::vector<std::string>& entryNames,
-    const std::string& cacheDir,
-    std::string* error);
+    const std::string& cacheDir);
 
 // Like the native CompileKernelAst, but emits a target object (per
 // runner.Options.TargetTriple) instead of JIT. Returns object bytes.
-std::optional<std::string> CompileKernelAstToObject(
+std::expected<std::string, NQumir::TError> CompileKernelAstToObject(
     NQumir::TLLVMRunner& runner,
     NKernel::TQueryModules& modules,
     NQumir::NFrontend::TComposeResult program,
-    const std::vector<std::string>& entryNames,
-    std::string* error);
+    const std::vector<std::string>& entryNames);
 
 // Cache-backed object compilation for external linkers. Cacheable dependencies
 // are returned as existing paths or fresh blobs; KernelObject is always rebuilt.
-std::optional<NQumir::TLLVMRunner::TCachedObjectModule>
+std::expected<NQumir::TLLVMRunner::TCachedObjectModule, NQumir::TError>
 CompileKernelAstToObjectsCached(
     NQumir::TLLVMRunner& runner,
     NKernel::TQueryModules& modules,
     NQumir::NAst::TExprPtr ast,
     const std::vector<std::string>& entryNames,
-    const std::string& cacheDir,
-    std::string* error);
+    const std::string& cacheDir);
 
 struct TSortRadixKeyInput {
     int32_t ColumnIndex = 0;

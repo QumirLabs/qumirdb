@@ -36,12 +36,12 @@ public:
     ~TThreadedScheduler() override;
 
     // Start() and Wait().
-    bool Run(std::string* error = nullptr);
+    std::expected<void, NQumir::TError> Run();
     // Hands the graph to the workers and returns at once.
-    bool Start(std::string* error = nullptr);
+    std::expected<void, NQumir::TError> Start();
     // Returns once every worker has left the graph: all roots finished, or the run failed.
-    bool Wait(std::string* error = nullptr);
-    // Makes a running Run() return false; safe from any thread.
+    std::expected<void, NQumir::TError> Wait();
+    // Makes a running Run() fail; safe from any thread.
     void Cancel();
     TSchedulerRunStats Stats() const;
     void Schedule(TTaskNode* node) override;

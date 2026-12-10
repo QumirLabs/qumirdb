@@ -121,6 +121,13 @@ void FinalizeKernels(
     std::string error;
     std::unordered_map<std::string, void*> fns;
     std::shared_ptr<void> jitLifetime;
+    auto take = [&](std::expected<std::unordered_map<std::string, void*>, NQumir::TError> compiled) {
+        if (compiled) {
+            fns = std::move(*compiled);
+        } else {
+            error = compiled.error().what();
+        }
+    };
     std::optional<NQumir::NFrontend::TComposeResult> externalProgram;
     if (externalCatalog) {
         auto composed = externalCatalog->ComposeReferenced(storage->Program);
@@ -134,16 +141,20 @@ void FinalizeKernels(
         if (diagnostics && !cacheDir.empty()) {
             *diagnostics << "[external-modules] persistent JIT cache bypassed\n";
         }
-        fns = CompileKernelAst(
-            *runner, modules, std::move(*externalProgram), fused.Entrypoints, &error);
+        take(CompileKernelAst(
+            *runner, modules, std::move(*externalProgram), fused.Entrypoints));
     } else if (useCache) {
         auto linked = CompileKernelAstCached(
-            *runner, modules, storage->Program, fused.Entrypoints, cacheDir, &error);
-        fns = std::move(linked.Entries);
-        jitLifetime = std::move(linked.Lifetime);
+            *runner, modules, storage->Program, fused.Entrypoints, cacheDir);
+        if (linked) {
+            fns = std::move(linked->Entries);
+            jitLifetime = std::move(linked->Lifetime);
+        } else {
+            error = linked.error().what();
+        }
     } else {
-        fns = CompileKernelAst(
-            *runner, modules, {.Ast = storage->Program}, fused.Entrypoints, &error);
+        take(CompileKernelAst(
+            *runner, modules, {.Ast = storage->Program}, fused.Entrypoints));
     }
     if (diagnostics) {
         *diagnostics << "========== END RUNTIME FUSED FINALIZE ==========\n";

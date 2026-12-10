@@ -110,21 +110,22 @@ TKernelImage CompileKernelImage(
     }
 #endif
     NQumir::TLLVMRunner runner(std::move(options), std::move(codegen), &modules.Types());
-    std::string error;
     TKernelImage image;
     // The object cache is built on the partitioned LLVM codegen.
     if (cacheDir.empty() || backend != EKernelBackend::Llvm) {
         auto object = CompileKernelAstToObject(
-            runner, modules, {.Ast = fused.Program}, fused.Entrypoints, &error);
+            runner, modules, {.Ast = fused.Program}, fused.Entrypoints);
         if (!object) {
-            throw std::runtime_error("kernel image compilation failed: " + error);
+            throw std::runtime_error(
+                std::string("kernel image compilation failed: ") + object.error().what());
         }
         image.Object = std::move(*object);
     } else {
         auto compiled = CompileKernelAstToObjectsCached(
-            runner, modules, fused.Program, fused.Entrypoints, cacheDir, &error);
+            runner, modules, fused.Program, fused.Entrypoints, cacheDir);
         if (!compiled) {
-            throw std::runtime_error("kernel image compilation failed: " + error);
+            throw std::runtime_error(
+                std::string("kernel image compilation failed: ") + compiled.error().what());
         }
         for (const auto& path : compiled->ObjectFiles) {
             image.Dependencies.push_back(ReadFile(path));

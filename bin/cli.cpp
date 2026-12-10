@@ -238,10 +238,9 @@ int ExecutePlan(
     TCountingSink counting(*sink);
     auto start = std::chrono::steady_clock::now();
     auto cpuStart = ProcessCpuTime();
-    std::string error;
-    if (!NQdb::NScheduler::RunPlanIntoSink(
-            std::move(lowered), counting, config.Engine.Scheduler, workers, diagnostics, &error)) {
-        std::cerr << error << "\n";
+    if (auto run = NQdb::NScheduler::RunPlanIntoSink(
+            std::move(lowered), counting, config.Engine.Scheduler, workers, diagnostics); !run) {
+        std::cerr << run.error().what() << "\n";
         return 1;
     }
     counting.Flush();
