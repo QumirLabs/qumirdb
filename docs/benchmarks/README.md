@@ -39,6 +39,18 @@ So qdb is shown in its most favourable light: its JIT compilation is left out.
 The qdb TPC-H, TPC-DS and ClickBench logs do carry a `plan`/`kbuild`/`llvm` breakdown
 if that cost needs to be added back.
 
+## Parquet statistics
+
+qdb currently expects per-column NDV (number of distinct values) in the Parquet
+files: a `stats` JSON in the file's key-value metadata, for example
+`{"columns": [{"name": "l_orderkey", "ndv": 150000000, "ndv_exact": true}]}`.
+The planner uses it for join order, join and GROUP BY cardinality estimates,
+hash-table sizes and runtime-filter placement. Without it qdb keeps the join
+order as written and places no runtime filters on those keys, so plans can be
+worse. The datasets measured here carry this metadata; the other engines read
+the same files and ignore it. This is a temporary requirement: later versions
+of qdb will not need it.
+
 ## Coverage
 
 - **ClickBench** — 43 queries over `hits.parquet`. Run by qdb, DuckDB and
