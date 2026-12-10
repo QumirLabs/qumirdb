@@ -46,15 +46,7 @@ struct TSqlNode : NQumir::TRefCounted<TSqlNode> {
         return {};
     }
 
-    virtual std::span<TSqlNodePtr> MutableClauses() {
-        return {};
-    }
-
     virtual std::span<const NQumir::NAst::TExprPtr> Exprs() const {
-        return {};
-    }
-
-    virtual std::span<NQumir::NAst::TExprPtr> MutableExprs() {
         return {};
     }
 };
@@ -106,15 +98,7 @@ struct TSqlChildren : TBase {
         return ClauseChildren;
     }
 
-    std::span<TSqlNodePtr> MutableClauses() override {
-        return ClauseChildren;
-    }
-
     std::span<const NQumir::NAst::TExprPtr> Exprs() const override {
-        return ExprChildren;
-    }
-
-    std::span<NQumir::NAst::TExprPtr> MutableExprs() override {
         return ExprChildren;
     }
 };
@@ -126,8 +110,8 @@ struct TSqlHolder : TSqlChildren<TSqlNode, TClauseStorage, TExprStorage> {
     }
 };
 
-// A clause slot seen as kind T: it reads as T* and, unless the node is const,
-// takes a new child.
+// A slot seen as kind T: it reads as T* and, unless the node is const, takes a
+// new child.
 template <class T, class TSlot>
 class TSlotView {
 public:
@@ -617,7 +601,7 @@ struct TSqlExternalModule : TSqlNode {
     { }
 };
 
-struct TSqlExternalFunction : TSqlNode {
+struct TSqlExternalFunction : TSqlChildren<TSqlNode, TClauseSlots<0>, TExprSlots<1>> {
     /*
     argnames -> optional
     CREATE [OR REPLACE] FUNCTION orbit_position(
@@ -646,11 +630,14 @@ struct TSqlExternalFunction : TSqlNode {
     // RETURNS NULL ON NULL INPUT -> true (false unsupported for now)
 
     // external function declaration
-    // Name -> Func->Name
-    // Symbol -> Func->MangledName
-    // Args -> Func->Params
-    // RetType -> Func->RetType
-    NQumir::TIntrusivePtr<NQumir::NAst::TFunDecl> Func;
+    // Name -> Func()->Name
+    // Symbol -> Func()->MangledName
+    // Args -> Func()->Params
+    // RetType -> Func()->RetType
+    auto Func(this auto& self) {
+        return SlotAs<NQumir::NAst::TFunDecl>(self.ExprChildren[0]);
+    }
+
     bool Replace = false;
 
     explicit TSqlExternalFunction(bool replace)

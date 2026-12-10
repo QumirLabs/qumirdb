@@ -3357,7 +3357,9 @@ std::expected<TRelation, TError> BuildSetOp(
                 && inner.Cast()->Op == NSql::TSqlSetOp::EOp::Union
                 && inner.Cast()->Quantifier == setOp.Quantifier)
             {
-                if (auto l = collect(inner.Cast()->Left()); !l) return l;
+                if (auto l = collect(inner.Cast()->Left()); !l) {
+                    return l;
+                }
                 return collect(inner.Cast()->Right());
             }
             auto branch = BuildQueryBody(types, node, context);
@@ -3370,8 +3372,12 @@ std::expected<TRelation, TError> BuildSetOp(
             branches.push_back(std::move(branch->Plan));
             return {};
         };
-        if (auto l = collect(setOp.Left()); !l) return std::unexpected(l.error());
-        if (auto r = collect(setOp.Right()); !r) return std::unexpected(r.error());
+        if (auto l = collect(setOp.Left()); !l) {
+            return std::unexpected(l.error());
+        }
+        if (auto r = collect(setOp.Right()); !r) {
+            return std::unexpected(r.error());
+        }
 
         // The union takes the column names and labels of its first branch.
         TRelation unionAll{
