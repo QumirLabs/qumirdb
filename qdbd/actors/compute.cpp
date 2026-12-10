@@ -213,7 +213,10 @@ struct TComputeActor : public IBehaviorActor {
     void StopScheduler() {
         if (Scheduler) {
             Scheduler->Cancel();
-            Scheduler->Wait();
+            // A cancelled run reports the cancel; any other error is a task failure to show.
+            if (auto stopped = Scheduler->Wait(); !stopped && std::string_view(stopped.error().what()) != "scheduler cancelled") {
+                std::cerr << "compute actor: scheduler stopped with an error: " << stopped.error().what() << "\n";
+            }
         }
     }
 
@@ -319,7 +322,10 @@ struct TComputeActor : public IBehaviorActor {
             *Scheduler
         );
         // The node's pool runs the graph until every root finishes or the scheduler is cancelled.
-        Scheduler->Start();
+        if (auto started = Scheduler->Start(); !started) {
+            Fail(ctx, std::string("cannot start the scheduler: ") + started.error().what());
+            return;
+        }
         // Each source gets its chunks before its finish, as its sink sent them.
         for (auto& chunk : std::exchange(EarlyChunks, {})) {
             OnDataChunk(std::move(chunk), ctx);

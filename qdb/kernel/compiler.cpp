@@ -193,7 +193,7 @@ auto CompileComposed(
     using TResult = std::invoke_result_t<TCompile, NQumir::NFrontend::TComposeResult>;
     auto composed = ComposeKernelProgram(modules, std::move(program));
     if (!composed) {
-        return TResult(std::unexpected(NQumir::TError(composed.error().ToString())));
+        return TResult(std::unexpected(std::move(composed.error())));
     }
     return compile(std::move(*composed));
 }

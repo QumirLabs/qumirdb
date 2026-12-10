@@ -1,5 +1,6 @@
 #pragma once
 
+#include "expected_result.h"
 #include "test_types.h"
 
 #include <qdb/io/io.h>
@@ -61,11 +62,7 @@ std::expected<TOperatorPtr, NQumir::TError> TryBuildSqlPlan(std::string_view sql
 template <class TSources>
 TOperatorPtr BuildSqlPlan(std::string_view sql, TSources&& sources)
 {
-    auto plan = TryBuildSqlPlan(sql, std::forward<TSources>(sources));
-    if (!plan) {
-        throw std::runtime_error(plan.error().ToString());
-    }
-    return *plan;
+    return Unwrap(TryBuildSqlPlan(sql, std::forward<TSources>(sources)));
 }
 
 } // namespace NQdb

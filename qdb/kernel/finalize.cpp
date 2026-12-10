@@ -118,16 +118,8 @@ void FinalizeKernels(
 #endif
     auto runner = std::make_shared<NQumir::TLLVMRunner>(std::move(options), std::move(codegen), &annotation.Modules->Types());
 
-    std::string error;
-    std::unordered_map<std::string, void*> fns;
+    std::expected<std::unordered_map<std::string, void*>, NQumir::TError> compiled;
     std::shared_ptr<void> jitLifetime;
-    auto take = [&](std::expected<std::unordered_map<std::string, void*>, NQumir::TError> compiled) {
-        if (compiled) {
-            fns = std::move(*compiled);
-        } else {
-            error = compiled.error().what();
-        }
-    };
     std::optional<NQumir::NFrontend::TComposeResult> externalProgram;
     if (externalCatalog) {
         auto composed = externalCatalog->ComposeReferenced(storage->Program);
@@ -141,25 +133,28 @@ void FinalizeKernels(
         if (diagnostics && !cacheDir.empty()) {
             *diagnostics << "[external-modules] persistent JIT cache bypassed\n";
         }
-        take(CompileKernelAst(
-            *runner, modules, std::move(*externalProgram), fused.Entrypoints));
+        compiled = CompileKernelAst(
+            *runner, modules, std::move(*externalProgram), fused.Entrypoints);
     } else if (useCache) {
         auto linked = CompileKernelAstCached(
             *runner, modules, storage->Program, fused.Entrypoints, cacheDir);
         if (linked) {
-            fns = std::move(linked->Entries);
+            compiled = std::move(linked->Entries);
             jitLifetime = std::move(linked->Lifetime);
         } else {
-            error = linked.error().what();
+            compiled = std::unexpected(std::move(linked.error()));
         }
     } else {
-        take(CompileKernelAst(
-            *runner, modules, {.Ast = storage->Program}, fused.Entrypoints));
+        compiled = CompileKernelAst(
+            *runner, modules, {.Ast = storage->Program}, fused.Entrypoints);
     }
     if (diagnostics) {
         *diagnostics << "========== END RUNTIME FUSED FINALIZE ==========\n";
     }
 
+    // A failed compilation reports through the first entry, as a missing entry does.
+    static const std::unordered_map<std::string, void*> noEntries;
+    const auto& fns = compiled ? *compiled : noEntries;
     std::vector<std::vector<void*>> uniqueFns(unique.size());
     for (size_t u = 0; u < unique.size(); ++u) {
         const auto& fusedEntrypoints = fused.UniqueEntrypoints[u];
@@ -169,7 +164,8 @@ void FinalizeKernels(
             if (it == fns.end() || !it->second) {
                 throw std::runtime_error(
                     "kernel '" + unique[u]->Name + "' entry '" +
-                    unique[u]->Entrypoints[i] + "' compilation failed: " + error);
+                    unique[u]->Entrypoints[i] + "' compilation failed: " +
+                    (compiled ? std::string() : std::string(compiled.error().what())));
             }
             uniqueFns[u][i] = it->second;
         }
