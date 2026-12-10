@@ -379,11 +379,9 @@ TEST(CteReuse, RuntimeFilterOnReferencesFavorsInline) {
     }
 }
 
-// Inlined, each reference would still scan t and probe the join in full: the
-// filter stays on the join's output when the dimension keeps half of t, and it
-// lands on the dimension, the join's build side, when the definition groups by
-// the dimension key. A spool does that work once. t stays below
-// FilteredBuildMinProbeRows, so the copy's join publishes no filter into t.
+// A filter on the join's output, or on the dimension under a GROUP BY of its key,
+// leaves the scan of t in full in each copy, so both stay spooled. t is below
+// FilteredBuildMinProbeRows, so the copy's join chains no filter into t.
 TEST(CteReuse, RuntimeFilterSparingNoFactWorkKeepsSpool) {
     auto integer = TestTypes().MakeInteger();
     NQdb::TNdvMockSource t({"o", "w"}, {integer, integer}, 999'999, {100'000, 1'000});
