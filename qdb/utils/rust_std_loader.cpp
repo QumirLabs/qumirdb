@@ -53,10 +53,11 @@ std::expected<std::filesystem::path, NQumir::TError> FindRustStd() {
     }
     const std::string& targetLibDir = *libDir;
     std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(targetLibDir, ec)) {
-        const std::string name = entry.path().filename().string();
+    // increment(ec) keeps a directory error from throwing out of the loop.
+    for (std::filesystem::directory_iterator it(targetLibDir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
         if (name.starts_with("libstd-") && name.ends_with(suffix)) {
-            return entry.path();
+            return it->path();
         }
     }
     return std::unexpected(NQumir::TError(
