@@ -90,6 +90,16 @@ The main areas are:
 - `externals/qumir/`, `externals/coroio/`: Git submodules. Compiler/VM changes
   belong in Qumir; record their commits and update the QDB submodule pin.
 
+### Errors
+- An error in a user's query (parse, bind, type, unsupported construct, bad data at run time)
+  is an `NQumir::TError`, with a location when there is one. Planning and compilation pass it
+  as `std::expected<T, TError>` (`std::unexpected`).
+- APIs return `std::expected`. Do not add output `std::string* error` parameters.
+- A broken internal invariant is a bug: `std::logic_error` (or `assert` on hot paths),
+  never a user-facing error.
+- Do not add new `std::runtime_error` / `std::invalid_argument` for user-facing errors;
+  existing ones are converted directory by directory.
+
 ### Source map for agents
 
 Use this map to locate implementation details. Keep source-file inventories here
