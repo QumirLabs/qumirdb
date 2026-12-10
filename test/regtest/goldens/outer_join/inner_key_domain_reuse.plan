@@ -1,0 +1,9 @@
+project (ck, cv, rname, sname, ov)
+└─ join inner [r.rk = o.ok]
+   ├─ join inner [r.rk = s.sk] emit-filter 2 from left
+   │  ├─ join inner [c.ck = r.rk]
+   │  │  ├─ filter (== |c.grp| 1)
+   │  │  │  └─ source c AS c row-groups (== |c.grp| 1)
+   │  │  └─ source r AS r
+   │  └─ source s AS s use-filter 2 keys=[s.sk]
+   └─ source o AS o use-filter 2 keys=[o.ok]

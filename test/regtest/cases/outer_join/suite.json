@@ -57,6 +57,8 @@
     "join_chain_same_key.sql": {"order": "ordered"},
     "implied_equality_left_join.sql": {"order": "unordered"},
     "key_range_row_groups.sql": {"order": "unordered"},
-    "runtime_filter_preserved_side.sql": {"order": "unordered"}
+    "runtime_filter_preserved_side.sql": {"order": "unordered"},
+    "inner_key_domain_reuse.sql": {"order": "unordered"},
+    "inner_key_domain_boundary.sql": {"order": "unordered"}
   }
 }

@@ -441,3 +441,13 @@ safety margin; missing NDVs or a nonpositive estimated benefit leave the join
 unfiltered. These work weights are heuristics and need
 calibration against representative queries before relying on them for precise
 latency predictions.
+
+A published filter can also serve a join that did not build it. Every output
+row of a tree of inner joins satisfies all their key equalities, so these keys
+form classes. A join with a filter's producer in one input can test the equal
+keys of its other input against that filter, in place of its own filter when
+that saves more. Outer, semi and anti joins end the tree, and NULL-safe keys or
+keys of different types join no class. The join still checks every key, so
+duplicates and false positives of the filter do not change its result. A new
+consumer never goes into a build input whose filter would then wait for itself,
+directly or through other filters.

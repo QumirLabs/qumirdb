@@ -9,6 +9,7 @@
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/stats.h>
 #include <qdb/plan/ops/union.h>
+#include <qdb/utils/union_find.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -77,6 +78,7 @@ std::vector<TConsumerPlacement> PlacementCandidates(
 void AttachPlacement(const TConsumerPlacement& placement, uint32_t id);
 void RemoveFilterUse(const TOperatorPtr& root, uint32_t id);
 void ReuseRuntimeFilters(const TOperatorPtr& root);
+void ReuseInnerKeyDomains(const TOperatorPtr& root, const TOperatorPtr& node);
 
 // Attach places an enclosing join's filters before it decides this join, so a
 // runtime filter below the build counts too: row estimates ignore it.
@@ -184,6 +186,13 @@ TOperatorPtr ProbeInput(
         ? join.Right() : join.Left();
 }
 
+TOperatorPtr BuildInput(
+    const TJoinOperator& join, EJoinFilterSide buildSide)
+{
+    return buildSide == EJoinFilterSide::Left
+        ? join.Left() : join.Right();
+}
+
 std::optional<double> PlacementRows(const TConsumerPlacement& placement) {
     double rows = 0.0;
     for (const auto& target : placement) {
@@ -256,8 +265,7 @@ std::optional<TScoredPlacement> BestPlacement(
     bool includeBuildPenalty = true)
 {
     const auto probe = ProbeInput(join, buildSide);
-    const auto build = buildSide == EJoinFilterSide::Left
-        ? join.Left() : join.Right();
+    const auto build = BuildInput(join, buildSide);
     const double buildRows = static_cast<double>(build->Stats_->RowCount);
     const double joinProbeRows = static_cast<double>(probe->Stats_->RowCount);
     const double saved = joinProbeRows * (1.0 - passFraction) * SavedRowWork;
@@ -268,12 +276,29 @@ std::optional<TScoredPlacement> BestPlacement(
         saved - buildCost);
 }
 
+// Scores testing `probeKeys` of `probe` against a domain already published
+// from `buildKeys` of `build`.
 std::optional<TScoredPlacement> BestReusePlacement(
-    const TOperatorPtr& probe, const std::vector<std::string>& probeKeys,
-    double buildRows, double passFraction, TKeyEstimate buildKey)
+    const TOperatorPtr& build, const std::vector<std::string>& buildKeys,
+    const TOperatorPtr& probe, const std::vector<std::string>& probeKeys)
 {
+    if (!build->Stats_ || !probe->Stats_
+        || !build->Stats_->RowCount || !probe->Stats_->RowCount) {
+        return std::nullopt;
+    }
+    const auto buildKey = KeyNdv(build->Stats_, buildKeys);
+    const auto probeKey = KeyNdv(probe->Stats_, probeKeys);
+    if (!buildKey || !probeKey) {
+        return std::nullopt;
+    }
+    const double buildRows = static_cast<double>(build->Stats_->RowCount);
     const double probeRows = static_cast<double>(probe->Stats_->RowCount);
-    const double saved = probeRows * (1.0 - passFraction) * SavedRowWork;
+    const auto passFraction = EstimatedPassFraction(
+        buildRows, probeRows, *buildKey, *probeKey);
+    if (!passFraction) {
+        return std::nullopt;
+    }
+    const double saved = probeRows * (1.0 - *passFraction) * SavedRowWork;
     // The Bloom is already built for another join. A new consumer can still
     // delay this branch while it waits for the producer to publish.
     const double waitCost = probeRows >= buildRows * JoinAsymmetryRatio
@@ -416,6 +441,7 @@ void AttachRuntimeFilters(
     Attach(root, nextId, force);
     if (!force) {
         ReuseRuntimeFilters(root);
+        ReuseInnerKeyDomains(root, root);
     }
 }
 
@@ -747,9 +773,7 @@ void FindReusableFilter(const TOperatorPtr& node,
 
     const auto& producer = ancestor.Cast()->RuntimeFilter();
     if (producer && producer->BuildSide == EJoinFilterSide::Left
-        && ancestor.Cast()->Keys().size() == inheritedKeys.size()
-        && left->Stats_ && consumerJoin.Right()->Stats_
-        && left->Stats_->RowCount && consumerJoin.Right()->Stats_->RowCount) {
+        && ancestor.Cast()->Keys().size() == inheritedKeys.size()) {
         std::vector<std::string> probeKeys;
         std::vector<bool> matched(inheritedKeys.size(), false);
         bool compatible = true;
@@ -775,29 +799,34 @@ void FindReusableFilter(const TOperatorPtr& node,
             probeKeys.push_back(laterKey.Right);
         }
         if (compatible) {
-            auto buildNdv = KeyNdv(left->Stats_,
-                JoinSideKeys(*ancestor.Cast(), EJoinFilterSide::Left));
-            auto probeNdv = KeyNdv(consumerJoin.Right()->Stats_, probeKeys);
-            if (buildNdv && probeNdv) {
-                const double buildRows = static_cast<double>(left->Stats_->RowCount);
-                const double probeRows = static_cast<double>(
-                    consumerJoin.Right()->Stats_->RowCount);
-                auto pass = EstimatedPassFraction(
-                    buildRows, probeRows, *buildNdv, *probeNdv);
-                if (pass) {
-                    auto placement = BestReusePlacement(consumerJoin.Right(),
-                        probeKeys, buildRows, *pass, *buildNdv);
-                    if (placement && (!best
-                            || placement->Benefit > best->Placement.Benefit)) {
-                        best = TReusablePlacement{
-                            .Id = producer->Id,
-                            .Placement = std::move(*placement)};
-                    }
-                }
+            auto placement = BestReusePlacement(left,
+                JoinSideKeys(*ancestor.Cast(), EJoinFilterSide::Left),
+                consumerJoin.Right(), probeKeys);
+            if (placement && (!best
+                    || placement->Benefit > best->Placement.Benefit)) {
+                best = TReusablePlacement{
+                    .Id = producer->Id,
+                    .Placement = std::move(*placement)};
             }
         }
     }
     FindReusableFilter(left, inheritedKeys, consumerJoin, best);
+}
+
+// A join drops its own filter for a reused one that saves more. Its own
+// filter's consumers are all below it.
+void AdoptReusedFilter(const NQumir::TIntrusivePtr<TJoinOperator>& join,
+    const TReusablePlacement& reused)
+{
+    if (const auto& own = join->RuntimeFilter()) {
+        auto ownDecision = ChooseRuntimeFilter(*join, false);
+        if (ownDecision && ownDecision->Benefit >= reused.Placement.Benefit) {
+            return;
+        }
+        RemoveFilterUse(join, own->Id);
+        join->MutableRuntimeFilter() = std::nullopt;
+    }
+    AttachPlacement(reused.Placement.Targets, reused.Id);
 }
 
 void ReuseRuntimeFilters(const TOperatorPtr& root) {
@@ -813,16 +842,193 @@ void ReuseRuntimeFilters(const TOperatorPtr& root) {
     std::optional<TReusablePlacement> best;
     FindReusableFilter(join.Cast()->Left(), leftKeys, *join.Cast(), best);
     if (best) {
-        if (const auto& own = join.Cast()->RuntimeFilter()) {
-            auto ownDecision = ChooseRuntimeFilter(*join.Cast(), false);
-            if (ownDecision && ownDecision->Benefit >= best->Placement.Benefit) {
-                return;
-            }
-            RemoveFilterUse(root, own->Id);
-            join.Cast()->MutableRuntimeFilter() = std::nullopt;
-        }
-        AttachPlacement(best->Placement.Targets, best->Id);
+        AdoptReusedFilter(join.Cast(), *best);
     }
+}
+
+bool ContainsOperator(const TOperatorPtr& root, const IOperator* target) {
+    if (root.Get() == target) {
+        return true;
+    }
+    return std::ranges::any_of(root->Inputs(), [&](const auto& input) {
+        return ContainsOperator(input, target);
+    });
+}
+
+// Estimates ignore runtime filters, so a second filter on an input that
+// already tests one would be credited with rows the first one rejects.
+bool UsesOtherFilter(const TOperatorPtr& root, std::optional<uint32_t> ignored) {
+    if (std::ranges::any_of(root->RuntimeFilterUses,
+            [&](const auto& use) { return use.Id != ignored; })) {
+        return true;
+    }
+    return std::ranges::any_of(root->Inputs(), [&](const auto& input) {
+        return UsesOtherFilter(input, ignored);
+    });
+}
+
+using TFilterBuilds = std::unordered_map<uint32_t, TOperatorPtr>;
+
+void CollectFilterBuilds(const TOperatorPtr& root, TFilterBuilds& builds) {
+    if (const auto join = TMaybeOp<TJoinOperator>(root).Cast(); join && join->RuntimeFilter()) {
+        const auto& filter = *join->RuntimeFilter();
+        builds.emplace(filter.Id, BuildInput(*join, filter.BuildSide));
+    }
+    for (const auto& input : root->Inputs()) {
+        CollectFilterBuilds(input, builds);
+    }
+}
+
+// A filter publishes when its build input ends, after every filter that
+// input tests.
+bool PublishesAfter(uint32_t id, uint32_t other, const TFilterBuilds& builds,
+    std::unordered_set<uint32_t>& visited)
+{
+    if (id == other) {
+        return true;
+    }
+    const auto build = builds.find(id);
+    if (build == builds.end() || !visited.insert(id).second) {
+        return false;
+    }
+    return std::ranges::any_of(builds, [&](const auto& entry) {
+        return HasFilterUse(build->second, entry.first)
+            && PublishesAfter(entry.first, other, builds, visited);
+    });
+}
+
+// A consumer of `id` inside another filter's build makes that filter wait
+// for `id`, which must not wait for it in turn.
+bool ClosesCycle(const TFilterBuilds& builds, uint32_t id,
+    const TConsumerPlacement& placement)
+{
+    return std::ranges::any_of(builds, [&](const auto& entry) {
+        std::unordered_set<uint32_t> visited;
+        return std::ranges::any_of(placement, [&](const auto& target) {
+                return ContainsOperator(entry.second, target.Operator.Get());
+            })
+            && PublishesAfter(id, entry.first, builds, visited);
+    });
+}
+
+void CollectInnerRegion(const TOperatorPtr& node,
+    std::vector<NQumir::TIntrusivePtr<TJoinOperator>>& joins,
+    std::vector<TOperatorPtr>& boundaries, TUnionFind<std::string>& equal)
+{
+    const auto join = TMaybeOp<TJoinOperator>(node).Cast();
+    if (!join || join->JoinType() != EJoinType::Inner) {
+        boundaries.push_back(node);
+        return;
+    }
+    for (const auto& key : join->Keys()) {
+        // A NULL-safe key does not reject NULLs, and a cast may not be exact.
+        if (!key.NullsEqual && SameKeyType(*join->Left()->OutputColumns(),
+                key.Left, *join->Right()->OutputColumns(), key.Right)) {
+            equal.Union(key.Left, key.Right);
+        }
+    }
+    CollectInnerRegion(join->Left(), joins, boundaries, equal);
+    CollectInnerRegion(join->Right(), joins, boundaries, equal);
+    joins.push_back(join);
+}
+
+// The candidates equal to the producer's probe keys, in the producer's key
+// order, as its filter hashes them.
+std::optional<std::vector<std::string>> DomainProbeKeys(
+    const TJoinOperator& producer, const TOperatorPtr& target,
+    const std::vector<std::string>& candidates, TUnionFind<std::string>& equal)
+{
+    const auto side = producer.RuntimeFilter()->BuildSide;
+    const auto probe = ProbeInput(producer, side)->OutputColumns();
+    std::vector<std::string> keys;
+    for (const auto& key : producer.Keys()) {
+        const auto& probeKey = side == EJoinFilterSide::Left ? key.Right : key.Left;
+        const auto match = std::ranges::find_if(candidates, [&](const auto& name) {
+            return std::ranges::find(keys, name) == keys.end()
+                && equal.Connected(probeKey, name)
+                && SameKeyType(*probe, probeKey, *target->OutputColumns(), name);
+        });
+        if (key.NullsEqual || match == candidates.end()) {
+            return std::nullopt;
+        }
+        keys.push_back(*match);
+    }
+    return keys;
+}
+
+// Every output row of a region of inner joins satisfies all their key
+// equalities, so a domain published inside one input of a join also holds
+// for the equal keys of its other input.
+void ReuseInnerRegion(const TOperatorPtr& root,
+    const std::vector<NQumir::TIntrusivePtr<TJoinOperator>>& joins,
+    TUnionFind<std::string>& equal)
+{
+    for (const auto& consumer : joins) {
+        const auto& own = consumer->RuntimeFilter();
+        const auto ownId = own.transform([](const auto& filter) { return filter.Id; });
+        TFilterBuilds builds;
+        CollectFilterBuilds(root, builds);
+        if (ownId) {
+            builds.erase(*ownId);
+        }
+        std::optional<TReusablePlacement> best;
+        for (auto side : {EJoinFilterSide::Left, EJoinFilterSide::Right}) {
+            // A replaced filter must have its probe at the same input.
+            const auto target = ProbeInput(*consumer, side);
+            if ((own && own->BuildSide != side) || UsesOtherFilter(target, ownId)) {
+                continue;
+            }
+            std::vector<std::string> candidates;
+            if (own) {
+                candidates = ProbeKeys(*consumer, side);
+            } else {
+                for (const auto& [name, type] : target->OutputColumns()->Fields) {
+                    candidates.push_back(name);
+                }
+            }
+            for (const auto& producer : joins) {
+                const auto& filter = producer->RuntimeFilter();
+                if (!filter || !ContainsOperator(BuildInput(*consumer, side), producer.Get())) {
+                    continue;
+                }
+                const auto keys = DomainProbeKeys(*producer, target, candidates, equal);
+                // A replacement covers the whole key tuple of the filter it replaces.
+                if (!keys || (own && keys->size() != candidates.size())) {
+                    continue;
+                }
+                auto placement = BestReusePlacement(
+                    BuildInput(*producer, filter->BuildSide),
+                    JoinSideKeys(*producer, filter->BuildSide), target, *keys);
+                if (placement && (!best || placement->Benefit > best->Placement.Benefit)
+                    && !ClosesCycle(builds, filter->Id, placement->Targets)) {
+                    best = TReusablePlacement{
+                        .Id = filter->Id, .Placement = std::move(*placement)};
+                }
+            }
+        }
+        if (best) {
+            AdoptReusedFilter(consumer, *best);
+        }
+    }
+}
+
+// Regions below are handled first, as ReuseRuntimeFilters handles joins.
+void ReuseInnerKeyDomains(const TOperatorPtr& root, const TOperatorPtr& node) {
+    auto join = TMaybeOp<TJoinOperator>(node);
+    if (!join || join.Cast()->JoinType() != EJoinType::Inner) {
+        for (const auto& input : node->Inputs()) {
+            ReuseInnerKeyDomains(root, input);
+        }
+        return;
+    }
+    std::vector<NQumir::TIntrusivePtr<TJoinOperator>> joins;
+    std::vector<TOperatorPtr> boundaries;
+    TUnionFind<std::string> equal;
+    CollectInnerRegion(node, joins, boundaries, equal);
+    for (const auto& boundary : boundaries) {
+        ReuseInnerKeyDomains(root, boundary);
+    }
+    ReuseInnerRegion(root, joins, equal);
 }
 
 } // namespace

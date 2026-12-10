@@ -1,0 +1,17 @@
+union-all
+├─ project (kind, k, sname, ov)
+│  └─ join left [s.sk = j.ok]
+│     ├─ source s AS s
+│     └─ project (j.ok, j.ov)
+│        └─ join inner [o.ok = c.ck] emit-filter 1 from right
+│           ├─ source o AS o use-filter 1 keys=[o.ok]
+│           └─ filter (== |c.grp| 1)
+│              └─ source c AS c row-groups (== |c.grp| 1)
+└─ project (kind, sk, sname, sn)
+   └─ project (kind, sk, sname, sn)
+      └─ join left_anti [s_1.sk = o_1.ok]
+         ├─ source s AS s_1
+         └─ join inner [o_1.ok = c_1.ck] emit-filter 2 from right
+            ├─ source o AS o_1 use-filter 2 keys=[o_1.ok]
+            └─ filter (== |c_1.grp| 1)
+               └─ source c AS c_1 row-groups (== |c_1.grp| 1)
