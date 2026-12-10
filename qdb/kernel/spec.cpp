@@ -5,6 +5,7 @@
 #include <qdb/exec/runtime_context.h>
 #include <qdb/plan/clone_expr.h>
 #include <qdb/plan/passes/unbound_vars.h>
+#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 
 #include <qumir/parser/core/printer.h>
@@ -277,8 +278,11 @@ TOperatorKernelSpec BuildAggregateKernelSpec(
     aggregateSpecs.reserve(aggs.size());
     for (const auto& agg : aggs) {
         RejectRegexCall(agg.Arg, "aggregate");
-        // Expand NULL propagation in the argument expression before compilation.
-        auto argExpr = agg.Arg
+        // Expand NULL propagation in the argument expression before compilation. The
+        // kernel reads a code column itself, through the view of its entry.
+        auto argIdent = NQumir::NAst::TMaybeNode<NQumir::NAst::TIdentExpr>(agg.Arg);
+        const bool codes = argIdent && IsDictStringType(columnRef(argIdent.Cast()->Name).Type);
+        auto argExpr = agg.Arg && !codes
             ? NKernel::ExpandKernelValue(types, agg.Arg, inputType, annotation).first
             : agg.Arg;
         TKernelAggregateSpec spec{

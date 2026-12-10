@@ -31,6 +31,7 @@
 #include <qdb/plan/passes/runtime_filters.h>
 #include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/types/decimal.h>
+#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/scheduler/connection.h>
 #include <qdb/scheduler/connections/local.h>
@@ -176,6 +177,55 @@ struct TLoweredOutput {
     std::vector<NScheduler::TTaskNode*> Producers;
     NQumir::NAst::TTypePtr OutputType = nullptr;
 };
+
+// How the consumer of an operator's rows takes the dictionary code (DictString) columns.
+struct TCodeUse {
+    // Whether it reads them; otherwise a dict-decode stage turns them into strings first.
+    bool Accept = false;
+    // The columns it hashes, aggregate keys: their scans hash the dictionary entries.
+    std::unordered_set<std::string> Hashed;
+    // The columns decoded before any row is dropped: their scans read them as strings,
+    // which is cheaper than codes decoded in full. A filter or a limit clears it.
+    std::unordered_set<std::string> Dense;
+};
+
+bool HasDictString(const NQumir::NAst::TTypePtr& type) {
+    const auto* row = static_cast<const NQumir::NAst::TStructType*>(type);
+    return row && std::ranges::any_of(row->Fields, [](const auto& field) {
+        return IsDictStringType(field.second);
+    });
+}
+
+// The code use a project passes to its input, the projections it computes read codes:
+// the named columns are the input columns its pass-through projections copy.
+TCodeUse CodeUseThrough(const TProjectOperator& project, const TCodeUse& use) {
+    TCodeUse input{.Accept = true};
+    const auto output = project.OutputColumns();
+    const auto& projections = project.Projections();
+    const bool annotated = output && output->Fields.size() == projections.size();
+    for (size_t i = 0; i < projections.size(); ++i) {
+        auto ident = NQumir::NAst::TMaybeNode<NQumir::NAst::TIdentExpr>(projections[i].Expression);
+        if (!ident) {
+            continue;
+        }
+        const auto& name = annotated ? output->Fields[i].first : projections[i].Name;
+        if (use.Hashed.contains(name)) {
+            input.Hashed.insert(ident.Cast()->Name);
+        }
+        if (!use.Accept || use.Dense.contains(name)) {
+            input.Dense.insert(ident.Cast()->Name);
+        }
+    }
+    return input;
+}
+
+// Whether `names` holds the file column `column`, under its own or a qualified name.
+bool NamesColumn(const std::unordered_set<std::string>& names, const std::string& column) {
+    return std::ranges::any_of(names, [&](const std::string& name) {
+        const auto dot = name.rfind('.');
+        return (dot == std::string::npos ? name : name.substr(dot + 1)) == column;
+    });
+}
 
 std::unordered_set<const TSourceOperator*> SourcesFeedingJoins(
     const TOperatorPtr& root)
@@ -683,23 +733,55 @@ public:
     TLoweredOutput Lower(
         const TOperatorPtr& op,
         NScheduler::IConnection& outConn,
-        size_t outLaneOffset = 0)
+        size_t outLaneOffset = 0,
+        const TCodeUse& codes = {})
+    {
+        auto lowered = LowerWithRuntimeFilters(op, outConn, outLaneOffset, codes);
+        if (!codes.Accept && HasDictString(lowered.OutputType)) {
+            throw std::runtime_error("scheduler lowering: dictionary codes reach a consumer that reads strings");
+        }
+        return lowered;
+    }
+
+    TLoweredOutput LowerWithRuntimeFilters(
+        const TOperatorPtr& op,
+        NScheduler::IConnection& outConn,
+        size_t outLaneOffset,
+        const TCodeUse& codes)
     {
         if (op->RuntimeFilterUses.empty()) {
-            auto lowered = LowerRaw(op, outConn, outLaneOffset);
+            auto lowered = LowerRaw(op, outConn, outLaneOffset, codes);
             SetRowType(outConn, lowered.OutputType);
             return lowered;
         }
         const size_t lanes = OutputLanes(op);
+        // The filters hash their keys as the join does, so the keys come as strings.
+        TCodeUse inputCodes{.Accept = true, .Hashed = codes.Hashed, .Dense = codes.Dense};
+        for (const auto& use : op->RuntimeFilterUses) {
+            inputCodes.Dense.insert(use.ProbeKeys.begin(), use.ProbeKeys.end());
+        }
         auto& firstInput = AddConn<NScheduler::TOneToOneConnection>(
             lanes, lanes, "runtime-filter-input");
         const size_t firstScan = MorselScans_.size();
-        auto lowered = LowerRaw(op, firstInput, 0);
+        auto lowered = LowerRaw(op, firstInput, 0, inputCodes);
         SetRowType(firstInput, lowered.OutputType);
         NScheduler::IConnection* input = &firstInput;
+        const auto* row = static_cast<const NQumir::NAst::TStructType*>(lowered.OutputType);
+        const bool codedKey = std::ranges::any_of(op->RuntimeFilterUses, [&](const auto& use) {
+            return std::ranges::any_of(use.ProbeKeys, [&](const auto& key) {
+                return IsDictStringType(FieldType(row, key));
+            });
+        });
+        if (codedKey) {
+            auto& decoded = AddConn<NScheduler::TOneToOneConnection>(lanes, lanes, "dict-decode-output");
+            AppendDecode(op.Get(), lowered, firstInput, decoded, 0);
+            SetRowType(decoded, lowered.OutputType);
+            input = &decoded;
+        }
+        const auto chainOut = StageOutput(lowered.OutputType, codes, lanes, outConn, outLaneOffset);
         for (size_t index = 0; index < op->RuntimeFilterUses.size(); ++index) {
             const auto& use = op->RuntimeFilterUses[index];
-            NScheduler::IConnection* output = &outConn;
+            NScheduler::IConnection* output = chainOut.Conn;
             if (index + 1 != op->RuntimeFilterUses.size()) {
                 output = &AddConn<NScheduler::TOneToOneConnection>(
                     lanes, lanes, "runtime-filter-chain");
@@ -725,7 +807,7 @@ public:
                     .DebugLabel = "runtime-filter " + std::to_string(use.Id),
                     .Body = NScheduler::TRuntimeFilterNode{
                         .In = PortSpec(Graph_, input, lane),
-                        .Out = PortSpec(Graph_, output, lane + (output == &outConn ? outLaneOffset : 0)),
+                        .Out = PortSpec(Graph_, output, lane + (output == chainOut.Conn ? chainOut.LaneOffset : 0)),
                     },
                 });
                 Graph_.AddEdge(*lowered.Producers[lane], node, *input, lane, lane);
@@ -735,6 +817,7 @@ public:
             FilterConsumers_[use.Id].push_back(std::move(consumer));
             input = output;
         }
+        FinishStageOutput(op.Get(), lowered, chainOut, outConn, outLaneOffset);
         return lowered;
     }
 
@@ -763,13 +846,79 @@ public:
             });
     }
 
-    TLoweredOutput LowerRaw(
-        const TOperatorPtr& op,
+    // Where a stage of `lanes` tasks writes its rows of `type`: outConn, or a connection
+    // that a dict-decode stage reads when they carry codes the consumer does not take.
+    struct TStageOutput {
+        NScheduler::IConnection* Conn = nullptr;
+        size_t LaneOffset = 0;
+    };
+
+    TStageOutput StageOutput(
+        const NQumir::NAst::TTypePtr& type,
+        const TCodeUse& codes,
+        size_t lanes,
         NScheduler::IConnection& outConn,
         size_t outLaneOffset)
     {
+        if (codes.Accept || !HasDictString(type)) {
+            return {&outConn, outLaneOffset};
+        }
+        auto& conn = AddConn<NScheduler::TOneToOneConnection>(lanes, lanes, "dict-decode-input");
+        SetRowType(conn, type);
+        return {&conn, 0};
+    }
+
+    void FinishStageOutput(
+        const IOperator* op,
+        TLoweredOutput& lowered,
+        const TStageOutput& output,
+        NScheduler::IConnection& outConn,
+        size_t outLaneOffset)
+    {
+        if (output.Conn != &outConn) {
+            AppendDecode(op, lowered, *output.Conn, outConn, outLaneOffset);
+        }
+    }
+
+    // Decodes every DictString column of `lowered`'s rows, which its producers write
+    // into `input`, into `output`; the decode tasks become the producers.
+    void AppendDecode(
+        const IOperator* op,
+        TLoweredOutput& lowered,
+        NScheduler::IConnection& input,
+        NScheduler::IConnection& output,
+        size_t outLaneOffset)
+    {
+        const auto stageId = NewExecStage(op, EExecPlanNodeKind::DictDecode);
+        const auto label = StageLabel("dict-decode", stageId);
+        TStageDiagnosticsScope diagnosticsScope(Diagnostics_, label);
+        auto decode = BuildDictDecodePlan(*Types_, lowered.OutputType, KernelOptions(label, stageId));
+        for (size_t p = 0; p < lowered.Producers.size(); ++p) {
+            auto& node = AddNode({
+                .ExecStageId = stageId,
+                .TaskGroupId = stageId,
+                .DebugKind = "dict-decode",
+                .DebugLabel = "dict-decode",
+                .Body = NScheduler::TProjectNode{
+                    .In = PortSpec(Graph_, &input, p),
+                    .Out = PortSpec(Graph_, &output, p + outLaneOffset),
+                    .Plan = decode.Plan,
+                },
+            });
+            Graph_.AddEdge(*lowered.Producers[p], node, input, p, p);
+            lowered.Producers[p] = &node;
+        }
+        lowered.OutputType = std::move(decode.OutputType);
+    }
+
+    TLoweredOutput LowerRaw(
+        const TOperatorPtr& op,
+        NScheduler::IConnection& outConn,
+        size_t outLaneOffset,
+        const TCodeUse& codes)
+    {
         if (auto n = TMaybeOp<TSourceOperator>(op)) {
-            return LowerSource(*n.Cast(), outConn, outLaneOffset);
+            return LowerSource(*n.Cast(), outConn, outLaneOffset, codes);
         }
         if (auto n = TMaybeOp<TOneRowOperator>(op)) {
             return LowerOneRow(*n.Cast(), outConn, outLaneOffset);
@@ -794,7 +943,9 @@ public:
                         KernelOptions(stageLabel, execStageId));
                 },
                 outConn,
-                outLaneOffset);
+                outLaneOffset,
+                codes,
+                TCodeUse{.Accept = true, .Hashed = codes.Hashed});
         }
         if (auto n = TMaybeOp<TProjectOperator>(op)) {
             auto project = n.Cast();
@@ -813,7 +964,9 @@ public:
                         KernelOptions(stageLabel, execStageId));
                 },
                 outConn,
-                outLaneOffset);
+                outLaneOffset,
+                codes,
+                CodeUseThrough(*project, codes));
         }
         if (auto n = TMaybeOp<TAggregateOperator>(op)) {
             return LowerAggregate(*n.Cast(), outConn, outLaneOffset);
@@ -822,7 +975,7 @@ public:
             return LowerWindow(*n.Cast(), outConn, outLaneOffset);
         }
         if (auto n = TMaybeOp<TLimitOperator>(op)) {
-            return LowerLimit(*n.Cast(), outConn, outLaneOffset);
+            return LowerLimit(*n.Cast(), outConn, outLaneOffset, codes);
         }
         if (auto n = TMaybeOp<TSortOperator>(op)) {
             return LowerSort(*n.Cast(), outConn, outLaneOffset);
@@ -1477,14 +1630,18 @@ private:
     std::vector<TDictionaryColumn> ChooseDictionaryColumns(
         const TSourceOperator& src,
         const NQumir::NAst::TTypePtr& rowType,
-        const TSourceSplits& splitPlan) const
+        const TSourceSplits& splitPlan,
+        const TCodeUse& codes) const
     {
-        if (!Settings_.Scan.DictionaryStrings) {
+        // Codes that the next stage would decode at once are slower than strings read so.
+        if (!Settings_.Scan.DictionaryStrings || !codes.Accept) {
             return {};
         }
         std::vector<std::string> strings;
         for (const auto& [name, type] : static_cast<const NQumir::NAst::TStructType*>(rowType)->Fields) {
-            if (NQumir::NAst::TMaybeType<NQumir::NAst::TStringType>(UnwrapNullableType(type))) {
+            if (NQumir::NAst::TMaybeType<NQumir::NAst::TStringType>(UnwrapNullableType(type))
+                && !NamesColumn(codes.Dense, BareColumnName(name)))
+            {
                 strings.push_back(BareColumnName(name));
             }
         }
@@ -1501,8 +1658,8 @@ private:
         }
         std::vector<TDictionaryColumn> chosen;
         for (auto& name : src.GetTable()->DictionaryColumns(strings, rowGroups)) {
-            // The stage after the scan decodes the codes, so no consumer reads the hashes.
-            chosen.push_back({.Name = std::move(name), .NeedHashes = false});
+            const bool hashed = NamesColumn(codes.Hashed, name);
+            chosen.push_back({.Name = std::move(name), .NeedHashes = hashed});
         }
         return chosen;
     }
@@ -1510,7 +1667,8 @@ private:
     TLoweredOutput LowerSource(
         TSourceOperator& src,
         NScheduler::IConnection& outConn,
-        size_t outLaneOffset)
+        size_t outLaneOffset,
+        const TCodeUse& codes)
     {
         auto outputType = BuildSourceRuntimeType(*Types_, src);
         const auto execStageId = NewExecStage(
@@ -1523,21 +1681,15 @@ private:
 
         const size_t lanes = std::max<size_t>(
             splitPlan ? splitPlan->size() : 0, 1);
-        // Dictionary codes go to a stage that decodes them: no other task reads DictString yet.
-        const auto dictionaryColumns = ChooseDictionaryColumns(src, outputType, splitPlan);
-        NScheduler::IConnection* scanConn = &outConn;
-        size_t scanLaneOffset = outLaneOffset;
-        NQumir::NAst::TTypePtr scanType = outputType;
+        const auto dictionaryColumns = ChooseDictionaryColumns(src, outputType, splitPlan, codes);
         if (!dictionaryColumns.empty()) {
             auto& stage = ExecStages_[execStageId - 1];
             for (const auto& column : dictionaryColumns) {
                 stage.DictionaryColumns.push_back(column.Name);
             }
-            scanType = DictionaryScanType(*Types_, outputType, stage.DictionaryColumns);
-            scanConn = &AddConn<NScheduler::TOneToOneConnection>(lanes, lanes, "dict-decode-input");
-            scanLaneOffset = 0;
-            SetRowType(*scanConn, scanType);
+            outputType = DictionaryScanType(*Types_, outputType, stage.DictionaryColumns);
         }
+        const auto scanOut = StageOutput(outputType, codes, lanes, outConn, outLaneOffset);
         const auto morselQueue = ScanMorselQueues_++;
         std::vector<NScheduler::TTaskNode*> morselLanes;
         TLoweredOutput result;
@@ -1566,7 +1718,7 @@ private:
                 .DebugKind = "source",
                 .DebugLabel = label,
                 .Body = NScheduler::TParquetScanNode{
-                    .Out = PortSpec(Graph_, scanConn, p + scanLaneOffset),
+                    .Out = PortSpec(Graph_, scanOut.Conn, p + scanOut.LaneOffset),
                     .Path = table->Path(),
                     .Columns = columns,
                     .RowGroups = std::move(rowGroups),
@@ -1582,29 +1734,7 @@ private:
         if (!morselLanes.empty()) {
             MorselScans_.push_back({.Source = &src, .Lanes = std::move(morselLanes)});
         }
-        if (dictionaryColumns.empty()) {
-            return result;
-        }
-
-        const auto decodeStageId = NewExecStage(&src, EExecPlanNodeKind::DictDecode);
-        const auto decodeLabel = StageLabel("dict-decode", decodeStageId);
-        TStageDiagnosticsScope diagnosticsScope(Diagnostics_, decodeLabel);
-        auto decode = BuildDictDecodePlan(*Types_, scanType, KernelOptions(decodeLabel, decodeStageId));
-        for (size_t p = 0; p < lanes; ++p) {
-            auto& node = AddNode({
-                .ExecStageId = decodeStageId,
-                .TaskGroupId = decodeStageId,
-                .DebugKind = "dict-decode",
-                .DebugLabel = "dict-decode",
-                .Body = NScheduler::TProjectNode{
-                    .In = PortSpec(Graph_, scanConn, p),
-                    .Out = PortSpec(Graph_, &outConn, p + outLaneOffset),
-                    .Plan = decode.Plan,
-                },
-            });
-            Graph_.AddEdge(*result.Producers[p], node, *scanConn, p, p);
-            result.Producers[p] = &node;
-        }
+        FinishStageOutput(&src, result, scanOut, outConn, outLaneOffset);
         return result;
     }
 
@@ -1746,6 +1876,7 @@ private:
         };
     }
 
+    // `codes` is the use of the stage's rows, `childCodes` the stage's use of its input.
     template <typename TStageBuilder>
     TLoweredOutput LowerUnary(
         const TOperatorPtr& child,
@@ -1754,22 +1885,25 @@ private:
         TExecStageId execStageId,
         TStageBuilder buildStage,
         NScheduler::IConnection& outConn,
-        size_t outLaneOffset)
+        size_t outLaneOffset,
+        const TCodeUse& codes = {},
+        const TCodeUse& childCodes = {})
     {
         const size_t lanes = OutputLanes(child);
         auto& childConnRef = AddConn<NScheduler::TOneToOneConnection>(
             lanes, lanes, "unary-input");
-        auto childOut = Lower(child, childConnRef);
+        auto childOut = Lower(child, childConnRef, 0, childCodes);
 
         TStageDiagnosticsScope diagnosticsScope(Diagnostics_, stageGroup);
         auto stage = buildStage(childOut.OutputType);
+        const auto output = StageOutput(stage.OutputType, codes, lanes, outConn, outLaneOffset);
         TLoweredOutput result;
         result.OutputType = std::move(stage.OutputType);
         result.Producers.reserve(lanes);
         for (size_t p = 0; p < lanes; ++p) {
             auto body = stage.Node;
             body.In = PortSpec(Graph_, &childConnRef, p);
-            body.Out = PortSpec(Graph_, &outConn, p + outLaneOffset);
+            body.Out = PortSpec(Graph_, output.Conn, p + output.LaneOffset);
             auto& node = AddNode({
                 .ExecStageId = execStageId,
                 .TaskGroupId = execStageId,
@@ -1780,10 +1914,12 @@ private:
             Graph_.AddEdge(*childOut.Producers[p], node, childConnRef, p, p);
             result.Producers.push_back(&node);
         }
+        FinishStageOutput(ExecStages_[execStageId - 1].Operator, result, output, outConn, outLaneOffset);
         return result;
     }
 
-    // Gathers the lanes of `child` into one task of the stage.
+    // Gathers the lanes of `child` into one task of the stage. Codes reach the stage
+    // only from a single lane: a gather takes strings.
     template <typename TStageBuilder>
     TLoweredOutput LowerBlocking(
         const TOperatorPtr& child,
@@ -1792,7 +1928,9 @@ private:
         TExecStageId execStageId,
         TStageBuilder buildStage,
         NScheduler::IConnection& outConn,
-        size_t outLaneOffset)
+        size_t outLaneOffset,
+        const TCodeUse& codes = {},
+        const TCodeUse& childCodes = {})
     {
         const size_t lanes = OutputLanes(child);
         NScheduler::IConnection* inputConn = nullptr;
@@ -1803,19 +1941,22 @@ private:
             inputConn = &AddConn<NScheduler::TGatherConnection>(
                 lanes, 1, "blocking-input-gather");
         }
-        auto childOut = Lower(child, *inputConn);
+        auto childOut = Lower(child, *inputConn, 0, lanes == 1 ? childCodes : TCodeUse{});
 
         TStageDiagnosticsScope diagnosticsScope(Diagnostics_, stageGroup);
         auto stage = buildStage(childOut.OutputType);
+        const auto output = StageOutput(stage.OutputType, codes, 1, outConn, outLaneOffset);
         auto& node = AddStageNode(
-            stage, stageKind, stageKind, execStageId, *inputConn, 0, outConn, outLaneOffset);
+            stage, stageKind, stageKind, execStageId, *inputConn, 0, *output.Conn, output.LaneOffset);
         for (size_t p = 0; p < lanes; ++p) {
             Graph_.AddEdge(*childOut.Producers[p], node, *inputConn, p, 0);
         }
-        return TLoweredOutput{
+        TLoweredOutput result{
             .Producers = {&node},
             .OutputType = std::move(stage.OutputType),
         };
+        FinishStageOutput(ExecStages_[execStageId - 1].Operator, result, output, outConn, outLaneOffset);
+        return result;
     }
 
     // Adds one task of `stage` from its record, reading `input` and writing `output`.
@@ -1999,7 +2140,7 @@ private:
         std::optional<TProjectPlanData> passThrough;
         if (auto project = BuildAggregatePassThroughOperator(*Types_, aggregate)) {
             auto runtime = BuildProjectPlan(
-                *Types_, *project, childType, KernelOptions(stage, execStageId));
+                *Types_, *project, childType, KernelOptions(stage, execStageId), /*decodeCodes=*/true);
             // The projection must produce exactly the rows the table emits; a
             // partial aggregate without it still reduces, it only never hands
             // rows through.
@@ -2093,7 +2234,7 @@ private:
     {
         auto& childRef = AddConn<NScheduler::TOneToOneConnection>(
             lanes, lanes, "aggregate-cascade-input");
-        auto childOut = Lower(aggregate.Input(), childRef);
+        auto childOut = Lower(aggregate.Input(), childRef, 0, AggregateInputCodes(aggregate));
 
         const auto partialStageId = NewAggregateStage(
             &aggregate, EAggregatePhase::Partial);
@@ -2253,7 +2394,8 @@ private:
         const size_t parts = AggregatePartitions(aggregate, childLanes);
         auto& childRef = AddConn<NScheduler::TOneToOneConnection>(
             childLanes, childLanes, "aggregate-partial-input");
-        auto childOut = Lower(aggregate.Input(), childRef);
+        auto childOut = Lower(aggregate.Input(), childRef, 0,
+            sumRuns ? TCodeUse{} : AggregateInputCodes(aggregate));
 
         const auto partialStageId = NewAggregateStage(
             &aggregate, EAggregatePhase::Partial);
@@ -2348,6 +2490,14 @@ private:
         return result;
     }
 
+    // An aggregate reads codes on a one-to-one input; it hashes its keys.
+    static TCodeUse AggregateInputCodes(const TAggregateOperator& aggregate) {
+        return {
+            .Accept = true,
+            .Hashed = {aggregate.GroupKeys().begin(), aggregate.GroupKeys().end()},
+        };
+    }
+
     TLoweredOutput LowerAggregate(
         TAggregateOperator& aggregate,
         NScheduler::IConnection& outConn,
@@ -2383,7 +2533,9 @@ private:
                         EstimateAggregateTask(aggregate, 1));
                 },
                 outConn,
-                outLaneOffset);
+                outLaneOffset,
+                {},
+                AggregateInputCodes(aggregate));
         }
 
         // Grouping sets over a parallel input: partial -> shuffle -> combine
@@ -2429,7 +2581,9 @@ private:
                         EstimateAggregateTask(aggregate, childLanes));
                 },
                 outConn,
-                outLaneOffset);
+                outLaneOffset,
+                {},
+                AggregateInputCodes(aggregate));
         }
 
         const bool sumRuns = ShouldUseSumRuns(*Types_, aggregate, Settings_);
@@ -2493,7 +2647,8 @@ private:
     TLoweredOutput LowerLimit(
         TLimitOperator& limit,
         NScheduler::IConnection& outConn,
-        size_t outLaneOffset)
+        size_t outLaneOffset,
+        const TCodeUse& codes)
     {
         const auto execStageId = NewExecStage(
             &limit, EExecPlanNodeKind::Limit);
@@ -2509,7 +2664,9 @@ private:
                 };
             },
             outConn,
-            outLaneOffset);
+            outLaneOffset,
+            codes,
+            TCodeUse{.Accept = true, .Hashed = codes.Hashed});
     }
 
     TLoweredOutput LowerLateMaterialize(

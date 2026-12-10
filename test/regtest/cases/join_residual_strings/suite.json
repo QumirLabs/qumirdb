@@ -2,9 +2,10 @@
   "version": 1,
   "fixtures": {
     "sa": {"json": "tables/sa.json", "parquet": {"row_group_rows": 2}},
-    "sb": {"json": "tables/sb.json", "parquet": {"row_group_rows": 2}}
+    "sb": {"json": "tables/sb.json", "parquet": {"row_group_rows": 2}},
+    "sd": {"parquet_file": "tables/sd.parquet"}
   },
-  "tables": {"sa": "sa", "sb": "sb"},
+  "tables": {"sa": "sa", "sb": "sb", "sd": "sd"},
   "variants": ["single", "threaded"],
   "cases": {
     "keyed_inner.sql": {"order": "unordered"},
@@ -23,6 +24,7 @@
     "expression_exists.sql": {"order": "unordered"},
     "expression_in.sql": {"order": "unordered"},
     "expression_both_inputs.sql": {"order": "unordered"},
-    "expression_incompatible_types.sql": {"expect_error": true}
+    "expression_incompatible_types.sql": {"expect_error": true},
+    "dictionary_keys.sql": {"order": "unordered"}
   }
 }

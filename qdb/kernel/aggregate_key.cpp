@@ -3,6 +3,7 @@
 #include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
+#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/type_text.h>
 
@@ -72,6 +73,9 @@ std::string PhysicalKeyInnerComponentName(const NQumir::NAst::TTypePtr& original
     }
     if (IsBinIntStorageType(original)) {
         return "BinInt";
+    }
+    if (IsDictStringValueType(original)) {
+        return "dstr";
     }
     if (auto decimal = DecimalSpecOf(original)) {
         return DecimalStorageOf(*decimal) == EDecimalStorage::I64 ? "i64" : "BinInt";
@@ -147,6 +151,17 @@ TRepresentedKeyType RepresentKeyType(NQumir::NAst::TTypeFactory& types, const NQ
             .Inner = storage,
         };
     }
+    // A dictionary code looks up by its entry, hashed by the scan, and stores the string.
+    if (IsDictStringValueType(inner)) {
+        return {
+            .Lookup = inner,
+            .Stored = NQumir::NRegistry::QumirDbNamedType(types, "OwnedString"),
+            .Layout = {16, 8},
+            .HasString = true,
+            .Nullable = nullable,
+            .Inner = types.Make<TStringType>(),
+        };
+    }
     auto type = UnwrapNamedValueType(inner);
     if (TMaybeType<TStringType>(type)) {
         return {
@@ -206,6 +221,16 @@ TRepresentedKeyType RepresentKeyType(NQumir::NAst::TTypeFactory& types, const NQ
     throw NQumir::TError(
         "key type is not supported: " +
         SqlTypeName(original));
+}
+
+NQumir::NAst::TTypePtr KeyColumnType(
+    NQumir::NAst::TTypeFactory& types,
+    const NQumir::NAst::TTypePtr& lookupType,
+    const NQumir::NAst::TTypePtr& type,
+    bool nullable)
+{
+    const auto& column = IsDictStringValueType(lookupType) ? lookupType : type;
+    return nullable ? MakeNullableType(types, column) : column;
 }
 
 TAggregateKeyDescriptor BuildAggregateKeyDescriptor(
@@ -278,7 +303,9 @@ TAggregateKeyDescriptor BuildAggregateKeyDescriptor(
     std::vector<std::pair<TTypePtr, bool>> keyNameFields;
     keyNameFields.reserve(result.Fields.size());
     for (const auto& field : result.Fields) {
-        keyNameFields.emplace_back(field.Type, field.IsNullable);
+        // The key functions of a code column differ from those of a string one.
+        const bool codes = IsDictStringValueType(field.LookupType);
+        keyNameFields.emplace_back(codes ? field.LookupType : field.Type, field.IsNullable);
     }
     result.TypeName = PhysicalKeyTypeName(keyNameFields);
     const bool hasDistinctType = std::any_of(

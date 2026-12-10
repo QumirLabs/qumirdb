@@ -6,6 +6,7 @@
 #include <qdb/plan/clone_expr.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
+#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/type_text.h>
 #include <qdb/kernel/aggregate_key.h>
@@ -234,6 +235,7 @@ constexpr const char* CacheSchemaVersion = "v1";
 // sort_fixed_rowids keeps keys of at most 32 bits in u32 arrays.
 // join_rows.oz: jr_probe_candidates takes an on_match action (ERowJoinMatch).
 // TColumn grows to 56 bytes with the dictionary of a DictString column.
+// qumirdb.oz gains qdb_dict_hash and qdb_dict_eq; aggregate keys read DictString codes.
 constexpr const char* KernelLibVersion = "75";
 } // namespace
 
@@ -2691,7 +2693,8 @@ TAggregateKernels TKernelCompiler::CompileAggregate(
             const auto unwrapped = isBinInt ? valueType : PhysicalValueType(types, valueType);
             const bool isFloat = static_cast<bool>(TMaybeType<TFloatType>(unwrapped));
             const bool isInteger = static_cast<bool>(MaybeIntegerType(unwrapped));
-            const bool isString = static_cast<bool>(TMaybeType<TStringType>(unwrapped));
+            const bool isString = static_cast<bool>(TMaybeType<TStringType>(unwrapped)) ||
+                IsDictStringValueType(valueType);
             const bool isBool = static_cast<bool>(TMaybeType<TBoolType>(unwrapped));
             if ((isString || isBool) && agg.Func == "sum") {
                 throw NQumir::TError(

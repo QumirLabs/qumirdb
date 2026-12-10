@@ -217,6 +217,7 @@ TEST(GraphSpec, ScanFilterProjectRecordsRoundTrip)
         .ComputedWidths = {16, 8},
         .ComputedIsString = {true, false},
         .ComputedIsNullable = {false, true},
+        .SelectedRowsOnly = true,
     }}));
     spec.Nodes.push_back(Node("project", "", TProjectNode{.Plan = {.Columns = {{.Index = 0}}}}));
     spec.Regexes = {{.Pattern = "a+", .Replacement = "b"}, {.Pattern = "^x", .Replacement = ""}};
@@ -264,6 +265,7 @@ TEST(GraphSpec, ScanFilterProjectRecordsRoundTrip)
     EXPECT_EQ(project.ComputedWidths, (std::vector<size_t>{16, 8}));
     EXPECT_EQ(project.ComputedIsString, (std::vector<bool>{true, false}));
     EXPECT_EQ(project.ComputedIsNullable, (std::vector<bool>{false, true}));
+    EXPECT_TRUE(project.SelectedRowsOnly);
     EXPECT_FALSE(std::get<TProjectNode>(back.Nodes[8].Body).Plan.Kernel);
 
     ASSERT_EQ(back.Regexes.size(), 2u);
