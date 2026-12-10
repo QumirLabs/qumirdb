@@ -24,6 +24,7 @@
 namespace {
 
 using namespace NQdb::NScheduler;
+using NQdb::Unwrap;
 
 // Holds the ports of its edges for Apply to rebind; never runs.
 class TNoopTask final : public ITask {
