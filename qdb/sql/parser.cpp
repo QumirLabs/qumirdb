@@ -495,7 +495,7 @@ std::optional<TLocation> FindTooDeep(const TSqlNode& statement, const TLocation&
         peak = std::max(peak, item.Depth);
         const size_t depth = item.Depth + 1;
         if (!item.Expr) {
-            if (item.Clause->NodeName() == TSqlTableName::NodeId) {
+            if (item.Clause->Kind == TSqlTableName::NodeId) {
                 const auto& table = static_cast<const TSqlTableName&>(*item.Clause);
                 if (const auto* cte = FindCte(item.Ctes, table.Name)) {
                     const size_t reach = item.Depth + cte->Height;
@@ -508,7 +508,7 @@ std::optional<TLocation> FindTooDeep(const TSqlNode& statement, const TLocation&
             const TCteScope* ctes = item.Ctes;
             const TSqlWithClause* with = nullptr;
             std::vector<std::pair<const TSqlQuery*, TCteScope*>> bodies;
-            if (item.Clause->NodeName() == TSqlQuery::NodeId) {
+            if (item.Clause->Kind == TSqlQuery::NodeId) {
                 with = static_cast<const TSqlQuery&>(*item.Clause).WithClause();
             }
             if (with) {
