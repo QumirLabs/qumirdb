@@ -9,8 +9,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <thread>
 #include <utility>
+
+#include <pthread.h>
 
 namespace NNet {
 namespace NActors {
@@ -73,8 +74,7 @@ private:
     std::condition_variable HasWork_;
     std::deque<std::function<void()>> Jobs_;
     bool Stopping_ = false;
-    // Started last, once the members it uses exist.
-    std::thread Thread_;
+    pthread_t Thread_;
 };
 
 } // namespace NRemote

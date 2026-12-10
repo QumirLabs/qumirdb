@@ -3,16 +3,29 @@
 
 #include "compile_thread.h"
 
+#include <system_error>
+
 namespace NQdb {
 namespace NRemote {
 
 using namespace NNet::NActors;
 
 TCompileThread::TCompileThread()
-    : Thread_([this] {
-        Loop();
-    })
-{}
+{
+    // Parsing, planning and lowering recurse once per level of the query. macOS gives threads other than
+    // the main one 512 KB, which ends near 135 nested calls (#938); glibc gives them RLIMIT_STACK, 8 MB.
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, size_t{8} << 20);
+    const int error = pthread_create(&Thread_, &attr, [](void* self) -> void* {
+        static_cast<TCompileThread*>(self)->Loop();
+        return nullptr;
+    }, this);
+    pthread_attr_destroy(&attr);
+    if (error != 0) {
+        throw std::system_error(error, std::generic_category(), "cannot start the compile thread");
+    }
+}
 
 TCompileThread::~TCompileThread()
 {
@@ -23,7 +36,7 @@ TCompileThread::~TCompileThread()
         dropped.swap(Jobs_);
     }
     HasWork_.notify_one();
-    Thread_.join();
+    pthread_join(Thread_, nullptr);
 }
 
 void TCompileThread::Attach(TNodeId node, IActorRuntime& runtime)
