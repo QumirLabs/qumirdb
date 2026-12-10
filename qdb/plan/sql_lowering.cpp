@@ -150,14 +150,6 @@ bool IsRealArgument(NQumir::NAst::TTypeFactory& types, const NAst::TExprPtr& arg
     return IsFloatWidth(type, NAst::TFloatType::F32);
 }
 
-NQumir::TIntrusivePtr<NSql::TWindowExpr> CloneSqlWindowExpr(const NSql::TWindowExpr& window) {
-    auto copy = NQumir::MakeIntrusive<NSql::TWindowExpr>(window);
-    for (auto& operand : copy->Operands) {
-        operand = CloneExpr(operand);
-    }
-    return copy;
-}
-
 // TODO(#129): Move the affine coefficient arithmetic below to the common VM pipeline
 // once planning-time evaluation is fast: TConstFolder compiles a fresh TVmFunction per
 // call (~4 ms). The move must keep rejecting coefficients that overflow i64, which
@@ -489,14 +481,15 @@ std::expected<NAst::TExprPtr, TError> TAggCollector::Rewrite(NQumir::NAst::TType
     // A window function evaluates after aggregation: keep the window node in
     // place, but hoist any aggregates from its inputs (e.g. `sum(sum(x)) over
     // (...)`, `rank() over (order by sum(x))`).
-    if (auto window = NAst::TMaybeNode<NSql::TWindowExpr>(expr)) {
+    if (NAst::TMaybeNode<NSql::TWindowExpr>(expr)) {
         for (const auto& child : expr->Children()) {
             if (auto nested = FindWindow(child)) {
                 return std::unexpected(TError(nested->Location,
                     "window function calls cannot be nested"));
             }
         }
-        auto w = CloneSqlWindowExpr(*window.Cast());
+        const auto clone = CloneExpr(expr);
+        NQumir::TIntrusivePtr<NSql::TWindowExpr> w(NAst::TMaybeNode<NSql::TWindowExpr>(clone).Cast());
         for (auto* input : WindowInputs(*w)) {
             auto rewritten = Rewrite(types, *input);
             if (!rewritten) {

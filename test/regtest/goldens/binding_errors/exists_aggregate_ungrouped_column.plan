@@ -1,0 +1,2 @@
+Error: column u.y must appear in GROUP BY or be used in an aggregate function @ Line: 1, Byte: 48, Column: 48
+
