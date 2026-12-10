@@ -90,7 +90,7 @@ std::string ItemName(const NSql::TSqlSelectItem& item, size_t index) {
     if (item.Alias) {
         return *item.Alias;
     }
-    if (auto ident = NAst::TMaybeNode<NAst::TIdentExpr>(item.Expr)) {
+    if (auto ident = NAst::TMaybeNode<NAst::TIdentExpr>(item.Expr())) {
         // `SELECT t.col` (no alias) yields a column named `col` (unqualified), per SQL.
         // Keeping the `t.` prefix breaks later references to the bare name - notably CTE
         // columns referenced as `<cte>.col` / bare `col`, whose equi-joins then fail to
@@ -114,7 +114,7 @@ std::string TableName(const std::vector<std::string>& parts) {
 }
 
 // The qualifier a FROM item answers to: its alias, or a table's own name.
-std::optional<std::string> ItemQualifier(const NSql::TSqlPtr<NSql::TSqlTableRef>& ref) {
+std::optional<std::string> ItemQualifier(NSql::TSqlTableRef* ref) {
     if (auto table = NSql::TMaybeNode<NSql::TSqlTableName>(ref); table && !table.Cast()->Alias) {
         return table.Cast()->Name.back();
     }
@@ -122,9 +122,9 @@ std::optional<std::string> ItemQualifier(const NSql::TSqlPtr<NSql::TSqlTableRef>
 }
 
 // A WITH clause's CTEs by lower-cased name, the key table references look them up by.
-std::map<std::string, NSql::TSqlPtr<NSql::TSqlCte>> CteMap(const NSql::TSqlWithClause& with) {
-    std::map<std::string, NSql::TSqlPtr<NSql::TSqlCte>> ctes;
-    for (const auto& cte : with.Ctes) {
+std::map<std::string, NSql::TSqlCte*> CteMap(const NSql::TSqlWithClause& with) {
+    std::map<std::string, NSql::TSqlCte*> ctes;
+    for (auto* cte : with.Ctes()) {
         ctes[ToLower(cte->Name)] = cte;
     }
     return ctes;
@@ -157,7 +157,7 @@ struct TGroupingParse {
     bool HasGroupingSyntax = false;
 };
 
-bool IsGroupingSyntax(const NSql::TSqlNodePtr& element) {
+bool IsGroupingSyntax(NSql::TSqlNode* element) {
     return NSql::TMaybeNode<NSql::TSqlRollUp>(element)
         || NSql::TMaybeNode<NSql::TSqlCube>(element)
         || NSql::TMaybeNode<NSql::TSqlGroupingSet>(element);
@@ -175,12 +175,12 @@ std::vector<NAst::TExprPtr> UnpackExprs(const NAst::TExprPtr& exprs) {
 
 // One grouping element expands to a list of column-sets (a set = list of exprs).
 std::expected<std::vector<std::vector<NAst::TExprPtr>>, TError>
-ExpandGroupingElement(const NSql::TSqlNodePtr& element) {
+ExpandGroupingElement(NSql::TSqlNode* element) {
     if (auto e = NSql::TMaybeNode<NSql::TSqlGroupingExprOrList>(element)) {
-        return std::vector<std::vector<NAst::TExprPtr>>{ UnpackExprs(e.Cast()->Exprs) };
+        return std::vector<std::vector<NAst::TExprPtr>>{ UnpackExprs(e.Cast()->List()) };
     }
     if (auto r = NSql::TMaybeNode<NSql::TSqlRollUp>(element)) {
-        auto cols = UnpackExprs(r.Cast()->Exprs);
+        auto cols = UnpackExprs(r.Cast()->List());
         std::vector<std::vector<NAst::TExprPtr>> sets;
         for (size_t k = cols.size() + 1; k-- > 0;) {
             sets.emplace_back(cols.begin(), cols.begin() + k);
@@ -188,7 +188,7 @@ ExpandGroupingElement(const NSql::TSqlNodePtr& element) {
         return sets;
     }
     if (auto c = NSql::TMaybeNode<NSql::TSqlCube>(element)) {
-        auto cols = UnpackExprs(c.Cast()->Exprs);
+        auto cols = UnpackExprs(c.Cast()->List());
         if (cols.size() > 12) {
             return std::unexpected(TError("CUBE with more than 12 columns is not supported"));
         }
@@ -204,7 +204,7 @@ ExpandGroupingElement(const NSql::TSqlNodePtr& element) {
     }
     if (auto gs = NSql::TMaybeNode<NSql::TSqlGroupingSet>(element)) {
         std::vector<std::vector<NAst::TExprPtr>> sets;
-        for (const auto& item : gs.Cast()->Items) {
+        for (auto* item : gs.Cast()->Items()) {
             auto sub = ExpandGroupingElement(item);
             if (!sub) return std::unexpected(sub.error());
             for (auto& s : *sub) sets.push_back(std::move(s));
@@ -220,7 +220,7 @@ std::expected<TGroupingParse, TError> ParseGrouping(
 {
     // Multiple grouping elements combine as a cross product of their set-lists.
     std::vector<std::vector<NAst::TExprPtr>> combos = {{}};
-    for (const auto& item : groupBy.Items) {
+    for (auto* item : groupBy.Items()) {
         auto elementSets = ExpandGroupingElement(item);
         if (!elementSets) {
             return std::unexpected(elementSets.error());
@@ -237,7 +237,7 @@ std::expected<TGroupingParse, TError> ParseGrouping(
     }
 
     TGroupingParse result;
-    for (const auto& item : groupBy.Items) {
+    for (auto* item : groupBy.Items()) {
         if (IsGroupingSyntax(item)) {
             result.HasGroupingSyntax = true;
             break;
@@ -324,21 +324,7 @@ EJoinType MapJoinType(NSql::ESqlJoinType type) {
     return EJoinType::Inner;
 }
 
-bool HasWindowExpr(const NAst::TExprPtr& expr);
-bool HasWindowExpr(const NSql::TSqlQuery& query);
-bool HasWindowExpr(const NSql::TSqlNodePtr& node);
-
-bool HasWindowExpr(const NSql::TSqlPtr<NSql::TSqlOrder>& order) {
-    if (!order) {
-        return false;
-    }
-    for (const auto& item : order->Items) {
-        if (item && HasWindowExpr(item->Expr)) {
-            return true;
-        }
-    }
-    return false;
-}
+bool HasWindowExpr(const NSql::TSqlNode& node);
 
 bool HasWindowExpr(const NAst::TExprPtr& expr) {
     if (!expr) {
@@ -386,78 +372,15 @@ bool HasWindowExprLocal(const NAst::TExprPtr& expr) {
     return FindWindowExprLocal(expr) != nullptr;
 }
 
-bool HasWindowExpr(const NSql::TSqlQuery& query) {
-    if (query.WithClause) {
-        for (const auto& cte : query.WithClause->Ctes) {
-            if (cte && cte->Query && HasWindowExpr(*cte->Query)) {
-                return true;
-            }
+bool HasWindowExpr(const NSql::TSqlNode& node) {
+    for (const auto& clause : node.Clauses()) {
+        if (clause && HasWindowExpr(*clause)) {
+            return true;
         }
     }
-    return HasWindowExpr(query.Body)
-        || HasWindowExpr(query.OrderBy)
-        || HasWindowExpr(query.Limit)
-        || HasWindowExpr(query.Offset);
-}
-
-bool HasWindowExpr(const NSql::TSqlNodePtr& node) {
-    if (!node) {
-        return false;
-    }
-    if (auto query = NSql::TMaybeNode<NSql::TSqlQuery>(node)) {
-        return HasWindowExpr(*query.Cast());
-    }
-    if (auto select = NSql::TMaybeNode<NSql::TSqlSelect>(node)) {
-        auto s = select.Cast();
-        if (s->SelectList) {
-            for (const auto& item : s->SelectList->Items) {
-                if (item && !item->Star && HasWindowExpr(item->Expr)) {
-                    return true;
-                }
-            }
-        }
-        if (s->From) {
-            for (const auto& item : s->From->Items) {
-                if (HasWindowExpr(std::static_pointer_cast<NSql::TSqlNode>(item))) {
-                    return true;
-                }
-            }
-        }
-        if (s->GroupBy) {
-            for (const auto& item : s->GroupBy->Items) {
-                if (HasWindowExpr(item)) {
-                    return true;
-                }
-            }
-        }
-        return HasWindowExpr(s->Where) || HasWindowExpr(s->Having);
-    }
-    if (auto setOp = NSql::TMaybeNode<NSql::TSqlSetOp>(node)) {
-        return HasWindowExpr(setOp.Cast()->Left) || HasWindowExpr(setOp.Cast()->Right);
-    }
-    if (auto sub = NSql::TMaybeNode<NSql::TSqlSubqueryTable>(node)) {
-        return sub.Cast()->Query && HasWindowExpr(*sub.Cast()->Query);
-    }
-    if (auto join = NSql::TMaybeNode<NSql::TSqlJoin>(node)) {
-        auto j = join.Cast();
-        return HasWindowExpr(std::static_pointer_cast<NSql::TSqlNode>(j->Left))
-            || HasWindowExpr(std::static_pointer_cast<NSql::TSqlNode>(j->Right))
-            || (j->Condition && HasWindowExpr(j->Condition->On));
-    }
-    if (auto exprOrList = NSql::TMaybeNode<NSql::TSqlGroupingExprOrList>(node)) {
-        return HasWindowExpr(exprOrList.Cast()->Exprs);
-    }
-    if (auto rollup = NSql::TMaybeNode<NSql::TSqlRollUp>(node)) {
-        return HasWindowExpr(rollup.Cast()->Exprs);
-    }
-    if (auto cube = NSql::TMaybeNode<NSql::TSqlCube>(node)) {
-        return HasWindowExpr(cube.Cast()->Exprs);
-    }
-    if (auto groupingSet = NSql::TMaybeNode<NSql::TSqlGroupingSet>(node)) {
-        for (const auto& item : groupingSet.Cast()->Items) {
-            if (HasWindowExpr(item)) {
-                return true;
-            }
+    for (const auto& expr : node.Exprs()) {
+        if (HasWindowExpr(expr)) {
+            return true;
         }
     }
     return false;
@@ -1090,7 +1013,7 @@ std::vector<std::string> CommonColumns(const TRelation& left, const TRelation& r
 
 std::expected<TRelation, TError> BuildTableRef(
     NQumir::NAst::TTypeFactory& types,
-    const NSql::TSqlPtr<NSql::TSqlTableRef>& ref,
+    NSql::TSqlTableRef* ref,
     TBuildContext& context)
 {
     if (auto table = NSql::TMaybeNode<NSql::TSqlTableName>(ref)) {
@@ -1118,12 +1041,12 @@ std::expected<TRelation, TError> BuildTableRef(
 
     if (auto sub = NSql::TMaybeNode<NSql::TSqlSubqueryTable>(ref)) {
         auto node = sub.Cast();
-        auto plan = BuildQuery(types, *node->Query, context);
+        auto plan = BuildQuery(types, *node->Query(), context);
         if (!plan) {
             return plan;
         }
-        if (node->ColumnAliases) {
-            plan = ApplyColumnAliases(types, std::move(*plan), node->ColumnAliases->Items, context);
+        if (node->ColumnAliases()) {
+            plan = ApplyColumnAliases(types, std::move(*plan), node->ColumnAliases()->Items, context);
             if (!plan) {
                 return plan;
             }
@@ -1136,11 +1059,11 @@ std::expected<TRelation, TError> BuildTableRef(
 
     if (auto maybeJoin = NSql::TMaybeNode<NSql::TSqlJoin>(ref)) {
         auto join = maybeJoin.Cast();
-        auto left = BuildTableRef(types, join->Left, context);
+        auto left = BuildTableRef(types, join->Left(), context);
         if (!left) {
             return std::unexpected(left.error());
         }
-        auto right = BuildTableRef(types, join->Right, context);
+        auto right = BuildTableRef(types, join->Right(), context);
         if (!right) {
             return std::unexpected(right.error());
         }
@@ -1153,31 +1076,31 @@ std::expected<TRelation, TError> BuildTableRef(
         // becomes a residual that the optimizer later turns into join keys.
         std::vector<TJoinKey> keys;
         NAst::TExprPtr residual;
-        auto condition = join->Condition;
+        NSql::TSqlPtr<NSql::TJoinCondition> condition(join->Condition());
         if (join->Natural) {
-            condition = std::make_shared<NSql::TJoinCondition>();
-            condition->UsingColumns = std::make_shared<NSql::TIdentList>();
-            condition->UsingColumns->Items = CommonColumns(*left, *right);
-            if (condition->UsingColumns->Items.empty()) {
+            condition = NSql::MakeSql<NSql::TJoinCondition>();
+            condition->UsingColumns() = NSql::MakeSql<NSql::TIdentList>();
+            condition->UsingColumns()->Items = CommonColumns(*left, *right);
+            if (condition->UsingColumns()->Items.empty()) {
                 return std::unexpected(TError(join->NaturalLocation,
                     "No columns found to join on in NATURAL JOIN"));
             }
         }
         if (condition) {
-            if (condition->On) {
-                if (auto window = FindWindowExprLocal(condition->On)) {
+            if (condition->On()) {
+                if (auto window = FindWindowExprLocal(condition->On())) {
                     return std::unexpected(TError(window->Location,
                         "window functions are not allowed in JOIN conditions"));
                 }
-                if (HasSubquery(condition->On)) {
+                if (HasSubquery(condition->On())) {
                     return std::unexpected(TError("subqueries are not supported yet"));
                 }
-                residual = condition->On;
+                residual = condition->On();
                 if (auto bound = TNameScope({*left, *right}).Bind(residual); !bound) {
                     return std::unexpected(bound.error());
                 }
-            } else if (condition->UsingColumns) {
-                for (const auto& column : condition->UsingColumns->Items) {
+            } else if (condition->UsingColumns()) {
+                for (const auto& column : condition->UsingColumns()->Items) {
                     auto leftKey = BindColumn(column, *left);
                     if (!leftKey) {
                         return std::unexpected(leftKey.error());
@@ -1192,7 +1115,7 @@ std::expected<TRelation, TError> BuildTableRef(
         }
         auto joined = JoinRelations(types, std::move(*left), std::move(*right), keys,
             MapJoinType(join->Type), std::move(residual));
-        if (condition && condition->UsingColumns) {
+        if (condition && condition->UsingColumns()) {
             return ShareUsingColumns(types, std::move(joined), keys, MapJoinType(join->Type), context);
         }
         return joined;
@@ -1206,10 +1129,11 @@ std::expected<TRelation, TError> BuildFrom(
     const NSql::TSqlFrom& from,
     TBuildContext& context)
 {
-    if (from.Items.empty()) {
+    const auto items = from.Items();
+    if (items.empty()) {
         return std::unexpected(TError("empty FROM"));
     }
-    auto node = BuildTableRef(types, from.Items[0], context);
+    auto node = BuildTableRef(types, items[0], context);
     if (!node) {
         return std::unexpected(node.error());
     }
@@ -1218,8 +1142,8 @@ std::expected<TRelation, TError> BuildFrom(
     // Comma-separated tables become a left-deep cross-join tree; the WHERE
     // predicate stays a single top-level filter (equi-join extraction is an
     // optimizer pass).
-    for (size_t i = 1; i < from.Items.size(); ++i) {
-        auto right = BuildTableRef(types, from.Items[i], context);
+    for (size_t i = 1; i < items.size(); ++i) {
+        auto right = BuildTableRef(types, items[i], context);
         if (!right) {
             return std::unexpected(right.error());
         }
@@ -1282,29 +1206,29 @@ std::expected<TRelation, TError> DecorrelateExists(
     EJoinType type,
     TBuildContext& context)
 {
-    auto maybeSelect = NSql::TMaybeNode<NSql::TSqlSelect>(subquery.Query->Body);
+    auto maybeSelect = NSql::TMaybeNode<NSql::TSqlSelect>(subquery.Query->Body());
     if (!maybeSelect) {
         return std::unexpected(TError("expected a SELECT in EXISTS subquery"));
     }
     auto select = maybeSelect.Cast();
-    if (subquery.Query->WithClause || select->GroupBy || select->Having) {
+    if (subquery.Query->WithClause() || select->GroupBy() || select->Having()) {
         return std::unexpected(TError("aggregated/CTE EXISTS subquery is not supported yet"));
     }
-    if (!select->From) {
+    if (!select->From()) {
         return std::unexpected(TError("EXISTS subquery requires FROM"));
     }
-    auto right = BuildFrom(types, *select->From, context);
+    auto right = BuildFrom(types, *select->From(), context);
     if (!right) {
         return std::unexpected(right.error());
     }
-    if (select->Where && HasSubquery(select->Where)) {
+    if (select->Where() && HasSubquery(select->Where())) {
         return std::unexpected(TError("nested subqueries are not supported yet"));
     }
     right = SeparateRight(types, left, std::move(*right), context);
     if (!right) {
         return std::unexpected(right.error());
     }
-    NAst::TExprPtr residual = select->Where;
+    NAst::TExprPtr residual = select->Where();
     if (residual) {
         // The subquery's own columns shadow those of the outer query.
         const TNameScope outer({left});
@@ -1374,7 +1298,7 @@ struct TLocalSqlScope {
 struct TSqlTableScope {
     const TRelationSources& Sources;
     const TSqlTableScope* Parent = nullptr;
-    std::map<std::string, NSql::TSqlPtr<NSql::TSqlCte>> Ctes; // by lower-cased name
+    std::map<std::string, NSql::TSqlCte*> Ctes; // by lower-cased name
 };
 
 TSqlTableScope WithCtes(const TSqlTableScope& parent, const NSql::TSqlWithClause& with) {
@@ -1382,23 +1306,23 @@ TSqlTableScope WithCtes(const TSqlTableScope& parent, const NSql::TSqlWithClause
 }
 
 std::expected<void, TError> CollectLocalColumns(
-    const NSql::TSqlPtr<NSql::TSqlTableRef>& ref,
+    NSql::TSqlTableRef* ref,
     const TSqlTableScope& tables,
     TLocalSqlScope& out);
 
 // The columns `qualifier.*` expands to: those of the FROM items it names.
 std::expected<void, TError> CollectQualifiedColumns(
-    const NSql::TSqlPtr<NSql::TSqlTableRef>& ref,
+    NSql::TSqlTableRef* ref,
     const std::string& qualifier,
     const TSqlTableScope& tables,
     TLocalSqlScope& out)
 {
     if (auto join = NSql::TMaybeNode<NSql::TSqlJoin>(ref)) {
-        auto left = CollectQualifiedColumns(join.Cast()->Left, qualifier, tables, out);
+        auto left = CollectQualifiedColumns(join.Cast()->Left(), qualifier, tables, out);
         if (!left) {
             return left;
         }
-        return CollectQualifiedColumns(join.Cast()->Right, qualifier, tables, out);
+        return CollectQualifiedColumns(join.Cast()->Right(), qualifier, tables, out);
     }
     if (ItemQualifier(ref) == qualifier) {
         return CollectLocalColumns(ref, tables, out);
@@ -1409,22 +1333,22 @@ std::expected<void, TError> CollectQualifiedColumns(
 // Output names of a FROM subquery as the builder assigns them (ItemName). A star
 // exposes the bare columns of the FROM items it expands.
 std::expected<void, TError> CollectOutputNames(
-    const NSql::TSqlNodePtr& body,
+    NSql::TSqlNode* body,
     const TSqlTableScope& tables,
     TLocalSqlScope& out)
 {
     if (auto query = NSql::TMaybeNode<NSql::TSqlQuery>(body)) {
-        if (const auto& with = query.Cast()->WithClause) {
-            return CollectOutputNames(query.Cast()->Body, WithCtes(tables, *with), out);
+        if (const NSql::TSqlWithClause* with = query.Cast()->WithClause()) {
+            return CollectOutputNames(query.Cast()->Body(), WithCtes(tables, *with), out);
         }
-        return CollectOutputNames(query.Cast()->Body, tables, out);
+        return CollectOutputNames(query.Cast()->Body(), tables, out);
     }
     if (auto set = NSql::TMaybeNode<NSql::TSqlSetOp>(body)) {
         // A set operation is named by its first input.
-        return CollectOutputNames(set.Cast()->Left, tables, out);
+        return CollectOutputNames(set.Cast()->Left(), tables, out);
     }
     if (auto select = NSql::TMaybeNode<NSql::TSqlSelect>(body)) {
-        const auto& items = select.Cast()->SelectList->Items;
+        const auto items = select.Cast()->SelectList()->Items();
         for (size_t i = 0; i < items.size(); ++i) {
             const auto& item = *items[i];
             if (!item.Star) {
@@ -1435,11 +1359,11 @@ std::expected<void, TError> CollectOutputNames(
                 }
                 continue;
             }
-            if (!select.Cast()->From) {
+            if (!select.Cast()->From()) {
                 continue; // BuildSelect rejects a star without FROM.
             }
             TLocalSqlScope expanded;
-            for (const auto& ref : select.Cast()->From->Items) {
+            for (auto* ref : select.Cast()->From()->Items()) {
                 auto collected = item.StarPrefix.empty()
                     ? CollectLocalColumns(ref, tables, expanded)
                     : CollectQualifiedColumns(ref, TableName(item.StarPrefix), tables, expanded);
@@ -1457,16 +1381,16 @@ std::expected<void, TError> CollectOutputNames(
 // recursing into joins. Used to tell a subquery's local columns from outer
 // (correlated) ones.
 std::expected<void, TError> CollectLocalColumns(
-    const NSql::TSqlPtr<NSql::TSqlTableRef>& ref,
+    NSql::TSqlTableRef* ref,
     const TSqlTableScope& tables,
     TLocalSqlScope& out)
 {
     if (auto join = NSql::TMaybeNode<NSql::TSqlJoin>(ref)) {
-        auto left = CollectLocalColumns(join.Cast()->Left, tables, out);
+        auto left = CollectLocalColumns(join.Cast()->Left(), tables, out);
         if (!left) {
             return left;
         }
-        return CollectLocalColumns(join.Cast()->Right, tables, out);
+        return CollectLocalColumns(join.Cast()->Right(), tables, out);
     }
     // The alias (or the name) distinguishes a local column of `item j`
     // (`j.i_category`) from an outer column of another alias of the same table.
@@ -1478,12 +1402,12 @@ std::expected<void, TError> CollectLocalColumns(
         const std::string key = ToLower(name);
         for (const auto* scope = &tables; scope; scope = scope->Parent) {
             if (auto cte = scope->Ctes.find(key); cte != scope->Ctes.end()) {
-                if (const auto& columns = cte->second->Columns) {
+                if (const NSql::TIdentList* columns = cte->second->Columns()) {
                     out.BareColumns.insert(columns->Items.begin(), columns->Items.end());
                     return {};
                 }
                 // As in BuildQuery, a CTE body sees the WITH that declares it.
-                return CollectOutputNames(cte->second->Query, *scope, out);
+                return CollectOutputNames(cte->second->Query(), *scope, out);
             }
         }
         auto src = tables.Sources(name);
@@ -1498,11 +1422,11 @@ std::expected<void, TError> CollectLocalColumns(
             out.BareColumns.insert(BareColumnName(label));
         }
     } else if (auto derived = NSql::TMaybeNode<NSql::TSqlSubqueryTable>(ref)) {
-        if (derived.Cast()->ColumnAliases) {
-            const auto& columns = derived.Cast()->ColumnAliases->Items;
+        if (derived.Cast()->ColumnAliases()) {
+            const auto& columns = derived.Cast()->ColumnAliases()->Items;
             out.BareColumns.insert(columns.begin(), columns.end());
         } else {
-            return CollectOutputNames(derived.Cast()->Query, tables, out);
+            return CollectOutputNames(derived.Cast()->Query(), tables, out);
         }
     }
     return {};
@@ -1515,11 +1439,11 @@ std::expected<TLocalSqlScope, TError> CollectSubqueryScope(
     const TRelationSources& sources)
 {
     const TSqlTableScope enclosing{.Sources = sources};
-    const auto tables = query.WithClause
-        ? WithCtes(enclosing, *query.WithClause)
+    const auto tables = query.WithClause()
+        ? WithCtes(enclosing, *query.WithClause())
         : enclosing;
     TLocalSqlScope local;
-    for (const auto& item : from.Items) {
+    for (auto* item : from.Items()) {
         if (auto collected = CollectLocalColumns(item, tables, local); !collected) {
             return std::unexpected(collected.error());
         }
@@ -1688,28 +1612,28 @@ std::expected<std::optional<TRelation>, TError> DecorrelateExistsOr(
     std::optional<std::string> outerKey;
     std::vector<TOperatorPtr> branches;
     for (const auto& sub : existsList) {
-        auto maybeSelect = NSql::TMaybeNode<NSql::TSqlSelect>(sub->Query->Body);
+        auto maybeSelect = NSql::TMaybeNode<NSql::TSqlSelect>(sub->Query->Body());
         if (!maybeSelect) {
             return std::optional<TRelation>{};
         }
         auto select = maybeSelect.Cast();
         // A branch is built from its FROM alone, as in DecorrelateExists, so it cannot
         // carry its own WITH.
-        if (sub->Query->WithClause || select->GroupBy || select->Having || !select->From
-            || !select->Where || HasSubquery(select->Where))
+        if (sub->Query->WithClause() || select->GroupBy() || select->Having() || !select->From()
+            || !select->Where() || HasSubquery(select->Where()))
         {
             return std::optional<TRelation>{};
         }
-        auto local = CollectSubqueryScope(*sub->Query, *select->From, context.Sources);
+        auto local = CollectSubqueryScope(*sub->Query, *select->From(), context.Sources);
         if (!local) {
             return std::unexpected(local.error());
         }
         // The branch's correlation must hold for all its rows to become the key.
-        if (HasConditionalCorrelation(select->Where, *local)) {
+        if (HasConditionalCorrelation(select->Where(), *local)) {
             return std::unexpected(TError(
                 sub->Location, "correlated equality inside OR or NOT is not supported"));
         }
-        const auto corrs = RequiredCorrelations(select->Where, *local);
+        const auto corrs = RequiredCorrelations(select->Where(), *local);
         if (corrs.size() != 1) {
             return std::optional<TRelation>{}; // need exactly one correlation
         }
@@ -1719,11 +1643,11 @@ std::expected<std::optional<TRelation>, TError> DecorrelateExistsOr(
         } else if (*outerKey != outer) {
             return std::optional<TRelation>{}; // branches must share the outer key
         }
-        auto body = BuildFrom(types, *select->From, context);
+        auto body = BuildFrom(types, *select->From(), context);
         if (!body) {
             return std::unexpected(body.error());
         }
-        auto where = CloneExpr(select->Where);
+        auto where = CloneExpr(select->Where());
         ReplaceIdents(where, {{outer, Ident({}, inner)}}); // correlation -> inner=inner (tautology)
         NAst::TExprPtr key = Ident(sub->Location, inner);
         const TNameScope scope({*body});
@@ -1939,14 +1863,14 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
             }
             // Only uncorrelated IN is supported here: a correlated body would leave
             // outer columns unbound in the standalone subquery plan.
-            if (auto sel = NSql::TMaybeNode<NSql::TSqlSelect>(scalar->Query->Body);
-                sel && sel.Cast()->From && sel.Cast()->Where)
+            if (auto sel = NSql::TMaybeNode<NSql::TSqlSelect>(scalar->Query->Body());
+                sel && sel.Cast()->From() && sel.Cast()->Where())
             {
-                auto local = CollectSubqueryScope(*scalar->Query, *sel.Cast()->From, context.Sources);
+                auto local = CollectSubqueryScope(*scalar->Query, *sel.Cast()->From(), context.Sources);
                 if (!local) {
                     return std::unexpected(local.error());
                 }
-                if (HasUnmappedOuter(sel.Cast()->Where, *local)) {
+                if (HasUnmappedOuter(sel.Cast()->Where(), *local)) {
                     return std::unexpected(TError(expr->Location,
                         "correlated IN subquery in a boolean expression is not supported"));
                 }
@@ -1991,10 +1915,10 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
                 "subquery is not supported in this position"));
         }
 
-        auto maybeSelect = NSql::TMaybeNode<NSql::TSqlSelect>(scalar->Query->Body);
-        if (maybeSelect && maybeSelect.Cast()->From && maybeSelect.Cast()->Where) {
+        auto maybeSelect = NSql::TMaybeNode<NSql::TSqlSelect>(scalar->Query->Body());
+        if (maybeSelect && maybeSelect.Cast()->From() && maybeSelect.Cast()->Where()) {
             auto sel = maybeSelect.Cast();
-            auto scope = CollectSubqueryScope(*scalar->Query, *sel->From, context.Sources);
+            auto scope = CollectSubqueryScope(*scalar->Query, *sel->From(), context.Sources);
             if (!scope) {
                 return std::unexpected(scope.error());
             }
@@ -2002,14 +1926,14 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
 
             // Correlation = an equality with one local and one outer column that the
             // whole predicate requires; it becomes a grouping and a join key.
-            const auto correlation = RequiredCorrelations(sel->Where, local);
+            const auto correlation = RequiredCorrelations(sel->Where(), local);
             // An outer column left after the rewrite cannot be bound in the subquery.
             // When it is in an equality inside OR or NOT, that correlation holds only
             // for some rows, and lifting it as a key would drop the rows of the other
             // branch.
             // TODO: general unnesting (#158) decorrelates such predicates.
             auto unsupported = [&](const char* message) {
-                return HasConditionalCorrelation(sel->Where, local)
+                return HasConditionalCorrelation(sel->Where(), local)
                     ? TError(expr->Location, "correlated equality inside OR or NOT is not supported")
                     : TError(message);
             };
@@ -2018,19 +1942,19 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
                 int id = extracted.Counter++;
                 // The correlation columns identify the rows of one outer binding:
                 // an aggregate body is grouped by them, a plain one returns them.
-                const bool aggregated = sel->GroupBy || sel->Having
-                    || std::ranges::any_of(sel->SelectList->Items, [](const auto& item) {
-                        return HasAggregateCall(item->Expr);
+                const bool aggregated = sel->GroupBy() || sel->Having()
+                    || std::ranges::any_of(sel->SelectList()->Items(), [](const auto* item) {
+                        return HasAggregateCall(item->Expr());
                     });
                 // DISTINCT over values of the binding is its grouping by them:
                 // at most one row per binding.
                 const bool distinctBinding = !aggregated
                     && sel->Quantifier == NSql::ESetQuantifier::Distinct
-                    && std::ranges::all_of(sel->SelectList->Items, [&](const auto& item) {
-                        return ReadsOnlyCorrelation(item->Expr, correlation, local);
+                    && std::ranges::all_of(sel->SelectList()->Items(), [&](const auto* item) {
+                        return ReadsOnlyCorrelation(item->Expr(), correlation, local);
                     });
                 const bool grouped = aggregated || distinctBinding;
-                const bool ungrouped = aggregated && !sel->GroupBy;
+                const bool ungrouped = aggregated && !sel->GroupBy();
                 auto limit = LimitClause(*scalar->Query);
                 if (!limit) {
                     return std::unexpected(limit.error());
@@ -2040,24 +1964,24 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
                 bool empty = false;
                 if (ungrouped) {
                     empty = *limit && ((*limit)->Limit == 0 || (*limit)->Offset > 0);
-                    scalar->Query->Limit = nullptr;
-                    scalar->Query->Offset = nullptr;
+                    scalar->Query->Limit() = nullptr;
+                    scalar->Query->Offset() = nullptr;
                 } else if (!distinctBinding && (*limit ? (*limit)->Limit > 1 : !grouped)) {
                     // TODO: a run-time check for more than one row per binding (#156);
                     // a grouped body without LIMIT is not checked yet either.
                     return std::unexpected(TError(expr->Location,
                         "correlated scalar subquery that may return more than one row is not supported"));
-                } else if (!aggregated && std::ranges::any_of(sel->SelectList->Items, [](const auto& item) {
-                    return HasWindowExprLocal(item->Expr);
+                } else if (!aggregated && std::ranges::any_of(sel->SelectList()->Items(), [](const auto* item) {
+                    return HasWindowExprLocal(item->Expr());
                 })) {
                     // TODO: windows of a correlated body need per-binding partitions (#689).
                     return std::unexpected(TError(expr->Location,
                         "window function in a correlated scalar subquery is not supported"));
                 }
-                if (grouped && !sel->GroupBy) {
-                    sel->GroupBy = std::make_shared<NSql::TSqlGroupBy>();
+                if (grouped && !sel->GroupBy()) {
+                    sel->GroupBy() = NSql::MakeSql<NSql::TSqlGroupBy>();
                 }
-                std::vector<NSql::TSqlPtr<NSql::TSqlSelectItem>> prepend;
+                std::vector<NSql::TSqlNodePtr> prepend;
                 std::vector<std::string> outputs;
                 std::vector<std::string> outerColumns;
                 std::unordered_map<std::string, NAst::TExprPtr> outerToLocal;
@@ -2065,13 +1989,13 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
                     const auto& [outerCol, localCol] = correlation[k];
                     std::string corrName =
                         "__corr_" + std::to_string(id) + "_" + std::to_string(k) + "__";
-                    auto item = std::make_shared<NSql::TSqlSelectItem>();
-                    item->Expr = Ident({}, localCol);
+                    auto item = NSql::MakeSql<NSql::TSqlSelectItem>();
+                    item->Expr() = Ident({}, localCol);
                     item->Alias = corrName;
                     prepend.push_back(std::move(item));
                     if (grouped) {
-                        sel->GroupBy->Items.push_back(
-                            std::make_shared<NSql::TSqlGroupingExprOrList>(Ident({}, localCol)));
+                        sel->GroupBy()->ClauseChildren.push_back(
+                            NSql::MakeSql<NSql::TSqlGroupingExprOrList>(Ident({}, localCol)));
                     }
                     auto outer = BindColumn(outerCol, node);
                     if (!outer) {
@@ -2081,15 +2005,15 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
                     outputs.push_back(std::move(corrName));
                     outerToLocal[outerCol] = Ident({}, localCol);
                 }
-                sel->SelectList->Items.insert(
-                    sel->SelectList->Items.begin(), prepend.begin(), prepend.end());
-                sel->SelectList->HelperItems += prepend.size();
+                auto& items = sel->SelectList()->ClauseChildren;
+                items.insert(items.begin(), prepend.begin(), prepend.end());
+                sel->SelectList()->HelperItems += prepend.size();
                 // Rewrite outer refs to their correlated local columns: a correlation
                 // buried in a disjunction (`a = out AND P1) OR (a = out AND P2)`)
                 // becomes fully local; the correlation itself is enforced by the
                 // group-by + join keys above.
-                ReplaceIdents(sel->Where, outerToLocal);
-                if (HasUnmappedOuter(sel->Where, local)) {
+                ReplaceIdents(sel->Where(), outerToLocal);
+                if (HasUnmappedOuter(sel->Where(), local)) {
                     return std::unexpected(
                         unsupported("unsupported correlated subquery (outer column outside an equality)"));
                 }
@@ -2148,7 +2072,7 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
             // correlation, or an equality that isn't ident==ident): the outer column
             // would be left unbound in the subquery. Fail loudly rather than silently
             // cross-joining and dropping rows.
-            if (HasUnmappedOuter(sel->Where, local)) {
+            if (HasUnmappedOuter(sel->Where(), local)) {
                 return std::unexpected(unsupported(
                     "unsupported correlated scalar subquery "
                     "(correlation must be an equality between subquery and outer columns)"));
@@ -2608,10 +2532,10 @@ std::expected<TRelation, TError> BuildSelect(
     // only), so reject them with a clear message instead of crashing later in
     // type annotation. Use the local check so a window inside an independent
     // subquery in WHERE/HAVING (its own scope) is not mistaken for one here.
-    if (auto window = FindWindowExprLocal(select.Where)) {
+    if (auto window = FindWindowExprLocal(select.Where())) {
         return std::unexpected(TError(window->Location, "window functions are not allowed in WHERE"));
     }
-    if (auto window = FindWindowExprLocal(select.Having)) {
+    if (auto window = FindWindowExprLocal(select.Having())) {
         return std::unexpected(TError(window->Location, "window functions are not allowed in HAVING"));
     }
     TExtractedSubqueries subqueries;
@@ -2634,17 +2558,17 @@ std::expected<TRelation, TError> BuildSelect(
     };
     // Builds the pre-aggregate input (FROM + joins + WHERE).
     auto buildInput = [&]() -> std::expected<TRelation, TError> {
-        auto base = select.From
-            ? BuildFrom(types, *select.From, context)
+        auto base = select.From()
+            ? BuildFrom(types, *select.From(), context)
             : Relation(NQumir::MakeIntrusive<TOneRowOperator>(types));
         if (!base) {
             return std::unexpected(base.error());
         }
         TRelation node = std::move(*base);
-        if (select.Where) {
+        if (select.Where()) {
             // WHERE binds as one expression: BETWEEN shares its operand between the
             // two comparisons it becomes.
-            NAst::TExprPtr where = select.Where;
+            NAst::TExprPtr where = select.Where();
             if (auto bound = TNameScope({node}).Bind(where); !bound) {
                 return std::unexpected(bound.error());
             }
@@ -2694,9 +2618,10 @@ std::expected<TRelation, TError> BuildSelect(
     }
     TRelation node = std::move(*base);
 
-    if (!select.SelectList) {
+    if (!select.SelectList()) {
         return std::unexpected(TError("empty select list"));
     }
+    const auto items = select.SelectList()->Items();
 
     // A GROUP BY alias names its key, which HAVING and GROUPING() refer to, so
     // generated names avoid every SELECT alias as well as the input columns.
@@ -2704,15 +2629,15 @@ std::expected<TRelation, TError> BuildSelect(
     for (const auto& column : ColumnNames(node.Plan)) {
         names.Reserve(BareColumnName(column));
     }
-    for (const auto& item : select.SelectList->Items) {
+    for (const auto* item : items) {
         if (item->Alias) {
             names.Reserve(*item->Alias);
         }
     }
 
     std::optional<TGroupingParse> parsedGrouping;
-    if (select.GroupBy) {
-        auto parsed = ParseGrouping(*select.GroupBy, names);
+    if (select.GroupBy()) {
+        auto parsed = ParseGrouping(*select.GroupBy(), names);
         if (!parsed) {
             return std::unexpected(parsed.error());
         }
@@ -2740,29 +2665,29 @@ std::expected<TRelation, TError> BuildSelect(
     // Binds every SELECT expression and HAVING first: the subqueries of their
     // aggregate arguments then join the input before the collector reads its
     // schema and turns the arguments into aggregate specs.
-    std::vector<NAst::TExprPtr> bound(select.SelectList->Items.size());
+    std::vector<NAst::TExprPtr> bound(items.size());
     // The printed text of each projection's bound SELECT expression, for ORDER BY.
-    std::vector<std::optional<std::string>> boundTexts(select.SelectList->Items.size());
+    std::vector<std::optional<std::string>> boundTexts(items.size());
     // Output names are SQL names, read before binding rewrites a column item to its
     // physical column.
-    std::vector<std::string> itemNames(select.SelectList->Items.size());
-    for (size_t i = 0; i < select.SelectList->Items.size(); ++i) {
-        const auto& item = select.SelectList->Items[i];
+    std::vector<std::string> itemNames(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto* item = items[i];
         if (item->Star) {
             continue;
         }
         itemNames[i] = ItemName(*item, i);
-        bound[i] = item->Expr;
+        bound[i] = item->Expr();
         if (auto ok = input.Bind(bound[i], groupAlias); !ok) {
             return std::unexpected(ok.error());
         }
         // Window and subquery items cannot be core-printed; ORDER BY refers to them
         // by their aliases.
-        if (!HasWindowExpr(item->Expr) && !HasSubquery(item->Expr)) {
+        if (!HasWindowExpr(item->Expr()) && !HasSubquery(item->Expr())) {
             boundTexts[i] = NAst::NCore::PrintAst(bound[i]);
         }
     }
-    NAst::TExprPtr having = select.Having;
+    NAst::TExprPtr having = select.Having();
     if (having) {
         if (auto ok = input.Bind(having, groupAlias); !ok) {
             return std::unexpected(ok.error());
@@ -2792,10 +2717,10 @@ std::expected<TRelation, TError> BuildSelect(
     std::vector<std::optional<std::string>> texts;
     std::unordered_map<std::string, NAst::TExprPtr> selectAliases;
     std::unordered_set<std::string> ambiguousSelectAliases;
-    for (size_t i = 0; i < select.SelectList->Items.size(); ++i) {
-        const auto& item = select.SelectList->Items[i];
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto* item = items[i];
         if (item->Star) {
-            if (!select.From && item->StarPrefix.empty()) {
+            if (!select.From() && item->StarPrefix.empty()) {
                 return std::unexpected(TError("SELECT * with no tables specified is not valid"));
             }
             auto&& schema = from.Plan->OutputColumns();
@@ -2824,8 +2749,8 @@ std::expected<TRelation, TError> BuildSelect(
             }
             continue;
         }
-        const auto outputLocation = item->Expr
-            ? std::optional<TLocation>(item->Expr->Location)
+        const auto outputLocation = item->Expr()
+            ? std::optional<TLocation>(item->Expr()->Location)
             : std::nullopt;
         if (item->Alias) {
             if (auto valid = ValidateOutputColumnName(
@@ -2858,7 +2783,7 @@ std::expected<TRelation, TError> BuildSelect(
             .Expression = std::move(*expr),
             .ColumnAliases = item->ColumnAliases,
             .ImplicitName = !item->Alias && item->ColumnAliases.empty()
-                && !NAst::TMaybeNode<NAst::TIdentExpr>(item->Expr),
+                && !NAst::TMaybeNode<NAst::TIdentExpr>(item->Expr()),
             .RejectUnaliasedStructForDistinct =
                 distinct && item->ColumnAliases.empty(),
         });
@@ -2900,7 +2825,7 @@ std::expected<TRelation, TError> BuildSelect(
     // SQL positions count the projections after those of helper items, which
     // are plain columns. GROUP BY counts them before the projection is typed, up
     // to the greatest position it names.
-    const size_t helpers = select.SelectList->HelperItems;
+    const size_t helpers = select.SelectList()->HelperItems;
     std::optional<int64_t> groupPosition;
     if (parsedGrouping) {
         for (const auto& key : parsedGrouping->Keys) {
@@ -2991,7 +2916,7 @@ std::expected<TRelation, TError> BuildSelect(
         return ApplyDistinct(types, std::move(*projected), columns, context);
     };
 
-    bool aggregated = select.GroupBy != nullptr || !collector.Empty();
+    bool aggregated = select.GroupBy() != nullptr || !collector.Empty();
     if (!aggregated) {
         for (const auto& projection : projections) {
             if (HasGroupingCall(projection.Expression)) {
@@ -3098,19 +3023,20 @@ std::expected<TOrderByKeys, TError> ResolveOrderBy(
         }
     }
 
+    const auto items = query.OrderBy()->Items();
     std::vector<TSortKey> keys;
-    keys.reserve(query.OrderBy->Items.size());
+    keys.reserve(items.size());
     std::vector<TProjectionSpec> hidden;
 
-    for (const auto& item : query.OrderBy->Items) {
+    for (const auto* item : items) {
         std::optional<size_t> index;
-        if (auto position = SelectPosition(item->Expr)) {
+        if (auto position = SelectPosition(item->Expr())) {
             if (*position < 1 || *position > static_cast<int64_t>(positioned.size())) {
-                return std::unexpected(TError(item->Expr->Location,
+                return std::unexpected(TError(item->Expr()->Location,
                     "ORDER BY position " + std::to_string(*position) + " is not in the select list"));
             }
             index = positioned[*position - 1];
-        } else if (auto ident = NAst::TMaybeNode<NAst::TIdentExpr>(item->Expr)) {
+        } else if (auto ident = NAst::TMaybeNode<NAst::TIdentExpr>(item->Expr())) {
             for (size_t i = 0; i < relation.Labels.size(); ++i) {
                 if (relation.Labels[i] != ident.Cast()->Name) {
                     continue;
@@ -3120,20 +3046,20 @@ std::expected<TOrderByKeys, TError> ResolveOrderBy(
                 if (index && (!select || i >= select->Identities.size() || !select->Identities[i]
                     || select->Identities[*index] != select->Identities[i]))
                 {
-                    return std::unexpected(TError(item->Expr->Location,
+                    return std::unexpected(TError(item->Expr()->Location,
                         "ORDER BY output column is ambiguous: " + ident.Cast()->Name));
                 }
                 index = i;
             }
         }
-        if (!index && HasWindowExprLocal(item->Expr)) {
-            return std::unexpected(TError(item->Expr->Location,
+        if (!index && HasWindowExprLocal(item->Expr())) {
+            return std::unexpected(TError(item->Expr()->Location,
                 "ORDER BY on a window expression must reference its select alias"));
         }
-        if (!index && select && select->From.Plan && !HasSubquery(item->Expr)) {
+        if (!index && select && select->From.Plan && !HasSubquery(item->Expr())) {
             // An expression bound as the SELECT list was matches a SELECT expression
             // written differently, e.g. with a qualified column.
-            auto expression = CloneExpr(item->Expr);
+            auto expression = CloneExpr(item->Expr());
             auto bound = TNameScope({select->From}).Bind(expression, [&](NAst::TExprPtr& reference) {
                 return std::expected<bool, TError>(select->GroupAliases.contains(
                     NAst::TMaybeNode<NAst::TIdentExpr>(reference).Cast()->Name));
@@ -3151,17 +3077,17 @@ std::expected<TOrderByKeys, TError> ResolveOrderBy(
             column = columns[*index];
         } else {
             if (!topProject || !select) {
-                return std::unexpected(TError(item->Expr->Location,
+                return std::unexpected(TError(item->Expr()->Location,
                     "ORDER BY on an expression is not supported here"));
             }
-            if (HasGroupingCall(item->Expr)) {
-                return std::unexpected(TError(item->Expr->Location,
+            if (HasGroupingCall(item->Expr())) {
+                return std::unexpected(TError(item->Expr()->Location,
                     "ORDER BY GROUPING() expression must appear in the select list"));
             }
             // An aggregate missing from the select list cannot be materialized in
             // the scalar project above the aggregate.
-            if (HasAggregateCall(item->Expr)) {
-                return std::unexpected(TError(item->Expr->Location,
+            if (HasAggregateCall(item->Expr())) {
+                return std::unexpected(TError(item->Expr()->Location,
                     "ORDER BY on an aggregate not in the select list is not supported"));
             }
             if (!input) {
@@ -3202,7 +3128,7 @@ std::expected<TOrderByKeys, TError> ResolveOrderBy(
                 reference->Location = location;
                 return true;
             };
-            NAst::TExprPtr expression = item->Expr;
+            NAst::TExprPtr expression = item->Expr();
             if (auto bound = input->Bind(expression, alias); !bound) {
                 return std::unexpected(bound.error());
             }
@@ -3259,7 +3185,7 @@ std::expected<TRelation, TError> ApplyOrderBy(
     const TSelectOutput* select,
     const TBuildContext& context)
 {
-    if (!query.OrderBy || query.OrderBy->Items.empty()) {
+    if (!query.OrderBy() || query.OrderBy()->Items().empty()) {
         return relation;
     }
     const auto columns = ColumnNames(relation.Plan);
@@ -3294,19 +3220,19 @@ std::expected<int64_t, TError> ConstNonNegativeI64(
 }
 
 std::expected<std::optional<TLimitClause>, TError> LimitClause(const NSql::TSqlQuery& query) {
-    if (!query.Limit && !query.Offset) {
+    if (!query.Limit() && !query.Offset()) {
         return std::nullopt;
     }
-    if (!query.Limit) {
-        return std::unexpected(TError(query.Offset->Location,
+    if (!query.Limit()) {
+        return std::unexpected(TError(query.Offset()->Location,
             "OFFSET without LIMIT is not supported yet"));
     }
 
-    auto limit = ConstNonNegativeI64(query.Limit, "LIMIT");
+    auto limit = ConstNonNegativeI64(query.Limit(), "LIMIT");
     if (!limit) {
         return std::unexpected(limit.error());
     }
-    auto offset = ConstNonNegativeI64(query.Offset, "OFFSET");
+    auto offset = ConstNonNegativeI64(query.Offset(), "OFFSET");
     if (!offset) {
         return std::unexpected(offset.error());
     }
@@ -3341,7 +3267,7 @@ std::expected<TRelation, TError> ApplyBindingLimit(
     size_t bindingColumns)
 {
     TOrderByKeys order;
-    if (query.OrderBy && !query.OrderBy->Items.empty()) {
+    if (query.OrderBy() && !query.OrderBy()->Items().empty()) {
         auto resolved = ResolveOrderBy(query, relation, select);
         if (!resolved) {
             return std::unexpected(resolved.error());
@@ -3397,7 +3323,7 @@ std::expected<TRelation, TError> BuildSetOp(
 // Builds a query body (a SELECT, a set operation, or a parenthesized query).
 std::expected<TRelation, TError> BuildQueryBody(
     NQumir::NAst::TTypeFactory& types,
-    const NSql::TSqlNodePtr& body,
+    NSql::TSqlNode* body,
     TBuildContext& context,
     std::optional<TSelectOutput>* output = nullptr)
 {
@@ -3424,15 +3350,15 @@ std::expected<TRelation, TError> BuildSetOp(
         // as `(a UNION b) UNION ALL c` must keep the inner DISTINCT boundary.
         std::vector<TOperatorPtr> branches;
         std::vector<std::string> labels;
-        std::function<std::expected<void, TError>(const NSql::TSqlNodePtr&)> collect =
-            [&](const NSql::TSqlNodePtr& node) -> std::expected<void, TError> {
+        std::function<std::expected<void, TError>(NSql::TSqlNode*)> collect =
+            [&](NSql::TSqlNode* node) -> std::expected<void, TError> {
             auto inner = NSql::TMaybeNode<NSql::TSqlSetOp>(node);
             if (inner
                 && inner.Cast()->Op == NSql::TSqlSetOp::EOp::Union
                 && inner.Cast()->Quantifier == setOp.Quantifier)
             {
-                if (auto l = collect(inner.Cast()->Left); !l) return l;
-                return collect(inner.Cast()->Right);
+                if (auto l = collect(inner.Cast()->Left()); !l) return l;
+                return collect(inner.Cast()->Right());
             }
             auto branch = BuildQueryBody(types, node, context);
             if (!branch) {
@@ -3444,8 +3370,8 @@ std::expected<TRelation, TError> BuildSetOp(
             branches.push_back(std::move(branch->Plan));
             return {};
         };
-        if (auto l = collect(setOp.Left); !l) return std::unexpected(l.error());
-        if (auto r = collect(setOp.Right); !r) return std::unexpected(r.error());
+        if (auto l = collect(setOp.Left()); !l) return std::unexpected(l.error());
+        if (auto r = collect(setOp.Right()); !r) return std::unexpected(r.error());
 
         // The union takes the column names and labels of its first branch.
         TRelation unionAll{
@@ -3476,11 +3402,11 @@ std::expected<TRelation, TError> BuildSetOp(
             return std::unexpected(TError(opName + " ALL is not supported yet"));
         }
 
-        auto left = BuildQueryBody(types, setOp.Left, context);
+        auto left = BuildQueryBody(types, setOp.Left(), context);
         if (!left) {
             return std::unexpected(left.error());
         }
-        auto right = BuildQueryBody(types, setOp.Right, context);
+        auto right = BuildQueryBody(types, setOp.Right(), context);
         if (!right) {
             return std::unexpected(right.error());
         }
@@ -3545,7 +3471,7 @@ std::expected<TRelation, TError> BuildQuery(
         if (!plan) {
             return plan;
         }
-        if (output && !query.OrderBy && !query.Limit && !query.Offset) {
+        if (output && !query.OrderBy() && !query.Limit() && !query.Offset()) {
             *output = std::move(select);
             return plan;
         }
@@ -3559,15 +3485,15 @@ std::expected<TRelation, TError> BuildQuery(
         }
         return ApplyLimit(types, query, std::move(*ordered));
     };
-    if (!query.WithClause) {
+    if (!query.WithClause()) {
         std::optional<TSelectOutput> select;
-        return finish(BuildQueryBody(types, query.Body, context, &select), select, context);
+        return finish(BuildQueryBody(types, query.Body(), context, &select), select, context);
     }
-    if (query.WithClause->Recursive) {
+    if (query.WithClause()->Recursive) {
         return std::unexpected(TError("WITH RECURSIVE is not supported yet"));
     }
 
-    const auto ctes = CteMap(*query.WithClause);
+    const auto ctes = CteMap(*query.WithClause());
 
     // CTE-aware factory: a CTE name is built once as a canonical definition
     // (shared by every reference via TCteRef); other names fall back to the base
@@ -3581,10 +3507,11 @@ std::expected<TRelation, TError> BuildQuery(
     // A CTE body sees only the CTEs defined before it (no RECURSIVE): its own name
     // and later ones resolve to the enclosing scope, as in PostgreSQL.
     std::map<std::string, size_t> positions;
-    for (size_t i = 0; i < query.WithClause->Ctes.size(); ++i) {
-        positions[ToLower(query.WithClause->Ctes[i]->Name)] = i;
+    const auto definitions = query.WithClause()->Ctes();
+    for (size_t i = 0; i < definitions.size(); ++i) {
+        positions[ToLower(definitions[i]->Name)] = i;
     }
-    size_t visible = query.WithClause->Ctes.size();
+    size_t visible = definitions.size();
     TBuildContext inner{.Annotation = context.Annotation, .SourceAliases = context.SourceAliases};
     inner.Sources = [&](std::string_view name) -> std::expected<TRelation, TError> {
         const std::string lower = ToLower(std::string(name));
@@ -3597,14 +3524,14 @@ std::expected<TRelation, TError> BuildQuery(
             // A definition is optimized as a plan of its own and numbers its sources apart.
             auto aliases = std::exchange(inner.SourceAliases, {});
             const size_t outerVisible = std::exchange(visible, positions.at(lower));
-            auto plan = BuildQuery(types, *it->second->Query, inner);
+            auto plan = BuildQuery(types, *it->second->Query(), inner);
             visible = outerVisible;
             inner.SourceAliases = std::move(aliases);
             if (!plan) {
                 return std::unexpected(plan.error());
             }
-            if (it->second->Columns) {
-                plan = ApplyColumnAliases(types, std::move(*plan), it->second->Columns->Items, inner);
+            if (it->second->Columns()) {
+                plan = ApplyColumnAliases(types, std::move(*plan), it->second->Columns()->Items, inner);
                 if (!plan) {
                     return std::unexpected(plan.error());
                 }
@@ -3619,7 +3546,7 @@ std::expected<TRelation, TError> BuildQuery(
     };
 
     std::optional<TSelectOutput> select;
-    return finish(BuildQueryBody(types, query.Body, inner, &select), select, inner);
+    return finish(BuildQueryBody(types, query.Body(), inner, &select), select, inner);
 }
 
 } // namespace

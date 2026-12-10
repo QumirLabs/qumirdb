@@ -417,196 +417,24 @@ TError NestingError(TParserContext& ctx) {
 
 // A walk item is a clause node or an expression node, with its depth.
 struct TDepthItem {
-    TSqlNode* Clause = nullptr;
-    NQumir::NAst::TExpr* Expr = nullptr;
-    size_t Depth = 0;
-};
-
-// Pushes the children of a clause node onto the walk's stack; Accept is the one-level
-// dispatch and FindTooDeep's loop drives, so the walk stays iterative.
-class TPushChildren : public ISqlVisitor {
-public:
-    explicit TPushChildren(std::vector<TDepthItem>& stack)
-        : Stack(stack)
-    { }
-
-    void Push(TSqlNode& node, size_t depth)
-    {
-        Depth = depth;
-        node.Accept(*this);
-    }
-
-    void Visit(TSqlQuery& query) override
-    {
-        if (query.WithClause) {
-            for (const auto& cte : query.WithClause->Ctes) {
-                Clause(cte->Query);
-            }
-        }
-        Clause(query.Body);
-        if (query.OrderBy) {
-            for (const auto& orderItem : query.OrderBy->Items) {
-                Expr(orderItem->Expr);
-            }
-        }
-        Expr(query.Limit);
-        Expr(query.Offset);
-    }
-
-    void Visit(TSqlSelect& select) override
-    {
-        if (select.SelectList) {
-            for (const auto& selectItem : select.SelectList->Items) {
-                Expr(selectItem->Expr);
-            }
-        }
-        if (select.From) {
-            for (const auto& table : select.From->Items) {
-                Clause(table);
-            }
-        }
-        Expr(select.Where);
-        if (select.GroupBy) {
-            for (const auto& grouping : select.GroupBy->Items) {
-                Clause(grouping);
-            }
-        }
-        Expr(select.Having);
-    }
-
-    void Visit(TSqlSetOp& setOp) override
-    {
-        Clause(setOp.Left);
-        Clause(setOp.Right);
-    }
-
-    void Visit(TSqlJoin& join) override
-    {
-        Clause(join.Left);
-        Clause(join.Right);
-        if (join.Condition) {
-            Expr(join.Condition->On);
-        }
-    }
-
-    void Visit(TSqlSubqueryTable& table) override
-    {
-        Clause(table.Query);
-    }
-
-    void Visit(TSqlGroupingSet& set) override
-    {
-        for (const auto& grouping : set.Items) {
-            Clause(grouping);
-        }
-    }
-
-    void Visit(TSqlRollUp& rollUp) override
-    {
-        Expr(rollUp.Exprs);
-    }
-
-    void Visit(TSqlCube& cube) override
-    {
-        Expr(cube.Exprs);
-    }
-
-    void Visit(TSqlGroupingExprOrList& list) override
-    {
-        Expr(list.Exprs);
-    }
-
-    // The other clause nodes are reached only through the ones above, which look inside them.
-    void Visit(TSqlCte&) override
-    {
-    }
-
-    void Visit(TSqlWithClause&) override
-    {
-    }
-
-    void Visit(TSqlOrderItem&) override
-    {
-    }
-
-    void Visit(TSqlOrder&) override
-    {
-    }
-
-    void Visit(TSqlSelectItem&) override
-    {
-    }
-
-    void Visit(TSqlTableName&) override
-    {
-    }
-
-    void Visit(TIdentList&) override
-    {
-    }
-
-    void Visit(TJoinCondition&) override
-    {
-    }
-
-    void Visit(TSqlSelectList&) override
-    {
-    }
-
-    void Visit(TSqlFrameBound&) override
-    {
-    }
-
-    void Visit(TSqlWindowFrame&) override
-    {
-    }
-
-    void Visit(TSqlWindowSpec&) override
-    {
-    }
-
-    void Visit(TSqlGroupBy&) override
-    {
-    }
-
-    void Visit(TSqlFrom&) override
-    {
-    }
-
-    void Visit(TSqlExternalModule&) override
-    {
-    }
-
-    void Visit(TSqlExternalFunction&) override
-    {
-    }
-
-private:
-    void Clause(const TSqlNodePtr& node)
-    {
-        if (node) {
-            Stack.push_back({.Clause = node.get(), .Depth = Depth});
-        }
-    }
-
-    void Expr(const NQumir::NAst::TExprPtr& node)
-    {
-        if (node) {
-            Stack.push_back({.Expr = node.Get(), .Depth = Depth});
-        }
-    }
-
-    std::vector<TDepthItem>& Stack;
+    const TSqlNode* Clause = nullptr;
+    const NQumir::NAst::TExpr* Expr = nullptr;
     size_t Depth = 0;
 };
 
 // Later passes recurse once per node, so the limit bounds the tree too, counting every
-// SQL clause and expression node; the parser's counters see only some of them. A clause
-// node has no location of its own.
-std::optional<TLocation> FindTooDeep(const TSqlNodePtr& statement, const TLocation& clauseLocation) {
+// SQL clause and expression node but holders; the parser's counters see only some of
+// them. A clause node has no location of its own.
+std::optional<TLocation> FindTooDeep(const TSqlNode& statement, const TLocation& clauseLocation) {
     std::vector<TDepthItem> stack;
-    TPushChildren pushChildren(stack);
-    stack.push_back({.Clause = statement.get(), .Depth = 1});
+    stack.push_back({.Clause = &statement, .Depth = 1});
+    auto pushExprs = [&](std::span<const NQumir::NAst::TExprPtr> exprs, size_t depth) {
+        for (const auto& child : exprs) {
+            if (child) {
+                stack.push_back({.Expr = child.Get(), .Depth = depth});
+            }
+        }
+    };
     while (!stack.empty()) {
         const auto item = stack.back();
         stack.pop_back();
@@ -615,19 +443,21 @@ std::optional<TLocation> FindTooDeep(const TSqlNodePtr& statement, const TLocati
         }
         const size_t depth = item.Depth + 1;
         if (!item.Expr) {
-            pushChildren.Push(*item.Clause, depth);
+            for (const auto& child : item.Clause->Clauses()) {
+                if (child) {
+                    // A holder passes its parent's level on to its children.
+                    stack.push_back({.Clause = child.Get(), .Depth = child->IsHolder() ? item.Depth : depth});
+                }
+            }
+            pushExprs(item.Clause->Exprs(), depth);
             continue;
         }
-        for (const auto& child : item.Expr->Children()) {
-            if (child) {
-                stack.push_back({.Expr = child.Get(), .Depth = depth});
-            }
-        }
+        pushExprs(item.Expr->Children(), depth);
         // The only bridge from an expression back into SQL clauses.
         if (item.Expr->Kind == TSubqueryExpr::NodeId) {
             const auto& subquery = static_cast<const TSubqueryExpr&>(*item.Expr);
             if (subquery.Query) {
-                stack.push_back({.Clause = subquery.Query.get(), .Depth = depth});
+                stack.push_back({.Clause = subquery.Query.Get(), .Depth = depth});
             }
         }
     }
@@ -919,7 +749,7 @@ TAstTask<TSqlNode> statement(TParserContext& ctx) {
     }
 
     auto token = ctx.Stream.Next();
-    if (auto deep = FindTooDeep(node, token.Location)) {
+    if (auto deep = FindTooDeep(*node, token.Location)) {
         co_return NestingError(*deep);
     }
     if (IsEof(token) || IsOp(token, ';')) {
@@ -964,7 +794,7 @@ TAstTask<TSqlExternalModule> create_module_stmt(TParserContext& ctx) {
         co_return Error(code, "dollar-quoted module source expected");
     }
 
-    co_return std::make_shared<TSqlExternalModule>(
+    co_return MakeSql<TSqlExternalModule>(
         std::move(name), std::move(language), std::move(code.Name), replace);
 }
 
@@ -1097,7 +927,7 @@ TAstTask<TSqlExternalFunction> create_function_stmt(TParserContext& ctx) {
     function->Type = ctx.Types.MakeFunction(
         std::move(paramTypes), function->RetType);
 
-    auto result = std::make_shared<TSqlExternalFunction>(replace);
+    auto result = MakeSql<TSqlExternalFunction>(replace);
     result->ModuleName = std::move(*moduleName);
     result->Func = std::move(function);
     co_return result;
@@ -1108,15 +938,15 @@ TAstTask<TSqlQuery> select_stmt(TParserContext& ctx) {
     if (nesting.Exceeded()) {
         co_return NestingError(ctx);
     }
-    TSqlPtr<TSqlQuery> q = std::make_shared<TSqlQuery>();
+    auto q = MakeSql<TSqlQuery>();
 
-    q->WithClause = co_await TryKeywords(with_clause, ctx, {"WITH"});
+    q->WithClause() = co_await TryKeywords(with_clause, ctx, {"WITH"});
 
-    q->Body = co_await query_expr(ctx);
+    q->Body() = co_await query_expr(ctx);
 
-    q->OrderBy = co_await TryKeywords(order_by_clause, ctx, {"ORDER", "BY"});
-    q->Limit = co_await TryKeywords(limit_clause, ctx, {"LIMIT"});
-    q->Offset = co_await TryKeywords(offset_clause, ctx, {"OFFSET"});
+    q->OrderBy() = co_await TryKeywords(order_by_clause, ctx, {"ORDER", "BY"});
+    q->Limit() = co_await TryKeywords(limit_clause, ctx, {"LIMIT"});
+    q->Offset() = co_await TryKeywords(offset_clause, ctx, {"OFFSET"});
 
     co_return q;
 }
@@ -1144,7 +974,7 @@ TAstTask<TSqlNode> query_expr(TParserContext& ctx) {
             if (!chain.Extend()) {
                 co_return NestingError(ctx);
             }
-            node = std::make_shared<TSqlSetOp>(std::move(node), std::move(right), op, quantifier);
+            node = MakeSql<TSqlSetOp>(std::move(node), std::move(right), op, quantifier);
         } else {
             ctx.Stream.Unget(token);
             break;
@@ -1173,7 +1003,7 @@ TAstTask<TSqlNode> query_term(TParserContext& ctx) {
             if (!chain.Extend()) {
                 co_return NestingError(ctx);
             }
-            node = std::make_shared<TSqlSetOp>(std::move(node), std::move(right), TSqlSetOp::EOp::Intersect, quantifier);
+            node = MakeSql<TSqlSetOp>(std::move(node), std::move(right), TSqlSetOp::EOp::Intersect, quantifier);
         } else {
             ctx.Stream.Unget(token);
             break;
@@ -1201,7 +1031,7 @@ TAstTask<TSqlNode> query_primary(TParserContext& ctx) {
 }
 
 TAstTask<TSqlWithClause> with_clause(TParserContext& ctx) {
-    auto with = std::make_shared<TSqlWithClause>();
+    auto with = MakeSql<TSqlWithClause>();
     auto token = ctx.Stream.Next();
     if (IsKeyword(token, "RECURSIVE")) {
         with->Recursive = true;
@@ -1211,7 +1041,7 @@ TAstTask<TSqlWithClause> with_clause(TParserContext& ctx) {
 
     do {
         auto cte = co_await cte_def(ctx);
-        with->Ctes.emplace_back(std::move(cte));
+        with->ClauseChildren.emplace_back(std::move(cte));
         token = ctx.Stream.Next();
     } while (IsOp(token, ','));
     ctx.Stream.Unget(token);
@@ -1220,7 +1050,7 @@ TAstTask<TSqlWithClause> with_clause(TParserContext& ctx) {
 }
 
 TAstTask<TSqlNode> select_core(TParserContext& ctx) {
-    auto select = std::make_shared<TSqlSelect>();
+    auto select = MakeSql<TSqlSelect>();
     auto token = ctx.Stream.Next();
     if (!IsKeyword(token, "SELECT")) {
         co_return Error(token, "`SELECT' required");
@@ -1233,23 +1063,23 @@ TAstTask<TSqlNode> select_core(TParserContext& ctx) {
     } else {
         ctx.Stream.Unget(token);
     }
-    select->SelectList = co_await select_list(ctx);
+    select->SelectList() = co_await select_list(ctx);
 
-    select->From = co_await TryKeywords(from_clause, ctx, {"FROM"});
-    select->Where = co_await TryKeywords(where_clause, ctx, {"WHERE"});
-    select->GroupBy = co_await TryKeywords(group_by_clause, ctx, {"GROUP", "BY"});
-    select->Having = co_await TryKeywords(having_clause, ctx, {"HAVING"});
+    select->From() = co_await TryKeywords(from_clause, ctx, {"FROM"});
+    select->Where() = co_await TryKeywords(where_clause, ctx, {"WHERE"});
+    select->GroupBy() = co_await TryKeywords(group_by_clause, ctx, {"GROUP", "BY"});
+    select->Having() = co_await TryKeywords(having_clause, ctx, {"HAVING"});
 
     co_return select;
 }
 
 // <select_list> ::= "*" | <select_item> { "," <select_item> }
 TAstTask<TSqlSelectList> select_list(TParserContext& ctx) {
-    auto list = std::make_shared<TSqlSelectList>();
+    auto list = MakeSql<TSqlSelectList>();
     TToken token;
     do {
         auto item = co_await select_item(ctx);
-        list->Items.emplace_back(std::move(item));
+        list->ClauseChildren.emplace_back(std::move(item));
         token = ctx.Stream.Next();
     } while (IsOp(token, ','));
     ctx.Stream.Unget(token);
@@ -1260,7 +1090,7 @@ TAstTask<TSqlSelectList> select_list(TParserContext& ctx) {
 //     <expr> [ [ "AS" ] <ident> | "AS" "(" <ident> { "," <ident> } ")" ]
 //   | <qualified_name> "." "*"
 TAstTask<TSqlSelectItem> select_item(TParserContext& ctx) {
-    auto item = std::make_shared<TSqlSelectItem>();
+    auto item = MakeSql<TSqlSelectItem>();
 
     auto first = ctx.Stream.Next();
 
@@ -1311,7 +1141,7 @@ TAstTask<TSqlSelectItem> select_item(TParserContext& ctx) {
         ctx.Stream.Unget(first);
     }
 
-    item->Expr = co_await expr(ctx);
+    item->Expr() = co_await expr(ctx);
     auto alias = ctx.Stream.Next();
     if (IsKeyword(alias, "AS")) {
         auto next = ctx.Stream.Next();
@@ -1344,16 +1174,16 @@ TAstTask<TSqlSelectItem> select_item(TParserContext& ctx) {
 }
 
 TAstTask<TSqlFrom> from_clause(TParserContext& ctx) {
-    auto from = std::make_shared<TSqlFrom>();
+    auto from = MakeSql<TSqlFrom>();
     // The plan builder nests one join per item of the list.
     TChainDepth chain(ctx);
     TToken token;
     do {
         auto table = co_await table_ref(ctx);
-        if (!from->Items.empty() && !chain.Extend()) {
+        if (!from->ClauseChildren.empty() && !chain.Extend()) {
             co_return NestingError(ctx);
         }
-        from->Items.emplace_back(std::move(table));
+        from->ClauseChildren.emplace_back(std::move(table));
         token = ctx.Stream.Next();
     } while (IsOp(token, ','));
     ctx.Stream.Unget(token);
@@ -1361,11 +1191,11 @@ TAstTask<TSqlFrom> from_clause(TParserContext& ctx) {
 }
 
 TAstTask<TSqlGroupBy> group_by_clause(TParserContext& ctx) {
-    auto group = std::make_shared<TSqlGroupBy>();
+    auto group = MakeSql<TSqlGroupBy>();
     TToken token;
     do {
         auto item = co_await grouping_element(ctx);
-        group->Items.emplace_back(std::move(item));
+        group->ClauseChildren.emplace_back(std::move(item));
         token = ctx.Stream.Next();
     } while (IsOp(token, ','));
     ctx.Stream.Unget(token);
@@ -1384,7 +1214,7 @@ TAstTask<TSqlNode> grouping_element(TParserContext& ctx) {
         if (!IsOp(rparen, ')')) {
             co_return Error(rparen, "expected ')' after ROLLUP list");
         }
-        co_return std::make_shared<TSqlRollUp>(std::move(list));
+        co_return MakeSql<TSqlRollUp>(std::move(list));
     }
     if (IsKeyword(token, "CUBE")) {
         auto lparen = ctx.Stream.Next();
@@ -1396,7 +1226,7 @@ TAstTask<TSqlNode> grouping_element(TParserContext& ctx) {
         if (!IsOp(rparen, ')')) {
             co_return Error(rparen, "expected ')' after CUBE list");
         }
-        co_return std::make_shared<TSqlCube>(std::move(list));
+        co_return MakeSql<TSqlCube>(std::move(list));
     }
     if (IsKeyword(token, "GROUPING")) {
         auto setsTok = ctx.Stream.Next();
@@ -1407,11 +1237,11 @@ TAstTask<TSqlNode> grouping_element(TParserContext& ctx) {
         if (!IsOp(lparen, '(')) {
             co_return Error(lparen, "expected '(' after GROUPING SETS");
         }
-        auto groupingSets = std::make_shared<TSqlGroupingSet>();
+        auto groupingSets = MakeSql<TSqlGroupingSet>();
         TToken next;
         do {
             auto set = co_await grouping_set(ctx);
-            groupingSets->Items.emplace_back(std::move(set));
+            groupingSets->ClauseChildren.emplace_back(std::move(set));
             next = ctx.Stream.Next();
         } while (IsOp(next, ','));
         if (!IsOp(next, ')')) {
@@ -1422,7 +1252,7 @@ TAstTask<TSqlNode> grouping_element(TParserContext& ctx) {
 
     // fallback to <expr>
     ctx.Stream.Unget(token);
-    co_return std::make_shared<TSqlGroupingExprOrList>(co_await expr(ctx));
+    co_return MakeSql<TSqlGroupingExprOrList>(co_await expr(ctx));
 }
 
 TAstTask<TSqlNode> grouping_set(TParserContext& ctx) {
@@ -1433,7 +1263,7 @@ TAstTask<TSqlNode> grouping_set(TParserContext& ctx) {
         if (!IsOp(rparen, ')')) {
             co_return Error(rparen, "expected ')' after grouping set");
         }
-        co_return std::make_shared<TSqlGroupingExprOrList>(std::move(list));
+        co_return MakeSql<TSqlGroupingExprOrList>(std::move(list));
     }
     if (IsKeyword(token, "ROLLUP")) {
         auto lparen = ctx.Stream.Next();
@@ -1445,7 +1275,7 @@ TAstTask<TSqlNode> grouping_set(TParserContext& ctx) {
         if (!IsOp(rparen, ')')) {
             co_return Error(rparen, "expected ')' after ROLLUP list");
         }
-        co_return std::make_shared<TSqlRollUp>(std::move(list));
+        co_return MakeSql<TSqlRollUp>(std::move(list));
     }
     if (IsKeyword(token, "CUBE")) {
         auto lparen = ctx.Stream.Next();
@@ -1457,12 +1287,12 @@ TAstTask<TSqlNode> grouping_set(TParserContext& ctx) {
         if (!IsOp(rparen, ')')) {
             co_return Error(rparen, "expected ')' after CUBE list");
         }
-        co_return std::make_shared<TSqlCube>(std::move(list));
+        co_return MakeSql<TSqlCube>(std::move(list));
     }
 
     // fallback to <expr>
     ctx.Stream.Unget(token);
-    co_return std::make_shared<TSqlGroupingExprOrList>(co_await expr(ctx));
+    co_return MakeSql<TSqlGroupingExprOrList>(co_await expr(ctx));
 }
 
 TAstTask<TSqlTableRef> table_ref(TParserContext& ctx) {
@@ -1547,13 +1377,13 @@ TAstTask<TSqlTableRef> table_ref(TParserContext& ctx) {
             co_return Error(next, "`JOIN' keyword expected");
         }
 
-        auto join = std::make_shared<TSqlJoin>();
+        auto join = MakeSql<TSqlJoin>();
         join->Type = joinType;
         join->Natural = natural;
         join->NaturalLocation = naturalLocation;
 
-        join->Left = left;
-        join->Right = co_await table_factor(ctx);
+        join->Left() = left;
+        join->Right() = co_await table_factor(ctx);
         if (natural) {
             auto after = ctx.Stream.Next();
             if (IsKeyword(after, "ON") || IsKeyword(after, "USING")) {
@@ -1561,7 +1391,7 @@ TAstTask<TSqlTableRef> table_ref(TParserContext& ctx) {
             }
             ctx.Stream.Unget(after);
         } else {
-            join->Condition = co_await join_condition(ctx);
+            join->Condition() = co_await join_condition(ctx);
         }
         if (!chain.Extend()) {
             co_return NestingError(ctx);
@@ -1573,10 +1403,10 @@ TAstTask<TSqlTableRef> table_ref(TParserContext& ctx) {
 }
 
 TAstTask<TJoinCondition> join_condition(TParserContext& ctx) {
-    auto join_cond = std::make_shared<TJoinCondition>();
+    auto join_cond = MakeSql<TJoinCondition>();
     auto next = ctx.Stream.Next();
     if (IsKeyword(next, "ON")) {
-        join_cond->On = co_await expr(ctx);
+        join_cond->On() = co_await expr(ctx);
         co_return join_cond;
     }
     if (IsKeyword(next, "USING")) {
@@ -1584,7 +1414,7 @@ TAstTask<TJoinCondition> join_condition(TParserContext& ctx) {
         if (!IsOp(lparen, '(')) {
             co_return Error(lparen, "expected '(' after USING");
         }
-        join_cond->UsingColumns = co_await ident_list(ctx);
+        join_cond->UsingColumns() = co_await ident_list(ctx);
         auto rparen = ctx.Stream.Next();
         if (!IsOp(rparen, ')')) {
             co_return Error(rparen, "expected ')' after USING column list");
@@ -1605,8 +1435,8 @@ TAstTask<TSqlTableRef> table_factor(TParserContext& ctx) {
 
     if (IsOp(token, '(')) {
         if (StartsQueryAfterOpenParen(ctx)) {
-            auto sub = std::make_shared<TSqlSubqueryTable>();
-            sub->Query = co_await select_stmt(ctx);
+            auto sub = MakeSql<TSqlSubqueryTable>();
+            sub->Query() = co_await select_stmt(ctx);
 
             auto rparen = ctx.Stream.Next();
             if (!IsOp(rparen, ')')) {
@@ -1617,7 +1447,7 @@ TAstTask<TSqlTableRef> table_factor(TParserContext& ctx) {
             // optional column rename list: ( <ident_list> )
             auto cols = ctx.Stream.Next();
             if (IsOp(cols, '(')) {
-                sub->ColumnAliases = co_await ident_list(ctx);
+                sub->ColumnAliases() = co_await ident_list(ctx);
                 auto rp = ctx.Stream.Next();
                 if (!IsOp(rp, ')')) {
                     co_return Error(rp, "expected ')' after column alias list");
@@ -1638,7 +1468,7 @@ TAstTask<TSqlTableRef> table_factor(TParserContext& ctx) {
 
     ctx.Stream.Unget(token);
 
-    auto table = std::make_shared<TSqlTableName>();
+    auto table = MakeSql<TSqlTableName>();
     table->Name = co_await qualified_name(ctx);
     table->Alias = co_await opt_alias(ctx);
     co_return table;
@@ -1646,7 +1476,7 @@ TAstTask<TSqlTableRef> table_factor(TParserContext& ctx) {
 
 // <ident_list> ::= <ident> { "," <ident> }
 TAstTask<TIdentList> ident_list(TParserContext& ctx) {
-    auto list = std::make_shared<TIdentList>();
+    auto list = MakeSql<TIdentList>();
     TToken token;
     do {
         auto name = co_await ident(ctx);
@@ -1669,11 +1499,11 @@ TAstExprTask having_clause(TParserContext& ctx) {
 
 // <order_by_clause> ::= "ORDER" "BY" <order_item> { "," <order_item> }
 TAstTask<TSqlOrder> order_by_clause(TParserContext& ctx) {
-    auto order = std::make_shared<TSqlOrder>();
+    auto order = MakeSql<TSqlOrder>();
     TToken token;
     do {
         auto item = co_await order_item(ctx);
-        order->Items.emplace_back(std::move(item));
+        order->ClauseChildren.emplace_back(std::move(item));
         token = ctx.Stream.Next();
     } while (IsOp(token, ','));
     ctx.Stream.Unget(token);
@@ -1682,8 +1512,8 @@ TAstTask<TSqlOrder> order_by_clause(TParserContext& ctx) {
 
 // <order_item> ::= <expr> [ "ASC" | "DESC" ] [ "NULLS" ( "FIRST" | "LAST" ) ]
 TAstTask<TSqlOrderItem> order_item(TParserContext& ctx) {
-    auto item = std::make_shared<TSqlOrderItem>();
-    item->Expr = co_await expr(ctx);
+    auto item = MakeSql<TSqlOrderItem>();
+    item->Expr() = co_await expr(ctx);
 
     auto token = ctx.Stream.Next();
     if (IsKeyword(token, "ASC")) {
@@ -1723,12 +1553,12 @@ TAstExprTask offset_clause(TParserContext& ctx) {
 
 // <cte_def> ::= <ident> [ "(" <ident_list> ")" ] "AS" "(" <select_stmt> ")"
 TAstTask<TSqlCte> cte_def(TParserContext& ctx) {
-    auto cte = std::make_shared<TSqlCte>();
+    auto cte = MakeSql<TSqlCte>();
     cte->Name = co_await ident(ctx);
 
     auto token = ctx.Stream.Next();
     if (IsOp(token, '(')) {
-        cte->Columns = co_await ident_list(ctx);
+        cte->Columns() = co_await ident_list(ctx);
         auto rparen = ctx.Stream.Next();
         if (!IsOp(rparen, ')')) {
             co_return Error(rparen, "expected ')' after CTE column list");
@@ -1744,7 +1574,7 @@ TAstTask<TSqlCte> cte_def(TParserContext& ctx) {
     if (!IsOp(lparen, '(')) {
         co_return Error(lparen, "expected '(' before CTE query");
     }
-    cte->Query = co_await select_stmt(ctx);
+    cte->Query() = co_await select_stmt(ctx);
     auto rparen = ctx.Stream.Next();
     if (!IsOp(rparen, ')')) {
         co_return Error(rparen, "expected ')' after CTE query");
@@ -2100,15 +1930,15 @@ TAstTask<TSqlWindowSpec> window_spec(TParserContext& ctx) {
     // whole partition).
     if (!frame) {
         auto end = orderBy
-            ? std::make_shared<TSqlFrameBound>(TSqlFrameBound::EType::CurrentRow, nullptr)
-            : std::make_shared<TSqlFrameBound>(TSqlFrameBound::EType::UnboundedFollowing, nullptr);
-        frame = std::make_shared<TSqlWindowFrame>(
+            ? MakeSql<TSqlFrameBound>(TSqlFrameBound::EType::CurrentRow, nullptr)
+            : MakeSql<TSqlFrameBound>(TSqlFrameBound::EType::UnboundedFollowing, nullptr);
+        frame = MakeSql<TSqlWindowFrame>(
             TSqlWindowFrame::EType::Range,
-            std::make_shared<TSqlFrameBound>(TSqlFrameBound::EType::UnboundedPreceding, nullptr),
+            MakeSql<TSqlFrameBound>(TSqlFrameBound::EType::UnboundedPreceding, nullptr),
             std::move(end));
     }
 
-    co_return std::make_shared<TSqlWindowSpec>(
+    co_return MakeSql<TSqlWindowSpec>(
         std::move(partitionBy),
         std::move(orderBy),
         std::move(frame)
@@ -2134,10 +1964,10 @@ TAstTask<TSqlWindowFrame> window_frame(TParserContext& ctx) {
             co_return Error(andTok, "`AND' expected in window frame");
         }
         auto end = co_await frame_bound(ctx);
-        co_return std::make_shared<TSqlWindowFrame>(frameType, std::move(start), std::move(end));
+        co_return MakeSql<TSqlWindowFrame>(frameType, std::move(start), std::move(end));
     } else {
         ctx.Stream.Unget(token);
-        co_return std::make_shared<TSqlWindowFrame>(
+        co_return MakeSql<TSqlWindowFrame>(
             frameType, co_await frame_bound(ctx), nullptr
         );
     }
@@ -2148,9 +1978,9 @@ TAstTask<TSqlFrameBound> frame_bound(TParserContext& ctx) {
     if (IsWord(token, "UNBOUNDED")) {
         auto next = ctx.Stream.Next();
         if (IsWord(next, "PRECEDING")) {
-            co_return std::make_shared<TSqlFrameBound>(TSqlFrameBound::EType::UnboundedPreceding, nullptr);
+            co_return MakeSql<TSqlFrameBound>(TSqlFrameBound::EType::UnboundedPreceding, nullptr);
         } else if (IsWord(next, "FOLLOWING")) {
-            co_return std::make_shared<TSqlFrameBound>(TSqlFrameBound::EType::UnboundedFollowing, nullptr);
+            co_return MakeSql<TSqlFrameBound>(TSqlFrameBound::EType::UnboundedFollowing, nullptr);
         } else {
             ctx.Stream.Unget(next);
             ctx.Stream.Unget(token);
@@ -2158,7 +1988,7 @@ TAstTask<TSqlFrameBound> frame_bound(TParserContext& ctx) {
     } else if (IsWord(token, "CURRENT")) {
         auto next = ctx.Stream.Next();
         if (IsWord(next, "ROW")) {
-            co_return std::make_shared<TSqlFrameBound>(TSqlFrameBound::EType::CurrentRow, nullptr);
+            co_return MakeSql<TSqlFrameBound>(TSqlFrameBound::EType::CurrentRow, nullptr);
         } else {
             ctx.Stream.Unget(next);
             ctx.Stream.Unget(token);
@@ -2170,9 +2000,9 @@ TAstTask<TSqlFrameBound> frame_bound(TParserContext& ctx) {
     auto e = co_await expr(ctx);
     token = ctx.Stream.Next();
     if (IsWord(token, "PRECEDING")) {
-        co_return std::make_shared<TSqlFrameBound>(TSqlFrameBound::EType::Preceding, std::move(e));
+        co_return MakeSql<TSqlFrameBound>(TSqlFrameBound::EType::Preceding, std::move(e));
     } else if (IsWord(token, "FOLLOWING")) {
-        co_return std::make_shared<TSqlFrameBound>(TSqlFrameBound::EType::Following, std::move(e));
+        co_return MakeSql<TSqlFrameBound>(TSqlFrameBound::EType::Following, std::move(e));
     } else {
         co_return Error(token, "`PRECEDING' or `FOLLOWING' expected after expression");
     }
