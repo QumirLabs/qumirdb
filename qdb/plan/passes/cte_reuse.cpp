@@ -233,12 +233,7 @@ std::optional<TFilteredCost> FilteredCost(const TOperatorPtr& op,
         return std::nullopt;
     }
     if (auto join = TMaybeOp<TJoinOperator>(op)) {
-        // A filter below the smaller input, the build side, leaves the larger
-        // one to be read, shuffled and probed in full. These costs underrate
-        // that work next to the output's, so nothing above the join is credited.
-        const size_t larger = rows[0] > rows[1] ? 0 : 1;
-        const double out = rows[0] == rows[1]
-            ? std::min(filtered[0].Pass, filtered[1].Pass) : filtered[larger].Pass;
+        const double out = std::min(filtered[0].Pass, filtered[1].Pass);
         return TFilteredCost{
             .Cost = EstimateJoinCost(filtered[0].Cost, filtered[1].Cost,
                 filtered[0].Pass * rows[0], filtered[1].Pass * rows[1],

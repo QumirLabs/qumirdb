@@ -379,11 +379,9 @@ TEST(CteReuse, RuntimeFilterOnReferencesFavorsInline) {
     }
 }
 
-// Inlined, each reference would still scan t and probe the join in full: the
-// filter stays on the join's output when the dimension keeps half of t, and it
-// lands on the dimension, the join's build side, when the definition groups by
-// the dimension key. A spool does that work once. t stays below
-// FilteredBuildMinProbeRows, so the copy's join publishes no filter into t.
+// A filter on the join's output, or on the dimension under a GROUP BY of its key,
+// leaves the scan of t in full in each copy, so both stay spooled. t is below
+// FilteredBuildMinProbeRows, so the copy's join chains no filter into t.
 TEST(CteReuse, RuntimeFilterSparingNoFactWorkKeepsSpool) {
     auto integer = TestTypes().MakeInteger();
     NQdb::TNdvMockSource t({"o", "w"}, {integer, integer}, 999'999, {100'000, 1'000});
@@ -455,6 +453,27 @@ TEST(CteReuse, RuntimeFilterBelowWideAggregateKeepsSpool) {
         PrintPlanTreeWithCtes(text, plan);
         EXPECT_EQ(FindConsumers(plan).size(), 2u) << definitions << "\n" << text.str();
     }
+}
+
+// n3 of the #904 review: a three-aggregate GROUP BY over a narrow scan. The
+// copy keeps 0.71 of the definition with scans weighted 3 and 0.62 with 2,
+// where inlining wins; this pins the weight at 3 or more.
+TEST(CteReuse, RuntimeFilterBelowNarrowAggregateKeepsSpool) {
+    auto integer = TestTypes().MakeInteger();
+    NQdb::TNdvMockSource t({"k", "a", "g"}, std::vector<NQumir::NAst::TTypePtr>(3, integer),
+        1'000'000, {250'000, 1'000, 1'000});
+    NQdb::TNdvMockSource d({"k", "f"}, {integer, integer}, 1'000, {1'000, 100});
+    std::map<std::string, ITable*> tables = {{"t", &t}, {"d", &d}};
+    auto plan = BuildSqlPlan("WITH x AS (SELECT k, count(*) AS n, sum(a) AS sa, max(g) AS mg "
+        "FROM t GROUP BY k) SELECT d.k FROM d WHERE d.f = 1 "
+        "AND d.k IN (SELECT k FROM x) AND d.k IN (SELECT k FROM x)", tables);
+    ApplyPlanPasses(TestTypes(), plan, {
+        .EnableRuntimeFilters = true,
+        .Annotation = TestAnnotation(),
+    });
+    std::ostringstream text;
+    PrintPlanTreeWithCtes(text, plan);
+    EXPECT_EQ(FindConsumers(plan).size(), 2u) << text.str();
 }
 
 // Each definition reads the previous one twice. The reuse decision looks into a
