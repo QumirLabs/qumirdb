@@ -349,7 +349,7 @@ TOperatorKernelSpec BuildSortKernelSpec(
                 return {.Name = name, .Index = i, .Type = type};
             }
         }
-        throw std::runtime_error(operatorName + " column not found: " + name);
+        throw std::logic_error(operatorName + " column not found: " + name);
     };
 
     std::vector<TKernelSortKeySpec> sortKeys;
@@ -396,7 +396,7 @@ TOperatorKernelSpec BuildJoinKernelSpec(
                 return {.Name = name, .Index = i, .Type = fieldType};
             }
         }
-        throw std::runtime_error("join column not found: " + name);
+        throw std::logic_error("join column not found: " + name);
     };
 
     std::vector<TKernelJoinKeySpec> joinKeys;
@@ -417,7 +417,7 @@ TOperatorKernelSpec BuildJoinKernelSpec(
     NQumir::NAst::TTypePtr outputType = nullptr;
     if (type == EJoinType::LeftMark) {
         if (markerName.empty()) {
-            throw std::runtime_error("join kernel spec: left_mark needs a marker column name");
+            throw std::logic_error("join kernel spec: left_mark needs a marker column name");
         }
         // Without a nullable key column the marker is never NULL.
         const bool nullableMarker = std::ranges::any_of(joinKeys, [](const auto& key) {
@@ -436,7 +436,7 @@ TOperatorKernelSpec BuildJoinKernelSpec(
             types.MakeStruct(std::vector(rightType.Fields)),
             type);
         if (!output) {
-            throw std::runtime_error("join kernel spec: " + output.error().ToString());
+            throw std::logic_error("join kernel spec: " + output.error().ToString());
         }
         outputType = std::move(*output);
     }
@@ -473,7 +473,7 @@ TOperatorKernelSpec BuildCrossJoinKernelSpec(
         types.MakeStruct(std::vector(rightType.Fields)),
         type);
     if (!outputType) {
-        throw std::runtime_error(
+        throw std::logic_error(
             "cross join kernel spec: " + outputType.error().ToString());
     }
 

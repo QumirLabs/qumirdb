@@ -177,7 +177,7 @@ int CompareSigned(const TColumn& left, int32_t leftRow,
             return 0;
         }
     }
-    throw std::runtime_error("sort: unsupported signed key width " + std::to_string(width));
+    throw std::logic_error("sort: unsupported signed key width " + std::to_string(width));
 }
 
 int CompareUnsigned(const TColumn& left, int32_t leftRow,
@@ -193,7 +193,7 @@ int CompareUnsigned(const TColumn& left, int32_t leftRow,
         case 8:
             return CompareScalar(Load<uint64_t>(left, leftRow), Load<uint64_t>(right, rightRow));
     }
-    throw std::runtime_error("sort: unsupported unsigned key width " + std::to_string(width));
+    throw std::logic_error("sort: unsupported unsigned key width " + std::to_string(width));
 }
 
 // Dates and decimals compare as the signed integers they are stored as.
@@ -221,7 +221,7 @@ int CompareValues(const TColumn& left, int32_t leftRow,
             // Dictionary codes are not ordered: they are decoded before a sort.
             break;
     }
-    throw std::runtime_error("sort: unsupported key kind");
+    throw std::logic_error("sort: unsupported key kind");
 }
 
 bool LessByKey(const TRowStore& store, TRowId leftId, TRowId rightId,
@@ -430,7 +430,7 @@ bool TSortProcessor::TryRadixSort()
 void TSortProcessor::Add(TRowSet& rowSet)
 {
     if (Materialized_) {
-        throw std::runtime_error("sort processor is already finished");
+        throw std::logic_error("sort processor is already finished");
     }
 
     const int32_t batchIdx = Store_.PushBatch(rowSet);
@@ -448,7 +448,7 @@ void TSortProcessor::Finish()
         return;
     }
     if (!TryRadixSort()) {
-        throw std::runtime_error("sort kernel is unavailable");
+        throw std::logic_error("sort kernel is unavailable");
     }
 
     Materialized_ = true;
@@ -490,7 +490,7 @@ bool TSortProcessor::Next(TRowSet& rowSet)
         }
     }
 
-    throw std::runtime_error("sort materialize kernel is unavailable");
+    throw std::logic_error("sort materialize kernel is unavailable");
 }
 
 TMergeProcessor::TMergeProcessor(
@@ -509,7 +509,7 @@ TMergeProcessor::TMergeProcessor(
 void TMergeProcessor::Add(TRowSet& rowSet, size_t run)
 {
     if (Materialized_) {
-        throw std::runtime_error("merge processor is already finished");
+        throw std::logic_error("merge processor is already finished");
     }
     const int32_t batchIdx = Store_.PushBatch(rowSet);
     const TRowSet& batch = Store_.Batch(batchIdx);
@@ -630,7 +630,7 @@ void TTopSortProcessor::SetInstrumentation(TOperatorInstrumentation* instrumenta
 void TTopSortProcessor::Add(TRowSet& batch)
 {
     if (Materialized_) {
-        throw std::runtime_error("top-sort processor is already finished");
+        throw std::logic_error("top-sort processor is already finished");
     }
     if (Limit_ <= 0) {
         Release(&batch);
@@ -640,7 +640,7 @@ void TTopSortProcessor::Add(TRowSet& batch)
     if (!RadixKernel_.Enabled || !RadixKernel_.TopSortDispatch) {
         Release(&batch);
         batch = {};
-        throw std::runtime_error("top-sort kernel is unavailable");
+        throw std::logic_error("top-sort kernel is unavailable");
     }
 
     auto& scratch = *Scratch_;
@@ -744,7 +744,7 @@ bool TTopSortProcessor::Next(TRowSet& rowSet)
         ? RadixKernel_.NullableDispatch
         : RadixKernel_.Dispatch;
     if (!RadixKernel_.Enabled || !dispatch) {
-        throw std::runtime_error("top-sort materialize kernel is unavailable");
+        throw std::logic_error("top-sort materialize kernel is unavailable");
     }
     const int64_t produced = dispatch(
         &Scratch_->State,

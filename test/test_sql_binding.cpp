@@ -1,7 +1,10 @@
 #include "mock_source.h"
+#include "sql_plan.h"
 #include "test_types.h"
+#include "test_util.h"
 
 #include <qdb/catalog/external_module.h>
+#include <qdb/io/parquet/source.h>
 #include <qdb/plan/build.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/ops/aggregate.h>
@@ -13,6 +16,7 @@
 
 #include <qumir/parser/type.h>
 
+#include <arrow/api.h>
 #include <gtest/gtest.h>
 
 #include <sstream>
@@ -233,6 +237,32 @@ TEST(SqlBinding, FloatTypeNamesFollowPostgreSql) {
         SCOPED_TRACE(sql);
         EXPECT_FALSE(Build(sql, source));
     }
+}
+
+TEST(SqlBinding, UnsupportedSourceColumnTypeNamesTheColumn) {
+    arrow::Int64Builder ints;
+    ASSERT_TRUE(ints.Append(1).ok());
+    auto listType = arrow::list(arrow::int64());
+    arrow::ListBuilder lists(arrow::default_memory_pool(), std::make_shared<arrow::Int64Builder>(), listType);
+    ASSERT_TRUE(lists.Append().ok());
+    ASSERT_TRUE(static_cast<arrow::Int64Builder*>(lists.value_builder())->Append(1).ok());
+    TTempDir dir;
+    const auto path = (dir.Path() / "t.parquet").string();
+    WriteParquet(path, arrow::RecordBatch::Make(
+        arrow::schema({arrow::field("a", arrow::int64()), arrow::field("l", listType)}), 1,
+        {ints.Finish().ValueOrDie(), lists.Finish().ValueOrDie()}));
+    TParquetFile file(path);
+    for (const auto* sql : {
+        "SELECT a, l FROM t", "SELECT * FROM t", "SELECT a FROM t WHERE l IS NULL",
+        "SELECT a FROM t GROUP BY a, l", "SELECT a FROM t ORDER BY l",
+        "SELECT x.a FROM t AS x JOIN t AS y USING (l)",
+    }) {
+        SCOPED_TRACE(sql);
+        auto plan = TryBuildSqlPlan(sql, file);
+        ASSERT_FALSE(plan);
+        EXPECT_EQ(std::string(plan.error().what()), "column \"l\" has unsupported type LIST");
+    }
+    EXPECT_TRUE(TryBuildSqlPlan("SELECT a FROM t", file));
 }
 
 int main(int argc, char** argv) {

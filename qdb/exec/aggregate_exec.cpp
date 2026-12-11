@@ -63,7 +63,7 @@ TUnaryStreamProcess MakeSumRunsProcess(
     if (keyWidth == 0 || keyWidth > 8 || !std::has_single_bit(keyWidth) ||
         (sumWidth != 8 && sumWidth != 16))
     {
-        throw std::invalid_argument("invalid partial sum column widths");
+        throw std::logic_error("invalid partial sum column widths");
     }
     return [slot = std::move(slot), widths = std::array{keyWidth, sumWidth}](
         TRowSet& input, TUnaryStreamingKernelState&)
@@ -87,7 +87,7 @@ TUnaryStreamProcess MakeSumRunsProcess(
         };
         output.RowCount = slot->Call<TSumRunsFn>(0, &input, &output);
         if (output.RowCount < 0 || static_cast<uint64_t>(output.RowCount) > capacity) {
-            throw std::runtime_error("partial sum kernel returned an invalid row count");
+            throw std::logic_error("partial sum kernel returned an invalid row count");
         }
         Release(&input);
         input = output;
@@ -108,7 +108,7 @@ TAggregateProcessor::TAggregateProcessor(
         && (Plan_.Layout == EAggregateTableLayout::Row || Plan_.RowSwitchGroups != 0
             || Plan_.RowExpectedGroups != 0))
     {
-        throw std::invalid_argument("aggregate has no row layout");
+        throw std::logic_error("aggregate has no row layout");
     }
 }
 
@@ -120,7 +120,7 @@ TAggregateProcessor::TAggregateProcessor(
 {
     // SeedGroup inserts into the swiss table; it may move to rows later.
     if (seedGroup && Plan_.Layout == EAggregateTableLayout::Row) {
-        throw std::invalid_argument("a seeded aggregate table starts swiss");
+        throw std::logic_error("a seeded aggregate table starts swiss");
     }
     OwnSeed_ = true;
     SeedGroup_ = seedGroup;
@@ -172,7 +172,7 @@ void TAggregateProcessor::Add(TRowSet& rowSet)
 {
     TKernelHeapScope scope(StandaloneHeap_);
     if (Finished_) {
-        throw std::runtime_error("aggregate processor is already finished");
+        throw std::logic_error("aggregate processor is already finished");
     }
     EnsureInit();
     if (Dispatch(Kernels_, HashTable_.data(), &rowSet, 0, EAggregateKernelOp::Update) < 0) {
@@ -196,7 +196,7 @@ bool TAggregateProcessor::Finish(TRowSet& rowSet)
     const int64_t size = reinterpret_cast<THashTable*>(HashTable_.data())->Size;
     const int64_t finalized = Kernels_.FinishRowSet(HashTable_.data(), &rowSet);
     if (finalized != size) {
-        throw std::runtime_error("aggregate finalize returned an unexpected row count");
+        throw std::logic_error("aggregate finalize returned an unexpected row count");
     }
     if (Instrumentation_) {
         Instrumentation_->ReleaseHash(InstrumentationTable_);
@@ -252,7 +252,7 @@ void TPartialAggregateProcessor::SetInstrumentation(TOperatorInstrumentation* in
 void TPartialAggregateProcessor::Add(TRowSet& rowSet)
 {
     if (HasPending_) {
-        throw std::runtime_error("partial aggregate output was not taken");
+        throw std::logic_error("partial aggregate output was not taken");
     }
     if (PassingThrough_) {
         // The projection takes the batch over and leaves the partial states.

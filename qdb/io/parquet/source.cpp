@@ -77,6 +77,19 @@ TTypePtr ArrowFieldToQumir(NQumir::NAst::TTypeFactory& types, const std::shared_
     return type;
 }
 
+TColumnSchema ColumnSchemaOf(
+    NQumir::NAst::TTypeFactory& types, std::string_view name, const std::shared_ptr<arrow::Field>& field)
+{
+    TColumnSchema column{.Name = name, .Type = ArrowFieldToQumir(types, field)};
+    if (!column.Type) {
+        column.UnsupportedType = field->type()->name();
+        std::ranges::transform(column.UnsupportedType, column.UnsupportedType.begin(), [](unsigned char c) {
+            return static_cast<char>(std::toupper(c));
+        });
+    }
+    return column;
+}
+
 struct TBatchData {
     std::shared_ptr<arrow::RecordBatch> Batch;
     std::vector<TColumn> Columns;
@@ -725,7 +738,7 @@ void TParquetSource::SelectColumns() {
         const auto dictionary = std::ranges::find(DictionaryColumns_, name, &TDictionaryColumn::Name);
         if (leaf < 0) {
             if (dictionary != DictionaryColumns_.end()) {
-                throw std::runtime_error("parquet scan: '" + name + "' cannot be read as dictionary codes");
+                throw std::logic_error("parquet scan: '" + name + "' cannot be read as dictionary codes");
             }
             continue;
         }
@@ -799,10 +812,8 @@ TSchema TParquetSource::Schema(NQumir::NAst::TTypeFactory& types) const {
     TSchema schema;
     schema.Columns.reserve(SelectedColumns_.size() + (RowIdRequested() ? 1 : 0));
     for (const int field : SelectedColumns_) {
-        schema.Columns.push_back({
-            .Name = File_->FileNames[static_cast<size_t>(field)],
-            .Type = ArrowFieldToQumir(types, File_->FileSchema->field(field)),
-        });
+        schema.Columns.push_back(ColumnSchemaOf(
+            types, File_->FileNames[static_cast<size_t>(field)], File_->FileSchema->field(field)));
     }
     if (RowIdRequested()) {
         schema.Columns.push_back({
@@ -1049,10 +1060,8 @@ TSchema TParquetFile::Schema(NQumir::NAst::TTypeFactory& types) const
     TSchema schema;
     schema.Columns.reserve(Data_->FileNames.size());
     for (size_t field = 0; field < Data_->FileNames.size(); ++field) {
-        schema.Columns.push_back({
-            .Name = Data_->FileNames[field],
-            .Type = ArrowFieldToQumir(types, Data_->FileSchema->field(static_cast<int>(field))),
-        });
+        schema.Columns.push_back(ColumnSchemaOf(
+            types, Data_->FileNames[field], Data_->FileSchema->field(static_cast<int>(field))));
     }
     return schema;
 }
@@ -1378,7 +1387,7 @@ bool TParquetSource::Next(TRowSet& rowSet) {
             }
         }
         if (remaining != 0) {
-            throw std::runtime_error(
+            throw std::logic_error(
                 "parquet source row-group metadata ended before the batch");
         }
         auto rowIdArray = rowIds.Finish();

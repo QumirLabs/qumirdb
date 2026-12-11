@@ -2197,11 +2197,11 @@ TKernelCompiler::TFilterDispatch TKernelCompiler::CompileFilter(
     using namespace NQumir::NAst;
 
     if (spec.InputSchemas.empty() || spec.Expressions.empty()) {
-        throw std::runtime_error("filter kernel spec is incomplete");
+        throw std::logic_error("filter kernel spec is incomplete");
     }
     auto inputType = TMaybeType<TStructType>(spec.InputSchemas[0]);
     if (!inputType) {
-        throw std::runtime_error("filter kernel input must have TStructType");
+        throw std::logic_error("filter kernel input must have TStructType");
     }
     const auto& fields = inputType.Cast()->Fields;
     const auto& predicate = spec.Expressions[0];
@@ -2256,15 +2256,15 @@ TKernelCompiler::TProjectDispatch TKernelCompiler::CompileProject(
     using namespace NQumir::NAst;
 
     if (spec.InputSchemas.empty()) {
-        throw std::runtime_error("project kernel spec is missing input schema");
+        throw std::logic_error("project kernel spec is missing input schema");
     }
     auto inputType = TMaybeType<TStructType>(spec.InputSchemas[0]);
     if (!inputType) {
-        throw std::runtime_error("project kernel input must have TStructType");
+        throw std::logic_error("project kernel input must have TStructType");
     }
     auto outputType = TMaybeType<TStructType>(spec.OutputSchema);
     if (!outputType) {
-        throw std::runtime_error("project kernel output must have TStructType");
+        throw std::logic_error("project kernel output must have TStructType");
     }
     const auto& fields = inputType.Cast()->Fields;
     std::vector<NQumir::NAst::TTypePtr> computedTypes;

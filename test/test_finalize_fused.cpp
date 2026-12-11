@@ -187,7 +187,7 @@ TEST(FinalizeFused, RejectsTwoTypesOfOneName) {
   EXPECT_THROW(
       NQdb::BuildFusedProgram(
           std::span<NQdb::TGeneratedKernel *const>(kernels.data(), kernels.size())),
-      std::runtime_error);
+      std::logic_error);
 }
 
 TEST(FinalizeFused,

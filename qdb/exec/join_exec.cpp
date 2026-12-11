@@ -49,7 +49,7 @@ TInnerJoinProcessor::TInnerJoinProcessor(
 {
     // Its markers need the complete right side; no input order is wired yet.
     if (JoinType_ == EJoinType::LeftMark) {
-        throw std::runtime_error("left_mark join is not supported by the join processor yet");
+        throw std::logic_error("left_mark join is not supported by the join processor yet");
     }
 }
 
@@ -583,7 +583,7 @@ TCrossJoinProcessor::TCrossJoinProcessor(
 {
     // The nested-loop kernel has no marker emission.
     if (JoinType_ == EJoinType::LeftMark) {
-        throw std::runtime_error("left_mark join is not supported by the nested-loop join processor");
+        throw std::logic_error("left_mark join is not supported by the nested-loop join processor");
     }
 }
 

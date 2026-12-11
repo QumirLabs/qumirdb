@@ -247,7 +247,7 @@ TEST(ParquetRowReaderTest, ReadsSelectedPagesInLocatorOrder) {
 
     EXPECT_THROW(
         TParquetRowReader(fileReader, std::vector<std::string>{"missing"}),
-        std::invalid_argument);
+        std::logic_error);
 }
 
 // DECIMAL is stored as INT32/INT64 or as big-endian FIXED_LEN_BYTE_ARRAY; the

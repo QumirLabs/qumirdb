@@ -65,11 +65,11 @@ std::expected<TTypePtr, std::string> BuildDecimal(TTypeFactory& types, TArgs arg
     if (!precision || !scale) {
         return std::unexpected("DECIMAL precision and scale must be integers");
     }
-    try {
-        return MakeDecimalType(types, {.Precision = *precision, .Scale = *scale});
-    } catch (const std::invalid_argument& e) {
-        return std::unexpected(e.what());
+    const TDecimalSpec spec{.Precision = *precision, .Scale = *scale};
+    if (auto valid = ValidateDecimalSpec(spec); !valid) {
+        return std::unexpected(valid.error().what());
     }
+    return MakeDecimalType(types, spec);
 }
 
 const NCore::TTypeParserMap& TypeParsers() {

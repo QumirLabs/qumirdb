@@ -2082,13 +2082,13 @@ TKernelIndex BuildKernelIndex(
     std::span<const TKernelArtifacts> artifacts)
 {
     if (kernels.size() != artifacts.size()) {
-        throw std::runtime_error("exec codec: kernel/artifact count mismatch");
+        throw std::logic_error("exec codec: kernel/artifact count mismatch");
     }
     TKernelIndex index;
     for (const auto& node : plan.Nodes) {
         for (const auto kernelIndex : node.KernelIndexes) {
             if (kernelIndex >= kernels.size()) {
-                throw std::runtime_error("exec codec: invalid bound kernel index");
+                throw std::logic_error("exec codec: invalid bound kernel index");
             }
             index[node.StageId].push_back(
                 {&kernels[kernelIndex], &artifacts[kernelIndex]});
@@ -2172,19 +2172,17 @@ llvm::json::Array RegexesJson(const TKernelRef& ref) {
 // Builds a sort stage body from the operator's lowered wasm kernel. Browser
 // sort/top-sort stages do not have a JS comparison fallback; an unavailable
 // kernel is a plan/export error.
-std::optional<llvm::json::Object> BuildSortStageJson(
+std::expected<llvm::json::Object, NQumir::TError> BuildSortStageJson(
     const std::vector<NQdb::TSortKey>& sortKeys,
     const NQumir::NAst::TStructType& inputStruct,
     const TKernelIndex& kernels,
     NQdb::TExecStageId execStageId,
     bool embedWasm,
-    bool topSort,
-    std::string& error)
+    bool topSort)
 {
     const char* stageName = topSort ? "top-sort" : "sort";
     if (!embedWasm) {
-        error = std::string(stageName) + " stage requires embedded wasm kernel";
-        return std::nullopt;
+        return std::unexpected(NQumir::TError(std::string(stageName) + " stage requires embedded wasm kernel"));
     }
 
     bool anyNullableKey = false;
@@ -2197,9 +2195,8 @@ std::optional<llvm::json::Object> BuildSortStageJson(
             }
         }
         if (index < 0) {
-            error = std::string(stageName) +
-                " key references an unknown column: " + key.Column;
-            return std::nullopt;
+            return std::unexpected(NQumir::TError(std::string(stageName) +
+                " key references an unknown column: " + key.Column));
         }
         anyNullableKey = anyNullableKey ||
             NQdb::IsNullableType(inputStruct.Fields[index].second);
@@ -2211,12 +2208,10 @@ std::optional<llvm::json::Object> BuildSortStageJson(
             kernels, execStageId,
             anyNullableKey ? "sort.run.nullable.fused" : "sort.run.fused");
     if (!wasmKernel) {
-        error = std::string(stageName) + " kernel was not generated";
-        return std::nullopt;
+        return std::unexpected(NQumir::TError(std::string(stageName) + " kernel was not generated"));
     }
     if (!HasEntrypoint(*wasmKernel, topSort ? "qdb_top_sort_update" : "qdb_sort_run")) {
-        error = std::string(stageName) + " kernel failed to compile to wasm";
-        return std::nullopt;
+        return std::unexpected(NQumir::TError(std::string(stageName) + " kernel failed to compile to wasm"));
     }
 
     llvm::json::Array keys;
@@ -2243,29 +2238,25 @@ std::optional<llvm::json::Object> BuildSortStageJson(
     return stage;
 }
 
-std::optional<llvm::json::Object> BuildWindowStageJson(
+std::expected<llvm::json::Object, NQumir::TError> BuildWindowStageJson(
     NQdb::TWindowOperator& window,
     const NQumir::NAst::TStructType& inputStruct,
     const NQumir::NAst::TStructType& outputStruct,
     const TKernelIndex& kernels,
     NQdb::TExecStageId execStageId,
-    bool embedWasm,
-    std::string& error)
+    bool embedWasm)
 {
     if (!embedWasm) {
-        error = "window stage requires embedded wasm kernel";
-        return std::nullopt;
+        return std::unexpected(NQumir::TError("window stage requires embedded wasm kernel"));
     }
 
     const auto* wasmKernel = FindKernel(
         kernels, execStageId, "window.run.fused");
     if (!wasmKernel) {
-        error = "window kernel was not generated";
-        return std::nullopt;
+        return std::unexpected(NQumir::TError("window kernel was not generated"));
     }
     if (!HasEntrypoint(*wasmKernel, "qdb_window_run")) {
-        error = "window kernel failed to compile to wasm";
-        return std::nullopt;
+        return std::unexpected(NQumir::TError("window kernel failed to compile to wasm"));
     }
 
     std::vector<NQdb::TSortKey> sortKeys;
@@ -2277,8 +2268,7 @@ std::optional<llvm::json::Object> BuildWindowStageJson(
         sortKeys.push_back(order);
     }
     if (sortKeys.size() != wasmKernel->Kernel->SortKeys.size()) {
-        error = "window sort key metadata is unavailable";
-        return std::nullopt;
+        return std::unexpected(NQumir::TError("window sort key metadata is unavailable"));
     }
 
     // The nullable radix needs a 257th bucket for the segregated NULL rows, as in
@@ -2335,7 +2325,7 @@ struct TExecPlanCodec {
         if (input >= node.Inputs.size() ||
             node.Inputs[input] >= Plan.Nodes.size())
         {
-            throw std::runtime_error("exec codec: invalid typed-plan input");
+            throw std::logic_error("exec codec: invalid typed-plan input");
         }
         return Plan.Nodes[node.Inputs[input]];
     }
@@ -2686,12 +2676,11 @@ struct TExecPlanCodec {
                     Input(node, 0).OutputType);
                 auto* output = static_cast<const TStructType*>(
                     node.OutputType);
-                std::string error;
                 auto encoded = BuildWindowStageJson(
                     *window, *input, *output, Kernels, node.StageId,
-                    EmbedWasm, error);
+                    EmbedWasm);
                 if (!encoded) {
-                    Unsupported = UnsupportedExec(std::move(error));
+                    Unsupported = UnsupportedExec(encoded.error().what());
                     return;
                 }
                 encoded->insert({"kind", "window"});
@@ -2705,15 +2694,14 @@ struct TExecPlanCodec {
                     node.Kind == NQdb::EExecPlanNodeKind::TopSort;
                 auto* input = static_cast<const TStructType*>(
                     Input(node, 0).OutputType);
-                std::string error;
                 if (top) {
                     auto* sort = static_cast<const NQdb::TTopSortOperator*>(
                         node.Operator);
                     auto encoded = BuildSortStageJson(
                         sort->Keys(), *input, Kernels, node.StageId,
-                        EmbedWasm, true, error);
+                        EmbedWasm, true);
                     if (!encoded) {
-                        Unsupported = UnsupportedExec(std::move(error));
+                        Unsupported = UnsupportedExec(encoded.error().what());
                         return;
                     }
                     encoded->insert({"kind", "top-sort"});
@@ -2727,9 +2715,9 @@ struct TExecPlanCodec {
                     node.Operator);
                 auto encoded = BuildSortStageJson(
                     sort->Keys(), *input, Kernels, node.StageId,
-                    EmbedWasm, false, error);
+                    EmbedWasm, false);
                 if (!encoded) {
-                    Unsupported = UnsupportedExec(std::move(error));
+                    Unsupported = UnsupportedExec(encoded.error().what());
                     return;
                 }
                 encoded->insert({"kind", "sort"});

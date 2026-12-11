@@ -82,7 +82,7 @@ auto CallEntry(const TRuntimeContext& context, EEntry entry, TArgs... args) {
 
 void CheckKernels(const std::shared_ptr<TRuntimeContext>& context) {
     if (!context || !context->RuntimeFilterKernels) {
-        throw std::invalid_argument("runtime filter requires the runtime-filter kernel");
+        throw std::logic_error("runtime filter requires the runtime-filter kernel");
     }
 }
 
@@ -109,7 +109,7 @@ size_t SelectedRows(size_t rows, std::span<const uint8_t> selection) {
 
 void CheckBatchSizes(size_t rows, size_t output, size_t selection) {
     if (rows != output || (selection != 0 && selection != rows)) {
-        throw std::invalid_argument("runtime filter batch size mismatch");
+        throw std::logic_error("runtime filter batch size mismatch");
     }
 }
 
@@ -169,7 +169,7 @@ TRuntimeFilterBuilder::TRuntimeFilterBuilder(std::shared_ptr<TRuntimeContext> ru
 {
     CheckKernels(RuntimeContext_);
     if (!Bloom_) {
-        throw std::invalid_argument("runtime filter builder requires a Bloom filter");
+        throw std::logic_error("runtime filter builder requires a Bloom filter");
     }
     State_.MaxKeys = static_cast<int64_t>(maxKeys);
 }
@@ -269,7 +269,7 @@ TRuntimeFilter::TRuntimeFilter(std::shared_ptr<TRuntimeContext> runtimeContext,
 
 void TRuntimeFilter::SetProducerCount(size_t producers) {
     if (!producers || NextPartial_.load(std::memory_order_relaxed) != 0 || Ready()) {
-        throw std::invalid_argument("runtime filter producers must be configured before execution");
+        throw std::logic_error("runtime filter producers must be configured before execution");
     }
     Partials_.resize(producers);
     PendingProducers_.store(producers, std::memory_order_relaxed);

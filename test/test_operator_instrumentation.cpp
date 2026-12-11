@@ -105,11 +105,11 @@ TEST(OperatorInstrumentation, ResolvesLogicalAndPhysicalColumnWidths) {
         EXPECT_EQ(layouts[i].Width, expected[i].first) << i;
         EXPECT_EQ(layouts[i].Bitmap, expected[i].second) << i;
     }
-    EXPECT_THROW(RowLayouts(TestTypes().MakeInteger(TIntegerType::I32)), std::runtime_error);
+    EXPECT_THROW(RowLayouts(TestTypes().MakeInteger(TIntegerType::I32)), std::logic_error);
     auto unsupported = TestTypes().MakeStruct(std::vector<std::pair<std::string, TTypePtr>>{
         {"bad", TestTypes().MakeStruct(std::vector<std::pair<std::string, TTypePtr>>{})},
     });
-    EXPECT_THROW(RowLayouts(unsupported), std::runtime_error);
+    EXPECT_THROW(RowLayouts(unsupported), std::logic_error);
 }
 
 TEST(OperatorInstrumentation, RowLayoutsUnwrapNamedNullableChains) {

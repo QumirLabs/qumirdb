@@ -28,7 +28,7 @@ TRowJoinProcessor::TRowJoinProcessor(
     , ProbeHoldBytes_(probeHoldBytes)
 {
     if (BuildSide_ == EJoinBuildSide::Auto) {
-        throw std::runtime_error("row join requires a fixed build side");
+        throw std::logic_error("row join requires a fixed build side");
     }
 }
 

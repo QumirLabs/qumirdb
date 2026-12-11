@@ -73,7 +73,7 @@ TWindowProcessor::TWindowProcessor(
     , RangeKernel_(std::move(rangeKernel))
 {
     if (KeyColumns_.size() != Keys_.size()) {
-        throw std::runtime_error("window: key column mismatch");
+        throw std::logic_error("window: key column mismatch");
     }
     // The nullable radix (used when any key is nullable) needs a 257th bucket
     // for the segregated NULL rows.
@@ -104,7 +104,7 @@ TWindowProcessor::TWindowProcessor(
 void TWindowProcessor::Add(TRowSet& rowSet)
 {
     if (Emitted_) {
-        throw std::runtime_error("window processor is already finished");
+        throw std::logic_error("window processor is already finished");
     }
     const int32_t batchIdx = Store_.PushBatch(rowSet);
     for (int32_t row = 0; row < rowSet.RowCount; ++row) {
@@ -159,7 +159,7 @@ bool TWindowProcessor::Next(TRowSet& rowSet)
         return false;
     }
     if (!Kernel_.Enabled || !Kernel_.Dispatch) {
-        throw std::runtime_error("window kernel is unavailable");
+        throw std::logic_error("window kernel is unavailable");
     }
     std::vector<TRowId> work(Rows_.size() * RadixWorkStride(KeyColumns_));
 
@@ -281,7 +281,7 @@ TWindowRouteProcessor::~TWindowRouteProcessor()
 void TWindowRouteProcessor::AddSample(TRowSet& rowSet)
 {
     if (Picked_) {
-        throw std::runtime_error("window route: sample after the first routed batch");
+        throw std::logic_error("window route: sample after the first routed batch");
     }
     Store_.push_back(rowSet);
     ++SampleBatches_;
