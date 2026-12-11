@@ -106,7 +106,7 @@ NKernel::TOperatorKernelSpec FilterSpec()
     return NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), KeyValueType(), Parse("(&& (> v 2) (!= k 4))"));
 }
 
-std::vector<uint8_t> RunFilter(const TStageKernel& kernel)
+std::vector<uint8_t> RunFilter(const TGeneratedKernel& kernel)
 {
     TKeyValueBatch batch{.Keys = {1, 2, 3, 4, 5}, .Values = {5, 1, 3, 9, 2}};
     return NTest::FilterSelection(kernel, batch.RowSet());
@@ -457,10 +457,10 @@ TEST(KernelImage, FilterRoundTrip)
     NKernel::TQueryModules modules(TestTypes(), TestModuleBase());
     const auto bytes = SerializeKernelImage(CompileKernelImage(kernels, modules));
     ASSERT_EQ(kernels.size(), 1u);
-    EXPECT_EQ(kernels[kernel.Kernel].Slot, kernel.Slot);
+    EXPECT_EQ(kernels[kernel.Index].Slot, kernel.Slot);
     // Load through the recorded kernel index, as a deserialized graph would.
     std::vector<std::shared_ptr<TKernelSlot>> slots(kernels.size());
-    slots[kernel.Kernel] = kernel.Slot;
+    slots[kernel.Index] = kernel.Slot;
     LoadKernelImage(DeserializeKernelImage(bytes), slots);
 
     EXPECT_EQ(kernel.Slot->Runner, nullptr);
@@ -475,14 +475,14 @@ TEST(KernelImage, FilterDispatchRecordsKernelIndex)
     auto first = compiler.CompileFilter(FilterSpec());
     auto second = compiler.CompileFilter(FilterSpec());
 
-    EXPECT_EQ(first.Kernel, 0u);
-    EXPECT_EQ(second.Kernel, 1u);
+    EXPECT_EQ(first.Index, 0u);
+    EXPECT_EQ(second.Index, 1u);
     ASSERT_EQ(kernels.size(), 2u);
-    EXPECT_EQ(kernels[first.Kernel].Slot, first.Slot);
-    EXPECT_EQ(kernels[second.Kernel].Slot, second.Slot);
+    EXPECT_EQ(kernels[first.Index].Slot, first.Slot);
+    EXPECT_EQ(kernels[second.Index].Slot, second.Slot);
 
     TKernelCompiler unsunk({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    EXPECT_EQ(unsunk.CompileFilter(FilterSpec()).Kernel, 0u);
+    EXPECT_EQ(unsunk.CompileFilter(FilterSpec()).Index, 0u);
 }
 
 TEST(KernelImage, ProjectAndAggregateHashBindFromImageSlots)
@@ -806,12 +806,12 @@ TEST(KernelImage, RuntimeFilterKernelBindsFromImageSlot)
     compiler.CompileFilter(FilterSpec());
     auto filter = compiler.CompileRuntimeFilter();
     ASSERT_EQ(kernels.size(), 2u);
-    EXPECT_EQ(filter.Kernel, 1u);
-    EXPECT_EQ(kernels[filter.Kernel].Slot, filter.Slot);
+    EXPECT_EQ(filter.Index, 1u);
+    EXPECT_EQ(kernels[filter.Index].Slot, filter.Slot);
 
     auto slots = LoadImageSlots(kernels);
-    auto context = MakeRuntimeContext({}, slots[filter.Kernel]);
-    EXPECT_EQ(context->RuntimeFilterKernels, slots[filter.Kernel]);
+    auto context = MakeRuntimeContext({}, slots[filter.Index]);
+    EXPECT_EQ(context->RuntimeFilterKernels, slots[filter.Index]);
     EXPECT_EQ(context->RuntimeFilterKernels->Fns.size(), RuntimeFilterKernelEntrypoints.size());
 }
 

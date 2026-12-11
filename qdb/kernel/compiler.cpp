@@ -2159,7 +2159,7 @@ NQumir::NAst::TExprPtr BuildTopSortMergeProgramAst(
     return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(programStmts));
 }
 
-TRuntimeFilterKernel TKernelCompiler::CompileRuntimeFilter() {
+TGeneratedKernel TKernelCompiler::CompileRuntimeFilter() {
     using namespace NQumir::NAst;
     // Type declarations go first, as in a source file.
     std::vector<TExprPtr> programStmts;
@@ -2188,10 +2188,10 @@ TRuntimeFilterKernel TKernelCompiler::CompileRuntimeFilter() {
         std::move(ast));
     FinishKernelDiagnostics(Diagnostics_);
 
-    return {.Slot = kernel.Slot, .Kernel = kernel.Index};
+    return kernel;
 }
 
-TStageKernel TKernelCompiler::CompileFilter(
+TGeneratedKernel TKernelCompiler::CompileFilter(
     const NKernel::TOperatorKernelSpec& spec)
 {
     auto& types = *Types_;
@@ -2238,7 +2238,7 @@ TStageKernel TKernelCompiler::CompileFilter(
         NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(program)));
     FinishKernelDiagnostics(Diagnostics_);
 
-    return {.Slot = kernel.Slot, .Kernel = kernel.Index};
+    return kernel;
 }
 
 TKernelCompiler::TProjectDispatch TKernelCompiler::CompileProject(

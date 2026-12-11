@@ -14,7 +14,7 @@ namespace NQdb::NTest {
 // Runs one batch through a stage kernel as TKernelTask does: the batch is lent
 // for the call. Returns the output, RowCount 0 for none; Release frees it.
 inline TRowSet ExecuteStageKernel(
-    const TStageKernel& kernel,
+    const TGeneratedKernel& kernel,
     TRowSet input,
     const std::vector<int64_t>& words = {-1})
 {
@@ -33,7 +33,7 @@ inline TRowSet ExecuteStageKernel(
 
 // The selection a filter kernel computes over the rows input.Selection selects.
 // The input stays the caller's: the kernel takes an unowned copy.
-inline std::vector<uint8_t> FilterSelection(const TStageKernel& kernel, TRowSet input)
+inline std::vector<uint8_t> FilterSelection(const TGeneratedKernel& kernel, TRowSet input)
 {
     input.Destroy = nullptr;
     auto output = ExecuteStageKernel(kernel, input);
