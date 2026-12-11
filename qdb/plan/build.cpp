@@ -1244,35 +1244,34 @@ std::expected<TRelation, TError> DecorrelateExists(
     return JoinRelations(types, std::move(left), std::move(*right), {}, type, std::move(residual));
 }
 
-// Two references to one built plan, which the optimizer inlines or spools like a
-// CTE referenced twice.
-std::pair<TRelation, TRelation> ShareRelation(NQumir::NAst::TTypeFactory& types, TRelation relation) {
-    auto definition = std::make_shared<TCteDefinition>();
-    definition->OutputType = relation.Plan->OutputColumns();
-    definition->Plan = std::move(relation.Plan);
-    TRelation first{.Plan = NQumir::MakeIntrusive<TCteRef>(types, definition), .Labels = relation.Labels};
-    TRelation second{.Plan = NQumir::MakeIntrusive<TCteRef>(types, definition), .Labels = std::move(relation.Labels)};
-    return {std::move(first), std::move(second)};
-}
-
-// Whether `operand IN (list)` can be NULL: the operand or the list column is
-// nullable. Otherwise IN is TRUE or FALSE and a match decides it.
-std::expected<bool, TError> InMayBeNull(
+// When `operand IN (list)` can be NULL, the operand or the list column being
+// nullable, `list` becomes one of two references to its plan, which the optimizer
+// inlines or spools like a CTE referenced twice; the other one is returned for the
+// counts. Otherwise IN is TRUE or FALSE, a match decides it, and none is returned.
+std::expected<std::optional<TRelation>, TError> ShareNullableInList(
     NQumir::NAst::TTypeFactory& types,
     const NAst::TExprPtr& operand,
     const TRelation& node,
-    const TRelation& list,
+    TRelation& list,
     const TBuildContext& context)
 {
-    if (IsNullableType(list.Plan->OutputColumns()->Fields.front().second)) {
-        return true;
+    bool nullable = IsNullableType(list.Plan->OutputColumns()->Fields.front().second);
+    if (!nullable) {
+        try {
+            nullable = IsNullableType(NKernel::AnnotateExprType(
+                types, operand, *node.Plan->OutputColumns(), context.Annotation));
+        } catch (const TError& error) {
+            return std::unexpected(error);
+        }
     }
-    try {
-        return IsNullableType(NKernel::AnnotateExprType(
-            types, operand, *node.Plan->OutputColumns(), context.Annotation));
-    } catch (const TError& error) {
-        return std::unexpected(error);
+    if (!nullable) {
+        return std::nullopt;
     }
+    auto definition = std::make_shared<TCteDefinition>();
+    definition->OutputType = list.Plan->OutputColumns();
+    definition->Plan = std::move(list.Plan);
+    list.Plan = NQumir::MakeIntrusive<TCteRef>(types, definition);
+    return TRelation{.Plan = NQumir::MakeIntrusive<TCteRef>(types, definition), .Labels = list.Labels};
 }
 
 // Joins the row and non-NULL counts of a one-column `list` onto `node` (a global
@@ -1348,15 +1347,11 @@ std::expected<TRelation, TError> DecorrelateIn(
     // operand or list holds a NULL, unless the list is empty.
     std::optional<TRelation> counted;
     if (type == EJoinType::LeftAnti) {
-        auto nullable = InMayBeNull(types, subquery.Operand, left, *right, context);
-        if (!nullable) {
-            return std::unexpected(nullable.error());
+        auto shared = ShareNullableInList(types, subquery.Operand, left, *right, context);
+        if (!shared) {
+            return std::unexpected(shared.error());
         }
-        if (*nullable) {
-            auto [list, second] = ShareRelation(types, std::move(*right));
-            right = std::move(list);
-            counted = std::move(second);
-        }
+        counted = std::move(*shared);
     }
     // Rename the subquery's output to a synthetic name so the residual's two sides
     // never share a name: otherwise `x IN (SELECT x ...)` yields `x == x`, which
@@ -1929,9 +1924,11 @@ NAst::TExprPtr RestoreCorrelatedCount(
 // The scalar and IN subqueries extracted from the expressions of one SELECT, whose
 // columns are numbered apart. The parser shares the operand of BETWEEN or of a
 // simple CASE between its comparisons, so each subquery is extracted once and
-// referenced by all of them; all of them read its value.
+// referenced by all of them.
 struct TExtractedSubqueries {
     int Counter = 0;
+    // Keyed by the node alone: a shared node sits only under comparisons, which read
+    // its value, so a truth-only marker is never reused where the value is read.
     std::unordered_map<const NSql::TSubqueryExpr*, NAst::TExprPtr> Columns;
 };
 
@@ -1997,15 +1994,11 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
             // matters, the marker is exact.
             std::optional<TRelation> counted;
             if (!truthOnly) {
-                auto nullable = InMayBeNull(types, scalar->Operand, node, *plan, context);
-                if (!nullable) {
-                    return std::unexpected(nullable.error());
+                auto shared = ShareNullableInList(types, scalar->Operand, node, *plan, context);
+                if (!shared) {
+                    return std::unexpected(shared.error());
                 }
-                if (*nullable) {
-                    auto [list, second] = ShareRelation(types, std::move(*plan));
-                    plan = std::move(list);
-                    counted = std::move(second);
-                }
+                counted = std::move(*shared);
             }
             auto right = SubqueryOutputs(
                 types, node, std::move(*plan), {"__in_mark_" + std::to_string(extracted.Counter++) + "__"}, context);
