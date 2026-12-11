@@ -21,19 +21,27 @@ async function run(context, base, preset = SCHEDULER_PRESETS.single) {
     test,
     rows: result.rows.length,
     stages: result.operator_instrumentation.stages,
+    nodes: browserExec(exported.bundle).nodes,
     instrumentation: result.operator_instrumentation,
   };
 }
 
 const stageOf = (stages, kind) => stages.find(stage => stage.kind === kind);
 
+// Every kernel ABI stage has kind "kernel": the exported label names its operator.
+function kernelOf(stages, nodes, operator) {
+  const kernels = nodes.filter(node => node.kind === 'kernel' && node.label.startsWith(`${operator} `));
+  assert.equal(kernels.length, 1, `${operator} kernel stages`);
+  return stages.find(stage => stage.stage_id === (kernels[0].stageId ?? kernels[0].id));
+}
+
 // NULL and empty strings carry no payload; a two-byte UTF-8 letter counts twice.
 async function stringPayload(context) {
-  const { stages } = await run(context, 'operators/filter_strings');
+  const { stages, nodes } = await run(context, 'operators/filter_strings');
   assert.equal(stageOf(stages, 'source').rows_out, 4);
   assert.equal(stageOf(stages, 'source').bytes_out, 37);
-  assert.equal(stageOf(stages, 'kernel').rows_out, 3);
-  assert.equal(stageOf(stages, 'kernel').bytes_out, 28);
+  assert.equal(kernelOf(stages, nodes, 'filter').rows_out, 3);
+  assert.equal(kernelOf(stages, nodes, 'filter').bytes_out, 28);
 }
 
 async function residualSemiJoin(context) {
@@ -60,8 +68,8 @@ async function outerJoin(context, name, mode) {
 const OUTER_JOINS = ['left_outer_join', 'left_outer_residual', 'right_outer_join', 'right_outer_residual', 'full_outer_residual'];
 
 const OPERATORS = {
-  filter_project(stages) {
-    const filter = stageOf(stages, 'kernel');
+  filter_project(stages, nodes) {
+    const filter = kernelOf(stages, nodes, 'filter');
     assert.equal(filter.rows_in, 4);
     assert.equal(filter.rows_out, 3);
     assert.equal(filter.bytes_in, 64);
@@ -91,7 +99,7 @@ const OPERATORS = {
 };
 
 async function operator(context, name) {
-  const { test, stages, instrumentation } = await run(context, `operators/${name}`);
+  const { test, stages, nodes, instrumentation } = await run(context, `operators/${name}`);
   assert.equal(instrumentation.schema_version, 1);
   assert.equal(instrumentation.bytes, 'logical_nonnull_payload');
   for (const stage of stages) {
@@ -99,7 +107,7 @@ async function operator(context, name) {
     assert.ok(stage.task_elapsed_seconds >= 0);
     assert.ok(stage.bytes_out >= 0);
   }
-  const sourceRows = OPERATORS[name](stages);
+  const sourceRows = OPERATORS[name](stages, nodes);
   assert.equal(stages.filter(stage => stage.kind === 'source')
     .reduce((sum, stage) => sum + stage.rows_out, 0), sourceRows);
   // Without the option the plan carries no instrumentation fields.
