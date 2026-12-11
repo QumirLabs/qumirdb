@@ -53,14 +53,14 @@ struct TFormatSpec {
 //   escape                    enable CSV quoting/escaping
 //
 // Examples: <escape>csv   <separator=|>csv   <separator=|,escape>csv
-TFormatSpec ParseFormat(const std::string& spec) {
+std::expected<TFormatSpec, NQumir::TError> ParseFormat(const std::string& spec) {
     TFormatSpec result;
     bool explicitEscape = false;
 
     if (spec.starts_with('<')) {
         auto close = spec.find('>');
         if (close == std::string::npos) {
-            throw std::invalid_argument("unclosed '<' in format spec");
+            return std::unexpected(NQumir::TError("unclosed '<' in format spec"));
         }
         std::string attrs = spec.substr(1, close - 1);
         result.Name = spec.substr(close + 1);
@@ -76,14 +76,14 @@ TFormatSpec ParseFormat(const std::string& spec) {
                 std::string val = attr.substr(eq + 1);
                 if (key == "separator") {
                     if (val.size() != 1) {
-                        throw std::invalid_argument("separator must be a single character");
+                        return std::unexpected(NQumir::TError("separator must be a single character"));
                     }
                     result.Separator = val[0];
                 } else {
-                    throw std::invalid_argument("unknown format attribute: " + key);
+                    return std::unexpected(NQumir::TError("unknown format attribute: " + key));
                 }
             } else {
-                throw std::invalid_argument("unknown format attribute: " + attr);
+                return std::unexpected(NQumir::TError("unknown format attribute: " + attr));
             }
         }
     } else {
@@ -91,7 +91,7 @@ TFormatSpec ParseFormat(const std::string& spec) {
     }
 
     if (result.Name != "console" && result.Name != "csv" && result.Name != "null") {
-        throw std::invalid_argument("unknown format: " + result.Name);
+        return std::unexpected(NQumir::TError("unknown format: " + result.Name));
     }
     if (result.Name == "csv" && !explicitEscape) {
         result.NoEscape = true;
@@ -585,12 +585,12 @@ int main(int argc, char** argv) {
                 std::cerr << "--format requires an argument\n";
                 return 1;
             }
-            try {
-                config.Format = ParseFormat(argv[++i]);
-            } catch (const std::invalid_argument& e) {
-                std::cerr << "Invalid format spec: " << e.what() << "\n";
+            auto format = ParseFormat(argv[++i]);
+            if (!format) {
+                std::cerr << "Invalid format spec: " << format.error().what() << "\n";
                 return 1;
             }
+            config.Format = std::move(*format);
         } else if (!std::strcmp(argv[i], "--config")) {
             if (i + 1 >= argc) {
                 std::cerr << "--config requires a path\n";
