@@ -161,8 +161,12 @@ foreach(library IN LISTS QDB_STATE_LIBRARIES)
     # Only the library's own top-level functions stay global: qumirdb.oz brings the
     # `used` wasm helper __multi3, with a non-standard ABI, and generic instances.
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${library})
-    file(STRINGS ${library} functions REGEX "^  \\(fun [A-Za-z0-9_]+")
-    list(TRANSFORM functions REPLACE "^  \\(fun ([A-Za-z0-9_]+).*" "--export;\\1")
+    file(STRINGS ${library} functions REGEX "^[ \t]*\\(fun[ \t]+[A-Za-z0-9_]+")
+    if(NOT functions)
+        # qumirc without --export would export everything, __multi3 included.
+        message(FATAL_ERROR "kernel/state/${name}.oz: no (fun <name> ...) to export")
+    endif()
+    list(TRANSFORM functions REPLACE "^[ \t]*\\(fun[ \t]+([A-Za-z0-9_]+).*" "--export;\\1")
     add_custom_command(
         OUTPUT ${object}
         COMMAND qumirc --core -c -O3 --module-path ${CMAKE_CURRENT_SOURCE_DIR}/modules ${functions}

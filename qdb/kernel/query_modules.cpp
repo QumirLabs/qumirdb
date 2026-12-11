@@ -121,8 +121,11 @@ TModuleBase::TModuleBase() {
         Modules_.emplace(file, std::move(module));
     }
     for (const auto& [kind, name] : KernelLibraryFiles) {
-        auto library = ParseFunctionLibrary(*Types_, ReadKernel(kind, name));
-        if (library && std::string_view(kind) == "state") {
+        // State libraries are never cached: native kernels call their ahead-of-time bodies, the
+        // VM and wasm compile them into the query module.
+        const bool state = std::string_view(kind) == "state";
+        auto library = ParseFunctionLibrary(*Types_, ReadKernel(kind, name), !state);
+        if (library && state) {
             for (const auto& stmt : *library) {
                 if (auto fun = NQumir::NAst::TMaybeNode<NQumir::NAst::TFunDecl>(stmt)) {
                     AotFunctions_.insert(fun.Cast()->Name);

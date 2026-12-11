@@ -539,12 +539,11 @@ void DeclareAotFunctions(const NQumir::NAst::TExprPtr& program, const std::unord
     if (!fun || !aot.contains(fun.Cast()->Name)) {
       continue;
     }
-    // A clone: the kernels' own ASTs share the definition.
-    auto clone = DeepCloneExpr(stmt);
+    // A new node: the kernels' own ASTs share the definition.
+    auto clone = ShallowCloneNode(stmt);
     auto decl = TMaybeNode<TFunDecl>(clone).Cast();
     decl->BodyExpr() = NQumir::MakeIntrusive<TBlockExpr>(decl->Location, std::vector<TExprPtr>{});
     decl->MangledName = decl->Name;
-    decl->Cacheable = false;
     stmt = std::move(clone);
   }
 }

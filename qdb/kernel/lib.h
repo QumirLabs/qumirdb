@@ -58,14 +58,15 @@ std::expected<std::vector<NQumir::NAst::TExprPtr>, NQumir::TError>
 BuildJoinDualKeyLibrary(TQueryModules& modules);
 
 // Parses `source` as a top-level (block (fun ...) ...) and returns its
-// FunDecl statements, in order.
+// FunDecl statements, in order; `cacheable` marks the non-generic ones Cacheable.
 // The result is unresolved/unannotated, like GenFilterKernelAst's output:
 // callers combine it with a generated entry point into one block and
 // pass it to TLLVMRunner::CompileKernelAst, which resolves and lowers everything together.
 std::expected<std::vector<NQumir::NAst::TExprPtr>, NQumir::TError>
 ParseFunctionLibrary(
     NQumir::NAst::TTypeFactory& types,
-    const std::string& source);
+    const std::string& source,
+    bool cacheable = true);
 
 std::expected<NQumir::NAst::TExprPtr, NQumir::TError>
 BuildFilterProgramAst(

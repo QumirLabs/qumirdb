@@ -176,7 +176,8 @@ BuildJoinDualKeyLibrary(TQueryModules& modules) {
 std::expected<std::vector<NQumir::NAst::TExprPtr>, NQumir::TError>
 ParseFunctionLibrary(
     NQumir::NAst::TTypeFactory& types,
-    const std::string& source)
+    const std::string& source,
+    bool cacheable)
 {
     using namespace NQumir;
     using namespace NQumir::NAst;
@@ -205,7 +206,7 @@ ParseFunctionLibrary(
         if (fun) {
             // Library functions are stable across compilations, so cache them
             // (generics are already content-addressed by their instance name).
-            if (fun.Cast()->GenericParams.empty() && !KeepBare.contains(fun.Cast()->Name)) {
+            if (cacheable && fun.Cast()->GenericParams.empty() && !KeepBare.contains(fun.Cast()->Name)) {
                 fun.Cast()->Cacheable = true;
             }
         }
