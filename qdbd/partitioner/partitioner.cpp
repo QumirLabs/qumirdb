@@ -36,10 +36,10 @@ TPartitioner::TPartitioner(const TSealedTaskGraph& graph, int partitions)
     : Partitions_(partitions)
 {
     if (partitions <= 0) {
-        throw std::invalid_argument("partitions must be positive");
+        throw std::logic_error("partitions must be positive");
     }
     if (!graph) {
-        throw std::invalid_argument("partitioner needs a sealed graph");
+        throw std::logic_error("partitioner needs a sealed graph");
     }
     // Copied: Apply replaces the graph's subgraphs.
     const auto roots = graph.Graphs().front();

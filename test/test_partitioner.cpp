@@ -554,8 +554,8 @@ TEST_F(TPartitionerTest, PlanFollowsNodeSlotOrder) {
 TEST_F(TPartitionerTest, RejectsNonPositivePartitions) {
     AddNode();
     const auto sealed = Unwrap(Graph_.Seal());
-    EXPECT_THROW(TPartitioner(sealed, 0), std::invalid_argument);
-    EXPECT_THROW(TPartitioner(sealed, -1), std::invalid_argument);
+    EXPECT_THROW(TPartitioner(sealed, 0), std::logic_error);
+    EXPECT_THROW(TPartitioner(sealed, -1), std::logic_error);
 }
 
 TEST_F(TPartitionerTest, IncludesCrossPartitionDependency) {
