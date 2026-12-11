@@ -2562,11 +2562,11 @@ TAstTypeTask type_name(TParserContext& ctx) {
         } else {
             ctx.Stream.Unget(next);
         }
-        try {
-            co_return MakeDecimalType(ctx.Types, {precisionValue, scaleValue});
-        } catch (const std::invalid_argument& e) {
-            co_return Error(token, e.what());
+        const TDecimalSpec spec{precisionValue, scaleValue};
+        if (auto valid = ValidateDecimalSpec(spec); !valid) {
+            co_return Error(token, valid.error().what());
         }
+        co_return MakeDecimalType(ctx.Types, spec);
     }
 
     co_return Error(token, "unknown type name `" + name + "'");

@@ -139,7 +139,7 @@ qdb_string_view TCompiledRegex::Replace(
     }
     const auto whole = match->Capture(0);
     if (!whole) {
-        throw std::runtime_error("PCRE2 match has no whole-match capture");
+        throw std::logic_error("PCRE2 match has no whole-match capture");
     }
 
     size_t outputSize = whole->Begin + inputSize - whole->End;

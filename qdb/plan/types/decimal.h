@@ -3,11 +3,13 @@
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/nullable.h>
 
+#include <qumir/error.h>
 #include <qumir/parser/type.h>
 #include <qumir/parser/type_factory.h>
 
 #include <charconv>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -24,12 +26,21 @@ inline constexpr int32_t MaxDecimalPrecision = 38;
 inline constexpr int32_t DefaultDecimalPrecision = 18;
 inline constexpr int32_t DefaultDecimalScale = 0;
 
-inline void ValidateDecimalSpec(TDecimalSpec spec) {
+// For a spec that comes from a query; a spec computed by the engine goes through
+// RequireValidDecimalSpec.
+inline std::expected<void, NQumir::TError> ValidateDecimalSpec(TDecimalSpec spec) {
     if (spec.Precision <= 0 || spec.Precision > MaxDecimalPrecision) {
-        throw std::invalid_argument("DECIMAL precision must be in [1, 38]");
+        return std::unexpected(NQumir::TError("DECIMAL precision must be in [1, 38]"));
     }
     if (spec.Scale < 0 || spec.Scale > spec.Precision) {
-        throw std::invalid_argument("DECIMAL scale must be in [0, precision]");
+        return std::unexpected(NQumir::TError("DECIMAL scale must be in [0, precision]"));
+    }
+    return {};
+}
+
+inline void RequireValidDecimalSpec(TDecimalSpec spec) {
+    if (auto valid = ValidateDecimalSpec(spec); !valid) {
+        throw std::logic_error(valid.error().what());
     }
 }
 
@@ -63,7 +74,7 @@ inline std::optional<TDecimalSpec> DecimalSpecOfValueType(
         return std::nullopt;
     }
     TDecimalSpec spec{.Precision = *precision, .Scale = *scale};
-    ValidateDecimalSpec(spec);
+    RequireValidDecimalSpec(spec);
     return spec;
 }
 
@@ -101,7 +112,7 @@ inline int32_t DecimalStorageBytes(TDecimalSpec spec) {
 // `<named DECIMAL [p s]>`. The only constructor of a DECIMAL type: the arguments are
 // interned as text, so they are always explicit and printed one way.
 inline NQumir::NAst::TTypePtr MakeDecimalType(NQumir::NAst::TTypeFactory& types, TDecimalSpec spec) {
-    ValidateDecimalSpec(spec);
+    RequireValidDecimalSpec(spec);
     return types.MakeNamed("DECIMAL", nullptr, {
         NQumir::NAst::TGenericArg::ValueArg(std::to_string(spec.Precision)),
         NQumir::NAst::TGenericArg::ValueArg(std::to_string(spec.Scale)),
