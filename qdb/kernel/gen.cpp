@@ -1,7 +1,6 @@
 #include <qdb/kernel/gen.h>
 #include <qdb/kernel/builder.h>
 #include <qdb/kernel/column_value.h>
-#include <qdb/kernel/generated.h>
 #include <qdb/io/io.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/modules/qumirdb.h>
@@ -995,6 +994,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     NQumir::NAst::TTypePtr stringViewType)
 {
     using namespace NQumir::NAst;
+    using namespace NQumir::NAst::NLiterals;
     NQumir::TLocation loc{};
 
     // Only columns the predicate actually reads need materializing. This mirrors
@@ -1139,6 +1139,10 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     bodyStmts.push_back(NQumir::MakeIntrusive<TWhileStmtExpr>(loc, cond,
         NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(loopBody))));
 
+    if (referenced.contains("__arena__")) {
+        bodyStmts.push_back(NOz::Call("qdb_string_arena_reset", {NOz::Ident("__arena__")}));
+    }
+
     auto ptrI8Type = types.MakePointer(
         types.MakeInteger(TIntegerType::I8));
     auto ptrPtrI8Type = types.MakePointer(ptrI8Type);
@@ -1153,8 +1157,8 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     }
     auto rows = std::move(builder).Build();
 
-    // The stage entries of the kernel ABI over the library of kernel/state/filter.oz.
-    // The filter keeps no state, so its state is its static bytes.
+    // The stage entries of the kernel ABI: the library of kernel/state/filter.oz
+    // runs them, calling filter_rows through the slot create fills.
     auto i64Type = types.MakeInteger();
     auto headerType = types.MakePointer(
         NQumir::NRegistry::QumirDbNamedType(types, "KernelStatic"));
@@ -1162,20 +1166,8 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     create
         .Param("header", headerType)
         .Return(ptrU8Type)
-        .Stmt(NOz::Return(NOz::Cast(NOz::Ident("header"), ptrU8Type)));
-    auto first = [&](const std::string& pointer) {
-        return NOz::Index(NOz::Ident(pointer), NOz::Int(types, 0));
-    };
-    auto header = [&](const std::string& field) {
-        return NOz::Field(first("header"), field);
-    };
-    std::vector<TExprPtr> run{NOz::Call("filter_rows", {
-        first("input"), NOz::Ident("selection"), header("Strings"), header("Regexes")})};
-    if (referenced.contains("__arena__")) {
-        run.push_back(NOz::Call("qdb_string_arena_reset", {header("Strings")}));
-    }
-    run.push_back(NOz::Call("qdb_filter_take", {first("input"), NOz::Ident("output")}));
-    // Asks for the next batch of input 0 and finishes at its end.
+        .Stmt(NOz::Return(NOz::Call("qdb_filter_create", {
+            NOz::Ident("header"), NOz::Unary("fnptr"_op, NOz::Ident("filter_rows"))})));
     NOz::TFunBuilder execute("filter_execute");
     execute
         .Param("state", ptrU8Type)
@@ -1183,18 +1175,8 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
         .Param("input", types.MakePointer(rowSetType))
         .Param("output", rowSetRefType)
         .Return(i64Type)
-        .Stmt(NOz::If(
-            NOz::Bin(TOperator("=="), NOz::Cast(NOz::Ident("input"), i64Type), NOz::Int(types, 0)),
-            NOz::Block({NOz::Return(NOz::Int(types, KernelFinished))})))
-        .Var("header", headerType)
-        .Assign("header", NOz::Cast(NOz::Ident("state"), headerType))
-        .Var("selection", ptrU8Type)
-        .Assign("selection", NOz::Call("qdb_filter_view", {
-            first("header"), first("input"), NOz::Ident("output")}))
-        .Stmt(NOz::If(
-            NOz::Bin(TOperator("!="), NOz::Cast(NOz::Ident("selection"), i64Type), NOz::Int(types, 0)),
-            NOz::Block(std::move(run))))
-        .Stmt(NOz::Return(NOz::Int(types, KernelNeedInput)));
+        .Stmt(NOz::Return(NOz::Call("qdb_filter_execute", {
+            NOz::Ident("state"), NOz::Ident("port"), NOz::Ident("input"), NOz::Ident("output")})));
 
     return NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{
         std::move(rows), std::move(create).Build(), std::move(execute).Build()});

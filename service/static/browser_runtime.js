@@ -1553,6 +1553,15 @@ function createQdbEnv(getMemory, holder) {
     // load time.
     ...bit128Builtins(getMemory),
 
+    // The kernel's own checks, as a call through a null fnptr, fail through it.
+    __ensure: (condition, message) => {
+      if (!condition) {
+        const bytes = new Uint8Array(getMemory().buffer);
+        const start = Number(message);
+        throw new Error(textDecoder.decode(bytes.subarray(start, bytes.indexOf(0, start))));
+      }
+    },
+
     qdb_filter_string_compare: (ld, ls, rd, rs) =>
       BigInt(compareBytes(bytesAt(ld, ls), bytesAt(rd, rs))),
     qdb_string_hash_bytes: (ptr, size) => hashBytes(bytesAt(ptr, size)),

@@ -2,6 +2,7 @@
 
 #include <qdb/exec/kernel_rowset.h>
 #include <qdb/kernel/compiler.h>
+#include <qdb/kernel/execution_context.h>
 #include <qdb/kernel/generated.h>
 #include <qdb/modules/qumirdb_runtime.h>
 
@@ -18,6 +19,9 @@ inline TRowSet ExecuteStageKernel(
     TRowSet input,
     const std::vector<int64_t>& words = {-1})
 {
+    // The state lives in the heap of the call, as in a query's task heap.
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
     TStringArena strings;
     const TKernelStatic header{.Regexes = nullptr, .Strings = &strings, .Words = words.data()};
     auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &header);

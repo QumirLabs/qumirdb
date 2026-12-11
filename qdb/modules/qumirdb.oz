@@ -137,6 +137,10 @@
   (fun qdb_alloc ((var size i64)) -> <ptr i8> (attrs extern) (block))
   (fun qdb_free ((var ptr <ptr i8>)) -> void (attrs extern) (block))
 
+  ;; The statuses of a stage kernel's execute (EKernelStatus, qdb/kernel/generated.h).
+  (fun qdb_kernel_need_input ((var port i64)) -> i64 (block (return port)))
+  (fun qdb_kernel_finished () -> i64 (block (return -3)))
+
   ;; realloc implemented in Oz on top of qdb_alloc/qdb_free: the caller passes
   ;; the number of live bytes to preserve (old_size), so we copy only that much
   ;; instead of the whole old allocation. Word-copy the 8-byte-aligned bulk, then
