@@ -74,12 +74,9 @@ void WriteAll(const fs::path& path, const std::string& contents) {
     }
 }
 
-// The goldens are recorded at the nesting limit of Linux, on every platform.
-constexpr size_t GoldenMaxNesting = 256;
-
 std::string BuildAst(std::istream& input) {
     NSql::TTokenStream tokens(input);
-    NSql::TParser parser(TestTypes(), GoldenMaxNesting);
+    NSql::TParser parser(TestTypes(), TestMaxNesting);
     auto parsed = parser.Parse(tokens);
     if (!parsed) return parsed.error().ToString() + "\n";
     return NSql::PrintAst(*parsed);
@@ -110,7 +107,7 @@ std::unique_ptr<TMockSource> MakePlanSource(std::string_view table) {
 // The plan text, or the text of the planning error.
 std::expected<std::string, std::string> BuildPlanText(std::istream& input) {
     NSql::TTokenStream tokens(input);
-    NSql::TParser parser(TestTypes(), GoldenMaxNesting);
+    NSql::TParser parser(TestTypes(), TestMaxNesting);
     auto parsed = parser.Parse(tokens);
     if (!parsed) return std::unexpected(parsed.error().ToString() + "\n");
     std::vector<std::unique_ptr<TMockSource>> sources;
@@ -1377,7 +1374,7 @@ TCaseResult CheckCase(const TQueryCase& test, bool canonize, const TRegTestOptio
     variant.Scheduler.WorkerCount = test.Variant == "single" ? 1 : 4;
     variant.ScanSplit.MaxScanTasks = test.Variant == "single" ? 1 : 4;
     variant.Kernel.Backend = *ParseKernelBackend(test.Backend);
-    engine.Optimizer.MaxNesting = GoldenMaxNesting;
+    engine.Optimizer.MaxNesting = TestMaxNesting;
     ApplyEngineConfig(options.Engine, engine);
     // The query's type factory: its plan, kernels and result schema are its types.
     const auto types = NKernel::MakeQueryTypes(*TestModuleBase());
