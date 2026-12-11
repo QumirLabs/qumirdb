@@ -35,12 +35,17 @@ public:
         const std::string& kind,
         const std::string& name) const;
 
+    // The functions of the kernel/state libraries. The binary carries them compiled ahead of
+    // time (qdb/CMakeLists.txt), so native kernels call them as extern functions.
+    const std::unordered_set<std::string>& AotFunctions() const;
+
 private:
     std::shared_ptr<NQumir::NAst::TTypeFactory> Types_ = std::make_shared<NQumir::NAst::TTypeFactory>();
     std::map<std::string, NQumir::NFrontend::TSourceModuleLoader> Loaders_;
     std::map<std::string, std::expected<const NQumir::NFrontend::TSourceModule*, NQumir::TError>> Modules_;
     std::map<std::pair<std::string, std::string>, std::expected<std::vector<NQumir::NAst::TExprPtr>, NQumir::TError>>
         KernelLibraries_;
+    std::unordered_set<std::string> AotFunctions_;
 };
 
 // A query's type factory: a child of `base`, so the base's types are its types.
@@ -68,6 +73,8 @@ public:
         const std::string& kind,
         const std::string& name,
         const std::unordered_set<std::string>& exclude = {}) const;
+
+    const std::unordered_set<std::string>& AotFunctions() const;
 
 private:
     NQumir::NAst::TTypeFactory& Types_;

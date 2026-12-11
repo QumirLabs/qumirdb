@@ -150,6 +150,37 @@ target_link_libraries(qumirdb PUBLIC
     ${CMAKE_DL_LIBS}
 )
 
+# The kernel/state libraries are host code on the native path: qumirc compiles them
+# with LLVM -O3 whatever backend the query JIT uses, and native kernels call them as
+# extern functions. Wasm kernels still compile them in.
+file(GLOB QDB_STATE_LIBRARIES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/*.oz)
+set(QDB_STATE_OBJECTS)
+foreach(library IN LISTS QDB_STATE_LIBRARIES)
+    get_filename_component(name ${library} NAME_WE)
+    set(object ${CMAKE_CURRENT_BINARY_DIR}/kernel_state_${name}.o)
+    # Only the library's own top-level functions stay global: qumirdb.oz brings the
+    # `used` wasm helper __multi3, with a non-standard ABI, and generic instances.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${library})
+    file(STRINGS ${library} functions REGEX "^[ \t]*\\(fun[ \t]+[A-Za-z0-9_]+")
+    if(NOT functions)
+        # qumirc without --export would export everything, __multi3 included.
+        message(FATAL_ERROR "kernel/state/${name}.oz: no (fun <name> ...) to export")
+    endif()
+    list(TRANSFORM functions REPLACE "^[ \t]*\\(fun[ \t]+([A-Za-z0-9_]+).*" "--export;\\1")
+    add_custom_command(
+        OUTPUT ${object}
+        COMMAND qumirc --core -c -O3 --module-path ${CMAKE_CURRENT_SOURCE_DIR}/modules ${functions}
+            ${library} -o ${object}
+        DEPENDS qumirc ${library} ${CMAKE_CURRENT_SOURCE_DIR}/modules/qumirdb.oz
+        COMMENT "Compiling kernel/state/${name}.oz"
+        VERBATIM)
+    list(APPEND QDB_STATE_OBJECTS ${object})
+endforeach()
+# Members of libqumirdb, so they and the runtime they call (qdb_alloc) resolve within
+# one archive; QumirDbRuntimeSymbolAnchors pulls them into the binary.
+set_source_files_properties(${QDB_STATE_OBJECTS} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+target_sources(qumirdb PRIVATE ${QDB_STATE_OBJECTS})
+
 # Modules and kernel libraries written in oz are read at kernel compile time,
 # so they ship next to the binaries that use them.
 install(FILES

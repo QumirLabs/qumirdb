@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -43,5 +44,9 @@ struct TFusedProgram {
 // query-private decls prefixed __qdb_k<i>_ (rename propagated to callers).
 // Reusable helpers with identical bodies keep their canonical names.
 TFusedProgram BuildFusedProgram(std::span<TGeneratedKernel* const> uniqueKernels);
+
+// For a native backend: the definitions of `aot` in `program`, a fused program, become
+// extern declarations, so its kernels call the bodies the binary carries.
+void DeclareAotFunctions(const NQumir::NAst::TExprPtr& program, const std::unordered_set<std::string>& aot);
 
 } // namespace NQdb

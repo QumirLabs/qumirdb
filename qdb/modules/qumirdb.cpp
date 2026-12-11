@@ -5,12 +5,25 @@
 
 #include <qumir/parser/ast.h>
 
+namespace NQdb {
+struct TKernelStatic;
+struct TRowSet;
+} // namespace NQdb
+
+// The kernel/state functions: qumirc compiles them into libqumirdb (qdb/CMakeLists.txt).
+extern "C" {
+uint8_t* qdb_filter_view(const NQdb::TKernelStatic* header, NQdb::TRowSet* input, NQdb::TRowSet* output);
+void qdb_filter_take(NQdb::TRowSet* input, NQdb::TRowSet* output);
+}
+
 namespace NQumir {
 namespace NRegistry {
 
 using namespace NAst;
 
 const void* const QumirDbRuntimeSymbolAnchors[] __attribute__((used)) = {
+    reinterpret_cast<const void*>(&qdb_filter_view),
+    reinterpret_cast<const void*>(&qdb_filter_take),
     reinterpret_cast<const void*>(&qdb_alloc),
     reinterpret_cast<const void*>(&qdb_free),
     reinterpret_cast<const void*>(&qdb_filter_string_compare),

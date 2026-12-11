@@ -532,4 +532,20 @@ BuildFusedProgram(std::span<TGeneratedKernel *const> uniqueKernels) {
   return out;
 }
 
+void DeclareAotFunctions(const NQumir::NAst::TExprPtr& program, const std::unordered_set<std::string>& aot) {
+  using namespace NQumir::NAst;
+  for (auto& stmt : TMaybeNode<TBlockExpr>(program).Cast()->Stmts) {
+    auto fun = TMaybeNode<TFunDecl>(stmt);
+    if (!fun || !aot.contains(fun.Cast()->Name)) {
+      continue;
+    }
+    // A new node: the kernels' own ASTs share the definition.
+    auto clone = ShallowCloneNode(stmt);
+    auto decl = TMaybeNode<TFunDecl>(clone).Cast();
+    decl->BodyExpr() = NQumir::MakeIntrusive<TBlockExpr>(decl->Location, std::vector<TExprPtr>{});
+    decl->MangledName = decl->Name;
+    stmt = std::move(clone);
+  }
+}
+
 } // namespace NQdb

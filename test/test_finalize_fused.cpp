@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <dlfcn.h>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -315,6 +316,37 @@ TEST(FinalizeFused, KeysLibraryFunctionsByFile) {
   EXPECT_EQ(FunctionDeclNames(fused.Program),
             (std::vector<std::string>{"helper", "entry0", "entry1",
                                       "__qdb_k2_helper", "__qdb_k2_entry2"}));
+}
+
+// Native kernels call an ahead-of-time function as an extern; the kernel's own
+// definition, shared with other backends, stays as it was.
+TEST(FinalizeFused, DeclaresAotFunctionsExtern) {
+  auto k0 = Kernel("k0", {MarkerFunction("state_fn", 0), CallingFunction("entry0", "state_fn")},
+                   {"entry0"});
+  std::array<NQdb::TGeneratedKernel *, 1> kernels{&k0};
+  auto fused = NQdb::BuildFusedProgram(
+      std::span<NQdb::TGeneratedKernel *const>(kernels.data(), kernels.size()));
+
+  NQdb::DeclareAotFunctions(fused.Program, {"state_fn"});
+
+  const auto &stmts = TMaybeNode<TBlockExpr>(fused.Program).Cast()->Stmts;
+  auto decl = TMaybeNode<TFunDecl>(stmts[0]).Cast();
+  ASSERT_EQ(decl->Name, "state_fn");
+  EXPECT_TRUE(decl->IsExternal());
+  EXPECT_TRUE(decl->Body()->Stmts.empty());
+  EXPECT_FALSE(TMaybeNode<TFunDecl>(stmts[1]).Cast()->IsExternal());
+  auto own = TMaybeNode<TFunDecl>(TMaybeNode<TBlockExpr>(k0.Ast).Cast()->Stmts[0]).Cast();
+  EXPECT_FALSE(own->IsExternal());
+  EXPECT_EQ(own->Body()->Stmts.size(), 1u);
+}
+
+// The binary carries the ahead-of-time object of every kernel/state function.
+TEST(FinalizeFused, ProcessDefinesEveryAotFunction) {
+  const auto &names = NQdb::TestModuleBase()->AotFunctions();
+  EXPECT_TRUE(names.contains("qdb_filter_view"));
+  for (const auto &name : names) {
+    EXPECT_NE(dlsym(RTLD_DEFAULT, name.c_str()), nullptr) << name;
+  }
 }
 
 int main(int argc, char **argv) {
