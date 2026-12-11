@@ -57,7 +57,7 @@ bool TLateMaterializeProcessor::Next(TRowSet& output) {
         return false;
     }
     if (auto read = Reader_->ReadRows(RowIds_, output); !read) {
-        throw std::runtime_error(std::string("late materialize: ") + read.error().what());
+        throw NQumir::TError(std::string("late materialize: ") + read.error().what());
     }
     return true;
 }

@@ -45,7 +45,7 @@ size_t ProjectColumnWidth(const NQumir::NAst::TTypePtr& type) {
     if (const auto width = NKernel::FixedValueWidth(type)) {
         return static_cast<size_t>(width);
     }
-    throw std::runtime_error(
+    throw NQumir::TError(
         "project: unsupported computed column type " +
         SqlTypeName(type));
 }
@@ -105,7 +105,7 @@ std::vector<TSortColumnRef> SortColumnRefs(const std::vector<TSortRadixKeyInput>
     for (const auto& key : keys) {
         const auto value = ValueTypeOf(key.Type);
         if (!value) {
-            throw std::runtime_error("sort key of unsupported type " + key.Type->ToString());
+            throw NQumir::TError("sort key of unsupported type " + key.Type->ToString());
         }
         columns.push_back({.Index = key.ColumnIndex, .Value = *value});
     }
@@ -974,7 +974,7 @@ TWindowPlanData BuildWindowPlanData(
         keys.push_back(order);
     }
     if (keys.empty()) {
-        throw std::runtime_error(
+        throw NQumir::TError(
             "window without partition/order is not supported in exec yet");
     }
 
@@ -1010,7 +1010,7 @@ TWindowPlanData BuildWindowPlanData(
         const bool fullStart = frame->Start.Kind == EFrameBoundKind::UnboundedPreceding;
         const bool currentEnd = frame->End.Kind == EFrameBoundKind::CurrentRow;
         if (!fullStart || !currentEnd) {
-            throw std::runtime_error(
+            throw NQumir::TError(
                 "window exec supports only UNBOUNDED PRECEDING .. CURRENT ROW "
                 "running frames yet");
         }
@@ -1024,15 +1024,15 @@ TWindowPlanData BuildWindowPlanData(
     for (const auto& fn : window.Functions()) {
         if (fn.Func != "sum" && fn.Func != "rank" && fn.Func != "row_number" &&
             fn.Func != "avg" && fn.Func != "max") {
-            throw std::runtime_error(
+            throw NQumir::TError(
                 "window function not supported in exec yet: " + fn.Func);
         }
         if (fn.Func == "rank") {
             if (fn.Arg) {
-                throw std::runtime_error("window rank does not accept an argument");
+                throw NQumir::TError("window rank does not accept an argument");
             }
             if (orderRadixKeys.empty()) {
-                throw std::runtime_error("window rank requires an order key yet");
+                throw NQumir::TError("window rank requires an order key yet");
             }
             funcs.push_back({
                 .Func = fn.Func,
@@ -1049,7 +1049,7 @@ TWindowPlanData BuildWindowPlanData(
         }
         auto ident = TMaybeNode<TIdentExpr>(fn.Arg);
         if (!ident) {
-            throw std::runtime_error("window " + fn.Func + " requires a column argument");
+            throw NQumir::TError("window " + fn.Func + " requires a column argument");
         }
         const int32_t idx = fieldIndex(ident.Cast()->Name);
         const auto& argType = inputStruct->Fields[idx].second;
@@ -1062,11 +1062,11 @@ TWindowPlanData BuildWindowPlanData(
         const bool isFloat = static_cast<bool>(TMaybeType<TFloatType>(inner));
         if (fn.Func == "avg") {
             if (!window.OrderKeys().empty()) {
-                throw std::runtime_error(
+                throw NQumir::TError(
                     "window avg supports only full-partition frames yet");
             }
             if (!isBinInt && !isFloat && !isInteger) {
-                throw std::runtime_error(
+                throw NQumir::TError(
                     "window exec supports only integer/f64/decimal arguments for avg yet");
             }
             funcs.push_back({
@@ -1078,7 +1078,7 @@ TWindowPlanData BuildWindowPlanData(
         }
         if (fn.Func == "sum") {
             if (!isBinInt && !isFloat && !isInteger) {
-                throw std::runtime_error(
+                throw NQumir::TError(
                     "window exec supports only integer/f64/decimal arguments for sum yet");
             }
             const bool ordered = !orderRadixKeys.empty();
@@ -1092,12 +1092,12 @@ TWindowPlanData BuildWindowPlanData(
         }
         if (fn.Func == "max") {
             if (orderRadixKeys.empty()) {
-                throw std::runtime_error(
+                throw NQumir::TError(
                     "window max supports only ordered running frames yet");
             }
             if (!isBinInt && !TMaybeType<TFloatType>(inner) &&
                 (!integer || integer.Cast()->BitWidth() != 64)) {
-                throw std::runtime_error(
+                throw NQumir::TError(
                     "window exec supports only i64/f64/decimal arguments for max yet");
             }
             funcs.push_back({
@@ -1108,7 +1108,7 @@ TWindowPlanData BuildWindowPlanData(
             });
             continue;
         }
-        throw std::runtime_error(
+        throw NQumir::TError(
             "window function not supported in exec yet: " + fn.Func);
     }
 
