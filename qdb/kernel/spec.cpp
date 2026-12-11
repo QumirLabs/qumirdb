@@ -158,7 +158,6 @@ TOperatorKernelSpec BuildFilterKernelSpec(
     const NKernel::TAnnotationContext& annotation,
     const NQumir::NAst::TStructType& inputType,
     const NQumir::NAst::TExprPtr& predicate,
-    std::string entrypointName,
     TRuntimeContext* runtimeContext)
 {
     // Make NULL propagation explicit right before compilation (never in logical planning).
@@ -188,7 +187,8 @@ TOperatorKernelSpec BuildFilterKernelSpec(
         .ReferencedColumns = std::move(referenced),
         .Expressions = {expanded},
         .Entrypoints = {
-            {.Name = std::move(entrypointName), .Abi = "void(ref TRowSet)"},
+            {.Name = "filter_create", .Abi = "ptr u8(ptr i64)"},
+            {.Name = "filter_execute", .Abi = "i64(ptr u8, i64, ptr TRowSet, ref TRowSet)"},
         },
         .SourceModules = {"qumirdb"},
     };

@@ -8,10 +8,16 @@
 
 namespace NQdb {
 
-// Destroy callback for rowsets materialized inside a generated kernel
-// (agg_finish_rowset, jt_materialize): every buffer was qdb_alloc'd and
-// recorded in the owners list the kernel left in Private (owners[0] = count,
-// then the pointers). Kernels set Destroy to null; the host assigns this.
+// The inputs a kernel took into an owner record: their count, then qdb_alloc'd
+// copies, which release the inputs.
+inline int64_t* KernelOwnedInputs(int64_t* owners) {
+    return owners + owners[0] + 1;
+}
+
+// Destroy callback for rowsets built inside a generated kernel (agg_finish_rowset,
+// jt_materialize, the filter view): Private is the owner record the kernel left,
+// owners[0] = count, then the qdb_alloc'd buffers, then KernelOwnedInputs.
+// Kernels set Destroy to null; the host assigns this.
 inline void DestroyKernelOwnedRowSet(TRowSet* rowSet) {
     auto* owners = static_cast<int64_t*>(rowSet->Private);
     if (!owners) {
@@ -20,6 +26,12 @@ inline void DestroyKernelOwnedRowSet(TRowSet* rowSet) {
     const int64_t count = owners[0];
     for (int64_t i = 0; i < count; ++i) {
         qdb_free(reinterpret_cast<void*>(owners[i + 1]));
+    }
+    const auto* inputs = KernelOwnedInputs(owners);
+    for (int64_t i = 0; i < inputs[0]; ++i) {
+        auto* input = reinterpret_cast<TRowSet*>(inputs[i + 1]);
+        Release(input);
+        qdb_free(input);
     }
     qdb_free(owners);
 }
@@ -31,6 +43,10 @@ inline void AdoptKernelOwnedRowSet(TRowSet& rowSet) {
     if (owners) {
         for (int64_t i = 0; i < owners[0]; ++i) {
             TKernelHeap::Detach(reinterpret_cast<void*>(owners[i + 1]));
+        }
+        const auto* inputs = KernelOwnedInputs(owners);
+        for (int64_t i = 0; i < inputs[0]; ++i) {
+            TKernelHeap::Detach(reinterpret_cast<void*>(inputs[i + 1]));
         }
         TKernelHeap::Detach(owners);
     }

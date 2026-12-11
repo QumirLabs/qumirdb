@@ -88,6 +88,15 @@ TTypePtr RowSetType(TTypeFactory& types) {
     });
 }
 
+TTypePtr KernelStaticType(TTypeFactory& types) {
+    auto ptrI8Type = types.MakePointer(types.MakeInteger(TIntegerType::I8));
+    return types.MakeStruct(TFields{
+        {"Regexes", types.MakePointer(ptrI8Type)},
+        {"Strings", ptrI8Type},
+        {"Words", types.MakePointer(types.MakeInteger())},
+    });
+}
+
 TTypePtr StringHandleType(TTypeFactory& types) {
     return types.MakeStruct(TFields{
         {"Data", types.MakePointer(types.MakeInteger(TIntegerType::U8))},
@@ -187,6 +196,7 @@ struct TTypeBuilder {
 constexpr TTypeBuilder QumirDbTypeBuilders[] = {
     {"TColumn", ColumnType},
     {"TRowSet", RowSetType},
+    {"KernelStatic", KernelStaticType},
     {"HashTable", HashTableType},
     {"PairBuffer", PairBufferType},
     {"RowArena", RowArenaType},

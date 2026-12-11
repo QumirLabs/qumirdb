@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "stage_kernel_test_util.h"
 #include "test_types.h"
 
 using namespace NQdb;
@@ -70,13 +71,10 @@ struct TKeyValueBatch {
 
 std::vector<uint8_t> RunFilter(EKernelBackend backend) {
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = backend});
-    auto dispatch = compiler.CompileFilter(NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
+    auto kernel = compiler.CompileFilter(NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
         KeyValueType(), Parse("(&& (> v 2) (!= k 4))")));
     TKeyValueBatch batch{.Keys = {1, 2, 3, 4, 5}, .Values = {5, 1, 3, 9, 2}};
-    std::vector<uint8_t> selection(batch.Keys.size());
-    auto rowSet = batch.RowSet(selection.data());
-    dispatch(rowSet, nullptr);
-    return selection;
+    return NTest::FilterSelection(kernel, batch.RowSet());
 }
 
 std::vector<int64_t> RunProject(EKernelBackend backend) {
@@ -201,19 +199,17 @@ TEST(KernelVm, AggregateMigratesAndOutputOutlivesExecutionState) {
 // Workers may each run the same program; their instances are independent.
 TEST(KernelVm, ContextsShareOneProgram) {
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = EKernelBackend::Vm});
-    auto dispatch = compiler.CompileFilter(NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
+    auto kernel = compiler.CompileFilter(NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
         KeyValueType(), Parse("(> v 2)")));
     TKeyValueBatch batch{.Keys = {1, 2}, .Values = {3, 1}};
     TExecutionState state(1);
     std::array<TExecutionContext, 2> workers{{{.State = &state}, {.State = &state}}};
     for (auto& worker : workers) {
         TTaskExecutionGuard pin(worker, 0);
-        std::vector<uint8_t> selection(batch.Keys.size());
-        auto rowSet = batch.RowSet(selection.data());
-        dispatch(rowSet, nullptr);
+        auto selection = NTest::FilterSelection(kernel, batch.RowSet());
         auto instance = worker.Vm;
         ASSERT_TRUE(instance);
-        dispatch(rowSet, nullptr);
+        selection = NTest::FilterSelection(kernel, batch.RowSet());
         EXPECT_EQ(worker.Vm, instance);
         EXPECT_NE(selection[0], 0);
         EXPECT_EQ(selection[1], 0);

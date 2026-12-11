@@ -4,6 +4,8 @@
 #include <qdb/exec/instrumentation/operator.h>
 #include <qdb/io/io.h>
 #include <qdb/io/rowset_ops.h>
+#include <qdb/kernel/generated.h>
+#include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/scheduler/port.h>
 #include <qdb/scheduler/task.h>
 #include <qdb/scheduler/tasks/task_state.h>
@@ -347,6 +349,39 @@ private:
     bool HasInput_ = false;
     bool InputFinished_ = false;
     bool OutputFinished_ = false;
+};
+
+// A stage kernel of the create/execute ABI (TKernelCreateFn, TKernelExecuteFn)
+// and its static bytes; the task adds its string arena (TKernelStatic).
+struct TKernelCode {
+    std::shared_ptr<TKernelSlot> Slot;
+    void** Regexes = nullptr;
+    std::vector<int64_t> Words;
+};
+
+// Drives a stage kernel with one input and one output: feeds it every input
+// batch, then null at the end, and pushes each output batch it fills.
+class TKernelTask final : public ITask {
+public:
+    TKernelTask(std::shared_ptr<const TKernelCode> code, TInputPort input, TOutputPort output);
+    ~TKernelTask() override;
+
+    ETaskResult Execute() override;
+    void ConfigureInstrumentation(TTaskInstrumentationSetup& setup) override;
+    bool RebindPort(const TPortRebind& rebind) override;
+
+private:
+    std::shared_ptr<const TKernelCode> Code_;
+    TStringArena Strings_;
+    TKernelStatic Static_;
+    // Opaque: the kernel's create made it.
+    void* State_ = nullptr;
+    TInputPort Input_;
+    TOutputPort Output_;
+    // An output the full queue did not take.
+    TRowSet Pending_ = {};
+    bool HasPending_ = false;
+    bool Finished_ = false;
 };
 
 class TSinkTask final : public ITask {

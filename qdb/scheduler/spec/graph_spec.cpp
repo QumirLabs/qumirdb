@@ -1,6 +1,5 @@
 #include <qdb/scheduler/spec/graph_spec.h>
 
-#include <qdb/exec/filter_exec.h>
 #include <qdb/exec/project_exec.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/exec/sort_exec.h>
@@ -448,14 +447,13 @@ std::unique_ptr<ITask> MakeNodeTask(
         } else if constexpr (std::is_same_v<TNode, TOneRowNode>) {
             return MakeOneRowTask(OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TFilterNode>) {
-            TKernelCompiler::TFilterDispatch dispatch{
+            auto code = std::make_shared<TKernelCode>(TKernelCode{
                 .Slot = SlotAt(context, node.Plan.Kernel),
-                .Runtime = context.Runtime,
-                .Kernel = node.Plan.Kernel,
-            };
-            return MakeProcessTask(
-                MakeFilterProcess(node.Plan, std::move(dispatch)),
-                InputPort(connections, node.In), OutputPort(connections, node.Out));
+                .Regexes = context.Runtime ? context.Runtime->Regexes.Handles() : nullptr,
+                .Words = FilterStageWords(node.Plan.KeptInputColumns),
+            });
+            return std::make_unique<TKernelTask>(
+                std::move(code), InputPort(connections, node.In), OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TProjectNode>) {
             return MakeProcessTask(
                 BindProjectProcess(node.Plan, context),

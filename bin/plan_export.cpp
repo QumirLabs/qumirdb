@@ -1915,7 +1915,14 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
                 {"rowCount", 16},
                 {"selection", 24},
                 {"hash", 28},
+                {"destroy", 32},
                 {"private", 36},
+            }},
+            {"kernelStatic", llvm::json::Object{
+                {"size", 12},
+                {"regexes", 0},
+                {"strings", 4},
+                {"words", 8},
             }},
             {"stringView", llvm::json::Object{
                 {"size", 16},
@@ -1953,11 +1960,18 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
                 {"rowCount", 16},
                 {"selection", 24},
                 {"hash", 32},
-                // Private holds the owners list for kernel-materialized rowsets
-                // (owners[0] = count, then one qdb_alloc'd pointer per buffer);
-                // the runtime walks it to free join output. See
-                // destroyKernelOwnedRowSet.
+                // A lent input carries its release token in Destroy and Private.
+                {"destroy", 40},
+                // Private holds the owner record of kernel-built rowsets; the
+                // runtime walks it to free their output. See destroyKernelOwnedRowSet.
                 {"private", 48},
+            }},
+            // TKernelStatic, the host's header of a stage kernel's static bytes.
+            {"kernelStatic", llvm::json::Object{
+                {"size", 24},
+                {"regexes", 0},
+                {"strings", 8},
+                {"words", 16},
             }},
             {"stringView", llvm::json::Object{
                 {"size", 16},
@@ -2358,6 +2372,41 @@ struct TExecPlanCodec {
         Nodes.push_back(std::move(encoded));
     }
 
+    // A filter stage of the kernel ABI; a cross join residual is one too.
+    void AddFilterNode(
+        const NQdb::TExecPlanNode& node,
+        const NQumir::NAst::TExprPtr& predicate,
+        const std::string& kernelName)
+    {
+        const auto* ref = FindKernel(Kernels, node.StageId, "filter");
+        if (!ref) {
+            Unsupported = UnsupportedExec(kernelName + " was not generated");
+            return;
+        }
+        if (EmbedWasm && !HasEntrypointAt(*ref, 1)) {
+            Unsupported = UnsupportedExec(kernelName + " failed to compile to wasm");
+            return;
+        }
+        llvm::json::Array words;
+        for (const auto word : NQdb::FilterStageWords(node.KeptInputColumns)) {
+            words.push_back(word);
+        }
+        llvm::json::Object encoded{
+            {"kind", "filter"},
+            {"label", "filter " + SafeExprLine(predicate)},
+            {"predicate", SafeExprLine(predicate)},
+            {"entrypoints", EntrypointsJson(*ref, {{"create", 0}, {"execute", 1}})},
+            {"static", std::move(words)},
+            {"output", StructColumnsJson(
+                *static_cast<const NQumir::NAst::TStructType*>(node.OutputType))},
+        };
+        auto regexes = RegexesJson(*ref);
+        if (!regexes.empty()) {
+            encoded["regexes"] = std::move(regexes);
+        }
+        AddNode(node, std::move(encoded));
+    }
+
     void EncodeNode(const NQdb::TExecPlanNode& node) {
         using namespace NQumir::NAst;
 
@@ -2392,34 +2441,7 @@ struct TExecPlanCodec {
             case NQdb::EExecPlanNodeKind::Filter: {
                 auto* filter = static_cast<const NQdb::TFilterOperator*>(
                     node.Operator);
-                const auto* ref = FindKernel(Kernels, node.StageId, "filter");
-                if (!ref) {
-                    Unsupported = UnsupportedExec("filter kernel was not generated");
-                    return;
-                }
-                if (EmbedWasm && !HasEntrypointAt(*ref, 0)) {
-                    Unsupported = UnsupportedExec(
-                        "filter kernel failed to compile to wasm");
-                    return;
-                }
-                llvm::json::Object encoded{
-                    {"kind", "filter"},
-                    {"label", "filter " + SafeExprLine(filter->Predicate())},
-                    {"predicate", SafeExprLine(filter->Predicate())},
-                    {"entrypoints", EntrypointsJson(*ref, {{"filter", 0}})},
-                };
-                auto regexes = RegexesJson(*ref);
-                if (!regexes.empty()) {
-                    encoded["regexes"] = std::move(regexes);
-                }
-                if (node.KeptInputColumns) {
-                    llvm::json::Array columns;
-                    for (const auto index : *node.KeptInputColumns) {
-                        columns.push_back(index);
-                    }
-                    encoded["keptColumns"] = std::move(columns);
-                }
-                AddNode(node, std::move(encoded));
+                AddFilterNode(node, filter->Predicate(), "filter kernel");
                 return;
             }
             case NQdb::EExecPlanNodeKind::RuntimeFilter: {
@@ -2634,23 +2656,7 @@ struct TExecPlanCodec {
             case NQdb::EExecPlanNodeKind::CrossResidualFilter: {
                 auto* join = static_cast<const NQdb::TJoinOperator*>(
                     node.Operator);
-                const auto* ref = FindKernel(Kernels, node.StageId, "filter");
-                if (!ref) {
-                    Unsupported = UnsupportedExec(
-                        "cross join residual kernel was not generated");
-                    return;
-                }
-                if (EmbedWasm && !HasEntrypointAt(*ref, 0)) {
-                    Unsupported = UnsupportedExec(
-                        "cross join residual kernel failed to compile to wasm");
-                    return;
-                }
-                AddNode(node, llvm::json::Object{
-                    {"kind", "filter"},
-                    {"label", "filter " + SafeExprLine(join->Filter())},
-                    {"predicate", SafeExprLine(join->Filter())},
-                    {"entrypoints", EntrypointsJson(*ref, {{"filter", 0}})},
-                });
+                AddFilterNode(node, join->Filter(), "cross join residual kernel");
                 return;
             }
             case NQdb::EExecPlanNodeKind::CteProducer:

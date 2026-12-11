@@ -65,6 +65,7 @@ std::optional<NQumir::TError> ResolveInBase(
 // The libraries the kernel generators compose, as (kind, name). The base parses all of them:
 // once frozen, it cannot take the types of a library a query asks for later.
 constexpr std::pair<const char*, const char*> KernelLibraryFiles[] = {
+    {".", "filter.oz"},
     {".", "instrumentation.oz"},
     {".", "row_table.oz"},
     {"aggregation", "aggregation_finalize_states.oz"},

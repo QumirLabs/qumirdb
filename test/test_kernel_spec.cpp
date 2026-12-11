@@ -114,7 +114,7 @@ TEST(KernelSpec, BuildsFilterSpecFromPredicate) {
         NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "c"),
         NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "a"));
 
-    auto spec = NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), input, predicate, "qdb_filter_test");
+    auto spec = NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), input, predicate);
 
     EXPECT_EQ(spec.Kind, NKernel::EOperatorKernelKind::UnaryStreaming);
     EXPECT_EQ(spec.OperatorName, "filter");
@@ -126,9 +126,10 @@ TEST(KernelSpec, BuildsFilterSpecFromPredicate) {
     EXPECT_EQ(spec.ReferencedColumns[1].Index, 2);
     ASSERT_EQ(spec.Expressions.size(), 1u);
     EXPECT_EQ(spec.Expressions[0], predicate);
-    ASSERT_EQ(spec.Entrypoints.size(), 1u);
-    EXPECT_EQ(spec.Entrypoints[0].Name, "qdb_filter_test");
-    EXPECT_EQ(spec.Entrypoints[0].Abi, "void(ref TRowSet)");
+    ASSERT_EQ(spec.Entrypoints.size(), 2u);
+    EXPECT_EQ(spec.Entrypoints[0].Name, "filter_create");
+    EXPECT_EQ(spec.Entrypoints[1].Name, "filter_execute");
+    EXPECT_EQ(spec.Entrypoints[1].Abi, "i64(ptr u8, i64, ptr TRowSet, ref TRowSet)");
     ASSERT_EQ(spec.SourceModules.size(), 1u);
     EXPECT_EQ(spec.SourceModules[0], "qumirdb");
 }

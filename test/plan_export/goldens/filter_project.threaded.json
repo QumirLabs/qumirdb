@@ -25,8 +25,23 @@
       "id": 1,
       "kind": "filter",
       "label": "filter (>= |t.v| 20)",
+      "output": [
+        {
+          "name": "k",
+          "nullable": false,
+          "type": "i64"
+        },
+        {
+          "name": "v",
+          "nullable": false,
+          "type": "i64"
+        }
+      ],
       "predicate": "(>= |t.v| 20)",
-      "stageId": 2
+      "stageId": 2,
+      "static": [
+        -1
+      ]
     },
     {
       "entrypoints": {},

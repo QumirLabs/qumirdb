@@ -1026,8 +1026,8 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
 
     auto ptrU8Type = types.MakePointer(
         types.MakeInteger(TIntegerType::U8));
-    bodyStmts.push_back(NOz::Var("selection", ptrU8Type));
-    bodyStmts.push_back(NOz::Assign("selection", fieldOf("Selection")));
+    bodyStmts.push_back(NOz::Var("__input_selection__", ptrU8Type));
+    bodyStmts.push_back(NOz::Assign("__input_selection__", fieldOf("Selection")));
 
     auto ptrColumnType = ColumnPointerType(types, columnType, rowSetType);
     auto columnValueType = PointerPointeeOr(types, ptrColumnType, columnType);
@@ -1141,18 +1141,62 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     auto ptrI8Type = types.MakePointer(
         types.MakeInteger(TIntegerType::I8));
     auto ptrPtrI8Type = types.MakePointer(ptrI8Type);
-    auto builder = NOz::TFunBuilder("<kernel>")
+    auto builder = NOz::TFunBuilder("filter_rows")
         .Param("rowSet", rowSetRefType)
+        .Param("selection", ptrU8Type)
         .Param("__arena__", ptrI8Type)
         .Param("__regexes__", ptrPtrI8Type)
-        .Param("__input_selection__", ptrU8Type)
         .Return(types.Make<TVoidType>());
     for (auto& stmt : bodyStmts) {
         builder.Stmt(std::move(stmt));
     }
-    auto funDecl = std::move(builder).Build();
+    auto rows = std::move(builder).Build();
 
-    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{funDecl});
+    // The stage entries of the kernel ABI over the library of kernel/filter.oz.
+    // The filter keeps no state, so its state is its static bytes.
+    auto i64Type = types.MakeInteger();
+    auto headerType = types.MakePointer(
+        NQumir::NRegistry::QumirDbNamedType(types, "KernelStatic"));
+    NOz::TFunBuilder create("filter_create");
+    create
+        .Param("header", headerType)
+        .Return(ptrU8Type)
+        .Stmt(NOz::Return(NOz::Cast(NOz::Ident("header"), ptrU8Type)));
+    auto first = [&](const std::string& pointer) {
+        return NOz::Index(NOz::Ident(pointer), NOz::Int(types, 0));
+    };
+    auto header = [&](const std::string& field) {
+        return NOz::Field(first("header"), field);
+    };
+    std::vector<TExprPtr> run{NOz::Call("filter_rows", {
+        first("input"), NOz::Ident("selection"), header("Strings"), header("Regexes")})};
+    if (referenced.contains("__arena__")) {
+        run.push_back(NOz::Call("qdb_string_arena_reset", {header("Strings")}));
+    }
+    run.push_back(NOz::Call("qdb_filter_take", {first("input"), NOz::Ident("output")}));
+    // Status 0 asks for the next batch of input 0; -3 finishes at its end.
+    NOz::TFunBuilder execute("filter_execute");
+    execute
+        .Param("state", ptrU8Type)
+        .Param("port", i64Type)
+        .Param("input", types.MakePointer(rowSetType))
+        .Param("output", rowSetRefType)
+        .Return(i64Type)
+        .Stmt(NOz::If(
+            NOz::Bin(TOperator("=="), NOz::Cast(NOz::Ident("input"), i64Type), NOz::Int(types, 0)),
+            NOz::Block({NOz::Return(NOz::Int(types, -3))})))
+        .Var("header", headerType)
+        .Assign("header", NOz::Cast(NOz::Ident("state"), headerType))
+        .Var("selection", ptrU8Type)
+        .Assign("selection", NOz::Call("qdb_filter_view", {
+            first("header"), first("input"), NOz::Ident("output")}))
+        .Stmt(NOz::If(
+            NOz::Bin(TOperator("!="), NOz::Cast(NOz::Ident("selection"), i64Type), NOz::Int(types, 0)),
+            NOz::Block(std::move(run))))
+        .Stmt(NOz::Return(NOz::Int(types, 0)));
+
+    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{
+        std::move(rows), std::move(create).Build(), std::move(execute).Build()});
 }
 
 namespace {
@@ -3065,8 +3109,10 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
                 number(3)))
         .Var("owners", ptrI64Type)
         .Assign("owners", allocAs(ptrI64Type,
-            number((ownedPtrCount + 1) * PtrSize)))
+            number((ownedPtrCount + 2) * PtrSize)))
         .Stmt(Oz::ArrayAssign("owners", number(0), number(ownedPtrCount)))
+        // No taken inputs (DestroyKernelOwnedRowSet).
+        .Stmt(Oz::ArrayAssign("owners", number(ownedPtrCount + 1), number(0)))
         .Var("owner_idx", i64Type)
         .Assign("owner_idx", number(1));
 

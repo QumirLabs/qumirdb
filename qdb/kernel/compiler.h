@@ -467,6 +467,13 @@ struct TRuntimeFilterKernel {
     uint32_t Kernel = 0;
 };
 
+// A stage kernel of the create/execute ABI (TKernelCreateFn, TKernelExecuteFn).
+struct TStageKernel {
+    std::shared_ptr<TKernelSlot> Slot;
+    // Index of the kernel in the sink (0 without a sink).
+    uint32_t Kernel = 0;
+};
+
 // Compiles qumir core-lang kernel sources to LLVM JIT function pointers.
 class TKernelCompiler {
 public:
@@ -489,21 +496,6 @@ public:
         Opts_.PrintIr = Diagnostics_ != nullptr;
         Opts_.PrintLlvm = Diagnostics_ != nullptr;
     }
-
-    // Filter dispatch: called per batch to fill the selection buffer
-    // rowSet.Selection. inputSelection is the mask the batch arrived with
-    // (null = every row); rows outside it get 0 and are not evaluated.
-    // A plain struct, so a call has no type-erased indirection. The entry
-    // point is read from Slot on every call, because JIT finalization fills it
-    // after this object is created and copied.
-    struct TFilterDispatch {
-        void operator()(TRowSet& rowSet, const uint8_t* inputSelection) const;
-
-        std::shared_ptr<TKernelSlot> Slot;
-        std::shared_ptr<TRuntimeContext> Runtime;
-        // Index of the filter kernel in the sink (0 without a sink).
-        uint32_t Kernel = 0;
-    };
 
     // Project dispatch: called per batch; for each computed column k and row i,
     // writes outBuffers[k][i] = <expr_k>. outBuffers has one pointer per computed
@@ -649,9 +641,10 @@ public:
 
     std::shared_ptr<TKernelSlot> CompileInstrumentation();
 
-    // Compiles a filter kernel for the given input struct type and predicate.
-    // Returns a dispatch lambda that calls the compiled kernel.
-    TFilterDispatch CompileFilter(const NKernel::TOperatorKernelSpec& spec);
+    // Compiles the filter stage kernel (kernel/filter.oz) for the given input
+    // struct type and predicate. Its entries follow TKernelCreateFn and
+    // TKernelExecuteFn.
+    TStageKernel CompileFilter(const NKernel::TOperatorKernelSpec& spec);
 
     // Entry points follow RuntimeFilterKernelEntrypoints.
     TRuntimeFilterKernel CompileRuntimeFilter();

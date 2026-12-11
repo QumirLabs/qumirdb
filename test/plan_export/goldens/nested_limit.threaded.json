@@ -20,8 +20,18 @@
       "id": 1,
       "kind": "filter",
       "label": "filter (>= |t.k| 2)",
+      "output": [
+        {
+          "name": "k",
+          "nullable": false,
+          "type": "i64"
+        }
+      ],
       "predicate": "(>= |t.k| 2)",
-      "stageId": 7
+      "stageId": 7,
+      "static": [
+        -1
+      ]
     },
     {
       "id": 2,

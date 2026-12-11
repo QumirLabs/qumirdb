@@ -96,7 +96,6 @@ add_library(qumirdb
     kernel/image.cpp
     exec/instrumentation/operator.cpp
     scheduler/instrumentation/task.cpp
-    exec/filter_exec.cpp
     exec/project_exec.cpp
     exec/aggregate_exec.cpp
     exec/join_exec.cpp
@@ -160,6 +159,7 @@ install(FILES
     COMPONENT engine)
 
 install(FILES
+    kernel/filter.oz
     kernel/instrumentation.oz
     kernel/row_table.oz
     kernel/aggregation/sum_runs.oz
