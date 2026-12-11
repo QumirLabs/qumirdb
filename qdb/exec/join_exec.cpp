@@ -49,7 +49,7 @@ TInnerJoinProcessor::TInnerJoinProcessor(
 {
     // Its markers need the complete right side; no input order is wired yet.
     if (JoinType_ == EJoinType::LeftMark) {
-        throw std::runtime_error("left_mark join is not supported by the join processor yet");
+        throw std::logic_error("left_mark join is not supported by the join processor yet");
     }
 }
 
@@ -97,7 +97,7 @@ void TInnerJoinProcessor::EnsureInit() {
             nullptr,
             JoinInitialCapacity,
             JoinOp(EJoinKernelOp::Init))) {
-        throw std::runtime_error("join hash table initialization failed");
+        throw std::logic_error("join hash table initialization failed");
     }
     ObserveInstrumentation();
 }
@@ -125,7 +125,7 @@ bool TInnerJoinProcessor::DrainMaterialized(TRowSet& rowSet) {
         &PairBuffer_, leftStore, rightStore, leftStore, rightStore,
         MaterializeCursor_, JoinOutputBatchRows, &out);
     if (produced <= 0) {
-        throw std::runtime_error("join materialize failed");
+        throw std::logic_error("join materialize failed");
     }
     AdoptKernelOwnedRowSet(out);
     MaterializeCursor_ += produced;
@@ -156,7 +156,7 @@ void TInnerJoinProcessor::DrainStreamingPairs(
             &PairBuffer_, leftStore, rightStore, streamLeft, streamRight,
             MaterializeCursor_, JoinOutputBatchRows, &out);
         if (produced <= 0) {
-            throw std::runtime_error("join materialize failed");
+            throw std::logic_error("join materialize failed");
         }
         AdoptKernelOwnedRowSet(out);
         ReadyOutput_.push_back(out);
@@ -212,7 +212,7 @@ bool TInnerJoinProcessor::PullOneInputBatch(
                 const_cast<TRowSet*>(RightRows_.Data()),
                 0,
                 JoinOp(EJoinKernelOp::UpdateLeft))) {
-            throw std::runtime_error("join kernel update failed");
+            throw std::logic_error("join kernel update failed");
         }
         return true;
     };
@@ -250,7 +250,7 @@ bool TInnerJoinProcessor::PullOneInputBatch(
             if (keyOnly) {
                 Release(&batch);
             }
-            throw std::runtime_error("join kernel update failed");
+            throw std::logic_error("join kernel update failed");
         }
         if (keyOnly) {
             Release(&batch);
@@ -281,7 +281,7 @@ bool TInnerJoinProcessor::PullOneInputBatch(
                 0,
                 JoinOp(EJoinKernelOp::StreamLeft))) {
             Release(&batch);
-            throw std::runtime_error("join kernel update failed");
+            throw std::logic_error("join kernel update failed");
         }
         DrainStreamingPairs(batch, EJoinSide::Left);
         Release(&batch);
@@ -311,7 +311,7 @@ bool TInnerJoinProcessor::PullOneInputBatch(
                 0,
                 JoinOp(EJoinKernelOp::StreamRight))) {
             Release(&batch);
-            throw std::runtime_error("join kernel update failed");
+            throw std::logic_error("join kernel update failed");
         }
         DrainStreamingPairs(batch, EJoinSide::Right);
         Release(&batch);
@@ -394,7 +394,7 @@ void TInnerJoinProcessor::FinalizePreservedRows() {
             const_cast<TRowSet*>(RightRows_.Data()),
             0,
             JoinOp(op))) {
-        throw std::runtime_error("join finalize of preserved rows failed");
+        throw std::logic_error("join finalize of preserved rows failed");
     }
     PreservedFinalized_ = true;
 }
@@ -434,7 +434,7 @@ bool TInnerJoinProcessor::PullSemiAntiBatch(
                 const_cast<TRowSet*>(RightRows_.Data()),
                 0,
                 JoinOp(EJoinKernelOp::UpdateLeft))) {
-            throw std::runtime_error("join kernel update failed");
+            throw std::logic_error("join kernel update failed");
         }
         PairBuffer_.Count = 0;
         return true;
@@ -461,7 +461,7 @@ bool TInnerJoinProcessor::PullSemiAntiBatch(
                 0,
                 JoinOp(EJoinKernelOp::UpdateRight))) {
             Release(&batch);
-            throw std::runtime_error("join kernel update failed");
+            throw std::logic_error("join kernel update failed");
         }
         PairBuffer_.Count = 0;
         Release(&batch);
@@ -482,7 +482,7 @@ void TInnerJoinProcessor::FinalizeSemiAntiJoin() {
             const_cast<TRowSet*>(RightRows_.Data()),
             0,
             JoinOp(EJoinKernelOp::Finalize))) {
-        throw std::runtime_error("join semi/anti finalize failed");
+        throw std::logic_error("join semi/anti finalize failed");
     }
     SemiAntiFinalized_ = true;
 }
@@ -583,7 +583,7 @@ TCrossJoinProcessor::TCrossJoinProcessor(
 {
     // The nested-loop kernel has no marker emission.
     if (JoinType_ == EJoinType::LeftMark) {
-        throw std::runtime_error("left_mark join is not supported by the nested-loop join processor");
+        throw std::logic_error("left_mark join is not supported by the nested-loop join processor");
     }
 }
 
@@ -619,7 +619,7 @@ bool TCrossJoinProcessor::DrainMaterialized(TRowSet& rowSet) {
         &PairBuffer_, leftStore, rightStore, leftStore, rightStore,
         MaterializeCursor_, JoinOutputBatchRows, &out);
     if (produced <= 0) {
-        throw std::runtime_error("cross join materialize failed");
+        throw std::logic_error("cross join materialize failed");
     }
     AdoptKernelOwnedRowSet(out);
     MaterializeCursor_ += produced;
@@ -685,7 +685,7 @@ EJoinProcessorResult TCrossJoinProcessor::Process(
             StreamDone_ = true;
             if (KeepsUnmatchedRight() &&
                 !Dispatch(0, ECrossJoinKernelOp::EmitUnmatchedRight)) {
-                throw std::runtime_error("cross join unmatched-right emission failed");
+                throw std::logic_error("cross join unmatched-right emission failed");
             }
             continue;
         }
@@ -695,7 +695,7 @@ EJoinProcessorResult TCrossJoinProcessor::Process(
         }
         const int32_t batchIdx = StreamedRows_.PushBatch(batch);
         if (!Dispatch(batchIdx, emit)) {
-            throw std::runtime_error("cross join kernel update failed");
+            throw std::logic_error("cross join kernel update failed");
         }
         if (DrainMaterialized(output)) {
             return EJoinProcessorResult::OK;

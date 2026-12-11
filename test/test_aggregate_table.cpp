@@ -1095,7 +1095,7 @@ TEST_F(AggregateTable, StringReducersKeepTheSwissTableAndSeededTablesStartSwiss)
     EXPECT_GT(seededKernels.RowBytes, 0);
     EXPECT_THROW(
         TAggregateProcessor(seededKernels, {.Layout = EAggregateTableLayout::Row}, 2),
-        std::invalid_argument);
+        std::logic_error);
 
     auto groups = [](TAggregateProcessor& processor) {
         TRowSet result{};

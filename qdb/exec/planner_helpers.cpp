@@ -599,7 +599,7 @@ TFilterPlan BuildFilterPlan(
     }
     auto* inputStruct = static_cast<const NQumir::NAst::TStructType*>(inputType);
     if (!inputStruct) {
-        throw std::runtime_error("filter input must have TStructType");
+        throw std::logic_error("filter input must have TStructType");
     }
 
     auto spec = NKernel::BuildFilterKernelSpec(
@@ -627,7 +627,7 @@ TFilterColumnPlan BuildFilterColumnPlan(
     auto* inputStruct = static_cast<const NQumir::NAst::TStructType*>(
         inputType);
     if (!inputStruct) {
-        throw std::runtime_error("filter input must have TStructType");
+        throw std::logic_error("filter input must have TStructType");
     }
 
     // Emit exactly the pruned output columns; a schema identical to the input
@@ -710,7 +710,7 @@ TProjectColumnPlan BuildProjectColumnPlan(
                 inputStruct.Fields.begin(), inputStruct.Fields.end(),
                 [&](const auto& field) { return field.first == exprName; });
             if (it == inputStruct.Fields.end()) {
-                throw std::runtime_error("project column not found: " + exprName);
+                throw std::logic_error("project column not found: " + exprName);
             }
             plan.Columns.push_back({
                 .Computed = false,
@@ -802,7 +802,7 @@ TProjectPlan BuildProjectPlan(
     }
     auto* inputStruct = static_cast<const NQumir::NAst::TStructType*>(inputType);
     if (!inputStruct) {
-        throw std::runtime_error("project input must have TStructType");
+        throw std::logic_error("project input must have TStructType");
     }
 
     auto plan = BuildProjectColumnPlan(types, project, *inputStruct, options.Annotation, decodeCodes);
@@ -878,14 +878,14 @@ TSortPlanData BuildSortPlanData(
 {
     auto* inputStruct = static_cast<const NQumir::NAst::TStructType*>(inputTypePtr);
     if (!inputStruct) {
-        throw std::runtime_error("sort input must have TStructType");
+        throw std::logic_error("sort input must have TStructType");
     }
     const auto& inputType = *inputStruct;
     auto spec = NKernel::BuildSortKernelSpec(types, inputType, keys, std::string(kernelName));
     PrintKernelSpec(options.Diagnostics, spec);
     auto sortInputs = BuildSortKernelInputs(spec);
     if (!sortInputs.AllKeysRadixSortable || sortInputs.RadixKeys.empty()) {
-        throw std::runtime_error("sort kernel is unavailable for requested keys");
+        throw std::logic_error("sort kernel is unavailable for requested keys");
     }
     TSortPlanData plan{.Keys = keys, .KeyColumns = SortColumnRefs(sortInputs.RadixKeys)};
     {
@@ -945,7 +945,7 @@ TWindowPlanData BuildWindowPlanData(
     using namespace NQumir::NAst;
     auto* inputStruct = static_cast<const TStructType*>(inputType);
     if (!inputStruct) {
-        throw std::runtime_error("window input must have TStructType");
+        throw std::logic_error("window input must have TStructType");
     }
 
     // Resolve a key/arg name the same way the hash-shuffle does (MakeGroupKeyHash
@@ -962,7 +962,7 @@ TWindowPlanData BuildWindowPlanData(
                 return static_cast<int32_t>(i);
             }
         }
-        throw std::runtime_error("window: column not found: " + name);
+        throw std::logic_error("window: column not found: " + name);
     };
 
     // Combined sort keys: partition (asc) ++ order. Clusters partitions and

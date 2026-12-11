@@ -29,13 +29,13 @@ TLateMaterializeProcessor::TLateMaterializeProcessor(
     , LocatorColumn_(locatorColumn)
 {
     if (!Reader_) {
-        throw std::invalid_argument("late materialize: row reader is null");
+        throw std::logic_error("late materialize: row reader is null");
     }
 }
 
 void TLateMaterializeProcessor::Add(TRowSet& rowSet) {
     if (LocatorColumn_ < 0 || LocatorColumn_ >= rowSet.ColumnCount) {
-        throw std::runtime_error("late materialize: locator column is out of range");
+        throw std::logic_error("late materialize: locator column is out of range");
     }
     const auto& column = rowSet.Columns[LocatorColumn_];
     const auto* ids = reinterpret_cast<const TPhysicalRowId*>(column.Data);
@@ -67,7 +67,7 @@ void MergeLateMaterializedColumns(
     TRowSet& output)
 {
     if (partitions.empty()) {
-        throw std::runtime_error(
+        throw std::logic_error(
             "late materialize: cannot merge an empty lookup result");
     }
 
@@ -75,11 +75,11 @@ void MergeLateMaterializedColumns(
     int64_t columnCount = 0;
     for (const auto& partition : partitions) {
         if (partition.RowCount != rowCount) {
-            throw std::runtime_error(
+            throw std::logic_error(
                 "late materialize: lookup partitions have different row counts");
         }
         if (partition.Selection) {
-            throw std::runtime_error(
+            throw std::logic_error(
                 "late materialize: lookup partition has a selection vector");
         }
         columnCount += partition.ColumnCount;

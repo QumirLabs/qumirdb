@@ -54,13 +54,13 @@ public:
 private:
     void Initialize() {
         if (!Lowered_.Graph) {
-            throw std::runtime_error("exec plan builder: missing task graph");
+            throw std::logic_error("exec plan builder: missing task graph");
         }
         for (const auto& stage : Lowered_.ExecStages) {
             if (stage.Id == InvalidExecStageId ||
                 !Stages_.emplace(stage.Id, &stage).second)
             {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "exec plan builder: invalid or duplicate stage id");
             }
         }
@@ -69,14 +69,14 @@ private:
                 continue;
             }
             if (!Stages_.contains(node->ExecStageId)) {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "exec plan builder: task references an unknown stage id");
             }
             StageNodes_[node->ExecStageId].push_back(node.get());
         }
         for (const auto& [stageId, _] : Stages_) {
             if (!StageNodes_.contains(stageId)) {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "exec plan builder: stage has no physical tasks");
             }
         }
@@ -86,7 +86,7 @@ private:
         for (size_t i = 0; i < Lowered_.Kernels.size(); ++i) {
             const auto stageId = Lowered_.Kernels[i].ExecStageId;
             if (stageId == InvalidExecStageId || !Stages_.contains(stageId)) {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "exec plan builder: kernel references an unknown stage id");
             }
             KernelIndexes_[stageId].push_back(i);
@@ -183,7 +183,7 @@ private:
             case EExecPlanNodeKind::CrossJoin:
                 return 2;
             case EExecPlanNodeKind::UnionAll:
-                throw std::runtime_error(
+                throw std::logic_error(
                     "exec plan builder: union is not a lowered stage");
             default:
                 return 1;
@@ -194,7 +194,7 @@ private:
         auto resolved = Inputs(stage.Id);
         const size_t arity = Arity(stage.Kind);
         if (resolved.size() != arity) {
-            throw std::runtime_error(
+            throw std::logic_error(
                 "exec plan builder: '" +
                 std::string(ExecPlanNodeKindName(stage.Kind)) +
                 "' expected " + std::to_string(arity) + " inputs, got " +
@@ -205,7 +205,7 @@ private:
         for (size_t input = 0; input < arity; ++input) {
             auto it = resolved.find(input);
             if (it == resolved.end()) {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "exec plan builder: missing ordered input " +
                     std::to_string(input));
             }
@@ -255,7 +255,7 @@ private:
 
     TBuildResult BuildUnion(const std::vector<TExecStageId>& stageIds) {
         if (stageIds.empty()) {
-            throw std::runtime_error("exec plan builder: union has no inputs");
+            throw std::logic_error("exec plan builder: union has no inputs");
         }
         if (stageIds.size() == 1) {
             return BuildStage(stageIds.front());
@@ -268,7 +268,7 @@ private:
         const auto& output = branches.front().OutputType;
         for (size_t i = 1; i < branches.size(); ++i) {
             if (!SameUnionColumns(output, branches[i].OutputType)) {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "exec plan builder: union input schemas differ");
             }
         }
@@ -283,7 +283,7 @@ private:
         }
         const auto stageIt = Stages_.find(stageId);
         if (stageIt == Stages_.end() || !stageIt->second->Operator) {
-            throw std::runtime_error(
+            throw std::logic_error(
                 "exec plan builder: missing stage metadata");
         }
         const auto& stage = *stageIt->second;
@@ -324,7 +324,7 @@ private:
             }
             case EExecPlanNodeKind::RuntimeFilter:
                 if (!stage.RuntimeFilterUse) {
-                    throw std::runtime_error(
+                    throw std::logic_error(
                         "exec plan builder: runtime filter has no binding");
                 }
                 outputType = inputs[0].OutputType;
@@ -370,7 +370,7 @@ private:
                 const auto producerStage = InputStage(stage.Id, 0);
                 const auto materialized = Materializations_.find(producerStage);
                 if (materialized == Materializations_.end()) {
-                    throw std::runtime_error(
+                    throw std::logic_error(
                         "exec plan builder: CTE producer is not materialized");
                 }
                 materialization = materialized->second;
@@ -412,7 +412,7 @@ private:
                 break;
             }
             case EExecPlanNodeKind::UnionAll:
-                throw std::runtime_error(
+                throw std::logic_error(
                     "exec plan builder: union cannot have lowered metadata");
         }
 
@@ -430,7 +430,7 @@ private:
         auto resolved = Inputs(stageId);
         auto it = resolved.find(input);
         if (it == resolved.end() || it->second.size() != 1) {
-            throw std::runtime_error(
+            throw std::logic_error(
                 "exec plan builder: expected one upstream stage");
         }
         return it->second.front();
@@ -445,7 +445,7 @@ private:
         }
         SortUnique(result);
         if (result.empty()) {
-            throw std::runtime_error("exec plan builder: graph has no root stage");
+            throw std::logic_error("exec plan builder: graph has no root stage");
         }
         return result;
     }

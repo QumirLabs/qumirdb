@@ -157,10 +157,10 @@ TEST(RuntimeFilterKernel, BindsWhenTheQueryIsFinalized) {
 }
 
 TEST_F(RuntimeFilter, RequiresTheKernel) {
-    EXPECT_THROW(TRuntimeFilter(nullptr), std::invalid_argument);
-    EXPECT_THROW(TRuntimeFilter(std::make_shared<TRuntimeContext>()), std::invalid_argument);
-    EXPECT_THROW(TRuntimeFilterBuilder(nullptr, 8, nullptr), std::invalid_argument);
-    EXPECT_THROW(TRuntimeFilterBuilder(Context_, 8, nullptr), std::invalid_argument);
+    EXPECT_THROW(TRuntimeFilter(nullptr), std::logic_error);
+    EXPECT_THROW(TRuntimeFilter(std::make_shared<TRuntimeContext>()), std::logic_error);
+    EXPECT_THROW(TRuntimeFilterBuilder(nullptr, 8, nullptr), std::logic_error);
+    EXPECT_THROW(TRuntimeFilterBuilder(Context_, 8, nullptr), std::logic_error);
 }
 
 TEST_F(RuntimeFilter, NeverRejectsAKeyItWasGiven) {

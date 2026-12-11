@@ -15,7 +15,7 @@ std::vector<int64_t> InstrumentationColumnWidths(const NQumir::NAst::TTypePtr& t
     using namespace NQumir::NAst;
     auto structure = TMaybeType<TStructType>(UnwrapNamedValueType(type));
     if (!structure) {
-        throw std::runtime_error("instrumentation rowset schema must be a struct");
+        throw std::logic_error("instrumentation rowset schema must be a struct");
     }
     std::vector<int64_t> widths;
     for (const auto& [name, field] : structure.Cast()->Fields) {
@@ -25,7 +25,7 @@ std::vector<int64_t> InstrumentationColumnWidths(const NQumir::NAst::TTypePtr& t
         } else if (const auto width = NKernel::FixedValueWidth(field)) {
             widths.push_back(width);
         } else {
-            throw std::runtime_error("unsupported instrumentation column: " + field->ToString());
+            throw std::logic_error("unsupported instrumentation column: " + field->ToString());
         }
     }
     return widths;
@@ -33,7 +33,7 @@ std::vector<int64_t> InstrumentationColumnWidths(const NQumir::NAst::TTypePtr& t
 
 void TRowSetInstrumentation::Add(const TRowSet& rowSet) {
     if (rowSet.ColumnCount != static_cast<int64_t>(Widths.size())) {
-        throw std::runtime_error("instrumentation rowset/schema column count mismatch");
+        throw std::logic_error("instrumentation rowset/schema column count mismatch");
     }
     using TMeasure = void(*)(const TRowSet*, const int64_t*, int64_t*);
     int64_t values[2] = {};
