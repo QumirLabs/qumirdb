@@ -613,7 +613,24 @@ public:
         if (!found->second) {
             return std::unexpected(TError(location, "ambiguous input column: " + name));
         }
+        if (auto unsupported = RejectUnsupported(*found->second, name, location); !unsupported) {
+            return std::unexpected(unsupported.error());
+        }
         return found->second;
+    }
+
+    // Every lookup of a column by name goes through Find, which rejects a source
+    // column of unsupported type here; `*` expansion has no name to look up.
+    std::expected<void, TError> RejectUnsupported(
+        const std::string& column,
+        const std::string& name,
+        const TLocation& location) const
+    {
+        if (auto unsupported = Unsupported_.find(column); unsupported != Unsupported_.end()) {
+            return std::unexpected(TError(location,
+                "column \"" + name + "\" has unsupported type " + unsupported->second));
+        }
+        return {};
     }
 
     // Rewrites an identifier to its physical column; false when no input has it.
@@ -624,10 +641,6 @@ public:
             return std::unexpected(column.error());
         }
         if (*column) {
-            if (auto unsupported = Unsupported_.find(**column); unsupported != Unsupported_.end()) {
-                return std::unexpected(TError(reference->Location,
-                    "column \"" + ident->Name + "\" has unsupported type " + unsupported->second));
-            }
             ident->Name = **column;
         }
         return column->has_value();
@@ -2768,7 +2781,7 @@ std::expected<TRelation, TError> BuildSelect(
                 prefix += part + ".";
             }
             const auto expanded = projections.size();
-            const auto unsupported = UnsupportedColumns(from);
+            const TNameScope scope({from});
             for (size_t column = 0; column < schema->Fields.size(); ++column) {
                 const auto& label = from.Labels[column];
                 if (label.empty() || (!prefix.empty() && label.rfind(prefix, 0) != 0)
@@ -2776,9 +2789,10 @@ std::expected<TRelation, TError> BuildSelect(
                 {
                     continue;
                 }
-                if (auto bad = unsupported.find(schema->Fields[column].first); bad != unsupported.end()) {
-                    return std::unexpected(TError("column \"" + BareColumnName(label)
-                        + "\" has unsupported type " + bad->second));
+                if (auto checked = scope.RejectUnsupported(schema->Fields[column].first, BareColumnName(label), {});
+                    !checked)
+                {
+                    return std::unexpected(checked.error());
                 }
                 projections.push_back({
                     .Name = BareColumnName(label), .Expression = Ident({}, schema->Fields[column].first) });

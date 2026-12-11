@@ -252,7 +252,11 @@ TEST(SqlBinding, UnsupportedSourceColumnTypeNamesTheColumn) {
         arrow::schema({arrow::field("a", arrow::int64()), arrow::field("l", listType)}), 1,
         {ints.Finish().ValueOrDie(), lists.Finish().ValueOrDie()}));
     TParquetFile file(path);
-    for (const auto* sql : {"SELECT a, l FROM t", "SELECT * FROM t", "SELECT a FROM t WHERE l IS NULL"}) {
+    for (const auto* sql : {
+        "SELECT a, l FROM t", "SELECT * FROM t", "SELECT a FROM t WHERE l IS NULL",
+        "SELECT a FROM t GROUP BY a, l", "SELECT a FROM t ORDER BY l",
+        "SELECT x.a FROM t AS x JOIN t AS y USING (l)",
+    }) {
         SCOPED_TRACE(sql);
         auto plan = TryBuildSqlPlan(sql, file);
         ASSERT_FALSE(plan);
