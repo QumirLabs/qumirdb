@@ -2,6 +2,7 @@
 
 #include <qdb/exec/join_exec.h>
 #include <qdb/exec/instrumentation/operator.h>
+#include <qdb/exec/row_join_table_ptr.h>
 #include <qdb/io/io.h>
 #include <qdb/kernel/compiler.h>
 
@@ -81,8 +82,6 @@ private:
     bool Initialized_ = false;
     bool Sealed_ = false;
 };
-
-using TRowJoinTablePtr = std::shared_ptr<TRowJoinTable>;
 
 inline TRowJoinTablePtr MakeRowJoinTable(TRowJoinKernels kernels) {
     return std::make_shared<TRowJoinTable>(std::move(kernels));

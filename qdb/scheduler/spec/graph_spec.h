@@ -1,7 +1,7 @@
 #pragma once
 
 #include <qdb/exec/plan_data.h>
-#include <qdb/exec/row_join_exec.h>
+#include <qdb/exec/row_join_table_ptr.h>
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/io/io.h>
 #include <qdb/io/parquet/table_cache.h>
@@ -434,9 +434,9 @@ struct TRowJoinNode {
     EJoinBuildSide BuildSide = EJoinBuildSide::Auto;
     // Probe bytes the task may hold while its table is being built.
     uint64_t ProbeHoldBytes = 0;
-    // Set: the task probes the table of the TRowJoinBuildNode of this Table, an
-    // earlier node of its graph, and its BuildSide port only ends once that
-    // table is sealed.
+    // Set: the task probes the table of the TRowJoinBuildNode of this Table, a
+    // node of its graph, and its BuildSide port only ends once that table is
+    // sealed.
     std::optional<uint32_t> Table;
 
     void Fields(this auto& self, auto& v)
@@ -859,7 +859,8 @@ struct TNodeTaskContext {
     std::vector<std::shared_ptr<TRuntimeFilterExport>> RuntimeFilterExports;
     // By TScanMorselsSpec::Queue: filled by the scan lanes as they are built.
     std::unordered_map<uint32_t, std::shared_ptr<TScanMorselQueue>> ScanMorselQueues;
-    // By TRowJoinBuildNode::Table: made by the build node, shared by its probe lanes.
+    // By TRowJoinBuildNode::Table: made by AddRowJoinTable, shared by the build
+    // task and its probe lanes.
     std::unordered_map<uint32_t, TRowJoinTablePtr> RowJoinTables;
 };
 
@@ -876,6 +877,11 @@ void AppendCteObjects(
 void AppendRuntimeFilterBindings(
     const std::vector<TRuntimeFilterBindingSpec>& filters, IRuntimeFilterBindingFactory& factory,
     TNodeTaskContext& context);
+
+// Makes the table of a TRowJoinBuildNode before the tasks of its graph: a
+// replica of a build task on another node comes after the probe lanes that
+// read its table. Throws std::runtime_error on a second build of one table.
+void AddRowJoinTable(const TNodeBody& body, TNodeTaskContext& context);
 
 // Builds the task of one node; port connections index `connections`. The
 // lowerer builds the tasks of these kinds through this too. A runtime filter

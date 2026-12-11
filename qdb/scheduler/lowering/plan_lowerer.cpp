@@ -105,6 +105,7 @@ NScheduler::TTaskNode& AddTask(
     NScheduler::TNodeSpec record,
     NScheduler::TNodeTaskContext& context)
 {
+    NScheduler::AddRowJoinTable(record.Body, context);
     auto& node = graph.AddOwnedNode(
         NScheduler::MakeNodeTask(record.Body, GraphConnections(graph), context));
     node.ExecStageId = record.ExecStageId;
@@ -3544,8 +3545,10 @@ private:
         const std::array<std::string, 2> labels{"join-left-repartition", "join-right-repartition"};
         if (exchange.SharedBuild) {
             // A shuffle into one partition gathers the build lanes, compacts their rows
-            // and hashes their keys for the build task. Its finish publishes the table
-            // to the probe tasks, one per probe lane, through a broadcast without rows.
+            // and hashes their keys for the build task, through a broadcast that the
+            // partitioner widens for replicas of that task on other nodes. Its finish
+            // publishes the table to the probe tasks, one per probe lane, through a
+            // broadcast without rows.
             const size_t probe = exchange.KeepLeft ? 0 : 1;
             const size_t build = 1 - probe;
             if (Diagnostics_) {
@@ -3557,6 +3560,20 @@ private:
             kernelSpec.HasPrecomputedHash[probe] = reuseInputHash[probe];
             const auto gather = BuildRepartitionExchange(*outs[build], *pipes[build], lanes[build], 1,
                 joinHash(build), labels[build], reuseInputHash[build]);
+            auto& rows = AddConn<NScheduler::TBroadcastConnection>(1, 1, "join-build-broadcast");
+            SetRowType(rows, outs[build]->OutputType);
+            auto& forward = AddNode({
+                .TaskGroupId = NewTaskGroup(),
+                .DebugKind = "broadcast",
+                .DebugLabel = JoinDebugLabel(join),
+                .Body = NScheduler::TForwardNode{
+                    .In = PortSpec(Graph_, gather.Partitions[0], 0),
+                    .Out = PortSpec(Graph_, &rows, 0),
+                },
+            });
+            for (size_t s = 0; s < gather.Nodes.size(); ++s) {
+                Graph_.AddEdge(*gather.Nodes[s], forward, *gather.Partitions[0], s, 0);
+            }
             auto rowJoin = std::get<NScheduler::TRowJoinNode>(compileJoin());
             rowJoin.Table = RowJoinTables_++;
             auto& publish = AddConn<NScheduler::TBroadcastConnection>(1, lanes[probe], "join-publish");
@@ -3566,15 +3583,13 @@ private:
                 .DebugKind = "join-build",
                 .DebugLabel = JoinDebugLabel(join),
                 .Body = NScheduler::TRowJoinBuildNode{
-                    .In = PortSpec(Graph_, gather.Partitions[0], 0),
+                    .In = PortSpec(Graph_, &rows, 0),
                     .Out = PortSpec(Graph_, &publish, 0),
                     .Kernels = rowJoin.Kernels,
                     .Table = *rowJoin.Table,
                 },
             });
-            for (size_t s = 0; s < gather.Nodes.size(); ++s) {
-                Graph_.AddEdge(*gather.Nodes[s], buildNode, *gather.Partitions[0], s, 0, build);
-            }
+            Graph_.AddEdge(forward, buildNode, rows, 0, 0, build);
             TLoweredOutput result{.OutputType = kernelSpec.OutputSchema};
             for (size_t m = 0; m < lanes[probe]; ++m) {
                 auto& node = probe == 0
@@ -4556,6 +4571,28 @@ void RecordRelayCut(TLoweredPlan& lowered, const TCut& cut) {
     records[cut.Relay->ExecutionSlot] = std::move(relay);
 }
 
+// The records of a cut to a replica of a row join build task: the sink reads
+// the replica's lane of the build's input broadcast, and the replica, a copy of
+// the build's record, reads the source.
+void RecordReplicaCut(TLoweredPlan& lowered, const TCut& cut, size_t build) {
+    auto& records = lowered.NodeSpecs;
+    const auto& graph = *lowered.Graph;
+    const auto& toSink = *cut.Sink->Inbound.front();
+    const auto& toReplica = *cut.Relay->Inbound.front();
+    const auto replicaPort = PortSpec(graph, toReplica.Connection, toReplica.DstLane);
+    records[cut.Sink->ExecutionSlot] = TNodeSpec{
+        .DebugKind = cut.Sink->DebugKind,
+        .Body = TRemoteSinkNode{.In = PortSpec(graph, toSink.Connection, toSink.DstLane)},
+    };
+    records[cut.Source->ExecutionSlot] = TNodeSpec{
+        .DebugKind = cut.Source->DebugKind,
+        .Body = TRemoteSourceNode{.Out = replicaPort},
+    };
+    auto replica = records[build].value();
+    std::get<TRowJoinBuildNode>(replica.Body).In = replicaPort;
+    records[cut.Relay->ExecutionSlot] = std::move(replica);
+}
+
 // The outputs of a shuffle with an output per partition that share a port
 // merge into one, which their partitions route to.
 void MergeSharedOutputs(THashShuffleNode& shuffle) {
@@ -4576,8 +4613,12 @@ void MergeSharedOutputs(THashShuffleNode& shuffle) {
 
 TSealedTaskGraph ApplySplit(TLoweredPlan& lowered, TSplitPlan&& plan) {
     std::vector<EReboundPort> rebound;
+    // By split: the slot of the task a replica split copies.
+    std::vector<std::optional<size_t>> replicated;
     for (const auto& split : plan.Splits) {
         rebound.push_back(split.ReboundPort);
+        replicated.push_back(split.Replica
+            ? std::optional(split.Edges.front()->Src->ExecutionSlot) : std::nullopt);
     }
     auto& graph = *lowered.Graph;
     auto sealed = graph.Apply(std::move(plan));
@@ -4587,6 +4628,10 @@ TSealedTaskGraph ApplySplit(TLoweredPlan& lowered, TSplitPlan&& plan) {
     // The shuffles that send through a relay, by slot.
     std::set<size_t> senders;
     for (size_t i = 0; i < cuts.size(); ++i) {
+        if (i < replicated.size() && replicated[i]) {
+            RecordReplicaCut(lowered, cuts[i], *replicated[i]);
+            continue;
+        }
         if (cuts[i].Relay) {
             RecordRelayCut(lowered, cuts[i]);
             senders.insert(cuts[i].Sink->Inbound.front()->Src->ExecutionSlot);

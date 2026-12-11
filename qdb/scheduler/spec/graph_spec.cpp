@@ -437,7 +437,31 @@ TConnectionSpec ExtractConnection(const IConnection& connection)
     return spec;
 }
 
+const TRowJoinTablePtr& RowJoinTableAt(const TNodeTaskContext& context, uint32_t table)
+{
+    const auto it = context.RowJoinTables.find(table);
+    if (it == context.RowJoinTables.end()) {
+        Invalid("a row join reads a table that no node of its graph builds");
+    }
+    return it->second;
+}
+
 } // namespace
+
+void AddRowJoinTable(const TNodeBody& body, TNodeTaskContext& context)
+{
+    const auto* build = std::get_if<TRowJoinBuildNode>(&body);
+    if (!build) {
+        return;
+    }
+    auto& table = context.RowJoinTables[build->Table];
+    if (table) {
+        Invalid("a row join table has two build nodes");
+    }
+    const auto& kernels = build->Kernels;
+    table = MakeRowJoinTable(BindRowJoinKernels(
+        SlotAt(context, kernels.Kernel), SlotAt(context, kernels.ProbeMeasureKernel), kernels));
+}
 
 std::unique_ptr<ITask> MakeNodeTask(
     const TNodeBody& body, const std::vector<IConnection*>& connections, TNodeTaskContext& context)
@@ -539,25 +563,15 @@ std::unique_ptr<ITask> MakeNodeTask(
             auto bound = BindRowJoinKernels(
                 SlotAt(context, kernels.Kernel), SlotAt(context, kernels.ProbeMeasureKernel), kernels);
             if (node.Table) {
-                const auto table = context.RowJoinTables.find(*node.Table);
-                if (table == context.RowJoinTables.end()) {
-                    Invalid("a row join probes a table that no earlier node of its graph builds");
-                }
                 return MakeJoinTask<NLowering::TSchedulerRowJoinState>(
-                    node, connections, std::move(bound), table->second, node.BuildSide, node.ProbeHoldBytes);
+                    node, connections, std::move(bound), RowJoinTableAt(context, *node.Table), node.BuildSide,
+                    node.ProbeHoldBytes);
             }
             return MakeJoinTask<NLowering::TSchedulerRowJoinState>(
                 node, connections, std::move(bound), node.BuildSide, node.ProbeHoldBytes);
         } else if constexpr (std::is_same_v<TNode, TRowJoinBuildNode>) {
-            const auto& kernels = node.Kernels;
-            auto& table = context.RowJoinTables[node.Table];
-            if (table) {
-                Invalid("a row join table has two build nodes");
-            }
-            table = MakeRowJoinTable(BindRowJoinKernels(
-                SlotAt(context, kernels.Kernel), SlotAt(context, kernels.ProbeMeasureKernel), kernels));
             return std::make_unique<TRowJoinBuildTask>(
-                table, InputPort(connections, node.In), OutputPort(connections, node.Out));
+                RowJoinTableAt(context, node.Table), InputPort(connections, node.In), OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TCrossJoinNode>) {
             return MakeJoinTask<NLowering::TSchedulerCrossJoinState>(
                 node, connections,
@@ -774,6 +788,9 @@ std::unique_ptr<TTaskGraph> MaterializeGraph(
     }
     AppendRuntimeFilterBindings(spec.RuntimeFilterBindings, *filterBindings, context);
     AddRuntimeFilterExports(spec.Nodes, context);
+    for (const auto& node : spec.Nodes) {
+        AddRowJoinTable(node.Body, context);
+    }
 
     std::vector<IConnection*> connections;
     connections.reserve(spec.Connections.size());

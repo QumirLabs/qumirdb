@@ -11,7 +11,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <optional>
 #include <stack>
 #include <stdexcept>
 #include <tuple>
@@ -32,31 +31,10 @@ bool CarriesDictionaryCodes(const IConnection& connection) {
     return std::ranges::any_of(connection.RowLayouts(), &TValueLayout::Dictionary);
 }
 
-// Build task -> probe lanes of a shared row join table.
+// Build task -> probe lanes of a shared row join table, which lives in the
+// process of its build task.
 bool PublishesRowJoinTable(const TTaskEdge& edge) {
     return dynamic_cast<const TRowJoinBuildTask*>(edge.Src->Task);
-}
-
-// A shared row join table lives in the process of its build task: the probe
-// lanes take the color of the first one placed, and the build task, placed
-// after them, theirs. None for other nodes and for that first probe lane.
-std::optional<int> SharedTableColor(const TTaskNode& node, const std::unordered_map<TTaskNode*, int>& colors) {
-    for (const auto* edge : node.Outbound) {
-        if (PublishesRowJoinTable(*edge)) {
-            return colors.at(edge->Dst);
-        }
-    }
-    for (const auto* edge : node.Inbound) {
-        if (!PublishesRowJoinTable(*edge)) {
-            continue;
-        }
-        for (const auto* probe : edge->Src->Outbound) {
-            if (const auto it = colors.find(probe->Dst); it != colors.end()) {
-                return it->second;
-            }
-        }
-    }
-    return std::nullopt;
 }
 
 } // namespace
@@ -111,6 +89,9 @@ void TPartitioner::Partition(const std::vector<TTaskEdge*>& cuts) {
     // Hash shuffle edges by shuffle and destination color, in plan order.
     std::map<std::pair<const TTaskNode*, int>, size_t> shuffleSplits;
     std::vector<std::vector<TTaskEdge*>> shuffleEdges;
+    // Row join table edges by build task and probe color, in plan order.
+    std::map<std::pair<const TTaskNode*, int>, size_t> replicaSplits;
+    std::vector<std::vector<TTaskEdge*>> replicaEdges;
     for (auto* edge : cuts) {
         if (edge->Kind == ETaskEdgeKind::Dependency) {
             const auto* probe = dynamic_cast<const TRuntimeFilterTask*>(edge->Dst->Task);
@@ -144,6 +125,14 @@ void TPartitioner::Partition(const std::vector<TTaskEdge*>& cuts) {
             cteEdges[it->second].push_back(edge);
             continue;
         }
+        if (PublishesRowJoinTable(*edge)) {
+            const auto [it, added] = replicaSplits.try_emplace({edge->Src, Colors_.at(edge->Dst)}, replicaEdges.size());
+            if (added) {
+                replicaEdges.emplace_back();
+            }
+            replicaEdges[it->second].push_back(edge);
+            continue;
+        }
         if (auto* oneToOne = dynamic_cast<TOneToOneConnection*>(edge->Connection)) {
             assert(edge->SrcLane == edge->DstLane);
             PlanSplit(*edge, EReboundPort::DestinationInput, oneToOne->Capacity());
@@ -172,6 +161,32 @@ void TPartitioner::Partition(const std::vector<TTaskEdge*>& cuts) {
     for (auto& edges : cteEdges) {
         PlanCteSplit(std::move(edges));
     }
+    for (auto& edges : replicaEdges) {
+        PlanReplicaSplit(std::move(edges));
+    }
+}
+
+// The probe lanes of a row join table in another process read a replica of its
+// build task there, which reads a new lane of the build's input broadcast: a
+// node's probe lanes read only a table built on that node.
+void TPartitioner::PlanReplicaSplit(std::vector<TTaskEdge*> edges) {
+    const auto& build = *edges.front()->Src;
+    const auto& input = *build.Inbound.front();
+    auto connection = std::make_unique<TOneToOneConnection>(
+        static_cast<const TBroadcastConnection*>(input.Connection)->Capacity());
+    const auto layouts = input.Connection->RowLayouts();
+    connection->SetRowLayouts(std::vector<TValueLayout>(layouts.begin(), layouts.end()));
+    const int sourceColor = Colors_.at(edges.front()->Dst);
+    Plan_.Splits.push_back({
+        .Edges = std::move(edges),
+        .SinkColor = Colors_.at(input.Src),
+        .SourceColor = sourceColor,
+        .NewConnection = std::move(connection),
+        .SinkTask = std::make_unique<TSinkTask>(nullptr, nullptr, TInputPort{}),
+        .SourceTask = std::make_unique<TSourceTask>(nullptr, nullptr, TOutputPort{}),
+        .RelayTask = std::make_unique<TRowJoinBuildTask>(nullptr, TInputPort{}, TOutputPort{}),
+        .Replica = true,
+    });
 }
 
 // The partitions a shuffle lane sends to one other color cross in one stream:
@@ -308,11 +323,6 @@ void TPartitioner::Color() {
         std::vector<int> budget(Partitions_);
 
         auto place = [&](TTaskNode* node) {
-            if (const auto shared = SharedTableColor(*node, Colors_)) {
-                Colors_[node] = *shared;
-                ++budget[*shared];
-                return;
-            }
             int color = invalidColor;
             int colorUsage = std::numeric_limits<int>::max();
 
@@ -324,7 +334,8 @@ void TPartitioner::Color() {
                     if (it == Colors_.end()) {
                         continue;
                     }
-                    if (CarriesDictionaryCodes(*edge->Connection)) {
+                    // A build task joins a probe lane of its table; the others read replicas.
+                    if (CarriesDictionaryCodes(*edge->Connection) || PublishesRowJoinTable(*edge)) {
                         color = it->second;
                         pinned = true;
                         break;

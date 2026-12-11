@@ -10,7 +10,7 @@ namespace NScheduler {
 // Builds the row join table that every probe lane of a join reads: adds each
 // batch of its input, seals the table, then finishes its output, a broadcast
 // without rows that publishes the table to the probe tasks. They read it in
-// this process, so TPartitioner gives them and this task one color.
+// this process: TPartitioner gives the probe lanes of another one a replica.
 class TRowJoinBuildTask final : public ITask {
 public:
     TRowJoinBuildTask(TRowJoinTablePtr table, TInputPort input, TOutputPort publish);

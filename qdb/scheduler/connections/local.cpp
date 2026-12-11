@@ -320,6 +320,7 @@ bool TBroadcastConnection::Push(size_t srcId, TRowSet&& rowSet) {
             .ColumnCount = input->ColumnCount,
             .RowCount = input->RowCount,
             .Selection = input->Selection,
+            .Hash = input->Hash,
             .Destroy = DestroyBroadcastRowSet,
             .Private = data,
             .RefCount = 1,

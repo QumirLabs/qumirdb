@@ -10,12 +10,12 @@
 namespace NQdb {
 namespace NScheduler {
 
-// Colors a sealed graph into `partitions` fragments, with the build task of a
-// shared row join table in the fragment of its probe lanes, and plans the cuts
-// of the edges between colors: rowset edges one by one, the edges of a hash shuffle
-// into one color through a relay, the CTE edges of one connection and the
-// dependency edges into a runtime filter task by connection or filter and pair
-// of colors. Apply rejects any other dependency edge between colors.
+// Colors a sealed graph into `partitions` fragments and plans the cuts of the
+// edges between colors: rowset edges one by one, the edges of a hash shuffle
+// into one color through a relay, the probe lanes of a shared row join table in
+// one color through a replica of its build task, the CTE edges of one connection
+// and the dependency edges into a runtime filter task by connection or filter
+// and pair of colors. Apply rejects any other dependency edge between colors.
 class TPartitioner {
 public:
     TPartitioner(const TSealedTaskGraph& graph, int partitions);
@@ -41,6 +41,7 @@ private:
     void PlanSplit(TTaskEdge& edge, EReboundPort reboundPort, size_t capacity);
     void PlanShuffleSplit(std::vector<TTaskEdge*> edges);
     void PlanCteSplit(std::vector<TTaskEdge*> edges);
+    void PlanReplicaSplit(std::vector<TTaskEdge*> edges);
 
     std::vector<TTaskNode*> Roots_;
     int Partitions_;
