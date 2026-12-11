@@ -1,0 +1,29 @@
+{
+  "schema": "<struct (q string) (c i64)>",
+  "rows": [
+    ["count", "1"],
+    ["count", "10"],
+    ["count", "30"],
+    ["count", "40"],
+    ["count", "50"],
+    ["count", "7"],
+    ["grouped", "1"],
+    ["grouped", "10"],
+    ["grouped", "30"],
+    ["grouped", "40"],
+    ["grouped", "50"],
+    ["grouped", "7"],
+    ["max over none", "1"],
+    ["max over none", "10"],
+    ["max over none", "30"],
+    ["max over none", "40"],
+    ["max over none", "50"],
+    ["max over none", "7"],
+    ["window", "1"],
+    ["window", "10"],
+    ["window", "30"],
+    ["window", "40"],
+    ["window", "50"],
+    ["window", "7"]
+  ]
+}

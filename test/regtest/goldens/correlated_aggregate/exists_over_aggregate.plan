@@ -1,0 +1,17 @@
+union-all
+├─ project (q, c)
+│  └─ source t AS t
+├─ project (col0, c)
+│  └─ filter (! #t)
+│     └─ source t AS t_1 row-groups (! #t)
+├─ project (col0, c)
+│  └─ source t AS t_2
+├─ project (col0, c)
+│  └─ source t AS t_3
+└─ project (col0, c)
+   └─ join left_anti
+      ├─ source t AS t_4
+      └─ project (g.n)
+         └─ aggregate keys=[v.a] aggs=[count_0=count]
+            └─ filter (> |v.e| 1000)
+               └─ source v AS v row-groups (> |v.e| 1000)

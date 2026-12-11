@@ -1,0 +1,2 @@
+Error: operator does not exist: DATE = BIGINT @ Line: 1, Byte: 60, Column: 60
+

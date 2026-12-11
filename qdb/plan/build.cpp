@@ -20,6 +20,7 @@
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/nullable.h>
+#include <qdb/plan/types/type_text.h>
 
 #include <qumir/parser/ast.h>
 #include <qumir/parser/core/printer.h>
@@ -46,6 +47,7 @@ namespace {
 
 namespace NAst = NQumir::NAst;
 namespace NSql = NQdb::NSql;
+using namespace NAst::NLiterals;
 using NQumir::TError;
 using NQumir::TLocation;
 using namespace NQumir::NAst::NLiterals;
@@ -1248,6 +1250,29 @@ std::optional<TDecorrelation> AsDecorrelation(const NAst::TExprPtr& conjunct) {
     };
 }
 
+// The FROM of an EXISTS subquery as the right input of `left`, its column names kept
+// apart from those of `left`.
+std::expected<TRelation, TError> BuildExistsFrom(
+    NQumir::NAst::TTypeFactory& types,
+    const NSql::TSqlSelect& select,
+    const TRelation& left,
+    TBuildContext& context)
+{
+    auto right = BuildFrom(types, *select.From(), context);
+    if (!right) {
+        return std::unexpected(right.error());
+    }
+    return SeparateRight(types, left, std::move(*right), context);
+}
+
+// Binds an expression of an EXISTS subquery: its own columns shadow those of `outer`.
+std::expected<void, TError> BindExistsExpr(NAst::TExprPtr& expr, const TRelation& right, const TRelation& outer) {
+    const TNameScope outerScope({outer});
+    return TNameScope({right}).Bind(expr, [&](NAst::TExprPtr& reference) {
+        return outerScope.Resolve(reference);
+    });
+}
+
 // EXISTS: the subquery's FROM becomes the right side and its WHERE (correlation
 // plus local predicates) becomes the join residual.
 std::expected<TRelation, TError> DecorrelateExists(
@@ -1268,25 +1293,16 @@ std::expected<TRelation, TError> DecorrelateExists(
     if (!select->From()) {
         return std::unexpected(TError("EXISTS subquery requires FROM"));
     }
-    auto right = BuildFrom(types, *select->From(), context);
-    if (!right) {
-        return std::unexpected(right.error());
-    }
     if (select->Where() && HasSubquery(select->Where())) {
         return std::unexpected(TError("nested subqueries are not supported yet"));
     }
-    right = SeparateRight(types, left, std::move(*right), context);
+    auto right = BuildExistsFrom(types, *select, left, context);
     if (!right) {
         return std::unexpected(right.error());
     }
     NAst::TExprPtr residual = select->Where();
     if (residual) {
-        // The subquery's own columns shadow those of the outer query.
-        const TNameScope outer({left});
-        auto bound = TNameScope({*right}).Bind(residual, [&](NAst::TExprPtr& reference) {
-            return outer.Resolve(reference);
-        });
-        if (!bound) {
+        if (auto bound = BindExistsExpr(residual, *right, left); !bound) {
             return std::unexpected(bound.error());
         }
     }
@@ -1698,6 +1714,312 @@ bool HasConditionalCorrelation(const NAst::TExprPtr& expr, const TLocalSqlScope&
     return std::ranges::any_of(found, [&](const TCorrelation& correlation) {
         return std::ranges::find(required, correlation) == required.end();
     });
+}
+
+// True if `query` returns exactly one row whatever its input and outer row: an
+// aggregate without GROUP BY or HAVING, unless LIMIT 0 or OFFSET drop the row.
+bool ReturnsOneRow(const NSql::TSqlQuery& query) {
+    auto maybeSelect = NSql::TMaybeNode<NSql::TSqlSelect>(query.Body());
+    if (!maybeSelect) {
+        return false;
+    }
+    auto* select = maybeSelect.Cast();
+    auto limit = LimitClause(query);
+    if (select->GroupBy() || select->Having() || !select->SelectList()
+        || !limit || (*limit && ((*limit)->Limit == 0 || (*limit)->Offset > 0)))
+    {
+        return false;
+    }
+    return std::ranges::any_of(select->SelectList()->Items(), [](const auto* item) {
+        return HasAggregateCall(item->Expr());
+    });
+}
+
+// A DATE key equals a DATE or a TIMESTAMP only, as in PostgreSQL. Typing accepts DATE
+// against INTEGER, a TIMESTAMP being typed as its INTEGER day count (#958), and the join
+// whose key CoerceJoinKeys would check is not built.
+void CheckDateKeys(
+    NQumir::NAst::TTypeFactory& types,
+    const NAst::TExprPtr& where,
+    const NAst::TStructType& outer,
+    const NAst::TStructType& inner,
+    const TOperatorPtr& joined,
+    const NKernel::TAnnotationContext& annotation)
+{
+    auto readsOnly = [](const NAst::TExprPtr& expr, const NAst::TStructType& input) {
+        const auto names = FindUnboundVars(expr);
+        return !names.empty() && std::ranges::all_of(names, [&](const std::string& name) {
+            return std::ranges::any_of(input.Fields, [&](const auto& field) {
+                return field.first == name;
+            });
+        });
+    };
+    std::vector<NAst::TExprPtr> conjuncts;
+    FlattenConjuncts(where, conjuncts);
+    for (const auto& conjunct : conjuncts) {
+        auto maybeEquality = NAst::TMaybeNode<NAst::TBinaryExpr>(conjunct);
+        if (!maybeEquality || maybeEquality.Cast()->Operator != "=="_op) {
+            continue;
+        }
+        const auto& left = maybeEquality.Cast()->Left();
+        const auto& right = maybeEquality.Cast()->Right();
+        const bool key = (readsOnly(left, outer) && readsOnly(right, inner))
+            || (readsOnly(left, inner) && readsOnly(right, outer));
+        if (!key) {
+            continue;
+        }
+        const auto leftType = NKernel::AnnotateExprType(types, left, *joined->OutputColumns(), annotation);
+        const auto rightType = NKernel::AnnotateExprType(types, right, *joined->OutputColumns(), annotation);
+        if (IsDateType(leftType) != IsDateType(rightType)
+            && !(HoldsDayCount(leftType, left, joined) && HoldsDayCount(rightType, right, joined)))
+        {
+            throw TError(left->Location,
+                "operator does not exist: " + SqlTypeName(leftType) + " = " + SqlTypeName(rightType));
+        }
+    }
+}
+
+// The aggregate calls of the query level of `expr`, as HasAggregateCall finds them.
+void CollectAggregateCalls(const NAst::TExprPtr& expr, std::vector<NAst::TExprPtr>& calls) {
+    if (!expr) {
+        return;
+    }
+    if (auto window = NAst::TMaybeNode<NSql::TWindowExpr>(expr)) {
+        for (auto* input : WindowInputs(*window.Cast())) {
+            CollectAggregateCalls(*input, calls);
+        }
+        return;
+    }
+    if (IsAggregateCall(expr)) {
+        calls.push_back(expr);
+        return;
+    }
+    for (const auto& child : expr->Children()) {
+        CollectAggregateCalls(child, calls);
+    }
+}
+
+// Types the bound select list of a one-row subquery as BuildSelect types a SELECT over
+// its aggregate: TAggCollector replaces each aggregate call with its result column, typed
+// from `schema`, and each item is typed over the results. A column of `right` left over
+// is neither grouped nor aggregated.
+std::expected<void, TError> TypeOneRowSelectList(
+    NQumir::NAst::TTypeFactory& types,
+    std::vector<NAst::TExprPtr>& items,
+    const TRelation& right,
+    const NAst::TStructType& schema,
+    const NKernel::TAnnotationContext& annotation)
+{
+    TFreshNames names;
+    for (const auto& [name, _] : schema.Fields) {
+        names.Reserve(name);
+    }
+    TAggCollector collector(&schema, true, names, annotation);
+    for (auto& item : items) {
+        auto rewritten = collector.Rewrite(types, item);
+        if (!rewritten) {
+            return std::unexpected(rewritten.error());
+        }
+        item = std::move(*rewritten);
+    }
+    auto slots = collector.SlotTypes(types);
+    if (!slots) {
+        return std::unexpected(slots.error());
+    }
+    auto fields = schema.Fields;
+    fields.insert(fields.end(), slots->begin(), slots->end());
+    const auto* results = types.MakeStruct(std::move(fields));
+    const auto rightColumns = ColumnNames(right.Plan);
+    for (const auto& item : items) {
+        // Typed first: var_samp(v), an unknown function, fails as one, not as an ungrouped v.
+        if (!HasWindowExprLocal(item)) {
+            try {
+                NKernel::AnnotateExprType(types, item, *results, annotation);
+            } catch (const TError& error) {
+                return std::unexpected(error);
+            }
+        }
+        for (const auto& ident : FindUnboundIdents(item)) {
+            auto column = std::ranges::find(rightColumns, ident->Name);
+            if (column == rightColumns.end()) {
+                continue;
+            }
+            const auto& label = right.Labels[column - rightColumns.begin()];
+            return std::unexpected(TError(ident->Location, "column " + (label.empty() ? ident->Name : label)
+                + " must appear in GROUP BY or be used in an aggregate function"));
+        }
+    }
+    return {};
+}
+
+// True if EXISTS over `query` folds: it returns one row whatever its outer row. Not for
+// another shape, an aggregate of outer columns only, which belongs to the outer query,
+// or a subquery that reads columns of a grouped outer query. Decided on names before
+// anything is built, since building binds the FROM in place and the existing path
+// builds it again.
+std::expected<bool, TError> FoldsToTrue(
+    const NSql::TSqlQuery& query,
+    const TRelation& outer,
+    bool outerGrouped,
+    const TBuildContext& context)
+{
+    if (!ReturnsOneRow(query) || query.WithClause()) {
+        return false;
+    }
+    auto* select = NSql::TMaybeNode<NSql::TSqlSelect>(query.Body()).Cast();
+    const auto items = select->SelectList()->Items();
+    const bool nested = HasSubquery(select->Where()) || std::ranges::any_of(items, [](const auto* item) {
+        return item->Star || HasSubquery(item->Expr());
+    });
+    if (!select->From() || nested) {
+        return false;
+    }
+    auto local = CollectSubqueryScope(query, *select->From(), context.Sources);
+    if (!local) {
+        return std::unexpected(local.error());
+    }
+    // count(*) reads no column, and a name of neither input is left for binding to report.
+    const TNameScope outerScope({outer});
+    auto isLocal = [&](const std::string& name) {
+        return name != "*" && local->IsLocal(name);
+    };
+    auto isOuter = [&](const std::string& name) {
+        if (name == "*" || isLocal(name)) {
+            return false;
+        }
+        auto found = outerScope.Find(name, {});
+        return !found || found->has_value();
+    };
+    auto readsOuter = [&](const NAst::TExprPtr& expr) {
+        return std::ranges::any_of(FindUnboundVars(expr), isOuter);
+    };
+    std::vector<NAst::TExprPtr> calls;
+    for (const auto* item : items) {
+        CollectAggregateCalls(item->Expr(), calls);
+    }
+    const bool outerAggregate = std::ranges::any_of(calls, [&](const NAst::TExprPtr& call) {
+        const auto names = FindUnboundVars(call);
+        return std::ranges::any_of(names, isOuter) && std::ranges::none_of(names, isLocal);
+    });
+    const bool readsGrouped = outerGrouped && (readsOuter(select->Where())
+        || std::ranges::any_of(items, [&](const auto* item) { return readsOuter(item->Expr()); }));
+    return !outerAggregate && !readsGrouped;
+}
+
+// Binds and types a subquery that FoldsToTrue over `outer`, on copies of its WHERE and
+// select list, so that its errors stay when it is folded.
+std::expected<void, TError> BindOneRowSubquery(
+    NQumir::NAst::TTypeFactory& types,
+    const NSql::TSqlQuery& query,
+    const TRelation& outer,
+    TBuildContext& context)
+{
+    auto* select = NSql::TMaybeNode<NSql::TSqlSelect>(query.Body()).Cast();
+    auto aliases = context.SourceAliases;
+    auto right = BuildExistsFrom(types, *select, outer, context);
+    // The plan built here is dropped, and so are the source aliases it took.
+    context.SourceAliases = std::move(aliases);
+    if (!right) {
+        return std::unexpected(right.error());
+    }
+    std::vector<NAst::TExprPtr> list;
+    for (const auto* item : select->SelectList()->Items()) {
+        list.push_back(CloneExpr(item->Expr()));
+        if (auto bound = BindExistsExpr(list.back(), *right, outer); !bound) {
+            return bound;
+        }
+    }
+    auto where = select->Where() ? CloneExpr(select->Where()) : nullptr;
+    if (where) {
+        if (auto bound = BindExistsExpr(where, *right, outer); !bound) {
+            return bound;
+        }
+    }
+    const auto joined = JoinRelations(types, outer, *right, {}, EJoinType::Inner, nullptr);
+    const auto annotation = InputContext(context.Annotation, joined.Plan);
+    if (where) {
+        try {
+            NKernel::AnnotateExprType(types, where, *joined.Plan->OutputColumns(), annotation);
+            CheckDateKeys(types, where, *outer.Plan->OutputColumns(), *right->Plan->OutputColumns(), joined.Plan,
+                annotation);
+        } catch (const TError& error) {
+            return std::unexpected(error);
+        }
+    }
+    return TypeOneRowSelectList(types, list, *right, *joined.Plan->OutputColumns(), annotation);
+}
+
+// The slots of `expr` that hold a subquery, outside nested subqueries.
+void CollectSubquerySlots(NAst::TExprPtr& expr, std::vector<NAst::TExprPtr*>& slots) {
+    if (!expr) {
+        return;
+    }
+    if (NAst::TMaybeNode<NSql::TSubqueryExpr>(expr)) {
+        slots.push_back(&expr);
+        return;
+    }
+    for (auto& child : expr->MutableChildren()) {
+        CollectSubquerySlots(child, slots);
+    }
+}
+
+// EXISTS over a subquery that returns one row is TRUE for any correlation. Folded
+// after binding, so the subquery's errors stay, and before decorrelation, which
+// plans only its FROM and WHERE. A conjunct folds all its subqueries or none: a TRUE
+// beside a subquery that stays would change the shape the existing path plans, as in
+// EXISTS OR EXISTS. General unnesting can drop this fold.
+std::expected<NAst::TExprPtr, TError> FoldOneRowExists(
+    NQumir::NAst::TTypeFactory& types,
+    NAst::TExprPtr expr,
+    const TRelation& outer,
+    bool outerGrouped,
+    TBuildContext& context)
+{
+    if (!expr) {
+        return expr;
+    }
+    if (auto conjunction = NAst::TMaybeNode<NAst::TBinaryExpr>(expr);
+        conjunction && conjunction.Cast()->Operator == "&&"_op)
+    {
+        for (auto& child : expr->MutableChildren()) {
+            auto folded = FoldOneRowExists(types, child, outer, outerGrouped, context);
+            if (!folded) {
+                return folded;
+            }
+            child = std::move(*folded);
+        }
+        return expr;
+    }
+    std::vector<NAst::TExprPtr*> slots;
+    CollectSubquerySlots(expr, slots);
+    // The parser shares some subtrees, so a subquery may fill several slots.
+    std::vector<const NSql::TSubqueryExpr*> subqueries;
+    for (const auto* slot : slots) {
+        const auto* subquery = NAst::TMaybeNode<NSql::TSubqueryExpr>(*slot).Cast();
+        if (subquery->Form != NSql::TSubqueryExpr::EKind::Exists) {
+            return expr;
+        }
+        if (std::ranges::contains(subqueries, subquery)) {
+            continue;
+        }
+        auto folds = FoldsToTrue(*subquery->Query, outer, outerGrouped, context);
+        if (!folds) {
+            return std::unexpected(folds.error());
+        }
+        if (!*folds) {
+            return expr;
+        }
+        subqueries.push_back(subquery);
+    }
+    for (const auto* subquery : subqueries) {
+        if (auto bound = BindOneRowSubquery(types, *subquery->Query, outer, context); !bound) {
+            return std::unexpected(bound.error());
+        }
+    }
+    for (auto* slot : slots) {
+        *slot = NQumir::MakeIntrusive<NAst::TNumberExpr>((*slot)->Location, true, types);
+    }
+    return expr;
 }
 
 // Replaces identifier leaves named in `replacements` with a copy of their
@@ -2760,7 +3082,11 @@ std::expected<TRelation, TError> BuildSelect(
         if (select.Where()) {
             // WHERE binds as one expression: BETWEEN shares its operand between the
             // two comparisons it becomes.
-            NAst::TExprPtr where = select.Where();
+            auto folded = FoldOneRowExists(types, select.Where(), node, false, context);
+            if (!folded) {
+                return std::unexpected(folded.error());
+            }
+            NAst::TExprPtr where = std::move(*folded);
             if (auto bound = TNameScope({node}).Bind(where); !bound) {
                 return std::unexpected(bound.error());
             }
@@ -2769,6 +3095,12 @@ std::expected<TRelation, TError> BuildSelect(
 
             std::vector<NAst::TExprPtr> residual;
             for (const auto& conjunct : conjuncts) {
+                // TRUE, such as a folded EXISTS, filters nothing.
+                if (auto literal = NAst::TMaybeNode<NAst::TNumberExpr>(conjunct);
+                    literal && NAst::TMaybeType<NAst::TBoolType>(literal.Cast()->Type) && literal.Cast()->IntValue)
+                {
+                    continue;
+                }
                 if (auto decorrelation = AsDecorrelation(conjunct)) {
                     auto joined = decorrelation->IsIn
                         ? DecorrelateIn(types, node, *decorrelation->Subquery, decorrelation->Type, context)
@@ -2854,6 +3186,12 @@ std::expected<TRelation, TError> BuildSelect(
     auto groupAlias = [&](NAst::TExprPtr& reference) -> std::expected<bool, TError> {
         return groupAliases.contains(NAst::TMaybeNode<NAst::TIdentExpr>(reference).Cast()->Name);
     };
+    // SELECT and HAVING of a grouped query read group keys, which a folded EXISTS does
+    // not check.
+    const bool grouped = select.GroupBy() || select.Having()
+        || std::ranges::any_of(items, [](const auto* item) {
+            return HasAggregateCall(item->Expr());
+        });
     // Binds every SELECT expression and HAVING first: the subqueries of their
     // aggregate arguments then join the input before the collector reads its
     // schema and turns the arguments into aggregate specs.
@@ -2869,7 +3207,11 @@ std::expected<TRelation, TError> BuildSelect(
             continue;
         }
         itemNames[i] = ItemName(*item, i);
-        bound[i] = item->Expr();
+        auto folded = FoldOneRowExists(types, item->Expr(), from, grouped, context);
+        if (!folded) {
+            return std::unexpected(folded.error());
+        }
+        bound[i] = std::move(*folded);
         if (auto ok = input.Bind(bound[i], groupAlias); !ok) {
             return std::unexpected(ok.error());
         }
@@ -2879,7 +3221,11 @@ std::expected<TRelation, TError> BuildSelect(
             boundTexts[i] = NAst::NCore::PrintAst(bound[i]);
         }
     }
-    NAst::TExprPtr having = select.Having();
+    auto foldedHaving = FoldOneRowExists(types, select.Having(), from, grouped, context);
+    if (!foldedHaving) {
+        return std::unexpected(foldedHaving.error());
+    }
+    NAst::TExprPtr having = std::move(*foldedHaving);
     if (having) {
         if (auto ok = input.Bind(having, groupAlias); !ok) {
             return std::unexpected(ok.error());

@@ -1,0 +1,4 @@
+sort [id asc]
+└─ project (id)
+   └─ project (x.id)
+      └─ source date_values AS date_values

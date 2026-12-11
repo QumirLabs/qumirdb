@@ -1,0 +1,1 @@
+SELECT EXISTS (SELECT max(t.c) FROM v WHERE v.e = 99) FROM t;

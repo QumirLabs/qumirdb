@@ -1,0 +1,2 @@
+Error: operator does not exist: BIGINT + VARCHAR @ Line: 1, Byte: 42, Column: 42
+

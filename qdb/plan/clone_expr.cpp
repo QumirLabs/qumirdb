@@ -1,5 +1,7 @@
 #include <qdb/plan/clone_expr.h>
 
+#include <qdb/sql/ast.h>
+
 #include <qumir/error.h>
 
 #include <memory>
@@ -125,6 +127,12 @@ TExprPtr CloneExpr(const TExprPtr& expr) {
             CloneExpr(asrt.Cast()->Expr));
     } else if (TMaybeNode<TTypeDeclStmt>(expr)) {
         result = NQumir::MakeIntrusive<TTypeDeclStmt>(expr->Location, expr->Type);
+    } else if (auto window = TMaybeNode<NSql::TWindowExpr>(expr)) {
+        auto copy = NQumir::MakeIntrusive<NSql::TWindowExpr>(*window.Cast());
+        for (auto& operand : copy->Operands) {
+            operand = CloneExpr(operand);
+        }
+        result = std::move(copy);
     } else {
         throw NQumir::TError(
             "CloneExpr: unsupported node type " +

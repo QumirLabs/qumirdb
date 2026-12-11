@@ -1,0 +1,1 @@
+SELECT x FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE CAST(u.x AS DATE) = t.x);
