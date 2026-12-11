@@ -124,7 +124,7 @@ bool TRemoteSinkState::OnConfirm(uint64_t lastApplied, NNet::NActors::TActorCont
 void TRemoteSinkState::SendChunk(NNet::NActors::TActorContext::TPtr& ctx, TDataChunk&& chunk) {
     for (const auto& rowSet : chunk.RowSets) {
         if (static_cast<size_t>(rowSet.ColumnCount) != Descriptor.size()) {
-            throw std::runtime_error("remote sink " + std::to_string(Id) + ": row set columns do not match layouts");
+            throw std::logic_error("remote sink " + std::to_string(Id) + ": row set columns do not match layouts");
         }
     }
     using NNet::NActors::TBlob;

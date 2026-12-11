@@ -80,7 +80,7 @@ void Lower(TQueryBuild& build, const NCompiler::TPreparedQuery& query)
     lowered.Graph->MarkExternal(NScheduler::AttachRemoteSink(lowered), ResultSinkId);
     auto sealed = lowered.Graph->Seal();
     if (!sealed) {
-        throw std::runtime_error(sealed.error().what());
+        throw std::logic_error(sealed.error().what());
     }
     build.Sealed = *sealed;
     for (const auto& [name, type] : static_cast<const NQumir::NAst::TStructType&>(*lowered.OutputType).Fields) {
