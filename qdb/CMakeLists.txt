@@ -158,9 +158,15 @@ set(QDB_STATE_OBJECTS)
 foreach(library IN LISTS QDB_STATE_LIBRARIES)
     get_filename_component(name ${library} NAME_WE)
     set(object ${CMAKE_CURRENT_BINARY_DIR}/kernel_state_${name}.o)
+    # Only the library's own top-level functions stay global: qumirdb.oz brings the
+    # `used` wasm helper __multi3, with a non-standard ABI, and generic instances.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${library})
+    file(STRINGS ${library} functions REGEX "^  \\(fun [A-Za-z0-9_]+")
+    list(TRANSFORM functions REPLACE "^  \\(fun ([A-Za-z0-9_]+).*" "--export;\\1")
     add_custom_command(
         OUTPUT ${object}
-        COMMAND qumirc --core -c -O3 --module-path ${CMAKE_CURRENT_SOURCE_DIR}/modules ${library} -o ${object}
+        COMMAND qumirc --core -c -O3 --module-path ${CMAKE_CURRENT_SOURCE_DIR}/modules ${functions}
+            ${library} -o ${object}
         DEPENDS qumirc ${library} ${CMAKE_CURRENT_SOURCE_DIR}/modules/qumirdb.oz
         COMMENT "Compiling kernel/state/${name}.oz"
         VERBATIM)
