@@ -367,7 +367,7 @@ TEST(KernelSpec, RejectsRegexpReplaceInDirectAggregateAndJoinKernels) {
         try {
             build();
             FAIL() << "expected REGEXP_REPLACE rejection";
-        } catch (const std::runtime_error& error) {
+        } catch (const NQumir::TError& error) {
             EXPECT_NE(
                 std::string(error.what()).find("materialize it in a project first"),
                 std::string::npos);

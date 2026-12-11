@@ -85,7 +85,7 @@ void FinalizeKernels(
     if (backend == EKernelBackend::Vm) {
         // The VM runs oz code only, not the bitcode or native code of an external module.
         if (externalCatalog && externalCatalog->ReferencesModules(storage->Program)) {
-            throw std::runtime_error(
+            throw NQumir::TError(
                 "the vm kernel backend does not run external modules; use --kernel:backend=llvm");
         }
         auto program = PrepareVmProgram(*annotation.Modules, storage->Program, fused.Entrypoints);
@@ -124,7 +124,7 @@ void FinalizeKernels(
     if (externalCatalog) {
         auto composed = externalCatalog->ComposeReferenced(storage->Program);
         if (!composed) {
-            throw std::runtime_error(composed.error().ToString());
+            throw NQumir::TError(composed.error().ToString());
         }
         externalProgram = std::move(*composed);
     }

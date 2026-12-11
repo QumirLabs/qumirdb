@@ -3,6 +3,8 @@
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/utils/regex.h>
 
+#include <qumir/error.h>
+
 #include <stdexcept>
 #include <utility>
 
@@ -23,7 +25,7 @@ size_t TRegexRegistry::Register(
     try {
         compiled = std::make_shared<TCompiledRegex>(pattern, replacement);
     } catch (const NUtils::TRegexError& e) {
-        throw std::runtime_error(
+        throw NQumir::TError(
             "REGEXP_REPLACE invalid pattern: " + std::string(e.what()));
     }
     const size_t id = Specs_.size();

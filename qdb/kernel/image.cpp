@@ -93,7 +93,7 @@ TKernelImage CompileKernelImage(
     const std::string& cacheDir)
 {
     if (backend == EKernelBackend::Vm) {
-        throw std::runtime_error("kernel images hold native code, kernel.backend=vm is not supported");
+        throw NQumir::TError("kernel images hold native code, kernel.backend=vm is not supported");
     }
     // TODO: check that the slots are not bound yet.
     auto dedup = DeduplicateKernels(kernels, [](const TGeneratedKernel&) {
@@ -116,7 +116,7 @@ TKernelImage CompileKernelImage(
         auto object = CompileKernelAstToObject(
             runner, modules, {.Ast = fused.Program}, fused.Entrypoints);
         if (!object) {
-            throw std::runtime_error(
+            throw NQumir::TError(
                 std::string("kernel image compilation failed: ") + object.error().what());
         }
         image.Object = std::move(*object);
@@ -124,7 +124,7 @@ TKernelImage CompileKernelImage(
         auto compiled = CompileKernelAstToObjectsCached(
             runner, modules, fused.Program, fused.Entrypoints, cacheDir);
         if (!compiled) {
-            throw std::runtime_error(
+            throw NQumir::TError(
                 std::string("kernel image compilation failed: ") + compiled.error().what());
         }
         for (const auto& path : compiled->ObjectFiles) {
