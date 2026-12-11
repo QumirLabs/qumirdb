@@ -2,6 +2,9 @@
 
 #include <qdb/modules/qumirdb_runtime.h>
 
+#include <algorithm>
+#include <cctype>
+
 namespace NQdb {
 
 NQumir::NAst::TExprPtr MakeDateLiteral(NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, int32_t days) {
@@ -19,6 +22,43 @@ std::expected<NQumir::NAst::TExprPtr, std::string> ParseDateLiteral(
         return std::unexpected("invalid input syntax for type date: \"" + std::string(text) + "\"");
     }
     return MakeDateLiteral(types, loc, days);
+}
+
+std::expected<NQumir::NAst::TExprPtr, std::string> ParseBoolLiteral(
+    NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, std::string_view text)
+{
+    // Spaces around the word and its case do not matter, and a word may be cut to a
+    // prefix that is still unique: "t", "ye" and "of" are words, "o" is not.
+    auto value = text;
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) {
+        value.remove_suffix(1);
+    }
+    auto prefixOf = [&](std::string_view word, size_t shortest) {
+        return value.size() >= shortest && value.size() <= word.size()
+            && std::ranges::equal(value, word.substr(0, value.size()), [](char a, char b) {
+                return std::tolower(static_cast<unsigned char>(a)) == b;
+            });
+    };
+    if (prefixOf("true", 1) || prefixOf("yes", 1) || prefixOf("on", 2) || value == "1") {
+        return NQumir::MakeIntrusive<NQumir::NAst::TNumberExpr>(loc, true, types);
+    }
+    if (prefixOf("false", 1) || prefixOf("no", 1) || prefixOf("off", 2) || value == "0") {
+        return NQumir::MakeIntrusive<NQumir::NAst::TNumberExpr>(loc, false, types);
+    }
+    return std::unexpected("invalid input syntax for type boolean: \"" + std::string(text) + "\"");
+}
+
+const NQumir::NAst::TStringLiteralExpr* QuotedLiteral(const NQumir::NAst::TExprPtr& expr) {
+    auto cast = NQumir::NAst::TMaybeNode<NQumir::NAst::TCastExpr>(expr);
+    if (!cast) {
+        return nullptr;
+    }
+    auto target = NQumir::NAst::TMaybeType<NQumir::NAst::TNamedType>(cast.Cast()->Type);
+    auto literal = NQumir::NAst::TMaybeNode<NQumir::NAst::TStringLiteralExpr>(cast.Cast()->Operand);
+    return target && target.Cast()->Name == "StringView" && literal ? literal.Cast() : nullptr;
 }
 
 } // namespace NQdb

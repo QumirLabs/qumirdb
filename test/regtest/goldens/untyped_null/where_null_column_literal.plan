@@ -1,0 +1,5 @@
+sort [id asc]
+└─ project (id, eq)
+   └─ project (q.x, q.id)
+      └─ filter (|| (< |t.id| 3) (call qdb_in_list (call qdb_sql_null) (cast "a" <named StringView>) (cast "b" <named StringView>)))
+         └─ source t AS t row-groups (|| (< |t.id| 3) (call qdb_in_list (call qdb_sql_null) (cast "a" <named StringView>) (cast "b" <named StringView>)))

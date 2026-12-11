@@ -101,4 +101,13 @@ NQumir::NAst::TExprPtr MakeDateLiteral(NQumir::NAst::TTypeFactory& types, NQumir
 std::expected<NQumir::NAst::TExprPtr, std::string> ParseDateLiteral(
     NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, std::string_view text);
 
+// The BOOLEAN constant of a string as PostgreSQL's boolin reads it, or its error for
+// other text.
+std::expected<NQumir::NAst::TExprPtr, std::string> ParseBoolLiteral(
+    NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, std::string_view text);
+
+// The literal the parser writes for a quoted string, else null; a CAST to VARCHAR is typed
+// and stays one. PostgreSQL types such a literal by the operand it meets.
+const NQumir::NAst::TStringLiteralExpr* QuotedLiteral(const NQumir::NAst::TExprPtr& expr);
+
 } // namespace NQdb

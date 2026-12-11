@@ -25,6 +25,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -324,6 +325,24 @@ public:
         return FromQumirType(Frontend_.Types(), Annotate(call, *Frontend_.Types().MakeStruct(std::move(fields))));
     }
 
+    TTypePtr ResolveQumirdbCall(const std::string& name, const std::vector<TTypePtr>& argTypes) {
+        auto key = std::pair{name, argTypes};
+        if (auto it = QumirdbCalls_.find(key); it != QumirdbCalls_.end()) {
+            return it->second;
+        }
+        if (LoadError_) {
+            ThrowTyping("load qumirdb.oz", *LoadError_);
+        }
+        TTypePtr type = nullptr;
+        try {
+            type = ResolveCall(name, argTypes);
+        } catch (const NQumir::TError&) {
+            // No overload takes the arguments.
+        }
+        QumirdbCalls_.emplace(std::move(key), type);
+        return type;
+    }
+
 private:
     // Snapshots every function's return type by name from the parsed modules, without a
     // composition. Extern decls have an empty `(block)` body, not nullptr, so the module ASTs
@@ -356,6 +375,8 @@ private:
     std::optional<std::string> LoadError_;
     bool ExternsBuilt_ = false;
     std::unordered_map<std::string, TTypePtr> ExternReturns_;
+    // Each query types a call again in later passes; Annotate composes a module per call.
+    std::map<std::pair<std::string, std::vector<TTypePtr>>, TTypePtr> QumirdbCalls_;
     std::shared_ptr<const TExternalCatalogSnapshot> ExternalCatalog_;
     std::vector<std::string> ExternalModuleNames_;
 };
@@ -412,6 +433,13 @@ TTypePtr TExternalTypingResolver::QumirdbReturnType(const std::string& name) {
     return Impl_->Typing().ExternReturnType(name);
 }
 
+TTypePtr TExternalTypingResolver::ResolveQumirdbCall(
+    const std::string& name,
+    const std::vector<TTypePtr>& argTypes)
+{
+    return Impl_->Typing().ResolveQumirdbCall(name, argTypes);
+}
+
 void EraseDateTypes(NQumir::NAst::TTypeFactory& types, const TExprPtr& ast) {
     TDateEraser(types).Erase(ast);
 }
@@ -451,9 +479,21 @@ TTypePtr ExternalReturnType(
     return context.Resolver->ResolveCall(name, argTypes);
 }
 
-// A call is typed by a compiled-module function from the external catalog or by a
-// qumirdb.oz function. Any other name is an unknown function: left untyped, the call
-// would read as a bare NULL and turn the expression around it into NULL.
+// The SQL spelling of a construct the parser lowers to a qumirdb.oz function.
+const std::string& SqlFunctionName(const std::string& name) {
+    static const std::map<std::string, std::string> constructs{
+        {"qdb_date_year", "extract"},
+        {"qdb_string_view_sql_like", "like"},
+        {"qdb_substring", "substring"},
+    };
+    auto found = constructs.find(name);
+    return found == constructs.end() ? name : found->second;
+}
+
+// A call is typed by a compiled-module function from the external catalog or by the
+// qumirdb.oz overload that takes its argument types. Any other name is an unknown
+// function: left untyped, the call would read as a bare NULL and turn the expression
+// around it into NULL.
 TTypePtr CallReturnType(
     const TAnnotationContext& context,
     const TCallExpr& call,
@@ -463,10 +503,22 @@ TTypePtr CallReturnType(
     if (auto type = ExternalReturnType(context, name, argTypes)) {
         return type;
     }
-    if (auto type = context.Resolver->QumirdbReturnType(name)) {
+    auto type = context.Resolver->QumirdbReturnType(name);
+    if (!type) {
+        throw NQumir::TError(call.Location, "unknown function: " + name);
+    }
+    // An untyped NULL argument gives no type to choose an overload by.
+    if (std::ranges::find(argTypes, nullptr) != argTypes.end()) {
         return type;
     }
-    throw NQumir::TError(call.Location, "unknown function: " + name);
+    if (auto resolved = context.Resolver->ResolveQumirdbCall(name, argTypes)) {
+        return resolved;
+    }
+    std::string names;
+    for (const auto& argType : argTypes) {
+        names += (names.empty() ? "" : ", ") + SqlTypeName(argType);
+    }
+    throw NQumir::TError(call.Location, "function " + SqlFunctionName(name) + "(" + names + ") does not exist");
 }
 
 using NQumir::TLocation;
@@ -508,8 +560,9 @@ bool IsNullLiteral(const TExprPtr& e) {
     return false;
 }
 
-// Whether every value of `e` derives from bare NULLs: a CASE/`if`, COALESCE or operator
-// over such values only is NULL on every row.
+} // namespace
+
+// A CASE/`if`, COALESCE or operator over such values only is NULL on every row.
 bool IsNullOnly(const TExprPtr& e) {
     if (IsNullLiteral(e)) {
         return true;
@@ -530,6 +583,8 @@ bool IsNullOnly(const TExprPtr& e) {
     }
     return false;
 }
+
+namespace {
 
 // An untyped NULL is a NULL-only expression that no operand gives a type (`NULL`,
 // `CASE WHEN c THEN NULL END`, `NULL + NULL`). The context that consumes it supplies one.
@@ -1046,6 +1101,20 @@ bool IsRealCommonType(
     return real;
 }
 
+bool IsStringValue(const TTypePtr& value) {
+    return TMaybeType<TStringType>(value) || IsDictStringValueType(value);
+}
+
+// PostgreSQL has no operator between a string, a BOOLEAN and a number (or a DATE).
+enum class EOperandClass { String, Boolean, Other };
+
+EOperandClass OperandClass(const TTypePtr& value) {
+    if (IsStringValue(value)) {
+        return EOperandClass::String;
+    }
+    return TMaybeType<TBoolType>(value) ? EOperandClass::Boolean : EOperandClass::Other;
+}
+
 // Common value type of two CASE/`if` branches (SQL branch unification): numeric promotion
 // (i32 then, i64 else -> i64), otherwise assume the branches already agree. The branch
 // expressions, when given, tell an integer literal beside a decimal (IntegerDecimalSpec)
@@ -1062,9 +1131,15 @@ TTypePtr UnifyBranchTypes(
     if (!a) return b ? UnwrapNullableType(b) : nullptr;
     if (!b) return UnwrapNullableType(a);
     TTypePtr va = UnwrapNullableType(a), vb = UnwrapNullableType(b);
-    if ((IsDateType(va) && IsNumber(vb)) || (IsNumber(va) && IsDateType(vb))) {
-        throw NQumir::TError("types " + SqlTypeName(va) + " and " + SqlTypeName(vb) +
-            " cannot be matched");
+    if ((IsDateType(va) && IsNumber(vb)) || (IsNumber(va) && IsDateType(vb))
+        || OperandClass(UnwrapNamedValueType(va)) != OperandClass(UnwrapNamedValueType(vb)))
+    {
+        const std::string message =
+            "types " + SqlTypeName(va) + " and " + SqlTypeName(vb) + " cannot be matched";
+        if (eb) {
+            throw NQumir::TError(eb->Location, message);
+        }
+        throw NQumir::TError(message);
     }
     auto da = DecimalSpecOfValueType(va);
     auto db = DecimalSpecOfValueType(vb);
@@ -1141,6 +1216,54 @@ std::pair<TTypePtr, bool> CoalesceValueType(
     return {v, allNullable};
 }
 
+[[noreturn]] void ThrowNoOperator(TOperator op, const TExprPtr& le, const TTypePtr& vl, const TTypePtr& vr) {
+    const std::string name = op == "=="_op ? "=" : op == "!="_op ? "<>" : op.ToString();
+    throw NQumir::TError(le->Location,
+        "operator does not exist: " + SqlTypeName(vl) + " " + name + " " + SqlTypeName(vr));
+}
+
+// The text of a quoted literal read as a typed constant must be one, as PostgreSQL
+// reports when it types the literal; `at` is where the literal becomes the constant.
+void CheckLiteralText(const TExprPtr& at, const std::expected<TExprPtr, std::string>& constant) {
+    if (!constant) {
+        throw NQumir::TError(at->Location, constant.error());
+    }
+}
+
+bool HoldsUntypedNull(const TAnnotationContext& context, const TExprPtr& e) {
+    auto ident = TMaybeNode<TIdentExpr>(e);
+    return ident && context.IsNullColumn && context.IsNullColumn(ident.Cast()->Name);
+}
+
+// Operands of different classes do not compare. A quoted literal is read as a BOOLEAN
+// beside a BOOLEAN, as a date beside a DATE (both CoerceStringLiterals) and beside an
+// INTEGER, which kernels compare as a day count (a TIMESTAMP is one).
+void CheckComparable(NQumir::NAst::TTypeFactory& types, const TAnnotationContext& context, TOperator op,
+    const TExprPtr& le, const TExprPtr& re, const TTypePtr& lt, const TTypePtr& rt)
+{
+    const TTypePtr vl = UnwrapNamedValueType(ValueType(lt));
+    const TTypePtr vr = UnwrapNamedValueType(ValueType(rt));
+    if (!vl || !vr || OperandClass(vl) == OperandClass(vr)) {
+        return;
+    }
+    const bool quotedLeft = IsStringValue(vl);
+    const auto& quoted = quotedLeft ? le : re;
+    const auto& other = quotedLeft ? vr : vl;
+    auto integer = TMaybeType<TIntegerType>(other);
+    const auto* literal = QuotedLiteral(quoted);
+    if (literal && TMaybeType<TBoolType>(other)) {
+        CheckLiteralText(quoted, ParseBoolLiteral(types, quoted->Location, literal->Value));
+        return;
+    }
+    if (literal && (IsDateType(other) || (integer && integer.Cast()->BitWidth() == 32))) {
+        if (!HoldsUntypedNull(context, quotedLeft ? re : le)) {
+            CheckLiteralText(quoted, ParseDateLiteral(types, quoted->Location, literal->Value));
+        }
+        return;
+    }
+    ThrowNoOperator(op, le, vl, vr);
+}
+
 // PostgreSQL has only date + integer, integer + date, date - integer (a date) and
 // date - date (an integer number of days) for a date operand; the width of a min/max
 // DATE (an i64) carries over to the result. Deliberate deviation: any integer width is a
@@ -1171,8 +1294,7 @@ TTypePtr DateBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, co
             return MakeDateType(types, wider);
         }
     }
-    throw NQumir::TError(le->Location, "operator does not exist: " + SqlTypeName(vl) + " " +
-        op.ToString() + " " + SqlTypeName(vr));
+    ThrowNoOperator(op, le, vl, vr);
 }
 
 // The plain (non-null-propagated) result value type of a binary op, matching qumir's
@@ -1187,6 +1309,9 @@ TTypePtr BinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, const 
     }
     TTypePtr vl = UnwrapNamedValueType(ValueType(lt));
     TTypePtr vr = UnwrapNamedValueType(ValueType(rt));
+    if (vl && vr && (OperandClass(vl) != OperandClass(vr) || OperandClass(vl) == EOperandClass::Boolean)) {
+        ThrowNoOperator(op, le, vl, vr);
+    }
     if (IsDateType(vl) || IsDateType(vr)) {
         return DateBinaryValueType(types, op, le, re, vl, vr);
     }
@@ -1285,6 +1410,9 @@ TTypePtr InferType(
         auto node =bin.Cast();
         TTypePtr lt = InferType(types, context, node->Left(), schema);
         TTypePtr rt = InferType(types, context, node->Right(), schema);
+        if (IsComparison(node->Operator)) {
+            CheckComparable(types, context, node->Operator, node->Left(), node->Right(), lt, rt);
+        }
         // A bare-NULL operand is typed as Expand types it.
         TTypePtr R = BinaryValueTypeWithNull(types, node->Operator, node->Left(), node->Right(), lt, rt);
         TTypePtr type = Propagate(types, {lt, rt}, R);
@@ -1296,9 +1424,10 @@ TTypePtr InferType(
     if (auto un = TMaybeNode<TUnaryExpr>(e)) {
         auto node =un.Cast();
         TTypePtr ot = InferType(types, context, node->Operand, schema);
-        if (IsDateType(ot)) {
+        const TTypePtr value = UnwrapNamedValueType(ValueType(ot));
+        if (IsDateType(ot) || (value && node->Operator != "!" && OperandClass(value) != EOperandClass::Other)) {
             throw NQumir::TError(node->Location,
-                "operator does not exist: " + node->Operator.ToString() + " DATE");
+                "operator does not exist: " + node->Operator.ToString() + " " + SqlTypeName(ot));
         }
         TTypePtr R = node->Operator == "!"
             ? types.Make<TBoolType>()
@@ -1308,6 +1437,10 @@ TTypePtr InferType(
     if (auto cst = TMaybeNode<TCastExpr>(e)) {
         auto node =cst.Cast();
         TTypePtr ot = InferType(types, context, node->Operand, schema);
+        auto target = TMaybeType<TNamedType>(node->Type);
+        if (const auto* literal = QuotedLiteral(node->Operand); literal && target && target.Cast()->Name == "DATE") {
+            CheckLiteralText(e, ParseDateLiteral(types, e->Location, literal->Value));
+        }
         // A cast whose target is itself nullable (e.g. the UNION-branch coercion
         // `cast(i32, Nullable[i32])`) is Nullable[base] regardless of the operand.
         if (IsNullableType(node->Type)) {
@@ -1335,6 +1468,9 @@ TTypePtr InferType(
                 ? MakeNullableType(types, v) : v;
         }
         if (name == "qdb_in_list") {
+            for (size_t i = 1; i < at.size(); ++i) {
+                CheckComparable(types, context, "=="_op, node->Args()[0], node->Args()[i], at[0], at[i]);
+            }
             bool nullable = false;
             for (const auto& t : at) {
                 nullable = nullable || !t || IsNullableType(t);

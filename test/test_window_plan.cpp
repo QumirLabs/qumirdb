@@ -272,11 +272,10 @@ TEST(WindowPlan, ColumnListAliasesSurviveTyping) {
 }
 
 TEST(WindowPlan, ScalarSubqueryIgnoresInListTemporaryForCorrelation) {
-    NQdb::TMockSource customer({
-        "c_phone",
-        "c_acctbal",
-        "c_custkey",
-    });
+    NQdb::TMockSource customer(
+        {"c_phone", "c_acctbal", "c_custkey"},
+        {},
+        {TestTypes().Make<NQumir::NAst::TStringType>(), TestTypes().MakeInteger(), TestTypes().MakeInteger()});
     NQdb::TMockSource orders({"o_custkey"});
     std::map<std::string, ITable*> tables = {
         {"customer", &customer},

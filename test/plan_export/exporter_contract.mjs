@@ -59,7 +59,7 @@ async function schemaTypes({ qdb, ozType }) {
 }
 
 async function typeErrorDiagnostics({ qdb }) {
-  const request = singleColumnRequest("SELECT amount + 'x' AS bad FROM t", 'f64');
+  const request = singleColumnRequest("SELECT amount + amount AS bad FROM t", 'string');
   request.options.embedWasm = true;
   const bundle = await runExporter(qdb, request);
   assert.equal(bundle.ok, true, 'type-error bundle was not formed');

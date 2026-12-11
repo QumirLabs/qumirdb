@@ -35,6 +35,9 @@
     "filter_projection.sql": {
       "order": "ordered"
     },
+    "quoted_boolean_literals.sql": {
+      "order": "ordered"
+    },
     "cast_to_number.sql": {
       "order": "ordered"
     },

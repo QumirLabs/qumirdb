@@ -1,4 +1,2 @@
-project (k)
-└─ join inner [tb.k = ta.k] residual (< (call nosuchfn |ta.k|) (call nosuchfn |tb.k|))
-   ├─ source tb AS tb
-   └─ source ta AS ta
+Error: unknown function: nosuchfn @ Line: 1, Byte: 48, Column: 48
+

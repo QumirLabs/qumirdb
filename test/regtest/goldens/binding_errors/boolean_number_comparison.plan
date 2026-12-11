@@ -1,0 +1,2 @@
+Error: operator does not exist: BIGINT = BOOLEAN @ Line: 1, Byte: 23, Column: 23
+
