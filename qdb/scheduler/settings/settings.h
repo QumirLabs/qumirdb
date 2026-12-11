@@ -125,6 +125,12 @@ struct TJoinSettings {
     // same time and peak RSS there, so the default is the one that keeps the
     // worst case small: 16 partitions hold about 256 MiB.
     size_t RowJoinProbeHoldBytes = 16 * 1024 * 1024;
+    // Estimated bytes of a row join table up to which one task builds it for
+    // every probe lane, which then probes it without a shuffle; 0 partitions
+    // every join. Each qdbd node with probe lanes builds its own copy.
+    // 4 MiB is half the smallest shared L2 of an M5 Pro (8 MiB per E-core
+    // cluster); there 1, 4 and 16 MiB saved the same 2.7% of TPC-DS SF10.
+    size_t SharedBuildBytes = 4 * 1024 * 1024;
 };
 
 struct THashShuffleSettings {

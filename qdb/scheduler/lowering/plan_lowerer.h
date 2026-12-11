@@ -127,8 +127,9 @@ std::optional<TGraphSpec> ExtractLoweredGraphSpec(
 
 // Applies `plan` to the sealed graph of `lowered` (see TTaskGraph::Apply) and
 // keeps NodeSpecs in step: the remote sinks and sources get records, those of a
-// dependency cut name the filter of the tasks it wakes, and the ports Apply
-// moves to new connections move in the records too.
+// dependency cut name the filter of the tasks it wakes, relays and replicas get
+// copies of their tasks' records, and the ports Apply moves to new connections
+// move in the records too.
 TSealedTaskGraph ApplySplit(TLoweredPlan& lowered, TSplitPlan&& plan);
 
 // The graph spec of each fragment of `lowered`, in Graphs() order: the nodes

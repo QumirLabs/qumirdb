@@ -95,6 +95,50 @@ TTaskNode& AddRelay(
     return relay;
 }
 
+// Replaces the split's edges, all from Src, by producer -> sink through a new
+// lane of Src's input broadcast, source -> replica and replica -> each Dst.
+// The replica takes Src's lane in the cut edges' connections.
+TTaskNode& AddReplica(
+    TTaskGraph& graph,
+    TEdgeSplit& split,
+    IConnection& connection,
+    TTaskNode& sink,
+    TTaskNode& source,
+    std::vector<std::unique_ptr<TTaskEdge>>& edges,
+    std::vector<std::optional<int>>& colors)
+{
+    auto& src = *split.Edges.front()->Src;
+    const auto& input = *BroadcastInput(src);
+    auto& broadcast = *input.Connection;
+    const auto lane = broadcast.DstCount();
+    broadcast.Resize(broadcast.SrcCount(), lane + 1);
+    auto& replica = graph.AddOwnedNode(std::move(split.RelayTask));
+    replica.ExecStageId = src.ExecStageId;
+    replica.TaskGroupId = src.TaskGroupId;
+    replica.DebugKind = src.DebugKind;
+    replica.DebugLabel = src.DebugLabel;
+    colors.resize(graph.Nodes().size());
+    colors[replica.ExecutionSlot] = split.SourceColor;
+
+    Rebind(sink, {.Kind = EPortKind::Input, .To = &broadcast, .ToLane = lane});
+    Rebind(source, {.Kind = EPortKind::Output, .To = &connection});
+    Rebind(replica, {.Kind = EPortKind::Input, .To = &connection});
+    edges.push_back(std::make_unique<TTaskEdge>(TTaskEdge{
+        .Src = input.Src, .Dst = &sink, .Connection = &broadcast, .SrcLane = input.SrcLane, .DstLane = lane}));
+    edges.push_back(std::make_unique<TTaskEdge>(
+        TTaskEdge{.Src = &source, .Dst = &replica, .Connection = &connection, .ExecInput = input.ExecInput}));
+    std::set<std::pair<const IConnection*, size_t>> outputs;
+    for (const auto* edge : split.Edges) {
+        if (outputs.emplace(edge->Connection, edge->SrcLane).second) {
+            Rebind(replica, {.Kind = EPortKind::Output, .To = edge->Connection, .ToLane = edge->SrcLane});
+        }
+        auto replicaEdge = std::make_unique<TTaskEdge>(*edge);
+        replicaEdge->Src = &replica;
+        edges.push_back(std::move(replicaEdge));
+    }
+    return replica;
+}
+
 // Replaces split.Edges by Src -> sink and source -> Dst. The new edges start
 // as copies of the cut ones; the rebound side of edge j then uses lane j of the
 // new connection.
@@ -113,6 +157,10 @@ TCut Cut(
     colors[sink.ExecutionSlot] = split.SinkColor;
     colors[source.ExecutionSlot] = split.SourceColor;
     TCut cut{.Sink = &sink, .Source = &source, .SinkColor = split.SinkColor, .SourceColor = split.SourceColor};
+    if (split.Replica) {
+        cut.Relay = &AddReplica(graph, split, connection, sink, source, edges, colors);
+        return cut;
+    }
     if (split.RelayTask) {
         cut.Relay = &AddRelay(graph, split, connection, sink, source, edges, colors);
         return cut;
@@ -299,6 +347,13 @@ void ReleaseInputs(const TTaskNode& node, const std::function<void(TTaskNode&)>&
 
 } // namespace
 
+const TTaskEdge* BroadcastInput(const TTaskNode& node) {
+    const auto it = std::ranges::find_if(node.Inbound, [](const TTaskEdge* edge) {
+        return IsRowsetEdge(edge) && edge->Connection->Kind() == EConnectionKind::Broadcast;
+    });
+    return it == node.Inbound.end() ? nullptr : *it;
+}
+
 bool IsRoot(const TTaskNode& node) {
     return std::ranges::none_of(node.Outbound, IsRowsetEdge);
 }
@@ -472,8 +527,12 @@ TSealedTaskGraph TTaskGraph::Apply(TSplitPlan&& plan) {
             throw std::logic_error("split plan has an incomplete split");
         }
         const auto* src = split.Edges.front()->Src;
-        if (split.RelayTask && (!split.RelayConnection || split.ReboundPort != EReboundPort::SourceOutput
-            || std::ranges::any_of(split.Edges, [&](const auto* edge) { return edge->Src != src; })))
+        const bool sharedSrc = std::ranges::all_of(split.Edges, [&](const auto* edge) { return edge->Src == src; });
+        if (split.Replica && (!split.RelayTask || !sharedSrc || !BroadcastInput(*src))) {
+            throw std::logic_error("split plan replicates edges that do not share a Src reading a broadcast");
+        }
+        if (!split.Replica && split.RelayTask
+            && (!split.RelayConnection || split.ReboundPort != EReboundPort::SourceOutput || !sharedSrc))
         {
             throw std::logic_error("split plan relays edges that do not share their rebound Src");
         }

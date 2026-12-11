@@ -1511,6 +1511,59 @@ protected:
         return Sorted(std::move(rows));
     }
 
+    // Runs the join as two probe lanes over one table that a build task fills
+    // and seals first: lane i probes the batches i, i + 2, ... of the probe side.
+    std::vector<TOuterRow> RunSharedRowTable(
+        EJoinType type, const TSideRows& leftRows, const TSideRows& rightRows)
+    {
+        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
+            static_cast<const TStructType&>(*LeftType_),
+            static_cast<const TStructType&>(*RightType_),
+            {{"lk", "rk", false}}, type);
+        const auto buildSide = type == EJoinType::Left
+            ? EJoinBuildSide::Right
+            : EJoinBuildSide::Left;
+        const auto kernels = Compiler_.CompileRowJoin(spec, buildSide == EJoinBuildSide::Left);
+        TSideInput build(buildSide == EJoinBuildSide::Left ? leftRows : rightRows);
+        std::array<TSideRows, 2> laneRows;
+        const auto& probeRows = buildSide == EJoinBuildSide::Left ? rightRows : leftRows;
+        for (size_t i = 0; i < probeRows.size(); ++i) {
+            laneRows[i % 2].push_back(probeRows[i]);
+        }
+        std::vector<TOuterRow> rows;
+        {
+            auto table = MakeRowJoinTable(kernels);
+            for (TRowSet batch{}; build.Fetch(batch) == EJoinFetchResult::OK; batch = {}) {
+                table->Add(batch);
+            }
+            table->Seal();
+            for (const auto& lane : laneRows) {
+                TRowJoinProcessor processor(kernels, table, buildSide, /*probeHoldBytes=*/1 << 20);
+                TSideInput probe(lane, /*stalls=*/1);
+                auto published = [](TRowSet&) { return EJoinFetchResult::FINISHED; };
+                auto fetchProbe = [&](TRowSet& rowSet) { return probe.Fetch(rowSet); };
+                const auto& fetchLeft = buildSide == EJoinBuildSide::Left
+                    ? TRowJoinProcessor::TFetch(published) : TRowJoinProcessor::TFetch(fetchProbe);
+                const auto& fetchRight = buildSide == EJoinBuildSide::Left
+                    ? TRowJoinProcessor::TFetch(fetchProbe) : TRowJoinProcessor::TFetch(published);
+                TRowSet out{};
+                for (;;) {
+                    auto result = processor.Process(fetchLeft, fetchRight, out);
+                    if (result == EJoinProcessorResult::FINISHED) {
+                        break;
+                    }
+                    if (result == EJoinProcessorResult::OK) {
+                        AppendRows(out, rows);
+                        Release(&out);
+                    }
+                }
+                EXPECT_EQ(probe.Released(), probe.Fetched());
+            }
+        }
+        EXPECT_EQ(build.Released(), build.Fetched()) << "the table outlived its build batches";
+        return Sorted(std::move(rows));
+    }
+
     // The streaming paths must agree with the general (keep both sides) path.
     void ExpectStreamingMatchesGeneral(
         const TSideRows& left, const TSideRows& right)
@@ -1528,6 +1581,8 @@ protected:
                   rightJoin);
         EXPECT_EQ(RunRowTable(EJoinType::Left, left, right), leftJoin);
         EXPECT_EQ(RunRowTable(EJoinType::Right, left, right), rightJoin);
+        EXPECT_EQ(RunSharedRowTable(EJoinType::Left, left, right), leftJoin);
+        EXPECT_EQ(RunSharedRowTable(EJoinType::Right, left, right), rightJoin);
     }
 
     static size_t RowCount(const TSideRows& batches) {

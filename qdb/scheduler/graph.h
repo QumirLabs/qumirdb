@@ -63,6 +63,9 @@ struct TTaskEdge {
 // A root has no rowset output; Graphs() lists the roots of each subgraph.
 bool IsRoot(const TTaskNode& node);
 
+// The rowset input of a task that reads a broadcast, else null.
+const TTaskEdge* BroadcastInput(const TTaskNode& node);
+
 // Retires a finished node and closes its input lanes (IConnection::Close). A
 // producer that is not a root and whose consumers are all retired is abandoned
 // and retired the same way, and so on upstream: nobody needs its output. A
@@ -91,6 +94,11 @@ enum class EReboundPort { SourceOutput, DestinationInput };
 // ports of the edges move to lane 0 of NewConnection, and the relay, in the
 // source's color, reads the source through RelayConnection and writes the
 // cut edges' lanes in Src's place.
+//
+// With Replica as well, the edges share Src, which reads a broadcast and keeps
+// its ports: the sink, in the broadcast producer's color, reads a new lane of
+// that broadcast, and the relay, a replica of Src, reads the source through
+// NewConnection and writes the cut edges' lanes in Src's place.
 struct TEdgeSplit {
     std::vector<TTaskEdge*> Edges;
     EReboundPort ReboundPort = EReboundPort::DestinationInput;
@@ -101,6 +109,7 @@ struct TEdgeSplit {
     std::unique_ptr<ITask> SourceTask;
     std::unique_ptr<ITask> RelayTask;
     std::unique_ptr<IConnection> RelayConnection;
+    bool Replica = false;
 };
 
 // Cuts dependency edges that all run from SinkColor to SourceColor into

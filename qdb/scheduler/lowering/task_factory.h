@@ -311,6 +311,13 @@ struct TSchedulerRowJoinState : TProcessorTaskState<TSchedulerRowJoinState> {
     TSchedulerRowJoinState(TRowJoinKernels kernels, EJoinBuildSide buildSide, size_t probeHoldBytes)
         : Processor(std::move(kernels), buildSide, probeHoldBytes)
     {}
+    TSchedulerRowJoinState(
+        TRowJoinKernels kernels,
+        TRowJoinTablePtr table,
+        EJoinBuildSide buildSide,
+        size_t probeHoldBytes)
+        : Processor(std::move(kernels), std::move(table), buildSide, probeHoldBytes)
+    {}
 
     TRowJoinProcessor Processor;
 };

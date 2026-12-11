@@ -555,6 +555,13 @@ TEST(GraphSpec, JoinAndJoinHashShuffleRecordsRoundTrip)
         },
         .BuildSide = EJoinBuildSide::Left,
         .ProbeHoldBytes = 1 << 24,
+        .Table = 3,
+    }));
+    spec.Nodes.push_back(Node("join-build", "join inner", TRowJoinBuildNode{
+        .In = {7, 0},
+        .Out = {8, 0},
+        .Kernels = {.BuildKeyColumns = {2}, .ProbeKeyColumns = {1}, .Kernel = 10},
+        .Table = 3,
     }));
     spec.Nodes.push_back(Node("join", "cross-join full", TCrossJoinNode{
         .Left = {4, 2},
@@ -572,7 +579,7 @@ TEST(GraphSpec, JoinAndJoinHashShuffleRecordsRoundTrip)
             std::runtime_error) << size;
     }
 
-    ASSERT_EQ(back.Nodes.size(), 4u);
+    ASSERT_EQ(back.Nodes.size(), 5u);
     const auto& shuffle = std::get<THashShuffleNode>(back.Nodes[0].Body);
     const auto& hash = std::get<TJoinHashPlanData>(shuffle.Hash);
     EXPECT_EQ(hash.Kernel, 5u);
@@ -606,8 +613,16 @@ TEST(GraphSpec, JoinAndJoinHashShuffleRecordsRoundTrip)
     EXPECT_EQ(kernels.ProbeMeasureWidths, (std::vector<int64_t>{8, -1}));
     EXPECT_EQ(rowJoin.BuildSide, EJoinBuildSide::Left);
     EXPECT_EQ(rowJoin.ProbeHoldBytes, 1u << 24);
+    EXPECT_EQ(rowJoin.Table, 3u);
 
-    const auto& cross = std::get<TCrossJoinNode>(back.Nodes[3].Body);
+    const auto& build = std::get<TRowJoinBuildNode>(back.Nodes[3].Body);
+    EXPECT_EQ(build.In.Connection, 7u);
+    EXPECT_EQ(build.Out.Connection, 8u);
+    EXPECT_EQ(build.Kernels.BuildKeyColumns, (std::vector<int64_t>{2}));
+    EXPECT_EQ(build.Kernels.Kernel, 10u);
+    EXPECT_EQ(build.Table, 3u);
+
+    const auto& cross = std::get<TCrossJoinNode>(back.Nodes[4].Body);
     EXPECT_EQ(cross.Left.Connection, 4u);
     EXPECT_EQ(cross.Right.Connection, 5u);
     EXPECT_EQ(cross.Out.Connection, 6u);

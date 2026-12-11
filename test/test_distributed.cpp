@@ -4155,6 +4155,29 @@ TEST(DistributedScheduler, ComputeActorFinishesARootWhileAnotherWaitsOnItsSource
 
 constexpr const char* JoinSql = "SELECT a.id, b.id AS bid FROM t a JOIN t b ON a.id = b.id WHERE a.id % 5 = 0";
 
+// The build tasks of shared row join tables in `fragments`; each fragment must
+// build every table its probe lanes read.
+size_t SharedTableBuilds(const std::vector<NQdb::NScheduler::TGraphSpec>& fragments)
+{
+    using namespace NQdb::NScheduler;
+    size_t builds = 0;
+    for (const auto& fragment : fragments) {
+        std::set<uint32_t> built;
+        for (const auto& node : fragment.Nodes) {
+            if (const auto* build = std::get_if<TRowJoinBuildNode>(&node.Body)) {
+                built.insert(build->Table);
+                ++builds;
+            }
+        }
+        for (const auto& node : fragment.Nodes) {
+            if (const auto* join = std::get_if<TRowJoinNode>(&node.Body); join && join->Table) {
+                EXPECT_TRUE(built.contains(*join->Table));
+            }
+        }
+    }
+    return builds;
+}
+
 // A join over four scan lanes per side, colored into three fragments. Each
 // fragment spec stands alone: the ports of its records, including those Apply
 // moved, match its edges, and it holds the placeholders of its side of each cut.
@@ -4175,6 +4198,9 @@ TEST(DistributedScheduler, SplitsALoweredPlanIntoFragmentSpecs) {
     const auto fragments = ExtractFragmentSpecs(lowered);
     ASSERT_EQ(fragments.size(), 3u);
     ASSERT_EQ(split.Graphs().size(), 3u);
+    // The small build side is one shared table, and the four lanes that probe it
+    // reach every fragment: each builds its own copy.
+    EXPECT_EQ(SharedTableBuilds(fragments), 3u);
     auto image = CompileKernelImage(lowered.Kernels, *lowered.Annotation.Modules);
     std::vector<std::shared_ptr<TKernelSlot>> slots;
     for (size_t i = 0; i < image.Entrypoints.size(); ++i) {
@@ -4334,6 +4360,8 @@ TEST(DistributedScheduler, SplitsEachShuffleLaneIntoOneStreamPerFragment) {
     TSettings settings;
     settings.Scheduler.WorkerCount = 8;
     settings.ScanSplit.MaxScanTasks = 4;
+    // A partitioned join: a shared build would not shuffle its probe side.
+    settings.Join.SharedBuildBytes = 0;
     TSplitQuery query(JoinSql, settings);
     auto& lowered = query.Lowered;
     auto plan = query.Partition(3);
@@ -5422,6 +5450,8 @@ TEST(DistributedScheduler, QueryActorRunsScanMorselsOnEveryNode) {
 TEST(DistributedScheduler, QueryActorRunsShufflesThroughRelays) {
     TQueryCluster cluster;
     cluster.Settings.HashShuffle.PartitionCount = 4;
+    // Partitioned joins: a shared build would not shuffle their probe sides.
+    cluster.Settings.Join.SharedBuildBytes = 0;
     ASSERT_NO_FATAL_FAILURE(cluster.Start());
     for (const auto& options : {WithoutRuntimeFilters, WithRuntimeFilters}) {
         TDecimalsCompiler compiler(options);
@@ -5438,6 +5468,40 @@ TEST(DistributedScheduler, QueryActorRunsShufflesThroughRelays) {
             EXPECT_GT(RelayCuts(compiler, sql, cluster.Settings, 4), 0u);
             ASSERT_NO_FATAL_FAILURE(cluster.ExpectRowsOfLocalRun(compiler, sql, 4, cluster.Settings));
         }
+    }
+}
+
+// Small build sides whose probe lanes reach both nodes: each node builds its
+// own table from the build rows broadcast to it, and the rows are those of a
+// local run.
+TEST(DistributedScheduler, QueryActorRunsSharedBuildsOnEveryNode) {
+    using namespace NQdb::NScheduler;
+    TQueryCluster cluster;
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TDecimalsCompiler compiler;
+    for (const std::string sql : {
+             std::string(JoinSql) + " ORDER BY a.id",
+             std::string("SELECT a.id, a.d9, b.s FROM t a LEFT JOIN (SELECT id, s FROM t WHERE id % 4 = 0) b "
+                 "ON a.id = b.id ORDER BY a.id"),
+             // An anti join whose build side holds a NULL: no row qualifies.
+             std::string("SELECT id FROM t WHERE id NOT IN "
+                 "(SELECT CASE WHEN id = 3 THEN NULL ELSE id + 1000 END FROM t WHERE id % 50 = 3) ORDER BY id"),
+         }) {
+        SCOPED_TRACE(sql);
+        auto settings = cluster.Settings;
+        settings.Scheduler.WorkerCount = 4;
+        const auto prepared = PlanQuery(compiler, sql);
+        auto lowered = LowerPlanToGraph(prepared.Plan, prepared.Types, settings, nullptr, prepared.Annotation);
+        AttachRemoteSink(lowered);
+        TPartitioner partitioner(Unwrap(lowered.Graph->Seal()), 2);
+        partitioner.Do();
+        const auto split = ApplySplit(lowered, partitioner.TakePlan());
+        EXPECT_EQ(SharedTableBuilds(ExtractFragmentSpecs(lowered)), 2u);
+        // The build's input broadcast stays with it: each replica reads one transfer from it.
+        EXPECT_TRUE(std::ranges::none_of(split.Cuts(), [](const TCut& cut) {
+            return cut.SinkColor == cut.SourceColor;
+        }));
+        ASSERT_NO_FATAL_FAILURE(cluster.ExpectRowsOfLocalRun(compiler, sql, 4, cluster.Settings));
     }
 }
 

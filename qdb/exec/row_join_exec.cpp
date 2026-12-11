@@ -19,12 +19,119 @@ constexpr int64_t RowJoinOp(ERowJoinKernelOp op) {
 
 } // namespace
 
+TRowJoinTable::TRowJoinTable(TRowJoinKernels kernels)
+    : Kernels_(std::move(kernels))
+{}
+
+TRowJoinTable::~TRowJoinTable() {
+    for (auto& batch : BuildBatches_) {
+        Release(&batch);
+    }
+}
+
+void TRowJoinTable::SetInstrumentation(TOperatorInstrumentation* instrumentation, size_t input) {
+    Instrumentation_ = instrumentation;
+    Input_ = input;
+}
+
+void TRowJoinTable::ObserveInstrumentation() {
+    if (Instrumentation_) {
+        Instrumentation_->ObserveBuildTable(
+            Input_,
+            static_cast<uint64_t>(Table_.Keys),
+            static_cast<uint64_t>(Table_.Capacity),
+            static_cast<uint64_t>(Table_.Capacity) * sizeof(uint64_t)
+                + static_cast<uint64_t>(Arena_.Rows + NullKeyArena_.Rows)
+                    * static_cast<uint64_t>(Arena_.RowBytes));
+    }
+}
+
+bool TRowJoinTable::Dispatch(ERowJoinKernelOp op, TRowSet* batch, TArenaState& arena) {
+    // Init, Append and Build read no scratch and emit no pairs.
+    alignas(8) uint8_t noScratch[TKernelCompiler::RowScratchSize] = {};
+    alignas(8) uint8_t noPairs[TKernelCompiler::PairBufferSize] = {};
+    return Kernels_.Dispatch(&arena, &Table_, noScratch, noPairs, batch, RowJoinOp(op));
+}
+
+void TRowJoinTable::EnsureInit() {
+    if (Initialized_) {
+        return;
+    }
+    Initialized_ = true;
+    TRowSet none{};
+    if (!Dispatch(ERowJoinKernelOp::Init, &none, Arena_)
+        || (Kernels_.KeepsNullKeyRows
+            && !Dispatch(ERowJoinKernelOp::Init, &none, NullKeyArena_)))
+    {
+        throw std::runtime_error("row join initialization failed");
+    }
+}
+
+void TRowJoinTable::Add(TRowSet batch) {
+    TKernelHeapScope scope(StandaloneHeap_);
+    EnsureInit();
+    if (!Dispatch(ERowJoinKernelOp::Append, &batch, Arena_)
+        || (Kernels_.KeepsNullKeyRows
+            && !Dispatch(ERowJoinKernelOp::AppendNullKeys, &batch, NullKeyArena_)))
+    {
+        Release(&batch);
+        throw std::runtime_error("row join append failed");
+    }
+    if (Kernels_.RetainsBuildBatches) {
+        if (Instrumentation_) {
+            Instrumentation_->RetainInput(batch, Input_);
+        }
+        BuildBatches_.push_back(batch);
+    } else {
+        Release(&batch);
+    }
+}
+
+void TRowJoinTable::Seal() {
+    TKernelHeapScope scope(StandaloneHeap_);
+    EnsureInit();
+    TRowSet none{};
+    if (!Dispatch(ERowJoinKernelOp::Build, &none, Arena_)) {
+        throw std::runtime_error("row join table build failed");
+    }
+    Sealed_ = true;
+    ObserveInstrumentation();
+}
+
+bool TRowJoinTable::Sealed() const {
+    return Sealed_;
+}
+
 TRowJoinProcessor::TRowJoinProcessor(
     TRowJoinKernels kernels,
     EJoinBuildSide buildSide,
     size_t probeHoldBytes)
+    : TRowJoinProcessor(
+        kernels, MakeRowJoinTable(kernels), true, buildSide, probeHoldBytes)
+{}
+
+TRowJoinProcessor::TRowJoinProcessor(
+    TRowJoinKernels kernels,
+    TRowJoinTablePtr table,
+    EJoinBuildSide buildSide,
+    size_t probeHoldBytes)
+    : TRowJoinProcessor(std::move(kernels), std::move(table), false, buildSide, probeHoldBytes)
+{
+    if (Kernels_.EmitsByMark) {
+        throw std::logic_error("a row join that marks its build rows cannot share its table");
+    }
+}
+
+TRowJoinProcessor::TRowJoinProcessor(
+    TRowJoinKernels kernels,
+    TRowJoinTablePtr table,
+    bool buildsTable,
+    EJoinBuildSide buildSide,
+    size_t probeHoldBytes)
     : Kernels_(std::move(kernels))
     , BuildSide_(buildSide)
+    , Table_(std::move(table))
+    , BuildsTable_(buildsTable)
     , ProbeHoldBytes_(probeHoldBytes)
 {
     if (BuildSide_ == EJoinBuildSide::Auto) {
@@ -36,12 +143,13 @@ TRowJoinProcessor::~TRowJoinProcessor() {
     if (HasProbed_) {
         Release(&Probed_);
     }
-    for (auto& batch : BuildBatches_) {
-        Release(&batch);
-    }
     for (auto& held : PendingProbe_) {
         Release(&held.Batch);
     }
+}
+
+size_t TRowJoinProcessor::ProbeInput() const {
+    return BuildSide_ == EJoinBuildSide::Left ? 1 : 0;
 }
 
 bool TRowJoinProcessor::CanHoldProbe() const {
@@ -60,41 +168,21 @@ uint64_t TRowJoinProcessor::ProbeBatchBytes(const TRowSet& batch) const {
 
 void TRowJoinProcessor::SetInstrumentation(TOperatorInstrumentation* instrumentation) {
     Instrumentation_ = instrumentation;
+    if (BuildsTable_) {
+        Table_->SetInstrumentation(instrumentation, 1 - ProbeInput());
+    }
 }
 
 void TRowJoinProcessor::ObserveInstrumentation() {
-    if (Instrumentation_ && BuildDone_) {
-        const auto side = BuildSide_ == EJoinBuildSide::Left ? 0 : 1;
-        Instrumentation_->ObserveBuildTable(
-            side,
-            static_cast<uint64_t>(Table_.Keys),
-            static_cast<uint64_t>(Table_.Capacity),
-            static_cast<uint64_t>(Table_.Capacity) * sizeof(uint64_t)
-                + static_cast<uint64_t>(Arena_.Rows + NullKeyArena_.Rows)
-                    * static_cast<uint64_t>(Arena_.RowBytes));
+    if (BuildsTable_ && BuildDone_) {
+        Table_->ObserveInstrumentation();
     }
 }
 
-void TRowJoinProcessor::EnsureInit() {
-    if (Initialized_) {
-        return;
-    }
-    Initialized_ = true;
-    TRowSet none{};
-    if (!Dispatch(ERowJoinKernelOp::Init, &none)
-        || (Kernels_.KeepsNullKeyRows
-            && !Dispatch(ERowJoinKernelOp::Init, &none, NullKeyArena_)))
-    {
-        throw std::runtime_error("row join initialization failed");
-    }
-}
-
-bool TRowJoinProcessor::Dispatch(ERowJoinKernelOp op, TRowSet* batch) {
-    return Dispatch(op, batch, Arena_);
-}
-
-bool TRowJoinProcessor::Dispatch(ERowJoinKernelOp op, TRowSet* batch, TArenaState& arena) {
-    return Kernels_.Dispatch(&arena, &Table_, &Scratch_, &PairBuffer_, batch, RowJoinOp(op));
+bool TRowJoinProcessor::Dispatch(
+    ERowJoinKernelOp op, TRowSet* batch, TRowJoinTable::TArenaState& arena)
+{
+    return Kernels_.Dispatch(&arena, &Table_->Table_, &Scratch_, &PairBuffer_, batch, RowJoinOp(op));
 }
 
 bool TRowJoinProcessor::EmitProbedMatches(TRowSet& rowSet) {
@@ -129,30 +217,24 @@ bool TRowJoinProcessor::PullBuildBatch(const TFetch& build) {
     if (fetch == EJoinFetchResult::NO_DATA) {
         return false;
     }
-    if (fetch == EJoinFetchResult::FINISHED) {
-        TRowSet none{};
-        if (!Dispatch(ERowJoinKernelOp::Build, &none)) {
-            throw std::runtime_error("row join table build failed");
+    if (!BuildsTable_) {
+        // The build task publishes the sealed table by finishing this input.
+        if (fetch == EJoinFetchResult::OK) {
+            Release(&batch);
+            throw std::logic_error("a shared row join table is published with rows");
+        }
+        if (!Table_->Sealed()) {
+            throw std::logic_error("a shared row join table is published before it is sealed");
         }
         BuildDone_ = true;
-        ObserveInstrumentation();
         return true;
     }
-    if (!Dispatch(ERowJoinKernelOp::Append, &batch)
-        || (Kernels_.KeepsNullKeyRows
-            && !Dispatch(ERowJoinKernelOp::AppendNullKeys, &batch, NullKeyArena_)))
-    {
-        Release(&batch);
-        throw std::runtime_error("row join append failed");
+    if (fetch == EJoinFetchResult::FINISHED) {
+        Table_->Seal();
+        BuildDone_ = true;
+        return true;
     }
-    if (Kernels_.RetainsBuildBatches) {
-        if (Instrumentation_) {
-            Instrumentation_->RetainInput(batch, BuildSide_ == EJoinBuildSide::Left ? 0 : 1);
-        }
-        BuildBatches_.push_back(batch);
-    } else {
-        Release(&batch);
-    }
+    Table_->Add(batch);
     return true;
 }
 
@@ -168,7 +250,7 @@ bool TRowJoinProcessor::PullProbeBatch(const TFetch& probe) {
     }
     if (!BuildDone_) {
         if (Instrumentation_) {
-            Instrumentation_->RetainInput(batch, BuildSide_ == EJoinBuildSide::Left ? 1 : 0);
+            Instrumentation_->RetainInput(batch, ProbeInput());
         }
         const auto bytes = ProbeBatchBytes(batch);
         HeldProbeBytes_ += bytes;
@@ -180,7 +262,7 @@ bool TRowJoinProcessor::PullProbeBatch(const TFetch& probe) {
 }
 
 void TRowJoinProcessor::ProbeBatch(TRowSet& batch) {
-    if (!Dispatch(ERowJoinKernelOp::Probe, &batch)) {
+    if (!Dispatch(ERowJoinKernelOp::Probe, &batch, Table_->Arena_)) {
         Release(&batch);
         throw std::runtime_error("row join probe failed");
     }
@@ -190,7 +272,7 @@ void TRowJoinProcessor::ProbeBatch(TRowSet& batch) {
     }
     // The pairs refer to this batch: it lives until they are materialized.
     if (Instrumentation_) {
-        Instrumentation_->RetainInput(batch, BuildSide_ == EJoinBuildSide::Left ? 1 : 0);
+        Instrumentation_->RetainInput(batch, ProbeInput());
     }
     Probed_ = batch;
     ProbedCursor_ = 0;
@@ -199,10 +281,9 @@ void TRowJoinProcessor::ProbeBatch(TRowSet& batch) {
 
 void TRowJoinProcessor::UnretainProbe(const TRowSet& batch) {
     if (Instrumentation_) {
-        const size_t input = BuildSide_ == EJoinBuildSide::Left ? 1 : 0;
         Instrumentation_->SetRetainedInputBytes(
             Instrumentation_->RetainedInputBytes
-            - Instrumentation_->InputPayloadBytes(batch, input));
+            - Instrumentation_->InputPayloadBytes(batch, ProbeInput()));
     }
 }
 
@@ -215,9 +296,9 @@ EJoinProcessorResult TRowJoinProcessor::Finish(TRowSet& output) {
     }
     TRowSet none{};
     if (!MarksEmitted_) {
-        if (!Dispatch(ERowJoinKernelOp::EmitByMark, &none)
+        if (!Dispatch(ERowJoinKernelOp::EmitByMark, &none, Table_->Arena_)
             || (Kernels_.KeepsNullKeyRows
-                && !Dispatch(ERowJoinKernelOp::EmitByMark, &none, NullKeyArena_)))
+                && !Dispatch(ERowJoinKernelOp::EmitByMark, &none, Table_->NullKeyArena_)))
         {
             throw std::runtime_error("row join emit by mark failed");
         }
@@ -244,7 +325,6 @@ EJoinProcessorResult TRowJoinProcessor::Process(
     TRowSet& output)
 {
     TKernelHeapScope scope(StandaloneHeap_);
-    EnsureInit();
     if (EmitProbedMatches(output)) {
         return EJoinProcessorResult::OK;
     }

@@ -28,6 +28,7 @@
 #include <qdb/plan/ops/union.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/window.h>
+#include <qdb/plan/passes/estimate_stats.h>
 #include <qdb/plan/passes/runtime_filters.h>
 #include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/types/decimal.h>
@@ -104,6 +105,7 @@ NScheduler::TTaskNode& AddTask(
     NScheduler::TNodeSpec record,
     NScheduler::TNodeTaskContext& context)
 {
+    NScheduler::AddRowJoinTable(record.Body, context);
     auto& node = graph.AddOwnedNode(
         NScheduler::MakeNodeTask(record.Body, GraphConnections(graph), context));
     node.ExecStageId = record.ExecStageId;
@@ -384,10 +386,12 @@ std::string JoinKeyHashName(
 // How a keyed join brings matching rows onto one lane. A kept side is already
 // partitioned for the join and connects lane to lane; the other side shuffles
 // into Partitions by the hash of its keys at KeyOrder (positions in the join
-// keys, in hash order).
+// keys, in hash order). With SharedBuild the kept side is the probe side, on
+// its own lanes, and one task builds the other side into the table they probe.
 struct TJoinExchange {
     bool KeepLeft = false;
     bool KeepRight = false;
+    bool SharedBuild = false;
     std::vector<size_t> KeyOrder;
     size_t Partitions = 1;
     std::string Hash;
@@ -496,6 +500,27 @@ std::unordered_map<const IOperator*, uint64_t> RowsOnJoinLanes(const TOperatorPt
     return joins;
 }
 
+// The operators that read each operator's output, in CTE plans too.
+std::unordered_map<const IOperator*, std::vector<TOperatorPtr>> OperatorReaders(const TOperatorPtr& root)
+{
+    std::unordered_map<const IOperator*, std::vector<TOperatorPtr>> readers;
+    std::unordered_set<const IOperator*> visited;
+    std::function<void(const TOperatorPtr&)> visit = [&](const TOperatorPtr& op) {
+        if (!op || !visited.insert(op.Get()).second) {
+            return;
+        }
+        if (auto consumer = TMaybeOp<TCteConsumer>(op)) {
+            visit(consumer.Cast()->Materialization()->Plan);
+        }
+        for (const auto& child : op->Inputs()) {
+            readers[child.Get()].push_back(op);
+            visit(child);
+        }
+    };
+    visit(root);
+    return readers;
+}
+
 class TSchedulerGraphLowerer {
 public:
     // A scan whose morsels may skip the row groups that a filter's key range
@@ -555,6 +580,7 @@ public:
             ? SourcesFeedingJoins(root)
             : std::unordered_set<const TSourceOperator*>{})
         , RowsOnJoinLanes_(RowsOnJoinLanes(root))
+        , Readers_(OperatorReaders(root))
     {}
 
     // Kernel options for one stage: generation only (deferred finalization),
@@ -1463,24 +1489,62 @@ private:
     // The input partitioning a grouped aggregate runs on, without an exchange,
     // when each group lies on one lane.
     const THashPartitioning* KeptInputPartitioning(const TAggregateOperator& aggregate) const {
-        if (aggregate.IsGlobal() || aggregate.GroupKeys().empty() || !aggregate.GroupingSets().empty()) {
-            return nullptr;
-        }
         const auto& input = OutputPartitioning(aggregate.Input());
-        return input && MatchKeys(*input, aggregate.GroupKeys()) ? &*input : nullptr;
+        return input && KeepsPartitioning(aggregate, *input) ? &*input : nullptr;
+    }
+
+    // Each group lies on one lane of `input`.
+    static bool KeepsPartitioning(const TAggregateOperator& aggregate, const THashPartitioning& input) {
+        return !aggregate.IsGlobal() && !aggregate.GroupKeys().empty() && aggregate.GroupingSets().empty()
+            && MatchKeys(input, aggregate.GroupKeys());
     }
 
     // A hash-partitioned window runs on its input lanes when each window
     // partition lies on one lane.
     bool KeepsInputPartitions(const TWindowOperator& window) const {
-        const size_t childLanes = OutputLanes(window.Input());
-        if (window.Partial() || window.PartitionKeys().empty() || childLanes <= 1
-            || UsesWindowRanges(window, childLanes))
-        {
+        const auto& input = OutputPartitioning(window.Input());
+        return input && KeepsPartitioning(window, *input);
+    }
+
+    // Each window partition lies on one lane of `input`.
+    bool KeepsPartitioning(const TWindowOperator& window, const THashPartitioning& input) const {
+        return !window.Partial() && !window.PartitionKeys().empty() && input.Partitions > 1
+            && !UsesWindowRanges(window, input.Partitions) && MatchKeys(input, window.PartitionKeys());
+    }
+
+    // Whether an operator reading `op` (through filters and projections) would
+    // keep `partitioning`, that of op's lanes, instead of exchanging its rows.
+    // A join above counts when its keys on op's side match: its partition count
+    // needs the lanes of op, which may be what is being decided.
+    bool KeptAbove(const IOperator& op, const THashPartitioning& partitioning) const {
+        const auto readers = Readers_.find(&op);
+        if (readers == Readers_.end()) {
             return false;
         }
-        const auto& input = OutputPartitioning(window.Input());
-        return input && MatchKeys(*input, window.PartitionKeys());
+        return std::ranges::any_of(readers->second, [&](const TOperatorPtr& reader) {
+            if (TMaybeOp<TFilterOperator>(reader)) {
+                return KeptAbove(*reader, partitioning);
+            }
+            if (auto project = TMaybeOp<TProjectOperator>(reader)) {
+                const auto projected = ProjectPartitioning(*project.Cast(), partitioning);
+                return projected && KeptAbove(*reader, *projected);
+            }
+            if (auto aggregate = TMaybeOp<TAggregateOperator>(reader)) {
+                return KeepsPartitioning(*aggregate.Cast(), partitioning);
+            }
+            if (auto window = TMaybeOp<TWindowOperator>(reader)) {
+                return KeepsPartitioning(*window.Cast(), partitioning);
+            }
+            if (auto join = TMaybeOp<TJoinOperator>(reader)) {
+                const bool left = join.Cast()->Left().Get() == &op;
+                std::vector<std::string> keys;
+                for (const auto& key : join.Cast()->Keys()) {
+                    keys.push_back(left ? key.Left : key.Right);
+                }
+                return !keys.empty() && MatchKeys(partitioning, keys).has_value();
+            }
+            return false;
+        });
     }
 
     const TJoinExchange& JoinExchange(const TJoinOperator& join) const {
@@ -1498,7 +1562,106 @@ private:
             exchange->KeyOrder.resize(join.Keys().size());
             std::iota(exchange->KeyOrder.begin(), exchange->KeyOrder.end(), size_t{0});
         }
+        if (const auto probe = SharedBuildProbe(join, parts, *exchange)) {
+            exchange.emplace(TJoinExchange{
+                .KeepLeft = *probe == 0,
+                .KeepRight = *probe == 1,
+                .SharedBuild = true,
+                .Partitions = OutputLanes(*probe == 0 ? join.Left() : join.Right()),
+            });
+        }
         return JoinExchanges_.insert_or_assign(&join, std::move(*exchange)).first->second;
+    }
+
+    // The probe side (0 left, 1 right) of a join that builds its other side
+    // once, into a table that every lane of the probe side probes: that saves
+    // the shuffle of the probe side, but one task builds the table and the
+    // output stays on the probe lanes. So the build must be small and the
+    // probe side on at least as many lanes as `parts`, the partitions it would
+    // otherwise shuffle into, and no operator above may keep the partitioning
+    // of `partitioned`, the join's exchange without a shared build, or run a
+    // grouping-sets partial on its lanes.
+    std::optional<size_t> SharedBuildProbe(
+        const TJoinOperator& join, size_t parts, const TJoinExchange& partitioned) const
+    {
+        const auto buildSide = ChooseJoinBuildSide(join, Settings_.Join.Table);
+        const bool semiAnti = join.JoinType() == EJoinType::LeftSemi || join.JoinType() == EJoinType::LeftAnti;
+        // The probe of a SEMI/ANTI join that builds its left side marks the table.
+        if (Settings_.Join.SharedBuildBytes == 0 || !UsesRowJoinTable(join, buildSide)
+            || (semiAnti && buildSide == EJoinBuildSide::Left) || RowsOnJoinLanes_.contains(&join))
+        {
+            return std::nullopt;
+        }
+        const size_t probe = buildSide == EJoinBuildSide::Left ? 1 : 0;
+        // A probe side partitioned for the join already is not shuffled anyway.
+        if (probe == 0 ? partitioned.KeepLeft : partitioned.KeepRight) {
+            return std::nullopt;
+        }
+        const auto bytes = RowJoinTableBytes(join, buildSide);
+        if (OutputLanes(probe == 0 ? join.Left() : join.Right()) < std::max<size_t>(parts, 2)
+            || !bytes || *bytes > static_cast<double>(Settings_.Join.SharedBuildBytes))
+        {
+            return std::nullopt;
+        }
+        const auto partitioning = JoinPartitioning(join, partitioned);
+        if (partitioning && partitioning->Partitions > 1 && KeptAbove(join, *partitioning)) {
+            return std::nullopt;
+        }
+        return probe;
+    }
+
+    // The rows a table built from `build` may hold: the estimate, but a join under
+    // it (through filters and projections) counts with its larger input. A join
+    // estimate can be off by orders of magnitude (TPC-H q9 SF10: 119 rows for
+    // 3.2 M on a composite key), and one task builds a shared table.
+    static std::optional<uint64_t> BuildRowsBound(const TOperatorPtr& build) {
+        if (!build->Stats_) {
+            return std::nullopt;
+        }
+        uint64_t rows = build->Stats_->RowCount;
+        std::vector<TOperatorPtr> pending{build};
+        while (!pending.empty()) {
+            auto op = std::move(pending.back());
+            pending.pop_back();
+            const auto join = TMaybeOp<TJoinOperator>(op);
+            if (!join && !TMaybeOp<TFilterOperator>(op) && !TMaybeOp<TProjectOperator>(op)) {
+                continue;
+            }
+            for (const auto& input : op->Inputs()) {
+                if (join) {
+                    if (!input->Stats_) {
+                        return std::nullopt;
+                    }
+                    rows = std::max(rows, input->Stats_->RowCount);
+                }
+                pending.push_back(input);
+            }
+        }
+        return rows;
+    }
+
+    // The estimated bytes of the row join table of `join`: per build row
+    // (BuildRowsBound), the kept columns (the keys alone for a SEMI/ANTI join
+    // without a residual), the 8-byte chain word and 2 to 4 table entries of 8 bytes.
+    static std::optional<double> RowJoinTableBytes(const TJoinOperator& join, EJoinBuildSide buildSide) {
+        const bool buildLeft = buildSide == EJoinBuildSide::Left;
+        const auto& build = buildLeft ? join.Left() : join.Right();
+        const auto rows = BuildRowsBound(build);
+        if (!rows) {
+            return std::nullopt;
+        }
+        const bool keysOnly = (join.JoinType() == EJoinType::LeftSemi || join.JoinType() == EJoinType::LeftAnti)
+            && !join.Filter();
+        double width = 0.0;
+        if (keysOnly) {
+            for (const auto& key : join.Keys()) {
+                width += ColumnWidth(build, buildLeft ? key.Left : key.Right);
+            }
+        } else {
+            width = EstimateTypeWidth(build->OutputColumns());
+        }
+        constexpr double RowOverheadBytes = 8.0 + 3 * 8.0;
+        return static_cast<double>(*rows) * (width + RowOverheadBytes);
     }
 
     // Keeps the partitions of both sides when they agree, else of one side
@@ -1553,7 +1716,16 @@ private:
     // Both keys of a pair hold one value in a matched row. Null extension
     // leaves only the preserved side's keys; a FULL join has none.
     std::optional<THashPartitioning> JoinPartitioning(const TJoinOperator& join) const {
-        const auto& exchange = JoinExchange(join);
+        return JoinPartitioning(join, JoinExchange(join));
+    }
+
+    std::optional<THashPartitioning> JoinPartitioning(
+        const TJoinOperator& join, const TJoinExchange& exchange) const
+    {
+        if (exchange.SharedBuild) {
+            // Every row stays on the lane of its probe row, which the join preserves.
+            return OutputPartitioning(exchange.KeepLeft ? join.Left() : join.Right());
+        }
         const auto& left = OutputPartitioning(join.Left());
         const auto& right = OutputPartitioning(join.Right());
         const bool keepsLeft = PreservesLeftInput(join.JoinType());
@@ -3285,7 +3457,7 @@ private:
         // The probe side is lowered, so its consumers know their scans.
         const bool keyRanges = join.RuntimeFilter() && HasFilterScans(join.RuntimeFilter()->Id);
         std::optional<TJoinHashKernels> hashKernels;
-        if (join.RuntimeFilter() || (!exchange.KeepLeft && !exchange.KeepRight)) {
+        if (join.RuntimeFilter() || exchange.SharedBuild || (!exchange.KeepLeft && !exchange.KeepRight)) {
             hashKernels = compiler.CompileJoinHash(kernelSpec, keyRanges);
         }
         auto joinHash = [&](size_t side) {
@@ -3370,8 +3542,67 @@ private:
             };
         }
 
-        // A kept side reads its own lanes; the other sides shuffle.
         const std::array<std::string, 2> labels{"join-left-repartition", "join-right-repartition"};
+        if (exchange.SharedBuild) {
+            // A shuffle into one partition gathers the build lanes, compacts their rows
+            // and hashes their keys for the build task, through a broadcast that the
+            // partitioner widens for replicas of that task on other nodes. Its finish
+            // publishes the table to the probe tasks, one per probe lane, through a
+            // broadcast without rows.
+            const size_t probe = exchange.KeepLeft ? 0 : 1;
+            const size_t build = 1 - probe;
+            if (Diagnostics_) {
+                *Diagnostics_ << "join shared build: " << JoinDebugLabel(join)
+                    << " table_bytes=" << static_cast<uint64_t>(RowJoinTableBytes(join, buildSide).value_or(0))
+                    << " probe_lanes=" << lanes[probe] << '\n';
+            }
+            kernelSpec.HasPrecomputedHash[build] = true;
+            kernelSpec.HasPrecomputedHash[probe] = reuseInputHash[probe];
+            const auto gather = BuildRepartitionExchange(*outs[build], *pipes[build], lanes[build], 1,
+                joinHash(build), labels[build], reuseInputHash[build]);
+            auto& rows = AddConn<NScheduler::TBroadcastConnection>(1, 1, "join-build-broadcast");
+            SetRowType(rows, outs[build]->OutputType);
+            auto& forward = AddNode({
+                .TaskGroupId = NewTaskGroup(),
+                .DebugKind = "broadcast",
+                .DebugLabel = JoinDebugLabel(join),
+                .Body = NScheduler::TForwardNode{
+                    .In = PortSpec(Graph_, gather.Partitions[0], 0),
+                    .Out = PortSpec(Graph_, &rows, 0),
+                },
+            });
+            for (size_t s = 0; s < gather.Nodes.size(); ++s) {
+                Graph_.AddEdge(*gather.Nodes[s], forward, *gather.Partitions[0], s, 0);
+            }
+            auto rowJoin = std::get<NScheduler::TRowJoinNode>(compileJoin());
+            rowJoin.Table = RowJoinTables_++;
+            auto& publish = AddConn<NScheduler::TBroadcastConnection>(1, lanes[probe], "join-publish");
+            auto& buildNode = AddNode({
+                .ExecStageId = execStageId,
+                .TaskGroupId = execStageId,
+                .DebugKind = "join-build",
+                .DebugLabel = JoinDebugLabel(join),
+                .Body = NScheduler::TRowJoinBuildNode{
+                    .In = PortSpec(Graph_, &rows, 0),
+                    .Out = PortSpec(Graph_, &publish, 0),
+                    .Kernels = rowJoin.Kernels,
+                    .Table = *rowJoin.Table,
+                },
+            });
+            Graph_.AddEdge(forward, buildNode, rows, 0, 0, build);
+            TLoweredOutput result{.OutputType = kernelSpec.OutputSchema};
+            for (size_t m = 0; m < lanes[probe]; ++m) {
+                auto& node = probe == 0
+                    ? addJoinNode(rowJoin, *pipes[0], m, publish, m, m)
+                    : addJoinNode(rowJoin, publish, m, *pipes[1], m, m);
+                Graph_.AddEdge(*outs[probe]->Producers[m], node, *pipes[probe], m, m, probe);
+                Graph_.AddEdge(buildNode, node, publish, 0, m, build);
+                result.Producers.push_back(&node);
+            }
+            return result;
+        }
+
+        // A kept side reads its own lanes; the other sides shuffle.
         std::array<std::optional<TRepartitionExchange>, 2> shuffles;
         if (exchange.KeepLeft || exchange.KeepRight) {
             const size_t side = exchange.KeepLeft ? 1 : 0;
@@ -3858,6 +4089,7 @@ private:
     NScheduler::TNodeTaskContext TaskContext_;
     std::unordered_set<const TSourceOperator*> SourcesFeedingJoins_;
     std::unordered_map<const IOperator*, uint64_t> RowsOnJoinLanes_;
+    std::unordered_map<const IOperator*, std::vector<TOperatorPtr>> Readers_;
     // Split planning includes Parquet predicate compilation and evaluation;
     // OutputLanes and LowerSource both query it. nullopt means "use the original
     // source", while an engaged empty vector is a proven empty scan.
@@ -3876,6 +4108,8 @@ private:
     std::vector<NScheduler::TRuntimeFilterBindingSpec> FilterBindingSpecs_;
     // The next TScanMorselsSpec::Queue: one per lowered source.
     uint32_t ScanMorselQueues_ = 0;
+    // The next TRowJoinBuildNode::Table: one per join with a shared build.
+    uint32_t RowJoinTables_ = 0;
     std::vector<TLoweredExecStage> ExecStages_;
     std::vector<NScheduler::TRuntimeFilterDiagnostic> RuntimeFilters_;
     NScheduler::TTaskGroupId LastTaskGroupId_ =
@@ -4337,6 +4571,28 @@ void RecordRelayCut(TLoweredPlan& lowered, const TCut& cut) {
     records[cut.Relay->ExecutionSlot] = std::move(relay);
 }
 
+// The records of a cut to a replica of a row join build task: the sink reads
+// the replica's lane of the build's input broadcast, and the replica, a copy of
+// the build's record, reads the source.
+void RecordReplicaCut(TLoweredPlan& lowered, const TCut& cut, size_t build) {
+    auto& records = lowered.NodeSpecs;
+    const auto& graph = *lowered.Graph;
+    const auto& toSink = *cut.Sink->Inbound.front();
+    const auto& toReplica = *cut.Relay->Inbound.front();
+    const auto replicaPort = PortSpec(graph, toReplica.Connection, toReplica.DstLane);
+    records[cut.Sink->ExecutionSlot] = TNodeSpec{
+        .DebugKind = cut.Sink->DebugKind,
+        .Body = TRemoteSinkNode{.In = PortSpec(graph, toSink.Connection, toSink.DstLane)},
+    };
+    records[cut.Source->ExecutionSlot] = TNodeSpec{
+        .DebugKind = cut.Source->DebugKind,
+        .Body = TRemoteSourceNode{.Out = replicaPort},
+    };
+    auto replica = records[build].value();
+    std::get<TRowJoinBuildNode>(replica.Body).In = replicaPort;
+    records[cut.Relay->ExecutionSlot] = std::move(replica);
+}
+
 // The outputs of a shuffle with an output per partition that share a port
 // merge into one, which their partitions route to.
 void MergeSharedOutputs(THashShuffleNode& shuffle) {
@@ -4357,8 +4613,12 @@ void MergeSharedOutputs(THashShuffleNode& shuffle) {
 
 TSealedTaskGraph ApplySplit(TLoweredPlan& lowered, TSplitPlan&& plan) {
     std::vector<EReboundPort> rebound;
+    // By split: the slot of the task a replica split copies.
+    std::vector<std::optional<size_t>> replicated;
     for (const auto& split : plan.Splits) {
         rebound.push_back(split.ReboundPort);
+        replicated.push_back(split.Replica
+            ? std::optional(split.Edges.front()->Src->ExecutionSlot) : std::nullopt);
     }
     auto& graph = *lowered.Graph;
     auto sealed = graph.Apply(std::move(plan));
@@ -4368,6 +4628,10 @@ TSealedTaskGraph ApplySplit(TLoweredPlan& lowered, TSplitPlan&& plan) {
     // The shuffles that send through a relay, by slot.
     std::set<size_t> senders;
     for (size_t i = 0; i < cuts.size(); ++i) {
+        if (i < replicated.size() && replicated[i]) {
+            RecordReplicaCut(lowered, cuts[i], *replicated[i]);
+            continue;
+        }
         if (cuts[i].Relay) {
             RecordRelayCut(lowered, cuts[i]);
             senders.insert(cuts[i].Sink->Inbound.front()->Src->ExecutionSlot);

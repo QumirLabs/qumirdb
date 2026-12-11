@@ -211,6 +211,8 @@ NScheduler::TSettings MultiSettings() {
     settings.ScanSplit.MaxScanTasks = 4;
     settings.HashShuffle.PartitionCount = 2;
     settings.HashShuffle.MaxPartitionCount = 2;
+    // The exchanges below are those of partitioned joins.
+    settings.Join.SharedBuildBytes = 0;
     return settings;
 }
 
@@ -868,9 +870,10 @@ std::vector<std::string> ExpectQueryFromSpec(
     }
     checkSpec(*spec);
     // A remote sink may replace any consumer, so connections name their rows;
-    // the CTE lanes carry none.
+    // the CTE lanes and the publication of a shared join table carry none.
     for (const auto& connection : spec->Connections) {
-        const bool untyped = connection.DebugName == "cte-written" || connection.DebugName == "cte-completion";
+        const bool untyped = connection.DebugName == "cte-written" || connection.DebugName == "cte-completion"
+            || connection.DebugName == "join-publish";
         EXPECT_EQ(connection.RowLayouts.empty(), untyped) << connection.DebugName;
     }
     const auto bytes = NScheduler::SerializeGraphSpec(*spec);
@@ -1775,6 +1778,44 @@ TEST(ExecPlanBuilder, RowJoinGraphRunsFromItsSerializedSpec) {
                 }
             }
             EXPECT_EQ(JoinHashEntries(spec), (std::vector<uint32_t>{0, 0, 0, 0, 1, 1, 1, 1}));
+        });
+    EXPECT_EQ(rows.size(), 1u + 256u);
+}
+
+// Below join:shared_build_bytes one task builds the right input for the four
+// probe lanes of the left one, which is not shuffled.
+TEST(ExecPlanBuilder, RowJoinGraphSharesASmallBuild) {
+    auto settings = MultiSettings();
+    settings.Join.SharedBuildBytes = 1 << 20;
+    const auto rows = ExpectQueryFromSpec(
+        "SELECT a.id, a.d9, b.s FROM t a LEFT JOIN (SELECT id, s FROM t WHERE id % 4 = 0) b "
+        "ON a.id = b.id",
+        settings, false, [](const NScheduler::TGraphSpec& spec) {
+            ASSERT_EQ(CountNodes<NScheduler::TRowJoinBuildNode>(spec), 1u);
+            ASSERT_EQ(CountNodes<NScheduler::TRowJoinNode>(spec), 4u);
+            for (const auto& node : spec.Nodes) {
+                if (const auto* join = std::get_if<NScheduler::TRowJoinNode>(&node.Body)) {
+                    EXPECT_EQ(join->Table, 0u);
+                }
+            }
+            EXPECT_EQ(JoinHashEntries(spec), (std::vector<uint32_t>{1, 1, 1, 1}));
+        });
+    EXPECT_EQ(rows.size(), 1u + 256u);
+}
+
+// The same small build stays partitioned when the aggregate above groups by the
+// join key: it then runs on the join's partitions instead of shuffling.
+TEST(ExecPlanBuilder, RowJoinGraphPartitionsASmallBuildForAnAggregateByItsKey) {
+    auto settings = MultiSettings();
+    settings.Join.SharedBuildBytes = 1 << 20;
+    const auto rows = ExpectQueryFromSpec(
+        "SELECT a.id, COUNT(b.s) AS n FROM t a LEFT JOIN (SELECT id, s FROM t WHERE id % 4 = 0) b "
+        "ON a.id = b.id GROUP BY a.id",
+        settings, false, [](const NScheduler::TGraphSpec& spec) {
+            EXPECT_EQ(CountNodes<NScheduler::TRowJoinBuildNode>(spec), 0u);
+            EXPECT_EQ(CountNodes<NScheduler::TRowJoinNode>(spec), 2u);
+            // The join's shuffles only: four scan lanes per side.
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 8u);
         });
     EXPECT_EQ(rows.size(), 1u + 256u);
 }
