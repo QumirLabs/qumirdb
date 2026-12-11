@@ -811,6 +811,12 @@ ETaskResult TKernelTask::Execute() {
     TRowSet output = {};
     Status_ = Code_->Slot->Call<TKernelExecuteFn>(1, State_, port, lent.get(), &output);
     lent.reset();
+    // Adopted before the status check, so a bad status still releases the output.
+    std::unique_ptr<TRowSet, void (*)(TRowSet*)> adopted(nullptr, Release);
+    if (output.RowCount > 0 || output.Private) {
+        AdoptKernelOwnedRowSet(output);
+        adopted.reset(&output);
+    }
     if (Status_ == KernelFinished) {
         Finished_ = true;
     } else if (Status_ == KernelNeedInput && InputEnded_) {
@@ -819,17 +825,16 @@ ETaskResult TKernelTask::Execute() {
         // Input ports p > 0 come with the first operator of two inputs.
         throw std::logic_error("kernel task: unsupported kernel status " + std::to_string(Status_));
     }
-    if (output.RowCount > 0 || output.Private) {
-        AdoptKernelOwnedRowSet(output);
-        if (output.RowCount == 0) {
-            // An output without rows still releases what its record owns.
-            Release(&output);
-        } else if (!Output_.Push(std::move(output))) {
+    if (output.RowCount > 0) {
+        adopted.release();
+        if (!Output_.Push(std::move(output))) {
             Pending_ = output;
             HasPending_ = true;
             return ETaskResult::BLOCKED_OUTPUT;
         }
     }
+    // An output without rows still releases what its record owns.
+    adopted.reset();
     if (Finished_) {
         Output_.Finish();
         return ETaskResult::FINISHED;

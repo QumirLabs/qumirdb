@@ -45,7 +45,7 @@ static_assert(sizeof(TKernelStatic) == 24);
 // even without rows; the host releases such an output at once. No kernel has a
 // destroy entry yet: the state lives in the task heap, which the query frees.
 enum EKernelStatus : int64_t {
-    // Plus p: the next batch of input port p.
+    // NEED_INPUT(p) is KernelNeedInput + p, p >= 0: the next batch of input port p.
     KernelNeedInput = 0,
     // The next output: a call with port KernelNoInput.
     KernelHasOutput = -2,

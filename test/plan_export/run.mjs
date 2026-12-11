@@ -16,6 +16,7 @@ import * as bitmapAbi from './bitmap_abi.mjs';
 import * as execSnapshots from './exec_snapshots.mjs';
 import * as exporterContract from './exporter_contract.mjs';
 import * as instrumentation from './instrumentation.mjs';
+import * as kernelTask from './kernel_task.mjs';
 import * as wasmCache from './wasm_cache.mjs';
 
 async function main() {
@@ -42,7 +43,7 @@ async function main() {
     runtime: await import(pathToFileURL(runtimeFile).href),
     ozType: await import(pathToFileURL(path.join(path.dirname(runtimeFile), 'oz_type.js')).href),
   };
-  const tests = [execSnapshots, exporterContract, bitmapAbi, instrumentation, wasmCache]
+  const tests = [execSnapshots, exporterContract, bitmapAbi, instrumentation, kernelTask, wasmCache]
     .flatMap(module => module.tests(context));
   return runTests('plan-export-integration', tests, { xml });
 }
