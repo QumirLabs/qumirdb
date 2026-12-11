@@ -2230,7 +2230,7 @@ TStageKernel TKernelCompiler::CompileFilter(
     PrintKernelAst(Diagnostics_, "filter", *kernelAst);
 
     std::vector<TExprPtr> program;
-    AppendKernelLibrary(*Annotation_.Modules, program, ".", "filter.oz", "CompileFilter");
+    AppendKernelLibrary(*Annotation_.Modules, program, "state", "filter.oz", "CompileFilter");
     for (auto& stmt : TMaybeNode<TBlockExpr>(*kernelAst).Cast()->Stmts) {
         program.push_back(std::move(stmt));
     }

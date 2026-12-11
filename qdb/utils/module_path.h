@@ -11,8 +11,8 @@ namespace NQdb::NUtils {
 // this build.
 const std::filesystem::path& ModulesDir();
 
-// Root of the `.oz` kernel libraries; their aggregation/join/sort subdirectories
-// live next to the modules once installed.
+// Root of the `.oz` kernel libraries; their aggregation, join, sort and state
+// subdirectories live next to the modules once installed.
 const std::filesystem::path& KernelDir();
 
 std::string ModuleFile(std::string_view name);

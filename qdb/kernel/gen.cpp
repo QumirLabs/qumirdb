@@ -1152,7 +1152,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     }
     auto rows = std::move(builder).Build();
 
-    // The stage entries of the kernel ABI over the library of kernel/filter.oz.
+    // The stage entries of the kernel ABI over the library of kernel/state/filter.oz.
     // The filter keeps no state, so its state is its static bytes.
     auto i64Type = types.MakeInteger();
     auto headerType = types.MakePointer(

@@ -140,10 +140,11 @@ TEST(ExecutionContext, MaterializedBatchOutlivesItsTaskTable) {
             *value = 456;
             auto* columns = static_cast<TColumn*>(qdb_alloc(sizeof(TColumn)));
             *columns = {.Data = reinterpret_cast<char*>(value)};
-            auto* owners = static_cast<int64_t*>(qdb_alloc(3 * sizeof(int64_t)));
+            auto* owners = static_cast<int64_t*>(qdb_alloc(4 * sizeof(int64_t)));
             owners[0] = 2;
             owners[1] = reinterpret_cast<int64_t>(value);
             owners[2] = reinterpret_cast<int64_t>(columns);
+            owners[3] = 0;
             batch.RefCount = 1;
             batch.RowCount = 1;
             batch.Columns = columns;
@@ -397,10 +398,11 @@ public:
         *value = 456;
         auto* columns = static_cast<TColumn*>(qdb_alloc(sizeof(TColumn)));
         *columns = {.Data = reinterpret_cast<char*>(value)};
-        auto* owners = static_cast<int64_t*>(qdb_alloc(3 * sizeof(int64_t)));
+        auto* owners = static_cast<int64_t*>(qdb_alloc(4 * sizeof(int64_t)));
         owners[0] = 2;
         owners[1] = reinterpret_cast<int64_t>(value);
         owners[2] = reinterpret_cast<int64_t>(columns);
+        owners[3] = 0;
         Output_.RefCount = 1;
         Output_.RowCount = 1;
         Output_.Columns = columns;

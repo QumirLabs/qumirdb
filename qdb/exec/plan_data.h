@@ -28,7 +28,7 @@ struct TFilterPlanData {
     }
 };
 
-// The static words of a filter stage after the host's (kernel/filter.oz): the
+// The words of a filter stage (KernelStatic.Words, kernel/state/filter.oz): the
 // count of kept input columns, -1 to keep all of them, then their indices.
 inline std::vector<int64_t> FilterStageWords(
     const std::optional<std::vector<int32_t>>& keptInputColumns)

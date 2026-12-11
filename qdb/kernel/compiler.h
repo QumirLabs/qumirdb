@@ -641,7 +641,7 @@ public:
 
     std::shared_ptr<TKernelSlot> CompileInstrumentation();
 
-    // Compiles the filter stage kernel (kernel/filter.oz) for the given input
+    // Compiles the filter stage kernel (kernel/state/filter.oz) for the given input
     // struct type and predicate. Its entries follow TKernelCreateFn and
     // TKernelExecuteFn.
     TStageKernel CompileFilter(const NKernel::TOperatorKernelSpec& spec);

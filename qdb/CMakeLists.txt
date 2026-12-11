@@ -159,7 +159,6 @@ install(FILES
     COMPONENT engine)
 
 install(FILES
-    kernel/filter.oz
     kernel/instrumentation.oz
     kernel/row_table.oz
     kernel/aggregation/sum_runs.oz
@@ -170,6 +169,7 @@ install(DIRECTORY
     kernel/aggregation
     kernel/join
     kernel/sort
+    kernel/state
     DESTINATION ${QDB_MODULES_DIR}
     COMPONENT engine
     FILES_MATCHING PATTERN "*.oz")
