@@ -2327,6 +2327,183 @@ TEST(SchedulerRuntimeAdapter, KernelTaskCreatesOnceAndReleasesAnEmptyOutput) {
     EXPECT_EQ(output.Fetch(0, none), EFetchResult::FINISHED);
 }
 
+namespace {
+
+std::vector<int64_t> SplittingKernelPorts;
+int64_t SplittingKernelRows = 0;
+
+// An output of `rows` rows without columns whose owner record holds nothing.
+TRowSet RowsOnlyOutput(int64_t rows) {
+    auto* owners = static_cast<int64_t*>(qdb_alloc(2 * sizeof(int64_t)));
+    owners[0] = 0;
+    owners[1] = 0;
+    return {.RowCount = rows, .Private = owners, .RefCount = 1};
+}
+
+// Emits each batch twice: once from the batch, which asks for more output, and
+// once from the call without input that follows.
+int64_t SplittingKernelExecute(void*, int64_t port, TRowSet* input, TRowSet* output) {
+    SplittingKernelPorts.push_back(port);
+    if (port == KernelNoInput) {
+        *output = RowsOnlyOutput(SplittingKernelRows);
+        return KernelNeedInput;
+    }
+    if (!input) {
+        return KernelFinished;
+    }
+    SplittingKernelRows = input->RowCount;
+    *output = RowsOnlyOutput(SplittingKernelRows);
+    return KernelHasOutput;
+}
+
+} // namespace
+
+TEST(SchedulerRuntimeAdapter, KernelTaskCallsWithoutInputWhileTheKernelHasOutput) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(2);
+    // Room for all four outputs: a full output blocks the task before any call.
+    TOneToOneConnection output(5);
+    auto slot = std::make_shared<TKernelSlot>();
+    slot->Fns = {
+        reinterpret_cast<void*>(&DroppingKernelCreate),
+        reinterpret_cast<void*>(&SplittingKernelExecute),
+    };
+    SplittingKernelPorts.clear();
+    TKernelTask task(
+        std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
+        TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
+
+    ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
+    input.Finish(0);
+    for (int call = 0; call < 4; ++call) {
+        EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    }
+    EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
+
+    EXPECT_EQ(SplittingKernelPorts, (std::vector<int64_t>{0, KernelNoInput, 0, KernelNoInput, 0}));
+    EXPECT_EQ(destroyCount.load(), 2);
+    for (int64_t rows : {3, 3, 2, 2}) {
+        TRowSet batch;
+        ASSERT_EQ(output.Fetch(0, batch), EFetchResult::OK);
+        EXPECT_EQ(batch.RowCount, rows);
+        Release(&batch);
+    }
+    TRowSet none;
+    EXPECT_EQ(output.Fetch(0, none), EFetchResult::FINISHED);
+}
+
+namespace {
+
+struct TScriptedStep {
+    int64_t Status = KernelNeedInput;
+    int64_t Rows = 0;
+};
+
+std::vector<TScriptedStep> ScriptedKernelSteps;
+std::vector<int64_t> ScriptedKernelPorts;
+std::atomic<int> ScriptedKernelOutputReleases = 0;
+
+// Plays one step per call: an output of Rows rows, whose owner record holds a
+// row set that counts its release, and Status.
+int64_t ScriptedKernelExecute(void*, int64_t port, TRowSet*, TRowSet* output) {
+    const auto step = ScriptedKernelSteps.at(ScriptedKernelPorts.size());
+    ScriptedKernelPorts.push_back(port);
+    auto* taken = static_cast<TRowSet*>(qdb_alloc(sizeof(TRowSet)));
+    *taken = MakeRowSet(0, &ScriptedKernelOutputReleases);
+    auto* owners = static_cast<int64_t*>(qdb_alloc(3 * sizeof(int64_t)));
+    owners[0] = 0;
+    owners[1] = 1;
+    owners[2] = reinterpret_cast<int64_t>(taken);
+    *output = {.RowCount = step.Rows, .Private = owners, .RefCount = 1};
+    return step.Status;
+}
+
+std::unique_ptr<TKernelTask> MakeScriptedKernelTask(
+    std::vector<TScriptedStep> steps, TOneToOneConnection& input, TOneToOneConnection& output)
+{
+    ScriptedKernelSteps = std::move(steps);
+    ScriptedKernelPorts.clear();
+    ScriptedKernelOutputReleases = 0;
+    auto slot = std::make_shared<TKernelSlot>();
+    slot->Fns = {
+        reinterpret_cast<void*>(&DroppingKernelCreate),
+        reinterpret_cast<void*>(&ScriptedKernelExecute),
+    };
+    return std::make_unique<TKernelTask>(
+        std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
+        TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
+}
+
+} // namespace
+
+// A full output stops the task between HAS_OUTPUT and the call without input;
+// an output that comes with FINISHED still goes out before the end.
+TEST(SchedulerRuntimeAdapter, KernelTaskWaitsForRoomWhileTheKernelHasOutput) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(1);
+    TOneToOneConnection output(1);
+    auto task = MakeScriptedKernelTask(
+        {{KernelHasOutput, 1}, {KernelNeedInput, 2}, {KernelFinished, 3}}, input, output);
+    ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    input.Finish(0);
+    const auto drain = [&](int64_t rows) {
+        TRowSet batch;
+        ASSERT_EQ(output.Fetch(0, batch), EFetchResult::OK);
+        EXPECT_EQ(batch.RowCount, rows);
+        Release(&batch);
+    };
+
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(task->Execute(), ETaskResult::BLOCKED_OUTPUT);
+    EXPECT_EQ(ScriptedKernelPorts, (std::vector<int64_t>{0}));
+    drain(1);
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(task->Execute(), ETaskResult::BLOCKED_OUTPUT);
+    drain(2);
+    EXPECT_EQ(task->Execute(), ETaskResult::FINISHED);
+    drain(3);
+    TRowSet none;
+    EXPECT_EQ(output.Fetch(0, none), EFetchResult::FINISHED);
+
+    EXPECT_EQ(ScriptedKernelPorts, (std::vector<int64_t>{0, KernelNoInput, 0}));
+    EXPECT_EQ(destroyCount.load(), 1);
+    EXPECT_EQ(ScriptedKernelOutputReleases.load(), 3);
+}
+
+// A status outside the loop fails the task and still releases the output.
+TEST(SchedulerRuntimeAdapter, KernelTaskRejectsAStatusOutsideTheLoop) {
+    struct TCase {
+        int64_t Status;
+        bool InputEnded;
+        std::string Error;
+    };
+    for (const auto& [status, inputEnded, error] : {
+            TCase{KernelNeedInput, true, "the kernel asks for input 0 after its end"},
+            TCase{-1, false, "unsupported kernel status -1"},
+            TCase{1, false, "unsupported kernel status 1"}}) {
+        std::atomic<int> destroyCount = 0;
+        TOneToOneConnection input(1);
+        TOneToOneConnection output(1);
+        auto task = MakeScriptedKernelTask({{status, 2}}, input, output);
+        if (inputEnded) {
+            input.Finish(0);
+        } else {
+            ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+        }
+        try {
+            task->Execute();
+            ADD_FAILURE() << "status " << status << " passed";
+        } catch (const std::logic_error& e) {
+            EXPECT_NE(std::string(e.what()).find(error), std::string::npos) << e.what();
+        }
+        EXPECT_EQ(ScriptedKernelOutputReleases.load(), 1) << status;
+        EXPECT_EQ(destroyCount.load(), inputEnded ? 0 : 1) << status;
+        TRowSet none;
+        EXPECT_EQ(output.Fetch(0, none), EFetchResult::NO_DATA) << status;
+    }
+}
+
 TEST(SchedulerRuntimeAdapter, HashShuffleTreatsFullSelectionAsNoSelection) {
     for (bool withSelection : {false, true}) {
         std::atomic<int> destroyCount = 0;

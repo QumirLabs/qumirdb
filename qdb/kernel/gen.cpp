@@ -1,6 +1,7 @@
 #include <qdb/kernel/gen.h>
 #include <qdb/kernel/builder.h>
 #include <qdb/kernel/column_value.h>
+#include <qdb/kernel/generated.h>
 #include <qdb/io/io.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/modules/qumirdb.h>
@@ -1174,7 +1175,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
         run.push_back(NOz::Call("qdb_string_arena_reset", {header("Strings")}));
     }
     run.push_back(NOz::Call("qdb_filter_take", {first("input"), NOz::Ident("output")}));
-    // Status 0 asks for the next batch of input 0; -3 finishes at its end.
+    // Asks for the next batch of input 0 and finishes at its end.
     NOz::TFunBuilder execute("filter_execute");
     execute
         .Param("state", ptrU8Type)
@@ -1184,7 +1185,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
         .Return(i64Type)
         .Stmt(NOz::If(
             NOz::Bin(TOperator("=="), NOz::Cast(NOz::Ident("input"), i64Type), NOz::Int(types, 0)),
-            NOz::Block({NOz::Return(NOz::Int(types, -3))})))
+            NOz::Block({NOz::Return(NOz::Int(types, KernelFinished))})))
         .Var("header", headerType)
         .Assign("header", NOz::Cast(NOz::Ident("state"), headerType))
         .Var("selection", ptrU8Type)
@@ -1193,7 +1194,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
         .Stmt(NOz::If(
             NOz::Bin(TOperator("!="), NOz::Cast(NOz::Ident("selection"), i64Type), NOz::Int(types, 0)),
             NOz::Block(std::move(run))))
-        .Stmt(NOz::Return(NOz::Int(types, 0)));
+        .Stmt(NOz::Return(NOz::Int(types, KernelNeedInput)));
 
     return NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{
         std::move(rows), std::move(create).Build(), std::move(execute).Build()});

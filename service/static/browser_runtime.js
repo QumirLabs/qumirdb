@@ -3532,6 +3532,9 @@ class KernelTask {
     this.kernel = null;
     this.run = null;
     this.state = null;
+    // What the last execute asked for (layout.kernelStatus).
+    this.status = layout.kernelStatus.needInput;
+    this.inputEnded = false;
     this.done = false;
     this.rows = 0;
     shared.lentInputs ||= new Map();
@@ -3612,29 +3615,36 @@ class KernelTask {
 
   async execute() {
     if (this.done) return TaskResult.FINISHED;
-    const input = this.node.inbound[0].connection;
     const output = this.node.outbound[0].connection;
     if (!output.canPush()) return TaskResult.BLOCKED_OUTPUT;
 
-    const fetched = input.fetch();
-    if (fetched.result === FetchResult.NO_DATA) return TaskResult.NEED_DATA;
+    const statuses = this.layout.kernelStatus;
+    let port = statuses.noInput;
+    let fetched = null;
+    if (this.status !== statuses.hasOutput) {
+      fetched = this.node.inbound[0].connection.fetch();
+      if (fetched.result === FetchResult.NO_DATA) return TaskResult.NEED_DATA;
+      port = this.status;
+      if (fetched.result === FetchResult.FINISHED) {
+        this.inputEnded = true;
+        fetched = null;
+      }
+    }
     if (!this.kernel) {
       await this.bind();
     }
-    const ended = fetched.result === FetchResult.FINISHED;
-    if (!ended) {
+    if (fetched) {
       this.rows += fetched.rowSet.batch.rowCount;
     }
     const { arena } = this.shared;
     const rs = this.layout.rowset;
-    const lent = ended ? null : this.lend(fetched.rowSet);
+    const lent = fetched ? this.lend(fetched.rowSet) : null;
     const outPtr = arena.alloc(rs.size, 8);
     arena.bytes().fill(0, outPtr, outPtr + rs.size);
-    let status;
     const releaseStringScratch = beginKernelStringScratch(this.kernel);
     try {
-      status = Number(this.run(
-        this.state, 0n, toWasmPtr(lent ? lent.ptr : 0), toWasmPtr(outPtr)));
+      this.status = Number(this.run(
+        this.state, BigInt(port), toWasmPtr(lent ? lent.ptr : 0), toWasmPtr(outPtr)));
     } finally {
       releaseStringScratch();
       if (lent) {
@@ -3657,13 +3667,17 @@ class KernelTask {
       // An output without rows still releases what its record owns.
       destroyKernelOwnedRowSet(owner, outPtr);
     }
-    if (status === -3) {
+    if (this.status === statuses.finished) {
       output.finish();
       this.done = true;
       return TaskResult.FINISHED;
     }
-    if (status !== 0 || ended) {
-      throw new Error(`${stageLabel(this.stage)}: unsupported kernel status ${status}`);
+    if (this.status === statuses.needInput && this.inputEnded) {
+      throw new Error(`${stageLabel(this.stage)}: the kernel asks for input 0 after its end`);
+    }
+    if (this.status !== statuses.needInput && this.status !== statuses.hasOutput) {
+      // Input ports p > 0 come with the first operator of two inputs.
+      throw new Error(`${stageLabel(this.stage)}: unsupported kernel status ${this.status}`);
     }
     return TaskResult.OK;
   }
