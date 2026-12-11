@@ -176,10 +176,10 @@ foreach(library IN LISTS QDB_STATE_LIBRARIES)
         VERBATIM)
     list(APPEND QDB_STATE_OBJECTS ${object})
 endforeach()
-add_library(qumirdb_state STATIC ${QDB_STATE_OBJECTS})
-set_target_properties(qumirdb_state PROPERTIES LINKER_LANGUAGE CXX)
-# Nothing in the binary references these functions: only the JIT looks them up.
-target_link_libraries(qumirdb PUBLIC "$<LINK_LIBRARY:WHOLE_ARCHIVE,qumirdb_state>")
+# Members of libqumirdb, so they and the runtime they call (qdb_alloc) resolve within
+# one archive; QumirDbRuntimeSymbolAnchors pulls them into the binary.
+set_source_files_properties(${QDB_STATE_OBJECTS} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+target_sources(qumirdb PRIVATE ${QDB_STATE_OBJECTS})
 
 # Modules and kernel libraries written in oz are read at kernel compile time,
 # so they ship next to the binaries that use them.
