@@ -725,7 +725,7 @@ void TParquetSource::SelectColumns() {
         const auto dictionary = std::ranges::find(DictionaryColumns_, name, &TDictionaryColumn::Name);
         if (leaf < 0) {
             if (dictionary != DictionaryColumns_.end()) {
-                throw std::runtime_error("parquet scan: '" + name + "' cannot be read as dictionary codes");
+                throw std::logic_error("parquet scan: '" + name + "' cannot be read as dictionary codes");
             }
             continue;
         }
@@ -1378,7 +1378,7 @@ bool TParquetSource::Next(TRowSet& rowSet) {
             }
         }
         if (remaining != 0) {
-            throw std::runtime_error(
+            throw std::logic_error(
                 "parquet source row-group metadata ended before the batch");
         }
         auto rowIdArray = rowIds.Finish();

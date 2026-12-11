@@ -26,7 +26,7 @@ __int128 LoadUnscaled(const uint8_t* data, int32_t width) {
             return value;
         }
     }
-    throw std::runtime_error("unsupported decimal width: " + std::to_string(width));
+    throw std::logic_error("unsupported decimal width: " + std::to_string(width));
 }
 
 } // namespace
