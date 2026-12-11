@@ -1931,6 +1931,43 @@ TEST(SchedulerRuntimeAdapter, HashShuffleHonorsBackpressure) {
     EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
 }
 
+// A full lane does not hold back the rowsets of the other lanes, and its own
+// rowsets go on in order once it has room.
+TEST(SchedulerRuntimeAdapter, HashShufflePushesPastAFullLane) {
+    std::atomic<int> destroyed = 0;
+    std::atomic<int> dummyDestroyed = 0;
+    TOneToOneConnection input(1);
+    TShuffleOutputs output(1, 2);
+    const std::vector<TValueLayout> layouts = {{.Width = 8}};
+    auto code = std::make_shared<THashShuffleCode>(HashSelectedValues, layouts, 2, 64, 1 << 20);
+    THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
+    ASSERT_TRUE(input.Push(0, MakeInt64RowSet({2}, &destroyed)));
+    EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    ASSERT_TRUE(output[0].Push(0, MakeRowSet(1, &dummyDestroyed)));
+    // Lane 0 emits {2} to make room for {4, 6}, then {4, 6}; lane 1 emits {3, 5}.
+    ASSERT_TRUE(input.Push(0, MakeInt64RowSet({4, 6, 3, 5}, &destroyed)));
+    EXPECT_EQ(task.Execute(), ETaskResult::BLOCKED_OUTPUT);
+    EXPECT_EQ(FetchSelectedRows(output[1], 0).Values, (std::vector<int64_t>{3, 5}));
+
+    auto fetchOne = [&](std::vector<int64_t> expected) {
+        TRowSet rowSet{};
+        ASSERT_EQ(output[0].Fetch(0, rowSet), EFetchResult::OK);
+        const auto* values = reinterpret_cast<const int64_t*>(rowSet.Columns[0].Data);
+        EXPECT_EQ(std::vector<int64_t>(values, values + rowSet.RowCount), expected);
+        Release(&rowSet);
+    };
+    TRowSet dummy{};
+    ASSERT_EQ(output[0].Fetch(0, dummy), EFetchResult::OK);
+    Release(&dummy);
+    EXPECT_EQ(task.Execute(), ETaskResult::BLOCKED_OUTPUT);
+    fetchOne({2});
+    EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    fetchOne({4, 6});
+    input.Finish(0);
+    EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
+    EXPECT_EQ(destroyed.load(), 2);
+}
+
 struct TShufflePayload {
     std::string Data;
     std::vector<int32_t> Offsets32;

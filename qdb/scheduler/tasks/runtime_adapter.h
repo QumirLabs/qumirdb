@@ -525,7 +525,7 @@ private:
     std::vector<std::vector<int32_t>> Rows_;
     std::vector<uint64_t> Hashes_;
     std::vector<TPendingOutput> Pending_;
-    size_t PendingIndex_ = 0;
+    std::vector<uint8_t> BlockedLanes_;
     bool InputFinished_ = false;
     bool OutputFinished_ = false;
 };
