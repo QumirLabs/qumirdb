@@ -1,5 +1,6 @@
 #pragma once
 
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -12,6 +13,9 @@ namespace NQdb {
 struct TColumnSchema {
     std::string_view Name;
     NQumir::NAst::TTypePtr Type = nullptr;
+    // The source type name of a column whose Type is null, for the error that
+    // names it when a query reads the column.
+    std::string UnsupportedType;
 };
 
 // A schema is built on request in the caller's type factory: tables and readers

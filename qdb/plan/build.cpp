@@ -548,6 +548,35 @@ std::expected<void, TError> Annotate(NQumir::NAst::TTypeFactory& types, const TO
     return {};
 }
 
+// Source columns of `plan` that no type models, by output name: the name of the
+// source type, e.g. LIST.
+void CollectUnsupportedColumns(const TOperatorPtr& plan, std::unordered_map<std::string, std::string>& result) {
+    if (auto source = TMaybeOp<TSourceOperator>(plan)) {
+        for (const auto& column : source.Cast()->TableSchema().Columns) {
+            if (!column.Type) {
+                result.emplace(source.Cast()->OutputColumnName(column.Name), column.UnsupportedType);
+            }
+        }
+    }
+    for (const auto& input : plan->Inputs()) {
+        CollectUnsupportedColumns(input, result);
+    }
+}
+
+// The output columns of `input` that no type models: the physical name and the
+// name of the source type, e.g. LIST.
+std::unordered_map<std::string, std::string> UnsupportedColumns(const TRelation& input) {
+    std::unordered_map<std::string, std::string> sources;
+    CollectUnsupportedColumns(input.Plan, sources);
+    std::unordered_map<std::string, std::string> result;
+    for (const auto& [name, type] : input.Plan->OutputColumns()->Fields) {
+        if (!type && sources.contains(name)) {
+            result.emplace(name, sources[name]);
+        }
+    }
+    return result;
+}
+
 // The SQL names an expression sees: the labels of its inputs, each by its
 // qualified name and, unless it is qualified only, by its bare column part.
 class TNameScope {
@@ -558,6 +587,7 @@ public:
     TNameScope(std::initializer_list<std::reference_wrapper<const TRelation>> inputs) {
         for (const TRelation& input : inputs) {
             const auto columns = ColumnNames(input.Plan);
+            Unsupported_.merge(UnsupportedColumns(input));
             for (size_t i = 0; i < input.Labels.size(); ++i) {
                 const auto& label = input.Labels[i];
                 if (label.empty()) {
@@ -594,6 +624,10 @@ public:
             return std::unexpected(column.error());
         }
         if (*column) {
+            if (auto unsupported = Unsupported_.find(**column); unsupported != Unsupported_.end()) {
+                return std::unexpected(TError(reference->Location,
+                    "column \"" + ident->Name + "\" has unsupported type " + unsupported->second));
+            }
             ident->Name = **column;
         }
         return column->has_value();
@@ -653,6 +687,8 @@ private:
         }
     }
 
+    // Physical columns of unsupported source type, with the type name.
+    std::unordered_map<std::string, std::string> Unsupported_;
     // nullopt marks a name that several input columns share.
     std::unordered_map<std::string, std::optional<std::string>> Columns_;
 };
@@ -2732,12 +2768,17 @@ std::expected<TRelation, TError> BuildSelect(
                 prefix += part + ".";
             }
             const auto expanded = projections.size();
+            const auto unsupported = UnsupportedColumns(from);
             for (size_t column = 0; column < schema->Fields.size(); ++column) {
                 const auto& label = from.Labels[column];
                 if (label.empty() || (!prefix.empty() && label.rfind(prefix, 0) != 0)
                     || (prefix.empty() && from.QualifiedOnly.contains(label)))
                 {
                     continue;
+                }
+                if (auto bad = unsupported.find(schema->Fields[column].first); bad != unsupported.end()) {
+                    return std::unexpected(TError("column \"" + BareColumnName(label)
+                        + "\" has unsupported type " + bad->second));
                 }
                 projections.push_back({
                     .Name = BareColumnName(label), .Expression = Ident({}, schema->Fields[column].first) });
