@@ -838,7 +838,7 @@ void PlaceRuntimeFilterConsumers(const TOperatorPtr& root) {
     }
     const auto& filter = *join.Cast()->RuntimeFilter();
     if (!CanPublishRuntimeFilter(*join.Cast(), filter.BuildSide)) {
-        throw std::runtime_error("runtime filter build side is unsafe for join type");
+        throw std::logic_error("runtime filter build side is unsafe for join type");
     }
     auto probe = ProbeInput(*join.Cast(), filter.BuildSide);
     if (HasFilterUse(probe, filter.Id)) {

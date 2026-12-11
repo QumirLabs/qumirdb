@@ -163,7 +163,7 @@ TOperatorPtr Reconstruct(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& 
         clone->MutableTopK() = window->TopK();
         return clone;
     }
-    throw std::runtime_error(
+    throw std::logic_error(
         "CloneOperator: unsupported operator: " + std::string(op->RelName()));
 }
 

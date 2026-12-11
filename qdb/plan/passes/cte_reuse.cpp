@@ -55,7 +55,7 @@ TOperatorPtr WrapBoundaryProjection(
     TOperatorPtr plan, const std::unordered_set<std::string>& required) {
     auto&& schema = plan->OutputColumns();
     if (!schema) {
-        throw std::runtime_error(
+        throw std::logic_error(
             "cte boundary projection: producer output is not a struct");
     }
     if (required.empty()) {
@@ -79,7 +79,7 @@ TOperatorPtr WrapBoundaryProjection(
     // Every demanded column must exist in the producer schema; a mismatch means
     // demand analysis and the producer plan have diverged.
     if (specs.size() != required.size()) {
-        throw std::runtime_error(
+        throw std::logic_error(
             "cte boundary projection: demanded column missing from producer schema");
     }
     if (specs.size() == schema->Fields.size()) {
@@ -405,7 +405,7 @@ TCteReuseDecisions ChooseCteReuse(
     TCteReuseDecisions decisions;
     for (const auto& [def, info] : usage) {
         if (info.StaticRefCount == 0) {
-            throw std::runtime_error("cte reuse: definition recorded with no references");
+            throw std::logic_error("cte reuse: definition recorded with no references");
         }
         decisions.emplace(def, TCteReuseDecision{
             .Mode = ChooseMode(*def, info, copyCosts[def]),

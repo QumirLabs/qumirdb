@@ -234,7 +234,7 @@ TCteUsageMap PropagateCteDemands(NQumir::NAst::TTypeFactory& types, const TOpera
         // (with a non-zero refcount) must already be recorded.
         auto u = usage.find(it->get());
         if (u == usage.end() || u->second.StaticRefCount == 0) {
-            throw std::runtime_error(
+            throw std::logic_error(
                 "cte demand: definition reached with no recorded references");
         }
         ApplyColumnPruning(types, (*it)->Plan, &u->second.RequiredOutputs, &usage);

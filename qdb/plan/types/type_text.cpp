@@ -4,13 +4,13 @@
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
 
+#include <qumir/error.h>
 #include <qumir/parser/core/lexer.h>
 #include <qumir/parser/core/parser.h>
 #include <qumir/parser/core/printer.h>
 
 #include <expected>
 #include <sstream>
-#include <stdexcept>
 
 namespace NQdb {
 
@@ -140,11 +140,11 @@ TTypePtr ParseTypeText(NQumir::NAst::TTypeFactory& types, std::string_view text)
     NCore::TTokenStream tokens(input);
     auto parsed = NCore::ParseType(tokens, TypeParsers(), types);
     if (!parsed) {
-        throw std::runtime_error(
+        throw NQumir::TError(
             "invalid type '" + std::string(text) + "': " + parsed.error().ToString());
     }
     if (!tokens.Next().IsEof()) {
-        throw std::runtime_error(
+        throw NQumir::TError(
             "invalid type '" + std::string(text) + "': unexpected trailing input");
     }
     return *parsed;

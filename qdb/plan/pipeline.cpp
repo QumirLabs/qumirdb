@@ -22,6 +22,7 @@
 #include <qdb/plan/plan_print.h>
 
 #include <iostream>
+#include <stdexcept>
 
 namespace NQdb {
 
@@ -151,7 +152,7 @@ void ApplyPlanPasses(NQumir::NAst::TTypeFactory& types, TOperatorPtr& plan, TPla
         if (def) {
             auto it = usage.find(def);
             if (it == usage.end()) {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "cte demand: optimized definition has no usage record");
             }
             rootDemand = &it->second.RequiredOutputs;

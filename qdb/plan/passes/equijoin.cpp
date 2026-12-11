@@ -563,7 +563,7 @@ TOperatorPtr ProcessJoin(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePt
                 // accidental cross product). This means an upstream column stayed
                 // unqualified/unresolved; fail loudly instead of producing a plan
                 // that materializes a cartesian.
-                throw std::runtime_error(
+                throw std::logic_error(
                     "ExtractEquiJoins: equi-join column '" + col +
                     "' is absent from both join inputs (unqualified or unresolved "
                     "column); the join edge would be dropped");

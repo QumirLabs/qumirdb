@@ -781,7 +781,7 @@ TEST(AttachRuntimeFilters, RejectsUnsafeManualOuterDirection) {
     auto* j = static_cast<TJoinOperator*>(join.Get());
     j->MutableRuntimeFilter() = TRuntimeFilterSpec{
         .Id = 7, .BuildSide = EJoinFilterSide::Right};
-    EXPECT_THROW(PlaceRuntimeFilterConsumers(join), std::runtime_error);
+    EXPECT_THROW(PlaceRuntimeFilterConsumers(join), std::logic_error);
 }
 
 TEST(AttachRuntimeFilters, RejectsResidualSemiManualFilter) {
