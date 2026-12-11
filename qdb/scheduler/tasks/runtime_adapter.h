@@ -355,7 +355,8 @@ private:
 // and its static bytes; the task adds its string arena (TKernelStatic).
 struct TKernelCode {
     std::shared_ptr<TKernelSlot> Slot;
-    void** Regexes = nullptr;
+    // Owns the query's regex handles; null when the query has none.
+    std::shared_ptr<TRuntimeContext> Runtime;
     std::vector<int64_t> Words;
 };
 

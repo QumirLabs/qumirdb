@@ -922,6 +922,16 @@ TEST(ExecPlanBuilder, ScanFilterProjectGraphRunsFromItsSerializedSpec) {
     EXPECT_GT(rows.size(), 50u);
 }
 
+// The filter is the only regex user, so its task keeps the regex handles alive.
+TEST(ExecPlanBuilder, RegexFilterGraphRunsFromItsSerializedSpec) {
+    const auto rows = ExpectQueryFromSpec(
+        "SELECT id FROM t WHERE REGEXP_REPLACE(s, '-[a-z]+$', '') LIKE 'item-1%'",
+        MultiSettings(), false, [](const NScheduler::TGraphSpec& spec) {
+            EXPECT_EQ(spec.Regexes.size(), 1u);
+        });
+    EXPECT_EQ(rows.size(), 112u);
+}
+
 TEST(ExecPlanBuilder, ProvenEmptyScanGraphRunsFromItsSerializedSpec) {
     // Every row group is pruned, so the scans carry an empty row group list.
     const auto rows = ExpectScanFilterProjectFromSpec("id > 1000");

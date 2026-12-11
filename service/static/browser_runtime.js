@@ -3643,10 +3643,10 @@ class KernelTask {
     }
     const view = arena.view();
     const rowCount = Number(view.getBigInt64(outPtr + rs.rowCount, true));
+    const owner = { arena, layout: this.layout, lentInputs: this.shared.lentInputs };
     if (rowCount > 0) {
       const selectionPtr = readPointer(view, outPtr + rs.selection);
       const batch = { rowCount, columns: shapeColumns(this.stage.output) };
-      const owner = { arena, layout: this.layout, lentInputs: this.shared.lentInputs };
       attachBatchWasm(batch, outPtr, {
         pinned: true,
         selectionPtr,
@@ -3654,7 +3654,8 @@ class KernelTask {
       });
       output.push({ batch, selection: makeWasmSelection(arena, rowCount, selectionPtr) });
     } else {
-      arena.free(outPtr);
+      // An output without rows still releases what its record owns.
+      destroyKernelOwnedRowSet(owner, outPtr);
     }
     if (status === -3) {
       output.finish();

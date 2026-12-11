@@ -449,7 +449,7 @@ std::unique_ptr<ITask> MakeNodeTask(
         } else if constexpr (std::is_same_v<TNode, TFilterNode>) {
             auto code = std::make_shared<TKernelCode>(TKernelCode{
                 .Slot = SlotAt(context, node.Plan.Kernel),
-                .Regexes = context.Runtime ? context.Runtime->Regexes.Handles() : nullptr,
+                .Runtime = context.Runtime,
                 .Words = FilterStageWords(node.Plan.KeptInputColumns),
             });
             return std::make_unique<TKernelTask>(

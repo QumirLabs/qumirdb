@@ -1,6 +1,7 @@
 #include <qdb/scheduler/tasks/runtime_adapter.h>
 
 #include <qdb/exec/kernel_rowset.h>
+#include <qdb/exec/runtime_context.h>
 
 #include <qdb/scheduler/graph.h>
 #include <qdb/scheduler/instrumentation/task.h>
@@ -756,7 +757,11 @@ const std::shared_ptr<void>& TUnaryTask::State() const {
 TKernelTask::TKernelTask(
     std::shared_ptr<const TKernelCode> code, TInputPort input, TOutputPort output)
     : Code_(std::move(code))
-    , Static_{.Regexes = Code_->Regexes, .Strings = &Strings_, .Words = Code_->Words.data()}
+    , Static_{
+          .Regexes = Code_->Runtime ? Code_->Runtime->Regexes.Handles() : nullptr,
+          .Strings = &Strings_,
+          .Words = Code_->Words.data(),
+      }
     , Input_(input)
     , Output_(output)
 {}
@@ -804,9 +809,12 @@ ETaskResult TKernelTask::Execute() {
     } else if (status != 0 || fetch != EFetchResult::OK) {
         throw std::logic_error("kernel task: unsupported kernel status " + std::to_string(status));
     }
-    if (output.RowCount > 0) {
+    if (output.RowCount > 0 || output.Private) {
         AdoptKernelOwnedRowSet(output);
-        if (!Output_.Push(std::move(output))) {
+        if (output.RowCount == 0) {
+            // An output without rows still releases what its record owns.
+            Release(&output);
+        } else if (!Output_.Push(std::move(output))) {
             Pending_ = output;
             HasPending_ = true;
             return ETaskResult::BLOCKED_OUTPUT;
