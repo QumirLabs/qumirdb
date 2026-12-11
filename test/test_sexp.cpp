@@ -823,6 +823,44 @@ TEST(SexpParser, JoinRejectsEmptyKeysWithNonInnerType) {
     EXPECT_FALSE(p.Parse(ts).has_value());
 }
 
+TEST(SexpParser, JoinRejectsLeftMark) {
+    NQdb::TMockSource leftSrc({"a", "b"});
+    NQdb::TMockSource rightSrc({"c", "d"});
+
+    TRelParserOptions opts;
+    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
+        if (path == "left.parquet") {
+            return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(leftSrc), std::string(path));
+        }
+        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(rightSrc), std::string(path));
+    };
+    auto p = MakeParser(std::move(opts));
+
+    std::istringstream in(
+        "(rel join (rel source \"left.parquet\") (rel source \"right.parquet\") ((a c)) (left_mark))");
+    TTokenStream ts(in);
+    auto parsed = p.Parse(ts);
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_NE(parsed.error().ToString().find("left_mark"), std::string::npos);
+}
+
+TEST(SexpParser, JoinRejectsDuplicateColumnNames) {
+    NQdb::TMockSource src({"a", "b"});
+
+    TRelParserOptions opts;
+    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
+        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src), std::string(path));
+    };
+    auto p = MakeParser(std::move(opts));
+
+    std::istringstream in(
+        "(rel join (rel source \"t.parquet\") (rel source \"t.parquet\") () (inner))");
+    TTokenStream ts(in);
+    auto parsed = p.Parse(ts);
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_NE(parsed.error().ToString().find("appears on both sides"), std::string::npos);
+}
+
 // --- CTE envelope round-trip ---
 
 TEST(SexpCte, EnvelopeRoundTrips) {
@@ -842,7 +880,7 @@ TEST(SexpCte, EnvelopeRoundTrips) {
     auto expr = Parse(p,
         "(query"
         "  (cte 0 (rel source \"t\"))"
-        "  (main (rel join (rel cte-ref 0) (rel cte-ref 0) () (inner))))");
+        "  (main (rel join (rel cte-ref 0) (rel cte-ref 0) ((a a)) (left_semi))))");
     ASSERT_NE(expr, nullptr);
 
     // Both references resolve to the one shared definition.

@@ -580,9 +580,6 @@ TNodeParserMap MakeRelParsers(TRelParserOptions options) {
             }
             co_await h.Take(')');
             EJoinType type = *parsedType;
-            if (keys.empty() && type != EJoinType::Inner) {
-                co_return TError(loc, "cross join (empty key list) only supports inner type");
-            }
 
             // Canonical plans tag the residual. Accept the former untagged
             // form as input so stored plans remain readable.
@@ -622,10 +619,13 @@ TNodeParserMap MakeRelParsers(TRelParserOptions options) {
                 filter = co_await h.Expr();
             }
 
-            auto joinOp = NQumir::MakeIntrusive<TJoinOperator>(
+            auto joinOp = MakeJoin(
                 h.Types(), std::move(left), std::move(right), std::move(keys), type, std::move(filter));
-            joinOp->MutableRuntimeFilter() = std::move(runtimeFilter);
-            co_return joinOp;
+            if (!joinOp) {
+                co_return std::move(joinOp.error());
+            }
+            NQumir::StaticPointerCast<TJoinOperator>(*joinOp)->MutableRuntimeFilter() = std::move(runtimeFilter);
+            co_return std::move(*joinOp);
         }
 
         if (*relName == TWindowOperator::OpId) {

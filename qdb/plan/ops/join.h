@@ -132,4 +132,9 @@ MakeJoin(NQumir::NAst::TTypeFactory& types, TOperatorPtr left, TOperatorPtr righ
     EJoinType type,
     const std::string& filter = "");
 
+// Same validation for callers that already hold typed keys and a residual.
+std::expected<TOperatorPtr, NQumir::TError>
+MakeJoin(NQumir::NAst::TTypeFactory& types, TOperatorPtr left, TOperatorPtr right,
+    std::vector<TJoinKey> keys, EJoinType type, NQumir::NAst::TExprPtr filter);
+
 } // namespace NQdb

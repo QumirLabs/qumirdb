@@ -230,12 +230,28 @@ const std::string TJoinOperator::ToString() const {
 
 std::expected<TOperatorPtr, NQumir::TError>
 MakeJoin(NQumir::NAst::TTypeFactory& types, TOperatorPtr left, TOperatorPtr right,
-    std::vector<std::pair<std::string, std::string>> keys,
-    EJoinType type, const std::string& filter)
+    std::vector<TJoinKey> keys, EJoinType type, TExprPtr filter)
 {
     if (keys.empty() && type != EJoinType::Inner) {
         return std::unexpected(NQumir::TError("cross join (empty keys) only supports inner type"));
     }
+
+    // Validate the output schema (duplicate column names) before constructing.
+    auto output = ComputeJoinOutputType(
+        types, left->OutputColumns(), right->OutputColumns(), type);
+    if (!output) {
+        return std::unexpected(output.error());
+    }
+
+    return NQumir::MakeIntrusive<TJoinOperator>(types, std::move(left), std::move(right),
+        std::move(keys), type, std::move(filter));
+}
+
+std::expected<TOperatorPtr, NQumir::TError>
+MakeJoin(NQumir::NAst::TTypeFactory& types, TOperatorPtr left, TOperatorPtr right,
+    std::vector<std::pair<std::string, std::string>> keys,
+    EJoinType type, const std::string& filter)
+{
     std::vector<TJoinKey> joinKeys;
     joinKeys.reserve(keys.size());
     for (auto& [l, r] : keys) {
@@ -254,14 +270,7 @@ MakeJoin(NQumir::NAst::TTypeFactory& types, TOperatorPtr left, TOperatorPtr righ
         filterExpr = std::move(*parsed);
     }
 
-    // Validate the output schema (duplicate column names) before constructing.
-    auto output = ComputeJoinOutputType(
-        types, left->OutputColumns(), right->OutputColumns(), type);
-    if (!output) {
-        return std::unexpected(output.error());
-    }
-
-    return NQumir::MakeIntrusive<TJoinOperator>(types, std::move(left), std::move(right),
+    return MakeJoin(types, std::move(left), std::move(right),
         std::move(joinKeys), type, std::move(filterExpr));
 }
 
