@@ -190,6 +190,25 @@ class TestQdbdCli(unittest.TestCase):
                     bodies.append(body)
                 self.assertNotEqual(bodies[0], bodies[1])
 
+    def test_nested_calls_answer_or_get_the_nesting_error(self):
+        # macOS gives the compile thread 512 KB, which overflowed at about 137 nested calls (#938);
+        # its default sql:max_nesting stops them first.
+        sql = "SELECT " + "abs(" * 140 + "1" + ")" * 140 + " AS v"
+        with cluster(1, "--data", TABLES) as (ports, nodes):
+            status, body = None, ""
+            for _ in range(20):  # the compute actors may still be joining
+                status, body = query(ports[1], sql)
+                if status != 503:
+                    break
+                time.sleep(0.25)
+            if sys.platform == "darwin":
+                self.assertEqual(status, 400, body)
+                self.assertIn("query nesting is too deep", body)
+            else:
+                self.assertEqual(status, 200, body)
+                self.assertEqual(body.split(), ["v", "1"])
+            self.assertIsNone(nodes[0].proc.poll(), f"the node exited: {nodes[0]}")
+
     def test_every_poller_and_pool_size_serves_a_query(self):
         pollers = re.search(r"--net:poller=name .*one of: ([^(]*)", run("--help").stdout).group(1)
         for poller, threads in itertools.product([p.strip() for p in pollers.split(",")], (1, 3)):

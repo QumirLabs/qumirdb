@@ -49,7 +49,7 @@ std::shared_ptr<TKernelSlot> MeasurementKernel() {
 TOperatorPtr SqlPlan(const std::string& sql, ITable& source) {
     std::istringstream input(sql);
     NSql::TTokenStream tokens(input);
-    NSql::TParser parser(TestTypes());
+    NSql::TParser parser(TestTypes(), DefaultMaxNesting);
     auto parsed = parser.Parse(tokens);
     if (!parsed) {
         throw parsed.error();

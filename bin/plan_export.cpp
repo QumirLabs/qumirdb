@@ -325,6 +325,8 @@ struct TExportRequest {
     bool EmbedWasm = false;
     // Defaults to 64 so old clients that omit this field keep current behavior.
     int WasmBits = 64;
+    // options.maxNesting, as sql:max_nesting of the CLI.
+    size_t MaxNesting = NQdb::DefaultMaxNesting;
 };
 
 struct TParsedSql {
@@ -999,6 +1001,13 @@ int ParseWasmBits(const llvm::json::Object& root) {
     return bits == 32 ? 32 : 64;
 }
 
+size_t ParseMaxNesting(const llvm::json::Object& root) {
+    const auto* optionsValue = root.get("options");
+    const auto* options = optionsValue ? optionsValue->getAsObject() : nullptr;
+    const auto limit = options ? options->getInteger("maxNesting") : std::nullopt;
+    return limit && *limit > 0 ? static_cast<size_t>(*limit) : NQdb::DefaultMaxNesting;
+}
+
 std::expected<TExportRequest, std::string> ParseRequest(
     std::string_view text,
     std::shared_ptr<const NQdb::NKernel::TModuleBase> base)
@@ -1029,6 +1038,7 @@ std::expected<TExportRequest, std::string> ParseRequest(
             .Scheduler = ParseSchedulerSettings(*root),
             .EmbedWasm = ParseEmbedWasm(*root),
             .WasmBits = ParseWasmBits(*root),
+            .MaxNesting = ParseMaxNesting(*root),
         };
     } catch (const std::exception& e) {
         return std::unexpected(std::string(e.what()));
@@ -1039,11 +1049,12 @@ std::expected<TParsedSql, NQumir::TError> ParseSql(
     const std::shared_ptr<const NQdb::NKernel::TModuleBase>& base,
     const std::shared_ptr<NQumir::NAst::TTypeFactory>& types,
     std::string_view sql,
-    TCatalog& catalog)
+    TCatalog& catalog,
+    size_t maxNesting)
 {
     std::istringstream in{std::string(sql)};
     NQdb::NSql::TTokenStream tokens(in);
-    NQdb::NSql::TParser parser(*types);
+    NQdb::NSql::TParser parser(*types, maxNesting);
     auto statements = parser.ParseAll(tokens);
     if (!statements) {
         return std::unexpected(statements.error());
@@ -1097,7 +1108,7 @@ std::expected<TParsedSql, NQumir::TError> ParseSql(
     };
 
     auto annotation = NQdb::NKernel::MakeAnnotationContext(
-        *types, base, hasExternalDefinitions ? externalCatalog.Snapshot(types) : nullptr);
+        *types, base, hasExternalDefinitions ? externalCatalog.Snapshot(types) : nullptr, maxNesting);
     auto plan = NQdb::BuildPlan(*types, annotation, query, sources);
     if (!plan) {
         return std::unexpected(plan.error());
@@ -2844,7 +2855,7 @@ llvm::json::Object BuildBundle(
     TExportRequest& request,
     const std::string& cacheDir)
 {
-    auto plan = ParseSql(request.Base, request.Types, request.Sql, request.Catalog);
+    auto plan = ParseSql(request.Base, request.Types, request.Sql, request.Catalog, request.MaxNesting);
     if (!plan) {
         return ErrorObject("parse", plan.error().ToString());
     }

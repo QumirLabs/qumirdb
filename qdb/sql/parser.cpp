@@ -330,14 +330,17 @@ using TVoidTask = NQumir::TExpectedTask<std::monostate, TError, TLocation>;
 struct TParserContext {
     TWrappedTokenStream& Stream;
     NQumir::NAst::TTypeFactory& Types;
+    // sql:max_nesting.
+    const size_t MaxNesting;
     size_t Nesting = 0;
     // How deep the parse under the innermost open chain went: the deepest Nesting plus
     // the links of the chains below it.
     size_t Peak = 0;
 
-    TParserContext(TWrappedTokenStream& stream, NQumir::NAst::TTypeFactory& types)
+    TParserContext(TWrappedTokenStream& stream, NQumir::NAst::TTypeFactory& types, size_t maxNesting)
         : Stream(stream)
         , Types(types)
+        , MaxNesting(maxNesting)
     { }
 };
 
@@ -362,7 +365,7 @@ public:
 
     bool Exceeded() const
     {
-        return Ctx.Nesting > MaxNesting;
+        return Ctx.Nesting > Ctx.MaxNesting;
     }
 
 private:
@@ -393,7 +396,7 @@ public:
     bool Extend()
     {
         ++Links;
-        return Ctx.Peak + Links <= MaxNesting;
+        return Ctx.Peak + Links <= Ctx.MaxNesting;
     }
 
 private:
@@ -406,14 +409,10 @@ TError Error(const TToken& token, const std::string& message) {
     return TError(token.Location, message);
 }
 
-TError NestingError(TLocation location) {
-    return TError(location, NestingTooDeepMessage());
-}
-
 TError NestingError(TParserContext& ctx) {
     auto token = ctx.Stream.Next();
     ctx.Stream.Unget(token);
-    return NestingError(token.Location);
+    return TError(token.Location, NestingTooDeepMessage(ctx.MaxNesting));
 }
 
 std::string ToLowerStr(const std::string& s) {
@@ -462,7 +461,9 @@ struct TDepthItem {
 // them. The binder inlines a CTE where it is read, so a reference counts the levels of
 // the CTE's body, as a subquery written there would; each body is measured once, where
 // it is defined. A clause node has no location of its own.
-std::optional<TLocation> FindTooDeep(TSqlNode& statement, const TLocation& clauseLocation) {
+std::optional<TLocation> FindTooDeep(
+    TSqlNode& statement, const TLocation& clauseLocation, size_t maxNesting)
+{
     std::vector<TDepthItem> stack;
     stack.push_back({.Clause = &statement, .Depth = 1});
     std::deque<TCteScope> scopes;
@@ -489,7 +490,7 @@ std::optional<TLocation> FindTooDeep(TSqlNode& statement, const TLocation& claus
             outerPeaks.push_back(peak);
             peak = 0;
         }
-        if (item.Depth > MaxNesting) {
+        if (item.Depth > maxNesting) {
             return item.Expr ? item.Expr->Location : clauseLocation;
         }
         peak = std::max(peak, item.Depth);
@@ -499,7 +500,7 @@ std::optional<TLocation> FindTooDeep(TSqlNode& statement, const TLocation& claus
                 const auto* table = maybeTable.Cast();
                 if (const auto* cte = FindCte(item.Ctes, table->Name)) {
                     const size_t reach = item.Depth + cte->Height;
-                    if (reach > MaxNesting) {
+                    if (reach > maxNesting) {
                         return table->Location;
                     }
                     peak = std::max(peak, reach);
@@ -827,8 +828,8 @@ TAstTask<TSqlNode> statement(TParserContext& ctx) {
     }
 
     auto token = ctx.Stream.Next();
-    if (auto deep = FindTooDeep(*node, token.Location)) {
-        co_return NestingError(*deep);
+    if (auto deep = FindTooDeep(*node, token.Location, ctx.MaxNesting)) {
+        co_return TError(*deep, NestingTooDeepMessage(ctx.MaxNesting));
     }
     if (IsEof(token) || IsOp(token, ';')) {
         co_return node;
@@ -2578,7 +2579,7 @@ TAstTypeTask type_name(TParserContext& ctx) {
 std::expected<TSqlNodePtr, NQumir::TError> TParser::Parse(TTokenStream& stream)
 {
     TWrappedTokenStream wrappedStream(stream, /*windowSize = */ 10);
-    TParserContext context(wrappedStream, Types_);
+    TParserContext context(wrappedStream, Types_, MaxNesting_);
     auto task = statement(context);
     auto result = task.result();
     if (!result) {
@@ -2591,7 +2592,7 @@ std::expected<std::vector<TSqlNodePtr>, NQumir::TError> TParser::ParseAll(
     TTokenStream& stream)
 {
     TWrappedTokenStream wrappedStream(stream, /*windowSize = */ 10);
-    TParserContext context(wrappedStream, Types_);
+    TParserContext context(wrappedStream, Types_, MaxNesting_);
     std::vector<TSqlNodePtr> statements;
     while (true) {
         auto token = context.Stream.Next();

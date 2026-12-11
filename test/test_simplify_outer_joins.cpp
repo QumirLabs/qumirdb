@@ -16,7 +16,7 @@ namespace {
 NQumir::NAst::TExprPtr Predicate(const std::string& where) {
     std::istringstream input("SELECT 1 FROM s, r WHERE " + where);
     NSql::TTokenStream tokens(input);
-    auto parsed = NSql::TParser(TestTypes()).Parse(tokens);
+    auto parsed = NSql::TParser(TestTypes(), DefaultMaxNesting).Parse(tokens);
     if (!parsed) {
         throw std::runtime_error(parsed.error().ToString());
     }

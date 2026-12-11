@@ -1880,7 +1880,7 @@ NQdb::NScheduler::TLoweredPlan LowerSql(
     using namespace NQdb::NScheduler;
     std::istringstream input(sql);
     NSql::TTokenStream tokens(input);
-    NSql::TParser parser(TestTypes());
+    NSql::TParser parser(TestTypes(), DefaultMaxNesting);
     auto parsed = parser.Parse(tokens);
     if (!parsed) {
         throw std::runtime_error(parsed.error().ToString());

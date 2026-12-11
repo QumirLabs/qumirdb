@@ -419,7 +419,8 @@ void EraseDateTypes(NQumir::NAst::TTypeFactory& types, const TExprPtr& ast) {
 TAnnotationContext MakeAnnotationContext(
     NQumir::NAst::TTypeFactory& types,
     std::shared_ptr<const TModuleBase> base,
-    std::shared_ptr<const TExternalCatalogSnapshot> catalog)
+    std::shared_ptr<const TExternalCatalogSnapshot> catalog,
+    size_t maxNesting)
 {
     auto modules = std::make_shared<TQueryModules>(types, std::move(base));
     auto resolver = std::make_shared<TExternalTypingResolver>(types, modules, catalog);
@@ -427,6 +428,7 @@ TAnnotationContext MakeAnnotationContext(
         .ExternalCatalog = std::move(catalog),
         .Resolver = std::move(resolver),
         .Modules = std::move(modules),
+        .MaxNesting = maxNesting,
     };
 }
 
@@ -2013,8 +2015,8 @@ std::pair<TExprPtr, TTypePtr> ExpandCoalesce(
     // One `if` per argument is nested, argument i sits i levels down; the parser
     // sees only the flat list. Every argument is shallower than the limit already.
     for (size_t i = 0; i <= m; ++i) {
-        if (i + TreeDepth(args[i].first) > MaxNesting) {
-            throw NQumir::TError(loc, NestingTooDeepMessage());
+        if (i + TreeDepth(args[i].first) > context.MaxNesting) {
+            throw NQumir::TError(loc, NestingTooDeepMessage(context.MaxNesting));
         }
     }
 

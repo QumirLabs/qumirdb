@@ -29,7 +29,7 @@ inline NQumir::NAst::TTypeFactory& TestTypes() {
 
 // A new annotation context over the test factory, without an external catalog.
 inline NKernel::TAnnotationContext TestAnnotation() {
-    return NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), nullptr);
+    return NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), nullptr, DefaultMaxNesting);
 }
 
 } // namespace NQdb

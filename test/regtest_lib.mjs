@@ -349,6 +349,8 @@ export function exportRequest(sql, tables, options = {}) {
       shufflePartitions: 1,
       format: 'runtime-bundle',
       embedWasm: true,
+      // The goldens are recorded at the nesting limit of Linux, on every platform.
+      maxNesting: 256,
       ...options,
     },
   };

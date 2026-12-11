@@ -15,7 +15,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     try {
         NQdb::NSql::TTokenStream tokens(input);
         NQumir::NAst::TTypeFactory types;
-        NQdb::NSql::TParser parser(types);
+        NQdb::NSql::TParser parser(types, NQdb::DefaultMaxNesting);
         auto statements = parser.ParseAll(tokens);
         if (statements) {
             for (const auto& statement : *statements) {

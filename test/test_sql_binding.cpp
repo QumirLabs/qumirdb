@@ -28,7 +28,7 @@ std::expected<TOperatorPtr, NQumir::TError> Build(
 {
     std::istringstream input{std::string(text)};
     NSql::TTokenStream tokens(input);
-    NSql::TParser parser(TestTypes());
+    NSql::TParser parser(TestTypes(), DefaultMaxNesting);
     auto query = parser.Parse(tokens);
     if (!query) {
         return std::unexpected(query.error());
@@ -154,13 +154,13 @@ TEST(SqlPositions, StructItemsCountTheirFields) {
         "CREATE FUNCTION pair(DOUBLE) RETURNS (DOUBLE, DOUBLE) "
         "SET MODULE TO m SET SYMBOL TO pair;");
     NSql::TTokenStream tokens(definitions);
-    NSql::TParser parser(TestTypes());
+    NSql::TParser parser(TestTypes(), DefaultMaxNesting);
     auto statements = parser.ParseAll(tokens);
     ASSERT_TRUE(statements) << statements.error().ToString();
     ASSERT_TRUE(catalog.Apply(TestTypes(), *NSql::TMaybeNode<NSql::TSqlExternalModule>((*statements)[0]).Cast()));
     ASSERT_TRUE(catalog.Apply(*NSql::TMaybeNode<NSql::TSqlExternalFunction>((*statements)[1]).Cast()));
     const auto annotation = NKernel::MakeAnnotationContext(
-        TestTypes(), TestModuleBase(), catalog.Snapshot(SharedTestTypes()));
+        TestTypes(), TestModuleBase(), catalog.Snapshot(SharedTestTypes()), DefaultMaxNesting);
     auto f64 = TestTypes().MakeFloat();
     TMockSource source(TMockColumns{}, {{"x", f64}, {"y", f64}});
 

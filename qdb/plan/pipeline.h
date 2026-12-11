@@ -4,6 +4,7 @@
 #include <qdb/plan/passes/join_order.h>
 #include <qdb/plan/passes/late_materialization.h>
 #include <qdb/plan/passes/typing.h>
+#include <qdb/utils/nesting.h>
 
 #include <iosfwd>
 #include <memory>
@@ -28,6 +29,8 @@ struct TPlanPassOptions {
     NKernel::TAnnotationContext Annotation;
     // When set, the plan is dumped here after each pass (debugging).
     std::ostream* DumpPasses = nullptr;
+    // sql:max_nesting: TQueryCompiler gives it to the parser and the annotation context.
+    size_t MaxNesting = DefaultMaxNesting;
 };
 
 void ApplyPlanPasses(NQumir::NAst::TTypeFactory& types, TOperatorPtr& plan, TPlanPassOptions options);
