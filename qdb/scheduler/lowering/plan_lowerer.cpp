@@ -499,77 +499,25 @@ std::unordered_map<const IOperator*, uint64_t> RowsOnJoinLanes(const TOperatorPt
     return joins;
 }
 
-// The keyed joins whose partitioning by their keys an operator above them
-// (through filters and projections) would keep instead of shuffling: a grouped
-// aggregate or a partitioned window over every key, or a join on them.
-std::unordered_set<const IOperator*> JoinsKeyedAbove(const TOperatorPtr& root)
+// The operators that read each operator's output, in CTE plans too.
+std::unordered_map<const IOperator*, std::vector<TOperatorPtr>> OperatorReaders(const TOperatorPtr& root)
 {
-    std::unordered_set<const IOperator*> joins;
-    // `keys` name columns of the output of `op`.
-    auto follow = [&](TOperatorPtr op, std::vector<std::string> keys) {
-        while (true) {
-            if (auto filter = TMaybeOp<TFilterOperator>(op)) {
-                op = filter.Cast()->Input();
-                continue;
-            }
-            auto project = TMaybeOp<TProjectOperator>(op);
-            if (!project) {
-                break;
-            }
-            std::vector<std::string> inputs;
-            for (const auto& projection : project.Cast()->Projections()) {
-                const auto column = NQumir::NAst::TMaybeNode<NQumir::NAst::TIdentExpr>(projection.Expression);
-                if (column && projection.ColumnAliases.empty()
-                    && std::ranges::find(keys, projection.Name) != keys.end())
-                {
-                    inputs.push_back(column.Cast()->Name);
-                }
-            }
-            keys = std::move(inputs);
-            op = project.Cast()->Input();
-        }
-        const auto join = TMaybeOp<TJoinOperator>(op);
-        if (join && !join.Cast()->Keys().empty()
-            && std::ranges::all_of(join.Cast()->Keys(), [&](const TJoinKey& key) {
-                return std::ranges::find(keys, key.Left) != keys.end()
-                    || std::ranges::find(keys, key.Right) != keys.end();
-            }))
-        {
-            joins.insert(join.Cast().Get());
-        }
-    };
+    std::unordered_map<const IOperator*, std::vector<TOperatorPtr>> readers;
     std::unordered_set<const IOperator*> visited;
     std::function<void(const TOperatorPtr&)> visit = [&](const TOperatorPtr& op) {
         if (!op || !visited.insert(op.Get()).second) {
             return;
         }
-        if (const auto aggregate = TMaybeOp<TAggregateOperator>(op)) {
-            if (!aggregate.Cast()->IsGlobal() && aggregate.Cast()->GroupingSets().empty()) {
-                follow(aggregate.Cast()->Input(), aggregate.Cast()->GroupKeys());
-            }
-        } else if (const auto window = TMaybeOp<TWindowOperator>(op)) {
-            if (!window.Cast()->PartitionKeys().empty()) {
-                follow(window.Cast()->Input(), window.Cast()->PartitionKeys());
-            }
-        } else if (const auto join = TMaybeOp<TJoinOperator>(op); join && !join.Cast()->Keys().empty()) {
-            std::vector<std::string> left;
-            std::vector<std::string> right;
-            for (const auto& key : join.Cast()->Keys()) {
-                left.push_back(key.Left);
-                right.push_back(key.Right);
-            }
-            follow(join.Cast()->Left(), std::move(left));
-            follow(join.Cast()->Right(), std::move(right));
-        }
         if (auto consumer = TMaybeOp<TCteConsumer>(op)) {
             visit(consumer.Cast()->Materialization()->Plan);
         }
         for (const auto& child : op->Inputs()) {
+            readers[child.Get()].push_back(op);
             visit(child);
         }
     };
     visit(root);
-    return joins;
+    return readers;
 }
 
 class TSchedulerGraphLowerer {
@@ -631,7 +579,7 @@ public:
             ? SourcesFeedingJoins(root)
             : std::unordered_set<const TSourceOperator*>{})
         , RowsOnJoinLanes_(RowsOnJoinLanes(root))
-        , JoinsKeyedAbove_(JoinsKeyedAbove(root))
+        , Readers_(OperatorReaders(root))
     {}
 
     // Kernel options for one stage: generation only (deferred finalization),
@@ -1540,24 +1488,62 @@ private:
     // The input partitioning a grouped aggregate runs on, without an exchange,
     // when each group lies on one lane.
     const THashPartitioning* KeptInputPartitioning(const TAggregateOperator& aggregate) const {
-        if (aggregate.IsGlobal() || aggregate.GroupKeys().empty() || !aggregate.GroupingSets().empty()) {
-            return nullptr;
-        }
         const auto& input = OutputPartitioning(aggregate.Input());
-        return input && MatchKeys(*input, aggregate.GroupKeys()) ? &*input : nullptr;
+        return input && KeepsPartitioning(aggregate, *input) ? &*input : nullptr;
+    }
+
+    // Each group lies on one lane of `input`.
+    static bool KeepsPartitioning(const TAggregateOperator& aggregate, const THashPartitioning& input) {
+        return !aggregate.IsGlobal() && !aggregate.GroupKeys().empty() && aggregate.GroupingSets().empty()
+            && MatchKeys(input, aggregate.GroupKeys());
     }
 
     // A hash-partitioned window runs on its input lanes when each window
     // partition lies on one lane.
     bool KeepsInputPartitions(const TWindowOperator& window) const {
-        const size_t childLanes = OutputLanes(window.Input());
-        if (window.Partial() || window.PartitionKeys().empty() || childLanes <= 1
-            || UsesWindowRanges(window, childLanes))
-        {
+        const auto& input = OutputPartitioning(window.Input());
+        return input && KeepsPartitioning(window, *input);
+    }
+
+    // Each window partition lies on one lane of `input`.
+    bool KeepsPartitioning(const TWindowOperator& window, const THashPartitioning& input) const {
+        return !window.Partial() && !window.PartitionKeys().empty() && input.Partitions > 1
+            && !UsesWindowRanges(window, input.Partitions) && MatchKeys(input, window.PartitionKeys());
+    }
+
+    // Whether an operator reading `op` (through filters and projections) would
+    // keep `partitioning`, that of op's lanes, instead of exchanging its rows.
+    // A join above counts when its keys on op's side match: its partition count
+    // needs the lanes of op, which may be what is being decided.
+    bool KeptAbove(const IOperator& op, const THashPartitioning& partitioning) const {
+        const auto readers = Readers_.find(&op);
+        if (readers == Readers_.end()) {
             return false;
         }
-        const auto& input = OutputPartitioning(window.Input());
-        return input && MatchKeys(*input, window.PartitionKeys());
+        return std::ranges::any_of(readers->second, [&](const TOperatorPtr& reader) {
+            if (TMaybeOp<TFilterOperator>(reader)) {
+                return KeptAbove(*reader, partitioning);
+            }
+            if (auto project = TMaybeOp<TProjectOperator>(reader)) {
+                const auto projected = ProjectPartitioning(*project.Cast(), partitioning);
+                return projected && KeptAbove(*reader, *projected);
+            }
+            if (auto aggregate = TMaybeOp<TAggregateOperator>(reader)) {
+                return KeepsPartitioning(*aggregate.Cast(), partitioning);
+            }
+            if (auto window = TMaybeOp<TWindowOperator>(reader)) {
+                return KeepsPartitioning(*window.Cast(), partitioning);
+            }
+            if (auto join = TMaybeOp<TJoinOperator>(reader)) {
+                const bool left = join.Cast()->Left().Get() == &op;
+                std::vector<std::string> keys;
+                for (const auto& key : join.Cast()->Keys()) {
+                    keys.push_back(left ? key.Left : key.Right);
+                }
+                return !keys.empty() && MatchKeys(partitioning, keys).has_value();
+            }
+            return false;
+        });
     }
 
     const TJoinExchange& JoinExchange(const TJoinOperator& join) const {
@@ -1566,16 +1552,6 @@ private:
         }
         const size_t parts = JoinPartitions(join);
         auto exchange = KeptJoinExchange(join, parts);
-        const auto probe = SharedBuildProbe(join, parts);
-        // A probe side partitioned for the join already is not shuffled anyway.
-        if (probe && !(exchange && (*probe == 0 ? exchange->KeepLeft : exchange->KeepRight))) {
-            exchange.emplace(TJoinExchange{
-                .KeepLeft = *probe == 0,
-                .KeepRight = *probe == 1,
-                .SharedBuild = true,
-                .Partitions = OutputLanes(*probe == 0 ? join.Left() : join.Right()),
-            });
-        }
         if (!exchange) {
             exchange.emplace(TJoinExchange{
                 .Partitions = parts,
@@ -1585,6 +1561,14 @@ private:
             exchange->KeyOrder.resize(join.Keys().size());
             std::iota(exchange->KeyOrder.begin(), exchange->KeyOrder.end(), size_t{0});
         }
+        if (const auto probe = SharedBuildProbe(join, parts, *exchange)) {
+            exchange.emplace(TJoinExchange{
+                .KeepLeft = *probe == 0,
+                .KeepRight = *probe == 1,
+                .SharedBuild = true,
+                .Partitions = OutputLanes(*probe == 0 ? join.Left() : join.Right()),
+            });
+        }
         return JoinExchanges_.insert_or_assign(&join, std::move(*exchange)).first->second;
     }
 
@@ -1593,23 +1577,33 @@ private:
     // the shuffle of the probe side, but one task builds the table and the
     // output stays on the probe lanes. So the build must be small and the
     // probe side on at least as many lanes as `parts`, the partitions it would
-    // otherwise shuffle into, and no operator above may need the output
-    // partitioned by the join keys or run a grouping-sets partial on its lanes.
-    std::optional<size_t> SharedBuildProbe(const TJoinOperator& join, size_t parts) const {
+    // otherwise shuffle into, and no operator above may keep the partitioning
+    // of `partitioned`, the join's exchange without a shared build, or run a
+    // grouping-sets partial on its lanes.
+    std::optional<size_t> SharedBuildProbe(
+        const TJoinOperator& join, size_t parts, const TJoinExchange& partitioned) const
+    {
         const auto buildSide = ChooseJoinBuildSide(join, Settings_.Join.Table);
         const bool semiAnti = join.JoinType() == EJoinType::LeftSemi || join.JoinType() == EJoinType::LeftAnti;
         // The probe of a SEMI/ANTI join that builds its left side marks the table.
         if (Settings_.Join.SharedBuildBytes == 0 || !UsesRowJoinTable(join, buildSide)
-            || (semiAnti && buildSide == EJoinBuildSide::Left)
-            || JoinsKeyedAbove_.contains(&join) || RowsOnJoinLanes_.contains(&join))
+            || (semiAnti && buildSide == EJoinBuildSide::Left) || RowsOnJoinLanes_.contains(&join))
         {
             return std::nullopt;
         }
         const size_t probe = buildSide == EJoinBuildSide::Left ? 1 : 0;
+        // A probe side partitioned for the join already is not shuffled anyway.
+        if (probe == 0 ? partitioned.KeepLeft : partitioned.KeepRight) {
+            return std::nullopt;
+        }
         const auto bytes = RowJoinTableBytes(join, buildSide);
         if (OutputLanes(probe == 0 ? join.Left() : join.Right()) < std::max<size_t>(parts, 2)
             || !bytes || *bytes > static_cast<double>(Settings_.Join.SharedBuildBytes))
         {
+            return std::nullopt;
+        }
+        const auto partitioning = JoinPartitioning(join, partitioned);
+        if (partitioning && partitioning->Partitions > 1 && KeptAbove(join, *partitioning)) {
             return std::nullopt;
         }
         return probe;
@@ -1721,7 +1715,12 @@ private:
     // Both keys of a pair hold one value in a matched row. Null extension
     // leaves only the preserved side's keys; a FULL join has none.
     std::optional<THashPartitioning> JoinPartitioning(const TJoinOperator& join) const {
-        const auto& exchange = JoinExchange(join);
+        return JoinPartitioning(join, JoinExchange(join));
+    }
+
+    std::optional<THashPartitioning> JoinPartitioning(
+        const TJoinOperator& join, const TJoinExchange& exchange) const
+    {
         if (exchange.SharedBuild) {
             // Every row stays on the lane of its probe row, which the join preserves.
             return OutputPartitioning(exchange.KeepLeft ? join.Left() : join.Right());
@@ -4075,7 +4074,7 @@ private:
     NScheduler::TNodeTaskContext TaskContext_;
     std::unordered_set<const TSourceOperator*> SourcesFeedingJoins_;
     std::unordered_map<const IOperator*, uint64_t> RowsOnJoinLanes_;
-    std::unordered_set<const IOperator*> JoinsKeyedAbove_;
+    std::unordered_map<const IOperator*, std::vector<TOperatorPtr>> Readers_;
     // Split planning includes Parquet predicate compilation and evaluation;
     // OutputLanes and LowerSource both query it. nullopt means "use the original
     // source", while an engaged empty vector is a proven empty scan.

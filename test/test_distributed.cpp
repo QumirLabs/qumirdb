@@ -4175,6 +4175,24 @@ TEST(DistributedScheduler, SplitsALoweredPlanIntoFragmentSpecs) {
     const auto fragments = ExtractFragmentSpecs(lowered);
     ASSERT_EQ(fragments.size(), 3u);
     ASSERT_EQ(split.Graphs().size(), 3u);
+    // The small build side is one shared table: its build task is in the fragment
+    // of each of the four lanes that probe it.
+    size_t probes = 0;
+    for (const auto& fragment : fragments) {
+        std::set<uint32_t> built;
+        for (const auto& node : fragment.Nodes) {
+            if (const auto* build = std::get_if<TRowJoinBuildNode>(&node.Body)) {
+                built.insert(build->Table);
+            }
+        }
+        for (const auto& node : fragment.Nodes) {
+            if (const auto* join = std::get_if<TRowJoinNode>(&node.Body); join && join->Table) {
+                ++probes;
+                EXPECT_TRUE(built.contains(*join->Table));
+            }
+        }
+    }
+    EXPECT_EQ(probes, 4u);
     auto image = CompileKernelImage(lowered.Kernels, *lowered.Annotation.Modules);
     std::vector<std::shared_ptr<TKernelSlot>> slots;
     for (size_t i = 0; i < image.Entrypoints.size(); ++i) {
@@ -4334,6 +4352,8 @@ TEST(DistributedScheduler, SplitsEachShuffleLaneIntoOneStreamPerFragment) {
     TSettings settings;
     settings.Scheduler.WorkerCount = 8;
     settings.ScanSplit.MaxScanTasks = 4;
+    // A partitioned join: a shared build would not shuffle its probe side.
+    settings.Join.SharedBuildBytes = 0;
     TSplitQuery query(JoinSql, settings);
     auto& lowered = query.Lowered;
     auto plan = query.Partition(3);
@@ -5422,6 +5442,8 @@ TEST(DistributedScheduler, QueryActorRunsScanMorselsOnEveryNode) {
 TEST(DistributedScheduler, QueryActorRunsShufflesThroughRelays) {
     TQueryCluster cluster;
     cluster.Settings.HashShuffle.PartitionCount = 4;
+    // Partitioned joins: a shared build would not shuffle their probe sides.
+    cluster.Settings.Join.SharedBuildBytes = 0;
     ASSERT_NO_FATAL_FAILURE(cluster.Start());
     for (const auto& options : {WithoutRuntimeFilters, WithRuntimeFilters}) {
         TDecimalsCompiler compiler(options);

@@ -107,12 +107,12 @@ TRowJoinProcessor::TRowJoinProcessor(
     EJoinBuildSide buildSide,
     size_t probeHoldBytes)
     : TRowJoinProcessor(
-        kernels, std::make_shared<TRowJoinTable>(kernels), true, buildSide, probeHoldBytes)
+        kernels, MakeRowJoinTable(kernels), true, buildSide, probeHoldBytes)
 {}
 
 TRowJoinProcessor::TRowJoinProcessor(
     TRowJoinKernels kernels,
-    std::shared_ptr<TRowJoinTable> table,
+    TRowJoinTablePtr table,
     EJoinBuildSide buildSide,
     size_t probeHoldBytes)
     : TRowJoinProcessor(std::move(kernels), std::move(table), false, buildSide, probeHoldBytes)
@@ -124,7 +124,7 @@ TRowJoinProcessor::TRowJoinProcessor(
 
 TRowJoinProcessor::TRowJoinProcessor(
     TRowJoinKernels kernels,
-    std::shared_ptr<TRowJoinTable> table,
+    TRowJoinTablePtr table,
     bool buildsTable,
     EJoinBuildSide buildSide,
     size_t probeHoldBytes)

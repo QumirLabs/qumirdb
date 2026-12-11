@@ -1532,7 +1532,7 @@ protected:
         }
         std::vector<TOuterRow> rows;
         {
-            auto table = std::make_shared<TRowJoinTable>(kernels);
+            auto table = MakeRowJoinTable(kernels);
             for (TRowSet batch{}; build.Fetch(batch) == EJoinFetchResult::OK; batch = {}) {
                 table->Add(batch);
             }

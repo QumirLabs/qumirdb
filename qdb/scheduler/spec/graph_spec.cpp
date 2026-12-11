@@ -10,6 +10,7 @@
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/lowering/task_factory.h>
 #include <qdb/scheduler/tasks/cte_spool.h>
+#include <qdb/scheduler/tasks/row_join_build.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
 #include <qdb/scheduler/tasks/scan_morsels.h>
 #include <qdb/utils/binary_io.h>
@@ -553,11 +554,10 @@ std::unique_ptr<ITask> MakeNodeTask(
             if (table) {
                 Invalid("a row join table has two build nodes");
             }
-            table = std::make_shared<TRowJoinTable>(BindRowJoinKernels(
+            table = MakeRowJoinTable(BindRowJoinKernels(
                 SlotAt(context, kernels.Kernel), SlotAt(context, kernels.ProbeMeasureKernel), kernels));
-            return std::make_unique<TBlockingTask>(
-                NLowering::MakeRowJoinBuildCode(), std::make_shared<NLowering::TRowJoinBuildState>(table),
-                InputPort(connections, node.In), OutputPort(connections, node.Out));
+            return std::make_unique<TRowJoinBuildTask>(
+                table, InputPort(connections, node.In), OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TCrossJoinNode>) {
             return MakeJoinTask<NLowering::TSchedulerCrossJoinState>(
                 node, connections,

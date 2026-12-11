@@ -1803,6 +1803,23 @@ TEST(ExecPlanBuilder, RowJoinGraphSharesASmallBuild) {
     EXPECT_EQ(rows.size(), 1u + 256u);
 }
 
+// The same small build stays partitioned when the aggregate above groups by the
+// join key: it then runs on the join's partitions instead of shuffling.
+TEST(ExecPlanBuilder, RowJoinGraphPartitionsASmallBuildForAnAggregateByItsKey) {
+    auto settings = MultiSettings();
+    settings.Join.SharedBuildBytes = 1 << 20;
+    const auto rows = ExpectQueryFromSpec(
+        "SELECT a.id, COUNT(b.s) AS n FROM t a LEFT JOIN (SELECT id, s FROM t WHERE id % 4 = 0) b "
+        "ON a.id = b.id GROUP BY a.id",
+        settings, false, [](const NScheduler::TGraphSpec& spec) {
+            EXPECT_EQ(CountNodes<NScheduler::TRowJoinBuildNode>(spec), 0u);
+            EXPECT_EQ(CountNodes<NScheduler::TRowJoinNode>(spec), 2u);
+            // The join's shuffles only: four scan lanes per side.
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 8u);
+        });
+    EXPECT_EQ(rows.size(), 1u + 256u);
+}
+
 TEST(ExecPlanBuilder, CrossJoinGraphRunsFromItsSerializedSpec) {
     const auto rows = ExpectQueryFromSpec(
         "SELECT a.id, b.id AS bid FROM t a, (SELECT id FROM t WHERE id < 3) b "

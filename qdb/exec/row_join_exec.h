@@ -9,6 +9,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace NQdb {
@@ -81,6 +82,12 @@ private:
     bool Sealed_ = false;
 };
 
+using TRowJoinTablePtr = std::shared_ptr<TRowJoinTable>;
+
+inline TRowJoinTablePtr MakeRowJoinTable(TRowJoinKernels kernels) {
+    return std::make_shared<TRowJoinTable>(std::move(kernels));
+}
+
 // Equi-join over the row join table: the build side is appended to the table
 // until it ends, the table is sealed, then every probe batch is looked up and
 // materialized while it is alive. The build side is fixed by lowering; the
@@ -116,7 +123,7 @@ public:
     // mark build rows.
     TRowJoinProcessor(
         TRowJoinKernels kernels,
-        std::shared_ptr<TRowJoinTable> table,
+        TRowJoinTablePtr table,
         EJoinBuildSide buildSide,
         size_t probeHoldBytes);
     TRowJoinProcessor(const TRowJoinProcessor&) = delete;
@@ -157,7 +164,7 @@ private:
 
     TRowJoinProcessor(
         TRowJoinKernels kernels,
-        std::shared_ptr<TRowJoinTable> table,
+        TRowJoinTablePtr table,
         bool buildsTable,
         EJoinBuildSide buildSide,
         size_t probeHoldBytes);
@@ -190,7 +197,7 @@ private:
     TRowJoinKernels Kernels_;
     EJoinBuildSide BuildSide_;
     TOperatorInstrumentation* Instrumentation_ = nullptr;
-    std::shared_ptr<TRowJoinTable> Table_;
+    TRowJoinTablePtr Table_;
     // The table is built from the build input, not by another task.
     bool BuildsTable_;
     TScratchState Scratch_;

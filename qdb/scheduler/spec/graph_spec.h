@@ -1,6 +1,7 @@
 #pragma once
 
 #include <qdb/exec/plan_data.h>
+#include <qdb/exec/row_join_exec.h>
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/io/io.h>
 #include <qdb/io/parquet/table_cache.h>
@@ -26,7 +27,6 @@ namespace NQdb {
 
 struct TKernelSlot;
 struct TRuntimeContext;
-class TRowJoinTable;
 
 namespace NScheduler {
 
@@ -860,7 +860,7 @@ struct TNodeTaskContext {
     // By TScanMorselsSpec::Queue: filled by the scan lanes as they are built.
     std::unordered_map<uint32_t, std::shared_ptr<TScanMorselQueue>> ScanMorselQueues;
     // By TRowJoinBuildNode::Table: made by the build node, shared by its probe lanes.
-    std::unordered_map<uint32_t, std::shared_ptr<TRowJoinTable>> RowJoinTables;
+    std::unordered_map<uint32_t, TRowJoinTablePtr> RowJoinTables;
 };
 
 // Builds the CTE spools and consumer states of the tables past those the

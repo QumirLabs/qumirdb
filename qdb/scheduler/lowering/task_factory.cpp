@@ -226,27 +226,6 @@ NScheduler::ETaskResult MapJoinProcessResult(EJoinProcessorResult result)
     return NScheduler::ETaskResult::FINISHED;
 }
 
-std::shared_ptr<const NScheduler::TBlockingCode> MakeRowJoinBuildCode()
-{
-    return std::make_shared<NScheduler::TBlockingCode>(
-        [](NScheduler::ITaskState& state, NScheduler::TInputPort& input, TRowSet&) {
-            auto& table = *static_cast<TRowJoinBuildState&>(state).Table;
-            while (true) {
-                TRowSet rowSet{};
-                const auto fetch = input.Fetch(rowSet);
-                if (fetch == NScheduler::EFetchResult::NO_DATA) {
-                    return NScheduler::ETaskResult::NEED_DATA;
-                }
-                if (fetch == NScheduler::EFetchResult::FINISHED) {
-                    // Finishing the task finishes its output, which carries no rows.
-                    table.Seal();
-                    return NScheduler::ETaskResult::FINISHED;
-                }
-                table.Add(rowSet);
-            }
-        });
-}
-
 // Blocking code for a limit/offset task.
 std::shared_ptr<const NScheduler::TBlockingCode> MakeLimitBlockingCode()
 {

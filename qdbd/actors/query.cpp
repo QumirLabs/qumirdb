@@ -433,9 +433,6 @@ struct TQueryActor : public IBehaviorActor {
     {
         State.Build->Compiler = compilerFactory();
         State.Build->Settings = std::move(settings);
-        // A shared join table lives in one process, and the partitioner may split its build
-        // task from its probe tasks.
-        State.Build->Settings.Join.SharedBuildBytes = 0;
         Become(&StartQuery);
     }
 

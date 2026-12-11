@@ -3,6 +3,7 @@
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/port.h>
 #include <qdb/scheduler/tasks/cte_spool.h>
+#include <qdb/scheduler/tasks/row_join_build.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stack>
 #include <stdexcept>
 #include <tuple>
@@ -28,6 +30,33 @@ bool IsCteEdge(const TTaskEdge& edge) {
 // Dictionary codes index a dictionary of their process: only dense rows cross a cut.
 bool CarriesDictionaryCodes(const IConnection& connection) {
     return std::ranges::any_of(connection.RowLayouts(), &TValueLayout::Dictionary);
+}
+
+// Build task -> probe lanes of a shared row join table.
+bool PublishesRowJoinTable(const TTaskEdge& edge) {
+    return dynamic_cast<const TRowJoinBuildTask*>(edge.Src->Task);
+}
+
+// A shared row join table lives in the process of its build task: the probe
+// lanes take the color of the first one placed, and the build task, placed
+// after them, theirs. None for other nodes and for that first probe lane.
+std::optional<int> SharedTableColor(const TTaskNode& node, const std::unordered_map<TTaskNode*, int>& colors) {
+    for (const auto* edge : node.Outbound) {
+        if (PublishesRowJoinTable(*edge)) {
+            return colors.at(edge->Dst);
+        }
+    }
+    for (const auto* edge : node.Inbound) {
+        if (!PublishesRowJoinTable(*edge)) {
+            continue;
+        }
+        for (const auto* probe : edge->Src->Outbound) {
+            if (const auto it = colors.find(probe->Dst); it != colors.end()) {
+                return it->second;
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace
@@ -279,6 +308,11 @@ void TPartitioner::Color() {
         std::vector<int> budget(Partitions_);
 
         auto place = [&](TTaskNode* node) {
+            if (const auto shared = SharedTableColor(*node, Colors_)) {
+                Colors_[node] = *shared;
+                ++budget[*shared];
+                return;
+            }
             int color = invalidColor;
             int colorUsage = std::numeric_limits<int>::max();
 

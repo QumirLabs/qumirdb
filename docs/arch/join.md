@@ -367,8 +367,6 @@ The formulas and thresholds are on the wiki page "Join-implementation".
 
 The implementation relies on these invariants:
 
-- each hash partition is one task, and a task runs on one worker at a time, so
-  matched marks in its build table have one writer;
 - outer unmatched pairs refer to the retained build rows until output is drained;
 - a `TRowId` with non-negative batch index always refers to a retained
   `TRowStore` batch;
