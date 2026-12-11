@@ -2,6 +2,8 @@
 
 #include <qdb/io/parquet/row_reader.h>
 
+#include <qumir/error.h>
+
 #include <arrow/api.h>
 #include <arrow/compute/api.h>
 #include <arrow/io/api.h>
@@ -421,7 +423,7 @@ TEST(ParquetRowReaderTest, RejectsNestedFileSchema) {
     EXPECT_THROW(
         TParquetRowReader(
             OpenParquet(path), std::vector<std::string>{"nested"}),
-        std::invalid_argument);
+        NQumir::TError);
 }
 
 int main(int argc, char** argv) {

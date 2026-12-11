@@ -1,5 +1,7 @@
 #include <qdb/io/parquet/row_reader.h>
 
+#include <qumir/error.h>
+
 #include <arrow/api.h>
 #include <arrow/array/concatenate.h>
 #include <arrow/compute/api.h>
@@ -577,7 +579,7 @@ struct TParquetRowReader::TImpl {
         if (manifest.schema_fields.size() !=
             static_cast<size_t>(Metadata->num_columns()))
         {
-            throw std::invalid_argument(
+            throw NQumir::TError(
                 "parquet row reader requires a flat file schema");
         }
 
@@ -587,11 +589,11 @@ struct TParquetRowReader::TImpl {
         fieldsByName.reserve(manifest.schema_fields.size());
         for (const auto& field : manifest.schema_fields) {
             if (!field.is_leaf()) {
-                throw std::invalid_argument(
+                throw NQumir::TError(
                     "parquet row reader requires a flat file schema");
             }
             if (!fieldsByName.emplace(field.field->name(), &field).second) {
-                throw std::invalid_argument(
+                throw NQumir::TError(
                     "parquet row reader requires unique column names");
             }
         }
