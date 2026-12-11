@@ -58,6 +58,15 @@ brings that one row to its output, and a filter there keeps
 tree, so it still sinks below inner joins. With both sides non-nullable `NOT IN`
 is never NULL and the plain anti join is exact.
 
+An uncorrelated `IN` inside an expression (under `OR` or `NOT`, in the SELECT
+list or `HAVING`) cannot drop rows. It becomes a mark join: a LEFT join of the
+outer input to the `DISTINCT` list on the `IN` key, whose null-extended column is
+the marker. `marker IS NOT NULL` is TRUE exactly where `IN` is TRUE, which is all
+that matters under `AND` and `OR` in `WHERE` or `HAVING` and in a `CASE WHEN`
+condition. In any other place, when a NULL is possible, the same counts give the
+rest: FALSE where they decide a miss and NULL otherwise, so `NOT (x IN (sub))` and
+a SELECT-list value see the three-valued `IN`.
+
 ## Scalar subqueries
 
 `ExtractScalarSubqueries` walks a predicate; each scalar `TSubqueryExpr` is

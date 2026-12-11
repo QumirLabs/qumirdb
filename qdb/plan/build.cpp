@@ -48,6 +48,7 @@ namespace NAst = NQumir::NAst;
 namespace NSql = NQdb::NSql;
 using NQumir::TError;
 using NQumir::TLocation;
+using namespace NQumir::NAst::NLiterals;
 
 bool IsReservedOutputColumnName(std::string_view name) {
     return name == InternalRowIdColumnName;
@@ -1243,35 +1244,34 @@ std::expected<TRelation, TError> DecorrelateExists(
     return JoinRelations(types, std::move(left), std::move(*right), {}, type, std::move(residual));
 }
 
-// Two references to one built plan, which the optimizer inlines or spools like a
-// CTE referenced twice.
-std::pair<TRelation, TRelation> ShareRelation(NQumir::NAst::TTypeFactory& types, TRelation relation) {
-    auto definition = std::make_shared<TCteDefinition>();
-    definition->OutputType = relation.Plan->OutputColumns();
-    definition->Plan = std::move(relation.Plan);
-    TRelation first{.Plan = NQumir::MakeIntrusive<TCteRef>(types, definition), .Labels = relation.Labels};
-    TRelation second{.Plan = NQumir::MakeIntrusive<TCteRef>(types, definition), .Labels = std::move(relation.Labels)};
-    return {std::move(first), std::move(second)};
-}
-
-// Whether `operand IN (list)` can be NULL: the operand or the list column is
-// nullable. Otherwise IN is TRUE or FALSE and a match decides it.
-std::expected<bool, TError> InMayBeNull(
+// When `operand IN (list)` can be NULL, the operand or the list column being
+// nullable, `list` becomes one of two references to its plan, which the optimizer
+// inlines or spools like a CTE referenced twice; the other one is returned for the
+// counts. Otherwise IN is TRUE or FALSE, a match decides it, and none is returned.
+std::expected<std::optional<TRelation>, TError> ShareNullableInList(
     NQumir::NAst::TTypeFactory& types,
     const NAst::TExprPtr& operand,
     const TRelation& node,
-    const TRelation& list,
+    TRelation& list,
     const TBuildContext& context)
 {
-    if (IsNullableType(list.Plan->OutputColumns()->Fields.front().second)) {
-        return true;
+    bool nullable = IsNullableType(list.Plan->OutputColumns()->Fields.front().second);
+    if (!nullable) {
+        try {
+            nullable = IsNullableType(NKernel::AnnotateExprType(
+                types, operand, *node.Plan->OutputColumns(), context.Annotation));
+        } catch (const TError& error) {
+            return std::unexpected(error);
+        }
     }
-    try {
-        return IsNullableType(NKernel::AnnotateExprType(
-            types, operand, *node.Plan->OutputColumns(), context.Annotation));
-    } catch (const TError& error) {
-        return std::unexpected(error);
+    if (!nullable) {
+        return std::nullopt;
     }
+    auto definition = std::make_shared<TCteDefinition>();
+    definition->OutputType = list.Plan->OutputColumns();
+    definition->Plan = std::move(list.Plan);
+    list.Plan = NQumir::MakeIntrusive<TCteRef>(types, definition);
+    return TRelation{.Plan = NQumir::MakeIntrusive<TCteRef>(types, definition), .Labels = list.Labels};
 }
 
 // Joins the row and non-NULL counts of a one-column `list` onto `node` (a global
@@ -1347,15 +1347,11 @@ std::expected<TRelation, TError> DecorrelateIn(
     // operand or list holds a NULL, unless the list is empty.
     std::optional<TRelation> counted;
     if (type == EJoinType::LeftAnti) {
-        auto nullable = InMayBeNull(types, subquery.Operand, left, *right, context);
-        if (!nullable) {
-            return std::unexpected(nullable.error());
+        auto shared = ShareNullableInList(types, subquery.Operand, left, *right, context);
+        if (!shared) {
+            return std::unexpected(shared.error());
         }
-        if (*nullable) {
-            auto [list, second] = ShareRelation(types, std::move(*right));
-            right = std::move(list);
-            counted = std::move(second);
-        }
+        counted = std::move(*shared);
     }
     // Rename the subquery's output to a synthetic name so the residual's two sides
     // never share a name: otherwise `x IN (SELECT x ...)` yields `x == x`, which
@@ -1931,6 +1927,8 @@ NAst::TExprPtr RestoreCorrelatedCount(
 // referenced by all of them.
 struct TExtractedSubqueries {
     int Counter = 0;
+    // Keyed by the node alone: a shared node sits only under comparisons, which read
+    // its value, so a truth-only marker is never reused where the value is read.
     std::unordered_map<const NSql::TSubqueryExpr*, NAst::TExprPtr> Columns;
 };
 
@@ -1940,13 +1938,15 @@ struct TExtractedSubqueries {
 // decorrelated: the subquery returns its correlation columns, grouped by them when
 // it aggregates, and is LEFT-joined onto `node` on them (Apply elimination). Where
 // a filter above rejects the NULL value, outer-join simplification turns either
-// join into an inner one.
+// join into an inner one. `truthOnly`: only whether `expr` is TRUE matters, as for
+// a WHERE or HAVING conjunct and a CASE WHEN condition.
 std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
     NQumir::NAst::TTypeFactory& types,
     NAst::TExprPtr expr,
     TRelation& node,
     TBuildContext& context,
-    TExtractedSubqueries& extracted)
+    TExtractedSubqueries& extracted,
+    bool truthOnly)
 {
     if (!expr) {
         return expr;
@@ -1989,6 +1989,17 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
             if (ColumnNames(plan->Plan).size() != 1) {
                 return std::unexpected(TError("IN subquery must return exactly one column"));
             }
+            // The marker gives FALSE for every miss, but IN is NULL for a miss whose
+            // operand or list holds a NULL, unless the list is empty. Where only TRUE
+            // matters, the marker is exact.
+            std::optional<TRelation> counted;
+            if (!truthOnly) {
+                auto shared = ShareNullableInList(types, scalar->Operand, node, *plan, context);
+                if (!shared) {
+                    return std::unexpected(shared.error());
+                }
+                counted = std::move(*shared);
+            }
             auto right = SubqueryOutputs(
                 types, node, std::move(*plan), {"__in_mark_" + std::to_string(extracted.Counter++) + "__"}, context);
             if (!right) {
@@ -2012,10 +2023,24 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
             }
             node = JoinRelations(types, std::move(node), std::move(*distinct), std::move(keys),
                 EJoinType::Left, std::move(residual));
-            // Replace `x IN (subquery)` with `!(qdb_is_null(marker))`.
-            return extract(NQumir::MakeIntrusive<NAst::TUnaryExpr>(
+            // `!(qdb_is_null(marker))` is TRUE exactly where IN is TRUE.
+            NAst::TExprPtr matched = NQumir::MakeIntrusive<NAst::TUnaryExpr>(
                 expr->Location, NAst::TOperator("!"),
-                Call(expr->Location, "qdb_is_null", { Ident(expr->Location, markName) })));
+                Call(expr->Location, "qdb_is_null", { Ident(expr->Location, markName) }));
+            if (!counted) {
+                return extract(std::move(matched));
+            }
+            auto decided = AttachInListFacts(types, node, std::move(*counted), scalar->Operand, context);
+            if (!decided) {
+                return std::unexpected(decided.error());
+            }
+            // CASE WHEN matched THEN TRUE WHEN the counts decide a miss THEN FALSE END.
+            auto miss = NQumir::MakeIntrusive<NAst::TIfExpr>(expr->Location,
+                Call(expr->Location, "qdb_is_true", { std::move(*decided) }),
+                NQumir::MakeIntrusive<NAst::TNumberExpr>(expr->Location, false, types),
+                Call(expr->Location, "qdb_sql_null", {}));
+            return extract(NQumir::MakeIntrusive<NAst::TIfExpr>(expr->Location, std::move(matched),
+                NQumir::MakeIntrusive<NAst::TNumberExpr>(expr->Location, true, types), std::move(miss)));
         }
         if (scalar->Form != NSql::TSubqueryExpr::EKind::Scalar) {
             return std::unexpected(TError(expr->Location,
@@ -2204,8 +2229,19 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
         node = JoinRelations(types, std::move(node), std::move(*right), {}, EJoinType::Left, nullptr);
         return extract(Ident(expr->Location, column));
     }
+    // Only TRUE matters in an operand of AND or OR at such a place, and in the
+    // argument of qdb_is_true (a CASE WHEN condition). `!`, comparisons and other
+    // calls tell FALSE from NULL.
+    bool childTruthOnly = false;
+    if (auto binary = NAst::TMaybeNode<NAst::TBinaryExpr>(expr)) {
+        const auto op = binary.Cast()->Operator;
+        childTruthOnly = truthOnly && (op == "&&"_op || op == "||"_op);
+    } else if (auto call = NAst::TMaybeNode<NAst::TCallExpr>(expr)) {
+        auto callee = NAst::TMaybeNode<NAst::TIdentExpr>(call.Cast()->Callee());
+        childTruthOnly = callee && callee.Cast()->Name == "qdb_is_true";
+    }
     for (auto& child : expr->MutableChildren()) {
-        auto rewritten = ExtractScalarSubqueries(types, child, node, context, extracted);
+        auto rewritten = ExtractScalarSubqueries(types, child, node, context, extracted, childTruthOnly);
         if (!rewritten) {
             return std::unexpected(rewritten.error());
         }
@@ -2246,7 +2282,7 @@ std::expected<void, TError> ExtractAggregateArgumentSubqueries(
     }
     if (IsAggregateCall(expr)) {
         for (auto& arg : NAst::TMaybeNode<NAst::TCallExpr>(expr).Cast()->Args()) {
-            auto rewritten = ExtractScalarSubqueries(types, arg, node, context, extracted);
+            auto rewritten = ExtractScalarSubqueries(types, arg, node, context, extracted, false);
             if (!rewritten) {
                 return std::unexpected(rewritten.error());
             }
@@ -2655,7 +2691,7 @@ std::expected<TRelation, TError> BuildSelect(
         [&](std::vector<TProjectionSpec>& projs, TRelation& n)
         -> std::expected<void, TError> {
         for (auto& p : projs) {
-            auto rewritten = ExtractScalarSubqueries(types, p.Expression, n, context, subqueries);
+            auto rewritten = ExtractScalarSubqueries(types, p.Expression, n, context, subqueries, false);
             if (!rewritten) {
                 return std::unexpected(rewritten.error());
             }
@@ -2705,7 +2741,7 @@ std::expected<TRelation, TError> BuildSelect(
                     }
                     // Unsupported EXISTS-OR shape: fall through to the residual path.
                 }
-                auto rewritten = ExtractScalarSubqueries(types, conjunct, node, context, subqueries);
+                auto rewritten = ExtractScalarSubqueries(types, conjunct, node, context, subqueries, true);
                 if (!rewritten) {
                     return std::unexpected(rewritten.error());
                 }
@@ -3067,7 +3103,7 @@ std::expected<TRelation, TError> BuildSelect(
         std::vector<NAst::TExprPtr> conjuncts;
         FlattenConjuncts(having, conjuncts);
         for (auto& conjunct : conjuncts) {
-            auto rewritten = ExtractScalarSubqueries(types, conjunct, node, context, subqueries);
+            auto rewritten = ExtractScalarSubqueries(types, conjunct, node, context, subqueries, true);
             if (!rewritten) {
                 return std::unexpected(rewritten.error());
             }

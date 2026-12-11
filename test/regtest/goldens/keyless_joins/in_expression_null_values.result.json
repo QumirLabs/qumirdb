@@ -1,0 +1,7 @@
+{
+  "schema": "<struct (id i64) (null_operand <named Nullable [bool]>) (null_in_list <named Nullable [bool]>) (empty_list <named Nullable [bool]>) (not_in_case i64)>",
+  "rows": [
+    ["1", true, false, true, "0"],
+    ["3", null, null, true, "0"]
+  ]
+}
