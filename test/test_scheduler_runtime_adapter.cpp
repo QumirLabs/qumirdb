@@ -2273,6 +2273,60 @@ TEST(SchedulerRuntimeAdapter, HashShuffleDropsBatchWithEmptySelection) {
     EXPECT_EQ(destroyCount.load(), 1);
 }
 
+namespace {
+
+int DroppingKernelCreates = 0;
+
+void* DroppingKernelCreate(const TKernelStatic* header) {
+    ++DroppingKernelCreates;
+    return const_cast<TKernelStatic*>(header);
+}
+
+// Keeps no rows: each batch moves into the owner record of an empty output.
+int64_t DroppingKernelExecute(void*, int64_t, TRowSet* input, TRowSet* output) {
+    if (!input) {
+        return KernelFinished;
+    }
+    auto* taken = static_cast<TRowSet*>(qdb_alloc(sizeof(TRowSet)));
+    *taken = *input;
+    input->Destroy = nullptr;
+    auto* owners = static_cast<int64_t*>(qdb_alloc(3 * sizeof(int64_t)));
+    owners[0] = 0;
+    owners[1] = 1;
+    owners[2] = reinterpret_cast<int64_t>(taken);
+    *output = {.Private = owners, .RefCount = 1};
+    return 0;
+}
+
+} // namespace
+
+TEST(SchedulerRuntimeAdapter, KernelTaskCreatesOnceAndReleasesAnEmptyOutput) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(1);
+    TOneToOneConnection output(1);
+    auto slot = std::make_shared<TKernelSlot>();
+    slot->Fns = {
+        reinterpret_cast<void*>(&DroppingKernelCreate),
+        reinterpret_cast<void*>(&DroppingKernelExecute),
+    };
+    DroppingKernelCreates = 0;
+    TKernelTask task(
+        std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
+        TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
+
+    EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
+    for (int batch = 0; batch < 2; ++batch) {
+        ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+        EXPECT_EQ(task.Execute(), ETaskResult::OK);
+        EXPECT_EQ(destroyCount.load(), batch + 1);
+    }
+    input.Finish(0);
+    EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
+    EXPECT_EQ(DroppingKernelCreates, 1);
+    TRowSet none;
+    EXPECT_EQ(output.Fetch(0, none), EFetchResult::FINISHED);
+}
+
 TEST(SchedulerRuntimeAdapter, HashShuffleTreatsFullSelectionAsNoSelection) {
     for (bool withSelection : {false, true}) {
         std::atomic<int> destroyCount = 0;

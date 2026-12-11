@@ -15,6 +15,7 @@
 #include <qdb/plan/types/nullable.h>
 
 #include "qumirdb_source_module.h"
+#include "stage_kernel_test_util.h"
 #include "test_types.h"
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
@@ -2693,11 +2694,10 @@ std::vector<int64_t>
 FilterRows(const NQumir::NAst::TTypePtr& type, TRowSet rowSet, const std::string& predicate) {
     auto schema = NQumir::NAst::TMaybeType<NQumir::NAst::TStructType>(type);
     EXPECT_TRUE(schema);
-    auto dispatch = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
+    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
         NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), *schema.Cast(), ParseExpr(predicate)));
-    std::vector<uint8_t> selection(rowSet.RowCount);
-    rowSet.Selection = selection.data();
-    dispatch(rowSet, nullptr);
+    rowSet.Selection = nullptr;
+    const auto selection = NTest::FilterSelection(kernel, rowSet);
     std::vector<int64_t> rows;
     for (int64_t row = 0; row < rowSet.RowCount; ++row) {
         if (selection[row] != 0) {

@@ -887,17 +887,6 @@ function copySelectionToMemory(arena, destPtr, selection, rowCount) {
   }
 }
 
-function ensureRowSetSelection(arena, layout, rowsetPtr, rowCount) {
-  const dv = arena.view();
-  const selectionOffset = rowsetPtr + layout.rowset.selection;
-  let selectionPtr = readPointer(dv, selectionOffset);
-  if (!selectionPtr) {
-    selectionPtr = arena.alloc(Math.max(rowCount, 1), 8);
-    writePointer(arena.view(), selectionOffset, selectionPtr);
-  }
-  return selectionPtr;
-}
-
 function aliasWasmRowSetDescriptor(arena, layout, rowSet) {
   const wasm = rowSet?.batch?.wasm;
   if (!wasm) {
@@ -932,54 +921,6 @@ function aliasWasmRowSetDescriptor(arena, layout, rowSet) {
   return {
     rowsetPtr,
     selectionPtr,
-    destroy: () => {
-      if (selectionPtr) {
-        arena.free(selectionPtr);
-      }
-      arena.free(columnsBase);
-      arena.free(rowsetPtr);
-    },
-  };
-}
-
-// Like aliasWasmRowSetDescriptor, but keeps only `kept` columns (in that order)
-// of the batch's wasm rowset — the wasm equivalent of MakeFilterSelectProcess for
-// filter column pruning. Column data stays in wasm (no JS .values needed); the
-// filter's output `selection` is copied verbatim.
-function narrowWasmRowSetDescriptor(arena, layout, batch, kept, selection) {
-  const wasm = batch?.wasm;
-  if (!wasm) {
-    return null;
-  }
-  assertLiveWasmRowSetHandle(wasm);
-  const rs = layout.rowset;
-  const col = layout.column;
-  const sourcePtr = wasm.rowsetPtr;
-  const sourceColumns = readPointer(arena.view(), sourcePtr + rs.columns);
-  const rowCount = Number(arena.view().getBigInt64(sourcePtr + rs.rowCount, true));
-  const columnsBase = arena.alloc(Math.max(kept.length, 1) * col.size, 8);
-  const rowsetPtr = arena.alloc(rs.size, 8);
-  const selectionPtr = selection ? arena.alloc(Math.max(rowCount, 1), 8) : 0;
-
-  // All allocations done; safe to take views.
-  const bytes = arena.bytes();
-  for (let o = 0; o < kept.length; ++o) {
-    const src = sourceColumns + kept[o] * col.size;
-    bytes.set(bytes.subarray(src, src + col.size), columnsBase + o * col.size);
-  }
-  const dv = arena.view();
-  new Uint8Array(arena.memory.buffer, rowsetPtr, rs.size).fill(0);
-  writePointer(dv, rowsetPtr + rs.columns, columnsBase);
-  dv.setBigInt64(rowsetPtr + rs.columnCount, BigInt(kept.length), true);
-  dv.setBigInt64(rowsetPtr + rs.rowCount, BigInt(rowCount), true);
-  if (selectionPtr) {
-    copySelectionToMemory(arena, selectionPtr, selection, rowCount);
-    writePointer(dv, rowsetPtr + rs.selection, selectionPtr);
-  }
-  return {
-    rowsetPtr,
-    selectionPtr,
-    rowCount,
     destroy: () => {
       if (selectionPtr) {
         arena.free(selectionPtr);
@@ -1952,77 +1893,6 @@ function marshalRowSet(arena, layout, columns, rowCount, wantSelection, selectio
   return { rowsetPtr, selectionPtr, columnsBase };
 }
 
-function reusableFilterWasm(rowSet, pinned) {
-  if (rowSet?.sharedView) {
-    return null;
-  }
-  const wasm = wasmRowSetForSelection(rowSet.batch, rowSet.selection);
-  return wasm && (wasm.pinned || !pinned) ? wasm : null;
-}
-
-// Run a filter kernel over `rowSet` (columns in source order). The kernel writes
-// the result selection into the rowset's Selection buffer; JS carries only the
-// pointer descriptor.
-export function runFilter(kernel, layout, rowSet, writer, options = {}) {
-  const pinned = options.pinned === true;
-  const { batch, selection } = rowSet;
-  const arena = kernel.holder.arena;
-  const wasm = reusableFilterWasm(rowSet, pinned);
-  let rowsetPtr;
-  let selectionPtr;
-  let destroy = null;
-  if (wasm) {
-    rowsetPtr = wasm.rowsetPtr;
-    selectionPtr = ensureRowSetSelection(arena, layout, rowsetPtr, batch.rowCount);
-    destroy = wasm.destroy || null;
-  } else if (rowSet.sharedView && batch.wasm) {
-    const alias = aliasWasmRowSetDescriptor(arena, layout, rowSet);
-    if (!alias) {
-      throw new Error('shared rowset view has no wasm descriptor');
-    }
-    rowsetPtr = alias.rowsetPtr;
-    selectionPtr = ensureRowSetSelection(arena, layout, rowsetPtr, batch.rowCount);
-    destroy = alias.destroy;
-  } else if (pinned) {
-    const marshalled = marshalRowSet(
-      arena, layout, batch.columns, batch.rowCount, true, selection);
-    rowsetPtr = marshalled.rowsetPtr;
-    selectionPtr = marshalled.selectionPtr;
-    destroy = () => freeMarshalledRowSet(arena, layout, rowsetPtr);
-  } else {
-    const written = writer.write(
-      batch.columns, batch.rowCount, true, selection);
-    rowsetPtr = written.rowsetPtr;
-    selectionPtr = written.selectionPtr;
-  }
-  // The kernel evaluates only the rows the input selects and writes the result
-  // into the rowset's Selection, which may be the very buffer the input
-  // selection lives in (a rowset reused from the previous filter). The input
-  // mask must not overlap the output, so the kernel reads a private copy.
-  let inputMaskPtr = 0;
-  if (selection) {
-    inputMaskPtr = arena.alloc(Math.max(batch.rowCount, 1), 8);
-    copySelectionToMemory(arena, inputMaskPtr, selection, batch.rowCount);
-  }
-  const releaseStringScratch = beginKernelStringScratch(kernel);
-  try {
-    kernel.fn(
-      toWasmPtr(rowsetPtr), toWasmPtr(0), toWasmPtr(kernel.regexHandles || 0),
-      toWasmPtr(inputMaskPtr));
-  } finally {
-    releaseStringScratch();
-    if (inputMaskPtr) {
-      arena.free(inputMaskPtr);
-    }
-  }
-  attachBatchWasm(batch, rowsetPtr, {
-    pinned: wasm ? wasm.pinned : pinned,
-    selectionPtr,
-    destroy,
-  });
-  return makeWasmSelection(arena, batch.rowCount, selectionPtr);
-}
-
 function stableProjectInput(rowSet, arena, layout) {
   const wasm = wasmRowSetForSelection(rowSet.batch, rowSet.selection);
   if (wasm?.pinned) {
@@ -2359,22 +2229,39 @@ function materializeWasmRowSet(arena, layout, output, rowsetPtr) {
   return batch;
 }
 
-// Frees a kernel-materialized rowset: walks the owners list stored in Private
-// (owners[0] = count, then one qdb_alloc'd pointer per buffer), frees each
-// buffer, then the owners array and the rowset shell. Values must already be
-// copied to JS (materializeWasmRowSet) — the wasm memory is dead afterward.
+// Frees a kernel-built rowset, as DestroyKernelOwnedRowSet natively: walks the
+// owner record stored in Private (owners[0] = count, then one qdb_alloc'd
+// pointer per buffer, then the count of taken inputs and their copies), frees
+// each buffer, releases each taken input, then frees the record and the rowset
+// shell. Values must already be copied to JS (materializeWasmRowSet) — the
+// wasm memory is dead afterward.
 function destroyKernelOwnedRowSet(state, rowsetPtr) {
   const free = (p) => state.arena.free(p);
   const dv = state.arena.view();
-  const ownersPtr = readPointer(dv, rowsetPtr + state.layout.rowset.private);
+  const rs = state.layout.rowset;
+  const ownersPtr = readPointer(dv, rowsetPtr + rs.private);
   if (ownersPtr) {
     const count = Number(dv.getBigInt64(ownersPtr, true));
     for (let i = 0; i < count; ++i) {
       free(readPointer(dv, ownersPtr + (i + 1) * 8));
     }
+    const inputsPtr = ownersPtr + (count + 1) * 8;
+    const taken = Number(dv.getBigInt64(inputsPtr, true));
+    for (let i = 0; i < taken; ++i) {
+      const inputPtr = readPointer(dv, inputsPtr + (i + 1) * 8);
+      releaseLentInput(state.lentInputs, readPointer(dv, inputPtr + rs.private));
+      free(inputPtr);
+    }
     free(ownersPtr);
   }
   free(rowsetPtr);
+}
+
+// Runs the release of a batch lent to a kernel (KernelTask.lend).
+function releaseLentInput(lentInputs, token) {
+  const release = lentInputs.get(token);
+  lentInputs.delete(token);
+  release();
 }
 
 // Materializes one output batch from a join/cross pair buffer. When downstream
@@ -3634,86 +3521,150 @@ class OneRowTask {
   }
 }
 
-class FilterTask {
+// Drives a stage kernel of the create/execute ABI with one input and one
+// output, as TKernelTask natively: feeds it every input batch, then null at the
+// end, and pushes each output batch it fills.
+class KernelTask {
   constructor(stage, layout, shared) {
     this.stage = stage;
     this.layout = layout;
     this.shared = shared;
-    this.writer = new RowSetWriter(shared.arena, layout);
     this.kernel = null;
+    this.run = null;
+    this.state = null;
     this.done = false;
     this.rows = 0;
+    shared.lentInputs ||= new Map();
+    shared.lentInputCount ||= 0;
+  }
+
+  async bind() {
+    const kernel = bindKernelRegexes(
+      await instantiateKernel(stageEntrypoint(this.stage, 'execute'), this.shared),
+      this.stage);
+    const arena = this.shared.arena;
+    const header = this.layout.kernelStatic;
+    const words = this.stage.static || [];
+    const wordsPtr = arena.alloc(Math.max(words.length, 1) * 8, 8);
+    const headerPtr = arena.alloc(header.size, 8);
+    const view = arena.view();
+    words.forEach((word, i) => view.setBigInt64(wordsPtr + i * 8, BigInt(word), true));
+    writePointer(view, headerPtr + header.regexes, kernel.regexHandles || 0);
+    // No string arena: string scratch is freed after every call.
+    writePointer(view, headerPtr + header.strings, 0);
+    writePointer(view, headerPtr + header.words, wordsPtr);
+    this.state = kernelExport(kernel, this.stage, 'create')(toWasmPtr(headerPtr));
+    this.run = kernelExport(kernel, this.stage, 'execute');
+    this.kernel = kernel;
+  }
+
+  // Lends a batch to the kernel as a fresh TRowSet descriptor whose Destroy
+  // and Private carry a release token, the JS form of a native Destroy: a
+  // kernel that keeps the batch moves them into its output's owner record.
+  lend(rowSet) {
+    const { arena } = this.shared;
+    const rs = this.layout.rowset;
+    const { batch, selection } = rowSet;
+    const releaseInput = takeRowSetRelease(rowSet);
+    let sourcePtr = batch.wasm?.pinned ? batch.wasm.rowsetPtr : 0;
+    let freeSource = null;
+    if (!sourcePtr) {
+      sourcePtr = marshalRowSet(
+        arena, this.layout, batch.columns, batch.rowCount, false).rowsetPtr;
+      freeSource = () => freeMarshalledRowSet(arena, this.layout, sourcePtr);
+    }
+    let selectionPtr = selectionPtrOf(selection);
+    let selectionCopy = 0;
+    if (selection && !selectionPtr) {
+      selectionCopy = arena.alloc(Math.max(batch.rowCount, 1), 8);
+      copySelectionToMemory(arena, selectionCopy, selection, batch.rowCount);
+      selectionPtr = selectionCopy;
+    }
+    const ptr = arena.alloc(rs.size, 8);
+    arena.bytes().copyWithin(ptr, sourcePtr, sourcePtr + rs.size);
+    const token = ++this.shared.lentInputCount;
+    this.shared.lentInputs.set(token, () => {
+      if (freeSource) {
+        freeSource();
+      }
+      if (releaseInput) {
+        releaseInput();
+      }
+    });
+    const view = arena.view();
+    writePointer(view, ptr + rs.selection, selectionPtr);
+    writePointer(view, ptr + rs.destroy, 1);
+    writePointer(view, ptr + rs.private, token);
+    return { ptr, selectionCopy, token };
+  }
+
+  // After the call: a batch the kernel did not keep is released now.
+  giveBack(lent) {
+    const { arena } = this.shared;
+    if (readPointer(arena.view(), lent.ptr + this.layout.rowset.destroy) !== 0) {
+      releaseLentInput(this.shared.lentInputs, lent.token);
+    }
+    if (lent.selectionCopy) {
+      arena.free(lent.selectionCopy);
+    }
+    arena.free(lent.ptr);
   }
 
   async execute() {
     if (this.done) return TaskResult.FINISHED;
     const input = this.node.inbound[0].connection;
-    const outEdge = this.node.outbound[0];
-    const output = outEdge.connection;
+    const output = this.node.outbound[0].connection;
     if (!output.canPush()) return TaskResult.BLOCKED_OUTPUT;
 
     const fetched = input.fetch();
     if (fetched.result === FetchResult.NO_DATA) return TaskResult.NEED_DATA;
-    if (fetched.result === FetchResult.FINISHED) {
+    if (!this.kernel) {
+      await this.bind();
+    }
+    const ended = fetched.result === FetchResult.FINISHED;
+    if (!ended) {
+      this.rows += fetched.rowSet.batch.rowCount;
+    }
+    const { arena } = this.shared;
+    const rs = this.layout.rowset;
+    const lent = ended ? null : this.lend(fetched.rowSet);
+    const outPtr = arena.alloc(rs.size, 8);
+    arena.bytes().fill(0, outPtr, outPtr + rs.size);
+    let status;
+    const releaseStringScratch = beginKernelStringScratch(this.kernel);
+    try {
+      status = Number(this.run(
+        this.state, 0n, toWasmPtr(lent ? lent.ptr : 0), toWasmPtr(outPtr)));
+    } finally {
+      releaseStringScratch();
+      if (lent) {
+        this.giveBack(lent);
+      }
+    }
+    const view = arena.view();
+    const rowCount = Number(view.getBigInt64(outPtr + rs.rowCount, true));
+    const owner = { arena, layout: this.layout, lentInputs: this.shared.lentInputs };
+    if (rowCount > 0) {
+      const selectionPtr = readPointer(view, outPtr + rs.selection);
+      const batch = { rowCount, columns: shapeColumns(this.stage.output) };
+      attachBatchWasm(batch, outPtr, {
+        pinned: true,
+        selectionPtr,
+        destroy: () => destroyKernelOwnedRowSet(owner, outPtr),
+      });
+      output.push({ batch, selection: makeWasmSelection(arena, rowCount, selectionPtr) });
+    } else {
+      // An output without rows still releases what its record owns.
+      destroyKernelOwnedRowSet(owner, outPtr);
+    }
+    if (status === -3) {
       output.finish();
       this.done = true;
       return TaskResult.FINISHED;
     }
-    if (!this.kernel) {
-      this.kernel = bindKernelRegexes(
-        await instantiateKernel(
-          stageEntrypoint(this.stage, 'filter'), this.shared),
-        this.stage);
+    if (status !== 0 || ended) {
+      throw new Error(`${stageLabel(this.stage)}: unsupported kernel status ${status}`);
     }
-    assertStreamingWasmEdge(outEdge);
-    const reusesInput = reusableFilterWasm(
-      fetched.rowSet, outEdge.persistent) !== null;
-    const releaseInput = reusesInput ? null : takeRowSetRelease(fetched.rowSet);
-    let selection = null;
-    try {
-      selection = runFilter(
-        this.kernel,
-        this.layout,
-        fetched.rowSet,
-        this.writer,
-        { pinned: outEdge.persistent });
-    } finally {
-      if (releaseInput) {
-        releaseInput();
-      }
-    }
-    this.rows += fetched.rowSet.batch.rowCount;
-    // Filter pruning (keptColumns) drops predicate-only columns so the layout
-    // matches what the kernels above were compiled for. Narrow the wasm rowset —
-    // column data stays in wasm (the JS .values may be absent) — mirroring
-    // MakeFilterSelectProcess. The narrowed descriptor owns only its own rowset/
-    // columns/selection allocations; the shared column data lives as long as the
-    // input batch, exactly as on the non-narrowed pass-through path.
-    let batch = fetched.rowSet.batch;
-    let outSelection = selection;
-    const kept = this.stage.keptColumns;
-    if (Array.isArray(kept)) {
-      const narrowed = narrowWasmRowSetDescriptor(
-        this.shared.arena, this.layout, batch, kept, selection);
-      batch = { ...batch };
-      if (Array.isArray(fetched.rowSet.batch.columns)) {
-        batch.columns = kept.map(i => fetched.rowSet.batch.columns[i]);
-      }
-      if (narrowed) {
-        // pinned: the narrowed rowset carries the data in wasm and has no JS
-        // .values, so it must be consumed directly, never re-marshalled.
-        attachBatchWasm(batch, narrowed.rowsetPtr, {
-          pinned: true,
-          selectionPtr: narrowed.selectionPtr,
-          destroy: narrowed.destroy,
-        });
-        outSelection = makeWasmSelection(
-          this.shared.arena, narrowed.rowCount, narrowed.selectionPtr);
-      } else {
-        delete batch.wasm;
-      }
-    }
-    output.push({ batch, selection: outSelection });
     return TaskResult.OK;
   }
 }
@@ -4791,7 +4742,7 @@ function taskNodeForStage(stage, layout, readSourceBatches, onProgress, shared) 
     return makeNode(new OneRowTask(stage, layout, shared), stageLabel(stage));
   }
   if (stage.kind === 'filter') {
-    return makeNode(new FilterTask(stage, layout, shared), stageLabel(stage));
+    return makeNode(new KernelTask(stage, layout, shared), stageLabel(stage));
   }
   if (stage.kind === 'project') {
     return makeNode(new ProjectTask(stage, layout, shared), stageLabel(stage));

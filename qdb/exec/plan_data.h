@@ -28,6 +28,19 @@ struct TFilterPlanData {
     }
 };
 
+// The words of a filter stage (KernelStatic.Words, kernel/state/filter.oz): the
+// count of kept input columns, -1 to keep all of them, then their indices.
+inline std::vector<int64_t> FilterStageWords(
+    const std::optional<std::vector<int32_t>>& keptInputColumns)
+{
+    if (!keptInputColumns) {
+        return {-1};
+    }
+    std::vector<int64_t> words{static_cast<int64_t>(keptInputColumns->size())};
+    words.insert(words.end(), keptInputColumns->begin(), keptInputColumns->end());
+    return words;
+}
+
 // One output column: either a zero-copy reference to an input column (ident
 // projection) or a computed column filled by the project kernel.
 struct TProjectColumn {

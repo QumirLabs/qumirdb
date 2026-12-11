@@ -102,7 +102,6 @@ TOperatorKernelSpec BuildFilterKernelSpec(
     const NKernel::TAnnotationContext& annotation,
     const NQumir::NAst::TStructType& inputType,
     const NQumir::NAst::TExprPtr& predicate,
-    std::string entrypointName = "<kernel>",
     TRuntimeContext* runtimeContext = nullptr);
 
 TOperatorKernelSpec BuildProjectKernelSpec(

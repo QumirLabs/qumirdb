@@ -31,8 +31,8 @@ late-binds every copy of the dispatch, including those already captured in
 per-partition scheduler states.
 
 Kernels per operator:
-- filter / project: one kernel, one entry (`<kernel>` / `<project>`), with
-  `Storage` holding the literal strings the AST points into.
+- filter / project: one kernel, with `Storage` holding the literal strings the
+  AST points into.
 - sort: generated sort/top-sort programs, with resolved key metadata for
   execution and export.
 - aggregate: one program with `agg_dispatch` and `agg_finish_rowset` for

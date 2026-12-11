@@ -82,8 +82,28 @@
       "id": 3,
       "kind": "filter",
       "label": "filter (< |l.v| |r.w|)",
+      "output": [
+        {
+          "name": "k",
+          "nullable": false,
+          "type": "i64"
+        },
+        {
+          "name": "v",
+          "nullable": false,
+          "type": "i64"
+        },
+        {
+          "name": "w",
+          "nullable": false,
+          "type": "i64"
+        }
+      ],
       "predicate": "(< |l.v| |r.w|)",
-      "stageId": 5
+      "stageId": 5,
+      "static": [
+        -1
+      ]
     },
     {
       "entrypoints": {},

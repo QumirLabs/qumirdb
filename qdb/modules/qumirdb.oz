@@ -46,6 +46,14 @@
     (Private <ptr i64>)
     (RefCount i64)>)
 
+  ;; The host's header of the static bytes of a stage kernel (TKernelStatic):
+  ;; the query's regex handle table, the task's string arena and the stage's
+  ;; words from the plan.
+  (type KernelStatic <struct
+    (Regexes <ptr <ptr i8>>)
+    (Strings <ptr i8>)
+    (Words <ptr i64>)>)
+
   (type HashTable <struct
     (Keys <ptr u8>)
     (Ctrl <ptr u8>)

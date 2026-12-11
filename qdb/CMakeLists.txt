@@ -96,7 +96,6 @@ add_library(qumirdb
     kernel/image.cpp
     exec/instrumentation/operator.cpp
     scheduler/instrumentation/task.cpp
-    exec/filter_exec.cpp
     exec/project_exec.cpp
     exec/aggregate_exec.cpp
     exec/join_exec.cpp
@@ -170,6 +169,7 @@ install(DIRECTORY
     kernel/aggregation
     kernel/join
     kernel/sort
+    kernel/state
     DESTINATION ${QDB_MODULES_DIR}
     COMPONENT engine
     FILES_MATCHING PATTERN "*.oz")

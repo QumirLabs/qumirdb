@@ -248,7 +248,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // TColumn grows to 56 bytes with the dictionary of a DictString column.
 // qumirdb.oz gains qdb_dict_hash and qdb_dict_eq; aggregate keys read DictString codes.
 // join_rows.oz: jr_match_chain decides a key match by the residual (jr_residual).
-constexpr const char* KernelLibVersion = "76";
+// filter.oz builds the filter view; owner records end with the taken inputs.
+constexpr const char* KernelLibVersion = "77";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -2190,7 +2191,7 @@ TRuntimeFilterKernel TKernelCompiler::CompileRuntimeFilter() {
     return {.Slot = kernel.Slot, .Kernel = kernel.Index};
 }
 
-TKernelCompiler::TFilterDispatch TKernelCompiler::CompileFilter(
+TStageKernel TKernelCompiler::CompileFilter(
     const NKernel::TOperatorKernelSpec& spec)
 {
     auto& types = *Types_;
@@ -2228,25 +2229,16 @@ TKernelCompiler::TFilterDispatch TKernelCompiler::CompileFilter(
     }
     PrintKernelAst(Diagnostics_, "filter", *kernelAst);
 
-    auto kernel = EmitKernel(
-        "filter", {"<kernel>"}, std::move(*kernelAst));
+    std::vector<TExprPtr> program;
+    AppendKernelLibrary(*Annotation_.Modules, program, "state", "filter.oz", "CompileFilter");
+    for (auto& stmt : TMaybeNode<TBlockExpr>(*kernelAst).Cast()->Stmts) {
+        program.push_back(std::move(stmt));
+    }
+    auto kernel = EmitKernel("filter", {"filter_create", "filter_execute"},
+        NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(program)));
     FinishKernelDiagnostics(Diagnostics_);
 
-    return {
-        .Slot = kernel.Slot,
-        .Runtime = RuntimeContext_,
-        .Kernel = kernel.Index,
-    };
-}
-
-void TKernelCompiler::TFilterDispatch::operator()(
-    TRowSet& rowSet, const uint8_t* inputSelection) const
-{
-    using TFilterFn = void(*)(void*, void*, void**, const uint8_t*);
-    TStringArena arena;
-    Slot->Call<TFilterFn>(0,
-        &rowSet, &arena, Runtime ? Runtime->Regexes.Handles() : nullptr,
-        inputSelection);
+    return {.Slot = kernel.Slot, .Kernel = kernel.Index};
 }
 
 TKernelCompiler::TProjectDispatch TKernelCompiler::CompileProject(

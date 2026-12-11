@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "mock_source.h"
+#include "stage_kernel_test_util.h"
 #include "test_types.h"
 
 #include <qdb/exec/aggregate_exec.h>
@@ -105,13 +106,10 @@ NKernel::TOperatorKernelSpec FilterSpec()
     return NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), KeyValueType(), Parse("(&& (> v 2) (!= k 4))"));
 }
 
-std::vector<uint8_t> RunFilter(TKernelCompiler::TFilterDispatch& dispatch)
+std::vector<uint8_t> RunFilter(const TStageKernel& kernel)
 {
     TKeyValueBatch batch{.Keys = {1, 2, 3, 4, 5}, .Values = {5, 1, 3, 9, 2}};
-    std::vector<uint8_t> selection(batch.Keys.size());
-    auto rowSet = batch.RowSet(selection.data());
-    dispatch(rowSet, nullptr);
-    return selection;
+    return NTest::FilterSelection(kernel, batch.RowSet());
 }
 
 NKernel::TOperatorKernelSpec ProjectSpec()
@@ -455,19 +453,19 @@ TEST(KernelImage, FilterRoundTrip)
 
     std::vector<TGeneratedKernel> kernels;
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
-    auto dispatch = compiler.CompileFilter(FilterSpec());
+    auto kernel = compiler.CompileFilter(FilterSpec());
     NKernel::TQueryModules modules(TestTypes(), TestModuleBase());
     const auto bytes = SerializeKernelImage(CompileKernelImage(kernels, modules));
     ASSERT_EQ(kernels.size(), 1u);
-    EXPECT_EQ(kernels[dispatch.Kernel].Slot, dispatch.Slot);
+    EXPECT_EQ(kernels[kernel.Kernel].Slot, kernel.Slot);
     // Load through the recorded kernel index, as a deserialized graph would.
     std::vector<std::shared_ptr<TKernelSlot>> slots(kernels.size());
-    slots[dispatch.Kernel] = dispatch.Slot;
+    slots[kernel.Kernel] = kernel.Slot;
     LoadKernelImage(DeserializeKernelImage(bytes), slots);
 
-    EXPECT_EQ(dispatch.Slot->Runner, nullptr);
-    EXPECT_EQ(RunFilter(dispatch), RunFilter(expected));
-    EXPECT_EQ(RunFilter(dispatch), (std::vector<uint8_t>{0xff, 0, 0xff, 0, 0}));
+    EXPECT_EQ(kernel.Slot->Runner, nullptr);
+    EXPECT_EQ(RunFilter(kernel), RunFilter(expected));
+    EXPECT_EQ(RunFilter(kernel), (std::vector<uint8_t>{0xff, 0, 0xff, 0, 0}));
 }
 
 TEST(KernelImage, FilterDispatchRecordsKernelIndex)

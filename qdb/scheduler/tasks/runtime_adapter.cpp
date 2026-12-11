@@ -1,5 +1,8 @@
 #include <qdb/scheduler/tasks/runtime_adapter.h>
 
+#include <qdb/exec/kernel_rowset.h>
+#include <qdb/exec/runtime_context.h>
+
 #include <qdb/scheduler/graph.h>
 #include <qdb/scheduler/instrumentation/task.h>
 
@@ -749,6 +752,79 @@ const std::shared_ptr<const TUnaryCode>& TUnaryTask::Code() const {
 
 const std::shared_ptr<void>& TUnaryTask::State() const {
     return State_;
+}
+
+TKernelTask::TKernelTask(
+    std::shared_ptr<const TKernelCode> code, TInputPort input, TOutputPort output)
+    : Code_(std::move(code))
+    , Static_{
+          .Regexes = Code_->Runtime ? Code_->Runtime->Regexes.Handles() : nullptr,
+          .Strings = &Strings_,
+          .Words = Code_->Words.data(),
+      }
+    , Input_(input)
+    , Output_(output)
+{}
+
+TKernelTask::~TKernelTask() {
+    if (HasPending_) {
+        Release(&Pending_);
+    }
+}
+
+ETaskResult TKernelTask::Execute() {
+    if (HasPending_) {
+        if (!Output_.Push(std::move(Pending_))) {
+            return ETaskResult::BLOCKED_OUTPUT;
+        }
+        HasPending_ = false;
+        if (Finished_) {
+            Output_.Finish();
+            return ETaskResult::FINISHED;
+        }
+    } else if (Finished_) {
+        return ETaskResult::FINISHED;
+    }
+    if (!Output_.CanPush()) {
+        return ETaskResult::BLOCKED_OUTPUT;
+    }
+    TRowSet input = {};
+    const auto fetch = Input_.Fetch(input);
+    if (fetch == EFetchResult::NO_DATA) {
+        return ETaskResult::NEED_DATA;
+    }
+    // The input is lent for the call: a kernel that keeps it moves it out, and
+    // this release becomes a no-op. A throwing kernel still releases it.
+    std::unique_ptr<TRowSet, void (*)(TRowSet*)> lent(
+        fetch == EFetchResult::OK ? &input : nullptr, Release);
+    if (!State_) {
+        State_ = Code_->Slot->Call<TKernelCreateFn>(0, &Static_);
+    }
+    TRowSet output = {};
+    const int64_t status = Code_->Slot->Call<TKernelExecuteFn>(
+        1, State_, int64_t{0}, lent.get(), &output);
+    lent.reset();
+    if (status == KernelFinished) {
+        Finished_ = true;
+    } else if (status != 0 || fetch != EFetchResult::OK) {
+        throw std::logic_error("kernel task: unsupported kernel status " + std::to_string(status));
+    }
+    if (output.RowCount > 0 || output.Private) {
+        AdoptKernelOwnedRowSet(output);
+        if (output.RowCount == 0) {
+            // An output without rows still releases what its record owns.
+            Release(&output);
+        } else if (!Output_.Push(std::move(output))) {
+            Pending_ = output;
+            HasPending_ = true;
+            return ETaskResult::BLOCKED_OUTPUT;
+        }
+    }
+    if (Finished_) {
+        Output_.Finish();
+        return ETaskResult::FINISHED;
+    }
+    return ETaskResult::OK;
 }
 
 TSinkTask::TSinkTask(
@@ -1569,6 +1645,11 @@ void TUnaryTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
     setup.Output(Output_);
 }
 
+void TKernelTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
+    setup.Input(Input_);
+    setup.Output(Output_);
+}
+
 void TSinkTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
     setup.Input(Input_);
 }
@@ -1626,6 +1707,10 @@ bool TRuntimeFilterBuildTask::RebindPort(const TPortRebind& rebind) {
 }
 
 bool TUnaryTask::RebindPort(const TPortRebind& rebind) {
+    return rebind.Apply(Input_) || rebind.Apply(Output_);
+}
+
+bool TKernelTask::RebindPort(const TPortRebind& rebind) {
     return rebind.Apply(Input_) || rebind.Apply(Output_);
 }
 

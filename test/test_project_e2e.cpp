@@ -7,9 +7,9 @@
 #include <qumir/parser/type.h>
 
 #include "plan_runner.h"
+#include "stage_kernel_test_util.h"
 #include "test_types.h"
 #include "test_util.h"
-#include <qdb/exec/filter_exec.h>
 #include <qdb/exec/planner_helpers.h>
 #include <qdb/exec/project_exec.h>
 #include <qdb/plan/ops/filter.h>
@@ -160,11 +160,9 @@ struct TTwoColumns {
     }
 };
 
-// The values of the rows a process leaves selected, column by column.
-std::vector<std::vector<int64_t>> RunProcess(const TUnaryStreamProcess& process, TRowSet batch)
+// The values of the rows a batch selects, column by column; releases the batch.
+std::vector<std::vector<int64_t>> SelectedRows(TRowSet batch)
 {
-    TUnaryStreamingKernelState state;
-    process(batch, state);
     std::vector<std::vector<int64_t>> rows;
     for (int64_t row = 0; row < batch.RowCount; ++row) {
         if (batch.Selection && !batch.Selection[row]) {
@@ -177,6 +175,21 @@ std::vector<std::vector<int64_t>> RunProcess(const TUnaryStreamProcess& process,
     }
     Release(&batch);
     return rows;
+}
+
+std::vector<std::vector<int64_t>> RunProcess(const TUnaryStreamProcess& process, TRowSet batch)
+{
+    TUnaryStreamingKernelState state;
+    process(batch, state);
+    return SelectedRows(batch);
+}
+
+// The rows of the view a filter stage kernel makes from plan data and its slot.
+std::vector<std::vector<int64_t>> RunFilter(
+    const TGeneratedKernel& kernel, const TFilterPlanData& plan, TRowSet batch)
+{
+    return SelectedRows(NTest::ExecuteStageKernel(
+        {.Slot = kernel.Slot}, batch, FilterStageWords(plan.KeptInputColumns)));
 }
 
 } // namespace
@@ -198,10 +211,7 @@ TEST(ProjectE2E, FilterRebuildsFromPlanDataAndSlot) {
     EXPECT_EQ(built.Plan.Kernel, 0u);
     EXPECT_TRUE(built.Plan.KeptInputColumns);
 
-    const auto& kernel = kernels[built.Plan.Kernel];
-    auto rebuilt = MakeFilterProcess(built.Plan, {
-        .Slot = kernel.Slot, .Runtime = kernel.RuntimeContext});
-    EXPECT_EQ(RunProcess(rebuilt, data.Batch()),
+    EXPECT_EQ(RunFilter(kernels[built.Plan.Kernel], built.Plan, data.Batch()),
         (std::vector<std::vector<int64_t>>{{20}, {30}}));
 }
 
@@ -239,10 +249,7 @@ TEST(ProjectE2E, FilterKeepAllRebuildsFromPlanDataAndSlot) {
     ASSERT_EQ(kernels.size(), 1u);
     EXPECT_FALSE(built.Plan.KeptInputColumns);
 
-    const auto& kernel = kernels[built.Plan.Kernel];
-    auto rebuilt = MakeFilterProcess(built.Plan, {
-        .Slot = kernel.Slot, .Runtime = kernel.RuntimeContext});
-    EXPECT_EQ(RunProcess(rebuilt, data.Batch()),
+    EXPECT_EQ(RunFilter(kernels[built.Plan.Kernel], built.Plan, data.Batch()),
         (std::vector<std::vector<int64_t>>{{3, 20}, {5, 30}}));
 }
 

@@ -1,6 +1,5 @@
 #include <qdb/exec/planner_helpers.h>
 #include <qdb/exec/runtime_context.h>
-#include <qdb/exec/filter_exec.h>
 #include <qdb/exec/sort_key_ops.h>
 #include <qdb/io/row_layouts.h>
 #include <qdb/plan/ops/aggregate.h>
@@ -603,14 +602,14 @@ TFilterPlan BuildFilterPlan(
     }
 
     auto spec = NKernel::BuildFilterKernelSpec(
-        types, options.Annotation, *inputStruct, filter.Predicate(), "<kernel>",
+        types, options.Annotation, *inputStruct, filter.Predicate(),
         options.RuntimeContext.get());
     TKernelCompiler compiler(std::move(options));
-    auto dispatch = compiler.CompileFilter(spec);
+    auto kernel = compiler.CompileFilter(spec);
 
     auto columnPlan = BuildFilterColumnPlan(types, filter, inputType);
     TFilterPlanData data{
-        .Kernel = dispatch.Kernel,
+        .Kernel = kernel.Kernel,
         .KeptInputColumns = std::move(columnPlan.KeptInputColumns),
     };
     return {

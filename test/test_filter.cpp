@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <qdb/io/io.h>
-#include <qdb/exec/filter_exec.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/spec.h>
 #include <qdb/plan/types/nullable.h>
@@ -19,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "stage_kernel_test_util.h"
 #include "test_types.h"
 
 namespace {
@@ -65,18 +65,16 @@ std::array<uint8_t, 4> RunStringLiteralFilter(
         (literalFirst ? binary->Left() : binary->Right()) = std::move(cast);
     }
 
-    auto dispatch = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
+    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
         NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), inputType, predicate));
-    std::array<uint8_t, 4> selection{};
     TRowSet rowSet{
         .Columns = columns.data(),
         .ColumnCount = static_cast<int64_t>(columns.size()),
-        .RowCount = static_cast<int64_t>(selection.size()),
-        .Selection = selection.data(),
+        .RowCount = 4,
         .RefCount = 1,
     };
-    dispatch(rowSet, nullptr);
-    return selection;
+    const auto selection = NTest::FilterSelection(kernel, rowSet);
+    return {selection[0], selection[1], selection[2], selection[3]};
 }
 
 std::array<uint8_t, 6> RunNullableIntegerFilter(
@@ -96,18 +94,17 @@ std::array<uint8_t, 6> RunNullableIntegerFilter(
         {"left", MakeNullableType(TestTypes(), TestTypes().MakeInteger())},
         {"right", MakeNullableType(TestTypes(), TestTypes().MakeInteger())},
     });
-    auto dispatch = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
+    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
         NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
             inputType, ParsePredicate(predicateSource)));
-    std::array<uint8_t, 6> selection{};
     TRowSet rowSet{
         .Columns = columns.data(),
         .ColumnCount = static_cast<int64_t>(columns.size()),
-        .RowCount = static_cast<int64_t>(selection.size()),
-        .Selection = selection.data(),
+        .RowCount = 6,
         .RefCount = 1,
     };
-    dispatch(rowSet, nullptr);
+    std::array<uint8_t, 6> selection{};
+    std::ranges::copy(NTest::FilterSelection(kernel, rowSet), selection.begin());
     return selection;
 }
 
@@ -132,8 +129,8 @@ protected:
             valueType = MakeNullableType(TestTypes(), valueType);
         }
         const auto& inputType = *TestTypes().MakeStruct({{"value", valueType}});
-        auto process = MakeFilterProcess({}, TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
-            NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), inputType, ParsePredicate(predicate))));
+        auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
+            NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), inputType, ParsePredicate(predicate)));
         TRowSet rowSet{
             .Columns = &column,
             .ColumnCount = 1,
@@ -141,13 +138,10 @@ protected:
             .Selection = selection.empty() ? nullptr : selection.data(),
             .RefCount = 1,
         };
-        TUnaryStreamingKernelState state;
-        process(rowSet, state);
         std::vector<bool> kept;
-        for (int64_t row = 0; row < rowSet.RowCount; ++row) {
-            kept.push_back(rowSet.Selection[row] != 0);
+        for (const auto selected : NTest::FilterSelection(kernel, rowSet)) {
+            kept.push_back(selected != 0);
         }
-        Release(&rowSet);
         return kept;
     }
 };
@@ -197,19 +191,18 @@ TEST(FilterKernel, ClearsOutputOfRejectedRows) {
     const auto& inputType = *TestTypes().MakeStruct({
         {"value", TestTypes().Make<TStringType>()},
     });
-    auto dispatch = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
+    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
         NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
             inputType, ParsePredicate("(== value \"same\")")));
-    const std::array<uint8_t, 4> inputSelection = {0, 1, 0xff, 0};
-    std::array<uint8_t, 4> selection = {7, 7, 7, 7};
+    std::array<uint8_t, 4> inputSelection = {0, 1, 0xff, 0};
     TRowSet rowSet{
         .Columns = &column,
         .ColumnCount = 1,
-        .RowCount = static_cast<int64_t>(selection.size()),
-        .Selection = selection.data(),
+        .RowCount = 4,
+        .Selection = inputSelection.data(),
         .RefCount = 1,
     };
-    dispatch(rowSet, inputSelection.data());
+    const auto selection = NTest::FilterSelection(kernel, rowSet);
 
     EXPECT_EQ(selection[0], 0);
     EXPECT_NE(selection[1], 0);
@@ -244,18 +237,16 @@ TEST(FilterKernel, ComparesStringColumnsWithoutMutatingLogicalPredicate) {
         auto predicate = ParsePredicate(
             "(" + std::string(op) + " left right)");
         const std::string logical = NCore::PrintAst(predicate);
-        auto dispatch = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
+        auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
             NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), inputType, predicate));
-        std::array<uint8_t, 4> selection{};
         TRowSet rowSet{
             .Columns = columns.data(),
             .ColumnCount = static_cast<int64_t>(columns.size()),
-            .RowCount = static_cast<int64_t>(selection.size()),
-            .Selection = selection.data(),
+            .RowCount = 4,
             .RefCount = 1,
         };
-        dispatch(rowSet, nullptr);
-        EXPECT_EQ(selection, expected) << op;
+        EXPECT_EQ(NTest::FilterSelection(kernel, rowSet),
+            std::vector<uint8_t>(expected.begin(), expected.end())) << op;
         EXPECT_EQ(NCore::PrintAst(predicate), logical) << op;
     }
 }
@@ -305,19 +296,16 @@ TEST(FilterKernel, StringViewLiteralKeepsItsLength) {
 
     std::ostringstream diagnostics;
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Diagnostics = &diagnostics});
-    auto dispatch = compiler.CompileFilter(
+    auto kernel = compiler.CompileFilter(
         NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), inputType, predicate));
-    std::array<uint8_t, 4> selection{};
     TRowSet rowSet{
         .Columns = columns.data(),
         .ColumnCount = static_cast<int64_t>(columns.size()),
-        .RowCount = static_cast<int64_t>(selection.size()),
-        .Selection = selection.data(),
+        .RowCount = 4,
         .RefCount = 1,
     };
-    dispatch(rowSet, nullptr);
 
-    EXPECT_EQ(selection, (std::array<uint8_t, 4>{0, 0xff, 0, 0}));
+    EXPECT_EQ(NTest::FilterSelection(kernel, rowSet), (std::vector<uint8_t>{0, 0xff, 0, 0}));
     EXPECT_NE(diagnostics.str().find("qdb_sv_from_ptr"), std::string::npos);
 }
 
@@ -340,9 +328,8 @@ TEST(FilterKernel, PreservesInputSelectionAndPrecomputedHashes) {
     const auto& inputType = *TestTypes().MakeStruct({
         {"value", TestTypes().MakeInteger(TIntegerType::I64)},
     });
-    auto dispatch = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
+    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
         NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), inputType, ParsePredicate("(> value 0)")));
-    auto process = MakeFilterProcess({}, std::move(dispatch));
     TRowSet rowSet{
         .Columns = &column,
         .ColumnCount = 1,
@@ -351,13 +338,12 @@ TEST(FilterKernel, PreservesInputSelectionAndPrecomputedHashes) {
         .Hash = hashes.data(),
         .RefCount = 1,
     };
-    TUnaryStreamingKernelState state;
-    process(rowSet, state);
+    auto view = NTest::ExecuteStageKernel(kernel, rowSet);
     EXPECT_EQ((std::array<uint8_t, 3>{
-        rowSet.Selection[0], rowSet.Selection[1], rowSet.Selection[2]}),
+        view.Selection[0], view.Selection[1], view.Selection[2]}),
         (std::array<uint8_t, 3>{0xff, 0, 0}));
-    EXPECT_EQ(rowSet.Hash, hashes.data());
-    Release(&rowSet);
+    EXPECT_EQ(view.Hash, hashes.data());
+    Release(&view);
 }
 
 TEST(FilterKernel, InListHoistsNullableLhsGuard) {
@@ -397,19 +383,15 @@ TEST(FilterKernel, CompilesFromKernelSpec) {
     });
     auto spec = NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
         inputType, ParsePredicate("(> value 1)"));
-    auto dispatch = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(spec);
-    std::array<uint8_t, 4> selection{};
+    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(spec);
     TRowSet rowSet{
         .Columns = columns.data(),
         .ColumnCount = static_cast<int64_t>(columns.size()),
-        .RowCount = static_cast<int64_t>(selection.size()),
-        .Selection = selection.data(),
+        .RowCount = 4,
         .RefCount = 1,
     };
 
-    dispatch(rowSet, nullptr);
-
-    EXPECT_EQ(selection, (std::array<uint8_t, 4>{0, 0, 0xff, 0xff}));
+    EXPECT_EQ(NTest::FilterSelection(kernel, rowSet), (std::vector<uint8_t>{0, 0, 0xff, 0xff}));
 }
 
 TEST(FilterKernel, SkipsThreeValuedLogicForNonNullablePredicate) {
@@ -419,9 +401,9 @@ TEST(FilterKernel, SkipsThreeValuedLogicForNonNullablePredicate) {
     });
     std::ostringstream diagnostics;
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Diagnostics = &diagnostics});
-    auto dispatch = compiler.CompileFilter(NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
+    auto kernel = compiler.CompileFilter(NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
         inputType, ParsePredicate("(== plain 1)")));
-    ASSERT_NE(dispatch.Slot, nullptr);
+    ASSERT_NE(kernel.Slot, nullptr);
     EXPECT_EQ(diagnostics.str().find("qdb_sql_bool_"), std::string::npos);
     EXPECT_EQ(diagnostics.str().find("filter_truth_state"), std::string::npos);
 }

@@ -116,12 +116,12 @@ NQumir::NAst::TExprPtr KernelParamIdent(
     NQumir::NAst::TTypeFactory& types, const std::string& name, NQumir::TLocation loc);
 bool IsKernelParamIdent(const NQumir::NAst::TIdentExpr& ident);
 
-// Builds a vectorized filter kernel that takes (ref TRowSet) directly.
+// Builds the filter stage of the kernel ABI: filter_create and filter_execute
+// over the library of kernel/state/filter.oz, and the predicate loop
+// void filter_rows(rowSet, selection, arena, regexHandles), which writes the
+// mask of the rows of rowSet that pass into selection. A row outside
+// rowSet.Selection (null = every row) gets 0 and its columns are not read.
 // fieldIndices maps each field name to its index in TRowSet.Columns.
-// Signature: void <kernel>(rowSet, arena, regexHandles, inputSelection).
-// rowSet.Selection is the output mask and inputSelection the mask the batch
-// arrived with (null = every row); the two must not overlap. A row outside
-// inputSelection gets 0 and its columns are not read.
 NQumir::NAst::TExprPtr GenFilterKernelAst(
     NQumir::NAst::TTypeFactory& types,
     NQumir::NAst::TExprPtr predicate,

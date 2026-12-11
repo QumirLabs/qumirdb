@@ -20,10 +20,34 @@ struct TFunction;
 } // namespace NIR
 } // namespace NQumir
 
+class TStringArena;
+
 namespace NQdb {
 
 class TRuntimeContext;
+struct TRowSet;
 struct TVmProgram;
+
+// The host's header of the static bytes of a stage kernel; KernelStatic in
+// qumirdb.oz and the exported browser layout mirror it.
+struct TKernelStatic {
+    void** Regexes;
+    TStringArena* Strings;
+    // The stage's words from the plan.
+    const int64_t* Words;
+};
+static_assert(sizeof(TKernelStatic) == 24);
+
+// The stage kernel ABI (#298). Entry 0 creates the state, opaque to the host,
+// from the static bytes; entry 1 consumes one batch of an input port (null at
+// its end) and may fill the output. A status >= 0 asks for a batch of that
+// port; KernelFinished ends the stage. An output with an owner record (Private)
+// owns it even without rows; the host releases such an output at once. No
+// kernel has a destroy entry yet: the state lives in the task heap, which the
+// query frees.
+inline constexpr int64_t KernelFinished = -3;
+using TKernelCreateFn = void* (*)(const TKernelStatic* header);
+using TKernelExecuteFn = int64_t (*)(void* state, int64_t port, TRowSet* input, TRowSet* output);
 
 // Kernel ABI: arguments are pointers, integers up to 64 bits or bool; the
 // result is void, an integer or bool.
