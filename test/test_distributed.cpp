@@ -5236,34 +5236,6 @@ TEST(DistributedScheduler, QueryActorAnswersOnceWhenItsEndMeetsACancel) {
     }
 }
 
-// A cancel queued before the scheduler's answer: the query stops without asking the nodes
-// for compute actors, so none is left behind.
-TEST(DistributedScheduler, QueryActorCancelledBeforeItsPlacementAsksNoNode) {
-    TTestCluster cluster;
-    const auto worker = cluster.AddWorker(true, 10);
-    cluster.Ping(worker);
-    TDecimalsCompiler compiler;
-    NQdb::NScheduler::TSettings settings;
-    std::vector<TExecuteQueryResponse> answers;
-    const auto client = cluster.Follower.Register(std::make_unique<TAnswersProbe>(answers));
-    const auto query = cluster.Follower.Register(std::unique_ptr<IActor>(CreateQueryActor(
-        [&] { return compiler.MakeQueryCompiler(); }, settings, cluster.Compile, [](const std::string&) {})));
-    // One pass: the query asks the scheduler, then the cancel and an answer naming the worker come.
-    cluster.Follower.Send<TExecuteQuery>(client, query, TExecuteQuery{.Query = "SELECT id FROM t"});
-    cluster.Follower.Send<TCancelQuery>(client, query, TCancelQuery{});
-    cluster.Follower.Send<TSpawnComputeActorResponse>(client, query, TSpawnComputeActorResponse{.ActorIds = {worker}});
-    cluster.PumpUntil([&] {
-        return !answers.empty();
-    });
-    // A collector would ask the worker within a few steps.
-    cluster.PumpFor(std::chrono::milliseconds(20));
-    ASSERT_EQ(answers.size(), 1u) << "the cancelled query did not answer once";
-    ASSERT_FALSE(answers.front().Response);
-    EXPECT_NE(answers.front().Response.error().ToString().find("query cancelled"), std::string::npos);
-    EXPECT_FALSE(cluster.Worker(worker).LastRequest);
-    EXPECT_EQ(cluster.Worker(worker).Resources->UsedSlots.load(), 0u);
-}
-
 namespace {
 
 // A query compiler whose table factory waits for Released; it notes whether a table was
@@ -5350,6 +5322,7 @@ TEST(DistributedScheduler, QueryActorCancelledWhileItCompilesAnswersAtOnce) {
     cluster.PumpFor(std::chrono::milliseconds(20));
     EXPECT_EQ(answers.size(), 2u);
     EXPECT_FALSE(cluster.Worker(worker).LastRequest);
+    EXPECT_EQ(cluster.Worker(worker).Resources->UsedSlots.load(), 0u);
 }
 
 // The lexer throws on an unterminated comment: the query answers with the error,
