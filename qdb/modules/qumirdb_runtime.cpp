@@ -2,6 +2,8 @@
 #include <qdb/kernel/execution_context.h>
 #include <qdb/utils/regex.h>
 
+#include <qumir/error.h>
+
 #define XXH_INLINE_ALL
 #include <arrow/vendored/xxhash.h>
 
@@ -542,7 +544,7 @@ bool qdb_try_parse_date(qdb_string_view date, int32_t* days) {
 int32_t qdb_sql_date(qdb_string_view date) {
     int32_t days = 0;
     if (!qdb_try_parse_date(date, &days) && !NQdb::DeferRowError()) {
-        throw std::invalid_argument("invalid input syntax for type date: \"" +
+        throw NQumir::TError("invalid input syntax for type date: \"" +
             std::string(reinterpret_cast<const char*>(date.Data), static_cast<size_t>(date.Size)) + "\"");
     }
     return days;
@@ -597,7 +599,7 @@ static int32_t ParseIntervalAmount(qdb_string_view amount) {
         throw std::overflow_error("interval field value out of range");
     }
     if (ec != std::errc() || end != text.data() + text.size()) {
-        throw std::invalid_argument("invalid input syntax for interval amount");
+        throw NQumir::TError("invalid input syntax for interval amount");
     }
     return n;
 }
