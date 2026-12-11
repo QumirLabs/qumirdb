@@ -313,6 +313,15 @@ std::vector<int> FileColumnIndexes(
     return indices;
 }
 
+// An I/O failure stays a runtime error; anything else means the file is not valid Parquet.
+[[noreturn]] void ThrowOpenFailure(const arrow::Status& status)
+{
+    if (status.IsIOError()) {
+        throw std::runtime_error(status.ToString());
+    }
+    throw NQumir::TError(status.ToString());
+}
+
 } // namespace
 
 void TParquetFileData::Open()
@@ -340,17 +349,17 @@ void TParquetFileData::Open()
         ->properties(arrowProps)
         ->Open(infile, parquet::ReaderProperties(GetMemoryPool()));
     if (!status.ok()) {
-        throw std::runtime_error(status.ToString());
+        ThrowOpenFailure(status);
     }
     auto fileReaderResult = builder.Build();
     if (!fileReaderResult.ok()) {
-        throw std::runtime_error(fileReaderResult.status().ToString());
+        ThrowOpenFailure(fileReaderResult.status());
     }
     FileReader = std::move(*fileReaderResult);
 
     auto schemaStatus = FileReader->GetSchema(&FileSchema);
     if (!schemaStatus.ok()) {
-        throw std::runtime_error(schemaStatus.ToString());
+        ThrowOpenFailure(schemaStatus);
     }
     FileNames.reserve(FileSchema->num_fields());
     for (const auto& field : FileSchema->fields()) {
