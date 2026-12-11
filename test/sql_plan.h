@@ -24,7 +24,7 @@ inline std::expected<TOperatorPtr, NQumir::TError> TryBuildSqlPlan(
 {
     std::istringstream input{std::string(sql)};
     NSql::TTokenStream tokens(input);
-    NSql::TParser parser(TestTypes(), DefaultMaxNesting);
+    NSql::TParser parser(TestTypes(), TestMaxNesting);
     auto parsed = parser.Parse(tokens);
     if (!parsed) {
         return std::unexpected(parsed.error());

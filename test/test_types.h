@@ -23,13 +23,17 @@ inline const std::shared_ptr<NQumir::NAst::TTypeFactory>& SharedTestTypes() {
     return types;
 }
 
+// Tests run on the main thread's 8 MB stack on every platform, so they use the
+// Linux limit; the smaller macOS default is sized for qdbd's 512 KB compile thread.
+inline constexpr size_t TestMaxNesting = 256;
+
 inline NQumir::NAst::TTypeFactory& TestTypes() {
     return *SharedTestTypes();
 }
 
 // A new annotation context over the test factory, without an external catalog.
 inline NKernel::TAnnotationContext TestAnnotation() {
-    return NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), nullptr, DefaultMaxNesting);
+    return NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), nullptr, TestMaxNesting);
 }
 
 } // namespace NQdb
