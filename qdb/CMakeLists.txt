@@ -150,6 +150,27 @@ target_link_libraries(qumirdb PUBLIC
     ${CMAKE_DL_LIBS}
 )
 
+# The kernel/state libraries are host code on the native path: qumirc compiles them
+# with LLVM -O3 whatever backend the query JIT uses, and native kernels call them as
+# extern functions. Wasm kernels still compile them in.
+file(GLOB QDB_STATE_LIBRARIES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/*.oz)
+set(QDB_STATE_OBJECTS)
+foreach(library IN LISTS QDB_STATE_LIBRARIES)
+    get_filename_component(name ${library} NAME_WE)
+    set(object ${CMAKE_CURRENT_BINARY_DIR}/kernel_state_${name}.o)
+    add_custom_command(
+        OUTPUT ${object}
+        COMMAND qumirc --core -c -O3 --module-path ${CMAKE_CURRENT_SOURCE_DIR}/modules ${library} -o ${object}
+        DEPENDS qumirc ${library} ${CMAKE_CURRENT_SOURCE_DIR}/modules/qumirdb.oz
+        COMMENT "Compiling kernel/state/${name}.oz"
+        VERBATIM)
+    list(APPEND QDB_STATE_OBJECTS ${object})
+endforeach()
+add_library(qumirdb_state STATIC ${QDB_STATE_OBJECTS})
+set_target_properties(qumirdb_state PROPERTIES LINKER_LANGUAGE CXX)
+# Nothing in the binary references these functions: only the JIT looks them up.
+target_link_libraries(qumirdb PUBLIC "$<LINK_LIBRARY:WHOLE_ARCHIVE,qumirdb_state>")
+
 # Modules and kernel libraries written in oz are read at kernel compile time,
 # so they ship next to the binaries that use them.
 install(FILES

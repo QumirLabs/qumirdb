@@ -15,6 +15,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <string_view>
 
 namespace NQdb::NKernel {
 
@@ -120,7 +121,15 @@ TModuleBase::TModuleBase() {
         Modules_.emplace(file, std::move(module));
     }
     for (const auto& [kind, name] : KernelLibraryFiles) {
-        KernelLibraries_.emplace(std::pair(kind, name), ParseFunctionLibrary(*Types_, ReadKernel(kind, name)));
+        auto library = ParseFunctionLibrary(*Types_, ReadKernel(kind, name));
+        if (library && std::string_view(kind) == "state") {
+            for (const auto& stmt : *library) {
+                if (auto fun = NQumir::NAst::TMaybeNode<NQumir::NAst::TFunDecl>(stmt)) {
+                    AotFunctions_.insert(fun.Cast()->Name);
+                }
+            }
+        }
+        KernelLibraries_.emplace(std::pair(kind, name), std::move(library));
     }
     Types_->Freeze();
 }
@@ -153,6 +162,10 @@ std::expected<const std::vector<NQumir::NAst::TExprPtr>*, NQumir::TError> TModul
     return &*it->second;
 }
 
+const std::unordered_set<std::string>& TModuleBase::AotFunctions() const {
+    return AotFunctions_;
+}
+
 std::shared_ptr<NQumir::NAst::TTypeFactory> MakeQueryTypes(const TModuleBase& base) {
     return std::make_shared<NQumir::NAst::TTypeFactory>(base.Types());
 }
@@ -181,6 +194,10 @@ std::expected<std::monostate, NQumir::TError> TQueryModules::Load(
         return std::unexpected(loaded.error());
     }
     return std::monostate{};
+}
+
+const std::unordered_set<std::string>& TQueryModules::AotFunctions() const {
+    return Base_->AotFunctions();
 }
 
 std::expected<std::vector<NQumir::NAst::TExprPtr>, NQumir::TError> TQueryModules::KernelLibrary(

@@ -104,6 +104,7 @@ void FinalizeKernels(
         return;
     }
 
+    DeclareAotFunctions(storage->Program, annotation.Modules->AotFunctions());
     auto options = KernelRunnerOptions();
     options.CoreInput = !(externalCatalog && externalCatalog->HasKumirModules());
     options.NativeCode = true;

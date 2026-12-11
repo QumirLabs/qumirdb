@@ -100,6 +100,7 @@ TKernelImage CompileKernelImage(
         return false;
     });
     auto fused = BuildFusedProgram(dedup.Unique);
+    DeclareAotFunctions(fused.Program, modules.AotFunctions());
 
     auto options = KernelRunnerOptions();
     options.NativeCode = true;

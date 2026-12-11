@@ -1,4 +1,6 @@
 (block
+  (use qumirdb)
+
   ;; The filter stage of the kernel ABI (#298). Its words (KernelStatic.Words):
   ;; the number of kept input columns, -1 to keep all of them, then their
   ;; indices.
@@ -14,10 +16,6 @@
        ((var header <ref KernelStatic>)
         (var input <ref TRowSet>)
         (var output <ref TRowSet>)) -> <ptr u8>
-    ;; Inline: an automatic import would spend the cached JIT's inlining budget
-    ;; (4096 instructions per query, qumir CollectInlineDefinitions) that later
-    ;; row-join and aggregate kernels need: q39 +7%, q78 +4% at TPC-DS SF10.
-    (attrs inline)
     (block
       (var words = (field header Words))
       (var n = (field input RowCount))
@@ -61,8 +59,6 @@
   ;; Moves input into the owner record of output, its view, once the predicate
   ;; has run: the host's release of input becomes a no-op.
   (fun qdb_filter_take ((var input <ref TRowSet>) (var output <ref TRowSet>))
-    ;; Inline for the budget, as qdb_filter_view.
-    (attrs inline)
     (block
       ;; 64 is sizeof(TRowSet), as above.
       (var taken = (cast (call qdb_alloc 64) <ptr TRowSet>))
