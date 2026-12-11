@@ -669,7 +669,7 @@ void TTopSortProcessor::Add(TRowSet& batch)
         if (kept <= 0 || static_cast<size_t>(kept) > selectedRows) {
             Release(&batch);
             batch = {};
-            throw std::logic_error("heap top-K kernel failed");
+            throw std::runtime_error("heap top-K kernel failed");
         }
         selectedRows = static_cast<size_t>(kept);
         sortInput = false;
@@ -706,7 +706,7 @@ void TTopSortProcessor::Add(TRowSet& batch)
     if (produced < 0) {
         Release(&batch);
         batch = {};
-        throw std::logic_error("top-sort kernel update failed");
+        throw std::runtime_error("top-sort kernel update failed");
     }
     if (produced > 0) {
         AdoptKernelOwnedRowSet(next);

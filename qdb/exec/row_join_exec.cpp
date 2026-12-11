@@ -85,7 +85,7 @@ void TRowJoinProcessor::EnsureInit() {
         || (Kernels_.KeepsNullKeyRows
             && !Dispatch(ERowJoinKernelOp::Init, &none, NullKeyArena_)))
     {
-        throw std::logic_error("row join initialization failed");
+        throw std::runtime_error("row join initialization failed");
     }
 }
 
@@ -108,7 +108,7 @@ bool TRowJoinProcessor::EmitProbedMatches(TRowSet& rowSet) {
     const int64_t produced = Kernels_.Materialize(
         &PairBuffer_, &Probed_, ProbedCursor_, RowJoinOutputBatchRows, &out);
     if (produced <= 0) {
-        throw std::logic_error("row join materialize failed");
+        throw std::runtime_error("row join materialize failed");
     }
     AdoptKernelOwnedRowSet(out);
     ProbedCursor_ += produced;
@@ -132,7 +132,7 @@ bool TRowJoinProcessor::PullBuildBatch(const TFetch& build) {
     if (fetch == EJoinFetchResult::FINISHED) {
         TRowSet none{};
         if (!Dispatch(ERowJoinKernelOp::Build, &none)) {
-            throw std::logic_error("row join table build failed");
+            throw std::runtime_error("row join table build failed");
         }
         BuildDone_ = true;
         ObserveInstrumentation();
@@ -143,7 +143,7 @@ bool TRowJoinProcessor::PullBuildBatch(const TFetch& build) {
             && !Dispatch(ERowJoinKernelOp::AppendNullKeys, &batch, NullKeyArena_)))
     {
         Release(&batch);
-        throw std::logic_error("row join append failed");
+        throw std::runtime_error("row join append failed");
     }
     if (Kernels_.RetainsBuildBatches) {
         if (Instrumentation_) {
@@ -182,7 +182,7 @@ bool TRowJoinProcessor::PullProbeBatch(const TFetch& probe) {
 void TRowJoinProcessor::ProbeBatch(TRowSet& batch) {
     if (!Dispatch(ERowJoinKernelOp::Probe, &batch)) {
         Release(&batch);
-        throw std::logic_error("row join probe failed");
+        throw std::runtime_error("row join probe failed");
     }
     if (PairBuffer_.Count == 0) {
         Release(&batch);
@@ -219,7 +219,7 @@ EJoinProcessorResult TRowJoinProcessor::Finish(TRowSet& output) {
             || (Kernels_.KeepsNullKeyRows
                 && !Dispatch(ERowJoinKernelOp::EmitByMark, &none, NullKeyArena_)))
         {
-            throw std::logic_error("row join emit by mark failed");
+            throw std::runtime_error("row join emit by mark failed");
         }
         MarksEmitted_ = true;
     }
@@ -230,7 +230,7 @@ EJoinProcessorResult TRowJoinProcessor::Finish(TRowSet& output) {
     const int64_t produced = Kernels_.Materialize(
         &PairBuffer_, &none, EmitCursor_, RowJoinOutputBatchRows, &out);
     if (produced <= 0) {
-        throw std::logic_error("row join materialize failed");
+        throw std::runtime_error("row join materialize failed");
     }
     AdoptKernelOwnedRowSet(out);
     EmitCursor_ += produced;

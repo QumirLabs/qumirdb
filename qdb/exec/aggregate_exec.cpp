@@ -141,7 +141,7 @@ void TAggregateProcessor::EnsureInit()
     if (!initialized
         || (SeedGroup_ && Dispatch(Kernels_, table, nullptr, *SeedGroup_, EAggregateKernelOp::SeedGroup) == 0))
     {
-        throw std::logic_error("aggregate initialization failed");
+        throw std::runtime_error("aggregate initialization failed");
     }
     Initialized_ = true;
     // Both only set a field; the constructor checked that the kernel serves them.
@@ -176,7 +176,7 @@ void TAggregateProcessor::Add(TRowSet& rowSet)
     }
     EnsureInit();
     if (Dispatch(Kernels_, HashTable_.data(), &rowSet, 0, EAggregateKernelOp::Update) < 0) {
-        throw std::logic_error("aggregate update failed");
+        throw std::runtime_error("aggregate update failed");
     }
     if (Instrumentation_) {
         Instrumentation_->ObserveHash(
