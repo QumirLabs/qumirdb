@@ -162,10 +162,12 @@ void FinalizeKernels(
         for (size_t i = 0; i < fusedEntrypoints.size(); ++i) {
             auto it = fns.find(fusedEntrypoints[i]);
             if (it == fns.end() || !it->second) {
-                throw std::runtime_error(
-                    "kernel '" + unique[u]->Name + "' entry '" +
-                    unique[u]->Entrypoints[i] + "' compilation failed: " +
-                    (compiled ? std::string() : std::string(compiled.error().what())));
+                const std::string failure = "kernel '" + unique[u]->Name + "' entry '" +
+                    unique[u]->Entrypoints[i] + "' compilation failed: ";
+                if (!compiled) {
+                    throw NQumir::TError(failure + compiled.error().what());
+                }
+                throw std::logic_error(failure);
             }
             uniqueFns[u][i] = it->second;
         }
