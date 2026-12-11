@@ -118,7 +118,7 @@ TEST_F(SchedulerRuntimeFilter, MissingFilterPublicationFailsInExecute) {
     EXPECT_EQ(code->AuxInput->Poll(), EAuxInputStatus::Failed);
     EXPECT_FALSE(consumer.WantsInput(dependency));
     EXPECT_TRUE(consumer.TryNotifyDependency());
-    EXPECT_THROW(consumer.Execute(), std::runtime_error);
+    EXPECT_THROW(consumer.Execute(), std::logic_error);
 }
 
 TRuntimeFilterPartial KeyPartial(const IRuntimeFilterProducer& producer, uint64_t key) {
@@ -1537,7 +1537,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleTaskFailsOnAPartitionRoutedNowhere) {
     try {
         task.Execute();
         FAIL() << "the shuffle routed a row of partition 1";
-    } catch (const std::runtime_error& e) {
+    } catch (const std::logic_error& e) {
         EXPECT_NE(std::string(e.what()).find("partition 1, which it routes nowhere"), std::string::npos) << e.what();
     }
     EXPECT_EQ(destroyCount.load(std::memory_order_relaxed), 1);
@@ -3030,7 +3030,7 @@ TEST(SchedulerRuntimeAdapter, CteSourceAppendsEachBatchToItsSegment) {
     auto received = std::make_shared<TCteReceived>();
     source.BindCode(CteReceivedCode(), received);
     received->Batches.emplace_back(2, TRowSet{.RowCount = 1});
-    EXPECT_THROW(source.Execute(), std::runtime_error);
+    EXPECT_THROW(source.Execute(), std::logic_error);
 }
 
 // Three writers deal their batches over three segments, as producer lanes do,

@@ -705,7 +705,7 @@ TEST(ExecPlanBuilder, RejectsDuplicateRuntimeFilterProducerIds) {
     outer->MutableRuntimeFilter() = TRuntimeFilterSpec{
         .Id = 7, .BuildSide = EJoinFilterSide::Right};
     EXPECT_THROW(NScheduler::LowerPlanToGraph(plan, SharedTestTypes(), SingleSettings(), nullptr, TestAnnotation()),
-        std::runtime_error);
+        std::logic_error);
 }
 
 TEST(ExecPlanBuilder, SingleAndMultiCollapseUnionLanes) {

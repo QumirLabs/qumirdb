@@ -38,7 +38,7 @@ EFetchResult FetchCompletion(TInputPort& port) {
     const auto result = port.Fetch(rowSet);
     if (result == EFetchResult::OK) {
         Release(&rowSet);
-        throw std::runtime_error("cte spool: a completion connection carried a rowset");
+        throw std::logic_error("cte spool: a completion connection carried a rowset");
     }
     return result;
 }
@@ -376,7 +376,7 @@ ETaskResult TCteSourceTask::Execute() {
             case ETaskResult::OK:
                 if (segment >= Spool_->SegmentCount()) {
                     Release(&rowSet);
-                    throw std::runtime_error("cte source: a batch of segment " + std::to_string(segment)
+                    throw std::logic_error("cte source: a batch of segment " + std::to_string(segment)
                         + " for a spool of " + std::to_string(Spool_->SegmentCount()));
                 }
                 Spool_->Append(segment, rowSet);

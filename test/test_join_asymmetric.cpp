@@ -796,7 +796,7 @@ TEST(AttachRuntimeFilters, RejectsResidualSemiManualFilter) {
     ASSERT_TRUE(join.has_value());
     static_cast<TJoinOperator&>(**join).MutableRuntimeFilter() =
         TRuntimeFilterSpec{.Id = 7, .BuildSide = EJoinFilterSide::Right};
-    EXPECT_THROW(PlaceRuntimeFilterConsumers(*join), std::runtime_error);
+    EXPECT_THROW(PlaceRuntimeFilterConsumers(*join), std::logic_error);
 }
 
 TEST(AttachRuntimeFilters, ClearsOrphanConsumerBindings) {
