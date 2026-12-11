@@ -63,6 +63,9 @@ struct TTaskEdge {
 // A root has no rowset output; Graphs() lists the roots of each subgraph.
 bool IsRoot(const TTaskNode& node);
 
+// The rowset input of a task that reads a broadcast, else null.
+const TTaskEdge* BroadcastInput(const TTaskNode& node);
+
 // Retires a finished node and closes its input lanes (IConnection::Close). A
 // producer that is not a root and whose consumers are all retired is abandoned
 // and retired the same way, and so on upstream: nobody needs its output. A

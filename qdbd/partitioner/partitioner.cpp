@@ -37,6 +37,11 @@ bool PublishesRowJoinTable(const TTaskEdge& edge) {
     return dynamic_cast<const TRowJoinBuildTask*>(edge.Src->Task);
 }
 
+// The input broadcast of a row join build task: replicas read its other lanes.
+bool FeedsRowJoinTable(const TTaskEdge& edge) {
+    return dynamic_cast<const TRowJoinBuildTask*>(edge.Dst->Task);
+}
+
 } // namespace
 
 TPartitioner::TPartitioner(const TSealedTaskGraph& graph, int partitions)
@@ -170,8 +175,7 @@ void TPartitioner::Partition(const std::vector<TTaskEdge*>& cuts) {
 // build task there, which reads a new lane of the build's input broadcast: a
 // node's probe lanes read only a table built on that node.
 void TPartitioner::PlanReplicaSplit(std::vector<TTaskEdge*> edges) {
-    const auto& build = *edges.front()->Src;
-    const auto& input = *build.Inbound.front();
+    const auto& input = *BroadcastInput(*edges.front()->Src);
     auto connection = std::make_unique<TOneToOneConnection>(
         static_cast<const TBroadcastConnection*>(input.Connection)->Capacity());
     const auto layouts = input.Connection->RowLayouts();
@@ -334,8 +338,11 @@ void TPartitioner::Color() {
                     if (it == Colors_.end()) {
                         continue;
                     }
-                    // A build task joins a probe lane of its table; the others read replicas.
-                    if (CarriesDictionaryCodes(*edge->Connection) || PublishesRowJoinTable(*edge)) {
+                    // A build task joins a probe lane of its table, and its input broadcast
+                    // joins it: each replica on another node costs one transfer.
+                    if (CarriesDictionaryCodes(*edge->Connection) || PublishesRowJoinTable(*edge)
+                        || FeedsRowJoinTable(*edge))
+                    {
                         color = it->second;
                         pinned = true;
                         break;

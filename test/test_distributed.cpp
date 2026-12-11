@@ -5483,6 +5483,9 @@ TEST(DistributedScheduler, QueryActorRunsSharedBuildsOnEveryNode) {
              std::string(JoinSql) + " ORDER BY a.id",
              std::string("SELECT a.id, a.d9, b.s FROM t a LEFT JOIN (SELECT id, s FROM t WHERE id % 4 = 0) b "
                  "ON a.id = b.id ORDER BY a.id"),
+             // An anti join whose build side holds a NULL: no row qualifies.
+             std::string("SELECT id FROM t WHERE id NOT IN "
+                 "(SELECT CASE WHEN id = 3 THEN NULL ELSE id + 1000 END FROM t WHERE id % 50 = 3) ORDER BY id"),
          }) {
         SCOPED_TRACE(sql);
         auto settings = cluster.Settings;
@@ -5492,8 +5495,12 @@ TEST(DistributedScheduler, QueryActorRunsSharedBuildsOnEveryNode) {
         AttachRemoteSink(lowered);
         TPartitioner partitioner(Unwrap(lowered.Graph->Seal()), 2);
         partitioner.Do();
-        ApplySplit(lowered, partitioner.TakePlan());
+        const auto split = ApplySplit(lowered, partitioner.TakePlan());
         EXPECT_EQ(SharedTableBuilds(ExtractFragmentSpecs(lowered)), 2u);
+        // The build's input broadcast stays with it: each replica reads one transfer from it.
+        EXPECT_TRUE(std::ranges::none_of(split.Cuts(), [](const TCut& cut) {
+            return cut.SinkColor == cut.SourceColor;
+        }));
         ASSERT_NO_FATAL_FAILURE(cluster.ExpectRowsOfLocalRun(compiler, sql, 4, cluster.Settings));
     }
 }

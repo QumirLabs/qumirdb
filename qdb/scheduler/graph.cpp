@@ -95,14 +95,6 @@ TTaskNode& AddRelay(
     return relay;
 }
 
-// The rowset input of a task that reads a broadcast, else null.
-const TTaskEdge* BroadcastInput(const TTaskNode& node) {
-    const auto it = std::ranges::find_if(node.Inbound, [](const TTaskEdge* edge) {
-        return IsRowsetEdge(edge) && edge->Connection->Kind() == EConnectionKind::Broadcast;
-    });
-    return it == node.Inbound.end() ? nullptr : *it;
-}
-
 // Replaces the split's edges, all from Src, by producer -> sink through a new
 // lane of Src's input broadcast, source -> replica and replica -> each Dst.
 // The replica takes Src's lane in the cut edges' connections.
@@ -354,6 +346,13 @@ void ReleaseInputs(const TTaskNode& node, const std::function<void(TTaskNode&)>&
 }
 
 } // namespace
+
+const TTaskEdge* BroadcastInput(const TTaskNode& node) {
+    const auto it = std::ranges::find_if(node.Inbound, [](const TTaskEdge* edge) {
+        return IsRowsetEdge(edge) && edge->Connection->Kind() == EConnectionKind::Broadcast;
+    });
+    return it == node.Inbound.end() ? nullptr : *it;
+}
 
 bool IsRoot(const TTaskNode& node) {
     return std::ranges::none_of(node.Outbound, IsRowsetEdge);
