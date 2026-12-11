@@ -829,7 +829,7 @@ std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>> ParseTableColumns(
 {
     auto* columns = table.getArray("columns");
     if (!columns) {
-        throw std::runtime_error("dataset table is missing columns array");
+        throw NQumir::TError("dataset table is missing columns array");
     }
 
     std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>> out;
@@ -837,12 +837,12 @@ std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>> ParseTableColumns(
     for (const auto& columnValue : *columns) {
         const auto* column = columnValue.getAsObject();
         if (!column) {
-            throw std::runtime_error("dataset column must be an object");
+            throw NQumir::TError("dataset column must be an object");
         }
         auto name = column->getString("name");
         auto type = column->getString("type");
         if (!name || !type) {
-            throw std::runtime_error("dataset column must have name and type");
+            throw NQumir::TError("dataset column must have name and type");
         }
         out.emplace_back(std::string(*name), NQdb::ParseTypeText(types, *type));
     }
@@ -893,23 +893,23 @@ TCatalog ParseCatalog(NQumir::NAst::TTypeFactory& types, const llvm::json::Objec
     const auto* datasetValue = root.get("dataset");
     const auto* dataset = datasetValue ? datasetValue->getAsObject() : nullptr;
     if (!dataset) {
-        throw std::runtime_error("request is missing dataset object");
+        throw NQumir::TError("request is missing dataset object");
     }
 
     auto* tables = dataset->getArray("tables");
     if (!tables) {
-        throw std::runtime_error("dataset is missing tables array");
+        throw NQumir::TError("dataset is missing tables array");
     }
 
     TCatalog catalog;
     for (const auto& tableValue : *tables) {
         const auto* table = tableValue.getAsObject();
         if (!table) {
-            throw std::runtime_error("dataset table must be an object");
+            throw NQumir::TError("dataset table must be an object");
         }
         auto name = table->getString("name");
         if (!name) {
-            throw std::runtime_error("dataset table must have name");
+            throw NQumir::TError("dataset table must have name");
         }
         catalog.Sources.emplace(
             std::string(*name),
@@ -928,7 +928,7 @@ NQdb::NScheduler::EExecutionMode ParseSchedulerMode(std::string_view mode) {
     if (mode == "threaded") {
         return NQdb::NScheduler::EExecutionMode::ThreadedScheduler;
     }
-    throw std::runtime_error("unknown scheduler mode: " + std::string(mode));
+    throw NQumir::TError("unknown scheduler mode: " + std::string(mode));
 }
 
 std::string SchedulerModeName(NQdb::NScheduler::EExecutionMode mode) {
@@ -2944,13 +2944,13 @@ llvm::json::Object BuildBundle(
         const auto sealed = lowered.Graph->Seal();
         if (!sealed) {
             typedExecPlan.reset();
-            throw std::runtime_error(sealed.error().what());
+            throw std::logic_error(sealed.error().what());
         }
         // The browser runs one result: the attached sink must be the only root.
         const auto graphs = sealed->Graphs();
         if (graphs.front().size() != 1) {
             typedExecPlan.reset();
-            throw std::runtime_error("exported task graph must have one root, the sink");
+            throw std::logic_error("exported task graph must have one root, the sink");
         }
 
         // Wasm finalization: ast artifacts always, wasm in embed mode.

@@ -412,7 +412,7 @@ void ForEachPort(TBody& body, TInput&& input, TOutput&& output)
 TConnectionSpec ExtractConnection(const IConnection& connection)
 {
     if (!dynamic_cast<const TLocalConnection*>(&connection)) {
-        throw std::runtime_error("ExtractGraphSpec supports local connections only");
+        throw std::logic_error("ExtractGraphSpec supports local connections only");
     }
     TConnectionSpec spec{
         .Kind = connection.Kind(),
@@ -682,7 +682,7 @@ void AppendRuntimeFilterBindings(
         const auto& filter = filters[i];
         auto binding = factory.Create(filter.Id, filter.ProducerCount, filter.BloomBytes, context.Runtime);
         if (!binding.Producer || !binding.Probe) {
-            throw std::runtime_error("runtime filter binding factory returned an incomplete binding");
+            throw std::logic_error("runtime filter binding factory returned an incomplete binding");
         }
         context.RuntimeFilterBindings.push_back(std::move(binding));
     }
@@ -805,7 +805,7 @@ std::unique_ptr<TTaskGraph> MaterializeGraph(
 TGraphSpec ExtractGraphSpec(const TTaskGraph& graph, std::vector<TNodeSpec> nodes)
 {
     if (nodes.size() != graph.Nodes().size()) {
-        throw std::runtime_error("ExtractGraphSpec needs one node record per graph node");
+        throw std::logic_error("ExtractGraphSpec needs one node record per graph node");
     }
     TGraphSpec spec;
     spec.Nodes = std::move(nodes);
@@ -833,7 +833,7 @@ TGraphSpec ExtractGraphSpec(const TTaskGraph& graph, std::vector<TNodeSpec> node
         if (edge->Connection) {
             edgeSpec.Connection = connectionIds.at(edge->Connection);
         } else if (edge->Kind != ETaskEdgeKind::Dependency) {
-            throw std::runtime_error("a rowset edge needs a connection");
+            throw std::logic_error("a rowset edge needs a connection");
         }
         spec.Edges.push_back(edgeSpec);
     }

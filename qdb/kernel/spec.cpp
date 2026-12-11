@@ -66,16 +66,16 @@ void LowerRegexCalls(
         return;
     }
     if (call.Cast()->Args().size() != 3) {
-        throw std::runtime_error("REGEXP_REPLACE expects 3 arguments");
+        throw NQumir::TError("REGEXP_REPLACE expects 3 arguments");
     }
     const auto* pattern = StringLiteral(call.Cast()->Args()[1]);
     const auto* replacement = StringLiteral(call.Cast()->Args()[2]);
     if (!pattern || !replacement) {
-        throw std::runtime_error(
+        throw NQumir::TError(
             "REGEXP_REPLACE pattern and replacement must be constant strings");
     }
     if (!registry) {
-        throw std::runtime_error("REGEXP_REPLACE has no query regex registry");
+        throw std::logic_error("REGEXP_REPLACE has no query regex registry");
     }
 
     const size_t id = registry->Register(pattern->Value, replacement->Value);
@@ -130,7 +130,7 @@ void RejectRegexCall(
     std::string_view kernel)
 {
     if (ContainsRegexCall(expr)) {
-        throw std::runtime_error(
+        throw NQumir::TError(
             "REGEXP_REPLACE is not supported directly in " +
             std::string(kernel) +
             " kernels; materialize it in a project first");

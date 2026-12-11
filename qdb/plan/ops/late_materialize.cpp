@@ -76,11 +76,11 @@ TSourceOperator& ResolveLateMaterializationSource(const TLateMaterializeOperator
     std::vector<TSourceOperator*> sources;
     CollectInputSources(late.Input(), sources);
     if (sources.size() != 1) {
-        throw std::runtime_error(
+        throw std::logic_error(
             "late materialize requires exactly one input source");
     }
     if (!sources.front()->GetTable()->MakeLookupSource()) {
-        throw std::runtime_error(
+        throw std::logic_error(
             "late materialize source does not support physical row lookup");
     }
     return *sources.front();

@@ -449,7 +449,7 @@ ETaskResult TRuntimeFilterTask::Execute() {
         case EAuxInputStatus::NeedProducer:
         case EAuxInputStatus::Waiting: return ETaskResult::NEED_DATA;
         case EAuxInputStatus::Failed:
-            throw std::runtime_error(
+            throw std::logic_error(
                 "auxiliary producers finished without publishing input");
     }
 
@@ -474,7 +474,7 @@ ETaskResult TRuntimeFilterTask::Execute() {
 
     if (!Prepared_) {
         if (!Code_->Probe || !Code_->Hash) {
-            throw std::runtime_error("runtime filter consumer is not bound");
+            throw std::logic_error("runtime filter consumer is not bound");
         }
         if (!ProbeState_) {
             ProbeState_ = Code_->Probe->CreateProbeState();
@@ -1267,7 +1267,7 @@ void THashShuffleTask::RouteRows(const TRowSet& input, std::span<const uint64_t>
             const size_t output = routes.empty() ? partition : routes[partition];
             // A partition routed nowhere (NoRoute) belongs to another node.
             if (output >= outputs) [[unlikely]] {
-                throw std::runtime_error("hash shuffle got a row of partition "
+                throw std::logic_error("hash shuffle got a row of partition "
                     + std::to_string(partition) + ", which it routes nowhere");
             }
             fn(row, output);
@@ -1359,7 +1359,7 @@ void THashShuffleTask::ForwardInput(const std::shared_ptr<TRowSet>& input) {
 void THashShuffleTask::ScatterCopies(const std::shared_ptr<TRowSet>& input) {
     const auto& layouts = Code_->InputLayouts;
     if (input->ColumnCount < static_cast<int64_t>(layouts.size())) {
-        throw std::runtime_error("hash shuffle rowset has fewer columns than schema");
+        throw std::logic_error("hash shuffle rowset has fewer columns than schema");
     }
     const auto rows = static_cast<size_t>(input->RowCount);
     for (auto& selected : Rows_) {

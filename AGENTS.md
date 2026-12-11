@@ -97,6 +97,8 @@ The main areas are:
 - APIs return `std::expected`. Do not add output `std::string* error` parameters.
 - A broken internal invariant is a bug: `std::logic_error` (or `assert` on hot paths),
   never a user-facing error.
+- A failure of a resource or the environment (allocation, a kernel reporting failure, OS or Arrow I/O,
+  corrupt bytes from a cache or a peer) stays `std::runtime_error`: it is neither a query error nor a bug.
 - Do not add new `std::runtime_error` / `std::invalid_argument` for user-facing errors;
   existing ones are converted directory by directory.
 

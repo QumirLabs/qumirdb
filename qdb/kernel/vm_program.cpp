@@ -111,7 +111,7 @@ std::shared_ptr<TVmProgram> PrepareVmProgram(
     auto program = std::make_shared<TVmProgram>();
     auto lowered = frontend.Lower(std::move(ast), program->Module, &entryNames);
     if (!lowered) {
-        throw std::runtime_error("VM kernel frontend failed: " + lowered.error());
+        throw NQumir::TError("VM kernel frontend failed: " + lowered.error());
     }
     // Same Qumir IR passes as the LLVM and IR runners: promote locals to SSA, fold constants.
     NQumir::NIR::NPasses::Pipeline(program->Module);
@@ -119,13 +119,13 @@ std::shared_ptr<TVmProgram> PrepareVmProgram(
     for (const auto& name : entryNames) {
         auto* function = program->Module.GetFunctionByName(name);
         if (!function) {
-            throw std::runtime_error("VM kernel entry not found: " + name);
+            throw std::logic_error("VM kernel entry not found: " + name);
         }
         roots.push_back(function);
         program->Entries.emplace(name, function);
     }
     if (auto prepared = program->Compiler.Prepare(roots); !prepared) {
-        throw std::runtime_error("VM kernel preparation failed: " + prepared.error().ToString());
+        throw NQumir::TError("VM kernel preparation failed: " + prepared.error().ToString());
     }
     return program;
 }

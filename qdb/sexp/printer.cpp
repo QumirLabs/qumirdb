@@ -340,7 +340,7 @@ void PrintRelBody(NQumir::NAst::TExpr& expr, TPrinter& printer, TPrintFrame fram
         return;
     }
 
-    throw std::runtime_error("PrintRel: unknown rel operator: " + std::string(rel));
+    throw std::logic_error("PrintRel: unknown rel operator: " + std::string(rel));
 }
 
 void PrintRel(NQumir::NAst::TExpr& expr, TPrinter& printer, TPrintFrame frame) {
@@ -374,7 +374,7 @@ TPrintExprFactory MakeRelPrinters() {
 
 void PrintRelPlan(std::ostream& out, const TOperatorPtr& plan) {
     if (!CollectMaterializations(plan).empty()) {
-        throw std::runtime_error(
+        throw std::logic_error(
             "PrintRelPlan: materialized CTE plans are not serializable yet");
     }
 

@@ -738,7 +738,7 @@ public:
     {
         auto lowered = LowerWithRuntimeFilters(op, outConn, outLaneOffset, codes);
         if (!codes.Accept && HasDictString(lowered.OutputType)) {
-            throw std::runtime_error("scheduler lowering: dictionary codes reach a consumer that reads strings");
+            throw std::logic_error("scheduler lowering: dictionary codes reach a consumer that reads strings");
         }
         return lowered;
     }
@@ -989,7 +989,7 @@ public:
         if (auto n = TMaybeOp<TJoinOperator>(op)) {
             // The mark join kernel exists, but no join processor drives it yet.
             if (n.Cast()->JoinType() == EJoinType::LeftMark) {
-                throw std::runtime_error("left_mark join is not supported by execution yet");
+                throw NQumir::TError("left_mark join is not supported by execution yet");
             }
             if (n.Cast()->Keys().empty()) {
                 return LowerCrossJoin(*n.Cast(), outConn, outLaneOffset);
@@ -999,7 +999,7 @@ public:
         if (auto n = TMaybeOp<TUnionAllOperator>(op)) {
             return LowerUnionAll(*n.Cast(), outConn, outLaneOffset);
         }
-        throw std::runtime_error("scheduler lowering: unsupported operator");
+        throw std::logic_error("scheduler lowering: unsupported operator");
     }
 
     // UNION ALL is a no-op at runtime: lower every branch straight into outConn,
@@ -1031,7 +1031,7 @@ public:
     void CheckMaterializationsWired() const {
         for (const auto& entry : Materialized_) {
             if (entry.second.NextConsumer != entry.first->RefCount) {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "cte materialization: completion fan-out does not match RefCount");
             }
         }
@@ -1041,12 +1041,12 @@ public:
         std::unordered_set<uint32_t> seenIds;
         for (const auto& producer : FilterProducers_) {
             if (!seenIds.insert(producer.Id).second) {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "runtime filter id is produced by more than one join");
             }
             auto found = FilterConsumers_.find(producer.Id);
             if (found == FilterConsumers_.end() || found->second.empty()) {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "runtime filter has no planned consumer");
             }
             auto& consumers = found->second;
@@ -1057,7 +1057,7 @@ public:
                 NQumir::NAst::TStructType>(
                     spec.InputSchemas[buildIsLeft ? 1 : 0]);
             if (!probeSchema) {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "runtime filter producer has invalid probe schema");
             }
             TKernelCompiler compiler(
@@ -1075,7 +1075,7 @@ public:
                     NQumir::NAst::TStructType>(consumer.OutputType);
                 if (!consumerSchema
                     || consumer.ProbeKeys.size() != spec.JoinKeys.size()) {
-                    throw std::runtime_error(
+                    throw std::logic_error(
                         "runtime filter consumer has invalid probe schema or keys");
                 }
                 auto consumerHashSpec = spec;
@@ -1095,7 +1095,7 @@ public:
                             return item.first == consumer.ProbeKeys[i];
                         });
                     if (!originalType || field == fields.end() || originalType != consumerType) {
-                        throw std::runtime_error(
+                        throw std::logic_error(
                             "runtime filter consumer key type differs from join probe key");
                     }
                     auto& ref = buildIsLeft
@@ -1163,7 +1163,7 @@ public:
             if (std::ranges::none_of(FilterProducers_, [id](const auto& producer) {
                     return producer.Id == id;
                 })) {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "runtime filter consumer " + std::to_string(id)
                     + " has no producer binding");
             }
@@ -1171,7 +1171,7 @@ public:
         std::vector<size_t> taskCounts(ExecStages_.size() + 1, 0);
         for (const auto& node : Graph_.Nodes()) {
             if (node->TaskGroupId == NScheduler::InvalidTaskGroupId) {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "scheduler lowering: task has no stable task group");
             }
             const auto id = node->ExecStageId;
@@ -1179,7 +1179,7 @@ public:
                 continue; // scheduler-only plumbing
             }
             if (id >= taskCounts.size()) {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "scheduler lowering: task references an unknown exec stage");
             }
             ++taskCounts[id];
@@ -1188,7 +1188,7 @@ public:
             if (stage.Id == InvalidExecStageId ||
                 stage.Id >= taskCounts.size() || taskCounts[stage.Id] == 0)
             {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "scheduler lowering: exec stage has no physical tasks");
             }
         }
@@ -1197,7 +1197,7 @@ public:
                 if (kernel.ExecStageId == InvalidExecStageId ||
                     kernel.ExecStageId >= taskCounts.size())
                 {
-                    throw std::runtime_error(
+                    throw std::logic_error(
                         "scheduler lowering: kernel references an unknown exec stage");
                 }
             }
@@ -1783,7 +1783,7 @@ private:
 
         const size_t reference = producer.NextConsumer++;
         if (reference >= consumer.Materialization()->RefCount) {
-            throw std::runtime_error(
+            throw std::logic_error(
                 "cte materialization: more consumers lowered than RefCount");
         }
         const auto state = static_cast<uint32_t>(CteConsumerStates_.size());
@@ -1820,7 +1820,7 @@ private:
     TMaterializedProducer BuildMaterializedProducer(TCteConsumer& consumer) {
         const auto& materialization = consumer.Materialization();
         if (materialization->RefCount == 0) {
-            throw std::runtime_error(
+            throw std::logic_error(
                 "cte materialization: lowered a producer with no consumers");
         }
         const size_t lanes = OutputLanes(materialization->Plan);
@@ -2074,7 +2074,7 @@ private:
     {
         auto* inputType = static_cast<const NQumir::NAst::TStructType*>(type);
         if (!inputType) {
-            throw std::runtime_error("aggregate input must have TStructType");
+            throw std::logic_error("aggregate input must have TStructType");
         }
         return *inputType;
     }
@@ -2321,7 +2321,7 @@ private:
         auto* partialStruct =
             static_cast<const NQumir::NAst::TStructType*>(partialType);
         if (!partialStruct) {
-            throw std::runtime_error("grouping-sets partial output must have TStructType");
+            throw std::logic_error("grouping-sets partial output must have TStructType");
         }
 
         auto& partialRef = AddConn<NScheduler::TOneToOneConnection>(
@@ -2420,7 +2420,7 @@ private:
         auto* partialStruct = static_cast<const NQumir::NAst::TStructType*>(
             partialType);
         if (!partialStruct) {
-            throw std::runtime_error(
+            throw std::logic_error(
                 "partial aggregate output must have TStructType");
         }
 
@@ -2604,7 +2604,7 @@ private:
         auto* childStruct =
             static_cast<const NQumir::NAst::TStructType*>(childType);
         if (!childStruct) {
-            throw std::runtime_error("aggregate input must have TStructType");
+            throw std::logic_error("aggregate input must have TStructType");
         }
         const auto execStageId = NewExecStage(
             &aggregate, EExecPlanNodeKind::Aggregate);
@@ -2679,7 +2679,7 @@ private:
         auto columns = late.Columns();
         auto& source = ResolveLateMaterializationSource(late);
         if (!source.EmitsRowId()) {
-            throw std::runtime_error(
+            throw std::logic_error(
                 "late materialize source has not been bound to emit locators");
         }
         const auto& table = source.GetTable();
@@ -2700,7 +2700,7 @@ private:
         auto* input = static_cast<const NQumir::NAst::TStructType*>(
             childOut.OutputType);
         if (!input) {
-            throw std::runtime_error(
+            throw std::logic_error(
                 "late materialize input must have TStructType");
         }
         int32_t locatorColumn = -1;
@@ -2711,7 +2711,7 @@ private:
             }
         }
         if (locatorColumn < 0) {
-            throw std::runtime_error(
+            throw std::logic_error(
                 "late materialize input is missing locator column '" +
                 locator + "'");
         }
@@ -2722,7 +2722,7 @@ private:
             physicalColumns.push_back(column.PhysicalName);
         }
         if (physicalColumns.empty()) {
-            throw std::runtime_error(
+            throw std::logic_error(
                 "late materialize requires at least one output column");
         }
         // Column decode costs can differ substantially. Four runnable ranges
@@ -3099,7 +3099,7 @@ private:
         auto crossTypeExp =
             ComputeJoinOutputType(*Types_, leftType, rightType, join.JoinType());
         if (!crossTypeExp) {
-            throw std::runtime_error(
+            throw std::logic_error(
                 "cross join: " + crossTypeExp.error().ToString());
         }
         auto crossType = *crossTypeExp;
@@ -3107,7 +3107,7 @@ private:
         auto* leftStruct = static_cast<const NQumir::NAst::TStructType*>(leftType);
         auto* rightStruct = static_cast<const NQumir::NAst::TStructType*>(rightType);
         if (!leftStruct || !rightStruct) {
-            throw std::runtime_error("scheduler cross join inputs must have TStructType");
+            throw std::logic_error("scheduler cross join inputs must have TStructType");
         }
         const bool filtersProduct =
             join.JoinType() == EJoinType::Inner && join.Filter() != nullptr;
@@ -3231,7 +3231,7 @@ private:
         auto* leftStruct = static_cast<const TStructType*>(leftType);
         auto* rightStruct = static_cast<const TStructType*>(rightType);
         if (!leftStruct || !rightStruct) {
-            throw std::runtime_error("scheduler join inputs must have TStructType");
+            throw std::logic_error("scheduler join inputs must have TStructType");
         }
 
         auto kernelSpec = NKernel::BuildJoinKernelSpec(
@@ -3520,7 +3520,7 @@ private:
         auto* childStruct =
             static_cast<const NQumir::NAst::TStructType*>(childType);
         if (!childStruct) {
-            throw std::runtime_error("window input must have TStructType");
+            throw std::logic_error("window input must have TStructType");
         }
 
         TKernelCompiler hashCompiler(KernelOptions(windowGroup, execStageId));
@@ -4119,7 +4119,7 @@ TLoweredPlan LowerPlanToGraph(
         std::move(filterBindings));
     const size_t lanes = lowerer.OutputLanes(root);
     if (lanes == 0) {
-        throw std::runtime_error(
+        throw std::logic_error(
             "scheduler lowering produced no output lanes for the plan");
     }
 
@@ -4434,7 +4434,7 @@ std::vector<TGraphSpec> ExtractFragmentSpecs(const TLoweredPlan& lowered) {
     std::vector<uint32_t> missing;
     const auto spec = ExtractLoweredGraphSpec(lowered, &missing);
     if (!spec) {
-        throw std::runtime_error(std::format(
+        throw std::logic_error(std::format(
             "task n{} has no graph spec record", missing.front()));
     }
     std::vector<TGraphSpec> fragments;

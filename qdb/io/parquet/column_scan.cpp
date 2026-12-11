@@ -55,7 +55,7 @@ auto BigEndianUnscaled(const uint8_t* bytes) {
 template <int Length = 1, typename TFunc>
 void WithLength(int length, TFunc&& func) {
     if constexpr (Length > 16) {
-        throw std::runtime_error("parquet decimal scan: unsupported FIXED_LEN_BYTE_ARRAY length");
+        throw NQumir::TError("parquet decimal scan: unsupported FIXED_LEN_BYTE_ARRAY length");
     } else if (length == Length) {
         func(std::integral_constant<int, Length>{});
     } else {
@@ -461,7 +461,7 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadDecimals(int64_t rows) {
                 });
                 break;
             default:
-                throw std::runtime_error("parquet decimal scan: unsupported physical type");
+                throw NQumir::TError("parquet decimal scan: unsupported physical type");
         }
     };
     if (DecimalStorageOf(spec) == EDecimalStorage::I64) {

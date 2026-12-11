@@ -480,7 +480,7 @@ TEST(ExternalModuleCatalog, VmBackendRejectsExternalModules) {
     try {
         RunPlan(*plan, settings, &annotation);
         FAIL() << "the vm backend ran an external module";
-    } catch (const std::runtime_error& error) {
+    } catch (const NQumir::TError& error) {
         EXPECT_NE(std::string(error.what()).find("does not run external modules"),
             std::string::npos) << error.what();
     }

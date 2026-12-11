@@ -64,7 +64,7 @@ TTypePtr ArrowTypeToQumir(NQumir::NAst::TTypeFactory& types, const std::shared_p
             return MakeDecimalType(types, {decimal->precision(), decimal->scale()});
         }
         case arrow::Type::DECIMAL256:
-            throw std::runtime_error("DECIMAL256 parquet columns are not supported");
+            throw NQumir::TError("DECIMAL256 parquet columns are not supported");
         default: return nullptr;
     }
 }
@@ -313,6 +313,15 @@ std::vector<int> FileColumnIndexes(
     return indices;
 }
 
+// An I/O failure stays a runtime error; anything else means the file is not valid Parquet.
+[[noreturn]] void ThrowOpenFailure(const arrow::Status& status)
+{
+    if (status.IsIOError()) {
+        throw std::runtime_error(status.ToString());
+    }
+    throw NQumir::TError(status.ToString());
+}
+
 } // namespace
 
 void TParquetFileData::Open()
@@ -340,22 +349,22 @@ void TParquetFileData::Open()
         ->properties(arrowProps)
         ->Open(infile, parquet::ReaderProperties(GetMemoryPool()));
     if (!status.ok()) {
-        throw std::runtime_error(status.ToString());
+        ThrowOpenFailure(status);
     }
     auto fileReaderResult = builder.Build();
     if (!fileReaderResult.ok()) {
-        throw std::runtime_error(fileReaderResult.status().ToString());
+        ThrowOpenFailure(fileReaderResult.status());
     }
     FileReader = std::move(*fileReaderResult);
 
     auto schemaStatus = FileReader->GetSchema(&FileSchema);
     if (!schemaStatus.ok()) {
-        throw std::runtime_error(schemaStatus.ToString());
+        ThrowOpenFailure(schemaStatus);
     }
     FileNames.reserve(FileSchema->num_fields());
     for (const auto& field : FileSchema->fields()) {
         if (field->name() == InternalRowIdColumnName) {
-            throw std::runtime_error(
+            throw NQumir::TError(
                 "parquet column name '" + field->name() + "' is reserved");
         }
         FileNames.push_back(field->name());
@@ -388,7 +397,7 @@ void TParquetFileData::Open()
             static_cast<uint64_t>(rowGroup->num_rows()) >
                 ParquetRowOffsetMask + 1)
         {
-            throw std::runtime_error(
+            throw NQumir::TError(
                 "parquet row group is too large for a physical row locator");
         }
         RowGroups.push_back({

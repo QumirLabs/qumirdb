@@ -485,7 +485,7 @@ TEST(IOTest, RejectsFileWithReservedRowIdColumnName) {
         {values.Finish().ValueOrDie()});
     WriteParquet(path, batch);
 
-    EXPECT_THROW(NQdb::TParquetFile{path}, std::runtime_error);
+    EXPECT_THROW(NQdb::TParquetFile{path}, NQumir::TError);
 }
 
 TEST(IOTest, EstimateLookupChargesPagesNotWholeChunks) {

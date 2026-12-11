@@ -1277,7 +1277,7 @@ NQumir::NAst::TExprPtr CloneFilterExpr(NQumir::NAst::TTypeFactory& types, const 
         if (n.Cast()->Init()) v->Init() = CloneFilterExpr(types, n.Cast()->Init());
         out = std::move(v);
     } else {
-        throw std::runtime_error(
+        throw std::logic_error(
             "residual filter: cannot clone predicate node '" +
             expr->Kind.ToString() + "'");
     }

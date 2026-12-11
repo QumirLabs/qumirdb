@@ -52,7 +52,7 @@ TOperatorInstrumentation& TTaskInstrumentationSetup::Counters() {
 void EnableOperatorInstrumentation(TLoweredPlan& lowered) {
     auto plan = BuildExecPlan(lowered);
     if (!plan) {
-        throw std::runtime_error("operator instrumentation: " + plan.error());
+        throw std::logic_error("operator instrumentation: " + plan.error());
     }
     std::unordered_map<TExecStageId, NQumir::NAst::TTypePtr> stages;
     for (const auto& node : plan->Nodes) {

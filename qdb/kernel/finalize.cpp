@@ -85,7 +85,7 @@ void FinalizeKernels(
     if (backend == EKernelBackend::Vm) {
         // The VM runs oz code only, not the bitcode or native code of an external module.
         if (externalCatalog && externalCatalog->ReferencesModules(storage->Program)) {
-            throw std::runtime_error(
+            throw NQumir::TError(
                 "the vm kernel backend does not run external modules; use --kernel:backend=llvm");
         }
         auto program = PrepareVmProgram(*annotation.Modules, storage->Program, fused.Entrypoints);
@@ -125,7 +125,7 @@ void FinalizeKernels(
     if (externalCatalog) {
         auto composed = externalCatalog->ComposeReferenced(storage->Program);
         if (!composed) {
-            throw std::runtime_error(composed.error().ToString());
+            throw NQumir::TError(composed.error().ToString());
         }
         externalProgram = std::move(*composed);
     }
@@ -163,10 +163,12 @@ void FinalizeKernels(
         for (size_t i = 0; i < fusedEntrypoints.size(); ++i) {
             auto it = fns.find(fusedEntrypoints[i]);
             if (it == fns.end() || !it->second) {
-                throw std::runtime_error(
-                    "kernel '" + unique[u]->Name + "' entry '" +
-                    unique[u]->Entrypoints[i] + "' compilation failed: " +
-                    (compiled ? std::string() : std::string(compiled.error().what())));
+                const std::string failure = "kernel '" + unique[u]->Name + "' entry '" +
+                    unique[u]->Entrypoints[i] + "' compilation failed: ";
+                if (!compiled) {
+                    throw NQumir::TError(failure + compiled.error().what());
+                }
+                throw std::logic_error(failure);
             }
             uniqueFns[u][i] = it->second;
         }

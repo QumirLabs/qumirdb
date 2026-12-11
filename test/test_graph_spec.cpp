@@ -834,7 +834,7 @@ TEST(GraphSpec, ExtractReturnsTheSameSpec)
     auto graph = MaterializeGraph(spec, &sink);
     ASSERT_TRUE(graph->Seal());
     EXPECT_EQ(SerializeGraphSpec(ExtractGraphSpec(*graph, spec.Nodes)), SerializeGraphSpec(spec));
-    EXPECT_THROW(ExtractGraphSpec(*graph, {}), std::runtime_error);
+    EXPECT_THROW(ExtractGraphSpec(*graph, {}), std::logic_error);
 }
 
 TEST(GraphSpec, LoweredPlanWithAllRecordsExtractsAndMaterializes)
@@ -911,13 +911,13 @@ TEST(GraphSpec, ExtractRejectsNonLocalConnectionAndMissingRowsetConnection)
 
     auto foreign = MaterializeGraph(spec, &sink);
     foreign->AddConnection(std::make_unique<TForeignConnection>());
-    EXPECT_THROW(ExtractGraphSpec(*foreign, spec.Nodes), std::runtime_error);
+    EXPECT_THROW(ExtractGraphSpec(*foreign, spec.Nodes), std::logic_error);
 
     auto bare = MaterializeGraph(spec, &sink);
     auto& src = *bare->Nodes()[0];
     auto& dst = *bare->Nodes()[3];
     bare->AddOwnedEdge(src, dst, nullptr);
-    EXPECT_THROW(ExtractGraphSpec(*bare, spec.Nodes), std::runtime_error);
+    EXPECT_THROW(ExtractGraphSpec(*bare, spec.Nodes), std::logic_error);
 }
 
 TEST(GraphSpec, RejectsInvalidSpecs)

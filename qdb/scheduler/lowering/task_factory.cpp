@@ -302,7 +302,7 @@ std::shared_ptr<const NScheduler::TMergeCode> MakeLateMergeCode()
                 return NScheduler::ETaskResult::FINISHED;
             }
             if (anyReceived && anyFinished) {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "late materialize: lookup partitions returned "
                     "different result counts");
             }

@@ -153,12 +153,12 @@ TEST(TypeText, SqlTypeNames) {
 }
 
 TEST(TypeText, RejectsBadInput) {
-    EXPECT_THROW(Parse("<named Nullable [1 2]>"), std::runtime_error);
-    EXPECT_THROW(Parse("<named DECIMAL [18]>"), std::runtime_error);
-    EXPECT_THROW(Parse("<named DECIMAL [39 0]>"), std::runtime_error);
-    EXPECT_THROW(Parse("<named DATE [f64]>"), std::runtime_error);
-    EXPECT_THROW(Parse("i64 i64"), std::runtime_error);
-    EXPECT_THROW(Parse("Nullable<DECIMAL(18,2)>"), std::runtime_error);
+    EXPECT_THROW(Parse("<named Nullable [1 2]>"), NQumir::TError);
+    EXPECT_THROW(Parse("<named DECIMAL [18]>"), NQumir::TError);
+    EXPECT_THROW(Parse("<named DECIMAL [39 0]>"), NQumir::TError);
+    EXPECT_THROW(Parse("<named DATE [f64]>"), NQumir::TError);
+    EXPECT_THROW(Parse("i64 i64"), NQumir::TError);
+    EXPECT_THROW(Parse("Nullable<DECIMAL(18,2)>"), NQumir::TError);
 }
 
 // QumirDB builds the qumirdb.oz types itself. If one differs from its declaration,

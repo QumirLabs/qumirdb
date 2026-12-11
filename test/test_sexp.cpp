@@ -987,7 +987,7 @@ TEST(SexpCte, MaterializedPlanIsNotRelPlanSerializable) {
     auto plan = NQumir::MakeIntrusive<TUnionAllOperator>(TestTypes(), std::move(inputs));
 
     std::ostringstream sexp;
-    EXPECT_THROW(PrintRelPlan(sexp, plan), std::runtime_error);
+    EXPECT_THROW(PrintRelPlan(sexp, plan), std::logic_error);
 
     std::ostringstream tree;
     PrintPlanTreeWithCtes(tree, plan);
