@@ -80,7 +80,7 @@
     {
       "entrypoints": {},
       "id": 3,
-      "kind": "filter",
+      "kind": "kernel",
       "label": "filter (< |l.v| |r.w|)",
       "output": [
         {
@@ -99,7 +99,6 @@
           "type": "i64"
         }
       ],
-      "predicate": "(< |l.v| |r.w|)",
       "stageId": 5,
       "static": [
         -1

@@ -18,7 +18,7 @@
     {
       "entrypoints": {},
       "id": 1,
-      "kind": "filter",
+      "kind": "kernel",
       "label": "filter (>= |t.k| 2)",
       "output": [
         {
@@ -27,7 +27,6 @@
           "type": "i64"
         }
       ],
-      "predicate": "(>= |t.k| 2)",
       "stageId": 7,
       "static": [
         -1

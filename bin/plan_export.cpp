@@ -2369,7 +2369,8 @@ struct TExecPlanCodec {
         Nodes.push_back(std::move(encoded));
     }
 
-    // A filter stage of the kernel ABI; a cross join residual is one too.
+    // A filter stage of the kernel ABI; a cross join residual is one too. The browser
+    // runs every such stage alike (#298): only the label names the operator.
     void AddFilterNode(
         const NQdb::TExecPlanNode& node,
         const NQumir::NAst::TExprPtr& predicate,
@@ -2389,9 +2390,8 @@ struct TExecPlanCodec {
             words.push_back(word);
         }
         llvm::json::Object encoded{
-            {"kind", "filter"},
+            {"kind", "kernel"},
             {"label", "filter " + SafeExprLine(predicate)},
-            {"predicate", SafeExprLine(predicate)},
             {"entrypoints", EntrypointsJson(*ref, {{"create", 0}, {"execute", 1}})},
             {"static", std::move(words)},
             {"output", StructColumnsJson(

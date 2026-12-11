@@ -18,7 +18,8 @@ async function runWithKernel(context, kernel) {
   const test = sharedCase(context.regtest, 'operators/filter_project');
   const { tables, bundle } = await exportCase(test, context.qdb);
   const exec = browserExec(bundle);
-  const entry = exec.nodes.find(stage => stage.kind === 'filter').entrypoints.execute;
+  const entry = exec.nodes.find(stage => stage.kind === 'kernel' && stage.label.startsWith('filter '))
+    .entrypoints.execute;
   const instantiate = WebAssembly.instantiate;
   WebAssembly.instantiate = async (module, imports) => {
     const instance = await instantiate(module, imports);

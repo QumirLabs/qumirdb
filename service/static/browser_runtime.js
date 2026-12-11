@@ -3429,7 +3429,7 @@ function canConsumeWasmOutput(task) {
     return true;
   }
   const kind = task.stage?.kind;
-  return kind === 'filter' ||
+  return kind === 'kernel' ||
     kind === 'project' ||
     kind === 'aggregate' ||
     kind === 'limit' ||
@@ -4705,9 +4705,6 @@ function stageLabel(stage) {
   if (stage.kind === 'source') {
     return `source ${stage.table || '?'}`;
   }
-  if (stage.kind === 'filter') {
-    return stage.predicate ? `filter ${stage.predicate}` : 'filter';
-  }
   if (stage.kind === 'aggregate') {
     return aggregateLabel(stage);
   }
@@ -4755,7 +4752,7 @@ function taskNodeForStage(stage, layout, readSourceBatches, onProgress, shared) 
   if (stage.kind === 'one-row') {
     return makeNode(new OneRowTask(stage, layout, shared), stageLabel(stage));
   }
-  if (stage.kind === 'filter') {
+  if (stage.kind === 'kernel') {
     return makeNode(new KernelTask(stage, layout, shared), stageLabel(stage));
   }
   if (stage.kind === 'project') {

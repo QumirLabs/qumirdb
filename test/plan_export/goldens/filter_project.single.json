@@ -23,7 +23,7 @@
     {
       "entrypoints": {},
       "id": 1,
-      "kind": "filter",
+      "kind": "kernel",
       "label": "filter (>= |t.v| 20)",
       "output": [
         {
@@ -37,7 +37,6 @@
           "type": "i64"
         }
       ],
-      "predicate": "(>= |t.v| 20)",
       "stageId": 2,
       "static": [
         -1
