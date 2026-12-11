@@ -102,7 +102,7 @@ std::expected<TFormatSpec, NQumir::TError> ParseFormat(const std::string& spec) 
 NQdb::TSchema SchemaFromType(const NQumir::NAst::TTypePtr& type) {
     auto* structType = static_cast<const NQumir::NAst::TStructType*>(type);
     if (!structType) {
-        throw std::runtime_error("executor output type must be TStructType");
+        throw std::logic_error("executor output type must be TStructType");
     }
     NQdb::TSchema schema;
     schema.Columns.reserve(structType->Fields.size());
