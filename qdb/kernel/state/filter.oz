@@ -14,8 +14,9 @@
        ((var header <ref KernelStatic>)
         (var input <ref TRowSet>)
         (var output <ref TRowSet>)) -> <ptr u8>
-    ;; Inline: an automatic import would spend the JIT cache's shared inlining
-    ;; budget that the kernels after it need (q39 +7% at SF10).
+    ;; Inline: an automatic import would spend the cached JIT's inlining budget
+    ;; (4096 instructions per query, qumir CollectInlineDefinitions) that later
+    ;; row-join and aggregate kernels need: q39 +7%, q78 +4% at TPC-DS SF10.
     (attrs inline)
     (block
       (var words = (field header Words))
@@ -60,6 +61,7 @@
   ;; Moves input into the owner record of output, its view, once the predicate
   ;; has run: the host's release of input becomes a no-op.
   (fun qdb_filter_take ((var input <ref TRowSet>) (var output <ref TRowSet>))
+    ;; Inline for the budget, as qdb_filter_view.
     (attrs inline)
     (block
       ;; 64 is sizeof(TRowSet), as above.
