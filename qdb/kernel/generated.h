@@ -39,13 +39,19 @@ struct TKernelStatic {
 static_assert(sizeof(TKernelStatic) == 24);
 
 // The stage kernel ABI (#298). Entry 0 creates the state, opaque to the host,
-// from the static bytes; entry 1 consumes one batch of an input port (null at
-// its end) and may fill the output. A status >= 0 asks for a batch of that
-// port; KernelFinished ends the stage. An output with an owner record (Private)
-// owns it even without rows; the host releases such an output at once. No
-// kernel has a destroy entry yet: the state lives in the task heap, which the
-// query frees.
-inline constexpr int64_t KernelFinished = -3;
+// from the static bytes. Entry 1, execute, takes the next batch of input port
+// `port` (null at its end), or with KernelNoInput none, fills at most one output
+// and returns an EKernelStatus. An output with an owner record (Private) owns it
+// even without rows; the host releases such an output at once. No kernel has a
+// destroy entry yet: the state lives in the task heap, which the query frees.
+enum EKernelStatus : int64_t {
+    // Plus p: the next batch of input port p.
+    KernelNeedInput = 0,
+    // The next output: a call with port KernelNoInput.
+    KernelHasOutput = -2,
+    KernelFinished = -3,
+};
+inline constexpr int64_t KernelNoInput = -1;
 using TKernelCreateFn = void* (*)(const TKernelStatic* header);
 using TKernelExecuteFn = int64_t (*)(void* state, int64_t port, TRowSet* input, TRowSet* output);
 

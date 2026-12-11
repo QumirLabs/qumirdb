@@ -361,7 +361,8 @@ struct TKernelCode {
 };
 
 // Drives a stage kernel with one input and one output: feeds it every input
-// batch, then null at the end, and pushes each output batch it fills.
+// batch, then null at the end, calls it without input while it has output, and
+// pushes each output batch it fills.
 class TKernelTask final : public ITask {
 public:
     TKernelTask(std::shared_ptr<const TKernelCode> code, TInputPort input, TOutputPort output);
@@ -377,6 +378,9 @@ private:
     TKernelStatic Static_;
     // Opaque: the kernel's create made it.
     void* State_ = nullptr;
+    // What the last execute asked for.
+    int64_t Status_ = KernelNeedInput;
+    bool InputEnded_ = false;
     TInputPort Input_;
     TOutputPort Output_;
     // An output the full queue did not take.

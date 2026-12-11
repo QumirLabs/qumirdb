@@ -789,25 +789,35 @@ ETaskResult TKernelTask::Execute() {
         return ETaskResult::BLOCKED_OUTPUT;
     }
     TRowSet input = {};
-    const auto fetch = Input_.Fetch(input);
-    if (fetch == EFetchResult::NO_DATA) {
-        return ETaskResult::NEED_DATA;
-    }
     // The input is lent for the call: a kernel that keeps it moves it out, and
     // this release becomes a no-op. A throwing kernel still releases it.
-    std::unique_ptr<TRowSet, void (*)(TRowSet*)> lent(
-        fetch == EFetchResult::OK ? &input : nullptr, Release);
+    std::unique_ptr<TRowSet, void (*)(TRowSet*)> lent(nullptr, Release);
+    int64_t port = KernelNoInput;
+    if (Status_ != KernelHasOutput) {
+        const auto fetch = Input_.Fetch(input);
+        if (fetch == EFetchResult::NO_DATA) {
+            return ETaskResult::NEED_DATA;
+        }
+        port = Status_;
+        if (fetch == EFetchResult::OK) {
+            lent.reset(&input);
+        } else {
+            InputEnded_ = true;
+        }
+    }
     if (!State_) {
         State_ = Code_->Slot->Call<TKernelCreateFn>(0, &Static_);
     }
     TRowSet output = {};
-    const int64_t status = Code_->Slot->Call<TKernelExecuteFn>(
-        1, State_, int64_t{0}, lent.get(), &output);
+    Status_ = Code_->Slot->Call<TKernelExecuteFn>(1, State_, port, lent.get(), &output);
     lent.reset();
-    if (status == KernelFinished) {
+    if (Status_ == KernelFinished) {
         Finished_ = true;
-    } else if (status != 0 || fetch != EFetchResult::OK) {
-        throw std::logic_error("kernel task: unsupported kernel status " + std::to_string(status));
+    } else if (Status_ == KernelNeedInput && InputEnded_) {
+        throw std::logic_error("kernel task: the kernel asks for input 0 after its end");
+    } else if (Status_ != KernelNeedInput && Status_ != KernelHasOutput) {
+        // Input ports p > 0 come with the first operator of two inputs.
+        throw std::logic_error("kernel task: unsupported kernel status " + std::to_string(Status_));
     }
     if (output.RowCount > 0 || output.Private) {
         AdoptKernelOwnedRowSet(output);

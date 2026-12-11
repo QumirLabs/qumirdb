@@ -1991,6 +1991,13 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
             }},
         };
     }
+    // EKernelStatus and the port of an execute call without input.
+    layout["kernelStatus"] = llvm::json::Object{
+        {"needInput", static_cast<int64_t>(NQdb::KernelNeedInput)},
+        {"hasOutput", static_cast<int64_t>(NQdb::KernelHasOutput)},
+        {"finished", static_cast<int64_t>(NQdb::KernelFinished)},
+        {"noInput", NQdb::KernelNoInput},
+    };
     layout["sharedMemory"] = llvm::json::Object{
         {"heapBase", heapBase},
         {"initialPages", initialPages},
