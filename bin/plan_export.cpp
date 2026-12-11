@@ -2839,7 +2839,7 @@ llvm::json::Object EncodeExecPlan(
             .OperatorInstrumentation = instrumentation,
         }.Encode(std::move(queryWasm), heapBase, wasmBits);
     } catch (const NQumir::TError& e) {
-        return UnsupportedExec(e.what());
+        return UnsupportedExec(e.ToString());
     } catch (const std::exception& e) {
         return UnsupportedExec(e.what());
     }
@@ -2867,7 +2867,7 @@ llvm::json::Object BuildBundle(
             .Annotation = annotation,
         });
     } catch (const NQumir::TError& e) {
-        return ErrorObject("logical", e.what());
+        return ErrorObject("logical", e.ToString());
     } catch (const std::exception& e) {
         return ErrorObject("logical", e.what());
     }
@@ -2974,7 +2974,7 @@ llvm::json::Object BuildBundle(
         legacyGraph = GraphJson(lowered, wasmFinalized.Kernels);
         physicalGraph = GraphJson(lowered, wasmFinalized.Kernels);
     } catch (const NQumir::TError& e) {
-        recordLowerError(e.what());
+        recordLowerError(e.ToString());
     } catch (const std::exception& e) {
         recordLowerError(e.what());
     }
