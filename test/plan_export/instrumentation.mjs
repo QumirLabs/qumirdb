@@ -32,8 +32,8 @@ async function stringPayload(context) {
   const { stages } = await run(context, 'operators/filter_strings');
   assert.equal(stageOf(stages, 'source').rows_out, 4);
   assert.equal(stageOf(stages, 'source').bytes_out, 37);
-  assert.equal(stageOf(stages, 'filter').rows_out, 3);
-  assert.equal(stageOf(stages, 'filter').bytes_out, 28);
+  assert.equal(stageOf(stages, 'kernel').rows_out, 3);
+  assert.equal(stageOf(stages, 'kernel').bytes_out, 28);
 }
 
 async function residualSemiJoin(context) {
@@ -61,7 +61,7 @@ const OUTER_JOINS = ['left_outer_join', 'left_outer_residual', 'right_outer_join
 
 const OPERATORS = {
   filter_project(stages) {
-    const filter = stageOf(stages, 'filter');
+    const filter = stageOf(stages, 'kernel');
     assert.equal(filter.rows_in, 4);
     assert.equal(filter.rows_out, 3);
     assert.equal(filter.bytes_in, 64);
