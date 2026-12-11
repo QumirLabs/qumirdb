@@ -19,6 +19,7 @@
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/types/date.h>
+#include <qdb/plan/types/nullable.h>
 
 #include <qumir/parser/ast.h>
 #include <qumir/parser/core/printer.h>
@@ -1242,6 +1243,87 @@ std::expected<TRelation, TError> DecorrelateExists(
     return JoinRelations(types, std::move(left), std::move(*right), {}, type, std::move(residual));
 }
 
+// Two references to one built plan, which the optimizer inlines or spools like a
+// CTE referenced twice.
+std::pair<TRelation, TRelation> ShareRelation(NQumir::NAst::TTypeFactory& types, TRelation relation) {
+    auto definition = std::make_shared<TCteDefinition>();
+    definition->OutputType = relation.Plan->OutputColumns();
+    definition->Plan = std::move(relation.Plan);
+    TRelation first{.Plan = NQumir::MakeIntrusive<TCteRef>(types, definition), .Labels = relation.Labels};
+    TRelation second{.Plan = NQumir::MakeIntrusive<TCteRef>(types, definition), .Labels = std::move(relation.Labels)};
+    return {std::move(first), std::move(second)};
+}
+
+// Whether `operand IN (list)` can be NULL: the operand or the list column is
+// nullable. Otherwise IN is TRUE or FALSE and a match decides it.
+std::expected<bool, TError> InMayBeNull(
+    NQumir::NAst::TTypeFactory& types,
+    const NAst::TExprPtr& operand,
+    const TRelation& node,
+    const TRelation& list,
+    const TBuildContext& context)
+{
+    if (IsNullableType(list.Plan->OutputColumns()->Fields.front().second)) {
+        return true;
+    }
+    try {
+        return IsNullableType(NKernel::AnnotateExprType(
+            types, operand, *node.Plan->OutputColumns(), context.Annotation));
+    } catch (const TError& error) {
+        return std::unexpected(error);
+    }
+}
+
+// Joins the row and non-NULL counts of a one-column `list` onto `node` (a global
+// aggregate, one row even for an empty list). Returns when an unmatched operand is
+// NOT IN the list: the list is empty, or no NULL on either side; else IN is NULL.
+std::expected<NAst::TExprPtr, TError> AttachInListFacts(
+    NQumir::NAst::TTypeFactory& types,
+    TRelation& node,
+    TRelation list,
+    const NAst::TExprPtr& operand,
+    const TBuildContext& context)
+{
+    const auto value = ColumnNames(list.Plan).front();
+    auto keyed = NQumir::MakeIntrusive<TProjectOperator>(types, std::move(list.Plan), std::vector<TProjectionSpec>{
+        {.Name = value, .Expression = Ident({}, value)},
+        {.Name = "__group__", .Expression = NQumir::MakeIntrusive<NAst::TNumberExpr>(
+            TLocation{}, static_cast<int64_t>(1), types)},
+    });
+    if (auto annotated = Annotate(types, keyed, context); !annotated) {
+        return std::unexpected(annotated.error());
+    }
+    const std::vector<std::string> names{"__in_list_rows__", "__in_list_values__"};
+    auto counts = NQumir::MakeIntrusive<TAggregateOperator>(types, std::move(keyed),
+        std::vector<std::string>{"__group__"},
+        std::vector<TAggregateSpec>{
+            {.Name = names[0], .Func = "count"},
+            {.Name = names[1], .Func = "count", .Arg = Ident({}, value)},
+        },
+        true);
+    auto facts = SubqueryOutputs(types, node, Relation(NQumir::MakeIntrusive<TProjectOperator>(
+        types, std::move(counts), std::vector<TProjectionSpec>{
+            {.Name = names[0], .Expression = Ident({}, names[0])},
+            {.Name = names[1], .Expression = Ident({}, names[1])},
+        })), names, context);
+    if (!facts) {
+        return std::unexpected(facts.error());
+    }
+    const auto columns = ColumnNames(facts->Plan);
+    node = JoinRelations(types, std::move(node), std::move(*facts), {}, EJoinType::Left, nullptr);
+
+    const auto location = operand->Location;
+    auto binary = [&](const char* op, NAst::TExprPtr lhs, NAst::TExprPtr rhs) -> NAst::TExprPtr {
+        return NQumir::MakeIntrusive<NAst::TBinaryExpr>(location, NAst::TOperator(op), std::move(lhs), std::move(rhs));
+    };
+    auto empty = binary("==", Ident(location, columns[0]),
+        NQumir::MakeIntrusive<NAst::TNumberExpr>(location, static_cast<int64_t>(0), types));
+    auto operandValid = NQumir::MakeIntrusive<NAst::TUnaryExpr>(
+        location, NAst::TOperator("!"), Call(location, "qdb_is_null", {CloneExpr(operand)}));
+    auto noNullValue = binary("==", Ident(location, columns[0]), Ident(location, columns[1]));
+    return binary("||", std::move(empty), binary("&&", std::move(operandValid), std::move(noNullValue)));
+}
+
 // IN: build the subquery as a full plan and join on `operand == <its only column>`.
 std::expected<TRelation, TError> DecorrelateIn(
     NQumir::NAst::TTypeFactory& types,
@@ -1261,6 +1343,20 @@ std::expected<TRelation, TError> DecorrelateIn(
     if (columns.size() != 1) {
         return std::unexpected(TError("IN subquery must return exactly one column"));
     }
+    // The anti join keeps every unmatched row, but NOT IN is NULL for one whose
+    // operand or list holds a NULL, unless the list is empty.
+    std::optional<TRelation> counted;
+    if (type == EJoinType::LeftAnti) {
+        auto nullable = InMayBeNull(types, subquery.Operand, left, *right, context);
+        if (!nullable) {
+            return std::unexpected(nullable.error());
+        }
+        if (*nullable) {
+            auto [list, second] = ShareRelation(types, std::move(*right));
+            right = std::move(list);
+            counted = std::move(second);
+        }
+    }
     // Rename the subquery's output to a synthetic name so the residual's two sides
     // never share a name: otherwise `x IN (SELECT x ...)` yields `x == x`, which
     // key extraction drops entirely, leaving a keyless (unschedulable,
@@ -1274,7 +1370,18 @@ std::expected<TRelation, TError> DecorrelateIn(
     auto column = Ident(subquery.Operand->Location, ColumnNames(right->Plan).front());
     auto residual = NQumir::MakeIntrusive<NAst::TBinaryExpr>(
         subquery.Operand->Location, NAst::TOperator("=="), subquery.Operand, std::move(column));
-    return JoinRelations(types, std::move(left), std::move(*right), {}, type, std::move(residual));
+    auto joined = JoinRelations(types, std::move(left), std::move(*right), {}, type, std::move(residual));
+    if (!counted) {
+        return joined;
+    }
+    // The counts and their filter go above the anti join, so its left input stays
+    // the FROM tree and the anti join can still sink below inner joins.
+    auto decided = AttachInListFacts(types, joined, std::move(*counted), subquery.Operand, context);
+    if (!decided) {
+        return std::unexpected(decided.error());
+    }
+    joined.Plan = NQumir::MakeIntrusive<TFilterOperator>(types, std::move(joined.Plan), std::move(*decided));
+    return joined;
 }
 
 // The names a subquery's FROM makes visible. A qualified reference is local iff its

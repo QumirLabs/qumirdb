@@ -1,0 +1,12 @@
+{
+  "schema": "<struct (form string) (id <named Nullable [i64]>)>",
+  "rows": [
+    ["empty list", "1"],
+    ["empty list", "2"],
+    ["empty list", "3"],
+    ["empty list", "4"],
+    ["null operand", "1"],
+    ["null operand", "4"],
+    ["string key", null]
+  ]
+}

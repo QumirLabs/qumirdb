@@ -1,0 +1,63 @@
+cte #0 (materialized, ×2):
+project (k)
+└─ filter (> |s.k| 1)
+   └─ source s AS s
+cte #2 (materialized, ×2):
+project (k)
+└─ filter (> |s_1.k| 100)
+   └─ source s AS s_1
+cte #3 (materialized, ×2):
+project (k)
+└─ filter (== |ws.m| 1)
+   └─ source ws AS ws
+main:
+union-all
+├─ project (form, id)
+│  └─ project (form, id)
+│     └─ join inner residual (|| (== __in_list_rows__ 0) (&& (! (call qdb_is_null |t.a|)) (== __in_list_rows__ __in_list_values__)))
+│        ├─ join left_anti [t.a = __qdb_in__k]
+│        │  ├─ source t AS t
+│        │  └─ project (__qdb_in__k)
+│        │     └─ cte-consumer #0 (×2)
+│        └─ filter (|| (== __in_list_rows__ 0) (== __in_list_rows__ __in_list_values__))
+│           └─ project (__in_list_rows__, __in_list_values__)
+│              └─ aggregate keys=[__group__] aggs=[__in_list_rows__=count, __in_list_values__=count]
+│                 └─ project (k, __group__)
+│                    └─ cte-consumer #0 (×2)
+├─ project (col0, id)
+│  └─ project (col0, id)
+│     └─ join inner residual (|| (== __in_list_rows__ 0) (&& (! (call qdb_is_null |t_1.id|)) (== __in_list_rows__ __in_list_values__)))
+│        ├─ join left_anti [t_1.id = __qdb_in__k]
+│        │  ├─ source t AS t_1
+│        │  └─ project (__qdb_in__k)
+│        │     └─ project (k)
+│        │        └─ source w AS w
+│        └─ filter (|| (== __in_list_rows__ 0) (== __in_list_rows__ __in_list_values__))
+│           └─ project (__in_list_rows__, __in_list_values__)
+│              └─ aggregate keys=[__group__] aggs=[__in_list_rows__=count, __in_list_values__=count]
+│                 └─ project (k, __group__)
+│                    └─ project (k)
+│                       └─ source w AS w
+├─ project (col0, id)
+│  └─ project (col0, id)
+│     └─ join inner residual (|| (== __in_list_rows__ 0) (&& (! (call qdb_is_null |t_2.a|)) (== __in_list_rows__ __in_list_values__)))
+│        ├─ join left_anti [t_2.a = __qdb_in__k]
+│        │  ├─ source t AS t_2
+│        │  └─ project (__qdb_in__k)
+│        │     └─ cte-consumer #2 (×2)
+│        └─ filter (|| (== __in_list_rows__ 0) (== __in_list_rows__ __in_list_values__))
+│           └─ project (__in_list_rows__, __in_list_values__)
+│              └─ aggregate keys=[__group__] aggs=[__in_list_rows__=count, __in_list_values__=count]
+│                 └─ project (k, __group__)
+│                    └─ cte-consumer #2 (×2)
+└─ project (col0, m)
+   └─ join inner residual (|| (== __in_list_rows__ 0) (&& (! (call qdb_is_null |ts.k|)) (== __in_list_rows__ __in_list_values__)))
+      ├─ join left_anti [ts.k = __qdb_in__k]
+      │  ├─ source ts AS ts
+      │  └─ project (__qdb_in__k)
+      │     └─ cte-consumer #3 (×2)
+      └─ filter (|| (== __in_list_rows__ 0) (== __in_list_rows__ __in_list_values__))
+         └─ project (__in_list_rows__, __in_list_values__)
+            └─ aggregate keys=[__group__] aggs=[__in_list_rows__=count, __in_list_values__=count]
+               └─ project (k, __group__)
+                  └─ cte-consumer #3 (×2)

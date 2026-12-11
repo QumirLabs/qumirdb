@@ -27,7 +27,7 @@ current node:
 | `EXISTS (sub)` | `LEFT SEMI` |
 | `NOT EXISTS (sub)` | `LEFT ANTI` |
 | `x IN (sub)` | `LEFT SEMI` on `x == <sub's one column>` |
-| `x NOT IN (sub)` | `LEFT ANTI` on `x == <sub's one column>` |
+| `x NOT IN (sub)` | `LEFT ANTI` on `x == <sub's one column>`, NULL-aware (below) |
 
 `EXISTS`: the subquery's `FROM` becomes the right input, its whole `WHERE`
 (correlation + local predicates) becomes the join residual. Equijoin later lifts
@@ -44,12 +44,19 @@ join left_semi  residual (&& (== l2.l_orderkey l1.l_orderkey)
 => after equijoin: key [l1.l_orderkey = l2.l_orderkey], residual (!= ...)
 ```
 
-The table describes QDB's current construction shapes. `NOT IN` is not
-generally equivalent to `NOT EXISTS` when NULLs are possible: an ordinary anti
-join alone does not provide general NULL-aware membership semantics.
-
 `IN`: the subquery is built as a full plan (must project exactly one column) and
 the residual is `operand == <that column>`.
+
+`NOT IN` is three-valued: TRUE for an empty list; otherwise FALSE when `x`
+matches a list value, NULL when `x` or a list value is NULL, and TRUE else. The
+anti join decides only the matches and keeps the NULL rows that `WHERE` drops. When
+the operand or the list column is nullable, the list is therefore shared by two
+references, like a CTE referenced twice. A global aggregate over the second one
+counts its rows `n` and non-NULL values `v`, a keyless join above the anti join
+brings that one row to its output, and a filter there keeps
+`n = 0 OR (x IS NOT NULL AND n = v)`. The anti join's input stays the `FROM`
+tree, so it still sinks below inner joins. With both sides non-nullable `NOT IN`
+is never NULL and the plain anti join is exact.
 
 ## Scalar subqueries
 
