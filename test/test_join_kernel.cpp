@@ -926,7 +926,7 @@ TEST_F(CompileJoin, AcceptsStringKeyAndRejectsUnsupportedSpecs) {
     // Missing column.
     EXPECT_THROW(
         NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"missing", "rk"}}, EJoinType::Inner),
-        std::runtime_error);
+        std::logic_error);
     // Incompatible key types (i64 vs string).
     auto incompatibleSpec =
         NKernel::BuildJoinKernelSpec(TestTypes(), leftType, strRight, {{"lk", "rk"}}, EJoinType::Inner);
@@ -2640,13 +2640,13 @@ TEST_F(MarkJoinKernel, RejectsUnsupportedSpecs) {
         "left_mark join does not support a nullable multi-column key");
     EXPECT_THROW(
         NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::LeftMark),
-        std::runtime_error);
+        std::logic_error);
 
     // Without equi-keys there is no key set to answer IN: the nested-loop kernel
     // rejects the type.
     EXPECT_THROW(
         NKernel::BuildCrossJoinKernelSpec(TestTypes(), leftType, rightType, EJoinType::LeftMark),
-        std::runtime_error);
+        std::logic_error);
     auto keyless = NKernel::BuildCrossJoinKernelSpec(TestTypes(), leftType, rightType);
     keyless.JoinType = EJoinType::LeftMark;
     EXPECT_THROW(compiler.CompileCrossJoin(keyless), NQumir::TError);

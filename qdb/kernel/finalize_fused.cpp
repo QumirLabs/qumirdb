@@ -141,7 +141,7 @@ public:
       std::unordered_map<std::string, std::string> *outRenames = nullptr) {
     auto block = TMaybeNode<TBlockExpr>(kernel.Ast);
     if (!block) {
-      throw std::runtime_error("kernel '" + kernel.Name +
+      throw std::logic_error("kernel '" + kernel.Name +
                                "' AST is not a top-level block");
     }
 
@@ -208,7 +208,7 @@ private:
 
       const std::string name = TypeDeclName(*typeDecl.Cast());
       if (name.empty()) {
-        throw std::runtime_error(
+        throw std::logic_error(
             "top-level type declaration has no named type");
       }
 
@@ -216,7 +216,7 @@ private:
       if (inserted) {
         includeTypes.insert(stmt.Get());
       } else if (known->second != typeDecl.Cast()->Type) {
-        throw std::runtime_error("kernels declare two types named '" + name + "'");
+        throw std::logic_error("kernels declare two types named '" + name + "'");
       }
     }
   }
@@ -276,7 +276,7 @@ private:
           knownBySignature.emplace(fun.Signature, fun.Key);
           includeFunctions.insert(fun.Fun.Get());
         } else if (known->second != fun.Key) {
-          throw std::runtime_error("function conflict was not renamed: " +
+          throw std::logic_error("function conflict was not renamed: " +
                                    name);
         }
       }
@@ -400,7 +400,7 @@ private:
     for (const auto &fun : functions) {
       auto localKnown = local.find(fun.Signature);
       if (localKnown != local.end() && localKnown->second != fun.Key) {
-        throw std::runtime_error(
+        throw std::logic_error(
             "one kernel has conflicting overloads for function '" + name + "'");
       }
       local.emplace(fun.Signature, fun.Key);
@@ -448,7 +448,7 @@ private:
           FunctionDecls_.push_back(stmt);
         }
       } else {
-        throw std::runtime_error("unsupported top-level kernel AST node '" +
+        throw std::logic_error("unsupported top-level kernel AST node '" +
                                  stmt->Kind.ToString() + "'");
       }
     }
