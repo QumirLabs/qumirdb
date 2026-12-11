@@ -352,7 +352,7 @@ TParquetColumnScan::TParquetColumnScan(
 {
     if (Strings_ != EStrings::Values) {
         if (!IsStringType(*Type_)) {
-            throw std::runtime_error("parquet column scan: dictionary codes of a column that is not a string");
+            throw std::logic_error("parquet column scan: dictionary codes of a column that is not a string");
         }
         Type_ = arrow::int32();
     }
@@ -414,7 +414,7 @@ TColumnRead TParquetColumnScan::Read(int64_t rows) {
 parquet::ColumnReader& TParquetColumnScan::Reader() {
     while (!Reader_ || !Reader_->HasNext()) {
         if (NextRowGroup_ == RowGroups_.size()) {
-            throw std::runtime_error("parquet column scan ran past its row groups");
+            throw std::logic_error("parquet column scan ran past its row groups");
         }
         auto rowGroup = File_.RowGroup(RowGroups_[NextRowGroup_++]);
         ChunkDictionary_.reset();

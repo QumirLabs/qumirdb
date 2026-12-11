@@ -14,13 +14,13 @@ std::vector<TValueLayout> RowLayouts(const NQumir::NAst::TTypePtr& type) {
     using namespace NQumir::NAst;
     auto structure = TMaybeType<TStructType>(UnwrapNamedValueType(type));
     if (!structure) {
-        throw std::runtime_error("row type must be a struct");
+        throw std::logic_error("row type must be a struct");
     }
     std::vector<TValueLayout> layouts;
     for (const auto& [name, field] : structure.Cast()->Fields) {
         const auto value = ValueTypeOf(field);
         if (!value) {
-            throw std::runtime_error("unsupported row column: " + SqlTypeName(field));
+            throw std::logic_error("unsupported row column: " + SqlTypeName(field));
         }
         layouts.push_back({
             .Width = value->Width,

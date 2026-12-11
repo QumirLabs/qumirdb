@@ -565,10 +565,10 @@ struct TParquetRowReader::TImpl {
         , Reader(std::move(reader))
     {
         if (!Reader) {
-            throw std::invalid_argument("parquet row reader is null");
+            throw std::logic_error("parquet row reader is null");
         }
         if (columnNames.empty()) {
-            throw std::invalid_argument(
+            throw std::logic_error(
                 "parquet row reader requires at least one column name");
         }
 
@@ -607,14 +607,14 @@ struct TParquetRowReader::TImpl {
         for (const auto& columnName : columnNames) {
             auto found = fieldsByName.find(columnName);
             if (found == fieldsByName.end()) {
-                throw std::invalid_argument(
+                throw std::logic_error(
                     "parquet row reader: unknown column '" +
                     columnName + "'");
             }
             const auto* schemaField = found->second;
             const int fileIndex = schemaField->column_index;
             if (fileIndex < 0 || fileIndex >= Metadata->num_columns()) {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "parquet schema manifest has an invalid column index");
             }
             auto [uniqueColumn, inserted] = uniqueColumns.emplace(
