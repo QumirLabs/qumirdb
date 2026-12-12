@@ -1337,46 +1337,19 @@ NQumir::NAst::TExprPtr BuildWindowTopAst(
     return std::move(builder).Build();
 }
 
-// The stage entries of a window program over kernel/state/window.oz:
-// window_create passes the slots, a null Top slot without a partial window.
-std::vector<NQumir::NAst::TExprPtr> BuildWindowStageAst(NQumir::NAst::TTypeFactory& types, bool top)
+// The Top slot of kernel/state/window.oz: window_top of a partial window, else null.
+NQumir::NAst::TExprPtr WindowTopSlot(NQumir::NAst::TTypeFactory& types, bool top)
 {
-    using namespace NQumir::NAst;
     using namespace NQumir::NAst::NLiterals;
     namespace Oz = NKernel::NOz;
-
-    auto i64Type = types.MakeInteger();
-    auto ptrU8Type = Ptr(types, types.MakeInteger(TIntegerType::U8));
-    auto rowSetType = QumirDbNamedType(types, "TRowSet");
-    TExprPtr topSlot;
     if (top) {
-        topSlot = Oz::Unary("fnptr"_op, Oz::Ident("window_top"));
-    } else {
-        std::vector<TTypePtr> params;
-        for (auto& [name, type] : WindowTopParams(types)) {
-            params.push_back(type);
-        }
-        topSlot = Oz::Cast(Int64Literal(types, 0), Ptr(types, types.MakeFunction(std::move(params), i64Type)));
+        return Oz::Unary("fnptr"_op, Oz::Ident("window_top"));
     }
-    Oz::TFunBuilder create("window_create");
-    create
-        .Param("params", Ptr(types, QumirDbNamedType(types, "KernelParams")))
-        .Return(ptrU8Type)
-        .Stmt(Oz::Return(Oz::Call("qdb_window_create", {
-            Oz::Ident("params"), Oz::Unary("fnptr"_op, Oz::Ident("window_run")), std::move(topSlot)})));
-    Oz::TFunBuilder execute("window_execute");
-    execute
-        .Param("state", ptrU8Type)
-        .Param("port", i64Type)
-        .Param("input", Ptr(types, rowSetType))
-        .Param("output", types.MakeReference(rowSetType))
-        .Return(i64Type)
-        .Stmt(Oz::Return(Oz::Call("qdb_window_execute", {
-            Oz::Ident("state"), Oz::Ident("port"), Oz::Ident("input"), Oz::Ident("output")})));
-    std::vector<TExprPtr> stage;
-    stage.push_back(std::move(create).Build());
-    stage.push_back(std::move(execute).Build());
-    return stage;
+    std::vector<NQumir::NAst::TTypePtr> params;
+    for (auto& [name, type] : WindowTopParams(types)) {
+        params.push_back(type);
+    }
+    return Oz::Cast(Int64Literal(types, 0), Ptr(types, types.MakeFunction(std::move(params), types.MakeInteger())));
 }
 
 // Appends the statements of the kernel library `kind`/`name` to `program`. A
@@ -2119,6 +2092,7 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
     std::string_view topFunc)
 {
     using namespace NQumir::NAst;
+    using namespace NQumir::NAst::NLiterals;
     auto& types = modules.Types();
     if (keys.empty()) {
         throw NQumir::TError("BuildWindowProgramAst: empty key list");
@@ -2162,8 +2136,10 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
         }
         programStmts.push_back(BuildWindowTopAst(types, keys, nullable, topFunc == "row_number"));
     }
-    for (auto& stmt : BuildWindowStageAst(types, !topFunc.empty())) {
-        programStmts.push_back(std::move(stmt));
+    std::vector<TExprPtr> slots{
+        NKernel::NOz::Unary("fnptr"_op, NKernel::NOz::Ident("window_run")), WindowTopSlot(types, !topFunc.empty())};
+    for (auto& entry : NKernel::GenStageEntriesAst(types, "window", std::move(slots))) {
+        programStmts.push_back(std::move(entry));
     }
     return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(programStmts));
 }
