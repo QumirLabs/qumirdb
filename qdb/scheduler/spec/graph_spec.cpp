@@ -212,6 +212,17 @@ std::unique_ptr<ITask> MakeSortTask(
 
 std::shared_ptr<const TKernelCode> BindProjectCode(const TProjectPlanData& plan, const TNodeTaskContext& context)
 {
+    // The words index these by computed column.
+    if (plan.ComputedIsString.size() != plan.ComputedWidths.size()
+        || plan.ComputedIsNullable.size() != plan.ComputedWidths.size())
+    {
+        Invalid("project computed columns must have a width, a string flag and a nullable flag each");
+    }
+    for (const auto& column : plan.Columns) {
+        if (column.Index < 0 || (column.Computed && static_cast<size_t>(column.Index) >= plan.ComputedWidths.size())) {
+            Invalid("project column index is out of range");
+        }
+    }
     return std::make_shared<TKernelCode>(TKernelCode{
         .Slot = SlotAt(context, plan.Kernel),
         .Runtime = context.Runtime,

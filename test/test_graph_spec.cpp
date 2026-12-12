@@ -983,6 +983,11 @@ TEST(GraphSpec, RejectsInvalidSpecs)
     spec.Nodes[1].Body = TCteSourceNode{.Out = {{1, 0}}, .Spool = 1};
     EXPECT_THROW(MaterializeGraph(spec, &sink), std::runtime_error);
 
+    // A pass-through whose computed column has no string and nullable flags.
+    spec = FanOutSpec();
+    spec.Nodes[1].Body = TPartialAggregateNode{.In = {0, 0}, .Out = {1, 0}, .PassThrough = TProjectPlanData{.ComputedWidths = {8}}};
+    EXPECT_THROW(MaterializeGraph(spec, &sink, slots), std::runtime_error);
+
     // Runtime filters need the runtime-filter kernel; records index the filter table.
     spec = FanOutSpec();
     spec.RuntimeFilterBindings = {{.Id = 3, .ProducerCount = 1}};
