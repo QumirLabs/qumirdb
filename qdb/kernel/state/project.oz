@@ -85,7 +85,7 @@
 
       ;; The buffers the output owns: the columns, then per computed column its
       ;; data, a string's offsets and a nullable column's mask.
-      (var buffers = 1)
+      (var buffers = 0)
       (var k = 0)
       (while (< k computed_count)
         (block
@@ -96,11 +96,8 @@
           (if (!= (& flags 2) 0)
             (block (= buffers (+ buffers 1))))
           (= k (+ k 1))))
-      (var out_columns =
-        (cast (call qdb_alloc (* (+ column_count 1) (call builtin::sizeof (cast 0 <ptr TColumn>))))
-              <ptr TColumn>))
-      (call qdb_rowset_init output out_columns column_count n selection buffers 1)
-      (call qdb_rowset_own output 0 (cast out_columns <ptr i8>))
+      (var out_columns = (call qdb_rowset_begin output column_count n buffers 1))
+      (field_assign output Selection selection)
       (var slot = 1)
 
       ;; The buffers the entry point fills: data at [k], masks at [K + k]; the
@@ -123,7 +120,7 @@
               (= slot (+ slot 1))))
           (if (!= (& flags 2) 0)
             (block
-              (var mask = (call qdb_project_alloc_zeroed (>> (+ n 7) 3)))
+              (var mask = (call qdb_project_alloc_zeroed (call qdb_mask_bytes n)))
               (= out [(+ computed_count k)] (cast mask <ptr u8>))
               (call qdb_rowset_own output slot (cast mask <ptr i8>))
               (= slot (+ slot 1))))
