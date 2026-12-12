@@ -3777,6 +3777,9 @@ class KernelTask {
       this.done = true;
       return TaskResult.FINISHED;
     }
+    if (this.status === statuses.error) {
+      throw new Error(`${stageLabel(this.stage)}: the kernel failed with status ERROR`);
+    }
     const inputs = this.node.inbound.length;
     if (this.status >= inputs) {
       throw new Error(

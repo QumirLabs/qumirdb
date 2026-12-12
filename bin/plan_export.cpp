@@ -1996,6 +1996,7 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
         {"needInput", static_cast<int64_t>(NQdb::KernelNeedInput)},
         {"hasOutput", static_cast<int64_t>(NQdb::KernelHasOutput)},
         {"finished", static_cast<int64_t>(NQdb::KernelFinished)},
+        {"error", static_cast<int64_t>(NQdb::KernelError)},
         {"noInput", NQdb::KernelNoInput},
     };
     layout["sharedMemory"] = llvm::json::Object{

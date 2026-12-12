@@ -117,7 +117,7 @@ async function rejectsStatus(context) {
     }),
     /the kernel asks for input 0 after its end/);
   for (const [status, error] of [
-    [-1, 'unsupported kernel status -1'],
+    [-1, 'the kernel failed with status ERROR'],
     [-4, 'unsupported kernel status -4'],
     [1, 'the kernel asks for input 1 of 1'],
   ]) {

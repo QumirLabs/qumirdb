@@ -823,6 +823,8 @@ ETaskResult TKernelTask::Execute() {
     }
     if (Status_ == KernelFinished) {
         Finished_ = true;
+    } else if (Status_ == KernelError) {
+        throw std::logic_error("kernel task: the kernel failed with status ERROR");
     } else if (Status_ >= static_cast<int64_t>(Inputs_.size())) {
         throw std::logic_error("kernel task: the kernel asks for input " + std::to_string(Status_)
             + " of " + std::to_string(Inputs_.size()));

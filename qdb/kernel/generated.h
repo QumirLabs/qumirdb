@@ -52,6 +52,9 @@ enum EKernelStatus : int64_t {
     // The next output: a call with port KernelNoInput.
     KernelHasOutput = -2,
     KernelFinished = -3,
+    // The kernel failed, and the task fails the query. Not a port: a call without
+    // input has port KernelNoInput.
+    KernelError = -1,
 };
 inline constexpr int64_t KernelNoInput = -1;
 using TKernelCreateFn = void* (*)(const TKernelParams* params);

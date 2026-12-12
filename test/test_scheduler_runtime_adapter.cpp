@@ -2494,7 +2494,7 @@ TEST(SchedulerRuntimeAdapter, KernelTaskRejectsAStatusOutsideTheLoop) {
     };
     for (const auto& [status, inputEnded, error] : {
             TCase{KernelNeedInput, true, "the kernel asks for input 0 after its end"},
-            TCase{-1, false, "unsupported kernel status -1"},
+            TCase{KernelError, false, "the kernel failed with status ERROR"},
             TCase{-4, false, "unsupported kernel status -4"},
             TCase{1, false, "the kernel asks for input 1 of 1"}}) {
         std::atomic<int> destroyCount = 0;
