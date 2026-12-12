@@ -500,7 +500,7 @@ std::unique_ptr<ITask> MakeNodeTask(
         } else if constexpr (std::is_same_v<TNode, TProjectNode>) {
             return std::make_unique<TKernelTask>(
                 BindProjectCode(node.Plan, context),
-                InputPort(connections, node.In), OutputPort(connections, node.Out));
+                std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TSortNode>) {
             return MakeSortTask(
                 node, InputPort(connections, node.In), OutputPort(connections, node.Out), context);
