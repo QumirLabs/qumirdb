@@ -19,7 +19,7 @@
   ;; columns. Create decodes them into the state once; execute reads only the state.
   ;;
   ;; Ports are read one at a time. A build side is read to its end, then the
-  ;; other side streams against it. Without a build side the join reads the side
+  ;; other side streams against it. Without a build side the join prefers the side
   ;; with fewer stored rows and streams the rest of the other side once one side
   ;; ends; an outer join without a build side stores both, for the unmatched rows.
   ;; A SEMI/ANTI join without a build side stores the left rows, then the right
@@ -224,25 +224,26 @@
     (block
       (return (|| (== (field st Kind) 0) (!= (field st Build) 0)))))
 
-  ;; The port to read next, before both inputs end.
-  (fun qdb_join_port ((var st <ref JoinState>)) -> i64
+  ;; The status that asks for the next input, before both end.
+  (fun qdb_join_ask ((var st <ref JoinState>)) -> i64
     (block
       (var mode = (field st Mode))
       (if (!= mode 0)
-        (block (return (- mode 1))))
+        (block (return (call qdb_kernel_need_input (- mode 1)))))
       (if (field st LeftDone)
-        (block (return 1)))
+        (block (return (call qdb_kernel_need_input 1))))
       (if (field st RightDone)
-        (block (return 0)))
+        (block (return (call qdb_kernel_need_input 0))))
       (var build = (field st Build))
       (if (== build 1)
-        (block (return 0)))
+        (block (return (call qdb_kernel_need_input 0))))
       (if (== build 2)
-        (block (return 1)))
+        (block (return (call qdb_kernel_need_input 1))))
       (if (== (field st Kind) 2)
-        (block (return 0)))
-      ;; The symmetric build reads the side with fewer stored rows, unless its
-      ;; last batch would take it past the other.
+        (block (return (call qdb_kernel_need_input 0))))
+      ;; The symmetric build prefers the side with fewer stored rows, unless its
+      ;; last batch would take it past the other. The partitions of one join prefer
+      ;; different sides, so none may wait for its own: see KernelPreferInput.
       (var left_stores = (field st LeftStore))
       (var right_stores = (field st RightStore))
       (var left_store = (index left_stores 0))
@@ -254,11 +255,11 @@
       (if (<= left_rows right_rows)
         (block
           (if (&& (> left_last 0) (>= (+ left_rows left_last) right_rows))
-            (block (return 1)))
-          (return 0)))
+            (block (return (call qdb_kernel_prefer_input 1))))
+          (return (call qdb_kernel_prefer_input 0))))
       (if (&& (> right_last 0) (>= (+ right_rows right_last) left_rows))
-        (block (return 0)))
-      (return 1)))
+        (block (return (call qdb_kernel_prefer_input 0))))
+      (return (call qdb_kernel_prefer_input 1))))
 
   ;; Runs a store or stream role over batch.
   (fun qdb_join_step
@@ -412,7 +413,7 @@
               (field_assign st Stream (cast 0 <ptr TRowSet>))
               (field_assign st StreamKept #f)
               (if (! (&& (field st LeftDone) (field st RightDone)))
-                (block (return (call qdb_kernel_need_input (call qdb_join_port st)))))
+                (block (return (call qdb_join_ask st))))
               (if (field st Finalized)
                 (block
                   (call qdb_join_release_store st 0)

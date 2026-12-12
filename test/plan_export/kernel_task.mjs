@@ -118,8 +118,8 @@ async function rejectsStatus(context) {
     /the kernel asks for input 0 after its end/);
   for (const [status, error] of [
     [-1, 'the kernel failed with status ERROR'],
-    [-4, 'unsupported kernel status -4'],
     [1, 'the kernel asks for input 1 of 1'],
+    [-5, 'the kernel asks for input 1 of 1'],
   ]) {
     await assert.rejects(
       runWithKernel(context, execute => (state, port, input, output) => {
@@ -130,10 +130,11 @@ async function rejectsStatus(context) {
   }
 }
 
-// Two input ports: a second source feeds the filter's port 1. The kernel reads
-// port 1 to its end, then port 0, and filters every batch with the real
-// execute; the task feeds each port only when asked and ends it with null.
-async function twoPorts(context) {
+// Two input ports: a second source feeds the filter's port 1. While port 1 is
+// open the kernel returns ask(statuses), then it reads port 0 to its end; it
+// filters every batch with the real execute. The calls with a port are
+// reads(n), n batches per source; the task ends each port with null.
+async function twoPorts(context, ask, reads) {
   const { test, tables, exec } = await filterProject(context);
   const filter = exec.nodes.find(stage => stage.kind === 'kernel');
   const edge = exec.edges.find(item => item.to === filter.id);
@@ -144,25 +145,22 @@ async function twoPorts(context) {
   exec.nodes = [...exec.nodes, second];
   exec.edges = [...exec.edges, { ...edge, from: second.id, input: 1 }];
   const calls = [];
+  let open = true;
   const result = await runExecWithKernel(context, exec, tables, (execute, { statuses }) =>
     (state, port, input, output) => {
       calls.push([Number(port), Number(input) !== 0]);
-      if (Number(port) === statuses.noInput) {
-        return 1n;
-      }
       if (Number(input) !== 0) {
         execute(state, 0n, input, output);
-        return port;
+      } else if (Number(port) === 0) {
+        return execute(state, 0n, input, output);
+      } else if (Number(port) === 1) {
+        open = false;
       }
-      return Number(port) === 1 ? BigInt(statuses.needInput) : execute(state, 0n, input, output);
+      return BigInt(open ? ask(statuses) : statuses.needInput);
     });
   const batches = (calls.length - 3) / 2;
-  assert.ok(batches >= 1);
-  assert.deepEqual(calls, [
-    [-1, false],
-    ...Array(batches).fill([1, true]), [1, false],
-    ...Array(batches).fill([0, true]), [0, false],
-  ]);
+  assert.ok(batches > 1);
+  assert.deepEqual(calls, [[-1, false], ...reads(batches)]);
   const golden = JSON.parse(readFileSync(test.golden, 'utf8'));
   compareResults(typedResult(exec, result), { ...golden, rows: [...golden.rows, ...golden.rows] }, {
     ordered: false,
@@ -242,8 +240,8 @@ async function keepAndFail(context) {
         env.qdb_kernel_keep(input);
         return BigInt(statuses.needInput);
       }
-      return Number(port) === statuses.noInput ? BigInt(statuses.needInput) : -4n;
-    }, { source: recordingSource(tables, batches) }), /unsupported kernel status -4/);
+      return BigInt(Number(port) === statuses.noInput ? statuses.needInput : statuses.error);
+    }, { source: recordingSource(tables, batches) }), /the kernel failed with status ERROR/);
   assert.ok(batches.length >= 1);
   assert.equal(releasedCount(batches), batches.length);
 }
@@ -328,7 +326,14 @@ export function tests(context) {
     { name: 'kernel-task/has-output', run: () => hasOutput(context) },
     { name: 'kernel-task/finished-with-output', run: () => finishedWithOutput(context) },
     { name: 'kernel-task/rejects-status', run: () => rejectsStatus(context) },
-    { name: 'kernel-task/two-ports', run: () => twoPorts(context) },
+    { name: 'kernel-task/two-ports', run: () => twoPorts(context, () => 1, batches => [
+      ...Array(batches).fill([1, true]), [1, false],
+      ...Array(batches).fill([0, true]), [0, false],
+    ]) },
+    // Port 1 is empty after each batch but its last, so a batch of port 0 comes next.
+    { name: 'kernel-task/prefers-port', run: () => twoPorts(context, ({ preferInput }) => preferInput - 1, batches => [
+      ...Array(batches - 1).fill([[1, true], [0, true]]).flat(), [1, true], [1, false], [0, true], [0, false],
+    ]) },
     { name: 'kernel-task/keep-give-back', run: () => keepAndGiveBack(context) },
     { name: 'kernel-task/keep-take', run: () => keepAndTake(context) },
     { name: 'kernel-task/keep-fail', run: () => keepAndFail(context) },

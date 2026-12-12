@@ -2430,8 +2430,9 @@ class OneRowTask {
 
 // Drives a stage kernel of the create/execute ABI with input ports 0..n-1 and
 // one output, as TKernelTask natively: feeds it the next batch of the port it
-// asks for, or null at that port's end, calls it without input while it has
-// output, and pushes each output batch it fills.
+// asks for (of any open port if it only prefers one), or null at that port's
+// end, calls it without input while it has output, and pushes each output batch
+// it fills.
 class KernelTask {
   constructor(stage, layout, shared) {
     this.stage = stage;
@@ -2600,6 +2601,25 @@ class KernelTask {
     arena.free(lent.ptr);
   }
 
+  // The input port that a NEED_INPUT or a PREFER_INPUT status names.
+  askedPort() {
+    const { needInput, preferInput } = this.layout.kernelStatus;
+    return this.status >= needInput ? this.status - needInput : preferInput - this.status;
+  }
+
+  // Fetches what the status asks for, with the port that answered.
+  fetchInput() {
+    const inputs = this.node.inbound;
+    const candidates = this.status <= this.layout.kernelStatus.preferInput ? inputs.length : 1;
+    for (let i = 0; i < candidates; ++i) {
+      const port = (this.askedPort() + i) % inputs.length;
+      if (this.inputEnded[port]) continue;
+      const fetched = inputs[port].connection.fetch();
+      if (fetched.result !== FetchResult.NO_DATA) return { port, fetched };
+    }
+    return null;
+  }
+
   async execute() {
     if (this.done) return TaskResult.FINISHED;
     const output = this.node.outbound[0].connection;
@@ -2609,9 +2629,9 @@ class KernelTask {
     let port = statuses.noInput;
     let fetched = null;
     if (this.status !== statuses.hasOutput) {
-      fetched = this.node.inbound[this.status].connection.fetch();
-      if (fetched.result === FetchResult.NO_DATA) return TaskResult.NEED_DATA;
-      port = this.status;
+      const input = this.fetchInput();
+      if (!input) return TaskResult.NEED_DATA;
+      ({ port, fetched } = input);
       if (fetched.result === FetchResult.FINISHED) {
         this.inputEnded[port] = true;
         fetched = null;
@@ -2667,17 +2687,17 @@ class KernelTask {
     if (this.status === statuses.error) {
       throw new Error(`${stageLabel(this.stage)}: the kernel failed with status ERROR`);
     }
-    const inputs = this.node.inbound.length;
-    if (this.status >= inputs) {
-      throw new Error(
-        `${stageLabel(this.stage)}: the kernel asks for input ${this.status} of ${inputs}`);
-    }
-    if (this.status >= 0 && this.inputEnded[this.status]) {
-      throw new Error(
-        `${stageLabel(this.stage)}: the kernel asks for input ${this.status} after its end`);
-    }
-    if (this.status < 0 && this.status !== statuses.hasOutput) {
-      throw new Error(`${stageLabel(this.stage)}: unsupported kernel status ${this.status}`);
+    if (this.status !== statuses.hasOutput) {
+      const asked = this.askedPort();
+      const inputs = this.node.inbound.length;
+      if (asked >= inputs) {
+        throw new Error(
+          `${stageLabel(this.stage)}: the kernel asks for input ${asked} of ${inputs}`);
+      }
+      if (this.inputEnded[asked]) {
+        throw new Error(
+          `${stageLabel(this.stage)}: the kernel asks for input ${asked} after its end`);
+      }
     }
     return TaskResult.OK;
   }

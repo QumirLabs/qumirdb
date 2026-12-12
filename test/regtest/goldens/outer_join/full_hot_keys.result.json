@@ -1,0 +1,6 @@
+{
+  "schema": "<struct (n i64) (ln i64) (rn i64) (lv <named Nullable [i64]>) (rv <named Nullable [i64]>)>",
+  "rows": [
+    ["320000", "160000", "160000", "225776000", "0"]
+  ]
+}

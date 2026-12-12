@@ -147,6 +147,7 @@
 
   ;; The statuses of a stage kernel's execute (EKernelStatus, qdb/kernel/generated.h).
   (fun qdb_kernel_need_input ((var port i64)) -> i64 (block (return port)))
+  (fun qdb_kernel_prefer_input ((var port i64)) -> i64 (block (return (- -4 port))))
   (fun qdb_kernel_has_output () -> i64 (block (return -2)))
   (fun qdb_kernel_finished () -> i64 (block (return -3)))
   (fun qdb_kernel_error () -> i64 (block (return -1)))
