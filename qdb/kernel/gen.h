@@ -185,11 +185,13 @@ NQumir::NAst::TExprPtr GenJoinResidualFilterAst(
     NQumir::NAst::TTypePtr rowSetType,
     NQumir::NAst::TTypePtr stringViewType);
 
-// Builds a vectorized project kernel for the COMPUTED columns only.
-// Signature: void <kernel>(rowSet, out, arena, regexHandles) - for each
+// Builds the project stage of the kernel ABI: project_create and project_execute
+// over the library of kernel/state/project.oz, and its entry point
+// void project_entry(rowSet, out, arena, regexHandles, inputSelection) - for each
 // row i and each computed projection k: out[k][i] = (cast) <expr_k>. Output
 // buffer k holds values of computedTypes[k]; the explicit cast pins the buffer
-// type. ident projections are NOT here (handled zero-copy by project_exec).
+// type. A non-null inputSelection limits the rows evaluated to the ones it
+// selects. Ident projections are not here: the library passes their columns on.
 NQumir::NAst::TExprPtr GenProjectKernelAst(
     NQumir::NAst::TTypeFactory& types,
     std::vector<NQumir::NAst::TExprPtr> computedExprs,

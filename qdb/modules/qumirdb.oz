@@ -137,6 +137,12 @@
   (fun qdb_alloc ((var size i64)) -> <ptr i8> (attrs extern) (block))
   (fun qdb_free ((var ptr <ptr i8>)) -> void (attrs extern) (block))
 
+  ;; Defers the row errors of the calls between begin and end, for a stage that
+  ;; evaluates rows it may not output. begin returns the state end restores; end
+  ;; returns 1 when a row failed in between.
+  (fun qdb_row_errors_begin () -> i64 (attrs extern) (block))
+  (fun qdb_row_errors_end ((var saved i64)) -> i64 (attrs extern) (block))
+
   ;; The statuses of a stage kernel's execute (EKernelStatus, qdb/kernel/generated.h).
   (fun qdb_kernel_need_input ((var port i64)) -> i64 (block (return port)))
   (fun qdb_kernel_has_output () -> i64 (block (return -2)))

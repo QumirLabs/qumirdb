@@ -26,49 +26,64 @@
     {
       "entrypoints": {},
       "id": 2,
-      "kind": "project",
+      "kind": "kernel",
+      "label": "project",
       "output": [
         {
-          "inputIndex": 0,
           "name": "k",
           "nullable": false,
-          "source": "passthrough",
           "type": "i64"
         }
       ],
-      "stageId": 5
+      "stageId": 5,
+      "words": [
+        0,
+        1,
+        0,
+        0
+      ]
     },
     {
       "entrypoints": {},
       "id": 3,
-      "kind": "project",
+      "kind": "kernel",
+      "label": "project",
       "output": [
         {
-          "inputIndex": 0,
-          "name": "u.k",
+          "name": "k",
           "nullable": false,
-          "source": "passthrough",
           "type": "i64"
         }
       ],
-      "stageId": 4
+      "stageId": 4,
+      "words": [
+        0,
+        1,
+        0,
+        0
+      ]
     },
     {
       "entrypoints": {},
       "id": 4,
-      "kind": "project",
+      "kind": "kernel",
+      "label": "project",
       "output": [
         {
-          "computedIndex": 0,
-          "isString": false,
           "name": "__group__",
           "nullable": false,
-          "source": "computed",
-          "type": "i64",
-          "width": 8
+          "type": "i64"
         }
       ],
-      "stageId": 3
+      "stageId": 3,
+      "words": [
+        0,
+        1,
+        1,
+        -1,
+        8,
+        0
+      ]
     },
     {
       "entrypoints": {},
@@ -97,17 +112,22 @@
     {
       "entrypoints": {},
       "id": 6,
-      "kind": "project",
+      "kind": "kernel",
+      "label": "project",
       "output": [
         {
-          "inputIndex": 1,
           "name": "n",
           "nullable": false,
-          "source": "passthrough",
           "type": "i64"
         }
       ],
-      "stageId": 1
+      "stageId": 1,
+      "words": [
+        0,
+        1,
+        0,
+        1
+      ]
     }
   ],
   "edges": [

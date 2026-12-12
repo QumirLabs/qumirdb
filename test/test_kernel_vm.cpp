@@ -74,14 +74,14 @@ std::vector<int64_t> RunProject(EKernelBackend backend) {
     std::vector<TExprPtr> exprs = {Parse("(+ (* k 10) v)")};
     std::vector<TTypePtr> types = {NKernel::AnnotateExprType(TestTypes(), exprs[0], inputType, TestAnnotation())};
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = backend});
-    auto dispatch = compiler.CompileProject(
+    auto kernel = compiler.CompileProject(
         NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types));
     TKeyValueBatch batch{.Keys = {1, 2, 3}, .Values = {7, 8, 9}};
-    auto rowSet = batch.RowSet();
-    std::vector<int64_t> output(batch.Keys.size());
-    std::array<void*, 2> outBuffers = {output.data(), nullptr};
-    dispatch(&rowSet, outBuffers.data(), nullptr);
-    return output;
+    auto output = NTest::ExecuteProjectKernel(kernel, batch.RowSet(), {8});
+    const auto* values = reinterpret_cast<const int64_t*>(output.Columns[0].Data);
+    std::vector<int64_t> result(values, values + batch.Keys.size());
+    Release(&output);
+    return result;
 }
 
 TAggregateKernels CompileSumByKey(EKernelBackend backend) {

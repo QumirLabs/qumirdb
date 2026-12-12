@@ -153,7 +153,7 @@ TEST(KernelSpec, BuildsProjectSpecFromComputedExpressions) {
     std::vector<TTypePtr> types = {f64};
 
     auto spec = NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(),
-        input, exprs, types, "qdb_project_test");
+        input, exprs, types);
 
     EXPECT_EQ(spec.Kind, NKernel::EOperatorKernelKind::UnaryStreaming);
     EXPECT_EQ(spec.OperatorName, "project-compute");
@@ -170,9 +170,10 @@ TEST(KernelSpec, BuildsProjectSpecFromComputedExpressions) {
     ASSERT_EQ(output->Fields.size(), 1u);
     EXPECT_EQ(output->Fields[0].first, "computed_0");
     EXPECT_EQ(output->Fields[0].second, f64);
-    ASSERT_EQ(spec.Entrypoints.size(), 1u);
-    EXPECT_EQ(spec.Entrypoints[0].Name, "qdb_project_test");
-    EXPECT_EQ(spec.Entrypoints[0].Abi, "void(ref TRowSet, ptr ptr i8)");
+    ASSERT_EQ(spec.Entrypoints.size(), 2u);
+    EXPECT_EQ(spec.Entrypoints[0].Name, "project_create");
+    EXPECT_EQ(spec.Entrypoints[1].Name, "project_execute");
+    EXPECT_EQ(spec.Entrypoints[1].Abi, "i64(ptr u8, i64, ptr TRowSet, ref TRowSet)");
     ASSERT_EQ(spec.SourceModules.size(), 1u);
     EXPECT_EQ(spec.SourceModules[0], "qumirdb");
 }

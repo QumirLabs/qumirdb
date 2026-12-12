@@ -69,6 +69,11 @@ void qdb_observe_build_table(int64_t side, int64_t keys, int64_t capacity, int64
 void qdb_observe_retained(const NQdb::TRowSet* batch, int64_t input);
 void qdb_observe_released(const NQdb::TRowSet* batch, int64_t input);
 
+// BeginRowErrorDeferral and EndRowErrorDeferral of execution_context.h for
+// oz-lang stages; end returns 1 when a row failed in between.
+int64_t qdb_row_errors_begin();
+int64_t qdb_row_errors_end(int64_t saved);
+
 int64_t qdb_filter_string_compare(
     const uint8_t* left, int64_t leftSize,
     const uint8_t* right, int64_t rightSize);
