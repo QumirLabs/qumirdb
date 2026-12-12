@@ -44,54 +44,6 @@ std::shared_ptr<const NScheduler::TBlockingCode> MakePartialAggregateBlockingCod
         });
 }
 
-std::shared_ptr<const NScheduler::TBinaryBlockingCode> MakeWindowRangeCode()
-{
-    auto code = std::make_shared<NScheduler::TBinaryBlockingCode>(
-        [](NScheduler::ITaskState& state,
-           NScheduler::TInputPort& carries,
-           NScheduler::TInputPort& rows,
-           TRowSet& output)
-        {
-            auto* s = &static_cast<TWindowRangeBlockingState&>(state);
-            TRowSet rowSet{};
-            // A route lane sends its carries after all its rows, so read rows first.
-            while (!s->RowsFinished) {
-                auto fetch = rows.Fetch(rowSet);
-                if (fetch == NScheduler::EFetchResult::NO_DATA) {
-                    return NScheduler::ETaskResult::NEED_DATA;
-                }
-                if (fetch == NScheduler::EFetchResult::FINISHED) {
-                    s->RowsFinished = true;
-                    break;
-                }
-                s->Processor.Add(rowSet);
-                rowSet = {};
-            }
-            while (!s->CarriesFinished) {
-                auto fetch = carries.Fetch(rowSet);
-                if (fetch == NScheduler::EFetchResult::NO_DATA) {
-                    return NScheduler::ETaskResult::NEED_DATA;
-                }
-                if (fetch == NScheduler::EFetchResult::FINISHED) {
-                    s->CarriesFinished = true;
-                    break;
-                }
-                s->Processor.AddCarry(rowSet);
-                rowSet = {};
-            }
-            if (s->Processor.Next(output)) {
-                return NScheduler::ETaskResult::OK;
-            }
-            return NScheduler::ETaskResult::FINISHED;
-        });
-    code->RequiredSide = [](NScheduler::ITaskState& state) {
-        return static_cast<TWindowRangeBlockingState&>(state).RowsFinished
-            ? NScheduler::ERequiredSide::Left
-            : NScheduler::ERequiredSide::Right;
-    };
-    return code;
-}
-
 std::shared_ptr<const NScheduler::TFanOutCode> MakeWindowSampleCode()
 {
     using TEmit = NScheduler::TFanOutCode::TEmit;
