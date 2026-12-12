@@ -2455,18 +2455,12 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
         one.push_back(numI64(1));
         seedGroup = block(std::move(one));
     }
-    // The operations of EAggregateKernelOp (compiler.h); any other returns 0.
+    // The operations kernel/state/aggregate.oz lists; any other returns 0.
     auto opIs = [&](int64_t op) {
         return binary("==", ident("op"), numI64(op));
     };
     TExprPtr dispatch = numI64(0);
     if (rows) {
-        dispatch = NOz::If(opIs(5),
-            block({NOz::FieldAssign(ident("ht"), "RowExpectedGroups", ident("arg")), numI64(1)}),
-            std::move(dispatch));
-        dispatch = NOz::If(opIs(4),
-            block({NOz::FieldAssign(ident("ht"), "RowSwitchGroups", ident("arg")), numI64(1)}),
-            std::move(dispatch));
         dispatch = NOz::If(opIs(3),
             cast(call("agr_init", {
                 ident("ht"), ident("arg"),

@@ -9,9 +9,9 @@
 
 #include "plan_runner.h"
 #include "sql_plan.h"
+#include "stage_kernel_test_util.h"
 #include "test_types.h"
 #include "test_util.h"
-#include <qdb/exec/aggregate_exec.h>
 #include <qdb/io/io.h>
 #include <qdb/io/parquet/source.h>
 #include <qdb/kernel/compiler.h>
@@ -309,115 +309,6 @@ struct TPartialGroup {
 };
 
 } // namespace
-
-// The partial processor hands rows through once its sample shows too little
-// reduction, and empties a table that reaches its group bound.
-TEST(AggregateE2E, PartialAggregateProcessorJudgesItsReduction) {
-    const auto& input = *TestTypes().MakeStruct({
-        {"k", TestTypes().MakeInteger()},
-        {"v", TestTypes().MakeInteger()},
-    });
-    std::vector<TAggregateSpec> aggs = {{
-        .Name = "v", .Func = "sum",
-        .Arg = NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "v"),
-    }};
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    const auto kernels = compiler.CompileAggregate(
-        NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), input, {"k"}, aggs));
-    // The partial state of one row, (k, sum v), is the row itself.
-    const TUnaryStreamProcess identity = [](TRowSet&, TUnaryStreamingKernelState&) {};
-
-    struct TBatch {
-        std::vector<int64_t> Keys;
-        std::vector<int64_t> Values;
-        std::array<TColumn, 2> Columns;
-        TRowSet RowSet() {
-            Columns = {
-                TColumn{.Data = reinterpret_cast<char*>(Keys.data())},
-                TColumn{.Data = reinterpret_cast<char*>(Values.data())},
-            };
-            return TRowSet{
-                .Columns = Columns.data(), .ColumnCount = 2,
-                .RowCount = static_cast<int64_t>(Keys.size()), .RefCount = 1};
-        }
-    };
-    auto sumOfSums = [](const TRowSet& rowSet) {
-        int64_t sum = 0;
-        for (int64_t row = 0; row < rowSet.RowCount; ++row) {
-            sum += reinterpret_cast<const int64_t*>(rowSet.Columns[1].Data)[row];
-        }
-        return sum;
-    };
-    const TPartialAggregatePolicy judgeAfterFour{
-        .SampleRows = 4, .MinReduction = 2, .MaxGroups = 1 << 20};
-
-    // Distinct keys: once the sample is in, the table is emitted and every later
-    // batch passes through untouched.
-    {
-        TPartialAggregateProcessor processor(kernels, {}, judgeAfterFour, identity);
-        TBatch sample{{1, 2, 3, 4}, {10, 20, 30, 40}};
-        auto rowSet = sample.RowSet();
-        processor.Add(rowSet);
-        EXPECT_TRUE(processor.PassesThrough());
-        TRowSet output{};
-        ASSERT_TRUE(processor.Next(output));
-        EXPECT_EQ(output.RowCount, 4);
-        EXPECT_EQ(sumOfSums(output), 100);
-        Release(&output);
-
-        TBatch next{{5, 6}, {50, 60}};
-        rowSet = next.RowSet();
-        processor.Add(rowSet);
-        ASSERT_TRUE(processor.Next(output));
-        EXPECT_EQ(output.Columns, next.Columns.data());
-        EXPECT_EQ(output.RowCount, 2);
-        Release(&output);
-        EXPECT_FALSE(processor.Finish(output));
-    }
-
-    // Repeated keys: the sample reduces, so the table keeps hashing to the end.
-    {
-        TPartialAggregateProcessor processor(kernels, {}, judgeAfterFour, identity);
-        TBatch sample{{1, 1, 1, 1}, {10, 20, 30, 40}};
-        auto rowSet = sample.RowSet();
-        processor.Add(rowSet);
-        EXPECT_FALSE(processor.PassesThrough());
-        TRowSet output{};
-        EXPECT_FALSE(processor.Next(output));
-        TBatch next{{1, 2}, {50, 60}};
-        rowSet = next.RowSet();
-        processor.Add(rowSet);
-        EXPECT_FALSE(processor.Next(output));
-        ASSERT_TRUE(processor.Finish(output));
-        EXPECT_EQ(output.RowCount, 2);
-        EXPECT_EQ(sumOfSums(output), 210);
-        Release(&output);
-    }
-
-    // A bounded table emits its groups and restarts; without a pass-through
-    // projection the processor never hands rows through.
-    {
-        TPartialAggregateProcessor processor(
-            kernels, {}, {.SampleRows = 1, .MinReduction = 1 << 30, .MaxGroups = 3}, nullptr);
-        TBatch first{{1, 2, 3}, {10, 20, 30}};
-        auto rowSet = first.RowSet();
-        processor.Add(rowSet);
-        EXPECT_FALSE(processor.PassesThrough());
-        TRowSet output{};
-        ASSERT_TRUE(processor.Next(output));
-        EXPECT_EQ(output.RowCount, 3);
-        EXPECT_EQ(sumOfSums(output), 60);
-        Release(&output);
-        TBatch second{{3, 4}, {1, 2}};
-        rowSet = second.RowSet();
-        processor.Add(rowSet);
-        EXPECT_FALSE(processor.Next(output));
-        ASSERT_TRUE(processor.Finish(output));
-        EXPECT_EQ(output.RowCount, 2);
-        EXPECT_EQ(sumOfSums(output), 3);
-        Release(&output);
-    }
-}
 
 // The partial phase of a grouped cascade reduces in a bounded table and hands
 // rows through once its reduction is low; every mode must merge to the same
@@ -2399,10 +2290,10 @@ TEST(AggregateE2E, DictionaryKeysGroupByTheirStrings) {
         {.Name = "lo", .Func = "min", .Arg = ident("m")},
         {.Name = "hi", .Func = "max", .Arg = ident("m")},
     };
-    TAggregateProcessor processor(
-        TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileAggregate(
-            NKernel::BuildAggregateKernelSpec(types, TestAnnotation(), input, {"k"}, aggs)),
-        {.InitialCapacity = 8});
+    const auto kernels = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()})
+        .CompileAggregate(NKernel::BuildAggregateKernelSpec(types, TestAnnotation(), input, {"k"}, aggs));
+    NTest::TStageKernelRun stage(
+        kernels.Slot, AggregateStageWords({.InitialCapacity = 8}, kernels.StringMetadataBuffers));
 
     struct TGroup {
         int64_t Sum = 0;
@@ -2451,11 +2342,12 @@ TEST(AggregateE2E, DictionaryKeysGroupByTheirStrings) {
             TColumn{.Data = reinterpret_cast<char*>(values.data())},
         };
         TRowSet rows{.Columns = columns.data(), .ColumnCount = 3, .RowCount = 200, .RefCount = 1};
-        processor.Add(rows);
+        stage.Add(rows);
     }
 
-    TRowSet result{};
-    processor.Finish(result);
+    auto results = stage.Finish();
+    ASSERT_EQ(results.size(), 1u);
+    TRowSet result = results[0];
     ASSERT_EQ(result.RowCount, static_cast<int64_t>(expected.size()));
     auto stringAt = [&](int column, int64_t row) {
         const auto* offsets = static_cast<const int64_t*>(result.Columns[column].Offsets);
@@ -2486,8 +2378,10 @@ void CheckAggregateStatesAcrossRepeatedGrowth(bool stringKeys) {
         .Arg = NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "v"),
     }};
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    TAggregateProcessor processor(compiler.CompileAggregate(
-        NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), input, {"k"}, aggs)), {.InitialCapacity = 8});
+    const auto kernels = compiler.CompileAggregate(
+        NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), input, {"k"}, aggs));
+    NTest::TStageKernelRun stage(
+        kernels.Slot, AggregateStageWords({.InitialCapacity = 8}, kernels.StringMetadataBuffers));
     std::map<int64_t, int64_t> expected;
     std::vector<int64_t> insertionOrder;
     // Interleave inserts with updates across enough batches to grow repeatedly.
@@ -2514,10 +2408,11 @@ void CheckAggregateStatesAcrossRepeatedGrowth(bool stringKeys) {
         };
         TRowSet rows{.Columns = columns.data(), .ColumnCount = 2,
             .RowCount = 197, .RefCount = 1};
-        processor.Add(rows);
+        stage.Add(rows);
     }
-    TRowSet result{};
-    processor.Finish(result);
+    auto results = stage.Finish();
+    ASSERT_EQ(results.size(), 1u);
+    TRowSet result = results[0];
     ASSERT_EQ(result.RowCount, static_cast<int64_t>(expected.size()));
     auto* sums = reinterpret_cast<const int64_t*>(result.Columns[1].Data);
     auto* offsets = static_cast<const int64_t*>(result.Columns[0].Offsets);
@@ -2576,8 +2471,10 @@ TEST(AggregateE2E, NullableFloatAndWideStatesSurviveRepeatedGrowth) {
         }
     }
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    TAggregateProcessor processor(compiler.CompileAggregate(
-        NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), input, {"k"}, aggs)), {.InitialCapacity = 8});
+    const auto kernels = compiler.CompileAggregate(
+        NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), input, {"k"}, aggs));
+    NTest::TStageKernelRun stage(
+        kernels.Slot, AggregateStageWords({.InitialCapacity = 8}, kernels.StringMetadataBuffers));
     struct TReference {
         int64_t Count = 0;
         int64_t ValidCount = 0;
@@ -2644,10 +2541,11 @@ TEST(AggregateE2E, NullableFloatAndWideStatesSurviveRepeatedGrowth) {
             .Selection = selection.data(),
             .RefCount = 1,
         };
-        processor.Add(rows);
+        stage.Add(rows);
     }
-    TRowSet result{};
-    ASSERT_TRUE(processor.Finish(result));
+    auto results = stage.Finish();
+    ASSERT_EQ(results.size(), 1u);
+    TRowSet result = results[0];
     ASSERT_EQ(result.ColumnCount, 9);
     ASSERT_EQ(result.RowCount, static_cast<int64_t>(expected.size()));
     std::set<int64_t> seen;
@@ -2686,8 +2584,10 @@ TEST(AggregateE2E, MixedStringAndNumericReducersSurviveRepeatedGrowth) {
         {.Name = "max", .Func = "max", .Arg = NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "s")},
     };
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    TAggregateProcessor processor(compiler.CompileAggregate(
-        NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), input, {"k"}, aggs)), {.InitialCapacity = 8});
+    const auto kernels = compiler.CompileAggregate(
+        NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), input, {"k"}, aggs));
+    NTest::TStageKernelRun stage(
+        kernels.Slot, AggregateStageWords({.InitialCapacity = 8}, kernels.StringMetadataBuffers));
     struct TReference {
         int64_t Sum = 0;
         std::string Min;
@@ -2729,10 +2629,11 @@ TEST(AggregateE2E, MixedStringAndNumericReducersSurviveRepeatedGrowth) {
             .RowCount = rowsPerBatch,
             .RefCount = 1,
         };
-        processor.Add(rows);
+        stage.Add(rows);
     }
-    TRowSet result{};
-    ASSERT_TRUE(processor.Finish(result));
+    auto results = stage.Finish();
+    ASSERT_EQ(results.size(), 1u);
+    TRowSet result = results[0];
     ASSERT_EQ(result.ColumnCount, 4);
     ASSERT_EQ(result.RowCount, static_cast<int64_t>(expected.size()));
     for (int64_t row = 0; row < result.RowCount; ++row) {
@@ -2757,7 +2658,7 @@ void CountRelease(TRowSet* rowSet) {
 class AggregateKernelTask : public testing::TestWithParam<EKernelBackend> {
 protected:
     // sum(v) grouped by k, over (k i64, v i64), with the row layout's kernels.
-    TAggregateKernels Compile() const {
+    TAggregateKernel Compile() const {
         const auto& inputType = *TestTypes().MakeStruct({
             {"k", TestTypes().MakeInteger()},
             {"v", TestTypes().MakeInteger()},
@@ -2777,7 +2678,7 @@ protected:
     // Runs the batches of (keys, values) through a task with the words of
     // `table`; returns sum by key.
     std::map<int64_t, int64_t> Run(
-        const TAggregateKernels& kernels,
+        const TAggregateKernel& kernels,
         std::vector<std::pair<std::vector<int64_t>, std::vector<int64_t>>> batches,
         const TAggregateTablePlan& table) const
     {
@@ -2909,6 +2810,113 @@ TEST_P(AggregateKernelTask, AnswersTheCallWithoutInputWithNeedInput) {
         1, state, KernelNoInput, static_cast<TRowSet*>(nullptr), &output), KernelNeedInput);
     EXPECT_EQ(output.RowCount, 0);
     EXPECT_EQ(output.Private, nullptr);
+}
+
+// The partial stage hands rows through once its sample shows too little
+// reduction, and empties a table that reaches its group bound.
+TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {
+    const auto& input = *TestTypes().MakeStruct({
+        {"k", TestTypes().MakeInteger()},
+        {"v", TestTypes().MakeInteger()},
+    });
+    std::vector<TAggregateSpec> aggs = {{
+        .Name = "v", .Func = "sum",
+        .Arg = NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "v"),
+    }};
+    const auto spec = NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), input, {"k"}, aggs);
+    // The partial state of one row, (k, sum v), is the row itself: a project
+    // that passes both columns on.
+    const auto identity = NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), input, {}, {});
+    const TProjectPlanData passThrough{.Columns = {{.Index = 0}, {.Index = 1}}};
+    TKernelCompiler compiler({
+        .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
+    const auto passing = compiler.CompilePartialAggregate(spec, &identity);
+    const auto bounded = compiler.CompilePartialAggregate(spec, nullptr);
+
+    struct TBatch {
+        std::vector<int64_t> Keys;
+        std::vector<int64_t> Values;
+        std::array<TColumn, 2> Columns;
+        TRowSet RowSet() {
+            Columns = {
+                TColumn{.Data = reinterpret_cast<char*>(Keys.data())},
+                TColumn{.Data = reinterpret_cast<char*>(Values.data())},
+            };
+            return TRowSet{
+                .Columns = Columns.data(), .ColumnCount = 2,
+                .RowCount = static_cast<int64_t>(Keys.size()), .RefCount = 1};
+        }
+    };
+    // The rows and the sum of the sums of each output, which it releases.
+    using TOutputs = std::vector<std::pair<int64_t, int64_t>>;
+    auto sums = [](std::vector<TRowSet> outputs) {
+        TOutputs result;
+        for (auto& output : outputs) {
+            int64_t sum = 0;
+            for (int64_t row = 0; row < output.RowCount; ++row) {
+                sum += reinterpret_cast<const int64_t*>(output.Columns[1].Data)[row];
+            }
+            result.emplace_back(output.RowCount, sum);
+            Release(&output);
+        }
+        return result;
+    };
+    const TPartialAggregatePolicy judgeAfterFour{
+        .SampleRows = 4, .MinReduction = 2, .MaxGroups = 1 << 20};
+
+    // Distinct keys: once the sample is in, the table is emitted and every later
+    // batch passes through untouched, with the largest factor too.
+    for (const uint64_t minReduction : {uint64_t{2}, uint64_t{1} << 62}) {
+        auto policy = judgeAfterFour;
+        policy.MinReduction = minReduction;
+        NTest::TStageKernelRun run(
+            passing.Slot, PartialAggregateStageWords(policy, {}, passing.StringMetadataBuffers, passThrough));
+        TBatch sample{{1, 2, 3, 4}, {10, 20, 30, 40}};
+        run.Add(sample.RowSet());
+        EXPECT_EQ(sums(run.TakeOutputs()), (TOutputs{{4, 100}}));
+        TBatch next{{5, 6}, {50, 60}};
+        run.Add(next.RowSet());
+        auto outputs = run.TakeOutputs();
+        ASSERT_EQ(outputs.size(), 1u);
+        EXPECT_EQ(outputs[0].Columns[0].Data, next.Columns[0].Data);
+        EXPECT_EQ(sums(std::move(outputs)), (TOutputs{{2, 110}}));
+        EXPECT_TRUE(run.Finish().empty());
+    }
+
+    // Repeated keys: the sample reduces, so the table keeps hashing to the end.
+    {
+        NTest::TStageKernelRun run(
+            passing.Slot, PartialAggregateStageWords(judgeAfterFour, {}, passing.StringMetadataBuffers, passThrough));
+        TBatch sample{{1, 1, 1, 1}, {10, 20, 30, 40}};
+        run.Add(sample.RowSet());
+        TBatch next{{1, 2}, {50, 60}};
+        run.Add(next.RowSet());
+        EXPECT_TRUE(run.TakeOutputs().empty());
+        EXPECT_EQ(sums(run.Finish()), (TOutputs{{2, 210}}));
+    }
+
+    // A bounded table emits its groups and restarts; without a pass-through
+    // projection the stage never hands rows through. A flush frees its table, so
+    // the heap is the same after each and at the end.
+    {
+        NTest::TStageKernelRun run(bounded.Slot, PartialAggregateStageWords(
+            {.SampleRows = 1, .MinReduction = 1 << 30, .MaxGroups = 3}, {}, bounded.StringMetadataBuffers,
+            std::nullopt));
+        TBatch first{{1, 2, 3}, {10, 20, 30}};
+        run.Add(first.RowSet());
+        EXPECT_EQ(sums(run.TakeOutputs()), (TOutputs{{3, 60}}));
+        const size_t heapBytes = run.HeapBytes();
+        for (int flush = 0; flush < 3; ++flush) {
+            run.Add(first.RowSet());
+            EXPECT_EQ(sums(run.TakeOutputs()), (TOutputs{{3, 60}}));
+            EXPECT_EQ(run.HeapBytes(), heapBytes);
+        }
+        TBatch second{{3, 4}, {1, 2}};
+        run.Add(second.RowSet());
+        EXPECT_TRUE(run.TakeOutputs().empty());
+        EXPECT_EQ(sums(run.Finish()), (TOutputs{{2, 3}}));
+        EXPECT_EQ(run.HeapBytes(), heapBytes);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, AggregateKernelTask, testing::Values(

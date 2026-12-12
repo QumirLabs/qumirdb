@@ -1,4 +1,5 @@
 #include "kernel_heap_fixture.h"
+#include "stage_kernel_test_util.h"
 
 // The layouts of the aggregate hash table: the row layout's kernels
 // (kernel/aggregation/aggregation_rows.oz) on their own, the aggregate
@@ -8,7 +9,6 @@
 #include "qumirdb_source_module.h"
 #include "test_types.h"
 
-#include <qdb/exec/aggregate_exec.h>
 #include <qdb/exec/instrumentation/operator.h>
 #include <qdb/exec/planner_helpers.h>
 #include <qdb/io/io.h>
@@ -114,7 +114,6 @@ struct THashTable {
 static_assert(sizeof(TArena) == TKernelCompiler::RowArenaSize);
 static_assert(sizeof(TTable) == TKernelCompiler::RowTableSize);
 static_assert(sizeof(TScratch) == TKernelCompiler::RowScratchSize);
-static_assert(sizeof(THashTable) == TKernelCompiler::HashTableSize);
 
 // An i64 key with one state word: rows of [hash, key, state], four rows per
 // arena block, so that every test spans several blocks.
@@ -595,8 +594,16 @@ std::string Render(const TColumn& column, EValue kind, int64_t row) {
     return "?";
 }
 
+// The instrumentation kernel, compiled once.
+std::shared_ptr<TKernelSlot> MeasurementKernel()
+{
+    static const auto measure =
+        TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileInstrumentation();
+    return measure;
+}
+
 // The kernels of an aggregate whose table may take the row layout.
-TAggregateKernels CompileWithRows(
+TAggregateKernel CompileWithRows(
     const TStructType& input,
     const std::vector<std::string>& keys,
     const std::vector<TAggregateSpec>& aggs)
@@ -694,23 +701,22 @@ struct TRun {
 };
 
 TRun Aggregate(
-    const TAggregateKernels& kernels,
+    const TAggregateKernel& kernels,
     const TAggregateTablePlan& plan,
     std::vector<TBatch>& batches,
     const std::vector<EValue>& outputs)
 {
-    static const auto measure = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileInstrumentation();
     TOperatorInstrumentation counters;
-    counters.Kernel = measure;
-    TAggregateProcessor processor(kernels, plan);
-    processor.SetInstrumentation(&counters);
+    counters.Kernel = MeasurementKernel();
+    std::vector<TRowSet> rowSets;
     for (auto& batch : batches) {
-        auto rowSet = batch.RowSet();
-        processor.Add(rowSet);
+        rowSets.push_back(batch.RowSet());
     }
+    auto results = NTest::RunStageKernel(
+        kernels.Slot, AggregateStageWords(plan, kernels.StringMetadataBuffers), rowSets, &counters);
     TRun run{.EndedInRows = counters.RowLayout};
-    TRowSet result{};
-    EXPECT_TRUE(processor.Finish(result));
+    EXPECT_EQ(results.size(), 1u);
+    TRowSet result = results.at(0);
     EXPECT_EQ(result.ColumnCount, static_cast<int64_t>(outputs.size()));
     for (int64_t row = 0; row < result.RowCount; ++row) {
         std::string text;
@@ -957,25 +963,23 @@ TEST_F(AggregateTable, RowLayoutReportsItsMemory) {
     EXPECT_EQ(kernels.RowBytes, 32);
     EXPECT_EQ(kernels.StateWords, 2u);
     TOperatorInstrumentation counters;
-    counters.Kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileInstrumentation();
-    TAggregateProcessor processor(kernels, {.Layout = EAggregateTableLayout::Row});
-    processor.SetInstrumentation(&counters);
+    counters.Kernel = MeasurementKernel();
     TBatch batch({EValue::I64, EValue::I64});
     for (int64_t key = 0; key < 3000; ++key) {
         batch.Add({key, key});
     }
-    auto rowSet = batch.RowSet();
-    processor.Add(rowSet);
+    auto results = NTest::RunStageKernel(kernels.Slot,
+        AggregateStageWords({.Layout = EAggregateTableLayout::Row}, kernels.StringMetadataBuffers),
+        {batch.RowSet()}, &counters);
     EXPECT_TRUE(counters.RowLayout);
     EXPECT_EQ(counters.Groups, 3000u);
     // Entries for 3000 groups at most half full.
     EXPECT_EQ(counters.HashCapacity, 8192u);
     // The entries and one arena block of 16,384 rows.
     EXPECT_GE(counters.HashMemoryPeakBytes, 8192u * 8 + 16384u * 32);
-    TRowSet result{};
-    ASSERT_TRUE(processor.Finish(result));
-    EXPECT_EQ(result.RowCount, 3000);
-    Release(&result);
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0].RowCount, 3000);
+    Release(&results[0]);
 }
 
 // The top-level functions of the aggregate program, with or without a row layout.
@@ -1028,24 +1032,10 @@ TEST_F(AggregateTable, RowLayoutNeedsTheSpecFlag) {
     }
     EXPECT_TRUE(swissFunctions.contains("aggregate_dispatch"));
 
-    // Its kernel serves none of the row layout's operations and stays swiss.
-    THashTable table;
-    ASSERT_NE(swiss.Dispatch(&table, nullptr, 8, static_cast<int64_t>(EAggregateKernelOp::Init)), 0);
-    for (const auto op : {EAggregateKernelOp::InitRows, EAggregateKernelOp::SwitchToRowsAt,
-                          EAggregateKernelOp::ExpectRowGroups}) {
-        EXPECT_EQ(swiss.Dispatch(&table, nullptr, 2, static_cast<int64_t>(op)), 0);
-    }
-    EXPECT_EQ(table.RowSwitchGroups, 0);
-    EXPECT_EQ(table.RowExpectedGroups, 0);
-    TBatch batch({EValue::I64, EValue::I64});
-    for (int64_t key = 0; key < 100; ++key) {
-        batch.Add({key, key});
-    }
-    auto rowSet = batch.RowSet();
-    EXPECT_EQ(swiss.Dispatch(&table, &rowSet, 0, static_cast<int64_t>(EAggregateKernelOp::Update)), 0);
-    EXPECT_EQ(table.Size, 100);
-    EXPECT_NE(table.Keys, nullptr);
-    EXPECT_EQ(table.RowTable.Entries, nullptr);
+    // A table that starts in rows fails on its kernel.
+    EXPECT_THROW(NTest::RunStageKernel(swiss.Slot,
+        AggregateStageWords({.Layout = EAggregateTableLayout::Row}, swiss.StringMetadataBuffers), {}),
+        std::logic_error);
 }
 
 // A string key is a 16-byte handle in the row (pointer and size), whose bytes
@@ -1157,24 +1147,22 @@ TEST_F(AggregateTable, ExpectRowGroupsSizesTheEntriesOfTheMove) {
          })
     {
         TOperatorInstrumentation counters;
-        counters.Kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileInstrumentation();
-        TAggregateProcessor processor(kernels, {
-            .InitialCapacity = 512, .RowSwitchGroups = 100, .RowExpectedGroups = expected});
-        processor.SetInstrumentation(&counters);
+        counters.Kernel = MeasurementKernel();
+        NTest::TStageKernelRun run(kernels.Slot, AggregateStageWords({
+            .InitialCapacity = 512, .RowSwitchGroups = 100, .RowExpectedGroups = expected},
+            kernels.StringMetadataBuffers), &counters);
         auto first = batchOf(0, 600);
-        auto firstRows = first.RowSet();
-        processor.Add(firstRows);
+        run.Add(first.RowSet());
         ASSERT_TRUE(counters.RowLayout) << expected;
         EXPECT_EQ(counters.HashCapacity, static_cast<uint64_t>(moved)) << expected;
         auto second = batchOf(600, 3000);
-        auto secondRows = second.RowSet();
-        processor.Add(secondRows);
+        run.Add(second.RowSet());
         EXPECT_EQ(counters.Groups, 3000u);
         EXPECT_EQ(counters.HashCapacity, static_cast<uint64_t>(final)) << expected;
-        TRowSet result{};
-        ASSERT_TRUE(processor.Finish(result));
-        EXPECT_EQ(result.RowCount, 3000);
-        Release(&result);
+        auto results = run.Finish();
+        ASSERT_EQ(results.size(), 1u);
+        EXPECT_EQ(results[0].RowCount, 3000);
+        Release(&results[0]);
     }
 }
 
@@ -1279,9 +1267,9 @@ TEST_F(AggregateTable, MoveIsSizedFromTheEstimate) {
     // The entries right after the move.
     auto movedCapacity = [&](const TAggregateTablePlan& plan) -> uint64_t {
         TOperatorInstrumentation counters;
-        counters.Kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileInstrumentation();
-        TAggregateProcessor processor(kernels, plan);
-        processor.SetInstrumentation(&counters);
+        counters.Kernel = MeasurementKernel();
+        NTest::TStageKernelRun run(
+            kernels.Slot, AggregateStageWords(plan, kernels.StringMetadataBuffers), &counters);
         std::array<TColumn, 2> columns{};
         uint64_t moved = 0;
         for (int64_t begin = 0; begin < Groups; begin += BatchRows) {
@@ -1293,15 +1281,15 @@ TEST_F(AggregateTable, MoveIsSizedFromTheEstimate) {
                 .RowCount = std::min(BatchRows, Groups - begin),
                 .RefCount = 1,
             };
-            processor.Add(batch);
+            run.Add(batch);
             if (counters.RowLayout && moved == 0) {
                 moved = counters.HashCapacity;
             }
         }
-        TRowSet result{};
-        EXPECT_TRUE(processor.Finish(result));
-        EXPECT_EQ(result.RowCount, Groups);
-        Release(&result);
+        auto results = run.Finish();
+        EXPECT_EQ(results.size(), 1u);
+        EXPECT_EQ(results.at(0).RowCount, Groups);
+        Release(&results.at(0));
         return moved;
     };
     const auto exact = autoPlan({.InitialCapacity = 1 << 20, .Groups = Groups});
@@ -1355,14 +1343,8 @@ TEST_F(AggregateTable, InstrumentationCountsTheMoveOnce) {
     auto i64 = TestTypes().MakeInteger();
     const auto& input = *TestTypes().MakeStruct({{"k", i64}, {"v", i64}});
     const auto kernels = CompileWithRows(input, {"k"}, {Agg("c", "count"), Agg("s", "sum", "v")});
-    auto dispatch = [&](THashTable& table, TRowSet* batch, int64_t arg, EAggregateKernelOp op) {
-        return kernels.Dispatch(&table, batch, arg, static_cast<int64_t>(op));
-    };
     TOperatorInstrumentation counters;
-    counters.Kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileInstrumentation();
-    auto observe = [&](THashTable& table) {
-        counters.ObserveHash(&table, 0, false, kernels.StringMetadataBuffers);
-    };
+    counters.Kernel = MeasurementKernel();
     auto batchOf = [](int64_t from, int64_t to) {
         TBatch batch({EValue::I64, EValue::I64});
         for (int64_t key = from; key < to; ++key) {
@@ -1371,34 +1353,27 @@ TEST_F(AggregateTable, InstrumentationCountsTheMoveOnce) {
         return batch;
     };
     // 64 slots, at least a swiss group on every target, so the table doubles
-    // once and moves at 128 slots, with 112 groups.
-    THashTable table;
-    ASSERT_NE(dispatch(table, nullptr, 64, EAggregateKernelOp::Init), 0);
-    ASSERT_EQ(table.Capacity, 64);
-    ASSERT_EQ(dispatch(table, nullptr, 100, EAggregateKernelOp::SwitchToRowsAt), 1);
-    observe(table);
+    // once and moves at 128 slots, with 112 groups, to entries for 224 groups.
+    NTest::TStageKernelRun run(kernels.Slot,
+        AggregateStageWords({.InitialCapacity = 64, .RowSwitchGroups = 100}, kernels.StringMetadataBuffers),
+        &counters);
     auto first = batchOf(0, 600);
-    auto firstRows = first.RowSet();
-    ASSERT_EQ(dispatch(table, &firstRows, 0, EAggregateKernelOp::Update), 0);
-    observe(table);
-    ASSERT_NE(table.RowTable.Entries, nullptr);
-    EXPECT_EQ(table.RowMovedFromSlots, 128);
-    // The move is the first rebuild of the row layout; the entries may grow
-    // after it as the rest of the batch arrives.
-    ASSERT_GE(table.RowRebuilds, 1);
-    EXPECT_EQ(counters.HashGrowthEvents, 1 + static_cast<uint64_t>(table.RowRebuilds));
+    run.Add(first.RowSet());
+    ASSERT_TRUE(counters.RowLayout);
+    // The doubling, the move, then one growth for the 600 groups the chunk may reach.
+    EXPECT_EQ(counters.HashCapacity, 2048u);
+    EXPECT_EQ(counters.HashGrowthEvents, 3u);
     EXPECT_EQ(counters.Rehashes, counters.HashGrowthEvents);
-    const uint64_t growths = counters.HashGrowthEvents;
-    const int64_t rebuilds = table.RowRebuilds;
     auto second = batchOf(600, 3000);
-    auto secondRows = second.RowSet();
-    ASSERT_EQ(dispatch(table, &secondRows, 0, EAggregateKernelOp::Update), 0);
-    observe(table);
-    // The entries grow at least once for five times the groups.
-    EXPECT_GT(table.RowRebuilds, rebuilds);
-    EXPECT_EQ(counters.HashGrowthEvents - growths, static_cast<uint64_t>(table.RowRebuilds - rebuilds));
+    run.Add(second.RowSet());
+    // One growth for the batch's first chunk of 2,048 rows; the rest fits.
+    EXPECT_EQ(counters.HashCapacity, 8192u);
+    EXPECT_EQ(counters.HashGrowthEvents, 4u);
     EXPECT_EQ(counters.Rehashes, counters.HashGrowthEvents);
     EXPECT_EQ(counters.Groups, 3000u);
+    for (auto& result : run.Finish()) {
+        Release(&result);
+    }
 }
 
 // ---- the measurement behind AggregateRowLayoutMinGroups ----
@@ -1479,10 +1454,9 @@ TEST_F(AggregateTable, DISABLED_LayoutMicrobenchmark) {
                 };
                 auto runTask = [&](const TTask& task, const TAggregateTablePlan& plan) {
                     TOperatorInstrumentation counters;
-                    static const auto measure = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileInstrumentation();
-                    counters.Kernel = measure;
-                    TAggregateProcessor processor(kernels, plan);
-                    processor.SetInstrumentation(&counters);
+                    counters.Kernel = MeasurementKernel();
+                    NTest::TStageKernelRun stage(
+                        kernels.Slot, AggregateStageWords(plan, kernels.StringMetadataBuffers), &counters);
                     std::array<TColumn, 4> columns{};
                     const auto start = std::chrono::steady_clock::now();
                     for (int64_t begin = 0; begin < rows; begin += BatchRows) {
@@ -1499,14 +1473,13 @@ TEST_F(AggregateTable, DISABLED_LayoutMicrobenchmark) {
                             .RowCount = std::min(BatchRows, rows - begin),
                             .RefCount = 1,
                         };
-                        processor.Add(batch);
+                        stage.Add(batch);
                     }
                     const auto updated = std::chrono::steady_clock::now();
-                    TRowSet output{};
-                    processor.Finish(output);
+                    auto outputs = stage.Finish();
                     const auto finished = std::chrono::steady_clock::now();
-                    const auto groupsOut = output.RowCount;
-                    Release(&output);
+                    const auto groupsOut = outputs.at(0).RowCount;
+                    Release(&outputs.at(0));
                     return TResult{
                         .UpdateNs = std::chrono::duration<double, std::nano>(updated - start).count() / rows,
                         .FinishNs = std::chrono::duration<double, std::nano>(finished - updated).count()

@@ -3,7 +3,6 @@
 #include "stage_kernel_test_util.h"
 #include "test_types.h"
 
-#include <qdb/exec/aggregate_exec.h>
 #include <qdb/exec/join_exec.h>
 #include <qdb/exec/planner_helpers.h>
 #include <qdb/exec/row_join_exec.h>
@@ -149,17 +148,15 @@ NKernel::TOperatorKernelSpec AggregateSpec()
     return NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), KeyValueType(), {"k"}, aggs);
 }
 
-std::map<int64_t, int64_t> RunAggregate(TAggregateKernels kernels)
+// Runs two batches through the aggregate stage of `slot`.
+std::map<int64_t, int64_t> RunAggregate(std::shared_ptr<TKernelSlot> slot, const std::vector<int64_t>& stringBuffers)
 {
-    TAggregateProcessor processor(std::move(kernels));
     TKeyValueBatch first{.Keys = {1, 2, 1, 3}, .Values = {10, 20, 30, 40}};
     TKeyValueBatch second{.Keys = {3, 4, 2}, .Values = {1, 2, 3}};
-    auto rows = first.RowSet();
-    processor.Add(rows);
-    rows = second.RowSet();
-    processor.Add(rows);
-    TRowSet result{};
-    EXPECT_TRUE(processor.Finish(result));
+    auto results = NTest::RunStageKernel(
+        std::move(slot), AggregateStageWords({}, stringBuffers), {first.RowSet(), second.RowSet()});
+    EXPECT_EQ(results.size(), 1u);
+    TRowSet result = results.at(0);
     std::map<int64_t, int64_t> groups;
     const auto* keys = reinterpret_cast<const int64_t*>(result.Columns[0].Data);
     const auto* sums = reinterpret_cast<const int64_t*>(result.Columns[1].Data);
@@ -193,7 +190,7 @@ std::map<int64_t, int64_t> LoadAndRunAggregate(const std::string& bytes)
         slots.push_back(kernel.Slot);
     }
     LoadKernelImage(DeserializeKernelImage(bytes), slots);
-    return RunAggregate(std::move(aggregate));
+    return RunAggregate(aggregate.Slot, aggregate.StringMetadataBuffers);
 }
 
 const TStructType& LeftJoinType()
@@ -472,7 +469,8 @@ TEST(KernelImage, ProjectAndAggregateHashBindFromImageSlots)
 TEST(KernelImage, AggregateRoundTrip)
 {
     TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    const auto expected = RunAggregate(jit.CompileAggregate(AggregateSpec()));
+    const auto aggregate = jit.CompileAggregate(AggregateSpec());
+    const auto expected = RunAggregate(aggregate.Slot, aggregate.StringMetadataBuffers);
     EXPECT_EQ(expected, ExpectedSums);
     EXPECT_EQ(LoadAndRunAggregate(CompileAggregateImage()), expected);
 }
@@ -480,7 +478,8 @@ TEST(KernelImage, AggregateRoundTrip)
 TEST(KernelImage, AggregateBindsFromImageSlot)
 {
     TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    const auto expected = RunAggregate(jit.CompileAggregate(AggregateSpec()));
+    const auto jitted = jit.CompileAggregate(AggregateSpec());
+    const auto expected = RunAggregate(jitted.Slot, jitted.StringMetadataBuffers);
 
     std::vector<TGeneratedKernel> kernels;
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
@@ -499,10 +498,7 @@ TEST(KernelImage, AggregateBindsFromImageSlot)
     }
     LoadKernelImage(DeserializeKernelImage(bytes), slots);
 
-    auto bound = BindAggregateKernels(slots[aggregate.Kernel], aggregate);
-    EXPECT_EQ(bound.Slot, slots[aggregate.Kernel]);
-    EXPECT_EQ(bound.StateWords, aggregate.StateWords);
-    EXPECT_EQ(RunAggregate(std::move(bound)), expected);
+    EXPECT_EQ(RunAggregate(slots[aggregate.Kernel], aggregate.StringMetadataBuffers), expected);
     EXPECT_EQ(expected, ExpectedSums);
 }
 
@@ -518,7 +514,7 @@ TEST(KernelImage, DefaultLinkWritesNoPerfJitdump)
         TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
         auto aggregate = compiler.CompileAggregate(AggregateSpec());
         auto slots = LoadImageSlots(kernels, perf);
-        EXPECT_EQ(RunAggregate(std::move(aggregate)), ExpectedSums);
+        EXPECT_EQ(RunAggregate(aggregate.Slot, aggregate.StringMetadataBuffers), ExpectedSums);
         return slots;
     };
     // Control: a requested jitdump is visible. One JIT on one thread does not race (#779).

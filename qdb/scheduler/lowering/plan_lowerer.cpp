@@ -1,6 +1,5 @@
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/scheduler/instrumentation/task.h>
-#include <qdb/exec/aggregate_exec.h>
 #include <qdb/exec/join_exec.h>
 #include <qdb/exec/row_join_exec.h>
 #include <qdb/exec/late_materialize_exec.h>
@@ -2113,9 +2112,9 @@ private:
         return true;
     }
 
-    // The partial phase of a grouped cascade: the aggregate's table, bounded and
-    // watching its reduction, with the projection it hands rows through with
-    // once hashing stops paying off (TPartialAggregateProcessor).
+    // The partial phase of a grouped cascade (kernel/state/aggregate.oz):
+    // the aggregate's table, bounded and watching its reduction, with the
+    // projection it hands rows through with once hashing stops paying off.
     TUnaryNodeStage<NScheduler::TPartialAggregateNode> BuildPartialAggregateStage(
         const NQumir::NAst::TTypePtr& childType,
         TAggregateOperator& aggregate,
@@ -2123,36 +2122,43 @@ private:
         TExecStageId execStageId,
         const TAggregateTaskEstimate& estimate)
     {
-        auto compiled = CompileAggregateTable(
-            AggregateInputType(childType), aggregate, stage, execStageId, estimate,
-            /*hasPrecomputedHash=*/false);
+        const auto& inputType = AggregateInputType(childType);
+        auto spec = NKernel::BuildAggregateKernelSpec(
+            *Types_, *Annotation_, inputType, aggregate.GroupKeys(), aggregate.Aggs(),
+            aggregate.EmptyInputGroups());
+        spec.AggregateRowLayout = AggregateMayUseRowLayout(Settings_.Aggregate.Table, aggregate);
+        auto options = KernelOptions(stage, execStageId);
 
-        std::optional<TProjectPlanData> passThrough;
+        std::optional<TProjectStagePlan> passThrough;
         if (auto project = BuildAggregatePassThroughOperator(*Types_, aggregate)) {
-            auto runtime = BuildProjectPlan(
-                *Types_, *project, childType, KernelOptions(stage, execStageId), /*decodeCodes=*/true);
+            auto planned = PlanProjectStage(
+                *Types_, *project, inputType, *Annotation_, options.RuntimeContext.get(), /*decodeCodes=*/true);
             // The projection must produce exactly the rows the table emits; a
             // partial aggregate without it still reduces, it only never hands
             // rows through.
-            if (SameFields(runtime.OutputType, compiled.OutputType)) {
-                passThrough = std::move(runtime.Plan);
+            if (SameFields(planned.OutputType, spec.OutputSchema)) {
+                passThrough = std::move(planned);
             } else if (Diagnostics_) {
                 *Diagnostics_ << "partial aggregate pass-through schema differs from the table's\n";
             }
         }
+        TKernelCompiler compiler(std::move(options));
+        const auto kernel = compiler.CompilePartialAggregate(spec, passThrough ? &passThrough->Spec : nullptr);
+        const auto table = PlanAggregateTable(estimate, kernel, Settings_.Aggregate.Table);
         return {
             .Node = {
-                .Meta = std::move(compiled.Meta),
-                .Table = compiled.Plan,
+                .Kernel = kernel.Kernel,
+                .StringMetadataBuffers = kernel.StringMetadataBuffers,
+                .Table = table,
                 .Policy = {
                     .SampleRows = Settings_.Aggregate.PartialSampleRows,
                     .MinReduction = std::max<size_t>(Settings_.Aggregate.PartialMinReductionFactor, 1),
                     .MaxGroups = static_cast<int64_t>(std::max<size_t>(Settings_.Aggregate.PartialMaxGroups, 1)),
                 },
-                .PassThrough = std::move(passThrough),
+                .PassThrough = passThrough ? std::optional(std::move(passThrough->Plan)) : std::nullopt,
             },
-            .OutputType = compiled.OutputType,
-            .LabelDetail = AggregateTableLabel(compiled.Plan),
+            .OutputType = spec.OutputSchema,
+            .LabelDetail = AggregateTableLabel(table),
         };
     }
 
@@ -3900,7 +3906,7 @@ bool ShouldUsePartialAggregate(
     // independence, at most the rows) argues against the partial on its own;
     // a key without statistics can only add groups. With statistics for every
     // key this is the estimate of the groups; with none the partial aggregate
-    // judges its reduction at run time (TPartialAggregateProcessor).
+    // judges its reduction at run time (kernel/state/aggregate.oz).
     const uint64_t rows = inputStats->RowCount;
     uint64_t knownGroups = 1;
     bool anyKnown = false;

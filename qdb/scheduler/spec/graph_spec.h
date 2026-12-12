@@ -318,23 +318,26 @@ struct TAggregateNode {
     }
 };
 
-// The partial phase of a grouped cascade: a bounded aggregate that hands its
-// rows through PassThrough once hashing stops paying off.
+// The partial phase of a grouped cascade (kernel/state/aggregate.oz): a
+// bounded aggregate that hands its rows through PassThrough once hashing stops
+// paying off.
 struct TPartialAggregateNode {
     TPortSpec In;
     TPortSpec Out;
-    TAggregateKernelMeta Meta;
+    uint32_t Kernel = 0;
+    std::vector<int64_t> StringMetadataBuffers;
     TAggregateTablePlan Table;
     TPartialAggregatePolicy Policy;
     // Turns input rows into single-row partial states; without it the table
-    // is only bounded.
+    // is only bounded. Its project runs in Kernel: its own Kernel is unused.
     std::optional<TProjectPlanData> PassThrough;
 
     void Fields(this auto& self, auto& v)
     {
         v(self.In);
         v(self.Out);
-        v(self.Meta);
+        v(self.Kernel);
+        v(self.StringMetadataBuffers);
         v(self.Table);
         v(self.Policy);
         v(self.PassThrough);

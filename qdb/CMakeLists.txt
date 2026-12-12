@@ -97,7 +97,6 @@ add_library(qumirdb
     kernel/image.cpp
     exec/instrumentation/operator.cpp
     scheduler/instrumentation/task.cpp
-    exec/aggregate_exec.cpp
     exec/join_exec.cpp
     exec/row_join_exec.cpp
     exec/runtime_filter.cpp

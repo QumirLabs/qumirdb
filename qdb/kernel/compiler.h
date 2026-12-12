@@ -185,54 +185,10 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
     bool rangeEntries = false,
     std::string_view topFunc = {});
 
-// aggregate_dispatch(ref HashTable ht, ref TRowSet batch, i64 arg, i64 op) -> i64,
-// with op an EAggregateKernelOp. `ht` must point to a caller-owned,
-// zero-initialized buffer of TKernelCompiler::HashTableSize bytes (the
-// HashTable layout from modules/qumirdb.cpp).
-using TAggregateDispatch = std::function<int64_t(void* ht, TRowSet* batch, int64_t arg, int64_t op)>;
-
-// The aggregate_dispatch operations, which kernel/state/aggregate.oz calls too;
-// arg is ignored unless an operation names it. The Init operations and SeedGroup
-// return 0 on failure, Update a negative value. An operation the kernel does not
-// serve returns 0 and leaves the table as it is.
-enum class EAggregateKernelOp : int64_t {
-    // A swiss table of `arg` slots, a power of two of at least 8, that holds
-    // the groups which exist over an empty input.
-    Init = 0,
-    Update = 1,
-    // A table in the row layout (kernel/aggregation/aggregation_rows.oz) with
-    // entries for `arg` groups. Only for kernels with RowBytes > 0.
-    InitRows = 3,
-    // A swiss table that must grow while it holds `arg` groups or more moves
-    // to the row layout instead. Only for kernels with RowBytes > 0.
-    SwitchToRowsAt = 4,
-    // That move sizes the row layout's entries for `arg` groups when that is
-    // more than twice the groups it moves. Only for kernels with RowBytes > 0.
-    ExpectRowGroups = 5,
-    // Init without those groups.
-    InitUnseeded = 6,
-    // Adds the empty-input group whose leading key is `arg` to a table from
-    // InitUnseeded. Only for kernels with empty-input groups.
-    SeedGroup = 7,
-};
-
-// Finalizes ht into a complete TRowSet and destroys ht.
-using TAggregateFinishRowSet = std::function<int64_t(void* ht, TRowSet* output)>;
-
-// The compiled kernels for one Aggregation query: Dispatch handles
-// initialization and updates of the HashTable (via aggregate_dispatch's op-codes),
-// Finalize copies the dense group keys/aggregate buffers to output arrays.
-struct TAggregateKernels : TAggregateKernelMeta {
-    TAggregateDispatch Dispatch;
-    TAggregateFinishRowSet FinishRowSet;
+// A compiled aggregate stage: its slot and the plain data of its table.
+struct TAggregateKernel : TAggregateKernelMeta {
     std::shared_ptr<TKernelSlot> Slot;
 };
-
-// Binds Dispatch and FinishRowSet to the slot and keeps `meta`.
-// CompileAggregate ends with this call.
-TAggregateKernels BindAggregateKernels(
-    std::shared_ptr<TKernelSlot> slot,
-    TAggregateKernelMeta meta);
 
 // The two aggregate programs of a grouping-sets kernel: Sets aggregates the
 // input rows of a set, Merge folds the groups of its superset. Both carry the
@@ -463,19 +419,6 @@ public:
         std::shared_ptr<TKernelSlot> Slot;
     };
 
-
-        explicit operator bool() const
-        {
-            return Slot != nullptr;
-        }
-
-        std::shared_ptr<TKernelSlot> Slot;
-    // sizeof(HashTable) per modules/qumirdb.cpp's layout - callers of
-    // CompileAggregate must allocate a zero-initialized buffer this large
-    // for `ht`. It embeds the row layout's RowArena, RowTable and
-    // RowScratch (sizes below).
-    static constexpr size_t HashTableSize = 304;
-
     // sizeof(PairBuffer) per modules/qumirdb.cpp - the cross join and row join
     // processors own a zero-initialized one.
     static constexpr size_t PairBufferSize = 24;
@@ -530,8 +473,16 @@ public:
     //
     // Aggregate arguments may be integer/f64/BinInt; String supports MIN/MAX.
     // count(*) has no argument. Unsupported function/type pairs raise TError.
-    TAggregateKernels CompileAggregate(
+    TAggregateKernel CompileAggregate(
         const NKernel::TOperatorKernelSpec& spec);
+
+    // Compiles the partial phase of a grouped cascade (kernel/state/aggregate.oz):
+    // the table of `spec`, bounded, and the project of `passThrough` it hands
+    // rows through once hashing stops paying off (none when null). Entries 0 and
+    // 1 follow TKernelCreateFn and TKernelExecuteFn.
+    TAggregateKernel CompilePartialAggregate(
+        const NKernel::TOperatorKernelSpec& spec,
+        const NKernel::TOperatorKernelSpec* passThrough);
 
     // Compiles a grouping-sets stage (kernel/state/aggregate.oz) from the
     // aggregates of a set's input rows (`spec`) and of its superset's groups
@@ -604,6 +555,9 @@ private:
     };
     TAggregateProgram BuildAggregateProgram(
         const NKernel::TOperatorKernelSpec& spec, const std::string& stage);
+
+    // A project stage (GenProjectKernelAst), without the library kernel/state/project.oz.
+    NQumir::NAst::TExprPtr BuildProjectProgram(const NKernel::TOperatorKernelSpec& spec);
 
     // Wrap a freshly built kernel program: create its slot, append to Sink_,
     // and (if BindNow_) finalize it immediately. Returns the emitted kernel

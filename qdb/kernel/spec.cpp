@@ -329,8 +329,6 @@ TOperatorKernelSpec BuildAggregateKernelSpec(
         .Entrypoints = {
             {.Name = "aggregate_create", .Abi = "ptr u8(ptr KernelParams)"},
             {.Name = "aggregate_execute", .Abi = "i64(ptr u8, i64, ptr TRowSet, ref TRowSet)"},
-            {.Name = "aggregate_dispatch", .Abi = "i64(ptr HashTable, ptr TRowSet, i64, i64)"},
-            {.Name = "aggregate_finalize", .Abi = "i64(ptr HashTable, ptr TRowSet)"},
         },
         .SourceModules = {"qumirdb"},
         .EmptyInputGroups = std::move(emptyInputGroups),

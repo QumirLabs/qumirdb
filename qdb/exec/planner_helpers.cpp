@@ -855,6 +855,31 @@ TProjectColumnPlan BuildProjectColumnPlan(
     return plan;
 }
 
+TProjectStagePlan PlanProjectStage(
+    NQumir::NAst::TTypeFactory& types,
+    TProjectOperator& project,
+    const NQumir::NAst::TStructType& inputType,
+    const NKernel::TAnnotationContext& annotation,
+    TRuntimeContext* runtimeContext,
+    bool decodeCodes)
+{
+    auto plan = BuildProjectColumnPlan(types, project, inputType, annotation, decodeCodes);
+    // A project without computed columns still runs the stage: its kernel only passes
+    // the columns on.
+    auto spec = NKernel::BuildProjectKernelSpec(
+        types, annotation, inputType, plan.ComputedExprs, plan.ComputedJitTypes, runtimeContext);
+    TProjectStagePlan stage;
+    stage.OutputType = std::move(plan.OutputType);
+    stage.Plan = {
+        .Columns = std::move(plan.Columns),
+        .ComputedWidths = std::move(plan.ComputedWidths),
+        .ComputedIsString = std::move(plan.ComputedIsString),
+        .ComputedIsNullable = std::move(plan.ComputedIsNullable),
+    };
+    stage.Spec = std::move(spec);
+    return stage;
+}
+
 TProjectPlan BuildProjectPlan(
     NQumir::NAst::TTypeFactory& types,
     TProjectOperator& project,
@@ -869,29 +894,11 @@ TProjectPlan BuildProjectPlan(
     if (!inputStruct) {
         throw std::logic_error("project input must have TStructType");
     }
-
-    auto plan = BuildProjectColumnPlan(types, project, *inputStruct, options.Annotation, decodeCodes);
-
-    // A project without computed columns still runs the stage: its kernel only passes
-    // the columns on.
-    auto spec = NKernel::BuildProjectKernelSpec(
-        types, options.Annotation, *inputStruct,
-        plan.ComputedExprs,
-        plan.ComputedJitTypes,
-        options.RuntimeContext.get());
+    auto stage = PlanProjectStage(
+        types, project, *inputStruct, options.Annotation, options.RuntimeContext.get(), decodeCodes);
     TKernelCompiler compiler(std::move(options));
-    const auto kernel = compiler.CompileProject(spec).Index;
-
-    return {
-        .OutputType = std::move(plan.OutputType),
-        .Plan = {
-            .Kernel = kernel,
-            .Columns = std::move(plan.Columns),
-            .ComputedWidths = std::move(plan.ComputedWidths),
-            .ComputedIsString = std::move(plan.ComputedIsString),
-            .ComputedIsNullable = std::move(plan.ComputedIsNullable),
-        },
-    };
+    stage.Plan.Kernel = compiler.CompileProject(stage.Spec).Index;
+    return {.OutputType = std::move(stage.OutputType), .Plan = std::move(stage.Plan)};
 }
 
 TProjectPlan BuildDictDecodePlan(

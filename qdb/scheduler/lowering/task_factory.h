@@ -1,11 +1,9 @@
 #pragma once
 
-#include <qdb/exec/aggregate_exec.h>
 #include <qdb/exec/join_exec.h>
 #include <qdb/exec/late_materialize_exec.h>
 #include <qdb/exec/row_join_exec.h>
 #include <qdb/exec/sort_exec.h>
-#include <qdb/exec/unary_process.h>
 #include <qdb/exec/window_exec.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
 
@@ -36,23 +34,6 @@ struct TSchedulerSourceState {
 
 // Source code that reads TSchedulerSourceState::Source until it ends.
 std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode();
-
-struct TPartialAggregateBlockingState : TProcessorTaskState<TPartialAggregateBlockingState> {
-    TPartialAggregateBlockingState(
-        TAggregateKernels kernels,
-        TAggregateTablePlan plan,
-        TPartialAggregatePolicy policy,
-        TUnaryStreamProcess passThrough)
-        : Processor(std::move(kernels), plan, policy, std::move(passThrough))
-    {}
-
-    TPartialAggregateProcessor Processor;
-    bool Done = false;
-};
-
-// Blocking code for TPartialAggregateBlockingState: emits each batch of
-// partial states as soon as the processor has one.
-std::shared_ptr<const NScheduler::TBlockingCode> MakePartialAggregateBlockingCode();
 
 struct TLimitBlockingState : TProcessorTaskState<TLimitBlockingState> {
     TLimitBlockingState(int64_t limit, int64_t offset)

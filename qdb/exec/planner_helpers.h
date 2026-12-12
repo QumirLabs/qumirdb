@@ -1,6 +1,5 @@
 #pragma once
 
-#include <qdb/exec/aggregate_exec.h>
 #include <qdb/exec/join_exec.h>
 #include <qdb/exec/sort_exec.h>
 #include <qdb/exec/window_exec.h>
@@ -225,6 +224,20 @@ TProjectPlan BuildProjectPlan(
     const NQumir::NAst::TTypePtr& inputType,
     TKernelCompilerOptions options,
     bool decodeCodes = false);
+
+// The project of BuildProjectPlan before its compilation: Plan.Kernel is unset,
+// Spec is the kernel's.
+struct TProjectStagePlan : TProjectPlan {
+    NKernel::TOperatorKernelSpec Spec;
+};
+
+TProjectStagePlan PlanProjectStage(
+    NQumir::NAst::TTypeFactory& types,
+    TProjectOperator& project,
+    const NQumir::NAst::TStructType& inputType,
+    const NKernel::TAnnotationContext& annotation,
+    TRuntimeContext* runtimeContext,
+    bool decodeCodes);
 
 // The project that decodes the DictString columns of `inputType` into dense strings,
 // views of their entries that the project copies, and passes the other columns through.

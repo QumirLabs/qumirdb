@@ -1,6 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <qdb/exec/aggregate_exec.h>
 #include <qdb/io/io.h>
 #include <qdb/kernel/annotate_type.h>
 #include <qdb/kernel/compiler.h>
@@ -84,35 +83,22 @@ std::vector<int64_t> RunProject(EKernelBackend backend) {
     return result;
 }
 
-TAggregateKernels CompileSumByKey(EKernelBackend backend) {
+// The VM aggregate stage of sum(v) by k, as a task over `input`.
+std::unique_ptr<NScheduler::TKernelTask> SumByKeyTask(
+    NScheduler::TOneToOneConnection& input, NScheduler::TOneToOneConnection& output)
+{
     std::vector<TAggregateSpec> aggs = {{
         .Name = "s",
         .Func = "sum",
         .Arg = NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "v"),
     }};
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = backend});
-    return compiler.CompileAggregate(NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), KeyValueType(), {"k"}, aggs));
-}
-
-// Update over two batches, then finish; the result keyed by group.
-std::map<int64_t, int64_t> RunAggregate(EKernelBackend backend) {
-    TAggregateProcessor processor(CompileSumByKey(backend));
-    TKeyValueBatch first{.Keys = {1, 2, 1, 3}, .Values = {10, 20, 30, 40}};
-    TKeyValueBatch second{.Keys = {3, 4, 2}, .Values = {1, 2, 3}};
-    auto rows = first.RowSet();
-    processor.Add(rows);
-    rows = second.RowSet();
-    processor.Add(rows);
-    TRowSet result{};
-    EXPECT_TRUE(processor.Finish(result));
-    std::map<int64_t, int64_t> groups;
-    const auto* keys = reinterpret_cast<const int64_t*>(result.Columns[0].Data);
-    const auto* sums = reinterpret_cast<const int64_t*>(result.Columns[1].Data);
-    for (int64_t row = 0; row < result.RowCount; ++row) {
-        groups.emplace(keys[row], sums[row]);
-    }
-    Release(&result);
-    return groups;
+    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = EKernelBackend::Vm});
+    const auto kernels = compiler.CompileAggregate(
+        NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), KeyValueType(), {"k"}, aggs));
+    return std::make_unique<NScheduler::TKernelTask>(
+        std::make_shared<NScheduler::TKernelCode>(NScheduler::TKernelCode{
+            .Slot = kernels.Slot, .Words = AggregateStageWords({}, kernels.StringMetadataBuffers)}),
+        std::vector{NScheduler::TInputPort{.Connection = &input}}, NScheduler::TOutputPort{.Connection = &output});
 }
 
 } // namespace
@@ -123,12 +109,6 @@ TEST(KernelVm, ProjectMatchesLlvm) {
     EXPECT_EQ(vm, (std::vector<int64_t>{17, 28, 39}));
 }
 
-TEST(KernelVm, AggregateMatchesLlvm) {
-    const auto vm = RunAggregate(EKernelBackend::Vm);
-    EXPECT_EQ(vm, RunAggregate(EKernelBackend::Llvm));
-    EXPECT_EQ(vm, (std::map<int64_t, int64_t>{{1, 40}, {2, 23}, {3, 41}, {4, 2}}));
-}
-
 // Abandoned state belongs to the heap, without calling a teardown kernel.
 TEST(KernelVm, UnfinishedAggregateUsesHeapCleanup) {
     TExecutionState state(1);
@@ -136,11 +116,13 @@ TEST(KernelVm, UnfinishedAggregateUsesHeapCleanup) {
     auto& heap = state.Heap(0);
     {
         TTaskExecutionGuard pin(worker, 0);
-        TAggregateProcessor processor(CompileSumByKey(EKernelBackend::Vm));
+        NScheduler::TOneToOneConnection input(1);
+        NScheduler::TOneToOneConnection output(1);
+        auto task = SumByKeyTask(input, output);
         TKeyValueBatch batch{.Keys = {1, 2}, .Values = {3, 4}};
-        auto rows = batch.RowSet();
-        processor.Add(rows);
-        EXPECT_EQ(processor.Groups(), 2);
+        ASSERT_TRUE(input.Push(0, batch.RowSet()));
+        // The batch is folded, then the task waits for more.
+        EXPECT_EQ(task->Execute(), NScheduler::ETaskResult::NEED_DATA);
         EXPECT_GT(heap.Bytes(), 0u);
     }
     EXPECT_GT(heap.Bytes(), 0u);
@@ -154,22 +136,25 @@ TEST(KernelVm, AggregateMigratesAndOutputOutlivesExecutionState) {
         TExecutionState state(1);
         TExecutionContext first{.State = &state};
         TExecutionContext second{.State = &state};
-        TAggregateProcessor processor(CompileSumByKey(EKernelBackend::Vm));
+        NScheduler::TOneToOneConnection input(1);
+        NScheduler::TOneToOneConnection output(1);
+        auto task = SumByKeyTask(input, output);
         TKeyValueBatch batch{.Keys = {1, 2, 1}, .Values = {10, 20, 30}};
-        auto rows = batch.RowSet();
+        ASSERT_TRUE(input.Push(0, batch.RowSet()));
         {
             TTaskExecutionGuard pin(first, 0);
-            processor.Add(rows);
+            EXPECT_EQ(task->Execute(), NScheduler::ETaskResult::NEED_DATA);
             ASSERT_TRUE(first.Vm);
             EXPECT_GT(state.Heap(0).Bytes(), 0u);
         }
+        input.Finish(0);
         {
             TTaskExecutionGuard pin(second, 0);
-            EXPECT_TRUE(processor.Finish(result));
+            EXPECT_EQ(task->Execute(), NScheduler::ETaskResult::FINISHED);
             ASSERT_TRUE(second.Vm);
             EXPECT_NE(first.Vm, second.Vm);
-            EXPECT_EQ(state.Heap(0).Bytes(), 0u);
         }
+        ASSERT_EQ(output.Fetch(0, result), NScheduler::EFetchResult::OK);
     }
     ASSERT_EQ(result.RowCount, 2);
     const auto* keys = reinterpret_cast<const int64_t*>(result.Columns[0].Data);

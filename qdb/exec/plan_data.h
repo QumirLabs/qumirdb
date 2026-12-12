@@ -161,39 +161,9 @@ struct TWindowPlanData {
     }
 };
 
-enum class EAggregateOutputKeyKind {
-    Fixed,
-    String,
-};
-
-struct TAggregateOutputKey {
-    EAggregateOutputKeyKind Kind = EAggregateOutputKeyKind::Fixed;
-    bool IsNullable = false;
-    size_t Size = 0;
-    size_t Alignment = 0;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.Kind);
-        v(self.IsNullable);
-        v(self.Size);
-        v(self.Alignment);
-    }
-};
-
-struct TAggregateOutputAgg {
-    bool IsNullable = false;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.IsNullable);
-    }
-};
-
-// The plain data of compiled aggregate kernels (TAggregateKernels without its
-// callables), so BindAggregateKernels can rebind them from their slot.
+// The plain data of a compiled aggregate kernel: the planner sizes its table
+// from it.
 struct TAggregateKernelMeta {
-    size_t NumAggs = 0;
     // The i64 state words of a group, one swiss state array each.
     size_t StateWords = 0;
     // Bytes of a group in the row layout, or 0 when the kernel has none: the
@@ -201,21 +171,8 @@ struct TAggregateKernelMeta {
     // its key or a reducer holds a string.
     int64_t RowBytes = 0;
     std::vector<int64_t> StringMetadataBuffers;
-    std::vector<TAggregateOutputKey> OutputKeys;
-    std::vector<TAggregateOutputAgg> OutputAggs;
     // Index of the aggregate kernel in the sink (0 without a sink).
     uint32_t Kernel = 0;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.NumAggs);
-        v(self.StateWords);
-        v(self.RowBytes);
-        v(self.StringMetadataBuffers);
-        v(self.OutputKeys);
-        v(self.OutputAggs);
-        v(self.Kernel);
-    }
 };
 
 // The layouts of the aggregate hash table: the swiss table, with one array per
@@ -336,6 +293,30 @@ struct TPartialAggregatePolicy {
         v(self.MaxGroups);
     }
 };
+
+// The words of a partial aggregate stage (kernel/state/aggregate.oz):
+// the policy, the count and the words of its aggregate, then the words of its
+// pass-through project.
+inline std::vector<int64_t> PartialAggregateStageWords(
+    const TPartialAggregatePolicy& policy,
+    const TAggregateTablePlan& plan,
+    const std::vector<int64_t>& stringBuffers,
+    const std::optional<TProjectPlanData>& passThrough)
+{
+    const auto aggregate = AggregateStageWords(plan, stringBuffers);
+    std::vector<int64_t> words{
+        static_cast<int64_t>(policy.SampleRows),
+        static_cast<int64_t>(policy.MinReduction),
+        policy.MaxGroups,
+        static_cast<int64_t>(aggregate.size()),
+    };
+    words.insert(words.end(), aggregate.begin(), aggregate.end());
+    if (passThrough) {
+        const auto project = ProjectStageWords(*passThrough);
+        words.insert(words.end(), project.begin(), project.end());
+    }
+    return words;
+}
 
 // What an aggregate-hash dispatch needs besides its kernel slot.
 struct TAggregateHashPlanData {
