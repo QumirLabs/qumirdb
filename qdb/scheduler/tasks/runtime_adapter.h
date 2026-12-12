@@ -391,7 +391,7 @@ private:
     std::vector<TInputPort> Inputs_;
     std::vector<bool> InputEnded_;
     TOutputPort Output_;
-    // An output the full queue did not take.
+    // The last call's output until it is pushed.
     TRowSet Pending_ = {};
     bool HasPending_ = false;
     bool Finished_ = false;

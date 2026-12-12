@@ -2322,12 +2322,10 @@ TEST(SchedulerRuntimeAdapter, KernelTaskCreatesOnceAndReleasesAnEmptyOutput) {
         std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
         {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
 
-    // The first call, without input, asks the kernel for the port it reads.
-    EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
     for (int batch = 0; batch < 2; ++batch) {
         ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
-        EXPECT_EQ(task.Execute(), ETaskResult::OK);
+        EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
         EXPECT_EQ(destroyCount.load(), batch + 1);
     }
     input.Finish(0);
@@ -2387,7 +2385,7 @@ TEST(SchedulerRuntimeAdapter, KernelTaskCallsWithoutInputWhileTheKernelHasOutput
     ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
     ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
     input.Finish(0);
-    for (int call = 0; call < 5; ++call) {
+    for (int batch = 0; batch < 4; ++batch) {
         EXPECT_EQ(task.Execute(), ETaskResult::OK);
     }
     EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
@@ -2449,6 +2447,27 @@ std::unique_ptr<TKernelTask> MakeScriptedKernelTask(
 
 } // namespace
 
+// One run reads on until the kernel fills an output, and leaves the rest of the
+// input to the next run.
+TEST(SchedulerRuntimeAdapter, KernelTaskReadsOnUntilTheKernelHasOutput) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(4);
+    TOneToOneConnection output(2);
+    auto task = MakeScriptedKernelTask(
+        {{KernelNeedInput, 0}, {KernelNeedInput, 0}, {KernelNeedInput, 0}, {KernelNeedInput, 1},
+            {KernelNeedInput, 0}},
+        input, output);
+    for (int batch = 0; batch < 4; ++batch) {
+        ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    }
+
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(ScriptedKernelPorts, (std::vector<int64_t>{KernelNoInput, 0, 0, 0}));
+    EXPECT_EQ(destroyCount.load(), 3);
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    EXPECT_EQ(destroyCount.load(), 4);
+}
+
 // A full output stops the task between HAS_OUTPUT and the call without input;
 // an output that comes with FINISHED still goes out before the end.
 TEST(SchedulerRuntimeAdapter, KernelTaskWaitsForRoomWhileTheKernelHasOutput) {
@@ -2467,7 +2486,6 @@ TEST(SchedulerRuntimeAdapter, KernelTaskWaitsForRoomWhileTheKernelHasOutput) {
         Release(&batch);
     };
 
-    EXPECT_EQ(task->Execute(), ETaskResult::OK);
     EXPECT_EQ(task->Execute(), ETaskResult::OK);
     EXPECT_EQ(task->Execute(), ETaskResult::BLOCKED_OUTPUT);
     EXPECT_EQ(ScriptedKernelPorts, (std::vector<int64_t>{KernelNoInput, 0}));
@@ -2506,7 +2524,6 @@ TEST(SchedulerRuntimeAdapter, KernelTaskRejectsAStatusOutsideTheLoop) {
         } else {
             ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
         }
-        EXPECT_EQ(task->Execute(), ETaskResult::OK);
         try {
             task->Execute();
             ADD_FAILURE() << "status " << status << " passed";
@@ -2557,7 +2574,6 @@ TEST(SchedulerRuntimeAdapter, KernelTaskReadsThePortTheKernelAsksFor) {
         {TInputPort{.Connection = &left}, TInputPort{.Connection = &right}},
         TOutputPort{.Connection = &output});
 
-    EXPECT_EQ(task.Execute(), ETaskResult::OK);
     // A batch of the other input stays where it is.
     ASSERT_TRUE(left.Push(0, MakeRowSet(1, &destroyCount)));
     EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
@@ -2566,7 +2582,6 @@ TEST(SchedulerRuntimeAdapter, KernelTaskReadsThePortTheKernelAsksFor) {
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
     left.Finish(0);
-    EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
 
     EXPECT_EQ(TwoPortKernelPorts, (std::vector<int64_t>{KernelNoInput, 1, 1, 0, 0}));
@@ -2648,11 +2663,9 @@ TEST(SchedulerRuntimeAdapter, KernelTaskReleasesTheBatchesTheKernelGivesBack) {
     auto task = MakeKeepingKernelTask(EKeeping::GivesBack, input, output);
     ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
     ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
-    input.Finish(0);
-    for (int call = 0; call < 3; ++call) {
-        EXPECT_EQ(task->Execute(), ETaskResult::OK);
-    }
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
     EXPECT_EQ(destroyCount.load(), 0);
+    input.Finish(0);
     EXPECT_EQ(task->Execute(), ETaskResult::FINISHED);
     EXPECT_EQ(destroyCount.load(), 2);
     task.reset();
@@ -2669,9 +2682,6 @@ TEST(SchedulerRuntimeAdapter, KernelTaskLeavesATakenBatchToItsOutput) {
     ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
     ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
     input.Finish(0);
-    for (int call = 0; call < 3; ++call) {
-        EXPECT_EQ(task->Execute(), ETaskResult::OK);
-    }
     EXPECT_EQ(task->Execute(), ETaskResult::FINISHED);
     // The first batch went back; the second is in the output.
     EXPECT_EQ(destroyCount.load(), 1);
@@ -2694,9 +2704,7 @@ TEST(SchedulerRuntimeAdapter, KernelTaskReleasesKeptBatchesWhenItEndsEarly) {
     auto task = MakeKeepingKernelTask(EKeeping::GivesBack, input, output);
     ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
     ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
-    for (int call = 0; call < 3; ++call) {
-        EXPECT_EQ(task->Execute(), ETaskResult::OK);
-    }
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
     EXPECT_EQ(destroyCount.load(), 0);
     task.reset();
     EXPECT_EQ(destroyCount.load(), 2);
@@ -2712,9 +2720,6 @@ TEST(SchedulerRuntimeAdapter, KernelTaskReleasesATakenBatchWhenTheCallFails) {
     ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
     ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
     input.Finish(0);
-    for (int call = 0; call < 3; ++call) {
-        EXPECT_EQ(task->Execute(), ETaskResult::OK);
-    }
     EXPECT_THROW(task->Execute(), std::runtime_error);
     EXPECT_EQ(destroyCount.load(), 1);
     task.reset();
@@ -2728,7 +2733,6 @@ TEST(SchedulerRuntimeAdapter, KernelTaskRejectsASecondKeep) {
     TOneToOneConnection output(1);
     auto task = MakeKeepingKernelTask(EKeeping::KeepsTwice, input, output);
     ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
-    EXPECT_EQ(task->Execute(), ETaskResult::OK);
     try {
         task->Execute();
         ADD_FAILURE() << "the second keep did not fail";

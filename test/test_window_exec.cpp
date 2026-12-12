@@ -1657,13 +1657,10 @@ TEST_P(WindowKernelTask, SortsAllBatchesAndGivesThemBackWithTheOutput) {
             .RefCount = 1,
         }));
     }
-    input.Finish(0);
 
-    // The call without input, a call per batch, the end of the input.
-    for (int call = 0; call < 4; ++call) {
-        EXPECT_EQ(task.Execute(), ETaskResult::OK);
-    }
+    EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
     EXPECT_EQ(released, 0);
+    input.Finish(0);
     // The output owns its data: the call that fills it gives the batches back.
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(released, 2);
@@ -1711,10 +1708,7 @@ TEST_P(WindowKernelTask, FoldsTheCarriesIntoTheFirstPartition) {
     ASSERT_TRUE(rows.Push(0, batch(columns, 3)));
     rows.Finish(0);
 
-    // The call without input, the batch, the end of the rows.
-    for (int call = 0; call < 3; ++call) {
-        EXPECT_EQ(task.Execute(), ETaskResult::OK);
-    }
+    // Reads the rows to their end and asks for the carries.
     EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
     for (size_t lane = 0; lane < states.size(); ++lane) {
         for (size_t c = 0; c < states[lane].size(); ++c) {
@@ -1722,12 +1716,9 @@ TEST_P(WindowKernelTask, FoldsTheCarriesIntoTheFirstPartition) {
         }
         ASSERT_TRUE(carries.Push(0, batch(stateColumns[lane], 1)));
     }
-    carries.Finish(0);
-    // A call per carry, the end of the carries.
-    for (int call = 0; call < 3; ++call) {
-        EXPECT_EQ(task.Execute(), ETaskResult::OK);
-    }
+    EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
     EXPECT_EQ(released, 0);
+    carries.Finish(0);
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(released, 3);
     EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
@@ -1750,8 +1741,6 @@ TEST_P(WindowKernelTask, FinishesWithoutOutputForNoRows) {
         {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
     input.Finish(0);
 
-    EXPECT_EQ(task.Execute(), ETaskResult::OK);
-    EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
     TRowSet result{};
     EXPECT_EQ(output.Fetch(0, result), EFetchResult::FINISHED);

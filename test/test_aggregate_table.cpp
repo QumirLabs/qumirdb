@@ -630,8 +630,6 @@ TEST_F(AggregateTable, RunSumsRespectSelectionAndKeepSeparatedRuns) {
         std::vector{NScheduler::TInputPort{.Connection = &batches}},
         NScheduler::TOutputPort{.Connection = &output});
     TRowSet runs{};
-    // The first call has no input and asks for input 0.
-    EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::OK);
 
     TBatch first({EValue::I32, EValue::I64});
     constexpr int64_t value = 999'999'999'999'999'999;

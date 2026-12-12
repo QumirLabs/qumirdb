@@ -1784,15 +1784,17 @@ TEST_F(OuterStreamJoin, FinishedJoinFreesItsTables) {
             SCOPED_TRACE(testing::Message() << "type " << static_cast<int>(type) << " build " << static_cast<int>(build));
             TSideInput left(leftRows);
             TSideInput right(rightRows);
-            auto fetchLeft = [&](TRowSet& rowSet) { return left.Fetch(rowSet); };
-            auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
             std::vector<size_t> heapBytes;
-            for (auto& out : RunJoinStage(kernels, type, build, fetchLeft, fetchRight,
-                     nullptr, [&] { heapBytes.push_back(ExecutionContext().Heap->Bytes()); }))
-            {
+            const auto sampleHeap = [&] { heapBytes.push_back(ExecutionContext().Heap->Bytes()); };
+            auto fetchLeft = [&](TRowSet& rowSet) {
+                sampleHeap();
+                return left.Fetch(rowSet);
+            };
+            auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
+            for (auto& out : RunJoinStage(kernels, type, build, fetchLeft, fetchRight, nullptr, sampleHeap)) {
                 Release(&out);
             }
-            // The first call makes both tables of 256 slots.
+            // Both tables of 256 slots exist before the stage reads its left input.
             EXPECT_GT(heapBytes.front(), 2u * 256u * 8u);
             EXPECT_LT(heapBytes.back(), heapBytes.front() / 8);
         }
