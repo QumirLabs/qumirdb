@@ -10,7 +10,6 @@
 #include <qdb/exec/runtime_context.h>
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/exec/sort_exec.h>
-#include <qdb/exec/sort_key_ops.h>
 #include <qdb/io/io.h>
 #include <qdb/kernel/annotate_type.h>
 #include <qdb/kernel/compiler.h>
@@ -398,11 +397,8 @@ std::pair<std::vector<int64_t>, std::vector<int64_t>> RunSortDirect(
 }
 
 // Window kernel: running sum of v per k, ordered by v. Returns the sum column.
-std::vector<int64_t> RunWindow(const std::shared_ptr<TKernelSlot>& slot)
+std::vector<int64_t> RunWindow(const std::shared_ptr<TKernelSlot>& slot, const std::vector<int64_t>& words)
 {
-    const std::vector<TSortKey> keys = {{.Column = "k"}, {.Column = "v"}};
-    const TValueType i64{.Kind = EValueKind::Signed, .Width = 8};
-    const std::vector<TSortColumnRef> keyColumns = {{.Index = 0, .Value = i64}, {.Index = 1, .Value = i64}};
     TKeyValueBatch batch{.Keys = {1, 2, 1, 2}, .Values = {5, 3, 2, 4}};
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
@@ -410,10 +406,7 @@ std::vector<int64_t> RunWindow(const std::shared_ptr<TKernelSlot>& slot)
     // Room for the output and the end: a full output blocks the task before its call.
     NScheduler::TOneToOneConnection output(2);
     NScheduler::TKernelTask task(
-        std::make_shared<NScheduler::TKernelCode>(NScheduler::TKernelCode{
-            .Slot = slot,
-            .Words = WindowStageWords(keys, RadixWorkStride(keyColumns), std::nullopt, false),
-        }),
+        std::make_shared<NScheduler::TKernelCode>(NScheduler::TKernelCode{.Slot = slot, .Words = words}),
         {NScheduler::TInputPort{.Connection = &input}}, NScheduler::TOutputPort{.Connection = &output});
     EXPECT_TRUE(input.Push(0, batch.RowSet()));
     input.Finish(0);
@@ -763,7 +756,10 @@ TEST(KernelImage, PlainSortWithoutTopBindsFromPlanDataAndImageSlots)
 TEST(KernelImage, WindowBindsFromImageSlot)
 {
     TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    const auto expected = RunWindow(CompileWindowKernel(jit).Slot);
+    TMockSource source({"k", "v"});
+    const auto words = WindowStageWords(
+        *MakeWindowOperator(source), StructTypeFromSchema(TestTypes(), source.Schema(TestTypes())), false);
+    const auto expected = RunWindow(CompileWindowKernel(jit).Slot, words);
 
     std::vector<TGeneratedKernel> kernels;
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
@@ -774,7 +770,7 @@ TEST(KernelImage, WindowBindsFromImageSlot)
     EXPECT_EQ(kernels[window.Index].Slot, window.Slot);
 
     auto slots = LoadImageSlots(kernels);
-    EXPECT_EQ(RunWindow(slots[window.Index]), expected);
+    EXPECT_EQ(RunWindow(slots[window.Index], words), expected);
     // Sorted by (k, v): (1,2) (1,5) (2,3) (2,4).
     EXPECT_EQ(expected, (std::vector<int64_t>{2, 7, 3, 7}));
 }
@@ -786,7 +782,7 @@ TEST(KernelImage, WindowBindsFromPlanDataAndImageSlot)
     const auto inputType = StructTypeFromSchema(TestTypes(), source.Schema(TestTypes()));
     std::vector<TGeneratedKernel> directKernels;
     const auto direct = BuildWindowPlanData(TestTypes(), *window, inputType, {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &directKernels});
-    const auto expected = RunWindow(directKernels[direct.Kernel].Slot);
+    const auto expected = RunWindow(directKernels[direct.Kernel].Slot, direct.Words);
 
     std::vector<TGeneratedKernel> kernels;
     // A leading filter shifts the kernel indexes.
@@ -794,11 +790,10 @@ TEST(KernelImage, WindowBindsFromPlanDataAndImageSlot)
     const auto plan = BuildWindowPlanData(TestTypes(), *window, inputType, {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
     ASSERT_EQ(kernels.size(), 2u);
     EXPECT_EQ(plan.Kernel, 1u);
-    EXPECT_EQ(plan.Keys.size(), 2u);
-    EXPECT_EQ(plan.KeyColumns.size(), 2u);
+    EXPECT_EQ(plan.Words, direct.Words);
 
     auto slots = LoadImageSlots(kernels);
-    EXPECT_EQ(RunWindow(slots[plan.Kernel]), expected);
+    EXPECT_EQ(RunWindow(slots[plan.Kernel], plan.Words), expected);
     EXPECT_EQ(expected, (std::vector<int64_t>{2, 7, 3, 7}));
 }
 

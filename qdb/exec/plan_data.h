@@ -139,45 +139,20 @@ struct TSortMergePlanData {
 
 // What a window process needs besides its kernel, so it can be rebuilt later.
 struct TWindowPlanData {
-    std::vector<TSortKey> Keys;              // partition (asc) ++ order
-    std::vector<TSortColumnRef> KeyColumns;
     // Index of the window kernel in the sink (0 without a sink).
     uint32_t Kernel = 0;
+    // KernelParams.Words of the stage (WindowStageWords).
+    std::vector<int64_t> Words;
     // The columns of the range scheme's carries; empty without its entries.
     std::vector<TValueLayout> CarryLayouts;
-    // A partial window's bound (TWindowOperator::TopK), kept by window_top.
-    std::optional<int64_t> TopK;
 
     void Fields(this auto& self, auto& v)
     {
-        v(self.Keys);
-        v(self.KeyColumns);
         v(self.Kernel);
+        v(self.Words);
         v(self.CarryLayouts);
-        v(self.TopK);
     }
 };
-
-// The words of a window stage (KernelParams.Words, kernel/state/window.oz): the
-// key count, each key's DESC flag, each key's NULLS FIRST flag, the radix work
-// slots per row, the partial window's bound (-1 for none), and 1 when the stage
-// reads the carries of a key range on input 1.
-inline std::vector<int64_t> WindowStageWords(
-    const std::vector<TSortKey>& keys,
-    int64_t workStride,
-    std::optional<int64_t> topK,
-    bool readsCarries)
-{
-    std::vector<int64_t> words{static_cast<int64_t>(keys.size())};
-    for (const auto& key : keys) {
-        words.push_back(key.Direction == ESortDirection::Desc);
-    }
-    for (const auto& key : keys) {
-        words.push_back(EffectiveSortNulls(key.Direction, key.Nulls) == ESortNulls::First);
-    }
-    words.insert(words.end(), {workStride, topK.value_or(-1), readsCarries});
-    return words;
-}
 
 enum class EAggregateOutputKeyKind {
     Fixed,

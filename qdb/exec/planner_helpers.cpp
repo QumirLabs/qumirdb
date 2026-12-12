@@ -131,6 +131,53 @@ std::vector<TGeneratedKernel::TSortKeyMeta> SortKeyMeta(
     return meta;
 }
 
+const NQumir::NAst::TStructType& WindowInputStruct(const NQumir::NAst::TTypePtr& inputType) {
+    auto* inputStruct = static_cast<const NQumir::NAst::TStructType*>(inputType);
+    if (!inputStruct) {
+        throw std::logic_error("window input must have TStructType");
+    }
+    return *inputStruct;
+}
+
+// Resolve a key/arg name the same way the hash-shuffle does (MakeGroupKeyHash
+// in plan_lowerer.cpp): bare-suffix OR exact match, first hit. Keeping the two
+// in lockstep guarantees the shuffle and the per-task boundary detection pick
+// the same column even when a bare suffix collides (e.g. `a.k` and `k`).
+int32_t WindowFieldIndex(const NQumir::NAst::TStructType& inputStruct, const std::string& name) {
+    for (size_t i = 0; i < inputStruct.Fields.size(); ++i) {
+        const std::string& field = inputStruct.Fields[i].first;
+        auto dot = field.rfind('.');
+        const std::string bare =
+            dot != std::string::npos ? field.substr(dot + 1) : field;
+        if (bare == name || field == name) {
+            return static_cast<int32_t>(i);
+        }
+    }
+    throw std::logic_error("window: column not found: " + name);
+}
+
+// WindowSortKeys on their input columns. Clusters partitions and orders within
+// each; the segmented scan runs over this order.
+std::vector<TSortRadixKeyInput> WindowRadixKeys(
+    const TWindowOperator& window, const NQumir::NAst::TStructType& inputStruct)
+{
+    std::vector<TSortRadixKeyInput> radixKeys;
+    for (const auto& key : WindowSortKeys(window)) {
+        const int32_t idx = WindowFieldIndex(inputStruct, key.Column);
+        radixKeys.push_back({
+            .ColumnIndex = idx,
+            .Type = inputStruct.Fields[idx].second,
+            .Desc = key.Direction == ESortDirection::Desc,
+            .NullsFirst = EffectiveSortNulls(key.Direction, key.Nulls) == ESortNulls::First,
+        });
+    }
+    if (radixKeys.empty()) {
+        throw NQumir::TError(
+            "window without partition/order is not supported in exec yet");
+    }
+    return radixKeys;
+}
+
 void PrintKernelSpec(std::ostream* out, const NKernel::TOperatorKernelSpec& spec) {
     if (!out) {
         return;
@@ -934,6 +981,34 @@ TSortPlanData BuildSortPlanData(
     return plan;
 }
 
+std::vector<TSortKey> WindowSortKeys(const TWindowOperator& window) {
+    std::vector<TSortKey> keys;
+    for (const auto& partition : window.PartitionKeys()) {
+        keys.push_back(TSortKey{.Column = partition});
+    }
+    keys.insert(keys.end(), window.OrderKeys().begin(), window.OrderKeys().end());
+    return keys;
+}
+
+std::vector<int64_t> WindowStageWords(
+    const TWindowOperator& window,
+    const NQumir::NAst::TTypePtr& inputType,
+    bool readsCarries)
+{
+    const auto keys = WindowRadixKeys(window, WindowInputStruct(inputType));
+    std::vector<int64_t> words{static_cast<int64_t>(keys.size())};
+    for (const auto& key : keys) {
+        words.push_back(key.Desc);
+    }
+    for (const auto& key : keys) {
+        words.push_back(key.NullsFirst);
+    }
+    words.push_back(static_cast<int64_t>(RadixWorkStride(SortColumnRefs(keys))));
+    words.push_back(window.TopK() ? window.TopK()->K : -1);
+    words.push_back(readsCarries);
+    return words;
+}
+
 TWindowPlanData BuildWindowPlanData(
     NQumir::NAst::TTypeFactory& types,
     TWindowOperator& window,
@@ -942,61 +1017,11 @@ TWindowPlanData BuildWindowPlanData(
     bool rangeEntries)
 {
     using namespace NQumir::NAst;
-    auto* inputStruct = static_cast<const TStructType*>(inputType);
-    if (!inputStruct) {
-        throw std::logic_error("window input must have TStructType");
-    }
-
-    // Resolve a key/arg name the same way the hash-shuffle does (MakeGroupKeyHash
-    // in plan_lowerer.cpp): bare-suffix OR exact match, first hit. Keeping the two
-    // in lockstep guarantees the shuffle and the per-task boundary detection pick
-    // the same column even when a bare suffix collides (e.g. `a.k` and `k`).
-    auto fieldIndex = [&](const std::string& name) -> int32_t {
-        for (size_t i = 0; i < inputStruct->Fields.size(); ++i) {
-            const std::string& field = inputStruct->Fields[i].first;
-            auto dot = field.rfind('.');
-            const std::string bare =
-                dot != std::string::npos ? field.substr(dot + 1) : field;
-            if (bare == name || field == name) {
-                return static_cast<int32_t>(i);
-            }
-        }
-        throw std::logic_error("window: column not found: " + name);
-    };
-
-    // Combined sort keys: partition (asc) ++ order. Clusters partitions and
-    // orders within each; the segmented scan runs over this order.
-    std::vector<TSortKey> keys;
-    for (const auto& partition : window.PartitionKeys()) {
-        keys.push_back(TSortKey{.Column = partition});
-    }
-    for (const auto& order : window.OrderKeys()) {
-        keys.push_back(order);
-    }
-    if (keys.empty()) {
-        throw NQumir::TError(
-            "window without partition/order is not supported in exec yet");
-    }
-
-    std::vector<TSortRadixKeyInput> radixKeys;
-    std::vector<TSortRadixKeyInput> partitionRadixKeys;
-    std::vector<TSortRadixKeyInput> orderRadixKeys;
-    for (const auto& key : keys) {
-        const int32_t idx = fieldIndex(key.Column);
-        const auto& type = inputStruct->Fields[idx].second;
-        TSortRadixKeyInput radixKey{
-            .ColumnIndex = idx,
-            .Type = type,
-            .Desc = key.Direction == ESortDirection::Desc,
-            .NullsFirst = EffectiveSortNulls(key.Direction, key.Nulls) == ESortNulls::First,
-        };
-        if (partitionRadixKeys.size() < window.PartitionKeys().size()) {
-            partitionRadixKeys.push_back(radixKey);
-        } else {
-            orderRadixKeys.push_back(radixKey);
-        }
-        radixKeys.push_back(std::move(radixKey));
-    }
+    const auto& inputStruct = WindowInputStruct(inputType);
+    const auto radixKeys = WindowRadixKeys(window, inputStruct);
+    const auto firstOrderKey = radixKeys.begin() + static_cast<ptrdiff_t>(window.PartitionKeys().size());
+    const std::vector<TSortRadixKeyInput> partitionRadixKeys(radixKeys.begin(), firstOrderKey);
+    const std::vector<TSortRadixKeyInput> orderRadixKeys(firstOrderKey, radixKeys.end());
 
     // Running (ordered) sum/max honor the frame: only UNBOUNDED PRECEDING ..
     // CURRENT ROW is supported; RANGE mode makes CURRENT ROW peer-inclusive (all
@@ -1051,8 +1076,8 @@ TWindowPlanData BuildWindowPlanData(
         if (!ident) {
             throw NQumir::TError("window " + fn.Func + " requires a column argument");
         }
-        const int32_t idx = fieldIndex(ident.Cast()->Name);
-        const auto& argType = inputStruct->Fields[idx].second;
+        const int32_t idx = WindowFieldIndex(inputStruct, ident.Cast()->Name);
+        const auto& argType = inputStruct.Fields[idx].second;
         auto valueType = UnwrapNullableType(argType);
         const bool isBinInt =
             IsDecimal128Type(valueType) || IsBinIntStorageType(valueType);
@@ -1103,7 +1128,7 @@ TWindowPlanData BuildWindowPlanData(
             funcs.push_back({
                 .Func = "max_prefix",
                 .ArgColumn = idx,
-                .ResultType = inputStruct->Fields[idx].second,
+                .ResultType = inputStruct.Fields[idx].second,
                 .PeerInclusive = framePeerInclusive(),
             });
             continue;
@@ -1112,28 +1137,14 @@ TWindowPlanData BuildWindowPlanData(
             "window function not supported in exec yet: " + fn.Func);
     }
 
-    auto* sink = options.Sink;
-    const size_t sinkBefore = sink ? sink->size() : 0;
     TKernelCompiler compiler(std::move(options));
-    const uint32_t kernelIndex = compiler.CompileWindow(
-        radixKeys, *inputStruct, partitionRadixKeys, orderRadixKeys, funcs, rangeEntries,
-        window.TopK() ? std::string_view(window.TopK()->Func) : std::string_view{}).Index;
-    auto keyColumns = SortColumnRefs(radixKeys);
-    if (sink) {
-        const auto meta = SortKeyMeta(keys, keyColumns);
-        for (size_t i = sinkBefore; i < sink->size(); ++i) {
-            (*sink)[i].SortKeys = meta;
-        }
-    }
-
-    TWindowPlanData plan{
-        .Keys = std::move(keys),
-        .KeyColumns = std::move(keyColumns),
-        .Kernel = kernelIndex,
-        .TopK = window.TopK() ? std::optional<int64_t>(window.TopK()->K) : std::nullopt,
-    };
+    const auto kernel = compiler.CompileWindow(
+        radixKeys, inputStruct, partitionRadixKeys, orderRadixKeys, funcs, rangeEntries,
+        window.TopK() ? std::string_view(window.TopK()->Func) : std::string_view{});
+    // Only a key range of the range scheme reads carries.
+    TWindowPlanData plan{.Kernel = kernel.Index, .Words = WindowStageWords(window, inputType, rangeEntries)};
     if (rangeEntries) {
-        for (const auto width : WindowCarryWidths(types, *inputStruct, funcs)) {
+        for (const auto width : WindowCarryWidths(types, inputStruct, funcs)) {
             plan.CarryLayouts.push_back({.Width = width});
         }
     }

@@ -376,6 +376,34 @@ TEST(OperatorInstrumentation, ReportsFilterAggregateCardinalitiesInBothScheduler
     }
 }
 
+TEST(OperatorInstrumentation, WindowRetainsItsInputUpToItsOutput) {
+    for (const auto mode : {EExecutionMode::SingleThreadedScheduler, EExecutionMode::ThreadedScheduler}) {
+        std::array<int64_t, 4> keys = {1, 2, 1, 2};
+        std::array<int64_t, 4> values = {5, 3, 2, 4};
+        TColumn columns[] = {{.Data = reinterpret_cast<char*>(keys.data())},
+            {.Data = reinterpret_cast<char*>(values.data())}};
+        TRowSet batch{.Columns = columns, .ColumnCount = 2, .RowCount = 4, .RefCount = 1};
+        TMockSource source({"k", "v"}, {batch, batch});
+        auto plan = SqlPlan("SELECT k, v, SUM(v) OVER (PARTITION BY k ORDER BY v) AS s FROM t", source);
+        TSettings settings;
+        settings.Scheduler.Mode = mode;
+        settings.Scheduler.WorkerCount = 2;
+        settings.HashShuffle.PartitionCount = 1;
+        std::ostringstream instrumentation;
+        settings.Instrumentation.Operators = true;
+        settings.Instrumentation.Output = &instrumentation;
+        auto runtime = RunPlan(plan, settings);
+        TRowSet output{};
+        while (runtime->Next(output)) {
+            Release(&output);
+        }
+        // Eight rows: two columns in, three out.
+        EXPECT_EQ(StageSum(instrumentation.str(), "window", "retained_input_peak_bytes"), 128u);
+        EXPECT_EQ(StageSum(instrumentation.str(), "window", "retained_input_bytes"), 0u);
+        EXPECT_EQ(StageSum(instrumentation.str(), "window", "materialized_bytes"), 192u);
+    }
+}
+
 TEST(OperatorInstrumentation, StreamingOuterResidualsKeepCountersAcrossFinalization) {
     for (const auto mode : {EExecutionMode::SingleThreadedScheduler, EExecutionMode::ThreadedScheduler}) {
         for (const auto joinType : {EJoinType::Left, EJoinType::Right}) {

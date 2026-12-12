@@ -4,8 +4,7 @@
 #include "test_types.h"
 #include "test_util.h"
 
-#include <qdb/exec/plan_data.h>
-#include <qdb/exec/sort_key_ops.h>
+#include <qdb/exec/planner_helpers.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/plan/ops/operator.h>
 #include <qdb/plan/ops/source.h>
@@ -1610,29 +1609,29 @@ void CountRelease(TRowSet* rowSet) {
 // backend, driven by TKernelTask through the status loop.
 class WindowKernelTask : public testing::TestWithParam<EKernelBackend> {
 protected:
-    // A running sum of v per k, ordered by v. A range program reads the carries
+    // A running sum of v per k, ordered by v. A range stage reads the carries
     // of the range scheme on input 1.
-    TGeneratedKernel Compile(bool rangeEntries) const {
-        const auto i64 = TestTypes().MakeInteger();
-        const auto& inputType = *TestTypes().MakeStruct({{"k", i64}, {"v", i64}});
-        const std::vector<TSortRadixKeyInput> keys = {
-            {.ColumnIndex = 0, .Type = i64}, {.ColumnIndex = 1, .Type = i64}};
-        TKernelCompiler compiler({
-            .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
-        return compiler.CompileWindow(keys, inputType, {keys[0]}, {keys[1]},
-            {{.Func = "sum_prefix", .ArgColumn = 1, .ResultType = i64}}, rangeEntries);
-    }
-
-    static std::vector<int64_t> Words(bool readsCarries) {
-        const TValueType i64{.Kind = EValueKind::Signed, .Width = 8};
-        return WindowStageWords({{.Column = "k"}, {.Column = "v"}},
-            RadixWorkStride({{.Index = 0, .Value = i64}, {.Index = 1, .Value = i64}}), std::nullopt,
-            readsCarries);
+    std::shared_ptr<TKernelCode> Code(bool range) const {
+        TMockSource source({"k", "v"});
+        auto window = ParsePlan(
+            "(rel window (rel source \"data.parquet\") "
+            "(partition k) "
+            "(order (v asc nulls-default)) "
+            "(frame rows (start unbounded-preceding) (end current-row)) "
+            "(fn s sum v))",
+            source);
+        std::vector<TGeneratedKernel> kernels;
+        auto plan = BuildWindowPlanData(
+            TestTypes(), static_cast<TWindowOperator&>(*window),
+            StructTypeFromSchema(TestTypes(), source.Schema(TestTypes())),
+            {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .Backend = GetParam()},
+            range);
+        return std::make_shared<TKernelCode>(
+            TKernelCode{.Slot = kernels[plan.Kernel].Slot, .Words = std::move(plan.Words)});
     }
 };
 
 TEST_P(WindowKernelTask, SortsAllBatchesAndGivesThemBackWithTheOutput) {
-    auto kernel = Compile(false);
     std::vector<std::array<std::vector<int64_t>, 2>> values = {{{{1, 2, 1}, {5, 3, 2}}}, {{{2}, {4}}}};
     std::vector<std::array<TColumn, 2>> columns;
     for (auto& batch : values) {
@@ -1646,7 +1645,7 @@ TEST_P(WindowKernelTask, SortsAllBatchesAndGivesThemBackWithTheOutput) {
     TKernelHeapScope scope(heap);
     TOneToOneConnection input(values.size());
     TOneToOneConnection output(2);
-    TKernelTask task(std::make_shared<TKernelCode>(TKernelCode{.Slot = kernel.Slot, .Words = Words(false)}),
+    TKernelTask task(Code(false),
         {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
     for (size_t i = 0; i < values.size(); ++i) {
         ASSERT_TRUE(input.Push(0, TRowSet{
@@ -1679,24 +1678,37 @@ TEST_P(WindowKernelTask, SortsAllBatchesAndGivesThemBackWithTheOutput) {
     Release(&result);
 }
 
-// A key range of the range scheme reads input 1, its carries, after the end of
-// its rows; none here.
-TEST_P(WindowKernelTask, ReadsTheCarriesAfterTheRows) {
-    auto kernel = Compile(true);
-    std::array<std::vector<int64_t>, 2> values = {{{2, 1}, {3, 4}}};
+// A key range of the range scheme reads its carries on input 1 after the end of
+// its rows. A carry is one row of a route lane: the rows, the sum and the count
+// of values of the range's first partition that precede the range.
+TEST_P(WindowKernelTask, FoldsTheCarriesIntoTheFirstPartition) {
+    std::array<std::vector<int64_t>, 2> values = {{{3, 2, 2}, {7, 5, 3}}};
     std::array<TColumn, 2> columns = {
         TColumn{.Data = reinterpret_cast<char*>(values[0].data())},
         TColumn{.Data = reinterpret_cast<char*>(values[1].data())},
     };
+    std::array<std::array<int64_t, 3>, 2> states = {{{2, 10, 2}, {1, 4, 1}}};
+    std::array<std::array<TColumn, 3>, 2> stateColumns;
+    int released = 0;
+    const auto batch = [&](auto& batchColumns, int64_t rows) {
+        return TRowSet{
+            .Columns = batchColumns.data(),
+            .ColumnCount = static_cast<int64_t>(batchColumns.size()),
+            .RowCount = rows,
+            .Destroy = CountRelease,
+            .Private = &released,
+            .RefCount = 1,
+        };
+    };
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
     TOneToOneConnection rows(1);
-    TOneToOneConnection carries(1);
+    TOneToOneConnection carries(states.size());
     TOneToOneConnection output(2);
-    TKernelTask task(std::make_shared<TKernelCode>(TKernelCode{.Slot = kernel.Slot, .Words = Words(true)}),
+    TKernelTask task(Code(true),
         {TInputPort{.Connection = &rows}, TInputPort{.Connection = &carries}},
         TOutputPort{.Connection = &output});
-    ASSERT_TRUE(rows.Push(0, TRowSet{.Columns = columns.data(), .ColumnCount = 2, .RowCount = 2, .RefCount = 1}));
+    ASSERT_TRUE(rows.Push(0, batch(columns, 3)));
     rows.Finish(0);
 
     // The call without input, the batch, the end of the rows.
@@ -1704,26 +1716,37 @@ TEST_P(WindowKernelTask, ReadsTheCarriesAfterTheRows) {
         EXPECT_EQ(task.Execute(), ETaskResult::OK);
     }
     EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
+    for (size_t lane = 0; lane < states.size(); ++lane) {
+        for (size_t c = 0; c < states[lane].size(); ++c) {
+            stateColumns[lane][c] = TColumn{.Data = reinterpret_cast<char*>(&states[lane][c])};
+        }
+        ASSERT_TRUE(carries.Push(0, batch(stateColumns[lane], 1)));
+    }
     carries.Finish(0);
+    // A call per carry, the end of the carries.
+    for (int call = 0; call < 3; ++call) {
+        EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    }
+    EXPECT_EQ(released, 0);
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
-    EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    EXPECT_EQ(released, 3);
     EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
     TRowSet result{};
     ASSERT_EQ(output.Fetch(0, result), EFetchResult::OK);
-    ASSERT_EQ(result.RowCount, 2);
+    ASSERT_EQ(result.RowCount, 3);
+    // Sorted by (k, v): (2,3) (2,5) (3,7); the carries add 10 + 4 to partition 2.
     const auto* sums = reinterpret_cast<const int64_t*>(result.Columns[2].Data);
-    EXPECT_EQ(std::vector<int64_t>(sums, sums + 2), (std::vector<int64_t>{4, 3}));
+    EXPECT_EQ(std::vector<int64_t>(sums, sums + 3), (std::vector<int64_t>{17, 22, 7}));
     Release(&result);
 }
 
 // A window without rows finishes at once and has no output.
 TEST_P(WindowKernelTask, FinishesWithoutOutputForNoRows) {
-    auto kernel = Compile(false);
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
     TOneToOneConnection input(1);
     TOneToOneConnection output(1);
-    TKernelTask task(std::make_shared<TKernelCode>(TKernelCode{.Slot = kernel.Slot, .Words = Words(false)}),
+    TKernelTask task(Code(false),
         {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
     input.Finish(0);
 
@@ -1737,16 +1760,15 @@ TEST_P(WindowKernelTask, FinishesWithoutOutputForNoRows) {
 // The call without input before the end of the rows asks for input 0 and leaves
 // the output empty.
 TEST_P(WindowKernelTask, AnswersTheCallWithoutInputWithNeedInput) {
-    auto kernel = Compile(false);
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
     TStringArena strings;
-    const auto words = Words(false);
-    const TKernelParams params{.Strings = &strings, .Words = words.data()};
-    auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
+    const auto code = Code(false);
+    const TKernelParams params{.Strings = &strings, .Words = code->Words.data()};
+    auto* state = code->Slot->Call<TKernelCreateFn>(0, &params);
     TRowSet output = {};
 
-    EXPECT_EQ(kernel.Slot->Call<TKernelExecuteFn>(
+    EXPECT_EQ(code->Slot->Call<TKernelExecuteFn>(
         1, state, KernelNoInput, static_cast<TRowSet*>(nullptr), &output), KernelNeedInput);
     EXPECT_EQ(output.RowCount, 0);
     EXPECT_EQ(output.Private, nullptr);

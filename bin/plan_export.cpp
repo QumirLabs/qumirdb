@@ -2353,22 +2353,8 @@ struct TExecPlanCodec {
             Unsupported = UnsupportedExec("window kernel failed to compile to wasm");
             return;
         }
-        // The sort key as BuildWindowPlanData orders it: partition keys, then order keys.
-        std::vector<NQdb::TSortKey> keys;
-        for (const auto& partition : window.PartitionKeys()) {
-            keys.push_back(NQdb::TSortKey{.Column = partition});
-        }
-        keys.insert(keys.end(), window.OrderKeys().begin(), window.OrderKeys().end());
-        int64_t workStride = 1;
-        for (const auto& key : ref->Kernel->SortKeys) {
-            workStride = std::max<int64_t>(workStride, key.WorkSlots);
-        }
-        std::optional<int64_t> topK;
-        if (window.TopK()) {
-            topK = window.TopK()->K;
-        }
         llvm::json::Array words;
-        for (const auto word : NQdb::WindowStageWords(keys, workStride, topK, false)) {
+        for (const auto word : NQdb::WindowStageWords(window, Input(node, 0).OutputType, false)) {
             words.push_back(word);
         }
         AddNode(node, llvm::json::Object{
