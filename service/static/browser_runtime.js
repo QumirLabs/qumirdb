@@ -1583,6 +1583,20 @@ function createQdbEnv(getMemory, holder) {
       }
     },
 
+    // Row errors are deferred between begin and end, as natively.
+    qdb_row_errors_begin: () => {
+      const saved = (holder.deferRowErrors ? 1n : 0n) | (holder.rowErrorDeferred ? 2n : 0n);
+      holder.deferRowErrors = true;
+      holder.rowErrorDeferred = false;
+      return saved;
+    },
+    qdb_row_errors_end: (saved) => {
+      const deferred = holder.rowErrorDeferred;
+      holder.deferRowErrors = (saved & 1n) !== 0n;
+      holder.rowErrorDeferred = (saved & 2n) !== 0n;
+      return deferred ? 1n : 0n;
+    },
+
     qdb_filter_string_compare: (ld, ls, rd, rs) =>
       BigInt(compareBytes(bytesAt(ld, ls), bytesAt(rd, rs))),
     qdb_string_hash_bytes: (ptr, size) => hashBytes(bytesAt(ptr, size)),
@@ -1921,265 +1935,6 @@ function marshalRowSet(arena, layout, columns, rowCount, wantSelection, selectio
   }
 
   return { rowsetPtr, selectionPtr, columnsBase };
-}
-
-function stableProjectInput(rowSet, arena, layout) {
-  const wasm = wasmRowSetForSelection(rowSet.batch, rowSet.selection);
-  if (wasm?.pinned) {
-    return {
-      rowsetPtr: wasm.rowsetPtr,
-      release: takeRowSetRelease(rowSet),
-    };
-  }
-  if (wasm) {
-    const alias = aliasWasmRowSetDescriptor(arena, layout, rowSet);
-    if (!alias) {
-      throw new Error('wasm project input has no rowset descriptor');
-    }
-    const releaseInput = takeRowSetRelease(rowSet);
-    return {
-      rowsetPtr: alias.rowsetPtr,
-      release: () => {
-        alias.destroy();
-        if (releaseInput) {
-          releaseInput();
-        }
-      },
-    };
-  }
-  const marshalled = marshalRowSet(
-    arena,
-    layout,
-    rowSet.batch.columns,
-    rowSet.batch.rowCount,
-    false,
-    rowSet.selection);
-  const releaseInput = takeRowSetRelease(rowSet);
-  return {
-    rowsetPtr: marshalled.rowsetPtr,
-    release: () => {
-      freeMarshalledRowSet(arena, layout, marshalled.rowsetPtr);
-      if (releaseInput) {
-        releaseInput();
-      }
-    },
-  };
-}
-
-function writeEmptyColumn(dv, colPtr, layout) {
-  new Uint8Array(dv.buffer, colPtr, layout.column.size).fill(0);
-}
-
-function buildProjectStringColumn(arena, layout, stringViewPtr, rowCount) {
-  const sv = layout.stringView;
-  let dv = arena.view();
-  const views = new Array(rowCount);
-  let total = 0;
-  for (let r = 0; r < rowCount; ++r) {
-    const base = stringViewPtr + r * sv.size;
-    const dataPtr = readPointer(dv, base + sv.data);
-    const size = Number(dv.getBigInt64(base + sv.length, true));
-    views[r] = { dataPtr, size, offset: total };
-    total += size;
-  }
-
-  const dataPtr = arena.alloc(Math.max(total, 1), 1);
-  const offsetsPtr = arena.alloc((rowCount + 1) * 8, 8);
-  dv = arena.view();
-  const memBytes = arena.bytes();
-  let writeAt = dataPtr;
-  for (let r = 0; r < rowCount; ++r) {
-    const view = views[r];
-    dv.setBigInt64(offsetsPtr + r * 8, BigInt(view.offset), true);
-    if (view.size > 0 && view.dataPtr) {
-      memBytes.set(
-        memBytes.subarray(view.dataPtr, view.dataPtr + view.size),
-        writeAt);
-      writeAt += view.size;
-    }
-  }
-  dv.setBigInt64(offsetsPtr + rowCount * 8, BigInt(total), true);
-  return { dataPtr, offsetsPtr, offsetWidth: 8 };
-}
-
-// Run a project kernel over `rowSet` and build an output TRowSet in wasm memory.
-// Passthrough columns copy only TColumn descriptors; computed columns own their
-// result buffers. The output destroy hook releases the retained input rowset.
-export function runProject(kernel, layout, rowSet, output, arena) {
-  arena = arena || kernel?.holder?.arena || rowSet.selection?.arena;
-  if (!arena) {
-    throw new Error('project needs shared wasm memory');
-  }
-  const rowCount = rowSet.batch.rowCount;
-  const computed = output.filter(col => col.source === 'computed');
-  if (computed.length > 0 && !kernel) {
-    throw new Error('project stage is missing wasm kernel');
-  }
-
-  const input = stableProjectInput(rowSet, arena, layout);
-  const ownedPtrs = [];
-  let inputRelease = input.release;
-  let rowsetPtr = 0;
-  let columnsBase = 0;
-  let outArrayPtr = 0;
-  const computedBuffers = [];
-  const computedMaskBuffers = [];
-  let releaseStringScratch = null;
-
-  try {
-    if (computed.length > 0) {
-      // `out` on the kernel side is a `ptr ptr u8` array. Each slot's
-      // stride must be the real pointer width, not a fixed 8, or every
-      // column after the first one lands at the wrong offset under wasm32.
-      outArrayPtr = arena.alloc(computed.length * 2 * PointerSize, PointerSize);
-      for (let k = 0; k < computed.length; ++k) {
-        const width = Number(computed[k].width || 0);
-        if (width <= 0) {
-          throw new Error(`unsupported project column width: ${computed[k].name}`);
-        }
-        const ptr = arena.alloc(Math.max(rowCount, 1) * width, 8);
-        computedBuffers.push(ptr);
-        if (computed[k].nullable) {
-          const maskPtr = arena.alloc(Math.max((rowCount + 7) >> 3, 1), 8);
-          arena.bytes().fill(0, maskPtr, maskPtr + Math.max((rowCount + 7) >> 3, 1));
-          computedMaskBuffers.push(maskPtr);
-        } else {
-          computedMaskBuffers.push(0);
-        }
-      }
-      let dv = arena.view();
-      for (let k = 0; k < computedBuffers.length; ++k) {
-        writePointer(dv, outArrayPtr + k * PointerSize, computedBuffers[k]);
-        if (computedMaskBuffers[k]) {
-          writePointer(dv, outArrayPtr + (computed.length + k) * PointerSize, computedMaskBuffers[k]);
-        }
-      }
-      if (input.rowsetPtr === undefined || outArrayPtr === undefined) {
-        throw new Error('project kernel rowset/output pointer is missing');
-      }
-      releaseStringScratch = beginKernelStringScratch(kernel);
-      const runKernel = (selectionPtr) => kernel.fn(
-        toWasmPtr(input.rowsetPtr), toWasmPtr(outArrayPtr), toWasmPtr(0),
-        toWasmPtr(kernel.regexHandles || 0), toWasmPtr(selectionPtr));
-      const holder = kernel.holder;
-      holder.deferRowErrors = true;
-      holder.rowErrorDeferred = false;
-      try {
-        runKernel(0);
-      } finally {
-        holder.deferRowErrors = false;
-      }
-      if (holder.rowErrorDeferred) {
-        // A row failed: evaluate the selected rows again, now raising their errors.
-        runKernel(readPointer(arena.view(), input.rowsetPtr + layout.rowset.selection));
-      }
-      arena.free(outArrayPtr);
-      outArrayPtr = 0;
-    }
-
-    const computedColumns = computedBuffers.map((ptr, k) => {
-      const spec = computed[k];
-      if (!spec.isString) {
-        ownedPtrs.push(ptr);
-        if (computedMaskBuffers[k]) {
-          ownedPtrs.push(computedMaskBuffers[k]);
-        }
-        return { dataPtr: ptr, offsetsPtr: 0, offsetWidth: 0, maskPtr: computedMaskBuffers[k] };
-      }
-      const stringColumn = buildProjectStringColumn(arena, layout, ptr, rowCount);
-      arena.free(ptr);
-      ownedPtrs.push(stringColumn.dataPtr, stringColumn.offsetsPtr);
-      if (computedMaskBuffers[k]) {
-        ownedPtrs.push(computedMaskBuffers[k]);
-      }
-      return { ...stringColumn, maskPtr: computedMaskBuffers[k] };
-    });
-    if (releaseStringScratch) {
-      releaseStringScratch();
-      releaseStringScratch = null;
-    }
-
-    rowsetPtr = arena.alloc(layout.rowset.size, 8);
-    columnsBase = arena.alloc(output.length * layout.column.size, 8);
-    ownedPtrs.push(columnsBase, rowsetPtr);
-
-    let dv = arena.view();
-    const memBytes = arena.bytes();
-    const inputColumns = readPointer(dv, input.rowsetPtr + layout.rowset.columns);
-    const selectionPtr = readPointer(dv, input.rowsetPtr + layout.rowset.selection);
-    let computedCursor = 0;
-    for (let i = 0; i < output.length; ++i) {
-      const spec = output[i];
-      const outCol = columnsBase + i * layout.column.size;
-      if (spec.source === 'passthrough') {
-        const inCol = inputColumns + Number(spec.inputIndex) * layout.column.size;
-        memBytes.copyWithin(outCol, inCol, inCol + layout.column.size);
-        continue;
-      }
-      writeEmptyColumn(dv, outCol, layout);
-      const computedColumn = computedColumns[computedCursor++];
-      writePointer(dv, outCol + layout.column.data, computedColumn.dataPtr);
-      if (computedColumn.maskPtr) {
-        writePointer(dv, outCol + layout.column.mask, computedColumn.maskPtr);
-      }
-      if (computedColumn.offsetsPtr) {
-        writePointer(dv, outCol + layout.column.offsets, computedColumn.offsetsPtr);
-        dv.setUint8(outCol + layout.column.offsetWidth, computedColumn.offsetWidth);
-      }
-    }
-
-    new Uint8Array(arena.memory.buffer, rowsetPtr, layout.rowset.size).fill(0);
-    dv = arena.view();
-    writePointer(dv, rowsetPtr + layout.rowset.columns, columnsBase);
-    dv.setBigInt64(rowsetPtr + layout.rowset.columnCount, BigInt(output.length), true);
-    dv.setBigInt64(rowsetPtr + layout.rowset.rowCount, BigInt(rowCount), true);
-    if (selectionPtr) {
-      writePointer(dv, rowsetPtr + layout.rowset.selection, selectionPtr);
-    }
-
-    const batch = {
-      rowCount,
-      columns: shapeColumns(output),
-    };
-    const destroy = () => {
-      for (const ptr of ownedPtrs) {
-        arena.free(ptr);
-      }
-      if (inputRelease) {
-        inputRelease();
-        inputRelease = null;
-      }
-    };
-    attachBatchWasm(batch, rowsetPtr, {
-      pinned: true,
-      selectionPtr,
-      destroy,
-    });
-    return {
-      batch,
-      selection: makeWasmSelection(arena, rowCount, selectionPtr),
-    };
-  } catch (error) {
-    if (releaseStringScratch) {
-      releaseStringScratch();
-    }
-    if (outArrayPtr) {
-      arena.free(outArrayPtr);
-    }
-    for (const ptr of computedBuffers) {
-      arena.free(ptr);
-    }
-    for (const ptr of computedMaskBuffers) {
-      arena.free(ptr);
-    }
-    for (const ptr of ownedPtrs) {
-      arena.free(ptr);
-    }
-    if (inputRelease) {
-      inputRelease();
-    }
-    throw error;
-  }
 }
 
 // Read `count` validity bits (LSB-first per byte, qdb_bitmap_set_valid order).
@@ -3462,7 +3217,6 @@ function canConsumeWasmOutput(task) {
   }
   const kind = task.stage?.kind;
   return kind === 'kernel' ||
-    kind === 'project' ||
     kind === 'aggregate' ||
     kind === 'limit' ||
     kind === 'cte-producer' ||
@@ -3804,54 +3558,6 @@ class KernelTask {
     if (this.status < 0 && this.status !== statuses.hasOutput) {
       throw new Error(`${stageLabel(this.stage)}: unsupported kernel status ${this.status}`);
     }
-    return TaskResult.OK;
-  }
-}
-
-class ProjectTask {
-  constructor(stage, layout, shared) {
-    this.stage = stage;
-    this.layout = layout;
-    this.shared = shared;
-    this.kernel = null;
-    this.done = false;
-    this.rows = 0;
-  }
-
-  async execute() {
-    if (this.done) return TaskResult.FINISHED;
-    const input = this.node.inbound[0].connection;
-    const output = this.node.outbound[0].connection;
-    if (!output.canPush()) return TaskResult.BLOCKED_OUTPUT;
-
-    const fetched = input.fetch();
-    if (fetched.result === FetchResult.NO_DATA) return TaskResult.NEED_DATA;
-    if (fetched.result === FetchResult.FINISHED) {
-      output.finish();
-      this.done = true;
-      return TaskResult.FINISHED;
-    }
-
-    const hasComputed = this.stage.output.some(col => col.source === 'computed');
-    if (hasComputed) {
-      if (!this.kernel) {
-        this.kernel = bindKernelRegexes(
-          await instantiateKernel(
-            stageEntrypoint(this.stage, 'project'), this.shared),
-          this.stage);
-      }
-    }
-    if (fetched.rowSet.batch.wasm && !fetched.rowSet.batch.wasm.pinned) {
-      assertStreamingWasmEdge(this.node.inbound[0]);
-    }
-    const outRowSet = runProject(
-      this.kernel,
-      this.layout,
-      fetched.rowSet,
-      this.stage.output,
-      this.shared.arena);
-    this.rows += outRowSet.batch.rowCount;
-    output.push(outRowSet);
     return TaskResult.OK;
   }
 }
@@ -4879,9 +4585,6 @@ function taskNodeForStage(stage, layout, readSourceBatches, onProgress, shared) 
   }
   if (stage.kind === 'kernel') {
     return makeNode(new KernelTask(stage, layout, shared), stageLabel(stage));
-  }
-  if (stage.kind === 'project') {
-    return makeNode(new ProjectTask(stage, layout, shared), stageLabel(stage));
   }
   if (stage.kind === 'aggregate') {
     return makeNode(new AggregateTask(stage, layout, shared), stageLabel(stage));

@@ -229,6 +229,14 @@ void qdb_free(void* ptr) {
     NQdb::TKernelHeap::Free(ptr);
 }
 
+int64_t qdb_row_errors_begin() {
+    return NQdb::BeginRowErrorDeferral();
+}
+
+int64_t qdb_row_errors_end(int64_t saved) {
+    return NQdb::EndRowErrorDeferral(saved) ? 1 : 0;
+}
+
 int64_t qdb_filter_string_compare(
     const uint8_t* left, int64_t leftSize,
     const uint8_t* right, int64_t rightSize)

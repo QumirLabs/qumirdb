@@ -45,26 +45,30 @@
     {
       "entrypoints": {},
       "id": 2,
-      "kind": "project",
+      "kind": "kernel",
+      "label": "project",
       "output": [
         {
-          "inputIndex": 0,
           "name": "k",
           "nullable": false,
-          "source": "passthrough",
           "type": "i64"
         },
         {
-          "computedIndex": 0,
-          "isString": false,
           "name": "x",
           "nullable": false,
-          "source": "computed",
-          "type": "i64",
-          "width": 8
+          "type": "i64"
         }
       ],
-      "stageId": 1
+      "stageId": 1,
+      "words": [
+        0,
+        2,
+        1,
+        0,
+        -1,
+        8,
+        0
+      ]
     }
   ],
   "edges": [

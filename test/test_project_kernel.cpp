@@ -7,6 +7,9 @@
 #include <qdb/kernel/spec.h>
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/modules/qumirdb_types.h>
+#include <qdb/plan/types/nullable.h>
+#include <qdb/scheduler/connections/local.h>
+#include <qdb/scheduler/tasks/runtime_adapter.h>
 #include <qdb/utils/regex.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
@@ -15,6 +18,7 @@
 #include <qumir/parser/type.h>
 
 #include <array>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -22,6 +26,7 @@
 #include <string_view>
 #include <vector>
 
+#include "stage_kernel_test_util.h"
 #include "test_types.h"
 
 using namespace NQdb;
@@ -60,7 +65,7 @@ TEST(CompileProject, ComputesF64AndI64Columns) {
     ASSERT_TRUE(TMaybeType<TIntegerType>(types[1]));
 
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto dispatch = compiler.CompileProject(
+    auto kernel = compiler.CompileProject(
         NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types));
 
     std::array<double, 3> p = {100.0, 200.0, 50.0};
@@ -73,15 +78,15 @@ TEST(CompileProject, ComputesF64AndI64Columns) {
     };
     TRowSet batch{.Columns = cols.data(), .ColumnCount = 3, .RowCount = 3, .RefCount = 1};
 
-    std::array<double, 3> outDisc{};
-    std::array<int64_t, 3> outBumped{};
-    std::array<void*, 2> outBuffers = {outDisc.data(), outBumped.data()};
-    dispatch(&batch, outBuffers.data(), nullptr);
-
+    auto output = NTest::ExecuteProjectKernel(kernel, batch, {8, 8});
+    ASSERT_EQ(output.ColumnCount, 2);
+    const auto* outDisc = reinterpret_cast<const double*>(output.Columns[0].Data);
+    const auto* outBumped = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
     for (int i = 0; i < 3; ++i) {
         EXPECT_DOUBLE_EQ(outDisc[i], p[i] * (1.0 - d[i]));
         EXPECT_EQ(outBumped[i], k[i] + 100);
     }
+    Release(&output);
 }
 
 TEST(CompileProject, CompilesFromKernelSpec) {
@@ -93,19 +98,17 @@ TEST(CompileProject, CompilesFromKernelSpec) {
         NKernel::AnnotateExprType(TestTypes(), exprs[0], inputType, TestAnnotation()),
     };
     auto spec = NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types);
-    auto dispatch = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileProject(spec);
+    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileProject(spec);
 
     std::array<int64_t, 3> values = {1, 2, 3};
     std::array<TColumn, 1> cols = {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     TRowSet batch{.Columns = cols.data(), .ColumnCount = 1, .RowCount = 3, .RefCount = 1};
-    std::array<int64_t, 3> output{};
-    std::array<void*, 1> outBuffers = {output.data()};
-
-    dispatch(&batch, outBuffers.data(), nullptr);
-
-    EXPECT_EQ(output, (std::array<int64_t, 3>{11, 12, 13}));
+    auto output = NTest::ExecuteProjectKernel(kernel, batch, {8});
+    const auto* result = reinterpret_cast<const int64_t*>(output.Columns[0].Data);
+    EXPECT_EQ(std::vector<int64_t>(result, result + 3), (std::vector<int64_t>{11, 12, 13}));
+    Release(&output);
 }
 
 TEST(CompileProject, CastsIntegerIfBranchesBeforeLoweringPhi) {
@@ -120,7 +123,7 @@ TEST(CompileProject, CastsIntegerIfBranchesBeforeLoweringPhi) {
         NKernel::AnnotateExprType(TestTypes(), exprs[0], inputType, TestAnnotation()),
     };
     auto spec = NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types);
-    auto dispatch = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileProject(spec);
+    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileProject(spec);
 
     std::array<int32_t, 3> d = {5, 10, 3};
     std::array<int32_t, 3> qty = {11, 22, 33};
@@ -130,12 +133,10 @@ TEST(CompileProject, CastsIntegerIfBranchesBeforeLoweringPhi) {
     };
     TRowSet batch{.Columns = cols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
     // The native annotator unifies the branches (i32 qty, i64 literal 0) to i64.
-    std::array<int64_t, 3> output{};
-    std::array<void*, 1> outBuffers = {output.data()};
-
-    dispatch(&batch, outBuffers.data(), nullptr);
-
-    EXPECT_EQ(output, (std::array<int64_t, 3>{11, 0, 33}));
+    auto output = NTest::ExecuteProjectKernel(kernel, batch, {8});
+    const auto* result = reinterpret_cast<const int64_t*>(output.Columns[0].Data);
+    EXPECT_EQ(std::vector<int64_t>(result, result + 3), (std::vector<int64_t>{11, 0, 33}));
+    Release(&output);
 }
 
 TEST(CompileProject, RegexpReplaceUsesCompiledQueryHandle) {
@@ -153,8 +154,8 @@ TEST(CompileProject, RegexpReplaceUsesCompiledQueryHandle) {
     };
     auto runtime = std::make_shared<TRuntimeContext>();
     auto spec = NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(),
-        inputType, exprs, types, "<project>", runtime.get());
-    auto dispatch = TKernelCompiler(TKernelCompilerOptions{
+        inputType, exprs, types, runtime.get());
+    auto kernel = TKernelCompiler(TKernelCompilerOptions{
         .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .RuntimeContext = runtime,
     }).CompileProject(spec);
 
@@ -182,20 +183,20 @@ TEST(CompileProject, RegexpReplaceUsesCompiledQueryHandle) {
         .RowCount = static_cast<int64_t>(values.size()),
         .RefCount = 1,
     };
-    std::array<TStringView, 3> output{};
-    std::array<void*, 1> outBuffers = {output.data()};
-    TStringArena arena;
-    dispatch(&batch, outBuffers.data(), &arena);
-
+    auto output = NTest::ExecuteProjectKernel(
+        kernel, batch, {sizeof(TStringView)}, {true}, runtime->Regexes.Handles());
+    const auto& result = output.Columns[0];
+    const auto* resultOffsets = static_cast<const int64_t*>(result.Offsets);
     auto text = [&](size_t i) {
         return std::string_view(
-            reinterpret_cast<const char*>(output[i].Data),
-            static_cast<size_t>(output[i].Size));
+            result.Data + resultOffsets[i],
+            static_cast<size_t>(resultOffsets[i + 1] - resultOffsets[i]));
     };
     EXPECT_EQ(text(0), "example.com");
     EXPECT_EQ(text(1), "openai.com");
     EXPECT_EQ(text(2), "not-a-url");
     EXPECT_EQ(runtime->Regexes.Specs().size(), 1u);
+    Release(&output);
 }
 
 TEST(CompileProject, PcreUsesExplicitMatchContexts) {
@@ -210,6 +211,170 @@ TEST(CompileProject, PcreUsesExplicitMatchContexts) {
     EXPECT_FALSE(a->Capture(2));
     EXPECT_THROW(NUtils::TRegex("("), NUtils::TRegexError);
 }
+
+namespace {
+
+void CountRelease(TRowSet* rowSet) {
+    ++*static_cast<int*>(rowSet->Private);
+}
+
+// The project stage of #298 over a column "value": output column 0 passes it on,
+// column 1 is the computed expression of width 8.
+class ProjectKernelTask : public testing::TestWithParam<EKernelBackend> {
+protected:
+    TGeneratedKernel Compile(const std::string& expression, bool nullable = false) const {
+        TTypePtr valueType = TestTypes().MakeInteger(TIntegerType::I64);
+        if (nullable) {
+            valueType = MakeNullableType(TestTypes(), valueType);
+        }
+        const auto& inputType = *TestTypes().MakeStruct({{"value", valueType}});
+        std::vector<TExprPtr> exprs = {Parse(expression)};
+        std::vector<TTypePtr> types = {
+            NKernel::AnnotateExprType(TestTypes(), exprs[0], inputType, TestAnnotation())};
+        TKernelCompiler compiler({
+            .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
+        return compiler.CompileProject(
+            NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types));
+    }
+
+    static std::vector<int64_t> Words(bool selectedRowsOnly = false, bool nullable = false) {
+        return ProjectStageWords({
+            .Columns = {{.Index = 0}, {.Computed = true, .Index = 0}},
+            .ComputedWidths = {8},
+            .ComputedIsString = {false},
+            .ComputedIsNullable = {nullable},
+            .SelectedRowsOnly = selectedRowsOnly,
+        });
+    }
+};
+
+TEST_P(ProjectKernelTask, ProjectsEveryBatchAndReleasesItWithTheOutput) {
+    auto kernel = Compile("(+ value 10)");
+    std::vector<std::vector<int64_t>> values = {{1, 2, 3}, {5, 6}};
+    std::vector<TColumn> columns;
+    for (auto& batch : values) {
+        columns.push_back(TColumn{.Data = reinterpret_cast<char*>(batch.data())});
+    }
+    int released = 0;
+    // The query's heap, which reclaims the kernel's state.
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
+    NScheduler::TOneToOneConnection input(values.size());
+    NScheduler::TOneToOneConnection output(values.size() + 1);
+    NScheduler::TKernelTask task(
+        std::make_shared<NScheduler::TKernelCode>(
+            NScheduler::TKernelCode{.Slot = kernel.Slot, .Words = Words()}),
+        NScheduler::TInputPort{.Connection = &input}, NScheduler::TOutputPort{.Connection = &output});
+    for (size_t i = 0; i < values.size(); ++i) {
+        ASSERT_TRUE(input.Push(0, TRowSet{
+            .Columns = &columns[i],
+            .ColumnCount = 1,
+            .RowCount = static_cast<int64_t>(values[i].size()),
+            .Destroy = CountRelease,
+            .Private = &released,
+            .RefCount = 1,
+        }));
+    }
+    input.Finish(0);
+
+    EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::OK);
+    EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::OK);
+    EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::FINISHED);
+    std::vector<TRowSet> outputs(values.size());
+    for (auto& rowSet : outputs) {
+        ASSERT_EQ(output.Fetch(0, rowSet), NScheduler::EFetchResult::OK);
+    }
+    auto column = [&](size_t batch, size_t index) {
+        const auto* data = reinterpret_cast<const int64_t*>(outputs[batch].Columns[index].Data);
+        return std::vector<int64_t>(data, data + outputs[batch].RowCount);
+    };
+    EXPECT_EQ(column(0, 0), values[0]);
+    EXPECT_EQ(column(0, 1), (std::vector<int64_t>{11, 12, 13}));
+    EXPECT_EQ(column(1, 1), (std::vector<int64_t>{15, 16}));
+    EXPECT_EQ(released, 0);
+    for (auto& rowSet : outputs) {
+        Release(&rowSet);
+    }
+    EXPECT_EQ(released, 2);
+}
+
+// The call without input asks for the next output: the project keeps none.
+TEST_P(ProjectKernelTask, AnswersTheCallWithoutInputWithNeedInput) {
+    auto kernel = Compile("(+ value 10)");
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
+    TStringArena strings;
+    const auto words = Words();
+    const TKernelParams params{.Strings = &strings, .Words = words.data()};
+    auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
+    TRowSet output = {};
+
+    EXPECT_EQ(kernel.Slot->Call<TKernelExecuteFn>(
+        1, state, KernelNoInput, static_cast<TRowSet*>(nullptr), &output), KernelNeedInput);
+    EXPECT_EQ(output.RowCount, 0);
+    EXPECT_EQ(output.Private, nullptr);
+}
+
+TEST_P(ProjectKernelTask, KeepsTheSelectionAndLeavesSkippedRowsEmpty) {
+    auto kernel = Compile("(+ value 10)");
+    std::array<int64_t, 3> values = {1, 2, 3};
+    std::array<uint8_t, 3> selection = {1, 0, 1};
+    TColumn column{.Data = reinterpret_cast<char*>(values.data())};
+    auto output = NTest::ExecuteStageKernel({.Slot = kernel.Slot},
+        {.Columns = &column, .ColumnCount = 1, .RowCount = 3, .Selection = selection.data(), .RefCount = 1},
+        Words(/*selectedRowsOnly=*/true));
+    EXPECT_EQ(output.Selection, selection.data());
+    const auto* computed = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
+    EXPECT_EQ(std::vector<int64_t>(computed, computed + 3), (std::vector<int64_t>{11, 0, 13}));
+    Release(&output);
+}
+
+TEST_P(ProjectKernelTask, ComputesNullableColumnsWithTheirValidity) {
+    auto kernel = Compile("(+ value 10)", /*nullable=*/true);
+    std::array<int64_t, 4> values = {1, 2, 3, 4};
+    std::array<uint8_t, 1> validity = {0b0101};
+    TColumn column{.Data = reinterpret_cast<char*>(values.data()), .Mask = validity.data()};
+    auto output = NTest::ExecuteStageKernel({.Slot = kernel.Slot},
+        {.Columns = &column, .ColumnCount = 1, .RowCount = 4, .RefCount = 1},
+        Words(false, /*nullable=*/true));
+    ASSERT_NE(output.Columns[1].Mask, nullptr);
+    EXPECT_EQ(output.Columns[1].Mask[0] & 0b1111, 0b0101);
+    const auto* computed = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
+    EXPECT_EQ(computed[0], 11);
+    EXPECT_EQ(computed[2], 13);
+    Release(&output);
+}
+
+// abs fails on the minimum i64. A row the input rejects is evaluated too, but its
+// error is raised only if a selected row fails.
+TEST_P(ProjectKernelTask, RaisesRowErrorsOfSelectedRowsOnly) {
+    auto kernel = Compile("(call abs value)");
+    std::array<int64_t, 3> values = {-5, std::numeric_limits<int64_t>::min(), 7};
+    TColumn column{.Data = reinterpret_cast<char*>(values.data())};
+    std::array<uint8_t, 3> rejected = {1, 0, 1};
+    std::array<uint8_t, 3> selected = {1, 1, 1};
+    auto run = [&](uint8_t* selection) {
+        return NTest::ExecuteStageKernel({.Slot = kernel.Slot},
+            {.Columns = &column, .ColumnCount = 1, .RowCount = 3, .Selection = selection, .RefCount = 1},
+            Words());
+    };
+    auto output = run(rejected.data());
+    const auto* computed = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
+    EXPECT_EQ(computed[0], 5);
+    EXPECT_EQ(computed[2], 7);
+    Release(&output);
+    // The VM wraps the error in its own type (#977).
+    EXPECT_THROW(run(selected.data()), std::exception);
+}
+
+INSTANTIATE_TEST_SUITE_P(Backends, ProjectKernelTask, testing::Values(
+    EKernelBackend::Llvm,
+#ifdef QUMIR_ENABLE_TPDE
+    EKernelBackend::Tpde,
+#endif
+    EKernelBackend::Vm));
+
+} // namespace
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

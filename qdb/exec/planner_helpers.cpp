@@ -806,17 +806,15 @@ TProjectPlan BuildProjectPlan(
 
     auto plan = BuildProjectColumnPlan(types, project, *inputStruct, options.Annotation, decodeCodes);
 
-    std::optional<uint32_t> kernel;
-    if (!plan.ComputedExprs.empty()) {
-        auto spec = NKernel::BuildProjectKernelSpec(
-            types, options.Annotation, *inputStruct,
-            plan.ComputedExprs,
-            plan.ComputedJitTypes,
-            "<project>",
-            options.RuntimeContext.get());
-        TKernelCompiler compiler(std::move(options));
-        kernel = compiler.CompileProject(spec).Kernel;
-    }
+    // A project without computed columns still runs the stage: its kernel only passes
+    // the columns on.
+    auto spec = NKernel::BuildProjectKernelSpec(
+        types, options.Annotation, *inputStruct,
+        plan.ComputedExprs,
+        plan.ComputedJitTypes,
+        options.RuntimeContext.get());
+    TKernelCompiler compiler(std::move(options));
+    const auto kernel = compiler.CompileProject(spec).Index;
 
     return {
         .OutputType = std::move(plan.OutputType),
@@ -861,9 +859,9 @@ TProjectPlan BuildDictDecodePlan(
         plan.Plan.ComputedIsNullable.push_back(IsNullableType(decoded));
     }
     auto spec = NKernel::BuildProjectKernelSpec(
-        types, options.Annotation, *input, views, viewTypes, "<project>", options.RuntimeContext.get());
+        types, options.Annotation, *input, views, viewTypes, options.RuntimeContext.get());
     TKernelCompiler compiler(std::move(options));
-    plan.Plan.Kernel = compiler.CompileProject(spec).Kernel;
+    plan.Plan.Kernel = compiler.CompileProject(spec).Index;
     return plan;
 }
 
