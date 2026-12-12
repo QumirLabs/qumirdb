@@ -155,6 +155,7 @@ target_link_libraries(qumirdb PUBLIC
 # extern functions. Wasm kernels still compile them in.
 file(GLOB QDB_STATE_LIBRARIES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/*.oz)
 set(QDB_STATE_OBJECTS)
+set(QDB_STATE_ANCHORS)
 foreach(library IN LISTS QDB_STATE_LIBRARIES)
     get_filename_component(name ${library} NAME_WE)
     set(object ${CMAKE_CURRENT_BINARY_DIR}/kernel_state_${name}.o)
@@ -167,6 +168,9 @@ foreach(library IN LISTS QDB_STATE_LIBRARIES)
         message(FATAL_ERROR "kernel/state/${name}.oz: no (fun <name> ...) to export")
     endif()
     list(TRANSFORM functions REPLACE "^[ \t]*\\(fun[ \t]+([A-Za-z0-9_]+).*" "--export;\\1")
+    # One function of the object pulls the whole object into the binary.
+    list(GET functions 1 anchor)
+    string(APPEND QDB_STATE_ANCHORS "QDB_STATE_ANCHOR(${anchor})\n")
     add_custom_command(
         OUTPUT ${object}
         COMMAND qumirc --core -c -O3 --module-path ${CMAKE_CURRENT_SOURCE_DIR}/modules ${functions}
@@ -177,9 +181,12 @@ foreach(library IN LISTS QDB_STATE_LIBRARIES)
     list(APPEND QDB_STATE_OBJECTS ${object})
 endforeach()
 # Members of libqumirdb, so they and the runtime they call (qdb_alloc) resolve within
-# one archive; QumirDbRuntimeSymbolAnchors pulls them into the binary.
+# one archive; QumirDbRuntimeSymbolAnchors in qumirdb.cpp pulls them into the binary
+# through the anchors listed here.
 set_source_files_properties(${QDB_STATE_OBJECTS} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
 target_sources(qumirdb PRIVATE ${QDB_STATE_OBJECTS})
+file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/kernel_state_anchors.inc CONTENT "${QDB_STATE_ANCHORS}" @ONLY)
+target_include_directories(qumirdb PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
 # Modules and kernel libraries written in oz are read at kernel compile time,
 # so they ship next to the binaries that use them.

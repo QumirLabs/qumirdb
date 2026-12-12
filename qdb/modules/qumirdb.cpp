@@ -5,16 +5,12 @@
 
 #include <qumir/parser/ast.h>
 
-namespace NQdb {
-struct TKernelParams;
-struct TRowSet;
-} // namespace NQdb
-
-// The kernel/state functions: qumirc compiles them into libqumirdb (qdb/CMakeLists.txt).
+// One function of each kernel/state object, which qumirc compiles into libqumirdb;
+// qdb/CMakeLists.txt lists them. Only their addresses are taken.
 extern "C" {
-uint8_t* qdb_filter_create(
-    const NQdb::TKernelParams* params, void (*entry)(NQdb::TRowSet*, uint8_t*, int8_t*, int8_t**));
-int64_t qdb_filter_execute(uint8_t* state, int64_t port, NQdb::TRowSet* input, NQdb::TRowSet* output);
+#define QDB_STATE_ANCHOR(name) void name();
+#include "kernel_state_anchors.inc"
+#undef QDB_STATE_ANCHOR
 }
 
 namespace NQumir {
@@ -23,8 +19,9 @@ namespace NRegistry {
 using namespace NAst;
 
 const void* const QumirDbRuntimeSymbolAnchors[] __attribute__((used)) = {
-    reinterpret_cast<const void*>(&qdb_filter_create),
-    reinterpret_cast<const void*>(&qdb_filter_execute),
+#define QDB_STATE_ANCHOR(name) reinterpret_cast<const void*>(&name),
+#include "kernel_state_anchors.inc"
+#undef QDB_STATE_ANCHOR
     reinterpret_cast<const void*>(&qdb_alloc),
     reinterpret_cast<const void*>(&qdb_free),
     reinterpret_cast<const void*>(&qdb_filter_string_compare),
