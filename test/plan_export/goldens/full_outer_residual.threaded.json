@@ -39,34 +39,10 @@
       "table": "r"
     },
     {
-      "buildSide": "auto",
       "entrypoints": {},
-      "hasResidual": true,
       "id": 2,
-      "joinType": "full",
-      "keySize": 8,
-      "keys": [
-        {
-          "left": "k",
-          "leftIndex": 0,
-          "right": "rk",
-          "rightIndex": 0
-        }
-      ],
-      "kind": "join",
+      "kind": "kernel",
       "label": "join full [l.k = r.rk] residual (< |l.v| |r.w|)",
-      "leftColumns": [
-        {
-          "name": "k",
-          "nullable": false,
-          "type": "i64"
-        },
-        {
-          "name": "v",
-          "nullable": false,
-          "type": "i64"
-        }
-      ],
       "output": [
         {
           "name": "k",
@@ -89,19 +65,14 @@
           "type": "i64"
         }
       ],
-      "rightColumns": [
-        {
-          "name": "rk",
-          "nullable": false,
-          "type": "i64"
-        },
-        {
-          "name": "w",
-          "nullable": false,
-          "type": "i64"
-        }
-      ],
-      "stageId": 4
+      "stageId": 4,
+      "words": [
+        1,
+        0,
+        1,
+        0,
+        0
+      ]
     },
     {
       "entrypoints": {},

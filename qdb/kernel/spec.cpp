@@ -6,7 +6,6 @@
 #include <qdb/plan/clone_expr.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/types/dict_string.h>
-#include <qdb/plan/types/nullable.h>
 
 #include <qumir/parser/core/printer.h>
 
@@ -383,8 +382,7 @@ TOperatorKernelSpec BuildJoinKernelSpec(
     const NQumir::NAst::TStructType& rightType,
     const std::vector<TJoinKey>& keys,
     EJoinType type,
-    const NQumir::NAst::TExprPtr& residualPredicate,
-    const std::string& markerName)
+    const NQumir::NAst::TExprPtr& residualPredicate)
 {
     RejectRegexCall(residualPredicate, "join");
     auto columnRef = [](const NQumir::NAst::TStructType& inputType,
@@ -414,31 +412,12 @@ TOperatorKernelSpec BuildJoinKernelSpec(
         expressions.push_back(residualPredicate);
     }
 
-    NQumir::NAst::TTypePtr outputType = nullptr;
-    if (type == EJoinType::LeftMark) {
-        if (markerName.empty()) {
-            throw std::logic_error("join kernel spec: left_mark needs a marker column name");
-        }
-        // Without a nullable key column the marker is never NULL.
-        const bool nullableMarker = std::ranges::any_of(joinKeys, [](const auto& key) {
-            return IsNullableType(key.Left.Type) || IsNullableType(key.Right.Type);
-        });
-        NQumir::NAst::TTypePtr markerType = types.Make<NQumir::NAst::TBoolType>();
-        if (nullableMarker) {
-            markerType = MakeNullableType(types, std::move(markerType));
-        }
-        auto fields = leftType.Fields;
-        fields.emplace_back(markerName, std::move(markerType));
-        outputType = types.MakeStruct(std::move(fields));
-    } else {
-        auto output = ComputeJoinOutputType(
-            types, types.MakeStruct(std::vector(leftType.Fields)),
-            types.MakeStruct(std::vector(rightType.Fields)),
-            type);
-        if (!output) {
-            throw std::logic_error("join kernel spec: " + output.error().ToString());
-        }
-        outputType = std::move(*output);
+    auto outputType = ComputeJoinOutputType(
+        types, types.MakeStruct(std::vector(leftType.Fields)),
+        types.MakeStruct(std::vector(rightType.Fields)),
+        type);
+    if (!outputType) {
+        throw std::logic_error("join kernel spec: " + outputType.error().ToString());
     }
 
     return TOperatorKernelSpec{
@@ -448,13 +427,13 @@ TOperatorKernelSpec BuildJoinKernelSpec(
             types.MakeStruct(std::vector(leftType.Fields)),
             types.MakeStruct(std::vector(rightType.Fields)),
         },
-        .OutputSchema = std::move(outputType),
+        .OutputSchema = std::move(*outputType),
         .Expressions = std::move(expressions),
         .JoinKeys = std::move(joinKeys),
         .JoinType = type,
         .Entrypoints = {
-            {.Name = "jt_dispatch", .Abi = "bool(ptr HashTable, ptr HashTable, ptr TRowSet, i64, ptr PairBuffer, ptr TRowSet, ptr TRowSet, ptr i8, ptr i64, ptr i64, i64, i64)"},
-            {.Name = "jt_materialize", .Abi = "i64(ptr PairBuffer, ptr TRowSet, ptr TRowSet, ptr TRowSet, ptr TRowSet, i64, i64, ptr TRowSet)"},
+            {.Name = "join_create", .Abi = "ptr u8(ptr KernelParams)"},
+            {.Name = "join_execute", .Abi = "i64(ptr u8, i64, ptr TRowSet, ref TRowSet)"},
         },
         .SourceModules = {"qumirdb"},
     };

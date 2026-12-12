@@ -2414,62 +2414,31 @@ struct TExecPlanCodec {
             case NQdb::EExecPlanNodeKind::Join: {
                 auto* join = static_cast<const NQdb::TJoinOperator*>(
                     node.Operator);
-                const bool hasResidual = join->Filter() != nullptr;
                 if (!BrowserSupportsJoin(join->JoinType())) {
                     Unsupported = UnsupportedExec(
                         "browser join type is not supported yet: " +
                         std::string(JoinTypeName(join->JoinType())));
                     return;
                 }
-                const auto* ref = FindKernel(Kernels, node.StageId, "join");
-                if (!ref) {
-                    Unsupported = UnsupportedExec("join kernel was not generated");
-                    return;
-                }
-                if (EmbedWasm &&
-                    (!HasEntrypoint(*ref, "jt_dispatch") ||
-                     !HasEntrypoint(*ref, "jt_materialize")))
-                {
-                    Unsupported = UnsupportedExec(
-                        "join kernel failed to compile to wasm");
-                    return;
-                }
                 auto* left = static_cast<const TStructType*>(
                     Input(node, 0).OutputType);
                 auto* right = static_cast<const TStructType*>(
                     Input(node, 1).OutputType);
-                auto* output = static_cast<const TStructType*>(
-                    node.OutputType);
                 std::vector<std::pair<std::string, std::string>> keyPairs;
                 for (const auto& key : join->Keys()) {
                     keyPairs.emplace_back(key.Left, key.Right);
                 }
                 const auto keyDesc =
                     NKernel::BuildJoinKeyDescriptor(Types, *left, *right, keyPairs);
-                llvm::json::Array keys;
-                for (size_t i = 0; i < join->Keys().size(); ++i) {
-                    const auto& key = join->Keys()[i];
-                    keys.push_back(llvm::json::Object{
-                        {"left", BareColumnName(key.Left)},
-                        {"right", BareColumnName(key.Right)},
-                        {"leftIndex", keyDesc.Fields[i].LeftColumnIndex},
-                        {"rightIndex", keyDesc.Fields[i].RightColumnIndex},
-                    });
+                NQdb::TJoinKernelMeta kernels;
+                for (const auto& field : keyDesc.Fields) {
+                    kernels.LeftKeyColumns.push_back(field.LeftColumnIndex);
+                    kernels.RightKeyColumns.push_back(field.RightColumnIndex);
                 }
-                AddNode(node, llvm::json::Object{
-                    {"kind", "join"},
-                    {"label", JoinPlanLabel(*join)},
-                    {"joinType", std::string(JoinTypeName(join->JoinType()))},
-                    {"buildSide", std::string(JoinBuildSideName(
-                        ChooseJoinBuildSide(*join, BrowserJoinTable)))},
-                    {"entrypoints", EntrypointsJson(*ref)},
-                    {"keySize", static_cast<int64_t>(keyDesc.Size)},
-                    {"hasResidual", hasResidual},
-                    {"keys", std::move(keys)},
-                    {"leftColumns", StructColumnsJson(*left)},
-                    {"rightColumns", StructColumnsJson(*right)},
-                    {"output", StructColumnsJson(*output)},
-                });
+                AddKernelNode(
+                    node, "join", JoinPlanLabel(*join), "join kernel",
+                    NQdb::JoinStageWords(kernels, join->JoinType(), ChooseJoinBuildSide(*join, BrowserJoinTable)),
+                    *static_cast<const TStructType*>(node.OutputType));
                 return;
             }
             case NQdb::EExecPlanNodeKind::CrossJoin: {

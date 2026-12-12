@@ -75,8 +75,8 @@ std::optional<NQumir::TError> AddStringReducerLibrary(
     return AddParsedKernel(modules, library, "aggregation", "aggregation_string_reducer.oz");
 }
 
-// Shared join helpers. Teardown belongs to the allocation domain; only
-// working allocation/growth helpers are needed in these programs.
+// Shared join helpers. The hash join frees its tables as soon as it can
+// (jt_destroy); the row join table goes with the allocation domain.
 std::expected<std::vector<NQumir::NAst::TExprPtr>, NQumir::TError>
 BuildJoinLibraryBase(TQueryModules& modules) {
     std::vector<NQumir::NAst::TExprPtr> library;
@@ -89,8 +89,10 @@ BuildJoinLibraryBase(TQueryModules& modules) {
     if (auto e = AddParsedKernel(modules, library, "aggregation", "robin_hood_rehash_generic.oz")) {
         return std::unexpected(*e);
     }
-    if (auto e = AddParsedKernel(modules, library, "aggregation", "aggregation_hashtable_generic.oz",
-            {"aht_update", "aht_destroy", "aht_destroy_slots"})) {
+    if (auto e = AddParsedKernel(modules, library, "aggregation", "owned_arena_lifecycle.oz")) {
+        return std::unexpected(*e);
+    }
+    if (auto e = AddParsedKernel(modules, library, "aggregation", "aggregation_hashtable_generic.oz", {"aht_update"})) {
         return std::unexpected(*e);
     }
     if (auto e = AddParsedKernel(modules, library, "join", "join_table.oz")) {
@@ -121,9 +123,6 @@ BuildJoinKernelLibrary(TQueryModules& modules) {
         return std::unexpected(*e);
     }
     if (auto e = AddParsedKernel(modules, *library, "join", "join_semi_anti.oz")) {
-        return std::unexpected(*e);
-    }
-    if (auto e = AddParsedKernel(modules, *library, "join", "join_mark.oz")) {
         return std::unexpected(*e);
     }
     return library;

@@ -81,7 +81,6 @@ constexpr std::pair<const char*, const char*> KernelLibraryFiles[] = {
     {"aggregation", "sum_runs.oz"},
     {"aggregation", "swiss_group.oz"},
     {"join", "join_cross.oz"},
-    {"join", "join_mark.oz"},
     {"join", "join_residual_default.oz"},
     {"join", "join_rows.oz"},
     {"join", "join_semi_anti.oz"},
@@ -102,6 +101,7 @@ constexpr std::pair<const char*, const char*> KernelLibraryFiles[] = {
     {"state", "project.oz"},
     {"state", "window.oz"},
     {"state", "sort.oz"},
+    {"state", "join.oz"},
 };
 
 } // namespace

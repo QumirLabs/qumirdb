@@ -987,7 +987,7 @@ public:
             return LowerLateMaterialize(*n.Cast(), outConn, outLaneOffset);
         }
         if (auto n = TMaybeOp<TJoinOperator>(op)) {
-            // The mark join kernel exists, but no join processor drives it yet.
+            // No join kernel implements a mark join yet.
             if (n.Cast()->JoinType() == EJoinType::LeftMark) {
                 throw NQumir::TError("left_mark join is not supported by execution yet");
             }

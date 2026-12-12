@@ -12,8 +12,8 @@ enum class EJoinType {
     LeftAnti,
     RightAnti,
     // Every left row once, followed by a marker with the SQL value of
-    // `left keys IN right keys` (TRUE / FALSE / NULL). Only the join kernel
-    // supports it so far; plans do not produce it.
+    // `left keys IN right keys` (TRUE / FALSE / NULL). No join kernel
+    // supports it yet; plans do not produce it.
     LeftMark,
 };
 
