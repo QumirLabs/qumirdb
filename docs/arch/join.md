@@ -139,6 +139,14 @@ small. A naive batch round-robin can materialize most of a large fact table
 before the small side reaches EOF. Row-balanced scheduling lets the small side
 finish, then switches the large side to probe-only streaming.
 
+The policy only prefers a side: while that side has no batch ready, the join
+reads the other one. The partitions of one join can prefer different sides, and
+each shuffle feeds all of them through bounded queues. If one partition waited for
+its right input while its left queue is full, and another one the other way round,
+both shuffles would stop at a full queue and neither partition would ever get the
+batch it waits for. A join with a fixed read order can wait for its input, because
+all its partitions then wait for the same shuffle.
+
 When one side returns EOF:
 
 - it becomes the complete build side;

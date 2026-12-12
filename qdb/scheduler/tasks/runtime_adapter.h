@@ -362,8 +362,9 @@ struct TKernelCode {
 };
 
 // Drives a stage kernel with input ports 0..n-1 and one output: feeds it the
-// next batch of the port it asks for, or null at that port's end, calls it
-// without input while it has output, and pushes each output batch it fills.
+// next batch of the port it asks for (of any open port if it only prefers one),
+// or null at that port's end, calls it without input while it has output, and
+// pushes each output batch it fills.
 // It wakes every producer (ITask's WantsInput): waking only the asked port's
 // serialized the two pipelines of a symmetric join (TPC-DS SF1 +10%, q87 2x).
 class TKernelTask final : public ITask {
@@ -377,6 +378,10 @@ public:
     bool RebindPort(const TPortRebind& rebind) override;
 
 private:
+    // Fetches what Status_ asks for; port gets the input that answered. Every call
+    // tries a preferred input first, so the others do not starve it.
+    EFetchResult FetchInput(TRowSet& input, int64_t& port);
+
     std::shared_ptr<const TKernelCode> Code_;
     TStringArena Strings_;
     TKernelParams Params_;

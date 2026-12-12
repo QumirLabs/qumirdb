@@ -754,6 +754,15 @@ const std::shared_ptr<void>& TUnaryTask::State() const {
     return State_;
 }
 
+namespace {
+
+// The input port that a NEED_INPUT or a PREFER_INPUT status names.
+int64_t AskedPort(int64_t status) {
+    return status >= KernelNeedInput ? status - KernelNeedInput : KernelPreferInput - status;
+}
+
+} // namespace
+
 TKernelTask::TKernelTask(
     std::shared_ptr<const TKernelCode> code, std::vector<TInputPort> inputs, TOutputPort output)
     : Code_(std::move(code))
@@ -773,6 +782,21 @@ TKernelTask::~TKernelTask() {
     }
 }
 
+EFetchResult TKernelTask::FetchInput(TRowSet& input, int64_t& port) {
+    const size_t candidates = Status_ <= KernelPreferInput ? Inputs_.size() : 1;
+    for (size_t i = 0; i < candidates; ++i) {
+        port = (AskedPort(Status_) + i) % Inputs_.size();
+        if (InputEnded_[port]) {
+            continue;
+        }
+        const auto fetch = Inputs_[port].Fetch(input);
+        if (fetch != EFetchResult::NO_DATA) {
+            return fetch;
+        }
+    }
+    return EFetchResult::NO_DATA;
+}
+
 ETaskResult TKernelTask::Execute() {
     if (Finished_ && !HasPending_) {
         return ETaskResult::FINISHED;
@@ -789,11 +813,10 @@ ETaskResult TKernelTask::Execute() {
         std::unique_ptr<TRowSet, void (*)(TRowSet*)> lent(nullptr, Release);
         int64_t port = KernelNoInput;
         if (Status_ != KernelHasOutput) {
-            const auto fetch = Inputs_[Status_].Fetch(input);
+            const auto fetch = FetchInput(input, port);
             if (fetch == EFetchResult::NO_DATA) {
                 return ETaskResult::NEED_DATA;
             }
-            port = Status_;
             if (fetch == EFetchResult::OK) {
                 lent.reset(&input);
             } else {
@@ -826,14 +849,16 @@ ETaskResult TKernelTask::Execute() {
             Finished_ = true;
         } else if (Status_ == KernelError) {
             throw std::logic_error("kernel task: the kernel failed with status ERROR");
-        } else if (Status_ >= static_cast<int64_t>(Inputs_.size())) {
-            throw std::logic_error("kernel task: the kernel asks for input " + std::to_string(Status_)
-                + " of " + std::to_string(Inputs_.size()));
-        } else if (Status_ >= 0 && InputEnded_[Status_]) {
-            throw std::logic_error(
-                "kernel task: the kernel asks for input " + std::to_string(Status_) + " after its end");
-        } else if (Status_ < 0 && Status_ != KernelHasOutput) {
-            throw std::logic_error("kernel task: unsupported kernel status " + std::to_string(Status_));
+        } else if (Status_ != KernelHasOutput) {
+            const auto asked = AskedPort(Status_);
+            if (asked >= static_cast<int64_t>(Inputs_.size())) {
+                throw std::logic_error("kernel task: the kernel asks for input " + std::to_string(asked)
+                    + " of " + std::to_string(Inputs_.size()));
+            }
+            if (InputEnded_[asked]) {
+                throw std::logic_error(
+                    "kernel task: the kernel asks for input " + std::to_string(asked) + " after its end");
+            }
         }
         if (output.RowCount > 0) {
             adopted.release();

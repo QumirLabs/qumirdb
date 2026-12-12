@@ -55,6 +55,10 @@ enum EKernelStatus : int64_t {
     // The kernel failed, and the task fails the query. Not a port: a call without
     // input has port KernelNoInput.
     KernelError = -1,
+    // PREFER_INPUT(p) is KernelPreferInput - p, p >= 0: the next batch of port p, or
+    // of any other open port while p has none. Tasks of one stage that each wait for
+    // a different port block each other's shuffles for good.
+    KernelPreferInput = -4,
 };
 inline constexpr int64_t KernelNoInput = -1;
 using TKernelCreateFn = void* (*)(const TKernelParams* params);

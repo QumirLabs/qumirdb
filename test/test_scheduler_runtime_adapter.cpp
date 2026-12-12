@@ -2513,8 +2513,9 @@ TEST(SchedulerRuntimeAdapter, KernelTaskRejectsAStatusOutsideTheLoop) {
     for (const auto& [status, inputEnded, error] : {
             TCase{KernelNeedInput, true, "the kernel asks for input 0 after its end"},
             TCase{KernelError, false, "the kernel failed with status ERROR"},
-            TCase{-4, false, "unsupported kernel status -4"},
-            TCase{1, false, "the kernel asks for input 1 of 1"}}) {
+            TCase{1, false, "the kernel asks for input 1 of 1"},
+            TCase{KernelPreferInput, true, "the kernel asks for input 0 after its end"},
+            TCase{KernelPreferInput - 1, false, "the kernel asks for input 1 of 1"}}) {
         std::atomic<int> destroyCount = 0;
         TOneToOneConnection input(1);
         TOneToOneConnection output(1);
@@ -2594,6 +2595,51 @@ TEST(SchedulerRuntimeAdapter, KernelTaskReadsThePortTheKernelAsksFor) {
     TRowSet none;
     EXPECT_EQ(output.Fetch(0, none), EFetchResult::FINISHED);
     EXPECT_EQ(destroyCount.load(), 2);
+}
+
+namespace {
+
+// Prefers input 1 until it ends, then reads input 0 to its end.
+int64_t PreferringKernelExecute(void*, int64_t port, TRowSet* input, TRowSet*) {
+    TwoPortKernelPorts.push_back(port);
+    if (input || port == KernelNoInput) {
+        return KernelPreferInput - 1;
+    }
+    return port == 1 ? KernelNeedInput : KernelFinished;
+}
+
+} // namespace
+
+// The task reads the preferred input first, another open one when that has no
+// batch, and never the end of an input twice.
+TEST(SchedulerRuntimeAdapter, KernelTaskReadsAnotherInputWhileThePreferredIsEmpty) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection left(2);
+    TOneToOneConnection right(2);
+    TOneToOneConnection output(1);
+    auto slot = std::make_shared<TKernelSlot>();
+    slot->Fns = {
+        reinterpret_cast<void*>(&DroppingKernelCreate),
+        reinterpret_cast<void*>(&PreferringKernelExecute),
+    };
+    TwoPortKernelPorts.clear();
+    TKernelTask task(
+        std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
+        {TInputPort{.Connection = &left}, TInputPort{.Connection = &right}},
+        TOutputPort{.Connection = &output});
+
+    ASSERT_TRUE(left.Push(0, MakeRowSet(1, &destroyCount)));
+    EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
+    ASSERT_TRUE(left.Push(0, MakeRowSet(1, &destroyCount)));
+    ASSERT_TRUE(right.Push(0, MakeRowSet(1, &destroyCount)));
+    EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
+    right.Finish(0);
+    EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
+    left.Finish(0);
+    EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
+
+    EXPECT_EQ(TwoPortKernelPorts, (std::vector<int64_t>{KernelNoInput, 0, 1, 0, 1, 0}));
+    EXPECT_EQ(destroyCount.load(), 3);
 }
 
 namespace {

@@ -1801,6 +1801,60 @@ TEST_F(OuterStreamJoin, FinishedJoinFreesItsTables) {
     }
 }
 
+// Without a build side the join only prefers an input: while that one is open
+// and has no batch, it takes the batches of the other. The partitions of a join
+// would otherwise block each other's shuffles.
+TEST_F(OuterStreamJoin, SymmetricTakesTheOtherInputWhileThePreferredIsEmpty) {
+    const TSideRows fastRows = {{{1, 10}}, {{2, 20}}, {{3, 30}}};
+    const TSideRows slowRows = {{{2, 200}}};
+    for (const auto type : {EJoinType::Inner, EJoinType::Left, EJoinType::Right, EJoinType::Full}) {
+        const auto kernels = Compile(type);
+        for (const int fast : {0, 1}) {
+            SCOPED_TRACE(testing::Message() << "type " << static_cast<int>(type) << " fast input " << fast);
+            TKernelHeap heap;
+            TKernelHeapScope scope(heap);
+            TSideInput fastInput(fastRows);
+            TSideInput slowInput(slowRows);
+            std::array<TOneToOneConnection, 2> inputs;
+            TOneToOneConnection output(8);
+            TKernelTask task(
+                std::make_shared<TKernelCode>(TKernelCode{
+                    .Slot = kernels.Slot, .Words = JoinStageWords(kernels, type, EJoinBuildSide::Auto)}),
+                {TInputPort{.Connection = &inputs[0]}, TInputPort{.Connection = &inputs[1]}},
+                TOutputPort{.Connection = &output});
+
+            TRowSet batch;
+            while (fastInput.Fetch(batch) == EJoinFetchResult::OK) {
+                // Its queue has one slot, so this needs the last batch taken.
+                ASSERT_TRUE(inputs[fast].Push(0, std::move(batch)));
+                EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
+            }
+            ASSERT_EQ(slowInput.Fetch(batch), EJoinFetchResult::OK);
+            ASSERT_TRUE(inputs[1 - fast].Push(0, std::move(batch)));
+            inputs[0].Finish(0);
+            inputs[1].Finish(0);
+            while (task.Execute() != ETaskResult::FINISHED) {
+            }
+
+            std::vector<TOuterRow> rows;
+            while (output.Fetch(0, batch) == EFetchResult::OK) {
+                AppendRows(batch, rows);
+                Release(&batch);
+            }
+            std::vector<TOuterRow> expected = {fast == 0 ? TOuterRow{2, 20, 2, 200} : TOuterRow{2, 200, 2, 20}};
+            if (fast == 0 && (type == EJoinType::Left || type == EJoinType::Full)) {
+                expected.push_back({1, 10, std::nullopt, std::nullopt});
+                expected.push_back({3, 30, std::nullopt, std::nullopt});
+            }
+            if (fast == 1 && (type == EJoinType::Right || type == EJoinType::Full)) {
+                expected.push_back({std::nullopt, std::nullopt, 1, 10});
+                expected.push_back({std::nullopt, std::nullopt, 3, 30});
+            }
+            EXPECT_EQ(Sorted(std::move(rows)), Sorted(std::move(expected)));
+        }
+    }
+}
+
 // The stage streams an outer join only against its preserved side; any other
 // build side runs the general path and still returns the right rows.
 TEST_F(OuterStreamJoin, NonPreservedBuildSideFallsBackToGeneralPath) {

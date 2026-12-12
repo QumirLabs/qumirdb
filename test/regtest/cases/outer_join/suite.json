@@ -25,6 +25,7 @@
     "full_residual.sql": {"order": "unordered"},
     "full_residual_one_side.sql": {"order": "unordered"},
     "full_residual_false.sql": {"order": "unordered"},
+    "full_hot_keys.sql": {"order": "ordered"},
     "stream_null_keys.sql": {"order": "ordered"},
     "stream_multi_key.sql": {"order": "ordered"},
     "stream_right.sql": {"order": "ordered"},
