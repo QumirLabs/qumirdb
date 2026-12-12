@@ -124,32 +124,6 @@ std::shared_ptr<const NScheduler::TFanOutCode> MakeWindowRouteCode()
         });
 }
 
-EJoinFetchResult MapJoinFetch(NScheduler::EFetchResult result)
-{
-    switch (result) {
-        case NScheduler::EFetchResult::OK:
-            return EJoinFetchResult::OK;
-        case NScheduler::EFetchResult::NO_DATA:
-            return EJoinFetchResult::NO_DATA;
-        case NScheduler::EFetchResult::FINISHED:
-            return EJoinFetchResult::FINISHED;
-    }
-    return EJoinFetchResult::FINISHED;
-}
-
-NScheduler::ETaskResult MapJoinProcessResult(EJoinProcessorResult result)
-{
-    switch (result) {
-        case EJoinProcessorResult::OK:
-            return NScheduler::ETaskResult::OK;
-        case EJoinProcessorResult::NEED_DATA:
-            return NScheduler::ETaskResult::NEED_DATA;
-        case EJoinProcessorResult::FINISHED:
-            return NScheduler::ETaskResult::FINISHED;
-    }
-    return NScheduler::ETaskResult::FINISHED;
-}
-
 // Blocking code for a limit/offset task.
 std::shared_ptr<const NScheduler::TBlockingCode> MakeLimitBlockingCode()
 {

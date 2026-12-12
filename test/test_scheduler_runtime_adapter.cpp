@@ -251,12 +251,8 @@ struct TSinkState {
     int Batches = 0;
 };
 
-struct TBinaryState : ITaskState {
-    int LeftRows = 0;
-    int RightRows = 0;
+struct TLeftOnlyState : ITaskState {
     bool LeftDone = false;
-    bool RightDone = false;
-    std::atomic<int>* DestroyCount = nullptr;
 };
 
 void CountDestroy(TRowSet* rowSet) {
@@ -648,8 +644,7 @@ TEST(SchedulerRuntimeAdapter, ThreadedRunCompletesWithAbandonedWaitingBranch) {
     auto destroyCount = std::make_shared<std::atomic<int>>(0);
     auto waitState = std::make_shared<TWaitingState>();
     auto leftState = std::make_shared<TSourceState>(TSourceState{.Next = 1, .End = 1});
-    auto binaryState = std::make_shared<TBinaryState>();
-    binaryState->DestroyCount = destroyCount.get();
+    auto binaryState = std::make_shared<TLeftOnlyState>();
     auto sinkState = std::make_shared<TSinkState>();
 
     // The left source holds its batch until the right one has reported WAITING,
@@ -672,14 +667,14 @@ TEST(SchedulerRuntimeAdapter, ThreadedRunCompletesWithAbandonedWaitingBranch) {
             return ETaskResult::WAITING;
         });
     // Emits one row set after the left input and finishes without reading the right.
-    auto binaryCode = std::make_shared<TBinaryBlockingCode>(
-        [](ITaskState& state, TInputPort& left, TInputPort&, TRowSet& output) {
-            auto& binary = static_cast<TBinaryState&>(state);
+    auto binaryCode = std::make_shared<TMergeCode>(
+        [](ITaskState& state, std::vector<TInputPort>& inputs, TRowSet& output) {
+            auto& binary = static_cast<TLeftOnlyState&>(state);
             if (binary.LeftDone) {
                 return ETaskResult::FINISHED;
             }
             TRowSet rowSet{};
-            const auto fetch = left.Fetch(rowSet);
+            const auto fetch = inputs[0].Fetch(rowSet);
             if (fetch == EFetchResult::NO_DATA) {
                 return ETaskResult::NEED_DATA;
             }
@@ -709,11 +704,10 @@ TEST(SchedulerRuntimeAdapter, ThreadedRunCompletesWithAbandonedWaitingBranch) {
         leftCode, leftState, TOutputPort{.Connection = leftToBinaryPtr}));
     auto& right = graph.AddOwnedNode(std::make_unique<TSourceTask>(
         rightCode, waitState, TOutputPort{.Connection = rightToBinaryPtr}));
-    auto& binary = graph.AddOwnedNode(std::make_unique<TBinaryBlockingTask>(
+    auto& binary = graph.AddOwnedNode(std::make_unique<TMergeTask>(
         binaryCode,
         binaryState,
-        TInputPort{.Connection = leftToBinaryPtr},
-        TInputPort{.Connection = rightToBinaryPtr},
+        std::vector{TInputPort{.Connection = leftToBinaryPtr}, TInputPort{.Connection = rightToBinaryPtr}},
         TOutputPort{.Connection = binaryToSinkPtr}));
     auto& sink = graph.AddOwnedNode(std::make_unique<TSinkTask>(
         sinkCode, sinkState, TInputPort{.Connection = binaryToSinkPtr}));
@@ -1028,120 +1022,6 @@ TEST(SchedulerRuntimeAdapter, PartitionTasksShareCodeButOwnState) {
     EXPECT_EQ(left.Code().get(), right.Code().get());
     EXPECT_NE(left.State().get(), right.State().get());
     EXPECT_EQ(code.use_count(), 3);
-}
-
-TEST(SchedulerRuntimeAdapter, RunsBinaryBlockingTask) {
-    auto graph = std::make_unique<TTaskGraph>();
-    auto destroyCount = std::make_shared<std::atomic<int>>(0);
-    auto leftState = std::make_shared<TSourceState>(TSourceState{
-        .Next = 1,
-        .End = 2,
-    });
-    auto rightState = std::make_shared<TSourceState>(TSourceState{
-        .Next = 10,
-        .End = 11,
-    });
-    auto binaryState = std::make_shared<TBinaryState>();
-    binaryState->DestroyCount = destroyCount.get();
-    auto sinkState = std::make_shared<TSinkState>();
-
-    auto sourceCode = std::make_shared<TSourceCode>(
-        [destroyCount](void* state, TRowSet& rowSet) {
-            auto* source = static_cast<TSourceState*>(state);
-            if (source->Next > source->End) {
-                return ETaskResult::FINISHED;
-            }
-            rowSet = MakeRowSet(source->Next, destroyCount.get());
-            ++source->Next;
-            return ETaskResult::OK;
-        });
-    auto binaryCode = std::make_shared<TBinaryBlockingCode>(
-        [](ITaskState& state, TInputPort& left, TInputPort& right, TRowSet& output) {
-            auto* binary = &static_cast<TBinaryState&>(state);
-            TRowSet rowSet{};
-            while (!binary->LeftDone) {
-                auto fetch = left.Fetch(rowSet);
-                if (fetch == EFetchResult::NO_DATA) {
-                    break;
-                }
-                if (fetch == EFetchResult::FINISHED) {
-                    binary->LeftDone = true;
-                    break;
-                }
-                binary->LeftRows += static_cast<int>(rowSet.RowCount);
-                Release(&rowSet);
-                rowSet = {};
-            }
-            while (!binary->RightDone) {
-                auto fetch = right.Fetch(rowSet);
-                if (fetch == EFetchResult::NO_DATA) {
-                    break;
-                }
-                if (fetch == EFetchResult::FINISHED) {
-                    binary->RightDone = true;
-                    break;
-                }
-                binary->RightRows += static_cast<int>(rowSet.RowCount);
-                Release(&rowSet);
-                rowSet = {};
-            }
-            if (!binary->LeftDone || !binary->RightDone) {
-                return ETaskResult::NEED_DATA;
-            }
-            if (binary->DestroyCount == nullptr) {
-                return ETaskResult::FINISHED;
-            }
-            output = MakeRowSet(
-                binary->LeftRows * 100 + binary->RightRows,
-                binary->DestroyCount);
-            binary->DestroyCount = nullptr;
-            return ETaskResult::OK;
-        });
-    auto sinkCode = std::make_shared<TSinkCode>(
-        [](void* state, const TRowSet& rowSet) {
-            auto* sink = static_cast<TSinkState*>(state);
-            sink->Rows += static_cast<int>(rowSet.RowCount);
-            ++sink->Batches;
-            return ETaskResult::OK;
-        });
-
-    auto leftToBinary = std::make_unique<TOneToOneConnection>();
-    auto* leftToBinaryPtr = leftToBinary.get();
-    auto rightToBinary = std::make_unique<TOneToOneConnection>();
-    auto* rightToBinaryPtr = rightToBinary.get();
-    auto binaryToSink = std::make_unique<TOneToOneConnection>();
-    auto* binaryToSinkPtr = binaryToSink.get();
-
-    auto& left = graph->AddOwnedNode(std::make_unique<TSourceTask>(
-        sourceCode,
-        leftState,
-        TOutputPort{.Connection = leftToBinaryPtr}));
-    auto& right = graph->AddOwnedNode(std::make_unique<TSourceTask>(
-        sourceCode,
-        rightState,
-        TOutputPort{.Connection = rightToBinaryPtr}));
-    auto& binary = graph->AddOwnedNode(std::make_unique<TBinaryBlockingTask>(
-        binaryCode,
-        binaryState,
-        TInputPort{.Connection = leftToBinaryPtr},
-        TInputPort{.Connection = rightToBinaryPtr},
-        TOutputPort{.Connection = binaryToSinkPtr}));
-    auto& sink = graph->AddOwnedNode(std::make_unique<TSinkTask>(
-        sinkCode,
-        sinkState,
-        TInputPort{.Connection = binaryToSinkPtr}));
-
-    graph->AddOwnedEdge(left, binary, std::move(leftToBinary));
-    graph->AddOwnedEdge(right, binary, std::move(rightToBinary));
-    graph->AddOwnedEdge(binary, sink, std::move(binaryToSink));
-    const auto sealed = Unwrap(graph->Seal());
-    TThreadedScheduler scheduler(sealed, TestWorkerPool(), 3);
-    ASSERT_TRUE(Succeeded(scheduler.Run()));
-    EXPECT_EQ(binaryState->LeftRows, 3);
-    EXPECT_EQ(binaryState->RightRows, 21);
-    EXPECT_EQ(sinkState->Batches, 1);
-    EXPECT_EQ(sinkState->Rows, 321);
-    EXPECT_EQ(destroyCount->load(std::memory_order_relaxed), 5);
 }
 
 // source -> broadcast -> {LIMIT 2, pass-through} -> gather -> sink, and the same
@@ -3158,10 +3038,6 @@ TEST(SchedulerRuntimeAdapter, TasksRebindOnlyTheMatchingPort) {
         ExpectRebinds(*task, EPortKind::Output, out, 0);
     }
 
-    TBinaryBlockingTask binary(nullptr, nullptr, in0, in1, out0);
-    ExpectRebinds(binary, EPortKind::Input, in, 0);
-    ExpectRebinds(binary, EPortKind::Input, in, 1);
-    ExpectRebinds(binary, EPortKind::Output, out, 0);
     TMergeTask merge(nullptr, nullptr, {in0, in1}, out0);
     ExpectRebinds(merge, EPortKind::Input, in, 1);
     ExpectRebinds(merge, EPortKind::Output, out, 0);

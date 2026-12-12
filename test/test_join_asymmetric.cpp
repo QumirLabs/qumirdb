@@ -86,7 +86,7 @@ TJoinKernels CompileJoin(TKernelCompiler& compiler,
     return compiler.CompileJoin(spec);
 }
 
-using TFetch = std::function<EJoinFetchResult(TRowSet&)>;
+using TFetch = std::function<EFetchResult(TRowSet&)>;
 
 // An input that pulls the next batch of its source when the task fetches it.
 class TPullConnection final : public TOneToOneConnection {
@@ -99,13 +99,10 @@ public:
 
     EFetchResult Fetch(size_t, TRowSet& rowSet) override {
         const auto fetched = Source_(rowSet);
-        if (fetched == EJoinFetchResult::NO_DATA) {
-            return EFetchResult::NO_DATA;
-        }
-        if (Asked_) {
+        if (fetched != EFetchResult::NO_DATA && Asked_) {
             Asked_->push_back(Port_);
         }
-        return fetched == EJoinFetchResult::OK ? EFetchResult::OK : EFetchResult::FINISHED;
+        return fetched;
     }
 
 private:
@@ -222,14 +219,14 @@ std::vector<TOut2> RunSemiAnti(
     int rightIndex = 0;
     int leftIndex = 0;
     auto right = [&](TRowSet& rowSet) {
-        if (rightIndex == 0) { rowSet = rightBatch0; ++rightIndex; return EJoinFetchResult::OK; }
-        if (rightIndex == 1) { rowSet = rightBatch1; ++rightIndex; return EJoinFetchResult::OK; }
-        return EJoinFetchResult::FINISHED;
+        if (rightIndex == 0) { rowSet = rightBatch0; ++rightIndex; return EFetchResult::OK; }
+        if (rightIndex == 1) { rowSet = rightBatch1; ++rightIndex; return EFetchResult::OK; }
+        return EFetchResult::FINISHED;
     };
     auto left = [&](TRowSet& rowSet) {
-        if (leftIndex == 0) { rowSet = leftBatch0; ++leftIndex; return EJoinFetchResult::OK; }
-        if (leftIndex == 1) { rowSet = leftBatch1; ++leftIndex; return EJoinFetchResult::OK; }
-        return EJoinFetchResult::FINISHED;
+        if (leftIndex == 0) { rowSet = leftBatch0; ++leftIndex; return EFetchResult::OK; }
+        if (leftIndex == 1) { rowSet = leftBatch1; ++leftIndex; return EFetchResult::OK; }
+        return EFetchResult::FINISHED;
     };
 
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
@@ -292,13 +289,13 @@ std::vector<TOut4> RunAsymmetric(EJoinBuildSide buildSide) {
     int rightIndex = 0;
     int leftIndex = 0;
     auto right = [&](TRowSet& rowSet) {
-        if (rightIndex == 0) { rowSet = rightBatch0; ++rightIndex; return EJoinFetchResult::OK; }
-        if (rightIndex == 1) { rowSet = rightBatch1; ++rightIndex; return EJoinFetchResult::OK; }
-        return EJoinFetchResult::FINISHED;
+        if (rightIndex == 0) { rowSet = rightBatch0; ++rightIndex; return EFetchResult::OK; }
+        if (rightIndex == 1) { rowSet = rightBatch1; ++rightIndex; return EFetchResult::OK; }
+        return EFetchResult::FINISHED;
     };
     auto left = [&](TRowSet& rowSet) {
-        if (leftIndex == 0) { rowSet = leftBatch; ++leftIndex; return EJoinFetchResult::OK; }
-        return EJoinFetchResult::FINISHED;
+        if (leftIndex == 0) { rowSet = leftBatch; ++leftIndex; return EFetchResult::OK; }
+        return EFetchResult::FINISHED;
     };
 
     std::vector<int> asked;
@@ -1123,11 +1120,11 @@ TEST_P(SemiAntiOrientation, ResidualDecidesEachPair) {
         auto fetch = [](std::deque<TRowSet>& batches) {
             return [&batches](TRowSet& rowSet) {
                 if (batches.empty()) {
-                    return EJoinFetchResult::FINISHED;
+                    return EFetchResult::FINISHED;
                 }
                 rowSet = batches.front();
                 batches.pop_front();
-                return EJoinFetchResult::OK;
+                return EFetchResult::OK;
             };
         };
         TFetch left = fetch(leftBatches);
@@ -1410,14 +1407,14 @@ public:
     TSideInput(const TSideInput&) = delete;
     TSideInput& operator=(const TSideInput&) = delete;
 
-    EJoinFetchResult Fetch(TRowSet& rowSet) {
+    EFetchResult Fetch(TRowSet& rowSet) {
         if (StallsLeft_ > 0) {
             --StallsLeft_;
-            return EJoinFetchResult::NO_DATA;
+            return EFetchResult::NO_DATA;
         }
         StallsLeft_ = Stalls_;
         if (Fetched_ == Batches_.size()) {
-            return EJoinFetchResult::FINISHED;
+            return EFetchResult::FINISHED;
         }
         auto& batch = Batches_[Fetched_++];
         rowSet = TRowSet{
@@ -1429,7 +1426,7 @@ public:
             },
             .Private = this,
             .RefCount = 1};
-        return EJoinFetchResult::OK;
+        return EFetchResult::OK;
     }
 
     size_t Fetched() const { return Fetched_; }
@@ -1909,12 +1906,12 @@ TEST_F(OuterStreamJoin, SymmetricTakesTheOtherInputWhileThePreferredIsEmpty) {
                 TOutputPort{.Connection = &output});
 
             TRowSet batch;
-            while (fastInput.Fetch(batch) == EJoinFetchResult::OK) {
+            while (fastInput.Fetch(batch) == EFetchResult::OK) {
                 // Its queue has one slot, so this needs the last batch taken.
                 ASSERT_TRUE(inputs[fast].Push(0, std::move(batch)));
                 EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
             }
-            ASSERT_EQ(slowInput.Fetch(batch), EJoinFetchResult::OK);
+            ASSERT_EQ(slowInput.Fetch(batch), EFetchResult::OK);
             ASSERT_TRUE(inputs[1 - fast].Push(0, std::move(batch)));
             inputs[0].Finish(0);
             inputs[1].Finish(0);

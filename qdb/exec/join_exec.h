@@ -86,16 +86,4 @@ inline constexpr int64_t JoinOutputBatchRows = 1024;
 // table builds its smaller side at any ratio (ChooseJoinBuildSide).
 inline constexpr double JoinAsymmetryRatio = 10.0;
 
-enum class EJoinFetchResult {
-    OK = 0,
-    NO_DATA = 1,
-    FINISHED = 2,
-};
-
-enum class EJoinProcessorResult {
-    OK = 0,
-    NEED_DATA = 1,
-    FINISHED = 2,
-};
-
 } // namespace NQdb

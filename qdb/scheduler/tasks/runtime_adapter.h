@@ -86,18 +86,6 @@ struct TBlockingCode {
     TProcess Process;
 };
 
-struct TBinaryBlockingCode {
-    using TProcess = std::function<ETaskResult(
-        ITaskState&,
-        TInputPort&,
-        TInputPort&,
-        TRowSet&)>;
-
-    explicit TBinaryBlockingCode(TProcess process);
-
-    TProcess Process;
-};
-
 struct THashShuffleCode {
     using THash = std::function<bool(TRowSet*, uint64_t*)>;
 
@@ -443,31 +431,6 @@ private:
     std::shared_ptr<const TBlockingCode> Code_;
     std::shared_ptr<ITaskState> State_;
     TInputPort Input_;
-    TOutputPort Output_;
-    TRowSet CurrentOutput_ = {};
-    bool HasOutput_ = false;
-    bool OutputFinished_ = false;
-};
-
-class TBinaryBlockingTask final : public ITask {
-public:
-    TBinaryBlockingTask(
-        std::shared_ptr<const TBinaryBlockingCode> code,
-        std::shared_ptr<ITaskState> state,
-        TInputPort left,
-        TInputPort right,
-        TOutputPort output);
-    ~TBinaryBlockingTask() override;
-
-    ETaskResult Execute() override;
-    void ConfigureInstrumentation(TTaskInstrumentationSetup& setup) override;
-    bool RebindPort(const TPortRebind& rebind) override;
-
-private:
-    std::shared_ptr<const TBinaryBlockingCode> Code_;
-    std::shared_ptr<ITaskState> State_;
-    TInputPort Left_;
-    TInputPort Right_;
     TOutputPort Output_;
     TRowSet CurrentOutput_ = {};
     bool HasOutput_ = false;

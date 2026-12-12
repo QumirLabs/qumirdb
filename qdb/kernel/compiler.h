@@ -302,10 +302,6 @@ public:
         std::shared_ptr<TKernelSlot> Slot;
     };
 
-    // sizeof(PairBuffer) per modules/qumirdb.cpp - the row join processor owns a
-    // zero-initialized one.
-    static constexpr size_t PairBufferSize = 24;
-
     std::shared_ptr<TKernelSlot> CompileInstrumentation();
 
     // Compiles the filter stage kernel (kernel/state/filter.oz) for the given input

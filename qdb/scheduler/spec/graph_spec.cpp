@@ -291,18 +291,6 @@ std::unique_ptr<ITask> MakeHashShuffleTask(
         std::move(code), InputPort(connections, node.In), std::move(outputs));
 }
 
-// Binary join code and its state over the node's ports.
-template <class TState, class TNode, class... TArgs>
-std::unique_ptr<ITask> MakeJoinTask(
-    const TNode& node, const std::vector<IConnection*>& connections, TArgs&&... args)
-{
-    return std::make_unique<TBinaryBlockingTask>(
-        NLowering::MakeBinaryJoinCode<TState>(),
-        std::make_shared<TState>(std::forward<TArgs>(args)...),
-        InputPort(connections, node.Left), InputPort(connections, node.Right),
-        OutputPort(connections, node.Out));
-}
-
 TTaskNode& NodeAt(const std::vector<TTaskNode*>& nodes, uint32_t index)
 {
     if (index >= nodes.size()) {

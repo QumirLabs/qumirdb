@@ -3,7 +3,6 @@
 #include "stage_kernel_test_util.h"
 #include "test_types.h"
 
-#include <qdb/exec/join_exec.h>
 #include <qdb/exec/planner_helpers.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/exec/runtime_filter.h>
@@ -214,49 +213,7 @@ NKernel::TOperatorKernelSpec JoinSpec()
         LeftJoinType(), RightJoinType(), {{"lk", "rk"}}, EJoinType::Inner);
 }
 
-// Runs the processor over fixed batches and returns the sorted (lv, rv) pairs.
-template <class TProcessor>
-std::vector<std::pair<int64_t, int64_t>> RunJoin(TProcessor& processor)
-{
-    TKeyValueBatch left{.Keys = {1, 2, 1}, .Values = {10, 20, 30}};
-    TKeyValueBatch right{.Keys = {1, 1, 3}, .Values = {100, 200, 300}};
-    const auto leftRows = left.RowSet();
-    const auto rightRows = right.RowSet();
-    bool leftDone = false;
-    bool rightDone = false;
-    auto fetch = [](const TRowSet& rows, bool& done) {
-        return [&rows, &done](TRowSet& batch) {
-            if (done) {
-                return EJoinFetchResult::FINISHED;
-            }
-            batch = rows;
-            done = true;
-            return EJoinFetchResult::OK;
-        };
-    };
-
-    std::vector<std::pair<int64_t, int64_t>> pairs;
-    TRowSet out{};
-    for (;;) {
-        const auto status = processor.Process(fetch(leftRows, leftDone), fetch(rightRows, rightDone), out);
-        if (status == EJoinProcessorResult::NEED_DATA) {
-            continue;
-        }
-        if (status == EJoinProcessorResult::FINISHED) {
-            break;
-        }
-        const auto* lv = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
-        const auto* rv = reinterpret_cast<const int64_t*>(out.Columns[3].Data);
-        for (int64_t row = 0; row < out.RowCount; ++row) {
-            pairs.emplace_back(lv[row], rv[row]);
-        }
-        Release(&out);
-    }
-    std::ranges::sort(pairs);
-    return pairs;
-}
-
-// Runs a join stage on `slot` over the batches of RunJoin.
+// Runs a join stage on `slot` over fixed batches and returns the sorted (lv, rv) pairs.
 std::vector<std::pair<int64_t, int64_t>> RunJoinStage(
     const std::shared_ptr<TKernelSlot>& slot, std::vector<int64_t> words)
 {
