@@ -606,7 +606,8 @@ TAggregateKernels CompileWithRows(
     return TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileAggregate(spec);
 }
 
-TEST_F(AggregateTable, RunSumsRespectSelectionAndKeepSeparatedRuns) {
+// The sums of a DECIMAL(18, 0) v over runs of an i32 k.
+TGeneratedKernel CompileRunSums() {
     auto& types = TestTypes();
     const auto& input = *types.MakeStruct({
         {"k", types.MakeInteger(TIntegerType::I32)},
@@ -614,16 +615,23 @@ TEST_F(AggregateTable, RunSumsRespectSelectionAndKeepSeparatedRuns) {
     });
     auto spec = NKernel::BuildAggregateKernelSpec(types, TestAnnotation(), input,
         {"k"}, {Agg("s", "sum", "v")});
-    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()})
+    return TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()})
         .CompileSumRuns(spec);
+}
+
+TEST_F(AggregateTable, RunSumsRespectSelectionAndKeepSeparatedRuns) {
+    auto kernel = CompileRunSums();
     // The stage on the kernel ABI, with the widths of the key and the sum as its words.
     NScheduler::TOneToOneConnection batches(3);
     NScheduler::TOneToOneConnection output(3);
     NScheduler::TKernelTask task(
         std::make_shared<NScheduler::TKernelCode>(NScheduler::TKernelCode{
             .Slot = kernel.Slot, .Words = {4, 16}}),
-        NScheduler::TInputPort{.Connection = &batches}, NScheduler::TOutputPort{.Connection = &output});
+        std::vector{NScheduler::TInputPort{.Connection = &batches}},
+        NScheduler::TOutputPort{.Connection = &output});
     TRowSet runs{};
+    // The first call has no input and asks for input 0.
+    EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::OK);
 
     TBatch first({EValue::I32, EValue::I64});
     constexpr int64_t value = 999'999'999'999'999'999;
@@ -656,6 +664,29 @@ TEST_F(AggregateTable, RunSumsRespectSelectionAndKeepSeparatedRuns) {
     ASSERT_EQ(runs.RowCount, 1);
     EXPECT_TRUE(reinterpret_cast<const __int128*>(runs.Columns[1].Data)[0] == -1200);
     Release(&runs);
+}
+
+// The port contract of #298: the stage keeps no output, so the call without
+// input and an empty batch ask for input 0, and a null input ends the stage.
+// None of them fills the output.
+TEST_F(AggregateTable, RunSumsFollowThePortContract) {
+    auto kernel = CompileRunSums();
+    TStringArena strings;
+    const std::array<int64_t, 2> words{4, 16};
+    const TKernelParams params{.Strings = &strings, .Words = words.data()};
+    auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
+    auto execute = [&](int64_t port, TRowSet* input, TRowSet& output) {
+        return kernel.Slot->Call<TKernelExecuteFn>(1, state, port, input, &output);
+    };
+    TRowSet output{};
+    EXPECT_EQ(execute(KernelNoInput, nullptr, output), KernelNeedInput);
+    TBatch empty({EValue::I32, EValue::I64});
+    auto emptyRows = empty.RowSet();
+    EXPECT_EQ(execute(0, &emptyRows, output), KernelNeedInput);
+    EXPECT_EQ(execute(0, nullptr, output), KernelFinished);
+    EXPECT_EQ(output.RowCount, 0);
+    EXPECT_EQ(output.Columns, nullptr);
+    EXPECT_EQ(output.Private, nullptr);
 }
 
 struct TRun {

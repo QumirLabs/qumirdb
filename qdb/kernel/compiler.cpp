@@ -251,7 +251,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // indices count from 0.
 // qdb_rowset_init nulls the buffers of the owner record until qdb_rowset_own sets them.
 // filter.oz decodes its words once, at create (FilterState.Kept, Indices).
-constexpr const char* KernelLibVersion = "82";
+// state/sum_runs.oz runs the partial sums over adjacent keys; their entry is sum_runs_entry.
+constexpr const char* KernelLibVersion = "83";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

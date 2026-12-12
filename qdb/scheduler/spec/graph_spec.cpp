@@ -526,7 +526,7 @@ std::unique_ptr<ITask> MakeNodeTask(
                 .Words = {node.KeyWidth, node.SumWidth},
             });
             return std::make_unique<TKernelTask>(
-                std::move(code), InputPort(connections, node.In), OutputPort(connections, node.Out));
+                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TGroupingSetsAggregateNode>) {
             return MakeGroupingSetsAggregateTask(node, connections, context);
         } else if constexpr (std::is_same_v<TNode, THashShuffleNode>) {
