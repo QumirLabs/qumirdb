@@ -1771,26 +1771,12 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
 
     // The stage entries of the kernel ABI: the library of kernel/state/project.oz
     // runs them, calling project_entry through the slot create fills.
-    auto paramsType = types.MakePointer(
-        NQumir::NRegistry::QumirDbNamedType(types, "KernelParams"));
-    NOz::TFunBuilder create("project_create");
-    create
-        .Param("params", paramsType)
-        .Return(ptrU8Type)
-        .Stmt(NOz::Return(NOz::Call("qdb_project_create", {
-            NOz::Ident("params"), NOz::Unary("fnptr"_op, NOz::Ident("project_entry"))})));
-    NOz::TFunBuilder execute("project_execute");
-    execute
-        .Param("state", ptrU8Type)
-        .Param("port", i64Type)
-        .Param("input", types.MakePointer(rowSetType))
-        .Param("output", rowSetRefType)
-        .Return(i64Type)
-        .Stmt(NOz::Return(NOz::Call("qdb_project_execute", {
-            NOz::Ident("state"), NOz::Ident("port"), NOz::Ident("input"), NOz::Ident("output")})));
-
-    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{
-        entry, std::move(create).Build(), std::move(execute).Build()});
+    std::vector<TExprPtr> program{std::move(entry)};
+    std::vector<TExprPtr> slots{NOz::Unary("fnptr"_op, NOz::Ident("project_entry"))};
+    for (auto& stageEntry : GenStageEntriesAst(types, "project", std::move(slots))) {
+        program.push_back(std::move(stageEntry));
+    }
+    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(program));
 }
 
 TAggReducerLayout BuildAggReducerLayout(
