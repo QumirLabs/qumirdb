@@ -264,7 +264,7 @@ TEST_P(ProjectKernelTask, ProjectsEveryBatchAndReleasesItWithTheOutput) {
     NScheduler::TKernelTask task(
         std::make_shared<NScheduler::TKernelCode>(
             NScheduler::TKernelCode{.Slot = kernel.Slot, .Words = Words()}),
-        NScheduler::TInputPort{.Connection = &input}, NScheduler::TOutputPort{.Connection = &output});
+        std::vector{NScheduler::TInputPort{.Connection = &input}}, NScheduler::TOutputPort{.Connection = &output});
     for (size_t i = 0; i < values.size(); ++i) {
         ASSERT_TRUE(input.Push(0, TRowSet{
             .Columns = &columns[i],
