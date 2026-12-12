@@ -106,26 +106,30 @@
     {
       "entrypoints": {},
       "id": 3,
-      "kind": "project",
+      "kind": "kernel",
+      "label": "project",
       "output": [
         {
-          "inputIndex": 2,
           "name": "k",
           "nullable": false,
-          "source": "passthrough",
           "type": "i64"
         },
         {
-          "computedIndex": 0,
-          "isString": false,
           "name": "total",
           "nullable": false,
-          "source": "computed",
-          "type": "i64",
-          "width": 8
+          "type": "i64"
         }
       ],
-      "stageId": 1
+      "stageId": 1,
+      "words": [
+        0,
+        2,
+        1,
+        2,
+        -1,
+        8,
+        0
+      ]
     }
   ],
   "edges": [

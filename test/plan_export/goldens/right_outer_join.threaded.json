@@ -106,38 +106,40 @@
     {
       "entrypoints": {},
       "id": 3,
-      "kind": "project",
+      "kind": "kernel",
+      "label": "project",
       "output": [
         {
-          "inputIndex": 0,
           "name": "k",
           "nullable": true,
-          "source": "passthrough",
           "type": "i64"
         },
         {
-          "inputIndex": 1,
           "name": "v",
           "nullable": true,
-          "source": "passthrough",
           "type": "i64"
         },
         {
-          "inputIndex": 2,
           "name": "rk",
           "nullable": false,
-          "source": "passthrough",
           "type": "i64"
         },
         {
-          "inputIndex": 3,
           "name": "w",
           "nullable": false,
-          "source": "passthrough",
           "type": "i64"
         }
       ],
-      "stageId": 1
+      "stageId": 1,
+      "words": [
+        0,
+        4,
+        0,
+        0,
+        1,
+        2,
+        3
+      ]
     }
   ],
   "edges": [

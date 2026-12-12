@@ -56,10 +56,10 @@ struct TProjectColumn {
     }
 };
 
-// What a project process needs besides its kernel, so it can be rebuilt later.
+// What a project stage needs besides its kernel, so it can be rebuilt later.
 struct TProjectPlanData {
-    // Index of the project kernel in the sink; none without computed columns.
-    std::optional<uint32_t> Kernel;
+    // Index of the project kernel in the sink (0 without a sink).
+    uint32_t Kernel = 0;
     std::vector<TProjectColumn> Columns;
     std::vector<size_t> ComputedWidths;
     std::vector<bool> ComputedIsString;
@@ -77,6 +77,27 @@ struct TProjectPlanData {
         v(self.SelectedRowsOnly);
     }
 };
+
+// The words of a project stage (KernelParams.Words, kernel/state/project.oz):
+// whether to evaluate only the selected rows, the counts of output and computed
+// columns, per output column its input index or -(computed index + 1), then per
+// computed column its width and flags (1 string, 2 nullable).
+inline std::vector<int64_t> ProjectStageWords(const TProjectPlanData& plan)
+{
+    std::vector<int64_t> words{
+        plan.SelectedRowsOnly ? 1 : 0,
+        static_cast<int64_t>(plan.Columns.size()),
+        static_cast<int64_t>(plan.ComputedWidths.size()),
+    };
+    for (const auto& column : plan.Columns) {
+        words.push_back(column.Computed ? -(static_cast<int64_t>(column.Index) + 1) : column.Index);
+    }
+    for (size_t k = 0; k < plan.ComputedWidths.size(); ++k) {
+        words.push_back(static_cast<int64_t>(plan.ComputedWidths[k]));
+        words.push_back((plan.ComputedIsString[k] ? 1 : 0) | (plan.ComputedIsNullable[k] ? 2 : 0));
+    }
+    return words;
+}
 
 struct TSortColumnRef {
     int32_t Index = 0;

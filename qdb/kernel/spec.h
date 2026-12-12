@@ -110,7 +110,6 @@ TOperatorKernelSpec BuildProjectKernelSpec(
     const NQumir::NAst::TStructType& inputType,
     const std::vector<NQumir::NAst::TExprPtr>& computedExprs,
     const std::vector<NQumir::NAst::TTypePtr>& computedTypes,
-    std::string entrypointName = "<project>",
     TRuntimeContext* runtimeContext = nullptr);
 
 TOperatorKernelSpec BuildAggregateKernelSpec(

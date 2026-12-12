@@ -221,26 +221,25 @@ bool DeferRowError() noexcept {
     return true;
 }
 
-TRowErrorDeferral::TRowErrorDeferral() noexcept
-    : Context_(CurrentContext)
-{
-    if (Context_) {
-        PreviousDefer_ = Context_->DeferRowErrors;
-        PreviousDeferred_ = Context_->RowErrorDeferred;
-        Context_->DeferRowErrors = true;
-        Context_->RowErrorDeferred = false;
+int64_t BeginRowErrorDeferral() noexcept {
+    if (!CurrentContext) {
+        return 0;
     }
+    const int64_t saved = (CurrentContext->DeferRowErrors ? 1 : 0)
+        | (CurrentContext->RowErrorDeferred ? 2 : 0);
+    CurrentContext->DeferRowErrors = true;
+    CurrentContext->RowErrorDeferred = false;
+    return saved;
 }
 
-TRowErrorDeferral::~TRowErrorDeferral() {
-    if (Context_) {
-        Context_->DeferRowErrors = PreviousDefer_;
-        Context_->RowErrorDeferred = PreviousDeferred_;
+bool EndRowErrorDeferral(int64_t saved) noexcept {
+    if (!CurrentContext) {
+        return false;
     }
-}
-
-bool TRowErrorDeferral::Deferred() const noexcept {
-    return Context_ && Context_->RowErrorDeferred;
+    const bool deferred = CurrentContext->RowErrorDeferred;
+    CurrentContext->DeferRowErrors = (saved & 1) != 0;
+    CurrentContext->RowErrorDeferred = (saved & 2) != 0;
+    return deferred;
 }
 
 TTaskExecutionGuard::TTaskExecutionGuard(
@@ -254,6 +253,9 @@ TTaskExecutionGuard::TTaskExecutionGuard(
         throw std::logic_error("task execution requires a task table");
     }
     auto& heap = context.State->Heap(task);
+    // A kernel that threw between Begin and End left its deferral on.
+    Context_.DeferRowErrors = false;
+    Context_.RowErrorDeferred = false;
     Context_.Heap = &heap;
     Context_.Instrumentation = instrumentation;
     CurrentContext = &Context_;

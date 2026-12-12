@@ -200,7 +200,6 @@ TOperatorKernelSpec BuildProjectKernelSpec(
     const NQumir::NAst::TStructType& inputType,
     const std::vector<NQumir::NAst::TExprPtr>& computedExprs,
     const std::vector<NQumir::NAst::TTypePtr>& computedTypes,
-    std::string entrypointName,
     TRuntimeContext* runtimeContext)
 {
     std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>> outputFields;
@@ -244,7 +243,8 @@ TOperatorKernelSpec BuildProjectKernelSpec(
         .ReferencedColumns = std::move(referenced),
         .Expressions = expanded,
         .Entrypoints = {
-            {.Name = std::move(entrypointName), .Abi = "void(ref TRowSet, ptr ptr i8)"},
+            {.Name = "project_create", .Abi = "ptr u8(ptr KernelParams)"},
+            {.Name = "project_execute", .Abi = "i64(ptr u8, i64, ptr TRowSet, ref TRowSet)"},
         },
         .SourceModules = {"qumirdb"},
     };

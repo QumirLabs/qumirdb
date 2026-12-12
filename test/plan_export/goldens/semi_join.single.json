@@ -36,17 +36,22 @@
     {
       "entrypoints": {},
       "id": 2,
-      "kind": "project",
+      "kind": "kernel",
+      "label": "project",
       "output": [
         {
-          "inputIndex": 0,
           "name": "__qdb_in__rk",
           "nullable": false,
-          "source": "passthrough",
           "type": "i64"
         }
       ],
-      "stageId": 3
+      "stageId": 3,
+      "words": [
+        0,
+        1,
+        0,
+        0
+      ]
     },
     {
       "buildSide": "right",
@@ -101,24 +106,28 @@
     {
       "entrypoints": {},
       "id": 4,
-      "kind": "project",
+      "kind": "kernel",
+      "label": "project",
       "output": [
         {
-          "inputIndex": 0,
           "name": "k",
           "nullable": false,
-          "source": "passthrough",
           "type": "i64"
         },
         {
-          "inputIndex": 1,
           "name": "v",
           "nullable": false,
-          "source": "passthrough",
           "type": "i64"
         }
       ],
-      "stageId": 1
+      "stageId": 1,
+      "words": [
+        0,
+        2,
+        0,
+        0,
+        1
+      ]
     }
   ],
   "edges": [

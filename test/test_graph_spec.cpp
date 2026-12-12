@@ -220,7 +220,7 @@ TEST(GraphSpec, ScanFilterProjectRecordsRoundTrip)
         .ComputedIsNullable = {false, true},
         .SelectedRowsOnly = true,
     }}));
-    spec.Nodes.push_back(Node("project", "", TProjectNode{.Plan = {.Columns = {{.Index = 0}}}}));
+    spec.Nodes.push_back(Node("project", "", TProjectNode{.Plan = {.Kernel = 5, .Columns = {{.Index = 0}}}}));
     spec.Regexes = {{.Pattern = "a+", .Replacement = "b"}, {.Pattern = "^x", .Replacement = ""}};
 
     const auto bytes = SerializeGraphSpec(spec);
@@ -267,7 +267,7 @@ TEST(GraphSpec, ScanFilterProjectRecordsRoundTrip)
     EXPECT_EQ(project.ComputedIsString, (std::vector<bool>{true, false}));
     EXPECT_EQ(project.ComputedIsNullable, (std::vector<bool>{false, true}));
     EXPECT_TRUE(project.SelectedRowsOnly);
-    EXPECT_FALSE(std::get<TProjectNode>(back.Nodes[8].Body).Plan.Kernel);
+    EXPECT_EQ(std::get<TProjectNode>(back.Nodes[8].Body).Plan.Kernel, 5u);
 
     ASSERT_EQ(back.Regexes.size(), 2u);
     EXPECT_EQ(back.Regexes[1].Pattern, "^x");
@@ -983,11 +983,25 @@ TEST(GraphSpec, RejectsInvalidSpecs)
     spec.Nodes[1].Body = TCteSourceNode{.Out = {{1, 0}}, .Spool = 1};
     EXPECT_THROW(MaterializeGraph(spec, &sink), std::runtime_error);
 
-    // A pass-through that computes a column needs its kernel.
+    // A pass-through whose computed column has no string and nullable flags.
     spec = FanOutSpec();
-    spec.Nodes[1].Body = TPartialAggregateNode{
-        .In = {0, 0}, .Out = {1, 0}, .PassThrough = TProjectPlanData{.ComputedWidths = {8}}};
-    EXPECT_THROW(MaterializeGraph(spec, &sink, slots), std::runtime_error);
+    auto expectMessage = [&](const char* message) {
+        try {
+            MaterializeGraph(spec, &sink, slots);
+            ADD_FAILURE() << "no exception, expected: " << message;
+        } catch (const std::runtime_error& error) {
+            EXPECT_NE(std::string(error.what()).find(message), std::string::npos) << error.what();
+        }
+    };
+    spec.Nodes[1].Body = TPartialAggregateNode{.In = {0, 0}, .Out = {1, 0}, .PassThrough = TProjectPlanData{.ComputedWidths = {8}}};
+    expectMessage("must have a width, a string flag and a nullable flag each");
+    // A computed column index past the computed widths.
+    spec.Nodes[1].Body = TPartialAggregateNode{.In = {0, 0}, .Out = {1, 0}, .PassThrough = TProjectPlanData{
+        .Columns = {{.Computed = true, .Index = 1}},
+        .ComputedWidths = {8},
+        .ComputedIsString = {false},
+        .ComputedIsNullable = {false}}};
+    expectMessage("project column index is out of range");
 
     // Runtime filters need the runtime-filter kernel; records index the filter table.
     spec = FanOutSpec();

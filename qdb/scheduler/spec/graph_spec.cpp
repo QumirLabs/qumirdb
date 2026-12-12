@@ -1,6 +1,6 @@
 #include <qdb/scheduler/spec/graph_spec.h>
 
-#include <qdb/exec/project_exec.h>
+#include <qdb/exec/kernel_rowset.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/exec/sort_exec.h>
 #include <qdb/exec/window_exec.h>
@@ -210,17 +210,60 @@ std::unique_ptr<ITask> MakeSortTask(
         std::move(code), std::move(state), input, output);
 }
 
-TUnaryStreamProcess BindProjectProcess(const TProjectPlanData& plan, const TNodeTaskContext& context)
+std::shared_ptr<const TKernelCode> BindProjectCode(const TProjectPlanData& plan, const TNodeTaskContext& context)
 {
-    TKernelCompiler::TProjectDispatch dispatch;
-    if (!plan.Kernel && !plan.ComputedWidths.empty()) {
-        Invalid("a project with computed columns needs a kernel");
+    // The words index these by computed column.
+    if (plan.ComputedIsString.size() != plan.ComputedWidths.size()
+        || plan.ComputedIsNullable.size() != plan.ComputedWidths.size())
+    {
+        Invalid("project computed columns must have a width, a string flag and a nullable flag each");
     }
-    if (plan.Kernel) {
-        dispatch = BindProject(SlotAt(context, *plan.Kernel), context.Runtime);
-        dispatch.Kernel = *plan.Kernel;
+    for (const auto& column : plan.Columns) {
+        if (column.Index < 0 || (column.Computed && static_cast<size_t>(column.Index) >= plan.ComputedWidths.size())) {
+            Invalid("project column index is out of range");
+        }
     }
-    return MakeProjectProcess(plan, std::move(dispatch));
+    return std::make_shared<TKernelCode>(TKernelCode{
+        .Slot = SlotAt(context, plan.Kernel),
+        .Runtime = context.Runtime,
+        .Words = ProjectStageWords(plan),
+    });
+}
+
+// The partial aggregate hands a batch through the project stage in place: the
+// stage takes the batch and the projection replaces it.
+TUnaryStreamProcess MakePassThroughProcess(std::shared_ptr<const TKernelCode> code)
+{
+    struct TStage {
+        std::shared_ptr<const TKernelCode> Code;
+        TStringArena Strings;
+        TKernelParams Params;
+        void* State = nullptr;
+    };
+    auto stage = std::make_shared<TStage>();
+    stage->Params = {
+        .Regexes = code->Runtime ? code->Runtime->Regexes.Handles() : nullptr,
+        .Strings = &stage->Strings,
+        .Words = code->Words.data(),
+    };
+    stage->Code = std::move(code);
+    return [stage](TRowSet& rowSet, TUnaryStreamingKernelState&) {
+        auto& slot = *stage->Code->Slot;
+        if (!stage->State) {
+            stage->State = slot.Call<TKernelCreateFn>(0, &stage->Params);
+        }
+        TRowSet output = {};
+        // The input is lent for the call: the stage moves it out, and this release is a no-op.
+        std::unique_ptr<TRowSet, void (*)(TRowSet*)> lent(&rowSet, Release);
+        const auto status = slot.Call<TKernelExecuteFn>(1, stage->State, int64_t{0}, &rowSet, &output);
+        AdoptKernelOwnedRowSet(output);
+        if (status != KernelNeedInput) {
+            Release(&output);
+            throw std::logic_error("pass-through project: unexpected kernel status " + std::to_string(status));
+        }
+        lent.reset();
+        rowSet = output;
+    };
 }
 
 std::unique_ptr<ITask> MakeAggregateTask(
@@ -239,7 +282,7 @@ std::unique_ptr<ITask> MakePartialAggregateTask(
 {
     TUnaryStreamProcess passThrough;
     if (node.PassThrough) {
-        passThrough = BindProjectProcess(*node.PassThrough, context);
+        passThrough = MakePassThroughProcess(BindProjectCode(*node.PassThrough, context));
     }
     auto state = std::make_shared<NLowering::TPartialAggregateBlockingState>(
         BindAggregateKernels(SlotAt(context, node.Meta.Kernel), node.Meta), node.Table, node.Policy,
@@ -455,9 +498,9 @@ std::unique_ptr<ITask> MakeNodeTask(
             return std::make_unique<TKernelTask>(
                 std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TProjectNode>) {
-            return MakeProcessTask(
-                BindProjectProcess(node.Plan, context),
-                InputPort(connections, node.In), OutputPort(connections, node.Out));
+            return std::make_unique<TKernelTask>(
+                BindProjectCode(node.Plan, context),
+                std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TSortNode>) {
             return MakeSortTask(
                 node, InputPort(connections, node.In), OutputPort(connections, node.Out), context);

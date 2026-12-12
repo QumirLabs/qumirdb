@@ -2009,34 +2009,6 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
     return layout;
 }
 
-llvm::json::Array ProjectOutputJson(
-    const NQdb::TProjectColumnPlan& plan)
-{
-    using namespace NQumir::NAst;
-    auto* outStruct = static_cast<const TStructType*>(plan.OutputType);
-    llvm::json::Array out;
-    for (size_t i = 0; i < plan.Columns.size(); ++i) {
-        const auto& column = plan.Columns[i];
-        const auto& [name, outType] = outStruct->Fields[i];
-        auto entry = CoreTypeJson(outType);
-        entry["name"] = name;
-        if (!column.Computed) {
-            entry["source"] = "passthrough";
-            entry["inputIndex"] = column.Index;
-        } else {
-            const size_t computedIndex = static_cast<size_t>(column.Index);
-            entry["source"] = "computed";
-            entry["computedIndex"] = static_cast<int64_t>(computedIndex);
-            entry["width"] = static_cast<int64_t>(
-                plan.ComputedWidths[computedIndex]);
-            entry["isString"] = static_cast<bool>(
-                plan.ComputedIsString[computedIndex]);
-        }
-        out.push_back(std::move(entry));
-    }
-    return out;
-}
-
 llvm::json::Array SourceColumnsJson(const NQumir::NAst::TTypePtr& sourceType) {
     auto* st = static_cast<const NQumir::NAst::TStructType*>(sourceType);
     llvm::json::Array out;
@@ -2374,14 +2346,17 @@ struct TExecPlanCodec {
         Nodes.push_back(std::move(encoded));
     }
 
-    // A filter stage of the kernel ABI; a cross join residual is one too. The browser
+    // A stage of the kernel ABI: a filter, a cross join residual or a project. The browser
     // runs every such stage alike (#298): only the label names the operator.
-    void AddFilterNode(
+    void AddKernelNode(
         const NQdb::TExecPlanNode& node,
-        const NQumir::NAst::TExprPtr& predicate,
-        const std::string& kernelName)
+        const std::string& stageKernel,
+        const std::string& label,
+        const std::string& kernelName,
+        const std::vector<int64_t>& stageWords,
+        const NQumir::NAst::TStructType& output)
     {
-        const auto* ref = FindKernel(Kernels, node.StageId, "filter");
+        const auto* ref = FindKernel(Kernels, node.StageId, stageKernel);
         if (!ref) {
             Unsupported = UnsupportedExec(kernelName + " was not generated");
             return;
@@ -2391,22 +2366,32 @@ struct TExecPlanCodec {
             return;
         }
         llvm::json::Array words;
-        for (const auto word : NQdb::FilterStageWords(node.KeptInputColumns)) {
+        for (const auto word : stageWords) {
             words.push_back(word);
         }
         llvm::json::Object encoded{
             {"kind", "kernel"},
-            {"label", "filter " + SafeExprLine(predicate)},
+            {"label", label},
             {"entrypoints", EntrypointsJson(*ref, {{"create", 0}, {"execute", 1}})},
             {"words", std::move(words)},
-            {"output", StructColumnsJson(
-                *static_cast<const NQumir::NAst::TStructType*>(node.OutputType))},
+            {"output", StructColumnsJson(output)},
         };
         auto regexes = RegexesJson(*ref);
         if (!regexes.empty()) {
             encoded["regexes"] = std::move(regexes);
         }
         AddNode(node, std::move(encoded));
+    }
+
+    void AddFilterNode(
+        const NQdb::TExecPlanNode& node,
+        const NQumir::NAst::TExprPtr& predicate,
+        const std::string& kernelName)
+    {
+        AddKernelNode(
+            node, "filter", "filter " + SafeExprLine(predicate), kernelName,
+            NQdb::FilterStageWords(node.KeptInputColumns),
+            *static_cast<const NQumir::NAst::TStructType*>(node.OutputType));
     }
 
     void EncodeNode(const NQdb::TExecPlanNode& node) {
@@ -2457,36 +2442,15 @@ struct TExecPlanCodec {
                 auto* input = static_cast<const TStructType*>(
                     Input(node, 0).OutputType);
                 auto columnPlan = BuildProjectColumnPlan(Types, *project, *input, Annotation);
-                llvm::json::Object entrypoints;
-                if (!columnPlan.ComputedExprs.empty()) {
-                    const auto* ref = FindKernel(
-                        Kernels, node.StageId, "project");
-                    if (!ref) {
-                        Unsupported = UnsupportedExec(
-                            "project kernel was not generated");
-                        return;
-                    }
-                    if (EmbedWasm && !HasEntrypointAt(*ref, 0)) {
-                        Unsupported = UnsupportedExec(
-                            "project kernel failed to compile to wasm");
-                        return;
-                    }
-                    entrypoints = EntrypointsJson(*ref, {{"project", 0}});
-                }
-                llvm::json::Object encoded{
-                    {"kind", "project"},
-                    {"entrypoints", std::move(entrypoints)},
-                    {"output", ProjectOutputJson(columnPlan)},
+                const NQdb::TProjectPlanData data{
+                    .Columns = columnPlan.Columns,
+                    .ComputedWidths = columnPlan.ComputedWidths,
+                    .ComputedIsString = columnPlan.ComputedIsString,
+                    .ComputedIsNullable = columnPlan.ComputedIsNullable,
                 };
-                if (const auto* ref = FindKernel(
-                        Kernels, node.StageId, "project"))
-                {
-                    auto regexes = RegexesJson(*ref);
-                    if (!regexes.empty()) {
-                        encoded["regexes"] = std::move(regexes);
-                    }
-                }
-                AddNode(node, std::move(encoded));
+                AddKernelNode(
+                    node, "project", "project", "project kernel", NQdb::ProjectStageWords(data),
+                    *static_cast<const TStructType*>(columnPlan.OutputType));
                 return;
             }
             case NQdb::EExecPlanNodeKind::Aggregate: {

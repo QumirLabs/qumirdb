@@ -1546,6 +1546,7 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
     NQumir::NAst::TTypePtr stringViewType)
 {
     using namespace NQumir::NAst;
+    using namespace NQumir::NAst::NLiterals;
     NQumir::TLocation loc{};
 
     auto ident = [&](const std::string& name) -> TExprPtr {
@@ -1764,10 +1765,18 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
         NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(loopBody))));
 
     auto funBody = NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(bodyStmts));
-    auto funDecl = NQumir::MakeIntrusive<TFunDecl>(loc, "<project>",
+    auto entry = NQumir::MakeIntrusive<TFunDecl>(loc, "project_entry",
         std::vector<TGenericParam>{},
         std::move(params), funBody, types.Make<TVoidType>());
-    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{funDecl});
+
+    // The stage entries of the kernel ABI: the library of kernel/state/project.oz
+    // runs them, calling project_entry through the slot create fills.
+    std::vector<TExprPtr> program{std::move(entry)};
+    std::vector<TExprPtr> slots{NOz::Unary("fnptr"_op, NOz::Ident("project_entry"))};
+    for (auto& stageEntry : GenStageEntriesAst(types, "project", std::move(slots))) {
+        program.push_back(std::move(stageEntry));
+    }
+    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(program));
 }
 
 TAggReducerLayout BuildAggReducerLayout(

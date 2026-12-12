@@ -76,7 +76,7 @@ struct TExecutionContext {
     // Lazy interpreter state belongs to the worker, independently of the
     // task's heap. Migrating tasks reuse prepared code on their next worker.
     std::shared_ptr<TVmExecutionState> Vm;
-    // Set by TRowErrorDeferral for the kernel calls it encloses.
+    // Set by BeginRowErrorDeferral for the kernel calls until EndRowErrorDeferral.
     bool DeferRowErrors = false;
     bool RowErrorDeferred = false;
     // The running task's counters when the query is instrumented, set by
@@ -99,23 +99,12 @@ TExecutionContext& ExecutionContext();
 // call defers row errors: the failure is recorded and the function returns any value.
 bool DeferRowError() noexcept;
 
-// Defers the row errors of the kernel calls in its scope, for an operator that
-// evaluates rows it may not output. Without an execution context errors stay eager.
-class TRowErrorDeferral {
-public:
-    TRowErrorDeferral() noexcept;
-    ~TRowErrorDeferral();
-    TRowErrorDeferral(const TRowErrorDeferral&) = delete;
-    TRowErrorDeferral& operator=(const TRowErrorDeferral&) = delete;
-
-    // Whether a row failed in the scope so far.
-    bool Deferred() const noexcept;
-
-private:
-    TExecutionContext* Context_;
-    bool PreviousDefer_ = false;
-    bool PreviousDeferred_ = false;
-};
+// Defers the row errors of the kernel calls until the matching End, for an operator that
+// evaluates rows it may not output. The state it returns holds the flags to restore.
+// Without an execution context errors stay eager.
+int64_t BeginRowErrorDeferral() noexcept;
+// Restores the flags of Begin; true when a row failed in between.
+bool EndRowErrorDeferral(int64_t saved) noexcept;
 
 class TTaskExecutionGuard {
 public:

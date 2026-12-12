@@ -279,12 +279,8 @@
                     (cast (+ (cast data i64) (index offsets i)) <ptr u8>))
                   (var src =
                     (cast (+ (cast (field src_col Data) i64) begin) <ptr u8>))
-                  (var b i64)
-                  (= b (: 0 i64))
-                  (while (< b len)
-                    (block
-                      (= dst [b] (index src b))
-                      (= b (+ b (: 1 i64)))))))))
+                  (var copied i64)
+                  (= copied (call qdb_string_copy_bytes dst src len))))))
           (call qdb_bitmap_set_valid mask i valid)
           (= i (+ i (: 1 i64)))))
 )))

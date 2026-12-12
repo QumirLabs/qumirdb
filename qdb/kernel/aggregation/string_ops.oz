@@ -41,18 +41,6 @@
         (block (= result (: 1 i64))))
       (return result)))
 
-  (fun qdb_string_copy_bytes ((var destination <ptr u8>)
-                              (var source <ptr u8>)
-                              (var size i64)) -> i64
-    (block
-      (var index i64)
-      (= index (: 0 i64))
-      (while (< index size)
-        (block
-          (= destination [index] (index source index))
-          (= index (+ index (: 1 i64)))))
-      (return size)))
-
   (fun qdb_string_hash ((var value StringView)) -> i64
     (block
       (return (call qdb_string_hash_bytes

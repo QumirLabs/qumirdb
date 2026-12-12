@@ -252,7 +252,9 @@ constexpr const char* CacheSchemaVersion = "v1";
 // qdb_rowset_init nulls the buffers of the owner record until qdb_rowset_own sets them.
 // filter.oz decodes its words once, at create (FilterState.Kept, Indices).
 // state/sum_runs.oz runs the partial sums over adjacent keys; their entry is sum_runs_entry.
-constexpr const char* KernelLibVersion = "83";
+// state/project.oz runs the project stage; qumirdb.oz gains qdb_row_errors_begin/end and
+// qdb_string_copy_bytes.
+constexpr const char* KernelLibVersion = "84";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -2245,7 +2247,7 @@ TGeneratedKernel TKernelCompiler::CompileFilter(
     return kernel;
 }
 
-TKernelCompiler::TProjectDispatch TKernelCompiler::CompileProject(
+TGeneratedKernel TKernelCompiler::CompileProject(
     const NKernel::TOperatorKernelSpec& spec)
 {
     auto& types = *Types_;
@@ -2293,32 +2295,16 @@ TKernelCompiler::TProjectDispatch TKernelCompiler::CompileProject(
     }
     PrintKernelAst(Diagnostics_, "project", kernelAst);
 
-    auto kernel = EmitKernel(
-        "project", {"<project>"}, std::move(kernelAst));
+    std::vector<TExprPtr> program;
+    AppendKernelLibrary(*Annotation_.Modules, program, "state", "project.oz", "CompileProject");
+    for (auto& stmt : TMaybeNode<TBlockExpr>(kernelAst).Cast()->Stmts) {
+        program.push_back(std::move(stmt));
+    }
+    auto kernel = EmitKernel("project", {"project_create", "project_execute"},
+        NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(program)));
     FinishKernelDiagnostics(Diagnostics_);
 
-    auto dispatch = BindProject(kernel.Slot, RuntimeContext_);
-    dispatch.Kernel = kernel.Index;
-    return dispatch;
-}
-
-TKernelCompiler::TProjectDispatch BindProject(
-    std::shared_ptr<TKernelSlot> slot,
-    std::shared_ptr<TRuntimeContext> runtime)
-{
-    return {
-        .Slot = std::move(slot),
-        .Runtime = std::move(runtime),
-    };
-}
-
-void TKernelCompiler::TProjectDispatch::operator()(
-    TRowSet* in, void** outBuffers, void* arena, const uint8_t* inputSelection) const
-{
-    using TProjectFn = void(*)(void*, void**, void*, void**, const uint8_t*);
-    Slot->Call<TProjectFn>(0,
-        in, outBuffers, arena,
-        Runtime ? Runtime->Regexes.Handles() : nullptr, inputSelection);
+    return kernel;
 }
 
 TKernelCompiler::TSortRadixCompositeDispatch TKernelCompiler::CompileRadixSortComposite(
