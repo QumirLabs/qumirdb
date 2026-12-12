@@ -262,7 +262,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // qumirdb.oz gains qdb_alloc_zeroed, which replaces the zeroing allocators of project.oz and join.oz.
 // state/aggregate.oz runs the plain, grouping-sets and partial aggregates over their table programs.
 // qumirdb.oz gains qdb_kernel_prefer_input; state/join.oz asks with it while it builds both sides.
-constexpr const char* KernelLibVersion = "90";
+// heap.oz and radix.oz lose the functions only tests called; sort_strings.oz and top_sort.oz go.
+constexpr const char* KernelLibVersion = "92";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
