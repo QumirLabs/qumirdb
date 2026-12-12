@@ -982,6 +982,58 @@ NQumir::NAst::TExprPtr BuildNullableStruct(
     return NQumir::MakeIntrusive<TCastExpr>(loc, structLit, MakeNullableType(types, valueType));
 }
 
+namespace {
+
+// The types the stage entries and the filter's row entry share.
+struct TStageTypes {
+    NQumir::NAst::TTypePtr PtrU8;
+    NQumir::NAst::TTypePtr RowSet;
+    NQumir::NAst::TTypePtr RowSetRef;
+};
+
+TStageTypes StageTypes(NQumir::NAst::TTypeFactory& types)
+{
+    auto rowSet = NQumir::NRegistry::QumirDbNamedType(types, "TRowSet");
+    return {
+        .PtrU8 = types.MakePointer(types.MakeInteger(NQumir::NAst::TIntegerType::U8)),
+        .RowSet = rowSet,
+        .RowSetRef = types.MakeReference(rowSet),
+    };
+}
+
+} // namespace
+
+std::vector<NQumir::NAst::TExprPtr> GenStageEntriesAst(
+    NQumir::NAst::TTypeFactory& types,
+    const std::string& op,
+    std::vector<NQumir::NAst::TExprPtr> slots)
+{
+    using namespace NQumir::NAst;
+    auto i64Type = types.MakeInteger();
+    const auto stage = StageTypes(types);
+    std::vector<TExprPtr> createArgs{NOz::Ident("params")};
+    createArgs.insert(createArgs.end(),
+        std::make_move_iterator(slots.begin()), std::make_move_iterator(slots.end()));
+    NOz::TFunBuilder create(op + "_create");
+    create
+        .Param("params", types.MakePointer(NQumir::NRegistry::QumirDbNamedType(types, "KernelParams")))
+        .Return(stage.PtrU8)
+        .Stmt(NOz::Return(NOz::Call("qdb_" + op + "_create", std::move(createArgs))));
+    NOz::TFunBuilder execute(op + "_execute");
+    execute
+        .Param("state", stage.PtrU8)
+        .Param("port", i64Type)
+        .Param("input", types.MakePointer(stage.RowSet))
+        .Param("output", stage.RowSetRef)
+        .Return(i64Type)
+        .Stmt(NOz::Return(NOz::Call("qdb_" + op + "_execute", {
+            NOz::Ident("state"), NOz::Ident("port"), NOz::Ident("input"), NOz::Ident("output")})));
+    std::vector<TExprPtr> entries;
+    entries.push_back(std::move(create).Build());
+    entries.push_back(std::move(execute).Build());
+    return entries;
+}
+
 // Kernel takes (ref TRowSet) directly. Column data pointers are extracted via
 // TRowSet.Columns[colIdx].Data with a two-step cast: <ptr i8> -> i64 -> <ptr T>.
 NQumir::NAst::TExprPtr GenFilterKernelAst(
@@ -1011,8 +1063,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
 
     BindColumnRefs(types, predicate, values);
 
-    // Single param: (var rowSet <ref TRowSet>) - raw struct type, no TNamedType wrapper
-    auto rowSetRefType = types.MakeReference(rowSetType);
+    const auto stage = StageTypes(types);
 
     std::vector<TExprPtr> bodyStmts;
     auto identRowSet = NOz::Ident("rowSet");
@@ -1025,9 +1076,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     bodyStmts.push_back(NOz::Var("n", types.MakeInteger()));
     bodyStmts.push_back(NOz::Assign("n", fieldOf("RowCount")));
 
-    auto ptrU8Type = types.MakePointer(
-        types.MakeInteger(TIntegerType::U8));
-    bodyStmts.push_back(NOz::Var("__input_selection__", ptrU8Type));
+    bodyStmts.push_back(NOz::Var("__input_selection__", stage.PtrU8));
     bodyStmts.push_back(NOz::Assign("__input_selection__", fieldOf("Selection")));
 
     auto ptrColumnType = ColumnPointerType(types, columnType, rowSetType);
@@ -1147,39 +1196,23 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
         types.MakeInteger(TIntegerType::I8));
     auto ptrPtrI8Type = types.MakePointer(ptrI8Type);
     auto builder = NOz::TFunBuilder("filter_entry")
-        .Param("rowSet", rowSetRefType)
-        .Param("selection", ptrU8Type)
+        .Param("rowSet", stage.RowSetRef)
+        .Param("selection", stage.PtrU8)
         .Param("__arena__", ptrI8Type)
         .Param("__regexes__", ptrPtrI8Type)
         .Return(types.Make<TVoidType>());
     for (auto& stmt : bodyStmts) {
         builder.Stmt(std::move(stmt));
     }
-    auto rows = std::move(builder).Build();
+    std::vector<TExprPtr> program{std::move(builder).Build()};
 
-    // The stage entries of the kernel ABI: the library of kernel/state/filter.oz
-    // runs them, calling filter_entry through the slot create fills.
-    auto i64Type = types.MakeInteger();
-    auto paramsType = types.MakePointer(
-        NQumir::NRegistry::QumirDbNamedType(types, "KernelParams"));
-    NOz::TFunBuilder create("filter_create");
-    create
-        .Param("params", paramsType)
-        .Return(ptrU8Type)
-        .Stmt(NOz::Return(NOz::Call("qdb_filter_create", {
-            NOz::Ident("params"), NOz::Unary("fnptr"_op, NOz::Ident("filter_entry"))})));
-    NOz::TFunBuilder execute("filter_execute");
-    execute
-        .Param("state", ptrU8Type)
-        .Param("port", i64Type)
-        .Param("input", types.MakePointer(rowSetType))
-        .Param("output", rowSetRefType)
-        .Return(i64Type)
-        .Stmt(NOz::Return(NOz::Call("qdb_filter_execute", {
-            NOz::Ident("state"), NOz::Ident("port"), NOz::Ident("input"), NOz::Ident("output")})));
-
-    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{
-        std::move(rows), std::move(create).Build(), std::move(execute).Build()});
+    // The library of kernel/state/filter.oz runs the stage entries, calling
+    // filter_entry through the slot create fills.
+    std::vector<TExprPtr> slots{NOz::Unary("fnptr"_op, NOz::Ident("filter_entry"))};
+    for (auto& entry : GenStageEntriesAst(types, "filter", std::move(slots))) {
+        program.push_back(std::move(entry));
+    }
+    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(program));
 }
 
 namespace {
