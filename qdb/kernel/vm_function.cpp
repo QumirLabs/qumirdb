@@ -100,6 +100,7 @@ std::expected<TExprPtr, std::string> TransformWithResolver(
     NQumir::NSemantics::TNameResolver& resolver,
     TExprPtr module,
     const std::vector<std::string>& roots,
+    NQumir::NIR::TTypeTable* layout,
     bool runDefiniteAssignment = true)
 {
     auto composed = NQumir::NFrontend::LoadAndCompose(
@@ -115,7 +116,8 @@ std::expected<TExprPtr, std::string> TransformWithResolver(
         return std::unexpected(error->ToString());
     }
     if (auto transformed = NQumir::NTransform::Pipeline(
-            composed->Ast, resolver, {.RunDefiniteAssignment = runDefiniteAssignment});
+            composed->Ast, resolver,
+            {.RunDefiniteAssignment = runDefiniteAssignment, .Layout = layout});
         !transformed)
     {
         return std::unexpected(transformed.error().ToString());
@@ -136,8 +138,10 @@ std::expected<TExprPtr, std::string> TVmFrontendContext::Transform(
     resolver.RegisterModule(Impl_->System.get());
     resolver.RegisterModule(Impl_->Builtins.get());
     (void)resolver.ImportModule(Impl_->Builtins->Name());
+    // Only typed, never lowered: the host's layout folds builtin::sizeof.
+    NQumir::NIR::TTypeTable layout;
     return TransformWithResolver(
-        Impl_->Loader, Impl_->Pragmas, resolver, std::move(module), {});
+        Impl_->Loader, Impl_->Pragmas, resolver, std::move(module), {}, &layout);
 }
 
 std::expected<void, std::string> TVmFrontendContext::Lower(
@@ -158,7 +162,8 @@ std::expected<void, std::string> TVmFrontendContext::Lower(
     (void)resolver.ImportModule(Impl_->Builtins->Name());
     auto transformed = TransformWithResolver(
         Impl_->Loader, Impl_->Pragmas, resolver, std::move(module),
-        entries ? *entries : std::vector<std::string>{}, /*runDefiniteAssignment=*/false);
+        entries ? *entries : std::vector<std::string>{}, &output.Types,
+        /*runDefiniteAssignment=*/false);
     if (!transformed) {
         return std::unexpected(transformed.error());
     }

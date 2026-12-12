@@ -137,11 +137,6 @@
   (fun qdb_alloc ((var size i64)) -> <ptr i8> (attrs extern) (block))
   (fun qdb_free ((var ptr <ptr i8>)) -> void (attrs extern) (block))
 
-  ;; The native sizes of the host's structs, which hold them on every target: oz
-  ;; has no sizeof, the static_asserts in qdb/io/io.h guard them.
-  (fun qdb_column_size () -> i64 (block (return 56)))
-  (fun qdb_rowset_size () -> i64 (block (return 64)))
-
   ;; The statuses of a stage kernel's execute (EKernelStatus, qdb/kernel/generated.h).
   (fun qdb_kernel_need_input ((var port i64)) -> i64 (block (return port)))
   (fun qdb_kernel_has_output () -> i64 (block (return -2)))

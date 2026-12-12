@@ -22,14 +22,12 @@
     (Params <ptr KernelParams>)
     (Entry <fnptr void (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>>)>)>)
 
-  ;; The native size of FilterState, which holds it on every target: oz has no sizeof.
-  (fun qdb_filter_state_size () -> i64 (block (return 16)))
-
   (fun qdb_filter_create
        ((var params <ptr KernelParams>)
         (var entry <fnptr void (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>>)>)) -> <ptr u8>
     (block
-      (var state = (cast (call qdb_alloc (call qdb_filter_state_size)) <ptr FilterState>))
+      (var state = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr FilterState>)))
+                         <ptr FilterState>))
       (= state [0] (: (struct ((Params params) (Entry entry))) FilterState))
       (return (cast state <ptr u8>))))
 
@@ -68,7 +66,9 @@
       (var column_count = (field (index input 0) ColumnCount))
       (if (>= kept 0)
         (block
-          (var narrowed = (cast (call qdb_alloc (* (+ kept 1) (call qdb_column_size))) <ptr TColumn>))
+          (var narrowed =
+            (cast (call qdb_alloc (* (+ kept 1) (call builtin::sizeof (cast 0 <ptr TColumn>))))
+                  <ptr TColumn>))
           (var i = 0)
           (while (< i kept)
             (block
@@ -92,7 +92,8 @@
 
       ;; The view takes its input once the entry point has run: the host's
       ;; release of input becomes a no-op.
-      (var taken = (cast (call qdb_alloc (call qdb_rowset_size)) <ptr TRowSet>))
+      (var taken = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr TRowSet>)))
+                         <ptr TRowSet>))
       (= taken [0] (index input 0))
       (field_assign (index input 0) Destroy (cast 0 <ptr i64>))
       (= owners [(+ buffers 1)] 1)
