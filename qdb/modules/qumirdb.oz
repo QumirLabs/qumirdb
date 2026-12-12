@@ -279,6 +279,18 @@
   (fun qdb_observe_released ((var batch <ptr TRowSet>) (var input i64)) -> void
     (attrs extern) (block))
 
+  ;; Zeroed bytes, rounded up to whole words so the last byte is zeroed too.
+  (fun qdb_alloc_zeroed ((var bytes i64)) -> <ptr i8>
+    (block
+      (var words = (>> (+ bytes 7) 3))
+      (var memory = (cast (call qdb_alloc (* words 8)) <ptr i64>))
+      (var i = 0)
+      (while (< i words)
+        (block
+          (= memory [i] 0)
+          (= i (+ i 1))))
+      (return (cast memory <ptr i8>))))
+
   ;; realloc implemented in Oz on top of qdb_alloc/qdb_free: the caller passes
   ;; the number of live bytes to preserve (old_size), so we copy only that much
   ;; instead of the whole old allocation. Word-copy the 8-byte-aligned bulk, then

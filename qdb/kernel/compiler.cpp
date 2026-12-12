@@ -257,7 +257,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // The window stage runs on kernel/state/window.oz; its run and top entries are slots.
 // qumirdb.oz gains qdb_rowset_free, which fails on a rowset with taken inputs (qdb_kernel_fail).
 // state/join.oz drives the hash join; join_mark.oz goes.
-constexpr const char* KernelLibVersion = "87";
+// qumirdb.oz gains qdb_alloc_zeroed, which replaces the zeroing allocators of project.oz and join.oz.
+constexpr const char* KernelLibVersion = "88";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
