@@ -215,7 +215,7 @@ void WriteSnapshot(std::ostream& out, const TStageSnapshot& value) {
 } // namespace
 
 ETaskResult ExecuteTask(TTaskNode& node, TExecutionContext& context) {
-    TTaskExecutionGuard guard(context, node.ExecutionSlot);
+    TTaskExecutionGuard guard(context, node.ExecutionSlot, node.Instrumentation.get());
     if (!node.Instrumentation) {
         return node.Task->Execute();
     }

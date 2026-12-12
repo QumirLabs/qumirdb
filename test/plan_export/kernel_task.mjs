@@ -248,6 +248,39 @@ async function keepAndFail(context) {
   assert.equal(releasedCount(batches), batches.length);
 }
 
+// The kernel reports what it keeps and the table it builds through the env; the
+// filter stage's counters show them.
+async function observes(context) {
+  const instrumented = { operatorInstrumentation: true };
+  const { test, tables, exec } = await filterProject(context, instrumented);
+  const result = await runExecWithKernel(context, exec, tables, (execute, { env }) =>
+    (state, port, input, output) => {
+      if (Number(input) === 0) {
+        if (Number(port) === 0) {
+          env.qdb_observe_hash_released(0n);
+        }
+        return execute(state, port, input, output);
+      }
+      const kept = env.qdb_kernel_keep(input);
+      env.qdb_observe_retained(kept, 0n);
+      env.qdb_observe_build_table(0n, 3n, 8n, 100n);
+      const status = execute(state, port, kept, output);
+      env.qdb_observe_released(kept, 0n);
+      env.qdb_kernel_forget(kept);
+      return status;
+    }, { options: instrumented });
+  checkResult(test, exec, result);
+  const node = exec.nodes.find(stage => stage.kind === 'kernel' && stage.label.startsWith('filter '));
+  const filter = result.operator_instrumentation.stages.find(
+    stage => stage.stage_id === (node.stageId ?? node.id));
+  assert.equal(filter.groups, 3);
+  assert.equal(filter.hash_capacity, 8);
+  assert.equal(filter.hash_memory_peak_bytes, 100);
+  assert.equal(filter.retained_input_bytes, 0);
+  assert.ok(filter.retained_input_peak_bytes > 0);
+  assert.equal(filter.build_memory_peak_bytes, filter.retained_input_peak_bytes + 100);
+}
+
 export function tests(context) {
   return [
     { name: 'kernel-task/has-output', run: () => hasOutput(context) },
@@ -257,5 +290,6 @@ export function tests(context) {
     { name: 'kernel-task/keep-give-back', run: () => keepAndGiveBack(context) },
     { name: 'kernel-task/keep-take', run: () => keepAndTake(context) },
     { name: 'kernel-task/keep-fail', run: () => keepAndFail(context) },
+    { name: 'kernel-task/observes', run: () => observes(context) },
   ];
 }

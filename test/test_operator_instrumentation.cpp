@@ -556,6 +556,76 @@ TEST(OperatorInstrumentation, ShuffleAccountsTheBuffersOfItsOpenOutputs) {
     }
 }
 
+namespace {
+
+TRowSet* ObservingKernelBatch = nullptr;
+
+void* ObservingKernelCreate(const TKernelParams* params) {
+    return const_cast<TKernelParams*>(params);
+}
+
+// Keeps its batch while it builds a table of three keys, then drops both.
+int64_t ObservingKernelExecute(void*, int64_t port, TRowSet* input, TRowSet*) {
+    if (port == KernelNoInput) {
+        return KernelNeedInput;
+    }
+    if (input) {
+        ObservingKernelBatch = qdb_kernel_keep(input);
+        qdb_observe_retained(ObservingKernelBatch, 0);
+        qdb_observe_build_table(0, 3, 8, 100);
+        return KernelNeedInput;
+    }
+    qdb_observe_hash_released(0);
+    qdb_observe_released(ObservingKernelBatch, 0);
+    qdb_kernel_release(ObservingKernelBatch);
+    return KernelFinished;
+}
+
+} // namespace
+
+TEST(OperatorInstrumentation, KernelsReportToTheCountersOfTheirTask) {
+    std::array<int64_t, 4> values{1, 2, 3, 4};
+    TColumn column{.Data = reinterpret_cast<char*>(values.data())};
+    TOneToOneConnection input(1);
+    TOneToOneConnection output(1);
+    auto slot = std::make_shared<TKernelSlot>();
+    slot->Fns = {
+        reinterpret_cast<void*>(&ObservingKernelCreate),
+        reinterpret_cast<void*>(&ObservingKernelExecute),
+    };
+    TKernelTask task(
+        std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
+        {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
+    TTaskNode node;
+    node.Task = &task;
+    node.Instrumentation = std::make_unique<TOperatorInstrumentation>();
+    node.Instrumentation->Kernel = MeasurementKernel();
+    auto schema = TestTypes().MakeStruct(std::vector<std::pair<std::string, TTypePtr>>{
+        {"v", TestTypes().MakeInteger()}});
+    std::unordered_map<const IConnection*, TTypePtr> types{{&input, schema}, {&output, schema}};
+    TTaskInstrumentationSetup setup(node, types);
+    task.ConfigureInstrumentation(setup);
+    ASSERT_TRUE(input.Push(0, TRowSet{.Columns = &column, .ColumnCount = 1, .RowCount = 4, .RefCount = 1}));
+    input.Finish(0);
+    TExecutionState state(1);
+    TExecutionContext context{.State = &state};
+
+    EXPECT_EQ(ExecuteTask(node, context), ETaskResult::OK);
+    EXPECT_EQ(ExecuteTask(node, context), ETaskResult::OK);
+    const auto& counters = *node.Instrumentation;
+    EXPECT_EQ(counters.RetainedInputBytes, 32u);
+    EXPECT_EQ(counters.Groups, 3u);
+    EXPECT_EQ(counters.HashCapacity, 8u);
+    EXPECT_EQ(ExecuteTask(node, context), ETaskResult::FINISHED);
+    EXPECT_EQ(counters.RetainedInputBytes, 0u);
+    EXPECT_EQ(counters.RetainedInputPeakBytes, 32u);
+    EXPECT_EQ(counters.HashMemoryPeakBytes, 100u);
+    EXPECT_EQ(counters.BuildMemoryPeakBytes, 132u);
+    // Outside its task a kernel reports to no one.
+    qdb_observe_build_table(0, 5, 16, 1000);
+    EXPECT_EQ(counters.Groups, 3u);
+}
+
 TEST(OperatorInstrumentation, ThreadCpuExcludesSleepingAndSurvivesWorkerMigration) {
     class TSleepTask final : public ITask {
     public:

@@ -49,6 +49,8 @@ struct TOperatorInstrumentation {
     uint64_t InputPayloadBytes(const TRowSet& rowSet, size_t input) const;
     void SetRetainedInputBytes(uint64_t bytes);
     void RetainInput(const TRowSet& rowSet, size_t input, bool append = true);
+    // A retained batch of `input` was given back.
+    void ReleaseInput(const TRowSet& rowSet, size_t input);
 
     // `side` numbers the hash tables of the operator: the sides of a join, or
     // the sets of a grouping-sets aggregate.

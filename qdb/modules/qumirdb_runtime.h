@@ -61,6 +61,14 @@ NQdb::TRowSet* qdb_kernel_keep(NQdb::TRowSet* input);
 void qdb_kernel_release(NQdb::TRowSet* kept);
 void qdb_kernel_forget(NQdb::TRowSet* kept);
 
+// The running task's operator instrumentation (exec/instrumentation/operator.h);
+// no-ops when the query is not instrumented.
+void qdb_observe_hash(void* table, int64_t side, int64_t join, const int64_t* stringBuffers, int64_t stringCount);
+void qdb_observe_hash_released(int64_t side);
+void qdb_observe_build_table(int64_t side, int64_t keys, int64_t capacity, int64_t bytes);
+void qdb_observe_retained(const NQdb::TRowSet* batch, int64_t input);
+void qdb_observe_released(const NQdb::TRowSet* batch, int64_t input);
+
 int64_t qdb_filter_string_compare(
     const uint8_t* left, int64_t leftSize,
     const uint8_t* right, int64_t rightSize);

@@ -1539,10 +1539,22 @@ function createQdbEnv(getMemory, holder) {
     qdb_alloc: (size) => toWasmPtr(alloc(size)),
     qdb_free: (ptr) => holder.arena.free(Number(ptr)),
 
-    // The running KernelTask (KernelTask.pinned): the inputs it keeps.
+    // The running KernelTask (KernelTask.pinned): the inputs it keeps, and its
+    // counters when the query is instrumented.
     qdb_kernel_keep: (input) => toWasmPtr(runningTask('qdb_kernel_keep').keep(Number(input))),
     qdb_kernel_release: (kept) => runningTask('qdb_kernel_release').release(Number(kept)),
     qdb_kernel_forget: (kept) => runningTask('qdb_kernel_forget').forget(Number(kept)),
+    qdb_observe_hash: (table, side, join, buffers, count) => holder.task?.instrumentation?.hash(
+      Number(table), Number(side), Number(join) !== 0, Number(buffers), Number(count)),
+    qdb_observe_hash_released: (side) =>
+      holder.task?.instrumentation?.hashReleased(Number(side)),
+    qdb_observe_build_table: (side, keys, capacity, bytes) =>
+      holder.task?.instrumentation?.buildTable(
+        Number(side), Number(keys), Number(capacity), Number(bytes)),
+    qdb_observe_retained: (batch, input) =>
+      holder.task?.instrumentation?.retainAt(Number(batch), Number(input)),
+    qdb_observe_released: (batch, input) =>
+      holder.task?.instrumentation?.releaseAt(Number(batch), Number(input)),
 
     // builtin::memcmp is declared as an external symbol rather than lowered to
     // an LLVM intrinsic, so wasm imports it. Returns i32, not i64.
@@ -3567,8 +3579,8 @@ class KernelTask {
     shared.lentInputCount ||= 0;
   }
 
-  // Runs a kernel call with this task pinned for the kernel's qdb_kernel_*
-  // imports, as the execution context pins it natively.
+  // Runs a kernel call with this task pinned for the kernel's qdb_kernel_* and
+  // qdb_observe_* imports, as the execution context pins it natively.
   pinned(kernel, call) {
     const holder = kernel.holder;
     const previous = holder.task;
@@ -4886,6 +4898,10 @@ function taskNodeForStage(stage, layout, readSourceBatches, onProgress, shared) 
   throw new Error(`unsupported exec stage: ${stage.kind}`);
 }
 
+function sumOf(values) {
+  return values.reduce((total, value) => total + value, 0);
+}
+
 class OperatorInstrumentation {
   constructor(stage, shared, layout, kernels) {
     this.stage = stage;
@@ -4924,7 +4940,15 @@ class OperatorInstrumentation {
     const wasm = wasmRowSetForSelection(rowSet.batch, rowSet.selection);
     const marshalled = wasm ? null : marshalRowSet(this.shared.arena, this.layout,
       rowSet.batch.columns, rowSet.batch.rowCount, false, rowSet.selection);
-    let pointer = wasm ? wasm.rowsetPtr : marshalled.rowsetPtr;
+    try {
+      return this.measureAt(wasm ? wasm.rowsetPtr : marshalled.rowsetPtr, widths, allRows);
+    } finally {
+      if (marshalled) freeMarshalledRowSet(this.shared.arena, this.layout, marshalled.rowsetPtr);
+    }
+  }
+
+  // Rows and payload bytes of the TRowSet at pointer.
+  measureAt(pointer, widths, allRows = false) {
     let descriptor = 0;
     if (allRows) {
       descriptor = this.shared.arena.alloc(this.layout.rowset.size, 8);
@@ -4943,7 +4967,6 @@ class OperatorInstrumentation {
     } finally {
       this.shared.arena.free(widthPtr);
       if (descriptor) this.shared.arena.free(descriptor);
-      if (marshalled) freeMarshalledRowSet(this.shared.arena, this.layout, marshalled.rowsetPtr);
     }
   }
 
@@ -4963,21 +4986,37 @@ class OperatorInstrumentation {
 
   retain(rowSet, input, append = true) {
     const [, bytes] = this.measure(rowSet, this.inputWidths[input], true);
-    this.retainedBytes = append ? this.retainedBytes + bytes : bytes;
+    this.setRetained(append ? this.retainedBytes + bytes : bytes);
+  }
+
+  // qdb_observe_retained and qdb_observe_released: a batch of `input` that a
+  // kernel keeps, by its descriptor.
+  retainAt(pointer, input) {
+    const [, bytes] = this.measureAt(pointer, this.inputWidths[input], true);
+    this.setRetained(this.retainedBytes + bytes);
+  }
+
+  releaseAt(pointer, input) {
+    const [, bytes] = this.measureAt(pointer, this.inputWidths[input], true);
+    this.setRetained(this.retainedBytes - bytes);
+  }
+
+  setRetained(bytes) {
+    this.retainedBytes = bytes;
     this.hasBuildMemory = true;
-    this.retainedPeak = Math.max(this.retainedPeak, this.retainedBytes);
-    this.buildMemory = Math.max(this.buildMemory, this.retainedBytes + this.sideBytes[0] + this.sideBytes[1]);
+    this.retainedPeak = Math.max(this.retainedPeak, bytes);
+    this.buildMemory = Math.max(this.buildMemory, bytes + sumOf(this.sideBytes));
   }
 
   releaseRetained() {
     this.retainedBytes = 0;
   }
 
-  hash(table, side, join) {
+  hash(table, side, join, stringBuffers = this.stringBuffers,
+      stringCount = this.stage.instrumentationStringBuffers?.length || 0) {
     this.hasBuildMemory = true;
     this.kernels.hash(toWasmPtr(table), join ? 1n : 0n,
-      toWasmPtr(this.stringBuffers), BigInt(this.stage.instrumentationStringBuffers?.length || 0),
-      toWasmPtr(this.scratch));
+      toWasmPtr(stringBuffers), BigInt(stringCount), toWasmPtr(this.scratch));
     const view = this.shared.arena.view();
     const groups = Number(view.getBigInt64(this.scratch, true));
     const capacity = Number(view.getBigInt64(this.scratch + 8, true));
@@ -4989,10 +5028,33 @@ class OperatorInstrumentation {
     this.previous[side] = capacity;
     this.sideGroups[side] = groups;
     this.sideBytes[side] = bytes;
-    this.groups = this.sideGroups[0] + this.sideGroups[1];
-    this.capacity = this.previous[0] + this.previous[1];
-    this.memory = Math.max(this.memory || 0, this.sideBytes[0] + this.sideBytes[1]);
-    this.buildMemory = Math.max(this.buildMemory, this.retainedBytes + this.sideBytes[0] + this.sideBytes[1]);
+    this.update();
+  }
+
+  // qdb_observe_build_table: a join's row table, as ObserveBuildTable natively.
+  buildTable(side, keys, capacity, bytes) {
+    this.hasBuildMemory = true;
+    this.growths ??= 0;
+    this.previous[side] = capacity;
+    this.sideGroups[side] = keys;
+    this.sideBytes[side] = bytes;
+    this.update();
+  }
+
+  // qdb_observe_hash_released: the table of `side` is gone.
+  hashReleased(side) {
+    if (side < this.sideBytes.length) {
+      this.sideBytes[side] = 0;
+      this.update();
+    }
+  }
+
+  update() {
+    const memory = sumOf(this.sideBytes);
+    this.groups = sumOf(this.sideGroups);
+    this.capacity = sumOf(this.previous);
+    this.memory = Math.max(this.memory || 0, memory);
+    this.buildMemory = Math.max(this.buildMemory, this.retainedBytes + memory);
   }
 
   snapshot(node) {

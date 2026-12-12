@@ -228,6 +228,22 @@
   (fun qdb_kernel_release ((var kept <ptr TRowSet>)) -> void (attrs extern) (block))
   (fun qdb_kernel_forget ((var kept <ptr TRowSet>)) -> void (attrs extern) (block))
 
+  ;; The running task's operator instrumentation (EXPLAIN ANALYZE); no-ops when
+  ;; the query is not instrumented. `side` numbers the operator's hash tables,
+  ;; `input` its input ports; join is 1 for a join table.
+  (fun qdb_observe_hash
+       ((var table <ptr HashTable>) (var side i64) (var join i64)
+        (var string_buffers <ptr i64>) (var string_count i64)) -> void
+    (attrs extern) (block))
+  (fun qdb_observe_hash_released ((var side i64)) -> void (attrs extern) (block))
+  (fun qdb_observe_build_table
+       ((var side i64) (var keys i64) (var capacity i64) (var bytes i64)) -> void
+    (attrs extern) (block))
+  (fun qdb_observe_retained ((var batch <ptr TRowSet>) (var input i64)) -> void
+    (attrs extern) (block))
+  (fun qdb_observe_released ((var batch <ptr TRowSet>) (var input i64)) -> void
+    (attrs extern) (block))
+
   ;; realloc implemented in Oz on top of qdb_alloc/qdb_free: the caller passes
   ;; the number of live bytes to preserve (old_size), so we copy only that much
   ;; instead of the whole old allocation. Word-copy the 8-byte-aligned bulk, then

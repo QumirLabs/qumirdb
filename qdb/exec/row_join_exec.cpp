@@ -199,10 +199,7 @@ void TRowJoinProcessor::ProbeBatch(TRowSet& batch) {
 
 void TRowJoinProcessor::UnretainProbe(const TRowSet& batch) {
     if (Instrumentation_) {
-        const size_t input = BuildSide_ == EJoinBuildSide::Left ? 1 : 0;
-        Instrumentation_->SetRetainedInputBytes(
-            Instrumentation_->RetainedInputBytes
-            - Instrumentation_->InputPayloadBytes(batch, input));
+        Instrumentation_->ReleaseInput(batch, BuildSide_ == EJoinBuildSide::Left ? 1 : 0);
     }
 }
 
