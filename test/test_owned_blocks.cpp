@@ -3,6 +3,8 @@
 #include <qdb/exec/kernel_rowset.h>
 #include <qdb/io/io.h>
 #include <qdb/kernel/execution_context.h>
+#include <qdb/kernel/finalize.h>
+#include <qdb/kernel/generated.h>
 #include <qdb/kernel/lib.h>
 #include <qdb/modules/qumirdb.h>
 #include <qdb/modules/qumirdb_runtime.h>
@@ -97,10 +99,8 @@ constexpr const char* ArenaAdapterTestSource = R"(
       (call qdb_rowset_free out))))
 )";
 
-std::unique_ptr<NQumir::TLLVMRunner> CompileOwnedBlocks(
-    const std::string& entryName,
-    void*& entry)
-{
+// The kernel library of the tests, with the test functions, as one program.
+NQumir::NAst::TExprPtr OwnedBlocksProgram() {
     std::vector<NQumir::NAst::TExprPtr> functions;
     for (const char* name : {
              "owned_arena_lifecycle.oz", "owned_blocks.oz"}) {
@@ -118,14 +118,25 @@ std::unique_ptr<NQumir::TLLVMRunner> CompileOwnedBlocks(
         return {};
     }
     functions.insert(functions.end(), adapter->begin(), adapter->end());
+    auto program = NQumir::MakeIntrusive<NQumir::NAst::TBlockExpr>(
+        NQumir::TLocation{}, std::move(functions));
+    NQdb::NTest::AddQumirDbUse(program);
+    return program;
+}
+
+std::unique_ptr<NQumir::TLLVMRunner> CompileOwnedBlocks(
+    const std::string& entryName,
+    void*& entry)
+{
+    auto program = OwnedBlocksProgram();
+    if (!program) {
+        return {};
+    }
     NQumir::TLLVMRunnerOptions options;
     options.CoreInput = true;
     options.NativeCode = true;
     NQdb::NTest::ConfigureQumirDbSourceModule(options);
     auto runner = std::make_unique<NQumir::TLLVMRunner>(options, nullptr, &NQdb::TestTypes());
-    auto program = NQumir::MakeIntrusive<NQumir::NAst::TBlockExpr>(
-        NQumir::TLocation{}, std::move(functions));
-    NQdb::NTest::AddQumirDbUse(program);
     std::string error;
     entry = runner->CompileKernelAst(program, entryName, &error);
     EXPECT_NE(entry, nullptr) << error;
@@ -313,26 +324,39 @@ TEST(OwnedBlocks, RowSetFreeReturnsItsBuffersToTheHeap) {
     EXPECT_EQ(heap.Bytes(), 0u);
 }
 
+// qdb_kernel_fail throws through the frames of every backend: a logic_error
+// natively, a runtime_error from the VM.
 TEST(OwnedBlocks, RowSetFreeFailsOnATakenInput) {
-    void* entry = nullptr;
-    auto runner = CompileOwnedBlocks("test_rowset_free_taken", entry);
-    ASSERT_NE(entry, nullptr);
-    NQdb::TKernelHeap heap;
-    NQdb::TKernelHeapScope scope(heap);
-    int destroyed = 0;
-    auto countDestroy = [](NQdb::TRowSet* rowSet) {
-        ++*static_cast<int*>(rowSet->Private);
-    };
-    NQdb::TRowSet input{.Destroy = countDestroy, .Private = &destroyed, .RefCount = 1};
-    NQdb::TRowSet out{};
-    EXPECT_THROW(
-        reinterpret_cast<void (*)(NQdb::TRowSet*, NQdb::TRowSet*)>(entry)(&out, &input),
-        std::logic_error);
-    EXPECT_EQ(destroyed, 0);
-    // The record is intact: the host's destroy still releases the input.
-    NQdb::DestroyKernelOwnedRowSet(&out);
-    EXPECT_EQ(destroyed, 1);
-    EXPECT_EQ(heap.Bytes(), 0u);
+    for (auto backend : {
+             NQdb::EKernelBackend::Llvm,
+#ifdef QUMIR_ENABLE_TPDE
+             NQdb::EKernelBackend::Tpde,
+#endif
+             NQdb::EKernelBackend::Vm}) {
+        SCOPED_TRACE(static_cast<int>(backend));
+        std::vector<NQdb::TGeneratedKernel> kernels(1);
+        kernels[0].Entrypoints = {"test_rowset_free_taken"};
+        kernels[0].Ast = OwnedBlocksProgram();
+        kernels[0].Slot = std::make_shared<NQdb::TKernelSlot>();
+        ASSERT_TRUE(kernels[0].Ast);
+        NQdb::FinalizeKernels(kernels, NQdb::SharedTestTypes(), NQdb::TestAnnotation(), backend);
+        NQdb::TKernelHeap heap;
+        NQdb::TKernelHeapScope scope(heap);
+        int destroyed = 0;
+        auto countDestroy = [](NQdb::TRowSet* rowSet) {
+            ++*static_cast<int*>(rowSet->Private);
+        };
+        NQdb::TRowSet input{.Destroy = countDestroy, .Private = &destroyed, .RefCount = 1};
+        NQdb::TRowSet out{};
+        EXPECT_THROW(
+            (kernels[0].Slot->Call<void (*)(NQdb::TRowSet*, NQdb::TRowSet*)>(0, &out, &input)),
+            std::exception);
+        EXPECT_EQ(destroyed, 0);
+        // The record is intact: the host's destroy still releases the input.
+        NQdb::DestroyKernelOwnedRowSet(&out);
+        EXPECT_EQ(destroyed, 1);
+        EXPECT_EQ(heap.Bytes(), 0u);
+    }
 }
 
 TEST(OwnedBlocks, HashTableUsesFormerScratchSlots) {

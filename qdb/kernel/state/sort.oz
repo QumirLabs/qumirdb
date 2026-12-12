@@ -161,6 +161,9 @@
       (var holds = (field s Kept))
       (= holds [batch] (: (struct ((Batch kept) (Rows n))) SortKept))
       (field_assign s Batches (+ batch 1))
+      ;; The radix counts and the row ids of a batch are 32-bit.
+      (if (> (+ (field s Rows) n) 4294967295)
+        (block (call qdb_kernel_fail "sort: more than 4294967295 rows")))
       (field_assign s Rows (+ (field s Rows) n))))
 
   ;; A top-sort merges each batch into the rows it keeps: through a heap when

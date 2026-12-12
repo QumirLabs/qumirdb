@@ -2988,11 +2988,6 @@ function finishCrossJoinState(state) {
   state.instrumentation?.releaseRetained();
 }
 
-function outputShapeFromRowSets(rowSets) {
-  const first = rowSets.find(rowSet => rowSet.batch.columns.length > 0);
-  return first ? shapeColumns(first.batch.columns) : [];
-}
-
 function emptyBatchForOutput(output) {
   return {
     rowCount: 0,
@@ -3055,11 +3050,9 @@ function runSortKernelRowSets(
   layout,
   rowSets,
   radixKeys,
-  limit,
-  outputShape = null,
+  output,
   top = null) {
   const arena = kernel.holder.arena;
-  const output = outputShape || outputShapeFromRowSets(rowSets);
 
   const n = selectedRowCount(rowSets);
   const keyCount = radixKeys.length;
@@ -3080,16 +3073,6 @@ function runSortKernelRowSets(
   }
 
   if (n === 0) {
-    for (const rowSet of releaseInputs) {
-      releaseWasmRowSet(rowSet);
-    }
-    store.freeMarshalled();
-    return emptyBatchForOutput(output);
-  }
-  const keep = (limit != null && limit < n)
-    ? Math.max(Number(limit), 0)
-    : n;
-  if (keep === 0) {
     for (const rowSet of releaseInputs) {
       releaseWasmRowSet(rowSet);
     }
@@ -3155,7 +3138,7 @@ function runSortKernelRowSets(
       toWasmPtr(nullsFirstsPtr),
       top ? 0 : 1,
       0n,
-      BigInt(top ? rows : keep),
+      BigInt(rows),
       toWasmPtr(outRowSetPtr)));
     if (out <= 0) {
       return emptyBatchForOutput(output);
@@ -3190,7 +3173,6 @@ function runWindowKernelRowSets(kernel, layout, rowSets, stage) {
       layout,
       rowSets,
       stage.radixKeys,
-      null,
       stage.output || [],
       top);
   } finally {
