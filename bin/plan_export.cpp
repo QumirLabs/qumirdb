@@ -2492,14 +2492,15 @@ struct TExecPlanCodec {
             case NQdb::EExecPlanNodeKind::Aggregate: {
                 auto* aggregate = static_cast<const NQdb::TAggregateOperator*>(
                     node.Operator);
+                const bool groupingSets = !aggregate->GroupingSets().empty();
                 const auto* ref = FindKernel(
-                    Kernels, node.StageId, "aggregate");
+                    Kernels, node.StageId, groupingSets ? "grouping-sets" : "aggregate");
                 if (!ref) {
                     Unsupported = UnsupportedExec(
                         "aggregate kernel was not generated");
                     return;
                 }
-                if (EmbedWasm && !HasEntrypointAt(*ref, 1)) {
+                if (EmbedWasm && !HasEntrypointAt(*ref, groupingSets ? 3 : 1)) {
                     Unsupported = UnsupportedExec(
                         "aggregate kernel failed to compile to wasm");
                     return;
@@ -2522,8 +2523,8 @@ struct TExecPlanCodec {
                     }
                     output.push_back(std::move(entry));
                 }
-                // Grouping sets still drive the table from JS (AggregateTask).
-                if (aggregate->GroupingSets().empty()) {
+                // Grouping sets drive one table from JS (AggregateTask).
+                if (!groupingSets) {
                     // The browser keeps every aggregate in the swiss table.
                     const NQdb::TAggregateTablePlan table{
                         .InitialCapacity = EstimateAggregateInitialCapacity(*aggregate, 1)};
@@ -2548,7 +2549,7 @@ struct TExecPlanCodec {
                     // aht_init needs a power-of-two capacity of at least 8;
                     // grouping sets have no useful estimate, so start there.
                     {"initialCapacity", int64_t{8}},
-                    {"entrypoints", EntrypointsJson(*ref)},
+                    {"entrypoints", EntrypointsJson(*ref, {{"dispatch", 2}, {"finalize", 3}})},
                     {"keyCount", static_cast<int64_t>(keyCount)},
                     {"output", std::move(output)},
                 };

@@ -2331,13 +2331,13 @@ function drainMaterializedBatch(
   return batch;
 }
 
-// Drive the table of a grouping-sets aggregate: aggregate_dispatch updates the
-// hash table; aggregate_finalize owns measure/finalize/output buffer allocation
+// Drive the table of a grouping-sets aggregate: the dispatch entry updates the
+// hash table; the finalize entry owns measure/finalize/output buffer allocation
 // and writes a complete TRowSet in linear memory. A plain aggregate is a kernel
 // stage (KernelTask).
 function createAggregateState(kernel, layout, stage, instrumentation = null) {
-  const dispatch = kernelExport(kernel, stage, 'aggregate_dispatch');
-  const finishRowSet = kernelExport(kernel, stage, 'aggregate_finalize');
+  const dispatch = kernelExport(kernel, stage, 'dispatch');
+  const finishRowSet = kernelExport(kernel, stage, 'finalize');
 
   const arena = kernel.holder.arena; // qdb_alloc draws from the shared bump pointer
 
@@ -4059,7 +4059,7 @@ class AggregateTask {
       if (!this.state) {
         if (!this.kernel) {
           this.kernel = await instantiateKernel(
-            stageEntrypoint(this.stage, 'aggregate_dispatch'), this.shared);
+            stageEntrypoint(this.stage, 'dispatch'), this.shared);
         }
         this.state = createAggregateState(this.kernel, this.layout, this.stage, this.instrumentation);
       }
@@ -4070,7 +4070,7 @@ class AggregateTask {
 
     if (!this.kernel) {
       this.kernel = await instantiateKernel(
-        stageEntrypoint(this.stage, 'aggregate_dispatch'), this.shared);
+        stageEntrypoint(this.stage, 'dispatch'), this.shared);
       this.state = createAggregateState(this.kernel, this.layout, this.stage, this.instrumentation);
     }
     if (fetched.rowSet.batch.wasm && !fetched.rowSet.batch.wasm.pinned) {

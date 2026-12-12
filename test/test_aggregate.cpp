@@ -2892,6 +2892,109 @@ INSTANTIATE_TEST_SUITE_P(Backends, AggregateKernelTask, testing::Values(
 #endif
     EKernelBackend::Vm));
 
+// ROLLUP(k) on the kernel ABI (#298): set 0 groups by k and folds the input,
+// set 1 is the empty set, seeded, that folds the groups of set 0.
+class GroupingSetsKernelTask : public testing::TestWithParam<EKernelBackend> {
+protected:
+    // sum(v) over (k i64, v i64).
+    TGroupingSetsKernels Compile() const {
+        auto ident = [](const char* name) {
+            return NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, name);
+        };
+        auto nullableI64 = MakeNullableType(TestTypes(), TestTypes().MakeInteger());
+        const auto& input = *TestTypes().MakeStruct({
+            {"__grouping_id__", TestTypes().MakeInteger(TIntegerType::I32)},
+            {"k", nullableI64},
+            {"v", TestTypes().MakeInteger()},
+        });
+        const std::vector<std::string> keys = {"__grouping_id__", "k"};
+        auto spec = NKernel::BuildAggregateKernelSpec(
+            TestTypes(), TestAnnotation(), input, keys, {{.Name = "s", .Func = "sum", .Arg = ident("v")}}, {1});
+        auto mergeSpec = NKernel::BuildAggregateKernelSpec(
+            TestTypes(), TestAnnotation(), *static_cast<const TStructType*>(spec.OutputSchema), keys,
+            {{.Name = "s", .Func = "sum", .Arg = ident("s")}}, {1});
+        TKernelCompiler compiler({
+            .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
+        return compiler.CompileGroupingSetsAggregate(spec, mergeSpec);
+    }
+
+    // Runs a batch of (keys, values), if any, through a task; returns the rows
+    // as "set|k|s", NULL as "-".
+    std::vector<std::string> Run(std::vector<int64_t> keys, std::vector<int64_t> values) const {
+        const auto kernels = Compile();
+        // The heap of the query, which reclaims the kernel's state.
+        TKernelHeap heap;
+        TKernelHeapScope scope(heap);
+        TOneToOneConnection input(2);
+        TOneToOneConnection output(4);
+        TKernelTask task(
+            std::make_shared<TKernelCode>(TKernelCode{
+                .Slot = kernels.Slot,
+                .Words = GroupingSetsStageWords(
+                    {{0}, {}}, 1, {}, kernels.Sets.StringMetadataBuffers,
+                    {}, kernels.Merge.StringMetadataBuffers)}),
+            {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
+        std::array columns{
+            TColumn{.Data = reinterpret_cast<char*>(keys.data())},
+            TColumn{.Data = reinterpret_cast<char*>(values.data())},
+        };
+        if (!keys.empty()) {
+            EXPECT_TRUE(input.Push(0, TRowSet{
+                .Columns = columns.data(),
+                .ColumnCount = 2,
+                .RowCount = static_cast<int64_t>(keys.size()),
+                .RefCount = 1,
+            }));
+        }
+        input.Finish(0);
+        // The call without input, the batch, then a set per call: set 0, then
+        // set 1 and the end.
+        EXPECT_EQ(task.Execute(), ETaskResult::OK);
+        if (!keys.empty()) {
+            EXPECT_EQ(task.Execute(), ETaskResult::OK);
+        }
+        EXPECT_EQ(task.Execute(), ETaskResult::OK);
+        EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
+        auto valid = [](const TColumn& column, int64_t row) {
+            const int64_t bit = row + column.MaskBitOffset;
+            return !column.Mask || ((column.Mask[bit >> 3] >> (bit & 7)) & 1) != 0;
+        };
+        auto value = [&](const TColumn& column, int64_t row) {
+            return valid(column, row)
+                ? std::to_string(reinterpret_cast<const int64_t*>(column.Data)[row])
+                : std::string("-");
+        };
+        std::vector<std::string> rows;
+        TRowSet result{};
+        while (output.Fetch(0, result) == EFetchResult::OK) {
+            for (int64_t row = 0; row < result.RowCount; ++row) {
+                rows.push_back(std::to_string(reinterpret_cast<const int32_t*>(result.Columns[0].Data)[row])
+                    + "|" + value(result.Columns[1], row) + "|" + value(result.Columns[2], row));
+            }
+            Release(&result);
+        }
+        std::ranges::sort(rows);
+        return rows;
+    }
+};
+
+TEST_P(GroupingSetsKernelTask, EmitsEachSetAndFoldsItIntoItsSubset) {
+    EXPECT_EQ(Run({1, 2, 1}, {10, 20, 30}),
+        (std::vector<std::string>{"0|1|40", "0|2|20", "1|-|60"}));
+}
+
+// The empty set holds its group from the start.
+TEST_P(GroupingSetsKernelTask, EmitsTheEmptySetOverAnEmptyInput) {
+    EXPECT_EQ(Run({}, {}), (std::vector<std::string>{"1|-|-"}));
+}
+
+INSTANTIATE_TEST_SUITE_P(Backends, GroupingSetsKernelTask, testing::Values(
+    EKernelBackend::Llvm,
+#ifdef QUMIR_ENABLE_TPDE
+    EKernelBackend::Tpde,
+#endif
+    EKernelBackend::Vm));
+
 } // namespace
 
 int main(int argc, char** argv) {

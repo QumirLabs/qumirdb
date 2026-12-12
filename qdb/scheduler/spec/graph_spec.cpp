@@ -239,19 +239,6 @@ std::unique_ptr<ITask> MakePartialAggregateTask(
         InputPort(connections, node.In), OutputPort(connections, node.Out));
 }
 
-std::unique_ptr<ITask> MakeGroupingSetsAggregateTask(
-    const TGroupingSetsAggregateNode& node, const std::vector<IConnection*>& connections,
-    const TNodeTaskContext& context)
-{
-    auto state = std::make_shared<NLowering::TGroupingSetsBlockingState>(
-        BindAggregateKernels(SlotAt(context, node.Meta.Kernel), node.Meta), node.Table,
-        BindAggregateKernels(SlotAt(context, node.Merge.Kernel), node.Merge), node.MergeTable,
-        node.Sets, node.NumKeys);
-    return std::make_unique<TBlockingTask>(
-        NLowering::MakeAggregateBlockingCode<NLowering::TGroupingSetsBlockingState>(), std::move(state),
-        InputPort(connections, node.In), OutputPort(connections, node.Out));
-}
-
 THashShuffleCode::THash BindJoinHashPlan(const TJoinHashPlanData& hash, const TNodeTaskContext& context)
 {
     if (hash.Entry > 1) {
@@ -520,7 +507,15 @@ std::unique_ptr<ITask> MakeNodeTask(
                 SlotAt(context, node.Kernel), node.KeyWidth, node.SumWidth),
                 InputPort(connections, node.In), OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TGroupingSetsAggregateNode>) {
-            return MakeGroupingSetsAggregateTask(node, connections, context);
+            auto code = std::make_shared<TKernelCode>(TKernelCode{
+                .Slot = SlotAt(context, node.Kernel),
+                .Runtime = context.Runtime,
+                .Words = GroupingSetsStageWords(
+                    node.Sets, node.NumKeys, node.Table, node.StringMetadataBuffers,
+                    node.MergeTable, node.MergeStringMetadataBuffers),
+            });
+            return std::make_unique<TKernelTask>(
+                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, THashShuffleNode>) {
             return MakeHashShuffleTask(node, connections, context);
         } else if constexpr (std::is_same_v<TNode, THashJoinNode>) {

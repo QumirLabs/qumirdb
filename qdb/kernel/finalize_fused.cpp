@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <memory>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -17,8 +19,8 @@ namespace {
 using namespace NQumir::NAst;
 using namespace NQumir::NAst::NLiterals;
 
-std::string KernelPrefix(size_t index) {
-  return "__qdb_k" + std::to_string(index) + "_";
+std::string KernelPrefix(std::string_view prefix, size_t index) {
+  return std::string(prefix) + std::to_string(index) + "_";
 }
 
 std::string PrintDecl(const TExprPtr &expr) {
@@ -143,6 +145,8 @@ std::string TypeDeclName(const TTypeDeclStmt &typeDecl) {
 
 class TFusedProgramBuilder {
 public:
+  explicit TFusedProgramBuilder(std::string_view prefix) : Prefix_(prefix) {}
+
   std::vector<std::string> AddKernel(
       TGeneratedKernel &kernel, size_t index,
       std::unordered_map<std::string, std::string> *outRenames = nullptr) {
@@ -152,7 +156,7 @@ public:
                                "' AST is not a top-level block");
     }
 
-    const std::string prefix = KernelPrefix(index);
+    const std::string prefix = KernelPrefix(Prefix_, index);
     std::unordered_set<TExpr *> includeTypes;
     std::unordered_set<TExpr *> includeFunctions;
 
@@ -203,6 +207,8 @@ public:
   size_t FunctionDeclCount() const { return FunctionDecls_.size(); }
 
 private:
+  std::string Prefix_;
+
   // Kernel generators name their types uniquely, so in one query a name is one
   // interned type, which is declared once.
   void IncludeTypeDecls(TBlockExpr &block,
@@ -516,8 +522,8 @@ TKernelDedup DeduplicateKernels(
 }
 
 TFusedProgram
-BuildFusedProgram(std::span<TGeneratedKernel *const> uniqueKernels) {
-  TFusedProgramBuilder builder;
+BuildFusedProgram(std::span<TGeneratedKernel *const> uniqueKernels, std::string_view prefix) {
+  TFusedProgramBuilder builder(prefix);
   TFusedProgram out;
   std::unordered_set<std::string> seen;
   out.UniqueEntrypoints.reserve(uniqueKernels.size());

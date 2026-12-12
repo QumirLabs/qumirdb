@@ -249,6 +249,15 @@ TAggregateKernels BindAggregateKernels(
     std::shared_ptr<TKernelSlot> slot,
     TAggregateKernelMeta meta);
 
+// The two aggregate programs of a grouping-sets kernel: Sets aggregates the
+// input rows of a set, Merge folds the groups of its superset. Both carry the
+// kernel's index.
+struct TGroupingSetsKernels {
+    TAggregateKernelMeta Sets;
+    TAggregateKernelMeta Merge;
+    std::shared_ptr<TKernelSlot> Slot;
+};
+
 enum class EJoinKernelOp : int64_t {
     Init = 0,
     UpdateLeft = 1,
@@ -672,6 +681,15 @@ public:
     TAggregateKernels CompileAggregate(
         const NKernel::TOperatorKernelSpec& spec);
 
+    // Compiles a grouping-sets stage (kernel/state/grouping_sets.oz) from the
+    // aggregates of a set's input rows (`spec`) and of its superset's groups
+    // (`mergeSpec`). Entries 0 and 1 follow TKernelCreateFn and
+    // TKernelExecuteFn; entries 2 and 3 are the table operations of `spec`,
+    // which the browser drives itself.
+    TGroupingSetsKernels CompileGroupingSetsAggregate(
+        const NKernel::TOperatorKernelSpec& spec,
+        const NKernel::TOperatorKernelSpec& mergeSpec);
+
     TGeneratedKernel CompileSumRuns(const NKernel::TOperatorKernelSpec& spec);
 
     // Compiles the symmetric hash join kernels described by `spec`.
@@ -726,6 +744,14 @@ private:
 
     // Emits the instrumentation kernel; CompileInstrumentation returns its slot.
     TGeneratedKernel EmitInstrumentation();
+
+    // The table program of an aggregate, without stage entries: aggregate_dispatch
+    // and aggregate_finalize.
+    struct TAggregateProgram {
+        NQumir::NAst::TExprPtr Ast;
+        TAggregateKernelMeta Meta;
+    };
+    TAggregateProgram BuildAggregateProgram(const NKernel::TOperatorKernelSpec& spec);
 
     // Wrap a freshly built kernel program: create its slot, append to Sink_,
     // and (if BindNow_) finalize it immediately. Returns the emitted kernel

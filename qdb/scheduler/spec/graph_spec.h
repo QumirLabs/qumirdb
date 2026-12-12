@@ -341,16 +341,17 @@ struct TPartialAggregateNode {
     }
 };
 
-// An aggregate table per grouping set (TGroupingSetsAggregateProcessor): the
+// An aggregate table per grouping set (kernel/state/grouping_sets.oz): the
 // sets without a superset aggregate the input, the others the groups of their
-// smallest superset with Merge.
+// smallest superset with the merge program.
 struct TGroupingSetsAggregateNode {
     TPortSpec In;
     TPortSpec Out;
-    TAggregateKernelMeta Meta;
+    uint32_t Kernel = 0;
+    std::vector<int64_t> StringMetadataBuffers;
     TAggregateTablePlan Table;
     // Folds the groups of a superset: the combine phase's aggregate.
-    TAggregateKernelMeta Merge;
+    std::vector<int64_t> MergeStringMetadataBuffers;
     TAggregateTablePlan MergeTable;
     // The key indexes of each set.
     std::vector<std::vector<size_t>> Sets;
@@ -361,9 +362,10 @@ struct TGroupingSetsAggregateNode {
     {
         v(self.In);
         v(self.Out);
-        v(self.Meta);
+        v(self.Kernel);
+        v(self.StringMetadataBuffers);
         v(self.Table);
-        v(self.Merge);
+        v(self.MergeStringMetadataBuffers);
         v(self.MergeTable);
         v(self.Sets);
         v(self.NumKeys);

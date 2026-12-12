@@ -3283,6 +3283,60 @@ NQumir::NAst::TExprPtr GenAggregateStageAst(
     return NOz::Block({std::move(create).Build(), std::move(execute).Build()});
 }
 
+NQumir::NAst::TExprPtr GenGroupingSetsStageAst(
+    NQumir::NAst::TTypeFactory& types,
+    NQumir::NAst::TTypePtr rowSetType,
+    const std::vector<std::string>& sets,
+    const std::vector<std::string>& merge)
+{
+    using namespace NQumir::NAst;
+    using namespace NQumir::NAst::NLiterals;
+    auto i64Type = types.MakeInteger();
+    auto ptrU8Type = types.MakePointer(types.MakeInteger(TIntegerType::U8));
+    auto paramsType = types.MakePointer(
+        NQumir::NRegistry::QumirDbNamedType(types, "KernelParams"));
+    auto tableType = types.MakeReference(
+        NQumir::NRegistry::QumirDbNamedType(types, "HashTable"));
+    auto rowSetRefType = types.MakeReference(rowSetType);
+    NOz::TFunBuilder create("grouping_sets_create");
+    create
+        .Param("params", paramsType)
+        .Return(ptrU8Type)
+        .Stmt(NOz::Return(NOz::Call("qdb_grouping_sets_create", {
+            NOz::Ident("params"),
+            NOz::Unary("fnptr"_op, NOz::Ident(sets[0])),
+            NOz::Unary("fnptr"_op, NOz::Ident(sets[1])),
+            NOz::Unary("fnptr"_op, NOz::Ident(merge[0])),
+            NOz::Unary("fnptr"_op, NOz::Ident(merge[1]))})));
+    NOz::TFunBuilder execute("grouping_sets_execute");
+    execute
+        .Param("state", ptrU8Type)
+        .Param("port", i64Type)
+        .Param("input", types.MakePointer(rowSetType))
+        .Param("output", rowSetRefType)
+        .Return(i64Type)
+        .Stmt(NOz::Return(NOz::Call("qdb_grouping_sets_execute", {
+            NOz::Ident("state"), NOz::Ident("port"), NOz::Ident("input"), NOz::Ident("output")})));
+    NOz::TFunBuilder dispatch("grouping_sets_dispatch");
+    dispatch
+        .Param("ht", tableType)
+        .Param("batch", rowSetRefType)
+        .Param("arg", i64Type)
+        .Param("op", i64Type)
+        .Return(i64Type)
+        .Stmt(NOz::Return(NOz::Call(sets[0], {
+            NOz::Ident("ht"), NOz::Ident("batch"), NOz::Ident("arg"), NOz::Ident("op")})));
+    NOz::TFunBuilder finalize("grouping_sets_finalize");
+    finalize
+        .Param("ht", tableType)
+        .Param("out", rowSetRefType)
+        .Return(i64Type)
+        .Stmt(NOz::Return(NOz::Call(sets[1], {NOz::Ident("ht"), NOz::Ident("out")})));
+    return NOz::Block({
+        std::move(create).Build(), std::move(execute).Build(),
+        std::move(dispatch).Build(), std::move(finalize).Build()});
+}
+
 NQumir::NAst::TExprPtr GenGenericAggregateMeasureAst(
     NQumir::NAst::TTypeFactory& types,
     const TAggregateKeyDescriptor& key,

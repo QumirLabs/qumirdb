@@ -2019,8 +2019,6 @@ private:
             *Types_, *Annotation_, *extInput, extKeys, aggregate.Aggs(),
             aggregate.EmptyInputGroups());
         spec.AggregateRowLayout = AggregateMayUseRowLayout(Settings_.Aggregate.Table, aggregate);
-        TKernelCompiler compiler(KernelOptions(stage, execStageId));
-        TAggregateKernelMeta meta = compiler.CompileAggregate(spec);
         auto outputType = ComputeAggregateOutputType(
             *Types_, childType, aggregate.GroupKeys(), aggregate.Aggs(), true,
             !aggregate.EmptyInputGroups().empty());
@@ -2032,28 +2030,20 @@ private:
             *Types_, *Annotation_, AggregateInputType(outputType), merge->GroupKeys(), merge->Aggs(),
             aggregate.EmptyInputGroups());
         mergeSpec.AggregateRowLayout = AggregateMayUseRowLayout(Settings_.Aggregate.Table, *merge);
-        // browser_runtime.js keeps one table per grouping-sets stage and runs the
-        // kernel named "aggregate", so the merge kernel stays out of its bundle:
-        // out of the wasm and of the stage diagnostics the bundle carries.
-        auto mergeOptions = KernelOptions(std::move(stage), execStageId);
-        mergeOptions.Diagnostics = nullptr;
-        TAggregateKernelMeta mergeMeta = TKernelCompiler(std::move(mergeOptions)).CompileAggregate(mergeSpec);
         if (!SameFields(mergeSpec.OutputSchema, outputType)) {
             throw std::logic_error("grouping-sets merge must emit the rows it folds");
         }
-        if (KernelSink_) {
-            auto& kernel = (*KernelSink_)[mergeMeta.Kernel];
-            kernel.Name = "aggregate.merge";
-            kernel.ExportArtifacts = false;
-        }
+        auto kernels = TKernelCompiler(KernelOptions(std::move(stage), execStageId))
+            .CompileGroupingSetsAggregate(spec, mergeSpec);
         // The sets have no group estimates.
-        const auto plan = PlanAggregateTable({}, meta, Settings_.Aggregate.Table);
-        const auto mergePlan = PlanAggregateTable({}, mergeMeta, Settings_.Aggregate.Table);
+        const auto plan = PlanAggregateTable({}, kernels.Sets, Settings_.Aggregate.Table);
+        const auto mergePlan = PlanAggregateTable({}, kernels.Merge, Settings_.Aggregate.Table);
         return {
             .Node = {
-                .Meta = std::move(meta),
+                .Kernel = kernels.Sets.Kernel,
+                .StringMetadataBuffers = std::move(kernels.Sets.StringMetadataBuffers),
                 .Table = plan,
-                .Merge = std::move(mergeMeta),
+                .MergeStringMetadataBuffers = std::move(kernels.Merge.StringMetadataBuffers),
                 .MergeTable = mergePlan,
                 .Sets = aggregate.GroupingSets(),
                 .NumKeys = numKeys,

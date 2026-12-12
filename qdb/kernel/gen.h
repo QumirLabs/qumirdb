@@ -13,6 +13,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace NQdb {
 namespace NKernel {
@@ -297,6 +298,17 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
 NQumir::NAst::TExprPtr GenAggregateStageAst(
     NQumir::NAst::TTypeFactory& types,
     NQumir::NAst::TTypePtr rowSetType);
+
+// Builds the stage entries of a grouping-sets kernel: grouping_sets_create and
+// grouping_sets_execute over kernel/state/grouping_sets.oz, and
+// grouping_sets_dispatch and grouping_sets_finalize, which forward to the table
+// operations of the set program. `sets` and `merge` name the dispatch and the
+// finalize of each program.
+NQumir::NAst::TExprPtr GenGroupingSetsStageAst(
+    NQumir::NAst::TTypeFactory& types,
+    NQumir::NAst::TTypePtr rowSetType,
+    const std::vector<std::string>& sets,
+    const std::vector<std::string>& merge);
 
 // Measures output Data bytes for key columns and aggregate values. Fixed-width
 // outputs report row_count * width; strings report their stored byte lengths,

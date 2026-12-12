@@ -8,6 +8,8 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <numeric>
 #include <optional>
 #include <vector>
 
@@ -250,25 +252,82 @@ struct TAggregateTablePlan {
     }
 };
 
-// The words of an aggregate stage (KernelParams.Words, kernel/state/aggregate.oz):
-// the layout (0 swiss, 1 rows), the fields of the plan in order, then the count
-// and the indices of the string metadata buffers, which the hash instrumentation
-// measures. The swiss slots are rounded up to a power of two of at least 8, as
-// aht_init requires.
-inline std::vector<int64_t> AggregateStageWords(
-    const TAggregateTablePlan& plan, const std::vector<int64_t>& stringBuffers)
+// Appends the words of a table plan: the layout (0 swiss, 1 rows), then the
+// fields of the plan in order. The swiss slots are rounded up to a power of two
+// of at least 8, as aht_init requires.
+inline void AppendAggregateTableWords(std::vector<int64_t>& words, const TAggregateTablePlan& plan)
 {
     const auto slots = std::bit_ceil(
         static_cast<uint64_t>(std::max<int64_t>(plan.InitialCapacity, 8)));
-    std::vector<int64_t> words{
+    words.insert(words.end(), {
         plan.Layout == EAggregateTableLayout::Row ? 1 : 0,
         static_cast<int64_t>(slots),
         plan.InitialGroups,
         plan.RowSwitchGroups,
         plan.RowExpectedGroups,
-        static_cast<int64_t>(stringBuffers.size()),
-    };
-    words.insert(words.end(), stringBuffers.begin(), stringBuffers.end());
+    });
+}
+
+// Appends the count and the indices of the string metadata buffers of a table,
+// which the hash instrumentation measures.
+inline void AppendStringBufferWords(std::vector<int64_t>& words, const std::vector<int64_t>& buffers)
+{
+    words.push_back(static_cast<int64_t>(buffers.size()));
+    words.insert(words.end(), buffers.begin(), buffers.end());
+}
+
+// The words of an aggregate stage (KernelParams.Words, kernel/state/aggregate.oz):
+// the table plan, then the string metadata buffers.
+inline std::vector<int64_t> AggregateStageWords(
+    const TAggregateTablePlan& plan, const std::vector<int64_t>& stringBuffers)
+{
+    std::vector<int64_t> words;
+    AppendAggregateTableWords(words, plan);
+    AppendStringBufferWords(words, stringBuffers);
+    return words;
+}
+
+// The words of a grouping-sets stage (kernel/state/grouping_sets.oz) whose sets
+// list their columns among the first `keys`. The sets go out by descending
+// size; a set folds the groups of its smallest superset that goes out before
+// it, the smallest-parent rule, or else the input rows with `plan`.
+inline std::vector<int64_t> GroupingSetsStageWords(
+    const std::vector<std::vector<size_t>>& sets,
+    size_t keys,
+    const TAggregateTablePlan& plan,
+    const std::vector<int64_t>& stringBuffers,
+    const TAggregateTablePlan& mergePlan,
+    const std::vector<int64_t>& mergeStringBuffers)
+{
+    std::vector<size_t> order(sets.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::ranges::stable_sort(order, std::ranges::greater{}, [&](size_t set) { return sets[set].size(); });
+    auto sorted = sets;
+    for (auto& columns : sorted) {
+        std::ranges::sort(columns);
+    }
+    std::vector<int64_t> words{static_cast<int64_t>(sets.size()), static_cast<int64_t>(keys)};
+    AppendAggregateTableWords(words, plan);
+    AppendAggregateTableWords(words, mergePlan);
+    for (size_t i = 0; i < order.size(); ++i) {
+        const size_t set = order[i];
+        std::optional<size_t> parent;
+        for (size_t j = 0; j < i; ++j) {
+            const size_t candidate = order[j];
+            if (std::ranges::includes(sorted[candidate], sorted[set])
+                && (!parent || sets[candidate].size() < sets[*parent].size()))
+            {
+                parent = candidate;
+            }
+        }
+        words.push_back(static_cast<int64_t>(set));
+        words.push_back(parent ? static_cast<int64_t>(*parent) : -1);
+        for (size_t key = 0; key < keys; ++key) {
+            words.push_back(std::ranges::find(sets[set], key) != sets[set].end() ? 1 : 0);
+        }
+    }
+    AppendStringBufferWords(words, stringBuffers);
+    AppendStringBufferWords(words, mergeStringBuffers);
     return words;
 }
 
