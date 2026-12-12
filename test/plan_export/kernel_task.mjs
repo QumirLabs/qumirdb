@@ -45,9 +45,6 @@ async function hasOutput(context) {
   const ports = [];
   const result = await runWithKernel(context, (execute, { statuses }) => (state, port, input, output) => {
     ports.push(Number(port));
-    if (Number(port) === statuses.noInput) {
-      return BigInt(statuses.needInput);
-    }
     const status = execute(state, port, input, output);
     return Number(input) !== 0 ? BigInt(statuses.hasOutput) : status;
   });

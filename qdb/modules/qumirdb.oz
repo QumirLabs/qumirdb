@@ -46,10 +46,10 @@
     (Private <ptr i64>)
     (RefCount i64)>)
 
-  ;; The host's header of the static bytes of a stage kernel (TKernelStatic):
-  ;; the query's regex handle table, the task's string arena and the stage's
-  ;; words from the plan.
-  (type KernelStatic <struct
+  ;; The parameters the host creates every kernel with (TKernelParams): the
+  ;; query's regex handles, the task's string arena to allocate strings in, the
+  ;; stage's words; one instance per task, fixed between calls.
+  (type KernelParams <struct
     (Regexes <ptr <ptr i8>>)
     (Strings <ptr i8>)
     (Words <ptr i64>)>)
@@ -136,6 +136,13 @@
 
   (fun qdb_alloc ((var size i64)) -> <ptr i8> (attrs extern) (block))
   (fun qdb_free ((var ptr <ptr i8>)) -> void (attrs extern) (block))
+
+  ;; The statuses of a stage kernel's execute (EKernelStatus, qdb/kernel/generated.h).
+  (fun qdb_kernel_need_input ((var port i64)) -> i64 (block (return port)))
+  (fun qdb_kernel_has_output () -> i64 (block (return -2)))
+  (fun qdb_kernel_finished () -> i64 (block (return -3)))
+  ;; The port of the call without input that asks for the next output (KernelNoInput).
+  (fun qdb_kernel_no_input () -> i64 (block (return -1)))
 
   ;; realloc implemented in Oz on top of qdb_alloc/qdb_free: the caller passes
   ;; the number of live bytes to preserve (old_size), so we copy only that much

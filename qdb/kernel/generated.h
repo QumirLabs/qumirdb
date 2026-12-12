@@ -28,18 +28,20 @@ class TRuntimeContext;
 struct TRowSet;
 struct TVmProgram;
 
-// The host's header of the static bytes of a stage kernel; KernelStatic in
-// qumirdb.oz and the exported browser layout mirror it.
-struct TKernelStatic {
+// The parameters the host creates every kernel with: the query's regex handles,
+// the task's string arena to allocate strings in, the stage's words; one
+// instance per task, fixed between calls. KernelParams in qumirdb.oz and the
+// exported browser layout mirror it.
+struct TKernelParams {
     void** Regexes;
     TStringArena* Strings;
     // The stage's words from the plan.
     const int64_t* Words;
 };
-static_assert(sizeof(TKernelStatic) == 24);
+static_assert(sizeof(TKernelParams) == 24);
 
 // The stage kernel ABI (#298). Entry 0 creates the state, opaque to the host,
-// from the static bytes. Entry 1, execute, takes the next batch of input port
+// from its parameters. Entry 1, execute, takes the next batch of input port
 // `port` (null at its end), or with KernelNoInput none, fills at most one output
 // and returns an EKernelStatus. An output with an owner record (Private) owns it
 // even without rows; the host releases such an output at once. No kernel has a
@@ -52,7 +54,7 @@ enum EKernelStatus : int64_t {
     KernelFinished = -3,
 };
 inline constexpr int64_t KernelNoInput = -1;
-using TKernelCreateFn = void* (*)(const TKernelStatic* header);
+using TKernelCreateFn = void* (*)(const TKernelParams* params);
 using TKernelExecuteFn = int64_t (*)(void* state, int64_t port, TRowSet* input, TRowSet* output);
 
 // Kernel ABI: arguments are pointers, integers up to 64 bits or bool; the

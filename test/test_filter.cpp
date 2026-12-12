@@ -4,6 +4,8 @@
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/spec.h>
 #include <qdb/plan/types/nullable.h>
+#include <qdb/scheduler/connections/local.h>
+#include <qdb/scheduler/tasks/runtime_adapter.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 #include <qumir/parser/core/lexer.h>
@@ -14,6 +16,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -24,6 +27,7 @@
 namespace {
 
 using namespace NQdb;
+using namespace NQdb::NScheduler;
 using namespace NQumir::NAst;
 
 TExprPtr ParsePredicate(const std::string& source) {
@@ -407,6 +411,94 @@ TEST(FilterKernel, SkipsThreeValuedLogicForNonNullablePredicate) {
     EXPECT_EQ(diagnostics.str().find("qdb_sql_bool_"), std::string::npos);
     EXPECT_EQ(diagnostics.str().find("filter_truth_state"), std::string::npos);
 }
+
+void CountRelease(TRowSet* rowSet) {
+    ++*static_cast<int*>(rowSet->Private);
+}
+
+// The template of an operator on the kernel ABI (#298): its real kernel, built
+// for each backend, driven by TKernelTask through the status loop.
+class FilterKernelTask : public testing::TestWithParam<EKernelBackend> {
+protected:
+    TGeneratedKernel Compile() const {
+        const auto& inputType = *TestTypes().MakeStruct({{"value", TestTypes().MakeInteger()}});
+        TKernelCompiler compiler({
+            .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
+        return compiler.CompileFilter(NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
+            inputType, ParsePredicate("(> value 1)")));
+    }
+};
+
+TEST_P(FilterKernelTask, ViewsEveryBatchAndReleasesItWithTheView) {
+    auto kernel = Compile();
+    std::vector<std::vector<int64_t>> values = {{0, 2, 3}, {5, 1}};
+    std::vector<TColumn> columns;
+    for (auto& batch : values) {
+        columns.push_back(TColumn{.Data = reinterpret_cast<char*>(batch.data())});
+    }
+    int released = 0;
+    // The query's heap, which reclaims the kernel's state.
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
+    TOneToOneConnection input(values.size());
+    // Room for every view and the end: a full output blocks the task before its call.
+    TOneToOneConnection output(values.size() + 1);
+    TKernelTask task(std::make_shared<TKernelCode>(TKernelCode{.Slot = kernel.Slot, .Words = {-1}}),
+        TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
+    for (size_t i = 0; i < values.size(); ++i) {
+        ASSERT_TRUE(input.Push(0, TRowSet{
+            .Columns = &columns[i],
+            .ColumnCount = 1,
+            .RowCount = static_cast<int64_t>(values[i].size()),
+            .Destroy = CountRelease,
+            .Private = &released,
+            .RefCount = 1,
+        }));
+    }
+    input.Finish(0);
+
+    EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
+    std::vector<TRowSet> views(values.size());
+    for (auto& view : views) {
+        ASSERT_EQ(output.Fetch(0, view), EFetchResult::OK);
+    }
+    EXPECT_EQ(std::vector<uint8_t>(views[0].Selection, views[0].Selection + 3),
+        (std::vector<uint8_t>{0, 0xff, 0xff}));
+    EXPECT_EQ(std::vector<uint8_t>(views[1].Selection, views[1].Selection + 2),
+        (std::vector<uint8_t>{0xff, 0}));
+    EXPECT_EQ(released, 0);
+    for (auto& view : views) {
+        Release(&view);
+    }
+    EXPECT_EQ(released, 2);
+}
+
+// The call without input asks for the next output: the filter keeps none, so it
+// asks for input 0 and leaves the output empty.
+TEST_P(FilterKernelTask, AnswersTheCallWithoutInputWithNeedInput) {
+    auto kernel = Compile();
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
+    TStringArena strings;
+    const std::vector<int64_t> words = {-1};
+    const TKernelParams params{.Strings = &strings, .Words = words.data()};
+    auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
+    TRowSet output = {};
+
+    EXPECT_EQ(kernel.Slot->Call<TKernelExecuteFn>(
+        1, state, KernelNoInput, static_cast<TRowSet*>(nullptr), &output), KernelNeedInput);
+    EXPECT_EQ(output.RowCount, 0);
+    EXPECT_EQ(output.Private, nullptr);
+}
+
+INSTANTIATE_TEST_SUITE_P(Backends, FilterKernelTask, testing::Values(
+    EKernelBackend::Llvm,
+#ifdef QUMIR_ENABLE_TPDE
+    EKernelBackend::Tpde,
+#endif
+    EKernelBackend::Vm));
 
 } // namespace
 

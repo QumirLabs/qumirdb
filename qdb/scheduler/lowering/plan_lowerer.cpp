@@ -3299,7 +3299,7 @@ private:
             if (!RuntimeContext_->RuntimeFilterKernels) {
                 const auto kernel = compiler.CompileRuntimeFilter();
                 RuntimeContext_->RuntimeFilterKernels = kernel.Slot;
-                RuntimeContext_->RuntimeFilterKernel = kernel.Kernel;
+                RuntimeContext_->RuntimeFilterKernel = kernel.Index;
             }
             if (!RuntimeFilterBindings_) {
                 RuntimeFilterBindings_ =

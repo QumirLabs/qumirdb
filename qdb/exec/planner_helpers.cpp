@@ -609,7 +609,7 @@ TFilterPlan BuildFilterPlan(
 
     auto columnPlan = BuildFilterColumnPlan(types, filter, inputType);
     TFilterPlanData data{
-        .Kernel = kernel.Kernel,
+        .Kernel = kernel.Index,
         .KeptInputColumns = std::move(columnPlan.KeptInputColumns),
     };
     return {

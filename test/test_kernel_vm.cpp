@@ -69,14 +69,6 @@ struct TKeyValueBatch {
     }
 };
 
-std::vector<uint8_t> RunFilter(EKernelBackend backend) {
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = backend});
-    auto kernel = compiler.CompileFilter(NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
-        KeyValueType(), Parse("(&& (> v 2) (!= k 4))")));
-    TKeyValueBatch batch{.Keys = {1, 2, 3, 4, 5}, .Values = {5, 1, 3, 9, 2}};
-    return NTest::FilterSelection(kernel, batch.RowSet());
-}
-
 std::vector<int64_t> RunProject(EKernelBackend backend) {
     const auto& inputType = KeyValueType();
     std::vector<TExprPtr> exprs = {Parse("(+ (* k 10) v)")};
@@ -124,12 +116,6 @@ std::map<int64_t, int64_t> RunAggregate(EKernelBackend backend) {
 }
 
 } // namespace
-
-TEST(KernelVm, FilterMatchesLlvm) {
-    const auto vm = RunFilter(EKernelBackend::Vm);
-    EXPECT_EQ(vm, RunFilter(EKernelBackend::Llvm));
-    EXPECT_EQ(vm, (std::vector<uint8_t>{0xff, 0, 0xff, 0, 0}));
-}
 
 TEST(KernelVm, ProjectMatchesLlvm) {
     const auto vm = RunProject(EKernelBackend::Vm);

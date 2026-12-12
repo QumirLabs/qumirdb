@@ -5,15 +5,12 @@
 
 #include <qumir/parser/ast.h>
 
-namespace NQdb {
-struct TKernelStatic;
-struct TRowSet;
-} // namespace NQdb
-
-// The kernel/state functions: qumirc compiles them into libqumirdb (qdb/CMakeLists.txt).
+// One function of each kernel/state object, which qumirc compiles into libqumirdb;
+// qdb/CMakeLists.txt lists them. Only their addresses are taken.
 extern "C" {
-uint8_t* qdb_filter_view(const NQdb::TKernelStatic* header, NQdb::TRowSet* input, NQdb::TRowSet* output);
-void qdb_filter_take(NQdb::TRowSet* input, NQdb::TRowSet* output);
+#define QDB_STATE_ANCHOR(name) void name();
+#include "kernel_state_anchors.inc"
+#undef QDB_STATE_ANCHOR
 }
 
 namespace NQumir {
@@ -22,8 +19,9 @@ namespace NRegistry {
 using namespace NAst;
 
 const void* const QumirDbRuntimeSymbolAnchors[] __attribute__((used)) = {
-    reinterpret_cast<const void*>(&qdb_filter_view),
-    reinterpret_cast<const void*>(&qdb_filter_take),
+#define QDB_STATE_ANCHOR(name) reinterpret_cast<const void*>(&name),
+#include "kernel_state_anchors.inc"
+#undef QDB_STATE_ANCHOR
     reinterpret_cast<const void*>(&qdb_alloc),
     reinterpret_cast<const void*>(&qdb_free),
     reinterpret_cast<const void*>(&qdb_filter_string_compare),
@@ -101,7 +99,7 @@ TTypePtr RowSetType(TTypeFactory& types) {
     });
 }
 
-TTypePtr KernelStaticType(TTypeFactory& types) {
+TTypePtr KernelParamsType(TTypeFactory& types) {
     auto ptrI8Type = types.MakePointer(types.MakeInteger(TIntegerType::I8));
     return types.MakeStruct(TFields{
         {"Regexes", types.MakePointer(ptrI8Type)},
@@ -209,7 +207,7 @@ struct TTypeBuilder {
 constexpr TTypeBuilder QumirDbTypeBuilders[] = {
     {"TColumn", ColumnType},
     {"TRowSet", RowSetType},
-    {"KernelStatic", KernelStaticType},
+    {"KernelParams", KernelParamsType},
     {"HashTable", HashTableType},
     {"PairBuffer", PairBufferType},
     {"RowArena", RowArenaType},

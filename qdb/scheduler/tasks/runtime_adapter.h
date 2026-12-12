@@ -352,7 +352,7 @@ private:
 };
 
 // A stage kernel of the create/execute ABI (TKernelCreateFn, TKernelExecuteFn)
-// and its static bytes; the task adds its string arena (TKernelStatic).
+// and its words; the task adds its string arena (TKernelParams).
 struct TKernelCode {
     std::shared_ptr<TKernelSlot> Slot;
     // Owns the query's regex handles; null when the query has none.
@@ -375,7 +375,7 @@ public:
 private:
     std::shared_ptr<const TKernelCode> Code_;
     TStringArena Strings_;
-    TKernelStatic Static_;
+    TKernelParams Params_;
     // Opaque: the kernel's create made it.
     void* State_ = nullptr;
     // What the last execute asked for.

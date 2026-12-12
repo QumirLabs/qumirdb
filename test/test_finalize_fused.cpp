@@ -88,6 +88,22 @@ TExprPtr CallingFunction(std::string name, std::string callee) {
   return fun;
 }
 
+// (fun name () (block (fnptr target))).
+TExprPtr FnPtrFunction(std::string name, std::string target) {
+  auto ret = Void();
+  auto fnptr = NQumir::MakeIntrusive<TUnaryExpr>(
+      TLocation{}, TOperator("fnptr"),
+      NQumir::MakeIntrusive<TIdentExpr>(TLocation{}, std::move(target)));
+  auto fun = NQumir::MakeIntrusive<TFunDecl>(
+      TLocation{}, std::move(name), std::vector<TGenericParam>{},
+      std::vector<TParam>{},
+      NQumir::MakeIntrusive<TBlockExpr>(TLocation{},
+                                   std::vector<TExprPtr>{std::move(fnptr)}),
+      ret);
+  fun->Type = TestTypes().MakeFunction(std::vector<TTypePtr>{}, ret);
+  return fun;
+}
+
 NQdb::TGeneratedKernel Kernel(std::string name, std::vector<TExprPtr> stmts,
                               std::vector<std::string> entrypoints) {
   return NQdb::TGeneratedKernel{
@@ -291,6 +307,23 @@ TEST(FinalizeFused, ReusesPreviouslyRenamedFunctionComponent) {
                                       "__qdb_k1_entry"}));
 }
 
+// (fnptr f) refers to f as a call does: a renamed kernel points at its own f.
+TEST(FinalizeFused, RenamesFnPtrTargets) {
+  auto k0 = Kernel("k0", {MarkerFunction("entry", 0), FnPtrFunction("create", "entry")}, {"create"});
+  auto k1 = Kernel("k1", {MarkerFunction("entry", 1), FnPtrFunction("create", "entry")}, {"create"});
+
+  std::array<NQdb::TGeneratedKernel *, 2> kernels{&k0, &k1};
+  auto fused = NQdb::BuildFusedProgram(
+      std::span<NQdb::TGeneratedKernel *const>(kernels.data(), kernels.size()));
+
+  EXPECT_EQ(FunctionDeclNames(fused.Program),
+            (std::vector<std::string>{"entry", "create", "__qdb_k1_entry", "__qdb_k1_create"}));
+  const auto &stmts = TMaybeNode<TBlockExpr>(fused.Program).Cast()->Stmts;
+  auto create = TMaybeNode<TFunDecl>(stmts.back()).Cast();
+  auto fnptr = TMaybeNode<TUnaryExpr>(create->Body()->Stmts[0]).Cast();
+  EXPECT_EQ(TMaybeNode<TIdentExpr>(fnptr->Operand).Cast()->Name, "__qdb_k1_entry");
+}
+
 // Library functions are keyed by their file: equal names and signatures from two files
 // stay apart, clones of one file are shared.
 TEST(FinalizeFused, KeysLibraryFunctionsByFile) {
@@ -343,7 +376,7 @@ TEST(FinalizeFused, DeclaresAotFunctionsExtern) {
 // The binary carries the ahead-of-time object of every kernel/state function.
 TEST(FinalizeFused, ProcessDefinesEveryAotFunction) {
   const auto &names = NQdb::TestModuleBase()->AotFunctions();
-  EXPECT_TRUE(names.contains("qdb_filter_view"));
+  EXPECT_TRUE(names.contains("qdb_filter_execute"));
   for (const auto &name : names) {
     EXPECT_NE(dlsym(RTLD_DEFAULT, name.c_str()), nullptr) << name;
   }

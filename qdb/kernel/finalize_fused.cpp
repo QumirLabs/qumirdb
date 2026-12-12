@@ -15,6 +15,7 @@ namespace NQdb {
 namespace {
 
 using namespace NQumir::NAst;
+using namespace NQumir::NAst::NLiterals;
 
 std::string KernelPrefix(size_t index) {
   return "__qdb_k" + std::to_string(index) + "_";
@@ -34,17 +35,27 @@ std::string TypeKeyString(const TTypePtr &type) {
   return NQumir::NAst::TypeKey(type);
 }
 
+// The function name a call or a (fnptr f) refers to, or null.
+TIdentExpr *FunctionReference(const TExprPtr &expr) {
+  if (auto call = TMaybeNode<TCallExpr>(expr)) {
+    return TMaybeNode<TIdentExpr>(call.Cast()->Callee()).Cast();
+  }
+  if (auto unary = TMaybeNode<TUnaryExpr>(expr)) {
+    auto *fnptr = unary.Cast();
+    return fnptr->Operator == "fnptr"_op ? TMaybeNode<TIdentExpr>(fnptr->Operand).Cast() : nullptr;
+  }
+  return nullptr;
+}
+
 void RewriteCalls(const TExprPtr &expr,
                   const std::unordered_map<std::string, std::string> &renames) {
   if (!expr) {
     return;
   }
 
-  if (auto call = TMaybeNode<TCallExpr>(expr)) {
-    if (auto callee = TMaybeNode<TIdentExpr>(call.Cast()->Callee())) {
-      if (auto it = renames.find(callee.Cast()->Name); it != renames.end()) {
-        callee.Cast()->Name = it->second;
-      }
+  if (auto *callee = FunctionReference(expr)) {
+    if (auto it = renames.find(callee->Name); it != renames.end()) {
+      callee->Name = it->second;
     }
   }
 
@@ -60,13 +71,9 @@ void CollectLocalCalls(const TExprPtr &expr,
     return;
   }
 
-  if (auto call = TMaybeNode<TCallExpr>(expr)) {
-    if (auto callee = TMaybeNode<TIdentExpr>(call.Cast()->Callee())) {
-      const auto &name = callee.Cast()->Name;
-      if (localNames.contains(name)) {
-        calls.insert(name);
-      }
-    }
+  if (auto *callee = FunctionReference(expr);
+      callee && localNames.contains(callee->Name)) {
+    calls.insert(callee->Name);
   }
 
   for (const auto &child : expr->Children()) {

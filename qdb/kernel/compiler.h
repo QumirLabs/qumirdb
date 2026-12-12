@@ -460,20 +460,6 @@ TJoinHashKernels::TKeyRangeDispatch BindJoinKeyRange(
     std::shared_ptr<TKernelSlot> slot,
     std::vector<int64_t> keyColumns);
 
-// The runtime-filter kernel of a query: its slot and its index in the sink
-// (0 without a sink).
-struct TRuntimeFilterKernel {
-    std::shared_ptr<TKernelSlot> Slot;
-    uint32_t Kernel = 0;
-};
-
-// A stage kernel of the create/execute ABI (TKernelCreateFn, TKernelExecuteFn).
-struct TStageKernel {
-    std::shared_ptr<TKernelSlot> Slot;
-    // Index of the kernel in the sink (0 without a sink).
-    uint32_t Kernel = 0;
-};
-
 // Compiles qumir core-lang kernel sources to LLVM JIT function pointers.
 class TKernelCompiler {
 public:
@@ -644,10 +630,10 @@ public:
     // Compiles the filter stage kernel (kernel/state/filter.oz) for the given input
     // struct type and predicate. Its entries follow TKernelCreateFn and
     // TKernelExecuteFn.
-    TStageKernel CompileFilter(const NKernel::TOperatorKernelSpec& spec);
+    TGeneratedKernel CompileFilter(const NKernel::TOperatorKernelSpec& spec);
 
     // Entry points follow RuntimeFilterKernelEntrypoints.
-    TRuntimeFilterKernel CompileRuntimeFilter();
+    TGeneratedKernel CompileRuntimeFilter();
 
     // Compiles a project kernel for the computed (non-ident) projections.
     // computedExprs and computedTypes are parallel; computedTypes[k] is the

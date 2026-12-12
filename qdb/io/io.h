@@ -43,7 +43,6 @@ struct TColumn {
 };
 
 // Mirrored by TColumn in qumirdb.oz, ColumnType in qumirdb.cpp and the exported browser layout.
-// join/materialize.oz and sort/materialize.oz allocate columns with this literal size.
 static_assert(sizeof(TColumn) == 56);
 static_assert(sizeof(TStringDictionary) == 40);
 

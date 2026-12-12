@@ -2,6 +2,7 @@
 
 #include <qdb/exec/kernel_rowset.h>
 #include <qdb/kernel/compiler.h>
+#include <qdb/kernel/execution_context.h>
 #include <qdb/kernel/generated.h>
 #include <qdb/modules/qumirdb_runtime.h>
 
@@ -14,13 +15,16 @@ namespace NQdb::NTest {
 // Runs one batch through a stage kernel as TKernelTask does: the batch is lent
 // for the call. Returns the output, RowCount 0 for none; Release frees it.
 inline TRowSet ExecuteStageKernel(
-    const TStageKernel& kernel,
+    const TGeneratedKernel& kernel,
     TRowSet input,
     const std::vector<int64_t>& words = {-1})
 {
+    // The state lives in the heap of the call, as in a query's task heap.
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
     TStringArena strings;
-    const TKernelStatic header{.Regexes = nullptr, .Strings = &strings, .Words = words.data()};
-    auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &header);
+    const TKernelParams params{.Regexes = nullptr, .Strings = &strings, .Words = words.data()};
+    auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
     TRowSet output = {};
     const int64_t status = kernel.Slot->Call<TKernelExecuteFn>(1, state, int64_t{0}, &input, &output);
     Release(&input);
@@ -33,7 +37,7 @@ inline TRowSet ExecuteStageKernel(
 
 // The selection a filter kernel computes over the rows input.Selection selects.
 // The input stays the caller's: the kernel takes an unowned copy.
-inline std::vector<uint8_t> FilterSelection(const TStageKernel& kernel, TRowSet input)
+inline std::vector<uint8_t> FilterSelection(const TGeneratedKernel& kernel, TRowSet input)
 {
     input.Destroy = nullptr;
     auto output = ExecuteStageKernel(kernel, input);
