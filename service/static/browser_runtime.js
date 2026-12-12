@@ -3528,9 +3528,10 @@ class OneRowTask {
   }
 }
 
-// Drives a stage kernel of the create/execute ABI with one input and one
-// output, as TKernelTask natively: feeds it every input batch, then null at the
-// end, and pushes each output batch it fills.
+// Drives a stage kernel of the create/execute ABI with input ports 0..n-1 and
+// one output, as TKernelTask natively: feeds it the next batch of the port it
+// asks for, or null at that port's end, calls it without input while it has
+// output, and pushes each output batch it fills.
 class KernelTask {
   constructor(stage, layout, shared) {
     this.stage = stage;
@@ -3539,9 +3540,11 @@ class KernelTask {
     this.kernel = null;
     this.run = null;
     this.state = null;
-    // What the last execute asked for (layout.kernelStatus).
-    this.status = layout.kernelStatus.needInput;
-    this.inputEnded = false;
+    // What the last execute asked for (layout.kernelStatus). The first call has
+    // no input, as after HAS_OUTPUT: the kernel names the port it reads first.
+    this.status = layout.kernelStatus.hasOutput;
+    // Per input port: its end was fed.
+    this.inputEnded = [];
     this.done = false;
     this.rows = 0;
     shared.lentInputs ||= new Map();
@@ -3629,11 +3632,11 @@ class KernelTask {
     let port = statuses.noInput;
     let fetched = null;
     if (this.status !== statuses.hasOutput) {
-      fetched = this.node.inbound[0].connection.fetch();
+      fetched = this.node.inbound[this.status].connection.fetch();
       if (fetched.result === FetchResult.NO_DATA) return TaskResult.NEED_DATA;
       port = this.status;
       if (fetched.result === FetchResult.FINISHED) {
-        this.inputEnded = true;
+        this.inputEnded[port] = true;
         fetched = null;
       }
     }
@@ -3679,11 +3682,16 @@ class KernelTask {
       this.done = true;
       return TaskResult.FINISHED;
     }
-    if (this.status === statuses.needInput && this.inputEnded) {
-      throw new Error(`${stageLabel(this.stage)}: the kernel asks for input 0 after its end`);
+    const inputs = this.node.inbound.length;
+    if (this.status >= inputs) {
+      throw new Error(
+        `${stageLabel(this.stage)}: the kernel asks for input ${this.status} of ${inputs}`);
     }
-    if (this.status !== statuses.needInput && this.status !== statuses.hasOutput) {
-      // Input ports p > 0 come with the first operator of two inputs.
+    if (this.status >= 0 && this.inputEnded[this.status]) {
+      throw new Error(
+        `${stageLabel(this.stage)}: the kernel asks for input ${this.status} after its end`);
+    }
+    if (this.status < 0 && this.status !== statuses.hasOutput) {
       throw new Error(`${stageLabel(this.stage)}: unsupported kernel status ${this.status}`);
     }
     return TaskResult.OK;

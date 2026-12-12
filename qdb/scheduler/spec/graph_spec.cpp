@@ -453,7 +453,7 @@ std::unique_ptr<ITask> MakeNodeTask(
                 .Words = FilterStageWords(node.Plan.KeptInputColumns),
             });
             return std::make_unique<TKernelTask>(
-                std::move(code), InputPort(connections, node.In), OutputPort(connections, node.Out));
+                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TProjectNode>) {
             return MakeProcessTask(
                 BindProjectProcess(node.Plan, context),

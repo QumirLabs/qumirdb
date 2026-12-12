@@ -360,12 +360,15 @@ struct TKernelCode {
     std::vector<int64_t> Words;
 };
 
-// Drives a stage kernel with one input and one output: feeds it every input
-// batch, then null at the end, calls it without input while it has output, and
-// pushes each output batch it fills.
+// Drives a stage kernel with input ports 0..n-1 and one output: feeds it the
+// next batch of the port it asks for, or null at that port's end, calls it
+// without input while it has output, and pushes each output batch it fills.
+// It wakes every producer (ITask's WantsInput): waking only the asked port's
+// serialized the two pipelines of a symmetric join (TPC-DS SF1 +10%, q87 2x).
 class TKernelTask final : public ITask {
 public:
-    TKernelTask(std::shared_ptr<const TKernelCode> code, TInputPort input, TOutputPort output);
+    // Input port p of the kernel is inputs[p].
+    TKernelTask(std::shared_ptr<const TKernelCode> code, std::vector<TInputPort> inputs, TOutputPort output);
     ~TKernelTask() override;
 
     ETaskResult Execute() override;
@@ -378,10 +381,11 @@ private:
     TKernelParams Params_;
     // Opaque: the kernel's create made it.
     void* State_ = nullptr;
-    // What the last execute asked for.
-    int64_t Status_ = KernelNeedInput;
-    bool InputEnded_ = false;
-    TInputPort Input_;
+    // What the last execute asked for. The first call has no input, as after
+    // HAS_OUTPUT: the kernel names the port it reads first.
+    int64_t Status_ = KernelHasOutput;
+    std::vector<TInputPort> Inputs_;
+    std::vector<bool> InputEnded_;
     TOutputPort Output_;
     // An output the full queue did not take.
     TRowSet Pending_ = {};

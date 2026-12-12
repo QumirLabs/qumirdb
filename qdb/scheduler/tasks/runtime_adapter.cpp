@@ -755,14 +755,15 @@ const std::shared_ptr<void>& TUnaryTask::State() const {
 }
 
 TKernelTask::TKernelTask(
-    std::shared_ptr<const TKernelCode> code, TInputPort input, TOutputPort output)
+    std::shared_ptr<const TKernelCode> code, std::vector<TInputPort> inputs, TOutputPort output)
     : Code_(std::move(code))
     , Params_{
           .Regexes = Code_->Runtime ? Code_->Runtime->Regexes.Handles() : nullptr,
           .Strings = &Strings_,
           .Words = Code_->Words.data(),
       }
-    , Input_(input)
+    , Inputs_(std::move(inputs))
+    , InputEnded_(Inputs_.size(), false)
     , Output_(output)
 {}
 
@@ -794,7 +795,7 @@ ETaskResult TKernelTask::Execute() {
     std::unique_ptr<TRowSet, void (*)(TRowSet*)> lent(nullptr, Release);
     int64_t port = KernelNoInput;
     if (Status_ != KernelHasOutput) {
-        const auto fetch = Input_.Fetch(input);
+        const auto fetch = Inputs_[Status_].Fetch(input);
         if (fetch == EFetchResult::NO_DATA) {
             return ETaskResult::NEED_DATA;
         }
@@ -802,7 +803,7 @@ ETaskResult TKernelTask::Execute() {
         if (fetch == EFetchResult::OK) {
             lent.reset(&input);
         } else {
-            InputEnded_ = true;
+            InputEnded_[port] = true;
         }
     }
     if (!State_) {
@@ -819,10 +820,13 @@ ETaskResult TKernelTask::Execute() {
     }
     if (Status_ == KernelFinished) {
         Finished_ = true;
-    } else if (Status_ == KernelNeedInput && InputEnded_) {
-        throw std::logic_error("kernel task: the kernel asks for input 0 after its end");
-    } else if (Status_ != KernelNeedInput && Status_ != KernelHasOutput) {
-        // Input ports p > 0 come with the first operator of two inputs.
+    } else if (Status_ >= static_cast<int64_t>(Inputs_.size())) {
+        throw std::logic_error("kernel task: the kernel asks for input " + std::to_string(Status_)
+            + " of " + std::to_string(Inputs_.size()));
+    } else if (Status_ >= 0 && InputEnded_[Status_]) {
+        throw std::logic_error(
+            "kernel task: the kernel asks for input " + std::to_string(Status_) + " after its end");
+    } else if (Status_ < 0 && Status_ != KernelHasOutput) {
         throw std::logic_error("kernel task: unsupported kernel status " + std::to_string(Status_));
     }
     if (output.RowCount > 0) {
@@ -1661,7 +1665,9 @@ void TUnaryTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
 }
 
 void TKernelTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
-    setup.Input(Input_);
+    for (auto& input : Inputs_) {
+        setup.Input(input);
+    }
     setup.Output(Output_);
 }
 
@@ -1726,7 +1732,8 @@ bool TUnaryTask::RebindPort(const TPortRebind& rebind) {
 }
 
 bool TKernelTask::RebindPort(const TPortRebind& rebind) {
-    return rebind.Apply(Input_) || rebind.Apply(Output_);
+    return std::ranges::any_of(Inputs_, [&](auto& input) { return rebind.Apply(input); })
+        || rebind.Apply(Output_);
 }
 
 bool TSinkTask::RebindPort(const TPortRebind& rebind) {
