@@ -315,7 +315,7 @@
       (if (> num_aggs (: 0 i64))
         (block
           (= new_agg_buffers (cast
-            (call qdb_alloc (* num_aggs (: 8 i64))) <ptr <ptr i64>>))))
+            (call qdb_alloc (* num_aggs (call builtin::sizeof (cast 0 <ptr <ptr i64>>)))) <ptr <ptr i64>>))))
       (var allocation_failed bool)
       (= allocation_failed #f)
       (if (== (cast new_keys i64) (: 0 i64))

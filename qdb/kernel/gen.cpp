@@ -3126,7 +3126,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
     builder
         .Var("agg_masks", ptrPtrU8Type)
         .Assign("agg_masks", allocAs(ptrPtrU8Type,
-            Oz::Mul(number(std::max<int64_t>(aggCount, 1)), sizeOf(ptrPtrI64Type))));
+            Oz::Mul(number(std::max<int64_t>(aggCount, 1)), sizeOf(ptrPtrU8Type))));
     remember("agg_masks");
 
     builder
