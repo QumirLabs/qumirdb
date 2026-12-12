@@ -60,8 +60,9 @@
     (block
       (var words = (field (index params 0) Words))
       (var keys = (index words 0))
-      (var descs = (cast (call qdb_alloc keys) <ptr bool>))
-      (var nulls_firsts = (cast (call qdb_alloc keys) <ptr bool>))
+      (var flags_size = (* keys (call builtin::sizeof (cast 0 <ptr bool>))))
+      (var descs = (cast (call qdb_alloc flags_size) <ptr bool>))
+      (var nulls_firsts = (cast (call qdb_alloc flags_size) <ptr bool>))
       (var k = 0)
       (while (< k keys)
         (block
@@ -204,7 +205,7 @@
           (field_assign window Phase 3)
           (return (call qdb_kernel_finished))))
       (call window_reserve_work window n)
-      ;; Its count of rows is output's RowCount.
+      ;; oz requires a call's result to be bound; output carries this row count.
       (var materialized = (call (field window Run)
         (field (field window Batches) Items) (field window Rows) (field window Work)
         (field window Counts) n (field window Descs) (field window NullsFirsts) (! partial)
