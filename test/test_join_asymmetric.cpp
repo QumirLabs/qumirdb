@@ -1777,12 +1777,13 @@ TEST_F(OuterStreamJoin, InnerGivesBackTheStoredStreamSideAtTheSwitch) {
 // Once both inputs of a symmetric outer join end, its unmatched left rows go
 // out, then the right ones. A side no output to come reads is given back at once.
 TEST_F(OuterStreamJoin, SymmetricOuterGivesBackTheSideNoOutputReads) {
-    // No key matches, and the rows of a side fill three outputs.
+    // No key matches. A side fills two and a half outputs, so the third output of
+    // a FULL join holds rows of both.
     TSideRows leftRows(3);
     TSideRows rightRows(3);
     std::vector<TOuterRow> unmatchedLeft;
     std::vector<TOuterRow> unmatchedRight;
-    for (int64_t key = 0; key < 3 * JoinOutputBatchRows; ++key) {
+    for (int64_t key = 0; key < 5 * JoinOutputBatchRows / 2; ++key) {
         leftRows[key % 3].push_back({key, key * 10});
         rightRows[key % 3].push_back({-1 - key, key});
         unmatchedLeft.push_back({key, key * 10, std::nullopt, std::nullopt});
@@ -1795,7 +1796,7 @@ TEST_F(OuterStreamJoin, SymmetricOuterGivesBackTheSideNoOutputReads) {
 
     // The batches of the left and the right side released after each output.
     using TReleased = std::vector<std::pair<size_t, size_t>>;
-    const TReleased fullReleased = {{0, 0}, {0, 0}, {3, 0}, {3, 0}, {3, 0}, {3, 3}};
+    const TReleased fullReleased = {{0, 0}, {0, 0}, {3, 0}, {3, 0}, {3, 3}};
     struct TCase {
         EJoinType Type;
         TExprPtr Residual;
@@ -1903,8 +1904,12 @@ TEST_F(OuterStreamJoin, SymmetricTakesTheOtherInputWhileThePreferredIsEmpty) {
             ASSERT_TRUE(inputs[1 - fast].Push(0, std::move(batch)));
             inputs[0].Finish(0);
             inputs[1].Finish(0);
-            while (task.Execute() != ETaskResult::FINISHED) {
+            // Each call gives an output, and no case has more than two.
+            auto result = ETaskResult::OK;
+            for (int call = 0; call < 4 && result == ETaskResult::OK; ++call) {
+                result = task.Execute();
             }
+            ASSERT_EQ(result, ETaskResult::FINISHED);
 
             std::vector<TOuterRow> rows;
             while (output.Fetch(0, batch) == EFetchResult::OK) {
