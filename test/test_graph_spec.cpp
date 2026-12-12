@@ -985,8 +985,23 @@ TEST(GraphSpec, RejectsInvalidSpecs)
 
     // A pass-through whose computed column has no string and nullable flags.
     spec = FanOutSpec();
+    auto expectMessage = [&](const char* message) {
+        try {
+            MaterializeGraph(spec, &sink, slots);
+            ADD_FAILURE() << "no exception, expected: " << message;
+        } catch (const std::runtime_error& error) {
+            EXPECT_NE(std::string(error.what()).find(message), std::string::npos) << error.what();
+        }
+    };
     spec.Nodes[1].Body = TPartialAggregateNode{.In = {0, 0}, .Out = {1, 0}, .PassThrough = TProjectPlanData{.ComputedWidths = {8}}};
-    EXPECT_THROW(MaterializeGraph(spec, &sink, slots), std::runtime_error);
+    expectMessage("must have a width, a string flag and a nullable flag each");
+    // A computed column index past the computed widths.
+    spec.Nodes[1].Body = TPartialAggregateNode{.In = {0, 0}, .Out = {1, 0}, .PassThrough = TProjectPlanData{
+        .Columns = {{.Computed = true, .Index = 1}},
+        .ComputedWidths = {8},
+        .ComputedIsString = {false},
+        .ComputedIsNullable = {false}}};
+    expectMessage("project column index is out of range");
 
     // Runtime filters need the runtime-filter kernel; records index the filter table.
     spec = FanOutSpec();

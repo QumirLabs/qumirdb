@@ -192,11 +192,8 @@
                       (var size = (field (index views r) Size))
                       (var source = (field (index views r) Data))
                       (var at = (index offsets r))
-                      (var b = 0)
-                      (while (< b size)
-                        (block
-                          (= bytes [(+ at b)] (index source b))
-                          (= b (+ b 1))))
+                      (var dst = (cast (+ (cast bytes i64) at) <ptr u8>))
+                      (var copied = (call qdb_string_copy_bytes dst source size))
                       (= r (+ r 1))))
                   (call qdb_free (cast (index out k) <ptr i8>))
                   (= out [k] bytes)
