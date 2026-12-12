@@ -277,8 +277,7 @@ TEST_P(ProjectKernelTask, ProjectsEveryBatchAndReleasesItWithTheOutput) {
     }
     input.Finish(0);
 
-    // The first call is the call without input; then one per batch.
-    EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::OK);
+    // An output per batch; the first run also makes the call without input.
     EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::OK);
     EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::OK);
     EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::FINISHED);

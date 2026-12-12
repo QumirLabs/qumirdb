@@ -616,16 +616,15 @@ TEST(OperatorInstrumentation, KernelsReportToTheCountersOfTheirTask) {
     TTaskInstrumentationSetup setup(node, types);
     task.ConfigureInstrumentation(setup);
     ASSERT_TRUE(input.Push(0, TRowSet{.Columns = &column, .ColumnCount = 1, .RowCount = 4, .RefCount = 1}));
-    input.Finish(0);
     TExecutionState state(1);
     TExecutionContext context{.State = &state};
 
-    EXPECT_EQ(ExecuteTask(node, context), ETaskResult::OK);
-    EXPECT_EQ(ExecuteTask(node, context), ETaskResult::OK);
+    EXPECT_EQ(ExecuteTask(node, context), ETaskResult::NEED_DATA);
     const auto& counters = *node.Instrumentation;
     EXPECT_EQ(counters.RetainedInputBytes, 32u);
     EXPECT_EQ(counters.Groups, 3u);
     EXPECT_EQ(counters.HashCapacity, 8u);
+    input.Finish(0);
     EXPECT_EQ(ExecuteTask(node, context), ETaskResult::FINISHED);
     EXPECT_EQ(counters.RetainedInputBytes, 0u);
     EXPECT_EQ(counters.RetainedInputPeakBytes, 32u);
@@ -700,28 +699,26 @@ TEST(OperatorInstrumentation, KernelsReportTheirHashTables) {
     node.Task = &task;
     node.Instrumentation = std::make_unique<TOperatorInstrumentation>();
     node.Instrumentation->Kernel = MeasurementKernel();
-    ASSERT_TRUE(input.Push(0, TRowSet{.Columns = &first, .ColumnCount = 1, .RowCount = 50, .RefCount = 1}));
-    ASSERT_TRUE(input.Push(0, TRowSet{.Columns = &second, .ColumnCount = 1, .RowCount = 50, .RefCount = 1}));
-    input.Finish(0);
     TExecutionState state(1);
     TExecutionContext context{.State = &state};
 
-    EXPECT_EQ(ExecuteTask(node, context), ETaskResult::OK);
+    EXPECT_EQ(ExecuteTask(node, context), ETaskResult::NEED_DATA);
     const auto& counters = *node.Instrumentation;
     EXPECT_TRUE(counters.HasHash);
     EXPECT_EQ(counters.Groups, 0u);
     // The init's report: 8 slots, or the 16 of one SSE2 swiss group.
     const auto initialCapacity = counters.HashCapacity;
     EXPECT_TRUE(initialCapacity == 8 || initialCapacity == 16) << initialCapacity;
-    for (int call = 0; call < 2; ++call) {
-        EXPECT_EQ(ExecuteTask(node, context), ETaskResult::OK);
-    }
+    ASSERT_TRUE(input.Push(0, TRowSet{.Columns = &first, .ColumnCount = 1, .RowCount = 50, .RefCount = 1}));
+    ASSERT_TRUE(input.Push(0, TRowSet{.Columns = &second, .ColumnCount = 1, .RowCount = 50, .RefCount = 1}));
+    EXPECT_EQ(ExecuteTask(node, context), ETaskResult::NEED_DATA);
     EXPECT_EQ(counters.Groups, 100u);
     EXPECT_EQ(counters.HashCapacity, 128u);
     // Every doubling up to 128 slots, over two batches.
     EXPECT_EQ(counters.Rehashes, std::countr_zero(uint64_t{128}) - std::countr_zero(initialCapacity));
     const auto memory = counters.HashMemoryPeakBytes;
     EXPECT_GT(memory, 128u * 8u);
+    input.Finish(0);
     EXPECT_EQ(ExecuteTask(node, context), ETaskResult::FINISHED);
     EXPECT_EQ(counters.HashMemoryPeakBytes, memory);
     EXPECT_EQ(counters.BuildMemoryPeakBytes, memory);

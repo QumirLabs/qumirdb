@@ -459,8 +459,7 @@ TEST_P(FilterKernelTask, ViewsEveryBatchAndReleasesItWithTheView) {
     }
     input.Finish(0);
 
-    // The call without input first, then a view per batch.
-    EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    // A view per batch; the first run also makes the call without input.
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);

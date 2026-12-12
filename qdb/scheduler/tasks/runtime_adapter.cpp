@@ -774,88 +774,84 @@ TKernelTask::~TKernelTask() {
 }
 
 ETaskResult TKernelTask::Execute() {
-    if (HasPending_) {
-        if (!Output_.Push(std::move(Pending_))) {
-            return ETaskResult::BLOCKED_OUTPUT;
-        }
-        HasPending_ = false;
-        if (Finished_) {
-            Output_.Finish();
-            return ETaskResult::FINISHED;
-        }
-    } else if (Finished_) {
+    if (Finished_ && !HasPending_) {
         return ETaskResult::FINISHED;
     }
     if (!Output_.CanPush()) {
         return ETaskResult::BLOCKED_OUTPUT;
     }
-    TRowSet input = {};
-    // The input is lent for the call: a kernel that keeps it moves it out, and
-    // this release becomes a no-op. A throwing kernel still releases it.
-    std::unique_ptr<TRowSet, void (*)(TRowSet*)> lent(nullptr, Release);
-    int64_t port = KernelNoInput;
-    if (Status_ != KernelHasOutput) {
-        const auto fetch = Inputs_[Status_].Fetch(input);
-        if (fetch == EFetchResult::NO_DATA) {
-            return ETaskResult::NEED_DATA;
+    // Reads on until there is output: a run per batch costs a trip through the
+    // ready queue for each and keeps its producers' buffers longer.
+    while (!HasPending_ && !Finished_) {
+        TRowSet input = {};
+        // The input is lent for the call: a kernel that keeps it moves it out, and
+        // this release becomes a no-op. A throwing kernel still releases it.
+        std::unique_ptr<TRowSet, void (*)(TRowSet*)> lent(nullptr, Release);
+        int64_t port = KernelNoInput;
+        if (Status_ != KernelHasOutput) {
+            const auto fetch = Inputs_[Status_].Fetch(input);
+            if (fetch == EFetchResult::NO_DATA) {
+                return ETaskResult::NEED_DATA;
+            }
+            port = Status_;
+            if (fetch == EFetchResult::OK) {
+                lent.reset(&input);
+            } else {
+                InputEnded_[port] = true;
+            }
         }
-        port = Status_;
-        if (fetch == EFetchResult::OK) {
-            lent.reset(&input);
-        } else {
-            InputEnded_[port] = true;
+        TRowSet output = {};
+        {
+            TKeptInputsScope kept(Kept_);
+            Kept_.Lend(lent.get());
+            if (!State_) {
+                State_ = Code_->Slot->Call<TKernelCreateFn>(0, &Params_);
+            }
+            try {
+                Status_ = Code_->Slot->Call<TKernelExecuteFn>(1, State_, port, lent.get(), &output);
+            } catch (...) {
+                // A partly built output releases what its record owns, the taken inputs too.
+                DestroyKernelOwnedRowSet(&output);
+                throw;
+            }
         }
-    }
-    TRowSet output = {};
-    {
-        TKeptInputsScope kept(Kept_);
-        Kept_.Lend(lent.get());
-        if (!State_) {
-            State_ = Code_->Slot->Call<TKernelCreateFn>(0, &Params_);
+        lent.reset();
+        // Released here unless it has rows to push: also when the status is bad.
+        std::unique_ptr<TRowSet, void (*)(TRowSet*)> adopted(nullptr, Release);
+        if (output.RowCount > 0 || output.Private) {
+            AdoptKernelOwnedRowSet(output);
+            adopted.reset(&output);
         }
-        try {
-            Status_ = Code_->Slot->Call<TKernelExecuteFn>(1, State_, port, lent.get(), &output);
-        } catch (...) {
-            // A partly built output releases what its record owns, the taken inputs too.
-            DestroyKernelOwnedRowSet(&output);
-            throw;
+        if (Status_ == KernelFinished) {
+            Finished_ = true;
+        } else if (Status_ == KernelError) {
+            throw std::logic_error("kernel task: the kernel failed with status ERROR");
+        } else if (Status_ >= static_cast<int64_t>(Inputs_.size())) {
+            throw std::logic_error("kernel task: the kernel asks for input " + std::to_string(Status_)
+                + " of " + std::to_string(Inputs_.size()));
+        } else if (Status_ >= 0 && InputEnded_[Status_]) {
+            throw std::logic_error(
+                "kernel task: the kernel asks for input " + std::to_string(Status_) + " after its end");
+        } else if (Status_ < 0 && Status_ != KernelHasOutput) {
+            throw std::logic_error("kernel task: unsupported kernel status " + std::to_string(Status_));
         }
-    }
-    lent.reset();
-    // Adopted before the status check, so a bad status still releases the output.
-    std::unique_ptr<TRowSet, void (*)(TRowSet*)> adopted(nullptr, Release);
-    if (output.RowCount > 0 || output.Private) {
-        AdoptKernelOwnedRowSet(output);
-        adopted.reset(&output);
-    }
-    if (Status_ == KernelFinished) {
-        Finished_ = true;
-    } else if (Status_ == KernelError) {
-        throw std::logic_error("kernel task: the kernel failed with status ERROR");
-    } else if (Status_ >= static_cast<int64_t>(Inputs_.size())) {
-        throw std::logic_error("kernel task: the kernel asks for input " + std::to_string(Status_)
-            + " of " + std::to_string(Inputs_.size()));
-    } else if (Status_ >= 0 && InputEnded_[Status_]) {
-        throw std::logic_error(
-            "kernel task: the kernel asks for input " + std::to_string(Status_) + " after its end");
-    } else if (Status_ < 0 && Status_ != KernelHasOutput) {
-        throw std::logic_error("kernel task: unsupported kernel status " + std::to_string(Status_));
-    }
-    if (output.RowCount > 0) {
-        adopted.release();
-        if (!Output_.Push(std::move(output))) {
+        if (output.RowCount > 0) {
+            adopted.release();
             Pending_ = output;
             HasPending_ = true;
-            return ETaskResult::BLOCKED_OUTPUT;
         }
     }
-    // An output without rows still releases what its record owns.
-    adopted.reset();
-    if (Finished_) {
-        Output_.Finish();
-        return ETaskResult::FINISHED;
+    if (HasPending_) {
+        if (!Output_.Push(std::move(Pending_))) {
+            return ETaskResult::BLOCKED_OUTPUT;
+        }
+        HasPending_ = false;
     }
-    return ETaskResult::OK;
+    if (!Finished_) {
+        return ETaskResult::OK;
+    }
+    Output_.Finish();
+    return ETaskResult::FINISHED;
 }
 
 TSinkTask::TSinkTask(
