@@ -247,7 +247,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // qumirdb.oz gains qdb_dict_hash and qdb_dict_eq; aggregate keys read DictString codes.
 // join_rows.oz: jr_match_chain decides a key match by the residual (jr_residual).
 // filter.oz builds the filter view; owner records end with the taken inputs.
-constexpr const char* KernelLibVersion = "77";
+// qumirdb.oz gains the owner-record helpers (qdb_rowset_*); buffer indices count from 0.
+constexpr const char* KernelLibVersion = "78";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

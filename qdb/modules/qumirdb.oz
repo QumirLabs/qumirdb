@@ -215,6 +215,22 @@
       (= owners [(+ (+ count_at count) 1)] (cast taken i64))
       (= owners [count_at] (+ count 1))))
 
+  ;; Frees the buffers and the owner record of a rowset the kernel built and no
+  ;; longer needs, which took no inputs; out is left without a record.
+  (fun qdb_rowset_free ((var out <ref TRowSet>))
+    (attrs cacheable)
+    (block
+      (var owners = (field out Private))
+      (if (== (cast owners i64) 0)
+        (block (return)))
+      (var i = 1)
+      (while (<= i (index owners 0))
+        (block
+          (call qdb_free (cast (index owners i) <ptr i8>))
+          (= i (+ i 1))))
+      (call qdb_free (cast owners <ptr i8>))
+      (field_assign out Private (cast 0 <ptr i64>))))
+
   ;; realloc implemented in Oz on top of qdb_alloc/qdb_free: the caller passes
   ;; the number of live bytes to preserve (old_size), so we copy only that much
   ;; instead of the whole old allocation. Word-copy the 8-byte-aligned bulk, then

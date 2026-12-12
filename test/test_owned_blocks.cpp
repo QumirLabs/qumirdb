@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <qdb/io/io.h>
+#include <qdb/kernel/execution_context.h>
 #include <qdb/kernel/lib.h>
 #include <qdb/modules/qumirdb.h>
 #include <qdb/modules/qumirdb_runtime.h>
@@ -65,7 +67,15 @@ constexpr const char* ArenaAdapterTestSource = R"(
       (return (&& ok
                   (== (cast (field ht OwnedBlocks) i64) 0)
                   (== (field ht OwnedBlockCount) 0)
-                  (== (field ht OwnedBlockCapacity) 0))))))
+                  (== (field ht OwnedBlockCapacity) 0)))))
+
+  ;; Builds a rowset of two buffers, the columns and one more, and frees it.
+  (fun test_rowset_free ((var out <ref TRowSet>)) -> bool
+    (block
+      (var columns = (call qdb_rowset_begin out 2 5 2))
+      (call qdb_rowset_own out 1 (call qdb_alloc 40))
+      (call qdb_rowset_free out)
+      (return (== (cast (field out Private) i64) 0)))))
 )";
 
 std::unique_ptr<NQumir::TLLVMRunner> CompileOwnedBlocks(
@@ -240,6 +250,17 @@ TEST(OwnedBlocks, HashTableAdaptersWriteBackReallocatedRegistry) {
     ASSERT_NE(entry, nullptr);
     auto testAdapters = reinterpret_cast<TArenaAdapterTest>(entry);
     EXPECT_TRUE(testAdapters());
+}
+
+TEST(OwnedBlocks, RowSetFreeReturnsItsBuffersToTheHeap) {
+    void* entry = nullptr;
+    auto runner = CompileOwnedBlocks("test_rowset_free", entry);
+    ASSERT_NE(entry, nullptr);
+    NQdb::TKernelHeap heap;
+    NQdb::TKernelHeapScope scope(heap);
+    NQdb::TRowSet rowSet{};
+    EXPECT_TRUE(reinterpret_cast<bool (*)(NQdb::TRowSet*)>(entry)(&rowSet));
+    EXPECT_EQ(heap.Bytes(), 0u);
 }
 
 TEST(OwnedBlocks, HashTableUsesFormerScratchSlots) {
