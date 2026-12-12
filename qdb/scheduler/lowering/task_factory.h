@@ -37,17 +37,6 @@ struct TSchedulerSourceState {
 // Source code that reads TSchedulerSourceState::Source until it ends.
 std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode();
 
-struct TAggregateBlockingState : TProcessorTaskState<TAggregateBlockingState> {
-    explicit TAggregateBlockingState(
-        TAggregateKernels kernels,
-        TAggregateTablePlan plan)
-        : Processor(std::move(kernels), plan)
-    {}
-
-    TAggregateProcessor Processor;
-    bool Done = false;
-};
-
 struct TPartialAggregateBlockingState : TProcessorTaskState<TPartialAggregateBlockingState> {
     TPartialAggregateBlockingState(
         TAggregateKernels kernels,
@@ -60,50 +49,6 @@ struct TPartialAggregateBlockingState : TProcessorTaskState<TPartialAggregateBlo
     TPartialAggregateProcessor Processor;
     bool Done = false;
 };
-
-struct TGroupingSetsBlockingState : TProcessorTaskState<TGroupingSetsBlockingState> {
-    TGroupingSetsBlockingState(
-        TAggregateKernels kernels, TAggregateTablePlan plan,
-        TAggregateKernels merge, TAggregateTablePlan mergePlan,
-        std::vector<std::vector<size_t>> sets, size_t numKeys)
-        : Processor(std::move(kernels), plan, std::move(merge), mergePlan, std::move(sets), numKeys)
-    {}
-
-    TGroupingSetsAggregateProcessor Processor;
-    bool Done = false;
-};
-
-// Blocking code that feeds every input row to the processor of TState (an
-// aggregate or grouping-sets state), then emits the groups: one batch per
-// Finish call that returns true.
-template <class TState>
-std::shared_ptr<const NScheduler::TBlockingCode> MakeAggregateBlockingCode()
-{
-    return std::make_shared<NScheduler::TBlockingCode>(
-        [](NScheduler::ITaskState& state, NScheduler::TInputPort& input, TRowSet& output) {
-            auto* s = &static_cast<TState&>(state);
-            if (s->Done) {
-                return s->Processor.Finish(output)
-                    ? NScheduler::ETaskResult::OK
-                    : NScheduler::ETaskResult::FINISHED;
-            }
-            TRowSet rowSet{};
-            while (true) {
-                auto fetch = input.Fetch(rowSet);
-                if (fetch == NScheduler::EFetchResult::NO_DATA) {
-                    return NScheduler::ETaskResult::NEED_DATA;
-                }
-                if (fetch == NScheduler::EFetchResult::FINISHED) {
-                    s->Done = true;
-                    s->Processor.Finish(output);
-                    return NScheduler::ETaskResult::OK;
-                }
-                s->Processor.Add(rowSet);
-                Release(&rowSet);
-                rowSet = {};
-            }
-        });
-}
 
 // Blocking code for TPartialAggregateBlockingState: emits each batch of
 // partial states as soon as the processor has one.

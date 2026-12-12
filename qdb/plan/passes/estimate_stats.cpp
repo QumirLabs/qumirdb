@@ -1762,7 +1762,7 @@ TStatsPtr ComputeAggregateStats(const NQumir::TIntrusivePtr<TAggregateOperator>&
     outputStats->RowCount = std::max<uint64_t>(1, static_cast<uint64_t>(rows));
     // A grouping set reads the input when no other set contains it (an equal
     // one only counts once); the other sets fold the groups of a superset, at
-    // most the output rows (TGroupingSetsAggregateProcessor).
+    // most the output rows (kernel/state/grouping_sets.oz).
     double inputPasses = 1.0;
     double foldedRows = 0.0;
     if (const auto& sets = aggregate->GroupingSets(); !sets.empty()) {

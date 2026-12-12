@@ -35,7 +35,7 @@ Kernels per operator:
   AST points into.
 - sort: generated sort/top-sort programs, with resolved key metadata for
   execution and export.
-- aggregate: one program with `agg_dispatch` and `agg_finish_rowset` for
+- aggregate: one program with `aggregate_dispatch` and `aggregate_finalize` for
   update/lifecycle and output finalization.
 - join: one program with dispatch and materialization entries, sharing
   probe/insert/finalization helpers; a separate hash kernel supports repartition.

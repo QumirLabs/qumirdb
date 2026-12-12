@@ -13,6 +13,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace NQdb {
 namespace NKernel {
@@ -277,7 +278,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
     NQumir::NAst::TTypePtr columnType = nullptr,
     const std::optional<TAggRowLayout>& rows = std::nullopt);
 
-// Builds agg_finish_rowset(ht, out_rowset) -> i64. The generated function
+// Builds aggregate_finalize(ht, out_rowset) -> i64. The generated function
 // allocates output TColumn buffers with qdb_alloc, calls
 // agg_measure_outputs/agg_finalize, writes a complete TRowSet into out_rowset, and
 // destroys ht before returning. rowLayout: the aggregate has a row layout, so
@@ -290,6 +291,24 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
     bool rowLayout = false);
+
+// Builds the stage entries of the kernel ABI, aggregate_create and
+// aggregate_execute: the library of kernel/state/aggregate.oz runs the table
+// through aggregate_dispatch and aggregate_finalize.
+NQumir::NAst::TExprPtr GenAggregateStageAst(
+    NQumir::NAst::TTypeFactory& types,
+    NQumir::NAst::TTypePtr rowSetType);
+
+// Builds the stage entries of a grouping-sets kernel: grouping_sets_create and
+// grouping_sets_execute over kernel/state/grouping_sets.oz, and
+// grouping_sets_dispatch and grouping_sets_finalize, which forward to the table
+// operations of the set program. `sets` and `merge` name the dispatch and the
+// finalize of each program.
+NQumir::NAst::TExprPtr GenGroupingSetsStageAst(
+    NQumir::NAst::TTypeFactory& types,
+    NQumir::NAst::TTypePtr rowSetType,
+    const std::vector<std::string>& sets,
+    const std::vector<std::string>& merge);
 
 // Measures output Data bytes for key columns and aggregate values. Fixed-width
 // outputs report row_count * width; strings report their stored byte lengths,

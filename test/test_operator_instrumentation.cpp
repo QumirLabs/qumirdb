@@ -237,20 +237,23 @@ TEST(OperatorInstrumentation, CountsSwissGrowthAfterAnotherTableMovesToRows) {
     auto kernels = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileAggregate(spec);
     TOperatorInstrumentation counters;
     counters.Kernel = MeasurementKernel();
-    TAggregateProcessor rows(kernels, {.Layout = EAggregateTableLayout::Row, .InitialGroups = 128});
-    TAggregateProcessor swiss(kernels, {.InitialCapacity = 8});
-    rows.SetInstrumentation(&counters, 0);
-    swiss.SetInstrumentation(&counters, 1);
+    // The heap of the query, which reclaims the tables.
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
+    std::array<uint8_t, TKernelCompiler::HashTableSize> rows{};
+    std::array<uint8_t, TKernelCompiler::HashTableSize> swiss{};
+    ASSERT_NE(kernels.Dispatch(rows.data(), nullptr, 128, static_cast<int64_t>(EAggregateKernelOp::InitRows)), 0);
+    ASSERT_NE(kernels.Dispatch(swiss.data(), nullptr, 8, static_cast<int64_t>(EAggregateKernelOp::Init)), 0);
+    counters.ObserveHash(rows.data(), 0, false);
+    counters.ObserveHash(swiss.data(), 1, false);
+    ASSERT_TRUE(counters.RowLayout);
+    const auto rehashes = counters.Rehashes;
     std::array<int64_t, 100> keys;
     std::iota(keys.begin(), keys.end(), 0);
     TColumn column{.Data = reinterpret_cast<char*>(keys.data())};
-    TRowSet batch{.Columns = &column, .ColumnCount = 1, .RowCount = 0, .RefCount = 1};
-    rows.Add(batch);
-    swiss.Add(batch);
-    ASSERT_TRUE(counters.RowLayout);
-    const auto rehashes = counters.Rehashes;
-    batch.RowCount = 100;
-    swiss.Add(batch);
+    TRowSet batch{.Columns = &column, .ColumnCount = 1, .RowCount = 100, .RefCount = 1};
+    ASSERT_GE(kernels.Dispatch(swiss.data(), &batch, 0, static_cast<int64_t>(EAggregateKernelOp::Update)), 0);
+    counters.ObserveHash(swiss.data(), 1, false);
     EXPECT_GT(counters.Rehashes, rehashes);
     EXPECT_EQ(counters.Rehashes, counters.HashGrowthEvents);
 }

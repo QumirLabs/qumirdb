@@ -22,13 +22,8 @@
     },
     {
       "entrypoints": {},
-      "groupKeys": [
-        "t.k"
-      ],
       "id": 1,
-      "initialCapacity": 8,
-      "keyCount": 1,
-      "kind": "aggregate",
+      "kind": "kernel",
       "label": "aggregate keys=[t.k] aggs=[sum_0=sum]",
       "output": [
         {
@@ -42,7 +37,15 @@
           "type": "i64"
         }
       ],
-      "stageId": 2
+      "stageId": 2,
+      "words": [
+        0,
+        8,
+        0,
+        0,
+        0,
+        0
+      ]
     },
     {
       "entrypoints": {},

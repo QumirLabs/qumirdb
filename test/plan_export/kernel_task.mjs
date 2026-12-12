@@ -7,13 +7,10 @@ import { readFileSync } from 'node:fs';
 
 import {
   browserExec,
-  caseTables,
   checkResult,
   compareResults,
   exportCase,
-  exportRequest,
   fixtureSource,
-  runExporter,
   sharedCase,
   typedResult,
 } from '../regtest_lib.mjs';
@@ -49,7 +46,7 @@ async function runWithKernel(context, kernel) {
 }
 
 // Runs `exec` with the filter's execute replaced as runWithKernel does; the
-// kernel also gets the env imports and the query module's exports.
+// kernel also gets the env imports.
 async function runExecWithKernel(
     context, exec, tables, kernel, { source = fixtureSource(tables), options = {} } = {}) {
   const entry = exec.nodes.find(stage => stage.kind === 'kernel' && stage.label.startsWith('filter '))
@@ -62,7 +59,6 @@ async function runExecWithKernel(
       memory: imports.env.memory,
       rowsetSize: exec.layout.rowset.size,
       env: imports.env,
-      exports: instance.exports,
     });
     return { exports: { ...instance.exports, [entry]: execute } };
   };
@@ -294,51 +290,6 @@ async function keepTwice(context) {
   assert.equal(releasedCount(batches), batches.length);
 }
 
-// A filter feeding operators/aggregate's GROUP BY. Its kernel groups every
-// input batch in a table of the aggregate's own kernel and reports it through
-// qdb_observe_hash, as an aggregate kernel does: the filter stage's counters
-// show the table the aggregate stage shows.
-async function observesHash(context) {
-  const test = sharedCase(context.regtest, 'operators/aggregate');
-  const tables = caseTables(test);
-  const options = { operatorInstrumentation: true };
-  const exec = browserExec(await runExporter(context.qdb, exportRequest(
-    'SELECT k AS k, sum(v) AS s FROM t WHERE v >= 0 GROUP BY k;', tables, options)));
-  const aggregate = exec.nodes.find(stage => stage.kind === 'aggregate');
-  const table = exec.layout.hashTable.size;
-  const result = await runExecWithKernel(context, exec, tables, (execute, { memory, env, exports }) => {
-    const dispatch = exports[aggregate.entrypoints.agg_dispatch];
-    let ht = null;
-    return (state, port, input, output) => {
-      if (ht === null) {
-        // A wasm pointer, a BigInt under wasm64.
-        ht = env.qdb_alloc(BigInt(table));
-        new Uint8Array(memory.buffer, Number(ht), table).fill(0);
-        assert.notEqual(dispatch(ht, typeof ht === 'bigint' ? 0n : 0, 8n, 0n), 0n);
-        env.qdb_observe_hash(ht, 0n, 0n, 0, 0n);
-      }
-      if (Number(input) !== 0) {
-        assert.ok(dispatch(ht, input, 0n, 1n) >= 0n);
-        env.qdb_observe_hash(ht, 0n, 0n, 0, 0n);
-      } else if (Number(port) === 0) {
-        env.qdb_observe_hash_released(0n);
-      }
-      return execute(state, port, input, output);
-    };
-  }, { options });
-  checkResult(test, exec, result);
-  const stageOf = node => result.operator_instrumentation.stages.find(
-    stage => stage.stage_id === (node.stageId ?? node.id));
-  const filter = stageOf(
-    exec.nodes.find(stage => stage.kind === 'kernel' && stage.label.startsWith('filter ')));
-  const grouped = stageOf(aggregate);
-  assert.equal(filter.groups, 4);
-  assert.equal(filter.hash_capacity, grouped.hash_capacity);
-  assert.equal(filter.rehashes, 0);
-  assert.equal(filter.hash_memory_peak_bytes, grouped.hash_memory_peak_bytes);
-  assert.equal(filter.build_memory_peak_bytes, filter.hash_memory_peak_bytes);
-}
-
 // The kernel reports what it keeps and the table it builds through the env; the
 // filter stage's counters show them.
 async function observes(context) {
@@ -384,6 +335,5 @@ export function tests(context) {
     { name: 'kernel-task/take-throw', run: () => takeAndThrow(context) },
     { name: 'kernel-task/keep-twice', run: () => keepTwice(context) },
     { name: 'kernel-task/observes', run: () => observes(context) },
-    { name: 'kernel-task/observes-hash', run: () => observesHash(context) },
   ];
 }

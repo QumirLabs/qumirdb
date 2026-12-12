@@ -1800,7 +1800,7 @@ constexpr int64_t AggRowChunkRows = 2048;
 constexpr int64_t AggRowBlockRows = 16384;
 
 // The per-row parts of the aggregate update, shared by the swiss loop of
-// agg_dispatch and the passes of agg_rows_update. Each call builds new AST
+// aggregate_dispatch and the passes of agg_rows_update. Each call builds new AST
 // nodes, so a part can be placed in both functions.
 class TAggregateUpdateAst {
 public:
@@ -2444,7 +2444,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
     auto body = NQumir::MakeIntrusive<TBlockExpr>(loc,
         std::vector<TExprPtr>{NQumir::MakeIntrusive<TReturnExpr>(loc, dispatch)});
     auto function = NQumir::MakeIntrusive<TFunDecl>(
-        loc, "agg_dispatch", std::vector<TGenericParam>{}, std::move(params), std::move(body), i64Type);
+        loc, "aggregate_dispatch", std::vector<TGenericParam>{}, std::move(params), std::move(body), i64Type);
     return NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{function});
 }
 
@@ -2675,7 +2675,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
             "output_mask_" + std::to_string(fieldIndex);
         // Index() on `columns` gives this field's address directly, scaled
         // by qumir's real TColumn size. No pointer-array/cast step needed
-        // here (see column() in agg_finish_rowset, which fills this same
+        // here (see column() in aggregate_finalize, which fills this same
         // `columns` array).
         auto fieldIndexLit = [&]() {
             return NQumir::MakeIntrusive<TNumberExpr>(loc, static_cast<int64_t>(fieldIndex), types);
@@ -3070,7 +3070,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
         }
     }
 
-    Oz::TFunBuilder builder("agg_finish_rowset");
+    Oz::TFunBuilder builder("aggregate_finalize");
     builder
         .Param("ht", hashTableRefType)
         .Param("out_rowset", rowSetRefType)
@@ -3251,6 +3251,90 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
         .Stmt(Oz::Return(Oz::Ident("size")));
 
     return Oz::Block({std::move(builder).Build()});
+}
+
+NQumir::NAst::TExprPtr GenAggregateStageAst(
+    NQumir::NAst::TTypeFactory& types,
+    NQumir::NAst::TTypePtr rowSetType)
+{
+    using namespace NQumir::NAst;
+    using namespace NQumir::NAst::NLiterals;
+    auto i64Type = types.MakeInteger();
+    auto ptrU8Type = types.MakePointer(types.MakeInteger(TIntegerType::U8));
+    auto paramsType = types.MakePointer(
+        NQumir::NRegistry::QumirDbNamedType(types, "KernelParams"));
+    NOz::TFunBuilder create("aggregate_create");
+    create
+        .Param("params", paramsType)
+        .Return(ptrU8Type)
+        .Stmt(NOz::Return(NOz::Call("qdb_aggregate_create", {
+            NOz::Ident("params"),
+            NOz::Unary("fnptr"_op, NOz::Ident("aggregate_dispatch")),
+            NOz::Unary("fnptr"_op, NOz::Ident("aggregate_finalize"))})));
+    NOz::TFunBuilder execute("aggregate_execute");
+    execute
+        .Param("state", ptrU8Type)
+        .Param("port", i64Type)
+        .Param("input", types.MakePointer(rowSetType))
+        .Param("output", types.MakeReference(rowSetType))
+        .Return(i64Type)
+        .Stmt(NOz::Return(NOz::Call("qdb_aggregate_execute", {
+            NOz::Ident("state"), NOz::Ident("port"), NOz::Ident("input"), NOz::Ident("output")})));
+    return NOz::Block({std::move(create).Build(), std::move(execute).Build()});
+}
+
+NQumir::NAst::TExprPtr GenGroupingSetsStageAst(
+    NQumir::NAst::TTypeFactory& types,
+    NQumir::NAst::TTypePtr rowSetType,
+    const std::vector<std::string>& sets,
+    const std::vector<std::string>& merge)
+{
+    using namespace NQumir::NAst;
+    using namespace NQumir::NAst::NLiterals;
+    auto i64Type = types.MakeInteger();
+    auto ptrU8Type = types.MakePointer(types.MakeInteger(TIntegerType::U8));
+    auto paramsType = types.MakePointer(
+        NQumir::NRegistry::QumirDbNamedType(types, "KernelParams"));
+    auto tableType = types.MakeReference(
+        NQumir::NRegistry::QumirDbNamedType(types, "HashTable"));
+    auto rowSetRefType = types.MakeReference(rowSetType);
+    NOz::TFunBuilder create("grouping_sets_create");
+    create
+        .Param("params", paramsType)
+        .Return(ptrU8Type)
+        .Stmt(NOz::Return(NOz::Call("qdb_grouping_sets_create", {
+            NOz::Ident("params"),
+            NOz::Unary("fnptr"_op, NOz::Ident(sets[0])),
+            NOz::Unary("fnptr"_op, NOz::Ident(sets[1])),
+            NOz::Unary("fnptr"_op, NOz::Ident(merge[0])),
+            NOz::Unary("fnptr"_op, NOz::Ident(merge[1]))})));
+    NOz::TFunBuilder execute("grouping_sets_execute");
+    execute
+        .Param("state", ptrU8Type)
+        .Param("port", i64Type)
+        .Param("input", types.MakePointer(rowSetType))
+        .Param("output", rowSetRefType)
+        .Return(i64Type)
+        .Stmt(NOz::Return(NOz::Call("qdb_grouping_sets_execute", {
+            NOz::Ident("state"), NOz::Ident("port"), NOz::Ident("input"), NOz::Ident("output")})));
+    NOz::TFunBuilder dispatch("grouping_sets_dispatch");
+    dispatch
+        .Param("ht", tableType)
+        .Param("batch", rowSetRefType)
+        .Param("arg", i64Type)
+        .Param("op", i64Type)
+        .Return(i64Type)
+        .Stmt(NOz::Return(NOz::Call(sets[0], {
+            NOz::Ident("ht"), NOz::Ident("batch"), NOz::Ident("arg"), NOz::Ident("op")})));
+    NOz::TFunBuilder finalize("grouping_sets_finalize");
+    finalize
+        .Param("ht", tableType)
+        .Param("out", rowSetRefType)
+        .Return(i64Type)
+        .Stmt(NOz::Return(NOz::Call(sets[1], {NOz::Ident("ht"), NOz::Ident("out")})));
+    return NOz::Block({
+        std::move(create).Build(), std::move(execute).Build(),
+        std::move(dispatch).Build(), std::move(finalize).Build()});
 }
 
 NQumir::NAst::TExprPtr GenGenericAggregateMeasureAst(

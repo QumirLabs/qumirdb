@@ -13,15 +13,16 @@ The implementation is deliberately split into three layers:
 1. C++ derives concrete query types and generates query-specific Qumir AST.
 2. Reusable Oz code implements the generic hash table and lifecycle with
    function-level generic type parameters such as `[Key]`.
-3. C++ owns execution and state lifetime; Oz code allocates/frees internal
-   table storage and materializes owned result buffers.
+3. Oz code allocates/frees internal table storage and materializes owned
+   result buffers.
 
 There is no C++ implementation of the aggregation algorithm. C++ composes and
-JIT-compiles Oz plus generated AST into two named functions:
+JIT-compiles Oz plus generated AST into named entry points; those of the table
+are:
 
 ```text
-agg_dispatch(ht, batch, arg, op) -> i64
-agg_finish_rowset(ht, output) -> i64
+aggregate_dispatch(ht, batch, arg, op) -> i64
+aggregate_finalize(ht, output) -> i64
 ```
 
 ## Planning and compilation
@@ -63,7 +64,7 @@ generated reduce_0 ... reduce_N
 generated agg_apply_reducers(...)
 generic control-byte lookup, rehash, and update helpers
 owned-key arena and output helpers
-generated agg_dispatch(...) and agg_finish_rowset(...)
+generated aggregate_dispatch(...) and aggregate_finalize(...)
 ```
 
 The complete block is unresolved when returned. `TLLVMRunner` resolves it with
@@ -96,7 +97,7 @@ Specialization works as follows:
 
 1. Generic Oz functions declare function-level type parameters, for example
    `(fun aht_update [Key] ((var ht <ref HashTable>) (var key Key) ...) ...)`.
-2. Generated `agg_dispatch` calls `aht_update` with the concrete key value.
+2. Generated `aggregate_dispatch` calls `aht_update` with the concrete key value.
 3. Qumir infers generic type parameter `Key` from the call and instantiates the
    generic function chain.
 4. Calls to `rh_hash` and `rh_key_equal` resolve to the generated concrete
@@ -325,7 +326,7 @@ when downstream consumers finish with the batch.
 
 ## Runtime execution
 
-The aggregate processor follows this lifecycle:
+An aggregate follows this lifecycle:
 
 ```text
 initialize state
@@ -335,8 +336,7 @@ initialize state
 ```
 
 Initialization is deferred until the first use, allowing physical lowering to
-create state before kernel finalization. If execution stops early, destruction
-also releases initialized state and any pending output.
+create state before kernel finalization.
 
 ## Partial aggregate plan
 

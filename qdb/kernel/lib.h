@@ -80,8 +80,8 @@ BuildFilterProgramAst(
 
 // One program with aggregate update/finalize entries sharing a single copy of
 // the type decls and libraries. Internal measure/finalize helpers stay in the
-// module; external callers use agg_dispatch and agg_finish_rowset. With a row
-// layout (BuildAggRowLayout), the program serves both table layouts.
+// module; external callers use aggregate_dispatch and aggregate_finalize. With
+// a row layout (BuildAggRowLayout), the program serves both table layouts.
 std::expected<NQumir::NAst::TExprPtr, NQumir::TError>
 BuildGenericAggregateFusedProgramAst(
     TQueryModules& modules,

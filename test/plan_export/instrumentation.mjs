@@ -77,11 +77,13 @@ const OPERATORS = {
     assert.equal(filter.materialized_bytes, null);
     return 4;
   },
-  aggregate(stages) {
-    const aggregate = stageOf(stages, 'aggregate');
+  aggregate(stages, nodes) {
+    // The table counters come from the kernel's qdb_observe_hash calls.
+    const aggregate = kernelOf(stages, nodes, 'aggregate');
     assert.equal(aggregate.rows_in, 5);
     assert.equal(aggregate.rows_out, 4);
     assert.equal(aggregate.groups, 4);
+    assert.equal(aggregate.hash_capacity, 8);
     assert.equal(aggregate.rehashes, 0);
     assert.ok(aggregate.hash_memory_peak_bytes > 0);
     assert.equal(aggregate.build_memory_peak_bytes, aggregate.hash_memory_peak_bytes);

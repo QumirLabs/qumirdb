@@ -985,7 +985,7 @@ TEST_F(AggregateTable, RowLayoutNeedsTheSpecFlag) {
         EXPECT_FALSE(swissFunctions.contains(name)) << name;
         EXPECT_TRUE(rowFunctions.contains(name)) << name;
     }
-    EXPECT_TRUE(swissFunctions.contains("agg_dispatch"));
+    EXPECT_TRUE(swissFunctions.contains("aggregate_dispatch"));
 
     // Its kernel serves none of the row layout's operations and stays swiss.
     THashTable table;
@@ -1081,39 +1081,11 @@ TEST_F(AggregateTable, CompositeAndNullStringKeysAgreeAcrossLayouts) {
     EXPECT_TRUE(std::ranges::any_of(swiss.Rows, [](const auto& row) { return row.contains("|NULL|"); }));
 }
 
-// A string reducer keeps the swiss table. The groups that exist over an empty
-// input are seeded by the swiss Init, or one at a time by SeedGroup into a
-// swiss table from InitUnseeded.
-TEST_F(AggregateTable, StringReducersKeepTheSwissTableAndSeededTablesStartSwiss) {
+// A string reducer keeps the swiss table.
+TEST_F(AggregateTable, StringReducersKeepTheSwissTable) {
     auto i64 = TestTypes().MakeInteger();
     const auto& numbers = *TestTypes().MakeStruct({{"k", i64}, {"s", TestTypes().Make<TStringType>()}});
     EXPECT_EQ(CompileWithRows(numbers, {"k"}, {Agg("m", "min", "s")}).RowBytes, 0);
-    auto seeded = NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(),
-        numbers, {"k"}, {Agg("c", "count")}, {1, 2});
-    seeded.AggregateRowLayout = true;
-    const auto seededKernels = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileAggregate(seeded);
-    EXPECT_GT(seededKernels.RowBytes, 0);
-    EXPECT_THROW(
-        TAggregateProcessor(seededKernels, {.Layout = EAggregateTableLayout::Row}, 2),
-        std::logic_error);
-
-    auto groups = [](TAggregateProcessor& processor) {
-        TRowSet result{};
-        EXPECT_TRUE(processor.Finish(result));
-        std::vector<std::string> rows;
-        for (int64_t row = 0; row < result.RowCount; ++row) {
-            rows.push_back(Render(result.Columns[0], EValue::I64, row) + "|"
-                + Render(result.Columns[1], EValue::I64, row));
-        }
-        Release(&result);
-        return Sorted(std::move(rows));
-    };
-    TAggregateProcessor init(seededKernels);
-    EXPECT_EQ(groups(init), (std::vector<std::string>{"1|0", "2|0"}));
-    TAggregateProcessor one(seededKernels, {}, 2);
-    EXPECT_EQ(groups(one), (std::vector<std::string>{"2|0"}));
-    TAggregateProcessor none(seededKernels, {}, std::nullopt);
-    EXPECT_TRUE(groups(none).empty());
 }
 
 // The move sizes its entries for the groups the caller expects when that is

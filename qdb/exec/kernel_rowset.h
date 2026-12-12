@@ -14,7 +14,7 @@ inline int64_t* KernelOwnedInputs(int64_t* owners) {
     return owners + owners[0] + 1;
 }
 
-// Destroy callback for rowsets built inside a generated kernel (agg_finish_rowset,
+// Destroy callback for rowsets built inside a generated kernel (aggregate_finalize,
 // jt_materialize, the filter view): Private is the owner record the kernel left,
 // owners[0] = count, then the qdb_alloc'd buffers, then KernelOwnedInputs.
 // Kernels set Destroy to null; the host assigns this.

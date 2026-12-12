@@ -200,16 +200,16 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
     bool rangeEntries = false,
     std::string_view topFunc = {});
 
-// agg_dispatch(ref HashTable ht, ref TRowSet batch, i64 arg, i64 op) -> i64,
+// aggregate_dispatch(ref HashTable ht, ref TRowSet batch, i64 arg, i64 op) -> i64,
 // with op an EAggregateKernelOp. `ht` must point to a caller-owned,
 // zero-initialized buffer of TKernelCompiler::HashTableSize bytes (the
 // HashTable layout from modules/qumirdb.cpp).
 using TAggregateDispatch = std::function<int64_t(void* ht, TRowSet* batch, int64_t arg, int64_t op)>;
 
-// The agg_dispatch operations; arg is ignored unless an operation names it.
-// The Init operations and SeedGroup return 0 on failure, Update a negative
-// value. An operation the kernel does not serve returns 0 and leaves the
-// table as it is.
+// The aggregate_dispatch operations, which kernel/state/aggregate.oz calls too;
+// arg is ignored unless an operation names it. The Init operations and SeedGroup
+// return 0 on failure, Update a negative value. An operation the kernel does not
+// serve returns 0 and leaves the table as it is.
 enum class EAggregateKernelOp : int64_t {
     // A swiss table of `arg` slots, a power of two of at least 8, that holds
     // the groups which exist over an empty input.
@@ -235,7 +235,7 @@ enum class EAggregateKernelOp : int64_t {
 using TAggregateFinishRowSet = std::function<int64_t(void* ht, TRowSet* output)>;
 
 // The compiled kernels for one Aggregation query: Dispatch handles
-// initialization and updates of the HashTable (via agg_dispatch's op-codes),
+// initialization and updates of the HashTable (via aggregate_dispatch's op-codes),
 // Finalize copies the dense group keys/aggregate buffers to output arrays.
 struct TAggregateKernels : TAggregateKernelMeta {
     TAggregateDispatch Dispatch;
@@ -248,6 +248,15 @@ struct TAggregateKernels : TAggregateKernelMeta {
 TAggregateKernels BindAggregateKernels(
     std::shared_ptr<TKernelSlot> slot,
     TAggregateKernelMeta meta);
+
+// The two aggregate programs of a grouping-sets kernel: Sets aggregates the
+// input rows of a set, Merge folds the groups of its superset. Both carry the
+// kernel's index.
+struct TGroupingSetsKernels {
+    TAggregateKernelMeta Sets;
+    TAggregateKernelMeta Merge;
+    std::shared_ptr<TKernelSlot> Slot;
+};
 
 enum class EJoinKernelOp : int64_t {
     Init = 0,
@@ -663,12 +672,23 @@ public:
         std::string_view topFunc = {});
 
     // Compiles the per-query generic update and finalize programs for `aggs`
-    // grouped by `groupKeys`, over rows of `inputType`.
+    // grouped by `groupKeys`, over rows of `inputType`. Entries 0 and 1 are the
+    // aggregate stage (kernel/state/aggregate.oz) and follow TKernelCreateFn and
+    // TKernelExecuteFn.
     //
     // Aggregate arguments may be integer/f64/BinInt; String supports MIN/MAX.
     // count(*) has no argument. Unsupported function/type pairs raise TError.
     TAggregateKernels CompileAggregate(
         const NKernel::TOperatorKernelSpec& spec);
+
+    // Compiles a grouping-sets stage (kernel/state/grouping_sets.oz) from the
+    // aggregates of a set's input rows (`spec`) and of its superset's groups
+    // (`mergeSpec`). Entries 0 and 1 follow TKernelCreateFn and
+    // TKernelExecuteFn; entries 2 and 3 are the table operations of `spec`,
+    // which the browser drives itself.
+    TGroupingSetsKernels CompileGroupingSetsAggregate(
+        const NKernel::TOperatorKernelSpec& spec,
+        const NKernel::TOperatorKernelSpec& mergeSpec);
 
     TGeneratedKernel CompileSumRuns(const NKernel::TOperatorKernelSpec& spec);
 
@@ -724,6 +744,14 @@ private:
 
     // Emits the instrumentation kernel; CompileInstrumentation returns its slot.
     TGeneratedKernel EmitInstrumentation();
+
+    // The table program of an aggregate, without stage entries: aggregate_dispatch
+    // and aggregate_finalize.
+    struct TAggregateProgram {
+        NQumir::NAst::TExprPtr Ast;
+        TAggregateKernelMeta Meta;
+    };
+    TAggregateProgram BuildAggregateProgram(const NKernel::TOperatorKernelSpec& spec);
 
     // Wrap a freshly built kernel program: create its slot, append to Sink_,
     // and (if BindNow_) finalize it immediately. Returns the emitted kernel
