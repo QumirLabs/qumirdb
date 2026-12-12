@@ -4,6 +4,7 @@
 
 #include <arrow/memory_pool.h>
 
+#include <sanitizer/asan_interface.h>
 #include <unistd.h>
 
 #include <cassert>
@@ -29,9 +30,9 @@ TKernelExtentCache* CurrentExtentCache() noexcept {
         : nullptr;
 }
 
-// Room to move the payload of a big block to the start of a page, where a scanned
-// column starts too: right behind the header, at page + 48, the column loop of the
-// projection in TPC-H q6 took 5% more cycles (M5 Pro, 16 KiB pages).
+// Room to move the payload of a big block to the start of a page. On macOS a scanned
+// column starts there too, and with the payload right behind the header, at page + 48,
+// the column loop of the projection in TPC-H q6 took 5% more cycles (M5 Pro).
 size_t PageSlack(size_t size) noexcept {
     constexpr size_t bigBlock = size_t{64} << 10;
     static const auto page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
@@ -97,6 +98,8 @@ TKernelHeap::TBlock* TKernelHeap::NewBlock(size_t size) noexcept {
     const size_t offset = slack
         ? -reinterpret_cast<uintptr_t>(header + sizeof(TBlock)) % slack
         : 0;
+    // ASan reports a write behind the payload, not only behind the slack.
+    ASAN_POISON_MEMORY_REGION(header + offset + sizeof(TBlock) + size, slack - offset);
     return new (header + offset) TBlock{
         .Size = size, .Source = source, .Offset = static_cast<uint32_t>(offset)};
 }
@@ -104,6 +107,7 @@ TKernelHeap::TBlock* TKernelHeap::NewBlock(size_t size) noexcept {
 void TKernelHeap::DeleteBlock(TBlock* block) noexcept {
     const size_t bytes = PageSlack(block->Size) + sizeof(TBlock) + block->Size;
     auto* memory = reinterpret_cast<uint8_t*>(block) - block->Offset;
+    ASAN_UNPOISON_MEMORY_REGION(memory, bytes);
     switch (block->Source) {
     case EMemoryAllocator::System:
         std::free(memory);
