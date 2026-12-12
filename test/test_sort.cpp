@@ -1,18 +1,26 @@
 #include <gtest/gtest.h>
+#include "stage_kernel_test_util.h"
 #include "test_types.h"
 
 #include <stdint.h>
 
+#include <qdb/exec/planner_helpers.h>
+#include <qdb/kernel/kept_inputs.h>
 #include <qdb/kernel/lib.h>
+#include <qdb/plan/types/nullable.h>
 
+#include <qumir/codegen/llvm/llvm_initializer.h>
 #include <qumir/runner/runner_llvm.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -772,7 +780,241 @@ TEST(SortStringsOz, NullableGroupsNullsAndSortsValid) {
     }
 }
 
+namespace {
+
+using namespace NQdb;
+
+void CountRelease(TRowSet* rowSet) {
+    ++*static_cast<int*>(rowSet->Private);
+}
+
+// A batch of (k, v) i64 rows; KMask, when set, is the validity of k.
+struct TSortBatch {
+    std::vector<int64_t> K;
+    std::vector<int64_t> V;
+    std::vector<uint8_t> KMask;
+    std::vector<uint8_t> Selection;
+    std::array<TColumn, 2> Columns{};
+
+    TRowSet RowSet(int* released) {
+        Columns = {
+            TColumn{.Data = reinterpret_cast<char*>(K.data()), .Mask = KMask.empty() ? nullptr : KMask.data()},
+            TColumn{.Data = reinterpret_cast<char*>(V.data())},
+        };
+        return TRowSet{
+            .Columns = Columns.data(),
+            .ColumnCount = 2,
+            .RowCount = static_cast<int64_t>(K.size()),
+            .Selection = Selection.empty() ? nullptr : Selection.data(),
+            .Destroy = CountRelease,
+            .Private = released,
+            .RefCount = 1,
+        };
+    }
+};
+
+// One output row: k, or nullopt for NULL, and v.
+using TSortRow = std::pair<std::optional<int64_t>, int64_t>;
+
+bool KValid(const TColumn& column, int64_t row) {
+    return !column.Mask || ((column.Mask[row / 8] >> (row % 8)) & 1) != 0;
+}
+
+std::vector<TSortRow> Rows(const TRowSet& rows) {
+    const auto* k = reinterpret_cast<const int64_t*>(rows.Columns[0].Data);
+    const auto* v = reinterpret_cast<const int64_t*>(rows.Columns[1].Data);
+    std::vector<TSortRow> out;
+    for (int64_t row = 0; row < rows.RowCount; ++row) {
+        out.emplace_back(KValid(rows.Columns[0], row) ? std::optional(k[row]) : std::nullopt, v[row]);
+    }
+    return out;
+}
+
+// The sort stage on the kernel ABI (#298), built for each backend and driven by
+// TKernelTask: it takes every batch, then outputs the sorted rows a batch per call.
+class SortKernelTask : public testing::TestWithParam<EKernelBackend> {
+protected:
+    // The stage over (k, v); a top-sort keeping `limit` rows when set.
+    TSortPlanData Compile(const std::vector<TSortKey>& keys, std::optional<int64_t> limit, bool nullableK = false) {
+        auto i64 = TestTypes().MakeInteger();
+        const auto inputType = TestTypes().MakeStruct({
+            {"k", nullableK ? MakeNullableType(TestTypes(), i64) : i64}, {"v", i64}});
+        return BuildSortPlanData(TestTypes(), inputType, keys, limit ? "top-sort" : "sort", limit, {
+            .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &Kernels_, .Backend = GetParam()});
+    }
+
+    // The output batches of the stage over the batches, which it releases.
+    std::vector<std::vector<TSortRow>> Run(const TSortPlanData& plan, std::vector<TSortBatch>& batches) {
+        int released = 0;
+        std::vector<TRowSet> inputs;
+        for (auto& batch : batches) {
+            inputs.push_back(batch.RowSet(&released));
+        }
+        auto outputs = NTest::RunKernelTask(Kernels_[plan.Kernel].Slot, plan.Words, std::move(inputs));
+        EXPECT_EQ(released, static_cast<int>(batches.size()));
+        std::vector<std::vector<TSortRow>> rows;
+        for (auto& output : outputs) {
+            rows.push_back(Rows(output));
+            Release(&output);
+        }
+        return rows;
+    }
+
+    std::vector<TGeneratedKernel> Kernels_;
+};
+
+std::vector<TSortRow> Concat(const std::vector<std::vector<TSortRow>>& batches) {
+    std::vector<TSortRow> rows;
+    for (const auto& batch : batches) {
+        rows.insert(rows.end(), batch.begin(), batch.end());
+    }
+    return rows;
+}
+
+TEST_P(SortKernelTask, OutputsTheSortedRowsABatchPerCall) {
+    std::mt19937 random(7);
+    std::uniform_int_distribution<int64_t> keyDistribution(-50, 50);
+    std::vector<TSortBatch> batches(3);
+    std::vector<TSortRow> expected;
+    int64_t v = 0;
+    for (size_t b = 0; b < batches.size(); ++b) {
+        for (int i = 0; i < 1000; ++i, ++v) {
+            batches[b].K.push_back(keyDistribution(random));
+            batches[b].V.push_back(v);
+            // The second batch selects its even rows.
+            if (b == 1) {
+                batches[b].Selection.push_back(i % 2 == 0 ? 0xff : 0);
+            }
+            if (b != 1 || i % 2 == 0) {
+                expected.emplace_back(batches[b].K.back(), v);
+            }
+        }
+    }
+    std::sort(expected.begin(), expected.end(), [](const TSortRow& a, const TSortRow& b) {
+        return std::tuple(-*a.first, a.second) < std::tuple(-*b.first, b.second);
+    });
+
+    const auto plan = Compile({{.Column = "k", .Direction = ESortDirection::Desc}, {.Column = "v"}}, std::nullopt);
+    const auto outputs = Run(plan, batches);
+    ASSERT_EQ(outputs.size(), 3u);
+    EXPECT_EQ(outputs[0].size(), 1024u);
+    EXPECT_EQ(outputs[1].size(), 1024u);
+    EXPECT_EQ(Concat(outputs), expected);
+}
+
+// A batch much larger than the limit goes through the heap, a small one
+// through the radix sort; both merge into the kept rows.
+TEST_P(SortKernelTask, KeepsTheFirstRowsOfATopSort) {
+    std::mt19937 random(11);
+    std::vector<TSortBatch> batches(3);
+    std::vector<TSortRow> all;
+    int64_t v = 0;
+    const std::array<size_t, 3> sizes = {100, 8, 30};
+    for (size_t b = 0; b < batches.size(); ++b) {
+        for (size_t i = 0; i < sizes[b]; ++i, ++v) {
+            batches[b].K.push_back(std::uniform_int_distribution<int64_t>(0, 20)(random));
+            batches[b].V.push_back(v);
+            all.emplace_back(batches[b].K.back(), v);
+        }
+    }
+    std::sort(all.begin(), all.end());
+    const std::vector<TSortKey> keys = {{.Column = "k"}, {.Column = "v"}};
+
+    const auto plan = Compile(keys, 5);
+    EXPECT_EQ(Concat(Run(plan, batches)), std::vector<TSortRow>(all.begin(), all.begin() + 5));
+    EXPECT_TRUE(Run(Compile(keys, 0), batches).empty());
+}
+
+TEST_P(SortKernelTask, OrdersNullKeysAsAsked) {
+    // Rows 1 and 3 have a null k.
+    std::vector<TSortBatch> batches = {{.K = {30, 0, 10, 0, 20}, .V = {1, 2, 3, 4, 5}, .KMask = {0b10101}}};
+    const std::vector<TSortRow> ascending = {{10, 3}, {20, 5}, {30, 1}, {std::nullopt, 2}, {std::nullopt, 4}};
+    const std::vector<TSortRow> descending = {{std::nullopt, 2}, {std::nullopt, 4}, {30, 1}, {20, 5}, {10, 3}};
+    const std::vector<TSortKey> asc = {{.Column = "k"}, {.Column = "v"}};
+    const std::vector<TSortKey> desc = {{.Column = "k", .Direction = ESortDirection::Desc}, {.Column = "v"}};
+
+    EXPECT_EQ(Concat(Run(Compile(asc, std::nullopt, true), batches)), ascending);
+    EXPECT_EQ(Concat(Run(Compile(desc, std::nullopt, true), batches)), descending);
+    EXPECT_EQ(Concat(Run(Compile(desc, 3, true), batches)),
+        std::vector<TSortRow>(descending.begin(), descending.begin() + 3));
+}
+
+TEST_P(SortKernelTask, FinishesAnEmptyInputWithoutOutput) {
+    std::vector<TSortBatch> none;
+    EXPECT_TRUE(Run(Compile({{.Column = "k"}}, std::nullopt), none).empty());
+    EXPECT_TRUE(Run(Compile({{.Column = "k"}}, 10), none).empty());
+}
+
+// The call without input asks for the next output: there is none before the end
+// of the input. The stage copies the rows it keeps and leaves each batch to the
+// host; after the end each call without input takes the next batch of rows.
+TEST_P(SortKernelTask, KeepsEachBatchUntilItsLastRowIsOutput) {
+    const auto plan = Compile({{.Column = "v", .Direction = ESortDirection::Desc}}, std::nullopt);
+    const auto& slot = *Kernels_[plan.Kernel].Slot;
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
+    TKeptInputs kept;
+    TKeptInputsScope keptScope(kept);
+    TStringArena strings;
+    const TKernelParams params{.Strings = &strings, .Words = plan.Words.data()};
+    auto* state = slot.Call<TKernelCreateFn>(0, &params);
+    const auto execute = [&](int64_t port, TRowSet* input) {
+        TRowSet output = {};
+        const int64_t status = slot.Call<TKernelExecuteFn>(1, state, port, input, &output);
+        std::vector<TSortRow> rows;
+        if (output.RowCount > 0 || output.Private) {
+            AdoptKernelOwnedRowSet(output);
+            rows = Rows(output);
+            Release(&output);
+        }
+        return std::pair(status, rows);
+    };
+
+    EXPECT_EQ(execute(KernelNoInput, nullptr), std::pair(int64_t{KernelNeedInput}, std::vector<TSortRow>{}));
+    // high holds v 1000..1499, all in the first output; low holds v 0..999.
+    TSortBatch high;
+    TSortBatch low;
+    for (int64_t v = 0; v < 1500; ++v) {
+        auto& batch = v >= 1000 ? high : low;
+        batch.K.push_back(0);
+        batch.V.push_back(v);
+    }
+    int highReleased = 0;
+    int lowReleased = 0;
+    for (auto [batch, released] : {std::pair(&high, &highReleased), std::pair(&low, &lowReleased)}) {
+        auto input = batch->RowSet(released);
+        kept.Lend(&input);
+        EXPECT_EQ(execute(0, &input).first, KernelNeedInput);
+        // Kept without a copy: the call's release no longer frees the batch.
+        EXPECT_EQ(input.Destroy, nullptr);
+        Release(&input);
+    }
+    EXPECT_EQ(highReleased + lowReleased, 0);
+
+    const auto [first, firstRows] = execute(0, nullptr);
+    EXPECT_EQ(first, KernelHasOutput);
+    ASSERT_EQ(firstRows.size(), 1024u);
+    EXPECT_EQ(firstRows.front(), TSortRow(0, 1499));
+    EXPECT_EQ(highReleased, 1);
+    EXPECT_EQ(lowReleased, 0);
+    const auto [last, lastRows] = execute(KernelNoInput, nullptr);
+    EXPECT_EQ(last, KernelFinished);
+    ASSERT_EQ(lastRows.size(), 476u);
+    EXPECT_EQ(lastRows.back(), TSortRow(0, 0));
+    EXPECT_EQ(lowReleased, 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(Backends, SortKernelTask, testing::Values(
+    EKernelBackend::Llvm,
+#ifdef QUMIR_ENABLE_TPDE
+    EKernelBackend::Tpde,
+#endif
+    EKernelBackend::Vm));
+
+} // namespace
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
+    NQumir::NCodeGen::TLLVMInitializer llvmInit;
     return RUN_ALL_TESTS();
 }

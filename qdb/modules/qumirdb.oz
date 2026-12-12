@@ -136,6 +136,8 @@
 
   (fun qdb_alloc ((var size i64)) -> <ptr i8> (attrs extern) (block))
   (fun qdb_free ((var ptr <ptr i8>)) -> void (attrs extern) (block))
+  ;; Fails the query when a kernel finds its own invariant broken.
+  (fun qdb_kernel_fail ((var message string)) -> void (attrs extern) (block))
 
   ;; Defers the row errors of the calls between begin and end, for a stage that
   ;; evaluates rows it may not output. begin returns the state end restores; end
@@ -231,6 +233,25 @@
       (field_assign input Destroy (cast 0 <ptr i64>))
       (= owners [(+ (+ count_at count) 1)] (cast taken i64))
       (= owners [count_at] (+ count 1))))
+
+  ;; Frees the buffers and the owner record of a rowset the kernel built and no
+  ;; longer needs, which took no inputs; out is left without a record.
+  (fun qdb_rowset_free ((var out <ref TRowSet>))
+    (attrs cacheable)
+    (block
+      (var owners = (field out Private))
+      (if (== (cast owners i64) 0)
+        (block (return)))
+      ;; Only the host can release a taken input (DestroyKernelOwnedRowSet): fail, never drop it.
+      (if (!= (index owners (+ (index owners 0) 1)) 0)
+        (block (call qdb_kernel_fail "qdb_rowset_free: the rowset took inputs")))
+      (var i = 1)
+      (while (<= i (index owners 0))
+        (block
+          (call qdb_free (cast (index owners i) <ptr i8>))
+          (= i (+ i 1))))
+      (call qdb_free (cast owners <ptr i8>))
+      (field_assign out Private (cast 0 <ptr i64>))))
 
   ;; The running task's hold on the inputs it is lent (TKeptInputs). Keep makes
   ;; the call's input outlive the call (once: a second keep fails) and returns

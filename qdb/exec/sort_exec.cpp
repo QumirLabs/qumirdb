@@ -1,39 +1,17 @@
 #include <qdb/exec/sort_exec.h>
 
-#include <qdb/exec/kernel_rowset.h>
 #include <qdb/exec/sort_key_ops.h>
 #include <qdb/modules/qumirdb_runtime.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <limits>
-#include <memory>
 #include <queue>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
 
 namespace NQdb {
-
-TSortRadixKernel MakeSortRadixKernel(
-    const TSortPlanData& plan,
-    TKernelCompiler::TSortRadixCompositeDispatch radix,
-    TKernelCompiler::TTopSortDispatch topSort,
-    TKernelCompiler::THeapTopKDispatch heapTopK)
-{
-    TSortRadixKernel kernel{.Enabled = true};
-    if (plan.RadixNullable) {
-        kernel.NullableDispatch = std::move(radix);
-    } else {
-        kernel.Dispatch = std::move(radix);
-    }
-    if (plan.Top) {
-        kernel.TopSortDispatch = std::move(topSort);
-        kernel.HeapTopKDispatch = std::move(heapTopK);
-    }
-    return kernel;
-}
 
 struct TGatheredColumn {
     std::vector<char> Data;
@@ -42,27 +20,7 @@ struct TGatheredColumn {
     TColumn Column{};
 };
 
-struct TTopSortScratch {
-    TRowSet State{};
-    std::vector<TRowId> TempRowIds;
-    std::vector<TRowId> Work;
-    std::vector<uint32_t> Counts;
-    std::vector<uint8_t> PickSrc;
-    std::vector<uint32_t> PickIdx;
-};
-
 namespace {
-
-constexpr size_t HeapTopKMaxRows = 1024;
-constexpr size_t HeapTopKMinReduction = 4;
-
-bool ShouldUseHeapTopK(size_t rows, size_t limit)
-{
-    // Keep heap repair at ten levels or less, and require the heap to discard
-    // at least 75% of the batch. Radix remains the safer path for a large K.
-    return limit > 0 && limit <= HeapTopKMaxRows &&
-        limit <= rows / HeapTopKMinReduction;
-}
 
 struct TSortedRowSetData {
     std::vector<TGatheredColumn> Gathered;
@@ -82,13 +40,6 @@ void DestroyLimitRowSet(TRowSet* rowSet) {
     auto* data = static_cast<TLimitRowSetData*>(rowSet->Private);
     Release(&data->Input);
     delete data;
-}
-
-void ReleaseKernelState(TRowSet& rowSet) {
-    if (rowSet.RefCount > 0) {
-        Release(&rowSet);
-    }
-    rowSet = {};
 }
 
 bool IsBitSet(const uint8_t* data, int64_t bit) {
@@ -382,117 +333,6 @@ void GatherColumn(const TRowStore& store, const std::vector<TRowId>& rowIds,
 
 } // namespace
 
-TSortProcessor::TSortProcessor(
-    std::vector<TSortKey> keys,
-    std::vector<TSortColumnRef> keyColumns,
-    TSortRadixKernel radixKernel,
-    int64_t batchRows)
-    : Keys_(std::move(keys))
-    , KeyColumns_(std::move(keyColumns))
-    , RadixKernel_(std::move(radixKernel))
-    , BatchRows_(batchRows)
-{}
-
-bool TSortProcessor::TryRadixSort()
-{
-    if (Rows_.empty()) {
-        return true;
-    }
-    if (Rows_.size() > std::numeric_limits<uint32_t>::max()) {
-        return false;
-    }
-    const bool useNullable = static_cast<bool>(RadixKernel_.NullableDispatch);
-    auto dispatch = useNullable ? RadixKernel_.NullableDispatch : RadixKernel_.Dispatch;
-    if (!RadixKernel_.Enabled || !dispatch) {
-        return false;
-    }
-    if (KeyColumns_.size() != Keys_.size()) {
-        return false;
-    }
-
-    std::vector<TRowId> work(Rows_.size() * RadixWorkStride(KeyColumns_));
-    std::vector<uint32_t> counts(useNullable ? 257 : 256);
-    auto descs = std::make_unique<bool[]>(Keys_.size());
-    auto nullsFirsts = std::make_unique<bool[]>(Keys_.size());
-    for (size_t k = 0; k < Keys_.size(); ++k) {
-        descs[k] = Keys_[k].Direction == ESortDirection::Desc;
-        nullsFirsts[k] = EffectiveSortNulls(Keys_[k].Direction, Keys_[k].Nulls) == ESortNulls::First;
-    }
-
-    auto* store = const_cast<TRowSet*>(Store_.Data());
-    TRowSet unused{};
-    dispatch(store, Rows_.data(), work.data(), counts.data(),
-        static_cast<int64_t>(Rows_.size()), descs.get(), nullsFirsts.get(),
-        true, 0, 0, &unused);
-    return true;
-}
-
-void TSortProcessor::Add(TRowSet& rowSet)
-{
-    if (Materialized_) {
-        throw std::logic_error("sort processor is already finished");
-    }
-
-    const int32_t batchIdx = Store_.PushBatch(rowSet);
-    for (int32_t row = 0; row < rowSet.RowCount; ++row) {
-        if (RowSelected(rowSet, row)) {
-            Rows_.push_back(MakeRowId(batchIdx, row));
-        }
-    }
-    rowSet = {};
-}
-
-void TSortProcessor::Finish()
-{
-    if (Materialized_) {
-        return;
-    }
-    if (!TryRadixSort()) {
-        throw std::logic_error("sort kernel is unavailable");
-    }
-
-    Materialized_ = true;
-}
-
-bool TSortProcessor::Next(TRowSet& rowSet)
-{
-    Finish();
-    if (Cursor_ >= Rows_.size()) {
-        return false;
-    }
-
-    const size_t n = std::min<size_t>(
-        static_cast<size_t>(BatchRows_), Rows_.size() - Cursor_);
-
-    {
-        auto dispatch = RadixKernel_.NullableDispatch
-            ? RadixKernel_.NullableDispatch
-            : RadixKernel_.Dispatch;
-        if (RadixKernel_.Enabled && dispatch) {
-            const int64_t out = dispatch(
-                const_cast<TRowSet*>(Store_.Data()),
-                Rows_.data(),
-                nullptr,
-                nullptr,
-                static_cast<int64_t>(Rows_.size()),
-                nullptr,
-                nullptr,
-                false,
-                static_cast<int64_t>(Cursor_),
-                static_cast<int64_t>(n),
-                &rowSet);
-            if (out <= 0) {
-                return false;
-            }
-            AdoptKernelOwnedRowSet(rowSet);
-            Cursor_ += static_cast<size_t>(out);
-            return true;
-        }
-    }
-
-    throw std::logic_error("sort materialize kernel is unavailable");
-}
-
 TMergeProcessor::TMergeProcessor(
     std::vector<TValueLayout> outputLayouts,
     std::vector<TSortKey> keys,
@@ -599,170 +439,6 @@ bool TMergeProcessor::Next(TRowSet& rowSet)
         .RefCount = 1,
     };
     Cursor_ += n;
-    return true;
-}
-
-TTopSortProcessor::TTopSortProcessor(
-    std::vector<TSortKey> keys,
-    std::vector<TSortColumnRef> keyColumns,
-    TSortRadixKernel radixKernel,
-    int64_t limit,
-    int64_t batchRows)
-    : Keys_(std::move(keys))
-    , KeyColumns_(std::move(keyColumns))
-    , RadixKernel_(std::move(radixKernel))
-    , Limit_(limit)
-    , BatchRows_(batchRows)
-    , Scratch_(std::make_unique<TTopSortScratch>())
-{}
-
-TTopSortProcessor::~TTopSortProcessor()
-{
-    if (Scratch_) {
-        ReleaseKernelState(Scratch_->State);
-    }
-}
-
-void TTopSortProcessor::SetInstrumentation(TOperatorInstrumentation* instrumentation) {
-    Instrumentation_ = instrumentation;
-}
-
-void TTopSortProcessor::Add(TRowSet& batch)
-{
-    if (Materialized_) {
-        throw std::logic_error("top-sort processor is already finished");
-    }
-    if (Limit_ <= 0) {
-        Release(&batch);
-        batch = {};
-        return;
-    }
-    if (!RadixKernel_.Enabled || !RadixKernel_.TopSortDispatch) {
-        Release(&batch);
-        batch = {};
-        throw std::logic_error("top-sort kernel is unavailable");
-    }
-
-    auto& scratch = *Scratch_;
-    scratch.TempRowIds.clear();
-    scratch.TempRowIds.reserve(static_cast<size_t>(batch.RowCount));
-    for (int32_t row = 0; row < batch.RowCount; ++row) {
-        if (RowSelected(batch, row)) {
-            scratch.TempRowIds.push_back(MakeRowId(0, row));
-        }
-    }
-    size_t selectedRows = scratch.TempRowIds.size();
-    if (selectedRows == 0) {
-        Release(&batch);
-        batch = {};
-        return;
-    }
-
-    bool sortInput = true;
-    if (RadixKernel_.HeapTopKDispatch &&
-        ShouldUseHeapTopK(selectedRows, static_cast<size_t>(Limit_))) {
-        const int64_t kept = RadixKernel_.HeapTopKDispatch(
-            &batch,
-            scratch.TempRowIds.data(),
-            static_cast<int64_t>(selectedRows),
-            Limit_);
-        if (kept <= 0 || static_cast<size_t>(kept) > selectedRows) {
-            Release(&batch);
-            batch = {};
-            throw std::runtime_error("heap top-K kernel failed");
-        }
-        selectedRows = static_cast<size_t>(kept);
-        sortInput = false;
-    }
-
-    const bool useNullable = static_cast<bool>(RadixKernel_.NullableDispatch);
-    const size_t stateRows = static_cast<size_t>(scratch.State.RowCount);
-    const size_t limit = static_cast<size_t>(Limit_);
-    const size_t pickCapacity = std::min(limit, stateRows + selectedRows);
-    scratch.TempRowIds.resize(std::max(selectedRows, pickCapacity));
-    if (sortInput) {
-        scratch.Work.resize(selectedRows * RadixWorkStride(KeyColumns_));
-        scratch.Counts.assign(useNullable ? 257 : 256, 0);
-    } else {
-        scratch.Work.clear();
-        scratch.Counts.clear();
-    }
-    scratch.PickSrc.resize(pickCapacity);
-    scratch.PickIdx.resize(pickCapacity);
-
-    TRowSet next{};
-    const int64_t produced = RadixKernel_.TopSortDispatch(
-        &scratch.State,
-        &batch,
-        scratch.TempRowIds.data(),
-        scratch.Work.data(),
-        scratch.Counts.data(),
-        static_cast<int64_t>(selectedRows),
-        sortInput,
-        scratch.PickSrc.data(),
-        scratch.PickIdx.data(),
-        Limit_,
-        &next);
-    if (produced < 0) {
-        Release(&batch);
-        batch = {};
-        throw std::runtime_error("top-sort kernel update failed");
-    }
-    if (produced > 0) {
-        AdoptKernelOwnedRowSet(next);
-        ReleaseKernelState(scratch.State);
-        scratch.State = next;
-        if (Instrumentation_) {
-            Instrumentation_->RetainInput(scratch.State, 0, false);
-        }
-    }
-    Release(&batch);
-    batch = {};
-}
-
-void TTopSortProcessor::Finish()
-{
-    Materialized_ = true;
-}
-
-bool TTopSortProcessor::Next(TRowSet& rowSet)
-{
-    Finish();
-    if (!Scratch_ || Cursor_ >= static_cast<size_t>(Scratch_->State.RowCount)) {
-        return false;
-    }
-
-    const size_t n = std::min<size_t>(
-        static_cast<size_t>(BatchRows_),
-        static_cast<size_t>(Scratch_->State.RowCount) - Cursor_);
-    Scratch_->TempRowIds.resize(n);
-    for (size_t i = 0; i < n; ++i) {
-        Scratch_->TempRowIds[i] = MakeRowId(0, static_cast<int32_t>(Cursor_ + i));
-    }
-
-    auto dispatch = RadixKernel_.NullableDispatch
-        ? RadixKernel_.NullableDispatch
-        : RadixKernel_.Dispatch;
-    if (!RadixKernel_.Enabled || !dispatch) {
-        throw std::logic_error("top-sort materialize kernel is unavailable");
-    }
-    const int64_t produced = dispatch(
-        &Scratch_->State,
-        Scratch_->TempRowIds.data(),
-        nullptr,
-        nullptr,
-        static_cast<int64_t>(n),
-        nullptr,
-        nullptr,
-        false,
-        0,
-        static_cast<int64_t>(n),
-        &rowSet);
-    if (produced <= 0) {
-        return false;
-    }
-    AdoptKernelOwnedRowSet(rowSet);
-    Cursor_ += static_cast<size_t>(produced);
     return true;
 }
 
