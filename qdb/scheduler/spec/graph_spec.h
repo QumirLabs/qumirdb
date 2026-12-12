@@ -304,14 +304,16 @@ struct TWindowRangeNode {
 struct TAggregateNode {
     TPortSpec In;
     TPortSpec Out;
-    TAggregateKernelMeta Meta;
+    uint32_t Kernel = 0;
+    std::vector<int64_t> StringMetadataBuffers;
     TAggregateTablePlan Table;
 
     void Fields(this auto& self, auto& v)
     {
         v(self.In);
         v(self.Out);
-        v(self.Meta);
+        v(self.Kernel);
+        v(self.StringMetadataBuffers);
         v(self.Table);
     }
 };

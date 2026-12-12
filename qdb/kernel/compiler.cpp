@@ -250,7 +250,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // qumirdb.oz gains the owner-record helpers (qdb_rowset_*) and qdb_mask_bytes; buffer
 // indices count from 0.
 // qdb_rowset_init nulls the buffers of the owner record until qdb_rowset_own sets them.
-constexpr const char* KernelLibVersion = "81";
+// state/aggregate.oz runs the plain aggregate stage over its table program.
+constexpr const char* KernelLibVersion = "82";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -2756,6 +2757,12 @@ TAggregateKernels TKernelCompiler::CompileAggregate(
         throw NQumir::TError(
             "CompileAggregate: " + program.error().ToString());
     }
+    auto& stmts = TMaybeNode<TBlockExpr>(*program).Cast()->Stmts;
+    AppendKernelLibrary(*Annotation_.Modules, stmts, "state", "aggregate.oz", "CompileAggregate", true);
+    const auto stage = NKernel::GenAggregateStageAst(types, rowSetType);
+    for (auto& entry : TMaybeNode<TBlockExpr>(stage).Cast()->Stmts) {
+        stmts.push_back(entry);
+    }
 
     TAggregateKernelMeta kernels;
     kernels.NumAggs = funcs.size();
@@ -2785,9 +2792,11 @@ TAggregateKernels TKernelCompiler::CompileAggregate(
 
     const size_t sinkBefore = Sink_ ? Sink_->size() : 0;
     PrintKernelAst(Diagnostics_, "aggregate", *program);
+    // The partial and grouping-sets aggregates still drive the table from the
+    // host, through entries 2 and 3 (BindAggregateKernels).
     auto kernel = EmitKernel(
         "aggregate",
-        {"agg_dispatch", "agg_finish_rowset"},
+        {"aggregate_create", "aggregate_execute", "aggregate_dispatch", "aggregate_finalize"},
         std::move(*program));
     FinishKernelDiagnostics(Diagnostics_);
 
@@ -2826,10 +2835,10 @@ TAggregateKernels BindAggregateKernels(
 
     TAggregateKernels kernels{std::move(meta)};
     kernels.Dispatch = [slot](void* ht, TRowSet* batch, int64_t arg, int64_t op) {
-        return slot->Call<TDispatchFn>(0, ht, batch, arg, op);
+        return slot->Call<TDispatchFn>(2, ht, batch, arg, op);
     };
     kernels.FinishRowSet = [slot](void* ht, TRowSet* output) {
-        return slot->Call<TFinishRowSetFn>(1, ht, output);
+        return slot->Call<TFinishRowSetFn>(3, ht, output);
     };
     kernels.Slot = std::move(slot);
     return kernels;

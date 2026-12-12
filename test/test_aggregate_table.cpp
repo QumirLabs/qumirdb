@@ -985,7 +985,7 @@ TEST_F(AggregateTable, RowLayoutNeedsTheSpecFlag) {
         EXPECT_FALSE(swissFunctions.contains(name)) << name;
         EXPECT_TRUE(rowFunctions.contains(name)) << name;
     }
-    EXPECT_TRUE(swissFunctions.contains("agg_dispatch"));
+    EXPECT_TRUE(swissFunctions.contains("aggregate_dispatch"));
 
     // Its kernel serves none of the row layout's operations and stays swiss.
     THashTable table;

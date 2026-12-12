@@ -277,7 +277,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
     NQumir::NAst::TTypePtr columnType = nullptr,
     const std::optional<TAggRowLayout>& rows = std::nullopt);
 
-// Builds agg_finish_rowset(ht, out_rowset) -> i64. The generated function
+// Builds aggregate_finalize(ht, out_rowset) -> i64. The generated function
 // allocates output TColumn buffers with qdb_alloc, calls
 // agg_measure_outputs/agg_finalize, writes a complete TRowSet into out_rowset, and
 // destroys ht before returning. rowLayout: the aggregate has a row layout, so
@@ -290,6 +290,13 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
     bool rowLayout = false);
+
+// Builds the stage entries of the kernel ABI, aggregate_create and
+// aggregate_execute: the library of kernel/state/aggregate.oz runs the table
+// through aggregate_dispatch and aggregate_finalize.
+NQumir::NAst::TExprPtr GenAggregateStageAst(
+    NQumir::NAst::TTypeFactory& types,
+    NQumir::NAst::TTypePtr rowSetType);
 
 // Measures output Data bytes for key columns and aggregate values. Fixed-width
 // outputs report row_count * width; strings report their stored byte lengths,

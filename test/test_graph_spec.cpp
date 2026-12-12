@@ -361,7 +361,7 @@ TEST(GraphSpec, AggregateAndHashShuffleRecordsRoundTrip)
         .TargetOutputBatchBytes = 1 << 20,
         .UseInputHash = true,
     }));
-    spec.Nodes.push_back(Node("aggregate", "aggregate", TAggregateNode{
+    spec.Nodes.push_back(Node("aggregate", "aggregate partial", TPartialAggregateNode{
         .In = {1, 1},
         .Out = {2, 1},
         .Meta = {
@@ -376,6 +376,12 @@ TEST(GraphSpec, AggregateAndHashShuffleRecordsRoundTrip)
             .OutputAggs = {{.IsNullable = true}, {}},
             .Kernel = 4,
         },
+    }));
+    spec.Nodes.push_back(Node("aggregate", "aggregate", TAggregateNode{
+        .In = {2, 1},
+        .Out = {3, 1},
+        .Kernel = 5,
+        .StringMetadataBuffers = {1, 3},
         .Table = {
             .Layout = EAggregateTableLayout::Row,
             .InitialCapacity = 64,
@@ -393,7 +399,7 @@ TEST(GraphSpec, AggregateAndHashShuffleRecordsRoundTrip)
             std::runtime_error) << size;
     }
 
-    ASSERT_EQ(back.Nodes.size(), 2u);
+    ASSERT_EQ(back.Nodes.size(), 3u);
     const auto& shuffle = std::get<THashShuffleNode>(back.Nodes[0].Body);
     EXPECT_EQ(shuffle.In.Lane, 1u);
     ASSERT_EQ(shuffle.Out.size(), 2u);
@@ -414,9 +420,9 @@ TEST(GraphSpec, AggregateAndHashShuffleRecordsRoundTrip)
     EXPECT_EQ(shuffle.TargetOutputBatchBytes, 1u << 20);
     EXPECT_TRUE(shuffle.UseInputHash);
 
-    const auto& aggregate = std::get<TAggregateNode>(back.Nodes[1].Body);
-    EXPECT_EQ(aggregate.Out.Connection, 2u);
-    const auto& meta = aggregate.Meta;
+    const auto& partial = std::get<TPartialAggregateNode>(back.Nodes[1].Body);
+    EXPECT_EQ(partial.Out.Connection, 2u);
+    const auto& meta = partial.Meta;
     EXPECT_EQ(meta.NumAggs, 2u);
     EXPECT_EQ(meta.StateWords, 3u);
     EXPECT_EQ(meta.RowBytes, 40);
@@ -431,6 +437,10 @@ TEST(GraphSpec, AggregateAndHashShuffleRecordsRoundTrip)
     EXPECT_TRUE(meta.OutputAggs[0].IsNullable);
     EXPECT_FALSE(meta.OutputAggs[1].IsNullable);
     EXPECT_EQ(meta.Kernel, 4u);
+    const auto& aggregate = std::get<TAggregateNode>(back.Nodes[2].Body);
+    EXPECT_EQ(aggregate.Out.Connection, 3u);
+    EXPECT_EQ(aggregate.Kernel, 5u);
+    EXPECT_EQ(aggregate.StringMetadataBuffers, (std::vector<int64_t>{1, 3}));
     EXPECT_EQ(aggregate.Table.Layout, EAggregateTableLayout::Row);
     EXPECT_EQ(aggregate.Table.InitialCapacity, 64);
     EXPECT_EQ(aggregate.Table.InitialGroups, 40);

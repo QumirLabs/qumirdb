@@ -37,17 +37,6 @@ struct TSchedulerSourceState {
 // Source code that reads TSchedulerSourceState::Source until it ends.
 std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode();
 
-struct TAggregateBlockingState : TProcessorTaskState<TAggregateBlockingState> {
-    explicit TAggregateBlockingState(
-        TAggregateKernels kernels,
-        TAggregateTablePlan plan)
-        : Processor(std::move(kernels), plan)
-    {}
-
-    TAggregateProcessor Processor;
-    bool Done = false;
-};
-
 struct TPartialAggregateBlockingState : TProcessorTaskState<TPartialAggregateBlockingState> {
     TPartialAggregateBlockingState(
         TAggregateKernels kernels,
@@ -73,9 +62,9 @@ struct TGroupingSetsBlockingState : TProcessorTaskState<TGroupingSetsBlockingSta
     bool Done = false;
 };
 
-// Blocking code that feeds every input row to the processor of TState (an
-// aggregate or grouping-sets state), then emits the groups: one batch per
-// Finish call that returns true.
+// Blocking code that feeds every input row to the processor of TState (a
+// grouping-sets state), then emits the groups: one batch per Finish call that
+// returns true.
 template <class TState>
 std::shared_ptr<const NScheduler::TBlockingCode> MakeAggregateBlockingCode()
 {

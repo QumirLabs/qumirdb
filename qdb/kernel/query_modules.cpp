@@ -97,6 +97,7 @@ constexpr std::pair<const char*, const char*> KernelLibraryFiles[] = {
     {"sort", "window.oz"},
     {"sort", "window_carry.oz"},
     {"sort", "window_range.oz"},
+    {"state", "aggregate.oz"},
     {"state", "filter.oz"},
 };
 

@@ -4,6 +4,8 @@
 #include <qdb/io/value_type.h>
 #include <qdb/plan/ops/sort_key.h>
 
+#include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -247,6 +249,28 @@ struct TAggregateTablePlan {
         v(self.RowExpectedGroups);
     }
 };
+
+// The words of an aggregate stage (KernelParams.Words, kernel/state/aggregate.oz):
+// the layout (0 swiss, 1 rows), the fields of the plan in order, then the count
+// and the indices of the string metadata buffers, which the hash instrumentation
+// measures. The swiss slots are rounded up to a power of two of at least 8, as
+// aht_init requires.
+inline std::vector<int64_t> AggregateStageWords(
+    const TAggregateTablePlan& plan, const std::vector<int64_t>& stringBuffers)
+{
+    const auto slots = std::bit_ceil(
+        static_cast<uint64_t>(std::max<int64_t>(plan.InitialCapacity, 8)));
+    std::vector<int64_t> words{
+        plan.Layout == EAggregateTableLayout::Row ? 1 : 0,
+        static_cast<int64_t>(slots),
+        plan.InitialGroups,
+        plan.RowSwitchGroups,
+        plan.RowExpectedGroups,
+        static_cast<int64_t>(stringBuffers.size()),
+    };
+    words.insert(words.end(), stringBuffers.begin(), stringBuffers.end());
+    return words;
+}
 
 // When a partial aggregate stops hashing and when it empties its table.
 struct TPartialAggregatePolicy {

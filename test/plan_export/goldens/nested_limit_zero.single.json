@@ -72,13 +72,8 @@
     },
     {
       "entrypoints": {},
-      "groupKeys": [
-        "__group__"
-      ],
       "id": 5,
-      "initialCapacity": 8,
-      "keyCount": 1,
-      "kind": "aggregate",
+      "kind": "kernel",
       "label": "aggregate keys=[__group__] aggs=[count_0=count]",
       "output": [
         {
@@ -92,7 +87,15 @@
           "type": "i64"
         }
       ],
-      "stageId": 2
+      "stageId": 2,
+      "words": [
+        0,
+        8,
+        0,
+        0,
+        0,
+        0
+      ]
     },
     {
       "entrypoints": {},
