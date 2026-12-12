@@ -41,7 +41,7 @@
   ;; last to the first, so a chain lists them in build order, like the
   ;; symmetric table's buckets.
   ;;
-  ;; C++ (qdb/exec/row_join_exec.cpp) owns the zeroed RowArena / RowTable /
+  ;; The stage (kernel/state/row_join.oz) owns the zeroed RowArena / RowTable /
   ;; RowScratch structs and the retained input batches.
 
   ;; ---- chains of rows with equal keys ----

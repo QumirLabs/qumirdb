@@ -3,9 +3,7 @@
 #include "stage_kernel_test_util.h"
 #include "test_types.h"
 
-#include <qdb/exec/join_exec.h>
 #include <qdb/exec/planner_helpers.h>
-#include <qdb/exec/row_join_exec.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/io/io.h>
@@ -215,49 +213,7 @@ NKernel::TOperatorKernelSpec JoinSpec()
         LeftJoinType(), RightJoinType(), {{"lk", "rk"}}, EJoinType::Inner);
 }
 
-// Runs the processor over fixed batches and returns the sorted (lv, rv) pairs.
-template <class TProcessor>
-std::vector<std::pair<int64_t, int64_t>> RunJoin(TProcessor& processor)
-{
-    TKeyValueBatch left{.Keys = {1, 2, 1}, .Values = {10, 20, 30}};
-    TKeyValueBatch right{.Keys = {1, 1, 3}, .Values = {100, 200, 300}};
-    const auto leftRows = left.RowSet();
-    const auto rightRows = right.RowSet();
-    bool leftDone = false;
-    bool rightDone = false;
-    auto fetch = [](const TRowSet& rows, bool& done) {
-        return [&rows, &done](TRowSet& batch) {
-            if (done) {
-                return EJoinFetchResult::FINISHED;
-            }
-            batch = rows;
-            done = true;
-            return EJoinFetchResult::OK;
-        };
-    };
-
-    std::vector<std::pair<int64_t, int64_t>> pairs;
-    TRowSet out{};
-    for (;;) {
-        const auto status = processor.Process(fetch(leftRows, leftDone), fetch(rightRows, rightDone), out);
-        if (status == EJoinProcessorResult::NEED_DATA) {
-            continue;
-        }
-        if (status == EJoinProcessorResult::FINISHED) {
-            break;
-        }
-        const auto* lv = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
-        const auto* rv = reinterpret_cast<const int64_t*>(out.Columns[3].Data);
-        for (int64_t row = 0; row < out.RowCount; ++row) {
-            pairs.emplace_back(lv[row], rv[row]);
-        }
-        Release(&out);
-    }
-    std::ranges::sort(pairs);
-    return pairs;
-}
-
-// Runs a join stage on `slot` over the batches of RunJoin.
+// Runs a join stage on `slot` over fixed batches and returns the sorted (lv, rv) pairs.
 std::vector<std::pair<int64_t, int64_t>> RunJoinStage(
     const std::shared_ptr<TKernelSlot>& slot, std::vector<int64_t> words)
 {
@@ -557,29 +513,25 @@ TEST(KernelImage, JoinBindsFromImageSlot)
     EXPECT_EQ(expected, ExpectedJoinPairs);
 }
 
-TEST(KernelImage, RowJoinBindsFromImageSlots)
+TEST(KernelImage, RowJoinBindsFromImageSlot)
 {
-    constexpr size_t probeHoldBytes = 1 << 20;
+    auto words = [](const TRowJoinKernelMeta& kernels) {
+        return RowJoinStageWords(kernels, EJoinBuildSide::Right, /*probeHoldBytes=*/1 << 20);
+    };
     TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    TRowJoinProcessor expectedProcessor(
-        jit.CompileRowJoin(JoinSpec(), /*buildIsLeft=*/false), EJoinBuildSide::Right, probeHoldBytes);
-    const auto expected = RunJoin(expectedProcessor);
+    const auto bound = jit.CompileRowJoin(JoinSpec(), /*buildIsLeft=*/false);
+    const auto expected = RunJoinStage(bound.Slot, words(bound));
 
     std::vector<TGeneratedKernel> kernels;
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
     compiler.CompileFilter(FilterSpec());
     auto join = compiler.CompileRowJoin(JoinSpec(), /*buildIsLeft=*/false);
-    ASSERT_EQ(kernels.size(), 3u);
+    ASSERT_EQ(kernels.size(), 2u);
     EXPECT_EQ(join.Kernel, 1u);
-    EXPECT_EQ(join.ProbeMeasureKernel, 2u);
     EXPECT_EQ(kernels[join.Kernel].Slot, join.Slot);
-    EXPECT_EQ(kernels[join.ProbeMeasureKernel].Slot, join.ProbeMeasureSlot);
 
     auto slots = LoadImageSlots(kernels);
-    auto bound = BindRowJoinKernels(slots[join.Kernel], slots[join.ProbeMeasureKernel], join);
-    EXPECT_EQ(bound.ProbeMeasureSlot, slots[join.ProbeMeasureKernel]);
-    TRowJoinProcessor processor(std::move(bound), EJoinBuildSide::Right, probeHoldBytes);
-    EXPECT_EQ(RunJoin(processor), expected);
+    EXPECT_EQ(RunJoinStage(slots[join.Kernel], words(join)), expected);
     EXPECT_EQ(expected, ExpectedJoinPairs);
 }
 

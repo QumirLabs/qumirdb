@@ -291,18 +291,6 @@ std::unique_ptr<ITask> MakeHashShuffleTask(
         std::move(code), InputPort(connections, node.In), std::move(outputs));
 }
 
-// Binary join code and its state over the node's ports.
-template <class TState, class TNode, class... TArgs>
-std::unique_ptr<ITask> MakeJoinTask(
-    const TNode& node, const std::vector<IConnection*>& connections, TArgs&&... args)
-{
-    return std::make_unique<TBinaryBlockingTask>(
-        NLowering::MakeBinaryJoinCode<TState>(),
-        std::make_shared<TState>(std::forward<TArgs>(args)...),
-        InputPort(connections, node.Left), InputPort(connections, node.Right),
-        OutputPort(connections, node.Out));
-}
-
 TTaskNode& NodeAt(const std::vector<TTaskNode*>& nodes, uint32_t index)
 {
     if (index >= nodes.size()) {
@@ -495,12 +483,14 @@ std::unique_ptr<ITask> MakeNodeTask(
                 std::vector{InputPort(connections, node.Left), InputPort(connections, node.Right)},
                 OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TRowJoinNode>) {
-            const auto& kernels = node.Kernels;
-            return MakeJoinTask<NLowering::TSchedulerRowJoinState>(
-                node, connections,
-                BindRowJoinKernels(
-                    SlotAt(context, kernels.Kernel), SlotAt(context, kernels.ProbeMeasureKernel), kernels),
-                node.BuildSide, node.ProbeHoldBytes);
+            auto code = std::make_shared<TKernelCode>(TKernelCode{
+                .Slot = SlotAt(context, node.Kernels.Kernel),
+                .Runtime = context.Runtime,
+                .Words = RowJoinStageWords(node.Kernels, node.BuildSide, node.ProbeHoldBytes),
+            });
+            return std::make_unique<TKernelTask>(std::move(code),
+                std::vector{InputPort(connections, node.Left), InputPort(connections, node.Right)},
+                OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TCrossJoinNode>) {
             auto code = std::make_shared<TKernelCode>(TKernelCode{
                 .Slot = SlotAt(context, node.Kernel),

@@ -3,7 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <qdb/io/io.h>
-#include <qdb/exec/row_join_exec.h>
+#include <qdb/exec/instrumentation/operator.h>
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/lib.h>
@@ -41,7 +41,6 @@ using CompileJoinHash = NQdb::NTest::TKernelHeapTest;
 using JoinKernel = NQdb::NTest::TKernelHeapTest;
 using JoinMaterialize = NQdb::NTest::TKernelHeapTest;
 using JoinStringKey = NQdb::NTest::TKernelHeapTest;
-using RowJoinProcessor = NQdb::NTest::TKernelHeapTest;
 
 namespace {
 
@@ -129,7 +128,7 @@ TEST_F(JoinKernel, PairBufferLayout) {
     ASSERT_EQ(pairBuffer->Fields.size(), 3u);
     EXPECT_EQ(pairBuffer->Fields[2].first, "Data");
     // The symmetric join reuses HashTable; the row join table (join_rows.oz)
-    // has its own entry table type, mirrored by TRowJoinProcessor.
+    // has its own entry table type.
     ASSERT_NE(joinTable, nullptr);
     ASSERT_EQ(joinTable->Fields.size(), 6u);
     EXPECT_EQ(joinTable->Fields[0].first, "Entries");
@@ -1327,14 +1326,52 @@ TEST_F(JoinStringKey, CompositeStringIntKey) {
     }
 }
 
-// Probe bytes a row join processor may hold in the tests that do not exercise
-// the budget; ample for their tiny batches.
+// Probe bytes a row join may hold in the tests that do not exercise the budget;
+// ample for their tiny batches.
 constexpr size_t TestProbeHoldBytes = 1 << 20;
+
+// The row join on the kernel ABI (#298), built for each backend and driven by
+// TKernelTask.
+class RowJoinStage : public NTest::TKernelHeapTest, public testing::WithParamInterface<EKernelBackend> {};
+
+INSTANTIATE_TEST_SUITE_P(Backends, RowJoinStage, testing::Values(
+    EKernelBackend::Llvm,
+#ifdef QUMIR_ENABLE_TPDE
+    EKernelBackend::Tpde,
+#endif
+    EKernelBackend::Vm));
+
+namespace {
+
+// Runs the row join stage over the batches of each side as the scheduler does;
+// they are all ready, so it reads the build side to its end first. The caller
+// releases the outputs.
+std::vector<TRowSet> RunRowJoin(
+    EKernelBackend backend,
+    const NKernel::TOperatorKernelSpec& spec,
+    EJoinBuildSide buildSide,
+    std::vector<TRowSet> leftBatches,
+    std::vector<TRowSet> rightBatches)
+{
+    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = backend});
+    const auto kernels = compiler.CompileRowJoin(spec, buildSide == EJoinBuildSide::Left);
+    return NTest::RunKernelTaskPorts(kernels.Slot, RowJoinStageWords(kernels, buildSide, TestProbeHoldBytes),
+        {std::move(leftBatches), std::move(rightBatches)});
+}
+
+std::string StringAt(const TColumn& column, int64_t row) {
+    const auto* offsets = reinterpret_cast<const int64_t*>(column.Offsets);
+    return std::string(
+        column.Data + (offsets[row] - offsets[0]),
+        offsets[row + 1] - offsets[row]);
+}
+
+} // namespace
 
 // The row join table (kernel/join/join_rows.oz): rows with an equal key chain
 // behind one entry, NULL keys never match, and a string payload is gathered
 // from the retained batch through the row's StringView.
-TEST_F(RowJoinProcessor, ChainsNullKeysAndStringPayload) {
+TEST_P(RowJoinStage, ChainsNullKeysAndStringPayload) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     auto nullableI64 = MakeNullableType(TestTypes(), i64);
@@ -1362,51 +1399,10 @@ TEST_F(RowJoinProcessor, ChainsNullKeysAndStringPayload) {
     };
     TRowSet rightBatch{.Columns = rcols.data(), .ColumnCount = 2, .RowCount = 5, .RefCount = 1};
 
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
     auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
-    TRowJoinProcessor processor(
-        compiler.CompileRowJoin(spec, /*buildIsLeft=*/false),
-        EJoinBuildSide::Right,
-        TestProbeHoldBytes);
-
-    bool leftDone = false;
-    bool rightDone = false;
-    bool rightFinished = false;
-    auto left = [&](TRowSet& rowSet) {
-        // The build side never runs dry here, so the probe side is read only
-        // after it ended.
-        EXPECT_TRUE(rightFinished);
-        if (leftDone) {
-            return EJoinFetchResult::FINISHED;
-        }
-        rowSet = leftBatch;
-        leftDone = true;
-        return EJoinFetchResult::OK;
-    };
-    auto right = [&](TRowSet& rowSet) {
-        if (rightDone) {
-            rightFinished = true;
-            return EJoinFetchResult::FINISHED;
-        }
-        rowSet = rightBatch;
-        rightDone = true;
-        return EJoinFetchResult::OK;
-    };
-
     using TRow = std::tuple<int64_t, std::string, int64_t, int64_t>;
     std::vector<TRow> got;
-    TRowSet out{};
-    for (;;) {
-        EXPECT_EQ(
-            processor.RequiredInputSide(),
-            rightFinished ? EJoinBuildSide::Left : EJoinBuildSide::Auto);
-        auto result = processor.Process(left, right, out);
-        if (result == EJoinProcessorResult::NEED_DATA) {
-            continue;
-        }
-        if (result == EJoinProcessorResult::FINISHED) {
-            break;
-        }
+    for (auto& out : RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, {leftBatch}, {rightBatch})) {
         ASSERT_EQ(out.ColumnCount, 4);
         const auto* c0 = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
         const auto* c2 = reinterpret_cast<const int64_t*>(out.Columns[2].Data);
@@ -1433,65 +1429,10 @@ TEST_F(RowJoinProcessor, ChainsNullKeysAndStringPayload) {
     EXPECT_EQ(got, expected);
 }
 
-namespace {
-
-// Runs a row join over the given batches of each side; the build side is read
-// to its end before the first probe batch. Returns the output batches, which
-// the caller releases.
-std::vector<TRowSet> RunRowJoin(
-    const NKernel::TOperatorKernelSpec& spec,
-    EJoinBuildSide buildSide,
-    std::vector<TRowSet> leftBatches,
-    std::vector<TRowSet> rightBatches)
-{
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    TRowJoinProcessor processor(
-        compiler.CompileRowJoin(spec, buildSide == EJoinBuildSide::Left),
-        buildSide,
-        TestProbeHoldBytes);
-    size_t nextLeft = 0;
-    size_t nextRight = 0;
-    auto left = [&](TRowSet& rowSet) {
-        if (nextLeft == leftBatches.size()) {
-            return EJoinFetchResult::FINISHED;
-        }
-        rowSet = leftBatches[nextLeft++];
-        return EJoinFetchResult::OK;
-    };
-    auto right = [&](TRowSet& rowSet) {
-        if (nextRight == rightBatches.size()) {
-            return EJoinFetchResult::FINISHED;
-        }
-        rowSet = rightBatches[nextRight++];
-        return EJoinFetchResult::OK;
-    };
-    std::vector<TRowSet> outputs;
-    for (;;) {
-        TRowSet out{};
-        auto result = processor.Process(left, right, out);
-        if (result == EJoinProcessorResult::FINISHED) {
-            break;
-        }
-        if (result == EJoinProcessorResult::OK) {
-            outputs.push_back(out);
-        }
-    }
-    return outputs;
-}
-
-std::string StringAt(const TColumn& column, int64_t row) {
-    const auto* offsets = reinterpret_cast<const int64_t*>(column.Offsets);
-    return std::string(
-        column.Data + (offsets[row] - offsets[0]),
-        offsets[row + 1] - offsets[row]);
-}
-
-} // namespace
-
 // Build on the left with a string payload: the build side's strings are
 // gathered from the retained build batch, and the rows of one key come out in
 // build order.
-TEST_F(RowJoinProcessor, BuildLeftStringPayloadInBuildOrder) {
+TEST_P(RowJoinStage, BuildLeftStringPayloadInBuildOrder) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lname", TestTypes().Make<TStringType>()}});
@@ -1517,7 +1458,7 @@ TEST_F(RowJoinProcessor, BuildLeftStringPayloadInBuildOrder) {
     auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
     using TRow = std::tuple<int64_t, std::string, int64_t, int64_t>;
     std::vector<TRow> got;
-    for (auto& out : RunRowJoin(spec, EJoinBuildSide::Left, {build}, {probe})) {
+    for (auto& out : RunRowJoin(GetParam(), spec, EJoinBuildSide::Left, {build}, {probe})) {
         ASSERT_EQ(out.ColumnCount, 4);
         const auto* c0 = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
         const auto* c2 = reinterpret_cast<const int64_t*>(out.Columns[2].Data);
@@ -1537,364 +1478,188 @@ TEST_F(RowJoinProcessor, BuildLeftStringPayloadInBuildOrder) {
     EXPECT_EQ(got, expected);
 }
 
-// While the build side has no batch ready, probe batches are pulled and held,
-// so the probe pipeline does not wait for the build. They are probed once the
-// table exists, also when the probe side ended first.
-TEST_F(RowJoinProcessor, HoldsProbeBatchesUntilTheTableIsBuilt) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lv", i64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}, {"rv", i64}});
-
-    std::vector<int64_t> lk1 = {1, 2};
-    std::vector<int64_t> lv1 = {10, 20};
-    std::vector<int64_t> lk2 = {2, 3};
-    std::vector<int64_t> lv2 = {30, 40};
-    std::vector<TColumn> lcols1 = {
-        TColumn{.Data = reinterpret_cast<char*>(lk1.data())},
-        TColumn{.Data = reinterpret_cast<char*>(lv1.data())},
-    };
-    std::vector<TColumn> lcols2 = {
-        TColumn{.Data = reinterpret_cast<char*>(lk2.data())},
-        TColumn{.Data = reinterpret_cast<char*>(lv2.data())},
-    };
-    std::vector<TRowSet> probes = {
-        TRowSet{.Columns = lcols1.data(), .ColumnCount = 2, .RowCount = 2, .RefCount = 1},
-        TRowSet{.Columns = lcols2.data(), .ColumnCount = 2, .RowCount = 2, .RefCount = 1},
-    };
-    std::vector<int64_t> rk = {2, 3, 3};
-    std::vector<int64_t> rv = {200, 300, 301};
-    std::vector<TColumn> rcols = {
-        TColumn{.Data = reinterpret_cast<char*>(rk.data())},
-        TColumn{.Data = reinterpret_cast<char*>(rv.data())},
-    };
-    TRowSet build{.Columns = rcols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
-
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
-    TRowJoinProcessor processor(
-        compiler.CompileRowJoin(spec, /*buildIsLeft=*/false),
-        EJoinBuildSide::Right,
-        TestProbeHoldBytes);
-
-    // The build side is not ready for two calls, then delivers its batch,
-    // is not ready again and ends.
-    const std::vector<EJoinFetchResult> buildSteps = {
-        EJoinFetchResult::NO_DATA,
-        EJoinFetchResult::NO_DATA,
-        EJoinFetchResult::OK,
-        EJoinFetchResult::NO_DATA,
-        EJoinFetchResult::FINISHED,
-    };
-    size_t buildStep = 0;
-    bool buildFinished = false;
-    size_t nextProbe = 0;
-    size_t probesBeforeBuild = 0;
-    bool probeFinished = false;
-    auto left = [&](TRowSet& rowSet) {
-        EXPECT_FALSE(probeFinished) << "the probe side is read after it ended";
-        if (nextProbe == probes.size()) {
-            probeFinished = true;
-            return EJoinFetchResult::FINISHED;
-        }
-        probesBeforeBuild += buildFinished ? 0 : 1;
-        rowSet = probes[nextProbe++];
-        return EJoinFetchResult::OK;
-    };
-    auto right = [&](TRowSet& rowSet) {
-        EXPECT_LT(buildStep, buildSteps.size());
-        const auto step = buildSteps[std::min(buildStep++, buildSteps.size() - 1)];
-        if (step == EJoinFetchResult::OK) {
-            rowSet = build;
-        }
-        buildFinished = step == EJoinFetchResult::FINISHED;
-        return step;
-    };
-
-    using TRow = std::tuple<int64_t, int64_t, int64_t, int64_t>;
-    std::vector<TRow> got;
-    bool finished = false;
-    for (int calls = 0; calls < 100 && !finished; ++calls) {
-        if (!buildFinished) {
-            EXPECT_EQ(
-                processor.RequiredInputSide(),
-                probeFinished ? EJoinBuildSide::Right : EJoinBuildSide::Auto);
-        }
-        TRowSet out{};
-        const auto result = processor.Process(left, right, out);
-        if (result == EJoinProcessorResult::FINISHED) {
-            finished = true;
-        } else if (result == EJoinProcessorResult::OK) {
-            ASSERT_EQ(out.ColumnCount, 4);
-            std::array<const int64_t*, 4> cols;
-            for (size_t c = 0; c < cols.size(); ++c) {
-                cols[c] = reinterpret_cast<const int64_t*>(out.Columns[c].Data);
-            }
-            for (int64_t i = 0; i < out.RowCount; ++i) {
-                got.emplace_back(cols[0][i], cols[1][i], cols[2][i], cols[3][i]);
-            }
-            Release(&out);
-        }
-    }
-
-    EXPECT_TRUE(finished);
-    EXPECT_EQ(probesBeforeBuild, probes.size()) << "both probe batches wait for the table";
-    std::vector<TRow> expected = {
-        {2, 20, 2, 200},
-        {2, 30, 2, 200},
-        {3, 40, 3, 300},
-        {3, 40, 3, 301},
-    };
-    std::sort(got.begin(), got.end());
-    EXPECT_EQ(got, expected);
-}
-
 namespace {
 
-struct THeldProbeRun {
-    // Probe batches read before the build ended.
-    size_t ProbesBeforeBuild = 0;
-    // The side RequiredInputSide named, sampled before each Process call while
-    // the build was running and the probe side had not ended.
-    std::vector<EJoinBuildSide> Required;
-    std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> Rows;
-    bool Finished = false;
-};
-
-// Joins `probeBatches` batches of two rows (32 bytes each) with a build side
-// that is not ready for `idleSteps` calls, then delivers its batch and ends.
-// The probe side is the left input, or the right one when `buildLeft`. With
-// `stringProbe` the left probe batch is {lk i64, lname string} with two
-// 8-byte names, 32 payload bytes again, so the string offsets are measured.
-THeldProbeRun RunHeldProbe(
-    size_t probeHoldBytes,
-    size_t probeBatches,
-    size_t idleSteps,
-    bool buildLeft = false,
-    bool stringProbe = false)
-{
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {stringProbe ? "lname" : "lv", stringProbe
-        ? TTypePtr(TestTypes().Make<TStringType>()) : TTypePtr(i64)}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}, {"rv", i64}});
-
-    std::vector<int64_t> lk = {1, 2};
-    std::vector<int64_t> lv = {10, 20};
-    std::vector<TColumn> lcols = {
-        TColumn{.Data = reinterpret_cast<char*>(lk.data())},
-        TColumn{.Data = reinterpret_cast<char*>(lv.data())},
-    };
-    // Names of lengths 8 and 8; the key 2 row carries the second.
-    const char names[] = "aaaaaaaabbbbbbbb";
-    int32_t nameOffsets[] = {0, 8, 16};
-    if (stringProbe) {
-        lcols[1] = TColumn{
-            .Data = const_cast<char*>(names), .Offsets = nameOffsets, .OffsetWidth = 4};
-    }
-    std::vector<int64_t> rk = {2, 3};
-    std::vector<int64_t> rv = {200, 300};
-    std::vector<TColumn> rcols = {
-        TColumn{.Data = reinterpret_cast<char*>(rk.data())},
-        TColumn{.Data = reinterpret_cast<char*>(rv.data())},
-    };
-
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
-    TRowJoinProcessor processor(
-        compiler.CompileRowJoin(spec, buildLeft),
-        buildLeft ? EJoinBuildSide::Left : EJoinBuildSide::Right,
-        probeHoldBytes);
-
-    const auto& probeCols = buildLeft ? rcols : lcols;
-    const auto& buildCols = buildLeft ? lcols : rcols;
-    THeldProbeRun run;
-    size_t buildStep = 0;
-    bool buildFinished = false;
-    size_t nextProbe = 0;
-    bool probeFinished = false;
-    auto probe = [&](TRowSet& rowSet) {
-        if (nextProbe == probeBatches) {
-            probeFinished = true;
-            return EJoinFetchResult::FINISHED;
+// An inner row join of (lk, lv) and (rk, rv), or of (lk, lname) with a string
+// probe, whose inputs the test feeds batch by batch. A probe batch holds keys 1
+// and 2 of the left input (2 and 3 of the right one) and 32 payload bytes; the
+// build batch is the other input's.
+class TRowJoinRun {
+public:
+    TRowJoinRun(EKernelBackend backend, EJoinBuildSide buildSide, size_t probeHoldBytes, bool stringProbe = false)
+        : Build_(buildSide == EJoinBuildSide::Left ? 0 : 1)
+    {
+        using namespace NQumir::NAst;
+        auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
+        const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lv", stringProbe
+            ? TTypePtr(TestTypes().Make<TStringType>()) : TTypePtr(i64)}});
+        const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}, {"rv", i64}});
+        auto i64Column = [](std::vector<int64_t>& values) {
+            return TColumn{.Data = reinterpret_cast<char*>(values.data())};
+        };
+        Columns_[0] = {i64Column(Keys_[0]), i64Column(Values_[0])};
+        Columns_[1] = {i64Column(Keys_[1]), i64Column(Values_[1])};
+        if (stringProbe) {
+            Columns_[0][1] = TColumn{.Data = Names_.data(), .Offsets = NameOffsets_.data(), .OffsetWidth = 4};
         }
-        ++nextProbe;
-        run.ProbesBeforeBuild += buildFinished ? 0 : 1;
-        // Each batch is released by the join, so each gets its own count.
-        rowSet = TRowSet{
-            .Columns = const_cast<TColumn*>(probeCols.data()),
+        TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = backend});
+        auto spec = NKernel::BuildJoinKernelSpec(
+            TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
+        const auto kernels = compiler.CompileRowJoin(spec, buildSide == EJoinBuildSide::Left);
+        Run_.emplace(kernels.Slot, RowJoinStageWords(kernels, buildSide, probeHoldBytes), nullptr, 2);
+    }
+
+    // Feeds a probe batch, with the matching row or with a selection that drops it;
+    // whether the join took it.
+    bool AddProbe(bool matches = true)
+    {
+        auto batch = Batch(1 - Build_);
+        if (!matches) {
+            batch.Selection = Unmatched_[1 - Build_].data();
+        }
+        Run_->Add(batch, 1 - Build_);
+        return Run_->Taken(1 - Build_);
+    }
+
+    // Feeds the build batch and the end of the build input.
+    void FinishBuild()
+    {
+        Run_->Add(Batch(Build_), Build_);
+        EXPECT_TRUE(Run_->Taken(Build_));
+        EXPECT_TRUE(Run_->TakeOutputs().empty());
+        Run_->End(Build_);
+        Run_->Run();
+    }
+
+    // The output rows of the finished join as (lk, rk, rv).
+    std::vector<std::tuple<int64_t, int64_t, int64_t>> Rows()
+    {
+        EXPECT_EQ(Run_->Step(), NScheduler::ETaskResult::FINISHED);
+        return OutputRows(Run_->TakeOutputs(), [](const TRowSet& out, int64_t row) {
+            return std::tuple(*ValueAt<int64_t>(out.Columns[0], row), *ValueAt<int64_t>(out.Columns[2], row),
+                *ValueAt<int64_t>(out.Columns[3], row));
+        });
+    }
+
+    void EndProbe()
+    {
+        Run_->End(1 - Build_);
+        Run_->Run();
+    }
+
+    void DestroyTask()
+    {
+        Run_.reset();
+    }
+
+    int Released() const
+    {
+        return Released_;
+    }
+
+private:
+    TRowSet Batch(size_t input)
+    {
+        return TRowSet{
+            .Columns = Columns_[input].data(),
             .ColumnCount = 2,
             .RowCount = 2,
+            .Destroy = [](TRowSet* batch) { ++*static_cast<int*>(batch->Private); },
+            .Private = &Released_,
             .RefCount = 1,
         };
-        return EJoinFetchResult::OK;
-    };
-    auto build = [&](TRowSet& rowSet) {
-        if (buildStep < idleSteps) {
-            ++buildStep;
-            return EJoinFetchResult::NO_DATA;
-        }
-        if (buildStep++ == idleSteps) {
-            rowSet = TRowSet{
-                .Columns = const_cast<TColumn*>(buildCols.data()),
-                .ColumnCount = 2,
-                .RowCount = 2,
-                .RefCount = 1,
-            };
-            return EJoinFetchResult::OK;
-        }
-        buildFinished = true;
-        return EJoinFetchResult::FINISHED;
-    };
-    const TRowJoinProcessor::TFetch buildFetch = build;
-    const TRowJoinProcessor::TFetch probeFetch = probe;
-    const auto& left = buildLeft ? buildFetch : probeFetch;
-    const auto& right = buildLeft ? probeFetch : buildFetch;
-
-    for (int calls = 0; calls < 100 && !run.Finished; ++calls) {
-        if (!buildFinished && !probeFinished) {
-            run.Required.push_back(processor.RequiredInputSide());
-        }
-        TRowSet out{};
-        const auto result = processor.Process(left, right, out);
-        if (result == EJoinProcessorResult::FINISHED) {
-            run.Finished = true;
-        } else if (result == EJoinProcessorResult::OK) {
-            const auto* c0 = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
-            const auto* c1 = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
-            const auto* c2 = reinterpret_cast<const int64_t*>(out.Columns[2].Data);
-            const auto* c3 = reinterpret_cast<const int64_t*>(out.Columns[3].Data);
-            for (int64_t i = 0; i < out.RowCount; ++i) {
-                // A string column is recorded as its length, in place of lv.
-                int64_t second = stringProbe ? 0 : c1[i];
-                if (stringProbe) {
-                    EXPECT_EQ(out.Columns[1].OffsetWidth, 8);
-                    const auto* offsets = static_cast<const int64_t*>(out.Columns[1].Offsets);
-                    second = offsets[i + 1] - offsets[i];
-                }
-                run.Rows.emplace_back(c0[i], second, c2[i], c3[i]);
-            }
-            Release(&out);
-        }
     }
-    return run;
-}
+
+    size_t Build_;
+    std::array<std::vector<int64_t>, 2> Keys_ = {{{1, 2}, {2, 3}}};
+    std::array<std::vector<int64_t>, 2> Values_ = {{{10, 20}, {200, 300}}};
+    std::array<std::array<uint8_t, 2>, 2> Unmatched_ = {{{1, 0}, {0, 1}}}; // drops key 2
+    std::string Names_ = "aaaaaaaabbbbbbbb";
+    std::vector<int32_t> NameOffsets_ = {0, 8, 16};
+    std::array<std::array<TColumn, 2>, 2> Columns_;
+    int Released_ = 0;
+    std::optional<NTest::TStageKernelRun> Run_;
+};
+
+using TRowJoinRows = std::vector<std::tuple<int64_t, int64_t, int64_t>>;
 
 } // namespace
 
-// The hold is bounded: at the budget the processor asks for the build side
-// only and does not read the probe side, then reads it again after the build.
-TEST_F(RowJoinProcessor, StopsHoldingProbeBatchesAtTheBudget) {
-    // Four 32-byte probe batches against a 64-byte budget: two are held.
-    const auto run = RunHeldProbe(/*probeHoldBytes=*/64, /*probeBatches=*/4, /*idleSteps=*/6);
-    EXPECT_TRUE(run.Finished);
-    EXPECT_EQ(run.ProbesBeforeBuild, 2u);
-    ASSERT_GE(run.Required.size(), 5u);
-    EXPECT_EQ(run.Required[0], EJoinBuildSide::Auto);
-    EXPECT_EQ(run.Required[1], EJoinBuildSide::Auto);
-    for (size_t i = 2; i < run.Required.size(); ++i) {
-        EXPECT_EQ(run.Required[i], EJoinBuildSide::Right) << "call " << i;
+// While the build side has no batch ready, probe batches are taken and held, so
+// the probe pipeline does not wait for the build. They are probed once the table
+// exists, also when the probe side ended first.
+TEST_P(RowJoinStage, HoldsProbeBatchesUntilTheTableIsBuilt) {
+    for (const auto build : {EJoinBuildSide::Left, EJoinBuildSide::Right}) {
+        for (const bool probeEndsFirst : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "build " << static_cast<int>(build) << " ends " << probeEndsFirst);
+            TRowJoinRun run(GetParam(), build, TestProbeHoldBytes);
+            EXPECT_TRUE(run.AddProbe());
+            EXPECT_TRUE(run.AddProbe(/*matches=*/false));
+            EXPECT_TRUE(run.AddProbe());
+            EXPECT_EQ(run.Released(), 0);
+            if (probeEndsFirst) {
+                run.EndProbe();
+            }
+            run.FinishBuild();
+            EXPECT_EQ(run.Released(), 4) << "the held batches go back once they are probed";
+            if (!probeEndsFirst) {
+                EXPECT_TRUE(run.AddProbe());
+                run.EndProbe();
+            }
+            EXPECT_EQ(run.Rows(), TRowJoinRows(probeEndsFirst ? 2 : 3, {2, 2, 200}));
+        }
     }
-    // All four probe batches match key 2 once: the budget changes no result.
-    EXPECT_EQ(run.Rows, (std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>>(
-        4, {2, 20, 2, 200})));
-
-    // A left build holds the right probe batches by the same budget.
-    const auto left = RunHeldProbe(
-        /*probeHoldBytes=*/64, /*probeBatches=*/4, /*idleSteps=*/6, /*buildLeft=*/true);
-    EXPECT_TRUE(left.Finished);
-    EXPECT_EQ(left.ProbesBeforeBuild, 2u);
-    ASSERT_GE(left.Required.size(), 5u);
-    for (size_t i = 2; i < left.Required.size(); ++i) {
-        EXPECT_EQ(left.Required[i], EJoinBuildSide::Left) << "call " << i;
-    }
-    EXPECT_EQ(left.Rows, run.Rows);
-
-    // A string probe column counts its payload, not its offsets: four batches
-    // of 32 bytes (16 of key, 16 of names) are held below a 100-byte budget
-    // until 96 bytes are held; the offsets (12 per batch) would stop it at 3.
-    const auto strings = RunHeldProbe(
-        /*probeHoldBytes=*/100, /*probeBatches=*/5, /*idleSteps=*/8,
-        /*buildLeft=*/false, /*stringProbe=*/true);
-    EXPECT_TRUE(strings.Finished);
-    EXPECT_EQ(strings.ProbesBeforeBuild, 4u);
-    EXPECT_EQ(strings.Rows, (std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>>(
-        5, {2, 8, 2, 200})));
 }
 
-// A batch larger than the budget is still taken when nothing is held, so the
-// processor cannot wait on probe input it refuses to read.
-TEST_F(RowJoinProcessor, TakesOneProbeBatchLargerThanTheBudget) {
-    const auto run = RunHeldProbe(/*probeHoldBytes=*/8, /*probeBatches=*/3, /*idleSteps=*/4);
-    EXPECT_TRUE(run.Finished);
-    EXPECT_EQ(run.ProbesBeforeBuild, 1u);
-    EXPECT_EQ(run.Rows.size(), 3u);
-}
-
-// A zero budget disables the hold: the build is awaited before any probe read.
-TEST_F(RowJoinProcessor, ZeroBudgetHoldsNothing) {
-    const auto run = RunHeldProbe(/*probeHoldBytes=*/0, /*probeBatches=*/3, /*idleSteps=*/4);
-    EXPECT_TRUE(run.Finished);
-    EXPECT_EQ(run.ProbesBeforeBuild, 0u);
-    EXPECT_EQ(run.Rows.size(), 3u);
+// The hold is bounded: at the budget the join leaves the probe side alone and
+// waits for the build side only, then reads on after the build. The batch that
+// crosses the budget is still taken, so also one larger than it; a zero budget
+// holds nothing. A string column counts its payload, not its offsets: with them
+// the fourth batch of 32 bytes would not go below 100.
+TEST_P(RowJoinStage, StopsHoldingProbeBatchesAtTheBudget) {
+    struct TCase {
+        EJoinBuildSide Build;
+        size_t HoldBytes;
+        bool StringProbe;
+        int Held;
+    };
+    for (const auto& c : {
+        TCase{EJoinBuildSide::Right, 64, false, 2},
+        TCase{EJoinBuildSide::Left, 64, false, 2},
+        TCase{EJoinBuildSide::Right, 100, true, 4},
+        TCase{EJoinBuildSide::Right, 8, false, 1},
+        TCase{EJoinBuildSide::Right, 0, false, 0},
+    }) {
+        SCOPED_TRACE(testing::Message() << "build " << static_cast<int>(c.Build) << " hold " << c.HoldBytes);
+        TRowJoinRun run(GetParam(), c.Build, c.HoldBytes, c.StringProbe);
+        for (int i = 0; i < c.Held; ++i) {
+            EXPECT_TRUE(run.AddProbe()) << "probe batch " << i;
+        }
+        EXPECT_FALSE(run.AddProbe());
+        run.FinishBuild();
+        EXPECT_TRUE(run.AddProbe());
+        run.EndProbe();
+        EXPECT_EQ(run.Rows(), TRowJoinRows(c.Held + 2, {2, 2, 200}));
+    }
 }
 
 // A query can be torn down while the build is still running, for example after
 // an error elsewhere or a satisfied LIMIT. The probe batches the join holds for
 // the table must then be released with it.
-TEST_F(RowJoinProcessor, ReleasesHeldProbeBatchesWhenDestroyedBeforeTheBuild) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}});
-
-    std::vector<int64_t> keys = {1, 2};
-    std::vector<TColumn> cols = {TColumn{.Data = reinterpret_cast<char*>(keys.data())}};
-    int destroyed = 0;
-    auto countDestroy = [](TRowSet* rs) {
-        ++*static_cast<int*>(rs->Private);
-    };
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
-    {
-        TRowJoinProcessor processor(
-            compiler.CompileRowJoin(spec, /*buildIsLeft=*/false),
-            EJoinBuildSide::Right,
-            TestProbeHoldBytes);
-        int probesSent = 0;
-        auto left = [&](TRowSet& rowSet) {
-            if (probesSent == 2) {
-                return EJoinFetchResult::NO_DATA;
-            }
-            ++probesSent;
-            rowSet = TRowSet{
-                .Columns = cols.data(),
-                .ColumnCount = 1,
-                .RowCount = 2,
-                .Destroy = countDestroy,
-                .Private = &destroyed,
-                .RefCount = 1,
-            };
-            return EJoinFetchResult::OK;
-        };
-        auto right = [](TRowSet&) {
-            return EJoinFetchResult::NO_DATA;
-        };
-        for (int calls = 0; calls < 4; ++calls) {
-            TRowSet out{};
-            EXPECT_EQ(processor.Process(left, right, out), EJoinProcessorResult::NEED_DATA);
-        }
-        EXPECT_EQ(probesSent, 2);
-        EXPECT_EQ(destroyed, 0) << "held probe batches stay alive until the table is built";
-    }
-    EXPECT_EQ(destroyed, 2);
+TEST_P(RowJoinStage, ReleasesHeldProbeBatchesWhenDestroyedBeforeTheBuild) {
+    TRowJoinRun run(GetParam(), EJoinBuildSide::Right, TestProbeHoldBytes);
+    EXPECT_TRUE(run.AddProbe());
+    EXPECT_TRUE(run.AddProbe());
+    EXPECT_EQ(run.Released(), 0);
+    run.DestroyTask();
+    EXPECT_EQ(run.Released(), 2);
 }
 
 // A build side of 500,000 rows spans 31 arena blocks of 16,384 rows and fills
 // its 2^20-entry table to 0.48. Two million probe keys, three quarters of them
 // absent, meet about thirty entries whose salt matches a different key; the
 // key comparison must reject those and keep probing.
-TEST_F(RowJoinProcessor, ManyArenaBlocksAndSaltCollisions) {
+TEST_P(RowJoinStage, ManyArenaBlocksAndSaltCollisions) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}});
@@ -1938,7 +1703,7 @@ TEST_F(RowJoinProcessor, ManyArenaBlocksAndSaltCollisions) {
     int64_t matches = 0;
     int64_t keySum = 0;
     int64_t wrong = 0;
-    for (auto& out : RunRowJoin(spec, EJoinBuildSide::Right, probes, {build})) {
+    for (auto& out : RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, probes, {build})) {
         ASSERT_EQ(out.ColumnCount, 3);
         const auto* c0 = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
         const auto* c1 = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
@@ -1979,7 +1744,7 @@ std::optional<std::string> StringOrNullAt(const TColumn& column, int64_t row) {
 // columns. NULL keys on both sides match nothing, a build key with two rows
 // yields two pairs, and the build side's string and nullable payloads read as
 // NULL on a padded row. The unselected probe row is not part of the input.
-TEST_F(RowJoinProcessor, LeftOuterPadsUnmatchedProbeRows) {
+TEST_P(RowJoinStage, LeftOuterPadsUnmatchedProbeRows) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     auto nullableI64 = MakeNullableType(TestTypes(), i64);
@@ -2043,7 +1808,7 @@ TEST_F(RowJoinProcessor, LeftOuterPadsUnmatchedProbeRows) {
         std::optional<int64_t>,
         std::optional<std::string>>;
     std::vector<TRow> got;
-    for (auto& out : RunRowJoin(spec, EJoinBuildSide::Right, {probe1, probe2}, {build})) {
+    for (auto& out : RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, {probe1, probe2}, {build})) {
         EXPECT_EQ(out.ColumnCount, 5);
         for (int64_t i = 0; i < out.RowCount; ++i) {
             got.emplace_back(
@@ -2075,7 +1840,7 @@ TEST_F(RowJoinProcessor, LeftOuterPadsUnmatchedProbeRows) {
 // A RIGHT join builds its null-supplying left side. With a two-column key a
 // row matches only on both components: a probe row that agrees on one of them
 // is padded, and so is one whose nullable component is NULL.
-TEST_F(RowJoinProcessor, RightOuterMultiColumnKeyBuildsLeft) {
+TEST_P(RowJoinStage, RightOuterMultiColumnKeyBuildsLeft) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     auto nullableI64 = MakeNullableType(TestTypes(), i64);
@@ -2110,7 +1875,7 @@ TEST_F(RowJoinProcessor, RightOuterMultiColumnKeyBuildsLeft) {
         leftType, rightType, {{"la", "ra"}, {"lb", "rb"}}, EJoinType::Right);
     using TRow = std::array<std::optional<int64_t>, 6>;
     std::vector<TRow> got;
-    for (auto& out : RunRowJoin(spec, EJoinBuildSide::Left, {build}, {probe})) {
+    for (auto& out : RunRowJoin(GetParam(), spec, EJoinBuildSide::Left, {build}, {probe})) {
         EXPECT_EQ(out.ColumnCount, 6);
         for (int64_t i = 0; i < out.RowCount; ++i) {
             TRow row;
@@ -2138,7 +1903,7 @@ TEST_F(RowJoinProcessor, RightOuterMultiColumnKeyBuildsLeft) {
 
 // An empty build side pads every preserved row; an empty preserved side
 // produces nothing.
-TEST_F(RowJoinProcessor, LeftOuterEmptySides) {
+TEST_P(RowJoinStage, LeftOuterEmptySides) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}});
@@ -2149,7 +1914,7 @@ TEST_F(RowJoinProcessor, LeftOuterEmptySides) {
     std::vector<TColumn> lcols = {TColumn{.Data = reinterpret_cast<char*>(lk.data())}};
     TRowSet probe{.Columns = lcols.data(), .ColumnCount = 1, .RowCount = 3, .RefCount = 1};
     std::vector<std::pair<int64_t, std::optional<std::string>>> got;
-    for (auto& out : RunRowJoin(spec, EJoinBuildSide::Right, {probe}, {})) {
+    for (auto& out : RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, {probe}, {})) {
         for (int64_t i = 0; i < out.RowCount; ++i) {
             EXPECT_EQ(I64At(out.Columns[1], i), std::nullopt);
             got.emplace_back(*I64At(out.Columns[0], i), StringOrNullAt(out.Columns[2], i));
@@ -2168,7 +1933,7 @@ TEST_F(RowJoinProcessor, LeftOuterEmptySides) {
         TColumn{.Data = rsBytes.data(), .Offsets = rsOffsets.data(), .OffsetWidth = 8},
     };
     TRowSet build{.Columns = rcols.data(), .ColumnCount = 2, .RowCount = 1, .RefCount = 1};
-    EXPECT_TRUE(RunRowJoin(spec, EJoinBuildSide::Right, {}, {build}).empty());
+    EXPECT_TRUE(RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, {}, {build}).empty());
 }
 
 namespace {
@@ -2203,7 +1968,7 @@ std::vector<TSemiAntiRow> SemiAntiRows(std::vector<TRowSet> outputs) {
 // each left row comes out once. A NULL key matches nothing, on either side:
 // ANTI emits its left rows, NOT EXISTS style, with their string and nullable
 // payloads. Unselected rows of both sides take no part.
-TEST_F(RowJoinProcessor, SemiAntiEmitsEachLeftRowOnceFromEitherBuildSide) {
+TEST_P(RowJoinStage, SemiAntiEmitsEachLeftRowOnceFromEitherBuildSide) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     auto nullableI64 = MakeNullableType(TestTypes(), i64);
@@ -2254,7 +2019,7 @@ TEST_F(RowJoinProcessor, SemiAntiEmitsEachLeftRowOnceFromEitherBuildSide) {
                 batch->RefCount = 1;
             }
             auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, type);
-            auto got = SemiAntiRows(RunRowJoin(spec, buildSide, {left1, left2}, {right1, right2}));
+            auto got = SemiAntiRows(RunRowJoin(GetParam(), spec, buildSide, {left1, left2}, {right1, right2}));
             std::vector<TSemiAntiRow> expected = type == EJoinType::LeftSemi
                 ? std::vector<TSemiAntiRow>{{1, "a", 10}, {1, "c", 40}, {2, "bb", null}, {2, "d", 80}}
                 : std::vector<TSemiAntiRow>{{null, "m", null}, {null, "n", 30}, {5, "e", 50}};
@@ -2267,7 +2032,7 @@ TEST_F(RowJoinProcessor, SemiAntiEmitsEachLeftRowOnceFromEitherBuildSide) {
 // Without right rows SEMI emits nothing and ANTI every selected left row,
 // NULL keys included; without left rows neither emits anything. Either side
 // may be the build side.
-TEST_F(RowJoinProcessor, SemiAntiEmptySides) {
+TEST_P(RowJoinStage, SemiAntiEmptySides) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     auto nullableI64 = MakeNullableType(TestTypes(), i64);
@@ -2290,13 +2055,13 @@ TEST_F(RowJoinProcessor, SemiAntiEmptySides) {
             SCOPED_TRACE(JoinTypeName(type));
             auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, type);
             left.RefCount = 1;
-            const auto got = SemiAntiRows(RunRowJoin(spec, buildSide, {left}, {}));
+            const auto got = SemiAntiRows(RunRowJoin(GetParam(), spec, buildSide, {left}, {}));
             const std::vector<TSemiAntiRow> expected = type == EJoinType::LeftSemi
                 ? std::vector<TSemiAntiRow>{}
                 : std::vector<TSemiAntiRow>{{null, "y", 2}, {4, "x", 1}, {4, "z", null}};
             EXPECT_EQ(got, expected);
             right.RefCount = 1;
-            EXPECT_TRUE(RunRowJoin(spec, buildSide, {}, {right}).empty());
+            EXPECT_TRUE(RunRowJoin(GetParam(), spec, buildSide, {}, {right}).empty());
         }
     }
 }
@@ -2306,7 +2071,7 @@ TEST_F(RowJoinProcessor, SemiAntiEmptySides) {
 // three arena blocks, and the emit scan must read the full ones and the partly
 // filled last one; built on the right, the 40,002 duplicated keys do. A SEMI
 // row is emitted once however often its key is matched.
-TEST_F(RowJoinProcessor, SemiAntiManyBlocks) {
+TEST_P(RowJoinStage, SemiAntiManyBlocks) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lv", i64}});
@@ -2339,7 +2104,7 @@ TEST_F(RowJoinProcessor, SemiAntiManyBlocks) {
                 .Columns = rcols.data(), .ColumnCount = 1, .RowCount = rightRows, .RefCount = 1});
             auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, type);
             std::vector<int64_t> got;
-            for (auto& out : RunRowJoin(spec, buildSide, {left}, rights)) {
+            for (auto& out : RunRowJoin(GetParam(), spec, buildSide, {left}, rights)) {
                 for (int64_t i = 0; i < out.RowCount; ++i) {
                     const auto key = *I64At(out.Columns[0], i);
                     EXPECT_EQ(*I64At(out.Columns[1], i), key * 10);
@@ -2364,7 +2129,7 @@ TEST_F(RowJoinProcessor, SemiAntiManyBlocks) {
 // is a view into the right batch, so the batch outlives the join: its destroy
 // callback overwrites the strings, and a released batch would match nothing.
 // The key has two columns, and the right side repeats one of its keys.
-TEST_F(RowJoinProcessor, SemiAntiBuildRightRetainsStringKeys) {
+TEST_P(RowJoinStage, SemiAntiBuildRightRetainsStringKeys) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     auto str = TestTypes().Make<TStringType>();
@@ -2408,7 +2173,7 @@ TEST_F(RowJoinProcessor, SemiAntiBuildRightRetainsStringKeys) {
             {{"lname", "rname"}, {"lk", "rk"}}, type);
         EXPECT_TRUE(compiler.CompileRowJoin(spec, /*buildIsLeft=*/false).RetainsBuildBatches);
         std::vector<int64_t> got;
-        for (auto& out : RunRowJoin(spec, EJoinBuildSide::Right, {left}, {right})) {
+        for (auto& out : RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, {left}, {right})) {
             EXPECT_EQ(out.ColumnCount, 3);
             for (int64_t i = 0; i < out.RowCount; ++i) {
                 got.push_back(*I64At(out.Columns[2], i));
@@ -2437,8 +2202,8 @@ struct THeldChunksRun {
 // The probe side is two batches of keys 0..79,999, held while the build side is
 // not ready. The build side has the even keys 0..119,998 with values 3 * key.
 // Inner and LEFT joins build on the right, SEMI and ANTI on the left. With
-// stopAfterFirst, the processor is destroyed after its first output batch.
-THeldChunksRun RunHeldChunks(EJoinType type, bool stopAfterFirst = false) {
+// stopAfterFirst, the task is destroyed after its first output batch.
+THeldChunksRun RunHeldChunks(EKernelBackend backend, EJoinType type, bool stopAfterFirst = false) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     const bool buildLeft = type == EJoinType::LeftSemi || type == EJoinType::LeftAnti;
@@ -2467,13 +2232,10 @@ THeldChunksRun RunHeldChunks(EJoinType type, bool stopAfterFirst = false) {
         {TColumn{.Data = reinterpret_cast<char*>(probeKeys.data() + probeBatchRows)}},
     };
 
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = backend});
     auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
         buildLeft ? keyValue : keyOnly, buildLeft ? keyOnly : keyValue, {{"lk", "rk"}}, type);
-    auto processor = std::make_unique<TRowJoinProcessor>(
-        compiler.CompileRowJoin(spec, buildLeft),
-        buildLeft ? EJoinBuildSide::Left : EJoinBuildSide::Right,
-        TestProbeHoldBytes);
+    const auto kernels = compiler.CompileRowJoin(spec, buildLeft);
     auto measure = compiler.CompileInstrumentation();
     TOperatorInstrumentation counters;
     counters.Kernel = measure;
@@ -2481,65 +2243,45 @@ THeldChunksRun RunHeldChunks(EJoinType type, bool stopAfterFirst = false) {
         counters.Inputs.push_back(TRowSetInstrumentation{
             .Kernel = measure, .Widths = keyValueSide ? std::vector<int64_t>{8, 8} : std::vector<int64_t>{8}});
     }
-    processor->SetInstrumentation(&counters);
 
     THeldChunksRun run;
-    size_t nextProbe = 0;
-    int buildStep = 0;
-    auto probe = [&](TRowSet& rowSet) {
-        if (nextProbe == probeCols.size()) {
-            return EJoinFetchResult::FINISHED;
+    {
+        const size_t build = buildLeft ? 0 : 1;
+        NTest::TStageKernelRun task(
+            kernels.Slot,
+            RowJoinStageWords(kernels, buildLeft ? EJoinBuildSide::Left : EJoinBuildSide::Right, TestProbeHoldBytes),
+            &counters, 2);
+        for (auto& columns : probeCols) {
+            task.Add(TRowSet{
+                .Columns = columns.data(),
+                .ColumnCount = 1,
+                .RowCount = probeBatchRows,
+                .Destroy = [](TRowSet* batch) { ++*static_cast<int*>(batch->Private); },
+                .Private = &run.DestroyedProbes,
+                .RefCount = 1,
+            }, 1 - build);
+            EXPECT_TRUE(task.Taken(1 - build));
         }
-        rowSet = TRowSet{
-            .Columns = probeCols[nextProbe++].data(),
-            .ColumnCount = 1,
-            .RowCount = probeBatchRows,
-            .Destroy = [](TRowSet* batch) { ++*static_cast<int*>(batch->Private); },
-            .Private = &run.DestroyedProbes,
-            .RefCount = 1,
-        };
-        return EJoinFetchResult::OK;
-    };
-    auto build = [&](TRowSet& rowSet) {
-        if (buildStep < 4) {
-            ++buildStep;
-            return EJoinFetchResult::NO_DATA;
+        task.End(1 - build);
+        task.Push(TRowSet{.Columns = buildCols.data(), .ColumnCount = 2, .RowCount = buildRows, .RefCount = 1}, build);
+        task.End(build);
+        auto result = NScheduler::ETaskResult::OK;
+        while (result != NScheduler::ETaskResult::FINISHED && !(stopAfterFirst && !run.Chunks.empty())) {
+            result = task.Step();
+            for (auto& out : task.TakeOutputs()) {
+                if (run.Chunks.empty()) {
+                    run.RetainedAtFirstOutput = counters.RetainedInputBytes;
+                }
+                for (int64_t i = 0; i < out.RowCount; ++i) {
+                    run.Rows.push_back({I64At(out.Columns[0], i), I64At(out.Columns[1], i),
+                        out.ColumnCount > 2 ? I64At(out.Columns[2], i) : std::nullopt});
+                }
+                run.Chunks.push_back(out.RowCount);
+                Release(&out);
+            }
         }
-        if (buildStep++ == 4) {
-            rowSet = TRowSet{.Columns = buildCols.data(), .ColumnCount = 2, .RowCount = buildRows, .RefCount = 1};
-            return EJoinFetchResult::OK;
-        }
-        return EJoinFetchResult::FINISHED;
-    };
-    const TRowJoinProcessor::TFetch buildFetch = build;
-    const TRowJoinProcessor::TFetch probeFetch = probe;
-
-    for (int calls = 0; calls < 100; ++calls) {
-        TRowSet out{};
-        const auto result = buildLeft
-            ? processor->Process(buildFetch, probeFetch, out)
-            : processor->Process(probeFetch, buildFetch, out);
-        if (result == EJoinProcessorResult::FINISHED) {
-            break;
-        }
-        if (result != EJoinProcessorResult::OK) {
-            continue;
-        }
-        if (run.Chunks.empty()) {
-            run.RetainedAtFirstOutput = counters.RetainedInputBytes;
-        }
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            run.Rows.push_back({I64At(out.Columns[0], i), I64At(out.Columns[1], i),
-                out.ColumnCount > 2 ? I64At(out.Columns[2], i) : std::nullopt});
-        }
-        run.Chunks.push_back(out.RowCount);
-        Release(&out);
-        if (stopAfterFirst) {
-            break;
-        }
+        run.RetainedAtEnd = counters.RetainedInputBytes;
     }
-    run.RetainedAtEnd = counters.RetainedInputBytes;
-    processor.reset();
     return run;
 }
 
@@ -2548,7 +2290,7 @@ THeldChunksRun RunHeldChunks(EJoinType type, bool stopAfterFirst = false) {
 // Held probe batches whose matches span several output batches: each comes out
 // one output batch per call, in order. A held probe batch counts as retained
 // input until its last match is out; SEMI and ANTI emit by mark at the end.
-TEST_F(RowJoinProcessor, HeldProbeBatchesEmitTheirMatchesBatchByBatch) {
+TEST_P(RowJoinStage, HeldProbeBatchesEmitTheirMatchesBatchByBatch) {
     using TRow = std::array<std::optional<int64_t>, 3>;
     // Both probe batches of 40,000 keys, 8 bytes each, are held at the first output.
     constexpr uint64_t heldBytes = 2 * 40000 * 8;
@@ -2577,7 +2319,7 @@ TEST_F(RowJoinProcessor, HeldProbeBatchesEmitTheirMatchesBatchByBatch) {
                 expected.push_back({key, 3 * key, std::nullopt});
             }
         }
-        const auto run = RunHeldChunks(c.Type);
+        const auto run = RunHeldChunks(GetParam(), c.Type);
         EXPECT_EQ(run.Chunks, c.Chunks);
         ASSERT_EQ(run.Rows.size(), expected.size());
         // The first probe batch's rows (keys below 40,000) come out before the
@@ -2597,13 +2339,12 @@ TEST_F(RowJoinProcessor, HeldProbeBatchesEmitTheirMatchesBatchByBatch) {
     }
 }
 
-// A consumer that stops early (LIMIT, cancel) destroys the processor while it
-// holds a probed batch with matches left and another probe batch: both are
+// A consumer that stops early (LIMIT, cancel) destroys the task while it holds a probed batch with matches left and another probe batch: both are
 // released once.
-TEST_F(RowJoinProcessor, ReleasesHeldProbeBatchesWhenDestroyedMidway) {
+TEST_P(RowJoinStage, ReleasesHeldProbeBatchesWhenDestroyedMidway) {
     for (auto type : {EJoinType::Inner, EJoinType::Left}) {
         SCOPED_TRACE(JoinTypeName(type));
-        const auto run = RunHeldChunks(type, /*stopAfterFirst=*/true);
+        const auto run = RunHeldChunks(GetParam(), type, /*stopAfterFirst=*/true);
         EXPECT_EQ(run.Chunks, std::vector<int64_t>{16384});
         EXPECT_EQ(run.RetainedAtEnd, 2u * 40000u * 8u);
         EXPECT_EQ(run.DestroyedProbes, 2);
@@ -2612,7 +2353,7 @@ TEST_F(RowJoinProcessor, ReleasesHeldProbeBatchesWhenDestroyedMidway) {
 
 // The row join table marks only the build rows of a SEMI/ANTI join, so it
 // cannot build the preserved side of an outer join.
-TEST_F(RowJoinProcessor, RejectsJoinsItCannotStream) {
+TEST_P(RowJoinStage, RejectsJoinsItCannotStream) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lv", i64}});

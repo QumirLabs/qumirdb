@@ -2245,7 +2245,7 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
     return std::move(builder).Build();
 }
 
-NQumir::NAst::TExprPtr GenRowJoinDispatchAst(
+std::vector<NQumir::NAst::TExprPtr> GenRowJoinStageAst(
     NQumir::NAst::TTypeFactory& types,
     const TJoinKeyDescriptor& key,
     const TRowJoinLayout& layout,
@@ -2254,102 +2254,76 @@ NQumir::NAst::TExprPtr GenRowJoinDispatchAst(
 {
     auto i64Type = types.MakeInteger(TIntegerType::I64);
     auto boolType = types.Make<TBoolType>();
+    auto arenaType = RefType(types, "RowArena", joinTypes.Arena);
+    auto batchType = RefType(types, "TRowSet", joinTypes.RowSet);
+    auto pairsType = RefType(types, "PairBuffer", joinTypes.PairBuffer);
     auto number = [&](int64_t value) {
         return Oz::TypedInt(types, value, i64Type);
     };
-    auto opIs = [&](int64_t op) {
-        return Oz::Bin(TOperator("=="), Oz::Ident("op"), number(op));
+    auto fnptrTo = [](const char* name) {
+        return Oz::Unary(TOperator("fnptr"), Oz::Ident(name));
+    };
+    auto nullSlot = [&](std::vector<TTypePtr> params) {
+        return Oz::NullPtr(types, types.MakePointer(types.MakeFunction(std::move(params), boolType)));
     };
     // Rows per arena block: a few hundred KiB per block for typical rows.
     constexpr int64_t blockRows = 16384;
 
-    Oz::TFunBuilder builder("jr_dispatch");
-    builder.Param("arena", RefType(types, "RowArena", joinTypes.Arena))
-        .Param("table", RefType(types, "RowTable", joinTypes.Table))
-        .Param("scratch", RefType(types, "RowScratch", joinTypes.Scratch))
-        .Param("pairs", RefType(types, "PairBuffer", joinTypes.PairBuffer))
-        .Param("batch", RefType(types, "TRowSet", joinTypes.RowSet))
-        .Param("key_columns", types.MakePointer(i64Type))
-        .Param("strings", types.MakePointer(types.MakeInteger(TIntegerType::I8)))
-        .Param("op", i64Type)
+    std::vector<TExprPtr> program;
+    Oz::TFunBuilder init("row_join_init");
+    init.Param("arena", arenaType)
+        .Return(types.Make<TVoidType>())
+        .Stmt(Oz::Call("ra_init", {Oz::Ident("arena"), number(layout.RowBytes), number(blockRows)}));
+    program.push_back(std::move(init).Build());
+    Oz::TFunBuilder build("row_join_build");
+    build.Param("table", RefType(types, "RowTable", joinTypes.Table))
+        .Param("arena", arenaType)
         .Return(boolType)
-        .Stmt(
-            Oz::If(
-                opIs(0),
-                Oz::Block({
-                    Oz::Call(
-                        "ra_init",
-                        {Oz::Ident("arena"), number(layout.RowBytes), number(blockRows)}),
-                    Oz::Return(Oz::Bool(types, true)),
-                })))
-        .Stmt(
-            Oz::If(
-                opIs(1),
-                Oz::Block({
-                    Oz::Return(
-                        Oz::Call(
-                            "jr_append_batch",
-                            {Oz::Ident("arena"), Oz::Ident("batch"), Oz::Ident("key_columns")})),
-                })))
-        .Stmt(
-            Oz::If(
-                opIs(2),
-                Oz::Block({
-                    Oz::Return(
-                        Oz::Call(
-                            "jr_build_rows",
-                            {
-                                Oz::Ident("table"),
-                                Oz::Ident("arena"),
-                                number(layout.KeyOffset),
-                                Oz::Cast(number(0), types.MakePointer(key.LookupType)),
-                            })),
-                })))
-        .Stmt(
-            Oz::If(
-                opIs(3),
-                Oz::Block({
-                    Oz::Return(
-                        Oz::Call(
-                            "jr_probe_batch",
-                            {
-                                Oz::Ident("table"),
-                                Oz::Ident("scratch"),
-                                Oz::Ident("batch"),
-                                Oz::Ident("key_columns"),
-                                Oz::Ident("pairs"),
-                                Oz::Ident("strings"),
-                            })),
+        .Stmt(Oz::Return(Oz::Call(
+            "jr_build_rows",
+            {
+                Oz::Ident("table"),
+                Oz::Ident("arena"),
+                number(layout.KeyOffset),
+                Oz::Cast(number(0), types.MakePointer(key.LookupType)),
+            })));
+    program.push_back(std::move(build).Build());
+    const bool marked = layout.MarkOffset >= 0;
+    if (marked) {
+        Oz::TFunBuilder emit("row_join_emit_by_mark");
+        emit.Param("arena", arenaType)
+            .Param("pairs", pairsType)
+            .Return(boolType)
+            .Stmt(Oz::Return(Oz::Call(
+                "jr_emit_by_mark",
+                {
+                    Oz::Ident("arena"),
+                    Oz::Ident("pairs"),
+                    number(layout.MarkOffset),
+                    Oz::Bool(types, type == EJoinType::LeftSemi),
                 })));
-    if (layout.MarkOffset >= 0) {
-        if (type == EJoinType::LeftAnti) {
-            builder.Stmt(
-                Oz::If(
-                    opIs(5),
-                    Oz::Block({
-                        Oz::Return(
-                            Oz::Call(
-                                "jr_append_null_keys",
-                                {Oz::Ident("arena"), Oz::Ident("batch"), Oz::Ident("key_columns")})),
-                    })));
-        }
-        builder.Stmt(
-            Oz::If(
-                opIs(6),
-                Oz::Block({
-                    Oz::Return(
-                        Oz::Call(
-                            "jr_emit_by_mark",
-                            {
-                                Oz::Ident("arena"),
-                                Oz::Ident("pairs"),
-                                number(layout.MarkOffset),
-                                Oz::Bool(types, type == EJoinType::LeftSemi),
-                            })),
-                })));
+        program.push_back(std::move(emit).Build());
     }
-    builder.Stmt(Oz::Return(Oz::Bool(types, false)));
-    return std::move(builder).Build();
+
+    // The slots of qdb_row_join_create, in its order.
+    std::vector<TExprPtr> slots = {
+        fnptrTo("row_join_init"),
+        fnptrTo("jr_append_batch"),
+        marked && type == EJoinType::LeftAnti
+            ? fnptrTo("jr_append_null_keys")
+            : nullSlot({arenaType, batchType, types.MakePointer(i64Type)}),
+        fnptrTo("row_join_build"),
+        fnptrTo("jr_probe_batch"),
+        marked
+            ? fnptrTo("row_join_emit_by_mark")
+            : nullSlot({arenaType, pairsType}),
+        fnptrTo("jr_materialize"),
+        fnptrTo("qdb_instrumentation_rows"),
+    };
+    for (auto& entry : GenStageEntriesAst(types, "row_join", std::move(slots))) {
+        program.push_back(std::move(entry));
+    }
+    return program;
 }
 
 NQumir::NAst::TExprPtr GenRowJoinResidualAst(

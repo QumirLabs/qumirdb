@@ -97,7 +97,6 @@ add_library(qumirdb
     kernel/image.cpp
     exec/instrumentation/operator.cpp
     scheduler/instrumentation/task.cpp
-    exec/row_join_exec.cpp
     exec/runtime_filter.cpp
     exec/late_materialize_exec.cpp
     exec/sort_exec.cpp
@@ -157,6 +156,7 @@ set(QDB_STATE_LIBRARIES
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/filter.oz
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/join.oz
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/project.oz
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/row_join.oz
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/sort.oz
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/sum_runs.oz
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/window.oz

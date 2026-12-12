@@ -24,8 +24,6 @@ namespace NScheduler {
 
 struct TTaskNode;
 
-enum class ERequiredSide { Both = 0, Left = 1, Right = 2 };
-
 enum class EAuxInputStatus { Ready, NeedProducer, Waiting, Failed };
 
 // The producers behind the dependency edges into `consumer`: NeedProducer while
@@ -86,22 +84,6 @@ struct TBlockingCode {
     explicit TBlockingCode(TProcess process);
 
     TProcess Process;
-};
-
-struct TBinaryBlockingCode {
-    using TProcess = std::function<ETaskResult(
-        ITaskState&,
-        TInputPort&,
-        TInputPort&,
-        TRowSet&)>;
-    // Which side Process will read next; empty => both. Consulted by the task's
-    // WantsInput to gate readiness.
-    using TRequiredSide = std::function<ERequiredSide(ITaskState&)>;
-
-    explicit TBinaryBlockingCode(TProcess process);
-
-    TProcess Process;
-    TRequiredSide RequiredSide;
 };
 
 struct THashShuffleCode {
@@ -365,8 +347,10 @@ struct TKernelCode {
 // next batch of the port it asks for (of any open port if it only prefers one),
 // or null at that port's end, calls it without input while it has output, and
 // pushes each output batch it fills.
-// It wakes every producer (ITask's WantsInput): waking only the asked port's
-// serialized the two pipelines of a symmetric join (TPC-DS SF1 +10%, q87 2x).
+// It wakes the producers whose lane it has emptied, asked for or not: waking only
+// the asked port's serialized the two pipelines of a symmetric join (TPC-DS SF1
+// +10%, q87 2x). A producer blocked on an unread batch would wake the task back,
+// and the two would spin until the asked port has data (#320).
 class TKernelTask final : public ITask {
 public:
     // Input port p of the kernel is inputs[p].
@@ -374,6 +358,7 @@ public:
     ~TKernelTask() override;
 
     ETaskResult Execute() override;
+    bool WantsInput(const TTaskEdge& edge) const noexcept override;
     void ConfigureInstrumentation(TTaskInstrumentationSetup& setup) override;
     bool RebindPort(const TPortRebind& rebind) override;
 
@@ -446,32 +431,6 @@ private:
     std::shared_ptr<const TBlockingCode> Code_;
     std::shared_ptr<ITaskState> State_;
     TInputPort Input_;
-    TOutputPort Output_;
-    TRowSet CurrentOutput_ = {};
-    bool HasOutput_ = false;
-    bool OutputFinished_ = false;
-};
-
-class TBinaryBlockingTask final : public ITask {
-public:
-    TBinaryBlockingTask(
-        std::shared_ptr<const TBinaryBlockingCode> code,
-        std::shared_ptr<ITaskState> state,
-        TInputPort left,
-        TInputPort right,
-        TOutputPort output);
-    ~TBinaryBlockingTask() override;
-
-    ETaskResult Execute() override;
-    void ConfigureInstrumentation(TTaskInstrumentationSetup& setup) override;
-    bool RebindPort(const TPortRebind& rebind) override;
-    bool WantsInput(const TTaskEdge& edge) const noexcept override;
-
-private:
-    std::shared_ptr<const TBinaryBlockingCode> Code_;
-    std::shared_ptr<ITaskState> State_;
-    TInputPort Left_;
-    TInputPort Right_;
     TOutputPort Output_;
     TRowSet CurrentOutput_ = {};
     bool HasOutput_ = false;

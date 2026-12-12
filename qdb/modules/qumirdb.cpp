@@ -135,8 +135,7 @@ TTypePtr PairBufferType(TTypeFactory& types) {
     });
 }
 
-// Row table (kernel/row_table.oz); mirrored by TRowJoinProcessor's
-// state structs in exec/row_join_exec.h.
+// Row table (kernel/row_table.oz).
 TTypePtr RowArenaType(TTypeFactory& types) {
     auto i64Type = types.MakeInteger();
     auto ptrPtrU8Type = types.MakePointer(types.MakePointer(types.MakeInteger(TIntegerType::U8)));

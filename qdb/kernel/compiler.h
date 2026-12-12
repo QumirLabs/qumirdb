@@ -205,68 +205,11 @@ struct TJoinKernels : TJoinKernelMeta {
     std::shared_ptr<TKernelSlot> Slot;
 };
 
-enum class ERowJoinKernelOp : int64_t {
-    // Initialize `arena`.
-    Init = 0,
-    // Append the selected rows of `batch` (the build side) with a valid key to
-    // the arena.
-    Append = 1,
-    // Build the pointer table over the arena; no Append may follow.
-    Build = 2,
-    // Probe `batch` (the probe side) and emit pairs of (stream row id, row
-    // pointer) in (left, right) order. The row pointer of an unmatched row of
-    // an outer join is null. A SEMI/ANTI join marks the build rows it matches
-    // instead and emits nothing.
-    Probe = 3,
-    // ANTI only: append the selected rows of `batch` whose key is NULL to
-    // `arena`, which no table indexes.
-    AppendNullKeys = 5,
-    // SEMI/ANTI only: emit (row pointer, -1) for every row of `arena` that the
-    // join outputs, the marked rows of a SEMI join or the unmarked ones of an
-    // ANTI join.
-    EmitByMark = 6,
-};
-
-// jr_dispatch(arena, table, scratch, pairs, batch, key_columns, strings, op)
-// -> bool. The bound closure passes the build-side key columns for Append and
-// AppendNullKeys and the probe-side key columns for Probe, and a string arena
-// for the residual; the other operations ignore `batch`.
-using TRowJoinDispatch = std::function<bool(
-    void* arena,
-    void* table,
-    void* scratch,
-    void* pairs,
-    TRowSet* batch,
-    int64_t op)>;
-
-// jr_materialize(pairs, stream, start, limit, out) -> i64: like jt_materialize,
-// but the build side of every pair is a row pointer into the arena and the
-// probe side a stream row id of `stream`.
-using TRowJoinMaterialize = std::function<int64_t(
-    void* pairs,
-    TRowSet* stream,
-    int64_t start,
-    int64_t limit,
-    TRowSet* out)>;
-
-// The compiled kernels of an inner, outer, semi or anti equi-join over the row
-// join table (kernel/join/join_rows.oz). The caller owns zero-initialized
-// RowArena, RowTable, RowScratch and PairBuffer buffers of the sizes below.
+// The compiled row join stage of the kernel ABI (kernel/state/row_join.oz): its
+// slot and the plain data of its words (RowJoinStageWords).
 struct TRowJoinKernels : TRowJoinKernelMeta {
-    TRowJoinDispatch Dispatch;
-    TRowJoinMaterialize Materialize;
-    // Sizes a held probe batch the way retained_input_bytes does, with
-    // instrumentation off; the widths are ProbeMeasureWidths.
-    std::shared_ptr<TKernelSlot> ProbeMeasureSlot;
     std::shared_ptr<TKernelSlot> Slot;
 };
-
-// Binds Dispatch and Materialize to `slot` and ProbeMeasureSlot to `measureSlot`,
-// and keeps `meta`. CompileRowJoin ends with this call.
-TRowJoinKernels BindRowJoinKernels(
-    std::shared_ptr<TKernelSlot> slot,
-    std::shared_ptr<TKernelSlot> measureSlot,
-    TRowJoinKernelMeta meta);
 
 struct TJoinHashKernels {
     using TDispatch = std::function<bool(TRowSet* batch, uint64_t* hashes)>;
@@ -358,17 +301,6 @@ public:
 
         std::shared_ptr<TKernelSlot> Slot;
     };
-
-    // sizeof(PairBuffer) per modules/qumirdb.cpp - the row join processor owns a
-    // zero-initialized one.
-    static constexpr size_t PairBufferSize = 24;
-
-    // sizeof(RowArena) / sizeof(RowTable) / sizeof(RowScratch) per
-    // modules/qumirdb.cpp - callers of CompileRowJoin allocate zero-initialized
-    // buffers this large.
-    static constexpr size_t RowArenaSize = 56;
-    static constexpr size_t RowTableSize = 48;
-    static constexpr size_t RowScratchSize = 64;
 
     std::shared_ptr<TKernelSlot> CompileInstrumentation();
 

@@ -510,13 +510,10 @@ TEST(GraphSpec, JoinAndJoinHashShuffleRecordsRoundTrip)
         .Out = {3, 0},
         .Kernels = {
             .RetainsBuildBatches = true,
-            .EmitsByMark = true,
-            .KeepsNullKeyRows = true,
             .BuildKeyColumns = {4},
             .ProbeKeyColumns = {5},
+            .ProbeWidths = {8, -1},
             .Kernel = 7,
-            .ProbeMeasureKernel = 8,
-            .ProbeMeasureWidths = {8, -1},
         },
         .BuildSide = EJoinBuildSide::Left,
         .ProbeHoldBytes = 1 << 24,
@@ -562,13 +559,10 @@ TEST(GraphSpec, JoinAndJoinHashShuffleRecordsRoundTrip)
     EXPECT_EQ(rowJoin.Out.Connection, 3u);
     const auto& kernels = rowJoin.Kernels;
     EXPECT_TRUE(kernels.RetainsBuildBatches);
-    EXPECT_TRUE(kernels.EmitsByMark);
-    EXPECT_TRUE(kernels.KeepsNullKeyRows);
     EXPECT_EQ(kernels.BuildKeyColumns, (std::vector<int64_t>{4}));
     EXPECT_EQ(kernels.ProbeKeyColumns, (std::vector<int64_t>{5}));
+    EXPECT_EQ(kernels.ProbeWidths, (std::vector<int64_t>{8, -1}));
     EXPECT_EQ(kernels.Kernel, 7u);
-    EXPECT_EQ(kernels.ProbeMeasureKernel, 8u);
-    EXPECT_EQ(kernels.ProbeMeasureWidths, (std::vector<int64_t>{8, -1}));
     EXPECT_EQ(rowJoin.BuildSide, EJoinBuildSide::Left);
     EXPECT_EQ(rowJoin.ProbeHoldBytes, 1u << 24);
 

@@ -301,10 +301,6 @@ TBlockingCode::TBlockingCode(TProcess process)
     : Process(std::move(process))
 {}
 
-TBinaryBlockingCode::TBinaryBlockingCode(TProcess process)
-    : Process(std::move(process))
-{}
-
 TFanOutCode::TFanOutCode(TProcess process, TRequiredInput requiredInput)
     : Process(std::move(process))
     , RequiredInput(std::move(requiredInput))
@@ -782,6 +778,11 @@ TKernelTask::~TKernelTask() {
     }
 }
 
+bool TKernelTask::WantsInput(const TTaskEdge& edge) const noexcept {
+    return edge.Kind == ETaskEdgeKind::Dependency
+        || !edge.Connection->Readable(edge.SrcLane, edge.DstLane);
+}
+
 EFetchResult TKernelTask::FetchInput(TRowSet& input, int64_t& port) {
     const size_t candidates = Status_ <= KernelPreferInput ? Inputs_.size() : 1;
     for (size_t i = 0; i < candidates; ++i) {
@@ -981,58 +982,6 @@ ETaskResult TBlockingTask::Execute() {
         Output_.Finish();
     }
     return result;
-}
-
-TBinaryBlockingTask::TBinaryBlockingTask(
-    std::shared_ptr<const TBinaryBlockingCode> code,
-    std::shared_ptr<ITaskState> state,
-    TInputPort left,
-    TInputPort right,
-    TOutputPort output)
-    : Code_(std::move(code))
-    , State_(std::move(state))
-    , Left_(left)
-    , Right_(right)
-    , Output_(output)
-{}
-
-TBinaryBlockingTask::~TBinaryBlockingTask() {
-    if (HasOutput_) {
-        Release(&CurrentOutput_);
-    }
-}
-
-ETaskResult TBinaryBlockingTask::Execute() {
-    if (OutputFinished_) {
-        return ETaskResult::FINISHED;
-    }
-
-    if (auto result = FlushPendingOutput(HasOutput_, Output_, CurrentOutput_)) {
-        return *result;
-    }
-
-    auto result = Code_->Process(*State_, Left_, Right_, CurrentOutput_);
-    if (result == ETaskResult::OK) {
-        HasOutput_ = true;
-        return ETaskResult::OK;
-    }
-    if (result == ETaskResult::FINISHED) {
-        OutputFinished_ = true;
-        Output_.Finish();
-    }
-    return result;
-}
-
-bool TBinaryBlockingTask::WantsInput(const TTaskEdge& edge) const noexcept {
-    if (!Code_->RequiredSide) {
-        return true;
-    }
-    const auto side = Code_->RequiredSide(*State_);
-    if (side == ERequiredSide::Both) {
-        return true;
-    }
-    const TInputPort& wanted = side == ERequiredSide::Left ? Left_ : Right_;
-    return edge.Connection == wanted.Connection && edge.DstLane == wanted.Lane;
 }
 
 TMergeTask::TMergeTask(
@@ -1714,13 +1663,6 @@ void TBlockingTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
     State_->ConfigureInstrumentation(&setup.Counters());
 }
 
-void TBinaryBlockingTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
-    setup.Input(Left_);
-    setup.Input(Right_);
-    setup.Output(Output_);
-    State_->ConfigureInstrumentation(&setup.Counters());
-}
-
 void TFanOutTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
     for (auto& input : Inputs_) {
         setup.Input(input);
@@ -1775,10 +1717,6 @@ bool TSinkTask::RebindPort(const TPortRebind& rebind) {
 
 bool TBlockingTask::RebindPort(const TPortRebind& rebind) {
     return rebind.Apply(Input_) || rebind.Apply(Output_);
-}
-
-bool TBinaryBlockingTask::RebindPort(const TPortRebind& rebind) {
-    return rebind.Apply(Left_) || rebind.Apply(Right_) || rebind.Apply(Output_);
 }
 
 bool TFanOutTask::RebindPort(const TPortRebind& rebind) {

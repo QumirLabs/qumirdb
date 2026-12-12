@@ -1,8 +1,6 @@
 #pragma once
 
-#include <qdb/exec/join_exec.h>
 #include <qdb/exec/late_materialize_exec.h>
-#include <qdb/exec/row_join_exec.h>
 #include <qdb/exec/sort_exec.h>
 #include <qdb/exec/window_exec.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
@@ -139,17 +137,6 @@ struct TLateMaterializeMergeState : NScheduler::ITaskState {
     bool Emitted = false;
 };
 
-struct TSchedulerRowJoinState : TProcessorTaskState<TSchedulerRowJoinState> {
-    TSchedulerRowJoinState(TRowJoinKernels kernels, EJoinBuildSide buildSide, size_t probeHoldBytes)
-        : Processor(std::move(kernels), buildSide, probeHoldBytes)
-    {}
-
-    TRowJoinProcessor Processor;
-};
-
-EJoinFetchResult MapJoinFetch(NScheduler::EFetchResult result);
-NScheduler::ETaskResult MapJoinProcessResult(EJoinProcessorResult result);
-
 // Blocking code for a processor with Add/Next/InputFinished methods. It
 // drains the input first, then emits processor output.
 template <class TState>
@@ -187,45 +174,5 @@ std::shared_ptr<const NScheduler::TMergeCode> MakeLateMergeCode();
 
 // Merge code for TMergeState: reads every sorted run, then emits the merge.
 std::shared_ptr<const NScheduler::TMergeCode> MakeMergeCode();
-
-// Binary blocking code adapting scheduler input ports to the row join
-// processor's fetch-callback interface. TState wraps the processor.
-template <class TState>
-std::shared_ptr<const NScheduler::TBinaryBlockingCode> MakeBinaryJoinCode()
-{
-    auto code = std::make_shared<NScheduler::TBinaryBlockingCode>(
-        [](NScheduler::ITaskState& state,
-           NScheduler::TInputPort& left,
-           NScheduler::TInputPort& right,
-           TRowSet& output)
-        {
-            auto* s = &static_cast<TState&>(state);
-            auto fetchLeft = [&](TRowSet& rowSet) {
-                return MapJoinFetch(left.Fetch(rowSet));
-            };
-            auto fetchRight = [&](TRowSet& rowSet) {
-                return MapJoinFetch(right.Fetch(rowSet));
-            };
-            const auto result = s->Processor.Process(fetchLeft, fetchRight, output);
-            if constexpr (requires { s->Processor.ObserveInstrumentation(); }) {
-                s->Processor.ObserveInstrumentation();
-            }
-            return MapJoinProcessResult(result);
-        });
-    if constexpr (requires(TState& s) { s.Processor.RequiredInputSide(); }) {
-        code->RequiredSide = [](NScheduler::ITaskState& state) {
-            switch (static_cast<TState&>(state).Processor.RequiredInputSide()) {
-                case EJoinBuildSide::Left:
-                    return NScheduler::ERequiredSide::Left;
-                case EJoinBuildSide::Right:
-                    return NScheduler::ERequiredSide::Right;
-                case EJoinBuildSide::Auto:
-                    return NScheduler::ERequiredSide::Both;
-            }
-            return NScheduler::ERequiredSide::Both;
-        };
-    }
-    return code;
-}
 
 } // namespace NQdb::NScheduler::NLowering
