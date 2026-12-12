@@ -221,7 +221,10 @@ void TRuntimeFilterBuilder::ProvideStorage(size_t rows) {
         State_.StripeShift = Bloom_->StripeShift();
         State_.QueueRows = static_cast<int64_t>(BloomQueueRows);
     }
-    const size_t keyRoom = static_cast<size_t>(State_.KeyCount) + rows;
+    // However big the batch is, the kernel keeps at most 2 * MaxKeys hashes while
+    // collecting and MaxKeys + 1 while deduplicating.
+    const size_t keyRoom = std::min(static_cast<size_t>(State_.KeyCount) + rows,
+        2 * static_cast<size_t>(State_.MaxKeys) + 1);
     if (State_.Mode != EMode::Bloom && Keys_.size() < keyRoom) {
         Keys_.resize(keyRoom);
     }
