@@ -5061,7 +5061,7 @@ class OperatorInstrumentation {
   }
 
   snapshot(node) {
-    const materializes = ['aggregate', 'join', 'cross-join', 'window', 'sort', 'top-sort', 'cte-producer'].includes(this.stage.kind);
+    const materializes = this.stage.materializes === true;
     return {
       stage_id: this.stage.stageId ?? this.stage.id,
       kind: this.stage.kind,

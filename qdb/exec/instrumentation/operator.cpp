@@ -44,6 +44,12 @@ void TRowSetInstrumentation::Add(const TRowSet& rowSet) {
     Bytes += values[1];
 }
 
+bool MaterializesOutput(std::string_view kind) {
+    return kind == "aggregate" || kind == "join" || kind == "cross-join" || kind == "sort"
+        || kind == "top-sort" || kind == "window" || kind == "late-materialize"
+        || kind == "hash-shuffle" || kind == "cte-producer";
+}
+
 uint64_t TOperatorInstrumentation::InputPayloadBytes(const TRowSet& rowSet, size_t input) const {
     auto counter = Inputs.at(input);
     counter.Rows = 0;

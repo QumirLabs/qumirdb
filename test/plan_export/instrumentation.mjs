@@ -74,6 +74,7 @@ const OPERATORS = {
     assert.equal(filter.rows_out, 3);
     assert.equal(filter.bytes_in, 64);
     assert.equal(filter.bytes_out, 48);
+    assert.equal(filter.materialized_bytes, null);
     return 4;
   },
   aggregate(stages) {

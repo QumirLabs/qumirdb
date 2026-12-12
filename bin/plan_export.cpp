@@ -2366,6 +2366,10 @@ struct TExecPlanCodec {
                 widths.push_back(width);
             }
             encoded["instrumentationWidths"] = std::move(widths);
+            // The browser cannot tell it by its kind: every kernel ABI stage is "kernel".
+            if (NQdb::MaterializesOutput(NQdb::ExecPlanNodeKindName(typed.Kind))) {
+                encoded["materializes"] = true;
+            }
         }
         Nodes.push_back(std::move(encoded));
     }
