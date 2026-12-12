@@ -349,21 +349,17 @@ TEST(GraphSpec, AggregateAndHashShuffleRecordsRoundTrip)
         .TargetOutputBatchBytes = 1 << 20,
         .UseInputHash = true,
     }));
-    spec.Nodes.push_back(Node("aggregate", "aggregate", TAggregateNode{
+    spec.Nodes.push_back(Node("aggregate", "aggregate partial", TPartialAggregateNode{
         .In = {1, 1},
         .Out = {2, 1},
-        .Meta = {
-            .NumAggs = 2,
-            .StateWords = 3,
-            .RowBytes = 40,
-            .StringMetadataBuffers = {2},
-            .OutputKeys = {
-                {.Kind = EAggregateOutputKeyKind::String, .IsNullable = true, .Size = 16, .Alignment = 8},
-                {.Size = 4, .Alignment = 4},
-            },
-            .OutputAggs = {{.IsNullable = true}, {}},
-            .Kernel = 4,
-        },
+        .Kernel = 4,
+        .StringMetadataBuffers = {2},
+    }));
+    spec.Nodes.push_back(Node("aggregate", "aggregate", TAggregateNode{
+        .In = {2, 1},
+        .Out = {3, 1},
+        .Kernel = 5,
+        .StringMetadataBuffers = {1, 3},
         .Table = {
             .Layout = EAggregateTableLayout::Row,
             .InitialCapacity = 64,
@@ -381,7 +377,7 @@ TEST(GraphSpec, AggregateAndHashShuffleRecordsRoundTrip)
             std::runtime_error) << size;
     }
 
-    ASSERT_EQ(back.Nodes.size(), 2u);
+    ASSERT_EQ(back.Nodes.size(), 3u);
     const auto& shuffle = std::get<THashShuffleNode>(back.Nodes[0].Body);
     EXPECT_EQ(shuffle.In.Lane, 1u);
     ASSERT_EQ(shuffle.Out.size(), 2u);
@@ -402,23 +398,14 @@ TEST(GraphSpec, AggregateAndHashShuffleRecordsRoundTrip)
     EXPECT_EQ(shuffle.TargetOutputBatchBytes, 1u << 20);
     EXPECT_TRUE(shuffle.UseInputHash);
 
-    const auto& aggregate = std::get<TAggregateNode>(back.Nodes[1].Body);
-    EXPECT_EQ(aggregate.Out.Connection, 2u);
-    const auto& meta = aggregate.Meta;
-    EXPECT_EQ(meta.NumAggs, 2u);
-    EXPECT_EQ(meta.StateWords, 3u);
-    EXPECT_EQ(meta.RowBytes, 40);
-    EXPECT_EQ(meta.StringMetadataBuffers, (std::vector<int64_t>{2}));
-    ASSERT_EQ(meta.OutputKeys.size(), 2u);
-    EXPECT_EQ(meta.OutputKeys[0].Kind, EAggregateOutputKeyKind::String);
-    EXPECT_TRUE(meta.OutputKeys[0].IsNullable);
-    EXPECT_EQ(meta.OutputKeys[0].Size, 16u);
-    EXPECT_EQ(meta.OutputKeys[1].Kind, EAggregateOutputKeyKind::Fixed);
-    EXPECT_EQ(meta.OutputKeys[1].Alignment, 4u);
-    ASSERT_EQ(meta.OutputAggs.size(), 2u);
-    EXPECT_TRUE(meta.OutputAggs[0].IsNullable);
-    EXPECT_FALSE(meta.OutputAggs[1].IsNullable);
-    EXPECT_EQ(meta.Kernel, 4u);
+    const auto& partial = std::get<TPartialAggregateNode>(back.Nodes[1].Body);
+    EXPECT_EQ(partial.Out.Connection, 2u);
+    EXPECT_EQ(partial.Kernel, 4u);
+    EXPECT_EQ(partial.StringMetadataBuffers, (std::vector<int64_t>{2}));
+    const auto& aggregate = std::get<TAggregateNode>(back.Nodes[2].Body);
+    EXPECT_EQ(aggregate.Out.Connection, 3u);
+    EXPECT_EQ(aggregate.Kernel, 5u);
+    EXPECT_EQ(aggregate.StringMetadataBuffers, (std::vector<int64_t>{1, 3}));
     EXPECT_EQ(aggregate.Table.Layout, EAggregateTableLayout::Row);
     EXPECT_EQ(aggregate.Table.InitialCapacity, 64);
     EXPECT_EQ(aggregate.Table.InitialGroups, 40);
@@ -428,22 +415,15 @@ TEST(GraphSpec, AggregateAndHashShuffleRecordsRoundTrip)
 
 TEST(GraphSpec, PartialAndGroupingSetsAggregateRecordsRoundTrip)
 {
-    const TAggregateKernelMeta meta{
-        .NumAggs = 1,
-        .StateWords = 2,
-        .OutputKeys = {{.IsNullable = true, .Size = 8, .Alignment = 8}},
-        .OutputAggs = {{}},
-        .Kernel = 5,
-    };
     TGraphSpec spec;
     spec.Nodes.push_back(Node("aggregate", "aggregate partial", TPartialAggregateNode{
         .In = {0, 3},
         .Out = {1, 3},
-        .Meta = meta,
+        .Kernel = 5,
+        .StringMetadataBuffers = {1},
         .Table = {.InitialCapacity = 256, .RowSwitchGroups = 11},
         .Policy = {.SampleRows = 1000, .MinReduction = 16, .MaxGroups = 4096},
         .PassThrough = TProjectPlanData{
-            .Kernel = 6,
             .Columns = {{.Index = 0}, {.Computed = true, .Index = 0}},
             .ComputedWidths = {8},
             .ComputedIsString = {false},
@@ -453,16 +433,15 @@ TEST(GraphSpec, PartialAndGroupingSetsAggregateRecordsRoundTrip)
     spec.Nodes.push_back(Node("aggregate", "aggregate partial", TPartialAggregateNode{
         .In = {0, 1},
         .Out = {1, 1},
-        .Meta = meta,
+        .Kernel = 5,
     }));
-    auto merge = meta;
-    merge.Kernel = 7;
     spec.Nodes.push_back(Node("aggregate", "aggregate", TGroupingSetsAggregateNode{
         .In = {1, 0},
         .Out = {2, 0},
-        .Meta = meta,
+        .Kernel = 7,
+        .StringMetadataBuffers = {2},
         .Table = {.Layout = EAggregateTableLayout::Row, .InitialGroups = 12},
-        .Merge = merge,
+        .MergeStringMetadataBuffers = {4, 5},
         .MergeTable = {.InitialCapacity = 64},
         .Sets = {{0, 1}, {0}, {}},
         .NumKeys = 2,
@@ -480,17 +459,14 @@ TEST(GraphSpec, PartialAndGroupingSetsAggregateRecordsRoundTrip)
     const auto& partial = std::get<TPartialAggregateNode>(back.Nodes[0].Body);
     EXPECT_EQ(partial.In.Lane, 3u);
     EXPECT_EQ(partial.Out.Connection, 1u);
-    EXPECT_EQ(partial.Meta.StateWords, 2u);
-    ASSERT_EQ(partial.Meta.OutputKeys.size(), 1u);
-    EXPECT_TRUE(partial.Meta.OutputKeys[0].IsNullable);
-    EXPECT_EQ(partial.Meta.Kernel, 5u);
+    EXPECT_EQ(partial.Kernel, 5u);
+    EXPECT_EQ(partial.StringMetadataBuffers, (std::vector<int64_t>{1}));
     EXPECT_EQ(partial.Table.InitialCapacity, 256);
     EXPECT_EQ(partial.Table.RowSwitchGroups, 11);
     EXPECT_EQ(partial.Policy.SampleRows, 1000u);
     EXPECT_EQ(partial.Policy.MinReduction, 16u);
     EXPECT_EQ(partial.Policy.MaxGroups, 4096);
     ASSERT_TRUE(partial.PassThrough);
-    EXPECT_EQ(partial.PassThrough->Kernel, 6u);
     ASSERT_EQ(partial.PassThrough->Columns.size(), 2u);
     EXPECT_FALSE(partial.PassThrough->Columns[0].Computed);
     EXPECT_TRUE(partial.PassThrough->Columns[1].Computed);
@@ -501,10 +477,11 @@ TEST(GraphSpec, PartialAndGroupingSetsAggregateRecordsRoundTrip)
 
     const auto& sets = std::get<TGroupingSetsAggregateNode>(back.Nodes[2].Body);
     EXPECT_EQ(sets.Out.Connection, 2u);
-    EXPECT_EQ(sets.Meta.NumAggs, 1u);
+    EXPECT_EQ(sets.Kernel, 7u);
+    EXPECT_EQ(sets.StringMetadataBuffers, (std::vector<int64_t>{2}));
     EXPECT_EQ(sets.Table.Layout, EAggregateTableLayout::Row);
     EXPECT_EQ(sets.Table.InitialGroups, 12);
-    EXPECT_EQ(sets.Merge.Kernel, 7u);
+    EXPECT_EQ(sets.MergeStringMetadataBuffers, (std::vector<int64_t>{4, 5}));
     EXPECT_EQ(sets.MergeTable.InitialCapacity, 64);
     EXPECT_EQ(sets.Sets, (std::vector<std::vector<size_t>>{{0, 1}, {0}, {}}));
     EXPECT_EQ(sets.NumKeys, 2u);

@@ -96,17 +96,6 @@ const std::shared_ptr<TCteSpool>& CteSpoolAt(const TNodeTaskContext& context, ui
     return context.CteSpools[spool];
 }
 
-std::unique_ptr<ITask> MakeProcessTask(
-    TUnaryStreamProcess process, TInputPort input, TOutputPort output)
-{
-    auto code = std::make_shared<TUnaryCode>(
-        [process = std::move(process)](void* state, TRowSet& rowSet) {
-            process(rowSet, *static_cast<TUnaryStreamingKernelState*>(state));
-        });
-    return std::make_unique<TUnaryTask>(
-        std::move(code), std::make_shared<TUnaryStreamingKernelState>(), input, output);
-}
-
 const std::shared_ptr<const ITable>& ResolveTable(TNodeTaskContext& context, const std::string& path)
 {
     auto& table = context.Tables[path];
@@ -180,9 +169,9 @@ std::unique_ptr<ITask> MakeOneRowTask(TOutputPort output)
     return std::make_unique<TSourceTask>(std::move(code), std::make_shared<bool>(false), output);
 }
 
-std::shared_ptr<const TKernelCode> BindProjectCode(const TProjectPlanData& plan, const TNodeTaskContext& context)
+// The words of a project stage index these by computed column.
+void ValidateProjectPlan(const TProjectPlanData& plan)
 {
-    // The words index these by computed column.
     if (plan.ComputedIsString.size() != plan.ComputedWidths.size()
         || plan.ComputedIsNullable.size() != plan.ComputedWidths.size())
     {
@@ -193,86 +182,16 @@ std::shared_ptr<const TKernelCode> BindProjectCode(const TProjectPlanData& plan,
             Invalid("project column index is out of range");
         }
     }
+}
+
+std::shared_ptr<const TKernelCode> BindProjectCode(const TProjectPlanData& plan, const TNodeTaskContext& context)
+{
+    ValidateProjectPlan(plan);
     return std::make_shared<TKernelCode>(TKernelCode{
         .Slot = SlotAt(context, plan.Kernel),
         .Runtime = context.Runtime,
         .Words = ProjectStageWords(plan),
     });
-}
-
-// The partial aggregate hands a batch through the project stage in place: the
-// stage takes the batch and the projection replaces it.
-TUnaryStreamProcess MakePassThroughProcess(std::shared_ptr<const TKernelCode> code)
-{
-    struct TStage {
-        std::shared_ptr<const TKernelCode> Code;
-        TStringArena Strings;
-        TKernelParams Params;
-        void* State = nullptr;
-    };
-    auto stage = std::make_shared<TStage>();
-    stage->Params = {
-        .Regexes = code->Runtime ? code->Runtime->Regexes.Handles() : nullptr,
-        .Strings = &stage->Strings,
-        .Words = code->Words.data(),
-    };
-    stage->Code = std::move(code);
-    return [stage](TRowSet& rowSet, TUnaryStreamingKernelState&) {
-        auto& slot = *stage->Code->Slot;
-        if (!stage->State) {
-            stage->State = slot.Call<TKernelCreateFn>(0, &stage->Params);
-        }
-        TRowSet output = {};
-        // The input is lent for the call: the stage moves it out, and this release is a no-op.
-        std::unique_ptr<TRowSet, void (*)(TRowSet*)> lent(&rowSet, Release);
-        const auto status = slot.Call<TKernelExecuteFn>(1, stage->State, int64_t{0}, &rowSet, &output);
-        AdoptKernelOwnedRowSet(output);
-        if (status != KernelNeedInput) {
-            Release(&output);
-            throw std::logic_error("pass-through project: unexpected kernel status " + std::to_string(status));
-        }
-        lent.reset();
-        rowSet = output;
-    };
-}
-
-std::unique_ptr<ITask> MakeAggregateTask(
-    const TAggregateNode& node, const std::vector<IConnection*>& connections, const TNodeTaskContext& context)
-{
-    auto state = std::make_shared<NLowering::TAggregateBlockingState>(
-        BindAggregateKernels(SlotAt(context, node.Meta.Kernel), node.Meta), node.Table);
-    return std::make_unique<TBlockingTask>(
-        NLowering::MakeAggregateBlockingCode<NLowering::TAggregateBlockingState>(), std::move(state),
-        InputPort(connections, node.In), OutputPort(connections, node.Out));
-}
-
-std::unique_ptr<ITask> MakePartialAggregateTask(
-    const TPartialAggregateNode& node, const std::vector<IConnection*>& connections,
-    const TNodeTaskContext& context)
-{
-    TUnaryStreamProcess passThrough;
-    if (node.PassThrough) {
-        passThrough = MakePassThroughProcess(BindProjectCode(*node.PassThrough, context));
-    }
-    auto state = std::make_shared<NLowering::TPartialAggregateBlockingState>(
-        BindAggregateKernels(SlotAt(context, node.Meta.Kernel), node.Meta), node.Table, node.Policy,
-        std::move(passThrough));
-    return std::make_unique<TBlockingTask>(
-        NLowering::MakePartialAggregateBlockingCode(), std::move(state),
-        InputPort(connections, node.In), OutputPort(connections, node.Out));
-}
-
-std::unique_ptr<ITask> MakeGroupingSetsAggregateTask(
-    const TGroupingSetsAggregateNode& node, const std::vector<IConnection*>& connections,
-    const TNodeTaskContext& context)
-{
-    auto state = std::make_shared<NLowering::TGroupingSetsBlockingState>(
-        BindAggregateKernels(SlotAt(context, node.Meta.Kernel), node.Meta), node.Table,
-        BindAggregateKernels(SlotAt(context, node.Merge.Kernel), node.Merge), node.MergeTable,
-        node.Sets, node.NumKeys);
-    return std::make_unique<TBlockingTask>(
-        NLowering::MakeAggregateBlockingCode<NLowering::TGroupingSetsBlockingState>(), std::move(state),
-        InputPort(connections, node.In), OutputPort(connections, node.Out));
 }
 
 THashShuffleCode::THash BindJoinHashPlan(const TJoinHashPlanData& hash, const TNodeTaskContext& context)
@@ -527,9 +446,25 @@ std::unique_ptr<ITask> MakeNodeTask(
                 std::vector{InputPort(connections, node.Right), InputPort(connections, node.Left)},
                 OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TAggregateNode>) {
-            return MakeAggregateTask(node, connections, context);
+            auto code = std::make_shared<TKernelCode>(TKernelCode{
+                .Slot = SlotAt(context, node.Kernel),
+                .Runtime = context.Runtime,
+                .Words = AggregateStageWords(node.Table, node.StringMetadataBuffers),
+            });
+            return std::make_unique<TKernelTask>(
+                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TPartialAggregateNode>) {
-            return MakePartialAggregateTask(node, connections, context);
+            if (node.PassThrough) {
+                ValidateProjectPlan(*node.PassThrough);
+            }
+            auto code = std::make_shared<TKernelCode>(TKernelCode{
+                .Slot = SlotAt(context, node.Kernel),
+                .Runtime = context.Runtime,
+                .Words = PartialAggregateStageWords(
+                    node.Policy, node.Table, node.StringMetadataBuffers, node.PassThrough),
+            });
+            return std::make_unique<TKernelTask>(
+                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TSumRunsNode>) {
             auto code = std::make_shared<TKernelCode>(TKernelCode{
                 .Slot = SlotAt(context, node.Kernel),
@@ -539,7 +474,15 @@ std::unique_ptr<ITask> MakeNodeTask(
             return std::make_unique<TKernelTask>(
                 std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TGroupingSetsAggregateNode>) {
-            return MakeGroupingSetsAggregateTask(node, connections, context);
+            auto code = std::make_shared<TKernelCode>(TKernelCode{
+                .Slot = SlotAt(context, node.Kernel),
+                .Runtime = context.Runtime,
+                .Words = GroupingSetsStageWords(
+                    node.Sets, node.NumKeys, node.Table, node.StringMetadataBuffers,
+                    node.MergeTable, node.MergeStringMetadataBuffers),
+            });
+            return std::make_unique<TKernelTask>(
+                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, THashShuffleNode>) {
             return MakeHashShuffleTask(node, connections, context);
         } else if constexpr (std::is_same_v<TNode, THashJoinNode>) {

@@ -5,8 +5,12 @@
 #include <qdb/plan/ops/join_type.h>
 #include <qdb/plan/ops/sort_key.h>
 
+#include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <numeric>
 #include <optional>
 #include <vector>
 
@@ -157,39 +161,9 @@ struct TWindowPlanData {
     }
 };
 
-enum class EAggregateOutputKeyKind {
-    Fixed,
-    String,
-};
-
-struct TAggregateOutputKey {
-    EAggregateOutputKeyKind Kind = EAggregateOutputKeyKind::Fixed;
-    bool IsNullable = false;
-    size_t Size = 0;
-    size_t Alignment = 0;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.Kind);
-        v(self.IsNullable);
-        v(self.Size);
-        v(self.Alignment);
-    }
-};
-
-struct TAggregateOutputAgg {
-    bool IsNullable = false;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.IsNullable);
-    }
-};
-
-// The plain data of compiled aggregate kernels (TAggregateKernels without its
-// callables), so BindAggregateKernels can rebind them from their slot.
+// The plain data of a compiled aggregate kernel: the planner sizes its table
+// from it.
 struct TAggregateKernelMeta {
-    size_t NumAggs = 0;
     // The i64 state words of a group, one swiss state array each.
     size_t StateWords = 0;
     // Bytes of a group in the row layout, or 0 when the kernel has none: the
@@ -197,21 +171,8 @@ struct TAggregateKernelMeta {
     // its key or a reducer holds a string.
     int64_t RowBytes = 0;
     std::vector<int64_t> StringMetadataBuffers;
-    std::vector<TAggregateOutputKey> OutputKeys;
-    std::vector<TAggregateOutputAgg> OutputAggs;
     // Index of the aggregate kernel in the sink (0 without a sink).
     uint32_t Kernel = 0;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.NumAggs);
-        v(self.StateWords);
-        v(self.RowBytes);
-        v(self.StringMetadataBuffers);
-        v(self.OutputKeys);
-        v(self.OutputAggs);
-        v(self.Kernel);
-    }
 };
 
 // The layouts of the aggregate hash table: the swiss table, with one array per
@@ -247,6 +208,74 @@ struct TAggregateTablePlan {
     }
 };
 
+// The words of an aggregate stage (KernelParams.Words, kernel/state/aggregate.oz):
+// the layout (0 swiss, 1 rows), the fields of the plan in order, then the count
+// and the indices of the string metadata buffers, which the hash instrumentation
+// measures. The swiss slots are rounded up to a power of two of at least 8, as
+// aht_init requires.
+inline std::vector<int64_t> AggregateStageWords(
+    const TAggregateTablePlan& plan, const std::vector<int64_t>& stringBuffers)
+{
+    const auto slots = std::bit_ceil(
+        static_cast<uint64_t>(std::max<int64_t>(plan.InitialCapacity, 8)));
+    std::vector<int64_t> words{
+        plan.Layout == EAggregateTableLayout::Row ? 1 : 0,
+        static_cast<int64_t>(slots),
+        plan.InitialGroups,
+        plan.RowSwitchGroups,
+        plan.RowExpectedGroups,
+        static_cast<int64_t>(stringBuffers.size()),
+    };
+    words.insert(words.end(), stringBuffers.begin(), stringBuffers.end());
+    return words;
+}
+
+// The words of a grouping-sets stage (kernel/state/aggregate.oz) whose sets
+// list their columns among the first `keys`. The sets go out by descending
+// size; a set folds the groups of its smallest superset that goes out before
+// it, the smallest-parent rule, or else the input rows with `plan`.
+inline std::vector<int64_t> GroupingSetsStageWords(
+    const std::vector<std::vector<size_t>>& sets,
+    size_t keys,
+    const TAggregateTablePlan& plan,
+    const std::vector<int64_t>& stringBuffers,
+    const TAggregateTablePlan& mergePlan,
+    const std::vector<int64_t>& mergeStringBuffers)
+{
+    std::vector<size_t> order(sets.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::ranges::stable_sort(order, std::ranges::greater{}, [&](size_t set) { return sets[set].size(); });
+    auto sorted = sets;
+    for (auto& columns : sorted) {
+        std::ranges::sort(columns);
+    }
+    const auto input = AggregateStageWords(plan, stringBuffers);
+    const auto merge = AggregateStageWords(mergePlan, mergeStringBuffers);
+    std::vector<int64_t> words{
+        static_cast<int64_t>(sets.size()), static_cast<int64_t>(keys), static_cast<int64_t>(input.size())};
+    for (size_t i = 0; i < order.size(); ++i) {
+        const size_t set = order[i];
+        std::optional<size_t> parent;
+        for (size_t j = 0; j < i; ++j) {
+            const size_t candidate = order[j];
+            if (std::ranges::includes(sorted[candidate], sorted[set])
+                && (!parent || sets[candidate].size() < sets[*parent].size()))
+            {
+                parent = candidate;
+            }
+        }
+        words.push_back(static_cast<int64_t>(set));
+        words.push_back(parent ? static_cast<int64_t>(*parent) : -1);
+        words.push_back(static_cast<int64_t>(sets[set].size()));
+        for (size_t key = 0; key < keys; ++key) {
+            words.push_back(std::ranges::find(sets[set], key) != sets[set].end() ? 1 : 0);
+        }
+    }
+    words.insert(words.end(), input.begin(), input.end());
+    words.insert(words.end(), merge.begin(), merge.end());
+    return words;
+}
+
 // When a partial aggregate stops hashing and when it empties its table.
 struct TPartialAggregatePolicy {
     // Input rows the table absorbs before its reduction is judged.
@@ -264,6 +293,30 @@ struct TPartialAggregatePolicy {
         v(self.MaxGroups);
     }
 };
+
+// The words of a partial aggregate stage (kernel/state/aggregate.oz):
+// the policy, the count and the words of its aggregate, then the words of its
+// pass-through project.
+inline std::vector<int64_t> PartialAggregateStageWords(
+    const TPartialAggregatePolicy& policy,
+    const TAggregateTablePlan& plan,
+    const std::vector<int64_t>& stringBuffers,
+    const std::optional<TProjectPlanData>& passThrough)
+{
+    const auto aggregate = AggregateStageWords(plan, stringBuffers);
+    std::vector<int64_t> words{
+        static_cast<int64_t>(policy.SampleRows),
+        static_cast<int64_t>(policy.MinReduction),
+        policy.MaxGroups,
+        static_cast<int64_t>(aggregate.size()),
+    };
+    words.insert(words.end(), aggregate.begin(), aggregate.end());
+    if (passThrough) {
+        const auto project = ProjectStageWords(*passThrough);
+        words.insert(words.end(), project.begin(), project.end());
+    }
+    return words;
+}
 
 // What an aggregate-hash dispatch needs besides its kernel slot.
 struct TAggregateHashPlanData {

@@ -34,8 +34,7 @@ Kernels per operator:
 - filter / project: one kernel, with `Storage` holding the literal strings the
   AST points into.
 - sort: one program per sort or top-sort stage.
-- aggregate: one program with `agg_dispatch` and `agg_finish_rowset` for
-  update/lifecycle and output finalization.
+- aggregate: one program per aggregate stage.
 - join: one program with dispatch and materialization entries, sharing
   probe/insert/finalization helpers; a separate hash kernel supports repartition.
 - runtime filters: one `runtime-filter` kernel per query, shared by all

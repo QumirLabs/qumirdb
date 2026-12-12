@@ -1842,7 +1842,7 @@ constexpr int64_t AggRowChunkRows = 2048;
 constexpr int64_t AggRowBlockRows = 16384;
 
 // The per-row parts of the aggregate update, shared by the swiss loop of
-// agg_dispatch and the passes of agg_rows_update. Each call builds new AST
+// aggregate_dispatch and the passes of agg_rows_update. Each call builds new AST
 // nodes, so a part can be placed in both functions.
 class TAggregateUpdateAst {
 public:
@@ -2455,18 +2455,12 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
         one.push_back(numI64(1));
         seedGroup = block(std::move(one));
     }
-    // The operations of EAggregateKernelOp (compiler.h); any other returns 0.
+    // The operations kernel/state/aggregate.oz lists; any other returns 0.
     auto opIs = [&](int64_t op) {
         return binary("==", ident("op"), numI64(op));
     };
     TExprPtr dispatch = numI64(0);
     if (rows) {
-        dispatch = NOz::If(opIs(5),
-            block({NOz::FieldAssign(ident("ht"), "RowExpectedGroups", ident("arg")), numI64(1)}),
-            std::move(dispatch));
-        dispatch = NOz::If(opIs(4),
-            block({NOz::FieldAssign(ident("ht"), "RowSwitchGroups", ident("arg")), numI64(1)}),
-            std::move(dispatch));
         dispatch = NOz::If(opIs(3),
             cast(call("agr_init", {
                 ident("ht"), ident("arg"),
@@ -2486,7 +2480,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
     auto body = NQumir::MakeIntrusive<TBlockExpr>(loc,
         std::vector<TExprPtr>{NQumir::MakeIntrusive<TReturnExpr>(loc, dispatch)});
     auto function = NQumir::MakeIntrusive<TFunDecl>(
-        loc, "agg_dispatch", std::vector<TGenericParam>{}, std::move(params), std::move(body), i64Type);
+        loc, "aggregate_dispatch", std::vector<TGenericParam>{}, std::move(params), std::move(body), i64Type);
     return NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{function});
 }
 
@@ -2717,7 +2711,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
             "output_mask_" + std::to_string(fieldIndex);
         // Index() on `columns` gives this field's address directly, scaled
         // by qumir's real TColumn size. No pointer-array/cast step needed
-        // here (see column() in agg_finish_rowset, which fills this same
+        // here (see column() in aggregate_finalize, which fills this same
         // `columns` array).
         auto fieldIndexLit = [&]() {
             return NQumir::MakeIntrusive<TNumberExpr>(loc, static_cast<int64_t>(fieldIndex), types);
@@ -3112,7 +3106,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
         }
     }
 
-    Oz::TFunBuilder builder("agg_finish_rowset");
+    Oz::TFunBuilder builder("aggregate_finalize");
     builder
         .Param("ht", hashTableRefType)
         .Param("out_rowset", rowSetRefType)

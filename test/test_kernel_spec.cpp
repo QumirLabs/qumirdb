@@ -207,8 +207,8 @@ TEST(KernelSpec, BuildsAggregateSpecFromGroupKeysAndAggregates) {
     EXPECT_TRUE(spec.Aggregates[0].HasArg);
     EXPECT_EQ(spec.Aggregates[0].Arg.Name, "v");
     ASSERT_EQ(spec.Entrypoints.size(), 2u);
-    EXPECT_EQ(spec.Entrypoints[0].Name, "agg_dispatch");
-    EXPECT_EQ(spec.Entrypoints[1].Name, "agg_finish_rowset");
+    EXPECT_EQ(spec.Entrypoints[0].Name, "aggregate_create");
+    EXPECT_EQ(spec.Entrypoints[1].Name, "aggregate_execute");
     ASSERT_EQ(spec.SourceModules.size(), 1u);
     EXPECT_EQ(spec.SourceModules[0], "qumirdb");
 }

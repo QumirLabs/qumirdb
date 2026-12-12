@@ -176,19 +176,10 @@ struct TGeneratedKernel {
     // Position in the compiler's sink (0 without a sink); equals the kernel's image index.
     uint32_t Index = 0;
 
-    // Aggregate kernels only: output layout retained with the lowered plan.
-    // Agg-output nullability is a kernel property (sum/min/max over a nullable
-    // argument) that the plan's output schema does not carry.
-    struct TAggKeyMeta {
-        bool IsString = false;
-        bool IsNullable = false;
-    };
-    struct TAggValueMeta {
-        bool IsNullable = false;
-    };
+    // Aggregate kernels only: the string metadata buffers of the table, for its stage words.
     std::vector<int64_t> AggStringMetadataBuffers;
-    std::vector<TAggKeyMeta> AggKeys;
-    std::vector<TAggValueMeta> AggValues;
+    // Grouping sets only: the string metadata buffers of the merge program.
+    std::vector<int64_t> AggMergeStringMetadataBuffers;
 };
 
 } // namespace NQdb

@@ -41,6 +41,99 @@ inline TRowSet ExecuteStageKernel(
     return output;
 }
 
+// Drives a stage kernel with one input as its task does, a batch at a time, so
+// a test can read the kernel's reports between batches. `counters` gets its
+// qdb_observe_* reports.
+class TStageKernelRun {
+public:
+    TStageKernelRun(
+        std::shared_ptr<TKernelSlot> slot,
+        std::vector<int64_t> words,
+        TOperatorInstrumentation* counters = nullptr)
+        : Counters_(counters)
+        , Task_(
+            std::make_shared<NScheduler::TKernelCode>(
+                NScheduler::TKernelCode{.Slot = std::move(slot), .Words = std::move(words)}),
+            {NScheduler::TInputPort{.Connection = &Input_}}, NScheduler::TOutputPort{.Connection = &Output_})
+    {
+    }
+
+    ~TStageKernelRun()
+    {
+        for (auto& output : Outputs_) {
+            Release(&output);
+        }
+    }
+
+    // Runs the kernel over the batch until it asks for the next one.
+    void Add(TRowSet batch)
+    {
+        if (!Input_.Push(0, std::move(batch))) {
+            throw std::logic_error("stage kernel input is full");
+        }
+        Run();
+    }
+
+    // Hands over the outputs the kernel made so far; the caller releases them.
+    std::vector<TRowSet> TakeOutputs()
+    {
+        return std::exchange(Outputs_, {});
+    }
+
+    // Ends the input, runs the kernel to its end and hands over the outputs
+    // not taken yet.
+    std::vector<TRowSet> Finish()
+    {
+        Input_.Finish(0);
+        Run();
+        return TakeOutputs();
+    }
+
+    // What the kernel holds in the task's heap, its outputs not included.
+    size_t HeapBytes()
+    {
+        return State_.Heap(0).Bytes();
+    }
+
+private:
+    void Run()
+    {
+        TTaskExecutionGuard guard(Context_, 0, Counters_);
+        NScheduler::ETaskResult result;
+        do {
+            result = Task_.Execute();
+            TRowSet output{};
+            while (Output_.Fetch(0, output) == NScheduler::EFetchResult::OK) {
+                Outputs_.push_back(output);
+            }
+        } while (result != NScheduler::ETaskResult::NEED_DATA && result != NScheduler::ETaskResult::FINISHED);
+    }
+
+    // The task's heap, which reclaims the kernel's state.
+    TExecutionState State_{1};
+    TExecutionContext Context_{.State = &State_};
+    TOperatorInstrumentation* Counters_;
+    NScheduler::TOneToOneConnection Input_{1};
+    NScheduler::TOneToOneConnection Output_{1};
+    NScheduler::TKernelTask Task_;
+    std::vector<TRowSet> Outputs_;
+};
+
+// Runs the batches through a stage kernel to its end; the caller releases the
+// outputs.
+inline std::vector<TRowSet> RunStageKernel(
+    std::shared_ptr<TKernelSlot> slot,
+    std::vector<int64_t> words,
+    std::vector<TRowSet> batches,
+    TOperatorInstrumentation* counters = nullptr)
+{
+    TStageKernelRun run(std::move(slot), std::move(words), counters);
+    for (auto& batch : batches) {
+        run.Add(batch);
+    }
+    return run.Finish();
+}
+
 // Runs a project kernel whose output columns are all computed, column k being the
 // computed column k of the given widths; a string column is a width 16 view buffer.
 // The caller releases the output.
