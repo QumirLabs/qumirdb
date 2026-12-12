@@ -62,12 +62,12 @@ Current production support:
 | `Right` | Supported | Same as `Left`, with the sides swapped |
 | `Full` | Supported | Symmetric path plus unmatched scans on both sides; matched marks with a residual |
 | `RightSemi` / `RightAnti` | Not implemented in runtime | Logical enum exists, runtime guard rejects it |
-| `LeftMark` | Kernel only | Left rows plus a three-valued `IN` marker; not planned yet |
+| `LeftMark` | Not implemented | Left rows plus a three-valued `IN` marker; plans do not produce it |
 | No equi-keys | Supported except `RightSemi` / `RightAnti` / `LeftMark` | Nested-loop `TCrossJoinProcessor` path |
 
-Residual predicates are supported for every join type above except `LeftMark`,
-which still rejects a residual. On the row join table a residual does not
-change the choice of build side. On the symmetric table, and without estimates,
+Residual predicates are supported for every supported join type above. On the
+row join table a residual does not change the choice of build side. On the
+symmetric table, and without estimates,
 a `Left`, `Right`, `LeftSemi` or `LeftAnti` join with a residual builds its
 preserved side, because the general outer path and the key-only right table of
 a semi or anti join evaluate no residual. A build row is marked only after the
@@ -92,8 +92,7 @@ hash/equality semantics.
 - `Left`: left columns followed by nullable right columns;
 - `Right`: nullable left columns followed by right columns;
 - `Full`: nullable columns from both sides;
-- `LeftMark`: not typed in plans yet; its kernel emits the left columns
-  followed by the marker.
+- `LeftMark`: not typed in plans yet.
 
 For joins that emit both sides, duplicate column names are an error. The
 column-qualification pass normally prevents accidental collisions by rewriting
@@ -129,17 +128,8 @@ of one pair.
 
 ## Scheduling
 
-`TInnerJoinProcessor` has three inner-join modes:
-
-```text
-Symmetric
-StreamLeftAgainstRight
-StreamRightAgainstLeft
-```
-
-In `Symmetric` mode, both sides are still live. A pulled batch is retained in
-that side's `TRowStore`, processed by `ProcessLeft` or `ProcessRight`, and
-inserted into that side's hash table.
+An inner hash join runs symmetric while both inputs are live: it retains each
+batch it reads and inserts its rows into that side's hash table.
 
 The automatic input policy tracks retained row counts and recent batch sizes,
 and prefers the side with fewer stored rows unless pulling one more batch of
@@ -153,9 +143,8 @@ When one side returns EOF:
 
 - it becomes the complete build side;
 - if the other side is still live, processing switches to probe-only mode;
-- remaining batches from the live side call `ProbeLeftStream` or
-  `ProbeRightStream`;
-- the stream batch is materialized into owned output immediately and released.
+- remaining batches from the live side probe it without being stored;
+- a stream batch is released once its output is materialized.
 
 Completion requires EOF on both build and stream inputs.
 
@@ -187,9 +176,8 @@ match still has to pass the residual before the join marks the left row.
 
 ### Inner
 
-`Inner` uses the adaptive scheduler described above. Stored/stored matches go
-through the generated output materializer. Stream/stored matches are materialized
-immediately into `ReadyOutput_`.
+`Inner` uses the adaptive scheduler described above. Every match goes through
+the generated output materializer.
 
 ### LeftSemi / LeftAnti
 
@@ -279,47 +267,10 @@ a marker holding the SQL value of `key IN S`, where S is the multiset of right
 keys: TRUE when S contains an equal key; otherwise NULL when S is non-empty and
 the key is NULL or S contains NULL; otherwise FALSE. A NULL key against an empty
 S is therefore FALSE. A NULL-aware `NOT IN` keeps the rows whose marker is
-FALSE, which `LeftAnti` cannot express because it keeps every NULL key. The
-marker column is `Nullable<bool>`, or `bool` when no key column on either side
-is nullable and the marker therefore can never be NULL.
+FALSE, which `LeftAnti` cannot express because it keeps every NULL key.
 
-The join kernel is driven by a few operations. An update stores a batch of one
-side in that side's hash table. A probe takes a batch of one side, looks its
-rows up in the other side's table, which must already be complete, and emits
-the results without storing the batch; the scheduler calls this streaming one
-side against the other. Finalize runs after both inputs have ended.
-
-For a mark join the right update stores only the distinct keys of S, as for
-semi/anti, so duplicate right keys do not duplicate left rows. The marker of a
-left row with no equal key depends on two facts about the whole of S: whether
-S is empty, and whether S contains NULL. Both are known only after the last
-right row, and the key set answers them: S is non-empty when the set's size is
-not zero, and S contains NULL when the NULL key finds a slot, because ordinary
-key equality groups all NULL keys into one slot. Left rows therefore get their
-markers only once S is complete, in one of two ways that one run may combine:
-stored by the left update and marked by finalize, or probed against the
-finished set and marked immediately. The opposite direction, keeping the left
-rows and passing S's rows by without storing them, is not supported: it would
-need a match flag for every stored left key and the two facts about S kept
-outside the key set.
-
-The paper's hash mark join (section 5.6) takes that opposite direction: it
-builds on the left input, streams the right one while marking left tuples, and
-remembers whether the right input was empty or contained NULL. QDB builds S
-instead, so the usually larger left input can be streamed. Each emitted pair
-carries the left row id and, in place of a right row id, the marker code, so
-the pair buffer and the generated materializer are shared with the other joins;
-the materializer writes the marker as an ordinary bool column, bit-packed data
-with a validity bitmap.
-
-The kernel supports equi-keys without a residual predicate. A single key column
-may be nullable on either side. A multi-column key must be non-nullable: with a
-NULL component, the row comparison is unknown only against right rows that
-match the other components, which the single NULL slot cannot tell. A mark
-join without equi-keys is rejected: the nested-loop kernel has no marker. Plans
-do not produce `LeftMark` yet: `ComputeJoinOutputType` rejects it because the
-plan has no marker column name, and lowering rejects it because no join
-processor drives it.
+No join kernel implements it, and plans do not produce `LeftMark`:
+`ComputeJoinOutputType` rejects it because the plan has no marker column name.
 
 ### Joins without equi-keys
 
@@ -370,20 +321,10 @@ The implementation relies on these invariants:
 - each hash partition is one task, and a task runs on one worker at a time, so
   matched marks in its build table have one writer;
 - outer unmatched pairs refer to the retained build rows until output is drained;
-- a `TRowId` with non-negative batch index always refers to a retained
-  `TRowStore` batch;
-- a `TRowId` with batch index `-1` is valid only during one probe-only kernel
-  call and only for residual evaluation/materialization from the stream batch;
+- a `TRowId` with non-negative batch index always refers to a retained input
+  batch;
 - stream-side output is copied into owned output buffers before `Release` of
-  the stream batch;
-- `TRowStore::Data()` can be invalidated by vector growth, so C++ passes fresh
-  store bases on every kernel call;
-- `PairBuffer_.Count` is reset after each drain, but allocated capacity is
-  reused;
-- `ReadyOutput_` owns already-materialized output rowsets and is drained before
-  pulling more input;
-- the `TInnerJoinProcessor` destructor releases any queued `ReadyOutput_` batches if
-  the consumer stops early.
+  the stream batch.
 
 ## Current limitations
 

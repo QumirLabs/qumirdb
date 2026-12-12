@@ -296,17 +296,6 @@ struct TLateMaterializeMergeState : NScheduler::ITaskState {
     bool Emitted = false;
 };
 
-struct TSchedulerInnerJoinState : TProcessorTaskState<TSchedulerInnerJoinState> {
-    TSchedulerInnerJoinState(
-        TJoinKernels kernels,
-        EJoinType joinType,
-        EJoinBuildSide buildSide = EJoinBuildSide::Auto)
-        : Processor(std::move(kernels), joinType, buildSide)
-    {}
-
-    TInnerJoinProcessor Processor;
-};
-
 struct TSchedulerRowJoinState : TProcessorTaskState<TSchedulerRowJoinState> {
     TSchedulerRowJoinState(TRowJoinKernels kernels, EJoinBuildSide buildSide, size_t probeHoldBytes)
         : Processor(std::move(kernels), buildSide, probeHoldBytes)

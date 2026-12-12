@@ -32,12 +32,13 @@ const CASES = [
 const NEEDS_WASM = new Set(['top_sort']);
 
 // A LEFT or RIGHT join builds its preserved side when that side is estimated
-// no larger than the other input, and always with a residual predicate.
+// no larger than the other input, and always with a residual predicate. The
+// join stage words are [kind, build side (1 left, 2 right), keys...].
 const BUILD_SIDES = {
-  left_outer_join: 'left',
-  left_outer_residual: 'left',
-  right_outer_join: 'right',
-  right_outer_residual: 'right',
+  left_outer_join: 1,
+  left_outer_residual: 1,
+  right_outer_join: 2,
+  right_outer_residual: 2,
 };
 
 function snapshotOf(exec) {
@@ -85,10 +86,10 @@ async function checkSnapshot(context, name, mode) {
   const exec = browserExec(exported.bundle);
   assertStablePhysicalGroups(exported.bundle);
   if (BUILD_SIDES[name]) {
-    const joins = exec.nodes.filter(node => node.kind === 'join');
+    const joins = exec.nodes.filter(node => node.kind === 'kernel' && node.label.startsWith('join '));
     assert.ok(joins.length > 0, 'join stage is missing');
     for (const join of joins) {
-      assert.equal(join.buildSide, BUILD_SIDES[name], 'preserved build side changed');
+      assert.equal(join.words[1], BUILD_SIDES[name], 'preserved build side changed');
     }
   }
   const snapshot = snapshotOf(exec);

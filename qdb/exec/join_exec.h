@@ -8,9 +8,7 @@
 
 #include <qumir/parser/type.h>
 
-#include <array>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -97,20 +95,12 @@ private:
 // Default target rows per output batch (drain granularity).
 inline constexpr int64_t JoinOutputBatchRows = 1024;
 
-enum class EJoinSide { Left, Right };
-
 // Build the hash table on the side with fewer estimated rows and stream the
 // other when it is at least this many times larger. Hash-table cost is roughly
 // per build row, so rows (not bytes) is the right metric. Auto keeps the
 // adaptive symmetric build-up. An inner or SEMI/ANTI join on the row join
 // table builds its smaller side at any ratio (ChooseJoinBuildSide).
 inline constexpr double JoinAsymmetryRatio = 10.0;
-
-enum class EJoinStreamMode {
-    Symmetric,
-    StreamLeftAgainstRight,
-    StreamRightAgainstLeft,
-};
 
 enum class EJoinFetchResult {
     OK = 0,
@@ -122,88 +112,6 @@ enum class EJoinProcessorResult {
     OK = 0,
     NEED_DATA = 1,
     FINISHED = 2,
-};
-
-class TInnerJoinProcessor {
-public:
-    using TFetch = std::function<EJoinFetchResult(TRowSet&)>;
-
-    TInnerJoinProcessor(
-        TJoinKernels kernels,
-        EJoinType joinType = EJoinType::Inner,
-        EJoinBuildSide buildSide = EJoinBuildSide::Auto);
-    TInnerJoinProcessor(const TInnerJoinProcessor&) = delete;
-    TInnerJoinProcessor& operator=(const TInnerJoinProcessor&) = delete;
-    ~TInnerJoinProcessor();
-
-    EJoinProcessorResult Process(
-        const TFetch& left,
-        const TFetch& right,
-        TRowSet& output);
-
-    // Input side Process reads next: build side while building, probe side while
-    // streaming, Auto (both) for the symmetric/adaptive path. Lets the scheduler
-    // skip waking the side not read yet.
-    EJoinBuildSide RequiredInputSide() const;
-    void SetInstrumentation(TOperatorInstrumentation* instrumentation);
-    void ObserveInstrumentation();
-
-private:
-    // Mirrors the PairBuffer external type (modules/qumirdb.cpp).
-    struct TPairBufferState {
-        int64_t Count = 0;
-        int64_t Capacity = 0;
-        int64_t* Data = nullptr;
-    };
-    static_assert(sizeof(TPairBufferState) == TKernelCompiler::PairBufferSize);
-
-    bool IsOuter() const;
-    bool IsSemiAnti() const;
-    void EnsureInit();
-    bool DrainReadyOutput(TRowSet& rowSet);
-    bool DrainMaterialized(TRowSet& rowSet);
-    void DrainStreamingPairs(const TRowSet& streamBatch, EJoinSide streamSide);
-    bool PullOneInputBatch(const TFetch& left, const TFetch& right);
-    bool PullSemiAntiBatch(const TFetch& left, const TFetch& right);
-    // A SEMI/ANTI join that builds its right keys streams the left input; one
-    // that builds its left rows streams the right input and marks the left rows
-    // it matches. Auto runs the symmetric path, which stores both.
-    bool StreamsSemiAntiLeft() const;
-    bool StreamsSemiAntiRight() const;
-    bool FinalizesPreservedRows() const;
-    void FinalizePreservedRows();
-    void FinalizeSemiAntiJoin();
-    EJoinProcessorResult ProcessSemiAnti(
-        const TFetch& left, const TFetch& right, TRowSet& output);
-    EJoinSide ChooseSymmetricPullSide() const;
-
-private:
-    TKernelHeap StandaloneHeap_;
-    TJoinKernels Kernels_;
-    TOperatorInstrumentation* Instrumentation_ = nullptr;
-    EJoinType JoinType_ = EJoinType::Inner;
-    EJoinBuildSide BuildSide_ = EJoinBuildSide::Auto;
-    bool PreservedFinalized_ = false;
-    bool SemiAntiFinalized_ = false;
-    TRowStore LeftRows_;
-    TRowStore RightRows_;
-    std::array<uint8_t, TKernelCompiler::HashTableSize> LeftTable_{};
-    std::array<uint8_t, TKernelCompiler::HashTableSize> RightTable_{};
-    TPairBufferState PairBuffer_;
-    // Next undrained pair in PairBuffer_ (kernel jt_materialize cursor). The
-    // buffer is reset once the cursor catches up, so Finalize ops (whose RIGHT
-    // variant swaps every pair in the buffer) always start from an empty one.
-    int64_t MaterializeCursor_ = 0;
-    std::deque<TRowSet> ReadyOutput_;
-    bool Initialized_ = false;
-    bool LeftDone_ = false;
-    bool RightDone_ = false;
-    bool BothDone_ = false;
-    EJoinStreamMode StreamMode_ = EJoinStreamMode::Symmetric;
-    int64_t StoredLeftRows_ = 0;
-    int64_t StoredRightRows_ = 0;
-    int64_t LastLeftBatchRows_ = 0;
-    int64_t LastRightBatchRows_ = 0;
 };
 
 // Fetch-driven nested-loop join for joins without equi-keys: buffers one input

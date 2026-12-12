@@ -249,30 +249,6 @@ TAggregateKernels BindAggregateKernels(
     std::shared_ptr<TKernelSlot> slot,
     TAggregateKernelMeta meta);
 
-enum class EJoinKernelOp : int64_t {
-    Init = 0,
-    UpdateLeft = 1,
-    UpdateRight = 2,
-    StreamLeft = 3,
-    StreamRight = 4,
-    Finalize = 5,
-    // A join that streamed against its marked build side (the preserved side of
-    // a LEFT/RIGHT join, the left side of a SEMI/ANTI join): emit the build
-    // rows the stream probes left unmarked, or the marked ones of a SEMI join.
-    FinalizeStream = 7,
-};
-
-using TJoinDispatch = std::function<bool(
-    void* left,
-    void* right,
-    TRowSet* batch,
-    int64_t batchIdx,
-    void* pairs,
-    TRowSet* leftStore,
-    TRowSet* rightStore,
-    int64_t arg,
-    int64_t op)>;
-
 // jt_materialize(pairs, leftStore, rightStore, streamLeft, streamRight,
 //                start, limit, out) -> i64.
 // Materializes up to `limit` pairs starting at `start` into a complete output
@@ -291,34 +267,11 @@ using TJoinMaterialize = std::function<int64_t(
     int64_t limit,
     TRowSet* out)>;
 
-// The compiled kernels for one symmetric hash join. Each side's hash map is a
-// caller-owned, zero-initialized HashTable buffer (HashTableSize); the output
-// pair buffer is a zero-initialized buffer of PairBufferSize. Key-column
-// indices are supplied by the bound dispatch closure; join-kind dispatch stays
-// baked into the generated jt_dispatch function.
+// The compiled hash join stage of the kernel ABI (kernel/state/join.oz): its
+// slot and the plain data of its words (JoinStageWords).
 struct TJoinKernels : TJoinKernelMeta {
-    // jt_dispatch(left, right, batch, batchIdx, pairs, leftStore, rightStore,
-    //             arena, leftKeyColumns, rightKeyColumns, arg, op) -> bool.
-    // The closure binds the key columns and a string arena for the call.
-    // Init uses arg as initial capacity.
-    // UpdateRight/Finalize are specialized by the compiled join type, so host
-    // code does not select jt_insert_key_only vs jt_process_right or
-    // left/right outer finalization itself.
-    TJoinDispatch Dispatch;
-
-    // Output materialization: the per-column gather (types, null masks, string
-    // payloads, outer-join null padding) is baked into the generated
-    // jt_materialize, so host code only cursors over the pair buffer.
-    TJoinMaterialize Materialize;
-
     std::shared_ptr<TKernelSlot> Slot;
 };
-
-// Binds Dispatch and Materialize to the slot and keeps `meta`. CompileJoin
-// ends with this call.
-TJoinKernels BindJoinKernels(
-    std::shared_ptr<TKernelSlot> slot,
-    TJoinKernelMeta meta);
 
 enum class ECrossJoinKernelOp : int64_t {
     Emit = 0,

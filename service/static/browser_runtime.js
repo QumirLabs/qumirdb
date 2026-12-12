@@ -2296,7 +2296,7 @@ function releaseLentInput(lentInputs, token) {
   release();
 }
 
-// Materializes one output batch from a join/cross pair buffer. When downstream
+// Materializes one output batch from a cross join pair buffer. When downstream
 // can consume wasm rowsets, keep the kernel-owned TRowSet alive and return only
 // a handle. Compatibility callers still get JS arrays and immediately free the
 // wasm buffers.
@@ -2545,287 +2545,12 @@ function finishAggregateState(state, asWasm = false) {
   return batch;
 }
 
-const JoinOp = Object.freeze({
-  INIT: 0n,
-  UPDATE_LEFT: 1n,
-  UPDATE_RIGHT: 2n,
-  STREAM_LEFT: 3n,
-  STREAM_RIGHT: 4n,
-  FINALIZE: 5n,
-  FINALIZE_STREAM: 7n,
-});
-
-const JoinStreamMode = Object.freeze({
-  SYMMETRIC: 'symmetric',
-  STREAM_LEFT_AGAINST_RIGHT: 'stream-left-against-right',
-  STREAM_RIGHT_AGAINST_LEFT: 'stream-right-against-left',
-});
-
 const BROWSER_JOIN_OUTPUT_BATCH_ROWS = 4096;
 
 const CrossJoinOp = Object.freeze({
   EMIT: 0n,
   EMIT_UNMATCHED_RIGHT: 2n,
 });
-
-function dispatchJoin(state, batch, batchIdx, leftStore, rightStore, arg, op) {
-  // The residual's strings live in the call's string scratch (the arena
-  // argument is unused here, as for filters).
-  const releaseStringScratch = beginKernelStringScratch(state.kernel);
-  try {
-    return state.arena.withAllocationOwner(state.allocations, () => state.dispatch(
-      toWasmPtr(state.leftTable),
-      toWasmPtr(state.rightTable),
-      toWasmPtr(batch),
-      BigInt(batchIdx),
-      toWasmPtr(state.pairBuffer),
-      toWasmPtr(leftStore),
-      toWasmPtr(rightStore),
-      toWasmPtr(0),
-      toWasmPtr(state.leftKeyColumns),
-      toWasmPtr(state.rightKeyColumns),
-      BigInt(arg),
-      BigInt(op)));
-  } finally {
-    releaseStringScratch();
-  }
-}
-
-function createJoinState(kernel, layout, stage, instrumentation = null) {
-  if (!browserRuntimeSupportsJoin(stage)) {
-    throw new Error(`browser join type is not implemented: ${stage.joinType}` +
-      (stage.hasResidual ? ' with residual' : ''));
-  }
-  const dispatch = kernelExport(kernel, stage, 'jt_dispatch');
-  const materialize = kernelExport(kernel, stage, 'jt_materialize');
-
-  const arena = kernel.holder.arena;
-  const leftTable = arena.alloc(layout.hashTable.size, 8);
-  const rightTable = arena.alloc(layout.hashTable.size, 8);
-  const pairBuffer = arena.alloc(layout.pairBuffer.size, 8);
-  const keys = stage.keys || [];
-  if (keys.length === 0) {
-    throw new Error('join stage has no key columns');
-  }
-  const leftKeyColumns = arena.alloc(keys.length * 8, 8);
-  const rightKeyColumns = arena.alloc(keys.length * 8, 8);
-  new Uint8Array(arena.memory.buffer, leftTable, layout.hashTable.size).fill(0);
-  new Uint8Array(arena.memory.buffer, rightTable, layout.hashTable.size).fill(0);
-  new Uint8Array(arena.memory.buffer, pairBuffer, layout.pairBuffer.size).fill(0);
-  const dv = arena.view();
-  for (let i = 0; i < keys.length; ++i) {
-    dv.setBigInt64(leftKeyColumns + i * 8, BigInt(keys[i].leftIndex), true);
-    dv.setBigInt64(rightKeyColumns + i * 8, BigInt(keys[i].rightIndex), true);
-  }
-
-  const state = {
-    instrumentation,
-    kernel,
-    layout,
-    stage,
-    dispatch,
-    allocations: new Set(),
-    materialize,
-    arena,
-    leftTable,
-    rightTable,
-    pairBuffer,
-    leftKeyColumns,
-    rightKeyColumns,
-    leftStore: new WasmRowStore(arena, layout),
-    rightStore: new WasmRowStore(arena, layout),
-    // Reused marshalling buffer for the streamed probe-only side once one input
-    // finishes. Mirrors TInnerJoinProcessor's StreamLeft/StreamRight modes.
-    streamWriter: new RowSetWriter(arena, layout),
-    materializeCursor: 0,
-    semiAntiFinalized: false,
-    outerFinalized: false,
-    finalized: false,
-  };
-  if (!dispatchJoin(state, 0, 0, 0, 0, 256, JoinOp.INIT)) {
-    throw new Error('join hash table initialization failed');
-  }
-  instrumentation?.hash(leftTable, 0, true);
-  instrumentation?.hash(rightTable, 1, true);
-  return state;
-}
-
-function isInnerJoin(stage) {
-  return stage.joinType === 'inner';
-}
-
-// Streams one probe-only batch after the opposite side has finished. Pairs that
-// reference the stream batch use batch index -1, so they must be materialized
-// before the input rowset is released.
-function streamJoinBatch(state, side, rowSet, asWasm = false) {
-  const { arena, layout } = state;
-  const { batch, selection } = rowSet;
-  const wasm = wasmRowSetForSelection(batch, selection);
-  const rowsetPtr = wasm
-    ? wasm.rowsetPtr
-    : state.streamWriter.write(
-        batch.columns, batch.rowCount, false, selection).rowsetPtr;
-  const isLeft = side === 0;
-  try {
-    const ok = dispatchJoin(
-      state, rowsetPtr, -1, state.leftStore.dataPtr(), state.rightStore.dataPtr(),
-      0, isLeft ? JoinOp.STREAM_LEFT : JoinOp.STREAM_RIGHT);
-    if (!ok) {
-      throw new Error('join stream failed');
-    }
-    const pairLayout = layout.pairBuffer;
-    const count = Number(
-      arena.view().getBigInt64(state.pairBuffer + pairLayout.count, true));
-    const results = [];
-    const streamLeftPtr = isLeft ? rowsetPtr : state.leftStore.dataPtr();
-    const streamRightPtr = isLeft ? state.rightStore.dataPtr() : rowsetPtr;
-    while (state.materializeCursor < count) {
-      results.push(drainMaterializedBatch(
-        state, BROWSER_JOIN_OUTPUT_BATCH_ROWS, streamLeftPtr, streamRightPtr, asWasm));
-    }
-    arena.view().setBigInt64(state.pairBuffer + pairLayout.count, 0n, true);
-    state.materializeCursor = 0;
-    return results;
-  } finally {
-    releaseWasmRowSet(rowSet);
-  }
-}
-
-function browserRuntimeSupportsJoin(stage) {
-  if (stage.joinType === 'inner') return true;
-  if (isOuterJoin(stage)) return true;
-  return isLeftSemiAntiJoin(stage);
-}
-
-function updateJoinState(state, side, rowSet) {
-  const { arena, layout } = state;
-  const { batch, selection } = rowSet;
-  const wasm = wasmRowSetForSelection(batch, selection);
-  const marshalled = wasm?.pinned
-    ? null
-    : marshalRowSet(
-        arena, layout, batch.columns, batch.rowCount, false, selection);
-  const rowsetPtr = wasm?.pinned ? wasm.rowsetPtr : marshalled.rowsetPtr;
-  const isLeft = side === 0;
-  const semiAnti = isLeftSemiAntiJoin(state.stage);
-  let batchIdx = -1;
-  let batchPtr = rowsetPtr;
-  let stored = false;
-  if (isLeft || !semiAnti) {
-    const store = isLeft ? state.leftStore : state.rightStore;
-    state.instrumentation?.retain(rowSet, side);
-    batchIdx = store.push(
-      batch,
-      rowsetPtr,
-      wasm?.pinned ? 0 : rowsetPtr,
-      wasm?.pinned ? wasm : null);
-    batchPtr = store.dataPtr() + batchIdx * layout.rowset.size;
-    stored = true;
-  }
-  try {
-    const ok = dispatchJoin(
-      state, batchPtr, batchIdx, state.leftStore.dataPtr(), state.rightStore.dataPtr(),
-      0, isLeft ? JoinOp.UPDATE_LEFT : JoinOp.UPDATE_RIGHT);
-    if (!ok) {
-      throw new Error('join kernel update failed');
-    }
-  } finally {
-    if (marshalled) {
-      releaseWasmRowSet(rowSet);
-    }
-    if (!stored) {
-      if (marshalled) {
-        freeMarshalledRowSet(arena, layout, marshalled.rowsetPtr);
-      } else {
-        releaseWasmRowSet(rowSet);
-      }
-    }
-  }
-}
-
-function isLeftSemiAntiJoin(stage) {
-  return stage.joinType === 'left_semi' ||
-    stage.joinType === 'left_anti' ||
-    stage.joinType === 'left-semi' ||
-    stage.joinType === 'left-anti';
-}
-
-function isOuterJoin(stage) {
-  return stage.joinType === 'left' ||
-    stage.joinType === 'right' ||
-    stage.joinType === 'full';
-}
-
-function streamsOuterJoin(stage) {
-  return (stage.joinType === 'left' && stage.buildSide === 'left') ||
-    (stage.joinType === 'right' && stage.buildSide === 'right');
-}
-
-// A semi/anti join that built its left side emits the rows its marks select;
-// the symmetric path looks each left key up in the right key set.
-function finalizeSemiAntiJoinState(state) {
-  if (state.semiAntiFinalized) {
-    return;
-  }
-  const ok = dispatchJoin(
-    state, 0, 0, state.leftStore.dataPtr(), state.rightStore.dataPtr(),
-    0, state.stage.buildSide === 'left' ? JoinOp.FINALIZE_STREAM : JoinOp.FINALIZE);
-  if (!ok) {
-    throw new Error('join semi/anti finalize failed');
-  }
-  state.semiAntiFinalized = true;
-}
-
-// Outer join: after both sides are consumed, emit own-side rows that never
-// matched, with kNullRowId on the opposite side. jt_dispatch leaves every pair
-// in canonical (left_id, right_id) order, including RIGHT joins.
-function finalizeOuterJoinState(state) {
-  if (state.outerFinalized) {
-    return;
-  }
-  const ok = dispatchJoin(
-    state, 0, 0, state.leftStore.dataPtr(), state.rightStore.dataPtr(),
-    0, streamsOuterJoin(state.stage) ? JoinOp.FINALIZE_STREAM : JoinOp.FINALIZE);
-  if (!ok) {
-    throw new Error('join outer finalize failed');
-  }
-  state.outerFinalized = true;
-}
-
-function drainJoinPairs(state, maxRows = BROWSER_JOIN_OUTPUT_BATCH_ROWS, asWasm = false) {
-  const pairLayout = state.layout.pairBuffer;
-  const dv = state.arena.view();
-  const count = Number(dv.getBigInt64(state.pairBuffer + pairLayout.count, true));
-  if (state.materializeCursor >= count) {
-    return [];
-  }
-  const batch = drainMaterializedBatch(
-    state, maxRows, undefined, undefined, asWasm);
-  if (state.materializeCursor >= count) {
-    state.arena.view().setBigInt64(
-      state.pairBuffer + pairLayout.count, 0n, true);
-    state.materializeCursor = 0;
-  }
-  return [batch];
-}
-
-function finishJoinState(state) {
-  if (state.finalized) {
-    return;
-  }
-  state.finalized = true;
-  state.arena.freeOwned(state.allocations);
-  state.arena.free(state.leftTable);
-  state.arena.free(state.rightTable);
-  state.arena.free(state.pairBuffer);
-  // Reclaim the build-side row store so it doesn't linger for the rest of the
-  // query (upstream joins finish before the final one peaks).
-  state.leftStore.freeMarshalled();
-  state.rightStore.freeMarshalled();
-  state.instrumentation?.releaseRetained();
-  state.arena.free(state.leftKeyColumns);
-  state.arena.free(state.rightKeyColumns);
-}
 
 function createCrossJoinState(kernel, layout, stage, instrumentation = null) {
   const dispatch = kernelExport(kernel, stage, 'xj_dispatch');
@@ -3468,7 +3193,6 @@ function canConsumeWasmOutput(task) {
     kind === 'cte-producer' ||
     kind === 'union-all' ||
     kind === 'window' ||
-    kind === 'join' ||
     kind === 'cross-join' ||
     kind === 'sort' ||
     kind === 'top-sort';
@@ -4115,258 +3839,6 @@ class AggregateTask {
   }
 }
 
-class JoinTask {
-  constructor(stage, layout, shared) {
-    this.stage = stage;
-    this.layout = layout;
-    this.shared = shared;
-    this.kernel = null;
-    this.state = null;
-    this.ready = [];
-    this.done = false;
-    this.leftDone = false;
-    this.rightDone = false;
-    this.bothDone = false;
-    this.streamMode = JoinStreamMode.SYMMETRIC;
-    this.storedLeftRows = 0;
-    this.storedRightRows = 0;
-    this.lastLeftBatchRows = 0;
-    this.lastRightBatchRows = 0;
-    this.rows = 0;
-  }
-
-  async execute() {
-    if (this.done) return TaskResult.FINISHED;
-    const output = this.node.outbound[0].connection;
-    const asWasm = downstreamConsumesWasm(this.node);
-
-    if (this.ready.length > 0) {
-      if (!output.canPush()) return TaskResult.BLOCKED_OUTPUT;
-      output.push({ batch: this.ready.shift(), selection: null });
-      return TaskResult.OK;
-    }
-
-    if (!this.state) {
-      if (!this.kernel) {
-        this.kernel = await instantiateKernel(
-          stageEntrypoint(this.stage, 'jt_dispatch'), this.shared);
-      }
-      this.state = createJoinState(this.kernel, this.layout, this.stage, this.instrumentation);
-    }
-
-    const drained = drainJoinPairs(this.state, BROWSER_JOIN_OUTPUT_BATCH_ROWS, asWasm);
-    if (drained.length > 0) {
-      this.ready.push(...drained);
-      return this.execute();
-    }
-
-    if (this.bothDone || (this.leftDone && this.rightDone)) {
-      if (isLeftSemiAntiJoin(this.stage) &&
-          !this.streamsSemiAntiLeft() &&
-          !this.state.semiAntiFinalized) {
-        finalizeSemiAntiJoinState(this.state);
-        this.ready.push(...drainJoinPairs(this.state, BROWSER_JOIN_OUTPUT_BATCH_ROWS, asWasm));
-        if (this.ready.length > 0) {
-          return this.execute();
-        }
-      }
-      if (isOuterJoin(this.stage) && !this.state.outerFinalized) {
-        finalizeOuterJoinState(this.state);
-        this.ready.push(...drainJoinPairs(this.state, BROWSER_JOIN_OUTPUT_BATCH_ROWS, asWasm));
-        if (this.ready.length > 0) {
-          return this.execute();
-        }
-      }
-      finishJoinState(this.state);
-      output.finish();
-      this.done = true;
-      return TaskResult.FINISHED;
-    }
-
-    const progressed = this.pullOneInputBatch();
-    if (this.instrumentation && this.state) {
-      this.instrumentation.hash(this.state.leftTable, 0, true);
-      this.instrumentation.hash(this.state.rightTable, 1, true);
-    }
-    if (progressed) {
-      this.ready.push(...drainJoinPairs(this.state, BROWSER_JOIN_OUTPUT_BATCH_ROWS, asWasm));
-      if (this.ready.length > 0) {
-        return this.execute();
-      }
-      if ((this.leftDone || this.rightDone) &&
-          !this.bothDone &&
-          !(this.leftDone && this.rightDone)) {
-        return TaskResult.NEED_DATA;
-      }
-      return TaskResult.OK;
-    }
-    return TaskResult.NEED_DATA;
-  }
-
-  pullOneInputBatch() {
-    const streamSemiAnti = isLeftSemiAntiJoin(this.stage) && this.stage.buildSide !== 'auto';
-    if (isLeftSemiAntiJoin(this.stage) && !streamSemiAnti) {
-      return this.pullOneSemiAntiInputBatch();
-    }
-    return this.pullOneSymmetricInputBatch(
-      downstreamConsumesWasm(this.node),
-      isInnerJoin(this.stage) || streamSemiAnti || streamsOuterJoin(this.stage));
-  }
-
-  chooseSymmetricPullSide() {
-    if (this.storedLeftRows === 0 && this.storedRightRows === 0) {
-      return 0;
-    }
-    if (this.storedLeftRows <= this.storedRightRows) {
-      if (this.lastLeftBatchRows > 0 &&
-          this.storedLeftRows + this.lastLeftBatchRows >= this.storedRightRows) {
-        return 1;
-      }
-      return 0;
-    }
-    if (this.lastRightBatchRows > 0 &&
-        this.storedRightRows + this.lastRightBatchRows >= this.storedLeftRows) {
-      return 0;
-    }
-    return 1;
-  }
-
-  processStoredSide(side) {
-    const fetched = this.node.inbound[side].connection.fetch();
-    if (fetched.result === FetchResult.NO_DATA) {
-      return false;
-    }
-    if (fetched.result === FetchResult.FINISHED) {
-      if (side === 0) this.leftDone = true;
-      else this.rightDone = true;
-      return true;
-    }
-    const rows = fetched.rowSet.batch.rowCount;
-    updateJoinState(this.state, side, fetched.rowSet);
-    this.rows += rows;
-    if (side === 0) {
-      this.storedLeftRows += rows;
-      this.lastLeftBatchRows = rows;
-    } else {
-      this.storedRightRows += rows;
-      this.lastRightBatchRows = rows;
-    }
-    return true;
-  }
-
-  processStreamSide(side, asWasm) {
-    const fetched = this.node.inbound[side].connection.fetch();
-    if (fetched.result === FetchResult.NO_DATA) {
-      return false;
-    }
-    if (fetched.result === FetchResult.FINISHED) {
-      if (side === 0) this.leftDone = true;
-      else this.rightDone = true;
-      this.bothDone = true;
-      return true;
-    }
-    this.ready.push(...streamJoinBatch(this.state, side, fetched.rowSet, asWasm));
-    this.rows += fetched.rowSet.batch.rowCount;
-    return true;
-  }
-
-  pullOneSymmetricInputBatch(asWasm, allowStreaming) {
-    for (;;) {
-      if (this.leftDone && this.rightDone) {
-        this.bothDone = true;
-        return false;
-      }
-      if (allowStreaming &&
-          this.streamMode === JoinStreamMode.STREAM_LEFT_AGAINST_RIGHT) {
-        return this.processStreamSide(0, asWasm);
-      }
-      if (allowStreaming &&
-          this.streamMode === JoinStreamMode.STREAM_RIGHT_AGAINST_LEFT) {
-        return this.processStreamSide(1, asWasm);
-      }
-
-      if (this.leftDone) {
-        if (allowStreaming) {
-          this.streamMode = JoinStreamMode.STREAM_RIGHT_AGAINST_LEFT;
-          continue;
-        }
-        return this.processStoredSide(1);
-      }
-      if (this.rightDone) {
-        if (allowStreaming) {
-          this.streamMode = JoinStreamMode.STREAM_LEFT_AGAINST_RIGHT;
-          continue;
-        }
-        return this.processStoredSide(0);
-      }
-
-      if (allowStreaming && this.stage.buildSide === 'right') {
-        return this.processStoredSide(1);
-      }
-      if (allowStreaming && this.stage.buildSide === 'left') {
-        return this.processStoredSide(0);
-      }
-
-      const first = this.chooseSymmetricPullSide();
-      if (first === 0) {
-        if (this.processStoredSide(0)) {
-          return true;
-        }
-        return this.processStoredSide(1);
-      }
-      if (this.processStoredSide(1)) {
-        return true;
-      }
-      return this.processStoredSide(0);
-    }
-  }
-
-  streamsSemiAntiLeft() {
-    return isLeftSemiAntiJoin(this.stage) && this.stage.buildSide === 'right';
-  }
-
-  pullOneSemiAntiInputBatch() {
-    if (!this.leftDone) {
-      const fetched = this.node.inbound[0].connection.fetch();
-      if (fetched.result === FetchResult.OK) {
-        updateJoinState(this.state, 0, fetched.rowSet);
-        this.rows += fetched.rowSet.batch.rowCount;
-        return true;
-      }
-      if (fetched.result === FetchResult.FINISHED) {
-        this.leftDone = true;
-        return true;
-      }
-      return false;
-    }
-
-    if (!this.rightDone) {
-      const fetched = this.node.inbound[1].connection.fetch();
-      if (fetched.result === FetchResult.OK) {
-        updateJoinState(this.state, 1, fetched.rowSet);
-        this.rows += fetched.rowSet.batch.rowCount;
-        return true;
-      }
-      if (fetched.result === FetchResult.FINISHED) {
-        this.rightDone = true;
-        return true;
-      }
-    }
-
-    return false;
-  }
-
-  destroy() {
-    while (this.ready.length > 0) {
-      releaseWasmBatch(this.ready.shift());
-    }
-    if (this.state) {
-      finishJoinState(this.state);
-      this.state = null;
-    }
-  }
-}
-
 // Nested-loop join without equi-keys, as TCrossJoinProcessor: buffers the
 // right input, then streams left batches through xj_dispatch, which emits
 // row-id pairs as the compiled join type requires; jt_materialize gathers the
@@ -4796,12 +4268,6 @@ function makeNode(task, label) {
   return node;
 }
 
-function joinKeyLabel(key) {
-  const left = key?.left ?? key?.Left ?? '?';
-  const right = key?.right ?? key?.Right ?? '?';
-  return `${left} = ${right}`;
-}
-
 function sortKeyLabel(key) {
   const column = key?.column ?? key?.Column ?? '?';
   const direction = key?.direction ?? key?.Direction ?? '';
@@ -4844,14 +4310,6 @@ function stageLabel(stage) {
   }
   if (stage.kind === 'window') {
     return 'window';
-  }
-  if (stage.kind === 'join') {
-    const type = stage.joinType || 'inner';
-    const keys = Array.isArray(stage.keys) && stage.keys.length > 0
-      ? ` [${stage.keys.map(joinKeyLabel).join(', ')}]`
-      : '';
-    const residual = stage.hasResidual ? ' residual' : '';
-    return `join ${type}${keys}${residual}`;
   }
   if (stage.kind === 'cross-join') {
     return stage.hasResidual ? 'cross-join residual' : 'cross-join';
@@ -4897,9 +4355,6 @@ function taskNodeForStage(stage, layout, readSourceBatches, onProgress, shared) 
   }
   if (stage.kind === 'window') {
     return makeNode(new WindowTask(stage, layout, shared), stageLabel(stage));
-  }
-  if (stage.kind === 'join') {
-    return makeNode(new JoinTask(stage, layout, shared), stageLabel(stage));
   }
   if (stage.kind === 'cross-join') {
     return makeNode(new CrossJoinTask(stage, layout, shared), stageLabel(stage));
@@ -5159,9 +4614,7 @@ function buildScheduledGraph(exec, readSourceBatches, options, layout, shared) {
       dst,
       createConnection(edge.kind || ConnectionKind.OneToOne),
       {
-        persistent:
-          dst.task?.stage?.kind === 'join' ||
-          dst.task?.stage?.kind === 'cte-producer'
+        persistent: dst.task?.stage?.kind === 'cte-producer'
       });
   }
   const root = nodesById.get(Number(exec.root));

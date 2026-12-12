@@ -299,29 +299,6 @@ TEST(OperatorInstrumentation, StringStateMemoryCountsOnlyTheGroupsAfterRehash) {
     EXPECT_EQ(longStrings - shortStrings, static_cast<uint64_t>(groups * 8));
 }
 
-TEST(OperatorInstrumentation, MeasuresResidualSemiJoinMatchSetWithoutRowBuckets) {
-    TKernelHeap heap;
-    TKernelHeapScope scope(heap);
-    auto i64 = TestTypes().MakeInteger();
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}});
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}},
-        EJoinType::LeftSemi, NKernel::NOz::Bool(TestTypes(), true));
-    auto kernels = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileJoin(spec);
-    alignas(8) std::array<uint8_t, TKernelCompiler::HashTableSize> left{};
-    alignas(8) std::array<uint8_t, TKernelCompiler::HashTableSize> right{};
-    alignas(8) std::array<uint8_t, TKernelCompiler::PairBufferSize> pairs{};
-    ASSERT_TRUE(kernels.Dispatch(left.data(), right.data(), nullptr, 0, pairs.data(),
-        nullptr, nullptr, 8, static_cast<int64_t>(EJoinKernelOp::Init)));
-    TOperatorInstrumentation counters;
-    counters.Kernel = MeasurementKernel();
-    counters.ObserveHash(left.data(), 0, true);
-    counters.ObserveHash(right.data(), 1, true);
-    EXPECT_EQ(counters.Groups, 0u);
-    EXPECT_GT(counters.HashMemoryPeakBytes, 0u);
-    EXPECT_EQ(counters.Rehashes, 0u);
-}
-
 TEST(OperatorInstrumentation, DisabledPlanHasNoMeasurementProgramOrCounters) {
     TMockSource source({"k"});
     auto plan = SqlPlan("SELECT k FROM t", source);
@@ -416,9 +393,8 @@ TEST(OperatorInstrumentation, StreamingOuterResidualsKeepCountersAcrossFinalizat
             EXPECT_EQ(StageSum(instrumentation.str(), "source", "rows_out"), 8u);
             EXPECT_EQ(StageSum(instrumentation.str(), "join", "rows_in"), 8u);
             EXPECT_EQ(StageSum(instrumentation.str(), "join", "rows_out"), 4u);
-            // The report precedes graph teardown; only the four preserved
-            // two-column rows remain owned by the join at this boundary.
-            EXPECT_EQ(StageSum(instrumentation.str(), "join", "retained_input_bytes"), 64u);
+            // The join gives its batches back when it finishes.
+            EXPECT_EQ(StageSum(instrumentation.str(), "join", "retained_input_bytes"), 0u);
             EXPECT_GT(StageSum(instrumentation.str(), "join", "retained_input_peak_bytes"), 0u);
             EXPECT_GT(StageSum(instrumentation.str(), "join", "hash_memory_peak_bytes"), 0u);
         }
