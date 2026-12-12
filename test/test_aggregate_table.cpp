@@ -19,6 +19,8 @@
 #include <qdb/kernel/spec.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
+#include <qdb/scheduler/connections/local.h>
+#include <qdb/scheduler/tasks/runtime_adapter.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 #include <qumir/runner/runner_llvm.h>
@@ -614,8 +616,14 @@ TEST_F(AggregateTable, RunSumsRespectSelectionAndKeepSeparatedRuns) {
         {"k"}, {Agg("s", "sum", "v")});
     auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()})
         .CompileSumRuns(spec);
-    auto process = MakeSumRunsProcess(kernel.Slot, 4, 16);
-    TUnaryStreamingKernelState state;
+    // The stage on the kernel ABI, with the widths of the key and the sum as its words.
+    NScheduler::TOneToOneConnection batches(3);
+    NScheduler::TOneToOneConnection output(3);
+    NScheduler::TKernelTask task(
+        std::make_shared<NScheduler::TKernelCode>(NScheduler::TKernelCode{
+            .Slot = kernel.Slot, .Words = {4, 16}}),
+        NScheduler::TInputPort{.Connection = &batches}, NScheduler::TOutputPort{.Connection = &output});
+    TRowSet runs{};
 
     TBatch first({EValue::I32, EValue::I64});
     constexpr int64_t value = 999'999'999'999'999'999;
@@ -626,24 +634,28 @@ TEST_F(AggregateTable, RunSumsRespectSelectionAndKeepSeparatedRuns) {
     first.Add({-2, -100});
     first.Add({5, 3});
     first.Add({-2, 8});
-    auto output = first.RowSet();
-    process(output, state);
-    ASSERT_EQ(output.RowCount, 3);
-    const auto* keys = reinterpret_cast<const int32_t*>(output.Columns[0].Data);
-    const auto* sums = reinterpret_cast<const __int128*>(output.Columns[1].Data);
+    ASSERT_TRUE(batches.Push(0, first.RowSet()));
+    EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::OK);
+    ASSERT_EQ(output.Fetch(0, runs), NScheduler::EFetchResult::OK);
+    ASSERT_EQ(runs.RowCount, 3);
+    const auto* keys = reinterpret_cast<const int32_t*>(runs.Columns[0].Data);
+    const auto* sums = reinterpret_cast<const __int128*>(runs.Columns[1].Data);
     EXPECT_EQ((std::vector<int32_t>{keys, keys + 3}), (std::vector<int32_t>{-2, 5, -2}));
     EXPECT_TRUE(sums[0] == static_cast<__int128>(value) * 11 - 100);
     EXPECT_TRUE(sums[1] == 3);
     EXPECT_TRUE(sums[2] == 8);
-    Release(&output);
+    Release(&runs);
 
     TBatch second({EValue::I32, EValue::I64});
     second.Add({-2, -1200});
-    output = second.RowSet();
-    process(output, state);
-    ASSERT_EQ(output.RowCount, 1);
-    EXPECT_TRUE(reinterpret_cast<const __int128*>(output.Columns[1].Data)[0] == -1200);
-    Release(&output);
+    ASSERT_TRUE(batches.Push(0, second.RowSet()));
+    batches.Finish(0);
+    EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::OK);
+    EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::FINISHED);
+    ASSERT_EQ(output.Fetch(0, runs), NScheduler::EFetchResult::OK);
+    ASSERT_EQ(runs.RowCount, 1);
+    EXPECT_TRUE(reinterpret_cast<const __int128*>(runs.Columns[1].Data)[0] == -1200);
+    Release(&runs);
 }
 
 struct TRun {
