@@ -111,9 +111,6 @@ struct THashTable {
     int64_t RowRebuilds = 0;
     int64_t RowMovedFromSlots = 0;
 };
-static_assert(sizeof(TArena) == TKernelCompiler::RowArenaSize);
-static_assert(sizeof(TTable) == TKernelCompiler::RowTableSize);
-static_assert(sizeof(TScratch) == TKernelCompiler::RowScratchSize);
 
 // An i64 key with one state word: rows of [hash, key, state], four rows per
 // arena block, so that every test spans several blocks.

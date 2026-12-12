@@ -1,7 +1,6 @@
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/scheduler/instrumentation/task.h>
 #include <qdb/exec/join_exec.h>
-#include <qdb/exec/row_join_exec.h>
 #include <qdb/exec/late_materialize_exec.h>
 #include <qdb/exec/planner_helpers.h>
 #include <qdb/exec/runtime_filter.h>

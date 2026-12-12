@@ -334,12 +334,11 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
     const TRowJoinGenTypes& joinTypes,
     bool hasPrecomputedHash);
 
-// jr_dispatch(arena, table, scratch, pairs, batch, key_columns, strings, op)
-// -> bool (ERowJoinKernelOp); `strings` is the TStringArena of the residual's
-// strings. A layout with a mark adds EmitByMark, which emits the
-// marked rows of a LeftSemi join or the unmarked ones of a LeftAnti join, and
-// for LeftAnti AppendNullKeys.
-NQumir::NAst::TExprPtr GenRowJoinDispatchAst(
+// The row join stage over the library of kernel/state/row_join.oz: its slots that
+// bind the layout (row_join_init, row_join_build and, with a mark,
+// row_join_emit_by_mark) and row_join_create/row_join_execute (GenStageEntriesAst).
+// Follows the functions of join_rows.oz and the generated ones.
+std::vector<NQumir::NAst::TExprPtr> GenRowJoinStageAst(
     NQumir::NAst::TTypeFactory& types,
     const TJoinKeyDescriptor& key,
     const TRowJoinLayout& layout,

@@ -158,6 +158,10 @@ BuildRowJoinKernelLibrary(TQueryModules& modules) {
     if (auto e = AddParsedKernel(modules, *library, "join", "join_rows.oz")) {
         return std::unexpected(*e);
     }
+    // qdb_instrumentation_rows sizes the held probe batches.
+    if (auto e = AddParsedKernel(modules, *library, ".", "instrumentation.oz", {"qdb_instrumentation_hash"})) {
+        return std::unexpected(*e);
+    }
     return library;
 }
 

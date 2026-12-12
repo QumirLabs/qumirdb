@@ -495,12 +495,14 @@ std::unique_ptr<ITask> MakeNodeTask(
                 std::vector{InputPort(connections, node.Left), InputPort(connections, node.Right)},
                 OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TRowJoinNode>) {
-            const auto& kernels = node.Kernels;
-            return MakeJoinTask<NLowering::TSchedulerRowJoinState>(
-                node, connections,
-                BindRowJoinKernels(
-                    SlotAt(context, kernels.Kernel), SlotAt(context, kernels.ProbeMeasureKernel), kernels),
-                node.BuildSide, node.ProbeHoldBytes);
+            auto code = std::make_shared<TKernelCode>(TKernelCode{
+                .Slot = SlotAt(context, node.Kernels.Kernel),
+                .Runtime = context.Runtime,
+                .Words = RowJoinStageWords(node.Kernels, node.BuildSide, node.ProbeHoldBytes),
+            });
+            return std::make_unique<TKernelTask>(std::move(code),
+                std::vector{InputPort(connections, node.Left), InputPort(connections, node.Right)},
+                OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TCrossJoinNode>) {
             auto code = std::make_shared<TKernelCode>(TKernelCode{
                 .Slot = SlotAt(context, node.Kernel),

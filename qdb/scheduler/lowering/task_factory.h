@@ -2,7 +2,6 @@
 
 #include <qdb/exec/join_exec.h>
 #include <qdb/exec/late_materialize_exec.h>
-#include <qdb/exec/row_join_exec.h>
 #include <qdb/exec/sort_exec.h>
 #include <qdb/exec/window_exec.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
@@ -139,14 +138,6 @@ struct TLateMaterializeMergeState : NScheduler::ITaskState {
     bool Emitted = false;
 };
 
-struct TSchedulerRowJoinState : TProcessorTaskState<TSchedulerRowJoinState> {
-    TSchedulerRowJoinState(TRowJoinKernels kernels, EJoinBuildSide buildSide, size_t probeHoldBytes)
-        : Processor(std::move(kernels), buildSide, probeHoldBytes)
-    {}
-
-    TRowJoinProcessor Processor;
-};
-
 EJoinFetchResult MapJoinFetch(NScheduler::EFetchResult result);
 NScheduler::ETaskResult MapJoinProcessResult(EJoinProcessorResult result);
 
@@ -206,25 +197,8 @@ std::shared_ptr<const NScheduler::TBinaryBlockingCode> MakeBinaryJoinCode()
             auto fetchRight = [&](TRowSet& rowSet) {
                 return MapJoinFetch(right.Fetch(rowSet));
             };
-            const auto result = s->Processor.Process(fetchLeft, fetchRight, output);
-            if constexpr (requires { s->Processor.ObserveInstrumentation(); }) {
-                s->Processor.ObserveInstrumentation();
-            }
-            return MapJoinProcessResult(result);
+            return MapJoinProcessResult(s->Processor.Process(fetchLeft, fetchRight, output));
         });
-    if constexpr (requires(TState& s) { s.Processor.RequiredInputSide(); }) {
-        code->RequiredSide = [](NScheduler::ITaskState& state) {
-            switch (static_cast<TState&>(state).Processor.RequiredInputSide()) {
-                case EJoinBuildSide::Left:
-                    return NScheduler::ERequiredSide::Left;
-                case EJoinBuildSide::Right:
-                    return NScheduler::ERequiredSide::Right;
-                case EJoinBuildSide::Auto:
-                    return NScheduler::ERequiredSide::Both;
-            }
-            return NScheduler::ERequiredSide::Both;
-        };
-    }
     return code;
 }
 

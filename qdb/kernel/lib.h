@@ -44,8 +44,8 @@ BuildCrossJoinKernelLibrary(TQueryModules& modules);
 // Row join library: the shared HashTable/pair-buffer base, the output
 // materializer, row_table.oz (row arena, salted pointer table, lookup scratch)
 // and join_rows.oz (the join's chains, marks and the row gather/store
-// helpers). The per-query append/build/probe functions and the jr_dispatch
-// entry are generated in join_gen.cpp and appended by TKernelCompiler::CompileRowJoin.
+// helpers). The per-query append/probe functions and the slots of the stage are
+// generated in join_gen.cpp and appended by TKernelCompiler::CompileRowJoin.
 std::expected<std::vector<NQumir::NAst::TExprPtr>, NQumir::TError>
 BuildRowJoinKernelLibrary(TQueryModules& modules);
 

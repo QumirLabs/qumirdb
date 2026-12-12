@@ -158,6 +158,11 @@ the producer's next push wakes it again. A hash shuffle that pushes to a few of
 its lanes, or blocks on one full lane, therefore does not run the consumers of
 its other lanes; those would only ask for data again and wake the shuffle back.
 
+The same holds the other way: a stage kernel's task that needs data wakes the
+producer of a lane only once it has emptied that lane. A join that builds one
+side first therefore lets the other input fill its lane and stop there, instead
+of waking its blocked producer until the build has data.
+
 ## Compiled Kernels
 
 A hash kernel writes `hashes[i]` only for rows in `TRowSet::Selection`. The slot
@@ -273,10 +278,10 @@ flowchart LR
     J1 --> O
 ```
 
-Each join partition owns its own join state (`TRowJoinProcessor` on the row
-table, the default; the join stage kernel on the symmetric table) with its
-hash tables and retained batches. The compiled join kernels are shared between
-partition states.
+Each join partition owns its own join state (that of the row join stage kernel
+on the row table, the default; of the join stage kernel on the symmetric table)
+with its hash tables and retained batches. The compiled join kernels are shared
+between partition states.
 
 ### Partitioned sort / top-sort
 

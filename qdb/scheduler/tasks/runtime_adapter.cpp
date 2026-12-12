@@ -782,6 +782,11 @@ TKernelTask::~TKernelTask() {
     }
 }
 
+bool TKernelTask::WantsInput(const TTaskEdge& edge) const noexcept {
+    return edge.Kind == ETaskEdgeKind::Dependency
+        || !edge.Connection->Readable(edge.SrcLane, edge.DstLane);
+}
+
 EFetchResult TKernelTask::FetchInput(TRowSet& input, int64_t& port) {
     const size_t candidates = Status_ <= KernelPreferInput ? Inputs_.size() : 1;
     for (size_t i = 0; i < candidates; ++i) {
@@ -1021,18 +1026,6 @@ ETaskResult TBinaryBlockingTask::Execute() {
         Output_.Finish();
     }
     return result;
-}
-
-bool TBinaryBlockingTask::WantsInput(const TTaskEdge& edge) const noexcept {
-    if (!Code_->RequiredSide) {
-        return true;
-    }
-    const auto side = Code_->RequiredSide(*State_);
-    if (side == ERequiredSide::Both) {
-        return true;
-    }
-    const TInputPort& wanted = side == ERequiredSide::Left ? Left_ : Right_;
-    return edge.Connection == wanted.Connection && edge.DstLane == wanted.Lane;
 }
 
 TMergeTask::TMergeTask(

@@ -5,7 +5,6 @@
 
 #include <qdb/exec/join_exec.h>
 #include <qdb/exec/planner_helpers.h>
-#include <qdb/exec/row_join_exec.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/io/io.h>
@@ -557,29 +556,25 @@ TEST(KernelImage, JoinBindsFromImageSlot)
     EXPECT_EQ(expected, ExpectedJoinPairs);
 }
 
-TEST(KernelImage, RowJoinBindsFromImageSlots)
+TEST(KernelImage, RowJoinBindsFromImageSlot)
 {
-    constexpr size_t probeHoldBytes = 1 << 20;
+    auto words = [](const TRowJoinKernelMeta& kernels) {
+        return RowJoinStageWords(kernels, EJoinBuildSide::Right, /*probeHoldBytes=*/1 << 20);
+    };
     TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    TRowJoinProcessor expectedProcessor(
-        jit.CompileRowJoin(JoinSpec(), /*buildIsLeft=*/false), EJoinBuildSide::Right, probeHoldBytes);
-    const auto expected = RunJoin(expectedProcessor);
+    const auto bound = jit.CompileRowJoin(JoinSpec(), /*buildIsLeft=*/false);
+    const auto expected = RunJoinStage(bound.Slot, words(bound));
 
     std::vector<TGeneratedKernel> kernels;
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
     compiler.CompileFilter(FilterSpec());
     auto join = compiler.CompileRowJoin(JoinSpec(), /*buildIsLeft=*/false);
-    ASSERT_EQ(kernels.size(), 3u);
+    ASSERT_EQ(kernels.size(), 2u);
     EXPECT_EQ(join.Kernel, 1u);
-    EXPECT_EQ(join.ProbeMeasureKernel, 2u);
     EXPECT_EQ(kernels[join.Kernel].Slot, join.Slot);
-    EXPECT_EQ(kernels[join.ProbeMeasureKernel].Slot, join.ProbeMeasureSlot);
 
     auto slots = LoadImageSlots(kernels);
-    auto bound = BindRowJoinKernels(slots[join.Kernel], slots[join.ProbeMeasureKernel], join);
-    EXPECT_EQ(bound.ProbeMeasureSlot, slots[join.ProbeMeasureKernel]);
-    TRowJoinProcessor processor(std::move(bound), EJoinBuildSide::Right, probeHoldBytes);
-    EXPECT_EQ(RunJoin(processor), expected);
+    EXPECT_EQ(RunJoinStage(slots[join.Kernel], words(join)), expected);
     EXPECT_EQ(expected, ExpectedJoinPairs);
 }
 

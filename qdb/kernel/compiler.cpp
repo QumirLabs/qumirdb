@@ -266,7 +266,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // state/join.oz gives back a side's batches once no unmatched row to come reads them.
 // state/cross_join.oz drives the nested-loop join; qumirdb.oz gains JoinStore and the qdb_join_*
 // helpers of the batches a join keeps.
-constexpr const char* KernelLibVersion = "94";
+// state/row_join.oz drives the row join.
+constexpr const char* KernelLibVersion = "95";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -3066,9 +3067,10 @@ TRowJoinKernels TKernelCompiler::CompileRowJoin(
                 std::ranges::any_of(rightType->Fields, isString);
         }();
 
-        // Same order as CompileJoin: the key declarations, then the library
-        // and the generated functions.
+        // Same order as CompileJoin: the stage, the key declarations, then the
+        // library and the generated functions.
         std::vector<TExprPtr> program;
+        AppendKernelLibrary(*Annotation_.Modules, program, "state", "row_join.oz", "CompileRowJoin");
         AppendJoinKeyDecls(*Annotation_.Modules, program, keyDesc, hasString, "CompileRowJoin");
         if (residual.Predicate) {
             ReplaceDefaultResidual(*library, "jr_residual", NKernel::GenRowJoinResidualAst(
@@ -3092,72 +3094,27 @@ TRowJoinKernels TKernelCompiler::CompileRowJoin(
             types, keyDesc, layout, /*probeIsLeft=*/!buildIsLeft, onMatch, emitUnmatched,
             /*hasResidual=*/static_cast<bool>(residual.Predicate), "jr_probe_batch", joinTypes,
             probeHashed));
-        program.push_back(NKernel::GenRowJoinDispatchAst(types, keyDesc, layout, joinTypes, spec.JoinType));
         program.push_back(NKernel::GenRowJoinMaterializeAst(
             types, *leftType, *rightType, buildIsLeft,
             semiAnti ? NKernel::EJoinOutputColumns::Left : NKernel::EJoinOutputColumns::LeftRight,
             layout, joinTypes));
+        // After the functions it takes the fnptrs of.
+        for (auto& f : NKernel::GenRowJoinStageAst(types, keyDesc, layout, joinTypes, spec.JoinType)) {
+            program.push_back(std::move(f));
+        }
         return program;
     };
 
-    std::vector<std::string> entries = {"jr_dispatch", "jr_materialize"};
+    std::vector<std::string> entries = {"row_join_create", "row_join_execute"};
     auto program = NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, buildProgram());
     PrintKernelAst(Diagnostics_, "row-join", program);
     auto kernel = EmitKernel("row-join", entries, std::move(program));
     FinishKernelDiagnostics(Diagnostics_);
 
     kernels.RetainsBuildBatches = layout.HasString;
-    const auto measure = EmitInstrumentation();
-    kernels.ProbeMeasureWidths = InstrumentationColumnWidths(buildIsLeft ? rightType : leftType);
-    kernels.EmitsByMark = marksBuild;
-    kernels.KeepsNullKeyRows = keepsNullKeyRows;
+    kernels.ProbeWidths = InstrumentationColumnWidths(buildIsLeft ? rightType : leftType);
     kernels.Kernel = kernel.Index;
-    kernels.ProbeMeasureKernel = measure.Index;
-    return BindRowJoinKernels(kernel.Slot, measure.Slot, std::move(kernels));
-}
-
-TRowJoinKernels BindRowJoinKernels(
-    std::shared_ptr<TKernelSlot> slot,
-    std::shared_ptr<TKernelSlot> measureSlot,
-    TRowJoinKernelMeta meta)
-{
-    using TDispatchFn = bool(*)(
-        void*, void*, void*, void*, TRowSet*, const int64_t*, void*, int64_t);
-    using TMaterializeFn = int64_t(*)(void*, TRowSet*, int64_t, int64_t, TRowSet*);
-
-    TRowJoinKernels kernels{std::move(meta)};
-    kernels.ProbeMeasureSlot = std::move(measureSlot);
-    kernels.Dispatch = [slot,
-                        buildKeyColumns = std::make_shared<const std::vector<int64_t>>(
-                            kernels.BuildKeyColumns),
-                        probeKeyColumns = std::make_shared<const std::vector<int64_t>>(
-                            kernels.ProbeKeyColumns)](
-        void* arena,
-        void* table,
-        void* scratch,
-        void* pairs,
-        TRowSet* batch,
-        int64_t op) {
-        const bool appends = op == static_cast<int64_t>(ERowJoinKernelOp::Append)
-            || op == static_cast<int64_t>(ERowJoinKernelOp::AppendNullKeys);
-        const auto* keyColumns = appends
-            ? buildKeyColumns->data() : probeKeyColumns->data();
-        // Scratch of the residual's strings, which do not outlive the call.
-        TStringArena strings;
-        return slot->Call<TDispatchFn>(0,
-            arena, table, scratch, pairs, batch, keyColumns, &strings, op);
-    };
-    kernels.Materialize = [slot](
-        void* pairs,
-        TRowSet* stream,
-        int64_t start,
-        int64_t limit,
-        TRowSet* out) {
-        return slot->Call<TMaterializeFn>(1,
-            pairs, stream, start, limit, out);
-    };
-    kernels.Slot = std::move(slot);
-    return kernels;
+    return {std::move(kernels), kernel.Slot};
 }
 
 TJoinKernels TKernelCompiler::CompileJoin(

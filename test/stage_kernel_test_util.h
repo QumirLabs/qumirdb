@@ -41,20 +41,21 @@ inline TRowSet ExecuteStageKernel(
     return output;
 }
 
-// Drives a stage kernel with one input as its task does, a batch at a time, so
-// a test can read the kernel's reports between batches. `counters` gets its
-// qdb_observe_* reports.
+// Drives a stage kernel as its task does, a batch at a time, so a test can read
+// the kernel's reports between batches. `counters` gets its qdb_observe_* reports.
 class TStageKernelRun {
 public:
     TStageKernelRun(
         std::shared_ptr<TKernelSlot> slot,
         std::vector<int64_t> words,
-        TOperatorInstrumentation* counters = nullptr)
+        TOperatorInstrumentation* counters = nullptr,
+        size_t inputs = 1)
         : Counters_(counters)
+        , Inputs_(inputs)
         , Task_(
             std::make_shared<NScheduler::TKernelCode>(
                 NScheduler::TKernelCode{.Slot = std::move(slot), .Words = std::move(words)}),
-            {NScheduler::TInputPort{.Connection = &Input_}}, NScheduler::TOutputPort{.Connection = &Output_})
+            Ports(), NScheduler::TOutputPort{.Connection = &Output_})
     {
     }
 
@@ -65,12 +66,29 @@ public:
         }
     }
 
-    // Runs the kernel over the batch until it asks for the next one.
-    void Add(TRowSet batch)
+    // Puts a batch, or its end, on the one-batch queue of an input.
+    void Push(TRowSet batch, size_t input = 0)
     {
-        if (!Input_.Push(0, std::move(batch))) {
+        if (!Inputs_[input].Push(0, std::move(batch))) {
             throw std::logic_error("stage kernel input is full");
         }
+    }
+
+    void End(size_t input = 0)
+    {
+        Inputs_[input].Finish(0);
+    }
+
+    // Whether the kernel took the last batch of an input.
+    bool Taken(size_t input) const
+    {
+        return Inputs_[input].CanPush(0);
+    }
+
+    // Runs the kernel over the batch until it asks for the next one.
+    void Add(TRowSet batch, size_t input = 0)
+    {
+        Push(std::move(batch), input);
         Run();
     }
 
@@ -84,7 +102,7 @@ public:
     // not taken yet.
     std::vector<TRowSet> Finish()
     {
-        Input_.Finish(0);
+        End();
         Run();
         return TakeOutputs();
     }
@@ -95,25 +113,43 @@ public:
         return State_.Heap(0).Bytes();
     }
 
-private:
-    void Run()
+    // One run of the task, which ends with an output at the latest.
+    NScheduler::ETaskResult Step()
     {
         TTaskExecutionGuard guard(Context_, 0, Counters_);
+        const auto result = Task_.Execute();
+        TRowSet output{};
+        while (Output_.Fetch(0, output) == NScheduler::EFetchResult::OK) {
+            Outputs_.push_back(output);
+        }
+        return result;
+    }
+
+    // Runs the task until it wants a batch or finishes.
+    void Run()
+    {
         NScheduler::ETaskResult result;
         do {
-            result = Task_.Execute();
-            TRowSet output{};
-            while (Output_.Fetch(0, output) == NScheduler::EFetchResult::OK) {
-                Outputs_.push_back(output);
-            }
+            result = Step();
         } while (result != NScheduler::ETaskResult::NEED_DATA && result != NScheduler::ETaskResult::FINISHED);
+    }
+
+private:
+    std::vector<NScheduler::TInputPort> Ports()
+    {
+        std::vector<NScheduler::TInputPort> ports;
+        for (auto& input : Inputs_) {
+            ports.push_back(NScheduler::TInputPort{.Connection = &input});
+        }
+        return ports;
     }
 
     // The task's heap, which reclaims the kernel's state.
     TExecutionState State_{1};
     TExecutionContext Context_{.State = &State_};
     TOperatorInstrumentation* Counters_;
-    NScheduler::TOneToOneConnection Input_{1};
+    // One lane and a queue of one batch each.
+    std::vector<NScheduler::TOneToOneConnection> Inputs_;
     NScheduler::TOneToOneConnection Output_{1};
     NScheduler::TKernelTask Task_;
     std::vector<TRowSet> Outputs_;

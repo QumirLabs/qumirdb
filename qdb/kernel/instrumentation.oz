@@ -1,6 +1,7 @@
 (block
-  ;; Called only by opt-in task instrumentation, never from an operator's
-  ;; ordinary row loop. Native and wasm use this same measurement program.
+  ;; Called by opt-in task instrumentation and, for the probe batches it holds,
+  ;; by the row join; never from an operator's ordinary row loop. Native and wasm
+  ;; use this same measurement program.
   (fun qdb_instrumentation_rows
        ((var batch <ref TRowSet>) (var widths <ptr i64>) (var output <ptr i64>))
     (block

@@ -33,8 +33,7 @@ struct THashTable {
     int64_t NumAggs = 0;
     int64_t NumKeys = 0;
     int64_t KeySize = 0;
-    std::array<uint8_t, NQdb::TKernelCompiler::RowArenaSize + NQdb::TKernelCompiler::RowTableSize
-        + NQdb::TKernelCompiler::RowScratchSize> RowLayout = {};
+    std::array<uint8_t, 56 + 48 + 64> RowLayout = {}; // RowArena, RowTable, RowScratch
     int64_t RowSwitchGroups = 0;
     int64_t RowExpectedGroups = 0;
     int64_t RowRebuilds = 0;

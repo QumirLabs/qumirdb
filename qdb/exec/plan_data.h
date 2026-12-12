@@ -401,38 +401,45 @@ inline std::vector<int64_t> CrossJoinStageWords(EJoinType type, bool streamRight
     return {streamRight ? 1 : 0, padsLeft ? 1 : 0, batchRows};
 }
 
-// The plain data of compiled row join kernels (TRowJoinKernels without its
-// callables), so BindRowJoinKernels can rebind them from their slots.
+// The plain data of a compiled row join stage (TRowJoinKernels without its slot).
 struct TRowJoinKernelMeta {
-    // Build rows with a string key or payload point into the build batches,
-    // which the caller then keeps alive until the processor is released.
+    // Build rows with a string key or payload point into the build batches, which
+    // the join then keeps until it finishes.
     bool RetainsBuildBatches = false;
-    // The build side is the left side of a SEMI/ANTI join: the probe marks its
-    // rows, and EmitByMark emits the output once the probe side has ended.
-    bool EmitsByMark = false;
-    // An ANTI join keeps its NULL-key build rows in a second arena
-    // (AppendNullKeys), whose rows EmitByMark emits as well.
-    bool KeepsNullKeyRows = false;
     std::vector<int64_t> BuildKeyColumns;
     std::vector<int64_t> ProbeKeyColumns;
+    // InstrumentationColumnWidths of the probe input, which size a held batch.
+    std::vector<int64_t> ProbeWidths;
     // Index of the row join kernel in the sink (0 without a sink).
     uint32_t Kernel = 0;
-    // The instrumentation measure kernel over the probe schema and the column
-    // widths it sizes (TRowJoinKernels::ProbeMeasureSlot).
-    uint32_t ProbeMeasureKernel = 0;
-    std::vector<int64_t> ProbeMeasureWidths;
 
     void Fields(this auto& self, auto& v)
     {
         v(self.RetainsBuildBatches);
-        v(self.EmitsByMark);
-        v(self.KeepsNullKeyRows);
         v(self.BuildKeyColumns);
         v(self.ProbeKeyColumns);
+        v(self.ProbeWidths);
         v(self.Kernel);
-        v(self.ProbeMeasureKernel);
-        v(self.ProbeMeasureWidths);
     }
 };
+
+// The words of a row join stage (KernelParams.Words, kernel/state/row_join.oz):
+// the build port, the probe bytes it may hold while it builds, 1 when it keeps the
+// build batches, the key count, the build and the probe key columns, then the
+// widths of the probe columns.
+inline std::vector<int64_t> RowJoinStageWords(
+    const TRowJoinKernelMeta& kernels, EJoinBuildSide buildSide, uint64_t probeHoldBytes)
+{
+    std::vector<int64_t> words{
+        buildSide == EJoinBuildSide::Left ? 0 : 1,
+        static_cast<int64_t>(probeHoldBytes),
+        kernels.RetainsBuildBatches ? 1 : 0,
+        static_cast<int64_t>(kernels.BuildKeyColumns.size()),
+    };
+    words.insert(words.end(), kernels.BuildKeyColumns.begin(), kernels.BuildKeyColumns.end());
+    words.insert(words.end(), kernels.ProbeKeyColumns.begin(), kernels.ProbeKeyColumns.end());
+    words.insert(words.end(), kernels.ProbeWidths.begin(), kernels.ProbeWidths.end());
+    return words;
+}
 
 } // namespace NQdb
