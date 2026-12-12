@@ -2393,7 +2393,7 @@ struct TExecPlanCodec {
             {"kind", "kernel"},
             {"label", "filter " + SafeExprLine(predicate)},
             {"entrypoints", EntrypointsJson(*ref, {{"create", 0}, {"execute", 1}})},
-            {"static", std::move(words)},
+            {"words", std::move(words)},
             {"output", StructColumnsJson(
                 *static_cast<const NQumir::NAst::TStructType*>(node.OutputType))},
         };

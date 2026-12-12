@@ -3556,7 +3556,7 @@ class KernelTask {
       this.stage);
     const arena = this.shared.arena;
     const params = this.layout.kernelParams;
-    const words = this.stage.static || [];
+    const words = this.stage.words || [];
     const wordsPtr = arena.alloc(Math.max(words.length, 1) * 8, 8);
     const paramsPtr = arena.alloc(params.size, 8);
     const view = arena.view();
