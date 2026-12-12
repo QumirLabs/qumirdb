@@ -40,8 +40,8 @@ inline int32_t RowIndex(TRowId id) {
 // io.h.
 //
 // Ownership: PushBatch TAKES ownership of one reference (move semantics, like
-// TProjectedRowSetData in project_exec.cpp). The caller transfers the batch and
-// must not use or Release it afterwards; the store Releases every batch on
+// a kernel output that takes its input). The caller transfers the batch and must
+// not use or Release it afterwards; the store Releases every batch on
 // destruction. Note RefCount lives inside the TRowSet struct, so there is
 // exactly one canonical copy - the one held here.
 class TRowStore {

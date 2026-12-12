@@ -120,14 +120,14 @@ NKernel::TOperatorKernelSpec ProjectSpec()
     return NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types);
 }
 
-std::vector<int64_t> RunProject(const TKernelCompiler::TProjectDispatch& dispatch)
+std::vector<int64_t> RunProject(const TGeneratedKernel& kernel)
 {
     TKeyValueBatch batch{.Keys = {1, 2, 3}, .Values = {7, 8, 9}};
-    auto rowSet = batch.RowSet();
-    std::vector<int64_t> output(batch.Keys.size());
-    std::array<void*, 2> outBuffers = {output.data(), nullptr};
-    dispatch(&rowSet, outBuffers.data(), nullptr);
-    return output;
+    auto output = NTest::ExecuteProjectKernel(kernel, batch.RowSet(), {8});
+    const auto* values = reinterpret_cast<const int64_t*>(output.Columns[0].Data);
+    std::vector<int64_t> result(values, values + batch.Keys.size());
+    Release(&output);
+    return result;
 }
 
 std::vector<uint64_t> RunAggregateHash(const TKernelCompiler::TAggregateHashDispatch& dispatch)
@@ -496,9 +496,9 @@ TEST(KernelImage, ProjectAndAggregateHashBindFromImageSlots)
     auto project = compiler.CompileProject(ProjectSpec());
     auto hash = compiler.CompileAggregateHash(KeyValueType(), {"k"});
     ASSERT_EQ(kernels.size(), 2u);
-    EXPECT_EQ(project.Kernel, 0u);
+    EXPECT_EQ(project.Index, 0u);
     EXPECT_EQ(hash.Kernel, 1u);
-    EXPECT_EQ(kernels[project.Kernel].Slot, project.Slot);
+    EXPECT_EQ(kernels[project.Index].Slot, project.Slot);
     EXPECT_EQ(kernels[hash.Kernel].Slot, hash.Slot);
 
     NKernel::TQueryModules modules(TestTypes(), TestModuleBase());
@@ -509,9 +509,8 @@ TEST(KernelImage, ProjectAndAggregateHashBindFromImageSlots)
     }
     LoadKernelImage(DeserializeKernelImage(bytes), slots);
 
-    auto boundProject = BindProject(slots[project.Kernel], project.Runtime);
     auto boundHash = BindAggregateHash(slots[hash.Kernel], hash.KeyColumns);
-    EXPECT_EQ(RunProject(boundProject), expectedProject);
+    EXPECT_EQ(RunProject(project), expectedProject);
     EXPECT_EQ(RunAggregateHash(boundHash), expectedHash);
 }
 

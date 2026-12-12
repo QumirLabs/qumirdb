@@ -21,26 +21,35 @@
       "table": "t"
     },
     {
-      "entrypoints": {},
+      "entrypoints": {
+        "create": "project_create",
+        "execute": "project_execute",
+        "project_create": "project_create",
+        "project_execute": "project_execute"
+      },
       "id": 1,
-      "kind": "project",
+      "kind": "kernel",
+      "label": "project",
       "output": [
         {
-          "inputIndex": 0,
           "name": "k",
           "nullable": false,
-          "source": "passthrough",
           "type": "i64"
         },
         {
-          "inputIndex": 1,
           "name": "v",
           "nullable": false,
-          "source": "passthrough",
           "type": "i64"
         }
       ],
-      "stageId": 2
+      "stageId": 2,
+      "words": [
+        0,
+        2,
+        0,
+        0,
+        1
+      ]
     },
     {
       "entrypoints": {

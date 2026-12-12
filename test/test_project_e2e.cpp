@@ -11,7 +11,6 @@
 #include "test_types.h"
 #include "test_util.h"
 #include <qdb/exec/planner_helpers.h>
-#include <qdb/exec/project_exec.h>
 #include <qdb/plan/ops/filter.h>
 #include <qdb/io/io.h>
 #include <qdb/modules/qumirdb_runtime.h>
@@ -177,11 +176,11 @@ std::vector<std::vector<int64_t>> SelectedRows(TRowSet batch)
     return rows;
 }
 
-std::vector<std::vector<int64_t>> RunProcess(const TUnaryStreamProcess& process, TRowSet batch)
+// The rows of the batch a project stage kernel makes from plan data and its slot.
+std::vector<std::vector<int64_t>> RunProject(
+    const TGeneratedKernel& kernel, const TProjectPlanData& plan, TRowSet batch)
 {
-    TUnaryStreamingKernelState state;
-    process(batch, state);
-    return SelectedRows(batch);
+    return SelectedRows(NTest::ExecuteStageKernel({.Slot = kernel.Slot}, batch, ProjectStageWords(plan)));
 }
 
 // The rows of the view a filter stage kernel makes from plan data and its slot.
@@ -226,13 +225,10 @@ TEST(ProjectE2E, ProjectRebuildsFromPlanDataAndSlot) {
     auto built = BuildProjectPlan(TestTypes(), *project.Cast(),
         project.Cast()->Input()->OutputColumns(), {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels});
     ASSERT_EQ(kernels.size(), 1u);
-    ASSERT_TRUE(built.Plan.Kernel);
     EXPECT_EQ(built.Plan.Columns.size(), 2u);
 
-    const auto& kernel = kernels[*built.Plan.Kernel];
-    auto rebuilt = MakeProjectProcess(
-        built.Plan, BindProject(kernel.Slot, kernel.RuntimeContext));
-    EXPECT_EQ(RunProcess(rebuilt, data.Batch()), (std::vector<std::vector<int64_t>>{
+    EXPECT_EQ(RunProject(kernels[built.Plan.Kernel], built.Plan, data.Batch()),
+        (std::vector<std::vector<int64_t>>{
         {10, 11}, {20, 23}, {30, 35}, {40, 42}}));
 }
 
@@ -279,10 +275,8 @@ TEST(ProjectE2E, DictDecodeCopiesOnlyTheSelectedRows) {
     auto decode = BuildDictDecodePlan(TestTypes(), rowType,
         {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels});
     ASSERT_EQ(kernels.size(), 1u);
-    const auto& kernel = kernels[*decode.Plan.Kernel];
-    auto process = MakeProjectProcess(decode.Plan, BindProject(kernel.Slot, kernel.RuntimeContext));
-    TUnaryStreamingKernelState state;
-    process(batch, state);
+    batch = NTest::ExecuteStageKernel(
+        {.Slot = kernels[decode.Plan.Kernel].Slot}, batch, ProjectStageWords(decode.Plan));
 
     ASSERT_EQ(batch.ColumnCount, 2);
     const auto& strings = batch.Columns[0];
@@ -302,12 +296,12 @@ TEST(ProjectE2E, ProjectWithoutComputedColumnsRebuildsFromPlanData) {
     auto project = TMaybeOp<TProjectOperator>(root);
     ASSERT_TRUE(project);
 
+    std::vector<TGeneratedKernel> kernels;
     auto built = BuildProjectPlan(TestTypes(), *project.Cast(),
-        project.Cast()->Input()->OutputColumns(), {});
-    EXPECT_FALSE(built.Plan.Kernel);
+        project.Cast()->Input()->OutputColumns(),
+        {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels});
 
-    auto rebuilt = MakeProjectProcess(built.Plan, TKernelCompiler::TProjectDispatch{});
-    EXPECT_EQ(RunProcess(rebuilt, data.Batch()),
+    EXPECT_EQ(RunProject(kernels[built.Plan.Kernel], built.Plan, data.Batch()),
         (std::vector<std::vector<int64_t>>{{10, 1}, {20, 3}, {30, 5}, {40, 2}}));
 }
 

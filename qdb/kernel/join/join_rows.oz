@@ -503,11 +503,8 @@
               (var src = (cast (index view 0) <ptr u8>))
               (var len = (index view 1))
               (var dst = (cast (+ (cast data i64) (index offsets i)) <ptr u8>))
-              (var b = 0)
-              (while (< b len)
-                (block
-                  (= dst [b] (index src b))
-                  (= b (+ b 1))))))
+              (var copied i64)
+              (= copied (call qdb_string_copy_bytes dst src len))))
           (call qdb_bitmap_set_valid mask i valid)
           (= i (+ i 1))))))
 )

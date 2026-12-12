@@ -1513,6 +1513,7 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
     NQumir::NAst::TTypePtr stringViewType)
 {
     using namespace NQumir::NAst;
+    using namespace NQumir::NAst::NLiterals;
     NQumir::TLocation loc{};
 
     auto ident = [&](const std::string& name) -> TExprPtr {
@@ -1731,10 +1732,32 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
         NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(loopBody))));
 
     auto funBody = NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(bodyStmts));
-    auto funDecl = NQumir::MakeIntrusive<TFunDecl>(loc, "<project>",
+    auto entry = NQumir::MakeIntrusive<TFunDecl>(loc, "project_entry",
         std::vector<TGenericParam>{},
         std::move(params), funBody, types.Make<TVoidType>());
-    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{funDecl});
+
+    // The stage entries of the kernel ABI: the library of kernel/state/project.oz
+    // runs them, calling project_entry through the slot create fills.
+    auto paramsType = types.MakePointer(
+        NQumir::NRegistry::QumirDbNamedType(types, "KernelParams"));
+    NOz::TFunBuilder create("project_create");
+    create
+        .Param("params", paramsType)
+        .Return(ptrU8Type)
+        .Stmt(NOz::Return(NOz::Call("qdb_project_create", {
+            NOz::Ident("params"), NOz::Unary("fnptr"_op, NOz::Ident("project_entry"))})));
+    NOz::TFunBuilder execute("project_execute");
+    execute
+        .Param("state", ptrU8Type)
+        .Param("port", i64Type)
+        .Param("input", types.MakePointer(rowSetType))
+        .Param("output", rowSetRefType)
+        .Return(i64Type)
+        .Stmt(NOz::Return(NOz::Call("qdb_project_execute", {
+            NOz::Ident("state"), NOz::Ident("port"), NOz::Ident("input"), NOz::Ident("output")})));
+
+    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{
+        entry, std::move(create).Build(), std::move(execute).Build()});
 }
 
 TAggReducerLayout BuildAggReducerLayout(

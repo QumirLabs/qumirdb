@@ -483,21 +483,6 @@ public:
         Opts_.PrintLlvm = Diagnostics_ != nullptr;
     }
 
-    // Project dispatch: called per batch; for each computed column k and row i,
-    // writes outBuffers[k][i] = <expr_k>. outBuffers has one pointer per computed
-    // projection, each to a caller-owned buffer of RowCount * sizeof(computed
-    // type). Only computed (non-ident) columns go through this kernel. A non-null
-    // inputSelection limits the rows evaluated to the ones it selects.
-    struct TProjectDispatch {
-        void operator()(TRowSet* in, void** outBuffers, void* arena,
-            const uint8_t* inputSelection = nullptr) const;
-
-        std::shared_ptr<TKernelSlot> Slot;
-        std::shared_ptr<TRuntimeContext> Runtime;
-        // Index of the project kernel in the sink (0 without a sink).
-        uint32_t Kernel = 0;
-    };
-
     // Hashes the group keys of a batch, one uint64 per row.
     struct TAggregateHashDispatch {
         bool operator()(TRowSet* batch, uint64_t* hashes) const;
@@ -630,11 +615,11 @@ public:
     // Entry points follow RuntimeFilterKernelEntrypoints.
     TGeneratedKernel CompileRuntimeFilter();
 
-    // Compiles a project kernel for the computed (non-ident) projections.
-    // computedExprs and computedTypes are parallel; computedTypes[k] is the
-    // inferred output type of computedExprs[k] (see AnnotateExprType). The
-    // kernel writes each expression to its output buffer, casting to that type.
-    TProjectDispatch CompileProject(const NKernel::TOperatorKernelSpec& spec);
+    // Compiles the project stage kernel (kernel/state/project.oz) for the computed
+    // (non-ident) projections of the spec; its entries follow TKernelCreateFn and
+    // TKernelExecuteFn. The kernel writes each expression to its output buffer,
+    // casting to the inferred type of the spec's output field (see AnnotateExprType).
+    TGeneratedKernel CompileProject(const NKernel::TOperatorKernelSpec& spec);
 
     TSortRadixCompositeDispatch CompileRadixSortComposite(
         const std::vector<TSortRadixKeyInput>& keys,
@@ -746,12 +731,8 @@ private:
     NQumir::TLLVMRunnerOptions Opts_;
 };
 
-// Bind a project or aggregate-hash kernel from its slot and plain-data
-// parameters; CompileProject and CompileAggregateHash end with these calls.
-TKernelCompiler::TProjectDispatch BindProject(
-    std::shared_ptr<TKernelSlot> slot,
-    std::shared_ptr<TRuntimeContext> runtime);
-
+// Bind an aggregate-hash kernel from its slot and plain-data parameters;
+// CompileAggregateHash ends with this call.
 TKernelCompiler::TAggregateHashDispatch BindAggregateHash(
     std::shared_ptr<TKernelSlot> slot,
     std::vector<int64_t> keyColumns);
