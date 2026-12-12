@@ -2997,13 +2997,6 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
     // agr_destroy frees a table in either layout.
     const char* destroy = rowLayout ? "agr_destroy" : "aht_destroy";
 
-    // Conservative (native/wasm64) sizes, used only for qdb_alloc calls.
-    // Real strides can be smaller under wasm32 (28 and 4 bytes), never
-    // larger, so this never under-allocates. Never use these for address
-    // math - use column() below, which qumir scales to the real target size.
-    constexpr int64_t ColumnSize = sizeof(TColumn);
-    constexpr int64_t PtrSize = 8;
-
     auto i64Type = types.MakeInteger(TIntegerType::I64);
     auto i32Type = types.MakeInteger(TIntegerType::I32);
     auto i8Type = types.MakeInteger(TIntegerType::I8);
@@ -3029,6 +3022,10 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
     auto numU8 = [&](int64_t value) -> TExprPtr {
         return Oz::TypedInt(types, value, u8Type);
     };
+    // Target size of the pointee of ptrType, folded by qumir at transform time.
+    auto sizeOf = [&](TTypePtr ptrType) -> TExprPtr {
+        return Oz::Call("builtin::sizeof", {Oz::Cast(number(0), std::move(ptrType))});
+    };
     auto allocAs = [&](TTypePtr type, TExprPtr byteSize) -> TExprPtr {
         return Oz::Cast(
             Oz::Call("qdb_alloc", {std::move(byteSize)}),
@@ -3041,17 +3038,12 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
     auto column = [&](size_t idx) -> TExprPtr {
         return Oz::Index("columns", number(static_cast<int64_t>(idx)));
     };
-    // TODO(wasm32): the string-reducer branch below still needs a raw
-    // address for agg_string_finalize_at, which column() cannot give (see
-    // above). It falls back to a fixed ColumnSize stride - correct for
-    // wasm64, wrong for wasm32 the same way the key-field bug was. No
-    // current query hits this (string MIN/MAX plus wasm32), so it stays
-    // open. Fix it like the key-field path: pass `columns` and index it
-    // inside the callee.
+    // Raw address of columns[idx] for agg_string_finalize_at; column() cannot
+    // give one. The stride is the target's TColumn size.
     auto columnPtr = [&](size_t idx) -> TExprPtr {
         return Oz::Cast(Oz::Add(
             Oz::Cast(Oz::Ident("columns"), i64Type),
-            number(static_cast<int64_t>(idx) * ColumnSize)),
+            Oz::Mul(number(static_cast<int64_t>(idx)), sizeOf(ptrColumnType))),
             ptrColumnType);
     };
 
@@ -3092,7 +3084,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
                 number(3)))
         .Var("owners", ptrI64Type)
         .Assign("owners", allocAs(ptrI64Type,
-            number((ownedPtrCount + 2) * PtrSize)))
+            Oz::Mul(number(ownedPtrCount + 2), sizeOf(ptrI64Type))))
         .Stmt(Oz::ArrayAssign("owners", number(0), number(ownedPtrCount)))
         // No taken inputs (DestroyKernelOwnedRowSet).
         .Stmt(Oz::ArrayAssign("owners", number(ownedPtrCount + 1), number(0)))
@@ -3110,31 +3102,31 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
     builder
         .Var("columns", ptrColumnType)
         .Assign("columns", allocAs(ptrColumnType,
-            number(std::max<int64_t>(columnCount, 1) * ColumnSize)));
+            Oz::Mul(number(std::max<int64_t>(columnCount, 1)), sizeOf(ptrColumnType))));
     remember("columns");
 
     builder
         .Var("key_bytes", ptrI64Type)
         .Assign("key_bytes", allocAs(ptrI64Type,
-            number(std::max<int64_t>(keyCount, 1) * PtrSize)));
+            Oz::Mul(number(std::max<int64_t>(keyCount, 1)), sizeOf(ptrI64Type))));
     remember("key_bytes");
 
     builder
         .Var("agg_bytes", ptrI64Type)
         .Assign("agg_bytes", allocAs(ptrI64Type,
-            number(std::max<int64_t>(aggCount, 1) * PtrSize)));
+            Oz::Mul(number(std::max<int64_t>(aggCount, 1)), sizeOf(ptrI64Type))));
     remember("agg_bytes");
 
     builder
         .Var("agg_buffers", ptrPtrI64Type)
         .Assign("agg_buffers", allocAs(ptrPtrI64Type,
-            number(std::max<int64_t>(aggCount, 1) * PtrSize)));
+            Oz::Mul(number(std::max<int64_t>(aggCount, 1)), sizeOf(ptrPtrI64Type))));
     remember("agg_buffers");
 
     builder
         .Var("agg_masks", ptrPtrU8Type)
         .Assign("agg_masks", allocAs(ptrPtrU8Type,
-            number(std::max<int64_t>(aggCount, 1) * PtrSize)));
+            Oz::Mul(number(std::max<int64_t>(aggCount, 1)), sizeOf(ptrPtrU8Type))));
     remember("agg_masks");
 
     builder

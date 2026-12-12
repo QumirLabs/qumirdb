@@ -620,11 +620,6 @@ public:
     static constexpr size_t RowTableSize = 48;
     static constexpr size_t RowScratchSize = 64;
 
-    // sizeof(TRowSet) per io.h / modules/qumirdb.oz - generated kernels that
-    // pack TRowSet values into a byte buffer (e.g. top-sort's materialize
-    // store) size the allocation off this instead of a bare literal.
-    static constexpr size_t RowSetSize = 64;
-
     std::shared_ptr<TKernelSlot> CompileInstrumentation();
 
     // Compiles the filter stage kernel (kernel/state/filter.oz) for the given input

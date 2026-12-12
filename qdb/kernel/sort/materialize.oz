@@ -93,7 +93,7 @@
         (var mask_owner_idx i64))
     (block
       (var data =
-        (cast (call qdb_alloc (* n (: 16 i64)))
+        (cast (call qdb_alloc (* n (call builtin::sizeof (cast 0 <ptr BinInt>))))
               <ptr BinInt>))
       (var mask =
         (cast (call qdb_alloc (call sort_materialize_mask_bytes n)) <ptr u8>))
