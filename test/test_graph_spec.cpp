@@ -295,7 +295,7 @@ TEST(GraphSpec, SortMergeWindowRecordsRoundTrip)
         .In = {{0, 0}, {1, 0}, {2, 0}}, .Out = {3, 1},
         .Plan = {.OutputLayouts = {{.Width = 16}, {.Width = 4}, {}}, .Keys = keys, .KeyColumns = keyColumns}}));
     spec.Nodes.push_back(Node("window", "window", TWindowNode{.In = {4, 0}, .Out = {5, 0}, .Plan = {
-        .Keys = keys, .KeyColumns = keyColumns, .Kernel = 9, .TopK = 100}}));
+        .Kernel = 9, .Words = {1, 0, 0, 3, 100, 0}}}));
 
     const auto bytes = SerializeGraphSpec(spec);
     const auto back = DeserializeGraphSpec(bytes);
@@ -342,9 +342,7 @@ TEST(GraphSpec, SortMergeWindowRecordsRoundTrip)
 
     const auto& window = std::get<TWindowNode>(back.Nodes[3].Body);
     EXPECT_EQ(window.Plan.Kernel, 9u);
-    EXPECT_EQ(window.Plan.TopK, 100);
-    EXPECT_EQ(window.Plan.Keys[1].Column, "v");
-    EXPECT_EQ(window.Plan.KeyColumns[1].Value.Width, 4);
+    EXPECT_EQ(window.Plan.Words, (std::vector<int64_t>{1, 0, 0, 3, 100, 0}));
 }
 
 TEST(GraphSpec, AggregateAndHashShuffleRecordsRoundTrip)

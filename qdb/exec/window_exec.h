@@ -1,7 +1,6 @@
 #pragma once
 
 #include <qdb/exec/join_exec.h>
-#include <qdb/exec/sort_exec.h>
 #include <qdb/io/rowset_ops.h>
 
 #include <cstdint>
@@ -10,74 +9,6 @@
 #include <vector>
 
 namespace NQdb {
-
-// Binds the window kernel from a dispatch over the kernel's slot.
-TSortRadixKernel MakeWindowKernel(TKernelCompiler::TSortRadixCompositeDispatch dispatch);
-
-// Blocking window processor. Buffers all input, then in a single Next() sorts
-// the row-id permutation by (partition ++ order) and materializes the input
-// columns followed by one computed column per window function - all inside the
-// JIT window kernel (qdb_window_run). The whole result is emitted at once
-// because the running/prefix compute spans the full partition.
-//
-// With a range kernel it is the task of one key range of the range scheme
-// (wiki Window-parallelism): Next folds the partial carries of AddCarry.
-//
-// A partial window keeps only the rows ranked at most topK. It compacts its
-// rows by `top` whenever the rows added since the last compaction reach
-// TopChunkRows and the rows it kept, so it sorts cache-sized runs and
-// materializes only the rows it keeps.
-class TWindowProcessor {
-public:
-    TWindowProcessor(
-        std::vector<TSortKey> keys,
-        std::vector<TSortColumnRef> keyColumns,
-        TSortRadixKernel kernel,
-        TKernelCompiler::TWindowRangeDispatch rangeKernel = {});
-    TWindowProcessor(
-        std::vector<TSortKey> keys,
-        std::vector<TSortColumnRef> keyColumns,
-        TSortRadixKernel kernel,
-        TKernelCompiler::TWindowTopDispatch top,
-        int64_t topK);
-
-    void Add(TRowSet& rowSet);
-    void AddCarry(TRowSet& carry);
-    void SetInstrumentation(TOperatorInstrumentation* instrumentation) {
-        Store_.SetInstrumentation(instrumentation, 0);
-    }
-
-    void Finish();
-    bool Next(TRowSet& rowSet);
-
-    static constexpr size_t TopChunkRows = 16384;
-
-private:
-    // Sorts Rows_ and keeps the rows ranked at most TopK_.
-    void Keep();
-
-    std::vector<TSortKey> Keys_;
-    std::vector<TSortColumnRef> KeyColumns_;
-    TSortRadixKernel Kernel_;
-    TKernelCompiler::TWindowRangeDispatch RangeKernel_;
-    TKernelCompiler::TWindowTopDispatch Top_;
-    int64_t TopK_ = 0;
-    // The leading rows of Rows_ that the last compaction kept.
-    size_t Kept_ = 0;
-    // False once a compaction kept most of its rows.
-    bool Compacting_ = true;
-
-    // The radix sort's scratch of the compactions, and the keys' directions.
-    std::vector<TRowId> Work_;
-    std::vector<uint32_t> Counts_;
-    std::unique_ptr<bool[]> Descs_;
-    std::unique_ptr<bool[]> NullsFirsts_;
-
-    TRowStore Store_;
-    TRowStore Carries_;
-    std::vector<TRowId> Rows_;
-    bool Emitted_ = false;
-};
 
 // One input lane of the range scheme: keeps the lane's rows, materializes every
 // k-th selected row as its part of the splitter sample, then hands the rows on.

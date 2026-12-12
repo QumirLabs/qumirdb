@@ -2232,75 +2232,6 @@ std::expected<llvm::json::Object, NQumir::TError> BuildSortStageJson(
     return stage;
 }
 
-std::expected<llvm::json::Object, NQumir::TError> BuildWindowStageJson(
-    NQdb::TWindowOperator& window,
-    const NQumir::NAst::TStructType& inputStruct,
-    const NQumir::NAst::TStructType& outputStruct,
-    const TKernelIndex& kernels,
-    NQdb::TExecStageId execStageId,
-    bool embedWasm)
-{
-    if (!embedWasm) {
-        return std::unexpected(NQumir::TError("window stage requires embedded wasm kernel"));
-    }
-
-    const auto* wasmKernel = FindKernel(
-        kernels, execStageId, "window.run.fused");
-    if (!wasmKernel) {
-        return std::unexpected(NQumir::TError("window kernel was not generated"));
-    }
-    if (!HasEntrypoint(*wasmKernel, "qdb_window_run")) {
-        return std::unexpected(NQumir::TError("window kernel failed to compile to wasm"));
-    }
-
-    std::vector<NQdb::TSortKey> sortKeys;
-    sortKeys.reserve(window.PartitionKeys().size() + window.OrderKeys().size());
-    for (const auto& partition : window.PartitionKeys()) {
-        sortKeys.push_back(NQdb::TSortKey{.Column = partition});
-    }
-    for (const auto& order : window.OrderKeys()) {
-        sortKeys.push_back(order);
-    }
-    if (sortKeys.size() != wasmKernel->Kernel->SortKeys.size()) {
-        return std::unexpected(NQumir::TError("window sort key metadata is unavailable"));
-    }
-
-    // The nullable radix needs a 257th bucket for the segregated NULL rows, as in
-    // the native window executor.
-    bool anyNullableKey = false;
-    llvm::json::Array keys;
-    for (size_t i = 0; i < wasmKernel->Kernel->SortKeys.size(); ++i) {
-        const auto& key = wasmKernel->Kernel->SortKeys[i];
-        const auto& sortKey = sortKeys[i];
-        const bool nullsFirst =
-            NQdb::EffectiveSortNulls(sortKey.Direction, sortKey.Nulls) == NQdb::ESortNulls::First;
-        anyNullableKey = anyNullableKey ||
-            NQdb::IsNullableType(inputStruct.Fields[key.Index].second);
-        keys.push_back(llvm::json::Object{
-            {"index", key.Index},
-            {"width", key.WidthBytes},
-            {"isString", key.IsString},
-            {"workSlots", key.WorkSlots},
-            {"desc", key.Desc},
-            {"nullsFirst", nullsFirst},
-        });
-    }
-
-    llvm::json::Object encoded{
-        {"entrypoints", EntrypointsJson(*wasmKernel)},
-        {"radixNullable", anyNullableKey},
-        {"partitionKeys", StringArray(window.PartitionKeys())},
-        {"sortKeys", SortKeysJson(sortKeys)},
-        {"radixKeys", std::move(keys)},
-        {"output", StructColumnsJson(outputStruct)},
-        {"input", StructColumnsJson(inputStruct)},
-    };
-    if (window.TopK()) {
-        encoded["topK"] = window.TopK()->K;
-    }
-    return encoded;
-}
-
 struct TExecPlanCodec {
     NQumir::NAst::TTypeFactory& Types;
     const NQdb::NKernel::TAnnotationContext& Annotation;
@@ -2391,6 +2322,16 @@ struct TExecPlanCodec {
         AddKernelNode(
             node, "filter", "filter " + SafeExprLine(predicate), kernelName,
             NQdb::FilterStageWords(node.KeptInputColumns),
+            *static_cast<const NQumir::NAst::TStructType*>(node.OutputType));
+    }
+
+    // A window stage of the kernel ABI (kernel/state/window.oz).
+    void AddWindowNode(const NQdb::TExecPlanNode& node)
+    {
+        const auto& window = *static_cast<const NQdb::TWindowOperator*>(node.Operator);
+        AddKernelNode(
+            node, "window", "window", "window kernel",
+            NQdb::WindowStageWords(window, Input(node, 0).OutputType, false),
             *static_cast<const NQumir::NAst::TStructType*>(node.OutputType));
     }
 
@@ -2651,25 +2592,9 @@ struct TExecPlanCodec {
                 });
                 return;
             }
-            case NQdb::EExecPlanNodeKind::Window: {
-                auto* window = const_cast<NQdb::TWindowOperator*>(
-                    static_cast<const NQdb::TWindowOperator*>(node.Operator));
-                auto* input = static_cast<const TStructType*>(
-                    Input(node, 0).OutputType);
-                auto* output = static_cast<const TStructType*>(
-                    node.OutputType);
-                auto encoded = BuildWindowStageJson(
-                    *window, *input, *output, Kernels, node.StageId,
-                    EmbedWasm);
-                if (!encoded) {
-                    Unsupported = UnsupportedExec(encoded.error().what());
-                    return;
-                }
-                encoded->insert({"kind", "window"});
-                encoded->insert({"label", "window"});
-                AddNode(node, std::move(*encoded));
+            case NQdb::EExecPlanNodeKind::Window:
+                AddWindowNode(node);
                 return;
-            }
             case NQdb::EExecPlanNodeKind::Sort:
             case NQdb::EExecPlanNodeKind::TopSort: {
                 const bool top =
