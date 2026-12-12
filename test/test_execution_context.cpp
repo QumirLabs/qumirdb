@@ -14,8 +14,11 @@
 #include <arrow/memory_pool.h>
 #include <gtest/gtest.h>
 
+#include <unistd.h>
+
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -213,6 +216,17 @@ TEST(ExecutionContext, AllocationAlignmentAndFailure) {
         ASSERT_NE(block, nullptr);
         EXPECT_EQ(reinterpret_cast<uintptr_t>(block) % alignof(std::max_align_t), 0);
         qdb_free(block);
+    }
+    // A big block starts at a page, from whichever source.
+    for (auto allocator : {EMemoryAllocator::System, EMemoryAllocator::Extent, EMemoryAllocator::Arrow}) {
+        ExecutionContext().Allocator = allocator;
+        for (int64_t size : {64 << 10, 100'000, 2 << 20}) {
+            auto* block = qdb_alloc(size);
+            ASSERT_NE(block, nullptr);
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(block) % sysconf(_SC_PAGESIZE), 0) << size;
+            std::memset(block, 1, size);
+            qdb_free(block);
+        }
     }
     EXPECT_EQ(qdb_alloc(-1), nullptr);
     EXPECT_EQ(TKernelHeap::AllocateUnowned(SIZE_MAX), nullptr);
