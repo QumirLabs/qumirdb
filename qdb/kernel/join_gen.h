@@ -225,9 +225,9 @@ NQumir::NAst::TExprPtr GenJoinMaterializeAst(
 // kernel/state/join.oz (join_init, join_update_left/right, join_stream_left/
 // right, join_finalize, join_finalize_stream; jt_materialize comes from
 // GenJoinMaterializeAst, jt_destroy from kernel/join/join_table.oz), and
-// join_create/join_execute, which forward to the library with the roles as
-// slots. Join type and key layout are compile-time constants; a role the join
-// type does not support returns false.
+// join_create/join_execute (GenStageEntriesAst) with the roles as slots. Join
+// type and key layout are compile-time constants. A role the stage never calls
+// for the join type has a null slot; one the residual rules out returns false.
 NQumir::NAst::TExprPtr GenJoinStageAst(
     NQumir::NAst::TTypeFactory& types,
     const TJoinKeyDescriptor& key,

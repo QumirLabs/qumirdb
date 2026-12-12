@@ -958,9 +958,6 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
     auto number = [&](int64_t value) -> TExprPtr {
         return Oz::TypedInt(types, value, i64Type);
     };
-    auto opIs = [&](int64_t op) -> TExprPtr {
-        return Oz::Bin(TOperator("=="), Oz::Ident("op"), number(op));
-    };
     auto boolReturn = [&](bool value) -> TExprPtr {
         return Oz::Return(Oz::Bool(types, value));
     };
@@ -1179,6 +1176,7 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
         return Oz::Block(std::move(stmts));
     };
 
+    // Null for an inner join, which finalizes nothing.
     auto finalize = [&]() -> TExprPtr {
         // Key existence cannot identify unmatched rows after a residual rejected
         // all candidate pairs. LEFT/RIGHT and SEMI/ANTI joins must use marked
@@ -1225,15 +1223,16 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
         if (type == EJoinType::Full) {
             return fullOuterFinalize();
         }
-        return boolReturn(true);
+        return nullptr;
     };
 
     // A streaming LEFT/RIGHT join builds its preserved side, a streaming
     // SEMI/ANTI join its left side; the stream probe marks the build rows it
     // matches. This emits the unmarked rows, or the marked ones of a SEMI join.
+    // Null for INNER, which marks no rows, and FULL, which never streams.
     auto finalizeStream = [&]() -> TExprPtr {
         if (type != EJoinType::Left && type != EJoinType::Right && !isSemiAnti) {
-            return boolReturn(false);
+            return nullptr;
         }
         const bool buildIsLeft = type != EJoinType::Right;
         return Oz::Return(
@@ -1249,7 +1248,14 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
 
     using namespace NQumir::NAst::NLiterals;
 
-    // The roles of kernel/state/join.oz, the slots join_create passes it.
+    // The roles of kernel/state/join.oz and the slots it gets them through, in
+    // the order of qdb_join_create. A role the library never calls for the join
+    // type has a null slot.
+    std::vector<TExprPtr> program;
+    std::vector<TExprPtr> slots;
+    auto fnptrTo = [](const char* name) {
+        return Oz::Unary("fnptr"_op, Oz::Ident(name));
+    };
     auto storeOrStream = [&](const char* name, TExprPtr value) {
         Oz::TFunBuilder role(name);
         role.Param("left", hashTableRefType)
@@ -1264,9 +1270,15 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
             .Param("right_key_columns", ptrI64Type)
             .Return(boolType)
             .Stmt(Oz::Return(std::move(value)));
-        return std::move(role).Build();
+        program.push_back(std::move(role).Build());
+        slots.push_back(fnptrTo(name));
     };
     auto finish = [&](const char* name, TExprPtr body) {
+        if (!body) {
+            slots.push_back(Oz::NullPtr(types, types.MakePointer(types.MakeFunction(
+                {hashTableRefType, hashTableRefType, pairBufferRefType}, boolType))));
+            return;
+        }
         Oz::TFunBuilder role(name);
         role.Param("left", hashTableRefType)
             .Param("right", hashTableRefType)
@@ -1274,7 +1286,8 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
             .Return(boolType)
             .Stmt(std::move(body))
             .Stmt(boolReturn(false));
-        return std::move(role).Build();
+        program.push_back(std::move(role).Build());
+        slots.push_back(fnptrTo(name));
     };
     Oz::TFunBuilder init("join_init");
     init.Param("left", hashTableRefType)
@@ -1286,38 +1299,20 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
             Oz::Call("jt_init", {Oz::Ident("left"), Oz::Ident("capacity"), number(keySize)}),
             Oz::Call("jt_init", {Oz::Ident("right"), Oz::Ident("capacity"), number(keySize)}))));
 
-    auto paramsType = types.MakePointer(QumirDbNamedType(types, "KernelParams"));
-    auto ptrU8Type = types.MakePointer(types.MakeInteger(TIntegerType::U8));
-    Oz::TFunBuilder create("join_create");
-    std::vector<TExprPtr> slots{Oz::Ident("params")};
-    for (const auto* slot : {"join_init", "join_update_left", "join_update_right", "join_stream_left",
-             "join_stream_right", "join_finalize", "join_finalize_stream", "jt_materialize", "jt_destroy"})
-    {
-        slots.push_back(Oz::Unary("fnptr"_op, Oz::Ident(slot)));
+    program.push_back(std::move(init).Build());
+    slots.push_back(fnptrTo("join_init"));
+    storeOrStream("join_update_left", processLeft());
+    storeOrStream("join_update_right", updateRight());
+    storeOrStream("join_stream_left", streamLeft());
+    storeOrStream("join_stream_right", streamRight());
+    finish("join_finalize", finalize());
+    finish("join_finalize_stream", finalizeStream());
+    slots.push_back(fnptrTo("jt_materialize"));
+    slots.push_back(fnptrTo("jt_destroy"));
+    for (auto& entry : GenStageEntriesAst(types, "join", std::move(slots))) {
+        program.push_back(std::move(entry));
     }
-    create.Param("params", paramsType)
-        .Return(ptrU8Type)
-        .Stmt(Oz::Return(Oz::Call("qdb_join_create", std::move(slots))));
-    Oz::TFunBuilder execute("join_execute");
-    execute.Param("state", ptrU8Type)
-        .Param("port", i64Type)
-        .Param("input", rowSetPtrType)
-        .Param("output", rowSetRefType)
-        .Return(i64Type)
-        .Stmt(Oz::Return(Oz::Call("qdb_join_execute", {
-            Oz::Ident("state"), Oz::Ident("port"), Oz::Ident("input"), Oz::Ident("output")})));
-
-    return Oz::Block({
-        std::move(init).Build(),
-        storeOrStream("join_update_left", processLeft()),
-        storeOrStream("join_update_right", updateRight()),
-        storeOrStream("join_stream_left", streamLeft()),
-        storeOrStream("join_stream_right", streamRight()),
-        finish("join_finalize", finalize()),
-        finish("join_finalize_stream", finalizeStream()),
-        std::move(create).Build(),
-        std::move(execute).Build(),
-    });
+    return Oz::Block(std::move(program));
 }
 
 NQumir::NAst::TExprPtr GenCrossJoinDispatchAst(

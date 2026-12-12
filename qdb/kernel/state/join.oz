@@ -10,7 +10,8 @@
   ;; inputs end (unmatched rows of an outer join, the left rows of a SEMI/ANTI
   ;; join); FinalizeStream emits the build rows a stream marked or left unmarked;
   ;; Materialize gathers the output rows of the pairs the other roles emit;
-  ;; Destroy frees a side's table.
+  ;; Destroy frees a side's table. Finalize is null for an inner join, and
+  ;; FinalizeStream for an inner and a FULL one, which never call them.
   ;;
   ;; Its words (KernelParams.Words): the kind (0 inner, 1 LEFT/RIGHT/FULL,
   ;; 2 LEFT SEMI/ANTI), the build side (0 none: the adaptive symmetric build,
