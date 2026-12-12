@@ -260,6 +260,27 @@ std::vector<std::pair<int64_t, int64_t>> RunJoin(TProcessor& processor)
     return pairs;
 }
 
+// Runs the inner join stage on `slot` over the batches of RunJoin.
+std::vector<std::pair<int64_t, int64_t>> RunJoinStage(
+    const std::shared_ptr<TKernelSlot>& slot, const TJoinKernelMeta& meta)
+{
+    TKeyValueBatch left{.Keys = {1, 2, 1}, .Values = {10, 20, 30}};
+    TKeyValueBatch right{.Keys = {1, 1, 3}, .Values = {100, 200, 300}};
+    auto outputs = NTest::RunKernelTask(slot, JoinStageWords(meta, EJoinType::Inner, EJoinBuildSide::Auto),
+        {{left.RowSet()}, {right.RowSet()}});
+    std::vector<std::pair<int64_t, int64_t>> pairs;
+    for (auto& out : outputs) {
+        const auto* lv = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
+        const auto* rv = reinterpret_cast<const int64_t*>(out.Columns[3].Data);
+        for (int64_t row = 0; row < out.RowCount; ++row) {
+            pairs.emplace_back(lv[row], rv[row]);
+        }
+        Release(&out);
+    }
+    std::ranges::sort(pairs);
+    return pairs;
+}
+
 const std::vector<std::pair<int64_t, int64_t>> ExpectedJoinPairs =
     {{10, 100}, {10, 200}, {30, 100}, {30, 200}};
 
@@ -586,8 +607,8 @@ TEST(KernelImage, DefaultLinkWritesNoPerfJitdump)
 TEST(KernelImage, JoinBindsFromImageSlot)
 {
     TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    TInnerJoinProcessor expectedProcessor(jit.CompileJoin(JoinSpec()));
-    const auto expected = RunJoin(expectedProcessor);
+    const auto bound = jit.CompileJoin(JoinSpec());
+    const auto expected = RunJoinStage(bound.Slot, bound);
 
     std::vector<TGeneratedKernel> kernels;
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
@@ -598,8 +619,7 @@ TEST(KernelImage, JoinBindsFromImageSlot)
     EXPECT_EQ(kernels[join.Kernel].Slot, join.Slot);
 
     auto slots = LoadImageSlots(kernels);
-    TInnerJoinProcessor processor(BindJoinKernels(slots[join.Kernel], join));
-    EXPECT_EQ(RunJoin(processor), expected);
+    EXPECT_EQ(RunJoinStage(slots[join.Kernel], join), expected);
     EXPECT_EQ(expected, ExpectedJoinPairs);
 }
 

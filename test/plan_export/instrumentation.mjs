@@ -45,8 +45,8 @@ async function stringPayload(context) {
 }
 
 async function residualSemiJoin(context) {
-  const { stages } = await run(context, 'operators/semi_join_residual');
-  const join = stageOf(stages, 'join');
+  const { stages, nodes } = await run(context, 'operators/semi_join_residual');
+  const join = kernelOf(stages, nodes, 'join');
   assert.equal(join.rows_out, 2);
   assert.ok(join.hash_memory_peak_bytes > 0);
   assert.equal(join.retained_input_bytes, 0);
@@ -56,8 +56,10 @@ async function residualSemiJoin(context) {
 // Unmatched preserved rows are counted as join output; retained inputs are
 // released once the join has drained.
 async function outerJoin(context, name, mode) {
-  const { rows, stages } = await run(context, `operators/${name}`, SCHEDULER_PRESETS[mode]);
-  const joins = stages.filter(stage => stage.kind === 'join');
+  const { rows, stages, nodes } = await run(context, `operators/${name}`, SCHEDULER_PRESETS[mode]);
+  const ids = new Set(nodes.filter(node => node.kind === 'kernel' && node.label.startsWith('join '))
+    .map(node => node.stageId ?? node.id));
+  const joins = stages.filter(stage => ids.has(stage.stage_id));
   assert.ok(joins.length > 0);
   assert.equal(joins.reduce((sum, stage) => sum + stage.rows_out, 0), rows);
   assert.ok(joins.some(stage => stage.hash_memory_peak_bytes > 0));
@@ -88,8 +90,8 @@ const OPERATORS = {
     assert.equal(aggregate.materialized_bytes, 64);
     return 5;
   },
-  join(stages) {
-    const join = stageOf(stages, 'join');
+  join(stages, nodes) {
+    const join = kernelOf(stages, nodes, 'join');
     assert.equal(join.rows_in, 7);
     assert.equal(join.rows_out, 2);
     assert.equal(join.retained_input_bytes, 0);

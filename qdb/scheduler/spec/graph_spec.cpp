@@ -528,9 +528,14 @@ std::unique_ptr<ITask> MakeNodeTask(
         } else if constexpr (std::is_same_v<TNode, THashShuffleNode>) {
             return MakeHashShuffleTask(node, connections, context);
         } else if constexpr (std::is_same_v<TNode, THashJoinNode>) {
-            return MakeJoinTask<NLowering::TSchedulerInnerJoinState>(
-                node, connections, BindJoinKernels(SlotAt(context, node.Kernels.Kernel), node.Kernels),
-                node.JoinType, node.BuildSide);
+            auto code = std::make_shared<TKernelCode>(TKernelCode{
+                .Slot = SlotAt(context, node.Kernels.Kernel),
+                .Runtime = context.Runtime,
+                .Words = JoinStageWords(node.Kernels, node.JoinType, node.BuildSide),
+            });
+            return std::make_unique<TKernelTask>(std::move(code),
+                std::vector{InputPort(connections, node.Left), InputPort(connections, node.Right)},
+                OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TRowJoinNode>) {
             const auto& kernels = node.Kernels;
             return MakeJoinTask<NLowering::TSchedulerRowJoinState>(

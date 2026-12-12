@@ -5,8 +5,11 @@
 #include <qdb/kernel/execution_context.h>
 #include <qdb/kernel/generated.h>
 #include <qdb/modules/qumirdb_runtime.h>
+#include <qdb/scheduler/connections/local.h>
+#include <qdb/scheduler/tasks/runtime_adapter.h>
 
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -44,6 +47,51 @@ inline std::vector<uint8_t> FilterSelection(const TGeneratedKernel& kernel, TRow
     std::vector<uint8_t> selection(output.Selection, output.Selection + output.RowCount);
     Release(&output);
     return selection;
+}
+
+// Runs a stage kernel over whole inputs as the scheduler does: TKernelTask
+// feeds the port the kernel asks for. Returns the outputs; Release frees them.
+inline std::vector<TRowSet> RunKernelTask(
+    const std::shared_ptr<TKernelSlot>& slot,
+    std::vector<int64_t> words,
+    std::vector<std::vector<TRowSet>> inputs)
+{
+    using namespace NScheduler;
+    // The query's heap, which holds the kernel's state.
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
+    std::vector<std::unique_ptr<TOneToOneConnection>> connections;
+    std::vector<TInputPort> ports;
+    for (auto& batches : inputs) {
+        auto& connection = connections.emplace_back(
+            std::make_unique<TOneToOneConnection>(batches.size() + 1));
+        for (auto& batch : batches) {
+            if (!connection->Push(0, std::move(batch))) {
+                throw std::logic_error("stage input does not fit its connection");
+            }
+        }
+        connection->Finish(0);
+        ports.push_back(TInputPort{.Connection = connection.get()});
+    }
+    TOneToOneConnection output(1);
+    TKernelTask task(
+        std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = std::move(words)}),
+        std::move(ports),
+        TOutputPort{.Connection = &output});
+    std::vector<TRowSet> outputs;
+    for (;;) {
+        const auto result = task.Execute();
+        TRowSet batch;
+        while (output.Fetch(0, batch) == EFetchResult::OK) {
+            outputs.push_back(batch);
+        }
+        if (result == ETaskResult::FINISHED) {
+            return outputs;
+        }
+        if (result == ETaskResult::NEED_DATA) {
+            throw std::logic_error("stage kernel waits for input after its end");
+        }
+    }
 }
 
 } // namespace NQdb::NTest

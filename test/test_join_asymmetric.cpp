@@ -19,6 +19,8 @@
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/passes/runtime_filters.h>
 #include <qdb/plan/passes/typing.h>
+#include <qdb/scheduler/connections/local.h>
+#include <qdb/scheduler/tasks/runtime_adapter.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 #include <qumir/parser/type.h>
@@ -28,6 +30,7 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -36,6 +39,7 @@
 #include <vector>
 
 using namespace NQdb;
+using namespace NQdb::NScheduler;
 using namespace NQumir::NAst;
 using namespace NQumir::NAst::NLiterals;
 
@@ -63,6 +67,76 @@ TJoinKernels CompileJoin(TKernelCompiler& compiler,
         static_cast<const TStructType&>(*rightType),
         {{"lk", "rk", nullsEqual}}, type, nullptr);
     return compiler.CompileJoin(spec);
+}
+
+using TFetch = std::function<EJoinFetchResult(TRowSet&)>;
+
+// An input that pulls the next batch of its source when the task fetches it.
+class TPullConnection final : public TOneToOneConnection {
+public:
+    TPullConnection(const TFetch& source, int port, std::vector<int>* asked)
+        : Source_(source)
+        , Port_(port)
+        , Asked_(asked)
+    {}
+
+    EFetchResult Fetch(size_t, TRowSet& rowSet) override {
+        const auto fetched = Source_(rowSet);
+        if (fetched == EJoinFetchResult::NO_DATA) {
+            return EFetchResult::NO_DATA;
+        }
+        if (Asked_) {
+            Asked_->push_back(Port_);
+        }
+        return fetched == EJoinFetchResult::OK ? EFetchResult::OK : EFetchResult::FINISHED;
+    }
+
+private:
+    const TFetch& Source_;
+    int Port_;
+    std::vector<int>* Asked_;
+};
+
+// Runs the join stage as the scheduler does, handing it a batch of an input
+// only when it fetches that input. `asked` gets the inputs in the order it
+// reads them, end included; `afterCall` runs after every task call.
+std::vector<TRowSet> RunJoinStage(
+    const TJoinKernels& kernels, EJoinType type, EJoinBuildSide buildSide,
+    const TFetch& left, const TFetch& right,
+    std::vector<int>* asked = nullptr,
+    const std::function<void()>& afterCall = {})
+{
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
+    TPullConnection leftInput(left, 0, asked);
+    TPullConnection rightInput(right, 1, asked);
+    TOneToOneConnection output(1);
+    TKernelTask task(
+        std::make_shared<TKernelCode>(TKernelCode{
+            .Slot = kernels.Slot, .Words = JoinStageWords(kernels, type, buildSide)}),
+        {TInputPort{.Connection = &leftInput}, TInputPort{.Connection = &rightInput}},
+        TOutputPort{.Connection = &output});
+    std::vector<TRowSet> outputs;
+    for (;;) {
+        const auto result = task.Execute();
+        if (afterCall) {
+            afterCall();
+        }
+        TRowSet batch;
+        while (output.Fetch(0, batch) == EFetchResult::OK) {
+            outputs.push_back(batch);
+        }
+        if (result == ETaskResult::FINISHED) {
+            return outputs;
+        }
+    }
+}
+
+// The build input is read whole, its end included, before the other one.
+void ExpectBuildReadFirst(const std::vector<int>& asked, EJoinBuildSide buildSide) {
+    const int build = buildSide == EJoinBuildSide::Right ? 1 : 0;
+    EXPECT_TRUE(std::ranges::is_sorted(asked, {}, [build](int port) { return port != build; }))
+        << "the other input was read during the build";
 }
 
 struct TOut2 {
@@ -119,26 +193,6 @@ std::vector<TOut2> RunSemiAnti(
         rcols1[0].Mask = &invalid;
     }
 
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    std::optional<TInnerJoinProcessor> symmetric;
-    std::optional<TRowJoinProcessor> row;
-    if (plan.RowTable) {
-        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
-            static_cast<const TStructType&>(*leftType),
-            static_cast<const TStructType&>(*rightType),
-            {{"lk", "rk", nullsEqual}}, type, nullptr);
-        row.emplace(
-            compiler.CompileRowJoin(spec, buildSide == EJoinBuildSide::Left),
-            buildSide,
-            /*probeHoldBytes=*/0);
-    } else {
-        symmetric.emplace(
-            CompileJoin(compiler, leftType, rightType, type, nullsEqual), type, buildSide);
-    }
-    auto requiredInputSide = [&] {
-        return row ? row->RequiredInputSide() : symmetric->RequiredInputSide();
-    };
-
     int leftFetches = 0;
     int rightFetches = 0;
     int rightIndex = 0;
@@ -156,22 +210,43 @@ std::vector<TOut2> RunSemiAnti(
         return EJoinFetchResult::FINISHED;
     };
 
+    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    std::vector<TRowSet> outputs;
+    if (plan.RowTable) {
+        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
+            static_cast<const TStructType&>(*leftType),
+            static_cast<const TStructType&>(*rightType),
+            {{"lk", "rk", nullsEqual}}, type, nullptr);
+        TRowJoinProcessor row(
+            compiler.CompileRowJoin(spec, buildSide == EJoinBuildSide::Left),
+            buildSide,
+            /*probeHoldBytes=*/0);
+        TRowSet out{};
+        for (;;) {
+            if (buildSide == EJoinBuildSide::Right &&
+                row.RequiredInputSide() == EJoinBuildSide::Right) {
+                EXPECT_EQ(leftFetches, 0) << "left streamed before the right was built";
+            }
+            if (buildSide == EJoinBuildSide::Left &&
+                row.RequiredInputSide() == EJoinBuildSide::Left) {
+                EXPECT_EQ(rightFetches, 0) << "right streamed before the left was built";
+            }
+            auto result = row.Process(left, right, out);
+            if (result == EJoinProcessorResult::NEED_DATA) continue;
+            if (result == EJoinProcessorResult::FINISHED) break;
+            outputs.push_back(out);
+        }
+    } else {
+        std::vector<int> asked;
+        outputs = RunJoinStage(CompileJoin(compiler, leftType, rightType, type, nullsEqual),
+            type, buildSide, left, right, &asked);
+        if (buildSide != EJoinBuildSide::Auto) {
+            ExpectBuildReadFirst(asked, buildSide);
+        }
+    }
+
     std::vector<TOut2> got;
-    TRowSet out{};
-    for (;;) {
-        if (buildSide == EJoinBuildSide::Right &&
-            requiredInputSide() == EJoinBuildSide::Right) {
-            EXPECT_EQ(leftFetches, 0) << "left streamed before the right was built";
-        }
-        if (buildSide == EJoinBuildSide::Left &&
-            requiredInputSide() == EJoinBuildSide::Left) {
-            EXPECT_EQ(rightFetches, 0) << "right streamed before the left was built";
-        }
-        auto result = row
-            ? row->Process(left, right, out)
-            : symmetric->Process(left, right, out);
-        if (result == EJoinProcessorResult::NEED_DATA) continue;
-        if (result == EJoinProcessorResult::FINISHED) break;
+    for (auto& out : outputs) {
         EXPECT_EQ(out.ColumnCount, 2) << "semi/anti emits left columns only";
         const auto* c0 = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
         const auto* c1 = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
@@ -197,9 +272,8 @@ std::vector<TOut2> ExpectedSemiAnti(EJoinType type) {
     return e;
 }
 
-// Drives a processor with a one-batch build side and a two-batch probe side.
-// Asserts the probe is never fetched while RequiredInputSide reports the build
-// side, then returns the collected inner-join rows.
+// Runs the stage with a one-batch build side and a two-batch probe side, which
+// it reads only after the whole build side; returns the inner-join rows.
 std::vector<TOut4> RunAsymmetric(EJoinBuildSide buildSide) {
     std::vector<int64_t> lk = {1, 2, 1}, lv = {10, 20, 30};
     std::vector<int64_t> rk0 = {1, 1}, rv0 = {100, 200};
@@ -214,45 +288,24 @@ std::vector<TOut4> RunAsymmetric(EJoinBuildSide buildSide) {
 
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
     auto kernels = CompileJoin(compiler, leftType, rightType, EJoinType::Inner);
-    TInnerJoinProcessor processor(std::move(kernels), EJoinType::Inner, buildSide);
 
-    // Build side = single batch; probe side = two batches. Which physical input
-    // is which depends on buildSide; the probe is the opposite of the build.
-    const bool buildIsRight = buildSide == EJoinBuildSide::Right;
-    int rightFetches = 0;
-    int leftFetches = 0;
     int rightIndex = 0;
     int leftIndex = 0;
-
     auto right = [&](TRowSet& rowSet) {
-        ++rightFetches;
         if (rightIndex == 0) { rowSet = rightBatch0; ++rightIndex; return EJoinFetchResult::OK; }
         if (rightIndex == 1) { rowSet = rightBatch1; ++rightIndex; return EJoinFetchResult::OK; }
         return EJoinFetchResult::FINISHED;
     };
     auto left = [&](TRowSet& rowSet) {
-        ++leftFetches;
         if (leftIndex == 0) { rowSet = leftBatch; ++leftIndex; return EJoinFetchResult::OK; }
         return EJoinFetchResult::FINISHED;
     };
 
+    std::vector<int> asked;
+    auto outputs = RunJoinStage(kernels, EJoinType::Inner, buildSide, left, right, &asked);
+    ExpectBuildReadFirst(asked, buildSide);
     std::vector<TOut4> got;
-    TRowSet out{};
-    for (;;) {
-        // Before each step, the side not yet requested must not have been pulled.
-        switch (processor.RequiredInputSide()) {
-            case EJoinBuildSide::Left:
-                if (!buildIsRight) EXPECT_EQ(rightFetches, 0) << "probe pulled while building";
-                break;
-            case EJoinBuildSide::Right:
-                if (buildIsRight) EXPECT_EQ(leftFetches, 0) << "probe pulled while building";
-                break;
-            case EJoinBuildSide::Auto:
-                break;
-        }
-        auto result = processor.Process(left, right, out);
-        if (result == EJoinProcessorResult::NEED_DATA) continue;
-        if (result == EJoinProcessorResult::FINISHED) break;
+    for (auto& out : outputs) {
         const auto* c0 = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
         const auto* c1 = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
         const auto* c2 = reinterpret_cast<const int64_t*>(out.Columns[2].Data);
@@ -1067,15 +1120,6 @@ TEST_P(SemiAntiOrientation, ResidualDecidesEachPair) {
             KeyValBatch(rk0.data(), rv0.data(), 2, rcols0),
             KeyValBatch(rk1.data(), rv1.data(), 3, rcols1),
         };
-        std::optional<TInnerJoinProcessor> symmetric;
-        std::optional<TRowJoinProcessor> row;
-        if (plan.RowTable) {
-            row.emplace(compiler.CompileRowJoin(spec, plan.BuildSide == EJoinBuildSide::Left),
-                plan.BuildSide, /*probeHoldBytes=*/0);
-        } else {
-            symmetric.emplace(compiler.CompileJoin(spec), type, plan.BuildSide);
-        }
-
         auto fetch = [](std::deque<TRowSet>& batches) {
             return [&batches](TRowSet& rowSet) {
                 if (batches.empty()) {
@@ -1086,20 +1130,28 @@ TEST_P(SemiAntiOrientation, ResidualDecidesEachPair) {
                 return EJoinFetchResult::OK;
             };
         };
-        TInnerJoinProcessor::TFetch left = fetch(leftBatches);
-        TInnerJoinProcessor::TFetch right = fetch(rightBatches);
+        TFetch left = fetch(leftBatches);
+        TFetch right = fetch(rightBatches);
+        std::vector<TRowSet> outputs;
+        if (plan.RowTable) {
+            TRowJoinProcessor row(compiler.CompileRowJoin(spec, plan.BuildSide == EJoinBuildSide::Left),
+                plan.BuildSide, /*probeHoldBytes=*/0);
+            TRowSet out{};
+            for (;;) {
+                auto result = row.Process(left, right, out);
+                if (result == EJoinProcessorResult::NEED_DATA) {
+                    continue;
+                }
+                if (result == EJoinProcessorResult::FINISHED) {
+                    break;
+                }
+                outputs.push_back(out);
+            }
+        } else {
+            outputs = RunJoinStage(compiler.CompileJoin(spec), type, plan.BuildSide, left, right);
+        }
         std::vector<TOut2> got;
-        TRowSet out{};
-        for (;;) {
-            auto result = row
-                ? row->Process(left, right, out)
-                : symmetric->Process(left, right, out);
-            if (result == EJoinProcessorResult::NEED_DATA) {
-                continue;
-            }
-            if (result == EJoinProcessorResult::FINISHED) {
-                break;
-            }
+        for (auto& out : outputs) {
             const auto* c0 = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
             const auto* c1 = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
             for (int64_t i = 0; i < out.RowCount; ++i) {
@@ -1415,7 +1467,7 @@ private:
 };
 
 // LEFT/RIGHT joins of (lk, lv) with (rk, rv) on nullable lk = rk, run directly
-// on the join processor.
+// on the join stage.
 class OuterStreamJoin : public testing::Test {
 protected:
     TJoinKernels Compile(EJoinType type, const TExprPtr& residual = nullptr) {
@@ -1446,20 +1498,12 @@ protected:
         TSideInput& left, TSideInput& right,
         const TExprPtr& residual = nullptr)
     {
-        TInnerJoinProcessor processor(Compile(type, residual), type, buildSide);
         auto fetchLeft = [&](TRowSet& rowSet) { return left.Fetch(rowSet); };
         auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
         std::vector<TOuterRow> rows;
-        TRowSet out{};
-        for (;;) {
-            auto result = processor.Process(fetchLeft, fetchRight, out);
-            if (result == EJoinProcessorResult::FINISHED) {
-                break;
-            }
-            if (result == EJoinProcessorResult::OK) {
-                AppendRows(out, rows);
-                Release(&out);
-            }
+        for (auto& out : RunJoinStage(Compile(type, residual), type, buildSide, fetchLeft, fetchRight)) {
+            AppendRows(out, rows);
+            Release(&out);
         }
         return Sorted(std::move(rows));
     }
@@ -1615,44 +1659,39 @@ TEST_F(OuterStreamJoin, EmitsUnmatchedRowsInBatchesFromLiveBuildRows) {
 
     int64_t matched = 0;
     std::vector<int64_t> unmatchedKeys;
-    {
-        TInnerJoinProcessor processor(
-            Compile(EJoinType::Left), EJoinType::Left, EJoinBuildSide::Left);
-        auto fetchLeft = [&](TRowSet& rowSet) { return left.Fetch(rowSet); };
-        auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
-        TRowSet out{};
-        for (;;) {
-            if (processor.RequiredInputSide() == EJoinBuildSide::Left) {
-                EXPECT_EQ(right.Fetched(), 0u) << "probe read during the build";
-            }
-            auto result = processor.Process(fetchLeft, fetchRight, out);
-            EXPECT_EQ(right.Released(), right.Fetched())
-                << "a probe batch outlived its stream call";
-            EXPECT_EQ(left.Released(), 0u);
-            if (result == EJoinProcessorResult::FINISHED) {
-                break;
-            }
-            if (result != EJoinProcessorResult::OK) {
-                continue;
-            }
-            EXPECT_LE(out.RowCount, JoinOutputBatchRows);
-            std::vector<TOuterRow> rows;
-            AppendRows(out, rows);
-            Release(&out);
-            for (const auto& row : rows) {
-                ASSERT_TRUE(row.Lk.has_value());
-                EXPECT_EQ(row.Lv, *row.Lk * 10);
-                if (row.Rk) {
-                    ++matched;
-                } else {
-                    unmatchedKeys.push_back(*row.Lk);
-                }
+    auto fetchLeft = [&](TRowSet& rowSet) { return left.Fetch(rowSet); };
+    auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
+    std::vector<int> asked;
+    std::vector<size_t> buildReleased;
+    auto outputs = RunJoinStage(Compile(EJoinType::Left), EJoinType::Left, EJoinBuildSide::Left,
+        fetchLeft, fetchRight, &asked, [&] {
+            EXPECT_EQ(right.Released(), right.Fetched()) << "a probe batch outlived its stream call";
+            buildReleased.push_back(left.Released());
+        });
+    ExpectBuildReadFirst(asked, EJoinBuildSide::Left);
+    EXPECT_EQ(left.Fetched(), 3u);
+    EXPECT_EQ(right.Fetched(), 2u);
+    // The build batches stay until the call that emits the last unmatched row.
+    ASSERT_FALSE(buildReleased.empty());
+    EXPECT_EQ(buildReleased.back(), 3u);
+    buildReleased.pop_back();
+    EXPECT_EQ(std::ranges::count(buildReleased, 0u), std::ssize(buildReleased));
+    EXPECT_GT(outputs.size(), 3u);
+    for (auto& out : outputs) {
+        EXPECT_LE(out.RowCount, JoinOutputBatchRows);
+        std::vector<TOuterRow> rows;
+        AppendRows(out, rows);
+        Release(&out);
+        for (const auto& row : rows) {
+            ASSERT_TRUE(row.Lk.has_value());
+            EXPECT_EQ(row.Lv, *row.Lk * 10);
+            if (row.Rk) {
+                ++matched;
+            } else {
+                unmatchedKeys.push_back(*row.Lk);
             }
         }
-        EXPECT_EQ(left.Fetched(), 3u);
-        EXPECT_EQ(right.Fetched(), 2u);
     }
-    EXPECT_EQ(left.Released(), 3u);
 
     EXPECT_EQ(matched, 3);
     std::sort(unmatchedKeys.begin(), unmatchedKeys.end());
@@ -1663,8 +1702,8 @@ TEST_F(OuterStreamJoin, EmitsUnmatchedRowsInBatchesFromLiveBuildRows) {
     EXPECT_EQ(unmatchedKeys, expectedUnmatched);
 }
 
-// This processor streams an outer join only against its preserved side; any
-// other request runs the general path and still returns the right rows.
+// The stage streams an outer join only against its preserved side; any other
+// build side runs the general path and still returns the right rows.
 TEST_F(OuterStreamJoin, NonPreservedBuildSideFallsBackToGeneralPath) {
     const TSideRows left = {{{1, 10}, {2, 20}}};
     const TSideRows right = {{{2, 200}, {3, 300}}};

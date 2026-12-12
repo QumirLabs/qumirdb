@@ -2,6 +2,7 @@
 
 #include <qdb/io/rowset_ops.h>
 #include <qdb/io/value_type.h>
+#include <qdb/plan/ops/join_type.h>
 #include <qdb/plan/ops/sort_key.h>
 
 #include <cstddef>
@@ -298,8 +299,7 @@ struct TJoinHashPlanData {
 // The input a join builds its table on; Auto builds both adaptively.
 enum class EJoinBuildSide { Auto, Left, Right };
 
-// The plain data of compiled hash join kernels (TJoinKernels without its
-// callables), so BindJoinKernels can rebind them from their slot.
+// The plain data of a compiled hash join stage (TJoinKernels without its slot).
 struct TJoinKernelMeta {
     std::vector<int64_t> LeftKeyColumns;
     std::vector<int64_t> RightKeyColumns;
@@ -313,6 +313,33 @@ struct TJoinKernelMeta {
         v(self.Kernel);
     }
 };
+
+// The words of a hash join stage (KernelParams.Words, kernel/state/join.oz): its
+// kind (0 inner, 1 LEFT/RIGHT/FULL, 2 LEFT SEMI/ANTI), its build side (0 none,
+// 1 left, 2 right), the key count, then the left and the right key columns. An
+// outer join streams only against its preserved side, whose matched marks give
+// the unmatched rows: one that builds its null-supplying side, which the row
+// join table serves, and FULL take the symmetric build here.
+inline std::vector<int64_t> JoinStageWords(
+    const TJoinKernelMeta& kernels, EJoinType type, EJoinBuildSide buildSide)
+{
+    int64_t kind = 0;
+    if (type == EJoinType::Left || type == EJoinType::Right || type == EJoinType::Full) {
+        kind = 1;
+    } else if (type == EJoinType::LeftSemi || type == EJoinType::LeftAnti) {
+        kind = 2;
+    }
+    int64_t build = 0;
+    if (buildSide == EJoinBuildSide::Left && type != EJoinType::Right && type != EJoinType::Full) {
+        build = 1;
+    } else if (buildSide == EJoinBuildSide::Right && type != EJoinType::Left && type != EJoinType::Full) {
+        build = 2;
+    }
+    std::vector<int64_t> words{kind, build, static_cast<int64_t>(kernels.LeftKeyColumns.size())};
+    words.insert(words.end(), kernels.LeftKeyColumns.begin(), kernels.LeftKeyColumns.end());
+    words.insert(words.end(), kernels.RightKeyColumns.begin(), kernels.RightKeyColumns.end());
+    return words;
+}
 
 // The plain data of compiled row join kernels (TRowJoinKernels without its
 // callables), so BindRowJoinKernels can rebind them from their slots.

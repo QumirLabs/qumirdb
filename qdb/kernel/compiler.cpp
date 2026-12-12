@@ -251,7 +251,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // indices count from 0.
 // qdb_rowset_init nulls the buffers of the owner record until qdb_rowset_own sets them.
 // filter.oz decodes its words once, at create (FilterState.Kept, Indices).
-constexpr const char* KernelLibVersion = "82";
+// state/join.oz drives the hash join; join_mark.oz goes.
+constexpr const char* KernelLibVersion = "84";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -2845,12 +2846,6 @@ TJoinKernels TKernelCompiler::CompileJoin(
     const auto [leftType, rightType] = JoinInputTypes(spec, "CompileJoin");
     const auto keys = JoinKeysOf(spec);
 
-    // A mark join with a residual needs the marker of a correlated IN, which
-    // belongs to general unnesting.
-    if (!spec.Expressions.empty() && spec.JoinType == EJoinType::LeftMark) {
-        throw NQumir::TError(
-            "CompileJoin: residual filter is not yet supported for this join type");
-    }
     const auto residual = PrepareJoinResidual(types, spec, Annotation_, "CompileJoin");
 
     if (Diagnostics_) {
@@ -3362,29 +3357,13 @@ TJoinKernels TKernelCompiler::CompileJoin(
     const bool isSemiAnti = (type == EJoinType::LeftSemi || type == EJoinType::LeftAnti);
     const bool isOuter =
         (type == EJoinType::Left || type == EJoinType::Right || type == EJoinType::Full);
-    const bool isMark = type == EJoinType::LeftMark;
-    if (!isSemiAnti && !isOuter && !isMark && type != EJoinType::Inner) {
+    if (!isSemiAnti && !isOuter && type != EJoinType::Inner) {
         throw NQumir::TError(
-            "CompileJoin: only Inner, Left, Right, Full, LeftSemi, LeftAnti, and LeftMark join types are supported");
+            "CompileJoin: only Inner, Left, Right, Full, LeftSemi, and LeftAnti join types are supported");
     }
 
     // Unified key descriptor (reuses the aggregation key machinery).
     auto keyDesc = JoinKeyDescriptorOf(types, leftType, rightType, keys);
-    if (isMark) {
-        // IN compares with SQL equality.
-        if (std::ranges::any_of(keys, [](const auto& key) { return key.NullsEqual; })) {
-            throw NQumir::TError("CompileJoin: left_mark join does not support NULL-safe keys");
-        }
-        // With several components a NULL makes the row comparison unknown only
-        // against right rows that match the other components, which the single
-        // NULL group of the right key set cannot tell.
-        const bool nullableKey = std::ranges::any_of(
-            keyDesc.Fields, [](const auto& field) { return field.IsNullable; });
-        if (nullableKey && keyDesc.Fields.size() > 1) {
-            throw NQumir::TError(
-                "CompileJoin: left_mark join does not support a nullable multi-column key");
-        }
-    }
     TJoinKernelMeta kernels;
     kernels.LeftKeyColumns.reserve(keyDesc.Fields.size());
     kernels.RightKeyColumns.reserve(keyDesc.Fields.size());
@@ -3417,7 +3396,7 @@ TJoinKernels TKernelCompiler::CompileJoin(
         // (rh_hash / rh_key_equal / key_owned_bytes / key_clone_owned), the
         // generic dual-key HashTable helpers they instantiate, then the join
         // library and the generated per-query functions.
-        const bool includeRight = !isSemiAnti && !isMark;
+        const bool includeRight = !isSemiAnti;
         const bool hasStringOutput = [&] {
             auto isString = [](const auto& field) {
                 return static_cast<bool>(TMaybeType<TStringType>(
@@ -3429,6 +3408,7 @@ TJoinKernels TKernelCompiler::CompileJoin(
         }();
 
         std::vector<TExprPtr> program;
+        AppendKernelLibrary(*Annotation_.Modules, program, "state", "join.oz", "CompileJoin");
         AppendJoinKeyDecls(*Annotation_.Modules, program, keyDesc, hasStringOutput, "CompileJoin");
         for (auto& f : NKernel::GenJoinKeyOwnershipFunDecls(types, keyDesc)) {
             program.push_back(std::move(f));
@@ -3486,37 +3466,22 @@ TJoinKernels TKernelCompiler::CompileJoin(
                 types, keyDesc, /*isAnti=*/true,
                 "jt_finalize_outer", hashTableType, pairBufferType));
         }
-        if (isMark) {
-            program.push_back(NKernel::GenJoinInsertRowsOnlyAst(
-                types, keyDesc, /*isLeft=*/true, "jt_insert_left_only",
-                columnType, rowSetType, hashTableType, pairBufferType,
-                stringViewType, hasPrecomputedHash[0]));
-            program.push_back(NKernel::GenJoinInsertKeyOnlyAst(
-                types, keyDesc, "jt_insert_key_only",
-                columnType, rowSetType, hashTableType, pairBufferType,
-                stringViewType));
-            program.push_back(NKernel::GenMarkJoinProbeAst(
-                types, keyDesc, "mj_probe_left", columnType, rowSetType, hashTableType,
-                pairBufferType, stringViewType, hasPrecomputedHash[0]));
-        }
-        program.push_back(NKernel::GenJoinDispatchAst(
-            types, keyDesc, type, static_cast<bool>(residualPredicate),
-            rowSetType, hashTableType, pairBufferType));
-        // Output materializer: semi/anti joins emit only the left columns, a
-        // mark join the left columns and its marker.
-        auto output = NKernel::EJoinOutputColumns::LeftRight;
-        if (isSemiAnti) {
-            output = NKernel::EJoinOutputColumns::Left;
-        } else if (isMark) {
-            output = NKernel::EJoinOutputColumns::LeftMarker;
-        }
+        // Output materializer: semi/anti joins emit only the left columns.
         program.push_back(NKernel::GenJoinMaterializeAst(
-            types, leftType, rightType, output,
+            types, leftType, rightType,
+            isSemiAnti ? NKernel::EJoinOutputColumns::Left : NKernel::EJoinOutputColumns::LeftRight,
             columnType, rowSetType, pairBufferType, stringViewType));
+        // After the roles it takes the fnptrs of.
+        auto stage = NKernel::GenJoinStageAst(
+            types, keyDesc, type, static_cast<bool>(residualPredicate),
+            rowSetType, hashTableType, pairBufferType);
+        for (auto& f : TMaybeNode<TBlockExpr>(stage).Cast()->Stmts) {
+            program.push_back(std::move(f));
+        }
         return program;
     };
 
-    std::vector<std::string> entries = {"jt_dispatch", "jt_materialize"};
+    std::vector<std::string> entries = {"join_create", "join_execute"};
 
     auto program = NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, buildProgram());
     PrintKernelAst(Diagnostics_, "join", program);
@@ -3525,54 +3490,7 @@ TJoinKernels TKernelCompiler::CompileJoin(
     FinishKernelDiagnostics(Diagnostics_);
 
     kernels.Kernel = kernel.Index;
-    return BindJoinKernels(kernel.Slot, std::move(kernels));
-}
-
-TJoinKernels BindJoinKernels(
-    std::shared_ptr<TKernelSlot> slot,
-    TJoinKernelMeta meta)
-{
-    using TDispatchFn = bool(*)(
-        void*, void*, TRowSet*, int64_t, void*, TRowSet*, TRowSet*, void*,
-        const int64_t*, const int64_t*, int64_t, int64_t);
-    using TMaterializeFn = int64_t(*)(
-        void*, TRowSet*, TRowSet*, TRowSet*, TRowSet*, int64_t, int64_t, TRowSet*);
-
-    TJoinKernels kernels{std::move(meta)};
-    kernels.Dispatch = [slot,
-                        leftKeyColumns = std::make_shared<const std::vector<int64_t>>(
-                            kernels.LeftKeyColumns),
-                        rightKeyColumns = std::make_shared<const std::vector<int64_t>>(
-                            kernels.RightKeyColumns)](
-        void* left,
-        void* right,
-        TRowSet* batch,
-        int64_t batchIdx,
-        void* pairs,
-        TRowSet* leftStore,
-        TRowSet* rightStore,
-        int64_t arg,
-        int64_t op) {
-        // Scratch of the residual's strings, which do not outlive the call.
-        TStringArena arena;
-        return slot->Call<TDispatchFn>(0,
-            left, right, batch, batchIdx, pairs, leftStore, rightStore, &arena,
-            leftKeyColumns->data(), rightKeyColumns->data(), arg, op);
-    };
-    kernels.Materialize = [slot](
-        void* pairs,
-        TRowSet* leftStore,
-        TRowSet* rightStore,
-        TRowSet* streamLeft,
-        TRowSet* streamRight,
-        int64_t start,
-        int64_t limit,
-        TRowSet* out) {
-        return slot->Call<TMaterializeFn>(1,
-            pairs, leftStore, rightStore, streamLeft, streamRight, start, limit, out);
-    };
-    kernels.Slot = std::move(slot);
-    return kernels;
+    return {std::move(kernels), kernel.Slot};
 }
 
 } // namespace NQdb
