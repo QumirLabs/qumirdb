@@ -219,6 +219,15 @@
       (= owners [(+ (+ count_at count) 1)] (cast taken i64))
       (= owners [count_at] (+ count 1))))
 
+  ;; The running task's hold on the inputs it is lent (TKeptInputs). Keep makes
+  ;; input outlive the call and returns the copy the kernel reads it through
+  ;; from then on. Release gives that back at once; forget drops it after
+  ;; qdb_rowset_take moved it into an output. The task releases the rest when it
+  ;; ends early.
+  (fun qdb_kernel_keep ((var input <ptr TRowSet>)) -> <ptr TRowSet> (attrs extern) (block))
+  (fun qdb_kernel_release ((var kept <ptr TRowSet>)) -> void (attrs extern) (block))
+  (fun qdb_kernel_forget ((var kept <ptr TRowSet>)) -> void (attrs extern) (block))
+
   ;; realloc implemented in Oz on top of qdb_alloc/qdb_free: the caller passes
   ;; the number of live bytes to preserve (old_size), so we copy only that much
   ;; instead of the whole old allocation. Word-copy the 8-byte-aligned bulk, then

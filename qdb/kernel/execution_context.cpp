@@ -263,6 +263,21 @@ TTaskExecutionGuard::~TTaskExecutionGuard() {
     CurrentContext = Previous_;
 }
 
+TKeptInputsScope::TKeptInputsScope(TKeptInputs& inputs) noexcept
+    : Previous_(CurrentContext)
+{
+    if (!CurrentContext) {
+        CurrentContext = &Context_;
+    }
+    PreviousInputs_ = CurrentContext->KeptInputs;
+    CurrentContext->KeptInputs = &inputs;
+}
+
+TKeptInputsScope::~TKeptInputsScope() {
+    CurrentContext->KeptInputs = PreviousInputs_;
+    CurrentContext = Previous_;
+}
+
 TKernelHeapScope::TKernelHeapScope(TKernelHeap& heap) noexcept
     : Previous_(CurrentContext)
 {

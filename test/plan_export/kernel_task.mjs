@@ -16,11 +16,25 @@ import {
 } from '../regtest_lib.mjs';
 
 // The plan of operators/filter_project.
-async function filterProject(context) {
+async function filterProject(context, options = {}) {
   const test = sharedCase(context.regtest, 'operators/filter_project');
-  const { tables, bundle } = await exportCase(test, context.qdb);
+  const { tables, bundle } = await exportCase(test, context.qdb, { options });
   return { test, tables, exec: browserExec(bundle) };
 }
+
+// fixtureSource that records the batches it yields: a batch's wasm handle is
+// marked released once its last owner lets it go.
+function recordingSource(tables, batches) {
+  const source = fixtureSource(tables);
+  return async function* (stage) {
+    for await (const batch of source(stage)) {
+      batches.push(batch);
+      yield batch;
+    }
+  };
+}
+
+const releasedCount = batches => batches.filter(batch => batch.wasm?.released).length;
 
 // Runs operators/filter_project with the filter's execute replaced by
 // kernel(execute, { statuses, memory, rowsetSize }).
@@ -31,8 +45,10 @@ async function runWithKernel(context, kernel) {
   return result;
 }
 
-// Runs `exec` with the filter's execute replaced as runWithKernel does.
-async function runExecWithKernel(context, exec, tables, kernel) {
+// Runs `exec` with the filter's execute replaced as runWithKernel does; the
+// kernel also gets the env imports.
+async function runExecWithKernel(
+    context, exec, tables, kernel, { source = fixtureSource(tables), options = {} } = {}) {
   const entry = exec.nodes.find(stage => stage.kind === 'kernel' && stage.label.startsWith('filter '))
     .entrypoints.execute;
   const instantiate = WebAssembly.instantiate;
@@ -42,11 +58,12 @@ async function runExecWithKernel(context, exec, tables, kernel) {
       statuses: exec.layout.kernelStatus,
       memory: imports.env.memory,
       rowsetSize: exec.layout.rowset.size,
+      env: imports.env,
     });
     return { exports: { ...instance.exports, [entry]: execute } };
   };
   try {
-    return await context.runtime.executeBrowserPipelineScheduled(exec, fixtureSource(tables));
+    return await context.runtime.executeBrowserPipelineScheduled(exec, source, options);
   } finally {
     WebAssembly.instantiate = instantiate;
   }
@@ -153,11 +170,92 @@ async function twoPorts(context) {
   assert.equal(result.memory.liveMB, '0.0');
 }
 
+// The kernel keeps every batch past its call and gives them all back at the end
+// of its input: each batch is released then, not before.
+async function keepAndGiveBack(context) {
+  const { tables, exec } = await filterProject(context);
+  const batches = [];
+  let releasedWhileKept = 0;
+  const result = await runExecWithKernel(context, exec, tables, (execute, { statuses, env }) => {
+    const kept = [];
+    return (state, port, input, output) => {
+      if (Number(input) !== 0) {
+        kept.push(env.qdb_kernel_keep(input));
+        releasedWhileKept += releasedCount(batches);
+        return BigInt(statuses.needInput);
+      }
+      if (Number(port) === statuses.noInput) {
+        return BigInt(statuses.needInput);
+      }
+      for (const batch of kept) {
+        env.qdb_kernel_release(batch);
+      }
+      assert.equal(releasedCount(batches), batches.length);
+      return BigInt(statuses.finished);
+    };
+  }, { source: recordingSource(tables, batches) });
+  assert.ok(batches.length >= 1);
+  assert.equal(releasedWhileKept, 0);
+  assert.equal(result.rows.length, 0);
+}
+
+// The kernel keeps every batch and filters them one per call after its input
+// ends: the filter takes each into its output, and the kernel forgets it. The
+// output releases the batch, once.
+async function keepAndTake(context) {
+  const { test, tables, exec } = await filterProject(context);
+  const batches = [];
+  let releasedWhileKept = 0;
+  const result = await runExecWithKernel(context, exec, tables, (execute, { statuses, env }) => {
+    const kept = [];
+    let ended = false;
+    return (state, port, input, output) => {
+      if (Number(input) !== 0) {
+        kept.push(env.qdb_kernel_keep(input));
+        releasedWhileKept += releasedCount(batches);
+        return BigInt(statuses.needInput);
+      }
+      ended ||= Number(port) === 0;
+      if (!ended) {
+        return BigInt(statuses.needInput);
+      }
+      const batch = kept.shift();
+      execute(state, 0n, batch, output);
+      env.qdb_kernel_forget(batch);
+      return BigInt(kept.length > 0 ? statuses.hasOutput : statuses.finished);
+    };
+  }, { source: recordingSource(tables, batches) });
+  checkResult(test, exec, result);
+  assert.ok(batches.length >= 1);
+  assert.equal(releasedWhileKept, 0);
+  assert.equal(releasedCount(batches), batches.length);
+}
+
+// A task that fails while its kernel keeps batches releases them as it is torn
+// down.
+async function keepAndFail(context) {
+  const { tables, exec } = await filterProject(context);
+  const batches = [];
+  await assert.rejects(runExecWithKernel(context, exec, tables, (execute, { statuses, env }) =>
+    (state, port, input, output) => {
+      if (Number(input) !== 0) {
+        env.qdb_kernel_keep(input);
+        return BigInt(statuses.needInput);
+      }
+      return Number(port) === statuses.noInput ? BigInt(statuses.needInput) : -4n;
+    }, { source: recordingSource(tables, batches) }), /unsupported kernel status -4/);
+  assert.ok(batches.length >= 1);
+  assert.equal(releasedCount(batches), batches.length);
+}
+
 export function tests(context) {
   return [
     { name: 'kernel-task/has-output', run: () => hasOutput(context) },
     { name: 'kernel-task/finished-with-output', run: () => finishedWithOutput(context) },
     { name: 'kernel-task/rejects-status', run: () => rejectsStatus(context) },
     { name: 'kernel-task/two-ports', run: () => twoPorts(context) },
+    { name: 'kernel-task/keep-give-back', run: () => keepAndGiveBack(context) },
+    { name: 'kernel-task/keep-take', run: () => keepAndTake(context) },
+    { name: 'kernel-task/keep-fail', run: () => keepAndFail(context) },
   ];
 }

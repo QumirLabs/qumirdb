@@ -5,6 +5,7 @@
 #include <qdb/io/io.h>
 #include <qdb/io/rowset_ops.h>
 #include <qdb/kernel/generated.h>
+#include <qdb/kernel/kept_inputs.h>
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/scheduler/port.h>
 #include <qdb/scheduler/task.h>
@@ -379,6 +380,9 @@ private:
     std::shared_ptr<const TKernelCode> Code_;
     TStringArena Strings_;
     TKernelParams Params_;
+    // The inputs the kernel keeps (qdb_kernel_keep), released here if the task
+    // goes first.
+    TKeptInputs Kept_;
     // Opaque: the kernel's create made it.
     void* State_ = nullptr;
     // What the last execute asked for. The first call has no input, as after

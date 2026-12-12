@@ -17,6 +17,7 @@ struct TFunction;
 namespace NQdb {
 
 class TKernelExtentCache;
+class TKeptInputs;
 struct TVmProgram;
 class TVmExecutionState;
 
@@ -77,6 +78,9 @@ struct TExecutionContext {
     // Set by TRowErrorDeferral for the kernel calls it encloses.
     bool DeferRowErrors = false;
     bool RowErrorDeferred = false;
+    // Set by TKeptInputsScope for a driver's kernel calls: qdb_kernel_keep
+    // registers there.
+    TKeptInputs* KeptInputs = nullptr;
 
     int64_t Invoke(
         const std::shared_ptr<TVmProgram>& program,
@@ -120,6 +124,21 @@ private:
     TExecutionContext& Context_;
     TExecutionContext* Previous_;
     TKernelHeap* PreviousHeap_;
+};
+
+// Pins a driver's kept inputs for the kernel calls in its scope, on a context
+// of its own outside a scheduler.
+class TKeptInputsScope {
+public:
+    explicit TKeptInputsScope(TKeptInputs& inputs) noexcept;
+    ~TKeptInputsScope();
+    TKeptInputsScope(const TKeptInputsScope&) = delete;
+    TKeptInputsScope& operator=(const TKeptInputsScope&) = delete;
+
+private:
+    TExecutionContext Context_;
+    TExecutionContext* Previous_;
+    TKeptInputs* PreviousInputs_;
 };
 
 // Standalone processor calls have no scheduler. They use their own heap,

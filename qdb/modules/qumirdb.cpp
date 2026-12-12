@@ -24,6 +24,9 @@ const void* const QumirDbRuntimeSymbolAnchors[] __attribute__((used)) = {
 #undef QDB_STATE_ANCHOR
     reinterpret_cast<const void*>(&qdb_alloc),
     reinterpret_cast<const void*>(&qdb_free),
+    reinterpret_cast<const void*>(&qdb_kernel_keep),
+    reinterpret_cast<const void*>(&qdb_kernel_release),
+    reinterpret_cast<const void*>(&qdb_kernel_forget),
     reinterpret_cast<const void*>(&qdb_filter_string_compare),
     reinterpret_cast<const void*>(&qdb_string_hash_bytes),
     reinterpret_cast<const void*>(&qdb_string_view_sql_like),

@@ -2581,6 +2581,113 @@ TEST(SchedulerRuntimeAdapter, KernelTaskReadsThePortTheKernelAsksFor) {
     EXPECT_EQ(destroyCount.load(), 2);
 }
 
+namespace {
+
+std::vector<TRowSet*> KeepingKernelKept;
+bool KeepingKernelTakesTheLast = false;
+
+// Keeps every batch past its call. At the end of its input it gives them back,
+// or first moves the last one into its output (KeepingKernelTakesTheLast).
+int64_t KeepingKernelExecute(void*, int64_t port, TRowSet* input, TRowSet* output) {
+    if (port == KernelNoInput) {
+        return KernelNeedInput;
+    }
+    if (input) {
+        KeepingKernelKept.push_back(qdb_kernel_keep(input));
+        return KernelNeedInput;
+    }
+    if (KeepingKernelTakesTheLast) {
+        auto* last = KeepingKernelKept.back();
+        KeepingKernelKept.pop_back();
+        *output = TakingOutput(last, last->RowCount);
+        qdb_kernel_forget(last);
+    }
+    for (auto* kept : KeepingKernelKept) {
+        qdb_kernel_release(kept);
+    }
+    KeepingKernelKept.clear();
+    return KernelFinished;
+}
+
+std::unique_ptr<TKernelTask> MakeKeepingKernelTask(
+    bool takesTheLast, TOneToOneConnection& input, TOneToOneConnection& output)
+{
+    KeepingKernelKept.clear();
+    KeepingKernelTakesTheLast = takesTheLast;
+    auto slot = std::make_shared<TKernelSlot>();
+    slot->Fns = {
+        reinterpret_cast<void*>(&DroppingKernelCreate),
+        reinterpret_cast<void*>(&KeepingKernelExecute),
+    };
+    return std::make_unique<TKernelTask>(
+        std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
+        std::vector{TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
+}
+
+} // namespace
+
+// Kept batches outlive their calls until the kernel gives them back.
+TEST(SchedulerRuntimeAdapter, KernelTaskReleasesTheBatchesTheKernelGivesBack) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(2);
+    TOneToOneConnection output(1);
+    auto task = MakeKeepingKernelTask(false, input, output);
+    ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
+    input.Finish(0);
+    for (int call = 0; call < 3; ++call) {
+        EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    }
+    EXPECT_EQ(destroyCount.load(), 0);
+    EXPECT_EQ(task->Execute(), ETaskResult::FINISHED);
+    EXPECT_EQ(destroyCount.load(), 2);
+    task.reset();
+    EXPECT_EQ(destroyCount.load(), 2);
+}
+
+// A batch moved into an output is released once, by the output, even after
+// the task is gone and on another thread.
+TEST(SchedulerRuntimeAdapter, KernelTaskLeavesATakenBatchToItsOutput) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(2);
+    TOneToOneConnection output(1);
+    auto task = MakeKeepingKernelTask(true, input, output);
+    ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
+    input.Finish(0);
+    for (int call = 0; call < 3; ++call) {
+        EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    }
+    EXPECT_EQ(task->Execute(), ETaskResult::FINISHED);
+    // The first batch went back; the second is in the output.
+    EXPECT_EQ(destroyCount.load(), 1);
+    task.reset();
+    EXPECT_EQ(destroyCount.load(), 1);
+    std::thread([&] {
+        TRowSet batch;
+        ASSERT_EQ(output.Fetch(0, batch), EFetchResult::OK);
+        EXPECT_EQ(batch.RowCount, 2);
+        Release(&batch);
+    }).join();
+    EXPECT_EQ(destroyCount.load(), 2);
+}
+
+// A task that ends early (cancel, LIMIT, error) releases what the kernel keeps.
+TEST(SchedulerRuntimeAdapter, KernelTaskReleasesKeptBatchesWhenItEndsEarly) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(2);
+    TOneToOneConnection output(1);
+    auto task = MakeKeepingKernelTask(false, input, output);
+    ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
+    for (int call = 0; call < 3; ++call) {
+        EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    }
+    EXPECT_EQ(destroyCount.load(), 0);
+    task.reset();
+    EXPECT_EQ(destroyCount.load(), 2);
+}
+
 TEST(SchedulerRuntimeAdapter, HashShuffleTreatsFullSelectionAsNoSelection) {
     for (bool withSelection : {false, true}) {
         std::atomic<int> destroyCount = 0;

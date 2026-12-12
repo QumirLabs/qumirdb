@@ -1386,6 +1386,12 @@ function createQdbEnv(getMemory, holder) {
     }
     return ptr;
   };
+  const runningTask = (call) => {
+    if (!holder.task) {
+      throw new Error(`${call} outside a kernel task`);
+    }
+    return holder.task;
+  };
   // A runtime function that fails on a row records the failure instead of
   // throwing while the kernel call defers row errors (DeferRowError natively).
   const deferRowError = () => {
@@ -1532,6 +1538,11 @@ function createQdbEnv(getMemory, holder) {
     // in Oz (qumirdb.oz) on top of qdb_alloc/qdb_free.
     qdb_alloc: (size) => toWasmPtr(alloc(size)),
     qdb_free: (ptr) => holder.arena.free(Number(ptr)),
+
+    // The running KernelTask (KernelTask.pinned): the inputs it keeps.
+    qdb_kernel_keep: (input) => toWasmPtr(runningTask('qdb_kernel_keep').keep(Number(input))),
+    qdb_kernel_release: (kept) => runningTask('qdb_kernel_release').release(Number(kept)),
+    qdb_kernel_forget: (kept) => runningTask('qdb_kernel_forget').forget(Number(kept)),
 
     // builtin::memcmp is declared as an external symbol rather than lowered to
     // an LLVM intrinsic, so wasm imports it. Returns i32, not i64.
@@ -2239,9 +2250,9 @@ function materializeWasmRowSet(arena, layout, output, rowsetPtr) {
 // Frees a kernel-built rowset, as DestroyKernelOwnedRowSet natively: walks the
 // owner record stored in Private (owners[0] = count, then one qdb_alloc'd
 // pointer per buffer, then the count of taken inputs and their copies), frees
-// each buffer, releases each taken input, then frees the record and the rowset
-// shell. Values must already be copied to JS (materializeWasmRowSet) — the
-// wasm memory is dead afterward.
+// each buffer, releases each taken input whose Destroy is set, then frees the
+// record and the rowset shell. Values must already be copied to JS
+// (materializeWasmRowSet) — the wasm memory is dead afterward.
 function destroyKernelOwnedRowSet(state, rowsetPtr) {
   const free = (p) => state.arena.free(p);
   const dv = state.arena.view();
@@ -2256,7 +2267,9 @@ function destroyKernelOwnedRowSet(state, rowsetPtr) {
     const taken = Number(dv.getBigInt64(inputsPtr, true));
     for (let i = 0; i < taken; ++i) {
       const inputPtr = readPointer(dv, inputsPtr + (i + 1) * 8);
-      releaseLentInput(state.lentInputs, readPointer(dv, inputPtr + rs.private));
+      if (readPointer(dv, inputPtr + rs.destroy) !== 0) {
+        releaseLentInput(state.lentInputs, readPointer(dv, inputPtr + rs.private));
+      }
       free(inputPtr);
     }
     free(ownersPtr);
@@ -3547,8 +3560,75 @@ class KernelTask {
     this.inputEnded = [];
     this.done = false;
     this.rows = 0;
+    // The descriptors of the inputs the kernel keeps (qdb_kernel_keep), as
+    // TKeptInputs natively: destroy() releases what is left.
+    this.kept = new Set();
     shared.lentInputs ||= new Map();
     shared.lentInputCount ||= 0;
+  }
+
+  // Runs a kernel call with this task pinned for the kernel's qdb_kernel_*
+  // imports, as the execution context pins it natively.
+  pinned(kernel, call) {
+    const holder = kernel.holder;
+    const previous = holder.task;
+    holder.task = this;
+    try {
+      return call();
+    } finally {
+      holder.task = previous;
+    }
+  }
+
+  // qdb_kernel_keep: a copy of the lent descriptor, which takes over its release.
+  keep(ptr) {
+    const { arena } = this.shared;
+    const rs = this.layout.rowset;
+    const kept = arena.alloc(rs.size, 8);
+    arena.bytes().copyWithin(kept, ptr, ptr + rs.size);
+    writePointer(arena.view(), ptr + rs.destroy, 0);
+    this.kept.add(kept);
+    return kept;
+  }
+
+  // qdb_kernel_release: the kept batch goes back now.
+  release(kept) {
+    if (!this.kept.delete(kept)) {
+      throw new Error('qdb_kernel_release: the batch is not kept');
+    }
+    this.releaseKept(kept);
+  }
+
+  // qdb_kernel_forget: qdb_rowset_take moved the kept batch into an output,
+  // whose owner record releases it.
+  forget(kept) {
+    if (!this.kept.has(kept)) {
+      throw new Error('qdb_kernel_forget: the batch is not kept');
+    }
+    if (readPointer(this.shared.arena.view(), kept + this.layout.rowset.destroy) !== 0) {
+      throw new Error('qdb_kernel_forget: the batch is not taken into an output');
+    }
+    this.kept.delete(kept);
+    this.shared.arena.free(kept);
+  }
+
+  releaseKept(kept) {
+    const { arena } = this.shared;
+    const rs = this.layout.rowset;
+    const view = arena.view();
+    if (readPointer(view, kept + rs.destroy) !== 0) {
+      releaseLentInput(this.shared.lentInputs, readPointer(view, kept + rs.private));
+    }
+    arena.free(kept);
+  }
+
+  // The task ends before the kernel gave back what it keeps: cancel, an early
+  // LIMIT, an error.
+  destroy() {
+    for (const kept of this.kept) {
+      this.releaseKept(kept);
+    }
+    this.kept.clear();
   }
 
   async bind() {
@@ -3566,7 +3646,8 @@ class KernelTask {
     // No string arena: string scratch is freed after every call.
     writePointer(view, paramsPtr + params.strings, 0);
     writePointer(view, paramsPtr + params.words, wordsPtr);
-    this.state = kernelExport(kernel, this.stage, 'create')(toWasmPtr(paramsPtr));
+    const create = kernelExport(kernel, this.stage, 'create');
+    this.state = this.pinned(kernel, () => create(toWasmPtr(paramsPtr)));
     this.run = kernelExport(kernel, this.stage, 'execute');
     this.kernel = kernel;
   }
@@ -3596,7 +3677,12 @@ class KernelTask {
     const ptr = arena.alloc(rs.size, 8);
     arena.bytes().copyWithin(ptr, sourcePtr, sourcePtr + rs.size);
     const token = ++this.shared.lentInputCount;
+    // The selection copy is read through a kept or taken batch: it goes with
+    // the batch's release.
     this.shared.lentInputs.set(token, () => {
+      if (selectionCopy) {
+        arena.free(selectionCopy);
+      }
       if (freeSource) {
         freeSource();
       }
@@ -3608,7 +3694,7 @@ class KernelTask {
     writePointer(view, ptr + rs.selection, selectionPtr);
     writePointer(view, ptr + rs.destroy, 1);
     writePointer(view, ptr + rs.private, token);
-    return { ptr, selectionCopy, token };
+    return { ptr, token };
   }
 
   // After the call: a batch the kernel did not keep is released now.
@@ -3616,9 +3702,6 @@ class KernelTask {
     const { arena } = this.shared;
     if (readPointer(arena.view(), lent.ptr + this.layout.rowset.destroy) !== 0) {
       releaseLentInput(this.shared.lentInputs, lent.token);
-    }
-    if (lent.selectionCopy) {
-      arena.free(lent.selectionCopy);
     }
     arena.free(lent.ptr);
   }
@@ -3653,8 +3736,8 @@ class KernelTask {
     arena.bytes().fill(0, outPtr, outPtr + rs.size);
     const releaseStringScratch = beginKernelStringScratch(this.kernel);
     try {
-      this.status = Number(this.run(
-        this.state, BigInt(port), toWasmPtr(lent ? lent.ptr : 0), toWasmPtr(outPtr)));
+      this.status = Number(this.pinned(this.kernel, () => this.run(
+        this.state, BigInt(port), toWasmPtr(lent ? lent.ptr : 0), toWasmPtr(outPtr))));
     } finally {
       releaseStringScratch();
       if (lent) {

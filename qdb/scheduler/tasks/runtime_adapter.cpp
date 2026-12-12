@@ -806,11 +806,14 @@ ETaskResult TKernelTask::Execute() {
             InputEnded_[port] = true;
         }
     }
-    if (!State_) {
-        State_ = Code_->Slot->Call<TKernelCreateFn>(0, &Params_);
-    }
     TRowSet output = {};
-    Status_ = Code_->Slot->Call<TKernelExecuteFn>(1, State_, port, lent.get(), &output);
+    {
+        TKeptInputsScope kept(Kept_);
+        if (!State_) {
+            State_ = Code_->Slot->Call<TKernelCreateFn>(0, &Params_);
+        }
+        Status_ = Code_->Slot->Call<TKernelExecuteFn>(1, State_, port, lent.get(), &output);
+    }
     lent.reset();
     // Adopted before the status check, so a bad status still releases the output.
     std::unique_ptr<TRowSet, void (*)(TRowSet*)> adopted(nullptr, Release);
