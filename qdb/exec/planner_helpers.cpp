@@ -1115,10 +1115,9 @@ TWindowPlanData BuildWindowPlanData(
     auto* sink = options.Sink;
     const size_t sinkBefore = sink ? sink->size() : 0;
     TKernelCompiler compiler(std::move(options));
-    auto dispatch = compiler.CompileWindow(
+    const uint32_t kernelIndex = compiler.CompileWindow(
         radixKeys, *inputStruct, partitionRadixKeys, orderRadixKeys, funcs, rangeEntries,
-        window.TopK() ? std::string_view(window.TopK()->Func) : std::string_view{});
-    const uint32_t kernelIndex = dispatch.Kernel;
+        window.TopK() ? std::string_view(window.TopK()->Func) : std::string_view{}).Index;
     auto keyColumns = SortColumnRefs(radixKeys);
     if (sink) {
         const auto meta = SortKeyMeta(keys, keyColumns);

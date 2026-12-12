@@ -3,7 +3,7 @@
 #include <qdb/exec/project_exec.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/exec/sort_exec.h>
-#include <qdb/exec/window_exec.h>
+#include <qdb/exec/sort_key_ops.h>
 #include <qdb/io/parquet/source.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/scheduler/connections/local.h>
@@ -435,6 +435,17 @@ TConnectionSpec ExtractConnection(const IConnection& connection)
     return spec;
 }
 
+// The window stage kernel of a window node; a key range of the range scheme
+// reads the carries of the route lanes after its rows.
+std::shared_ptr<TKernelCode> WindowKernelCode(
+    const TWindowPlanData& plan, const TNodeTaskContext& context, bool readsCarries)
+{
+    return std::make_shared<TKernelCode>(TKernelCode{
+        .Slot = SlotAt(context, plan.Kernel),
+        .Words = WindowStageWords(plan.Keys, RadixWorkStride(plan.KeyColumns), plan.TopK, readsCarries),
+    });
+}
+
 } // namespace
 
 std::unique_ptr<ITask> MakeNodeTask(
@@ -473,17 +484,9 @@ std::unique_ptr<ITask> MakeNodeTask(
                     plan.OutputLayouts, plan.Keys, plan.KeyColumns, inputs.size()),
                 std::move(inputs), OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TWindowNode>) {
-            const auto& plan = node.Plan;
-            const auto& slot = SlotAt(context, plan.Kernel);
-            auto state = plan.TopK
-                ? std::make_shared<NLowering::TWindowBlockingState>(
-                    plan.Keys, plan.KeyColumns, MakeWindowKernel(BindSortRadixComposite(slot)),
-                    BindWindowTop(slot), *plan.TopK)
-                : std::make_shared<NLowering::TWindowBlockingState>(
-                    plan.Keys, plan.KeyColumns, MakeWindowKernel(BindSortRadixComposite(slot)));
-            return std::make_unique<TBlockingTask>(
-                NLowering::MakeDrainBlockingCode<NLowering::TWindowBlockingState>(), std::move(state),
-                InputPort(connections, node.In), OutputPort(connections, node.Out));
+            return std::make_unique<TKernelTask>(
+                WindowKernelCode(node.Plan, context, false),
+                std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TWindowSampleNode>) {
             if (node.Out.size() != 2) {
                 Invalid("a window sample has two outputs");
@@ -506,14 +509,10 @@ std::unique_ptr<ITask> MakeNodeTask(
                     InputPort(connections, node.Left), InputPort(connections, node.Right)},
                 OutputPorts(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TWindowRangeNode>) {
-            const auto& plan = node.Plan;
-            const auto& slot = SlotAt(context, plan.Kernel);
-            return std::make_unique<TBinaryBlockingTask>(
-                NLowering::MakeWindowRangeCode(),
-                std::make_shared<NLowering::TWindowRangeBlockingState>(
-                    plan.Keys, plan.KeyColumns,
-                    MakeWindowKernel(BindSortRadixComposite(slot)), BindWindowRange(slot)),
-                InputPort(connections, node.Left), InputPort(connections, node.Right),
+            // Input 0 the rows of the key range, input 1 the carries of the route lanes.
+            return std::make_unique<TKernelTask>(
+                WindowKernelCode(node.Plan, context, true),
+                std::vector{InputPort(connections, node.Right), InputPort(connections, node.Left)},
                 OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TAggregateNode>) {
             return MakeAggregateTask(node, connections, context);

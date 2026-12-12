@@ -10,7 +10,7 @@
 #include <qdb/exec/runtime_context.h>
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/exec/sort_exec.h>
-#include <qdb/exec/window_exec.h>
+#include <qdb/exec/sort_key_ops.h>
 #include <qdb/io/io.h>
 #include <qdb/kernel/annotate_type.h>
 #include <qdb/kernel/compiler.h>
@@ -20,6 +20,8 @@
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/window.h>
 #include <qdb/plan/types/nullable.h>
+#include <qdb/scheduler/connections/local.h>
+#include <qdb/scheduler/tasks/runtime_adapter.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 #include <qumir/parser/core/lexer.h>
@@ -396,26 +398,33 @@ std::pair<std::vector<int64_t>, std::vector<int64_t>> RunSortDirect(
 }
 
 // Window kernel: running sum of v per k, ordered by v. Returns the sum column.
-std::vector<int64_t> RunWindow(TWindowProcessor& window)
-{
-    TKeyValueBatch batch{.Keys = {1, 2, 1, 2}, .Values = {5, 3, 2, 4}};
-    auto rows = batch.RowSet();
-    window.Add(rows);
-    window.Finish();
-    TRowSet out{};
-    EXPECT_TRUE(window.Next(out));
-    auto sums = ReadSortedColumn(out, 2);
-    Release(&out);
-    return sums;
-}
-
-std::vector<int64_t> RunWindow(const TKernelCompiler::TSortRadixCompositeDispatch& dispatch)
+std::vector<int64_t> RunWindow(const std::shared_ptr<TKernelSlot>& slot)
 {
     const std::vector<TSortKey> keys = {{.Column = "k"}, {.Column = "v"}};
     const TValueType i64{.Kind = EValueKind::Signed, .Width = 8};
     const std::vector<TSortColumnRef> keyColumns = {{.Index = 0, .Value = i64}, {.Index = 1, .Value = i64}};
-    TWindowProcessor window(keys, keyColumns, MakeWindowKernel(dispatch));
-    return RunWindow(window);
+    TKeyValueBatch batch{.Keys = {1, 2, 1, 2}, .Values = {5, 3, 2, 4}};
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
+    NScheduler::TOneToOneConnection input(1);
+    // Room for the output and the end: a full output blocks the task before its call.
+    NScheduler::TOneToOneConnection output(2);
+    NScheduler::TKernelTask task(
+        std::make_shared<NScheduler::TKernelCode>(NScheduler::TKernelCode{
+            .Slot = slot,
+            .Words = WindowStageWords(keys, RadixWorkStride(keyColumns), std::nullopt, false),
+        }),
+        {NScheduler::TInputPort{.Connection = &input}}, NScheduler::TOutputPort{.Connection = &output});
+    EXPECT_TRUE(input.Push(0, batch.RowSet()));
+    input.Finish(0);
+    while (task.Execute() == NScheduler::ETaskResult::OK) {
+    }
+    EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::FINISHED);
+    TRowSet out{};
+    EXPECT_EQ(output.Fetch(0, out), NScheduler::EFetchResult::OK);
+    auto sums = ReadSortedColumn(out, 2);
+    Release(&out);
+    return sums;
 }
 
 // Window operator over the key/value schema: running sum of v per k, ordered by v.
@@ -435,7 +444,7 @@ std::vector<TSortRadixKeyInput> WindowKeys()
     return {{.ColumnIndex = 0, .Type = I64Type()}, {.ColumnIndex = 1, .Type = I64Type()}};
 }
 
-TKernelCompiler::TSortRadixCompositeDispatch CompileWindowKernel(TKernelCompiler& compiler)
+TGeneratedKernel CompileWindowKernel(TKernelCompiler& compiler)
 {
     const auto& inputType = KeyValueType();
     const auto keys = WindowKeys();
@@ -754,18 +763,18 @@ TEST(KernelImage, PlainSortWithoutTopBindsFromPlanDataAndImageSlots)
 TEST(KernelImage, WindowBindsFromImageSlot)
 {
     TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    const auto expected = RunWindow(CompileWindowKernel(jit));
+    const auto expected = RunWindow(CompileWindowKernel(jit).Slot);
 
     std::vector<TGeneratedKernel> kernels;
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
     compiler.CompileFilter(FilterSpec());
     auto window = CompileWindowKernel(compiler);
     ASSERT_EQ(kernels.size(), 2u);
-    EXPECT_EQ(window.Kernel, 1u);
-    EXPECT_EQ(kernels[window.Kernel].Slot, window.Slot);
+    EXPECT_EQ(window.Index, 1u);
+    EXPECT_EQ(kernels[window.Index].Slot, window.Slot);
 
     auto slots = LoadImageSlots(kernels);
-    EXPECT_EQ(RunWindow(BindSortRadixComposite(slots[window.Kernel])), expected);
+    EXPECT_EQ(RunWindow(slots[window.Index]), expected);
     // Sorted by (k, v): (1,2) (1,5) (2,3) (2,4).
     EXPECT_EQ(expected, (std::vector<int64_t>{2, 7, 3, 7}));
 }
@@ -777,10 +786,7 @@ TEST(KernelImage, WindowBindsFromPlanDataAndImageSlot)
     const auto inputType = StructTypeFromSchema(TestTypes(), source.Schema(TestTypes()));
     std::vector<TGeneratedKernel> directKernels;
     const auto direct = BuildWindowPlanData(TestTypes(), *window, inputType, {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &directKernels});
-    TWindowProcessor original(
-        direct.Keys, direct.KeyColumns,
-        MakeWindowKernel(BindSortRadixComposite(directKernels[direct.Kernel].Slot)));
-    const auto expected = RunWindow(original);
+    const auto expected = RunWindow(directKernels[direct.Kernel].Slot);
 
     std::vector<TGeneratedKernel> kernels;
     // A leading filter shifts the kernel indexes.
@@ -792,10 +798,7 @@ TEST(KernelImage, WindowBindsFromPlanDataAndImageSlot)
     EXPECT_EQ(plan.KeyColumns.size(), 2u);
 
     auto slots = LoadImageSlots(kernels);
-    TWindowProcessor rebuilt(
-        plan.Keys, plan.KeyColumns,
-        MakeWindowKernel(BindSortRadixComposite(slots[plan.Kernel])));
-    EXPECT_EQ(RunWindow(rebuilt), expected);
+    EXPECT_EQ(RunWindow(slots[plan.Kernel]), expected);
     EXPECT_EQ(expected, (std::vector<int64_t>{2, 7, 3, 7}));
 }
 

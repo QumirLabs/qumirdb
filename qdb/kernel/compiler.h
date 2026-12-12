@@ -185,11 +185,12 @@ std::vector<int32_t> WindowCarryWidths(
     const NQumir::NAst::TStructType& inputType,
     const std::vector<TWindowFuncInput>& funcs);
 
-// Window program (entry qdb_window_run, same ABI as qdb_sort_run): optionally
-// sorts the packed TRowId permutation by `keys`, then materializes the [start,
-// limit) slice into a kernel-owned TRowSet whose columns are the input columns
-// (in sorted order) followed by one computed column per window function.
-// A topFunc ("rank" or "row_number") adds qdb_window_top for a partial window.
+// Window program: the stage entries window_create and window_execute over
+// kernel/state/window.oz, and its Run slot window_run, which sorts the packed
+// TRowId permutation by `keys` and materializes a kernel-owned TRowSet whose
+// columns are the input columns (in sorted order) followed by one computed
+// column per window function. A topFunc ("rank" or "row_number") adds the Top
+// slot window_top for a partial window.
 NQumir::NAst::TExprPtr BuildWindowProgramAst(
     NKernel::TQueryModules& modules,
     const std::vector<TSortRadixKeyInput>& keys,
@@ -508,8 +509,8 @@ public:
         uint32_t Kernel = 0;
     };
 
-    // Radix sort kernel (entry 0 of its program). The window kernel reuses
-    // this ABI, and so does the nullable variant.
+    // Radix sort kernel (entry 0 of its program). The nullable variant reuses
+    // this ABI.
     struct TSortRadixCompositeDispatch {
         int64_t operator()(
             TRowSet* store, int64_t* rowIds, int64_t* work, uint32_t* counts,
@@ -529,13 +530,9 @@ public:
 
     using TSortRadixCompositeNullableDispatch = TSortRadixCompositeDispatch;
 
-    // The range-scheme entries of a window program (wiki Window-parallelism).
+    // The range-scheme entries of a window program (wiki Window-parallelism),
+    // after its stage entries.
     struct TWindowRangeDispatch {
-        // Sorts all n row ids, folds the range's partial carries, materializes.
-        int64_t RunCarried(
-            TRowSet* store, int64_t* rowIds, int64_t* work, uint32_t* counts,
-            int64_t n, bool* descs, bool* nullsFirsts,
-            TRowSet* carries, int64_t carryCount, TRowSet* output) const;
         // Groups the rows of store[batch] by range (qdb_window_range_route).
         int64_t Route(
             TRowSet* store, int64_t* splitters, int64_t splitterCount, int64_t batch,
@@ -547,22 +544,6 @@ public:
         // Materializes the input columns of rowIds[start, start + limit).
         int64_t Gather(
             TRowSet* store, int64_t* rowIds, int64_t start, int64_t limit, TRowSet* output) const;
-
-        explicit operator bool() const
-        {
-            return Slot != nullptr;
-        }
-
-        std::shared_ptr<TKernelSlot> Slot;
-    };
-
-    // The entry of a partial window's program after qdb_window_run: entry 1,
-    // since CompileWindow gives a partial window no range entries.
-    struct TWindowTopDispatch {
-        // Sorts the n row ids and keeps those ranked at most k; returns their count.
-        int64_t operator()(
-            TRowSet* store, int64_t* rowIds, int64_t* work, uint32_t* counts,
-            int64_t n, bool* descs, bool* nullsFirsts, int64_t k) const;
 
         explicit operator bool() const
         {
@@ -648,12 +629,11 @@ public:
     THeapTopKDispatch CompileHeapTopK(
         const std::vector<TSortRadixKeyInput>& keys);
 
-    // Window kernel (entry qdb_window_run, reuses the sort dispatch ABI): sorts
-    // by `keys` (partition ++ order), then materializes input columns followed
-    // by one column per window function.
-    // With rangeEntries the program also has the TWindowRangeDispatch entries,
-    // with a topFunc the TWindowTopDispatch one (not both).
-    TSortRadixCompositeDispatch CompileWindow(
+    // Window stage kernel (kernel/state/window.oz): sorts by `keys` (partition
+    // ++ order), then materializes input columns followed by one column per
+    // window function. With rangeEntries the program also has the
+    // TWindowRangeDispatch entries; a topFunc makes a partial window (not both).
+    TGeneratedKernel CompileWindow(
         const std::vector<TSortRadixKeyInput>& keys,
         const NQumir::NAst::TStructType& inputType,
         const std::vector<TSortRadixKeyInput>& partitionKeys,
@@ -758,14 +738,11 @@ TKernelCompiler::TAggregateHashDispatch BindAggregateHash(
 
 // Bind a sort, top-sort or heap top-k kernel from its slot; the Compile*
 // functions end with these calls. BindSortRadixComposite also binds the
-// nullable sort and the window kernel.
+// nullable sort.
 TKernelCompiler::TSortRadixCompositeDispatch BindSortRadixComposite(
     std::shared_ptr<TKernelSlot> slot);
 
 TKernelCompiler::TWindowRangeDispatch BindWindowRange(
-    std::shared_ptr<TKernelSlot> slot);
-
-TKernelCompiler::TWindowTopDispatch BindWindowTop(
     std::shared_ptr<TKernelSlot> slot);
 
 TKernelCompiler::TTopSortDispatch BindTopSort(

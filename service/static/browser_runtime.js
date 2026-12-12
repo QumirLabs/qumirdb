@@ -3050,16 +3050,9 @@ function radixWorkStride(radixKeys) {
   return Math.max(1, ...radixKeys.map(key => key.workSlots));
 }
 
-function runSortKernelRowSets(
-  kernel,
-  layout,
-  rowSets,
-  radixKeys,
-  limit,
-  outputShape = null,
-  top = null) {
+function runSortKernelRowSets(kernel, layout, rowSets, radixKeys, limit) {
   const arena = kernel.holder.arena;
-  const output = outputShape || outputShapeFromRowSets(rowSets);
+  const output = outputShapeFromRowSets(rowSets);
 
   const n = selectedRowCount(rowSets);
   const keyCount = radixKeys.length;
@@ -3125,23 +3118,6 @@ function runSortKernelRowSets(
   }
 
   try {
-    // A partial window: qdb_window_top sorts the row ids and keeps the rows
-    // ranked at most k in front, so the run only materializes them.
-    let rows = n;
-    if (top) {
-      rows = Number(top.fn(
-        toWasmPtr(store.dataPtr()),
-        toWasmPtr(rowIdsPtr),
-        toWasmPtr(workPtr),
-        toWasmPtr(countsPtr),
-        BigInt(n),
-        toWasmPtr(descsPtr),
-        toWasmPtr(nullsFirstsPtr),
-        BigInt(top.k)));
-      if (rows === 0) {
-        return emptyBatchForOutput(output);
-      }
-    }
     // wasm64: every pointer/count is an i64 param. wasm32 narrows pointer
     // params to i32 (doSort stays a plain i32 bool on both — see
     // TSortRadixCompositeDispatch in qdb/kernel/compiler.h).
@@ -3150,12 +3126,12 @@ function runSortKernelRowSets(
       toWasmPtr(rowIdsPtr),
       toWasmPtr(workPtr),
       toWasmPtr(countsPtr),
-      BigInt(rows),
+      BigInt(n),
       toWasmPtr(descsPtr),
       toWasmPtr(nullsFirstsPtr),
-      top ? 0 : 1,
+      1,
       0n,
-      BigInt(top ? rows : keep),
+      BigInt(keep),
       toWasmPtr(outRowSetPtr)));
     if (out <= 0) {
       return emptyBatchForOutput(output);
@@ -3197,25 +3173,6 @@ function runRadixSortRowSets(kernel, layout, rowSets, radixKeys, limit) {
 export function runRadixSort(kernel, layout, batch, selection, radixKeys, limit) {
   return runRadixSortRowSets(
     kernel, layout, [{ batch, selection: selection || null }], radixKeys, limit);
-}
-
-function runWindowKernelRowSets(kernel, layout, rowSets, stage) {
-  const top = stage.topK == null ? null
-    : { fn: kernelExport(kernel, stage, 'qdb_window_top'), k: stage.topK };
-  try {
-    return runSortKernelRowSets(
-      kernel,
-      layout,
-      rowSets,
-      stage.radixKeys,
-      null,
-      stage.output || [],
-      top);
-  } finally {
-    for (const rowSet of rowSets) {
-      releaseWasmRowSet(rowSet);
-    }
-  }
 }
 
 const TaskResult = {
@@ -3467,7 +3424,6 @@ function canConsumeWasmOutput(task) {
     kind === 'limit' ||
     kind === 'cte-producer' ||
     kind === 'union-all' ||
-    kind === 'window' ||
     kind === 'join' ||
     kind === 'cross-join' ||
     kind === 'sort' ||
@@ -3988,65 +3944,6 @@ class CteConsumerTask {
     this.rows += view.batch.rowCount;
     output.push(view);
     return TaskResult.OK;
-  }
-}
-
-class WindowTask {
-  constructor(stage, layout, shared) {
-    this.stage = stage;
-    this.layout = layout;
-    this.shared = shared;
-    this.inputs = [];
-    this.pending = null;
-    this.done = false;
-    this.rows = 0;
-  }
-
-  async execute() {
-    if (this.done) return TaskResult.FINISHED;
-    const input = this.node.inbound[0].connection;
-    const output = this.node.outbound[0].connection;
-
-    if (this.pending) {
-      if (!output.canPush()) return TaskResult.BLOCKED_OUTPUT;
-      output.push({ batch: this.pending, selection: null });
-      output.finish();
-      this.pending = null;
-      this.done = true;
-      return TaskResult.FINISHED;
-    }
-
-    const fetched = input.fetch();
-    if (fetched.result === FetchResult.NO_DATA) return TaskResult.NEED_DATA;
-    if (fetched.result === FetchResult.OK) {
-      this.instrumentation?.retain(fetched.rowSet, 0);
-      this.inputs.push(fetched.rowSet);
-      this.rows += fetched.rowSet.batch.rowCount;
-      return TaskResult.OK;
-    }
-
-    if (!Array.isArray(this.stage.radixKeys)) {
-      throw new Error('window stage is missing wasm kernel');
-    }
-    const kernel = await instantiateKernel(
-      stageEntrypoint(this.stage, 'qdb_window_run'),
-      this.shared);
-    kernel.nullable = !!this.stage.radixNullable;
-    const inputs = this.inputs;
-    this.inputs = [];
-    this.pending = runWindowKernelRowSets(
-      kernel, this.layout, inputs, this.stage);
-    this.instrumentation?.releaseRetained();
-    return this.execute();
-  }
-
-  destroy() {
-    releaseWasmBatch(this.pending);
-    this.pending = null;
-    for (const rowSet of this.inputs) {
-      releaseWasmRowSet(rowSet);
-    }
-    this.inputs = [];
   }
 }
 
@@ -4842,9 +4739,6 @@ function stageLabel(stage) {
   if (stage.kind === 'cte-consumer') {
     return stage.label || `cte-consumer #${stage.cteId ?? '?'}`;
   }
-  if (stage.kind === 'window') {
-    return 'window';
-  }
   if (stage.kind === 'join') {
     const type = stage.joinType || 'inner';
     const keys = Array.isArray(stage.keys) && stage.keys.length > 0
@@ -4894,9 +4788,6 @@ function taskNodeForStage(stage, layout, readSourceBatches, onProgress, shared) 
   }
   if (stage.kind === 'cte-consumer') {
     return makeNode(new CteConsumerTask(stage, shared), stageLabel(stage));
-  }
-  if (stage.kind === 'window') {
-    return makeNode(new WindowTask(stage, layout, shared), stageLabel(stage));
   }
   if (stage.kind === 'join') {
     return makeNode(new JoinTask(stage, layout, shared), stageLabel(stage));

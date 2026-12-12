@@ -145,7 +145,7 @@ struct TWindowPlanData {
     uint32_t Kernel = 0;
     // The columns of the range scheme's carries; empty without its entries.
     std::vector<TValueLayout> CarryLayouts;
-    // A partial window's bound (TWindowOperator::TopK), kept by qdb_window_top.
+    // A partial window's bound (TWindowOperator::TopK), kept by window_top.
     std::optional<int64_t> TopK;
 
     void Fields(this auto& self, auto& v)
@@ -157,6 +157,27 @@ struct TWindowPlanData {
         v(self.TopK);
     }
 };
+
+// The words of a window stage (KernelParams.Words, kernel/state/window.oz): the
+// key count, each key's DESC flag, each key's NULLS FIRST flag, the radix work
+// slots per row, the partial window's bound (-1 for none), and 1 when the stage
+// reads the carries of a key range on input 1.
+inline std::vector<int64_t> WindowStageWords(
+    const std::vector<TSortKey>& keys,
+    int64_t workStride,
+    std::optional<int64_t> topK,
+    bool readsCarries)
+{
+    std::vector<int64_t> words{static_cast<int64_t>(keys.size())};
+    for (const auto& key : keys) {
+        words.push_back(key.Direction == ESortDirection::Desc);
+    }
+    for (const auto& key : keys) {
+        words.push_back(EffectiveSortNulls(key.Direction, key.Nulls) == ESortNulls::First);
+    }
+    words.insert(words.end(), {workStride, topK.value_or(-1), readsCarries});
+    return words;
+}
 
 enum class EAggregateOutputKeyKind {
     Fixed,
