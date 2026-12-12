@@ -444,7 +444,7 @@ TEST_P(FilterKernelTask, ViewsEveryBatchAndReleasesItWithTheView) {
     // Room for every view and the end: a full output blocks the task before its call.
     TOneToOneConnection output(values.size() + 1);
     TKernelTask task(std::make_shared<TKernelCode>(TKernelCode{.Slot = kernel.Slot, .Words = {-1}}),
-        TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
+        {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
     for (size_t i = 0; i < values.size(); ++i) {
         ASSERT_TRUE(input.Push(0, TRowSet{
             .Columns = &columns[i],
@@ -457,6 +457,8 @@ TEST_P(FilterKernelTask, ViewsEveryBatchAndReleasesItWithTheView) {
     }
     input.Finish(0);
 
+    // The call without input first, then a view per batch.
+    EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);

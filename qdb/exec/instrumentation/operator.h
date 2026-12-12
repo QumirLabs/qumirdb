@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace NQdb {
@@ -14,6 +15,10 @@ namespace NQdb {
 // Logical payload of selected, non-NULL values; metadata and allocator
 // overhead are excluded. Width -1 denotes variable-length string data.
 std::vector<int64_t> InstrumentationColumnWidths(const NQumir::NAst::TTypePtr& type);
+
+// Whether an operator of `kind` (a task's DebugKind, an exec stage's kind name)
+// builds its output, so its output bytes are materialized_bytes.
+bool MaterializesOutput(std::string_view kind);
 
 struct TRowSetInstrumentation {
     std::shared_ptr<TKernelSlot> Kernel;
@@ -49,6 +54,8 @@ struct TOperatorInstrumentation {
     uint64_t InputPayloadBytes(const TRowSet& rowSet, size_t input) const;
     void SetRetainedInputBytes(uint64_t bytes);
     void RetainInput(const TRowSet& rowSet, size_t input, bool append = true);
+    // A retained batch of `input` was given back.
+    void ReleaseInput(const TRowSet& rowSet, size_t input);
 
     // `side` numbers the hash tables of the operator: the sides of a join, or
     // the sets of a grouping-sets aggregate.

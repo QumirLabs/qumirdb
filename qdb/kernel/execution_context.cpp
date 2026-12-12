@@ -243,16 +243,19 @@ bool TRowErrorDeferral::Deferred() const noexcept {
     return Context_ && Context_->RowErrorDeferred;
 }
 
-TTaskExecutionGuard::TTaskExecutionGuard(TExecutionContext& context, size_t task)
+TTaskExecutionGuard::TTaskExecutionGuard(
+    TExecutionContext& context, size_t task, TOperatorInstrumentation* instrumentation)
     : Context_(context)
     , Previous_(CurrentContext)
     , PreviousHeap_(context.Heap)
+    , PreviousInstrumentation_(context.Instrumentation)
 {
     if (!context.State) {
         throw std::logic_error("task execution requires a task table");
     }
     auto& heap = context.State->Heap(task);
     Context_.Heap = &heap;
+    Context_.Instrumentation = instrumentation;
     CurrentContext = &Context_;
     heap.Collect();
 }
@@ -260,6 +263,22 @@ TTaskExecutionGuard::TTaskExecutionGuard(TExecutionContext& context, size_t task
 TTaskExecutionGuard::~TTaskExecutionGuard() {
     Context_.Heap->Collect();
     Context_.Heap = PreviousHeap_;
+    Context_.Instrumentation = PreviousInstrumentation_;
+    CurrentContext = Previous_;
+}
+
+TKeptInputsScope::TKeptInputsScope(TKeptInputs& inputs) noexcept
+    : Previous_(CurrentContext)
+{
+    if (!CurrentContext) {
+        CurrentContext = &Context_;
+    }
+    PreviousInputs_ = CurrentContext->KeptInputs;
+    CurrentContext->KeptInputs = &inputs;
+}
+
+TKeptInputsScope::~TKeptInputsScope() {
+    CurrentContext->KeptInputs = PreviousInputs_;
     CurrentContext = Previous_;
 }
 

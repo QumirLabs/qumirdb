@@ -141,6 +141,7 @@
   (fun qdb_kernel_need_input ((var port i64)) -> i64 (block (return port)))
   (fun qdb_kernel_has_output () -> i64 (block (return -2)))
   (fun qdb_kernel_finished () -> i64 (block (return -3)))
+  (fun qdb_kernel_error () -> i64 (block (return -1)))
   ;; The port of the call without input that asks for the next output (KernelNoInput).
   (fun qdb_kernel_no_input () -> i64 (block (return -1)))
 
@@ -170,6 +171,12 @@
     (block
       (var owners = (cast (call qdb_alloc (* (+ (+ buffers inputs) 2) 8)) <ptr i64>))
       (= owners [0] buffers)
+      ;; Null until qdb_rowset_own: the host destroys the record of a call that throws.
+      (var i = 1)
+      (while (<= i buffers)
+        (block
+          (= owners [i] 0)
+          (= i (+ i 1))))
       (= owners [(+ buffers 1)] 0)
       (field_assign out Columns columns)
       (field_assign out ColumnCount column_count)
@@ -218,6 +225,32 @@
       (field_assign input Destroy (cast 0 <ptr i64>))
       (= owners [(+ (+ count_at count) 1)] (cast taken i64))
       (= owners [count_at] (+ count 1))))
+
+  ;; The running task's hold on the inputs it is lent (TKeptInputs). Keep makes
+  ;; the call's input outlive the call (once: a second keep fails) and returns
+  ;; the copy the kernel reads it through from then on. Release gives that back
+  ;; at once; forget drops it after qdb_rowset_take moved it into an output. The
+  ;; task releases the rest when it ends early, and the output of a call that
+  ;; fails, with the inputs taken into it.
+  (fun qdb_kernel_keep ((var input <ptr TRowSet>)) -> <ptr TRowSet> (attrs extern) (block))
+  (fun qdb_kernel_release ((var kept <ptr TRowSet>)) -> void (attrs extern) (block))
+  (fun qdb_kernel_forget ((var kept <ptr TRowSet>)) -> void (attrs extern) (block))
+
+  ;; The running task's operator instrumentation (EXPLAIN ANALYZE); no-ops when
+  ;; the query is not instrumented. `side` numbers the operator's hash tables,
+  ;; `input` its input ports; join is 1 for a join table.
+  (fun qdb_observe_hash
+       ((var table <ptr HashTable>) (var side i64) (var join i64)
+        (var string_buffers <ptr i64>) (var string_count i64)) -> void
+    (attrs extern) (block))
+  (fun qdb_observe_hash_released ((var side i64)) -> void (attrs extern) (block))
+  (fun qdb_observe_build_table
+       ((var side i64) (var keys i64) (var capacity i64) (var bytes i64)) -> void
+    (attrs extern) (block))
+  (fun qdb_observe_retained ((var batch <ptr TRowSet>) (var input i64)) -> void
+    (attrs extern) (block))
+  (fun qdb_observe_released ((var batch <ptr TRowSet>) (var input i64)) -> void
+    (attrs extern) (block))
 
   ;; realloc implemented in Oz on top of qdb_alloc/qdb_free: the caller passes
   ;; the number of live bytes to preserve (old_size), so we copy only that much

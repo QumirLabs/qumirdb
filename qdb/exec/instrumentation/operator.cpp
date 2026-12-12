@@ -1,6 +1,8 @@
 #include <qdb/exec/instrumentation/operator.h>
 
 #include <qdb/kernel/column_value.h>
+#include <qdb/kernel/execution_context.h>
+#include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
@@ -42,6 +44,12 @@ void TRowSetInstrumentation::Add(const TRowSet& rowSet) {
     Bytes += values[1];
 }
 
+bool MaterializesOutput(std::string_view kind) {
+    return kind == "aggregate" || kind == "join" || kind == "cross-join" || kind == "sort"
+        || kind == "top-sort" || kind == "window" || kind == "late-materialize"
+        || kind == "hash-shuffle" || kind == "cte-producer";
+}
+
 uint64_t TOperatorInstrumentation::InputPayloadBytes(const TRowSet& rowSet, size_t input) const {
     auto counter = Inputs.at(input);
     counter.Rows = 0;
@@ -62,6 +70,10 @@ void TOperatorInstrumentation::SetRetainedInputBytes(uint64_t bytes) {
 void TOperatorInstrumentation::RetainInput(const TRowSet& rowSet, size_t input, bool append) {
     const auto bytes = InputPayloadBytes(rowSet, input);
     SetRetainedInputBytes(append ? RetainedInputBytes + bytes : bytes);
+}
+
+void TOperatorInstrumentation::ReleaseInput(const TRowSet& rowSet, size_t input) {
+    SetRetainedInputBytes(RetainedInputBytes - InputPayloadBytes(rowSet, input));
 }
 
 void TOperatorInstrumentation::ObserveHash(
@@ -148,4 +160,48 @@ void TOperatorInstrumentation::Update()
     BuildMemoryPeakBytes = std::max(BuildMemoryPeakBytes, RetainedInputBytes + memory);
 }
 
+namespace {
+
+TOperatorInstrumentation* RunningCounters() noexcept {
+    auto* context = TryExecutionContext();
+    return context ? context->Instrumentation : nullptr;
+}
+
+} // namespace
+
 } // namespace NQdb
+
+extern "C" {
+
+void qdb_observe_hash(void* table, int64_t side, int64_t join, const int64_t* stringBuffers, int64_t stringCount) {
+    if (auto* counters = NQdb::RunningCounters()) {
+        counters->ObserveHash(table, side, join != 0,
+            std::span(stringBuffers, static_cast<size_t>(stringCount)));
+    }
+}
+
+void qdb_observe_hash_released(int64_t side) {
+    if (auto* counters = NQdb::RunningCounters()) {
+        counters->ReleaseHash(side);
+    }
+}
+
+void qdb_observe_build_table(int64_t side, int64_t keys, int64_t capacity, int64_t bytes) {
+    if (auto* counters = NQdb::RunningCounters()) {
+        counters->ObserveBuildTable(side, keys, capacity, bytes);
+    }
+}
+
+void qdb_observe_retained(const NQdb::TRowSet* batch, int64_t input) {
+    if (auto* counters = NQdb::RunningCounters()) {
+        counters->RetainInput(*batch, input);
+    }
+}
+
+void qdb_observe_released(const NQdb::TRowSet* batch, int64_t input) {
+    if (auto* counters = NQdb::RunningCounters()) {
+        counters->ReleaseInput(*batch, input);
+    }
+}
+
+} // extern "C"

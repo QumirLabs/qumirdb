@@ -71,10 +71,11 @@ constexpr const char* ArenaAdapterTestSource = R"(
                   (== (field ht OwnedBlockCapacity) 0)))))
 
   ;; Builds a rowset over a fresh column and one more buffer that takes two inputs.
+  ;; Its last buffer stays unset, as in a call that fails before it.
   (fun test_rowset_take
        ((var out <ref TRowSet>) (var first <ref TRowSet>) (var second <ref TRowSet>))
     (block
-      (var columns = (call qdb_rowset_begin out 1 3 1 2))
+      (var columns = (call qdb_rowset_begin out 1 3 2 2))
       (call qdb_rowset_own out 1 (call qdb_alloc 24))
       (call qdb_rowset_take out first)
       (call qdb_rowset_take out second))))
@@ -277,7 +278,8 @@ TEST(OwnedBlocks, RowSetOwnsItsBuffersAndTheInputsItTakes) {
     EXPECT_EQ(destroyed, 0);
     auto* owners = static_cast<int64_t*>(out.Private);
     ASSERT_NE(owners, nullptr);
-    EXPECT_EQ(owners[0], 2);
+    EXPECT_EQ(owners[0], 3);
+    EXPECT_EQ(owners[3], 0);
     EXPECT_EQ(NQdb::KernelOwnedInputs(owners)[0], 2);
     NQdb::DestroyKernelOwnedRowSet(&out);
     EXPECT_EQ(destroyed, 2);

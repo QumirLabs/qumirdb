@@ -17,6 +17,8 @@ struct TFunction;
 namespace NQdb {
 
 class TKernelExtentCache;
+class TKeptInputs;
+struct TOperatorInstrumentation;
 struct TVmProgram;
 class TVmExecutionState;
 
@@ -77,6 +79,12 @@ struct TExecutionContext {
     // Set by TRowErrorDeferral for the kernel calls it encloses.
     bool DeferRowErrors = false;
     bool RowErrorDeferred = false;
+    // The running task's counters when the query is instrumented, set by
+    // TTaskExecutionGuard: the kernel's qdb_observe_* calls report to them.
+    TOperatorInstrumentation* Instrumentation = nullptr;
+    // Set by TKeptInputsScope for a driver's kernel calls: qdb_kernel_keep
+    // registers there.
+    TKeptInputs* KeptInputs = nullptr;
 
     int64_t Invoke(
         const std::shared_ptr<TVmProgram>& program,
@@ -111,7 +119,8 @@ private:
 
 class TTaskExecutionGuard {
 public:
-    TTaskExecutionGuard(TExecutionContext& context, size_t task);
+    TTaskExecutionGuard(
+        TExecutionContext& context, size_t task, TOperatorInstrumentation* instrumentation = nullptr);
     ~TTaskExecutionGuard();
     TTaskExecutionGuard(const TTaskExecutionGuard&) = delete;
     TTaskExecutionGuard& operator=(const TTaskExecutionGuard&) = delete;
@@ -120,6 +129,22 @@ private:
     TExecutionContext& Context_;
     TExecutionContext* Previous_;
     TKernelHeap* PreviousHeap_;
+    TOperatorInstrumentation* PreviousInstrumentation_;
+};
+
+// Pins a driver's kept inputs for the kernel calls in its scope, on a context
+// of its own outside a scheduler.
+class TKeptInputsScope {
+public:
+    explicit TKeptInputsScope(TKeptInputs& inputs) noexcept;
+    ~TKeptInputsScope();
+    TKeptInputsScope(const TKeptInputsScope&) = delete;
+    TKeptInputsScope& operator=(const TKeptInputsScope&) = delete;
+
+private:
+    TExecutionContext Context_;
+    TExecutionContext* Previous_;
+    TKeptInputs* PreviousInputs_;
 };
 
 // Standalone processor calls have no scheduler. They use their own heap,

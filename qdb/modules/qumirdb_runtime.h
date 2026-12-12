@@ -9,6 +9,10 @@
 
 struct qdb_string_view;
 
+namespace NQdb {
+struct TRowSet;
+} // namespace NQdb
+
 // Chunked bump arena for strings produced during kernel evaluation (e.g. `||`
 // concatenation via qdb_string_concat). It never moves bytes it has already handed
 // out - new blocks are appended, existing blocks stay put - so every StringView it
@@ -51,6 +55,19 @@ extern "C" {
 // The LLVM JIT resolves these symbols through the process symbol table.
 void* qdb_alloc(int64_t size);
 void qdb_free(void* ptr);
+
+// The running kernel task's kept inputs (TKeptInputs, kernel/kept_inputs.h).
+NQdb::TRowSet* qdb_kernel_keep(NQdb::TRowSet* input);
+void qdb_kernel_release(NQdb::TRowSet* kept);
+void qdb_kernel_forget(NQdb::TRowSet* kept);
+
+// The running task's operator instrumentation (exec/instrumentation/operator.h);
+// no-ops when the query is not instrumented.
+void qdb_observe_hash(void* table, int64_t side, int64_t join, const int64_t* stringBuffers, int64_t stringCount);
+void qdb_observe_hash_released(int64_t side);
+void qdb_observe_build_table(int64_t side, int64_t keys, int64_t capacity, int64_t bytes);
+void qdb_observe_retained(const NQdb::TRowSet* batch, int64_t input);
+void qdb_observe_released(const NQdb::TRowSet* batch, int64_t input);
 
 int64_t qdb_filter_string_compare(
     const uint8_t* left, int64_t leftSize,

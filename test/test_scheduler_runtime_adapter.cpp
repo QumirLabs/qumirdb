@@ -2282,11 +2282,8 @@ void* DroppingKernelCreate(const TKernelParams* params) {
     return const_cast<TKernelParams*>(params);
 }
 
-// Keeps no rows: each batch moves into the owner record of an empty output.
-int64_t DroppingKernelExecute(void*, int64_t, TRowSet* input, TRowSet* output) {
-    if (!input) {
-        return KernelFinished;
-    }
+// An output of `rows` rows without columns whose owner record takes `input`.
+TRowSet TakingOutput(TRowSet* input, int64_t rows) {
     auto* taken = static_cast<TRowSet*>(qdb_alloc(sizeof(TRowSet)));
     *taken = *input;
     input->Destroy = nullptr;
@@ -2294,8 +2291,19 @@ int64_t DroppingKernelExecute(void*, int64_t, TRowSet* input, TRowSet* output) {
     owners[0] = 0;
     owners[1] = 1;
     owners[2] = reinterpret_cast<int64_t>(taken);
-    *output = {.Private = owners, .RefCount = 1};
-    return 0;
+    return {.RowCount = rows, .Private = owners, .RefCount = 1};
+}
+
+// Keeps no rows: each batch moves into the owner record of an empty output.
+int64_t DroppingKernelExecute(void*, int64_t port, TRowSet* input, TRowSet* output) {
+    if (port == KernelNoInput) {
+        return KernelNeedInput;
+    }
+    if (!input) {
+        return KernelFinished;
+    }
+    *output = TakingOutput(input, 0);
+    return KernelNeedInput;
 }
 
 } // namespace
@@ -2312,8 +2320,10 @@ TEST(SchedulerRuntimeAdapter, KernelTaskCreatesOnceAndReleasesAnEmptyOutput) {
     DroppingKernelCreates = 0;
     TKernelTask task(
         std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
-        TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
+        {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
 
+    // The first call, without input, asks the kernel for the port it reads.
+    EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
     for (int batch = 0; batch < 2; ++batch) {
         ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
@@ -2369,19 +2379,21 @@ TEST(SchedulerRuntimeAdapter, KernelTaskCallsWithoutInputWhileTheKernelHasOutput
         reinterpret_cast<void*>(&SplittingKernelExecute),
     };
     SplittingKernelPorts.clear();
+    SplittingKernelRows = 0;
     TKernelTask task(
         std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
-        TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
+        {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
 
     ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
     ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
     input.Finish(0);
-    for (int call = 0; call < 4; ++call) {
+    for (int call = 0; call < 5; ++call) {
         EXPECT_EQ(task.Execute(), ETaskResult::OK);
     }
     EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
 
-    EXPECT_EQ(SplittingKernelPorts, (std::vector<int64_t>{0, KernelNoInput, 0, KernelNoInput, 0}));
+    EXPECT_EQ(SplittingKernelPorts,
+        (std::vector<int64_t>{KernelNoInput, 0, KernelNoInput, 0, KernelNoInput, 0}));
     EXPECT_EQ(destroyCount.load(), 2);
     for (int64_t rows : {3, 3, 2, 2}) {
         TRowSet batch;
@@ -2432,7 +2444,7 @@ std::unique_ptr<TKernelTask> MakeScriptedKernelTask(
     };
     return std::make_unique<TKernelTask>(
         std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
-        TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
+        std::vector{TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
 }
 
 } // namespace
@@ -2444,7 +2456,8 @@ TEST(SchedulerRuntimeAdapter, KernelTaskWaitsForRoomWhileTheKernelHasOutput) {
     TOneToOneConnection input(1);
     TOneToOneConnection output(1);
     auto task = MakeScriptedKernelTask(
-        {{KernelHasOutput, 1}, {KernelNeedInput, 2}, {KernelFinished, 3}}, input, output);
+        {{KernelNeedInput, 0}, {KernelHasOutput, 1}, {KernelNeedInput, 2}, {KernelFinished, 3}},
+        input, output);
     ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
     input.Finish(0);
     const auto drain = [&](int64_t rows) {
@@ -2455,8 +2468,9 @@ TEST(SchedulerRuntimeAdapter, KernelTaskWaitsForRoomWhileTheKernelHasOutput) {
     };
 
     EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
     EXPECT_EQ(task->Execute(), ETaskResult::BLOCKED_OUTPUT);
-    EXPECT_EQ(ScriptedKernelPorts, (std::vector<int64_t>{0}));
+    EXPECT_EQ(ScriptedKernelPorts, (std::vector<int64_t>{KernelNoInput, 0}));
     drain(1);
     EXPECT_EQ(task->Execute(), ETaskResult::OK);
     EXPECT_EQ(task->Execute(), ETaskResult::BLOCKED_OUTPUT);
@@ -2466,9 +2480,9 @@ TEST(SchedulerRuntimeAdapter, KernelTaskWaitsForRoomWhileTheKernelHasOutput) {
     TRowSet none;
     EXPECT_EQ(output.Fetch(0, none), EFetchResult::FINISHED);
 
-    EXPECT_EQ(ScriptedKernelPorts, (std::vector<int64_t>{0, KernelNoInput, 0}));
+    EXPECT_EQ(ScriptedKernelPorts, (std::vector<int64_t>{KernelNoInput, 0, KernelNoInput, 0}));
     EXPECT_EQ(destroyCount.load(), 1);
-    EXPECT_EQ(ScriptedKernelOutputReleases.load(), 3);
+    EXPECT_EQ(ScriptedKernelOutputReleases.load(), 4);
 }
 
 // A status outside the loop fails the task and still releases the output.
@@ -2480,28 +2494,250 @@ TEST(SchedulerRuntimeAdapter, KernelTaskRejectsAStatusOutsideTheLoop) {
     };
     for (const auto& [status, inputEnded, error] : {
             TCase{KernelNeedInput, true, "the kernel asks for input 0 after its end"},
-            TCase{-1, false, "unsupported kernel status -1"},
-            TCase{1, false, "unsupported kernel status 1"}}) {
+            TCase{KernelError, false, "the kernel failed with status ERROR"},
+            TCase{-4, false, "unsupported kernel status -4"},
+            TCase{1, false, "the kernel asks for input 1 of 1"}}) {
         std::atomic<int> destroyCount = 0;
         TOneToOneConnection input(1);
         TOneToOneConnection output(1);
-        auto task = MakeScriptedKernelTask({{status, 2}}, input, output);
+        auto task = MakeScriptedKernelTask({{KernelNeedInput, 0}, {status, 2}}, input, output);
         if (inputEnded) {
             input.Finish(0);
         } else {
             ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
         }
+        EXPECT_EQ(task->Execute(), ETaskResult::OK);
         try {
             task->Execute();
             ADD_FAILURE() << "status " << status << " passed";
         } catch (const std::logic_error& e) {
             EXPECT_NE(std::string(e.what()).find(error), std::string::npos) << e.what();
         }
-        EXPECT_EQ(ScriptedKernelOutputReleases.load(), 1) << status;
+        EXPECT_EQ(ScriptedKernelOutputReleases.load(), 2) << status;
         EXPECT_EQ(destroyCount.load(), inputEnded ? 0 : 1) << status;
         TRowSet none;
         EXPECT_EQ(output.Fetch(0, none), EFetchResult::NO_DATA) << status;
     }
+}
+
+namespace {
+
+std::vector<int64_t> TwoPortKernelPorts;
+
+// Reads input 1 to its end, then input 0, and passes every batch on.
+int64_t TwoPortKernelExecute(void*, int64_t port, TRowSet* input, TRowSet* output) {
+    TwoPortKernelPorts.push_back(port);
+    if (port == KernelNoInput) {
+        return 1;
+    }
+    if (!input) {
+        return port == 1 ? KernelNeedInput : KernelFinished;
+    }
+    *output = TakingOutput(input, input->RowCount);
+    return port;
+}
+
+} // namespace
+
+// The kernel names the port of every batch: the task reads only that input and
+// feeds null at the end of each.
+TEST(SchedulerRuntimeAdapter, KernelTaskReadsThePortTheKernelAsksFor) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection left(2);
+    TOneToOneConnection right(2);
+    TOneToOneConnection output(8);
+    auto slot = std::make_shared<TKernelSlot>();
+    slot->Fns = {
+        reinterpret_cast<void*>(&DroppingKernelCreate),
+        reinterpret_cast<void*>(&TwoPortKernelExecute),
+    };
+    TwoPortKernelPorts.clear();
+    TKernelTask task(
+        std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
+        {TInputPort{.Connection = &left}, TInputPort{.Connection = &right}},
+        TOutputPort{.Connection = &output});
+
+    EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    // A batch of the other input stays where it is.
+    ASSERT_TRUE(left.Push(0, MakeRowSet(1, &destroyCount)));
+    EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
+    ASSERT_TRUE(right.Push(0, MakeRowSet(2, &destroyCount)));
+    right.Finish(0);
+    EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    left.Finish(0);
+    EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
+
+    EXPECT_EQ(TwoPortKernelPorts, (std::vector<int64_t>{KernelNoInput, 1, 1, 0, 0}));
+    for (int64_t rows : {2, 1}) {
+        TRowSet batch;
+        ASSERT_EQ(output.Fetch(0, batch), EFetchResult::OK);
+        EXPECT_EQ(batch.RowCount, rows);
+        Release(&batch);
+    }
+    TRowSet none;
+    EXPECT_EQ(output.Fetch(0, none), EFetchResult::FINISHED);
+    EXPECT_EQ(destroyCount.load(), 2);
+}
+
+namespace {
+
+enum class EKeeping {
+    GivesBack,
+    TakesTheLast,
+    // Takes the last, then fails, as a call can after a take.
+    ThrowsAfterTake,
+    KeepsTwice,
+};
+
+std::vector<TRowSet*> KeepingKernelKept;
+EKeeping KeepingKernelMode = EKeeping::GivesBack;
+
+// Keeps every batch past its call. At the end of its input it gives them back,
+// or first moves the last one into its output.
+int64_t KeepingKernelExecute(void*, int64_t port, TRowSet* input, TRowSet* output) {
+    if (port == KernelNoInput) {
+        return KernelNeedInput;
+    }
+    if (input) {
+        KeepingKernelKept.push_back(qdb_kernel_keep(input));
+        if (KeepingKernelMode == EKeeping::KeepsTwice) {
+            qdb_kernel_keep(input);
+        }
+        return KernelNeedInput;
+    }
+    if (KeepingKernelMode != EKeeping::GivesBack) {
+        auto* last = KeepingKernelKept.back();
+        KeepingKernelKept.pop_back();
+        *output = TakingOutput(last, last->RowCount);
+        qdb_kernel_forget(last);
+        if (KeepingKernelMode == EKeeping::ThrowsAfterTake) {
+            throw std::runtime_error("the kernel fails after a take");
+        }
+    }
+    for (auto* kept : KeepingKernelKept) {
+        qdb_kernel_release(kept);
+    }
+    KeepingKernelKept.clear();
+    return KernelFinished;
+}
+
+std::unique_ptr<TKernelTask> MakeKeepingKernelTask(
+    EKeeping mode, TOneToOneConnection& input, TOneToOneConnection& output)
+{
+    KeepingKernelKept.clear();
+    KeepingKernelMode = mode;
+    auto slot = std::make_shared<TKernelSlot>();
+    slot->Fns = {
+        reinterpret_cast<void*>(&DroppingKernelCreate),
+        reinterpret_cast<void*>(&KeepingKernelExecute),
+    };
+    return std::make_unique<TKernelTask>(
+        std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
+        std::vector{TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
+}
+
+} // namespace
+
+// Kept batches outlive their calls until the kernel gives them back.
+TEST(SchedulerRuntimeAdapter, KernelTaskReleasesTheBatchesTheKernelGivesBack) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(2);
+    TOneToOneConnection output(1);
+    auto task = MakeKeepingKernelTask(EKeeping::GivesBack, input, output);
+    ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
+    input.Finish(0);
+    for (int call = 0; call < 3; ++call) {
+        EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    }
+    EXPECT_EQ(destroyCount.load(), 0);
+    EXPECT_EQ(task->Execute(), ETaskResult::FINISHED);
+    EXPECT_EQ(destroyCount.load(), 2);
+    task.reset();
+    EXPECT_EQ(destroyCount.load(), 2);
+}
+
+// A batch moved into an output is released once, by the output, even after
+// the task is gone and on another thread.
+TEST(SchedulerRuntimeAdapter, KernelTaskLeavesATakenBatchToItsOutput) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(2);
+    TOneToOneConnection output(1);
+    auto task = MakeKeepingKernelTask(EKeeping::TakesTheLast, input, output);
+    ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
+    input.Finish(0);
+    for (int call = 0; call < 3; ++call) {
+        EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    }
+    EXPECT_EQ(task->Execute(), ETaskResult::FINISHED);
+    // The first batch went back; the second is in the output.
+    EXPECT_EQ(destroyCount.load(), 1);
+    task.reset();
+    EXPECT_EQ(destroyCount.load(), 1);
+    std::thread([&] {
+        TRowSet batch;
+        ASSERT_EQ(output.Fetch(0, batch), EFetchResult::OK);
+        EXPECT_EQ(batch.RowCount, 2);
+        Release(&batch);
+    }).join();
+    EXPECT_EQ(destroyCount.load(), 2);
+}
+
+// A task that ends early (cancel, LIMIT, error) releases what the kernel keeps.
+TEST(SchedulerRuntimeAdapter, KernelTaskReleasesKeptBatchesWhenItEndsEarly) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(2);
+    TOneToOneConnection output(1);
+    auto task = MakeKeepingKernelTask(EKeeping::GivesBack, input, output);
+    ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
+    for (int call = 0; call < 3; ++call) {
+        EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    }
+    EXPECT_EQ(destroyCount.load(), 0);
+    task.reset();
+    EXPECT_EQ(destroyCount.load(), 2);
+}
+
+// A call that fails after a take releases the taken batch through the output it
+// was building; the task's end releases the batch it still keeps.
+TEST(SchedulerRuntimeAdapter, KernelTaskReleasesATakenBatchWhenTheCallFails) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(2);
+    TOneToOneConnection output(1);
+    auto task = MakeKeepingKernelTask(EKeeping::ThrowsAfterTake, input, output);
+    ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
+    input.Finish(0);
+    for (int call = 0; call < 3; ++call) {
+        EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    }
+    EXPECT_THROW(task->Execute(), std::runtime_error);
+    EXPECT_EQ(destroyCount.load(), 1);
+    task.reset();
+    EXPECT_EQ(destroyCount.load(), 2);
+}
+
+// A second keep of a batch fails instead of returning a copy that owns nothing.
+TEST(SchedulerRuntimeAdapter, KernelTaskRejectsASecondKeep) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(1);
+    TOneToOneConnection output(1);
+    auto task = MakeKeepingKernelTask(EKeeping::KeepsTwice, input, output);
+    ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    try {
+        task->Execute();
+        ADD_FAILURE() << "the second keep did not fail";
+    } catch (const std::logic_error& error) {
+        EXPECT_STREQ(error.what(), "qdb_kernel_keep: the batch is not the call's input, or is kept already");
+    }
+    EXPECT_EQ(destroyCount.load(), 0);
+    task.reset();
+    EXPECT_EQ(destroyCount.load(), 1);
 }
 
 TEST(SchedulerRuntimeAdapter, HashShuffleTreatsFullSelectionAsNoSelection) {

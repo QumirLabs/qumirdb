@@ -1386,6 +1386,12 @@ function createQdbEnv(getMemory, holder) {
     }
     return ptr;
   };
+  const runningTask = (call) => {
+    if (!holder.task) {
+      throw new Error(`${call} outside a kernel task`);
+    }
+    return holder.task;
+  };
   // A runtime function that fails on a row records the failure instead of
   // throwing while the kernel call defers row errors (DeferRowError natively).
   const deferRowError = () => {
@@ -1532,6 +1538,23 @@ function createQdbEnv(getMemory, holder) {
     // in Oz (qumirdb.oz) on top of qdb_alloc/qdb_free.
     qdb_alloc: (size) => toWasmPtr(alloc(size)),
     qdb_free: (ptr) => holder.arena.free(Number(ptr)),
+
+    // The running KernelTask (KernelTask.pinned): the inputs it keeps, and its
+    // counters when the query is instrumented.
+    qdb_kernel_keep: (input) => toWasmPtr(runningTask('qdb_kernel_keep').keep(Number(input))),
+    qdb_kernel_release: (kept) => runningTask('qdb_kernel_release').release(Number(kept)),
+    qdb_kernel_forget: (kept) => runningTask('qdb_kernel_forget').forget(Number(kept)),
+    qdb_observe_hash: (table, side, join, buffers, count) => holder.task?.instrumentation?.hash(
+      Number(table), Number(side), Number(join) !== 0, Number(buffers), Number(count)),
+    qdb_observe_hash_released: (side) =>
+      holder.task?.instrumentation?.hashReleased(Number(side)),
+    qdb_observe_build_table: (side, keys, capacity, bytes) =>
+      holder.task?.instrumentation?.buildTable(
+        Number(side), Number(keys), Number(capacity), Number(bytes)),
+    qdb_observe_retained: (batch, input) =>
+      holder.task?.instrumentation?.retainAt(Number(batch), Number(input)),
+    qdb_observe_released: (batch, input) =>
+      holder.task?.instrumentation?.releaseAt(Number(batch), Number(input)),
 
     // builtin::memcmp is declared as an external symbol rather than lowered to
     // an LLVM intrinsic, so wasm imports it. Returns i32, not i64.
@@ -2239,9 +2262,9 @@ function materializeWasmRowSet(arena, layout, output, rowsetPtr) {
 // Frees a kernel-built rowset, as DestroyKernelOwnedRowSet natively: walks the
 // owner record stored in Private (owners[0] = count, then one qdb_alloc'd
 // pointer per buffer, then the count of taken inputs and their copies), frees
-// each buffer, releases each taken input, then frees the record and the rowset
-// shell. Values must already be copied to JS (materializeWasmRowSet) — the
-// wasm memory is dead afterward.
+// each buffer, releases each taken input whose Destroy is set, then frees the
+// record and the rowset shell. Values must already be copied to JS
+// (materializeWasmRowSet) — the wasm memory is dead afterward.
 function destroyKernelOwnedRowSet(state, rowsetPtr) {
   const free = (p) => state.arena.free(p);
   const dv = state.arena.view();
@@ -2256,7 +2279,9 @@ function destroyKernelOwnedRowSet(state, rowsetPtr) {
     const taken = Number(dv.getBigInt64(inputsPtr, true));
     for (let i = 0; i < taken; ++i) {
       const inputPtr = readPointer(dv, inputsPtr + (i + 1) * 8);
-      releaseLentInput(state.lentInputs, readPointer(dv, inputPtr + rs.private));
+      if (readPointer(dv, inputPtr + rs.destroy) !== 0) {
+        releaseLentInput(state.lentInputs, readPointer(dv, inputPtr + rs.private));
+      }
       free(inputPtr);
     }
     free(ownersPtr);
@@ -3528,9 +3553,10 @@ class OneRowTask {
   }
 }
 
-// Drives a stage kernel of the create/execute ABI with one input and one
-// output, as TKernelTask natively: feeds it every input batch, then null at the
-// end, and pushes each output batch it fills.
+// Drives a stage kernel of the create/execute ABI with input ports 0..n-1 and
+// one output, as TKernelTask natively: feeds it the next batch of the port it
+// asks for, or null at that port's end, calls it without input while it has
+// output, and pushes each output batch it fills.
 class KernelTask {
   constructor(stage, layout, shared) {
     this.stage = stage;
@@ -3539,13 +3565,89 @@ class KernelTask {
     this.kernel = null;
     this.run = null;
     this.state = null;
-    // What the last execute asked for (layout.kernelStatus).
-    this.status = layout.kernelStatus.needInput;
-    this.inputEnded = false;
+    // What the last execute asked for (layout.kernelStatus). The first call has
+    // no input, as after HAS_OUTPUT: the kernel names the port it reads first.
+    this.status = layout.kernelStatus.hasOutput;
+    // Per input port: its end was fed.
+    this.inputEnded = [];
     this.done = false;
     this.rows = 0;
+    // The descriptors of the inputs the kernel keeps (qdb_kernel_keep), as
+    // TKeptInputs natively: destroy() releases what is left.
+    this.kept = new Set();
+    // The input of the running call, until the kernel keeps it.
+    this.lentPtr = 0;
     shared.lentInputs ||= new Map();
     shared.lentInputCount ||= 0;
+  }
+
+  // Runs a kernel call with this task pinned for the kernel's qdb_kernel_* and
+  // qdb_observe_* imports, as the execution context pins it natively.
+  pinned(kernel, call) {
+    const holder = kernel.holder;
+    const previous = holder.task;
+    holder.task = this;
+    try {
+      return call();
+    } finally {
+      holder.task = previous;
+    }
+  }
+
+  // qdb_kernel_keep: a copy of the lent descriptor, which takes over its release.
+  // Only the call's input, once: a second copy would own nothing.
+  keep(ptr) {
+    if (!ptr || ptr !== this.lentPtr) {
+      throw new Error("qdb_kernel_keep: the batch is not the call's input, or is kept already");
+    }
+    this.lentPtr = 0;
+    const { arena } = this.shared;
+    const rs = this.layout.rowset;
+    const kept = arena.alloc(rs.size, 8);
+    arena.bytes().copyWithin(kept, ptr, ptr + rs.size);
+    writePointer(arena.view(), ptr + rs.destroy, 0);
+    this.kept.add(kept);
+    return kept;
+  }
+
+  // qdb_kernel_release: the kept batch goes back now.
+  release(kept) {
+    if (!this.kept.delete(kept)) {
+      throw new Error('qdb_kernel_release: the batch is not kept');
+    }
+    this.releaseKept(kept);
+  }
+
+  // qdb_kernel_forget: qdb_rowset_take moved the kept batch into an output,
+  // whose owner record releases it.
+  forget(kept) {
+    if (!this.kept.has(kept)) {
+      throw new Error('qdb_kernel_forget: the batch is not kept');
+    }
+    if (readPointer(this.shared.arena.view(), kept + this.layout.rowset.destroy) !== 0) {
+      throw new Error('qdb_kernel_forget: the batch is not taken into an output');
+    }
+    this.kept.delete(kept);
+    this.shared.arena.free(kept);
+  }
+
+  releaseKept(kept) {
+    const { arena } = this.shared;
+    const rs = this.layout.rowset;
+    const view = arena.view();
+    if (readPointer(view, kept + rs.destroy) !== 0) {
+      releaseLentInput(this.shared.lentInputs, readPointer(view, kept + rs.private));
+    }
+    arena.free(kept);
+  }
+
+  // The task ends before the kernel gave back what it keeps: cancel, an early
+  // LIMIT, an error.
+  destroy() {
+    for (const kept of this.kept) {
+      this.releaseKept(kept);
+    }
+    this.kept.clear();
   }
 
   async bind() {
@@ -3563,7 +3665,8 @@ class KernelTask {
     // No string arena: string scratch is freed after every call.
     writePointer(view, paramsPtr + params.strings, 0);
     writePointer(view, paramsPtr + params.words, wordsPtr);
-    this.state = kernelExport(kernel, this.stage, 'create')(toWasmPtr(paramsPtr));
+    const create = kernelExport(kernel, this.stage, 'create');
+    this.state = this.pinned(kernel, () => create(toWasmPtr(paramsPtr)));
     this.run = kernelExport(kernel, this.stage, 'execute');
     this.kernel = kernel;
   }
@@ -3593,7 +3696,12 @@ class KernelTask {
     const ptr = arena.alloc(rs.size, 8);
     arena.bytes().copyWithin(ptr, sourcePtr, sourcePtr + rs.size);
     const token = ++this.shared.lentInputCount;
+    // The selection copy is read through a kept or taken batch: it goes with
+    // the batch's release.
     this.shared.lentInputs.set(token, () => {
+      if (selectionCopy) {
+        arena.free(selectionCopy);
+      }
       if (freeSource) {
         freeSource();
       }
@@ -3605,7 +3713,7 @@ class KernelTask {
     writePointer(view, ptr + rs.selection, selectionPtr);
     writePointer(view, ptr + rs.destroy, 1);
     writePointer(view, ptr + rs.private, token);
-    return { ptr, selectionCopy, token };
+    return { ptr, token };
   }
 
   // After the call: a batch the kernel did not keep is released now.
@@ -3613,9 +3721,6 @@ class KernelTask {
     const { arena } = this.shared;
     if (readPointer(arena.view(), lent.ptr + this.layout.rowset.destroy) !== 0) {
       releaseLentInput(this.shared.lentInputs, lent.token);
-    }
-    if (lent.selectionCopy) {
-      arena.free(lent.selectionCopy);
     }
     arena.free(lent.ptr);
   }
@@ -3629,11 +3734,11 @@ class KernelTask {
     let port = statuses.noInput;
     let fetched = null;
     if (this.status !== statuses.hasOutput) {
-      fetched = this.node.inbound[0].connection.fetch();
+      fetched = this.node.inbound[this.status].connection.fetch();
       if (fetched.result === FetchResult.NO_DATA) return TaskResult.NEED_DATA;
       port = this.status;
       if (fetched.result === FetchResult.FINISHED) {
-        this.inputEnded = true;
+        this.inputEnded[port] = true;
         fetched = null;
       }
     }
@@ -3648,10 +3753,16 @@ class KernelTask {
     const lent = fetched ? this.lend(fetched.rowSet) : null;
     const outPtr = arena.alloc(rs.size, 8);
     arena.bytes().fill(0, outPtr, outPtr + rs.size);
+    const owner = { arena, layout: this.layout, lentInputs: this.shared.lentInputs };
+    this.lentPtr = lent ? lent.ptr : 0;
     const releaseStringScratch = beginKernelStringScratch(this.kernel);
     try {
-      this.status = Number(this.run(
-        this.state, BigInt(port), toWasmPtr(lent ? lent.ptr : 0), toWasmPtr(outPtr)));
+      this.status = Number(this.pinned(this.kernel, () => this.run(
+        this.state, BigInt(port), toWasmPtr(lent ? lent.ptr : 0), toWasmPtr(outPtr))));
+    } catch (error) {
+      // A partly built output releases what its record owns, the taken inputs too.
+      destroyKernelOwnedRowSet(owner, outPtr);
+      throw error;
     } finally {
       releaseStringScratch();
       if (lent) {
@@ -3660,7 +3771,6 @@ class KernelTask {
     }
     const view = arena.view();
     const rowCount = Number(view.getBigInt64(outPtr + rs.rowCount, true));
-    const owner = { arena, layout: this.layout, lentInputs: this.shared.lentInputs };
     if (rowCount > 0) {
       const selectionPtr = readPointer(view, outPtr + rs.selection);
       const batch = { rowCount, columns: shapeColumns(this.stage.output) };
@@ -3679,11 +3789,19 @@ class KernelTask {
       this.done = true;
       return TaskResult.FINISHED;
     }
-    if (this.status === statuses.needInput && this.inputEnded) {
-      throw new Error(`${stageLabel(this.stage)}: the kernel asks for input 0 after its end`);
+    if (this.status === statuses.error) {
+      throw new Error(`${stageLabel(this.stage)}: the kernel failed with status ERROR`);
     }
-    if (this.status !== statuses.needInput && this.status !== statuses.hasOutput) {
-      // Input ports p > 0 come with the first operator of two inputs.
+    const inputs = this.node.inbound.length;
+    if (this.status >= inputs) {
+      throw new Error(
+        `${stageLabel(this.stage)}: the kernel asks for input ${this.status} of ${inputs}`);
+    }
+    if (this.status >= 0 && this.inputEnded[this.status]) {
+      throw new Error(
+        `${stageLabel(this.stage)}: the kernel asks for input ${this.status} after its end`);
+    }
+    if (this.status < 0 && this.status !== statuses.hasOutput) {
       throw new Error(`${stageLabel(this.stage)}: unsupported kernel status ${this.status}`);
     }
     return TaskResult.OK;
@@ -4795,6 +4913,10 @@ function taskNodeForStage(stage, layout, readSourceBatches, onProgress, shared) 
   throw new Error(`unsupported exec stage: ${stage.kind}`);
 }
 
+function sumOf(values) {
+  return values.reduce((total, value) => total + value, 0);
+}
+
 class OperatorInstrumentation {
   constructor(stage, shared, layout, kernels) {
     this.stage = stage;
@@ -4833,7 +4955,15 @@ class OperatorInstrumentation {
     const wasm = wasmRowSetForSelection(rowSet.batch, rowSet.selection);
     const marshalled = wasm ? null : marshalRowSet(this.shared.arena, this.layout,
       rowSet.batch.columns, rowSet.batch.rowCount, false, rowSet.selection);
-    let pointer = wasm ? wasm.rowsetPtr : marshalled.rowsetPtr;
+    try {
+      return this.measureAt(wasm ? wasm.rowsetPtr : marshalled.rowsetPtr, widths, allRows);
+    } finally {
+      if (marshalled) freeMarshalledRowSet(this.shared.arena, this.layout, marshalled.rowsetPtr);
+    }
+  }
+
+  // Rows and payload bytes of the TRowSet at pointer.
+  measureAt(pointer, widths, allRows = false) {
     let descriptor = 0;
     if (allRows) {
       descriptor = this.shared.arena.alloc(this.layout.rowset.size, 8);
@@ -4852,7 +4982,6 @@ class OperatorInstrumentation {
     } finally {
       this.shared.arena.free(widthPtr);
       if (descriptor) this.shared.arena.free(descriptor);
-      if (marshalled) freeMarshalledRowSet(this.shared.arena, this.layout, marshalled.rowsetPtr);
     }
   }
 
@@ -4872,21 +5001,37 @@ class OperatorInstrumentation {
 
   retain(rowSet, input, append = true) {
     const [, bytes] = this.measure(rowSet, this.inputWidths[input], true);
-    this.retainedBytes = append ? this.retainedBytes + bytes : bytes;
+    this.setRetained(append ? this.retainedBytes + bytes : bytes);
+  }
+
+  // qdb_observe_retained and qdb_observe_released: a batch of `input` that a
+  // kernel keeps, by its descriptor.
+  retainAt(pointer, input) {
+    const [, bytes] = this.measureAt(pointer, this.inputWidths[input], true);
+    this.setRetained(this.retainedBytes + bytes);
+  }
+
+  releaseAt(pointer, input) {
+    const [, bytes] = this.measureAt(pointer, this.inputWidths[input], true);
+    this.setRetained(this.retainedBytes - bytes);
+  }
+
+  setRetained(bytes) {
+    this.retainedBytes = bytes;
     this.hasBuildMemory = true;
-    this.retainedPeak = Math.max(this.retainedPeak, this.retainedBytes);
-    this.buildMemory = Math.max(this.buildMemory, this.retainedBytes + this.sideBytes[0] + this.sideBytes[1]);
+    this.retainedPeak = Math.max(this.retainedPeak, bytes);
+    this.buildMemory = Math.max(this.buildMemory, bytes + sumOf(this.sideBytes));
   }
 
   releaseRetained() {
     this.retainedBytes = 0;
   }
 
-  hash(table, side, join) {
+  hash(table, side, join, stringBuffers = this.stringBuffers,
+      stringCount = this.stage.instrumentationStringBuffers?.length || 0) {
     this.hasBuildMemory = true;
     this.kernels.hash(toWasmPtr(table), join ? 1n : 0n,
-      toWasmPtr(this.stringBuffers), BigInt(this.stage.instrumentationStringBuffers?.length || 0),
-      toWasmPtr(this.scratch));
+      toWasmPtr(stringBuffers), BigInt(stringCount), toWasmPtr(this.scratch));
     const view = this.shared.arena.view();
     const groups = Number(view.getBigInt64(this.scratch, true));
     const capacity = Number(view.getBigInt64(this.scratch + 8, true));
@@ -4898,14 +5043,37 @@ class OperatorInstrumentation {
     this.previous[side] = capacity;
     this.sideGroups[side] = groups;
     this.sideBytes[side] = bytes;
-    this.groups = this.sideGroups[0] + this.sideGroups[1];
-    this.capacity = this.previous[0] + this.previous[1];
-    this.memory = Math.max(this.memory || 0, this.sideBytes[0] + this.sideBytes[1]);
-    this.buildMemory = Math.max(this.buildMemory, this.retainedBytes + this.sideBytes[0] + this.sideBytes[1]);
+    this.update();
+  }
+
+  // qdb_observe_build_table: a join's row table, as ObserveBuildTable natively.
+  buildTable(side, keys, capacity, bytes) {
+    this.hasBuildMemory = true;
+    this.growths ??= 0;
+    this.previous[side] = capacity;
+    this.sideGroups[side] = keys;
+    this.sideBytes[side] = bytes;
+    this.update();
+  }
+
+  // qdb_observe_hash_released: the table of `side` is gone.
+  hashReleased(side) {
+    if (side < this.sideBytes.length) {
+      this.sideBytes[side] = 0;
+      this.update();
+    }
+  }
+
+  update() {
+    const memory = sumOf(this.sideBytes);
+    this.groups = sumOf(this.sideGroups);
+    this.capacity = sumOf(this.previous);
+    this.memory = Math.max(this.memory || 0, memory);
+    this.buildMemory = Math.max(this.buildMemory, this.retainedBytes + memory);
   }
 
   snapshot(node) {
-    const materializes = ['aggregate', 'join', 'cross-join', 'window', 'sort', 'top-sort', 'cte-producer'].includes(this.stage.kind);
+    const materializes = this.stage.materializes === true;
     return {
       stage_id: this.stage.stageId ?? this.stage.id,
       kind: this.stage.kind,

@@ -1996,6 +1996,7 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
         {"needInput", static_cast<int64_t>(NQdb::KernelNeedInput)},
         {"hasOutput", static_cast<int64_t>(NQdb::KernelHasOutput)},
         {"finished", static_cast<int64_t>(NQdb::KernelFinished)},
+        {"error", static_cast<int64_t>(NQdb::KernelError)},
         {"noInput", NQdb::KernelNoInput},
     };
     layout["sharedMemory"] = llvm::json::Object{
@@ -2365,6 +2366,10 @@ struct TExecPlanCodec {
                 widths.push_back(width);
             }
             encoded["instrumentationWidths"] = std::move(widths);
+            // The browser cannot tell it by its kind: every kernel ABI stage is "kernel".
+            if (NQdb::MaterializesOutput(NQdb::ExecPlanNodeKindName(typed.Kind))) {
+                encoded["materializes"] = true;
+            }
         }
         Nodes.push_back(std::move(encoded));
     }
