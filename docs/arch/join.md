@@ -63,7 +63,7 @@ Current production support:
 | `Full` | Supported | Symmetric path plus unmatched scans on both sides; matched marks with a residual |
 | `RightSemi` / `RightAnti` | Not implemented in runtime | Logical enum exists, runtime guard rejects it |
 | `LeftMark` | Not implemented | Left rows plus a three-valued `IN` marker; plans do not produce it |
-| No equi-keys | Supported except `RightSemi` / `RightAnti` / `LeftMark` | Nested-loop `TCrossJoinProcessor` path |
+| No equi-keys | Supported except `RightSemi` / `RightAnti` / `LeftMark` | Nested-loop join |
 
 Residual predicates are supported for every supported join type above. On the
 row join table a residual does not change the choice of build side. On the
@@ -284,11 +284,11 @@ No join kernel implements it, and plans do not produce `LeftMark`:
 ### Joins without equi-keys
 
 A join without equi-keys, such as a cross join, `LEFT JOIN ... ON a < b`, or
-the semi join of an uncorrelated `EXISTS`, is a nested-loop join in
-`TCrossJoinProcessor`, separate from the hash join. It buffers the entire right
-side, then streams left batches; the kernel compares each selected left row
-with every selected right row and emits row-id pairs through the generated
-output materializer. The join type fixes what the kernel emits:
+the semi join of an uncorrelated `EXISTS`, is a nested-loop join, a kernel stage
+separate from the hash join. It buffers the entire right side, then streams left
+batches; the kernel compares each selected left row with every selected right row
+and emits row-id pairs through the generated output materializer. The join type
+fixes what the kernel emits:
 
 - `Inner`: every pair; the residual is a separate filter over the product;
 - `Left` / `Full`: every matching pair, and `(left, -1)` for a left row

@@ -90,6 +90,8 @@ using namespace NQdb;
 
 // The browser runtime drives only the symmetric join table.
 constexpr auto BrowserJoinTable = NQdb::NScheduler::EJoinTableKind::Symmetric;
+// Rows of a nested-loop join's output batch: a batch costs the browser more than rows do.
+constexpr int64_t BrowserCrossJoinBatchRows = 4096;
 
 constexpr int64_t WasmPageSize = 65536;
 constexpr int64_t WasmSlot0 = 1 << 20;
@@ -1883,7 +1885,7 @@ llvm::json::Object CoreTypeJson(const NQumir::NAst::TTypePtr& type) {
 }
 
 // Kernel ABI layout for wasm32 or wasm64. wasm64 offsets match the native
-// layout (both use 8-byte pointers, so PairBufferSize stays valid here).
+// layout, both with 8-byte pointers.
 // wasm32 offsets use real 4-byte-pointer values, checked against qumir's own
 // TTypeTable::FieldOffset/SizeInBytes instead of hand math. For example TRowSet
 // stays 48 bytes even with 4-byte pointers, because its i64 fields still need
@@ -1929,12 +1931,6 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
                 {"data", 0},
                 {"length", 8},
             }},
-            {"pairBuffer", llvm::json::Object{
-                {"size", 24},
-                {"count", 0},
-                {"capacity", 8},
-                {"data", 16},
-            }},
         };
     } else {
         layout = llvm::json::Object{
@@ -1973,12 +1969,6 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
                 {"size", 16},
                 {"data", 0},
                 {"length", 8},
-            }},
-            {"pairBuffer", llvm::json::Object{
-                {"size", static_cast<int64_t>(NQdb::TKernelCompiler::PairBufferSize)},
-                {"count", 0},
-                {"capacity", 8},
-                {"data", 16},
             }},
         };
     }
@@ -2100,11 +2090,6 @@ const TKernelRef* FindKernel(
     return nullptr;
 }
 
-bool HasEntrypoint(const TKernelRef& ref, std::string_view name) {
-    return ref.Artifacts &&
-        ref.Artifacts->Entrypoints.contains(std::string(name));
-}
-
 bool HasEntrypointAt(const TKernelRef& ref, size_t index) {
     if (!ref.Kernel || !ref.Artifacts || index >= ref.Kernel->Entrypoints.size()) {
         return false;
@@ -2200,8 +2185,8 @@ struct TExecPlanCodec {
         Nodes.push_back(std::move(encoded));
     }
 
-    // A stage of the kernel ABI: a filter, a cross join residual, a project or an aggregate. The browser
-    // runs every such stage alike (#298): only the label names the operator.
+    // A stage of the kernel ABI. The browser runs every such stage alike (#298): only
+    // the label names the operator.
     void AddKernelNode(
         const NQdb::TExecPlanNode& node,
         const std::string& stageKernel,
@@ -2391,33 +2376,10 @@ struct TExecPlanCodec {
             case NQdb::EExecPlanNodeKind::CrossJoin: {
                 auto* join = static_cast<const NQdb::TJoinOperator*>(
                     node.Operator);
-                const auto* ref = FindKernel(
-                    Kernels, node.StageId, "cross-join");
-                if (!ref) {
-                    Unsupported = UnsupportedExec(
-                        "cross join kernel was not generated");
-                    return;
-                }
-                if (EmbedWasm && !HasEntrypoint(*ref, "xj_dispatch")) {
-                    Unsupported = UnsupportedExec(
-                        "cross join kernel failed to compile to wasm");
-                    return;
-                }
-                auto* left = static_cast<const TStructType*>(
-                    Input(node, 0).OutputType);
-                auto* right = static_cast<const TStructType*>(
-                    Input(node, 1).OutputType);
-                auto* output = static_cast<const TStructType*>(
-                    node.OutputType);
-                AddNode(node, llvm::json::Object{
-                    {"kind", "cross-join"},
-                    {"label", JoinPlanLabel(*join)},
-                    {"joinType", std::string(JoinTypeName(join->JoinType()))},
-                    {"entrypoints", EntrypointsJson(*ref)},
-                    {"leftColumns", StructColumnsJson(*left)},
-                    {"rightColumns", StructColumnsJson(*right)},
-                    {"output", StructColumnsJson(*output)},
-                });
+                AddKernelNode(
+                    node, "cross-join", JoinPlanLabel(*join), "cross join kernel",
+                    NQdb::CrossJoinStageWords(join->JoinType(), /*streamRight*/ false, BrowserCrossJoinBatchRows),
+                    *static_cast<const TStructType*>(node.OutputType));
                 return;
             }
             case NQdb::EExecPlanNodeKind::CrossResidualFilter: {

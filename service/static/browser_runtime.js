@@ -437,84 +437,6 @@ export class WasmSourceBatchBuilder {
   }
 }
 
-class WasmRowStore {
-  constructor(arena, layout) {
-    this.arena = arena;
-    this.layout = layout;
-    this.batches = [];
-    this.ownedPtrs = []; // per batch: our marshalled rowset ptr to free, or 0 (pinned)
-    this.wasmHandles = [];
-    this.storePtr = 0;
-    this.capacity = 0;
-  }
-
-  // `ownedPtr` is the marshalRowSet rowset this store may free at teardown.
-  // When `ownedPtr` is 0, `wasmHandle` is a moved pinned handle owned by this
-  // store until freeMarshalled().
-  push(batch, rowsetPtr, ownedPtr = 0, wasmHandle = null) {
-    if (!ownedPtr && !wasmHandle) {
-      throw new Error('wasm row store needs either an owned rowset or a moved handle');
-    }
-    this.ensureCapacity(this.batches.length + 1);
-    const idx = this.batches.length;
-    this.batches.push(batch);
-    this.ownedPtrs.push(ownedPtr);
-    this.wasmHandles.push(wasmHandle ? moveWasmRowSetHandle(wasmHandle) : null);
-    const size = this.layout.rowset.size;
-    const memBytes = this.arena.bytes();
-    memBytes.copyWithin(
-      this.storePtr + idx * size,
-      rowsetPtr,
-      rowsetPtr + size);
-    return idx;
-  }
-
-  // Frees the column buffers of every batch this store marshalled itself, plus
-  // the store array. Build sides linger for the whole query otherwise — the
-  // dominant cross-join accumulation in multi-join plans (TPC-H Q18/Q21).
-  // Pinned batches (ownedPtr 0) carry a moved wasm handle owned by this store.
-  freeMarshalled() {
-    for (let i = 0; i < this.ownedPtrs.length; ++i) {
-      const owned = this.ownedPtrs[i];
-      if (!owned) {
-        releaseWasmRowSetHandle(this.wasmHandles[i]);
-        continue;
-      }
-      freeMarshalledRowSet(this.arena, this.layout, owned);
-    }
-    if (this.storePtr) this.arena.free(this.storePtr);
-    this.storePtr = 0;
-    this.capacity = 0;
-    this.batches = [];
-    this.ownedPtrs = [];
-    this.wasmHandles = [];
-  }
-
-  dataPtr() {
-    return this.storePtr;
-  }
-
-  batch(index) {
-    return this.batches[index];
-  }
-
-  ensureCapacity(needed) {
-    if (this.capacity >= needed) {
-      return;
-    }
-    const size = this.layout.rowset.size;
-    const next = Math.max(needed, this.capacity ? this.capacity * 2 : 4);
-    const oldPtr = this.storePtr;
-    const oldBytes = this.batches.length * size;
-    this.storePtr = this.arena.alloc(next * size, 8);
-    this.capacity = next;
-    if (oldPtr && oldBytes > 0) {
-      const memBytes = this.arena.bytes();
-      memBytes.copyWithin(this.storePtr, oldPtr, oldPtr + oldBytes);
-    }
-  }
-}
-
 // One query-wide allocator over the shared linear memory. Backed by a
 // segregated free-list (BucketAllocator) so qdb_free actually
 // reclaims — bounding memory for join-heavy queries whose per-drain output and
@@ -526,47 +448,18 @@ class Arena {
   constructor(memory, base) {
     this.memory = memory;
     this.allocator = new BucketAllocator(memory, Number(base));
-    this.allocationOwner = null;
-    this.allocationOwners = new Map();
   }
 
   alloc(bytes, _align = 8) {
-    const ptr = this.allocator.malloc(bytes);
-    if (this.allocationOwner) {
-      this.allocationOwner.add(ptr);
-      this.allocationOwners.set(ptr, this.allocationOwner);
-    }
-    return ptr;
+    return this.allocator.malloc(bytes);
   }
 
   free(ptr) {
-    const owner = this.allocationOwners.get(Number(ptr));
-    if (owner) {
-      owner.delete(Number(ptr));
-      this.allocationOwners.delete(Number(ptr));
-    }
     this.allocator.free(ptr);
-  }
-
-  // Dispatch allocations belong to operator state. Materialized outputs are
-  // allocated outside this scope and retain their independent rowset owners.
-  withAllocationOwner(owner, fn) {
-    const previous = this.allocationOwner;
-    this.allocationOwner = owner;
-    try {
-      return fn();
-    } finally {
-      this.allocationOwner = previous;
-    }
-  }
-
-  freeOwned(owner) {
-    for (const ptr of owner) this.free(ptr);
   }
 
   freeAll() {
     this.allocator.freeAll();
-    this.allocationOwners.clear();
   }
 
   view() {
@@ -618,7 +511,7 @@ function createSharedMemory(layout, wasm) {
 }
 
 // batch.wasm is a pointer into the current query's shared memory. Pinned
-// pointers are fresh arena allocations and can be retained by join state.
+// pointers are fresh arena allocations and can be retained past the call.
 function selectionPtrOf(selection) {
   return selection?.kind === 'wasm-selection' ? selection.ptr : 0;
 }
@@ -655,14 +548,6 @@ function attachBatchWasm(
   wasm.hasSelection = selectionPtr !== 0;
   wasm.selectionPtr = selectionPtr;
   batch.wasm = wasm;
-  return wasm;
-}
-
-function moveWasmRowSetHandle(wasm) {
-  if (!wasm) {
-    return null;
-  }
-  assertLiveWasmRowSetHandle(wasm);
   return wasm;
 }
 
@@ -793,20 +678,6 @@ function shapeColumns(output) {
   }));
 }
 
-function makeWasmOwnedBatch(state, rowsetPtr, output) {
-  const rowCount = Number(
-    state.arena.view().getBigInt64(rowsetPtr + state.layout.rowset.rowCount, true));
-  const batch = {
-    rowCount,
-    columns: shapeColumns(output),
-  };
-  attachBatchWasm(batch, rowsetPtr, {
-    pinned: true,
-    destroy: () => destroyKernelOwnedRowSet(state, rowsetPtr),
-  });
-  return batch;
-}
-
 function pinSourceBatch(batch, arena, layout) {
   if (batch.wasm) {
     return batch;
@@ -871,12 +742,6 @@ function cloneRetainedRowSetView(rowSet) {
     selection: rowSet.selection || null,
     sharedView: true,
   };
-}
-
-function releaseWasmBatch(batch) {
-  if (batch) {
-    releaseWasmRowSet({ batch, selection: null });
-  }
 }
 
 function freeMarshalledRowSet(arena, layout, rowsetPtr) {
@@ -1906,205 +1771,6 @@ function releaseLentInput(lentInputs, token) {
   release();
 }
 
-// Materializes one output batch from a cross join pair buffer. When downstream
-// can consume wasm rowsets, keep the kernel-owned TRowSet alive and return only
-// a handle. Compatibility callers still get JS arrays and immediately free the
-// wasm buffers.
-function drainMaterializedBatch(
-    state, maxRows, streamLeftPtr, streamRightPtr, asWasm = false) {
-  const { layout, arena } = state;
-  const rowsetPtr = arena.alloc(layout.rowset.size, 8);
-  const leftPtr = toWasmPtr(state.leftStore.dataPtr());
-  const rightPtr = toWasmPtr(state.rightStore.dataPtr());
-  // For streamed pairs (batch index -1 on a side) jt_materialize reads that side
-  // from the stream_* rowset rather than the store; buffered pairs ignore them.
-  const streamLeft = streamLeftPtr !== undefined ? toWasmPtr(streamLeftPtr) : leftPtr;
-  const streamRight = streamRightPtr !== undefined ? toWasmPtr(streamRightPtr) : rightPtr;
-  const produced = Number(state.materialize(
-    toWasmPtr(state.pairBuffer),
-    leftPtr, rightPtr, streamLeft, streamRight,
-    BigInt(state.materializeCursor),
-    BigInt(maxRows),
-    toWasmPtr(rowsetPtr)));
-  if (produced <= 0) {
-    arena.free(rowsetPtr);
-    throw new Error('join materialize failed');
-  }
-  state.materializeCursor += produced;
-  if (asWasm) {
-    return makeWasmOwnedBatch(state, rowsetPtr, state.stage.output || []);
-  }
-  const batch = materializeWasmRowSet(
-    arena, layout, state.stage.output || [], rowsetPtr);
-  destroyKernelOwnedRowSet(state, rowsetPtr);
-  delete batch.wasm; // buffers are freed; force a re-marshal downstream
-  return batch;
-}
-
-const BROWSER_JOIN_OUTPUT_BATCH_ROWS = 4096;
-
-const CrossJoinOp = Object.freeze({
-  EMIT: 0n,
-  EMIT_UNMATCHED_RIGHT: 2n,
-});
-
-function createCrossJoinState(kernel, layout, stage, instrumentation = null) {
-  const dispatch = kernelExport(kernel, stage, 'xj_dispatch');
-  const materialize = kernelExport(kernel, stage, 'jt_materialize');
-
-  const arena = kernel.holder.arena;
-  const pairBuffer = arena.alloc(layout.pairBuffer.size, 8);
-  new Uint8Array(arena.memory.buffer, pairBuffer, layout.pairBuffer.size).fill(0);
-  return {
-    instrumentation,
-    kernel,
-    layout,
-    stage,
-    dispatch,
-    allocations: new Set(),
-    materialize,
-    arena,
-    pairBuffer,
-    leftStore: new WasmRowStore(arena, layout),
-    rightStore: new WasmRowStore(arena, layout),
-    // Left rows without a match still produce output: NULL padding or ANTI
-    // rows. RIGHT / FULL pad the right rows no left row matched.
-    keepsUnmatchedLeft: ['left', 'full', 'left_anti'].includes(stage.joinType),
-    keepsUnmatchedRight: ['right', 'full'].includes(stage.joinType),
-    // One match flag per buffered right row, in store order (RIGHT / FULL).
-    rightMatched: 0,
-    materializeCursor: 0,
-    rightRows: 0,
-    finalized: false,
-  };
-}
-
-function dispatchCrossJoin(state, batchIdx, op) {
-  // Every type except inner evaluates the residual in the kernel; the strings
-  // it builds live in the call's string scratch.
-  const releaseStringScratch = beginKernelStringScratch(state.kernel);
-  try {
-    return state.arena.withAllocationOwner(state.allocations, () => state.dispatch(
-      toWasmPtr(state.leftStore.dataPtr()),
-      BigInt(batchIdx),
-      toWasmPtr(state.rightStore.dataPtr()),
-      BigInt(state.rightStore.batches.length),
-      toWasmPtr(state.rightMatched),
-      toWasmPtr(state.pairBuffer),
-      toWasmPtr(0),
-      op));
-  } finally {
-    releaseStringScratch();
-  }
-}
-
-function stableRowSetForStore(state, rowSet) {
-  const { arena, layout } = state;
-  const { batch, selection } = rowSet;
-  const wasm = wasmRowSetForSelection(batch, selection);
-  if (wasm?.pinned) {
-    return {
-      rowsetPtr: wasm.rowsetPtr,
-      ownedPtr: 0,
-      wasmHandle: wasm,
-      releaseInput: false,
-    };
-  }
-  const marshalled = marshalRowSet(
-    arena, layout, batch.columns, batch.rowCount, false, selection);
-  return {
-    rowsetPtr: marshalled.rowsetPtr,
-    ownedPtr: marshalled.rowsetPtr,
-    wasmHandle: null,
-    releaseInput: true,
-  };
-}
-
-function updateCrossRightState(state, rowSet) {
-  const { rowsetPtr, ownedPtr, wasmHandle, releaseInput } =
-    stableRowSetForStore(state, rowSet);
-  state.instrumentation?.retain(rowSet, 1);
-  state.rightStore.push(rowSet.batch, rowsetPtr, ownedPtr, wasmHandle);
-  if (releaseInput) {
-    releaseWasmRowSet(rowSet);
-  }
-  state.rightRows += rowSet.batch.rowCount;
-}
-
-// The right input is complete: the match flags cover every buffered right row.
-function closeCrossRightState(state) {
-  if (!state.keepsUnmatchedRight) {
-    return;
-  }
-  const bytes = Math.max(state.rightRows, 1);
-  state.rightMatched = state.arena.alloc(bytes, 8);
-  new Uint8Array(state.arena.memory.buffer, state.rightMatched, bytes).fill(0);
-}
-
-function updateCrossLeftState(state, rowSet) {
-  if (state.rightRows === 0 && !state.keepsUnmatchedLeft) {
-    releaseWasmRowSet(rowSet);
-    return;
-  }
-  const { rowsetPtr, ownedPtr, wasmHandle, releaseInput } =
-    stableRowSetForStore(state, rowSet);
-  state.instrumentation?.retain(rowSet, 0);
-  const batchIdx = state.leftStore.push(rowSet.batch, rowsetPtr, ownedPtr, wasmHandle);
-  try {
-    const ok = dispatchCrossJoin(state, batchIdx, CrossJoinOp.EMIT);
-    if (!ok) {
-      throw new Error('cross join kernel update failed');
-    }
-  } finally {
-    if (releaseInput) {
-      releaseWasmRowSet(rowSet);
-    }
-  }
-}
-
-function drainCrossJoinPairs(state, maxRows = BROWSER_JOIN_OUTPUT_BATCH_ROWS, asWasm = false) {
-  const pairLayout = state.layout.pairBuffer;
-  const dv = state.arena.view();
-  const count = Number(dv.getBigInt64(state.pairBuffer + pairLayout.count, true));
-  if (state.materializeCursor >= count) {
-    return [];
-  }
-  const batch = drainMaterializedBatch(
-    state, maxRows, undefined, undefined, asWasm);
-  if (state.materializeCursor >= count) {
-    state.arena.view().setBigInt64(
-      state.pairBuffer + pairLayout.count, 0n, true);
-    state.materializeCursor = 0;
-  }
-  return [batch];
-}
-
-// After the last left batch: a right row is unmatched only if no row of the
-// whole left input matched it (RIGHT / FULL).
-function finalizeCrossJoinState(state) {
-  if (!state.keepsUnmatchedRight) {
-    return;
-  }
-  if (!dispatchCrossJoin(state, 0, CrossJoinOp.EMIT_UNMATCHED_RIGHT)) {
-    throw new Error('cross join unmatched-right emission failed');
-  }
-}
-
-function finishCrossJoinState(state) {
-  if (state.finalized) {
-    return;
-  }
-  state.finalized = true;
-  state.arena.freeOwned(state.allocations);
-  state.arena.free(state.pairBuffer);
-  state.leftStore.freeMarshalled();
-  state.rightStore.freeMarshalled();
-  if (state.rightMatched) {
-    state.arena.free(state.rightMatched);
-  }
-  state.instrumentation?.releaseRetained();
-}
-
 const TaskResult = {
   OK: 'OK',
   NEED_DATA: 'NEED_DATA',
@@ -2332,25 +1998,6 @@ function connect(src, dst, connection = new OneToOneConnection(1)) {
   src.outbound.push(edge);
   dst.inbound.push(edge);
   return edge;
-}
-
-function canConsumeWasmOutput(task) {
-  if (!task) {
-    return false;
-  }
-  if (task instanceof SinkTask) {
-    return true;
-  }
-  const kind = task.stage?.kind;
-  return kind === 'kernel' ||
-    kind === 'limit' ||
-    kind === 'cte-producer' ||
-    kind === 'union-all' ||
-    kind === 'cross-join';
-}
-
-function downstreamConsumesWasm(node) {
-  return canConsumeWasmOutput(node?.outbound?.[0]?.dst?.task);
 }
 
 class SourceTask {
@@ -2838,101 +2485,6 @@ class CteConsumerTask {
   }
 }
 
-// Nested-loop join without equi-keys, as TCrossJoinProcessor: buffers the
-// right input, then streams left batches through xj_dispatch, which emits
-// row-id pairs as the compiled join type requires; jt_materialize gathers the
-// output columns.
-class CrossJoinTask {
-  constructor(stage, layout, shared) {
-    this.stage = stage;
-    this.layout = layout;
-    this.shared = shared;
-    this.kernel = null;
-    this.state = null;
-    this.ready = [];
-    this.leftDone = false;
-    this.rightDone = false;
-    this.done = false;
-    this.rows = 0;
-  }
-
-  async execute() {
-    if (this.done) return TaskResult.FINISHED;
-    const output = this.node.outbound[0].connection;
-    const asWasm = downstreamConsumesWasm(this.node);
-
-    if (this.ready.length > 0) {
-      if (!output.canPush()) return TaskResult.BLOCKED_OUTPUT;
-      const batch = this.ready.shift();
-      output.push({ batch, selection: null });
-      this.rows += batch.rowCount;
-      return TaskResult.OK;
-    }
-
-    if (!this.state) {
-      if (!this.kernel) {
-        this.kernel = await instantiateKernel(
-          stageEntrypoint(this.stage, 'xj_dispatch'), this.shared);
-      }
-      this.state = createCrossJoinState(this.kernel, this.layout, this.stage, this.instrumentation);
-    }
-
-    const drained = drainCrossJoinPairs(this.state, BROWSER_JOIN_OUTPUT_BATCH_ROWS, asWasm);
-    if (drained.length > 0) {
-      this.ready.push(...drained);
-      return this.execute();
-    }
-
-    if (!this.rightDone) {
-      const fetched = this.node.inbound[1].connection.fetch();
-      if (fetched.result === FetchResult.NO_DATA) return TaskResult.NEED_DATA;
-      if (fetched.result === FetchResult.OK) {
-        updateCrossRightState(this.state, fetched.rowSet);
-        return TaskResult.OK;
-      }
-      if (fetched.result === FetchResult.FINISHED) {
-        this.rightDone = true;
-        closeCrossRightState(this.state);
-        return TaskResult.OK;
-      }
-    }
-
-    if (!this.leftDone) {
-      const fetched = this.node.inbound[0].connection.fetch();
-      if (fetched.result === FetchResult.NO_DATA) return TaskResult.NEED_DATA;
-      if (fetched.result === FetchResult.OK) {
-        updateCrossLeftState(this.state, fetched.rowSet);
-        this.ready.push(...drainCrossJoinPairs(this.state, BROWSER_JOIN_OUTPUT_BATCH_ROWS, asWasm));
-        if (this.ready.length > 0) {
-          return this.execute();
-        }
-        return TaskResult.OK;
-      }
-      if (fetched.result === FetchResult.FINISHED) {
-        this.leftDone = true;
-        // The unmatched right rows drain before the output finishes.
-        finalizeCrossJoinState(this.state);
-        return TaskResult.OK;
-      }
-    }
-
-    finishCrossJoinState(this.state);
-    output.finish();
-    this.done = true;
-    return TaskResult.FINISHED;
-  }
-
-  destroy() {
-    while (this.ready.length > 0) {
-      releaseWasmBatch(this.ready.shift());
-    }
-    if (this.state) {
-      finishCrossJoinState(this.state);
-      this.state = null;
-    }
-  }
-}
-
 class LimitTask {
   constructor(stage, layout, shared) {
     this.stage = stage;
@@ -3075,9 +2627,6 @@ function stageLabel(stage) {
   if (stage.kind === 'cte-consumer') {
     return stage.label || `cte-consumer #${stage.cteId ?? '?'}`;
   }
-  if (stage.kind === 'cross-join') {
-    return stage.hasResidual ? 'cross-join residual' : 'cross-join';
-  }
   return stage.kind;
 }
 
@@ -3101,9 +2650,6 @@ function taskNodeForStage(stage, layout, readSourceBatches, onProgress, shared) 
   }
   if (stage.kind === 'cte-consumer') {
     return makeNode(new CteConsumerTask(stage, shared), stageLabel(stage));
-  }
-  if (stage.kind === 'cross-join') {
-    return makeNode(new CrossJoinTask(stage, layout, shared), stageLabel(stage));
   }
   if (stage.kind === 'limit') {
     return makeNode(new LimitTask(stage, layout, shared), stageLabel(stage));
@@ -3215,10 +2761,6 @@ class OperatorInstrumentation {
     this.hasBuildMemory = true;
     this.retainedPeak = Math.max(this.retainedPeak, bytes);
     this.buildMemory = Math.max(this.buildMemory, bytes + sumOf(this.sideBytes));
-  }
-
-  releaseRetained() {
-    this.retainedBytes = 0;
   }
 
   hash(table, side, join, stringBuffers, stringCount) {

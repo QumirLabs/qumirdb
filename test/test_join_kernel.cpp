@@ -26,6 +26,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -35,7 +36,6 @@
 
 using namespace NQdb;
 
-using CompileCrossJoin = NQdb::NTest::TKernelHeapTest;
 using CompileJoin = NQdb::NTest::TKernelHeapTest;
 using CompileJoinHash = NQdb::NTest::TKernelHeapTest;
 using JoinKernel = NQdb::NTest::TKernelHeapTest;
@@ -44,13 +44,6 @@ using JoinStringKey = NQdb::NTest::TKernelHeapTest;
 using RowJoinProcessor = NQdb::NTest::TKernelHeapTest;
 
 namespace {
-
-struct TPairBuffer {
-    int64_t Count = 0;
-    int64_t Capacity = 0;
-    int64_t* Data = nullptr;
-};
-static_assert(sizeof(TPairBuffer) == TKernelCompiler::PairBufferSize);
 
 NQumir::NAst::TExprPtr ParseExpr(const std::string& src) {
     std::istringstream in(src);
@@ -92,16 +85,27 @@ std::optional<T> ValueAt(const TColumn& column, int64_t row) {
     return reinterpret_cast<const T*>(column.Data)[row];
 }
 
-// Every output row as read(output, row), sorted; releases the outputs.
+// The rows of every output as read(output, row); releases the outputs.
 template <class TRead>
-auto OutputRows(std::vector<TRowSet> outputs, TRead read) {
-    std::vector<std::invoke_result_t<TRead, const TRowSet&, int64_t>> rows;
+auto OutputBatches(std::vector<TRowSet> outputs, TRead read) {
+    std::vector<std::vector<std::invoke_result_t<TRead, const TRowSet&, int64_t>>> batches;
     for (auto& output : outputs) {
         EXPECT_EQ(output.Selection, nullptr);
+        auto& rows = batches.emplace_back();
         for (int64_t row = 0; row < output.RowCount; ++row) {
             rows.push_back(read(output, row));
         }
         Release(&output);
+    }
+    return batches;
+}
+
+// The same rows of all outputs, sorted.
+template <class TRead>
+auto OutputRows(std::vector<TRowSet> outputs, TRead read) {
+    std::vector<std::invoke_result_t<TRead, const TRowSet&, int64_t>> rows;
+    for (auto& batch : OutputBatches(std::move(outputs), read)) {
+        rows.insert(rows.end(), batch.begin(), batch.end());
     }
     std::ranges::sort(rows);
     return rows;
@@ -621,7 +625,7 @@ TEST_F(CompileJoin, AcceptsStringKeyAndRejectsUnsupportedSpecs) {
 
 namespace {
 
-// The join stage on every backend.
+// The join stages on every backend.
 class JoinKernelTask : public testing::TestWithParam<EKernelBackend> {};
 
 } // namespace
@@ -748,27 +752,6 @@ INSTANTIATE_TEST_SUITE_P(Backends, JoinKernelTask, testing::Values(
     EKernelBackend::Tpde,
 #endif
     EKernelBackend::Vm));
-
-namespace {
-
-// Packs (batch_idx << 32) | row the way the join kernels emit row ids.
-constexpr int64_t PackRowId(int64_t batchIdx, int64_t row) {
-    return (batchIdx << 32) | (row & 0xffffffff);
-}
-
-// Frees the buffers a jt_materialize call allocated (mirrors the host's
-// kernel-owned-rowset Destroy callback).
-void FreeMaterializedRowSet(TRowSet& rowSet) {
-    auto* owners = static_cast<int64_t*>(rowSet.Private);
-    ASSERT_NE(owners, nullptr);
-    for (int64_t i = 0; i < owners[0]; ++i) {
-        qdb_free(reinterpret_cast<void*>(owners[i + 1]));
-    }
-    qdb_free(owners);
-    rowSet.Private = nullptr;
-}
-
-} // namespace
 
 TEST_F(JoinMaterialize, GathersFixedAndStringColumnsWithNullPadding) {
     using namespace NQumir::NAst;
@@ -973,15 +956,12 @@ TEST_F(JoinMaterialize, GathersBoolAndDecimalWorkers) {
     }
 }
 
-TEST_F(CompileCrossJoin, EmitsSelectedPairsAndMaterializesStringPayload) {
+// An inner join may stream either input; the pairs follow the streamed rows.
+TEST_P(JoinKernelTask, CrossJoinPairsSelectedRowsInStreamOrder) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lname", TestTypes().Make<TStringType>()}});
     const auto& rightType = *TestTypes().MakeStruct({{"rv", i64}});
-
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto spec = NKernel::BuildCrossJoinKernelSpec(TestTypes(), leftType, rightType);
-    auto kernels = compiler.CompileCrossJoin(spec);
 
     std::vector<int64_t> lk = {1, 2, 3};
     std::string lnameBytes = "abbccc";
@@ -992,208 +972,146 @@ TEST_F(CompileCrossJoin, EmitsSelectedPairsAndMaterializesStringPayload) {
         TColumn{.Data = lnameBytes.data(), .Offsets = lnameOffsets.data(), .OffsetWidth = 8},
     };
     TRowSet lbatch{
-        .Columns = lcols.data(),
-        .ColumnCount = 2,
-        .RowCount = 3,
-        .Selection = lsel.data(),
-        .RefCount = 1,
-    };
+        .Columns = lcols.data(), .ColumnCount = 2, .RowCount = 3, .Selection = lsel.data(), .RefCount = 1};
 
-    std::vector<int64_t> rv = {10, 20};
-    std::vector<uint8_t> rsel = {0, 1};
-    std::vector<TColumn> rcols = {
-        TColumn{.Data = reinterpret_cast<char*>(rv.data())},
-    };
-    TRowSet rbatch{
-        .Columns = rcols.data(),
-        .ColumnCount = 1,
-        .RowCount = 2,
-        .Selection = rsel.data(),
-        .RefCount = 1,
-    };
-
-    TPairBuffer pairs{};
-    ASSERT_TRUE(kernels.Dispatch(
-        &lbatch,
-        0,
-        &rbatch,
-        1,
-        nullptr,
-        &pairs,
-        static_cast<int64_t>(ECrossJoinKernelOp::Emit)));
-    ASSERT_EQ(pairs.Count, 2);
-    EXPECT_EQ(pairs.Data[0], PackRowId(0, 0));
-    EXPECT_EQ(pairs.Data[1], PackRowId(0, 1));
-    EXPECT_EQ(pairs.Data[2], PackRowId(0, 2));
-    EXPECT_EQ(pairs.Data[3], PackRowId(0, 1));
-
-    TRowSet out{};
-    ASSERT_EQ(kernels.Materialize(&pairs, &lbatch, &rbatch, &lbatch, &rbatch, 0, 100, &out), 2);
-    ASSERT_EQ(out.RowCount, 2);
-    ASSERT_EQ(out.ColumnCount, 3);
-
-    const auto* outLk = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
-    EXPECT_EQ(outLk[0], 1);
-    EXPECT_EQ(outLk[1], 3);
-    const auto& outName = out.Columns[1];
-    const auto* offsets = static_cast<const int64_t*>(outName.Offsets);
-    EXPECT_EQ(std::string(outName.Data + offsets[0], outName.Data + offsets[1]), "a");
-    EXPECT_EQ(std::string(outName.Data + offsets[1], outName.Data + offsets[2]), "ccc");
-    const auto* outRv = reinterpret_cast<const int64_t*>(out.Columns[2].Data);
-    EXPECT_EQ(outRv[0], 20);
-    EXPECT_EQ(outRv[1], 20);
-
-    FreeMaterializedRowSet(out);
-}
-
-TEST_F(CompileCrossJoin, InnerJoinStreamsTheRightInputInCanonicalPairOrder) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rv", i64}});
-
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto kernels = compiler.CompileCrossJoin(
-        NKernel::BuildCrossJoinKernelSpec(TestTypes(), leftType, rightType));
-
-    std::vector<int64_t> lk = {1, 2, 3};
-    std::vector<uint8_t> lsel = {1, 0, 1};
-    std::vector<TColumn> lcols = {TColumn{.Data = reinterpret_cast<char*>(lk.data())}};
-    TRowSet lbatch{
-        .Columns = lcols.data(), .ColumnCount = 1, .RowCount = 3,
-        .Selection = lsel.data(), .RefCount = 1,
-    };
-    std::vector<int64_t> rv = {10, 20};
+    std::vector<int64_t> rv = {10, 20, 30};
+    std::vector<uint8_t> rsel = {0, 1, 1};
     std::vector<TColumn> rcols = {TColumn{.Data = reinterpret_cast<char*>(rv.data())}};
-    TRowSet rbatch{.Columns = rcols.data(), .ColumnCount = 1, .RowCount = 2, .RefCount = 1};
+    TRowSet rbatch{
+        .Columns = rcols.data(), .ColumnCount = 1, .RowCount = 3, .Selection = rsel.data(), .RefCount = 1};
 
-    // The streamed right batch comes first, the buffered left store second.
-    TPairBuffer pairs{};
-    ASSERT_TRUE(kernels.Dispatch(
-        &rbatch, 0, &lbatch, 1, nullptr, &pairs,
-        static_cast<int64_t>(ECrossJoinKernelOp::EmitStreamedRight)));
-    ASSERT_EQ(pairs.Count, 4);
-    // (left_id, right_id) per pair, each right row against the selected left rows.
-    EXPECT_EQ(pairs.Data[0], PackRowId(0, 0));
-    EXPECT_EQ(pairs.Data[1], PackRowId(0, 0));
-    EXPECT_EQ(pairs.Data[2], PackRowId(0, 2));
-    EXPECT_EQ(pairs.Data[3], PackRowId(0, 0));
-    EXPECT_EQ(pairs.Data[4], PackRowId(0, 0));
-    EXPECT_EQ(pairs.Data[5], PackRowId(0, 1));
-    EXPECT_EQ(pairs.Data[6], PackRowId(0, 2));
-    EXPECT_EQ(pairs.Data[7], PackRowId(0, 1));
-
-    TRowSet out{};
-    ASSERT_EQ(kernels.Materialize(&pairs, &lbatch, &rbatch, &lbatch, &rbatch, 0, 100, &out), 4);
-    ASSERT_EQ(out.ColumnCount, 2);
-    const auto* outLk = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
-    const auto* outRv = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
-    EXPECT_EQ(std::vector<int64_t>(outLk, outLk + 4), (std::vector<int64_t>{1, 3, 1, 3}));
-    EXPECT_EQ(std::vector<int64_t>(outRv, outRv + 4), (std::vector<int64_t>{10, 10, 20, 20}));
-
-    FreeMaterializedRowSet(out);
+    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
+    const auto kernel = compiler.CompileCrossJoin(
+        NKernel::BuildCrossJoinKernelSpec(TestTypes(), leftType, rightType));
+    using TRow = std::tuple<std::optional<int64_t>, std::string, std::optional<int64_t>>;
+    auto run = [&](bool streamRight) {
+        return OutputBatches(
+            NTest::RunKernelTaskPorts(
+                kernel.Slot, CrossJoinStageWords(EJoinType::Inner, streamRight, 100), {{lbatch}, {rbatch}}),
+            [](const TRowSet& out, int64_t row) {
+                EXPECT_EQ(out.ColumnCount, 3);
+                const auto* offsets = static_cast<const int64_t*>(out.Columns[1].Offsets);
+                return TRow{
+                    ValueAt<int64_t>(out.Columns[0], row),
+                    std::string(out.Columns[1].Data + offsets[row], out.Columns[1].Data + offsets[row + 1]),
+                    ValueAt<int64_t>(out.Columns[2], row)};
+            });
+    };
+    EXPECT_EQ(run(/*streamRight*/ false),
+        (std::vector<std::vector<TRow>>{{{1, "a", 20}, {1, "a", 30}, {3, "ccc", 20}, {3, "ccc", 30}}}));
+    EXPECT_EQ(run(/*streamRight*/ true),
+        (std::vector<std::vector<TRow>>{{{1, "a", 20}, {3, "ccc", 20}, {1, "a", 30}, {3, "ccc", 30}}}));
 }
 
-namespace {
-
-// Nested-loop fixture for the residual lk < rv: left lk = {1, 5, 3} with row
-// 2 unselected; right rv = {2, 4} and {0, 6} with row 6 unselected. Left row
-// 0 matches right rows (0, 0) and (0, 1); left row 1 and right row (1, 0)
-// match nothing.
-struct TCrossJoinResidualInput {
-    std::vector<int64_t> Lk = {1, 5, 3};
-    std::vector<uint8_t> LeftSelection = {1, 1, 0};
-    std::vector<int64_t> Rv0 = {2, 4};
-    std::vector<int64_t> Rv1 = {0, 6};
-    std::vector<uint8_t> RightSelection1 = {1, 0};
-    std::vector<TColumn> LeftColumns = {TColumn{.Data = reinterpret_cast<char*>(Lk.data())}};
-    std::vector<TColumn> RightColumns0 = {TColumn{.Data = reinterpret_cast<char*>(Rv0.data())}};
-    std::vector<TColumn> RightColumns1 = {TColumn{.Data = reinterpret_cast<char*>(Rv1.data())}};
-    TRowSet Left{
-        .Columns = LeftColumns.data(),
-        .ColumnCount = 1,
-        .RowCount = 3,
-        .Selection = LeftSelection.data(),
-        .RefCount = 1,
-    };
-    std::vector<TRowSet> Right = {
-        TRowSet{.Columns = RightColumns0.data(), .ColumnCount = 1, .RowCount = 2, .RefCount = 1},
-        TRowSet{
-            .Columns = RightColumns1.data(),
-            .ColumnCount = 1,
-            .RowCount = 2,
-            .Selection = RightSelection1.data(),
-            .RefCount = 1,
-        },
-    };
-    // One flag per right row in store order.
-    std::vector<uint8_t> RightMatched = std::vector<uint8_t>(4, 0);
-};
-
-TCrossJoinKernels CompileResidualCrossJoin(EJoinType type) {
+// Every join type over several batches and empty inputs gives the rows of the
+// nested loop, in its order and cut into the same output batches.
+TEST_P(JoinKernelTask, CrossJoinMatchesNestedLoop) {
     using namespace NQumir::NAst;
     auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}});
     const auto& rightType = *TestTypes().MakeStruct({{"rv", i64}});
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    return compiler.CompileCrossJoin(
-        NKernel::BuildCrossJoinKernelSpec(TestTypes(), leftType, rightType, type, ParseExpr("(< lk rv)")));
-}
 
-std::vector<int64_t> CrossJoinPairs(
-    TCrossJoinKernels& kernels,
-    TCrossJoinResidualInput& input,
-    ECrossJoinKernelOp op,
-    TPairBuffer& pairs)
-{
-    EXPECT_TRUE(kernels.Dispatch(
-        &input.Left,
-        0,
-        input.Right.data(),
-        2,
-        input.RightMatched.data(),
-        &pairs,
-        static_cast<int64_t>(op)));
-    return std::vector<int64_t>(pairs.Data, pairs.Data + 2 * pairs.Count);
-}
+    // Batches of (value, selected).
+    using TSide = std::vector<std::vector<std::pair<int64_t, bool>>>;
+    struct TBatches {
+        explicit TBatches(const TSide& side) {
+            for (const auto& rows : side) {
+                auto& values = Values.emplace_back();
+                auto& selection = Selections.emplace_back();
+                for (const auto& [value, selected] : rows) {
+                    values.push_back(value);
+                    selection.push_back(selected ? 1 : 0);
+                }
+                Columns.push_back({TColumn{.Data = reinterpret_cast<char*>(values.data())}});
+            }
+            for (size_t i = 0; i < side.size(); ++i) {
+                RowSets.push_back(TRowSet{
+                    .Columns = Columns[i].data(), .ColumnCount = 1,
+                    .RowCount = static_cast<int64_t>(side[i].size()),
+                    .Selection = Selections[i].data(), .RefCount = 1});
+            }
+        }
 
-} // namespace
+        std::vector<std::vector<int64_t>> Values;
+        std::vector<std::vector<uint8_t>> Selections;
+        std::vector<std::array<TColumn, 1>> Columns;
+        std::vector<TRowSet> RowSets;
+    };
+    const TSide left = {{{1, true}, {5, true}, {0, false}}, {}, {{9, true}, {0, true}, {3, true}}};
+    const TSide right = {{{2, true}, {4, true}}, {{-1, true}, {100, false}}, {{6, true}, {-2, true}}};
+    constexpr int64_t batchRows = 3;
 
-TEST_F(CompileCrossJoin, FullJoinPadsUnmatchedRowsOfBothSides) {
-    auto kernels = CompileResidualCrossJoin(EJoinType::Full);
-    TCrossJoinResidualInput input;
-    TPairBuffer pairs{};
+    using TRows = std::vector<TOptionalPair>;
+    auto expected = [&](EJoinType type, const TSide& lefts, const TSide& rights) {
+        std::vector<TRows> batches;
+        auto emit = [&](const TRows& rows) {
+            for (size_t i = 0; i < rows.size(); i += batchRows) {
+                batches.emplace_back(rows.begin() + i, rows.begin() + std::min<size_t>(rows.size(), i + batchRows));
+            }
+        };
+        std::set<int64_t> rightMatched;
+        for (const auto& batch : lefts) {
+            TRows rows;
+            for (const auto& [lk, leftSelected] : batch) {
+                bool matched = false;
+                for (const auto& rightBatch : rights) {
+                    for (const auto& [rv, rightSelected] : rightBatch) {
+                        if (!leftSelected || !rightSelected || (type != EJoinType::Inner && lk >= rv)) {
+                            continue;
+                        }
+                        matched = true;
+                        rightMatched.insert(rv);
+                        if (type != EJoinType::LeftSemi && type != EJoinType::LeftAnti) {
+                            rows.emplace_back(lk, rv);
+                        }
+                    }
+                }
+                const bool padded = !matched && (type == EJoinType::Left || type == EJoinType::Full);
+                if (leftSelected && (padded || type == (matched ? EJoinType::LeftSemi : EJoinType::LeftAnti))) {
+                    rows.emplace_back(lk, std::nullopt);
+                }
+            }
+            emit(rows);
+        }
+        if (type == EJoinType::Right || type == EJoinType::Full) {
+            TRows rows;
+            for (const auto& batch : rights) {
+                for (const auto& [rv, selected] : batch) {
+                    if (selected && !rightMatched.contains(rv)) {
+                        rows.emplace_back(std::nullopt, rv);
+                    }
+                }
+            }
+            emit(rows);
+        }
+        return batches;
+    };
 
-    EXPECT_EQ(
-        CrossJoinPairs(kernels, input, ECrossJoinKernelOp::Emit, pairs),
-        (std::vector<int64_t>{
-            PackRowId(0, 0),
-            PackRowId(0, 0),
-            PackRowId(0, 0),
-            PackRowId(0, 1),
-            PackRowId(0, 1),
-            -1,
-        }));
-    EXPECT_EQ(input.RightMatched, (std::vector<uint8_t>{1, 1, 0, 0}));
-    pairs.Count = 0;
-    EXPECT_EQ(
-        CrossJoinPairs(kernels, input, ECrossJoinKernelOp::EmitUnmatchedRight, pairs),
-        (std::vector<int64_t>{-1, PackRowId(1, 0)}));
-}
-
-TEST_F(CompileCrossJoin, SemiAndAntiEmitEachLeftRowOnceByMatch) {
-    for (
-        const auto [type, row] :
-        {std::pair{EJoinType::LeftSemi, 0}, std::pair{EJoinType::LeftAnti, 1}})
+    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
+    for (const auto type : {
+             EJoinType::Inner, EJoinType::Left, EJoinType::Right, EJoinType::Full,
+             EJoinType::LeftSemi, EJoinType::LeftAnti})
     {
-        auto kernels = CompileResidualCrossJoin(type);
-        TCrossJoinResidualInput input;
-        TPairBuffer pairs{};
-
-        EXPECT_EQ(
-            CrossJoinPairs(kernels, input, ECrossJoinKernelOp::Emit, pairs),
-            (std::vector<int64_t>{PackRowId(0, row), -1}))
-            << JoinTypeName(type);
+        SCOPED_TRACE(JoinTypeName(type));
+        // The residual of an inner join is a filter above it.
+        const auto kernel = compiler.CompileCrossJoin(NKernel::BuildCrossJoinKernelSpec(
+            TestTypes(), leftType, rightType, type, type == EJoinType::Inner ? nullptr : ParseExpr("(< lk rv)")));
+        const bool leftOnly = type == EJoinType::LeftSemi || type == EJoinType::LeftAnti;
+        for (const auto& [lefts, rights] : {std::pair{left, right}, {left, {}}, {{}, right}, {{}, {}}}) {
+            SCOPED_TRACE(testing::Message() << lefts.size() << " left and " << rights.size() << " right batches");
+            TBatches leftInput(lefts);
+            TBatches rightInput(rights);
+            const auto batches = OutputBatches(
+                NTest::RunKernelTaskPorts(kernel.Slot, CrossJoinStageWords(type, /*streamRight*/ false, batchRows),
+                    {leftInput.RowSets, rightInput.RowSets}),
+                [leftOnly](const TRowSet& out, int64_t row) {
+                    EXPECT_EQ(out.ColumnCount, leftOnly ? 1 : 2);
+                    return TOptionalPair{
+                        ValueAt<int64_t>(out.Columns[0], row),
+                        leftOnly ? std::nullopt : ValueAt<int64_t>(out.Columns[1], row)};
+                });
+            EXPECT_EQ(batches, expected(type, lefts, rights));
+        }
     }
 }
 

@@ -3117,7 +3117,7 @@ private:
         const NScheduler::TCrossJoinNode crossNode{
             .Kernel = [&]() {
                 TStageDiagnosticsScope diagnosticsScope(Diagnostics_, crossGroup);
-                return compiler.CompileCrossJoin(kernelSpec).Kernel;
+                return compiler.CompileCrossJoin(kernelSpec).Index;
             }(),
             .JoinType = join.JoinType(),
             .StreamRight = streamRight,

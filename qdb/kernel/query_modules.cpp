@@ -103,6 +103,7 @@ constexpr std::pair<const char*, const char*> KernelLibraryFiles[] = {
     {"state", "window.oz"},
     {"state", "sort.oz"},
     {"state", "join.oz"},
+    {"state", "cross_join.oz"},
 };
 
 } // namespace

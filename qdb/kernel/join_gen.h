@@ -373,12 +373,12 @@ NQumir::NAst::TExprPtr GenRowJoinMaterializeAst(
     const TRowJoinLayout& layout,
     const TRowJoinGenTypes& joinTypes);
 
-// Generates the nested-loop (keyless) join entrypoint:
-//   xj_dispatch(left_store, batch_idx, right_store, right_batch_count,
-//               right_matched, pairs, arena, op) -> bool
-// It passes the emission flags of `type` (Inner, Left, Right, Full,
-// LeftSemi or LeftAnti) to the join_cross.oz helpers as constants.
-NQumir::NAst::TExprPtr GenCrossJoinDispatchAst(
+// The nested-loop (keyless) join stage over kernel/state/cross_join.oz: the role
+// cross_join_emit_left, which passes the emission flags of `type` (Inner, Left,
+// Right, Full, LeftSemi or LeftAnti) to xj_emit as constants, and
+// cross_join_create/cross_join_execute (GenStageEntriesAst) with the roles of
+// join_cross.oz and jt_materialize as slots.
+std::vector<NQumir::NAst::TExprPtr> GenCrossJoinStageAst(
     NQumir::NAst::TTypeFactory& types,
     EJoinType type,
     NQumir::NAst::TTypePtr rowSetType,

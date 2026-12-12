@@ -472,8 +472,8 @@ TOperatorKernelSpec BuildCrossJoinKernelSpec(
         .Expressions = std::move(expressions),
         .JoinType = type,
         .Entrypoints = {
-            {.Name = "xj_dispatch", .Abi = "bool(ptr TRowSet, i64, ptr TRowSet, i64, ptr u8, ptr PairBuffer, ptr i8, i64)"},
-            {.Name = "jt_materialize", .Abi = "i64(ptr PairBuffer, ptr TRowSet, ptr TRowSet, ptr TRowSet, ptr TRowSet, i64, i64, ptr TRowSet)"},
+            {.Name = "cross_join_create", .Abi = "ptr u8(ptr KernelParams)"},
+            {.Name = "cross_join_execute", .Abi = "i64(ptr u8, i64, ptr TRowSet, ref TRowSet)"},
         },
         .SourceModules = {"qumirdb"},
     };

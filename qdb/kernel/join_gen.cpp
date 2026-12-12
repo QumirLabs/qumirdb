@@ -1315,13 +1315,14 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
     return Oz::Block(std::move(program));
 }
 
-NQumir::NAst::TExprPtr GenCrossJoinDispatchAst(
+std::vector<NQumir::NAst::TExprPtr> GenCrossJoinStageAst(
     NQumir::NAst::TTypeFactory& types,
     EJoinType type,
     NQumir::NAst::TTypePtr rowSetType,
     NQumir::NAst::TTypePtr pairBufferType)
 {
     namespace Oz = NKernel::NOz;
+    using namespace NQumir::NAst::NLiterals;
 
     auto i64Type = types.MakeInteger(TIntegerType::I64);
     auto boolType = types.Make<TBoolType>();
@@ -1329,6 +1330,7 @@ NQumir::NAst::TExprPtr GenCrossJoinDispatchAst(
         types.MakePointer(types.MakeInteger(TIntegerType::U8));
     auto ptrI8Type = types.MakePointer(types.MakeInteger(TIntegerType::I8));
     auto rowSetPtrType = types.MakePointer(AsNamed(types, "TRowSet", rowSetType));
+    auto rowSetRefType = types.MakeReference(AsNamed(types, "TRowSet", rowSetType));
     auto pairBufferRefType =
         types.MakeReference(AsNamed(types, "PairBuffer", pairBufferType));
 
@@ -1342,70 +1344,48 @@ NQumir::NAst::TExprPtr GenCrossJoinDispatchAst(
             "cross join: unsupported join type " + std::string(JoinTypeName(type)));
     }
 
-    auto opIs = [&](int64_t op) -> TExprPtr {
-        return Oz::Bin(TOperator("=="), Oz::Ident("op"), Oz::TypedInt(types, op, i64Type));
-    };
-    TExprPtr emitUnmatchedRight = keepsUnmatchedRight
-        ? Oz::Call(
-            "xj_emit_unmatched_right",
-            {
-                Oz::Ident("buffered_store"),
-                Oz::Ident("buffered_batch_count"),
-                Oz::Ident("right_matched"),
-                Oz::Ident("pairs"),
-            })
-        : Oz::Bool(types, true);
-    // Only an inner join may stream the right input: it pads no unmatched rows.
-    TExprPtr emitStreamedRight = type == EJoinType::Inner
-        ? Oz::Call(
-            "xj_emit_right",
-            {
-                Oz::Ident("stream_store"),
-                Oz::Ident("batch_idx"),
-                Oz::Ident("buffered_store"),
-                Oz::Ident("buffered_batch_count"),
-                Oz::Ident("pairs"),
-            })
-        : Oz::Bool(types, false);
-
-    Oz::TFunBuilder builder("xj_dispatch");
-    // The streamed store is the left input, or the right one for op 3; the
-    // buffered store is the other.
-    builder.Param("stream_store", rowSetPtrType)
-        .Param("batch_idx", i64Type)
-        .Param("buffered_store", rowSetPtrType)
-        .Param("buffered_batch_count", i64Type)
+    Oz::TFunBuilder emitLeft("cross_join_emit_left");
+    emitLeft.Param("batch", rowSetRefType)
+        .Param("right_store", rowSetPtrType)
+        .Param("right_batch_count", i64Type)
         .Param("right_matched", u8PtrType)
         .Param("pairs", pairBufferRefType)
         .Param("arena", ptrI8Type)
-        .Param("op", i64Type)
         .Return(boolType)
-        .Stmt(
-            Oz::If(
-                opIs(0),
-                Oz::Block({
-                    Oz::Return(
-                        Oz::Call(
-                            "xj_emit",
-                            {
-                                Oz::Ident("stream_store"),
-                                Oz::Ident("batch_idx"),
-                                Oz::Ident("buffered_store"),
-                                Oz::Ident("buffered_batch_count"),
-                                Oz::Ident("right_matched"),
-                                Oz::Ident("pairs"),
-                                Oz::Ident("arena"),
-                                Oz::Bool(types, emitsPairs),
-                                Oz::Bool(types, type == EJoinType::LeftSemi),
-                                Oz::Bool(types, keepsUnmatchedLeft),
-                                Oz::Bool(types, keepsUnmatchedRight),
-                            })),
-                })))
-        .Stmt(Oz::If(opIs(2), Oz::Block({Oz::Return(std::move(emitUnmatchedRight))})))
-        .Stmt(Oz::If(opIs(3), Oz::Block({Oz::Return(std::move(emitStreamedRight))})))
-        .Stmt(Oz::Return(Oz::Bool(types, false)));
+        .Stmt(Oz::Return(Oz::Call(
+            "xj_emit",
+            {
+                Oz::Ident("batch"),
+                Oz::Ident("right_store"),
+                Oz::Ident("right_batch_count"),
+                Oz::Ident("right_matched"),
+                Oz::Ident("pairs"),
+                Oz::Ident("arena"),
+                Oz::Bool(types, emitsPairs),
+                Oz::Bool(types, type == EJoinType::LeftSemi),
+                Oz::Bool(types, keepsUnmatchedLeft),
+                Oz::Bool(types, keepsUnmatchedRight),
+            })));
 
-    return std::move(builder).Build();
+    auto slot = [&](bool used, const char* name, std::vector<NQumir::NAst::TTypePtr> params) -> TExprPtr {
+        if (used) {
+            return Oz::Unary("fnptr"_op, Oz::Ident(name));
+        }
+        return Oz::NullPtr(types, types.MakePointer(types.MakeFunction(std::move(params), boolType)));
+    };
+    std::vector<TExprPtr> program;
+    program.push_back(std::move(emitLeft).Build());
+    auto entries = GenStageEntriesAst(types, "cross_join", {
+        slot(true, "cross_join_emit_left", {}),
+        // Only an inner join may stream the right input: it pads no unmatched rows.
+        slot(type == EJoinType::Inner, "xj_emit_right",
+            {rowSetRefType, rowSetPtrType, i64Type, u8PtrType, pairBufferRefType, ptrI8Type}),
+        slot(keepsUnmatchedRight, "xj_emit_unmatched_right",
+            {rowSetPtrType, i64Type, u8PtrType, pairBufferRefType}),
+        slot(true, "jt_materialize", {}),
+    });
+    program.insert(program.end(), std::make_move_iterator(entries.begin()), std::make_move_iterator(entries.end()));
+    return program;
 }
 
 NQumir::NAst::TExprPtr GenKeyHashBatchAst(

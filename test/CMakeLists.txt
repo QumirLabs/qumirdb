@@ -89,7 +89,7 @@ set(QDB_REG_ARGS ${CMAKE_SOURCE_DIR}/test/regtest)
 if(QDB_JIT_CACHE_DIR)
     list(APPEND QDB_REG_ARGS --jit:cache_dir=${QDB_JIT_CACHE_DIR})
 endif()
-# Seconds after which ctest fails an entry with a hanging query; the slowest takes 430 in CI.
+# Seconds after which ctest fails an entry with a hanging query; the slowest took 556 in a nightly run.
 set(QDB_REG_TIMEOUT 1000)
 # The longest test by far: gtest shards that ctest -j runs in parallel.
 foreach(shard RANGE 3)

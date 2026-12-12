@@ -392,6 +392,15 @@ inline std::vector<int64_t> JoinStageWords(
     return words;
 }
 
+// The words of a nested-loop join stage (KernelParams.Words,
+// kernel/state/cross_join.oz): the streamed input, whether a left row without a
+// match makes an output row, and the rows of an output batch.
+inline std::vector<int64_t> CrossJoinStageWords(EJoinType type, bool streamRight, int64_t batchRows) {
+    const bool padsLeft =
+        type == EJoinType::Left || type == EJoinType::Full || type == EJoinType::LeftAnti;
+    return {streamRight ? 1 : 0, padsLeft ? 1 : 0, batchRows};
+}
+
 // The plain data of compiled row join kernels (TRowJoinKernels without its
 // callables), so BindRowJoinKernels can rebind them from their slots.
 struct TRowJoinKernelMeta {

@@ -199,71 +199,11 @@ struct TGroupingSetsKernels {
     std::shared_ptr<TKernelSlot> Slot;
 };
 
-// jt_materialize(pairs, leftStore, rightStore, streamLeft, streamRight,
-//                start, limit, out) -> i64.
-// Materializes up to `limit` pairs starting at `start` into a complete output
-// TRowSet allocated inside the kernel (out->Private holds the owners list; the
-// caller assigns out->Destroy). streamLeft/streamRight back pairs whose packed
-// batch index is -1 (rows probed from a live stream batch); pass any valid
-// pointer when no such pairs exist. Returns the number of rows written, 0 when
-// the buffer is exhausted (out is left untouched).
-using TJoinMaterialize = std::function<int64_t(
-    void* pairs,
-    TRowSet* leftStore,
-    TRowSet* rightStore,
-    TRowSet* streamLeft,
-    TRowSet* streamRight,
-    int64_t start,
-    int64_t limit,
-    TRowSet* out)>;
-
 // The compiled hash join stage of the kernel ABI (kernel/state/join.oz): its
 // slot and the plain data of its words (JoinStageWords).
 struct TJoinKernels : TJoinKernelMeta {
     std::shared_ptr<TKernelSlot> Slot;
 };
-
-enum class ECrossJoinKernelOp : int64_t {
-    Emit = 0,
-    EmitUnmatchedRight = 2,
-    // Inner join only: the first store is the streamed right input and the
-    // second the buffered left one.
-    EmitStreamedRight = 3,
-};
-
-using TCrossJoinDispatch = std::function<bool(
-    TRowSet* leftStore,
-    int64_t batchIdx,
-    TRowSet* rightStore,
-    int64_t rightBatchCount,
-    uint8_t* rightMatched,
-    void* pairs,
-    int64_t op)>;
-
-struct TCrossJoinKernels {
-    // xj_dispatch(leftStore, batchIdx, rightStore, rightBatchCount,
-    //             rightMatched, pairs, arena, op) -> bool, the closure
-    //             binding a string arena for the call.
-    // Emit appends the canonical row-id pairs of left batch `batchIdx` against
-    // the buffered right store, as the compiled join type emits them. RIGHT and
-    // FULL joins also flag the matched right rows in rightMatched, one byte per
-    // right row in store order, which EmitUnmatchedRight reads after the last
-    // left batch. The allocation domain owns PairBuffer storage.
-    TCrossJoinDispatch Dispatch;
-
-    // Same generated materializer as equi-join: cross emits row-id pairs and
-    // host code only cursors over PairBuffer.
-    TJoinMaterialize Materialize;
-
-    std::shared_ptr<TKernelSlot> Slot;
-    // Index of the cross join kernel in the sink (0 without a sink).
-    uint32_t Kernel = 0;
-};
-
-// Binds Dispatch and Materialize to the slot. CompileCrossJoin ends with this call.
-TCrossJoinKernels BindCrossJoinKernels(
-    std::shared_ptr<TKernelSlot> slot,
-    TCrossJoinKernels meta);
 
 enum class ERowJoinKernelOp : int64_t {
     // Initialize `arena`.
@@ -419,8 +359,8 @@ public:
         std::shared_ptr<TKernelSlot> Slot;
     };
 
-    // sizeof(PairBuffer) per modules/qumirdb.cpp - the cross join and row join
-    // processors own a zero-initialized one.
+    // sizeof(PairBuffer) per modules/qumirdb.cpp - the row join processor owns a
+    // zero-initialized one.
     static constexpr size_t PairBufferSize = 24;
 
     // sizeof(RowArena) / sizeof(RowTable) / sizeof(RowScratch) per
@@ -508,8 +448,10 @@ public:
         const NKernel::TOperatorKernelSpec& spec,
         bool buildIsLeft);
 
-    // Compiles the keyless cross join kernels described by `spec`.
-    TCrossJoinKernels CompileCrossJoin(
+    // Compiles the keyless nested-loop join stage described by `spec`
+    // (kernel/state/cross_join.oz). Its entries follow TKernelCreateFn and
+    // TKernelExecuteFn.
+    TGeneratedKernel CompileCrossJoin(
         const NKernel::TOperatorKernelSpec& spec);
 
     // Compiles rowset-wide hash helpers for the join keys described by `spec`.

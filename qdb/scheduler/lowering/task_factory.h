@@ -147,14 +147,6 @@ struct TSchedulerRowJoinState : TProcessorTaskState<TSchedulerRowJoinState> {
     TRowJoinProcessor Processor;
 };
 
-struct TSchedulerCrossJoinState : TProcessorTaskState<TSchedulerCrossJoinState> {
-    TSchedulerCrossJoinState(TCrossJoinKernels kernels, EJoinType joinType, bool streamRight)
-        : Processor(std::move(kernels), joinType, streamRight)
-    {}
-
-    TCrossJoinProcessor Processor;
-};
-
 EJoinFetchResult MapJoinFetch(NScheduler::EFetchResult result);
 NScheduler::ETaskResult MapJoinProcessResult(EJoinProcessorResult result);
 
@@ -196,7 +188,7 @@ std::shared_ptr<const NScheduler::TMergeCode> MakeLateMergeCode();
 // Merge code for TMergeState: reads every sorted run, then emits the merge.
 std::shared_ptr<const NScheduler::TMergeCode> MakeMergeCode();
 
-// Binary blocking code adapting scheduler input ports to a join/cross
+// Binary blocking code adapting scheduler input ports to the row join
 // processor's fetch-callback interface. TState wraps the processor.
 template <class TState>
 std::shared_ptr<const NScheduler::TBinaryBlockingCode> MakeBinaryJoinCode()
