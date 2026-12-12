@@ -245,9 +245,8 @@ std::optional<TAggRowLayout> BuildAggRowLayout(
 // emptyInputGroups: ids (leading integer key values) of the groups the init op creates
 // before any row arrives, with all other key columns NULL; see TOperatorKernelSpec.
 // rows: the row layout, when the aggregate has one. The dispatch then also
-// serves InitRows, SwitchToRowsAt and ExpectRowGroups, sends the batches of a
-// table in that layout to agg_rows_update, and moves a swiss table there when
-// it must grow past its RowSwitchGroups.
+// serves the row-layout init (op 3 of kernel/state/aggregate.oz) and sends the batches of
+// a table in that layout to agg_rows_update; the state moves a table there (RowSwitchGroups).
 NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
     NQumir::NAst::TTypeFactory& types,
     const NQumir::NAst::TStructType& inputType,

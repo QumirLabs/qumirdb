@@ -32,7 +32,7 @@ const char* TestSortRowIdWrapperSource = R"(
         (var size i64)
         (var store <ptr TRowSet>))
     (block
-      (call heap_sort rows size store)))
+      (call heap_top_k rows size size store)))
   ;; The Select slot of the top-sort.
   (fun test_top_k
        ((var store <ptr TRowSet>)
@@ -252,16 +252,18 @@ struct TStringColumn {
     std::vector<uint8_t> Mask;
     NQdb::TColumn Column{};
 
+    // offsetBase: the offsets start there and Column.Data points at that byte, as the Parquet
+    // source sets up a slice of a larger Arrow buffer (docs/arch/string_values.md).
     TStringColumn(const std::vector<std::string>& values,
-                  std::vector<uint8_t> mask)
-        : Offsets(values.size() + 1, 0), Mask(std::move(mask)) {
+                  std::vector<uint8_t> mask, int32_t offsetBase = 0)
+        : Data(offsetBase, '#'), Offsets(values.size() + 1, offsetBase), Mask(std::move(mask)) {
         for (size_t i = 0; i < values.size(); ++i) {
             Data += values[i];
             Offsets[i + 1] = static_cast<int32_t>(Data.size());
         }
         Column = {
-            .Data = Data.data(),
-            .Mask = Mask.data(),
+            .Data = Data.data() + offsetBase,
+            .Mask = Mask.empty() ? nullptr : Mask.data(),
             .Offsets = Offsets.data(),
             .OffsetWidth = 4,
         };
@@ -439,6 +441,76 @@ TEST(HeapTopK, AppliesNullableStringOrder) {
     };
     EXPECT_TRUE(std::equal(
         rows.begin(), rows.begin() + 4, expected.begin()));
+}
+
+// The kept prefixes of every size and limit, so the parent and last-parent
+// indexes meet odd and even sizes, a limit of 0, 1, half, all and more than all.
+TEST(HeapTopK, KeepsSortedPrefixAtSmallSizes) {
+    auto i64 = NQdb::TestTypes().MakeInteger();
+    auto compiled = CompileRowIdSort({{.ColumnIndex = 0, .Type = i64}});
+    ASSERT_NE(compiled.TopK, nullptr);
+
+    for (int64_t size = 0; size <= 17; ++size) {
+        std::vector<int64_t> keys(size);
+        for (int64_t i = 0; i < size; ++i) {
+            keys[i] = (i * 7) % 5;
+        }
+        NQdb::TColumn column{.Data = reinterpret_cast<char*>(keys.data())};
+        NQdb::TRowSet batch = {.Columns = &column, .ColumnCount = 1, .RowCount = size};
+        std::vector<int64_t> expected = MakeSingleBatchRowIds(batch);
+        std::sort(expected.begin(), expected.end(), [&](int64_t left, int64_t right) {
+            const auto l = keys[NQdb::RowIndex(left)];
+            const auto r = keys[NQdb::RowIndex(right)];
+            return l != r ? l < r : left < right;
+        });
+        for (int64_t limit : {int64_t{0}, int64_t{1}, size / 2, size, size + 1}) {
+            auto rows = MakeSingleBatchRowIds(batch);
+            std::reverse(rows.begin(), rows.end());
+            const int64_t kept = compiled.TopK(&batch, rows.data(), size, limit);
+            const int64_t expectedKept = std::min(size, limit);
+            ASSERT_EQ(kept, expectedKept) << "size " << size << " limit " << limit;
+            EXPECT_TRUE(std::equal(rows.begin(), rows.begin() + kept, expected.begin()))
+                << "size " << size << " limit " << limit;
+        }
+    }
+}
+
+// Random strings with shared prefixes longer than 8 bytes, duplicates and an
+// offset base; equal strings keep the order of their rows.
+TEST(HeapTopK, SortsRandomStringsWithSharedPrefixes) {
+    using namespace NQumir::NAst;
+
+    std::mt19937 random(42);
+    std::vector<std::string> values;
+    for (int i = 0; i < 500; ++i) {
+        std::string value = (i % 3 == 0) ? "shared-prefix-longer-than-8-" : "";
+        const int length = static_cast<int>(random() % 12);
+        for (int j = 0; j < length; ++j) {
+            value += static_cast<char>('a' + random() % 4);
+        }
+        values.push_back(std::move(value));
+    }
+    const int64_t size = static_cast<int64_t>(values.size());
+    auto stringType = NQdb::TestTypes().Make<TStringType>();
+
+    for (bool desc : {false, true}) {
+        auto compiled = CompileRowIdSort({{.ColumnIndex = 0, .Type = stringType, .Desc = desc}});
+        ASSERT_NE(compiled.TopK, nullptr);
+        for (int32_t offsetBase : {0, 1000}) {
+            TStringColumn strings(values, {}, offsetBase);
+            NQdb::TRowSet batch = {.Columns = &strings.Column, .ColumnCount = 1, .RowCount = size};
+            auto expected = MakeSingleBatchRowIds(batch);
+            std::stable_sort(expected.begin(), expected.end(), [&](int64_t left, int64_t right) {
+                const auto& l = values[NQdb::RowIndex(left)];
+                const auto& r = values[NQdb::RowIndex(right)];
+                return desc ? r < l : l < r;
+            });
+            auto rows = MakeSingleBatchRowIds(batch);
+            std::shuffle(rows.begin(), rows.end(), random);
+            ASSERT_EQ(compiled.TopK(&batch, rows.data(), size, size), size);
+            EXPECT_EQ(rows, expected) << "desc " << desc << " offset base " << offsetBase;
+        }
+    }
 }
 
 } // namespace

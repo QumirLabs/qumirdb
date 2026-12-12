@@ -77,137 +77,6 @@ uint64_t RadixKey(double x) {
     return u ^ mask;
 }
 
-struct TStringKey {
-    uint64_t Prefix;
-    uint32_t RowIndex;
-};
-
-uint64_t RadixKey(const TStringKey& key) {
-    return key.Prefix;
-}
-
-void CountSort(TStringKey* dest, TStringKey* work, int n, int digit)
-{
-    // base-16, 8 bits
-    uint32_t counts[256] = {0};
-    // count digits
-    for (int i = 0; i < n; i++) {
-        counts[(RadixKey(dest[i]) >> digit) & 0xffU]++;
-    }
-    // counts -> places
-    for (int i = 1; i < 256; i++) {
-        counts[i] += counts[i - 1];
-    }
-
-    for (int i = n-1; i >= 0; --i) {
-        auto index = (RadixKey(dest[i]) >> digit) & 0xffU;
-        auto place = counts[index]-1;
-        work[place] = dest[i];
-        counts[index]--;
-    }
-
-    for (int i = 0; i < n; i++) {
-        dest[i] = work[i];
-    }
-}
-
-uint64_t MakePrefix(std::string_view s) {
-    uint64_t x = 0;
-    const size_t n = std::min<size_t>(8, s.size());
-
-    for (size_t i = 0; i < n; ++i) {
-        x = (x << 8) | static_cast<unsigned char>(s[i]);
-    }
-
-    if (n > 0) {
-        x <<= 8 * (8 - n); // padding zeroes; n == 0 would shift by 64, which is UB
-    }
-    return x;
-}
-
-void StableInsertionSort(TStringKey* keys, int n, std::vector<std::string_view>& strings) {
-    for (int i = 1; i < n; ++i) {
-        TStringKey key = keys[i];
-        std::string_view str = strings[key.RowIndex];
-        int j = i - 1;
-        while (j >= 0 && strings[keys[j].RowIndex] > str) {
-            keys[j + 1] = keys[j];
-            --j;
-        }
-        keys[j + 1] = key;
-    }
-}
-
-void MergeSort(TStringKey* keys, TStringKey* work, int n, std::vector<std::string_view>& strings) {
-    static constexpr size_t SmallSortThreshold = 32;
-
-    if (n <= 1) {
-        return;
-    }
-
-    if (n <= SmallSortThreshold) {
-        StableInsertionSort(keys, n, strings);
-        return;
-    }
-
-    const size_t mid = n / 2;
-    MergeSort(keys, work, mid, strings);
-    MergeSort(keys + mid, work, n - mid, strings);
-
-    size_t i = 0, j = mid, k = 0;
-    while (i < mid && j < n) {
-        if (strings[keys[i].RowIndex] <= strings[keys[j].RowIndex]) {
-            work[k++] = keys[i++];
-        } else {
-            work[k++] = keys[j++];
-        }
-    }
-
-    while (i < mid) {
-        work[k++] = keys[i++];
-    }
-
-    while (j < n) {
-        work[k++] = keys[j++];
-    }
-
-    for (size_t i = 0; i < n; ++i) {
-        keys[i] = work[i];
-    }
-}
-
-void SortStrings(std::vector<std::string_view>& strings, std::vector<uint32_t>& indices)
-{
-    int n = strings.size();
-    std::vector<TStringKey> keys(n), work(n);
-    for (int i = 0; i < n; i++) {
-        keys[i].Prefix = MakePrefix(strings[i]);
-        keys[i].RowIndex = i;
-    }
-    for (int i = 0; i < sizeof(uint64_t) * 8; i += 8) {
-        CountSort(keys.data(), work.data(), n, i);
-    }
-
-    int i, j = 0;
-    auto sort_range = [&](int start, int end) {
-        MergeSort(keys.data() + start, work.data() + start, end - start, strings);
-    };
-    for (i = 0; i < n; i++) {
-        if (keys[i].Prefix != keys[j].Prefix) {
-            if (i - j > 1) {
-                sort_range(j, i);
-            }
-            j = i;
-        }
-    }
-    if (i - j > 1) {
-        sort_range(j, i);
-    }
-    for (int i = 0; i < n; i++) {
-        indices[i] = keys[i].RowIndex;
-    }
-}
-
 const char* TestRadixWrapperSource = R"(
 (block
   (fun test_radix_sort_indices_u8
@@ -328,44 +197,6 @@ std::unique_ptr<NQumir::TLLVMRunner> CompileRadixOperation(
     return runner;
 }
 
-std::unique_ptr<NQumir::TLLVMRunner> CompileTopSortOperation(
-    const std::string& entryName,
-    const std::string& entrySource,
-    void*& entry)
-{
-    std::vector<NQumir::NAst::TExprPtr> programStmts;
-    auto library = NQdb::NKernel::ParseFunctionLibrary(NQdb::TestTypes(),
-        NQdb::NKernel::ReadKernel("sort", "top_sort.oz"));
-    if (!library) {
-        ADD_FAILURE() << library.error().ToString();
-        return {};
-    }
-    for (auto& stmt : *library) {
-        programStmts.push_back(std::move(stmt));
-    }
-
-    auto wrapper = NQdb::NKernel::ParseFunctionLibrary(NQdb::TestTypes(), entrySource);
-    if (!wrapper) {
-        ADD_FAILURE() << wrapper.error().ToString();
-        return {};
-    }
-    for (auto& stmt : *wrapper) {
-        programStmts.push_back(std::move(stmt));
-    }
-
-    NQumir::TLLVMRunnerOptions options;
-    options.CoreInput = true;
-    options.NativeCode = true;
-    options.AllowOverloads = true;
-    auto runner = std::make_unique<NQumir::TLLVMRunner>(options, nullptr, &NQdb::TestTypes());
-    auto program = NQumir::MakeIntrusive<NQumir::NAst::TBlockExpr>(
-        NQumir::TLocation{}, std::move(programStmts));
-    std::string error;
-    entry = runner->CompileKernelAst(program, entryName, &error);
-    EXPECT_NE(entry, nullptr) << error;
-    return runner;
-}
-
 template<typename T>
 std::vector<uint32_t> StableSortedIndices(const std::vector<T>& values) {
     std::vector<uint32_t> expected(values.size());
@@ -377,71 +208,6 @@ std::vector<uint32_t> StableSortedIndices(const std::vector<T>& values) {
 }
 
 } // namespace
-
-TEST(SortTopSortOz, MergesAndGathersMultipleColumns) {
-    const std::string entrySource = R"(
-(block
-  (fun qdb_top_sort_merge_and_gather_i32
-       ((var state_key <ptr i32>)
-        (var state_col1 <ptr i32>)
-        (var state_col2 <ptr i32>)
-        (var state_n i64)
-        (var temp_key <ptr i32>)
-        (var temp_col1 <ptr i32>)
-        (var temp_col2 <ptr i32>)
-        (var temp_indices <ptr u32>)
-        (var temp_n i64)
-        (var pick_src <ptr u8>)
-        (var pick_idx <ptr u32>)
-        (var out_key <ptr i32>)
-        (var out_col1 <ptr i32>)
-        (var out_col2 <ptr i32>)
-        (var limit i64)
-        (var desc bool)) -> i64
-    (block
-      (var n = (call top_sort_merge_picks
-        state_key state_n temp_key temp_indices temp_n pick_src pick_idx limit desc))
-      (call top_sort_gather_column state_key temp_key pick_src pick_idx out_key n)
-      (call top_sort_gather_column state_col1 temp_col1 pick_src pick_idx out_col1 n)
-      (call top_sort_gather_column state_col2 temp_col2 pick_src pick_idx out_col2 n)
-      (return n))))
-)";
-    void* entry = nullptr;
-    auto runner = CompileTopSortOperation(
-        "qdb_top_sort_merge_and_gather_i32", entrySource, entry);
-    ASSERT_NE(entry, nullptr);
-    auto topSort = reinterpret_cast<int64_t(*)(
-        int32_t*, int32_t*, int32_t*, int64_t,
-        int32_t*, int32_t*, int32_t*, uint32_t*, int64_t,
-        uint8_t*, uint32_t*, int32_t*, int32_t*, int32_t*, int64_t, bool)>(entry);
-
-    constexpr int64_t limit = 4;
-    std::vector<int32_t> stateKey = {1, 4, 8, 10};
-    std::vector<int32_t> stateCol1 = {10, 40, 80, 100};
-    std::vector<int32_t> stateCol2 = {-1, -4, -8, -10};
-    std::vector<int32_t> tempKey = {6, 3, 12, 0, 4};
-    std::vector<int32_t> tempCol1 = {60, 30, 120, 0, 41};
-    std::vector<int32_t> tempCol2 = {-6, -3, -12, 0, -41};
-    std::vector<uint32_t> tempIndices = StableSortedIndices(tempKey);
-    std::vector<uint8_t> pickSrc(limit);
-    std::vector<uint32_t> pickIdx(limit);
-    std::vector<int32_t> outKey(limit);
-    std::vector<int32_t> outCol1(limit);
-    std::vector<int32_t> outCol2(limit);
-
-    const int64_t n = topSort(
-        stateKey.data(), stateCol1.data(), stateCol2.data(), stateKey.size(),
-        tempKey.data(), tempCol1.data(), tempCol2.data(), tempIndices.data(), tempKey.size(),
-        pickSrc.data(), pickIdx.data(), outKey.data(), outCol1.data(), outCol2.data(),
-        limit, false);
-
-    ASSERT_EQ(n, limit);
-    EXPECT_EQ(outKey, (std::vector<int32_t>{0, 1, 3, 4}));
-    EXPECT_EQ(outCol1, (std::vector<int32_t>{0, 10, 30, 40}));
-    EXPECT_EQ(outCol2, (std::vector<int32_t>{0, -1, -3, -4}));
-    EXPECT_EQ(pickSrc, (std::vector<uint8_t>{1, 0, 1, 0}));
-    EXPECT_EQ(pickIdx, (std::vector<uint32_t>{3, 0, 1, 1}));
-}
 
 TEST(SortRadixOz, NumericKeysMatchPrototype) {
     void* i32Entry = nullptr;
@@ -581,207 +347,6 @@ TEST(SortRadixOz, GenericSortUsesI32RadixKeyOverload) {
     EXPECT_EQ(indices, StableSortedIndices(values));
 }
 
-TEST(SortStrings, Basic) {
-    std::vector<std::string_view> strings = {
-        "banana", "apple", "cherry", "apple", "12345678y", "date", "fig", "grape", "elderberry", "12345678x",
-    };
-    std::vector<uint32_t> indices(strings.size());
-    std::iota(indices.begin(), indices.end(), 0);
-
-    SortStrings(strings, indices);
-
-    std::vector<std::string_view> sortedStrings(strings.size());
-    for (size_t i = 0; i < indices.size(); ++i) {
-        sortedStrings[i] = strings[indices[i]];
-
-        std::cerr << "Index: " << indices[i] << ", String: " << sortedStrings[i] << std::endl;
-    }
-
-    // EXPECT_TRUE(std::is_sorted(sortedStrings.begin(), sortedStrings.end()));
-}
-
-std::unique_ptr<NQumir::TLLVMRunner> CompileSortStringsOperation(
-    const std::string& entryName,
-    void*& entry)
-{
-    std::vector<NQumir::NAst::TExprPtr> programStmts;
-    auto library = NQdb::NKernel::ParseFunctionLibrary(NQdb::TestTypes(),
-        NQdb::NKernel::ReadKernel("sort", "sort_strings.oz"));
-    if (!library) {
-        ADD_FAILURE() << library.error().ToString();
-        return {};
-    }
-    for (auto& stmt : *library) {
-        programStmts.push_back(std::move(stmt));
-    }
-
-    NQumir::TLLVMRunnerOptions options;
-    options.CoreInput = true;
-    options.NativeCode = true;
-    options.AllowOverloads = true;
-    auto runner = std::make_unique<NQumir::TLLVMRunner>(options, nullptr, &NQdb::TestTypes());
-    auto program = NQumir::MakeIntrusive<NQumir::NAst::TBlockExpr>(
-        NQumir::TLocation{}, std::move(programStmts));
-    std::string error;
-    entry = runner->CompileKernelAst(program, entryName, &error);
-    EXPECT_NE(entry, nullptr) << error;
-    return runner;
-}
-
-// String column in kernel terms: concatenated bytes + (n+1) offsets + the
-// 3-word { data, offsets, offset_width } descriptor the entries take.
-struct TTestStringColumn {
-    std::string Data;
-    std::vector<int64_t> Offsets;
-    std::array<int64_t, 3> View;
-
-    explicit TTestStringColumn(
-        const std::vector<std::string>& strings, int64_t offsetBase = 0)
-    {
-        Offsets.push_back(offsetBase);
-        for (const auto& value : strings) {
-            Data += value;
-            Offsets.push_back(offsetBase + static_cast<int64_t>(Data.size()));
-        }
-        View = {
-            reinterpret_cast<int64_t>(Data.data()),
-            reinterpret_cast<int64_t>(Offsets.data()),
-            8,
-        };
-    }
-};
-
-using TSortStringsFn =
-    void(*)(int64_t*, uint32_t*, uint32_t*, uint32_t*, int64_t, bool);
-using TSortStringsNullableFn =
-    void(*)(int64_t*, uint8_t*, uint32_t*, uint32_t*, uint32_t*, int64_t, bool, bool);
-
-std::vector<uint32_t> RunSortStringsKernel(
-    const std::vector<std::string>& strings, bool desc, int64_t offsetBase = 0)
-{
-    void* entry = nullptr;
-    auto runner = CompileSortStringsOperation("sort_strings_indices", entry);
-    if (!entry) {
-        return {};
-    }
-    TTestStringColumn column(strings, offsetBase);
-    const int64_t n = static_cast<int64_t>(strings.size());
-    std::vector<uint32_t> indices(n);
-    std::iota(indices.begin(), indices.end(), 0);
-    // Pair scratch: two arrays of 16-byte {prefix, row} pairs.
-    std::vector<uint32_t> work(8 * n);
-    std::vector<uint32_t> counts(257);
-    reinterpret_cast<TSortStringsFn>(entry)(
-        column.View.data(), indices.data(), work.data(), counts.data(), n, desc);
-    return indices;
-}
-
-std::vector<uint32_t> StableSortedStringIndices(
-    const std::vector<std::string>& strings, bool desc)
-{
-    std::vector<uint32_t> expected(strings.size());
-    std::iota(expected.begin(), expected.end(), 0);
-    std::stable_sort(expected.begin(), expected.end(), [&](uint32_t lhs, uint32_t rhs) {
-        return desc ? strings[rhs] < strings[lhs] : strings[lhs] < strings[rhs];
-    });
-    return expected;
-}
-
-TEST(SortStringsOz, MatchesStableSortWithPrefixCollisions) {
-    // Long shared prefixes force the merge tie-break past the 8-byte radix.
-    const std::vector<std::string> strings = {
-        "banana", "apple", "cherry", "apple", "12345678y", "date", "fig",
-        "grape", "elderberry", "12345678x", "12345678", "1234567",
-        "same-prefix-aaaa", "same-prefix-aaab", "same-prefix-aa",
-        "", "z", "same-prefix-aaaa",
-    };
-    EXPECT_EQ(RunSortStringsKernel(strings, false),
-              StableSortedStringIndices(strings, false));
-    EXPECT_EQ(RunSortStringsKernel(strings, true),
-              StableSortedStringIndices(strings, true));
-}
-
-TEST(SortStringsOz, StableOnDuplicates) {
-    const std::vector<std::string> strings = {
-        "dup", "dup", "aaa", "dup", "aaa", "dup",
-    };
-    const auto indices = RunSortStringsKernel(strings, false);
-    EXPECT_EQ(indices, StableSortedStringIndices(strings, false));
-    // Explicit stability check: equal keys keep source order.
-    EXPECT_EQ(indices, (std::vector<uint32_t>{2, 4, 0, 1, 3, 5}));
-}
-
-TEST(SortStringsOz, HonorsOffsetBase) {
-    const std::vector<std::string> strings = {"beta", "alpha", "gamma"};
-    EXPECT_EQ(RunSortStringsKernel(strings, false, /*offsetBase=*/1000),
-              StableSortedStringIndices(strings, false));
-}
-
-TEST(SortStringsOz, MatchesPrototypeOnRandomStrings) {
-    std::mt19937 rng(42);
-    std::vector<std::string> strings;
-    for (int i = 0; i < 500; ++i) {
-        // Bias toward shared prefixes to stress tie-break runs.
-        std::string value = (i % 3 == 0) ? "shared-prefix-longer-than-8-" : "";
-        const int len = static_cast<int>(rng() % 12);
-        for (int j = 0; j < len; ++j) {
-            value += static_cast<char>('a' + rng() % 4);
-        }
-        strings.push_back(std::move(value));
-    }
-    EXPECT_EQ(RunSortStringsKernel(strings, false),
-              StableSortedStringIndices(strings, false));
-    EXPECT_EQ(RunSortStringsKernel(strings, true),
-              StableSortedStringIndices(strings, true));
-
-    // Cross-check against the C++ prototype (SortStrings above).
-    std::vector<std::string_view> views(strings.begin(), strings.end());
-    std::vector<uint32_t> prototype(strings.size());
-    SortStrings(views, prototype);
-    EXPECT_EQ(RunSortStringsKernel(strings, false), prototype);
-}
-
-TEST(SortStringsOz, NullableGroupsNullsAndSortsValid) {
-    void* entry = nullptr;
-    auto runner = CompileSortStringsOperation("sort_strings_indices_nullable", entry);
-    ASSERT_NE(entry, nullptr);
-    auto sort = reinterpret_cast<TSortStringsNullableFn>(entry);
-
-    const std::vector<std::string> strings = {
-        "banana", "", "apple", "", "cherry", "apple",
-    };
-    const std::vector<uint8_t> valid = {1, 0, 1, 0, 1, 1};
-    TTestStringColumn column(strings);
-    const int64_t n = static_cast<int64_t>(strings.size());
-    std::vector<uint32_t> work(8 * n);
-    std::vector<uint32_t> counts(257);
-
-    for (bool nullsFirst : {true, false}) {
-        for (bool desc : {false, true}) {
-            std::vector<uint32_t> indices(n);
-            std::iota(indices.begin(), indices.end(), 0);
-            sort(column.View.data(), const_cast<uint8_t*>(valid.data()),
-                 indices.data(), work.data(), counts.data(), n, desc, nullsFirst);
-
-            std::vector<uint32_t> expected;
-            std::vector<uint32_t> validIdx = {0, 2, 4, 5};
-            std::stable_sort(validIdx.begin(), validIdx.end(), [&](uint32_t a, uint32_t b) {
-                return desc ? strings[b] < strings[a] : strings[a] < strings[b];
-            });
-            if (nullsFirst) {
-                expected = {1, 3};
-                expected.insert(expected.end(), validIdx.begin(), validIdx.end());
-            } else {
-                expected = validIdx;
-                expected.push_back(1);
-                expected.push_back(3);
-            }
-            EXPECT_EQ(indices, expected)
-                << "nullsFirst=" << nullsFirst << " desc=" << desc;
-        }
-    }
-}
-
 namespace {
 
 using namespace NQdb;
@@ -842,6 +407,15 @@ protected:
         const auto inputType = TestTypes().MakeStruct({
             {"k", nullableK ? MakeNullableType(TestTypes(), i64) : i64}, {"v", i64}});
         return BuildSortPlanData(TestTypes(), inputType, keys, limit ? "top-sort" : "sort", limit, {
+            .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &Kernels_, .Backend = GetParam()});
+    }
+
+    // The stage over (k string, v i64).
+    TSortPlanData CompileStringKey(const std::vector<TSortKey>& keys, bool nullable) {
+        auto string = TestTypes().Make<NQumir::NAst::TStringType>();
+        const auto inputType = TestTypes().MakeStruct({
+            {"k", nullable ? MakeNullableType(TestTypes(), string) : string}, {"v", TestTypes().MakeInteger()}});
+        return BuildSortPlanData(TestTypes(), inputType, keys, "sort", std::nullopt, {
             .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &Kernels_, .Backend = GetParam()});
     }
 
@@ -939,6 +513,116 @@ TEST_P(SortKernelTask, OrdersNullKeysAsAsked) {
     EXPECT_EQ(Concat(Run(Compile(desc, std::nullopt, true), batches)), descending);
     EXPECT_EQ(Concat(Run(Compile(desc, 3, true), batches)),
         std::vector<TSortRow>(descending.begin(), descending.begin() + 3));
+}
+
+// Strings of a shared prefix longer than 8 bytes, duplicates and empty strings, in batches
+// that start their offsets at a base, with Data at that byte, as the Parquet source slices a buffer.
+TEST_P(SortKernelTask, SortsStringKeys) {
+    std::mt19937 random(42);
+    struct TStringBatch {
+        std::vector<std::string> K;
+        std::vector<int64_t> V;
+        std::vector<uint8_t> Mask;
+        std::string Data;
+        std::vector<int32_t> Offsets;
+        std::array<TColumn, 2> Columns{};
+
+        TRowSet RowSet(int* released, int32_t offsetBase) {
+            Data.assign(offsetBase, '#');
+            Offsets.assign(1, offsetBase);
+            for (const auto& value : K) {
+                Data += value;
+                Offsets.push_back(static_cast<int32_t>(Data.size()));
+            }
+            Columns = {
+                TColumn{.Data = Data.data() + offsetBase, .Mask = Mask.empty() ? nullptr : Mask.data(),
+                        .Offsets = Offsets.data(), .OffsetWidth = 4},
+                TColumn{.Data = reinterpret_cast<char*>(V.data())},
+            };
+            return TRowSet{
+                .Columns = Columns.data(),
+                .ColumnCount = 2,
+                .RowCount = static_cast<int64_t>(K.size()),
+                .Destroy = CountRelease,
+                .Private = released,
+                .RefCount = 1,
+            };
+        }
+    };
+    std::vector<TStringBatch> batches(2);
+    // Every 7th row is NULL (an empty string in the data) when the key is nullable.
+    using TStringRow = std::tuple<bool, std::string, int64_t>;
+    std::vector<TStringRow> all;
+    int64_t v = 0;
+    for (auto& batch : batches) {
+        batch.Mask.assign(32, 0xff);
+        for (int i = 0; i < 250; ++i, ++v) {
+            std::string value = (i % 3 == 0) ? "shared-prefix-longer-than-8-" : "";
+            const int length = static_cast<int>(random() % 12);
+            for (int j = 0; j < length; ++j) {
+                value += static_cast<char>('a' + random() % 4);
+            }
+            const bool null = v % 7 == 0;
+            if (null) {
+                value.clear();
+                batch.Mask[i / 8] &= ~(1 << (i % 8));
+            }
+            batch.K.push_back(value);
+            batch.V.push_back(v);
+            all.emplace_back(null, std::move(value), v);
+        }
+    }
+
+    for (bool nullable : {true, false}) {
+        for (bool desc : {false, true}) {
+            // NULLs sort last ascending and first descending.
+            auto expected = all;
+            for (auto& row : expected) {
+                std::get<0>(row) = nullable && std::get<0>(row);
+            }
+            std::sort(expected.begin(), expected.end(), [&](const auto& a, const auto& b) {
+                const bool aNull = nullable && std::get<0>(a);
+                const bool bNull = nullable && std::get<0>(b);
+                if (aNull != bNull) {
+                    return aNull == desc;
+                }
+                if (!aNull && std::get<1>(a) != std::get<1>(b)) {
+                    return desc ? std::get<1>(b) < std::get<1>(a) : std::get<1>(a) < std::get<1>(b);
+                }
+                return std::get<2>(a) < std::get<2>(b);
+            });
+            const auto plan = CompileStringKey({
+                {.Column = "k", .Direction = desc ? ESortDirection::Desc : ESortDirection::Asc}, {.Column = "v"}}, nullable);
+            int released = 0;
+            std::vector<TRowSet> inputs;
+            for (auto& batch : batches) {
+                if (!nullable) {
+                    batch.Mask.clear();
+                }
+            }
+            inputs.push_back(batches[0].RowSet(&released, 0));
+            inputs.push_back(batches[1].RowSet(&released, 1000));
+            auto outputs = NTest::RunKernelTask(Kernels_[plan.Kernel].Slot, plan.Words, std::move(inputs));
+            EXPECT_EQ(released, 2);
+
+            std::vector<TStringRow> rows;
+            for (auto& output : outputs) {
+                const auto& column = output.Columns[0];
+                const auto* ids = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
+                for (int64_t row = 0; row < output.RowCount; ++row) {
+                    const auto offset = [&](int64_t at) {
+                        return column.OffsetWidth == 4 ? static_cast<int64_t>(static_cast<const int32_t*>(column.Offsets)[at])
+                                                       : static_cast<const int64_t*>(column.Offsets)[at];
+                    };
+                    const bool null = !KValid(column, row);
+                    rows.emplace_back(null,
+                        std::string(column.Data + offset(row) - offset(0), column.Data + offset(row + 1) - offset(0)), ids[row]);
+                }
+                Release(&output);
+            }
+            EXPECT_EQ(rows, expected) << "nullable " << nullable << " desc " << desc;
+        }
+    }
 }
 
 TEST_P(SortKernelTask, FinishesAnEmptyInputWithoutOutput) {

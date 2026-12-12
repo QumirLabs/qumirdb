@@ -3,16 +3,9 @@
 
   ;; The heap keeps the last item of the order at index 0.
   ;;
-  ;; Every entry point takes a user context that the comparison receives. The
-  ;; short forms pass 0, so an item type with its own operator < needs nothing
-  ;; extra. A caller that keeps the sort keys outside the items overloads
-  ;; heap_less on its own context type instead of growing the item.
-  (fun heap_less [Ctx Item]
-       ((var ctx Ctx)
-        (var a Item)
-        (var b Item)) -> bool
-    (block
-      (return (< a b))))
+  ;; Every entry point takes a user context that the comparison receives: the
+  ;; caller overloads heap_less on its own context type, so the sort keys stay
+  ;; outside the items.
 
   (fun heap_swap [Item]
        ((var items <ptr Item>)
@@ -59,26 +52,6 @@
                   (= done #t)))))
           (= items [current] item)))))
 
-  (fun heap_sift_up [Ctx Item]
-       ((var items <ptr Item>)
-        (var child i64)
-        (var ctx Ctx))
-    (block
-      (var item = (index items child))
-      (var current = child)
-      (var done bool)
-      (= done #f)
-      (while (&& (> current 0) (! done))
-        (block
-          (var parent = (// (- current 1) 2))
-          (if (call heap_less ctx (index items parent) item)
-            (block
-              (= items [current] (index items parent))
-              (= current parent))
-            (block
-              (= done #t)))))
-      (= items [current] item)))
-
   (fun heapify [Ctx Item]
        ((var items <ptr Item>)
         (var size i64)
@@ -97,17 +70,6 @@
                   (= done #t))
                 (block
                   (= root (- root 1))))))))))
-
-  ;; The caller owns the storage and must reserve space for one more item.
-  (fun heap_push [Ctx Item]
-       ((var items <ptr Item>)
-        (var size i64)
-        (var item Item)
-        (var ctx Ctx)) -> i64
-    (block
-      (= items [size] item)
-      (call heap_sift_up items size ctx)
-      (return (+ size 1))))
 
   ;; Returns the resulting size, so a caller can tell that an empty heap kept
   ;; nothing instead of losing the item without a trace.
@@ -140,17 +102,6 @@
           (call heap_sift_down items new_size 0 ctx)))
       (return new_size)))
 
-  (fun heap_sort [Ctx Item]
-       ((var items <ptr Item>)
-        (var size i64)
-        (var ctx Ctx))
-    (block
-      (call heapify items size ctx)
-      (var heap_size = size)
-      (while (> heap_size 1)
-        (block
-          (= heap_size (call heap_pop items heap_size ctx))))))
-
   ;; Keeps the first limit items of the order and sorts that prefix. The tail
   ;; holds unspecified values, not the remaining items.
   (fun heap_top_k [Ctx Item]
@@ -178,64 +129,10 @@
               (= kept (call heap_replace_top items kept item ctx))))
           (= current (+ current 1))))
 
-      ;; The prefix is already a heap. Pop it directly to avoid heapifying it
-      ;; for a second time in heap_sort.
+      ;; The prefix is already a heap: pop it down to the sorted order.
       (var heap_size = kept)
       (while (> heap_size 1)
         (block
           (= heap_size (call heap_pop items heap_size ctx))))
       (return kept)))
-
-  ;; Short forms for items that compare with their own operator <.
-  (fun heap_sift_down [Item]
-       ((var items <ptr Item>)
-        (var size i64)
-        (var root i64))
-    (block
-      (call heap_sift_down items size root 0)))
-
-  (fun heap_sift_up [Item]
-       ((var items <ptr Item>)
-        (var child i64))
-    (block
-      (call heap_sift_up items child 0)))
-
-  (fun heapify [Item]
-       ((var items <ptr Item>)
-        (var size i64))
-    (block
-      (call heapify items size 0)))
-
-  (fun heap_push [Item]
-       ((var items <ptr Item>)
-        (var size i64)
-        (var item Item)) -> i64
-    (block
-      (return (call heap_push items size item 0))))
-
-  (fun heap_replace_top [Item]
-       ((var items <ptr Item>)
-        (var size i64)
-        (var item Item)) -> i64
-    (block
-      (return (call heap_replace_top items size item 0))))
-
-  (fun heap_pop [Item]
-       ((var items <ptr Item>)
-        (var size i64)) -> i64
-    (block
-      (return (call heap_pop items size 0))))
-
-  (fun heap_sort [Item]
-       ((var items <ptr Item>)
-        (var size i64))
-    (block
-      (call heap_sort items size 0)))
-
-  (fun heap_top_k [Item]
-       ((var items <ptr Item>)
-        (var size i64)
-        (var limit i64)) -> i64
-    (block
-      (return (call heap_top_k items size limit 0))))
 )
