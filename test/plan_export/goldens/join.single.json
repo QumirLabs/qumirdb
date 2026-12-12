@@ -39,34 +39,10 @@
       "table": "l"
     },
     {
-      "buildSide": "auto",
       "entrypoints": {},
-      "hasResidual": false,
       "id": 2,
-      "joinType": "inner",
-      "keySize": 8,
-      "keys": [
-        {
-          "left": "rk",
-          "leftIndex": 0,
-          "right": "k",
-          "rightIndex": 0
-        }
-      ],
-      "kind": "join",
+      "kind": "kernel",
       "label": "join inner [r.rk = l.k]",
-      "leftColumns": [
-        {
-          "name": "rk",
-          "nullable": false,
-          "type": "i64"
-        },
-        {
-          "name": "w",
-          "nullable": false,
-          "type": "i64"
-        }
-      ],
       "output": [
         {
           "name": "rk",
@@ -89,19 +65,14 @@
           "type": "i64"
         }
       ],
-      "rightColumns": [
-        {
-          "name": "k",
-          "nullable": false,
-          "type": "i64"
-        },
-        {
-          "name": "v",
-          "nullable": false,
-          "type": "i64"
-        }
-      ],
-      "stageId": 4
+      "stageId": 4,
+      "words": [
+        0,
+        0,
+        1,
+        0,
+        0
+      ]
     },
     {
       "entrypoints": {},

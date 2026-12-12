@@ -123,9 +123,6 @@ BuildJoinKernelLibrary(TQueryModules& modules) {
     if (auto e = AddParsedKernel(modules, *library, "join", "join_semi_anti.oz")) {
         return std::unexpected(*e);
     }
-    if (auto e = AddParsedKernel(modules, *library, "join", "join_mark.oz")) {
-        return std::unexpected(*e);
-    }
     return library;
 }
 

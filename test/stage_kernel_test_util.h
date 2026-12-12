@@ -71,27 +71,33 @@ inline std::vector<uint8_t> FilterSelection(const TGeneratedKernel& kernel, TRow
     return selection;
 }
 
-// Runs the batches and their end through a stage kernel with TKernelTask, in
-// the heap of the call as in a query's task heap. Returns the output batches in
-// order; Release frees them.
-inline std::vector<TRowSet> RunKernelTask(
+// Runs the batches of each input port and their end through a stage kernel with
+// TKernelTask, in the heap of the call as in a query's task heap. Returns the
+// output batches in order; Release frees them.
+inline std::vector<TRowSet> RunKernelTaskPorts(
     std::shared_ptr<TKernelSlot> slot,
     std::vector<int64_t> words,
-    std::vector<TRowSet> inputs)
+    std::vector<std::vector<TRowSet>> inputs)
 {
     using namespace NScheduler;
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
-    TOneToOneConnection input(inputs.size() + 1);
+    std::vector<std::unique_ptr<TOneToOneConnection>> connections;
+    std::vector<TInputPort> ports;
+    for (auto& batches : inputs) {
+        auto& connection = connections.emplace_back(
+            std::make_unique<TOneToOneConnection>(batches.size() + 1));
+        for (auto& rows : batches) {
+            if (!connection->Push(0, std::move(rows))) {
+                throw std::logic_error("the input connection is full");
+            }
+        }
+        connection->Finish(0);
+        ports.push_back(TInputPort{.Connection = connection.get()});
+    }
     TOneToOneConnection output(1);
     TKernelTask task(std::make_shared<TKernelCode>(TKernelCode{.Slot = std::move(slot), .Words = std::move(words)}),
-        {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
-    for (auto& rows : inputs) {
-        if (!input.Push(0, std::move(rows))) {
-            throw std::logic_error("the input connection is full");
-        }
-    }
-    input.Finish(0);
+        std::move(ports), TOutputPort{.Connection = &output});
     std::vector<TRowSet> outputs;
     for (;;) {
         const auto result = task.Execute();
@@ -106,6 +112,17 @@ inline std::vector<TRowSet> RunKernelTask(
             throw std::logic_error("the kernel task waits for input after its end");
         }
     }
+}
+
+// The same for a kernel with one input port.
+inline std::vector<TRowSet> RunKernelTask(
+    std::shared_ptr<TKernelSlot> slot,
+    std::vector<int64_t> words,
+    std::vector<TRowSet> inputs)
+{
+    std::vector<std::vector<TRowSet>> ports;
+    ports.push_back(std::move(inputs));
+    return RunKernelTaskPorts(std::move(slot), std::move(words), std::move(ports));
 }
 
 } // namespace NQdb::NTest

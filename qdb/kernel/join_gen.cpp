@@ -524,7 +524,6 @@ enum class EJoinBatchMode {
     InsertOnly,
     ProbeMark,
     SemiProbe,
-    MarkJoinProbe,
 };
 
 NQumir::NAst::TExprPtr GenJoinBatchAst(
@@ -638,15 +637,6 @@ NQumir::NAst::TExprPtr GenJoinBatchAst(
     // generic dual-key call sites; a zero value works for every mode.
     body.push_back(var("stored_witness", key.StoredType));
     body.push_back(assign("stored_witness", ZeroValueExpr(types, key.StoredType)));
-    if (mode == EJoinBatchMode::MarkJoinProbe) {
-        // The marker of every unmatched row depends on whether the complete right
-        // set contains NULL, so that is looked up once per batch. The zero
-        // StoredKey is the NULL key (mj_set_has_null).
-        body.push_back(var("build_has_null", boolType));
-        body.push_back(assign(
-            "build_has_null",
-            call("mj_set_has_null", {ident("build"), ZeroValueExpr(types, key.StoredType)})));
-    }
     if (hasPrecomputedHash) {
         body.push_back(var("hash_ptr", ptrU64Type));
         body.push_back(assign("hash_ptr", field("batch", "Hash")));
@@ -744,22 +734,6 @@ NQumir::NAst::TExprPtr GenJoinBatchAst(
                 numI64(isAnti ? 1 : 0),
                 ident("pairs"),
                 ident("hash_value"),
-            });
-    } else if (mode == EJoinBatchMode::MarkJoinProbe) {
-        emitCall = call(
-            "pb_push",
-            {
-                ident("pairs"),
-                std::move(ownRowId),
-                call(
-                    "mj_marker",
-                    {
-                        ident("build"),
-                        ident("key_value"),
-                        ident("stored_witness"),
-                        ident("build_has_null"),
-                        ident("hash_value"),
-                    }),
             });
     } else {
         emitCall = call(
@@ -932,30 +906,6 @@ NQumir::NAst::TExprPtr GenJoinProbeSemiAst(
         isAnti);
 }
 
-NQumir::NAst::TExprPtr GenMarkJoinProbeAst(
-    NQumir::NAst::TTypeFactory& types,
-    const TJoinKeyDescriptor& key,
-    const std::string& funcName,
-    NQumir::NAst::TTypePtr columnType,
-    NQumir::NAst::TTypePtr rowSetType,
-    NQumir::NAst::TTypePtr hashTableType,
-    NQumir::NAst::TTypePtr pairBufferType,
-    NQumir::NAst::TTypePtr stringViewType,
-    bool hasPrecomputedHash)
-{
-    return GenJoinBatchAst(
-        types, key,
-        /*isLeft=*/true,
-        funcName,
-        std::move(columnType),
-        std::move(rowSetType),
-        std::move(hashTableType),
-        std::move(pairBufferType),
-        std::move(stringViewType),
-        EJoinBatchMode::MarkJoinProbe,
-        hasPrecomputedHash);
-}
-
 NQumir::NAst::TExprPtr GenJoinProbeMarkAst(
     NQumir::NAst::TTypeFactory& types,
     const TJoinKeyDescriptor& key,
@@ -984,7 +934,7 @@ NQumir::NAst::TExprPtr GenJoinProbeMarkAst(
         keyDecides);
 }
 
-NQumir::NAst::TExprPtr GenJoinDispatchAst(
+NQumir::NAst::TExprPtr GenJoinStageAst(
     NQumir::NAst::TTypeFactory& types,
     const TJoinKeyDescriptor& key,
     EJoinType type,
@@ -1016,12 +966,11 @@ NQumir::NAst::TExprPtr GenJoinDispatchAst(
     };
     const int64_t keySize = static_cast<int64_t>(key.Size);
     const bool isSemiAnti = type == EJoinType::LeftSemi || type == EJoinType::LeftAnti;
-    const bool isMark = type == EJoinType::LeftMark;
 
-    // The left rows of a SEMI/ANTI or mark join are stored before any right
-    // row is, so storing them probes nothing.
+    // The left rows of a SEMI/ANTI join are stored before any right row is, so
+    // storing them probes nothing.
     auto processLeft = [&]() {
-        if (isSemiAnti || isMark) {
+        if (isSemiAnti) {
             return Oz::Call(
                 "jt_insert_left_only",
                 {
@@ -1066,20 +1015,6 @@ NQumir::NAst::TExprPtr GenJoinDispatchAst(
             });
     };
     auto streamLeft = [&]() {
-        if (isMark) {
-            return Oz::Call(
-                "mj_probe_left",
-                {
-                    Oz::Ident("right"),
-                    Oz::Ident("batch"),
-                    Oz::Ident("left_key_columns"),
-                    Oz::Ident("batch_idx"),
-                    Oz::Ident("pairs"),
-                    Oz::Ident("left_store"),
-                    Oz::Ident("right_store"),
-                    Oz::Ident("arena"),
-                });
-        }
         // A residual needs right rows, which the key-only right table lacks.
         if (isSemiAnti && hasResidual) {
             return Oz::Bool(types, false);
@@ -1112,9 +1047,6 @@ NQumir::NAst::TExprPtr GenJoinDispatchAst(
             });
     };
     auto streamRight = [&]() {
-        if (isMark) {
-            return Oz::Bool(types, false);
-        }
         // A SEMI/ANTI join that built its left side marks the left rows the
         // right stream matches.
         if (isSemiAnti) {
@@ -1163,7 +1095,7 @@ NQumir::NAst::TExprPtr GenJoinDispatchAst(
         if (isSemiAnti && hasResidual) {
             return Oz::Bool(types, false);
         }
-        if (isSemiAnti || isMark) {
+        if (isSemiAnti) {
             return insertRightKeyOnly();
         }
         return processRight();
@@ -1293,18 +1225,6 @@ NQumir::NAst::TExprPtr GenJoinDispatchAst(
         if (type == EJoinType::Full) {
             return fullOuterFinalize();
         }
-        if (isMark) {
-            // The zero StoredKey is the NULL key (mj_set_has_null).
-            return Oz::Return(
-                Oz::Call(
-                    "mj_finalize",
-                    {
-                        Oz::Ident("left"),
-                        Oz::Ident("right"),
-                        ZeroValueExpr(types, key.StoredType),
-                        Oz::Ident("pairs"),
-                    }));
-        }
         return boolReturn(true);
     };
 
@@ -1327,35 +1247,77 @@ NQumir::NAst::TExprPtr GenJoinDispatchAst(
                 }));
     };
 
-    Oz::TFunBuilder builder("jt_dispatch");
-    TExprPtr initBody = Oz::Return(
-        Oz::Bin(
-            TOperator("&&"),
-            Oz::Call("jt_init", {Oz::Ident("left"), Oz::Ident("arg"), number(keySize)}),
-            Oz::Call("jt_init", {Oz::Ident("right"), Oz::Ident("arg"), number(keySize)})));
-    builder.Param("left", hashTableRefType)
-        .Param("right", hashTableRefType)
-        .Param("batch", rowSetRefType)
-        .Param("batch_idx", i64Type)
-        .Param("pairs", pairBufferRefType)
-        .Param("left_store", rowSetPtrType)
-        .Param("right_store", rowSetPtrType)
-        .Param("arena", ptrI8Type)
-        .Param("left_key_columns", ptrI64Type)
-        .Param("right_key_columns", ptrI64Type)
-        .Param("arg", i64Type)
-        .Param("op", i64Type)
-        .Return(boolType)
-        .Stmt(Oz::If(opIs(0), Oz::Block({std::move(initBody)})))
-        .Stmt(Oz::If(opIs(1), Oz::Block({Oz::Return(processLeft())})))
-        .Stmt(Oz::If(opIs(2), Oz::Block({Oz::Return(updateRight())})))
-        .Stmt(Oz::If(opIs(3), Oz::Block({Oz::Return(streamLeft())})))
-        .Stmt(Oz::If(opIs(4), Oz::Block({Oz::Return(streamRight())})))
-        .Stmt(Oz::If(opIs(5), finalize()))
-        .Stmt(Oz::If(opIs(7), finalizeStream()))
-        .Stmt(boolReturn(false));
+    using namespace NQumir::NAst::NLiterals;
 
-    return std::move(builder).Build();
+    // The roles of kernel/state/join.oz, the slots join_create passes it.
+    auto storeOrStream = [&](const char* name, TExprPtr value) {
+        Oz::TFunBuilder role(name);
+        role.Param("left", hashTableRefType)
+            .Param("right", hashTableRefType)
+            .Param("batch", rowSetRefType)
+            .Param("batch_idx", i64Type)
+            .Param("pairs", pairBufferRefType)
+            .Param("left_store", rowSetPtrType)
+            .Param("right_store", rowSetPtrType)
+            .Param("arena", ptrI8Type)
+            .Param("left_key_columns", ptrI64Type)
+            .Param("right_key_columns", ptrI64Type)
+            .Return(boolType)
+            .Stmt(Oz::Return(std::move(value)));
+        return std::move(role).Build();
+    };
+    auto finish = [&](const char* name, TExprPtr body) {
+        Oz::TFunBuilder role(name);
+        role.Param("left", hashTableRefType)
+            .Param("right", hashTableRefType)
+            .Param("pairs", pairBufferRefType)
+            .Return(boolType)
+            .Stmt(std::move(body))
+            .Stmt(boolReturn(false));
+        return std::move(role).Build();
+    };
+    Oz::TFunBuilder init("join_init");
+    init.Param("left", hashTableRefType)
+        .Param("right", hashTableRefType)
+        .Param("capacity", i64Type)
+        .Return(boolType)
+        .Stmt(Oz::Return(Oz::Bin(
+            TOperator("&&"),
+            Oz::Call("jt_init", {Oz::Ident("left"), Oz::Ident("capacity"), number(keySize)}),
+            Oz::Call("jt_init", {Oz::Ident("right"), Oz::Ident("capacity"), number(keySize)}))));
+
+    auto paramsType = types.MakePointer(QumirDbNamedType(types, "KernelParams"));
+    auto ptrU8Type = types.MakePointer(types.MakeInteger(TIntegerType::U8));
+    Oz::TFunBuilder create("join_create");
+    std::vector<TExprPtr> slots{Oz::Ident("params")};
+    for (const auto* slot : {"join_init", "join_update_left", "join_update_right", "join_stream_left",
+             "join_stream_right", "join_finalize", "join_finalize_stream", "jt_materialize"})
+    {
+        slots.push_back(Oz::Unary("fnptr"_op, Oz::Ident(slot)));
+    }
+    create.Param("params", paramsType)
+        .Return(ptrU8Type)
+        .Stmt(Oz::Return(Oz::Call("qdb_join_create", std::move(slots))));
+    Oz::TFunBuilder execute("join_execute");
+    execute.Param("state", ptrU8Type)
+        .Param("port", i64Type)
+        .Param("input", rowSetPtrType)
+        .Param("output", rowSetRefType)
+        .Return(i64Type)
+        .Stmt(Oz::Return(Oz::Call("qdb_join_execute", {
+            Oz::Ident("state"), Oz::Ident("port"), Oz::Ident("input"), Oz::Ident("output")})));
+
+    return Oz::Block({
+        std::move(init).Build(),
+        storeOrStream("join_update_left", processLeft()),
+        storeOrStream("join_update_right", updateRight()),
+        storeOrStream("join_stream_left", streamLeft()),
+        storeOrStream("join_stream_right", streamRight()),
+        finish("join_finalize", finalize()),
+        finish("join_finalize_stream", finalizeStream()),
+        std::move(create).Build(),
+        std::move(execute).Build(),
+    });
 }
 
 NQumir::NAst::TExprPtr GenCrossJoinDispatchAst(
@@ -1725,7 +1687,6 @@ struct TJoinOutputColumn {
         Bool,
         BinInt,
         String,
-        Marker,
     };
 
     bool IsLeft = true;
@@ -1778,9 +1739,6 @@ std::vector<TJoinOutputColumn> BuildJoinOutputColumns(
             classify(col.Type, col);
             columns.push_back(std::move(col));
         }
-    }
-    if (output == EJoinOutputColumns::LeftMarker) {
-        columns.push_back({.Kind = TJoinOutputColumn::EKind::Marker});
     }
     return columns;
 }
@@ -1898,21 +1856,6 @@ NQumir::NAst::TExprPtr GenJoinMaterializeAst(
             args.push_back(number(ownerIndex++));
             args.push_back(number(ownerIndex++));
             builder.Stmt(Oz::Call("jt_materialize_string_column", std::move(args)));
-            break;
-        case TJoinOutputColumn::EKind::Marker:
-            builder.Stmt(
-                Oz::Call(
-                    "mj_materialize_marker_column",
-                    {
-                        Oz::Ident("pairs"),
-                        Oz::Ident("start"),
-                        Oz::Ident("n"),
-                        outputColumn(index),
-                        Oz::Ident("out"),
-                        number(ownerIndex),
-                        number(ownerIndex + 1),
-                    }));
-            ownerIndex += 2;
             break;
         }
     }
@@ -2608,8 +2551,6 @@ NQumir::NAst::TExprPtr GenRowJoinMaterializeAst(
             args.push_back(number(ownerIndex++));
             builder.Stmt(Oz::Call("jt_materialize_string_column", std::move(args)));
             break;
-        case TJoinOutputColumn::EKind::Marker:
-            throw NQumir::TError("GenRowJoinMaterializeAst: unexpected marker column");
         }
     };
     auto emitBuildColumn = [&](const TRowJoinColumn& column, int64_t outIndex) {

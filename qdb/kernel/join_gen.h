@@ -109,20 +109,6 @@ NQumir::NAst::TExprPtr GenJoinProbeSemiAst(
     NQumir::NAst::TTypePtr stringViewType,
     bool hasPrecomputedHash = false);
 
-// Generates the mark-join left stream probe (same ABI as GenJoinProbeSemiAst):
-// probes the complete right key set and pushes (left row id, marker code) for
-// every selected row, NULL keys included (join_mark.oz).
-NQumir::NAst::TExprPtr GenMarkJoinProbeAst(
-    NQumir::NAst::TTypeFactory& types,
-    const TJoinKeyDescriptor& key,
-    const std::string& funcName,
-    NQumir::NAst::TTypePtr columnType,
-    NQumir::NAst::TTypePtr rowSetType,
-    NQumir::NAst::TTypePtr hashTableType,
-    NQumir::NAst::TTypePtr pairBufferType,
-    NQumir::NAst::TTypePtr stringViewType,
-    bool hasPrecomputedHash = false);
-
 // Generates the right stream probe of a SEMI/ANTI join that builds its left
 // side: reads right batch keys, probes the left build table and marks the left
 // rows that jt_residual_filter accepts instead of emitting output pairs
@@ -206,11 +192,10 @@ std::vector<NQumir::NAst::TExprPtr> GenKeyTypeDecls(const TAggregateKeyDescripto
 std::vector<NQumir::NAst::TExprPtr> GenJoinKeyTypeDecls(const TJoinKeyDescriptor& key);
 
 // Output columns of the join materializer: the left fields, followed by the
-// right fields, by the mark-join marker, or by nothing (semi/anti).
+// right fields or by nothing (semi/anti).
 enum class EJoinOutputColumns {
     Left,
     LeftRight,
-    LeftMarker,
 };
 
 // Generates the output materializer entrypoint:
@@ -221,8 +206,7 @@ enum class EJoinOutputColumns {
 // an owners list stored in out.Private), decodes packed row ids (id == -1 is
 // outer-join null padding; batch index -1 reads the stream_* batch instead of
 // the store), and calls cacheable physical-type workers for fixed-width, bool,
-// BinInt, and string columns. `output` selects the columns; the marker column
-// reads the marker code from the right half of each pair. Source column
+// BinInt, and string columns. `output` selects the columns. Source column
 // positions and pair sides are runtime worker arguments, while fixed-width
 // worker types are selected through a pointer witness. Returns the number of
 // rows materialized (0 leaves `out` untouched). The caller assigns out.Destroy
@@ -237,18 +221,13 @@ NQumir::NAst::TExprPtr GenJoinMaterializeAst(
     NQumir::NAst::TTypePtr pairBufferType,
     NQumir::NAst::TTypePtr stringViewType);
 
-// Generates the single external join entrypoint:
-//   jt_dispatch(left, right, batch, batch_idx, pairs, left_store, right_store,
-//               arena, left_key_columns, right_key_columns, arg, op) -> bool
-// It dispatches init/update/stream/finalize to the internal generated
-// and library helpers. Join type and key layout are compile-time constants.
-//
-// LeftMark: UpdateLeft stores left rows, UpdateRight builds the key-only right
-// set. A marker needs the complete right set, so StreamLeft and Finalize may
-// run only after the last UpdateRight. StreamRight, probing right rows against
-// stored left rows without keeping them, is unsupported and returns false.
-// arena is the TStringArena the residual builds its strings in.
-NQumir::NAst::TExprPtr GenJoinDispatchAst(
+// Generates the hash join stage of the kernel ABI: the roles of
+// kernel/state/join.oz (join_init, join_update_left/right, join_stream_left/
+// right, join_finalize, join_finalize_stream; jt_materialize comes from
+// GenJoinMaterializeAst), and join_create/join_execute, which forward to the
+// library with the roles as slots. Join type and key layout are compile-time
+// constants; a role the join type does not support returns false.
+NQumir::NAst::TExprPtr GenJoinStageAst(
     NQumir::NAst::TTypeFactory& types,
     const TJoinKeyDescriptor& key,
     EJoinType type,
