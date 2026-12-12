@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <qdb/exec/kernel_rowset.h>
 #include <qdb/io/io.h>
 #include <qdb/kernel/execution_context.h>
 #include <qdb/kernel/lib.h>
@@ -69,13 +70,14 @@ constexpr const char* ArenaAdapterTestSource = R"(
                   (== (field ht OwnedBlockCount) 0)
                   (== (field ht OwnedBlockCapacity) 0)))))
 
-  ;; Builds a rowset of two buffers, the columns and one more, and frees it.
-  (fun test_rowset_free ((var out <ref TRowSet>)) -> bool
+  ;; Builds a rowset over a fresh column and one more buffer that takes two inputs.
+  (fun test_rowset_take
+       ((var out <ref TRowSet>) (var first <ref TRowSet>) (var second <ref TRowSet>))
     (block
-      (var columns = (call qdb_rowset_begin out 2 5 2))
-      (call qdb_rowset_own out 1 (call qdb_alloc 40))
-      (call qdb_rowset_free out)
-      (return (== (cast (field out Private) i64) 0)))))
+      (var columns = (call qdb_rowset_begin out 1 3 1 2))
+      (call qdb_rowset_own out 1 (call qdb_alloc 24))
+      (call qdb_rowset_take out first)
+      (call qdb_rowset_take out second))))
 )";
 
 std::unique_ptr<NQumir::TLLVMRunner> CompileOwnedBlocks(
@@ -252,14 +254,33 @@ TEST(OwnedBlocks, HashTableAdaptersWriteBackReallocatedRegistry) {
     EXPECT_TRUE(testAdapters());
 }
 
-TEST(OwnedBlocks, RowSetFreeReturnsItsBuffersToTheHeap) {
+TEST(OwnedBlocks, RowSetOwnsItsBuffersAndTheInputsItTakes) {
     void* entry = nullptr;
-    auto runner = CompileOwnedBlocks("test_rowset_free", entry);
+    auto runner = CompileOwnedBlocks("test_rowset_take", entry);
     ASSERT_NE(entry, nullptr);
     NQdb::TKernelHeap heap;
     NQdb::TKernelHeapScope scope(heap);
-    NQdb::TRowSet rowSet{};
-    EXPECT_TRUE(reinterpret_cast<bool (*)(NQdb::TRowSet*)>(entry)(&rowSet));
+    int destroyed = 0;
+    auto countDestroy = [](NQdb::TRowSet* rowSet) {
+        ++*static_cast<int*>(rowSet->Private);
+    };
+    NQdb::TRowSet first{.Destroy = countDestroy, .Private = &destroyed, .RefCount = 1};
+    NQdb::TRowSet second = first;
+    NQdb::TRowSet out{};
+    reinterpret_cast<void (*)(NQdb::TRowSet*, NQdb::TRowSet*, NQdb::TRowSet*)>(entry)(
+        &out, &first, &second);
+    EXPECT_EQ(out.ColumnCount, 1);
+    EXPECT_EQ(out.RowCount, 3);
+    // The kernel's call ends: the taken inputs are not released with it.
+    NQdb::Release(&first);
+    NQdb::Release(&second);
+    EXPECT_EQ(destroyed, 0);
+    auto* owners = static_cast<int64_t*>(out.Private);
+    ASSERT_NE(owners, nullptr);
+    EXPECT_EQ(owners[0], 2);
+    EXPECT_EQ(NQdb::KernelOwnedInputs(owners)[0], 2);
+    NQdb::DestroyKernelOwnedRowSet(&out);
+    EXPECT_EQ(destroyed, 2);
     EXPECT_EQ(heap.Bytes(), 0u);
 }
 

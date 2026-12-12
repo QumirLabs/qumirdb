@@ -1,10 +1,6 @@
 (block
   (pragma language overloads)
 
-  (fun jm_mask_bytes ((var n i64)) -> i64
-    (block
-      (return (>> (+ n (: 7 i64)) (: 3 i64)))))
-
   (fun jt_materialize_fixed_column [Value]
        ((var pairs <ref PairBuffer>)
         (var store <ptr TRowSet>)
@@ -21,7 +17,7 @@
         (var type_witness <ptr Value>))
     (block
       (var data = (cast (call qdb_alloc (* n value_bytes)) <ptr Value>))
-      (var mask = (cast (call qdb_alloc (call jm_mask_bytes n)) <ptr u8>))
+      (var mask = (cast (call qdb_alloc (call qdb_mask_bytes n)) <ptr u8>))
       (call qdb_rowset_own out data_owner_idx (cast data <ptr i8>))
       (call qdb_rowset_own out mask_owner_idx (cast mask <ptr i8>))
       (field_assign out_col Data (cast data <ptr i8>))
@@ -76,7 +72,7 @@
         (var mask_owner_idx i64))
     (block
       (var data = (cast (call qdb_alloc (* n (call builtin::sizeof (cast 0 <ptr BinInt>)))) <ptr BinInt>))
-      (var mask = (cast (call qdb_alloc (call jm_mask_bytes n)) <ptr u8>))
+      (var mask = (cast (call qdb_alloc (call qdb_mask_bytes n)) <ptr u8>))
       (call qdb_rowset_own out data_owner_idx (cast data <ptr i8>))
       (call qdb_rowset_own out mask_owner_idx (cast mask <ptr i8>))
       (field_assign out_col Data (cast data <ptr i8>))
@@ -131,7 +127,7 @@
         (var data_owner_idx i64)
         (var mask_owner_idx i64))
     (block
-      (var byte_count = (call jm_mask_bytes n))
+      (var byte_count = (call qdb_mask_bytes n))
       (var data = (cast (call qdb_alloc byte_count) <ptr u8>))
       (var mask = (cast (call qdb_alloc byte_count) <ptr u8>))
       (call qdb_rowset_own out data_owner_idx (cast data <ptr i8>))
@@ -190,7 +186,7 @@
     (block
       (var offsets =
         (cast (call qdb_alloc (* (+ n (: 1 i64)) (: 8 i64))) <ptr i64>))
-      (var mask = (cast (call qdb_alloc (call jm_mask_bytes n)) <ptr u8>))
+      (var mask = (cast (call qdb_alloc (call qdb_mask_bytes n)) <ptr u8>))
       (call qdb_rowset_own out offsets_owner_idx (cast offsets <ptr i8>))
       (call qdb_rowset_own out mask_owner_idx (cast mask <ptr i8>))
       (= offsets [(: 0 i64)] (: 0 i64))

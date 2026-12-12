@@ -78,7 +78,7 @@
         (var data_owner_idx i64)
         (var mask_owner_idx i64))
     (block
-      (var byte_count = (call jm_mask_bytes n))
+      (var byte_count = (call qdb_mask_bytes n))
       (var data = (cast (call qdb_alloc byte_count) <ptr u8>))
       (var mask = (cast (call qdb_alloc byte_count) <ptr u8>))
       (call qdb_rowset_own out data_owner_idx (cast data <ptr i8>))

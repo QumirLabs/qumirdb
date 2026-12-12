@@ -3050,7 +3050,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
     const int64_t keyCount = static_cast<int64_t>(key.Fields.size());
     const int64_t aggCount = static_cast<int64_t>(layout.Reducers.size());
     const int64_t columnCount = keyCount + aggCount;
-    int64_t ownedPtrCount = 5; // columns + byte sizes + pointer tables.
+    int64_t ownedPtrCount = 4; // After the columns: byte sizes and pointer tables.
     for (const auto& field : key.Fields) {
         ++ownedPtrCount; // Data
         if (field.IsNullable) {
@@ -3078,14 +3078,11 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
         .Var("size", i64Type)
         .Assign("size", Oz::Field("ht", "Size"))
         .Var("mask_bytes", i64Type)
-        .Assign("mask_bytes",
-            Oz::Bin(TOperator(">>"),
-                Oz::Add(Oz::Ident("size"), number(7)),
-                number(3)))
+        .Assign("mask_bytes", Oz::Call("qdb_mask_bytes", {Oz::Ident("size")}))
         .Var("columns", ptrColumnType)
         .Assign("columns", Oz::Call("qdb_rowset_begin", {
             Oz::Ident("out_rowset"), number(columnCount), Oz::Ident("size"),
-            number(ownedPtrCount)}));
+            number(ownedPtrCount), number(0)}));
 
     int64_t ownerIndex = 1; // The columns are buffer 0.
     auto remember = [&](const std::string& ptrName) {
@@ -3326,7 +3323,8 @@ NQumir::NAst::TExprPtr GenGenericAggregateMeasureAst(
             body.push_back(NQumir::MakeIntrusive<TArrayAssignExpr>(loc,
                 "output_key_bytes",
                 std::vector<TExprPtr>{number(static_cast<int64_t>(fieldIndex))},
-                binary(">>", binary("+", ident("size"), number(7)), number(3))));
+                NQumir::MakeIntrusive<TCallExpr>(loc, ident("qdb_mask_bytes"),
+                    std::vector<TExprPtr>{ident("size")})));
         } else {
             body.push_back(NQumir::MakeIntrusive<TArrayAssignExpr>(loc,
                 "output_key_bytes",
@@ -3351,7 +3349,8 @@ NQumir::NAst::TExprPtr GenGenericAggregateMeasureAst(
                         number(static_cast<int64_t>(reducer.ExtraBufIdx))),
                     ident("size")});
         } else if (reducer.IsBool()) {
-            bytes = binary(">>", binary("+", ident("size"), number(7)), number(3));
+            bytes = NQumir::MakeIntrusive<TCallExpr>(loc, ident("qdb_mask_bytes"),
+                std::vector<TExprPtr>{ident("size")});
         } else {
             bytes = binary("*", ident("size"), number(AggStateByteWidth(reducer)));
         }

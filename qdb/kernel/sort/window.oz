@@ -51,7 +51,7 @@
         (var witness <ptr Value>)) -> <ptr Value>
     (block
       (var data = (cast (call qdb_alloc (* n value_bytes)) <ptr Value>))
-      (var mask_bytes = (call sort_materialize_mask_bytes n))
+      (var mask_bytes = (call qdb_mask_bytes n))
       (var mask =
         (cast (call qdb_alloc mask_bytes) <ptr u8>))
       (var mask_i = (: 0 i64))

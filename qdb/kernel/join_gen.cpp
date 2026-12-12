@@ -1803,7 +1803,7 @@ NQumir::NAst::TExprPtr GenJoinMaterializeAst(
 
     const auto columns = BuildJoinOutputColumns(types, leftType, rightType, output);
     const int64_t columnCount = static_cast<int64_t>(columns.size());
-    int64_t ownedPtrCount = 1; // columns, buffer 0 of qdb_rowset_begin
+    int64_t ownedPtrCount = 0; // Buffers after the columns.
     for (const auto& column : columns) {
         ownedPtrCount += column.Kind == TJoinOutputColumn::EKind::String
             ? 3
@@ -1868,6 +1868,7 @@ NQumir::NAst::TExprPtr GenJoinMaterializeAst(
                     number(columnCount),
                     Oz::Ident("n"),
                     number(ownedPtrCount),
+                    number(0),
                 }));
 
     int64_t ownerIndex = 1;
@@ -2534,7 +2535,7 @@ NQumir::NAst::TExprPtr GenRowJoinMaterializeAst(
         + (output == EJoinOutputColumns::LeftRight
             ? static_cast<int64_t>(rightType.Fields.size())
             : 0);
-    int64_t ownedPtrCount = 1; // columns, buffer 0 of qdb_rowset_begin
+    int64_t ownedPtrCount = 0; // Buffers after the columns.
     for (const auto& column : probeColumns) {
         ownedPtrCount += column.Kind == TJoinOutputColumn::EKind::String
             ? 3
@@ -2568,7 +2569,7 @@ NQumir::NAst::TExprPtr GenRowJoinMaterializeAst(
             "columns",
             Oz::Call(
                 "qdb_rowset_begin",
-                {Oz::Ident("out"), number(columnCount), Oz::Ident("n"), number(ownedPtrCount)}));
+                {Oz::Ident("out"), number(columnCount), Oz::Ident("n"), number(ownedPtrCount), number(0)}));
 
     int64_t ownerIndex = 1;
     auto emitProbeColumn = [&](const TJoinOutputColumn& column, int64_t outIndex) {

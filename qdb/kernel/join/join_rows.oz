@@ -377,7 +377,7 @@
         (var value_bytes i64) (var witness <ptr Value>))
     (block
       (var data = (cast (call qdb_alloc (* n value_bytes)) <ptr Value>))
-      (var mask = (cast (call qdb_alloc (call jm_mask_bytes n)) <ptr u8>))
+      (var mask = (cast (call qdb_alloc (call qdb_mask_bytes n)) <ptr u8>))
       (call qdb_rowset_own out data_owner_idx (cast data <ptr i8>))
       (call qdb_rowset_own out mask_owner_idx (cast mask <ptr i8>))
       (field_assign out_col Data (cast data <ptr i8>))
@@ -407,7 +407,7 @@
         (var out_col <ref TColumn>) (var out <ref TRowSet>)
         (var data_owner_idx i64) (var mask_owner_idx i64))
     (block
-      (var byte_count = (call jm_mask_bytes n))
+      (var byte_count = (call qdb_mask_bytes n))
       (var data = (cast (call qdb_alloc byte_count) <ptr u8>))
       (var mask = (cast (call qdb_alloc byte_count) <ptr u8>))
       (call qdb_rowset_own out data_owner_idx (cast data <ptr i8>))
@@ -436,7 +436,7 @@
         (var data_owner_idx i64) (var mask_owner_idx i64))
     (block
       (var data = (cast (call qdb_alloc (* n (call builtin::sizeof (cast 0 <ptr BinInt>)))) <ptr BinInt>))
-      (var mask = (cast (call qdb_alloc (call jm_mask_bytes n)) <ptr u8>))
+      (var mask = (cast (call qdb_alloc (call qdb_mask_bytes n)) <ptr u8>))
       (call qdb_rowset_own out data_owner_idx (cast data <ptr i8>))
       (call qdb_rowset_own out mask_owner_idx (cast mask <ptr i8>))
       (field_assign out_col Data (cast data <ptr i8>))
@@ -468,7 +468,7 @@
         (var offsets_owner_idx i64) (var data_owner_idx i64) (var mask_owner_idx i64))
     (block
       (var offsets = (cast (call qdb_alloc (* (+ n 1) 8)) <ptr i64>))
-      (var mask = (cast (call qdb_alloc (call jm_mask_bytes n)) <ptr u8>))
+      (var mask = (cast (call qdb_alloc (call qdb_mask_bytes n)) <ptr u8>))
       (call qdb_rowset_own out offsets_owner_idx (cast offsets <ptr i8>))
       (call qdb_rowset_own out mask_owner_idx (cast mask <ptr i8>))
       (= offsets [0] 0)

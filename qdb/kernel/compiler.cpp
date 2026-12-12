@@ -247,8 +247,9 @@ constexpr const char* CacheSchemaVersion = "v1";
 // qumirdb.oz gains qdb_dict_hash and qdb_dict_eq; aggregate keys read DictString codes.
 // join_rows.oz: jr_match_chain decides a key match by the residual (jr_residual).
 // filter.oz builds the filter view; owner records end with the taken inputs.
-// qumirdb.oz gains the owner-record helpers (qdb_rowset_*); buffer indices count from 0.
-constexpr const char* KernelLibVersion = "78";
+// qumirdb.oz gains the owner-record helpers (qdb_rowset_*) and qdb_mask_bytes; buffer
+// indices count from 0.
+constexpr const char* KernelLibVersion = "79";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -1056,7 +1057,7 @@ NQumir::NAst::TExprPtr BuildSortMaterializeWrapperAst(
 
     const int64_t columnCount =
         static_cast<int64_t>(inputType.Fields.size()) + extraColumnCount;
-    int64_t ownedPtrCount = 1; // columns, buffer 0 of qdb_rowset_begin.
+    int64_t ownedPtrCount = 0; // Buffers after the columns.
     for (const auto& field : inputType.Fields) {
         ownedPtrCount += SortKeyIsString(field.second) ? 3 : 2;
     }
@@ -1089,6 +1090,7 @@ NQumir::NAst::TExprPtr BuildSortMaterializeWrapperAst(
             Int64Literal(types, columnCount),
             Oz::Ident("n"),
             Int64Literal(types, ownedPtrCount),
+            Int64Literal(types, 0),
         }));
 
     int64_t ownerIdx = 1;
