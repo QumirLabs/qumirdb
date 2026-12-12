@@ -237,6 +237,10 @@ int64_t qdb_row_errors_end(int64_t saved) {
     return NQdb::EndRowErrorDeferral(saved) ? 1 : 0;
 }
 
+void qdb_kernel_fail(const char* message) {
+    throw std::logic_error(message);
+}
+
 int64_t qdb_filter_string_compare(
     const uint8_t* left, int64_t leftSize,
     const uint8_t* right, int64_t rightSize)

@@ -955,8 +955,9 @@ TEST(ExecPlanBuilder, TopSortGraphRunsFromItsSerializedSpec) {
             ASSERT_EQ(CountNodes<NScheduler::TSortNode>(spec), 1u);
             for (const auto& node : spec.Nodes) {
                 if (const auto* sort = std::get_if<NScheduler::TSortNode>(&node.Body)) {
-                    ASSERT_TRUE(sort->Plan.Top);
-                    EXPECT_EQ(sort->Plan.Top->Limit, 7);
+                    // The first word is the rows a top-sort keeps.
+                    ASSERT_FALSE(sort->Plan.Words.empty());
+                    EXPECT_EQ(sort->Plan.Words[0], 7);
                 }
             }
         });

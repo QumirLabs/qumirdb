@@ -176,17 +176,6 @@ struct TGeneratedKernel {
     // Position in the compiler's sink (0 without a sink); equals the kernel's image index.
     uint32_t Index = 0;
 
-    // Sort kernels only: resolved key metadata retained with the lowered plan.
-    struct TSortKeyMeta {
-        int32_t Index = 0;
-        int32_t WidthBytes = 0;
-        bool IsString = false;
-        // i64 work slots per row that this key's sort needs (RowIdSortOf).
-        int32_t WorkSlots = 1;
-        bool Desc = false;
-    };
-    std::vector<TSortKeyMeta> SortKeys;
-
     // Aggregate kernels only: output layout retained with the lowered plan.
     // Agg-output nullability is a kernel property (sum/min/max over a nullable
     // argument) that the plan's output schema does not carry.

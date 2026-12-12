@@ -32,14 +32,24 @@ const char* TestSortRowIdWrapperSource = R"(
         (var size i64)
         (var store <ptr TRowSet>))
     (block
-      (call heap_sort rows size store))))
+      (call heap_sort rows size store)))
+  ;; The Select slot of the top-sort.
+  (fun test_top_k
+       ((var store <ptr TRowSet>)
+        (var rows <ptr i64>)
+        (var size i64)
+        (var limit i64)) -> i64
+    (block
+      (return (call heap_top_k rows size limit store)))))
 )";
 
 struct TCompiledRowIdSort {
     using TSort = void (*)(int64_t*, int64_t, NQdb::TRowSet*);
+    using TTopK = int64_t (*)(NQdb::TRowSet*, int64_t*, int64_t, int64_t);
 
     std::unique_ptr<NQumir::TLLVMRunner> Runner;
     TSort Sort = nullptr;
+    TTopK TopK = nullptr;
 };
 
 TCompiledRowIdSort
@@ -73,25 +83,22 @@ CompileRowIdSort(const std::vector<NQdb::TSortRadixKeyInput>& keys) {
         NQumir::TLocation{}, std::move(statements));
     NQdb::NKernel::TQueryModules modules(NQdb::TestTypes(), NQdb::TestModuleBase());
     auto entries = NQdb::CompileKernelAst(*runner, modules, {.Ast = std::move(program)},
-                                          {"test_sort_row_ids"});
+                                          {"test_sort_row_ids", "test_top_k"});
     if (!entries) {
         ADD_FAILURE() << entries.error().what();
         return {.Runner = std::move(runner)};
     }
-    auto entry = entries->find("test_sort_row_ids");
-    if (entry == entries->end() || !entry->second) {
-        ADD_FAILURE() << "entry test_sort_row_ids is missing";
+    auto sort = entries->find("test_sort_row_ids");
+    auto topK = entries->find("test_top_k");
+    if (sort == entries->end() || !sort->second || topK == entries->end() || !topK->second) {
+        ADD_FAILURE() << "an entry of the row id sort is missing";
         return {.Runner = std::move(runner)};
     }
     return {
         .Runner = std::move(runner),
-        .Sort = reinterpret_cast<TCompiledRowIdSort::TSort>(entry->second),
+        .Sort = reinterpret_cast<TCompiledRowIdSort::TSort>(sort->second),
+        .TopK = reinterpret_cast<TCompiledRowIdSort::TTopK>(topK->second),
     };
-}
-
-NQdb::TKernelCompiler::THeapTopKDispatch
-CompileHeapTopK(const std::vector<NQdb::TSortRadixKeyInput>& keys) {
-    return NQdb::TKernelCompiler({.Types = NQdb::SharedTestTypes(), .Annotation = NQdb::TestAnnotation()}).CompileHeapTopK(keys);
 }
 
 std::vector<int64_t> MakeRowIds(std::array<NQdb::TRowSet, 2>& store) {
@@ -195,9 +202,12 @@ std::vector<int64_t> SortFloatKeyRows(bool desc, int64_t topLimit) {
         compiled.Sort(rows.data(), static_cast<int64_t>(rows.size()), store.data());
         return rows;
     }
-    auto select = CompileHeapTopK(keys);
-    EXPECT_TRUE(select);
-    const int64_t kept = select(store.data(), rows.data(), static_cast<int64_t>(rows.size()), topLimit);
+    auto compiled = CompileRowIdSort(keys);
+    EXPECT_NE(compiled.TopK, nullptr);
+    if (!compiled.TopK) {
+        return {};
+    }
+    const int64_t kept = compiled.TopK(store.data(), rows.data(), static_cast<int64_t>(rows.size()), topLimit);
     rows.resize(static_cast<size_t>(kept));
     return rows;
 }
@@ -321,11 +331,12 @@ TEST(HeapTopK, SelectsSortedPrefixFromRandomRows) {
 
     auto i64 = NQdb::TestTypes().MakeInteger();
     auto i32 = NQdb::TestTypes().MakeInteger(TIntegerType::I32);
-    auto select = CompileHeapTopK({
+    auto compiled = CompileRowIdSort({
         {.ColumnIndex = 0, .Type = i64, .Desc = true},
         {.ColumnIndex = 1, .Type = i32},
     });
-    ASSERT_TRUE(select);
+    const auto select = compiled.TopK;
+    ASSERT_NE(select, nullptr);
 
     constexpr int32_t batchRows = 2048;
     constexpr int32_t rowCount = batchRows * 2;
@@ -408,12 +419,13 @@ TEST(HeapTopK, AppliesNullableStringOrder) {
     };
     auto stringType =
         NQdb::MakeNullableType(NQdb::TestTypes(), NQdb::TestTypes().Make<TStringType>());
-    auto select = CompileHeapTopK({{
+    auto compiled = CompileRowIdSort({{
         .ColumnIndex = 0,
         .Type = stringType,
         .NullsFirst = true,
     }});
-    ASSERT_TRUE(select);
+    const auto select = compiled.TopK;
+    ASSERT_NE(select, nullptr);
 
     auto rows = MakeSingleBatchRowIds(batch);
     std::reverse(rows.begin(), rows.end());

@@ -9,7 +9,7 @@
 
 namespace NQdb {
 
-// Small helpers shared by the sort, merge and window executors.
+// Small helpers shared by the sort and merge executors.
 
 // A row is selected unless the batch carries a selection vector that zeroes it.
 bool RowSelected(const TRowSet& batch, int32_t row);

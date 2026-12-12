@@ -55,6 +55,8 @@ extern "C" {
 // The LLVM JIT resolves these symbols through the process symbol table.
 void* qdb_alloc(int64_t size);
 void qdb_free(void* ptr);
+// A generated kernel found its own invariant broken: throws std::logic_error.
+[[noreturn]] void qdb_kernel_fail(const char* message);
 
 // The running kernel task's kept inputs (TKeptInputs, kernel/kept_inputs.h).
 NQdb::TRowSet* qdb_kernel_keep(NQdb::TRowSet* input);

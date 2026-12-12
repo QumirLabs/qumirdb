@@ -287,10 +287,9 @@ TEST(GraphSpec, SortMergeWindowRecordsRoundTrip)
 
     TGraphSpec spec;
     spec.Nodes.push_back(Node("sort", "sort", TSortNode{.In = {0, 1}, .Out = {2, 3}, .Plan = {
-        .Keys = keys, .KeyColumns = keyColumns, .RadixKernel = 4, .RadixNullable = true}}));
+        .Kernel = 4, .Words = {-1, 1024, 3, 1, 2, 1, 0, 0, 0}}}));
     spec.Nodes.push_back(Node("top-sort", "top-sort", TSortNode{.Plan = {
-        .Keys = keys, .KeyColumns = keyColumns, .RadixKernel = 5, .RadixNullable = true,
-        .Top = TSortPlanData::TTop{.TopSortKernel = 6, .HeapKernel = 7, .Limit = 100}}}));
+        .Kernel = 5, .Words = {100, 1024, 3, 1, 2, 1, 0, 0, 0}}}));
     spec.Nodes.push_back(Node("merge", "merge", TSortMergeNode{
         .In = {{0, 0}, {1, 0}, {2, 0}}, .Out = {3, 1},
         .Plan = {.OutputLayouts = {{.Width = 16}, {.Width = 4}, {}}, .Keys = keys, .KeyColumns = keyColumns}}));
@@ -309,27 +308,11 @@ TEST(GraphSpec, SortMergeWindowRecordsRoundTrip)
     const auto& sort = std::get<TSortNode>(back.Nodes[0].Body);
     EXPECT_EQ(sort.In.Lane, 1u);
     EXPECT_EQ(sort.Out.Connection, 2u);
-    EXPECT_EQ(sort.Plan.RadixKernel, 4u);
-    EXPECT_TRUE(sort.Plan.RadixNullable);
-    EXPECT_FALSE(sort.Plan.Top);
-    ASSERT_EQ(sort.Plan.Keys.size(), 2u);
-    EXPECT_EQ(sort.Plan.Keys[0].Column, "k");
-    EXPECT_EQ(sort.Plan.Keys[0].Direction, ESortDirection::Desc);
-    EXPECT_EQ(sort.Plan.Keys[0].Nulls, ESortNulls::Last);
-    ASSERT_EQ(sort.Plan.KeyColumns.size(), 2u);
-    const auto& decimal = sort.Plan.KeyColumns[0].Value;
-    EXPECT_EQ(decimal.Kind, EValueKind::Decimal);
-    EXPECT_EQ(decimal.Width, 16);
-    EXPECT_EQ(decimal.Scale, 2);
-    EXPECT_TRUE(decimal.Nullable);
-    EXPECT_EQ(sort.Plan.KeyColumns[1].Value.Kind, EValueKind::Unsigned);
-    EXPECT_FALSE(sort.Plan.KeyColumns[1].Value.Nullable);
-
-    const auto& top = std::get<TSortNode>(back.Nodes[1].Body).Plan.Top;
-    ASSERT_TRUE(top);
-    EXPECT_EQ(top->TopSortKernel, 6u);
-    EXPECT_EQ(top->HeapKernel, 7u);
-    EXPECT_EQ(top->Limit, 100);
+    EXPECT_EQ(sort.Plan.Kernel, 4u);
+    EXPECT_EQ(sort.Plan.Words, (std::vector<int64_t>{-1, 1024, 3, 1, 2, 1, 0, 0, 0}));
+    const auto& top = std::get<TSortNode>(back.Nodes[1].Body).Plan;
+    EXPECT_EQ(top.Kernel, 5u);
+    EXPECT_EQ(top.Words[0], 100);
 
     const auto& merge = std::get<TSortMergeNode>(back.Nodes[2].Body);
     ASSERT_EQ(merge.In.size(), 3u);
@@ -337,8 +320,15 @@ TEST(GraphSpec, SortMergeWindowRecordsRoundTrip)
     EXPECT_EQ(merge.Out.Lane, 1u);
     ASSERT_EQ(merge.Plan.OutputLayouts.size(), 3u);
     EXPECT_EQ(merge.Plan.OutputLayouts[1].Width, 4);
-    EXPECT_EQ(merge.Plan.KeyColumns[0].Index, 0);
-    EXPECT_TRUE(merge.Plan.KeyColumns[0].Value.Nullable);
+    EXPECT_EQ(merge.Plan.Keys[0].Direction, ESortDirection::Desc);
+    EXPECT_EQ(merge.Plan.Keys[0].Nulls, ESortNulls::Last);
+    const auto& decimal = merge.Plan.KeyColumns[0].Value;
+    EXPECT_EQ(decimal.Kind, EValueKind::Decimal);
+    EXPECT_EQ(decimal.Width, 16);
+    EXPECT_EQ(decimal.Scale, 2);
+    EXPECT_TRUE(decimal.Nullable);
+    EXPECT_EQ(merge.Plan.KeyColumns[1].Value.Kind, EValueKind::Unsigned);
+    EXPECT_FALSE(merge.Plan.KeyColumns[1].Value.Nullable);
 
     const auto& window = std::get<TWindowNode>(back.Nodes[3].Body);
     EXPECT_EQ(window.Plan.Kernel, 9u);
