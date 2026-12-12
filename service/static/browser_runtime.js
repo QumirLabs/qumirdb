@@ -3555,17 +3555,17 @@ class KernelTask {
       await instantiateKernel(stageEntrypoint(this.stage, 'execute'), this.shared),
       this.stage);
     const arena = this.shared.arena;
-    const header = this.layout.kernelStatic;
+    const params = this.layout.kernelParams;
     const words = this.stage.static || [];
     const wordsPtr = arena.alloc(Math.max(words.length, 1) * 8, 8);
-    const headerPtr = arena.alloc(header.size, 8);
+    const paramsPtr = arena.alloc(params.size, 8);
     const view = arena.view();
     words.forEach((word, i) => view.setBigInt64(wordsPtr + i * 8, BigInt(word), true));
-    writePointer(view, headerPtr + header.regexes, kernel.regexHandles || 0);
+    writePointer(view, paramsPtr + params.regexes, kernel.regexHandles || 0);
     // No string arena: string scratch is freed after every call.
-    writePointer(view, headerPtr + header.strings, 0);
-    writePointer(view, headerPtr + header.words, wordsPtr);
-    this.state = kernelExport(kernel, this.stage, 'create')(toWasmPtr(headerPtr));
+    writePointer(view, paramsPtr + params.strings, 0);
+    writePointer(view, paramsPtr + params.words, wordsPtr);
+    this.state = kernelExport(kernel, this.stage, 'create')(toWasmPtr(paramsPtr));
     this.run = kernelExport(kernel, this.stage, 'execute');
     this.kernel = kernel;
   }

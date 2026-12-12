@@ -23,8 +23,8 @@ inline TRowSet ExecuteStageKernel(
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
     TStringArena strings;
-    const TKernelStatic header{.Regexes = nullptr, .Strings = &strings, .Words = words.data()};
-    auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &header);
+    const TKernelParams params{.Regexes = nullptr, .Strings = &strings, .Words = words.data()};
+    auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
     TRowSet output = {};
     const int64_t status = kernel.Slot->Call<TKernelExecuteFn>(1, state, int64_t{0}, &input, &output);
     Release(&input);

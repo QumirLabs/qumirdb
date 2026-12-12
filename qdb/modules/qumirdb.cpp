@@ -6,13 +6,14 @@
 #include <qumir/parser/ast.h>
 
 namespace NQdb {
-struct TKernelStatic;
+struct TKernelParams;
 struct TRowSet;
 } // namespace NQdb
 
 // The kernel/state functions: qumirc compiles them into libqumirdb (qdb/CMakeLists.txt).
 extern "C" {
-uint8_t* qdb_filter_create(const NQdb::TKernelStatic* header, void (*rows)(NQdb::TRowSet*, uint8_t*, int8_t*, int8_t**));
+uint8_t* qdb_filter_create(
+    const NQdb::TKernelParams* params, void (*entry)(NQdb::TRowSet*, uint8_t*, int8_t*, int8_t**));
 int64_t qdb_filter_execute(uint8_t* state, int64_t port, NQdb::TRowSet* input, NQdb::TRowSet* output);
 }
 
@@ -101,7 +102,7 @@ TTypePtr RowSetType(TTypeFactory& types) {
     });
 }
 
-TTypePtr KernelStaticType(TTypeFactory& types) {
+TTypePtr KernelParamsType(TTypeFactory& types) {
     auto ptrI8Type = types.MakePointer(types.MakeInteger(TIntegerType::I8));
     return types.MakeStruct(TFields{
         {"Regexes", types.MakePointer(ptrI8Type)},
@@ -209,7 +210,7 @@ struct TTypeBuilder {
 constexpr TTypeBuilder QumirDbTypeBuilders[] = {
     {"TColumn", ColumnType},
     {"TRowSet", RowSetType},
-    {"KernelStatic", KernelStaticType},
+    {"KernelParams", KernelParamsType},
     {"HashTable", HashTableType},
     {"PairBuffer", PairBufferType},
     {"RowArena", RowArenaType},

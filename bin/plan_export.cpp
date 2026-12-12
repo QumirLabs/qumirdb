@@ -1918,7 +1918,7 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
                 {"destroy", 32},
                 {"private", 36},
             }},
-            {"kernelStatic", llvm::json::Object{
+            {"kernelParams", llvm::json::Object{
                 {"size", 12},
                 {"regexes", 0},
                 {"strings", 4},
@@ -1966,8 +1966,8 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
                 // runtime walks it to free their output. See destroyKernelOwnedRowSet.
                 {"private", 48},
             }},
-            // TKernelStatic, the host's header of a stage kernel's static bytes.
-            {"kernelStatic", llvm::json::Object{
+            // TKernelParams, the parameters the host creates every kernel with.
+            {"kernelParams", llvm::json::Object{
                 {"size", 24},
                 {"regexes", 0},
                 {"strings", 8},

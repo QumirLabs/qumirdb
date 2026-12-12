@@ -2,12 +2,17 @@
   (use qumirdb)
 
   ;; An operator on the kernel ABI (#298): kernel/state/<op>.oz exports
-  ;; qdb_<op>_create, which takes the static bytes and the fnptrs of the query's
-  ;; per-batch entries (its slots) and lays its state out privately in qdb_alloc
-  ;; memory, reclaimed with the query; and qdb_<op>_execute, the status loop over
-  ;; that state. The generated <op>_create and <op>_execute only forward to them.
+  ;; qdb_<op>_create, which takes the kernel's params and the fnptrs of the
+  ;; query's per-batch entry points, its slots, and lays its state out privately
+  ;; in qdb_alloc memory, reclaimed with the query; and qdb_<op>_execute, the
+  ;; status loop over that state. The generated <op>_create and <op>_execute
+  ;; only forward to them. The params (KernelParams) are the parameters the host
+  ;; creates every kernel with: the query's regex handles, the task's string
+  ;; arena to allocate strings in, the stage's words; one instance per task,
+  ;; fixed between calls. A slot is named after its entry's role: Entry for the
+  ;; one entry of the filter, Build, Probe and so on for an operator with several.
 
-  ;; The filter stage. Its words (KernelStatic.Words):
+  ;; The filter stage. Its words (KernelParams.Words):
   ;; the number of kept input columns, -1 to keep all of them, then their
   ;; indices.
   ;;
@@ -16,22 +21,24 @@
   ;; count of buffers to free, the buffers, the count of taken inputs and the
   ;; inputs; the host's DestroyKernelOwnedRowSet frees and releases them.
 
-  ;; The state: the static bytes and the query's row function, which fills the
+  ;; The state: the params and the query's entry point, which fills the
   ;; selection of a batch.
   (type FilterState <struct
-    (Static <ptr KernelStatic>)
-    (Rows <fnptr void (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>>)>)>)
+    (Params <ptr KernelParams>)
+    (Entry <fnptr void (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>>)>)>)
+
+  ;; The native size of FilterState, which holds it on every target: oz has no sizeof.
+  (fun qdb_filter_state_size () -> i64 (block (return 16)))
 
   (fun qdb_filter_create
-       ((var header <ptr KernelStatic>)
-        (var rows <fnptr void (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>>)>)) -> <ptr u8>
+       ((var params <ptr KernelParams>)
+        (var entry <fnptr void (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>>)>)) -> <ptr u8>
     (block
-      ;; 16 bytes hold the two pointers on every target.
-      (var state = (cast (call qdb_alloc 16) <ptr FilterState>))
-      (= state [0] (: (struct ((Static header) (Rows rows))) FilterState))
+      (var state = (cast (call qdb_alloc (call qdb_filter_state_size)) <ptr FilterState>))
+      (= state [0] (: (struct ((Params params) (Entry entry))) FilterState))
       (return (cast state <ptr u8>))))
 
-  ;; Fills output with a view over each batch of input 0, runs the row function
+  ;; Fills output with a view over each batch of input 0, runs the entry point
   ;; over it and finishes at the end of the input.
   (fun qdb_filter_execute
        ((var state <ptr u8>)
@@ -47,9 +54,8 @@
         (block (return (call qdb_kernel_need_input 0))))
       (var filters = (cast state <ptr FilterState>))
       (var filter = (index filters 0))
-      (var headers = (field filter Static))
-      (var header = (index headers 0))
-      (var words = (field header Words))
+      (var params = (field filter Params))
+      (var words = (field (index params 0) Words))
       (var kept = (index words 0))
       (var buffers = 1)
       (if (>= kept 0)
@@ -63,8 +69,7 @@
       (var column_count = (field (index input 0) ColumnCount))
       (if (>= kept 0)
         (block
-          ;; 56 is sizeof(TColumn): oz has no sizeof, the static_assert in qdb/io/io.h guards it.
-          (var narrowed = (cast (call qdb_alloc (* (+ kept 1) 56)) <ptr TColumn>))
+          (var narrowed = (cast (call qdb_alloc (* (+ kept 1) (call qdb_column_size))) <ptr TColumn>))
           (var i = 0)
           (while (< i kept)
             (block
@@ -81,13 +86,14 @@
       (field_assign output Destroy (cast 0 <ptr i64>))
       (field_assign output Private owners)
       (field_assign output RefCount 1)
-      (call (field filter Rows) (index input 0) selection (field header Strings) (field header Regexes))
-      ;; ERROR (-1) is not returned yet: a row that fails throws through the row
-      ;; function. Its status will be returned here.
+      (call (field filter Entry) (index input 0) selection
+        (field (index params 0) Strings) (field (index params 0) Regexes))
+      ;; ERROR (-1) is not returned yet: a row that fails throws through the entry
+      ;; point. Its status will be returned here.
 
-      ;; The view takes its input once the row function has run: the host's
-      ;; release of input becomes a no-op. 64 is sizeof(TRowSet), as above.
-      (var taken = (cast (call qdb_alloc 64) <ptr TRowSet>))
+      ;; The view takes its input once the entry point has run: the host's
+      ;; release of input becomes a no-op.
+      (var taken = (cast (call qdb_alloc (call qdb_rowset_size)) <ptr TRowSet>))
       (= taken [0] (index input 0))
       (field_assign (index input 0) Destroy (cast 0 <ptr i64>))
       (= owners [(+ buffers 1)] 1)

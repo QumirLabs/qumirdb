@@ -19,9 +19,8 @@
       (var owners =
         (cast (call qdb_alloc (* (+ owned_ptr_count (: 2 i64)) (: 8 i64)))
               <ptr i64>))
-      ;; 56 is sizeof(TColumn): oz has no sizeof, the static_assert in qdb/io/io.h guards it.
       (var columns =
-        (cast (call qdb_alloc (* alloc_column_count (: 56 i64)))
+        (cast (call qdb_alloc (* alloc_column_count (call qdb_column_size)))
               <ptr TColumn>))
       (= owners [(: 0 i64)] owned_ptr_count)
       (= owners [(: 1 i64)] (cast columns i64))

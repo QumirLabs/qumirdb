@@ -2277,9 +2277,9 @@ namespace {
 
 int DroppingKernelCreates = 0;
 
-void* DroppingKernelCreate(const TKernelStatic* header) {
+void* DroppingKernelCreate(const TKernelParams* params) {
     ++DroppingKernelCreates;
-    return const_cast<TKernelStatic*>(header);
+    return const_cast<TKernelParams*>(params);
 }
 
 // Keeps no rows: each batch moves into the owner record of an empty output.

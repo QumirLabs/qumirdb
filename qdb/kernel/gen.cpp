@@ -1146,7 +1146,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     auto ptrI8Type = types.MakePointer(
         types.MakeInteger(TIntegerType::I8));
     auto ptrPtrI8Type = types.MakePointer(ptrI8Type);
-    auto builder = NOz::TFunBuilder("filter_rows")
+    auto builder = NOz::TFunBuilder("filter_entry")
         .Param("rowSet", rowSetRefType)
         .Param("selection", ptrU8Type)
         .Param("__arena__", ptrI8Type)
@@ -1158,16 +1158,16 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     auto rows = std::move(builder).Build();
 
     // The stage entries of the kernel ABI: the library of kernel/state/filter.oz
-    // runs them, calling filter_rows through the slot create fills.
+    // runs them, calling filter_entry through the slot create fills.
     auto i64Type = types.MakeInteger();
-    auto headerType = types.MakePointer(
-        NQumir::NRegistry::QumirDbNamedType(types, "KernelStatic"));
+    auto paramsType = types.MakePointer(
+        NQumir::NRegistry::QumirDbNamedType(types, "KernelParams"));
     NOz::TFunBuilder create("filter_create");
     create
-        .Param("header", headerType)
+        .Param("params", paramsType)
         .Return(ptrU8Type)
         .Stmt(NOz::Return(NOz::Call("qdb_filter_create", {
-            NOz::Ident("header"), NOz::Unary("fnptr"_op, NOz::Ident("filter_rows"))})));
+            NOz::Ident("params"), NOz::Unary("fnptr"_op, NOz::Ident("filter_entry"))})));
     NOz::TFunBuilder execute("filter_execute");
     execute
         .Param("state", ptrU8Type)

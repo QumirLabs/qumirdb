@@ -43,7 +43,7 @@ struct TColumn {
 };
 
 // Mirrored by TColumn in qumirdb.oz, ColumnType in qumirdb.cpp and the exported browser layout.
-// join/materialize.oz and sort/materialize.oz allocate columns with this literal size.
+// qdb_column_size in qumirdb.oz repeats this size.
 static_assert(sizeof(TColumn) == 56);
 static_assert(sizeof(TStringDictionary) == 40);
 
@@ -61,6 +61,9 @@ struct TRowSet {
     void* Private;
     int64_t RefCount;
 };
+
+// qdb_rowset_size in qumirdb.oz repeats this size.
+static_assert(sizeof(TRowSet) == 64);
 
 inline void Retain(TRowSet* rs) {
     ++rs->RefCount;

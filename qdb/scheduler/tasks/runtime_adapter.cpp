@@ -757,7 +757,7 @@ const std::shared_ptr<void>& TUnaryTask::State() const {
 TKernelTask::TKernelTask(
     std::shared_ptr<const TKernelCode> code, TInputPort input, TOutputPort output)
     : Code_(std::move(code))
-    , Static_{
+    , Params_{
           .Regexes = Code_->Runtime ? Code_->Runtime->Regexes.Handles() : nullptr,
           .Strings = &Strings_,
           .Words = Code_->Words.data(),
@@ -806,7 +806,7 @@ ETaskResult TKernelTask::Execute() {
         }
     }
     if (!State_) {
-        State_ = Code_->Slot->Call<TKernelCreateFn>(0, &Static_);
+        State_ = Code_->Slot->Call<TKernelCreateFn>(0, &Params_);
     }
     TRowSet output = {};
     Status_ = Code_->Slot->Call<TKernelExecuteFn>(1, State_, port, lent.get(), &output);
