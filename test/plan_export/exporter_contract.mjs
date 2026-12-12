@@ -1,11 +1,12 @@
 // What the exporter promises the browser beyond a runnable plan: schema type
 // syntax, compile diagnostics, and plans without the native-only runtime
-// filters.
+// filters and partial aggregates.
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
+  SCHEDULER_PRESETS,
   browserExec,
   caseTables,
   checkResult,
@@ -93,10 +94,28 @@ async function runtimeFiltersStayNative({ qdb, regtest, runtime }) {
   checkResult(test, exec, await runtime.executeBrowserPipelineScheduled(exec, fixtureSource(tables)));
 }
 
+// Statistics that make the native planner aggregate in two phases; the browser
+// runs every aggregate in one stage.
+async function partialAggregatesStayNative({ qdb, regtest, runtime }) {
+  const test = sharedCase(regtest, 'operators/aggregate');
+  const tables = caseTables(test);
+  const request = exportRequest(readFileSync(test.sql, 'utf8'), tables, SCHEDULER_PRESETS.threaded);
+  for (const table of request.dataset.tables) {
+    table.stats = {
+      rows: 10_000_000,
+      rowGroups: 4,
+      columns: table.columns.map(({ name }) => ({ name, ndv: 3, ndv_exact: true })),
+    };
+  }
+  const exec = browserExec(await runExporter(qdb, request));
+  checkResult(test, exec, await runtime.executeBrowserPipelineScheduled(exec, fixtureSource(tables)));
+}
+
 export function tests(context) {
   return [
     { name: 'exporter/schema-types', run: () => schemaTypes(context) },
     { name: 'exporter/type-error-diagnostics', run: () => typeErrorDiagnostics(context) },
     { name: 'exporter/runtime-filters-stay-native', run: () => runtimeFiltersStayNative(context) },
+    { name: 'exporter/partial-aggregates-stay-native', run: () => partialAggregatesStayNative(context) },
   ];
 }
