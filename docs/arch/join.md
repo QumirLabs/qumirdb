@@ -144,8 +144,8 @@ reads the other one. The partitions of one join can prefer different sides, and
 each shuffle feeds all of them through bounded queues. If one partition waited for
 its right input while its left queue is full, and another one the other way round,
 both shuffles would stop at a full queue and neither partition would ever get the
-batch it waits for. A join with a fixed read order can wait for its input, because
-all its partitions then wait for the same shuffle.
+batch it waits for. A join that reads its build side first can wait for it: the
+build side does not depend on the other input, so it always reaches its end.
 
 When one side returns EOF:
 

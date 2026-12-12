@@ -89,12 +89,14 @@ set(QDB_REG_ARGS ${CMAKE_SOURCE_DIR}/test/regtest)
 if(QDB_JIT_CACHE_DIR)
     list(APPEND QDB_REG_ARGS --jit:cache_dir=${QDB_JIT_CACHE_DIR})
 endif()
+# Seconds after which ctest fails an entry with a hanging query; the slowest takes 430 in CI.
+set(QDB_REG_TIMEOUT 1000)
 # The longest test by far: gtest shards that ctest -j runs in parallel.
 foreach(shard RANGE 3)
     add_test(NAME test_reg_${shard} COMMAND test_reg ${QDB_REG_ARGS}
         --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_${shard}.xml)
     # COST starts the long tests first when ctest has no timing history, as in CI.
-    set_tests_properties(test_reg_${shard} PROPERTIES COST 100
+    set_tests_properties(test_reg_${shard} PROPERTIES COST 100 TIMEOUT ${QDB_REG_TIMEOUT}
         ENVIRONMENT "GTEST_TOTAL_SHARDS=4;GTEST_SHARD_INDEX=${shard}")
 endforeach()
 # The window cases over key ranges (wiki Window-parallelism) with seven ranges:
@@ -107,7 +109,7 @@ add_test(NAME test_reg_window_range COMMAND test_reg ${QDB_REG_ARGS}
     --scan:morsel_rows=1
     "--gtest_filter=*window*:*rank*"
     --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_window_range.xml)
-set_tests_properties(test_reg_window_range PROPERTIES COST 50)
+set_tests_properties(test_reg_window_range PROPERTIES COST 50 TIMEOUT ${QDB_REG_TIMEOUT})
 # The whole suite on the Qumir VM kernel backend against the LLVM goldens (#109),
 # except external modules (LLVM only) and runtime error texts (QumirLabs/qumir#192).
 # Disabled: VM coverage will be enabled per suite.
@@ -130,18 +132,18 @@ option(QDB_TEST_REG_VARIANTS
 if(QDB_TEST_REG_VARIANTS)
     add_test(NAME test_reg_symmetric_join COMMAND test_reg ${QDB_REG_ARGS} --join:table=symmetric
         --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_symmetric_join.xml)
-    set_tests_properties(test_reg_symmetric_join PROPERTIES COST 400 LABELS variant)
+    set_tests_properties(test_reg_symmetric_join PROPERTIES COST 400 TIMEOUT ${QDB_REG_TIMEOUT} LABELS variant)
     add_test(NAME test_reg_row_aggregate COMMAND test_reg ${QDB_REG_ARGS} --aggregate:table=row
         --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_row_aggregate.xml)
-    set_tests_properties(test_reg_row_aggregate PROPERTIES COST 400 LABELS variant)
+    set_tests_properties(test_reg_row_aggregate PROPERTIES COST 400 TIMEOUT ${QDB_REG_TIMEOUT} LABELS variant)
     add_test(NAME test_reg_cascade_global COMMAND test_reg ${QDB_REG_ARGS} --aggregate:cascade_global=true
         --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_cascade_global.xml)
-    set_tests_properties(test_reg_cascade_global PROPERTIES COST 400 LABELS variant)
+    set_tests_properties(test_reg_cascade_global PROPERTIES COST 400 TIMEOUT ${QDB_REG_TIMEOUT} LABELS variant)
     # Dictionary-encoded fixtures read as dictionary codes (DictString), decoded before the stages that read strings.
     add_test(NAME test_reg_dictionary_strings COMMAND test_reg ${QDB_REG_ARGS}
         --dictionary-fixtures --scan:dictionary_strings=true
         --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_dictionary_strings.xml)
-    set_tests_properties(test_reg_dictionary_strings PROPERTIES COST 400 LABELS variant)
+    set_tests_properties(test_reg_dictionary_strings PROPERTIES COST 400 TIMEOUT ${QDB_REG_TIMEOUT} LABELS variant)
 endif()
 ut(test_equijoin test_equijoin.cpp)
 ut(test_outer_join_to_anti test_outer_join_to_anti.cpp)
@@ -203,5 +205,5 @@ if(QDB_NODE_EXECUTABLE)
             --xml ${CMAKE_CURRENT_BINARY_DIR}/test_reg_js.xml
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     )
-    set_tests_properties(test_reg_js PROPERTIES COST 100)
+    set_tests_properties(test_reg_js PROPERTIES COST 100 TIMEOUT ${QDB_REG_TIMEOUT})
 endif()

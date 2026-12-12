@@ -25,8 +25,8 @@
   ;; A SEMI/ANTI join without a build side stores the left rows, then the right
   ;; keys, then emits the left rows the keys select.
   ;;
-  ;; A stored batch is kept until the join finishes; a probed batch until the
-  ;; outputs of its pairs are filled, one output per call. A side that starts to
+  ;; A stored batch is kept until no pair to come reads its side; a probed batch until
+  ;; the outputs of its pairs are filled, one output per call. A side that starts to
   ;; stream gives back its batches and its table, as only the other side is read
   ;; then; the tables left go once both inputs end and Finalize has read them. A
   ;; role that fails fails the join: execute returns ERROR from then on.
@@ -398,6 +398,15 @@
         (block
           (if (< (field st Cursor) (field (index pairs 0) Count))
             (block
+              ;; Once both inputs end, the pending pairs are unmatched left rows, then
+              ;; right ones: a side none of them reads gives back its batches.
+              (if (field st Finalized)
+                (block
+                  (var row_ids = (field (index pairs 0) Data))
+                  (if (== (index row_ids (* 2 (field st Cursor))) -1)
+                    (block (call qdb_join_release_store st 0)))
+                  (if (== (index row_ids (- (* 2 (field (index pairs 0) Count)) 1)) -1)
+                    (block (call qdb_join_release_store st 1)))))
               (if filled
                 (block (return (call qdb_kernel_has_output))))
               (call qdb_join_materialize st output)

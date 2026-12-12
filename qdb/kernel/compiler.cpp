@@ -263,7 +263,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // state/aggregate.oz runs the plain, grouping-sets and partial aggregates over their table programs.
 // qumirdb.oz gains qdb_kernel_prefer_input; state/join.oz asks with it while it builds both sides.
 // heap.oz and radix.oz lose the functions only tests called; sort_strings.oz and top_sort.oz go.
-constexpr const char* KernelLibVersion = "92";
+// state/join.oz gives back a side's batches once no unmatched row to come reads them.
+constexpr const char* KernelLibVersion = "93";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
