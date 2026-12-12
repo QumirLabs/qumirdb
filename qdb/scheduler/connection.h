@@ -68,6 +68,11 @@ public:
     void SetRowLayouts(std::vector<TValueLayout> layouts);
     std::span<const TValueLayout> RowLayouts() const;
 
+    // Auxiliary batches (window carries) are no rows of the query:
+    // operator instrumentation does not count them.
+    void SetAuxiliary() { Auxiliary_ = true; }
+    bool Auxiliary() const { return Auxiliary_; }
+
 protected:
     friend class TTaskGraph;
     void SetId(uint32_t id);
@@ -84,6 +89,7 @@ private:
     std::optional<uint32_t> Id_;
     std::vector<TValueLayout> RowLayouts_;
     bool StatsEnabled_ = false;
+    bool Auxiliary_ = false;
     mutable std::atomic<uint64_t> Pushed_ = 0;
     mutable std::atomic<uint64_t> Popped_ = 0;
     mutable std::atomic<uint64_t> Finished_ = 0;

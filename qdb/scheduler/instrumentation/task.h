@@ -4,10 +4,7 @@
 #include <qdb/scheduler/graph.h>
 #include <qdb/scheduler/port.h>
 
-#include <qumir/parser/type.h>
-
 #include <iosfwd>
-#include <unordered_map>
 
 namespace NQdb {
 namespace NScheduler {
@@ -16,9 +13,7 @@ struct TLoweredPlan;
 
 class TTaskInstrumentationSetup {
 public:
-    TTaskInstrumentationSetup(
-        TTaskNode& node,
-        const std::unordered_map<const IConnection*, NQumir::NAst::TTypePtr>& types);
+    explicit TTaskInstrumentationSetup(TTaskNode& node);
 
     void Input(TInputPort& port);
     void Output(TOutputPort& port);
@@ -27,7 +22,6 @@ public:
 
 private:
     TTaskNode& Node_;
-    const std::unordered_map<const IConnection*, NQumir::NAst::TTypePtr>& Types_;
 };
 
 // Preparation mutates only this graph, before a scheduler starts. The common

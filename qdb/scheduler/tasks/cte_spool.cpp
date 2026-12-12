@@ -171,7 +171,8 @@ ETaskResult TCteProducerTask::Execute() {
 
 void TCteProducerTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
     setup.Input(Input_);
-    setup.Output(Completion_);
+    // The completion carries no rows; the producer counts the rows it spools.
+    setup.Output(*Input_.Connection);
     Instrumentation_ = &setup.Counters();
 }
 

@@ -3600,6 +3600,7 @@ private:
             rangeConns.back()->SetRowLayouts(layouts);
             carryConns.push_back(&AddConn<NScheduler::TGatherConnection>(lanes, 1, "window-range-carry"));
             carryConns.back()->SetRowLayouts(plan.CarryLayouts);
+            carryConns.back()->SetAuxiliary();
         }
 
         // About 64 sampled rows per range keep the largest range close to the mean.
