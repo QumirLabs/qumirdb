@@ -32,7 +32,9 @@
   ;; rf_build stops early when it needs C++ and names the need in Want:
   ;; 1 SortOrder, SortKeys and the set; 2 Bloom storage (BloomWords >= 0, 0 for
   ;; none, which drops the hashes); 3 the insertion of the full queue of Stripe.
-  ;; Keys always has room for the rows of the current batch.
+  ;; Keys has room for KeyCount hashes and the rows of the call, but no more than
+  ;; 2 * MaxKeys + 1: mode 0 stops at 2 * MaxKeys, mode 1 at MaxKeys + 1, and the
+  ;; other modes add none.
   (type RuntimeFilterBuild <struct
     (MaxKeys i64)
     (Mode i64)
