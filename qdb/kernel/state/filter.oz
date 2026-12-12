@@ -1,16 +1,11 @@
 (block
   (use qumirdb)
 
-  ;; An operator on the kernel ABI (#298): kernel/state/<op>.oz exports
-  ;; qdb_<op>_create, which takes the kernel's params and the fnptrs of the
-  ;; query's per-batch entry points, its slots, and lays its state out privately
-  ;; in qdb_alloc memory, reclaimed with the query; and qdb_<op>_execute, the
-  ;; status loop over that state. The generated <op>_create and <op>_execute
-  ;; only forward to them. The params (KernelParams) are the parameters the host
-  ;; creates every kernel with: the query's regex handles, the task's string
-  ;; arena to allocate strings in, the stage's words; one instance per task,
-  ;; fixed between calls. A slot is named after its entry's role: Entry for the
-  ;; one entry of the filter, Build, Probe and so on for an operator with several.
+  ;; An operator on the kernel ABI (#298): qdb_<op>_create takes the KernelParams
+  ;; and the fnptrs of the query's entry points (slots, named after their role:
+  ;; Entry, Build, Probe...) and lays out a private state in the query heap;
+  ;; qdb_<op>_execute is the status loop over it. The generated <op>_create and
+  ;; <op>_execute only forward to them.
 
   ;; The filter stage. Its words (KernelParams.Words):
   ;; the number of kept input columns, -1 to keep all of them, then their
