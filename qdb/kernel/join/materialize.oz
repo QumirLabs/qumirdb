@@ -109,7 +109,7 @@
         (var data_owner_idx i64)
         (var mask_owner_idx i64))
     (block
-      (var data = (cast (call qdb_alloc (* n (: 16 i64))) <ptr BinInt>))
+      (var data = (cast (call qdb_alloc (* n (call builtin::sizeof (cast 0 <ptr BinInt>)))) <ptr BinInt>))
       (var mask = (cast (call qdb_alloc (call jm_mask_bytes n)) <ptr u8>))
       (call jm_record_owner out data_owner_idx (cast data <ptr i8>))
       (call jm_record_owner out mask_owner_idx (cast mask <ptr i8>))

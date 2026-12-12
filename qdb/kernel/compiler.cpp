@@ -35,8 +35,6 @@
 
 namespace NQdb {
 
-static_assert(sizeof(TRowSet) == TKernelCompiler::RowSetSize);
-
 namespace {
 
 using NQumir::NRegistry::QumirDbNamedType;
@@ -987,7 +985,7 @@ NQumir::NAst::TExprPtr BuildTopSortUpdateAst(
         .Var("materialize_store", rowSetPtrType)
         .Assign("materialize_store", Oz::Cast(
             Oz::Call("qdb_alloc", {Oz::Mul(Int64Literal(types, 2),
-                Int64Literal(types, static_cast<int64_t>(TKernelCompiler::RowSetSize)))}),
+                Oz::Call("builtin::sizeof", {Oz::Cast(Int64Literal(types, 0), rowSetPtrType)}))}),
             rowSetPtrType))
         .Stmt(Oz::ArrayAssign("materialize_store", Int64Literal(types, 0), Deref(types, Oz::Ident("state"))))
         .Stmt(Oz::ArrayAssign("materialize_store", Int64Literal(types, 1), Deref(types, Oz::Ident("batch"))))
