@@ -60,8 +60,6 @@ public:
         return static_cast<int32_t>(Batches_.size() - 1);
     }
 
-    int32_t BatchCount() const { return static_cast<int32_t>(Batches_.size()); }
-
     const TRowSet& Batch(int32_t batchIdx) const { return Batches_[batchIdx]; }
 
     const TColumn& Column(int32_t batchIdx, int32_t colIdx) const {

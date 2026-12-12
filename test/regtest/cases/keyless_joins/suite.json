@@ -22,6 +22,7 @@
     "not_exists_null_comparison.sql": {"order": "unordered"},
     "exists_or_correlation.sql": {"order": "unordered"},
     "left_join_non_equality.sql": {"order": "unordered"},
+    "left_join_string_expression.sql": {"order": "unordered"},
     "right_join_non_equality.sql": {"order": "unordered"},
     "right_join_inequality.sql": {"order": "unordered"},
     "full_join_non_equality.sql": {"order": "unordered"},

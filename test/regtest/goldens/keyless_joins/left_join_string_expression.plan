@@ -1,0 +1,4 @@
+project (id, x) (rows≈6 cost≈4.4K)
+└─ join left residual (< (call strcat (cast |t.a| string) (cast " and a long tail" <named StringView>)) (cast |u.x| string)) (rows≈6 cost≈4.3K)
+   ├─ source t AS t (rows≈4 cost≈64)
+   └─ source u AS u (rows≈3 cost≈24)
