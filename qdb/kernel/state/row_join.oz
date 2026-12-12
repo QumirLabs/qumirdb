@@ -51,10 +51,11 @@
     (Scratch RowScratch)
     ;; The build batches the rows point into.
     (Built JoinStore)
-    ;; The probe batches held for the table, the next one to probe, and their bytes.
+    ;; The held probe batches, the next one to probe, their bytes; a batch's rows and bytes.
     (Held JoinStore)
     (HeldNext i64)
     (HeldBytes i64)
+    (Measured <ptr i64>)
     (Pairs PairBuffer)
     ;; The next pair to materialize.
     (Cursor i64)
@@ -77,8 +78,9 @@
         (var measure <fnptr void (<ref TRowSet> <ptr i64> <ptr i64>)>)) -> <ptr u8>
     (block
       (var words = (field (index params 0) Words))
-      (var key_bytes = (* (index words 3) (call builtin::sizeof (cast 0 <ptr i64>))))
-      (var build_keys = (+ (cast words i64) (* 4 (call builtin::sizeof (cast 0 <ptr i64>)))))
+      (var word_bytes = (call builtin::sizeof (cast 0 <ptr i64>)))
+      (var key_bytes = (* (index words 3) word_bytes))
+      (var build_keys = (+ (cast words i64) (* 4 word_bytes)))
       ;; Zeroed: nothing is built, held, probed or pending.
       (var states = (cast (call qdb_alloc_zeroed (call builtin::sizeof (cast 0 <ptr RowJoinState>)))
                           <ptr RowJoinState>))
@@ -97,6 +99,7 @@
       (field_assign (index states 0) BuildKeys (cast build_keys <ptr i64>))
       (field_assign (index states 0) ProbeKeys (cast (+ build_keys key_bytes) <ptr i64>))
       (field_assign (index states 0) ProbeWidths (cast (+ build_keys (* 2 key_bytes)) <ptr i64>))
+      (field_assign (index states 0) Measured (cast (call qdb_alloc (* 2 word_bytes)) <ptr i64>))
       (call init (field (index states 0) Arena))
       (call init (field (index states 0) NullKeys))
       (return (cast states <ptr u8>))))
@@ -134,11 +137,9 @@
     (block
       (var rows = (index input 0))
       (field_assign rows Selection (cast 0 <ptr u8>))
-      ;; Measure writes the rows and the bytes.
-      (var measured = (cast (call qdb_alloc_zeroed 16) <ptr i64>))
+      (var measured = (field st Measured))
       (call (field st Measure) rows (field st ProbeWidths) measured)
       (field_assign st HeldBytes (+ (field st HeldBytes) (index measured 1)))
-      (call qdb_free (cast measured <ptr i8>))
       (var stored = (call qdb_join_store (field st Held) input (- 1 (field st BuildPort))))))
 
   ;; Looks batch up; its pairs read it until they are materialized.
