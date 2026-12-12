@@ -1741,7 +1741,7 @@ TEST_F(OuterStreamJoin, KeepsAStreamBatchUntilItsLastOutput) {
 }
 
 // Once one input of a symmetric inner join ends, the other one only probes:
-// the batches it stored before go in the same call.
+// the batches it stored before and its table go in the same call.
 TEST_F(OuterStreamJoin, InnerGivesBackTheStoredStreamSideAtTheSwitch) {
     TSideInput left(TSideRows{{{1, 10}}, {{2, 20}}});
     TSideInput right(TSideRows(6, {{1, 1}, {2, 2}, {3, 3}}));
@@ -1749,15 +1749,19 @@ TEST_F(OuterStreamJoin, InnerGivesBackTheStoredStreamSideAtTheSwitch) {
     auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
     std::vector<int> asked;
     size_t stored = 0;
+    size_t bothTables = 0;
     int64_t rows = 0;
     for (auto& out : RunJoinStage(Compile(EJoinType::Inner), EJoinType::Inner, EJoinBuildSide::Auto,
              fetchLeft, fetchRight, &asked, [&] {
+                 const auto heapBytes = ExecutionContext().Heap->Bytes();
                  // Two batches and the end.
                  if (std::ranges::count(asked, 0) == 3) {
                      EXPECT_EQ(right.Released(), right.Fetched());
+                     EXPECT_LT(heapBytes, bothTables * 3 / 4);
                  } else {
                      EXPECT_EQ(right.Released(), 0u);
                      stored = right.Fetched();
+                     bothTables = heapBytes;
                  }
              }))
     {
@@ -1768,6 +1772,72 @@ TEST_F(OuterStreamJoin, InnerGivesBackTheStoredStreamSideAtTheSwitch) {
     EXPECT_LT(stored, right.Fetched());
     EXPECT_EQ(rows, 12);
     EXPECT_EQ(left.Released(), 2u);
+}
+
+// Once both inputs of a symmetric outer join end, its unmatched left rows go
+// out, then the right ones. A side no output to come reads is given back at once.
+TEST_F(OuterStreamJoin, SymmetricOuterGivesBackTheSideNoOutputReads) {
+    // No key matches, and the rows of a side fill three outputs.
+    TSideRows leftRows(3);
+    TSideRows rightRows(3);
+    std::vector<TOuterRow> unmatchedLeft;
+    std::vector<TOuterRow> unmatchedRight;
+    for (int64_t key = 0; key < 3 * JoinOutputBatchRows; ++key) {
+        leftRows[key % 3].push_back({key, key * 10});
+        rightRows[key % 3].push_back({-1 - key, key});
+        unmatchedLeft.push_back({key, key * 10, std::nullopt, std::nullopt});
+        unmatchedRight.push_back({std::nullopt, std::nullopt, -1 - key, key});
+    }
+    const auto residual = NQumir::MakeIntrusive<TBinaryExpr>(
+        NQumir::TLocation{}, "<"_op,
+        NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "lv"),
+        NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "rv"));
+
+    // The batches of the left and the right side released after each output.
+    using TReleased = std::vector<std::pair<size_t, size_t>>;
+    const TReleased fullReleased = {{0, 0}, {0, 0}, {3, 0}, {3, 0}, {3, 0}, {3, 3}};
+    struct TCase {
+        EJoinType Type;
+        TExprPtr Residual;
+        TReleased Released;
+    };
+    for (const auto& [type, filter, expectedReleased] : {
+             TCase{EJoinType::Left, nullptr, {{0, 3}, {0, 3}, {3, 3}}},
+             TCase{EJoinType::Right, nullptr, {{3, 0}, {3, 0}, {3, 3}}},
+             TCase{EJoinType::Full, nullptr, fullReleased},
+             TCase{EJoinType::Full, residual, fullReleased}})
+    {
+        SCOPED_TRACE(testing::Message() << JoinTypeName(type) << (filter ? " with a residual" : ""));
+        TSideInput left(leftRows);
+        TSideInput right(rightRows);
+        const auto expectAllKept = [&] { EXPECT_EQ(left.Released() + right.Released(), 0u); };
+        auto fetchLeft = [&](TRowSet& rowSet) {
+            expectAllKept();
+            return left.Fetch(rowSet);
+        };
+        auto fetchRight = [&](TRowSet& rowSet) {
+            expectAllKept();
+            return right.Fetch(rowSet);
+        };
+        // The first output comes after both inputs end.
+        TReleased released;
+        std::vector<TOuterRow> rows;
+        for (auto& out : RunJoinStage(Compile(type, filter), type, EJoinBuildSide::Auto, fetchLeft, fetchRight,
+                 nullptr, [&] { released.emplace_back(left.Released(), right.Released()); }))
+        {
+            AppendRows(out, rows);
+            Release(&out);
+        }
+        EXPECT_EQ(released, expectedReleased);
+        std::vector<TOuterRow> expected;
+        if (type != EJoinType::Right) {
+            expected = unmatchedLeft;
+        }
+        if (type != EJoinType::Left) {
+            expected.insert(expected.end(), unmatchedRight.begin(), unmatchedRight.end());
+        }
+        EXPECT_EQ(Sorted(std::move(rows)), Sorted(std::move(expected)));
+    }
 }
 
 // A finished join leaves only its state on the query's heap: the tables and the
