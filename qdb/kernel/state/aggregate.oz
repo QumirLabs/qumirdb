@@ -19,6 +19,8 @@
     (Dispatch <fnptr i64 (<ref HashTable> <ref TRowSet> i64 i64)>)
     (Finalize <fnptr i64 (<ref HashTable> <ref TRowSet>)>)
     (Table <ptr HashTable>)
+    ;; The number the instrumentation knows the table by: the id of a grouping set.
+    (Id i64)
     ;; 0 before the table is initialized, 1 while it folds batches, 2 once its
     ;; groups went out.
     (Phase i64)
@@ -29,6 +31,31 @@
     (RowExpectedGroups i64)
     (StringBufferCount i64)
     (StringBuffers <ptr i64>)>)
+
+  ;; The state of the grouping-sets stage below.
+  (type GroupingSet <struct
+    (Aggregate <ptr AggregateState>)
+    ;; The id of the set whose groups it folds, or -1 for the input rows.
+    (Parent i64)
+    ;; Groups by no key column.
+    (Empty bool)
+    ;; 1 for each key column it groups by, else 0.
+    (Grouped <ptr i64>)>)
+
+  (type GroupingSetsState <struct
+    ;; In emission order.
+    (Sets <ptr GroupingSet>)
+    (Count i64)
+    (Keys i64)
+    ;; The rows as a set sees them. Its Columns start a buffer of ViewBytes
+    ;; that the folds share, with the ids and the NULL mask behind them.
+    (View <ptr TRowSet>)
+    (ViewBytes i64)
+    ;; 0 before the tables are initialized, 1 while they fold the input, 2 while
+    ;; the sets go out.
+    (Phase i64)
+    ;; The sets that went out.
+    (Emitted i64)>)
 
   (fun qdb_aggregate_create
        ((var params <ptr KernelParams>)
@@ -41,7 +68,8 @@
       (var words = (field (index params 0) Words))
       (var state = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr AggregateState>)))
                          <ptr AggregateState>))
-      (= state [0] (: (struct ((Dispatch dispatch) (Finalize finalize) (Table table) (Phase 0)
+      (= state [0] (: (struct ((Dispatch dispatch) (Finalize finalize) (Table table)
+                               (Id 0) (Phase 0)
                                (Rows (== (index words 0) 1))
                                (Slots (index words 1))
                                (InitialGroups (index words 2))
@@ -58,12 +86,15 @@
   (fun qdb_aggregate_observe ((var aggregate AggregateState))
     (block
       (call qdb_observe_hash
-        (field aggregate Table) 0 0
+        (field aggregate Table) (field aggregate Id) 0
         (field aggregate StringBuffers) (field aggregate StringBufferCount))))
 
-  ;; Initializes the table as the words plan it. `batch` is any rowset: these
-  ;; operations do not read it. False when the table cannot be initialized.
-  (fun qdb_aggregate_init ((var aggregates <ptr AggregateState>) (var batch <ref TRowSet>)) -> bool
+  ;; Initializes the table as the words plan it; `swiss_init` is the operation
+  ;; that inits a swiss one, 0 or 6. `batch` is any rowset: these operations do
+  ;; not read it. False when the table cannot be initialized.
+  (fun qdb_aggregate_init
+       ((var aggregates <ptr AggregateState>) (var batch <ref TRowSet>) (var swiss_init i64))
+       -> bool
     (block
       (var aggregate = (index aggregates 0))
       (var dispatch = (field aggregate Dispatch))
@@ -73,7 +104,7 @@
         (block
           (= initialized (call dispatch (index table 0) batch (field aggregate InitialGroups) 3)))
         (block
-          (= initialized (call dispatch (index table 0) batch (field aggregate Slots) 0))))
+          (= initialized (call dispatch (index table 0) batch (field aggregate Slots) swiss_init))))
       (if (== initialized 0)
         (block (return #f)))
       (field_assign (index table 0) RowSwitchGroups (field aggregate RowSwitchGroups))
@@ -102,7 +133,7 @@
           (return (call qdb_kernel_need_input 0))))
       (if (== (field aggregate Phase) 0)
         (block
-          (if (! (call qdb_aggregate_init aggregates output))
+          (if (! (call qdb_aggregate_init aggregates output 0))
             (block (return (call qdb_kernel_error))))))
       (var table = (field aggregate Table))
       (if (== (cast input i64) 0)
@@ -110,9 +141,229 @@
           (field_assign (index aggregates 0) Phase 2)
           (if (< (call (field aggregate Finalize) (index table 0) output) 0)
             (block (return (call qdb_kernel_error))))
-          (call qdb_observe_hash_released 0)
+          (call qdb_observe_hash_released (field aggregate Id))
           (return (call qdb_kernel_finished))))
       (if (< (call (field aggregate Dispatch) (index table 0) (index input 0) 0 1) 0)
         (block (return (call qdb_kernel_error))))
       (call qdb_aggregate_observe aggregate)
+      (return (call qdb_kernel_need_input 0))))
+
+  ;; The grouping-sets stage: an aggregate per set. A set with a superset folds
+  ;; the groups of the smallest one with the merge program; the others fold the
+  ;; input rows. A set sees its rows as a view: a leading i32 column with the
+  ;; set's id, then the key columns it does not group by turned NULL.
+  ;;
+  ;; Its words (GroupingSetsStageWords): the count of sets, the count of key
+  ;; columns, the count A of the words of the input program's aggregate, then per
+  ;; set, supersets first: its id, the id of its superset (-1 for the input), the
+  ;; count of the key columns it groups by and a word per key column, 1 if it
+  ;; groups by it; then the words of the input program's aggregate and those of
+  ;; the merge program's.
+  ;;
+  ;; At the end of the input it emits a set per call, supersets first, and
+  ;; finishes with the last one. The table of an empty set holds its one group
+  ;; from the start.
+
+  ;; The params of a part of a stage, whose words start at `offset` of the stage's.
+  (fun qdb_aggregate_params ((var params <ptr KernelParams>) (var offset i64)) -> <ptr KernelParams>
+    (block
+      (var word_size = (call builtin::sizeof (cast 0 <ptr i64>)))
+      (var part = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr KernelParams>)))
+                        <ptr KernelParams>))
+      (= part [0] (index params 0))
+      (field_assign (index part 0) Words
+        (cast (+ (cast (field (index params 0) Words) i64) (* offset word_size)) <ptr i64>))
+      (return part)))
+
+  (fun qdb_grouping_sets_create
+       ((var params <ptr KernelParams>)
+        (var dispatch <fnptr i64 (<ref HashTable> <ref TRowSet> i64 i64)>)
+        (var finalize <fnptr i64 (<ref HashTable> <ref TRowSet>)>)
+        (var merge_dispatch <fnptr i64 (<ref HashTable> <ref TRowSet> i64 i64)>)
+        (var merge_finalize <fnptr i64 (<ref HashTable> <ref TRowSet>)>)) -> <ptr u8>
+    (block
+      (var word_size = (call builtin::sizeof (cast 0 <ptr i64>)))
+      (var words = (field (index params 0) Words))
+      (var count = (index words 0))
+      (var keys = (index words 1))
+      (var programs = (+ 3 (* count (+ 3 keys))))
+      (var input = (call qdb_aggregate_params params programs))
+      (var merge = (call qdb_aggregate_params params (+ programs (index words 2))))
+      (var sets =
+        (cast (call qdb_alloc (* count (call builtin::sizeof (cast 0 <ptr GroupingSet>))))
+              <ptr GroupingSet>))
+      (var i = 0)
+      (while (< i count)
+        (block
+          (var at = (+ 3 (* i (+ 3 keys))))
+          (var parent = (index words (+ at 1)))
+          (var empty = (== (index words (+ at 2)) 0))
+          (var aggregate = (cast 0 <ptr u8>))
+          (if (< parent 0)
+            (block (= aggregate (call qdb_aggregate_create input dispatch finalize)))
+            (block (= aggregate (call qdb_aggregate_create merge merge_dispatch merge_finalize))))
+          (var aggregates = (cast aggregate <ptr AggregateState>))
+          (field_assign (index aggregates 0) Id (index words at))
+          ;; One group needs only the smallest swiss table.
+          (if empty
+            (block
+              (field_assign (index aggregates 0) Rows #f)
+              (field_assign (index aggregates 0) Slots 8)))
+          (= sets [i] (: (struct ((Aggregate aggregates) (Parent parent) (Empty empty)
+                                  (Grouped (cast (+ (cast words i64) (* (+ at 3) word_size))
+                                                 <ptr i64>))))
+                         GroupingSet))
+          (= i (+ i 1))))
+      (var view = (cast (call qdb_alloc_zeroed (call builtin::sizeof (cast 0 <ptr TRowSet>)))
+                        <ptr TRowSet>))
+      (var state = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr GroupingSetsState>)))
+                         <ptr GroupingSetsState>))
+      (= state [0] (: (struct ((Sets sets) (Count count) (Keys keys) (View view) (ViewBytes 0)
+                               (Phase 0) (Emitted 0)))
+                      GroupingSetsState))
+      (return (cast state <ptr u8>))))
+
+  ;; Initializes the table of every set. `batch` is any rowset. False when a
+  ;; table cannot be initialized.
+  (fun qdb_grouping_sets_init ((var sets GroupingSetsState) (var batch <ref TRowSet>)) -> bool
+    (block
+      (var all = (field sets Sets))
+      (var i = 0)
+      (while (< i (field sets Count))
+        (block
+          (var aggregates = (field (index all i) Aggregate))
+          (if (! (call qdb_aggregate_init aggregates batch 6))
+            (block (return #f)))
+          (if (field (index all i) Empty)
+            (block
+              (var aggregate = (index aggregates 0))
+              (var table = (field aggregate Table))
+              (if (== (call (field aggregate Dispatch) (index table 0) batch (field aggregate Id) 7) 0)
+                (block (return #f)))
+              (call qdb_aggregate_observe aggregate)))
+          (= i (+ i 1))))
+      (return #t)))
+
+  ;; Folds `rows` into the sets aggregated from them: the groups of set `parent`,
+  ;; or a batch of the input when it is -1. False when a table fails.
+  (fun qdb_grouping_sets_fold
+       ((var states <ptr GroupingSetsState>) (var parent i64) (var rows <ref TRowSet>)) -> bool
+    (block
+      (var sets = (index states 0))
+      (var n = (field rows RowCount))
+      (if (== n 0)
+        (block (return #t)))
+      ;; The groups of a set come with its id column, the input without one.
+      (var skip = 0)
+      (if (>= parent 0)
+        (block (= skip 1)))
+      (var count = (- (field rows ColumnCount) skip))
+      (var view = (field sets View))
+      (var ids_at = (* (+ count 1) (call builtin::sizeof (cast 0 <ptr TColumn>))))
+      (var nulls_at = (+ ids_at (* n (call builtin::sizeof (cast 0 <ptr i32>)))))
+      (var mask_bytes = (call qdb_mask_bytes n))
+      (var bytes = (+ nulls_at mask_bytes))
+      (var columns = (field (index view 0) Columns))
+      (if (> bytes (field sets ViewBytes))
+        (block
+          (call qdb_free (cast columns <ptr i8>))
+          (= columns (cast (call qdb_alloc bytes) <ptr TColumn>))
+          (field_assign (index states 0) ViewBytes bytes)))
+      (var ids = (cast (+ (cast columns i64) ids_at) <ptr i32>))
+      (var nulls = (cast (+ (cast columns i64) nulls_at) <ptr u8>))
+      ;; All bits 0: every row NULL.
+      (var b = 0)
+      (while (< b mask_bytes)
+        (block
+          (= nulls [b] (: 0 u8))
+          (= b (+ b 1))))
+      (= view [0] rows)
+      (field_assign (index view 0) Columns columns)
+      (field_assign (index view 0) ColumnCount (+ count 1))
+      (field_assign (index columns 0) Data (cast ids <ptr i8>))
+      (field_assign (index columns 0) DataBitOffset (: 0 i32))
+      (field_assign (index columns 0) Mask (cast 0 <ptr u8>))
+      (field_assign (index columns 0) MaskBitOffset (: 0 i32))
+      (field_assign (index columns 0) Offsets (cast 0 <ptr i64>))
+      (field_assign (index columns 0) OffsetWidth (: 0 u8))
+      (field_assign (index columns 0) Dictionary (cast 0 <ptr StringDictionary>))
+      (var source = (field rows Columns))
+      (var all = (field sets Sets))
+      (var i = 0)
+      (while (< i (field sets Count))
+        (block
+          (var set = (index all i))
+          (if (== (field set Parent) parent)
+            (block
+              (var aggregates = (field set Aggregate))
+              (var id = (cast (field (index aggregates 0) Id) i32))
+              (var r = 0)
+              (while (< r n)
+                (block
+                  (= ids [r] id)
+                  (= r (+ r 1))))
+              (var grouped = (field set Grouped))
+              (var c = 0)
+              (while (< c count)
+                (block
+                  (= columns [(+ c 1)] (index source (+ c skip)))
+                  (if (&& (< c (field sets Keys)) (== (index grouped c) 0))
+                    (block
+                      (field_assign (index columns (+ c 1)) Mask nulls)
+                      (field_assign (index columns (+ c 1)) MaskBitOffset (: 0 i32))))
+                  (= c (+ c 1))))
+              ;; A fold leaves the output alone, so any rowset will do.
+              (if (< (call qdb_aggregate_execute (cast aggregates <ptr u8>) 0 view rows) 0)
+                (block (return #f)))))
+          (= i (+ i 1))))
+      (return #t)))
+
+  ;; Fills output with the groups of the next set and folds them into the sets
+  ;; aggregated from it.
+  (fun qdb_grouping_sets_emit ((var states <ptr GroupingSetsState>) (var output <ref TRowSet>)) -> i64
+    (block
+      (var sets = (index states 0))
+      (var all = (field sets Sets))
+      (var aggregates = (field (index all (field sets Emitted)) Aggregate))
+      (var id = (field (index aggregates 0) Id))
+      (var status = (call qdb_aggregate_execute
+                      (cast aggregates <ptr u8>) 0 (cast 0 <ptr TRowSet>) output))
+      (if (== status (call qdb_kernel_error))
+        (block (return status)))
+      (if (! (call qdb_grouping_sets_fold states id output))
+        (block (return (call qdb_kernel_error))))
+      (field_assign (index states 0) Emitted (+ (field sets Emitted) 1))
+      (if (< (+ (field sets Emitted) 1) (field sets Count))
+        (block (return (call qdb_kernel_has_output))))
+      ;; Its buffer grew with the largest set that was folded on.
+      (var view = (field sets View))
+      (call qdb_free (cast (field (index view 0) Columns) <ptr i8>))
+      (return (call qdb_kernel_finished))))
+
+  ;; Folds each batch of input 0 into the sets aggregated from the input; at its
+  ;; end emits the sets. A table operation that fails returns ERROR.
+  (fun qdb_grouping_sets_execute
+       ((var state <ptr u8>)
+        (var port i64)
+        (var input <ptr TRowSet>)
+        (var output <ref TRowSet>)) -> i64
+    (block
+      (var states = (cast state <ptr GroupingSetsState>))
+      (var sets = (index states 0))
+      (if (== port (call qdb_kernel_no_input))
+        (block
+          (if (== (field sets Phase) 2)
+            (block (return (call qdb_grouping_sets_emit states output))))
+          (return (call qdb_kernel_need_input 0))))
+      (if (== (field sets Phase) 0)
+        (block
+          (if (! (call qdb_grouping_sets_init sets output))
+            (block (return (call qdb_kernel_error))))
+          (field_assign (index states 0) Phase 1)))
+      (if (== (cast input i64) 0)
+        (block
+          (field_assign (index states 0) Phase 2)
+          (return (call qdb_grouping_sets_emit states output))))
+      (if (! (call qdb_grouping_sets_fold states -1 (index input 0)))
+        (block (return (call qdb_kernel_error))))
       (return (call qdb_kernel_need_input 0)))))

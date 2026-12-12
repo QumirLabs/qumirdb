@@ -1883,11 +1883,11 @@ llvm::json::Object CoreTypeJson(const NQumir::NAst::TTypePtr& type) {
 }
 
 // Kernel ABI layout for wasm32 or wasm64. wasm64 offsets match the native
-// layout (both use 8-byte pointers, so HashTableSize/PairBufferSize stay
-// valid here). wasm32 offsets use real 4-byte-pointer values, checked
-// against qumir's own TTypeTable::FieldOffset/SizeInBytes instead of hand
-// math. For example TRowSet stays 48 bytes even with 4-byte pointers,
-// because its i64 fields still need 8-byte alignment.
+// layout (both use 8-byte pointers, so PairBufferSize stays valid here).
+// wasm32 offsets use real 4-byte-pointer values, checked against qumir's own
+// TTypeTable::FieldOffset/SizeInBytes instead of hand math. For example TRowSet
+// stays 48 bytes even with 4-byte pointers, because its i64 fields still need
+// 8-byte alignment.
 llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
     if (heapBase <= 0) {
         heapBase = WasmSlot0;
@@ -1928,10 +1928,6 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
                 {"size", 16},
                 {"data", 0},
                 {"length", 8},
-            }},
-            {"hashTable", llvm::json::Object{
-                {"size", 256},
-                {"sizeOffset", 48},
             }},
             {"pairBuffer", llvm::json::Object{
                 {"size", 24},
@@ -1977,11 +1973,6 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
                 {"size", 16},
                 {"data", 0},
                 {"length", 8},
-            }},
-            // THashTable per modules/qumirdb.cpp; the runtime only reads Size.
-            {"hashTable", llvm::json::Object{
-                {"size", static_cast<int64_t>(NQdb::TKernelCompiler::HashTableSize)},
-                {"sizeOffset", 72},
             }},
             {"pairBuffer", llvm::json::Object{
                 {"size", static_cast<int64_t>(NQdb::TKernelCompiler::PairBufferSize)},
@@ -2341,76 +2332,29 @@ struct TExecPlanCodec {
             case NQdb::EExecPlanNodeKind::Aggregate: {
                 auto* aggregate = static_cast<const NQdb::TAggregateOperator*>(
                     node.Operator);
-                const auto* ref = FindKernel(
-                    Kernels, node.StageId, "aggregate");
+                const std::string stageKernel = aggregate->GroupingSets().empty() ? "aggregate" : "grouping-sets";
+                const auto* ref = FindKernel(Kernels, node.StageId, stageKernel);
                 if (!ref) {
-                    Unsupported = UnsupportedExec(
-                        "aggregate kernel was not generated");
+                    Unsupported = UnsupportedExec("aggregate kernel was not generated");
                     return;
                 }
-                auto* outputType = static_cast<const TStructType*>(
-                    node.OutputType);
-                // Grouping sets still drive the table from JS (AggregateTask).
+                // The browser keeps every aggregate in the swiss table; grouping
+                // sets have no useful estimate and start at the smallest one.
+                std::vector<int64_t> words;
                 if (aggregate->GroupingSets().empty()) {
-                    // The browser keeps every aggregate in the swiss table.
-                    AddKernelNode(
-                        node, "aggregate", AggregatePlanLabel(*aggregate), "aggregate kernel",
-                        NQdb::AggregateStageWords(
-                            {.InitialCapacity = EstimateAggregateInitialCapacity(*aggregate, 1)},
-                            ref->Kernel->AggStringMetadataBuffers),
-                        *outputType);
-                    return;
+                    words = NQdb::AggregateStageWords(
+                        {.InitialCapacity = EstimateAggregateInitialCapacity(*aggregate, 1)},
+                        ref->Kernel->AggStringMetadataBuffers);
+                } else {
+                    const NQdb::TAggregateTablePlan table{.InitialCapacity = 8};
+                    words = NQdb::GroupingSetsStageWords(
+                        aggregate->GroupingSets(), aggregate->GroupKeys().size(),
+                        table, ref->Kernel->AggStringMetadataBuffers,
+                        table, ref->Kernel->AggMergeStringMetadataBuffers);
                 }
-                if (EmbedWasm && !HasEntrypointAt(*ref, 1)) {
-                    Unsupported = UnsupportedExec(
-                        "aggregate kernel failed to compile to wasm");
-                    return;
-                }
-                const size_t keyCount = ref->Kernel->AggKeys.size();
-                llvm::json::Array output;
-                for (size_t i = 0; i < outputType->Fields.size(); ++i) {
-                    auto entry = CoreTypeJson(outputType->Fields[i].second);
-                    entry["name"] = BareColumnName(outputType->Fields[i].first);
-                    if (i < keyCount) {
-                        entry["nullable"] =
-                            ref->Kernel->AggKeys[i].IsNullable;
-                    } else if (
-                        i - keyCount < ref->Kernel->AggValues.size())
-                    {
-                        entry["nullable"] =
-                            ref->Kernel->AggValues[i - keyCount].IsNullable;
-                    }
-                    output.push_back(std::move(entry));
-                }
-                llvm::json::Object encoded{
-                    {"kind", "aggregate"},
-                    {"label", AggregatePlanLabel(*aggregate)},
-                    {"groupKeys", StringArray(aggregate->GroupKeys())},
-                    // aht_init needs a power-of-two capacity of at least 8;
-                    // grouping sets have no useful estimate, so start there.
-                    {"initialCapacity", int64_t{8}},
-                    {"entrypoints", EntrypointsJson(*ref)},
-                    {"keyCount", static_cast<int64_t>(keyCount)},
-                    {"output", std::move(output)},
-                };
-                if (OperatorInstrumentation) {
-                    llvm::json::Array buffers;
-                    for (const auto index : ref->Kernel->AggStringMetadataBuffers) {
-                        buffers.push_back(index);
-                    }
-                    encoded["instrumentationStringBuffers"] = std::move(buffers);
-                }
-                llvm::json::Array sets;
-                for (const auto& set : aggregate->GroupingSets()) {
-                    llvm::json::Array item;
-                    for (const auto index : set) {
-                        item.push_back(static_cast<int64_t>(index));
-                    }
-                    sets.push_back(std::move(item));
-                }
-                encoded["groupingSets"] = std::move(sets);
-                encoded["groupKeyCount"] = static_cast<int64_t>(aggregate->GroupKeys().size());
-                AddNode(node, std::move(encoded));
+                const auto& output = *static_cast<const TStructType*>(node.OutputType);
+                AddKernelNode(
+                    node, stageKernel, AggregatePlanLabel(*aggregate), "aggregate kernel", words, output);
                 return;
             }
             case NQdb::EExecPlanNodeKind::Join: {

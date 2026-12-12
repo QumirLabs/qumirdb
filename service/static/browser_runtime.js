@@ -1941,197 +1941,6 @@ function drainMaterializedBatch(
   return batch;
 }
 
-// Drive the table of a grouping-sets aggregate: aggregate_dispatch updates the
-// hash table; aggregate_finalize owns measure/finalize/output buffer allocation
-// and writes a complete TRowSet in linear memory. A plain aggregate is a kernel
-// stage (KernelTask).
-function createAggregateState(kernel, layout, stage, instrumentation = null) {
-  const dispatch = kernelExport(kernel, stage, 'aggregate_dispatch');
-  const finishRowSet = kernelExport(kernel, stage, 'aggregate_finalize');
-
-  const arena = kernel.holder.arena; // qdb_alloc draws from the shared bump pointer
-
-  const output = stage.output;
-
-  // Browser execution contracts the native physical lanes into one semantic
-  // aggregate, so the exported capacity is sized for one complete hash table.
-  // aht_init requires a power-of-two capacity of at least 8: SwissTable groups
-  // are 8 slots wide. Mirrors TAggregateProcessor on the native side.
-  const requestedCapacity = Number.isSafeInteger(stage.initialCapacity)
-      && stage.initialCapacity >= 8
-    ? stage.initialCapacity
-    : 8;
-  let initialCapacity = 8;
-  while (initialCapacity < requestedCapacity) initialCapacity *= 2;
-
-  // init(ht, capacity)
-  const ht = arena.alloc(layout.hashTable.size, 8);
-  new Uint8Array(arena.memory.buffer, ht, layout.hashTable.size).fill(0);
-  if (dispatch(toWasmPtr(ht), toWasmPtr(0), BigInt(initialCapacity), 0n) === 0n) {
-    arena.free(ht);
-    throw new Error('aggregate initialization failed');
-  }
-
-  instrumentation?.hash(ht, 0, false);
-  return {
-    instrumentation,
-    kernel,
-    layout,
-    stage,
-    dispatch,
-    finishRowSet,
-    arena,
-    ht,
-    output,
-    finished: false,
-  };
-}
-
-function ensureGroupingSetScratch(state, rowCount) {
-  const arena = state.arena;
-  const idBytes = Math.max(rowCount, 1) * 4;
-  if (!state.groupingSetIdPtr || state.groupingSetIdCap < idBytes) {
-    if (state.groupingSetIdPtr) arena.free(state.groupingSetIdPtr);
-    state.groupingSetIdPtr = arena.alloc(idBytes, 4);
-    state.groupingSetIdCap = idBytes;
-  }
-  const maskBytes = Math.max((rowCount + 7) >> 3, 1);
-  if (!state.groupingNullMaskPtr || state.groupingNullMaskCap < maskBytes) {
-    if (state.groupingNullMaskPtr) arena.free(state.groupingNullMaskPtr);
-    state.groupingNullMaskPtr = arena.alloc(maskBytes, 1);
-    state.groupingNullMaskCap = maskBytes;
-  }
-  new Uint8Array(
-    arena.memory.buffer,
-    state.groupingNullMaskPtr,
-    maskBytes).fill(0);
-}
-
-function writeGroupingSetIds(state, rowCount, setIndex) {
-  const ids = new Int32Array(
-    state.arena.memory.buffer,
-    state.groupingSetIdPtr,
-    Math.max(rowCount, 1));
-  ids.fill(Number(setIndex));
-}
-
-function makeGroupingSetRowSet(state, baseRowsetPtr, set, setIndex) {
-  const { arena, layout } = state;
-  let dv = arena.view();
-  const rowLayout = layout.rowset;
-  const colLayout = layout.column;
-  const baseColumns = readPointer(dv, baseRowsetPtr + rowLayout.columns);
-  const baseColumnCount = Number(
-    dv.getBigInt64(baseRowsetPtr + rowLayout.columnCount, true));
-  const rowCount = Number(
-    dv.getBigInt64(baseRowsetPtr + rowLayout.rowCount, true));
-  const selectionPtr = readPointer(dv, baseRowsetPtr + rowLayout.selection);
-
-  ensureGroupingSetScratch(state, rowCount);
-  writeGroupingSetIds(state, rowCount, setIndex);
-
-  const columnCount = baseColumnCount + 1;
-  const columnsBase = arena.alloc(Math.max(columnCount, 1) * colLayout.size, 8);
-  const rowsetPtr = arena.alloc(rowLayout.size, 8);
-  dv = arena.view();
-  const bytes = arena.bytes();
-  new Uint8Array(arena.memory.buffer, columnsBase, columnCount * colLayout.size).fill(0);
-  new Uint8Array(arena.memory.buffer, rowsetPtr, rowLayout.size).fill(0);
-
-  writePointer(dv, columnsBase + colLayout.data, state.groupingSetIdPtr);
-  const included = new Set((set || []).map(Number));
-  const groupKeyCount = Number(state.stage.groupKeyCount || 0);
-  for (let c = 0; c < baseColumnCount; ++c) {
-    const src = baseColumns + c * colLayout.size;
-    const dst = columnsBase + (c + 1) * colLayout.size;
-    bytes.copyWithin(dst, src, src + colLayout.size);
-    if (c < groupKeyCount && !included.has(c)) {
-      writePointer(dv, dst + colLayout.mask, state.groupingNullMaskPtr);
-    }
-  }
-
-  writePointer(dv, rowsetPtr + rowLayout.columns, columnsBase);
-  dv.setBigInt64(rowsetPtr + rowLayout.columnCount, BigInt(columnCount), true);
-  dv.setBigInt64(rowsetPtr + rowLayout.rowCount, BigInt(rowCount), true);
-  if (selectionPtr) {
-    writePointer(dv, rowsetPtr + rowLayout.selection, selectionPtr);
-  }
-  return { rowsetPtr, columnsBase };
-}
-
-function freeGroupingSetRowSet(state, view) {
-  if (!view) return;
-  state.arena.free(view.columnsBase);
-  state.arena.free(view.rowsetPtr);
-}
-
-function updateGroupingSetsAggregateState(state, rowSet) {
-  if (state.finished) {
-    throw new Error('aggregate state is already finalized');
-  }
-  const { batch, selection } = rowSet;
-  const wasm = wasmRowSetForSelection(batch, selection);
-  let baseRowsetPtr;
-  let marshalledPtr = 0;
-  if (wasm) {
-    baseRowsetPtr = wasm.rowsetPtr;
-  } else {
-    const marshalled = marshalRowSet(
-      state.arena, state.layout, batch.columns, batch.rowCount, false, selection);
-    baseRowsetPtr = marshalled.rowsetPtr;
-    marshalledPtr = marshalled.rowsetPtr;
-  }
-
-  try {
-    const sets = state.stage.groupingSets || [];
-    for (let si = 0; si < sets.length; ++si) {
-      const view = makeGroupingSetRowSet(state, baseRowsetPtr, sets[si], si);
-      try {
-        if (state.dispatch(
-            toWasmPtr(state.ht), toWasmPtr(view.rowsetPtr), 0n, 1n) < 0n) {
-          throw new Error('aggregate update failed');
-        }
-      } finally {
-        freeGroupingSetRowSet(state, view);
-      }
-    }
-  } finally {
-    if (marshalledPtr) {
-      freeMarshalledRowSet(state.arena, state.layout, marshalledPtr);
-    }
-  }
-}
-
-function finishAggregateState(state, asWasm = false) {
-  if (state.finished) {
-    throw new Error('aggregate state is already finalized');
-  }
-  state.finished = true;
-  const {
-    layout,
-    finishRowSet,
-    arena,
-    ht,
-    output,
-  } = state;
-
-  const expectedSize = Number(
-    arena.view().getBigInt64(ht + layout.hashTable.sizeOffset, true));
-  const rowsetPtr = arena.alloc(layout.rowset.size, 8);
-  new Uint8Array(arena.memory.buffer, rowsetPtr, layout.rowset.size).fill(0);
-  const finalized = Number(finishRowSet(toWasmPtr(ht), toWasmPtr(rowsetPtr)));
-  if (finalized !== expectedSize) {
-    throw new Error('aggregate finalize returned an unexpected row count');
-  }
-  if (asWasm) {
-    return makeWasmOwnedBatch(state, rowsetPtr, output);
-  }
-  const batch = materializeWasmRowSet(arena, layout, output, rowsetPtr);
-  destroyKernelOwnedRowSet(state, rowsetPtr);
-  delete batch.wasm;
-  return batch;
-}
-
 const BROWSER_JOIN_OUTPUT_BATCH_ROWS = 4096;
 
 const CrossJoinOp = Object.freeze({
@@ -2525,12 +2334,6 @@ function connect(src, dst, connection = new OneToOneConnection(1)) {
   return edge;
 }
 
-function assertStreamingWasmEdge(edge) {
-  if (edge.connection.kind !== ConnectionKind.OneToOne || edge.connection.capacity !== 1) {
-    throw new Error('streaming wasm rowsets require a one-slot one-to-one edge');
-  }
-}
-
 function canConsumeWasmOutput(task) {
   if (!task) {
     return false;
@@ -2540,7 +2343,6 @@ function canConsumeWasmOutput(task) {
   }
   const kind = task.stage?.kind;
   return kind === 'kernel' ||
-    kind === 'aggregate' ||
     kind === 'limit' ||
     kind === 'cte-producer' ||
     kind === 'union-all' ||
@@ -3016,71 +2818,6 @@ class CteConsumerTask {
   }
 }
 
-class AggregateTask {
-  constructor(stage, layout, shared) {
-    this.stage = stage;
-    this.layout = layout;
-    this.shared = shared;
-    this.kernel = null;
-    this.state = null;
-    this.pending = null;
-    this.done = false;
-    this.rows = 0;
-  }
-
-  async execute() {
-    if (this.done) return TaskResult.FINISHED;
-    const input = this.node.inbound[0].connection;
-    const output = this.node.outbound[0].connection;
-
-    if (this.pending) {
-      if (!output.canPush()) return TaskResult.BLOCKED_OUTPUT;
-      output.push({ batch: this.pending, selection: null });
-      output.finish();
-      this.pending = null;
-      this.done = true;
-      return TaskResult.FINISHED;
-    }
-
-    const fetched = input.fetch();
-    if (fetched.result === FetchResult.NO_DATA) return TaskResult.NEED_DATA;
-    if (fetched.result === FetchResult.FINISHED) {
-      if (!this.state) {
-        if (!this.kernel) {
-          this.kernel = await instantiateKernel(
-            stageEntrypoint(this.stage, 'aggregate_dispatch'), this.shared);
-        }
-        this.state = createAggregateState(this.kernel, this.layout, this.stage, this.instrumentation);
-      }
-      this.pending = finishAggregateState(
-        this.state, downstreamConsumesWasm(this.node));
-      return this.execute();
-    }
-
-    if (!this.kernel) {
-      this.kernel = await instantiateKernel(
-        stageEntrypoint(this.stage, 'aggregate_dispatch'), this.shared);
-      this.state = createAggregateState(this.kernel, this.layout, this.stage, this.instrumentation);
-    }
-    if (fetched.rowSet.batch.wasm && !fetched.rowSet.batch.wasm.pinned) {
-      assertStreamingWasmEdge(this.node.inbound[0]);
-    }
-    try {
-      updateGroupingSetsAggregateState(this.state, fetched.rowSet);
-      this.instrumentation?.hash(this.state.ht, 0, false);
-      this.rows += fetched.rowSet.batch.rowCount;
-    } finally {
-      releaseWasmRowSet(fetched.rowSet);
-    }
-    return TaskResult.OK;
-  }
-
-  destroy() {
-    releaseWasmBatch(this.pending);
-    this.pending = null;
-  }
-}
-
 // Nested-loop join without equi-keys, as TCrossJoinProcessor: buffers the
 // right input, then streams left batches through xj_dispatch, which emits
 // row-id pairs as the compiled join type requires; jt_materialize gathers the
@@ -3302,22 +3039,12 @@ function makeNode(task, label) {
   return node;
 }
 
-function aggregateLabel(stage) {
-  const keys = Array.isArray(stage.groupKeys) && stage.groupKeys.length > 0
-    ? ` keys=[${stage.groupKeys.join(', ')}]`
-    : '';
-  return `aggregate${keys}`;
-}
-
 function stageLabel(stage) {
   if (typeof stage.label === 'string' && stage.label.length > 0) {
     return stage.label;
   }
   if (stage.kind === 'source') {
     return `source ${stage.table || '?'}`;
-  }
-  if (stage.kind === 'aggregate') {
-    return aggregateLabel(stage);
   }
   if (stage.kind === 'union-all') {
     return 'union-all';
@@ -3345,9 +3072,6 @@ function taskNodeForStage(stage, layout, readSourceBatches, onProgress, shared) 
   }
   if (stage.kind === 'kernel') {
     return makeNode(new KernelTask(stage, layout, shared), stageLabel(stage));
-  }
-  if (stage.kind === 'aggregate') {
-    return makeNode(new AggregateTask(stage, layout, shared), stageLabel(stage));
   }
   if (stage.kind === 'union-all') {
     return makeNode(new UnionAllTask(stage), stageLabel(stage));
@@ -3382,10 +3106,6 @@ class OperatorInstrumentation {
     // whether the table is in the row layout, and that layout's rebuilds and
     // the swiss slots it moved from.
     this.scratch = shared.arena.alloc(48, 8);
-    this.stringBuffers = shared.arena.alloc(Math.max(stage.instrumentationStringBuffers?.length || 0, 1) * 8, 8);
-    const view = shared.arena.view();
-    (stage.instrumentationStringBuffers || []).forEach((index, i) =>
-      view.setBigInt64(this.stringBuffers + i * 8, BigInt(index), true));
     this.inputs = [];
     this.rowsOut = 0;
     this.bytesOut = 0;
@@ -3481,8 +3201,7 @@ class OperatorInstrumentation {
     this.retainedBytes = 0;
   }
 
-  hash(table, side, join, stringBuffers = this.stringBuffers,
-      stringCount = this.stage.instrumentationStringBuffers?.length || 0) {
+  hash(table, side, join, stringBuffers, stringCount) {
     this.hasBuildMemory = true;
     this.kernels.hash(toWasmPtr(table), join ? 1n : 0n,
       toWasmPtr(stringBuffers), BigInt(stringCount), toWasmPtr(this.scratch));
@@ -3554,7 +3273,6 @@ class OperatorInstrumentation {
   }
 
   destroy() {
-    this.shared.arena.free(this.stringBuffers);
     this.shared.arena.free(this.scratch);
   }
 }

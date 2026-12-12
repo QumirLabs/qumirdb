@@ -8,6 +8,7 @@
 #include <functional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -41,9 +42,12 @@ struct TFusedProgram {
 };
 
 // Merges kernels into one program: identical decls shared, conflicting
-// query-private decls prefixed __qdb_k<i>_ (rename propagated to callers).
-// Reusable helpers with identical bodies keep their canonical names.
-TFusedProgram BuildFusedProgram(std::span<TGeneratedKernel* const> uniqueKernels);
+// query-private decls prefixed <prefix><i>_ (rename propagated to callers).
+// Reusable helpers with identical bodies keep their canonical names. A kernel
+// fused from programs uses its own prefix, so the query's fusion of it cannot
+// produce one of its names.
+TFusedProgram BuildFusedProgram(
+    std::span<TGeneratedKernel* const> uniqueKernels, std::string_view prefix = "__qdb_k");
 
 // For a native backend: the definitions of `aot` in `program`, a fused program, become
 // extern declarations, so its kernels call the bodies the binary carries.

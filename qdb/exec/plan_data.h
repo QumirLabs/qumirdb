@@ -9,6 +9,8 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <numeric>
 #include <optional>
 #include <vector>
 
@@ -268,6 +270,52 @@ inline std::vector<int64_t> AggregateStageWords(
         static_cast<int64_t>(stringBuffers.size()),
     };
     words.insert(words.end(), stringBuffers.begin(), stringBuffers.end());
+    return words;
+}
+
+// The words of a grouping-sets stage (kernel/state/aggregate.oz) whose sets
+// list their columns among the first `keys`. The sets go out by descending
+// size; a set folds the groups of its smallest superset that goes out before
+// it, the smallest-parent rule, or else the input rows with `plan`.
+inline std::vector<int64_t> GroupingSetsStageWords(
+    const std::vector<std::vector<size_t>>& sets,
+    size_t keys,
+    const TAggregateTablePlan& plan,
+    const std::vector<int64_t>& stringBuffers,
+    const TAggregateTablePlan& mergePlan,
+    const std::vector<int64_t>& mergeStringBuffers)
+{
+    std::vector<size_t> order(sets.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::ranges::stable_sort(order, std::ranges::greater{}, [&](size_t set) { return sets[set].size(); });
+    auto sorted = sets;
+    for (auto& columns : sorted) {
+        std::ranges::sort(columns);
+    }
+    const auto input = AggregateStageWords(plan, stringBuffers);
+    const auto merge = AggregateStageWords(mergePlan, mergeStringBuffers);
+    std::vector<int64_t> words{
+        static_cast<int64_t>(sets.size()), static_cast<int64_t>(keys), static_cast<int64_t>(input.size())};
+    for (size_t i = 0; i < order.size(); ++i) {
+        const size_t set = order[i];
+        std::optional<size_t> parent;
+        for (size_t j = 0; j < i; ++j) {
+            const size_t candidate = order[j];
+            if (std::ranges::includes(sorted[candidate], sorted[set])
+                && (!parent || sets[candidate].size() < sets[*parent].size()))
+            {
+                parent = candidate;
+            }
+        }
+        words.push_back(static_cast<int64_t>(set));
+        words.push_back(parent ? static_cast<int64_t>(*parent) : -1);
+        words.push_back(static_cast<int64_t>(sets[set].size()));
+        for (size_t key = 0; key < keys; ++key) {
+            words.push_back(std::ranges::find(sets[set], key) != sets[set].end() ? 1 : 0);
+        }
+    }
+    words.insert(words.end(), input.begin(), input.end());
+    words.insert(words.end(), merge.begin(), merge.end());
     return words;
 }
 

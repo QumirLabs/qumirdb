@@ -3,6 +3,7 @@
 #include <qdb/kernel/builder.h>
 #include <qdb/kernel/column_value.h>
 #include <qdb/kernel/finalize.h>
+#include <qdb/kernel/finalize_fused.h>
 #include <qdb/plan/clone_expr.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
@@ -28,6 +29,7 @@
 #include <qumir/parser/core/printer.h>
 
 #include <algorithm>
+#include <array>
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
@@ -258,7 +260,7 @@ constexpr const char* CacheSchemaVersion = "v1";
 // qumirdb.oz gains qdb_rowset_free, which fails on a rowset with taken inputs (qdb_kernel_fail).
 // state/join.oz drives the hash join; join_mark.oz goes.
 // qumirdb.oz gains qdb_alloc_zeroed, which replaces the zeroing allocators of project.oz and join.oz.
-// state/aggregate.oz runs the plain aggregate stage over its table program.
+// state/aggregate.oz runs the plain and grouping-sets aggregates over their table programs.
 constexpr const char* KernelLibVersion = "89";
 } // namespace
 
@@ -2412,8 +2414,8 @@ TGeneratedKernel TKernelCompiler::CompileSumRuns(const NKernel::TOperatorKernelS
     return kernel;
 }
 
-TAggregateKernels TKernelCompiler::CompileAggregate(
-    const NKernel::TOperatorKernelSpec& spec)
+TKernelCompiler::TAggregateProgram TKernelCompiler::BuildAggregateProgram(
+    const NKernel::TOperatorKernelSpec& spec, const std::string& stage)
 {
     auto& types = *Types_;
     if (spec.Kind != NKernel::EOperatorKernelKind::UnaryBlocking ||
@@ -2452,7 +2454,10 @@ TAggregateKernels TKernelCompiler::CompileAggregate(
 
     if (Diagnostics_) {
         *Diagnostics_ << "\n========== KERNEL SPEC ==========\n";
-        NKernel::PrintKernelSpec(*Diagnostics_, spec);
+        auto printed = spec;
+        printed.Entrypoints[0].Name = stage + "_create";
+        printed.Entrypoints[1].Name = stage + "_execute";
+        NKernel::PrintKernelSpec(*Diagnostics_, printed);
         *Diagnostics_ << "=================================\n";
     }
 
@@ -2565,10 +2570,6 @@ TAggregateKernels TKernelCompiler::CompileAggregate(
         throw NQumir::TError(
             "CompileAggregate: " + program.error().ToString());
     }
-    auto& stmts = TMaybeNode<TBlockExpr>(*program).Cast()->Stmts;
-    AppendKernelLibrary(*Annotation_.Modules, stmts, "state", "aggregate.oz", "CompileAggregate", true);
-    AppendStageEntries(types, stmts, "aggregate",
-        {FunctionSlot("aggregate_dispatch"), FunctionSlot("aggregate_finalize")});
 
     TAggregateKernelMeta kernels;
     kernels.NumAggs = funcs.size();
@@ -2596,40 +2597,80 @@ TAggregateKernels TKernelCompiler::CompileAggregate(
         });
     }
 
-    const size_t sinkBefore = Sink_ ? Sink_->size() : 0;
-    PrintKernelAst(Diagnostics_, "aggregate", *program);
-    // The partial and grouping-sets aggregates still drive the table from the
-    // host, through entries 2 and 3 (BindAggregateKernels).
+    return {.Ast = std::move(*program), .Meta = std::move(kernels)};
+}
+
+TAggregateKernels TKernelCompiler::CompileAggregate(
+    const NKernel::TOperatorKernelSpec& spec)
+{
+    using namespace NQumir::NAst;
+    auto [program, kernels] = BuildAggregateProgram(spec, "aggregate");
+    auto& stmts = TMaybeNode<TBlockExpr>(program).Cast()->Stmts;
+    AppendKernelLibrary(*Annotation_.Modules, stmts, "state", "aggregate.oz", "CompileAggregate", true);
+    AppendStageEntries(*Types_, stmts, "aggregate",
+        {FunctionSlot("aggregate_dispatch"), FunctionSlot("aggregate_finalize")});
+
+    PrintKernelAst(Diagnostics_, "aggregate", program);
+    // The partial aggregate still drives the table from the host, through
+    // entries 2 and 3 (BindAggregateKernels).
     auto kernel = EmitKernel(
         "aggregate",
         {"aggregate_create", "aggregate_execute", "aggregate_dispatch", "aggregate_finalize"},
-        std::move(*program));
+        std::move(program));
     FinishKernelDiagnostics(Diagnostics_);
-
     if (Sink_) {
-        // Preserve output-layout metadata alongside the generated kernel.
-        std::vector<TGeneratedKernel::TAggKeyMeta> keyMeta;
-        keyMeta.reserve(kernels.OutputKeys.size());
-        for (const auto& outputKey : kernels.OutputKeys) {
-            keyMeta.push_back({
-                .IsString = outputKey.Kind == EAggregateOutputKeyKind::String,
-                .IsNullable = outputKey.IsNullable,
-            });
-        }
-        std::vector<TGeneratedKernel::TAggValueMeta> valueMeta;
-        valueMeta.reserve(kernels.OutputAggs.size());
-        for (const auto& outputAgg : kernels.OutputAggs) {
-            valueMeta.push_back({.IsNullable = outputAgg.IsNullable});
-        }
-        for (size_t i = sinkBefore; i < Sink_->size(); ++i) {
-            (*Sink_)[i].AggStringMetadataBuffers = kernels.StringMetadataBuffers;
-            (*Sink_)[i].AggKeys = keyMeta;
-            (*Sink_)[i].AggValues = valueMeta;
-        }
+        (*Sink_)[kernel.Index].AggStringMetadataBuffers = kernels.StringMetadataBuffers;
     }
 
     kernels.Kernel = kernel.Index;
     return BindAggregateKernels(kernel.Slot, std::move(kernels));
+}
+
+TGroupingSetsKernels TKernelCompiler::CompileGroupingSetsAggregate(
+    const NKernel::TOperatorKernelSpec& spec,
+    const NKernel::TOperatorKernelSpec& mergeSpec)
+{
+    using namespace NQumir::NAst;
+    auto sets = BuildAggregateProgram(spec, "grouping_sets");
+    auto merge = BuildAggregateProgram(mergeSpec, "grouping_sets");
+    // Both programs name their table operations alike, so the fusion renames
+    // those of the merge, with a prefix the query's fusion does not use.
+    std::array programs{
+        TGeneratedKernel{
+            .Name = "aggregate",
+            .Entrypoints = {"aggregate_dispatch", "aggregate_finalize"},
+            .Ast = std::move(sets.Ast),
+        },
+        TGeneratedKernel{
+            .Name = "aggregate.merge",
+            .Entrypoints = {"aggregate_dispatch", "aggregate_finalize"},
+            .Ast = std::move(merge.Ast),
+        },
+    };
+    const std::array kernels{&programs[0], &programs[1]};
+    auto fused = BuildFusedProgram(kernels, "__qdb_gs");
+    auto& stmts = TMaybeNode<TBlockExpr>(fused.Program).Cast()->Stmts;
+    AppendKernelLibrary(
+        *Annotation_.Modules, stmts, "state", "aggregate.oz", "CompileGroupingSetsAggregate", true);
+    const auto& setsTable = fused.UniqueEntrypoints[0];
+    const auto& mergeTable = fused.UniqueEntrypoints[1];
+    AppendStageEntries(*Types_, stmts, "grouping_sets", {
+        FunctionSlot(setsTable[0]), FunctionSlot(setsTable[1]),
+        FunctionSlot(mergeTable[0]), FunctionSlot(mergeTable[1])});
+
+    PrintKernelAst(Diagnostics_, "grouping-sets", fused.Program);
+    auto kernel = EmitKernel(
+        "grouping-sets", {"grouping_sets_create", "grouping_sets_execute"}, std::move(fused.Program));
+    FinishKernelDiagnostics(Diagnostics_);
+    if (Sink_) {
+        auto& generated = (*Sink_)[kernel.Index];
+        generated.AggStringMetadataBuffers = sets.Meta.StringMetadataBuffers;
+        generated.AggMergeStringMetadataBuffers = merge.Meta.StringMetadataBuffers;
+    }
+
+    sets.Meta.Kernel = kernel.Index;
+    merge.Meta.Kernel = kernel.Index;
+    return {.Sets = std::move(sets.Meta), .Merge = std::move(merge.Meta), .Slot = kernel.Slot};
 }
 
 TAggregateKernels BindAggregateKernels(

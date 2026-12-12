@@ -234,6 +234,15 @@ TAggregateKernels BindAggregateKernels(
     std::shared_ptr<TKernelSlot> slot,
     TAggregateKernelMeta meta);
 
+// The two aggregate programs of a grouping-sets kernel: Sets aggregates the
+// input rows of a set, Merge folds the groups of its superset. Both carry the
+// kernel's index.
+struct TGroupingSetsKernels {
+    TAggregateKernelMeta Sets;
+    TAggregateKernelMeta Merge;
+    std::shared_ptr<TKernelSlot> Slot;
+};
+
 // jt_materialize(pairs, leftStore, rightStore, streamLeft, streamRight,
 //                start, limit, out) -> i64.
 // Materializes up to `limit` pairs starting at `start` into a complete output
@@ -524,6 +533,14 @@ public:
     TAggregateKernels CompileAggregate(
         const NKernel::TOperatorKernelSpec& spec);
 
+    // Compiles a grouping-sets stage (kernel/state/aggregate.oz) from the
+    // aggregates of a set's input rows (`spec`) and of its superset's groups
+    // (`mergeSpec`). Entries 0 and 1 follow TKernelCreateFn and
+    // TKernelExecuteFn.
+    TGroupingSetsKernels CompileGroupingSetsAggregate(
+        const NKernel::TOperatorKernelSpec& spec,
+        const NKernel::TOperatorKernelSpec& mergeSpec);
+
     TGeneratedKernel CompileSumRuns(const NKernel::TOperatorKernelSpec& spec);
 
     // Compiles the symmetric hash join kernels described by `spec`.
@@ -578,6 +595,15 @@ private:
 
     // Emits the instrumentation kernel; CompileInstrumentation returns its slot.
     TGeneratedKernel EmitInstrumentation();
+
+    // The table program of an aggregate, without stage entries: aggregate_dispatch
+    // and aggregate_finalize. `stage` prefixes the entries the printed spec names.
+    struct TAggregateProgram {
+        NQumir::NAst::TExprPtr Ast;
+        TAggregateKernelMeta Meta;
+    };
+    TAggregateProgram BuildAggregateProgram(
+        const NKernel::TOperatorKernelSpec& spec, const std::string& stage);
 
     // Wrap a freshly built kernel program: create its slot, append to Sink_,
     // and (if BindNow_) finalize it immediately. Returns the emitted kernel

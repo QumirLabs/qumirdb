@@ -177,9 +177,7 @@ groups. The executor has no group estimate per set, so the key count stands in
 for the size: the parent is the superset with the fewest keys, and of equal ones
 the first in SQL order. `ROLLUP(a, b, c)` thus reads each input row once rather
 than four times. The groups a set folds are partial states, so it folds them with
-a second kernel, as the combine stage does: COUNT states merge with SUM. The
-browser runtime keeps all sets in one table that reads every input row once per
-set.
+a second program, as the combine stage does: COUNT states merge with SUM.
 
 ## Hash table
 
