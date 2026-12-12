@@ -2420,16 +2420,6 @@ struct TExecPlanCodec {
                         std::string(JoinTypeName(join->JoinType())));
                     return;
                 }
-                const auto* ref = FindKernel(Kernels, node.StageId, "join");
-                if (!ref) {
-                    Unsupported = UnsupportedExec("join kernel was not generated");
-                    return;
-                }
-                if (EmbedWasm && !HasEntrypointAt(*ref, 1)) {
-                    Unsupported = UnsupportedExec(
-                        "join kernel failed to compile to wasm");
-                    return;
-                }
                 auto* left = static_cast<const TStructType*>(
                     Input(node, 0).OutputType);
                 auto* right = static_cast<const TStructType*>(
@@ -2445,25 +2435,10 @@ struct TExecPlanCodec {
                     kernels.LeftKeyColumns.push_back(field.LeftColumnIndex);
                     kernels.RightKeyColumns.push_back(field.RightColumnIndex);
                 }
-                llvm::json::Array words;
-                for (const auto word : NQdb::JoinStageWords(
-                         kernels, join->JoinType(), ChooseJoinBuildSide(*join, BrowserJoinTable)))
-                {
-                    words.push_back(word);
-                }
-                llvm::json::Object encoded{
-                    {"kind", "kernel"},
-                    {"label", JoinPlanLabel(*join)},
-                    {"entrypoints", EntrypointsJson(*ref, {{"create", 0}, {"execute", 1}})},
-                    {"words", std::move(words)},
-                    {"output", StructColumnsJson(
-                        *static_cast<const TStructType*>(node.OutputType))},
-                };
-                auto regexes = RegexesJson(*ref);
-                if (!regexes.empty()) {
-                    encoded["regexes"] = std::move(regexes);
-                }
-                AddNode(node, std::move(encoded));
+                AddKernelNode(
+                    node, "join", JoinPlanLabel(*join), "join kernel",
+                    NQdb::JoinStageWords(kernels, join->JoinType(), ChooseJoinBuildSide(*join, BrowserJoinTable)),
+                    *static_cast<const TStructType*>(node.OutputType));
                 return;
             }
             case NQdb::EExecPlanNodeKind::CrossJoin: {
