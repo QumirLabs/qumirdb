@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <qdb/exec/kernel_rowset.h>
 #include <qdb/io/io.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/spec.h>
@@ -493,6 +494,39 @@ TEST_P(FilterKernelTask, AnswersTheCallWithoutInputWithNeedInput) {
         1, state, KernelNoInput, static_cast<TRowSet*>(nullptr), &output), KernelNeedInput);
     EXPECT_EQ(output.RowCount, 0);
     EXPECT_EQ(output.Private, nullptr);
+}
+
+// Create decodes the words once: execute narrows by them after the host's words
+// change.
+TEST_P(FilterKernelTask, DecodesItsWordsOnceAtCreate) {
+    auto kernel = Compile();
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
+    TStringArena strings;
+    std::vector<int64_t> words = {1, 1};
+    const TKernelParams params{.Strings = &strings, .Words = words.data()};
+    auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
+    words[0] = -1;
+    words[1] = 0;
+    std::vector<int64_t> values = {0, 2, 3};
+    std::vector<int64_t> other = {7, 8, 9};
+    TColumn columns[] = {
+        {.Data = reinterpret_cast<char*>(values.data())},
+        {.Data = reinterpret_cast<char*>(other.data())},
+    };
+    int released = 0;
+    TRowSet input{.Columns = columns, .ColumnCount = 2, .RowCount = 3,
+        .Destroy = CountRelease, .Private = &released, .RefCount = 1};
+    TRowSet output = {};
+
+    EXPECT_EQ(kernel.Slot->Call<TKernelExecuteFn>(1, state, int64_t{0}, &input, &output),
+        KernelNeedInput);
+    ASSERT_EQ(output.ColumnCount, 1);
+    EXPECT_EQ(output.Columns[0].Data, columns[1].Data);
+    Release(&input);
+    EXPECT_EQ(released, 0);
+    DestroyKernelOwnedRowSet(&output);
+    EXPECT_EQ(released, 1);
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, FilterKernelTask, testing::Values(

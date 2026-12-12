@@ -15,19 +15,34 @@
   ;; and a selection of its own. Its owner record holds the selection, the
   ;; narrowed columns and the input it takes (qdb_rowset_take).
 
-  ;; The state: the params and the query's entry point, which fills the
-  ;; selection of a batch.
+  ;; The state: the params, the query's entry point, which fills the selection
+  ;; of a batch, and the words decoded once: the count of kept columns (-1 for
+  ;; all) and their indices.
   (type FilterState <struct
     (Params <ptr KernelParams>)
-    (Entry <fnptr void (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>>)>)>)
+    (Entry <fnptr void (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>>)>)
+    (Kept i64)
+    (Indices <ptr i64>)>)
 
   (fun qdb_filter_create
        ((var params <ptr KernelParams>)
         (var entry <fnptr void (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>>)>)) -> <ptr u8>
     (block
+      (var words = (field (index params 0) Words))
+      (var kept = (index words 0))
+      (var indices = (cast 0 <ptr i64>))
+      (if (> kept 0)
+        (block
+          (= indices (cast (call qdb_alloc (* kept 8)) <ptr i64>))
+          (var i = 0)
+          (while (< i kept)
+            (block
+              (= indices [i] (index words (+ i 1)))
+              (= i (+ i 1))))))
       (var state = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr FilterState>)))
                          <ptr FilterState>))
-      (= state [0] (: (struct ((Params params) (Entry entry))) FilterState))
+      (= state [0]
+        (: (struct ((Params params) (Entry entry) (Kept kept) (Indices indices))) FilterState))
       (return (cast state <ptr u8>))))
 
   ;; Fills output with a view over each batch of input 0, runs the entry point
@@ -51,8 +66,7 @@
       (var filters = (cast state <ptr FilterState>))
       (var filter = (index filters 0))
       (var params = (field filter Params))
-      (var words = (field (index params 0) Words))
-      (var kept = (index words 0))
+      (var kept = (field filter Kept))
       (var buffers = 1)
       (if (>= kept 0)
         (block (= buffers 2)))
@@ -67,10 +81,11 @@
           (var narrowed =
             (cast (call qdb_alloc (* (+ kept 1) (call builtin::sizeof (cast 0 <ptr TColumn>))))
                   <ptr TColumn>))
+          (var indices = (field filter Indices))
           (var i = 0)
           (while (< i kept)
             (block
-              (= narrowed [i] (index columns (index words (+ i 1))))
+              (= narrowed [i] (index columns (index indices i)))
               (= i (+ i 1))))
           (call qdb_rowset_own output 1 (cast narrowed <ptr i8>))
           (field_assign output Columns narrowed)
