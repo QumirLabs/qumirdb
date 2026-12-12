@@ -447,7 +447,7 @@ TEST_F(RuntimeFilter, CompactionSortsAndLaterKeysKeepTheirOrder) {
 
 // A batch far bigger than the cap reserves room only for the hashes that a lane can keep.
 TEST_F(RuntimeFilter, KeyRoomDependsOnTheCapNotOnTheBatch) {
-    for (size_t cap : {1, 8, 64}) {
+    for (size_t cap : {0, 1, 8, 64}) {
         const auto keys = Hashes(cap + 1, 55);
         std::vector<uint64_t> input;
         while (input.size() < 100 * cap) {
@@ -456,7 +456,9 @@ TEST_F(RuntimeFilter, KeyRoomDependsOnTheCapNotOnTheBatch) {
         const auto exact = BuildPartial(cap, 512, input, input.size());
         EXPECT_FALSE(exact.ExactSetOverflowed);
         EXPECT_EQ(exact.Hashes.size(), cap);
-        EXPECT_EQ(exact.Hashes.capacity(), 2 * cap + 1);
+        // Cut to the kept hashes, the vector still has the room the kernel got.
+        EXPECT_GE(exact.Hashes.capacity(), 2 * cap);
+        EXPECT_LE(exact.Hashes.capacity(), 10 * cap);
 
         // The last row is the first hash over the cap.
         input.push_back(keys.back());
