@@ -250,7 +250,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // qumirdb.oz gains the owner-record helpers (qdb_rowset_*) and qdb_mask_bytes; buffer
 // indices count from 0.
 // qdb_rowset_init nulls the buffers of the owner record until qdb_rowset_own sets them.
-constexpr const char* KernelLibVersion = "81";
+// filter.oz decodes its words once, at create (FilterState.Kept, Indices).
+constexpr const char* KernelLibVersion = "82";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
