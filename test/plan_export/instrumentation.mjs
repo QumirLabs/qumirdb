@@ -30,7 +30,7 @@ const stageOf = (stages, kind) => stages.find(stage => stage.kind === kind);
 
 // Every kernel ABI stage has kind "kernel": the exported label names its operator.
 function kernelOf(stages, nodes, operator) {
-  const kernels = nodes.filter(node => node.kind === 'kernel' && node.label.startsWith(`${operator} `));
+  const kernels = nodes.filter(node => node.kind === 'kernel' && node.label.split(' ')[0] === operator);
   assert.equal(kernels.length, 1, `${operator} kernel stages`);
   return stages.find(stage => stage.stage_id === (kernels[0].stageId ?? kernels[0].id));
 }
@@ -51,6 +51,16 @@ async function residualSemiJoin(context) {
   assert.ok(join.hash_memory_peak_bytes > 0);
   assert.equal(join.retained_input_bytes, 0);
   assert.ok(join.retained_input_peak_bytes > 0);
+}
+
+// A window keeps its whole input up to its output, which it materializes.
+async function windowRetention(context) {
+  const { stages, nodes } = await run(context, 'null_order_default/window_rank_partition');
+  const window = kernelOf(stages, nodes, 'window');
+  assert.ok(window.bytes_in > 0);
+  assert.equal(window.retained_input_peak_bytes, window.bytes_in);
+  assert.equal(window.retained_input_bytes, 0);
+  assert.equal(window.materialized_bytes, window.bytes_out);
 }
 
 // Unmatched preserved rows are counted as join output; retained inputs are
@@ -121,6 +131,7 @@ export function tests(context) {
   return [
     { name: 'instrumentation/string-payload', run: () => stringPayload(context) },
     { name: 'instrumentation/residual-semi-join', run: () => residualSemiJoin(context) },
+    { name: 'instrumentation/window-retention', run: () => windowRetention(context) },
     ...OUTER_JOINS.flatMap(name => Object.keys(SCHEDULER_PRESETS).map(mode => ({
       name: `instrumentation/${name}.${mode}`,
       run: () => outerJoin(context, name, mode),

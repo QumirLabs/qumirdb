@@ -3,7 +3,6 @@
 #include <qdb/exec/kernel_rowset.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/exec/sort_exec.h>
-#include <qdb/exec/sort_key_ops.h>
 #include <qdb/io/parquet/source.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/scheduler/connections/local.h>
@@ -478,15 +477,9 @@ TConnectionSpec ExtractConnection(const IConnection& connection)
     return spec;
 }
 
-// The window stage kernel of a window node; a key range of the range scheme
-// reads the carries of the route lanes after its rows.
-std::shared_ptr<TKernelCode> WindowKernelCode(
-    const TWindowPlanData& plan, const TNodeTaskContext& context, bool readsCarries)
+std::shared_ptr<TKernelCode> WindowKernelCode(const TWindowPlanData& plan, const TNodeTaskContext& context)
 {
-    return std::make_shared<TKernelCode>(TKernelCode{
-        .Slot = SlotAt(context, plan.Kernel),
-        .Words = WindowStageWords(plan.Keys, RadixWorkStride(plan.KeyColumns), plan.TopK, readsCarries),
-    });
+    return std::make_shared<TKernelCode>(TKernelCode{.Slot = SlotAt(context, plan.Kernel), .Words = plan.Words});
 }
 
 } // namespace
@@ -528,7 +521,7 @@ std::unique_ptr<ITask> MakeNodeTask(
                 std::move(inputs), OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TWindowNode>) {
             return std::make_unique<TKernelTask>(
-                WindowKernelCode(node.Plan, context, false),
+                WindowKernelCode(node.Plan, context),
                 std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TWindowSampleNode>) {
             if (node.Out.size() != 2) {
@@ -554,7 +547,7 @@ std::unique_ptr<ITask> MakeNodeTask(
         } else if constexpr (std::is_same_v<TNode, TWindowRangeNode>) {
             // Input 0 the rows of the key range, input 1 the carries of the route lanes.
             return std::make_unique<TKernelTask>(
-                WindowKernelCode(node.Plan, context, true),
+                WindowKernelCode(node.Plan, context),
                 std::vector{InputPort(connections, node.Right), InputPort(connections, node.Left)},
                 OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TAggregateNode>) {

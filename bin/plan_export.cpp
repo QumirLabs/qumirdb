@@ -2329,28 +2329,9 @@ struct TExecPlanCodec {
     void AddWindowNode(const NQdb::TExecPlanNode& node)
     {
         const auto& window = *static_cast<const NQdb::TWindowOperator*>(node.Operator);
-        const auto* ref = FindKernel(Kernels, node.StageId, "window");
-        if (!ref) {
-            Unsupported = UnsupportedExec("window kernel was not generated");
-            return;
-        }
-        // The sort key as BuildWindowPlanData orders it: partition keys, then order keys.
-        std::vector<NQdb::TSortKey> keys;
-        for (const auto& partition : window.PartitionKeys()) {
-            keys.push_back(NQdb::TSortKey{.Column = partition});
-        }
-        keys.insert(keys.end(), window.OrderKeys().begin(), window.OrderKeys().end());
-        int64_t workStride = 1;
-        for (const auto& key : ref->Kernel->SortKeys) {
-            workStride = std::max<int64_t>(workStride, key.WorkSlots);
-        }
-        std::optional<int64_t> topK;
-        if (window.TopK()) {
-            topK = window.TopK()->K;
-        }
         AddKernelNode(
             node, "window", "window", "window kernel",
-            NQdb::WindowStageWords(keys, workStride, topK, false),
+            NQdb::WindowStageWords(window, Input(node, 0).OutputType, false),
             *static_cast<const NQumir::NAst::TStructType*>(node.OutputType));
     }
 
