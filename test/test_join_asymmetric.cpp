@@ -97,11 +97,11 @@ private:
     std::vector<int>* Asked_;
 };
 
-// Runs the join stage as the scheduler does, handing it a batch of an input
-// only when it fetches that input. `asked` gets the inputs in the order it
-// reads them, end included; `afterCall` runs after every task call.
-std::vector<TRowSet> RunJoinStage(
-    const TJoinKernels& kernels, EJoinType type, EJoinBuildSide buildSide,
+// Runs a join stage as the scheduler does, handing it a batch of an input only
+// when it fetches that input. `asked` gets the inputs in the order it reads
+// them, end included; `afterCall` runs after every task call.
+std::vector<TRowSet> RunStage(
+    std::shared_ptr<TKernelSlot> slot, std::vector<int64_t> words,
     const TFetch& left, const TFetch& right,
     std::vector<int>* asked = nullptr,
     const std::function<void()>& afterCall = {})
@@ -112,8 +112,7 @@ std::vector<TRowSet> RunJoinStage(
     TPullConnection rightInput(right, 1, asked);
     TOneToOneConnection output(1);
     TKernelTask task(
-        std::make_shared<TKernelCode>(TKernelCode{
-            .Slot = kernels.Slot, .Words = JoinStageWords(kernels, type, buildSide)}),
+        std::make_shared<TKernelCode>(TKernelCode{.Slot = std::move(slot), .Words = std::move(words)}),
         {TInputPort{.Connection = &leftInput}, TInputPort{.Connection = &rightInput}},
         TOutputPort{.Connection = &output});
     std::vector<TRowSet> outputs;
@@ -130,6 +129,16 @@ std::vector<TRowSet> RunJoinStage(
             return outputs;
         }
     }
+}
+
+// The same for the hash join stage.
+std::vector<TRowSet> RunJoinStage(
+    const TJoinKernels& kernels, EJoinType type, EJoinBuildSide buildSide,
+    const TFetch& left, const TFetch& right,
+    std::vector<int>* asked = nullptr,
+    const std::function<void()>& afterCall = {})
+{
+    return RunStage(kernels.Slot, JoinStageWords(kernels, type, buildSide), left, right, asked, afterCall);
 }
 
 // The build input is read whole, its end included, before the other one.
@@ -1737,6 +1746,43 @@ TEST_F(OuterStreamJoin, KeepsAStreamBatchUntilItsLastOutput) {
         EXPECT_EQ(std::ranges::count(held, 1u), 4);
         EXPECT_EQ(std::ranges::count(held, 0u), std::ssize(held) - 4);
         EXPECT_EQ(held.back(), 0u);
+    }
+}
+
+// A nested-loop join reads its buffered input to the end first and keeps it to
+// its last output; a streamed batch stays until the last output of its pairs,
+// and not at all when they fit into one.
+TEST_F(OuterStreamJoin, CrossJoinGivesBackEachBatchAfterItsLastOutput) {
+    const auto kernel = Compiler_.CompileCrossJoin(NKernel::BuildCrossJoinKernelSpec(TestTypes(),
+        static_cast<const TStructType&>(*LeftType_), static_cast<const TStructType&>(*RightType_)));
+    const TSideRows buffered = {{{1, 10}, {2, 20}}, {{3, 30}}};
+    const TSideRows streamed = {{{7, 70}}, {{8, 80}, {9, 90}}};
+    for (const bool streamRight : {false, true}) {
+        SCOPED_TRACE(streamRight);
+        TSideInput left(streamRight ? buffered : streamed, /*stalls=*/2);
+        TSideInput right(streamRight ? streamed : buffered, /*stalls=*/2);
+        auto& bufferedInput = streamRight ? left : right;
+        auto& streamedInput = streamRight ? right : left;
+        auto fetchLeft = [&](TRowSet& rowSet) { return left.Fetch(rowSet); };
+        auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
+        std::vector<int> asked;
+        std::vector<size_t> held;
+        std::vector<int64_t> outputRows;
+        for (auto& out : RunStage(kernel.Slot, CrossJoinStageWords(EJoinType::Inner, streamRight, 3),
+                 fetchLeft, fetchRight, &asked, [&] {
+                     held.push_back(streamedInput.Fetched() - streamedInput.Released());
+                     // The buffered input goes with the end of the streamed one.
+                     EXPECT_EQ(bufferedInput.Released(), asked.size() == 6 ? 2u : 0u);
+                 }))
+        {
+            outputRows.push_back(out.RowCount);
+            Release(&out);
+        }
+        ExpectBuildReadFirst(asked, streamRight ? EJoinBuildSide::Left : EJoinBuildSide::Right);
+        // 3 pairs of the first streamed batch, then 6 of the second in two outputs.
+        EXPECT_EQ(outputRows, (std::vector<int64_t>{3, 3, 3}));
+        EXPECT_EQ(std::ranges::count(held, 1u), 1);
+        EXPECT_EQ(std::ranges::count(held, 0u), std::ssize(held) - 1);
     }
 }
 

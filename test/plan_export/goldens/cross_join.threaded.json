@@ -36,21 +36,8 @@
     {
       "entrypoints": {},
       "id": 2,
-      "joinType": "inner",
-      "kind": "cross-join",
+      "kind": "kernel",
       "label": "join inner residual (< |l.v| |r.w|)",
-      "leftColumns": [
-        {
-          "name": "k",
-          "nullable": false,
-          "type": "i64"
-        },
-        {
-          "name": "v",
-          "nullable": false,
-          "type": "i64"
-        }
-      ],
       "output": [
         {
           "name": "k",
@@ -68,14 +55,12 @@
           "type": "i64"
         }
       ],
-      "rightColumns": [
-        {
-          "name": "w",
-          "nullable": false,
-          "type": "i64"
-        }
-      ],
-      "stageId": 2
+      "stageId": 2,
+      "words": [
+        0,
+        0,
+        4096
+      ]
     },
     {
       "entrypoints": {},

@@ -99,13 +99,10 @@ Standalone processors establish a scope over their own heap when
 there is no scheduler context. The tracker covers `qdb_alloc` allocations;
 ordinary C++ resources retain their own RAII ownership.
 
-The browser allocator similarly owns unfinished query allocations. Nested-loop
-join dispatch allocations are scoped to the operator state, so finishing a join
-can release its buffers while downstream stages continue. Materialized output
-batches are allocated outside that scope and retain their own owners lists. Query
-teardown reclaims any allocations left after task and connection cleanup. Working
-kernel frees, including those of finished hash tables and scratch resizing,
-remain part of normal processing on both targets.
+The browser allocator similarly owns unfinished query allocations. Query teardown
+reclaims any allocations left after task and connection cleanup. Working kernel
+frees, including those of finished joins and scratch resizing, remain part of
+normal processing on both targets.
 
 Every task exposes one scheduler method:
 

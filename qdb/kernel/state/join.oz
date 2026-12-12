@@ -31,16 +31,6 @@
   ;; then; the tables left go once both inputs end and Finalize has read them. A
   ;; role that fails fails the join: execute returns ERROR from then on.
 
-  ;; The batches of one side, indexable by the batch index of a row id.
-  (type JoinStore <struct
-    (Batches <ptr TRowSet>)
-    ;; The kept batch of each entry, for its release.
-    (Kept <ptr <ptr TRowSet>>)
-    (Count i64)
-    (Capacity i64)
-    (Rows i64)
-    (LastRows i64)>)
-
   (type JoinState <struct
     (Params <ptr KernelParams>)
     (Init <fnptr bool (<ref HashTable> <ref HashTable> i64)>)
@@ -151,62 +141,13 @@
       (call qdb_observe_hash (field st Left) 0 1 none 0)
       (call qdb_observe_hash (field st Right) 1 1 none 0)))
 
-  ;; Keeps a lent batch of port past the call.
-  (fun qdb_join_keep ((var batch <ptr TRowSet>) (var port i64)) -> <ptr TRowSet>
-    (block
-      (var kept = (call qdb_kernel_keep batch))
-      (call qdb_observe_retained kept port)
-      (return kept)))
-
-  (fun qdb_join_give_back ((var kept <ptr TRowSet>) (var port i64))
-    (block
-      (call qdb_observe_released kept port)
-      (call qdb_kernel_release kept)))
-
-  ;; Keeps batch of port as the next batch of store; returns its batch index.
-  (fun qdb_join_store ((var store <ref JoinStore>) (var batch <ptr TRowSet>) (var port i64)) -> i64
-    (block
-      (var count = (field store Count))
-      (if (== count (field store Capacity))
-        (block
-          (var capacity = (* 2 count))
-          (if (< capacity 8)
-            (block (= capacity 8)))
-          (var rowset_bytes = (call builtin::sizeof (cast 0 <ptr TRowSet>)))
-          (var pointer_bytes = (call builtin::sizeof (cast 0 <ptr <ptr TRowSet>>)))
-          (field_assign store Batches
-            (cast (call qdb_realloc (cast (field store Batches) <ptr i8>)
-                    (* count rowset_bytes) (* capacity rowset_bytes))
-                  <ptr TRowSet>))
-          (field_assign store Kept
-            (cast (call qdb_realloc (cast (field store Kept) <ptr i8>)
-                    (* count pointer_bytes) (* capacity pointer_bytes))
-                  <ptr <ptr TRowSet>>))
-          (field_assign store Capacity capacity)))
-      (var kept = (call qdb_join_keep batch port))
-      (var batches = (field store Batches))
-      (= batches [count] (index kept 0))
-      (var kept_batches = (field store Kept))
-      (= kept_batches [count] kept)
-      (field_assign store Count (+ count 1))
-      (var rows = (field (index kept 0) RowCount))
-      (field_assign store Rows (+ (field store Rows) rows))
-      (field_assign store LastRows rows)
-      (return count)))
-
   ;; Gives back the stored batches of port.
   (fun qdb_join_release_store ((var st <ref JoinState>) (var port i64))
     (block
       (var store = (field st LeftStore))
       (if (== port 1)
         (block (= store (field st RightStore))))
-      (var kept = (field (index store 0) Kept))
-      (var i = 0)
-      (while (< i (field (index store 0) Count))
-        (block
-          (call qdb_join_give_back (index kept i) port)
-          (= i (+ i 1))))
-      (field_assign (index store 0) Count 0)))
+      (call qdb_join_release_batches (index store 0) port)))
 
   ;; Frees the table of port's side.
   (fun qdb_join_free_table ((var st <ref JoinState>) (var port i64))

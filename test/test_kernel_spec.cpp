@@ -294,8 +294,8 @@ TEST(KernelSpec, BuildsCrossJoinSpec) {
     ASSERT_EQ(spec.InputSchemas.size(), 2u);
     EXPECT_TRUE(spec.JoinKeys.empty());
     ASSERT_EQ(spec.Entrypoints.size(), 2u);
-    EXPECT_EQ(spec.Entrypoints[0].Name, "xj_dispatch");
-    EXPECT_EQ(spec.Entrypoints[1].Name, "jt_materialize");
+    EXPECT_EQ(spec.Entrypoints[0].Name, "cross_join_create");
+    EXPECT_EQ(spec.Entrypoints[1].Name, "cross_join_execute");
     ASSERT_EQ(spec.SourceModules.size(), 1u);
     EXPECT_EQ(spec.SourceModules[0], "qumirdb");
 }

@@ -264,7 +264,9 @@ constexpr const char* CacheSchemaVersion = "v1";
 // qumirdb.oz gains qdb_kernel_prefer_input; state/join.oz asks with it while it builds both sides.
 // heap.oz and radix.oz lose the functions only tests called; sort_strings.oz and top_sort.oz go.
 // state/join.oz gives back a side's batches once no unmatched row to come reads them.
-constexpr const char* KernelLibVersion = "93";
+// state/cross_join.oz drives the nested-loop join; qumirdb.oz gains JoinStore and the qdb_join_*
+// helpers of the batches a join keeps.
+constexpr const char* KernelLibVersion = "94";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -1883,10 +1885,14 @@ NQumir::NAst::TExprPtr BuildHeapTopKEntryAst(NQumir::NAst::TTypeFactory& types)
 
 // The two struct input schemas of a binary join kernel spec.
 std::pair<const NQumir::NAst::TStructType*, const NQumir::NAst::TStructType*>
-JoinInputTypes(const NKernel::TOperatorKernelSpec& spec, const std::string& caller) {
+JoinInputTypes(
+    const NKernel::TOperatorKernelSpec& spec,
+    const std::string& caller,
+    std::string_view operatorName = "join")
+{
     using namespace NQumir::NAst;
-    if (spec.Kind != NKernel::EOperatorKernelKind::Binary || spec.OperatorName != "join") {
-        throw NQumir::TError(caller + ": expected join kernel spec");
+    if (spec.Kind != NKernel::EOperatorKernelKind::Binary || spec.OperatorName != operatorName) {
+        throw NQumir::TError(caller + ": expected " + std::string(operatorName) + " kernel spec");
     }
     if (spec.InputSchemas.size() != 2) {
         throw NQumir::TError(caller + ": expected two input schemas");
@@ -2736,25 +2742,13 @@ TJoinKernels TKernelCompiler::CompileJoin(
         spec.HasPrecomputedHash);
 }
 
-TCrossJoinKernels TKernelCompiler::CompileCrossJoin(
+TGeneratedKernel TKernelCompiler::CompileCrossJoin(
     const NKernel::TOperatorKernelSpec& spec)
 {
     auto& types = *Types_;
     using namespace NQumir::NAst;
 
-    if (spec.Kind != NKernel::EOperatorKernelKind::Binary ||
-        spec.OperatorName != "cross-join") {
-        throw NQumir::TError("CompileCrossJoin: expected cross-join kernel spec");
-    }
-    if (spec.InputSchemas.size() != 2) {
-        throw NQumir::TError("CompileCrossJoin: expected two input schemas");
-    }
-
-    auto leftType = TMaybeType<TStructType>(spec.InputSchemas[0]);
-    auto rightType = TMaybeType<TStructType>(spec.InputSchemas[1]);
-    if (!leftType || !rightType) {
-        throw NQumir::TError("CompileCrossJoin: input schemas must be structs");
-    }
+    const auto [leftType, rightType] = JoinInputTypes(spec, "CompileCrossJoin", "cross-join");
 
     if (Diagnostics_) {
         *Diagnostics_ << "\n========== KERNEL SPEC ==========\n";
@@ -2771,97 +2765,46 @@ TCrossJoinKernels TKernelCompiler::CompileCrossJoin(
     const bool includeRight =
         spec.JoinType != EJoinType::LeftSemi && spec.JoinType != EJoinType::LeftAnti;
 
-    auto buildProgram = [&]() -> std::vector<TExprPtr> {
-        auto library = NKernel::BuildCrossJoinKernelLibrary(*Annotation_.Modules);
-        if (!library) {
-            throw NQumir::TError(
-                "CompileCrossJoin: " + library.error().ToString());
-        }
-        if (residual.Predicate) {
-            InjectJoinResidualFilter(
-                types, *library, residual.Predicate, *residual.Inner(), residual.LeftFieldCount,
-                columnType, rowSetType, stringViewType);
-        }
+    auto library = NKernel::BuildCrossJoinKernelLibrary(*Annotation_.Modules);
+    if (!library) {
+        throw NQumir::TError(
+            "CompileCrossJoin: " + library.error().ToString());
+    }
+    if (residual.Predicate) {
+        InjectJoinResidualFilter(
+            types, *library, residual.Predicate, *residual.Inner(), residual.LeftFieldCount,
+            columnType, rowSetType, stringViewType);
+    }
 
-        std::vector<TExprPtr> program;
-        for (auto& f : *library) {
-            program.push_back(std::move(f));
-        }
+    std::vector<TExprPtr> stmts;
+    AppendKernelLibrary(*Annotation_.Modules, stmts, "state", "cross_join.oz", "CompileCrossJoin");
+    stmts.insert(stmts.end(),
+        std::make_move_iterator(library->begin()), std::make_move_iterator(library->end()));
 
-        const bool hasStringOutput = [&] {
-            auto isString = [](const auto& field) {
-                return static_cast<bool>(TMaybeType<TStringType>(
-                    UnwrapNamedValueType(UnwrapNullableType(field.second))));
-            };
-            return std::any_of(
-                leftType.Cast()->Fields.begin(), leftType.Cast()->Fields.end(), isString) ||
-                std::any_of(
-                    rightType.Cast()->Fields.begin(), rightType.Cast()->Fields.end(), isString);
-        }();
-        if (hasStringOutput) {
-            AppendKernelLibrary(*Annotation_.Modules, program, "aggregation", "string_ops.oz", "CompileCrossJoin");
-        }
-
-        program.push_back(NKernel::GenCrossJoinDispatchAst(
-            types, spec.JoinType, rowSetType, pairBufferType));
-        program.push_back(NKernel::GenJoinMaterializeAst(
-            types, *leftType.Cast(), *rightType.Cast(),
-            includeRight
-                ? NKernel::EJoinOutputColumns::LeftRight
-                : NKernel::EJoinOutputColumns::Left,
-            columnType, rowSetType, pairBufferType, stringViewType));
-        return program;
+    auto isString = [](const auto& field) {
+        return static_cast<bool>(TMaybeType<TStringType>(
+            UnwrapNamedValueType(UnwrapNullableType(field.second))));
     };
+    if (std::ranges::any_of(leftType->Fields, isString) || std::ranges::any_of(rightType->Fields, isString)) {
+        AppendKernelLibrary(*Annotation_.Modules, stmts, "aggregation", "string_ops.oz", "CompileCrossJoin");
+    }
 
-    std::vector<std::string> entries = {"xj_dispatch", "jt_materialize"};
-    auto program = NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, buildProgram());
+    stmts.push_back(NKernel::GenJoinMaterializeAst(
+        types, *leftType, *rightType,
+        includeRight
+            ? NKernel::EJoinOutputColumns::LeftRight
+            : NKernel::EJoinOutputColumns::Left,
+        columnType, rowSetType, pairBufferType, stringViewType));
+    // After the roles it takes the fnptrs of.
+    for (auto& f : NKernel::GenCrossJoinStageAst(types, spec.JoinType, rowSetType, pairBufferType)) {
+        stmts.push_back(std::move(f));
+    }
+
+    auto program = NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(stmts));
     PrintKernelAst(Diagnostics_, "cross-join", program);
-
-    auto kernel = EmitKernel("cross-join", entries, std::move(program));
+    auto kernel = EmitKernel("cross-join", {"cross_join_create", "cross_join_execute"}, std::move(program));
     FinishKernelDiagnostics(Diagnostics_);
-
-    TCrossJoinKernels kernels;
-    kernels.Kernel = kernel.Index;
-    return BindCrossJoinKernels(kernel.Slot, std::move(kernels));
-}
-
-TCrossJoinKernels BindCrossJoinKernels(
-    std::shared_ptr<TKernelSlot> slot,
-    TCrossJoinKernels meta)
-{
-    using TDispatchFn = bool(*)(
-        TRowSet*, int64_t, TRowSet*, int64_t, uint8_t*, void*, void*, int64_t);
-    using TMaterializeFn = int64_t(*)(
-        void*, TRowSet*, TRowSet*, TRowSet*, TRowSet*, int64_t, int64_t, TRowSet*);
-
-    meta.Dispatch = [slot](
-        TRowSet* leftStore,
-        int64_t batchIdx,
-        TRowSet* rightStore,
-        int64_t rightBatchCount,
-        uint8_t* rightMatched,
-        void* pairs,
-        int64_t op) {
-        // Scratch of the residual's strings, which do not outlive the call.
-        TStringArena arena;
-        return slot->Call<TDispatchFn>(0,
-            leftStore, batchIdx, rightStore, rightBatchCount, rightMatched, pairs,
-            &arena, op);
-    };
-    meta.Materialize = [slot](
-        void* pairs,
-        TRowSet* leftStore,
-        TRowSet* rightStore,
-        TRowSet* streamLeft,
-        TRowSet* streamRight,
-        int64_t start,
-        int64_t limit,
-        TRowSet* out) {
-        return slot->Call<TMaterializeFn>(1,
-            pairs, leftStore, rightStore, streamLeft, streamRight, start, limit, out);
-    };
-    meta.Slot = std::move(slot);
-    return meta;
+    return kernel;
 }
 
 TJoinHashKernels TKernelCompiler::CompileJoinHash(

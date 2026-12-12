@@ -97,7 +97,6 @@ add_library(qumirdb
     kernel/image.cpp
     exec/instrumentation/operator.cpp
     scheduler/instrumentation/task.cpp
-    exec/join_exec.cpp
     exec/row_join_exec.cpp
     exec/runtime_filter.cpp
     exec/late_materialize_exec.cpp
@@ -154,6 +153,7 @@ target_link_libraries(qumirdb PUBLIC
 # extern functions. Wasm kernels still compile them in.
 set(QDB_STATE_LIBRARIES
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/aggregate.oz
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/cross_join.oz
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/filter.oz
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/join.oz
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/project.oz

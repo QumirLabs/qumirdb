@@ -257,14 +257,13 @@ std::vector<std::pair<int64_t, int64_t>> RunJoin(TProcessor& processor)
     return pairs;
 }
 
-// Runs the inner join stage on `slot` over the batches of RunJoin.
+// Runs a join stage on `slot` over the batches of RunJoin.
 std::vector<std::pair<int64_t, int64_t>> RunJoinStage(
-    const std::shared_ptr<TKernelSlot>& slot, const TJoinKernelMeta& meta)
+    const std::shared_ptr<TKernelSlot>& slot, std::vector<int64_t> words)
 {
     TKeyValueBatch left{.Keys = {1, 2, 1}, .Values = {10, 20, 30}};
     TKeyValueBatch right{.Keys = {1, 1, 3}, .Values = {100, 200, 300}};
-    auto outputs = NTest::RunKernelTaskPorts(slot, JoinStageWords(meta, EJoinType::Inner, EJoinBuildSide::Auto),
-        {{left.RowSet()}, {right.RowSet()}});
+    auto outputs = NTest::RunKernelTaskPorts(slot, std::move(words), {{left.RowSet()}, {right.RowSet()}});
     std::vector<std::pair<int64_t, int64_t>> pairs;
     for (auto& out : outputs) {
         const auto* lv = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
@@ -276,6 +275,12 @@ std::vector<std::pair<int64_t, int64_t>> RunJoinStage(
     }
     std::ranges::sort(pairs);
     return pairs;
+}
+
+std::vector<std::pair<int64_t, int64_t>> RunJoinStage(
+    const std::shared_ptr<TKernelSlot>& slot, const TJoinKernelMeta& meta)
+{
+    return RunJoinStage(slot, JoinStageWords(meta, EJoinType::Inner, EJoinBuildSide::Auto));
 }
 
 const std::vector<std::pair<int64_t, int64_t>> ExpectedJoinPairs =
@@ -582,20 +587,19 @@ TEST(KernelImage, CrossJoinBindsFromImageSlot)
 {
     const auto spec = NKernel::BuildCrossJoinKernelSpec(TestTypes(), LeftJoinType(), RightJoinType());
     TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    TCrossJoinProcessor expectedProcessor(jit.CompileCrossJoin(spec));
-    const auto expected = RunJoin(expectedProcessor);
+    const auto words = CrossJoinStageWords(EJoinType::Inner, /*streamRight*/ false, JoinOutputBatchRows);
+    const auto expected = RunJoinStage(jit.CompileCrossJoin(spec).Slot, words);
 
     std::vector<TGeneratedKernel> kernels;
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
     compiler.CompileFilter(FilterSpec());
     auto join = compiler.CompileCrossJoin(spec);
     ASSERT_EQ(kernels.size(), 2u);
-    EXPECT_EQ(join.Kernel, 1u);
-    EXPECT_EQ(kernels[join.Kernel].Slot, join.Slot);
+    EXPECT_EQ(join.Index, 1u);
+    EXPECT_EQ(kernels[join.Index].Slot, join.Slot);
 
     auto slots = LoadImageSlots(kernels);
-    TCrossJoinProcessor processor(BindCrossJoinKernels(slots[join.Kernel], join));
-    EXPECT_EQ(RunJoin(processor), expected);
+    EXPECT_EQ(RunJoinStage(slots[join.Index], words), expected);
     EXPECT_EQ(expected.size(), 9u);
 }
 

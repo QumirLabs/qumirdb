@@ -95,6 +95,17 @@
     (Capacity i64)
     (Data <ptr i64>)>)
 
+  ;; The batches a join stage keeps of one input, indexable by the batch index of a
+  ;; row id.
+  (type JoinStore <struct
+    (Batches <ptr TRowSet>)
+    ;; The kept batch of each entry, for its release.
+    (Kept <ptr <ptr TRowSet>>)
+    (Count i64)
+    (Capacity i64)
+    (Rows i64)
+    (LastRows i64)>)
+
   ;; Row table (kernel/row_table.oz): rows in fixed-size blocks.
   (type RowArena <struct
     (Blocks <ptr <ptr u8>>)
@@ -321,6 +332,60 @@
           (= b (+ b (: 1 i64)))))
       (call qdb_free ptr)
       (return new_ptr)))
+
+  ;; Keeps a lent batch of port past the call.
+  (fun qdb_join_keep ((var batch <ptr TRowSet>) (var port i64)) -> <ptr TRowSet>
+    (block
+      (var kept = (call qdb_kernel_keep batch))
+      (call qdb_observe_retained kept port)
+      (return kept)))
+
+  (fun qdb_join_give_back ((var kept <ptr TRowSet>) (var port i64))
+    (block
+      (call qdb_observe_released kept port)
+      (call qdb_kernel_release kept)))
+
+  ;; Keeps batch of port as the next batch of store; returns its batch index.
+  (fun qdb_join_store ((var store <ref JoinStore>) (var batch <ptr TRowSet>) (var port i64)) -> i64
+    (block
+      (var count = (field store Count))
+      (if (== count (field store Capacity))
+        (block
+          (var capacity = (* 2 count))
+          (if (< capacity 8)
+            (block (= capacity 8)))
+          (var rowset_bytes = (call builtin::sizeof (cast 0 <ptr TRowSet>)))
+          (var pointer_bytes = (call builtin::sizeof (cast 0 <ptr <ptr TRowSet>>)))
+          (field_assign store Batches
+            (cast (call qdb_realloc (cast (field store Batches) <ptr i8>)
+                    (* count rowset_bytes) (* capacity rowset_bytes))
+                  <ptr TRowSet>))
+          (field_assign store Kept
+            (cast (call qdb_realloc (cast (field store Kept) <ptr i8>)
+                    (* count pointer_bytes) (* capacity pointer_bytes))
+                  <ptr <ptr TRowSet>>))
+          (field_assign store Capacity capacity)))
+      (var kept = (call qdb_join_keep batch port))
+      (var batches = (field store Batches))
+      (= batches [count] (index kept 0))
+      (var kept_batches = (field store Kept))
+      (= kept_batches [count] kept)
+      (field_assign store Count (+ count 1))
+      (var rows = (field (index kept 0) RowCount))
+      (field_assign store Rows (+ (field store Rows) rows))
+      (field_assign store LastRows rows)
+      (return count)))
+
+  ;; Gives back the batches of store, which are of port.
+  (fun qdb_join_release_batches ((var store <ref JoinStore>) (var port i64))
+    (block
+      (var kept = (field store Kept))
+      (var i = 0)
+      (while (< i (field store Count))
+        (block
+          (call qdb_join_give_back (index kept i) port)
+          (= i (+ i 1))))
+      (field_assign store Count 0)))
 
   ;; Copies size bytes; returns size.
   (fun qdb_string_copy_bytes ((var destination <ptr u8>)

@@ -502,10 +502,14 @@ std::unique_ptr<ITask> MakeNodeTask(
                     SlotAt(context, kernels.Kernel), SlotAt(context, kernels.ProbeMeasureKernel), kernels),
                 node.BuildSide, node.ProbeHoldBytes);
         } else if constexpr (std::is_same_v<TNode, TCrossJoinNode>) {
-            return MakeJoinTask<NLowering::TSchedulerCrossJoinState>(
-                node, connections,
-                BindCrossJoinKernels(SlotAt(context, node.Kernel), {.Kernel = node.Kernel}), node.JoinType,
-                node.StreamRight);
+            auto code = std::make_shared<TKernelCode>(TKernelCode{
+                .Slot = SlotAt(context, node.Kernel),
+                .Runtime = context.Runtime,
+                .Words = CrossJoinStageWords(node.JoinType, node.StreamRight, JoinOutputBatchRows),
+            });
+            return std::make_unique<TKernelTask>(std::move(code),
+                std::vector{InputPort(connections, node.Left), InputPort(connections, node.Right)},
+                OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TLimitNode>) {
             return std::make_unique<TBlockingTask>(
                 NLowering::MakeLimitBlockingCode(),

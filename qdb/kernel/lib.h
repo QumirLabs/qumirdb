@@ -36,8 +36,8 @@ BuildJoinKernelLibrary(TQueryModules& modules);
 // the default residual filter, and join_cross.oz. Deliberately excludes
 // join_update.oz / join_semi_anti.oz - cross join has no keys, and those
 // helpers' bodies name the dual-key and per-key-overload functions that a
-// cross program does not define. The per-type xj_dispatch entry is generated in
-// join_gen.cpp and appended by TKernelCompiler::CompileCrossJoin.
+// cross program does not define. The stage entries are generated in join_gen.cpp
+// and appended by TKernelCompiler::CompileCrossJoin.
 std::expected<std::vector<NQumir::NAst::TExprPtr>, NQumir::TError>
 BuildCrossJoinKernelLibrary(TQueryModules& modules);
 
