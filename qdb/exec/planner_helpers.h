@@ -233,7 +233,7 @@ TProjectPlan BuildDictDecodePlan(
     const NQumir::NAst::TTypePtr& inputType,
     TKernelCompilerOptions options);
 
-// Compiles the sort kernels and returns the plan data the task binds them from.
+// Compiles the sort kernel and returns the plan data the task binds it from.
 // topLimit makes it a top-sort that keeps that many rows.
 TSortPlanData BuildSortPlanData(
     NQumir::NAst::TTypeFactory& types,
@@ -242,6 +242,22 @@ TSortPlanData BuildSortPlanData(
     std::string_view kernelName,
     std::optional<int64_t> topLimit,
     TKernelCompilerOptions options);
+
+// The words of that sort stage (KernelParams.Words, kernel/state/sort.oz): the
+// rows a top-sort keeps, -1 for a full sort; the rows of an output batch; the
+// radix work slots per row; 1 with a nullable key; the key count, then each
+// key's descending and nulls-first flags.
+std::vector<int64_t> SortStageWords(
+    NQumir::NAst::TTypeFactory& types,
+    const NQumir::NAst::TTypePtr& inputType,
+    const std::vector<TSortKey>& keys,
+    std::optional<int64_t> topLimit);
+
+// The key columns of that sort, which the merge of its runs compares.
+std::vector<TSortColumnRef> SortKeyColumns(
+    NQumir::NAst::TTypeFactory& types,
+    const NQumir::NAst::TTypePtr& inputType,
+    const std::vector<TSortKey>& keys);
 
 // Compiles the window kernel and returns the plan data the task binds it from.
 // rangeEntries adds the entries of the range scheme (wiki Window-parallelism).

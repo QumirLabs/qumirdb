@@ -2191,75 +2191,6 @@ llvm::json::Array RegexesJson(const TKernelRef& ref) {
     return out;
 }
 
-// Builds a sort stage body from the operator's lowered wasm kernel. Browser
-// sort/top-sort stages do not have a JS comparison fallback; an unavailable
-// kernel is a plan/export error.
-std::expected<llvm::json::Object, NQumir::TError> BuildSortStageJson(
-    const std::vector<NQdb::TSortKey>& sortKeys,
-    const NQumir::NAst::TStructType& inputStruct,
-    const TKernelIndex& kernels,
-    NQdb::TExecStageId execStageId,
-    bool embedWasm,
-    bool topSort)
-{
-    const char* stageName = topSort ? "top-sort" : "sort";
-    if (!embedWasm) {
-        return std::unexpected(NQumir::TError(std::string(stageName) + " stage requires embedded wasm kernel"));
-    }
-
-    bool anyNullableKey = false;
-    for (const auto& key : sortKeys) {
-        int32_t index = -1;
-        for (size_t f = 0; f < inputStruct.Fields.size(); ++f) {
-            if (BareColumnName(inputStruct.Fields[f].first) == BareColumnName(key.Column)) {
-                index = static_cast<int32_t>(f);
-                break;
-            }
-        }
-        if (index < 0) {
-            return std::unexpected(NQumir::TError(std::string(stageName) +
-                " key references an unknown column: " + key.Column));
-        }
-        anyNullableKey = anyNullableKey ||
-            NQdb::IsNullableType(inputStruct.Fields[index].second);
-    }
-
-    const auto* wasmKernel = topSort
-        ? FindKernel(kernels, execStageId, "top-sort.fused")
-        : FindKernel(
-            kernels, execStageId,
-            anyNullableKey ? "sort.run.nullable.fused" : "sort.run.fused");
-    if (!wasmKernel) {
-        return std::unexpected(NQumir::TError(std::string(stageName) + " kernel was not generated"));
-    }
-    if (!HasEntrypoint(*wasmKernel, topSort ? "qdb_top_sort_update" : "qdb_sort_run")) {
-        return std::unexpected(NQumir::TError(std::string(stageName) + " kernel failed to compile to wasm"));
-    }
-
-    llvm::json::Array keys;
-    for (size_t i = 0; i < wasmKernel->Kernel->SortKeys.size(); ++i) {
-        const auto& key = wasmKernel->Kernel->SortKeys[i];
-        const auto& sortKey = sortKeys[i];
-        const bool nullsFirst =
-            NQdb::EffectiveSortNulls(sortKey.Direction, sortKey.Nulls) == NQdb::ESortNulls::First;
-        keys.push_back(llvm::json::Object{
-            {"index", key.Index},
-            {"width", key.WidthBytes},
-            {"isString", key.IsString},
-            {"workSlots", key.WorkSlots},
-            {"desc", key.Desc},
-            {"nullsFirst", nullsFirst},
-        });
-    }
-    llvm::json::Object stage{
-        {"entrypoints", EntrypointsJson(*wasmKernel)},
-        {"sortKeys", SortKeysJson(sortKeys)},
-        {"radixKeys", std::move(keys)},
-        {"radixNullable", anyNullableKey},
-    };
-    return stage;
-}
-
 std::expected<llvm::json::Object, NQumir::TError> BuildWindowStageJson(
     NQdb::TWindowOperator& window,
     const NQumir::NAst::TStructType& inputStruct,
@@ -2407,6 +2338,36 @@ struct TExecPlanCodec {
             encoded["regexes"] = std::move(regexes);
         }
         AddNode(node, std::move(encoded));
+    }
+
+    // A sort or top-sort stage of the kernel ABI (kernel/state/sort.oz).
+    void AddSortNode(
+        const NQdb::TExecPlanNode& node,
+        const std::vector<NQdb::TSortKey>& keys,
+        std::optional<int64_t> topLimit,
+        std::string label)
+    {
+        const auto* ref = FindKernel(Kernels, node.StageId, "sort");
+        if (!ref) {
+            Unsupported = UnsupportedExec("sort kernel was not generated");
+            return;
+        }
+        if (EmbedWasm && !HasEntrypointAt(*ref, 1)) {
+            Unsupported = UnsupportedExec("sort kernel failed to compile to wasm");
+            return;
+        }
+        llvm::json::Array words;
+        for (const auto word : NQdb::SortStageWords(Types, Input(node, 0).OutputType, keys, topLimit)) {
+            words.push_back(word);
+        }
+        AddNode(node, llvm::json::Object{
+            {"kind", "kernel"},
+            {"label", std::move(label)},
+            {"entrypoints", EntrypointsJson(*ref, {{"create", 0}, {"execute", 1}})},
+            {"words", std::move(words)},
+            {"output", StructColumnsJson(
+                *static_cast<const NQumir::NAst::TStructType*>(node.OutputType))},
+        });
     }
 
     void EncodeNode(const NQdb::TExecPlanNode& node) {
@@ -2706,42 +2667,15 @@ struct TExecPlanCodec {
                 AddNode(node, std::move(*encoded));
                 return;
             }
-            case NQdb::EExecPlanNodeKind::Sort:
+            case NQdb::EExecPlanNodeKind::Sort: {
+                auto* sort = static_cast<const NQdb::TSortOperator*>(node.Operator);
+                AddSortNode(node, sort->Keys(), std::nullopt, SortPlanLabel("sort", sort->Keys()));
+                return;
+            }
             case NQdb::EExecPlanNodeKind::TopSort: {
-                const bool top =
-                    node.Kind == NQdb::EExecPlanNodeKind::TopSort;
-                auto* input = static_cast<const TStructType*>(
-                    Input(node, 0).OutputType);
-                if (top) {
-                    auto* sort = static_cast<const NQdb::TTopSortOperator*>(
-                        node.Operator);
-                    auto encoded = BuildSortStageJson(
-                        sort->Keys(), *input, Kernels, node.StageId,
-                        EmbedWasm, true);
-                    if (!encoded) {
-                        Unsupported = UnsupportedExec(encoded.error().what());
-                        return;
-                    }
-                    encoded->insert({"kind", "top-sort"});
-                    encoded->insert({"label", SortPlanLabel(
-                        "top-sort", sort->Keys(), sort->Limit())});
-                    encoded->insert({"limit", sort->Limit()});
-                    AddNode(node, std::move(*encoded));
-                    return;
-                }
-                auto* sort = static_cast<const NQdb::TSortOperator*>(
-                    node.Operator);
-                auto encoded = BuildSortStageJson(
-                    sort->Keys(), *input, Kernels, node.StageId,
-                    EmbedWasm, false);
-                if (!encoded) {
-                    Unsupported = UnsupportedExec(encoded.error().what());
-                    return;
-                }
-                encoded->insert({"kind", "sort"});
-                encoded->insert({"label", SortPlanLabel(
-                    "sort", sort->Keys())});
-                AddNode(node, std::move(*encoded));
+                auto* sort = static_cast<const NQdb::TTopSortOperator*>(node.Operator);
+                AddSortNode(node, sort->Keys(), sort->Limit(),
+                    SortPlanLabel("top-sort", sort->Keys(), sort->Limit()));
                 return;
             }
             case NQdb::EExecPlanNodeKind::Limit: {

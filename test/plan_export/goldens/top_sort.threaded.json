@@ -1,6 +1,6 @@
 {
   "supported": true,
-  "embedWasm": true,
+  "embedWasm": false,
   "nodes": [
     {
       "columns": [
@@ -43,45 +43,34 @@
       "stageId": 2
     },
     {
-      "entrypoints": {
-        "qdb_top_sort_update": "qdb_top_sort_update"
-      },
+      "entrypoints": {},
       "id": 2,
-      "kind": "top-sort",
+      "kind": "kernel",
       "label": "top-sort [v desc, k asc] limit 3",
-      "limit": 3,
-      "radixKeys": [
+      "output": [
         {
-          "desc": true,
-          "index": 1,
-          "isString": false,
-          "nullsFirst": true,
-          "width": 8,
-          "workSlots": 3
+          "name": "k",
+          "nullable": false,
+          "type": "i64"
         },
         {
-          "desc": false,
-          "index": 0,
-          "isString": false,
-          "nullsFirst": false,
-          "width": 8,
-          "workSlots": 3
+          "name": "v",
+          "nullable": false,
+          "type": "i64"
         }
       ],
-      "radixNullable": false,
-      "sortKeys": [
-        {
-          "column": "v",
-          "direction": "desc",
-          "nulls": "nulls-default"
-        },
-        {
-          "column": "k",
-          "direction": "asc",
-          "nulls": "nulls-default"
-        }
-      ],
-      "stageId": 1
+      "stageId": 1,
+      "words": [
+        3,
+        1024,
+        3,
+        0,
+        2,
+        1,
+        0,
+        1,
+        0
+      ]
     }
   ],
   "edges": [

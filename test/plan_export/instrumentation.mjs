@@ -68,6 +68,24 @@ async function outerJoin(context, name, mode) {
 const OUTER_JOINS = ['left_outer_join', 'left_outer_residual', 'right_outer_join', 'right_outer_residual', 'full_outer_residual'];
 
 const OPERATORS = {
+  // The kept rows are the top-sort's retained input; it gives them back after the last output.
+  top_sort(stages, nodes) {
+    const top = kernelOf(stages, nodes, 'top-sort');
+    assert.equal(top.rows_in, 8);
+    assert.equal(top.rows_out, 3);
+    assert.equal(top.materialized_bytes, 48);
+    assert.equal(top.retained_input_bytes, 0);
+    assert.ok(top.retained_input_peak_bytes > 0);
+    return 8;
+  },
+  regexp_replace(stages, nodes) {
+    const sort = kernelOf(stages, nodes, 'sort');
+    assert.equal(sort.rows_out, 3);
+    assert.equal(sort.materialized_bytes, sort.bytes_out);
+    assert.equal(sort.retained_input_bytes, 0);
+    assert.ok(sort.retained_input_peak_bytes > 0);
+    return 3;
+  },
   filter_project(stages, nodes) {
     const filter = kernelOf(stages, nodes, 'filter');
     assert.equal(filter.rows_in, 4);

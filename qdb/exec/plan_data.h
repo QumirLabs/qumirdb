@@ -89,36 +89,17 @@ struct TSortColumnRef {
     }
 };
 
-// What a sort or top-sort needs besides its kernels, so it can be rebuilt later.
+// What a sort or top-sort needs besides its kernel, so it can be rebuilt later.
 struct TSortPlanData {
-    // Kernel fields are indexes in the sink (0 without a sink).
-    struct TTop {
-        uint32_t TopSortKernel = 0;
-        uint32_t HeapKernel = 0;
-        int64_t Limit = 0;
-
-        void Fields(this auto& self, auto& v)
-        {
-            v(self.TopSortKernel);
-            v(self.HeapKernel);
-            v(self.Limit);
-        }
-    };
-
-    std::vector<TSortKey> Keys;
-    std::vector<TSortColumnRef> KeyColumns;
-    uint32_t RadixKernel = 0;
-    // The radix kernel is the nullable variant.
-    bool RadixNullable = false;
-    std::optional<TTop> Top;
+    // Index of the sort kernel in the sink (0 without a sink).
+    uint32_t Kernel = 0;
+    // KernelParams.Words of the stage (SortStageWords).
+    std::vector<int64_t> Words;
 
     void Fields(this auto& self, auto& v)
     {
-        v(self.Keys);
-        v(self.KeyColumns);
-        v(self.RadixKernel);
-        v(self.RadixNullable);
-        v(self.Top);
+        v(self.Kernel);
+        v(self.Words);
     }
 };
 

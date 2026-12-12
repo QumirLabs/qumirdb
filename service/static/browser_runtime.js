@@ -1583,6 +1583,10 @@ function createQdbEnv(getMemory, holder) {
       }
     },
 
+    qdb_kernel_fail: (message) => {
+      throw new Error(textDecoder.decode(cstrAt(message)));
+    },
+
     qdb_filter_string_compare: (ld, ls, rd, rs) =>
       BigInt(compareBytes(bytesAt(ld, ls), bytesAt(rd, rs))),
     qdb_string_hash_bytes: (ptr, size) => hashBytes(bytesAt(ptr, size)),
@@ -2989,10 +2993,6 @@ function outputShapeFromRowSets(rowSets) {
   return first ? shapeColumns(first.batch.columns) : [];
 }
 
-function emptyBatchForRowSets(rowSets) {
-  return emptyBatchForOutput(outputShapeFromRowSets(rowSets));
-}
-
 function emptyBatchForOutput(output) {
   return {
     rowCount: 0,
@@ -3179,24 +3179,6 @@ function runSortKernelRowSets(
     }
     store.freeMarshalled();
   }
-}
-
-function runRadixSortRowSets(kernel, layout, rowSets, radixKeys, limit) {
-  try {
-    return runSortKernelRowSets(kernel, layout, rowSets, radixKeys, limit);
-  } finally {
-    for (const rowSet of rowSets) {
-      releaseWasmRowSet(rowSet);
-    }
-  }
-}
-
-// Drive the radix composite sort kernel. The kernel sorts a row-id permutation
-// in place and reads key values directly from marshaled TRowSet storage,
-// matching the native sort path.
-export function runRadixSort(kernel, layout, batch, selection, radixKeys, limit) {
-  return runRadixSortRowSets(
-    kernel, layout, [{ batch, selection: selection || null }], radixKeys, limit);
 }
 
 function runWindowKernelRowSets(kernel, layout, rowSets, stage) {
@@ -3469,9 +3451,7 @@ function canConsumeWasmOutput(task) {
     kind === 'union-all' ||
     kind === 'window' ||
     kind === 'join' ||
-    kind === 'cross-join' ||
-    kind === 'sort' ||
-    kind === 'top-sort';
+    kind === 'cross-join';
 }
 
 function downstreamConsumesWasm(node) {
@@ -4462,214 +4442,6 @@ class CrossJoinTask {
   }
 }
 
-class TopSortWasmState {
-  constructor(stage, layout, shared) {
-    this.stage = stage;
-    this.layout = layout;
-    this.shared = shared;
-    this.limit = Math.max(Number(stage.limit || 0), 0);
-    this.kernel = null;
-    this.stateBatch = null;
-  }
-
-  async ensureKernels() {
-    if (!Array.isArray(this.stage.radixKeys)) {
-      throw new Error('top-sort stage is missing wasm kernel');
-    }
-    if (!this.kernel) {
-      this.kernel = await instantiateKernel(
-        stageEntrypoint(this.stage, 'qdb_top_sort_update'),
-        this.shared);
-    }
-  }
-
-  async add(rowSet) {
-    await this.ensureKernels();
-    if (!this.stateBatch) {
-      this.stateBatch = emptyBatchForRowSets([rowSet]);
-    }
-    if (this.limit <= 0) {
-      releaseWasmRowSet(rowSet);
-      return;
-    }
-
-    const n = selectedRowCount([rowSet]);
-    if (n === 0) {
-      releaseWasmRowSet(rowSet);
-      return;
-    }
-
-    const arena = this.shared.arena;
-    const oldStateBatch = this.stateBatch;
-    const stateWasm = oldStateBatch?.wasm;
-    const stateRowSet = stateWasm
-      ? { rowsetPtr: stateWasm.rowsetPtr, ownedPtr: 0 }
-      : marshalRowSet(
-        arena,
-        this.layout,
-        oldStateBatch.columns,
-        oldStateBatch.rowCount,
-        false,
-        null);
-    const batchRowSet = stableSortRowSetForStore(arena, this.layout, rowSet);
-    const pickCapacity = Math.min(
-      this.limit, this.stateBatch.rowCount + n);
-    const workStride = radixWorkStride(this.stage.radixKeys);
-    const rowIdsPtr = arena.alloc(Math.max(n, pickCapacity, 1) * 8, 8);
-    const workPtr = arena.alloc(Math.max(n, 1) * workStride * 8, 8);
-    const countsPtr = arena.alloc((this.stage.radixNullable ? 257 : 256) * 4, 4);
-    const pickSrcPtr = arena.alloc(Math.max(pickCapacity, 1), 1);
-    const pickIdxPtr = arena.alloc(Math.max(pickCapacity, 1) * 4, 4);
-    const outRowSetPtr = arena.alloc(this.layout.rowset.size, 8);
-    let outRowSetTransferred = false;
-
-    const dv = arena.view();
-    let outRow = 0;
-    const { batch, selection } = rowSet;
-    for (let row = 0; row < batch.rowCount; ++row) {
-      if (!rowSelected(selection, row)) continue;
-      dv.setBigInt64(rowIdsPtr + outRow * 8, makeRowId(0, row), true);
-      ++outRow;
-    }
-
-    try {
-      const out = Number(this.kernel.fn(
-        toWasmPtr(stateRowSet.rowsetPtr),
-        toWasmPtr(batchRowSet.rowsetPtr),
-        toWasmPtr(rowIdsPtr),
-        toWasmPtr(workPtr),
-        toWasmPtr(countsPtr),
-        BigInt(n),
-        // sortInput: the browser has no heap Top-K path, so the kernel always
-        // radix-sorts the batch. Plain i32 bool, like doSort above.
-        1,
-        toWasmPtr(pickSrcPtr),
-        toWasmPtr(pickIdxPtr),
-        BigInt(this.limit),
-        toWasmPtr(outRowSetPtr)));
-      if (out <= 0) {
-        this.stateBatch = emptyBatchForRowSets([rowSet]);
-      } else {
-        outRowSetTransferred = true;
-        this.stateBatch = makeWasmOwnedBatch(
-          { arena, layout: this.layout },
-          outRowSetPtr,
-          outputShapeFromRowSets([rowSet]));
-      }
-    } finally {
-      if (stateRowSet.ownedPtr) {
-        freeMarshalledRowSet(arena, this.layout, stateRowSet.ownedPtr);
-      }
-      if (oldStateBatch?.wasm) {
-        releaseWasmRowSet({ batch: oldStateBatch });
-      }
-      if (batchRowSet.ownedPtr) {
-        freeMarshalledRowSet(arena, this.layout, batchRowSet.ownedPtr);
-      }
-      releaseWasmRowSet(rowSet);
-      if (!outRowSetTransferred) {
-        arena.free(outRowSetPtr);
-      }
-      arena.free(rowIdsPtr);
-      arena.free(workPtr);
-      arena.free(countsPtr);
-      arena.free(pickSrcPtr);
-      arena.free(pickIdxPtr);
-    }
-  }
-
-  finish() {
-    return this.stateBatch || { rowCount: 0, columns: [] };
-  }
-
-  destroy() {
-    releaseWasmBatch(this.stateBatch);
-    this.stateBatch = null;
-  }
-}
-
-class SortTask {
-  constructor(stage, layout, shared) {
-    this.stage = stage;
-    this.layout = layout;
-    this.shared = shared;
-    this.topSort = stage.kind === 'top-sort'
-      ? new TopSortWasmState(stage, layout, shared)
-      : null;
-    this.inputs = [];
-    this.pending = null;
-    this.done = false;
-    this.rows = 0;
-  }
-
-  async execute() {
-    if (this.done) return TaskResult.FINISHED;
-    const input = this.node.inbound[0].connection;
-    const output = this.node.outbound[0].connection;
-
-    if (this.pending) {
-      if (!output.canPush()) return TaskResult.BLOCKED_OUTPUT;
-      output.push({ batch: this.pending, selection: null });
-      if (this.topSort) this.instrumentation?.releaseRetained();
-      output.finish();
-      this.pending = null;
-      this.done = true;
-      return TaskResult.FINISHED;
-    }
-
-    const fetched = input.fetch();
-    if (fetched.result === FetchResult.NO_DATA) return TaskResult.NEED_DATA;
-    if (fetched.result === FetchResult.OK) {
-      if (this.topSort) {
-        await this.topSort.add(fetched.rowSet);
-        if (this.instrumentation && this.topSort.stateBatch) {
-          this.instrumentation.retain({ batch: this.topSort.stateBatch, selection: null }, 0, false);
-        }
-      } else {
-        this.instrumentation?.retain(fetched.rowSet, 0);
-        this.inputs.push(fetched.rowSet);
-      }
-      this.rows += fetched.rowSet.batch.rowCount;
-      return TaskResult.OK;
-    }
-
-    if (this.topSort) {
-      this.pending = this.topSort.finish();
-      return this.execute();
-    }
-
-    if (!Array.isArray(this.stage.radixKeys)) {
-      throw new Error(`${this.stage.kind} stage is missing wasm radix sort kernel`);
-    }
-    const radixNullable = !!this.stage.radixNullable;
-    const kernel = await instantiateKernel(
-      stageEntrypoint(this.stage, 'qdb_sort_run'),
-      this.shared);
-    kernel.nullable = radixNullable;
-    const inputs = this.inputs;
-    this.inputs = [];
-    this.pending = runRadixSortRowSets(
-      kernel, this.layout, inputs, this.stage.radixKeys, null);
-    this.instrumentation?.releaseRetained();
-    return this.execute();
-  }
-
-  destroy() {
-    releaseWasmBatch(this.pending);
-    this.pending = null;
-    for (const rowSet of this.inputs) {
-      releaseWasmRowSet(rowSet);
-    }
-    this.inputs = [];
-    if (this.topSort) {
-      this.topSort.destroy();
-    }
-  }
-}
-
-// A nested (non-root) LIMIT: streams input, keeping rows in [offset, offset+limit)
-// among already-selected rows, then finishes (backpressure stops the producer).
-// The root limit is applied by the sink instead and never reaches here.
 class LimitTask {
   constructor(stage, layout, shared) {
     this.stage = stage;
@@ -4802,20 +4574,6 @@ function joinKeyLabel(key) {
   return `${left} = ${right}`;
 }
 
-function sortKeyLabel(key) {
-  const column = key?.column ?? key?.Column ?? '?';
-  const direction = key?.direction ?? key?.Direction ?? '';
-  const nulls = key?.nulls ?? key?.Nulls ?? '';
-  const parts = [column];
-  if (direction && direction !== 'default') {
-    parts.push(direction);
-  }
-  if (nulls && nulls !== 'default' && nulls !== 'nulls-default') {
-    parts.push(String(nulls).startsWith('nulls-') ? nulls : `nulls ${nulls}`);
-  }
-  return parts.join(' ');
-}
-
 function aggregateLabel(stage) {
   const keys = Array.isArray(stage.groupKeys) && stage.groupKeys.length > 0
     ? ` keys=[${stage.groupKeys.join(', ')}]`
@@ -4856,15 +4614,6 @@ function stageLabel(stage) {
   if (stage.kind === 'cross-join') {
     return stage.hasResidual ? 'cross-join residual' : 'cross-join';
   }
-  if (stage.kind === 'sort' || stage.kind === 'top-sort') {
-    const keys = Array.isArray(stage.sortKeys) && stage.sortKeys.length > 0
-      ? ` [${stage.sortKeys.map(sortKeyLabel).join(', ')}]`
-      : '';
-    const limit = stage.kind === 'top-sort' && stage.limit != null
-      ? ` limit ${stage.limit}`
-      : '';
-    return `${stage.kind}${keys}${limit}`;
-  }
   return stage.kind;
 }
 
@@ -4903,9 +4652,6 @@ function taskNodeForStage(stage, layout, readSourceBatches, onProgress, shared) 
   }
   if (stage.kind === 'cross-join') {
     return makeNode(new CrossJoinTask(stage, layout, shared), stageLabel(stage));
-  }
-  if (stage.kind === 'sort' || stage.kind === 'top-sort') {
-    return makeNode(new SortTask(stage, layout, shared), stageLabel(stage));
   }
   if (stage.kind === 'limit') {
     return makeNode(new LimitTask(stage, layout, shared), stageLabel(stage));

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -78,7 +79,22 @@ constexpr const char* ArenaAdapterTestSource = R"(
       (var columns = (call qdb_rowset_begin out 1 3 2 2))
       (call qdb_rowset_own out 1 (call qdb_alloc 24))
       (call qdb_rowset_take out first)
-      (call qdb_rowset_take out second))))
+      (call qdb_rowset_take out second)))
+
+  ;; Builds a rowset over a fresh column and one more buffer, and frees it.
+  (fun test_rowset_free ((var out <ref TRowSet>)) -> bool
+    (block
+      (var columns = (call qdb_rowset_begin out 1 5 1 0))
+      (call qdb_rowset_own out 1 (call qdb_alloc 40))
+      (call qdb_rowset_free out)
+      (return (== (cast (field out Private) i64) 0))))
+
+  ;; Builds a rowset that takes input, and frees it.
+  (fun test_rowset_free_taken ((var out <ref TRowSet>) (var input <ref TRowSet>))
+    (block
+      (var columns = (call qdb_rowset_begin out 1 5 0 1))
+      (call qdb_rowset_take out input)
+      (call qdb_rowset_free out))))
 )";
 
 std::unique_ptr<NQumir::TLLVMRunner> CompileOwnedBlocks(
@@ -283,6 +299,39 @@ TEST(OwnedBlocks, RowSetOwnsItsBuffersAndTheInputsItTakes) {
     EXPECT_EQ(NQdb::KernelOwnedInputs(owners)[0], 2);
     NQdb::DestroyKernelOwnedRowSet(&out);
     EXPECT_EQ(destroyed, 2);
+    EXPECT_EQ(heap.Bytes(), 0u);
+}
+
+TEST(OwnedBlocks, RowSetFreeReturnsItsBuffersToTheHeap) {
+    void* entry = nullptr;
+    auto runner = CompileOwnedBlocks("test_rowset_free", entry);
+    ASSERT_NE(entry, nullptr);
+    NQdb::TKernelHeap heap;
+    NQdb::TKernelHeapScope scope(heap);
+    NQdb::TRowSet out{};
+    EXPECT_TRUE(reinterpret_cast<bool (*)(NQdb::TRowSet*)>(entry)(&out));
+    EXPECT_EQ(heap.Bytes(), 0u);
+}
+
+TEST(OwnedBlocks, RowSetFreeFailsOnATakenInput) {
+    void* entry = nullptr;
+    auto runner = CompileOwnedBlocks("test_rowset_free_taken", entry);
+    ASSERT_NE(entry, nullptr);
+    NQdb::TKernelHeap heap;
+    NQdb::TKernelHeapScope scope(heap);
+    int destroyed = 0;
+    auto countDestroy = [](NQdb::TRowSet* rowSet) {
+        ++*static_cast<int*>(rowSet->Private);
+    };
+    NQdb::TRowSet input{.Destroy = countDestroy, .Private = &destroyed, .RefCount = 1};
+    NQdb::TRowSet out{};
+    EXPECT_THROW(
+        reinterpret_cast<void (*)(NQdb::TRowSet*, NQdb::TRowSet*)>(entry)(&out, &input),
+        std::logic_error);
+    EXPECT_EQ(destroyed, 0);
+    // The record is intact: the host's destroy still releases the input.
+    NQdb::DestroyKernelOwnedRowSet(&out);
+    EXPECT_EQ(destroyed, 1);
     EXPECT_EQ(heap.Bytes(), 0u);
 }
 

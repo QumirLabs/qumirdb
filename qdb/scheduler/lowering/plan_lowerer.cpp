@@ -2922,7 +2922,7 @@ private:
             .Plan = {
                 .OutputLayouts = layouts,
                 .Keys = sortKeys,
-                .KeyColumns = plan.KeyColumns,
+                .KeyColumns = SortKeyColumns(*Types_, childType, sortKeys),
             },
         };
         std::vector<NScheduler::IConnection*> runConns;

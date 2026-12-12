@@ -229,6 +229,10 @@ void qdb_free(void* ptr) {
     NQdb::TKernelHeap::Free(ptr);
 }
 
+void qdb_kernel_fail(const char* message) {
+    throw std::logic_error(message);
+}
+
 int64_t qdb_filter_string_compare(
     const uint8_t* left, int64_t leftSize,
     const uint8_t* right, int64_t rightSize)

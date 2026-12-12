@@ -117,21 +117,6 @@ struct TLimitBlockingState : TProcessorTaskState<TLimitBlockingState> {
     TLimitProcessor Processor;
 };
 
-struct TSortBlockingState : TProcessorTaskState<TSortBlockingState> {
-    TSortBlockingState(
-        std::vector<TSortKey> keys,
-        std::vector<TSortColumnRef> keyColumns,
-        TSortRadixKernel radixKernel)
-        : Processor(
-            std::move(keys),
-            std::move(keyColumns),
-            std::move(radixKernel))
-    {}
-
-    TSortProcessor Processor;
-    bool InputFinished = false;
-};
-
 struct TWindowBlockingState : TProcessorTaskState<TWindowBlockingState> {
     TWindowBlockingState(
         std::vector<TSortKey> keys,
@@ -245,23 +230,6 @@ struct TMergeState : TProcessorTaskState<TMergeState> {
     TMergeProcessor Processor;
     std::vector<bool> RunFinished;
     bool InputsDone = false;
-};
-
-struct TTopSortBlockingState : TProcessorTaskState<TTopSortBlockingState> {
-    TTopSortBlockingState(
-        std::vector<TSortKey> keys,
-        std::vector<TSortColumnRef> keyColumns,
-        TSortRadixKernel radixKernel,
-        int64_t limit)
-        : Processor(
-            std::move(keys),
-            std::move(keyColumns),
-            std::move(radixKernel),
-            limit)
-    {}
-
-    TTopSortProcessor Processor;
-    bool InputFinished = false;
 };
 
 struct TLateMaterializeBlockingState : TProcessorTaskState<TLateMaterializeBlockingState> {

@@ -139,32 +139,16 @@ NQumir::NAst::TExprPtr BuildSortRowIdLessAst(
     NQumir::NAst::TTypeFactory& types,
     const std::vector<TSortRadixKeyInput>& keys);
 
-// Heap Top-K program (entry qdb_top_k_select). It keeps the first K packed row
-// ids in SQL sort order and returns their count. The tail holds unspecified
-// values, not the remaining row ids.
-NQumir::NAst::TExprPtr BuildHeapTopKProgramAst(
-    NKernel::TQueryModules& modules,
-    const std::vector<TSortRadixKeyInput>& keys);
-
-// Radix composite sort program. With a materialize schema it exports one
-// stage-level entry qdb_sort_run: optionally sorts packed TRowId values
-// in-place, then materializes a requested slice into a kernel-owned TRowSet.
-// `nullable` picks the null-aware key order. Throws on an unsupported key/output type.
-NQumir::NAst::TExprPtr BuildRadixSortProgramAst(
+// The sort stage program (kernel/state/sort.oz). Its Run slot sorts packed row
+// ids by `keys` and gathers a slice of them into a kernel-owned rowset of
+// `inputType`; with `top` the Update slot merges a batch into the kept rows and
+// the Select slot moves a batch's first rows to the front through a heap.
+// Throws on an unsupported key/output type.
+NQumir::NAst::TExprPtr BuildSortProgramAst(
     NKernel::TQueryModules& modules,
     const std::vector<TSortRadixKeyInput>& keys,
-    const NQumir::NAst::TStructType* materializeType = nullptr,
-    bool nullable = false);
-
-// Top-sort program (entry qdb_top_sort_update): optionally sorts incoming batch
-// row ids with the same radix cascade as full sort, merges the current top-K
-// state with that sorted batch, and with a materialize schema writes the new
-// state into a kernel-owned TRowSet. pick_src/pick_idx are scratch buffers, not
-// host output.
-NQumir::NAst::TExprPtr BuildTopSortMergeProgramAst(
-    NKernel::TQueryModules& modules,
-    const std::vector<TSortRadixKeyInput>& keys,
-    const NQumir::NAst::TStructType* materializeType = nullptr);
+    const NQumir::NAst::TStructType& inputType,
+    bool top);
 
 // One window function to materialize as an appended output column. Func is the
 // internal kernel variant ("rank", "row_number", "sum_prefix",
@@ -508,8 +492,7 @@ public:
         uint32_t Kernel = 0;
     };
 
-    // Radix sort kernel (entry 0 of its program). The window kernel reuses
-    // this ABI, and so does the nullable variant.
+    // The window kernel's sort run (entry 0 of its program).
     struct TSortRadixCompositeDispatch {
         int64_t operator()(
             TRowSet* store, int64_t* rowIds, int64_t* work, uint32_t* counts,
@@ -526,8 +509,6 @@ public:
         // Index of the kernel in the sink (0 without a sink).
         uint32_t Kernel = 0;
     };
-
-    using TSortRadixCompositeNullableDispatch = TSortRadixCompositeDispatch;
 
     // The range-scheme entries of a window program (wiki Window-parallelism).
     struct TWindowRangeDispatch {
@@ -572,35 +553,6 @@ public:
         std::shared_ptr<TKernelSlot> Slot;
     };
 
-    struct TTopSortDispatch {
-        int64_t operator()(
-            TRowSet* state, TRowSet* batch, int64_t* rowIds, int64_t* work,
-            uint32_t* counts, int64_t n, bool sortInput, uint8_t* pickSrc,
-            uint32_t* pickIdx, int64_t limit, TRowSet* output) const;
-
-        explicit operator bool() const
-        {
-            return Slot != nullptr;
-        }
-
-        std::shared_ptr<TKernelSlot> Slot;
-        uint32_t Kernel = 0;
-    };
-
-    struct THeapTopKDispatch {
-        int64_t operator()(
-            TRowSet* store, int64_t* rowIds, int64_t size, int64_t limit) const;
-
-        explicit operator bool() const
-        {
-            return Slot != nullptr;
-        }
-
-        std::shared_ptr<TKernelSlot> Slot;
-        uint32_t Kernel = 0;
-    };
-
-
     // sizeof(HashTable) per modules/qumirdb.cpp's layout - callers of
     // CompileAggregate must allocate a zero-initialized buffer this large
     // for `ht`. It embeds the row layout's RowArena, RowTable and
@@ -636,17 +588,12 @@ public:
     // kernel writes each expression to its output buffer, casting to that type.
     TProjectDispatch CompileProject(const NKernel::TOperatorKernelSpec& spec);
 
-    TSortRadixCompositeDispatch CompileRadixSortComposite(
+    // Compiles the sort stage kernel (BuildSortProgramAst); a top-sort with
+    // `top`. Its entries follow TKernelCreateFn and TKernelExecuteFn.
+    TGeneratedKernel CompileSort(
         const std::vector<TSortRadixKeyInput>& keys,
-        const NQumir::NAst::TStructType* materializeType);
-    TSortRadixCompositeNullableDispatch CompileRadixSortCompositeNullable(
-        const std::vector<TSortRadixKeyInput>& keys,
-        const NQumir::NAst::TStructType* materializeType);
-    TTopSortDispatch CompileTopSort(
-        const std::vector<TSortRadixKeyInput>& keys,
-        const NQumir::NAst::TStructType* materializeType = nullptr);
-    THeapTopKDispatch CompileHeapTopK(
-        const std::vector<TSortRadixKeyInput>& keys);
+        const NQumir::NAst::TStructType& inputType,
+        bool top);
 
     // Window kernel (entry qdb_window_run, reuses the sort dispatch ABI): sorts
     // by `keys` (partition ++ order), then materializes input columns followed
@@ -756,9 +703,7 @@ TKernelCompiler::TAggregateHashDispatch BindAggregateHash(
     std::shared_ptr<TKernelSlot> slot,
     std::vector<int64_t> keyColumns);
 
-// Bind a sort, top-sort or heap top-k kernel from its slot; the Compile*
-// functions end with these calls. BindSortRadixComposite also binds the
-// nullable sort and the window kernel.
+// Bind a window kernel from its slot; CompileWindow ends with these calls.
 TKernelCompiler::TSortRadixCompositeDispatch BindSortRadixComposite(
     std::shared_ptr<TKernelSlot> slot);
 
@@ -766,12 +711,6 @@ TKernelCompiler::TWindowRangeDispatch BindWindowRange(
     std::shared_ptr<TKernelSlot> slot);
 
 TKernelCompiler::TWindowTopDispatch BindWindowTop(
-    std::shared_ptr<TKernelSlot> slot);
-
-TKernelCompiler::TTopSortDispatch BindTopSort(
-    std::shared_ptr<TKernelSlot> slot);
-
-TKernelCompiler::THeapTopKDispatch BindHeapTopK(
     std::shared_ptr<TKernelSlot> slot);
 
 } // namespace NQdb
