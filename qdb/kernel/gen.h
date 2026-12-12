@@ -116,6 +116,15 @@ NQumir::NAst::TExprPtr KernelParamIdent(
     NQumir::NAst::TTypeFactory& types, const std::string& name, NQumir::TLocation loc);
 bool IsKernelParamIdent(const NQumir::NAst::TIdentExpr& ident);
 
+// The entries of the stage kernel of `op` (kernel ABI #298), which forward to
+// its library: <op>_create(params) returns qdb_<op>_create(params, slots...),
+// and <op>_execute(state, port, input, output) returns qdb_<op>_execute of the
+// same. slots are the library's function slots (fnptr expressions).
+std::vector<NQumir::NAst::TExprPtr> GenStageEntriesAst(
+    NQumir::NAst::TTypeFactory& types,
+    const std::string& op,
+    std::vector<NQumir::NAst::TExprPtr> slots);
+
 // Builds the filter stage of the kernel ABI: filter_create and filter_execute
 // over the library of kernel/state/filter.oz, and its entry point
 // void filter_entry(rowSet, selection, arena, regexHandles), which writes the
