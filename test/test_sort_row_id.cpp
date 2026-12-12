@@ -252,7 +252,8 @@ struct TStringColumn {
     std::vector<uint8_t> Mask;
     NQdb::TColumn Column{};
 
-    // offsetBase: the offsets start there, as the slice of a larger Arrow buffer does.
+    // offsetBase: the offsets start there and Column.Data points at that byte, as the Parquet
+    // source sets up a slice of a larger Arrow buffer (docs/arch/string_values.md).
     TStringColumn(const std::vector<std::string>& values,
                   std::vector<uint8_t> mask, int32_t offsetBase = 0)
         : Data(offsetBase, '#'), Offsets(values.size() + 1, offsetBase), Mask(std::move(mask)) {
@@ -261,7 +262,7 @@ struct TStringColumn {
             Offsets[i + 1] = static_cast<int32_t>(Data.size());
         }
         Column = {
-            .Data = Data.data(),
+            .Data = Data.data() + offsetBase,
             .Mask = Mask.empty() ? nullptr : Mask.data(),
             .Offsets = Offsets.data(),
             .OffsetWidth = 4,

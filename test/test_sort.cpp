@@ -409,9 +409,10 @@ protected:
     }
 
     // The stage over (k string, v i64).
-    TSortPlanData CompileStringKey(const std::vector<TSortKey>& keys) {
+    TSortPlanData CompileStringKey(const std::vector<TSortKey>& keys, bool nullable) {
+        auto string = TestTypes().Make<NQumir::NAst::TStringType>();
         const auto inputType = TestTypes().MakeStruct({
-            {"k", TestTypes().Make<NQumir::NAst::TStringType>()}, {"v", TestTypes().MakeInteger()}});
+            {"k", nullable ? MakeNullableType(TestTypes(), string) : string}, {"v", TestTypes().MakeInteger()}});
         return BuildSortPlanData(TestTypes(), inputType, keys, "sort", std::nullopt, {
             .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &Kernels_, .Backend = GetParam()});
     }
@@ -513,12 +514,13 @@ TEST_P(SortKernelTask, OrdersNullKeysAsAsked) {
 }
 
 // Strings of a shared prefix longer than 8 bytes, duplicates and empty strings, in batches
-// that start their offsets at a base, as slices of a larger Arrow buffer do.
+// that start their offsets at a base, with Data at that byte, as the Parquet source slices a buffer.
 TEST_P(SortKernelTask, SortsStringKeys) {
     std::mt19937 random(42);
     struct TStringBatch {
         std::vector<std::string> K;
         std::vector<int64_t> V;
+        std::vector<uint8_t> Mask;
         std::string Data;
         std::vector<int32_t> Offsets;
         std::array<TColumn, 2> Columns{};
@@ -531,7 +533,8 @@ TEST_P(SortKernelTask, SortsStringKeys) {
                 Offsets.push_back(static_cast<int32_t>(Data.size()));
             }
             Columns = {
-                TColumn{.Data = Data.data(), .Offsets = Offsets.data(), .OffsetWidth = 4},
+                TColumn{.Data = Data.data() + offsetBase, .Mask = Mask.empty() ? nullptr : Mask.data(),
+                        .Offsets = Offsets.data(), .OffsetWidth = 4},
                 TColumn{.Data = reinterpret_cast<char*>(V.data())},
             };
             return TRowSet{
@@ -545,35 +548,62 @@ TEST_P(SortKernelTask, SortsStringKeys) {
         }
     };
     std::vector<TStringBatch> batches(2);
-    std::vector<std::pair<std::string, int64_t>> expected;
+    // Every 7th row is NULL (an empty string in the data) when the key is nullable.
+    using TStringRow = std::tuple<bool, std::string, int64_t>;
+    std::vector<TStringRow> all;
     int64_t v = 0;
     for (auto& batch : batches) {
+        batch.Mask.assign(32, 0xff);
         for (int i = 0; i < 250; ++i, ++v) {
             std::string value = (i % 3 == 0) ? "shared-prefix-longer-than-8-" : "";
             const int length = static_cast<int>(random() % 12);
             for (int j = 0; j < length; ++j) {
                 value += static_cast<char>('a' + random() % 4);
             }
+            const bool null = v % 7 == 0;
+            if (null) {
+                value.clear();
+                batch.Mask[i / 8] &= ~(1 << (i % 8));
+            }
             batch.K.push_back(value);
             batch.V.push_back(v);
-            expected.emplace_back(std::move(value), v);
+            all.emplace_back(null, std::move(value), v);
         }
     }
 
+    for (bool nullable : {true, false}) {
     for (bool desc : {false, true}) {
+        // NULLs sort last ascending and first descending.
+        auto expected = all;
+        for (auto& row : expected) {
+            std::get<0>(row) = nullable && std::get<0>(row);
+        }
         std::sort(expected.begin(), expected.end(), [&](const auto& a, const auto& b) {
-            return a.first != b.first ? (desc ? b.first < a.first : a.first < b.first) : a.second < b.second;
+            const bool aNull = nullable && std::get<0>(a);
+            const bool bNull = nullable && std::get<0>(b);
+            if (aNull != bNull) {
+                return aNull != desc;
+            }
+            if (!aNull && std::get<1>(a) != std::get<1>(b)) {
+                return desc ? std::get<1>(b) < std::get<1>(a) : std::get<1>(a) < std::get<1>(b);
+            }
+            return std::get<2>(a) < std::get<2>(b);
         });
         const auto plan = CompileStringKey({
-            {.Column = "k", .Direction = desc ? ESortDirection::Desc : ESortDirection::Asc}, {.Column = "v"}});
+            {.Column = "k", .Direction = desc ? ESortDirection::Desc : ESortDirection::Asc}, {.Column = "v"}}, nullable);
         int released = 0;
         std::vector<TRowSet> inputs;
+        for (auto& batch : batches) {
+            if (!nullable) {
+                batch.Mask.clear();
+            }
+        }
         inputs.push_back(batches[0].RowSet(&released, 0));
         inputs.push_back(batches[1].RowSet(&released, 1000));
         auto outputs = NTest::RunKernelTask(Kernels_[plan.Kernel].Slot, plan.Words, std::move(inputs));
         EXPECT_EQ(released, 2);
 
-        std::vector<std::pair<std::string, int64_t>> rows;
+        std::vector<TStringRow> rows;
         for (auto& output : outputs) {
             const auto& column = output.Columns[0];
             const auto* ids = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
@@ -582,11 +612,14 @@ TEST_P(SortKernelTask, SortsStringKeys) {
                     return column.OffsetWidth == 4 ? static_cast<int64_t>(static_cast<const int32_t*>(column.Offsets)[at])
                                                    : static_cast<const int64_t*>(column.Offsets)[at];
                 };
-                rows.emplace_back(std::string(column.Data + offset(row), column.Data + offset(row + 1)), ids[row]);
+                const bool null = !KValid(column, row);
+                rows.emplace_back(null,
+                    std::string(column.Data + offset(row) - offset(0), column.Data + offset(row + 1) - offset(0)), ids[row]);
             }
             Release(&output);
         }
-        EXPECT_EQ(rows, expected) << "desc " << desc;
+        EXPECT_EQ(rows, expected) << "nullable " << nullable << " desc " << desc;
+    }
     }
 }
 
