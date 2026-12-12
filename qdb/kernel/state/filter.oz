@@ -33,7 +33,8 @@
       (var indices = (cast 0 <ptr i64>))
       (if (> kept 0)
         (block
-          (= indices (cast (call qdb_alloc (* kept 8)) <ptr i64>))
+          (= indices
+            (cast (call qdb_alloc (* kept (call builtin::sizeof (cast 0 <ptr i64>)))) <ptr i64>))
           (var i = 0)
           (while (< i kept)
             (block

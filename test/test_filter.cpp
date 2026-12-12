@@ -14,6 +14,7 @@
 #include <qumir/parser/core/printer.h>
 #include <qumir/parser/type.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -497,36 +498,40 @@ TEST_P(FilterKernelTask, AnswersTheCallWithoutInputWithNeedInput) {
 }
 
 // Create decodes the words once: execute narrows by them after the host's words
-// change.
+// change, to column 1 or to no column.
 TEST_P(FilterKernelTask, DecodesItsWordsOnceAtCreate) {
     auto kernel = Compile();
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
     TStringArena strings;
-    std::vector<int64_t> words = {1, 1};
-    const TKernelParams params{.Strings = &strings, .Words = words.data()};
-    auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
-    words[0] = -1;
-    words[1] = 0;
     std::vector<int64_t> values = {0, 2, 3};
     std::vector<int64_t> other = {7, 8, 9};
     TColumn columns[] = {
         {.Data = reinterpret_cast<char*>(values.data())},
         {.Data = reinterpret_cast<char*>(other.data())},
     };
-    int released = 0;
-    TRowSet input{.Columns = columns, .ColumnCount = 2, .RowCount = 3,
-        .Destroy = CountRelease, .Private = &released, .RefCount = 1};
-    TRowSet output = {};
+    for (std::vector<int64_t> words : {std::vector<int64_t>{1, 1}, std::vector<int64_t>{0}}) {
+        SCOPED_TRACE(words[0]);
+        const auto kept = words[0];
+        const TKernelParams params{.Strings = &strings, .Words = words.data()};
+        auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
+        std::ranges::fill(words, -1);
+        int released = 0;
+        TRowSet input{.Columns = columns, .ColumnCount = 2, .RowCount = 3,
+            .Destroy = CountRelease, .Private = &released, .RefCount = 1};
+        TRowSet output = {};
 
-    EXPECT_EQ(kernel.Slot->Call<TKernelExecuteFn>(1, state, int64_t{0}, &input, &output),
-        KernelNeedInput);
-    ASSERT_EQ(output.ColumnCount, 1);
-    EXPECT_EQ(output.Columns[0].Data, columns[1].Data);
-    Release(&input);
-    EXPECT_EQ(released, 0);
-    DestroyKernelOwnedRowSet(&output);
-    EXPECT_EQ(released, 1);
+        EXPECT_EQ(kernel.Slot->Call<TKernelExecuteFn>(1, state, int64_t{0}, &input, &output),
+            KernelNeedInput);
+        ASSERT_EQ(output.ColumnCount, kept);
+        if (kept == 1) {
+            EXPECT_EQ(output.Columns[0].Data, columns[1].Data);
+        }
+        Release(&input);
+        EXPECT_EQ(released, 0);
+        DestroyKernelOwnedRowSet(&output);
+        EXPECT_EQ(released, 1);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, FilterKernelTask, testing::Values(
