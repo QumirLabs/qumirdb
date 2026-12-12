@@ -14,19 +14,64 @@
   ;; The output keeps the input's columns that pass through and owns the buffers
   ;; of the computed ones and the input it takes (qdb_rowset_take).
 
-  ;; The state: the params and the query's entry point, which fills the buffers
-  ;; of the computed columns for a batch.
+  ;; The state: the query's entry point, which fills the buffers of the computed
+  ;; columns for a batch, and the stage's words decoded once by create.
   (type ProjectState <struct
-    (Params <ptr KernelParams>)
-    (Entry <fnptr void (<ref TRowSet> <ptr <ptr u8>> <ptr i8> <ptr <ptr i8>> <ptr u8>)>)>)
+    (Entry <fnptr void (<ref TRowSet> <ptr <ptr u8>> <ptr i8> <ptr <ptr i8>> <ptr u8>)>)
+    (Strings <ptr i8>)
+    (Regexes <ptr <ptr i8>>)
+    (SelectedOnly i64)
+    (Columns i64)
+    (Computed i64)
+    (Buffers i64)
+    (Sources <ptr i64>)
+    (Widths <ptr i64>)
+    (Flags <ptr i64>)>)
 
   (fun qdb_project_create
        ((var params <ptr KernelParams>)
         (var entry <fnptr void (<ref TRowSet> <ptr <ptr u8>> <ptr i8> <ptr <ptr i8>> <ptr u8>)>)) -> <ptr u8>
     (block
+      (var words = (field (index params 0) Words))
+      (var column_count = (index words 1))
+      (var computed_count = (index words 2))
+      (var computed_words = (+ 3 column_count))
+      (var sources = (cast (call qdb_alloc (* (+ column_count 1) 8)) <ptr i64>))
+      (var widths = (cast (call qdb_alloc (* (+ computed_count 1) 8)) <ptr i64>))
+      (var flags = (cast (call qdb_alloc (* (+ computed_count 1) 8)) <ptr i64>))
+      (var i = 0)
+      (while (< i column_count)
+        (block
+          (= sources [i] (index words (+ 3 i)))
+          (= i (+ i 1))))
+      ;; The buffers the output owns: the columns, then per computed column its
+      ;; data, a string's offsets and a nullable column's mask.
+      (var buffers = 0)
+      (var k = 0)
+      (while (< k computed_count)
+        (block
+          (= widths [k] (index words (+ computed_words (* k 2))))
+          (= flags [k] (index words (+ computed_words (+ (* k 2) 1))))
+          (= buffers (+ buffers 1))
+          (if (!= (& (index flags k) 1) 0)
+            (block (= buffers (+ buffers 1))))
+          (if (!= (& (index flags k) 2) 0)
+            (block (= buffers (+ buffers 1))))
+          (= k (+ k 1))))
       (var state = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr ProjectState>)))
                          <ptr ProjectState>))
-      (= state [0] (: (struct ((Params params) (Entry entry))) ProjectState))
+      (= state [0]
+        (: (struct ((Entry entry)
+                    (Strings (field (index params 0) Strings))
+                    (Regexes (field (index params 0) Regexes))
+                    (SelectedOnly (index words 0))
+                    (Columns column_count)
+                    (Computed computed_count)
+                    (Buffers buffers)
+                    (Sources sources)
+                    (Widths widths)
+                    (Flags flags)))
+           ProjectState))
       (return (cast state <ptr u8>))))
 
   ;; Zeroed bytes: a row the entry point skips keeps its value empty.
@@ -73,30 +118,17 @@
       (var n = (field (index input 0) RowCount))
       (var projects = (cast state <ptr ProjectState>))
       (var project = (index projects 0))
-      (var params = (field project Params))
-      (var strings = (field (index params 0) Strings))
-      (var regexes = (field (index params 0) Regexes))
-      (var words = (field (index params 0) Words))
-      (var selected_only = (index words 0))
-      (var column_count = (index words 1))
-      (var computed_count = (index words 2))
-      (var computed_words = (+ 3 column_count))
+      (var strings = (field project Strings))
+      (var regexes = (field project Regexes))
+      (var selected_only = (field project SelectedOnly))
+      (var column_count = (field project Columns))
+      (var computed_count = (field project Computed))
+      (var sources = (field project Sources))
+      (var widths = (field project Widths))
+      (var flags = (field project Flags))
       (var selection = (field (index input 0) Selection))
 
-      ;; The buffers the output owns: the columns, then per computed column its
-      ;; data, a string's offsets and a nullable column's mask.
-      (var buffers = 0)
-      (var k = 0)
-      (while (< k computed_count)
-        (block
-          (var flags = (index words (+ computed_words (+ (* k 2) 1))))
-          (= buffers (+ buffers 1))
-          (if (!= (& flags 1) 0)
-            (block (= buffers (+ buffers 1))))
-          (if (!= (& flags 2) 0)
-            (block (= buffers (+ buffers 1))))
-          (= k (+ k 1))))
-      (var out_columns = (call qdb_rowset_begin output column_count n buffers 1))
+      (var out_columns = (call qdb_rowset_begin output column_count n (field project Buffers) 1))
       (field_assign output Selection selection)
       (var slot = 1)
 
@@ -106,19 +138,17 @@
                          (* (+ (* computed_count 3) 1)
                             (call builtin::sizeof (cast 0 <ptr <ptr u8>>))))
                        <ptr <ptr u8>>))
-      (= k 0)
+      (var k = 0)
       (while (< k computed_count)
         (block
-          (var width = (index words (+ computed_words (* k 2))))
-          (var flags = (index words (+ computed_words (+ (* k 2) 1))))
-          (var data = (call qdb_project_alloc_zeroed (* n width)))
+          (var data = (call qdb_project_alloc_zeroed (* n (index widths k))))
           (= out [k] (cast data <ptr u8>))
           ;; A string's views are scratch: its bytes are copied below.
-          (if (== (& flags 1) 0)
+          (if (== (& (index flags k) 1) 0)
             (block
               (call qdb_rowset_own output slot data)
               (= slot (+ slot 1))))
-          (if (!= (& flags 2) 0)
+          (if (!= (& (index flags k) 2) 0)
             (block
               (var mask = (call qdb_project_alloc_zeroed (call qdb_mask_bytes n)))
               (= out [(+ computed_count k)] (cast mask <ptr u8>))
@@ -143,8 +173,7 @@
           (= k 0)
           (while (< k computed_count)
             (block
-              (var flags = (index words (+ computed_words (+ (* k 2) 1))))
-              (if (!= (& flags 1) 0)
+              (if (!= (& (index flags k) 1) 0)
                 (block
                   (var views = (cast (index out k) <ptr StringView>))
                   (var offsets = (cast (call qdb_alloc (* (+ n 1) 8)) <ptr i64>))
@@ -182,19 +211,19 @@
       (var i = 0)
       (while (< i column_count)
         (block
-          (var spec = (index words (+ 3 i)))
+          (var spec = (index sources i))
           (if (>= spec 0)
             (block
               (= out_columns [i] (index input_columns spec)))
             (block
               (var c = (- (- 0 spec) 1))
-              (var flags = (index words (+ computed_words (+ (* c 2) 1))))
+              (var c_flags = (index flags c))
               (var mask = (cast 0 <ptr u8>))
-              (if (!= (& flags 2) 0)
+              (if (!= (& c_flags 2) 0)
                 (block (= mask (index out (+ computed_count c)))))
               (var offsets = (cast 0 <ptr i64>))
               (var offset_width = (: 0 u8))
-              (if (!= (& flags 1) 0)
+              (if (!= (& c_flags 1) 0)
                 (block
                   (= offsets (cast (index out (+ (* computed_count 2) c)) <ptr i64>))
                   (= offset_width (: 8 u8))))
