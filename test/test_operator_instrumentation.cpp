@@ -696,15 +696,20 @@ TEST(OperatorInstrumentation, KernelsReportTheirHashTables) {
     TExecutionState state(1);
     TExecutionContext context{.State = &state};
 
-    for (int call = 0; call < 3; ++call) {
-        EXPECT_EQ(ExecuteTask(node, context), ETaskResult::OK);
-    }
+    EXPECT_EQ(ExecuteTask(node, context), ETaskResult::OK);
     const auto& counters = *node.Instrumentation;
     EXPECT_TRUE(counters.HasHash);
+    EXPECT_EQ(counters.Groups, 0u);
+    // The init's report: 8 slots, or the 16 of one SSE2 swiss group.
+    const auto initialCapacity = counters.HashCapacity;
+    EXPECT_TRUE(initialCapacity == 8 || initialCapacity == 16) << initialCapacity;
+    for (int call = 0; call < 2; ++call) {
+        EXPECT_EQ(ExecuteTask(node, context), ETaskResult::OK);
+    }
     EXPECT_EQ(counters.Groups, 100u);
     EXPECT_EQ(counters.HashCapacity, 128u);
-    // 8 to 128 slots, over two batches.
-    EXPECT_EQ(counters.Rehashes, 4u);
+    // Every doubling up to 128 slots, over two batches.
+    EXPECT_EQ(counters.Rehashes, std::countr_zero(uint64_t{128}) - std::countr_zero(initialCapacity));
     const auto memory = counters.HashMemoryPeakBytes;
     EXPECT_GT(memory, 128u * 8u);
     EXPECT_EQ(ExecuteTask(node, context), ETaskResult::FINISHED);
