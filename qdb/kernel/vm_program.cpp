@@ -53,8 +53,11 @@ public:
         NQumir::NIR::TFunction& function,
         std::vector<int64_t> args)
     {
+        // A kernel can call a kernel of its own program through an extern (the
+        // instrumentation does); the interpreter is not reentrant, so that call
+        // runs on another instance. Kernels have no module state to differ.
         auto it = std::ranges::find_if(Instances_, [&](const auto& instance) {
-            return instance->Program == program;
+            return instance->Program == program && !instance->Running;
         });
         if (it == Instances_.end()) {
             auto instance = std::make_unique<TInstance>(program);
@@ -64,7 +67,9 @@ public:
             }
             it = Instances_.insert(Instances_.end(), std::move(instance));
         }
-        auto result = (*it)->Interpreter.Invoke(function, std::move(args));
+        auto* instance = it->get();
+        TRunningGuard running(*instance);
+        auto result = instance->Interpreter.Invoke(function, std::move(args));
         if (!result) {
             throw std::runtime_error("VM kernel call failed: " + result.error().ToString());
         }
@@ -79,9 +84,27 @@ private:
         {}
 
         std::shared_ptr<TVmProgram> Program;
+        bool Running = false;
         std::ostringstream Out;
         std::istringstream In;
         NQumir::NIR::TInterpreter Interpreter;
+    };
+
+    // Marks an instance busy for one call, however it ends.
+    class TRunningGuard {
+    public:
+        explicit TRunningGuard(TInstance& instance)
+            : Instance_(instance)
+        {
+            Instance_.Running = true;
+        }
+
+        ~TRunningGuard() {
+            Instance_.Running = false;
+        }
+
+    private:
+        TInstance& Instance_;
     };
 
     std::vector<std::unique_ptr<TInstance>> Instances_;

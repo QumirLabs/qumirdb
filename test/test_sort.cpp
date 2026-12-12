@@ -4,7 +4,9 @@
 
 #include <stdint.h>
 
+#include <qdb/exec/instrumentation/operator.h>
 #include <qdb/exec/planner_helpers.h>
+#include <qdb/kernel/finalize.h>
 #include <qdb/kernel/kept_inputs.h>
 #include <qdb/kernel/lib.h>
 #include <qdb/plan/types/nullable.h>
@@ -1002,6 +1004,29 @@ TEST_P(SortKernelTask, KeepsEachBatchUntilItsLastRowIsOutput) {
     ASSERT_EQ(lastRows.size(), 476u);
     EXPECT_EQ(lastRows.back(), TSortRow(0, 0));
     EXPECT_EQ(lowReleased, 1);
+}
+
+// The retained-input observation runs the instrumentation kernel from inside the
+// sort kernel, through an extern: a call into the program that is already running.
+TEST_P(SortKernelTask, ObservesRetainedInputsFromInsideTheKernel) {
+    auto i64 = TestTypes().MakeInteger();
+    const auto inputType = TestTypes().MakeStruct({{"k", i64}, {"v", i64}});
+    TKernelCompilerOptions options{
+        .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &Kernels_, .BindNow = false, .Backend = GetParam()};
+    const auto plan = BuildSortPlanData(TestTypes(), inputType, {{.Column = "k"}, {.Column = "v"}}, "sort", std::nullopt, options);
+    TOperatorInstrumentation counters;
+    counters.Kernel = TKernelCompiler(options).CompileInstrumentation();
+    counters.Inputs.push_back(TRowSetInstrumentation{.Kernel = counters.Kernel, .Widths = {8, 8}});
+    FinalizeKernels(Kernels_, SharedTestTypes(), TestAnnotation(), GetParam());
+
+    std::vector<TSortBatch> batches = {
+        {.K = {3, 1, 2}, .V = {30, 10, 20}}, {.K = {6, 4, 5}, .V = {60, 40, 50}}};
+    TExecutionState state(1);
+    TExecutionContext worker{.State = &state};
+    TTaskExecutionGuard pin(worker, 0, &counters);
+    const auto outputs = Run(plan, batches);
+    EXPECT_EQ(Concat(outputs), (std::vector<TSortRow>{{1, 10}, {2, 20}, {3, 30}, {4, 40}, {5, 50}, {6, 60}}));
+    EXPECT_EQ(counters.RetainedInputPeakBytes, 2 * 3 * 2 * 8u);
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, SortKernelTask, testing::Values(
