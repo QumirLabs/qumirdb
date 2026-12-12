@@ -46,6 +46,10 @@
         (var input <ptr TRowSet>)
         (var output <ref TRowSet>)) -> i64
     (block
+      ;; The call without input asks for the next output: the filter keeps none.
+      (if (== port (call qdb_kernel_no_input))
+        (block (return (call qdb_kernel_need_input 0))))
+      ;; A null input ends its port.
       (if (== (cast input i64) 0)
         (block (return (call qdb_kernel_finished))))
       (var n = (field (index input 0) RowCount))

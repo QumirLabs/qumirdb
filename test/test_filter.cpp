@@ -418,14 +418,19 @@ void CountRelease(TRowSet* rowSet) {
 
 // The template of an operator on the kernel ABI (#298): its real kernel, built
 // for each backend, driven by TKernelTask through the status loop.
-class FilterKernelTask : public testing::TestWithParam<EKernelBackend> {};
+class FilterKernelTask : public testing::TestWithParam<EKernelBackend> {
+protected:
+    TGeneratedKernel Compile() const {
+        const auto& inputType = *TestTypes().MakeStruct({{"value", TestTypes().MakeInteger()}});
+        TKernelCompiler compiler({
+            .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
+        return compiler.CompileFilter(NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
+            inputType, ParsePredicate("(> value 1)")));
+    }
+};
 
 TEST_P(FilterKernelTask, ViewsEveryBatchAndReleasesItWithTheView) {
-    const auto& inputType = *TestTypes().MakeStruct({{"value", TestTypes().MakeInteger()}});
-    TKernelCompiler compiler({
-        .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
-    auto kernel = compiler.CompileFilter(NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
-        inputType, ParsePredicate("(> value 1)")));
+    auto kernel = Compile();
     std::vector<std::vector<int64_t>> values = {{0, 2, 3}, {5, 1}};
     std::vector<TColumn> columns;
     for (auto& batch : values) {
@@ -468,6 +473,24 @@ TEST_P(FilterKernelTask, ViewsEveryBatchAndReleasesItWithTheView) {
         Release(&view);
     }
     EXPECT_EQ(released, 2);
+}
+
+// The call without input asks for the next output: the filter keeps none, so it
+// asks for input 0 and leaves the output empty.
+TEST_P(FilterKernelTask, AnswersTheCallWithoutInputWithNeedInput) {
+    auto kernel = Compile();
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
+    TStringArena strings;
+    const std::vector<int64_t> words = {-1};
+    const TKernelParams params{.Strings = &strings, .Words = words.data()};
+    auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
+    TRowSet output = {};
+
+    EXPECT_EQ(kernel.Slot->Call<TKernelExecuteFn>(
+        1, state, KernelNoInput, static_cast<TRowSet*>(nullptr), &output), KernelNeedInput);
+    EXPECT_EQ(output.RowCount, 0);
+    EXPECT_EQ(output.Private, nullptr);
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, FilterKernelTask, testing::Values(

@@ -144,7 +144,10 @@
 
   ;; The statuses of a stage kernel's execute (EKernelStatus, qdb/kernel/generated.h).
   (fun qdb_kernel_need_input ((var port i64)) -> i64 (block (return port)))
+  (fun qdb_kernel_has_output () -> i64 (block (return -2)))
   (fun qdb_kernel_finished () -> i64 (block (return -3)))
+  ;; The port of the call without input that asks for the next output (KernelNoInput).
+  (fun qdb_kernel_no_input () -> i64 (block (return -1)))
 
   ;; realloc implemented in Oz on top of qdb_alloc/qdb_free: the caller passes
   ;; the number of live bytes to preserve (old_size), so we copy only that much
