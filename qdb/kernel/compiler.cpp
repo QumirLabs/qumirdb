@@ -251,8 +251,6 @@ constexpr const char* CacheSchemaVersion = "v1";
 // indices count from 0.
 // qdb_rowset_init nulls the buffers of the owner record until qdb_rowset_own sets them.
 // filter.oz decodes its words once, at create (FilterState.Kept, Indices).
-// state/project.oz runs the project stage; qumirdb.oz gains qdb_row_errors_begin/end.
-constexpr const char* KernelLibVersion = "83";
 // state/project.oz runs the project stage; qumirdb.oz gains qdb_row_errors_begin/end and
 // qdb_string_copy_bytes.
 constexpr const char* KernelLibVersion = "83";
