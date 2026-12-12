@@ -3082,28 +3082,17 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
             Oz::Bin(TOperator(">>"),
                 Oz::Add(Oz::Ident("size"), number(7)),
                 number(3)))
-        .Var("owners", ptrI64Type)
-        .Assign("owners", allocAs(ptrI64Type,
-            Oz::Mul(number(ownedPtrCount + 2), sizeOf(ptrI64Type))))
-        .Stmt(Oz::ArrayAssign("owners", number(0), number(ownedPtrCount)))
-        // No taken inputs (DestroyKernelOwnedRowSet).
-        .Stmt(Oz::ArrayAssign("owners", number(ownedPtrCount + 1), number(0)))
-        .Var("owner_idx", i64Type)
-        .Assign("owner_idx", number(1));
-
-    auto remember = [&](const std::string& ptrName) {
-        builder
-            .Stmt(Oz::ArrayAssign("owners", Oz::Ident("owner_idx"),
-                Oz::Cast(Oz::Ident(ptrName), i64Type)))
-            .Assign("owner_idx",
-                Oz::Add(Oz::Ident("owner_idx"), number(1)));
-    };
-
-    builder
         .Var("columns", ptrColumnType)
-        .Assign("columns", allocAs(ptrColumnType,
-            Oz::Mul(number(std::max<int64_t>(columnCount, 1)), sizeOf(ptrColumnType))));
-    remember("columns");
+        .Assign("columns", Oz::Call("qdb_rowset_begin", {
+            Oz::Ident("out_rowset"), number(columnCount), Oz::Ident("size"),
+            number(ownedPtrCount)}));
+
+    int64_t ownerIndex = 1; // The columns are buffer 0.
+    auto remember = [&](const std::string& ptrName) {
+        builder.Stmt(Oz::Call("qdb_rowset_own", {
+            Oz::Ident("out_rowset"), number(ownerIndex++),
+            Oz::Cast(Oz::Ident(ptrName), ptrI8Type)}));
+    };
 
     builder
         .Var("key_bytes", ptrI64Type)
@@ -3262,13 +3251,6 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
         .Stmt(Oz::If(
             Oz::Bin(TOperator("!="), Oz::Ident("finalized"), Oz::Ident("size")),
             Oz::Block({Oz::Return(number(-1))})))
-        .Stmt(Oz::FieldAssign(Oz::Ident("out_rowset"), "Columns", Oz::Ident("columns")))
-        .Stmt(Oz::FieldAssign(Oz::Ident("out_rowset"), "ColumnCount", number(columnCount)))
-        .Stmt(Oz::FieldAssign(Oz::Ident("out_rowset"), "RowCount", Oz::Ident("size")))
-        .Stmt(Oz::FieldAssign(Oz::Ident("out_rowset"), "Selection", Oz::NullPtr(types, ptrU8Type)))
-        .Stmt(Oz::FieldAssign(Oz::Ident("out_rowset"), "Destroy", Oz::NullPtr(types, ptrI64Type)))
-        .Stmt(Oz::FieldAssign(Oz::Ident("out_rowset"), "Private", Oz::Ident("owners")))
-        .Stmt(Oz::FieldAssign(Oz::Ident("out_rowset"), "RefCount", number(1)))
         .Stmt(Oz::Return(Oz::Ident("size")));
 
     return Oz::Block({std::move(builder).Build()});

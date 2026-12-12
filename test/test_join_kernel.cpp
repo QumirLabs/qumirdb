@@ -187,8 +187,6 @@ TEST_F(JoinKernel, MaterializeLibraryMarksPhysicalWorkersCacheable) {
     for (
         const auto* name :
         {
-            "jm_begin",
-            "jm_record_owner",
             "jt_materialize_bool_column",
             "jt_materialize_binint_column",
             "jt_materialize_string_column",

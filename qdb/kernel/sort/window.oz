@@ -4,8 +4,8 @@
   ;; Window column fillers. Given a sorted row-id permutation (row_ids[start ..
   ;; start+n)) and the input store, compute one output column aligned to the
   ;; sorted order. Reuses the sort row-id helpers (sr_row_valid /
-  ;; sr_load_fixed_key from sort_rowids.oz) and the sort materialize owner list
-  ;; (sort_materialize_record_owner from materialize.oz).
+  ;; sr_load_fixed_key from sort_rowids.oz) and the owner record of the output
+  ;; (qdb_rowset_own).
 
   (fun window_init_i64_output
        ((var n i64)
@@ -14,7 +14,7 @@
         (var data_owner_idx i64)) -> <ptr i64>
     (block
       (var data = (cast (call qdb_alloc (* n (: 8 i64))) <ptr i64>))
-      (call sort_materialize_record_owner out data_owner_idx (cast data <ptr i8>))
+      (call qdb_rowset_own out data_owner_idx (cast data <ptr i8>))
       (field_assign out_col Data (cast data <ptr i8>))
       (field_assign out_col DataBitOffset (: 0 i32))
       (field_assign out_col Mask (cast (: 0 i64) <ptr u8>))
@@ -32,7 +32,7 @@
         (var witness <ptr Value>)) -> <ptr Value>
     (block
       (var data = (cast (call qdb_alloc (* n value_bytes)) <ptr Value>))
-      (call sort_materialize_record_owner out data_owner_idx (cast data <ptr i8>))
+      (call qdb_rowset_own out data_owner_idx (cast data <ptr i8>))
       (field_assign out_col Data (cast data <ptr i8>))
       (field_assign out_col DataBitOffset (: 0 i32))
       (field_assign out_col Mask (cast (: 0 i64) <ptr u8>))
@@ -59,8 +59,8 @@
         (block
           (= mask [mask_i] (: 0 u8))
           (= mask_i (+ mask_i (: 1 i64)))))
-      (call sort_materialize_record_owner out data_owner_idx (cast data <ptr i8>))
-      (call sort_materialize_record_owner out mask_owner_idx (cast mask <ptr i8>))
+      (call qdb_rowset_own out data_owner_idx (cast data <ptr i8>))
+      (call qdb_rowset_own out mask_owner_idx (cast mask <ptr i8>))
       (field_assign out_col Data (cast data <ptr i8>))
       (field_assign out_col DataBitOffset (: 0 i32))
       (field_assign out_col Mask mask)

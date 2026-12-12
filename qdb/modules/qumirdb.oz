@@ -144,6 +144,77 @@
   ;; The port of the call without input that asks for the next output (KernelNoInput).
   (fun qdb_kernel_no_input () -> i64 (block (return -1)))
 
+  ;; The owner record of a rowset a kernel builds (TRowSet.Private), in i64 words:
+  ;; the count of buffers, the buffers, the count of taken inputs, the inputs. The
+  ;; host's DestroyKernelOwnedRowSet frees the buffers and releases the inputs.
+  ;; Cacheable, so the cached library code that calls them stays cached.
+
+  ;; Records buffer i (from 0) of out's owner record.
+  (fun qdb_rowset_own ((var out <ref TRowSet>) (var i i64) (var buffer <ptr i8>))
+    (attrs cacheable)
+    (block
+      (var owners = (field out Private))
+      (= owners [(+ i 1)] (cast buffer i64))))
+
+  ;; Fills out over columns, with an owner record of `buffers` buffers, every one
+  ;; set by qdb_rowset_own, and room for `inputs` taken inputs.
+  (fun qdb_rowset_init
+       ((var out <ref TRowSet>)
+        (var columns <ptr TColumn>)
+        (var column_count i64)
+        (var row_count i64)
+        (var selection <ptr u8>)
+        (var buffers i64)
+        (var inputs i64))
+    (attrs cacheable)
+    (block
+      (var owners = (cast (call qdb_alloc (* (+ (+ buffers inputs) 2) 8)) <ptr i64>))
+      (= owners [0] buffers)
+      (= owners [(+ buffers 1)] 0)
+      (field_assign out Columns columns)
+      (field_assign out ColumnCount column_count)
+      (field_assign out RowCount row_count)
+      (field_assign out Selection selection)
+      (field_assign out Hash (cast 0 <ptr u64>))
+      (field_assign out Destroy (cast 0 <ptr i64>))
+      (field_assign out Private owners)
+      (field_assign out RefCount 1)))
+
+  ;; Fills out over column_count fresh columns (at least one is allocated), which
+  ;; are buffer 0 of its `buffers` buffers; no inputs. Returns the columns.
+  (fun qdb_rowset_begin
+       ((var out <ref TRowSet>)
+        (var column_count i64)
+        (var row_count i64)
+        (var buffers i64)) -> <ptr TColumn>
+    (attrs cacheable)
+    (block
+      (var allocated = column_count)
+      (if (< allocated 1)
+        (block (= allocated 1)))
+      (var columns =
+        (cast (call qdb_alloc (* allocated (call builtin::sizeof (cast 0 <ptr TColumn>))))
+              <ptr TColumn>))
+      (call qdb_rowset_init out columns column_count row_count (cast 0 <ptr u8>) buffers 0)
+      (call qdb_rowset_own out 0 (cast columns <ptr i8>))
+      (return columns)))
+
+  ;; Takes input into out's owner record: out keeps a copy of it, and the host's
+  ;; release of input becomes a no-op.
+  (fun qdb_rowset_take ((var out <ref TRowSet>) (var input <ref TRowSet>))
+    (attrs cacheable)
+    (block
+      (var owners = (field out Private))
+      ;; The word of the count of taken inputs, after the buffers.
+      (var count_at = (+ (index owners 0) 1))
+      (var count = (index owners count_at))
+      (var taken =
+        (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr TRowSet>))) <ptr TRowSet>))
+      (= taken [0] input)
+      (field_assign input Destroy (cast 0 <ptr i64>))
+      (= owners [(+ (+ count_at count) 1)] (cast taken i64))
+      (= owners [count_at] (+ count 1))))
+
   ;; realloc implemented in Oz on top of qdb_alloc/qdb_free: the caller passes
   ;; the number of live bytes to preserve (old_size), so we copy only that much
   ;; instead of the whole old allocation. Word-copy the 8-byte-aligned bulk, then

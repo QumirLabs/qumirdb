@@ -1803,7 +1803,7 @@ NQumir::NAst::TExprPtr GenJoinMaterializeAst(
 
     const auto columns = BuildJoinOutputColumns(types, leftType, rightType, output);
     const int64_t columnCount = static_cast<int64_t>(columns.size());
-    int64_t ownedPtrCount = 1; // columns, recorded by jm_begin
+    int64_t ownedPtrCount = 1; // columns, buffer 0 of qdb_rowset_begin
     for (const auto& column : columns) {
         ownedPtrCount += column.Kind == TJoinOutputColumn::EKind::String
             ? 3
@@ -1862,15 +1862,15 @@ NQumir::NAst::TExprPtr GenJoinMaterializeAst(
         .Assign(
             "columns",
             Oz::Call(
-                "jm_begin",
+                "qdb_rowset_begin",
                 {
-                    number(columnCount),
-                    number(ownedPtrCount),
-                    Oz::Ident("n"),
                     Oz::Ident("out"),
+                    number(columnCount),
+                    Oz::Ident("n"),
+                    number(ownedPtrCount),
                 }));
 
-    int64_t ownerIndex = 2;
+    int64_t ownerIndex = 1;
     for (size_t index = 0; index < columns.size(); ++index) {
         const auto& column = columns[index];
         auto args = workerArgs(column, index);
@@ -2534,7 +2534,7 @@ NQumir::NAst::TExprPtr GenRowJoinMaterializeAst(
         + (output == EJoinOutputColumns::LeftRight
             ? static_cast<int64_t>(rightType.Fields.size())
             : 0);
-    int64_t ownedPtrCount = 1; // columns, recorded by jm_begin
+    int64_t ownedPtrCount = 1; // columns, buffer 0 of qdb_rowset_begin
     for (const auto& column : probeColumns) {
         ownedPtrCount += column.Kind == TJoinOutputColumn::EKind::String
             ? 3
@@ -2567,10 +2567,10 @@ NQumir::NAst::TExprPtr GenRowJoinMaterializeAst(
         .Assign(
             "columns",
             Oz::Call(
-                "jm_begin",
-                {number(columnCount), number(ownedPtrCount), Oz::Ident("n"), Oz::Ident("out")}));
+                "qdb_rowset_begin",
+                {Oz::Ident("out"), number(columnCount), Oz::Ident("n"), number(ownedPtrCount)}));
 
-    int64_t ownerIndex = 2;
+    int64_t ownerIndex = 1;
     auto emitProbeColumn = [&](const TJoinOutputColumn& column, int64_t outIndex) {
         std::vector<TExprPtr> args = {
             Oz::Ident("pairs"),

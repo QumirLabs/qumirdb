@@ -12,9 +12,8 @@
   ;; indices.
   ;;
   ;; An output is a view over its input: the input's columns, possibly narrowed,
-  ;; and a selection of its own. Its owner record (TRowSet.Private) holds the
-  ;; count of buffers to free, the buffers, the count of taken inputs and the
-  ;; inputs; the host's DestroyKernelOwnedRowSet frees and releases them.
+  ;; and a selection of its own. Its owner record holds the selection, the
+  ;; narrowed columns and the input it takes (qdb_rowset_take).
 
   ;; The state: the params and the query's entry point, which fills the
   ;; selection of a batch.
@@ -57,13 +56,12 @@
       (var buffers = 1)
       (if (>= kept 0)
         (block (= buffers 2)))
-      ;; The buffers, then the count of taken inputs and the input.
-      (var owners = (cast (call qdb_alloc (* (+ buffers 3) 8)) <ptr i64>))
-      (var selection = (cast (call qdb_alloc n) <ptr u8>))
-      (= owners [0] buffers)
-      (= owners [1] (cast selection i64))
       (var columns = (field (index input 0) Columns))
-      (var column_count = (field (index input 0) ColumnCount))
+      (var selection = (cast (call qdb_alloc n) <ptr u8>))
+      (call qdb_rowset_init output columns (field (index input 0) ColumnCount) n selection
+        buffers 1)
+      (call qdb_rowset_own output 0 (cast selection <ptr i8>))
+      (field_assign output Hash (field (index input 0) Hash))
       (if (>= kept 0)
         (block
           (var narrowed =
@@ -74,28 +72,14 @@
             (block
               (= narrowed [i] (index columns (index words (+ i 1))))
               (= i (+ i 1))))
-          (= owners [2] (cast narrowed i64))
-          (= columns narrowed)
-          (= column_count kept)))
-      (field_assign output Columns columns)
-      (field_assign output ColumnCount column_count)
-      (field_assign output RowCount n)
-      (field_assign output Selection selection)
-      (field_assign output Hash (field (index input 0) Hash))
-      (field_assign output Destroy (cast 0 <ptr i64>))
-      (field_assign output Private owners)
-      (field_assign output RefCount 1)
+          (call qdb_rowset_own output 1 (cast narrowed <ptr i8>))
+          (field_assign output Columns narrowed)
+          (field_assign output ColumnCount kept)))
       (call (field filter Entry) (index input 0) selection
         (field (index params 0) Strings) (field (index params 0) Regexes))
       ;; ERROR (-1) is not returned yet: a row that fails throws through the entry
       ;; point. Its status will be returned here.
 
-      ;; The view takes its input once the entry point has run: the host's
-      ;; release of input becomes a no-op.
-      (var taken = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr TRowSet>)))
-                         <ptr TRowSet>))
-      (= taken [0] (index input 0))
-      (field_assign (index input 0) Destroy (cast 0 <ptr i64>))
-      (= owners [(+ buffers 1)] 1)
-      (= owners [(+ buffers 2)] (cast taken i64))
+      ;; The view takes its input once the entry point has run.
+      (call qdb_rowset_take output (index input 0))
       (return (call qdb_kernel_need_input 0)))))
