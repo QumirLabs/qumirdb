@@ -950,8 +950,9 @@ NQdb::NScheduler::TSettings ParseSchedulerSettings(const llvm::json::Object& roo
     // (service/static/browser_runtime.js); the row join table is native-only
     // until it is ported there.
     settings.Join.Table = NQdb::NScheduler::EJoinTableKind::Symmetric;
-    // It also keeps every aggregate in the swiss table.
+    // It also keeps every aggregate in the swiss table, and runs it in one stage.
     settings.Aggregate.Table = NQdb::NScheduler::EAggregateTableKind::Swiss;
+    settings.Aggregate.EnablePartial = false;
     // Its sources are read in the browser, which has no dictionary codes.
     settings.Scan.DictionaryStrings = false;
 
