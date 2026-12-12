@@ -236,16 +236,6 @@ TUnaryStreamProcess MakePassThroughProcess(std::shared_ptr<const TKernelCode> co
     };
 }
 
-std::unique_ptr<ITask> MakeAggregateTask(
-    const TAggregateNode& node, const std::vector<IConnection*>& connections, const TNodeTaskContext& context)
-{
-    auto state = std::make_shared<NLowering::TAggregateBlockingState>(
-        BindAggregateKernels(SlotAt(context, node.Meta.Kernel), node.Meta), node.Table);
-    return std::make_unique<TBlockingTask>(
-        NLowering::MakeAggregateBlockingCode<NLowering::TAggregateBlockingState>(), std::move(state),
-        InputPort(connections, node.In), OutputPort(connections, node.Out));
-}
-
 std::unique_ptr<ITask> MakePartialAggregateTask(
     const TPartialAggregateNode& node, const std::vector<IConnection*>& connections,
     const TNodeTaskContext& context)
@@ -527,7 +517,13 @@ std::unique_ptr<ITask> MakeNodeTask(
                 std::vector{InputPort(connections, node.Right), InputPort(connections, node.Left)},
                 OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TAggregateNode>) {
-            return MakeAggregateTask(node, connections, context);
+            auto code = std::make_shared<TKernelCode>(TKernelCode{
+                .Slot = SlotAt(context, node.Kernel),
+                .Runtime = context.Runtime,
+                .Words = AggregateStageWords(node.Table, node.StringMetadataBuffers),
+            });
+            return std::make_unique<TKernelTask>(
+                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TPartialAggregateNode>) {
             return MakePartialAggregateTask(node, connections, context);
         } else if constexpr (std::is_same_v<TNode, TSumRunsNode>) {

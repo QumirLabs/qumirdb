@@ -2202,7 +2202,8 @@ private:
             hasPrecomputedHash);
         return {
             .Node = {
-                .Meta = std::move(compiled.Meta),
+                .Kernel = compiled.Meta.Kernel,
+                .StringMetadataBuffers = compiled.Meta.StringMetadataBuffers,
                 .Table = compiled.Plan,
             },
             .OutputType = compiled.OutputType,

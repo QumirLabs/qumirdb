@@ -635,65 +635,22 @@ TEST(OperatorInstrumentation, KernelsReportToTheCountersOfTheirTask) {
     EXPECT_EQ(counters.Groups, 3u);
 }
 
-namespace {
-
-const TAggregateKernels* AggregatingKernels = nullptr;
-alignas(8) std::array<uint8_t, TKernelCompiler::HashTableSize> AggregatingTable;
-
-void ObserveAggregatingTable() {
-    const auto& strings = AggregatingKernels->StringMetadataBuffers;
-    qdb_observe_hash(AggregatingTable.data(), 0, 0, strings.data(), static_cast<int64_t>(strings.size()));
-}
-
-// Groups its batches in a real aggregate table of 8 slots, reporting the table
-// after its init and after every batch, as an aggregate kernel does.
-void* AggregatingKernelCreate(const TKernelParams*) {
-    AggregatingTable = {};
-    if (AggregatingKernels->Dispatch(AggregatingTable.data(), nullptr, 8,
-            static_cast<int64_t>(EAggregateKernelOp::Init)) == 0)
-    {
-        throw std::runtime_error("aggregate initialization failed");
-    }
-    ObserveAggregatingTable();
-    return AggregatingTable.data();
-}
-
-int64_t AggregatingKernelExecute(void* table, int64_t port, TRowSet* input, TRowSet*) {
-    if (port == KernelNoInput) {
-        return KernelNeedInput;
-    }
-    if (!input) {
-        qdb_observe_hash_released(0);
-        return KernelFinished;
-    }
-    if (AggregatingKernels->Dispatch(table, input, 0, static_cast<int64_t>(EAggregateKernelOp::Update)) < 0) {
-        throw std::runtime_error("aggregate update failed");
-    }
-    ObserveAggregatingTable();
-    return KernelNeedInput;
-}
-
-} // namespace
-
 TEST(OperatorInstrumentation, KernelsReportTheirHashTables) {
     auto i64 = TestTypes().MakeInteger();
     const auto& inputType = *TestTypes().MakeStruct({{"k", i64}});
     auto spec = NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), inputType, {"k"}, {{.Name = "n", .Func = "count"}});
     const auto kernels = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileAggregate(spec);
-    AggregatingKernels = &kernels;
     std::array<int64_t, 100> keys;
     std::iota(keys.begin(), keys.end(), 0);
     TColumn first{.Data = reinterpret_cast<char*>(keys.data())};
     TColumn second{.Data = reinterpret_cast<char*>(keys.data() + 50)};
     TOneToOneConnection input(2);
     TOneToOneConnection output(1);
-    auto slot = std::make_shared<TKernelSlot>();
-    slot->Fns = {
-        reinterpret_cast<void*>(&AggregatingKernelCreate),
-        reinterpret_cast<void*>(&AggregatingKernelExecute),
-    };
+    // The aggregate stage, with a swiss table of 16 slots: one SSE2 group.
     TKernelTask task(
-        std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
+        std::make_shared<TKernelCode>(TKernelCode{
+            .Slot = kernels.Slot,
+            .Words = AggregateStageWords({.InitialCapacity = 16}, kernels.StringMetadataBuffers)}),
         {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
     TTaskNode node;
     node.Task = &task;
@@ -702,27 +659,29 @@ TEST(OperatorInstrumentation, KernelsReportTheirHashTables) {
     TExecutionState state(1);
     TExecutionContext context{.State = &state};
 
+    // The call without input builds no table yet.
     EXPECT_EQ(ExecuteTask(node, context), ETaskResult::NEED_DATA);
     const auto& counters = *node.Instrumentation;
-    EXPECT_TRUE(counters.HasHash);
-    EXPECT_EQ(counters.Groups, 0u);
-    // The init's report: 8 slots, or the 16 of one SSE2 swiss group.
-    const auto initialCapacity = counters.HashCapacity;
-    EXPECT_TRUE(initialCapacity == 8 || initialCapacity == 16) << initialCapacity;
+    EXPECT_FALSE(counters.HasHash);
     ASSERT_TRUE(input.Push(0, TRowSet{.Columns = &first, .ColumnCount = 1, .RowCount = 50, .RefCount = 1}));
     ASSERT_TRUE(input.Push(0, TRowSet{.Columns = &second, .ColumnCount = 1, .RowCount = 50, .RefCount = 1}));
     EXPECT_EQ(ExecuteTask(node, context), ETaskResult::NEED_DATA);
     EXPECT_EQ(counters.Groups, 100u);
     EXPECT_EQ(counters.HashCapacity, 128u);
-    // Every doubling up to 128 slots, over two batches.
-    EXPECT_EQ(counters.Rehashes, std::countr_zero(uint64_t{128}) - std::countr_zero(initialCapacity));
+    // Every doubling from 16 to 128 slots, over two batches.
+    EXPECT_EQ(counters.Rehashes, 3u);
+    EXPECT_EQ(counters.Rehashes, counters.HashGrowthEvents);
+    // 128 slots of 33 bytes for the i64 key and the count, and the count's buffer pointer.
     const auto memory = counters.HashMemoryPeakBytes;
-    EXPECT_GT(memory, 128u * 8u);
+    EXPECT_EQ(memory, 128u * 33u + 8u);
     input.Finish(0);
     EXPECT_EQ(ExecuteTask(node, context), ETaskResult::FINISHED);
     EXPECT_EQ(counters.HashMemoryPeakBytes, memory);
     EXPECT_EQ(counters.BuildMemoryPeakBytes, memory);
-    AggregatingKernels = nullptr;
+    TRowSet groups{};
+    ASSERT_EQ(output.Fetch(0, groups), EFetchResult::OK);
+    EXPECT_EQ(groups.RowCount, 100);
+    Release(&groups);
 }
 
 TEST(OperatorInstrumentation, ThreadCpuExcludesSleepingAndSurvivesWorkerMigration) {

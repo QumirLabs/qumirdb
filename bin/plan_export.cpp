@@ -2208,7 +2208,7 @@ struct TExecPlanCodec {
         Nodes.push_back(std::move(encoded));
     }
 
-    // A stage of the kernel ABI: a filter, a cross join residual or a project. The browser
+    // A stage of the kernel ABI: a filter, a cross join residual, a project or an aggregate. The browser
     // runs every such stage alike (#298): only the label names the operator.
     void AddKernelNode(
         const NQdb::TExecPlanNode& node,
@@ -2348,16 +2348,24 @@ struct TExecPlanCodec {
                         "aggregate kernel was not generated");
                     return;
                 }
-                if (EmbedWasm &&
-                    (!HasEntrypoint(*ref, "agg_dispatch") ||
-                     !HasEntrypoint(*ref, "agg_finish_rowset")))
-                {
+                auto* outputType = static_cast<const TStructType*>(
+                    node.OutputType);
+                // Grouping sets still drive the table from JS (AggregateTask).
+                if (aggregate->GroupingSets().empty()) {
+                    // The browser keeps every aggregate in the swiss table.
+                    AddKernelNode(
+                        node, "aggregate", AggregatePlanLabel(*aggregate), "aggregate kernel",
+                        NQdb::AggregateStageWords(
+                            {.InitialCapacity = EstimateAggregateInitialCapacity(*aggregate, 1)},
+                            ref->Kernel->AggStringMetadataBuffers),
+                        *outputType);
+                    return;
+                }
+                if (EmbedWasm && !HasEntrypointAt(*ref, 1)) {
                     Unsupported = UnsupportedExec(
                         "aggregate kernel failed to compile to wasm");
                     return;
                 }
-                auto* outputType = static_cast<const TStructType*>(
-                    node.OutputType);
                 const size_t keyCount = ref->Kernel->AggKeys.size();
                 llvm::json::Array output;
                 for (size_t i = 0; i < outputType->Fields.size(); ++i) {
@@ -2380,10 +2388,7 @@ struct TExecPlanCodec {
                     {"groupKeys", StringArray(aggregate->GroupKeys())},
                     // aht_init needs a power-of-two capacity of at least 8;
                     // grouping sets have no useful estimate, so start there.
-                    {"initialCapacity",
-                        aggregate->GroupingSets().empty()
-                            ? EstimateAggregateInitialCapacity(*aggregate, 1)
-                            : int64_t{8}},
+                    {"initialCapacity", int64_t{8}},
                     {"entrypoints", EntrypointsJson(*ref)},
                     {"keyCount", static_cast<int64_t>(keyCount)},
                     {"output", std::move(output)},
@@ -2395,19 +2400,16 @@ struct TExecPlanCodec {
                     }
                     encoded["instrumentationStringBuffers"] = std::move(buffers);
                 }
-                if (!aggregate->GroupingSets().empty()) {
-                    llvm::json::Array sets;
-                    for (const auto& set : aggregate->GroupingSets()) {
-                        llvm::json::Array item;
-                        for (const auto index : set) {
-                            item.push_back(static_cast<int64_t>(index));
-                        }
-                        sets.push_back(std::move(item));
+                llvm::json::Array sets;
+                for (const auto& set : aggregate->GroupingSets()) {
+                    llvm::json::Array item;
+                    for (const auto index : set) {
+                        item.push_back(static_cast<int64_t>(index));
                     }
-                    encoded["groupingSets"] = std::move(sets);
-                    encoded["groupKeyCount"] = static_cast<int64_t>(
-                        aggregate->GroupKeys().size());
+                    sets.push_back(std::move(item));
                 }
+                encoded["groupingSets"] = std::move(sets);
+                encoded["groupKeyCount"] = static_cast<int64_t>(aggregate->GroupKeys().size());
                 AddNode(node, std::move(encoded));
                 return;
             }

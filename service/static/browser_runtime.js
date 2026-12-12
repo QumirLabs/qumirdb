@@ -176,150 +176,6 @@ function encodeStringColumn(values, rowCount, encoder) {
   return { parts, offsets, total };
 }
 
-class RowSetWriter {
-  constructor(arena, layout) {
-    this.arena = arena;
-    this.layout = layout;
-    this.columnsBase = 0;
-    this.rowsetPtr = 0;
-    this.dataPtrs = [];
-    this.dataCaps = [];
-    this.offsetsPtrs = [];
-    this.offsetsCaps = [];
-    this.selectionPtr = 0;
-    this.selectionCap = 0;
-  }
-
-  write(columns, rowCount, wantSelection, selection = null) {
-    this.ensureStructs(columns.length);
-
-    const encoder = new TextEncoder();
-    const encoded = columns.map(column => {
-      if (!isStringColumn(column)) return null;
-      return encodeStringColumn(column.values, rowCount, encoder);
-    });
-    const masks = columns.map(column => columnValidityMask(column.values, rowCount));
-
-    for (let c = 0; c < columns.length; ++c) {
-      const column = columns[c];
-      if (isStringColumn(column)) {
-        this.ensureData(c, Math.max(encoded[c].total, 1), 1);
-        this.ensureOffsets(c, (rowCount + 1) * 4);
-      } else {
-        const width = coreTypeWidth(column);
-        this.ensureData(c, Math.max(rowCount, 1) * width, 8);
-      }
-      if (masks[c]) {
-        this.ensureMask(c, masks[c].length);
-      }
-    }
-    if (wantSelection || selection) {
-      this.ensureSelection(Math.max(rowCount, 1));
-    }
-
-    const colLayout = this.layout.column;
-    const rsLayout = this.layout.rowset;
-    const dv = this.arena.view();
-    const memBytes = this.arena.bytes();
-
-    for (let c = 0; c < columns.length; ++c) {
-      const column = columns[c];
-      const colPtr = this.columnsBase + c * colLayout.size;
-      new Uint8Array(this.arena.memory.buffer, colPtr, colLayout.size).fill(0);
-      writePointer(dv, colPtr + colLayout.data, this.dataPtrs[c]);
-      if (masks[c]) {
-        memBytes.set(masks[c], this.maskPtrs[c]);
-        writePointer(dv, colPtr + colLayout.mask, this.maskPtrs[c]);
-      }
-      if (isStringColumn(column)) {
-        const enc = encoded[c];
-        let p = this.dataPtrs[c];
-        for (let i = 0; i < rowCount; ++i) {
-          memBytes.set(enc.parts[i], p);
-          p += enc.parts[i].length;
-        }
-        for (let i = 0; i <= rowCount; ++i) {
-          dv.setInt32(this.offsetsPtrs[c] + i * 4, enc.offsets[i], true);
-        }
-        writePointer(dv, colPtr + colLayout.offsets, this.offsetsPtrs[c]);
-        dv.setUint8(colPtr + colLayout.offsetWidth, 4);
-      } else {
-        const width = coreTypeWidth(column);
-        const values = column.values;
-        const bytes = typedColumnBytes(values, column, rowCount);
-        if (bytes) {
-          memBytes.set(bytes, this.dataPtrs[c]);
-        } else {
-          for (let i = 0; i < rowCount; ++i) {
-            writeColumnValue(dv, this.dataPtrs[c], i, column, values[i]);
-          }
-        }
-      }
-    }
-
-    new Uint8Array(this.arena.memory.buffer, this.rowsetPtr, rsLayout.size).fill(0);
-    writePointer(dv, this.rowsetPtr + rsLayout.columns, this.columnsBase);
-    dv.setBigInt64(this.rowsetPtr + rsLayout.columnCount, BigInt(columns.length), true);
-    dv.setBigInt64(this.rowsetPtr + rsLayout.rowCount, BigInt(rowCount), true);
-    if (selection) {
-      copySelectionToMemory(this.arena, this.selectionPtr, selection, rowCount);
-      writePointer(dv, this.rowsetPtr + rsLayout.selection, this.selectionPtr);
-    } else if (wantSelection) {
-      writePointer(dv, this.rowsetPtr + rsLayout.selection, this.selectionPtr);
-    }
-
-    return { rowsetPtr: this.rowsetPtr, selectionPtr: this.selectionPtr };
-  }
-
-  ensureStructs(columnCount) {
-    if (this.rowsetPtr && this.dataPtrs.length === columnCount) {
-      return;
-    }
-    const colLayout = this.layout.column;
-    const rsLayout = this.layout.rowset;
-    this.columnsBase = this.arena.alloc(columnCount * colLayout.size, 8);
-    this.rowsetPtr = this.arena.alloc(rsLayout.size, 8);
-    this.dataPtrs = new Array(columnCount).fill(0);
-    this.dataCaps = new Array(columnCount).fill(0);
-    this.offsetsPtrs = new Array(columnCount).fill(0);
-    this.offsetsCaps = new Array(columnCount).fill(0);
-    this.maskPtrs = new Array(columnCount).fill(0);
-    this.maskCaps = new Array(columnCount).fill(0);
-  }
-
-  ensureMask(index, bytes) {
-    if (this.maskCaps[index] >= bytes) {
-      return;
-    }
-    this.maskPtrs[index] = this.arena.alloc(bytes, 8);
-    this.maskCaps[index] = bytes;
-  }
-
-  ensureData(index, bytes, align) {
-    if (this.dataCaps[index] >= bytes) {
-      return;
-    }
-    this.dataPtrs[index] = this.arena.alloc(bytes, align);
-    this.dataCaps[index] = bytes;
-  }
-
-  ensureOffsets(index, bytes) {
-    if (this.offsetsCaps[index] >= bytes) {
-      return;
-    }
-    this.offsetsPtrs[index] = this.arena.alloc(bytes, 4);
-    this.offsetsCaps[index] = bytes;
-  }
-
-  ensureSelection(bytes) {
-    if (this.selectionCap >= bytes) {
-      return;
-    }
-    this.selectionPtr = this.arena.alloc(bytes, 8);
-    this.selectionCap = bytes;
-  }
-}
-
 function sourceChunkLength(values) {
   if (!values || typeof values.length !== 'number') {
     return 0;
@@ -761,8 +617,7 @@ function createSharedMemory(layout, wasm) {
   };
 }
 
-// batch.wasm is a pointer into the current query's shared memory. Streaming
-// pointers are valid until the producing RowSetWriter writes again; pinned
+// batch.wasm is a pointer into the current query's shared memory. Pinned
 // pointers are fresh arena allocations and can be retained by join state.
 function selectionPtrOf(selection) {
   return selection?.kind === 'wasm-selection' ? selection.ptr : 0;
@@ -2086,18 +1941,13 @@ function drainMaterializedBatch(
   return batch;
 }
 
-// Drive the fused aggregate kernel. agg_dispatch updates the hash table;
-// agg_finish_rowset owns measure/finalize/output buffer allocation and writes a
-// complete TRowSet in linear memory.
-export function runAggregate(kernel, layout, batch, selection, stage) {
-  const state = createAggregateState(kernel, layout, stage);
-  updateAggregateState(state, { batch, selection });
-  return finishAggregateState(state);
-}
-
+// Drive the table of a grouping-sets aggregate: aggregate_dispatch updates the
+// hash table; aggregate_finalize owns measure/finalize/output buffer allocation
+// and writes a complete TRowSet in linear memory. A plain aggregate is a kernel
+// stage (KernelTask).
 function createAggregateState(kernel, layout, stage, instrumentation = null) {
-  const dispatch = kernelExport(kernel, stage, 'agg_dispatch');
-  const finishRowSet = kernelExport(kernel, stage, 'agg_finish_rowset');
+  const dispatch = kernelExport(kernel, stage, 'aggregate_dispatch');
+  const finishRowSet = kernelExport(kernel, stage, 'aggregate_finalize');
 
   const arena = kernel.holder.arena; // qdb_alloc draws from the shared bump pointer
 
@@ -2133,29 +1983,8 @@ function createAggregateState(kernel, layout, stage, instrumentation = null) {
     arena,
     ht,
     output,
-    inputWriter: new RowSetWriter(arena, layout),
     finished: false,
   };
-}
-
-function updateAggregateState(state, rowSet) {
-  if (state.finished) {
-    throw new Error('aggregate state is already finalized');
-  }
-  if (Array.isArray(state.stage.groupingSets) && state.stage.groupingSets.length > 0) {
-    updateGroupingSetsAggregateState(state, rowSet);
-    return;
-  }
-  const { batch, selection } = rowSet;
-  const wasm = wasmRowSetForSelection(batch, selection);
-  // update(ht, batch) — the kernel honors rowset.Selection.
-  const rowsetPtr = wasm
-    ? wasm.rowsetPtr
-    : state.inputWriter.write(
-        batch.columns, batch.rowCount, false, selection).rowsetPtr;
-  if (state.dispatch(toWasmPtr(state.ht), toWasmPtr(rowsetPtr), 0n, 1n) < 0n) {
-    throw new Error('aggregate update failed');
-  }
 }
 
 function ensureGroupingSetScratch(state, rowCount) {
@@ -2237,6 +2066,9 @@ function freeGroupingSetRowSet(state, view) {
 }
 
 function updateGroupingSetsAggregateState(state, rowSet) {
+  if (state.finished) {
+    throw new Error('aggregate state is already finalized');
+  }
   const { batch, selection } = rowSet;
   const wasm = wasmRowSetForSelection(batch, selection);
   let baseRowsetPtr;
@@ -3216,7 +3048,7 @@ class AggregateTask {
       if (!this.state) {
         if (!this.kernel) {
           this.kernel = await instantiateKernel(
-            stageEntrypoint(this.stage, 'agg_dispatch'), this.shared);
+            stageEntrypoint(this.stage, 'aggregate_dispatch'), this.shared);
         }
         this.state = createAggregateState(this.kernel, this.layout, this.stage, this.instrumentation);
       }
@@ -3227,14 +3059,14 @@ class AggregateTask {
 
     if (!this.kernel) {
       this.kernel = await instantiateKernel(
-        stageEntrypoint(this.stage, 'agg_dispatch'), this.shared);
+        stageEntrypoint(this.stage, 'aggregate_dispatch'), this.shared);
       this.state = createAggregateState(this.kernel, this.layout, this.stage, this.instrumentation);
     }
     if (fetched.rowSet.batch.wasm && !fetched.rowSet.batch.wasm.pinned) {
       assertStreamingWasmEdge(this.node.inbound[0]);
     }
     try {
-      updateAggregateState(this.state, fetched.rowSet);
+      updateGroupingSetsAggregateState(this.state, fetched.rowSet);
       this.instrumentation?.hash(this.state.ht, 0, false);
       this.rows += fetched.rowSet.batch.rowCount;
     } finally {

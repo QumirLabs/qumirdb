@@ -288,7 +288,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
     NQumir::NAst::TTypePtr columnType = nullptr,
     const std::optional<TAggRowLayout>& rows = std::nullopt);
 
-// Builds agg_finish_rowset(ht, out_rowset) -> i64. The generated function
+// Builds aggregate_finalize(ht, out_rowset) -> i64. The generated function
 // allocates output TColumn buffers with qdb_alloc, calls
 // agg_measure_outputs/agg_finalize, writes a complete TRowSet into out_rowset, and
 // destroys ht before returning. rowLayout: the aggregate has a row layout, so
