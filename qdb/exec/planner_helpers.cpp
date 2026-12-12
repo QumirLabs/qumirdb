@@ -112,6 +112,44 @@ std::vector<TSortColumnRef> SortColumnRefs(const std::vector<TSortRadixKeyInput>
     return columns;
 }
 
+const NQumir::NAst::TStructType& SortInputStruct(const NQumir::NAst::TTypePtr& inputType) {
+    auto* inputStruct = static_cast<const NQumir::NAst::TStructType*>(inputType);
+    if (!inputStruct) {
+        throw std::logic_error("sort input must have TStructType");
+    }
+    return *inputStruct;
+}
+
+std::vector<TSortRadixKeyInput> SortRadixKeys(const NKernel::TOperatorKernelSpec& spec) {
+    auto inputs = BuildSortKernelInputs(spec);
+    if (!inputs.AllKeysRadixSortable || inputs.RadixKeys.empty()) {
+        throw std::logic_error("sort kernel is unavailable for requested keys");
+    }
+    return std::move(inputs.RadixKeys);
+}
+
+// The layout kernel/state/sort.oz reads.
+std::vector<int64_t> SortStageWords(
+    const std::vector<TSortRadixKeyInput>& keys, std::optional<int64_t> topLimit)
+{
+    const bool nullable = std::any_of(keys.begin(), keys.end(),
+        [](const TSortRadixKeyInput& key) { return IsNullableType(key.Type); });
+    std::vector<int64_t> words{
+        topLimit ? *topLimit : -1,
+        JoinOutputBatchRows,
+        static_cast<int64_t>(RadixWorkStride(SortColumnRefs(keys))),
+        nullable ? 1 : 0,
+        static_cast<int64_t>(keys.size()),
+    };
+    for (const auto& key : keys) {
+        words.push_back(key.Desc ? 1 : 0);
+    }
+    for (const auto& key : keys) {
+        words.push_back(key.NullsFirst ? 1 : 0);
+    }
+    return words;
+}
+
 // Resolved key metadata for the exec exporter, where a bool key is one byte wide.
 std::vector<TGeneratedKernel::TSortKeyMeta> SortKeyMeta(
     const std::vector<TSortKey>& keys, const std::vector<TSortColumnRef>& columns)
@@ -869,69 +907,36 @@ TProjectPlan BuildDictDecodePlan(
 
 TSortPlanData BuildSortPlanData(
     NQumir::NAst::TTypeFactory& types,
-    const NQumir::NAst::TTypePtr& inputTypePtr,
+    const NQumir::NAst::TTypePtr& inputType,
     const std::vector<TSortKey>& keys,
     std::string_view kernelName,
     std::optional<int64_t> topLimit,
     TKernelCompilerOptions options)
 {
-    auto* inputStruct = static_cast<const NQumir::NAst::TStructType*>(inputTypePtr);
-    if (!inputStruct) {
-        throw std::logic_error("sort input must have TStructType");
-    }
-    const auto& inputType = *inputStruct;
-    auto spec = NKernel::BuildSortKernelSpec(types, inputType, keys, std::string(kernelName));
+    auto spec = NKernel::BuildSortKernelSpec(types, SortInputStruct(inputType), keys, std::string(kernelName));
     PrintKernelSpec(options.Diagnostics, spec);
-    auto sortInputs = BuildSortKernelInputs(spec);
-    if (!sortInputs.AllKeysRadixSortable || sortInputs.RadixKeys.empty()) {
-        throw std::logic_error("sort kernel is unavailable for requested keys");
-    }
-    TSortPlanData plan{.Keys = keys, .KeyColumns = SortColumnRefs(sortInputs.RadixKeys)};
-    {
-        auto* sink = options.Sink;
-        const size_t sinkBefore = sink ? sink->size() : 0;
-        // The nullable variant is only reachable when a key column can carry a
-        // null mask; with all keys non-nullable by schema it is dead code, so
-        // skip generating it.
-        bool anyNullableKey = false;
-        for (const auto& key : sortInputs.RadixKeys) {
-            anyNullableKey = anyNullableKey || IsNullableType(key.Type);
-        }
-        auto radixOptions = options;
-        if (topLimit) {
-            radixOptions.Diagnostics = nullptr;
-        }
-        TKernelCompiler compiler(std::move(radixOptions));
-        auto radix = anyNullableKey
-            ? compiler.CompileRadixSortCompositeNullable(sortInputs.RadixKeys, &inputType)
-            : compiler.CompileRadixSortComposite(sortInputs.RadixKeys, &inputType);
-        plan.RadixKernel = radix.Kernel;
-        plan.RadixNullable = anyNullableKey;
-        TKernelCompiler::TTopSortDispatch topSort;
-        TKernelCompiler::THeapTopKDispatch heapTopK;
-        if (topLimit) {
-            if (sink) {
-                for (size_t i = sinkBefore; i < sink->size(); ++i) {
-                    (*sink)[i].ExportArtifacts = false;
-                }
-            }
-            TKernelCompiler topSortCompiler(std::move(options));
-            topSort = topSortCompiler.CompileTopSort(sortInputs.RadixKeys, &inputType);
-            heapTopK = topSortCompiler.CompileHeapTopK(sortInputs.RadixKeys);
-            plan.Top = TSortPlanData::TTop{
-                .TopSortKernel = topSort.Kernel,
-                .HeapKernel = heapTopK.Kernel,
-                .Limit = *topLimit,
-            };
-        }
-        if (sink) {
-            const auto meta = SortKeyMeta(plan.Keys, plan.KeyColumns);
-            for (size_t i = sinkBefore; i < sink->size(); ++i) {
-                (*sink)[i].SortKeys = meta;
-            }
-        }
-    }
-    return plan;
+    const auto radixKeys = SortRadixKeys(spec);
+    TKernelCompiler compiler(std::move(options));
+    const auto kernel = compiler.CompileSort(radixKeys, SortInputStruct(inputType), topLimit.has_value());
+    return {.Kernel = kernel.Index, .Words = SortStageWords(radixKeys, topLimit)};
+}
+
+std::vector<int64_t> SortStageWords(
+    NQumir::NAst::TTypeFactory& types,
+    const NQumir::NAst::TTypePtr& inputType,
+    const std::vector<TSortKey>& keys,
+    std::optional<int64_t> topLimit)
+{
+    return SortStageWords(
+        SortRadixKeys(NKernel::BuildSortKernelSpec(types, SortInputStruct(inputType), keys)), topLimit);
+}
+
+std::vector<TSortColumnRef> SortKeyColumns(
+    NQumir::NAst::TTypeFactory& types,
+    const NQumir::NAst::TTypePtr& inputType,
+    const std::vector<TSortKey>& keys)
+{
+    return SortColumnRefs(SortRadixKeys(NKernel::BuildSortKernelSpec(types, SortInputStruct(inputType), keys)));
 }
 
 TWindowPlanData BuildWindowPlanData(

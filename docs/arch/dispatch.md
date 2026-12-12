@@ -72,8 +72,8 @@ Aggregate:
 
 Sort/top-sort:
 
-- dispatcher-owned: input drain, sort state, bounded top state;
-- kernel-owned: numeric key extraction/normalization where supported.
+- dispatcher-owned: input pull, output publication;
+- kernel-owned: sort state, kept input batches, bounded top state, key order, materialization.
 
 Join:
 

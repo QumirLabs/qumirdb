@@ -9,7 +9,6 @@
 #include <qdb/exec/row_join_exec.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/exec/runtime_filter.h>
-#include <qdb/exec/sort_exec.h>
 #include <qdb/exec/window_exec.h>
 #include <qdb/io/io.h>
 #include <qdb/kernel/annotate_type.h>
@@ -19,7 +18,6 @@
 #include <qdb/kernel/spec.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/window.h>
-#include <qdb/plan/types/nullable.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 #include <qumir/parser/core/lexer.h>
@@ -314,85 +312,18 @@ std::vector<int64_t> ReadSortedColumn(const TRowSet& rows, size_t column)
     return std::vector<int64_t>(data, data + rows.RowCount);
 }
 
-TSortRadixKernel BindSortKernel(
-    const TSortPlanData& plan, const std::vector<std::shared_ptr<TKernelSlot>>& slots)
+// Sorts a batch through the sort stage kernel in the slot; returns its v column.
+std::vector<int64_t> RunSort(std::shared_ptr<TKernelSlot> slot, const TSortPlanData& plan)
 {
-    TKernelCompiler::TTopSortDispatch topSort;
-    TKernelCompiler::THeapTopKDispatch heapTopK;
-    if (plan.Top) {
-        topSort = BindTopSort(slots[plan.Top->TopSortKernel]);
-        heapTopK = BindHeapTopK(slots[plan.Top->HeapKernel]);
-    }
-    return MakeSortRadixKernel(
-        plan, BindSortRadixComposite(slots[plan.RadixKernel]), std::move(topSort), std::move(heapTopK));
-}
-
-std::vector<std::shared_ptr<TKernelSlot>> SlotsOf(const std::vector<TGeneratedKernel>& kernels)
-{
-    std::vector<std::shared_ptr<TKernelSlot>> slots;
-    for (const auto& kernel : kernels) {
-        slots.push_back(kernel.Slot);
-    }
-    return slots;
-}
-
-// Sorts the batch by the keys and, when the plan has a top, top-sorts the
-// same batch too; returns the v columns of both.
-std::pair<std::vector<int64_t>, std::vector<int64_t>> RunSort(
-    const TSortPlanData& plan,
-    const std::vector<std::shared_ptr<TKernelSlot>>& slots,
-    const std::vector<TSortKey>& keys,
-    TKeyValueBatch batch)
-{
-    const auto radixKernel = BindSortKernel(plan, slots);
-    std::pair<std::vector<int64_t>, std::vector<int64_t>> result;
-    TRowSet out{};
-    {
-        TSortProcessor sort(keys, plan.KeyColumns, radixKernel);
-        auto rows = batch.RowSet();
-        sort.Add(rows);
-        sort.Finish();
-        EXPECT_TRUE(sort.Next(out));
-        result.first = ReadSortedColumn(out, 1);
+    TKeyValueBatch batch{.Keys = {1, 2, 3, 4, 5}, .Values = {5, 1, 3, 9, 2}};
+    auto outputs = NTest::RunKernelTask(std::move(slot), plan.Words, {batch.RowSet()});
+    std::vector<int64_t> values;
+    for (auto& out : outputs) {
+        const auto column = ReadSortedColumn(out, 1);
+        values.insert(values.end(), column.begin(), column.end());
         Release(&out);
     }
-    if (plan.Top) {
-        TTopSortProcessor topSort(keys, plan.KeyColumns, radixKernel, plan.Top->Limit);
-        auto rows = batch.RowSet();
-        topSort.Add(rows);
-        topSort.Finish();
-        EXPECT_TRUE(topSort.Next(out));
-        result.second = ReadSortedColumn(out, 1);
-        Release(&out);
-    }
-    return result;
-}
-
-std::pair<std::vector<int64_t>, std::vector<int64_t>> RunSort(
-    const TSortPlanData& plan, const std::vector<std::shared_ptr<TKernelSlot>>& slots)
-{
-    return RunSort(
-        plan, slots,
-        {{.Column = "v"}},
-        TKeyValueBatch{.Keys = {1, 2, 3, 4, 5}, .Values = {5, 1, 3, 9, 2}});
-}
-
-// Runs the sort with the kernels bound in process, without an image.
-template <class... TBatch>
-std::pair<std::vector<int64_t>, std::vector<int64_t>> RunSortDirect(
-    const TTypePtr& inputType,
-    const std::vector<TSortKey>& keys,
-    std::string_view kernelName,
-    std::optional<int64_t> topLimit,
-    const TBatch&... batch)
-{
-    std::vector<TGeneratedKernel> kernels;
-    const auto plan = BuildSortPlanData(TestTypes(), inputType, keys, kernelName, topLimit, {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels});
-    if constexpr (sizeof...(batch) == 0) {
-        return RunSort(plan, SlotsOf(kernels));
-    } else {
-        return RunSort(plan, SlotsOf(kernels), keys, batch...);
-    }
+    return values;
 }
 
 // Window kernel: running sum of v per k, ordered by v. Returns the sum column.
@@ -671,84 +602,22 @@ TEST(KernelImage, JoinHashBindsFromImageSlot)
     EXPECT_EQ(bound.first[1], bound.second[2]);
 }
 
-TEST(KernelImage, SortKernelsBindFromPlanDataAndImageSlots)
+TEST(KernelImage, SortBindsFromPlanDataAndImageSlot)
 {
     const auto inputType = &KeyValueType();
     const std::vector<TSortKey> keys = {{.Column = "v"}};
-    const auto expected = RunSortDirect(inputType, keys, "top-sort", 3);
-
     std::vector<TGeneratedKernel> kernels;
-    // A leading filter shifts the kernel indexes.
+    // A leading filter shifts the kernel index.
     TKernelCompiler(TKernelCompilerOptions{.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false}).CompileFilter(FilterSpec());
     const auto plan = BuildSortPlanData(TestTypes(),
         inputType, keys, "top-sort", 3, {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
-    ASSERT_EQ(kernels.size(), 4u);
-    ASSERT_TRUE(plan.Top);
-    EXPECT_EQ(plan.RadixKernel, 1u);
-    EXPECT_FALSE(plan.RadixNullable);
-    EXPECT_EQ(plan.Top->TopSortKernel, 2u);
-    EXPECT_EQ(plan.Top->HeapKernel, 3u);
-    EXPECT_EQ(plan.Top->Limit, 3);
-    EXPECT_EQ(plan.Keys.size(), 1u);
-    EXPECT_EQ(plan.KeyColumns.size(), 1u);
+    ASSERT_EQ(kernels.size(), 2u);
+    EXPECT_EQ(plan.Kernel, 1u);
+    // Keep 3 rows, 1024 per output, 3 work slots per row, no nullable key, one ascending key.
+    EXPECT_EQ(plan.Words, (std::vector<int64_t>{3, 1024, 3, 0, 1, 0, 0}));
 
     auto slots = LoadImageSlots(kernels);
-    EXPECT_EQ(RunSort(plan, slots), expected);
-    EXPECT_EQ(expected.first, (std::vector<int64_t>{1, 2, 3, 5, 9}));
-    EXPECT_EQ(expected.second, (std::vector<int64_t>{1, 2, 3}));
-}
-
-TEST(KernelImage, NullableSortBindsFromPlanDataAndImageSlots)
-{
-    const auto nullableType = MakeNullableType(TestTypes(), I64Type());
-    const auto inputType = TestTypes().MakeStruct(std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>>{{"k", nullableType}, {"v", I64Type()}});
-    const std::vector<TSortKey> keys = {{.Column = "k"}};
-    // Rows 1 and 3 have a null key.
-    const auto batch = [] {
-        return TKeyValueBatch{
-            .Keys = {30, 1000, 10, -999, 20}, .Values = {1, 2, 3, 4, 5}, .KeyMask = {0b00010101}};
-    };
-    const auto expected = RunSortDirect(inputType, keys, "nullable-sort", 3, batch());
-
-    std::vector<TGeneratedKernel> kernels;
-    const auto plan = BuildSortPlanData(TestTypes(),
-        inputType, keys, "nullable-sort", 3, {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
-    ASSERT_TRUE(plan.RadixNullable);
-    ASSERT_TRUE(plan.Top);
-    ASSERT_EQ(kernels.size(), 3u);
-    ASSERT_EQ(plan.KeyColumns.size(), 1u);
-    EXPECT_EQ(plan.KeyColumns[0].Value.Kind, EValueKind::Signed);
-    EXPECT_EQ(plan.KeyColumns[0].Value.Width, 8);
-    EXPECT_TRUE(plan.KeyColumns[0].Value.Nullable);
-
-    auto slots = LoadImageSlots(kernels);
-    const auto radixKernel = BindSortKernel(plan, slots);
-    EXPECT_TRUE(radixKernel.NullableDispatch.Slot);
-    EXPECT_FALSE(radixKernel.Dispatch.Slot);
-    EXPECT_EQ(RunSort(plan, slots, keys, batch()), expected);
-    // Ascending, nulls last: 10, 20, 30, then the null rows.
-    EXPECT_EQ(expected.second, (std::vector<int64_t>{3, 5, 1}));
-    EXPECT_EQ(std::vector<int64_t>(expected.first.begin(), expected.first.begin() + 3), expected.second);
-}
-
-TEST(KernelImage, PlainSortWithoutTopBindsFromPlanDataAndImageSlots)
-{
-    const auto inputType = &KeyValueType();
-    const std::vector<TSortKey> keys = {{.Column = "v"}};
-    const auto expected = RunSortDirect(inputType, keys, "plain-sort", std::nullopt);
-
-    std::vector<TGeneratedKernel> kernels;
-    const auto plan = BuildSortPlanData(TestTypes(),
-        inputType, keys, "plain-sort", std::nullopt, {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
-    ASSERT_EQ(kernels.size(), 1u);
-    EXPECT_FALSE(plan.Top);
-    EXPECT_FALSE(plan.RadixNullable);
-
-    auto slots = LoadImageSlots(kernels);
-    EXPECT_FALSE(BindSortKernel(plan, slots).TopSortDispatch.Slot);
-    EXPECT_EQ(RunSort(plan, slots), expected);
-    EXPECT_EQ(expected.first, (std::vector<int64_t>{1, 2, 3, 5, 9}));
-    EXPECT_TRUE(expected.second.empty());
+    EXPECT_EQ(RunSort(slots[plan.Kernel], plan), (std::vector<int64_t>{1, 2, 3}));
 }
 
 TEST(KernelImage, WindowBindsFromImageSlot)

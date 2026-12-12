@@ -251,7 +251,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // indices count from 0.
 // qdb_rowset_init nulls the buffers of the owner record until qdb_rowset_own sets them.
 // filter.oz decodes its words once, at create (FilterState.Kept, Indices).
-constexpr const char* KernelLibVersion = "82";
+// qumirdb.oz gains qdb_rowset_free, which fails on a rowset with taken inputs (qdb_kernel_fail).
+constexpr const char* KernelLibVersion = "83";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -490,8 +491,7 @@ NQumir::NAst::TExprPtr BuildRowIdSortCall(
 
     const auto value = ValueTypeOf(key.Type);
     if (!value) {
-        throw NQumir::TError(
-            "CompileRadixSortComposite: unsupported key type " + SqlTypeName(key.Type));
+        throw NQumir::TError("sort: unsupported key type " + SqlTypeName(key.Type));
     }
     const auto sort = RowIdSortOf(*value);
     auto columnIndex = Int64Literal(types, key.ColumnIndex);
@@ -554,9 +554,7 @@ NQumir::NAst::TExprPtr BuildRowIdSortCall(
     auto coreType = SortCoreType(types, key.Type);
     const int64_t keyBits = SortRadixKeyBits(types, key.Type);
     if (!coreType || keyBits == 0) {
-        throw NQumir::TError(
-            "CompileRadixSortComposite: unsupported key type " +
-            SqlTypeName(key.Type));
+        throw NQumir::TError("sort: unsupported key type " + SqlTypeName(key.Type));
     }
     std::vector<TExprPtr> args{
         Oz::Ident(storeName),
@@ -578,59 +576,6 @@ NQumir::NAst::TExprPtr BuildRowIdSortCall(
     return Oz::Call(
         nullable ? "sort_fixed_rowids_nullable" : "sort_fixed_rowids",
         std::move(args));
-}
-
-NQumir::NAst::TExprPtr BuildDynamicRowIdSortCall(
-    NQumir::NAst::TTypeFactory& types,
-    const TSortRadixKeyInput& key,
-    size_t keyIdx,
-    bool nullable)
-{
-    namespace Oz = NKernel::NOz;
-    auto desc = Oz::Index("descs", Int64Literal(types, static_cast<int64_t>(keyIdx)));
-    auto nullsFirst = Oz::Index(
-        "nulls_firsts", Int64Literal(types, static_cast<int64_t>(keyIdx)));
-    return BuildRowIdSortCall(
-        types, key, nullable, std::move(desc), std::move(nullsFirst), "store");
-}
-
-NQumir::NAst::TExprPtr BuildRadixCompositeWrapperAst(
-    NQumir::NAst::TTypeFactory& types,
-    const std::vector<TSortRadixKeyInput>& keys,
-    bool nullable)
-{
-    using namespace NQumir::NAst;
-    namespace Oz = NKernel::NOz;
-
-    auto i64Type = types.MakeInteger();
-    auto u32Type = types.MakeInteger(TIntegerType::U32);
-    auto boolType = types.Make<TBoolType>();
-    auto rowSetPtrType = Ptr(types, QumirDbNamedType(types, "TRowSet"));
-    auto ptrI64Type = Ptr(types, i64Type);
-    auto ptrU32Type = Ptr(types, u32Type);
-    auto ptrBoolType = Ptr(types, boolType);
-
-    Oz::TFunBuilder builder(
-        nullable
-            ? "qdb_radix_sort_indices_composite_nullable"
-            : "qdb_radix_sort_indices_composite");
-    builder
-        .Param("store", rowSetPtrType)
-        .Param("row_ids", ptrI64Type)
-        .Param("work", ptrI64Type)
-        .Param("counts", ptrU32Type)
-        .Param("n", i64Type)
-        .Param("descs", ptrBoolType)
-        .Return(types.Make<TVoidType>());
-    if (nullable) {
-        builder.Param("nulls_firsts", ptrBoolType);
-    }
-
-    for (size_t k = keys.size(); k > 0; --k) {
-        const size_t keyIdx = k - 1;
-        builder.Stmt(BuildDynamicRowIdSortCall(types, keys[keyIdx], keyIdx, nullable));
-    }
-    return std::move(builder).Build();
 }
 
 NQumir::NAst::TExprPtr Field(
@@ -914,8 +859,7 @@ NQumir::NAst::TExprPtr BuildTopSortMergePicksAst(NQumir::NAst::TTypeFactory& typ
 
 NQumir::NAst::TExprPtr BuildTopSortUpdateAst(
     NQumir::NAst::TTypeFactory& types,
-    const std::vector<TSortRadixKeyInput>& keys,
-    bool materializeOutput)
+    const std::vector<TSortRadixKeyInput>& keys)
 {
     using namespace NQumir::NAst;
     namespace Oz = NKernel::NOz;
@@ -937,7 +881,7 @@ NQumir::NAst::TExprPtr BuildTopSortUpdateAst(
         anyNullableKey = anyNullableKey || IsNullableType(key.Type);
     }
 
-    Oz::TFunBuilder builder("qdb_top_sort_update");
+    Oz::TFunBuilder builder("sort_update");
     builder
         .Param("state", rowSetPtrType)
         .Param("batch", rowSetPtrType)
@@ -949,10 +893,8 @@ NQumir::NAst::TExprPtr BuildTopSortUpdateAst(
         .Param("pick_src", ptrU8Type)
         .Param("pick_idx", ptrU32Type)
         .Param("limit", i64Type)
+        .Param("out_rowset", rowSetRefType)
         .Return(i64Type);
-    if (materializeOutput) {
-        builder.Param("out_rowset", rowSetRefType);
-    }
 
     std::vector<TExprPtr> sortStmts;
     for (size_t k = keys.size(); k > 0; --k) {
@@ -977,11 +919,6 @@ NQumir::NAst::TExprPtr BuildTopSortUpdateAst(
             Oz::Ident("pick_idx"),
             Oz::Ident("limit"),
         }));
-    if (!materializeOutput) {
-        builder.Stmt(Oz::Return(Oz::Ident("out_count")));
-        return std::move(builder).Build();
-    }
-
     builder.Stmt(Oz::If(
         Oz::Bin(TOperator("<="), Oz::Ident("out_count"), Int64Literal(types, 0)),
         Oz::Block({Oz::Return(Int64Literal(types, 0))})));
@@ -1880,7 +1817,7 @@ NQumir::NAst::TExprPtr BuildHeapTopKEntryAst(NQumir::NAst::TTypeFactory& types)
     namespace Oz = NKernel::NOz;
 
     auto i64Type = types.MakeInteger();
-    Oz::TFunBuilder builder("qdb_top_k_select");
+    Oz::TFunBuilder builder("sort_select");
     builder
         .Param("store", Ptr(types, QumirDbNamedType(types, "TRowSet")))
         .Param("row_ids", Ptr(types, i64Type))
@@ -2038,25 +1975,6 @@ NQumir::NAst::TExprPtr BuildSortRowIdLessAst(
     return BuildRowIdLessAst(types, keys, "heap_less", true);
 }
 
-NQumir::NAst::TExprPtr BuildHeapTopKProgramAst(
-    NKernel::TQueryModules& modules,
-    const std::vector<TSortRadixKeyInput>& keys)
-{
-    using namespace NQumir::NAst;
-    auto& types = modules.Types();
-
-    if (keys.empty()) {
-        throw NQumir::TError("BuildHeapTopKProgramAst: empty key list");
-    }
-
-    std::vector<TExprPtr> programStmts;
-    AppendKernelLibrary(modules, programStmts, "sort", "heap.oz", "BuildHeapTopKProgramAst");
-    programStmts.push_back(BuildSortRowIdLessAst(types, keys));
-    programStmts.push_back(BuildHeapTopKEntryAst(types));
-    return NQumir::MakeIntrusive<TBlockExpr>(
-        NQumir::TLocation{}, std::move(programStmts));
-}
-
 NQumir::NAst::TExprPtr BuildWindowProgramAst(
     NKernel::TQueryModules& modules,
     const std::vector<TSortRadixKeyInput>& keys,
@@ -2116,50 +2034,79 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
     return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(programStmts));
 }
 
-NQumir::NAst::TExprPtr BuildRadixSortProgramAst(
-    NKernel::TQueryModules& modules,
-    const std::vector<TSortRadixKeyInput>& keys,
-    const NQumir::NAst::TStructType* materializeType,
-    bool nullable)
+namespace {
+
+// sort_create passes the slots of the program to kernel/state/sort.oz;
+// sort_execute forwards to it.
+std::vector<NQumir::NAst::TExprPtr> BuildSortStageEntriesAst(NQumir::NAst::TTypeFactory& types, bool top)
 {
     using namespace NQumir::NAst;
-    auto& types = modules.Types();
-    if (keys.empty()) {
-        throw NQumir::TError("BuildRadixSortProgramAst: empty key list");
+    using namespace NQumir::NAst::NLiterals;
+    namespace Oz = NKernel::NOz;
+
+    auto i64Type = types.MakeInteger();
+    auto ptrU8Type = Ptr(types, types.MakeInteger(TIntegerType::U8));
+    auto rowSetType = QumirDbNamedType(types, "TRowSet");
+    std::vector<TExprPtr> createArgs = {Oz::Ident("params"), Oz::Unary("fnptr"_op, Oz::Ident("sort_run"))};
+    if (top) {
+        createArgs.push_back(Oz::Unary("fnptr"_op, Oz::Ident("sort_update")));
+        createArgs.push_back(Oz::Unary("fnptr"_op, Oz::Ident("sort_select")));
     }
-    std::vector<TExprPtr> programStmts;
-    AppendKernelLibrary(modules, programStmts, "sort", "radix.oz", "BuildRadixSortProgramAst");
-    AppendKernelLibrary(modules, programStmts, "sort", "sort_rowids.oz", "BuildRadixSortProgramAst", true);
-    programStmts.push_back(BuildRadixCompositeWrapperAst(types, keys, nullable));
-    if (materializeType) {
-        AddSortMaterializeLibrary(modules, programStmts, "BuildRadixSortProgramAst");
-        programStmts.push_back(BuildSortMaterializeWrapperAst(types, *materializeType));
-        programStmts.push_back(BuildSortRunWrapperAst(types, "qdb_sort_run", keys, nullable, "sort_materialize_row_ids"));
-    }
-    return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(programStmts));
+    Oz::TFunBuilder create("sort_create");
+    create
+        .Param("params", Ptr(types, QumirDbNamedType(types, "KernelParams")))
+        .Return(ptrU8Type)
+        .Stmt(Oz::Return(Oz::Call(top ? "qdb_top_sort_create" : "qdb_sort_create", std::move(createArgs))));
+    Oz::TFunBuilder execute("sort_execute");
+    execute
+        .Param("state", ptrU8Type)
+        .Param("port", i64Type)
+        .Param("input", Ptr(types, rowSetType))
+        .Param("output", types.MakeReference(rowSetType))
+        .Return(i64Type)
+        .Stmt(Oz::Return(Oz::Call("qdb_sort_execute", {
+            Oz::Ident("state"), Oz::Ident("port"), Oz::Ident("input"), Oz::Ident("output")})));
+    std::vector<TExprPtr> entries;
+    entries.push_back(std::move(create).Build());
+    entries.push_back(std::move(execute).Build());
+    return entries;
 }
 
-NQumir::NAst::TExprPtr BuildTopSortMergeProgramAst(
+} // namespace
+
+NQumir::NAst::TExprPtr BuildSortProgramAst(
     NKernel::TQueryModules& modules,
     const std::vector<TSortRadixKeyInput>& keys,
-    const NQumir::NAst::TStructType* materializeType)
+    const NQumir::NAst::TStructType& inputType,
+    bool top)
 {
     using namespace NQumir::NAst;
     auto& types = modules.Types();
     if (keys.empty()) {
-        throw NQumir::TError("BuildTopSortMergeProgramAst: empty key list");
+        throw NQumir::TError("BuildSortProgramAst: empty key list");
     }
-    std::vector<TExprPtr> programStmts;
-    AppendKernelLibrary(modules, programStmts, "sort", "radix.oz", "BuildTopSortMergeProgramAst");
-    AppendKernelLibrary(modules, programStmts, "sort", "sort_rowids.oz", "BuildTopSortMergeProgramAst", true);
-    if (materializeType) {
-        AddSortMaterializeLibrary(modules, programStmts, "BuildTopSortMergeProgramAst");
-        programStmts.push_back(BuildSortMaterializeWrapperAst(types, *materializeType));
+    // Nullable keys need the null-aware radix order for every key.
+    const bool nullable = std::any_of(keys.begin(), keys.end(),
+        [](const TSortRadixKeyInput& key) { return IsNullableType(key.Type); });
+    std::vector<TExprPtr> program;
+    AppendKernelLibrary(modules, program, "state", "sort.oz", "BuildSortProgramAst");
+    AppendKernelLibrary(modules, program, "sort", "radix.oz", "BuildSortProgramAst", true);
+    AppendKernelLibrary(modules, program, "sort", "sort_rowids.oz", "BuildSortProgramAst", true);
+    AddSortMaterializeLibrary(modules, program, "BuildSortProgramAst");
+    program.push_back(BuildSortMaterializeWrapperAst(types, inputType));
+    program.push_back(BuildSortRunWrapperAst(types, "sort_run", keys, nullable, "sort_materialize_row_ids"));
+    if (top) {
+        program.push_back(BuildTopSortTempBeforeStateAst(types, keys));
+        program.push_back(BuildTopSortMergePicksAst(types));
+        program.push_back(BuildTopSortUpdateAst(types, keys));
+        AppendKernelLibrary(modules, program, "sort", "heap.oz", "BuildSortProgramAst", true);
+        program.push_back(BuildSortRowIdLessAst(types, keys));
+        program.push_back(BuildHeapTopKEntryAst(types));
     }
-    programStmts.push_back(BuildTopSortTempBeforeStateAst(types, keys));
-    programStmts.push_back(BuildTopSortMergePicksAst(types));
-    programStmts.push_back(BuildTopSortUpdateAst(types, keys, materializeType != nullptr));
-    return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(programStmts));
+    for (auto& entry : BuildSortStageEntriesAst(types, top)) {
+        program.push_back(std::move(entry));
+    }
+    return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(program));
 }
 
 TGeneratedKernel TKernelCompiler::CompileRuntimeFilter() {
@@ -2320,31 +2267,16 @@ void TKernelCompiler::TProjectDispatch::operator()(
         Runtime ? Runtime->Regexes.Handles() : nullptr, inputSelection);
 }
 
-TKernelCompiler::TSortRadixCompositeDispatch TKernelCompiler::CompileRadixSortComposite(
+TGeneratedKernel TKernelCompiler::CompileSort(
     const std::vector<TSortRadixKeyInput>& keys,
-    const NQumir::NAst::TStructType* materializeType)
+    const NQumir::NAst::TStructType& inputType,
+    bool top)
 {
-    using namespace NQumir::NAst;
-
-    if (keys.empty()) {
-        throw NQumir::TError("CompileRadixSortComposite: empty key list");
-    }
-    if (!materializeType) {
-        throw NQumir::TError("CompileRadixSortComposite: materialize schema is required");
-    }
-
-    auto program = BuildRadixSortProgramAst(*Annotation_.Modules, keys, materializeType, false);
-    PrintKernelAst(Diagnostics_, "sort.run.fused", program);
-
-    auto kernel = EmitKernel(
-        "sort.run.fused",
-        {"qdb_sort_run"},
-        std::move(program));
+    auto program = BuildSortProgramAst(*Annotation_.Modules, keys, inputType, top);
+    PrintKernelAst(Diagnostics_, "sort", program);
+    auto kernel = EmitKernel("sort", {"sort_create", "sort_execute"}, std::move(program));
     FinishKernelDiagnostics(Diagnostics_);
-
-    auto dispatch = BindSortRadixComposite(kernel.Slot);
-    dispatch.Kernel = kernel.Index;
-    return dispatch;
+    return kernel;
 }
 
 TKernelCompiler::TSortRadixCompositeDispatch
@@ -2394,70 +2326,6 @@ TKernelCompiler::CompileWindow(
     return dispatch;
 }
 
-TKernelCompiler::TSortRadixCompositeNullableDispatch
-TKernelCompiler::CompileRadixSortCompositeNullable(
-    const std::vector<TSortRadixKeyInput>& keys,
-    const NQumir::NAst::TStructType* materializeType)
-{
-    using namespace NQumir::NAst;
-    if (!materializeType) {
-        throw NQumir::TError("CompileRadixSortCompositeNullable: materialize schema is required");
-    }
-
-    auto program = BuildRadixSortProgramAst(*Annotation_.Modules, keys, materializeType, true);
-    PrintKernelAst(Diagnostics_, "sort.run.nullable.fused", program);
-
-    auto kernel = EmitKernel(
-        "sort.run.nullable.fused",
-        {"qdb_sort_run"},
-        std::move(program));
-    FinishKernelDiagnostics(Diagnostics_);
-
-    auto dispatch = BindSortRadixComposite(kernel.Slot);
-    dispatch.Kernel = kernel.Index;
-    return dispatch;
-}
-
-TKernelCompiler::TTopSortDispatch TKernelCompiler::CompileTopSort(
-    const std::vector<TSortRadixKeyInput>& keys,
-    const NQumir::NAst::TStructType* materializeType)
-{
-    using namespace NQumir::NAst;
-
-    if (!materializeType) {
-        throw NQumir::TError("CompileTopSort: materialize schema is required");
-    }
-    auto program = BuildTopSortMergeProgramAst(*Annotation_.Modules, keys, materializeType);
-    PrintKernelAst(Diagnostics_, "top-sort.fused", program);
-
-    auto kernel = EmitKernel(
-        "top-sort.fused",
-        {"qdb_top_sort_update"},
-        std::move(program));
-    FinishKernelDiagnostics(Diagnostics_);
-
-    auto dispatch = BindTopSort(kernel.Slot);
-    dispatch.Kernel = kernel.Index;
-    return dispatch;
-}
-
-TKernelCompiler::THeapTopKDispatch TKernelCompiler::CompileHeapTopK(
-    const std::vector<TSortRadixKeyInput>& keys)
-{
-    auto program = BuildHeapTopKProgramAst(*Annotation_.Modules, keys);
-    PrintKernelAst(Diagnostics_, "top-k.heap", program);
-
-    auto kernel = EmitKernel(
-        "top-k.heap",
-        {"qdb_top_k_select"},
-        std::move(program));
-    FinishKernelDiagnostics(Diagnostics_);
-
-    auto dispatch = BindHeapTopK(kernel.Slot);
-    dispatch.Kernel = kernel.Index;
-    return dispatch;
-}
-
 TKernelCompiler::TSortRadixCompositeDispatch BindSortRadixComposite(
     std::shared_ptr<TKernelSlot> slot)
 {
@@ -2470,16 +2338,6 @@ TKernelCompiler::TWindowRangeDispatch BindWindowRange(std::shared_ptr<TKernelSlo
 }
 
 TKernelCompiler::TWindowTopDispatch BindWindowTop(std::shared_ptr<TKernelSlot> slot)
-{
-    return {.Slot = std::move(slot)};
-}
-
-TKernelCompiler::TTopSortDispatch BindTopSort(std::shared_ptr<TKernelSlot> slot)
-{
-    return {.Slot = std::move(slot)};
-}
-
-TKernelCompiler::THeapTopKDispatch BindHeapTopK(std::shared_ptr<TKernelSlot> slot)
 {
     return {.Slot = std::move(slot)};
 }
@@ -2540,26 +2398,6 @@ int64_t TKernelCompiler::TWindowTopDispatch::operator()(
 {
     using TFn = int64_t(*)(TRowSet*, int64_t*, int64_t*, uint32_t*, int64_t, bool*, bool*, int64_t);
     return Slot->Call<TFn>(1, store, rowIds, work, counts, n, descs, nullsFirsts, k);
-}
-
-int64_t TKernelCompiler::TTopSortDispatch::operator()(
-    TRowSet* state, TRowSet* batch, int64_t* rowIds, int64_t* work,
-    uint32_t* counts, int64_t n, bool sortInput, uint8_t* pickSrc,
-    uint32_t* pickIdx, int64_t limit, TRowSet* output) const
-{
-    using TTopSortFn = int64_t(*)(
-        TRowSet*, TRowSet*, int64_t*, int64_t*, uint32_t*,
-        int64_t, bool, uint8_t*, uint32_t*, int64_t, TRowSet*);
-    return Slot->Call<TTopSortFn>(0,
-        state, batch, rowIds, work, counts, n, sortInput,
-        pickSrc, pickIdx, limit, output);
-}
-
-int64_t TKernelCompiler::THeapTopKDispatch::operator()(
-    TRowSet* store, int64_t* rowIds, int64_t size, int64_t limit) const
-{
-    using THeapTopKFn = int64_t(*)(TRowSet*, int64_t*, int64_t, int64_t);
-    return Slot->Call<THeapTopKFn>(0, store, rowIds, size, limit);
 }
 
 TGeneratedKernel TKernelCompiler::CompileSumRuns(const NKernel::TOperatorKernelSpec& spec)

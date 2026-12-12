@@ -33,8 +33,7 @@ per-partition scheduler states.
 Kernels per operator:
 - filter / project: one kernel, with `Storage` holding the literal strings the
   AST points into.
-- sort: generated sort/top-sort programs, with resolved key metadata for
-  execution and export.
+- sort: one program per sort or top-sort stage.
 - aggregate: one program with `agg_dispatch` and `agg_finish_rowset` for
   update/lifecycle and output finalization.
 - join: one program with dispatch and materialization entries, sharing

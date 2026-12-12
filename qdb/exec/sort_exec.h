@@ -6,58 +6,14 @@
 #include <qdb/plan/ops/sort.h>
 
 #include <cstdint>
-#include <memory>
-#include <optional>
 #include <vector>
 
 namespace NQdb {
 
-struct TTopSortScratch;
-
+// The window kernel's sort run.
 struct TSortRadixKernel {
     bool Enabled = false;
     TKernelCompiler::TSortRadixCompositeDispatch Dispatch;
-    TKernelCompiler::TSortRadixCompositeNullableDispatch NullableDispatch;
-    TKernelCompiler::TTopSortDispatch TopSortDispatch;
-    TKernelCompiler::THeapTopKDispatch HeapTopKDispatch;
-};
-
-// Binds the sort kernels from the plan data and dispatches over the kernels'
-// slots; the top-sort and heap dispatches are used only when the plan has Top.
-TSortRadixKernel MakeSortRadixKernel(
-    const TSortPlanData& plan,
-    TKernelCompiler::TSortRadixCompositeDispatch radix,
-    TKernelCompiler::TTopSortDispatch topSort,
-    TKernelCompiler::THeapTopKDispatch heapTopK);
-
-class TSortProcessor {
-public:
-    TSortProcessor(
-        std::vector<TSortKey> keys,
-        std::vector<TSortColumnRef> keyColumns,
-        TSortRadixKernel radixKernel,
-        int64_t batchRows = JoinOutputBatchRows);
-
-    void Add(TRowSet& rowSet);
-    void SetInstrumentation(TOperatorInstrumentation* instrumentation) {
-        Store_.SetInstrumentation(instrumentation, 0);
-    }
-
-    void Finish();
-    bool Next(TRowSet& rowSet);
-
-private:
-    bool TryRadixSort();
-
-    std::vector<TSortKey> Keys_;
-    std::vector<TSortColumnRef> KeyColumns_;
-    TSortRadixKernel RadixKernel_;
-    int64_t BatchRows_ = JoinOutputBatchRows;
-
-    bool Materialized_ = false;
-    TRowStore Store_;
-    std::vector<TRowId> Rows_;
-    size_t Cursor_ = 0;
 };
 
 // K-way merge of already-sorted runs (one per input lane). Reuses the sort key
@@ -91,34 +47,6 @@ private:
     TRowStore Store_;
     std::vector<std::vector<TRowId>> Runs_;
     std::vector<TRowId> Merged_;
-    size_t Cursor_ = 0;
-};
-
-class TTopSortProcessor {
-public:
-    TTopSortProcessor(
-        std::vector<TSortKey> keys,
-        std::vector<TSortColumnRef> keyColumns,
-        TSortRadixKernel radixKernel,
-        int64_t limit,
-        int64_t batchRows = JoinOutputBatchRows);
-    ~TTopSortProcessor();
-
-    void Add(TRowSet& rowSet);
-    void SetInstrumentation(TOperatorInstrumentation* instrumentation);
-    void Finish();
-    bool Next(TRowSet& rowSet);
-
-private:
-    std::vector<TSortKey> Keys_;
-    std::vector<TSortColumnRef> KeyColumns_;
-    TSortRadixKernel RadixKernel_;
-    int64_t Limit_ = 0;
-    TOperatorInstrumentation* Instrumentation_ = nullptr;
-    int64_t BatchRows_ = JoinOutputBatchRows;
-
-    bool Materialized_ = false;
-    std::unique_ptr<TTopSortScratch> Scratch_;
     size_t Cursor_ = 0;
 };
 

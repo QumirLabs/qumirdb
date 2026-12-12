@@ -27,10 +27,6 @@ const CASES = [
   'top_sort',
 ];
 
-// The exporter refuses a sort stage without its wasm kernel, so these
-// snapshots are taken from the wasm bundle.
-const NEEDS_WASM = new Set(['top_sort']);
-
 // A LEFT or RIGHT join builds its preserved side when that side is estimated
 // no larger than the other input, and always with a residual predicate.
 const BUILD_SIDES = {
@@ -80,7 +76,7 @@ function writeGolden(file, snapshot) {
 
 async function checkSnapshot(context, name, mode) {
   const test = sharedCase(context.regtest, `operators/${name}`);
-  const options = { ...SCHEDULER_PRESETS[mode], embedWasm: NEEDS_WASM.has(name) };
+  const options = { ...SCHEDULER_PRESETS[mode], embedWasm: false };
   const exported = await exportCase(test, context.qdb, { options });
   const exec = browserExec(exported.bundle);
   assertStablePhysicalGroups(exported.bundle);

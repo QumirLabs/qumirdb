@@ -2,7 +2,6 @@
 
 #include <qdb/exec/project_exec.h>
 #include <qdb/exec/runtime_context.h>
-#include <qdb/exec/sort_exec.h>
 #include <qdb/exec/window_exec.h>
 #include <qdb/io/parquet/source.h>
 #include <qdb/kernel/compiler.h>
@@ -180,34 +179,6 @@ std::unique_ptr<ITask> MakeOneRowTask(TOutputPort output)
         return ETaskResult::OK;
     });
     return std::make_unique<TSourceTask>(std::move(code), std::make_shared<bool>(false), output);
-}
-
-std::unique_ptr<ITask> MakeSortTask(
-    const TSortNode& node, TInputPort input, TOutputPort output, const TNodeTaskContext& context)
-{
-    const auto& plan = node.Plan;
-    TKernelCompiler::TTopSortDispatch topSort;
-    TKernelCompiler::THeapTopKDispatch heapTopK;
-    if (plan.Top) {
-        topSort = BindTopSort(SlotAt(context, plan.Top->TopSortKernel));
-        heapTopK = BindHeapTopK(SlotAt(context, plan.Top->HeapKernel));
-    }
-    auto radix = MakeSortRadixKernel(
-        plan, BindSortRadixComposite(SlotAt(context, plan.RadixKernel)),
-        std::move(topSort), std::move(heapTopK));
-    std::shared_ptr<const TBlockingCode> code;
-    std::shared_ptr<ITaskState> state;
-    if (plan.Top) {
-        code = NLowering::MakeDrainBlockingCode<NLowering::TTopSortBlockingState>();
-        state = std::make_shared<NLowering::TTopSortBlockingState>(
-            plan.Keys, plan.KeyColumns, std::move(radix), plan.Top->Limit);
-    } else {
-        code = NLowering::MakeDrainBlockingCode<NLowering::TSortBlockingState>();
-        state = std::make_shared<NLowering::TSortBlockingState>(
-            plan.Keys, plan.KeyColumns, std::move(radix));
-    }
-    return std::make_unique<TBlockingTask>(
-        std::move(code), std::move(state), input, output);
 }
 
 TUnaryStreamProcess BindProjectProcess(const TProjectPlanData& plan, const TNodeTaskContext& context)
@@ -459,8 +430,13 @@ std::unique_ptr<ITask> MakeNodeTask(
                 BindProjectProcess(node.Plan, context),
                 InputPort(connections, node.In), OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TSortNode>) {
-            return MakeSortTask(
-                node, InputPort(connections, node.In), OutputPort(connections, node.Out), context);
+            auto code = std::make_shared<TKernelCode>(TKernelCode{
+                .Slot = SlotAt(context, node.Plan.Kernel),
+                .Runtime = context.Runtime,
+                .Words = node.Plan.Words,
+            });
+            return std::make_unique<TKernelTask>(
+                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TSortMergeNode>) {
             std::vector<TInputPort> inputs;
             for (const auto& port : node.In) {
