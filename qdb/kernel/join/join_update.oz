@@ -158,7 +158,7 @@
       (return #t)))
 
   ;; Insert a stored row under `key` without probing the opposite table: the
-  ;; left rows of a SEMI / ANTI or mark join, whose right table holds no rows.
+  ;; left rows of a SEMI / ANTI join, whose right table holds no rows.
   (fun jt_insert_row_only [LookupKey StoredKey] ((var own <ref HashTable>)
                            (var key LookupKey)
                            (var stored_witness StoredKey)

@@ -1291,7 +1291,7 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
     Oz::TFunBuilder create("join_create");
     std::vector<TExprPtr> slots{Oz::Ident("params")};
     for (const auto* slot : {"join_init", "join_update_left", "join_update_right", "join_stream_left",
-             "join_stream_right", "join_finalize", "join_finalize_stream", "jt_materialize"})
+             "join_stream_right", "join_finalize", "join_finalize_stream", "jt_materialize", "jt_destroy"})
     {
         slots.push_back(Oz::Unary("fnptr"_op, Oz::Ident(slot)));
     }

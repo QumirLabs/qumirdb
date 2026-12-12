@@ -9,7 +9,8 @@
   ;; side without storing it; Finalize emits what the tables decide once both
   ;; inputs end (unmatched rows of an outer join, the left rows of a SEMI/ANTI
   ;; join); FinalizeStream emits the build rows a stream marked or left unmarked;
-  ;; Materialize gathers the output rows of the pairs the other roles emit.
+  ;; Materialize gathers the output rows of the pairs the other roles emit;
+  ;; Destroy frees a side's table.
   ;;
   ;; Its words (KernelParams.Words): the kind (0 inner, 1 LEFT/RIGHT/FULL,
   ;; 2 LEFT SEMI/ANTI), the build side (0 none: the adaptive symmetric build,
@@ -24,8 +25,10 @@
   ;; keys, then emits the left rows the keys select.
   ;;
   ;; A stored batch is kept until the join finishes; a probed batch until the
-  ;; outputs of its pairs are filled, one output per call. A role that fails
-  ;; fails the join: execute returns ERROR from then on.
+  ;; outputs of its pairs are filled, one output per call. A side that starts to
+  ;; stream gives back its batches and its table, as only the other side is read
+  ;; then; the tables left go once both inputs end and Finalize has read them. A
+  ;; role that fails fails the join: execute returns ERROR from then on.
 
   ;; The batches of one side, indexable by the batch index of a row id.
   (type JoinStore <struct
@@ -52,6 +55,7 @@
     (FinalizeStream <fnptr bool (<ref HashTable> <ref HashTable> <ref PairBuffer>)>)
     (Materialize <fnptr i64 (<ref PairBuffer> <ptr TRowSet> <ptr TRowSet> <ref TRowSet>
                              <ref TRowSet> i64 i64 <ref TRowSet>)>)
+    (Destroy <fnptr void (<ref HashTable>)>)
     (Left <ptr HashTable>)
     (Right <ptr HashTable>)
     (Pairs <ptr PairBuffer>)
@@ -99,7 +103,8 @@
         (var finalize <fnptr bool (<ref HashTable> <ref HashTable> <ref PairBuffer>)>)
         (var finalize_stream <fnptr bool (<ref HashTable> <ref HashTable> <ref PairBuffer>)>)
         (var materialize <fnptr i64 (<ref PairBuffer> <ptr TRowSet> <ptr TRowSet> <ref TRowSet>
-                                     <ref TRowSet> i64 i64 <ref TRowSet>)>)) -> <ptr u8>
+                                     <ref TRowSet> i64 i64 <ref TRowSet>)>)
+        (var destroy <fnptr void (<ref HashTable>)>)) -> <ptr u8>
     (block
       (var words = (field (index params 0) Words))
       (var word_bytes = (call builtin::sizeof (cast 0 <ptr i64>)))
@@ -123,6 +128,7 @@
         (Finalize finalize)
         (FinalizeStream finalize_stream)
         (Materialize materialize)
+        (Destroy destroy)
         (Left left)
         (Right right)
         (Pairs pairs)
@@ -197,15 +203,28 @@
       (field_assign store LastRows rows)
       (return count)))
 
-  (fun qdb_join_release_store ((var store <ref JoinStore>) (var port i64))
+  ;; Gives back the stored batches of port.
+  (fun qdb_join_release_store ((var st <ref JoinState>) (var port i64))
     (block
-      (var kept = (field store Kept))
+      (var store = (field st LeftStore))
+      (if (== port 1)
+        (block (= store (field st RightStore))))
+      (var kept = (field (index store 0) Kept))
       (var i = 0)
-      (while (< i (field store Count))
+      (while (< i (field (index store 0) Count))
         (block
           (call qdb_join_give_back (index kept i) port)
           (= i (+ i 1))))
-      (field_assign store Count 0)))
+      (field_assign (index store 0) Count 0)))
+
+  ;; Frees the table of port's side.
+  (fun qdb_join_free_table ((var st <ref JoinState>) (var port i64))
+    (block
+      (var table = (field st Left))
+      (if (== port 1)
+        (block (= table (field st Right))))
+      (call (field st Destroy) (index table 0))
+      (call qdb_observe_hash_released port)))
 
   ;; Whether the join streams a side once the other ends: not an outer join
   ;; without a build side, which keeps both for the unmatched rows, nor a
@@ -269,8 +288,7 @@
           (field (index left_store 0) Batches) (field (index right_store 0) Batches)
           (field (index params 0) Strings) (field st LeftKeys) (field st RightKeys)))
       (if (! stepped)
-        (block (field_assign st Failed #t)))
-      (call qdb_join_observe st)))
+        (block (field_assign st Failed #t)))))
 
   ;; Takes the next batch of port.
   (fun qdb_join_read ((var st <ref JoinState>) (var port i64) (var input <ptr TRowSet>))
@@ -301,11 +319,20 @@
                   (var right_batches = (field (index right_store 0) Batches))
                   (call qdb_join_step st (field st UpdateRight)
                     (index right_batches right_idx) right_idx)))))
+          (call qdb_join_observe st)
           ;; Storing a SEMI/ANTI side probes nothing.
           (if semi
             (block
               (var pairs = (field st Pairs))
               (field_assign (index pairs 0) Count 0)))))))
+
+  ;; Streams port from now on. Its probes read only the other side, and the pairs
+  ;; of its stored batches are materialized: its batches and its table go.
+  (fun qdb_join_stream ((var st <ref JoinState>) (var port i64))
+    (block
+      (field_assign st Mode (+ port 1))
+      (call qdb_join_release_store st port)
+      (call qdb_join_free_table st port)))
 
   ;; Ends port; the other side streams against it, if the join streams.
   (fun qdb_join_end ((var st <ref JoinState>) (var port i64))
@@ -314,25 +341,21 @@
         (block
           (field_assign st LeftDone #t)
           (if (&& (! (field st RightDone)) (call qdb_join_streams st))
-            (block (field_assign st Mode 2))))
+            (block (call qdb_join_stream st 1))))
         (block
           (field_assign st RightDone #t)
           (if (&& (! (field st LeftDone)) (call qdb_join_streams st))
-            (block (field_assign st Mode 1)))))))
+            (block (call qdb_join_stream st 0)))))))
 
-  ;; Emits the rows the tables decide once both inputs end, once: unmatched rows
-  ;; of an outer join, the left rows a SEMI/ANTI join selects. Returns whether
-  ;; it ran.
-  (fun qdb_join_finalize ((var st <ref JoinState>)) -> bool
+  ;; Emits the rows the tables decide once both inputs end: unmatched rows of an
+  ;; outer join, the left rows a SEMI/ANTI join selects.
+  (fun qdb_join_finalize ((var st <ref JoinState>))
     (block
-      (if (field st Finalized)
-        (block (return #f)))
-      (field_assign st Finalized #t)
       (var kind = (field st Kind))
       (var build = (field st Build))
       ;; A SEMI/ANTI join that streams its left input emits it as it probes.
       (if (|| (== kind 0) (&& (== kind 2) (== build 2)))
-        (block (return #f)))
+        (block (return)))
       (var left = (field st Left))
       (var right = (field st Right))
       (var pairs = (field st Pairs))
@@ -345,8 +368,7 @@
           (= finalized
             (call (field st FinalizeStream) (index left 0) (index right 0) (index pairs 0)))))
       (if (! finalized)
-        (block (field_assign st Failed #t)))
-      (return #t)))
+        (block (field_assign st Failed #t)))))
 
   ;; Fills output with the next pairs, at most JoinOutputBatchRows (1024).
   (fun qdb_join_materialize ((var st <ref JoinState>) (var output <ref TRowSet>))
@@ -379,8 +401,6 @@
   (fun qdb_join_next ((var st <ref JoinState>) (var output <ref TRowSet>)) -> i64
     (block
       (var pairs = (field st Pairs))
-      (var left_store = (field st LeftStore))
-      (var right_store = (field st RightStore))
       (var filled = #f)
       (while #t
         (block
@@ -402,11 +422,18 @@
               (field_assign st StreamKept #f)
               (if (! (&& (field st LeftDone) (field st RightDone)))
                 (block (return (call qdb_kernel_need_input (call qdb_join_port st)))))
-              (if (! (call qdb_join_finalize st))
+              (if (field st Finalized)
                 (block
-                  (call qdb_join_release_store (index left_store 0) 0)
-                  (call qdb_join_release_store (index right_store 0) 1)
+                  (call qdb_join_release_store st 0)
+                  (call qdb_join_release_store st 1)
+                  (call qdb_free (cast (field (index pairs 0) Data) <ptr i8>))
+                  (field_assign (index pairs 0) Data (cast 0 <ptr i64>))
                   (return (call qdb_kernel_finished))))
+              (field_assign st Finalized #t)
+              (call qdb_join_finalize st)
+              ;; The pairs to come read only the stored batches.
+              (call qdb_join_free_table st 0)
+              (call qdb_join_free_table st 1)
               (if (field st Failed)
                 (block (return (call qdb_kernel_error))))))))
       (return (call qdb_kernel_finished))))

@@ -381,9 +381,10 @@ TEST(OperatorInstrumentation, WindowRetainsItsInputUpToItsOutput) {
     }
 }
 
-TEST(OperatorInstrumentation, StreamingOuterResidualsKeepCountersAcrossFinalization) {
+TEST(OperatorInstrumentation, StreamingResidualsKeepCountersAcrossFinalization) {
     for (const auto mode : {EExecutionMode::SingleThreadedScheduler, EExecutionMode::ThreadedScheduler}) {
-        for (const auto joinType : {EJoinType::Left, EJoinType::Right}) {
+        for (const auto joinType : {EJoinType::Left, EJoinType::Right, EJoinType::LeftSemi}) {
+            const size_t joined = joinType == EJoinType::LeftSemi ? 2 : 4;
             std::array<int64_t, 4> leftKeys = {1, 1, 2, 3};
             std::array<int64_t, 4> leftValues = {10, 30, 20, 40};
             std::array<int64_t, 4> rightKeys = {1, 1, 2, 4};
@@ -407,6 +408,8 @@ TEST(OperatorInstrumentation, StreamingOuterResidualsKeepCountersAcrossFinalizat
             settings.Scheduler.Mode = mode;
             settings.Scheduler.WorkerCount = 2;
             settings.HashShuffle.PartitionCount = 1;
+            // The row table would take the SEMI join.
+            settings.Join.Table = EJoinTableKind::Symmetric;
             std::ostringstream instrumentation;
             settings.Instrumentation.Operators = true;
             settings.Instrumentation.Output = &instrumentation;
@@ -417,10 +420,13 @@ TEST(OperatorInstrumentation, StreamingOuterResidualsKeepCountersAcrossFinalizat
                 rows += output.RowCount;
                 Release(&output);
             }
-            EXPECT_EQ(rows, 4u);
+            EXPECT_EQ(rows, joined);
             EXPECT_EQ(StageSum(instrumentation.str(), "source", "rows_out"), 8u);
             EXPECT_EQ(StageSum(instrumentation.str(), "join", "rows_in"), 8u);
-            EXPECT_EQ(StageSum(instrumentation.str(), "join", "rows_out"), 4u);
+            EXPECT_EQ(StageSum(instrumentation.str(), "join", "rows_out"), joined);
+            // The keys of the build side; the counters outlive the freed tables.
+            EXPECT_EQ(StageSum(instrumentation.str(), "join", "groups"), 3u);
+            EXPECT_EQ(StageSum(instrumentation.str(), "join", "rehashes"), 0u);
             // The join gives its batches back when it finishes.
             EXPECT_EQ(StageSum(instrumentation.str(), "join", "retained_input_bytes"), 0u);
             EXPECT_GT(StageSum(instrumentation.str(), "join", "retained_input_peak_bytes"), 0u);

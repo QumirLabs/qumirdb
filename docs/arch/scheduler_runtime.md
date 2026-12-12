@@ -89,8 +89,9 @@ can free them on any thread, including after query teardown, without consulting
 the original task or its return queue. Shuffle and spool views retain the
 underlying rowset through the existing reference-counting protocol.
 
-Normal kernel frees still reclaim memory during processing, and aggregate
-finalization still releases its table. The heap reclaims allocations left by
+Normal kernel frees still reclaim memory during processing: aggregate
+finalization releases its table, and a hash join on the symmetric table frees
+each of its tables once nothing reads it. The heap reclaims allocations left by
 cancellation or incomplete processing at teardown. Processor destructors release
 C++ resources and retained batches; generated kernels have no teardown operation.
 Raw native kernel callers establish a heap scope or manage allocations explicitly.
@@ -98,13 +99,13 @@ Standalone processors establish a scope over their own heap when
 there is no scheduler context. The tracker covers `qdb_alloc` allocations;
 ordinary C++ resources retain their own RAII ownership.
 
-The browser allocator similarly owns unfinished query allocations. Join dispatch
-allocations are scoped to the operator state, so finishing a join can release
-its buffers while downstream stages continue. Materialized output batches are
-allocated outside that scope and retain their own owners lists. Query teardown
-reclaims any allocations left after task and connection cleanup. Working kernel
-frees, including aggregate finalization and scratch resizing, remain part of
-normal processing on both targets.
+The browser allocator similarly owns unfinished query allocations. Nested-loop
+join dispatch allocations are scoped to the operator state, so finishing a join
+can release its buffers while downstream stages continue. Materialized output
+batches are allocated outside that scope and retain their own owners lists. Query
+teardown reclaims any allocations left after task and connection cleanup. Working
+kernel frees, including those of finished hash tables and scratch resizing,
+remain part of normal processing on both targets.
 
 Every task exposes one scheduler method:
 

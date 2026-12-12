@@ -1,7 +1,7 @@
 (block
   ;; The symmetric hash join reuses the aggregation Robin Hood HashTable
   ;; (modules/qumirdb.cpp) as its hash map, so the probe table and lifecycle
-  ;; (aht_init / aht_rehash) are NOT duplicated here. The dense
+  ;; (aht_init / aht_rehash / aht_destroy) are NOT duplicated here. The dense
   ;; per-slot RowId bucket is stored in the generic AggBuffers as three int64
   ;; "columns" (NumAggs = 3):
   ;;   AggBuffers[0][slot] = bucket length
@@ -15,6 +15,24 @@
   (fun jt_init ((var ht <ref HashTable>) (var capacity i64) (var key_size i64)) -> bool
     (block
       (return (call aht_init ht capacity (: 3 i64) key_size))))
+
+  ;; Frees the RowId buckets, which aht_destroy does not know about, then the
+  ;; rest of the table. Does nothing for a table it freed before.
+  (fun jt_destroy ((var ht <ref HashTable>))
+    (block
+      (var aggs = (field ht AggBuffers))
+      (if (!= (cast aggs i64) 0)
+        (block
+          (var datas = (index aggs 2))
+          (var size = (field ht Size))
+          (var slot = 0)
+          (while (< slot size)
+            (block
+              (var data = (index datas slot))
+              (if (!= data 0)
+                (block (call qdb_free (cast data <ptr i8>))))
+              (= slot (+ slot 1))))))
+      (call aht_destroy ht)))
 
   ;; Appends row_id to the dense RowId bucket at dense slot `slot`
   ;; (amortized O(1), 1.5x growth from capacity 4). The slot's three columns must

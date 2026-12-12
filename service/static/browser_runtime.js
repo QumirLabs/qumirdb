@@ -2686,8 +2686,8 @@ class SingleThreadedScheduler {
   }
 }
 
-function connect(src, dst, connection = new OneToOneConnection(1), options = {}) {
-  const edge = { src, dst, connection, persistent: options.persistent === true };
+function connect(src, dst, connection = new OneToOneConnection(1)) {
+  const edge = { src, dst, connection };
   src.outbound.push(edge);
   dst.inbound.push(edge);
   return edge;
@@ -3776,13 +3776,7 @@ function buildScheduledGraph(exec, readSourceBatches, options, layout, shared) {
     if (!src || !dst) {
       throw new Error('exec graph edge references an unknown node');
     }
-    connect(
-      src,
-      dst,
-      createConnection(edge.kind || ConnectionKind.OneToOne),
-      {
-        persistent: dst.task?.stage?.kind === 'cte-producer'
-      });
+    connect(src, dst, createConnection(edge.kind || ConnectionKind.OneToOne));
   }
   const root = nodesById.get(Number(exec.root));
   if (!root) {

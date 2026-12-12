@@ -159,7 +159,7 @@ TEST_F(JoinKernel, MaterializeLibraryMarksPhysicalWorkersCacheable) {
     EXPECT_FALSE(functions.at("jt_materialize_fixed_column")->GenericParams.empty());
 }
 
-TEST_F(JoinKernel, LibrariesKeepGrowthWithoutTeardown) {
+TEST_F(JoinKernel, LibrariesKeepGrowthWithoutRowTableTeardown) {
     NKernel::TQueryModules modules(TestTypes(), TestModuleBase());
     for (const auto build : {
             NKernel::BuildJoinKernelLibrary,
@@ -174,9 +174,7 @@ TEST_F(JoinKernel, LibrariesKeepGrowthWithoutTeardown) {
                 functions.insert(fun.Cast()->Name);
             }
         }
-        for (const auto* name : {
-                "jt_destroy", "pb_destroy", "aht_destroy", "aht_destroy_slots",
-                "owned_arena_destroy", "ra_destroy", "rt_destroy"}) {
+        for (const auto* name : {"ra_destroy", "rt_destroy"}) {
             EXPECT_FALSE(functions.contains(name)) << name;
         }
         EXPECT_TRUE(functions.contains("aht_rehash"));

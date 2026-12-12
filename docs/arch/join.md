@@ -142,7 +142,8 @@ finish, then switches the large side to probe-only streaming.
 When one side returns EOF:
 
 - it becomes the complete build side;
-- if the other side is still live, processing switches to probe-only mode;
+- if the other side is still live, processing switches to probe-only mode, and
+  the batches and the hash table that side has built so far are released;
 - remaining batches from the live side probe it without being stored;
 - a stream batch is released once its output is materialized.
 
@@ -320,7 +321,8 @@ The implementation relies on these invariants:
 
 - each hash partition is one task, and a task runs on one worker at a time, so
   matched marks in its build table have one writer;
-- outer unmatched pairs refer to the retained build rows until output is drained;
+- outer unmatched pairs refer to the retained build rows until output is
+  drained; the hash tables are freed before that, once these pairs are known;
 - a `TRowId` with non-negative batch index always refers to a retained input
   batch;
 - stream-side output is copied into owned output buffers before `Release` of

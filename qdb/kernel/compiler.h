@@ -467,10 +467,8 @@ public:
     // RowScratch (sizes below).
     static constexpr size_t HashTableSize = 304;
 
-    // The symmetric hash join reuses the aggregation HashTable (HashTableSize)
-    // as each side's hash map. sizeof(PairBuffer) per modules/qumirdb.cpp -
-    // callers of CompileJoin allocate a zero-initialized buffer this large for
-    // the output pair buffer.
+    // sizeof(PairBuffer) per modules/qumirdb.cpp - the cross join and row join
+    // processors own a zero-initialized one.
     static constexpr size_t PairBufferSize = 24;
 
     // sizeof(RowArena) / sizeof(RowTable) / sizeof(RowScratch) per

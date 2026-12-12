@@ -224,9 +224,10 @@ NQumir::NAst::TExprPtr GenJoinMaterializeAst(
 // Generates the hash join stage of the kernel ABI: the roles of
 // kernel/state/join.oz (join_init, join_update_left/right, join_stream_left/
 // right, join_finalize, join_finalize_stream; jt_materialize comes from
-// GenJoinMaterializeAst), and join_create/join_execute, which forward to the
-// library with the roles as slots. Join type and key layout are compile-time
-// constants; a role the join type does not support returns false.
+// GenJoinMaterializeAst, jt_destroy from kernel/join/join_table.oz), and
+// join_create/join_execute, which forward to the library with the roles as
+// slots. Join type and key layout are compile-time constants; a role the join
+// type does not support returns false.
 NQumir::NAst::TExprPtr GenJoinStageAst(
     NQumir::NAst::TTypeFactory& types,
     const TJoinKeyDescriptor& key,

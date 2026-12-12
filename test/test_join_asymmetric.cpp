@@ -1702,6 +1702,103 @@ TEST_F(OuterStreamJoin, EmitsUnmatchedRowsInBatchesFromLiveBuildRows) {
     EXPECT_EQ(unmatchedKeys, expectedUnmatched);
 }
 
+// The matches of one stream batch can fill several outputs: the batch stays
+// until the call that fills the last one.
+TEST_F(OuterStreamJoin, KeepsAStreamBatchUntilItsLastOutput) {
+    TSideRows build(1);
+    for (int64_t value = 0; value < 2 * JoinOutputBatchRows + 100; ++value) {
+        build[0].push_back({1, value});
+    }
+    const TSideRows probe = {{{1, -2}}, {{1, -1}}};
+    std::vector<TOuterRow> expected;
+    for (const auto& row : build[0]) {
+        for (const auto& batch : probe) {
+            expected.push_back({1, row.Val, 1, batch[0].Val});
+        }
+    }
+
+    for (const auto type : {EJoinType::Inner, EJoinType::Left}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        TSideInput left(build);
+        TSideInput right(probe);
+        auto fetchLeft = [&](TRowSet& rowSet) { return left.Fetch(rowSet); };
+        auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
+        std::vector<size_t> held;
+        std::vector<TOuterRow> rows;
+        for (auto& out : RunJoinStage(Compile(type), type, EJoinBuildSide::Left, fetchLeft, fetchRight,
+                 nullptr, [&] { held.push_back(right.Fetched() - right.Released()); }))
+        {
+            EXPECT_LE(out.RowCount, JoinOutputBatchRows);
+            AppendRows(out, rows);
+            Release(&out);
+        }
+        EXPECT_EQ(Sorted(std::move(rows)), expected);
+        // Each of the two batches is held after its first two outputs of three.
+        EXPECT_EQ(std::ranges::count(held, 1u), 4);
+        EXPECT_EQ(std::ranges::count(held, 0u), std::ssize(held) - 4);
+        EXPECT_EQ(held.back(), 0u);
+    }
+}
+
+// Once one input of a symmetric inner join ends, the other one only probes:
+// the batches it stored before go in the same call.
+TEST_F(OuterStreamJoin, InnerGivesBackTheStoredStreamSideAtTheSwitch) {
+    TSideInput left(TSideRows{{{1, 10}}, {{2, 20}}});
+    TSideInput right(TSideRows(6, {{1, 1}, {2, 2}, {3, 3}}));
+    auto fetchLeft = [&](TRowSet& rowSet) { return left.Fetch(rowSet); };
+    auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
+    std::vector<int> asked;
+    size_t stored = 0;
+    int64_t rows = 0;
+    for (auto& out : RunJoinStage(Compile(EJoinType::Inner), EJoinType::Inner, EJoinBuildSide::Auto,
+             fetchLeft, fetchRight, &asked, [&] {
+                 // Two batches and the end.
+                 if (std::ranges::count(asked, 0) == 3) {
+                     EXPECT_EQ(right.Released(), right.Fetched());
+                 } else {
+                     EXPECT_EQ(right.Released(), 0u);
+                     stored = right.Fetched();
+                 }
+             }))
+    {
+        rows += out.RowCount;
+        Release(&out);
+    }
+    EXPECT_GT(stored, 0u);
+    EXPECT_LT(stored, right.Fetched());
+    EXPECT_EQ(rows, 12);
+    EXPECT_EQ(left.Released(), 2u);
+}
+
+// A finished join leaves only its state on the query's heap: the tables and the
+// pair buffer are free again.
+TEST_F(OuterStreamJoin, FinishedJoinFreesItsTables) {
+    const TSideRows leftRows = {{{1, 10}, {1, 11}, {2, 20}}, {{std::nullopt, 30}}};
+    const TSideRows rightRows = {{{1, 1}}, {{3, 3}, {1, 2}}};
+    for (const auto type : {
+             EJoinType::Inner, EJoinType::Left, EJoinType::Right, EJoinType::Full,
+             EJoinType::LeftSemi, EJoinType::LeftAnti})
+    {
+        const auto kernels = Compile(type);
+        for (const auto build : {EJoinBuildSide::Auto, EJoinBuildSide::Left, EJoinBuildSide::Right}) {
+            SCOPED_TRACE(testing::Message() << "type " << static_cast<int>(type) << " build " << static_cast<int>(build));
+            TSideInput left(leftRows);
+            TSideInput right(rightRows);
+            auto fetchLeft = [&](TRowSet& rowSet) { return left.Fetch(rowSet); };
+            auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
+            std::vector<size_t> heapBytes;
+            for (auto& out : RunJoinStage(kernels, type, build, fetchLeft, fetchRight,
+                     nullptr, [&] { heapBytes.push_back(ExecutionContext().Heap->Bytes()); }))
+            {
+                Release(&out);
+            }
+            // The first call makes both tables of 256 slots.
+            EXPECT_GT(heapBytes.front(), 2u * 256u * 8u);
+            EXPECT_LT(heapBytes.back(), heapBytes.front() / 8);
+        }
+    }
+}
+
 // The stage streams an outer join only against its preserved side; any other
 // build side runs the general path and still returns the right rows.
 TEST_F(OuterStreamJoin, NonPreservedBuildSideFallsBackToGeneralPath) {
