@@ -582,7 +582,7 @@ TEST_P(SortKernelTask, SortsStringKeys) {
                 const bool aNull = nullable && std::get<0>(a);
                 const bool bNull = nullable && std::get<0>(b);
                 if (aNull != bNull) {
-                    return aNull != desc;
+                    return aNull == desc;
                 }
                 if (!aNull && std::get<1>(a) != std::get<1>(b)) {
                     return desc ? std::get<1>(b) < std::get<1>(a) : std::get<1>(a) < std::get<1>(b);
