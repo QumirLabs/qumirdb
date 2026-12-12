@@ -14,9 +14,6 @@
 
 namespace NQdb {
 
-TUnaryStreamProcess MakeSumRunsProcess(
-    std::shared_ptr<TKernelSlot> slot, size_t keyWidth, size_t sumWidth);
-
 class TAggregateProcessor {
 public:
     explicit TAggregateProcessor(

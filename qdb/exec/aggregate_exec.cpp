@@ -7,7 +7,6 @@
 #include <bit>
 #include <cstdint>
 #include <functional>
-#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
@@ -15,11 +14,6 @@
 namespace NQdb {
 
 namespace {
-
-struct TSumRunsOutput {
-    std::array<std::unique_ptr<char[]>, 2> Buffers;
-    std::array<TColumn, 2> Columns;
-};
 
 // Mirrors the HashTable C layout from qdb/modules/qumirdb.cpp. The processor
 // reads only Size; the row layout's structs are the kernel's.
@@ -56,44 +50,6 @@ int64_t Dispatch(
 }
 
 } // namespace
-
-TUnaryStreamProcess MakeSumRunsProcess(
-    std::shared_ptr<TKernelSlot> slot, size_t keyWidth, size_t sumWidth)
-{
-    if (keyWidth == 0 || keyWidth > 8 || !std::has_single_bit(keyWidth) ||
-        (sumWidth != 8 && sumWidth != 16))
-    {
-        throw std::logic_error("invalid partial sum column widths");
-    }
-    return [slot = std::move(slot), widths = std::array{keyWidth, sumWidth}](
-        TRowSet& input, TUnaryStreamingKernelState&)
-    {
-        using TSumRunsFn = int64_t(*)(TRowSet*, TRowSet*);
-        const size_t capacity = input.RowCount;
-        if (capacity > std::numeric_limits<size_t>::max() / widths[1]) {
-            throw std::overflow_error("partial sum batch is too large");
-        }
-        auto data = std::make_unique<TSumRunsOutput>();
-        for (size_t i = 0; i < widths.size(); ++i) {
-            data->Buffers[i] = std::make_unique_for_overwrite<char[]>(capacity * widths[i]);
-            data->Columns[i] = TColumn{.Data = data->Buffers[i].get()};
-        }
-        TRowSet output{
-            .Columns = data->Columns.data(),
-            .ColumnCount = static_cast<int64_t>(widths.size()),
-            .Destroy = [](TRowSet* rowSet) { delete static_cast<TSumRunsOutput*>(rowSet->Private); },
-            .Private = data.get(),
-            .RefCount = 1,
-        };
-        output.RowCount = slot->Call<TSumRunsFn>(0, &input, &output);
-        if (output.RowCount < 0 || static_cast<uint64_t>(output.RowCount) > capacity) {
-            throw std::logic_error("partial sum kernel returned an invalid row count");
-        }
-        Release(&input);
-        input = output;
-        data.release();
-    };
-}
 
 TAggregateProcessor::TAggregateProcessor(
     TAggregateKernels kernels,

@@ -520,9 +520,13 @@ std::unique_ptr<ITask> MakeNodeTask(
         } else if constexpr (std::is_same_v<TNode, TPartialAggregateNode>) {
             return MakePartialAggregateTask(node, connections, context);
         } else if constexpr (std::is_same_v<TNode, TSumRunsNode>) {
-            return MakeProcessTask(MakeSumRunsProcess(
-                SlotAt(context, node.Kernel), node.KeyWidth, node.SumWidth),
-                InputPort(connections, node.In), OutputPort(connections, node.Out));
+            auto code = std::make_shared<TKernelCode>(TKernelCode{
+                .Slot = SlotAt(context, node.Kernel),
+                .Runtime = context.Runtime,
+                .Words = {node.KeyWidth, node.SumWidth},
+            });
+            return std::make_unique<TKernelTask>(
+                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TGroupingSetsAggregateNode>) {
             return MakeGroupingSetsAggregateTask(node, connections, context);
         } else if constexpr (std::is_same_v<TNode, THashShuffleNode>) {
