@@ -1556,9 +1556,7 @@ function createQdbEnv(getMemory, holder) {
     // The kernel's own checks, as a call through a null fnptr, fail through it.
     __ensure: (condition, message) => {
       if (!condition) {
-        const bytes = new Uint8Array(getMemory().buffer);
-        const start = Number(message);
-        throw new Error(textDecoder.decode(bytes.subarray(start, bytes.indexOf(0, start))));
+        throw new Error(textDecoder.decode(cstrAt(message)));
       }
     },
 
