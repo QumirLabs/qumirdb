@@ -74,18 +74,6 @@
            ProjectState))
       (return (cast state <ptr u8>))))
 
-  ;; Zeroed bytes: a row the entry point skips keeps its value empty.
-  (fun qdb_project_alloc_zeroed ((var bytes i64)) -> <ptr i8>
-    (block
-      (var words = (>> (+ bytes 7) 3))
-      (var memory = (cast (call qdb_alloc (* words 8)) <ptr i64>))
-      (var i = 0)
-      (while (< i words)
-        (block
-          (= memory [i] 0)
-          (= i (+ i 1))))
-      (return (cast memory <ptr i8>))))
-
   (fun qdb_project_set_column
        ((var column <ref TColumn>)
         (var data <ptr i8>)
@@ -134,14 +122,14 @@
 
       ;; The buffers the entry point fills: data at [k], masks at [K + k]; the
       ;; offsets of the strings come at [2K + k] below.
-      (var out = (cast (call qdb_project_alloc_zeroed
+      (var out = (cast (call qdb_alloc_zeroed
                          (* (+ (* computed_count 3) 1)
                             (call builtin::sizeof (cast 0 <ptr <ptr u8>>))))
                        <ptr <ptr u8>>))
       (var k = 0)
       (while (< k computed_count)
         (block
-          (var data = (call qdb_project_alloc_zeroed (* n (index widths k))))
+          (var data = (call qdb_alloc_zeroed (* n (index widths k))))
           (= out [k] (cast data <ptr u8>))
           ;; A string's views are scratch: its bytes are copied below.
           (if (== (& (index flags k) 1) 0)
@@ -150,7 +138,7 @@
               (= slot (+ slot 1))))
           (if (!= (& (index flags k) 2) 0)
             (block
-              (var mask = (call qdb_project_alloc_zeroed (call qdb_mask_bytes n)))
+              (var mask = (call qdb_alloc_zeroed (call qdb_mask_bytes n)))
               (= out [(+ computed_count k)] (cast mask <ptr u8>))
               (call qdb_rowset_own output slot (cast mask <ptr i8>))
               (= slot (+ slot 1))))

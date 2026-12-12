@@ -80,16 +80,6 @@
     (StreamPort i64)
     (StreamKept bool)>)
 
-  (fun qdb_join_alloc_zeroed ((var bytes i64)) -> <ptr i8>
-    (block
-      (var ptr = (call qdb_alloc bytes))
-      (var i = 0)
-      (while (< i bytes)
-        (block
-          (= ptr [i] (: 0 i8))
-          (= i (+ i 1))))
-      (return ptr)))
-
   (fun qdb_join_create
        ((var params <ptr KernelParams>)
         (var init <fnptr bool (<ref HashTable> <ref HashTable> i64)>)
@@ -113,9 +103,9 @@
       (var right_keys = (cast (+ (cast left_keys i64) (* (index words 2) word_bytes)) <ptr i64>))
       (var table_bytes = (call builtin::sizeof (cast 0 <ptr HashTable>)))
       (var store_bytes = (call builtin::sizeof (cast 0 <ptr JoinStore>)))
-      (var left = (cast (call qdb_join_alloc_zeroed table_bytes) <ptr HashTable>))
-      (var right = (cast (call qdb_join_alloc_zeroed table_bytes) <ptr HashTable>))
-      (var pairs = (cast (call qdb_join_alloc_zeroed (call builtin::sizeof (cast 0 <ptr PairBuffer>)))
+      (var left = (cast (call qdb_alloc_zeroed table_bytes) <ptr HashTable>))
+      (var right = (cast (call qdb_alloc_zeroed table_bytes) <ptr HashTable>))
+      (var pairs = (cast (call qdb_alloc_zeroed (call builtin::sizeof (cast 0 <ptr PairBuffer>)))
                          <ptr PairBuffer>))
       (var state = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr JoinState>)))
                          <ptr JoinState>))
@@ -133,8 +123,8 @@
         (Left left)
         (Right right)
         (Pairs pairs)
-        (LeftStore (cast (call qdb_join_alloc_zeroed store_bytes) <ptr JoinStore>))
-        (RightStore (cast (call qdb_join_alloc_zeroed store_bytes) <ptr JoinStore>))
+        (LeftStore (cast (call qdb_alloc_zeroed store_bytes) <ptr JoinStore>))
+        (RightStore (cast (call qdb_alloc_zeroed store_bytes) <ptr JoinStore>))
         (Kind (index words 0))
         (Build (index words 1))
         (LeftKeys left_keys)
