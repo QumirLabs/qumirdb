@@ -252,7 +252,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // qdb_rowset_init nulls the buffers of the owner record until qdb_rowset_own sets them.
 // filter.oz decodes its words once, at create (FilterState.Kept, Indices).
 // state/sum_runs.oz runs the partial sums over adjacent keys; their entry is sum_runs_entry.
-// state/project.oz runs the project stage; qumirdb.oz gains qdb_row_errors_begin/end.
+// state/project.oz runs the project stage; qumirdb.oz gains qdb_row_errors_begin/end and
+// qdb_string_copy_bytes.
 constexpr const char* KernelLibVersion = "84";
 } // namespace
 

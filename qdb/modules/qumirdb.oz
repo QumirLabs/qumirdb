@@ -288,6 +288,19 @@
       (call qdb_free ptr)
       (return new_ptr)))
 
+  ;; Copies size bytes; returns size.
+  (fun qdb_string_copy_bytes ((var destination <ptr u8>)
+                              (var source <ptr u8>)
+                              (var size i64)) -> i64
+    (block
+      (var index i64)
+      (= index (: 0 i64))
+      (while (< index size)
+        (block
+          (= destination [index] (index source index))
+          (= index (+ index (: 1 i64)))))
+      (return size)))
+
   ;; 128-bit multiply (compiler-rt __multi3). LLVM emits calls to this once the
   ;; O3 autovectorizer widens decimal arithmetic; wasm has no native i128, so
   ;; defining it here lets wasm-ld resolve it inside the module instead of
