@@ -132,57 +132,6 @@ struct TSortBlockingState : TProcessorTaskState<TSortBlockingState> {
     bool InputFinished = false;
 };
 
-struct TWindowBlockingState : TProcessorTaskState<TWindowBlockingState> {
-    TWindowBlockingState(
-        std::vector<TSortKey> keys,
-        std::vector<TSortColumnRef> keyColumns,
-        TSortRadixKernel radixKernel)
-        : Processor(
-            std::move(keys),
-            std::move(keyColumns),
-            std::move(radixKernel))
-    {}
-    // A partial window's task.
-    TWindowBlockingState(
-        std::vector<TSortKey> keys,
-        std::vector<TSortColumnRef> keyColumns,
-        TSortRadixKernel radixKernel,
-        TKernelCompiler::TWindowTopDispatch top,
-        int64_t topK)
-        : Processor(
-            std::move(keys),
-            std::move(keyColumns),
-            std::move(radixKernel),
-            std::move(top),
-            topK)
-    {}
-
-    TWindowProcessor Processor;
-    bool InputFinished = false;
-};
-
-// The task of one key range of a range-partitioned window: rows, then carries.
-struct TWindowRangeBlockingState : TProcessorTaskState<TWindowRangeBlockingState> {
-    TWindowRangeBlockingState(
-        std::vector<TSortKey> keys,
-        std::vector<TSortColumnRef> keyColumns,
-        TSortRadixKernel radixKernel,
-        TKernelCompiler::TWindowRangeDispatch rangeKernel)
-        : Processor(
-            std::move(keys),
-            std::move(keyColumns),
-            std::move(radixKernel),
-            std::move(rangeKernel))
-    {}
-
-    TWindowProcessor Processor;
-    bool RowsFinished = false;
-    bool CarriesFinished = false;
-};
-
-// Binary blocking code for TWindowRangeBlockingState: left carries, right rows.
-std::shared_ptr<const NScheduler::TBinaryBlockingCode> MakeWindowRangeCode();
-
 struct TWindowSampleState : NScheduler::ITaskState {
     TWindowSampleState(TKernelCompiler::TWindowRangeDispatch kernel, uint64_t sampleRows)
         : Processor(std::move(kernel), sampleRows)

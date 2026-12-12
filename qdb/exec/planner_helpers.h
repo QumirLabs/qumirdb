@@ -243,6 +243,18 @@ TSortPlanData BuildSortPlanData(
     std::optional<int64_t> topLimit,
     TKernelCompilerOptions options);
 
+// The sort key of a window: its partition keys ascending, then its order keys.
+std::vector<TSortKey> WindowSortKeys(const TWindowOperator& window);
+
+// The words of a window stage (KernelParams.Words, kernel/state/window.oz): the
+// key count, each key's DESC flag, each key's NULLS FIRST flag, the radix work
+// slots per row, the partial window's bound (-1 for none), and 1 when the stage
+// reads the carries of a key range on input 1.
+std::vector<int64_t> WindowStageWords(
+    const TWindowOperator& window,
+    const NQumir::NAst::TTypePtr& inputType,
+    bool readsCarries);
+
 // Compiles the window kernel and returns the plan data the task binds it from.
 // rangeEntries adds the entries of the range scheme (wiki Window-parallelism).
 TWindowPlanData BuildWindowPlanData(

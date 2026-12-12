@@ -251,7 +251,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // indices count from 0.
 // qdb_rowset_init nulls the buffers of the owner record until qdb_rowset_own sets them.
 // filter.oz decodes its words once, at create (FilterState.Kept, Indices).
-constexpr const char* KernelLibVersion = "82";
+// The window stage runs on kernel/state/window.oz; its run and top entries are slots.
+constexpr const char* KernelLibVersion = "85";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -1196,14 +1197,12 @@ std::vector<NQumir::NAst::TExprPtr> BuildRowIdSortStmts(
 
 // Builds a `runName` stage entry (sort ABI): optionally sorts the row-ids by
 // `keys`, then materializes the [start, limit) slice via `materializeEntry`.
-// Shared by sort (sort_materialize_row_ids) and window (window_materialize_row_ids).
 NQumir::NAst::TExprPtr BuildSortRunWrapperAst(
     NQumir::NAst::TTypeFactory& types,
     const std::string& runName,
     const std::vector<TSortRadixKeyInput>& keys,
     bool nullable,
-    const std::string& materializeEntry,
-    std::vector<NQumir::NAst::TExprPtr> materializeExtraArgs = {})
+    const std::string& materializeEntry)
 {
     using namespace NQumir::NAst;
     namespace Oz = NKernel::NOz;
@@ -1236,23 +1235,19 @@ NQumir::NAst::TExprPtr BuildSortRunWrapperAst(
     builder.Stmt(Oz::If(
         Oz::Bin(TOperator("<="), Oz::Ident("limit"), Int64Literal(types, 0)),
         Oz::Block({Oz::Return(Int64Literal(types, 0))})));
-    std::vector<TExprPtr> materializeArgs = {
+    builder.Stmt(Oz::Return(Oz::Call(materializeEntry, {
         Oz::Ident("store"),
         Oz::Ident("row_ids"),
         Oz::Ident("start"),
         Oz::Ident("limit"),
-    };
-    for (auto& arg : materializeExtraArgs) {
-        materializeArgs.push_back(std::move(arg));
-    }
-    materializeArgs.push_back(Oz::Ident("out_rowset"));
-    builder.Stmt(Oz::Return(Oz::Call(materializeEntry, std::move(materializeArgs))));
+        Oz::Ident("out_rowset"),
+    })));
     return std::move(builder).Build();
 }
 
-// qdb_window_run_carried: the range scheme's window run. Sorts all n row ids,
-// folds the partial carries of the range and materializes every row.
-NQumir::NAst::TExprPtr BuildWindowCarriedRunAst(
+// window_run, the Run slot of kernel/state/window.oz: sorts the n row ids when
+// do_sort, folds the partial carries of a key range and materializes every row.
+NQumir::NAst::TExprPtr BuildWindowRunAst(
     NQumir::NAst::TTypeFactory& types,
     const std::vector<TSortRadixKeyInput>& keys,
     bool nullable)
@@ -1261,25 +1256,25 @@ NQumir::NAst::TExprPtr BuildWindowCarriedRunAst(
     namespace Oz = NKernel::NOz;
 
     auto i64Type = types.MakeInteger();
+    auto boolType = types.Make<TBoolType>();
     auto rowSetPtrType = Ptr(types, QumirDbNamedType(types, "TRowSet"));
     auto rowSetRefType = types.MakeReference(QumirDbNamedType(types, "TRowSet"));
 
-    Oz::TFunBuilder builder("qdb_window_run_carried");
+    Oz::TFunBuilder builder("window_run");
     builder
         .Param("store", rowSetPtrType)
         .Param("row_ids", Ptr(types, i64Type))
         .Param("work", Ptr(types, i64Type))
         .Param("counts", Ptr(types, types.MakeInteger(TIntegerType::U32)))
         .Param("n", i64Type)
-        .Param("descs", Ptr(types, types.Make<TBoolType>()))
-        .Param("nulls_firsts", Ptr(types, types.Make<TBoolType>()))
+        .Param("descs", Ptr(types, boolType))
+        .Param("nulls_firsts", Ptr(types, boolType))
+        .Param("do_sort", boolType)
         .Param("carries", rowSetPtrType)
         .Param("carry_count", i64Type)
         .Param("out_rowset", rowSetRefType)
         .Return(i64Type);
-    for (auto& stmt : BuildRowIdSortStmts(types, keys, nullable)) {
-        builder.Stmt(std::move(stmt));
-    }
+    builder.Stmt(Oz::If(Oz::Ident("do_sort"), Oz::Block(BuildRowIdSortStmts(types, keys, nullable))));
     builder.Stmt(Oz::Return(Oz::Call("window_materialize_row_ids", {
         Oz::Ident("store"),
         Oz::Ident("row_ids"),
@@ -1292,7 +1287,26 @@ NQumir::NAst::TExprPtr BuildWindowCarriedRunAst(
     return std::move(builder).Build();
 }
 
-// qdb_window_top: a partial window's compaction. Sorts the n row ids and keeps
+// The parameters of window_top, the Top slot of kernel/state/window.oz.
+std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>> WindowTopParams(
+    NQumir::NAst::TTypeFactory& types)
+{
+    using namespace NQumir::NAst;
+    auto i64Type = types.MakeInteger();
+    auto boolType = types.Make<TBoolType>();
+    return {
+        {"store", Ptr(types, QumirDbNamedType(types, "TRowSet"))},
+        {"row_ids", Ptr(types, i64Type)},
+        {"work", Ptr(types, i64Type)},
+        {"counts", Ptr(types, types.MakeInteger(TIntegerType::U32))},
+        {"n", i64Type},
+        {"descs", Ptr(types, boolType)},
+        {"nulls_firsts", Ptr(types, boolType)},
+        {"k", i64Type},
+    };
+}
+
+// window_top: a partial window's compaction. Sorts the n row ids and keeps
 // those ranked at most k (window_keep_top); returns their count.
 NQumir::NAst::TExprPtr BuildWindowTopAst(
     NQumir::NAst::TTypeFactory& types,
@@ -1300,21 +1314,13 @@ NQumir::NAst::TExprPtr BuildWindowTopAst(
     bool nullable,
     bool byPosition)
 {
-    using namespace NQumir::NAst;
     namespace Oz = NKernel::NOz;
 
-    auto i64Type = types.MakeInteger();
-    Oz::TFunBuilder builder("qdb_window_top");
-    builder
-        .Param("store", Ptr(types, QumirDbNamedType(types, "TRowSet")))
-        .Param("row_ids", Ptr(types, i64Type))
-        .Param("work", Ptr(types, i64Type))
-        .Param("counts", Ptr(types, types.MakeInteger(TIntegerType::U32)))
-        .Param("n", i64Type)
-        .Param("descs", Ptr(types, types.Make<TBoolType>()))
-        .Param("nulls_firsts", Ptr(types, types.Make<TBoolType>()))
-        .Param("k", i64Type)
-        .Return(i64Type);
+    Oz::TFunBuilder builder("window_top");
+    for (auto& [name, type] : WindowTopParams(types)) {
+        builder.Param(name, type);
+    }
+    builder.Return(types.MakeInteger());
     for (auto& stmt : BuildRowIdSortStmts(types, keys, nullable)) {
         builder.Stmt(std::move(stmt));
     }
@@ -1326,6 +1332,48 @@ NQumir::NAst::TExprPtr BuildWindowTopAst(
         Oz::Ident("k"),
     })));
     return std::move(builder).Build();
+}
+
+// The stage entries of a window program over kernel/state/window.oz:
+// window_create passes the slots, a null Top slot without a partial window.
+std::vector<NQumir::NAst::TExprPtr> BuildWindowStageAst(NQumir::NAst::TTypeFactory& types, bool top)
+{
+    using namespace NQumir::NAst;
+    using namespace NQumir::NAst::NLiterals;
+    namespace Oz = NKernel::NOz;
+
+    auto i64Type = types.MakeInteger();
+    auto ptrU8Type = Ptr(types, types.MakeInteger(TIntegerType::U8));
+    auto rowSetType = QumirDbNamedType(types, "TRowSet");
+    TExprPtr topSlot;
+    if (top) {
+        topSlot = Oz::Unary("fnptr"_op, Oz::Ident("window_top"));
+    } else {
+        std::vector<TTypePtr> params;
+        for (auto& [name, type] : WindowTopParams(types)) {
+            params.push_back(type);
+        }
+        topSlot = Oz::Cast(Int64Literal(types, 0), Ptr(types, types.MakeFunction(std::move(params), i64Type)));
+    }
+    Oz::TFunBuilder create("window_create");
+    create
+        .Param("params", Ptr(types, QumirDbNamedType(types, "KernelParams")))
+        .Return(ptrU8Type)
+        .Stmt(Oz::Return(Oz::Call("qdb_window_create", {
+            Oz::Ident("params"), Oz::Unary("fnptr"_op, Oz::Ident("window_run")), std::move(topSlot)})));
+    Oz::TFunBuilder execute("window_execute");
+    execute
+        .Param("state", ptrU8Type)
+        .Param("port", i64Type)
+        .Param("input", Ptr(types, rowSetType))
+        .Param("output", types.MakeReference(rowSetType))
+        .Return(i64Type)
+        .Stmt(Oz::Return(Oz::Call("qdb_window_execute", {
+            Oz::Ident("state"), Oz::Ident("port"), Oz::Ident("input"), Oz::Ident("output")})));
+    std::vector<TExprPtr> stage;
+    stage.push_back(std::move(create).Build());
+    stage.push_back(std::move(execute).Build());
+    return stage;
 }
 
 // Appends the statements of the kernel library `kind`/`name` to `program`. A
@@ -2073,7 +2121,8 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
         throw NQumir::TError("BuildWindowProgramAst: empty key list");
     }
     std::vector<TExprPtr> programStmts;
-    AppendKernelLibrary(modules, programStmts, "sort", "radix.oz", "BuildWindowProgramAst");
+    AppendKernelLibrary(modules, programStmts, "state", "window.oz", "BuildWindowProgramAst");
+    AppendKernelLibrary(modules, programStmts, "sort", "radix.oz", "BuildWindowProgramAst", true);
     AppendKernelLibrary(modules, programStmts, "sort", "sort_rowids.oz", "BuildWindowProgramAst", true);
     AddSortMaterializeLibrary(modules, programStmts, "BuildWindowProgramAst");
     programStmts.push_back(BuildWindowKeyComparatorAst(
@@ -2097,11 +2146,8 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
     // scatter a partition.
     const bool nullable = std::any_of(keys.begin(), keys.end(),
         [](const TSortRadixKeyInput& key) { return IsNullableType(key.Type); });
-    programStmts.push_back(BuildSortRunWrapperAst(
-        types, "qdb_window_run", keys, nullable, "window_materialize_row_ids",
-        {NKernel::NOz::NullPtr(types, Ptr(types, QumirDbNamedType(types, "TRowSet"))), Int64Literal(types, 0)}));
+    programStmts.push_back(BuildWindowRunAst(types, keys, nullable));
     if (rangeEntries) {
-        programStmts.push_back(BuildWindowCarriedRunAst(types, keys, nullable));
         programStmts.push_back(BuildSortMaterializeWrapperAst(
             types, inputType, "qdb_window_range_gather"));
     }
@@ -2112,6 +2158,9 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
             throw NQumir::TError("BuildWindowProgramAst: no partial window for " + std::string(topFunc));
         }
         programStmts.push_back(BuildWindowTopAst(types, keys, nullable, topFunc == "row_number"));
+    }
+    for (auto& stmt : BuildWindowStageAst(types, !topFunc.empty())) {
+        programStmts.push_back(std::move(stmt));
     }
     return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(programStmts));
 }
@@ -2347,8 +2396,7 @@ TKernelCompiler::TSortRadixCompositeDispatch TKernelCompiler::CompileRadixSortCo
     return dispatch;
 }
 
-TKernelCompiler::TSortRadixCompositeDispatch
-TKernelCompiler::CompileWindow(
+TGeneratedKernel TKernelCompiler::CompileWindow(
     const std::vector<TSortRadixKeyInput>& keys,
     const NQumir::NAst::TStructType& inputType,
     const std::vector<TSortRadixKeyInput>& partitionKeys,
@@ -2361,37 +2409,27 @@ TKernelCompiler::CompileWindow(
     if (keys.empty()) {
         throw NQumir::TError("CompileWindow: empty key list");
     }
-    // TWindowTopDispatch calls entry 1.
+    // A key range of the range scheme is never a partial window.
     if (rangeEntries && !topFunc.empty()) {
         throw NQumir::TError("CompileWindow: a partial window has no range entries");
     }
 
     auto program = BuildWindowProgramAst(
         *Annotation_.Modules, keys, inputType, partitionKeys, orderKeys, funcs, rangeEntries, topFunc);
-    PrintKernelAst(Diagnostics_, "window.run.fused", program);
+    PrintKernelAst(Diagnostics_, "window", program);
 
-    std::vector<std::string> entries = {"qdb_window_run"};
+    std::vector<std::string> entries = {"window_create", "window_execute"};
     if (rangeEntries) {
         // In TWindowRangeDispatch order.
         entries.insert(entries.end(), {
-            "qdb_window_run_carried",
             "qdb_window_range_route",
             "qdb_window_range_carries",
             "qdb_window_range_gather",
         });
     }
-    if (!topFunc.empty()) {
-        entries.push_back("qdb_window_top");
-    }
-    auto kernel = EmitKernel(
-        "window.run.fused",
-        std::move(entries),
-        std::move(program));
+    auto kernel = EmitKernel("window", std::move(entries), std::move(program));
     FinishKernelDiagnostics(Diagnostics_);
-
-    auto dispatch = BindSortRadixComposite(kernel.Slot);
-    dispatch.Kernel = kernel.Index;
-    return dispatch;
+    return kernel;
 }
 
 TKernelCompiler::TSortRadixCompositeNullableDispatch
@@ -2469,11 +2507,6 @@ TKernelCompiler::TWindowRangeDispatch BindWindowRange(std::shared_ptr<TKernelSlo
     return {.Slot = std::move(slot)};
 }
 
-TKernelCompiler::TWindowTopDispatch BindWindowTop(std::shared_ptr<TKernelSlot> slot)
-{
-    return {.Slot = std::move(slot)};
-}
-
 TKernelCompiler::TTopSortDispatch BindTopSort(std::shared_ptr<TKernelSlot> slot)
 {
     return {.Slot = std::move(slot)};
@@ -2495,18 +2528,6 @@ int64_t TKernelCompiler::TSortRadixCompositeDispatch::operator()(
     return Slot->Call<TSortFn>(0,
         store, rowIds, work, counts, n, descs, nullsFirsts,
         doSort, start, limit, output);
-}
-
-int64_t TKernelCompiler::TWindowRangeDispatch::RunCarried(
-    TRowSet* store, int64_t* rowIds, int64_t* work, uint32_t* counts,
-    int64_t n, bool* descs, bool* nullsFirsts,
-    TRowSet* carries, int64_t carryCount, TRowSet* output) const
-{
-    using TFn = int64_t(*)(
-        TRowSet*, int64_t*, int64_t*, uint32_t*, int64_t, bool*, bool*,
-        TRowSet*, int64_t, TRowSet*);
-    return Slot->Call<TFn>(1,
-        store, rowIds, work, counts, n, descs, nullsFirsts, carries, carryCount, output);
 }
 
 int64_t TKernelCompiler::TWindowRangeDispatch::Route(
@@ -2532,14 +2553,6 @@ int64_t TKernelCompiler::TWindowRangeDispatch::Gather(
 {
     using TFn = int64_t(*)(TRowSet*, int64_t*, int64_t, int64_t, TRowSet*);
     return Slot->Call<TFn>(4, store, rowIds, start, limit, output);
-}
-
-int64_t TKernelCompiler::TWindowTopDispatch::operator()(
-    TRowSet* store, int64_t* rowIds, int64_t* work, uint32_t* counts,
-    int64_t n, bool* descs, bool* nullsFirsts, int64_t k) const
-{
-    using TFn = int64_t(*)(TRowSet*, int64_t*, int64_t*, uint32_t*, int64_t, bool*, bool*, int64_t);
-    return Slot->Call<TFn>(1, store, rowIds, work, counts, n, descs, nullsFirsts, k);
 }
 
 int64_t TKernelCompiler::TTopSortDispatch::operator()(

@@ -3585,7 +3585,7 @@ private:
             plan = BuildWindowPlanData(
                 *Types_, window, childType, KernelOptions(windowGroup, execStageId), true);
             samplePlan = BuildSortPlanData(
-                *Types_, childType, plan.Keys, "sort", std::nullopt, KernelOptions(windowGroup, execStageId));
+                *Types_, childType, WindowSortKeys(window), "sort", std::nullopt, KernelOptions(windowGroup, execStageId));
         }
         const auto outputType = ComputeWindowOutputType(*Types_, childType, window.Functions());
 

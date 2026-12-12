@@ -139,22 +139,18 @@ struct TSortMergePlanData {
 
 // What a window process needs besides its kernel, so it can be rebuilt later.
 struct TWindowPlanData {
-    std::vector<TSortKey> Keys;              // partition (asc) ++ order
-    std::vector<TSortColumnRef> KeyColumns;
     // Index of the window kernel in the sink (0 without a sink).
     uint32_t Kernel = 0;
+    // KernelParams.Words of the stage (WindowStageWords).
+    std::vector<int64_t> Words;
     // The columns of the range scheme's carries; empty without its entries.
     std::vector<TValueLayout> CarryLayouts;
-    // A partial window's bound (TWindowOperator::TopK), kept by qdb_window_top.
-    std::optional<int64_t> TopK;
 
     void Fields(this auto& self, auto& v)
     {
-        v(self.Keys);
-        v(self.KeyColumns);
         v(self.Kernel);
+        v(self.Words);
         v(self.CarryLayouts);
-        v(self.TopK);
     }
 };
 
