@@ -1,6 +1,5 @@
 #include <qdb/scheduler/instrumentation/task.h>
 
-#include <qdb/exec/plan_builder.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 
@@ -15,25 +14,35 @@
 namespace NQdb {
 namespace NScheduler {
 
-TTaskInstrumentationSetup::TTaskInstrumentationSetup(
-    TTaskNode& node,
-    const std::unordered_map<const IConnection*, NQumir::NAst::TTypePtr>& types)
+namespace {
+
+// A string has no fixed width and a bool is one byte of the bit-packed column.
+std::vector<int64_t> ColumnWidths(const IConnection& connection) {
+    std::vector<int64_t> widths;
+    for (const auto& layout : connection.RowLayouts()) {
+        widths.push_back(layout.IsString() ? -1 : layout.Bitmap ? 1 : layout.Width);
+    }
+    return widths;
+}
+
+} // namespace
+
+TTaskInstrumentationSetup::TTaskInstrumentationSetup(TTaskNode& node)
     : Node_(node)
-    , Types_(types)
 {}
 
 void TTaskInstrumentationSetup::Input(TInputPort& port) {
-    if (!port.Connection) {
+    if (!port.Connection || port.Connection->Auxiliary()) {
         return;
     }
     auto& counter = Node_.Instrumentation->Inputs.emplace_back();
     counter.Kernel = Node_.Instrumentation->Kernel;
-    counter.Widths = InstrumentationColumnWidths(Types_.at(port.Connection));
+    counter.Widths = ColumnWidths(*port.Connection);
     port.Instrumentation = &counter;
 }
 
 void TTaskInstrumentationSetup::Output(TOutputPort& port) {
-    if (port.Connection) {
+    if (port.Connection && !port.Connection->Auxiliary()) {
         port.Instrumentation = &Output(*port.Connection);
     }
 }
@@ -41,7 +50,7 @@ void TTaskInstrumentationSetup::Output(TOutputPort& port) {
 TRowSetInstrumentation& TTaskInstrumentationSetup::Output(IConnection& connection) {
     auto& output = Node_.Instrumentation->Output;
     output.Kernel = Node_.Instrumentation->Kernel;
-    output.Widths = InstrumentationColumnWidths(Types_.at(&connection));
+    output.Widths = ColumnWidths(connection);
     return output;
 }
 
@@ -50,46 +59,6 @@ TOperatorInstrumentation& TTaskInstrumentationSetup::Counters() {
 }
 
 void EnableOperatorInstrumentation(TLoweredPlan& lowered) {
-    auto plan = BuildExecPlan(lowered);
-    if (!plan) {
-        throw std::logic_error("operator instrumentation: " + plan.error());
-    }
-    std::unordered_map<TExecStageId, NQumir::NAst::TTypePtr> stages;
-    for (const auto& node : plan->Nodes) {
-        // Synthetic plan nodes have no semantic stage. Their output schema
-        // must not become the schema of every physical routing task.
-        if (node.StageId != InvalidExecStageId) {
-            stages.emplace(node.StageId, node.OutputType);
-        }
-    }
-    std::unordered_map<const IConnection*, NQumir::NAst::TTypePtr> types;
-    types.emplace(lowered.FinalGather, lowered.OutputType);
-    // Semantic stages define schemas. Routing tasks preserve their input type;
-    // propagate until every physical edge is typed, independent of node order.
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (const auto& node : lowered.Graph->Nodes()) {
-            auto type = stages.contains(node->ExecStageId)
-                ? stages.at(node->ExecStageId)
-                : nullptr;
-            if (!type) {
-                for (const auto* edge : node->Inbound) {
-                    if (edge->Kind == ETaskEdgeKind::Rowset && types.contains(edge->Connection)) {
-                        type = types.at(edge->Connection);
-                        break;
-                    }
-                }
-            }
-            if (type) {
-                for (const auto* edge : node->Outbound) {
-                    if (edge->Kind == ETaskEdgeKind::Rowset) {
-                        changed |= types.emplace(edge->Connection, type).second;
-                    }
-                }
-            }
-        }
-    }
     TKernelCompiler compiler({
         .Types = lowered.Types,
         .Annotation = lowered.Annotation,
@@ -103,7 +72,7 @@ void EnableOperatorInstrumentation(TLoweredPlan& lowered) {
         counters.Kernel = kernel;
         counters.Inputs.reserve(node->Inbound.size() + 2);
         counters.MaterializesOutput = MaterializesOutput(node->DebugKind);
-        TTaskInstrumentationSetup setup(*node, types);
+        TTaskInstrumentationSetup setup(*node);
         node->Task->ConfigureInstrumentation(setup);
     }
 }

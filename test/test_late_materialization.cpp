@@ -604,6 +604,9 @@ TEST(LateMaterialization, ExecutesParquetLookupAfterGlobalTopK) {
         NScheduler::EExecutionMode::ThreadedScheduler;
     multiLaneSettings.Scheduler.WorkerCount = 4;
     multiLaneSettings.ScanSplit.MaxScanTasks = 4;
+    std::ostringstream instrumentation;
+    multiLaneSettings.Instrumentation.Operators = true;
+    multiLaneSettings.Instrumentation.Output = &instrumentation;
     auto lowered = NScheduler::LowerPlanToGraph(
         multiLanePlan, SharedTestTypes(), multiLaneSettings, nullptr, TestAnnotation());
     auto broadcast = std::ranges::find_if(
@@ -640,6 +643,10 @@ TEST(LateMaterialization, ExecutesParquetLookupAfterGlobalTopK) {
         Release(&output);
     }
     EXPECT_EQ(materializedRows, rowCount);
+    // One lookup per output column reads and returns the 1000 rows; the merge reads all 4 results.
+    const auto text = instrumentation.str();
+    EXPECT_NE(text.find("kind=late-lookup tasks=4 rows_in=4000 rows_out=4000 "), std::string::npos) << text;
+    EXPECT_NE(text.find("kind=late-materialize tasks=1 rows_in=4000 rows_out=1000 "), std::string::npos) << text;
 }
 
 int main(int argc, char** argv) {

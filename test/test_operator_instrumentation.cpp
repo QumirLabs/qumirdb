@@ -46,7 +46,8 @@ std::shared_ptr<TKernelSlot> MeasurementKernel() {
     return TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileInstrumentation();
 }
 
-TOperatorPtr SqlPlan(const std::string& sql, ITable& source) {
+// Table `u` is `second` when given: a plan that reads two tables has several scan lanes.
+TOperatorPtr SqlPlan(const std::string& sql, ITable& source, ITable* second = nullptr) {
     std::istringstream input(sql);
     NSql::TTokenStream tokens(input);
     NSql::TParser parser(TestTypes(), DefaultMaxNesting);
@@ -57,7 +58,8 @@ TOperatorPtr SqlPlan(const std::string& sql, ITable& source) {
     auto plan = BuildPlan(TestTypes(), TestAnnotation(), *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
-        return NQumir::MakeIntrusive<TSourceOperator>(types, Borrow(source), std::string(table));
+        return NQumir::MakeIntrusive<TSourceOperator>(
+            types, Borrow(second && table == "u" ? *second : source), std::string(table));
     });
     if (!plan) {
         throw plan.error();
@@ -381,6 +383,53 @@ TEST(OperatorInstrumentation, WindowRetainsItsInputUpToItsOutput) {
     }
 }
 
+// The carries between the lanes of a window over key ranges are no rows of the query.
+TEST(OperatorInstrumentation, WindowRangesCountOnlyTheRowsOfTheirInput) {
+    for (const auto mode : {EExecutionMode::SingleThreadedScheduler, EExecutionMode::ThreadedScheduler}) {
+        std::array<int64_t, 200> keys;
+        std::array<int64_t, 200> values;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            keys[i] = i;
+            values[i] = i % 7 + 1;
+        }
+        TColumn first[] = {{.Data = reinterpret_cast<char*>(keys.data())},
+            {.Data = reinterpret_cast<char*>(values.data())}};
+        TColumn second[] = {{.Data = reinterpret_cast<char*>(keys.data() + 100)},
+            {.Data = reinterpret_cast<char*>(values.data() + 100)}};
+        TMockSource t({"k", "v"}, {{.Columns = first, .ColumnCount = 2, .RowCount = 100, .RefCount = 1}});
+        TMockSource u({"k", "v"}, {{.Columns = second, .ColumnCount = 2, .RowCount = 100, .RefCount = 1}});
+        auto plan = SqlPlan(
+            "SELECT k, SUM(v) OVER (ORDER BY k) AS s FROM (SELECT k, v FROM t UNION ALL SELECT k, v FROM u)", t, &u);
+        TSettings settings;
+        settings.Scheduler.Mode = mode;
+        settings.Scheduler.WorkerCount = 2;
+        settings.HashShuffle.PartitionCount = 3;
+        settings.Window.RangePartition = EWindowRangeMode::On;
+        std::ostringstream instrumentation;
+        settings.Instrumentation.Operators = true;
+        settings.Instrumentation.Output = &instrumentation;
+        auto runtime = RunPlan(plan, settings);
+        std::unordered_map<int64_t, int64_t> sums;
+        TRowSet output{};
+        while (runtime->Next(output)) {
+            for (int64_t i = 0; i < output.RowCount; ++i) {
+                sums[reinterpret_cast<int64_t*>(output.Columns[0].Data)[i]] =
+                    reinterpret_cast<int64_t*>(output.Columns[1].Data)[i];
+            }
+            Release(&output);
+        }
+        ASSERT_EQ(sums.size(), 200u);
+        int64_t expected = 0;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            expected += values[i];
+            EXPECT_EQ(sums[i], expected);
+        }
+        EXPECT_NE(instrumentation.str().find("window-route"), std::string::npos);
+        EXPECT_EQ(StageSum(instrumentation.str(), "window", "rows_in"), 200u);
+        EXPECT_EQ(StageSum(instrumentation.str(), "window", "rows_out"), 200u);
+    }
+}
+
 TEST(OperatorInstrumentation, StreamingResidualsKeepCountersAcrossFinalization) {
     for (const auto mode : {EExecutionMode::SingleThreadedScheduler, EExecutionMode::ThreadedScheduler}) {
         for (const auto joinType : {EJoinType::Left, EJoinType::Right, EJoinType::LeftSemi}) {
@@ -529,15 +578,15 @@ TEST(OperatorInstrumentation, ShuffleAccountsTheBuffersOfItsOpenOutputs) {
         input.Resize(1, 1);
         std::vector<std::unique_ptr<TGatherConnection>> output;
         std::vector<TOutputPort> ports;
-        std::unordered_map<const IConnection*, TTypePtr> types{{&input, schema}};
+        input.SetRowLayouts(RowLayouts(schema));
         for (size_t partition = 0; partition < 4; ++partition) {
             output.push_back(std::make_unique<TGatherConnection>(1));
+            output.back()->SetRowLayouts(RowLayouts(schema));
             ports.push_back(TOutputPort{.Connection = output.back().get()});
-            types.emplace(output.back().get(), schema);
         }
         THashShuffleTask task(code, TInputPort{.Connection = &input}, std::move(ports));
         node.Task = &task;
-        TTaskInstrumentationSetup setup(node, types);
+        TTaskInstrumentationSetup setup(node);
         task.ConfigureInstrumentation(setup);
         ASSERT_TRUE(input.Push(0, std::move(batch)));
         input.Finish(0);
@@ -612,8 +661,9 @@ TEST(OperatorInstrumentation, KernelsReportToTheCountersOfTheirTask) {
     node.Instrumentation->Kernel = MeasurementKernel();
     auto schema = TestTypes().MakeStruct(std::vector<std::pair<std::string, TTypePtr>>{
         {"v", TestTypes().MakeInteger()}});
-    std::unordered_map<const IConnection*, TTypePtr> types{{&input, schema}, {&output, schema}};
-    TTaskInstrumentationSetup setup(node, types);
+    input.SetRowLayouts(RowLayouts(schema));
+    output.SetRowLayouts(RowLayouts(schema));
+    TTaskInstrumentationSetup setup(node);
     task.ConfigureInstrumentation(setup);
     ASSERT_TRUE(input.Push(0, TRowSet{.Columns = &column, .ColumnCount = 1, .RowCount = 4, .RefCount = 1}));
     TExecutionState state(1);
