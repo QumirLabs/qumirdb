@@ -247,7 +247,9 @@ constexpr const char* CacheSchemaVersion = "v1";
 // qumirdb.oz gains qdb_dict_hash and qdb_dict_eq; aggregate keys read DictString codes.
 // join_rows.oz: jr_match_chain decides a key match by the residual (jr_residual).
 // filter.oz builds the filter view; owner records end with the taken inputs.
-constexpr const char* KernelLibVersion = "77";
+// qumirdb.oz gains the owner-record helpers (qdb_rowset_*) and qdb_mask_bytes; buffer
+// indices count from 0.
+constexpr const char* KernelLibVersion = "79";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -1055,7 +1057,7 @@ NQumir::NAst::TExprPtr BuildSortMaterializeWrapperAst(
 
     const int64_t columnCount =
         static_cast<int64_t>(inputType.Fields.size()) + extraColumnCount;
-    int64_t ownedPtrCount = 1; // columns array, stored by sort_materialize_begin.
+    int64_t ownedPtrCount = 0; // Buffers after the columns.
     for (const auto& field : inputType.Fields) {
         ownedPtrCount += SortKeyIsString(field.second) ? 3 : 2;
     }
@@ -1083,14 +1085,15 @@ NQumir::NAst::TExprPtr BuildSortMaterializeWrapperAst(
             Oz::Bin(TOperator("<="), Oz::Ident("n"), Int64Literal(types, 0)),
             Oz::Block({Oz::Return(Int64Literal(types, 0))})))
         .Var("columns", columnPtrType)
-        .Assign("columns", Oz::Call("sort_materialize_begin", {
-            Int64Literal(types, columnCount),
-            Int64Literal(types, ownedPtrCount),
-            Oz::Ident("n"),
+        .Assign("columns", Oz::Call("qdb_rowset_begin", {
             Oz::Ident("out_rowset"),
+            Int64Literal(types, columnCount),
+            Oz::Ident("n"),
+            Int64Literal(types, ownedPtrCount),
+            Int64Literal(types, 0),
         }));
 
-    int64_t ownerIdx = 2;
+    int64_t ownerIdx = 1;
     for (size_t c = 0; c < inputType.Fields.size(); ++c) {
         const auto& type = inputType.Fields[c].second;
         const auto srcCol = Int64Literal(types, static_cast<int64_t>(c));
