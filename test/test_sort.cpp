@@ -572,54 +572,54 @@ TEST_P(SortKernelTask, SortsStringKeys) {
     }
 
     for (bool nullable : {true, false}) {
-    for (bool desc : {false, true}) {
-        // NULLs sort last ascending and first descending.
-        auto expected = all;
-        for (auto& row : expected) {
-            std::get<0>(row) = nullable && std::get<0>(row);
-        }
-        std::sort(expected.begin(), expected.end(), [&](const auto& a, const auto& b) {
-            const bool aNull = nullable && std::get<0>(a);
-            const bool bNull = nullable && std::get<0>(b);
-            if (aNull != bNull) {
-                return aNull != desc;
+        for (bool desc : {false, true}) {
+            // NULLs sort last ascending and first descending.
+            auto expected = all;
+            for (auto& row : expected) {
+                std::get<0>(row) = nullable && std::get<0>(row);
             }
-            if (!aNull && std::get<1>(a) != std::get<1>(b)) {
-                return desc ? std::get<1>(b) < std::get<1>(a) : std::get<1>(a) < std::get<1>(b);
+            std::sort(expected.begin(), expected.end(), [&](const auto& a, const auto& b) {
+                const bool aNull = nullable && std::get<0>(a);
+                const bool bNull = nullable && std::get<0>(b);
+                if (aNull != bNull) {
+                    return aNull != desc;
+                }
+                if (!aNull && std::get<1>(a) != std::get<1>(b)) {
+                    return desc ? std::get<1>(b) < std::get<1>(a) : std::get<1>(a) < std::get<1>(b);
+                }
+                return std::get<2>(a) < std::get<2>(b);
+            });
+            const auto plan = CompileStringKey({
+                {.Column = "k", .Direction = desc ? ESortDirection::Desc : ESortDirection::Asc}, {.Column = "v"}}, nullable);
+            int released = 0;
+            std::vector<TRowSet> inputs;
+            for (auto& batch : batches) {
+                if (!nullable) {
+                    batch.Mask.clear();
+                }
             }
-            return std::get<2>(a) < std::get<2>(b);
-        });
-        const auto plan = CompileStringKey({
-            {.Column = "k", .Direction = desc ? ESortDirection::Desc : ESortDirection::Asc}, {.Column = "v"}}, nullable);
-        int released = 0;
-        std::vector<TRowSet> inputs;
-        for (auto& batch : batches) {
-            if (!nullable) {
-                batch.Mask.clear();
-            }
-        }
-        inputs.push_back(batches[0].RowSet(&released, 0));
-        inputs.push_back(batches[1].RowSet(&released, 1000));
-        auto outputs = NTest::RunKernelTask(Kernels_[plan.Kernel].Slot, plan.Words, std::move(inputs));
-        EXPECT_EQ(released, 2);
+            inputs.push_back(batches[0].RowSet(&released, 0));
+            inputs.push_back(batches[1].RowSet(&released, 1000));
+            auto outputs = NTest::RunKernelTask(Kernels_[plan.Kernel].Slot, plan.Words, std::move(inputs));
+            EXPECT_EQ(released, 2);
 
-        std::vector<TStringRow> rows;
-        for (auto& output : outputs) {
-            const auto& column = output.Columns[0];
-            const auto* ids = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
-            for (int64_t row = 0; row < output.RowCount; ++row) {
-                const auto offset = [&](int64_t at) {
-                    return column.OffsetWidth == 4 ? static_cast<int64_t>(static_cast<const int32_t*>(column.Offsets)[at])
-                                                   : static_cast<const int64_t*>(column.Offsets)[at];
-                };
-                const bool null = !KValid(column, row);
-                rows.emplace_back(null,
-                    std::string(column.Data + offset(row) - offset(0), column.Data + offset(row + 1) - offset(0)), ids[row]);
+            std::vector<TStringRow> rows;
+            for (auto& output : outputs) {
+                const auto& column = output.Columns[0];
+                const auto* ids = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
+                for (int64_t row = 0; row < output.RowCount; ++row) {
+                    const auto offset = [&](int64_t at) {
+                        return column.OffsetWidth == 4 ? static_cast<int64_t>(static_cast<const int32_t*>(column.Offsets)[at])
+                                                       : static_cast<const int64_t*>(column.Offsets)[at];
+                    };
+                    const bool null = !KValid(column, row);
+                    rows.emplace_back(null,
+                        std::string(column.Data + offset(row) - offset(0), column.Data + offset(row + 1) - offset(0)), ids[row]);
+                }
+                Release(&output);
             }
-            Release(&output);
+            EXPECT_EQ(rows, expected) << "nullable " << nullable << " desc " << desc;
         }
-        EXPECT_EQ(rows, expected) << "nullable " << nullable << " desc " << desc;
-    }
     }
 }
 
