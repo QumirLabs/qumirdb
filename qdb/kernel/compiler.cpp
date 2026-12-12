@@ -251,7 +251,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // indices count from 0.
 // qdb_rowset_init nulls the buffers of the owner record until qdb_rowset_own sets them.
 // filter.oz decodes its words once, at create (FilterState.Kept, Indices).
-constexpr const char* KernelLibVersion = "82";
+// state/sum_runs.oz runs the partial sums over adjacent keys; their entry is sum_runs_entry.
+constexpr const char* KernelLibVersion = "83";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -2566,6 +2567,7 @@ TGeneratedKernel TKernelCompiler::CompileSumRuns(const NKernel::TOperatorKernelS
 {
     namespace Oz = NKernel::NOz;
     using namespace NQumir::NAst;
+    using namespace NQumir::NAst::NLiterals;
     const auto output = TMaybeType<TStructType>(spec.OutputSchema);
     if (spec.Keys.size() != 1 || spec.Keys.front().Columns.size() != 1 ||
         spec.Aggregates.size() != 1 || spec.Aggregates.front().Func != "sum" ||
@@ -2588,7 +2590,7 @@ TGeneratedKernel TKernelCompiler::CompileSumRuns(const NKernel::TOperatorKernelS
     if (!program) {
         throw program.error();
     }
-    Oz::TFunBuilder entry("sum_runs");
+    Oz::TFunBuilder entry("sum_runs_entry");
     entry.Param("input", rowSet).Param("output", rowSet).Return(i64)
         .Stmt(Oz::Return(Oz::Call("aggregate_sum_runs", {
             Oz::Ident("input"), Oz::Ident("output"),
@@ -2597,9 +2599,27 @@ TGeneratedKernel TKernelCompiler::CompileSumRuns(const NKernel::TOperatorKernelS
             witness(output.Cast()->Fields[1].second),
         })));
     program->push_back(std::move(entry).Build());
+
+    // The stage entries of the kernel ABI: kernel/state/sum_runs.oz runs them,
+    // calling sum_runs_entry through the slot create fills.
+    AppendKernelLibrary(*Annotation_.Modules, *program, "state", "sum_runs.oz", "CompileSumRuns", true);
+    auto ptrU8 = types.MakePointer(types.MakeInteger(TIntegerType::U8));
+    Oz::TFunBuilder create("sum_runs_create");
+    create.Param("params", types.MakePointer(QumirDbNamedType(types, "KernelParams")))
+        .Return(ptrU8)
+        .Stmt(Oz::Return(Oz::Call("qdb_sum_runs_create", {
+            Oz::Ident("params"), Oz::Unary("fnptr"_op, Oz::Ident("sum_runs_entry"))})));
+    program->push_back(std::move(create).Build());
+    Oz::TFunBuilder execute("sum_runs_execute");
+    execute.Param("state", ptrU8).Param("port", i64)
+        .Param("input", types.MakePointer(QumirDbNamedType(types, "TRowSet")))
+        .Param("output", rowSet).Return(i64)
+        .Stmt(Oz::Return(Oz::Call("qdb_sum_runs_execute", {
+            Oz::Ident("state"), Oz::Ident("port"), Oz::Ident("input"), Oz::Ident("output")})));
+    program->push_back(std::move(execute).Build());
     auto ast = Oz::Block(std::move(*program));
     PrintKernelAst(Diagnostics_, "sum-runs", ast);
-    auto kernel = EmitKernel("sum-runs", {"sum_runs"}, std::move(ast));
+    auto kernel = EmitKernel("sum-runs", {"sum_runs_create", "sum_runs_execute"}, std::move(ast));
     FinishKernelDiagnostics(Diagnostics_);
     return kernel;
 }
