@@ -276,7 +276,7 @@ Design notes live in [docs/arch/](docs/arch/README.md).
   generated kernels, hash tables, runtime ABI.
 - [Scheduler runtime](docs/arch/scheduler_runtime.md) and
   [dispatch](docs/arch/dispatch.md): the physical graph, tasks and
-  connections.
+  connections, stage kernels and their driver.
 - [Late materialization](docs/arch/late_materialization.md): a narrow Parquet
   scan and late column fetches after a small `LIMIT`.
 - [Kernel compilation phases](docs/arch/kernel-compilation-phases.md): how a

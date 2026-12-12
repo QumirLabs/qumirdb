@@ -69,10 +69,9 @@ its kernels.
 The scheduler passes the context at the task execution boundary. A scoped pin
 sets a thread-local borrowed pointer for the duration of that invocation and
 restores its previous value on return or exception. Nested execution restores
-the outer context and heap. Processors and kernel dispatch closures do not
-retain a worker context. This scoped bridge lets native kernel externs find
-the active allocation domain without passing a worker parameter through every
-processor, port, and callback.
+the outer context and heap. Tasks and their code do not retain a worker context.
+This scoped bridge lets native kernel externs find the active allocation domain
+without passing a worker parameter through every task, port, and callback.
 
 The scheduler never executes the same task concurrently, so its heap's list of
 live allocations has one writer. Allocation headers contain their owner and
@@ -92,11 +91,10 @@ underlying rowset through the existing reference-counting protocol.
 Normal kernel frees still reclaim memory during processing: aggregate
 finalization releases its table, and a hash join on the symmetric table frees
 each of its tables once nothing reads it. The heap reclaims allocations left by
-cancellation or incomplete processing at teardown. Processor destructors release
-C++ resources and retained batches; generated kernels have no teardown operation.
-Raw native kernel callers establish a heap scope or manage allocations explicitly.
-Standalone processors establish a scope over their own heap when
-there is no scheduler context. The tracker covers `qdb_alloc` allocations;
+cancellation or incomplete processing at teardown. Task destructors release
+C++ resources and the batches a kernel still keeps; generated kernels have no
+teardown operation. Raw native kernel callers establish a heap scope or manage
+allocations explicitly. The tracker covers `qdb_alloc` allocations;
 ordinary C++ resources retain their own RAII ownership.
 
 The browser allocator similarly owns unfinished query allocations. Query teardown
@@ -136,9 +134,9 @@ while root not finished:
 
 In that subset, no JS runtime support is needed for `TGatherConnection`,
 `TBroadcastConnection`, worker queues, atomics, or partition lane fan-out.
-The remaining work is exactly the operator processor machines above: either
-implement them in JS over exported `TRowSet` memory, or expose each processor
-as a WASM node adapter with `push/finish/next/destroy`.
+The browser runtime (`service/static/browser_runtime.js`) runs this subset: one
+driver, `KernelTask`, calls every stage kernel ([dispatch](dispatch.md)), and the
+source, limit, UNION ALL and CTE stages are small JavaScript tasks.
 
 ## Connections
 
@@ -192,7 +190,7 @@ The important ownership split is:
 | Layer | Owns | Does not own |
 |---|---|---|
 | Compiled kernel | row-level/vector-level computation over `TRowSet` ABI and caller buffers | scheduling, queues, graph state, scan/sink lifetime |
-| Task code | call order, `TRowSet` retention/release, processor transitions | thread scheduling and ready queue policy |
+| Task code | call order, `TRowSet` retention/release, host-side state | thread scheduling and ready queue policy |
 | Connection | rowset transport and finish propagation | SQL semantics |
 | Scheduler | choosing which task runs next | rowset interpretation and kernel internals |
 
@@ -209,9 +207,8 @@ flowchart LR
     P0 --> Out[final one-to-one or gather]
 ```
 
-The scheduler dispatches tasks, but filter/project semantics live in
-`TUnaryCode`. A JS runtime would need to implement this task and connection
-protocol; the filter/project computation can stay in WASM kernels.
+The scheduler dispatches tasks; what a filter or a project computes is in its
+stage kernel ([dispatch](dispatch.md)), the same one in native code and in WASM.
 
 ### Grouped aggregate without local reduction
 
@@ -297,7 +294,7 @@ flowchart LR
     L --> O[parent output]
 ```
 
-Merge is currently a C++ processor over sorted row-id runs. The radix sort
+The merge is a C++ task, `TMergeTask`, over sorted row-id runs. The radix sort
 kernel accelerates local sorting when all keys are supported.
 
 ### Materialized CTE

@@ -10,11 +10,11 @@ fixed build side, a LEFT or RIGHT join that builds its null-supplying side, and
 a semi or anti join with a fixed build side use the row join table, an arena
 of build rows behind a salted pointer table
 ([wiki](https://github.com/QumirLabs/qumirdb/wiki/Join-implementation#row-join-table));
-the other forms use the symmetric hash join described here. The runtime
-owns row storage, hash table headers, pair buffers, and output materialization.
-Reusable Oz code implements the generic hash-table probe/insert logic, while
-C++ generates query-specific key extraction, key hash/equality functions, and
-optional residual predicates.
+the other forms use the symmetric hash join described here. Every join is a
+stage kernel ([dispatch](dispatch.md)): reusable Oz code holds the stored batches,
+the hash tables and the pair buffer and implements the generic probe and insert
+logic, while C++ generates query-specific key extraction, key hash/equality
+functions, output materialization, and optional residual predicates.
 
 The important performance property is adaptive streaming after one input side
 reaches EOF:
@@ -22,8 +22,8 @@ reaches EOF:
 - while both inputs are still alive, both sides can be buffered and inserted;
 - once one side reaches EOF, it becomes the build/materialized side;
 - the remaining side switches to probe-only streaming;
-- streamed rows are not inserted into their own hash table and are not retained
-  in a `TRowStore`;
+- streamed rows are not inserted into their own hash table, and their batch is
+  not stored;
 - output involving a streamed row is materialized immediately, while that
   stream batch is still alive.
 

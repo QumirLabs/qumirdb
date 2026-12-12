@@ -1,148 +1,80 @@
 # Dispatch architecture
 
-This document describes the execution-dispatch model after the node-lowering
-work. It is intentionally about dispatch and ownership, not about ABI details.
-The motivating question is whether a non-C++ dispatcher, such as a JavaScript
-dispatcher, can drive execution while C++ still builds and compiles kernels.
+This document describes how a stage of the plan runs: what its kernel does, and
+what is left for the host that drives it. There are two hosts, the C++ scheduler
+and the JavaScript runtime in the browser, and both drive the same kernels.
 
-## Node kinds at a glance
+## Stages
 
-| Node kind | Examples | Dispatcher job | Kernel job |
-|---|---|---|---|
-| `source` | table/parquet/text source | Produce rowsets | None |
-| `non_compute` | zero-copy project, limit-like views | Rewrite/view rowsets | None |
-| `unary_stream` | filter, computed project | Pull one batch, call kernel | Predicate/expression eval |
-| `unary_block` | aggregate, sort, top-sort | Drain input, own state | Update/finalize/key work |
-| `binary_join` | inner/semi/anti/outer equi-join | Schedule two inputs, drain output | Key/hash/probe/residual |
-| `sink` | CLI/result writer/future materializer | Consume rowsets | Usually none |
+| Stage | Runs in | Host code |
+|---|---|---|
+| filter, project, aggregate (also partial and grouping sets), sort, window, every join | a stage kernel: `qdb/kernel/state/*.oz` with the query's functions in its slots | one driver for all of them: `TKernelTask` in C++, `KernelTask` in JavaScript |
+| source, sink | host | reads files, writes results |
+| limit, merge of sorted streams, window routing, CTE spool, late materialization | host | a small task of its own |
+| hash shuffle, runtime filter | host, with a kernel for the work per row | routes batches; waits until a filter is complete |
 
-The dispatch question is mostly about implementing the `Dispatcher job` column
-outside C++. The `Kernel job` column should stay in compiled kernels.
+The list names the stages a reader meets in a plan; `TNodeBody` in
+`qdb/scheduler/spec/graph_spec.h` has them all. The browser runs a subset: sources,
+stage kernels, limit, UNION ALL and CTEs.
 
-## Current split
+A host knows nothing about predicates, keys, aggregates or join types. It moves
+batches and calls the kernel.
 
-The current physical executor has three responsibilities:
+## The stage kernel
 
-- plan lowering: choose a runtime shell and build `TOperatorKernelSpec`;
-- kernel compilation: generate and JIT the query-specific Oz entrypoints;
-- dispatch: pull rowsets through runtime nodes and call compiled kernels.
+A stage kernel has two entries ([#298](https://github.com/QumirLabs/qumirdb/issues/298),
+`qdb/kernel/generated.h`):
 
-After lowering, most compute-specific behavior is no longer embedded directly
-in per-operator runtime nodes. The runtime shell owns rowset lifetimes, state
-objects, scratch buffers, and output publication. Kernels own expression
-evaluation, key extraction, hash-table update/probe, and residual predicates.
+- `create(params) -> state`. The params hold the query's regular expressions, the
+  string arena of the task (none in the browser) and the words of the stage:
+  numbers from the plan such as key columns or a limit. The host never looks into
+  the state.
+- `execute(state, port, input, output) -> status`. It takes at most one input
+  batch and fills at most one output batch. A null input ends its port.
 
-```text
-logical plan
-  -> physical planner
-      -> TOperatorKernelSpec
-      -> compiled kernel bundle
-      -> runtime shell
-          -> pull inputs
-          -> call kernel entrypoints
-          -> publish TRowSet output
-```
+| Status | Meaning |
+|---|---|
+| `NEED_INPUT(p)` | call again with the next batch of input `p` |
+| `PREFER_INPUT(p)` | the same, but a batch of another open input will do while `p` has none |
+| `HAS_OUTPUT` | call again without input, there is more output |
+| `FINISHED` | no more output |
+| `ERROR` | the query fails |
 
-## Operator ownership
+The state machine of an operator is in the library, which is compiled once, ahead
+of time in a native build. What depends on the query is generated for it: the
+predicate, the key hash, the update of the aggregates. `create` gets these
+functions as function pointers, the slots. A slot is called once per batch or per
+output, so the loop over the rows stays inside the generated code.
 
-Source:
-
-- dispatcher-owned: file/source scan, column restriction, rowset production;
-- kernel-owned: none.
-
-Filter:
-
-- dispatcher-owned: input pull, selection buffer lifetime;
-- kernel-owned: predicate evaluation, selection update.
-
-Computed project:
-
-- dispatcher-owned: input pull, output buffers, borrowed/owned column assembly;
-- kernel-owned: expression evaluation.
-
-Zero-copy project:
-
-- dispatcher-owned: column view construction;
-- kernel-owned: none.
-
-Aggregate:
-
-- dispatcher-owned: input drain, hash-table buffer lifetime, output publication;
-- kernel-owned: key extraction, state update, finalize materialization helpers.
-
-Sort/top-sort:
-
-- dispatcher-owned: input pull, output publication;
-- kernel-owned: sort state, kept input batches, bounded top state, key order, materialization.
-
-Join:
-
-- dispatcher-owned: two-input scheduling, row stores, hash-table buffers,
-  pair/output draining;
-- kernel-owned: key extraction, hash/probe/update, residual filter,
-  semi/anti/outer finalize kernels.
-
-Limit:
-
-- dispatcher-owned: offset/limit counters;
-- kernel-owned: none.
-
-The important boundary is that the dispatcher does not need to understand the
-meaning of a filter predicate, project expression, aggregate reducer, join key,
-or join residual. It only chooses when to call already-compiled entrypoints.
-
-## Dispatch graphs
-
-Unary streaming operators are already close to a JS-friendly model:
+## The driver
 
 ```text
-dispatcher
-  pull child batch
-  call kernel(batch, shell_state)
-  return batch/view
+status = HAS_OUTPUT        # so the first call has no input: the kernel names the input it wants
+loop until there is an output batch with rows, or status is FINISHED:
+    unless status is HAS_OUTPUT: fetch the input it asks for
+        no batch yet: return NEED_DATA to the scheduler
+    status = execute(state, port, input, output)
+push the output batch, if any
 ```
 
-Unary blocking operators have one materialization boundary:
+`PREFER_INPUT` matters for a join that stores both inputs. The tasks of such a join
+read from the same shuffles. If each task waited for one side only, two of them
+could wait for different sides while the full queues of the other sides block both
+shuffles, and the query would hang.
 
-```text
-dispatcher
-  while child.Next(batch):
-      retain/read batch as needed
-      call update kernel/state process
-      release batch when consumed
-  call finalize/materialize
-  return output batches
-```
+A task that needs data wakes the producers of all inputs whose queues it has
+emptied, not only of the one it asks for. An input that the kernel doesn't read yet
+fills its queue, and its producer stops there.
 
-Join has the richest dispatch policy:
+## Ownership
 
-```text
-dispatcher
-  initialize left/right hash table state
+| What | Owner |
+|---|---|
+| input batch | lent to the kernel for one call; a kernel that needs it longer keeps it (`qdb_kernel_keep`) and gives it back as early as it can |
+| output batch | the consumer; its owner record frees the buffers and the input batches that the output points into |
+| state, hash tables, arenas | the heap of the task; freed with the query, also after an error or a cancel. A kernel frees a large table earlier when nothing reads it any more |
+| kept batches that were not given back | the driver releases them when the task ends |
 
-  inner/outer symmetric phase:
-      choose side
-      pull batch
-      retain batch in that side row store
-      call ProcessLeft/ProcessRight
-      drain pair buffer into output builder
-
-  probe-only phase:
-      pull stream batch
-      call ProbeLeftStream/ProbeRightStream
-      materialize output while stream batch is alive
-      release stream batch
-
-  semi/anti finalization:
-      drain/build retained side state
-      call FinalizeAntiSemi
-      publish left-side output
-
-  outer finalization:
-      call FinalizeOuter
-      publish null-padded unmatched rows
-```
-
-Nothing in that loop requires C++ language dispatch specifically. It requires a
-dispatcher capable of owning state handles, preserving rowset lifetimes, and
-calling the correct compiled kernel entrypoint at each transition.
+The [scheduler runtime](scheduler_runtime.md) describes tasks, connections and
+lanes, [aggregation](aggregation.md) and [join](join.md) the algorithms of the
+kernels.

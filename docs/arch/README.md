@@ -100,8 +100,8 @@ Physical execution:
   locators, lookup tasks, and safety rules.
 - [Distributed placement](distributed_placement.md) - node selection, actor creation,
   and ownership of allocation failures.
-- [Dispatch](dispatch.md) - runtime shell dispatch model, node kinds, and
-  kernel/dispatcher ownership split.
+- [Dispatch](dispatch.md) - stage kernels, the driver that calls them, and who
+  owns batches and state.
 - [String values](string_values.md) - borrowed/owned string representations for
   filtering and aggregation, including dual lookup/storage key types.
 - [SQL expression pseudo-calls](sql_pseudo_calls.md) - call-shaped parser and
