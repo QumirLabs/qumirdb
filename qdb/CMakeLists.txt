@@ -152,7 +152,15 @@ target_link_libraries(qumirdb PUBLIC
 # The kernel/state libraries are host code on the native path: qumirc compiles them
 # with LLVM -O3 whatever backend the query JIT uses, and native kernels call them as
 # extern functions. Wasm kernels still compile them in.
-file(GLOB QDB_STATE_LIBRARIES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/*.oz)
+set(QDB_STATE_LIBRARIES
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/aggregate.oz
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/filter.oz
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/join.oz
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/project.oz
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/sort.oz
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/sum_runs.oz
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/window.oz
+)
 set(QDB_STATE_OBJECTS)
 set(QDB_STATE_ANCHORS)
 foreach(library IN LISTS QDB_STATE_LIBRARIES)
