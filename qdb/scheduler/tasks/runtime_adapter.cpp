@@ -809,10 +809,17 @@ ETaskResult TKernelTask::Execute() {
     TRowSet output = {};
     {
         TKeptInputsScope kept(Kept_);
+        Kept_.Lend(lent.get());
         if (!State_) {
             State_ = Code_->Slot->Call<TKernelCreateFn>(0, &Params_);
         }
-        Status_ = Code_->Slot->Call<TKernelExecuteFn>(1, State_, port, lent.get(), &output);
+        try {
+            Status_ = Code_->Slot->Call<TKernelExecuteFn>(1, State_, port, lent.get(), &output);
+        } catch (...) {
+            // A partly built output releases what its record owns, the taken inputs too.
+            DestroyKernelOwnedRowSet(&output);
+            throw;
+        }
     }
     lent.reset();
     // Adopted before the status check, so a bad status still releases the output.

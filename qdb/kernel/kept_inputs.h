@@ -17,6 +17,11 @@ public:
     TKeptInputs(const TKeptInputs&) = delete;
     TKeptInputs& operator=(const TKeptInputs&) = delete;
 
+    // The input of the next call, the one batch Keep accepts, once: a second
+    // copy would own nothing.
+    void Lend(TRowSet* input) {
+        Lent_ = input;
+    }
     // The call's release of input becomes a no-op.
     TRowSet* Keep(TRowSet& input);
     void GiveBack(TRowSet* kept);
@@ -25,6 +30,7 @@ public:
     void Forget(TRowSet* kept);
 
 private:
+    TRowSet* Lent_ = nullptr;
     std::unordered_map<TRowSet*, std::unique_ptr<TRowSet>> Kept_;
 };
 

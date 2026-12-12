@@ -2583,24 +2583,38 @@ TEST(SchedulerRuntimeAdapter, KernelTaskReadsThePortTheKernelAsksFor) {
 
 namespace {
 
+enum class EKeeping {
+    GivesBack,
+    TakesTheLast,
+    // Takes the last, then fails, as a call can after a take.
+    ThrowsAfterTake,
+    KeepsTwice,
+};
+
 std::vector<TRowSet*> KeepingKernelKept;
-bool KeepingKernelTakesTheLast = false;
+EKeeping KeepingKernelMode = EKeeping::GivesBack;
 
 // Keeps every batch past its call. At the end of its input it gives them back,
-// or first moves the last one into its output (KeepingKernelTakesTheLast).
+// or first moves the last one into its output.
 int64_t KeepingKernelExecute(void*, int64_t port, TRowSet* input, TRowSet* output) {
     if (port == KernelNoInput) {
         return KernelNeedInput;
     }
     if (input) {
         KeepingKernelKept.push_back(qdb_kernel_keep(input));
+        if (KeepingKernelMode == EKeeping::KeepsTwice) {
+            qdb_kernel_keep(input);
+        }
         return KernelNeedInput;
     }
-    if (KeepingKernelTakesTheLast) {
+    if (KeepingKernelMode != EKeeping::GivesBack) {
         auto* last = KeepingKernelKept.back();
         KeepingKernelKept.pop_back();
         *output = TakingOutput(last, last->RowCount);
         qdb_kernel_forget(last);
+        if (KeepingKernelMode == EKeeping::ThrowsAfterTake) {
+            throw std::runtime_error("the kernel fails after a take");
+        }
     }
     for (auto* kept : KeepingKernelKept) {
         qdb_kernel_release(kept);
@@ -2610,10 +2624,10 @@ int64_t KeepingKernelExecute(void*, int64_t port, TRowSet* input, TRowSet* outpu
 }
 
 std::unique_ptr<TKernelTask> MakeKeepingKernelTask(
-    bool takesTheLast, TOneToOneConnection& input, TOneToOneConnection& output)
+    EKeeping mode, TOneToOneConnection& input, TOneToOneConnection& output)
 {
     KeepingKernelKept.clear();
-    KeepingKernelTakesTheLast = takesTheLast;
+    KeepingKernelMode = mode;
     auto slot = std::make_shared<TKernelSlot>();
     slot->Fns = {
         reinterpret_cast<void*>(&DroppingKernelCreate),
@@ -2631,7 +2645,7 @@ TEST(SchedulerRuntimeAdapter, KernelTaskReleasesTheBatchesTheKernelGivesBack) {
     std::atomic<int> destroyCount = 0;
     TOneToOneConnection input(2);
     TOneToOneConnection output(1);
-    auto task = MakeKeepingKernelTask(false, input, output);
+    auto task = MakeKeepingKernelTask(EKeeping::GivesBack, input, output);
     ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
     ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
     input.Finish(0);
@@ -2651,7 +2665,7 @@ TEST(SchedulerRuntimeAdapter, KernelTaskLeavesATakenBatchToItsOutput) {
     std::atomic<int> destroyCount = 0;
     TOneToOneConnection input(2);
     TOneToOneConnection output(1);
-    auto task = MakeKeepingKernelTask(true, input, output);
+    auto task = MakeKeepingKernelTask(EKeeping::TakesTheLast, input, output);
     ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
     ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
     input.Finish(0);
@@ -2677,7 +2691,7 @@ TEST(SchedulerRuntimeAdapter, KernelTaskReleasesKeptBatchesWhenItEndsEarly) {
     std::atomic<int> destroyCount = 0;
     TOneToOneConnection input(2);
     TOneToOneConnection output(1);
-    auto task = MakeKeepingKernelTask(false, input, output);
+    auto task = MakeKeepingKernelTask(EKeeping::GivesBack, input, output);
     ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
     ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
     for (int call = 0; call < 3; ++call) {
@@ -2686,6 +2700,44 @@ TEST(SchedulerRuntimeAdapter, KernelTaskReleasesKeptBatchesWhenItEndsEarly) {
     EXPECT_EQ(destroyCount.load(), 0);
     task.reset();
     EXPECT_EQ(destroyCount.load(), 2);
+}
+
+// A call that fails after a take releases the taken batch through the output it
+// was building; the task's end releases the batch it still keeps.
+TEST(SchedulerRuntimeAdapter, KernelTaskReleasesATakenBatchWhenTheCallFails) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(2);
+    TOneToOneConnection output(1);
+    auto task = MakeKeepingKernelTask(EKeeping::ThrowsAfterTake, input, output);
+    ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
+    input.Finish(0);
+    for (int call = 0; call < 3; ++call) {
+        EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    }
+    EXPECT_THROW(task->Execute(), std::runtime_error);
+    EXPECT_EQ(destroyCount.load(), 1);
+    task.reset();
+    EXPECT_EQ(destroyCount.load(), 2);
+}
+
+// A second keep of a batch fails instead of returning a copy that owns nothing.
+TEST(SchedulerRuntimeAdapter, KernelTaskRejectsASecondKeep) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(1);
+    TOneToOneConnection output(1);
+    auto task = MakeKeepingKernelTask(EKeeping::KeepsTwice, input, output);
+    ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    try {
+        task->Execute();
+        ADD_FAILURE() << "the second keep did not fail";
+    } catch (const std::logic_error& error) {
+        EXPECT_STREQ(error.what(), "qdb_kernel_keep: the batch is not the call's input, or is kept already");
+    }
+    EXPECT_EQ(destroyCount.load(), 0);
+    task.reset();
+    EXPECT_EQ(destroyCount.load(), 1);
 }
 
 TEST(SchedulerRuntimeAdapter, HashShuffleTreatsFullSelectionAsNoSelection) {

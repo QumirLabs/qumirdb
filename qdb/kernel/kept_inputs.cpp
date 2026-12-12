@@ -15,6 +15,10 @@ TKeptInputs::~TKeptInputs() {
 }
 
 TRowSet* TKeptInputs::Keep(TRowSet& input) {
+    if (!Lent_ || &input != Lent_) {
+        throw std::logic_error("qdb_kernel_keep: the batch is not the call's input, or is kept already");
+    }
+    Lent_ = nullptr;
     auto kept = std::make_unique<TRowSet>(input);
     input.Destroy = nullptr;
     auto* ptr = kept.get();

@@ -3575,6 +3575,8 @@ class KernelTask {
     // The descriptors of the inputs the kernel keeps (qdb_kernel_keep), as
     // TKeptInputs natively: destroy() releases what is left.
     this.kept = new Set();
+    // The input of the running call, until the kernel keeps it.
+    this.lentPtr = 0;
     shared.lentInputs ||= new Map();
     shared.lentInputCount ||= 0;
   }
@@ -3593,7 +3595,12 @@ class KernelTask {
   }
 
   // qdb_kernel_keep: a copy of the lent descriptor, which takes over its release.
+  // Only the call's input, once: a second copy would own nothing.
   keep(ptr) {
+    if (!ptr || ptr !== this.lentPtr) {
+      throw new Error("qdb_kernel_keep: the batch is not the call's input, or is kept already");
+    }
+    this.lentPtr = 0;
     const { arena } = this.shared;
     const rs = this.layout.rowset;
     const kept = arena.alloc(rs.size, 8);
@@ -3746,10 +3753,16 @@ class KernelTask {
     const lent = fetched ? this.lend(fetched.rowSet) : null;
     const outPtr = arena.alloc(rs.size, 8);
     arena.bytes().fill(0, outPtr, outPtr + rs.size);
+    const owner = { arena, layout: this.layout, lentInputs: this.shared.lentInputs };
+    this.lentPtr = lent ? lent.ptr : 0;
     const releaseStringScratch = beginKernelStringScratch(this.kernel);
     try {
       this.status = Number(this.pinned(this.kernel, () => this.run(
         this.state, BigInt(port), toWasmPtr(lent ? lent.ptr : 0), toWasmPtr(outPtr))));
+    } catch (error) {
+      // A partly built output releases what its record owns, the taken inputs too.
+      destroyKernelOwnedRowSet(owner, outPtr);
+      throw error;
     } finally {
       releaseStringScratch();
       if (lent) {
@@ -3758,7 +3771,6 @@ class KernelTask {
     }
     const view = arena.view();
     const rowCount = Number(view.getBigInt64(outPtr + rs.rowCount, true));
-    const owner = { arena, layout: this.layout, lentInputs: this.shared.lentInputs };
     if (rowCount > 0) {
       const selectionPtr = readPointer(view, outPtr + rs.selection);
       const batch = { rowCount, columns: shapeColumns(this.stage.output) };

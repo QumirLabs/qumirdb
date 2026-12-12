@@ -171,6 +171,12 @@
     (block
       (var owners = (cast (call qdb_alloc (* (+ (+ buffers inputs) 2) 8)) <ptr i64>))
       (= owners [0] buffers)
+      ;; Null until qdb_rowset_own: the host destroys the record of a call that throws.
+      (var i = 1)
+      (while (<= i buffers)
+        (block
+          (= owners [i] 0)
+          (= i (+ i 1))))
       (= owners [(+ buffers 1)] 0)
       (field_assign out Columns columns)
       (field_assign out ColumnCount column_count)
@@ -221,10 +227,11 @@
       (= owners [count_at] (+ count 1))))
 
   ;; The running task's hold on the inputs it is lent (TKeptInputs). Keep makes
-  ;; input outlive the call and returns the copy the kernel reads it through
-  ;; from then on. Release gives that back at once; forget drops it after
-  ;; qdb_rowset_take moved it into an output. The task releases the rest when it
-  ;; ends early.
+  ;; the call's input outlive the call (once: a second keep fails) and returns
+  ;; the copy the kernel reads it through from then on. Release gives that back
+  ;; at once; forget drops it after qdb_rowset_take moved it into an output. The
+  ;; task releases the rest when it ends early, and the output of a call that
+  ;; fails, with the inputs taken into it.
   (fun qdb_kernel_keep ((var input <ptr TRowSet>)) -> <ptr TRowSet> (attrs extern) (block))
   (fun qdb_kernel_release ((var kept <ptr TRowSet>)) -> void (attrs extern) (block))
   (fun qdb_kernel_forget ((var kept <ptr TRowSet>)) -> void (attrs extern) (block))
