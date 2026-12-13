@@ -767,24 +767,14 @@
       (= out [(+ pos 5)] (cast (+ (% day 10) 48) u8))
       (return (cast (struct ((Data out) (Size size))) StringView))))
 
-  ;; CAST(<boolean> AS VARCHAR) spells the value like DuckDB and PostgreSQL output.
-  ;; CAST(<boolean> AS INTEGER / BIGINT / DOUBLE) is 1 or 0. Without these conversions
-  ;; Qumir lowers the cast as a sign extension of the i1, so TRUE would become -1.
-  (fun qdb_bool_to_i32 ((var value bool)) -> i32 (attrs (operator "cast"))
-    (block
-      (if value (block (return (: 1 i32))))
-      (return (: 0 i32))))
-
-  (fun qdb_bool_to_i64 ((var value bool)) -> i64 (attrs (operator "cast"))
+  ;; SQL TRUE is the number 1. Qumir's (cast <bool> i64) is -1, all bits set like a
+  ;; vector mask lane, so a SQL conversion calls this function instead of a cast.
+  (fun qdb_bool_to_i64 ((var value bool)) -> i64 (attrs inline)
     (block
       (if value (block (return 1)))
       (return 0)))
 
-  (fun qdb_bool_to_f64 ((var value bool)) -> f64 (attrs (operator "cast"))
-    (block
-      (if value (block (return 1.0)))
-      (return 0.0)))
-
+  ;; CAST(<boolean> AS VARCHAR) spells the value like DuckDB and PostgreSQL output.
   (fun qdb_string_from_bool ((var value bool)) -> StringView (attrs (operator "cast"))
     (block
       (if value (block (return (cast "true" StringView))))

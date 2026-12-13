@@ -655,13 +655,11 @@ void AppendSetup(
     }
 }
 
-NQumir::NAst::TExprPtr ComparableValue(
-    const NKernel::TColumnValueAst& value,
-    const NQumir::NAst::TTypePtr& i64Type)
-{
+// FALSE < TRUE as 0 < 1; Qumir's cast of TRUE to a number is -1.
+NQumir::NAst::TExprPtr ComparableValue(const NKernel::TColumnValueAst& value) {
     using namespace NQumir::NAst;
     if (TMaybeType<TBoolType>(UnwrapNamedValueType(value.ValueType))) {
-        return Cast(value.Value, i64Type);
+        return NKernel::NOz::Call("qdb_bool_to_i64", {value.Value});
     }
     return value.Value;
 }
@@ -679,7 +677,6 @@ void AppendSortLessBody(
     using namespace NQumir::NAst;
     namespace Oz = NKernel::NOz;
 
-    auto i64Type = types.MakeInteger();
     auto columnType = QumirDbNamedType(types, "TColumn");
     auto stringViewType = QumirDbNamedType(types, "StringView");
 
@@ -721,8 +718,8 @@ void AppendSortLessBody(
                     Oz::Block({Oz::Return(std::move(leftBeforeByNull))}))
             })));
 
-        auto leftComparable = ComparableValue(leftValue, i64Type);
-        auto rightComparable = ComparableValue(rightValue, i64Type);
+        auto leftComparable = ComparableValue(leftValue);
+        auto rightComparable = ComparableValue(rightValue);
         builder.Stmt(Oz::If(
             Oz::Bin(TOperator("<"), leftComparable, rightComparable),
             Oz::Block({Oz::Return(BoolConst(types, !key.Desc))})));

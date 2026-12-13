@@ -2380,12 +2380,13 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
         loc, binary("<", ident("i"), ident("n")), std::move(loop)));
     update.push_back(numI64(0));
 
+    // The inits return 1 on success (kernel/state/aggregate.oz).
     auto plainInit = [&]() {
-        return cast(call("aht_init", {
+        return call("qdb_bool_to_i64", {call("aht_init", {
             ident("ht"), ident("arg"),
             numI64(static_cast<int64_t>(layout.NumAggBuffers)),
             numI64(static_cast<int64_t>(key.Size)),
-        }), i64Type);
+        })});
     };
     TExprPtr init = plainInit();
     TExprPtr seedGroup = nullptr;
@@ -2462,13 +2463,13 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
     TExprPtr dispatch = numI64(0);
     if (rows) {
         dispatch = NOz::If(opIs(3),
-            cast(call("agr_init", {
+            call("qdb_bool_to_i64", {call("agr_init", {
                 ident("ht"), ident("arg"),
                 numI64(static_cast<int64_t>(layout.NumAggBuffers)),
                 numI64(static_cast<int64_t>(key.Size)),
                 numI64(rows->RowBytes),
                 numI64(AggRowBlockRows),
-            }), i64Type),
+            })}),
             std::move(dispatch));
     }
     if (seedGroup) {
