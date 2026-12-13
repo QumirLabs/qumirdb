@@ -1,0 +1,3 @@
+top-sort [n desc nulls-last, b asc, x asc] limit 6
+└─ project (x, b, n, r)
+   └─ source t AS t

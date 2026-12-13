@@ -44,6 +44,9 @@
     "cast_to_varchar.sql": {
       "order": "ordered"
     },
+    "top_sort_as_number.sql": {
+      "order": "ordered"
+    },
     "cast_integer_bounds.sql": {
       "tables": {
         "t": "integers"

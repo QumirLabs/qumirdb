@@ -229,6 +229,13 @@ TExprPtr DecimalToFloat(NQumir::NAst::TTypeFactory& types, const TExprPtr& opera
     return value;
 }
 
+// SQL TRUE is 1; Qumir's own cast of a bool gives -1 (all bits set).
+TExprPtr BoolToNumber(NQumir::NAst::TTypeFactory&, const TExprPtr& operand, const TTypePtr&, const TTypePtr& to,
+    TLocation loc)
+{
+    return NQumir::MakeIntrusive<TCastExpr>(loc, Call("qdb_bool_to_i64", {operand}, loc), to);
+}
+
 // Qumir's float -> integer cast truncates; SQL rounds half to even (issue #412). The
 // operand is widened to f64: the runtime has no rounding for f32.
 TExprPtr FloatToInteger(NQumir::NAst::TTypeFactory& types, const TExprPtr& operand, const TTypePtr&, const TTypePtr& to,
@@ -268,12 +275,15 @@ struct TCastRule {
 // qumirdb.oz cannot: integer -> VARCHAR and DATE -> VARCHAR need the kernel's arena,
 // which a one-argument operator cannot receive, and a DECIMAL conversion needs the scale
 // of the types. VARCHAR -> DATE is an operator (qdb_sql_date), the row only survives the
-// planner's erasure of DATE to i32. A cast a plain operator can express (boolean ->
-// number, boolean -> VARCHAR) belongs in qumirdb.oz instead; ExpandNullable spells the
-// target of a cast to VARCHAR as StringView so that such an operator is a candidate.
+// planner's erasure of DATE to i32. Boolean -> number is a row because Qumir forbids a
+// `cast` operator between its own types. A cast a plain operator can express (boolean ->
+// VARCHAR) belongs in qumirdb.oz instead; ExpandNullable spells the target of a cast to
+// VARCHAR as StringView so that such an operator is a candidate.
 // The rows with a DECIMAL side are applied by ExpandDecimal, the others by
 // ExpandNullable (see cast_rules.h).
 const TCastRule CastRules[] = {
+    {EKind::Bool, EKind::Integer, BoolToNumber},
+    {EKind::Bool, EKind::Float, BoolToNumber},
     {EKind::Integer, EKind::String, IntegerToString},
     {EKind::Date, EKind::String, DateToString},
     {EKind::String, EKind::Date, StringToDate},
