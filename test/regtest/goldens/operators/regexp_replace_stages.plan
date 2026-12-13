@@ -1,0 +1,5 @@
+project (domain)
+└─ sort [__sort_0 asc]
+   └─ project (domain, __sort_0)
+      └─ filter (!= (call regexp_replace |t.url| (cast "^https?://" <named StringView>) (cast "" <named StringView>)) (cast "blocked" <named StringView>))
+         └─ source t AS t row-groups (!= (call regexp_replace |t.url| (cast "^https?://" <named StringView>) (cast "" <named StringView>)) (cast "blocked" <named StringView>))
