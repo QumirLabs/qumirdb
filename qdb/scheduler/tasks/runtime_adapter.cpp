@@ -763,7 +763,6 @@ TKernelTask::TKernelTask(
     std::shared_ptr<const TKernelCode> code, std::vector<TInputPort> inputs, TOutputPort output)
     : Code_(std::move(code))
     , Params_{
-          .Regexes = Code_->Runtime ? Code_->Runtime->Regexes.Handles() : nullptr,
           .Strings = &Strings_,
           .Words = Code_->Words.data(),
       }
@@ -829,6 +828,8 @@ ETaskResult TKernelTask::Execute() {
             TKeptInputsScope kept(Kept_);
             Kept_.Lend(lent.get());
             if (!State_) {
+                // Lowering still registers regexes while tasks exist: take the array only now.
+                Params_.Regexes = Code_->Runtime ? Code_->Runtime->Regexes.Handles() : nullptr;
                 State_ = Code_->Slot->Call<TKernelCreateFn>(0, &Params_);
             }
             try {

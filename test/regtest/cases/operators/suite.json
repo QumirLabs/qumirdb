@@ -35,6 +35,7 @@
     "nested_limit_zero.sql": {"tables": {"t": "sequence_rows"}, "order": "ordered"},
     "source_limit.sql": {"tables": {"t": "sequence"}, "variants": ["single", "js"], "order": "unordered"},
     "top_sort.sql": {"tables": {"t": "ranked"}, "order": "ordered"},
-    "regexp_replace.sql": {"tables": {"t": "urls"}, "order": "ordered"}
+    "regexp_replace.sql": {"tables": {"t": "urls"}, "order": "ordered"},
+    "regexp_replace_stages.sql": {"tables": {"t": "urls"}, "execute": ["llvm", "vm"], "order": "ordered"}
   }
 }
