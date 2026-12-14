@@ -36,7 +36,10 @@ const Errors = new Map([
 // an 8-byte aligned field, so only PqOutput differs.
 function structLayout(pointerSize) {
   return {
-    column: { size: 376, chunk: 0, chunkSize: 8, codec: 16, codecs: 24, type: 32, maxDef: 40, maxPageSize: 48 },
+    column: {
+      size: 392, chunk: 0, chunkSize: 8, codec: 16, codecs: 24, type: 32, maxDef: 40, maxPageSize: 48,
+      typeLength: 56, decimalWidth: 64,
+    },
     output: pointerSize === 4
       ? { size: 48, data: 0, dataCap: 8, dataSize: 16, offsets: 24, mask: 28, nullCount: 32, row: 40 }
       : { size: 56, data: 0, dataCap: 8, dataSize: 16, offsets: 24, mask: 32, nullCount: 40, row: 48 },
@@ -105,8 +108,9 @@ export class ParquetReader {
 
 // How a column chunk maps to its target, or null when only hyparquet reads
 // it. The decoded values must equal what hyparquet's values become in the
-// builder: raw INT32/INT64 decimals are the scaled values, DATE is days, but
-// timestamps turn into milliseconds and JSON into objects.
+// builder: decimals are the scaled values (INT32, INT64 and big-endian
+// FIXED_LEN_BYTE_ARRAY into i64 or BinInt), DATE is days, but timestamps turn
+// into milliseconds and JSON into objects.
 function decodePlan(element, meta, target) {
   if (!ModuleCodecs.has(meta.codec)) {
     return null;
@@ -118,6 +122,8 @@ function decodePlan(element, meta, target) {
   const physical = meta.type;
   const converted = element.converted_type;
   const logical = element.logical_type?.type;
+  const decimal = target.scale >= 0 && converted === 'DECIMAL' && (element.scale || 0) === target.scale;
+  const fixed = physical === 'FIXED_LEN_BYTE_ARRAY';
   let width = 0;
   let widen = false;
   switch (target.storage) {
@@ -135,8 +141,7 @@ function decodePlan(element, meta, target) {
       break;
     case 'i64':
       if (target.scale >= 0) {
-        const decimal = converted === 'DECIMAL' && (element.scale || 0) === target.scale;
-        width = decimal && physical === 'INT64' ? 8 : decimal && physical === 'INT32' ? 4 : 0;
+        width = !decimal ? 0 : physical === 'INT64' || fixed ? 8 : physical === 'INT32' ? 4 : 0;
         widen = width === 4;
       } else {
         const timestamp = converted === 'TIMESTAMP_MILLIS' || converted === 'TIMESTAMP_MICROS'
@@ -150,6 +155,9 @@ function decodePlan(element, meta, target) {
       width = physical === 'BYTE_ARRAY' && text ? -1 : 0;
       break;
     }
+    case 'binint':
+      width = decimal && fixed ? 16 : 0;
+      break;
     default:
       break;
   }
@@ -160,6 +168,9 @@ function decodePlan(element, meta, target) {
     type: PhysicalTypes.indexOf(physical),
     codec: Codecs.indexOf(meta.codec),
     maxDef: repetition === 'OPTIONAL' ? 1 : 0,
+    // The decoder checks the footer's length: 1 to 16 bytes, else hyparquet.
+    typeLength: fixed ? Number(element.type_length) || 0 : 0,
+    decimalWidth: fixed ? width : 0,
     width,
     widen,
   };
@@ -237,6 +248,8 @@ class ParquetScan {
     dv.setBigInt64(col + c.type, BigInt(plan.type), true);
     dv.setBigInt64(col + c.maxDef, BigInt(plan.maxDef), true);
     dv.setBigInt64(col + c.maxPageSize, BigInt(MaxPageSize), true);
+    dv.setBigInt64(col + c.typeLength, BigInt(plan.typeLength), true);
+    dv.setBigInt64(col + c.decimalWidth, BigInt(plan.decimalWidth), true);
     new Uint8Array(reader.memory.buffer, out, o.size).fill(0);
     reader.setPointer(dv, out + o.data, data);
     dv.setBigInt64(out + o.dataCap, BigInt(strings ? 0 : Math.max(rowCount, 1) * plan.width), true);

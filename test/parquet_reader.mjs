@@ -117,6 +117,17 @@ function le64(values) {
   return bytes;
 }
 
+// FIXED_LEN_BYTE_ARRAY decimals: big-endian two's complement of `length` bytes.
+function bigEndian(values, length) {
+  const bytes = new Uint8Array(values.length * length);
+  values.forEach((value, i) => {
+    for (let k = 0; k < length; ++k) {
+      bytes[i * length + k] = Number(BigInt.asUintN(8, value >> BigInt(8 * (length - 1 - k))));
+    }
+  });
+  return bytes;
+}
+
 function plainStrings(values) {
   return concat(values.flatMap(value => {
     const bytes = new TextEncoder().encode(value);
@@ -219,6 +230,9 @@ function parquetFile(columns) {
 
 const rows = Array.from({ length: Rows }, (_, i) => i);
 const prices = [1999n, -5n, 123456789012n, 0n];
+// Unscaled DECIMAL(18,2) and (38,2) values past 2^53 and 2^64 (#1039).
+const wide = [123456789012345678n, -999999999999999999n, 1n, -1n];
+const huge = [10n ** 37n + 12345n, -(10n ** 37n), (1n << 64n) + 5n, -7n];
 const words = ['', 'ZSTD', 'строка', 'a longer value of more than sixteen bytes'];
 const valid = rows.map(i => i % 7 !== 3);
 
@@ -263,6 +277,55 @@ const columns = [
     codec: 'ZSTD',
     pages: [page(0, concat(rows.map(i => le32(i - 500))), Rows, 0, 'ZSTD')],
     expected: rows.map(i => BigInt(i - 500)),
+  },
+  {
+    // dictionary-encoded nullable DECIMAL(15,2) in 7 bytes, as pyarrow writes it
+    spec: { name: 'dec7', type: 'decimal', storageType: 'i64', precision: 15, scale: 2, nullable: true },
+    element: { name: 'dec7', type: 'FIXED_LEN_BYTE_ARRAY', type_length: 7, repetition_type: 'OPTIONAL',
+      converted_type: 'DECIMAL', scale: 2, precision: 15 },
+    codec: 'SNAPPY',
+    pages: [
+      page(2, bigEndian(prices, 7), prices.length, 0, 'SNAPPY'),
+      page(0, concat([definitionLevels(valid), Uint8Array.of(2),
+        bitPacked(rows.filter(i => valid[i]).map(i => i % 4), 2)]), Rows, 8, 'SNAPPY'),
+    ],
+    expected: rows.map(i => (valid[i] ? prices[i % 4] : null)),
+  },
+  {
+    // PLAIN DECIMAL(18,2) in 8 bytes, exact past 2^53
+    spec: { name: 'dec18', type: 'decimal', storageType: 'i64', precision: 18, scale: 2 },
+    element: { name: 'dec18', type: 'FIXED_LEN_BYTE_ARRAY', type_length: 8, repetition_type: 'REQUIRED',
+      converted_type: 'DECIMAL', scale: 2, precision: 18 },
+    codec: 'ZSTD',
+    pages: [page(0, bigEndian(rows.map(i => wide[i % 4]), 8), Rows, 0, 'ZSTD')],
+    expected: rows.map(i => wide[i % 4]),
+  },
+  {
+    // PLAIN DECIMAL(38,2) in 16 bytes into the BinInt of the column
+    spec: { name: 'dec38', type: 'decimal', storageType: 'binint', precision: 38, scale: 2 },
+    element: { name: 'dec38', type: 'FIXED_LEN_BYTE_ARRAY', type_length: 16, repetition_type: 'REQUIRED',
+      converted_type: 'DECIMAL', scale: 2, precision: 38 },
+    codec: 'UNCOMPRESSED',
+    pages: [page(0, bigEndian(rows.map(i => huge[i % 4]), 16), Rows, 0, 'UNCOMPRESSED')],
+    expected: rows.map(i => huge[i % 4]),
+  },
+  {
+    // a FIXED_LEN_BYTE_ARRAY decimal of 17 bytes: the decoder returns -2
+    spec: { name: 'dec17', type: 'decimal', storageType: 'binint', precision: 38, scale: 2 },
+    element: { name: 'dec17', type: 'FIXED_LEN_BYTE_ARRAY', type_length: 17, repetition_type: 'REQUIRED',
+      converted_type: 'DECIMAL', scale: 2, precision: 38 },
+    codec: 'ZSTD',
+    pages: [page(0, bigEndian(rows.map(() => 1n), 17), Rows, 0, 'ZSTD')],
+    fallback: true,
+  },
+  {
+    // a UUID is no decimal: hyparquet reads it
+    spec: { name: 'uuid', type: 'string', storageType: 'string' },
+    element: { name: 'uuid', type: 'FIXED_LEN_BYTE_ARRAY', type_length: 16, repetition_type: 'REQUIRED',
+      logical_type: { type: 'UUID' } },
+    codec: 'ZSTD',
+    pages: [page(0, bigEndian(rows.map(BigInt), 16), Rows, 0, 'ZSTD')],
+    fallback: true,
   },
   {
     // SNAPPY, decompressed by the decoder
@@ -331,7 +394,12 @@ function readColumn(memory, builder, index, column) {
   if (column.spec.storageType === 'i32') {
     return Array.from(new Int32Array(buffer, builder.dataPtrs[index], Rows));
   }
-  return Array.from(new BigInt64Array(buffer, builder.dataPtrs[index], Rows));
+  if (column.spec.storageType === 'binint') {
+    const words = new BigInt64Array(buffer, builder.dataPtrs[index], Rows * 2);
+    return rows.map(row => (BigInt.asUintN(64, words[2 * row]) | (words[2 * row + 1] << 64n)));
+  }
+  const values = new BigInt64Array(buffer, builder.dataPtrs[index], Rows);
+  return rows.map(row => (isNull(row) ? null : values[row]));
 }
 
 function decodeTest(bits) {
