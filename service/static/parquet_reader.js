@@ -1,6 +1,6 @@
-// The Parquet reader module (service/parquet_reader): decode.oz with the ZSTD
-// decompressor, compiled once per worker and instantiated on each query's
-// memory. It decodes column chunks straight into the buffers of a
+// The Parquet reader module (service/parquet_reader): decode.oz, snappy.oz and
+// the ZSTD decompressor, compiled once per worker and instantiated on each
+// query's memory. It decodes column chunks straight into the buffers of a
 // WasmSourceBatchBuilder; a chunk it cannot decode stays with hyparquet.
 
 import { instantiateOnQueryMemory } from './browser_runtime.js';
