@@ -195,6 +195,9 @@ const TDecoder& Decoder() {
 // live blocks crashes; a chosen allocation can fail.
 class TGuardedHeap {
 public:
+    // New blocks hold this byte, so a test can see writes into the padding.
+    static constexpr uint8_t Fill = 0xA5;
+
     void* Allocate(int64_t size) {
         if (size < 0) {
             return nullptr;
@@ -214,6 +217,7 @@ public:
             return nullptr;
         }
         uint8_t* data = base + mapped - page - used;
+        std::memset(data, Fill, used);
         Blocks_[data] = TBlock{.Base = base, .Mapped = mapped, .Size = size};
         LiveBytes_ += size;
         PeakBytes_ = std::max(PeakBytes_, LiveBytes_);
@@ -1413,10 +1417,11 @@ struct TSnappyResult {
     std::string Values;
 };
 
-// Decodes rows INT64 values of a chunk of SNAPPY pages. The chunk's padding
-// ends at an inaccessible page, as do the decoder's page buffers.
+// Decodes rows INT64 values of a chunk of SNAPPY pages. Snappy touches at most
+// 15 bytes past either end, so an inaccessible page follows the chunk at +16
+// and the page buffer's padding past +16 must keep the heap's fill.
 TSnappyResult DecodeSnappyChunk(const std::string& bytes, int64_t rows) {
-    TGuardedBuffer chunk(bytes.size() + Padding);
+    TGuardedBuffer chunk(bytes.size() + 16);
     std::memcpy(chunk.Data(), bytes.data(), bytes.size());
     TCodecs codecs;
     TPqColumn column{
@@ -1438,6 +1443,11 @@ TSnappyResult DecodeSnappyChunk(const std::string& bytes, int64_t rows) {
     result.Status = decoder.Begin(&column);
     if (result.Status == 0) {
         result.Status = decoder.Decode(&column, &out, rows);
+    }
+    if (column.PageBuf) {
+        const uint8_t* padding = column.PageBuf + column.PageCap;
+        EXPECT_TRUE(std::all_of(padding + 16, padding + Padding,
+            [](uint8_t byte) { return byte == TGuardedHeap::Fill; }));
     }
     decoder.Release(&column);
     EXPECT_EQ(DecoderHeap.Live(), 0);
@@ -1538,9 +1548,14 @@ TEST(ParquetDecodeSnappy, CorruptStreamsFail) {
     const auto half = TSnappyWriter().Literal(eight);
     // The varint 16, then the elements.
     const std::string header = "\x10";
-    const std::vector<std::pair<std::string, std::string>> streams = {
+    struct TCorrupt {
+        std::string Name;
+        std::string Stream;
+        size_t Size = 16;
+    };
+    const std::vector<TCorrupt> streams = {
         {"truncated varint", "\x90"},
-        {"six-byte varint", std::string("\x90\x80\x80\x80\x80\x00", 6)},
+        {"six-byte varint before a full page", std::string("\x90\x80\x80\x80\x80\x00", 6) + "\x3c" + eight + eight},
         {"declared length below the page", full.Stream(8)},
         {"declared length above the page", full.Stream(24)},
         {"declared length past 32 bits", full.Stream((uint64_t{1} << 32) + 16)},
@@ -1548,6 +1563,7 @@ TEST(ParquetDecodeSnappy, CorruptStreamsFail) {
         {"truncated literal", header + "\x3c" + "0123456789"},
         {"truncated literal length", header + "\xf4" + "\x0f"},
         {"literal past the page", TSnappyWriter(half).Raw("\x3c" + eight + eight).Stream(16)},
+        {"literal past the page and its padding", header + "\xf0\x63" + std::string(100, 'x')},
         {"literal of 2^32 bytes", header + "\xfc\xff\xff\xff\xff" + eight + eight},
         {"element after the full page", TSnappyWriter(full).Raw(std::string("\x00x", 2)).Stream()},
         {"copy-1 offset 0", TSnappyWriter(half).Raw(std::string("\x11\x00", 2)).Stream(16)},
@@ -1556,14 +1572,17 @@ TEST(ParquetDecodeSnappy, CorruptStreamsFail) {
         {"copy from before the output", TSnappyWriter(half).Raw(std::string("\x1e\x09\x00", 3)).Stream(16)},
         {"copy-4 offset 2^32 - 1", TSnappyWriter(half).Raw("\x1f\xff\xff\xff\xff").Stream(16)},
         {"copy past the page", TSnappyWriter(half).Raw(std::string("\x3e\x08\x00", 3)).Stream(16)},
-        {"truncated copy-1", TSnappyWriter(half).Raw("\x11").Stream(16)},
+        {"copies past the page and its padding", TSnappyWriter(half).Raw(std::string("\xfe\x08\x00\xfe\x08\x00", 6)).Stream(16)},
+        // A zero offset byte after the stream would complete the page.
+        {"truncated copy-1", std::string("\x88\x02\xf0\xff", 4) + std::string(256, 'q') + "\x31", 264},
         {"truncated copy-2", TSnappyWriter(half).Raw("\x1e\x08").Stream(16)},
         {"truncated copy-4", TSnappyWriter(half).Raw(std::string("\x1f\x08\x00\x00", 4)).Stream(16)},
     };
-    for (const auto& [name, stream] : streams) {
+    for (const auto& [name, stream, size] : streams) {
         SCOPED_TRACE(name);
-        EXPECT_FALSE(SnappyLibrary(stream, 16).has_value());
-        EXPECT_EQ(DecodeSnappyChunk(SnappyPage(stream, 16), 2).Status, ErrorDecompress);
+        EXPECT_FALSE(SnappyLibrary(stream, size).has_value());
+        EXPECT_EQ(DecodeSnappyChunk(SnappyPage(stream, size), static_cast<int64_t>(size / 8)).Status,
+            ErrorDecompress);
     }
     // The well-formed neighbours of the corrupt streams decode.
     ExpectSnappyDecodes(full);

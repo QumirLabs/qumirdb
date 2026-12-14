@@ -1,4 +1,4 @@
-# The browser's Parquet reader: decode.oz with the reference ZSTD decompressor
+# The browser's Parquet reader: decode.oz, snappy.oz and the ZSTD decompressor
 # (decompress.c), a static module for wasm32 and wasm64 that each query
 # instantiates on its own memory. Kernel modules leave [256 KiB, 1 MiB) of that
 # memory unused (their stack is below 256 KiB, their data starts at 1 MiB, see
