@@ -1,4 +1,4 @@
-import { readOpfsFile } from './browser_storage.js';
+import { openOpfsFile } from './browser_storage.js';
 import { readParquetWasmColumnBatches } from './browser_parquet.js';
 import { executeBrowserPipelineScheduled } from './browser_runtime.js';
 
@@ -10,15 +10,21 @@ self.onmessage = async event => {
 
   try {
     const progress = createProgressTracker(message.exec, message.dataset);
-    const result = await executeBrowserPipelineScheduled(
-      message.exec,
-      (stage, onProgress, runtime) => readBrowserSourceBatches(
-        message.dataset, stage, progress.wrap(stage, onProgress), runtime),
-      {
-        onProgress(update) {
-          self.postMessage({ type: 'progress', progress: update });
-        }
-      });
+    const files = new Map();
+    let result;
+    try {
+      result = await executeBrowserPipelineScheduled(
+        message.exec,
+        (stage, onProgress, runtime) => readBrowserSourceBatches(
+          message.dataset, files, stage, progress.wrap(stage, onProgress), runtime),
+        {
+          onProgress(update) {
+            self.postMessage({ type: 'progress', progress: update });
+          }
+        });
+    } finally {
+      await closeFiles(files);
+    }
     self.postMessage({ type: 'result', result });
   } catch (error) {
     self.postMessage({
@@ -90,7 +96,18 @@ function sourceTotalUnits(dataset, stage) {
   return Math.max(rows * columns, 1);
 }
 
-async function* readBrowserSourceBatches(dataset, stage, onProgress, runtime) {
+// Dataset files stay open for the whole query, one reader per file.
+async function closeFiles(files) {
+  for (const opened of files.values()) {
+    try {
+      (await opened).close();
+    } catch {
+      // A file that failed to open has already failed the query.
+    }
+  }
+}
+
+async function* readBrowserSourceBatches(dataset, files, stage, onProgress, runtime) {
   if (!runtime?.shared?.arena || !runtime?.layout) {
     throw new Error('browser source needs shared wasm runtime context');
   }
@@ -99,7 +116,10 @@ async function* readBrowserSourceBatches(dataset, stage, onProgress, runtime) {
     throw new Error(`table not found in dataset: ${stage.table}`);
   }
   const fileName = table.sourceFile || `${table.name}.parquet`;
-  const file = await readOpfsFile(dataset.id, fileName);
+  if (!files.has(fileName)) {
+    files.set(fileName, openOpfsFile(dataset.id, fileName));
+  }
+  const file = await files.get(fileName);
   for await (const batch of readParquetWasmColumnBatches(file, stage.columns, {
     onProgress,
     arena: runtime.shared.arena,

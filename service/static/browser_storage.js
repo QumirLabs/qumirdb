@@ -84,7 +84,7 @@ async function writeOpfsFile(datasetId, file) {
   const root = await datasetsDir(true);
   const dir = await root.getDirectoryHandle(datasetId, { create: true });
   const handle = await dir.getFileHandle(file.name, { create: true });
-  const writable = await handle.createWritable();
+  const writable = await retryWhileLocked(() => handle.createWritable());
   await writable.write(file);
   await writable.close();
   return `datasets/${datasetId}/${file.name}`;
@@ -103,7 +103,7 @@ export async function writeOpfsFileStream(datasetId, fileName, stream, options =
   const root = await datasetsDir(true);
   const dir = await root.getDirectoryHandle(datasetId, { create: true });
   const handle = await dir.getFileHandle(fileName, { create: true });
-  const writable = await handle.createWritable();
+  const writable = await retryWhileLocked(() => handle.createWritable());
   const reader = stream.getReader();
   let size = 0;
   try {
@@ -133,18 +133,70 @@ export async function writeOpfsFileStream(datasetId, fileName, stream, options =
   };
 }
 
-export async function readOpfsFile(datasetId, fileName) {
+// A dataset file as a hyparquet AsyncBuffer for one query; close() ends it.
+// Where the browser has read-only sync access handles (Chrome), reads go
+// through one; it blocks writes and removal of the file until it is closed.
+export async function openOpfsFile(datasetId, fileName) {
   const root = await datasetsDir(false);
   const dir = await root.getDirectoryHandle(datasetId, { create: false });
   const handle = await dir.getFileHandle(fileName, { create: false });
-  return handle.getFile();
+  const access = await openReadOnlyAccessHandle(handle);
+  if (!access) {
+    const file = await handle.getFile();
+    return {
+      byteLength: file.size,
+      slice: (start, end) => file.slice(start, end).arrayBuffer(),
+      close() {}
+    };
+  }
+  const byteLength = access.getSize();
+  return {
+    byteLength,
+    slice(start, end = byteLength) {
+      const bytes = new Uint8Array(end - start);
+      access.read(bytes, { at: start });
+      return bytes.buffer;
+    },
+    close() {
+      access.close();
+    }
+  };
+}
+
+async function openReadOnlyAccessHandle(handle) {
+  if (typeof handle.createSyncAccessHandle !== 'function') {
+    return null;
+  }
+  const access = await handle.createSyncAccessHandle({ mode: 'read-only' });
+  // Without access modes the handle is exclusive and would lock out other readers.
+  if (access.mode !== 'read-only') {
+    access.close();
+    return null;
+  }
+  return access;
+}
+
+// A cancelled query's worker keeps its sync access handles until Chrome has
+// terminated it, about 2 s when it is busy; until then OPFS refuses to write
+// or remove the file.
+async function retryWhileLocked(fn) {
+  for (let attempt = 1; ; ++attempt) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (error?.name !== 'NoModificationAllowedError' || attempt === 100) {
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
 }
 
 async function removeOpfsFile(datasetId, fileName) {
   try {
     const root = await datasetsDir(false);
     const dir = await root.getDirectoryHandle(datasetId, { create: false });
-    await dir.removeEntry(fileName);
+    await retryWhileLocked(() => dir.removeEntry(fileName));
   } catch {
     // Metadata deletion is authoritative; OPFS cleanup is best effort.
   }
@@ -176,7 +228,7 @@ export async function deleteBrowserDataset(datasetId) {
 
   try {
     const root = await datasetsDir(false);
-    await root.removeEntry(datasetId, { recursive: true });
+    await retryWhileLocked(() => root.removeEntry(datasetId, { recursive: true }));
   } catch {
     // Metadata deletion is authoritative; OPFS cleanup is best effort.
   }
