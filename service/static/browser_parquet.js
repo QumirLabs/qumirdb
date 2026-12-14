@@ -1,9 +1,9 @@
 import { WasmSourceBatchBuilder } from './browser_runtime.js';
 import { Type, printType } from './oz_type.js';
 
-const HYPARQUET_URL = 'https://cdn.jsdelivr.net/npm/hyparquet@latest/+esm';
+const HYPARQUET_URL = 'https://cdn.jsdelivr.net/npm/hyparquet@1.35.1/+esm';
 const HYPARQUET_COMPRESSORS_URL =
-  'https://cdn.jsdelivr.net/npm/hyparquet-compressors@latest/+esm';
+  'https://cdn.jsdelivr.net/npm/hyparquet-compressors@1.1.5/+esm';
 
 let hyparquetPromise = null;
 let compressorsPromise = null;
