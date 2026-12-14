@@ -283,8 +283,29 @@ export class WasmSourceBatchBuilder {
       this.ensureMask(index);
     }
 
-    const dv = this.arena.view();
     const memBytes = this.arena.bytes();
+    const Ctor = numericArrayConstructor(column);
+    if (Ctor && storageTypeName(column) !== 'bool') {
+      // Typed view of the arena: no per-value type lookup or DataView call.
+      const big = isBigType(column);
+      const scale = isDecimalColumn(column) ? decimalScale(column) : -1;
+      const view = new Ctor(this.arena.memory.buffer, this.dataPtrs[index] + start * width, count);
+      for (let i = 0; i < count; ++i) {
+        const value = values?.[i];
+        if (isNullish(value)) {
+          clearValidityBit(memBytes, this.maskPtrs[index], start + i);
+          view[i] = big ? 0n : 0;
+        } else if (!big) {
+          view[i] = Number(sourceNumericValue(column, value));
+        } else {
+          view[i] = scale >= 0 ? decimalToScaledBigInt(value, scale) : BigInt(value);
+        }
+      }
+      this.nextRows[index] = end;
+      return;
+    }
+
+    const dv = this.arena.view();
     for (let i = 0; i < count; ++i) {
       const value = values?.[i];
       const row = start + i;
@@ -319,42 +340,43 @@ export class WasmSourceBatchBuilder {
       this.ensureMask(index);
     }
 
+    const memory = this.arena.memory;
     let dv = this.arena.view();
+    let mem = this.arena.bytes();
     const offsetsPtr = this.offsetsPtrs[index];
     let size = this.stringByteSizes[index];
+    // Dictionary-like columns repeat a few values: encode each distinct one once.
+    const cache = new Map();
 
     for (let i = 0; i < end - start; ++i) {
       const row = start + i;
       const value = values?.[i];
       dv.setInt32(offsetsPtr + row * 4, size, true);
       if (isNullish(value)) {
-        clearValidityBit(this.arena.bytes(), this.maskPtrs[index], row);
+        clearValidityBit(mem, this.maskPtrs[index], row);
       } else {
-        size = this.writeStringValue(index, String(value), size);
-        dv = this.arena.view();
+        const text = String(value);
+        let b = cache.get(text);
+        if (!b) {
+          b = this.encoder.encode(text);
+          if (cache.size < 4096) {
+            cache.set(text, b);
+          }
+        }
+        if (b.length > 0) {
+          this.ensureStringCapacity(index, size + b.length);
+          if (mem.buffer !== memory.buffer) {
+            dv = this.arena.view();
+            mem = this.arena.bytes();
+          }
+          mem.set(b, this.dataPtrs[index] + size);
+          size += b.length;
+        }
       }
       dv.setInt32(offsetsPtr + (row + 1) * 4, size, true);
     }
     this.stringByteSizes[index] = size;
     this.nextRows[index] = end;
-  }
-
-  writeStringValue(index, text, size) {
-    let rest = text;
-    while (rest.length > 0) {
-      const needed = size + Math.max(rest.length * 3, 1);
-      this.ensureStringCapacity(index, needed);
-      const memBytes = this.arena.bytes();
-      const start = this.dataPtrs[index] + size;
-      const end = this.dataPtrs[index] + this.dataCaps[index];
-      const written = this.encoder.encodeInto(rest, memBytes.subarray(start, end));
-      if (written.read <= 0 && rest.length > 0) {
-        throw new Error('TextEncoder.encodeInto made no progress');
-      }
-      size += written.written;
-      rest = rest.slice(written.read);
-    }
-    return size;
   }
 
   ensureStringCapacity(index, bytes) {
