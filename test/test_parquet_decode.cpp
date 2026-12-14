@@ -137,15 +137,20 @@ void ReplaceAll(std::string& text, const std::string& from, const std::string& t
     }
 }
 
-// decode.oz with qdb_alloc and qdb_free renamed to the guarded heap of this test.
-std::string GuardedDecoderSource() {
-    auto source = NQdb::NKernel::ReadKernel("parquet", "decode.oz");
-    ReplaceAll(source, "qdb_alloc", "pq_test_alloc");
-    ReplaceAll(source, "qdb_free", "pq_test_free");
-    source.insert(source.find("(fun qdb_parquet_decompress"),
+// The decoder's files with qdb_alloc and qdb_free renamed to the guarded heap of this test.
+std::vector<std::string> GuardedDecoderSources() {
+    std::vector<std::string> sources;
+    for (const auto& name : NQdb::NKernel::ParquetDecoderFiles()) {
+        auto source = NQdb::NKernel::ReadKernel("parquet", name);
+        ReplaceAll(source, "qdb_alloc", "pq_test_alloc");
+        ReplaceAll(source, "qdb_free", "pq_test_free");
+        sources.push_back(std::move(source));
+    }
+    auto& decode = sources.front();
+    decode.insert(decode.find("(fun qdb_parquet_decompress"),
         "(fun pq_test_alloc ((var size i64)) -> <ptr i8> (attrs extern) (block))\n"
         "(fun pq_test_free ((var ptr <ptr i8>)) -> void (attrs extern) (block))\n");
-    return source;
+    return sources;
 }
 
 // The decoder JIT-compiled once per process, as the kernel pipeline compiles kernels.
@@ -167,7 +172,7 @@ const TDecoder& Decoder() {
         TDecoder result{
             .Runner = std::make_unique<NQumir::TLLVMRunner>(options, nullptr, &NQdb::TestTypes()),
         };
-        auto program = NQdb::NKernel::ParquetDecoderProgram(NQdb::TestTypes(), GuardedDecoderSource());
+        auto program = NQdb::NKernel::ParquetDecoderProgram(NQdb::TestTypes(), GuardedDecoderSources());
         if (!program) {
             throw std::runtime_error(program.error().ToString());
         }
@@ -291,9 +296,9 @@ private:
 
 TGuardedHeap DecoderHeap;
 
-// The host side of qdb_parquet_decompress: Arrow's codecs over libzstd and snappy.
+// The host side of qdb_parquet_decompress: Arrow's codec over libzstd. The
+// decoder decompresses SNAPPY itself.
 struct TCodecs {
-    std::unique_ptr<arrow::util::Codec> Snappy = arrow::util::Codec::Create(arrow::Compression::SNAPPY).ValueOrDie();
     std::unique_ptr<arrow::util::Codec> Zstd = arrow::util::Codec::Create(arrow::Compression::ZSTD).ValueOrDie();
 };
 
@@ -315,17 +320,10 @@ std::optional<int64_t> ThriftCodec(arrow::Compression::type codec) {
 extern "C" int64_t qdb_parquet_decompress(
     void* codecs, int64_t codec, const uint8_t* src, int64_t srcSize, uint8_t* dst, int64_t dstSize)
 {
-    auto* context = static_cast<TCodecs*>(codecs);
-    arrow::util::Codec* impl = nullptr;
-    if (codec == CodecSnappy) {
-        impl = context->Snappy.get();
-    } else if (codec == CodecZstd) {
-        impl = context->Zstd.get();
-    }
-    if (!impl || srcSize < 0 || dstSize < 0) {
+    if (codec != CodecZstd || srcSize < 0 || dstSize < 0) {
         return -1;
     }
-    auto produced = impl->Decompress(srcSize, src, dstSize, dst);
+    auto produced = static_cast<TCodecs*>(codecs)->Zstd->Decompress(srcSize, src, dstSize, dst);
     return produced.ok()
         ? *produced
         : -1;
@@ -1317,6 +1315,320 @@ TEST(ParquetDecodeAllocation, FailuresGiveTheAllocationCode) {
     }
     EXPECT_GT(failures, 0);
     EXPECT_EQ(DecoderHeap.DanglingAtFailure(), 0);
+}
+
+// A raw Snappy stream written element by element, and the bytes it decompresses to.
+class TSnappyWriter {
+public:
+    // A literal with its length in the tag (up to 60 bytes) or in 1 to 4 bytes after it.
+    TSnappyWriter& Literal(const std::string& bytes, size_t lengthBytes = 0) {
+        const uint64_t code = bytes.size() - 1;
+        if (lengthBytes == 0) {
+            Elements_.push_back(static_cast<char>(code << 2));
+        } else {
+            Elements_.push_back(static_cast<char>((59 + lengthBytes) << 2));
+            Elements_ += Le(code, lengthBytes);
+        }
+        Elements_ += bytes;
+        Output_ += bytes;
+        return *this;
+    }
+
+    // A copy of length bytes from offset bytes back with 1, 2 or 4 offset
+    // bytes: copy-1 takes lengths 4..11 and offsets below 2048, the others
+    // lengths 1..64.
+    TSnappyWriter& Copy(size_t offsetBytes, int64_t offset, int64_t length) {
+        if (offsetBytes == 1) {
+            Elements_.push_back(static_cast<char>(1 | ((length - 4) << 2) | ((offset >> 8) << 5)));
+            Elements_.push_back(static_cast<char>(offset));
+        } else {
+            Elements_.push_back(static_cast<char>((offsetBytes == 2 ? 2 : 3) | ((length - 1) << 2)));
+            Elements_ += Le(static_cast<uint64_t>(offset), offsetBytes);
+        }
+        for (int64_t i = 0; i < length; ++i) {
+            Output_.push_back(Output_[Output_.size() - static_cast<size_t>(offset)]);
+        }
+        return *this;
+    }
+
+    // Element bytes that do not change the output, for corrupt streams.
+    TSnappyWriter& Raw(const std::string& bytes) {
+        Elements_ += bytes;
+        return *this;
+    }
+
+    // The varint of the declared length, by default the output's, then the elements.
+    std::string Stream(std::optional<uint64_t> declared = std::nullopt) const {
+        std::string out;
+        for (uint64_t value = declared.value_or(Output_.size());; value >>= 7) {
+            out.push_back(static_cast<char>(value < 0x80 ? value : (value & 0x7f) | 0x80));
+            if (value < 0x80) {
+                break;
+            }
+        }
+        return out + Elements_;
+    }
+
+    const std::string& Output() const {
+        return Output_;
+    }
+
+private:
+    std::string Elements_;
+    std::string Output_;
+};
+
+// The snappy library's output for a stream that decompresses to exactly size bytes.
+std::optional<std::string> SnappyLibrary(const std::string& stream, size_t size) {
+    static const auto codec = arrow::util::Codec::Create(arrow::Compression::SNAPPY).ValueOrDie();
+    std::string out(size, '\0');
+    auto produced = codec->Decompress(static_cast<int64_t>(stream.size()),
+        reinterpret_cast<const uint8_t*>(stream.data()), static_cast<int64_t>(size),
+        reinterpret_cast<uint8_t*>(out.data()));
+    if (!produced.ok() || *produced != static_cast<int64_t>(size)) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+std::string SnappyCompress(const std::string& bytes) {
+    static const auto codec = arrow::util::Codec::Create(arrow::Compression::SNAPPY).ValueOrDie();
+    const auto* input = reinterpret_cast<const uint8_t*>(bytes.data());
+    const auto inputSize = static_cast<int64_t>(bytes.size());
+    std::string out(static_cast<size_t>(codec->MaxCompressedLen(inputSize, input)), '\0');
+    const int64_t size = codec->Compress(inputSize, input, static_cast<int64_t>(out.size()),
+        reinterpret_cast<uint8_t*>(out.data())).ValueOrDie();
+    out.resize(static_cast<size_t>(size));
+    return out;
+}
+
+// A SNAPPY data page of size / 8 INT64 values.
+std::string SnappyPage(const std::string& stream, size_t size) {
+    return EncodePage({.NumValues = static_cast<int64_t>(size / 8), .Body = stream,
+        .UncompressedSize = static_cast<int64_t>(size)});
+}
+
+struct TSnappyResult {
+    int64_t Status = 0;
+    std::string Values;
+};
+
+// Decodes rows INT64 values of a chunk of SNAPPY pages. The chunk's padding
+// ends at an inaccessible page, as do the decoder's page buffers.
+TSnappyResult DecodeSnappyChunk(const std::string& bytes, int64_t rows) {
+    TGuardedBuffer chunk(bytes.size() + Padding);
+    std::memcpy(chunk.Data(), bytes.data(), bytes.size());
+    TCodecs codecs;
+    TPqColumn column{
+        .Chunk = chunk.Data(),
+        .ChunkSize = static_cast<int64_t>(bytes.size()),
+        .Codec = CodecSnappy,
+        .Codecs = &codecs,
+        .Type = TypeInt64,
+        .MaxPageSize = MaxPageSize,
+    };
+    TSnappyResult result{.Values = std::string(static_cast<size_t>(rows * 8), '\0')};
+    std::vector<int32_t> offsets(static_cast<size_t>(rows + 1));
+    TPqOutput out{
+        .Data = reinterpret_cast<uint8_t*>(result.Values.data()),
+        .DataCap = rows * 8,
+        .Offsets = offsets.data(),
+    };
+    const auto& decoder = Decoder();
+    result.Status = decoder.Begin(&column);
+    if (result.Status == 0) {
+        result.Status = decoder.Decode(&column, &out, rows);
+    }
+    decoder.Release(&column);
+    EXPECT_EQ(DecoderHeap.Live(), 0);
+    return result;
+}
+
+// The stream of writer, padded to whole INT64 values, decodes as one SNAPPY
+// page to the writer's output, which the snappy library also gives.
+void ExpectSnappyDecodes(TSnappyWriter writer) {
+    if (const size_t tail = writer.Output().size() % 8; tail != 0) {
+        writer.Literal(std::string(8 - tail, 'p'));
+    }
+    const auto stream = writer.Stream();
+    const auto& output = writer.Output();
+    ASSERT_TRUE(SnappyLibrary(stream, output.size()) == output);
+    const auto result = DecodeSnappyChunk(SnappyPage(stream, output.size()), static_cast<int64_t>(output.size() / 8));
+    ASSERT_EQ(result.Status, 0);
+    EXPECT_TRUE(result.Values == output);
+}
+
+std::string RandomBytes(std::mt19937& random, size_t size) {
+    std::string out(size, '\0');
+    for (auto& c : out) {
+        c = static_cast<char>(random());
+    }
+    return out;
+}
+
+// Every length form of a literal: in the tag, and in 1 to 4 bytes after it,
+// also where a shorter form would do.
+TEST(ParquetDecodeSnappy, LiteralLengthForms) {
+    std::mt19937 random(23);
+    const std::vector<std::pair<size_t, size_t>> literals = {
+        {1, 0}, {7, 0}, {15, 0}, {16, 0}, {17, 0}, {59, 0}, {60, 0},
+        {61, 1}, {255, 1}, {256, 1}, {5, 1},
+        {257, 2}, {65535, 2}, {65536, 2}, {9, 2},
+        {65537, 3}, {100000, 3}, {1, 3},
+        {70000, 4}, {33, 4},
+    };
+    TSnappyWriter all;
+    for (const auto& [length, lengthBytes] : literals) {
+        SCOPED_TRACE("literal of " + std::to_string(length) + ", " + std::to_string(lengthBytes) + " length bytes");
+        const auto bytes = RandomBytes(random, length);
+        ExpectSnappyDecodes(TSnappyWriter().Literal(bytes, lengthBytes));
+        all.Literal(bytes, lengthBytes);
+    }
+    ExpectSnappyDecodes(all);
+}
+
+// Copies with 1, 2 and 4 offset bytes at their largest offsets and lengths,
+// and overlapping copies whose offset is below their length, down to runs
+// of one byte.
+TEST(ParquetDecodeSnappy, Copies) {
+    std::mt19937 random(29);
+    TSnappyWriter writer;
+    writer.Literal(RandomBytes(random, 70000), 3);
+    for (int64_t offset : {1, 2, 3, 7, 8, 15, 16, 17, 31, 255, 256, 2047}) {
+        for (int64_t length : {4, 7, 11}) {
+            writer.Copy(1, offset, length);
+        }
+        writer.Literal("x");
+    }
+    for (int64_t offset : {1, 2, 5, 8, 15, 16, 17, 40, 65535}) {
+        for (int64_t length : {1, 2, 15, 16, 17, 63, 64}) {
+            writer.Copy(2, offset, length);
+        }
+        writer.Literal(RandomBytes(random, 3));
+    }
+    for (int64_t offset : {1, 16, 65535, 65536, 70000}) {
+        for (int64_t length : {1, 16, 64}) {
+            writer.Copy(4, offset, length);
+        }
+    }
+    // A run of one byte, as a compressor writes a run of zeros.
+    writer.Literal(std::string(1, '\0'));
+    for (int i = 0; i < 100; ++i) {
+        writer.Copy(2, 1, 64);
+    }
+    // The whole output so far, from its first byte.
+    writer.Copy(4, static_cast<int64_t>(writer.Output().size()), 64);
+    ExpectSnappyDecodes(writer);
+}
+
+// An empty SNAPPY page, then one with a value.
+TEST(ParquetDecodeSnappy, EmptyPage) {
+    const std::string empty = EncodePage({.NumValues = 0, .Body = TSnappyWriter().Stream(), .UncompressedSize = 0});
+    const auto value = TSnappyWriter().Literal(Le(42, 8));
+    const auto result = DecodeSnappyChunk(empty + SnappyPage(value.Stream(), 8), 1);
+    ASSERT_EQ(result.Status, 0);
+    EXPECT_EQ(result.Values, Le(42, 8));
+}
+
+// Corrupt streams fail with the decompression code and touch nothing outside
+// the chunk and the page buffer; the snappy library rejects them too.
+TEST(ParquetDecodeSnappy, CorruptStreamsFail) {
+    const std::string eight = "01234567";
+    const auto full = TSnappyWriter().Literal(eight + eight);
+    const auto half = TSnappyWriter().Literal(eight);
+    // The varint 16, then the elements.
+    const std::string header = "\x10";
+    const std::vector<std::pair<std::string, std::string>> streams = {
+        {"truncated varint", "\x90"},
+        {"six-byte varint", std::string("\x90\x80\x80\x80\x80\x00", 6)},
+        {"declared length below the page", full.Stream(8)},
+        {"declared length above the page", full.Stream(24)},
+        {"declared length past 32 bits", full.Stream((uint64_t{1} << 32) + 16)},
+        {"output ends early", half.Stream(16)},
+        {"truncated literal", header + "\x3c" + "0123456789"},
+        {"truncated literal length", header + "\xf4" + "\x0f"},
+        {"literal past the page", TSnappyWriter(half).Raw("\x3c" + eight + eight).Stream(16)},
+        {"literal of 2^32 bytes", header + "\xfc\xff\xff\xff\xff" + eight + eight},
+        {"element after the full page", TSnappyWriter(full).Raw(std::string("\x00x", 2)).Stream()},
+        {"copy-1 offset 0", TSnappyWriter(half).Raw(std::string("\x11\x00", 2)).Stream(16)},
+        {"copy-2 offset 0", TSnappyWriter(half).Raw(std::string("\x1e\x00\x00", 3)).Stream(16)},
+        {"copy-4 offset 0", TSnappyWriter(half).Raw(std::string("\x1f\x00\x00\x00\x00", 5)).Stream(16)},
+        {"copy from before the output", TSnappyWriter(half).Raw(std::string("\x1e\x09\x00", 3)).Stream(16)},
+        {"copy-4 offset 2^32 - 1", TSnappyWriter(half).Raw("\x1f\xff\xff\xff\xff").Stream(16)},
+        {"copy past the page", TSnappyWriter(half).Raw(std::string("\x3e\x08\x00", 3)).Stream(16)},
+        {"truncated copy-1", TSnappyWriter(half).Raw("\x11").Stream(16)},
+        {"truncated copy-2", TSnappyWriter(half).Raw("\x1e\x08").Stream(16)},
+        {"truncated copy-4", TSnappyWriter(half).Raw(std::string("\x1f\x08\x00\x00", 4)).Stream(16)},
+    };
+    for (const auto& [name, stream] : streams) {
+        SCOPED_TRACE(name);
+        EXPECT_FALSE(SnappyLibrary(stream, 16).has_value());
+        EXPECT_EQ(DecodeSnappyChunk(SnappyPage(stream, 16), 2).Status, ErrorDecompress);
+    }
+    // The well-formed neighbours of the corrupt streams decode.
+    ExpectSnappyDecodes(full);
+    ExpectSnappyDecodes(TSnappyWriter(half).Copy(1, 8, 8));
+    ExpectSnappyDecodes(TSnappyWriter(half).Copy(2, 8, 8));
+    ExpectSnappyDecodes(TSnappyWriter(half).Copy(4, 8, 8));
+}
+
+// Bytes with repeats at every distance, as the snappy library compresses
+// them into copies with 1 and 2 offset bytes.
+std::string Repetitive(std::mt19937& random, size_t size) {
+    std::string out;
+    while (out.size() < size) {
+        if (out.size() < 16 || random() % 3 == 0) {
+            out += RandomBytes(random, 1 + random() % 40);
+            continue;
+        }
+        const size_t distances[] = {1 + random() % 4, 1 + random() % 20, 1 + random() % 2048, 1 + random() % 70000};
+        const size_t offset = std::min(distances[random() % 4], out.size());
+        for (size_t length = 1 + random() % 100; length > 0; --length) {
+            out.push_back(out[out.size() - offset]);
+        }
+    }
+    out.resize(size / 8 * 8);
+    return out;
+}
+
+// Streams of the snappy library decode to their input; after random byte
+// changes or a cut, they decode exactly when the library accepts them, to
+// what it gives, and fail with the decompression code otherwise.
+TEST(ParquetDecodeSnappy, MatchesTheSnappyLibrary) {
+    std::mt19937 random(31);
+    int64_t accepted = 0;
+    int64_t rejected = 0;
+    for (size_t size : {8, 64, 1000, 4096, 65536, 70000, 300000}) {
+        SCOPED_TRACE("size " + std::to_string(size));
+        const auto input = Repetitive(random, size);
+        const auto stream = SnappyCompress(input);
+        const auto rows = static_cast<int64_t>(input.size() / 8);
+        const auto clean = DecodeSnappyChunk(SnappyPage(stream, input.size()), rows);
+        ASSERT_EQ(clean.Status, 0);
+        ASSERT_TRUE(clean.Values == input);
+        for (int attempt = 0; attempt < 400; ++attempt) {
+            auto changed = stream;
+            if (attempt % 8 == 0) {
+                changed.resize(random() % changed.size());
+            } else {
+                for (int flips = 1 + random() % 3; flips > 0; --flips) {
+                    changed[random() % changed.size()] = static_cast<char>(random());
+                }
+            }
+            const auto expected = SnappyLibrary(changed, input.size());
+            const auto result = DecodeSnappyChunk(SnappyPage(changed, input.size()), rows);
+            if (expected) {
+                ++accepted;
+                ASSERT_EQ(result.Status, 0) << attempt;
+                ASSERT_TRUE(result.Values == *expected) << attempt;
+            } else {
+                ++rejected;
+                ASSERT_EQ(result.Status, ErrorDecompress) << attempt;
+            }
+        }
+    }
+    EXPECT_GT(accepted, 0);
+    EXPECT_GT(rejected, 0);
 }
 
 // Set by --files=: Parquet files and directories of them, separated by ':'.

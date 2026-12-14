@@ -13,16 +13,20 @@
 
 namespace NQdb::NKernel {
 
-// The Parquet column-chunk decoder of kernel/parquet/decode.oz. Native execution
-// reads Parquet with Arrow; the browser runs the decoder as a static wasm module
-// (service/parquet_reader), and test_parquet_decode compares it with Arrow.
+// The Parquet column-chunk decoder of kernel/parquet: decode.oz and the Snappy
+// decompressor it calls. Native execution reads Parquet with Arrow; the browser
+// runs the decoder as a static wasm module (service/parquet_reader), and
+// test_parquet_decode compares it with Arrow.
 
 const std::vector<std::string>& ParquetDecoderEntrypoints();
 
-// The text of decode.oz (ReadKernel("parquet", "decode.oz")) as one program.
+// The decoder's files in kernel/parquet.
+const std::vector<std::string>& ParquetDecoderFiles();
+
+// The texts of the decoder's files (ReadKernel("parquet", name)) as one program.
 std::expected<NQumir::NAst::TExprPtr, NQumir::TError> ParquetDecoderProgram(
     NQumir::NAst::TTypeFactory& types,
-    const std::string& source);
+    const std::vector<std::string>& sources);
 
 // The decoder as a wasm32 or wasm64 object (wasmBits 32 or 64), compiled as wasm kernels are.
 std::expected<std::string, NQumir::TError> CompileParquetDecoderWasm(

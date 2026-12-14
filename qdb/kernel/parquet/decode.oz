@@ -2,9 +2,10 @@
   ;; Parquet column-chunk decoder. The host reads the bytes of one column
   ;; chunk (its pages, from the first page header to the end of the chunk)
   ;; and describes the column from the footer; this library walks the pages
-  ;; and writes the values of consecutive rows into column buffers. Its one
-  ;; host primitive, qdb_parquet_decompress, lets the same code serve native
-  ;; execution and the browser.
+  ;; and writes the values of consecutive rows into column buffers. SNAPPY
+  ;; pages are decompressed by snappy.oz; the one host primitive,
+  ;; qdb_parquet_decompress, decompresses the other codecs, so the same code
+  ;; serves native execution and the browser.
   ;;
   ;; Entry points, at the end of this file:
   ;;   pq_begin_chunk  resets the walking state for a new column chunk;
@@ -604,8 +605,11 @@
         (block (= dst (call pq_reserve_dict col size)))
         (block (= dst (call pq_reserve_page col size))))
       (if (== (cast dst i64) 0) (block (return -6)))
-      (var produced = (call qdb_parquet_decompress (field col Codecs) (field col Codec)
-                        src stored dst size))
+      ;; codec 1 is SNAPPY
+      (var produced = (if (== (field col Codec) 1)
+                        (call pq_snappy src stored dst size)
+                        (call qdb_parquet_decompress (field col Codecs) (field col Codec)
+                          src stored dst size)))
       (if (!= produced size) (block (return -3)))
       (field_assign body Base dst)
       (return 0)))

@@ -5,6 +5,8 @@
 
 #include <qumir/runner/runner_llvm.h>
 
+#include <algorithm>
+#include <iterator>
 #include <utility>
 
 namespace NQdb::NKernel {
@@ -14,15 +16,24 @@ const std::vector<std::string>& ParquetDecoderEntrypoints() {
     return entrypoints;
 }
 
+const std::vector<std::string>& ParquetDecoderFiles() {
+    static const std::vector<std::string> files = {"decode.oz", "snappy.oz"};
+    return files;
+}
+
 std::expected<NQumir::NAst::TExprPtr, NQumir::TError> ParquetDecoderProgram(
     NQumir::NAst::TTypeFactory& types,
-    const std::string& source)
+    const std::vector<std::string>& sources)
 {
-    auto library = ParseFunctionLibrary(types, source, false);
-    if (!library) {
-        return std::unexpected(std::move(library.error()));
+    std::vector<NQumir::NAst::TExprPtr> program;
+    for (const auto& source : sources) {
+        auto library = ParseFunctionLibrary(types, source, false);
+        if (!library) {
+            return std::unexpected(std::move(library.error()));
+        }
+        std::ranges::move(*library, std::back_inserter(program));
     }
-    return NQumir::MakeIntrusive<NQumir::NAst::TBlockExpr>(NQumir::TLocation{}, std::move(*library));
+    return NQumir::MakeIntrusive<NQumir::NAst::TBlockExpr>(NQumir::TLocation{}, std::move(program));
 }
 
 std::expected<std::string, NQumir::TError> CompileParquetDecoderWasm(
@@ -30,7 +41,11 @@ std::expected<std::string, NQumir::TError> CompileParquetDecoderWasm(
     std::shared_ptr<const TModuleBase> base,
     int wasmBits)
 {
-    auto program = ParquetDecoderProgram(types, ReadKernel("parquet", "decode.oz"));
+    std::vector<std::string> sources;
+    for (const auto& name : ParquetDecoderFiles()) {
+        sources.push_back(ReadKernel("parquet", name));
+    }
+    auto program = ParquetDecoderProgram(types, sources);
     if (!program) {
         return std::unexpected(std::move(program.error()));
     }

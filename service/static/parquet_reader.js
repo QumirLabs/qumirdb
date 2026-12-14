@@ -10,8 +10,9 @@ const PhysicalTypes = [
   'BOOLEAN', 'INT32', 'INT64', 'INT96', 'FLOAT', 'DOUBLE', 'BYTE_ARRAY', 'FIXED_LEN_BYTE_ARRAY',
 ];
 const Codecs = ['UNCOMPRESSED', 'SNAPPY', 'GZIP', 'LZO', 'BROTLI', 'LZ4', 'ZSTD', 'LZ4_RAW'];
-// The decoder reads uncompressed pages itself; the module decompresses ZSTD.
-const ModuleCodecs = new Set(['UNCOMPRESSED', 'ZSTD']);
+// The decoder reads uncompressed and SNAPPY pages itself; the module's C code
+// decompresses ZSTD.
+const ModuleCodecs = new Set(['UNCOMPRESSED', 'SNAPPY', 'ZSTD']);
 
 // The decoder reads whole 8- and 16-byte words past the end of a chunk.
 const ChunkPadding = 64;
