@@ -6,7 +6,7 @@ import { parquetReaderFor, parquetReaderUnavailable } from './parquet_reader.js'
 self.onmessage = async event => {
   const message = event.data || {};
   if (message.type === 'probe') {
-    self.postMessage({ type: 'reader-status', reason: await parquetReaderUnavailable() });
+    self.postMessage({ type: 'reader-status', reason: await parquetReaderUnavailable(message.bits === 32 ? 4 : 8) });
     return;
   }
   if (message.type !== 'run') {
@@ -131,6 +131,12 @@ async function* readBrowserSourceBatches(dataset, files, fallbacks, stage, onPro
     files.set(fileName, openOpfsFile(dataset.id, fileName));
   }
   const file = await files.get(fileName);
+  const onFallback = (column, cause) => {
+    fallbacks.set(cause, (fallbacks.get(cause) || new Set()).add(column));
+  };
+  if (file.busy) {
+    onFallback(fileName, 'file is open for writing');
+  }
   // The reader module needs reads into wasm memory (readInto).
   const reader = file.readInto ? await parquetReaderFor(runtime) : null;
   for await (const batch of readParquetWasmColumnBatches(file, stage.columns, {
@@ -138,9 +144,7 @@ async function* readBrowserSourceBatches(dataset, files, fallbacks, stage, onPro
     arena: runtime.shared.arena,
     layout: runtime.layout,
     reader,
-    onFallback(column, cause) {
-      fallbacks.set(cause, (fallbacks.get(cause) || new Set()).add(column));
-    },
+    onFallback,
   })) {
     yield batch;
   }

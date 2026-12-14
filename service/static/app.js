@@ -3030,7 +3030,7 @@ function initParquetReaderWarning() {
         `This browser reads Parquet through the slower JavaScript path (${event.data.reason}).`);
     }
   });
-  worker.postMessage({ type: 'probe' });
+  worker.postMessage({ type: 'probe', bits: effectiveWasmBits() });
 }
 
 // Each cause is shown once per page session.
@@ -3039,12 +3039,13 @@ function showParquetFallbacks(fallbacks) {
   for (const { cause, columns } of fallbacks || []) {
     if (!shownParquetCauses.has(cause)) {
       shownParquetCauses.add(cause);
-      items.push(...columns.map(column => `${column} (${cause})`));
+      const more = columns.length > 5 ? ` and ${columns.length - 5} more` : '';
+      items.push(`${columns.slice(0, 5).join(', ')}${more} (${cause})`);
     }
   }
   if (items.length > 0) {
     showParquetWarning(
-      `Some columns were read through the slower JavaScript path: ${items.join(', ')}.`);
+      `Some columns were read through the slower JavaScript path: ${items.join('; ')}.`);
   }
 }
 
