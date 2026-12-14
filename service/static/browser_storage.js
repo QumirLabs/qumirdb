@@ -238,6 +238,31 @@ export async function deleteBrowserDataset(datasetId) {
   }
 }
 
+// Removes OPFS dataset directories that have no metadata, left by a delete
+// that gave up on a locked file. A directory locked by another tab is skipped.
+// Call it before this tab can start a download: a download writes its files
+// before it saves the metadata, so the directory looks orphaned meanwhile. The
+// same window in another tab, between its last file and its metadata, remains.
+export async function sweepOrphanOpfsDatasets(knownIds) {
+  const root = await datasetsDir(false).catch(() => null);
+  if (!root) {
+    return;
+  }
+  const names = [];
+  for await (const [name, entry] of root.entries()) {
+    if (entry.kind === 'directory' && !knownIds.has(name)) {
+      names.push(name);
+    }
+  }
+  for (const name of names) {
+    try {
+      await root.removeEntry(name, { recursive: true });
+    } catch {
+      // Locked by another tab, or already gone; the next page load retries.
+    }
+  }
+}
+
 export async function createBrowserDataset(name) {
   const id = crypto.randomUUID();
   const dataset = {

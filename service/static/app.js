@@ -12,6 +12,7 @@ import {
   listBrowserDatasets,
   removeFileFromBrowserDataset,
   renameBrowserDataset,
+  sweepOrphanOpfsDatasets,
   writeOpfsFileStream,
   writeOpfsStoredFile,
   getWorkspaceState,
@@ -1175,6 +1176,10 @@ function folderRunState(queries) {
 async function initDatasets() {
   serverDatasets = await loadServerDatasets();
   browserDatasets = await loadBrowserDatasets();
+  // Not browserDatasets: a failed metadata read gives [] there and would sweep everything.
+  await listBrowserDatasets()
+    .then(list => sweepOrphanOpfsDatasets(new Set(list.map(item => item.id))))
+    .catch(() => {});
   ensureActiveDataset();
   renderQueries();
 
