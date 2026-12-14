@@ -3,7 +3,6 @@
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/lib.h>
 #include <qdb/kernel/query_modules.h>
-#include <qdb/modules/qumirdb_runtime.h>
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>
@@ -25,9 +24,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -35,6 +35,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "test_types.h"
@@ -68,8 +69,10 @@ struct TPqColumn {
     void* Codecs;
     int64_t Type;
     int64_t MaxDef;
+    int64_t MaxPageSize;
     int64_t Kind;
     int64_t Width;
+    int64_t Status;
     int64_t Pos;
     int64_t PageLeft;
     int64_t Encoding;
@@ -104,11 +107,15 @@ struct TPqOutput {
 
 static_assert(sizeof(TPqBytes) == 4 * 8);
 static_assert(sizeof(TPqRle) == 8 * 8);
-static_assert(sizeof(TPqColumn) == 45 * 8);
+static_assert(sizeof(TPqColumn) == 47 * 8);
 static_assert(sizeof(TPqOutput) == 7 * 8);
 
 // The decoder reads whole 8- and 16-byte words past the end of a chunk.
 constexpr int64_t Padding = 64;
+
+// About four times the largest page of the TPC-H, TPC-DS and writer files checked
+// (4.4 MB, a DuckDB string page); Arrow, parquet-mr and DuckDB aim at 1 MiB pages.
+constexpr int64_t MaxPageSize = 16 << 20;
 
 // parquet.thrift CompressionCodec.
 constexpr int64_t CodecUncompressed = 0;
@@ -121,20 +128,36 @@ constexpr int64_t ErrorUnsupported = -2;
 constexpr int64_t ErrorDecompress = -3;
 constexpr int64_t ErrorDictionaryIndex = -4;
 constexpr int64_t ErrorChunkEnded = -5;
+constexpr int64_t ErrorAllocation = -6;
+
+constexpr int64_t TypeInt64 = 2;
+constexpr int64_t TypeByteArray = 6;
 
 const std::vector<std::string> Entrypoints = {"pq_begin_chunk", "pq_decode", "pq_release"};
 
-// The statements of decode.oz, type declarations first as in a source file.
-NQumir::NAst::TExprPtr DecoderProgram() {
-    auto library = NQdb::NKernel::ParseFunctionLibrary(
-        NQdb::TestTypes(), NQdb::NKernel::ReadKernel("parquet", "decode.oz"), false);
+NQumir::NAst::TExprPtr DecoderProgram(const std::string& source) {
+    auto library = NQdb::NKernel::ParseFunctionLibrary(NQdb::TestTypes(), source, false);
     if (!library) {
         throw std::runtime_error(library.error().ToString());
     }
-    std::stable_partition(library->begin(), library->end(), [](const auto& stmt) {
-        return static_cast<bool>(NQumir::NAst::TMaybeNode<NQumir::NAst::TTypeDeclStmt>(stmt));
-    });
     return NQumir::MakeIntrusive<NQumir::NAst::TBlockExpr>(NQumir::TLocation{}, std::move(*library));
+}
+
+void ReplaceAll(std::string& text, const std::string& from, const std::string& to) {
+    for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) {
+        text.replace(at, from.size(), to);
+    }
+}
+
+// decode.oz with qdb_alloc and qdb_free renamed to the guarded heap of this test.
+std::string GuardedDecoderSource() {
+    auto source = NQdb::NKernel::ReadKernel("parquet", "decode.oz");
+    ReplaceAll(source, "qdb_alloc", "pq_test_alloc");
+    ReplaceAll(source, "qdb_free", "pq_test_free");
+    source.insert(source.find("(fun qdb_parquet_decompress"),
+        "(fun pq_test_alloc ((var size i64)) -> <ptr i8> (attrs extern) (block))\n"
+        "(fun pq_test_free ((var ptr <ptr i8>)) -> void (attrs extern) (block))\n");
+    return source;
 }
 
 // The decoder JIT-compiled once per process, as the kernel pipeline compiles kernels.
@@ -157,7 +180,8 @@ const TDecoder& Decoder() {
             .Runner = std::make_unique<NQumir::TLLVMRunner>(options, nullptr, &NQdb::TestTypes()),
         };
         NQdb::NKernel::TQueryModules modules(NQdb::TestTypes(), NQdb::TestModuleBase());
-        auto entries = NQdb::CompileKernelAst(*result.Runner, modules, {.Ast = DecoderProgram()}, Entrypoints);
+        auto entries = NQdb::CompileKernelAst(
+            *result.Runner, modules, {.Ast = DecoderProgram(GuardedDecoderSource())}, Entrypoints);
         if (!entries) {
             throw std::runtime_error(entries.error().what());
         }
@@ -168,6 +192,112 @@ const TDecoder& Decoder() {
     }();
     return decoder;
 }
+
+// The decoder's allocator in this test. Every block ends at an inaccessible
+// page and freed blocks stay inaccessible for a while, so an access outside the
+// live blocks crashes; a chosen allocation can fail.
+class TGuardedHeap {
+public:
+    void* Allocate(int64_t size) {
+        if (size < 0) {
+            return nullptr;
+        }
+        if (FailIn_ > 0 && --FailIn_ == 0) {
+            CheckColumnAtFailure();
+            return nullptr;
+        }
+        const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        // 8-byte aligned, like the browser's qdb_alloc.
+        const size_t used = (static_cast<size_t>(size) + 7) / 8 * 8;
+        const size_t mapped = (used + page - 1) / page * page + page;
+        auto* base = static_cast<uint8_t*>(
+            mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0));
+        if (base == MAP_FAILED || mprotect(base + mapped - page, page, PROT_NONE) != 0) {
+            ADD_FAILURE() << "cannot map a guarded block of " << size << " bytes";
+            return nullptr;
+        }
+        uint8_t* data = base + mapped - page - used;
+        Blocks_[data] = TBlock{.Base = base, .Mapped = mapped, .Size = size};
+        LiveBytes_ += size;
+        PeakBytes_ = std::max(PeakBytes_, LiveBytes_);
+        return data;
+    }
+
+    void Free(void* ptr) {
+        if (!ptr) {
+            return;
+        }
+        const auto block = Blocks_.find(ptr);
+        if (block == Blocks_.end()) {
+            ADD_FAILURE() << "free of a block that is not live";
+            return;
+        }
+        // Fresh inaccessible pages replace the block and return its memory.
+        const TBlock freed = block->second;
+        Blocks_.erase(block);
+        LiveBytes_ -= freed.Size;
+        if (mmap(freed.Base, freed.Mapped, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED) {
+            ADD_FAILURE() << "cannot unmap a freed block";
+        }
+        // A bounded quarantine keeps the process under the mapping count limit.
+        Freed_.push_back(freed);
+        if (Freed_.size() > 256) {
+            munmap(Freed_.front().Base, Freed_.front().Mapped);
+            Freed_.pop_front();
+        }
+    }
+
+    int64_t Live() const {
+        return static_cast<int64_t>(Blocks_.size());
+    }
+
+    int64_t PeakBytes() const {
+        return PeakBytes_;
+    }
+
+    void ResetPeak() {
+        PeakBytes_ = LiveBytes_;
+    }
+
+    // The n-th allocation from now fails. At that call every buffer the column
+    // owns must be live: the browser's qdb_alloc throws there, and the host may
+    // call pq_release next.
+    void FailIn(int64_t n, const TPqColumn* column) {
+        FailIn_ = n;
+        Column_ = column;
+    }
+
+    int64_t DanglingAtFailure() const {
+        return DanglingAtFailure_;
+    }
+
+private:
+    struct TBlock {
+        uint8_t* Base = nullptr;
+        size_t Mapped = 0;
+        int64_t Size = 0;
+    };
+
+    void CheckColumnAtFailure() {
+        const std::array<const void*, 5> buffers = {
+            Column_->PageBuf, Column_->DictBuf, Column_->EntryBuf, Column_->LevelBuf, Column_->IndexBuf};
+        for (const void* buffer : buffers) {
+            if (buffer && !Blocks_.contains(buffer)) {
+                ++DanglingAtFailure_;
+            }
+        }
+    }
+
+    std::unordered_map<const void*, TBlock> Blocks_;
+    std::deque<TBlock> Freed_;
+    int64_t LiveBytes_ = 0;
+    int64_t PeakBytes_ = 0;
+    int64_t FailIn_ = 0;
+    const TPqColumn* Column_ = nullptr;
+    int64_t DanglingAtFailure_ = 0;
+};
+
+TGuardedHeap DecoderHeap;
 
 // The host side of qdb_parquet_decompress: Arrow's codecs over libzstd and snappy.
 struct TCodecs {
@@ -207,6 +337,16 @@ extern "C" int64_t qdb_parquet_decompress(
     return produced.ok()
         ? *produced
         : -1;
+}
+
+extern "C" void* pq_test_alloc(int64_t size)
+{
+    return DecoderHeap.Allocate(size);
+}
+
+extern "C" void pq_test_free(void* ptr)
+{
+    DecoderHeap.Free(ptr);
 }
 
 namespace {
@@ -318,10 +458,11 @@ struct TChunkResult {
     std::string FirstMismatch;
 };
 
-// Decodes rows of a chunk batchRows at a time and compares every row with expected.
+// Decodes rows of a chunk batchRows at a time and compares every row with
+// expected; the failAt-th allocation of the decoder fails when it is not 0.
 TChunkResult DecodeAndCompare(
     const std::vector<uint8_t>& chunk, TCodecs& codecs, int64_t codec, int64_t physicalType, int64_t maxDef,
-    const TExpectedChunk& expected, int64_t batchRows)
+    const TExpectedChunk& expected, int64_t batchRows, int64_t failAt = 0)
 {
     const auto& decoder = Decoder();
     TPqColumn column{};
@@ -331,6 +472,8 @@ TChunkResult DecodeAndCompare(
     column.Codecs = &codecs;
     column.Type = physicalType;
     column.MaxDef = maxDef;
+    column.MaxPageSize = MaxPageSize;
+    DecoderHeap.FailIn(failAt, &column);
     TChunkResult result;
     result.Status = decoder.Begin(&column);
     TPqOutput out{};
@@ -398,9 +541,11 @@ TChunkResult DecodeAndCompare(
         }
     }
     if (column.Kind == 3) {
-        qdb_free(out.Data);
+        DecoderHeap.Free(out.Data);
     }
     decoder.Release(&column);
+    DecoderHeap.FailIn(0, nullptr);
+    EXPECT_EQ(DecoderHeap.Live(), 0);
     return result;
 }
 
@@ -641,7 +786,8 @@ TEST_P(ParquetDecode, MatchesParquetCpp) {
     std::filesystem::remove(path);
 }
 
-std::vector<TCase> Cases() {
+// Data page v1 and v2, every codec of the test, dictionary and PLAIN.
+std::vector<TCase> Layouts() {
     using V = parquet::ParquetDataPageVersion;
     std::vector<TCase> cases;
     for (auto version : {V::V1, V::V2}) {
@@ -656,6 +802,11 @@ std::vector<TCase> Cases() {
             }
         }
     }
+    return cases;
+}
+
+std::vector<TCase> Cases() {
+    auto cases = Layouts();
     // One page per chunk, one row group, and large dictionaries.
     cases.push_back({"single_page", TWriteOptions{
         .RowGroupRows = 1 << 20, .PageBytes = 1 << 20, .DictionaryPageBytes = 1 << 20}});
@@ -791,44 +942,89 @@ std::string Le(uint64_t value, size_t bytes) {
     return out;
 }
 
+// A hand-made chunk and output buffers for batches of up to `rows` rows. The
+// destructor releases the column and checks that no decoder block is left.
+class THandChunk {
+public:
+    THandChunk(const std::string& bytes, int64_t type, int64_t maxDef, int64_t rows, int64_t codec,
+        int64_t maxPageSize)
+        : Chunk_(bytes.begin(), bytes.end())
+        , Data_(static_cast<size_t>(rows * 8))
+        , Offsets_(static_cast<size_t>(rows + 1))
+        , Mask_(static_cast<size_t>((rows + 7) / 8))
+    {
+        Chunk_.resize(Chunk_.size() + Padding);
+        Column_ = TPqColumn{
+            .Chunk = Chunk_.data(),
+            .ChunkSize = static_cast<int64_t>(bytes.size()),
+            .Codec = codec,
+            .Codecs = &Codecs_,
+            .Type = type,
+            .MaxDef = maxDef,
+            .MaxPageSize = maxPageSize,
+        };
+        Out_ = TPqOutput{
+            .Data = type == TypeByteArray ? nullptr : Data_.data(),
+            .DataCap = type == TypeByteArray ? 0 : static_cast<int64_t>(Data_.size()),
+            .Offsets = Offsets_.data(),
+            .Mask = Mask_.data(),
+        };
+    }
+
+    ~THandChunk() {
+        if (Column_.Type == TypeByteArray) {
+            DecoderHeap.Free(Out_.Data);
+        }
+        Decoder().Release(&Column_);
+        EXPECT_EQ(DecoderHeap.Live(), 0);
+    }
+
+    THandChunk(const THandChunk&) = delete;
+    THandChunk& operator=(const THandChunk&) = delete;
+
+    int64_t Begin() {
+        return Decoder().Begin(&Column_);
+    }
+
+    // Decodes the next `rows` rows into the start of the buffers.
+    int64_t Decode(int64_t rows) {
+        Out_.DataSize = 0;
+        Out_.NullCount = 0;
+        Out_.Row = 0;
+        return Decoder().Decode(&Column_, &Out_, rows);
+    }
+
+private:
+    std::vector<uint8_t> Chunk_;
+    std::vector<uint8_t> Data_;
+    std::vector<int32_t> Offsets_;
+    std::vector<uint8_t> Mask_;
+    TCodecs Codecs_;
+    TPqColumn Column_{};
+    TPqOutput Out_{};
+};
+
 // Decodes `rows` rows of a hand-made chunk; returns the status of the first failing call.
 int64_t DecodeChunk(const std::string& bytes, int64_t type, int64_t maxDef, int64_t rows,
-    int64_t codec = CodecUncompressed)
+    int64_t codec = CodecUncompressed, int64_t maxPageSize = MaxPageSize)
 {
-    const auto& decoder = Decoder();
-    std::vector<uint8_t> chunk(bytes.begin(), bytes.end());
-    chunk.resize(chunk.size() + Padding);
-    TCodecs codecs;
-    TPqColumn column{
-        .Chunk = chunk.data(),
-        .ChunkSize = static_cast<int64_t>(bytes.size()),
-        .Codec = codec,
-        .Codecs = &codecs,
-        .Type = type,
-        .MaxDef = maxDef,
-    };
-    std::vector<uint8_t> data(static_cast<size_t>(rows * 8));
-    std::vector<int32_t> offsets(static_cast<size_t>(rows + 1));
-    std::vector<uint8_t> mask(static_cast<size_t>((rows + 7) / 8));
-    TPqOutput out{
-        .Data = type == 6 ? nullptr : data.data(),
-        .DataCap = type == 6 ? 0 : static_cast<int64_t>(data.size()),
-        .Offsets = offsets.data(),
-        .Mask = mask.data(),
-    };
-    int64_t status = decoder.Begin(&column);
-    if (status == 0) {
-        status = decoder.Decode(&column, &out, rows);
-    }
-    if (type == 6) {
-        qdb_free(out.Data);
-    }
-    decoder.Release(&column);
-    return status;
+    THandChunk chunk(bytes, type, maxDef, rows, codec, maxPageSize);
+    const int64_t status = chunk.Begin();
+    return status != 0
+        ? status
+        : chunk.Decode(rows);
 }
 
-constexpr int64_t TypeInt64 = 2;
-constexpr int64_t TypeByteArray = 6;
+std::string Zstd(const std::string& bytes) {
+    auto codec = arrow::util::Codec::Create(arrow::Compression::ZSTD).ValueOrDie();
+    const auto* input = reinterpret_cast<const uint8_t*>(bytes.data());
+    const auto inputSize = static_cast<int64_t>(bytes.size());
+    std::string out(static_cast<size_t>(codec->MaxCompressedLen(inputSize, input)), '\0');
+    const int64_t size = codec->Compress(inputSize, input, static_cast<int64_t>(out.size()),
+        reinterpret_cast<uint8_t*>(out.data())).ValueOrDie();
+    out.resize(static_cast<size_t>(size));
+    return out;
+}
 
 std::string Int64Values(int64_t count) {
     std::string out;
@@ -846,6 +1042,9 @@ TEST(ParquetDecodeCorrupt, HandMadePagesAreValid) {
     const std::string indices = std::string("\x01\x08\x01", 3);
     EXPECT_EQ(DecodeChunk(dictionary + EncodePage({.NumValues = 4, .Encoding = EncodingRleDictionary,
         .Body = indices}), TypeInt64, 0, 4), 0);
+    // Definition levels of width 2 for MaxDef 2: a run of four 2s.
+    EXPECT_EQ(DecodeChunk(EncodePage({.NumValues = 4, .Body = Le(2, 4) + "\x08\x02" + Int64Values(4)}),
+        TypeInt64, 2, 4), 0);
 }
 
 TEST(ParquetDecodeCorrupt, DictionaryIndexOutOfRange) {
@@ -900,6 +1099,68 @@ TEST(ParquetDecodeCorrupt, HugeDeclaredSizes) {
         TypeInt64, 1, 4), ErrorCorrupt);
 }
 
+// What parquet-cpp rejects as malformed.
+TEST(ParquetDecodeCorrupt, MalformedLikeParquetCpp) {
+    // A definition level above MaxDef: a run of four 3s for MaxDef 2.
+    EXPECT_EQ(DecodeChunk(EncodePage({.NumValues = 4, .Body = Le(2, 4) + "\x08\x03" + Int64Values(4)}),
+        TypeInt64, 2, 4), ErrorCorrupt);
+    // A second dictionary page.
+    const std::string dictionary = EncodePage({.Type = PageDictionary, .NumValues = 2, .Body = Int64Values(2)});
+    EXPECT_EQ(DecodeChunk(dictionary + dictionary + EncodePage({.NumValues = 4, .Encoding = EncodingRleDictionary,
+        .Body = std::string("\x01\x08\x01", 3)}), TypeInt64, 0, 4), ErrorCorrupt);
+}
+
+// A small zstd chunk that declares a large page is refused before the decoder
+// allocates for it.
+TEST(ParquetDecodeCorrupt, PageLargerThanTheLimit) {
+    // 2^21 empty strings: an 8 MiB dictionary page and a 16 MiB entry table.
+    const int64_t count = int64_t{1} << 21;
+    const std::string chunk = EncodePage({.Type = PageDictionary, .NumValues = count,
+            .Body = Zstd(std::string(static_cast<size_t>(count * 4), '\0')), .UncompressedSize = count * 4})
+        + EncodePage({.NumValues = 1, .Encoding = EncodingRleDictionary,
+            .Body = Zstd(std::string("\x01\x02\x00", 3)), .UncompressedSize = 3});
+    EXPECT_LT(chunk.size(), 4096u);
+    DecoderHeap.ResetPeak();
+    EXPECT_EQ(DecodeChunk(chunk, TypeByteArray, 0, 1, CodecZstd, 1 << 20), ErrorCorrupt);
+    EXPECT_LT(DecoderHeap.PeakBytes(), 1 << 20);
+    // Under a larger limit the same chunk decodes and holds both tables.
+    DecoderHeap.ResetPeak();
+    EXPECT_EQ(DecodeChunk(chunk, TypeByteArray, 0, 1, CodecZstd, 16 << 20), 0);
+    EXPECT_GE(DecoderHeap.PeakBytes(), count * 12);
+    // A garbage page that declares 2^31 - 1 bytes.
+    DecoderHeap.ResetPeak();
+    EXPECT_EQ(DecodeChunk(EncodePage({.NumValues = 4, .Body = "garbage!", .UncompressedSize = 2147483647}),
+        TypeInt64, 0, 4, CodecZstd), ErrorCorrupt);
+    EXPECT_LT(DecoderHeap.PeakBytes(), 1 << 20);
+}
+
+// An error ends the chunk: later calls return it and touch no page state.
+TEST(ParquetDecodeErrors, ErrorEndsTheChunk) {
+    const std::string page = EncodePage({.NumValues = 4, .Body = Int64Values(4)});
+    const std::string delta = EncodePage({.NumValues = 4, .Encoding = EncodingDeltaBinaryPacked,
+        .Body = Int64Values(4)});
+    THandChunk chunk(page + delta + page, TypeInt64, 0, 4, CodecUncompressed, MaxPageSize);
+    ASSERT_EQ(chunk.Begin(), 0);
+    EXPECT_EQ(chunk.Decode(4), 0);
+    EXPECT_EQ(chunk.Decode(4), ErrorUnsupported);
+    EXPECT_EQ(chunk.Decode(4), ErrorUnsupported);
+}
+
+// A failed second dictionary page left Dict pointing into the freed first one.
+TEST(ParquetDecodeErrors, FailedDictionaryLeavesNoDanglingDictionary) {
+    const std::string dictionary = EncodePage({.Type = PageDictionary, .NumValues = 2,
+        .Body = Zstd(Int64Values(2)), .UncompressedSize = 16});
+    const std::string data = EncodePage({.NumValues = 4, .Encoding = EncodingRleDictionary,
+        .Body = Zstd(std::string("\x01\x08\x01", 3)), .UncompressedSize = 3});
+    const std::string garbage = EncodePage({.Type = PageDictionary, .NumValues = 2, .Body = "garbage!",
+        .UncompressedSize = 4096});
+    THandChunk chunk(dictionary + data + garbage + data, TypeInt64, 0, 4, CodecZstd, MaxPageSize);
+    ASSERT_EQ(chunk.Begin(), 0);
+    EXPECT_EQ(chunk.Decode(4), 0);
+    EXPECT_EQ(chunk.Decode(4), ErrorCorrupt);
+    EXPECT_EQ(chunk.Decode(4), ErrorCorrupt);
+}
+
 TEST(ParquetDecodeCorrupt, ShortChunkAndBadPages) {
     const std::string page = EncodePage({.NumValues = 4, .Body = Int64Values(4)});
     EXPECT_EQ(DecodeChunk(page, TypeInt64, 0, 5), ErrorChunkEnded);
@@ -943,63 +1204,127 @@ private:
     uint8_t* Data_ = nullptr;
 };
 
-// Random byte changes of real uncompressed chunks: every decode ends with 0 or
-// an error code, and nothing is read past the padding or written past the rows.
+// A file of every layout with small pages, and its chunks in row group 0.
+struct TLayoutFile {
+    std::string Path;
+    std::unique_ptr<parquet::ParquetFileReader> File;
+    int64_t Codec = 0;
+};
+
+TLayoutFile WriteLayout(const TCase& layout, const arrow::Table& table) {
+    auto options = layout.Options;
+    options.RowGroupRows = table.num_rows();
+    options.PageBytes = 512;
+    options.DictionaryPageBytes = 2048;
+    TLayoutFile result{.Path = TempPath("layout_" + layout.Name), .Codec = *ThriftCodec(options.Codec)};
+    Write(result.Path, table, options);
+    result.File = parquet::ParquetFileReader::OpenFile(result.Path);
+    return result;
+}
+
+// Random byte changes of the chunks of every layout, decoded in random batches:
+// every call ends with 0 or an error code that later calls repeat, nothing is
+// read or written outside the chunk's padding, the rows' buffers and the
+// decoder's live blocks, and pq_release leaves no block behind.
 TEST(ParquetDecodeCorrupt, MutatedChunksStayInBounds) {
     auto table = MakeTable(600, 11);
-    const auto path = TempPath("mutated");
-    Write(path, *table, TWriteOptions{.Codec = arrow::Compression::UNCOMPRESSED, .RowGroupRows = 600,
-        .PageBytes = 512, .DictionaryPageBytes = 2048});
-    auto file = parquet::ParquetFileReader::OpenFile(path);
-    const auto metadata = file->metadata();
     const auto& decoder = Decoder();
+    TCodecs codecs;
     std::mt19937 random(5);
-    constexpr int64_t rows = 600;
-    for (int c = 0; c < metadata->num_columns(); ++c) {
-        const auto* descr = metadata->schema()->Column(c);
-        const auto original = ReadChunk(path, *metadata->RowGroup(0)->ColumnChunk(c));
-        const size_t size = original.size() - Padding;
-        for (int attempt = 0; attempt < 200; ++attempt) {
-            TGuardedBuffer chunk(size + Padding);
-            std::memcpy(chunk.Data(), original.data(), original.size());
-            for (int flips = 1 + random() % 4; flips > 0; --flips) {
-                chunk.Data()[random() % size] = static_cast<uint8_t>(random());
-            }
-            // Exactly the rows' bytes, so a write past them crashes.
+    for (const auto& layout : Layouts()) {
+        SCOPED_TRACE(layout.Name);
+        const auto file = WriteLayout(layout, *table);
+        const auto metadata = file.File->metadata();
+        for (int c = 0; c < metadata->num_columns(); ++c) {
+            const auto* descr = metadata->schema()->Column(c);
+            const auto original = ReadChunk(file.Path, *metadata->RowGroup(0)->ColumnChunk(c));
+            const size_t size = original.size() - Padding;
+            const bool strings = descr->physical_type() == parquet::Type::BYTE_ARRAY;
             const int64_t width = descr->physical_type() == parquet::Type::INT32
                     || descr->physical_type() == parquet::Type::FLOAT
                 ? 4
                 : 8;
-            const int64_t dataBytes = descr->physical_type() == parquet::Type::BOOLEAN
-                ? (rows + 7) / 8
-                : rows * width;
-            TGuardedBuffer data(static_cast<size_t>(dataBytes));
-            TGuardedBuffer offsets((rows + 1) * 4);
-            TGuardedBuffer mask((rows + 7) / 8);
-            TPqColumn column{
-                .Chunk = chunk.Data(),
-                .ChunkSize = static_cast<int64_t>(size),
-                .Codec = CodecUncompressed,
-                .Type = static_cast<int64_t>(descr->physical_type()),
-                .MaxDef = descr->max_definition_level(),
-            };
-            const bool strings = descr->physical_type() == parquet::Type::BYTE_ARRAY;
-            TPqOutput out{
-                .Data = strings ? nullptr : data.Data(),
-                .DataCap = strings ? 0 : dataBytes,
-                .Offsets = reinterpret_cast<int32_t*>(offsets.Data()),
-                .Mask = mask.Data(),
-            };
-            ASSERT_EQ(decoder.Begin(&column), 0);
-            const int64_t status = decoder.Decode(&column, &out, rows);
-            EXPECT_TRUE(status <= 0 && status >= -7) << status;
-            if (strings) {
-                qdb_free(out.Data);
+            for (int attempt = 0; attempt < 300; ++attempt) {
+                TGuardedBuffer chunk(size + Padding);
+                std::memcpy(chunk.Data(), original.data(), original.size());
+                for (int flips = 1 + random() % 4; flips > 0; --flips) {
+                    chunk.Data()[random() % size] = static_cast<uint8_t>(random());
+                }
+                TPqColumn column{
+                    .Chunk = chunk.Data(),
+                    .ChunkSize = static_cast<int64_t>(size),
+                    .Codec = file.Codec,
+                    .Codecs = &codecs,
+                    .Type = static_cast<int64_t>(descr->physical_type()),
+                    .MaxDef = descr->max_definition_level(),
+                    .MaxPageSize = MaxPageSize,
+                };
+                ASSERT_EQ(decoder.Begin(&column), 0);
+                int64_t status = 0;
+                for (int64_t row = 0; status == 0 && row < table->num_rows();) {
+                    const int64_t rows = std::min<int64_t>(1 + random() % 700, table->num_rows() - row);
+                    // Exactly the rows' bytes, so a write past them crashes.
+                    const int64_t dataBytes = descr->physical_type() == parquet::Type::BOOLEAN
+                        ? (rows + 7) / 8
+                        : rows * width;
+                    TGuardedBuffer data(static_cast<size_t>(dataBytes));
+                    TGuardedBuffer offsets(static_cast<size_t>((rows + 1) * 4));
+                    TGuardedBuffer mask(static_cast<size_t>((rows + 7) / 8));
+                    // String storage is the decoder's: each batch starts without it.
+                    TPqOutput out{
+                        .Data = strings ? nullptr : data.Data(),
+                        .DataCap = strings ? 0 : dataBytes,
+                        .Offsets = reinterpret_cast<int32_t*>(offsets.Data()),
+                        .Mask = mask.Data(),
+                    };
+                    status = decoder.Decode(&column, &out, rows);
+                    if (strings) {
+                        DecoderHeap.Free(out.Data);
+                    }
+                    row += rows;
+                }
+                EXPECT_TRUE(status <= 0 && status >= -7) << status;
+                if (status != 0) {
+                    // No buffers: a call after an error must not touch them.
+                    TPqOutput none{};
+                    EXPECT_EQ(decoder.Decode(&column, &none, 1), status);
+                }
+                decoder.Release(&column);
+                ASSERT_EQ(DecoderHeap.Live(), 0);
             }
-            decoder.Release(&column);
         }
+        std::filesystem::remove(file.Path);
     }
-    std::filesystem::remove(path);
+}
+
+// Every allocation of the decoder fails in turn: the decode ends with -6,
+// the column owns only live buffers at the failing call, and pq_release frees
+// them all.
+TEST(ParquetDecodeAllocation, FailuresGiveTheAllocationCode) {
+    auto table = MakeTable(600, 13);
+    TCodecs codecs;
+    int64_t failures = 0;
+    for (const auto& layout : Layouts()) {
+        SCOPED_TRACE(layout.Name);
+        const auto file = WriteLayout(layout, *table);
+        const auto metadata = file.File->metadata();
+        for (int c = 0; c < metadata->num_columns(); ++c) {
+            const auto* descr = metadata->schema()->Column(c);
+            const auto chunk = ReadChunk(file.Path, *metadata->RowGroup(0)->ColumnChunk(c));
+            const auto expected = ReadExpected(*file.File, 0, c);
+            for (int64_t failAt = 1; failAt <= 12; ++failAt) {
+                const auto result = DecodeAndCompare(chunk, codecs, file.Codec,
+                    static_cast<int64_t>(descr->physical_type()), descr->max_definition_level(), expected, 100, failAt);
+                EXPECT_TRUE(result.Status == 0 || result.Status == ErrorAllocation)
+                    << descr->name() << ", allocation " << failAt << ": status " << result.Status;
+                EXPECT_EQ(result.Mismatches, 0) << descr->name() << ": " << result.FirstMismatch;
+                failures += result.Status == ErrorAllocation ? 1 : 0;
+            }
+        }
+        std::filesystem::remove(file.Path);
+    }
+    EXPECT_GT(failures, 0);
+    EXPECT_EQ(DecoderHeap.DanglingAtFailure(), 0);
 }
 
 // The browser loads the decoder as a static wasm32 or wasm64 module: it may
@@ -1011,7 +1336,8 @@ TEST(ParquetDecodeWasm, ImportsOnlyAllocatorAndDecompress) {
         options.TargetTriple = triple;
         NQumir::TLLVMRunner runner(options, nullptr, &NQdb::TestTypes());
         NQdb::NKernel::TQueryModules modules(NQdb::TestTypes(), NQdb::TestModuleBase());
-        auto object = NQdb::CompileKernelAstToObject(runner, modules, {.Ast = DecoderProgram()}, Entrypoints);
+        auto object = NQdb::CompileKernelAstToObject(runner, modules,
+            {.Ast = DecoderProgram(NQdb::NKernel::ReadKernel("parquet", "decode.oz"))}, Entrypoints);
         ASSERT_TRUE(object) << triple << ": " << object.error().what();
         auto parsed = llvm::object::ObjectFile::createObjectFile(
             llvm::MemoryBufferRef(llvm::StringRef(object->data(), object->size()), "decode.o"));
@@ -1037,15 +1363,16 @@ TEST(ParquetDecodeWasm, ImportsOnlyAllocatorAndDecompress) {
     }
 }
 
-// Opt-in: QDB_PARQUET_DECODE_FILES lists Parquet files and directories of them,
-// separated by ':'. Every column chunk is decoded and compared with parquet-cpp.
+// Set by --files=: Parquet files and directories of them, separated by ':'.
+std::string FilesArg;
+
+// Opt-in: every column chunk of the --files is decoded and compared with parquet-cpp.
 TEST(ParquetDecodeFiles, MatchParquetCpp) {
-    const char* list = std::getenv("QDB_PARQUET_DECODE_FILES");
-    if (!list) {
-        GTEST_SKIP() << "QDB_PARQUET_DECODE_FILES is not set";
+    if (FilesArg.empty()) {
+        GTEST_SKIP() << "needs --files";
     }
     std::vector<std::string> paths;
-    std::string_view rest(list);
+    std::string_view rest(FilesArg);
     while (!rest.empty()) {
         const auto colon = rest.find(':');
         const std::filesystem::path entry(rest.substr(0, colon));
@@ -1084,6 +1411,13 @@ TEST(ParquetDecodeFiles, MatchParquetCpp) {
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
+    const std::string flag = "--files=";
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg.rfind(flag, 0) == 0) {
+            FilesArg = arg.substr(flag.size());
+        }
+    }
     NQumir::NCodeGen::TLLVMInitializer llvmInit;
     return RUN_ALL_TESTS();
 }
