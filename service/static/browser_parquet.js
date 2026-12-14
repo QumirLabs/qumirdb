@@ -342,6 +342,7 @@ export async function* readParquetColumnBatches(file, requestedColumns, options 
   }
 }
 
+// `file` is a hyparquet AsyncBuffer.
 export async function* readParquetWasmColumnBatches(file, requestedColumns, options = {}) {
   if (!options.arena || !options.layout) {
     throw new Error('direct parquet source needs shared wasm memory');
@@ -350,7 +351,8 @@ export async function* readParquetWasmColumnBatches(file, requestedColumns, opti
   const specs = requestedColumns.map(column =>
     typeof column === 'string' ? { name: column } : column);
   const columnNames = specs.map(column => column.name);
-  const metadata = await readMetadata(file);
+  const parquet = await loadHyparquet();
+  const metadata = await parquet.parquetMetadataAsync(file);
   const ranges = rowGroupRanges(metadata);
   const totalRows = Number(metadata.num_rows ?? metadata.numRows ?? 0);
   const totalUnits = Math.max(totalRows * Math.max(columnNames.length, 1), 1);
@@ -386,9 +388,10 @@ export async function* readParquetWasmColumnBatches(file, requestedColumns, opti
 
 async function readParquetWasmColumnsRange(
     file, specs, columnNames, range, options, onProgress = null) {
+  const parquet = await loadHyparquet();
   let rowCount = range ? range.end - range.start : null;
   if (rowCount == null) {
-    const metadata = await readMetadata(file);
+    const metadata = await parquet.parquetMetadataAsync(file);
     rowCount = Number(metadata.num_rows ?? metadata.numRows ?? 0);
   }
   const builder = new WasmSourceBatchBuilder(
@@ -400,10 +403,6 @@ async function readParquetWasmColumnsRange(
     return builder.finish();
   }
 
-  const parquet = await loadHyparquet();
-  const asyncBuffer = parquet.asyncBufferFromFile
-    ? await parquet.asyncBufferFromFile(file)
-    : asyncBufferFromBlob(file);
   const compressors = await loadCompressors();
 
   if (typeof parquet.parquetRead !== 'function') {
@@ -412,7 +411,7 @@ async function readParquetWasmColumnsRange(
 
   const columnSet = new Set(columnNames.map(name => String(name)));
   const readOptions = {
-    file: asyncBuffer,
+    file,
     columns: columnNames,
     compressors,
     onChunk({ columnName, columnData, rowStart, rowEnd }) {
