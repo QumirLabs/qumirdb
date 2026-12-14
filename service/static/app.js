@@ -65,6 +65,9 @@ let resultMeta = null;
 let inspectorSummaryText = '';
 let inspectorArtifactItems = [];
 let toastTimer = 0;
+let parquetWarningTimer = 0;
+// Fallback causes already shown on this page.
+const shownParquetCauses = new Set();
 let pendingSharedDatasetHint = null;
 
 // Execution queue: at most one job runs at a time. `runningJob` is the current
@@ -93,6 +96,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   initActions();
   await loadSharedFromQuery();
   initServerInfo();
+  initParquetReaderWarning();
 });
 
 // Hover hints for the footer. The native `title` popup is slow, cannot be
@@ -2410,6 +2414,7 @@ function runBrowserWorker(exec, dataset, onProgress, onWorker) {
       if (message.type === 'progress') {
         onProgress(message.progress);
       } else if (message.type === 'result') {
+        showParquetFallbacks(message.parquetFallbacks);
         resolveOnce(message.result);
       } else if (message.type === 'error') {
         const error = new Error(message.error?.message || 'browser worker failed');
@@ -2996,6 +3001,51 @@ function showToast(message, timeoutMs = 2600) {
   toastTimer = window.setTimeout(() => {
     toast.hidden = true;
   }, timeoutMs);
+}
+
+// The Parquet reader module covers some columns only (see parquet_reader.js);
+// the user hears why a browser or a query reads through the slower JS path.
+function showParquetWarning(text) {
+  const box = $('#parquet-warning');
+  $('#parquet-warning-text').textContent = text;
+  box.hidden = false;
+  window.clearTimeout(parquetWarningTimer);
+  parquetWarningTimer = window.setTimeout(() => {
+    box.hidden = true;
+  }, 8000);
+}
+
+function initParquetReaderWarning() {
+  $('#parquet-warning-close').addEventListener('click', () => {
+    $('#parquet-warning').hidden = true;
+  });
+  const worker = getBrowserExecWorker();
+  worker.addEventListener('message', function onStatus(event) {
+    if (event.data?.type !== 'reader-status') {
+      return;
+    }
+    worker.removeEventListener('message', onStatus);
+    if (event.data.reason) {
+      showParquetWarning(
+        `This browser reads Parquet through the slower JavaScript path (${event.data.reason}).`);
+    }
+  });
+  worker.postMessage({ type: 'probe' });
+}
+
+// Each cause is shown once per page session.
+function showParquetFallbacks(fallbacks) {
+  const items = [];
+  for (const { cause, columns } of fallbacks || []) {
+    if (!shownParquetCauses.has(cause)) {
+      shownParquetCauses.add(cause);
+      items.push(...columns.map(column => `${column} (${cause})`));
+    }
+  }
+  if (items.length > 0) {
+    showParquetWarning(
+      `Some columns were read through the slower JavaScript path: ${items.join(', ')}.`);
+  }
 }
 
 function showInspectorJson(title, value) {

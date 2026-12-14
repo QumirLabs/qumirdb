@@ -350,7 +350,7 @@ const columns = [
     element: { name: 'delta', type: 'INT64', repetition_type: 'REQUIRED' },
     codec: 'ZSTD',
     pages: [page(0, le64(rows), Rows, 5, 'ZSTD')],
-    fallback: true,
+    fallback: 'encoding',
   },
   {
     // hyparquet turns timestamps into milliseconds: it keeps them
@@ -358,7 +358,15 @@ const columns = [
     element: { name: 'stamp', type: 'INT64', repetition_type: 'REQUIRED', converted_type: 'TIMESTAMP_MICROS' },
     codec: 'ZSTD',
     pages: [page(0, le64(rows), Rows, 0, 'ZSTD')],
-    fallback: true,
+    fallback: 'INT64 TIMESTAMP_MICROS',
+  },
+  {
+    // a codec the module lacks
+    spec: { name: 'lz4', type: 'i64' },
+    element: { name: 'lz4', type: 'INT64', repetition_type: 'REQUIRED' },
+    codec: 'LZ4',
+    pages: [page(0, le64(rows), Rows, 0, 'LZ4')],
+    fallback: 'codec LZ4',
   },
   {
     // a page over the host's MaxPageSize (128 MiB) is corrupt data
@@ -421,7 +429,8 @@ function decodeTest(bits) {
       const { file, metadata } = parquetFile(columns);
       const layout = { column: { size: 56 }, rowset: { size: 64 } };
       const builder = new WasmSourceBatchBuilder(arena, layout, columns.map(column => column.spec), Rows);
-      const scan = reader.scan(file, metadata);
+      const fallbacks = [];
+      const scan = reader.scan(file, metadata, (name, cause) => fallbacks.push([name, cause]));
       columns.forEach((column, index) => {
         const name = column.spec.name;
         if (column.error) {
@@ -439,6 +448,9 @@ function decodeTest(bits) {
         assert.equal(builder.maskPtrs[index] !== 0, column.expected.includes(null), `${name}: mask`);
       });
       scan.release();
+      // Only the columns hyparquet read are reported, each with its cause.
+      assert.deepEqual(fallbacks, columns.filter(column => column.fallback)
+        .map(column => [column.spec.name, column.fallback]));
     },
   };
 }
