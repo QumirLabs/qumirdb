@@ -130,8 +130,46 @@ function definitionLevels(valid) {
   return concat([le32(runs.length), runs]);
 }
 
+// A raw Snappy block: literals of up to 60 bytes and copies with two offset
+// bytes from a greedy match of 4-byte sequences, overlapping ones included.
+function snappy(bytes) {
+  const out = [];
+  varint(out, bytes.length);
+  const literal = (from, to) => {
+    for (let at = from; at < to; at += 60) {
+      const length = Math.min(60, to - at);
+      out.push((length - 1) << 2, ...bytes.subarray(at, at + length));
+    }
+  };
+  const last = new Map();
+  let pending = 0;
+  let i = 0;
+  while (i + 4 <= bytes.length) {
+    const key = bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24);
+    const from = last.get(key);
+    last.set(key, i);
+    if (from === undefined || i - from > 0xffff) {
+      ++i;
+      continue;
+    }
+    let length = 4;
+    while (length < 64 && i + length < bytes.length && bytes[from + length] === bytes[i + length]) {
+      ++length;
+    }
+    literal(pending, i);
+    out.push(2 | ((length - 1) << 2), (i - from) & 0xff, (i - from) >> 8);
+    i += length;
+    pending = i;
+  }
+  literal(pending, bytes.length);
+  return Uint8Array.from(out);
+}
+
 function compress(codec, body) {
-  return codec === 'ZSTD' ? new Uint8Array(zlib.zstdCompressSync(body)) : body;
+  if (codec === 'ZSTD') {
+    return new Uint8Array(zlib.zstdCompressSync(body));
+  }
+  return codec === 'SNAPPY' ? snappy(body) : body;
 }
 
 // type: 0 data page v1, 2 dictionary page; encoding by parquet.thrift.
@@ -227,12 +265,12 @@ const columns = [
     expected: rows.map(i => BigInt(i - 500)),
   },
   {
-    // SNAPPY is not in the module: hyparquet reads the chunk
+    // SNAPPY, decompressed by the decoder
     spec: { name: 'snappy', type: 'i64' },
     element: { name: 'snappy', type: 'INT64', repetition_type: 'REQUIRED' },
     codec: 'SNAPPY',
-    pages: [page(0, le64(rows), Rows, 0, 'UNCOMPRESSED')],
-    fallback: true,
+    pages: [page(0, le64(rows.map(i => i % 300)), Rows, 0, 'SNAPPY')],
+    expected: rows.map(i => BigInt(i % 300)),
   },
   {
     // DELTA_BINARY_PACKED: the decoder returns -2 and hyparquet reads the chunk
@@ -269,6 +307,14 @@ const columns = [
       return bytes;
     })()],
     error: /Parquet column broken, row group 0: decompression failed/,
+  },
+  {
+    // a SNAPPY stream whose length is not the page's fails the query
+    spec: { name: 'snappy_broken', type: 'i64' },
+    element: { name: 'snappy_broken', type: 'INT64', repetition_type: 'REQUIRED' },
+    codec: 'SNAPPY',
+    pages: [page(0, le64(rows), Rows, 0, 'SNAPPY', Rows * 8 - 8)],
+    error: /Parquet column snappy_broken, row group 0: decompression failed/,
   },
 ];
 
