@@ -20,12 +20,13 @@
   ;; pq_begin_chunk, and pq_release stays safe.
   ;;
   ;; Supported: flat columns (no repetition levels) of BOOLEAN, INT32, INT64,
-  ;; FLOAT, DOUBLE and BYTE_ARRAY with definition levels 0..MaxDef; data pages
-  ;; v1 and v2; PLAIN, PLAIN_DICTIONARY and RLE_DICTIONARY values, and RLE
-  ;; booleans. The chunk is untrusted: every read is checked against the chunk
-  ;; or page, every write against the output rows. Every buffer a value or a
-  ;; run is read from has at least 64 readable bytes after its end: copies and
-  ;; bit unpacking load whole 8- or 16-byte words.
+  ;; FLOAT, DOUBLE, BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY decimals with
+  ;; definition levels 0..MaxDef; data pages v1 and v2; PLAIN,
+  ;; PLAIN_DICTIONARY and RLE_DICTIONARY values, and RLE booleans. The chunk
+  ;; is untrusted: every read is checked against the chunk or page, every
+  ;; write against the output rows. Every buffer a value or a run is read
+  ;; from has at least 64 readable bytes after its end: copies, bit unpacking
+  ;; and decimals load whole 8- or 16-byte words.
 
   ;; A byte range [Pos, End) of Base, with a sticky error flag.
   (type PqBytes <struct (Base <ptr u8>) (Pos i64) (End i64) (Error i64)>)
@@ -48,16 +49,21 @@
   ;; One column chunk. The host sets the first block of fields: from the
   ;; footer the codec and physical type numbers of parquet.thrift and the
   ;; maximum definition level, and the largest uncompressed page it accepts,
-  ;; which bounds every buffer a page header sizes. pq_begin_chunk derives
-  ;; Kind and Width:
+  ;; which bounds every buffer a page header sizes. A FIXED_LEN_BYTE_ARRAY
+  ;; is read as a DECIMAL: TypeLength is its length from the footer and
+  ;; DecimalWidth the bytes of the storage it is written as, 8 or 16.
+  ;; pq_begin_chunk derives Kind and Width:
   ;; Kind 1 fixed-width little-endian values of Width bytes, copied verbatim;
   ;;      2 booleans, written as a bitmap;
-  ;;      3 byte arrays, written as int32 offsets plus data.
+  ;;      3 byte arrays, written as int32 offsets plus data;
+  ;;      4 big-endian two's complement decimals of TypeLength bytes,
+  ;;        written as little-endian integers of Width bytes.
   ;; Status keeps the error that ended the chunk.
   (type PqColumn <struct
     (Chunk <ptr u8>) (ChunkSize i64)
     (Codec i64) (Codecs <ptr i8>)
     (Type i64) (MaxDef i64) (MaxPageSize i64)
+    (TypeLength i64) (DecimalWidth i64)
     (Kind i64) (Width i64) (Status i64)
     ;; Walking state: the next page header, the values left in the current
     ;; data page and its value encoding.
@@ -629,9 +635,10 @@
       (if (< status 0) (block (return status)))
       (var bytes = (field inflated Base))
       (var kind = (field col Kind))
-      (if (== kind 1)
+      (if (|| (== kind 1) (== kind 4))
         (block
-          (if (> count (// size (field col Width))) (block (return -1)))
+          (var stored = (if (== kind 4) (field col TypeLength) (field col Width)))
+          (if (> count (// size stored)) (block (return -1)))
           (field_assign col Dict bytes)
           (field_assign col DictCount count)
           (return 0)))
@@ -782,6 +789,58 @@
 
   ;; ---- Values ----
 
+  ;; Bytes [offset, offset + 8) of base as a big-endian integer.
+  (fun pq_load_be64 ((var base <ptr u8>) (var offset i64)) -> i64 (attrs inline)
+    (block
+      (var word = (cast (+ (cast base i64) offset) <ptr <vec u8 8>>))
+      (return (bitcast (call builtin::shuffle (index word 0) (vec 7 6 5 4 3 2 1 0)) i64))))
+
+  ;; Writes the decimal of length bytes at value to slot `at` of data as a
+  ;; width-byte integer: sign-extended, or the low 8 bytes of a longer value,
+  ;; as the native reader keeps them. A value shorter than 8 bytes is loaded
+  ;; with up to 7 bytes after it.
+  (fun pq_put_decimal ((var data <ptr u8>) (var at i64) (var width i64)
+                       (var value <ptr u8>) (var length i64)) (attrs inline)
+    (block
+      (var low = (if (>= length 8)
+                   (call pq_load_be64 value (- length 8))
+                   (>> (call pq_load_be64 value 0) (* 8 (- 8 length)))))
+      (var out = (cast data <ptr i64>))
+      (if (== width 8)
+        (block
+          (= out [at] low)
+          (return)))
+      (= out [(* at 2)] low)
+      (= out [(+ (* at 2) 1)]
+        (if (> length 8)
+          (>> (call pq_load_be64 value 0) (* 8 (- 16 length)))
+          (>> low 63)))))
+
+  (fun pq_plain_decimals ((var plain <ref PqBytes>) (var data <ptr u8>) (var row i64)
+                          (var n i64) (var length i64) (var width i64)) -> i64
+    (block
+      (var bytes = (* n length))
+      (var pos = (field plain Pos))
+      (if (> bytes (- (field plain End) pos)) (block (return -1)))
+      (var values = (call pq_at (field plain Base) pos))
+      (var i = 0)
+      (while (< i n)
+        (block
+          (call pq_put_decimal data (+ row i) width (call pq_at values (* i length)) length)
+          (= i (+ i 1))))
+      (field_assign plain Pos (+ pos bytes))
+      (return 0)))
+
+  (fun pq_gather_decimals ((var dict <ptr u8>) (var indices <ptr u32>) (var data <ptr u8>)
+                           (var at i64) (var n i64) (var length i64) (var width i64))
+    (block
+      (var i = 0)
+      (while (< i n)
+        (block
+          (call pq_put_decimal data (+ at i) width
+            (call pq_at dict (* (cast (index indices i) i64) length)) length)
+          (= i (+ i 1))))))
+
   (fun pq_max_u32 ((var values <ptr u32>) (var n i64)) -> u32
     (block
       (var largest = (: 0 u32))
@@ -904,13 +963,17 @@
                   (= pos (call pq_copy_long dict (field col EntryBuf) indices m data pos
                            offsets (+ at 1))))))
             (block
-              (if (== width 4)
+              (if (== kind 4)
                 (block
-                  (call pq_gather32 dict indices
-                    (cast (call pq_at data (* at 4)) <ptr u32>) m))
+                  (call pq_gather_decimals dict indices data at m (field col TypeLength) width))
                 (block
-                  (call pq_gather64 dict indices
-                    (cast (call pq_at data (* at 8)) <ptr u64>) m)))))
+                  (if (== width 4)
+                    (block
+                      (call pq_gather32 dict indices
+                        (cast (call pq_at data (* at 4)) <ptr u32>) m))
+                    (block
+                      (call pq_gather64 dict indices
+                        (cast (call pq_at data (* at 8)) <ptr u64>) m)))))))
           (= done (+ done m))))
       (if (== kind 3)
         (block
@@ -1021,6 +1084,10 @@
                     (field col Width)))))
       (if (== kind 3)
         (block (return (call pq_plain_strings (field col Plain) out row n))))
+      (if (== kind 4)
+        (block
+          (return (call pq_plain_decimals (field col Plain) (field out Data) row n
+                    (field col TypeLength) (field col Width)))))
       (return -2)))
 
   ;; Writes the validity bits of rows [row, row + n) and returns how many
@@ -1045,9 +1112,10 @@
                   (var levels <ptr u32>) (var n i64) (var valid i64) (var max_def u32))
     (block
       (var kind = (field col Kind))
+      (var fixed = (|| (== kind 1) (== kind 4)))
       (var j = (- valid 1))
       (var i = (- n 1))
-      (if (&& (== kind 1) (== (field col Width) 4))
+      (if (&& fixed (== (field col Width) 4))
         (block
           (var data = (cast (call pq_at (field out Data) (* row 4)) <ptr u32>))
           (while (>= i 0)
@@ -1059,7 +1127,7 @@
                 (block (= data [i] (: 0 u32))))
               (= i (- i 1))))
           (return)))
-      (if (&& (== kind 1) (== (field col Width) 8))
+      (if (&& fixed (== (field col Width) 8))
         (block
           (var data = (cast (call pq_at (field out Data) (* row 8)) <ptr u64>))
           (while (>= i 0)
@@ -1069,6 +1137,21 @@
                   (= data [i] (index data j))
                   (= j (- j 1)))
                 (block (= data [i] (: 0 u64))))
+              (= i (- i 1))))
+          (return)))
+      (if (&& fixed (== (field col Width) 16))
+        (block
+          (var data = (cast (call pq_at (field out Data) (* row 16)) <ptr u64>))
+          (while (>= i 0)
+            (block
+              (if (== (index levels i) max_def)
+                (block
+                  (= data [(* i 2)] (index data (* j 2)))
+                  (= data [(+ (* i 2) 1)] (index data (+ (* j 2) 1)))
+                  (= j (- j 1)))
+                (block
+                  (= data [(* i 2)] (: 0 u64))
+                  (= data [(+ (* i 2) 1)] (: 0 u64))))
               (= i (- i 1))))
           (return)))
       (if (== kind 2)
@@ -1122,8 +1205,9 @@
 
   ;; ---- Entry points ----
 
-  ;; Kind 0 marks a type the decoder does not support (INT96,
-  ;; FIXED_LEN_BYTE_ARRAY); pq_decode refuses it.
+  ;; Kind 0 marks a type the decoder does not support (INT96, and a
+  ;; FIXED_LEN_BYTE_ARRAY unless TypeLength is 1 to 16 and DecimalWidth 8 or
+  ;; 16); pq_decode refuses it.
   (fun pq_begin_chunk ((var col <ref PqColumn>)) -> i64
     (block
       (field_assign col Status 0)
@@ -1140,6 +1224,14 @@
       (if (|| (== physical 1) (== physical 4)) (block (= kind 1) (= width 4)))
       (if (|| (== physical 2) (== physical 5)) (block (= kind 1) (= width 8)))
       (if (== physical 6) (block (= kind 3)))
+      (if (== physical 7)
+        (block
+          (var length = (field col TypeLength))
+          (var decimal = (field col DecimalWidth))
+          (if (&& (&& (>= length 1) (<= length 16)) (|| (== decimal 8) (== decimal 16)))
+            (block
+              (= kind 4)
+              (= width decimal)))))
       (var max_def = (field col MaxDef))
       (if (|| (< max_def 0) (> max_def 2147483647)) (block (= kind 0)))
       (field_assign col Kind kind)
