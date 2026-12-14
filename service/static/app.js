@@ -1287,6 +1287,7 @@ async function addFilesToActiveBrowserDataset(files) {
     return;
   }
 
+  stopDatasetJobs(dataset.id);
   setStatus('reading parquet');
   try {
     const tables = [];
@@ -1334,6 +1335,9 @@ async function downloadLocalDataset(dataset) {
     tables: []
   };
 
+  if (existing) {
+    stopDatasetJobs(existing.id);
+  }
   setStatus('downloading');
   setRunProgress(0);
   showToast(`Download started: ${dataset.name}`);
@@ -1520,6 +1524,7 @@ async function deleteDownloadedLocalDataset(dataset) {
   if (!window.confirm(`Delete OPFS copy of ${dataset.name}?`)) {
     return;
   }
+  stopDatasetJobs(downloaded.id);
   try {
     await deleteBrowserDataset(downloaded.id);
     browserDatasets = await loadBrowserDatasets();
@@ -1649,6 +1654,7 @@ function renderDatasets() {
       remove.addEventListener('click', async event => {
         event.stopPropagation();
         const removedActive = dataset.id === activeDatasetId;
+        stopDatasetJobs(dataset.id);
         await deleteBrowserDataset(dataset.id);
         browserDatasets = await loadBrowserDatasets();
         const previousDatasetId = activeDatasetId;
@@ -1761,6 +1767,7 @@ async function removeBrowserDatasetFile(dataset, fileName) {
   if (!window.confirm(`Remove ${fileName} from ${dataset.name}?`)) {
     return;
   }
+  stopDatasetJobs(dataset.id);
   try {
     await removeFileFromBrowserDataset(dataset, fileName);
     browserDatasets = await loadBrowserDatasets();
@@ -1927,17 +1934,16 @@ function cancelJob(job) {
   }
 }
 
-// Stop button on a query list item: drops any queued entries for the query and
-// cancels it if it is the one currently running. Unlike re-running, this does
-// not re-enqueue.
-function stopQuery(queryId) {
+// Drops the queued jobs that match and cancels the running one if it matches.
+// Unlike re-running, this does not re-enqueue.
+function stopJobs(matches) {
   for (let i = runQueue.length - 1; i >= 0; i--) {
-    if (runQueue[i].queryId === queryId) {
+    if (matches(runQueue[i])) {
       cancelJob(runQueue[i]);
       runQueue.splice(i, 1);
     }
   }
-  if (runningJob && runningJob.queryId === queryId) {
+  if (runningJob && matches(runningJob)) {
     if (isActiveWorkspace(runningJob.queryId, runningJob.datasetId)) {
       setStatus('idle');
     }
@@ -1946,21 +1952,20 @@ function stopQuery(queryId) {
   renderQueries();
 }
 
+// Stop button on a query list item.
+function stopQuery(queryId) {
+  stopJobs(job => job.queryId === queryId);
+}
+
 function stopFolder(folderId) {
   const queryIds = new Set(queriesInFolder(folderId).map(query => query.id));
-  for (let i = runQueue.length - 1; i >= 0; i--) {
-    if (queryIds.has(runQueue[i].queryId)) {
-      cancelJob(runQueue[i]);
-      runQueue.splice(i, 1);
-    }
-  }
-  if (runningJob && queryIds.has(runningJob.queryId)) {
-    if (isActiveWorkspace(runningJob.queryId, runningJob.datasetId)) {
-      setStatus('idle');
-    }
-    cancelJob(runningJob);
-  }
-  renderQueries();
+  stopJobs(job => queryIds.has(job.queryId));
+}
+
+// A browser run holds its dataset files open (read-only sync access handles),
+// which blocks writing and removing them.
+function stopDatasetJobs(datasetId) {
+  stopJobs(job => job.datasetId === datasetId);
 }
 
 // Pulls the next job and runs it; enforces a single concurrent runner. When a
