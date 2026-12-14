@@ -423,6 +423,29 @@ button:hover {
   display: none;
 }
 
+.parquet-warning {
+  top: 104px;
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  border-color: #7a6a2c;
+  background: #2b2614;
+}
+
+.parquet-warning[hidden] {
+  display: none;
+}
+
+.parquet-warning button {
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
 .download-dialog {
   width: min(460px, calc(100vw - 32px));
   padding: 20px;
