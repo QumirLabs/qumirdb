@@ -52,6 +52,8 @@ std::expected<std::string, NQumir::TError> CompileParquetDecoderWasm(
     auto options = KernelRunnerOptions();
     options.NativeCode = false;
     options.TargetTriple = wasmBits == 32 ? "wasm32-unknown-unknown" : "wasm64-unknown-unknown";
+    // Chrome has wasm SIMD since version 91: 16-byte copies become v128 loads and stores.
+    options.TargetFeatures = "+simd128";
     NQumir::TLLVMRunner runner(options, nullptr, &types);
     TQueryModules modules(types, std::move(base));
     return CompileKernelAstToObject(runner, modules, {.Ast = std::move(*program)}, ParquetDecoderEntrypoints());
