@@ -1,6 +1,7 @@
 import { openOpfsFile } from './browser_storage.js';
 import { readParquetWasmColumnBatches } from './browser_parquet.js';
 import { executeBrowserPipelineScheduled } from './browser_runtime.js';
+import { parquetReaderFor } from './parquet_reader.js';
 
 self.onmessage = async event => {
   const message = event.data || {};
@@ -120,10 +121,13 @@ async function* readBrowserSourceBatches(dataset, files, stage, onProgress, runt
     files.set(fileName, openOpfsFile(dataset.id, fileName));
   }
   const file = await files.get(fileName);
+  // The reader module needs reads into wasm memory (readInto).
+  const reader = file.readInto ? await parquetReaderFor(runtime) : null;
   for await (const batch of readParquetWasmColumnBatches(file, stage.columns, {
     onProgress,
     arena: runtime.shared.arena,
     layout: runtime.layout,
+    reader,
   })) {
     yield batch;
   }

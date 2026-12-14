@@ -11,3 +11,8 @@
 	path = externals/tpde
 	url = https://github.com/tpde2/tpde.git
 	update = none
+# The ZSTD decompressor of the browser's Parquet reader module (service/parquet_reader),
+# pinned to a release tag.
+[submodule "externals/zstd"]
+	path = externals/zstd
+	url = https://github.com/facebook/zstd.git

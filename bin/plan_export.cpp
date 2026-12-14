@@ -525,6 +525,9 @@ std::expected<std::monostate, std::string> RunWasmLd(
     if (wasmBits == 64) {
         linkArgs.push_back("-mwasm64");
     }
+    // Stack [0, WasmStackSize), data from globalBase: the browser's Parquet reader
+    // module lives in the gap between them (service/parquet_reader).
+    linkArgs.push_back("--stack-first");
     linkArgs.push_back("--global-base=" + std::to_string(globalBase));
     linkArgs.push_back("-z");
     linkArgs.push_back("stack-size=" + std::to_string(WasmStackSize));
