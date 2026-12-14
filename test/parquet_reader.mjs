@@ -319,6 +319,15 @@ const columns = [
     fallback: true,
   },
   {
+    // a scale other than the column's: hyparquet reads it
+    spec: { name: 'dec7s3', type: 'decimal', storageType: 'i64', precision: 15, scale: 2 },
+    element: { name: 'dec7s3', type: 'FIXED_LEN_BYTE_ARRAY', type_length: 7, repetition_type: 'REQUIRED',
+      converted_type: 'DECIMAL', scale: 3, precision: 15 },
+    codec: 'ZSTD',
+    pages: [page(0, bigEndian(rows.map(i => prices[i % 4]), 7), Rows, 0, 'ZSTD')],
+    fallback: true,
+  },
+  {
     // a UUID is no decimal: hyparquet reads it
     spec: { name: 'uuid', type: 'string', storageType: 'string' },
     element: { name: 'uuid', type: 'FIXED_LEN_BYTE_ARRAY', type_length: 16, repetition_type: 'REQUIRED',
