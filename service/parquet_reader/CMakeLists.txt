@@ -54,8 +54,9 @@ foreach(bits 32 64)
     add_custom_command(
         OUTPUT ${decoder}
         COMMAND qdb --parquet-decoder-object ${bits} ${decoder}
-        DEPENDS qdb ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/decode.oz ${CMAKE_SOURCE_DIR}/qdb/modules/qumirdb.oz
-        COMMENT "Compiling qdb/kernel/parquet/decode.oz for wasm${bits}"
+        DEPENDS qdb ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/decode.oz ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/snappy.oz
+            ${CMAKE_SOURCE_DIR}/qdb/modules/qumirdb.oz
+        COMMENT "Compiling qdb/kernel/parquet for wasm${bits}"
         VERBATIM)
 
     set(memory64)
