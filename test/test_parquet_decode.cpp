@@ -1246,7 +1246,8 @@ TEST(ParquetDecodeCorrupt, ShortChunkAndBadPages) {
     EXPECT_EQ(DecodeChunk(page, TypeFixedLenByteArray, 0, 4), ErrorUnsupported);
 }
 
-// Four decimals of 7 bytes, one byte short, and the lengths and widths the decoder refuses.
+// Four decimals of 7 bytes, dictionaries of 7- and 16-byte values, each one byte short, and
+// the lengths and widths the decoder refuses.
 TEST(ParquetDecodeCorrupt, DecimalLengthsAndShortPages) {
     const TFixed fixed{.Length = 7, .DecimalWidth = 8};
     const std::string values(28, '\x01');
@@ -1259,13 +1260,16 @@ TEST(ParquetDecodeCorrupt, DecimalLengthsAndShortPages) {
     }
     EXPECT_EQ(DecodeChunk(EncodePage({.NumValues = 4, .Body = values.substr(1)}), TypeFixedLenByteArray, 0, 4,
         CodecUncompressed, MaxPageSize, fixed), ErrorCorrupt);
-    // A dictionary of four values in 27 bytes.
     const std::string indices = EncodePage({.NumValues = 4, .Encoding = EncodingRleDictionary,
         .Body = std::string("\x02\x08\x01", 3)});
-    EXPECT_EQ(DecodeChunk(EncodePage({.Type = PageDictionary, .NumValues = 4, .Body = values}) + indices,
-        TypeFixedLenByteArray, 0, 4, CodecUncompressed, MaxPageSize, fixed), 0);
-    EXPECT_EQ(DecodeChunk(EncodePage({.Type = PageDictionary, .NumValues = 4, .Body = values.substr(1)}) + indices,
-        TypeFixedLenByteArray, 0, 4, CodecUncompressed, MaxPageSize, fixed), ErrorCorrupt);
+    for (const TFixed dictionary : {fixed, TFixed{.Length = 16, .DecimalWidth = 16}}) {
+        const std::string entries(static_cast<size_t>(4 * dictionary.Length), '\x01');
+        EXPECT_EQ(DecodeChunk(EncodePage({.Type = PageDictionary, .NumValues = 4, .Body = entries}) + indices,
+            TypeFixedLenByteArray, 0, 4, CodecUncompressed, MaxPageSize, dictionary), 0);
+        EXPECT_EQ(DecodeChunk(EncodePage({.Type = PageDictionary, .NumValues = 4, .Body = entries.substr(1)})
+            + indices, TypeFixedLenByteArray, 0, 4, CodecUncompressed, MaxPageSize, dictionary), ErrorCorrupt)
+            << "length " << dictionary.Length;
+    }
 }
 
 // The low `length` bytes of value, big-endian.
