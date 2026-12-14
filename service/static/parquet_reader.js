@@ -4,6 +4,8 @@
 // WasmSourceBatchBuilder; a chunk it cannot decode stays with hyparquet.
 
 import { instantiateOnQueryMemory } from './browser_runtime.js';
+import { readOnlySyncAccessSupported } from './browser_storage.js';
+import { detectMemory64Support } from './wasm_capabilities.js';
 
 // parquet.thrift Type and CompressionCodec, by hyparquet's names.
 const PhysicalTypes = [
@@ -63,6 +65,18 @@ function loadModule(pointerSize) {
   return module;
 }
 
+// Why this browser cannot use the module, or null. Runs in a worker, where
+// the sync access handles live; the page tells the user at start.
+export async function parquetReaderUnavailable() {
+  if (!readOnlySyncAccessSupported()) {
+    return 'no read-only file access';
+  }
+  if (!(await loadModule(detectMemory64Support() ? 8 : 4))) {
+    return 'the reader module failed to load';
+  }
+  return null;
+}
+
 // The reader of the query that `runtime` (a source's runtime context) runs, or null.
 export function parquetReaderFor(runtime) {
   let reader = readers.get(runtime.shared);
@@ -85,8 +99,9 @@ export class ParquetReader {
   }
 
   // A scan of `file` (with readInto) whose footer hyparquet read as `metadata`.
-  scan(file, metadata) {
-    return new ParquetScan(this, file, metadata);
+  // onFallback(column, cause) hears of each column hyparquet reads instead.
+  scan(file, metadata, onFallback = null) {
+    return new ParquetScan(this, file, metadata, onFallback);
   }
 
   pointer(value) {
@@ -106,18 +121,18 @@ export class ParquetReader {
   }
 }
 
-// How a column chunk maps to its target, or null when only hyparquet reads
-// it. The decoded values must equal what hyparquet's values become in the
+// How a column chunk maps to its target, or the reason (a string) why only
+// hyparquet reads it. The decoded values must equal what hyparquet's values become in the
 // builder: decimals are the scaled values (INT32, INT64 and big-endian
 // FIXED_LEN_BYTE_ARRAY into i64 or BinInt), DATE is days, but timestamps turn
 // into milliseconds and JSON into objects.
 function decodePlan(element, meta, target) {
   if (!ModuleCodecs.has(meta.codec)) {
-    return null;
+    return `codec ${meta.codec}`;
   }
   const repetition = element.repetition_type;
   if (repetition !== 'REQUIRED' && repetition !== 'OPTIONAL') {
-    return null;
+    return 'repeated column';
   }
   const physical = meta.type;
   const converted = element.converted_type;
@@ -162,7 +177,7 @@ function decodePlan(element, meta, target) {
       break;
   }
   if (width === 0) {
-    return null;
+    return [physical, logical || converted].filter(Boolean).join(' ');
   }
   return {
     type: PhysicalTypes.indexOf(physical),
@@ -177,8 +192,9 @@ function decodePlan(element, meta, target) {
 }
 
 class ParquetScan {
-  constructor(reader, file, metadata) {
+  constructor(reader, file, metadata, onFallback) {
     this.reader = reader;
+    this.onFallback = onFallback;
     this.file = file;
     this.metadata = metadata;
     // Top-level leaves by name; leaves are the schema elements with a type,
@@ -207,8 +223,9 @@ class ParquetScan {
     const leaf = this.leaves.get(String(name));
     const meta = leaf && this.metadata.row_groups[rowGroup]?.columns?.[leaf.index]?.meta_data;
     const target = meta && builder.columnTarget(name);
-    const plan = target && decodePlan(leaf.element, meta, target);
-    if (!plan) {
+    const plan = target ? decodePlan(leaf.element, meta, target) : 'nested column';
+    if (typeof plan === 'string') {
+      this.onFallback?.(String(name), plan);
       return false;
     }
     const reader = this.reader;
@@ -273,6 +290,7 @@ class ParquetScan {
         arena.free(data);
       }
       if (status === Unsupported) {
+        this.onFallback?.(String(name), 'encoding');
         return false;
       }
       throw new Error(`${where}: ${Errors.get(status) || `decoder error ${status}`}`);

@@ -1,10 +1,14 @@
 import { openOpfsFile } from './browser_storage.js';
 import { readParquetWasmColumnBatches } from './browser_parquet.js';
 import { executeBrowserPipelineScheduled } from './browser_runtime.js';
-import { parquetReaderFor } from './parquet_reader.js';
+import { parquetReaderFor, parquetReaderUnavailable } from './parquet_reader.js';
 
 self.onmessage = async event => {
   const message = event.data || {};
+  if (message.type === 'probe') {
+    self.postMessage({ type: 'reader-status', reason: await parquetReaderUnavailable() });
+    return;
+  }
   if (message.type !== 'run') {
     return;
   }
@@ -12,12 +16,14 @@ self.onmessage = async event => {
   try {
     const progress = createProgressTracker(message.exec, message.dataset);
     const files = new Map();
+    // Columns hyparquet read instead of the module, by cause.
+    const fallbacks = new Map();
     let result;
     try {
       result = await executeBrowserPipelineScheduled(
         message.exec,
         (stage, onProgress, runtime) => readBrowserSourceBatches(
-          message.dataset, files, stage, progress.wrap(stage, onProgress), runtime),
+          message.dataset, files, fallbacks, stage, progress.wrap(stage, onProgress), runtime),
         {
           onProgress(update) {
             self.postMessage({ type: 'progress', progress: update });
@@ -26,7 +32,11 @@ self.onmessage = async event => {
     } finally {
       await closeFiles(files);
     }
-    self.postMessage({ type: 'result', result });
+    self.postMessage({
+      type: 'result',
+      result,
+      parquetFallbacks: [...fallbacks].map(([cause, columns]) => ({ cause, columns: [...columns] })),
+    });
   } catch (error) {
     self.postMessage({
       type: 'error',
@@ -108,7 +118,7 @@ async function closeFiles(files) {
   }
 }
 
-async function* readBrowserSourceBatches(dataset, files, stage, onProgress, runtime) {
+async function* readBrowserSourceBatches(dataset, files, fallbacks, stage, onProgress, runtime) {
   if (!runtime?.shared?.arena || !runtime?.layout) {
     throw new Error('browser source needs shared wasm runtime context');
   }
@@ -128,6 +138,9 @@ async function* readBrowserSourceBatches(dataset, files, stage, onProgress, runt
     arena: runtime.shared.arena,
     layout: runtime.layout,
     reader,
+    onFallback(column, cause) {
+      fallbacks.set(cause, (fallbacks.get(cause) || new Set()).add(column));
+    },
   })) {
     yield batch;
   }

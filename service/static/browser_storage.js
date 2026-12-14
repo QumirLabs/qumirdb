@@ -168,12 +168,18 @@ export async function openOpfsFile(datasetId, fileName) {
   };
 }
 
-// Null where the read-only handle is unavailable: no access modes (the handle
-// would be exclusive) or another context has the file open for writing.
+// False without access modes: the handle would be exclusive (Safari, Firefox).
+export function readOnlySyncAccessSupported() {
+  return typeof FileSystemFileHandle !== 'undefined'
+    && typeof FileSystemFileHandle.prototype.createSyncAccessHandle === 'function'
+    && typeof FileSystemSyncAccessHandle !== 'undefined'
+    && 'mode' in FileSystemSyncAccessHandle.prototype;
+}
+
+// Null where the read-only handle is unavailable: no access modes or another
+// context has the file open for writing.
 async function openReadOnlyAccessHandle(handle) {
-  if (typeof handle.createSyncAccessHandle !== 'function'
-    || typeof FileSystemSyncAccessHandle === 'undefined'
-    || !('mode' in FileSystemSyncAccessHandle.prototype)) {
+  if (!readOnlySyncAccessSupported()) {
     return null;
   }
   try {

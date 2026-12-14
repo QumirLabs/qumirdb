@@ -211,6 +211,10 @@ limit 100;
     </form>
   </dialog>
   <div id="toast" class="toast" hidden></div>
+  <div id="parquet-warning" class="toast parquet-warning" role="status" hidden>
+    <span id="parquet-warning-text"></span>
+    <button type="button" id="parquet-warning-close" aria-label="Close">&times;</button>
+  </div>
 
   <script defer src="https://unpkg.com/codemirror@5/lib/codemirror.js"></script>
   <script defer src="https://unpkg.com/codemirror@5/mode/sql/sql.js"></script>
