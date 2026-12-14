@@ -146,7 +146,12 @@ export async function openOpfsFile(datasetId, fileName) {
   const handle = await dir.getFileHandle(fileName, { create: false });
   const access = await openReadOnlyAccessHandle(handle);
   if (!access) {
-    return { ...asyncBufferFromBlob(await handle.getFile()), close() {} };
+    // busy: the browser has the handles but another context writes the file.
+    return {
+      ...asyncBufferFromBlob(await handle.getFile()),
+      busy: readOnlySyncAccessSupported(),
+      close() {},
+    };
   }
   const byteLength = access.getSize();
   const readInto = (view, at) => {

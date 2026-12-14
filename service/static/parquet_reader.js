@@ -5,7 +5,6 @@
 
 import { instantiateOnQueryMemory } from './browser_runtime.js';
 import { readOnlySyncAccessSupported } from './browser_storage.js';
-import { detectMemory64Support } from './wasm_capabilities.js';
 
 // parquet.thrift Type and CompressionCodec, by hyparquet's names.
 const PhysicalTypes = [
@@ -66,12 +65,13 @@ function loadModule(pointerSize) {
 }
 
 // Why this browser cannot use the module, or null. Runs in a worker, where
-// the sync access handles live; the page tells the user at start.
-export async function parquetReaderUnavailable() {
+// the sync access handles live; the page tells the user at start. The module
+// is the one queries use: pointerSize 4 or 8.
+export async function parquetReaderUnavailable(pointerSize) {
   if (!readOnlySyncAccessSupported()) {
     return 'no read-only file access';
   }
-  if (!(await loadModule(detectMemory64Support() ? 8 : 4))) {
+  if (!(await loadModule(pointerSize))) {
     return 'the reader module failed to load';
   }
   return null;
