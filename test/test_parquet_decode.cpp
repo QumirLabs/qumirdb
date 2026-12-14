@@ -2,6 +2,7 @@
 
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/lib.h>
+#include <qdb/kernel/parquet_decoder.h>
 #include <qdb/kernel/query_modules.h>
 
 #include <arrow/api.h>
@@ -12,9 +13,6 @@
 #include <parquet/file_reader.h>
 #include <parquet/metadata.h>
 #include <parquet/properties.h>
-
-#include <llvm/Object/ObjectFile.h>
-#include <llvm/Support/MemoryBuffer.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 #include <qumir/runner/runner_llvm.h>
@@ -133,16 +131,6 @@ constexpr int64_t ErrorAllocation = -6;
 constexpr int64_t TypeInt64 = 2;
 constexpr int64_t TypeByteArray = 6;
 
-const std::vector<std::string> Entrypoints = {"pq_begin_chunk", "pq_decode", "pq_release"};
-
-NQumir::NAst::TExprPtr DecoderProgram(const std::string& source) {
-    auto library = NQdb::NKernel::ParseFunctionLibrary(NQdb::TestTypes(), source, false);
-    if (!library) {
-        throw std::runtime_error(library.error().ToString());
-    }
-    return NQumir::MakeIntrusive<NQumir::NAst::TBlockExpr>(NQumir::TLocation{}, std::move(*library));
-}
-
 void ReplaceAll(std::string& text, const std::string& from, const std::string& to) {
     for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) {
         text.replace(at, from.size(), to);
@@ -179,9 +167,13 @@ const TDecoder& Decoder() {
         TDecoder result{
             .Runner = std::make_unique<NQumir::TLLVMRunner>(options, nullptr, &NQdb::TestTypes()),
         };
+        auto program = NQdb::NKernel::ParquetDecoderProgram(NQdb::TestTypes(), GuardedDecoderSource());
+        if (!program) {
+            throw std::runtime_error(program.error().ToString());
+        }
         NQdb::NKernel::TQueryModules modules(NQdb::TestTypes(), NQdb::TestModuleBase());
         auto entries = NQdb::CompileKernelAst(
-            *result.Runner, modules, {.Ast = DecoderProgram(GuardedDecoderSource())}, Entrypoints);
+            *result.Runner, modules, {.Ast = std::move(*program)}, NQdb::NKernel::ParquetDecoderEntrypoints());
         if (!entries) {
             throw std::runtime_error(entries.error().what());
         }
@@ -1325,42 +1317,6 @@ TEST(ParquetDecodeAllocation, FailuresGiveTheAllocationCode) {
     }
     EXPECT_GT(failures, 0);
     EXPECT_EQ(DecoderHeap.DanglingAtFailure(), 0);
-}
-
-// The browser loads the decoder as a static wasm32 or wasm64 module: it may
-// import only the query's allocator and the decompression primitive.
-TEST(ParquetDecodeWasm, ImportsOnlyAllocatorAndDecompress) {
-    for (const std::string triple : {"wasm32-unknown-unknown", "wasm64-unknown-unknown"}) {
-        auto options = NQdb::KernelRunnerOptions();
-        options.NativeCode = false;
-        options.TargetTriple = triple;
-        NQumir::TLLVMRunner runner(options, nullptr, &NQdb::TestTypes());
-        NQdb::NKernel::TQueryModules modules(NQdb::TestTypes(), NQdb::TestModuleBase());
-        auto object = NQdb::CompileKernelAstToObject(runner, modules,
-            {.Ast = DecoderProgram(NQdb::NKernel::ReadKernel("parquet", "decode.oz"))}, Entrypoints);
-        ASSERT_TRUE(object) << triple << ": " << object.error().what();
-        auto parsed = llvm::object::ObjectFile::createObjectFile(
-            llvm::MemoryBufferRef(llvm::StringRef(object->data(), object->size()), "decode.o"));
-        ASSERT_TRUE(static_cast<bool>(parsed)) << llvm::toString(parsed.takeError());
-        std::set<std::string> undefined;
-        std::set<std::string> defined;
-        for (const auto& symbol : (*parsed)->symbols()) {
-            auto flags = symbol.getFlags();
-            auto name = symbol.getName();
-            if (!flags || !name) {
-                llvm::consumeError(flags.takeError());
-                llvm::consumeError(name.takeError());
-                continue;
-            }
-            ((*flags & llvm::object::SymbolRef::SF_Undefined) ? undefined : defined).insert(name->str());
-        }
-        // __stack_pointer is the shadow stack that wasm-ld defines.
-        EXPECT_EQ(undefined, (std::set<std::string>{
-            "__stack_pointer", "qdb_alloc", "qdb_free", "qdb_parquet_decompress"})) << triple;
-        for (const auto& entry : Entrypoints) {
-            EXPECT_TRUE(defined.contains(entry)) << triple << " " << entry;
-        }
-    }
 }
 
 // Set by --files=: Parquet files and directories of them, separated by ':'.

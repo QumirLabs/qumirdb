@@ -63,7 +63,7 @@ jobs:
 
     - name: Install packages
       run: |
-        sudo apt-get install -y cmake ninja-build pkg-config llvm-22-dev lld \
+        sudo apt-get install -y cmake ninja-build pkg-config llvm-22-dev clang-22 lld \
           libarrow-dev libparquet-dev libpcre2-dev libreadline-dev liburing-dev \
           g++-16 dpkg-dev
 

@@ -1,0 +1,350 @@
+// The browser's Parquet reader module (service/parquet_reader) as the browser
+// uses it: its imports and memory range, and column chunks decoded through
+// service/static/parquet_reader.js into a WasmSourceBatchBuilder.
+//
+// usage: node test/parquet_reader.mjs <module dir> <service/static dir> [--xml <junit.xml>]
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
+
+import { errorText, runTests, takeXmlOption } from './js_harness.mjs';
+
+const args = process.argv.slice(2);
+const xml = takeXmlOption(args);
+if (args.length !== 2) {
+  throw new Error('usage: parquet_reader.mjs <module dir> <service/static dir> [--xml <junit.xml>]');
+}
+const [moduleDir, staticDir] = args;
+const staticModule = name => import(pathToFileURL(path.join(staticDir, name)).href);
+const { ParquetReader } = await staticModule('parquet_reader.js');
+const { WasmSourceBatchBuilder } = await staticModule('browser_runtime.js');
+const { BucketAllocator } = await staticModule('wasm_allocator.js');
+
+const KiB = 1024;
+const Rows = 1000;
+
+function loadModule(bits) {
+  return new WebAssembly.Module(readFileSync(path.join(moduleDir, `parquet_decode${bits}.wasm`)));
+}
+
+// The query memory of a wasm32 or wasm64 kernel module with its allocator above 1 MiB.
+function queryMemory(bits) {
+  const memory = bits === 64
+    ? new WebAssembly.Memory({ initial: 32n, address: 'i64' })
+    : new WebAssembly.Memory({ initial: 32 });
+  const allocator = new BucketAllocator(memory, 1 << 20);
+  const arena = {
+    memory,
+    alloc: size => allocator.malloc(size),
+    free: ptr => allocator.free(ptr),
+    view: () => new DataView(memory.buffer),
+    bytes: () => new Uint8Array(memory.buffer),
+  };
+  const pointer = value => (bits === 64 ? BigInt(value) : Number(value));
+  const env = {
+    memory,
+    qdb_alloc: size => pointer(arena.alloc(Number(size))),
+    qdb_free: ptr => arena.free(Number(ptr)),
+  };
+  return { memory, arena, env };
+}
+
+// ---- A Parquet writer for single pages: thrift compact headers, RLE/bit-packed runs ----
+
+function varint(out, value) {
+  while (value >= 0x80) {
+    out.push((value & 0x7f) | 0x80);
+    value = Math.floor(value / 128);
+  }
+  out.push(value);
+}
+
+// A struct of i32 and struct fields: [[id, number | fields], ...].
+function thriftStruct(out, fields) {
+  let last = 0;
+  for (const [id, value] of fields) {
+    if (typeof value === 'number') {
+      out.push(((id - last) << 4) | 5);
+      varint(out, ((value << 1) ^ (value >> 31)) >>> 0);
+    } else {
+      out.push(((id - last) << 4) | 12);
+      thriftStruct(out, value);
+    }
+    last = id;
+  }
+  out.push(0);
+}
+
+// One bit-packed run of `values`, `width` bits each.
+function bitPacked(values, width) {
+  const groups = Math.ceil(values.length / 8);
+  const out = [];
+  varint(out, (groups << 1) | 1);
+  const bytes = new Uint8Array(groups * width);
+  values.forEach((value, i) => {
+    for (let bit = 0; bit < width; ++bit) {
+      if ((value >> bit) & 1) {
+        const at = i * width + bit;
+        bytes[at >> 3] |= 1 << (at & 7);
+      }
+    }
+  });
+  return Uint8Array.from([...out, ...bytes]);
+}
+
+function concat(parts) {
+  const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
+function le32(value) {
+  const bytes = new Uint8Array(4);
+  new DataView(bytes.buffer).setInt32(0, value, true);
+  return bytes;
+}
+
+function le64(values) {
+  const bytes = new Uint8Array(values.length * 8);
+  values.forEach((value, i) => new DataView(bytes.buffer).setBigInt64(i * 8, BigInt(value), true));
+  return bytes;
+}
+
+function plainStrings(values) {
+  return concat(values.flatMap(value => {
+    const bytes = new TextEncoder().encode(value);
+    return [le32(bytes.length), bytes];
+  }));
+}
+
+// Definition levels of a v1 page: a 4-byte length, then the runs.
+function definitionLevels(valid) {
+  const runs = bitPacked(valid.map(Number), 1);
+  return concat([le32(runs.length), runs]);
+}
+
+function compress(codec, body) {
+  return codec === 'ZSTD' ? new Uint8Array(zlib.zstdCompressSync(body)) : body;
+}
+
+// type: 0 data page v1, 2 dictionary page; encoding by parquet.thrift.
+function page(type, body, count, encoding, codec, uncompressedSize = body.length) {
+  const stored = compress(codec, body);
+  const header = [];
+  const pageHeader = type === 2
+    ? [7, [[1, count], [2, encoding]]]
+    : [5, [[1, count], [2, encoding], [3, 3], [4, 3]]];
+  thriftStruct(header, [[1, type], [2, uncompressedSize], [3, stored.length], pageHeader]);
+  return concat([Uint8Array.from(header), stored]);
+}
+
+// A file of one row group: columns [{ element, codec, pages }].
+function parquetFile(columns) {
+  const parts = [Uint8Array.from([0x50, 0x41, 0x52, 0x31])];
+  let offset = 4;
+  const chunks = columns.map(({ element, codec, pages }) => {
+    const bytes = concat(pages);
+    parts.push(bytes);
+    const meta = {
+      type: element.type,
+      codec,
+      path_in_schema: [element.name],
+      num_values: BigInt(Rows),
+      data_page_offset: BigInt(offset),
+      total_compressed_size: BigInt(bytes.length),
+    };
+    offset += bytes.length;
+    return { meta_data: meta };
+  });
+  const bytes = concat(parts);
+  return {
+    file: {
+      byteLength: bytes.length,
+      readInto(view, at) {
+        view.set(bytes.subarray(at, at + view.length));
+      },
+    },
+    metadata: {
+      schema: [{ name: 'schema', num_children: columns.length }, ...columns.map(column => column.element)],
+      num_rows: BigInt(Rows),
+      row_groups: [{ num_rows: BigInt(Rows), columns: chunks }],
+    },
+  };
+}
+
+const rows = Array.from({ length: Rows }, (_, i) => i);
+const prices = [1999n, -5n, 123456789012n, 0n];
+const words = ['', 'ZSTD', 'строка', 'a longer value of more than sixteen bytes'];
+const valid = rows.map(i => i % 7 !== 3);
+
+// The columns of the test file, by name: the decoded values each must give.
+const columns = [
+  {
+    // dictionary-encoded DECIMAL(15,2) over INT64, two data pages
+    spec: { name: 'price', type: 'decimal(15,2)', precision: 15, scale: 2 },
+    element: { name: 'price', type: 'INT64', repetition_type: 'REQUIRED',
+      converted_type: 'DECIMAL', scale: 2, precision: 15 },
+    codec: 'ZSTD',
+    pages: [
+      page(2, le64(prices), prices.length, 0, 'ZSTD'),
+      page(0, concat([Uint8Array.of(2), bitPacked(rows.slice(0, 600).map(i => i % 4), 2)]), 600, 8, 'ZSTD'),
+      page(0, concat([Uint8Array.of(2), bitPacked(rows.slice(600).map(i => i % 4), 2)]), 400, 8, 'ZSTD'),
+    ],
+    expected: rows.map(i => prices[i % 4]),
+  },
+  {
+    // PLAIN UTF-8 strings with nulls
+    spec: { name: 'word', type: 'Nullable<string>', storageType: 'string', nullable: true },
+    element: { name: 'word', type: 'BYTE_ARRAY', repetition_type: 'OPTIONAL', converted_type: 'UTF8' },
+    codec: 'ZSTD',
+    pages: [page(0, concat([definitionLevels(valid),
+      plainStrings(rows.filter(i => valid[i]).map(i => words[i % 4]))]), Rows, 0, 'ZSTD')],
+    expected: rows.map(i => (valid[i] ? words[i % 4] : null)),
+  },
+  {
+    // an uncompressed nullable DATE without nulls: no mask
+    spec: { name: 'day', type: 'Nullable<i32>', storageType: 'i32', nullable: true },
+    element: { name: 'day', type: 'INT32', repetition_type: 'OPTIONAL', converted_type: 'DATE' },
+    codec: 'UNCOMPRESSED',
+    pages: [page(0, concat([definitionLevels(rows.map(() => true)), ...rows.map(i => le32(18000 + i))]),
+      Rows, 0, 'UNCOMPRESSED')],
+    expected: rows.map(i => 18000 + i),
+  },
+  {
+    // DECIMAL(9,2) over INT32 is widened to the i64 of the column
+    spec: { name: 'small', type: 'decimal(9,2)', precision: 9, scale: 2 },
+    element: { name: 'small', type: 'INT32', repetition_type: 'REQUIRED',
+      converted_type: 'DECIMAL', scale: 2, precision: 9 },
+    codec: 'ZSTD',
+    pages: [page(0, concat(rows.map(i => le32(i - 500))), Rows, 0, 'ZSTD')],
+    expected: rows.map(i => BigInt(i - 500)),
+  },
+  {
+    // SNAPPY is not in the module: hyparquet reads the chunk
+    spec: { name: 'snappy', type: 'i64' },
+    element: { name: 'snappy', type: 'INT64', repetition_type: 'REQUIRED' },
+    codec: 'SNAPPY',
+    pages: [page(0, le64(rows), Rows, 0, 'UNCOMPRESSED')],
+    fallback: true,
+  },
+  {
+    // DELTA_BINARY_PACKED: the decoder returns -2 and hyparquet reads the chunk
+    spec: { name: 'delta', type: 'i64' },
+    element: { name: 'delta', type: 'INT64', repetition_type: 'REQUIRED' },
+    codec: 'ZSTD',
+    pages: [page(0, le64(rows), Rows, 5, 'ZSTD')],
+    fallback: true,
+  },
+  {
+    // hyparquet turns timestamps into milliseconds: it keeps them
+    spec: { name: 'stamp', type: 'i64' },
+    element: { name: 'stamp', type: 'INT64', repetition_type: 'REQUIRED', converted_type: 'TIMESTAMP_MICROS' },
+    codec: 'ZSTD',
+    pages: [page(0, le64(rows), Rows, 0, 'ZSTD')],
+    fallback: true,
+  },
+  {
+    // a page over the host's MaxPageSize (128 MiB) is corrupt data
+    spec: { name: 'huge', type: 'i64' },
+    element: { name: 'huge', type: 'INT64', repetition_type: 'REQUIRED' },
+    codec: 'ZSTD',
+    pages: [page(0, le64(rows), Rows, 0, 'ZSTD', (128 << 20) + 1)],
+    error: /Parquet column huge, row group 0: corrupt data/,
+  },
+  {
+    // a ZSTD frame that is not one fails the query
+    spec: { name: 'broken', type: 'i64' },
+    element: { name: 'broken', type: 'INT64', repetition_type: 'REQUIRED' },
+    codec: 'ZSTD',
+    pages: [(() => {
+      const bytes = page(0, le64(rows), Rows, 0, 'ZSTD');
+      bytes.fill(0x5a, bytes.length - 40);
+      return bytes;
+    })()],
+    error: /Parquet column broken, row group 0: decompression failed/,
+  },
+];
+
+function readColumn(memory, builder, index, column) {
+  const buffer = memory.buffer;
+  const mask = builder.maskPtrs[index];
+  const isNull = row => mask !== 0 && ((new Uint8Array(buffer)[mask + (row >> 3)] >> (row & 7)) & 1) === 0;
+  if (column.spec.storageType === 'string') {
+    const offsets = new Int32Array(buffer, builder.offsetsPtrs[index], Rows + 1);
+    const data = builder.dataPtrs[index];
+    return rows.map(row => (isNull(row) ? null : new TextDecoder().decode(
+      new Uint8Array(buffer, data + offsets[row], offsets[row + 1] - offsets[row]))));
+  }
+  if (column.spec.storageType === 'i32') {
+    return Array.from(new Int32Array(buffer, builder.dataPtrs[index], Rows));
+  }
+  return Array.from(new BigInt64Array(buffer, builder.dataPtrs[index], Rows));
+}
+
+function decodeTest(bits) {
+  return {
+    name: `decode_wasm${bits}`,
+    async run() {
+      const { memory, arena, env } = queryMemory(bits);
+      const instance = await WebAssembly.instantiate(loadModule(bits), { env });
+      const reader = new ParquetReader(instance, { memory, arena }, bits / 8);
+      const { file, metadata } = parquetFile(columns);
+      const layout = { column: { size: 56 }, rowset: { size: 64 } };
+      const builder = new WasmSourceBatchBuilder(arena, layout, columns.map(column => column.spec), Rows);
+      const scan = reader.scan(file, metadata);
+      columns.forEach((column, index) => {
+        const name = column.spec.name;
+        if (column.error) {
+          assert.throws(() => scan.decodeColumn(builder, name, 0, Rows), column.error);
+          return;
+        }
+        const decoded = scan.decodeColumn(builder, name, 0, Rows);
+        assert.equal(decoded, !column.fallback, name);
+        if (column.fallback) {
+          assert.equal(builder.nextRows[index], 0, `${name}: rows left for hyparquet`);
+          return;
+        }
+        assert.equal(builder.nextRows[index], Rows, name);
+        assert.deepEqual(readColumn(memory, builder, index, column), column.expected, name);
+        assert.equal(builder.maskPtrs[index] !== 0, column.expected.includes(null), `${name}: mask`);
+      });
+      scan.release();
+    },
+  };
+}
+
+// The module imports the kernels' memory and allocator only, and its data
+// and stack stay in [256 KiB, 1 MiB) of the query memory.
+function moduleTest(bits) {
+  return {
+    name: `module_wasm${bits}`,
+    async run() {
+      const module = loadModule(bits);
+      const imports = WebAssembly.Module.imports(module)
+        .map(item => `${item.module}.${item.name}:${item.kind}`).sort();
+      assert.deepEqual(imports, ['env.memory:memory', 'env.qdb_alloc:function', 'env.qdb_free:function']);
+      const exports = WebAssembly.Module.exports(module).map(item => item.name).sort();
+      assert.deepEqual(exports, ['__heap_base', 'pq_begin_chunk', 'pq_decode', 'pq_release']);
+      const instance = await WebAssembly.instantiate(module, { env: queryMemory(bits).env });
+      const heapBase = Number(instance.exports.__heap_base.value);
+      assert.ok(heapBase > 256 * KiB && heapBase <= 1024 * KiB, `__heap_base ${heapBase}`);
+    },
+  };
+}
+
+try {
+  const tests = [32, 64].flatMap(bits => [moduleTest(bits), decodeTest(bits)]);
+  if (await runTests('parquet-reader', tests, { xml }) > 0) {
+    process.exitCode = 1;
+  }
+} catch (error) {
+  console.error(`parquet_reader.mjs: ${errorText(error)}`);
+  process.exitCode = 1;
+}

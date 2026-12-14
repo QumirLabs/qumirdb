@@ -95,6 +95,7 @@ add_library(qumirdb
     kernel/finalize.cpp
     kernel/finalize_fused.cpp
     kernel/image.cpp
+    kernel/parquet_decoder.cpp
     exec/instrumentation/operator.cpp
     scheduler/instrumentation/task.cpp
     exec/runtime_filter.cpp

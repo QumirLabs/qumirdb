@@ -1204,6 +1204,15 @@ private:
         if (uriPath.empty() || uriPath == "/") {
             uriPath = "/index.html";
         }
+        // Packages install the Parquet reader modules with the static files;
+        // a working copy builds them next to qdb.
+        std::error_code ec;
+        if ((uriPath == "/parquet_decode32.wasm" || uriPath == "/parquet_decode64.wasm")
+            && !std::filesystem::exists(StaticBase_ / uriPath.substr(1), ec))
+        {
+            co_await ServeFile(response, std::move(uriPath), BinaryBase_);
+            co_return;
+        }
         co_await ServeFile(response, std::move(uriPath), StaticBase_);
     }
 
@@ -1268,6 +1277,8 @@ private:
             {".txt", "text/plain; charset=utf-8"},
             {".md", "text/markdown; charset=utf-8"},
             {".parquet", "application/vnd.apache.parquet"},
+            // WebAssembly.compileStreaming accepts no other type.
+            {".wasm", "application/wasm"},
         };
         auto it = types.find(ext);
         return it == types.end() ? "application/octet-stream" : it->second;
