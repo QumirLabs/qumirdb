@@ -80,9 +80,7 @@ add_library(regtest_lib STATIC regtest_lib.cpp)
 target_link_libraries(regtest_lib PUBLIC qumirdb)
 target_include_directories(regtest_lib PRIVATE ${LLVM_INCLUDE_DIRS})
 target_compile_options(regtest_lib PRIVATE -Wno-character-conversion)
-# Reads the imports of the decoder's wasm objects with LLVM's object library.
 ut(test_parquet_decode test_parquet_decode.cpp)
-target_include_directories(test_parquet_decode PRIVATE ${LLVM_INCLUDE_DIRS})
 ut_executable(test_reg test_reg.cpp)
 target_sources(test_reg PRIVATE test_regtest_lib.cpp)
 target_link_libraries(test_reg regtest_lib)
@@ -189,6 +187,15 @@ if(QDB_NODE_EXECUTABLE)
             ${CMAKE_SOURCE_DIR}/test/regtest
             ${CMAKE_SOURCE_DIR}/test/plan_export/goldens
             --xml ${CMAKE_CURRENT_BINARY_DIR}/test_plan_export_integration.xml
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+    )
+    # The browser's Parquet reader module: its imports, memory range and decoding.
+    add_test(
+        NAME test_parquet_reader_js
+        COMMAND ${QDB_NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/parquet_reader.mjs
+            ${QDB_PARQUET_READER_DIR}
+            ${CMAKE_SOURCE_DIR}/service/static
+            --xml ${CMAKE_CURRENT_BINARY_DIR}/test_parquet_reader_js.xml
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     )
     # The browser runner's own handling of expected errors.

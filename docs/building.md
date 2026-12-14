@@ -11,6 +11,10 @@ Requirements:
 - Readline
 - liburing (optional, Linux): enables the `uring` poller in coroio; the Debian packages are built with it
 - GoogleTest
+- With tests or the web service: clang with the WebAssembly target (the clang
+  of the LLVM installation is found first) and `wasm-ld`, which build the
+  browser's Parquet reader module from `qdb/kernel/parquet/decode.oz` and the
+  `externals/zstd` submodule
 
 Configure and build:
 
@@ -35,8 +39,9 @@ Run one test binary directly:
 
 When Node.js is installed, CTest also runs the browser WASM runtime checks:
 `test_reg_js` runs the shared SQL regression suites (see
-[test/regtest/README.md](../test/regtest/README.md)), and
-`test_plan_export_integration` covers browser-only contracts.
+[test/regtest/README.md](../test/regtest/README.md)),
+`test_plan_export_integration` covers browser-only contracts, and
+`test_parquet_reader_js` checks the Parquet reader module.
 
 ## External modules
 

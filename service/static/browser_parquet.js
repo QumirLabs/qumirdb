@@ -342,7 +342,9 @@ export async function* readParquetColumnBatches(file, requestedColumns, options 
   }
 }
 
-// `file` is a hyparquet AsyncBuffer.
+// `file` is a hyparquet AsyncBuffer. With options.reader, the Parquet reader
+// module, a file with readInto has its column chunks decoded by the module;
+// hyparquet reads the columns the module cannot.
 export async function* readParquetWasmColumnBatches(file, requestedColumns, options = {}) {
   if (!options.arena || !options.layout) {
     throw new Error('direct parquet source needs shared wasm memory');
@@ -356,50 +358,65 @@ export async function* readParquetWasmColumnBatches(file, requestedColumns, opti
   const ranges = rowGroupRanges(metadata);
   const totalRows = Number(metadata.num_rows ?? metadata.numRows ?? 0);
   const totalUnits = Math.max(totalRows * Math.max(columnNames.length, 1), 1);
+  const scan = options.reader && file.readInto ? options.reader.scan(file, metadata) : null;
   let completedUnits = 0;
 
-  for (let index = 0; index < ranges.length; ++index) {
-    const range = ranges[index];
-    let rangeUnits = 0;
-    const batch = await readParquetWasmColumnsRange(
-      file,
-      specs,
-      columnNames,
-      range,
-      options,
-      progress => {
-        rangeUnits += progress.units;
-        if (options.onProgress) {
-          options.onProgress({
-            phase: 'read',
-            rowGroup: index,
-            rowGroupCount: ranges.length,
-            rows: range.end,
-            totalRows,
-            completedUnits: completedUnits + rangeUnits,
-            totalUnits,
-          });
-        }
-      });
-    completedUnits += (range.end - range.start) * Math.max(columnNames.length, 1);
-    yield batch;
+  try {
+    for (let index = 0; index < ranges.length; ++index) {
+      const range = ranges[index];
+      let rangeUnits = 0;
+      const batch = await readParquetWasmColumnsRange(
+        file,
+        metadata,
+        specs,
+        columnNames,
+        range,
+        index,
+        scan,
+        options,
+        progress => {
+          rangeUnits += progress.units;
+          if (options.onProgress) {
+            options.onProgress({
+              phase: 'read',
+              rowGroup: index,
+              rowGroupCount: ranges.length,
+              rows: range.end,
+              totalRows,
+              completedUnits: completedUnits + rangeUnits,
+              totalUnits,
+            });
+          }
+        });
+      completedUnits += (range.end - range.start) * Math.max(columnNames.length, 1);
+      yield batch;
+    }
+  } finally {
+    scan?.release();
   }
 }
 
 async function readParquetWasmColumnsRange(
-    file, specs, columnNames, range, options, onProgress = null) {
+    file, metadata, specs, columnNames, range, rowGroup, scan, options, onProgress = null) {
   const parquet = await loadHyparquet();
-  let rowCount = range ? range.end - range.start : null;
-  if (rowCount == null) {
-    const metadata = await parquet.parquetMetadataAsync(file);
-    rowCount = Number(metadata.num_rows ?? metadata.numRows ?? 0);
-  }
+  const rowCount = range
+    ? range.end - range.start
+    : Number(metadata.num_rows ?? metadata.numRows ?? 0);
   const builder = new WasmSourceBatchBuilder(
     options.arena,
     options.layout,
     specs,
     rowCount);
-  if (columnNames.length === 0) {
+  const pending = columnNames.filter(name => {
+    if (!scan?.decodeColumn(builder, name, rowGroup, rowCount)) {
+      return true;
+    }
+    if (onProgress) {
+      onProgress({ units: rowCount });
+    }
+    return false;
+  });
+  if (pending.length === 0) {
     return builder.finish();
   }
 
@@ -409,10 +426,11 @@ async function readParquetWasmColumnsRange(
     throw new Error('hyparquet parquetRead API is not available');
   }
 
-  const columnSet = new Set(columnNames.map(name => String(name)));
+  const columnSet = new Set(pending.map(name => String(name)));
   const readOptions = {
     file,
-    columns: columnNames,
+    metadata,
+    columns: pending,
     compressors,
     onChunk({ columnName, columnData, rowStart, rowEnd }) {
       const name = String(columnName);

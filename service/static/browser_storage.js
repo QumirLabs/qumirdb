@@ -138,6 +138,8 @@ export async function writeOpfsFileStream(datasetId, fileName, stream, options =
 // A dataset file as a hyparquet AsyncBuffer for one query; close() ends it.
 // Where the browser has read-only sync access handles (Chrome), reads go
 // through one; it blocks writes and removal of the file until it is closed.
+// Such a file also has readInto(view, at), which reads straight into a view of
+// wasm memory.
 export async function openOpfsFile(datasetId, fileName) {
   const root = await datasetsDir(false);
   const dir = await root.getDirectoryHandle(datasetId, { create: false });
@@ -147,13 +149,17 @@ export async function openOpfsFile(datasetId, fileName) {
     return { ...asyncBufferFromBlob(await handle.getFile()), close() {} };
   }
   const byteLength = access.getSize();
+  const readInto = (view, at) => {
+    if (access.read(view, { at }) !== view.length) {
+      throw new Error(`short read of ${fileName} at ${at}`);
+    }
+  };
   return {
     byteLength,
+    readInto,
     slice(start, end = byteLength) {
       const bytes = new Uint8Array(end - start);
-      if (access.read(bytes, { at: start }) !== bytes.length) {
-        throw new Error(`short read of ${fileName} at ${start}`);
-      }
+      readInto(bytes, start);
       return bytes.buffer;
     },
     close() {

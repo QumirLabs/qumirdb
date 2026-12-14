@@ -373,6 +373,36 @@ export class WasmSourceBatchBuilder {
     this.dataCaps[index] = next;
   }
 
+  // Where a reader that decodes in place writes column `name`: its storage
+  // type, its decimal scale (-1 for other types), and its buffer of fixed-width
+  // values or, for strings, of rowCount + 1 offsets.
+  columnTarget(name) {
+    const index = this.nameToIndex.get(String(name));
+    if (index === undefined) {
+      return null;
+    }
+    const column = this.columns[index];
+    return {
+      index,
+      storage: storageTypeName(column),
+      scale: isDecimalColumn(column) ? decimalScale(column) : -1,
+      dataPtr: this.dataPtrs[index],
+      offsetsPtr: this.offsetsPtrs[index],
+    };
+  }
+
+  // Column `index` was decoded in place for every row. It takes over the
+  // string storage and the validity mask (0 without nulls) the reader allocated.
+  finishDecodedColumn(index, { stringData = 0, stringCap = 0, stringBytes = 0, mask = 0 }) {
+    if (isStringColumn(this.columns[index])) {
+      this.dataPtrs[index] = stringData;
+      this.dataCaps[index] = stringCap;
+      this.stringByteSizes[index] = stringBytes;
+    }
+    this.maskPtrs[index] = mask;
+    this.nextRows[index] = this.rowCount;
+  }
+
   ensureMask(index) {
     if (this.maskPtrs[index]) {
       return;
@@ -1448,6 +1478,15 @@ async function instantiateQueryKernel(shared) {
     return shared.kernelInstance;
   })();
   return shared.kernelInstancePromise;
+}
+
+// A static module, such as the Parquet reader, on the query's memory with the
+// kernels' env.
+export function instantiateOnQueryMemory(module, shared) {
+  const holder = { memory: shared.memory, arena: shared.arena };
+  const env = createQdbEnv(() => holder.memory, holder);
+  env.memory = shared.memory;
+  return WebAssembly.instantiate(module, { env });
 }
 
 // Return one entry from the shared query-level wasm instance.
