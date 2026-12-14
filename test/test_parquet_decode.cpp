@@ -1,18 +1,23 @@
 #include <gtest/gtest.h>
 
+#include <qdb/io/parquet/column_scan.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/lib.h>
 #include <qdb/kernel/parquet_decoder.h>
 #include <qdb/kernel/query_modules.h>
+#include <qdb/plan/types/decimal.h>
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>
 #include <arrow/util/compression.h>
 #include <parquet/arrow/writer.h>
 #include <parquet/column_reader.h>
+#include <parquet/column_writer.h>
 #include <parquet/file_reader.h>
+#include <parquet/file_writer.h>
 #include <parquet/metadata.h>
 #include <parquet/properties.h>
+#include <parquet/schema.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 #include <qumir/runner/runner_llvm.h>
@@ -23,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -68,6 +74,8 @@ struct TPqColumn {
     int64_t Type;
     int64_t MaxDef;
     int64_t MaxPageSize;
+    int64_t TypeLength;
+    int64_t DecimalWidth;
     int64_t Kind;
     int64_t Width;
     int64_t Status;
@@ -105,7 +113,7 @@ struct TPqOutput {
 
 static_assert(sizeof(TPqBytes) == 4 * 8);
 static_assert(sizeof(TPqRle) == 8 * 8);
-static_assert(sizeof(TPqColumn) == 47 * 8);
+static_assert(sizeof(TPqColumn) == 49 * 8);
 static_assert(sizeof(TPqOutput) == 7 * 8);
 
 // The decoder reads whole 8- and 16-byte words past the end of a chunk.
@@ -130,6 +138,7 @@ constexpr int64_t ErrorAllocation = -6;
 
 constexpr int64_t TypeInt64 = 2;
 constexpr int64_t TypeByteArray = 6;
+constexpr int64_t TypeFixedLenByteArray = 7;
 
 void ReplaceAll(std::string& text, const std::string& from, const std::string& to) {
     for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) {
@@ -351,9 +360,10 @@ bool Bit(const uint8_t* bitmap, int64_t index) {
 
 // One column chunk as parquet-cpp, Arrow's Parquet reader, reads it: a row is
 // valid when its definition level is the maximum; null rows hold 0 or "".
+// Fixed values are zero-extended; a decimal is its storage of 8 or 16 bytes.
 struct TExpectedChunk {
     std::vector<uint8_t> Valid;
-    std::vector<uint64_t> Fixed;
+    std::vector<unsigned __int128> Fixed;
     std::string Bytes;
     std::vector<int64_t> Ends;
 };
@@ -378,12 +388,46 @@ void ReadPhysical(parquet::ColumnReader& reader, int16_t maxDef, TStore store, T
     }
 }
 
+// The bytes of the decimal storage the host has the decoder write a
+// FIXED_LEN_BYTE_ARRAY column as (DecimalStorageOf); 0 when it is not a decimal.
+int64_t DecimalWidth(const parquet::ColumnDescriptor& descr) {
+    if (descr.physical_type() != parquet::Type::FIXED_LEN_BYTE_ARRAY
+        || descr.converted_type() != parquet::ConvertedType::DECIMAL
+        || descr.type_precision() < 1 || descr.type_precision() > NQdb::MaxDecimalPrecision)
+    {
+        return 0;
+    }
+    return NQdb::DecimalStorageBytes({.Precision = descr.type_precision(), .Scale = descr.type_scale()});
+}
+
+// A FIXED_LEN_BYTE_ARRAY decimal as the native engine reads it: the reference
+// for the decoder is TParquetColumnScan, not a second copy of its conversion.
+void ReadNativeDecimals(parquet::ParquetFileReader& file, int rowGroup, int column, TExpectedChunk& out) {
+    const auto* descr = file.metadata()->schema()->Column(column);
+    const int64_t rows = file.metadata()->RowGroup(rowGroup)->num_rows();
+    NQdb::TParquetColumnScan scan(file, column, arrow::decimal128(descr->type_precision(), descr->type_scale()),
+        {rowGroup}, arrow::default_memory_pool());
+    const auto values = scan.Read(rows).Values;
+    const int64_t width = DecimalWidth(*descr);
+    const uint8_t* data = values->data()->buffers[1]->data();
+    for (int64_t row = 0; row < rows; ++row) {
+        out.Valid.push_back(values->IsValid(row));
+        unsigned __int128 bits = 0;
+        std::memcpy(&bits, data + row * width, static_cast<size_t>(width));
+        out.Fixed.push_back(bits);
+    }
+}
+
 TExpectedChunk ReadExpected(parquet::ParquetFileReader& file, int rowGroup, int column) {
     TExpectedChunk out;
+    if (file.metadata()->schema()->Column(column)->physical_type() == parquet::Type::FIXED_LEN_BYTE_ARRAY) {
+        ReadNativeDecimals(file, rowGroup, column, out);
+        return out;
+    }
     auto reader = file.RowGroup(rowGroup)->Column(column);
     const int16_t maxDef = reader->descr()->max_definition_level();
     auto fixed = [&]<typename T>(const T* value) {
-        uint64_t bits = 0;
+        unsigned __int128 bits = 0;
         if (value) {
             std::memcpy(&bits, value, sizeof(T));
         }
@@ -455,18 +499,21 @@ struct TChunkResult {
 // Decodes rows of a chunk batchRows at a time and compares every row with
 // expected; the failAt-th allocation of the decoder fails when it is not 0.
 TChunkResult DecodeAndCompare(
-    const std::vector<uint8_t>& chunk, TCodecs& codecs, int64_t codec, int64_t physicalType, int64_t maxDef,
+    const std::vector<uint8_t>& chunk, TCodecs& codecs, int64_t codec, const parquet::ColumnDescriptor& descr,
     const TExpectedChunk& expected, int64_t batchRows, int64_t failAt = 0)
 {
     const auto& decoder = Decoder();
+    const int64_t maxDef = descr.max_definition_level();
     TPqColumn column{};
     column.Chunk = chunk.data();
     column.ChunkSize = static_cast<int64_t>(chunk.size()) - Padding;
     column.Codec = codec;
     column.Codecs = &codecs;
-    column.Type = physicalType;
+    column.Type = static_cast<int64_t>(descr.physical_type());
     column.MaxDef = maxDef;
     column.MaxPageSize = MaxPageSize;
+    column.TypeLength = descr.type_length();
+    column.DecimalWidth = DecimalWidth(descr);
     DecoderHeap.FailIn(failAt, &column);
     TChunkResult result;
     result.Status = decoder.Begin(&column);
@@ -479,7 +526,7 @@ TChunkResult DecodeAndCompare(
     };
     for (int64_t first = 0; result.Status == 0 && first < totalRows; first += batchRows) {
         const int64_t rows = std::min(batchRows, totalRows - first);
-        const int64_t width = column.Kind == 1
+        const int64_t width = column.Kind == 1 || column.Kind == 4
             ? column.Width
             : 0;
         std::vector<uint8_t> data(static_cast<size_t>(column.Kind == 2 ? (rows + 7) / 8 : rows * width));
@@ -520,7 +567,7 @@ TChunkResult DecodeAndCompare(
                     mismatch(row, "boolean");
                 }
             } else {
-                uint64_t got = 0;
+                unsigned __int128 got = 0;
                 std::memcpy(&got, data.data() + i * width, static_cast<size_t>(width));
                 if (got != expected.Fixed[row]) {
                     mismatch(row, "value");
@@ -551,8 +598,11 @@ bool SupportedEncodings(const parquet::ColumnChunkMetaData& chunk) {
     });
 }
 
-bool SupportedType(parquet::Type::type type) {
-    return type != parquet::Type::INT96 && type != parquet::Type::FIXED_LEN_BYTE_ARRAY;
+bool SupportedType(const parquet::ColumnDescriptor& descr) {
+    if (descr.physical_type() == parquet::Type::FIXED_LEN_BYTE_ARRAY) {
+        return DecimalWidth(descr) > 0 && descr.type_length() <= 16;
+    }
+    return descr.physical_type() != parquet::Type::INT96;
 }
 
 struct TFileReport {
@@ -587,15 +637,14 @@ TFileReport CheckFile(const std::string& path, int64_t batchRows) {
                 report.Failures.push_back(where + ": not a flat column with a codec of the test");
                 continue;
             }
-            const bool supported = SupportedType(descr->physical_type()) && SupportedEncodings(*chunk);
+            const bool supported = SupportedType(*descr) && SupportedEncodings(*chunk);
             TExpectedChunk expected;
-            if (SupportedType(descr->physical_type())) {
+            if (SupportedType(*descr)) {
                 expected = ReadExpected(*file, rowGroup, c);
             } else {
                 expected.Valid.resize(static_cast<size_t>(group->num_rows()));
             }
-            const auto result = DecodeAndCompare(ReadChunk(path, *chunk), codecs, *codec,
-                static_cast<int64_t>(descr->physical_type()), descr->max_definition_level(), expected, batchRows);
+            const auto result = DecodeAndCompare(ReadChunk(path, *chunk), codecs, *codec, *descr, expected, batchRows);
             ++report.Chunks;
             if (!supported) {
                 if (result.Status != ErrorUnsupported) {
@@ -643,7 +692,8 @@ void Check(const arrow::Status& status) {
 
 // Every type and shape the decoder reads: required and optional columns,
 // all-null columns, empty and long strings, low-cardinality strings that stay
-// dictionary encoded, and unique strings whose dictionary falls back to PLAIN.
+// dictionary encoded, unique strings whose dictionary falls back to PLAIN, and
+// decimals in FIXED_LEN_BYTE_ARRAY of 7, 8 and 16 bytes.
 std::shared_ptr<arrow::Table> MakeTable(int64_t rows, uint32_t seed) {
     std::mt19937 random(seed);
     arrow::Int32Builder i32;
@@ -664,6 +714,11 @@ std::shared_ptr<arrow::Table> MakeTable(int64_t rows, uint32_t seed) {
     arrow::StringBuilder text;
     arrow::StringBuilder unique;
     arrow::StringBuilder nullStrings;
+    arrow::Decimal128Builder dec15n(arrow::decimal128(15, 2));
+    arrow::Decimal128Builder dec18(arrow::decimal128(18, 2));
+    arrow::Decimal128Builder dec38n(arrow::decimal128(38, 2));
+    const std::vector<int64_t> prices = {199, -5, 12345678901234, 0, -999999999999999, 999999999999999};
+    const __int128 limit38 = static_cast<__int128>(10000000000000000000ull) * 10000000000000000000ull;
     // Dictionary values up to 16 bytes take the decoder's single-copy path.
     const std::vector<std::string> shortModes = {"AIR", "MAIL", "SHIP", "TRUCK", "", "1-URGENT"};
     const std::vector<std::string> modes = {"AIR", "MAIL", "", "DELIVER IN PERSON",
@@ -692,6 +747,14 @@ std::shared_ptr<arrow::Table> MakeTable(int64_t rows, uint32_t seed) {
         Check(text.Append(value));
         Check(unique.Append("value-" + std::to_string(row) + "-" + std::to_string(random())));
         Check(nullStrings.AppendNull());
+        Check(null ? dec15n.AppendNull() : dec15n.Append(arrow::Decimal128(prices[random() % prices.size()])));
+        const auto wide = static_cast<int64_t>((static_cast<uint64_t>(random()) << 32) | random());
+        Check(dec18.Append(arrow::Decimal128(wide % 1000000000000000000)));
+        const auto huge = static_cast<__int128>((static_cast<unsigned __int128>(wide) << 64)
+            | ((static_cast<uint64_t>(random()) << 32) | random())) % limit38;
+        Check(row % 6 == 2
+            ? dec38n.AppendNull()
+            : dec38n.Append(arrow::Decimal128(static_cast<int64_t>(huge >> 64), static_cast<uint64_t>(huge))));
     }
     std::vector<std::shared_ptr<arrow::Field>> fields;
     std::vector<std::shared_ptr<arrow::Array>> arrays;
@@ -719,6 +782,9 @@ std::shared_ptr<arrow::Table> MakeTable(int64_t rows, uint32_t seed) {
     add("text", text, false);
     add("unique", unique, false);
     add("null_strings", nullStrings, true);
+    add("dec15n", dec15n, true);
+    add("dec18", dec18, false);
+    add("dec38n", dec38n, true);
     return arrow::Table::Make(arrow::schema(fields), arrays);
 }
 
@@ -817,14 +883,16 @@ INSTANTIATE_TEST_SUITE_P(Layouts, ParquetDecode, testing::ValuesIn(Cases()),
 // Types and encodings the decoder does not support give the unsupported code, never values.
 TEST(ParquetDecodeUnsupported, TypesAndEncodings) {
     auto table = MakeTable(500, 3);
-    arrow::Decimal128Builder decimal(arrow::decimal128(15, 2));
+    arrow::FixedSizeBinaryBuilder fixed(arrow::fixed_size_binary(4));
     arrow::TimestampBuilder stamp(arrow::timestamp(arrow::TimeUnit::NANO), arrow::default_memory_pool());
     for (int64_t row = 0; row < table->num_rows(); ++row) {
-        Check(decimal.Append(arrow::Decimal128(row * 101)));
+        const auto bytes = static_cast<uint32_t>(row);
+        Check(fixed.Append(reinterpret_cast<const uint8_t*>(&bytes)));
         Check(stamp.Append(row * 1000));
     }
-    table = table->AddColumn(table->num_columns(), arrow::field("decimal", arrow::decimal128(15, 2)),
-        std::make_shared<arrow::ChunkedArray>(decimal.Finish().ValueOrDie())).ValueOrDie();
+    // A FIXED_LEN_BYTE_ARRAY that is not a decimal.
+    table = table->AddColumn(table->num_columns(), arrow::field("fixed", arrow::fixed_size_binary(4)),
+        std::make_shared<arrow::ChunkedArray>(fixed.Finish().ValueOrDie())).ValueOrDie();
     table = table->AddColumn(table->num_columns(), arrow::field("stamp", arrow::timestamp(arrow::TimeUnit::NANO)),
         std::make_shared<arrow::ChunkedArray>(stamp.Finish().ValueOrDie())).ValueOrDie();
     const auto path = TempPath("unsupported");
@@ -844,7 +912,7 @@ TEST(ParquetDecodeUnsupported, TypesAndEncodings) {
     for (const auto& failure : report.Failures) {
         ADD_FAILURE() << failure;
     }
-    EXPECT_EQ(report.Unsupported, (std::set<std::string>{"i64", "text", "unique", "f64", "decimal", "stamp"}));
+    EXPECT_EQ(report.Unsupported, (std::set<std::string>{"i64", "text", "unique", "f64", "fixed", "stamp"}));
     std::filesystem::remove(path);
 }
 
@@ -936,14 +1004,20 @@ std::string Le(uint64_t value, size_t bytes) {
     return out;
 }
 
+// The FIXED_LEN_BYTE_ARRAY length and decimal width of a hand-made chunk.
+struct TFixed {
+    int64_t Length = 0;
+    int64_t DecimalWidth = 0;
+};
+
 // A hand-made chunk and output buffers for batches of up to `rows` rows. The
 // destructor releases the column and checks that no decoder block is left.
 class THandChunk {
 public:
     THandChunk(const std::string& bytes, int64_t type, int64_t maxDef, int64_t rows, int64_t codec,
-        int64_t maxPageSize)
+        int64_t maxPageSize, TFixed fixed = {})
         : Chunk_(bytes.begin(), bytes.end())
-        , Data_(static_cast<size_t>(rows * 8))
+        , Data_(static_cast<size_t>(rows * 16))
         , Offsets_(static_cast<size_t>(rows + 1))
         , Mask_(static_cast<size_t>((rows + 7) / 8))
     {
@@ -956,6 +1030,8 @@ public:
             .Type = type,
             .MaxDef = maxDef,
             .MaxPageSize = maxPageSize,
+            .TypeLength = fixed.Length,
+            .DecimalWidth = fixed.DecimalWidth,
         };
         Out_ = TPqOutput{
             .Data = type == TypeByteArray ? nullptr : Data_.data(),
@@ -988,6 +1064,10 @@ public:
         return Decoder().Decode(&Column_, &Out_, rows);
     }
 
+    const uint8_t* Data() const {
+        return Data_.data();
+    }
+
 private:
     std::vector<uint8_t> Chunk_;
     std::vector<uint8_t> Data_;
@@ -1000,9 +1080,9 @@ private:
 
 // Decodes `rows` rows of a hand-made chunk; returns the status of the first failing call.
 int64_t DecodeChunk(const std::string& bytes, int64_t type, int64_t maxDef, int64_t rows,
-    int64_t codec = CodecUncompressed, int64_t maxPageSize = MaxPageSize)
+    int64_t codec = CodecUncompressed, int64_t maxPageSize = MaxPageSize, TFixed fixed = {})
 {
-    THandChunk chunk(bytes, type, maxDef, rows, codec, maxPageSize);
+    THandChunk chunk(bytes, type, maxDef, rows, codec, maxPageSize, fixed);
     const int64_t status = chunk.Begin();
     return status != 0
         ? status
@@ -1161,9 +1241,119 @@ TEST(ParquetDecodeCorrupt, ShortChunkAndBadPages) {
     EXPECT_EQ(DecodeChunk(EncodePage({.NumValues = 4, .Encoding = EncodingDeltaBinaryPacked,
         .Body = Int64Values(4)}), TypeInt64, 0, 4), ErrorUnsupported);
     EXPECT_EQ(DecodeChunk(page, TypeInt64, 0, 4, CodecZstd), ErrorDecompress);
-    // INT96 and FIXED_LEN_BYTE_ARRAY have no kind.
+    // INT96 and a FIXED_LEN_BYTE_ARRAY without a decimal width have no kind.
     EXPECT_EQ(DecodeChunk(page, 3, 0, 4), ErrorUnsupported);
-    EXPECT_EQ(DecodeChunk(page, 7, 0, 4), ErrorUnsupported);
+    EXPECT_EQ(DecodeChunk(page, TypeFixedLenByteArray, 0, 4), ErrorUnsupported);
+}
+
+// Four decimals of 7 bytes, one byte short, and the lengths and widths the decoder refuses.
+TEST(ParquetDecodeCorrupt, DecimalLengthsAndShortPages) {
+    const TFixed fixed{.Length = 7, .DecimalWidth = 8};
+    const std::string values(28, '\x01');
+    const std::string page = EncodePage({.NumValues = 4, .Body = values});
+    EXPECT_EQ(DecodeChunk(page, TypeFixedLenByteArray, 0, 4, CodecUncompressed, MaxPageSize, fixed), 0);
+    const std::vector<TFixed> refused = {{-1, 8}, {0, 8}, {17, 16}, {7, 0}, {7, 4}, {7, 32}};
+    for (const auto& [length, width] : refused) {
+        EXPECT_EQ(DecodeChunk(page, TypeFixedLenByteArray, 0, 4, CodecUncompressed, MaxPageSize, {length, width}),
+            ErrorUnsupported) << "length " << length << ", width " << width;
+    }
+    EXPECT_EQ(DecodeChunk(EncodePage({.NumValues = 4, .Body = values.substr(1)}), TypeFixedLenByteArray, 0, 4,
+        CodecUncompressed, MaxPageSize, fixed), ErrorCorrupt);
+    // A dictionary of four values in 27 bytes.
+    const std::string indices = EncodePage({.NumValues = 4, .Encoding = EncodingRleDictionary,
+        .Body = std::string("\x02\x08\x01", 3)});
+    EXPECT_EQ(DecodeChunk(EncodePage({.Type = PageDictionary, .NumValues = 4, .Body = values}) + indices,
+        TypeFixedLenByteArray, 0, 4, CodecUncompressed, MaxPageSize, fixed), 0);
+    EXPECT_EQ(DecodeChunk(EncodePage({.Type = PageDictionary, .NumValues = 4, .Body = values.substr(1)}) + indices,
+        TypeFixedLenByteArray, 0, 4, CodecUncompressed, MaxPageSize, fixed), ErrorCorrupt);
+}
+
+// The low `length` bytes of value, big-endian.
+std::string BigEndian(__int128 value, int64_t length) {
+    std::string out;
+    for (int64_t i = length - 1; i >= 0; --i) {
+        out.push_back(static_cast<char>(static_cast<unsigned __int128>(value) >> (8 * i)));
+    }
+    return out;
+}
+
+// Decimals are sign-extended; an i64 keeps the low 8 bytes of a longer one, as the native reader does.
+TEST(ParquetDecodeDecimal, SignExtensionAndLowBytes) {
+    const __int128 big = (static_cast<__int128>(1) << 64) + 5;
+    const std::vector<std::pair<int64_t, __int128>> values = {
+        {1, -2}, {3, -2}, {7, 99999}, {8, -1234567890123456789}, {9, big}, {9, -big}, {16, -big}};
+    for (const auto& [length, value] : values) {
+        for (int64_t width : {8, 16}) {
+            THandChunk chunk(EncodePage({.NumValues = 1, .Body = BigEndian(value, length)}), TypeFixedLenByteArray,
+                0, 1, CodecUncompressed, MaxPageSize, {.Length = length, .DecimalWidth = width});
+            ASSERT_EQ(chunk.Begin(), 0);
+            ASSERT_EQ(chunk.Decode(1), 0);
+            __int128 got = 0;
+            std::memcpy(&got, chunk.Data(), static_cast<size_t>(width));
+            const __int128 expected = width == 8
+                ? static_cast<__int128>(static_cast<uint64_t>(static_cast<int64_t>(value)))
+                : value;
+            EXPECT_TRUE(got == expected) << "length " << length << ", width " << width;
+        }
+    }
+}
+
+// Every FIXED_LEN_BYTE_ARRAY length at i64 storage (precision up to 18) and, from 9 bytes on,
+// at i128 storage, with random bytes: also values past the precision whose high bytes are no
+// sign extension. The decoder must give what the native reader gives.
+TEST(ParquetDecodeDecimal, EveryLengthMatchesTheNativeReader) {
+    std::vector<std::pair<int, int>> columns;
+    parquet::schema::NodeVector fields;
+    for (int length = 1; length <= 16; ++length) {
+        const int largest = static_cast<int>(std::floor(std::log10(2.0) * (8 * length - 1)));
+        for (int precision : std::set<int>{std::min(largest, 18), largest}) {
+            columns.emplace_back(length, precision);
+            fields.push_back(parquet::schema::PrimitiveNode::Make(
+                "d" + std::to_string(length) + "_" + std::to_string(precision), parquet::Repetition::OPTIONAL,
+                parquet::Type::FIXED_LEN_BYTE_ARRAY, parquet::ConvertedType::DECIMAL, length, precision, 2));
+        }
+    }
+    const auto schema = std::static_pointer_cast<parquet::schema::GroupNode>(
+        parquet::schema::GroupNode::Make("schema", parquet::Repetition::REQUIRED, fields));
+    constexpr int64_t rows = 3000;
+    const auto path = TempPath("decimal_lengths");
+    using V = parquet::ParquetDataPageVersion;
+    for (const auto& [version, dictionary] : {std::pair{V::V1, true}, std::pair{V::V2, false}}) {
+        parquet::WriterProperties::Builder properties;
+        properties.data_page_version(version)->compression(arrow::Compression::SNAPPY)->data_pagesize(1024);
+        if (!dictionary) {
+            properties.disable_dictionary();
+        }
+        auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+        auto writer = parquet::ParquetFileWriter::Open(output, schema, properties.build());
+        auto* rowGroup = writer->AppendRowGroup();
+        std::mt19937 random(29);
+        for (const auto& [length, precision] : columns) {
+            // 50 values per column, among them all zero and all one bits; every ninth row NULL.
+            std::vector<std::string> patterns(50);
+            for (auto& pattern : patterns) {
+                for (int i = 0; i < length; ++i) {
+                    pattern.push_back(static_cast<char>(random()));
+                }
+            }
+            patterns[0].assign(static_cast<size_t>(length), '\0');
+            patterns[1].assign(static_cast<size_t>(length), '\xff');
+            std::vector<parquet::FixedLenByteArray> values;
+            std::vector<int16_t> levels;
+            for (int64_t row = 0; row < rows; ++row) {
+                levels.push_back(row % 9 == 4 ? 0 : 1);
+                if (levels.back() == 1) {
+                    values.emplace_back(reinterpret_cast<const uint8_t*>(patterns[random() % patterns.size()].data()));
+                }
+            }
+            static_cast<parquet::FixedLenByteArrayWriter*>(rowGroup->NextColumn())
+                ->WriteBatch(rows, levels.data(), nullptr, values.data());
+        }
+        writer->Close();
+        Check(output->Close());
+        ExpectFileMatches(path, 100);
+    }
+    std::filesystem::remove(path);
 }
 
 // A buffer followed by an inaccessible page: an access past its end crashes the test.
@@ -1234,8 +1424,9 @@ TEST(ParquetDecodeCorrupt, MutatedChunksStayInBounds) {
             const auto original = ReadChunk(file.Path, *metadata->RowGroup(0)->ColumnChunk(c));
             const size_t size = original.size() - Padding;
             const bool strings = descr->physical_type() == parquet::Type::BYTE_ARRAY;
-            const int64_t width = descr->physical_type() == parquet::Type::INT32
-                    || descr->physical_type() == parquet::Type::FLOAT
+            const int64_t width = descr->physical_type() == parquet::Type::FIXED_LEN_BYTE_ARRAY
+                ? DecimalWidth(*descr)
+                : descr->physical_type() == parquet::Type::INT32 || descr->physical_type() == parquet::Type::FLOAT
                 ? 4
                 : 8;
             for (int attempt = 0; attempt < 300; ++attempt) {
@@ -1252,6 +1443,8 @@ TEST(ParquetDecodeCorrupt, MutatedChunksStayInBounds) {
                     .Type = static_cast<int64_t>(descr->physical_type()),
                     .MaxDef = descr->max_definition_level(),
                     .MaxPageSize = MaxPageSize,
+                    .TypeLength = descr->type_length(),
+                    .DecimalWidth = DecimalWidth(*descr),
                 };
                 ASSERT_EQ(decoder.Begin(&column), 0);
                 int64_t status = 0;
@@ -1307,8 +1500,7 @@ TEST(ParquetDecodeAllocation, FailuresGiveTheAllocationCode) {
             const auto chunk = ReadChunk(file.Path, *metadata->RowGroup(0)->ColumnChunk(c));
             const auto expected = ReadExpected(*file.File, 0, c);
             for (int64_t failAt = 1; failAt <= 12; ++failAt) {
-                const auto result = DecodeAndCompare(chunk, codecs, file.Codec,
-                    static_cast<int64_t>(descr->physical_type()), descr->max_definition_level(), expected, 100, failAt);
+                const auto result = DecodeAndCompare(chunk, codecs, file.Codec, *descr, expected, 100, failAt);
                 EXPECT_TRUE(result.Status == 0 || result.Status == ErrorAllocation)
                     << descr->name() << ", allocation " << failAt << ": status " << result.Status;
                 EXPECT_EQ(result.Mismatches, 0) << descr->name() << ": " << result.FirstMismatch;
