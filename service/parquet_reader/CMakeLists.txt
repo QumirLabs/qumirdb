@@ -14,7 +14,8 @@ if(NOT EXISTS ${QDB_ZSTD_LIB}/zstd.h)
 endif()
 
 # Decompression only: no legacy formats, no assembly, no libc (libc/ declares
-# the few functions zstd calls).
+# the few functions zstd calls). No -msimd128: it makes ZSTD pages 1-2% slower
+# in Chrome 153.
 set(QDB_PARQUET_READER_C_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/decompress.c
     ${QDB_ZSTD_LIB}/common/entropy_common.c
