@@ -11,9 +11,12 @@
   ;;   pq_decode       decodes the next `rows` values into an output column;
   ;;   pq_release      frees the buffers the decoder owns.
   ;; They return 0 or a negative error code:
-  ;;   -1 corrupt data, -2 unsupported type, page or encoding, -3 decompression
-  ;;   failed, -4 dictionary index out of range, -5 the chunk ended early,
-  ;;   -6 allocation failed, -7 string data exceeds int32 offsets.
+  ;;   -1 corrupt data or a page larger than MaxPageSize, -2 unsupported type,
+  ;;   page or encoding, -3 decompression failed, -4 dictionary index out of
+  ;;   range, -5 the chunk ended early, -6 allocation failed, -7 string data
+  ;;   exceeds int32 offsets.
+  ;; An error ends the chunk: pq_decode returns it again until the next
+  ;; pq_begin_chunk, and pq_release stays safe.
   ;;
   ;; Supported: flat columns (no repetition levels) of BOOLEAN, INT32, INT64,
   ;; FLOAT, DOUBLE and BYTE_ARRAY with definition levels 0..MaxDef; data pages
@@ -41,17 +44,20 @@
     (Encoding i64) (LevelEncoding i64) (DefLength i64) (RepLength i64)
     (Compressed i64)>)
 
-  ;; One column chunk. The host sets the first block of fields from the
-  ;; footer: the codec and physical type numbers of parquet.thrift and the
-  ;; maximum definition level. pq_begin_chunk derives Kind and Width:
+  ;; One column chunk. The host sets the first block of fields: from the
+  ;; footer the codec and physical type numbers of parquet.thrift and the
+  ;; maximum definition level, and the largest uncompressed page it accepts,
+  ;; which bounds every buffer a page header sizes. pq_begin_chunk derives
+  ;; Kind and Width:
   ;; Kind 1 fixed-width little-endian values of Width bytes, copied verbatim;
   ;;      2 booleans, written as a bitmap;
   ;;      3 byte arrays, written as int32 offsets plus data.
+  ;; Status keeps the error that ended the chunk.
   (type PqColumn <struct
     (Chunk <ptr u8>) (ChunkSize i64)
     (Codec i64) (Codecs <ptr i8>)
-    (Type i64) (MaxDef i64)
-    (Kind i64) (Width i64)
+    (Type i64) (MaxDef i64) (MaxPageSize i64)
+    (Kind i64) (Width i64) (Status i64)
     ;; Walking state: the next page header, the values left in the current
     ;; data page and its value encoding.
     (Pos i64) (PageLeft i64) (Encoding i64)
@@ -118,10 +124,13 @@
         (block (call qdb_free buffer)))))
 
   ;; A buffer of at least bytes plus padding; the old contents are dropped.
+  ;; The old buffer is freed only after the allocation succeeds: a failing or
+  ;; throwing qdb_alloc leaves the column owning valid buffers.
   (fun pq_buffer ((var old <ptr i8>) (var bytes i64)) -> <ptr i8>
     (block
-      (call pq_free old)
-      (return (call qdb_alloc (+ bytes 64)))))
+      (var buffer = (call qdb_alloc (+ bytes 64)))
+      (if (!= (cast buffer i64) 0) (block (call pq_free old)))
+      (return buffer)))
 
   (fun pq_capacity ((var cap i64) (var need i64)) -> i64 (attrs inline)
     (block
@@ -135,8 +144,9 @@
         (block
           (var cap = (call pq_capacity (field col PageCap) size))
           (var buffer = (call pq_buffer (cast (field col PageBuf) <ptr i8>) cap))
+          (if (== (cast buffer i64) 0) (block (return (cast 0 <ptr u8>))))
           (field_assign col PageBuf (cast buffer <ptr u8>))
-          (field_assign col PageCap (if (== (cast buffer i64) 0) 0 cap))))
+          (field_assign col PageCap cap)))
       (return (field col PageBuf))))
 
   (fun pq_reserve_dict ((var col <ref PqColumn>) (var size i64)) -> <ptr u8>
@@ -145,8 +155,9 @@
         (block
           (var cap = (call pq_capacity (field col DictCap) size))
           (var buffer = (call pq_buffer (cast (field col DictBuf) <ptr i8>) cap))
+          (if (== (cast buffer i64) 0) (block (return (cast 0 <ptr u8>))))
           (field_assign col DictBuf (cast buffer <ptr u8>))
-          (field_assign col DictCap (if (== (cast buffer i64) 0) 0 cap))))
+          (field_assign col DictCap cap)))
       (return (field col DictBuf))))
 
   (fun pq_reserve_entries ((var col <ref PqColumn>) (var count i64)) -> <ptr u64>
@@ -155,8 +166,9 @@
         (block
           (var cap = (call pq_capacity (field col EntryCap) count))
           (var buffer = (call pq_buffer (cast (field col EntryBuf) <ptr i8>) (* cap 8)))
+          (if (== (cast buffer i64) 0) (block (return (cast 0 <ptr u64>))))
           (field_assign col EntryBuf (cast buffer <ptr u64>))
-          (field_assign col EntryCap (if (== (cast buffer i64) 0) 0 cap))))
+          (field_assign col EntryCap cap)))
       (return (field col EntryBuf))))
 
   (fun pq_reserve_levels ((var col <ref PqColumn>) (var count i64)) -> <ptr u32>
@@ -165,8 +177,9 @@
         (block
           (var cap = (call pq_capacity (field col LevelCap) count))
           (var buffer = (call pq_buffer (cast (field col LevelBuf) <ptr i8>) (* cap 4)))
+          (if (== (cast buffer i64) 0) (block (return (cast 0 <ptr u32>))))
           (field_assign col LevelBuf (cast buffer <ptr u32>))
-          (field_assign col LevelCap (if (== (cast buffer i64) 0) 0 cap))))
+          (field_assign col LevelCap cap)))
       (return (field col LevelBuf))))
 
   (fun pq_reserve_indices ((var col <ref PqColumn>) (var count i64)) -> <ptr u32>
@@ -175,8 +188,9 @@
         (block
           (var cap = (call pq_capacity (field col IndexCap) count))
           (var buffer = (call pq_buffer (cast (field col IndexBuf) <ptr i8>) (* cap 4)))
+          (if (== (cast buffer i64) 0) (block (return (cast 0 <ptr u32>))))
           (field_assign col IndexBuf (cast buffer <ptr u32>))
-          (field_assign col IndexCap (if (== (cast buffer i64) 0) 0 cap))))
+          (field_assign col IndexCap cap)))
       (return (field col IndexBuf))))
 
   ;; Grows the string storage of out to need bytes, keeping DataSize bytes.
@@ -573,42 +587,48 @@
   ;; ---- Pages ----
 
   ;; Makes the page body [offset, offset + stored) of the chunk available as
-  ;; size uncompressed bytes. Returns null on failure.
-  (fun pq_inflate ((var col <ref PqColumn>) (var offset i64) (var stored i64)
-                   (var size i64) (var compressed i64) (var dictionary i64)) -> <ptr u8>
+  ;; size uncompressed bytes at (field body Base). Returns 0, -3 when the body
+  ;; does not give size bytes, or -6.
+  (fun pq_inflate ((var col <ref PqColumn>) (var body <ref PqBytes>) (var offset i64)
+                   (var stored i64) (var size i64) (var compressed i64) (var dictionary i64)) -> i64
     (block
-      (var none = (cast 0 <ptr u8>))
       (var src = (call pq_at (field col Chunk) offset))
-      (if (== size 0) (block (return src)))
+      (field_assign body Base src)
+      (if (== size 0) (block (return 0)))
       (if (|| (== (field col Codec) 0) (== compressed 0))
         (block
-          (if (!= stored size) (block (return none)))
-          (return src)))
-      (var dst = none)
+          (if (!= stored size) (block (return -3)))
+          (return 0)))
+      (var dst = (cast 0 <ptr u8>))
       (if (!= dictionary 0)
         (block (= dst (call pq_reserve_dict col size)))
         (block (= dst (call pq_reserve_page col size))))
-      (if (== (cast dst i64) 0) (block (return none)))
+      (if (== (cast dst i64) 0) (block (return -6)))
       (var produced = (call qdb_parquet_decompress (field col Codecs) (field col Codec)
                         src stored dst size))
-      (if (!= produced size) (block (return none)))
-      (return dst)))
+      (if (!= produced size) (block (return -3)))
+      (field_assign body Base dst)
+      (return 0)))
 
+  ;; Dict is set only when the page loads: a chunk has one dictionary, as
+  ;; parquet-cpp requires.
   (fun pq_load_dictionary ((var col <ref PqColumn>) (var page <ref PqPage>) (var body i64)) -> i64
     (block
+      (if (!= (cast (field col Dict) i64) 0) (block (return -1)))
       (var encoding = (field page Encoding))
       (if (&& (!= encoding 0) (!= encoding 2)) (block (return -2)))
       (var count = (field page NumValues))
       (var size = (field page UncompressedSize))
       (if (< count 0) (block (return -1)))
-      (var bytes = (call pq_inflate col body (field page CompressedSize) size 1 1))
-      (if (== (cast bytes i64) 0) (block (return -3)))
-      (field_assign col Dict bytes)
-      (field_assign col DictCount 0)
+      (var inflated = (: (struct ((Base (cast 0 <ptr u8>)) (Pos 0) (End 0) (Error 0))) PqBytes))
+      (var status = (call pq_inflate col inflated body (field page CompressedSize) size 1 1))
+      (if (< status 0) (block (return status)))
+      (var bytes = (field inflated Base))
       (var kind = (field col Kind))
       (if (== kind 1)
         (block
           (if (> count (// size (field col Width))) (block (return -1)))
+          (field_assign col Dict bytes)
           (field_assign col DictCount count)
           (return 0)))
       (if (!= kind 3) (block (return -2)))
@@ -631,6 +651,7 @@
           (if (> length longest) (block (= longest length)))
           (= pos (+ pos length))
           (= k (+ k 1))))
+      (field_assign col Dict bytes)
       (field_assign col DictCount count)
       (field_assign col DictMaxLen longest)
       (return 0)))
@@ -690,8 +711,10 @@
         (block
           ;; v1: [definition levels: 4-byte length, runs][values], all
           ;; compressed together
-          (var bytes = (call pq_inflate col body stored size 1 0))
-          (if (== (cast bytes i64) 0) (block (return -3)))
+          (var inflated = (: (struct ((Base (cast 0 <ptr u8>)) (Pos 0) (End 0) (Error 0))) PqBytes))
+          (var status = (call pq_inflate col inflated body stored size 1 0))
+          (if (< status 0) (block (return status)))
+          (var bytes = (field inflated Base))
           (var pos = 0)
           (if (> max_def 0)
             (block
@@ -715,10 +738,11 @@
           (call pq_rle_init (field col Levels) (field col Chunk) body
             (+ body def_length) level_width)))
       (var value_size = (- size def_length))
-      (var bytes = (call pq_inflate col (+ body def_length) (- stored def_length)
-                     value_size (field page Compressed) 0))
-      (if (== (cast bytes i64) 0) (block (return -3)))
-      (return (call pq_init_values col (field page Encoding) bytes value_size count))))
+      (var inflated = (: (struct ((Base (cast 0 <ptr u8>)) (Pos 0) (End 0) (Error 0))) PqBytes))
+      (var status = (call pq_inflate col inflated (+ body def_length) (- stored def_length)
+                      value_size (field page Compressed) 0))
+      (if (< status 0) (block (return status)))
+      (return (call pq_init_values col (field page Encoding) (field inflated Base) value_size count))))
 
   ;; Advances to the next data page with values, loading dictionary pages on
   ;; the way.
@@ -738,6 +762,7 @@
           (var stored = (field page CompressedSize))
           (if (|| (< stored 0) (|| (> stored (- size body)) (< (field page UncompressedSize) 0)))
             (block (return -1)))
+          (if (> (field page UncompressedSize) (field col MaxPageSize)) (block (return -1)))
           (field_assign col Pos (+ body stored))
           (var ftype = (field page Type))
           (if (== ftype 2)
@@ -1081,6 +1106,8 @@
       (if (== (cast levels i64) 0) (block (return -6)))
       (if (!= (call pq_rle_read (field col Levels) levels n) n) (block (return -1)))
       (var max_def = (cast (field col MaxDef) u32))
+      ;; a level above MaxDef is corrupt, as in parquet-cpp
+      (if (> (call pq_max_u32 levels n) max_def) (block (return -1)))
       (var valid = (call pq_write_mask (field out Mask) row levels n max_def))
       (field_assign out NullCount (+ (field out NullCount) (- n valid)))
       (var status = (call pq_decode_values col out row valid))
@@ -1095,6 +1122,7 @@
   ;; FIXED_LEN_BYTE_ARRAY); pq_decode refuses it.
   (fun pq_begin_chunk ((var col <ref PqColumn>)) -> i64
     (block
+      (field_assign col Status 0)
       (field_assign col Pos 0)
       (field_assign col PageLeft 0)
       (field_assign col Encoding -1)
@@ -1112,12 +1140,14 @@
       (if (|| (< max_def 0) (> max_def 2147483647)) (block (= kind 0)))
       (field_assign col Kind kind)
       (field_assign col Width width)
-      (if (== kind 0) (block (return -2)))
+      (if (== kind 0)
+        (block
+          (field_assign col Status -2)
+          (return -2)))
       (return 0)))
 
-  (fun pq_decode ((var col <ref PqColumn>) (var out <ref PqOutput>) (var rows i64)) -> i64
+  (fun pq_decode_pages ((var col <ref PqColumn>) (var out <ref PqOutput>) (var rows i64)) -> i64
     (block
-      (if (== (field col Kind) 0) (block (return -2)))
       (if (&& (== (field col Kind) 3) (== (field out Row) 0))
         (block
           (var offsets = (field out Offsets))
@@ -1137,6 +1167,15 @@
           (field_assign out Row (+ (field out Row) take))
           (= done (+ done take))))
       (return 0)))
+
+  ;; The walking state after an error may point into a page that failed, so
+  ;; it is never used again.
+  (fun pq_decode ((var col <ref PqColumn>) (var out <ref PqOutput>) (var rows i64)) -> i64
+    (block
+      (if (!= (field col Status) 0) (block (return (field col Status))))
+      (var status = (call pq_decode_pages col out rows))
+      (field_assign col Status status)
+      (return status)))
 
   (fun pq_release ((var col <ref PqColumn>)) -> i64
     (block
