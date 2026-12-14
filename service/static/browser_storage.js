@@ -238,12 +238,31 @@ export async function deleteBrowserDataset(datasetId) {
   }
 }
 
+// A download writes its files before it saves the metadata, so its directory
+// looks orphaned meanwhile. It holds this lock (shared) for that time, and the
+// sweep skips the page load while any tab holds it.
+const DOWNLOAD_LOCK = 'qumirdb-dataset-download';
+
+export function withDownloadLock(fn) {
+  return navigator.locks ? navigator.locks.request(DOWNLOAD_LOCK, { mode: 'shared' }, fn) : fn();
+}
+
 // Removes OPFS dataset directories that have no metadata, left by a delete
 // that gave up on a locked file. A directory locked by another tab is skipped.
-// Call it before this tab can start a download: a download writes its files
-// before it saves the metadata, so the directory looks orphaned meanwhile. The
-// same window in another tab, between its last file and its metadata, remains.
-export async function sweepOrphanOpfsDatasets(knownIds) {
+export async function sweepOrphanOpfsDatasets() {
+  if (!navigator.locks) {
+    return;
+  }
+  await navigator.locks.request(DOWNLOAD_LOCK, { ifAvailable: true }, async lock => {
+    if (lock) {
+      await sweepUnlocked();
+    }
+  });
+}
+
+async function sweepUnlocked() {
+  // Read inside the lock: a snapshot taken earlier could miss a new dataset.
+  const knownIds = new Set((await listBrowserDatasets()).map(item => item.id));
   const root = await datasetsDir(false).catch(() => null);
   if (!root) {
     return;
