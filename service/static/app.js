@@ -13,6 +13,7 @@ import {
   removeFileFromBrowserDataset,
   renameBrowserDataset,
   sweepOrphanOpfsDatasets,
+  withDownloadLock,
   writeOpfsFileStream,
   writeOpfsStoredFile,
   getWorkspaceState,
@@ -1176,10 +1177,7 @@ function folderRunState(queries) {
 async function initDatasets() {
   serverDatasets = await loadServerDatasets();
   browserDatasets = await loadBrowserDatasets();
-  // Not browserDatasets: a failed metadata read gives [] there and would sweep everything.
-  await listBrowserDatasets()
-    .then(list => sweepOrphanOpfsDatasets(new Set(list.map(item => item.id))))
-    .catch(() => {});
+  await sweepOrphanOpfsDatasets().catch(() => {});
   ensureActiveDataset();
   renderQueries();
 
@@ -1360,27 +1358,30 @@ async function downloadLocalDataset(dataset) {
       const completedBytes = progressByFile.reduce((sum, value) => sum + value, 0);
       setRunProgress(completedBytes / totalBytes);
     };
-    const storedFiles = await downloadLocalDataFiles(
-      target.id,
-      files,
-      LOCAL_DATA_DOWNLOAD_CONCURRENCY,
-      updateFileProgress);
+    // Held until the metadata is saved: the sweep in other tabs must not remove the directory meanwhile.
+    const storedDataset = await withDownloadLock(async () => {
+      const storedFiles = await downloadLocalDataFiles(
+        target.id,
+        files,
+        LOCAL_DATA_DOWNLOAD_CONCURRENCY,
+        updateFileProgress);
 
-    const tableByFile = new Map((dataset.tables || []).map(table => [
-      table.sourceFile || `${table.name}.parquet`,
-      table
-    ]));
-    const tables = storedFiles.map(file => {
-      const table = tableByFile.get(file.name);
-      if (!table) {
-        throw new Error(`missing table metadata for ${file.name}`);
-      }
-      return {
-        ...table,
-        sourceFile: file.name
-      };
+      const tableByFile = new Map((dataset.tables || []).map(table => [
+        table.sourceFile || `${table.name}.parquet`,
+        table
+      ]));
+      const tables = storedFiles.map(file => {
+        const table = tableByFile.get(file.name);
+        if (!table) {
+          throw new Error(`missing table metadata for ${file.name}`);
+        }
+        return {
+          ...table,
+          sourceFile: file.name
+        };
+      });
+      return addStoredFilesToBrowserDataset(target, storedFiles, tables);
     });
-    const storedDataset = await addStoredFilesToBrowserDataset(target, storedFiles, tables);
     browserDatasets = await loadBrowserDatasets();
     const updated = browserDatasets.find(item =>
       item.source?.downloadedFrom?.id === dataset.id) ||
