@@ -1,3 +1,5 @@
+import { asyncBufferFromBlob } from './browser_parquet.js';
+
 const DB_NAME = 'qumirdb-browser-storage';
 const DB_VERSION = 2;
 const DATASET_STORE = 'datasets';
@@ -142,19 +144,16 @@ export async function openOpfsFile(datasetId, fileName) {
   const handle = await dir.getFileHandle(fileName, { create: false });
   const access = await openReadOnlyAccessHandle(handle);
   if (!access) {
-    const file = await handle.getFile();
-    return {
-      byteLength: file.size,
-      slice: (start, end) => file.slice(start, end).arrayBuffer(),
-      close() {}
-    };
+    return { ...asyncBufferFromBlob(await handle.getFile()), close() {} };
   }
   const byteLength = access.getSize();
   return {
     byteLength,
     slice(start, end = byteLength) {
       const bytes = new Uint8Array(end - start);
-      access.read(bytes, { at: start });
+      if (access.read(bytes, { at: start }) !== bytes.length) {
+        throw new Error(`short read of ${fileName} at ${start}`);
+      }
       return bytes.buffer;
     },
     close() {
@@ -163,17 +162,22 @@ export async function openOpfsFile(datasetId, fileName) {
   };
 }
 
+// Null where the read-only handle is unavailable: no access modes (the handle
+// would be exclusive) or another context has the file open for writing.
 async function openReadOnlyAccessHandle(handle) {
-  if (typeof handle.createSyncAccessHandle !== 'function') {
+  if (typeof handle.createSyncAccessHandle !== 'function'
+    || typeof FileSystemSyncAccessHandle === 'undefined'
+    || !('mode' in FileSystemSyncAccessHandle.prototype)) {
     return null;
   }
-  const access = await handle.createSyncAccessHandle({ mode: 'read-only' });
-  // Without access modes the handle is exclusive and would lock out other readers.
-  if (access.mode !== 'read-only') {
-    access.close();
-    return null;
+  try {
+    return await handle.createSyncAccessHandle({ mode: 'read-only' });
+  } catch (error) {
+    if (error?.name === 'NoModificationAllowedError') {
+      return null;
+    }
+    throw error;
   }
-  return access;
 }
 
 // A cancelled query's worker keeps its sync access handles until Chrome has

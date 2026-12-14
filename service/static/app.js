@@ -1287,7 +1287,11 @@ async function addFilesToActiveBrowserDataset(files) {
     return;
   }
 
-  stopDatasetJobs(dataset.id);
+  // Only an overwrite needs the file's read handles closed.
+  const stored = new Set((dataset.source.files || []).map(file => file.name));
+  if (parquetFiles.some(file => stored.has(file.name))) {
+    stopDatasetJobs(dataset.id);
+  }
   setStatus('reading parquet');
   try {
     const tables = [];

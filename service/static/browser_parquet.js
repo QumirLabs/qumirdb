@@ -24,7 +24,7 @@ async function loadCompressors() {
   return compressorsPromise;
 }
 
-function asyncBufferFromBlob(file) {
+export function asyncBufferFromBlob(file) {
   return {
     byteLength: file.size,
     async slice(start, end) {
