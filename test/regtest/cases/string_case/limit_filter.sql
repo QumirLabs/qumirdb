@@ -1,0 +1,1 @@
+SELECT k, s, t FROM t WHERE k % 3 = 1 LIMIT 100;
