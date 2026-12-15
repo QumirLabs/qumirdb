@@ -71,4 +71,4 @@ runs:
     run: cmake --build build
   - name: Install Rust LLVM 22 toolchain
     shell: bash
-    run: rustup toolchain install 1.98.1 --profile minimal --component rust-src
+    run: rustup toolchain install 1.98.1 --profile minimal --component rust-src --target wasm32-unknown-unknown
