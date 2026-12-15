@@ -136,22 +136,18 @@ export async function writeOpfsFileStream(datasetId, fileName, stream, options =
 }
 
 // A dataset file as a hyparquet AsyncBuffer for one query; close() ends it.
-// Where the browser has read-only sync access handles (Chrome), reads go
-// through one; it blocks writes and removal of the file until it is closed.
-// Such a file also has readInto(view, at), which reads straight into a view of
-// wasm memory.
+// Every file has readInto(view, at), which reads straight into a view of wasm
+// memory. Where the browser has read-only sync access handles (Chrome) it goes
+// through one, zero-copy; the handle blocks writes and removal of the file until
+// it is closed. Otherwise (Safari, or the file is open for writing) it is a copy
+// out of the File.
 export async function openOpfsFile(datasetId, fileName) {
   const root = await datasetsDir(false);
   const dir = await root.getDirectoryHandle(datasetId, { create: false });
   const handle = await dir.getFileHandle(fileName, { create: false });
   const access = await openReadOnlyAccessHandle(handle);
   if (!access) {
-    // busy: the browser has the handles but another context writes the file.
-    return {
-      ...asyncBufferFromBlob(await handle.getFile()),
-      busy: readOnlySyncAccessSupported(),
-      close() {},
-    };
+    return openFileCopy(await handle.getFile(), fileName);
   }
   const byteLength = access.getSize();
   const readInto = (view, at) => {
@@ -173,8 +169,25 @@ export async function openOpfsFile(datasetId, fileName) {
   };
 }
 
+// Synchronous, so the decoder needs no async reads; FileReaderSync is in dedicated workers.
+function openFileCopy(file, fileName) {
+  const reader = new FileReaderSync();
+  const readInto = (view, at) => {
+    const bytes = reader.readAsArrayBuffer(file.slice(at, at + view.length));
+    if (bytes.byteLength !== view.length) {
+      throw new Error(`short read of ${fileName} at ${at}`);
+    }
+    view.set(new Uint8Array(bytes));
+  };
+  return {
+    ...asyncBufferFromBlob(file),
+    readInto,
+    close() {}
+  };
+}
+
 // False without access modes: the handle would be exclusive (Safari, Firefox).
-export function readOnlySyncAccessSupported() {
+function readOnlySyncAccessSupported() {
   return typeof FileSystemFileHandle !== 'undefined'
     && typeof FileSystemFileHandle.prototype.createSyncAccessHandle === 'function'
     && typeof FileSystemSyncAccessHandle !== 'undefined'

@@ -134,11 +134,7 @@ async function* readBrowserSourceBatches(dataset, files, fallbacks, stage, onPro
   const onFallback = (column, cause) => {
     fallbacks.set(cause, (fallbacks.get(cause) || new Set()).add(column));
   };
-  if (file.busy) {
-    onFallback(fileName, 'file is open for writing');
-  }
-  // The reader module needs reads into wasm memory (readInto).
-  const reader = file.readInto ? await parquetReaderFor(runtime) : null;
+  const reader = await parquetReaderFor(runtime);
   for await (const batch of readParquetWasmColumnBatches(file, stage.columns, {
     onProgress,
     arena: runtime.shared.arena,

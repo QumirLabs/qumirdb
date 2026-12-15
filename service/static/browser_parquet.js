@@ -343,7 +343,7 @@ export async function* readParquetColumnBatches(file, requestedColumns, options 
 }
 
 // `file` is a hyparquet AsyncBuffer. With options.reader, the Parquet reader
-// module, a file with readInto has its column chunks decoded by the module;
+// module, the file (with readInto) has its column chunks decoded by the module;
 // hyparquet reads the columns the module cannot.
 export async function* readParquetWasmColumnBatches(file, requestedColumns, options = {}) {
   if (!options.arena || !options.layout) {
@@ -358,7 +358,7 @@ export async function* readParquetWasmColumnBatches(file, requestedColumns, opti
   const ranges = rowGroupRanges(metadata);
   const totalRows = Number(metadata.num_rows ?? metadata.numRows ?? 0);
   const totalUnits = Math.max(totalRows * Math.max(columnNames.length, 1), 1);
-  const scan = options.reader && file.readInto ? options.reader.scan(file, metadata, options.onFallback) : null;
+  const scan = options.reader ? options.reader.scan(file, metadata, options.onFallback) : null;
   let completedUnits = 0;
 
   try {
