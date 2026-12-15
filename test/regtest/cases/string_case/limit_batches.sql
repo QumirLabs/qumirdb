@@ -1,0 +1,1 @@
+SELECT count(*) AS n FROM (SELECT k FROM t WHERE k > 2 LIMIT 7) x;

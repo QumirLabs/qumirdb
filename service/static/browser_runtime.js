@@ -654,14 +654,16 @@ function makeWasmSelection(arena, rowCount, ptr) {
     : null;
 }
 
-function rowSelected(selection, row) {
+// The selection as a byte per row (null: all rows). Taken once per batch,
+// because arena.bytes() allocates a view on every call.
+function selectionBytes(selection, rowCount) {
   if (!selection) {
-    return true;
+    return null;
   }
   if (selection.kind === 'wasm-selection') {
-    return selection.arena.bytes()[selection.ptr + row] !== 0;
+    return selection.arena.bytes().subarray(selection.ptr, selection.ptr + rowCount);
   }
-  return selection[row] !== 0;
+  return selection;
 }
 
 function copySelectionToMemory(arena, destPtr, selection, rowCount) {
@@ -1718,16 +1720,6 @@ function marshalRowSet(arena, layout, columns, rowCount, wantSelection, selectio
   return { rowsetPtr, selectionPtr, columnsBase };
 }
 
-// Read `count` validity bits (LSB-first per byte, qdb_bitmap_set_valid order).
-function readValidityBits(memBytes, maskPtr, count, bitOffset = 0) {
-  const valid = new Array(count);
-  for (let i = 0; i < count; ++i) {
-    const bit = i + bitOffset;
-    valid[i] = (memBytes[maskPtr + (bit >> 3)] & (1 << (bit & 7))) !== 0;
-  }
-  return valid;
-}
-
 // The shortest decimal that reads back as the same f32 (like std::to_chars(float)),
 // so 0.1f shows as 0.1 and not as the widened 0.10000000149011612.
 function shortestFloat32(value) {
@@ -1739,10 +1731,12 @@ function shortestFloat32(value) {
   return value;
 }
 
-function materializeWasmRowSet(arena, layout, output, rowsetPtr) {
+// Converts only `rows` (ascending row indices) to JS values, so a LIMIT over a
+// big batch does not decode the rest of it. values[k] belongs to row rows[k].
+function materializeWasmRowSet(arena, layout, output, rowsetPtr, rows) {
   const dv = arena.view();
   const memBytes = arena.bytes();
-  const rowCount = Number(dv.getBigInt64(rowsetPtr + layout.rowset.rowCount, true));
+  const rowCount = rows.length;
   const columnsPtr = readPointer(dv, rowsetPtr + layout.rowset.columns);
   const decoder = new TextDecoder();
   const columns = [];
@@ -1758,13 +1752,21 @@ function materializeWasmRowSet(arena, layout, output, rowsetPtr) {
       ? 0 : dv.getInt32(colPtr + layout.column.dataBitOffset, true);
     const maskBitOffset = layout.column.maskBitOffset === undefined
       ? 0 : dv.getInt32(colPtr + layout.column.maskBitOffset, true);
-    const valid = maskPtr ? readValidityBits(memBytes, maskPtr, rowCount, maskBitOffset) : null;
+    // Validity bits are LSB-first per byte (qdb_bitmap_set_valid order).
+    const isNull = (r) => {
+      if (!maskPtr) {
+        return false;
+      }
+      const bit = r + maskBitOffset;
+      return (memBytes[maskPtr + (bit >> 3)] & (1 << (bit & 7))) === 0;
+    };
     const values = new Array(rowCount);
 
     if (isStringColumn(spec)) {
-      for (let r = 0; r < rowCount; ++r) {
-        if (valid && !valid[r]) {
-          values[r] = null;
+      for (let k = 0; k < rowCount; ++k) {
+        const r = rows[k];
+        if (isNull(r)) {
+          values[k] = null;
           continue;
         }
         const begin = offsetWidth === 4
@@ -1773,26 +1775,24 @@ function materializeWasmRowSet(arena, layout, output, rowsetPtr) {
         const end = offsetWidth === 4
           ? dv.getInt32(offsetsPtr + (r + 1) * 4, true)
           : Number(dv.getBigInt64(offsetsPtr + (r + 1) * 8, true));
-        values[r] = decoder.decode(memBytes.subarray(dataPtr + begin, dataPtr + end));
+        values[k] = decoder.decode(memBytes.subarray(dataPtr + begin, dataPtr + end));
       }
     } else {
-      for (let r = 0; r < rowCount; ++r) {
-        if (valid && !valid[r]) {
-          values[r] = null;
+      for (let k = 0; k < rowCount; ++k) {
+        const r = rows[k];
+        if (isNull(r)) {
+          values[k] = null;
           continue;
         }
         const raw = readColumnValue(dv, dataPtr, r, spec, dataBitOffset);
-        values[r] = isDecimalColumn(spec)
+        values[k] = isDecimalColumn(spec)
           ? formatDecimalValue(raw, decimalScale(spec))
           : (storageTypeName(spec) === 'f32' ? shortestFloat32(raw) : raw);
       }
     }
-    columns.push({ name: spec.name, type: spec.type, values });
+    columns.push(values);
   }
-
-  const batch = { rowCount, columns };
-  attachBatchWasm(batch, rowsetPtr, { pinned: true });
-  return batch;
+  return columns;
 }
 
 // Frees a kernel-built rowset, as DestroyKernelOwnedRowSet natively: walks the
@@ -2579,9 +2579,10 @@ class LimitTask {
     const { batch, selection } = fetched.rowSet;
     const rowCount = batch.rowCount;
     const mask = new Uint8Array(rowCount);
+    const selected = selectionBytes(selection, rowCount);
     let anyKept = false;
     for (let i = 0; i < rowCount; ++i) {
-      if (!rowSelected(selection, i)) continue;
+      if (selected && selected[i] === 0) continue;
       if (this.skipped < this.offset) { this.skipped++; continue; }
       if (this.emitted >= this.limit) break;
       mask[i] = 1;
@@ -3059,15 +3060,17 @@ function batchHasJsValues(batch) {
     Object.prototype.hasOwnProperty.call(column, 'values'));
 }
 
-function finalMaterializeBatch(rowSet, layout, arena) {
+// JS values of the given rows, one array per column, aligned with `rows`.
+function materializeBatchRows(rowSet, rows, layout, arena) {
   const batch = rowSet.batch;
   if (batchHasJsValues(batch)) {
-    return batch;
+    return batch.columns.map(col => rows.map(i => col.values[i]));
   }
   if (!batch.wasm) {
     throw new Error('rowset has no JS values and no wasm handle');
   }
-  return materializeWasmRowSet(arena, layout, batch.columns, batch.wasm.rowsetPtr);
+  return materializeWasmRowSet(
+    arena, layout, batch.columns, batch.wasm.rowsetPtr, rows);
 }
 
 function releaseWasmRowSets(rowSets, start) {
@@ -3092,26 +3095,31 @@ function materializeRowSets(rowSets, limit, layout, arena) {
   for (let setIndex = 0; setIndex < rowSets.length; ++setIndex) {
     const rowSet = rowSets[setIndex];
     const { selection } = rowSet;
-    let reachedLimit = false;
+    // Pick the rows first, so only the rows that stay in the result are
+    // converted to JS values and the scan stops at the LIMIT.
+    const rowCount = rowSet.batch.rowCount;
+    const selected = selectionBytes(selection, rowCount);
+    const picked = [];
+    for (let i = 0; i < rowCount && rows.length + picked.length < max; ++i) {
+      if (selected && selected[i] === 0) continue;
+      if (skipped < offset) {
+        ++skipped;
+        continue;
+      }
+      picked.push(i);
+    }
     try {
-      const batch = finalMaterializeBatch(rowSet, layout, arena);
-      for (let i = 0; i < batch.rowCount; ++i) {
-        if (!rowSelected(selection, i)) continue;
-        if (skipped < offset) {
-          ++skipped;
-          continue;
+      if (picked.length > 0) {
+        const values = materializeBatchRows(rowSet, picked, layout, arena);
+        for (let k = 0; k < picked.length; ++k) {
+          rows.push(values.map(column => formatValue(column[k])));
         }
-        if (rows.length >= max) {
-          reachedLimit = true;
-          break;
-        }
-        rows.push(batch.columns.map(col => formatValue(col.values[i])));
       }
     } finally {
       releaseWasmRowSet(rowSet);
       rowSets[setIndex] = null;
     }
-    if (reachedLimit) {
+    if (rows.length >= max) {
       releaseWasmRowSets(rowSets, setIndex + 1);
       return { columns, rows };
     }

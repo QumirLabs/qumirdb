@@ -1,0 +1,1 @@
+SELECT k, s, t FROM t WHERE k > 2 ORDER BY k LIMIT 5 OFFSET 1;
