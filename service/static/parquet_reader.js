@@ -4,7 +4,6 @@
 // WasmSourceBatchBuilder; a chunk it cannot decode stays with hyparquet.
 
 import { instantiateOnQueryMemory } from './browser_runtime.js';
-import { readOnlySyncAccessSupported } from './browser_storage.js';
 
 // parquet.thrift Type and CompressionCodec, by hyparquet's names.
 const PhysicalTypes = [
@@ -64,13 +63,9 @@ function loadModule(pointerSize) {
   return module;
 }
 
-// Why this browser cannot use the module, or null. Runs in a worker, where
-// the sync access handles live; the page tells the user at start. The module
-// is the one queries use: pointerSize 4 or 8.
+// Why this browser cannot use the module, or null; the page tells the user at
+// start. The module is the one queries use: pointerSize 4 or 8.
 export async function parquetReaderUnavailable(pointerSize) {
-  if (!readOnlySyncAccessSupported()) {
-    return 'no read-only file access';
-  }
   if (!(await loadModule(pointerSize))) {
     return 'the reader module failed to load';
   }

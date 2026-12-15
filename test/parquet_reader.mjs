@@ -21,6 +21,7 @@ const [moduleDir, staticDir] = args;
 const staticModule = name => import(pathToFileURL(path.join(staticDir, name)).href);
 const { ParquetReader } = await staticModule('parquet_reader.js');
 const { WasmSourceBatchBuilder } = await staticModule('browser_runtime.js');
+const { openOpfsFile } = await staticModule('browser_storage.js');
 const { BucketAllocator } = await staticModule('wasm_allocator.js');
 
 const KiB = 1024;
@@ -455,6 +456,56 @@ function decodeTest(bits) {
   };
 }
 
+// Without a read-only sync handle (Safari) a file's readInto copies out of the File
+// with FileReaderSync; here a stub over the same bytes stands in for both.
+function fileCopyTest() {
+  return {
+    name: 'file_copy_read_into',
+    async run() {
+      const { file: source } = parquetFile(columns);
+      const bytes = new Uint8Array(source.byteLength);
+      source.readInto(bytes, 0);
+      const stubFile = {
+        size: bytes.length,
+        slice: (start, end) => bytes.slice(start, end),
+      };
+      const stubs = {
+        FileReaderSync: class {
+          readAsArrayBuffer(blob) {
+            return blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.length);
+          }
+        },
+        navigator: { storage: { getDirectory: async () => {
+          const directory = { getDirectoryHandle: async () => directory,
+            getFileHandle: async () => ({ getFile: async () => stubFile }) };
+          return directory;
+        } } },
+      };
+      const saved = Object.getOwnPropertyDescriptors(globalThis);
+      Object.defineProperties(globalThis, Object.fromEntries(Object.entries(stubs)
+        .map(([name, value]) => [name, { value, configurable: true, writable: true }])));
+      try {
+        const opened = await openOpfsFile('dataset', 'file.parquet');
+        assert.equal(opened.byteLength, bytes.length);
+        const view = new Uint8Array(100);
+        opened.readInto(view, 7);
+        assert.deepEqual(view, bytes.subarray(7, 107));
+        // Past the end the copy is short, as a failed sync-handle read is.
+        assert.throws(() => opened.readInto(new Uint8Array(100), bytes.length - 10), /short read/);
+        opened.close();
+      } finally {
+        for (const name of Object.keys(stubs)) {
+          if (saved[name]) {
+            Object.defineProperty(globalThis, name, saved[name]);
+          } else {
+            delete globalThis[name];
+          }
+        }
+      }
+    },
+  };
+}
+
 // The module imports the kernels' memory and allocator only, and its data
 // and stack stay in [256 KiB, 1 MiB) of the query memory.
 function moduleTest(bits) {
@@ -475,7 +526,7 @@ function moduleTest(bits) {
 }
 
 try {
-  const tests = [32, 64].flatMap(bits => [moduleTest(bits), decodeTest(bits)]);
+  const tests = [32, 64].flatMap(bits => [moduleTest(bits), decodeTest(bits)]).concat(fileCopyTest());
   if (await runTests('parquet-reader', tests, { xml }) > 0) {
     process.exitCode = 1;
   }
