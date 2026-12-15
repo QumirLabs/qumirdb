@@ -77,6 +77,7 @@ jobs:
           -DCMAKE_C_COMPILER=gcc-16 \
           -DQDB_BUILD_SERVICE=ON \
           -DQDB_BUILD_DAEMON=ON \
+          -DQDB_BUILD_PARQUET_READER_WASM=ON \
           -DQDB_LLVM_LINK_SHARED=ON \
           -DQDB_ENABLE_TPDE=ON \
           -DQDB_BUILD_NUMBER=${{ github.run_number }}
