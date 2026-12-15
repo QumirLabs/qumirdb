@@ -19,6 +19,11 @@ const ChunkPadding = 64;
 // Covers DuckDB's data pages of up to 100 MiB; the decoder's buffers for a
 // corrupt chunk stay within about 3 times this.
 const MaxPageSize = 128 << 20;
+// Strings start with room for a byte per row, so a dictionary of one-byte
+// values needs no growth; the decoder replaces the buffer when it outgrows it.
+const StringFloor = 16 << 10;
+const StringPadding = 64;
+const StringRatio = 32;
 
 // Codes of decode.oz; -2 (unsupported) leaves the chunk to hyparquet.
 const Unsupported = -2;
@@ -242,6 +247,10 @@ class ParquetScan {
     const mask = plan.maxDef > 0 ? arena.alloc(maskBytes) : 0;
     const strings = plan.width < 0;
     const data = plan.widen ? arena.alloc(Math.max(rowCount, 1) * 4) : strings ? 0 : target.dataPtr;
+    // The footer sizes are untrusted: the chunk size and MaxPageSize bound the guess.
+    const stringCap = !strings ? 0 : Math.max(rowCount + StringFloor, Math.min(
+      Number(meta.total_uncompressed_size) || 0, size * StringRatio, MaxPageSize));
+    const stringData = stringCap > 0 ? arena.alloc(stringCap + StringPadding) : 0;
     this.file.readInto(new Uint8Array(reader.memory.buffer, this.chunkPtr, size), start);
     if (mask) {
       // As the builder's own masks: bits past the last row stay set.
@@ -263,8 +272,8 @@ class ParquetScan {
     dv.setBigInt64(col + c.typeLength, BigInt(plan.typeLength), true);
     dv.setBigInt64(col + c.decimalWidth, BigInt(plan.decimalWidth), true);
     new Uint8Array(reader.memory.buffer, out, o.size).fill(0);
-    reader.setPointer(dv, out + o.data, data);
-    dv.setBigInt64(out + o.dataCap, BigInt(strings ? 0 : Math.max(rowCount, 1) * plan.width), true);
+    reader.setPointer(dv, out + o.data, strings ? stringData : data);
+    dv.setBigInt64(out + o.dataCap, BigInt(strings ? stringCap : Math.max(rowCount, 1) * plan.width), true);
     reader.setPointer(dv, out + o.offsets, strings ? target.offsetsPtr : 0);
     reader.setPointer(dv, out + o.mask, mask);
 
@@ -275,11 +284,11 @@ class ParquetScan {
 
     dv = arena.view();
     const nullCount = Number(dv.getBigInt64(out + o.nullCount, true));
-    const stringData = strings ? reader.getPointer(dv, out + o.data) : 0;
+    const decodedStrings = strings ? reader.getPointer(dv, out + o.data) : 0;
     if (status < 0) {
       // After an error the chunk is done: its buffers go before the next one.
       exports.pq_release(reader.pointer(col));
-      arena.free(stringData);
+      arena.free(decodedStrings);
       arena.free(mask);
       if (plan.widen) {
         arena.free(data);
@@ -303,7 +312,7 @@ class ParquetScan {
       arena.free(mask);
     }
     builder.finishDecodedColumn(target.index, {
-      stringData,
+      stringData: decodedStrings,
       stringCap: strings ? Number(dv.getBigInt64(out + o.dataCap, true)) : 0,
       stringBytes: strings ? Number(dv.getBigInt64(out + o.dataSize, true)) : 0,
       mask: nullCount > 0 ? mask : 0,
