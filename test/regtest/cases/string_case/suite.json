@@ -48,6 +48,9 @@
     "limit_offset_order.sql": {
       "order": "ordered"
     },
+    "limit_union_batches.sql": {
+      "order": "ordered"
+    },
     "limit_order_desc.sql": {
       "order": "ordered"
     },
