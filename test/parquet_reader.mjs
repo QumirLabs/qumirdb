@@ -316,7 +316,7 @@ const columns = [
       converted_type: 'DECIMAL', scale: 2, precision: 38 },
     codec: 'ZSTD',
     pages: [page(0, bigEndian(rows.map(() => 1n), 17), Rows, 0, 'ZSTD')],
-    fallback: true,
+    fallback: 'encoding',
   },
   {
     // a scale other than the column's: hyparquet reads it
@@ -325,7 +325,7 @@ const columns = [
       converted_type: 'DECIMAL', scale: 3, precision: 15 },
     codec: 'ZSTD',
     pages: [page(0, bigEndian(rows.map(i => prices[i % 4]), 7), Rows, 0, 'ZSTD')],
-    fallback: true,
+    fallback: 'FIXED_LEN_BYTE_ARRAY DECIMAL',
   },
   {
     // a UUID is no decimal: hyparquet reads it
@@ -334,7 +334,7 @@ const columns = [
       logical_type: { type: 'UUID' } },
     codec: 'ZSTD',
     pages: [page(0, bigEndian(rows.map(BigInt), 16), Rows, 0, 'ZSTD')],
-    fallback: true,
+    fallback: 'FIXED_LEN_BYTE_ARRAY UUID',
   },
   {
     // SNAPPY, decompressed by the decoder
