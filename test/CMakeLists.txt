@@ -207,27 +207,26 @@ if(QDB_NODE_EXECUTABLE)
             --xml ${CMAKE_CURRENT_BINARY_DIR}/test_reg_lib_js.xml
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     )
-    # The shared regression suites whose variants list "js".
-    add_test(
-        NAME test_reg_js
-        COMMAND ${QDB_NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/test_reg.mjs
-            $<TARGET_FILE:qdb>
-            ${CMAKE_SOURCE_DIR}/service/static/browser_runtime.js
-            ${CMAKE_SOURCE_DIR}/test/regtest
-            --xml ${CMAKE_CURRENT_BINARY_DIR}/test_reg_js.xml
-        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-    )
-    set_tests_properties(test_reg_js PROPERTIES COST 100 TIMEOUT ${QDB_REG_TIMEOUT})
-    # The same suites on wasm32, whose pointers are 4 bytes wide.
-    add_test(
-        NAME test_reg_js_wasm32
-        COMMAND ${QDB_NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/test_reg.mjs
-            $<TARGET_FILE:qdb>
-            ${CMAKE_SOURCE_DIR}/service/static/browser_runtime.js
-            ${CMAKE_SOURCE_DIR}/test/regtest
-            --wasm-bits 32
-            --xml ${CMAKE_CURRENT_BINARY_DIR}/test_reg_js_wasm32.xml
-        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-    )
-    set_tests_properties(test_reg_js_wasm32 PROPERTIES COST 100 TIMEOUT ${QDB_REG_TIMEOUT})
+    # The shared regression suites whose variants list "js", on wasm64 and on
+    # wasm32 (4-byte pointers).
+    foreach(bits IN ITEMS 64 32)
+        if(bits EQUAL 64)
+            set(js_name test_reg_js)
+            set(js_bits_args)
+        else()
+            set(js_name test_reg_js_wasm32)
+            set(js_bits_args --wasm-bits ${bits})
+        endif()
+        add_test(
+            NAME ${js_name}
+            COMMAND ${QDB_NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/test_reg.mjs
+                $<TARGET_FILE:qdb>
+                ${CMAKE_SOURCE_DIR}/service/static/browser_runtime.js
+                ${CMAKE_SOURCE_DIR}/test/regtest
+                ${js_bits_args}
+                --xml ${CMAKE_CURRENT_BINARY_DIR}/${js_name}.xml
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+        )
+        set_tests_properties(${js_name} PROPERTIES COST 100 TIMEOUT ${QDB_REG_TIMEOUT})
+    endforeach()
 endif()
