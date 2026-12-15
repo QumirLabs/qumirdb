@@ -1,0 +1,6 @@
+limit
+└─ union-all
+   ├─ project (x)
+   │  └─ source t AS t
+   └─ project (col0)
+      └─ source t AS t_1

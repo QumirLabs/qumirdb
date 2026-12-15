@@ -1736,7 +1736,7 @@ function shortestFloat32(value) {
 function materializeWasmRowSet(arena, layout, output, rowsetPtr, rows) {
   const dv = arena.view();
   const memBytes = arena.bytes();
-  const rowCount = rows.length;
+  const pickedCount = rows.length;
   const columnsPtr = readPointer(dv, rowsetPtr + layout.rowset.columns);
   const decoder = new TextDecoder();
   const columns = [];
@@ -1760,10 +1760,10 @@ function materializeWasmRowSet(arena, layout, output, rowsetPtr, rows) {
       const bit = r + maskBitOffset;
       return (memBytes[maskPtr + (bit >> 3)] & (1 << (bit & 7))) === 0;
     };
-    const values = new Array(rowCount);
+    const values = new Array(pickedCount);
 
     if (isStringColumn(spec)) {
-      for (let k = 0; k < rowCount; ++k) {
+      for (let k = 0; k < pickedCount; ++k) {
         const r = rows[k];
         if (isNull(r)) {
           values[k] = null;
@@ -1778,7 +1778,7 @@ function materializeWasmRowSet(arena, layout, output, rowsetPtr, rows) {
         values[k] = decoder.decode(memBytes.subarray(dataPtr + begin, dataPtr + end));
       }
     } else {
-      for (let k = 0; k < rowCount; ++k) {
+      for (let k = 0; k < pickedCount; ++k) {
         const r = rows[k];
         if (isNull(r)) {
           values[k] = null;
