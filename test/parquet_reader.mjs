@@ -36,6 +36,8 @@ function queryMemory(bits) {
   const memory = bits === 64
     ? new WebAssembly.Memory({ initial: 32n, address: 'i64' })
     : new WebAssembly.Memory({ initial: 32 });
+  // Query buffers start as garbage: a row the reader forgets to write shows up.
+  new Uint8Array(memory.buffer).fill(0xa5, 1 << 20);
   const allocator = new BucketAllocator(memory, 1 << 20);
   const arena = {
     memory,
@@ -134,6 +136,15 @@ function plainStrings(values) {
     const bytes = new TextEncoder().encode(value);
     return [le32(bytes.length), bytes];
   }));
+}
+
+// PLAIN booleans: one bit per value, least significant bit first.
+function plainBools(values) {
+  const bytes = new Uint8Array((values.length + 7) >> 3);
+  values.forEach((value, i) => {
+    bytes[i >> 3] |= (value ? 1 : 0) << (i & 7);
+  });
+  return bytes;
 }
 
 // Definition levels of a v1 page: a 4-byte length, then the runs.
@@ -273,6 +284,15 @@ const columns = [
     pages: [page(0, concat([definitionLevels(rows.map(() => true)), ...rows.map(i => le32(18000 + i))]),
       Rows, 0, 'UNCOMPRESSED')],
     expected: rows.map(i => 18000 + i),
+  },
+  {
+    // PLAIN nullable booleans, written as a bitmap
+    spec: { name: 'flag', type: 'Nullable<bool>', storageType: 'bool', nullable: true },
+    element: { name: 'flag', type: 'BOOLEAN', repetition_type: 'OPTIONAL' },
+    codec: 'UNCOMPRESSED',
+    pages: [page(0, concat([definitionLevels(valid),
+      plainBools(rows.filter(i => valid[i]).map(i => i % 3 === 0))]), Rows, 0, 'UNCOMPRESSED')],
+    expected: rows.map(i => (valid[i] ? i % 3 === 0 : null)),
   },
   {
     // DECIMAL(9,2) over INT32 is widened to the i64 of the column
@@ -432,6 +452,10 @@ function readColumn(memory, builder, index, column) {
     const data = builder.dataPtrs[index];
     return rows.map(row => (isNull(row) ? null : new TextDecoder().decode(
       new Uint8Array(buffer, data + offsets[row], offsets[row + 1] - offsets[row]))));
+  }
+  if (column.spec.storageType === 'bool') {
+    const bits = new Uint8Array(buffer, builder.dataPtrs[index], Rows >> 3);
+    return rows.map(row => (isNull(row) ? null : ((bits[row >> 3] >> (row & 7)) & 1) === 1));
   }
   if (column.spec.storageType === 'i32') {
     return Array.from(new Int32Array(buffer, builder.dataPtrs[index], Rows));

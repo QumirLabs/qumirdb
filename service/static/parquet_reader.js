@@ -277,7 +277,10 @@ class ParquetScan {
     dv.setBigInt64(col + c.decimalWidth, BigInt(plan.decimalWidth), true);
     new Uint8Array(reader.memory.buffer, out, o.size).fill(0);
     reader.setPointer(dv, out + o.data, strings ? stringData : data);
-    dv.setBigInt64(out + o.dataCap, BigInt(strings ? stringCap : Math.max(rowCount, 1) * plan.width), true);
+    // A bool column is a bitmap: its buffer is ceil(rowCount / 8) bytes.
+    const dataCap = strings ? stringCap : target.storage === 'bool'
+      ? Math.max((rowCount + 7) >> 3, 1) : Math.max(rowCount, 1) * plan.width;
+    dv.setBigInt64(out + o.dataCap, BigInt(dataCap), true);
     reader.setPointer(dv, out + o.offsets, strings ? target.offsetsPtr : 0);
     reader.setPointer(dv, out + o.mask, mask);
 
