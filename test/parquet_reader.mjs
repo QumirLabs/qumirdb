@@ -19,7 +19,7 @@ if (args.length !== 2) {
 }
 const [moduleDir, staticDir] = args;
 const staticModule = name => import(pathToFileURL(path.join(staticDir, name)).href);
-const { ParquetReader } = await staticModule('parquet_reader.js');
+const { ParquetReader, initialStringCapacity } = await staticModule('parquet_reader.js');
 const { WasmSourceBatchBuilder } = await staticModule('browser_runtime.js');
 const { openOpfsFile } = await staticModule('browser_storage.js');
 const { BucketAllocator } = await staticModule('wasm_allocator.js');
@@ -195,11 +195,12 @@ function page(type, body, count, encoding, codec, uncompressedSize = body.length
   return concat([Uint8Array.from(header), stored]);
 }
 
-// A file of one row group: columns [{ element, codec, pages }].
+// A file of one row group: columns [{ element, codec, pages, claimedSize }];
+// claimedSize, when set, is the footer's total_uncompressed_size.
 function parquetFile(columns) {
   const parts = [Uint8Array.from([0x50, 0x41, 0x52, 0x31])];
   let offset = 4;
-  const chunks = columns.map(({ element, codec, pages }) => {
+  const chunks = columns.map(({ element, codec, pages, claimedSize }) => {
     const bytes = concat(pages);
     parts.push(bytes);
     const meta = {
@@ -210,6 +211,9 @@ function parquetFile(columns) {
       data_page_offset: BigInt(offset),
       total_compressed_size: BigInt(bytes.length),
     };
+    if (claimedSize !== undefined) {
+      meta.total_uncompressed_size = claimedSize;
+    }
     offset += bytes.length;
     return { meta_data: meta };
   });
@@ -399,6 +403,26 @@ const columns = [
   },
 ];
 
+// Strings of about 43 KiB, past the 16 KiB floor: the decoder outgrows the
+// initial storage unless the footer's claim is large enough. The claims are the
+// footer's, so they are untrusted: hostile ones must neither fail nor allocate.
+const longWords = rows.map(i => `${'x'.repeat(40)}${i}`);
+const longColumn = (name, claimedSize) => ({
+  spec: { name, type: 'string', storageType: 'string' },
+  element: { name, type: 'BYTE_ARRAY', repetition_type: 'REQUIRED', converted_type: 'UTF8' },
+  codec: 'ZSTD',
+  pages: [page(0, plainStrings(longWords), Rows, 0, 'ZSTD')],
+  claimedSize,
+  expected: longWords,
+});
+columns.push(
+  { ...longColumn('long_missing'), grown: true },
+  longColumn('long_exact', BigInt(plainStrings(longWords).length)),
+  longColumn('long_huge', 2n ** 40n),
+  longColumn('long_negative', -5n),
+  longColumn('long_overflow', 2n ** 70n),
+);
+
 function readColumn(memory, builder, index, column) {
   const buffer = memory.buffer;
   const mask = builder.maskPtrs[index];
@@ -418,6 +442,22 @@ function readColumn(memory, builder, index, column) {
   }
   const values = new BigInt64Array(buffer, builder.dataPtrs[index], Rows);
   return rows.map(row => (isNull(row) ? null : values[row]));
+}
+
+function capacityTest() {
+  return {
+    name: 'initial_string_capacity',
+    async run() {
+      const floor = Rows + 16 * KiB;
+      assert.equal(initialStringCapacity(Rows, 500, undefined), floor);
+      assert.equal(initialStringCapacity(Rows, 500, 0n), floor);
+      assert.equal(initialStringCapacity(Rows, 500, -5n), floor);
+      assert.equal(initialStringCapacity(Rows, 5000, 100000n), 100000);
+      // bounded by 32x the chunk and by MaxPageSize
+      assert.equal(initialStringCapacity(Rows, 5000, 2n ** 40n), 160000);
+      assert.equal(initialStringCapacity(Rows, 2 ** 30, 2n ** 70n), 128 << 20);
+    },
+  };
 }
 
 function decodeTest(bits) {
@@ -445,6 +485,9 @@ function decodeTest(bits) {
           return;
         }
         assert.equal(builder.nextRows[index], Rows, name);
+        if (column.grown) {
+          assert.ok(builder.dataCaps[index] > Rows + 16 * KiB, `${name}: the decoder grew the host buffer`);
+        }
         assert.deepEqual(readColumn(memory, builder, index, column), column.expected, name);
         assert.equal(builder.maskPtrs[index] !== 0, column.expected.includes(null), `${name}: mask`);
       });
@@ -526,7 +569,7 @@ function moduleTest(bits) {
 }
 
 try {
-  const tests = [32, 64].flatMap(bits => [moduleTest(bits), decodeTest(bits)]).concat(fileCopyTest());
+  const tests = [capacityTest(), ...[32, 64].flatMap(bits => [moduleTest(bits), decodeTest(bits)]), fileCopyTest()];
   if (await runTests('parquet-reader', tests, { xml }) > 0) {
     process.exitCode = 1;
   }
