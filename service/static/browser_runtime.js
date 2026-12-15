@@ -1769,6 +1769,7 @@ function destroyKernelOwnedRowSet(state, rowsetPtr) {
   const rs = state.layout.rowset;
   const ownersPtr = readPointer(dv, rowsetPtr + rs.private);
   if (ownersPtr) {
+    // The owner record is an int64 array on both bit widths; on wasm32 the low 4 bytes of a slot hold the pointer.
     const count = Number(dv.getBigInt64(ownersPtr, true));
     for (let i = 0; i < count; ++i) {
       free(readPointer(dv, ownersPtr + (i + 1) * 8));
