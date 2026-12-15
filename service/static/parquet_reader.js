@@ -256,8 +256,9 @@ class ParquetScan {
     const stringData = stringCap > 0 ? arena.alloc(stringCap + StringPadding) : 0;
     this.file.readInto(new Uint8Array(reader.memory.buffer, this.chunkPtr, size), start);
     if (mask) {
-      // As the builder's own masks: bits past the last row stay set.
-      arena.bytes().fill(0xff, mask, mask + maskBytes);
+      // The decoder writes the bit of every row. As the builder's own masks,
+      // the bits past the last row stay set.
+      arena.bytes()[mask + maskBytes - 1] = 0xff;
     }
 
     let dv = arena.view();

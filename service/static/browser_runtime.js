@@ -220,17 +220,24 @@ export class WasmSourceBatchBuilder {
     for (let c = 0; c < this.columns.length; ++c) {
       const column = this.columns[c];
       if (isStringColumn(column)) {
+        // Every offset is written before finish(): no zero fill.
         this.offsetsPtrs[c] = arena.alloc((this.rowCount + 1) * 4, 4);
-        arena.bytes().fill(0, this.offsetsPtrs[c], this.offsetsPtrs[c] + (this.rowCount + 1) * 4);
       } else {
         const width = coreTypeWidth(column);
         if (width <= 0) {
           throw new Error(`unsupported source column type: ${column.type}`);
         }
-        const bytes = Math.max(this.rowCount, 1) * width;
+        // A bool column is a bitmap of whole 64-bit words. Every row is written
+        // before finish(), so only the last bitmap word, with its unused bits, is zeroed.
+        const bitmap = storageTypeName(column) === 'bool';
+        const bytes = bitmap
+          ? Math.max((this.rowCount + 63) >> 6, 1) * 8
+          : Math.max(this.rowCount, 1) * width;
         this.dataPtrs[c] = arena.alloc(bytes, 8);
         this.dataCaps[c] = bytes;
-        arena.bytes().fill(0, this.dataPtrs[c], this.dataPtrs[c] + bytes);
+        if (bitmap) {
+          arena.bytes().fill(0, this.dataPtrs[c] + bytes - 8, this.dataPtrs[c] + bytes);
+        }
       }
     }
   }
@@ -431,6 +438,7 @@ export class WasmSourceBatchBuilder {
     }
     const bytes = Math.max((this.rowCount + 7) >> 3, 1);
     this.maskPtrs[index] = this.arena.alloc(bytes, 8);
+    // Rows start valid; the writers clear the bits of nulls.
     this.arena.bytes().fill(0xff, this.maskPtrs[index], this.maskPtrs[index] + bytes);
   }
 
