@@ -19,11 +19,7 @@ const ChunkPadding = 64;
 // Covers DuckDB's data pages of up to 100 MiB; the decoder's buffers for a
 // corrupt chunk stay within about 3 times this.
 const MaxPageSize = 128 << 20;
-// Strings start with room for a byte per row, so a dictionary of one-byte
-// values needs no growth; the decoder replaces the buffer when it outgrows it.
-const StringFloor = 16 << 10;
 const StringPadding = 64;
-const StringRatio = 32;
 
 // Codes of decode.oz; -2 (unsupported) leaves the chunk to hyparquet.
 const Unsupported = -2;
@@ -49,6 +45,15 @@ function structLayout(pointerSize) {
       ? { size: 48, data: 0, dataCap: 8, dataSize: 16, offsets: 24, mask: 28, nullCount: 32, row: 40 }
       : { size: 56, data: 0, dataCap: 8, dataSize: 16, offsets: 24, mask: 32, nullCount: 40, row: 48 },
   };
+}
+
+// Initial string storage of a chunk; the decoder replaces it when it outgrows it.
+// The floor (a byte per row, 16 KiB) covers one-byte dictionary values. The
+// footer's uncompressed size is untrusted: 32x the chunk size (a generous
+// compression ratio for text) and MaxPageSize bound it.
+export function initialStringCapacity(rowCount, chunkSize, uncompressedSize) {
+  const claimed = Math.min(Number(uncompressedSize) || 0, chunkSize * 32, MaxPageSize);
+  return Math.max(rowCount + (16 << 10), claimed);
 }
 
 const modules = new Map();
@@ -247,9 +252,7 @@ class ParquetScan {
     const mask = plan.maxDef > 0 ? arena.alloc(maskBytes) : 0;
     const strings = plan.width < 0;
     const data = plan.widen ? arena.alloc(Math.max(rowCount, 1) * 4) : strings ? 0 : target.dataPtr;
-    // The footer sizes are untrusted: the chunk size and MaxPageSize bound the guess.
-    const stringCap = !strings ? 0 : Math.max(rowCount + StringFloor, Math.min(
-      Number(meta.total_uncompressed_size) || 0, size * StringRatio, MaxPageSize));
+    const stringCap = strings ? initialStringCapacity(rowCount, size, meta.total_uncompressed_size) : 0;
     const stringData = stringCap > 0 ? arena.alloc(stringCap + StringPadding) : 0;
     this.file.readInto(new Uint8Array(reader.memory.buffer, this.chunkPtr, size), start);
     if (mask) {
