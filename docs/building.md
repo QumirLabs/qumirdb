@@ -35,7 +35,9 @@ Run one test binary directly:
 
 When Node.js is installed, CTest also runs the browser WASM runtime checks:
 `test_reg_js` runs the shared SQL regression suites (see
-[test/regtest/README.md](../test/regtest/README.md)), and
+[test/regtest/README.md](../test/regtest/README.md)),
+`test_reg_js_wasm32` runs them with wasm32 pointers (needs the
+`wasm32-unknown-unknown` Rust target), and
 `test_plan_export_integration` covers browser-only contracts.
 
 ## External modules
