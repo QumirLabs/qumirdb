@@ -39,6 +39,18 @@
     "having.sql": {
       "order": "ordered"
     },
+    "limit_filter.sql": {
+      "order": "unordered"
+    },
+    "limit_batches.sql": {
+      "order": "ordered"
+    },
+    "limit_offset_order.sql": {
+      "order": "ordered"
+    },
+    "limit_order_desc.sql": {
+      "order": "ordered"
+    },
     "nested.sql": {
       "order": "ordered"
     }

@@ -1,0 +1,4 @@
+project (k, s, t)
+└─ limit
+   └─ filter (== (% |t.k| 3) 1)
+      └─ source t AS t row-groups (== (% |t.k| 3) 1)
