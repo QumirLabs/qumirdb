@@ -190,14 +190,16 @@ if(QDB_NODE_EXECUTABLE)
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     )
     # The browser's Parquet reader module: its imports, memory range and decoding.
-    add_test(
-        NAME test_parquet_reader_js
-        COMMAND ${QDB_NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/parquet_reader.mjs
-            ${QDB_PARQUET_READER_DIR}
-            ${CMAKE_SOURCE_DIR}/service/static
-            --xml ${CMAKE_CURRENT_BINARY_DIR}/test_parquet_reader_js.xml
-        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-    )
+    if(QDB_BUILD_PARQUET_READER_WASM)
+        add_test(
+            NAME test_parquet_reader_js
+            COMMAND ${QDB_NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/parquet_reader.mjs
+                ${QDB_PARQUET_READER_DIR}
+                ${CMAKE_SOURCE_DIR}/service/static
+                --xml ${CMAKE_CURRENT_BINARY_DIR}/test_parquet_reader_js.xml
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+        )
+    endif()
     # The browser runner's own handling of expected errors.
     add_test(
         NAME test_reg_lib_js
