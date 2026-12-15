@@ -4,7 +4,7 @@
 // native test_reg, which alone canonizes them.
 //
 // usage: node test/test_reg.mjs <qdb> <browser_runtime.js> [<regtest root>]
-//            [--filter <glob>[:<glob>...]] [--xml <junit.xml>]
+//            [--filter <glob>[:<glob>...]] [--wasm-bits 32|64] [--xml <junit.xml>]
 
 import { availableParallelism } from 'node:os';
 import path from 'node:path';
@@ -25,15 +25,25 @@ function takeFilter(args) {
   return name => regexes.some(regex => regex.test(name));
 }
 
+function takeWasmBits(args) {
+  const index = args.indexOf('--wasm-bits');
+  if (index < 0) return 64;
+  const bits = Number(args[index + 1]);
+  if (bits !== 32 && bits !== 64) throw new Error('--wasm-bits needs 32 or 64');
+  args.splice(index, 2);
+  return bits;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const xml = takeXmlOption(args);
+  const wasmBits = takeWasmBits(args);
   const filter = takeFilter(args) ?? (() => true);
   const defaultRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), 'regtest');
   const [qdb, runtimePath, root = defaultRoot] = args;
   if (!qdb || !runtimePath || args.length > 3) {
     throw new Error('usage: test_reg.mjs <qdb> <browser_runtime.js> [<regtest root>] '
-      + '[--filter <glob>] [--xml <junit.xml>]');
+      + '[--filter <glob>] [--wasm-bits 32|64] [--xml <junit.xml>]');
   }
   const runtime = await import(pathToFileURL(path.resolve(runtimePath)).href);
   const collected = collectCases(root);
@@ -54,7 +64,7 @@ async function main() {
   const prefetch = end => {
     for (; started < Math.min(end, cases.length); ++started) {
       const job = cases[started];
-      job.exported = exportCase(job.test, qdb).then(
+      job.exported = exportCase(job.test, qdb, { options: { wasmBits } }).then(
         value => ({ value }),
         error => ({ error }));
     }
@@ -68,7 +78,7 @@ async function main() {
       await checkCase(job.test, value, runtime);
     },
   }));
-  return runTests('test_reg_js', [...tests, ...skipped], { xml });
+  return runTests(`test_reg_js${wasmBits === 32 ? '_wasm32' : ''}`, [...tests, ...skipped], { xml });
 }
 
 try {
