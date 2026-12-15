@@ -227,16 +227,16 @@ export class WasmSourceBatchBuilder {
         if (width <= 0) {
           throw new Error(`unsupported source column type: ${column.type}`);
         }
-        // A bool column is a bitmap of whole 64-bit words. Every row is written
-        // before finish(), so only the last bitmap word, with its unused bits, is zeroed.
+        // A bool column is a bitmap of ceil(rowCount / 8) bytes. Every row is written
+        // before finish(), so only the last byte, with its unused bits, is zeroed.
         const bitmap = storageTypeName(column) === 'bool';
         const bytes = bitmap
-          ? Math.max((this.rowCount + 63) >> 6, 1) * 8
+          ? Math.max((this.rowCount + 7) >> 3, 1)
           : Math.max(this.rowCount, 1) * width;
         this.dataPtrs[c] = arena.alloc(bytes, 8);
         this.dataCaps[c] = bytes;
         if (bitmap) {
-          arena.bytes().fill(0, this.dataPtrs[c] + bytes - 8, this.dataPtrs[c] + bytes);
+          arena.bytes().fill(0, this.dataPtrs[c] + bytes - 1, this.dataPtrs[c] + bytes);
         }
       }
     }
