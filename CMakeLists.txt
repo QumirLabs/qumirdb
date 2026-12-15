@@ -92,7 +92,8 @@ if(QDB_BUILD_DAEMON)
     add_subdirectory(qdbd)
 endif()
 add_subdirectory(bin)
-# The browser's Parquet reader module: the service ships it, the tests check it.
+# The browser's Parquet reader module: needs wasm clang/wasm-ld and externals/zstd;
+# CI and the packages turn it on.
 if(QDB_BUILD_PARQUET_READER_WASM)
     add_subdirectory(service/parquet_reader)
 endif()
