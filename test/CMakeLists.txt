@@ -218,4 +218,16 @@ if(QDB_NODE_EXECUTABLE)
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     )
     set_tests_properties(test_reg_js PROPERTIES COST 100 TIMEOUT ${QDB_REG_TIMEOUT})
+    # The same suites on wasm32, whose pointers are 4 bytes wide.
+    add_test(
+        NAME test_reg_js_wasm32
+        COMMAND ${QDB_NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/test_reg.mjs
+            $<TARGET_FILE:qdb>
+            ${CMAKE_SOURCE_DIR}/service/static/browser_runtime.js
+            ${CMAKE_SOURCE_DIR}/test/regtest
+            --wasm-bits 32
+            --xml ${CMAKE_CURRENT_BINARY_DIR}/test_reg_js_wasm32.xml
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+    )
+    set_tests_properties(test_reg_js_wasm32 PROPERTIES COST 100 TIMEOUT ${QDB_REG_TIMEOUT})
 endif()

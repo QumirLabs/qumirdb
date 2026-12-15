@@ -1607,10 +1607,11 @@ function bindKernelRegexes(kernel, stage) {
   const tableKey = handles.join(',');
   let table = holder.regexHandleTables.get(tableKey);
   if (table === undefined) {
-    table = holder.arena.alloc(handles.length * 8, 8);
+    // The kernel reads this table as void**: one pointer-wide entry per regex.
+    table = holder.arena.alloc(handles.length * PointerSize, 8);
     const dv = holder.arena.view();
     for (let i = 0; i < handles.length; ++i) {
-      dv.setBigUint64(table + i * 8, BigInt(handles[i]), true);
+      writePointer(dv, table + i * PointerSize, handles[i]);
     }
     holder.regexHandleTables.set(tableKey, table);
   }
