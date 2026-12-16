@@ -267,7 +267,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // state/cross_join.oz drives the nested-loop join; qumirdb.oz gains JoinStore and the qdb_join_*
 // helpers of the batches a join keeps.
 // state/row_join.oz drives the row join.
-constexpr const char* KernelLibVersion = "95";
+// qdb_sv_sv_eq compares the sizes before the bytes.
+constexpr const char* KernelLibVersion = "96";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
