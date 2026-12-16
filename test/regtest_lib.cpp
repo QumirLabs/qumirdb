@@ -755,9 +755,8 @@ TRegTestOptions ParseRegTestOptions(int& argc, char** argv) {
             throw std::invalid_argument(applied.error());
         }
     }
-    if (options.Engine.IsSet("memory", "allocator")) {
-        SetArrowMemoryPool(*ParseMemoryAllocator(options.Engine.GetString("memory", "allocator")));
-    }
+    // Like qdb and qdbd: always, from the effective setting (default included).
+    SetArrowMemoryPool(*ParseMemoryAllocator(options.Engine.GetString("memory", "allocator")));
     return options;
 }
 

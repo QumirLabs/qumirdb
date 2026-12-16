@@ -260,7 +260,7 @@ TEngineConfigBuilder BuildEngineConfig() {
         [](auto& s) -> auto& { return s.Scheduler.Scheduler.MemoryAllocator; },
         "Memory of the kernel heap and of parquet reads, for the whole process: system (malloc and "
         "Arrow's system pool), extent (blocks of 64 KiB and more from a process-wide extent arena, "
-        "smaller ones as system; Linux only, system elsewhere) or arrow (Arrow's default pool for both).");
+        "smaller ones as system; Linux only, system elsewhere; freed extents are kept, not returned to the OS, so a long-running qdbd keeps the footprint of its largest query) or arrow (Arrow's default pool for both).");
 
     b.Section("net");
     b.Enum("poller", PollerBackendNames, ParsePollerBackend,

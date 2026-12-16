@@ -129,7 +129,7 @@ set_tests_properties(test_reg_window_range PROPERTIES COST 50 TIMEOUT ${QDB_REG_
 # the fixtures are too small for auto to choose it). A full pass costs as much as
 # test_reg_0..3 together, so they are registered only on request.
 option(QDB_TEST_REG_VARIANTS
-    "Register the regression suite variants (test_reg_symmetric_join, test_reg_row_aggregate, test_reg_cascade_global, test_reg_dictionary_strings)" OFF)
+    "Register the regression suite variants (test_reg_symmetric_join, test_reg_row_aggregate, test_reg_cascade_global, test_reg_dictionary_strings, test_reg_system_allocator)" OFF)
 if(QDB_TEST_REG_VARIANTS)
     add_test(NAME test_reg_symmetric_join COMMAND test_reg ${QDB_REG_ARGS} --join:table=symmetric
         --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_symmetric_join.xml)
@@ -145,6 +145,10 @@ if(QDB_TEST_REG_VARIANTS)
         --dictionary-fixtures --scan:dictionary_strings=true
         --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_dictionary_strings.xml)
     set_tests_properties(test_reg_dictionary_strings PROPERTIES COST 400 TIMEOUT ${QDB_REG_TIMEOUT} LABELS variant)
+    # The default allocator is extent; this keeps the system path covered.
+    add_test(NAME test_reg_system_allocator COMMAND test_reg ${QDB_REG_ARGS} --memory:allocator=system
+        --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_system_allocator.xml)
+    set_tests_properties(test_reg_system_allocator PROPERTIES COST 400 TIMEOUT ${QDB_REG_TIMEOUT} LABELS variant)
 endif()
 ut(test_equijoin test_equijoin.cpp)
 ut(test_outer_join_to_anti test_outer_join_to_anti.cpp)
