@@ -29,6 +29,13 @@ set(QDB_PARQUET_READER_C_SOURCES
     ${QDB_ZSTD_LIB}/decompress/zstd_decompress_block.c
 )
 
+# The decoder's entry points, defined once for qumirc and wasm-ld.
+set(QDB_PQ_EXPORTS pq_begin_chunk pq_decode pq_release)
+set(QDB_PQ_QUMIRC_EXPORTS ${QDB_PQ_EXPORTS})
+list(TRANSFORM QDB_PQ_QUMIRC_EXPORTS PREPEND "--export;")
+set(QDB_PQ_LD_EXPORTS ${QDB_PQ_EXPORTS})
+list(TRANSFORM QDB_PQ_LD_EXPORTS PREPEND "--export=")
+
 # Next to qdb, where qdb_web of a working copy finds them; packages install
 # them with the static files.
 set(QDB_PARQUET_READER_DIR ${CMAKE_BINARY_DIR}/bin)
@@ -58,7 +65,7 @@ foreach(bits 32 64)
         OUTPUT ${decoder}
         COMMAND qumirc --core -c -O3 --wasm${bits} --target-features +simd128
             --module-path ${CMAKE_SOURCE_DIR}/qdb/modules
-            --export pq_begin_chunk --export pq_decode --export pq_release
+            ${QDB_PQ_QUMIRC_EXPORTS}
             ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/decode.oz -o ${decoder}
         DEPENDS qumirc ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/decode.oz ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/snappy.oz
             ${CMAKE_SOURCE_DIR}/qdb/modules/qumirdb.oz
@@ -74,7 +81,7 @@ foreach(bits 32 64)
         OUTPUT ${module}
         COMMAND ${QDB_WASM_LD} ${memory64} --no-entry --import-memory --fatal-warnings
             --no-stack-first --global-base=262144 -z stack-size=65536 --initial-memory=1048576
-            --export=pq_begin_chunk --export=pq_decode --export=pq_release --export=__heap_base
+            ${QDB_PQ_LD_EXPORTS} --export=__heap_base
             -o ${module} ${decoder} ${objects}
         DEPENDS ${decoder} ${objects}
         COMMENT "Linking parquet_decode${bits}.wasm"
