@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "schema": "<struct (k i64) (a string) (b string)>",
+  "rows": [
+    ["1", "abc", "abc"],
+    ["2", "abc", "abcd"],
+    ["3", "abcd", "abc"],
+    ["4", "", "abc"],
+    ["5", "abc", ""],
+    ["6", "", ""],
+    ["7", "abc", "abd"],
+    ["8", "аб", "аб"]
+  ]
+}
