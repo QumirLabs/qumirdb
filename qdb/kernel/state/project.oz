@@ -89,6 +89,14 @@
       (field_assign column OffsetWidth offset_width)
       (field_assign column Dictionary (cast 0 <ptr StringDictionary>))))
 
+  ;; The entry point writes every row of a computed column unless it evaluates
+  ;; only the selected rows: only then must the rows it skips read as zero.
+  (fun qdb_project_alloc ((var selected_only i64) (var bytes i64)) -> <ptr i8>
+    (block
+      (if (!= selected_only 0)
+        (block (return (call qdb_alloc_zeroed bytes))))
+      (return (call qdb_alloc bytes))))
+
   ;; Fills output with the projection of each batch of input 0 and finishes at
   ;; the end of the input.
   (fun qdb_project_execute
@@ -129,7 +137,7 @@
       (var k = 0)
       (while (< k computed_count)
         (block
-          (var data = (call qdb_alloc_zeroed (* n (index widths k))))
+          (var data = (call qdb_project_alloc selected_only (* n (index widths k))))
           (= out [k] (cast data <ptr u8>))
           ;; A string's views are scratch: its bytes are copied below.
           (if (== (& (index flags k) 1) 0)
