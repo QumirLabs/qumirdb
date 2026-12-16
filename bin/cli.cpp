@@ -5,7 +5,6 @@
 #include <qdb/io/parquet/source.h>
 #include <qdb/io/text/sink.h>
 #include <qdb/kernel/finalize.h>
-#include <qdb/kernel/parquet_decoder.h>
 #include <qdb/kernel/query_modules.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/plan/ops/source.h>
@@ -519,8 +518,6 @@ void PrintHelp() {
         "  --version|-v                 Show version information\n"
         "  --plan-export                Plan/runtime bundle export mode for the web UI\n"
         "                               (--stdin-json --stdout-json [--cache <dir>])\n"
-        "  --parquet-decoder-object <32|64> <file>\n"
-        "                               Write the browser's Parquet decoder as a wasm object\n"
         "\n"
         "Without -i, qdb starts an interactive SQL prompt (statements end with ';').\n"
         "  \\d [table]                   Describe a table\n"
@@ -536,29 +533,6 @@ void PrintHelp() {
         << NQdb::EngineConfigSchema().Help();
 }
 
-// A build step of the browser's Parquet reader module (service/parquet_reader).
-int WriteParquetDecoderObject(int argc, char** argv) {
-    const std::string_view bits = argc == 4 ? argv[2] : "";
-    if (bits != "32" && bits != "64") {
-        std::cerr << "usage: qdb --parquet-decoder-object <32|64> <file>\n";
-        return 2;
-    }
-    auto base = std::make_shared<const NQdb::NKernel::TModuleBase>();
-    auto types = NQdb::NKernel::MakeQueryTypes(*base);
-    auto object = NQdb::NKernel::CompileParquetDecoderWasm(*types, base, bits == "32" ? 32 : 64);
-    if (!object) {
-        std::cerr << object.error().ToString() << "\n";
-        return 1;
-    }
-    std::ofstream out(argv[3], std::ios::binary);
-    out.write(object->data(), static_cast<std::streamsize>(object->size()));
-    if (!out) {
-        std::cerr << "cannot write " << argv[3] << "\n";
-        return 1;
-    }
-    return 0;
-}
-
 } // namespace
 
 int main(int argc, char** argv) {
@@ -569,9 +543,6 @@ int main(int argc, char** argv) {
     }
 
     NQumir::NCodeGen::TLLVMInitializer llvmInit;
-    if (argc > 1 && !std::strcmp(argv[1], "--parquet-decoder-object")) {
-        return WriteParquetDecoderObject(argc, argv);
-    }
     // The statements of this process share the scheduler's threads; joined when main returns.
     NQdb::NScheduler::TWorkerPool workers;
 

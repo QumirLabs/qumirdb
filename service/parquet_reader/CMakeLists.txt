@@ -51,11 +51,16 @@ foreach(bits 32 64)
         list(APPEND objects ${object})
     endforeach()
 
+    # decode.oz uses snappy.oz, found next to it, and qumirdb.oz. Chrome has wasm
+    # SIMD since version 91: 16-byte copies become v128 loads and stores.
     set(decoder ${CMAKE_CURRENT_BINARY_DIR}/wasm${bits}/decode.o)
     add_custom_command(
         OUTPUT ${decoder}
-        COMMAND qdb --parquet-decoder-object ${bits} ${decoder}
-        DEPENDS qdb ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/decode.oz ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/snappy.oz
+        COMMAND qumirc --core -c -O3 --wasm${bits} --target-features +simd128
+            --module-path ${CMAKE_SOURCE_DIR}/qdb/modules
+            --export pq_begin_chunk --export pq_decode --export pq_release
+            ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/decode.oz -o ${decoder}
+        DEPENDS qumirc ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/decode.oz ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/snappy.oz
             ${CMAKE_SOURCE_DIR}/qdb/modules/qumirdb.oz
         COMMENT "Compiling qdb/kernel/parquet for wasm${bits}"
         VERBATIM)

@@ -3,9 +3,8 @@
 #include <qdb/io/parquet/column_scan.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/lib.h>
-#include <qdb/kernel/parquet_decoder.h>
-#include <qdb/kernel/query_modules.h>
 #include <qdb/plan/types/decimal.h>
+#include <qdb/utils/module_path.h>
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>
@@ -41,8 +40,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-
-#include "test_types.h"
 
 namespace {
 
@@ -146,23 +143,19 @@ void ReplaceAll(std::string& text, const std::string& from, const std::string& t
     }
 }
 
-// The decoder's files with qdb_alloc and qdb_free renamed to the guarded heap of this test.
-std::vector<std::string> GuardedDecoderSources() {
-    std::vector<std::string> sources;
-    for (const auto& name : NQdb::NKernel::ParquetDecoderFiles()) {
-        auto source = NQdb::NKernel::ReadKernel("parquet", name);
-        ReplaceAll(source, "qdb_alloc", "pq_test_alloc");
-        ReplaceAll(source, "qdb_free", "pq_test_free");
-        sources.push_back(std::move(source));
-    }
-    auto& decode = sources.front();
-    decode.insert(decode.find("(fun qdb_parquet_decompress"),
+// decode.oz with qdb_alloc and qdb_free renamed to the guarded heap of this test.
+std::string GuardedDecoderSource() {
+    auto source = NQdb::NKernel::ReadKernel("parquet", "decode.oz");
+    ReplaceAll(source, "qdb_alloc", "pq_test_alloc");
+    ReplaceAll(source, "qdb_free", "pq_test_free");
+    source.insert(source.find("(fun qdb_parquet_decompress"),
         "(fun pq_test_alloc ((var size i64)) -> <ptr i8> (attrs extern) (block))\n"
         "(fun pq_test_free ((var ptr <ptr i8>)) -> void (attrs extern) (block))\n");
-    return sources;
+    return source;
 }
 
-// The decoder JIT-compiled once per process, as the kernel pipeline compiles kernels.
+// The decoder JIT-compiled once per process; its modules are found as qumirc
+// finds them for the browser's module (service/parquet_reader).
 struct TDecoder {
     using TBegin = int64_t (*)(TPqColumn*);
     using TDecode = int64_t (*)(TPqColumn*, TPqOutput*, int64_t);
@@ -178,22 +171,26 @@ const TDecoder& Decoder() {
     static const TDecoder decoder = [] {
         auto options = NQdb::KernelRunnerOptions();
         options.NativeCode = true;
+        options.ModuleSearchPaths = {(NQdb::NUtils::KernelDir() / "parquet").string()};
         TDecoder result{
-            .Runner = std::make_unique<NQumir::TLLVMRunner>(options, nullptr, &NQdb::TestTypes()),
+            .Runner = std::make_unique<NQumir::TLLVMRunner>(options),
         };
-        auto program = NQdb::NKernel::ParquetDecoderProgram(NQdb::TestTypes(), GuardedDecoderSources());
+        auto& runner = *result.Runner;
+        auto program = NQdb::NKernel::ParseFunctionLibrary(runner.TypeFactory(), GuardedDecoderSource(), false);
         if (!program) {
             throw std::runtime_error(program.error().ToString());
         }
-        NQdb::NKernel::TQueryModules modules(NQdb::TestTypes(), NQdb::TestModuleBase());
-        auto entries = NQdb::CompileKernelAst(
-            *result.Runner, modules, {.Ast = std::move(*program)}, NQdb::NKernel::ParquetDecoderEntrypoints());
-        if (!entries) {
-            throw std::runtime_error(entries.error().what());
+        std::string error;
+        auto entries = runner.CompileKernelAst(
+            NQumir::MakeIntrusive<NQumir::NAst::TBlockExpr>(NQumir::TLocation{}, std::move(*program)),
+            {"pq_begin_chunk", "pq_decode", "pq_release"},
+            &error);
+        if (entries.empty()) {
+            throw std::runtime_error(error);
         }
-        result.Begin = reinterpret_cast<TDecoder::TBegin>(entries->at("pq_begin_chunk"));
-        result.Decode = reinterpret_cast<TDecoder::TDecode>(entries->at("pq_decode"));
-        result.Release = reinterpret_cast<TDecoder::TRelease>(entries->at("pq_release"));
+        result.Begin = reinterpret_cast<TDecoder::TBegin>(entries.at("pq_begin_chunk"));
+        result.Decode = reinterpret_cast<TDecoder::TDecode>(entries.at("pq_decode"));
+        result.Release = reinterpret_cast<TDecoder::TRelease>(entries.at("pq_release"));
         return result;
     }();
     return decoder;

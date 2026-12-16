@@ -1,4 +1,7 @@
 (block
+  (use qumirdb)
+  (use snappy)
+
   ;; Parquet column-chunk decoder. The host reads the bytes of one column
   ;; chunk (its pages, from the first page header to the end of the chunk)
   ;; and describes the column from the footer; this library walks the pages
