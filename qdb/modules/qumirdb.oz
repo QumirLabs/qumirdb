@@ -504,12 +504,18 @@
       (return 0)))
 
   ;; Strings of different sizes differ: most rows of a filter skip the byte compare.
+  (fun qdb_string_equal_bytes ((var left <ptr u8>)
+                               (var left_size i64)
+                               (var right <ptr u8>)
+                               (var right_size i64)) -> bool
+    (block
+      (if (!= left_size right_size) (block (return #f)))
+      (if (== left_size (: 0 i64)) (block (return #t)))
+      (return (== (call builtin::memcmp left right left_size) (: 0 i32)))))
+
   (fun qdb_sv_sv_eq ((var left StringView) (var right StringView)) -> bool (attrs (operator "=="))
     (block
-      (var size = (field left Size))
-      (if (!= size (field right Size)) (block (return #f)))
-      (if (<= size 0) (block (return #t)))
-      (return (== (call builtin::memcmp (field left Data) (field right Data) size) (: 0 i32)))))
+      (return (call qdb_string_equal_bytes (field left Data) (field left Size) (field right Data) (field right Size)))))
   (fun qdb_sv_sv_ne ((var left StringView) (var right StringView)) -> bool (attrs (operator "!="))
     (block (return (! (call qdb_sv_sv_eq left right)))))
   (fun qdb_sv_sv_lt ((var left StringView) (var right StringView)) -> bool (attrs (operator "<"))

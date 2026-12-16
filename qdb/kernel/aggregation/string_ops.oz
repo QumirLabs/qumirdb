@@ -4,15 +4,6 @@
   ;; qdb_string_hash_bytes is declared extern in qumirdb.oz and implemented
   ;; natively (qumirdb_runtime.cpp), mirroring arrow::internal::ComputeStringHash.
 
-  (fun qdb_string_equal_bytes ((var left <ptr u8>)
-                               (var left_size i64)
-                               (var right <ptr u8>)
-                               (var right_size i64)) -> bool
-    (block
-      (if (!= left_size right_size) (block (return #f)))
-      (if (== left_size (: 0 i64)) (block (return #t)))
-      (return (== (call builtin::memcmp left right left_size) (: 0 i32)))))
-
   (fun qdb_string_compare_bytes ((var left <ptr u8>)
                                  (var left_size i64)
                                  (var right <ptr u8>)
