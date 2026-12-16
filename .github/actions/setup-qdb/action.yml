@@ -35,7 +35,7 @@ runs:
       # A slow mirror can stall the download for tens of minutes. Each retry
       # keeps the packages that were already fetched.
       for attempt in 1 2 3; do
-        sudo timeout 300 apt-get install -y ccache cmake ninja-build pkg-config llvm-22-dev lld libgtest-dev libarrow-dev libparquet-dev libreadline-dev liburing-dev g++-16 && exit 0
+        sudo timeout 300 apt-get install -y ccache cmake ninja-build pkg-config llvm-22-dev clang-22 lld libgtest-dev libarrow-dev libparquet-dev libreadline-dev liburing-dev g++-16 && exit 0
         sudo dpkg --configure -a || true
       done
       exit 1
@@ -64,6 +64,7 @@ runs:
         -DQDB_LLVM_LINK_SHARED=ON \
         -DQDB_BUILD_TESTS=ON \
         -DQDB_BUILD_DAEMON=ON \
+        -DQDB_BUILD_PARQUET_READER_WASM=ON \
         -DQDB_JIT_CACHE_DIR="$GITHUB_WORKSPACE/build/jit-cache" \
         ${{ inputs.cmake-args }}
   - name: Build
@@ -71,4 +72,4 @@ runs:
     run: cmake --build build
   - name: Install Rust LLVM 22 toolchain
     shell: bash
-    run: rustup toolchain install 1.98.1 --profile minimal --component rust-src
+    run: rustup toolchain install 1.98.1 --profile minimal --component rust-src --target wasm32-unknown-unknown

@@ -1,0 +1,10 @@
+{
+  "schema": "<struct (k i64) (s <named Nullable [string]>) (t string)>",
+  "rows": [
+    ["4", null, "abc"],
+    ["5", "Ёлка", "ABC"],
+    ["6", "straße", "STRAẞE"],
+    ["7", "İstanbul", "istanbul"],
+    ["8", "Ünïcödé ÀÉÎ ÿ µ", "Ÿ"]
+  ]
+}

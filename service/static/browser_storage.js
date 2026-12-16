@@ -1,3 +1,5 @@
+import { asyncBufferFromBlob } from './browser_parquet.js';
+
 const DB_NAME = 'qumirdb-browser-storage';
 const DB_VERSION = 2;
 const DATASET_STORE = 'datasets';
@@ -84,7 +86,7 @@ async function writeOpfsFile(datasetId, file) {
   const root = await datasetsDir(true);
   const dir = await root.getDirectoryHandle(datasetId, { create: true });
   const handle = await dir.getFileHandle(file.name, { create: true });
-  const writable = await handle.createWritable();
+  const writable = await retryWhileLocked(() => handle.createWritable());
   await writable.write(file);
   await writable.close();
   return `datasets/${datasetId}/${file.name}`;
@@ -103,7 +105,7 @@ export async function writeOpfsFileStream(datasetId, fileName, stream, options =
   const root = await datasetsDir(true);
   const dir = await root.getDirectoryHandle(datasetId, { create: true });
   const handle = await dir.getFileHandle(fileName, { create: true });
-  const writable = await handle.createWritable();
+  const writable = await retryWhileLocked(() => handle.createWritable());
   const reader = stream.getReader();
   let size = 0;
   try {
@@ -133,18 +135,102 @@ export async function writeOpfsFileStream(datasetId, fileName, stream, options =
   };
 }
 
-export async function readOpfsFile(datasetId, fileName) {
+// A dataset file as a hyparquet AsyncBuffer for one query; close() ends it.
+// Every file has readInto(view, at), which reads straight into a view of wasm
+// memory. Where the browser has read-only sync access handles (Chrome) it goes
+// through one, zero-copy; the handle blocks writes and removal of the file until
+// it is closed. Otherwise (Safari, or the file is open for writing) it is a copy
+// out of the File.
+export async function openOpfsFile(datasetId, fileName) {
   const root = await datasetsDir(false);
   const dir = await root.getDirectoryHandle(datasetId, { create: false });
   const handle = await dir.getFileHandle(fileName, { create: false });
-  return handle.getFile();
+  const access = await openReadOnlyAccessHandle(handle);
+  if (!access) {
+    return openFileCopy(await handle.getFile(), fileName);
+  }
+  const byteLength = access.getSize();
+  const readInto = (view, at) => {
+    if (access.read(view, { at }) !== view.length) {
+      throw new Error(`short read of ${fileName} at ${at}`);
+    }
+  };
+  return {
+    byteLength,
+    readInto,
+    slice(start, end = byteLength) {
+      const bytes = new Uint8Array(end - start);
+      readInto(bytes, start);
+      return bytes.buffer;
+    },
+    close() {
+      access.close();
+    }
+  };
+}
+
+// Synchronous, so the decoder needs no async reads; FileReaderSync is in dedicated workers.
+function openFileCopy(file, fileName) {
+  const reader = new FileReaderSync();
+  const readInto = (view, at) => {
+    const bytes = reader.readAsArrayBuffer(file.slice(at, at + view.length));
+    if (bytes.byteLength !== view.length) {
+      throw new Error(`short read of ${fileName} at ${at}`);
+    }
+    view.set(new Uint8Array(bytes));
+  };
+  return {
+    ...asyncBufferFromBlob(file),
+    readInto,
+    close() {}
+  };
+}
+
+// False without access modes: the handle would be exclusive (Safari, Firefox).
+function readOnlySyncAccessSupported() {
+  return typeof FileSystemFileHandle !== 'undefined'
+    && typeof FileSystemFileHandle.prototype.createSyncAccessHandle === 'function'
+    && typeof FileSystemSyncAccessHandle !== 'undefined'
+    && 'mode' in FileSystemSyncAccessHandle.prototype;
+}
+
+// Null where the read-only handle is unavailable: no access modes or another
+// context has the file open for writing.
+async function openReadOnlyAccessHandle(handle) {
+  if (!readOnlySyncAccessSupported()) {
+    return null;
+  }
+  try {
+    return await handle.createSyncAccessHandle({ mode: 'read-only' });
+  } catch (error) {
+    if (error?.name === 'NoModificationAllowedError') {
+      return null;
+    }
+    throw error;
+  }
+}
+
+// A cancelled query's worker keeps its sync access handles until Chrome has
+// terminated it, about 2 s when it is busy; until then OPFS refuses to write
+// or remove the file.
+async function retryWhileLocked(fn) {
+  for (let attempt = 1; ; ++attempt) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (error?.name !== 'NoModificationAllowedError' || attempt === 100) {
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
 }
 
 async function removeOpfsFile(datasetId, fileName) {
   try {
     const root = await datasetsDir(false);
     const dir = await root.getDirectoryHandle(datasetId, { create: false });
-    await dir.removeEntry(fileName);
+    await retryWhileLocked(() => dir.removeEntry(fileName));
   } catch {
     // Metadata deletion is authoritative; OPFS cleanup is best effort.
   }
@@ -176,9 +262,53 @@ export async function deleteBrowserDataset(datasetId) {
 
   try {
     const root = await datasetsDir(false);
-    await root.removeEntry(datasetId, { recursive: true });
+    await retryWhileLocked(() => root.removeEntry(datasetId, { recursive: true }));
   } catch {
     // Metadata deletion is authoritative; OPFS cleanup is best effort.
+  }
+}
+
+// A download writes its files before it saves the metadata, so its directory
+// looks orphaned meanwhile. It holds this lock (shared) for that time, and the
+// sweep skips the page load while any tab holds it.
+const DOWNLOAD_LOCK = 'qumirdb-dataset-download';
+
+export function withDownloadLock(fn) {
+  return navigator.locks ? navigator.locks.request(DOWNLOAD_LOCK, { mode: 'shared' }, fn) : fn();
+}
+
+// Removes OPFS dataset directories that have no metadata, left by a delete
+// that gave up on a locked file. A directory locked by another tab is skipped.
+export async function sweepOrphanOpfsDatasets() {
+  if (!navigator.locks) {
+    return;
+  }
+  await navigator.locks.request(DOWNLOAD_LOCK, { ifAvailable: true }, async lock => {
+    if (lock) {
+      await sweepUnlocked();
+    }
+  });
+}
+
+async function sweepUnlocked() {
+  // Read inside the lock: a snapshot taken earlier could miss a new dataset.
+  const knownIds = new Set((await listBrowserDatasets()).map(item => item.id));
+  const root = await datasetsDir(false).catch(() => null);
+  if (!root) {
+    return;
+  }
+  const names = [];
+  for await (const [name, entry] of root.entries()) {
+    if (entry.kind === 'directory' && !knownIds.has(name)) {
+      names.push(name);
+    }
+  }
+  for (const name of names) {
+    try {
+      await root.removeEntry(name, { recursive: true });
+    } catch {
+      // Locked by another tab, or already gone; the next page load retries.
+    }
   }
 }
 

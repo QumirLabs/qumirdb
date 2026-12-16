@@ -1,0 +1,5 @@
+limit
+└─ top-sort [k asc] limit 6
+   └─ project (k, s, t)
+      └─ filter (> |t.k| 2)
+         └─ source t AS t row-groups (> |t.k| 2)

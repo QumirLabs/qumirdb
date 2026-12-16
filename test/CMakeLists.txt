@@ -80,6 +80,7 @@ add_library(regtest_lib STATIC regtest_lib.cpp)
 target_link_libraries(regtest_lib PUBLIC qumirdb)
 target_include_directories(regtest_lib PRIVATE ${LLVM_INCLUDE_DIRS})
 target_compile_options(regtest_lib PRIVATE -Wno-character-conversion)
+ut(test_parquet_decode test_parquet_decode.cpp)
 ut_executable(test_reg test_reg.cpp)
 target_sources(test_reg PRIVATE test_regtest_lib.cpp)
 target_link_libraries(test_reg regtest_lib)
@@ -188,6 +189,17 @@ if(QDB_NODE_EXECUTABLE)
             --xml ${CMAKE_CURRENT_BINARY_DIR}/test_plan_export_integration.xml
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     )
+    # The browser's Parquet reader module: its imports, memory range and decoding.
+    if(QDB_BUILD_PARQUET_READER_WASM)
+        add_test(
+            NAME test_parquet_reader_js
+            COMMAND ${QDB_NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/parquet_reader.mjs
+                ${QDB_PARQUET_READER_DIR}
+                ${CMAKE_SOURCE_DIR}/service/static
+                --xml ${CMAKE_CURRENT_BINARY_DIR}/test_parquet_reader_js.xml
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+        )
+    endif()
     # The browser runner's own handling of expected errors.
     add_test(
         NAME test_reg_lib_js
@@ -195,15 +207,26 @@ if(QDB_NODE_EXECUTABLE)
             --xml ${CMAKE_CURRENT_BINARY_DIR}/test_reg_lib_js.xml
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     )
-    # The shared regression suites whose variants list "js".
-    add_test(
-        NAME test_reg_js
-        COMMAND ${QDB_NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/test_reg.mjs
-            $<TARGET_FILE:qdb>
-            ${CMAKE_SOURCE_DIR}/service/static/browser_runtime.js
-            ${CMAKE_SOURCE_DIR}/test/regtest
-            --xml ${CMAKE_CURRENT_BINARY_DIR}/test_reg_js.xml
-        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-    )
-    set_tests_properties(test_reg_js PROPERTIES COST 100 TIMEOUT ${QDB_REG_TIMEOUT})
+    # The shared regression suites whose variants list "js", on wasm64 and on
+    # wasm32 (4-byte pointers).
+    foreach(bits IN ITEMS 64 32)
+        if(bits EQUAL 64)
+            set(js_name test_reg_js)
+            set(js_bits_args)
+        else()
+            set(js_name test_reg_js_wasm32)
+            set(js_bits_args --wasm-bits ${bits})
+        endif()
+        add_test(
+            NAME ${js_name}
+            COMMAND ${QDB_NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/test_reg.mjs
+                $<TARGET_FILE:qdb>
+                ${CMAKE_SOURCE_DIR}/service/static/browser_runtime.js
+                ${CMAKE_SOURCE_DIR}/test/regtest
+                ${js_bits_args}
+                --xml ${CMAKE_CURRENT_BINARY_DIR}/${js_name}.xml
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+        )
+        set_tests_properties(${js_name} PROPERTIES COST 100 TIMEOUT ${QDB_REG_TIMEOUT})
+    endforeach()
 endif()

@@ -12,6 +12,8 @@ import {
   listBrowserDatasets,
   removeFileFromBrowserDataset,
   renameBrowserDataset,
+  sweepOrphanOpfsDatasets,
+  withDownloadLock,
   writeOpfsFileStream,
   writeOpfsStoredFile,
   getWorkspaceState,
@@ -63,6 +65,9 @@ let resultMeta = null;
 let inspectorSummaryText = '';
 let inspectorArtifactItems = [];
 let toastTimer = 0;
+let parquetWarningTimer = 0;
+// Fallback causes already shown on this page.
+const shownParquetCauses = new Set();
 let pendingSharedDatasetHint = null;
 
 // Execution queue: at most one job runs at a time. `runningJob` is the current
@@ -91,6 +96,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   initActions();
   await loadSharedFromQuery();
   initServerInfo();
+  initParquetReaderWarning();
 });
 
 // Hover hints for the footer. The native `title` popup is slow, cannot be
@@ -1175,6 +1181,7 @@ function folderRunState(queries) {
 async function initDatasets() {
   serverDatasets = await loadServerDatasets();
   browserDatasets = await loadBrowserDatasets();
+  await sweepOrphanOpfsDatasets().catch(() => {});
   ensureActiveDataset();
   renderQueries();
 
@@ -1287,6 +1294,11 @@ async function addFilesToActiveBrowserDataset(files) {
     return;
   }
 
+  // Only an overwrite needs the file's read handles closed.
+  const stored = new Set((dataset.source.files || []).map(file => file.name));
+  if (parquetFiles.some(file => stored.has(file.name))) {
+    stopDatasetJobs(dataset.id);
+  }
   setStatus('reading parquet');
   try {
     const tables = [];
@@ -1334,6 +1346,9 @@ async function downloadLocalDataset(dataset) {
     tables: []
   };
 
+  if (existing) {
+    stopDatasetJobs(existing.id);
+  }
   setStatus('downloading');
   setRunProgress(0);
   showToast(`Download started: ${dataset.name}`);
@@ -1347,27 +1362,30 @@ async function downloadLocalDataset(dataset) {
       const completedBytes = progressByFile.reduce((sum, value) => sum + value, 0);
       setRunProgress(completedBytes / totalBytes);
     };
-    const storedFiles = await downloadLocalDataFiles(
-      target.id,
-      files,
-      LOCAL_DATA_DOWNLOAD_CONCURRENCY,
-      updateFileProgress);
+    // Held until the metadata is saved: the sweep in other tabs must not remove the directory meanwhile.
+    const storedDataset = await withDownloadLock(async () => {
+      const storedFiles = await downloadLocalDataFiles(
+        target.id,
+        files,
+        LOCAL_DATA_DOWNLOAD_CONCURRENCY,
+        updateFileProgress);
 
-    const tableByFile = new Map((dataset.tables || []).map(table => [
-      table.sourceFile || `${table.name}.parquet`,
-      table
-    ]));
-    const tables = storedFiles.map(file => {
-      const table = tableByFile.get(file.name);
-      if (!table) {
-        throw new Error(`missing table metadata for ${file.name}`);
-      }
-      return {
-        ...table,
-        sourceFile: file.name
-      };
+      const tableByFile = new Map((dataset.tables || []).map(table => [
+        table.sourceFile || `${table.name}.parquet`,
+        table
+      ]));
+      const tables = storedFiles.map(file => {
+        const table = tableByFile.get(file.name);
+        if (!table) {
+          throw new Error(`missing table metadata for ${file.name}`);
+        }
+        return {
+          ...table,
+          sourceFile: file.name
+        };
+      });
+      return addStoredFilesToBrowserDataset(target, storedFiles, tables);
     });
-    const storedDataset = await addStoredFilesToBrowserDataset(target, storedFiles, tables);
     browserDatasets = await loadBrowserDatasets();
     const updated = browserDatasets.find(item =>
       item.source?.downloadedFrom?.id === dataset.id) ||
@@ -1520,6 +1538,7 @@ async function deleteDownloadedLocalDataset(dataset) {
   if (!window.confirm(`Delete OPFS copy of ${dataset.name}?`)) {
     return;
   }
+  stopDatasetJobs(downloaded.id);
   try {
     await deleteBrowserDataset(downloaded.id);
     browserDatasets = await loadBrowserDatasets();
@@ -1649,6 +1668,7 @@ function renderDatasets() {
       remove.addEventListener('click', async event => {
         event.stopPropagation();
         const removedActive = dataset.id === activeDatasetId;
+        stopDatasetJobs(dataset.id);
         await deleteBrowserDataset(dataset.id);
         browserDatasets = await loadBrowserDatasets();
         const previousDatasetId = activeDatasetId;
@@ -1761,6 +1781,7 @@ async function removeBrowserDatasetFile(dataset, fileName) {
   if (!window.confirm(`Remove ${fileName} from ${dataset.name}?`)) {
     return;
   }
+  stopDatasetJobs(dataset.id);
   try {
     await removeFileFromBrowserDataset(dataset, fileName);
     browserDatasets = await loadBrowserDatasets();
@@ -1927,17 +1948,16 @@ function cancelJob(job) {
   }
 }
 
-// Stop button on a query list item: drops any queued entries for the query and
-// cancels it if it is the one currently running. Unlike re-running, this does
-// not re-enqueue.
-function stopQuery(queryId) {
+// Drops the queued jobs that match and cancels the running one if it matches.
+// Unlike re-running, this does not re-enqueue.
+function stopJobs(matches) {
   for (let i = runQueue.length - 1; i >= 0; i--) {
-    if (runQueue[i].queryId === queryId) {
+    if (matches(runQueue[i])) {
       cancelJob(runQueue[i]);
       runQueue.splice(i, 1);
     }
   }
-  if (runningJob && runningJob.queryId === queryId) {
+  if (runningJob && matches(runningJob)) {
     if (isActiveWorkspace(runningJob.queryId, runningJob.datasetId)) {
       setStatus('idle');
     }
@@ -1946,21 +1966,20 @@ function stopQuery(queryId) {
   renderQueries();
 }
 
+// Stop button on a query list item.
+function stopQuery(queryId) {
+  stopJobs(job => job.queryId === queryId);
+}
+
 function stopFolder(folderId) {
   const queryIds = new Set(queriesInFolder(folderId).map(query => query.id));
-  for (let i = runQueue.length - 1; i >= 0; i--) {
-    if (queryIds.has(runQueue[i].queryId)) {
-      cancelJob(runQueue[i]);
-      runQueue.splice(i, 1);
-    }
-  }
-  if (runningJob && queryIds.has(runningJob.queryId)) {
-    if (isActiveWorkspace(runningJob.queryId, runningJob.datasetId)) {
-      setStatus('idle');
-    }
-    cancelJob(runningJob);
-  }
-  renderQueries();
+  stopJobs(job => queryIds.has(job.queryId));
+}
+
+// A browser run holds its dataset files open (read-only sync access handles),
+// which blocks writing and removing them.
+function stopDatasetJobs(datasetId) {
+  stopJobs(job => job.datasetId === datasetId);
 }
 
 // Pulls the next job and runs it; enforces a single concurrent runner. When a
@@ -2395,6 +2414,7 @@ function runBrowserWorker(exec, dataset, onProgress, onWorker) {
       if (message.type === 'progress') {
         onProgress(message.progress);
       } else if (message.type === 'result') {
+        showParquetFallbacks(message.parquetFallbacks);
         resolveOnce(message.result);
       } else if (message.type === 'error') {
         const error = new Error(message.error?.message || 'browser worker failed');
@@ -2981,6 +3001,52 @@ function showToast(message, timeoutMs = 2600) {
   toastTimer = window.setTimeout(() => {
     toast.hidden = true;
   }, timeoutMs);
+}
+
+// The Parquet reader module covers some columns only (see parquet_reader.js);
+// the user hears why a browser or a query reads through the slower JS path.
+function showParquetWarning(text) {
+  const box = $('#parquet-warning');
+  $('#parquet-warning-text').textContent = text;
+  box.hidden = false;
+  window.clearTimeout(parquetWarningTimer);
+  parquetWarningTimer = window.setTimeout(() => {
+    box.hidden = true;
+  }, 8000);
+}
+
+function initParquetReaderWarning() {
+  $('#parquet-warning-close').addEventListener('click', () => {
+    $('#parquet-warning').hidden = true;
+  });
+  const worker = getBrowserExecWorker();
+  worker.addEventListener('message', function onStatus(event) {
+    if (event.data?.type !== 'reader-status') {
+      return;
+    }
+    worker.removeEventListener('message', onStatus);
+    if (event.data.reason) {
+      showParquetWarning(
+        `This browser reads Parquet through the slower JavaScript path (${event.data.reason}).`);
+    }
+  });
+  worker.postMessage({ type: 'probe', bits: effectiveWasmBits() });
+}
+
+// Each cause is shown once per page session.
+function showParquetFallbacks(fallbacks) {
+  const items = [];
+  for (const { cause, columns } of fallbacks || []) {
+    if (!shownParquetCauses.has(cause)) {
+      shownParquetCauses.add(cause);
+      const more = columns.length > 5 ? ` and ${columns.length - 5} more` : '';
+      items.push(`${columns.slice(0, 5).join(', ')}${more} (${cause})`);
+    }
+  }
+  if (items.length > 0) {
+    showParquetWarning(
+      `Some columns were read through the slower JavaScript path: ${items.join('; ')}.`);
+  }
 }
 
 function showInspectorJson(title, value) {
