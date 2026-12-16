@@ -93,7 +93,7 @@ struct TScanSettings {
     // Read the string columns whose chunks are all dictionary-encoded as codes into their
     // dictionaries (DictString); filters, projections and aggregates read the codes, and a
     // stage before the first other reader decodes them.
-    bool DictionaryStrings = false;
+    bool DictionaryStrings = true;
 };
 
 // Which hash table an inner equi-join with a fixed build side uses. Row is the

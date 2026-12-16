@@ -142,7 +142,7 @@ if(QDB_TEST_REG_VARIANTS)
     set_tests_properties(test_reg_cascade_global PROPERTIES COST 400 TIMEOUT ${QDB_REG_TIMEOUT} LABELS variant)
     # Dictionary-encoded fixtures read as dictionary codes (DictString), decoded before the stages that read strings.
     add_test(NAME test_reg_dictionary_strings COMMAND test_reg ${QDB_REG_ARGS}
-        --dictionary-fixtures --scan:dictionary_strings=true
+        --dictionary-fixtures
         --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_dictionary_strings.xml)
     set_tests_properties(test_reg_dictionary_strings PROPERTIES COST 400 TIMEOUT ${QDB_REG_TIMEOUT} LABELS variant)
     # The default allocator is extent; this keeps the system path covered.
