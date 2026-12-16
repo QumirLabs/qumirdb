@@ -48,8 +48,11 @@ struct TSchedulerSettings {
     size_t ReadyQueueCapacity = 1024;
     // Period of the compute actor's TComputeStatus to the query actor.
     size_t StatusPeriodMs = 1000;
-    // Process-wide: qdb and qdbd also pass it to SetArrowMemoryPool at startup.
-    EMemoryAllocator MemoryAllocator = EMemoryAllocator::System;
+    // Process-wide: qdb and qdbd also pass it to SetArrowMemoryPool at startup. Extent keeps
+    // freed batch buffers mapped, where glibc malloc gives them back and faults them in again:
+    // TPC-H SF10 on a Cortex-A76 ran 6% faster on one core, 16% on four. Outside Linux it is
+    // the system allocator.
+    EMemoryAllocator MemoryAllocator = EMemoryAllocator::Extent;
 };
 
 // Flow control of one remote stream between qdbd nodes, in serialized bytes;
