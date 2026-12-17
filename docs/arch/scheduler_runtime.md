@@ -399,6 +399,15 @@ most, and at the limit it fits in 64 KiB. Like any hash filter it may pass a
 row whose key it was not given, never the other way round, so a join still
 decides every match.
 
+The shared Bloom is sized from the build estimate, at least 2 MiB, and may
+hold far fewer keys. Publication folds it while at most 3/8 of the half's
+bits are set, about 12 bits a key: words 2j and 2j + 1 are OR-ed into word j,
+where their keys go at half the size, so the result is the filter the same
+keys build at that size (halving by OR: Broder, Mitzenmacher, "Network
+Applications of Bloom Filters: A Survey", Internet Mathematics 1(4), 2004,
+[doi](https://doi.org/10.1080/15427951.2004.10129096)). Probes then touch a
+filter sized by its keys, which stays in a smaller cache.
+
 Lanes never keep copies of the Bloom filter: a process has one per filter,
 sized by the build estimate and not by the number of build lanes. oz-lang has
 no atomic operations, so lanes queue their hashes by stripe, a range of words,

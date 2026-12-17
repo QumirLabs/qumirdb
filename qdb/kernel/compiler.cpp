@@ -282,7 +282,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // aht_init takes the empty key of an aggregate without keys.
 // A pipeline step fills its dictionary tables once per input batch (Prepare, Tables).
 // runtime_filter.oz: one register-blocked Bloom filter; rf_exact_* and the vector probe go.
-constexpr const char* KernelLibVersion = "105";
+// rf_publish folds the Bloom down to its keys (rf_bloom_fold) and leaves its size in BloomWords.
+constexpr const char* KernelLibVersion = "106";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

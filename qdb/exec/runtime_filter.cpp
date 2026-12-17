@@ -377,6 +377,9 @@ void TRuntimeFilter::BuildPublishedData() {
         Data_.Stats.BloomDisabled = true;
         return;
     }
+    // The kernel folded the Bloom into its first BloomWords words.
+    bloom.resize(static_cast<size_t>(state.BloomWords));
+    bloom.shrink_to_fit();
     Data_.Stats.BloomBytes = bloom.size() * sizeof(uint64_t);
     Data_.Stats.BloomSetBits = static_cast<size_t>(state.BloomSetBits);
     // At this density the false-positive rate approaches 50%, making the
