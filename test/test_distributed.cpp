@@ -4602,6 +4602,48 @@ TEST(DistributedScheduler, SplitsRuntimeFiltersSoEveryProbeMergesEveryBuildLane)
     }
 }
 
+// A runtime filter over a dictionary scan decodes the string column that its consumer
+// reads as strings; the connection it writes must still carry the row layouts for a remote sink.
+TEST(DistributedScheduler, SinksOfDecodedRuntimeFilterRowsHaveLayouts) {
+    using namespace NQdb::NScheduler;
+    const std::string path = ::testing::TempDir() + "qdb_dictionary_filter_split.parquet";
+    {
+        arrow::StringBuilder modes;
+        arrow::Int64Builder ids;
+        for (int64_t row = 0; row < 4000; ++row) {
+            ASSERT_TRUE(modes.Append(row % 3 == 0 ? "MAIL" : "AIR").ok());
+            ASSERT_TRUE(ids.Append(row).ok());
+        }
+        auto schema = arrow::schema({arrow::field("s", arrow::utf8(), false), arrow::field("id", arrow::int64(), false)});
+        auto table = arrow::Table::Make(schema, {modes.Finish().ValueOrDie(), ids.Finish().ValueOrDie()});
+        auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+        ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, 500).ok());
+    }
+    TParquetFile source(path);
+    TSettings settings;
+    settings.ScanSplit.MaxScanTasks = 4;
+    settings.Scan.DictionaryStrings = true;
+    auto lowered = LowerSql(
+        "SELECT a.id, a.s, b.s FROM t a JOIN t b ON a.id = b.id WHERE a.id % 5 = 0 ORDER BY a.id",
+        source, settings, WithRuntimeFilters);
+    ASSERT_FALSE(lowered.RuntimeFilterBindings.empty());
+    TNoSink sink;
+    AttachSink(lowered, sink);
+    Unwrap(lowered.Graph->Seal());
+    // A remote sink replaces the consumer of any such connection, so each needs its layouts.
+    size_t decoded = 0;
+    for (const auto& node : lowered.Graph->Nodes()) {
+        if (node->DebugKind != "dict-decode") {
+            continue;
+        }
+        for (const auto* edge : node->Outbound) {
+            EXPECT_FALSE(edge->Connection->RowLayouts().empty());
+            ++decoded;
+        }
+    }
+    EXPECT_GT(decoded, 0u);
+}
+
 // A CTE read twice; its definition has a lane per scan task, each with
 // several batches.
 constexpr const char* CteSql =

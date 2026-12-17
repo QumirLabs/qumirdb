@@ -735,6 +735,7 @@ public:
         const TCodeUse& codes = {})
     {
         auto lowered = LowerWithRuntimeFilters(op, outConn, outLaneOffset, codes);
+        SetRowType(outConn, lowered.OutputType);
         if (!codes.Accept && HasDictString(lowered.OutputType)) {
             throw std::logic_error("scheduler lowering: dictionary codes reach a consumer that reads strings");
         }
@@ -748,9 +749,7 @@ public:
         const TCodeUse& codes)
     {
         if (op->RuntimeFilterUses.empty()) {
-            auto lowered = LowerRaw(op, outConn, outLaneOffset, codes);
-            SetRowType(outConn, lowered.OutputType);
-            return lowered;
+            return LowerRaw(op, outConn, outLaneOffset, codes);
         }
         const size_t lanes = OutputLanes(op);
         // The filters hash their keys as the join does, so the keys come as strings.
