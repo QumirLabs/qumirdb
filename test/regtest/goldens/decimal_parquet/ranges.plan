@@ -1,0 +1,3 @@
+sort [id asc]
+└─ project (id, pq, pw, ee, fe, bb, npq, wpq, pqb, c, awp, gt, cpw, p3)
+   └─ source r AS r

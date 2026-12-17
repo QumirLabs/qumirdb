@@ -26,6 +26,7 @@
 #include <qdb/plan/ops/union.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/window.h>
+#include <qdb/plan/passes/decimal_ranges.h>
 #include <qdb/plan/passes/runtime_filters.h>
 #include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/types/decimal.h>
@@ -2013,7 +2014,7 @@ private:
         }
 
         auto spec = NKernel::BuildAggregateKernelSpec(
-            *Types_, *Annotation_, *extInput, extKeys, aggregate.Aggs(),
+            *Types_, KernelInputContext(*Annotation_, aggregate.Input()), *extInput, extKeys, aggregate.Aggs(),
             aggregate.EmptyInputGroups());
         spec.AggregateRowLayout = AggregateMayUseRowLayout(Settings_.Aggregate.Table, aggregate);
         auto outputType = ComputeAggregateOutputType(
@@ -2075,8 +2076,8 @@ private:
         bool hasPrecomputedHash)
     {
         auto spec = NKernel::BuildAggregateKernelSpec(
-            *Types_, *Annotation_, inputType, aggregate.GroupKeys(), aggregate.Aggs(),
-            aggregate.EmptyInputGroups());
+            *Types_, KernelInputContext(*Annotation_, aggregate.Input()), inputType, aggregate.GroupKeys(),
+            aggregate.Aggs(), aggregate.EmptyInputGroups());
         spec.HasPrecomputedHash[0] = hasPrecomputedHash;
         // Only a table that may take the row layout needs its kernels.
         spec.AggregateRowLayout = AggregateMayUseRowLayout(Settings_.Aggregate.Table, aggregate);
@@ -2122,8 +2123,8 @@ private:
     {
         const auto& inputType = AggregateInputType(childType);
         auto spec = NKernel::BuildAggregateKernelSpec(
-            *Types_, *Annotation_, inputType, aggregate.GroupKeys(), aggregate.Aggs(),
-            aggregate.EmptyInputGroups());
+            *Types_, KernelInputContext(*Annotation_, aggregate.Input()), inputType, aggregate.GroupKeys(),
+            aggregate.Aggs(), aggregate.EmptyInputGroups());
         spec.AggregateRowLayout = AggregateMayUseRowLayout(Settings_.Aggregate.Table, aggregate);
         auto options = KernelOptions(stage, execStageId);
 
@@ -2167,7 +2168,8 @@ private:
         TExecStageId stageId)
     {
         const auto spec = NKernel::BuildAggregateKernelSpec(
-            *Types_, *Annotation_, AggregateInputType(childType), aggregate.GroupKeys(), aggregate.Aggs());
+            *Types_, KernelInputContext(*Annotation_, aggregate.Input()), AggregateInputType(childType),
+            aggregate.GroupKeys(), aggregate.Aggs());
         const auto* schema = static_cast<const NQumir::NAst::TStructType*>(spec.OutputSchema);
         TKernelCompiler compiler(KernelOptions(group, stageId));
         const auto kernel = compiler.CompileSumRuns(spec);

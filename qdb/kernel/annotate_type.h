@@ -1,6 +1,7 @@
 #pragma once
 
 #include <qdb/plan/types/decimal.h>
+#include <qdb/plan/types/decimal_range.h>
 #include <qdb/utils/nesting.h>
 
 #include <qumir/parser/ast.h>
@@ -61,6 +62,9 @@ struct TAnnotationContext {
     // Whether an input column holds only an untyped NULL (`SELECT NULL AS x` below), which
     // is typed INTEGER; a quoted literal beside it is not read as a date. Unset: none does.
     std::function<bool(const std::string&)> IsNullColumn;
+    // The range of the unscaled values of a DECIMAL input column (KernelInputContext in
+    // plan/passes/decimal_ranges.h). Unset or nullopt: only the column's type bounds it.
+    std::function<std::optional<TDecimalRange>(const std::string&)> DecimalRange;
 };
 
 // The context of a query whose factory `types` is a child of `base`.

@@ -691,6 +691,13 @@ int64_t qdb_decimal64_overflow(int64_t precision) {
     return 0;
 }
 
+int64_t qdb_decimal_statistics_violation() {
+    if (!NQdb::DeferRowError()) {
+        throw std::runtime_error("DECIMAL value lies outside the min/max statistics of its Parquet column");
+    }
+    return 0;
+}
+
 qdb_bin_int qdb_decimal_from_i64(int64_t value, int64_t scale) {
     return FromI128(static_cast<__int128>(value) * Pow10I128(scale));
 }

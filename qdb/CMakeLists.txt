@@ -48,6 +48,7 @@ add_library(qumirdb
     plan/passes/const_fold.cpp
     plan/passes/unbound_vars.cpp
     plan/passes/typing.cpp
+    plan/passes/decimal_ranges.cpp
     plan/passes/column_pruning.cpp
     plan/passes/estimate_stats.cpp
     plan/passes/qualify_columns.cpp

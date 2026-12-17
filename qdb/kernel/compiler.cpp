@@ -268,7 +268,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // helpers of the batches a join keeps.
 // state/row_join.oz drives the row join.
 // qdb_sv_sv_eq compares the sizes before the bytes.
-constexpr const char* KernelLibVersion = "96";
+// qumirdb.oz gains qdb_decimal_in_range, which checks a column against its Parquet statistics.
+constexpr const char* KernelLibVersion = "97";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

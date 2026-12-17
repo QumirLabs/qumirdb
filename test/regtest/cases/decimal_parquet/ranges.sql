@@ -1,0 +1,1 @@
+SELECT id, p * q AS pq, p * w AS pw, e * e AS ee, f * e AS fe, b * b AS bb, -(p * q) AS npq, w + p * q AS wpq, p * q - b AS pqb, CASE WHEN id > 2 THEN p * w ELSE w END AS c, abs(w) * p AS awp, p * w > 0.5 AS gt, CAST(p * w AS DECIMAL(20,6)) AS cpw, p * 3 AS p3 FROM r ORDER BY id;
