@@ -392,7 +392,6 @@ struct TDictionaryTables {
     std::unordered_map<std::string, ITable*> Sources{{"t", &T}, {"u", &U}};
 
     TBuiltPlan Plan(std::string_view sql, NScheduler::TSettings settings) const {
-        settings.Scan.DictionaryStrings = true;
         return Lower(sql, Sources, std::move(settings));
     }
 };
@@ -451,7 +450,6 @@ TEST(ExecPlanBuilder, DictionaryCodesReachTheAggregateWithTheirHashes) {
 
     auto logical = BuildSqlPlan(sql, tables.Sources);
     auto settings = SingleSettings();
-    settings.Scan.DictionaryStrings = true;
     auto lowered = NScheduler::LowerPlanToGraph(logical, SharedTestTypes(), settings, nullptr, TestAnnotation());
     std::vector<TDictionaryColumn> columns;
     for (const auto& record : lowered.NodeSpecs) {
