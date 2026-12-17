@@ -471,23 +471,25 @@ bool IsSemiOrAnti(const TOperatorPtr& node) {
 }
 
 // The estimated share of `base` rows that `join` keeps when it filters `base`
-// directly, so that the order found does not depend on the current one.
-double KeptShare(
+// directly, so that the order found does not depend on the current one. None
+// when an input of the join has no estimate.
+std::optional<double> KeptShare(
     NQumir::NAst::TTypeFactory& types, TConstFolder& folder, const TOperatorPtr& base, const TJoinOperator& join)
 {
-    if (!base->Stats_ || base->Stats_->RowCount == 0) {
-        return 1.0;
-    }
     auto alone = NQumir::MakeIntrusive<TJoinOperator>(
         types, base, join.Right(), join.Keys(), join.JoinType(), join.Filter());
     const std::unordered_set<std::string> noColumns;
     const auto stats = EstimateJoinStats(alone, folder, &noColumns);
+    if (!stats) {
+        return std::nullopt;
+    }
     return static_cast<double>(stats->RowCount) / static_cast<double>(base->Stats_->RowCount);
 }
 
 // Stacked semi and anti joins each keep or drop a row of the same input on
 // their own, so they commute. The one that keeps the fewest rows goes first:
 // the others then probe, and build their runtime filters from, only those.
+// A stack with a join that has no estimate keeps its order.
 TOperatorPtr OrderStackedSemis(
     NQumir::NAst::TTypeFactory& types, TConstFolder& folder, NQumir::TIntrusivePtr<TJoinOperator> top)
 {
@@ -501,10 +503,17 @@ TOperatorPtr OrderStackedSemis(
         return top;
     }
     EstimateStats(top, folder);
+    if (!base->Stats_ || base->Stats_->RowCount == 0) {
+        return top;
+    }
     // Bottom first, as they apply.
     std::vector<std::pair<double, NQumir::TIntrusivePtr<TJoinOperator>>> order;
     for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-        order.emplace_back(KeptShare(types, folder, base, **it), *it);
+        const auto share = KeptShare(types, folder, base, **it);
+        if (!share) {
+            return top;
+        }
+        order.emplace_back(*share, *it);
     }
     std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
         return a.first < b.first;
