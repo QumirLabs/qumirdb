@@ -754,25 +754,45 @@ TEST_F(RuntimeFilter, BloomFragmentsMergeFromSeveralProducers) {
         }
     }
     // One producer with every key builds the same filter.
-    auto builder = single.MakeBuilder();
-    builder.Add(allKeys);
-    auto whole = std::move(builder).TakePartial();
-    size_t setBits = 0;
-    for (uint64_t word : BloomWords(whole)) {
-        setBits += std::popcount(word);
-    }
-    single.FinishProducer(std::move(whole));
+    PublishKeys(single, allKeys);
 
     ASSERT_TRUE(filter.UsesBloom());
     EXPECT_EQ(filter.StatsSnapshot().BuildRows, Producers * 100);
-    EXPECT_EQ(filter.StatsSnapshot().BloomBytes, 4096u);
-    EXPECT_EQ(filter.StatsSnapshot().BloomSetBits, setBits);
-    EXPECT_EQ(single.StatsSnapshot().BloomSetBits, setBits);
+    // 400 keys fold 512 words to 128, 20 bits a key.
+    EXPECT_EQ(filter.StatsSnapshot().BloomBytes, 1024u);
+    EXPECT_EQ(filter.StatsSnapshot().BloomSetBits, single.StatsSnapshot().BloomSetBits);
     ExpectContainsAll(filter, allKeys);
     const auto probes = Hashes(20000, 99);
     const auto answers = ProbeRuntimeFilter(filter, probes);
     EXPECT_EQ(Flags(answers), Flags(ProbeRuntimeFilter(single, probes)));
     EXPECT_LT(Kept(answers), 2000u);
+}
+
+// Publication halves a Bloom sized from the estimate while it is larger than the
+// cache and at most 3/8 of the half's bits are set. Words 2j and 2j + 1 fold into
+// word j, where the same keys go at half the size, so the result is the filter
+// built at that size.
+TEST_F(RuntimeFilter, PublicationFoldsTheBloomToItsKeys) {
+    const auto keys = Hashes(2000, 80);
+    TRuntimeFilter large(Context_, /*maxKeys=*/8, /*bloomBytes=*/1u << 20);
+    PublishKeys(large, keys);
+    // At 16 bits a key 30% of the bits are set, at 8 bits half of them.
+    ASSERT_TRUE(large.UsesBloom());
+    EXPECT_EQ(large.StatsSnapshot().BloomBytes, 4096u);
+    ExpectContainsAll(large, keys);
+
+    TRuntimeFilter direct(Context_, /*maxKeys=*/8, /*bloomBytes=*/4096);
+    PublishKeys(direct, keys);
+    EXPECT_EQ(direct.StatsSnapshot().BloomBytes, 4096u);
+    EXPECT_EQ(large.StatsSnapshot().BloomSetBits, direct.StatsSnapshot().BloomSetBits);
+    const auto probes = Hashes(20000, 81);
+    EXPECT_EQ(Flags(ProbeRuntimeFilter(large, probes)), Flags(ProbeRuntimeFilter(direct, probes)));
+
+    // A filter that fits the cache folds no further.
+    TRuntimeFilter cached(Context_, /*maxKeys=*/8, /*bloomBytes=*/1u << 20, /*cacheBytes=*/64u << 10);
+    PublishKeys(cached, keys);
+    EXPECT_EQ(cached.StatsSnapshot().BloomBytes, 64u << 10);
+    ExpectContainsAll(cached, keys);
 }
 
 // Lanes on several threads queue their keys into the filter's one Bloom, also

@@ -237,9 +237,13 @@ public:
     static constexpr size_t DefaultMaxKeys = 1u << 14;
     static constexpr size_t DefaultBloomBytes = 2u << 20;
 
+    // Publication folds the Bloom down to its keys while it is larger than
+    // cacheBytes: a filter that fits the cache probes little faster smaller,
+    // and passes more rows.
     explicit TRuntimeFilter(std::shared_ptr<TRuntimeContext> runtimeContext,
         size_t maxKeys = DefaultMaxKeys,
-        size_t bloomBytes = DefaultBloomBytes);
+        size_t bloomBytes = DefaultBloomBytes,
+        size_t cacheBytes = 0);
 
     TRuntimeFilterBuilder MakeBuilder() const override {
         return TRuntimeFilterBuilder(RuntimeContext_, MaxKeys_, Bloom_);
@@ -280,6 +284,7 @@ private:
 
     std::shared_ptr<TRuntimeContext> RuntimeContext_;
     size_t MaxKeys_;
+    size_t CacheBytes_;
     std::shared_ptr<TRuntimeFilterBloom> Bloom_;
     std::vector<TRuntimeFilterPartial> Partials_;
     std::atomic<size_t> NextPartial_{0};

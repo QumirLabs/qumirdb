@@ -1,6 +1,7 @@
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/kernel/generated.h>
+#include <qdb/scheduler/lowering/pipeline_window.h>
 
 #include <algorithm>
 #include <bit>
@@ -43,6 +44,7 @@ struct TPublishState {
     uint64_t* Bloom = nullptr;
     int64_t BloomWords = 0;
     int64_t BloomSeeded = 0;
+    int64_t CacheWords = 0;
     int64_t Kind = 0;
     int64_t ExactKeys = 0;
     int64_t TableSize = 0;
@@ -56,7 +58,7 @@ struct TFilterData {
 
 static_assert(sizeof(TRuntimeFilterBuildState) == 16 * sizeof(int64_t));
 static_assert(sizeof(TPartialView) == 4 * sizeof(int64_t));
-static_assert(sizeof(TPublishState) == 13 * sizeof(int64_t));
+static_assert(sizeof(TPublishState) == 14 * sizeof(int64_t));
 static_assert(sizeof(TFilterData) == 2 * sizeof(int64_t));
 
 using EMode = TRuntimeFilterBuildState::EMode;
@@ -256,9 +258,10 @@ TRuntimeFilterPartial TRuntimeFilterBuilder::TakePartial() && {
 }
 
 TRuntimeFilter::TRuntimeFilter(std::shared_ptr<TRuntimeContext> runtimeContext,
-    size_t maxKeys, size_t bloomBytes)
+    size_t maxKeys, size_t bloomBytes, size_t cacheBytes)
     : RuntimeContext_(std::move(runtimeContext))
     , MaxKeys_(maxKeys)
+    , CacheBytes_(cacheBytes)
     , Bloom_(std::make_shared<TRuntimeFilterBloom>(RuntimeContext_, bloomBytes))
 {
     SetProducerCount(1);
@@ -314,7 +317,10 @@ void TRuntimeFilter::BuildPublishedData() {
         return;
     }
 
-    TPublishState state{.MaxKeys = static_cast<int64_t>(MaxKeys_)};
+    TPublishState state{
+        .MaxKeys = static_cast<int64_t>(MaxKeys_),
+        .CacheWords = static_cast<int64_t>(std::max(MinBloomBytes, CacheBytes_) / sizeof(uint64_t)),
+    };
     std::vector<uint64_t> bloom;
     std::vector<uint64_t> table;
     std::vector<uint64_t> keys;
@@ -377,6 +383,9 @@ void TRuntimeFilter::BuildPublishedData() {
         Data_.Stats.BloomDisabled = true;
         return;
     }
+    // The kernel folded the Bloom into its first BloomWords words.
+    bloom.resize(static_cast<size_t>(state.BloomWords));
+    bloom.shrink_to_fit();
     Data_.Stats.BloomBytes = bloom.size() * sizeof(uint64_t);
     Data_.Stats.BloomSetBits = static_cast<size_t>(state.BloomSetBits);
     // At this density the false-positive rate approaches 50%, making the
@@ -543,8 +552,10 @@ TRuntimeFilterBinding TLocalRuntimeFilterBindingFactory::Create(
     std::shared_ptr<TRuntimeContext> runtimeContext)
 {
     (void)id;
-    auto filter = std::make_shared<TRuntimeFilter>(
-        std::move(runtimeContext), TRuntimeFilter::DefaultMaxKeys, bloomBytes);
+    // Folding stops at a core's L2 share. On an M5, folding Q17's 2 MiB filter
+    // (20K keys) on to 32 KiB passed 4.6M more rows: +4% CPU, +86% peak RSS (SF100).
+    auto filter = std::make_shared<TRuntimeFilter>(std::move(runtimeContext),
+        TRuntimeFilter::DefaultMaxKeys, bloomBytes, NScheduler::L2CacheBytesPerCore().value_or(0));
     filter->SetProducerCount(producerCount);
     return TRuntimeFilterBinding{.Producer = filter, .Probe = std::move(filter)};
 }
