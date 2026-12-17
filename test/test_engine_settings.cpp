@@ -46,8 +46,8 @@ TEST(EngineSettings, SchemaDefaultsAreTheDefaultsOfTheSettings) {
     EXPECT_EQ(config.GetString("jit", "cache_dir"), "");
     EXPECT_FALSE(config.GetBool("jit", "perf"));
     EXPECT_EQ(config.GetString("kernel", "backend"), "llvm");
-    EXPECT_EQ(config.GetString("memory", "allocator"), "system");
-    EXPECT_EQ(defaults.Scheduler.Scheduler.MemoryAllocator, EMemoryAllocator::System);
+    EXPECT_EQ(config.GetString("memory", "allocator"), "extent");
+    EXPECT_EQ(defaults.Scheduler.Scheduler.MemoryAllocator, EMemoryAllocator::Extent);
     EXPECT_EQ(config.GetString("net", "poller"), "auto");
     EXPECT_EQ(config.GetInt("actors", "threads"), 3);
 }
@@ -132,7 +132,7 @@ TEST(EngineSettings, OverridesReachTheirFields) {
              "jit:cache_dir=/tmp/jit",
              "jit:perf=true",
              "kernel:backend=vm",
-             "memory:allocator=extent",
+             "memory:allocator=system",
              "transport:outbox_row_sets=3",
              "transport:outbox_bytes=4096",
              "transport:chunk_bytes=1024",
@@ -170,7 +170,7 @@ TEST(EngineSettings, OverridesReachTheirFields) {
     EXPECT_EQ(settings.Scheduler.Jit.CacheDir, "/tmp/jit");
     EXPECT_TRUE(settings.Scheduler.Jit.Perf);
     EXPECT_EQ(settings.Scheduler.Kernel.Backend, EKernelBackend::Vm);
-    EXPECT_EQ(settings.Scheduler.Scheduler.MemoryAllocator, EMemoryAllocator::Extent);
+    EXPECT_EQ(settings.Scheduler.Scheduler.MemoryAllocator, EMemoryAllocator::System);
     EXPECT_EQ(settings.Scheduler.Transport.OutboxRowSets, 3u);
     EXPECT_EQ(settings.Scheduler.Transport.OutboxBytes, 4096u);
     EXPECT_EQ(settings.Scheduler.Transport.ChunkBytes, 1024u);
