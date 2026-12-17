@@ -498,9 +498,9 @@ NQumir::NAst::TExprPtr EqualKeyValue(
                 ? binary("&&", std::move(result), std::move(fieldEqual))
                 : std::move(fieldEqual);
         }
+        // The empty key of an aggregate without keys equals itself.
         if (!result) {
-            throw std::logic_error(
-                "GenKeyOperationFunDecls: empty struct keys are not supported");
+            return NOz::Bool(types, true);
         }
         return result;
     }
@@ -2377,6 +2377,8 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
 
     const TAggregateUpdateAst row(
         types, inputType, key, layout, columnType, rowSetType, hasPrecomputedHash);
+    // An aggregate without keys has one group, which init seeds.
+    const bool keyless = key.Fields.empty();
     std::vector<TExprPtr> update;
     if (rows) {
         update.push_back(NOz::If(call("agr_active", {ident("ht")}), block({
@@ -2400,38 +2402,56 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
     const std::string upsertName = HasStringReducer(layout)
         ? "aht_upsert_dual"
         : "aht_upsert_aggregate";
-    std::vector<TExprPtr> process = row.Key("i");
-    for (auto& stmt : row.Arguments("i")) {
-        process.push_back(std::move(stmt));
-    }
-    std::vector<TExprPtr> validBody = {
-        assign("state_slot", call(upsertName, {
+    std::vector<TExprPtr> process;
+    std::vector<TExprPtr> validBody;
+    auto checkSlot = [&]() {
+        return NQumir::MakeIntrusive<TIfExpr>(loc,
+            binary("<", ident("state_slot"), numI64(0)),
+            block({NQumir::MakeIntrusive<TReturnExpr>(loc, numI64(-1))}), nullptr);
+    };
+    if (keyless) {
+        // The batch finds the slot of the one group once; no row is hashed.
+        update.push_back(var("keyless_key", key.LookupType));
+        update.push_back(assign("keyless_key", NQumir::MakeIntrusive<TStructConstructExpr>(
+            loc, key.LookupType, std::vector<TExprPtr>{})));
+        update.push_back(assign("state_slot", call(upsertName, {
+            ident("ht"),
+            ident("keyless_key"),
+            ident("stored_witness"),
+            ident("is_new"),
+            cast(call("rh_hash", {ident("keyless_key")}), u64Type),
+        })));
+        update.push_back(checkSlot());
+    } else {
+        process = row.Key("i");
+        validBody.push_back(assign("state_slot", call(upsertName, {
             ident("ht"),
             ident("key_value"),
             ident("stored_witness"),
             ident("is_new"),
             ident("hash_value"),
-        })),
-    };
-    if (rows) {
-        // The table moves to the row layout instead of growing; the rest of
-        // the batch, this row included, goes there.
-        validBody.push_back(NOz::If(binary("==", ident("state_slot"), numI64(-2)), block({
-            NOz::If(NOz::Unary(TOperator("!"), call("agr_from_swiss", {
-                    ident("ht"),
-                    numI64(rows->KeyOffset),
-                    numI64(rows->StateOffset),
-                    numI64(rows->RowBytes),
-                    numI64(AggRowBlockRows),
-                    cast(numI64(0), ptrStoredKeyType),
-                })),
-                block({NOz::Return(numI64(-1))})),
-            NOz::Return(call("agg_rows_update", {ident("ht"), ident("batch"), ident("i")})),
         })));
+        if (rows) {
+            // The table moves to the row layout instead of growing; the rest of
+            // the batch, this row included, goes there.
+            validBody.push_back(NOz::If(binary("==", ident("state_slot"), numI64(-2)), block({
+                NOz::If(NOz::Unary(TOperator("!"), call("agr_from_swiss", {
+                        ident("ht"),
+                        numI64(rows->KeyOffset),
+                        numI64(rows->StateOffset),
+                        numI64(rows->RowBytes),
+                        numI64(AggRowBlockRows),
+                        cast(numI64(0), ptrStoredKeyType),
+                    })),
+                    block({NOz::Return(numI64(-1))})),
+                NOz::Return(call("agg_rows_update", {ident("ht"), ident("batch"), ident("i")})),
+            })));
+        }
+        validBody.push_back(checkSlot());
     }
-    validBody.push_back(NQumir::MakeIntrusive<TIfExpr>(loc,
-        binary("<", ident("state_slot"), numI64(0)),
-        block({NQumir::MakeIntrusive<TReturnExpr>(loc, numI64(-1))}), nullptr));
+    for (auto& stmt : row.Arguments("i")) {
+        process.push_back(std::move(stmt));
+    }
     auto ptrPtrI64Type = types.MakePointer(ptrI64Type);
     validBody.push_back(var("agg_buffers", ptrPtrI64Type));
     validBody.push_back(assign("agg_buffers", field("ht", "AggBuffers")));
@@ -2460,13 +2480,14 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
     };
     TExprPtr init = plainInit();
     TExprPtr seedGroup = nullptr;
-    if (!emptyInputGroups.empty()) {
+    if (keyless || !emptyInputGroups.empty()) {
         // Seed the groups that exist over an empty input, without pretending an input
-        // row arrived. The leading key column holds the group's id and every other key
-        // column is NULL, which is how the update loop encodes a NULL key. Reducer
-        // buffers remain at their identity (COUNT 0, validity 0).
-        if (key.Fields.empty() || key.Fields[0].IsNullable ||
-            !MaybeIntegerType(UnwrapNamedValueType(key.Fields[0].Type)))
+        // row arrived: the one group of an aggregate without keys, or groups whose
+        // leading key column holds the group's id and every other key column is NULL,
+        // which is how the update loop encodes a NULL key. Reducer buffers remain at
+        // their identity (COUNT 0, validity 0).
+        if (!keyless && (key.Fields[0].IsNullable ||
+            !MaybeIntegerType(UnwrapNamedValueType(key.Fields[0].Type))))
         {
             throw std::logic_error(
                 "an aggregate with empty-input groups requires a leading integer key");
@@ -2515,16 +2536,22 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
         for (auto& declaration : seedDeclarations()) {
             seeded.push_back(std::move(declaration));
         }
-        for (const int64_t id : emptyInputGroups) {
-            seed(seeded, number(id, key.Fields[0].Type));
+        if (keyless) {
+            seed(seeded, nullptr);
+        } else {
+            for (const int64_t id : emptyInputGroups) {
+                seed(seeded, number(id, key.Fields[0].Type));
+            }
         }
         seeded.push_back(numI64(1));
         init = block(std::move(seeded));
 
-        auto one = seedDeclarations();
-        seed(one, cast(ident("arg"), key.Fields[0].Type));
-        one.push_back(numI64(1));
-        seedGroup = block(std::move(one));
+        if (!keyless) {
+            auto one = seedDeclarations();
+            seed(one, cast(ident("arg"), key.Fields[0].Type));
+            one.push_back(numI64(1));
+            seedGroup = block(std::move(one));
+        }
     }
     // The operations kernel/state/aggregate.oz lists; any other returns 0.
     auto opIs = [&](int64_t op) {

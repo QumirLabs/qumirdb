@@ -1,5 +1,4 @@
 project (n)
-└─ aggregate keys=[__group__] aggs=[count_0=count]
-   └─ project (__group__)
-      └─ filter (&& (<= (: 10442 <named DATE [i32]>) |spans.d|) (<= |spans.d| (+ (: 10442 <named DATE [i32]>) (: 14 i32))))
-         └─ source spans AS spans row-groups (&& (<= (: 10442 <named DATE [i32]>) |spans.d|) (<= |spans.d| (+ (: 10442 <named DATE [i32]>) (: 14 i32))))
+└─ aggregate aggs=[count_0=count]
+   └─ filter (&& (<= (: 10442 <named DATE [i32]>) |spans.d|) (<= |spans.d| (+ (: 10442 <named DATE [i32]>) (: 14 i32))))
+      └─ source spans AS spans row-groups (&& (<= (: 10442 <named DATE [i32]>) |spans.d|) (<= |spans.d| (+ (: 10442 <named DATE [i32]>) (: 14 i32))))

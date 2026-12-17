@@ -3,6 +3,5 @@ sort [id asc]
    └─ join left
       ├─ source date_values AS date_values
       └─ project (__scalar_0__)
-         └─ aggregate keys=[__group__] aggs=[max_0=max]
-            └─ project (date_values_1.id, __group__)
-               └─ source date_values AS date_values_1
+         └─ aggregate aggs=[max_0=max]
+            └─ source date_values AS date_values_1

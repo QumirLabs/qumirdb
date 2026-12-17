@@ -123,7 +123,7 @@ std::vector<int64_t> TAggregateOperator::EmptyInputGroups() const {
     std::vector<int64_t> groups;
     if (GroupingSets_.empty()) {
         if (Global_) {
-            groups.push_back(1);
+            groups.push_back(0);
         }
         return groups;
     }

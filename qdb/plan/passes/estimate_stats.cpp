@@ -1734,13 +1734,8 @@ TStatsPtr ComputeAggregateStats(const NQumir::TIntrusivePtr<TAggregateOperator>&
         return std::min(groups, inputRows);
     };
 
-    const bool global = !keys.empty() &&
-        std::ranges::all_of(keys, [](const std::string& key) {
-            return key == "__group__";
-        });
-
     double rows;
-    if (keys.empty() || global) {
+    if (keys.empty()) {
         rows = 1.0;
     } else if (!aggregate->GroupingSets().empty()) {
         rows = 0.0;

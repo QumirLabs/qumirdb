@@ -1,20 +1,19 @@
 project (n, ln, rn, lv, rv)
-└─ aggregate keys=[__group__] aggs=[count_0=count, count_1=count, count_2=count, sum_0=sum, sum_1=sum]
-   └─ project (l.v, r.v, __group__)
-      └─ join full [l.k = r.k]
-         ├─ project (l.v, l.k)
-         │  └─ join inner
-         │     ├─ join inner
-         │     │  ├─ join inner
-         │     │  │  ├─ source o AS o1
-         │     │  │  └─ source o AS o2
-         │     │  └─ source o AS o3
-         │     └─ source o AS o4
-         └─ project (r.v, r.k)
-            └─ join inner
-               ├─ join inner
-               │  ├─ join inner
-               │  │  ├─ source o AS o1
-               │  │  └─ source o AS o2
-               │  └─ source o AS o3
-               └─ source o AS o4
+└─ aggregate aggs=[count_0=count, count_1=count, count_2=count, sum_0=sum, sum_1=sum]
+   └─ join full [l.k = r.k]
+      ├─ project (l.v, l.k)
+      │  └─ join inner
+      │     ├─ join inner
+      │     │  ├─ join inner
+      │     │  │  ├─ source o AS o1
+      │     │  │  └─ source o AS o2
+      │     │  └─ source o AS o3
+      │     └─ source o AS o4
+      └─ project (r.v, r.k)
+         └─ join inner
+            ├─ join inner
+            │  ├─ join inner
+            │  │  ├─ source o AS o1
+            │  │  └─ source o AS o2
+            │  └─ source o AS o3
+            └─ source o AS o4

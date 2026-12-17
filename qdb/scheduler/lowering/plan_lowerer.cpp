@@ -2650,8 +2650,8 @@ private:
             return LowerGroupingSetsCascade(aggregate, childLanes, outConn, outLaneOffset);
         }
 
-        // Ungrouped or global (`__group__`) aggregate over a parallel input:
-        // cascade (partial -> gather -> combine) or gather into one aggregate.
+        // A global aggregate (no group keys) over a parallel input: cascade
+        // (partial -> gather -> combine) or gather into one aggregate.
         if (aggregate.GroupKeys().empty() || aggregate.IsGlobal()) {
             if (NScheduler::ShouldCascadeGlobalAggregate(aggregate, childLanes, Settings_)) {
                 return LowerAggregateCascade(aggregate, childLanes, outConn, outLaneOffset);

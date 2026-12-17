@@ -1,8 +1,7 @@
 project (col0)
-└─ aggregate keys=[__group__] aggs=[count_0=count]
-   └─ project (__group__)
-      └─ join inner
-         ├─ join inner
-         │  ├─ source u AS u
-         │  └─ source w AS w
-         └─ source z AS z
+└─ aggregate aggs=[count_0=count]
+   └─ join inner
+      ├─ join inner
+      │  ├─ source u AS u
+      │  └─ source w AS w
+      └─ source z AS z
