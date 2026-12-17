@@ -153,6 +153,9 @@ double qdb_fabs(double value);
 // Raises the error of a value that has more than `precision` digits; the i64 decimal
 // kernels call it after an inline range check.
 int64_t qdb_decimal64_overflow(int64_t precision);
+// Raises the error of a DECIMAL value outside the Parquet min/max statistics its kernel
+// computes in i64 by (qdb_decimal_in_range).
+int64_t qdb_decimal_statistics_violation();
 
 qdb_bin_int qdb_decimal_from_i64(int64_t value, int64_t scale);
 qdb_bin_int qdb_decimal_from_f64(double value, int64_t scale);

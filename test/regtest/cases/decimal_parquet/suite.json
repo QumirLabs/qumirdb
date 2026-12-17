@@ -2,6 +2,9 @@
   "version": 1,
   "fixtures": {
     "decimals": {"parquet_file": "tables/decimals.parquet"},
+    "ranged": {"json": "tables/ranged.json", "parquet": {"row_group_rows": 2}},
+    "no_statistics": {"parquet_file": "tables/no_statistics.parquet"},
+    "lying_statistics": {"parquet_file": "tables/lying_statistics.parquet"},
     "flba": {"json": "tables/layout.json", "parquet": {"row_group_rows": 2}},
     "int64": {"json": "tables/layout.json", "parquet": {"row_group_rows": 2, "decimal_as_integer": true}},
     "wide": {"json": "tables/wide.json", "parquet": {"row_group_rows": 3}},
@@ -19,6 +22,10 @@
     "join.sql": {"order": "ordered"},
     "order_wide.sql": {"order": "ordered"},
     "compare_literals.sql": {"order": "ordered"},
-    "casts.sql": {"order": "ordered"}
+    "casts.sql": {"order": "ordered"},
+    "ranges.sql": {"order": "ordered", "tables": {"r": "ranged"}},
+    "ranges_aggregates.sql": {"order": "ordered", "tables": {"r": "ranged"}},
+    "ranges_no_statistics.sql": {"order": "ordered", "tables": {"r": "no_statistics"}, "variants": ["single", "threaded"]},
+    "ranges_violation.sql": {"expect_error": true, "tables": {"t": "lying_statistics"}, "variants": ["single", "threaded"]}
   }
 }

@@ -1549,6 +1549,22 @@
     (block (return value)))
   (fun qdb_decimal_as ((var value BinInt) (var witness <ptr i64>)) -> i64
     (block (return (call qdb_decimal64_narrow value))))
+  ;; A column value in [lo, hi], the min/max statistics ExpandDecimal narrows its
+  ;; storage by; outside them it raises rather than overflow the narrowed arithmetic.
+  (fun qdb_decimal_statistics_violation () -> i64
+    (attrs extern) (block))
+  (fun qdb_decimal_in_range ((var value i64) (var lo i64) (var hi i64)) -> i64
+    (block
+      (if (|| (< value lo) (> value hi))
+        (block (return (call qdb_decimal_statistics_violation))))
+      (return value)))
+  (fun qdb_decimal_in_range ((var value BinInt) (var lo i64) (var hi i64)) -> i64
+    (block
+      (var wide i128)
+      (= wide (field value V))
+      (if (|| (< wide (cast lo i128)) (> wide (cast hi i128)))
+        (block (return (call qdb_decimal_statistics_violation))))
+      (return (cast wide i64))))
 
   (fun qdb_decimal_add ((var left BinInt) (var right BinInt)) -> BinInt
     (attrs (operator "+"))

@@ -7,6 +7,7 @@
 #include <qdb/plan/ops/limit.h>
 #include <qdb/plan/ops/late_materialize.h>
 #include <qdb/plan/ops/one_row.h>
+#include <qdb/plan/passes/decimal_ranges.h>
 #include <qdb/kernel/column_value.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/annotate_type.h>
@@ -668,7 +669,7 @@ TFilterPlan BuildFilterPlan(
     }
 
     auto spec = NKernel::BuildFilterKernelSpec(
-        types, options.Annotation, *inputStruct, filter.Predicate(),
+        types, KernelInputContext(options.Annotation, filter.Input()), *inputStruct, filter.Predicate(),
         options.RuntimeContext.get());
     TKernelCompiler compiler(std::move(options));
     auto kernel = compiler.CompileFilter(spec);
@@ -867,7 +868,8 @@ TProjectStagePlan PlanProjectStage(
     // A project without computed columns still runs the stage: its kernel only passes
     // the columns on.
     auto spec = NKernel::BuildProjectKernelSpec(
-        types, annotation, inputType, plan.ComputedExprs, plan.ComputedJitTypes, runtimeContext);
+        types, KernelInputContext(annotation, project.Input()), inputType, plan.ComputedExprs, plan.ComputedJitTypes,
+        runtimeContext);
     TProjectStagePlan stage;
     stage.OutputType = std::move(plan.OutputType);
     stage.Plan = {

@@ -11,6 +11,7 @@
 #include <qumir/parser/ast.h>
 #include <qdb/scheduler/lowering/scan_split.h>
 #include <qdb/plan/ops/stats.h>
+#include <qdb/plan/types/decimal_range.h>
 
 #include "schema.h"
 #include "io.h"
@@ -70,6 +71,12 @@ struct ITable {
     // as the scan reads them into i64 (DECIMAL unscaled), outside [min, max].
     virtual bool MayContainIntegers(int, std::string_view, int64_t, int64_t) const {
         return true;
+    }
+
+    // The unscaled values of a DECIMAL column lie in the hull of the min/max statistics
+    // of its row groups; nullopt when a row group with values has none.
+    virtual std::optional<TDecimalRange> DecimalRange(std::string_view /*column*/) const {
+        return std::nullopt;
     }
 
     virtual std::vector<NScheduler::TScanRowGroup> PruneRowGroups(
