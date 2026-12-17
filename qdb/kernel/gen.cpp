@@ -1031,6 +1031,36 @@ std::vector<NQumir::NAst::TExprPtr> GenStageEntriesAst(
     return entries;
 }
 
+NQumir::NAst::TExprPtr SelectedRowsLoopAst(
+    NQumir::NAst::TTypeFactory& types,
+    const std::string& row,
+    const std::string& rows,
+    const std::string& selection,
+    NQumir::NAst::TExprPtr body,
+    NQumir::NAst::TExprPtr rejected)
+{
+    using namespace NQumir::NAst;
+    auto i64Type = types.MakeInteger();
+    auto loop = [&](TExprPtr step) {
+        return NOz::While(NOz::Bin(TOperator("<"), NOz::Ident(row), NOz::Ident(rows)), NOz::Block({
+            std::move(step),
+            NOz::Assign(row, NOz::Bin(TOperator("+"), NOz::Ident(row), NOz::TypedInt(types, 1, i64Type))),
+        }));
+    };
+    auto everyRow = loop(DeepCloneExpr(body));
+    auto selected = NOz::Bin(TOperator("!="), NOz::Index(selection, NOz::Ident(row)),
+        NOz::TypedInt(types, 0, types.MakeInteger(TIntegerType::U8)));
+    auto selectedRows = loop(NOz::If(std::move(selected), std::move(body), std::move(rejected)));
+    return NOz::Block({
+        NOz::Var(row, i64Type),
+        NOz::Assign(row, NOz::TypedInt(types, 0, i64Type)),
+        NOz::If(
+            NOz::Bin(TOperator("=="), NOz::Cast(NOz::Ident(selection), i64Type), NOz::TypedInt(types, 0, i64Type)),
+            NOz::Block({std::move(everyRow)}),
+            NOz::Block({std::move(selectedRows)})),
+    });
+}
+
 // Kernel takes (ref TRowSet) directly. Column data pointers are extracted via
 // TRowSet.Columns[colIdx].Data with a two-step cast: <ptr i8> -> i64 -> <ptr T>.
 NQumir::NAst::TExprPtr GenFilterKernelAst(
@@ -1117,13 +1147,6 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
         }
     }
 
-    // Loop
-    auto varI = NOz::Var("i", types.MakeInteger());
-    auto initI = NOz::Assign("i",
-        NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t(0), types));
-    auto cond = NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("<"),
-        NQumir::MakeIntrusive<TIdentExpr>(loc, "i"),
-        NQumir::MakeIntrusive<TIdentExpr>(loc, "n"));
     TExprPtr selected;
     if (!HasNullableBoolCast(predicate) &&
         (validityNames.empty() || !UsesNullableValue(predicate, validityNames)))
@@ -1142,13 +1165,6 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     auto writeSel = NQumir::MakeIntrusive<TArrayAssignExpr>(loc, "selection",
         std::vector<TExprPtr>{NQumir::MakeIntrusive<TIdentExpr>(loc, "i")},
         castedPred);
-    auto incrI = NOz::Assign("i",
-        NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("+"),
-            NQumir::MakeIntrusive<TIdentExpr>(loc, "i"),
-            NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t(1), types)));
-
-    bodyStmts.push_back(varI);
-    bodyStmts.push_back(initI);
     loopSetup.push_back(std::move(writeSel));
     // The kept rows choose the loop of the project steps after the filter.
     bodyStmts.push_back(NOz::Var("kept", types.MakeInteger()));
@@ -1161,37 +1177,12 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
 
     // A row an earlier operator rejected is not evaluated: the predicate may
     // be expensive, and may fail on a value that was filtered out on purpose.
-    auto u8Zero = [&]() {
-        auto zero = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t(0), types);
-        zero->Type = types.MakeInteger(TIntegerType::U8);
-        return zero;
-    };
-    bodyStmts.push_back(NOz::Var("input_selection_is_null",
-        types.Make<TBoolType>()));
-    bodyStmts.push_back(NOz::Assign("input_selection_is_null",
-        NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("=="),
-            NQumir::MakeIntrusive<TCastExpr>(loc,
-                NQumir::MakeIntrusive<TIdentExpr>(loc, "__input_selection__"),
-                types.MakeInteger()),
-            NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t(0), types))));
-    auto inputSelected = NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("||"),
-        NQumir::MakeIntrusive<TIdentExpr>(loc, "input_selection_is_null"),
-        NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("!="),
-            NQumir::MakeIntrusive<TIndexExpr>(loc,
-                NQumir::MakeIntrusive<TIdentExpr>(loc, "__input_selection__"),
-                NQumir::MakeIntrusive<TIdentExpr>(loc, "i")),
-            u8Zero()));
     auto writeRejected = NQumir::MakeIntrusive<TArrayAssignExpr>(loc, "selection",
         std::vector<TExprPtr>{NQumir::MakeIntrusive<TIdentExpr>(loc, "i")},
-        u8Zero());
-    std::vector<TExprPtr> loopBody;
-    loopBody.push_back(NQumir::MakeIntrusive<TIfExpr>(loc, std::move(inputSelected),
+        NOz::TypedInt(types, 0, types.MakeInteger(TIntegerType::U8)));
+    bodyStmts.push_back(SelectedRowsLoopAst(types, "i", "n", "__input_selection__",
         NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(loopSetup)),
-        NQumir::MakeIntrusive<TBlockExpr>(loc,
-            std::vector<TExprPtr>{std::move(writeRejected)})));
-    loopBody.push_back(std::move(incrI));
-    bodyStmts.push_back(NQumir::MakeIntrusive<TWhileStmtExpr>(loc, cond,
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(loopBody))));
+        NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{std::move(writeRejected)})));
 
     if (referenced.contains("__arena__")) {
         bodyStmts.push_back(NOz::Call("qdb_string_arena_reset", {NOz::Ident("__arena__")}));
@@ -1570,7 +1561,6 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
     auto u8Type = types.MakeInteger(TIntegerType::U8);
     auto ptrU8Type = types.MakePointer(u8Type);
     auto ptrPtrU8Type = types.MakePointer(ptrU8Type);
-    auto boolType = types.Make<TBoolType>();
 
     // Kernels carry nullable values as qumirdb.oz's Nullable[T] struct so the .oz
     // operators apply; on output the struct is split back into a data buffer (Value)
@@ -1619,6 +1609,16 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
         NQumir::MakeIntrusive<TVarStmt>(loc, "__regexes__", ptrPtrI8Type),
         NQumir::MakeIntrusive<TVarStmt>(loc, "__input_selection__", ptrU8Type),
     };
+    // project_entry passes these on to project_rows, which runs the loops and
+    // takes the output buffers as parameters of their own.
+    std::vector<TParam> rowsParams;
+    std::vector<TExprPtr> rowsArgs;
+    for (const auto& param : params) {
+        if (param->Name != "out") {
+            rowsParams.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, param->Name, param->Type));
+            rowsArgs.push_back(ident(param->Name));
+        }
+    }
 
     std::vector<TExprPtr> bodyStmts;
     auto identRowSet = ident("rowSet");
@@ -1675,27 +1675,26 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
     }
 
     // Data buffers live at out[k]; validity masks for nullable columns at
-    // out[numComputed + k]. out_k = (<ptr Value_k>) out[k].
+    // out[numComputed + k]. As parameters they do not alias (oz's rule for
+    // pointer parameters), so the loop needs no runtime overlap checks.
     const size_t numComputed = outputTypes.size();
+    auto passBuffer = [&](const std::string& name, TTypePtr type, size_t slot) {
+        const std::string param = name + "_buffer";
+        rowsParams.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, param, ptrU8Type));
+        rowsArgs.push_back(NOz::Index("out", numI64(int64_t(slot))));
+        bodyStmts.push_back(var(name, type));
+        bodyStmts.push_back(assign(name, cast(ident(param), type)));
+    };
     for (size_t k = 0; k < numComputed; ++k) {
         const bool nullable = IsNullableType(outputTypes[k]);
         auto valueType = nullable ? UnwrapNullableType(outputTypes[k]) : outputTypes[k];
-        auto ptrTk = types.MakePointer(ColumnBufferElementType(types, valueType));
-        auto outK = NQumir::MakeIntrusive<TIndexExpr>(loc, ident("out"), numI64(int64_t(k)));
-        bodyStmts.push_back(var("out_" + std::to_string(k), ptrTk));
-        bodyStmts.push_back(assign("out_" + std::to_string(k),
-            cast(cast(outK, i64Type), ptrTk)));
+        passBuffer("out_" + std::to_string(k),
+            types.MakePointer(ColumnBufferElementType(types, valueType)), k);
         if (nullable) {
-            auto outMaskK = NQumir::MakeIntrusive<TIndexExpr>(loc, ident("out"),
-                numI64(int64_t(numComputed + k)));
-            bodyStmts.push_back(var("out_mask_" + std::to_string(k), ptrU8Type));
-            bodyStmts.push_back(assign("out_mask_" + std::to_string(k),
-                cast(cast(outMaskK, i64Type), ptrU8Type)));
+            passBuffer("out_mask_" + std::to_string(k), ptrU8Type, numComputed + k);
         }
     }
 
-    bodyStmts.push_back(var("i", i64Type));
-    bodyStmts.push_back(assign("i", numI64(0)));
     size_t outputIndex = 0;
     auto emitOutput = [&](TExprPtr value, const TTypePtr& type) {
         const size_t k = outputIndex++;
@@ -1743,32 +1742,19 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
     }
     // Null evaluates every row; otherwise only the rows the mask selects, so that
     // the errors of a deferred first pass are raised for the output rows alone.
-    bodyStmts.push_back(var("input_selection_is_null", boolType));
-    bodyStmts.push_back(assign("input_selection_is_null",
-        NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("=="),
-            cast(ident("__input_selection__"), i64Type), numI64(0))));
-    auto u8Zero = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t(0), types);
-    u8Zero->Type = u8Type;
-    auto inputSelected = NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("||"),
-        ident("input_selection_is_null"),
-        NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("!="),
-            NQumir::MakeIntrusive<TIndexExpr>(loc, ident("__input_selection__"), ident("i")),
-            std::move(u8Zero)));
-    std::vector<TExprPtr> loopBody;
-    loopBody.push_back(NQumir::MakeIntrusive<TIfExpr>(loc, std::move(inputSelected),
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(loopSetup)), nullptr));
-    loopBody.push_back(assign("i",
-        NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("+"), ident("i"), numI64(1))));
-    auto cond = NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("<"), ident("i"), ident("n"));
-    bodyStmts.push_back(NQumir::MakeIntrusive<TWhileStmtExpr>(loc, cond,
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(loopBody))));
+    bodyStmts.push_back(SelectedRowsLoopAst(types, "i", "n", "__input_selection__",
+        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(loopSetup))));
 
-    auto funBody = NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(bodyStmts));
+    auto rows = NQumir::MakeIntrusive<TFunDecl>(loc, "project_rows",
+        std::vector<TGenericParam>{}, std::move(rowsParams),
+        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(bodyStmts)), types.Make<TVoidType>());
     auto entry = NQumir::MakeIntrusive<TFunDecl>(loc, "project_entry",
-        std::vector<TGenericParam>{},
-        std::move(params), funBody, types.Make<TVoidType>());
+        std::vector<TGenericParam>{}, std::move(params),
+        NQumir::MakeIntrusive<TBlockExpr>(loc,
+            std::vector<TExprPtr>{NOz::Call("project_rows", std::move(rowsArgs))}),
+        types.Make<TVoidType>());
 
-    std::vector<TExprPtr> program{std::move(entry)};
+    std::vector<TExprPtr> program{std::move(rows), std::move(entry)};
     return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(program));
 }
 
