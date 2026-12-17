@@ -128,7 +128,7 @@ TEST(KernelSpec, BuildsFilterSpecFromPredicate) {
     EXPECT_EQ(spec.Expressions[0], predicate);
     ASSERT_EQ(spec.Entrypoints.size(), 1u);
     EXPECT_EQ(spec.Entrypoints[0].Name, "filter_entry");
-    EXPECT_EQ(spec.Entrypoints[0].Abi, "i64(ref TRowSet, ptr u8, ptr i8, ptr ptr i8)");
+    EXPECT_EQ(spec.Entrypoints[0].Abi, "i64(ref TRowSet, ptr u8, ptr i8, ptr ptr i8, ptr ptr u8)");
     ASSERT_EQ(spec.SourceModules.size(), 1u);
     EXPECT_EQ(spec.SourceModules[0], "qumirdb");
 }
@@ -171,7 +171,7 @@ TEST(KernelSpec, BuildsProjectSpecFromComputedExpressions) {
     EXPECT_EQ(output->Fields[0].second, f64);
     ASSERT_EQ(spec.Entrypoints.size(), 1u);
     EXPECT_EQ(spec.Entrypoints[0].Name, "project_entry");
-    EXPECT_EQ(spec.Entrypoints[0].Abi, "void(ref TRowSet, ptr ptr u8, ptr i8, ptr ptr i8, ptr u8)");
+    EXPECT_EQ(spec.Entrypoints[0].Abi, "void(ref TRowSet, ptr ptr u8, ptr i8, ptr ptr i8, ptr u8, ptr ptr u8)");
     ASSERT_EQ(spec.SourceModules.size(), 1u);
     EXPECT_EQ(spec.SourceModules[0], "qumirdb");
 }

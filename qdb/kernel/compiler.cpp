@@ -280,7 +280,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // and the filter entry returns the rows it keeps.
 // The project step leaves the slots of dropped rows unset instead of zeroed.
 // aht_init takes the empty key of an aggregate without keys.
-constexpr const char* KernelLibVersion = "103";
+// A pipeline step fills its dictionary tables once per input batch (Prepare, Tables).
+constexpr const char* KernelLibVersion = "104";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -2293,13 +2294,22 @@ TPipelineKernel TKernelCompiler::CompilePipeline(
 {
     using namespace NQumir::NAst;
     auto& types = *Types_;
+    // A step's program: its entry point, and the function that fills its dictionary tables.
+    auto stepProgram = [&](EPipelineStepKind kind, const NKernel::TOperatorKernelSpec& spec) {
+        const std::string name = kind == EPipelineStepKind::Filter ? "filter" : "project";
+        TGeneratedKernel program{
+            .Name = name,
+            .Entrypoints = {name + "_entry"},
+            .Ast = kind == EPipelineStepKind::Filter ? BuildFilterProgram(spec) : BuildProjectProgram(spec),
+        };
+        if (!spec.DictTables.empty()) {
+            program.Entrypoints.push_back(name + "_tables");
+        }
+        return program;
+    };
     std::vector<TGeneratedKernel> programs;
     for (const auto& step : steps) {
-        if (step.Kind == EPipelineStepKind::Filter) {
-            programs.push_back({.Name = "filter", .Entrypoints = {"filter_entry"}, .Ast = BuildFilterProgram(*step.Spec)});
-        } else {
-            programs.push_back({.Name = "project", .Entrypoints = {"project_entry"}, .Ast = BuildProjectProgram(*step.Spec)});
-        }
+        programs.push_back(stepProgram(step.Kind, *step.Spec));
     }
     const bool partial = sink && sink->Kind == EPipelineSinkKind::PartialAggregate;
     const std::string sinkOp = partial ? "partial_aggregate" : "aggregate";
@@ -2313,7 +2323,7 @@ TPipelineKernel TKernelCompiler::CompilePipeline(
         });
         table = std::move(program.Meta);
         if (sink->PassThrough) {
-            programs.push_back({.Name = "project", .Entrypoints = {"project_entry"}, .Ast = BuildProjectProgram(*sink->PassThrough)});
+            programs.push_back(stepProgram(EPipelineStepKind::Project, *sink->PassThrough));
         }
     }
     std::vector<TGeneratedKernel*> kernels;
@@ -2333,13 +2343,18 @@ TPipelineKernel TKernelCompiler::CompilePipeline(
         .Return(ptrU8)
         .Var("pipeline", ptrU8)
         .Assign("pipeline", NKernel::NOz::Call("qdb_pipeline_create", {NKernel::NOz::Ident("params")}));
-    auto addStep = [&](EPipelineStepKind kind, const std::string& entry) {
+    const auto ptrI8 = Ptr(types, types.MakeInteger(TIntegerType::I8));
+    const auto tablesType = Ptr(types, types.MakeFunction(
+        {types.MakeReference(rowSet), ptrI8, Ptr(types, ptrI8), Ptr(types, ptrU8)}, types.Make<TVoidType>()));
+    auto addStep = [&](EPipelineStepKind kind, const std::vector<std::string>& entries, size_t tables) {
         create.Stmt(NKernel::NOz::Call(
             kind == EPipelineStepKind::Filter ? "qdb_pipeline_filter" : "qdb_pipeline_project",
-            {NKernel::NOz::Ident("pipeline"), FunctionSlot(entry)}));
+            {NKernel::NOz::Ident("pipeline"), FunctionSlot(entries[0]),
+             entries.size() > 1 ? FunctionSlot(entries[1]) : NKernel::NOz::NullPtr(types, tablesType),
+             NKernel::NOz::Int(types, static_cast<int64_t>(tables))}));
     };
     for (size_t i = 0; i < steps.size(); ++i) {
-        addStep(steps[i].Kind, fused.UniqueEntrypoints[i][0]);
+        addStep(steps[i].Kind, fused.UniqueEntrypoints[i], steps[i].Spec->DictTables.size());
     }
     if (sink) {
         AppendKernelLibrary(*Annotation_.Modules, stmts, "state", "aggregate.oz", "CompilePipeline", true);
@@ -2364,7 +2379,7 @@ TPipelineKernel TKernelCompiler::CompilePipeline(
             FunctionSlot(sinkOp + "_execute"),
             std::move(passing)}));
         if (sink->PassThrough) {
-            addStep(EPipelineStepKind::Project, fused.UniqueEntrypoints.back()[0]);
+            addStep(EPipelineStepKind::Project, fused.UniqueEntrypoints.back(), sink->PassThrough->DictTables.size());
         }
     }
     create.Stmt(NKernel::NOz::Return(NKernel::NOz::Ident("pipeline")));

@@ -22,12 +22,19 @@
   ;; steps, the sink, and the steps that take its place once it hands rows
   ;; through (a partial aggregate).
 
+  ;; A step whose expressions read dictionary tables (#790) fills them by its
+  ;; Prepare function when an input batch starts, once for all of its windows:
+  ;; a table holds the predicate of every entry of the batch's dictionary.
+  ;; Prepare is null for a step without tables.
+
   ;; A filter step: the query's entry point fills the selection of a view and
   ;; returns the rows it keeps. Its words: the count of kept input columns, -1
   ;; to keep all of them, then their indices. In window mode the selection and
   ;; the kept columns are buffers of the step.
   (type FilterStep <struct
-    (Entry <fnptr i64 (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>>)>)
+    (Entry <fnptr i64 (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>> <ptr <ptr u8>>)>)
+    (Prepare <fnptr void (<ref TRowSet> <ptr i8> <ptr <ptr i8>> <ptr <ptr u8>>)>)
+    (Tables <ptr <ptr u8>>)
     (Strings <ptr i8>)
     (Regexes <ptr <ptr i8>>)
     (Kept i64)
@@ -47,7 +54,9 @@
   ;; [K + k], and the offsets of the strings at [2K + k]; in window mode they
   ;; stay with the step, Bytes holding the capacity of a string's bytes at [k].
   (type ProjectStep <struct
-    (Entry <fnptr void (<ref TRowSet> <ptr <ptr u8>> <ptr i8> <ptr <ptr i8>> <ptr u8>)>)
+    (Entry <fnptr void (<ref TRowSet> <ptr <ptr u8>> <ptr i8> <ptr <ptr i8>> <ptr u8> <ptr <ptr u8>>)>)
+    (Prepare <fnptr void (<ref TRowSet> <ptr i8> <ptr <ptr i8>> <ptr <ptr u8>>)>)
+    (Tables <ptr <ptr u8>>)
     (Strings <ptr i8>)
     (Regexes <ptr <ptr i8>>)
     (ColumnCount i64)
@@ -162,7 +171,9 @@
 
   (fun qdb_pipeline_filter
        ((var pipeline <ptr u8>)
-        (var entry <fnptr i64 (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>>)>))
+        (var entry <fnptr i64 (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>> <ptr <ptr u8>>)>)
+        (var prepare <fnptr void (<ref TRowSet> <ptr i8> <ptr <ptr i8>> <ptr <ptr u8>>)>)
+        (var tables i64))
     (block
       (var params = (call qdb_pipeline_part pipeline))
       (var words = (field (index params 0) Words))
@@ -179,6 +190,8 @@
       (var step = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr FilterStep>))) <ptr FilterStep>))
       (= step [0]
         (: (struct ((Entry entry)
+                    (Prepare prepare)
+                    (Tables (cast (call qdb_alloc_zeroed (* (+ tables 1) 8)) <ptr <ptr u8>>))
                     (Strings (field (index params 0) Strings))
                     (Regexes (field (index params 0) Regexes))
                     (Kept kept)
@@ -190,7 +203,9 @@
 
   (fun qdb_pipeline_project
        ((var pipeline <ptr u8>)
-        (var entry <fnptr void (<ref TRowSet> <ptr <ptr u8>> <ptr i8> <ptr <ptr i8>> <ptr u8>)>))
+        (var entry <fnptr void (<ref TRowSet> <ptr <ptr u8>> <ptr i8> <ptr <ptr i8>> <ptr u8> <ptr <ptr u8>>)>)
+        (var prepare <fnptr void (<ref TRowSet> <ptr i8> <ptr <ptr i8>> <ptr <ptr u8>>)>)
+        (var tables i64))
     (block
       (var params = (call qdb_pipeline_part pipeline))
       (var words = (field (index params 0) Words))
@@ -214,6 +229,8 @@
       (var step = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr ProjectStep>))) <ptr ProjectStep>))
       (= step [0]
         (: (struct ((Entry entry)
+                    (Prepare prepare)
+                    (Tables (cast (call qdb_alloc_zeroed (* (+ tables 1) 8)) <ptr <ptr u8>>))
                     (Strings (field (index params 0) Strings))
                     (Regexes (field (index params 0) Regexes))
                     (ColumnCount column_count)
@@ -248,14 +265,18 @@
         (block (call qdb_owned_add owned buffer)))
       (return buffer)))
 
-  ;; Returns the rows the view selects after the step.
+  ;; Returns the rows the view selects after the step. `fresh`: the view starts
+  ;; an input batch.
   (fun qdb_filter_step
        ((var step <ptr FilterStep>)
         (var view <ref TRowSet>)
         (var owned <ptr OwnedBuffers>)
-        (var capacity i64)) -> i64
+        (var capacity i64)
+        (var fresh bool)) -> i64
     (block
       (var filter = (index step 0))
+      (if (&& fresh (!= (cast (field filter Prepare) i64) 0))
+        (block (call (field filter Prepare) view (field filter Strings) (field filter Regexes) (field filter Tables))))
       (var n = (field view RowCount))
       (var kept = (field filter Kept))
       (var batch = (!= (cast owned i64) 0))
@@ -267,7 +288,8 @@
           (= selection (cast (call qdb_alloc capacity) <ptr u8>))
           (field_assign (index step 0) Selection selection)))
       ;; The entry point writes every row: 0 for the rows the view rejects.
-      (var selected = (call (field filter Entry) view selection (field filter Strings) (field filter Regexes)))
+      (var selected = (call (field filter Entry) view selection (field filter Strings) (field filter Regexes)
+                        (field filter Tables)))
       (if (>= kept 0)
         (block
           (var columns = (field view Columns))
@@ -420,7 +442,8 @@
         (var view <ref TRowSet>)
         (var owned <ptr OwnedBuffers>)
         (var capacity i64)
-        (var selected i64)) -> i64
+        (var selected i64)
+        (var fresh bool)) -> i64
     (block
       (var n = (field view RowCount))
       (var batch = (!= (cast owned i64) 0))
@@ -435,6 +458,9 @@
       (var computed_count = (field project Computed))
       (var sources = (field project Sources))
       (var flags = (field project Flags))
+      (var tables = (field project Tables))
+      (if (&& fresh (!= (cast (field project Prepare) i64) 0))
+        (block (call (field project Prepare) view strings regexes tables)))
       (if (> computed_count 0)
         (block
           ;; A dropped row raises no error. When at least half of the rows are
@@ -448,10 +474,10 @@
           (if (>= (* selected 2) n)
             (block (= evaluated (cast 0 <ptr u8>))))
           (var saved = (call qdb_row_errors_begin))
-          (call (field project Entry) view out strings regexes evaluated)
+          (call (field project Entry) view out strings regexes evaluated tables)
           (if (!= (call qdb_row_errors_end saved) 0)
             (block
-              (call (field project Entry) view out strings regexes selection)))
+              (call (field project Entry) view out strings regexes selection tables)))
           (var k = 0)
           (while (< k computed_count)
             (block
@@ -503,14 +529,15 @@
       (return selected)))
 
   ;; Runs `count` steps over view; instrumentation observes the rows of each
-  ;; when `observe`.
+  ;; when `observe`. `fresh`: the view starts an input batch for these steps.
   (fun qdb_pipeline_run
        ((var steps <ptr PipelineStep>)
         (var count i64)
         (var view <ptr TRowSet>)
         (var owned <ptr OwnedBuffers>)
         (var capacity i64)
-        (var observe bool))
+        (var observe bool)
+        (var fresh bool))
     (block
       (var selected = -1)
       (var k = 0)
@@ -519,9 +546,9 @@
           (var step = (index steps k))
           (if (== (field step Kind) 0)
             (block
-              (= selected (call qdb_filter_step (cast (field step State) <ptr FilterStep>) (index view 0) owned capacity)))
+              (= selected (call qdb_filter_step (cast (field step State) <ptr FilterStep>) (index view 0) owned capacity fresh)))
             (block
-              (= selected (call qdb_project_step (cast (field step State) <ptr ProjectStep>) (index view 0) owned capacity selected))))
+              (= selected (call qdb_project_step (cast (field step State) <ptr ProjectStep>) (index view 0) owned capacity selected fresh))))
           (if observe
             (block (call qdb_observe_step view k)))
           (= k (+ k 1))))))
@@ -671,9 +698,11 @@
               (= copy [c] (index source c))
               (= c (+ c 1))))
           (field_assign (index view 0) Columns copy)))
-      (call qdb_pipeline_run (field state Steps) (field state StepCount) view owned 0 #t)
+      ;; A batch entered past its first row had the tables of the steps filled by
+      ;; its windows; the tail starts on it.
+      (call qdb_pipeline_run (field state Steps) (field state StepCount) view owned 0 #t (== start 0))
       (if (call qdb_pipeline_passing state)
-        (block (call qdb_pipeline_run (field state Tail) (field state TailCount) view owned 0 #f)))
+        (block (call qdb_pipeline_run (field state Tail) (field state TailCount) view owned 0 #f #t)))
       (if (> start 0)
         (block (call qdb_pipeline_rebase_strings view owned)))
       (call qdb_rowset_from_view output (index view 0) owned (index batch 0))
@@ -705,7 +734,7 @@
           (field_assign (index pipeline 0) Next (+ start rows))
           (call qdb_pipeline_slice pipeline (index batch 0) start rows)
           (call qdb_pipeline_run (field state Steps) (field state StepCount) view
-            (cast 0 <ptr OwnedBuffers>) window #t)
+            (cast 0 <ptr OwnedBuffers>) window #t (== start 0))
           (var status = (call (field state SinkExecute) (field state Sink) 0 view output))
           (if (== status (call qdb_kernel_error))
             (block (return status)))
