@@ -80,7 +80,7 @@ void OptimizeOne(
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: equi-join extraction adds/removes nodes
     CoerceJoinKeys(types, plan); stage("CoerceJoinKeys");
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: key casts add projections below joins
-    plan = PushDownSemiJoins(types, plan); stage("PushDownSemiJoins");
+    plan = PushDownSemiJoins(types, plan, folder); stage("PushDownSemiJoins");
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: semi pushdown restructured joins
     plan = PushDownLimits(types, plan);
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: limit moved below strip projections
@@ -97,7 +97,7 @@ void OptimizeOne(
     if (RewriteOuterJoinAsAnti(types, plan)) {
         stage("RewriteOuterJoinAsAnti");
         AnnotateTypes(types, plan, options.Annotation);
-        plan = PushDownSemiJoins(types, plan);
+        plan = PushDownSemiJoins(types, plan, folder);
         AnnotateTypes(types, plan, options.Annotation);
         ApplyColumnPruning(types, plan);
     }
