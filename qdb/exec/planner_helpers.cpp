@@ -404,8 +404,9 @@ int64_t AggregateRowLayoutMinGroups(int64_t rowBytes, size_t stateWords)
 bool AggregateMayUseRowLayout(NScheduler::EAggregateTableKind table, const TAggregateOperator& aggregate)
 {
     using enum NScheduler::EAggregateTableKind;
-    // A global aggregate holds one group, which its swiss Init seeds.
-    if (aggregate.IsGlobal()) {
+    // An aggregate without keys (a global one, or its combine) holds one group,
+    // which its swiss Init seeds.
+    if (aggregate.GroupKeys().empty()) {
         return false;
     }
     // Every aggregate has a state word, so a grouping without aggregates has
@@ -653,34 +654,20 @@ std::string_view JoinBuildSideName(EJoinBuildSide side) {
     return "auto";
 }
 
-TFilterPlan BuildFilterPlan(
+TFilterStagePlan PlanFilterStage(
     NQumir::NAst::TTypeFactory& types,
     TFilterOperator& filter,
-    const NQumir::NAst::TTypePtr& inputType,
-    TKernelCompilerOptions options)
+    const NQumir::NAst::TStructType& inputType,
+    const NKernel::TAnnotationContext& annotation,
+    TRuntimeContext* runtimeContext)
 {
-    if (!options.RuntimeContext) {
-        options.RuntimeContext = std::make_shared<TRuntimeContext>();
-    }
-    auto* inputStruct = static_cast<const NQumir::NAst::TStructType*>(inputType);
-    if (!inputStruct) {
-        throw std::logic_error("filter input must have TStructType");
-    }
-
     auto spec = NKernel::BuildFilterKernelSpec(
-        types, options.Annotation, *inputStruct, filter.Predicate(),
-        options.RuntimeContext.get());
-    TKernelCompiler compiler(std::move(options));
-    auto kernel = compiler.CompileFilter(spec);
-
-    auto columnPlan = BuildFilterColumnPlan(types, filter, inputType);
-    TFilterPlanData data{
-        .Kernel = kernel.Index,
-        .KeptInputColumns = std::move(columnPlan.KeptInputColumns),
-    };
+        types, annotation, inputType, filter.Predicate(), runtimeContext);
+    auto columnPlan = BuildFilterColumnPlan(types, filter, &inputType);
     return {
         .OutputType = std::move(columnPlan.OutputType),
-        .Plan = std::move(data),
+        .Plan = {.KeptInputColumns = std::move(columnPlan.KeptInputColumns)},
+        .Spec = std::move(spec),
     };
 }
 
@@ -864,8 +851,8 @@ TProjectStagePlan PlanProjectStage(
     bool decodeCodes)
 {
     auto plan = BuildProjectColumnPlan(types, project, inputType, annotation, decodeCodes);
-    // A project without computed columns still runs the stage: its kernel only passes
-    // the columns on.
+    // A project without computed columns still runs the step: it only passes the
+    // columns on.
     auto spec = NKernel::BuildProjectKernelSpec(
         types, annotation, inputType, plan.ComputedExprs, plan.ComputedJitTypes, runtimeContext);
     TProjectStagePlan stage;
@@ -880,40 +867,16 @@ TProjectStagePlan PlanProjectStage(
     return stage;
 }
 
-TProjectPlan BuildProjectPlan(
+TProjectStagePlan PlanDictDecodeStage(
     NQumir::NAst::TTypeFactory& types,
-    TProjectOperator& project,
-    const NQumir::NAst::TTypePtr& inputType,
-    TKernelCompilerOptions options,
-    bool decodeCodes)
-{
-    if (!options.RuntimeContext) {
-        options.RuntimeContext = std::make_shared<TRuntimeContext>();
-    }
-    auto* inputStruct = static_cast<const NQumir::NAst::TStructType*>(inputType);
-    if (!inputStruct) {
-        throw std::logic_error("project input must have TStructType");
-    }
-    auto stage = PlanProjectStage(
-        types, project, *inputStruct, options.Annotation, options.RuntimeContext.get(), decodeCodes);
-    TKernelCompiler compiler(std::move(options));
-    stage.Plan.Kernel = compiler.CompileProject(stage.Spec).Index;
-    return {.OutputType = std::move(stage.OutputType), .Plan = std::move(stage.Plan)};
-}
-
-TProjectPlan BuildDictDecodePlan(
-    NQumir::NAst::TTypeFactory& types,
-    const NQumir::NAst::TTypePtr& inputType,
-    TKernelCompilerOptions options)
+    const NQumir::NAst::TStructType& inputType,
+    const NKernel::TAnnotationContext& annotation,
+    TRuntimeContext* runtimeContext)
 {
     using namespace NQumir::NAst;
-    if (!options.RuntimeContext) {
-        options.RuntimeContext = std::make_shared<TRuntimeContext>();
-    }
-    const auto* input = static_cast<const TStructType*>(inputType);
+    const auto* input = &inputType;
     NQumir::TLocation loc{};
-    TProjectPlan plan{.OutputType = DecodedRowType(types, inputType)};
-    plan.Plan.SelectedRowsOnly = true;
+    TProjectStagePlan plan{.OutputType = DecodedRowType(types, input)};
     std::vector<TExprPtr> views;
     std::vector<TTypePtr> viewTypes;
     for (size_t i = 0; i < input->Fields.size(); ++i) {
@@ -931,11 +894,17 @@ TProjectPlan BuildDictDecodePlan(
         plan.Plan.ComputedIsString.push_back(true);
         plan.Plan.ComputedIsNullable.push_back(IsNullableType(decoded));
     }
-    auto spec = NKernel::BuildProjectKernelSpec(
-        types, options.Annotation, *input, views, viewTypes, options.RuntimeContext.get());
-    TKernelCompiler compiler(std::move(options));
-    plan.Plan.Kernel = compiler.CompileProject(spec).Index;
+    plan.Spec = NKernel::BuildProjectKernelSpec(types, annotation, *input, views, viewTypes, runtimeContext);
     return plan;
+}
+
+std::vector<int64_t> PipelineInputLayouts(const NQumir::NAst::TTypePtr& rowType)
+{
+    std::vector<int64_t> codes;
+    for (const auto& layout : RowLayouts(rowType)) {
+        codes.push_back(layout.Bitmap ? 0 : layout.IsString() ? -1 : layout.Width);
+    }
+    return codes;
 }
 
 TSortPlanData BuildSortPlanData(

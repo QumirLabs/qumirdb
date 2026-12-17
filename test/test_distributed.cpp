@@ -4293,8 +4293,8 @@ TEST(DistributedScheduler, CutsOnlyDenseRowsOfDictionaryScans) {
     for (const auto& connection : lowered.Graph->Connections()) {
         codeConnections += carriesCodes(*connection);
     }
-    // Scan to filter, filter to decode.
-    ASSERT_EQ(codeConnections, 2u);
+    // Scan to the pipeline that filters and decodes.
+    ASSERT_EQ(codeConnections, 1u);
     TNoSink sink;
     AttachSink(lowered, sink);
     TPartitioner partitioner(Unwrap(lowered.Graph->Seal()), 3);

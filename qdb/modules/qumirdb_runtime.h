@@ -70,6 +70,7 @@ void qdb_observe_hash_released(int64_t side);
 void qdb_observe_build_table(int64_t side, int64_t keys, int64_t capacity, int64_t bytes);
 void qdb_observe_retained(const NQdb::TRowSet* batch, int64_t input);
 void qdb_observe_released(const NQdb::TRowSet* batch, int64_t input);
+void qdb_observe_step(const NQdb::TRowSet* view, int64_t step);
 
 // BeginRowErrorDeferral and EndRowErrorDeferral of execution_context.h for
 // oz-lang stages; end returns 1 when a row failed in between.

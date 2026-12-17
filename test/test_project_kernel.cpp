@@ -47,7 +47,7 @@ TExprPtr Parse(const std::string& src) {
 
 } // namespace
 
-TEST(CompileProject, ComputesF64AndI64Columns) {
+TEST(ProjectKernel, ComputesF64AndI64Columns) {
     // Input: p (f64), d (f64), k (i64).
     const auto& inputType = *TestTypes().MakeStruct({
         {"p", TestTypes().MakeFloat()},
@@ -65,7 +65,7 @@ TEST(CompileProject, ComputesF64AndI64Columns) {
     ASSERT_TRUE(TMaybeType<TIntegerType>(types[1]));
 
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto kernel = compiler.CompileProject(
+    auto kernel = NTest::CompileProjectKernel(compiler,
         NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types));
 
     std::array<double, 3> p = {100.0, 200.0, 50.0};
@@ -89,7 +89,7 @@ TEST(CompileProject, ComputesF64AndI64Columns) {
     Release(&output);
 }
 
-TEST(CompileProject, CompilesFromKernelSpec) {
+TEST(ProjectKernel, CompilesFromKernelSpec) {
     const auto& inputType = *TestTypes().MakeStruct({
         {"value", TestTypes().MakeInteger(TIntegerType::I64)},
     });
@@ -98,7 +98,7 @@ TEST(CompileProject, CompilesFromKernelSpec) {
         NKernel::AnnotateExprType(TestTypes(), exprs[0], inputType, TestAnnotation()),
     };
     auto spec = NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types);
-    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileProject(spec);
+    auto kernel = NTest::CompileProjectKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}), spec);
 
     std::array<int64_t, 3> values = {1, 2, 3};
     std::array<TColumn, 1> cols = {
@@ -111,7 +111,7 @@ TEST(CompileProject, CompilesFromKernelSpec) {
     Release(&output);
 }
 
-TEST(CompileProject, CastsIntegerIfBranchesBeforeLoweringPhi) {
+TEST(ProjectKernel, CastsIntegerIfBranchesBeforeLoweringPhi) {
     const auto& inputType = *TestTypes().MakeStruct({
         {"d", TestTypes().MakeInteger(TIntegerType::I32)},
         {"qty", TestTypes().MakeInteger(TIntegerType::I32)},
@@ -123,7 +123,7 @@ TEST(CompileProject, CastsIntegerIfBranchesBeforeLoweringPhi) {
         NKernel::AnnotateExprType(TestTypes(), exprs[0], inputType, TestAnnotation()),
     };
     auto spec = NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types);
-    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileProject(spec);
+    auto kernel = NTest::CompileProjectKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}), spec);
 
     std::array<int32_t, 3> d = {5, 10, 3};
     std::array<int32_t, 3> qty = {11, 22, 33};
@@ -139,7 +139,7 @@ TEST(CompileProject, CastsIntegerIfBranchesBeforeLoweringPhi) {
     Release(&output);
 }
 
-TEST(CompileProject, RegexpReplaceUsesCompiledQueryHandle) {
+TEST(ProjectKernel, RegexpReplaceUsesCompiledQueryHandle) {
     const auto& inputType = *TestTypes().MakeStruct({
         {"url", TestTypes().Make<TStringType>()},
     });
@@ -155,9 +155,9 @@ TEST(CompileProject, RegexpReplaceUsesCompiledQueryHandle) {
     auto runtime = std::make_shared<TRuntimeContext>();
     auto spec = NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(),
         inputType, exprs, types, runtime.get());
-    auto kernel = TKernelCompiler(TKernelCompilerOptions{
+    auto kernel = NTest::CompileProjectKernel(TKernelCompiler(TKernelCompilerOptions{
         .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .RuntimeContext = runtime,
-    }).CompileProject(spec);
+    }), spec);
 
     const std::array<std::string_view, 3> values = {
         "https://www.example.com/a",
@@ -199,7 +199,7 @@ TEST(CompileProject, RegexpReplaceUsesCompiledQueryHandle) {
     Release(&output);
 }
 
-TEST(CompileProject, PcreUsesExplicitMatchContexts) {
+TEST(ProjectKernel, PcreUsesExplicitMatchContexts) {
     NUtils::TRegex regex("(a)(b)?");
     NUtils::TRegexContext first;
     NUtils::TRegexContext second;
@@ -233,17 +233,16 @@ protected:
             NKernel::AnnotateExprType(TestTypes(), exprs[0], inputType, TestAnnotation())};
         TKernelCompiler compiler({
             .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
-        return compiler.CompileProject(
+        return NTest::CompileProjectKernel(compiler,
             NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types));
     }
 
-    static std::vector<int64_t> Words(bool selectedRowsOnly = false, bool nullable = false) {
-        return ProjectStageWords({
+    static std::vector<int64_t> Words(bool nullable = false) {
+        return NTest::StepWords(TProjectPlanData{
             .Columns = {{.Index = 0}, {.Computed = true, .Index = 0}},
             .ComputedWidths = {8},
             .ComputedIsString = {false},
             .ComputedIsNullable = {nullable},
-            .SelectedRowsOnly = selectedRowsOnly,
         });
     }
 };
@@ -316,17 +315,18 @@ TEST_P(ProjectKernelTask, AnswersTheCallWithoutInputWithNeedInput) {
     EXPECT_EQ(output.Private, nullptr);
 }
 
-TEST_P(ProjectKernelTask, KeepsTheSelectionAndLeavesSkippedRowsEmpty) {
+TEST_P(ProjectKernelTask, KeepsTheSelection) {
     auto kernel = Compile("(+ value 10)");
     std::array<int64_t, 3> values = {1, 2, 3};
     std::array<uint8_t, 3> selection = {1, 0, 1};
     TColumn column{.Data = reinterpret_cast<char*>(values.data())};
     auto output = NTest::ExecuteStageKernel({.Slot = kernel.Slot},
         {.Columns = &column, .ColumnCount = 1, .RowCount = 3, .Selection = selection.data(), .RefCount = 1},
-        Words(/*selectedRowsOnly=*/true));
+        Words());
     EXPECT_EQ(output.Selection, selection.data());
     const auto* computed = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
-    EXPECT_EQ(std::vector<int64_t>(computed, computed + 3), (std::vector<int64_t>{11, 0, 13}));
+    EXPECT_EQ(computed[0], 11);
+    EXPECT_EQ(computed[2], 13);
     Release(&output);
 }
 
@@ -337,7 +337,7 @@ TEST_P(ProjectKernelTask, ComputesNullableColumnsWithTheirValidity) {
     TColumn column{.Data = reinterpret_cast<char*>(values.data()), .Mask = validity.data()};
     auto output = NTest::ExecuteStageKernel({.Slot = kernel.Slot},
         {.Columns = &column, .ColumnCount = 1, .RowCount = 4, .RefCount = 1},
-        Words(false, /*nullable=*/true));
+        Words(/*nullable=*/true));
     ASSERT_NE(output.Columns[1].Mask, nullptr);
     EXPECT_EQ(output.Columns[1].Mask[0] & 0b1111, 0b0101);
     const auto* computed = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
@@ -346,22 +346,27 @@ TEST_P(ProjectKernelTask, ComputesNullableColumnsWithTheirValidity) {
     Release(&output);
 }
 
-// abs fails on the minimum i64. A row the input rejects is evaluated too, but its
-// error is raised only if a selected row fails.
+// abs fails on the minimum i64: only a selected row raises it, whether the
+// selection keeps most rows (one loop over all rows) or few (the masked loop).
 TEST_P(ProjectKernelTask, RaisesRowErrorsOfSelectedRowsOnly) {
     auto kernel = Compile("(call abs value)");
     std::array<int64_t, 3> values = {-5, std::numeric_limits<int64_t>::min(), 7};
     TColumn column{.Data = reinterpret_cast<char*>(values.data())};
-    std::array<uint8_t, 3> rejected = {1, 0, 1};
+    std::array<uint8_t, 3> dense = {1, 0, 1};
+    std::array<uint8_t, 3> sparse = {0, 0, 1};
     std::array<uint8_t, 3> selected = {1, 1, 1};
     auto run = [&](uint8_t* selection) {
         return NTest::ExecuteStageKernel({.Slot = kernel.Slot},
             {.Columns = &column, .ColumnCount = 1, .RowCount = 3, .Selection = selection, .RefCount = 1},
             Words());
     };
-    auto output = run(rejected.data());
+    auto output = run(dense.data());
     const auto* computed = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
     EXPECT_EQ(computed[0], 5);
+    EXPECT_EQ(computed[2], 7);
+    Release(&output);
+    output = run(sparse.data());
+    computed = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
     EXPECT_EQ(computed[2], 7);
     Release(&output);
     // The VM wraps the error in its own type (#977).

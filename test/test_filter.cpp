@@ -71,7 +71,7 @@ std::array<uint8_t, 4> RunStringLiteralFilter(
         (literalFirst ? binary->Left() : binary->Right()) = std::move(cast);
     }
 
-    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
+    auto kernel = NTest::CompileFilterKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}),
         NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), inputType, predicate));
     TRowSet rowSet{
         .Columns = columns.data(),
@@ -100,7 +100,7 @@ std::array<uint8_t, 6> RunNullableIntegerFilter(
         {"left", MakeNullableType(TestTypes(), TestTypes().MakeInteger())},
         {"right", MakeNullableType(TestTypes(), TestTypes().MakeInteger())},
     });
-    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
+    auto kernel = NTest::CompileFilterKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}),
         NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
             inputType, ParsePredicate(predicateSource)));
     TRowSet rowSet{
@@ -135,7 +135,7 @@ protected:
             valueType = MakeNullableType(TestTypes(), valueType);
         }
         const auto& inputType = *TestTypes().MakeStruct({{"value", valueType}});
-        auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
+        auto kernel = NTest::CompileFilterKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}),
             NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), inputType, ParsePredicate(predicate)));
         TRowSet rowSet{
             .Columns = &column,
@@ -197,7 +197,7 @@ TEST(FilterKernel, ClearsOutputOfRejectedRows) {
     const auto& inputType = *TestTypes().MakeStruct({
         {"value", TestTypes().Make<TStringType>()},
     });
-    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
+    auto kernel = NTest::CompileFilterKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}),
         NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
             inputType, ParsePredicate("(== value \"same\")")));
     std::array<uint8_t, 4> inputSelection = {0, 1, 0xff, 0};
@@ -243,7 +243,7 @@ TEST(FilterKernel, ComparesStringColumnsWithoutMutatingLogicalPredicate) {
         auto predicate = ParsePredicate(
             "(" + std::string(op) + " left right)");
         const std::string logical = NCore::PrintAst(predicate);
-        auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
+        auto kernel = NTest::CompileFilterKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}),
             NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), inputType, predicate));
         TRowSet rowSet{
             .Columns = columns.data(),
@@ -302,7 +302,7 @@ TEST(FilterKernel, StringViewLiteralKeepsItsLength) {
 
     std::ostringstream diagnostics;
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Diagnostics = &diagnostics});
-    auto kernel = compiler.CompileFilter(
+    auto kernel = NTest::CompileFilterKernel(compiler,
         NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), inputType, predicate));
     TRowSet rowSet{
         .Columns = columns.data(),
@@ -334,7 +334,7 @@ TEST(FilterKernel, PreservesInputSelectionAndPrecomputedHashes) {
     const auto& inputType = *TestTypes().MakeStruct({
         {"value", TestTypes().MakeInteger(TIntegerType::I64)},
     });
-    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(
+    auto kernel = NTest::CompileFilterKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}),
         NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), inputType, ParsePredicate("(> value 0)")));
     TRowSet rowSet{
         .Columns = &column,
@@ -389,7 +389,7 @@ TEST(FilterKernel, CompilesFromKernelSpec) {
     });
     auto spec = NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
         inputType, ParsePredicate("(> value 1)"));
-    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileFilter(spec);
+    auto kernel = NTest::CompileFilterKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}), spec);
     TRowSet rowSet{
         .Columns = columns.data(),
         .ColumnCount = static_cast<int64_t>(columns.size()),
@@ -407,7 +407,7 @@ TEST(FilterKernel, SkipsThreeValuedLogicForNonNullablePredicate) {
     });
     std::ostringstream diagnostics;
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Diagnostics = &diagnostics});
-    auto kernel = compiler.CompileFilter(NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
+    auto kernel = NTest::CompileFilterKernel(compiler, NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
         inputType, ParsePredicate("(== plain 1)")));
     ASSERT_NE(kernel.Slot, nullptr);
     EXPECT_EQ(diagnostics.str().find("qdb_sql_bool_"), std::string::npos);
@@ -426,7 +426,7 @@ protected:
         const auto& inputType = *TestTypes().MakeStruct({{"value", TestTypes().MakeInteger()}});
         TKernelCompiler compiler({
             .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
-        return compiler.CompileFilter(NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
+        return NTest::CompileFilterKernel(compiler, NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
             inputType, ParsePredicate("(> value 1)")));
     }
 };
@@ -445,7 +445,7 @@ TEST_P(FilterKernelTask, ViewsEveryBatchAndReleasesItWithTheView) {
     TOneToOneConnection input(values.size());
     // Room for every view and the end: a full output blocks the task before its call.
     TOneToOneConnection output(values.size() + 1);
-    TKernelTask task(std::make_shared<TKernelCode>(TKernelCode{.Slot = kernel.Slot, .Words = {-1}}),
+    TKernelTask task(std::make_shared<TKernelCode>(TKernelCode{.Slot = kernel.Slot, .Words = NTest::StepWords(TFilterPlanData{})}),
         {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
     for (size_t i = 0; i < values.size(); ++i) {
         ASSERT_TRUE(input.Push(0, TRowSet{
@@ -485,7 +485,7 @@ TEST_P(FilterKernelTask, AnswersTheCallWithoutInputWithNeedInput) {
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
     TStringArena strings;
-    const std::vector<int64_t> words = {-1};
+    const auto words = NTest::StepWords(TFilterPlanData{});
     const TKernelParams params{.Strings = &strings, .Words = words.data()};
     auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
     TRowSet output = {};
@@ -509,9 +509,10 @@ TEST_P(FilterKernelTask, DecodesItsWordsOnceAtCreate) {
         {.Data = reinterpret_cast<char*>(values.data())},
         {.Data = reinterpret_cast<char*>(other.data())},
     };
-    for (std::vector<int64_t> words : {std::vector<int64_t>{1, 1}, std::vector<int64_t>{0}}) {
-        SCOPED_TRACE(words[0]);
-        const auto kept = words[0];
+    for (const std::vector<int32_t>& keptColumns : {std::vector<int32_t>{1}, std::vector<int32_t>{}}) {
+        const auto kept = static_cast<int64_t>(keptColumns.size());
+        SCOPED_TRACE(kept);
+        auto words = NTest::StepWords(TFilterPlanData{.KeptInputColumns = keptColumns});
         const TKernelParams params{.Strings = &strings, .Words = words.data()};
         auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
         std::ranges::fill(words, -1);

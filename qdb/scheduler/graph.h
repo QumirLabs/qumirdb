@@ -27,6 +27,22 @@ inline constexpr TTaskGroupId InvalidTaskGroupId = 0;
 struct TTaskEdge;
 enum class ETaskEdgeKind { Rowset, Dependency };
 
+// A stage that runs in a task before the task's own, a step of a pipeline
+// (kernel/state/pipeline.oz). Instrumentation reports it as its own stage.
+struct TFusedStage {
+    TExecStageId ExecStageId = InvalidExecStageId;
+    std::string DebugKind;
+    // InstrumentationColumnWidths of the rows it hands on.
+    std::vector<int64_t> Widths;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.ExecStageId);
+        v(self.DebugKind);
+        v(self.Widths);
+    }
+};
+
 struct TTaskNode {
     size_t ExecutionSlot = 0;
     ITask* Task = nullptr;
@@ -38,6 +54,7 @@ struct TTaskNode {
     TTaskGroupId TaskGroupId = InvalidTaskGroupId;
     std::string DebugKind;
     std::string DebugLabel;
+    std::vector<TFusedStage> FusedStages;
     std::vector<TTaskEdge*> Inbound;
     std::vector<TTaskEdge*> Outbound;
     std::atomic<ETaskState> State = ETaskState::Idle;

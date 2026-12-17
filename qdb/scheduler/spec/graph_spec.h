@@ -179,28 +179,19 @@ struct TOneRowNode {
     }
 };
 
-struct TFilterNode {
+// Filters and projects, then optionally an aggregate, in one kernel
+// (kernel/state/pipeline.oz).
+struct TPipelineNode {
     TPortSpec In;
     TPortSpec Out;
-    TFilterPlanData Plan;
+    uint32_t Kernel = 0;
+    TPipelinePlan Plan;
 
     void Fields(this auto& self, auto& v)
     {
         v(self.In);
         v(self.Out);
-        v(self.Plan);
-    }
-};
-
-struct TProjectNode {
-    TPortSpec In;
-    TPortSpec Out;
-    TProjectPlanData Plan;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.In);
-        v(self.Out);
+        v(self.Kernel);
         v(self.Plan);
     }
 };
@@ -297,50 +288,6 @@ struct TWindowRangeNode {
         v(self.Right);
         v(self.Out);
         v(self.Plan);
-    }
-};
-
-// A blocking aggregate over all its input rows.
-struct TAggregateNode {
-    TPortSpec In;
-    TPortSpec Out;
-    uint32_t Kernel = 0;
-    std::vector<int64_t> StringMetadataBuffers;
-    TAggregateTablePlan Table;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.In);
-        v(self.Out);
-        v(self.Kernel);
-        v(self.StringMetadataBuffers);
-        v(self.Table);
-    }
-};
-
-// The partial phase of a grouped cascade (kernel/state/aggregate.oz): a
-// bounded aggregate that hands its rows through PassThrough once hashing stops
-// paying off.
-struct TPartialAggregateNode {
-    TPortSpec In;
-    TPortSpec Out;
-    uint32_t Kernel = 0;
-    std::vector<int64_t> StringMetadataBuffers;
-    TAggregateTablePlan Table;
-    TPartialAggregatePolicy Policy;
-    // Turns input rows into single-row partial states; without it the table
-    // is only bounded. Its project runs in Kernel: its own Kernel is unused.
-    std::optional<TProjectPlanData> PassThrough;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.In);
-        v(self.Out);
-        v(self.Kernel);
-        v(self.StringMetadataBuffers);
-        v(self.Table);
-        v(self.Policy);
-        v(self.PassThrough);
     }
 };
 
@@ -727,11 +674,11 @@ struct TSumRunsNode {
 
 using TNodeBody = std::variant<
     TForwardNode, TRemoteSourceNode, TRemoteSinkNode, TSinkWriterNode,
-    TParquetScanNode, TOneRowNode, TFilterNode, TProjectNode, TSortNode, TSortMergeNode,
-    TWindowNode, TAggregateNode, THashShuffleNode, THashJoinNode, TRowJoinNode,
+    TParquetScanNode, TOneRowNode, TPipelineNode, TSortNode, TSortMergeNode,
+    TWindowNode, THashShuffleNode, THashJoinNode, TRowJoinNode,
     TCrossJoinNode, TLimitNode, TLateLookupNode, TLateMergeNode,
     TCteProducerNode, TCtePublishNode, TCteConsumerNode, TCteSinkNode, TCteSourceNode,
-    TPartialAggregateNode, TGroupingSetsAggregateNode, TRuntimeFilterNode, TRuntimeFilterBuildNode,
+    TGroupingSetsAggregateNode, TRuntimeFilterNode, TRuntimeFilterBuildNode,
     TRuntimeFilterSinkNode, TRuntimeFilterSourceNode,
     TWindowSampleNode, TWindowRouteNode, TWindowRangeNode, TSumRunsNode>;
 
@@ -740,6 +687,7 @@ struct TNodeSpec {
     TTaskGroupId TaskGroupId = InvalidTaskGroupId;
     std::string DebugKind;
     std::string DebugLabel;
+    std::vector<TFusedStage> FusedStages;
     TNodeBody Body;
 
     void Fields(this auto& self, auto& v)
@@ -748,6 +696,7 @@ struct TNodeSpec {
         v(self.TaskGroupId);
         v(self.DebugKind);
         v(self.DebugLabel);
+        v(self.FusedStages);
         v(self.Body);
     }
 };

@@ -3,6 +3,5 @@ sort [id asc]
    └─ join inner
       ├─ source date_values AS t
       └─ project (m.lo, m.hi)
-         └─ aggregate keys=[__group__] aggs=[min_0=min, max_0=max]
-            └─ project (date_values.d, __group__)
-               └─ source date_values AS date_values
+         └─ aggregate aggs=[min_0=min, max_0=max]
+            └─ source date_values AS date_values

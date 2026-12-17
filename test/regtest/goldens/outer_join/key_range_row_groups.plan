@@ -13,12 +13,11 @@ union-all
 │        └─ source o AS o_1 use-filter 2 keys=[o_1.ok]
 ├─ project (kind, col1, col2)
 │  └─ project (kind, col1, col2)
-│     └─ aggregate keys=[__group__] aggs=[count_0=count, sum_0=sum]
-│        └─ project (o_2.ov, __group__)
-│           └─ join inner [c_2.ck = o_2.ok] emit-filter 3 from left
-│              ├─ filter (== |c_2.grp| 3)
-│              │  └─ source c AS c_2 row-groups (== |c_2.grp| 3)
-│              └─ source o AS o_2 use-filter 3 keys=[o_2.ok]
+│     └─ aggregate aggs=[count_0=count, sum_0=sum]
+│        └─ join inner [c_2.ck = o_2.ok] emit-filter 3 from left
+│           ├─ filter (== |c_2.grp| 3)
+│           │  └─ source c AS c_2 row-groups (== |c_2.grp| 3)
+│           └─ source o AS o_2 use-filter 3 keys=[o_2.ok]
 ├─ project (kind, ok, ov)
 │  └─ project (kind, ok, ov)
 │     └─ join left_semi [o_3.ok = __qdb_in__ck] emit-filter 4 from right

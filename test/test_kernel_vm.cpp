@@ -73,7 +73,7 @@ std::vector<int64_t> RunProject(EKernelBackend backend) {
     std::vector<TExprPtr> exprs = {Parse("(+ (* k 10) v)")};
     std::vector<TTypePtr> types = {NKernel::AnnotateExprType(TestTypes(), exprs[0], inputType, TestAnnotation())};
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = backend});
-    auto kernel = compiler.CompileProject(
+    auto kernel = NTest::CompileProjectKernel(compiler,
         NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types));
     TKeyValueBatch batch{.Keys = {1, 2, 3}, .Values = {7, 8, 9}};
     auto output = NTest::ExecuteProjectKernel(kernel, batch.RowSet(), {8});
@@ -93,11 +93,11 @@ std::unique_ptr<NScheduler::TKernelTask> SumByKeyTask(
         .Arg = NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "v"),
     }};
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = EKernelBackend::Vm});
-    const auto kernels = compiler.CompileAggregate(
+    const auto kernels = NTest::CompileAggregateKernel(compiler,
         NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), KeyValueType(), {"k"}, aggs));
     return std::make_unique<NScheduler::TKernelTask>(
         std::make_shared<NScheduler::TKernelCode>(NScheduler::TKernelCode{
-            .Slot = kernels.Slot, .Words = AggregateStageWords({}, kernels.StringMetadataBuffers)}),
+            .Slot = kernels.Slot, .Words = NTest::AggregateWords(kernels)}),
         std::vector{NScheduler::TInputPort{.Connection = &input}}, NScheduler::TOutputPort{.Connection = &output});
 }
 
@@ -170,7 +170,7 @@ TEST(KernelVm, AggregateMigratesAndOutputOutlivesExecutionState) {
 // Workers may each run the same program; their instances are independent.
 TEST(KernelVm, ContextsShareOneProgram) {
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = EKernelBackend::Vm});
-    auto kernel = compiler.CompileFilter(NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
+    auto kernel = NTest::CompileFilterKernel(compiler, NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
         KeyValueType(), Parse("(> v 2)")));
     TKeyValueBatch batch{.Keys = {1, 2}, .Values = {3, 1}};
     TExecutionState state(1);
@@ -191,8 +191,8 @@ TEST(KernelVm, ContextsShareOneProgram) {
 TEST(KernelVm, KernelProgramHasNoModuleConstructor) {
     std::vector<TGeneratedKernel> kernels;
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
-    compiler.CompileAggregate(NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), KeyValueType(), {"k"}, {}));
-    compiler.CompileFilter(NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), KeyValueType(), Parse("(> v 2)")));
+    NTest::CompileAggregateKernel(compiler, NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), KeyValueType(), {"k"}, {}));
+    NTest::CompileFilterKernel(compiler, NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), KeyValueType(), Parse("(> v 2)")));
     FinalizeKernels(
         kernels, SharedTestTypes(), TestAnnotation(), EKernelBackend::Vm);
     ASSERT_TRUE(kernels.front().Slot->Vm);
@@ -205,7 +205,7 @@ TEST(KernelVm, KernelProgramHasNoModuleConstructor) {
 TEST(KernelVm, RefinalizingForAnotherBackendThrows) {
     std::vector<TGeneratedKernel> kernels;
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
-    compiler.CompileFilter(NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), KeyValueType(), Parse("(> v 2)")));
+    NTest::CompileFilterKernel(compiler, NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), KeyValueType(), Parse("(> v 2)")));
     const auto annotation = TestAnnotation();
     FinalizeKernels(kernels, SharedTestTypes(), annotation, EKernelBackend::Vm);
     EXPECT_NO_THROW(FinalizeKernels(kernels, SharedTestTypes(), annotation, EKernelBackend::Vm));

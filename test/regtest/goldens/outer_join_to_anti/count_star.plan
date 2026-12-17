@@ -1,6 +1,5 @@
 project (n)
-└─ aggregate keys=[__group__] aggs=[count_0=count]
-   └─ project (__group__)
-      └─ join left_anti [s.key = r.key]
-         ├─ source sales AS s
-         └─ source returns AS r
+└─ aggregate aggs=[count_0=count]
+   └─ join left_anti [s.key = r.key]
+      ├─ source sales AS s
+      └─ source returns AS r

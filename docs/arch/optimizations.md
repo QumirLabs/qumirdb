@@ -10,23 +10,7 @@ query and the plan before and after.
 These run during logical plan construction, before the pipeline passes. The "before" shapes below are what the
 straightforward translation would produce; they never exist as a plan.
 
-### 1.1 Global aggregate as a constant group key
-
-An aggregate without GROUP BY becomes a grouped aggregate over a synthetic
-constant key, so one code path serves both cases.
-
-```sql
-SELECT sum(c) FROM t;
-```
-
-```
-before                          after
-aggregate aggs=[sum(c)]         aggregate keys=[__group__] aggs=[sum_0=sum]
-└─ source t.parquet             └─ project (c, __group__)      -- __group__ = 1
-                                   └─ source t.parquet
-```
-
-### 1.2 GROUP BY key narrowing
+### 1.1 GROUP BY key narrowing
 
 Keys that are literals, or integer affine expressions `x + c`, `c - x`, `x * c`
 over a column that is already a key, are removed: they cannot split a group.
@@ -47,7 +31,7 @@ aggregate keys=[a, gb_0]                project (a, col1, col2)
 A literal key is dropped only when another key survives, so `GROUP BY TRUE` over
 an empty input does not silently turn into a global aggregate.
 
-### 1.3 Affine integer aggregates
+### 1.2 Affine integer aggregates
 
 Aggregates over `a * x + b` (integer `x`, integer literals) are rewritten onto
 the base column, and the resulting base slots are deduplicated:
@@ -66,16 +50,15 @@ SELECT sum(c * 2 + 3), avg(c + 10) FROM t;
 ```
 before                                            after (===== initial =====)
 aggregate aggs=[sum(c*2+3), sum(c+10),            project (col0, col1)
-                count(c+10)]                      └─ aggregate keys=[__group__]
-└─ project (c*2+3, c+10)                             aggs=[sum_0=sum, count_0=count]
-   └─ source t.parquet                               └─ project (c, __group__)
-                                                        └─ source t.parquet
+                count(c+10)]                      └─ aggregate aggs=[sum_0=sum, count_0=count]
+└─ project (c*2+3, c+10)                             └─ source t.parquet
+   └─ source t.parquet
 ```
 
 Four aggregate arguments collapse into two slots over the raw column, and no
 per-row arithmetic is materialized at all.
 
-### 1.4 count(distinct x)
+### 1.3 count(distinct x)
 
 ```sql
 SELECT count(distinct b) FROM t;
@@ -84,13 +67,12 @@ SELECT count(distinct b) FROM t;
 ```
 after (===== initial =====)
 project (col0)
-└─ aggregate keys=[__group__] aggs=[count_0=count]
-   └─ project (b, __group__)
-      └─ aggregate keys=[b]          -- distinct as a grouping, no per-group state
-         └─ source t.parquet
+└─ aggregate aggs=[count_0=count]
+   └─ aggregate keys=[b]          -- distinct as a grouping, no per-group state
+      └─ source t.parquet
 ```
 
-### 1.5 Decorrelation
+### 1.4 Decorrelation
 
 `IN`/`EXISTS` become semi/anti joins; a correlated scalar subquery becomes a
 group-by over the inner relation plus a LEFT join (Apply elimination).
@@ -197,7 +179,7 @@ SELECT ... FROM a LEFT JOIN b ON a.x = b.x LEFT JOIN c ON b.y = c.y WHERE c.z = 
 the `WHERE` makes the upper join inner, and its `ON` then rejects the NULLs of
 `b`. Projections, aggregates, windows, limits and unions stop the walk, so a
 predicate above a derived table does not narrow a join inside it. The usual
-case is decorrelation (§1.5): the comparison with a scalar subquery value
+case is decorrelation (§1.4): the comparison with a scalar subquery value
 rejects its NULL, and the decorrelation LEFT join becomes inner (TPC-H q2, q17,
 q20; TPC-DS q1, q6, q81).
 
@@ -228,7 +210,7 @@ left-deep inner-join chain into one region so DPccp can reassociate it freely.
 
 A filter that compares a column with itself only rejects NULLs, but the
 estimator would cost it as an equality of two columns, `1/NDV`. Decorrelation
-leaves such a comparison in every correlated scalar subquery (§1.5), so the pass
+leaves such a comparison in every correlated scalar subquery (§1.4), so the pass
 runs before predicate pushdown and the first `EstimateStats`:
 
 | column | `col = col` becomes |
@@ -816,8 +798,7 @@ conn join-right-input  one-to-one   src=1 dst=1     -- u: 1 lane
 ### 4.7 Kernel fusion and the JIT object cache
 
 All kernels of one query are compiled as a single fused module, with shared
-helpers deduplicated. This shares compilation without removing operator/task
-boundaries. The persistent JIT object cache reuses eligible objects, but
+helpers deduplicated. The persistent JIT object cache reuses eligible objects, but
 planning, frontend work, query-specific emission, and linking still remain.
 See [kernel-compilation-phases.md](kernel-compilation-phases.md).
 

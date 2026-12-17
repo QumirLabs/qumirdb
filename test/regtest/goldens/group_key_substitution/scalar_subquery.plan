@@ -5,6 +5,5 @@ sort [g asc]
       │  └─ project (gb_0)
       │     └─ source t AS t
       └─ project (__scalar_0__)
-         └─ aggregate keys=[__group__] aggs=[max_0=max]
-            └─ project (u.x, __group__)
-               └─ source u AS u
+         └─ aggregate aggs=[max_0=max]
+            └─ source u AS u

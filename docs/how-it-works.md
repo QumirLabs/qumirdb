@@ -37,8 +37,8 @@ SQL → logical plan → typed rewrite passes → physical task graph and kernel
    column batches, and compiled kernels perform the query's computations
    ([scheduled execution](arch/scheduler_runtime.md)).
 
-Compiling the kernels together preserves the graph's operator boundaries, data
-dependencies, and task state. The [architecture docs](arch/README.md) describe
+Compiling the kernels together preserves the graph's data dependencies and task
+state. The [architecture docs](arch/README.md) describe
 the passes in order.
 
 ## Compilation targets
