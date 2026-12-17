@@ -67,4 +67,8 @@ double EstimateJoinCost(
     double outputRowWidth,
     double keyWidth);
 
+// The part of EstimateJoinCost that grows with the left rows, per left row, of
+// a join that outputs `share` of them; the per-batch overhead is spread per row.
+double JoinCostPerLeftRow(double share, double outputRowWidth, double keyWidth);
+
 } // namespace NQdb
