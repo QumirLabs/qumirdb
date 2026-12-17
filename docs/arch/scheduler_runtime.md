@@ -370,10 +370,7 @@ off a `TRuntimeFilterPartial` with its exact hashes. Exact sets are used up to
 one per process that all its build lanes share. Partials
 merge into one partial that stands for all their producers, and a filter
 publishes once its partials cover every producer. Consumer tasks wait for
-publication before reading rows. A Parquet scan consumes its filters itself: it
-decodes their key columns first, 4096 rows at a time, and hashes and probes each
-window while it is in cache, then decodes the other columns of the batch. A
-consumer above any other operator is a filter task over its input's batches. When a split puts build lanes and consumers in
+publication before reading rows. When a split puts build lanes and consumers in
 different fragments, the filter crosses them as explicit sink and source tasks
 in the task graph, like rowsets. Every worker must
 use the same join-key hash representation for filter publication and probing.
