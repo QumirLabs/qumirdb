@@ -805,14 +805,9 @@ public:
         size_t outLaneOffset,
         const TCodeUse& codes)
     {
-        // The filters hash their keys as the join does, so the keys come as strings.
-        TCodeUse scanCodes = codes;
-        for (const auto& use : op->RuntimeFilterUses) {
-            scanCodes.Dense.insert(use.ProbeKeys.begin(), use.ProbeKeys.end());
-        }
         const size_t firstScan = MorselScans_.size();
         TScanLanes scan;
-        auto lowered = LowerSource(src, outConn, outLaneOffset, scanCodes, op->RuntimeFilterUses.size(), &scan);
+        auto lowered = LowerSource(src, outConn, outLaneOffset, codes, &scan);
         for (size_t index = 0; index < op->RuntimeFilterUses.size(); ++index) {
             const auto& use = op->RuntimeFilterUses[index];
             FilterConsumers_[use.Id].push_back({
@@ -1990,16 +1985,25 @@ private:
         NQumir::NAst::TTypePtr OutputType = nullptr;
     };
 
-    // The scan lanes probe `probes` runtime filters, which WireRuntimeFilters binds;
-    // `scan` receives the lanes.
+    // With `scan`, which receives the lanes, they probe the runtime filters of `src`,
+    // which WireRuntimeFilters binds.
     TLoweredOutput LowerSource(
         TSourceOperator& src,
         NScheduler::IConnection& outConn,
         size_t outLaneOffset,
         const TCodeUse& codes,
-        size_t probes = 0,
         TScanLanes* scan = nullptr)
     {
+        const size_t probes = scan ? src.RuntimeFilterUses.size() : 0;
+        // Probing scans drop rows before a dict-decode stage, which then decodes only the
+        // rows kept; the filters hash their keys as the join does, so the keys come as strings.
+        TCodeUse scanCodes = codes;
+        if (probes) {
+            scanCodes.Accept = true;
+            for (const auto& use : src.RuntimeFilterUses) {
+                scanCodes.Dense.insert(use.ProbeKeys.begin(), use.ProbeKeys.end());
+            }
+        }
         auto outputType = BuildSourceRuntimeType(*Types_, src);
         const auto execStageId = NewExecStage(
             &src, EExecPlanNodeKind::Source);
@@ -2011,7 +2015,7 @@ private:
 
         const size_t lanes = std::max<size_t>(
             splitPlan ? splitPlan->size() : 0, 1);
-        const auto dictionaryColumns = ChooseDictionaryColumns(src, outputType, splitPlan, codes);
+        const auto dictionaryColumns = ChooseDictionaryColumns(src, outputType, splitPlan, scanCodes);
         if (!dictionaryColumns.empty()) {
             auto& stage = ExecStages_[execStageId - 1];
             for (const auto& column : dictionaryColumns) {
