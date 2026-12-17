@@ -2132,7 +2132,7 @@ TAstExprTask primary_expr(TParserContext& ctx) {
     }
 
     // <date_literal> ::= "DATE" <string_literal>
-    if (IsKeyword(token, "DATE")) {
+    if (IsWord(token, "DATE")) {
         auto value = ctx.Stream.Next();
         if (value.Type != TToken::String) {
             co_return Error(value, "string literal expected after `DATE'");
@@ -2147,7 +2147,7 @@ TAstExprTask primary_expr(TParserContext& ctx) {
     }
 
     // <interval_literal> ::= "INTERVAL" <string_literal> <unit>
-    if (IsKeyword(token, "INTERVAL")) {
+    if (IsWord(token, "INTERVAL")) {
         auto value = ctx.Stream.Next();
         if (value.Type != TToken::String) {
             co_return Error(value, "string literal expected after `INTERVAL'");

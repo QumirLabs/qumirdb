@@ -97,9 +97,6 @@ static const std::unordered_set<std::string> Keywords = {
     "TRUE",
     "FALSE",
 
-    "DATE",
-    "INTERVAL",
-
     "ROLLUP",
     "CUBE",
     "GROUPING",
