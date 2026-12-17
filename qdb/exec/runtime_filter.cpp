@@ -141,21 +141,6 @@ void IRuntimeFilterProbe::CountBatch(TRuntimeFilterProbeState& state, size_t row
     state.ProbeRows += rows;
 }
 
-size_t IRuntimeFilterProbe::MayContainBatch(
-    std::span<const uint64_t> hashes,
-    std::span<uint8_t> output,
-    TRuntimeFilterProbeState& state,
-    size_t selected,
-    std::span<const uint8_t> selection) const
-{
-    const size_t accepted = MayContainWindow(hashes, output, selection);
-    EndBatch(state, selected, accepted);
-    return accepted;
-}
-
-void IRuntimeFilterProbe::EndBatch(TRuntimeFilterProbeState&, size_t, size_t) const {
-}
-
 TRuntimeFilterBloom::TRuntimeFilterBloom(
     std::shared_ptr<TRuntimeContext> runtimeContext, size_t bytes)
     : RuntimeContext_(std::move(runtimeContext))
@@ -456,9 +441,11 @@ void TRuntimeFilter::CountBatch(TRuntimeFilterProbeState& state, size_t rows, ER
     }
 }
 
-size_t TRuntimeFilter::MayContainWindow(
+size_t TRuntimeFilter::MayContainBatch(
     std::span<const uint64_t> hashes,
     std::span<uint8_t> output,
+    TRuntimeFilterProbeState& state,
+    size_t selected,
     std::span<const uint8_t> selection) const
 {
     CheckBatchSizes(hashes.size(), output.size(), selection.size());
@@ -469,12 +456,9 @@ size_t TRuntimeFilter::MayContainWindow(
     const auto accepted = static_cast<size_t>(CallEntry<TProbe>(*RuntimeContext_, EEntry::Probe,
         &data, hashes.data(), selection.empty() ? nullptr : selection.data(),
         output.data(), static_cast<int64_t>(hashes.size())));
+    state.RecordBloomBatch(selected, accepted);
+    state.RejectedRows += selected - accepted;
     return accepted;
-}
-
-void TRuntimeFilter::EndBatch(TRuntimeFilterProbeState& state, size_t rows, size_t accepted) const {
-    state.RecordBloomBatch(rows, accepted);
-    state.RejectedRows += rows - accepted;
 }
 
 void TRuntimeFilterProbeState::RecordBloomBatch(size_t rows, size_t accepted) {

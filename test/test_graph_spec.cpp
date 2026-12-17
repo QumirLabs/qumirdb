@@ -1170,8 +1170,8 @@ struct TKeyRangeProbe final : IRuntimeFilterProbe {
         return IsReady;
     }
 
-    size_t MayContainWindow(
-        std::span<const uint64_t>, std::span<uint8_t>, std::span<const uint8_t>) const override
+    size_t MayContainBatch(std::span<const uint64_t>, std::span<uint8_t>, TRuntimeFilterProbeState&, size_t,
+        std::span<const uint8_t>) const override
     {
         return 0;
     }

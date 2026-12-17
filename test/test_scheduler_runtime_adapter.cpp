@@ -226,7 +226,9 @@ TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStages) {
     for (const auto key : first) {
         firstHashes.push_back(MixKey(key));
     }
-    strong->MayContainWindow(firstHashes, expected);
+    // A state of its own: the masks the test expects are not counted.
+    TRuntimeFilterProbeState scratch;
+    strong->MayContainBatch(firstHashes, expected, scratch, firstHashes.size());
     const auto kept = static_cast<size_t>(std::ranges::count_if(expected, [](uint8_t v) { return v != 0; }));
     ASSERT_GE(kept, static_cast<size_t>(rows / 4));
 
@@ -279,7 +281,7 @@ TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStages) {
     for (const auto key : odd) {
         oddHashes.push_back(MixKey(key));
     }
-    const size_t falsePositives = strong->MayContainWindow(oddHashes, none);
+    const size_t falsePositives = strong->MayContainBatch(oddHashes, none, scratch, oddHashes.size());
     const auto dropped = FilterKeys(filter, odd, second);
     ASSERT_TRUE(dropped.Filtered);
     EXPECT_EQ(dropped.Kept, falsePositives);

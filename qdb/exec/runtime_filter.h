@@ -202,19 +202,12 @@ public:
     virtual void CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch batch) const;
     // Requires a successful BeginBatch, whose rows `selected` are: those `selection`
     // selects, all without one. Returns the number of accepted rows.
-    size_t MayContainBatch(
+    virtual size_t MayContainBatch(
         std::span<const uint64_t> hashes,
         std::span<uint8_t> output,
         TRuntimeFilterProbeState& state,
         size_t selected,
-        std::span<const uint8_t> selection = {}) const;
-    // MayContainBatch is MayContainWindow, then EndBatch with the rows that came in
-    // selected and the rows accepted.
-    virtual size_t MayContainWindow(
-        std::span<const uint64_t> hashes,
-        std::span<uint8_t> output,
         std::span<const uint8_t> selection = {}) const = 0;
-    virtual void EndBatch(TRuntimeFilterProbeState& state, size_t rows, size_t accepted) const;
     // Once Ready(): one range per join key, or none when a producer did not
     // track them.
     virtual std::span<const TRuntimeFilterKeyRange> KeyRanges() const {
@@ -271,11 +264,12 @@ public:
     std::shared_ptr<TRuntimeFilterProbeState> CreateProbeState() override;
     ERuntimeFilterBatch NextBatch(TRuntimeFilterProbeState& state) const override;
     void CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch batch) const override;
-    size_t MayContainWindow(
+    size_t MayContainBatch(
         std::span<const uint64_t> hashes,
         std::span<uint8_t> output,
+        TRuntimeFilterProbeState& state,
+        size_t selected,
         std::span<const uint8_t> selection = {}) const override;
-    void EndBatch(TRuntimeFilterProbeState& state, size_t rows, size_t accepted) const override;
     std::span<const TRuntimeFilterKeyRange> KeyRanges() const override;
 
     bool Ready() const override { return Ready_.load(std::memory_order_acquire); }
