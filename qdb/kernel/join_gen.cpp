@@ -1418,9 +1418,6 @@ NQumir::NAst::TExprPtr GenKeyHashBatchAst(
     auto numI64 = [&](int64_t value) {
         return number(value, i64Type);
     };
-    auto binary = [&](const char* op, TExprPtr left, TExprPtr right) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator(op), std::move(left), std::move(right));
-    };
     auto cast = [&](TExprPtr expr, TTypePtr type) -> TExprPtr {
         return NQumir::MakeIntrusive<TCastExpr>(loc, std::move(expr), std::move(type));
     };
@@ -1472,12 +1469,6 @@ NQumir::NAst::TExprPtr GenKeyHashBatchAst(
         body.push_back(var(name, columnValueType));
         body.push_back(assign(name, columnAt(fieldIndex)));
     }
-    body.push_back(var("selection_is_null", boolType));
-    body.push_back(
-        assign("selection_is_null", binary("==", cast(ident("selection"), i64Type), numI64(0))));
-    body.push_back(var("i", i64Type));
-    body.push_back(assign("i", numI64(0)));
-
     auto keyRead = GenKeyReadAst(types, key, "i", "hash_key_value_", stringViewType);
 
     std::vector<TExprPtr> process;
@@ -1493,22 +1484,7 @@ NQumir::NAst::TExprPtr GenKeyHashBatchAst(
             cast(call("rh_hash", {std::move(keyRead.Value)}), u64Type)));
 
     // A rejected row gets no hash: its slot keeps what the caller left there.
-    auto selected = binary(
-        "||",
-        ident("selection_is_null"),
-        binary(
-            "!=",
-            NQumir::MakeIntrusive<TIndexExpr>(loc, ident("selection"), ident("i")),
-            number(0, u8Type)));
-    auto loop = block({
-        NQumir::MakeIntrusive<TIfExpr>(loc, std::move(selected), block(std::move(process)), nullptr),
-        assign("i", binary("+", ident("i"), numI64(1))),
-    });
-    body.push_back(
-        NQumir::MakeIntrusive<TWhileStmtExpr>(
-            loc,
-            binary("<", ident("i"), ident("n")),
-            std::move(loop)));
+    body.push_back(SelectedRowsLoopAst(types, "i", "n", "selection", block(std::move(process))));
     body.push_back(NQumir::MakeIntrusive<TReturnExpr>(loc, number(1, boolType)));
 
     auto function = NQumir::MakeIntrusive<TFunDecl>(

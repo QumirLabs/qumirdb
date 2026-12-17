@@ -116,6 +116,18 @@ NQumir::NAst::TExprPtr KernelParamIdent(
     NQumir::NAst::TTypeFactory& types, const std::string& name, NQumir::TLocation loc);
 bool IsKernelParamIdent(const NQumir::NAst::TIdentExpr& ident);
 
+// The loop of `row` over [0, rows) of a batch whose mask is `selection`: a null
+// mask runs `body` for every row, any other runs it for the rows the mask
+// selects and `rejected` (if given) for the others. Two loops, not a per-row
+// null test: LLVM unswitches that only while the body is small (#1103).
+NQumir::NAst::TExprPtr SelectedRowsLoopAst(
+    NQumir::NAst::TTypeFactory& types,
+    const std::string& row,
+    const std::string& rows,
+    const std::string& selection,
+    NQumir::NAst::TExprPtr body,
+    NQumir::NAst::TExprPtr rejected = nullptr);
+
 // The entries of the stage kernel of `op` (kernel ABI #298), which forward to
 // its library: <op>_create(params) returns qdb_<op>_create(params, slots...),
 // and <op>_execute(state, port, input, output) returns qdb_<op>_execute of the
