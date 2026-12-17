@@ -1,0 +1,1 @@
+SELECT id FROM r WHERE NOT EXISTS (SELECT 1 FROM ts WHERE ts.k = r.name) AND NOT EXISTS (SELECT 1 FROM u WHERE u.id = r.id AND (u.name = 'n01' OR (u.name = 'n02' AND r.id > 5) OR (u.name = 'n03' AND r.id > 7)));

@@ -490,6 +490,7 @@ double StackRank(
 {
     auto alone = NQumir::MakeIntrusive<TJoinOperator>(
         types, base, join.Right(), join.Keys(), join.JoinType(), join.Filter());
+    alone->MutableDerivedSideFilters() = join.DerivedSideFilters();
     const std::unordered_set<std::string> noColumns;
     const auto stats = EstimateJoinStats(alone, folder, &noColumns);
     const double share = static_cast<double>(stats->RowCount) / static_cast<double>(base->Stats_->RowCount);
