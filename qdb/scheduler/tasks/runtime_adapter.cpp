@@ -439,6 +439,13 @@ ETaskResult TSourceTask::Execute() {
 
 namespace {
 
+// The rows of `rows` that `selection` selects: all without one.
+size_t SelectedRows(size_t rows, const uint8_t* selection) {
+    return selection
+        ? static_cast<size_t>(std::count_if(selection, selection + rows, [](uint8_t value) { return value != 0; }))
+        : rows;
+}
+
 // The hash kernel writes the hashes of selected rows only, and the probe writes
 // every mask byte, so neither buffer is zeroed.
 struct TRuntimeFilterRowSetData {
@@ -477,7 +484,7 @@ std::span<const int64_t> TScanFilter::Columns() const {
     return Columns_;
 }
 
-bool TScanFilter::Begin(size_t rows) {
+bool TScanFilter::Begin(size_t rows, const uint8_t* selection) {
     bool active = false;
     for (size_t i = 0; i < Stages_.size(); ++i) {
         auto& stage = Stages_[i];
@@ -496,8 +503,9 @@ bool TScanFilter::Begin(size_t rows) {
         }
     }
     if (!active) {
+        const auto selected = SelectedRows(rows, selection);
         for (auto& stage : Stages_) {
-            stage.Probe->CountBatch(*stage.State, rows, stage.Batch);
+            stage.Probe->CountBatch(*stage.State, selected, stage.Batch);
         }
         return false;
     }
@@ -517,9 +525,7 @@ size_t TScanFilter::Filter(TRowSet& batch) {
     // A batch of a source that does not decode its columns may come selected.
     uint8_t* const input = batch.Selection;
     uint8_t* selection = input;
-    size_t selected = input ? static_cast<size_t>(std::count_if(input, input + rows, [](uint8_t value) {
-        return value != 0;
-    })) : rows;
+    size_t selected = SelectedRows(rows, input);
     for (size_t i = 0; i < Stages_.size() && selected; ++i) {
         auto& stage = Stages_[i];
         stage.Probe->CountBatch(*stage.State, selected, stage.Batch);
@@ -631,9 +637,7 @@ ETaskResult TRuntimeFilterTask::Execute() {
         const std::span<const uint8_t> selection = CurrentInput_.Selection
             ? std::span<const uint8_t>(CurrentInput_.Selection, rows)
             : std::span<const uint8_t>{};
-        const size_t selected = selection.empty() ? rows : static_cast<size_t>(
-            std::count_if(selection.begin(), selection.end(),
-                [](uint8_t value) { return value != 0; }));
+        const size_t selected = SelectedRows(rows, CurrentInput_.Selection);
         if (Code_->Probe->BeginBatch(*ProbeState_, selected)) {
             auto data = std::make_unique<TRuntimeFilterRowSetData>();
             data->Hashes = std::make_unique_for_overwrite<uint64_t[]>(rows);

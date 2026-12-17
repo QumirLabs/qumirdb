@@ -155,7 +155,7 @@ public:
     const TAuxInput& AuxInput() const;
 
     std::span<const int64_t> Columns() const override;
-    bool Begin(size_t rows) override;
+    bool Begin(size_t rows, const uint8_t* selection = nullptr) override;
     size_t Filter(TRowSet& batch) override;
     const uint8_t* Selection() const override;
     void Attach(TRowSet& batch) override;

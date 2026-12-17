@@ -1535,7 +1535,7 @@ public:
         return Columns_;
     }
 
-    bool Begin(size_t rows) override {
+    bool Begin(size_t rows, const uint8_t*) override {
         Selection_.assign(rows, 0);
         return true;
     }

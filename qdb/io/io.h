@@ -85,8 +85,9 @@ public:
     virtual ~IScanFilter() = default;
     // The columns of the scan's rows that it reads.
     virtual std::span<const int64_t> Columns() const = 0;
-    // Before a batch of `rows`; false passes the batch on unfiltered.
-    virtual bool Begin(size_t rows) = 0;
+    // Before a batch of `rows`, of which `selection`, when given, selects some; false passes
+    // the batch on unfiltered.
+    virtual bool Begin(size_t rows, const uint8_t* selection = nullptr) = 0;
     // The rows of `batch`, which holds Columns(), that it keeps; none drops the batch.
     virtual size_t Filter(TRowSet& batch) = 0;
     // After Filter: a nonzero byte for each row of the batch it keeps.
@@ -98,7 +99,7 @@ public:
 // Runs `filter` over the whole of `batch`; a batch it keeps no row of is released and
 // left empty.
 inline void FilterBatch(TRowSet& batch, IScanFilter& filter) {
-    if (!filter.Begin(static_cast<size_t>(batch.RowCount))) {
+    if (!filter.Begin(static_cast<size_t>(batch.RowCount), batch.Selection)) {
         return;
     }
     if (filter.Filter(batch) == 0) {

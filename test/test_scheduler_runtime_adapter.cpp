@@ -167,7 +167,7 @@ TFilteredBatch FilterKeys(TScanFilter& filter, std::vector<int64_t> first, std::
 {
     const auto rows = static_cast<int64_t>(first.size());
     TFilteredBatch result;
-    result.Filtered = filter.Begin(static_cast<size_t>(rows));
+    result.Filtered = filter.Begin(static_cast<size_t>(rows), selection);
     if (!result.Filtered) {
         return result;
     }
@@ -283,6 +283,14 @@ TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStages) {
     const auto dropped = FilterKeys(filter, odd, second);
     ASSERT_TRUE(dropped.Filtered);
     EXPECT_EQ(dropped.Kept, falsePositives);
+
+    // A filter not published yet passes a batch on and counts its selected rows.
+    auto unpublished = std::make_shared<TRuntimeFilter>(Context_);
+    TScanFilter passing(1);
+    passing.Bind(0, KeyStage(unpublished, 0), consumer);
+    EXPECT_FALSE(FilterKeys(passing, first, second, half.data()).Filtered);
+    EXPECT_EQ(unpublished->StatsSnapshot().ProbeRows, static_cast<uint64_t>(rows / 2));
+    EXPECT_EQ(unpublished->StatsSnapshot().SkippedProbeRows, static_cast<uint64_t>(rows / 2));
 }
 
 // A scan that probes the filters of two joins waits on the build lanes of both, which finish
