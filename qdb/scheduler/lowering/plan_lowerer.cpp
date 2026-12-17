@@ -158,6 +158,9 @@ struct TCodeUse {
     // The columns decoded before any row is dropped: their scans read them as strings,
     // which is cheaper than codes decoded in full. A filter or a limit clears it.
     std::unordered_set<std::string> Dense;
+    // The columns an aggregate sink only sums: the project before it in its pipeline may
+    // hand them on in i64 (PlanProjectStage). No other step passes it on.
+    std::unordered_set<std::string> Summed;
 };
 
 bool HasDictString(const NQumir::NAst::TTypePtr& type) {
@@ -973,7 +976,7 @@ public:
             TStageDiagnosticsScope diagnosticsScope(Diagnostics_, StageLabel("project", stageId));
             auto planned = PlanProjectStage(
                 *Types_, *project, RowStruct(pipeline.OutputType), *Annotation_, RuntimeContext_.get(),
-                /*decodeCodes=*/false);
+                /*decodeCodes=*/false, codes.Summed);
             pipeline.OutputType = planned.OutputType;
             pipeline.Steps.push_back({
                 .Kind = EPipelineStepKind::Project,
@@ -2609,10 +2612,18 @@ private:
 
     // An aggregate reads codes on a one-to-one input; it hashes its keys.
     static TCodeUse AggregateInputCodes(const TAggregateOperator& aggregate) {
-        return {
+        TCodeUse use{
             .Accept = true,
             .Hashed = {aggregate.GroupKeys().begin(), aggregate.GroupKeys().end()},
         };
+        std::unordered_set<std::string> other = use.Hashed;
+        for (const auto& agg : aggregate.Aggs()) {
+            if (auto ident = NQumir::NAst::TMaybeNode<NQumir::NAst::TIdentExpr>(agg.Arg)) {
+                (agg.Func == "sum" ? use.Summed : other).insert(ident.Cast()->Name);
+            }
+        }
+        std::erase_if(use.Summed, [&](const std::string& name) { return other.contains(name); });
+        return use;
     }
 
     TLoweredOutput LowerAggregate(

@@ -843,20 +843,71 @@ TProjectColumnPlan BuildProjectColumnPlan(
     return plan;
 }
 
+namespace {
+
+// A computed DECIMAL stored in i128 that the consumer only sums, and whose value the ranges
+// of its inputs bound in i64, goes into an i64 buffer as DECIMAL(18, s): SUM takes it into
+// its i128 state as it takes any DECIMAL stored in i64, and its result type keeps only s.
+void NarrowSummedColumns(
+    NQumir::NAst::TTypeFactory& types,
+    TProjectColumnPlan& plan,
+    const NQumir::NAst::TStructType& inputType,
+    const NKernel::TAnnotationContext& annotation,
+    const TDecimalColumnRanges& ranges,
+    const std::unordered_set<std::string>& summed)
+{
+    using namespace NQumir::NAst;
+    // A struct projection fills several computed columns from one expression.
+    if (summed.empty() || plan.ComputedExprs.size() != plan.ComputedWidths.size()) {
+        return;
+    }
+    auto fields = static_cast<const TStructType*>(plan.OutputType)->Fields;
+    bool narrowed = false;
+    for (size_t i = 0; i < fields.size(); ++i) {
+        auto& [name, type] = fields[i];
+        const auto decimal = IsNullableType(type) ? std::nullopt : DecimalSpecOfValueType(type);
+        if (!plan.Columns[i].Computed || !summed.contains(name) || !decimal
+            || DecimalStorageOf(*decimal) == EDecimalStorage::I64)
+        {
+            continue;
+        }
+        const size_t k = static_cast<size_t>(plan.Columns[i].Index);
+        NKernel::TDecimalRanges probe{.Columns = ranges};
+        NKernel::ExpandKernelValue(types, plan.ComputedExprs[k], inputType, annotation, &probe);
+        if (!probe.Value
+            || std::max(DecimalRangeDigits(*probe.Value), decimal->Scale) > MaxDecimal64Precision)
+        {
+            continue;
+        }
+        type = MakeDecimalType(types, {.Precision = MaxDecimal64Precision, .Scale = decimal->Scale});
+        plan.ComputedExprs[k] = NQumir::MakeIntrusive<TCastExpr>(NQumir::TLocation{}, plan.ComputedExprs[k], type);
+        plan.ComputedJitTypes[k] = ProjectJitType(types, type);
+        plan.ComputedWidths[k] = ProjectColumnWidth(type);
+        narrowed = true;
+    }
+    if (narrowed) {
+        plan.OutputType = types.MakeStruct(std::move(fields));
+    }
+}
+
+} // namespace
+
 TProjectStagePlan PlanProjectStage(
     NQumir::NAst::TTypeFactory& types,
     TProjectOperator& project,
     const NQumir::NAst::TStructType& inputType,
     const NKernel::TAnnotationContext& annotation,
     TRuntimeContext* runtimeContext,
-    bool decodeCodes)
+    bool decodeCodes,
+    const std::unordered_set<std::string>& summed)
 {
     auto plan = BuildProjectColumnPlan(types, project, inputType, annotation, decodeCodes);
+    const auto ranges = DecimalInputRanges(project.Input());
+    NarrowSummedColumns(types, plan, inputType, annotation, ranges, summed);
     // A project without computed columns still runs the step: it only passes the
     // columns on.
     auto spec = NKernel::BuildProjectKernelSpec(
-        types, annotation, inputType, plan.ComputedExprs, plan.ComputedJitTypes, runtimeContext,
-        DecimalInputRanges(project.Input()));
+        types, annotation, inputType, plan.ComputedExprs, plan.ComputedJitTypes, runtimeContext, ranges);
     TProjectStagePlan stage;
     stage.OutputType = std::move(plan.OutputType);
     stage.Plan = {

@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace NQdb {
@@ -222,13 +223,15 @@ TFilterStagePlan PlanFilterStage(
     const NKernel::TAnnotationContext& annotation,
     TRuntimeContext* runtimeContext);
 
+// The output columns of `summed` are ones the consumer only sums, in the same kernel.
 TProjectStagePlan PlanProjectStage(
     NQumir::NAst::TTypeFactory& types,
     TProjectOperator& project,
     const NQumir::NAst::TStructType& inputType,
     const NKernel::TAnnotationContext& annotation,
     TRuntimeContext* runtimeContext,
-    bool decodeCodes);
+    bool decodeCodes,
+    const std::unordered_set<std::string>& summed = {});
 
 // The project that decodes the DictString columns of `inputType` into dense strings,
 // views of their entries that the project copies, and passes the other columns through.

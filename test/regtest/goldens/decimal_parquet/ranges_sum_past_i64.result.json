@@ -1,0 +1,6 @@
+{
+  "schema": "<struct (s <named Nullable [<named DECIMAL [38 0]>]>)>",
+  "rows": [
+    ["9999999980000000010"]
+  ]
+}
