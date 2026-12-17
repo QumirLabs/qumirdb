@@ -563,6 +563,12 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
             int32_t size = 0;
             const int64_t levels = typed.ReadBatchWithDictionary(
                 batch, defLevels, nullptr, codes + row, valuesRead, &entries, &size);
+            // A corrupt file can index past its dictionary; the codes must not outrun the entries.
+            for (int64_t i = 0; i < *valuesRead; ++i) {
+                if (static_cast<uint32_t>(codes[row + i]) >= static_cast<uint32_t>(size)) {
+                    throw NQumir::TError("parquet column scan: a dictionary index is out of range");
+                }
+            }
             if (!ChunkDictionary_) {
                 // The page of the dictionary belongs to the reader: it is copied once per chunk.
                 ChunkDictionary_ = CopyChunkDictionary({entries, static_cast<size_t>(size)}, keepHashes);
