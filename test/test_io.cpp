@@ -22,7 +22,9 @@
 #include <cstddef>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -1386,6 +1388,55 @@ TEST(IOTest, ScansInternTheirChunksConcurrently) {
     ASSERT_EQ(distinctCodes.size(), byString.size());
     EXPECT_EQ(*distinctCodes.begin(), 0);
     EXPECT_EQ(*distinctCodes.rbegin(), static_cast<int32_t>(byString.size()) - 1);
+}
+
+// A dictionary page whose header claims no values leaves every index of its data pages past
+// the dictionary: the scan refuses the chunk, as Arrow's decoder does, instead of reading zeros.
+TEST(IOTest, ScanRefusesIndicesPastAnEmptyDictionary) {
+    constexpr int64_t rows = 1000;
+    const std::string path = "/tmp/test_io_qdb_empty_dictionary.parquet";
+    {
+        arrow::Int64Builder numbers;
+        arrow::StringBuilder strings;
+        for (int64_t row = 0; row < rows; ++row) {
+            ASSERT_TRUE(numbers.Append(7).ok());
+            ASSERT_TRUE(strings.Append("same").ok());
+        }
+        auto schema = arrow::schema({
+            arrow::field("n", arrow::int64(), false),
+            arrow::field("s", arrow::utf8(), false),
+        });
+        auto table = arrow::Table::Make(schema, {numbers.Finish().ValueOrDie(), strings.Finish().ValueOrDie()});
+        auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+        ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, rows).ok());
+        ASSERT_TRUE(output->Close().ok());
+    }
+    // Both dictionary pages get num_values 0: in Thrift's compact protocol, PageHeader field 7
+    // (0x4c after field 3) opens the DictionaryPageHeader, whose field 1 is num_values (0x15),
+    // the zigzag varint 0x02 of 1.
+    std::string bytes;
+    {
+        std::ifstream in(path, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    auto metadata = parquet::ParquetFileReader::OpenFile(path)->metadata();
+    for (int column = 0; column < 2; ++column) {
+        auto chunk = metadata->RowGroup(0)->ColumnChunk(column);
+        ASSERT_TRUE(chunk->has_dictionary_page()) << column;
+        const auto offset = static_cast<size_t>(chunk->dictionary_page_offset());
+        const auto found = bytes.find(std::string("\x4c\x15\x02", 3), offset);
+        ASSERT_LT(found, offset + 16) << column;
+        bytes[found + 2] = '\0';
+    }
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    NQdb::TParquetFile file(path);
+    TRowSet rowSet{};
+    // The numbers are read as indices into their dictionary; the strings by Arrow's decoder.
+    EXPECT_THROW(file.MakeSource(std::nullopt, TColumnNames{"n"})->Next(rowSet), std::runtime_error);
+    EXPECT_THROW(file.MakeSource(std::nullopt, TColumnNames{"s"})->Next(rowSet), std::exception);
 }
 
 // A column whose chunks are all dictionary-encoded comes as int32 codes into the dictionary

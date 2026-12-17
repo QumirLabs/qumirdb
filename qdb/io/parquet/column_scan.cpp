@@ -234,6 +234,7 @@ void ReadRows(
     constexpr bool direct = std::is_same_v<TValue, TStorage>;
     std::vector<TValue> chunk(direct ? 0 : ChunkRows);
     std::vector<int32_t> indices;
+    int32_t dictionarySize = 0;
     bool indexed = false;
     auto valuesAt = [&](int64_t row) -> TValue* {
         if constexpr (direct) {
@@ -252,16 +253,16 @@ void ReadRows(
         }
         indices.resize(ChunkRows);
         const TValue* entries = nullptr;
-        int32_t size = 0;
         const int64_t levels = static_cast<parquet::TypedColumnReader<TDType>&>(column).ReadBatchWithDictionary(
-            batch, defLevels, nullptr, indices.data(), valuesRead, &entries, &size);
+            batch, defLevels, nullptr, indices.data(), valuesRead, &entries, &dictionarySize);
         if (!dictionary->Entries) {
-            // At least one entry, the zero that a NULL row or a dropped one stores.
-            const int64_t count = std::max<int64_t>(size, 1);
+            // At least one entry: slot 0, which a NULL row or a dropped one loads before it
+            // stores zero. The indices are checked against the dictionary, not this.
+            const int64_t count = std::max<int64_t>(dictionarySize, 1);
             dictionary->Entries = Allocate(count * static_cast<int64_t>(sizeof(TStorage)), dictionary->MemoryPool);
             auto* decoded = reinterpret_cast<TStorage*>(dictionary->Entries->mutable_data());
             decoded[0] = TStorage{0};
-            for (int32_t i = 0; i < size; ++i) {
+            for (int32_t i = 0; i < dictionarySize; ++i) {
                 decoded[i] = static_cast<TStorage>(decode(entries[i]));
             }
         }
@@ -272,8 +273,7 @@ void ReadRows(
             TStorage* target = out + row;
             if (indexed) {
                 StoreIndexed(
-                    reinterpret_cast<const TStorage*>(dictionary->Entries->data()),
-                    dictionary->Entries->size() / static_cast<int64_t>(sizeof(TStorage)),
+                    reinterpret_cast<const TStorage*>(dictionary->Entries->data()), dictionarySize,
                     indices.data(), valuesRead, levels, defLevels, maxDef,
                     dictionary->Selection ? dictionary->Selection + row : nullptr, target);
                 return;
