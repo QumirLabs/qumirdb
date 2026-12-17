@@ -913,10 +913,6 @@ TEST(IOTest, ScanDecimalColumnsInTheirStorage) {
     }
 }
 
-// Every physical type of a decimal, PLAIN and dictionary encoded, REQUIRED and with NULLs,
-// read through many pages, page-sized and chunk-sized reads, and row groups in one batch.
-// Fixed-length values are sign-extended to their length, BYTE_ARRAY values come in minimal,
-// sign-padded and empty (zero) forms. A dictionary chunk has several pages and falls back to PLAIN.
 // A DECIMAL in a FIXED_LEN_BYTE_ARRAY wider than the 16 bytes of its storage is refused by
 // name, not read as NULLs.
 TEST(IOTest, ScanRefusesADecimalWiderThanItsStorage) {
@@ -939,9 +935,18 @@ TEST(IOTest, ScanRefusesADecimalWiderThanItsStorage) {
         ASSERT_TRUE(output->Close().ok());
     }
     NQdb::TParquetFile file(path);
-    EXPECT_THROW(file.MakeSource(std::nullopt, TColumnNames{"d"}), NQumir::TError);
+    try {
+        const auto source = file.MakeSource(std::nullopt, TColumnNames{"d"});
+        FAIL() << "the scan read the wide DECIMAL";
+    } catch (const NQumir::TError& error) {
+        EXPECT_NE(std::string(error.what()).find("'d'"), std::string::npos) << error.what();
+    }
 }
 
+// Every physical type of a decimal, PLAIN and dictionary encoded, REQUIRED and with NULLs,
+// read through many pages, page-sized and chunk-sized reads, and row groups in one batch.
+// Fixed-length values are sign-extended to their length, BYTE_ARRAY values come in minimal,
+// sign-padded and empty (zero) forms. A dictionary chunk has several pages and falls back to PLAIN.
 TEST(IOTest, ScanDecimalPagesOfEveryPhysicalType) {
     struct TCase {
         parquet::Type::type Physical;
