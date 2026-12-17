@@ -391,6 +391,12 @@ void TRuntimeFilter::BuildPublishedData() {
 
 void TRuntimeFilter::Publish() {
     BuildPublishedData();
+    // The probe reads the word of every row, unselected ones too, whatever its
+    // hash; that stays in bounds for a power of two of at least 8 words.
+    const size_t words = Data_.Words.size();
+    if (words != 0 && (words < 8 || !std::has_single_bit(words))) {
+        throw std::logic_error("runtime filter words are not a power of two of at least 8");
+    }
     std::vector<TRuntimeFilterPartial>().swap(Partials_);
     if (ExecutionStart_ != std::chrono::steady_clock::time_point{}) {
         Data_.Stats.ReadyLatencyMs = std::chrono::duration<double, std::milli>(

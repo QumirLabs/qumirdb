@@ -188,6 +188,8 @@ public:
     // through unchanged. rows counts only rows in the incoming selection.
     virtual bool BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const;
     // Requires a successful BeginBatch. Returns the number of accepted rows.
+    // The hashes of unselected rows may hold any bits: they are read, but they
+    // never decide an output.
     virtual size_t MayContainBatch(
         std::span<const uint64_t> hashes,
         std::span<uint8_t> output,
