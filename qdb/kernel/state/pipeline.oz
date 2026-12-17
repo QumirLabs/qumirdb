@@ -241,12 +241,9 @@
 
   ;; A buffer of `bytes` for the rows of a view: owned by the output in batch
   ;; mode (owned is not null), else the caller keeps it.
-  (fun qdb_pipeline_alloc ((var bytes i64) (var owned <ptr OwnedBuffers>) (var zeroed bool)) -> <ptr i8>
+  (fun qdb_pipeline_alloc ((var bytes i64) (var owned <ptr OwnedBuffers>)) -> <ptr i8>
     (block
-      (var buffer = (cast 0 <ptr i8>))
-      (if zeroed
-        (block (= buffer (call qdb_alloc_zeroed bytes)))
-        (block (= buffer (call qdb_alloc bytes))))
+      (var buffer = (call qdb_alloc bytes))
       (if (!= (cast owned i64) 0)
         (block (call qdb_owned_add owned buffer)))
       (return buffer)))
@@ -264,7 +261,7 @@
       (var batch = (!= (cast owned i64) 0))
       (var selection = (field filter Selection))
       (if batch
-        (block (= selection (cast (call qdb_pipeline_alloc n owned #f) <ptr u8>))))
+        (block (= selection (cast (call qdb_pipeline_alloc n owned) <ptr u8>))))
       (if (&& (! batch) (== (cast selection i64) 0))
         (block
           (= selection (cast (call qdb_alloc capacity) <ptr u8>))
@@ -277,7 +274,7 @@
           (var narrowed = (field filter Columns))
           (var column_bytes = (* (+ kept 1) (call builtin::sizeof (cast 0 <ptr TColumn>))))
           (if batch
-            (block (= narrowed (cast (call qdb_pipeline_alloc column_bytes owned #f) <ptr TColumn>))))
+            (block (= narrowed (cast (call qdb_pipeline_alloc column_bytes owned) <ptr TColumn>))))
           (if (&& (! batch) (== (cast narrowed i64) 0))
             (block
               (= narrowed (cast (call qdb_alloc column_bytes) <ptr TColumn>))
@@ -326,18 +323,20 @@
       (while (< k computed_count)
         (block
           (var string = (!= (& (index flags k) 1) 0))
-          (var data = (call qdb_alloc_zeroed (* rows (index widths k))))
+          ;; The slot and mask bit of a row the selection drops hold undefined
+          ;; bits, which no consumer reads (TRowSet::Selection).
+          (var data = (call qdb_alloc (* rows (index widths k))))
           (if (&& batch (! string))
             (block (call qdb_owned_add owned data)))
           (= out [k] (cast data <ptr u8>))
           (if (!= (& (index flags k) 2) 0)
             (block
               (= out [(+ computed_count k)]
-                (cast (call qdb_pipeline_alloc (call qdb_mask_bytes rows) owned #t) <ptr u8>))))
+                (cast (call qdb_pipeline_alloc (call qdb_mask_bytes rows) owned) <ptr u8>))))
           (if string
             (block
               (= out [(+ (* computed_count 2) k)]
-                (cast (call qdb_pipeline_alloc (* (+ rows 1) 8) owned #f) <ptr u8>))))
+                (cast (call qdb_pipeline_alloc (* (+ rows 1) 8) owned) <ptr u8>))))
           (= k (+ k 1))))
       (if (! batch)
         (block
@@ -378,7 +377,7 @@
       (var at = (+ (* computed_count 3) k))
       (var bytes = (cast 0 <ptr u8>))
       (if (!= (cast owned i64) 0)
-        (block (= bytes (cast (call qdb_pipeline_alloc (+ total 1) owned #f) <ptr u8>)))
+        (block (= bytes (cast (call qdb_pipeline_alloc (+ total 1) owned) <ptr u8>)))
         (block
           (var capacities = (field project Bytes))
           (= bytes (index out at))
@@ -470,7 +469,7 @@
         (block
           (= out_columns
             (cast (call qdb_pipeline_alloc
-                    (* (+ column_count 1) (call builtin::sizeof (cast 0 <ptr TColumn>))) owned #f)
+                    (* (+ column_count 1) (call builtin::sizeof (cast 0 <ptr TColumn>))) owned)
                   <ptr TColumn>))))
       (var input_columns = (field view Columns))
       (var i = 0)
@@ -614,7 +613,7 @@
               (var base32 = (index offsets32 0))
               (if (!= base32 (: 0 i32))
                 (block
-                  (var rebased32 = (cast (call qdb_pipeline_alloc (* (+ rows 1) 4) owned #f) <ptr i32>))
+                  (var rebased32 = (cast (call qdb_pipeline_alloc (* (+ rows 1) 4) owned) <ptr i32>))
                   (var r32 = 0)
                   (while (<= r32 rows)
                     (block
@@ -628,7 +627,7 @@
               (var base = (index offsets 0))
               (if (!= base 0)
                 (block
-                  (var rebased = (cast (call qdb_pipeline_alloc (* (+ rows 1) 8) owned #f) <ptr i64>))
+                  (var rebased = (cast (call qdb_pipeline_alloc (* (+ rows 1) 8) owned) <ptr i64>))
                   (var r = 0)
                   (while (<= r rows)
                     (block
@@ -664,7 +663,7 @@
           ;; The view's columns are the pipeline's: the output gets its own copy.
           (var count = (field state InputColumns))
           (var column_bytes = (* (+ count 1) (call builtin::sizeof (cast 0 <ptr TColumn>))))
-          (var copy = (cast (call qdb_pipeline_alloc column_bytes owned #f) <ptr TColumn>))
+          (var copy = (cast (call qdb_pipeline_alloc column_bytes owned) <ptr TColumn>))
           (var source = (field state ViewColumns))
           (var c = 0)
           (while (< c count)

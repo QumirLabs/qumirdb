@@ -278,7 +278,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // A pipeline rebases the string offsets of the rows it hands through mid-batch.
 // A project step evaluates only the selected rows; its words lose the selected-only flag,
 // and the filter entry returns the rows it keeps.
-constexpr const char* KernelLibVersion = "101";
+// The project step leaves the slots of dropped rows unset instead of zeroed.
+constexpr const char* KernelLibVersion = "102";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

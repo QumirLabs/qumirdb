@@ -54,7 +54,10 @@ struct TRowSet {
     TColumn* Columns;
     int64_t ColumnCount;
     int64_t RowCount;
-    uint8_t* Selection; // nullptr = all rows selected; Selection[i]==0 skips row i
+    // nullptr = all rows selected; Selection[i]==0 skips row i. A skipped row's
+    // fixed-width slot and mask bit hold undefined bits, its string is empty, and
+    // no hash or key comparison reads it.
+    uint8_t* Selection;
     // nullptr = not precomputed; otherwise Hash[i] is a shuffle-consistent
     // rh_hash of row i's key for every selected row. The slot of an unselected
     // row holds no hash and must not be read.
