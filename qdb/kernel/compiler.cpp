@@ -283,7 +283,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // qdb_dict_code, string_ops.oz the DictKey qdb_string_hash.
 // qumirdb.oz gains qdb_dict_byte.
 // A pipeline step fills its dictionary tables once per input batch (Prepare, Tables).
-constexpr const char* KernelLibVersion = "105";
+// runtime_filter.oz: one register-blocked Bloom filter; rf_exact_* and the vector probe go.
+constexpr const char* KernelLibVersion = "106";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

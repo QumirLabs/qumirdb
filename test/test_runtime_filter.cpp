@@ -6,6 +6,7 @@
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/kernel/compiler.h>
+#include <qdb/kernel/execution_context.h>
 #include <qdb/kernel/finalize.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
@@ -113,6 +114,24 @@ void ExpectSamePartial(const TRuntimeFilterPartial& actual, const TRuntimeFilter
     EXPECT_EQ(actual.BuildRows, expected.BuildRows);
 }
 
+// The hash the join gives a NOT NULL BIGINT key 0. The struct hash of the key
+// adds 0x9e3779b97f4a7c15 to the field hash, so it is not 0.
+uint64_t JoinHashOfKeyZero() {
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
+    auto& types = TestTypes();
+    const auto& leftType = *types.MakeStruct({{"lk", types.MakeInteger(NQumir::NAst::TIntegerType::I64)}});
+    const auto& rightType = *types.MakeStruct({{"rk", types.MakeInteger(NQumir::NAst::TIntegerType::I64)}});
+    auto kernels = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()})
+        .CompileJoinHash(NKernel::BuildJoinKernelSpec(types, leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner));
+    int64_t key = 0;
+    TColumn column{.Data = reinterpret_cast<char*>(&key)};
+    TRowSet batch{.Columns = &column, .ColumnCount = 1, .RowCount = 1, .RefCount = 1};
+    uint64_t hash = 0;
+    EXPECT_TRUE(kernels.Right(&batch, &hash));
+    return hash;
+}
+
 class RuntimeFilter : public NTest::TRuntimeFilterTest {
 protected:
     // A lane with a Bloom filter of its own.
@@ -174,7 +193,7 @@ TEST_F(RuntimeFilter, NeverRejectsAKeyItWasGiven) {
 }
 
 TEST_F(RuntimeFilter, HandlesZeroHash) {
-    // 0 and 8 share a home slot in the smallest table, so one is displaced.
+    // Hash 0 mixes to 0, whose six bits are all bit 0 of word 0.
     for (const auto& keys : {std::vector<uint64_t>{0, 7}, std::vector<uint64_t>{8, 0}}) {
         TRuntimeFilter filter(Context_);
         PublishKeys(filter, keys);
@@ -183,6 +202,27 @@ TEST_F(RuntimeFilter, HandlesZeroHash) {
         EXPECT_EQ(Flags(ProbeRuntimeFilter(filter, probes)),
             (std::vector<bool>{true, true, false, false}));
     }
+}
+
+// Key 0 takes six bits like any key, so filters without it reject it about as
+// often as a random hash.
+TEST_F(RuntimeFilter, RejectsKeyZeroLikeAnyKey) {
+    const uint64_t zero = JoinHashOfKeyZero();
+    size_t distinctPassed = 0;
+    size_t bloomPassed = 0;
+    for (uint64_t build = 0; build < 300; ++build) {
+        const auto keys = Hashes(1000, build + 1000);
+        TRuntimeFilter distinct(Context_);
+        PublishKeys(distinct, keys);
+        distinctPassed += RuntimeFilterMayContain(distinct, zero);
+        TRuntimeFilter bloom(Context_, /*maxKeys=*/8, /*bloomBytes=*/2048);
+        PublishKeys(bloom, keys);
+        ASSERT_TRUE(bloom.UsesBloom());
+        bloomPassed += RuntimeFilterMayContain(bloom, zero);
+    }
+    // A random hash passes about 0.04% and 0.4% of these filters.
+    EXPECT_LE(distinctPassed, 2u);
+    EXPECT_LE(bloomPassed, 6u);
 }
 
 TEST_F(RuntimeFilter, RegistersProbeStatesFromConcurrentLanes) {
@@ -210,12 +250,13 @@ TEST_F(RuntimeFilter, RegistersProbeStatesFromConcurrentLanes) {
     EXPECT_EQ(filter.StatsSnapshot().ProbeRows, Lanes * StatesPerLane);
 }
 
-TEST_F(RuntimeFilter, ExactFilterMatchesTheKeySet) {
-    // A power-of-two key count must still leave empty slots in the table.
+// The filter of the distinct hashes keeps every key and, at 32 to 64 bits a
+// key, about 0.04% of the other hashes at most.
+TEST_F(RuntimeFilter, DistinctKeyFilterKeepsTheKeySet) {
     for (size_t count : {size_t{0}, size_t{1}, size_t{8}, size_t{200}, size_t{4096}, size_t{5000}}) {
         auto keys = Hashes(count, count + 21);
         const std::unordered_set<uint64_t> expected(keys.begin(), keys.end());
-        auto probes = Hashes(10000, count + 22);
+        auto probes = Hashes(100000, count + 22);
         probes.insert(probes.end(), keys.begin(), keys.end());
         probes.push_back(0);
 
@@ -232,17 +273,26 @@ TEST_F(RuntimeFilter, ExactFilterMatchesTheKeySet) {
             auto state = filter.CreateProbeState();
             const size_t kept = ProbeBatch(filter, *state, probes, output, selection);
             EXPECT_EQ(Kept(output), kept);
+            size_t others = 0;
+            size_t falsePositives = 0;
             for (size_t i = 0; i < probes.size(); ++i) {
                 const bool selected = selection.empty() || selection[i];
-                ASSERT_EQ(output[i] != 0, selected && expected.contains(probes[i]))
-                    << count << " " << i;
+                if (!selected) {
+                    ASSERT_EQ(output[i], 0) << count << " " << i;
+                } else if (expected.contains(probes[i])) {
+                    ASSERT_NE(output[i], 0) << count << " " << i;
+                } else {
+                    ++others;
+                    falsePositives += output[i] != 0;
+                }
             }
+            EXPECT_LE(falsePositives * 1000, others) << count;
         }
     }
 }
 
-// Large batches take the vector probe, small ones the scalar probe. The whole
-// batch sizes cover every tail length, with and without a packed selection.
+// A batch gets the answers of its rows whatever the batch boundaries, with and
+// without a selection.
 TEST_F(RuntimeFilter, BloomAnswersDoNotDependOnBatchSize) {
     TRuntimeFilter filter(Context_, /*maxKeys=*/8, /*bloomBytes=*/2048);
     auto keys = Hashes(2000, 24);
@@ -531,20 +581,20 @@ TEST_F(RuntimeFilter, BuilderResultDoesNotDependOnBatchBoundaries) {
 }
 
 // Fragments from different producers merge by OR, so the bit positions are
-// part of the partial's format.
+// part of the partial's format. Hash 0 mixes to 0 and sets bit 0 of word 0.
 TEST_F(RuntimeFilter, BloomLayoutIsStable) {
     const std::vector<uint64_t> keys = {0, 1, 2, 0xfedcba9876543210ULL};
     const auto partial = BuildPartial(/*maxKeys=*/0, /*bloomBytes=*/128, keys, keys.size());
     EXPECT_TRUE(partial.ExactSetOverflowed);
     EXPECT_EQ(BloomWords(partial), (std::vector<uint64_t>{
-        0x0000800000004000ULL, 0x0000000000402000ULL,
-        0x0000000020800000ULL, 0x0800000010000000ULL,
-        0x0200000040000000ULL, 0x0020010000000000ULL,
-        0x0000000101000000ULL, 0x0000000400800000ULL,
-        0x0000000100020000ULL, 0x0000100000000200ULL,
-        0x000000a000000000ULL, 0x0000000008800000ULL,
-        0x0080000000000040ULL, 0x0002000080000000ULL,
-        0x0000000002000002ULL, 0x0000011000000000ULL,
+        0x0000000000000001ULL, 0x0000000000000000ULL,
+        0x0000000000000000ULL, 0x0000000000000000ULL,
+        0x0000000000000000ULL, 0x0011002000810004ULL,
+        0x0000000000000000ULL, 0x0000000000000000ULL,
+        0x0000000000000000ULL, 0x0000000000000000ULL,
+        0x0000000000000000ULL, 0x0000000000000000ULL,
+        0x0000000000000000ULL, 0x0402000010040400ULL,
+        0x0200800200004900ULL, 0x0000000000000000ULL,
     }));
 }
 

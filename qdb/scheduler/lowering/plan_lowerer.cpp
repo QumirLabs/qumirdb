@@ -230,8 +230,8 @@ std::unordered_set<const TSourceOperator*> SourcesFeedingJoins(
     return sources;
 }
 
-// Twelve bits per key keep false positives of the blocked Bloom near 0.4%;
-// rounding up to a power of two gives 12 to 24 bits.
+// Twelve bits per key keep false positives of the register-blocked Bloom near 1%;
+// rounding up to a power of two gives 12 to 24 bits, 1% to 0.1%.
 constexpr size_t RuntimeBloomBitsPerRow = 12;
 // A process keeps one filter for all its build lanes and sends it to every
 // other process that probes it. 64 MiB keeps 12 bits per row up to 44M rows.

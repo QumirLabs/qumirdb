@@ -368,8 +368,8 @@ exchange of the join, so the join can still keep the partitions of its inputs.
 It asks an `IRuntimeFilterBindingFactory` for separate producer and probe endpoints.
 The default local factory binds both to one `TRuntimeFilter`. A producer hands
 off a `TRuntimeFilterPartial` with its exact hashes. Exact sets are used up to
-16K distinct hashes; a larger contribution goes to the filter's Bloom filter of
-64-byte blocks, one per process that all its build lanes share. Partials
+16K distinct hashes; a larger contribution goes to the filter's Bloom filter,
+one per process that all its build lanes share. Partials
 merge into one partial that stands for all their producers, and a filter
 publishes once its partials cover every producer. Consumer tasks wait for
 publication before reading rows. When a split puts build lanes and consumers in
@@ -387,16 +387,27 @@ set only up to the first distinct one over the exact limit; then every hash
 goes to the Bloom filter. That is one pass over the hashes instead of the eight
 scatter passes of a radix sort, in memory bounded by the limit (a set of at
 most 2 x (limit + 1) slots, 576 KiB) instead of 24 bytes per received hash.
-Bloom sizes are powers of two so both scalar and vector probes use a block mask
-instead of division.
+Up to the limit the published filter is a Bloom filter of the distinct hashes,
+sized from their count; over it, the shared Bloom.
+
+Every published filter is a register-blocked Bloom filter (Lang, Neumann,
+Kemper, Boncz, "Performance-Optimal Filtering: Bloom Overtakes Cuckoo at High
+Throughput", PVLDB 12(5), 2019, [doi](https://doi.org/10.14778/3303753.3303757)):
+a key sets six bits of one 64-bit word, chosen by the top bits of its mixed
+hash. A probe is one load and one compare per row, with no branch on the data,
+so its cost does not depend on the filter's contents. A filter built from the
+distinct hashes spends 32 to 64 bits on a key, about 0.04% false positives at
+most, and at the limit it fits in 64 KiB. Like any hash filter it may pass a
+row whose key it was not given, never the other way round, so a join still
+decides every match.
 
 Lanes never keep copies of the Bloom filter: a process has one per filter,
 sized by the build estimate and not by the number of build lanes. oz-lang has
-no atomic operations, so lanes queue their hashes by stripe, a range of blocks,
+no atomic operations, so lanes queue their hashes by stripe, a range of words,
 and insert them under the stripe's lock. In a distributed query each fragment
 sends a copy of its process's Bloom to every fragment that probes the filter.
 
-Each probe task owns its counters, selection scratch buffers, and weak-Bloom
+Each probe task owns its counters and weak-Bloom
 pause policy. Worker migration does not move this state between tasks. Aggregate
 instrumentation snapshots are read only after execution stops. Before allocating
 a mask or computing filter hashes, a task checks whether the filter is ready and active.
@@ -405,8 +416,8 @@ source rowset's lifetime through shuffle views; materialized shuffle batches
 gather their existing hashes alongside the columns.
 
 Every operation on filter contents runs in the `runtime-filter` kernel
-(`qdb/kernel/join/runtime_filter.oz`): key accumulation and deduplication, the
-exact table, Bloom insertion, merging and probing. It compiles with the query
+(`qdb/kernel/join/runtime_filter.oz`): key accumulation and deduplication,
+Bloom insertion, merging and probing. It compiles with the query
 kernels when the first join with a filter is lowered. The query's
 `TRuntimeContext` holds it and is passed to the binding factory, so a filter
 cannot be created without it.
@@ -418,9 +429,7 @@ state structs that point to storage provided by C++. `rf_build` returns early
 when it needs C++, for storage such as the queues on overflow or for the
 insertion of a full queue, and continues from the same row.
 `TRuntimeFilter` keeps the buffers, producer completion, publication, counters
-and the pause policy. Bloom probes of fewer than 8192 selected rows are scalar;
-larger batches use the vector probe, which first packs the selected hashes so
-that every vector lane carries a live row.
+and the pause policy.
 
 `AttachRuntimeFilters` estimates how many probe rows the filter can reject from
 the build and probe key NDVs. It compares saved shuffle and join work with the

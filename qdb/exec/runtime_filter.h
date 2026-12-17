@@ -164,8 +164,6 @@ struct alignas(64) TRuntimeFilterProbeState {
     size_t SampleBatches = 0;
     size_t PauseBatches = 0;
     size_t PauseMultiplier = 0;
-    std::vector<uint64_t> SelectedHashes;
-    std::vector<uint8_t> SelectedOutput;
 
     void RecordBloomBatch(size_t rows, size_t accepted);
 };
@@ -190,6 +188,8 @@ public:
     // through unchanged. rows counts only rows in the incoming selection.
     virtual bool BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const;
     // Requires a successful BeginBatch. Returns the number of accepted rows.
+    // The hashes of unselected rows may hold any bits: they are read, but they
+    // never decide an output.
     virtual size_t MayContainBatch(
         std::span<const uint64_t> hashes,
         std::span<uint8_t> output,
@@ -258,20 +258,19 @@ public:
     std::span<const TRuntimeFilterKeyRange> KeyRanges() const override;
 
     bool Ready() const override { return Ready_.load(std::memory_order_acquire); }
-    bool UsesBloom() const { return Ready() && Data_.Kind == EKind::Bloom; }
+    // Whether the filter came from the shared Bloom words rather than from the distinct hashes.
+    bool UsesBloom() const { return Ready() && Data_.FromBloom; }
     void StartExecutionClock();
     // Only while execution is quiescent; probe counters are task-local.
     TRuntimeFilterStats StatsSnapshot() const;
 
 private:
-    // Values are the kernel's filter kinds.
-    enum class EKind : int64_t { PassAll, Exact, Bloom };
     // Written by the last producer, immutable after Ready_ is published.
     struct TPublishedData {
-        EKind Kind = EKind::PassAll;
-        // The exact table or the Bloom words.
+        // The Bloom words; none passes every key.
         std::vector<uint64_t> Words;
-        // Valid even when Kind is PassAll: every producer contributed them.
+        bool FromBloom = false;
+        // Valid even without Words: every producer contributed them.
         std::vector<TRuntimeFilterKeyRange> KeyRanges;
         TRuntimeFilterStats Stats;
     };
