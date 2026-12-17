@@ -465,16 +465,18 @@ of that input on its own. This is their l-asscom property in Moerkotte, Fender
 and Eich, [On the Correct and Complete Enumeration of the Core Search Space
 (SIGMOD 2013)](https://doi.org/10.1145/2463676.2465314). Let s be the estimated
 share of the input rows a join keeps and c the cost the join cost model charges
-it per row it reads. The stack runs in ascending rank (s - 1) / c, the order
-that minimizes the model's cost of the stack, by the adjacent sequence
-interchange argument of Ibaraki and Kameda, [On the Optimal Nesting Order for
-Computing N-Relational Joins (ACM TODS 9(3), 1984)](https://doi.org/10.1145/1270.1498),
-and Hellerstein and Stonebraker, [Predicate Migration (SIGMOD
-1993)](https://doi.org/10.1145/170035.170078). Ties keep the order of the query,
-and so does a stack with a join the model cannot cost: one with an input without
-an estimate, or a nested loop without keys, whose cost per row the model does not
-charge. The later joins probe, and build their runtime filters from, only the
-survivors of the earlier ones.
+it per row it reads. The stack runs in ascending rank (s - 1) / c. For
+independent shares this order minimizes the model's cost of the stack, by the
+adjacent sequence interchange argument of Ibaraki and Kameda, [On the Optimal
+Nesting Order for Computing N-Relational Joins (ACM TODS 9(3),
+1984)](https://doi.org/10.1145/1270.1498), and Hellerstein and Stonebraker,
+[Predicate Migration (SIGMOD 1993)](https://doi.org/10.1145/170035.170078). Ties
+keep the order of the query. A join the model cannot cost ends the stack: one
+whose build side has no estimate, or a nested loop without keys, whose cost per
+row the model does not charge. The joins above it are ordered as a stack over
+it, and the joins below it as a stack of their own; a stack over an input
+without an estimate keeps its order. The later joins probe, and build their
+runtime filters from, only the survivors of the earlier ones.
 
 ```sql
 SELECT id FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.id)

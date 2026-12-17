@@ -1,0 +1,12 @@
+project (id)
+└─ join left_semi [r.id = w.v] emit-filter 1 from left
+   ├─ join left_semi [r.id = s_1.k]
+   │  ├─ join left_semi residual (>= |s.v| |r.id|)
+   │  │  ├─ join left_anti [r.name = ts.k]
+   │  │  │  ├─ join left_semi [r.name = u.name]
+   │  │  │  │  ├─ source r AS r
+   │  │  │  │  └─ source u AS u
+   │  │  │  └─ source ts AS ts
+   │  │  └─ source s AS s
+   │  └─ source s AS s_1
+   └─ source w AS w use-filter 1 keys=[w.v]
