@@ -3332,9 +3332,168 @@ TExprPtr DictCall(const char* name, std::vector<TExprPtr> args, TLocation loc) {
     return NQumir::MakeIntrusive<TCallExpr>(loc, Ident(name, loc), std::move(args));
 }
 
+// What an operand of a dictionary-entry predicate depends on.
+enum class EEntryTerm {
+    Invalid,
+    Constant,
+    Entry,
+};
+
+// Classifies `e` as a part of a predicate over the entries of one DictString column
+// (#790): only total, NULL-strict operations, so that the predicate of a NULL row is
+// NULL and no entry that no row selects raises an error. `column` names the column.
+EEntryTerm EntryTerm(const TExprPtr& e, const TStructType& inputType, std::string& column) {
+    auto join = [](EEntryTerm a, EEntryTerm b) {
+        if (a == EEntryTerm::Invalid || b == EEntryTerm::Invalid) {
+            return EEntryTerm::Invalid;
+        }
+        return a == EEntryTerm::Entry || b == EEntryTerm::Entry ? EEntryTerm::Entry : EEntryTerm::Constant;
+    };
+    if (auto id = TMaybeNode<TIdentExpr>(e)) {
+        if (!IsDictStringColumn(e, inputType) || (!column.empty() && column != id.Cast()->Name)) {
+            return EEntryTerm::Invalid;
+        }
+        column = id.Cast()->Name;
+        return EEntryTerm::Entry;
+    }
+    if (TMaybeNode<TStringLiteralExpr>(e)) {
+        return EEntryTerm::Constant;
+    }
+    if (auto cast = TMaybeNode<TCastExpr>(e)) {
+        // The parser's view of a string literal; a cast of the column may fail.
+        return TMaybeNode<TStringLiteralExpr>(cast.Cast()->Operand) ? EEntryTerm::Constant : EEntryTerm::Invalid;
+    }
+    if (auto bin = TMaybeNode<TBinaryExpr>(e)) {
+        auto node = bin.Cast();
+        const auto left = EntryTerm(node->Left(), inputType, column);
+        const auto right = EntryTerm(node->Right(), inputType, column);
+        if (IsComparison(node->Operator)) {
+            return join(left, right);
+        }
+        // `c = 'a' OR TRUE` is not NULL for a NULL row: every operand reads the entry.
+        if (IsLogical(node->Operator) && left == EEntryTerm::Entry && right == EEntryTerm::Entry) {
+            return EEntryTerm::Entry;
+        }
+        return EEntryTerm::Invalid;
+    }
+    if (auto un = TMaybeNode<TUnaryExpr>(e)) {
+        const auto operand = EntryTerm(un.Cast()->Operand, inputType, column);
+        return un.Cast()->Operator == "!" && operand == EEntryTerm::Entry ? operand : EEntryTerm::Invalid;
+    }
+    auto call = TMaybeNode<TCallExpr>(e);
+    if (!call) {
+        return EEntryTerm::Invalid;
+    }
+    auto callee = TMaybeNode<TIdentExpr>(call.Cast()->Callee());
+    if (!callee) {
+        return EEntryTerm::Invalid;
+    }
+    const auto& name = callee.Cast()->Name;
+    const auto& args = call.Cast()->Args();
+    const bool like = name == "qdb_string_view_sql_like";
+    if (!like && name != "qdb_in_list" && !ArenaStringFunction(name)) {
+        return EEntryTerm::Invalid;
+    }
+    auto result = args.empty() ? EEntryTerm::Invalid : EEntryTerm::Constant;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const auto term = EntryTerm(args[i], inputType, column);
+        // A LIKE pattern and the items of an IN list are constants.
+        if (i > 0 && !ArenaStringFunction(name) && term != EEntryTerm::Constant) {
+            return EEntryTerm::Invalid;
+        }
+        result = join(result, term);
+    }
+    return result;
+}
+
+// The column of a boolean predicate over the entries of one DictString column, or none.
+std::optional<std::string> EntryPredicateColumn(const TExprPtr& e, const TStructType& inputType) {
+    bool boolean = false;
+    if (auto bin = TMaybeNode<TBinaryExpr>(e)) {
+        boolean = IsComparison(bin.Cast()->Operator) || IsLogical(bin.Cast()->Operator);
+    } else if (auto un = TMaybeNode<TUnaryExpr>(e)) {
+        boolean = un.Cast()->Operator == "!";
+    } else if (auto call = TMaybeNode<TCallExpr>(e)) {
+        auto callee = TMaybeNode<TIdentExpr>(call.Cast()->Callee());
+        boolean = callee && (callee.Cast()->Name == "qdb_string_view_sql_like" || callee.Cast()->Name == "qdb_in_list");
+    }
+    std::string column;
+    if (!boolean || EntryTerm(e, inputType, column) != EEntryTerm::Entry) {
+        return std::nullopt;
+    }
+    return column;
+}
+
+void RenameIdent(TExprPtr& e, const std::string& from, const std::string& to) {
+    if (auto id = TMaybeNode<TIdentExpr>(e)) {
+        if (id.Cast()->Name == from) {
+            e = Ident(to, e->Location);
+        }
+        return;
+    }
+    if (auto call = TMaybeNode<TCallExpr>(e)) {
+        for (auto& arg : call.Cast()->Args()) {
+            RenameIdent(arg, from, to);
+        }
+        return;
+    }
+    for (auto& child : e->MutableChildren()) {
+        if (child) {
+            RenameIdent(child, from, to);
+        }
+    }
+}
+
+// Moves the predicate `e` over the entries of `column` into a new dictionary table; false
+// when its expansion over a non-NULL entry is not a plain truth value.
+bool HoistEntryPredicate(
+    NQumir::NAst::TTypeFactory& types,
+    const TAnnotationContext& annotation,
+    TExprPtr& e,
+    const std::string& column,
+    std::vector<TDictTable>& tables)
+{
+    const auto index = std::to_string(tables.size());
+    TDictTable table{
+        .Name = "__dict_table_" + index + "__",
+        .Column = column,
+        .Entry = "__dict_entry_" + index + "__",
+    };
+    auto predicate = CloneExpr(e);
+    RenameIdent(predicate, column, table.Entry);
+    const auto* entryType = static_cast<const TStructType*>(
+        types.MakeStruct({{table.Entry, types.Make<TStringType>()}}));
+    auto [expanded, type] = ExpandKernelExpr(types, predicate, *entryType, annotation);
+    // LIKE is an i64 0 or 1.
+    if (!type || !(TMaybeType<TBoolType>(type) || MaybeIntegerType(type))) {
+        return false;
+    }
+    table.Predicate = std::move(expanded);
+    const auto loc = e->Location;
+    auto handle = Ident(table.Name, loc);
+    handle->Type = types.MakePointer(types.MakeInteger(TIntegerType::U8));
+    e = DictCall("qdb_dict_test", {Ident(column, loc), std::move(handle)}, loc);
+    tables.push_back(std::move(table));
+    return true;
+}
+
 // Every operation reads a DictString column through the view of its entry, so the later
-// passes see VARCHAR; only equality of two such columns compares their codes first.
-void ExpandDictString(TExprPtr& e, const TStructType& inputType) {
+// passes see VARCHAR; only equality of two such columns compares their codes first. With
+// `tables`, a predicate over the entries of one column becomes a lookup of its table.
+void ExpandDictString(
+    NQumir::NAst::TTypeFactory& types,
+    const TAnnotationContext& annotation,
+    TExprPtr& e,
+    const TStructType& inputType,
+    std::vector<TDictTable>* tables)
+{
+    if (tables) {
+        if (auto column = EntryPredicateColumn(e, inputType);
+            column && HoistEntryPredicate(types, annotation, e, *column, *tables))
+        {
+            return;
+        }
+    }
     if (auto bin = TMaybeNode<TBinaryExpr>(e)) {
         auto node = bin.Cast();
         const TOperator op = node->Operator;
@@ -3355,14 +3514,14 @@ void ExpandDictString(TExprPtr& e, const TStructType& inputType) {
     if (auto call = TMaybeNode<TCallExpr>(e)) {
         for (auto& arg : call.Cast()->Args()) {
             if (arg) {
-                ExpandDictString(arg, inputType);
+                ExpandDictString(types, annotation, arg, inputType, tables);
             }
         }
         return;
     }
     for (auto& child : e->MutableChildren()) {
         if (child) {
-            ExpandDictString(child, inputType);
+            ExpandDictString(types, annotation, child, inputType, tables);
         }
     }
 }
@@ -3406,12 +3565,13 @@ bool IsNullStrictCallArgument(const std::string& name, size_t index) {
 
 std::pair<TExprPtr, TTypePtr> ExpandKernelExpr(NQumir::NAst::TTypeFactory& types, const TExprPtr& expr,
     const TStructType& inputType,
-    const TAnnotationContext& annotation)
+    const TAnnotationContext& annotation,
+    std::vector<TDictTable>* tables)
 {
     TExprPtr coerced = expr;
     if (SchemaHasDictString(inputType)) {
         coerced = CloneExpr(expr);
-        ExpandDictString(coerced, inputType);
+        ExpandDictString(types, annotation, coerced, inputType, tables);
     }
     if (InvolvesReal(types, coerced, inputType)) {
         coerced = coerced == expr ? CloneExpr(expr) : coerced;
@@ -3431,19 +3591,21 @@ std::pair<TExprPtr, TTypePtr> ExpandKernelExpr(NQumir::NAst::TTypeFactory& types
 
 std::pair<TExprPtr, TTypePtr> ExpandKernelPredicate(NQumir::NAst::TTypeFactory& types, const TExprPtr& expr,
     const TStructType& inputType,
-    const TAnnotationContext& annotation)
+    const TAnnotationContext& annotation,
+    std::vector<TDictTable>* tables)
 {
     return TypeUntypedNull(types,
-        ExpandKernelExpr(types, expr, inputType, annotation),
+        ExpandKernelExpr(types, expr, inputType, annotation, tables),
         types.Make<TBoolType>());
 }
 
 std::pair<TExprPtr, TTypePtr> ExpandKernelValue(NQumir::NAst::TTypeFactory& types, const TExprPtr& expr,
     const TStructType& inputType,
-    const TAnnotationContext& annotation)
+    const TAnnotationContext& annotation,
+    std::vector<TDictTable>* tables)
 {
     return TypeUntypedNull(types,
-        ExpandKernelExpr(types, expr, inputType, annotation),
+        ExpandKernelExpr(types, expr, inputType, annotation, tables),
         UntypedNullValueType(types));
 }
 

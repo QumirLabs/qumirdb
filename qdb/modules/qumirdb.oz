@@ -630,18 +630,31 @@
     (attrs inline)
     (block (return (cast (struct ((Data data) (Size size))) StringView))))
 
-  ;; The entry of a dictionary string, without a copy: the view lives as long as the batch.
-  (fun qdb_dict_view ((var v DictString)) -> StringView
+  ;; Entry e of a dictionary, without a copy: the view lives as long as the batch.
+  (fun qdb_dict_entry ((var handle <ptr StringDictionary>) (var e i64)) -> StringView
     (attrs inline)
     (block
-      (var handle = (field v Dict))
       (var dict = (index handle 0))
       (var offsets = (field dict Offsets))
-      (var code = (cast (field v Code) i64))
-      (var start = (index offsets code))
+      (var start = (index offsets e))
       (return (call qdb_sv_from_ptr
         (cast (+ (cast (field dict Data) i64) start) <ptr u8>)
-        (- (index offsets (+ code 1)) start)))))
+        (- (index offsets (+ e 1)) start)))))
+
+  (fun qdb_dict_size ((var handle <ptr StringDictionary>)) -> i64
+    (attrs inline)
+    (block (return (field (index handle 0) Size))))
+
+  ;; The entry of a dictionary string.
+  (fun qdb_dict_view ((var v DictString)) -> StringView
+    (attrs inline)
+    (block (return (call qdb_dict_entry (field v Dict) (cast (field v Code) i64)))))
+
+  ;; A predicate over the entries of a dictionary, read by code: the kernel filled
+  ;; `table` with a byte per entry before its row loop.
+  (fun qdb_dict_test ((var v DictString) (var table <ptr u8>)) -> bool
+    (attrs inline)
+    (block (return (!= (index table (cast (field v Code) i64)) (: 0 u8)))))
 
   ;; Equals qdb_string_hash of the view bit for bit: the scan hashed the entries with the
   ;; same function, so dictionary and dense keys meet in one table and one partition.

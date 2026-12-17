@@ -231,12 +231,13 @@ BuildFilterProgramAst(
     const std::unordered_map<std::string, int32_t>& fieldIndices,
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
-    NQumir::NAst::TTypePtr stringViewType)
+    NQumir::NAst::TTypePtr stringViewType,
+    const std::vector<TDictTable>& tables)
 {
     using namespace NQumir::NAst;
     auto entry = GenFilterKernelAst(
         types, std::move(predicate), inputType, fieldIndices, columnType, rowSetType,
-        stringViewType);
+        stringViewType, tables);
     auto block = TMaybeNode<TBlockExpr>(entry);
     if (!block) {
         return std::unexpected(NQumir::TError(

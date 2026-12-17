@@ -278,6 +278,7 @@ constexpr const char* CacheSchemaVersion = "v1";
 // aht_init takes the empty key of an aggregate without keys.
 // A pipeline rebases the string offsets of the rows it hands through mid-batch.
 // The hash batch kernels run a loop of their own for a batch without a selection.
+// qumirdb.oz gains qdb_dict_entry, qdb_dict_size and qdb_dict_test (dictionary tables).
 constexpr const char* KernelLibVersion = "102";
 } // namespace
 
@@ -2223,7 +2224,7 @@ NQumir::NAst::TExprPtr TKernelCompiler::BuildFilterProgram(
 
     auto kernelAst = NKernel::BuildFilterProgramAst(
         types, ClonePredicate(predicate), *inputType.Cast(), fieldIndices, columnType,
-        rowSetType, stringViewType);
+        rowSetType, stringViewType, spec.DictTables);
     if (!kernelAst) {
         throw NQumir::TError(
             "CompilePipeline: " + kernelAst.error().ToString());
@@ -2277,7 +2278,7 @@ NQumir::NAst::TExprPtr TKernelCompiler::BuildProjectProgram(
 
     auto kernelAst = NKernel::GenProjectKernelAst(
         types, std::move(cloned), computedTypes, *inputType.Cast(), fieldIndices,
-        columnType, rowSetType, stringViewType);
+        columnType, rowSetType, stringViewType, spec.DictTables);
 
     if (Diagnostics_) {
         NKernel::PrintKernelSpec(*Diagnostics_, spec);
