@@ -1150,6 +1150,14 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     bodyStmts.push_back(varI);
     bodyStmts.push_back(initI);
     loopSetup.push_back(std::move(writeSel));
+    // The kept rows choose the loop of the project steps after the filter.
+    bodyStmts.push_back(NOz::Var("kept", types.MakeInteger()));
+    bodyStmts.push_back(NOz::Assign("kept", NOz::TypedInt(types, 0, types.MakeInteger())));
+    loopSetup.push_back(NOz::If(
+        NOz::Bin(TOperator("!="), NOz::Index("selection", NOz::Ident("i")),
+            NOz::TypedInt(types, 0, types.MakeInteger(TIntegerType::U8))),
+        NOz::Block({NOz::Assign("kept", NOz::Bin(TOperator("+"), NOz::Ident("kept"),
+            NOz::TypedInt(types, 1, types.MakeInteger())))})));
 
     // A row an earlier operator rejected is not evaluated: the predicate may
     // be expensive, and may fail on a value that was filtered out on purpose.
@@ -1188,6 +1196,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     if (referenced.contains("__arena__")) {
         bodyStmts.push_back(NOz::Call("qdb_string_arena_reset", {NOz::Ident("__arena__")}));
     }
+    bodyStmts.push_back(NOz::Return(NOz::Ident("kept")));
 
     auto ptrI8Type = types.MakePointer(
         types.MakeInteger(TIntegerType::I8));
@@ -1197,7 +1206,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
         .Param("selection", stage.PtrU8)
         .Param("__arena__", ptrI8Type)
         .Param("__regexes__", ptrPtrI8Type)
-        .Return(types.Make<TVoidType>());
+        .Return(types.MakeInteger());
     for (auto& stmt : bodyStmts) {
         builder.Stmt(std::move(stmt));
     }

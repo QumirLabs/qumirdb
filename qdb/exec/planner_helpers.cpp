@@ -876,7 +876,6 @@ TProjectStagePlan PlanDictDecodeStage(
     const auto* input = &inputType;
     NQumir::TLocation loc{};
     TProjectStagePlan plan{.OutputType = DecodedRowType(types, input)};
-    plan.Plan.SelectedRowsOnly = true;
     std::vector<TExprPtr> views;
     std::vector<TTypePtr> viewTypes;
     for (size_t i = 0; i < input->Fields.size(); ++i) {

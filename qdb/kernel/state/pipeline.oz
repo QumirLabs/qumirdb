@@ -22,12 +22,12 @@
   ;; steps, the sink, and the steps that take its place once it hands rows
   ;; through (a partial aggregate).
 
-  ;; A filter step: the query's entry point fills the selection of a view. Its
-  ;; words: the count of kept input columns, -1 to keep all of them, then their
-  ;; indices. In window mode the selection and the kept columns are buffers of
-  ;; the step.
+  ;; A filter step: the query's entry point fills the selection of a view and
+  ;; returns the rows it keeps. Its words: the count of kept input columns, -1
+  ;; to keep all of them, then their indices. In window mode the selection and
+  ;; the kept columns are buffers of the step.
   (type FilterStep <struct
-    (Entry <fnptr void (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>>)>)
+    (Entry <fnptr i64 (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>>)>)
     (Strings <ptr i8>)
     (Regexes <ptr <ptr i8>>)
     (Kept i64)
@@ -37,10 +37,9 @@
 
   ;; A project step: the query's entry point fills the buffers of the computed
   ;; columns. Its words:
-  ;;   [0] 1 to evaluate only the rows the input selects, as dict-decode does
-  ;;   [1] the number of output columns C
-  ;;   [2] the number of computed columns K
-  ;;   [3, 3 + C) per output column: an input column index, or -(k + 1) for
+  ;;   [0] the number of output columns C
+  ;;   [1] the number of computed columns K
+  ;;   [2, 2 + C) per output column: an input column index, or -(k + 1) for
   ;;       computed column k
   ;;   then per computed column k: its width in bytes and its flags
   ;;       (1 string, 2 nullable).
@@ -51,7 +50,6 @@
     (Entry <fnptr void (<ref TRowSet> <ptr <ptr u8>> <ptr i8> <ptr <ptr i8>> <ptr u8>)>)
     (Strings <ptr i8>)
     (Regexes <ptr <ptr i8>>)
-    (SelectedOnly i64)
     (ColumnCount i64)
     (Computed i64)
     (Sources <ptr i64>)
@@ -164,7 +162,7 @@
 
   (fun qdb_pipeline_filter
        ((var pipeline <ptr u8>)
-        (var entry <fnptr void (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>>)>))
+        (var entry <fnptr i64 (<ref TRowSet> <ptr u8> <ptr i8> <ptr <ptr i8>>)>))
     (block
       (var params = (call qdb_pipeline_part pipeline))
       (var words = (field (index params 0) Words))
@@ -196,16 +194,16 @@
     (block
       (var params = (call qdb_pipeline_part pipeline))
       (var words = (field (index params 0) Words))
-      (var column_count = (index words 1))
-      (var computed_count = (index words 2))
-      (var computed_words = (+ 3 column_count))
+      (var column_count = (index words 0))
+      (var computed_count = (index words 1))
+      (var computed_words = (+ 2 column_count))
       (var sources = (cast (call qdb_alloc (* (+ column_count 1) 8)) <ptr i64>))
       (var widths = (cast (call qdb_alloc (* (+ computed_count 1) 8)) <ptr i64>))
       (var flags = (cast (call qdb_alloc (* (+ computed_count 1) 8)) <ptr i64>))
       (var i = 0)
       (while (< i column_count)
         (block
-          (= sources [i] (index words (+ 3 i)))
+          (= sources [i] (index words (+ 2 i)))
           (= i (+ i 1))))
       (var k = 0)
       (while (< k computed_count)
@@ -218,7 +216,6 @@
         (: (struct ((Entry entry)
                     (Strings (field (index params 0) Strings))
                     (Regexes (field (index params 0) Regexes))
-                    (SelectedOnly (index words 0))
                     (ColumnCount column_count)
                     (Computed computed_count)
                     (Sources sources)
@@ -254,11 +251,12 @@
         (block (call qdb_owned_add owned buffer)))
       (return buffer)))
 
+  ;; Returns the rows the view selects after the step.
   (fun qdb_filter_step
        ((var step <ptr FilterStep>)
         (var view <ref TRowSet>)
         (var owned <ptr OwnedBuffers>)
-        (var capacity i64))
+        (var capacity i64)) -> i64
     (block
       (var filter = (index step 0))
       (var n = (field view RowCount))
@@ -272,7 +270,7 @@
           (= selection (cast (call qdb_alloc capacity) <ptr u8>))
           (field_assign (index step 0) Selection selection)))
       ;; The entry point writes every row: 0 for the rows the view rejects.
-      (call (field filter Entry) view selection (field filter Strings) (field filter Regexes))
+      (var selected = (call (field filter Entry) view selection (field filter Strings) (field filter Regexes)))
       (if (>= kept 0)
         (block
           (var columns = (field view Columns))
@@ -292,7 +290,8 @@
               (= i (+ i 1))))
           (field_assign view Columns narrowed)
           (field_assign view ColumnCount kept)))
-      (field_assign view Selection selection)))
+      (field_assign view Selection selection)
+      (return selected)))
 
   (fun qdb_project_set_column
        ((var column <ref TColumn>)
@@ -353,26 +352,26 @@
 
   ;; Copies the strings of computed column k, the views the entry point wrote at
   ;; out[k], into offsets at out[2K + k] and bytes at out[3K + k]; a row the
-  ;; entry point did not evaluate is empty.
+  ;; selection drops is empty.
   (fun qdb_project_strings
        ((var step <ptr ProjectStep>)
         (var out <ptr <ptr u8>>)
         (var k i64)
         (var n i64)
-        (var evaluated <ptr u8>)
+        (var selection <ptr u8>)
         (var owned <ptr OwnedBuffers>))
     (block
       (var project = (index step 0))
       (var computed_count = (field project Computed))
       (var views = (cast (index out k) <ptr StringView>))
       (var offsets = (cast (index out (+ (* computed_count 2) k)) <ptr i64>))
-      (var all = (== (cast evaluated i64) 0))
+      (var all = (== (cast selection i64) 0))
       (var total = 0)
       (var r = 0)
       (while (< r n)
         (block
           (= offsets [r] total)
-          (if (|| all (!= (index evaluated r) (: 0 u8)))
+          (if (|| all (!= (index selection r) (: 0 u8)))
             (block (= total (+ total (field (index views r) Size)))))
           (= r (+ r 1))))
       (= offsets [n] total)
@@ -401,11 +400,28 @@
           (= r (+ r 1))))
       (= out [at] bytes)))
 
+  ;; The rows of n a selection keeps; a null one keeps all.
+  (fun qdb_selected_rows ((var selection <ptr u8>) (var n i64)) -> i64
+    (block
+      (if (== (cast selection i64) 0)
+        (block (return n)))
+      (var selected = 0)
+      (var r = 0)
+      (while (< r n)
+        (block
+          (if (!= (index selection r) (: 0 u8))
+            (block (= selected (+ selected 1))))
+          (= r (+ r 1))))
+      (return selected)))
+
+  ;; `selected` is the rows the view selects, or -1 when no step has counted
+  ;; them; returns them, counted if the step needed them.
   (fun qdb_project_step
        ((var step <ptr ProjectStep>)
         (var view <ref TRowSet>)
         (var owned <ptr OwnedBuffers>)
-        (var capacity i64))
+        (var capacity i64)
+        (var selected i64)) -> i64
     (block
       (var n = (field view RowCount))
       (var batch = (!= (cast owned i64) 0))
@@ -420,16 +436,20 @@
       (var computed_count = (field project Computed))
       (var sources = (field project Sources))
       (var flags = (field project Flags))
-      (var selection = (field view Selection))
-      (var entry_selection = (cast 0 <ptr u8>))
-      (if (!= (field project SelectedOnly) 0)
-        (block (= entry_selection selection)))
       (if (> computed_count 0)
         (block
-          ;; The entry point also evaluates rows the input rejects: their errors are
-          ;; deferred, and raised only if a selected row fails, by evaluating again.
+          ;; A dropped row raises no error. When at least half of the rows are
+          ;; selected, the loop without the mask evaluates them all and defers
+          ;; their errors: a failure runs the masked loop, which raises a
+          ;; selected row's error. A sparser window runs the masked loop alone.
+          (var selection = (field view Selection))
+          (if (< selected 0)
+            (block (= selected (call qdb_selected_rows selection n))))
+          (var evaluated = selection)
+          (if (>= (* selected 2) n)
+            (block (= evaluated (cast 0 <ptr u8>))))
           (var saved = (call qdb_row_errors_begin))
-          (call (field project Entry) view out strings regexes entry_selection)
+          (call (field project Entry) view out strings regexes evaluated)
           (if (!= (call qdb_row_errors_end saved) 0)
             (block
               (call (field project Entry) view out strings regexes selection)))
@@ -438,7 +458,7 @@
             (block
               (if (!= (& (index flags k) 1) 0)
                 (block
-                  (call qdb_project_strings step out k n entry_selection owned)
+                  (call qdb_project_strings step out k n selection owned)
                   ;; In batch mode the views were scratch.
                   (if batch
                     (block (call qdb_free (cast (index out k) <ptr i8>))))))
@@ -480,7 +500,8 @@
         (block (call qdb_free (cast out <ptr i8>))))
       (field_assign view Columns out_columns)
       (field_assign view ColumnCount column_count)
-      (field_assign view Hash (cast 0 <ptr u64>))))
+      (field_assign view Hash (cast 0 <ptr u64>))
+      (return selected)))
 
   ;; Runs `count` steps over view; instrumentation observes the rows of each
   ;; when `observe`.
@@ -492,13 +513,16 @@
         (var capacity i64)
         (var observe bool))
     (block
+      (var selected = -1)
       (var k = 0)
       (while (< k count)
         (block
           (var step = (index steps k))
           (if (== (field step Kind) 0)
-            (block (call qdb_filter_step (cast (field step State) <ptr FilterStep>) (index view 0) owned capacity))
-            (block (call qdb_project_step (cast (field step State) <ptr ProjectStep>) (index view 0) owned capacity)))
+            (block
+              (= selected (call qdb_filter_step (cast (field step State) <ptr FilterStep>) (index view 0) owned capacity)))
+            (block
+              (= selected (call qdb_project_step (cast (field step State) <ptr ProjectStep>) (index view 0) owned capacity selected))))
           (if observe
             (block (call qdb_observe_step view k)))
           (= k (+ k 1))))))
