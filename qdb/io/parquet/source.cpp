@@ -1338,7 +1338,11 @@ bool TParquetSource::Next(TRowSet& rowSet) {
     EnsureOpen();
 
     std::shared_ptr<arrow::RecordBatch> batch;
-    if (!Reader_->ReadNext(&batch).ok() || !batch) {
+    // A failed read is an error, not the end of the data: a corrupt page must not scan as zero rows.
+    if (auto status = Reader_->ReadNext(&batch); !status.ok()) {
+        throw NQumir::TError(File_->Path + ": " + status.ToString());
+    }
+    if (!batch) {
         return false;
     }
     std::vector<std::shared_ptr<const TScanDictionary>> dictionaries;

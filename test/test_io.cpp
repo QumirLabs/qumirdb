@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -148,6 +149,40 @@ TEST(IOTest, ParquetRoundtrip) {
     NQdb::Release(&rowSet);
 
     ASSERT_FALSE(source->Next(rowSet));
+}
+
+// A corrupt data page is an error, not the end of the data.
+TEST(IOTest, ParquetCorruptPageIsAnError) {
+    const std::string path = "/tmp/test_io_qdb_corrupt_page.parquet";
+
+    arrow::Int64Builder ids;
+    for (int64_t i = 0; i < 1000; ++i) {
+        ASSERT_TRUE(ids.Append(i / 10).ok());
+    }
+    auto table = arrow::Table::FromRecordBatches({arrow::RecordBatch::Make(
+        arrow::schema({arrow::field("a", arrow::int64(), false)}), 1000, {ids.Finish().ValueOrDie()})}).ValueOrDie();
+    auto properties = parquet::WriterProperties::Builder()
+        .compression(arrow::Compression::ZSTD)
+        ->disable_dictionary()
+        ->build();
+    {
+        auto outfile = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+        ASSERT_TRUE(parquet::arrow::WriteTable(
+            *table, arrow::default_memory_pool(), outfile, 1000, properties).ok());
+    }
+
+    // Overwrite the ZSTD frame header that starts the first data page body; the footer stays intact.
+    {
+        std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+        file.seekp(24);
+        const std::string garbage(16, '\xFF');
+        file.write(garbage.data(), garbage.size());
+    }
+
+    NQdb::TParquetFile file(path);
+    auto source = file.MakeSource();
+    TRowSet rowSet = {};
+    EXPECT_THROW(source->Next(rowSet), NQumir::TError);
 }
 
 TEST(IOTest, ParquetReadsDoNotTouchArrowDefaultPoolUnderSystemAllocator) {
