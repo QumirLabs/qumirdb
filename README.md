@@ -59,8 +59,8 @@ for the query.
 
 At execution time, the scheduler runs the tasks, Parquet readers supply
 column batches, and compiled kernels perform the query's computations.
-Compiling the kernels together preserves the graph's operator boundaries,
-data dependencies, and task state.
+Compiling the kernels together preserves the graph's data dependencies and
+task state.
 
 See [logical planning](docs/arch/logical_plan_build.md),
 [kernel compilation](docs/arch/kernel-compilation-phases.md), and
