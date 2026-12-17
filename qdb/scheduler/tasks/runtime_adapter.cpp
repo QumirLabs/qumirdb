@@ -373,10 +373,12 @@ ETaskResult TSourceTask::Execute() {
 
 namespace {
 
+// The hash kernel writes the hashes of selected rows only, and the probe writes
+// every mask byte, so neither buffer is zeroed.
 struct TRuntimeFilterRowSetData {
     TRowSet Input;
-    std::vector<uint8_t> Selection;
-    std::vector<uint64_t> Hashes;
+    std::unique_ptr<uint8_t[]> Selection;
+    std::unique_ptr<uint64_t[]> Hashes;
 };
 
 void DestroyRuntimeFilterRowSet(TRowSet* rowSet) {
@@ -484,13 +486,14 @@ ETaskResult TRuntimeFilterTask::Execute() {
                 [](uint8_t value) { return value != 0; }));
         if (Code_->Probe->BeginBatch(*ProbeState_, selected)) {
             auto data = std::make_unique<TRuntimeFilterRowSetData>();
-            data->Hashes.resize(rows);
-            if (!Code_->Hash(&CurrentInput_, data->Hashes.data())) {
+            data->Hashes = std::make_unique_for_overwrite<uint64_t[]>(rows);
+            if (!Code_->Hash(&CurrentInput_, data->Hashes.get())) {
                 throw std::runtime_error("runtime filter hash kernel failed");
             }
-            data->Selection.resize(rows);
+            data->Selection = std::make_unique_for_overwrite<uint8_t[]>(rows);
             const size_t kept = Code_->Probe->MayContainBatch(
-                data->Hashes, data->Selection, *ProbeState_, selection);
+                std::span<const uint64_t>(data->Hashes.get(), rows),
+                std::span<uint8_t>(data->Selection.get(), rows), *ProbeState_, selection);
             if (!kept) {
                 Release(&CurrentInput_);
                 CurrentInput_ = {};
@@ -498,8 +501,8 @@ ETaskResult TRuntimeFilterTask::Execute() {
                 return ETaskResult::OK;
             }
             data->Input = CurrentInput_;
-            CurrentInput_.Selection = data->Selection.data();
-            CurrentInput_.Hash = data->Hashes.data();
+            CurrentInput_.Selection = data->Selection.get();
+            CurrentInput_.Hash = data->Hashes.get();
             CurrentInput_.Destroy = DestroyRuntimeFilterRowSet;
             CurrentInput_.Private = data.release();
             CurrentInput_.RefCount = 1;
@@ -562,14 +565,14 @@ ETaskResult TRuntimeFilterBuildTask::Execute() {
         }
         const size_t rows = static_cast<size_t>(input.RowCount);
         auto data = std::make_unique<TRuntimeFilterRowSetData>();
-        data->Hashes.resize(rows);
-        if (!Code_->Hash(&input, data->Hashes.data())) {
+        data->Hashes = std::make_unique_for_overwrite<uint64_t[]>(rows);
+        if (!Code_->Hash(&input, data->Hashes.get())) {
             throw std::runtime_error("runtime filter build hash kernel failed");
         }
         if (!Builder_) {
             Builder_.emplace(MakeBuilder());
         }
-        Builder_->Add(data->Hashes, input.Selection
+        Builder_->Add(std::span<const uint64_t>(data->Hashes.get(), rows), input.Selection
             ? std::span<const uint8_t>(input.Selection, rows)
             : std::span<const uint8_t>{});
         static_assert(sizeof(TRuntimeFilterKeyRange) == 2 * sizeof(int64_t));
@@ -580,7 +583,7 @@ ETaskResult TRuntimeFilterBuildTask::Execute() {
         }
         data->Input = input;
         CurrentInput_ = input;
-        CurrentInput_.Hash = data->Hashes.data();
+        CurrentInput_.Hash = data->Hashes.get();
         CurrentInput_.Destroy = DestroyRuntimeFilterRowSet;
         CurrentInput_.Private = data.release();
         CurrentInput_.RefCount = 1;
