@@ -2234,7 +2234,7 @@ struct TTestDictionary {
                 reinterpret_cast<const uint8_t*>(entry.data()), static_cast<int64_t>(entry.size()))));
         }
         if (codes) {
-            Codes = codes->Intern(Offsets.data(), reinterpret_cast<const uint8_t*>(Data.data()),
+            Codes = codes->Intern(Offsets.data(), reinterpret_cast<const uint8_t*>(Data.data()), Hashes.data(),
                 static_cast<int64_t>(entries.size()));
         }
         Dictionary = {

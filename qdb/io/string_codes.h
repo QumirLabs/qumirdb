@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -16,21 +15,46 @@ namespace NQdb {
 // string once, at most the sum of the chunk dictionaries the scans read.
 class TStringCodes {
 public:
-    // The codes of the `size` entries at `offsets` into `data` (as in TStringDictionary).
-    std::vector<int32_t> Intern(const int64_t* offsets, const uint8_t* data, int64_t size);
+    // The codes of the `size` entries at `offsets` into `data` (as in TStringDictionary),
+    // whose qdb_string_hash_bytes are `hashes`.
+    std::vector<int32_t> Intern(const int64_t* offsets, const uint8_t* data, const uint64_t* hashes, int64_t size);
 
 private:
+    struct TEntry {
+        uint64_t Hash;
+        std::string_view Bytes;
+    };
+
+    struct TKey {
+        uint64_t Hash;
+        std::string Bytes;
+    };
+
     struct THash {
         using is_transparent = void;
 
-        size_t operator()(std::string_view value) const
+        size_t operator()(const TEntry& entry) const
         {
-            return std::hash<std::string_view>{}(value);
+            return entry.Hash;
+        }
+
+        size_t operator()(const TKey& key) const
+        {
+            return key.Hash;
+        }
+    };
+
+    struct TEqual {
+        using is_transparent = void;
+
+        bool operator()(const auto& left, const auto& right) const
+        {
+            return left.Hash == right.Hash && std::string_view(left.Bytes) == std::string_view(right.Bytes);
         }
     };
 
     std::mutex Mutex_;
-    std::unordered_map<std::string, int32_t, THash, std::equal_to<>> Codes_;
+    std::unordered_map<TKey, int32_t, THash, TEqual> Codes_;
 };
 
 } // namespace NQdb

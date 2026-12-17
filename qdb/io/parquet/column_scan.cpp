@@ -279,7 +279,7 @@ void TScanDictionary::Append(const uint8_t* data, int64_t size) {
 
 void TScanDictionary::Intern(TStringCodes& codes) {
     Hashes = HashEntries(*this);
-    Codes = codes.Intern(Offsets.data(), Data.data(), Size());
+    Codes = codes.Intern(Offsets.data(), Data.data(), Hashes.data(), Size());
 }
 
 void TScanDictionary::Seal() {

@@ -26,6 +26,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 #include <arrow/api.h>
@@ -1386,6 +1387,51 @@ TEST(IOTest, CopiedDictionaryInternsItsEntries) {
     ASSERT_TRUE(empty->Handle.Hashes && empty->Handle.Codes);
     EXPECT_EQ(empty->Handle.Hashes[0], EntryHash(empty->Handle, 0));
     EXPECT_EQ(empty->Handle.Codes[0], byString.at(""));
+}
+
+// The scans of a graph intern their chunks at once: a string gets one code whichever scan
+// interns it first, and the codes are 0..n-1.
+TEST(IOTest, ScansInternTheirChunksConcurrently) {
+    std::vector<std::string> pool;
+    for (int i = 0; i < 2000; ++i) {
+        pool.push_back("s" + std::to_string(i));
+    }
+    constexpr int Threads = 8;
+    TStringCodes codes;
+    std::vector<std::vector<std::shared_ptr<const TScanDictionary>>> copies(Threads);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < Threads; ++t) {
+        threads.emplace_back([&, t] {
+            // Overlapping windows of the pool, each in its own order and with duplicates.
+            for (int chunk = 0; chunk < 20; ++chunk) {
+                std::vector<std::string> entries;
+                for (int i = 0; i < 300; ++i) {
+                    entries.push_back(pool[static_cast<size_t>(t * 131 + chunk * 97 + i * (t + 1)) % pool.size()]);
+                }
+                copies[static_cast<size_t>(t)].push_back(CopyChunkDictionary(ByteArrays(entries), &codes));
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    std::map<std::string, int32_t> byString;
+    for (const auto& chunks : copies) {
+        for (const auto& copy : chunks) {
+            const auto& handle = copy->Handle;
+            for (int64_t i = 0; i < handle.Size; ++i) {
+                const auto [found, _] = byString.try_emplace(HandleEntry(handle, i), handle.Codes[i]);
+                EXPECT_EQ(found->second, handle.Codes[i]);
+            }
+        }
+    }
+    std::set<int32_t> distinctCodes;
+    for (const auto& [_, code] : byString) {
+        distinctCodes.insert(code);
+    }
+    ASSERT_EQ(distinctCodes.size(), byString.size());
+    EXPECT_EQ(*distinctCodes.begin(), 0);
+    EXPECT_EQ(*distinctCodes.rbegin(), static_cast<int32_t>(byString.size()) - 1);
 }
 
 // A column whose chunks are all dictionary-encoded comes as int32 codes into the dictionary
