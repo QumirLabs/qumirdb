@@ -674,7 +674,7 @@ constexpr TRunOption RunOptions[] = {
     { "--config", true, false },
     { "--timing", false, false },
     { "--trace-fixtures", false, false },
-    { "--dictionary-fixtures", false, false },
+    { "--plain-fixtures", false, false },
     { "--canonize", false, true },
     { "--print", false, true },
     { "--help", false, true },
@@ -738,8 +738,8 @@ TRegTestOptions ParseRegTestOptions(int& argc, char** argv) {
             options.Timing = true;
         } else if (name == "--trace-fixtures") {
             options.TraceFixtures = true;
-        } else if (name == "--dictionary-fixtures") {
-            options.DictionaryFixtures = true;
+        } else if (name == "--plain-fixtures") {
+            options.PlainFixtures = true;
         }
     }
     argc = kept;
@@ -819,7 +819,7 @@ struct TSuite {
                 auto output = ArrowValue(arrow::io::FileOutputStream::Open(path.string()));
                 parquet::WriterProperties::Builder properties;
                 properties.compression(parquet::Compression::UNCOMPRESSED);
-                if (!options.DictionaryFixtures) {
+                if (options.PlainFixtures) {
                     properties.disable_dictionary();
                 }
                 properties.enable_statistics();

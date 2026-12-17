@@ -4285,7 +4285,6 @@ TEST(DistributedScheduler, CutsOnlyDenseRowsOfDictionaryScans) {
     TParquetFile source(path);
     TSettings settings;
     settings.ScanSplit.MaxScanTasks = 4;
-    settings.Scan.DictionaryStrings = true;
     auto lowered = LowerSql("SELECT s, count(*) FROM t WHERE id % 7 <> 0 GROUP BY s", source, settings);
     auto carriesCodes = [](const IConnection& connection) {
         return std::ranges::any_of(connection.RowLayouts(), &TValueLayout::Dictionary);
