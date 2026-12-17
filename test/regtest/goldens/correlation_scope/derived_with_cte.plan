@@ -2,10 +2,9 @@ project (x, y)
 └─ join inner residual (< |t.y| __scalar_0__)
    ├─ source t AS t
    └─ project (__scalar_0__)
-      └─ aggregate keys=[__group__] aggs=[max_0=max]
-         └─ project (d.k, __group__)
-            └─ project (d.k)
-               └─ project (c.k)
-                  └─ project (k)
-                     └─ filter (> |u.z| 1)
-                        └─ source u AS u row-groups (> |u.z| 1)
+      └─ aggregate aggs=[max_0=max]
+         └─ project (d.k)
+            └─ project (c.k)
+               └─ project (k)
+                  └─ filter (> |u.z| 1)
+                     └─ source u AS u row-groups (> |u.z| 1)

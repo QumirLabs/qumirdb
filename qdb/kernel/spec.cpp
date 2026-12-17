@@ -160,8 +160,9 @@ TOperatorKernelSpec BuildFilterKernelSpec(
     TRuntimeContext* runtimeContext)
 {
     // Make NULL propagation explicit right before compilation (never in logical planning).
+    std::vector<TDictTable> tables;
     auto expanded = NKernel::ExpandKernelPredicate(
-        types, predicate, inputType, annotation).first;
+        types, predicate, inputType, annotation, &tables).first;
     expanded = LowerRegexExpression(
         types, expanded, runtimeContext ? &runtimeContext->Regexes : nullptr);
     const auto refs = FindUnboundVars(expanded);
@@ -186,10 +187,10 @@ TOperatorKernelSpec BuildFilterKernelSpec(
         .ReferencedColumns = std::move(referenced),
         .Expressions = {expanded},
         .Entrypoints = {
-            {.Name = "filter_create", .Abi = "ptr u8(ptr KernelParams)"},
-            {.Name = "filter_execute", .Abi = "i64(ptr u8, i64, ptr TRowSet, ref TRowSet)"},
+            {.Name = "filter_entry", .Abi = "i64(ref TRowSet, ptr u8, ptr i8, ptr ptr i8, ptr ptr u8)"},
         },
         .SourceModules = {"qumirdb"},
+        .DictTables = std::move(tables),
     };
 }
 
@@ -209,9 +210,10 @@ TOperatorKernelSpec BuildProjectKernelSpec(
 
     std::vector<NQumir::NAst::TExprPtr> expanded;
     expanded.reserve(computedExprs.size());
+    std::vector<TDictTable> tables;
     for (const auto& expr : computedExprs) {
         auto kernelExpr = NKernel::ExpandKernelValue(
-            types, expr, inputType, annotation).first;
+            types, expr, inputType, annotation, &tables).first;
         expanded.push_back(LowerRegexExpression(
             types, kernelExpr, runtimeContext ? &runtimeContext->Regexes : nullptr));
     }
@@ -242,10 +244,10 @@ TOperatorKernelSpec BuildProjectKernelSpec(
         .ReferencedColumns = std::move(referenced),
         .Expressions = expanded,
         .Entrypoints = {
-            {.Name = "project_create", .Abi = "ptr u8(ptr KernelParams)"},
-            {.Name = "project_execute", .Abi = "i64(ptr u8, i64, ptr TRowSet, ref TRowSet)"},
+            {.Name = "project_entry", .Abi = "void(ref TRowSet, ptr ptr u8, ptr i8, ptr ptr i8, ptr u8, ptr ptr u8)"},
         },
         .SourceModules = {"qumirdb"},
+        .DictTables = std::move(tables),
     };
 }
 

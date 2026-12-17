@@ -11,8 +11,8 @@
   ;;   - a null selection selects every row;
   ;;   - probes write a nonzero byte for a kept row and 0 otherwise, and
   ;;     return the number of kept rows;
-  ;;   - a Bloom block is eight u64 words with one bit set in each word, and
-  ;;     block_mask is (blocks - 1) for a power-of-two block count.
+  ;;   - a filter is a register-blocked Bloom filter of a power-of-two number
+  ;;     of u64 words, at least 8 (see ---- Bloom ----).
   ;; Needs sort/radix.oz and aggregation/swiss_group.oz in the same program.
 
   ;; One producer's contribution; mirrors TRuntimeFilterBuildState.
@@ -26,7 +26,7 @@
   ;;       3 Bloom           every hash goes to the Bloom filter.
   ;; The producers of a filter share its Bloom words (BloomWords of them), and
   ;; oz-lang has no atomics, so rf_build does not write them. It queues each
-  ;; hash for the stripe of its block, block >> StripeShift: Queues holds
+  ;; hash for the stripe of its word, word >> StripeShift: Queues holds
   ;; QueueRows hashes per stripe and QueueCounts their counts. C++ inserts a
   ;; full queue under the stripe's lock.
   ;; rf_build stops early when it needs C++ and names the need in Want:
@@ -63,10 +63,13 @@
 
   ;; Storage and result of a merge; mirrors TPublishState in C++.
   ;; Keys holds min(keys, MaxKeys + 1) entries, and the set of SetCapacity
-  ;; entries stays at most half full with as many. Table is zeroed and fits
-  ;; min(keys, MaxKeys) keys.
+  ;; entries stays at most half full with as many. Table is zeroed and has a
+  ;; word for every two of min(keys, MaxKeys) keys, at least 8, rounded up to
+  ;; a power of two.
   ;; Bloom is zeroed, or with BloomSeeded already holds one fragment, which
-  ;; makes the result a Bloom filter. Kind: 0 cannot answer, 1 exact, 2 Bloom.
+  ;; makes the result the Bloom words. Kind: 0 cannot answer, 1 the filter of
+  ;; the distinct keys in Table (TableSize words), 2 the first BloomWords
+  ;; words of Bloom, which rf_publish lowers when it folds them.
   (type RuntimeFilterPublish <struct
     (MaxKeys i64)
     (Keys <ptr u64>)
@@ -82,14 +85,13 @@
     (TableSize i64)
     (BloomSetBits i64)>)
 
-  ;; The published filter. Words is the exact table or the Bloom words.
+  ;; The published filter: WordCount Bloom words, a power of two, at least 8.
   (type RuntimeFilterData <struct
-    (Kind i64)
     (Words <ptr u64>)
     (WordCount i64)>)
 
-  ;; splitmix64 finalizer; one body serves u64 and <vec u64 4>.
-  (fun rf_mix [T] ((var value T)) -> T (attrs inline)
+  ;; splitmix64 finalizer.
+  (fun rf_mix ((var value u64)) -> u64 (attrs inline)
     (block
       (= value (^ value (>> value (cast 30 u64))))
       (= value (* value (cast -4658895280553007687 u64)))
@@ -104,47 +106,39 @@
       (return (!= (index selection row) (: 0 u8)))))
 
   ;; ---- Bloom ----
-  ;; A hash selects one block and one bit in each of its eight words. Like
-  ;; rf_mix, the three helpers below serve u64 and <vec u64 4>.
+  ;; Register-blocked: a key sets six bits of one word (Lang, Neumann, Kemper,
+  ;; Boncz, "Performance-Optimal Filtering: Bloom Overtakes Cuckoo at High
+  ;; Throughput", PVLDB 12(5), 2019). Its word takes the top bits of the
+  ;; mixed hash, its bits the low 36, which stay apart up to 2^28 words.
 
-  ;; Offset of the block's first word.
-  (fun rf_bloom_base [T] ((var block_mask u64) (var hash T)) -> T (attrs inline)
+  ;; 64 - log2(word_count): mixed >> shift is a word index.
+  (fun rf_bloom_shift ((var word_count i64)) -> u64 (attrs inline)
     (block
-      (return (* (& (call rf_mix hash) block_mask) (cast 8 u64)))))
-
-  ;; Byte i of the result picks the bit of word i.
-  (fun rf_bloom_bits [T] ((var hash T)) -> T (attrs inline)
-    (block
-      (return (call rf_mix (^ hash (cast -7046029254386353131 u64))))))
-
-  (fun rf_bloom_bit [T] ((var bits T) (var word i64)) -> T (attrs inline)
-    (block
-      (return (<< (cast 1 u64)
-                (& (>> bits (cast (* word 8) u64)) (cast 63 u64))))))
-
-  (fun rf_bloom_block_mask ((var word_count i64)) -> u64 (attrs inline)
-    (block
-      (return (cast (- (// word_count 8) 1) u64))))
-
-  (fun rf_bloom_contains
-       ((var words <ptr u64>) (var block_mask u64) (var hash u64)) -> bool
-       (attrs inline)
-    (block
-      (var base = (cast (call rf_bloom_base block_mask hash) i64))
-      (var bits = (call rf_bloom_bits hash))
-      (var word = 0)
-      (while (< word 8)
+      (var shift = (: 64 u64))
+      (var c = word_count)
+      (while (> c 1)
         (block
-          (if (== (& (index words (+ base word)) (call rf_bloom_bit bits word))
-                  (: 0 u64))
-            (block (return #f)))
-          (= word (+ word 1))))
-      (return #t)))
+          (= c (>> c 1))
+          (= shift (- shift (: 1 u64)))))
+      (return shift)))
 
-  ;; Scalar OR: several hashes may set bits in one word, and every bit must
-  ;; survive.
+  (fun rf_bloom_word ((var shift u64) (var mixed u64)) -> i64 (attrs inline)
+    (block
+      (return (cast (>> mixed shift) i64))))
+
+  (fun rf_bloom_mask ((var mixed u64)) -> u64 (attrs inline)
+    (block
+      (var mask = (: 0 u64))
+      (var bit = 0)
+      (while (< bit 6)
+        (block
+          (= mask (| mask (<< (: 1 u64)
+                              (& (>> mixed (cast (* bit 6) u64)) (: 63 u64)))))
+          (= bit (+ bit 1))))
+      (return mask)))
+
   (fun rf_bloom_add
-       ((var words <ptr u64>) (var block_mask u64)
+       ((var words <ptr u64>) (var shift u64)
         (var hashes <ptr u64>) (var selection <ptr u8>) (var count i64))
     (block
       (var row = 0)
@@ -152,16 +146,9 @@
         (block
           (if (call rf_selected selection row)
             (block
-              (var hash = (index hashes row))
-              (var base = (cast (call rf_bloom_base block_mask hash) i64))
-              (var bits = (call rf_bloom_bits hash))
-              (var word = 0)
-              (while (< word 8)
-                (block
-                  (var slot = (+ base word))
-                  (= words [slot]
-                     (| (index words slot) (call rf_bloom_bit bits word)))
-                  (= word (+ word 1))))))
+              (var mixed = (call rf_mix (index hashes row)))
+              (var word = (call rf_bloom_word shift mixed))
+              (= words [word] (| (index words word) (call rf_bloom_mask mixed)))))
           (= row (+ row 1))))))
 
   ;; Filters of one size use the same bit positions, so they merge by OR.
@@ -184,154 +171,50 @@
           (= i (+ i 1))))
       (return bits)))
 
-  (fun rf_bloom_probe_scalar
-       ((var words <ptr u64>) (var block_mask u64) (var hashes <ptr u64>)
+  ;; Halving a filter ORs words 2j and 2j + 1 into word j, where their keys
+  ;; go at the next shift; the mask bits do not depend on the size.
+  (fun rf_bloom_fold ((var words <ptr u64>) (var word_count i64))
+    (block
+      (var half = (// word_count 2))
+      (var j = 0)
+      (while (< j half)
+        (block
+          (= words [j] (| (index words (* j 2)) (index words (+ (* j 2) 1))))
+          (= j (+ j 1))))))
+
+  ;; The set bits of the half rf_bloom_fold would leave.
+  (fun rf_bloom_fold_bits ((var words <ptr u64>) (var word_count i64)) -> i64
+    (block
+      (var half = (// word_count 2))
+      (var bits = 0)
+      (var j = 0)
+      (while (< j half)
+        (block
+          (= bits (+ bits (call builtin::ctpop
+                            (| (index words (* j 2)) (index words (+ (* j 2) 1))))))
+          (= j (+ j 1))))
+      (return bits)))
+
+  ;; One word load per row and no branch on the data: an unselected row's
+  ;; hash slot may hold any bits; it is probed too, within bounds, and dropped.
+  (fun rf_bloom_probe
+       ((var words <ptr u64>) (var shift u64) (var hashes <ptr u64>)
         (var selection <ptr u8>) (var output <ptr u8>) (var count i64)) -> i64
     (block
       (var kept = 0)
       (var row = 0)
       (while (< row count)
         (block
-          (var keep = (&& (call rf_selected selection row)
-                          (call rf_bloom_contains words block_mask
-                            (index hashes row))))
-          (= output [row] (cast keep u8))
-          (if keep
-            (block (= kept (+ kept 1))))
-          (= row (+ row 1))))
-      (return kept)))
-
-  ;; Four hashes per step over every row; the tail goes to the scalar probe.
-  (fun rf_bloom_probe_dense
-       ((var words <ptr u64>) (var block_mask u64) (var hashes <ptr u64>)
-        (var output <ptr u8>) (var count i64)) -> i64
-    (block
-      (var vector_count = (& count (: -4 i64)))
-      (var kept = 0)
-      (var row = 0)
-      (while (< row vector_count)
-        (block
-          (var hash = (vec (index hashes row)
-                           (index hashes (+ row 1))
-                           (index hashes (+ row 2))
-                           (index hashes (+ row 3))))
-          (var base = (call rf_bloom_base block_mask hash))
-          (var bits = (call rf_bloom_bits hash))
-          (var alive = (vec #t #t #t #t))
-          (var word = 0)
-          (while (&& (< word 8) (call builtin::any alive))
-            (block
-              (var found = (call builtin::gather words
-                             (+ base (cast word u64))))
-              (= alive (& alive (!= (& found (call rf_bloom_bit bits word))
-                                    (cast 0 u64))))
-              (= word (+ word 1))))
-          (= output [row] (cast (index alive 0) u8))
-          (= output [(+ row 1)] (cast (index alive 1) u8))
-          (= output [(+ row 2)] (cast (index alive 2) u8))
-          (= output [(+ row 3)] (cast (index alive 3) u8))
-          (= kept (+ kept (call builtin::ctpop
-                            (cast (call builtin::movemask alive) u64))))
-          (= row (+ row 4))))
-      (if (< row count)
-        (block
-          (var tail_hashes = (cast (+ (cast hashes i64) (* row 8)) <ptr u64>))
-          (var tail_output = (cast (+ (cast output i64) row) <ptr u8>))
-          (= kept (+ kept (call rf_bloom_probe_scalar words block_mask
-                            tail_hashes (cast (: 0 i64) <ptr u8>) tail_output
-                            (- count row))))))
-      (return kept)))
-
-  ;; Vector probe. A selection is first packed away, so that vector lanes
-  ;; carry only rows that are still alive, and the answers are spread back
-  ;; afterwards. selected_hashes and selected_output are scratch for count
-  ;; entries each; they are not touched without a selection.
-  (fun rf_bloom_probe_vector
-       ((var words <ptr u64>) (var block_mask u64) (var hashes <ptr u64>)
-        (var selection <ptr u8>) (var output <ptr u8>) (var count i64)
-        (var selected_hashes <ptr u64>) (var selected_output <ptr u8>)) -> i64
-    (block
-      (if (== (cast selection i64) (: 0 i64))
-        (block
-          (return (call rf_bloom_probe_dense words block_mask hashes output
-                    count))))
-      (var selected = 0)
-      (var row = 0)
-      (while (< row count)
-        (block
-          (if (!= (index selection row) (: 0 u8))
-            (block
-              (= selected_hashes [selected] (index hashes row))
-              (= selected (+ selected 1))))
-          (= row (+ row 1))))
-      (var kept = (call rf_bloom_probe_dense words block_mask selected_hashes
-                    selected_output selected))
-      (= selected 0)
-      (= row 0)
-      (while (< row count)
-        (block
-          (if (!= (index selection row) (: 0 u8))
-            (block
-              (= output [row] (index selected_output selected))
-              (= selected (+ selected 1)))
-            (block
-              (= output [row] (: 0 u8))))
-          (= row (+ row 1))))
-      (return kept)))
-
-  ;; ---- Exact set ----
-  ;; Open addressing with linear probing over raw hashes. Zero marks an empty
-  ;; slot, so hash 0 is stored as 1; mask is (capacity - 1).
-
-  (fun rf_exact_stored ((var hash u64)) -> u64 (attrs inline)
-    (block
-      (if (== hash (: 0 u64))
-        (block (return (: 1 u64))))
-      (return hash)))
-
-  ;; The slot holding hash, or the empty slot where it belongs.
-  (fun rf_exact_slot
-       ((var table <ptr u64>) (var mask u64) (var hash u64)) -> i64
-       (attrs inline)
-    (block
-      (var stored = (call rf_exact_stored hash))
-      (var slot = (cast (& hash mask) i64))
-      (var found = (index table slot))
-      (while (&& (!= found (: 0 u64)) (!= found stored))
-        (block
-          (= slot (cast (& (cast (+ slot 1) u64) mask) i64))
-          (= found (index table slot))))
-      (return slot)))
-
-  (fun rf_exact_build
-       ((var table <ptr u64>) (var mask u64)
-        (var keys <ptr u64>) (var count i64))
-    (block
-      (var i = 0)
-      (while (< i count)
-        (block
-          (var hash = (index keys i))
-          (var slot = (call rf_exact_slot table mask hash))
-          (= table [slot] (call rf_exact_stored hash))
-          (= i (+ i 1))))))
-
-  (fun rf_exact_probe
-       ((var table <ptr u64>) (var mask u64) (var hashes <ptr u64>)
-        (var selection <ptr u8>) (var output <ptr u8>) (var count i64)) -> i64
-    (block
-      (var kept = 0)
-      (var row = 0)
-      (while (< row count)
-        (block
-          (var keep = #f)
-          (if (call rf_selected selection row)
-            (block
-              (var hash = (index hashes row))
-              (= keep (== (index table (call rf_exact_slot table mask hash))
-                          (call rf_exact_stored hash)))))
-          (= output [row] (cast keep u8))
-          (if keep
-            (block (= kept (+ kept 1))))
+          (var mixed = (call rf_mix (index hashes row)))
+          (var mask = (call rf_bloom_mask mixed))
+          (var word = (index words (call rf_bloom_word shift mixed)))
+          (var keep = (: 0 u8))
+          (if (== (& word mask) mask)
+            (block (= keep (: 1 u8))))
+          (if (! (call rf_selected selection row))
+            (block (= keep (: 0 u8))))
+          (= output [row] keep)
+          (= kept (+ kept (cast keep i64)))
           (= row (+ row 1))))
       (return kept)))
 
@@ -434,10 +317,11 @@
   ;; queue is now full, and -1 otherwise.
   (fun rf_queue
        ((var queues <ptr u64>) (var counts <ptr i64>) (var queue_rows i64)
-        (var stripe_shift u64) (var block_mask u64) (var hash u64)) -> i64
+        (var stripe_shift u64) (var shift u64) (var hash u64)) -> i64
        (attrs inline)
     (block
-      (var stripe = (cast (>> (& (call rf_mix hash) block_mask) stripe_shift) i64))
+      (var word = (call rf_bloom_word shift (call rf_mix hash)))
+      (var stripe = (>> word (cast stripe_shift i64)))
       (var used = (index counts stripe))
       (= queues [(+ (* stripe queue_rows) used)] hash)
       (= used (+ used 1))
@@ -525,7 +409,7 @@
       (var counts = (field state QueueCounts))
       (var queue_rows = (field state QueueRows))
       (var stripe_shift = (cast (field state StripeShift) u64))
-      (var block_mask = (call rf_bloom_block_mask bloom_words))
+      (var shift = (call rf_bloom_shift bloom_words))
       (var stripe = -1)
       (if (== (field state Mode) 2)
         (block
@@ -536,7 +420,7 @@
             (block
               (= left (- left 1))
               (= stripe (call rf_queue queues counts queue_rows stripe_shift
-                          block_mask (index keys left)))
+                          shift (index keys left)))
               (if (>= stripe 0)
                 (block
                   (field_assign state KeyCount left)
@@ -550,7 +434,7 @@
           (if (call rf_selected selection row)
             (block
               (= stripe (call rf_queue queues counts queue_rows stripe_shift
-                          block_mask (index hashes row)))
+                          shift (index hashes row)))
               (if (>= stripe 0)
                 (block
                   (field_assign state Want 3)
@@ -595,55 +479,57 @@
                       (= distinct (+ distinct 1))))
                   (= k (+ k 1))))
               (= i (+ i 1))))
+          ;; A word for two keys, 32 to 64 bits a key: about 0.04% false
+          ;; positives at most, in 64 KiB for MaxKeys 16384.
           (if (<= distinct max_keys)
             (block
               (var size = 8)
-              (while (< size (* distinct 2))
+              (while (< (* size 2) distinct)
                 (block (= size (* size 2))))
-              (call rf_exact_build (field state Table) (cast (- size 1) u64)
-                keys distinct)
+              (call rf_bloom_add (field state Table) (call rf_bloom_shift size)
+                keys no_selection distinct)
               (field_assign state TableSize size)
               (field_assign state ExactKeys distinct)
               (field_assign state Kind 1)
               (return)))
           (if (== bloom_words 0)
             (block (return)))))
-      (var block_mask = (call rf_bloom_block_mask bloom_words))
+      (var shift = (call rf_bloom_shift bloom_words))
       (var p = 0)
       (while (< p partial_count)
         (block
           (var partial = (index partials p))
           (call rf_bloom_or bloom (field partial Bloom)
             (field partial BloomWords))
-          (call rf_bloom_add bloom block_mask (field partial Keys)
+          (call rf_bloom_add bloom shift (field partial Keys)
             no_selection (field partial KeyCount))
           (= p (+ p 1))))
+      ;; The Bloom is sized from the build estimate; fold it while the half
+      ;; keeps at most 3/8 of its bits set, about 12 bits a key.
+      (var words = bloom_words)
+      (var bits = (call rf_bloom_popcount bloom words))
+      (var folding = #t)
+      (while (&& folding (> words 8))
+        (block
+          (var half_bits = (call rf_bloom_fold_bits bloom words))
+          (if (> (* half_bits 8) (* (// words 2) 192))
+            (block (= folding #f))
+            (block
+              (call rf_bloom_fold bloom words)
+              (= words (// words 2))
+              (= bits half_bits)))))
       (field_assign state Kind 2)
-      (field_assign state BloomSetBits
-        (call rf_bloom_popcount bloom bloom_words))))
+      (field_assign state BloomWords words)
+      (field_assign state BloomSetBits bits)))
 
-  ;; Tests the selected hashes. A Bloom filter is probed four hashes at a
-  ;; time when vectorized is nonzero; selected_hashes and selected_output
-  ;; then are scratch for count entries each.
+  ;; Tests the selected hashes.
   (fun rf_probe
        ((var data <ref RuntimeFilterData>) (var hashes <ptr u64>)
-        (var selection <ptr u8>) (var output <ptr u8>) (var count i64)
-        (var vectorized i64)
-        (var selected_hashes <ptr u64>) (var selected_output <ptr u8>)) -> i64
+        (var selection <ptr u8>) (var output <ptr u8>) (var count i64)) -> i64
     (block
-      (var words = (field data Words))
-      (var word_count = (field data WordCount))
-      (if (== (field data Kind) 1)
-        (block
-          (return (call rf_exact_probe words (cast (- word_count 1) u64)
-                    hashes selection output count))))
-      (var block_mask = (call rf_bloom_block_mask word_count))
-      (if (!= vectorized 0)
-        (block
-          (return (call rf_bloom_probe_vector words block_mask hashes selection
-                    output count selected_hashes selected_output))))
-      (return (call rf_bloom_probe_scalar words block_mask hashes selection
-                output count))))
+      (return (call rf_bloom_probe (field data Words)
+                (call rf_bloom_shift (field data WordCount))
+                hashes selection output count))))
 
   ;; Inserts count queued hashes into the Bloom words; C++ holds the lock of
   ;; their stripe.
@@ -651,5 +537,5 @@
        ((var words <ptr u64>) (var word_count i64) (var hashes <ptr u64>)
         (var count i64))
     (block
-      (call rf_bloom_add words (call rf_bloom_block_mask word_count) hashes
+      (call rf_bloom_add words (call rf_bloom_shift word_count) hashes
         (cast (: 0 i64) <ptr u8>) count))))

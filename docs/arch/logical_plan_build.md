@@ -233,19 +233,6 @@ produces multiple sets. Those kernels mask omitted grouping-key columns; a
 computed argument such as `sum(k + 1)` must remain a separate materialized
 column so subtotal sets still aggregate the original `k` values.
 
-### Global aggregate (no GROUP BY)
-
-The grouping-key descriptor requires at least one key, so a constant key is
-synthesized and dropped by the final project:
-
-```
-SELECT sum(l_extendedprice * l_discount)         -- no GROUP BY
-=>
-project (revenue)
-└─ aggregate keys=[__group__] aggs=[sum_0=sum(arg_0)]
-   └─ project (arg_0 = (* l_extendedprice l_discount), __group__ = (: 1 i64))
-```
-
 ### count(distinct col) → double aggregation
 
 There is no distinct kernel. `count(distinct x)` grouped by `G` is realized as a

@@ -46,7 +46,8 @@ private:
 };
 
 struct TSourceCode {
-    // OK: rowSet is produced. WAITING: no data yet; may be returned again at
+    // OK: rowSet is produced; with no rows when the source only passed over data, and
+    // the task reads on. WAITING: no data yet; may be returned again at
     // any time, so Next must tolerate a call before the external wake.
     // FINISHED: no more data.
     using TNext = std::function<ETaskResult(void*, TRowSet&)>;
@@ -136,6 +137,48 @@ struct TRuntimeFilterCode {
     std::shared_ptr<TAuxInput> AuxInput;
 };
 
+// The runtime filters a scan probes in plan order once it decodes their keys
+// (IScanFilter); its rows go on with the hashes of the last one. Its task waits
+// until every filter is published.
+class TScanFilter final : public IScanFilter {
+public:
+    struct TStage {
+        // The probe side of a join hash over KeyColumns of the scan's rows.
+        THashShuffleCode::THash Hash;
+        std::vector<int64_t> KeyColumns;
+        std::shared_ptr<IRuntimeFilterProbe> Probe;
+    };
+
+    explicit TScanFilter(size_t stages);
+    // Binds stage `index` of the scan task `consumer`.
+    void Bind(size_t index, TStage stage, const TTaskNode& consumer);
+    const TAuxInput& AuxInput() const;
+
+    std::span<const int64_t> Columns() const override;
+    bool Begin(size_t rows, const uint8_t* selection = nullptr) override;
+    size_t Filter(TRowSet& batch) override;
+    const uint8_t* Selection() const override;
+    void Attach(TRowSet& batch) override;
+
+private:
+    struct TBoundStage : TStage {
+        std::shared_ptr<TRuntimeFilterProbeState> State;
+        ERuntimeFilterBatch Batch = ERuntimeFilterBatch::Skip;
+        bool Active = false;
+    };
+
+    std::vector<TBoundStage> Stages_;
+    std::vector<int64_t> Columns_;
+    std::shared_ptr<TAuxInput> AuxInput_;
+    // The batch's selection, and the last stage's hashes when it is active.
+    std::unique_ptr<uint8_t[]> Selection_;
+    std::unique_ptr<uint64_t[]> Hashes_;
+    size_t Last_ = 0;
+    // The hashes and selections of the stages before the last.
+    std::vector<uint64_t> StageHashes_;
+    std::vector<uint8_t> StageMasks_[2];
+};
+
 struct TRuntimeFilterBuildCode {
     THashShuffleCode::THash Hash;
     // Build lanes share a producer binding; each publishes one partial.
@@ -178,24 +221,31 @@ struct TMergeCode {
 
 class TSourceTask final : public ITask {
 public:
+    // A scan with `filter`, which its state passes to its source, waits for the filter.
     TSourceTask(
         std::shared_ptr<const TSourceCode> code,
         std::shared_ptr<void> state,
-        TOutputPort output);
+        TOutputPort output,
+        std::shared_ptr<TScanFilter> filter = nullptr);
 
     ETaskResult Execute() override;
     void ConfigureInstrumentation(TTaskInstrumentationSetup& setup) override;
     bool RebindPort(const TPortRebind& rebind) override;
+    bool WantsInput(const TTaskEdge& edge) const noexcept override;
+    bool TryNotifyDependency() noexcept override;
 
     // Only for a task built with empty code (a remote source), before it is scheduled.
     void BindCode(std::shared_ptr<const TSourceCode> code, std::shared_ptr<void> state);
     const std::shared_ptr<const TSourceCode>& Code() const;
+    TScanFilter* Filter() const;
 
 private:
     std::shared_ptr<const TSourceCode> Code_;
     std::shared_ptr<void> State_;
     TOutputPort Output_;
+    std::shared_ptr<TScanFilter> Filter_;
     bool Finished_ = false;
+    std::atomic<bool> DependencyNotified_ = false;
 };
 
 class TRuntimeFilterTask final : public ITask {
@@ -243,6 +293,7 @@ public:
     ETaskResult Execute() override;
     void ConfigureInstrumentation(TTaskInstrumentationSetup& setup) override;
     bool RebindPort(const TPortRebind& rebind) override;
+    const IRuntimeFilterProducer* Producer() const;
 
 private:
     TRuntimeFilterBuilder MakeBuilder() const;

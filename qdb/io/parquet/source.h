@@ -17,11 +17,12 @@
 #include <unordered_set>
 #include <vector>
 
-namespace arrow { class RecordBatchReader; class Schema; }
+namespace arrow { class Schema; }
 
 namespace NQdb {
 
 class TParquetColumnScan;
+struct TColumnRead;
 struct TParquetFileData;
 
 // Arrow memory pools are process singletons, so the choice is process-wide.
@@ -41,7 +42,8 @@ public:
     std::unique_ptr<ISource> MakeSource(
         std::optional<std::vector<int>> rowGroups = std::nullopt,
         std::optional<std::unordered_set<std::string>> restrictedColumns = std::nullopt,
-        std::vector<TDictionaryColumn> dictionaryColumns = {}) const override;
+        std::vector<TDictionaryColumn> dictionaryColumns = {},
+        std::shared_ptr<TStringCodes> stringCodes = nullptr) const override;
     std::vector<std::string> DictionaryColumns(
         std::span<const std::string> columns,
         const std::optional<std::vector<int>>& rowGroups) const override;
@@ -79,6 +81,7 @@ public:
     TSchema Schema(NQumir::NAst::TTypeFactory& types) const override;
     const TStatsPtr Stats() const override;
     bool Next(TRowSet& rowSet) override;
+    bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override;
 
 private:
     friend class TParquetFile;
@@ -86,16 +89,28 @@ private:
         std::shared_ptr<TParquetFileData> file,
         std::optional<std::vector<int>> rowGroups,
         std::optional<std::unordered_set<std::string>> restrictedColumns,
-        std::vector<TDictionaryColumn> dictionaryColumns);
+        std::vector<TDictionaryColumn> dictionaryColumns,
+        std::shared_ptr<TStringCodes> stringCodes);
 
-    void ResetReader();
     std::vector<int> EffectiveRowGroups() const;
     std::vector<int> EffectiveFileColumnIndexes() const;
 
     void SelectColumns();
     void RefreshSchema();
     bool RowIdRequested() const;
-    void EnsureOpen();
+    // The rows of the row group being read.
+    int64_t RowGroupRows() const;
+    bool Read(TRowSet& rowSet, IScanFilter* filter);
+    // The ColumnScans_ of the row `columns` when they all are FixedWidth, else none.
+    std::vector<size_t> KeyScans(std::span<const int64_t> columns) const;
+    // Decodes the `scans` of a batch of `rows` into `reads` and runs `filter` over them: the
+    // rows it keeps.
+    size_t FilterKeys(
+        int64_t rows, const std::vector<size_t>& scans, IScanFilter& filter, std::vector<TColumnRead>& reads);
+    // The batch of the next `rows` rows: `reads` holds the columns already read. With
+    // `selection`, the other columns are stored for the rows it keeps (TParquetColumnScan::Read).
+    void ReadBatch(
+        int64_t rows, std::vector<TColumnRead>& reads, TRowSet& rowSet, const uint8_t* selection = nullptr);
 
     std::shared_ptr<TParquetFileData> File_;
     // nullopt means the full file; an engaged empty vector is an empty scan.
@@ -103,8 +118,8 @@ private:
     std::optional<std::unordered_set<std::string>> RestrictedColumns_;
     // String columns read as codes; each must be a column that ColumnScans_ read.
     std::vector<TDictionaryColumn> DictionaryColumns_;
-    std::shared_ptr<arrow::RecordBatchReader> Reader_;
-    // File fields in output order; the decimal and string ones are read by ColumnScans_.
+    std::shared_ptr<TStringCodes> StringCodes_;
+    // File fields in output order; ColumnScans_ read those of a type qdb has.
     std::vector<int> SelectedColumns_;
     struct TColumnScan {
         size_t Position = 0;

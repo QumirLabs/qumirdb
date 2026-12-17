@@ -33,8 +33,9 @@
   ;;   [8, 8 + key)  the LookupKey struct of the row;
   ;;   then one validity byte per nullable payload column, the mark byte of a
   ;;   SEMI / ANTI build side, and the payload values at their natural
-  ;;   alignment; strings are StringView handles that point into the retained
-  ;;   input batch, so string bytes are not copied.
+  ;;   alignment. The key is the stored key, whose strings, like the payload
+  ;;   strings, point into one slice of the owned arena (owned_blocks.oz) per
+  ;;   row, so a build batch is given back once its rows are appended.
   ;;
   ;; Rows with equal keys are chained through their first word, so every row
   ;; of a chain matches once its head matched. The build links rows from the
@@ -42,7 +43,7 @@
   ;; symmetric table's buckets.
   ;;
   ;; The stage (kernel/state/row_join.oz) owns the zeroed RowArena / RowTable /
-  ;; RowScratch structs and the retained input batches.
+  ;; RowScratch structs and the owned arena of the rows' strings.
 
   ;; ---- chains of rows with equal keys ----
 
@@ -67,16 +68,17 @@
       (var entries = (field table Entries))
       (= entries [(cast off i64)] (call rt_entry salt row))))
 
-  ;; ---- build and probe, generic over the join's LookupKey ----
-  ;; The key struct of a build row sits at key_offset. rh_key_equal is the
-  ;; join's overload for that key; witness only names the key type.
+  ;; ---- build and probe, generic over the join's key types ----
+  ;; The stored key of a build row sits at key_offset; a probe row has a lookup
+  ;; key. rh_key_equal is the join's overload for them; the witnesses only name
+  ;; the key types.
 
   ;; Sizes the table and links every arena row into it, from the last row to
   ;; the first: an empty entry starts a new key, a salt match with an equal key
   ;; chains the row in front of that key's rows, anything else moves to the
   ;; next entry.
-  (fun jr_build_rows [Key] ((var table <ref RowTable>) (var arena <ref RowArena>)
-                            (var key_offset i64) (var witness <ptr Key>)) -> bool
+  (fun jr_build_rows [StoredKey] ((var table <ref RowTable>) (var arena <ref RowArena>)
+                                  (var key_offset i64) (var witness <ptr StoredKey>)) -> bool
     (block
       (if (! (call rt_init table (field arena Rows))) (block (return #f)))
       (var blocks = (field arena Blocks))
@@ -98,7 +100,7 @@
               (var salt = (call rt_salt h))
               (var off = (: 0 u64))
               (var e = (call rt_seek table (>> h shift) salt off))
-              (var row_key = (cast (+ (cast row i64) key_offset) <ptr Key>))
+              (var row_key = (cast (+ (cast row i64) key_offset) <ptr StoredKey>))
               (var done = #f)
               (while (! done)
                 (block
@@ -108,7 +110,7 @@
                       (= done #t))
                     (block
                       (var head = (call rt_entry_row e))
-                      (var head_key = (cast (+ (cast head i64) key_offset) <ptr Key>))
+                      (var head_key = (cast (+ (cast head i64) key_offset) <ptr StoredKey>))
                       (if (call rh_key_equal (index head_key 0) (index row_key 0))
                         (block
                           (call jrt_link table off salt row head)
@@ -190,16 +192,17 @@
   ;; (stream row id, row pointer) in (left, right) order. Inlined into the
   ;; generated jr_probe_batch so that its constant arguments fold away in
   ;; jr_match_chain: left as checks per chain row they cost an inner join 6%.
-  (fun jr_probe_candidates [Key] ((var table <ref RowTable>) (var s <ref RowScratch>)
-                                  (var pairs <ref PairBuffer>) (var batch <ref TRowSet>)
-                                  (var count i64) (var key_offset i64)
-                                  (var probe_is_left bool) (var emit_unmatched bool)
-                                  (var on_match i64) (var mark_offset i64)
-                                  (var has_residual bool) (var strings <ptr i8>)
-                                  (var witness <ptr Key>)) -> bool
+  (fun jr_probe_candidates [StoredKey LookupKey]
+       ((var table <ref RowTable>) (var s <ref RowScratch>)
+        (var pairs <ref PairBuffer>) (var batch <ref TRowSet>)
+        (var count i64) (var key_offset i64)
+        (var probe_is_left bool) (var emit_unmatched bool)
+        (var on_match i64) (var mark_offset i64)
+        (var has_residual bool) (var strings <ptr i8>)
+        (var stored_witness <ptr StoredKey>) (var lookup_witness <ptr LookupKey>)) -> bool
     (attrs inline)
     (block
-      (var keys = (cast (field s Keys) <ptr Key>))
+      (var keys = (cast (field s Keys) <ptr LookupKey>))
       (var rows = (field s Rows))
       (var work = (field s Work))
       (var entries = (field s Entries))
@@ -219,7 +222,7 @@
               (if (!= e (: 0 u64))
                 (block
                   (var row = (call rt_entry_row e))
-                  (var row_key = (cast (+ (cast row i64) key_offset) <ptr Key>))
+                  (var row_key = (cast (+ (cast row i64) key_offset) <ptr StoredKey>))
                   (if (call rh_key_equal (index row_key 0) (index keys j))
                     (block
                       (var matched = (call jr_match_chain pairs row batch (index rows j)
@@ -326,15 +329,13 @@
       (var slot = (cast (+ (cast dst i64) offset) <ptr BinInt>))
       (= slot [0] value)))
 
-  ;; Stores a StringView into the column's bytes; the batch stays retained.
-  (fun jr_store_string ((var dst <ptr u8>) (var offset i64) (var valid_offset i64)
-                        (var col <ref TColumn>) (var row i64))
+  ;; The string of row `row`, an empty view for NULL; it points into the column.
+  (fun jr_string_at ((var col <ref TColumn>) (var row i64)) -> StringView
+    (attrs inline)
     (block
-      (var valid = (call jr_col_valid col row))
-      (call jr_store_valid dst valid_offset valid)
       (var begin = 0)
       (var len = 0)
-      (if valid
+      (if (call jr_col_valid col row)
         (block
           (if (== (cast (field col OffsetWidth) i64) 4)
             (block
@@ -348,9 +349,25 @@
               (var base = (index src_offsets 0))
               (= begin (- (index src_offsets row) base))
               (= len (- (index src_offsets (+ row 1)) (index src_offsets row)))))))
-      (var slot = (cast (+ (cast dst i64) offset) <ptr i64>))
-      (= slot [0] (+ (cast (field col Data) i64) begin))
-      (= slot [1] len)))
+      (return (call qdb_sv_from_ptr (cast (+ (cast (field col Data) i64) begin) <ptr u8>) len))))
+
+  ;; Copies the bytes of `view` to `owned_at`, which moves past them.
+  (fun jr_own_string ((var view StringView) (var owned_at <ref i64>)) -> StringView
+    (attrs inline)
+    (block
+      (var at = owned_at)
+      (var data = (cast at <ptr u8>))
+      (var size = (call qdb_string_copy_bytes data (field view Data) (field view Size)))
+      (= owned_at (+ at size))
+      (return (call qdb_sv_from_ptr data size))))
+
+  ;; Stores `view`, whose bytes the rows own, as the string of row `row` of col.
+  (fun jr_store_string ((var dst <ptr u8>) (var offset i64) (var valid_offset i64)
+                        (var col <ref TColumn>) (var row i64) (var view StringView))
+    (block
+      (call jr_store_valid dst valid_offset (call jr_col_valid col row))
+      (var slot = (cast (+ (cast dst i64) offset) <ptr StringView>))
+      (= slot [0] view)))
 
   ;; ---- output: row -> column ----
   ;; Same output format as jt_materialize_*_column (materialize.oz); the pair

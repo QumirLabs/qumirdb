@@ -155,6 +155,11 @@ BuildRowJoinKernelLibrary(TQueryModules& modules) {
     if (auto e = AddParsedKernel(modules, *library, ".", "row_table.oz", {"ra_destroy", "rt_destroy"})) {
         return std::unexpected(*e);
     }
+    // The owned arena of the build rows' strings, freed with the allocation domain too.
+    if (auto e = AddParsedKernel(modules, *library, "aggregation", "owned_blocks.oz",
+            {"aht_owned_arena_alloc", "owned_arena_rewind", "aht_owned_arena_rewind"})) {
+        return std::unexpected(*e);
+    }
     if (auto e = AddParsedKernel(modules, *library, "join", "join_rows.oz")) {
         return std::unexpected(*e);
     }
@@ -226,12 +231,13 @@ BuildFilterProgramAst(
     const std::unordered_map<std::string, int32_t>& fieldIndices,
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
-    NQumir::NAst::TTypePtr stringViewType)
+    NQumir::NAst::TTypePtr stringViewType,
+    const std::vector<TDictTable>& tables)
 {
     using namespace NQumir::NAst;
     auto entry = GenFilterKernelAst(
         types, std::move(predicate), inputType, fieldIndices, columnType, rowSetType,
-        stringViewType);
+        stringViewType, tables);
     auto block = TMaybeNode<TBlockExpr>(entry);
     if (!block) {
         return std::unexpected(NQumir::TError(

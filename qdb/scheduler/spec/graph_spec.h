@@ -145,6 +145,21 @@ struct TScanMorselsSpec {
     }
 };
 
+// A runtime filter a scan probes as it decodes its key columns, once the filter
+// is published. The build lanes it waits for are the sources of the scan's
+// dependency edges.
+struct TScanProbeSpec {
+    // The probe side of a join hash over the scan's key columns.
+    TJoinHashPlanData Hash;
+    uint32_t Filter = 0;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.Hash);
+        v(self.Filter);
+    }
+};
+
 // Path names the same file wherever the graph runs.
 struct TParquetScanNode {
     TPortSpec Out;
@@ -157,6 +172,8 @@ struct TParquetScanNode {
     std::optional<TScanMorselsSpec> Morsels;
     // String columns read as dictionary codes, as the lowering chose them from the footer.
     std::vector<TDictionaryColumn> DictionaryColumns;
+    // In plan order: the rows go on with the hashes of the last one.
+    std::vector<TScanProbeSpec> Probes;
 
     void Fields(this auto& self, auto& v)
     {
@@ -166,6 +183,7 @@ struct TParquetScanNode {
         v(self.RowGroups);
         v(self.Morsels);
         v(self.DictionaryColumns);
+        v(self.Probes);
     }
 };
 
@@ -179,28 +197,19 @@ struct TOneRowNode {
     }
 };
 
-struct TFilterNode {
+// Filters and projects, then optionally an aggregate, in one kernel
+// (kernel/state/pipeline.oz).
+struct TPipelineNode {
     TPortSpec In;
     TPortSpec Out;
-    TFilterPlanData Plan;
+    uint32_t Kernel = 0;
+    TPipelinePlan Plan;
 
     void Fields(this auto& self, auto& v)
     {
         v(self.In);
         v(self.Out);
-        v(self.Plan);
-    }
-};
-
-struct TProjectNode {
-    TPortSpec In;
-    TPortSpec Out;
-    TProjectPlanData Plan;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.In);
-        v(self.Out);
+        v(self.Kernel);
         v(self.Plan);
     }
 };
@@ -297,50 +306,6 @@ struct TWindowRangeNode {
         v(self.Right);
         v(self.Out);
         v(self.Plan);
-    }
-};
-
-// A blocking aggregate over all its input rows.
-struct TAggregateNode {
-    TPortSpec In;
-    TPortSpec Out;
-    uint32_t Kernel = 0;
-    std::vector<int64_t> StringMetadataBuffers;
-    TAggregateTablePlan Table;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.In);
-        v(self.Out);
-        v(self.Kernel);
-        v(self.StringMetadataBuffers);
-        v(self.Table);
-    }
-};
-
-// The partial phase of a grouped cascade (kernel/state/aggregate.oz): a
-// bounded aggregate that hands its rows through PassThrough once hashing stops
-// paying off.
-struct TPartialAggregateNode {
-    TPortSpec In;
-    TPortSpec Out;
-    uint32_t Kernel = 0;
-    std::vector<int64_t> StringMetadataBuffers;
-    TAggregateTablePlan Table;
-    TPartialAggregatePolicy Policy;
-    // Turns input rows into single-row partial states; without it the table
-    // is only bounded. Its project runs in Kernel: its own Kernel is unused.
-    std::optional<TProjectPlanData> PassThrough;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.In);
-        v(self.Out);
-        v(self.Kernel);
-        v(self.StringMetadataBuffers);
-        v(self.Table);
-        v(self.Policy);
-        v(self.PassThrough);
     }
 };
 
@@ -727,11 +692,11 @@ struct TSumRunsNode {
 
 using TNodeBody = std::variant<
     TForwardNode, TRemoteSourceNode, TRemoteSinkNode, TSinkWriterNode,
-    TParquetScanNode, TOneRowNode, TFilterNode, TProjectNode, TSortNode, TSortMergeNode,
-    TWindowNode, TAggregateNode, THashShuffleNode, THashJoinNode, TRowJoinNode,
+    TParquetScanNode, TOneRowNode, TPipelineNode, TSortNode, TSortMergeNode,
+    TWindowNode, THashShuffleNode, THashJoinNode, TRowJoinNode,
     TCrossJoinNode, TLimitNode, TLateLookupNode, TLateMergeNode,
     TCteProducerNode, TCtePublishNode, TCteConsumerNode, TCteSinkNode, TCteSourceNode,
-    TPartialAggregateNode, TGroupingSetsAggregateNode, TRuntimeFilterNode, TRuntimeFilterBuildNode,
+    TGroupingSetsAggregateNode, TRuntimeFilterNode, TRuntimeFilterBuildNode,
     TRuntimeFilterSinkNode, TRuntimeFilterSourceNode,
     TWindowSampleNode, TWindowRouteNode, TWindowRangeNode, TSumRunsNode>;
 
@@ -740,6 +705,7 @@ struct TNodeSpec {
     TTaskGroupId TaskGroupId = InvalidTaskGroupId;
     std::string DebugKind;
     std::string DebugLabel;
+    std::vector<TFusedStage> FusedStages;
     TNodeBody Body;
 
     void Fields(this auto& self, auto& v)
@@ -748,6 +714,7 @@ struct TNodeSpec {
         v(self.TaskGroupId);
         v(self.DebugKind);
         v(self.DebugLabel);
+        v(self.FusedStages);
         v(self.Body);
     }
 };
@@ -842,6 +809,9 @@ struct TNodeTaskContext {
     std::vector<std::shared_ptr<TRuntimeFilterExport>> RuntimeFilterExports;
     // By TScanMorselsSpec::Queue: filled by the scan lanes as they are built.
     std::unordered_map<uint32_t, std::shared_ptr<TScanMorselQueue>> ScanMorselQueues;
+    // The codes of the interned dictionary columns, one space for all scans of the graph:
+    // codes meet only within a graph, as connections between graphs carry no dictionaries.
+    std::shared_ptr<TStringCodes> StringCodes;
 };
 
 // Builds the CTE spools and consumer states of the tables past those the
@@ -862,7 +832,8 @@ void AppendRuntimeFilterBindings(
 // lowerer builds the tasks of these kinds through this too. A runtime filter
 // task stays unbound until BindRuntimeFilterTask, a runtime filter sink until
 // TRuntimeFilterSinkTask::BindNode, a scan's runtime filters until
-// BindScanRuntimeFilters. Throws std::runtime_error on an invalid body.
+// BindScanRuntimeFilters and its probes until BindScanProbe. Throws
+// std::runtime_error on an invalid body.
 std::unique_ptr<ITask> MakeNodeTask(
     const TNodeBody& body, const std::vector<IConnection*>& connections, TNodeTaskContext& context);
 
@@ -874,6 +845,10 @@ void BindRuntimeFilterTask(
 // Adds the runtime filters of a scan lane, which MakeNodeTask leaves out, to
 // the morsel queue of its scan.
 void BindScanRuntimeFilters(const TParquetScanNode& node, const TNodeTaskContext& context);
+
+// Binds probe `index` of the scan task MakeNodeTask built for `node`, held by `task`.
+void BindScanProbe(
+    const TParquetScanNode& node, size_t index, TTaskNode& task, const TNodeTaskContext& context);
 
 // Builds an unsealed graph: node i has ExecutionSlot i. Remote source and sink
 // tasks, runtime filter and CTE sources and sinks among them, have empty code,

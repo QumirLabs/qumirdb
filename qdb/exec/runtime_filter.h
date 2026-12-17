@@ -164,8 +164,6 @@ struct alignas(64) TRuntimeFilterProbeState {
     size_t SampleBatches = 0;
     size_t PauseBatches = 0;
     size_t PauseMultiplier = 0;
-    std::vector<uint64_t> SelectedHashes;
-    std::vector<uint8_t> SelectedOutput;
 
     void RecordBloomBatch(size_t rows, size_t accepted);
 };
@@ -179,6 +177,15 @@ public:
     virtual void FinishProducer(TRuntimeFilterPartial&& partial) = 0;
 };
 
+// How a consumer takes its next batch.
+enum class ERuntimeFilterBatch {
+    Probe,
+    // The filter is not ready or has no words: the batch passes.
+    Skip,
+    // The weak-filter policy pauses the probe: the batch passes.
+    Pause,
+};
+
 class IRuntimeFilterProbe {
 public:
     virtual ~IRuntimeFilterProbe() = default;
@@ -188,12 +195,18 @@ public:
     virtual std::shared_ptr<TRuntimeFilterProbeState> CreateProbeState();
     // Check before allocating masks or computing hashes. False passes the input
     // through unchanged. rows counts only rows in the incoming selection.
-    virtual bool BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const;
-    // Requires a successful BeginBatch. Returns the number of accepted rows.
+    bool BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const;
+    // BeginBatch in two steps, for a consumer that learns the rows coming to the
+    // filter only after it decides: how the next batch is taken, then its rows.
+    virtual ERuntimeFilterBatch NextBatch(TRuntimeFilterProbeState& state) const;
+    virtual void CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch batch) const;
+    // Requires a successful BeginBatch, whose rows `selected` are: those `selection`
+    // selects, all without one. Returns the number of accepted rows.
     virtual size_t MayContainBatch(
         std::span<const uint64_t> hashes,
         std::span<uint8_t> output,
         TRuntimeFilterProbeState& state,
+        size_t selected,
         std::span<const uint8_t> selection = {}) const = 0;
     // Once Ready(): one range per join key, or none when a producer did not
     // track them.
@@ -249,29 +262,30 @@ public:
     void SetProducerCount(size_t producers);
     void FinishProducer(TRuntimeFilterPartial&& partial) override;
     std::shared_ptr<TRuntimeFilterProbeState> CreateProbeState() override;
-    bool BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const override;
+    ERuntimeFilterBatch NextBatch(TRuntimeFilterProbeState& state) const override;
+    void CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch batch) const override;
     size_t MayContainBatch(
         std::span<const uint64_t> hashes,
         std::span<uint8_t> output,
         TRuntimeFilterProbeState& state,
+        size_t selected,
         std::span<const uint8_t> selection = {}) const override;
     std::span<const TRuntimeFilterKeyRange> KeyRanges() const override;
 
     bool Ready() const override { return Ready_.load(std::memory_order_acquire); }
-    bool UsesBloom() const { return Ready() && Data_.Kind == EKind::Bloom; }
+    // Whether the filter came from the shared Bloom words rather than from the distinct hashes.
+    bool UsesBloom() const { return Ready() && Data_.FromBloom; }
     void StartExecutionClock();
     // Only while execution is quiescent; probe counters are task-local.
     TRuntimeFilterStats StatsSnapshot() const;
 
 private:
-    // Values are the kernel's filter kinds.
-    enum class EKind : int64_t { PassAll, Exact, Bloom };
     // Written by the last producer, immutable after Ready_ is published.
     struct TPublishedData {
-        EKind Kind = EKind::PassAll;
-        // The exact table or the Bloom words.
+        // The Bloom words; none passes every key.
         std::vector<uint64_t> Words;
-        // Valid even when Kind is PassAll: every producer contributed them.
+        bool FromBloom = false;
+        // Valid even without Words: every producer contributed them.
         std::vector<TRuntimeFilterKeyRange> KeyRanges;
         TRuntimeFilterStats Stats;
     };

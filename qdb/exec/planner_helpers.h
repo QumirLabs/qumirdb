@@ -23,17 +23,6 @@
 
 namespace NQdb {
 
-// The filter plan data and output type; the process is built from a kernel slot.
-struct TFilterPlan {
-    NQumir::NAst::TTypePtr OutputType = nullptr;
-    TFilterPlanData Plan;
-};
-
-// The project plan data and output type; the process is built from a kernel slot.
-struct TProjectPlan {
-    NQumir::NAst::TTypePtr OutputType = nullptr;
-    TProjectPlanData Plan;
-};
 
 struct TFilterColumnPlan {
     NQumir::NAst::TTypePtr OutputType = nullptr;
@@ -212,24 +201,26 @@ bool RowJoinTableServes(
     EJoinBuildSide buildSide);
 std::string_view JoinBuildSideName(EJoinBuildSide side);
 
-TFilterPlan BuildFilterPlan(
-    NQumir::NAst::TTypeFactory& types,
-    TFilterOperator& filter,
-    const NQumir::NAst::TTypePtr& inputType,
-    TKernelCompilerOptions options);
-
-TProjectPlan BuildProjectPlan(
-    NQumir::NAst::TTypeFactory& types,
-    TProjectOperator& project,
-    const NQumir::NAst::TTypePtr& inputType,
-    TKernelCompilerOptions options,
-    bool decodeCodes = false);
-
-// The project of BuildProjectPlan before its compilation: Plan.Kernel is unset,
-// Spec is the kernel's.
-struct TProjectStagePlan : TProjectPlan {
+// A step of a pipeline (kernel/state/pipeline.oz) before its compilation: its
+// output type, its plan data and the spec of its entry point.
+struct TFilterStagePlan {
+    NQumir::NAst::TTypePtr OutputType = nullptr;
+    TFilterPlanData Plan;
     NKernel::TOperatorKernelSpec Spec;
 };
+
+struct TProjectStagePlan {
+    NQumir::NAst::TTypePtr OutputType = nullptr;
+    TProjectPlanData Plan;
+    NKernel::TOperatorKernelSpec Spec;
+};
+
+TFilterStagePlan PlanFilterStage(
+    NQumir::NAst::TTypeFactory& types,
+    TFilterOperator& filter,
+    const NQumir::NAst::TStructType& inputType,
+    const NKernel::TAnnotationContext& annotation,
+    TRuntimeContext* runtimeContext);
 
 TProjectStagePlan PlanProjectStage(
     NQumir::NAst::TTypeFactory& types,
@@ -241,10 +232,14 @@ TProjectStagePlan PlanProjectStage(
 
 // The project that decodes the DictString columns of `inputType` into dense strings,
 // views of their entries that the project copies, and passes the other columns through.
-TProjectPlan BuildDictDecodePlan(
+TProjectStagePlan PlanDictDecodeStage(
     NQumir::NAst::TTypeFactory& types,
-    const NQumir::NAst::TTypePtr& inputType,
-    TKernelCompilerOptions options);
+    const NQumir::NAst::TStructType& inputType,
+    const NKernel::TAnnotationContext& annotation,
+    TRuntimeContext* runtimeContext);
+
+// The layout codes of the columns of a pipeline's input rows (TPipelinePlan).
+std::vector<int64_t> PipelineInputLayouts(const NQumir::NAst::TTypePtr& rowType);
 
 // Compiles the sort kernel and returns the plan data the task binds it from.
 // topLimit makes it a top-sort that keeps that many rows.

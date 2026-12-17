@@ -1,6 +1,5 @@
 project (distinct_f, c)
-└─ aggregate keys=[__group__] aggs=[count_0=count, count_1=sum]
-   └─ project (q.f, partial_0, __group__)
-      └─ aggregate keys=[q.f] aggs=[partial_0=count]
-         └─ project (q.f)
-            └─ source t AS t
+└─ aggregate aggs=[count_0=count, count_1=sum]
+   └─ aggregate keys=[q.f] aggs=[partial_0=count]
+      └─ project (q.f)
+         └─ source t AS t

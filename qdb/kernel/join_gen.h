@@ -239,7 +239,7 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
 
 // Row join table (kernel/join/join_rows.oz): the layout of one build row.
 // Every field of the payload type is a payload column, in field order; the
-// LookupKey struct sits at KeyOffset, after the hash/next word.
+// StoredKey struct sits at KeyOffset, after the hash/next word.
 struct TRowJoinColumn {
     enum class EKind {
         Fixed,
@@ -255,12 +255,15 @@ struct TRowJoinColumn {
     int64_t ValidOffset = -1;
     int64_t FixedWidth = 0;
     NQumir::NAst::TTypePtr StorageType = nullptr;
+    // The key field of a string column that is a build key column: the column
+    // shares the key's owned bytes. -1 for none.
+    int32_t KeyField = -1;
 };
 
 struct TRowJoinLayout {
     int64_t KeyOffset = 8;
     int64_t RowBytes = 0;
-    // A row points into its input batch: it has a string key or payload.
+    // A row owns string bytes: it has a string key or payload.
     bool HasString = false;
     std::vector<TRowJoinColumn> Columns;
     // Byte offset of the mark byte of a SEMI/ANTI build side, which a probe
@@ -275,6 +278,7 @@ TRowJoinLayout BuildRowJoinLayout(
     NQumir::NAst::TTypeFactory& types,
     const NQumir::NAst::TStructType& payloadType,
     const TJoinKeyDescriptor& key,
+    bool buildIsLeft,
     bool marked);
 
 // External types the row join generators refer to by name.
@@ -288,11 +292,14 @@ struct TRowJoinGenTypes {
     NQumir::NAst::TTypePtr Scratch = nullptr;
 };
 
-// jr_append_batch(arena, batch, key_columns) -> bool: appends every selected
-// row with a valid key to the arena with its hash, key and payload, and an
-// unset mark when the layout has one. With nullKeys it appends the selected
-// rows whose key is NULL instead: the rows an ANTI join emits without a probe,
-// which it keeps in an arena that no table indexes.
+// jr_append_batch(arena, batch, key_columns, owned_blocks, owned_count,
+// owned_capacity) -> bool: appends every selected row with a valid key to the
+// arena with its hash, stored key and payload, and an unset mark when the
+// layout has one. The strings of a row are copied to one slice of the owned
+// arena that the last three name (owned_arena_alloc), so the batch is not
+// needed afterwards. With nullKeys it appends the selected rows whose key is
+// NULL instead: the rows an ANTI join emits without a probe, which it keeps in
+// an arena that no table indexes.
 NQumir::NAst::TExprPtr GenRowJoinAppendAst(
     NQumir::NAst::TTypeFactory& types,
     const TJoinKeyDescriptor& key,

@@ -25,6 +25,7 @@ add_library(qumirdb
     io/parquet/row_group_predicate.cpp
     io/row_layouts.cpp
     io/rowset_ops.cpp
+    io/string_codes.cpp
     io/text/sink.cpp
     plan/ops/source.cpp
     plan/ops/filter.cpp
@@ -113,6 +114,7 @@ add_library(qumirdb
     scheduler/impl/executor.cpp
     scheduler/graph.cpp
     scheduler/spec/graph_spec.cpp
+    scheduler/lowering/pipeline_window.cpp
     scheduler/lowering/plan_lowerer.cpp
     scheduler/tasks/runtime_adapter.cpp
     scheduler/lowering/scan_split.cpp
@@ -153,9 +155,8 @@ target_link_libraries(qumirdb PUBLIC
 set(QDB_STATE_LIBRARIES
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/aggregate.oz
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/cross_join.oz
-    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/filter.oz
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/join.oz
-    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/project.oz
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/pipeline.oz
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/row_join.oz
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/sort.oz
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/sum_runs.oz

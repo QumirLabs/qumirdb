@@ -1,5 +1,6 @@
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/exec/runtime_context.h>
+#include <qdb/io/io.h>
 #include <qdb/kernel/generated.h>
 
 #include <algorithm>
@@ -11,8 +12,8 @@
 namespace NQdb {
 namespace {
 
-// A Bloom filter is a power-of-two number of 64-byte blocks.
-constexpr size_t BloomBytesPerBlock = 8 * sizeof(uint64_t);
+// A Bloom filter is a power-of-two number of words, at least eight.
+constexpr size_t MinBloomBytes = 8 * sizeof(uint64_t);
 
 // A lane queues up to 128 hashes for each of up to 128 stripes, 128 KiB: the
 // stripe locks stay uncontended and an insert stays within 1/128 of the
@@ -20,11 +21,8 @@ constexpr size_t BloomBytesPerBlock = 8 * sizeof(uint64_t);
 constexpr size_t BloomStripes = 128;
 constexpr size_t BloomQueueRows = 128;
 
-// Smaller batches use the scalar Bloom probe.
-constexpr size_t VectorProbeRows = 8192;
-
 size_t NormalizeBloomBytes(size_t bytes) {
-    return bytes < BloomBytesPerBlock ? 0 : std::bit_floor(bytes);
+    return bytes < MinBloomBytes ? 0 : std::bit_floor(bytes);
 }
 
 // Mirror RuntimeFilterPartial, RuntimeFilterPublish and RuntimeFilterData in
@@ -53,7 +51,6 @@ struct TPublishState {
 };
 
 struct TFilterData {
-    int64_t Kind;
     const uint64_t* Words;
     int64_t WordCount;
 };
@@ -61,7 +58,7 @@ struct TFilterData {
 static_assert(sizeof(TRuntimeFilterBuildState) == 16 * sizeof(int64_t));
 static_assert(sizeof(TPartialView) == 4 * sizeof(int64_t));
 static_assert(sizeof(TPublishState) == 13 * sizeof(int64_t));
-static_assert(sizeof(TFilterData) == 3 * sizeof(int64_t));
+static_assert(sizeof(TFilterData) == 2 * sizeof(int64_t));
 
 using EMode = TRuntimeFilterBuildState::EMode;
 using EWant = TRuntimeFilterBuildState::EWant;
@@ -71,8 +68,7 @@ enum EEntry : size_t { Build, Publish, Probe, Insert };
 
 using TBuild = int64_t (*)(TRuntimeFilterBuildState*, const uint64_t*, const uint8_t*, int64_t);
 using TPublish = void (*)(TPublishState*, const TPartialView*, int64_t);
-using TProbe = int64_t (*)(const TFilterData*, const uint64_t*, const uint8_t*, uint8_t*,
-    int64_t, int64_t, uint64_t*, uint8_t*);
+using TProbe = int64_t (*)(const TFilterData*, const uint64_t*, const uint8_t*, uint8_t*, int64_t);
 using TInsert = void (*)(uint64_t*, int64_t, const uint64_t*, int64_t);
 
 template <typename T, typename... TArgs>
@@ -102,11 +98,6 @@ void Free(std::vector<T>& storage) {
     std::vector<T>().swap(storage);
 }
 
-size_t SelectedRows(size_t rows, std::span<const uint8_t> selection) {
-    return selection.empty() ? rows : static_cast<size_t>(std::count_if(
-        selection.begin(), selection.end(), [](uint8_t value) { return value != 0; }));
-}
-
 void CheckBatchSizes(size_t rows, size_t output, size_t selection) {
     if (rows != output || (selection != 0 && selection != rows)) {
         throw std::logic_error("runtime filter batch size mismatch");
@@ -134,8 +125,20 @@ std::shared_ptr<TRuntimeFilterProbeState> IRuntimeFilterProbe::CreateProbeState(
 }
 
 bool IRuntimeFilterProbe::BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const {
+    if (!rows) {
+        return false;
+    }
+    const auto batch = NextBatch(state);
+    CountBatch(state, rows, batch);
+    return batch == ERuntimeFilterBatch::Probe;
+}
+
+ERuntimeFilterBatch IRuntimeFilterProbe::NextBatch(TRuntimeFilterProbeState&) const {
+    return ERuntimeFilterBatch::Probe;
+}
+
+void IRuntimeFilterProbe::CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch) const {
     state.ProbeRows += rows;
-    return rows != 0;
 }
 
 TRuntimeFilterBloom::TRuntimeFilterBloom(
@@ -143,10 +146,9 @@ TRuntimeFilterBloom::TRuntimeFilterBloom(
     : RuntimeContext_(std::move(runtimeContext))
 {
     CheckKernels(RuntimeContext_);
-    const size_t blocks = NormalizeBloomBytes(bytes) / BloomBytesPerBlock;
-    WordCount_ = blocks * BloomBytesPerBlock / sizeof(uint64_t);
-    Stripes_ = std::min(BloomStripes, blocks);
-    StripeShift_ = Stripes_ ? std::countr_zero(blocks) - std::countr_zero(Stripes_) : 0;
+    WordCount_ = NormalizeBloomBytes(bytes) / sizeof(uint64_t);
+    Stripes_ = std::min(BloomStripes, WordCount_);
+    StripeShift_ = Stripes_ ? std::countr_zero(WordCount_) - std::countr_zero(Stripes_) : 0;
     Locks_ = std::make_unique<TStripeLock[]>(Stripes_);
 }
 
@@ -178,7 +180,7 @@ void TRuntimeFilterBuilder::Add(
     std::span<const uint64_t> hashes, std::span<const uint8_t> selection)
 {
     CheckBatchSizes(hashes.size(), hashes.size(), selection.size());
-    BuildRows_ += SelectedRows(hashes.size(), selection);
+    BuildRows_ += SelectedRows(hashes.size(), selection.empty() ? nullptr : selection.data());
     size_t row = 0;
     // The kernel stops only to ask for storage or an insert, and continues
     // from that row.
@@ -344,7 +346,8 @@ void TRuntimeFilter::BuildPublishedData() {
         keys.resize(std::min(exactHashes, MaxKeys_ + 1));
         setCtrl.resize(SetCapacity(exactKeys));
         setSlots.resize(setCtrl.size());
-        table.assign(std::bit_ceil(std::max<size_t>(8, exactKeys * 2)), 0);
+        // The kernel's word for two keys.
+        table.assign(std::bit_ceil(std::max<size_t>(8, (exactKeys + 1) / 2)), 0);
         if (exactHashes > MaxKeys_) {
             bloom.assign(bloomWords, 0);
         }
@@ -369,18 +372,22 @@ void TRuntimeFilter::BuildPublishedData() {
     CallEntry<TPublish>(*RuntimeContext_, EEntry::Publish,
         &state, partials.data(), static_cast<int64_t>(partials.size()));
 
-    if (state.Kind == static_cast<int64_t>(EKind::Exact)) {
+    // The kernel's kinds: 1 the filter of the distinct keys in table, 2 the Bloom words.
+    if (state.Kind == 1) {
         table.resize(static_cast<size_t>(state.TableSize));
-        Data_.Kind = EKind::Exact;
-        Data_.Words = std::move(table);
         Data_.Stats.ExactKeys = static_cast<size_t>(state.ExactKeys);
+        Data_.Stats.BloomBytes = table.size() * sizeof(uint64_t);
+        Data_.Words = std::move(table);
         return;
     }
-    if (state.Kind != static_cast<int64_t>(EKind::Bloom)) {
-        // More keys than the exact set may hold, and no Bloom storage.
+    if (state.Kind != 2) {
+        // More keys than the distinct-key filter may hold, and no Bloom storage.
         Data_.Stats.BloomDisabled = true;
         return;
     }
+    // The kernel folded the Bloom into its first BloomWords words.
+    bloom.resize(static_cast<size_t>(state.BloomWords));
+    bloom.shrink_to_fit();
     Data_.Stats.BloomBytes = bloom.size() * sizeof(uint64_t);
     Data_.Stats.BloomSetBits = static_cast<size_t>(state.BloomSetBits);
     // At this density the false-positive rate approaches 50%, making the
@@ -389,8 +396,8 @@ void TRuntimeFilter::BuildPublishedData() {
         Data_.Stats.BloomDisabled = true;
         return;
     }
-    Data_.Kind = EKind::Bloom;
     Data_.Words = std::move(bloom);
+    Data_.FromBloom = true;
 }
 
 void TRuntimeFilter::Publish() {
@@ -413,53 +420,44 @@ std::shared_ptr<TRuntimeFilterProbeState> TRuntimeFilter::CreateProbeState() {
     return state;
 }
 
-bool TRuntimeFilter::BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const {
-    state.ProbeRows += rows;
-    if (!rows) {
-        return false;
+ERuntimeFilterBatch TRuntimeFilter::NextBatch(TRuntimeFilterProbeState& state) const {
+    if (!Ready() || Data_.Words.empty()) {
+        return ERuntimeFilterBatch::Skip;
     }
-    if (!Ready() || Data_.Kind == EKind::PassAll) {
-        state.SkippedProbeRows += rows;
-        return false;
-    }
-    if (Data_.Kind == EKind::Bloom && state.PauseBatches) {
+    if (state.PauseBatches) {
         --state.PauseBatches;
-        state.SkippedProbeRows += rows;
-        state.PausedProbeRows += rows;
-        return false;
+        return ERuntimeFilterBatch::Pause;
     }
-    return true;
+    return ERuntimeFilterBatch::Probe;
+}
+
+void TRuntimeFilter::CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch batch) const {
+    state.ProbeRows += rows;
+    if (batch != ERuntimeFilterBatch::Probe) {
+        state.SkippedProbeRows += rows;
+    }
+    if (batch == ERuntimeFilterBatch::Pause) {
+        state.PausedProbeRows += rows;
+    }
 }
 
 size_t TRuntimeFilter::MayContainBatch(
     std::span<const uint64_t> hashes,
     std::span<uint8_t> output,
     TRuntimeFilterProbeState& state,
+    size_t selected,
     std::span<const uint8_t> selection) const
 {
     CheckBatchSizes(hashes.size(), output.size(), selection.size());
-    const size_t rows = SelectedRows(hashes.size(), selection);
-    const bool bloom = Data_.Kind == EKind::Bloom;
-    const bool vectorized = bloom && rows >= VectorProbeRows;
-    // The vector probe packs sparse input masks so that it also ignores rows
-    // already rejected upstream. Scratch space belongs to a lane.
-    if (vectorized && !selection.empty() && state.SelectedHashes.size() < hashes.size()) {
-        state.SelectedHashes.resize(hashes.size());
-        state.SelectedOutput.resize(hashes.size());
-    }
     const TFilterData data{
-        .Kind = static_cast<int64_t>(Data_.Kind),
         .Words = Data_.Words.data(),
         .WordCount = static_cast<int64_t>(Data_.Words.size()),
     };
     const auto accepted = static_cast<size_t>(CallEntry<TProbe>(*RuntimeContext_, EEntry::Probe,
         &data, hashes.data(), selection.empty() ? nullptr : selection.data(),
-        output.data(), static_cast<int64_t>(hashes.size()), vectorized,
-        state.SelectedHashes.data(), state.SelectedOutput.data()));
-    if (bloom) {
-        state.RecordBloomBatch(rows, accepted);
-    }
-    state.RejectedRows += rows - accepted;
+        output.data(), static_cast<int64_t>(hashes.size())));
+    state.RecordBloomBatch(selected, accepted);
+    state.RejectedRows += selected - accepted;
     return accepted;
 }
 

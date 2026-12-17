@@ -1,12 +1,11 @@
 project (groups, row_count, sum_i, sum_k, sum_a, min_f, max_v)
-└─ aggregate keys=[__group__] aggs=[count_0=count, sum_0=sum, sum_1=sum, sum_2=sum, sum_3=sum, min_0=min, max_0=max]
-   └─ project (g.c, g.i, g.k, g.sa, g.nf, g.xv, __group__)
-      └─ project (g.i, g.k, g.c, g.sa, g.nf, g.xv)
-         └─ aggregate keys=[x.id, y.id] aggs=[count_0=count, sum_0=sum, min_0=min, max_0=max]
-            └─ project (x.id, y.id, z.a, z.f, arg_0)
-               └─ join inner
-                  ├─ join inner
-                  │  ├─ source t AS x
-                  │  └─ source t AS y
-                  └─ filter (< |z.id| 4)
-                     └─ source t AS z row-groups (< |z.id| 4)
+└─ aggregate aggs=[count_0=count, sum_0=sum, sum_1=sum, sum_2=sum, sum_3=sum, min_0=min, max_0=max]
+   └─ project (g.i, g.k, g.c, g.sa, g.nf, g.xv)
+      └─ aggregate keys=[x.id, y.id] aggs=[count_0=count, sum_0=sum, min_0=min, max_0=max]
+         └─ project (x.id, y.id, z.a, z.f, arg_0)
+            └─ join inner
+               ├─ join inner
+               │  ├─ source t AS x
+               │  └─ source t AS y
+               └─ filter (< |z.id| 4)
+                  └─ source t AS z row-groups (< |z.id| 4)

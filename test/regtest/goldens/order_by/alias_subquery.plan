@@ -4,6 +4,5 @@ project (id, d)
       └─ join left
          ├─ source t AS t
          └─ project (__scalar_0__)
-            └─ aggregate keys=[__group__] aggs=[min_0=min]
-               └─ project (t_1.b, __group__)
-                  └─ source t AS t_1
+            └─ aggregate aggs=[min_0=min]
+               └─ source t AS t_1

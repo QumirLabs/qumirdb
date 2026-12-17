@@ -1,0 +1,6 @@
+sort [kind asc, not_ship asc]
+└─ project (kind, not_ship, c, lo, hi)
+   └─ aggregate keys=[gb_0, gb_1] aggs=[count_0=count, min_0=min, max_0=max]
+      └─ project (gb_0, gb_1, t.k)
+         └─ filter (|| (|| (|| (&& (call qdb_in_list |t.m| (cast "AIR" <named StringView>) (cast "TRUCK" <named StringView>) (cast "FOB" <named StringView>)) (== |t.n| (cast "NONE" <named StringView>))) (&& (&& (<= (cast "MAIL" <named StringView>) |t.m|) (<= |t.m| (cast "SHIP" <named StringView>))) (! (call qdb_string_view_sql_like |t.n| (cast "%O%" <named StringView>))))) (&& (call qdb_is_null |t.m|) (== (call lower |t.n|) (cast "cod" <named StringView>)))) (! (call qdb_in_list |t.m| (cast "AIR" <named StringView>) (call qdb_sql_null))))
+            └─ source t AS t row-groups (|| (|| (|| (&& (call qdb_in_list |t.m| (cast "AIR" <named StringView>) (cast "TRUCK" <named StringView>) (cast "FOB" <named StringView>)) (== |t.n| (cast "NONE" <named StringView>))) (&& (&& (<= (cast "MAIL" <named StringView>) |t.m|) (<= |t.m| (cast "SHIP" <named StringView>))) (! (call qdb_string_view_sql_like |t.n| (cast "%O%" <named StringView>))))) (&& (call qdb_is_null |t.m|) (== (call lower |t.n|) (cast "cod" <named StringView>)))) (! (call qdb_in_list |t.m| (cast "AIR" <named StringView>) (call qdb_sql_null))))

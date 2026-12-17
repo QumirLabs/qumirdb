@@ -1,5 +1,4 @@
 project (c)
-└─ aggregate keys=[__group__] aggs=[count_0=count]
-   └─ project (t.n, __group__)
-      └─ aggregate keys=[t.n]
-         └─ source t AS t
+└─ aggregate aggs=[count_0=count]
+   └─ aggregate keys=[t.n]
+      └─ source t AS t

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <qdb/kernel/aggregate_key.h>
+#include <qdb/kernel/annotate_type.h>
 #include <qdb/kernel/column_value.h>
 
 #include <qumir/parser/ast.h>
@@ -125,12 +126,14 @@ std::vector<NQumir::NAst::TExprPtr> GenStageEntriesAst(
     const std::string& op,
     std::vector<NQumir::NAst::TExprPtr> slots);
 
-// Builds the filter stage of the kernel ABI: filter_create and filter_execute
-// over the library of kernel/state/filter.oz, and its entry point
-// void filter_entry(rowSet, selection, arena, regexHandles), which writes the
-// mask of the rows of rowSet that pass into selection. A row outside
-// rowSet.Selection (null = every row) gets 0 and its columns are not read.
-// fieldIndices maps each field name to its index in TRowSet.Columns.
+// Builds the entry point of a filter step (kernel/state/pipeline.oz):
+// i64 filter_entry(rowSet, selection, arena, regexHandles, tables), which writes
+// the mask of the rows of rowSet that pass into selection and returns their
+// count. A row outside rowSet.Selection (null = every row) gets 0 and its
+// columns are not read.
+// fieldIndices maps each field name to its index in TRowSet.Columns. With
+// dictionary tables, filter_tables(rowSet, arena, regexHandles, tables) fills
+// them once per input batch, and the entry point reads them.
 NQumir::NAst::TExprPtr GenFilterKernelAst(
     NQumir::NAst::TTypeFactory& types,
     NQumir::NAst::TExprPtr predicate,
@@ -138,7 +141,8 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     const std::unordered_map<std::string, int32_t>& fieldIndices,
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
-    NQumir::NAst::TTypePtr stringViewType);
+    NQumir::NAst::TTypePtr stringViewType,
+    const std::vector<TDictTable>& tables);
 
 // Loads field `fieldIndex` of logical `type` of a pair predicate's input row:
 // the statements, value and validity of BuildColumnValueAst. `binding` is a
@@ -194,13 +198,13 @@ NQumir::NAst::TExprPtr GenJoinResidualFilterAst(
     NQumir::NAst::TTypePtr rowSetType,
     NQumir::NAst::TTypePtr stringViewType);
 
-// Builds the project stage of the kernel ABI: project_create and project_execute
-// over the library of kernel/state/project.oz, and its entry point
-// void project_entry(rowSet, out, arena, regexHandles, inputSelection) - for each
-// row i and each computed projection k: out[k][i] = (cast) <expr_k>. Output
-// buffer k holds values of computedTypes[k]; the explicit cast pins the buffer
-// type. A non-null inputSelection limits the rows evaluated to the ones it
+// Builds the entry point of a project step (kernel/state/pipeline.oz):
+// void project_entry(rowSet, out, arena, regexHandles, inputSelection, tables) -
+// for each row i and each computed projection k: out[k][i] = (cast) <expr_k>.
+// Output buffer k holds values of computedTypes[k]; the explicit cast pins the
+// buffer type. A non-null inputSelection limits the rows evaluated to the ones it
 // selects. Ident projections are not here: the library passes their columns on.
+// Dictionary tables come from project_tables, as for a filter.
 NQumir::NAst::TExprPtr GenProjectKernelAst(
     NQumir::NAst::TTypeFactory& types,
     std::vector<NQumir::NAst::TExprPtr> computedExprs,
@@ -209,7 +213,8 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
     const std::unordered_map<std::string, int32_t>& fieldIndices,
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
-    NQumir::NAst::TTypePtr stringViewType);
+    NQumir::NAst::TTypePtr stringViewType,
+    const std::vector<TDictTable>& tables);
 
 // Byte layout of a group in the row layout of the aggregate table
 // (kernel/aggregation/aggregation_rows.oz): the hash word, the key at

@@ -1350,27 +1350,15 @@ std::expected<NAst::TExprPtr, TError> AttachInListFacts(
     const TBuildContext& context)
 {
     const auto value = ColumnNames(list.Plan).front();
-    auto keyed = NQumir::MakeIntrusive<TProjectOperator>(types, std::move(list.Plan), std::vector<TProjectionSpec>{
-        {.Name = value, .Expression = Ident({}, value)},
-        {.Name = "__group__", .Expression = NQumir::MakeIntrusive<NAst::TNumberExpr>(
-            TLocation{}, static_cast<int64_t>(1), types)},
-    });
-    if (auto annotated = Annotate(types, keyed, context); !annotated) {
-        return std::unexpected(annotated.error());
-    }
     const std::vector<std::string> names{"__in_list_rows__", "__in_list_values__"};
-    auto counts = NQumir::MakeIntrusive<TAggregateOperator>(types, std::move(keyed),
-        std::vector<std::string>{"__group__"},
+    auto counts = NQumir::MakeIntrusive<TAggregateOperator>(types, std::move(list.Plan),
+        std::vector<std::string>{},
         std::vector<TAggregateSpec>{
             {.Name = names[0], .Func = "count"},
             {.Name = names[1], .Func = "count", .Arg = Ident({}, value)},
         },
         true);
-    auto facts = SubqueryOutputs(types, node, Relation(NQumir::MakeIntrusive<TProjectOperator>(
-        types, std::move(counts), std::vector<TProjectionSpec>{
-            {.Name = names[0], .Expression = Ident({}, names[0])},
-            {.Name = names[1], .Expression = Ident({}, names[1])},
-        })), names, context);
+    auto facts = SubqueryOutputs(types, node, Relation(std::move(counts)), names, context);
     if (!facts) {
         return std::unexpected(facts.error());
     }
@@ -2896,15 +2884,15 @@ std::expected<TRelation, TError> BuildAggregate(
         }
     }
 
-    // A global aggregate (no GROUP BY) still needs a grouping-key descriptor, so
-    // synthesize a constant key column and group by it, as the hand-written plans do.
-    bool global = keys.empty();
+    // A global aggregate (no GROUP BY) has no keys: its one group exists over an
+    // empty input too.
+    const bool global = keys.empty();
 
     // The aggregate executor requires column-reference arguments, so materialize
     // computed arguments (and pass the group keys through) in a project below.
     // Grouping sets also force it so the input is exactly [keys..., args...], which
     // the masked-batch driver relies on.
-    bool needsArgProject = global || !computedKeys.empty() || multiSet;
+    bool needsArgProject = !computedKeys.empty() || multiSet;
     for (const auto& spec : specs) {
         if (spec.Arg && !NAst::TMaybeNode<NAst::TIdentExpr>(spec.Arg)) {
             needsArgProject = true;
@@ -2932,17 +2920,12 @@ std::expected<TRelation, TError> BuildAggregate(
             if (!spec.Arg) {
                 continue;
             }
-            // The constant global key keeps its name, which the scheduler and the
-            // estimates recognize, so an input `__group__` argument is
-            // materialized under a generated name instead of passed through.
             // Under grouping sets the executor masks a key column to NULL in the sets
             // that do not group by it, so an argument naming a key reads its own copy.
             auto ident = NAst::TMaybeNode<NAst::TIdentExpr>(spec.Arg);
             const bool readsMaskedKey = multiSet && ident
                 && std::find(keys.begin(), keys.end(), ident.Cast()->Name) != keys.end();
-            if (ident && !readsMaskedKey
-                && !(global && BareColumnName(ident.Cast()->Name) == "__group__"))
-            {
+            if (ident && !readsMaskedKey) {
                 passthrough(ident.Cast()->Name);
             } else {
                 auto [it, inserted] = computedArgs.try_emplace(NAst::NCore::PrintAst(spec.Arg));
@@ -2952,13 +2935,6 @@ std::expected<TRelation, TError> BuildAggregate(
                 }
                 spec.Arg = Ident(spec.Arg->Location, it->second);
             }
-        }
-        if (global) {
-            argProjections.push_back({
-                .Name = "__group__",
-                .Expression = NQumir::MakeIntrusive<NAst::TNumberExpr>(TLocation{}, static_cast<int64_t>(1), types),
-            });
-            keys.push_back("__group__");
         }
         node = Relation(NQumir::MakeIntrusive<TProjectOperator>(types, std::move(node.Plan), std::move(argProjections)));
         if (auto annotated = Annotate(types, node.Plan, context); !annotated) {

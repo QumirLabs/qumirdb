@@ -3,6 +3,5 @@ sort [y asc]
    └─ join inner residual (> |t.x| __scalar_0__)
       ├─ source t AS t
       └─ project (__scalar_0__)
-         └─ aggregate keys=[__group__] aggs=[min_0=min]
-            └─ project (t_1.x, __group__)
-               └─ source t AS t_1
+         └─ aggregate aggs=[min_0=min]
+            └─ source t AS t_1

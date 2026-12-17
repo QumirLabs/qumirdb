@@ -241,7 +241,7 @@ TEST(OperatorInstrumentation, StringStateMemoryCountsOnlyTheGroupsAfterRehash) {
             {"s", TestTypes().Make<TStringType>()}});
         auto spec = NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), inputType, {"k"}, {{.Name = "m",
             .Func = "min", .Arg = NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "s")}});
-        auto kernels = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileAggregate(spec);
+        auto kernels = NTest::CompileAggregateKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}), spec);
         TOperatorInstrumentation counters;
         counters.Kernel = MeasurementKernel();
         std::string keys;
@@ -259,7 +259,7 @@ TEST(OperatorInstrumentation, StringStateMemoryCountsOnlyTheGroupsAfterRehash) {
         TColumn columns[] = {{.Data = keys.data(), .Offsets = keyOffsets.data(), .OffsetWidth = 8},
             {.Data = data.data(), .Offsets = offsets.data(), .OffsetWidth = 8}};
         auto outputs = NTest::RunStageKernel(kernels.Slot,
-            AggregateStageWords({.InitialCapacity = 8}, kernels.StringMetadataBuffers),
+            NTest::AggregateWords(kernels, {.InitialCapacity = 8}),
             {TRowSet{.Columns = columns, .ColumnCount = 2, .RowCount = groups, .RefCount = 1}}, &counters);
         EXPECT_EQ(counters.Groups, static_cast<uint64_t>(groups));
         EXPECT_GT(counters.Rehashes, 0u);
@@ -661,7 +661,7 @@ TEST(OperatorInstrumentation, KernelsReportTheirHashTables) {
     auto i64 = TestTypes().MakeInteger();
     const auto& inputType = *TestTypes().MakeStruct({{"k", i64}});
     auto spec = NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), inputType, {"k"}, {{.Name = "n", .Func = "count"}});
-    const auto kernels = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileAggregate(spec);
+    const auto kernels = NTest::CompileAggregateKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}), spec);
     std::array<int64_t, 100> keys;
     std::iota(keys.begin(), keys.end(), 0);
     TColumn first{.Data = reinterpret_cast<char*>(keys.data())};
@@ -672,7 +672,7 @@ TEST(OperatorInstrumentation, KernelsReportTheirHashTables) {
     TKernelTask task(
         std::make_shared<TKernelCode>(TKernelCode{
             .Slot = kernels.Slot,
-            .Words = AggregateStageWords({.InitialCapacity = 16}, kernels.StringMetadataBuffers)}),
+            .Words = NTest::AggregateWords(kernels, {.InitialCapacity = 16})}),
         {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
     TTaskNode node;
     node.Task = &task;

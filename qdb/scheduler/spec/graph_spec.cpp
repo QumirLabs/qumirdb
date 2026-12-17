@@ -11,6 +11,7 @@
 #include <qdb/scheduler/tasks/scan_morsels.h>
 #include <qdb/utils/binary_io.h>
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -140,19 +141,31 @@ std::unique_ptr<ITask> MakeParquetScanTask(
         columns.emplace(node.Columns->begin(), node.Columns->end());
     }
     const auto& table = ResolveTable(context, node.Path);
+    std::shared_ptr<TStringCodes> stringCodes;
+    if (std::ranges::any_of(node.DictionaryColumns, &TDictionaryColumn::Interned)) {
+        if (!context.StringCodes) {
+            context.StringCodes = std::make_shared<TStringCodes>();
+        }
+        stringCodes = context.StringCodes;
+    }
+    auto filter = node.Probes.empty() ? nullptr : std::make_shared<TScanFilter>(node.Probes.size());
     if (node.Morsels) {
         auto state = std::make_shared<TMorselSourceState>(TMorselSourceState{
             .Table = table,
             .Columns = std::move(columns),
             .DictionaryColumns = node.DictionaryColumns,
+            .StringCodes = std::move(stringCodes),
             .Queue = AddScanMorsels(node, context),
+            .Filter = filter,
         });
-        return std::make_unique<TSourceTask>(MakeMorselSourceCode(), std::move(state), output);
+        return std::make_unique<TSourceTask>(MakeMorselSourceCode(), std::move(state), output, std::move(filter));
     }
     auto state = std::make_shared<NLowering::TSchedulerSourceState>();
-    state->OwnedSource = table->MakeSource(node.RowGroups, std::move(columns), node.DictionaryColumns);
+    state->OwnedSource = table->MakeSource(
+        node.RowGroups, std::move(columns), node.DictionaryColumns, std::move(stringCodes));
     state->Source = state->OwnedSource.get();
-    return std::make_unique<TSourceTask>(NLowering::MakeSourceCode(), std::move(state), output);
+    state->Filter = filter;
+    return std::make_unique<TSourceTask>(NLowering::MakeSourceCode(), std::move(state), output, std::move(filter));
 }
 
 std::unique_ptr<ITask> MakeOneRowTask(TOutputPort output)
@@ -184,13 +197,27 @@ void ValidateProjectPlan(const TProjectPlanData& plan)
     }
 }
 
-std::shared_ptr<const TKernelCode> BindProjectCode(const TProjectPlanData& plan, const TNodeTaskContext& context)
+std::shared_ptr<const TKernelCode> BindPipelineCode(const TPipelineNode& node, const TNodeTaskContext& context)
 {
-    ValidateProjectPlan(plan);
+    const auto& plan = node.Plan;
+    for (const auto& step : plan.Steps) {
+        if (const auto* project = std::get_if<TProjectPlanData>(&step)) {
+            ValidateProjectPlan(*project);
+        }
+    }
+    if (plan.Sink && plan.Sink->PassThrough) {
+        ValidateProjectPlan(*plan.Sink->PassThrough);
+    }
+    if (plan.Steps.empty() && !plan.Sink) {
+        Invalid("a pipeline has a step or a sink");
+    }
+    if (plan.Sink && plan.WindowRows <= 0) {
+        Invalid("a pipeline with a sink runs in windows");
+    }
     return std::make_shared<TKernelCode>(TKernelCode{
-        .Slot = SlotAt(context, plan.Kernel),
+        .Slot = SlotAt(context, node.Kernel),
         .Runtime = context.Runtime,
-        .Words = ProjectStageWords(plan),
+        .Words = PipelineStageWords(plan),
     });
 }
 
@@ -250,6 +277,10 @@ void AddRuntimeFilterExports(const std::vector<TNodeSpec>& nodes, TNodeTaskConte
     for (const auto& node : nodes) {
         if (const auto* probe = std::get_if<TRuntimeFilterNode>(&node.Body)) {
             count(probes, probe->Filter);
+        } else if (const auto* scan = std::get_if<TParquetScanNode>(&node.Body)) {
+            for (const auto& scanProbe : scan->Probes) {
+                count(probes, scanProbe.Filter);
+            }
         } else if (const auto* sink = std::get_if<TRuntimeFilterSinkNode>(&node.Body)) {
             count(sinks, sink->Filter);
         } else if (const auto* lane = std::get_if<TRuntimeFilterBuildNode>(&node.Body)) {
@@ -371,17 +402,9 @@ std::unique_ptr<ITask> MakeNodeTask(
             return MakeParquetScanTask(node, OutputPort(connections, node.Out), context);
         } else if constexpr (std::is_same_v<TNode, TOneRowNode>) {
             return MakeOneRowTask(OutputPort(connections, node.Out));
-        } else if constexpr (std::is_same_v<TNode, TFilterNode>) {
-            auto code = std::make_shared<TKernelCode>(TKernelCode{
-                .Slot = SlotAt(context, node.Plan.Kernel),
-                .Runtime = context.Runtime,
-                .Words = FilterStageWords(node.Plan.KeptInputColumns),
-            });
+        } else if constexpr (std::is_same_v<TNode, TPipelineNode>) {
             return std::make_unique<TKernelTask>(
-                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
-        } else if constexpr (std::is_same_v<TNode, TProjectNode>) {
-            return std::make_unique<TKernelTask>(
-                BindProjectCode(node.Plan, context),
+                BindPipelineCode(node, context),
                 std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TSortNode>) {
             auto code = std::make_shared<TKernelCode>(TKernelCode{
@@ -433,26 +456,6 @@ std::unique_ptr<ITask> MakeNodeTask(
                 WindowKernelCode(node.Plan, context),
                 std::vector{InputPort(connections, node.Right), InputPort(connections, node.Left)},
                 OutputPort(connections, node.Out));
-        } else if constexpr (std::is_same_v<TNode, TAggregateNode>) {
-            auto code = std::make_shared<TKernelCode>(TKernelCode{
-                .Slot = SlotAt(context, node.Kernel),
-                .Runtime = context.Runtime,
-                .Words = AggregateStageWords(node.Table, node.StringMetadataBuffers),
-            });
-            return std::make_unique<TKernelTask>(
-                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
-        } else if constexpr (std::is_same_v<TNode, TPartialAggregateNode>) {
-            if (node.PassThrough) {
-                ValidateProjectPlan(*node.PassThrough);
-            }
-            auto code = std::make_shared<TKernelCode>(TKernelCode{
-                .Slot = SlotAt(context, node.Kernel),
-                .Runtime = context.Runtime,
-                .Words = PartialAggregateStageWords(
-                    node.Policy, node.Table, node.StringMetadataBuffers, node.PassThrough),
-            });
-            return std::make_unique<TKernelTask>(
-                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TSumRunsNode>) {
             auto code = std::make_shared<TKernelCode>(TKernelCode{
                 .Slot = SlotAt(context, node.Kernel),
@@ -659,6 +662,21 @@ void BindScanRuntimeFilters(const TParquetScanNode& node, const TNodeTaskContext
     }
 }
 
+void BindScanProbe(
+    const TParquetScanNode& node, size_t index, TTaskNode& task, const TNodeTaskContext& context)
+{
+    const auto& probe = node.Probes.at(index);
+    auto* filter = static_cast<TSourceTask*>(task.Task)->Filter();
+    if (!filter) {
+        Invalid("a scan with probes needs its filter");
+    }
+    filter->Bind(index, {
+        .Hash = BindJoinHashPlan(probe.Hash, context),
+        .KeyColumns = probe.Hash.KeyColumns,
+        .Probe = RuntimeFilterAt(context, probe.Filter).Probe,
+    }, task);
+}
+
 void BindRuntimeFilterTask(
     const TRuntimeFilterNode& node, TTaskNode& task, const TNodeTaskContext& context)
 {
@@ -726,6 +744,7 @@ std::unique_ptr<TTaskGraph> MaterializeGraph(
         node.TaskGroupId = nodeSpec.TaskGroupId;
         node.DebugKind = nodeSpec.DebugKind;
         node.DebugLabel = nodeSpec.DebugLabel;
+        node.FusedStages = nodeSpec.FusedStages;
         nodes.push_back(&node);
     }
     for (size_t i = 0; i < spec.Nodes.size(); ++i) {
@@ -733,6 +752,9 @@ std::unique_ptr<TTaskGraph> MaterializeGraph(
             BindRuntimeFilterTask(*filter, *nodes[i], context);
         } else if (const auto* scan = std::get_if<TParquetScanNode>(&spec.Nodes[i].Body)) {
             BindScanRuntimeFilters(*scan, context);
+            for (size_t probe = 0; probe < scan->Probes.size(); ++probe) {
+                BindScanProbe(*scan, probe, *nodes[i], context);
+            }
         } else if (std::holds_alternative<TRuntimeFilterSinkNode>(spec.Nodes[i].Body)) {
             static_cast<TRuntimeFilterSinkTask*>(nodes[i]->Task)->BindNode(*nodes[i]);
         }

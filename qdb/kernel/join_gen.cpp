@@ -1985,10 +1985,11 @@ TRowJoinLayout BuildRowJoinLayout(
     NQumir::NAst::TTypeFactory& types,
     const TStructType& payloadType,
     const TJoinKeyDescriptor& key,
+    bool buildIsLeft,
     bool marked)
 {
     TRowJoinLayout layout;
-    // A string LookupKey is a StringView into the input batch.
+    // A key with strings has a distinct stored type, whose strings the row owns.
     layout.HasString = key.HasDistinctLookupType();
     bool hasBinInt = false;
     int64_t cursor = 0;
@@ -2000,6 +2001,15 @@ TRowJoinLayout BuildRowJoinLayout(
         ClassifyRowJoinColumn(types, payloadType.Fields[i].second, col, size, alignment);
         hasBinInt = hasBinInt || col.Kind == TRowJoinColumn::EKind::BinInt;
         layout.HasString = layout.HasString || col.Kind == TRowJoinColumn::EKind::String;
+        for (int32_t k = 0; k < std::ssize(key.Fields); ++k) {
+            const auto& field = key.Fields[k];
+            if (col.Kind == TRowJoinColumn::EKind::String
+                && (buildIsLeft ? field.LeftColumnIndex : field.RightColumnIndex) == i)
+            {
+                col.KeyField = k;
+                break;
+            }
+        }
         layout.Columns.push_back(std::move(col));
         sizes.emplace_back(size, alignment);
     }
@@ -2046,10 +2056,14 @@ NQumir::NAst::TExprPtr GenRowJoinAppendAst(
         return Oz::TypedInt(types, value, i64Type);
     };
 
+    auto ptrU8Type = types.MakePointer(u8Type);
     Oz::TFunBuilder builder(funcName);
     builder.Param("arena", RefType(types, "RowArena", joinTypes.Arena))
         .Param("batch", RefType(types, "TRowSet", joinTypes.RowSet))
         .Param("key_columns", types.MakePointer(i64Type))
+        .Param("owned_blocks", types.MakeReference(types.MakePointer(ptrU8Type)))
+        .Param("owned_count", types.MakeReference(i64Type))
+        .Param("owned_capacity", types.MakeReference(i64Type))
         .Return(boolType);
     GenBatchPrologue(types, builder, key, joinTypes, hasPrecomputedHash);
 
@@ -2066,20 +2080,63 @@ NQumir::NAst::TExprPtr GenRowJoinAppendAst(
     } else {
         valid = GenHashValue(types, "i", "key_value", hasPrecomputedHash);
     }
-    valid.push_back(Oz::Var("row", types.MakePointer(u8Type)));
+    auto isNull = [&](const char* pointer) {
+        return Oz::Bin(TOperator("=="), Oz::Cast(Oz::Ident(pointer), i64Type), number(0));
+    };
+    auto stringName = [](const TRowJoinColumn& col) {
+        return "string_" + std::to_string(col.SrcColIdx);
+    };
+    valid.push_back(Oz::Var("row", ptrU8Type));
     valid.push_back(Oz::Assign("row", Oz::Call("ra_new_row", {Oz::Ident("arena")})));
-    valid.push_back(
-        Oz::If(
-            Oz::Bin(TOperator("=="), Oz::Cast(Oz::Ident("row"), i64Type), number(0)),
-            Oz::Block({Oz::Return(Oz::Bool(types, false))})));
+    valid.push_back(Oz::If(isNull("row"), Oz::Block({Oz::Return(Oz::Bool(types, false))})));
     valid.push_back(Oz::Var("words", types.MakePointer(u64Type)));
     valid.push_back(
         Oz::Assign("words", Oz::Cast(Oz::Ident("row"), types.MakePointer(u64Type))));
     valid.push_back(Oz::ArrayAssign("words", number(0), Oz::Ident("hash_value")));
-    valid.push_back(Oz::Var("key_slot", types.MakePointer(key.LookupType)));
+    valid.push_back(Oz::Var("key_slot", types.MakePointer(key.StoredType)));
     valid.push_back(
-        Oz::Assign("key_slot", RowFieldPointer(types, "row", layout.KeyOffset, key.LookupType)));
-    valid.push_back(Oz::ArrayAssign("key_slot", number(0), Oz::Ident("key_value")));
+        Oz::Assign("key_slot", RowFieldPointer(types, "row", layout.KeyOffset, key.StoredType)));
+    if (!layout.HasString) {
+        // Without strings the stored key is the lookup key.
+        valid.push_back(Oz::ArrayAssign("key_slot", number(0), Oz::Ident("key_value")));
+    } else {
+        // One owned slice per row: the key's strings, then those of the payload
+        // columns that do not share them.
+        valid.push_back(Oz::Var("key_bytes", i64Type));
+        valid.push_back(Oz::Assign("key_bytes", Oz::Call("key_owned_bytes", {Oz::Ident("key_value")})));
+        auto ownedBytes = Oz::Ident("key_bytes");
+        for (const auto& col : layout.Columns) {
+            if (col.Kind != TRowJoinColumn::EKind::String || col.KeyField >= 0) {
+                continue;
+            }
+            valid.push_back(Oz::Var(stringName(col), joinTypes.StringView));
+            valid.push_back(Oz::Assign(stringName(col),
+                Oz::Call("jr_string_at", {Oz::Index("cols", number(col.SrcColIdx)), Oz::Ident("i")})));
+            ownedBytes = Oz::Add(std::move(ownedBytes), Oz::Field(stringName(col), "Size"));
+        }
+        valid.push_back(Oz::Var("owned_bytes", i64Type));
+        valid.push_back(Oz::Assign("owned_bytes", std::move(ownedBytes)));
+        valid.push_back(Oz::Var("owned", ptrU8Type));
+        valid.push_back(Oz::Assign("owned", Oz::NullPtr(types, ptrU8Type)));
+        valid.push_back(Oz::If(
+            Oz::Bin(TOperator(">"), Oz::Ident("owned_bytes"), number(0)),
+            Oz::Block({
+                Oz::Assign("owned", Oz::Call("owned_arena_alloc", {
+                    Oz::Ident("owned_blocks"),
+                    Oz::Ident("owned_count"),
+                    Oz::Ident("owned_capacity"),
+                    Oz::Ident("owned_bytes"),
+                })),
+                Oz::If(isNull("owned"), Oz::Block({Oz::Return(Oz::Bool(types, false))})),
+            })));
+        valid.push_back(Oz::Var("stored_key", key.StoredType));
+        valid.push_back(Oz::Assign("stored_key",
+            Oz::Call("key_clone_owned", {Oz::Ident("key_value"), Oz::Ident("owned")})));
+        valid.push_back(Oz::ArrayAssign("key_slot", number(0), Oz::Ident("stored_key")));
+        valid.push_back(Oz::Var("owned_at", i64Type));
+        valid.push_back(Oz::Assign("owned_at",
+            Oz::Add(Oz::Cast(Oz::Ident("owned"), i64Type), Oz::Ident("key_bytes"))));
+    }
     if (layout.MarkOffset >= 0) {
         valid.push_back(
             Oz::ArrayAssign("row", number(layout.MarkOffset), Oz::TypedInt(types, 0, u8Type)));
@@ -2104,6 +2161,13 @@ NQumir::NAst::TExprPtr GenRowJoinAppendAst(
             valid.push_back(Oz::Call("jr_store_binint", std::move(args)));
             break;
         case TRowJoinColumn::EKind::String:
+            if (col.KeyField >= 0) {
+                auto keyString = Oz::Field("stored_key", "key_" + std::to_string(col.KeyField));
+                args.push_back(Oz::Call("qdb_sv_from_ptr",
+                    {Oz::Field(keyString, "Data"), Oz::Field(keyString, "Size")}));
+            } else {
+                args.push_back(Oz::Call("jr_own_string", {Oz::Ident(stringName(col)), Oz::Ident("owned_at")}));
+            }
             valid.push_back(Oz::Call("jr_store_string", std::move(args)));
             break;
         }
@@ -2240,6 +2304,7 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
                         number(layout.MarkOffset),
                         Oz::Bool(types, hasResidual),
                         Oz::Ident("strings"),
+                        Oz::Cast(number(0), types.MakePointer(key.StoredType)),
                         Oz::Cast(number(0), ptrKeyType),
                     })));
     return std::move(builder).Build();
@@ -2285,7 +2350,7 @@ std::vector<NQumir::NAst::TExprPtr> GenRowJoinStageAst(
                 Oz::Ident("table"),
                 Oz::Ident("arena"),
                 number(layout.KeyOffset),
-                Oz::Cast(number(0), types.MakePointer(key.LookupType)),
+                Oz::Cast(number(0), types.MakePointer(key.StoredType)),
             })));
     program.push_back(std::move(build).Build());
     const bool marked = layout.MarkOffset >= 0;
@@ -2311,7 +2376,14 @@ std::vector<NQumir::NAst::TExprPtr> GenRowJoinStageAst(
         fnptrTo("jr_append_batch"),
         marked && type == EJoinType::LeftAnti
             ? fnptrTo("jr_append_null_keys")
-            : nullSlot({arenaType, batchType, types.MakePointer(i64Type)}),
+            : nullSlot({
+                arenaType,
+                batchType,
+                types.MakePointer(i64Type),
+                types.MakeReference(types.MakePointer(types.MakePointer(types.MakeInteger(TIntegerType::U8)))),
+                types.MakeReference(i64Type),
+                types.MakeReference(i64Type),
+            }),
         fnptrTo("row_join_build"),
         fnptrTo("jr_probe_batch"),
         marked

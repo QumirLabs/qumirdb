@@ -23,9 +23,12 @@
     (Offsets <ptr i64>)
     (Data <ptr u8>)
     (Hashes <ptr u64>)
-    (Unique bool)>)
+    (Codes <ptr i32>)>)
   ;; A row of a dictionary string column: its code into the batch's dictionary.
   (type DictString <struct (Code i32) (Dict <ptr StringDictionary>)>)
+  ;; A stored group key of an interned column: its string and its code in the query's
+  ;; TStringCodes, or -1.
+  (type DictKey <struct (Data <ptr u8>) (Size i64) (Code i64)>)
 
   (type TColumn <struct
     (Data <ptr i8>)
@@ -45,6 +48,10 @@
     (Destroy <ptr i64>)
     (Private <ptr i64>)
     (RefCount i64)>)
+
+  ;; The buffers the steps of a pipeline allocate for one output batch, which
+  ;; qdb_rowset_from_view hands to the batch's owner record.
+  (type OwnedBuffers <struct (Data <ptr <ptr i8>>) (Count i64) (Capacity i64)>)
 
   ;; The parameters the host creates every kernel with (TKernelParams): the
   ;; query's regex handles, the task's string arena to allocate strings in, the
@@ -265,6 +272,57 @@
       (call qdb_free (cast owners <ptr i8>))
       (field_assign out Private (cast 0 <ptr i64>))))
 
+  (fun qdb_owned_buffers () -> <ptr OwnedBuffers>
+    (attrs cacheable)
+    (block
+      (var owned = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr OwnedBuffers>)))
+                         <ptr OwnedBuffers>))
+      (= owned [0] (: (struct ((Data (cast 0 <ptr <ptr i8>>)) (Count 0) (Capacity 0))) OwnedBuffers))
+      (return owned)))
+
+  (fun qdb_owned_add ((var owned <ptr OwnedBuffers>) (var buffer <ptr i8>))
+    (attrs cacheable)
+    (block
+      (var count = (field (index owned 0) Count))
+      (if (== count (field (index owned 0) Capacity))
+        (block
+          (var capacity = (* (+ count 4) 2))
+          (var grown = (cast (call qdb_alloc (* capacity (call builtin::sizeof (cast 0 <ptr <ptr i8>>))))
+                             <ptr <ptr i8>>))
+          (var old = (field (index owned 0) Data))
+          (var i = 0)
+          (while (< i count)
+            (block
+              (= grown [i] (index old i))
+              (= i (+ i 1))))
+          (if (!= (cast old i64) 0)
+            (block (call qdb_free (cast old <ptr i8>))))
+          (field_assign (index owned 0) Data grown)
+          (field_assign (index owned 0) Capacity capacity)))
+      (var data = (field (index owned 0) Data))
+      (= data [count] buffer)
+      (field_assign (index owned 0) Count (+ count 1))))
+
+  ;; Fills out with the rows of view, which the steps of a pipeline made over
+  ;; input: it owns the buffers they listed in owned and takes input.
+  (fun qdb_rowset_from_view
+       ((var out <ref TRowSet>) (var view <ref TRowSet>) (var owned <ptr OwnedBuffers>)
+        (var input <ref TRowSet>))
+    (attrs cacheable)
+    (block
+      (var count = (field (index owned 0) Count))
+      (call qdb_rowset_init out (field view Columns) (field view ColumnCount) (field view RowCount)
+        (field view Selection) count 1)
+      (var data = (field (index owned 0) Data))
+      (var i = 0)
+      (while (< i count)
+        (block
+          (call qdb_rowset_own out i (index data i))
+          (= i (+ i 1))))
+      (field_assign (index owned 0) Count 0)
+      (field_assign out Hash (field view Hash))
+      (call qdb_rowset_take out input)))
+
   ;; The running task's hold on the inputs it is lent (TKeptInputs). Keep makes
   ;; the call's input outlive the call (once: a second keep fails) and returns
   ;; the copy the kernel reads it through from then on. Release gives that back
@@ -289,6 +347,9 @@
   (fun qdb_observe_retained ((var batch <ptr TRowSet>) (var input i64)) -> void
     (attrs extern) (block))
   (fun qdb_observe_released ((var batch <ptr TRowSet>) (var input i64)) -> void
+    (attrs extern) (block))
+  ;; The rows step `step` of a pipeline hands on (kernel/state/pipeline.oz).
+  (fun qdb_observe_step ((var view <ptr TRowSet>) (var step i64)) -> void
     (attrs extern) (block))
 
   ;; Zeroed bytes, rounded up to whole words so the last byte is zeroed too.
@@ -572,18 +633,35 @@
     (attrs inline)
     (block (return (cast (struct ((Data data) (Size size))) StringView))))
 
-  ;; The entry of a dictionary string, without a copy: the view lives as long as the batch.
-  (fun qdb_dict_view ((var v DictString)) -> StringView
+  ;; Entry e of a dictionary, without a copy: the view lives as long as the batch.
+  (fun qdb_dict_entry ((var handle <ptr StringDictionary>) (var e i64)) -> StringView
     (attrs inline)
     (block
-      (var handle = (field v Dict))
       (var dict = (index handle 0))
       (var offsets = (field dict Offsets))
-      (var code = (cast (field v Code) i64))
-      (var start = (index offsets code))
+      (var start = (index offsets e))
       (return (call qdb_sv_from_ptr
         (cast (+ (cast (field dict Data) i64) start) <ptr u8>)
-        (- (index offsets (+ code 1)) start)))))
+        (- (index offsets (+ e 1)) start)))))
+
+  (fun qdb_dict_size ((var handle <ptr StringDictionary>)) -> i64
+    (attrs inline)
+    (block (return (field (index handle 0) Size))))
+
+  ;; The entry of a dictionary string.
+  (fun qdb_dict_view ((var v DictString)) -> StringView
+    (attrs inline)
+    (block (return (call qdb_dict_entry (field v Dict) (cast (field v Code) i64)))))
+
+  ;; A predicate over the entries of a dictionary, read by code: the kernel filled
+  ;; `table` with a byte per entry before its row loop.
+  (fun qdb_dict_byte ((var v DictString) (var table <ptr u8>)) -> u8
+    (attrs inline)
+    (block (return (index table (cast (field v Code) i64)))))
+
+  (fun qdb_dict_test ((var v DictString) (var table <ptr u8>)) -> bool
+    (attrs inline)
+    (block (return (!= (call qdb_dict_byte v table) (: 0 u8)))))
 
   ;; Equals qdb_string_hash of the view bit for bit: the scan hashed the entries with the
   ;; same function, so dictionary and dense keys meet in one table and one partition.
@@ -598,18 +676,41 @@
       (var view = (call qdb_dict_view v))
       (return (call qdb_string_hash_bytes (field view Data) (field view Size)))))
 
-  ;; One code of one dictionary is one string; two codes are two strings only in a
-  ;; dictionary the scan proved Unique (Parquet allows duplicate entries).
+  ;; The code of the string in the query's TStringCodes, or -1 when its column is not interned.
+  (fun qdb_dict_code ((var v DictString)) -> i64
+    (attrs inline)
+    (block
+      (var handle = (field v Dict))
+      (var dict = (index handle 0))
+      (var codes = (field dict Codes))
+      (if (== (cast codes i64) 0) (block (return -1)))
+      (return (cast (index codes (cast (field v Code) i64)) i64))))
+
+  ;; Interned strings are equal when their codes are; otherwise one code of one dictionary
+  ;; is one string, and the entries compare (Parquet allows duplicate entries).
   (fun qdb_dict_eq ((var a DictString) (var b DictString)) -> bool
     (attrs inline)
     (block
-      (var handle = (field a Dict))
-      (if (== (cast handle i64) (cast (field b Dict) i64))
-        (block
-          (if (== (field a Code) (field b Code)) (block (return #t)))
-          (var dict = (index handle 0))
-          (if (field dict Unique) (block (return #f)))))
+      (var left = (call qdb_dict_code a))
+      (var right = (call qdb_dict_code b))
+      (if (&& (>= left 0) (>= right 0)) (block (return (== left right))))
+      (if (&& (== (cast (field a Dict) i64) (cast (field b Dict) i64)) (== (field a Code) (field b Code)))
+        (block (return #t)))
       (return (== (call qdb_dict_view a) (call qdb_dict_view b)))))
+
+  (fun qdb_dict_eq ((var key DictKey) (var v DictString)) -> bool
+    (attrs inline)
+    (block
+      (var code = (call qdb_dict_code v))
+      (if (&& (>= (field key Code) 0) (>= code 0)) (block (return (== (field key Code) code))))
+      (var view = (call qdb_dict_view v))
+      (return (call qdb_string_equal_bytes (field key Data) (field key Size) (field view Data) (field view Size)))))
+
+  (fun qdb_dict_eq ((var a DictKey) (var b DictKey)) -> bool
+    (attrs inline)
+    (block
+      (if (&& (>= (field a Code) 0) (>= (field b Code) 0)) (block (return (== (field a Code) (field b Code)))))
+      (return (call qdb_string_equal_bytes (field a Data) (field a Size) (field b Data) (field b Size)))))
 
   ;; x IN a long list of constants: a binary search in the sorted table of the
   ;; distinct values that ExpandInList writes into a string literal. The table

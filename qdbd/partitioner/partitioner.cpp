@@ -75,7 +75,7 @@ void TPartitioner::Do() {
 
 void TPartitioner::Partition(const std::vector<TTaskEdge*>& cuts) {
     // Dependency splits by filter, sink color and source color.
-    std::map<std::tuple<const IRuntimeFilterProbe*, int, int>, size_t> filterSplits;
+    std::map<std::tuple<const IRuntimeFilterProducer*, int, int>, size_t> filterSplits;
     // CTE edges by connection, sink color and source color, in plan order.
     std::map<std::tuple<const IConnection*, int, int>, size_t> cteSplits;
     std::vector<std::vector<TTaskEdge*>> cteEdges;
@@ -84,15 +84,16 @@ void TPartitioner::Partition(const std::vector<TTaskEdge*>& cuts) {
     std::vector<std::vector<TTaskEdge*>> shuffleEdges;
     for (auto* edge : cuts) {
         if (edge->Kind == ETaskEdgeKind::Dependency) {
-            const auto* probe = dynamic_cast<const TRuntimeFilterTask*>(edge->Dst->Task);
-            if (!probe) {
+            // The build lane tells the filter: a scan task may wait for several.
+            const auto* build = dynamic_cast<const TRuntimeFilterBuildTask*>(edge->Src->Task);
+            if (!build) {
                 // Not planned: Apply rejects such a cut.
                 continue;
             }
             const int sinkColor = Colors_.at(edge->Src);
             const int sourceColor = Colors_.at(edge->Dst);
             const auto [it, added] = filterSplits.try_emplace(
-                {probe->Filter(), sinkColor, sourceColor}, Plan_.DependencySplits.size());
+                {build->Producer(), sinkColor, sourceColor}, Plan_.DependencySplits.size());
             if (added) {
                 Plan_.DependencySplits.push_back({
                     .SinkColor = sinkColor,

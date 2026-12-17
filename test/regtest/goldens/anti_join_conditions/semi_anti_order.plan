@@ -1,0 +1,6 @@
+project (id)
+└─ join left_semi [t.id = s.k]
+   ├─ join left_anti [t.id = w.k]
+   │  ├─ source t AS t
+   │  └─ source w AS w
+   └─ source s AS s

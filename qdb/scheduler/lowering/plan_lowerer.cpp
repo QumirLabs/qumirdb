@@ -36,6 +36,7 @@
 #include <qdb/scheduler/impl/executor.h>
 #include <qdb/scheduler/graph.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
+#include <qdb/scheduler/lowering/pipeline_window.h>
 #include <qdb/scheduler/lowering/scan_split.h>
 #include <qdb/scheduler/lowering/task_factory.h>
 #include <qdb/scheduler/spec/graph_spec.h>
@@ -108,6 +109,7 @@ NScheduler::TTaskNode& AddTask(
     node.TaskGroupId = record.TaskGroupId;
     node.DebugKind = record.DebugKind;
     node.DebugLabel = record.DebugLabel;
+    node.FusedStages = record.FusedStages;
     records.resize(graph.Nodes().size());
     records.back() = std::move(record);
     return node;
@@ -142,35 +144,6 @@ private:
     std::ostream* Out_;
 };
 
-// The tasks bind the kernel from the record, not the compiled process.
-TUnaryNodeStage<NScheduler::TFilterNode> BuildSchedulerFilterStage(
-    NQumir::NAst::TTypeFactory& types,
-    TFilterOperator& filter,
-    const NQumir::NAst::TTypePtr& inputType,
-    TKernelCompilerOptions options)
-{
-    auto runtime = BuildFilterPlan(
-        types, filter, inputType, std::move(options));
-    return {
-        .Node = {.Plan = std::move(runtime.Plan)},
-        .OutputType = std::move(runtime.OutputType),
-    };
-}
-
-TUnaryNodeStage<NScheduler::TProjectNode> BuildSchedulerProjectStage(
-    NQumir::NAst::TTypeFactory& types,
-    TProjectOperator& project,
-    const NQumir::NAst::TTypePtr& inputType,
-    TKernelCompilerOptions options)
-{
-    auto runtime = BuildProjectPlan(
-        types, project, inputType, std::move(options));
-    return {
-        .Node = {.Plan = std::move(runtime.Plan)},
-        .OutputType = std::move(runtime.OutputType),
-    };
-}
-
 struct TLoweredOutput {
     std::vector<NScheduler::TTaskNode*> Producers;
     NQumir::NAst::TTypePtr OutputType = nullptr;
@@ -180,8 +153,8 @@ struct TLoweredOutput {
 struct TCodeUse {
     // Whether it reads them; otherwise a dict-decode stage turns them into strings first.
     bool Accept = false;
-    // The columns it hashes, aggregate keys: their scans hash the dictionary entries.
-    std::unordered_set<std::string> Hashed;
+    // The columns it groups by: their scans intern the dictionary entries (TStringCodes).
+    std::unordered_set<std::string> Interned;
     // The columns decoded before any row is dropped: their scans read them as strings,
     // which is cheaper than codes decoded in full. A filter or a limit clears it.
     std::unordered_set<std::string> Dense;
@@ -207,8 +180,8 @@ TCodeUse CodeUseThrough(const TProjectOperator& project, const TCodeUse& use) {
             continue;
         }
         const auto& name = annotated ? output->Fields[i].first : projections[i].Name;
-        if (use.Hashed.contains(name)) {
-            input.Hashed.insert(ident.Cast()->Name);
+        if (use.Interned.contains(name)) {
+            input.Interned.insert(ident.Cast()->Name);
         }
         if (!use.Accept || use.Dense.contains(name)) {
             input.Dense.insert(ident.Cast()->Name);
@@ -257,8 +230,8 @@ std::unordered_set<const TSourceOperator*> SourcesFeedingJoins(
     return sources;
 }
 
-// Twelve bits per key keep false positives of the blocked Bloom near 0.4%;
-// rounding up to a power of two gives 12 to 24 bits.
+// Twelve bits per key keep false positives of the register-blocked Bloom near 1%;
+// rounding up to a power of two gives 12 to 24 bits, 1% to 0.1%.
 constexpr size_t RuntimeBloomBitsPerRow = 12;
 // A process keeps one filter for all its build lanes and sends it to every
 // other process that probes it. 64 MiB keeps 12 bits per row up to 44M rows.
@@ -511,6 +484,8 @@ public:
         bool AtSource = false;
         // Indexes MorselScans_.
         std::vector<TFilterScan> Scans;
+        // Set when Nodes are scan lanes, which probe the filter as their probe ScanProbe.
+        std::optional<size_t> ScanProbe;
     };
 
     struct TMorselScan {
@@ -751,9 +726,12 @@ public:
         if (op->RuntimeFilterUses.empty()) {
             return LowerRaw(op, outConn, outLaneOffset, codes);
         }
+        if (auto source = TMaybeOp<TSourceOperator>(op)) {
+            return LowerScanWithProbes(*source.Cast(), op, outConn, outLaneOffset, codes);
+        }
         const size_t lanes = OutputLanes(op);
         // The filters hash their keys as the join does, so the keys come as strings.
-        TCodeUse inputCodes{.Accept = true, .Hashed = codes.Hashed, .Dense = codes.Dense};
+        TCodeUse inputCodes{.Accept = true, .Interned = codes.Interned, .Dense = codes.Dense};
         for (const auto& use : op->RuntimeFilterUses) {
             inputCodes.Dense.insert(use.ProbeKeys.begin(), use.ProbeKeys.end());
         }
@@ -815,6 +793,32 @@ public:
             input = output;
         }
         FinishStageOutput(op.Get(), lowered, chainOut, outConn, outLaneOffset);
+        return lowered;
+    }
+
+    // A scan that probes the filters of `op` as it decodes their keys, while they
+    // are in cache, so the filters need no tasks of their own.
+    TLoweredOutput LowerScanWithProbes(
+        TSourceOperator& src,
+        const TOperatorPtr& op,
+        NScheduler::IConnection& outConn,
+        size_t outLaneOffset,
+        const TCodeUse& codes)
+    {
+        const size_t firstScan = MorselScans_.size();
+        TScanLanes scan;
+        auto lowered = LowerSource(src, outConn, outLaneOffset, codes, &scan);
+        for (size_t index = 0; index < op->RuntimeFilterUses.size(); ++index) {
+            const auto& use = op->RuntimeFilterUses[index];
+            FilterConsumers_[use.Id].push_back({
+                .Nodes = scan.Nodes,
+                .ProbeKeys = use.ProbeKeys,
+                .OutputType = scan.OutputType,
+                .AtSource = true,
+                .Scans = FilterScans(op, use.ProbeKeys, firstScan),
+                .ScanProbe = index,
+            });
+        }
         return lowered;
     }
 
@@ -886,26 +890,353 @@ public:
         NScheduler::IConnection& output,
         size_t outLaneOffset)
     {
+        TOpenPipeline pipeline{
+            .Inputs = LaneInputs(lowered.Producers, input),
+            .InputType = lowered.OutputType,
+            .OutputType = lowered.OutputType,
+        };
+        AppendDecodeStep(op, pipeline);
+        lowered.Producers = AddPipelineTasks(pipeline, nullptr, output, outLaneOffset);
+        lowered.OutputType = pipeline.OutputType;
+    }
+
+    // A step of an open pipeline: its plan, the spec of its entry point and its stage.
+    struct TOpenStep {
+        EPipelineStepKind Kind = EPipelineStepKind::Filter;
+        TPipelineStep Plan;
+        NKernel::TOperatorKernelSpec Spec;
+        TExecStageId StageId = InvalidExecStageId;
+        std::string Label;
+        NQumir::NAst::TTypePtr OutputType = nullptr;
+    };
+
+    // The port a pipeline task reads, and the tasks and lanes that write it.
+    struct TPipelineInput {
+        NScheduler::IConnection* Connection = nullptr;
+        size_t Lane = 0;
+        std::vector<std::pair<NScheduler::TTaskNode*, size_t>> Producers;
+    };
+
+    // Filters and projects lowered as the steps of their consumer's tasks
+    // (kernel/state/pipeline.oz), a task per input.
+    struct TOpenPipeline {
+        std::vector<TPipelineInput> Inputs;
+        NQumir::NAst::TTypePtr InputType = nullptr;
+        NQumir::NAst::TTypePtr OutputType = nullptr;
+        std::vector<TOpenStep> Steps;
+    };
+
+    // The inputs of tasks that read lane m of `connection`, which producers[m] writes.
+    static std::vector<TPipelineInput> LaneInputs(
+        const std::vector<NScheduler::TTaskNode*>& producers,
+        NScheduler::IConnection& connection)
+    {
+        std::vector<TPipelineInput> inputs;
+        for (size_t lane = 0; lane < producers.size(); ++lane) {
+            inputs.push_back({.Connection = &connection, .Lane = lane, .Producers = {{producers[lane], lane}}});
+        }
+        return inputs;
+    }
+
+    // The aggregate a pipeline ends in.
+    struct TPipelineSinkStage {
+        TExecStageId StageId = InvalidExecStageId;
+        EPipelineSinkKind Kind = EPipelineSinkKind::Aggregate;
+        NKernel::TOperatorKernelSpec Spec;
+        std::optional<TProjectStagePlan> PassThrough;
+        TAggregateTaskEstimate Estimate;
+        std::optional<TPartialAggregatePolicy> Policy;
+        std::string Label;
+    };
+
+    static const NQumir::NAst::TStructType& RowStruct(const NQumir::NAst::TTypePtr& type)
+    {
+        auto* row = static_cast<const NQumir::NAst::TStructType*>(type);
+        if (!row) {
+            throw std::logic_error("pipeline rows must have TStructType");
+        }
+        return *row;
+    }
+
+    // The rows of `op` for a consumer that reads codes as `codes` says, as a pipeline:
+    // the steps of `op` when it is a filter or a project, else none.
+    TOpenPipeline OpenPipeline(const TOperatorPtr& op, const TCodeUse& codes)
+    {
+        if (op->RuntimeFilterUses.empty()
+            && (TMaybeOp<TFilterOperator>(op) || TMaybeOp<TProjectOperator>(op)))
+        {
+            return OpenSteps(op, codes);
+        }
+        const size_t lanes = OutputLanes(op);
+        auto& input = AddConn<NScheduler::TOneToOneConnection>(lanes, lanes, "pipeline-input");
+        auto lowered = Lower(op, input, 0, codes);
+        return {
+            .Inputs = LaneInputs(lowered.Producers, input),
+            .InputType = lowered.OutputType,
+            .OutputType = lowered.OutputType,
+        };
+    }
+
+    // The steps of the filter or project `op` and of the ones it reads.
+    TOpenPipeline OpenSteps(const TOperatorPtr& op, const TCodeUse& codes)
+    {
+        TOpenPipeline pipeline;
+        if (auto n = TMaybeOp<TFilterOperator>(op)) {
+            auto filter = n.Cast();
+            const auto stageId = NewExecStage(filter.Get(), EExecPlanNodeKind::Filter);
+            pipeline = OpenPipeline(filter->Input(), TCodeUse{.Accept = true, .Interned = codes.Interned});
+            TStageDiagnosticsScope diagnosticsScope(Diagnostics_, StageLabel("filter", stageId));
+            auto planned = PlanFilterStage(
+                *Types_, *filter, RowStruct(pipeline.OutputType), *Annotation_, RuntimeContext_.get());
+            pipeline.OutputType = planned.OutputType;
+            pipeline.Steps.push_back({
+                .Kind = EPipelineStepKind::Filter,
+                .Plan = std::move(planned.Plan),
+                .Spec = std::move(planned.Spec),
+                .StageId = stageId,
+                .Label = "filter",
+                .OutputType = planned.OutputType,
+            });
+        } else {
+            auto project = TMaybeOp<TProjectOperator>(op).Cast();
+            const auto stageId = NewExecStage(project.Get(), EExecPlanNodeKind::Project);
+            pipeline = OpenPipeline(project->Input(), CodeUseThrough(*project, codes));
+            TStageDiagnosticsScope diagnosticsScope(Diagnostics_, StageLabel("project", stageId));
+            auto planned = PlanProjectStage(
+                *Types_, *project, RowStruct(pipeline.OutputType), *Annotation_, RuntimeContext_.get(),
+                /*decodeCodes=*/false);
+            pipeline.OutputType = planned.OutputType;
+            pipeline.Steps.push_back({
+                .Kind = EPipelineStepKind::Project,
+                .Plan = std::move(planned.Plan),
+                .Spec = std::move(planned.Spec),
+                .StageId = stageId,
+                .Label = "project",
+                .OutputType = planned.OutputType,
+            });
+        }
+        if (!codes.Accept && HasDictString(pipeline.OutputType)) {
+            AppendDecodeStep(op.Get(), pipeline);
+        }
+        return pipeline;
+    }
+
+    void AppendDecodeStep(const IOperator* op, TOpenPipeline& pipeline)
+    {
         const auto stageId = NewExecStage(op, EExecPlanNodeKind::DictDecode);
-        const auto label = StageLabel("dict-decode", stageId);
-        TStageDiagnosticsScope diagnosticsScope(Diagnostics_, label);
-        auto decode = BuildDictDecodePlan(*Types_, lowered.OutputType, KernelOptions(label, stageId));
-        for (size_t p = 0; p < lowered.Producers.size(); ++p) {
+        TStageDiagnosticsScope diagnosticsScope(Diagnostics_, StageLabel("dict-decode", stageId));
+        auto planned = PlanDictDecodeStage(
+            *Types_, RowStruct(pipeline.OutputType), *Annotation_, RuntimeContext_.get());
+        pipeline.OutputType = planned.OutputType;
+        pipeline.Steps.push_back({
+            .Kind = EPipelineStepKind::Project,
+            .Plan = std::move(planned.Plan),
+            .Spec = std::move(planned.Spec),
+            .StageId = stageId,
+            .Label = "dict-decode",
+            .OutputType = planned.OutputType,
+        });
+    }
+
+    // The bytes of a row in a window: its slices of the input columns, the
+    // buffers of the steps and a selection. A string counts 16 bytes of data.
+    static double PipelineRowBytes(const TPipelinePlan& plan)
+    {
+        constexpr double StringBytes = 16;
+        double bytes = 1;
+        for (const auto code : plan.InputLayouts) {
+            bytes += code > 0 ? static_cast<double>(code) : code == 0 ? 1.0 / 8 : 8 + StringBytes;
+        }
+        for (const auto& step : plan.Steps) {
+            const auto* project = std::get_if<TProjectPlanData>(&step);
+            if (!project) {
+                bytes += 1;
+                continue;
+            }
+            for (size_t k = 0; k < project->ComputedWidths.size(); ++k) {
+                bytes += static_cast<double>(project->ComputedWidths[k]);
+                bytes += project->ComputedIsString[k] ? 8 + StringBytes : 0;
+                bytes += project->ComputedIsNullable[k] ? 1.0 / 8 : 0;
+            }
+        }
+        return bytes;
+    }
+
+    // The tasks of `pipeline`, task i writing lane outputLane + i of output: its
+    // steps, then `sink` when not null, in one kernel of the stage of the sink,
+    // else of the last step. The stages before it run in its tasks.
+    std::vector<NScheduler::TTaskNode*> AddPipelineTasks(
+        TOpenPipeline& pipeline,
+        const TPipelineSinkStage* sink,
+        NScheduler::IConnection& output,
+        size_t outputLane)
+    {
+        if (pipeline.Steps.empty() && !sink) {
+            throw std::logic_error("scheduler lowering: a pipeline without steps or a sink");
+        }
+        const auto stageId = sink ? sink->StageId : pipeline.Steps.back().StageId;
+        std::string label;
+        std::vector<TPipelineStepSpec> steps;
+        std::vector<NScheduler::TFusedStage> fused;
+        for (size_t i = 0; i < pipeline.Steps.size(); ++i) {
+            const auto& step = pipeline.Steps[i];
+            auto& stage = ExecStages_[step.StageId - 1];
+            if (step.StageId != stageId) {
+                stage.FusedInto = stageId;
+                fused.push_back({
+                    .ExecStageId = step.StageId,
+                    .DebugKind = step.Label,
+                    .Widths = InstrumentationColumnWidths(step.OutputType),
+                });
+            }
+            if (i > 0) {
+                stage.FusedInput = pipeline.Steps[i - 1].StageId;
+            }
+            label += (i ? " -> " : "") + step.Label;
+            steps.push_back({.Kind = step.Kind, .Spec = &step.Spec});
+        }
+        TPipelineSinkSpec sinkSpec;
+        if (sink) {
+            if (!pipeline.Steps.empty()) {
+                ExecStages_[stageId - 1].FusedInput = pipeline.Steps.back().StageId;
+                label += " -> ";
+            }
+            label += sink->Label;
+            sinkSpec = {
+                .Kind = sink->Kind,
+                .Spec = &sink->Spec,
+                .PassThrough = sink->PassThrough ? &sink->PassThrough->Spec : nullptr,
+            };
+        }
+        const auto group = StageLabel("pipeline", stageId);
+        TStageDiagnosticsScope diagnosticsScope(Diagnostics_, group);
+        const auto kernel = TKernelCompiler(KernelOptions(group, stageId))
+            .CompilePipeline(steps, sink ? &sinkSpec : nullptr);
+
+        TPipelinePlan plan{.InputLayouts = PipelineInputLayouts(pipeline.InputType)};
+        for (const auto& step : pipeline.Steps) {
+            plan.Steps.push_back(step.Plan);
+        }
+        auto outputType = pipeline.OutputType;
+        if (sink) {
+            const auto table = PlanAggregateTable(sink->Estimate, *kernel.Sink, Settings_.Aggregate.Table);
+            plan.Sink = TPipelineSink{
+                .StringMetadataBuffers = kernel.Sink->StringMetadataBuffers,
+                .Table = table,
+                .Partial = sink->Policy,
+                .PassThrough = sink->PassThrough ? std::optional(sink->PassThrough->Plan) : std::nullopt,
+            };
+            plan.WindowRows = NScheduler::PipelineWindowRows(PipelineRowBytes(plan));
+            label += AggregateTableLabel(table);
+            outputType = sink->Spec.OutputSchema;
+        }
+        SetRowType(output, outputType);
+        std::vector<NScheduler::TTaskNode*> nodes;
+        for (size_t task = 0; task < pipeline.Inputs.size(); ++task) {
+            const auto& input = pipeline.Inputs[task];
             auto& node = AddNode({
                 .ExecStageId = stageId,
                 .TaskGroupId = stageId,
-                .DebugKind = "dict-decode",
-                .DebugLabel = "dict-decode",
-                .Body = NScheduler::TProjectNode{
-                    .In = PortSpec(Graph_, &input, p),
-                    .Out = PortSpec(Graph_, &output, p + outLaneOffset),
-                    .Plan = decode.Plan,
+                .DebugKind = sink ? "aggregate" : pipeline.Steps.back().Label,
+                .DebugLabel = label,
+                .FusedStages = fused,
+                .Body = NScheduler::TPipelineNode{
+                    .In = PortSpec(Graph_, input.Connection, input.Lane),
+                    .Out = PortSpec(Graph_, &output, outputLane + task),
+                    .Kernel = kernel.Kernel.Index,
+                    .Plan = plan,
                 },
             });
-            Graph_.AddEdge(*lowered.Producers[p], node, input, p, p);
-            lowered.Producers[p] = &node;
+            for (const auto& [producer, lane] : input.Producers) {
+                Graph_.AddEdge(*producer, node, *input.Connection, lane, input.Lane);
+            }
+            nodes.push_back(&node);
         }
-        lowered.OutputType = std::move(decode.OutputType);
+        return nodes;
+    }
+
+    // `aggregate` over rows of inputType in stage stageId, as the sink of a
+    // pipeline; the partial phase of a grouped cascade with `policy`.
+    TPipelineSinkStage AggregateSink(
+        TAggregateOperator& aggregate,
+        TExecStageId stageId,
+        std::string label,
+        const NQumir::NAst::TTypePtr& inputType,
+        const TAggregateTaskEstimate& estimate,
+        std::optional<TPartialAggregatePolicy> policy = std::nullopt,
+        bool hasPrecomputedHash = false)
+    {
+        TStageDiagnosticsScope diagnosticsScope(Diagnostics_, StageLabel("aggregate", stageId));
+        const auto& input = AggregateInputType(inputType);
+        TPipelineSinkStage sink{
+            .StageId = stageId,
+            .Kind = policy ? EPipelineSinkKind::PartialAggregate : EPipelineSinkKind::Aggregate,
+            .Spec = NKernel::BuildAggregateKernelSpec(
+                *Types_, *Annotation_, input, aggregate.GroupKeys(), aggregate.Aggs(),
+                aggregate.EmptyInputGroups()),
+            .Estimate = estimate,
+            .Policy = policy,
+            .Label = std::move(label),
+        };
+        sink.Spec.HasPrecomputedHash[0] = hasPrecomputedHash;
+        // Only a table that may take the row layout needs its kernels.
+        sink.Spec.AggregateRowLayout = AggregateMayUseRowLayout(Settings_.Aggregate.Table, aggregate);
+        if (policy) {
+            sink.PassThrough = PartialAggregatePassThrough(aggregate, input, sink.Spec);
+        }
+        return sink;
+    }
+
+    // The tasks of `pipeline` ending in `sink`; their rows are decoded for the
+    // consumer when `decode`.
+    TLoweredOutput AddSinkTasks(
+        TOpenPipeline& pipeline,
+        const TPipelineSinkStage& sink,
+        NScheduler::IConnection& output,
+        size_t outputLane,
+        bool decode = false)
+    {
+        const auto& type = sink.Spec.OutputSchema;
+        const auto stageOutput = decode
+            ? StageOutput(type, {}, pipeline.Inputs.size(), output, outputLane)
+            : TStageOutput{&output, outputLane};
+        TLoweredOutput result{
+            .Producers = AddPipelineTasks(pipeline, &sink, *stageOutput.Conn, stageOutput.LaneOffset),
+            .OutputType = type,
+        };
+        if (decode) {
+            FinishStageOutput(ExecStages_[sink.StageId - 1].Operator, result, stageOutput, output, outputLane);
+        }
+        return result;
+    }
+
+    // `aggregate` as the sink of a pipeline over its input lane to lane.
+    TLoweredOutput LowerAggregateSink(
+        TAggregateOperator& aggregate,
+        TExecStageId stageId,
+        std::string label,
+        const TAggregateTaskEstimate& estimate,
+        std::optional<TPartialAggregatePolicy> policy,
+        NScheduler::IConnection& output,
+        size_t outputLane,
+        bool decode)
+    {
+        auto pipeline = OpenPipeline(aggregate.Input(), AggregateInputCodes(aggregate));
+        const auto sink = AggregateSink(
+            aggregate, stageId, std::move(label), pipeline.OutputType, estimate, policy);
+        return AddSinkTasks(pipeline, sink, output, outputLane, decode);
+    }
+
+    // An aggregate of no steps over the rows of `inputs`.
+    TLoweredOutput LowerInputAggregate(
+        std::vector<TPipelineInput> inputs,
+        const NQumir::NAst::TTypePtr& inputType,
+        const TPipelineSinkStage& sink,
+        NScheduler::IConnection& output,
+        size_t outputLane)
+    {
+        TOpenPipeline pipeline{.Inputs = std::move(inputs), .InputType = inputType, .OutputType = inputType};
+        return AddSinkTasks(pipeline, sink, output, outputLane);
     }
 
     TLoweredOutput LowerRaw(
@@ -923,47 +1254,12 @@ public:
         if (auto n = TMaybeOp<TCteConsumer>(op)) {
             return LowerCteConsumer(*n.Cast(), outConn, outLaneOffset);
         }
-        if (auto n = TMaybeOp<TFilterOperator>(op)) {
-            auto filter = n.Cast();
-            auto execStageId = NewExecStage(
-                filter.Get(), EExecPlanNodeKind::Filter);
-            auto stageLabel = StageLabel("filter", execStageId);
-            return LowerUnary(
-                filter->Input(),
-                "filter",
-                stageLabel,
-                execStageId,
-                [&](const NQumir::NAst::TTypePtr& inType) {
-                    return BuildSchedulerFilterStage(
-                        *Types_, *filter,
-                        inType,
-                        KernelOptions(stageLabel, execStageId));
-                },
-                outConn,
-                outLaneOffset,
-                codes,
-                TCodeUse{.Accept = true, .Hashed = codes.Hashed});
-        }
-        if (auto n = TMaybeOp<TProjectOperator>(op)) {
-            auto project = n.Cast();
-            auto execStageId = NewExecStage(
-                project.Get(), EExecPlanNodeKind::Project);
-            auto stageLabel = StageLabel("project", execStageId);
-            return LowerUnary(
-                project->Input(),
-                "project",
-                stageLabel,
-                execStageId,
-                [&](const NQumir::NAst::TTypePtr& inType) {
-                    return BuildSchedulerProjectStage(
-                        *Types_, *project,
-                        inType,
-                        KernelOptions(stageLabel, execStageId));
-                },
-                outConn,
-                outLaneOffset,
-                codes,
-                CodeUseThrough(*project, codes));
+        if (TMaybeOp<TFilterOperator>(op) || TMaybeOp<TProjectOperator>(op)) {
+            auto pipeline = OpenSteps(op, codes);
+            return {
+                .Producers = AddPipelineTasks(pipeline, nullptr, outConn, outLaneOffset),
+                .OutputType = pipeline.OutputType,
+            };
         }
         if (auto n = TMaybeOp<TAggregateOperator>(op)) {
             return LowerAggregate(*n.Cast(), outConn, outLaneOffset);
@@ -1115,6 +1411,13 @@ public:
                     : probeHash(compiler.CompileJoinHash(consumerHashSpec));
                 AppendKernelSlots();
                 for (auto* probeNode : consumer.Nodes) {
+                    if (consumer.ScanProbe) {
+                        auto& scan = std::get<NScheduler::TParquetScanNode>(
+                            NodeSpecs_[probeNode->ExecutionSlot]->Body);
+                        scan.Probes[*consumer.ScanProbe] = {.Hash = hash, .Filter = producer.Filter};
+                        NScheduler::BindScanProbe(scan, *consumer.ScanProbe, *probeNode, TaskContext_);
+                        continue;
+                    }
                     auto& record = std::get<NScheduler::TRuntimeFilterNode>(
                         NodeSpecs_[probeNode->ExecutionSlot]->Body);
                     record.Hash = hash;
@@ -1182,8 +1485,10 @@ public:
             ++taskCounts[id];
         }
         for (const auto& stage : ExecStages_) {
+            // A fused stage runs in the tasks of the pipeline it is fused into.
+            const auto owner = stage.FusedInto == InvalidExecStageId ? stage.Id : stage.FusedInto;
             if (stage.Id == InvalidExecStageId ||
-                stage.Id >= taskCounts.size() || taskCounts[stage.Id] == 0)
+                owner >= taskCounts.size() || taskCounts[owner] == 0)
             {
                 throw std::logic_error(
                     "scheduler lowering: exec stage has no physical tasks");
@@ -1262,6 +1567,19 @@ private:
         std::vector<NScheduler::IConnection*> Partitions;
         std::vector<NScheduler::TTaskNode*> Nodes;
     };
+
+    // The inputs of a task per partition of `exchange`, which reads it from every lane.
+    static std::vector<TPipelineInput> PartitionInputs(const TRepartitionExchange& exchange)
+    {
+        std::vector<TPipelineInput> inputs;
+        for (auto* partition : exchange.Partitions) {
+            auto& input = inputs.emplace_back(TPipelineInput{.Connection = partition});
+            for (size_t lane = 0; lane < exchange.Nodes.size(); ++lane) {
+                input.Producers.emplace_back(exchange.Nodes[lane], lane);
+            }
+        }
+        return inputs;
+    }
 
     bool SupportedChild(const TOperatorPtr& op) const {
         if (auto n = TMaybeOp<TAggregateOperator>(op)) {
@@ -1655,18 +1973,37 @@ private:
         }
         std::vector<TDictionaryColumn> chosen;
         for (auto& name : src.GetTable()->DictionaryColumns(strings, rowGroups)) {
-            const bool hashed = NamesColumn(codes.Hashed, name);
-            chosen.push_back({.Name = std::move(name), .NeedHashes = hashed});
+            const bool interned = NamesColumn(codes.Interned, name);
+            chosen.push_back({.Name = std::move(name), .Interned = interned});
         }
         return chosen;
     }
 
+    // The lanes of a scan and the type of their rows, before any dict-decode stage.
+    struct TScanLanes {
+        std::vector<NScheduler::TTaskNode*> Nodes;
+        NQumir::NAst::TTypePtr OutputType = nullptr;
+    };
+
+    // With `scan`, which receives the lanes, they probe the runtime filters of `src`,
+    // which WireRuntimeFilters binds.
     TLoweredOutput LowerSource(
         TSourceOperator& src,
         NScheduler::IConnection& outConn,
         size_t outLaneOffset,
-        const TCodeUse& codes)
+        const TCodeUse& codes,
+        TScanLanes* scan = nullptr)
     {
+        const size_t probes = scan ? src.RuntimeFilterUses.size() : 0;
+        // Probing scans drop rows before a dict-decode stage, which then decodes only the
+        // rows kept; the filters hash their keys as the join does, so the keys come as strings.
+        TCodeUse scanCodes = codes;
+        if (probes) {
+            scanCodes.Accept = true;
+            for (const auto& use : src.RuntimeFilterUses) {
+                scanCodes.Dense.insert(use.ProbeKeys.begin(), use.ProbeKeys.end());
+            }
+        }
         auto outputType = BuildSourceRuntimeType(*Types_, src);
         const auto execStageId = NewExecStage(
             &src, EExecPlanNodeKind::Source);
@@ -1678,7 +2015,7 @@ private:
 
         const size_t lanes = std::max<size_t>(
             splitPlan ? splitPlan->size() : 0, 1);
-        const auto dictionaryColumns = ChooseDictionaryColumns(src, outputType, splitPlan, codes);
+        const auto dictionaryColumns = ChooseDictionaryColumns(src, outputType, splitPlan, scanCodes);
         if (!dictionaryColumns.empty()) {
             auto& stage = ExecStages_[execStageId - 1];
             for (const auto& column : dictionaryColumns) {
@@ -1721,6 +2058,7 @@ private:
                     .RowGroups = std::move(rowGroups),
                     .Morsels = std::move(morsels),
                     .DictionaryColumns = dictionaryColumns,
+                    .Probes = std::vector<NScheduler::TScanProbeSpec>(probes),
                 },
             });
             result.Producers.push_back(&node);
@@ -1730,6 +2068,9 @@ private:
         }
         if (!morselLanes.empty()) {
             MorselScans_.push_back({.Source = &src, .Lanes = std::move(morselLanes)});
+        }
+        if (scan) {
+            *scan = {.Nodes = result.Producers, .OutputType = result.OutputType};
         }
         FinishStageOutput(&src, result, scanOut, outConn, outLaneOffset);
         return result;
@@ -2051,12 +2392,6 @@ private:
     }
 
     // The compiled kernels of one aggregate stage and the table plan of its tasks.
-    struct TCompiledAggregate {
-        TAggregateKernelMeta Meta;
-        TAggregateTablePlan Plan;
-        NQumir::NAst::TTypePtr OutputType = nullptr;
-    };
-
     static const NQumir::NAst::TStructType& AggregateInputType(const NQumir::NAst::TTypePtr& type)
     {
         auto* inputType = static_cast<const NQumir::NAst::TStructType*>(type);
@@ -2064,31 +2399,6 @@ private:
             throw std::logic_error("aggregate input must have TStructType");
         }
         return *inputType;
-    }
-
-    TCompiledAggregate CompileAggregateTable(
-        const NQumir::NAst::TStructType& inputType,
-        const TAggregateOperator& aggregate,
-        std::string stage,
-        TExecStageId execStageId,
-        const TAggregateTaskEstimate& estimate,
-        bool hasPrecomputedHash)
-    {
-        auto spec = NKernel::BuildAggregateKernelSpec(
-            *Types_, *Annotation_, inputType, aggregate.GroupKeys(), aggregate.Aggs(),
-            aggregate.EmptyInputGroups());
-        spec.HasPrecomputedHash[0] = hasPrecomputedHash;
-        // Only a table that may take the row layout needs its kernels.
-        spec.AggregateRowLayout = AggregateMayUseRowLayout(Settings_.Aggregate.Table, aggregate);
-        TKernelCompiler compiler(
-            KernelOptions(std::move(stage), execStageId));
-        TAggregateKernelMeta meta = compiler.CompileAggregate(spec);
-        const auto plan = PlanAggregateTable(estimate, meta, Settings_.Aggregate.Table);
-        return {
-            .Meta = std::move(meta),
-            .Plan = plan,
-            .OutputType = spec.OutputSchema,
-        };
     }
 
     // Whether two row schemas have the same column names and types.
@@ -2110,53 +2420,35 @@ private:
         return true;
     }
 
-    // The partial phase of a grouped cascade (kernel/state/aggregate.oz):
-    // the aggregate's table, bounded and watching its reduction, with the
-    // projection it hands rows through with once hashing stops paying off.
-    TUnaryNodeStage<NScheduler::TPartialAggregateNode> BuildPartialAggregateStage(
-        const NQumir::NAst::TTypePtr& childType,
+    // The project a partial aggregate's pipeline hands rows through with once
+    // hashing stops paying off (kernel/state/aggregate.oz). It must produce
+    // exactly the rows the table emits; without it the table is only bounded.
+    std::optional<TProjectStagePlan> PartialAggregatePassThrough(
         TAggregateOperator& aggregate,
-        const std::string& stage,
-        TExecStageId execStageId,
-        const TAggregateTaskEstimate& estimate)
+        const NQumir::NAst::TStructType& inputType,
+        const NKernel::TOperatorKernelSpec& spec)
     {
-        const auto& inputType = AggregateInputType(childType);
-        auto spec = NKernel::BuildAggregateKernelSpec(
-            *Types_, *Annotation_, inputType, aggregate.GroupKeys(), aggregate.Aggs(),
-            aggregate.EmptyInputGroups());
-        spec.AggregateRowLayout = AggregateMayUseRowLayout(Settings_.Aggregate.Table, aggregate);
-        auto options = KernelOptions(stage, execStageId);
-
-        std::optional<TProjectStagePlan> passThrough;
-        if (auto project = BuildAggregatePassThroughOperator(*Types_, aggregate)) {
-            auto planned = PlanProjectStage(
-                *Types_, *project, inputType, *Annotation_, options.RuntimeContext.get(), /*decodeCodes=*/true);
-            // The projection must produce exactly the rows the table emits; a
-            // partial aggregate without it still reduces, it only never hands
-            // rows through.
-            if (SameFields(planned.OutputType, spec.OutputSchema)) {
-                passThrough = std::move(planned);
-            } else if (Diagnostics_) {
-                *Diagnostics_ << "partial aggregate pass-through schema differs from the table's\n";
-            }
+        auto project = BuildAggregatePassThroughOperator(*Types_, aggregate);
+        if (!project) {
+            return std::nullopt;
         }
-        TKernelCompiler compiler(std::move(options));
-        const auto kernel = compiler.CompilePartialAggregate(spec, passThrough ? &passThrough->Spec : nullptr);
-        const auto table = PlanAggregateTable(estimate, kernel, Settings_.Aggregate.Table);
+        auto planned = PlanProjectStage(
+            *Types_, *project, inputType, *Annotation_, RuntimeContext_.get(), /*decodeCodes=*/true);
+        if (SameFields(planned.OutputType, spec.OutputSchema)) {
+            return planned;
+        }
+        if (Diagnostics_) {
+            *Diagnostics_ << "partial aggregate pass-through schema differs from the table's\n";
+        }
+        return std::nullopt;
+    }
+
+    TPartialAggregatePolicy PartialAggregatePolicy() const
+    {
         return {
-            .Node = {
-                .Kernel = kernel.Kernel,
-                .StringMetadataBuffers = kernel.StringMetadataBuffers,
-                .Table = table,
-                .Policy = {
-                    .SampleRows = Settings_.Aggregate.PartialSampleRows,
-                    .MinReduction = std::max<size_t>(Settings_.Aggregate.PartialMinReductionFactor, 1),
-                    .MaxGroups = static_cast<int64_t>(std::max<size_t>(Settings_.Aggregate.PartialMaxGroups, 1)),
-                },
-                .PassThrough = passThrough ? std::optional(std::move(passThrough->Plan)) : std::nullopt,
-            },
-            .OutputType = spec.OutputSchema,
-            .LabelDetail = AggregateTableLabel(table),
+            .SampleRows = Settings_.Aggregate.PartialSampleRows,
+            .MinReduction = std::max<size_t>(Settings_.Aggregate.PartialMinReductionFactor, 1),
+            .MaxGroups = static_cast<int64_t>(std::max<size_t>(Settings_.Aggregate.PartialMaxGroups, 1)),
         };
     }
 
@@ -2183,28 +2475,6 @@ private:
     }
 
     // A plain aggregate stage; grouping sets take BuildGroupingSetsAggregateStage.
-    TUnaryNodeStage<NScheduler::TAggregateNode> BuildAggregateStage(
-        const NQumir::NAst::TTypePtr& childType,
-        TAggregateOperator& aggregate,
-        std::string stage,
-        TExecStageId execStageId,
-        const TAggregateTaskEstimate& estimate = {},
-        bool hasPrecomputedHash = false)
-    {
-        auto compiled = CompileAggregateTable(
-            AggregateInputType(childType), aggregate, std::move(stage), execStageId, estimate,
-            hasPrecomputedHash);
-        return {
-            .Node = {
-                .Kernel = compiled.Meta.Kernel,
-                .StringMetadataBuffers = compiled.Meta.StringMetadataBuffers,
-                .Table = compiled.Plan,
-            },
-            .OutputType = compiled.OutputType,
-            .LabelDetail = AggregateTableLabel(compiled.Plan),
-        };
-    }
-
     // Combine phase for a parallelized grouping-sets aggregate: a plain grouped
     // aggregate over the partials, keyed by the synthetic `__grouping_id__`
     // (leading key that keeps masked-NULL sets distinct) plus the original keys.
@@ -2227,58 +2497,27 @@ private:
         NScheduler::IConnection& outConn,
         size_t outLaneOffset)
     {
-        auto& childRef = AddConn<NScheduler::TOneToOneConnection>(
-            lanes, lanes, "aggregate-cascade-input");
-        auto childOut = Lower(aggregate.Input(), childRef, 0, AggregateInputCodes(aggregate));
-
         const auto partialStageId = NewAggregateStage(
             &aggregate, EAggregatePhase::Partial);
-        const auto partialGroup = StageLabel(
-            "aggregate-partial", partialStageId);
-        auto partialStage =
-            [&]() {
-                TStageDiagnosticsScope diagnosticsScope(Diagnostics_, partialGroup);
-                return BuildAggregateStage(
-                    childOut.OutputType, aggregate, partialGroup, partialStageId);
-            }();
-        auto partialType = partialStage.OutputType;
-
         auto& gatherRef = AddConn<NScheduler::TGatherConnection>(
             lanes, 1, "aggregate-cascade-gather");
-
-        std::vector<NScheduler::TTaskNode*> partialNodes;
-        partialNodes.reserve(lanes);
-        for (size_t m = 0; m < lanes; ++m) {
-            auto& node = AddStageNode(
-                partialStage, "aggregate", "aggregate partial", partialStageId,
-                childRef, m, gatherRef, m);
-            Graph_.AddEdge(*childOut.Producers[m], node, childRef, m, m);
-            partialNodes.push_back(&node);
-        }
+        auto partial = LowerAggregateSink(
+            aggregate, partialStageId, "aggregate partial", {}, std::nullopt, gatherRef, 0, false);
+        auto partialType = partial.OutputType;
+        const auto& partialNodes = partial.Producers;
 
         auto combineAgg = BuildAggregateCombineOperator(
             *Types_, aggregate, aggregate.GroupKeys());
         const auto combineStageId = NewAggregateStage(
             combineAgg.Get(), EAggregatePhase::Final, combineAgg);
-        const auto combineGroup = StageLabel(
-            "aggregate-combine", combineStageId);
-        auto combineStage =
-            [&]() {
-                TStageDiagnosticsScope diagnosticsScope(Diagnostics_, combineGroup);
-                return BuildAggregateStage(
-                    partialType, *combineAgg, combineGroup, combineStageId);
-            }();
-        auto& finalNode = AddStageNode(
-            combineStage, "aggregate", "aggregate combine", combineStageId,
-            gatherRef, 0, outConn, outLaneOffset);
+        TPipelineInput gather{.Connection = &gatherRef};
         for (size_t m = 0; m < lanes; ++m) {
-            Graph_.AddEdge(*partialNodes[m], finalNode, gatherRef, m, 0);
+            gather.Producers.emplace_back(partialNodes[m], m);
         }
-
-        return TLoweredOutput{
-            .Producers = {&finalNode},
-            .OutputType = std::move(combineStage.OutputType),
-        };
+        return LowerInputAggregate(
+            {std::move(gather)}, partialType,
+            AggregateSink(*combineAgg, combineStageId, "aggregate combine", partialType, {}),
+            outConn, outLaneOffset);
     }
 
     // child[N] -> partial grouping-sets aggregate[N] -> hash-shuffle by
@@ -2348,30 +2587,12 @@ private:
 
         const auto combineStageId = NewAggregateStage(
             combineAgg.Get(), EAggregatePhase::Final, combineAgg);
-        const auto combineGroup = StageLabel(
-            "aggregate-combine", combineStageId);
-        auto combineStage =
-            [&]() {
-                TStageDiagnosticsScope diagnosticsScope(Diagnostics_, combineGroup);
-                return BuildAggregateStage(
-                    partialType, *combineAgg, combineGroup, combineStageId,
-                    /*estimate=*/{}, /*hasPrecomputedHash=*/true);
-            }();
-
-        TLoweredOutput result;
-        result.OutputType = combineStage.OutputType;
-        result.Producers.reserve(parts);
-        for (size_t m = 0; m < parts; ++m) {
-            auto& node = AddStageNode(
-                combineStage, "aggregate", "aggregate combine", combineStageId,
-                *exchange.Partitions[m], 0, outConn, m + outLaneOffset);
-            for (size_t s = 0; s < childLanes; ++s) {
-                Graph_.AddEdge(
-                    *exchange.Nodes[s], node, *exchange.Partitions[m], s, 0);
-            }
-            result.Producers.push_back(&node);
-        }
-        return result;
+        return LowerInputAggregate(
+            PartitionInputs(exchange), partialType,
+            AggregateSink(
+                *combineAgg, combineStageId, "aggregate combine", partialType, {}, std::nullopt,
+                /*hasPrecomputedHash=*/true),
+            outConn, outLaneOffset);
     }
 
     // child[N] -> local partial aggregate[N] -> hash repartition exchange
@@ -2387,31 +2608,35 @@ private:
         bool sumRuns)
     {
         const size_t parts = AggregatePartitions(aggregate, childLanes);
-        auto& childRef = AddConn<NScheduler::TOneToOneConnection>(
-            childLanes, childLanes, "aggregate-partial-input");
-        auto childOut = Lower(aggregate.Input(), childRef, 0,
-            sumRuns ? TCodeUse{} : AggregateInputCodes(aggregate));
-
         const auto partialStageId = NewAggregateStage(
             &aggregate, EAggregatePhase::Partial);
         const auto partialGroup = StageLabel(
             "aggregate-partial", partialStageId);
-        using TPartialStage = std::variant<TUnaryNodeStage<NScheduler::TPartialAggregateNode>,
-            TUnaryNodeStage<NScheduler::TSumRunsNode>>;
-        auto partialStage =
-            [&]() -> TPartialStage {
-                TStageDiagnosticsScope diagnosticsScope(Diagnostics_, partialGroup);
-                if (sumRuns) {
+        auto& partialRef = AddConn<NScheduler::TOneToOneConnection>(
+            childLanes, childLanes, "aggregate-partial-output");
+        TLoweredOutput partialOut;
+        if (sumRuns) {
+            auto& childRef = AddConn<NScheduler::TOneToOneConnection>(
+                childLanes, childLanes, "aggregate-partial-input");
+            auto childOut = Lower(aggregate.Input(), childRef, 0, TCodeUse{});
+            auto partialStage =
+                [&]() {
+                    TStageDiagnosticsScope diagnosticsScope(Diagnostics_, partialGroup);
                     return BuildSumRunsStage(childOut.OutputType, aggregate, partialGroup, partialStageId);
-                }
-                return BuildPartialAggregateStage(
-                    childOut.OutputType,
-                    aggregate,
-                    partialGroup,
-                    partialStageId,
-                    EstimateAggregateTask(aggregate, childLanes));
-            }();
-        auto partialType = std::visit([](const auto& stage) { return stage.OutputType; }, partialStage);
+                }();
+            partialOut.OutputType = partialStage.OutputType;
+            for (size_t lane = 0; lane < childLanes; ++lane) {
+                auto& node = AddStageNode(partialStage, "aggregate", "aggregate partial", partialStageId,
+                    childRef, lane, partialRef, lane);
+                Graph_.AddEdge(*childOut.Producers[lane], node, childRef, lane, lane);
+                partialOut.Producers.push_back(&node);
+            }
+        } else {
+            partialOut = LowerAggregateSink(
+                aggregate, partialStageId, "aggregate partial", EstimateAggregateTask(aggregate, childLanes),
+                PartialAggregatePolicy(), partialRef, 0, false);
+        }
+        auto partialType = partialOut.OutputType;
         auto* partialStruct = static_cast<const NQumir::NAst::TStructType*>(
             partialType);
         if (!partialStruct) {
@@ -2419,27 +2644,10 @@ private:
                 "partial aggregate output must have TStructType");
         }
 
-        auto& partialRef = AddConn<NScheduler::TOneToOneConnection>(
-            childLanes, childLanes, "aggregate-partial-output");
-        TLoweredOutput partialOut;
-        partialOut.OutputType = partialType;
-        partialOut.Producers.reserve(childLanes);
-        for (size_t lane = 0; lane < childLanes; ++lane) {
-            auto& node = std::visit([&](const auto& stage) -> NScheduler::TTaskNode& {
-                return AddStageNode(stage, "aggregate", "aggregate partial", partialStageId,
-                    childRef, lane, partialRef, lane);
-            }, partialStage);
-            Graph_.AddEdge(
-                *childOut.Producers[lane], node, childRef, lane, lane);
-            partialOut.Producers.push_back(&node);
-        }
-
         auto combineAgg = BuildAggregateCombineOperator(
             *Types_, aggregate, aggregate.GroupKeys());
         const auto finalStageId = NewAggregateStage(
             combineAgg.Get(), EAggregatePhase::Final, combineAgg);
-        const auto finalGroup = StageLabel(
-            "aggregate-final", finalStageId);
 
         TKernelCompiler hashCompiler(
             KernelOptions(partialGroup, partialStageId));
@@ -2452,44 +2660,19 @@ private:
             parts,
             AggregateHashPlan(groupHash),
             "aggregate-repartition");
-
-        auto finalStage =
-            [&]() {
-                TStageDiagnosticsScope diagnosticsScope(Diagnostics_, finalGroup);
-                return BuildAggregateStage(
-                    partialType,
-                    *combineAgg,
-                    finalGroup,
-                    finalStageId,
-                    EstimateAggregateTask(aggregate, parts),
-                    /*hasPrecomputedHash=*/true);
-            }();
-
-        TLoweredOutput result;
-        result.OutputType = finalStage.OutputType;
-        result.Producers.reserve(parts);
-        for (size_t partition = 0; partition < parts; ++partition) {
-            auto& node = AddStageNode(
-                finalStage, "aggregate", "aggregate final", finalStageId,
-                *exchange.Partitions[partition], 0, outConn, partition + outLaneOffset);
-            for (size_t lane = 0; lane < childLanes; ++lane) {
-                Graph_.AddEdge(
-                    *exchange.Nodes[lane],
-                    node,
-                    *exchange.Partitions[partition],
-                    lane,
-                    0);
-            }
-            result.Producers.push_back(&node);
-        }
-        return result;
+        return LowerInputAggregate(
+            PartitionInputs(exchange), partialType,
+            AggregateSink(
+                *combineAgg, finalStageId, "aggregate final", partialType,
+                EstimateAggregateTask(aggregate, parts), std::nullopt, /*hasPrecomputedHash=*/true),
+            outConn, outLaneOffset);
     }
 
     // An aggregate reads codes on a one-to-one input; it hashes its keys.
     static TCodeUse AggregateInputCodes(const TAggregateOperator& aggregate) {
         return {
             .Accept = true,
-            .Hashed = {aggregate.GroupKeys().begin(), aggregate.GroupKeys().end()},
+            .Interned = {aggregate.GroupKeys().begin(), aggregate.GroupKeys().end()},
         };
     }
 
@@ -2517,20 +2700,9 @@ private:
                     outConn,
                     outLaneOffset);
             }
-            return LowerBlocking(
-                aggregate.Input(),
-                "aggregate",
-                group,
-                execStageId,
-                [&, group](const NQumir::NAst::TTypePtr& childType) {
-                    return BuildAggregateStage(
-                        childType, aggregate, group, execStageId,
-                        EstimateAggregateTask(aggregate, 1));
-                },
-                outConn,
-                outLaneOffset,
-                {},
-                AggregateInputCodes(aggregate));
+            return LowerAggregateSink(
+                aggregate, execStageId, "aggregate", EstimateAggregateTask(aggregate, 1), std::nullopt,
+                outConn, outLaneOffset, true);
         }
 
         // Grouping sets over a parallel input: partial -> shuffle -> combine
@@ -2539,46 +2711,31 @@ private:
             return LowerGroupingSetsCascade(aggregate, childLanes, outConn, outLaneOffset);
         }
 
-        // Ungrouped or global (`__group__`) aggregate over a parallel input:
-        // cascade (partial -> gather -> combine) or gather into one aggregate.
+        // A global aggregate (no group keys) over a parallel input: cascade
+        // (partial -> gather -> combine) or gather into one aggregate.
         if (aggregate.GroupKeys().empty() || aggregate.IsGlobal()) {
             if (NScheduler::ShouldCascadeGlobalAggregate(aggregate, childLanes, Settings_)) {
                 return LowerAggregateCascade(aggregate, childLanes, outConn, outLaneOffset);
             }
-            auto execStageId = NewExecStage(
-                &aggregate, EExecPlanNodeKind::Aggregate);
-            auto group = StageLabel("aggregate", execStageId);
-            return LowerBlocking(
-                aggregate.Input(),
-                "aggregate",
-                group,
-                execStageId,
-                [&, group](const NQumir::NAst::TTypePtr& childType) {
-                    return BuildAggregateStage(
-                        childType, aggregate, group, execStageId);
-                },
-                outConn,
-                outLaneOffset);
+            const auto execStageId = NewExecStage(&aggregate, EExecPlanNodeKind::Aggregate);
+            auto& gatherRef = AddConn<NScheduler::TGatherConnection>(childLanes, 1, "aggregate-input-gather");
+            auto childOut = Lower(aggregate.Input(), gatherRef);
+            TPipelineInput gather{.Connection = &gatherRef};
+            for (size_t lane = 0; lane < childLanes; ++lane) {
+                gather.Producers.emplace_back(childOut.Producers[lane], lane);
+            }
+            return LowerInputAggregate(
+                {std::move(gather)}, childOut.OutputType,
+                AggregateSink(aggregate, execStageId, "aggregate", childOut.OutputType, {}),
+                outConn, outLaneOffset);
         }
 
         // Each group lies on one input lane: one complete aggregate per lane.
         if (KeptInputPartitioning(aggregate)) {
             const auto execStageId = NewExecStage(&aggregate, EExecPlanNodeKind::Aggregate);
-            auto group = StageLabel("aggregate", execStageId);
-            return LowerUnary(
-                aggregate.Input(),
-                "aggregate",
-                group,
-                execStageId,
-                [&](const NQumir::NAst::TTypePtr& childType) {
-                    return BuildAggregateStage(
-                        childType, aggregate, group, execStageId,
-                        EstimateAggregateTask(aggregate, childLanes));
-                },
-                outConn,
-                outLaneOffset,
-                {},
-                AggregateInputCodes(aggregate));
+            return LowerAggregateSink(
+                aggregate, execStageId, "aggregate", EstimateAggregateTask(aggregate, childLanes), std::nullopt,
+                outConn, outLaneOffset, true);
         }
 
         const bool sumRuns = ShouldUseSumRuns(*Types_, aggregate, Settings_);
@@ -2603,18 +2760,8 @@ private:
         }
         const auto execStageId = NewExecStage(
             &aggregate, EExecPlanNodeKind::Aggregate);
-        const auto aggregateGroup = StageLabel("aggregate", execStageId);
-        TKernelCompiler hashCompiler(KernelOptions(aggregateGroup, execStageId));
+        TKernelCompiler hashCompiler(KernelOptions(StageLabel("aggregate", execStageId), execStageId));
         auto groupHash = hashCompiler.CompileAggregateHash(*childStruct, aggregate.GroupKeys());
-        auto stage =
-            [&]() {
-                TStageDiagnosticsScope diagnosticsScope(Diagnostics_, aggregateGroup);
-                return BuildAggregateStage(
-                    childType, aggregate, aggregateGroup, execStageId,
-                    EstimateAggregateTask(aggregate, parts),
-                    /*hasPrecomputedHash=*/true);
-            }();
-
         auto exchange = BuildRepartitionExchange(
             childOut,
             childConnRef,
@@ -2622,21 +2769,12 @@ private:
             parts,
             AggregateHashPlan(groupHash),
             "aggregate-repartition");
-
-        TLoweredOutput result;
-        result.OutputType = stage.OutputType;
-        result.Producers.reserve(parts);
-        for (size_t m = 0; m < parts; ++m) {
-            auto& node = AddStageNode(
-                stage, "aggregate", "aggregate", execStageId,
-                *exchange.Partitions[m], 0, outConn, m + outLaneOffset);
-            for (size_t s = 0; s < childLanes; ++s) {
-                Graph_.AddEdge(
-                    *exchange.Nodes[s], node, *exchange.Partitions[m], s, 0);
-            }
-            result.Producers.push_back(&node);
-        }
-        return result;
+        return LowerInputAggregate(
+            PartitionInputs(exchange), childType,
+            AggregateSink(
+                aggregate, execStageId, "aggregate", childType, EstimateAggregateTask(aggregate, parts),
+                std::nullopt, /*hasPrecomputedHash=*/true),
+            outConn, outLaneOffset);
     }
 
     TLoweredOutput LowerLimit(
@@ -2661,7 +2799,7 @@ private:
             outConn,
             outLaneOffset,
             codes,
-            TCodeUse{.Accept = true, .Hashed = codes.Hashed});
+            TCodeUse{.Accept = true, .Interned = codes.Interned});
     }
 
     TLoweredOutput LowerLateMaterialize(
@@ -3172,35 +3310,32 @@ private:
             std::vector<NQumir::NAst::TTypePtr>{crossType}, crossType);
         const auto residualStageId = NewExecStage(
             &join, EExecPlanNodeKind::CrossResidualFilter);
-        const auto residualGroup = StageLabel(
-            "cross-residual-filter", residualStageId);
-        auto stage =
-            [&]() {
-                TStageDiagnosticsScope diagnosticsScope(Diagnostics_, residualGroup);
-                // The residual is a separate executable stage even though its
-                // semantic metadata points at the owning join operator.
-                return BuildSchedulerFilterStage(
-                    *Types_, *filterOp, crossType,
-                    KernelOptions(residualGroup, residualStageId));
-            }();
-        TLoweredOutput result;
-        result.OutputType = std::move(stage.OutputType);
-        result.Producers.reserve(lanes);
-        for (size_t m = 0; m < lanes; ++m) {
-            auto body = stage.Node;
-            body.In = PortSpec(Graph_, residualConn, m);
-            body.Out = PortSpec(Graph_, &outConn, m + outLaneOffset);
-            auto& node = AddNode({
-                .ExecStageId = residualStageId,
-                .TaskGroupId = residualStageId,
-                .DebugKind = "filter",
-                .DebugLabel = "filter",
-                .Body = std::move(body),
+        // The residual is a separate executable stage even though its semantic
+        // metadata points at the owning join operator.
+        TOpenPipeline pipeline{
+            .Inputs = LaneInputs(crossNodes, *residualConn),
+            .InputType = crossType,
+            .OutputType = crossType,
+        };
+        {
+            TStageDiagnosticsScope diagnosticsScope(
+                Diagnostics_, StageLabel("cross-residual-filter", residualStageId));
+            auto planned = PlanFilterStage(
+                *Types_, *filterOp, RowStruct(crossType), *Annotation_, RuntimeContext_.get());
+            pipeline.OutputType = planned.OutputType;
+            pipeline.Steps.push_back({
+                .Kind = EPipelineStepKind::Filter,
+                .Plan = std::move(planned.Plan),
+                .Spec = std::move(planned.Spec),
+                .StageId = residualStageId,
+                .Label = "filter",
+                .OutputType = planned.OutputType,
             });
-            Graph_.AddEdge(*crossNodes[m], node, *residualConn, m, m);
-            result.Producers.push_back(&node);
         }
-        return result;
+        return {
+            .Producers = AddPipelineTasks(pipeline, nullptr, outConn, outLaneOffset),
+            .OutputType = pipeline.OutputType,
+        };
     }
 
     TLoweredOutput LowerJoin(
@@ -4370,9 +4505,9 @@ TSealedTaskGraph ApplySplit(TLoweredPlan& lowered, TSplitPlan&& plan) {
             continue;
         }
         if (cuts[i].Kind == ETaskEdgeKind::Dependency) {
-            // A dependency cut carries the filter of the tasks its source wakes.
-            const auto& probe = *cuts[i].Source->Outbound.front()->Dst;
-            const auto filter = std::get<TRuntimeFilterNode>(records[probe.ExecutionSlot].value().Body).Filter;
+            // A dependency cut carries the filter of the build lane behind it.
+            const auto& build = *cuts[i].Sink->Inbound.front()->Src;
+            const auto filter = std::get<TRuntimeFilterBuildNode>(records[build.ExecutionSlot].value().Body).Filter;
             records[cuts[i].Sink->ExecutionSlot] = TNodeSpec{
                 .DebugKind = cuts[i].Sink->DebugKind,
                 .Body = TRuntimeFilterSinkNode{.Filter = filter},

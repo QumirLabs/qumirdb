@@ -36,6 +36,7 @@
 #include <qdb/kernel/join_key.h>
 #include <qdb/kernel/annotate_type.h>
 #include <qdb/kernel/query_modules.h>
+#include <qdb/scheduler/lowering/pipeline_window.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/scheduler/lowering/scan_split.h>
 #include <qdb/sexp/printer.h>
@@ -168,6 +169,10 @@ public:
         return false;
     }
 
+    bool NextFiltered(NQdb::TRowSet&, NQdb::IScanFilter&) override {
+        return false;
+    }
+
 private:
     NQdb::TSchema Schema_;
     NQdb::TStatsPtr Stats_;
@@ -262,7 +267,8 @@ public:
     std::unique_ptr<NQdb::ISource> MakeSource(
         std::optional<std::vector<int>>,
         std::optional<std::unordered_set<std::string>> names,
-        std::vector<NQdb::TDictionaryColumn>) const override
+        std::vector<NQdb::TDictionaryColumn>,
+        std::shared_ptr<NQdb::TStringCodes>) const override
     {
         std::vector<NQdb::TColumnSchema> columns;
         for (const auto& column : AllColumns_) {
@@ -2226,15 +2232,57 @@ struct TExecPlanCodec {
         AddNode(node, std::move(encoded));
     }
 
-    void AddFilterNode(
-        const NQdb::TExecPlanNode& node,
-        const NQumir::NAst::TExprPtr& predicate,
-        const std::string& kernelName)
+    // A pipeline (kernel/state/pipeline.oz): the steps of the Fused nodes before
+    // it and its own stage. The browser does not know its L2, so a sink runs in
+    // fixed windows, and keeps every aggregate in the swiss table.
+    void AddPipelineNode(const NQdb::TExecPlanNode& node)
     {
+        auto plan = *node.Pipeline;
+        if (plan.Sink) {
+            plan.WindowRows = NQdb::NScheduler::FallbackPipelineWindowRows;
+            plan.Sink->Table = {.InitialCapacity = EstimateAggregateInitialCapacity(
+                *static_cast<const NQdb::TAggregateOperator*>(node.Operator), 1)};
+        }
         AddKernelNode(
-            node, "filter", "filter " + SafeExprLine(predicate), kernelName,
-            NQdb::FilterStageWords(node.KeptInputColumns),
+            node, "pipeline", PipelineLabel(node), "pipeline kernel", NQdb::PipelineStageWords(plan),
             *static_cast<const NQumir::NAst::TStructType*>(node.OutputType));
+    }
+
+    // The input of a pipeline: the input of its first step.
+    NQdb::TExecPlanNodeId PipelineInput(const NQdb::TExecPlanNode& node) const
+    {
+        auto input = node.Inputs.at(0);
+        while (Plan.Nodes.at(input).Fused) {
+            input = Plan.Nodes[input].Inputs.at(0);
+        }
+        return input;
+    }
+
+    // The labels of the stages of a pipeline, first to last.
+    std::string PipelineLabel(const NQdb::TExecPlanNode& node) const
+    {
+        std::string label = StepLabel(node);
+        for (const auto* step = &node; !step->Inputs.empty() && Plan.Nodes.at(step->Inputs[0]).Fused;) {
+            step = &Plan.Nodes[step->Inputs[0]];
+            label = StepLabel(*step) + " -> " + label;
+        }
+        return label;
+    }
+
+    static std::string StepLabel(const NQdb::TExecPlanNode& node)
+    {
+        switch (node.Kind) {
+            case NQdb::EExecPlanNodeKind::Filter:
+                return "filter " + SafeExprLine(static_cast<const NQdb::TFilterOperator*>(node.Operator)->Predicate());
+            case NQdb::EExecPlanNodeKind::CrossResidualFilter:
+                return "filter " + SafeExprLine(static_cast<const NQdb::TJoinOperator*>(node.Operator)->Filter());
+            case NQdb::EExecPlanNodeKind::Project:
+                return "project";
+            case NQdb::EExecPlanNodeKind::DictDecode:
+                return "dict-decode";
+            default:
+                return AggregatePlanLabel(*static_cast<const NQdb::TAggregateOperator*>(node.Operator));
+        }
     }
 
     // A window stage of the kernel ABI (kernel/state/window.oz).
@@ -2276,6 +2324,10 @@ struct TExecPlanCodec {
             Unsupported = UnsupportedExec("exec codec: stage has no operator metadata");
             return;
         }
+        if (node.Pipeline) {
+            AddPipelineNode(node);
+            return;
+        }
 
         switch (node.Kind) {
             case NQdb::EExecPlanNodeKind::Source: {
@@ -2291,60 +2343,29 @@ struct TExecPlanCodec {
             case NQdb::EExecPlanNodeKind::OneRow:
                 AddNode(node, llvm::json::Object{{"kind", "one-row"}});
                 return;
-            case NQdb::EExecPlanNodeKind::Filter: {
-                auto* filter = static_cast<const NQdb::TFilterOperator*>(
-                    node.Operator);
-                AddFilterNode(node, filter->Predicate(), "filter kernel");
-                return;
-            }
             case NQdb::EExecPlanNodeKind::RuntimeFilter: {
                 Unsupported = UnsupportedExec(
                     "runtime-filter is only supported by the native runtime");
                 return;
             }
-            case NQdb::EExecPlanNodeKind::Project: {
-                auto* project = const_cast<NQdb::TProjectOperator*>(
-                    static_cast<const NQdb::TProjectOperator*>(node.Operator));
-                auto* input = static_cast<const TStructType*>(
-                    Input(node, 0).OutputType);
-                auto columnPlan = BuildProjectColumnPlan(Types, *project, *input, Annotation);
-                const NQdb::TProjectPlanData data{
-                    .Columns = columnPlan.Columns,
-                    .ComputedWidths = columnPlan.ComputedWidths,
-                    .ComputedIsString = columnPlan.ComputedIsString,
-                    .ComputedIsNullable = columnPlan.ComputedIsNullable,
-                };
-                AddKernelNode(
-                    node, "project", "project", "project kernel", NQdb::ProjectStageWords(data),
-                    *static_cast<const TStructType*>(columnPlan.OutputType));
-                return;
-            }
             case NQdb::EExecPlanNodeKind::Aggregate: {
+                // Grouping sets: the other aggregates are pipelines. Without a
+                // useful estimate the tables start at the smallest size.
                 auto* aggregate = static_cast<const NQdb::TAggregateOperator*>(
                     node.Operator);
-                const std::string stageKernel = aggregate->GroupingSets().empty() ? "aggregate" : "grouping-sets";
-                const auto* ref = FindKernel(Kernels, node.StageId, stageKernel);
+                const auto* ref = FindKernel(Kernels, node.StageId, "grouping-sets");
                 if (!ref) {
                     Unsupported = UnsupportedExec("aggregate kernel was not generated");
                     return;
                 }
-                // The browser keeps every aggregate in the swiss table; grouping
-                // sets have no useful estimate and start at the smallest one.
-                std::vector<int64_t> words;
-                if (aggregate->GroupingSets().empty()) {
-                    words = NQdb::AggregateStageWords(
-                        {.InitialCapacity = EstimateAggregateInitialCapacity(*aggregate, 1)},
-                        ref->Kernel->AggStringMetadataBuffers);
-                } else {
-                    const NQdb::TAggregateTablePlan table{.InitialCapacity = 8};
-                    words = NQdb::GroupingSetsStageWords(
+                const NQdb::TAggregateTablePlan table{.InitialCapacity = 8};
+                AddKernelNode(
+                    node, "grouping-sets", AggregatePlanLabel(*aggregate), "aggregate kernel",
+                    NQdb::GroupingSetsStageWords(
                         aggregate->GroupingSets(), aggregate->GroupKeys().size(),
                         table, ref->Kernel->AggStringMetadataBuffers,
-                        table, ref->Kernel->AggMergeStringMetadataBuffers);
-                }
-                const auto& output = *static_cast<const TStructType*>(node.OutputType);
-                AddKernelNode(
-                    node, stageKernel, AggregatePlanLabel(*aggregate), "aggregate kernel", words, output);
+                        table, ref->Kernel->AggMergeStringMetadataBuffers),
+                    *static_cast<const TStructType*>(node.OutputType));
                 return;
             }
             case NQdb::EExecPlanNodeKind::Join: {
@@ -2384,12 +2405,6 @@ struct TExecPlanCodec {
                     node, "cross-join", JoinPlanLabel(*join), "cross join kernel",
                     NQdb::CrossJoinStageWords(join->JoinType(), /*streamRight*/ false, BrowserCrossJoinBatchRows),
                     *static_cast<const TStructType*>(node.OutputType));
-                return;
-            }
-            case NQdb::EExecPlanNodeKind::CrossResidualFilter: {
-                auto* join = static_cast<const NQdb::TJoinOperator*>(
-                    node.Operator);
-                AddFilterNode(node, join->Filter(), "cross join residual kernel");
                 return;
             }
             case NQdb::EExecPlanNodeKind::CteProducer:
@@ -2449,11 +2464,12 @@ struct TExecPlanCodec {
                     "late-materialize is only supported by the native runtime");
                 return;
             }
-            case NQdb::EExecPlanNodeKind::DictDecode: {
-                Unsupported = UnsupportedExec(
-                    "dict-decode is only supported by the native runtime");
-                return;
-            }
+            // Steps of a pipeline: encoded with it.
+            case NQdb::EExecPlanNodeKind::Filter:
+            case NQdb::EExecPlanNodeKind::Project:
+            case NQdb::EExecPlanNodeKind::CrossResidualFilter:
+            case NQdb::EExecPlanNodeKind::DictDecode:
+                throw std::logic_error("exec codec: a step outside a pipeline");
             case NQdb::EExecPlanNodeKind::UnionAll:
                 return;
         }
@@ -2470,15 +2486,22 @@ struct TExecPlanCodec {
                 return UnsupportedExec(
                     "exec codec: typed plan node ids are not contiguous");
             }
+            if (node.Fused) {
+                continue;
+            }
             EncodeNode(node);
             if (Unsupported) {
                 return std::move(*Unsupported);
             }
         }
         for (const auto& node : Plan.Nodes) {
+            if (node.Fused) {
+                continue;
+            }
             for (size_t input = 0; input < node.Inputs.size(); ++input) {
+                const auto from = node.Pipeline && !node.Inputs.empty() ? PipelineInput(node) : node.Inputs[input];
                 Edges.push_back(llvm::json::Object{
-                    {"from", static_cast<int64_t>(node.Inputs[input])},
+                    {"from", static_cast<int64_t>(from)},
                     {"to", static_cast<int64_t>(node.Id)},
                     {"input", static_cast<int64_t>(input)},
                     {"kind", "one-to-one"},

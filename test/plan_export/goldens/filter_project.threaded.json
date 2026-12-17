@@ -22,31 +22,9 @@
     },
     {
       "entrypoints": {},
-      "id": 1,
-      "kind": "kernel",
-      "label": "filter (>= |t.v| 20)",
-      "output": [
-        {
-          "name": "k",
-          "nullable": false,
-          "type": "i64"
-        },
-        {
-          "name": "v",
-          "nullable": false,
-          "type": "i64"
-        }
-      ],
-      "stageId": 2,
-      "words": [
-        -1
-      ]
-    },
-    {
-      "entrypoints": {},
       "id": 2,
       "kind": "kernel",
-      "label": "project",
+      "label": "filter (>= |t.v| 20) -> project",
       "output": [
         {
           "name": "k",
@@ -63,6 +41,13 @@
       "words": [
         0,
         2,
+        8,
+        8,
+        2,
+        1,
+        -1,
+        6,
+        2,
         1,
         0,
         -1,
@@ -74,12 +59,6 @@
   "edges": [
     {
       "from": 0,
-      "input": 0,
-      "kind": "one-to-one",
-      "to": 1
-    },
-    {
-      "from": 1,
       "input": 0,
       "kind": "one-to-one",
       "to": 2

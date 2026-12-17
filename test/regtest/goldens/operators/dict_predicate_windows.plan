@@ -1,0 +1,6 @@
+sort [m_air asc, n_o asc]
+└─ project (m_air, n_o, c, s)
+   └─ aggregate keys=[gb_0, gb_1] aggs=[count_0=count, sum_0=sum]
+      └─ project (gb_0, gb_1, t.k)
+         └─ filter (&& (|| (call qdb_is_null |t.m|) (! (call qdb_string_view_sql_like |t.m| (cast "T%" <named StringView>)))) (! (call qdb_string_view_sql_like |t.n| (cast "COD%" <named StringView>))))
+            └─ source t AS t row-groups (&& (|| (call qdb_is_null |t.m|) (! (call qdb_string_view_sql_like |t.m| (cast "T%" <named StringView>)))) (! (call qdb_string_view_sql_like |t.n| (cast "COD%" <named StringView>))))

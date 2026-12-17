@@ -67,9 +67,8 @@
   ;; The state of the partial phase below.
   (type PartialAggregateState <struct
     (Aggregate <ptr AggregateState>)
-    ;; The pass-through project: its stage's state and execute, null without one.
-    (ProjectState <ptr u8>)
-    (ProjectExecute <fnptr i64 (<ptr u8> i64 <ptr TRowSet> <ref TRowSet>)>)
+    ;; Whether its pipeline can hand rows through (the pipeline's tail).
+    (PassThrough bool)
     (SampleRows i64)
     (MinReduction i64)
     (MaxGroups i64)
@@ -389,40 +388,29 @@
         (block (return (call qdb_kernel_error))))
       (return (call qdb_kernel_need_input 0))))
 
-  ;; The partial phase of a grouped cascade: a bounded aggregate table that
-  ;; reduces one lane's rows before the exchange (Larson, ICDE 2002). Once
-  ;; hashing stops paying for itself, its pass-through project turns the rest of
-  ;; the rows into single-row partial states, which the final phase merges like
-  ;; any other partial output. Without a pass-through it only bounds the table.
+  ;; The partial phase of a grouped cascade, the sink of a pipeline
+  ;; (pipeline.oz): a bounded aggregate table that reduces one lane's rows
+  ;; before the exchange (Larson, ICDE 2002). Once hashing stops paying for
+  ;; itself, the pipeline's tail, a pass-through project, turns the rest of the
+  ;; rows into single-row partial states, which the final phase merges like any
+  ;; other partial output. Without a pass-through it only bounds the table.
   ;;
   ;; Its words (PartialAggregateStageWords): the input rows the table absorbs
   ;; before its reduction is judged, the rows per group below which hashing does
   ;; not pay, the groups at which the table emits its groups and restarts empty,
-  ;; the count A of the aggregate's words, the aggregate's words, then the
-  ;; pass-through project's words (project.oz).
-
-  ;; project_create and project_execute are the entries of the pass-through
-  ;; project's stage, null without one.
+  ;; 1 when the pipeline can hand rows through, then the aggregate's words.
   (fun qdb_partial_aggregate_create
        ((var params <ptr KernelParams>)
         (var dispatch <fnptr i64 (<ref HashTable> <ref TRowSet> i64 i64)>)
-        (var finalize <fnptr i64 (<ref HashTable> <ref TRowSet>)>)
-        (var project_create <fnptr <ptr u8> (<ptr KernelParams>)>)
-        (var project_execute <fnptr i64 (<ptr u8> i64 <ptr TRowSet> <ref TRowSet>)>)) -> <ptr u8>
+        (var finalize <fnptr i64 (<ref HashTable> <ref TRowSet>)>)) -> <ptr u8>
     (block
       (var words = (field (index params 0) Words))
       (var aggregate = (call qdb_aggregate_create (call qdb_aggregate_params params 4)
                          dispatch finalize))
-      (var project = (cast 0 <ptr u8>))
-      (if (!= (cast project_create i64) 0)
-        (block
-          (= project (call project_create
-                       (call qdb_aggregate_params params (+ 4 (index words 3)))))))
       (var state = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr PartialAggregateState>)))
                          <ptr PartialAggregateState>))
       (= state [0] (: (struct ((Aggregate (cast aggregate <ptr AggregateState>))
-                               (ProjectState project)
-                               (ProjectExecute project_execute)
+                               (PassThrough (!= (index words 3) 0))
                                (SampleRows (index words 0))
                                (MinReduction (index words 1))
                                (MaxGroups (index words 2))
@@ -443,9 +431,15 @@
       (field_assign (index aggregates 0) Phase 0)
       (return (call qdb_kernel_need_input 0))))
 
+  ;; Whether the rows pass through: the pipeline then runs its tail instead.
+  (fun qdb_partial_aggregate_passing ((var state <ptr u8>)) -> bool
+    (block
+      (var partials = (cast state <ptr PartialAggregateState>))
+      (return (field (index partials 0) PassingThrough))))
+
   ;; Folds each batch of input 0 into the table as the aggregate stage does,
   ;; emitting the table early when it reaches MaxGroups, or for good when its
-  ;; reduction falls below MinReduction: the project then takes the rest.
+  ;; reduction falls below MinReduction: the pipeline's tail then takes the rest.
   (fun qdb_partial_aggregate_execute
        ((var state <ptr u8>)
         (var port i64)
@@ -454,9 +448,6 @@
     (block
       (var partials = (cast state <ptr PartialAggregateState>))
       (var partial = (index partials 0))
-      (if (field partial PassingThrough)
-        (block
-          (return (call (field partial ProjectExecute) (field partial ProjectState) port input output))))
       (var aggregates = (field partial Aggregate))
       (var status = (call qdb_aggregate_execute (cast aggregates <ptr u8>) port input output))
       ;; Only a folded batch moves the policy.
@@ -470,7 +461,7 @@
       (field_assign (index partials 0) HashedRows rows)
       ;; The reduction counts every group the lane produced, emitted or held: a
       ;; table that is emptied often has not reduced its rows.
-      (if (&& (!= (cast (field partial ProjectExecute) i64) 0) (>= rows (field partial SampleRows)))
+      (if (&& (field partial PassThrough) (>= rows (field partial SampleRows)))
         (block
           (if (< (// rows (field partial MinReduction)) (+ (field partial EmittedGroups) groups))
             (block

@@ -29,6 +29,15 @@ inline std::string NextMockTablePath() {
     return "mock:" + std::to_string(next++);
 }
 
+// NextFiltered of a test source: its next batch, filtered whole.
+inline bool NextFilteredBatch(ISource& source, TRowSet& rowSet, IScanFilter& filter) {
+    if (!source.Next(rowSet)) {
+        return false;
+    }
+    FilterBatch(rowSet, filter);
+    return true;
+}
+
 // Reads the table's own cursor, like the lanes that used to share one source:
 // lanes split its batches and a drained table stays drained.
 struct TMockReader final : ISource {
@@ -39,6 +48,10 @@ struct TMockReader final : ISource {
     TSchema Schema(NQumir::NAst::TTypeFactory& types) const override { return Table.Schema(types); }
     const TStatsPtr Stats() const override { return Table.Stats(); }
     bool Next(TRowSet& rowSet) override { return Table.Next(rowSet); }
+
+    bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override {
+        return Table.NextFiltered(rowSet, filter);
+    }
 
     ISource& Table;
 };
@@ -115,6 +128,10 @@ struct TMockSource : ISource, ITable {
         return true;
     }
 
+    bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override {
+        return NextFilteredBatch(*this, rowSet, filter);
+    }
+
     std::unique_ptr<IRowLookupSource> MakeLookupSource() const override {
         return nullptr;
     }
@@ -123,7 +140,8 @@ struct TMockSource : ISource, ITable {
     std::unique_ptr<ISource> MakeSource(
         std::optional<std::vector<int>>,
         std::optional<std::unordered_set<std::string>>,
-        std::vector<TDictionaryColumn>) const override
+        std::vector<TDictionaryColumn>,
+        std::shared_ptr<TStringCodes>) const override
     {
         return std::make_unique<TMockReader>(const_cast<TMockSource&>(*this));
     }

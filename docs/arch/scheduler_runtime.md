@@ -171,19 +171,10 @@ kernel when it builds and probes, and the join and aggregate kernels that take a
 precomputed hash. A selection only shrinks on the way downstream, so a row that
 is still selected always has its hash.
 
-A computed project evaluates every row of its batch, also the rows the selection
-has dropped, but SQL computes the select list only over the rows that WHERE
-keeps. A runtime error of a dropped row (an integer `abs` overflow, a value
-that does not fit its DECIMAL precision) therefore must not fail the query, and
-the project defers row errors. While its kernel runs, a runtime function that
-fails on a row records the failure in the worker's execution context and returns
-a placeholder instead of throwing. When a call has recorded a failure, the
-project evaluates only the selected rows again, now raising errors: a failing
-row raises its own error exactly when it reaches the output. A batch without
-failures costs one flag check. A filter evaluates only the rows its input
-selects and raises the errors of its own predicate; one conjunct of the
-predicate does not guard another, since SQL leaves the order in which a
-condition's parts are evaluated open.
+A runtime error of a row that a filter has dropped (an integer `abs` overflow, a
+value that does not fit its DECIMAL precision) does not fail the query. One
+conjunct of a predicate does not guard another, since SQL leaves the order in
+which a condition's parts are evaluated open.
 
 The important ownership split is:
 
@@ -201,14 +192,12 @@ The important ownership split is:
 ```mermaid
 flowchart LR
     S0[Source lane 0] --> C0[one-to-one]
-    C0 --> F0[Filter lane 0]
-    F0 --> C1[one-to-one]
-    C1 --> P0[Project lane 0]
+    C0 --> P0[Pipeline lane 0: filter, project]
     P0 --> Out[final one-to-one or gather]
 ```
 
-The scheduler dispatches tasks; what a filter or a project computes is in its
-stage kernel ([dispatch](dispatch.md)), the same one in native code and in WASM.
+The scheduler dispatches tasks; what the steps of a pipeline compute is in its
+kernel ([dispatch](dispatch.md)), the same one in native code and in WASM.
 
 ### Grouped aggregate without local reduction
 
@@ -276,9 +265,8 @@ flowchart LR
 ```
 
 Each join partition owns its own join state (that of the row join stage kernel
-on the row table, the default; of the join stage kernel on the symmetric table)
-with its hash tables and retained batches. The compiled join kernels are shared
-between partition states.
+on the row table, the default; of the join stage kernel on the symmetric table).
+The compiled join kernels are shared between partition states.
 
 ### Partitioned sort / top-sort
 
@@ -378,8 +366,8 @@ exchange of the join, so the join can still keep the partitions of its inputs.
 It asks an `IRuntimeFilterBindingFactory` for separate producer and probe endpoints.
 The default local factory binds both to one `TRuntimeFilter`. A producer hands
 off a `TRuntimeFilterPartial` with its exact hashes. Exact sets are used up to
-16K distinct hashes; a larger contribution goes to the filter's Bloom filter of
-64-byte blocks, one per process that all its build lanes share. Partials
+16K distinct hashes; a larger contribution goes to the filter's Bloom filter,
+one per process that all its build lanes share. Partials
 merge into one partial that stands for all their producers, and a filter
 publishes once its partials cover every producer. Consumer tasks wait for
 publication before reading rows. When a split puts build lanes and consumers in
@@ -397,16 +385,36 @@ set only up to the first distinct one over the exact limit; then every hash
 goes to the Bloom filter. That is one pass over the hashes instead of the eight
 scatter passes of a radix sort, in memory bounded by the limit (a set of at
 most 2 x (limit + 1) slots, 576 KiB) instead of 24 bytes per received hash.
-Bloom sizes are powers of two so both scalar and vector probes use a block mask
-instead of division.
+Up to the limit the published filter is a Bloom filter of the distinct hashes,
+sized from their count; over it, the shared Bloom.
+
+Every published filter is a register-blocked Bloom filter (Lang, Neumann,
+Kemper, Boncz, "Performance-Optimal Filtering: Bloom Overtakes Cuckoo at High
+Throughput", PVLDB 12(5), 2019, [doi](https://doi.org/10.14778/3303753.3303757)):
+a key sets six bits of one 64-bit word, chosen by the top bits of its mixed
+hash. A probe is one load and one compare per row, with no branch on the data,
+so its cost does not depend on the filter's contents. A filter built from the
+distinct hashes spends 32 to 64 bits on a key, about 0.04% false positives at
+most, and at the limit it fits in 64 KiB. Like any hash filter it may pass a
+row whose key it was not given, never the other way round, so a join still
+decides every match.
+
+The shared Bloom is sized from the build estimate, at least 2 MiB, and may
+hold far fewer keys. Publication folds it while at most 3/8 of the half's
+bits are set, about 12 bits a key: words 2j and 2j + 1 are OR-ed into word j,
+where their keys go at half the size, so the result is the filter the same
+keys build at that size (halving by OR: Broder, Mitzenmacher, "Network
+Applications of Bloom Filters: A Survey", Internet Mathematics 1(4), 2004,
+[doi](https://doi.org/10.1080/15427951.2004.10129096)). Probes then touch a
+filter sized by its keys, which stays in a smaller cache.
 
 Lanes never keep copies of the Bloom filter: a process has one per filter,
 sized by the build estimate and not by the number of build lanes. oz-lang has
-no atomic operations, so lanes queue their hashes by stripe, a range of blocks,
+no atomic operations, so lanes queue their hashes by stripe, a range of words,
 and insert them under the stripe's lock. In a distributed query each fragment
 sends a copy of its process's Bloom to every fragment that probes the filter.
 
-Each probe task owns its counters, selection scratch buffers, and weak-Bloom
+Each probe task owns its counters and weak-Bloom
 pause policy. Worker migration does not move this state between tasks. Aggregate
 instrumentation snapshots are read only after execution stops. Before allocating
 a mask or computing filter hashes, a task checks whether the filter is ready and active.
@@ -415,8 +423,8 @@ source rowset's lifetime through shuffle views; materialized shuffle batches
 gather their existing hashes alongside the columns.
 
 Every operation on filter contents runs in the `runtime-filter` kernel
-(`qdb/kernel/join/runtime_filter.oz`): key accumulation and deduplication, the
-exact table, Bloom insertion, merging and probing. It compiles with the query
+(`qdb/kernel/join/runtime_filter.oz`): key accumulation and deduplication,
+Bloom insertion, merging and probing. It compiles with the query
 kernels when the first join with a filter is lowered. The query's
 `TRuntimeContext` holds it and is passed to the binding factory, so a filter
 cannot be created without it.
@@ -428,9 +436,7 @@ state structs that point to storage provided by C++. `rf_build` returns early
 when it needs C++, for storage such as the queues on overflow or for the
 insertion of a full queue, and continues from the same row.
 `TRuntimeFilter` keeps the buffers, producer completion, publication, counters
-and the pause policy. Bloom probes of fewer than 8192 selected rows are scalar;
-larger batches use the vector probe, which first packs the selected hashes so
-that every vector lane carries a live row.
+and the pause policy.
 
 `AttachRuntimeFilters` estimates how many probe rows the filter can reject from
 the build and probe key NDVs. It compares saved shuffle and join work with the
