@@ -749,6 +749,11 @@ void TParquetSource::SelectColumns() {
             if (dictionary != DictionaryColumns_.end()) {
                 throw std::logic_error("parquet scan: '" + name + "' cannot be read as dictionary codes");
             }
+            // The schema types the column as DECIMAL but the scan cannot read its layout
+            // (FIXED_LEN_BYTE_ARRAY over 16 bytes); Arrow's batches would drop its rows.
+            if (File_->FileSchema->field(field)->type()->id() == arrow::Type::DECIMAL128) {
+                throw NQumir::TError("parquet column '" + name + "' stores its DECIMAL in an unsupported layout");
+            }
             continue;
         }
         auto strings = TParquetColumnScan::EStrings::Values;
