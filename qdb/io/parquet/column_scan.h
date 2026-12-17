@@ -48,12 +48,13 @@ struct TColumnRead {
 // Reads one flat column of a scan with the Parquet column reader instead of Arrow's FileReader,
 // whose builders convert and append the values one by one. The values are taken from where the
 // page decoder points, in the page or its dictionary, without an Arrow builder between:
-// - a number, date or boolean comes out as its Arrow type: the page decoder writes an INT32,
-//   INT64, FLOAT or DOUBLE of that width straight into the output, a narrower or unsigned integer
-//   is converted, and a boolean is packed into bits;
-// - a DECIMAL comes out in the storage of its precision (DecimalStorageOf): an INT64 column at i64
-//   storage is written straight into the output, INT32 is widened, and (FIXED_LEN_)BYTE_ARRAY is
-//   decoded from its big-endian bytes;
+// - a number, date or boolean comes out as its Arrow type: a narrower or unsigned integer is
+//   converted, and a boolean is packed into bits;
+// - a DECIMAL comes out in the storage of its precision (DecimalStorageOf): INT32 is widened, and
+//   (FIXED_LEN_)BYTE_ARRAY is decoded from its big-endian bytes;
+// - of a number, date or DECIMAL, a chunk whose pages are all dictionary-encoded is read as
+//   indices into its dictionary, decoded once; the page decoder writes the values of other
+//   pages straight into the output when they have its width (INT32, INT64, FLOAT or DOUBLE);
 // - a string (BYTE_ARRAY) is copied into the offsets and data of its Arrow type, STRING or LARGE_STRING;
 // - or, for a dictionary string column, a string comes as its int32 code (see ReadCodes).
 class TParquetColumnScan {
