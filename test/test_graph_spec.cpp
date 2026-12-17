@@ -220,7 +220,6 @@ TEST(GraphSpec, ScanPipelineRecordsRoundTrip)
                 .ComputedWidths = {16, 8},
                 .ComputedIsString = {true, false},
                 .ComputedIsNullable = {false, true},
-                .SelectedRowsOnly = true,
             },
         },
     }}));
@@ -280,7 +279,6 @@ TEST(GraphSpec, ScanPipelineRecordsRoundTrip)
     EXPECT_EQ(project.ComputedWidths, (std::vector<size_t>{16, 8}));
     EXPECT_EQ(project.ComputedIsString, (std::vector<bool>{true, false}));
     EXPECT_EQ(project.ComputedIsNullable, (std::vector<bool>{false, true}));
-    EXPECT_TRUE(project.SelectedRowsOnly);
 
     ASSERT_EQ(back.Regexes.size(), 2u);
     EXPECT_EQ(back.Regexes[1].Pattern, "^x");

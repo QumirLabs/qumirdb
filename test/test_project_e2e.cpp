@@ -1148,9 +1148,12 @@ TEST(ProjectE2E, SchedulerRuntimeRunsUnaryPipeline) {
         (std::vector<uint8_t>{0, 0, 0xff, 0xff}));
     const auto* outValue = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
     const auto* shifted = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
+    // The project computes only the rows the filter selects.
     for (int i = 0; i < 4; ++i) {
         EXPECT_EQ(outValue[i], values[i]);
-        EXPECT_EQ(shifted[i], payload[i] + 100);
+        if (out.Selection[i]) {
+            EXPECT_EQ(shifted[i], payload[i] + 100);
+        }
     }
     Release(&out);
     EXPECT_FALSE(plan->Next(out));

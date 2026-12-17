@@ -276,7 +276,9 @@ constexpr const char* CacheSchemaVersion = "v1";
 // project.oz go; the partial aggregate's pass-through becomes the pipeline's tail;
 // qumirdb.oz gains qdb_observe_step.
 // A pipeline rebases the string offsets of the rows it hands through mid-batch.
-constexpr const char* KernelLibVersion = "100";
+// A project step evaluates only the selected rows; its words lose the selected-only flag,
+// and the filter entry returns the rows it keeps.
+constexpr const char* KernelLibVersion = "101";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

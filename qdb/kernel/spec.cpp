@@ -187,7 +187,7 @@ TOperatorKernelSpec BuildFilterKernelSpec(
         .ReferencedColumns = std::move(referenced),
         .Expressions = {expanded},
         .Entrypoints = {
-            {.Name = "filter_entry", .Abi = "void(ref TRowSet, ptr u8, ptr i8, ptr ptr i8)"},
+            {.Name = "filter_entry", .Abi = "i64(ref TRowSet, ptr u8, ptr i8, ptr ptr i8)"},
         },
         .SourceModules = {"qumirdb"},
         .DictTables = std::move(tables),
