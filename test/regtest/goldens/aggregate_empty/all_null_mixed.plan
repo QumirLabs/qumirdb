@@ -1,4 +1,3 @@
 project (c, cn, s, mn, mx, a)
-└─ aggregate keys=[__group__] aggs=[count_0=count, count_1=count, sum_0=sum, min_0=min, max_0=max]
-   └─ project (t.n, __group__)
-      └─ source t AS t
+└─ aggregate aggs=[count_0=count, count_1=count, sum_0=sum, min_0=min, max_0=max]
+   └─ source t AS t

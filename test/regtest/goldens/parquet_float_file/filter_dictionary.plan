@@ -1,5 +1,4 @@
 project (n, p_lo)
-└─ aggregate keys=[__group__] aggs=[count_0=count, min_0=min]
-   └─ project (t.p, __group__)
-      └─ filter (== |t.c| 12.25)
-         └─ source t AS t row-groups (== |t.c| 12.25)
+└─ aggregate aggs=[count_0=count, min_0=min]
+   └─ filter (== |t.c| 12.25)
+      └─ source t AS t row-groups (== |t.c| 12.25)

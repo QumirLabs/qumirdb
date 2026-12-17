@@ -3,6 +3,5 @@ project (id)
    ├─ source date_values AS t
    └─ project (__join_key_0__)
       └─ project (m.mt)
-         └─ aggregate keys=[__group__] aggs=[max_0=max]
-            └─ project (date_values.d, __group__)
-               └─ source date_values AS date_values
+         └─ aggregate aggs=[max_0=max]
+            └─ source date_values AS date_values

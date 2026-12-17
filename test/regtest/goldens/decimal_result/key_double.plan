@@ -1,37 +1,33 @@
 sort [k asc]
 └─ union-all
    ├─ project (k, c)
-   │  └─ aggregate keys=[__group__] aggs=[count_0=count]
-   │     └─ project (__group__)
-   │        └─ join inner [x.d = __join_key_0__]
-   │           ├─ project (x.d)
-   │           │  └─ source t AS t
-   │           └─ project (__join_key_0__)
-   │              └─ source t AS y
+   │  └─ aggregate aggs=[count_0=count]
+   │     └─ join inner [x.d = __join_key_0__]
+   │        ├─ project (x.d)
+   │        │  └─ source t AS t
+   │        └─ project (__join_key_0__)
+   │           └─ source t AS y
    ├─ project (col0, col1)
-   │  └─ aggregate keys=[__group__] aggs=[count_0=count]
-   │     └─ project (__group__)
-   │        └─ join inner [x.d = __join_key_1__]
-   │           ├─ project (x.d)
-   │           │  └─ source t AS t_1
-   │           └─ project (__join_key_1__)
-   │              └─ source t AS y
+   │  └─ aggregate aggs=[count_0=count]
+   │     └─ join inner [x.d = __join_key_1__]
+   │        ├─ project (x.d)
+   │        │  └─ source t AS t_1
+   │        └─ project (__join_key_1__)
+   │           └─ source t AS y
    ├─ project (col0, col1)
-   │  └─ aggregate keys=[__group__] aggs=[count_0=count]
-   │     └─ project (__group__)
-   │        └─ project (x.d)
-   │           └─ join left_semi [x.d = __join_key_2__]
-   │              ├─ project (x.d)
-   │              │  └─ source t AS t_2
-   │              └─ project (__join_key_2__)
-   │                 └─ project (__qdb_in__id)
-   │                    └─ source t AS t_3
+   │  └─ aggregate aggs=[count_0=count]
+   │     └─ project (x.d)
+   │        └─ join left_semi [x.d = __join_key_2__]
+   │           ├─ project (x.d)
+   │           │  └─ source t AS t_2
+   │           └─ project (__join_key_2__)
+   │              └─ project (__qdb_in__id)
+   │                 └─ source t AS t_3
    └─ project (col0, col1)
-      └─ aggregate keys=[__group__] aggs=[count_0=count]
-         └─ project (__group__)
-            └─ join inner [x.d = __join_key_3__]
-               ├─ project (x.d)
-               │  └─ source t AS t_4
-               └─ project (__join_key_3__)
-                  └─ project (y.v)
-                     └─ source t AS t_5
+      └─ aggregate aggs=[count_0=count]
+         └─ join inner [x.d = __join_key_3__]
+            ├─ project (x.d)
+            │  └─ source t AS t_4
+            └─ project (__join_key_3__)
+               └─ project (y.v)
+                  └─ source t AS t_5

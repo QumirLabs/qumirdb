@@ -1,4 +1,4 @@
 project (xy, a, g)
-└─ aggregate keys=[__group__] aggs=[sum_1=sum, sum_2=sum, sum_3=sum]
-   └─ project (arg_1, t.arg_0, arg_2, __group__)
+└─ aggregate aggs=[sum_1=sum, sum_2=sum, sum_3=sum]
+   └─ project (arg_1, t.arg_0, t.__group__)
       └─ source t AS t

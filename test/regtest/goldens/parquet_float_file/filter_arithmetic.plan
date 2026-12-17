@@ -1,5 +1,4 @@
 project (n, lo)
-└─ aggregate keys=[__group__] aggs=[count_0=count, min_0=min]
-   └─ project (t.id, __group__)
-      └─ filter (> (+ |t.m| |t.m|) 14000)
-         └─ source t AS t row-groups (> (+ |t.m| |t.m|) 14000)
+└─ aggregate aggs=[count_0=count, min_0=min]
+   └─ filter (> (+ |t.m| |t.m|) 14000)
+      └─ source t AS t row-groups (> (+ |t.m| |t.m|) 14000)

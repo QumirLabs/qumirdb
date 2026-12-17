@@ -1,5 +1,4 @@
 project (c, cn)
-└─ aggregate keys=[__group__] aggs=[count_0=count, count_1=count]
-   └─ project (t.n, __group__)
-      └─ filter (> |t.n| 100)
-         └─ source t AS t row-groups (> |t.n| 100)
+└─ aggregate aggs=[count_0=count, count_1=count]
+   └─ filter (> |t.n| 100)
+      └─ source t AS t row-groups (> |t.n| 100)

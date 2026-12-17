@@ -12,7 +12,7 @@
       ],
       "id": 0,
       "kind": "source",
-      "stageId": 8,
+      "stageId": 7,
       "table": "t"
     },
     {
@@ -27,7 +27,7 @@
           "type": "i64"
         }
       ],
-      "stageId": 7,
+      "stageId": 6,
       "words": [
         0,
         1,
@@ -43,19 +43,14 @@
       "label": "limit 2",
       "limit": 2,
       "offset": 1,
-      "stageId": 6
+      "stageId": 5
     },
     {
       "entrypoints": {},
-      "id": 6,
+      "id": 5,
       "kind": "kernel",
-      "label": "project -> project -> project -> aggregate keys=[__group__] aggs=[count_0=count]",
+      "label": "project -> project -> aggregate aggs=[count_0=count]",
       "output": [
-        {
-          "name": "__group__",
-          "nullable": false,
-          "type": "i64"
-        },
         {
           "name": "count_0",
           "nullable": false,
@@ -67,7 +62,7 @@
         2048,
         1,
         8,
-        4,
+        3,
         3,
         1,
         0,
@@ -75,12 +70,6 @@
         3,
         1,
         0,
-        0,
-        5,
-        1,
-        1,
-        -1,
-        8,
         0,
         6,
         0,
@@ -93,7 +82,7 @@
     },
     {
       "entrypoints": {},
-      "id": 7,
+      "id": 6,
       "kind": "kernel",
       "label": "project",
       "output": [
@@ -106,14 +95,13 @@
       "stageId": 1,
       "words": [
         0,
-        2,
-        8,
+        1,
         8,
         1,
         3,
         1,
         0,
-        1
+        0
       ]
     }
   ],
@@ -134,16 +122,16 @@
       "from": 2,
       "input": 0,
       "kind": "one-to-one",
-      "to": 6
+      "to": 5
     },
     {
-      "from": 6,
+      "from": 5,
       "input": 0,
       "kind": "one-to-one",
-      "to": 7
+      "to": 6
     }
   ],
-  "root": 7,
+  "root": 6,
   "output": [
     {
       "name": "n",

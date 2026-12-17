@@ -20,10 +20,8 @@ union-all
 │        │  └─ project (__qdb_in__k)
 │        │     └─ cte-consumer #0 (×2)
 │        └─ filter (|| (== __in_list_rows__ 0) (== __in_list_rows__ __in_list_values__))
-│           └─ project (__in_list_rows__, __in_list_values__)
-│              └─ aggregate keys=[__group__] aggs=[__in_list_rows__=count, __in_list_values__=count]
-│                 └─ project (k, __group__)
-│                    └─ cte-consumer #0 (×2)
+│           └─ aggregate aggs=[__in_list_rows__=count, __in_list_values__=count]
+│              └─ cte-consumer #0 (×2)
 ├─ project (col0, id)
 │  └─ project (col0, id)
 │     └─ join inner residual (|| (== __in_list_rows__ 0) (&& (! (call qdb_is_null |t_1.id|)) (== __in_list_rows__ __in_list_values__)))
@@ -33,11 +31,9 @@ union-all
 │        │     └─ project (k)
 │        │        └─ source w AS w
 │        └─ filter (|| (== __in_list_rows__ 0) (== __in_list_rows__ __in_list_values__))
-│           └─ project (__in_list_rows__, __in_list_values__)
-│              └─ aggregate keys=[__group__] aggs=[__in_list_rows__=count, __in_list_values__=count]
-│                 └─ project (k, __group__)
-│                    └─ project (k)
-│                       └─ source w AS w
+│           └─ aggregate aggs=[__in_list_rows__=count, __in_list_values__=count]
+│              └─ project (k)
+│                 └─ source w AS w
 ├─ project (col0, id)
 │  └─ project (col0, id)
 │     └─ join inner residual (|| (== __in_list_rows__ 0) (&& (! (call qdb_is_null |t_2.a|)) (== __in_list_rows__ __in_list_values__)))
@@ -46,10 +42,8 @@ union-all
 │        │  └─ project (__qdb_in__k)
 │        │     └─ cte-consumer #2 (×2)
 │        └─ filter (|| (== __in_list_rows__ 0) (== __in_list_rows__ __in_list_values__))
-│           └─ project (__in_list_rows__, __in_list_values__)
-│              └─ aggregate keys=[__group__] aggs=[__in_list_rows__=count, __in_list_values__=count]
-│                 └─ project (k, __group__)
-│                    └─ cte-consumer #2 (×2)
+│           └─ aggregate aggs=[__in_list_rows__=count, __in_list_values__=count]
+│              └─ cte-consumer #2 (×2)
 └─ project (col0, m)
    └─ join inner residual (|| (== __in_list_rows__ 0) (&& (! (call qdb_is_null |ts.k|)) (== __in_list_rows__ __in_list_values__)))
       ├─ join left_anti [ts.k = __qdb_in__k]
@@ -57,7 +51,5 @@ union-all
       │  └─ project (__qdb_in__k)
       │     └─ cte-consumer #3 (×2)
       └─ filter (|| (== __in_list_rows__ 0) (== __in_list_rows__ __in_list_values__))
-         └─ project (__in_list_rows__, __in_list_values__)
-            └─ aggregate keys=[__group__] aggs=[__in_list_rows__=count, __in_list_values__=count]
-               └─ project (k, __group__)
-                  └─ cte-consumer #3 (×2)
+         └─ aggregate aggs=[__in_list_rows__=count, __in_list_values__=count]
+            └─ cte-consumer #3 (×2)

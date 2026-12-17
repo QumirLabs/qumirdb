@@ -100,8 +100,10 @@
       (if (!= (& capacity (- capacity (: 1 i64))) (: 0 i64))
         (block (return #f)))
       (if (< num_aggs (: 0 i64)) (block (return #f)))
-      (if (|| (< key_size (: 1 i64))
-              (> capacity (/ (: 9223372036854775807 i64) key_size)))
+      ;; A key of no bytes is the one group of an aggregate without keys.
+      (if (|| (< key_size (: 0 i64))
+              (&& (> key_size (: 0 i64))
+                  (> capacity (/ (: 9223372036854775807 i64) key_size))))
         (block (return #f)))
       (var key_bytes = (* capacity key_size))
       (var meta_bytes = (* capacity (: 8 i64)))

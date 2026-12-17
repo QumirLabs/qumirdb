@@ -1,6 +1,6 @@
 project (mnb, mxb, mnn, mxn, cb, cn, ban, bon, ball, evb, sub)
-└─ aggregate keys=[__group__] aggs=[min_0=min, max_0=max, min_1=min, max_1=max, count_0=count, count_1=count, min_2=min, max_2=max]
-   └─ project (t.b, t.n, arg_0, arg_1, __group__)
+└─ aggregate aggs=[min_0=min, max_0=max, min_1=min, max_1=max, count_0=count, count_1=count, min_2=min, max_2=max]
+   └─ project (t.b, t.n, arg_0, arg_1)
       └─ join left [t.x = __in_mark_0__]
          ├─ source t AS t
          └─ project (__in_mark_0__)

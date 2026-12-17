@@ -1,7 +1,6 @@
 project (col0)
-└─ aggregate keys=[__group__] aggs=[count_0=count]
-   └─ project (__group__)
-      └─ join inner
-         ├─ filter (> |t.v| 10)
-         │  └─ source t AS t row-groups (> |t.v| 10)
-         └─ source e AS e
+└─ aggregate aggs=[count_0=count]
+   └─ join inner
+      ├─ filter (> |t.v| 10)
+      │  └─ source t AS t row-groups (> |t.v| 10)
+      └─ source e AS e
