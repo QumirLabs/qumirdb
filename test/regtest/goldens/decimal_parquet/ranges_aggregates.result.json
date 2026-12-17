@@ -1,0 +1,6 @@
+{
+  "schema": "<struct (spq <named Nullable [<named DECIMAL [38 4]>]>) (see <named Nullable [<named DECIMAL [38 0]>]>) (sfe <named Nullable [<named DECIMAL [38 0]>]>) (lo <named Nullable [<named DECIMAL [38 6]>]>) (hi <named Nullable [<named DECIMAL [38 6]>]>) (disc <named Nullable [<named DECIMAL [38 4]>]>) (n i64)>",
+  "rows": [
+    ["-6234.5665", "1999999996000000003", "19999999978000000002", "-15240.729615", "99.999999", "93888.8765", "4"]
+  ]
+}

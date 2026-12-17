@@ -1465,6 +1465,12 @@ function createQdbEnv(getMemory, holder) {
       }
       return 0n;
     },
+    qdb_decimal_statistics_violation: () => {
+      if (!deferRowError()) {
+        throw new Error("DECIMAL value lies outside the min/max statistics of its Parquet column");
+      }
+      return 0n;
+    },
     // Cast a string-literal char* to a StringView {Data = lit, Size = strlen}
     // (sret out pointer). Matches qdb_lit_to_sv in qumirdb_runtime.cpp.
     qdb_lit_to_sv: (out, lit) => {

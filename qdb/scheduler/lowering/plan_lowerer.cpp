@@ -26,6 +26,7 @@
 #include <qdb/plan/ops/union.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/window.h>
+#include <qdb/plan/passes/decimal_ranges.h>
 #include <qdb/plan/passes/runtime_filters.h>
 #include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/types/decimal.h>
@@ -1141,8 +1142,8 @@ public:
             .StageId = stageId,
             .Kind = policy ? EPipelineSinkKind::PartialAggregate : EPipelineSinkKind::Aggregate,
             .Spec = NKernel::BuildAggregateKernelSpec(
-                *Types_, *Annotation_, input, aggregate.GroupKeys(), aggregate.Aggs(),
-                aggregate.EmptyInputGroups()),
+                *Types_, KernelInputContext(*Annotation_, aggregate.Input()), input, aggregate.GroupKeys(),
+                aggregate.Aggs(), aggregate.EmptyInputGroups()),
             .Estimate = estimate,
             .Policy = policy,
             .Label = std::move(label),
@@ -2293,7 +2294,7 @@ private:
         }
 
         auto spec = NKernel::BuildAggregateKernelSpec(
-            *Types_, *Annotation_, *extInput, extKeys, aggregate.Aggs(),
+            *Types_, KernelInputContext(*Annotation_, aggregate.Input()), *extInput, extKeys, aggregate.Aggs(),
             aggregate.EmptyInputGroups());
         spec.AggregateRowLayout = AggregateMayUseRowLayout(Settings_.Aggregate.Table, aggregate);
         auto outputType = ComputeAggregateOutputType(
@@ -2398,7 +2399,8 @@ private:
         TExecStageId stageId)
     {
         const auto spec = NKernel::BuildAggregateKernelSpec(
-            *Types_, *Annotation_, AggregateInputType(childType), aggregate.GroupKeys(), aggregate.Aggs());
+            *Types_, KernelInputContext(*Annotation_, aggregate.Input()), AggregateInputType(childType),
+            aggregate.GroupKeys(), aggregate.Aggs());
         const auto* schema = static_cast<const NQumir::NAst::TStructType*>(spec.OutputSchema);
         TKernelCompiler compiler(KernelOptions(group, stageId));
         const auto kernel = compiler.CompileSumRuns(spec);

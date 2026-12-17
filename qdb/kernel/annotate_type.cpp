@@ -2509,14 +2509,34 @@ TTypePtr Expand(
     return InferType(types, context, e, inputType);
 }
 
-using TTypeEnv = std::unordered_map<std::string, TTypePtr>;
+// What ExpandDecimal knows of an expanded node. A DECIMAL also has the range of its unscaled
+// value and the spec of the storage its AST holds it in: the type's, or one of fewer digits
+// that the range proves.
+struct TDecimalNode {
+    TTypePtr Type;
+    // nullopt: only the type bounds the value.
+    std::optional<TDecimalRange> Range;
+    // The statistics range of a nullable column, checked where its `.Value` is read.
+    std::optional<TDecimalRange> Claimed;
+    // nullopt: the storage of Type. Only a non-nullable DECIMAL has another one.
+    std::optional<TDecimalSpec> Storage;
+};
 
-TTypePtr LookupIdentType(const std::string& name, const TStructType& schema,
-    const TTypeEnv& env)
-{
-    if (auto it = env.find(name); it != env.end()) {
-        return it->second;
-    }
+using TTypeEnv = std::unordered_map<std::string, TDecimalNode>;
+
+// One expansion of a kernel expression. With UseRanges the columns TAnnotationContext::
+// DecimalRange bounds are read through a check of their range, and an operation computes
+// in the fewest digits its operands and its result need.
+struct TDecimalExpansion {
+    NQumir::NAst::TTypeFactory& Types;
+    const TAnnotationContext& Context;
+    const TStructType& InputType;
+    bool UseRanges = false;
+    // A product of a type stored in i128 computes in i64 (NoteProduct).
+    bool Narrowed = false;
+};
+
+TTypePtr LookupIdentType(const std::string& name, const TStructType& schema) {
     for (const auto& [fieldName, type] : schema.Fields) {
         if (fieldName == name) {
             return type;
@@ -2589,6 +2609,124 @@ TDecimalSpec Wide(const TDecimalSpec& spec) {
     return {.Precision = MaxDecimalPrecision, .Scale = spec.Scale};
 }
 
+TDecimalSpec StorageSpec(const TDecimalNode& node) {
+    return node.Storage ? *node.Storage : *DecimalSpecOfValueType(ValueType(node.Type));
+}
+
+// The type the cast rules convert the node's AST from: the spec of its storage for a
+// DECIMAL, which they read as the storage and the digits the value has.
+TTypePtr StorageType(NQumir::NAst::TTypeFactory& types, const TDecimalNode& node) {
+    if (!node.Type || !DecimalSpecOfValueType(ValueType(node.Type))) {
+        return node.Type;
+    }
+    return MakeDecimalType(types, StorageSpec(node));
+}
+
+// The bounds of an integer operand: a literal's value, else its type's up to 64 bits.
+std::optional<TDecimalRange> IntegerRange(const TDecimalNode& node) {
+    if (node.Range || !node.Type) {
+        return node.Range;
+    }
+    auto integer = MaybeIntegerType(UnwrapNamedValueType(ValueType(node.Type)));
+    if (!integer || integer.Cast()->BitWidth() > 64) {
+        return std::nullopt;
+    }
+    const int bits = integer.Cast()->BitWidth();
+    if (!integer.Cast()->IsSigned()) {
+        return TDecimalRange{.Lo = 0, .Hi = (__int128{1} << bits) - 1};
+    }
+    return TDecimalRange{.Lo = -(__int128{1} << (bits - 1)), .Hi = (__int128{1} << (bits - 1)) - 1};
+}
+
+// The range of a DECIMAL or integer operand converted to `scale`; nullopt for a float.
+std::optional<TDecimalRange> OperandRange(const TDecimalNode& node, int32_t scale) {
+    if (auto decimal = node.Type ? DecimalSpecOfValueType(ValueType(node.Type)) : std::nullopt) {
+        return ScaleDecimalRange(node.Range ? *node.Range : DecimalTypeRange(*decimal), scale - decimal->Scale);
+    }
+    auto integer = IntegerRange(node);
+    return integer ? ScaleDecimalRange(*integer, scale) : std::nullopt;
+}
+
+std::optional<TDecimalRange> Hull(std::optional<TDecimalRange> a, std::optional<TDecimalRange> b) {
+    return a && b ? std::optional(DecimalRangeHull(*a, *b)) : std::nullopt;
+}
+
+// The storage of a `spec` value of `range`: the digits the range proves, never fewer
+// than the scale.
+TDecimalSpec StorageFor(const TDecimalExpansion& x, TDecimalSpec spec, const std::optional<TDecimalRange>& range) {
+    if (!x.UseRanges || !range) {
+        return spec;
+    }
+    const int32_t digits = std::max(DecimalRangeDigits(*range), std::max(spec.Scale, 1));
+    return {.Precision = std::min(spec.Precision, digits), .Scale = spec.Scale};
+}
+
+// A product of a type stored in i128 computes in i64. That pays for the checks of the
+// columns; an i64 sum, comparison or cast alone saves about as much as they cost.
+void NoteProduct(TDecimalExpansion& x, TDecimalSpec spec, TDecimalSpec storage) {
+    x.Narrowed = x.Narrowed || (!IsDecimal64(spec) && IsDecimal64(storage));
+}
+
+// The node of a DECIMAL `spec` held in `storage`.
+TDecimalNode DecimalResult(TTypePtr type, TDecimalSpec spec, TDecimalSpec storage,
+    std::optional<TDecimalRange> range)
+{
+    TDecimalNode node{.Type = std::move(type), .Range = range};
+    if (storage.Precision != spec.Precision) {
+        node.Storage = storage;
+    }
+    return node;
+}
+
+// The node's AST in its type's storage, as a reader outside this pass takes it.
+TExprPtr AsDeclared(NQumir::NAst::TTypeFactory& types, TExprPtr expr, const TDecimalNode& node, TLocation loc) {
+    if (!node.Storage) {
+        return expr;
+    }
+    return DecimalValueAs(types, std::move(expr), StorageType(types, node), *DecimalSpecOfValueType(node.Type), loc);
+}
+
+// A column read through the check of its statistics range, in the storage of the range.
+TExprPtr CheckedColumn(NQumir::NAst::TTypeFactory& types, TExprPtr value, TDecimalRange range, TLocation loc) {
+    return Call("qdb_decimal_in_range", {
+        std::move(value),
+        Int64(types, loc, static_cast<int64_t>(range.Lo)),
+        Int64(types, loc, static_cast<int64_t>(range.Hi)),
+    }, loc);
+}
+
+// The statistics range of an input column, when it holds the column in i64 with fewer
+// digits than the type.
+std::optional<TDecimalRange> ColumnRange(const TDecimalExpansion& x, const std::string& name, const TTypePtr& type) {
+    auto decimal = type ? DecimalSpecOfValueType(ValueType(type)) : std::nullopt;
+    if (!x.UseRanges || !decimal || !x.Context.DecimalRange) {
+        return std::nullopt;
+    }
+    auto range = x.Context.DecimalRange(name);
+    if (!range) {
+        return std::nullopt;
+    }
+    const TDecimalSpec storage = StorageFor(x, *decimal, range);
+    return IsDecimal64(storage) && storage.Precision < decimal->Precision
+        ? range
+        : std::nullopt;
+}
+
+// A value of the column reads as its range proves, past the check; it is unchecked yet
+// for a nullable column, whose `.Value` is checked.
+TDecimalNode InputColumn(TDecimalExpansion& x, TExprPtr& e, const std::string& name, TTypePtr type) {
+    auto range = ColumnRange(x, name, type);
+    if (!range) {
+        return {.Type = std::move(type)};
+    }
+    if (IsNullableType(type)) {
+        return {.Type = std::move(type), .Claimed = range};
+    }
+    const TDecimalSpec spec = *DecimalSpecOfValueType(type);
+    e = CheckedColumn(x.Types, e, *range, e->Location);
+    return {.Type = std::move(type), .Range = range, .Storage = StorageFor(x, spec, range)};
+}
+
 // The expression as the float `target`: a decimal is converted like CAST(... AS target),
 // anything else already is one or is converted by the caller's cast.
 TExprPtr DecimalValueAsFloat(NQumir::NAst::TTypeFactory& types, TExprPtr expr, const TTypePtr& type, const TTypePtr& target,
@@ -2604,322 +2742,401 @@ TExprPtr DecimalValueAsDouble(NQumir::NAst::TTypeFactory& types, TExprPtr expr, 
     return DecimalValueAsFloat(types, std::move(expr), type, types.MakeFloat(), loc);
 }
 
-TTypePtr ExpandDecimalNode(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    TExprPtr& e,
-    const TStructType& inputType,
-    TTypeEnv& env);
-
-TTypePtr ExpandDecimalBlock(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    TBlockExpr& node,
-    const TStructType& inputType,
-    TTypeEnv& env)
-{
-    TTypePtr last = nullptr;
-    TTypeEnv local = env;
-    for (auto& stmt : node.Stmts) {
-        if (auto var = TMaybeNode<TVarStmt>(stmt)) {
-            TTypePtr initType = nullptr;
-            if (var.Cast()->Init()) {
-                initType = ExpandDecimalNode(types, context, var.Cast()->Init(), inputType, local);
-            }
-            TTypePtr varType = var.Cast()->Type ? FromQumirType(types, var.Cast()->Type) : initType;
-            if (varType) {
-                local[var.Cast()->Name] = varType;
-            }
-            last = varType;
-            continue;
-        }
-        if (auto assign = TMaybeNode<TAssignExpr>(stmt)) {
-            last = ExpandDecimalNode(types, context, assign.Cast()->Value, inputType, local);
-            if (last) {
-                local[assign.Cast()->Name] = last;
-            }
-            continue;
-        }
-        last = ExpandDecimalNode(types, context, stmt, inputType, local);
-    }
-    return last;
-}
-
 // A literal has at most 18 digits (DecimalLiteralOf), so its storage is a plain i64.
 TExprPtr DecimalConstant(NQumir::NAst::TTypeFactory& types, const TDecimalLiteral& lit, TLocation loc) {
     return Int64(types, loc, lit.Unscaled);
 }
 
-TTypePtr ExpandDecimalNode(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    TExprPtr& e,
-    const TStructType& inputType,
-    TTypeEnv& env)
-{
+TDecimalNode DecimalLiteralNode(NQumir::NAst::TTypeFactory& types, const TDecimalLiteral& lit) {
+    return {
+        .Type = MakeDecimalType(types, lit.Spec),
+        .Range = TDecimalRange{.Lo = lit.Unscaled, .Hi = lit.Unscaled},
+    };
+}
+
+// The range of a cast to the DECIMAL `target`: the operand's, rescaled, when the target
+// holds it; else the cast raises past the target's digits.
+std::optional<TDecimalRange> CastRange(const TDecimalNode& operand, TDecimalSpec target) {
+    auto range = operand.Type ? OperandRange(operand, target.Scale) : TDecimalRange{};
+    return range && DecimalRangeDigits(*range) <= target.Precision
+        ? range
+        : std::nullopt;
+}
+
+TDecimalNode ExpandDecimalNode(TDecimalExpansion& x, TExprPtr& e, TTypeEnv& env);
+
+TDecimalNode ExpandDecimalBinary(TDecimalExpansion& x, TExprPtr& e, TBinaryExpr* node, TTypeEnv& env) {
+    auto& types = x.Types;
+    const TLocation loc = node->Location;
+    TDecimalNode l = ExpandDecimalNode(x, node->Left(), env);
+    TDecimalNode r = ExpandDecimalNode(x, node->Right(), env);
+    if (DecimalSpecOfValueType(ValueType(l.Type)) && IsFloat(UnwrapNamedValueType(ValueType(r.Type)))) {
+        if (auto lit = DecimalLiteralOf(node->Right())) {
+            node->Right() = DecimalConstant(types, *lit, loc);
+            r = DecimalLiteralNode(types, *lit);
+        }
+    } else if (DecimalSpecOfValueType(ValueType(r.Type)) && IsFloat(UnwrapNamedValueType(ValueType(l.Type)))) {
+        if (auto lit = DecimalLiteralOf(node->Left())) {
+            node->Left() = DecimalConstant(types, *lit, loc);
+            l = DecimalLiteralNode(types, *lit);
+        }
+    }
+    auto dl = DecimalSpecOfValueType(ValueType(l.Type));
+    auto dr = DecimalSpecOfValueType(ValueType(r.Type));
+    if (node->Operator != "%"_op &&
+        IsDecimalBesideFloat(dl, dr, ValueType(l.Type), ValueType(r.Type), node->Left(), node->Right())) {
+        // The comparison or arithmetic then runs on DOUBLEs, with the decimal converted
+        // like CAST(... AS DOUBLE). The converted operand keeps its nullability.
+        auto& decimalOperand = dl ? node->Left() : node->Right();
+        auto& decimalNode = dl ? l : r;
+        decimalOperand = DecimalValueAsDouble(types, std::move(decimalOperand), StorageType(types, decimalNode), loc);
+        TTypePtr floatType = types.MakeFloat();
+        decimalNode = {.Type = IsNullableType(decimalNode.Type)
+            ? MakeNullableType(types, floatType)
+            : floatType};
+        dl = dr = std::nullopt;
+    }
+    if (node->Operator == "/"_op && dl && dr && IsDecimalQuotientDouble(*dl, *dr)) {
+        // Both operands convert like CAST(... AS DOUBLE); nullability is kept.
+        TTypePtr floatType = types.MakeFloat();
+        for (auto [operand, value] : {std::pair{&node->Left(), &l}, std::pair{&node->Right(), &r}}) {
+            *operand = DecimalValueAsDouble(types, std::move(*operand), StorageType(types, *value), loc);
+            *value = {.Type = IsNullableType(value->Type)
+                ? MakeNullableType(types, floatType)
+                : floatType};
+        }
+        dl = dr = std::nullopt;
+    }
+    const TTypePtr lt = l.Type;
+    const TTypePtr rt = r.Type;
+    if (!dl && !dr) {
+        return {.Type = Propagate(types, {lt, rt},
+            BinaryValueType(types, node->Operator, node->Left(), node->Right(), lt, rt))};
+    }
+    TTypePtr result = BinaryValueType(types, node->Operator, node->Left(), node->Right(), lt, rt);
+    if (IsComparison(node->Operator)) {
+        const TDecimalSpec spec = DecimalComparisonSpec(node->Left(), lt, node->Right(), rt);
+        const TDecimalSpec storage =
+            StorageFor(x, spec, Hull(OperandRange(l, spec.Scale), OperandRange(r, spec.Scale)));
+        node->Left() = DecimalValueAs(types, node->Left(), StorageType(types, l), storage, loc);
+        node->Right() = DecimalValueAs(types, node->Right(), StorageType(types, r), storage, loc);
+        return {.Type = Propagate(types, {lt, rt}, result)};
+    }
+    auto resultDecimal = DecimalSpecOfValueType(result);
+    result = Propagate(types, {lt, rt}, result);
+    if (!resultDecimal) {
+        return {.Type = result};
+    }
+    // A nullable result keeps its type's storage.
+    const bool plain = !IsNullableType(result);
+    // Operands of + - take the result's scale and a storage that holds them and the result;
+    // % stays at the result's spec.
+    if (node->Operator == "+"_op || node->Operator == "-"_op || node->Operator == "%"_op) {
+        std::optional<TDecimalRange> range;
+        TDecimalSpec storage = *resultDecimal;
+        if (node->Operator != "%"_op) {
+            auto a = OperandRange(l, resultDecimal->Scale);
+            auto b = OperandRange(r, resultDecimal->Scale);
+            if (a && b) {
+                range = node->Operator == "+"_op ? AddDecimalRanges(*a, *b) : SubDecimalRanges(*a, *b);
+            }
+            if (plain) {
+                storage = StorageFor(x, *resultDecimal, Hull(Hull(a, b), range));
+            }
+        }
+        node->Left() = DecimalValueAs(types, node->Left(), StorageType(types, l), storage, loc);
+        node->Right() = DecimalValueAs(types, node->Right(), StorageType(types, r), storage, loc);
+        return DecimalResult(result, *resultDecimal, storage, range);
+    }
+    // The unscaled product is at scale s1 + s2, the result's scale. It computes in i64 when
+    // the operands and the product fit there; else in i128.
+    if (node->Operator == "*") {
+        if (dl && dr) {
+            auto a = OperandRange(l, dl->Scale);
+            auto b = OperandRange(r, dr->Scale);
+            auto range = a && b ? MulDecimalRanges(*a, *b) : std::nullopt;
+            const TDecimalSpec storage = plain ? StorageFor(x, *resultDecimal, range) : *resultDecimal;
+            const TDecimalSpec ls = StorageFor(x, *dl, a);
+            const TDecimalSpec rs = StorageFor(x, *dr, b);
+            const bool narrow = IsDecimal64(storage) && IsDecimal64(ls) && IsDecimal64(rs);
+            node->Left() = DecimalValueAs(types, node->Left(), StorageType(types, l), narrow ? ls : Wide(*dl), loc);
+            node->Right() = DecimalValueAs(types, node->Right(), StorageType(types, r), narrow ? rs : Wide(*dr), loc);
+            if (!narrow) {
+                e = Call("qdb_decimal_mul", {
+                    std::move(node->Left()),
+                    std::move(node->Right()),
+                }, loc);
+            }
+            NoteProduct(x, *resultDecimal, narrow ? storage : *resultDecimal);
+            return DecimalResult(result, *resultDecimal, narrow ? storage : *resultDecimal, range);
+        }
+        auto& decimalOperand = dl ? node->Left() : node->Right();
+        auto& integerOperand = dl ? node->Right() : node->Left();
+        const TDecimalNode& decimalNode = dl ? l : r;
+        const TDecimalSpec decimal = dl ? *dl : *dr;
+        auto a = OperandRange(decimalNode, decimal.Scale);
+        auto b = IntegerRange(dl ? r : l);
+        auto range = a && b ? MulDecimalRanges(*a, *b) : std::nullopt;
+        const TDecimalSpec storage = plain ? StorageFor(x, *resultDecimal, range) : *resultDecimal;
+        const TDecimalSpec ds = StorageFor(x, decimal, a);
+        const bool narrow = IsDecimal64(storage) && IsDecimal64(ds);
+        decimalOperand = DecimalValueAs(types, decimalOperand, StorageType(types, decimalNode),
+            narrow ? ds : Wide(decimal), loc);
+        integerOperand = CastToI64(types, integerOperand, loc);
+        if (!narrow) {
+            e = Call("qdb_decimal_mul_i64", {
+                std::move(decimalOperand),
+                std::move(integerOperand),
+            }, loc);
+        }
+        NoteProduct(x, *resultDecimal, narrow ? storage : *resultDecimal);
+        return DecimalResult(result, *resultDecimal, narrow ? storage : *resultDecimal, range);
+    }
+    if (node->Operator == "/") {
+        if (dl && dr) {
+            // The dividend is scaled up past both scales, which needs i128 whatever
+            // the operands are; an i64 result is narrowed back.
+            node->Left() = DecimalValueAs(types, node->Left(), StorageType(types, l), Wide(*dl), loc);
+            node->Right() = DecimalValueAs(types, node->Right(), StorageType(types, r), Wide(*dr), loc);
+            const int32_t dividendScaleDelta =
+                resultDecimal->Scale + dr->Scale - dl->Scale;
+            if (dividendScaleDelta < 0) {
+                throw NQumir::TError(
+                    "decimal / decimal produced negative dividend scale delta");
+            }
+            if (dividendScaleDelta > 0) {
+                node->Left() = Call("qdb_decimal_scale_up", {
+                    std::move(node->Left()),
+                    DecimalScaleLiteral(types, loc, dividendScaleDelta),
+                }, loc);
+            }
+            e = Call("qdb_decimal_div", {
+                std::move(node->Left()),
+                std::move(node->Right()),
+            }, loc);
+            if (IsDecimal64(*resultDecimal)) {
+                e = Call("qdb_decimal64_narrow", {std::move(e)}, loc);
+            }
+            return {.Type = result};
+        }
+        if (dl && !dr) {
+            node->Left() = DecimalValueAs(types, node->Left(), StorageType(types, l), *dl, loc);
+            node->Right() = CastToI64(types, node->Right(), loc);
+            e = Call(IsDecimal64(*dl) ? "qdb_decimal64_div_i64" : "qdb_decimal_div_i64", {
+                std::move(node->Left()),
+                std::move(node->Right()),
+            }, loc);
+            return {.Type = result};
+        }
+    }
+    return {.Type = result};
+}
+
+TDecimalNode ExpandDecimalNode(TDecimalExpansion& x, TExprPtr& e, TTypeEnv& env) {
+    auto& types = x.Types;
+    const auto& context = x.Context;
+    const auto& inputType = x.InputType;
     if (!e || IsNullLiteral(e)) {
-        return nullptr;
+        return {};
     }
     // A rewrite replaces `e` and may still read the node through its TMaybeNode view, so
     // the node stays owned here until the rewrite returns.
     const TExprPtr owner = e;
     if (TMaybeNode<TStringLiteralExpr>(e)) {
-        return types.Make<TStringType>();
+        return {.Type = types.Make<TStringType>()};
     }
     if (auto num = TMaybeNode<TNumberExpr>(e)) {
-        return num.Cast()->Type ? num.Cast()->Type
-            : types.MakeInteger();
+        TDecimalNode node{.Type = num.Cast()->Type ? num.Cast()->Type : types.MakeInteger()};
+        if (!num.Cast()->IsFloat() && MaybeIntegerType(UnwrapNamedValueType(node.Type))) {
+            node.Range = TDecimalRange{.Lo = num.Cast()->IntValue, .Hi = num.Cast()->IntValue};
+        }
+        return node;
     }
     if (auto id = TMaybeNode<TIdentExpr>(e)) {
         if (IsKernelParamIdent(*id.Cast())) {
-            return id.Cast()->Type;
+            return {.Type = id.Cast()->Type};
         }
-        return LookupIdentType(id.Cast()->Name, inputType, env);
+        if (auto it = env.find(id.Cast()->Name); it != env.end()) {
+            return it->second;
+        }
+        return InputColumn(x, e, id.Cast()->Name, LookupIdentType(id.Cast()->Name, inputType));
     }
     if (auto fa = TMaybeNode<TFieldAccessExpr>(e)) {
         auto node = fa.Cast();
-        TTypePtr objectType = ExpandDecimalNode(types, context, node->Object, inputType, env);
+        TDecimalNode object = ExpandDecimalNode(x, node->Object, env);
+        TTypePtr objectType = object.Type;
         if (objectType && IsNullableType(objectType)) {
             if (node->FieldName == "Value") {
-                return UnwrapNullableType(objectType);
+                TDecimalNode value{.Type = UnwrapNullableType(objectType), .Range = object.Range};
+                auto decimal = DecimalSpecOfValueType(value.Type);
+                if (object.Claimed) {
+                    e = CheckedColumn(types, e, *object.Claimed, node->Location);
+                    value.Range = object.Claimed;
+                    value.Storage = StorageFor(x, *decimal, object.Claimed);
+                } else if (decimal && value.Range) {
+                    // A computed value lies in its range already: its storage narrows unchecked.
+                    const TDecimalSpec storage = StorageFor(x, *decimal, value.Range);
+                    if (IsDecimal64(storage) && storage.Precision < decimal->Precision) {
+                        if (!IsDecimal64(*decimal)) {
+                            e = Call("qdb_decimal64_narrow", {e}, node->Location);
+                        }
+                        value.Storage = storage;
+                    }
+                }
+                return value;
             }
             if (node->FieldName == "Valid") {
-                return types.Make<TBoolType>();
+                return {.Type = types.Make<TBoolType>()};
             }
         }
+        node->Object = AsDeclared(types, node->Object, object, node->Location);
         auto structType = TMaybeType<TStructType>(UnwrapNamedValueType(objectType));
         if (structType) {
             for (const auto& [name, type] : structType.Cast()->Fields) {
                 if (name == node->FieldName) {
-                    return type;
+                    return {.Type = type};
                 }
             }
         }
-        return nullptr;
+        return {};
     }
     if (auto ifp = TMaybeNode<TIfExpr>(e)) {
         auto node = ifp.Cast();
-        ExpandDecimalNode(types, context, node->Cond(), inputType, env);
-        TTypePtr thenT = ExpandDecimalNode(types, context, node->Then(), inputType, env);
-        TTypePtr elseT = node->Else() ? ExpandDecimalNode(types, context, node->Else(), inputType, env) : nullptr;
+        ExpandDecimalNode(x, node->Cond(), env);
+        TDecimalNode thenN = ExpandDecimalNode(x, node->Then(), env);
+        TDecimalNode elseN = node->Else() ? ExpandDecimalNode(x, node->Else(), env) : TDecimalNode{};
+        TTypePtr thenT = thenN.Type;
+        TTypePtr elseT = elseN.Type;
         TTypePtr result = UnifyBranchTypes(types, context, thenT, elseT, node->Then(), node->Else());
-        if (auto decimal = DecimalSpecOfValueType(result)) {
-            node->Then() = DecimalValueAs(types, node->Then(), thenT, *decimal, node->Location);
-            if (node->Else()) {
-                node->Else() = DecimalValueAs(types, node->Else(), elseT, *decimal, node->Location);
-            }
-        } else if (result && IsFloat(result)) {
-            node->Then() = DecimalValueAsFloat(types, node->Then(), thenT, result, node->Location);
-            if (node->Else()) {
-                node->Else() = DecimalValueAsFloat(types, node->Else(), elseT, result, node->Location);
-            }
-        }
         bool nullable = !thenT || !elseT || IsNullableType(thenT) || IsNullableType(elseT);
-        return result && nullable
+        TTypePtr type = result && nullable
             ? MakeNullableType(types, result)
             : result;
+        if (auto decimal = DecimalSpecOfValueType(result)) {
+            auto range = thenT ? OperandRange(thenN, decimal->Scale) : std::nullopt;
+            if (node->Else() && elseT) {
+                range = thenT ? Hull(range, OperandRange(elseN, decimal->Scale)) : OperandRange(elseN, decimal->Scale);
+            }
+            const TDecimalSpec storage = nullable ? *decimal : StorageFor(x, *decimal, range);
+            node->Then() = DecimalValueAs(types, node->Then(), StorageType(types, thenN), storage, node->Location);
+            if (node->Else()) {
+                node->Else() = DecimalValueAs(types, node->Else(), StorageType(types, elseN), storage, node->Location);
+            }
+            return DecimalResult(type, *decimal, storage, range);
+        } else if (result && IsFloat(result)) {
+            node->Then() = DecimalValueAsFloat(types, node->Then(), StorageType(types, thenN), result, node->Location);
+            if (node->Else()) {
+                node->Else() =
+                    DecimalValueAsFloat(types, node->Else(), StorageType(types, elseN), result, node->Location);
+            }
+        }
+        return {.Type = type};
     }
     if (auto bp = TMaybeNode<TBinaryExpr>(e)) {
-        auto node = bp.Cast();
-        TTypePtr lt = ExpandDecimalNode(types, context, node->Left(), inputType, env);
-        TTypePtr rt = ExpandDecimalNode(types, context, node->Right(), inputType, env);
-        if (DecimalSpecOfValueType(ValueType(lt)) && IsFloat(UnwrapNamedValueType(ValueType(rt)))) {
-            if (auto lit = DecimalLiteralOf(node->Right())) {
-                node->Right() = DecimalConstant(types, *lit, node->Location);
-                rt = MakeDecimalType(types, lit->Spec);
-            }
-        } else if (DecimalSpecOfValueType(ValueType(rt)) && IsFloat(UnwrapNamedValueType(ValueType(lt)))) {
-            if (auto lit = DecimalLiteralOf(node->Left())) {
-                node->Left() = DecimalConstant(types, *lit, node->Location);
-                lt = MakeDecimalType(types, lit->Spec);
-            }
-        }
-        auto dl = DecimalSpecOfValueType(ValueType(lt));
-        auto dr = DecimalSpecOfValueType(ValueType(rt));
-        if (node->Operator != "%"_op &&
-            IsDecimalBesideFloat(dl, dr, ValueType(lt), ValueType(rt), node->Left(), node->Right())) {
-            // The comparison or arithmetic then runs on DOUBLEs, with the decimal converted
-            // like CAST(... AS DOUBLE). The converted operand keeps its nullability.
-            auto& decimalOperand = dl ? node->Left() : node->Right();
-            auto& decimalType = dl ? lt : rt;
-            decimalOperand = DecimalValueAsDouble(types, std::move(decimalOperand), decimalType, node->Location);
-            TTypePtr floatType = types.MakeFloat();
-            decimalType = IsNullableType(decimalType)
-                ? MakeNullableType(types, floatType)
-                : floatType;
-            dl = dr = std::nullopt;
-        }
-        if (node->Operator == "/"_op && dl && dr && IsDecimalQuotientDouble(*dl, *dr)) {
-            // Both operands convert like CAST(... AS DOUBLE); nullability is kept.
-            TTypePtr floatType = types.MakeFloat();
-            for (auto [operand, type] : {std::pair{&node->Left(), &lt}, std::pair{&node->Right(), &rt}}) {
-                *operand = DecimalValueAsDouble(types, std::move(*operand), *type, node->Location);
-                *type = IsNullableType(*type)
-                    ? MakeNullableType(types, floatType)
-                    : floatType;
-            }
-            dl = dr = std::nullopt;
-        }
-        if (!dl && !dr) {
-            return Propagate(types, {lt, rt},
-                BinaryValueType(types, node->Operator, node->Left(), node->Right(), lt, rt));
-        }
-        TTypePtr result = BinaryValueType(types, node->Operator, node->Left(), node->Right(), lt, rt);
-        if (IsComparison(node->Operator)) {
-            const TDecimalSpec spec = DecimalComparisonSpec(node->Left(), lt, node->Right(), rt);
-            node->Left() = DecimalValueAs(types, node->Left(), lt, spec, node->Location);
-            node->Right() = DecimalValueAs(types, node->Right(), rt, spec, node->Location);
-            return Propagate(types, {lt, rt}, result);
-        }
-        auto resultDecimal = DecimalSpecOfValueType(result);
-        if (!resultDecimal) {
-            return Propagate(types, {lt, rt}, result);
-        }
-        // Operands of + - % take the result's spec: it holds either of them, and an i64
-        // result computes with the i64 operators.
-        if (node->Operator == "+"_op || node->Operator == "-"_op || node->Operator == "%"_op) {
-            node->Left() = DecimalValueAs(types, node->Left(), lt, *resultDecimal, node->Location);
-            node->Right() = DecimalValueAs(types, node->Right(), rt, *resultDecimal, node->Location);
-            return Propagate(types, {lt, rt}, result);
-        }
-        // The unscaled product is at scale s1 + s2, the result's scale. An i64 result has at
-        // most 18 digits, so its i64 operands multiply without overflow; a wider one is
-        // computed in i128.
-        if (node->Operator == "*") {
-            const bool narrow = IsDecimal64(*resultDecimal);
-            if (dl && dr) {
-                node->Left() = DecimalValueAs(types, node->Left(), lt, narrow ? *dl : Wide(*dl), node->Location);
-                node->Right() = DecimalValueAs(types, node->Right(), rt, narrow ? *dr : Wide(*dr), node->Location);
-                if (!narrow) {
-                    e = Call("qdb_decimal_mul", {
-                        std::move(node->Left()),
-                        std::move(node->Right()),
-                    }, node->Location);
-                }
-                return Propagate(types, {lt, rt}, result);
-            }
-            auto& decimalOperand = dl ? node->Left() : node->Right();
-            auto& integerOperand = dl ? node->Right() : node->Left();
-            const TDecimalSpec decimal = dl ? *dl : *dr;
-            decimalOperand = DecimalValueAs(types, decimalOperand, dl ? lt : rt,
-                narrow ? decimal : Wide(decimal), node->Location);
-            integerOperand = CastToI64(types, integerOperand, node->Location);
-            if (!narrow) {
-                e = Call("qdb_decimal_mul_i64", {
-                    std::move(decimalOperand),
-                    std::move(integerOperand),
-                }, node->Location);
-            }
-            return Propagate(types, {lt, rt}, result);
-        }
-        if (node->Operator == "/") {
-            if (dl && dr) {
-                // The dividend is scaled up past both scales, which needs i128 whatever
-                // the operands are; an i64 result is narrowed back.
-                node->Left() = DecimalValueAs(types, node->Left(), lt, Wide(*dl), node->Location);
-                node->Right() = DecimalValueAs(types, node->Right(), rt, Wide(*dr), node->Location);
-                const int32_t dividendScaleDelta =
-                    resultDecimal->Scale + dr->Scale - dl->Scale;
-                if (dividendScaleDelta < 0) {
-                    throw NQumir::TError(
-                        "decimal / decimal produced negative dividend scale delta");
-                }
-                if (dividendScaleDelta > 0) {
-                    node->Left() = Call("qdb_decimal_scale_up", {
-                        std::move(node->Left()),
-                        DecimalScaleLiteral(types, node->Location, dividendScaleDelta),
-                    }, node->Location);
-                }
-                e = Call("qdb_decimal_div", {
-                    std::move(node->Left()),
-                    std::move(node->Right()),
-                }, node->Location);
-                if (IsDecimal64(*resultDecimal)) {
-                    e = Call("qdb_decimal64_narrow", {std::move(e)}, node->Location);
-                }
-                return Propagate(types, {lt, rt}, result);
-            }
-            if (dl && !dr) {
-                node->Left() = DecimalValueAs(types, node->Left(), lt, *dl, node->Location);
-                node->Right() = CastToI64(types, node->Right(), node->Location);
-                e = Call(IsDecimal64(*dl) ? "qdb_decimal64_div_i64" : "qdb_decimal_div_i64", {
-                    std::move(node->Left()),
-                    std::move(node->Right()),
-                }, node->Location);
-                return Propagate(types, {lt, rt}, result);
-            }
-        }
-        return Propagate(types, {lt, rt}, result);
+        return ExpandDecimalBinary(x, e, bp.Cast(), env);
     }
     if (auto up = TMaybeNode<TUnaryExpr>(e)) {
         auto node = up.Cast();
-        TTypePtr ot = ExpandDecimalNode(types, context, node->Operand, inputType, env);
+        TDecimalNode operand = ExpandDecimalNode(x, node->Operand, env);
+        TTypePtr ot = operand.Type;
         if (auto decimal = DecimalSpecOfValueType(ValueType(ot))) {
             if (node->Operator == "-") {
-                node->Operand = DecimalValueAs(types, node->Operand, ot, *decimal, node->Location);
-                if (!IsDecimal64(*decimal)) {
+                TTypePtr type = Propagate(types, {ot}, MakeDecimalType(types, *decimal));
+                const TDecimalSpec storage = IsNullableType(type) ? *decimal : StorageSpec(operand);
+                node->Operand =
+                    DecimalValueAs(types, node->Operand, StorageType(types, operand), storage, node->Location);
+                if (!IsDecimal64(storage)) {
                     e = Call("qdb_decimal_neg", {std::move(node->Operand)}, node->Location);
                 }
-                return Propagate(types, {ot}, MakeDecimalType(types, *decimal));
+                auto range = operand.Range ? NegateDecimalRange(*operand.Range) : std::nullopt;
+                return DecimalResult(type, *decimal, storage, range);
             }
             ThrowDecimalUnsupported(node->Operator, "unary operator is not implemented");
         }
-        return Propagate(types, {ot}, ResultTypeUnary(types, node->Operator, ot));
+        TDecimalNode result{.Type = Propagate(types, {ot}, ResultTypeUnary(types, node->Operator, ot))};
+        if (node->Operator == "-" && operand.Range) {
+            result.Range = NegateDecimalRange(*operand.Range);
+        }
+        return result;
     }
     if (auto cp = TMaybeNode<TCastExpr>(e)) {
         auto node = cp.Cast();
-        TTypePtr ot = ExpandDecimalNode(types, context, node->Operand, inputType, env);
+        TDecimalNode operand = ExpandDecimalNode(x, node->Operand, env);
+        TTypePtr ot = operand.Type;
         TTypePtr target = FromQumirType(types, node->Type);
         if (IsNullableType(target)) {
             if (auto decimal = DecimalSpecOfValueType(UnwrapNullableType(target))) {
                 if (ot && !IsBinIntStorageType(ot)) {
-                    node->Operand = DecimalValueAs(types, node->Operand, ot, *decimal, node->Location);
+                    node->Operand =
+                        DecimalValueAs(types, node->Operand, StorageType(types, operand), *decimal, node->Location);
                 }
                 node->Type = ToQumirType(types, target);
-                return target;
+                return {.Type = target, .Range = CastRange(operand, *decimal)};
             }
         }
         if (auto decimal = DecimalSpecOfValueType(target)) {
-            e = DecimalValueAs(types, node->Operand, ot, *decimal, node->Location);
-            return MakeDecimalType(types, *decimal);
+            auto range = CastRange(operand, *decimal);
+            const TDecimalSpec storage = StorageFor(x, *decimal, range);
+            e = DecimalValueAs(types, node->Operand, StorageType(types, operand), storage, node->Location);
+            return DecimalResult(MakeDecimalType(types, *decimal), *decimal, storage, range);
         }
         // DECIMAL -> DOUBLE / INTEGER: the cast-table row from the operand's value type.
         if (auto converted = ot
-            ? ApplyDecimalCastRule(types, ValueType(ot), ValueType(target), node->Operand, node->Location)
+            ? ApplyDecimalCastRule(
+                types, ValueType(StorageType(types, operand)), ValueType(target), node->Operand, node->Location)
             : nullptr)
         {
             e = converted;
         }
-        return Propagate(types, {ot}, target);
+        return {.Type = Propagate(types, {ot}, target)};
     }
     if (auto cl = TMaybeNode<TCallExpr>(e)) {
         auto node = cl.Cast();
+        std::vector<TDecimalNode> args;
         std::vector<TTypePtr> argTypes;
-        argTypes.reserve(node->Args().size());
+        args.reserve(node->Args().size());
         for (auto& arg : node->Args()) {
-            argTypes.push_back(ExpandDecimalNode(types, context, arg, inputType, env));
+            args.push_back(ExpandDecimalNode(x, arg, env));
+            argTypes.push_back(args.back().Type);
         }
-        if (auto cid = TMaybeNode<TIdentExpr>(node->Callee())) {
+        auto cid = TMaybeNode<TIdentExpr>(node->Callee());
+        if (cid) {
+            if (auto value = NumericPreservingUnaryCall(cid.Cast()->Name, argTypes)) {
+                if (auto decimal = DecimalSpecOfValueType(value)) {
+                    // abs keeps the operand's storage.
+                    const TDecimalSpec storage = IsNullableType(argTypes[0]) ? *decimal : StorageSpec(args[0]);
+                    node->Args()[0] = DecimalValueAs(
+                        types, std::move(node->Args()[0]), StorageType(types, args[0]), storage, node->Location);
+                    e = Call(cid.Cast()->Name, {std::move(node->Args()[0])}, node->Location);
+                    std::optional<TDecimalRange> range;
+                    if (args[0].Range) {
+                        auto negated = NegateDecimalRange(*args[0].Range);
+                        range = negated
+                            ? std::optional(TDecimalRange{.Lo = 0, .Hi = std::max(negated->Hi, args[0].Range->Hi)})
+                            : std::nullopt;
+                    }
+                    return DecimalResult(Propagate(types, {argTypes[0]}, value), *decimal, storage, range);
+                }
+                return {.Type = Propagate(types, {argTypes[0]}, value)};
+            }
+        }
+        // Every other call reads its DECIMAL arguments in their types' storage.
+        for (size_t i = 0; i < args.size(); ++i) {
+            node->Args()[i] = AsDeclared(types, node->Args()[i], args[i], node->Location);
+        }
+        if (cid) {
             if (cid.Cast()->Name == "qdb_is_null" || cid.Cast()->Name == "qdb_is_true") {
-                return types.Make<TBoolType>();
+                return {.Type = types.Make<TBoolType>()};
             }
             // ExpandInList passes a DECIMAL lhs to its table as the digits at the table's scale.
             if (cid.Cast()->Name == "qdb_in_sorted_i64") {
-                return types.Make<TBoolType>();
+                return {.Type = types.Make<TBoolType>()};
             }
             if (cid.Cast()->Name == "coalesce") {
                 auto [value, allNullable] = CoalesceValueType(types, context, argTypes, node->Args());
-                return value && allNullable
+                return {.Type = value && allNullable
                     ? MakeNullableType(types, value)
-                    : value;
-            }
-            if (auto value = NumericPreservingUnaryCall(cid.Cast()->Name, argTypes)) {
-                if (auto decimal = DecimalSpecOfValueType(value)) {
-                    node->Args()[0] = DecimalValueAs(
-                        types, std::move(node->Args()[0]), argTypes[0], *decimal, node->Location);
-                    e = Call(cid.Cast()->Name, {std::move(node->Args()[0])}, node->Location);
-                }
-                return Propagate(types, {argTypes[0]}, value);
+                    : value};
             }
             if (cid.Cast()->Name.rfind("qdb_decimal_", 0) == 0) {
                 if (cid.Cast()->Name == "qdb_decimal_lt" ||
@@ -2929,9 +3146,9 @@ TTypePtr ExpandDecimalNode(
                     cid.Cast()->Name == "qdb_decimal_eq" ||
                     cid.Cast()->Name == "qdb_decimal_ne")
                 {
-                    return types.Make<TBoolType>();
+                    return {.Type = types.Make<TBoolType>()};
                 }
-                return BinIntStorageType(types);
+                return {.Type = BinIntStorageType(types)};
             }
             // To kernels a decimal stored in i64 is a plain i64: a call this pass does not
             // lower would take the unscaled digits for the number.
@@ -2943,46 +3160,83 @@ TTypePtr ExpandDecimalNode(
                 }
             }
         }
-        TTypePtr ret = InferType(types, context, e, inputType);
-        return ret;
+        return {.Type = InferType(types, context, e, inputType)};
     }
     if (auto blk = TMaybeNode<TBlockExpr>(e)) {
-        return ExpandDecimalBlock(types, context, *blk.Cast(), inputType, env);
+        TDecimalNode last;
+        TTypeEnv local = env;
+        for (auto& stmt : blk.Cast()->Stmts) {
+            last = ExpandDecimalNode(x, stmt, local);
+        }
+        return last;
     }
     if (auto var = TMaybeNode<TVarStmt>(e)) {
-        TTypePtr initType = nullptr;
+        TDecimalNode init;
         if (var.Cast()->Init()) {
-            initType = ExpandDecimalNode(types, context, var.Cast()->Init(), inputType, env);
+            init = ExpandDecimalNode(x, var.Cast()->Init(), env);
         }
-        TTypePtr varType = var.Cast()->Type ? FromQumirType(types, var.Cast()->Type) : initType;
-        if (varType) {
-            env[var.Cast()->Name] = varType;
+        // A typed variable holds its type's storage; an untyped one the storage of its value.
+        if (var.Cast()->Type && var.Cast()->Init()) {
+            var.Cast()->Init() = AsDeclared(types, var.Cast()->Init(), init, var.Cast()->Location);
         }
-        return varType;
+        TDecimalNode value = var.Cast()->Type
+            ? TDecimalNode{.Type = FromQumirType(types, var.Cast()->Type)}
+            : init;
+        if (value.Type) {
+            env[var.Cast()->Name] = value;
+        }
+        return value;
     }
     if (auto assign = TMaybeNode<TAssignExpr>(e)) {
-        TTypePtr valueType = ExpandDecimalNode(types, context, assign.Cast()->Value, inputType, env);
-        if (valueType) {
-            env[assign.Cast()->Name] = valueType;
+        TDecimalNode value = ExpandDecimalNode(x, assign.Cast()->Value, env);
+        auto it = env.find(assign.Cast()->Name);
+        if (it == env.end()) {
+            return value;
         }
-        return valueType;
+        // The value goes into the variable's storage; the variable's range no longer holds.
+        TDecimalNode& variable = it->second;
+        if (DecimalSpecOfValueType(ValueType(variable.Type)) && !IsNullableType(variable.Type)) {
+            assign.Cast()->Value = DecimalValueAs(
+                types, assign.Cast()->Value, StorageType(types, value), StorageSpec(variable), assign.Cast()->Location);
+        }
+        variable.Range.reset();
+        variable.Claimed.reset();
+        return variable;
     }
     for (auto& child : e->MutableChildren()) {
-        ExpandDecimalNode(types, context, child, inputType, env);
+        TDecimalNode value = ExpandDecimalNode(x, child, env);
+        child = AsDeclared(types, child, value, e->Location);
     }
-    return InferType(types, context, e, inputType);
+    return {.Type = InferType(types, context, e, inputType)};
 }
 
+std::pair<TExprPtr, TTypePtr> ExpandDecimalOnce(TDecimalExpansion& x, const TExprPtr& expr) {
+    TExprPtr e = CloneExpr(expr);
+    TTypeEnv env;
+    TDecimalNode root = ExpandDecimalNode(x, e, env);
+    if (root.Storage) {
+        e = AsDeclared(x.Types, e, root, e->Location);
+    }
+    return {e, root.Type ? root.Type : InferType(x.Types, x.Context, e, x.InputType)};
+}
+
+// The expansion with the ranges of the input columns when it computes an i128 type in
+// i64; else the one by the types alone, which needs no checks of the columns.
 std::pair<TExprPtr, TTypePtr> ExpandDecimal(
     NQumir::NAst::TTypeFactory& types,
     const TAnnotationContext& context,
     const TExprPtr& expr,
     const TStructType& inputType)
 {
-    TExprPtr e = CloneExpr(expr);
-    TTypeEnv env;
-    TTypePtr t = ExpandDecimalNode(types, context, e, inputType, env);
-    return {e, t ? t : InferType(types, context, e, inputType)};
+    if (context.DecimalRange) {
+        TDecimalExpansion ranged{.Types = types, .Context = context, .InputType = inputType, .UseRanges = true};
+        auto expanded = ExpandDecimalOnce(ranged, expr);
+        if (ranged.Narrowed) {
+            return expanded;
+        }
+    }
+    TDecimalExpansion typed{.Types = types, .Context = context, .InputType = inputType};
+    return ExpandDecimalOnce(typed, expr);
 }
 
 } // namespace

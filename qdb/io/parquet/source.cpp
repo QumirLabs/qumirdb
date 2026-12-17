@@ -1135,6 +1135,37 @@ bool TParquetFile::MayContainIntegers(int rowGroup, std::string_view column, int
     return lo <= max && min <= hi;
 }
 
+std::optional<TDecimalRange> TParquetFile::DecimalRange(std::string_view column) const
+{
+    const auto field = std::ranges::find(Data_->FileNames, column);
+    if (field == Data_->FileNames.end()) {
+        return std::nullopt;
+    }
+    const size_t index = field - Data_->FileNames.begin();
+    if (Data_->FileSchema->field(static_cast<int>(index))->type()->id() != arrow::Type::DECIMAL128) {
+        return std::nullopt;
+    }
+    // A column without values (no rows, only NULLs) is bounded by zero: no value is read.
+    TDecimalRange hull;
+    bool any = false;
+    for (const auto& ranges : Data_->RowGroupRanges) {
+        const auto& range = ranges[index];
+        if (!range.MayBeValue) {
+            continue;
+        }
+        if (!range.HasBounds) {
+            return std::nullopt;
+        }
+        const TDecimalRange bounds{
+            .Lo = static_cast<__int128>(range.MinValue),
+            .Hi = static_cast<__int128>(range.MaxValue),
+        };
+        hull = any ? DecimalRangeHull(hull, bounds) : bounds;
+        any = true;
+    }
+    return hull;
+}
+
 std::vector<NScheduler::TScanRowGroup> TParquetFile::ScanRowGroups(
     const std::unordered_set<std::string>& columnNames) const
 {
