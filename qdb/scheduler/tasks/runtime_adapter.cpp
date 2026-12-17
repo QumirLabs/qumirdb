@@ -1275,11 +1275,9 @@ std::shared_ptr<uint64_t> THashShuffleTask::ComputeHashes(
         // Share the input owner without copying its already computed hashes.
         return std::shared_ptr<uint64_t>(input, input->Hash);
     }
-    // The kernel writes the hashes of selected rows only; zero the others.
+    // The kernel writes the hashes of selected rows only; the routing skips the others.
     const auto rows = static_cast<size_t>(input->RowCount);
-    auto hashes = input->Selection
-        ? std::make_shared<uint64_t[]>(rows)
-        : std::make_shared_for_overwrite<uint64_t[]>(rows);
+    auto hashes = std::make_shared_for_overwrite<uint64_t[]>(rows);
     if (!Code_->Hash(input.get(), hashes.get())) {
         throw std::runtime_error("hash shuffle hash kernel failed");
     }

@@ -274,7 +274,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // qumirdb.oz gains qdb_observe_step.
 // A project step evaluates only the selected rows; its words lose the selected-only flag,
 // and the filter entry returns the rows it keeps.
-constexpr const char* KernelLibVersion = "98";
+// The project step leaves the slots of dropped rows unset instead of zeroed.
+constexpr const char* KernelLibVersion = "99";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
