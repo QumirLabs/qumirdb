@@ -1502,3 +1502,69 @@ TEST(IOTest, DictionaryColumnsComeFromTheFooter) {
     EXPECT_EQ(file.DictionaryColumns(names, std::vector<int>{1}), std::vector<std::string>{"low"});
     EXPECT_TRUE(file.DictionaryColumns(names, std::vector<int>{}).empty());
 }
+
+// A dictionary page that claims fewer entries than the data pages index fails the read of
+// codes, instead of coding rows past the dictionary.
+TEST(IOTest, DictionaryIndexPastTheDictionaryFailsTheScan) {
+    const std::string path = "/tmp/test_io_qdb_corrupt_dictionary.parquet";
+    constexpr int64_t rows = 100000;
+    {
+        arrow::StringBuilder strings;
+        for (int64_t row = 0; row < rows; ++row) {
+            ASSERT_TRUE(strings.Append("value-" + std::to_string(1000 + row % 1000)).ok());
+        }
+        auto table = arrow::Table::Make(arrow::schema({arrow::field("s", arrow::utf8(), false)}),
+            {strings.Finish().ValueOrDie()});
+        parquet::WriterProperties::Builder properties;
+        properties.enable_dictionary()->compression(parquet::Compression::UNCOMPRESSED);
+        auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+        ASSERT_TRUE(parquet::arrow::WriteTable(
+            *table, arrow::default_memory_pool(), output, rows, properties.build()).ok());
+    }
+    std::string bytes;
+    {
+        std::ifstream in(path, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    const int64_t dictionaryOffset = parquet::ParquetFileReader::OpenFile(path)
+        ->metadata()->RowGroup(0)->ColumnChunk(0)->dictionary_page_offset();
+    ASSERT_GT(dictionaryOffset, 0);
+    // PageHeader in Thrift compact: field 7 is the DictionaryPageHeader, its field 1 is num_values.
+    auto varintEnd = [&](size_t pos) {
+        while (bytes[pos++] & 0x80) {
+        }
+        return pos;
+    };
+    size_t pos = static_cast<size_t>(dictionaryOffset);
+    int field = 0;
+    bool patched = false;
+    while (!patched) {
+        const auto header = static_cast<uint8_t>(bytes[pos++]);
+        field += header >> 4;
+        if (field == 7 && (header & 0x0F) == 12) {
+            ASSERT_EQ(static_cast<uint8_t>(bytes[pos]), 0x15);
+            ASSERT_EQ(varintEnd(pos + 1) - (pos + 1), 2u);
+            // Zigzag varints: 1000 entries become 64.
+            ASSERT_EQ(static_cast<uint8_t>(bytes[pos + 1]), 0xD0);
+            ASSERT_EQ(static_cast<uint8_t>(bytes[pos + 2]), 0x0F);
+            bytes[pos + 1] = static_cast<char>(0x80);
+            bytes[pos + 2] = 0x01;
+            patched = true;
+        } else {
+            pos = varintEnd(pos);
+        }
+    }
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+
+    NQdb::TParquetFile file(path);
+    auto source = file.MakeSource(std::nullopt, TColumnNames{"s"}, {{.Name = "s"}});
+    TRowSet rowSet{};
+    EXPECT_THROW(
+        while (source->Next(rowSet)) {
+            NQdb::Release(&rowSet);
+        },
+        NQumir::TError);
+}
