@@ -655,9 +655,13 @@
 
   ;; A predicate over the entries of a dictionary, read by code: the kernel filled
   ;; `table` with a byte per entry before its row loop.
+  (fun qdb_dict_byte ((var v DictString) (var table <ptr u8>)) -> u8
+    (attrs inline)
+    (block (return (index table (cast (field v Code) i64)))))
+
   (fun qdb_dict_test ((var v DictString) (var table <ptr u8>)) -> bool
     (attrs inline)
-    (block (return (!= (index table (cast (field v Code) i64)) (: 0 u8)))))
+    (block (return (!= (call qdb_dict_byte v table) (: 0 u8)))))
 
   ;; Equals qdb_string_hash of the view bit for bit: the scan hashed the entries with the
   ;; same function, so dictionary and dense keys meet in one table and one partition.

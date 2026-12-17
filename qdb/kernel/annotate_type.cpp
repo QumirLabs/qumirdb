@@ -3464,15 +3464,24 @@ bool HoistEntryPredicate(
     const auto* entryType = static_cast<const TStructType*>(
         types.MakeStruct({{table.Entry, types.Make<TStringType>()}}));
     auto [expanded, type] = ExpandKernelExpr(types, predicate, *entryType, annotation);
-    // LIKE is an i64 0 or 1.
-    if (!type || !(TMaybeType<TBoolType>(type) || MaybeIntegerType(type))) {
+    if (!type) {
+        return false;
+    }
+    const bool boolean = static_cast<bool>(TMaybeType<TBoolType>(type));
+    // The only integer predicate is LIKE, an i64 0 or 1: its byte reads back as that type.
+    if (!boolean && !MaybeIntegerType(type)) {
         return false;
     }
     table.Predicate = std::move(expanded);
     const auto loc = e->Location;
     auto handle = Ident(table.Name, loc);
     handle->Type = types.MakePointer(types.MakeInteger(TIntegerType::U8));
-    e = DictCall("qdb_dict_test", {Ident(column, loc), std::move(handle)}, loc);
+    if (boolean) {
+        e = DictCall("qdb_dict_test", {Ident(column, loc), std::move(handle)}, loc);
+    } else {
+        e = NQumir::MakeIntrusive<TCastExpr>(
+            loc, DictCall("qdb_dict_byte", {Ident(column, loc), std::move(handle)}, loc), type);
+    }
     tables.push_back(std::move(table));
     return true;
 }

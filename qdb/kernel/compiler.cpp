@@ -281,7 +281,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // qumirdb.oz gains qdb_dict_entry, qdb_dict_size and qdb_dict_test (dictionary tables).
 // StringDictionary trades Unique for the interned Codes; qumirdb.oz gains DictKey and
 // qdb_dict_code, string_ops.oz the DictKey qdb_string_hash.
-constexpr const char* KernelLibVersion = "103";
+// qumirdb.oz gains qdb_dict_byte.
+constexpr const char* KernelLibVersion = "104";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

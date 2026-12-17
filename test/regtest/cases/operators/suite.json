@@ -25,6 +25,7 @@
     "aggregate.sql": {"tables": {"t": "groups"}, "order": "unordered"},
     "string_columns_eq.sql": {"tables": {"t": "string_pairs"}, "order": "unordered"},
     "dict_predicates.sql": {"tables": {"t": "modes"}, "order": "ordered"},
+    "dict_predicate_values.sql": {"tables": {"t": "modes"}, "order": "ordered"},
     "string_min_max.sql": {"tables": {"t": "words"}, "order": "unordered"},
     "join.sql": {"order": "unordered"},
     "cross_join.sql": {"tables": {"r": "bounds"}, "order": "unordered"},

@@ -1,0 +1,17 @@
+{
+  "schema": "<struct (m_a <named Nullable [i64]>) (m_no_i <named Nullable [bool]>) (n_n i64) (n_no_o bool) (c i64) (lo i64) (hi i64)>",
+  "rows": [
+    ["0", false, "0", false, "24", "4", "566"],
+    ["0", false, "0", true, "57", "20", "596"],
+    ["0", false, "1", false, "28", "13", "599"],
+    ["0", true, "0", false, "29", "17", "592"],
+    ["0", true, "0", true, "49", "8", "572"],
+    ["0", true, "1", false, "29", "1", "587"],
+    ["1", false, "0", false, "33", "5", "590"],
+    ["1", false, "0", true, "68", "7", "595"],
+    ["1", false, "1", false, "30", "14", "575"],
+    [null, null, "0", false, "13", "52", "578"],
+    [null, null, "0", true, "26", "11", "598"],
+    [null, null, "1", false, "14", "2", "563"]
+  ]
+}
