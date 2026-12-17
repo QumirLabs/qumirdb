@@ -18,6 +18,7 @@
 #include <arrow/util/key_value_metadata.h>
 #include <parquet/arrow/reader.h>
 #include <parquet/arrow/schema.h>
+#include <parquet/exception.h>
 #include <parquet/metadata.h>
 #include <parquet/schema.h>
 #include <parquet/statistics.h>
@@ -38,6 +39,9 @@
 namespace NQdb {
 
 namespace {
+
+// Rows per batch of a scan.
+constexpr int64_t BatchRows = 1 << 18;
 
 using NQumir::NAst::TIntegerType;
 using NQumir::NAst::TTypePtr;
@@ -273,7 +277,7 @@ struct TParquetFileData {
     std::shared_ptr<parquet::arrow::FileReader> FileReader;
     std::shared_ptr<arrow::Schema> FileSchema;
     std::vector<std::string> FileNames;
-    // Per field: the leaf column TParquetColumnScan reads, else -1 (read by Arrow).
+    // Per field: the leaf column TParquetColumnScan reads, else -1: the column comes without values.
     std::vector<int> ColumnScanColumns;
     std::vector<NScheduler::TScanRowGroup> RowGroups;
     std::vector<std::vector<TRowGroupColumnRange>> RowGroupRanges;
@@ -714,12 +718,6 @@ TParquetSource::TParquetSource(
     SelectColumns();
 }
 
-void TParquetSource::EnsureOpen() {
-    if (!Reader_) {
-        ResetReader();
-    }
-}
-
 std::vector<int> TParquetSource::EffectiveRowGroups() const
 {
     if (RowGroups_) {
@@ -753,10 +751,11 @@ void TParquetSource::SelectColumns() {
                 throw std::logic_error("parquet scan: '" + name + "' cannot be read as dictionary codes");
             }
             // The schema types the column as DECIMAL but the scan cannot read its layout
-            // (FIXED_LEN_BYTE_ARRAY over 16 bytes); Arrow's batches would drop its rows.
+            // (FIXED_LEN_BYTE_ARRAY over 16 bytes): NULLs would be wrong answers.
             if (File_->FileSchema->field(field)->type()->id() == arrow::Type::DECIMAL128) {
                 throw NQumir::TError("parquet column '" + name + "' stores its DECIMAL in an unsupported layout");
             }
+            // A column of a type qdb has no type for comes without values.
             continue;
         }
         auto strings = TParquetColumnScan::EStrings::Values;
@@ -777,30 +776,10 @@ void TParquetSource::SelectColumns() {
                 rowGroups, GetMemoryPool(), strings, std::move(interned)),
         });
     }
-    Reader_.reset();
-    RefreshSchema();
-}
-
-void TParquetSource::ResetReader()
-{
-    auto rowGroups = EffectiveRowGroups();
-    // Decimal and string columns bypass Arrow's per-value builders (TParquetColumnScan).
-    std::vector<int> arrowColumns;
-    for (size_t position = 0; position < SelectedColumns_.size(); ++position) {
-        const int field = SelectedColumns_[position];
-        const int leaf = File_->ColumnScanColumns[static_cast<size_t>(field)];
-        if (leaf < 0) {
-            arrowColumns.push_back(field);
-        }
-    }
-    auto batchReaderResult = File_->FileReader->GetRecordBatchReader(rowGroups, arrowColumns);
-    if (!batchReaderResult.ok()) {
-        throw std::runtime_error(batchReaderResult.status().ToString());
-    }
-    Reader_ = std::move(*batchReaderResult);
     ReaderRowGroups_ = std::move(rowGroups);
     ReaderRowGroupIndex_ = 0;
     ReaderRowOffset_ = 0;
+    RefreshSchema();
 }
 
 bool TParquetSource::RowIdRequested() const {
@@ -824,6 +803,8 @@ void TParquetSource::RefreshSchema()
         auto field = File_->FileSchema->field(SelectedColumns_[position]);
         if (nextScan < ColumnScans_.size() && ColumnScans_[nextScan].Position == position) {
             field = field->WithType(ColumnScans_[nextScan++].Scan->Type());
+        } else {
+            field = field->WithType(arrow::null());
         }
         fields.push_back(std::move(field));
     }
@@ -1348,73 +1329,57 @@ std::optional<TLateMaterializationCost> TParquetRowLookup::EstimateLookup(
 }
 
 bool TParquetSource::Next(TRowSet& rowSet) {
-    EnsureOpen();
-
-    std::shared_ptr<arrow::RecordBatch> batch;
-    // A failed read is an error, not the end of the data: a corrupt page must not scan as zero rows.
-    if (auto status = Reader_->ReadNext(&batch); !status.ok()) {
-        throw NQumir::TError(File_->Path + ": " + status.ToString());
+    // A batch ends at its row group, whose dictionary its codes index.
+    while (ReaderRowGroupIndex_ < ReaderRowGroups_.size() && ReaderRowOffset_ == RowGroupRows()) {
+        ++ReaderRowGroupIndex_;
+        ReaderRowOffset_ = 0;
     }
-    if (!batch) {
+    if (ReaderRowGroupIndex_ == ReaderRowGroups_.size()) {
         return false;
     }
+    const int64_t rows = std::min(RowGroupRows() - ReaderRowOffset_, BatchRows);
     std::vector<std::shared_ptr<const TScanDictionary>> dictionaries;
-    if (!ColumnScans_.empty()) {
-        // The scanned columns take their positions among the columns Arrow read.
-        std::vector<std::shared_ptr<arrow::Array>> columns;
-        columns.reserve(SelectedColumns_.size());
-        auto schema = BatchSchema_;
-        int arrowColumn = 0;
-        size_t nextScan = 0;
-        for (size_t position = 0; position < SelectedColumns_.size(); ++position) {
-            if (nextScan < ColumnScans_.size() && ColumnScans_[nextScan].Position == position) {
-                auto read = ColumnScans_[nextScan++].Scan->Read(batch->num_rows());
-                auto& column = read.Values;
-                const auto field = schema->field(static_cast<int>(position));
-                if (column->type_id() != field->type()->id()) {
-                    // A STRING read past 2 GiB comes as LARGE_STRING.
-                    schema = schema->SetField(static_cast<int>(position), field->WithType(column->type())).ValueOrDie();
-                }
-                if (read.Dictionary) {
-                    dictionaries.resize(SelectedColumns_.size());
-                    dictionaries[position] = std::move(read.Dictionary);
-                }
-                columns.push_back(std::move(column));
-            } else {
-                columns.push_back(batch->column(arrowColumn++));
-            }
+    std::vector<std::shared_ptr<arrow::Array>> columns;
+    columns.reserve(SelectedColumns_.size());
+    auto schema = BatchSchema_;
+    size_t nextScan = 0;
+    for (size_t position = 0; position < SelectedColumns_.size(); ++position) {
+        if (nextScan == ColumnScans_.size() || ColumnScans_[nextScan].Position != position) {
+            columns.push_back(std::make_shared<arrow::NullArray>(rows));
+            continue;
         }
-        batch = arrow::RecordBatch::Make(std::move(schema), batch->num_rows(), std::move(columns));
+        TColumnRead read;
+        try {
+            read = ColumnScans_[nextScan++].Scan->Read(rows);
+        } catch (const parquet::ParquetException& error) {
+            // A corrupt page is an error of the file, not the end of the data.
+            throw NQumir::TError(File_->Path + ": " + error.what());
+        }
+        auto& column = read.Values;
+        const auto field = schema->field(static_cast<int>(position));
+        if (column->type_id() != field->type()->id()) {
+            // A STRING read past 2 GiB comes as LARGE_STRING.
+            schema = schema->SetField(static_cast<int>(position), field->WithType(column->type())).ValueOrDie();
+        }
+        if (read.Dictionary) {
+            dictionaries.resize(SelectedColumns_.size());
+            dictionaries[position] = std::move(read.Dictionary);
+        }
+        columns.push_back(std::move(column));
     }
+    auto batch = arrow::RecordBatch::Make(std::move(schema), rows, std::move(columns));
     if (RowIdRequested()) {
         arrow::UInt64Builder rowIds(GetMemoryPool());
-        if (auto status = rowIds.Reserve(batch->num_rows()); !status.ok()) {
+        if (auto status = rowIds.Reserve(rows); !status.ok()) {
             throw std::runtime_error(status.ToString());
         }
-        int64_t remaining = batch->num_rows();
-        while (remaining > 0 && ReaderRowGroupIndex_ < ReaderRowGroups_.size()) {
-            const int rg = ReaderRowGroups_[ReaderRowGroupIndex_];
-            const int64_t rowGroupRows =
-                File_->RowGroups[static_cast<size_t>(rg)].RowCount;
-            const int64_t count = std::min(
-                remaining, rowGroupRows - ReaderRowOffset_);
-            for (int64_t i = 0; i < count; ++i) {
-                // The file metadata check in TParquetFileData proves that the
-                // row-group id and row offset fit in the locator fields.
-                rowIds.UnsafeAppend(MakeParquetRowIdUnchecked(
-                    static_cast<uint32_t>(rg),
-                    static_cast<uint32_t>(ReaderRowOffset_ + i)));
-            }
-            remaining -= count;
-            ReaderRowOffset_ += count;
-            if (ReaderRowOffset_ == rowGroupRows) {
-                ++ReaderRowGroupIndex_;
-                ReaderRowOffset_ = 0;
-            }
-        }
-        if (remaining != 0) {
-            throw std::logic_error(
-                "parquet source row-group metadata ended before the batch");
+        const int rg = ReaderRowGroups_[ReaderRowGroupIndex_];
+        for (int64_t i = 0; i < rows; ++i) {
+            // The file metadata check in TParquetFileData proves that the
+            // row-group id and row offset fit in the locator fields.
+            rowIds.UnsafeAppend(MakeParquetRowIdUnchecked(
+                static_cast<uint32_t>(rg),
+                static_cast<uint32_t>(ReaderRowOffset_ + i)));
         }
         auto rowIdArray = rowIds.Finish();
         if (!rowIdArray.ok()) {
@@ -1432,8 +1397,14 @@ bool TParquetSource::Next(TRowSet& rowSet) {
         }
         batch = std::move(*withRowIds);
     }
+    ReaderRowOffset_ += rows;
     RecordBatchToRowSet(std::move(batch), rowSet, std::move(dictionaries));
     return true;
+}
+
+int64_t TParquetSource::RowGroupRows() const
+{
+    return File_->RowGroups[static_cast<size_t>(ReaderRowGroups_[ReaderRowGroupIndex_])].RowCount;
 }
 
 } // namespace NQdb

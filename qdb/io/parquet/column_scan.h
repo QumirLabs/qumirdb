@@ -48,6 +48,9 @@ struct TColumnRead {
 // Reads one flat column of a scan with the Parquet column reader instead of Arrow's FileReader,
 // whose builders convert and append the values one by one. The values are taken from where the
 // page decoder points, in the page or its dictionary, without an Arrow builder between:
+// - a number, date or boolean comes out as its Arrow type: the page decoder writes an INT32,
+//   INT64, FLOAT or DOUBLE of that width straight into the output, a narrower or unsigned integer
+//   is converted, and a boolean is packed into bits;
 // - a DECIMAL comes out in the storage of its precision (DecimalStorageOf): an INT64 column at i64
 //   storage is written straight into the output, INT32 is widened, and (FIXED_LEN_)BYTE_ARRAY is
 //   decoded from its big-endian bytes;
@@ -76,8 +79,8 @@ public:
     // Whether the scan reads this column, the leaf of a top-level field of Arrow type `fieldType`.
     static bool Supports(const parquet::ColumnDescriptor& descriptor, const arrow::DataType& fieldType);
 
-    // The Arrow type of the arrays Read returns: Decimal64 or Decimal128 by storage, the string
-    // type, or int32 codes.
+    // The Arrow type of the arrays Read returns: the field's, Decimal64 or Decimal128 by storage
+    // for a decimal, or int32 codes.
     const std::shared_ptr<arrow::DataType>& Type() const;
 
     // The next `rows` values of the column, continuing across row groups. A STRING read of more
@@ -87,12 +90,12 @@ public:
 private:
     // The column reader of the current row group with values left.
     parquet::ColumnReader& Reader();
+    std::shared_ptr<arrow::Array> ReadFixed(int64_t rows);
     std::shared_ptr<arrow::Array> ReadDecimals(int64_t rows);
     std::shared_ptr<arrow::Array> ReadStrings(int64_t rows);
-    // The codes of the rows into one dictionary, NULL rows code 0. A row group whose data
-    // pages are all dictionary-encoded gives the codes of its chunk's dictionary; any other
-    // gives its values a batch dictionary of their own. Rows of several row groups take a
-    // dictionary that joins theirs.
+    // The codes of rows of one row group into one dictionary, NULL rows code 0. A row group
+    // whose data pages are all dictionary-encoded gives the codes of its chunk's dictionary;
+    // any other gives its values a batch dictionary of their own.
     TColumnRead ReadCodes(int64_t rows);
 
     parquet::ParquetFileReader& File_;
