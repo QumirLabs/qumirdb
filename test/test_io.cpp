@@ -1526,8 +1526,14 @@ TEST(IOTest, FilteredScanSkipsTheBatchesItsFilterDrops) {
     auto source = file.MakeSource(std::nullopt, TColumnNames{"k", "v", "p"});
     std::vector<int64_t> firstKeys;
     int64_t kept = 0;
+    int64_t batches = 0;
     TRowSet rowSet{};
     while (source->NextFiltered(rowSet, filter)) {
+        // A dropped batch comes back empty: one call reads one batch.
+        ++batches;
+        if (!rowSet.RowCount) {
+            continue;
+        }
         ASSERT_EQ(rowSet.ColumnCount, 3);
         ASSERT_NE(rowSet.Selection, nullptr);
         const auto* keys = reinterpret_cast<const int64_t*>(rowSet.Columns[0].Data);
@@ -1553,6 +1559,7 @@ TEST(IOTest, FilteredScanSkipsTheBatchesItsFilterDrops) {
         NQdb::Release(&rowSet);
     }
     EXPECT_EQ(firstKeys, (std::vector<int64_t>{0, 2 * rowGroupRows}));
+    EXPECT_EQ(batches, 4);
     EXPECT_EQ(kept, 2 * rowGroupRows / 10);
     EXPECT_EQ(filter.Batches, 4u);
 }
@@ -1625,6 +1632,9 @@ TEST(IOTest, FilteredScanSkipsToTheMiddleOfAPage) {
         int64_t kept = 0;
         TRowSet rowSet{};
         while (source->NextFiltered(rowSet, filter)) {
+            if (!rowSet.RowCount) {
+                continue;
+            }
             ASSERT_EQ(rowSet.ColumnCount, 5) << name;
             const auto* keys = reinterpret_cast<const int64_t*>(rowSet.Columns[0].Data);
             const auto& texts = rowSet.Columns[2];

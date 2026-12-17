@@ -46,7 +46,8 @@ private:
 };
 
 struct TSourceCode {
-    // OK: rowSet is produced. WAITING: no data yet; may be returned again at
+    // OK: rowSet is produced; with no rows when the source only passed over data, so
+    // that one run reads one batch. WAITING: no data yet; may be returned again at
     // any time, so Next must tolerate a call before the external wake.
     // FINISHED: no more data.
     using TNext = std::function<ETaskResult(void*, TRowSet&)>;

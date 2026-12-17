@@ -423,6 +423,10 @@ ETaskResult TSourceTask::Execute() {
         Output_.Finish();
         return ETaskResult::FINISHED;
     }
+    if (!rowSet.RowCount) {
+        Release(&rowSet);
+        return ETaskResult::OK;
+    }
 
     if (!Output_.Push(std::move(rowSet))) {
         Release(&rowSet);

@@ -1369,45 +1369,44 @@ size_t TParquetSource::FilterKeys(
 }
 
 bool TParquetSource::Read(TRowSet& rowSet, IScanFilter* filter) {
-    while (true) {
-        // A batch ends at its row group, whose dictionary its codes index.
-        while (ReaderRowGroupIndex_ < ReaderRowGroups_.size() && ReaderRowOffset_ == RowGroupRows()) {
-            ++ReaderRowGroupIndex_;
-            ReaderRowOffset_ = 0;
+    // A batch ends at its row group, whose dictionary its codes index.
+    while (ReaderRowGroupIndex_ < ReaderRowGroups_.size() && ReaderRowOffset_ == RowGroupRows()) {
+        ++ReaderRowGroupIndex_;
+        ReaderRowOffset_ = 0;
+    }
+    if (ReaderRowGroupIndex_ == ReaderRowGroups_.size()) {
+        return false;
+    }
+    const int64_t rows = std::min(RowGroupRows() - ReaderRowOffset_, BatchRows);
+    std::vector<TColumnRead> reads(ColumnScans_.size());
+    // The filter's keys are decoded first when they all can be.
+    const auto keyScans = filter ? KeyScans(filter->Columns()) : std::vector<size_t>{};
+    if (keyScans.empty()) {
+        ReadBatch(rows, reads, rowSet);
+        if (filter) {
+            FilterBatch(rowSet, *filter);
         }
-        if (ReaderRowGroupIndex_ == ReaderRowGroups_.size()) {
-            return false;
-        }
-        const int64_t rows = std::min(RowGroupRows() - ReaderRowOffset_, BatchRows);
-        std::vector<TColumnRead> reads(ColumnScans_.size());
-        // The filter's keys are decoded first when they all can be.
-        const auto keyScans = filter ? KeyScans(filter->Columns()) : std::vector<size_t>{};
-        if (keyScans.empty()) {
-            ReadBatch(rows, reads, rowSet);
-            if (!filter || FilterBatch(rowSet, *filter)) {
-                return true;
-            }
-            continue;
-        }
-        const bool filtered = filter->Begin(static_cast<size_t>(rows));
-        if (!filtered) {
-            ReadBatch(rows, reads, rowSet);
-            return true;
-        }
-        if (FilterKeys(rows, keyScans, *filter, reads) == 0) {
-            // The other columns of a batch the filters drop are not decoded.
-            for (size_t scan = 0; scan < ColumnScans_.size(); ++scan) {
-                if (!reads[scan].Values) {
-                    ColumnScans_[scan].Scan->Skip(rows);
-                }
-            }
-            ReaderRowOffset_ += rows;
-            continue;
-        }
-        ReadBatch(rows, reads, rowSet, filter->Selection());
-        filter->Attach(rowSet);
         return true;
     }
+    const bool filtered = filter->Begin(static_cast<size_t>(rows));
+    if (!filtered) {
+        ReadBatch(rows, reads, rowSet);
+        return true;
+    }
+    if (FilterKeys(rows, keyScans, *filter, reads) == 0) {
+        // The other columns of a batch the filters drop are not decoded.
+        for (size_t scan = 0; scan < ColumnScans_.size(); ++scan) {
+            if (!reads[scan].Values) {
+                ColumnScans_[scan].Scan->Skip(rows);
+            }
+        }
+        ReaderRowOffset_ += rows;
+        rowSet = TRowSet{};
+        return true;
+    }
+    ReadBatch(rows, reads, rowSet, filter->Selection());
+    filter->Attach(rowSet);
+    return true;
 }
 
 void TParquetSource::ReadBatch(

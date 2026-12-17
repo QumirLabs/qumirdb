@@ -95,18 +95,18 @@ public:
     virtual void Attach(TRowSet& batch) = 0;
 };
 
-// Runs `filter` over the whole of `batch`; false, with the batch released, when it
-// keeps no row.
-inline bool FilterBatch(TRowSet& batch, IScanFilter& filter) {
+// Runs `filter` over the whole of `batch`; a batch it keeps no row of is released and
+// left empty.
+inline void FilterBatch(TRowSet& batch, IScanFilter& filter) {
     if (!filter.Begin(static_cast<size_t>(batch.RowCount))) {
-        return true;
+        return;
     }
     if (filter.Filter(batch) == 0) {
         Release(&batch);
-        return false;
+        batch = TRowSet{};
+        return;
     }
     filter.Attach(batch);
-    return true;
 }
 
 struct ISource {
@@ -115,14 +115,14 @@ struct ISource {
     virtual const TStatsPtr Stats() const = 0;
     virtual bool Next(TRowSet& rowSet) = 0;
     // Next, keeping the rows of each batch that `filter` selects; a batch it drops whole
-    // is skipped. A source that decodes its columns itself runs it while they are in cache.
+    // comes back empty, so that the caller yields between batches. A source that decodes
+    // its columns itself runs it before it decodes the others.
     virtual bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) {
-        while (Next(rowSet)) {
-            if (FilterBatch(rowSet, filter)) {
-                return true;
-            }
+        if (!Next(rowSet)) {
+            return false;
         }
-        return false;
+        FilterBatch(rowSet, filter);
+        return true;
     }
 };
 
