@@ -189,6 +189,9 @@
       (var picks = (+ (field (index store 0) RowCount) n))
       (if (> picks limit)
         (block (= picks limit)))
+      ;; The kept row ids are 32-bit, as in a full sort.
+      (if (> picks 4294967295)
+        (block (call qdb_kernel_fail "top sort: more than 4294967295 rows")))
       (if (> picks (field s PickCapacity))
         (block
           (call qdb_free (cast (field s PickSrc) <ptr i8>))
