@@ -816,8 +816,7 @@ conn join-right-input  one-to-one   src=1 dst=1     -- u: 1 lane
 ### 4.7 Kernel fusion and the JIT object cache
 
 All kernels of one query are compiled as a single fused module, with shared
-helpers deduplicated. This shares compilation without removing operator/task
-boundaries. The persistent JIT object cache reuses eligible objects, but
+helpers deduplicated. The persistent JIT object cache reuses eligible objects, but
 planning, frontend work, query-specific emission, and linking still remain.
 See [kernel-compilation-phases.md](kernel-compilation-phases.md).
 

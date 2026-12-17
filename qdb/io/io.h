@@ -36,7 +36,10 @@ struct TColumn {
     int32_t DataBitOffset = 0; // bit offset for bitmap-backed columns (bool)
     const uint8_t* Mask; // Arrow null bitmap; nullptr if all valid
     int32_t MaskBitOffset = 0;
-    void* Offsets; // raw offsets buffer for variable-length types; null for fixed-width
+    // Raw offsets for variable-length types; null for fixed-width. Row r of a string is at
+    // Data + Offsets[r] - Offsets[0]. A batch that crosses a task boundary has Offsets[0] == 0,
+    // so host code reads Data + Offsets[r]; only a kernel's window inside a batch starts past 0.
+    void* Offsets;
     uint8_t OffsetWidth; // 4 for STRING, 8 for LARGE_STRING, 0 otherwise
     // The dictionary of a DictString column, whose Data holds an int32 code per row (0 for
     // a NULL row). Only such a column reads it, as only a bool column reads DataBitOffset.

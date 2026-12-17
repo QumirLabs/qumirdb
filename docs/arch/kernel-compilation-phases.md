@@ -78,8 +78,7 @@ WebAssembly Memory64, matching the kernel ABI's 8-byte pointers; for browsers
 without Memory64 the exporter can emit a wasm32 module with 4-byte pointers and
 linear memory capped at 4 GiB.
 
-Compilation fusion leaves task boundaries and mutable operator state intact.
-It does not imply a single row loop through the whole query. A VM program is
+Compilation fusion does not imply a single row loop through the whole query. A VM program is
 shared prepared code; each worker's execution context lazily owns its separate
 interpreter registers and stack. A migrating task uses the next worker's
 interpreter while retaining the same task heap. The scoped scheduler context
@@ -89,5 +88,4 @@ detached output ownership follow the same lifetime rules on both backends.
 
 For the query-compilation motivation, see Neumann's [Efficiently Compiling
 Efficient Query Plans for Modern Hardware (PVLDB 2011)](https://www.vldb.org/pvldb/vol4/p539-neumann.pdf).
-QDB specializes computation through oz-lang while keeping explicit scheduled
-operator boundaries.
+QDB specializes computation through oz-lang while scheduling tasks explicitly.

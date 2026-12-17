@@ -376,7 +376,7 @@ TEST(FinalizeFused, DeclaresAotFunctionsExtern) {
 // The binary carries the ahead-of-time object of every kernel/state function.
 TEST(FinalizeFused, ProcessDefinesEveryAotFunction) {
   const auto &names = NQdb::TestModuleBase()->AotFunctions();
-  EXPECT_TRUE(names.contains("qdb_filter_execute"));
+  EXPECT_TRUE(names.contains("qdb_pipeline_execute"));
   for (const auto &name : names) {
     EXPECT_NE(dlsym(RTLD_DEFAULT, name.c_str()), nullptr) << name;
   }

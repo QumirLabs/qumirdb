@@ -49,6 +49,10 @@
     (Private <ptr i64>)
     (RefCount i64)>)
 
+  ;; The buffers the steps of a pipeline allocate for one output batch, which
+  ;; qdb_rowset_from_view hands to the batch's owner record.
+  (type OwnedBuffers <struct (Data <ptr <ptr i8>>) (Count i64) (Capacity i64)>)
+
   ;; The parameters the host creates every kernel with (TKernelParams): the
   ;; query's regex handles, the task's string arena to allocate strings in, the
   ;; stage's words; one instance per task, fixed between calls.
@@ -268,6 +272,57 @@
       (call qdb_free (cast owners <ptr i8>))
       (field_assign out Private (cast 0 <ptr i64>))))
 
+  (fun qdb_owned_buffers () -> <ptr OwnedBuffers>
+    (attrs cacheable)
+    (block
+      (var owned = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr OwnedBuffers>)))
+                         <ptr OwnedBuffers>))
+      (= owned [0] (: (struct ((Data (cast 0 <ptr <ptr i8>>)) (Count 0) (Capacity 0))) OwnedBuffers))
+      (return owned)))
+
+  (fun qdb_owned_add ((var owned <ptr OwnedBuffers>) (var buffer <ptr i8>))
+    (attrs cacheable)
+    (block
+      (var count = (field (index owned 0) Count))
+      (if (== count (field (index owned 0) Capacity))
+        (block
+          (var capacity = (* (+ count 4) 2))
+          (var grown = (cast (call qdb_alloc (* capacity (call builtin::sizeof (cast 0 <ptr <ptr i8>>))))
+                             <ptr <ptr i8>>))
+          (var old = (field (index owned 0) Data))
+          (var i = 0)
+          (while (< i count)
+            (block
+              (= grown [i] (index old i))
+              (= i (+ i 1))))
+          (if (!= (cast old i64) 0)
+            (block (call qdb_free (cast old <ptr i8>))))
+          (field_assign (index owned 0) Data grown)
+          (field_assign (index owned 0) Capacity capacity)))
+      (var data = (field (index owned 0) Data))
+      (= data [count] buffer)
+      (field_assign (index owned 0) Count (+ count 1))))
+
+  ;; Fills out with the rows of view, which the steps of a pipeline made over
+  ;; input: it owns the buffers they listed in owned and takes input.
+  (fun qdb_rowset_from_view
+       ((var out <ref TRowSet>) (var view <ref TRowSet>) (var owned <ptr OwnedBuffers>)
+        (var input <ref TRowSet>))
+    (attrs cacheable)
+    (block
+      (var count = (field (index owned 0) Count))
+      (call qdb_rowset_init out (field view Columns) (field view ColumnCount) (field view RowCount)
+        (field view Selection) count 1)
+      (var data = (field (index owned 0) Data))
+      (var i = 0)
+      (while (< i count)
+        (block
+          (call qdb_rowset_own out i (index data i))
+          (= i (+ i 1))))
+      (field_assign (index owned 0) Count 0)
+      (field_assign out Hash (field view Hash))
+      (call qdb_rowset_take out input)))
+
   ;; The running task's hold on the inputs it is lent (TKeptInputs). Keep makes
   ;; the call's input outlive the call (once: a second keep fails) and returns
   ;; the copy the kernel reads it through from then on. Release gives that back
@@ -292,6 +347,9 @@
   (fun qdb_observe_retained ((var batch <ptr TRowSet>) (var input i64)) -> void
     (attrs extern) (block))
   (fun qdb_observe_released ((var batch <ptr TRowSet>) (var input i64)) -> void
+    (attrs extern) (block))
+  ;; The rows step `step` of a pipeline hands on (kernel/state/pipeline.oz).
+  (fun qdb_observe_step ((var view <ptr TRowSet>) (var step i64)) -> void
     (attrs extern) (block))
 
   ;; Zeroed bytes, rounded up to whole words so the last byte is zeroed too.

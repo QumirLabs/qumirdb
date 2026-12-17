@@ -186,10 +186,6 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
     std::string_view topFunc = {});
 
 // A compiled aggregate stage: its slot and the plain data of its table.
-struct TAggregateKernel : TAggregateKernelMeta {
-    std::shared_ptr<TKernelSlot> Slot;
-};
-
 // The two aggregate programs of a grouping-sets kernel: Sets aggregates the
 // input rows of a set, Merge folds the groups of its superset. Both carry the
 // kernel's index.
@@ -197,6 +193,38 @@ struct TGroupingSetsKernels {
     TAggregateKernelMeta Sets;
     TAggregateKernelMeta Merge;
     std::shared_ptr<TKernelSlot> Slot;
+};
+
+// A step of a pipeline kernel (kernel/state/pipeline.oz) and the kernel spec of
+// its entry point.
+enum class EPipelineStepKind {
+    Filter,
+    Project,
+};
+
+struct TPipelineStepSpec {
+    EPipelineStepKind Kind = EPipelineStepKind::Filter;
+    const NKernel::TOperatorKernelSpec* Spec = nullptr;
+};
+
+// The sink of a pipeline kernel: an aggregate, or the partial phase of a grouped
+// cascade, whose tail is the project PassThrough hands rows through with (none
+// when null).
+enum class EPipelineSinkKind {
+    Aggregate,
+    PartialAggregate,
+};
+
+struct TPipelineSinkSpec {
+    EPipelineSinkKind Kind = EPipelineSinkKind::Aggregate;
+    const NKernel::TOperatorKernelSpec* Spec = nullptr;
+    const NKernel::TOperatorKernelSpec* PassThrough = nullptr;
+};
+
+// A compiled pipeline, and the table data of its sink.
+struct TPipelineKernel {
+    TGeneratedKernel Kernel;
+    std::optional<TAggregateKernelMeta> Sink;
 };
 
 // The compiled hash join stage of the kernel ABI (kernel/state/join.oz): its
@@ -304,19 +332,19 @@ public:
 
     std::shared_ptr<TKernelSlot> CompileInstrumentation();
 
-    // Compiles the filter stage kernel (kernel/state/filter.oz) for the given input
-    // struct type and predicate. Its entries follow TKernelCreateFn and
+    // Compiles a pipeline kernel (kernel/state/pipeline.oz): the steps in order,
+    // then the sink when not null. A filter step writes the selection of its
+    // spec's predicate; a project step computes the (non-ident) projections of
+    // its spec, each cast to the inferred type of the spec's output field (see
+    // AnnotateExprType). An aggregate sink's arguments may be integer, f64 or
+    // BinInt, String for MIN/MAX; count(*) has none. Unsupported function/type
+    // pairs raise TError. Entries 0 and 1 follow TKernelCreateFn and
     // TKernelExecuteFn.
-    TGeneratedKernel CompileFilter(const NKernel::TOperatorKernelSpec& spec);
+    TPipelineKernel CompilePipeline(
+        const std::vector<TPipelineStepSpec>& steps, const TPipelineSinkSpec* sink = nullptr);
 
     // Entry points follow RuntimeFilterKernelEntrypoints.
     TGeneratedKernel CompileRuntimeFilter();
-
-    // Compiles the project stage kernel (kernel/state/project.oz) for the computed
-    // (non-ident) projections of the spec; its entries follow TKernelCreateFn and
-    // TKernelExecuteFn. The kernel writes each expression to its output buffer,
-    // casting to the inferred type of the spec's output field (see AnnotateExprType).
-    TGeneratedKernel CompileProject(const NKernel::TOperatorKernelSpec& spec);
 
     // Compiles the sort stage kernel (BuildSortProgramAst); a top-sort with
     // `top`. Its entries follow TKernelCreateFn and TKernelExecuteFn.
@@ -337,24 +365,6 @@ public:
         const std::vector<TWindowFuncInput>& funcs,
         bool rangeEntries = false,
         std::string_view topFunc = {});
-
-    // Compiles the per-query generic update and finalize programs for `aggs`
-    // grouped by `groupKeys`, over rows of `inputType`. Entries 0 and 1 are the
-    // aggregate stage (kernel/state/aggregate.oz) and follow TKernelCreateFn and
-    // TKernelExecuteFn.
-    //
-    // Aggregate arguments may be integer/f64/BinInt; String supports MIN/MAX.
-    // count(*) has no argument. Unsupported function/type pairs raise TError.
-    TAggregateKernel CompileAggregate(
-        const NKernel::TOperatorKernelSpec& spec);
-
-    // Compiles the partial phase of a grouped cascade (kernel/state/aggregate.oz):
-    // the table of `spec`, bounded, and the project of `passThrough` it hands
-    // rows through once hashing stops paying off (none when null). Entries 0 and
-    // 1 follow TKernelCreateFn and TKernelExecuteFn.
-    TAggregateKernel CompilePartialAggregate(
-        const NKernel::TOperatorKernelSpec& spec,
-        const NKernel::TOperatorKernelSpec* passThrough);
 
     // Compiles a grouping-sets stage (kernel/state/aggregate.oz) from the
     // aggregates of a set's input rows (`spec`) and of its superset's groups
@@ -393,7 +403,7 @@ public:
     TJoinHashKernels CompileJoinHash(
         const NKernel::TOperatorKernelSpec& spec, bool keyRanges = false);
 
-    // Same rh_hash generator as CompileAggregate's own table, for shuffling.
+    // Same rh_hash generator as an aggregate sink's own table, for shuffling.
     TAggregateHashDispatch CompileAggregateHash(
         const NQumir::NAst::TStructType& inputType,
         const std::vector<std::string>& groupKeys);
@@ -430,7 +440,9 @@ private:
     TAggregateProgram BuildAggregateProgram(
         const NKernel::TOperatorKernelSpec& spec, const std::string& stage);
 
-    // A project stage (GenProjectKernelAst), without the library kernel/state/project.oz.
+    // The entry point of a filter step (GenFilterKernelAst) or a project step
+    // (GenProjectKernelAst).
+    NQumir::NAst::TExprPtr BuildFilterProgram(const NKernel::TOperatorKernelSpec& spec);
     NQumir::NAst::TExprPtr BuildProjectProgram(const NKernel::TOperatorKernelSpec& spec);
 
     // Wrap a freshly built kernel program: create its slot, append to Sink_,

@@ -2,11 +2,13 @@
 
 #include <qdb/exec/kernel_rowset.h>
 #include <qdb/exec/plan_data.h>
+#include <qdb/exec/planner_helpers.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/execution_context.h>
 #include <qdb/kernel/generated.h>
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/scheduler/connections/local.h>
+#include <qdb/scheduler/lowering/pipeline_window.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
 
 #include <cstdint>
@@ -17,12 +19,71 @@
 
 namespace NQdb::NTest {
 
+// A pipeline kernel of one filter or project step (kernel/state/pipeline.oz).
+inline TGeneratedKernel CompileFilterKernel(TKernelCompiler& compiler, const NKernel::TOperatorKernelSpec& spec)
+{
+    return compiler.CompilePipeline({{.Kind = EPipelineStepKind::Filter, .Spec = &spec}}).Kernel;
+}
+
+inline TGeneratedKernel CompileFilterKernel(TKernelCompiler&& compiler, const NKernel::TOperatorKernelSpec& spec)
+{
+    return CompileFilterKernel(compiler, spec);
+}
+
+inline TGeneratedKernel CompileProjectKernel(TKernelCompiler& compiler, const NKernel::TOperatorKernelSpec& spec)
+{
+    return compiler.CompilePipeline({{.Kind = EPipelineStepKind::Project, .Spec = &spec}}).Kernel;
+}
+
+inline TGeneratedKernel CompileProjectKernel(TKernelCompiler&& compiler, const NKernel::TOperatorKernelSpec& spec)
+{
+    return CompileProjectKernel(compiler, spec);
+}
+
+// The words of a pipeline of one step over whole batches.
+inline std::vector<int64_t> StepWords(TPipelineStep step)
+{
+    return PipelineStageWords({.Steps = {std::move(step)}});
+}
+
+// An aggregate kernel as the lowering makes it: the sink of a pipeline of no
+// steps, over rows with the layouts of its spec's input.
+struct TAggregateKernel : TAggregateKernelMeta {
+    std::shared_ptr<TKernelSlot> Slot;
+    std::vector<int64_t> InputLayouts;
+};
+
+inline TAggregateKernel CompileAggregateKernel(TKernelCompiler& compiler, const NKernel::TOperatorKernelSpec& spec)
+{
+    const TPipelineSinkSpec sink{.Kind = EPipelineSinkKind::Aggregate, .Spec = &spec};
+    auto pipeline = compiler.CompilePipeline({}, &sink);
+    return {*pipeline.Sink, std::move(pipeline.Kernel.Slot), PipelineInputLayouts(spec.InputSchemas.at(0))};
+}
+
+inline TAggregateKernel CompileAggregateKernel(TKernelCompiler&& compiler, const NKernel::TOperatorKernelSpec& spec)
+{
+    return CompileAggregateKernel(compiler, spec);
+}
+
+// The words of an aggregate kernel with `table`, in windows of windowRows rows.
+inline std::vector<int64_t> AggregateWords(
+    const TAggregateKernel& kernel,
+    const TAggregateTablePlan& table = {},
+    int64_t windowRows = NScheduler::FallbackPipelineWindowRows)
+{
+    return PipelineStageWords({
+        .WindowRows = windowRows,
+        .InputLayouts = kernel.InputLayouts,
+        .Sink = TPipelineSink{.StringMetadataBuffers = kernel.StringMetadataBuffers, .Table = table},
+    });
+}
+
 // Runs one batch through a stage kernel as TKernelTask does: the batch is lent
 // for the call. Returns the output, RowCount 0 for none; Release frees it.
 inline TRowSet ExecuteStageKernel(
     const TGeneratedKernel& kernel,
     TRowSet input,
-    const std::vector<int64_t>& words = {-1},
+    const std::vector<int64_t>& words = StepWords(TFilterPlanData{}),
     void** regexes = nullptr)
 {
     // The state lives in the heap of the call, as in a query's task heap.
@@ -186,7 +247,7 @@ inline TRowSet ExecuteProjectKernel(
     for (size_t k = 0; k < plan.ComputedWidths.size(); ++k) {
         plan.Columns.push_back({.Computed = true, .Index = static_cast<int32_t>(k)});
     }
-    return ExecuteStageKernel(kernel, input, ProjectStageWords(plan), regexes);
+    return ExecuteStageKernel(kernel, input, StepWords(std::move(plan)), regexes);
 }
 
 // The selection a filter kernel computes over the rows input.Selection selects.

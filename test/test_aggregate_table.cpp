@@ -600,14 +600,14 @@ std::shared_ptr<TKernelSlot> MeasurementKernel()
 }
 
 // The kernels of an aggregate whose table may take the row layout.
-TAggregateKernel CompileWithRows(
+NTest::TAggregateKernel CompileWithRows(
     const TStructType& input,
     const std::vector<std::string>& keys,
     const std::vector<TAggregateSpec>& aggs)
 {
     auto spec = NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), input, keys, aggs);
     spec.AggregateRowLayout = true;
-    return TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileAggregate(spec);
+    return NTest::CompileAggregateKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}), spec);
 }
 
 // The sums of a DECIMAL(18, 0) v over runs of an i32 k.
@@ -698,7 +698,7 @@ struct TRun {
 };
 
 TRun Aggregate(
-    const TAggregateKernel& kernels,
+    const NTest::TAggregateKernel& kernels,
     const TAggregateTablePlan& plan,
     std::vector<TBatch>& batches,
     const std::vector<EValue>& outputs)
@@ -710,7 +710,7 @@ TRun Aggregate(
         rowSets.push_back(batch.RowSet());
     }
     auto results = NTest::RunStageKernel(
-        kernels.Slot, AggregateStageWords(plan, kernels.StringMetadataBuffers), rowSets, &counters);
+        kernels.Slot, NTest::AggregateWords(kernels, plan), rowSets, &counters);
     TRun run{.EndedInRows = counters.RowLayout};
     EXPECT_EQ(results.size(), 1u);
     TRowSet result = results.at(0);
@@ -966,7 +966,7 @@ TEST_F(AggregateTable, RowLayoutReportsItsMemory) {
         batch.Add({key, key});
     }
     auto results = NTest::RunStageKernel(kernels.Slot,
-        AggregateStageWords({.Layout = EAggregateTableLayout::Row}, kernels.StringMetadataBuffers),
+        NTest::AggregateWords(kernels, {.Layout = EAggregateTableLayout::Row}),
         {batch.RowSet()}, &counters);
     EXPECT_TRUE(counters.RowLayout);
     EXPECT_EQ(counters.Groups, 3000u);
@@ -1011,7 +1011,7 @@ TEST_F(AggregateTable, RowLayoutNeedsTheSpecFlag) {
     const std::vector<TAggregateSpec> aggs = {Agg("c", "count"), Agg("s", "sum", "v")};
     auto spec = NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), input, {"k"}, aggs);
     ASSERT_FALSE(spec.AggregateRowLayout);
-    const auto swiss = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileAggregate(spec);
+    const auto swiss = NTest::CompileAggregateKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}), spec);
     EXPECT_EQ(swiss.RowBytes, 0);
     EXPECT_EQ(CompileWithRows(input, {"k"}, aggs).RowBytes, 32);
 
@@ -1031,7 +1031,7 @@ TEST_F(AggregateTable, RowLayoutNeedsTheSpecFlag) {
 
     // A table that starts in rows fails on its kernel.
     EXPECT_THROW(NTest::RunStageKernel(swiss.Slot,
-        AggregateStageWords({.Layout = EAggregateTableLayout::Row}, swiss.StringMetadataBuffers), {}),
+        NTest::AggregateWords(swiss, {.Layout = EAggregateTableLayout::Row}), {}),
         std::logic_error);
 }
 
@@ -1145,9 +1145,8 @@ TEST_F(AggregateTable, ExpectRowGroupsSizesTheEntriesOfTheMove) {
     {
         TOperatorInstrumentation counters;
         counters.Kernel = MeasurementKernel();
-        NTest::TStageKernelRun run(kernels.Slot, AggregateStageWords({
-            .InitialCapacity = 512, .RowSwitchGroups = 100, .RowExpectedGroups = expected},
-            kernels.StringMetadataBuffers), &counters);
+        NTest::TStageKernelRun run(kernels.Slot, NTest::AggregateWords(kernels, {
+            .InitialCapacity = 512, .RowSwitchGroups = 100, .RowExpectedGroups = expected}), &counters);
         auto first = batchOf(0, 600);
         run.Add(first.RowSet());
         ASSERT_TRUE(counters.RowLayout) << expected;
@@ -1266,7 +1265,7 @@ TEST_F(AggregateTable, MoveIsSizedFromTheEstimate) {
         TOperatorInstrumentation counters;
         counters.Kernel = MeasurementKernel();
         NTest::TStageKernelRun run(
-            kernels.Slot, AggregateStageWords(plan, kernels.StringMetadataBuffers), &counters);
+            kernels.Slot, NTest::AggregateWords(kernels, plan), &counters);
         std::array<TColumn, 2> columns{};
         uint64_t moved = 0;
         for (int64_t begin = 0; begin < Groups; begin += BatchRows) {
@@ -1352,7 +1351,7 @@ TEST_F(AggregateTable, InstrumentationCountsTheMoveOnce) {
     // 64 slots, at least a swiss group on every target, so the table doubles
     // once and moves at 128 slots, with 112 groups, to entries for 224 groups.
     NTest::TStageKernelRun run(kernels.Slot,
-        AggregateStageWords({.InitialCapacity = 64, .RowSwitchGroups = 100}, kernels.StringMetadataBuffers),
+        NTest::AggregateWords(kernels, {.InitialCapacity = 64, .RowSwitchGroups = 100}),
         &counters);
     auto first = batchOf(0, 600);
     run.Add(first.RowSet());
@@ -1453,7 +1452,7 @@ TEST_F(AggregateTable, DISABLED_LayoutMicrobenchmark) {
                     TOperatorInstrumentation counters;
                     counters.Kernel = MeasurementKernel();
                     NTest::TStageKernelRun stage(
-                        kernels.Slot, AggregateStageWords(plan, kernels.StringMetadataBuffers), &counters);
+                        kernels.Slot, NTest::AggregateWords(kernels, plan), &counters);
                     std::array<TColumn, 4> columns{};
                     const auto start = std::chrono::steady_clock::now();
                     for (int64_t begin = 0; begin < rows; begin += BatchRows) {

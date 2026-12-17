@@ -1,5 +1,6 @@
 #pragma once
 
+#include <qdb/exec/plan_data.h>
 #include <qdb/exec/stage.h>
 #include <qdb/plan/ops/operator.h>
 
@@ -77,6 +78,11 @@ struct TLoweredExecStage {
     std::optional<TRuntimeFilterUseSpec> RuntimeFilterUse;
     // The string columns a source reads as dictionary codes (DictString).
     std::vector<std::string> DictionaryColumns;
+    // A stage that runs in the tasks of another, a pipeline
+    // (kernel/state/pipeline.oz): that stage.
+    TExecStageId FusedInto = InvalidExecStageId;
+    // The stage whose rows this one reads inside the tasks of a pipeline.
+    TExecStageId FusedInput = InvalidExecStageId;
 };
 
 using TExecPlanNodeId = size_t;
@@ -96,6 +102,11 @@ struct TExecPlanNode {
     std::vector<size_t> KernelIndexes;
     std::optional<size_t> MaterializationId;
     std::optional<std::vector<int32_t>> KeptInputColumns;
+    // Runs in the tasks of the pipeline of a later node: exporters skip it.
+    bool Fused = false;
+    // The last stage of a pipeline: the plan of the pipeline's tasks, whose
+    // steps are the Fused nodes before it.
+    std::optional<TPipelinePlan> Pipeline;
 };
 
 struct TExecPlanLimit {

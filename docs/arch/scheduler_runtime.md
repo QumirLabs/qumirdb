@@ -201,14 +201,12 @@ The important ownership split is:
 ```mermaid
 flowchart LR
     S0[Source lane 0] --> C0[one-to-one]
-    C0 --> F0[Filter lane 0]
-    F0 --> C1[one-to-one]
-    C1 --> P0[Project lane 0]
+    C0 --> P0[Pipeline lane 0: filter, project]
     P0 --> Out[final one-to-one or gather]
 ```
 
-The scheduler dispatches tasks; what a filter or a project computes is in its
-stage kernel ([dispatch](dispatch.md)), the same one in native code and in WASM.
+The scheduler dispatches tasks; what the steps of a pipeline compute is in its
+kernel ([dispatch](dispatch.md)), the same one in native code and in WASM.
 
 ### Grouped aggregate without local reduction
 

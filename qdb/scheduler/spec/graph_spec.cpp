@@ -194,13 +194,27 @@ void ValidateProjectPlan(const TProjectPlanData& plan)
     }
 }
 
-std::shared_ptr<const TKernelCode> BindProjectCode(const TProjectPlanData& plan, const TNodeTaskContext& context)
+std::shared_ptr<const TKernelCode> BindPipelineCode(const TPipelineNode& node, const TNodeTaskContext& context)
 {
-    ValidateProjectPlan(plan);
+    const auto& plan = node.Plan;
+    for (const auto& step : plan.Steps) {
+        if (const auto* project = std::get_if<TProjectPlanData>(&step)) {
+            ValidateProjectPlan(*project);
+        }
+    }
+    if (plan.Sink && plan.Sink->PassThrough) {
+        ValidateProjectPlan(*plan.Sink->PassThrough);
+    }
+    if (plan.Steps.empty() && !plan.Sink) {
+        Invalid("a pipeline has a step or a sink");
+    }
+    if (plan.Sink && plan.WindowRows <= 0) {
+        Invalid("a pipeline with a sink runs in windows");
+    }
     return std::make_shared<TKernelCode>(TKernelCode{
-        .Slot = SlotAt(context, plan.Kernel),
+        .Slot = SlotAt(context, node.Kernel),
         .Runtime = context.Runtime,
-        .Words = ProjectStageWords(plan),
+        .Words = PipelineStageWords(plan),
     });
 }
 
@@ -381,17 +395,9 @@ std::unique_ptr<ITask> MakeNodeTask(
             return MakeParquetScanTask(node, OutputPort(connections, node.Out), context);
         } else if constexpr (std::is_same_v<TNode, TOneRowNode>) {
             return MakeOneRowTask(OutputPort(connections, node.Out));
-        } else if constexpr (std::is_same_v<TNode, TFilterNode>) {
-            auto code = std::make_shared<TKernelCode>(TKernelCode{
-                .Slot = SlotAt(context, node.Plan.Kernel),
-                .Runtime = context.Runtime,
-                .Words = FilterStageWords(node.Plan.KeptInputColumns),
-            });
+        } else if constexpr (std::is_same_v<TNode, TPipelineNode>) {
             return std::make_unique<TKernelTask>(
-                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
-        } else if constexpr (std::is_same_v<TNode, TProjectNode>) {
-            return std::make_unique<TKernelTask>(
-                BindProjectCode(node.Plan, context),
+                BindPipelineCode(node, context),
                 std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TSortNode>) {
             auto code = std::make_shared<TKernelCode>(TKernelCode{
@@ -443,26 +449,6 @@ std::unique_ptr<ITask> MakeNodeTask(
                 WindowKernelCode(node.Plan, context),
                 std::vector{InputPort(connections, node.Right), InputPort(connections, node.Left)},
                 OutputPort(connections, node.Out));
-        } else if constexpr (std::is_same_v<TNode, TAggregateNode>) {
-            auto code = std::make_shared<TKernelCode>(TKernelCode{
-                .Slot = SlotAt(context, node.Kernel),
-                .Runtime = context.Runtime,
-                .Words = AggregateStageWords(node.Table, node.StringMetadataBuffers),
-            });
-            return std::make_unique<TKernelTask>(
-                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
-        } else if constexpr (std::is_same_v<TNode, TPartialAggregateNode>) {
-            if (node.PassThrough) {
-                ValidateProjectPlan(*node.PassThrough);
-            }
-            auto code = std::make_shared<TKernelCode>(TKernelCode{
-                .Slot = SlotAt(context, node.Kernel),
-                .Runtime = context.Runtime,
-                .Words = PartialAggregateStageWords(
-                    node.Policy, node.Table, node.StringMetadataBuffers, node.PassThrough),
-            });
-            return std::make_unique<TKernelTask>(
-                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TSumRunsNode>) {
             auto code = std::make_shared<TKernelCode>(TKernelCode{
                 .Slot = SlotAt(context, node.Kernel),
@@ -736,6 +722,7 @@ std::unique_ptr<TTaskGraph> MaterializeGraph(
         node.TaskGroupId = nodeSpec.TaskGroupId;
         node.DebugKind = nodeSpec.DebugKind;
         node.DebugLabel = nodeSpec.DebugLabel;
+        node.FusedStages = nodeSpec.FusedStages;
         nodes.push_back(&node);
     }
     for (size_t i = 0; i < spec.Nodes.size(); ++i) {

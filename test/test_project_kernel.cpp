@@ -47,7 +47,7 @@ TExprPtr Parse(const std::string& src) {
 
 } // namespace
 
-TEST(CompileProject, ComputesF64AndI64Columns) {
+TEST(ProjectKernel, ComputesF64AndI64Columns) {
     // Input: p (f64), d (f64), k (i64).
     const auto& inputType = *TestTypes().MakeStruct({
         {"p", TestTypes().MakeFloat()},
@@ -65,7 +65,7 @@ TEST(CompileProject, ComputesF64AndI64Columns) {
     ASSERT_TRUE(TMaybeType<TIntegerType>(types[1]));
 
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto kernel = compiler.CompileProject(
+    auto kernel = NTest::CompileProjectKernel(compiler,
         NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types));
 
     std::array<double, 3> p = {100.0, 200.0, 50.0};
@@ -89,7 +89,7 @@ TEST(CompileProject, ComputesF64AndI64Columns) {
     Release(&output);
 }
 
-TEST(CompileProject, CompilesFromKernelSpec) {
+TEST(ProjectKernel, CompilesFromKernelSpec) {
     const auto& inputType = *TestTypes().MakeStruct({
         {"value", TestTypes().MakeInteger(TIntegerType::I64)},
     });
@@ -98,7 +98,7 @@ TEST(CompileProject, CompilesFromKernelSpec) {
         NKernel::AnnotateExprType(TestTypes(), exprs[0], inputType, TestAnnotation()),
     };
     auto spec = NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types);
-    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileProject(spec);
+    auto kernel = NTest::CompileProjectKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}), spec);
 
     std::array<int64_t, 3> values = {1, 2, 3};
     std::array<TColumn, 1> cols = {
@@ -111,7 +111,7 @@ TEST(CompileProject, CompilesFromKernelSpec) {
     Release(&output);
 }
 
-TEST(CompileProject, CastsIntegerIfBranchesBeforeLoweringPhi) {
+TEST(ProjectKernel, CastsIntegerIfBranchesBeforeLoweringPhi) {
     const auto& inputType = *TestTypes().MakeStruct({
         {"d", TestTypes().MakeInteger(TIntegerType::I32)},
         {"qty", TestTypes().MakeInteger(TIntegerType::I32)},
@@ -123,7 +123,7 @@ TEST(CompileProject, CastsIntegerIfBranchesBeforeLoweringPhi) {
         NKernel::AnnotateExprType(TestTypes(), exprs[0], inputType, TestAnnotation()),
     };
     auto spec = NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types);
-    auto kernel = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileProject(spec);
+    auto kernel = NTest::CompileProjectKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}), spec);
 
     std::array<int32_t, 3> d = {5, 10, 3};
     std::array<int32_t, 3> qty = {11, 22, 33};
@@ -139,7 +139,7 @@ TEST(CompileProject, CastsIntegerIfBranchesBeforeLoweringPhi) {
     Release(&output);
 }
 
-TEST(CompileProject, RegexpReplaceUsesCompiledQueryHandle) {
+TEST(ProjectKernel, RegexpReplaceUsesCompiledQueryHandle) {
     const auto& inputType = *TestTypes().MakeStruct({
         {"url", TestTypes().Make<TStringType>()},
     });
@@ -155,9 +155,9 @@ TEST(CompileProject, RegexpReplaceUsesCompiledQueryHandle) {
     auto runtime = std::make_shared<TRuntimeContext>();
     auto spec = NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(),
         inputType, exprs, types, runtime.get());
-    auto kernel = TKernelCompiler(TKernelCompilerOptions{
+    auto kernel = NTest::CompileProjectKernel(TKernelCompiler(TKernelCompilerOptions{
         .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .RuntimeContext = runtime,
-    }).CompileProject(spec);
+    }), spec);
 
     const std::array<std::string_view, 3> values = {
         "https://www.example.com/a",
@@ -199,7 +199,7 @@ TEST(CompileProject, RegexpReplaceUsesCompiledQueryHandle) {
     Release(&output);
 }
 
-TEST(CompileProject, PcreUsesExplicitMatchContexts) {
+TEST(ProjectKernel, PcreUsesExplicitMatchContexts) {
     NUtils::TRegex regex("(a)(b)?");
     NUtils::TRegexContext first;
     NUtils::TRegexContext second;
@@ -233,12 +233,12 @@ protected:
             NKernel::AnnotateExprType(TestTypes(), exprs[0], inputType, TestAnnotation())};
         TKernelCompiler compiler({
             .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
-        return compiler.CompileProject(
+        return NTest::CompileProjectKernel(compiler,
             NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types));
     }
 
     static std::vector<int64_t> Words(bool selectedRowsOnly = false, bool nullable = false) {
-        return ProjectStageWords({
+        return NTest::StepWords(TProjectPlanData{
             .Columns = {{.Index = 0}, {.Computed = true, .Index = 0}},
             .ComputedWidths = {8},
             .ComputedIsString = {false},

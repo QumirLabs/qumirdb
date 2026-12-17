@@ -176,19 +176,18 @@ std::vector<std::vector<int64_t>> SelectedRows(TRowSet batch)
     return rows;
 }
 
-// The rows of the batch a project stage kernel makes from plan data and its slot.
-std::vector<std::vector<int64_t>> RunProject(
-    const TGeneratedKernel& kernel, const TProjectPlanData& plan, TRowSet batch)
+const NQumir::NAst::TStructType& RowType(const TOperatorPtr& op)
 {
-    return SelectedRows(NTest::ExecuteStageKernel({.Slot = kernel.Slot}, batch, ProjectStageWords(plan)));
+    return *static_cast<const NQumir::NAst::TStructType*>(op->OutputColumns());
 }
 
-// The rows of the view a filter stage kernel makes from plan data and its slot.
-std::vector<std::vector<int64_t>> RunFilter(
-    const TGeneratedKernel& kernel, const TFilterPlanData& plan, TRowSet batch)
+// The rows of the batch the pipeline of one planned step makes from its plan data.
+template <class TPlanned>
+std::vector<std::vector<int64_t>> RunStep(EPipelineStepKind kind, const TPlanned& planned, TRowSet batch)
 {
-    return SelectedRows(NTest::ExecuteStageKernel(
-        {.Slot = kernel.Slot}, batch, FilterStageWords(plan.KeptInputColumns)));
+    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    const auto kernel = compiler.CompilePipeline({{.Kind = kind, .Spec = &planned.Spec}}).Kernel;
+    return SelectedRows(NTest::ExecuteStageKernel(kernel, batch, NTest::StepWords(planned.Plan)));
 }
 
 } // namespace
@@ -203,14 +202,11 @@ TEST(ProjectE2E, FilterRebuildsFromPlanDataAndSlot) {
     auto filter = TMaybeOp<TFilterOperator>(project.Cast()->Input());
     ASSERT_TRUE(filter);
 
-    std::vector<TGeneratedKernel> kernels;
-    auto built = BuildFilterPlan(TestTypes(), *filter.Cast(),
-        filter.Cast()->Input()->OutputColumns(), {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels});
-    ASSERT_EQ(kernels.size(), 1u);
-    EXPECT_EQ(built.Plan.Kernel, 0u);
-    EXPECT_TRUE(built.Plan.KeptInputColumns);
+    auto planned = PlanFilterStage(
+        TestTypes(), *filter.Cast(), RowType(filter.Cast()->Input()), TestAnnotation(), nullptr);
+    EXPECT_TRUE(planned.Plan.KeptInputColumns);
 
-    EXPECT_EQ(RunFilter(kernels[built.Plan.Kernel], built.Plan, data.Batch()),
+    EXPECT_EQ(RunStep(EPipelineStepKind::Filter, planned, data.Batch()),
         (std::vector<std::vector<int64_t>>{{20}, {30}}));
 }
 
@@ -221,13 +217,11 @@ TEST(ProjectE2E, ProjectRebuildsFromPlanDataAndSlot) {
     auto project = TMaybeOp<TProjectOperator>(root);
     ASSERT_TRUE(project);
 
-    std::vector<TGeneratedKernel> kernels;
-    auto built = BuildProjectPlan(TestTypes(), *project.Cast(),
-        project.Cast()->Input()->OutputColumns(), {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels});
-    ASSERT_EQ(kernels.size(), 1u);
-    EXPECT_EQ(built.Plan.Columns.size(), 2u);
+    auto planned = PlanProjectStage(
+        TestTypes(), *project.Cast(), RowType(project.Cast()->Input()), TestAnnotation(), nullptr, false);
+    EXPECT_EQ(planned.Plan.Columns.size(), 2u);
 
-    EXPECT_EQ(RunProject(kernels[built.Plan.Kernel], built.Plan, data.Batch()),
+    EXPECT_EQ(RunStep(EPipelineStepKind::Project, planned, data.Batch()),
         (std::vector<std::vector<int64_t>>{
         {10, 11}, {20, 23}, {30, 35}, {40, 42}}));
 }
@@ -239,13 +233,11 @@ TEST(ProjectE2E, FilterKeepAllRebuildsFromPlanDataAndSlot) {
     auto filter = TMaybeOp<TFilterOperator>(root);
     ASSERT_TRUE(filter);
 
-    std::vector<TGeneratedKernel> kernels;
-    auto built = BuildFilterPlan(TestTypes(), *filter.Cast(),
-        filter.Cast()->Input()->OutputColumns(), {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels});
-    ASSERT_EQ(kernels.size(), 1u);
-    EXPECT_FALSE(built.Plan.KeptInputColumns);
+    auto planned = PlanFilterStage(
+        TestTypes(), *filter.Cast(), RowType(filter.Cast()->Input()), TestAnnotation(), nullptr);
+    EXPECT_FALSE(planned.Plan.KeptInputColumns);
 
-    EXPECT_EQ(RunFilter(kernels[built.Plan.Kernel], built.Plan, data.Batch()),
+    EXPECT_EQ(RunStep(EPipelineStepKind::Filter, planned, data.Batch()),
         (std::vector<std::vector<int64_t>>{{3, 20}, {5, 30}}));
 }
 
@@ -271,12 +263,12 @@ TEST(ProjectE2E, DictDecodeCopiesOnlyTheSelectedRows) {
         {"k", TestTypes().MakeInteger()},
     });
 
-    std::vector<TGeneratedKernel> kernels;
-    auto decode = BuildDictDecodePlan(TestTypes(), rowType,
-        {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels});
-    ASSERT_EQ(kernels.size(), 1u);
+    auto decode = PlanDictDecodeStage(
+        TestTypes(), *static_cast<const NQumir::NAst::TStructType*>(rowType), TestAnnotation(), nullptr);
     batch = NTest::ExecuteStageKernel(
-        {.Slot = kernels[decode.Plan.Kernel].Slot}, batch, ProjectStageWords(decode.Plan));
+        NTest::CompileProjectKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}),
+            decode.Spec),
+        batch, NTest::StepWords(decode.Plan));
 
     ASSERT_EQ(batch.ColumnCount, 2);
     const auto& strings = batch.Columns[0];
@@ -296,12 +288,10 @@ TEST(ProjectE2E, ProjectWithoutComputedColumnsRebuildsFromPlanData) {
     auto project = TMaybeOp<TProjectOperator>(root);
     ASSERT_TRUE(project);
 
-    std::vector<TGeneratedKernel> kernels;
-    auto built = BuildProjectPlan(TestTypes(), *project.Cast(),
-        project.Cast()->Input()->OutputColumns(),
-        {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels});
+    auto planned = PlanProjectStage(
+        TestTypes(), *project.Cast(), RowType(project.Cast()->Input()), TestAnnotation(), nullptr, false);
 
-    EXPECT_EQ(RunProject(kernels[built.Plan.Kernel], built.Plan, data.Batch()),
+    EXPECT_EQ(RunStep(EPipelineStepKind::Project, planned, data.Batch()),
         (std::vector<std::vector<int64_t>>{{10, 1}, {20, 3}, {30, 5}, {40, 2}}));
 }
 
