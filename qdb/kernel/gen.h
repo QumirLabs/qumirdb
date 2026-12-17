@@ -126,9 +126,10 @@ std::vector<NQumir::NAst::TExprPtr> GenStageEntriesAst(
     std::vector<NQumir::NAst::TExprPtr> slots);
 
 // Builds the entry point of a filter step (kernel/state/pipeline.oz):
-// void filter_entry(rowSet, selection, arena, regexHandles), which writes the
-// mask of the rows of rowSet that pass into selection. A row outside
-// rowSet.Selection (null = every row) gets 0 and its columns are not read.
+// i64 filter_entry(rowSet, selection, arena, regexHandles), which writes the
+// mask of the rows of rowSet that pass into selection and returns their
+// count. A row outside rowSet.Selection (null = every row) gets 0 and its
+// columns are not read.
 // fieldIndices maps each field name to its index in TRowSet.Columns.
 NQumir::NAst::TExprPtr GenFilterKernelAst(
     NQumir::NAst::TTypeFactory& types,

@@ -65,8 +65,6 @@ struct TProjectPlanData {
     std::vector<size_t> ComputedWidths;
     std::vector<bool> ComputedIsString;
     std::vector<bool> ComputedIsNullable;
-    // Evaluate only the selected rows, as dict-decode does: a rejected row copies no bytes.
-    bool SelectedRowsOnly = false;
 
     void Fields(this auto& self, auto& v)
     {
@@ -74,18 +72,15 @@ struct TProjectPlanData {
         v(self.ComputedWidths);
         v(self.ComputedIsString);
         v(self.ComputedIsNullable);
-        v(self.SelectedRowsOnly);
     }
 };
 
-// The words of a project step (kernel/state/pipeline.oz):
-// whether to evaluate only the selected rows, the counts of output and computed
-// columns, per output column its input index or -(computed index + 1), then per
+// The words of a project step (kernel/state/pipeline.oz): the counts of output
+// and computed columns, per output column its input index or -(computed index + 1), then per
 // computed column its width and flags (1 string, 2 nullable).
 inline std::vector<int64_t> ProjectStageWords(const TProjectPlanData& plan)
 {
     std::vector<int64_t> words{
-        plan.SelectedRowsOnly ? 1 : 0,
         static_cast<int64_t>(plan.Columns.size()),
         static_cast<int64_t>(plan.ComputedWidths.size()),
     };

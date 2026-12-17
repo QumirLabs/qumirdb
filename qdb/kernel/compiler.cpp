@@ -271,7 +271,9 @@ constexpr const char* CacheSchemaVersion = "v1";
 // state/pipeline.oz runs filters, projects and an aggregate sink in one kernel; filter.oz and
 // project.oz go; the partial aggregate's pass-through becomes the pipeline's tail;
 // qumirdb.oz gains qdb_observe_step.
-constexpr const char* KernelLibVersion = "97";
+// A project step evaluates only the selected rows; its words lose the selected-only flag,
+// and the filter entry returns the rows it keeps.
+constexpr const char* KernelLibVersion = "98";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
