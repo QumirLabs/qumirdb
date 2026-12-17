@@ -318,6 +318,69 @@ TEST_F(RuntimeFilter, BatchRespectsSelectionAndCountsOnlySelectedRows) {
     }
 }
 
+// The hash buffers of the runtime filter tasks are not zeroed, so the slot of
+// an unselected row holds whatever the allocator left there.
+TEST_F(RuntimeFilter, UnselectedHashSlotsDoNotChangeBuildOrProbe) {
+    const auto keys = Hashes(3000, 31);
+    // Below and above the 8192 selected rows where the Bloom probe vectorizes.
+    for (size_t rows : {size_t{3000}, size_t{40000}}) {
+        auto clean = Hashes(rows, rows);
+        std::vector<uint8_t> selection(rows, 0);
+        for (size_t i = 0; i < rows; ++i) {
+            selection[i] = i % 4 == 1 ? 0 : 0xff;
+            // The build keeps the keys at multiples of 6 only.
+            if (i % 5 == 0) {
+                clean[i] = keys[i * 6 % keys.size()];
+            }
+        }
+        auto dirty = clean;
+        std::mt19937_64 rng(rows);
+        for (size_t i = 0; i < rows; ++i) {
+            if (!selection[i]) {
+                dirty[i] = i % 2 ? 0xDEADBEEFDEADBEEF : rng();
+            }
+        }
+        // Dropped rows carry keys the filter must not learn.
+        auto dirtyBuild = Hashes(rows, rows + 1);
+        auto cleanBuild = dirtyBuild;
+        for (size_t i = 0; i < rows; ++i) {
+            if (i % 3 == 0) {
+                dirtyBuild[i] = keys[i % keys.size()];
+                cleanBuild[i] = keys[i % keys.size()];
+            }
+        }
+        std::vector<uint8_t> buildSelection(rows, 0xff);
+        for (size_t i = 1; i < rows; i += 2) {
+            buildSelection[i] = 0;
+            dirtyBuild[i] = 0xDEADBEEFDEADBEEF;
+            cleanBuild[i] = 0;
+        }
+
+        for (size_t cap : {size_t{1} << 20, size_t{8}}) {
+            auto publish = [&](std::span<const uint64_t> hashes) {
+                auto filter = std::make_unique<TRuntimeFilter>(Context_, cap, /*bloomBytes=*/1 << 16);
+                auto builder = filter->MakeBuilder();
+                builder.Add(hashes, buildSelection);
+                filter->FinishProducer(std::move(builder).TakePartial());
+                return filter;
+            };
+            auto cleanFilter = publish(cleanBuild);
+            auto dirtyFilter = publish(dirtyBuild);
+            ASSERT_EQ(cleanFilter->UsesBloom(), cap == 8) << cap;
+            ASSERT_EQ(dirtyFilter->UsesBloom(), cap == 8) << cap;
+
+            std::vector<uint8_t> expected(rows, 7);
+            std::vector<uint8_t> actual(rows, 7);
+            const size_t kept = ProbeBatch(
+                *cleanFilter, *cleanFilter->CreateProbeState(), clean, expected, selection);
+            ASSERT_EQ(ProbeBatch(*dirtyFilter, *dirtyFilter->CreateProbeState(), dirty,
+                actual, selection), kept) << cap << " " << rows;
+            ASSERT_EQ(Flags(actual), Flags(expected)) << cap << " " << rows;
+            ASSERT_GT(kept, 0u);
+        }
+    }
+}
+
 TEST_F(RuntimeFilter, WeakBloomPausesAndRechecks) {
     TRuntimeFilter filter(Context_, /*maxKeys=*/8, /*bloomBytes=*/512);
     auto keys = Hashes(200, 31);
