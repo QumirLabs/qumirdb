@@ -314,8 +314,9 @@ struct TPartialGroup {
 // rows through once its reduction is low; every mode must merge to the same
 // groups as a plain partial.
 TEST(AggregateE2E, PartialAggregateModesAgree) {
-    constexpr int64_t RowsPerSource = 40;
-    constexpr int64_t RowsPerBatch = 20;
+    // A batch longer than the longest window (8192 rows): pass-through starts mid-batch.
+    constexpr int64_t RowsPerSource = 40000;
+    constexpr int64_t RowsPerBatch = 20000;
     struct TSourceData {
         std::vector<int64_t> Keys;
         // One string buffer and offset array per batch.

@@ -595,6 +595,48 @@
       (field_assign (index view 0) Private (cast 0 <ptr i64>))
       (field_assign (index view 0) RefCount 1)))
 
+  ;; A batch that leaves the task starts its string offsets at 0 (TColumn): the
+  ;; rows of a batch past its first get offsets of their own.
+  (fun qdb_pipeline_rebase_strings ((var view <ptr TRowSet>) (var owned <ptr OwnedBuffers>))
+    (block
+      (var rows = (field (index view 0) RowCount))
+      (var columns = (field (index view 0) Columns))
+      (var count = (field (index view 0) ColumnCount))
+      (var c = 0)
+      (while (< c count)
+        (block
+          (var column = (index columns c))
+          (var width = (cast (field column OffsetWidth) i64))
+          (if (== width 4)
+            (block
+              (var offsets32 = (cast (field column Offsets) <ptr i32>))
+              (var base32 = (index offsets32 0))
+              (if (!= base32 (: 0 i32))
+                (block
+                  (var rebased32 = (cast (call qdb_pipeline_alloc (* (+ rows 1) 4) owned) <ptr i32>))
+                  (var r32 = 0)
+                  (while (<= r32 rows)
+                    (block
+                      (= rebased32 [r32] (- (index offsets32 r32) base32))
+                      (= r32 (+ r32 1))))
+                  (field_assign column Offsets (cast rebased32 <ptr i64>))
+                  (= columns [c] column)))))
+          (if (== width 8)
+            (block
+              (var offsets = (field column Offsets))
+              (var base = (index offsets 0))
+              (if (!= base 0)
+                (block
+                  (var rebased = (cast (call qdb_pipeline_alloc (* (+ rows 1) 8) owned) <ptr i64>))
+                  (var r = 0)
+                  (while (<= r rows)
+                    (block
+                      (= rebased [r] (- (index offsets r) base))
+                      (= r (+ r 1))))
+                  (field_assign column Offsets rebased)
+                  (= columns [c] column)))))
+          (= c (+ c 1))))))
+
   (fun qdb_pipeline_passing ((var state PipelineState)) -> bool
     (block
       (if (== (cast (field state SinkPassing) i64) 0)
@@ -632,6 +674,8 @@
       (call qdb_pipeline_run (field state Steps) (field state StepCount) view owned 0 #t)
       (if (call qdb_pipeline_passing state)
         (block (call qdb_pipeline_run (field state Tail) (field state TailCount) view owned 0 #f)))
+      (if (> start 0)
+        (block (call qdb_pipeline_rebase_strings view owned)))
       (call qdb_rowset_from_view output (index view 0) owned (index batch 0))
       (if (== (cast batch i64) (cast (field state Kept) i64))
         (block

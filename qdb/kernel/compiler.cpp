@@ -276,7 +276,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // and the filter entry returns the rows it keeps.
 // The project step leaves the slots of dropped rows unset instead of zeroed.
 // aht_init takes the empty key of an aggregate without keys.
-constexpr const char* KernelLibVersion = "100";
+// A pipeline rebases the string offsets of the rows it hands through mid-batch.
+constexpr const char* KernelLibVersion = "101";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
