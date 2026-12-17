@@ -6,6 +6,7 @@
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/kernel/compiler.h>
+#include <qdb/kernel/execution_context.h>
 #include <qdb/kernel/finalize.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
@@ -113,6 +114,24 @@ void ExpectSamePartial(const TRuntimeFilterPartial& actual, const TRuntimeFilter
     EXPECT_EQ(actual.BuildRows, expected.BuildRows);
 }
 
+// The hash the join gives a NOT NULL BIGINT key 0. The struct hash of the key
+// adds 0x9e3779b97f4a7c15 to the field hash, so it is not 0.
+uint64_t JoinHashOfKeyZero() {
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
+    auto& types = TestTypes();
+    const auto& leftType = *types.MakeStruct({{"lk", types.MakeInteger(NQumir::NAst::TIntegerType::I64)}});
+    const auto& rightType = *types.MakeStruct({{"rk", types.MakeInteger(NQumir::NAst::TIntegerType::I64)}});
+    auto kernels = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()})
+        .CompileJoinHash(NKernel::BuildJoinKernelSpec(types, leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner));
+    int64_t key = 0;
+    TColumn column{.Data = reinterpret_cast<char*>(&key)};
+    TRowSet batch{.Columns = &column, .ColumnCount = 1, .RowCount = 1, .RefCount = 1};
+    uint64_t hash = 0;
+    EXPECT_TRUE(kernels.Right(&batch, &hash));
+    return hash;
+}
+
 class RuntimeFilter : public NTest::TRuntimeFilterTest {
 protected:
     // A lane with a Bloom filter of its own.
@@ -185,6 +204,27 @@ TEST_F(RuntimeFilter, HandlesZeroHash) {
     }
 }
 
+// Key 0 takes six bits like any key, so filters without it reject it about as
+// often as a random hash.
+TEST_F(RuntimeFilter, RejectsKeyZeroLikeAnyKey) {
+    const uint64_t zero = JoinHashOfKeyZero();
+    size_t distinctPassed = 0;
+    size_t bloomPassed = 0;
+    for (uint64_t build = 0; build < 300; ++build) {
+        const auto keys = Hashes(1000, build + 1000);
+        TRuntimeFilter distinct(Context_);
+        PublishKeys(distinct, keys);
+        distinctPassed += RuntimeFilterMayContain(distinct, zero);
+        TRuntimeFilter bloom(Context_, /*maxKeys=*/8, /*bloomBytes=*/2048);
+        PublishKeys(bloom, keys);
+        ASSERT_TRUE(bloom.UsesBloom());
+        bloomPassed += RuntimeFilterMayContain(bloom, zero);
+    }
+    // A random hash passes about 0.04% and 0.4% of these filters.
+    EXPECT_LE(distinctPassed, 2u);
+    EXPECT_LE(bloomPassed, 6u);
+}
+
 TEST_F(RuntimeFilter, RegistersProbeStatesFromConcurrentLanes) {
     TRuntimeFilter filter(Context_);
     constexpr size_t Lanes = 16;
@@ -216,7 +256,7 @@ TEST_F(RuntimeFilter, DistinctKeyFilterKeepsTheKeySet) {
     for (size_t count : {size_t{0}, size_t{1}, size_t{8}, size_t{200}, size_t{4096}, size_t{5000}}) {
         auto keys = Hashes(count, count + 21);
         const std::unordered_set<uint64_t> expected(keys.begin(), keys.end());
-        auto probes = Hashes(10000, count + 22);
+        auto probes = Hashes(100000, count + 22);
         probes.insert(probes.end(), keys.begin(), keys.end());
         probes.push_back(0);
 
