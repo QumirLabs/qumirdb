@@ -269,7 +269,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // state/row_join.oz drives the row join.
 // qdb_sv_sv_eq compares the sizes before the bytes.
 // Row join build rows own their strings in the owned arena; row_join.oz keeps no build batch.
-constexpr const char* KernelLibVersion = "97";
+// qumirdb.oz gains qdb_dict_entry, qdb_dict_size, qdb_dict_byte and qdb_dict_test.
+constexpr const char* KernelLibVersion = "98";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -2214,7 +2215,7 @@ TGeneratedKernel TKernelCompiler::CompileFilter(
 
     auto kernelAst = NKernel::BuildFilterProgramAst(
         types, ClonePredicate(predicate), *inputType.Cast(), fieldIndices, columnType,
-        rowSetType, stringViewType);
+        rowSetType, stringViewType, spec.DictTables);
     if (!kernelAst) {
         throw NQumir::TError(
             "CompileFilter: " + kernelAst.error().ToString());
@@ -2278,7 +2279,7 @@ NQumir::NAst::TExprPtr TKernelCompiler::BuildProjectProgram(
 
     auto kernelAst = NKernel::GenProjectKernelAst(
         types, std::move(cloned), computedTypes, *inputType.Cast(), fieldIndices,
-        columnType, rowSetType, stringViewType);
+        columnType, rowSetType, stringViewType, spec.DictTables);
 
     if (Diagnostics_) {
         NKernel::PrintKernelSpec(*Diagnostics_, spec);

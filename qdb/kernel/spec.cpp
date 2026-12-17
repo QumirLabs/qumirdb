@@ -160,8 +160,9 @@ TOperatorKernelSpec BuildFilterKernelSpec(
     TRuntimeContext* runtimeContext)
 {
     // Make NULL propagation explicit right before compilation (never in logical planning).
+    std::vector<TDictTable> tables;
     auto expanded = NKernel::ExpandKernelPredicate(
-        types, predicate, inputType, annotation).first;
+        types, predicate, inputType, annotation, &tables).first;
     expanded = LowerRegexExpression(
         types, expanded, runtimeContext ? &runtimeContext->Regexes : nullptr);
     const auto refs = FindUnboundVars(expanded);
@@ -190,6 +191,7 @@ TOperatorKernelSpec BuildFilterKernelSpec(
             {.Name = "filter_execute", .Abi = "i64(ptr u8, i64, ptr TRowSet, ref TRowSet)"},
         },
         .SourceModules = {"qumirdb"},
+        .DictTables = std::move(tables),
     };
 }
 
@@ -209,9 +211,10 @@ TOperatorKernelSpec BuildProjectKernelSpec(
 
     std::vector<NQumir::NAst::TExprPtr> expanded;
     expanded.reserve(computedExprs.size());
+    std::vector<TDictTable> tables;
     for (const auto& expr : computedExprs) {
         auto kernelExpr = NKernel::ExpandKernelValue(
-            types, expr, inputType, annotation).first;
+            types, expr, inputType, annotation, &tables).first;
         expanded.push_back(LowerRegexExpression(
             types, kernelExpr, runtimeContext ? &runtimeContext->Regexes : nullptr));
     }
@@ -246,6 +249,7 @@ TOperatorKernelSpec BuildProjectKernelSpec(
             {.Name = "project_execute", .Abi = "i64(ptr u8, i64, ptr TRowSet, ref TRowSet)"},
         },
         .SourceModules = {"qumirdb"},
+        .DictTables = std::move(tables),
     };
 }
 

@@ -2,6 +2,7 @@
 #include <qdb/kernel/builder.h>
 #include <qdb/kernel/column_value.h>
 #include <qdb/io/io.h>
+#include <qdb/plan/clone_expr.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/date.h>
@@ -1031,6 +1032,46 @@ std::vector<NQumir::NAst::TExprPtr> GenStageEntriesAst(
     return entries;
 }
 
+namespace {
+
+// Fills each dictionary table with its predicate over every entry of the batch
+// dictionary of its column (#790), in the call's arena: a row then reads one byte by
+// its code. The cost is the dictionary's size, which the scan bounds by its chunk.
+std::vector<NQumir::NAst::TExprPtr> DictTablesPrologue(
+    NQumir::NAst::TTypeFactory& types,
+    const std::vector<TDictTable>& tables,
+    const std::unordered_map<std::string, int32_t>& fieldIndices)
+{
+    using namespace NQumir::NAst;
+    using namespace NQumir::NAst::NLiterals;
+    auto i64Type = types.MakeInteger();
+    auto u8Type = types.MakeInteger(TIntegerType::U8);
+    std::vector<TExprPtr> stmts;
+    for (const auto& table : tables) {
+        auto dictionary = [&]() {
+            return NOz::Field(ColumnBindingName(fieldIndices.at(table.Column)), "Dictionary");
+        };
+        const auto size = table.Name + "size";
+        const auto entry = table.Name + "at";
+        stmts.push_back(NOz::Var(size, i64Type));
+        stmts.push_back(NOz::Assign(size, NOz::Call("qdb_dict_size", {dictionary()})));
+        stmts.push_back(NOz::Var(table.Name, types.MakePointer(u8Type)));
+        stmts.push_back(NOz::Assign(table.Name,
+            NOz::Call("qdb_string_arena_alloc", {NOz::Ident("__arena__"), NOz::Ident(size)})));
+        stmts.push_back(NOz::Var(entry, i64Type));
+        stmts.push_back(NOz::Assign(entry, NOz::Int(types, 0)));
+        stmts.push_back(NOz::While(NOz::Bin("<"_op, NOz::Ident(entry), NOz::Ident(size)), NOz::Block({
+            NOz::Var(table.Entry, QumirDbNamedType(types, "StringView")),
+            NOz::Assign(table.Entry, NOz::Call("qdb_dict_entry", {dictionary(), NOz::Ident(entry)})),
+            NOz::ArrayAssign(table.Name, NOz::Ident(entry), NOz::Cast(CloneExpr(table.Predicate), u8Type)),
+            NOz::Assign(entry, NOz::Add(NOz::Ident(entry), NOz::Int(types, 1))),
+        })));
+    }
+    return stmts;
+}
+
+} // namespace
+
 // Kernel takes (ref TRowSet) directly. Column data pointers are extracted via
 // TRowSet.Columns[colIdx].Data with a two-step cast: <ptr i8> -> i64 -> <ptr T>.
 NQumir::NAst::TExprPtr GenFilterKernelAst(
@@ -1040,7 +1081,8 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     const std::unordered_map<std::string, int32_t>& fieldIndices,
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
-    NQumir::NAst::TTypePtr stringViewType)
+    NQumir::NAst::TTypePtr stringViewType,
+    const std::vector<TDictTable>& tables)
 {
     using namespace NQumir::NAst;
     using namespace NQumir::NAst::NLiterals;
@@ -1147,6 +1189,9 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
             NQumir::MakeIntrusive<TIdentExpr>(loc, "i"),
             NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t(1), types)));
 
+    for (auto& stmt : DictTablesPrologue(types, tables, fieldIndices)) {
+        bodyStmts.push_back(std::move(stmt));
+    }
     bodyStmts.push_back(varI);
     bodyStmts.push_back(initI);
     loopSetup.push_back(std::move(writeSel));
@@ -1185,7 +1230,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     bodyStmts.push_back(NQumir::MakeIntrusive<TWhileStmtExpr>(loc, cond,
         NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(loopBody))));
 
-    if (referenced.contains("__arena__")) {
+    if (referenced.contains("__arena__") || !tables.empty()) {
         bodyStmts.push_back(NOz::Call("qdb_string_arena_reset", {NOz::Ident("__arena__")}));
     }
 
@@ -1540,7 +1585,8 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
     const std::unordered_map<std::string, int32_t>& fieldIndices,
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
-    NQumir::NAst::TTypePtr stringViewType)
+    NQumir::NAst::TTypePtr stringViewType,
+    const std::vector<TDictTable>& tables)
 {
     using namespace NQumir::NAst;
     using namespace NQumir::NAst::NLiterals;
@@ -1692,6 +1738,9 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
         }
     }
 
+    for (auto& stmt : DictTablesPrologue(types, tables, fieldIndices)) {
+        bodyStmts.push_back(std::move(stmt));
+    }
     bodyStmts.push_back(var("i", i64Type));
     bodyStmts.push_back(assign("i", numI64(0)));
     size_t outputIndex = 0;

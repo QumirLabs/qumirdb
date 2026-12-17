@@ -1,5 +1,6 @@
 #pragma once
 
+#include <qdb/kernel/annotate_type.h>
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/sort.h>
@@ -77,6 +78,8 @@ struct TOperatorKernelSpec {
     EJoinType JoinType = EJoinType::Inner;
     std::vector<TKernelEntrypointSpec> Entrypoints;
     std::vector<std::string> SourceModules;
+    // The dictionary tables that Expressions of a filter or project read.
+    std::vector<TDictTable> DictTables;
 
     // Per input, indexed like InputSchemas. Set by the caller (plan_lowerer.cpp)
     // for an input that comes straight from a hash shuffle keyed on the same

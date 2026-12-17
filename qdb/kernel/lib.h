@@ -75,7 +75,8 @@ BuildFilterProgramAst(
     const std::unordered_map<std::string, int32_t>& fieldIndices,
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
-    NQumir::NAst::TTypePtr stringViewType);
+    NQumir::NAst::TTypePtr stringViewType,
+    const std::vector<TDictTable>& tables);
 
 // One program with aggregate update/finalize entries sharing a single copy of
 // the type decls and libraries. Internal measure/finalize helpers stay in the
