@@ -1029,6 +1029,7 @@ TStageTypes StageTypes(NQumir::NAst::TTypeFactory& types)
 }
 
 // Operators and runtime functions that cannot fail on any input, NULL included (#1064).
+// An eager conjunct runs for every row, so only cheap functions belong here (no IN-list search).
 constexpr std::array TotalOperators{
     NQumir::NAst::TOperator("=="), NQumir::NAst::TOperator("!="), NQumir::NAst::TOperator("<"),
     NQumir::NAst::TOperator("<="), NQumir::NAst::TOperator(">"), NQumir::NAst::TOperator(">="),
@@ -1037,7 +1038,7 @@ constexpr std::array TotalOperators{
     NQumir::NAst::TOperator("*"), NQumir::NAst::TOperator("!"),
 };
 const std::unordered_set<std::string_view> TotalFunctions{
-    "qdb_sql_null", "qdb_is_null", "qdb_bool_to_i64", "qdb_in_sorted_i64", "qdb_in_sorted_f64",
+    "qdb_sql_null", "qdb_is_null", "qdb_bool_to_i64",
     "qdb_decimal64_scale_up", "qdb_decimal64_narrow", "qdb_decimal_scale_up",
     "qdb_decimal_from_unscaled", "qdb_decimal_wide", "qdb_decimal_neg", "qdb_decimal_mul",
     "qdb_decimal_mul_i64", "qdb_decimal_eq", "qdb_decimal_ne", "qdb_decimal_lt",
@@ -1060,15 +1061,6 @@ bool IsTotalCastTarget(const NQumir::NAst::TTypePtr& type)
         integer.Cast()->Width == TIntegerType::I128);
 }
 
-// The constant table of an IN list: the one string a total expression may hold, so no
-// operator overload on a string (such as i32 <op> StringView, which raises) is reached.
-bool IsInListTable(const NQumir::NAst::TExprPtr& expr)
-{
-    using namespace NQumir::NAst;
-    auto bitcast = TMaybeNode<TBitcastExpr>(expr);
-    return bitcast && TMaybeNode<TStringLiteralExpr>(bitcast.Cast()->Operand);
-}
-
 // Whether `expr` cannot fail on any input: values, local bindings, TotalOperators,
 // TotalFunctions, total casts, and / or % by a literal other than 0 and -1 (no MIN / -1).
 bool IsTotal(const NQumir::NAst::TExprPtr& expr)
@@ -1080,9 +1072,8 @@ bool IsTotal(const NQumir::NAst::TExprPtr& expr)
         if (!callee || !TotalFunctions.contains(callee.Cast()->Name)) {
             return false;
         }
-        const bool inList = callee.Cast()->Name.starts_with("qdb_in_sorted_");
-        return std::ranges::all_of(call.Cast()->Args(), [inList](const TExprPtr& arg) {
-            return (inList && IsInListTable(arg)) || IsTotal(arg);
+        return std::ranges::all_of(call.Cast()->Args(), [](const TExprPtr& arg) {
+            return IsTotal(arg);
         });
     }
     bool total = TMaybeNode<TIdentExpr>(expr) || TMaybeNode<TNumberExpr>(expr) ||
