@@ -2215,7 +2215,6 @@ NQumir::NAst::TExprPtr TKernelCompiler::BuildFilterProgram(
         throw std::logic_error("filter kernel input must have TStructType");
     }
     const auto& fields = inputType.Cast()->Fields;
-    const auto& predicate = spec.Expressions[0];
 
     std::unordered_map<std::string, int32_t> fieldIndices;
     for (int32_t i = 0; i < static_cast<int32_t>(fields.size()); ++i) {
@@ -2226,8 +2225,13 @@ NQumir::NAst::TExprPtr TKernelCompiler::BuildFilterProgram(
     auto rowSetType = QumirDbNamedType(types, "TRowSet");
     auto stringViewType = QumirDbNamedType(types, "StringView");
 
+    std::vector<TExprPtr> conjuncts;
+    conjuncts.reserve(spec.Expressions.size());
+    for (const auto& conjunct : spec.Expressions) {
+        conjuncts.push_back(ClonePredicate(conjunct));
+    }
     auto kernelAst = NKernel::BuildFilterProgramAst(
-        types, ClonePredicate(predicate), *inputType.Cast(), fieldIndices, columnType,
+        types, std::move(conjuncts), *inputType.Cast(), fieldIndices, columnType,
         rowSetType, stringViewType, spec.DictTables);
     if (!kernelAst) {
         throw NQumir::TError(

@@ -1,0 +1,4 @@
+sort [id asc]
+└─ project (id)
+   └─ filter (&& (&& (> |t.v| (- 10)) (|| (!= |t.n| 5) (> |t.v| 0))) (|| (call qdb_is_null |t.n|) (< (call abs |t.v|) |t.n|)))
+      └─ source t AS t row-groups (&& (&& (|| (!= |t.n| 5) (> |t.v| 0)) (|| (call qdb_is_null |t.n|) (< (call abs |t.v|) |t.n|))) (> |t.v| (- 10)))

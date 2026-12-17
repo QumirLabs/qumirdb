@@ -4,6 +4,7 @@
 #include <qdb/kernel/gen.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/plan/clone_expr.h>
+#include <qdb/plan/passes/flatten_conjuncts.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/types/dict_string.h>
 
@@ -160,12 +161,18 @@ TOperatorKernelSpec BuildFilterKernelSpec(
     TRuntimeContext* runtimeContext)
 {
     // Make NULL propagation explicit right before compilation (never in logical planning).
+    // A row passes when every conjunct is TRUE, so each is expanded on its own and the AND
+    // between them needs no three-valued logic (GenFilterKernelAst).
     std::vector<TDictTable> tables;
-    auto expanded = NKernel::ExpandKernelPredicate(
-        types, predicate, inputType, annotation, &tables).first;
-    expanded = LowerRegexExpression(
-        types, expanded, runtimeContext ? &runtimeContext->Regexes : nullptr);
-    const auto refs = FindUnboundVars(expanded);
+    std::vector<NQumir::NAst::TExprPtr> conjuncts;
+    FlattenConjuncts(predicate, conjuncts);
+    std::unordered_set<std::string> refs;
+    for (auto& conjunct : conjuncts) {
+        conjunct = LowerRegexExpression(types,
+            NKernel::ExpandKernelPredicate(types, conjunct, inputType, annotation, &tables).first,
+            runtimeContext ? &runtimeContext->Regexes : nullptr);
+        refs.merge(FindUnboundVars(conjunct));
+    }
 
     std::vector<TKernelColumnRef> referenced;
     for (int32_t i = 0; i < static_cast<int32_t>(inputType.Fields.size()); ++i) {
@@ -185,7 +192,7 @@ TOperatorKernelSpec BuildFilterKernelSpec(
         .InputSchemas = {types.MakeStruct(std::vector(inputType.Fields))},
         .OutputSchema = types.MakeStruct(std::vector(inputType.Fields)),
         .ReferencedColumns = std::move(referenced),
-        .Expressions = {expanded},
+        .Expressions = std::move(conjuncts),
         .Entrypoints = {
             {.Name = "filter_entry", .Abi = "i64(ref TRowSet, ptr u8, ptr i8, ptr ptr i8, ptr ptr u8)"},
         },

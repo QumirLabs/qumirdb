@@ -16,6 +16,7 @@
 #include <qumir/location.h>
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -1027,6 +1028,105 @@ TStageTypes StageTypes(NQumir::NAst::TTypeFactory& types)
     };
 }
 
+// Operators and runtime functions that cannot fail on any input, NULL included (#1064).
+constexpr std::array TotalOperators{
+    NQumir::NAst::TOperator("=="), NQumir::NAst::TOperator("!="), NQumir::NAst::TOperator("<"),
+    NQumir::NAst::TOperator("<="), NQumir::NAst::TOperator(">"), NQumir::NAst::TOperator(">="),
+    NQumir::NAst::TOperator("&&"), NQumir::NAst::TOperator("||"), NQumir::NAst::TOperator("&"),
+    NQumir::NAst::TOperator("|"), NQumir::NAst::TOperator("+"), NQumir::NAst::TOperator("-"),
+    NQumir::NAst::TOperator("*"), NQumir::NAst::TOperator("!"),
+};
+const std::unordered_set<std::string_view> TotalFunctions{
+    "qdb_sql_null", "qdb_is_null", "qdb_bool_to_i64", "qdb_in_sorted_i64", "qdb_in_sorted_f64",
+    "qdb_decimal64_scale_up", "qdb_decimal64_narrow", "qdb_decimal_scale_up",
+    "qdb_decimal_from_unscaled", "qdb_decimal_wide", "qdb_decimal_neg", "qdb_decimal_mul",
+    "qdb_decimal_mul_i64", "qdb_decimal_eq", "qdb_decimal_ne", "qdb_decimal_lt",
+    "qdb_decimal_le", "qdb_decimal_gt", "qdb_decimal_ge",
+};
+
+// A cast is total into a float, a bool, i64 or i128 (Qumir defines float -> i64 for every
+// value), or a Nullable; a float into a narrower integer has no defined result.
+bool IsTotalCastTarget(const NQumir::NAst::TTypePtr& type)
+{
+    using namespace NQumir::NAst;
+    if (TMaybeType<TFloatType>(type) || TMaybeType<TBoolType>(type) || IsNullableType(type)) {
+        return true;
+    }
+    auto integer = TMaybeType<TIntegerType>(type);
+    return integer && (integer.Cast()->Width == TIntegerType::I64 ||
+        integer.Cast()->Width == TIntegerType::I128);
+}
+
+// Whether `expr` cannot fail on any input: values, local bindings, TotalOperators,
+// TotalFunctions, total casts, and / or % by a literal other than 0 and -1 (no MIN / -1).
+bool IsTotal(const NQumir::NAst::TExprPtr& expr)
+{
+    using namespace NQumir::NAst;
+    using namespace NQumir::NAst::NLiterals;
+    bool total = TMaybeNode<TIdentExpr>(expr) || TMaybeNode<TNumberExpr>(expr) ||
+        TMaybeNode<TStringLiteralExpr>(expr) || TMaybeNode<TBlockExpr>(expr) ||
+        TMaybeNode<TVarStmt>(expr) || TMaybeNode<TIfExpr>(expr) ||
+        TMaybeNode<TFieldAccessExpr>(expr) || TMaybeNode<TStructConstructExpr>(expr);
+    if (auto binary = TMaybeNode<TBinaryExpr>(expr)) {
+        const auto op = binary.Cast()->Operator;
+        if (op == "/"_op || op == "%"_op) {
+            auto divisor = TMaybeNode<TNumberExpr>(binary.Cast()->Right());
+            total = divisor && (divisor.Cast()->IsFloat()
+                ? divisor.Cast()->FloatValue != 0.0
+                : divisor.Cast()->IntValue != 0 && divisor.Cast()->IntValue != -1);
+        } else {
+            total = std::ranges::find(TotalOperators, op) != TotalOperators.end();
+        }
+    } else if (auto unary = TMaybeNode<TUnaryExpr>(expr)) {
+        total = std::ranges::find(TotalOperators, unary.Cast()->Operator) != TotalOperators.end();
+    } else if (auto cast = TMaybeNode<TCastExpr>(expr)) {
+        total = IsTotalCastTarget(cast.Cast()->Type);
+    } else if (auto call = TMaybeNode<TCallExpr>(expr)) {
+        auto callee = TMaybeNode<TIdentExpr>(call.Cast()->Callee());
+        total = callee && TotalFunctions.contains(callee.Cast()->Name);
+    }
+    return total && std::ranges::all_of(expr->Children(), [](const TExprPtr& child) {
+        return !child || IsTotal(child);
+    });
+}
+
+// Whether the filter may compute `conjunct` for every row its input selects, whatever the
+// other conjuncts decide: it is total and reads only fixed-width columns. A string conjunct
+// stays lazy for its byte loads and cost, not for a semantic reason.
+bool IsEagerConjunct(
+    const NQumir::NAst::TExprPtr& conjunct,
+    const NQumir::NAst::TStructType& inputType)
+{
+    const auto reads = FindUnboundVars(conjunct);
+    for (const auto& [name, type] : inputType.Fields) {
+        if (reads.contains(name) && FixedValueWidth(type) == 0) {
+            return false;
+        }
+    }
+    return IsTotal(conjunct);
+}
+
+// `&&` and `||` as `&` and `|` of bytes, for an eager conjunct: the loop vectorizes only
+// when its body has no branches (#1064).
+void EvaluateLogicEagerly(NQumir::NAst::TTypeFactory& types, NQumir::NAst::TExprPtr& expr)
+{
+    using namespace NQumir::NAst;
+    using namespace NQumir::NAst::NLiterals;
+    for (auto& child : expr->MutableChildren()) {
+        if (child) {
+            EvaluateLogicEagerly(types, child);
+        }
+    }
+    auto binary = TMaybeNode<TBinaryExpr>(expr);
+    if (!binary || (binary.Cast()->Operator != "&&"_op && binary.Cast()->Operator != "||"_op)) {
+        return;
+    }
+    const auto u8 = types.MakeInteger(TIntegerType::U8);
+    auto bytes = NOz::Bin(binary.Cast()->Operator == "&&"_op ? "&"_op : "|"_op,
+        NOz::Cast(binary.Cast()->Left(), u8), NOz::Cast(binary.Cast()->Right(), u8));
+    expr = NOz::Bin("!="_op, std::move(bytes), NOz::TypedInt(types, 0, u8));
+}
+
 } // namespace
 
 std::vector<NQumir::NAst::TExprPtr> GenStageEntriesAst(
@@ -1170,7 +1270,7 @@ NQumir::NAst::TExprPtr GenDictTablesAst(
 // TRowSet.Columns[colIdx].Data with a two-step cast: <ptr i8> -> i64 -> <ptr T>.
 NQumir::NAst::TExprPtr GenFilterKernelAst(
     NQumir::NAst::TTypeFactory& types,
-    NQumir::NAst::TExprPtr predicate,
+    std::vector<NQumir::NAst::TExprPtr> conjuncts,
     const NQumir::NAst::TStructType& inputType,
     const std::unordered_map<std::string, int32_t>& fieldIndices,
     NQumir::NAst::TTypePtr columnType,
@@ -1186,7 +1286,12 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     // TFilterOperator::ComputeReferencedColumns (FindUnboundVars over the
     // predicate). Skipping unread columns avoids wasted work and, for string
     // columns, a dead StringView build the wasm -O3 backend miscompiles.
-    const auto referenced = FindUnboundVars(predicate);
+    std::unordered_set<std::string> referenced;
+    std::vector<bool> eager;
+    for (const auto& conjunct : conjuncts) {
+        referenced.merge(FindUnboundVars(conjunct));
+        eager.push_back(IsEagerConjunct(conjunct, inputType));
+    }
 
     std::unordered_map<std::string, std::string> values;
     for (const auto& [name, type] : inputType.Fields) {
@@ -1194,7 +1299,9 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
         values.emplace(name, valueName);
     }
 
-    BindColumnRefs(types, predicate, values);
+    for (auto& conjunct : conjuncts) {
+        BindColumnRefs(types, conjunct, values);
+    }
 
     const auto stage = StageTypes(types);
 
@@ -1253,24 +1360,44 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
         }
     }
 
-    TExprPtr selected;
-    if (!HasNullableBoolCast(predicate) &&
-        (validityNames.empty() || !UsesNullableValue(predicate, validityNames)))
-    {
-        // No nullable column referenced: ordinary bool predicate (unchanged path).
-        selected = std::move(predicate);
-    } else {
-        // The predicate evaluates through the .oz nullable operators to Nullable[bool]
-        // (or plain bool); qdb_is_true selects iff it is TRUE (NULL is not TRUE).
-        selected = NQumir::MakeIntrusive<TCallExpr>(loc,
-            NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_is_true"),
-            std::vector<TExprPtr>{std::move(predicate)});
+    // The eager conjuncts first, all computed and combined with `&` into the mask byte;
+    // then the others, each in its short-circuit position after them.
+    const auto u8Type = types.MakeInteger(TIntegerType::U8);
+    TExprPtr mask;
+    std::vector<TExprPtr> lazy;
+    for (size_t k = 0; k < conjuncts.size(); ++k) {
+        auto& conjunct = conjuncts[k];
+        if (eager[k]) {
+            EvaluateLogicEagerly(types, conjunct);
+        }
+        if (HasNullableBoolCast(conjunct) ||
+            (!validityNames.empty() && UsesNullableValue(conjunct, validityNames)))
+        {
+            // A conjunct over nullable values is Nullable[bool] (or plain bool), and
+            // qdb_is_true takes it as TRUE only (NULL is not TRUE).
+            conjunct = NOz::Call("qdb_is_true", {std::move(conjunct)});
+        }
+        if (!eager[k]) {
+            lazy.push_back(std::move(conjunct));
+            continue;
+        }
+        auto byte = NOz::Cast(std::move(conjunct), u8Type);
+        mask = mask ? NOz::Bin("&"_op, std::move(mask), std::move(byte)) : std::move(byte);
     }
-    auto castedPred = NQumir::MakeIntrusive<TCastExpr>(loc, std::move(selected),
-        types.MakeInteger(TIntegerType::U8));
+    if (!lazy.empty()) {
+        TExprPtr passes = mask
+            ? NOz::Bin("!="_op, std::move(mask), NOz::TypedInt(types, 0, u8Type))
+            : nullptr;
+        for (auto& conjunct : lazy) {
+            passes = passes
+                ? NOz::Bin("&&"_op, std::move(passes), std::move(conjunct))
+                : std::move(conjunct);
+        }
+        mask = NOz::Cast(std::move(passes), u8Type);
+    }
     auto writeSel = NQumir::MakeIntrusive<TArrayAssignExpr>(loc, "selection",
         std::vector<TExprPtr>{NQumir::MakeIntrusive<TIdentExpr>(loc, "i")},
-        castedPred);
+        std::move(mask));
     for (auto& stmt : DictTablesRead(types, tables)) {
         bodyStmts.push_back(std::move(stmt));
     }
