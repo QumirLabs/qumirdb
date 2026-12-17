@@ -749,6 +749,10 @@ void TParquetSource::SelectColumns() {
             if (dictionary != DictionaryColumns_.end()) {
                 throw std::logic_error("parquet scan: '" + name + "' cannot be read as dictionary codes");
             }
+            // The schema types the column as DECIMAL: NULLs would be wrong answers.
+            if (File_->FileSchema->field(field)->type()->id() == arrow::Type::DECIMAL128) {
+                throw NQumir::TError("parquet column '" + name + "' stores its DECIMAL in an unsupported layout");
+            }
             // A column of a type qdb has no type for comes without values.
             continue;
         }

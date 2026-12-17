@@ -16,6 +16,7 @@
 #include <qdb/plan/types/nullable.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -914,6 +915,31 @@ TEST(IOTest, ScanDecimalColumnsInTheirStorage) {
 // read through many pages, page-sized and chunk-sized reads, and row groups in one batch.
 // Fixed-length values are sign-extended to their length, BYTE_ARRAY values come in minimal,
 // sign-padded and empty (zero) forms. A dictionary chunk has several pages and falls back to PLAIN.
+// A DECIMAL in a FIXED_LEN_BYTE_ARRAY wider than the 16 bytes of its storage is refused by
+// name, not read as NULLs.
+TEST(IOTest, ScanRefusesADecimalWiderThanItsStorage) {
+    const std::string path = "/tmp/test_io_qdb_wide_decimal.parquet";
+    {
+        using parquet::schema::GroupNode;
+        using parquet::schema::PrimitiveNode;
+        auto node = PrimitiveNode::Make("d", parquet::Repetition::REQUIRED,
+            parquet::LogicalType::Decimal(20, 2), parquet::Type::FIXED_LEN_BYTE_ARRAY, 17);
+        auto schema = std::static_pointer_cast<GroupNode>(
+            GroupNode::Make("schema", parquet::Repetition::REQUIRED, {node}));
+        auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+        auto writer = parquet::ParquetFileWriter::Open(output, schema);
+        std::array<uint8_t, 17> bytes{};
+        bytes[16] = 42;
+        const parquet::FixedLenByteArray value(bytes.data());
+        static_cast<parquet::FixedLenByteArrayWriter*>(writer->AppendRowGroup()->NextColumn())
+            ->WriteBatch(1, nullptr, nullptr, &value);
+        writer->Close();
+        ASSERT_TRUE(output->Close().ok());
+    }
+    NQdb::TParquetFile file(path);
+    EXPECT_THROW(file.MakeSource(std::nullopt, TColumnNames{"d"}), NQumir::TError);
+}
+
 TEST(IOTest, ScanDecimalPagesOfEveryPhysicalType) {
     struct TCase {
         parquet::Type::type Physical;
