@@ -403,9 +403,6 @@ inline std::vector<int64_t> CrossJoinStageWords(EJoinType type, bool streamRight
 
 // The plain data of a compiled row join stage (TRowJoinKernels without its slot).
 struct TRowJoinKernelMeta {
-    // Build rows with a string key or payload point into the build batches, which
-    // the join then keeps until it finishes.
-    bool RetainsBuildBatches = false;
     std::vector<int64_t> BuildKeyColumns;
     std::vector<int64_t> ProbeKeyColumns;
     // InstrumentationColumnWidths of the probe input, which size a held batch.
@@ -415,7 +412,6 @@ struct TRowJoinKernelMeta {
 
     void Fields(this auto& self, auto& v)
     {
-        v(self.RetainsBuildBatches);
         v(self.BuildKeyColumns);
         v(self.ProbeKeyColumns);
         v(self.ProbeWidths);
@@ -424,16 +420,14 @@ struct TRowJoinKernelMeta {
 };
 
 // The words of a row join stage (KernelParams.Words, kernel/state/row_join.oz):
-// the build port, the probe bytes it may hold while it builds, 1 when it keeps the
-// build batches, the key count, the build and the probe key columns, then the
-// widths of the probe columns.
+// the build port, the probe bytes it may hold while it builds, the key count, the
+// build and the probe key columns, then the widths of the probe columns.
 inline std::vector<int64_t> RowJoinStageWords(
     const TRowJoinKernelMeta& kernels, EJoinBuildSide buildSide, uint64_t probeHoldBytes)
 {
     std::vector<int64_t> words{
         buildSide == EJoinBuildSide::Left ? 0 : 1,
         static_cast<int64_t>(probeHoldBytes),
-        kernels.RetainsBuildBatches ? 1 : 0,
         static_cast<int64_t>(kernels.BuildKeyColumns.size()),
     };
     words.insert(words.end(), kernels.BuildKeyColumns.begin(), kernels.BuildKeyColumns.end());

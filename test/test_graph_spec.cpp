@@ -509,7 +509,6 @@ TEST(GraphSpec, JoinAndJoinHashShuffleRecordsRoundTrip)
         .Right = {2, 1},
         .Out = {3, 0},
         .Kernels = {
-            .RetainsBuildBatches = true,
             .BuildKeyColumns = {4},
             .ProbeKeyColumns = {5},
             .ProbeWidths = {8, -1},
@@ -558,7 +557,6 @@ TEST(GraphSpec, JoinAndJoinHashShuffleRecordsRoundTrip)
     EXPECT_EQ(rowJoin.Right.Lane, 1u);
     EXPECT_EQ(rowJoin.Out.Connection, 3u);
     const auto& kernels = rowJoin.Kernels;
-    EXPECT_TRUE(kernels.RetainsBuildBatches);
     EXPECT_EQ(kernels.BuildKeyColumns, (std::vector<int64_t>{4}));
     EXPECT_EQ(kernels.ProbeKeyColumns, (std::vector<int64_t>{5}));
     EXPECT_EQ(kernels.ProbeWidths, (std::vector<int64_t>{8, -1}));

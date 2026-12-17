@@ -276,9 +276,8 @@ flowchart LR
 ```
 
 Each join partition owns its own join state (that of the row join stage kernel
-on the row table, the default; of the join stage kernel on the symmetric table)
-with its hash tables and retained batches. The compiled join kernels are shared
-between partition states.
+on the row table, the default; of the join stage kernel on the symmetric table).
+The compiled join kernels are shared between partition states.
 
 ### Partitioned sort / top-sort
 

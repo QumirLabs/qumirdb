@@ -268,7 +268,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // helpers of the batches a join keeps.
 // state/row_join.oz drives the row join.
 // qdb_sv_sv_eq compares the sizes before the bytes.
-constexpr const char* KernelLibVersion = "96";
+// Row join build rows own their strings in the owned arena; row_join.oz keeps no build batch.
+constexpr const char* KernelLibVersion = "97";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -3014,7 +3015,7 @@ TRowJoinKernels TKernelCompiler::CompileRowJoin(
     const auto& payloadType = keySet && !residual.Predicate
         ? *types.MakeStruct({})
         : buildType;
-    const auto layout = NKernel::BuildRowJoinLayout(types, payloadType, keyDesc, marksBuild);
+    const auto layout = NKernel::BuildRowJoinLayout(types, payloadType, keyDesc, buildIsLeft, marksBuild);
     const bool keepsNullKeyRows = marksBuild && spec.JoinType == EJoinType::LeftAnti;
     auto onMatch = NKernel::ERowJoinMatch::Pairs;
     if (marksBuild) {
@@ -3070,6 +3071,9 @@ TRowJoinKernels TKernelCompiler::CompileRowJoin(
         std::vector<TExprPtr> program;
         AppendKernelLibrary(*Annotation_.Modules, program, "state", "row_join.oz", "CompileRowJoin");
         AppendJoinKeyDecls(*Annotation_.Modules, program, keyDesc, hasString, "CompileRowJoin");
+        for (auto& f : NKernel::GenJoinKeyOwnershipFunDecls(types, keyDesc)) {
+            program.push_back(std::move(f));
+        }
         if (residual.Predicate) {
             ReplaceDefaultResidual(*library, "jr_residual", NKernel::GenRowJoinResidualAst(
                 types, residual.Predicate, *residual.Inner(), residual.LeftFieldCount, buildIsLeft,
@@ -3109,7 +3113,6 @@ TRowJoinKernels TKernelCompiler::CompileRowJoin(
     auto kernel = EmitKernel("row-join", entries, std::move(program));
     FinishKernelDiagnostics(Diagnostics_);
 
-    kernels.RetainsBuildBatches = layout.HasString;
     kernels.ProbeWidths = InstrumentationColumnWidths(buildIsLeft ? rightType : leftType);
     kernels.Kernel = kernel.Index;
     return {std::move(kernels), kernel.Slot};

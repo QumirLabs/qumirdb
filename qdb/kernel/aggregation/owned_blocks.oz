@@ -35,8 +35,9 @@
           (= capacity_ref new_capacity)))
       (return #t)))
 
-  ;; String-bearing group keys live in geometrically grown chunks.  OwnedBlocks
-  ;; owns chunk bases for the lifetime of the HashTable.  Every arena chunk has
+  ;; String-bearing group keys and row join rows live in geometrically grown
+  ;; chunks.  OwnedBlocks owns chunk bases for the lifetime of the HashTable or
+  ;; the row join state.  Every arena chunk has
   ;; a {magic, capacity, used} header; the tag prevents a legacy or foreign
   ;; registry entry from being interpreted as allocator state.  Callers receive
   ;; byte slices after the 24-byte header.
