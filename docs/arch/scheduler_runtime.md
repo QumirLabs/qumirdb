@@ -408,6 +408,12 @@ Applications of Bloom Filters: A Survey", Internet Mathematics 1(4), 2004,
 [doi](https://doi.org/10.1080/15427951.2004.10129096)). Probes then touch a
 filter sized by its keys, which stays in a smaller cache.
 
+A filter larger than half the L2 of the probing core (the fusion windows' rule,
+detected where the query runs) still misses it. The probe then takes the rows
+in windows of 64 and prefetches the words of a window before it tests them: a
+prefetch does not wait for its line, so the misses of a window overlap instead
+of stalling one row each.
+
 Lanes never keep copies of the Bloom filter: a process has one per filter,
 sized by the build estimate and not by the number of build lanes. oz-lang has
 no atomic operations, so lanes queue their hashes by stripe, a range of words,

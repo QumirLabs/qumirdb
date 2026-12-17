@@ -52,12 +52,13 @@ struct TPublishState {
 struct TFilterData {
     const uint64_t* Words;
     int64_t WordCount;
+    int64_t Prefetch;
 };
 
 static_assert(sizeof(TRuntimeFilterBuildState) == 16 * sizeof(int64_t));
 static_assert(sizeof(TPartialView) == 4 * sizeof(int64_t));
 static_assert(sizeof(TPublishState) == 13 * sizeof(int64_t));
-static_assert(sizeof(TFilterData) == 2 * sizeof(int64_t));
+static_assert(sizeof(TFilterData) == 3 * sizeof(int64_t));
 
 using EMode = TRuntimeFilterBuildState::EMode;
 using EWant = TRuntimeFilterBuildState::EWant;
@@ -441,6 +442,7 @@ size_t TRuntimeFilter::MayContainBatch(
     const TFilterData data{
         .Words = Data_.Words.data(),
         .WordCount = static_cast<int64_t>(Data_.Words.size()),
+        .Prefetch = Data_.Words.size() * sizeof(uint64_t) > state.PrefetchBytes,
     };
     const auto accepted = static_cast<size_t>(CallEntry<TProbe>(*RuntimeContext_, EEntry::Probe,
         &data, hashes.data(), selection.empty() ? nullptr : selection.data(),

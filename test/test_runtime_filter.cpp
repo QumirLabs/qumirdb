@@ -253,7 +253,7 @@ TEST_F(RuntimeFilter, DistinctKeyFilterKeepsTheKeySet) {
 
 // A batch gets the answers of its rows whatever the batch boundaries, with and
 // without a selection.
-TEST_F(RuntimeFilter, BloomAnswersDoNotDependOnBatchSize) {
+TEST_F(RuntimeFilter, BloomAnswersDoNotDependOnBatchSizeOrPrefetch) {
     TRuntimeFilter filter(Context_, /*maxKeys=*/8, /*bloomBytes=*/2048);
     auto keys = Hashes(2000, 24);
     PublishKeys(filter, keys);
@@ -275,7 +275,10 @@ TEST_F(RuntimeFilter, BloomAnswersDoNotDependOnBatchSize) {
                 filter, *filter.CreateProbeState(), hashes, whole, mask);
             for (size_t row = 0; row < probes.size(); row += 1000) {
                 const size_t count = std::min<size_t>(1000, probes.size() - row);
-                ProbeBatch(filter, *filter.CreateProbeState(), hashes.subspan(row, count),
+                // The pieces prefetch, the whole batch does not.
+                auto prefetching = filter.CreateProbeState();
+                prefetching->PrefetchBytes = 0;
+                ProbeBatch(filter, *prefetching, hashes.subspan(row, count),
                     std::span(pieces).subspan(row, count),
                     mask.empty() ? mask : mask.subspan(row, count));
             }

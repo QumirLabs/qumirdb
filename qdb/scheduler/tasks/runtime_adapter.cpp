@@ -5,6 +5,7 @@
 
 #include <qdb/scheduler/graph.h>
 #include <qdb/scheduler/instrumentation/task.h>
+#include <qdb/scheduler/lowering/pipeline_window.h>
 
 #include <algorithm>
 #include <bit>
@@ -476,6 +477,10 @@ ETaskResult TRuntimeFilterTask::Execute() {
         }
         if (!ProbeState_) {
             ProbeState_ = Code_->Probe->CreateProbeState();
+            // Half of this core's L2: the scan's batches take the other half.
+            if (const auto l2 = L2CacheBytesPerCore()) {
+                ProbeState_->PrefetchBytes = *l2 / 2;
+            }
         }
         const size_t rows = static_cast<size_t>(CurrentInput_.RowCount);
         const std::span<const uint8_t> selection = CurrentInput_.Selection

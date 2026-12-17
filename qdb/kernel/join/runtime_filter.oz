@@ -86,9 +86,12 @@
     (BloomSetBits i64)>)
 
   ;; The published filter: WordCount Bloom words, a power of two, at least 8.
+  ;; Prefetch is nonzero when the filter is too large for the probing core's
+  ;; cache (rf_bloom_probe).
   (type RuntimeFilterData <struct
     (Words <ptr u64>)
-    (WordCount i64)>)
+    (WordCount i64)
+    (Prefetch i64)>)
 
   ;; splitmix64 finalizer.
   (fun rf_mix ((var value u64)) -> u64 (attrs inline)
@@ -195,23 +198,70 @@
           (= j (+ j 1))))
       (return bits)))
 
-  ;; One word load per row and no branch on the data: an unselected row's
-  ;; hash slot may hold any bits; it is probed too, within bounds, and dropped.
+  ;; Prefetches the words of rows [begin, end). A prefetch does not wait for
+  ;; its line, so the misses of all these rows overlap.
+  (fun rf_bloom_prefetch
+       ((var words <ptr u64>) (var shift u64) (var hashes <ptr u64>)
+        (var begin i64) (var end i64))
+    (block
+      (var row = begin)
+      (while (< row end)
+        (block
+          (var word = (call rf_bloom_word shift (call rf_mix (index hashes row))))
+          (call builtin::prefetch (cast (+ (cast words i64) (* word 8)) <ptr u64>))
+          (= row (+ row 1))))))
+
+  ;; One word load per row and no branch on the data. A filter larger than
+  ;; the core's cache misses it on about a third of the rows of a lineitem
+  ;; scan, and a load-and-test loop waits for those misses one by one, so with
+  ;; prefetch the words of a window of rows are prefetched before the window
+  ;; is tested. The test ignores the selection, so that it stays a straight
+  ;; loop: an unselected row's hash slot may hold any bits, is probed within
+  ;; bounds, and rf_bloom_select drops its answer.
   (fun rf_bloom_probe
        ((var words <ptr u64>) (var shift u64) (var hashes <ptr u64>)
-        (var selection <ptr u8>) (var output <ptr u8>) (var count i64)) -> i64
+        (var selection <ptr u8>) (var output <ptr u8>) (var count i64)
+        (var prefetch bool)) -> i64
+    (block
+      (var begin = 0)
+      (while (< begin count)
+        (block
+          (var end = (+ begin 64))
+          (if (> end count)
+            (block (= end count)))
+          (if prefetch
+            (block (call rf_bloom_prefetch words shift hashes begin end)))
+          (var row = begin)
+          (while (< row end)
+            (block
+              (var mixed = (call rf_mix (index hashes row)))
+              (var mask = (call rf_bloom_mask mixed))
+              (var word = (index words (call rf_bloom_word shift mixed)))
+              (var keep = (: 0 u8))
+              (if (== (& word mask) mask)
+                (block (= keep (: 1 u8))))
+              (= output [row] keep)
+              (= row (+ row 1))))
+          (= begin end)))
+      (return (call rf_bloom_select selection output count))))
+
+  ;; Clears the answers of unselected rows; returns the number of kept rows.
+  (fun rf_bloom_select
+       ((var selection <ptr u8>) (var output <ptr u8>) (var count i64)) -> i64
     (block
       (var kept = 0)
       (var row = 0)
+      (if (== (cast selection i64) (: 0 i64))
+        (block
+          (while (< row count)
+            (block
+              (= kept (+ kept (cast (index output row) i64)))
+              (= row (+ row 1))))
+          (return kept)))
       (while (< row count)
         (block
-          (var mixed = (call rf_mix (index hashes row)))
-          (var mask = (call rf_bloom_mask mixed))
-          (var word = (index words (call rf_bloom_word shift mixed)))
-          (var keep = (: 0 u8))
-          (if (== (& word mask) mask)
-            (block (= keep (: 1 u8))))
-          (if (! (call rf_selected selection row))
+          (var keep = (index output row))
+          (if (== (index selection row) (: 0 u8))
             (block (= keep (: 0 u8))))
           (= output [row] keep)
           (= kept (+ kept (cast keep i64)))
@@ -529,7 +579,8 @@
     (block
       (return (call rf_bloom_probe (field data Words)
                 (call rf_bloom_shift (field data WordCount))
-                hashes selection output count))))
+                hashes selection output count
+                (!= (field data Prefetch) 0)))))
 
   ;; Inserts count queued hashes into the Bloom words; C++ holds the lock of
   ;; their stripe.

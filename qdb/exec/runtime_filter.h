@@ -164,6 +164,8 @@ struct alignas(64) TRuntimeFilterProbeState {
     size_t SampleBatches = 0;
     size_t PauseBatches = 0;
     size_t PauseMultiplier = 0;
+    // A larger filter gets its words prefetched a window of rows ahead.
+    size_t PrefetchBytes = std::numeric_limits<size_t>::max();
 
     void RecordBloomBatch(size_t rows, size_t accepted);
 };
