@@ -905,6 +905,45 @@ TEST(IOTest, ScanDecimalColumnsInTheirStorage) {
     }
 }
 
+// A DECIMAL in a FIXED_LEN_BYTE_ARRAY wider than the 16 bytes of its storage is refused by
+// name, required or nullable, not read as zero rows.
+TEST(IOTest, ScanRefusesADecimalWiderThanItsStorage) {
+    const std::string path = "/tmp/test_io_qdb_wide_decimal.parquet";
+    {
+        using parquet::schema::GroupNode;
+        using parquet::schema::PrimitiveNode;
+        auto decimal = [](const char* name, parquet::Repetition::type repetition) {
+            return PrimitiveNode::Make(name, repetition, parquet::LogicalType::Decimal(38, 0),
+                parquet::Type::FIXED_LEN_BYTE_ARRAY, 17);
+        };
+        auto schema = std::static_pointer_cast<GroupNode>(GroupNode::Make("schema", parquet::Repetition::REQUIRED,
+            {decimal("required_wide", parquet::Repetition::REQUIRED),
+             decimal("nullable_wide", parquet::Repetition::OPTIONAL)}));
+        auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+        auto writer = parquet::ParquetFileWriter::Open(output, schema);
+        auto* rowGroup = writer->AppendRowGroup();
+        uint8_t bytes[17] = {};
+        bytes[16] = 42;
+        const parquet::FixedLenByteArray value(bytes);
+        const int16_t defined = 1;
+        static_cast<parquet::FixedLenByteArrayWriter*>(rowGroup->NextColumn())
+            ->WriteBatch(1, nullptr, nullptr, &value);
+        static_cast<parquet::FixedLenByteArrayWriter*>(rowGroup->NextColumn())
+            ->WriteBatch(1, &defined, nullptr, &value);
+        writer->Close();
+        ASSERT_TRUE(output->Close().ok());
+    }
+    NQdb::TParquetFile file(path);
+    for (const char* column : {"required_wide", "nullable_wide"}) {
+        try {
+            file.MakeSource(std::nullopt, TColumnNames{column});
+            ADD_FAILURE() << column << " was not refused";
+        } catch (const NQumir::TError& error) {
+            EXPECT_NE(std::string(error.what()).find(column), std::string::npos) << error.what();
+        }
+    }
+}
+
 // Every physical type of a decimal, PLAIN and dictionary encoded, REQUIRED and with NULLs,
 // read through many pages, page-sized and chunk-sized reads, and row groups in one batch.
 // Fixed-length values are sign-extended to their length, BYTE_ARRAY values come in minimal,
