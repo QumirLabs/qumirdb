@@ -415,6 +415,12 @@ ETaskResult TSourceTask::Execute() {
 
     TRowSet rowSet{};
     auto next = Code_->Next(State_.get(), rowSet);
+    // A run answers OK only when it pushes a batch, so it reads on past the empty ones.
+    while (next == ETaskResult::OK && !rowSet.RowCount) {
+        Release(&rowSet);
+        rowSet = TRowSet{};
+        next = Code_->Next(State_.get(), rowSet);
+    }
     if (next == ETaskResult::WAITING) {
         return ETaskResult::WAITING;
     }
@@ -422,10 +428,6 @@ ETaskResult TSourceTask::Execute() {
         Finished_ = true;
         Output_.Finish();
         return ETaskResult::FINISHED;
-    }
-    if (!rowSet.RowCount) {
-        Release(&rowSet);
-        return ETaskResult::OK;
     }
 
     if (!Output_.Push(std::move(rowSet))) {

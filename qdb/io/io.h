@@ -115,7 +115,7 @@ struct ISource {
     virtual const TStatsPtr Stats() const = 0;
     virtual bool Next(TRowSet& rowSet) = 0;
     // Next, keeping the rows of each batch that `filter` selects; a batch it drops whole
-    // comes back empty, so that the caller yields between batches. A source that decodes
+    // comes back empty, and the caller reads on. A source that decodes
     // its columns itself runs it before it decodes the others.
     virtual bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) = 0;
 };
