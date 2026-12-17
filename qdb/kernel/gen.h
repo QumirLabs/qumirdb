@@ -125,8 +125,7 @@ std::vector<NQumir::NAst::TExprPtr> GenStageEntriesAst(
     const std::string& op,
     std::vector<NQumir::NAst::TExprPtr> slots);
 
-// Builds the filter stage of the kernel ABI: filter_create and filter_execute
-// over the library of kernel/state/filter.oz, and its entry point
+// Builds the entry point of a filter step (kernel/state/pipeline.oz):
 // void filter_entry(rowSet, selection, arena, regexHandles), which writes the
 // mask of the rows of rowSet that pass into selection. A row outside
 // rowSet.Selection (null = every row) gets 0 and its columns are not read.
@@ -194,8 +193,7 @@ NQumir::NAst::TExprPtr GenJoinResidualFilterAst(
     NQumir::NAst::TTypePtr rowSetType,
     NQumir::NAst::TTypePtr stringViewType);
 
-// Builds the project stage of the kernel ABI: project_create and project_execute
-// over the library of kernel/state/project.oz, and its entry point
+// Builds the entry point of a project step (kernel/state/pipeline.oz):
 // void project_entry(rowSet, out, arena, regexHandles, inputSelection) - for each
 // row i and each computed projection k: out[k][i] = (cast) <expr_k>. Output
 // buffer k holds values of computedTypes[k]; the explicit cast pins the buffer

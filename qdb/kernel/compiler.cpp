@@ -268,7 +268,10 @@ constexpr const char* CacheSchemaVersion = "v1";
 // helpers of the batches a join keeps.
 // state/row_join.oz drives the row join.
 // qdb_sv_sv_eq compares the sizes before the bytes.
-constexpr const char* KernelLibVersion = "96";
+// state/pipeline.oz runs filters, projects and an aggregate sink in one kernel; filter.oz and
+// project.oz go; the partial aggregate's pass-through becomes the pipeline's tail;
+// qumirdb.oz gains qdb_observe_step.
+constexpr const char* KernelLibVersion = "97";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -2186,7 +2189,7 @@ TGeneratedKernel TKernelCompiler::CompileRuntimeFilter() {
     return kernel;
 }
 
-TGeneratedKernel TKernelCompiler::CompileFilter(
+NQumir::NAst::TExprPtr TKernelCompiler::BuildFilterProgram(
     const NKernel::TOperatorKernelSpec& spec)
 {
     auto& types = *Types_;
@@ -2216,24 +2219,14 @@ TGeneratedKernel TKernelCompiler::CompileFilter(
         rowSetType, stringViewType);
     if (!kernelAst) {
         throw NQumir::TError(
-            "CompileFilter: " + kernelAst.error().ToString());
+            "CompilePipeline: " + kernelAst.error().ToString());
     }
 
     if (Diagnostics_) {
         NKernel::PrintKernelSpec(*Diagnostics_, spec);
     }
     PrintKernelAst(Diagnostics_, "filter", *kernelAst);
-
-    std::vector<TExprPtr> program;
-    AppendKernelLibrary(*Annotation_.Modules, program, "state", "filter.oz", "CompileFilter");
-    for (auto& stmt : TMaybeNode<TBlockExpr>(*kernelAst).Cast()->Stmts) {
-        program.push_back(std::move(stmt));
-    }
-    auto kernel = EmitKernel("filter", {"filter_create", "filter_execute"},
-        NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(program)));
-    FinishKernelDiagnostics(Diagnostics_);
-
-    return kernel;
+    return *kernelAst;
 }
 
 NQumir::NAst::TExprPtr TKernelCompiler::BuildProjectProgram(
@@ -2286,21 +2279,109 @@ NQumir::NAst::TExprPtr TKernelCompiler::BuildProjectProgram(
     return kernelAst;
 }
 
-TGeneratedKernel TKernelCompiler::CompileProject(
-    const NKernel::TOperatorKernelSpec& spec)
+TPipelineKernel TKernelCompiler::CompilePipeline(
+    const std::vector<TPipelineStepSpec>& steps, const TPipelineSinkSpec* sink)
 {
     using namespace NQumir::NAst;
-    const auto kernelAst = BuildProjectProgram(spec);
-    std::vector<TExprPtr> program;
-    AppendKernelLibrary(*Annotation_.Modules, program, "state", "project.oz", "CompileProject");
-    for (auto& stmt : TMaybeNode<TBlockExpr>(kernelAst).Cast()->Stmts) {
-        program.push_back(std::move(stmt));
+    auto& types = *Types_;
+    std::vector<TGeneratedKernel> programs;
+    for (const auto& step : steps) {
+        if (step.Kind == EPipelineStepKind::Filter) {
+            programs.push_back({.Name = "filter", .Entrypoints = {"filter_entry"}, .Ast = BuildFilterProgram(*step.Spec)});
+        } else {
+            programs.push_back({.Name = "project", .Entrypoints = {"project_entry"}, .Ast = BuildProjectProgram(*step.Spec)});
+        }
     }
-    auto kernel = EmitKernel("project", {"project_create", "project_execute"},
-        NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(program)));
-    FinishKernelDiagnostics(Diagnostics_);
+    const bool partial = sink && sink->Kind == EPipelineSinkKind::PartialAggregate;
+    const std::string sinkOp = partial ? "partial_aggregate" : "aggregate";
+    std::optional<TAggregateKernelMeta> table;
+    if (sink) {
+        auto program = BuildAggregateProgram(*sink->Spec, sinkOp);
+        programs.push_back({
+            .Name = "aggregate",
+            .Entrypoints = {"aggregate_dispatch", "aggregate_finalize"},
+            .Ast = std::move(program.Ast),
+        });
+        table = std::move(program.Meta);
+        if (sink->PassThrough) {
+            programs.push_back({.Name = "project", .Entrypoints = {"project_entry"}, .Ast = BuildProjectProgram(*sink->PassThrough)});
+        }
+    }
+    std::vector<TGeneratedKernel*> kernels;
+    for (auto& program : programs) {
+        kernels.push_back(&program);
+    }
+    // The steps name their entry points alike: the fusion renames all but the first.
+    auto fused = BuildFusedProgram(kernels, "__qdb_pl");
+    auto& stmts = TMaybeNode<TBlockExpr>(fused.Program).Cast()->Stmts;
+    AppendKernelLibrary(*Annotation_.Modules, stmts, "state", "pipeline.oz", "CompilePipeline", true);
 
-    return kernel;
+    const auto ptrU8 = Ptr(types, types.MakeInteger(TIntegerType::U8));
+    const auto rowSet = QumirDbNamedType(types, "TRowSet");
+    NKernel::NOz::TFunBuilder create("pipeline_create");
+    create
+        .Param("params", Ptr(types, QumirDbNamedType(types, "KernelParams")))
+        .Return(ptrU8)
+        .Var("pipeline", ptrU8)
+        .Assign("pipeline", NKernel::NOz::Call("qdb_pipeline_create", {NKernel::NOz::Ident("params")}));
+    auto addStep = [&](EPipelineStepKind kind, const std::string& entry) {
+        create.Stmt(NKernel::NOz::Call(
+            kind == EPipelineStepKind::Filter ? "qdb_pipeline_filter" : "qdb_pipeline_project",
+            {NKernel::NOz::Ident("pipeline"), FunctionSlot(entry)}));
+    };
+    for (size_t i = 0; i < steps.size(); ++i) {
+        addStep(steps[i].Kind, fused.UniqueEntrypoints[i][0]);
+    }
+    if (sink) {
+        AppendKernelLibrary(*Annotation_.Modules, stmts, "state", "aggregate.oz", "CompilePipeline", true);
+        const auto& tableEntries = fused.UniqueEntrypoints[steps.size()];
+        AppendStageEntries(types, stmts, sinkOp, {FunctionSlot(tableEntries[0]), FunctionSlot(tableEntries[1])});
+        auto passing = NKernel::NOz::NullPtr(
+            types, Ptr(types, types.MakeFunction({ptrU8}, types.Make<TBoolType>())));
+        if (partial) {
+            NKernel::NOz::TFunBuilder forward("pipeline_sink_passing");
+            forward
+                .Param("state", ptrU8)
+                .Return(types.Make<TBoolType>())
+                .Stmt(NKernel::NOz::Return(NKernel::NOz::Call(
+                    "qdb_partial_aggregate_passing", {NKernel::NOz::Ident("state")})));
+            stmts.push_back(std::move(forward).Build());
+            passing = FunctionSlot("pipeline_sink_passing");
+        }
+        create.Stmt(NKernel::NOz::Call("qdb_pipeline_sink", {
+            NKernel::NOz::Ident("pipeline"),
+            NKernel::NOz::Call(sinkOp + "_create",
+                {NKernel::NOz::Call("qdb_pipeline_part", {NKernel::NOz::Ident("pipeline")})}),
+            FunctionSlot(sinkOp + "_execute"),
+            std::move(passing)}));
+        if (sink->PassThrough) {
+            addStep(EPipelineStepKind::Project, fused.UniqueEntrypoints.back()[0]);
+        }
+    }
+    create.Stmt(NKernel::NOz::Return(NKernel::NOz::Ident("pipeline")));
+    stmts.push_back(std::move(create).Build());
+    NKernel::NOz::TFunBuilder execute("pipeline_execute");
+    execute
+        .Param("state", ptrU8)
+        .Param("port", types.MakeInteger())
+        .Param("input", Ptr(types, rowSet))
+        .Param("output", types.MakeReference(rowSet))
+        .Return(types.MakeInteger())
+        .Stmt(NKernel::NOz::Return(NKernel::NOz::Call("qdb_pipeline_execute", {
+            NKernel::NOz::Ident("state"), NKernel::NOz::Ident("port"),
+            NKernel::NOz::Ident("input"), NKernel::NOz::Ident("output")})));
+    stmts.push_back(std::move(execute).Build());
+
+    PrintKernelAst(Diagnostics_, "pipeline", fused.Program);
+    auto kernel = EmitKernel("pipeline", {"pipeline_create", "pipeline_execute"}, std::move(fused.Program));
+    FinishKernelDiagnostics(Diagnostics_);
+    if (table) {
+        table->Kernel = kernel.Index;
+        if (Sink_) {
+            (*Sink_)[kernel.Index].AggStringMetadataBuffers = table->StringMetadataBuffers;
+        }
+    }
+    return {.Kernel = std::move(kernel), .Sink = std::move(table)};
 }
 
 TGeneratedKernel TKernelCompiler::CompileSort(
@@ -2434,16 +2515,16 @@ TKernelCompiler::TAggregateProgram TKernelCompiler::BuildAggregateProgram(
     auto& types = *Types_;
     if (spec.Kind != NKernel::EOperatorKernelKind::UnaryBlocking ||
         spec.OperatorName != "aggregate") {
-        throw NQumir::TError("CompileAggregate: expected aggregate kernel spec");
+        throw NQumir::TError("BuildAggregateProgram: expected aggregate kernel spec");
     }
     if (spec.InputSchemas.size() != 1) {
-        throw NQumir::TError("CompileAggregate: expected one input schema");
+        throw NQumir::TError("BuildAggregateProgram: expected one input schema");
     }
 
     const auto* inputTypePtr = static_cast<const NQumir::NAst::TStructType*>(
         spec.InputSchemas[0]);
     if (!inputTypePtr) {
-        throw NQumir::TError("CompileAggregate: input schema must be a struct");
+        throw NQumir::TError("BuildAggregateProgram: input schema must be a struct");
     }
     const auto& inputType = *inputTypePtr;
 
@@ -2488,7 +2569,7 @@ TKernelCompiler::TAggregateProgram TKernelCompiler::BuildAggregateProgram(
     auto requireField = [&](const std::string& name) -> TTypePtr {
         auto type = fieldType(name);
         if (!type) {
-            throw NQumir::TError("CompileAggregate: unknown column '" + name + "'");
+            throw NQumir::TError("BuildAggregateProgram: unknown column '" + name + "'");
         }
         return type;
     };
@@ -2500,7 +2581,7 @@ TKernelCompiler::TAggregateProgram TKernelCompiler::BuildAggregateProgram(
             !MaybeIntegerType(type) && !TMaybeType<TFloatType>(type) &&
             !TMaybeType<TStringType>(type) && !TMaybeType<TBoolType>(type)) {
             throw NQumir::TError(
-                "CompileAggregate: group key column '" + field.ColumnName +
+                "BuildAggregateProgram: group key column '" + field.ColumnName +
                 "' must be integer, f64, bool, string, or BinInt");
         }
     }
@@ -2519,19 +2600,19 @@ TKernelCompiler::TAggregateProgram TKernelCompiler::BuildAggregateProgram(
     args.reserve(aggs.size());
     for (const auto& agg : aggs) {
         if (agg.Func != "count" && agg.Func != "sum" && agg.Func != "min" && agg.Func != "max") {
-            throw NQumir::TError("CompileAggregate: unsupported aggregate function '" + agg.Func + "'");
+            throw NQumir::TError("BuildAggregateProgram: unsupported aggregate function '" + agg.Func + "'");
         }
         funcs.push_back(agg.Func);
 
         if (agg.Func != "count" && !agg.Arg) {
             throw NQumir::TError(
-                "CompileAggregate: '" + agg.Func + "' requires an argument column");
+                "BuildAggregateProgram: '" + agg.Func + "' requires an argument column");
         }
         NKernel::TAggArg arg;
         if (agg.Arg) {
             auto ident = TMaybeNode<TIdentExpr>(agg.Arg);
             if (!ident) {
-                throw NQumir::TError("CompileAggregate: aggregate argument must be a column reference");
+                throw NQumir::TError("BuildAggregateProgram: aggregate argument must be a column reference");
             }
             const std::string& name = ident.Cast()->Name;
             const auto type = requireField(name);
@@ -2547,12 +2628,12 @@ TKernelCompiler::TAggregateProgram TKernelCompiler::BuildAggregateProgram(
             const bool isBool = static_cast<bool>(TMaybeType<TBoolType>(unwrapped));
             if ((isString || isBool) && agg.Func == "sum") {
                 throw NQumir::TError(
-                    "CompileAggregate: 'sum' does not support " +
+                    "BuildAggregateProgram: 'sum' does not support " +
                     std::string(isString ? "string" : "boolean") + " arguments");
             }
             if (!isInteger && !isFloat && !isBinInt && !isString && !isBool) {
                 throw NQumir::TError(
-                    "CompileAggregate: aggregate argument column '" + name +
+                    "BuildAggregateProgram: aggregate argument column '" + name +
                     "' must be integer, f64, bool, string, or BinInt");
             }
             arg.ValueKind = isBinInt
@@ -2582,7 +2663,7 @@ TKernelCompiler::TAggregateProgram TKernelCompiler::BuildAggregateProgram(
         rows);
     if (!program) {
         throw NQumir::TError(
-            "CompileAggregate: " + program.error().ToString());
+            "BuildAggregateProgram: " + program.error().ToString());
     }
 
     TAggregateKernelMeta kernels;
@@ -2595,80 +2676,6 @@ TKernelCompiler::TAggregateProgram TKernelCompiler::BuildAggregateProgram(
     }
 
     return {.Ast = std::move(*program), .Meta = std::move(kernels)};
-}
-
-TAggregateKernel TKernelCompiler::CompileAggregate(
-    const NKernel::TOperatorKernelSpec& spec)
-{
-    using namespace NQumir::NAst;
-    auto [program, meta] = BuildAggregateProgram(spec, "aggregate");
-    auto& stmts = TMaybeNode<TBlockExpr>(program).Cast()->Stmts;
-    AppendKernelLibrary(*Annotation_.Modules, stmts, "state", "aggregate.oz", "CompileAggregate", true);
-    AppendStageEntries(*Types_, stmts, "aggregate",
-        {FunctionSlot("aggregate_dispatch"), FunctionSlot("aggregate_finalize")});
-
-    PrintKernelAst(Diagnostics_, "aggregate", program);
-    auto kernel = EmitKernel("aggregate", {"aggregate_create", "aggregate_execute"}, std::move(program));
-    FinishKernelDiagnostics(Diagnostics_);
-    if (Sink_) {
-        (*Sink_)[kernel.Index].AggStringMetadataBuffers = meta.StringMetadataBuffers;
-    }
-
-    meta.Kernel = kernel.Index;
-    return {std::move(meta), std::move(kernel.Slot)};
-}
-
-TAggregateKernel TKernelCompiler::CompilePartialAggregate(
-    const NKernel::TOperatorKernelSpec& spec,
-    const NKernel::TOperatorKernelSpec* passThrough)
-{
-    using namespace NQumir::NAst;
-    auto& types = *Types_;
-    auto table = BuildAggregateProgram(spec, "partial_aggregate");
-    std::vector<TGeneratedKernel> programs;
-    programs.push_back({
-        .Name = "aggregate",
-        .Entrypoints = {"aggregate_dispatch", "aggregate_finalize"},
-        .Ast = std::move(table.Ast),
-    });
-    if (passThrough) {
-        programs.push_back({
-            .Name = "project",
-            .Entrypoints = {"project_create", "project_execute"},
-            .Ast = BuildProjectProgram(*passThrough),
-        });
-    }
-    std::vector<TGeneratedKernel*> kernels;
-    for (auto& program : programs) {
-        kernels.push_back(&program);
-    }
-    auto fused = BuildFusedProgram(kernels, "__qdb_pa");
-    auto& stmts = TMaybeNode<TBlockExpr>(fused.Program).Cast()->Stmts;
-    AppendKernelLibrary(*Annotation_.Modules, stmts, "state", "aggregate.oz", "CompilePartialAggregate", true);
-    const auto& tableEntries = fused.UniqueEntrypoints[0];
-    std::vector<TExprPtr> slots{FunctionSlot(tableEntries[0]), FunctionSlot(tableEntries[1])};
-    if (passThrough) {
-        AppendKernelLibrary(*Annotation_.Modules, stmts, "state", "project.oz", "CompilePartialAggregate", true);
-        for (const auto& entry : fused.UniqueEntrypoints[1]) {
-            slots.push_back(FunctionSlot(entry));
-        }
-    } else {
-        auto i64 = types.MakeInteger();
-        auto state = Ptr(types, types.MakeInteger(TIntegerType::U8));
-        auto rowSet = QumirDbNamedType(types, "TRowSet");
-        auto create = types.MakeFunction({Ptr(types, QumirDbNamedType(types, "KernelParams"))}, state);
-        auto execute = types.MakeFunction({state, i64, Ptr(types, rowSet), types.MakeReference(rowSet)}, i64);
-        slots.push_back(NKernel::NOz::NullPtr(types, Ptr(types, create)));
-        slots.push_back(NKernel::NOz::NullPtr(types, Ptr(types, execute)));
-    }
-    AppendStageEntries(types, stmts, "partial_aggregate", std::move(slots));
-
-    PrintKernelAst(Diagnostics_, "partial-aggregate", fused.Program);
-    auto kernel = EmitKernel(
-        "partial-aggregate", {"partial_aggregate_create", "partial_aggregate_execute"}, std::move(fused.Program));
-    FinishKernelDiagnostics(Diagnostics_);
-    table.Meta.Kernel = kernel.Index;
-    return {std::move(table.Meta), std::move(kernel.Slot)};
 }
 
 TGroupingSetsKernels TKernelCompiler::CompileGroupingSetsAggregate(

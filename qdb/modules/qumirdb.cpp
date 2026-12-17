@@ -33,6 +33,7 @@ const void* const QumirDbRuntimeSymbolAnchors[] __attribute__((used)) = {
     reinterpret_cast<const void*>(&qdb_observe_build_table),
     reinterpret_cast<const void*>(&qdb_observe_retained),
     reinterpret_cast<const void*>(&qdb_observe_released),
+    reinterpret_cast<const void*>(&qdb_observe_step),
     reinterpret_cast<const void*>(&qdb_row_errors_begin),
     reinterpret_cast<const void*>(&qdb_row_errors_end),
     reinterpret_cast<const void*>(&qdb_filter_string_compare),

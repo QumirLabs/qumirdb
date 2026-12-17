@@ -64,7 +64,9 @@ private:
                     "exec plan builder: invalid or duplicate stage id");
             }
         }
-        for (const auto& node : Graph_->Nodes()) {
+        const auto& nodes = Graph_->Nodes();
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const auto& node = nodes[i];
             if (node->ExecStageId == InvalidExecStageId) {
                 continue;
             }
@@ -73,6 +75,20 @@ private:
                     "exec plan builder: task references an unknown stage id");
             }
             StageNodes_[node->ExecStageId].push_back(node.get());
+            if (i < Lowered_.NodeSpecs.size() && Lowered_.NodeSpecs[i]) {
+                if (const auto* pipeline = std::get_if<NScheduler::TPipelineNode>(&Lowered_.NodeSpecs[i]->Body)) {
+                    Pipelines_.emplace(node->ExecStageId, &pipeline->Plan);
+                }
+            }
+        }
+        // The stages of a pipeline run in the tasks of its last one.
+        for (const auto& [stageId, stage] : Stages_) {
+            if (stage->FusedInto == InvalidExecStageId) {
+                continue;
+            }
+            if (auto it = StageNodes_.find(stage->FusedInto); it != StageNodes_.end()) {
+                StageNodes_[stageId] = it->second;
+            }
         }
         for (const auto& [stageId, _] : Stages_) {
             if (!StageNodes_.contains(stageId)) {
@@ -147,6 +163,10 @@ private:
         TExecStageId stageId) const
     {
         std::unordered_map<size_t, std::vector<TExecStageId>> result;
+        if (const auto fused = Stages_.at(stageId)->FusedInput; fused != InvalidExecStageId) {
+            result[0].push_back(fused);
+            return result;
+        }
         const auto nodesIt = StageNodes_.find(stageId);
         if (nodesIt == StageNodes_.end()) {
             return result;
@@ -246,6 +266,10 @@ private:
                 it != KernelIndexes_.end())
             {
                 node.KernelIndexes = it->second;
+            }
+            node.Fused = stage->FusedInto != InvalidExecStageId;
+            if (auto it = Pipelines_.find(stage->Id); it != Pipelines_.end() && !node.Fused) {
+                node.Pipeline = *it->second;
             }
         }
         const auto id = node.Id;
@@ -457,6 +481,7 @@ private:
     std::unordered_map<TExecStageId, std::vector<const TNode*>> StageNodes_;
     std::unordered_map<const TNode*, std::vector<const TEdge*>> Inbound_;
     std::unordered_map<TExecStageId, std::vector<size_t>> KernelIndexes_;
+    std::unordered_map<TExecStageId, const TPipelinePlan*> Pipelines_;
     std::unordered_map<TExecStageId, TBuildResult> Memo_;
     std::vector<TExecStageId> RootStageIds_;
     size_t NextMaterializationId_ = 0;

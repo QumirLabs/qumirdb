@@ -35,6 +35,9 @@ struct TOperatorInstrumentation {
     std::shared_ptr<TKernelSlot> Kernel;
     std::vector<TRowSetInstrumentation> Inputs;
     TRowSetInstrumentation Output;
+    // The rows each stage that runs before the task's own hands on
+    // (TTaskNode::FusedStages).
+    std::vector<TRowSetInstrumentation> Steps;
     uint64_t ExecutionCpuNanoseconds = 0;
     uint64_t Groups = 0;
     uint64_t HashCapacity = 0;

@@ -72,6 +72,9 @@ void EnableOperatorInstrumentation(TLoweredPlan& lowered) {
         counters.Kernel = kernel;
         counters.Inputs.reserve(node->Inbound.size() + 2);
         counters.MaterializesOutput = MaterializesOutput(node->DebugKind);
+        for (const auto& stage : node->FusedStages) {
+            counters.Steps.push_back({.Kernel = kernel, .Widths = stage.Widths});
+        }
         TTaskInstrumentationSetup setup(*node);
         node->Task->ConfigureInstrumentation(setup);
     }
@@ -108,12 +111,19 @@ struct TStageSnapshot {
     bool HasBuildMemory = false;
     bool Materializes = false;
 
+    // A task's counters: its input is what the last of its fused stages hands on.
     void Add(const TOperatorInstrumentation& counters) {
         uint64_t inputRows = 0;
+        uint64_t inputBytes = 0;
         for (const auto& input : counters.Inputs) {
             inputRows += input.Rows;
-            BytesIn += input.Bytes;
+            inputBytes += input.Bytes;
         }
+        if (!counters.Steps.empty()) {
+            inputRows = counters.Steps.back().Rows;
+            inputBytes = counters.Steps.back().Bytes;
+        }
+        BytesIn += inputBytes;
         TaskRows.push_back(counters.Inputs.empty() ? counters.Output.Rows : inputRows);
         ActualRowsIn += inputRows;
         RowsOut += counters.Output.Rows;
@@ -132,6 +142,15 @@ struct TStageSnapshot {
         HasHash |= counters.HasHash;
         HasBuildMemory |= counters.HasBuildMemory;
         Materializes |= counters.MaterializesOutput;
+    }
+
+    // A fused stage of a task: `rows` and `bytes` came in, `output` went on.
+    void AddStep(uint64_t rows, uint64_t bytes, const TRowSetInstrumentation& output) {
+        TaskRows.push_back(rows);
+        ActualRowsIn += rows;
+        BytesIn += bytes;
+        RowsOut += output.Rows;
+        BytesOut += output.Bytes;
     }
 };
 
@@ -217,6 +236,18 @@ void PrintOperatorInstrumentation(std::ostream& out, const TTaskGraph& graph) {
                 << " bytes=" << counters.Inputs[input].Bytes << '\n';
         }
         stages[{node->ExecStageId, node->TaskGroupId, node->DebugKind}].Add(counters);
+        uint64_t rows = 0;
+        uint64_t bytes = 0;
+        for (const auto& input : counters.Inputs) {
+            rows += input.Rows;
+            bytes += input.Bytes;
+        }
+        for (size_t i = 0; i < counters.Steps.size(); ++i) {
+            const auto& stage = node->FusedStages[i];
+            stages[{stage.ExecStageId, stage.ExecStageId, stage.DebugKind}].AddStep(rows, bytes, counters.Steps[i]);
+            rows = counters.Steps[i].Rows;
+            bytes = counters.Steps[i].Bytes;
+        }
     }
     for (const auto& [key, value] : stages) {
         const auto& [stage, group, kind] = key;

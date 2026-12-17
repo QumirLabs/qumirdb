@@ -12,6 +12,7 @@
 #include <functional>
 #include <numeric>
 #include <optional>
+#include <variant>
 #include <vector>
 
 namespace NQdb {
@@ -21,20 +22,17 @@ namespace NQdb {
 
 // What a filter process needs besides its kernel, so it can be rebuilt later.
 struct TFilterPlanData {
-    // Index of the filter kernel in the sink (0 without a sink).
-    uint32_t Kernel = 0;
     // Input columns kept in output order; nullopt keeps all of them.
     std::optional<std::vector<int32_t>> KeptInputColumns;
 
     void Fields(this auto& self, auto& v)
     {
-        v(self.Kernel);
         v(self.KeptInputColumns);
     }
 };
 
-// The words of a filter stage (KernelParams.Words, kernel/state/filter.oz): the
-// count of kept input columns, -1 to keep all of them, then their indices.
+// The words of a filter step (kernel/state/pipeline.oz): the count of kept
+// input columns, -1 to keep all of them, then their indices.
 inline std::vector<int64_t> FilterStageWords(
     const std::optional<std::vector<int32_t>>& keptInputColumns)
 {
@@ -63,8 +61,6 @@ struct TProjectColumn {
 
 // What a project stage needs besides its kernel, so it can be rebuilt later.
 struct TProjectPlanData {
-    // Index of the project kernel in the sink (0 without a sink).
-    uint32_t Kernel = 0;
     std::vector<TProjectColumn> Columns;
     std::vector<size_t> ComputedWidths;
     std::vector<bool> ComputedIsString;
@@ -74,7 +70,6 @@ struct TProjectPlanData {
 
     void Fields(this auto& self, auto& v)
     {
-        v(self.Kernel);
         v(self.Columns);
         v(self.ComputedWidths);
         v(self.ComputedIsString);
@@ -83,7 +78,7 @@ struct TProjectPlanData {
     }
 };
 
-// The words of a project stage (KernelParams.Words, kernel/state/project.oz):
+// The words of a project step (kernel/state/pipeline.oz):
 // whether to evaluate only the selected rows, the counts of output and computed
 // columns, per output column its input index or -(computed index + 1), then per
 // computed column its width and flags (1 string, 2 nullable).
@@ -294,26 +289,94 @@ struct TPartialAggregatePolicy {
     }
 };
 
-// The words of a partial aggregate stage (kernel/state/aggregate.oz):
-// the policy, the count and the words of its aggregate, then the words of its
-// pass-through project.
+// The words of a partial aggregate (kernel/state/aggregate.oz): the policy,
+// 1 when its pipeline can hand rows through, then the words of its aggregate.
 inline std::vector<int64_t> PartialAggregateStageWords(
     const TPartialAggregatePolicy& policy,
     const TAggregateTablePlan& plan,
     const std::vector<int64_t>& stringBuffers,
-    const std::optional<TProjectPlanData>& passThrough)
+    bool passThrough)
 {
-    const auto aggregate = AggregateStageWords(plan, stringBuffers);
     std::vector<int64_t> words{
         static_cast<int64_t>(policy.SampleRows),
         static_cast<int64_t>(policy.MinReduction),
         policy.MaxGroups,
-        static_cast<int64_t>(aggregate.size()),
+        passThrough ? 1 : 0,
     };
+    const auto aggregate = AggregateStageWords(plan, stringBuffers);
     words.insert(words.end(), aggregate.begin(), aggregate.end());
-    if (passThrough) {
-        const auto project = ProjectStageWords(*passThrough);
-        words.insert(words.end(), project.begin(), project.end());
+    return words;
+}
+
+// A step of a pipeline (kernel/state/pipeline.oz).
+using TPipelineStep = std::variant<TFilterPlanData, TProjectPlanData>;
+
+// The aggregate a pipeline ends in: its table, and for the partial phase of a
+// grouped cascade its policy and the project its tail hands rows through with.
+struct TPipelineSink {
+    std::vector<int64_t> StringMetadataBuffers;
+    TAggregateTablePlan Table;
+    std::optional<TPartialAggregatePolicy> Partial;
+    std::optional<TProjectPlanData> PassThrough;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.StringMetadataBuffers);
+        v(self.Table);
+        v(self.Partial);
+        v(self.PassThrough);
+    }
+};
+
+// What a pipeline needs besides its kernel. With a sink, it runs a batch in
+// windows of WindowRows rows, slicing the input columns by their layout codes:
+// a width in bytes, 0 for a bitmap, -1 for a string.
+struct TPipelinePlan {
+    int64_t WindowRows = 0;
+    std::vector<int64_t> InputLayouts;
+    std::vector<TPipelineStep> Steps;
+    std::optional<TPipelineSink> Sink;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.WindowRows);
+        v(self.InputLayouts);
+        v(self.Steps);
+        v(self.Sink);
+    }
+};
+
+// The words of a pipeline (kernel/state/pipeline.oz): the window rows, the
+// count and the layout codes of the input columns, the count of parts, then per
+// part, the steps, the sink and its tail, the count of its words and its words.
+inline std::vector<int64_t> PipelineStageWords(const TPipelinePlan& plan)
+{
+    std::vector<std::vector<int64_t>> parts;
+    for (const auto& step : plan.Steps) {
+        if (const auto* filter = std::get_if<TFilterPlanData>(&step)) {
+            parts.push_back(FilterStageWords(filter->KeptInputColumns));
+        } else {
+            parts.push_back(ProjectStageWords(std::get<TProjectPlanData>(step)));
+        }
+    }
+    if (plan.Sink) {
+        const auto& sink = *plan.Sink;
+        if (sink.Partial) {
+            parts.push_back(PartialAggregateStageWords(
+                *sink.Partial, sink.Table, sink.StringMetadataBuffers, sink.PassThrough.has_value()));
+        } else {
+            parts.push_back(AggregateStageWords(sink.Table, sink.StringMetadataBuffers));
+        }
+        if (sink.PassThrough) {
+            parts.push_back(ProjectStageWords(*sink.PassThrough));
+        }
+    }
+    std::vector<int64_t> words{plan.WindowRows, static_cast<int64_t>(plan.InputLayouts.size())};
+    words.insert(words.end(), plan.InputLayouts.begin(), plan.InputLayouts.end());
+    words.push_back(static_cast<int64_t>(parts.size()));
+    for (const auto& part : parts) {
+        words.push_back(static_cast<int64_t>(part.size()));
+        words.insert(words.end(), part.begin(), part.end());
     }
     return words;
 }

@@ -1333,6 +1333,8 @@ function createQdbEnv(getMemory, holder) {
       holder.task?.instrumentation?.retainAt(Number(batch), Number(input)),
     qdb_observe_released: (batch, input) =>
       holder.task?.instrumentation?.releaseAt(Number(batch), Number(input)),
+    // The browser reports a pipeline as one stage, without its steps.
+    qdb_observe_step: () => {},
 
     // builtin::memcmp is declared as an external symbol rather than lowered to
     // an LLVM intrinsic, so wasm imports it. Returns i32, not i64.
