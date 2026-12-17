@@ -1434,8 +1434,10 @@ TEST(IOTest, ScanRefusesIndicesPastAnEmptyDictionary) {
     }
     NQdb::TParquetFile file(path);
     TRowSet rowSet{};
-    // The numbers are read as indices into their dictionary; the strings by Arrow's decoder.
+    // The numbers and the string codes are read as indices into their dictionary; the string
+    // values by Arrow's decoder.
     EXPECT_THROW(file.MakeSource(std::nullopt, TColumnNames{"n"})->Next(rowSet), std::runtime_error);
+    EXPECT_THROW(file.MakeSource(std::nullopt, TColumnNames{"s"}, {{.Name = "s"}})->Next(rowSet), std::runtime_error);
     EXPECT_THROW(file.MakeSource(std::nullopt, TColumnNames{"s"})->Next(rowSet), std::exception);
 }
 

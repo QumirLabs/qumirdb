@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -160,6 +162,51 @@ std::vector<uint64_t> HashEntries(const TScanDictionary& dictionary) {
     return hashes;
 }
 
+// Moves the `valuesRead` dense values of a chunk of `levels` rows to the rows that are not NULL,
+// as `convert` makes them; a NULL row takes zero. From the back, so `from` may be `to`.
+template <typename TTo, typename TFrom, typename TConvert = std::identity>
+void SpreadDense(
+    const TFrom* from,
+    TTo* to,
+    int64_t valuesRead,
+    int64_t levels,
+    const int16_t* defLevels,
+    int16_t maxDef,
+    TConvert convert = {})
+{
+    int64_t next = valuesRead;
+    for (int64_t i = levels; i-- > 0;) {
+        to[i] = defLevels[i] == maxDef ? static_cast<TTo>(convert(from[--next])) : TTo{0};
+    }
+}
+
+// The read of ReadChunks for a chunk whose pages are all dictionary-encoded: the indices of
+// its values into `indices` and its dictionary into `dictionary`. Arrow does not check the
+// indices against the dictionary, so they are checked here.
+template <typename TDType>
+int64_t ReadIndices(
+    parquet::ColumnReader& column,
+    int64_t batch,
+    int16_t* defLevels,
+    int32_t* indices,
+    int64_t* valuesRead,
+    std::span<const typename TDType::c_type>& dictionary)
+{
+    const typename TDType::c_type* entries = nullptr;
+    int32_t size = 0;
+    const int64_t levels = static_cast<parquet::TypedColumnReader<TDType>&>(column).ReadBatchWithDictionary(
+        batch, defLevels, nullptr, indices, valuesRead, &entries, &size);
+    uint32_t top = 0;
+    for (int64_t i = 0; i < *valuesRead; ++i) {
+        top = std::max(top, static_cast<uint32_t>(indices[i]));
+    }
+    if (*valuesRead > 0 && top >= static_cast<uint32_t>(size)) {
+        throw std::runtime_error("parquet column scan: a dictionary index is out of range");
+    }
+    dictionary = {entries, static_cast<size_t>(size)};
+    return levels;
+}
+
 // Where ReadRows takes a chunk whose pages are all dictionary-encoded: `Entries` holds the
 // dictionary in the storage of the output, decoded at the chunk's first read and reset with
 // its reader. Only the rows `Selection` keeps, when given, are stored; the others hold zero.
@@ -175,7 +222,6 @@ struct TDictionaryRows {
 template <typename TStorage>
 void StoreIndexed(
     const TStorage* entries,
-    int64_t size,
     int32_t* indices,
     int64_t valuesRead,
     int64_t levels,
@@ -184,13 +230,6 @@ void StoreIndexed(
     const uint8_t* selection,
     TStorage* target)
 {
-    uint32_t top = 0;
-    for (int64_t i = 0; i < valuesRead; ++i) {
-        top = std::max(top, static_cast<uint32_t>(indices[i]));
-    }
-    if (valuesRead > 0 && top >= static_cast<uint64_t>(size)) {
-        throw std::runtime_error("parquet column scan: a dictionary index is out of range");
-    }
     auto store = [&](auto stored) {
         for (int64_t i = 0; i < levels; ++i) {
             const bool keep = stored(i);
@@ -208,11 +247,7 @@ void StoreIndexed(
         }
         return;
     }
-    // Dense indices move to their rows from the back, so in place.
-    int64_t next = valuesRead;
-    for (int64_t i = levels; i-- > 0;) {
-        indices[i] = defLevels[i] == maxDef ? indices[--next] : 0;
-    }
+    SpreadDense(indices, indices, valuesRead, levels, defLevels, maxDef);
     store([&](int64_t i) { return defLevels[i] == maxDef && (!selection || selection[i] != 0); });
 }
 
@@ -234,7 +269,6 @@ void ReadRows(
     constexpr bool direct = std::is_same_v<TValue, TStorage>;
     std::vector<TValue> chunk(direct ? 0 : ChunkRows);
     std::vector<int32_t> indices;
-    int32_t dictionarySize = 0;
     bool indexed = false;
     auto valuesAt = [&](int64_t row) -> TValue* {
         if constexpr (direct) {
@@ -252,17 +286,16 @@ void ReadRows(
             return readValues(column, row, batch, defLevels, valuesRead);
         }
         indices.resize(ChunkRows);
-        const TValue* entries = nullptr;
-        const int64_t levels = static_cast<parquet::TypedColumnReader<TDType>&>(column).ReadBatchWithDictionary(
-            batch, defLevels, nullptr, indices.data(), valuesRead, &entries, &dictionarySize);
+        std::span<const TValue> entries;
+        const int64_t levels = ReadIndices<TDType>(column, batch, defLevels, indices.data(), valuesRead, entries);
         if (!dictionary->Entries) {
             // At least one entry: slot 0, which a NULL row or a dropped one loads before it
-            // stores zero. The indices are checked against the dictionary, not this.
-            const int64_t count = std::max<int64_t>(dictionarySize, 1);
+            // stores zero. ReadIndices checks the indices against the dictionary, not this.
+            const int64_t count = std::max<int64_t>(static_cast<int64_t>(entries.size()), 1);
             dictionary->Entries = Allocate(count * static_cast<int64_t>(sizeof(TStorage)), dictionary->MemoryPool);
             auto* decoded = reinterpret_cast<TStorage*>(dictionary->Entries->mutable_data());
             decoded[0] = TStorage{0};
-            for (int32_t i = 0; i < dictionarySize; ++i) {
+            for (size_t i = 0; i < entries.size(); ++i) {
                 decoded[i] = static_cast<TStorage>(decode(entries[i]));
             }
         }
@@ -273,7 +306,7 @@ void ReadRows(
             TStorage* target = out + row;
             if (indexed) {
                 StoreIndexed(
-                    reinterpret_cast<const TStorage*>(dictionary->Entries->data()), dictionarySize,
+                    reinterpret_cast<const TStorage*>(dictionary->Entries->data()),
                     indices.data(), valuesRead, levels, defLevels, maxDef,
                     dictionary->Selection ? dictionary->Selection + row : nullptr, target);
                 return;
@@ -287,13 +320,8 @@ void ReadRows(
                 }
                 return;
             }
-            // Dense values move to their rows; from the back, so a direct read is spread in place.
-            int64_t next = valuesRead;
-            for (int64_t i = levels; i-- > 0;) {
-                target[i] = defLevels[i] == maxDef
-                    ? static_cast<TStorage>(decode(values[--next]))
-                    : TStorage{0};
-            }
+            // A direct read is spread in place.
+            SpreadDense(values, target, valuesRead, levels, defLevels, maxDef, decode);
         });
 }
 
@@ -831,21 +859,20 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
             throw std::logic_error("parquet column scan: a read of codes crosses its row group");
         }
         rowGroup = NextRowGroup_;
-        auto& typed = static_cast<parquet::TypedColumnReader<parquet::ByteArrayType>&>(column);
         if (column.GetExposedEncoding() == parquet::ExposedEncoding::DICTIONARY) {
-            const parquet::ByteArray* entries = nullptr;
-            int32_t size = 0;
-            const int64_t levels = typed.ReadBatchWithDictionary(
-                batch, defLevels, nullptr, codes + row, valuesRead, &entries, &size);
+            std::span<const parquet::ByteArray> entries;
+            const int64_t levels = ReadIndices<parquet::ByteArrayType>(
+                column, batch, defLevels, codes + row, valuesRead, entries);
             if (!ChunkDictionary_) {
                 // The page of the dictionary belongs to the reader: it is copied once per chunk.
-                ChunkDictionary_ = CopyChunkDictionary({entries, static_cast<size_t>(size)}, Interned_.get());
+                ChunkDictionary_ = CopyChunkDictionary(entries, Interned_.get());
             }
             dictionary = ChunkDictionary_;
             return levels;
         }
         values.resize(ChunkRows);
-        const int64_t levels = typed.ReadBatch(batch, defLevels, nullptr, values.data(), valuesRead);
+        const int64_t levels = static_cast<parquet::TypedColumnReader<parquet::ByteArrayType>&>(column).ReadBatch(
+            batch, defLevels, nullptr, values.data(), valuesRead);
         if (!plain) {
             plain = std::make_shared<TScanDictionary>();
         }
@@ -860,12 +887,8 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
             if (valuesRead == levels) {
                 return;
             }
-            // Dense codes move to their rows from the back, so in place; a NULL row takes code 0.
-            int32_t* target = codes + row;
-            int64_t next = valuesRead;
-            for (int64_t i = levels; i-- > 0;) {
-                target[i] = defLevels[i] == maxDef ? target[--next] : 0;
-            }
+            // A NULL row takes code 0.
+            SpreadDense(codes + row, codes + row, valuesRead, levels, defLevels, maxDef);
         });
     if (plain) {
         if (plain->Size() == 0) {
