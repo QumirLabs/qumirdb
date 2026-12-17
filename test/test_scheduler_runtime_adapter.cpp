@@ -153,8 +153,8 @@ TScanFilter::TStage KeyStage(std::shared_ptr<TRuntimeFilter> filter, int64_t col
     };
 }
 
-// Runs `filter` over a batch of the two key columns in windows of `window` rows; the
-// selection and hashes of the batch, or none when the filter passes it.
+// Runs `filter` over a batch of the two key columns; the selection and hashes of the
+// batch, or none when the filter passes it.
 struct TFilteredBatch {
     bool Filtered = false;
     size_t Kept = 0;
@@ -163,7 +163,7 @@ struct TFilteredBatch {
 };
 
 TFilteredBatch FilterKeys(TScanFilter& filter, std::vector<int64_t> first, std::vector<int64_t> second,
-    int64_t window, const uint8_t* selection = nullptr)
+    const uint8_t* selection = nullptr)
 {
     const auto rows = static_cast<int64_t>(first.size());
     TFilteredBatch result;
@@ -171,24 +171,21 @@ TFilteredBatch FilterKeys(TScanFilter& filter, std::vector<int64_t> first, std::
     if (!result.Filtered) {
         return result;
     }
-    for (int64_t start = 0; start < rows; start += window) {
-        TColumn columns[2] = {
-            {.Data = reinterpret_cast<char*>(first.data() + start)},
-            {.Data = reinterpret_cast<char*>(second.data() + start)},
-        };
-        TRowSet rowSet{
-            .Columns = columns,
-            .ColumnCount = 2,
-            .RowCount = std::min(window, rows - start),
-            .Selection = selection ? const_cast<uint8_t*>(selection) + start : nullptr,
-        };
-        filter.Window(rowSet, static_cast<size_t>(start));
-    }
-    result.Kept = filter.End();
-    result.Selection.assign(filter.Selection(), filter.Selection() + rows);
+    TColumn columns[2] = {
+        {.Data = reinterpret_cast<char*>(first.data())},
+        {.Data = reinterpret_cast<char*>(second.data())},
+    };
+    TRowSet rowSet{
+        .Columns = columns,
+        .ColumnCount = 2,
+        .RowCount = rows,
+        .Selection = const_cast<uint8_t*>(selection),
+    };
+    result.Kept = filter.Filter(rowSet);
     if (!result.Kept) {
         return result;
     }
+    result.Selection.assign(filter.Selection(), filter.Selection() + rows);
     TRowSet batch{.RowCount = rows, .RefCount = 1};
     filter.Attach(batch);
     if (batch.Hash) {
@@ -198,11 +195,10 @@ TFilteredBatch FilterKeys(TScanFilter& filter, std::vector<int64_t> first, std::
     return result;
 }
 
-// A scan's filters chain over the windows of its batch: a stage probes only the rows the
-// stages before it kept and counts only those, and the rows go on with the last stage's
-// hashes. A paused last stage passes its rows on without hashes, and a batch no row passes
-// is dropped.
-TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStagesOverWindows) {
+// A scan's filters chain over its batch: a stage probes only the rows the stages before it
+// kept and counts only those, and the rows go on with the last stage's hashes. A paused
+// last stage passes its rows on without hashes, and a batch no row passes is dropped.
+TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStages) {
     constexpr int64_t rows = 40000;
     constexpr size_t batches = 12;
     std::vector<int64_t> quarter;
@@ -237,7 +233,7 @@ TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStagesOverWindows) {
     size_t pausedBatches = 0;
     for (size_t batch = 0; batch < batches; ++batch) {
         SCOPED_TRACE(batch);
-        const auto result = FilterKeys(filter, first, second, 4096);
+        const auto result = FilterKeys(filter, first, second);
         ASSERT_TRUE(result.Filtered);
         ASSERT_EQ(result.Kept, kept);
         for (int64_t i = 0; i < rows; ++i) {
@@ -268,7 +264,7 @@ TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStagesOverWindows) {
     std::vector<uint8_t> half(rows, 0);
     std::fill(half.begin(), half.begin() + rows / 2, 1);
     const auto before = strong->StatsSnapshot().ProbeRows;
-    const auto selected = FilterKeys(filter, first, second, 4096, half.data());
+    const auto selected = FilterKeys(filter, first, second, half.data());
     ASSERT_TRUE(selected.Filtered);
     EXPECT_EQ(strong->StatsSnapshot().ProbeRows - before, static_cast<uint64_t>(rows / 2));
     for (int64_t i = rows / 2; i < rows; ++i) {
@@ -284,7 +280,7 @@ TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStagesOverWindows) {
         oddHashes.push_back(MixKey(key));
     }
     const size_t falsePositives = strong->MayContainWindow(oddHashes, none);
-    const auto dropped = FilterKeys(filter, odd, second, 4096);
+    const auto dropped = FilterKeys(filter, odd, second);
     ASSERT_TRUE(dropped.Filtered);
     EXPECT_EQ(dropped.Kept, falsePositives);
 }

@@ -136,7 +136,7 @@ struct TRuntimeFilterCode {
     std::shared_ptr<TAuxInput> AuxInput;
 };
 
-// The runtime filters a scan probes in plan order as it decodes their keys
+// The runtime filters a scan probes in plan order once it decodes their keys
 // (IScanFilter); its rows go on with the hashes of the last one. Its task waits
 // until every filter is published.
 class TScanFilter final : public IScanFilter {
@@ -155,8 +155,7 @@ public:
 
     std::span<const int64_t> Columns() const override;
     bool Begin(size_t rows) override;
-    void Window(TRowSet& window, size_t start) override;
-    size_t End() override;
+    size_t Filter(TRowSet& batch) override;
     const uint8_t* Selection() const override;
     void Attach(TRowSet& batch) override;
 
@@ -165,9 +164,6 @@ private:
         std::shared_ptr<TRuntimeFilterProbeState> State;
         ERuntimeFilterBatch Batch = ERuntimeFilterBatch::Skip;
         bool Active = false;
-        // This batch: the rows that came to the stage selected, and those accepted.
-        size_t Rows = 0;
-        size_t Accepted = 0;
     };
 
     std::vector<TBoundStage> Stages_;
@@ -177,8 +173,9 @@ private:
     std::unique_ptr<uint8_t[]> Selection_;
     std::unique_ptr<uint64_t[]> Hashes_;
     size_t Last_ = 0;
-    std::vector<uint64_t> WindowHashes_;
-    std::vector<uint8_t> WindowMasks_[2];
+    // The hashes and selections of the stages before the last.
+    std::vector<uint64_t> StageHashes_;
+    std::vector<uint8_t> StageMasks_[2];
 };
 
 struct TRuntimeFilterBuildCode {

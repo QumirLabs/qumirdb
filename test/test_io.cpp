@@ -1456,15 +1456,12 @@ public:
         return true;
     }
 
-    void Window(TRowSet& window, size_t start) override {
-        const auto* keys = reinterpret_cast<const int64_t*>(window.Columns[0].Data);
-        for (int64_t i = 0; i < window.RowCount; ++i) {
-            Selection_[start + static_cast<size_t>(i)] = Keep_(keys[i]) ? 1 : 0;
+    size_t Filter(TRowSet& batch) override {
+        const auto* keys = reinterpret_cast<const int64_t*>(batch.Columns[0].Data);
+        for (int64_t i = 0; i < batch.RowCount; ++i) {
+            Selection_[static_cast<size_t>(i)] = Keep_(keys[i]) ? 1 : 0;
         }
-        ++Windows;
-    }
-
-    size_t End() override {
+        ++Batches;
         return static_cast<size_t>(std::ranges::count(Selection_, 1));
     }
 
@@ -1477,7 +1474,7 @@ public:
         batch.Selection = Kept.back().data();
     }
 
-    size_t Windows = 0;
+    size_t Batches = 0;
     std::deque<std::vector<uint8_t>> Kept;
 
 private:
@@ -1557,7 +1554,7 @@ TEST(IOTest, FilteredScanSkipsTheBatchesItsFilterDrops) {
     }
     EXPECT_EQ(firstKeys, (std::vector<int64_t>{0, 2 * rowGroupRows}));
     EXPECT_EQ(kept, 2 * rowGroupRows / 10);
-    EXPECT_GT(filter.Windows, 0u);
+    EXPECT_EQ(filter.Batches, 4u);
 }
 
 // The scan reads a string column as codes only when the footer proves it for every chunk

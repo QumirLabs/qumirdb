@@ -481,11 +481,9 @@ bool TScanFilter::Begin(size_t rows) {
         if (!stage.State) {
             stage.State = stage.Probe->CreateProbeState();
         }
-        // A stage counts the rows the stages before it keep, known after the windows.
+        // A stage counts the rows the stages before it keep, known in Filter.
         stage.Batch = stage.Probe->NextBatch(*stage.State);
         stage.Active = stage.Batch == ERuntimeFilterBatch::Probe;
-        stage.Rows = 0;
-        stage.Accepted = 0;
         if (stage.Active) {
             active = true;
             Last_ = i;
@@ -503,28 +501,28 @@ bool TScanFilter::Begin(size_t rows) {
     return true;
 }
 
-void TScanFilter::Window(TRowSet& window, size_t start) {
-    const auto rows = static_cast<size_t>(window.RowCount);
-    if (WindowHashes_.size() < rows) {
-        WindowHashes_.resize(rows);
-        WindowMasks_[0].resize(rows);
-        WindowMasks_[1].resize(rows);
+size_t TScanFilter::Filter(TRowSet& batch) {
+    const auto rows = static_cast<size_t>(batch.RowCount);
+    if (Stages_.size() > 1 && StageHashes_.size() < rows) {
+        StageHashes_.resize(rows);
+        StageMasks_[0].resize(rows);
+        StageMasks_[1].resize(rows);
     }
     // A batch of a source that does not decode its columns may come selected.
-    uint8_t* const input = window.Selection;
+    uint8_t* const input = batch.Selection;
     uint8_t* selection = input;
     size_t selected = input ? static_cast<size_t>(std::count_if(input, input + rows, [](uint8_t value) {
         return value != 0;
     })) : rows;
-    for (size_t i = 0; i < Stages_.size(); ++i) {
+    for (size_t i = 0; i < Stages_.size() && selected; ++i) {
         auto& stage = Stages_[i];
-        stage.Rows += selected;
+        stage.Probe->CountBatch(*stage.State, selected, stage.Batch);
         if (!stage.Active) {
             continue;
         }
-        uint64_t* hashes = i + 1 == Stages_.size() ? Hashes_.get() + start : WindowHashes_.data();
-        window.Selection = selection;
-        if (!stage.Hash(&window, hashes)) {
+        uint64_t* hashes = i + 1 == Stages_.size() ? Hashes_.get() : StageHashes_.data();
+        batch.Selection = selection;
+        if (!stage.Hash(&batch, hashes)) {
             throw std::runtime_error("runtime filter hash kernel failed");
         }
         if (selection) {
@@ -534,30 +532,18 @@ void TScanFilter::Window(TRowSet& window, size_t start) {
                 hashes[row] = selection[row] ? hashes[row] : 0;
             }
         }
-        uint8_t* output = i == Last_ ? Selection_.get() + start
-            : selection == WindowMasks_[0].data() ? WindowMasks_[1].data() : WindowMasks_[0].data();
+        uint8_t* output = i == Last_ ? Selection_.get()
+            : selection == StageMasks_[0].data() ? StageMasks_[1].data() : StageMasks_[0].data();
         const size_t accepted = stage.Probe->MayContainWindow(
             std::span<const uint64_t>(hashes, rows), std::span<uint8_t>(output, rows),
             selection ? std::span<const uint8_t>(selection, rows) : std::span<const uint8_t>{});
-        stage.Accepted += accepted;
+        stage.Probe->EndBatch(*stage.State, selected, accepted);
         selection = output;
         selected = accepted;
     }
-    window.Selection = input;
-}
-
-size_t TScanFilter::End() {
-    for (auto& stage : Stages_) {
-        // A stage the stages before it left no row has not taken the batch.
-        if (!stage.Rows) {
-            continue;
-        }
-        stage.Probe->CountBatch(*stage.State, stage.Rows, stage.Batch);
-        if (stage.Active) {
-            stage.Probe->EndBatch(*stage.State, stage.Rows, stage.Accepted);
-        }
-    }
-    return Stages_[Last_].Accepted;
+    batch.Selection = input;
+    // A stage the stages before it left no row has not taken the batch, and the batch drops.
+    return selected;
 }
 
 const uint8_t* TScanFilter::Selection() const {

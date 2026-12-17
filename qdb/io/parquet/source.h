@@ -101,10 +101,11 @@ private:
     // The rows of the row group being read.
     int64_t RowGroupRows() const;
     bool Read(TRowSet& rowSet, IScanFilter* filter);
-    // The ColumnScans_ of the row `columns` when they all read in windows, else none.
-    std::vector<size_t> WindowScans(std::span<const int64_t> columns) const;
-    // Decodes the `scans` of a batch of `rows` into `reads`, running `filter` over each window.
-    void ReadWindows(
+    // The ColumnScans_ of the row `columns` when they all decode in place (Windowed), else none.
+    std::vector<size_t> KeyScans(std::span<const int64_t> columns) const;
+    // Decodes the `scans` of a batch of `rows` into `reads` and runs `filter` over them: the
+    // rows it keeps.
+    size_t FilterKeys(
         int64_t rows, const std::vector<size_t>& scans, IScanFilter& filter, std::vector<TColumnRead>& reads);
     // The batch of the next `rows` rows: `reads` holds the columns already read. With
     // `selection`, the other columns are stored for the rows it keeps (TParquetColumnScan::Read).

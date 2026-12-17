@@ -78,8 +78,8 @@ inline void Release(TRowSet* rs) {
     }
 }
 
-// A filter that a scan runs on each batch as it reads it: over windows of the filter's
-// columns, each right after they are decoded, while they are in cache.
+// A filter that a scan runs on each batch as it reads it: over the filter's columns, decoded
+// first, before the other columns.
 class IScanFilter {
 public:
     virtual ~IScanFilter() = default;
@@ -87,13 +87,11 @@ public:
     virtual std::span<const int64_t> Columns() const = 0;
     // Before a batch of `rows`; false passes the batch on unfiltered.
     virtual bool Begin(size_t rows) = 0;
-    // Rows [start, start + window.RowCount) of the batch: `window` holds their Columns().
-    virtual void Window(TRowSet& window, size_t start) = 0;
-    // After the windows: the rows kept; none drops the batch.
-    virtual size_t End() = 0;
-    // After End: a nonzero byte for each row of the batch it keeps.
+    // The rows of `batch`, which holds Columns(), that it keeps; none drops the batch.
+    virtual size_t Filter(TRowSet& batch) = 0;
+    // After Filter: a nonzero byte for each row of the batch it keeps.
     virtual const uint8_t* Selection() const = 0;
-    // Gives `batch`, which End kept, the selection of its rows and their hashes.
+    // Gives `batch`, which Filter kept, the selection of its rows and their hashes.
     virtual void Attach(TRowSet& batch) = 0;
 };
 
@@ -103,8 +101,7 @@ inline bool FilterBatch(TRowSet& batch, IScanFilter& filter) {
     if (!filter.Begin(static_cast<size_t>(batch.RowCount))) {
         return true;
     }
-    filter.Window(batch, 0);
-    if (filter.End() == 0) {
+    if (filter.Filter(batch) == 0) {
         Release(&batch);
         return false;
     }
