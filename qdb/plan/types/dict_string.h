@@ -16,7 +16,17 @@ inline NQumir::NAst::TTypePtr StringDictionaryLayout(NQumir::NAst::TTypeFactory&
         {"Offsets", types.MakePointer(i64Type)},
         {"Data", types.MakePointer(types.MakeInteger(TIntegerType::U8))},
         {"Hashes", types.MakePointer(types.MakeInteger(TIntegerType::U64))},
-        {"Unique", types.Make<NQumir::NAst::TBoolType>()},
+        {"Codes", types.MakePointer(types.MakeInteger(TIntegerType::I32))},
+    });
+}
+
+// The struct of qumirdb.oz's `(type DictKey ...)`, a stored group key of an interned column.
+inline NQumir::NAst::TTypePtr DictKeyLayout(NQumir::NAst::TTypeFactory& types) {
+    using NQumir::NAst::TIntegerType;
+    return types.MakeStruct({
+        {"Data", types.MakePointer(types.MakeInteger(TIntegerType::U8))},
+        {"Size", types.MakeInteger()},
+        {"Code", types.MakeInteger()},
     });
 }
 
@@ -42,6 +52,12 @@ inline NQumir::NAst::TTypePtr MakeDictStringType(NQumir::NAst::TTypeFactory& typ
 inline bool IsDictStringValueType(const NQumir::NAst::TTypePtr& type) {
     auto named = NQumir::NAst::TMaybeType<NQumir::NAst::TNamedType>(type);
     return named && named.Cast()->Name == "DictString";
+}
+
+// Whether `type` is the DictKey that stores a group key of an interned column.
+inline bool IsDictKeyType(const NQumir::NAst::TTypePtr& type) {
+    auto named = NQumir::NAst::TMaybeType<NQumir::NAst::TNamedType>(type);
+    return named && named.Cast()->Name == "DictKey";
 }
 
 // Whether `type` is DictString or a Nullable of it.

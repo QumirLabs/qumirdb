@@ -842,6 +842,9 @@ struct TNodeTaskContext {
     std::vector<std::shared_ptr<TRuntimeFilterExport>> RuntimeFilterExports;
     // By TScanMorselsSpec::Queue: filled by the scan lanes as they are built.
     std::unordered_map<uint32_t, std::shared_ptr<TScanMorselQueue>> ScanMorselQueues;
+    // The codes of the interned dictionary columns, one space for all scans of the graph:
+    // codes meet only within a graph, as connections between graphs carry no dictionaries.
+    std::shared_ptr<TStringCodes> StringCodes;
 };
 
 // Builds the CTE spools and consumer states of the tables past those the

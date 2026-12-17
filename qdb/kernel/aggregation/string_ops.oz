@@ -42,6 +42,11 @@
       (return (call qdb_string_hash_bytes
         (field value Data) (field value Size)))))
 
+  (fun qdb_string_hash ((var value DictKey)) -> i64
+    (block
+      (return (call qdb_string_hash_bytes
+        (field value Data) (field value Size)))))
+
   (fun qdb_string_equal ((var left StringView)
                          (var right StringView)) -> bool
     (block

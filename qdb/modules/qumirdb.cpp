@@ -227,6 +227,7 @@ constexpr TTypeBuilder QumirDbTypeBuilders[] = {
     {"OwnedString", StringHandleType},
     {"StringDictionary", NQdb::StringDictionaryLayout},
     {"DictString", NQdb::DictStringLayout},
+    {"DictKey", NQdb::DictKeyLayout},
 };
 
 } // namespace

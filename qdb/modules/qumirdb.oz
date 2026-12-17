@@ -23,9 +23,12 @@
     (Offsets <ptr i64>)
     (Data <ptr u8>)
     (Hashes <ptr u64>)
-    (Unique bool)>)
+    (Codes <ptr i32>)>)
   ;; A row of a dictionary string column: its code into the batch's dictionary.
   (type DictString <struct (Code i32) (Dict <ptr StringDictionary>)>)
+  ;; A stored group key of an interned column: its string and its code in the query's
+  ;; TStringCodes, or -1.
+  (type DictKey <struct (Data <ptr u8>) (Size i64) (Code i64)>)
 
   (type TColumn <struct
     (Data <ptr i8>)
@@ -615,18 +618,41 @@
       (var view = (call qdb_dict_view v))
       (return (call qdb_string_hash_bytes (field view Data) (field view Size)))))
 
-  ;; One code of one dictionary is one string; two codes are two strings only in a
-  ;; dictionary the scan proved Unique (Parquet allows duplicate entries).
+  ;; The code of the string in the query's TStringCodes, or -1 when its column is not interned.
+  (fun qdb_dict_code ((var v DictString)) -> i64
+    (attrs inline)
+    (block
+      (var handle = (field v Dict))
+      (var dict = (index handle 0))
+      (var codes = (field dict Codes))
+      (if (== (cast codes i64) 0) (block (return -1)))
+      (return (cast (index codes (cast (field v Code) i64)) i64))))
+
+  ;; Interned strings are equal when their codes are; otherwise one code of one dictionary
+  ;; is one string, and the entries compare (Parquet allows duplicate entries).
   (fun qdb_dict_eq ((var a DictString) (var b DictString)) -> bool
     (attrs inline)
     (block
-      (var handle = (field a Dict))
-      (if (== (cast handle i64) (cast (field b Dict) i64))
-        (block
-          (if (== (field a Code) (field b Code)) (block (return #t)))
-          (var dict = (index handle 0))
-          (if (field dict Unique) (block (return #f)))))
+      (var left = (call qdb_dict_code a))
+      (var right = (call qdb_dict_code b))
+      (if (&& (>= left 0) (>= right 0)) (block (return (== left right))))
+      (if (&& (== (cast (field a Dict) i64) (cast (field b Dict) i64)) (== (field a Code) (field b Code)))
+        (block (return #t)))
       (return (== (call qdb_dict_view a) (call qdb_dict_view b)))))
+
+  (fun qdb_dict_eq ((var key DictKey) (var v DictString)) -> bool
+    (attrs inline)
+    (block
+      (var code = (call qdb_dict_code v))
+      (if (&& (>= (field key Code) 0) (>= code 0)) (block (return (== (field key Code) code))))
+      (var view = (call qdb_dict_view v))
+      (return (call qdb_string_equal_bytes (field key Data) (field key Size) (field view Data) (field view Size)))))
+
+  (fun qdb_dict_eq ((var a DictKey) (var b DictKey)) -> bool
+    (attrs inline)
+    (block
+      (if (&& (>= (field a Code) 0) (>= (field b Code) 0)) (block (return (== (field a Code) (field b Code)))))
+      (return (call qdb_string_equal_bytes (field a Data) (field a Size) (field b Data) (field b Size)))))
 
   ;; x IN a long list of constants: a binary search in the sorted table of the
   ;; distinct values that ExpandInList writes into a string literal. The table

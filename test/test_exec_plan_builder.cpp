@@ -459,7 +459,7 @@ TEST(ExecPlanBuilder, DictionaryCodesReachTheAggregateWithTheirHashes) {
     }
     ASSERT_EQ(columns.size(), 1u);
     EXPECT_EQ(columns[0].Name, "s");
-    EXPECT_TRUE(columns[0].NeedHashes);
+    EXPECT_TRUE(columns[0].Interned);
 }
 
 // Joins, sorts, windows, unions, CTEs, shuffles and the sink take strings, whatever

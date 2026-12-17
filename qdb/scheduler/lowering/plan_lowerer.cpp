@@ -180,8 +180,8 @@ struct TLoweredOutput {
 struct TCodeUse {
     // Whether it reads them; otherwise a dict-decode stage turns them into strings first.
     bool Accept = false;
-    // The columns it hashes, aggregate keys: their scans hash the dictionary entries.
-    std::unordered_set<std::string> Hashed;
+    // The columns it groups by: their scans intern the dictionary entries (TStringCodes).
+    std::unordered_set<std::string> Interned;
     // The columns decoded before any row is dropped: their scans read them as strings,
     // which is cheaper than codes decoded in full. A filter or a limit clears it.
     std::unordered_set<std::string> Dense;
@@ -207,8 +207,8 @@ TCodeUse CodeUseThrough(const TProjectOperator& project, const TCodeUse& use) {
             continue;
         }
         const auto& name = annotated ? output->Fields[i].first : projections[i].Name;
-        if (use.Hashed.contains(name)) {
-            input.Hashed.insert(ident.Cast()->Name);
+        if (use.Interned.contains(name)) {
+            input.Interned.insert(ident.Cast()->Name);
         }
         if (!use.Accept || use.Dense.contains(name)) {
             input.Dense.insert(ident.Cast()->Name);
@@ -753,7 +753,7 @@ public:
         }
         const size_t lanes = OutputLanes(op);
         // The filters hash their keys as the join does, so the keys come as strings.
-        TCodeUse inputCodes{.Accept = true, .Hashed = codes.Hashed, .Dense = codes.Dense};
+        TCodeUse inputCodes{.Accept = true, .Interned = codes.Interned, .Dense = codes.Dense};
         for (const auto& use : op->RuntimeFilterUses) {
             inputCodes.Dense.insert(use.ProbeKeys.begin(), use.ProbeKeys.end());
         }
@@ -942,7 +942,7 @@ public:
                 outConn,
                 outLaneOffset,
                 codes,
-                TCodeUse{.Accept = true, .Hashed = codes.Hashed});
+                TCodeUse{.Accept = true, .Interned = codes.Interned});
         }
         if (auto n = TMaybeOp<TProjectOperator>(op)) {
             auto project = n.Cast();
@@ -1655,8 +1655,8 @@ private:
         }
         std::vector<TDictionaryColumn> chosen;
         for (auto& name : src.GetTable()->DictionaryColumns(strings, rowGroups)) {
-            const bool hashed = NamesColumn(codes.Hashed, name);
-            chosen.push_back({.Name = std::move(name), .NeedHashes = hashed});
+            const bool interned = NamesColumn(codes.Interned, name);
+            chosen.push_back({.Name = std::move(name), .Interned = interned});
         }
         return chosen;
     }
@@ -2489,7 +2489,7 @@ private:
     static TCodeUse AggregateInputCodes(const TAggregateOperator& aggregate) {
         return {
             .Accept = true,
-            .Hashed = {aggregate.GroupKeys().begin(), aggregate.GroupKeys().end()},
+            .Interned = {aggregate.GroupKeys().begin(), aggregate.GroupKeys().end()},
         };
     }
 
@@ -2661,7 +2661,7 @@ private:
             outConn,
             outLaneOffset,
             codes,
-            TCodeUse{.Accept = true, .Hashed = codes.Hashed});
+            TCodeUse{.Accept = true, .Interned = codes.Interned});
     }
 
     TLoweredOutput LowerLateMaterialize(

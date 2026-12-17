@@ -262,7 +262,8 @@ public:
     std::unique_ptr<NQdb::ISource> MakeSource(
         std::optional<std::vector<int>>,
         std::optional<std::unordered_set<std::string>> names,
-        std::vector<NQdb::TDictionaryColumn>) const override
+        std::vector<NQdb::TDictionaryColumn>,
+        std::shared_ptr<NQdb::TStringCodes>) const override
     {
         std::vector<NQdb::TColumnSchema> columns;
         for (const auto& column : AllColumns_) {

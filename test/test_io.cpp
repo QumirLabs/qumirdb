@@ -21,8 +21,11 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <optional>
+#include <set>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 #include <arrow/api.h>
@@ -435,7 +438,7 @@ TEST(IOTest, SplitSourceRebuildsFromItsFileAndScanParameters) {
 
     // A scan task makes its split from the spec's row groups and columns.
     auto split = table.MakeSource(
-        std::vector<int>{1}, TColumnNames{"id", std::string(InternalRowIdColumnName)}, {});
+        std::vector<int>{1}, TColumnNames{"id", std::string(InternalRowIdColumnName)}, {}, nullptr);
     std::vector<int64_t> ids;
     EXPECT_EQ(DrainRowIds(*split, 1, &ids), (std::vector<TPhysicalRowId>{
         MakeParquetRowId(1, 0),
@@ -1271,41 +1274,96 @@ TEST(IOTest, ColumnDictionaryEndsTheColumnAbi) {
     EXPECT_EQ(fields.back().second, TestTypes().MakePointer(StringDictionaryType(TestTypes())));
 }
 
-// A copied chunk dictionary checks that its entries are distinct, comparing the bytes of
-// entries with equal hashes, and keeps the hashes only when asked.
-TEST(IOTest, CopiedDictionaryKnowsWhetherItsEntriesAreDistinct) {
+// A copied chunk dictionary of an interned column hashes its entries and takes their codes
+// from the graph's TStringCodes, where equal strings of any dictionary share a code.
+TEST(IOTest, CopiedDictionaryInternsItsEntries) {
     const std::vector<std::string> distinct = {"a", "b", "", "abc", std::string(40, 'x')};
-    auto copy = CopyChunkDictionary(ByteArrays(distinct), /*keepHashes=*/false);
+    auto copy = CopyChunkDictionary(ByteArrays(distinct), nullptr);
     const auto& handle = copy->Handle;
     ASSERT_EQ(handle.Size, 5);
-    EXPECT_TRUE(handle.Unique);
     EXPECT_FALSE(handle.Hashes);
+    EXPECT_FALSE(handle.Codes);
     EXPECT_EQ(handle.Offsets[0], 0);
     for (int64_t i = 0; i < handle.Size; ++i) {
         EXPECT_EQ(HandleEntry(handle, i), distinct[static_cast<size_t>(i)]);
     }
 
-    auto hashed = CopyChunkDictionary(ByteArrays(distinct), /*keepHashes=*/true);
-    ASSERT_TRUE(hashed->Handle.Hashes);
-    for (int64_t i = 0; i < hashed->Handle.Size; ++i) {
-        EXPECT_EQ(hashed->Handle.Hashes[i], EntryHash(hashed->Handle, i));
+    TStringCodes codes;
+    auto interned = CopyChunkDictionary(ByteArrays(distinct), &codes);
+    auto repeated = CopyChunkDictionary(ByteArrays({"abc", "new", "abc", ""}), &codes);
+    ASSERT_TRUE(interned->Handle.Hashes && interned->Handle.Codes);
+    std::map<std::string, int32_t> byString;
+    for (const auto* dictionary : {&interned->Handle, &repeated->Handle}) {
+        for (int64_t i = 0; i < dictionary->Size; ++i) {
+            EXPECT_EQ(dictionary->Hashes[i], EntryHash(*dictionary, i));
+            byString.try_emplace(HandleEntry(*dictionary, i), dictionary->Codes[i]);
+            EXPECT_EQ(byString.at(HandleEntry(*dictionary, i)), dictionary->Codes[i]);
+        }
     }
-
-    EXPECT_FALSE(CopyChunkDictionary(ByteArrays({"a", "b", "a"}), false)->Handle.Unique);
-    EXPECT_FALSE(CopyChunkDictionary(ByteArrays({"", "x", ""}), true)->Handle.Unique);
+    std::set<int32_t> distinctCodes;
+    for (const auto& [_, code] : byString) {
+        distinctCodes.insert(code);
+    }
+    EXPECT_EQ(distinctCodes.size(), byString.size());
 
     // An empty dictionary gets one empty entry: code 0 of a NULL row stays in bounds.
-    auto empty = CopyChunkDictionary({}, true);
+    auto empty = CopyChunkDictionary({}, &codes);
     ASSERT_EQ(empty->Handle.Size, 1);
     EXPECT_EQ(HandleEntry(empty->Handle, 0), "");
-    EXPECT_TRUE(empty->Handle.Unique);
-    ASSERT_TRUE(empty->Handle.Hashes);
+    ASSERT_TRUE(empty->Handle.Hashes && empty->Handle.Codes);
     EXPECT_EQ(empty->Handle.Hashes[0], EntryHash(empty->Handle, 0));
+    EXPECT_EQ(empty->Handle.Codes[0], byString.at(""));
+}
+
+// The scans of a graph intern their chunks at once: a string gets one code whichever scan
+// interns it first, and the codes are 0..n-1.
+TEST(IOTest, ScansInternTheirChunksConcurrently) {
+    std::vector<std::string> pool;
+    for (int i = 0; i < 2000; ++i) {
+        pool.push_back("s" + std::to_string(i));
+    }
+    constexpr int Threads = 8;
+    TStringCodes codes;
+    std::vector<std::vector<std::shared_ptr<const TScanDictionary>>> copies(Threads);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < Threads; ++t) {
+        threads.emplace_back([&, t] {
+            // Overlapping windows of the pool, each in its own order and with duplicates.
+            for (int chunk = 0; chunk < 20; ++chunk) {
+                std::vector<std::string> entries;
+                for (int i = 0; i < 300; ++i) {
+                    entries.push_back(pool[static_cast<size_t>(t * 131 + chunk * 97 + i * (t + 1)) % pool.size()]);
+                }
+                copies[static_cast<size_t>(t)].push_back(CopyChunkDictionary(ByteArrays(entries), &codes));
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    std::map<std::string, int32_t> byString;
+    for (const auto& chunks : copies) {
+        for (const auto& copy : chunks) {
+            const auto& handle = copy->Handle;
+            for (int64_t i = 0; i < handle.Size; ++i) {
+                const auto [found, _] = byString.try_emplace(HandleEntry(handle, i), handle.Codes[i]);
+                EXPECT_EQ(found->second, handle.Codes[i]);
+            }
+        }
+    }
+    std::set<int32_t> distinctCodes;
+    for (const auto& [_, code] : byString) {
+        distinctCodes.insert(code);
+    }
+    ASSERT_EQ(distinctCodes.size(), byString.size());
+    EXPECT_EQ(*distinctCodes.begin(), 0);
+    EXPECT_EQ(*distinctCodes.rbegin(), static_cast<int32_t>(byString.size()) - 1);
 }
 
 // A column whose chunks are all dictionary-encoded comes as int32 codes into the dictionary
 // of its chunk: a NULL row has code 0, and a batch across row groups indexes one dictionary
-// that joins theirs. The entries are hashed only when the scan is asked to.
+// that joins theirs. An interned column hashes the entries and gives a string one code in
+// every batch.
 TEST(IOTest, ScanDictionaryStringsAsCodes) {
     constexpr int64_t rowGroupRows = 1000;
     constexpr int64_t rows = 3 * rowGroupRows;
@@ -1336,11 +1394,14 @@ TEST(IOTest, ScanDictionaryStringsAsCodes) {
     const std::vector<std::string> names = {"s", "i"};
     EXPECT_EQ(file.DictionaryColumns(names, std::vector<int>{0, 1}), std::vector<std::string>{"s"});
 
-    for (const bool hashes : {false, true}) {
+    for (const bool interned : {false, true}) {
+        // Every read of an interned column gives a string one code.
+        auto codes = interned ? std::make_shared<TStringCodes>() : nullptr;
+        std::map<std::string, int32_t> byString;
         for (const auto& columns : {TColumnNames{"s"}, TColumnNames{"s", "i"}}) {
             const bool alone = columns.size() == 1;
-            const std::string read = std::string(alone ? "alone" : "with i") + (hashes ? " hashed" : "");
-            auto source = file.MakeSource(std::nullopt, columns, {{.Name = "s", .NeedHashes = hashes}});
+            const std::string read = std::string(alone ? "alone" : "with i") + (interned ? " interned" : "");
+            auto source = file.MakeSource(std::nullopt, columns, {{.Name = "s", .Interned = interned}}, codes);
             int64_t row = 0;
             size_t batch = 0;
             TRowSet rowSet{};
@@ -1353,14 +1414,15 @@ TEST(IOTest, ScanDictionaryStringsAsCodes) {
                     EXPECT_EQ(rowSet.RowCount, rowGroupRows) << read;
                     const auto size = batch < values.size() ? values[batch].size() : 1;
                     EXPECT_EQ(dictionary.Size, static_cast<int64_t>(size)) << read << " batch " << batch;
-                    EXPECT_TRUE(dictionary.Unique) << read << " batch " << batch;
                 } else {
                     EXPECT_EQ(rowSet.RowCount, rows) << read;
-                    EXPECT_FALSE(dictionary.Unique) << read;
                 }
-                EXPECT_EQ(static_cast<bool>(dictionary.Hashes), hashes) << read << " batch " << batch;
+                EXPECT_EQ(static_cast<bool>(dictionary.Hashes), interned) << read << " batch " << batch;
+                EXPECT_EQ(static_cast<bool>(dictionary.Codes), interned) << read << " batch " << batch;
                 for (int64_t i = 0; dictionary.Hashes && i < dictionary.Size; ++i) {
                     EXPECT_EQ(dictionary.Hashes[i], EntryHash(dictionary, i)) << read;
+                    byString.try_emplace(HandleEntry(dictionary, i), dictionary.Codes[i]);
+                    EXPECT_EQ(byString.at(HandleEntry(dictionary, i)), dictionary.Codes[i]) << read;
                 }
                 for (int64_t i = 0; i < rowSet.RowCount; ++i, ++row) {
                     const int64_t bit = column.MaskBitOffset + i;

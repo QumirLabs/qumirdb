@@ -270,7 +270,9 @@ constexpr const char* CacheSchemaVersion = "v1";
 // qdb_sv_sv_eq compares the sizes before the bytes.
 // Row join build rows own their strings in the owned arena; row_join.oz keeps no build batch.
 // qumirdb.oz gains qdb_dict_entry, qdb_dict_size, qdb_dict_byte and qdb_dict_test.
-constexpr const char* KernelLibVersion = "98";
+// StringDictionary trades Unique for the interned Codes; qumirdb.oz gains DictKey and
+// qdb_dict_code, string_ops.oz the DictKey qdb_string_hash.
+constexpr const char* KernelLibVersion = "99";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

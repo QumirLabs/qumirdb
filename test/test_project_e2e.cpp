@@ -256,7 +256,7 @@ TEST(ProjectE2E, DictDecodeCopiesOnlyTheSelectedRows) {
     const std::array<int64_t, 4> entries = {0, 0, 3, 8};
     const TStringDictionary dictionary{
         .Size = 3, .Offsets = entries.data(),
-        .Data = reinterpret_cast<const uint8_t*>(bytes.data()), .Hashes = nullptr, .Unique = true};
+        .Data = reinterpret_cast<const uint8_t*>(bytes.data()), .Hashes = nullptr, .Codes = nullptr};
     std::array<int32_t, 4> codes = {2, 1, 1, 2};
     std::array<int64_t, 4> keys = {7, 8, 9, 10};
     std::array<uint8_t, 4> selection = {0, 1, 1, 0};

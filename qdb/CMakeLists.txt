@@ -25,6 +25,7 @@ add_library(qumirdb
     io/parquet/row_group_predicate.cpp
     io/row_layouts.cpp
     io/rowset_ops.cpp
+    io/string_codes.cpp
     io/text/sink.cpp
     plan/ops/source.cpp
     plan/ops/filter.cpp

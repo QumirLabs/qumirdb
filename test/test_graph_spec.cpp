@@ -208,7 +208,7 @@ TEST(GraphSpec, ScanFilterProjectRecordsRoundTrip)
         .Path = "/data/t.parquet", .RowGroups = std::vector<int32_t>{4, 5, 6},
         .Morsels = TScanMorselsSpec{
             .Queue = 7, .Ends = {1, 3}, .RuntimeFilters = {{.Filter = 2, .Key = 1, .Column = "b"}}},
-        .DictionaryColumns = {{.Name = "a"}, {.Name = "b", .NeedHashes = true}}}));
+        .DictionaryColumns = {{.Name = "a"}, {.Name = "b", .Interned = true}}}));
     spec.Nodes.push_back(Node("filter", "", TFilterNode{.In = {0, 2}, .Out = {1, 2}, .Plan = {.Kernel = 2}}));
     spec.Nodes.push_back(Node("filter", "", TFilterNode{
         .Plan = {.Kernel = 3, .KeptInputColumns = std::vector<int32_t>{2, 0}}}));
@@ -248,7 +248,7 @@ TEST(GraphSpec, ScanFilterProjectRecordsRoundTrip)
     EXPECT_EQ(morsels->RuntimeFilters,
         (std::vector<TScanRuntimeFilterSpec>{{.Filter = 2, .Key = 1, .Column = "b"}}));
     EXPECT_EQ(std::get<TParquetScanNode>(back.Nodes[4].Body).DictionaryColumns,
-        (std::vector<TDictionaryColumn>{{.Name = "a"}, {.Name = "b", .NeedHashes = true}}));
+        (std::vector<TDictionaryColumn>{{.Name = "a"}, {.Name = "b", .Interned = true}}));
     EXPECT_TRUE(std::get<TParquetScanNode>(back.Nodes[2].Body).DictionaryColumns.empty());
 
     EXPECT_EQ(std::get<TFilterNode>(back.Nodes[5].Body).Plan.Kernel, 2u);
