@@ -1,5 +1,6 @@
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/exec/runtime_context.h>
+#include <qdb/io/io.h>
 #include <qdb/kernel/generated.h>
 
 #include <algorithm>
@@ -97,11 +98,6 @@ void Free(std::vector<T>& storage) {
     std::vector<T>().swap(storage);
 }
 
-size_t SelectedRows(size_t rows, std::span<const uint8_t> selection) {
-    return selection.empty() ? rows : static_cast<size_t>(std::count_if(
-        selection.begin(), selection.end(), [](uint8_t value) { return value != 0; }));
-}
-
 void CheckBatchSizes(size_t rows, size_t output, size_t selection) {
     if (rows != output || (selection != 0 && selection != rows)) {
         throw std::logic_error("runtime filter batch size mismatch");
@@ -149,10 +145,11 @@ size_t IRuntimeFilterProbe::MayContainBatch(
     std::span<const uint64_t> hashes,
     std::span<uint8_t> output,
     TRuntimeFilterProbeState& state,
+    size_t selected,
     std::span<const uint8_t> selection) const
 {
     const size_t accepted = MayContainWindow(hashes, output, selection);
-    EndBatch(state, SelectedRows(hashes.size(), selection), accepted);
+    EndBatch(state, selected, accepted);
     return accepted;
 }
 
@@ -198,7 +195,7 @@ void TRuntimeFilterBuilder::Add(
     std::span<const uint64_t> hashes, std::span<const uint8_t> selection)
 {
     CheckBatchSizes(hashes.size(), hashes.size(), selection.size());
-    BuildRows_ += SelectedRows(hashes.size(), selection);
+    BuildRows_ += SelectedRows(hashes.size(), selection.empty() ? nullptr : selection.data());
     size_t row = 0;
     // The kernel stops only to ask for storage or an insert, and continues
     // from that row.

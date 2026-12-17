@@ -439,13 +439,6 @@ ETaskResult TSourceTask::Execute() {
 
 namespace {
 
-// The rows of `rows` that `selection` selects: all without one.
-size_t SelectedRows(size_t rows, const uint8_t* selection) {
-    return selection
-        ? static_cast<size_t>(std::count_if(selection, selection + rows, [](uint8_t value) { return value != 0; }))
-        : rows;
-}
-
 // The hash kernel writes the hashes of selected rows only, and the probe writes
 // every mask byte, so neither buffer is zeroed.
 struct TRuntimeFilterRowSetData {
@@ -540,7 +533,7 @@ size_t TScanFilter::Filter(TRowSet& batch) {
         uint8_t* output = i == Last_ ? Selection_.get()
             : selection == StageMasks_[0].data() ? StageMasks_[1].data() : StageMasks_[0].data();
         const size_t accepted = stage.Probe->MayContainBatch(
-            std::span<const uint64_t>(hashes, rows), std::span<uint8_t>(output, rows), *stage.State,
+            std::span<const uint64_t>(hashes, rows), std::span<uint8_t>(output, rows), *stage.State, selected,
             selection ? std::span<const uint8_t>(selection, rows) : std::span<const uint8_t>{});
         selection = output;
         selected = accepted;
@@ -647,7 +640,7 @@ ETaskResult TRuntimeFilterTask::Execute() {
             data->Selection = std::make_unique_for_overwrite<uint8_t[]>(rows);
             const size_t kept = Code_->Probe->MayContainBatch(
                 std::span<const uint64_t>(data->Hashes.get(), rows),
-                std::span<uint8_t>(data->Selection.get(), rows), *ProbeState_, selection);
+                std::span<uint8_t>(data->Selection.get(), rows), *ProbeState_, selected, selection);
             if (!kept) {
                 Release(&CurrentInput_);
                 CurrentInput_ = {};

@@ -2,6 +2,7 @@
 
 #include <qdb/io/physical_row_id.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -70,6 +71,13 @@ struct TRowSet {
 
 inline void Retain(TRowSet* rs) {
     ++rs->RefCount;
+}
+
+// The rows of `rows` that `selection` selects: all without one.
+inline size_t SelectedRows(size_t rows, const uint8_t* selection) {
+    return selection
+        ? static_cast<size_t>(std::count_if(selection, selection + rows, [](uint8_t value) { return value != 0; }))
+        : rows;
 }
 
 inline void Release(TRowSet* rs) {

@@ -200,11 +200,13 @@ public:
     // filter only after it decides: how the next batch is taken, then its rows.
     virtual ERuntimeFilterBatch NextBatch(TRuntimeFilterProbeState& state) const;
     virtual void CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch batch) const;
-    // Requires a successful BeginBatch. Returns the number of accepted rows.
+    // Requires a successful BeginBatch, whose rows `selected` are: those `selection`
+    // selects, all without one. Returns the number of accepted rows.
     size_t MayContainBatch(
         std::span<const uint64_t> hashes,
         std::span<uint8_t> output,
         TRuntimeFilterProbeState& state,
+        size_t selected,
         std::span<const uint8_t> selection = {}) const;
     // MayContainBatch is MayContainWindow, then EndBatch with the rows that came in
     // selected and the rows accepted.
