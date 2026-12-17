@@ -1078,9 +1078,9 @@ TEST(IOTest, ScanDecimalPagesOfEveryPhysicalType) {
 // offsets, REQUIRED and with NULLs, from dictionary pages that fall back to PLAIN, PLAIN v1 and v2
 // pages, and DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY pages (whose decoder hands out pointers
 // into its own buffer). Values are empty, 1 to 23 bytes long and longer than a page; a row group
-// is all NULL (all empty when REQUIRED). With an Arrow column beside it, a batch crosses row groups
-// and ends inside a page; alone, every row group is a batch. Read as dictionary codes, the chunks
-// that are not all dictionary-encoded give batch dictionaries of their values.
+// is all NULL (all empty when REQUIRED). Every row group is a batch, read alone or beside another
+// column. Read as dictionary codes, the chunks that are not all dictionary-encoded give batch
+// dictionaries of their values.
 TEST(IOTest, ScanStringPagesOfEveryLayout) {
     constexpr int64_t rows = 300007;
     const std::vector<int64_t> rowGroupEnds = {120000, 150000, rows};
@@ -1229,7 +1229,7 @@ TEST(IOTest, ScanStringPagesOfEveryLayout) {
                     }
                     EXPECT_EQ(row, rows) << read;
                     EXPECT_EQ(mismatches, 0) << read;
-                    if (nullable && columns.size() == 1) {
+                    if (nullable) {
                         EXPECT_EQ(allNullBatches, 1) << read;
                     }
                 }
@@ -1361,9 +1361,8 @@ TEST(IOTest, ScansInternTheirChunksConcurrently) {
 }
 
 // A column whose chunks are all dictionary-encoded comes as int32 codes into the dictionary
-// of its chunk: a NULL row has code 0, and a batch across row groups indexes one dictionary
-// that joins theirs. An interned column hashes the entries and gives a string one code in
-// every batch.
+// of its chunk, a batch per row group: a NULL row has code 0. An interned column hashes the
+// entries and gives a string one code in every batch.
 TEST(IOTest, ScanDictionaryStringsAsCodes) {
     constexpr int64_t rowGroupRows = 1000;
     constexpr int64_t rows = 3 * rowGroupRows;
@@ -1409,14 +1408,9 @@ TEST(IOTest, ScanDictionaryStringsAsCodes) {
                 const auto& column = rowSet.Columns[0];
                 ASSERT_TRUE(column.Dictionary) << read;
                 const auto& dictionary = *column.Dictionary;
-                if (alone) {
-                    // A row group per batch: the dictionary of its chunk.
-                    EXPECT_EQ(rowSet.RowCount, rowGroupRows) << read;
-                    const auto size = batch < values.size() ? values[batch].size() : 1;
-                    EXPECT_EQ(dictionary.Size, static_cast<int64_t>(size)) << read << " batch " << batch;
-                } else {
-                    EXPECT_EQ(rowSet.RowCount, rows) << read;
-                }
+                EXPECT_EQ(rowSet.RowCount, rowGroupRows) << read;
+                const auto size = batch < values.size() ? values[batch].size() : 1;
+                EXPECT_EQ(dictionary.Size, static_cast<int64_t>(size)) << read << " batch " << batch;
                 EXPECT_EQ(static_cast<bool>(dictionary.Hashes), interned) << read << " batch " << batch;
                 EXPECT_EQ(static_cast<bool>(dictionary.Codes), interned) << read << " batch " << batch;
                 for (int64_t i = 0; dictionary.Hashes && i < dictionary.Size; ++i) {
