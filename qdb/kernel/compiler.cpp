@@ -281,7 +281,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // The project step leaves the slots of dropped rows unset instead of zeroed.
 // aht_init takes the empty key of an aggregate without keys.
 // A pipeline step fills its dictionary tables once per input batch (Prepare, Tables).
-constexpr const char* KernelLibVersion = "104";
+// runtime_filter.oz: one register-blocked Bloom filter; rf_exact_* and the vector probe go.
+constexpr const char* KernelLibVersion = "105";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
