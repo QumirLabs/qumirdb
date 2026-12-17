@@ -899,6 +899,38 @@ that byte with `memchr`, skipping positions where the match cannot resume.
 An underscore can consume any byte, so the matcher tries each position
 when an underscore follows the `%`.
 
+### 4.13 Branch-free filter predicates
+
+A filter kernel expands each top-level conjunct of its predicate on its own. A
+row passes when every conjunct is TRUE, so the AND between them needs no
+three-valued logic: a conjunct over nullable values counts only when it is TRUE.
+
+A conjunct is computed eagerly only when that cannot change what the query
+observes: it reads only fixed-width columns and cannot fail on any input, NULL
+included. Its operators and calls must be on the whitelists of total operators
+and total runtime functions: comparisons, `AND`, `OR`, `NOT`, wrapping `+ - *`,
+`/` and `%` by a literal other than 0 and -1, casts into a float, a bool, a 64-
+or 128-bit integer or a Nullable of one, and runtime functions that cannot fail,
+such as `IS NULL`, the unchecked decimal rescaling and the search of a long
+constant `IN` list. A string enters only as the table of such a list. The eager
+conjuncts are computed for every row the input selects, with their `AND` and
+`OR` as bitwise operations, and combined into the row's mask byte with a bitwise
+AND. The loop then has no branches and vectorizes. With short-circuit
+evaluation, a column that only a later conjunct reads is loaded behind a branch,
+and the compiler cannot move a conditional load before it. The early loads are
+safe: a fixed-width column is readable at every row, also at a NULL.
+
+Any other conjunct keeps its short-circuit position after the mask, in query
+order, and runs only for the rows the eager conjuncts keep. Examples are an
+integer `abs` (it overflows), a checked decimal conversion, a cast through the
+cast table, and a division by a column. A conjunct over strings is lazy too,
+because of its byte loads rather than any risk of failing.
+
+```sql
+WHERE a < 0.7 AND b * c < 0.7 AND n % 10 <> 0   -- one vector loop
+WHERE v > -10 AND abs(v) < 10                   -- abs(v) only where v > -10
+```
+
 ## 5. Helpers that are not optimizations
 
 - `TConstFolder` is a helper, not a pipeline pass. UNION ALL pushdown uses it

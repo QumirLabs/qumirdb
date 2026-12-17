@@ -100,6 +100,8 @@ struct TOperatorKernelSpec {
 
 std::string_view KernelKindName(EOperatorKernelKind kind);
 
+// Expressions are the expanded conjuncts of `predicate`, in order: a row passes when
+// every one is TRUE.
 TOperatorKernelSpec BuildFilterKernelSpec(
     NQumir::NAst::TTypeFactory& types,
     const NKernel::TAnnotationContext& annotation,

@@ -143,12 +143,13 @@ std::vector<NQumir::NAst::TExprPtr> GenStageEntriesAst(
 // the mask of the rows of rowSet that pass into selection and returns their
 // count. A row outside rowSet.Selection (null = every row) gets 0 and its
 // columns are not read.
+// A row passes when every one of `conjuncts` (BuildFilterKernelSpec) is TRUE.
 // fieldIndices maps each field name to its index in TRowSet.Columns. With
 // dictionary tables, filter_tables(rowSet, arena, regexHandles, tables) fills
 // them once per input batch, and the entry point reads them.
 NQumir::NAst::TExprPtr GenFilterKernelAst(
     NQumir::NAst::TTypeFactory& types,
-    NQumir::NAst::TExprPtr predicate,
+    std::vector<NQumir::NAst::TExprPtr> conjuncts,
     const NQumir::NAst::TStructType& inputType,
     const std::unordered_map<std::string, int32_t>& fieldIndices,
     NQumir::NAst::TTypePtr columnType,

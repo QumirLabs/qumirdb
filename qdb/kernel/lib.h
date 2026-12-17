@@ -70,7 +70,7 @@ ParseFunctionLibrary(
 std::expected<NQumir::NAst::TExprPtr, NQumir::TError>
 BuildFilterProgramAst(
     NQumir::NAst::TTypeFactory& types,
-    NQumir::NAst::TExprPtr predicate,
+    std::vector<NQumir::NAst::TExprPtr> conjuncts,
     const NQumir::NAst::TStructType& inputType,
     const std::unordered_map<std::string, int32_t>& fieldIndices,
     NQumir::NAst::TTypePtr columnType,

@@ -172,9 +172,11 @@ precomputed hash. A selection only shrinks on the way downstream, so a row that
 is still selected always has its hash.
 
 A runtime error of a row that a filter has dropped (an integer `abs` overflow, a
-value that does not fit its DECIMAL precision) does not fail the query. One
-conjunct of a predicate does not guard another, since SQL leaves the order in
-which a condition's parts are evaluated open.
+value that does not fit its DECIMAL precision) does not fail the query. A
+conjunct that can fail runs only for the rows the conjuncts that cannot fail
+keep ([optimizations](optimizations.md#413-branch-free-filter-predicates));
+beyond that, SQL leaves the order in which a condition's parts are evaluated
+open.
 
 The important ownership split is:
 

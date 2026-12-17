@@ -18,6 +18,7 @@
     "deferred_coalesce.sql": {"tables": {"t": "deferred"}, "order": "ordered", "execute": ["llvm", "vm"]},
     "deferred_decimal.sql": {"tables": {"t": "deferred"}, "order": "ordered"},
     "masked_filtered_out.sql": {"tables": {"t": "masked"}, "order": "ordered", "execute": ["llvm", "vm"]},
-    "masked_output_row.sql": {"tables": {"t": "masked"}, "expect_error": true}
+    "masked_output_row.sql": {"tables": {"t": "masked"}, "expect_error": true},
+    "filter_guard.sql": {"tables": {"t": "deferred"}, "order": "ordered", "execute": ["llvm", "vm"]}
   }
 }
