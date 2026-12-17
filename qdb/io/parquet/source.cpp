@@ -1359,6 +1359,7 @@ size_t TParquetSource::FilterKeys(
         columns[ColumnScans_[scan].Position] = TColumn{
             .Data = NumericData(values),
             .Mask = values->null_count() > 0 ? values->null_bitmap_data() : nullptr,
+            .MaskBitOffset = static_cast<int32_t>(values->offset()),
         };
     }
     TRowSet keys{
