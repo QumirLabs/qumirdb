@@ -1,0 +1,7 @@
+union-all
+├─ project (k, op)
+│  └─ filter (== |t.a| |t.b|)
+│     └─ source t AS t row-groups (== |t.a| |t.b|)
+└─ project (k, op)
+   └─ filter (!= |t_1.a| |t_1.b|)
+      └─ source t AS t_1 row-groups (!= |t_1.a| |t_1.b|)

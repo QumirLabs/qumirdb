@@ -11,6 +11,7 @@
     "ranked": {"json": "tables/ranked.json", "parquet": {"row_group_rows": 3}},
     "urls": {"json": "tables/urls.json"},
     "labels": {"json": "tables/labels.json"},
+    "string_pairs": {"json": "tables/string_pairs.json"},
     "words": {"json": "tables/words.json", "parquet": {"row_group_rows": 4}},
     "outer_short": {"json": "tables/outer_short.json", "parquet": {"row_group_rows": 2}},
     "outer_long": {"json": "tables/outer_long.json", "parquet": {"row_group_rows": 2}}
@@ -21,6 +22,7 @@
     "filter_project.sql": {"order": "unordered"},
     "filter_strings.sql": {"tables": {"t": "labels"}, "order": "unordered"},
     "aggregate.sql": {"tables": {"t": "groups"}, "order": "unordered"},
+    "string_columns_eq.sql": {"tables": {"t": "string_pairs"}, "order": "unordered"},
     "string_min_max.sql": {"tables": {"t": "words"}, "order": "unordered"},
     "join.sql": {"order": "unordered"},
     "cross_join.sql": {"tables": {"r": "bounds"}, "order": "unordered"},
