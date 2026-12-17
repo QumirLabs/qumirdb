@@ -333,6 +333,9 @@ The implementation relies on these invariants:
   drained; the hash tables are freed before that, once these pairs are known;
 - a `TRowId` with non-negative batch index always refers to a retained input
   batch;
+- the row join table retains no build batch: a build row copies its string key
+  and payload bytes into an arena the join owns, so only the selected rows'
+  strings outlive their batch;
 - stream-side output is copied into owned output buffers before `Release` of
   the stream batch.
 

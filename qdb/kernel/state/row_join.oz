@@ -16,12 +16,12 @@
   ;; appends its pairs; EmitByMark appends the rows of an arena that the marks
   ;; select; Materialize gathers the output rows of the pairs; Measure sizes a
   ;; batch. EmitByMark is null unless the join emits by mark, AppendNullKeys unless
-  ;; it is an ANTI join that does.
+  ;; it is an ANTI join that does. The appends copy the strings of the rows to the
+  ;; owned arena, so every build batch is given back once it is appended.
   ;;
   ;; Its words (KernelParams.Words): the build port; the probe bytes it may hold
-  ;; while it builds; 1 when a build row points into its batch; the key count k, the
-  ;; k build key columns, the k probe key columns; the width of each probe column
-  ;; for Measure.
+  ;; while it builds; the key count k, the k build key columns, the k probe key
+  ;; columns; the width of each probe column for Measure.
   ;;
   ;; The build input comes first, but while it has no batch the join takes and holds
   ;; probe batches, so the probe pipeline does not wait for a slow build. With the
@@ -31,8 +31,10 @@
   (type RowJoinState <struct
     (Params <ptr KernelParams>)
     (Init <fnptr void (<ref RowArena>)>)
-    (Append <fnptr bool (<ref RowArena> <ref TRowSet> <ptr i64>)>)
-    (AppendNullKeys <fnptr bool (<ref RowArena> <ref TRowSet> <ptr i64>)>)
+    (Append <fnptr bool (<ref RowArena> <ref TRowSet> <ptr i64>
+                         <ref <ptr <ptr u8>>> <ref i64> <ref i64>)>)
+    (AppendNullKeys <fnptr bool (<ref RowArena> <ref TRowSet> <ptr i64>
+                                 <ref <ptr <ptr u8>>> <ref i64> <ref i64>)>)
     (Build <fnptr bool (<ref RowTable> <ref RowArena>)>)
     (Probe <fnptr bool (<ref RowTable> <ref RowScratch> <ref TRowSet> <ptr i64> <ref PairBuffer> <ptr i8>)>)
     (EmitByMark <fnptr bool (<ref RowArena> <ref PairBuffer>)>)
@@ -40,7 +42,6 @@
     (Measure <fnptr void (<ref TRowSet> <ptr i64> <ptr i64>)>)
     (BuildPort i64)
     (HoldBytes i64)
-    (KeepsBuild bool)
     (BuildKeys <ptr i64>)
     (ProbeKeys <ptr i64>)
     (ProbeWidths <ptr i64>)
@@ -49,8 +50,10 @@
     (NullKeys RowArena)
     (Table RowTable)
     (Scratch RowScratch)
-    ;; The build batches the rows point into.
-    (Built JoinStore)
+    ;; The owned arena of both arenas' strings (owned_blocks.oz).
+    (OwnedBlocks <ptr <ptr u8>>)
+    (OwnedBlockCount i64)
+    (OwnedBlockCapacity i64)
     ;; The held probe batches, the next one to probe, their bytes; a batch's rows and bytes.
     (Held JoinStore)
     (HeldNext i64)
@@ -69,8 +72,10 @@
   (fun qdb_row_join_create
        ((var params <ptr KernelParams>)
         (var init <fnptr void (<ref RowArena>)>)
-        (var append <fnptr bool (<ref RowArena> <ref TRowSet> <ptr i64>)>)
-        (var append_null_keys <fnptr bool (<ref RowArena> <ref TRowSet> <ptr i64>)>)
+        (var append <fnptr bool (<ref RowArena> <ref TRowSet> <ptr i64>
+                                 <ref <ptr <ptr u8>>> <ref i64> <ref i64>)>)
+        (var append_null_keys <fnptr bool (<ref RowArena> <ref TRowSet> <ptr i64>
+                                           <ref <ptr <ptr u8>>> <ref i64> <ref i64>)>)
         (var build <fnptr bool (<ref RowTable> <ref RowArena>)>)
         (var probe <fnptr bool (<ref RowTable> <ref RowScratch> <ref TRowSet> <ptr i64> <ref PairBuffer> <ptr i8>)>)
         (var emit_by_mark <fnptr bool (<ref RowArena> <ref PairBuffer>)>)
@@ -79,8 +84,8 @@
     (block
       (var words = (field (index params 0) Words))
       (var word_bytes = (call builtin::sizeof (cast 0 <ptr i64>)))
-      (var key_bytes = (* (index words 3) word_bytes))
-      (var build_keys = (+ (cast words i64) (* 4 word_bytes)))
+      (var key_bytes = (* (index words 2) word_bytes))
+      (var build_keys = (+ (cast words i64) (* 3 word_bytes)))
       ;; Zeroed: nothing is built, held, probed or pending.
       (var states = (cast (call qdb_alloc_zeroed (call builtin::sizeof (cast 0 <ptr RowJoinState>)))
                           <ptr RowJoinState>))
@@ -95,7 +100,6 @@
       (field_assign (index states 0) Measure measure)
       (field_assign (index states 0) BuildPort (index words 0))
       (field_assign (index states 0) HoldBytes (index words 1))
-      (field_assign (index states 0) KeepsBuild (!= (index words 2) 0))
       (field_assign (index states 0) BuildKeys (cast build_keys <ptr i64>))
       (field_assign (index states 0) ProbeKeys (cast (+ build_keys key_bytes) <ptr i64>))
       (field_assign (index states 0) ProbeWidths (cast (+ build_keys (* 2 key_bytes)) <ptr i64>))
@@ -104,18 +108,16 @@
       (call init (field (index states 0) NullKeys))
       (return (cast states <ptr u8>))))
 
-  ;; Appends a build batch, which is given back unless the rows point into it.
+  ;; Appends a build batch, which the rows do not point into: it is given back.
   (fun qdb_row_join_append ((var st <ref RowJoinState>) (var input <ptr TRowSet>)) -> bool
     (block
-      (if (! (call (field st Append) (field st Arena) (index input 0) (field st BuildKeys)))
+      (if (! (call (field st Append) (field st Arena) (index input 0) (field st BuildKeys)
+               (field st OwnedBlocks) (field st OwnedBlockCount) (field st OwnedBlockCapacity)))
         (block (return #f)))
       (if (!= (cast (field st AppendNullKeys) i64) 0)
         (block
-          (if (! (call (field st AppendNullKeys) (field st NullKeys) (index input 0) (field st BuildKeys)))
-            (block (return #f)))))
-      (if (! (field st KeepsBuild))
-        (block (return #t)))
-      (var stored = (call qdb_join_store (field st Built) input (field st BuildPort)))
+          (return (call (field st AppendNullKeys) (field st NullKeys) (index input 0) (field st BuildKeys)
+                    (field st OwnedBlocks) (field st OwnedBlockCount) (field st OwnedBlockCapacity)))))
       (return #t)))
 
   ;; Builds the table over the arena once the build input ends.
@@ -126,9 +128,16 @@
       (field_assign st BuildDone #t)
       (var capacity = (field (field st Table) Capacity))
       (var rows = (+ (field (field st Arena) Rows) (field (field st NullKeys) Rows)))
-      ;; 8 bytes an entry.
-      (call qdb_observe_build_table (field st BuildPort) (field (field st Table) Keys) capacity
-        (+ (* capacity 8) (* rows (field (field st Arena) RowBytes))))
+      ;; 8 bytes an entry; the owned strings in chunks after a 24-byte header.
+      (var bytes = (+ (* capacity 8) (* rows (field (field st Arena) RowBytes))))
+      (var blocks = (field st OwnedBlocks))
+      (var i = 0)
+      (while (< i (field st OwnedBlockCount))
+        (block
+          (var header = (cast (index blocks i) <ptr i64>))
+          (= bytes (+ bytes 24 (index header 1)))
+          (= i (+ i 1))))
+      (call qdb_observe_build_table (field st BuildPort) (field (field st Table) Keys) capacity bytes)
       (return #t)))
 
   ;; Holds a probe batch until the table is built. All its rows count for the
@@ -229,9 +238,7 @@
                   (if (! (field st ProbeDone))
                     (block (return (call qdb_kernel_need_input (- 1 build_port)))))
                   (if (|| (field st MarksEmitted) (== (cast (field st EmitByMark) i64) 0))
-                    (block
-                      (call qdb_join_release_batches (field st Built) build_port)
-                      (return (call qdb_kernel_finished))))
+                    (block (return (call qdb_kernel_finished))))
                   (if (! (call qdb_row_join_emit_marks st))
                     (block (return (call qdb_kernel_error))))))))))
       (return (call qdb_kernel_finished))))
