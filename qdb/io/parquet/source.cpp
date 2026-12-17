@@ -1396,17 +1396,22 @@ bool TParquetSource::Read(TRowSet& rowSet, IScanFilter* filter) {
             continue;
         }
         const bool filtered = filter->Begin(static_cast<size_t>(rows));
-        if (filtered) {
-            ReadWindows(rows, windowed, *filter, reads);
-        }
-        ReadBatch(rows, reads, rowSet);
         if (!filtered) {
+            ReadBatch(rows, reads, rowSet);
             return true;
         }
+        ReadWindows(rows, windowed, *filter, reads);
         if (filter->End() == 0) {
-            Release(&rowSet);
+            // The other columns of a batch the filters drop are not decoded.
+            for (size_t scan = 0; scan < ColumnScans_.size(); ++scan) {
+                if (!reads[scan].Values) {
+                    ColumnScans_[scan].Scan->Skip(rows);
+                }
+            }
+            ReaderRowOffset_ += rows;
             continue;
         }
+        ReadBatch(rows, reads, rowSet);
         filter->Attach(rowSet);
         return true;
     }

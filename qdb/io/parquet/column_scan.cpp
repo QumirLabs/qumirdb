@@ -583,6 +583,42 @@ TColumnRead TParquetColumnScan::Finish() {
         Type_, batch.Rows, {std::move(batch.Nulls), std::move(batch.Values)}, batch.NullCount))};
 }
 
+void TParquetColumnScan::Skip(int64_t rows) {
+    while (rows > 0) {
+        auto& reader = Reader();
+        int64_t skipped = 0;
+        switch (reader.type()) {
+            case parquet::Type::BOOLEAN:
+                skipped = static_cast<parquet::BoolReader&>(reader).Skip(rows);
+                break;
+            case parquet::Type::INT32:
+                skipped = static_cast<parquet::Int32Reader&>(reader).Skip(rows);
+                break;
+            case parquet::Type::INT64:
+                skipped = static_cast<parquet::Int64Reader&>(reader).Skip(rows);
+                break;
+            case parquet::Type::FLOAT:
+                skipped = static_cast<parquet::FloatReader&>(reader).Skip(rows);
+                break;
+            case parquet::Type::DOUBLE:
+                skipped = static_cast<parquet::DoubleReader&>(reader).Skip(rows);
+                break;
+            case parquet::Type::BYTE_ARRAY:
+                skipped = static_cast<parquet::ByteArrayReader&>(reader).Skip(rows);
+                break;
+            case parquet::Type::FIXED_LEN_BYTE_ARRAY:
+                skipped = static_cast<parquet::FixedLenByteArrayReader&>(reader).Skip(rows);
+                break;
+            default:
+                throw std::logic_error("parquet column scan: cannot skip a column of this physical type");
+        }
+        if (skipped == 0) {
+            throw std::runtime_error("parquet column scan: the column ended before its rows");
+        }
+        rows -= skipped;
+    }
+}
+
 parquet::ColumnReader& TParquetColumnScan::Reader() {
     while (!Reader_ || !Reader_->HasNext()) {
         if (NextRowGroup_ == RowGroups_.size()) {

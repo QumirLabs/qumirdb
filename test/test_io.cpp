@@ -20,6 +20,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -1434,6 +1436,122 @@ TEST(IOTest, ScanDictionaryStringsAsCodes) {
             EXPECT_EQ(row, rows) << read;
         }
     }
+}
+
+namespace {
+
+// Keeps the rows whose key, the scan's first column, `keep` keeps, as a runtime filter does.
+class TKeyFilter final : public IScanFilter {
+public:
+    explicit TKeyFilter(std::function<bool(int64_t)> keep)
+        : Keep_(std::move(keep))
+    {}
+
+    std::span<const int64_t> Columns() const override {
+        return Columns_;
+    }
+
+    bool Begin(size_t rows) override {
+        Selection_.assign(rows, 0);
+        return true;
+    }
+
+    void Window(TRowSet& window, size_t start) override {
+        const auto* keys = reinterpret_cast<const int64_t*>(window.Columns[0].Data);
+        for (int64_t i = 0; i < window.RowCount; ++i) {
+            Selection_[start + static_cast<size_t>(i)] = Keep_(keys[i]) ? 1 : 0;
+        }
+        ++Windows;
+    }
+
+    size_t End() override {
+        return static_cast<size_t>(std::ranges::count(Selection_, 1));
+    }
+
+    void Attach(TRowSet& batch) override {
+        Kept.push_back(std::move(Selection_));
+        batch.Selection = Kept.back().data();
+    }
+
+    size_t Windows = 0;
+    std::deque<std::vector<uint8_t>> Kept;
+
+private:
+    const std::function<bool(int64_t)> Keep_;
+    const std::vector<int64_t> Columns_{0};
+    std::vector<uint8_t> Selection_;
+};
+
+} // namespace
+
+// A scan with a filter decodes the filter's key first: the other columns of a batch the filter
+// drops whole are skipped, and those of the next batches still line up with their keys.
+TEST(IOTest, FilteredScanSkipsTheBatchesItsFilterDrops) {
+    constexpr int64_t rowGroupRows = 3000;
+    constexpr int64_t rows = 4 * rowGroupRows;
+    auto value = [](int64_t row) -> std::optional<int32_t> {
+        if (row % 7 == 3) {
+            return std::nullopt;
+        }
+        return static_cast<int32_t>(row % 50);
+    };
+    const std::string path = "/tmp/test_io_qdb_filtered_scan.parquet";
+    {
+        arrow::Int64Builder keys;
+        arrow::Int32Builder values;
+        arrow::Int64Builder plain;
+        for (int64_t row = 0; row < rows; ++row) {
+            ASSERT_TRUE(keys.Append(row).ok());
+            const auto v = value(row);
+            ASSERT_TRUE((v ? values.Append(*v) : values.AppendNull()).ok());
+            ASSERT_TRUE(plain.Append(row * 3).ok());
+        }
+        auto schema = arrow::schema({
+            arrow::field("k", arrow::int64(), false),
+            arrow::field("v", arrow::int32()),
+            arrow::field("p", arrow::int64(), false),
+        });
+        auto table = arrow::Table::Make(schema, {
+            keys.Finish().ValueOrDie(), values.Finish().ValueOrDie(), plain.Finish().ValueOrDie()});
+        auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+        ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, rowGroupRows).ok());
+    }
+    // The filter drops row groups 1 and 3 whole and keeps every tenth row of the others.
+    TKeyFilter filter([](int64_t key) {
+        return key / rowGroupRows % 2 == 0 && key % 10 == 0;
+    });
+    NQdb::TParquetFile file(path);
+    auto source = file.MakeSource(std::nullopt, TColumnNames{"k", "v", "p"});
+    std::vector<int64_t> firstKeys;
+    int64_t kept = 0;
+    TRowSet rowSet{};
+    while (source->NextFiltered(rowSet, filter)) {
+        ASSERT_EQ(rowSet.ColumnCount, 3);
+        ASSERT_NE(rowSet.Selection, nullptr);
+        const auto* keys = reinterpret_cast<const int64_t*>(rowSet.Columns[0].Data);
+        const auto& values = rowSet.Columns[1];
+        const auto* plain = reinterpret_cast<const int64_t*>(rowSet.Columns[2].Data);
+        firstKeys.push_back(keys[0]);
+        for (int64_t i = 0; i < rowSet.RowCount; ++i) {
+            const int64_t row = keys[i];
+            ASSERT_EQ(rowSet.Selection[i] != 0, row % 10 == 0) << "row " << row;
+            if (!rowSet.Selection[i]) {
+                continue;
+            }
+            ++kept;
+            const int64_t bit = values.MaskBitOffset + i;
+            const bool valid = !values.Mask || (values.Mask[bit / 8] >> (bit % 8) & 1);
+            ASSERT_EQ(valid, value(row).has_value()) << "row " << row;
+            if (valid) {
+                EXPECT_EQ(reinterpret_cast<const int32_t*>(values.Data)[i], *value(row)) << "row " << row;
+            }
+            EXPECT_EQ(plain[i], row * 3) << "row " << row;
+        }
+        NQdb::Release(&rowSet);
+    }
+    EXPECT_EQ(firstKeys, (std::vector<int64_t>{0, 2 * rowGroupRows}));
+    EXPECT_EQ(kept, 2 * rowGroupRows / 10);
+    EXPECT_GT(filter.Windows, 0u);
 }
 
 // The scan reads a string column as codes only when the footer proves it for every chunk

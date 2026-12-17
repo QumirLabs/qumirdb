@@ -96,6 +96,9 @@ public:
     // The batch, once the windows cover it.
     TColumnRead Finish();
 
+    // Passes the next `rows` rows without storing them: a page they cover whole is not decoded.
+    void Skip(int64_t rows);
+
 private:
     // The column reader of the current row group with values left.
     parquet::ColumnReader& Reader();
