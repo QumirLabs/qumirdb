@@ -186,8 +186,7 @@ TOperatorKernelSpec BuildFilterKernelSpec(
         .ReferencedColumns = std::move(referenced),
         .Expressions = {expanded},
         .Entrypoints = {
-            {.Name = "filter_create", .Abi = "ptr u8(ptr KernelParams)"},
-            {.Name = "filter_execute", .Abi = "i64(ptr u8, i64, ptr TRowSet, ref TRowSet)"},
+            {.Name = "filter_entry", .Abi = "void(ref TRowSet, ptr u8, ptr i8, ptr ptr i8)"},
         },
         .SourceModules = {"qumirdb"},
     };
@@ -242,8 +241,7 @@ TOperatorKernelSpec BuildProjectKernelSpec(
         .ReferencedColumns = std::move(referenced),
         .Expressions = expanded,
         .Entrypoints = {
-            {.Name = "project_create", .Abi = "ptr u8(ptr KernelParams)"},
-            {.Name = "project_execute", .Abi = "i64(ptr u8, i64, ptr TRowSet, ref TRowSet)"},
+            {.Name = "project_entry", .Abi = "void(ref TRowSet, ptr ptr u8, ptr i8, ptr ptr i8, ptr u8)"},
         },
         .SourceModules = {"qumirdb"},
     };

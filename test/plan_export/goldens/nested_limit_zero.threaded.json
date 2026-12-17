@@ -25,71 +25,9 @@
     },
     {
       "entrypoints": {},
-      "id": 2,
-      "kind": "kernel",
-      "label": "project",
-      "output": [
-        {
-          "name": "k",
-          "nullable": false,
-          "type": "i64"
-        }
-      ],
-      "stageId": 5,
-      "words": [
-        0,
-        1,
-        0,
-        0
-      ]
-    },
-    {
-      "entrypoints": {},
-      "id": 3,
-      "kind": "kernel",
-      "label": "project",
-      "output": [
-        {
-          "name": "k",
-          "nullable": false,
-          "type": "i64"
-        }
-      ],
-      "stageId": 4,
-      "words": [
-        0,
-        1,
-        0,
-        0
-      ]
-    },
-    {
-      "entrypoints": {},
-      "id": 4,
-      "kind": "kernel",
-      "label": "project",
-      "output": [
-        {
-          "name": "__group__",
-          "nullable": false,
-          "type": "i64"
-        }
-      ],
-      "stageId": 3,
-      "words": [
-        0,
-        1,
-        1,
-        -1,
-        8,
-        0
-      ]
-    },
-    {
-      "entrypoints": {},
       "id": 5,
       "kind": "kernel",
-      "label": "aggregate keys=[__group__] aggs=[count_0=count]",
+      "label": "project -> project -> project -> aggregate keys=[__group__] aggs=[count_0=count]",
       "output": [
         {
           "name": "__group__",
@@ -104,6 +42,28 @@
       ],
       "stageId": 2,
       "words": [
+        2048,
+        1,
+        8,
+        4,
+        4,
+        0,
+        1,
+        0,
+        0,
+        4,
+        0,
+        1,
+        0,
+        0,
+        6,
+        0,
+        1,
+        1,
+        -1,
+        8,
+        0,
+        6,
         0,
         8,
         0,
@@ -127,6 +87,12 @@
       "stageId": 1,
       "words": [
         0,
+        2,
+        8,
+        8,
+        1,
+        4,
+        0,
         1,
         0,
         1
@@ -142,24 +108,6 @@
     },
     {
       "from": 1,
-      "input": 0,
-      "kind": "one-to-one",
-      "to": 2
-    },
-    {
-      "from": 2,
-      "input": 0,
-      "kind": "one-to-one",
-      "to": 3
-    },
-    {
-      "from": 3,
-      "input": 0,
-      "kind": "one-to-one",
-      "to": 4
-    },
-    {
-      "from": 4,
       "input": 0,
       "kind": "one-to-one",
       "to": 5

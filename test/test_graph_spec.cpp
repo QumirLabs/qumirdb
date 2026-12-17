@@ -194,7 +194,7 @@ TEST(GraphSpec, RejectsTruncatedInput)
     EXPECT_THROW(DeserializeGraphSpec(bytes + "x"), std::runtime_error);
 }
 
-TEST(GraphSpec, ScanFilterProjectRecordsRoundTrip)
+TEST(GraphSpec, ScanPipelineRecordsRoundTrip)
 {
     using TRowGroups = std::optional<std::vector<int32_t>>;
     TGraphSpec spec;
@@ -209,18 +209,22 @@ TEST(GraphSpec, ScanFilterProjectRecordsRoundTrip)
         .Morsels = TScanMorselsSpec{
             .Queue = 7, .Ends = {1, 3}, .RuntimeFilters = {{.Filter = 2, .Key = 1, .Column = "b"}}},
         .DictionaryColumns = {{.Name = "a"}, {.Name = "b", .NeedHashes = true}}}));
-    spec.Nodes.push_back(Node("filter", "", TFilterNode{.In = {0, 2}, .Out = {1, 2}, .Plan = {.Kernel = 2}}));
-    spec.Nodes.push_back(Node("filter", "", TFilterNode{
-        .Plan = {.Kernel = 3, .KeptInputColumns = std::vector<int32_t>{2, 0}}}));
-    spec.Nodes.push_back(Node("project", "", TProjectNode{.In = {1, 2}, .Out = {2, 2}, .Plan = {
-        .Kernel = 4,
-        .Columns = {{.Index = 1}, {.Computed = true, .Index = 0}, {.Computed = true, .Index = 1}},
-        .ComputedWidths = {16, 8},
-        .ComputedIsString = {true, false},
-        .ComputedIsNullable = {false, true},
-        .SelectedRowsOnly = true,
+    spec.Nodes.push_back(Node("pipeline", "", TPipelineNode{
+        .In = {0, 2}, .Out = {1, 2}, .Kernel = 2, .Plan = {.Steps = {TFilterPlanData{}}}}));
+    spec.Nodes.push_back(Node("pipeline", "", TPipelineNode{.Kernel = 4, .Plan = {
+        .InputLayouts = {8, -1, 0},
+        .Steps = {
+            TFilterPlanData{.KeptInputColumns = std::vector<int32_t>{2, 0}},
+            TProjectPlanData{
+                .Columns = {{.Index = 1}, {.Computed = true, .Index = 0}, {.Computed = true, .Index = 1}},
+                .ComputedWidths = {16, 8},
+                .ComputedIsString = {true, false},
+                .ComputedIsNullable = {false, true},
+                .SelectedRowsOnly = true,
+            },
+        },
     }}));
-    spec.Nodes.push_back(Node("project", "", TProjectNode{.Plan = {.Kernel = 5, .Columns = {{.Index = 0}}}}));
+    spec.Nodes.back().FusedStages = {{.ExecStageId = 3, .DebugKind = "filter", .Widths = {8, -1, 1}}};
     spec.Regexes = {{.Pattern = "a+", .Replacement = "b"}, {.Pattern = "^x", .Replacement = ""}};
 
     const auto bytes = SerializeGraphSpec(spec);
@@ -231,7 +235,7 @@ TEST(GraphSpec, ScanFilterProjectRecordsRoundTrip)
             std::runtime_error) << size;
     }
 
-    ASSERT_EQ(back.Nodes.size(), 9u);
+    ASSERT_EQ(back.Nodes.size(), 7u);
     EXPECT_FALSE(std::get<TParquetScanNode>(back.Nodes[0].Body).RowGroups);
     EXPECT_EQ(std::get<TParquetScanNode>(back.Nodes[1].Body).RowGroups, TRowGroups{std::vector<int32_t>{}});
     const auto& scan = std::get<TParquetScanNode>(back.Nodes[2].Body);
@@ -251,13 +255,23 @@ TEST(GraphSpec, ScanFilterProjectRecordsRoundTrip)
         (std::vector<TDictionaryColumn>{{.Name = "a"}, {.Name = "b", .NeedHashes = true}}));
     EXPECT_TRUE(std::get<TParquetScanNode>(back.Nodes[2].Body).DictionaryColumns.empty());
 
-    EXPECT_EQ(std::get<TFilterNode>(back.Nodes[5].Body).Plan.Kernel, 2u);
-    EXPECT_FALSE(std::get<TFilterNode>(back.Nodes[5].Body).Plan.KeptInputColumns);
-    EXPECT_EQ(std::get<TFilterNode>(back.Nodes[6].Body).Plan.KeptInputColumns,
-        (std::vector<int32_t>{2, 0}));
+    const auto& filter = std::get<TPipelineNode>(back.Nodes[5].Body);
+    EXPECT_EQ(filter.Kernel, 2u);
+    ASSERT_EQ(filter.Plan.Steps.size(), 1u);
+    EXPECT_FALSE(std::get<TFilterPlanData>(filter.Plan.Steps[0]).KeptInputColumns);
 
-    const auto& project = std::get<TProjectNode>(back.Nodes[7].Body).Plan;
-    EXPECT_EQ(project.Kernel, 4u);
+    ASSERT_EQ(back.Nodes[6].FusedStages.size(), 1u);
+    EXPECT_EQ(back.Nodes[6].FusedStages[0].ExecStageId, 3u);
+    EXPECT_EQ(back.Nodes[6].FusedStages[0].DebugKind, "filter");
+    EXPECT_EQ(back.Nodes[6].FusedStages[0].Widths, (std::vector<int64_t>{8, -1, 1}));
+    const auto& pipeline = std::get<TPipelineNode>(back.Nodes[6].Body);
+    EXPECT_EQ(pipeline.Kernel, 4u);
+    EXPECT_EQ(pipeline.Plan.InputLayouts, (std::vector<int64_t>{8, -1, 0}));
+    EXPECT_FALSE(pipeline.Plan.Sink);
+    ASSERT_EQ(pipeline.Plan.Steps.size(), 2u);
+    EXPECT_EQ(std::get<TFilterPlanData>(pipeline.Plan.Steps[0]).KeptInputColumns,
+        (std::vector<int32_t>{2, 0}));
+    const auto& project = std::get<TProjectPlanData>(pipeline.Plan.Steps[1]);
     ASSERT_EQ(project.Columns.size(), 3u);
     EXPECT_FALSE(project.Columns[0].Computed);
     EXPECT_EQ(project.Columns[0].Index, 1);
@@ -267,7 +281,6 @@ TEST(GraphSpec, ScanFilterProjectRecordsRoundTrip)
     EXPECT_EQ(project.ComputedIsString, (std::vector<bool>{true, false}));
     EXPECT_EQ(project.ComputedIsNullable, (std::vector<bool>{false, true}));
     EXPECT_TRUE(project.SelectedRowsOnly);
-    EXPECT_EQ(std::get<TProjectNode>(back.Nodes[8].Body).Plan.Kernel, 5u);
 
     ASSERT_EQ(back.Regexes.size(), 2u);
     EXPECT_EQ(back.Regexes[1].Pattern, "^x");
@@ -335,7 +348,7 @@ TEST(GraphSpec, SortMergeWindowRecordsRoundTrip)
     EXPECT_EQ(window.Plan.Words, (std::vector<int64_t>{1, 0, 0, 3, 100, 0}));
 }
 
-TEST(GraphSpec, AggregateAndHashShuffleRecordsRoundTrip)
+TEST(GraphSpec, PipelineAggregateAndHashShuffleRecordsRoundTrip)
 {
     TGraphSpec spec;
     spec.Nodes.push_back(Node("hash-shuffle", "aggregate-repartition", THashShuffleNode{
@@ -349,23 +362,24 @@ TEST(GraphSpec, AggregateAndHashShuffleRecordsRoundTrip)
         .TargetOutputBatchBytes = 1 << 20,
         .UseInputHash = true,
     }));
-    spec.Nodes.push_back(Node("aggregate", "aggregate partial", TPartialAggregateNode{
-        .In = {1, 1},
-        .Out = {2, 1},
-        .Kernel = 4,
-        .StringMetadataBuffers = {2},
-    }));
-    spec.Nodes.push_back(Node("aggregate", "aggregate", TAggregateNode{
+    spec.Nodes.push_back(Node("aggregate", "aggregate", TPipelineNode{
         .In = {2, 1},
         .Out = {3, 1},
         .Kernel = 5,
-        .StringMetadataBuffers = {1, 3},
-        .Table = {
-            .Layout = EAggregateTableLayout::Row,
-            .InitialCapacity = 64,
-            .InitialGroups = 40,
-            .RowSwitchGroups = 7,
-            .RowExpectedGroups = 9,
+        .Plan = {
+            .WindowRows = 2048,
+            .InputLayouts = {8, -1},
+            .Steps = {TFilterPlanData{}},
+            .Sink = TPipelineSink{
+                .StringMetadataBuffers = {1, 3},
+                .Table = {
+                    .Layout = EAggregateTableLayout::Row,
+                    .InitialCapacity = 64,
+                    .InitialGroups = 40,
+                    .RowSwitchGroups = 7,
+                    .RowExpectedGroups = 9,
+                },
+            },
         },
     }));
 
@@ -377,7 +391,7 @@ TEST(GraphSpec, AggregateAndHashShuffleRecordsRoundTrip)
             std::runtime_error) << size;
     }
 
-    ASSERT_EQ(back.Nodes.size(), 3u);
+    ASSERT_EQ(back.Nodes.size(), 2u);
     const auto& shuffle = std::get<THashShuffleNode>(back.Nodes[0].Body);
     EXPECT_EQ(shuffle.In.Lane, 1u);
     ASSERT_EQ(shuffle.Out.size(), 2u);
@@ -398,13 +412,15 @@ TEST(GraphSpec, AggregateAndHashShuffleRecordsRoundTrip)
     EXPECT_EQ(shuffle.TargetOutputBatchBytes, 1u << 20);
     EXPECT_TRUE(shuffle.UseInputHash);
 
-    const auto& partial = std::get<TPartialAggregateNode>(back.Nodes[1].Body);
-    EXPECT_EQ(partial.Out.Connection, 2u);
-    EXPECT_EQ(partial.Kernel, 4u);
-    EXPECT_EQ(partial.StringMetadataBuffers, (std::vector<int64_t>{2}));
-    const auto& aggregate = std::get<TAggregateNode>(back.Nodes[2].Body);
-    EXPECT_EQ(aggregate.Out.Connection, 3u);
-    EXPECT_EQ(aggregate.Kernel, 5u);
+    const auto& pipeline = std::get<TPipelineNode>(back.Nodes[1].Body);
+    EXPECT_EQ(pipeline.Out.Connection, 3u);
+    EXPECT_EQ(pipeline.Kernel, 5u);
+    EXPECT_EQ(pipeline.Plan.WindowRows, 2048);
+    EXPECT_EQ(pipeline.Plan.InputLayouts, (std::vector<int64_t>{8, -1}));
+    EXPECT_EQ(pipeline.Plan.Steps.size(), 1u);
+    ASSERT_TRUE(pipeline.Plan.Sink);
+    const auto& aggregate = *pipeline.Plan.Sink;
+    EXPECT_FALSE(aggregate.Partial);
     EXPECT_EQ(aggregate.StringMetadataBuffers, (std::vector<int64_t>{1, 3}));
     EXPECT_EQ(aggregate.Table.Layout, EAggregateTableLayout::Row);
     EXPECT_EQ(aggregate.Table.InitialCapacity, 64);
@@ -416,24 +432,27 @@ TEST(GraphSpec, AggregateAndHashShuffleRecordsRoundTrip)
 TEST(GraphSpec, PartialAndGroupingSetsAggregateRecordsRoundTrip)
 {
     TGraphSpec spec;
-    spec.Nodes.push_back(Node("aggregate", "aggregate partial", TPartialAggregateNode{
+    spec.Nodes.push_back(Node("aggregate", "aggregate partial", TPipelineNode{
         .In = {0, 3},
         .Out = {1, 3},
         .Kernel = 5,
-        .StringMetadataBuffers = {1},
-        .Table = {.InitialCapacity = 256, .RowSwitchGroups = 11},
-        .Policy = {.SampleRows = 1000, .MinReduction = 16, .MaxGroups = 4096},
-        .PassThrough = TProjectPlanData{
-            .Columns = {{.Index = 0}, {.Computed = true, .Index = 0}},
-            .ComputedWidths = {8},
-            .ComputedIsString = {false},
-            .ComputedIsNullable = {true},
-        },
+        .Plan = {.WindowRows = 1024, .Sink = TPipelineSink{
+            .StringMetadataBuffers = {1},
+            .Table = {.InitialCapacity = 256, .RowSwitchGroups = 11},
+            .Partial = TPartialAggregatePolicy{.SampleRows = 1000, .MinReduction = 16, .MaxGroups = 4096},
+            .PassThrough = TProjectPlanData{
+                .Columns = {{.Index = 0}, {.Computed = true, .Index = 0}},
+                .ComputedWidths = {8},
+                .ComputedIsString = {false},
+                .ComputedIsNullable = {true},
+            },
+        }},
     }));
-    spec.Nodes.push_back(Node("aggregate", "aggregate partial", TPartialAggregateNode{
+    spec.Nodes.push_back(Node("aggregate", "aggregate partial", TPipelineNode{
         .In = {0, 1},
         .Out = {1, 1},
         .Kernel = 5,
+        .Plan = {.WindowRows = 1024, .Sink = TPipelineSink{.Partial = TPartialAggregatePolicy{}}},
     }));
     spec.Nodes.push_back(Node("aggregate", "aggregate", TGroupingSetsAggregateNode{
         .In = {1, 0},
@@ -456,16 +475,20 @@ TEST(GraphSpec, PartialAndGroupingSetsAggregateRecordsRoundTrip)
     }
 
     ASSERT_EQ(back.Nodes.size(), 3u);
-    const auto& partial = std::get<TPartialAggregateNode>(back.Nodes[0].Body);
-    EXPECT_EQ(partial.In.Lane, 3u);
-    EXPECT_EQ(partial.Out.Connection, 1u);
-    EXPECT_EQ(partial.Kernel, 5u);
+    const auto& node = std::get<TPipelineNode>(back.Nodes[0].Body);
+    EXPECT_EQ(node.In.Lane, 3u);
+    EXPECT_EQ(node.Out.Connection, 1u);
+    EXPECT_EQ(node.Kernel, 5u);
+    EXPECT_EQ(node.Plan.WindowRows, 1024);
+    ASSERT_TRUE(node.Plan.Sink);
+    const auto& partial = *node.Plan.Sink;
     EXPECT_EQ(partial.StringMetadataBuffers, (std::vector<int64_t>{1}));
     EXPECT_EQ(partial.Table.InitialCapacity, 256);
     EXPECT_EQ(partial.Table.RowSwitchGroups, 11);
-    EXPECT_EQ(partial.Policy.SampleRows, 1000u);
-    EXPECT_EQ(partial.Policy.MinReduction, 16u);
-    EXPECT_EQ(partial.Policy.MaxGroups, 4096);
+    ASSERT_TRUE(partial.Partial);
+    EXPECT_EQ(partial.Partial->SampleRows, 1000u);
+    EXPECT_EQ(partial.Partial->MinReduction, 16u);
+    EXPECT_EQ(partial.Partial->MaxGroups, 4096);
     ASSERT_TRUE(partial.PassThrough);
     ASSERT_EQ(partial.PassThrough->Columns.size(), 2u);
     EXPECT_FALSE(partial.PassThrough->Columns[0].Computed);
@@ -473,7 +496,10 @@ TEST(GraphSpec, PartialAndGroupingSetsAggregateRecordsRoundTrip)
     EXPECT_EQ(partial.PassThrough->ComputedWidths, (std::vector<size_t>{8}));
     EXPECT_EQ(partial.PassThrough->ComputedIsNullable, (std::vector<bool>{true}));
 
-    EXPECT_FALSE(std::get<TPartialAggregateNode>(back.Nodes[1].Body).PassThrough);
+    const auto& bounded = std::get<TPipelineNode>(back.Nodes[1].Body).Plan.Sink;
+    ASSERT_TRUE(bounded);
+    EXPECT_TRUE(bounded->Partial);
+    EXPECT_FALSE(bounded->PassThrough);
 
     const auto& sets = std::get<TGroupingSetsAggregateNode>(back.Nodes[2].Body);
     EXPECT_EQ(sets.Out.Connection, 2u);
@@ -896,7 +922,7 @@ TEST(GraphSpec, RejectsInvalidSpecs)
 
     // Kernel 0 has no slot.
     spec = FanOutSpec();
-    spec.Nodes[1].Body = TFilterNode{.In = {0, 0}, .Out = {1, 0}};
+    spec.Nodes[1].Body = TPipelineNode{.In = {0, 0}, .Out = {1, 0}, .Plan = {.Steps = {TFilterPlanData{}}}};
     EXPECT_THROW(MaterializeGraph(spec, &sink), std::runtime_error);
 
     // A shuffle needs an output per partition, each inside the graph; kernel 0
@@ -950,15 +976,24 @@ TEST(GraphSpec, RejectsInvalidSpecs)
             EXPECT_NE(std::string(error.what()).find(message), std::string::npos) << error.what();
         }
     };
-    spec.Nodes[1].Body = TPartialAggregateNode{.In = {0, 0}, .Out = {1, 0}, .PassThrough = TProjectPlanData{.ComputedWidths = {8}}};
+    const auto partialPipeline = [](TProjectPlanData passThrough) {
+        return TPipelineNode{.In = {0, 0}, .Out = {1, 0}, .Plan = {.WindowRows = 1024, .Sink = TPipelineSink{
+            .Partial = TPartialAggregatePolicy{}, .PassThrough = std::move(passThrough)}}};
+    };
+    spec.Nodes[1].Body = partialPipeline(TProjectPlanData{.ComputedWidths = {8}});
     expectMessage("must have a width, a string flag and a nullable flag each");
     // A computed column index past the computed widths.
-    spec.Nodes[1].Body = TPartialAggregateNode{.In = {0, 0}, .Out = {1, 0}, .PassThrough = TProjectPlanData{
+    spec.Nodes[1].Body = partialPipeline(TProjectPlanData{
         .Columns = {{.Computed = true, .Index = 1}},
         .ComputedWidths = {8},
         .ComputedIsString = {false},
-        .ComputedIsNullable = {false}}};
+        .ComputedIsNullable = {false}});
     expectMessage("project column index is out of range");
+    // A pipeline runs something, and its sink in windows.
+    spec.Nodes[1].Body = TPipelineNode{.In = {0, 0}, .Out = {1, 0}};
+    expectMessage("a pipeline has a step or a sink");
+    spec.Nodes[1].Body = TPipelineNode{.In = {0, 0}, .Out = {1, 0}, .Plan = {.Sink = TPipelineSink{}}};
+    expectMessage("a pipeline with a sink runs in windows");
 
     // Runtime filters need the runtime-filter kernel; records index the filter table.
     spec = FanOutSpec();
