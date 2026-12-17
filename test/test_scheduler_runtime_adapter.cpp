@@ -247,10 +247,10 @@ TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStagesOverWindows) {
             ++pausedBatches;
             continue;
         }
+        // The rows the first stage dropped come to the second with hash 0, one Bloom word.
         for (int64_t i = 0; i < rows; ++i) {
-            if (result.Selection[static_cast<size_t>(i)]) {
-                ASSERT_EQ(result.Hashes[static_cast<size_t>(i)], MixKey(second[static_cast<size_t>(i)])) << i;
-            }
+            const auto hash = result.Hashes[static_cast<size_t>(i)];
+            ASSERT_EQ(hash, result.Selection[static_cast<size_t>(i)] ? MixKey(second[static_cast<size_t>(i)]) : 0) << i;
         }
     }
     EXPECT_GT(pausedBatches, 0u);
