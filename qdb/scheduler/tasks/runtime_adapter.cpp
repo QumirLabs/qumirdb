@@ -531,13 +531,6 @@ size_t TScanFilter::Filter(TRowSet& batch) {
         if (!stage.Hash(&batch, hashes)) {
             throw std::runtime_error("runtime filter hash kernel failed");
         }
-        if (selection) {
-            // rf_probe loads a Bloom word for every row: the rows dropped before, whose
-            // slots hold stale hashes, all load the one word of hash 0 instead of missing.
-            for (size_t row = 0; row < rows; ++row) {
-                hashes[row] = selection[row] ? hashes[row] : 0;
-            }
-        }
         uint8_t* output = i == Last_ ? Selection_.get()
             : selection == StageMasks_[0].data() ? StageMasks_[1].data() : StageMasks_[0].data();
         const size_t accepted = stage.Probe->MayContainWindow(
