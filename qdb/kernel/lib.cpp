@@ -155,6 +155,11 @@ BuildRowJoinKernelLibrary(TQueryModules& modules) {
     if (auto e = AddParsedKernel(modules, *library, ".", "row_table.oz", {"ra_destroy", "rt_destroy"})) {
         return std::unexpected(*e);
     }
+    // The owned arena of the build rows' strings, freed with the allocation domain too.
+    if (auto e = AddParsedKernel(modules, *library, "aggregation", "owned_blocks.oz",
+            {"aht_owned_arena_alloc", "owned_arena_rewind", "aht_owned_arena_rewind"})) {
+        return std::unexpected(*e);
+    }
     if (auto e = AddParsedKernel(modules, *library, "join", "join_rows.oz")) {
         return std::unexpected(*e);
     }
