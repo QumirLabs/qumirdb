@@ -117,13 +117,7 @@ struct ISource {
     // Next, keeping the rows of each batch that `filter` selects; a batch it drops whole
     // comes back empty, so that the caller yields between batches. A source that decodes
     // its columns itself runs it before it decodes the others.
-    virtual bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) {
-        if (!Next(rowSet)) {
-            return false;
-        }
-        FilterBatch(rowSet, filter);
-        return true;
-    }
+    virtual bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) = 0;
 };
 
 class IPhysicalRowReader {

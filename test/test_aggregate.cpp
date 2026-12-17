@@ -1666,6 +1666,14 @@ TEST(AggregateE2E, PlannerUsesPhysicalPrunedSchemaForKeyDescriptor) {
             return true;
         }
 
+        bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override {
+            if (!Next(rowSet)) {
+                return false;
+            }
+            FilterBatch(rowSet, filter);
+            return true;
+        }
+
         const std::unordered_set<std::string>& RestrictedColumns() const {
             return RestrictedColumns_;
         }
@@ -1686,6 +1694,10 @@ TEST(AggregateE2E, PlannerUsesPhysicalPrunedSchemaForKeyDescriptor) {
 
             bool Next(TRowSet& rowSet) override {
                 return Table.Next(rowSet);
+            }
+
+            bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override {
+                return Table.NextFiltered(rowSet, filter);
             }
 
             TPruningSource& Table;

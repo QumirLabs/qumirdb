@@ -40,6 +40,10 @@ struct TMockReader final : ISource {
     const TStatsPtr Stats() const override { return Table.Stats(); }
     bool Next(TRowSet& rowSet) override { return Table.Next(rowSet); }
 
+    bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override {
+        return Table.NextFiltered(rowSet, filter);
+    }
+
     ISource& Table;
 };
 
@@ -112,6 +116,14 @@ struct TMockSource : ISource, ITable {
             return false;
         }
         rowSet = Batches[Index++];
+        return true;
+    }
+
+    bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override {
+        if (!Next(rowSet)) {
+            return false;
+        }
+        FilterBatch(rowSet, filter);
         return true;
     }
 
