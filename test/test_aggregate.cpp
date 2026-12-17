@@ -1667,11 +1667,7 @@ TEST(AggregateE2E, PlannerUsesPhysicalPrunedSchemaForKeyDescriptor) {
         }
 
         bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override {
-            if (!Next(rowSet)) {
-                return false;
-            }
-            FilterBatch(rowSet, filter);
-            return true;
+            return NextFilteredBatch(*this, rowSet, filter);
         }
 
         const std::unordered_set<std::string>& RestrictedColumns() const {
