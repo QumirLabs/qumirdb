@@ -285,6 +285,47 @@ TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStages) {
     EXPECT_EQ(dropped.Kept, falsePositives);
 }
 
+// A scan that probes the filters of two joins waits on the build lanes of both, which finish
+// at different times: it reads nothing until the last filter publishes, and wakes once.
+TEST_F(SchedulerRuntimeFilter, ScanWaitsForTheLastOfItsFilters) {
+    auto first = std::make_shared<TRuntimeFilter>(Context_, 16, 1024);
+    auto second = std::make_shared<TRuntimeFilter>(Context_, 16, 1024);
+    TTaskNode firstBuild;
+    TTaskNode secondBuild;
+    TTaskNode node;
+    std::vector<TTaskEdge> edges;
+    AddDependencies(node, edges, {&firstBuild, &secondBuild});
+    auto filter = std::make_shared<TScanFilter>(2);
+    filter->Bind(0, KeyStage(first, 0), node);
+    filter->Bind(1, KeyStage(second, 1), node);
+    auto read = std::make_shared<bool>(false);
+    TSourceTask scan(std::make_shared<TSourceCode>([](void* state, TRowSet&) {
+        *static_cast<bool*>(state) = true;
+        return ETaskResult::FINISHED;
+    }), read, TOutputPort{}, filter);
+    TTaskEdge dependency{.Kind = ETaskEdgeKind::Dependency};
+
+    EXPECT_TRUE(scan.WantsInput(dependency));
+    firstBuild.State.store(ETaskState::Queued);
+    secondBuild.State.store(ETaskState::Queued);
+    EXPECT_FALSE(scan.WantsInput(dependency));
+    EXPECT_FALSE(scan.TryNotifyDependency());
+    EXPECT_EQ(scan.Execute(), ETaskResult::NEED_DATA);
+
+    first->FinishProducer(std::move(first->MakeBuilder()).TakePartial());
+    firstBuild.State.store(ETaskState::Finished);
+    EXPECT_FALSE(scan.TryNotifyDependency());
+    EXPECT_EQ(scan.Execute(), ETaskResult::NEED_DATA);
+    EXPECT_FALSE(*read);
+
+    second->FinishProducer(std::move(second->MakeBuilder()).TakePartial());
+    secondBuild.State.store(ETaskState::Finished);
+    EXPECT_TRUE(scan.TryNotifyDependency());
+    EXPECT_FALSE(scan.TryNotifyDependency());
+    EXPECT_EQ(filter->AuxInput().Poll(), EAuxInputStatus::Ready);
+    EXPECT_FALSE(*read);
+}
+
 TRuntimeFilterPartial KeyPartial(const IRuntimeFilterProducer& producer, uint64_t key) {
     auto builder = producer.MakeBuilder();
     builder.Add({&key, 1});
