@@ -1045,16 +1045,28 @@ const std::unordered_set<std::string_view> TotalFunctions{
 };
 
 // A cast is total into a float, a bool, i64 or i128 (Qumir defines float -> i64 for every
-// value), or a Nullable; a float into a narrower integer has no defined result.
+// value), or a Nullable of one; a float into a narrower integer has no defined result.
 bool IsTotalCastTarget(const NQumir::NAst::TTypePtr& type)
 {
     using namespace NQumir::NAst;
-    if (TMaybeType<TFloatType>(type) || TMaybeType<TBoolType>(type) || IsNullableType(type)) {
+    if (IsNullableType(type)) {
+        return IsTotalCastTarget(UnwrapNullableType(type));
+    }
+    if (TMaybeType<TFloatType>(type) || TMaybeType<TBoolType>(type)) {
         return true;
     }
     auto integer = TMaybeType<TIntegerType>(type);
     return integer && (integer.Cast()->Width == TIntegerType::I64 ||
         integer.Cast()->Width == TIntegerType::I128);
+}
+
+// The constant table of an IN list: the one string a total expression may hold, so no
+// operator overload on a string (such as i32 <op> StringView, which raises) is reached.
+bool IsInListTable(const NQumir::NAst::TExprPtr& expr)
+{
+    using namespace NQumir::NAst;
+    auto bitcast = TMaybeNode<TBitcastExpr>(expr);
+    return bitcast && TMaybeNode<TStringLiteralExpr>(bitcast.Cast()->Operand);
 }
 
 // Whether `expr` cannot fail on any input: values, local bindings, TotalOperators,
@@ -1063,9 +1075,18 @@ bool IsTotal(const NQumir::NAst::TExprPtr& expr)
 {
     using namespace NQumir::NAst;
     using namespace NQumir::NAst::NLiterals;
+    if (auto call = TMaybeNode<TCallExpr>(expr)) {
+        auto callee = TMaybeNode<TIdentExpr>(call.Cast()->Callee());
+        if (!callee || !TotalFunctions.contains(callee.Cast()->Name)) {
+            return false;
+        }
+        const bool inList = callee.Cast()->Name.starts_with("qdb_in_sorted_");
+        return std::ranges::all_of(call.Cast()->Args(), [inList](const TExprPtr& arg) {
+            return (inList && IsInListTable(arg)) || IsTotal(arg);
+        });
+    }
     bool total = TMaybeNode<TIdentExpr>(expr) || TMaybeNode<TNumberExpr>(expr) ||
-        TMaybeNode<TStringLiteralExpr>(expr) || TMaybeNode<TBlockExpr>(expr) ||
-        TMaybeNode<TVarStmt>(expr) || TMaybeNode<TIfExpr>(expr) ||
+        TMaybeNode<TBlockExpr>(expr) || TMaybeNode<TVarStmt>(expr) || TMaybeNode<TIfExpr>(expr) ||
         TMaybeNode<TFieldAccessExpr>(expr) || TMaybeNode<TStructConstructExpr>(expr);
     if (auto binary = TMaybeNode<TBinaryExpr>(expr)) {
         const auto op = binary.Cast()->Operator;
@@ -1081,9 +1102,6 @@ bool IsTotal(const NQumir::NAst::TExprPtr& expr)
         total = std::ranges::find(TotalOperators, unary.Cast()->Operator) != TotalOperators.end();
     } else if (auto cast = TMaybeNode<TCastExpr>(expr)) {
         total = IsTotalCastTarget(cast.Cast()->Type);
-    } else if (auto call = TMaybeNode<TCallExpr>(expr)) {
-        auto callee = TMaybeNode<TIdentExpr>(call.Cast()->Callee());
-        total = callee && TotalFunctions.contains(callee.Cast()->Name);
     }
     return total && std::ranges::all_of(expr->Children(), [](const TExprPtr& child) {
         return !child || IsTotal(child);

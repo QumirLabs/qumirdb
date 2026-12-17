@@ -907,17 +907,18 @@ three-valued logic: a conjunct over nullable values counts only when it is TRUE.
 
 A conjunct is computed eagerly only when that cannot change what the query
 observes: it reads only fixed-width columns and cannot fail on any input, NULL
-included. Its operators and calls must be on the lists next to the classifier
-(`IsTotal` in `qdb/kernel/gen.cpp`): comparisons, `AND`, `OR`, `NOT`, wrapping
-`+ - *`, `/` and `%` by a literal other than 0 and -1, casts into a float, a
-bool, a 64- or 128-bit integer or a Nullable, and runtime functions that cannot
-fail, such as `IS NULL` and the unchecked decimal rescaling. The eager conjuncts
-are computed for every row the input selects, with their `AND` and `OR` as
-bitwise operations, and combined into the row's mask byte with a bitwise AND.
-The loop then has no branches and vectorizes. With short-circuit evaluation, a
-column that only a later conjunct reads is loaded behind a branch, and the
-compiler cannot move a conditional load before it. The early loads are safe: a
-fixed-width column is readable at every row, also at a NULL.
+included. Its operators and calls must be on the whitelists of total operators
+and total runtime functions: comparisons, `AND`, `OR`, `NOT`, wrapping `+ - *`,
+`/` and `%` by a literal other than 0 and -1, casts into a float, a bool, a 64-
+or 128-bit integer or a Nullable of one, and runtime functions that cannot fail,
+such as `IS NULL`, the unchecked decimal rescaling and the search of a long
+constant `IN` list. A string enters only as the table of such a list. The eager
+conjuncts are computed for every row the input selects, with their `AND` and
+`OR` as bitwise operations, and combined into the row's mask byte with a bitwise
+AND. The loop then has no branches and vectorizes. With short-circuit
+evaluation, a column that only a later conjunct reads is loaded behind a branch,
+and the compiler cannot move a conditional load before it. The early loads are
+safe: a fixed-width column is readable at every row, also at a NULL.
 
 Any other conjunct keeps its short-circuit position after the mask, in query
 order, and runs only for the rows the eager conjuncts keep. Examples are an
