@@ -3,7 +3,8 @@
   "fixtures": {
     "extremes": {"json": "tables/extremes.json"},
     "narrow": {"json": "tables/narrow.json"},
-    "deferred": {"json": "tables/deferred.json", "parquet": {"row_group_rows": 2}}
+    "deferred": {"json": "tables/deferred.json", "parquet": {"row_group_rows": 2}},
+    "masked": {"json": "tables/deferred.json", "parquet": {"row_group_rows": 4}}
   },
   "tables": {"t": "extremes"},
   "variants": ["single", "threaded", "js"],
@@ -14,6 +15,8 @@
     "deferred_output_row.sql": {"tables": {"t": "deferred"}, "expect_error": true},
     "deferred_case.sql": {"tables": {"t": "deferred"}, "order": "ordered", "execute": ["llvm", "vm"]},
     "deferred_coalesce.sql": {"tables": {"t": "deferred"}, "order": "ordered", "execute": ["llvm", "vm"]},
-    "deferred_decimal.sql": {"tables": {"t": "deferred"}, "order": "ordered"}
+    "deferred_decimal.sql": {"tables": {"t": "deferred"}, "order": "ordered"},
+    "masked_filtered_out.sql": {"tables": {"t": "masked"}, "order": "ordered", "execute": ["llvm", "vm"]},
+    "masked_output_row.sql": {"tables": {"t": "masked"}, "expect_error": true}
   }
 }
