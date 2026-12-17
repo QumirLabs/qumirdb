@@ -240,10 +240,6 @@ TAggregateKeyDescriptor BuildAggregateKeyDescriptor(
 {
     using namespace NQumir::NAst;
 
-    if (groupKeys.empty()) {
-        throw NQumir::TError("aggregation key descriptor requires at least one group key");
-    }
-
     TAggregateKeyDescriptor result;
     size_t offset = 0;
     size_t maxAlignment = 1;

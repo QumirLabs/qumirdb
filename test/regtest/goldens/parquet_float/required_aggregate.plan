@@ -1,5 +1,4 @@
 project (c, cf, lo, hi)
-└─ aggregate keys=[__group__] aggs=[count_0=count, count_1=count, min_0=min, max_0=max]
-   └─ project (r.f, __group__)
-      └─ filter (! (call qdb_in_list |r.id| 7 12))
-         └─ source r AS r row-groups (! (call qdb_in_list |r.id| 7 12))
+└─ aggregate aggs=[count_0=count, count_1=count, min_0=min, max_0=max]
+   └─ filter (! (call qdb_in_list |r.id| 7 12))
+      └─ source r AS r row-groups (! (call qdb_in_list |r.id| 7 12))

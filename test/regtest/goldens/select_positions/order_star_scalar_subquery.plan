@@ -3,6 +3,5 @@ sort [m asc]
    └─ join left
       ├─ source t AS t
       └─ project (__scalar_0__)
-         └─ aggregate keys=[__group__] aggs=[max_0=max]
-            └─ project (t_1.y, __group__)
-               └─ source t AS t_1
+         └─ aggregate aggs=[max_0=max]
+            └─ source t AS t_1

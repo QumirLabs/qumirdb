@@ -83,6 +83,7 @@ struct TAggregateKeyDescriptor {
 };
 
 // Builds lookup and stored key representations for generated aggregation kernels.
+// No group keys give an empty key: the one group of an aggregate without keys.
 TAggregateKeyDescriptor BuildAggregateKeyDescriptor(
     NQumir::NAst::TTypeFactory& types,
     const NQumir::NAst::TStructType& inputType,

@@ -520,11 +520,9 @@ TEST(AggregateLogical, ReusesSumAndCountForAffineIntegerSums) {
     EXPECT_EQ(PrintAst(aggregate->Aggs()[0].Arg), "|hits.ResolutionWidth|");
     EXPECT_EQ(PrintAst(aggregate->Aggs()[1].Arg), "|hits.ResolutionWidth|");
 
-    auto argProject = TMaybeOp<TProjectOperator>(aggregate->Input());
-    ASSERT_TRUE(argProject);
-    // One shared value column plus the synthetic global-aggregate key. Without
-    // the rewrite this project contains 90 independently materialized arguments.
-    EXPECT_EQ(argProject.Cast()->Projections().size(), 2u);
+    // Both arguments are the column itself, so no project materializes them.
+    // Without the rewrite one would hold 90 independently computed arguments.
+    EXPECT_FALSE(TMaybeOp<TProjectOperator>(aggregate->Input()));
 
     auto output = TMaybeOp<TProjectOperator>(root);
     ASSERT_TRUE(output);
@@ -2763,17 +2761,16 @@ TEST_P(AggregateKernelTask, EmitsNoGroupsForAnEmptyInput) {
     EXPECT_TRUE(Run(Compile(), {}, {}).empty());
 }
 
-// A global aggregate, which groups by a constant 1, emits its row at the end
-// of an empty input too: count 0 and a NULL sum.
+// A global aggregate, which has no keys, emits its row at the end of an empty
+// input too: count 0 and a NULL sum.
 TEST_P(AggregateKernelTask, EmitsTheGlobalRowForAnEmptyInput) {
-    const auto& inputType = *TestTypes().MakeStruct(
-        {{"k", TestTypes().MakeInteger()}, {"v", TestTypes().MakeInteger()}});
+    const auto& inputType = *TestTypes().MakeStruct({{"v", TestTypes().MakeInteger()}});
     std::vector<TAggregateSpec> aggs = {
         {.Name = "n", .Func = "count"},
         {.Name = "s", .Func = "sum", .Arg = NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "v")},
     };
     const auto spec = NKernel::BuildAggregateKernelSpec(
-        TestTypes(), TestAnnotation(), inputType, {"k"}, aggs, /*emptyInputGroups=*/{1});
+        TestTypes(), TestAnnotation(), inputType, {}, aggs, /*emptyInputGroups=*/{0});
     const auto kernels = NTest::CompileAggregateKernel(TKernelCompiler({
         .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()}), spec);
     TKernelHeap heap;
@@ -2789,9 +2786,9 @@ TEST_P(AggregateKernelTask, EmitsTheGlobalRowForAnEmptyInput) {
     TRowSet row{};
     ASSERT_EQ(output.Fetch(0, row), EFetchResult::OK);
     ASSERT_EQ(row.RowCount, 1);
-    EXPECT_EQ(reinterpret_cast<const int64_t*>(row.Columns[0].Data)[0], 1);
-    EXPECT_EQ(reinterpret_cast<const int64_t*>(row.Columns[1].Data)[0], 0);
-    EXPECT_FALSE(IsValid(row.Columns[2], 0));
+    ASSERT_EQ(row.ColumnCount, 2);
+    EXPECT_EQ(reinterpret_cast<const int64_t*>(row.Columns[0].Data)[0], 0);
+    EXPECT_FALSE(IsValid(row.Columns[1], 0));
     Release(&row);
 }
 
