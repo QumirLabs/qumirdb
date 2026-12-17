@@ -326,6 +326,34 @@ TEST_F(SchedulerRuntimeFilter, ScanWaitsForTheLastOfItsFilters) {
     EXPECT_FALSE(*read);
 }
 
+// The batches a scan's filters drop whole come to the source task empty: none reaches its
+// output, a run answers OK only when it pushes a batch, and the task still ends.
+TEST(SchedulerRuntimeAdapter, SourceTaskReadsOnPastDroppedBatches) {
+    // Dropped, kept, dropped, then the end.
+    auto calls = std::make_shared<int>(0);
+    auto code = std::make_shared<TSourceCode>([](void* state, TRowSet& rowSet) {
+        const int call = (*static_cast<int*>(state))++;
+        if (call == 3) {
+            return ETaskResult::FINISHED;
+        }
+        rowSet = TRowSet{.RowCount = call == 1 ? 1 : 0, .RefCount = 1};
+        return ETaskResult::OK;
+    });
+    TOneToOneConnection connection;
+    connection.Resize(1, 1);
+    TSourceTask source(code, calls, TOutputPort{.Connection = &connection});
+    TRowSet rowSet{};
+
+    EXPECT_EQ(source.Execute(), ETaskResult::OK);
+    EXPECT_EQ(*calls, 2);
+    ASSERT_EQ(connection.Fetch(0, rowSet), EFetchResult::OK);
+    EXPECT_EQ(rowSet.RowCount, 1);
+    EXPECT_EQ(connection.Fetch(0, rowSet), EFetchResult::NO_DATA);
+    EXPECT_EQ(source.Execute(), ETaskResult::FINISHED);
+    EXPECT_EQ(*calls, 4);
+    EXPECT_EQ(connection.Fetch(0, rowSet), EFetchResult::FINISHED);
+}
+
 TRuntimeFilterPartial KeyPartial(const IRuntimeFilterProducer& producer, uint64_t key) {
     auto builder = producer.MakeBuilder();
     builder.Add({&key, 1});
