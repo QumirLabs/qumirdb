@@ -464,69 +464,73 @@ TOperatorPtr SinkSemi(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePtr<T
     return inner;
 }
 
-bool IsSemiOrAnti(const TOperatorPtr& node) {
-    auto join = TMaybeOp<TJoinOperator>(node);
-    return join && (join.Cast()->JoinType() == EJoinType::LeftSemi
-        || join.Cast()->JoinType() == EJoinType::LeftAnti);
+// `node` as a left semi or anti join, else null.
+const TJoinOperator* AsSemiOrAnti(const TOperatorPtr& node) {
+    auto maybeJoin = TMaybeOp<TJoinOperator>(node);
+    if (!maybeJoin) {
+        return nullptr;
+    }
+    const auto join = maybeJoin.Cast();
+    if (join->JoinType() != EJoinType::LeftSemi && join->JoinType() != EJoinType::LeftAnti) {
+        return nullptr;
+    }
+    return join.Get();
 }
 
-// (s - 1) / c for the share s of `base` rows that `join` keeps and its cost c
-// per row it reads in EstimateJoinCost, both taken against `base`. None when the
-// model cannot cost the join: an input has no estimate, or it has no keys (a
-// nested loop, whose per-row cost EstimateJoinCost does not charge).
-std::optional<double> StackRank(
+// EstimateJoinCost ranks a join with keys and an estimated build side: it does
+// not charge a nested loop (no keys) per row.
+bool IsRankable(const TJoinOperator& join) {
+    return !join.Keys().empty() && join.Right()->Stats_ != nullptr;
+}
+
+// (s - 1) / c for the share s of `base` rows that `join` keeps and its cost c per
+// row it reads in EstimateJoinCost, both taken against `base`, which has rows.
+double StackRank(
     NQumir::NAst::TTypeFactory& types, TConstFolder& folder, const TOperatorPtr& base, const TJoinOperator& join)
 {
-    if (join.Keys().empty()) {
-        return std::nullopt;
-    }
     auto alone = NQumir::MakeIntrusive<TJoinOperator>(
         types, base, join.Right(), join.Keys(), join.JoinType(), join.Filter());
+    alone->MutableDerivedSideFilters() = join.DerivedSideFilters();
     const std::unordered_set<std::string> noColumns;
     const auto stats = EstimateJoinStats(alone, folder, &noColumns);
-    if (!stats) {
-        return std::nullopt;
-    }
     const double share = static_cast<double>(stats->RowCount) / static_cast<double>(base->Stats_->RowCount);
     const double rowCost = JoinCostPerLeftRow(
         share, EstimateTypeWidth(alone->OutputColumns()), JoinKeyWidth(base, join.Right(), join.Keys()));
     return (share - 1.0) / rowCost;
 }
 
-// Stacked semi and anti joins commute by l-asscom (Moerkotte, Fender, Eich 2013, doi:10.1145/2463676.2465314).
-// Ascending rank minimizes their EstimateJoinCost (Ibaraki, Kameda 1984, doi:10.1145/1270.1498;
-// Hellerstein, Stonebraker 1993, doi:10.1145/170035.170078). Ties, and a join it cannot rank, keep the WHERE order.
+// Stacked semi and anti joins commute by l-asscom (Moerkotte, Fender, Eich 2013, doi:10.1145/2463676.2465314);
+// for independent shares, ascending rank minimizes their EstimateJoinCost (Ibaraki, Kameda 1984,
+// doi:10.1145/1270.1498; Hellerstein, Stonebraker 1993, doi:10.1145/170035.170078). Ties keep the WHERE order.
 // TODO(#1111): this local order goes away when the CBO enumerates semi and anti joins.
-TOperatorPtr OrderStackedSemis(
-    NQumir::NAst::TTypeFactory& types, TConstFolder& folder, NQumir::TIntrusivePtr<TJoinOperator> top)
+TOperatorPtr OrderStackedSemis(NQumir::NAst::TTypeFactory& types, TConstFolder& folder, const TOperatorPtr& top)
 {
-    std::vector<NQumir::TIntrusivePtr<TJoinOperator>> chain;
-    TOperatorPtr base = top;
-    while (IsSemiOrAnti(base)) {
-        chain.push_back(TMaybeOp<TJoinOperator>(base).Cast());
-        base = chain.back()->Left();
-    }
-    if (chain.size() < 2) {
+    const auto* first = AsSemiOrAnti(top);
+    if (!first || !AsSemiOrAnti(first->Left())) {
         return top;
     }
     EstimateStats(top, folder);
-    if (!base->Stats_ || base->Stats_->RowCount == 0) {
+    // A join the model cannot rank ends the stack: the joins above it are ordered
+    // over it, and PushDown orders the ones below it when it reaches them.
+    std::vector<const TJoinOperator*> chain;
+    TOperatorPtr base = top;
+    for (auto* join = AsSemiOrAnti(base); join && IsRankable(*join); join = AsSemiOrAnti(base)) {
+        chain.push_back(join);
+        base = join->Left();
+    }
+    if (chain.size() < 2 || !base->Stats_ || base->Stats_->RowCount == 0) {
         return top;
     }
     // Bottom first, as they apply.
-    std::vector<std::pair<double, NQumir::TIntrusivePtr<TJoinOperator>>> order;
+    std::vector<std::pair<double, const TJoinOperator*>> order;
     for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-        const auto rank = StackRank(types, folder, base, **it);
-        if (!rank) {
-            return top;
-        }
-        order.emplace_back(*rank, *it);
+        order.emplace_back(StackRank(types, folder, base, **it), *it);
     }
     std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
         return a.first < b.first;
     });
-    const bool same = std::equal(order.begin(), order.end(), chain.rbegin(), [](const auto& a, const auto& b) {
-        return a.second.Get() == b.Get();
+    const bool same = std::equal(order.begin(), order.end(), chain.rbegin(), [](const auto& a, const auto* b) {
+        return a.second == b;
     });
     if (same) {
         return top;
