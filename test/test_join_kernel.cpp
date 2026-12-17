@@ -2221,6 +2221,101 @@ TEST_P(RowJoinStage, BuildRowsOwnTheirStrings) {
     }
 }
 
+// The same on the left build side: a RIGHT join gathers the build strings of its
+// pairs, an ANTI join emits by mark after the probe, also the row with a NULL key
+// part from its NULL-key arena. SEMI emits by mark like ANTI.
+TEST_P(RowJoinStage, BuildLeftRowsOwnTheirStrings) {
+    using namespace NQumir::NAst;
+    auto nullableI64 = MakeNullableType(TestTypes(), TestTypes().MakeInteger(TIntegerType::I64));
+    auto str = TestTypes().Make<TStringType>();
+    const auto& leftType = *TestTypes().MakeStruct(
+        {{"lname", str}, {"lk", nullableI64}, {"lnote", MakeNullableType(TestTypes(), str)}});
+    const auto& rightType = *TestTypes().MakeStruct({{"rname", str}, {"rk", nullableI64}, {"rv", nullableI64}});
+
+    std::vector<int64_t> lk = {1, 2, 1, 0, 3, 1};
+    const auto lkMask = ValidityMask({true, true, true, false, true, true});
+    const auto lnoteMask = ValidityMask({true, true, true, true, false, true});
+    std::vector<uint8_t> selection = {1, 0, 1, 1, 1, 0};
+    struct TBuildStrings {
+        TStringColumn Name{{"a", "a", "b", "a", "c", "a"}};
+        TStringColumn Note{{"x", "drop", "yy", "zzz", "", "gone"}};
+        int Destroyed = 0;
+    };
+    auto scribble = [](TRowSet* rs) {
+        auto* strings = static_cast<TBuildStrings*>(rs->Private);
+        std::ranges::fill(strings->Name.Bytes, '#');
+        std::ranges::fill(strings->Note.Bytes, '#');
+        ++strings->Destroyed;
+    };
+    TStringColumn rname({"a", "a", "c", "d"});
+    std::vector<int64_t> rk = {1, 2, 3, 4};
+    std::vector<int64_t> rv = {10, 20, 30, 40};
+    const auto rightMask = ValidityMask({true, true, true, true});
+    std::vector<TColumn> rcols = {
+        rname.Column(),
+        TColumn{.Data = reinterpret_cast<char*>(rk.data()), .Mask = rightMask.data()},
+        TColumn{.Data = reinterpret_cast<char*>(rv.data()), .Mask = rightMask.data()},
+    };
+    auto stringAt = [](const TColumn& column, int64_t row) -> std::optional<std::string> {
+        if (column.Mask && !((column.Mask[row / 8] >> (row % 8)) & 1)) {
+            return std::nullopt;
+        }
+        return ReadString(column, row);
+    };
+
+    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
+    for (auto type : {EJoinType::Right, EJoinType::LeftAnti}) {
+        SCOPED_TRACE(JoinTypeName(type));
+        TBuildStrings strings;
+        auto lnote = strings.Note.Column();
+        lnote.Mask = lnoteMask.data();
+        std::vector<TColumn> lcols = {
+            strings.Name.Column(),
+            TColumn{.Data = reinterpret_cast<char*>(lk.data()), .Mask = lkMask.data()},
+            lnote,
+        };
+        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType,
+            {{"lname", "rname"}, {"lk", "rk"}}, type);
+        const auto kernels = compiler.CompileRowJoin(spec, /*buildIsLeft=*/true);
+        NTest::TStageKernelRun run(
+            kernels.Slot, RowJoinStageWords(kernels, EJoinBuildSide::Left, TestProbeHoldBytes), nullptr, 2);
+        run.Add(TRowSet{
+            .Columns = lcols.data(),
+            .ColumnCount = 3,
+            .RowCount = 6,
+            .Selection = selection.data(),
+            .Destroy = scribble,
+            .Private = &strings,
+            .RefCount = 1,
+        }, 0);
+        run.End(0);
+        run.Run();
+        EXPECT_EQ(strings.Destroyed, 1) << "the build batch is given back before the probe";
+        run.Add(TRowSet{.Columns = rcols.data(), .ColumnCount = 3, .RowCount = 4, .RefCount = 1}, 1);
+        run.End(1);
+        run.Run();
+        using TRow = std::tuple<std::optional<int64_t>, std::optional<std::string>, std::optional<std::string>>;
+        std::vector<TRow> got;
+        for (auto& out : run.TakeOutputs()) {
+            ASSERT_EQ(out.ColumnCount, type == EJoinType::Right ? 6 : 3);
+            for (int64_t i = 0; i < out.RowCount; ++i) {
+                got.emplace_back(type == EJoinType::Right ? I64At(out.Columns[5], i) : std::nullopt,
+                    stringAt(out.Columns[0], i), stringAt(out.Columns[2], i));
+            }
+            Release(&out);
+        }
+        std::ranges::sort(got);
+        std::vector<TRow> expected;
+        if (type == EJoinType::Right) {
+            expected = {{10, "a", "x"}, {20, std::nullopt, std::nullopt}, {30, "c", std::nullopt},
+                {40, std::nullopt, std::nullopt}};
+        } else {
+            expected = {{std::nullopt, "a", "zzz"}, {std::nullopt, "b", "yy"}};
+        }
+        EXPECT_EQ(got, expected);
+    }
+}
+
 namespace {
 
 struct THeldChunksRun {
