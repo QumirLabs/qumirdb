@@ -276,7 +276,7 @@ struct TParquetFileData {
     std::shared_ptr<parquet::arrow::FileReader> FileReader;
     std::shared_ptr<arrow::Schema> FileSchema;
     std::vector<std::string> FileNames;
-    // Per field: the leaf column TParquetColumnScan reads, else -1 (read by Arrow).
+    // Per field: the leaf column TParquetColumnScan reads, else -1: the column comes without values.
     std::vector<int> ColumnScanColumns;
     std::vector<NScheduler::TScanRowGroup> RowGroups;
     std::vector<std::vector<TRowGroupColumnRange>> RowGroupRanges;
