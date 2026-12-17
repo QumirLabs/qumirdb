@@ -1468,6 +1468,10 @@ public:
         return static_cast<size_t>(std::ranges::count(Selection_, 1));
     }
 
+    const uint8_t* Selection() const override {
+        return Selection_.data();
+    }
+
     void Attach(TRowSet& batch) override {
         Kept.push_back(std::move(Selection_));
         batch.Selection = Kept.back().data();
@@ -1484,8 +1488,9 @@ private:
 
 } // namespace
 
-// A scan with a filter decodes the filter's key first: the other columns of a batch the filter
-// drops whole are skipped, and those of the next batches still line up with their keys.
+// A scan with a filter decodes the filter's key first. The other columns of a batch the filter
+// drops whole are skipped, and those of the next batches still line up with their keys; from
+// dictionary pages they are stored only for the rows the filter keeps.
 TEST(IOTest, FilteredScanSkipsTheBatchesItsFilterDrops) {
     constexpr int64_t rowGroupRows = 3000;
     constexpr int64_t rows = 4 * rowGroupRows;
@@ -1536,6 +1541,7 @@ TEST(IOTest, FilteredScanSkipsTheBatchesItsFilterDrops) {
             const int64_t row = keys[i];
             ASSERT_EQ(rowSet.Selection[i] != 0, row % 10 == 0) << "row " << row;
             if (!rowSet.Selection[i]) {
+                EXPECT_EQ(plain[i], 0) << "row " << row;
                 continue;
             }
             ++kept;

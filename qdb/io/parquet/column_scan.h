@@ -84,15 +84,17 @@ public:
     const std::shared_ptr<arrow::DataType>& Type() const;
 
     // The next `rows` values of the column, continuing across row groups. A STRING read of more
-    // than 2 GiB comes as LARGE_STRING, where Arrow would split the batch.
-    TColumnRead Read(int64_t rows);
+    // than 2 GiB comes as LARGE_STRING, where Arrow would split the batch. With `selection`, a
+    // nonzero byte per row, a number, date or decimal from a dictionary page is stored only for
+    // the rows it keeps; the others hold zero.
+    TColumnRead Read(int64_t rows, const uint8_t* selection = nullptr);
 
     // Whether the next `rows` values can be read in windows: those of a number, a date or a
     // decimal, which are decoded into a buffer of the batch window after window.
     bool Windowed() const;
     void Begin(int64_t rows);
-    // Decodes the next `rows` rows of the batch: the column of those rows.
-    TColumn Window(int64_t rows);
+    // Decodes the next `rows` rows of the batch: the column of those rows. `selection` as in Read.
+    TColumn Window(int64_t rows, const uint8_t* selection = nullptr);
     // The batch, once the windows cover it.
     TColumnRead Finish();
 
@@ -132,6 +134,8 @@ private:
     std::shared_ptr<parquet::ColumnReader> Reader_;
     // The copy of the dictionary of the current row group's chunk, once read.
     std::shared_ptr<const TScanDictionary> ChunkDictionary_;
+    // The entries of that dictionary in the storage of a number, date or decimal, once read.
+    std::shared_ptr<arrow::Buffer> DecodedDictionary_;
 };
 
 } // namespace NQdb

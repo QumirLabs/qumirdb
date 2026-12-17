@@ -106,8 +106,10 @@ private:
     // Decodes the `scans` of a batch of `rows` into `reads`, running `filter` over each window.
     void ReadWindows(
         int64_t rows, const std::vector<size_t>& scans, IScanFilter& filter, std::vector<TColumnRead>& reads);
-    // The batch of the next `rows` rows: `reads` holds the columns already read.
-    void ReadBatch(int64_t rows, std::vector<TColumnRead>& reads, TRowSet& rowSet);
+    // The batch of the next `rows` rows: `reads` holds the columns already read. With
+    // `selection`, the other columns are stored for the rows it keeps (TParquetColumnScan::Read).
+    void ReadBatch(
+        int64_t rows, std::vector<TColumnRead>& reads, TRowSet& rowSet, const uint8_t* selection = nullptr);
 
     std::shared_ptr<TParquetFileData> File_;
     // nullopt means the full file; an engaged empty vector is an empty scan.

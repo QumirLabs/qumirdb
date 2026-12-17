@@ -91,6 +91,8 @@ public:
     virtual void Window(TRowSet& window, size_t start) = 0;
     // After the windows: the rows kept; none drops the batch.
     virtual size_t End() = 0;
+    // After End: a nonzero byte for each row of the batch it keeps.
+    virtual const uint8_t* Selection() const = 0;
     // Gives `batch`, which End kept, the selection of its rows and their hashes.
     virtual void Attach(TRowSet& batch) = 0;
 };

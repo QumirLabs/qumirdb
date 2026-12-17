@@ -544,6 +544,10 @@ size_t TScanFilter::End() {
     return Stages_[Last_].Accepted;
 }
 
+const uint8_t* TScanFilter::Selection() const {
+    return Selection_.get();
+}
+
 void TScanFilter::Attach(TRowSet& batch) {
     auto data = std::make_unique<TRuntimeFilterRowSetData>();
     data->Input = batch;

@@ -1411,13 +1411,15 @@ bool TParquetSource::Read(TRowSet& rowSet, IScanFilter* filter) {
             ReaderRowOffset_ += rows;
             continue;
         }
-        ReadBatch(rows, reads, rowSet);
+        ReadBatch(rows, reads, rowSet, filter->Selection());
         filter->Attach(rowSet);
         return true;
     }
 }
 
-void TParquetSource::ReadBatch(int64_t rows, std::vector<TColumnRead>& reads, TRowSet& rowSet) {
+void TParquetSource::ReadBatch(
+    int64_t rows, std::vector<TColumnRead>& reads, TRowSet& rowSet, const uint8_t* selection)
+{
     std::vector<std::shared_ptr<const TScanDictionary>> dictionaries;
     std::vector<std::shared_ptr<arrow::Array>> columns;
     columns.reserve(SelectedColumns_.size());
@@ -1430,7 +1432,7 @@ void TParquetSource::ReadBatch(int64_t rows, std::vector<TColumnRead>& reads, TR
         }
         auto& read = reads[nextScan];
         if (!read.Values) {
-            read = ColumnScans_[nextScan].Scan->Read(rows);
+            read = ColumnScans_[nextScan].Scan->Read(rows, selection);
         }
         ++nextScan;
         auto& column = read.Values;

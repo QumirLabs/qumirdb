@@ -160,7 +160,65 @@ std::vector<uint64_t> HashEntries(const TScanDictionary& dictionary) {
     return hashes;
 }
 
+// Where ReadRows takes a chunk whose pages are all dictionary-encoded: `Entries` holds the
+// dictionary in the storage of the output, decoded at the chunk's first read and reset with
+// its reader. Only the rows `Selection` keeps, when given, are stored; the others hold zero.
+struct TDictionaryRows {
+    std::shared_ptr<arrow::Buffer>& Entries;
+    arrow::MemoryPool* MemoryPool;
+    const uint8_t* Selection = nullptr;
+};
+
+// Stores the values of `levels` rows from the dictionary indices of the rows: the dense
+// indices of the `valuesRead` rows that are not NULL. A NULL row, or one the selection drops,
+// stores zero without a load from the dictionary, which may not fit in a cache.
+template <typename TStorage>
+void StoreIndexed(
+    const TStorage* entries,
+    int64_t size,
+    int32_t* indices,
+    int64_t valuesRead,
+    int64_t levels,
+    const int16_t* defLevels,
+    int16_t maxDef,
+    const uint8_t* selection,
+    TStorage* target)
+{
+    uint32_t top = 0;
+    for (int64_t i = 0; i < valuesRead; ++i) {
+        top = std::max(top, static_cast<uint32_t>(indices[i]));
+    }
+    if (valuesRead > 0 && top >= static_cast<uint64_t>(size)) {
+        throw std::runtime_error("parquet column scan: a dictionary index is out of range");
+    }
+    auto store = [&](auto stored) {
+        for (int64_t i = 0; i < levels; ++i) {
+            const bool keep = stored(i);
+            const TStorage value = entries[keep ? indices[i] : 0];
+            target[i] = keep ? value : TStorage{0};
+        }
+    };
+    if (valuesRead == levels) {
+        if (selection) {
+            store([&](int64_t i) { return selection[i] != 0; });
+        } else {
+            for (int64_t i = 0; i < levels; ++i) {
+                target[i] = entries[indices[i]];
+            }
+        }
+        return;
+    }
+    // Dense indices move to their rows from the back, so in place.
+    int64_t next = valuesRead;
+    for (int64_t i = levels; i-- > 0;) {
+        indices[i] = defLevels[i] == maxDef ? indices[--next] : 0;
+    }
+    store([&](int64_t i) { return defLevels[i] == maxDef && (!selection || selection[i] != 0); });
+}
+
 // Reads `rows` values into `out`, decoding each raw value with `decode`; a NULL row stores zero.
+// With `dictionary`, a chunk whose pages are all dictionary-encoded is read as indices into its
+// dictionary, whose entries are decoded once.
 template <typename TDType, typename TStorage, typename TReader, typename TDecode>
 void ReadRows(
     int64_t rows,
@@ -168,12 +226,15 @@ void ReadRows(
     TReader&& reader,
     TDecode decode,
     TStorage* out,
-    TNulls& nulls)
+    TNulls& nulls,
+    std::optional<TDictionaryRows> dictionary = std::nullopt)
 {
     using TValue = typename TDType::c_type;
     // INT64 at i64 storage: the page decoder writes straight into the output.
     constexpr bool direct = std::is_same_v<TValue, TStorage>;
     std::vector<TValue> chunk(direct ? 0 : ChunkRows);
+    std::vector<int32_t> indices;
+    bool indexed = false;
     auto valuesAt = [&](int64_t row) -> TValue* {
         if constexpr (direct) {
             return out + row;
@@ -181,10 +242,43 @@ void ReadRows(
             return chunk.data();
         }
     };
-    ReadChunks(rows, maxDef, reader, ReadValuesTo<TDType>(valuesAt), nulls,
+    auto readValues = ReadValuesTo<TDType>(valuesAt);
+    auto read = [&](parquet::ColumnReader& column, int64_t row, int64_t batch, int16_t* defLevels,
+        int64_t* valuesRead) -> int64_t
+    {
+        indexed = dictionary && column.GetExposedEncoding() == parquet::ExposedEncoding::DICTIONARY;
+        if (!indexed) {
+            return readValues(column, row, batch, defLevels, valuesRead);
+        }
+        indices.resize(ChunkRows);
+        const TValue* entries = nullptr;
+        int32_t size = 0;
+        const int64_t levels = static_cast<parquet::TypedColumnReader<TDType>&>(column).ReadBatchWithDictionary(
+            batch, defLevels, nullptr, indices.data(), valuesRead, &entries, &size);
+        if (!dictionary->Entries) {
+            // At least one entry, the zero that a NULL row or a dropped one stores.
+            const int64_t count = std::max<int64_t>(size, 1);
+            dictionary->Entries = Allocate(count * static_cast<int64_t>(sizeof(TStorage)), dictionary->MemoryPool);
+            auto* decoded = reinterpret_cast<TStorage*>(dictionary->Entries->mutable_data());
+            decoded[0] = TStorage{0};
+            for (int32_t i = 0; i < size; ++i) {
+                decoded[i] = static_cast<TStorage>(decode(entries[i]));
+            }
+        }
+        return levels;
+    };
+    ReadChunks(rows, maxDef, reader, read, nulls,
         [&](int64_t row, int64_t levels, int64_t valuesRead, const int16_t* defLevels) {
-            const TValue* values = valuesAt(row);
             TStorage* target = out + row;
+            if (indexed) {
+                StoreIndexed(
+                    reinterpret_cast<const TStorage*>(dictionary->Entries->data()),
+                    dictionary->Entries->size() / static_cast<int64_t>(sizeof(TStorage)),
+                    indices.data(), valuesRead, levels, defLevels, maxDef,
+                    dictionary->Selection ? dictionary->Selection + row : nullptr, target);
+                return;
+            }
+            const TValue* values = valuesAt(row);
             if (valuesRead == levels) {
                 if constexpr (!direct) {
                     for (int64_t i = 0; i < levels; ++i) {
@@ -305,11 +399,12 @@ void ReadFixedRows(
     TReader&& reader,
     uint8_t* out,
     int64_t rows,
-    TNulls& nulls)
+    TNulls& nulls,
+    const TDictionaryRows& dictionary)
 {
     const int16_t maxDef = descriptor.max_definition_level();
     auto read = [&]<typename TDType, typename TStorage>(TDType, TStorage, auto decode) {
-        ReadRows<TDType>(rows, maxDef, reader, decode, reinterpret_cast<TStorage*>(out), nulls);
+        ReadRows<TDType>(rows, maxDef, reader, decode, reinterpret_cast<TStorage*>(out), nulls, dictionary);
     };
     auto same = [](auto value) {
         return value;
@@ -367,13 +462,14 @@ void ReadDecimalRows(
     TReader&& reader,
     uint8_t* out,
     int64_t rows,
-    TNulls& nulls)
+    TNulls& nulls,
+    const TDictionaryRows& dictionary)
 {
     const TDecimalSpec spec = DecimalSpecOf(descriptor);
     const int16_t maxDef = descriptor.max_definition_level();
     auto read = [&]<typename TStorage>(TStorage* values) {
         auto rowsOf = [&]<typename TDType>(TDType, auto decode) {
-            ReadRows<TDType>(rows, maxDef, reader, decode, values, nulls);
+            ReadRows<TDType>(rows, maxDef, reader, decode, values, nulls, dictionary);
         };
         switch (descriptor.physical_type()) {
             case parquet::Type::INT32:
@@ -525,7 +621,7 @@ const std::shared_ptr<arrow::DataType>& TParquetColumnScan::Type() const {
     return Type_;
 }
 
-TColumnRead TParquetColumnScan::Read(int64_t rows) {
+TColumnRead TParquetColumnScan::Read(int64_t rows, const uint8_t* selection) {
     if (Strings_ != EStrings::Values) {
         return ReadCodes(rows);
     }
@@ -536,7 +632,7 @@ TColumnRead TParquetColumnScan::Read(int64_t rows) {
         return {.Values = ReadBooleans(rows)};
     }
     Begin(rows);
-    Window(rows);
+    Window(rows, selection);
     return Finish();
 }
 
@@ -549,17 +645,18 @@ void TParquetColumnScan::Begin(int64_t rows) {
     Batch_ = {.Rows = rows, .Values = Allocate(rows * width, MemoryPool_)};
 }
 
-TColumn TParquetColumnScan::Window(int64_t rows) {
+TColumn TParquetColumnScan::Window(int64_t rows, const uint8_t* selection) {
     const auto width = static_cast<const arrow::FixedWidthType&>(*Type_).bit_width() / 8;
     auto* values = Batch_.Values->mutable_data() + Batch_.Start * width;
     TNulls nulls{.Rows = Batch_.Rows, .MemoryPool = MemoryPool_, .Bitmap = std::move(Batch_.Nulls), .Base = Batch_.Start};
     auto reader = [this]() -> parquet::ColumnReader& {
         return Reader();
     };
+    const TDictionaryRows dictionary{.Entries = DecodedDictionary_, .MemoryPool = MemoryPool_, .Selection = selection};
     if (Type_->id() == arrow::Type::DECIMAL64 || Type_->id() == arrow::Type::DECIMAL128) {
-        ReadDecimalRows(*Descriptor_, reader, values, rows, nulls);
+        ReadDecimalRows(*Descriptor_, reader, values, rows, nulls, dictionary);
     } else {
-        ReadFixedRows(*Type_, *Descriptor_, reader, values, rows, nulls);
+        ReadFixedRows(*Type_, *Descriptor_, reader, values, rows, nulls, dictionary);
     }
     Batch_.Nulls = std::move(nulls.Bitmap);
     Batch_.NullCount += nulls.Count;
@@ -626,10 +723,11 @@ parquet::ColumnReader& TParquetColumnScan::Reader() {
         }
         auto rowGroup = File_.RowGroup(RowGroups_[NextRowGroup_++]);
         ChunkDictionary_.reset();
+        DecodedDictionary_.reset();
         // Arrow exposes the dictionary only when the encoding stats prove every data page uses it.
-        Reader_ = Strings_ == EStrings::Values
-            ? parquet::ColumnReader::Make(Descriptor_, rowGroup->GetColumnPageReader(Column_), MemoryPool_)
-            : rowGroup->ColumnWithExposeEncoding(Column_, parquet::ExposedEncoding::DICTIONARY);
+        Reader_ = Strings_ == EStrings::Codes || Windowed()
+            ? rowGroup->ColumnWithExposeEncoding(Column_, parquet::ExposedEncoding::DICTIONARY)
+            : parquet::ColumnReader::Make(Descriptor_, rowGroup->GetColumnPageReader(Column_), MemoryPool_);
     }
     return *Reader_;
 }

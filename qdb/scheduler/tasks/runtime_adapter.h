@@ -157,6 +157,7 @@ public:
     bool Begin(size_t rows) override;
     void Window(TRowSet& window, size_t start) override;
     size_t End() override;
+    const uint8_t* Selection() const override;
     void Attach(TRowSet& batch) override;
 
 private:
