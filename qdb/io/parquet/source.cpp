@@ -41,6 +41,8 @@ namespace {
 
 // Rows per batch of a scan.
 constexpr int64_t BatchRows = 1 << 18;
+// Rows a scan filter takes at a time: their decoded keys, hashes and masks stay in L1/L2.
+constexpr int64_t WindowRows = 4096;
 
 using NQumir::NAst::TIntegerType;
 using NQumir::NAst::TTypePtr;
@@ -1323,15 +1325,94 @@ std::optional<TLateMaterializationCost> TParquetRowLookup::EstimateLookup(
 }
 
 bool TParquetSource::Next(TRowSet& rowSet) {
-    // A batch ends at its row group, whose dictionary its codes index.
-    while (ReaderRowGroupIndex_ < ReaderRowGroups_.size() && ReaderRowOffset_ == RowGroupRows()) {
-        ++ReaderRowGroupIndex_;
-        ReaderRowOffset_ = 0;
+    return Read(rowSet, nullptr);
+}
+
+bool TParquetSource::NextFiltered(TRowSet& rowSet, IScanFilter& filter) {
+    return Read(rowSet, &filter);
+}
+
+std::vector<size_t> TParquetSource::WindowScans(std::span<const int64_t> columns) const
+{
+    std::vector<size_t> scans;
+    for (const auto column : columns) {
+        const auto found = std::ranges::find(ColumnScans_, static_cast<size_t>(column), &TColumnScan::Position);
+        if (found == ColumnScans_.end() || !found->Scan->Windowed()) {
+            return {};
+        }
+        scans.push_back(static_cast<size_t>(found - ColumnScans_.begin()));
     }
-    if (ReaderRowGroupIndex_ == ReaderRowGroups_.size()) {
-        return false;
+    return scans;
+}
+
+void TParquetSource::ReadWindows(
+    int64_t rows, const std::vector<size_t>& scans, IScanFilter& filter, std::vector<TColumnRead>& reads)
+{
+    std::vector<TColumn> columns(SelectedColumns_.size() + (RowIdRequested() ? 1 : 0), TColumn{});
+    for (const auto scan : scans) {
+        ColumnScans_[scan].Scan->Begin(rows);
     }
-    const int64_t rows = std::min(RowGroupRows() - ReaderRowOffset_, BatchRows);
+    for (int64_t start = 0; start < rows; start += WindowRows) {
+        const int64_t count = std::min(WindowRows, rows - start);
+        for (const auto scan : scans) {
+            columns[ColumnScans_[scan].Position] = ColumnScans_[scan].Scan->Window(count);
+        }
+        TRowSet window{
+            .Columns = columns.data(),
+            .ColumnCount = static_cast<int64_t>(columns.size()),
+            .RowCount = count,
+            .Selection = nullptr,
+            .Hash = nullptr,
+            .Destroy = nullptr,
+            .Private = nullptr,
+            .RefCount = 1,
+        };
+        filter.Window(window, static_cast<size_t>(start));
+    }
+    for (const auto scan : scans) {
+        reads[scan] = ColumnScans_[scan].Scan->Finish();
+    }
+}
+
+bool TParquetSource::Read(TRowSet& rowSet, IScanFilter* filter) {
+    while (true) {
+        // A batch ends at its row group, whose dictionary its codes index.
+        while (ReaderRowGroupIndex_ < ReaderRowGroups_.size() && ReaderRowOffset_ == RowGroupRows()) {
+            ++ReaderRowGroupIndex_;
+            ReaderRowOffset_ = 0;
+        }
+        if (ReaderRowGroupIndex_ == ReaderRowGroups_.size()) {
+            return false;
+        }
+        const int64_t rows = std::min(RowGroupRows() - ReaderRowOffset_, BatchRows);
+        std::vector<TColumnRead> reads(ColumnScans_.size());
+        // The filter's keys are decoded first, window by window, when they all can be.
+        const auto windowed = filter ? WindowScans(filter->Columns()) : std::vector<size_t>{};
+        if (windowed.empty()) {
+            ReadBatch(rows, reads, rowSet);
+            if (!filter || FilterBatch(rowSet, *filter)) {
+                return true;
+            }
+            continue;
+        }
+        const bool filtered = filter->Begin(static_cast<size_t>(rows));
+        if (filtered) {
+            ReadWindows(rows, windowed, *filter, reads);
+        }
+        ReadBatch(rows, reads, rowSet);
+        if (!filtered) {
+            return true;
+        }
+        if (filter->End() == 0) {
+            Release(&rowSet);
+            continue;
+        }
+        filter->Attach(rowSet);
+        return true;
+    }
+}
+
+void TParquetSource::ReadBatch(int64_t rows, std::vector<TColumnRead>& reads, TRowSet& rowSet) {
     std::vector<std::shared_ptr<const TScanDictionary>> dictionaries;
     std::vector<std::shared_ptr<arrow::Array>> columns;
     columns.reserve(SelectedColumns_.size());
@@ -1342,7 +1423,11 @@ bool TParquetSource::Next(TRowSet& rowSet) {
             columns.push_back(std::make_shared<arrow::NullArray>(rows));
             continue;
         }
-        auto read = ColumnScans_[nextScan++].Scan->Read(rows);
+        auto& read = reads[nextScan];
+        if (!read.Values) {
+            read = ColumnScans_[nextScan].Scan->Read(rows);
+        }
+        ++nextScan;
         auto& column = read.Values;
         const auto field = schema->field(static_cast<int>(position));
         if (column->type_id() != field->type()->id()) {
@@ -1387,7 +1472,6 @@ bool TParquetSource::Next(TRowSet& rowSet) {
     }
     ReaderRowOffset_ += rows;
     RecordBatchToRowSet(std::move(batch), rowSet, std::move(dictionaries));
-    return true;
 }
 
 int64_t TParquetSource::RowGroupRows() const

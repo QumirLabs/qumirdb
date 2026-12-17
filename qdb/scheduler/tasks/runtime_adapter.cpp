@@ -326,14 +326,71 @@ THashShuffleCode::THashShuffleCode(THash hash,
     , TargetOutputBatchBytes(targetOutputBatchBytes)
 {}
 
+namespace {
+
+// A consumer of `input` waits for it: NEED_DATA until it is published.
+bool AuxInputPending(const TAuxInput& input) {
+    switch (input.Poll()) {
+        case EAuxInputStatus::Ready: return false;
+        case EAuxInputStatus::NeedProducer:
+        case EAuxInputStatus::Waiting: return true;
+        case EAuxInputStatus::Failed:
+            throw std::logic_error(
+                "auxiliary producers finished without publishing input");
+    }
+    return true;
+}
+
+// The dependency producers while `input` needs them, then the rowset inputs.
+bool WantsAuxInput(const TAuxInput& input, const TTaskEdge& edge) noexcept {
+    switch (input.Poll()) {
+        case EAuxInputStatus::Ready:
+            return edge.Kind == ETaskEdgeKind::Rowset;
+        case EAuxInputStatus::NeedProducer:
+            return edge.Kind == ETaskEdgeKind::Dependency;
+        case EAuxInputStatus::Waiting:
+        case EAuxInputStatus::Failed:
+            return false;
+    }
+    return false;
+}
+
+// Wakes the consumer once, when `input` is published or has failed.
+bool NotifyAuxDependency(const TAuxInput& input, std::atomic<bool>& notified) noexcept {
+    const auto status = input.Poll();
+    if (status != EAuxInputStatus::Ready
+        && status != EAuxInputStatus::Failed) {
+        return false;
+    }
+    bool expected = false;
+    return notified.compare_exchange_strong(expected, true,
+        std::memory_order_acq_rel);
+}
+
+} // namespace
+
 TSourceTask::TSourceTask(
     std::shared_ptr<const TSourceCode> code,
     std::shared_ptr<void> state,
-    TOutputPort output)
+    TOutputPort output,
+    std::shared_ptr<TScanFilter> filter)
     : Code_(std::move(code))
     , State_(std::move(state))
     , Output_(output)
+    , Filter_(std::move(filter))
 {}
+
+TScanFilter* TSourceTask::Filter() const {
+    return Filter_.get();
+}
+
+bool TSourceTask::WantsInput(const TTaskEdge& edge) const noexcept {
+    return !Filter_ || WantsAuxInput(Filter_->AuxInput(), edge);
+}
+
+bool TSourceTask::TryNotifyDependency() noexcept {
+    return !Filter_ || NotifyAuxDependency(Filter_->AuxInput(), DependencyNotified_);
+}
 
 void TSourceTask::BindCode(std::shared_ptr<const TSourceCode> code, std::shared_ptr<void> state) {
     assert(!Code_);
@@ -348,6 +405,9 @@ const std::shared_ptr<const TSourceCode>& TSourceTask::Code() const {
 ETaskResult TSourceTask::Execute() {
     if (Finished_) {
         return ETaskResult::FINISHED;
+    }
+    if (Filter_ && AuxInputPending(Filter_->AuxInput())) {
+        return ETaskResult::NEED_DATA;
     }
     if (!Output_.CanPush()) {
         return ETaskResult::BLOCKED_OUTPUT;
@@ -389,6 +449,113 @@ void DestroyRuntimeFilterRowSet(TRowSet* rowSet) {
 
 } // namespace
 
+TScanFilter::TScanFilter(size_t stages)
+    : Stages_(stages)
+    , AuxInput_(std::make_shared<TAuxInput>())
+{}
+
+void TScanFilter::Bind(size_t index, TStage stage, const TTaskNode& consumer) {
+    AuxInput_->AddFilter(stage.Probe);
+    AuxInput_->SetConsumer(consumer);
+    Columns_.insert(Columns_.end(), stage.KeyColumns.begin(), stage.KeyColumns.end());
+    std::ranges::sort(Columns_);
+    Columns_.erase(std::unique(Columns_.begin(), Columns_.end()), Columns_.end());
+    static_cast<TStage&>(Stages_.at(index)) = std::move(stage);
+}
+
+const TAuxInput& TScanFilter::AuxInput() const {
+    return *AuxInput_;
+}
+
+std::span<const int64_t> TScanFilter::Columns() const {
+    return Columns_;
+}
+
+bool TScanFilter::Begin(size_t rows) {
+    bool active = false;
+    for (size_t i = 0; i < Stages_.size(); ++i) {
+        auto& stage = Stages_[i];
+        if (!stage.Probe || !stage.Hash) {
+            throw std::logic_error("scan runtime filter is not bound");
+        }
+        if (!stage.State) {
+            stage.State = stage.Probe->CreateProbeState();
+        }
+        // A stage counts the rows of the batch, not those the stages before it keep.
+        stage.Active = stage.Probe->BeginBatch(*stage.State, rows);
+        stage.Rows = 0;
+        stage.Accepted = 0;
+        if (stage.Active) {
+            active = true;
+            Last_ = i;
+        }
+    }
+    if (!active) {
+        return false;
+    }
+    Selection_ = std::make_unique_for_overwrite<uint8_t[]>(rows);
+    // A previous filter may have hashed a different key: only the last one's hashes go on.
+    Hashes_ = Stages_.back().Active ? std::make_unique_for_overwrite<uint64_t[]>(rows) : nullptr;
+    return true;
+}
+
+void TScanFilter::Window(TRowSet& window, size_t start) {
+    const auto rows = static_cast<size_t>(window.RowCount);
+    if (WindowHashes_.size() < rows) {
+        WindowHashes_.resize(rows);
+        WindowMasks_[0].resize(rows);
+        WindowMasks_[1].resize(rows);
+    }
+    // A batch of a source that does not decode its columns may come selected.
+    uint8_t* const input = window.Selection;
+    uint8_t* selection = input;
+    size_t selected = input ? static_cast<size_t>(std::count_if(input, input + rows, [](uint8_t value) {
+        return value != 0;
+    })) : rows;
+    for (size_t i = 0; i < Stages_.size(); ++i) {
+        auto& stage = Stages_[i];
+        if (!stage.Active) {
+            continue;
+        }
+        uint64_t* hashes = i + 1 == Stages_.size() ? Hashes_.get() + start : WindowHashes_.data();
+        window.Selection = selection;
+        if (!stage.Hash(&window, hashes)) {
+            throw std::runtime_error("runtime filter hash kernel failed");
+        }
+        uint8_t* output = i == Last_ ? Selection_.get() + start
+            : selection == WindowMasks_[0].data() ? WindowMasks_[1].data() : WindowMasks_[0].data();
+        const size_t accepted = stage.Probe->MayContainWindow(
+            std::span<const uint64_t>(hashes, rows), std::span<uint8_t>(output, rows),
+            selection ? std::span<const uint8_t>(selection, rows) : std::span<const uint8_t>{});
+        stage.Rows += selected;
+        stage.Accepted += accepted;
+        selection = output;
+        selected = accepted;
+    }
+    window.Selection = input;
+}
+
+size_t TScanFilter::End() {
+    for (auto& stage : Stages_) {
+        if (stage.Active) {
+            stage.Probe->EndBatch(*stage.State, stage.Rows, stage.Accepted);
+        }
+    }
+    return Stages_[Last_].Accepted;
+}
+
+void TScanFilter::Attach(TRowSet& batch) {
+    auto data = std::make_unique<TRuntimeFilterRowSetData>();
+    data->Input = batch;
+    data->Selection = std::move(Selection_);
+    data->Hashes = std::move(Hashes_);
+    batch.Selection = data->Selection.get();
+    batch.Hash = data->Hashes.get();
+    batch.Destroy = DestroyRuntimeFilterRowSet;
+    batch.Private = data.release();
+    batch.RefCount = 1;
+}
+
 TRuntimeFilterTask::TRuntimeFilterTask(
     std::shared_ptr<const TRuntimeFilterCode> code,
     TInputPort input,
@@ -415,40 +582,19 @@ const IRuntimeFilterProbe* TRuntimeFilterTask::Filter() const {
 }
 
 bool TRuntimeFilterTask::WantsInput(const TTaskEdge& edge) const noexcept {
-    switch (Code_->AuxInput->Poll()) {
-        case EAuxInputStatus::Ready:
-            return edge.Kind == ETaskEdgeKind::Rowset;
-        case EAuxInputStatus::NeedProducer:
-            return edge.Kind == ETaskEdgeKind::Dependency;
-        case EAuxInputStatus::Waiting:
-        case EAuxInputStatus::Failed:
-            return false;
-    }
-    return false;
+    return WantsAuxInput(*Code_->AuxInput, edge);
 }
 
 bool TRuntimeFilterTask::TryNotifyDependency() noexcept {
-    const auto status = Code_->AuxInput->Poll();
-    if (status != EAuxInputStatus::Ready
-        && status != EAuxInputStatus::Failed) {
-        return false;
-    }
-    bool expected = false;
-    return DependencyNotified_.compare_exchange_strong(expected, true,
-        std::memory_order_acq_rel);
+    return NotifyAuxDependency(*Code_->AuxInput, DependencyNotified_);
 }
 
 ETaskResult TRuntimeFilterTask::Execute() {
     if (OutputFinished_) {
         return ETaskResult::FINISHED;
     }
-    switch (Code_->AuxInput->Poll()) {
-        case EAuxInputStatus::Ready: break;
-        case EAuxInputStatus::NeedProducer:
-        case EAuxInputStatus::Waiting: return ETaskResult::NEED_DATA;
-        case EAuxInputStatus::Failed:
-            throw std::logic_error(
-                "auxiliary producers finished without publishing input");
+    if (AuxInputPending(*Code_->AuxInput)) {
+        return ETaskResult::NEED_DATA;
     }
 
     if (!HasInput_ && !InputFinished_) {
@@ -534,6 +680,10 @@ TRuntimeFilterBuildTask::~TRuntimeFilterBuildTask() {
     if (HasInput_) {
         Release(&CurrentInput_);
     }
+}
+
+const IRuntimeFilterProducer* TRuntimeFilterBuildTask::Producer() const {
+    return Code_->Producer.get();
 }
 
 TRuntimeFilterBuilder TRuntimeFilterBuildTask::MakeBuilder() const

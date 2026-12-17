@@ -543,20 +543,20 @@ TEST(ExecPlanBuilder, LowererUsesInjectedRuntimeFilterBindings) {
     ASSERT_TRUE(lowered.Graph);
     EXPECT_EQ(bindings->Created,
         (std::vector<std::pair<uint32_t, size_t>>{{17, 4}}));
-    size_t filterTasks = 0;
+    // The scan lanes of l probe the filter: no filter tasks.
+    size_t probingScans = 0;
     for (const auto& node : lowered.Graph->Nodes()) {
-        if (node->DebugKind == "runtime-filter") {
-            ++filterTasks;
-            EXPECT_NE(dynamic_cast<NScheduler::TRuntimeFilterTask*>(node->Task),
-                nullptr);
+        EXPECT_NE(node->DebugKind, "runtime-filter");
+        if (const auto* scan = dynamic_cast<NScheduler::TSourceTask*>(node->Task); scan && scan->Filter()) {
+            ++probingScans;
         }
     }
-    EXPECT_EQ(filterTasks, 4u);
+    EXPECT_EQ(probingScans, 4u);
     size_t dependencies = 0;
     for (const auto& edge : lowered.Graph->Edges()) {
         if (edge->Kind == NScheduler::ETaskEdgeKind::Dependency) {
             ++dependencies;
-            EXPECT_EQ(edge->Dst->DebugKind, "runtime-filter");
+            EXPECT_EQ(edge->Dst->DebugKind, "source");
         }
     }
     EXPECT_EQ(dependencies, 16u);
@@ -575,27 +575,17 @@ TEST(ExecPlanBuilder, LowererUsesInjectedRuntimeFilterBindings) {
             EXPECT_EQ(build->Filter, 0u);
             // The right side builds.
             EXPECT_EQ(build->Hash.Entry, 1u);
-        } else if (nodes[i]->DebugKind == "runtime-filter") {
-            EXPECT_EQ(std::get<NScheduler::TRuntimeFilterNode>(record->Body).Filter, 0u);
+        } else if (const auto* scan = std::get_if<NScheduler::TParquetScanNode>(&record->Body);
+            scan && !scan->Probes.empty())
+        {
+            ASSERT_EQ(scan->Probes.size(), 1u);
+            EXPECT_EQ(scan->Probes[0].Filter, 0u);
         }
     }
     EXPECT_EQ(buildLanes, 4u);
     auto exec = BuildExecPlan(lowered);
     ASSERT_TRUE(exec.has_value()) << exec.error();
-    ASSERT_EQ(CountKind(*exec, EExecPlanNodeKind::RuntimeFilter), 1u);
-    const auto filterNode = std::ranges::find_if(exec->Nodes,
-        [](const auto& node) {
-            return node.Kind == EExecPlanNodeKind::RuntimeFilter;
-        });
-    ASSERT_TRUE(filterNode->RuntimeFilterUse);
-    EXPECT_EQ(filterNode->RuntimeFilterUse->Id, 17u);
-    EXPECT_EQ(filterNode->RuntimeFilterUse->ProbeKeys,
-        (std::vector<std::string>{"l.k"}));
-    ASSERT_EQ(filterNode->Inputs.size(), 1u);
-    EXPECT_EQ(exec->Nodes[filterNode->Inputs[0]].Kind,
-        EExecPlanNodeKind::Source);
-    EXPECT_EQ(filterNode->OutputType->ToString(),
-        exec->Nodes[filterNode->Inputs[0]].OutputType->ToString());
+    EXPECT_EQ(CountKind(*exec, EExecPlanNodeKind::RuntimeFilter), 0u);
 }
 
 TEST(ExecPlanBuilder, RuntimeFilterStaysAfterOneSharedCteReader) {
@@ -1875,12 +1865,14 @@ void ExpectRuntimeFilterJoinFromSpec(NScheduler::EJoinTableKind table)
                     producers.push_back(i);
                 } else if (const auto* shuffle = std::get_if<NScheduler::THashShuffleNode>(&body)) {
                     hashReuses += shuffle->UseInputHash;
-                } else if (std::holds_alternative<NScheduler::TRuntimeFilterNode>(body)) {
+                } else if (const auto* scan = std::get_if<NScheduler::TParquetScanNode>(&body);
+                    scan && !scan->Probes.empty())
+                {
                     filters.push_back(i);
                 }
             }
             EXPECT_EQ(producers.size(), 4u);
-            // The shuffles of both sides reuse the hashes of the filter tasks.
+            // The shuffles of both sides reuse the hashes of the build lanes and the probing scans.
             EXPECT_EQ(hashReuses, 8u);
             ASSERT_EQ(filters.size(), 4u);
             std::vector<std::pair<uint32_t, uint32_t>> expectedDependencies;
@@ -1890,10 +1882,11 @@ void ExpectRuntimeFilterJoinFromSpec(NScheduler::EJoinTableKind table)
                 }
             }
             for (const auto i : filters) {
-                const auto& filter = std::get<NScheduler::TRuntimeFilterNode>(spec.Nodes[i].Body);
-                EXPECT_EQ(filter.Filter, 0u);
+                const auto& probes = std::get<NScheduler::TParquetScanNode>(spec.Nodes[i].Body).Probes;
+                ASSERT_EQ(probes.size(), 1u);
+                EXPECT_EQ(probes[0].Filter, 0u);
                 // The probe is the left input.
-                EXPECT_EQ(filter.Hash.Entry, 0u);
+                EXPECT_EQ(probes[0].Hash.Entry, 0u);
             }
             std::vector<std::pair<uint32_t, uint32_t>> dependencies;
             for (const auto& edge : spec.Edges) {

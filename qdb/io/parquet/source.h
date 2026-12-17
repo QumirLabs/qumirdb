@@ -22,6 +22,7 @@ namespace arrow { class Schema; }
 namespace NQdb {
 
 class TParquetColumnScan;
+struct TColumnRead;
 struct TParquetFileData;
 
 // Arrow memory pools are process singletons, so the choice is process-wide.
@@ -80,6 +81,7 @@ public:
     TSchema Schema(NQumir::NAst::TTypeFactory& types) const override;
     const TStatsPtr Stats() const override;
     bool Next(TRowSet& rowSet) override;
+    bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override;
 
 private:
     friend class TParquetFile;
@@ -98,6 +100,14 @@ private:
     bool RowIdRequested() const;
     // The rows of the row group being read.
     int64_t RowGroupRows() const;
+    bool Read(TRowSet& rowSet, IScanFilter* filter);
+    // The ColumnScans_ of the row `columns` when they all read in windows, else none.
+    std::vector<size_t> WindowScans(std::span<const int64_t> columns) const;
+    // Decodes the `scans` of a batch of `rows` into `reads`, running `filter` over each window.
+    void ReadWindows(
+        int64_t rows, const std::vector<size_t>& scans, IScanFilter& filter, std::vector<TColumnRead>& reads);
+    // The batch of the next `rows` rows: `reads` holds the columns already read.
+    void ReadBatch(int64_t rows, std::vector<TColumnRead>& reads, TRowSet& rowSet);
 
     std::shared_ptr<TParquetFileData> File_;
     // nullopt means the full file; an engaged empty vector is an empty scan.

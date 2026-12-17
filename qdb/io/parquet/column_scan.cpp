@@ -79,7 +79,8 @@ std::shared_ptr<arrow::ResizableBuffer> AllocateResizable(int64_t bytes, arrow::
     return std::move(*allocated);
 }
 
-// The validity bitmap of one Read, allocated at its first NULL.
+// The validity bitmap of a batch of Rows, allocated at its first NULL, as one read fills it
+// from row Base on.
 struct TNulls {
     void Mark(int64_t row, const int16_t* defLevels, int16_t maxDef, int64_t levels) {
         if (!Bitmap) {
@@ -88,7 +89,7 @@ struct TNulls {
         }
         for (int64_t i = 0; i < levels; ++i) {
             if (defLevels[i] != maxDef) {
-                arrow::bit_util::ClearBit(Bitmap->mutable_data(), row + i);
+                arrow::bit_util::ClearBit(Bitmap->mutable_data(), Base + row + i);
                 ++Count;
             }
         }
@@ -98,6 +99,7 @@ struct TNulls {
     arrow::MemoryPool* const MemoryPool;
     std::shared_ptr<arrow::Buffer> Bitmap;
     int64_t Count = 0;
+    int64_t Base = 0;
 };
 
 // Reads `rows` values in chunks of at most one page and ChunkRows rows, and marks their NULLs.
@@ -295,6 +297,117 @@ bool ReadsFixed(parquet::Type::type physical, const arrow::DataType& type) {
     }
 }
 
+// Decodes `rows` values of a number or date column of Arrow type `type` into `out`.
+template <typename TReader>
+void ReadFixedRows(
+    const arrow::DataType& type,
+    const parquet::ColumnDescriptor& descriptor,
+    TReader&& reader,
+    uint8_t* out,
+    int64_t rows,
+    TNulls& nulls)
+{
+    const int16_t maxDef = descriptor.max_definition_level();
+    auto read = [&]<typename TDType, typename TStorage>(TDType, TStorage, auto decode) {
+        ReadRows<TDType>(rows, maxDef, reader, decode, reinterpret_cast<TStorage*>(out), nulls);
+    };
+    auto same = [](auto value) {
+        return value;
+    };
+    switch (type.id()) {
+        case arrow::Type::INT8:
+            read(parquet::Int32Type{}, int8_t{}, same);
+            break;
+        case arrow::Type::INT16:
+            read(parquet::Int32Type{}, int16_t{}, same);
+            break;
+        case arrow::Type::INT32:
+        case arrow::Type::DATE32:
+            read(parquet::Int32Type{}, int32_t{}, same);
+            break;
+        case arrow::Type::UINT8:
+            read(parquet::Int32Type{}, uint8_t{}, same);
+            break;
+        case arrow::Type::UINT16:
+            read(parquet::Int32Type{}, uint16_t{}, same);
+            break;
+        case arrow::Type::UINT32:
+            if (descriptor.physical_type() == parquet::Type::INT64) {
+                read(parquet::Int64Type{}, uint32_t{}, same);
+            } else {
+                read(parquet::Int32Type{}, uint32_t{}, same);
+            }
+            break;
+        case arrow::Type::INT64:
+            read(parquet::Int64Type{}, int64_t{}, same);
+            break;
+        case arrow::Type::UINT64:
+            read(parquet::Int64Type{}, uint64_t{}, same);
+            break;
+        case arrow::Type::DATE64:
+            read(parquet::Int32Type{}, int64_t{}, [](int32_t days) {
+                return int64_t{days} * 86'400'000;
+            });
+            break;
+        case arrow::Type::FLOAT:
+            read(parquet::FloatType{}, float{}, same);
+            break;
+        case arrow::Type::DOUBLE:
+            read(parquet::DoubleType{}, double{}, same);
+            break;
+        default:
+            throw std::logic_error("parquet column scan: unsupported fixed-width type " + type.ToString());
+    }
+}
+
+// Decodes `rows` values of a DECIMAL column into `out`, in the storage of its precision.
+template <typename TReader>
+void ReadDecimalRows(
+    const parquet::ColumnDescriptor& descriptor,
+    TReader&& reader,
+    uint8_t* out,
+    int64_t rows,
+    TNulls& nulls)
+{
+    const TDecimalSpec spec = DecimalSpecOf(descriptor);
+    const int16_t maxDef = descriptor.max_definition_level();
+    auto read = [&]<typename TStorage>(TStorage* values) {
+        auto rowsOf = [&]<typename TDType>(TDType, auto decode) {
+            ReadRows<TDType>(rows, maxDef, reader, decode, values, nulls);
+        };
+        switch (descriptor.physical_type()) {
+            case parquet::Type::INT32:
+                rowsOf(parquet::Int32Type{}, [](int32_t value) { return value; });
+                break;
+            case parquet::Type::INT64:
+                rowsOf(parquet::Int64Type{}, [](int64_t value) { return value; });
+                break;
+            case parquet::Type::FIXED_LEN_BYTE_ARRAY:
+                WithLength(descriptor.type_length(), [&](auto length) {
+                    rowsOf(parquet::FLBAType{}, [](parquet::FixedLenByteArray value) {
+                        return BigEndianUnscaled<decltype(length)::value>(value.ptr);
+                    });
+                });
+                break;
+            case parquet::Type::BYTE_ARRAY:
+                rowsOf(parquet::ByteArrayType{}, [](parquet::ByteArray value) {
+                    const auto length = static_cast<int32_t>(value.len);
+                    return length <= 8
+                        ? static_cast<__int128>(BigEndianUnscaled<int64_t, uint64_t>(value.ptr, length))
+                        : BigEndianUnscaled<__int128, unsigned __int128>(value.ptr, length);
+                });
+                break;
+            default:
+                throw NQumir::TError("parquet decimal scan: unsupported physical type");
+        }
+    };
+    if (DecimalStorageOf(spec) == EDecimalStorage::I64) {
+        read(reinterpret_cast<int64_t*>(out));
+    } else {
+        read(reinterpret_cast<__int128*>(out));
+    }
+}
+
 } // namespace
 
 int64_t TScanDictionary::Size() const {
@@ -419,10 +532,55 @@ TColumnRead TParquetColumnScan::Read(int64_t rows) {
     if (IsStringType(*Type_)) {
         return {.Values = ReadStrings(rows)};
     }
-    if (Type_->id() == arrow::Type::DECIMAL64 || Type_->id() == arrow::Type::DECIMAL128) {
-        return {.Values = ReadDecimals(rows)};
+    if (Type_->id() == arrow::Type::BOOL) {
+        return {.Values = ReadBooleans(rows)};
     }
-    return {.Values = ReadFixed(rows)};
+    Begin(rows);
+    Window(rows);
+    return Finish();
+}
+
+bool TParquetColumnScan::Windowed() const {
+    return Strings_ == EStrings::Values && !IsStringType(*Type_) && Type_->id() != arrow::Type::BOOL;
+}
+
+void TParquetColumnScan::Begin(int64_t rows) {
+    const auto width = static_cast<const arrow::FixedWidthType&>(*Type_).bit_width() / 8;
+    Batch_ = {.Rows = rows, .Values = Allocate(rows * width, MemoryPool_)};
+}
+
+TColumn TParquetColumnScan::Window(int64_t rows) {
+    const auto width = static_cast<const arrow::FixedWidthType&>(*Type_).bit_width() / 8;
+    auto* values = Batch_.Values->mutable_data() + Batch_.Start * width;
+    TNulls nulls{.Rows = Batch_.Rows, .MemoryPool = MemoryPool_, .Bitmap = std::move(Batch_.Nulls), .Base = Batch_.Start};
+    auto reader = [this]() -> parquet::ColumnReader& {
+        return Reader();
+    };
+    if (Type_->id() == arrow::Type::DECIMAL64 || Type_->id() == arrow::Type::DECIMAL128) {
+        ReadDecimalRows(*Descriptor_, reader, values, rows, nulls);
+    } else {
+        ReadFixedRows(*Type_, *Descriptor_, reader, values, rows, nulls);
+    }
+    Batch_.Nulls = std::move(nulls.Bitmap);
+    Batch_.NullCount += nulls.Count;
+    const TColumn column{
+        .Data = reinterpret_cast<char*>(values),
+        .Mask = Batch_.Nulls ? Batch_.Nulls->data() : nullptr,
+        .MaskBitOffset = static_cast<int32_t>(Batch_.Start),
+        .Offsets = nullptr,
+        .OffsetWidth = 0,
+    };
+    Batch_.Start += rows;
+    return column;
+}
+
+TColumnRead TParquetColumnScan::Finish() {
+    if (Batch_.Start != Batch_.Rows) {
+        throw std::logic_error("parquet column scan: the windows do not cover the batch");
+    }
+    auto batch = std::exchange(Batch_, {});
+    return {.Values = arrow::MakeArray(arrow::ArrayData::Make(
+        Type_, batch.Rows, {std::move(batch.Nulls), std::move(batch.Values)}, batch.NullCount))};
 }
 
 parquet::ColumnReader& TParquetColumnScan::Reader() {
@@ -440,126 +598,24 @@ parquet::ColumnReader& TParquetColumnScan::Reader() {
     return *Reader_;
 }
 
-std::shared_ptr<arrow::Array> TParquetColumnScan::ReadFixed(int64_t rows) {
+std::shared_ptr<arrow::Array> TParquetColumnScan::ReadBooleans(int64_t rows) {
     auto reader = [this]() -> parquet::ColumnReader& {
         return Reader();
     };
-    const int16_t maxDef = Descriptor_->max_definition_level();
     TNulls nulls{.Rows = rows, .MemoryPool = MemoryPool_};
-    std::shared_ptr<arrow::Buffer> values;
-    auto read = [&]<typename TDType, typename TStorage>(TDType, TStorage, auto decode) {
-        values = Allocate(rows * static_cast<int64_t>(sizeof(TStorage)), MemoryPool_);
-        ReadRows<TDType>(rows, maxDef, reader, decode, reinterpret_cast<TStorage*>(values->mutable_data()), nulls);
-    };
-    auto same = [](auto value) {
-        return value;
-    };
-    switch (Type_->id()) {
-        case arrow::Type::INT8:
-            read(parquet::Int32Type{}, int8_t{}, same);
-            break;
-        case arrow::Type::INT16:
-            read(parquet::Int32Type{}, int16_t{}, same);
-            break;
-        case arrow::Type::INT32:
-        case arrow::Type::DATE32:
-            read(parquet::Int32Type{}, int32_t{}, same);
-            break;
-        case arrow::Type::UINT8:
-            read(parquet::Int32Type{}, uint8_t{}, same);
-            break;
-        case arrow::Type::UINT16:
-            read(parquet::Int32Type{}, uint16_t{}, same);
-            break;
-        case arrow::Type::UINT32:
-            if (Descriptor_->physical_type() == parquet::Type::INT64) {
-                read(parquet::Int64Type{}, uint32_t{}, same);
-            } else {
-                read(parquet::Int32Type{}, uint32_t{}, same);
-            }
-            break;
-        case arrow::Type::INT64:
-            read(parquet::Int64Type{}, int64_t{}, same);
-            break;
-        case arrow::Type::UINT64:
-            read(parquet::Int64Type{}, uint64_t{}, same);
-            break;
-        case arrow::Type::DATE64:
-            read(parquet::Int32Type{}, int64_t{}, [](int32_t days) {
-                return int64_t{days} * 86'400'000;
-            });
-            break;
-        case arrow::Type::FLOAT:
-            read(parquet::FloatType{}, float{}, same);
-            break;
-        case arrow::Type::DOUBLE:
-            read(parquet::DoubleType{}, double{}, same);
-            break;
-        case arrow::Type::BOOL: {
-            read(parquet::BooleanType{}, bool{}, same);
-            const auto* bytes = reinterpret_cast<const bool*>(values->data());
-            auto bits = Allocate(arrow::bit_util::BytesForBits(rows), MemoryPool_);
-            std::memset(bits->mutable_data(), 0, static_cast<size_t>(bits->size()));
-            for (int64_t row = 0; row < rows; ++row) {
-                if (bytes[row]) {
-                    arrow::bit_util::SetBit(bits->mutable_data(), row);
-                }
-            }
-            values = std::move(bits);
-            break;
+    auto bytes = Allocate(rows, MemoryPool_);
+    auto* values = reinterpret_cast<bool*>(bytes->mutable_data());
+    ReadRows<parquet::BooleanType>(rows, Descriptor_->max_definition_level(), reader,
+        [](bool value) { return value; }, values, nulls);
+    auto bits = Allocate(arrow::bit_util::BytesForBits(rows), MemoryPool_);
+    std::memset(bits->mutable_data(), 0, static_cast<size_t>(bits->size()));
+    for (int64_t row = 0; row < rows; ++row) {
+        if (values[row]) {
+            arrow::bit_util::SetBit(bits->mutable_data(), row);
         }
-        default:
-            throw std::logic_error("parquet column scan: unsupported fixed-width type " + Type_->ToString());
     }
     return arrow::MakeArray(arrow::ArrayData::Make(
-        Type_, rows, {std::move(nulls.Bitmap), std::move(values)}, nulls.Count));
-}
-
-std::shared_ptr<arrow::Array> TParquetColumnScan::ReadDecimals(int64_t rows) {
-    auto reader = [this]() -> parquet::ColumnReader& {
-        return Reader();
-    };
-    const TDecimalSpec spec = DecimalSpecOf(*Descriptor_);
-    const int16_t maxDef = Descriptor_->max_definition_level();
-    auto values = Allocate(rows * DecimalStorageBytes(spec), MemoryPool_);
-    TNulls nulls{.Rows = rows, .MemoryPool = MemoryPool_};
-    auto read = [&]<typename TStorage>(TStorage* out) {
-        auto rowsOf = [&]<typename TDType>(TDType, auto decode) {
-            ReadRows<TDType>(rows, maxDef, reader, decode, out, nulls);
-        };
-        switch (Descriptor_->physical_type()) {
-            case parquet::Type::INT32:
-                rowsOf(parquet::Int32Type{}, [](int32_t value) { return value; });
-                break;
-            case parquet::Type::INT64:
-                rowsOf(parquet::Int64Type{}, [](int64_t value) { return value; });
-                break;
-            case parquet::Type::FIXED_LEN_BYTE_ARRAY:
-                WithLength(Descriptor_->type_length(), [&](auto length) {
-                    rowsOf(parquet::FLBAType{}, [](parquet::FixedLenByteArray value) {
-                        return BigEndianUnscaled<decltype(length)::value>(value.ptr);
-                    });
-                });
-                break;
-            case parquet::Type::BYTE_ARRAY:
-                rowsOf(parquet::ByteArrayType{}, [](parquet::ByteArray value) {
-                    const auto length = static_cast<int32_t>(value.len);
-                    return length <= 8
-                        ? static_cast<__int128>(BigEndianUnscaled<int64_t, uint64_t>(value.ptr, length))
-                        : BigEndianUnscaled<__int128, unsigned __int128>(value.ptr, length);
-                });
-                break;
-            default:
-                throw NQumir::TError("parquet decimal scan: unsupported physical type");
-        }
-    };
-    if (DecimalStorageOf(spec) == EDecimalStorage::I64) {
-        read(reinterpret_cast<int64_t*>(values->mutable_data()));
-    } else {
-        read(reinterpret_cast<__int128*>(values->mutable_data()));
-    }
-    return arrow::MakeArray(arrow::ArrayData::Make(
-        Type_, rows, {std::move(nulls.Bitmap), std::move(values)}, nulls.Count));
+        Type_, rows, {std::move(nulls.Bitmap), std::move(bits)}, nulls.Count));
 }
 
 std::shared_ptr<arrow::Array> TParquetColumnScan::ReadStrings(int64_t rows) {

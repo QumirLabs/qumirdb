@@ -82,6 +82,18 @@ protected:
         return static_cast<TNoopTask&>(*node.Task);
     }
 
+    // A build lane of `producer`'s filter that feeds `root`.
+    TTaskNode& AddBuild(const std::shared_ptr<NQdb::IRuntimeFilterProducer>& producer, TTaskNode& root) {
+        auto& connection = Graph_.AddConnection(std::make_unique<TOneToOneConnection>());
+        auto code = std::make_shared<TRuntimeFilterBuildCode>();
+        code->Producer = producer;
+        auto& build = Graph_.AddOwnedNode(std::make_unique<TRuntimeFilterBuildTask>(
+            std::move(code), TInputPort{}, TOutputPort{.Connection = &connection}));
+        Task(root).Inputs.push_back({.Connection = &connection});
+        Graph_.AddEdge(build, root, connection);
+        return build;
+    }
+
     // A runtime filter task of `filter` that feeds `root`.
     TTaskNode& AddProbe(const std::shared_ptr<NQdb::IRuntimeFilterProbe>& filter, TTaskNode& root) {
         auto& connection = Graph_.AddConnection(std::make_unique<TOneToOneConnection>());
@@ -138,7 +150,7 @@ protected:
             dependencyEdges += split.Edges.size();
         }
         EXPECT_EQ(dependencyEdges, static_cast<size_t>(std::ranges::count_if(splits, [](const TTaskEdge* edge) {
-            return edge->Kind == ETaskEdgeKind::Dependency && dynamic_cast<const TRuntimeFilterTask*>(edge->Dst->Task);
+            return edge->Kind == ETaskEdgeKind::Dependency && dynamic_cast<const TRuntimeFilterBuildTask*>(edge->Src->Task);
         })));
         Cuts_.clear();
         std::vector<std::pair<const ITask*, const ITask*>> tasks;
@@ -275,10 +287,21 @@ protected:
             return false;
         }
 
-        size_t MayContainBatch(std::span<const uint64_t>, std::span<uint8_t>,
-            NQdb::TRuntimeFilterProbeState&, std::span<const uint8_t>) const override
+        size_t MayContainWindow(std::span<const uint64_t>, std::span<uint8_t>,
+            std::span<const uint8_t>) const override
         {
             return 0;
+        }
+    };
+
+    // Never builds: the partitioner only tells filters apart by their build lanes.
+    class TProducer final : public NQdb::IRuntimeFilterProducer {
+    public:
+        NQdb::TRuntimeFilterBuilder MakeBuilder() const override {
+            throw std::logic_error("partitioning must not build filters");
+        }
+
+        void FinishProducer(NQdb::TRuntimeFilterPartial&&) override {
         }
     };
 
@@ -286,6 +309,8 @@ protected:
     std::vector<TCut> Cuts_;
     std::array<std::shared_ptr<NQdb::IRuntimeFilterProbe>, 2> Filters_{
         std::make_shared<TFilter>(), std::make_shared<TFilter>()};
+    std::array<std::shared_ptr<NQdb::IRuntimeFilterProducer>, 2> Producers_{
+        std::make_shared<TProducer>(), std::make_shared<TProducer>()};
 };
 
 TEST_F(TPartitionerTest, SingleNodeHasNoCuts) {
@@ -588,11 +613,12 @@ TEST_F(TPartitionerTest, IncludesCrossPartitionDependency) {
 TEST_F(TPartitionerTest, GroupsRuntimeFilterGatesByFilterAndColors) {
     auto& root = AddNode();
     std::vector<std::pair<TTaskNode*, TTaskNode*>> gates;
-    for (const auto& [filter, lanes] : {std::pair{Filters_[0], 4}, std::pair{Filters_[1], 2}}) {
+    for (size_t f = 0; f < Filters_.size(); ++f) {
+        const auto& filter = Filters_[f];
+        const int lanes = f == 0 ? 4 : 2;
         std::vector<TTaskNode*> builds;
         for (int i = 0; i < lanes; ++i) {
-            builds.push_back(&AddNode());
-            Connect(*builds.back(), root);
+            builds.push_back(&AddBuild(Producers_[f], root));
         }
         for (int i = 0; i < lanes; ++i) {
             auto& probe = AddProbe(filter, root);

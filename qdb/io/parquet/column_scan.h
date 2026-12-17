@@ -87,16 +87,34 @@ public:
     // than 2 GiB comes as LARGE_STRING, where Arrow would split the batch.
     TColumnRead Read(int64_t rows);
 
+    // Whether the next `rows` values can be read in windows: those of a number, a date or a
+    // decimal, which are decoded into a buffer of the batch window after window.
+    bool Windowed() const;
+    void Begin(int64_t rows);
+    // Decodes the next `rows` rows of the batch: the column of those rows.
+    TColumn Window(int64_t rows);
+    // The batch, once the windows cover it.
+    TColumnRead Finish();
+
 private:
     // The column reader of the current row group with values left.
     parquet::ColumnReader& Reader();
-    std::shared_ptr<arrow::Array> ReadFixed(int64_t rows);
-    std::shared_ptr<arrow::Array> ReadDecimals(int64_t rows);
+    std::shared_ptr<arrow::Array> ReadBooleans(int64_t rows);
     std::shared_ptr<arrow::Array> ReadStrings(int64_t rows);
     // The codes of rows of one row group into one dictionary, NULL rows code 0. A row group
     // whose data pages are all dictionary-encoded gives the codes of its chunk's dictionary;
     // any other gives its values a batch dictionary of their own.
     TColumnRead ReadCodes(int64_t rows);
+
+    // The batch that Begin starts.
+    struct TBatch {
+        int64_t Rows = 0;
+        int64_t Start = 0;
+        std::shared_ptr<arrow::Buffer> Values;
+        std::shared_ptr<arrow::Buffer> Nulls;
+        int64_t NullCount = 0;
+    };
+    TBatch Batch_;
 
     parquet::ParquetFileReader& File_;
     const int Column_;

@@ -78,11 +78,53 @@ inline void Release(TRowSet* rs) {
     }
 }
 
+// A filter that a scan runs on each batch as it reads it: over windows of the filter's
+// columns, each right after they are decoded, while they are in cache.
+class IScanFilter {
+public:
+    virtual ~IScanFilter() = default;
+    // The columns of the scan's rows that it reads.
+    virtual std::span<const int64_t> Columns() const = 0;
+    // Before a batch of `rows`; false passes the batch on unfiltered.
+    virtual bool Begin(size_t rows) = 0;
+    // Rows [start, start + window.RowCount) of the batch: `window` holds their Columns().
+    virtual void Window(TRowSet& window, size_t start) = 0;
+    // After the windows: the rows kept; none drops the batch.
+    virtual size_t End() = 0;
+    // Gives `batch`, which End kept, the selection of its rows and their hashes.
+    virtual void Attach(TRowSet& batch) = 0;
+};
+
+// Runs `filter` over the whole of `batch`; false, with the batch released, when it
+// keeps no row.
+inline bool FilterBatch(TRowSet& batch, IScanFilter& filter) {
+    if (!filter.Begin(static_cast<size_t>(batch.RowCount))) {
+        return true;
+    }
+    filter.Window(batch, 0);
+    if (filter.End() == 0) {
+        Release(&batch);
+        return false;
+    }
+    filter.Attach(batch);
+    return true;
+}
+
 struct ISource {
     virtual ~ISource() = default;
     virtual TSchema Schema(NQumir::NAst::TTypeFactory& types) const = 0;
     virtual const TStatsPtr Stats() const = 0;
     virtual bool Next(TRowSet& rowSet) = 0;
+    // Next, keeping the rows of each batch that `filter` selects; a batch it drops whole
+    // is skipped. A source that decodes its columns itself runs it while they are in cache.
+    virtual bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) {
+        while (Next(rowSet)) {
+            if (FilterBatch(rowSet, filter)) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 class IPhysicalRowReader {
