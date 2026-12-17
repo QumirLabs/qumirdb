@@ -464,25 +464,90 @@ TOperatorPtr SinkSemi(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePtr<T
     return inner;
 }
 
-TOperatorPtr PushDown(NQumir::NAst::TTypeFactory& types, TOperatorPtr node) {
+bool IsSemiOrAnti(const TOperatorPtr& node) {
+    auto join = TMaybeOp<TJoinOperator>(node);
+    return join && (join.Cast()->JoinType() == EJoinType::LeftSemi
+        || join.Cast()->JoinType() == EJoinType::LeftAnti);
+}
+
+// The estimated share of `base` rows that `join` keeps when it filters `base`
+// directly, so that the order found does not depend on the current one.
+double KeptShare(
+    NQumir::NAst::TTypeFactory& types, TConstFolder& folder, const TOperatorPtr& base, const TJoinOperator& join)
+{
+    if (!base->Stats_ || base->Stats_->RowCount == 0) {
+        return 1.0;
+    }
+    auto alone = NQumir::MakeIntrusive<TJoinOperator>(
+        types, base, join.Right(), join.Keys(), join.JoinType(), join.Filter());
+    const std::unordered_set<std::string> noColumns;
+    const auto stats = EstimateJoinStats(alone, folder, &noColumns);
+    return static_cast<double>(stats->RowCount) / static_cast<double>(base->Stats_->RowCount);
+}
+
+// Stacked semi and anti joins each keep or drop a row of the same input on
+// their own, so they commute. The one that keeps the fewest rows goes first:
+// the others then probe, and build their runtime filters from, only those.
+TOperatorPtr OrderStackedSemis(
+    NQumir::NAst::TTypeFactory& types, TConstFolder& folder, NQumir::TIntrusivePtr<TJoinOperator> top)
+{
+    std::vector<NQumir::TIntrusivePtr<TJoinOperator>> chain;
+    TOperatorPtr base = top;
+    while (IsSemiOrAnti(base)) {
+        chain.push_back(TMaybeOp<TJoinOperator>(base).Cast());
+        base = chain.back()->Left();
+    }
+    if (chain.size() < 2) {
+        return top;
+    }
+    EstimateStats(top, folder);
+    // Bottom first, as they apply.
+    std::vector<std::pair<double, NQumir::TIntrusivePtr<TJoinOperator>>> order;
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        order.emplace_back(KeptShare(types, folder, base, **it), *it);
+    }
+    std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+    const bool same = std::equal(order.begin(), order.end(), chain.rbegin(), [](const auto& a, const auto& b) {
+        return a.second.Get() == b.Get();
+    });
+    if (same) {
+        return top;
+    }
+    TOperatorPtr result = base;
+    for (const auto& [share, join] : order) {
+        auto moved = NQumir::MakeIntrusive<TJoinOperator>(
+            types, result, join->Right(), join->Keys(), join->JoinType(), join->Filter());
+        moved->MutableDerivedSideFilters() = join->DerivedSideFilters();
+        result = std::move(moved);
+    }
+    return result;
+}
+
+TOperatorPtr PushDown(NQumir::NAst::TTypeFactory& types, TConstFolder& folder, TOperatorPtr node) {
     if (!node) {
         return node;
     }
     if (auto join = TMaybeOp<TJoinOperator>(node)) {
         auto j = join.Cast();
         const auto type = j->JoinType();
-        // Sink first (top-down), while this subtree's types are still current;
-        // SinkSemi preserves output column names, so recursing into the
+        // Order and sink first (top-down), while this subtree's types are still
+        // current; both preserve output column names, so recursing into the
         // restructured result stays valid before the pipeline re-annotates.
         if (type == EJoinType::LeftSemi || type == EJoinType::LeftAnti) {
+            auto ordered = OrderStackedSemis(types, folder, j);
+            if (ordered.Get() != j.Get()) {
+                return PushDown(types, folder, std::move(ordered));
+            }
             auto sunk = SinkSemi(types, j);
             if (sunk.Get() != j.Get()) {
-                return PushDown(types, std::move(sunk));
+                return PushDown(types, folder, std::move(sunk));
             }
         }
     }
     for (auto& input : node->MutableInputs()) {
-        input = PushDown(types, input);
+        input = PushDown(types, folder, input);
     }
     return node;
 }
@@ -508,8 +573,8 @@ TOperatorPtr ReorderJoins(
     return Reorder(types, std::move(root), {}, ctx);
 }
 
-TOperatorPtr PushDownSemiJoins(NQumir::NAst::TTypeFactory& types, TOperatorPtr root) {
-    return PushDown(types, std::move(root));
+TOperatorPtr PushDownSemiJoins(NQumir::NAst::TTypeFactory& types, TOperatorPtr root, TConstFolder& folder) {
+    return PushDown(types, folder, std::move(root));
 }
 
 } // namespace NQdb

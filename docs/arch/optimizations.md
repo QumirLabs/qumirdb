@@ -460,6 +460,25 @@ join left_semi [t.a = u.a]          join inner [t.a = v.a]
 └─ source u AS u                    └─ source v AS v
 ```
 
+Semi and anti joins stacked over one input commute: each keeps or drops a row
+of that input on its own. The one estimated to keep the smallest share of the
+input goes first, so the others probe only its survivors and build their
+runtime filters from them.
+
+```sql
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.id)
+  AND NOT EXISTS (SELECT 1 FROM w WHERE w.k = t.id);
+```
+
+```
+before                              after
+join left_anti [t.id = w.k]         join left_semi [t.id = s.k]
+├─ join left_semi [t.id = s.k]      ├─ join left_anti [t.id = w.k]
+│  ├─ source t AS t                 │  ├─ source t AS t
+│  └─ source s AS s                 │  └─ source w AS w
+└─ source w AS w                    └─ source s AS s
+```
+
 ### 2.8 PushDownLimits
 
 `LIMIT` sinks through row-preserving projections down to the source, so the scan
