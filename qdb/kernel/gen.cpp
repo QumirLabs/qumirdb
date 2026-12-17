@@ -2,6 +2,7 @@
 #include <qdb/kernel/builder.h>
 #include <qdb/kernel/column_value.h>
 #include <qdb/io/io.h>
+#include <qdb/plan/clone_expr.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/date.h>
@@ -250,6 +251,7 @@ NQumir::NAst::TExprPtr HashKeyValue(
     auto named = TMaybeType<TNamedType>(originalType);
     if (named && (named.Cast()->Name == "StringView" ||
                   named.Cast()->Name == "OwnedString" ||
+                  named.Cast()->Name == "DictKey" ||
                   named.Cast()->Name == "DictString")) {
         // qdb_dict_hash equals qdb_string_hash of the entry: a code meets its stored string.
         const char* hash = named.Cast()->Name == "DictString" ? "qdb_dict_hash" : "qdb_string_hash";
@@ -410,11 +412,13 @@ NQumir::NAst::TExprPtr EqualKeyValue(
     };
     const bool leftCode = IsDictStringValueType(leftType);
     const bool rightCode = IsDictStringValueType(rightType);
-    if (leftCode && rightCode) {
+    // A stored key of an interned column compares by its code (qdb_dict_eq overloads).
+    if ((leftCode || IsDictKeyType(leftType)) && (rightCode || IsDictKeyType(rightType))) {
+        const bool swap = leftCode && !rightCode;
         return NQumir::MakeIntrusive<TCallExpr>(loc,
             NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_dict_eq"),
             std::vector<TExprPtr>{
-                KeyValueExpr("left", path), KeyValueExpr("right", path)});
+                KeyValueExpr(swap ? "right" : "left", path), KeyValueExpr(swap ? "left" : "right", path)});
     }
     if (leftString || rightString || leftCode || rightCode) {
         if (!(leftString || leftCode) || !(rightString || rightCode)) {
@@ -508,7 +512,8 @@ NQumir::NAst::TExprPtr EqualKeyValue(
 bool IsStringHandleType(const NQumir::NAst::TTypePtr& type) {
     auto named = NQumir::NAst::TMaybeType<NQumir::NAst::TNamedType>(type);
     return named && (named.Cast()->Name == "StringView" ||
-                     named.Cast()->Name == "OwnedString");
+                     named.Cast()->Name == "OwnedString" ||
+                     named.Cast()->Name == "DictKey");
 }
 
 NQumir::NAst::TTypePtr FindStringViewType(
@@ -629,14 +634,35 @@ NQumir::NAst::TExprPtr CloneKeyValue(
     // may be any string: it copies nothing, as KeyOwnedBytesExpr counts nothing for it.
     const bool code = IsDictStringValueType(lookupType);
     std::string viewName;
+    // A DictKey keeps the code of its string in the query's TStringCodes, -1 for NULL.
+    std::string codeName;
+    if (IsDictKeyType(storedType)) {
+        codeName = "owned_code_" + std::to_string(nextTemporary++);
+        body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, codeName, i64Type));
+        auto none = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{-1}, types);
+        none->Type = i64Type;
+        body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, codeName,
+            IsDictKeyType(lookupType)
+                ? TExprPtr(NQumir::MakeIntrusive<TFieldAccessExpr>(loc, KeyValueExpr(root, path), "Code"))
+                : TExprPtr(std::move(none))));
+    }
     if (code && IsStringHandleType(storedType)) {
         viewName = "owned_view_" + std::to_string(nextTemporary++);
         auto view = NQumir::MakeIntrusive<TCallExpr>(loc, ident("qdb_dict_view"),
             std::vector<TExprPtr>{KeyValueExpr(root, path)});
         body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, viewName,
             NQumir::NRegistry::QumirDbNamedType(types, "StringView")));
+        std::vector<TExprPtr> taken;
+        taken.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, viewName, std::move(view)));
+        if (!codeName.empty()) {
+            taken.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, codeName,
+                NQumir::MakeIntrusive<TCallExpr>(loc, ident("qdb_dict_code"),
+                    std::vector<TExprPtr>{KeyValueExpr(root, path)})));
+        }
         if (validPath.empty()) {
-            body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, viewName, std::move(view)));
+            for (auto& stmt : taken) {
+                body.push_back(std::move(stmt));
+            }
         } else {
             auto zero = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types);
             zero->Type = i64Type;
@@ -645,7 +671,7 @@ NQumir::NAst::TExprPtr CloneKeyValue(
                     std::vector<TExprPtr>{
                         NQumir::MakeIntrusive<TCastExpr>(loc, zero, ptrU8Type), zero})));
             body.push_back(NQumir::MakeIntrusive<TIfExpr>(loc, KeyValueExpr(root, validPath),
-                NQumir::MakeIntrusive<TAssignExpr>(loc, viewName, std::move(view)), nullptr));
+                NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(taken)), nullptr));
         }
     }
     auto field = [&](const std::string& name) -> TExprPtr {
@@ -673,9 +699,12 @@ NQumir::NAst::TExprPtr CloneKeyValue(
                 std::vector<TExprPtr>{
                     ident(dataName), field("Data"), field("Size")})));
         body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, valueName, storedType));
+        std::vector<TExprPtr> fields{ident(dataName), field("Size")};
+        if (!codeName.empty()) {
+            fields.push_back(ident(codeName));
+        }
         body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, valueName,
-            NQumir::MakeIntrusive<TStructConstructExpr>(loc, storedType,
-                std::vector<TExprPtr>{ident(dataName), field("Size")})));
+            NQumir::MakeIntrusive<TStructConstructExpr>(loc, storedType, std::move(fields))));
         body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "owned_offset",
             NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("+"),
                 ident("owned_offset"), field("Size"))));
@@ -1061,6 +1090,82 @@ NQumir::NAst::TExprPtr SelectedRowsLoopAst(
     });
 }
 
+namespace {
+
+// Points each dictionary table at the bytes the step's tables function filled.
+std::vector<NQumir::NAst::TExprPtr> DictTablesRead(
+    NQumir::NAst::TTypeFactory& types,
+    const std::vector<TDictTable>& tables)
+{
+    using namespace NQumir::NAst;
+    std::vector<TExprPtr> stmts;
+    for (size_t j = 0; j < tables.size(); ++j) {
+        stmts.push_back(NOz::Var(tables[j].Name, types.MakePointer(types.MakeInteger(TIntegerType::U8))));
+        stmts.push_back(NOz::Assign(tables[j].Name, NOz::Index("__tables__", NOz::Int(types, static_cast<int64_t>(j)))));
+    }
+    return stmts;
+}
+
+// void <name>(rowSet, arena, regexHandles, tables): fills tables[j] with the predicate
+// of table j over every entry of the batch dictionary of its column (#790), so a row
+// reads one byte by its code. A pipeline calls it once per input batch: the cost is
+// the dictionary's size, which the scan bounds by its chunk.
+NQumir::NAst::TExprPtr GenDictTablesAst(
+    NQumir::NAst::TTypeFactory& types,
+    const std::string& name,
+    const std::vector<TDictTable>& tables,
+    const std::unordered_map<std::string, int32_t>& fieldIndices,
+    NQumir::NAst::TTypePtr columnType,
+    NQumir::NAst::TTypePtr rowSetType)
+{
+    using namespace NQumir::NAst;
+    using namespace NQumir::NAst::NLiterals;
+    const auto stage = StageTypes(types);
+    auto i64Type = types.MakeInteger();
+    auto u8Type = types.MakeInteger(TIntegerType::U8);
+    auto ptrI8Type = types.MakePointer(types.MakeInteger(TIntegerType::I8));
+    NOz::TFunBuilder builder(name);
+    builder
+        .Param("rowSet", stage.RowSetRef)
+        .Param("__arena__", ptrI8Type)
+        .Param("__regexes__", types.MakePointer(ptrI8Type))
+        .Param("__tables__", types.MakePointer(stage.PtrU8))
+        .Return(types.Make<TVoidType>())
+        .Var("cols", ColumnPointerType(types, columnType, rowSetType))
+        .Assign("cols", NOz::Field("rowSet", "Columns"));
+    for (size_t j = 0; j < tables.size(); ++j) {
+        const auto& table = tables[j];
+        auto dictionary = [&]() {
+            return NOz::Field(NOz::Index("cols", NOz::Int(types, fieldIndices.at(table.Column))), "Dictionary");
+        };
+        auto previous = [&]() {
+            return NOz::Index("__tables__", NOz::Int(types, static_cast<int64_t>(j)));
+        };
+        const auto size = table.Name + "size";
+        const auto entry = table.Name + "at";
+        builder
+            .Var(size, i64Type)
+            .Assign(size, NOz::Call("qdb_dict_size", {dictionary()}))
+            .Stmt(NOz::If(NOz::Bin("!="_op, NOz::Cast(previous(), i64Type), NOz::Int(types, 0)),
+                NOz::Block({NOz::Call("qdb_free", {NOz::Cast(previous(), ptrI8Type)})})))
+            .Var(table.Name, stage.PtrU8)
+            .Assign(table.Name, NOz::Cast(NOz::Call("qdb_alloc", {NOz::Ident(size)}), stage.PtrU8))
+            .Var(entry, i64Type)
+            .Assign(entry, NOz::Int(types, 0))
+            .Stmt(NOz::While(NOz::Bin("<"_op, NOz::Ident(entry), NOz::Ident(size)), NOz::Block({
+                NOz::Var(table.Entry, QumirDbNamedType(types, "StringView")),
+                NOz::Assign(table.Entry, NOz::Call("qdb_dict_entry", {dictionary(), NOz::Ident(entry)})),
+                NOz::ArrayAssign(table.Name, NOz::Ident(entry), NOz::Cast(CloneExpr(table.Predicate), u8Type)),
+                NOz::Assign(entry, NOz::Add(NOz::Ident(entry), NOz::Int(types, 1))),
+            })))
+            .Stmt(NOz::ArrayAssign("__tables__", NOz::Int(types, static_cast<int64_t>(j)), NOz::Ident(table.Name)));
+    }
+    builder.Stmt(NOz::Call("qdb_string_arena_reset", {NOz::Ident("__arena__")}));
+    return std::move(builder).Build();
+}
+
+} // namespace
+
 // Kernel takes (ref TRowSet) directly. Column data pointers are extracted via
 // TRowSet.Columns[colIdx].Data with a two-step cast: <ptr i8> -> i64 -> <ptr T>.
 NQumir::NAst::TExprPtr GenFilterKernelAst(
@@ -1070,7 +1175,8 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     const std::unordered_map<std::string, int32_t>& fieldIndices,
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
-    NQumir::NAst::TTypePtr stringViewType)
+    NQumir::NAst::TTypePtr stringViewType,
+    const std::vector<TDictTable>& tables)
 {
     using namespace NQumir::NAst;
     using namespace NQumir::NAst::NLiterals;
@@ -1165,6 +1271,9 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     auto writeSel = NQumir::MakeIntrusive<TArrayAssignExpr>(loc, "selection",
         std::vector<TExprPtr>{NQumir::MakeIntrusive<TIdentExpr>(loc, "i")},
         castedPred);
+    for (auto& stmt : DictTablesRead(types, tables)) {
+        bodyStmts.push_back(std::move(stmt));
+    }
     loopSetup.push_back(std::move(writeSel));
     // The kept rows choose the loop of the project steps after the filter.
     bodyStmts.push_back(NOz::Var("kept", types.MakeInteger()));
@@ -1197,11 +1306,15 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
         .Param("selection", stage.PtrU8)
         .Param("__arena__", ptrI8Type)
         .Param("__regexes__", ptrPtrI8Type)
+        .Param("__tables__", types.MakePointer(stage.PtrU8))
         .Return(types.MakeInteger());
     for (auto& stmt : bodyStmts) {
         builder.Stmt(std::move(stmt));
     }
     std::vector<TExprPtr> program{std::move(builder).Build()};
+    if (!tables.empty()) {
+        program.push_back(GenDictTablesAst(types, "filter_tables", tables, fieldIndices, columnType, rowSetType));
+    }
     return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(program));
 }
 
@@ -1533,7 +1646,8 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
     const std::unordered_map<std::string, int32_t>& fieldIndices,
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
-    NQumir::NAst::TTypePtr stringViewType)
+    NQumir::NAst::TTypePtr stringViewType,
+    const std::vector<TDictTable>& tables)
 {
     using namespace NQumir::NAst;
     using namespace NQumir::NAst::NLiterals;
@@ -1608,6 +1722,7 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
         NQumir::MakeIntrusive<TVarStmt>(loc, "__arena__", ptrI8Type),
         NQumir::MakeIntrusive<TVarStmt>(loc, "__regexes__", ptrPtrI8Type),
         NQumir::MakeIntrusive<TVarStmt>(loc, "__input_selection__", ptrU8Type),
+        NQumir::MakeIntrusive<TVarStmt>(loc, "__tables__", ptrPtrU8Type),
     };
     // project_entry passes these on to project_rows, which runs the loops and
     // takes the output buffers as parameters of their own.
@@ -1695,6 +1810,9 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
         }
     }
 
+    for (auto& stmt : DictTablesRead(types, tables)) {
+        bodyStmts.push_back(std::move(stmt));
+    }
     size_t outputIndex = 0;
     auto emitOutput = [&](TExprPtr value, const TTypePtr& type) {
         const size_t k = outputIndex++;
@@ -1755,6 +1873,9 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
         types.Make<TVoidType>());
 
     std::vector<TExprPtr> program{std::move(rows), std::move(entry)};
+    if (!tables.empty()) {
+        program.push_back(GenDictTablesAst(types, "project_tables", tables, fieldIndices, columnType, rowSetType));
+    }
     return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(program));
 }
 

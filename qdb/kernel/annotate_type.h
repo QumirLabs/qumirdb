@@ -131,13 +131,26 @@ std::pair<NQumir::NAst::TExprPtr, NQumir::NAst::TTypePtr> ExpandNullable(
 // strict; an IN list is NULL for a NULL operand, but a NULL item does not decide it.
 bool IsNullStrictCallArgument(const std::string& name, size_t index);
 
+// A predicate over the one dictionary column `Column` (#790), which a kernel evaluates once
+// per entry of the column's batch dictionary into the byte table `Name`, before its row loop.
+// A row reads the table by its code (qdb_dict_test).
+struct TDictTable {
+    std::string Name;
+    std::string Column;
+    // The StringView variable that holds the entry `Predicate` reads, never NULL.
+    std::string Entry;
+    NQumir::NAst::TExprPtr Predicate;
+};
+
 // Final expression rewrite for kernel compilation. Applies the existing nullable
 // normalization and then qdb-only decimal erasure (Decimal -> qumirdb.oz BinInt).
+// With `tables`, the predicates over one dictionary column move into dictionary tables.
 std::pair<NQumir::NAst::TExprPtr, NQumir::NAst::TTypePtr> ExpandKernelExpr(
     NQumir::NAst::TTypeFactory& types,
     const NQumir::NAst::TExprPtr& expr,
     const NQumir::NAst::TStructType& inputType,
-    const TAnnotationContext& annotation);
+    const TAnnotationContext& annotation,
+    std::vector<TDictTable>* tables = nullptr);
 
 // Whether every value of `expr` derives from bare NULLs (`NULL`, `CASE WHEN c THEN NULL END`).
 bool IsNullOnly(const NQumir::NAst::TExprPtr& expr);
@@ -157,7 +170,8 @@ std::pair<NQumir::NAst::TExprPtr, NQumir::NAst::TTypePtr> ExpandKernelPredicate(
     NQumir::NAst::TTypeFactory& types,
     const NQumir::NAst::TExprPtr& expr,
     const NQumir::NAst::TStructType& inputType,
-    const TAnnotationContext& annotation);
+    const TAnnotationContext& annotation,
+    std::vector<TDictTable>* tables = nullptr);
 
 // ExpandKernelExpr for a projected column or an aggregate argument. Nothing there types
 // an untyped NULL (`SELECT NULL AS x`), so it becomes NULL[INTEGER], the type
@@ -166,6 +180,7 @@ std::pair<NQumir::NAst::TExprPtr, NQumir::NAst::TTypePtr> ExpandKernelValue(
     NQumir::NAst::TTypeFactory& types,
     const NQumir::NAst::TExprPtr& expr,
     const NQumir::NAst::TStructType& inputType,
-    const TAnnotationContext& annotation);
+    const TAnnotationContext& annotation,
+    std::vector<TDictTable>* tables = nullptr);
 
 } // namespace NQdb::NKernel

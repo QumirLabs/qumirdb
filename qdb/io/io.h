@@ -23,10 +23,11 @@ struct TStringDictionary {
     int64_t Size; // entries, at least 1: a code of any row is in bounds
     const int64_t* Offsets; // Size + 1 offsets into Data, from 0
     const uint8_t* Data;
-    // qdb_string_hash_bytes of each entry; null when no consumer asked for them.
+    // qdb_string_hash_bytes of each entry; null when the column is not interned.
     const uint64_t* Hashes;
-    // The scan checked that the entries are distinct.
-    bool Unique;
+    // The code of each entry in the query's TStringCodes, which equal strings share; null
+    // when the column is not interned.
+    const int32_t* Codes;
 };
 
 struct TColumn {

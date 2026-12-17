@@ -14,6 +14,7 @@
 
 #include "schema.h"
 #include "io.h"
+#include "string_codes.h"
 
 namespace NQdb {
 
@@ -24,14 +25,14 @@ struct TAnnotationContext;
 // A string column that a scan reads as dictionary codes (DictString).
 struct TDictionaryColumn {
     std::string Name;
-    // Whether the scan hashes the entries of each dictionary: a consumer of the column
-    // hashes it (a group-by, join, shuffle or runtime filter key).
-    bool NeedHashes = false;
+    // Whether the scan hashes the entries of each dictionary and interns them in the
+    // graph's TStringCodes: a group-by key.
+    bool Interned = false;
 
     void Fields(this auto& self, auto& v)
     {
         v(self.Name);
-        v(self.NeedHashes);
+        v(self.Interned);
     }
 
     bool operator==(const TDictionaryColumn&) const = default;
@@ -40,11 +41,13 @@ struct TDictionaryColumn {
 struct ITable {
     virtual ~ITable() = default;
 
-    // The scan reads `dictionaryColumns`, which DictionaryColumns chose, as codes.
+    // The scan reads `dictionaryColumns`, which DictionaryColumns chose, as codes, and
+    // interns those that ask for it in `stringCodes`.
     virtual std::unique_ptr<ISource> MakeSource(
         std::optional<std::vector<int>> rowGroups,
         std::optional<std::unordered_set<std::string>> restrictedColumns,
-        std::vector<TDictionaryColumn> dictionaryColumns) const = 0;
+        std::vector<TDictionaryColumn> dictionaryColumns,
+        std::shared_ptr<TStringCodes> stringCodes) const = 0;
 
     // The string columns among `columns` that a scan of `rowGroups` (nullopt: all) reads as
     // dictionary codes: every data page of each of their chunks is dictionary-encoded, with a

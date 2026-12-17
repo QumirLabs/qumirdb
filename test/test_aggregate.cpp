@@ -1626,7 +1626,8 @@ TEST(AggregateE2E, PlannerUsesPhysicalPrunedSchemaForKeyDescriptor) {
         std::unique_ptr<ISource> MakeSource(
             std::optional<std::vector<int>>,
             std::optional<std::unordered_set<std::string>> names,
-            std::vector<TDictionaryColumn>) const override
+            std::vector<TDictionaryColumn>,
+            std::shared_ptr<TStringCodes>) const override
         {
             if (names) {
                 RestrictedColumns_ = *names;
@@ -2216,26 +2217,32 @@ TEST(AggregateE2E, NullableReducerArgumentWithNullStringKey) {
 
 namespace {
 
-// A dictionary over its own buffers; with hashes, those a scan keeps for its consumers.
+// A dictionary over its own buffers; with hashes and with the codes of `codes`, those a
+// scan keeps for its consumers.
 struct TTestDictionary {
     std::vector<int64_t> Offsets{0};
     std::string Data;
     std::vector<uint64_t> Hashes;
+    std::vector<int32_t> Codes;
     TStringDictionary Dictionary{};
 
-    TTestDictionary(const std::vector<std::string>& entries, bool hashes, bool unique) {
+    TTestDictionary(const std::vector<std::string>& entries, bool hashes, TStringCodes* codes = nullptr) {
         for (const auto& entry : entries) {
             Data += entry;
             Offsets.push_back(static_cast<int64_t>(Data.size()));
             Hashes.push_back(static_cast<uint64_t>(qdb_string_hash_bytes(
                 reinterpret_cast<const uint8_t*>(entry.data()), static_cast<int64_t>(entry.size()))));
         }
+        if (codes) {
+            Codes = codes->Intern(Offsets.data(), reinterpret_cast<const uint8_t*>(Data.data()), Hashes.data(),
+                static_cast<int64_t>(entries.size()));
+        }
         Dictionary = {
             .Size = static_cast<int64_t>(entries.size()),
             .Offsets = Offsets.data(),
             .Data = reinterpret_cast<const uint8_t*>(Data.data()),
             .Hashes = hashes ? Hashes.data() : nullptr,
-            .Unique = unique,
+            .Codes = codes ? Codes.data() : nullptr,
         };
     }
 };
@@ -2245,8 +2252,8 @@ struct TTestDictionary {
 // A code key hashes as its string does, from the scan's hashes or from its entry.
 TEST(AggregateE2E, DictionaryKeysHashAsTheirStrings) {
     const std::vector<std::string> entries = {"", "alpha", "beta", "мир"};
-    const TTestDictionary hashed(entries, true, true);
-    const TTestDictionary plain(entries, false, true);
+    const TTestDictionary hashed(entries, true);
+    const TTestDictionary plain(entries, false);
     std::array<int32_t, 4> codes = {0, 1, 2, 3};
     std::string data;
     std::vector<int64_t> offsets{0};
@@ -2271,9 +2278,9 @@ TEST(AggregateE2E, DictionaryKeysHashAsTheirStrings) {
     }
 }
 
-// Codes of several dictionaries, with and without hashes and with repeated entries, meet
-// in the groups of their strings while the table grows; MIN and MAX read a code argument
-// as its string.
+// Codes of several dictionaries, interned or not, with and without hashes and with
+// repeated entries, meet in the groups of their strings while the table grows; MIN and MAX
+// read a code argument as its string.
 TEST(AggregateE2E, DictionaryKeysGroupByTheirStrings) {
     auto& types = TestTypes();
     const auto& input = *types.MakeStruct({
@@ -2305,7 +2312,8 @@ TEST(AggregateE2E, DictionaryKeysGroupByTheirStrings) {
     for (char c = 'a'; c <= 'z'; ++c) {
         letters.emplace_back(1, c);
     }
-    const TTestDictionary mValues(letters, false, true);
+    const TTestDictionary mValues(letters, false);
+    TStringCodes codes;
     for (int batch = 0; batch < 6; ++batch) {
         // Code 0, which a NULL row reads, is an entry like any other; an odd batch
         // repeats an entry.
@@ -2316,7 +2324,7 @@ TEST(AggregateE2E, DictionaryKeysGroupByTheirStrings) {
         if (batch % 2) {
             entries.push_back(entries[5]);
         }
-        const TTestDictionary keys(entries, batch % 3 != 0, batch % 2 == 0);
+        const TTestDictionary keys(entries, batch % 3 != 0, batch % 2 == 0 ? &codes : nullptr);
         std::vector<int32_t> keyCodes, mCodes;
         std::vector<int64_t> values;
         std::vector<uint8_t> mask(64, 0);

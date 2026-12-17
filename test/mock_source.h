@@ -123,7 +123,8 @@ struct TMockSource : ISource, ITable {
     std::unique_ptr<ISource> MakeSource(
         std::optional<std::vector<int>>,
         std::optional<std::unordered_set<std::string>>,
-        std::vector<TDictionaryColumn>) const override
+        std::vector<TDictionaryColumn>,
+        std::shared_ptr<TStringCodes>) const override
     {
         return std::make_unique<TMockReader>(const_cast<TMockSource&>(*this));
     }

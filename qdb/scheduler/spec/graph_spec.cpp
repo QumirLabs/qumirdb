@@ -11,6 +11,7 @@
 #include <qdb/scheduler/tasks/scan_morsels.h>
 #include <qdb/utils/binary_io.h>
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -140,17 +141,26 @@ std::unique_ptr<ITask> MakeParquetScanTask(
         columns.emplace(node.Columns->begin(), node.Columns->end());
     }
     const auto& table = ResolveTable(context, node.Path);
+    std::shared_ptr<TStringCodes> stringCodes;
+    if (std::ranges::any_of(node.DictionaryColumns, &TDictionaryColumn::Interned)) {
+        if (!context.StringCodes) {
+            context.StringCodes = std::make_shared<TStringCodes>();
+        }
+        stringCodes = context.StringCodes;
+    }
     if (node.Morsels) {
         auto state = std::make_shared<TMorselSourceState>(TMorselSourceState{
             .Table = table,
             .Columns = std::move(columns),
             .DictionaryColumns = node.DictionaryColumns,
+            .StringCodes = std::move(stringCodes),
             .Queue = AddScanMorsels(node, context),
         });
         return std::make_unique<TSourceTask>(MakeMorselSourceCode(), std::move(state), output);
     }
     auto state = std::make_shared<NLowering::TSchedulerSourceState>();
-    state->OwnedSource = table->MakeSource(node.RowGroups, std::move(columns), node.DictionaryColumns);
+    state->OwnedSource = table->MakeSource(
+        node.RowGroups, std::move(columns), node.DictionaryColumns, std::move(stringCodes));
     state->Source = state->OwnedSource.get();
     return std::make_unique<TSourceTask>(NLowering::MakeSourceCode(), std::move(state), output);
 }

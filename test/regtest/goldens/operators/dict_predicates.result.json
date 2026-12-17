@@ -1,0 +1,10 @@
+{
+  "schema": "<struct (kind string) (not_ship <named Nullable [bool]>) (c i64) (lo i64) (hi i64)>",
+  "rows": [
+    ["air", true, "27", "14", "396"],
+    ["other", false, "20", "202", "393"],
+    ["other", true, "31", "401", "596"],
+    ["other", null, "20", "18", "578"],
+    ["road", true, "74", "1", "594"]
+  ]
+}

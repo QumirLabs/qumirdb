@@ -151,12 +151,13 @@ TRepresentedKeyType RepresentKeyType(NQumir::NAst::TTypeFactory& types, const NQ
             .Inner = storage,
         };
     }
-    // A dictionary code looks up by its entry, hashed by the scan, and stores the string.
+    // A dictionary code looks up by its entry, hashed by the scan, and stores the string with
+    // its interned code, which the equality of an interned column compares instead of bytes.
     if (IsDictStringValueType(inner)) {
         return {
             .Lookup = inner,
-            .Stored = NQumir::NRegistry::QumirDbNamedType(types, "OwnedString"),
-            .Layout = {16, 8},
+            .Stored = NQumir::NRegistry::QumirDbNamedType(types, "DictKey"),
+            .Layout = {24, 8},
             .HasString = true,
             .Nullable = nullable,
             .Inner = types.Make<TStringType>(),

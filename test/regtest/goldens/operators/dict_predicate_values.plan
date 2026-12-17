@@ -1,0 +1,6 @@
+sort [m_a asc, m_no_i asc, n_n asc, n_no_o asc]
+└─ project (m_a, m_no_i, n_n, n_no_o, c, lo, hi)
+   └─ aggregate keys=[gb_0, gb_1, gb_2, gb_3] aggs=[count_0=count, min_0=min, max_0=max]
+      └─ project (gb_0, gb_1, gb_2, gb_3, t.k)
+         └─ filter (!= (% |t.k| 3) 0)
+            └─ source t AS t row-groups (!= (% |t.k| 3) 0)
