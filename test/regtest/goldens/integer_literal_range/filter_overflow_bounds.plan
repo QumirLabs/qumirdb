@@ -1,0 +1,4 @@
+sort [id asc]
+└─ project (id)
+   └─ filter (> (* |w.x| |w.y|) 3)
+      └─ source w AS w row-groups (> (* |w.x| |w.y|) 3)

@@ -343,6 +343,35 @@ TEST(RowGroupPredicate, SupportsUnsignedRangesAndOverflowFallback) {
     EXPECT_TRUE(wrappedEvaluator->MayBeTrue(overflow));
 }
 
+// `/` on integers divides in f64, which rounds 2^64 - 1 up to 2^64 and hides a
+// product that overflows by one step.
+TEST(RowGroupPredicate, UnsignedMultiplicationOverflowIsExact) {
+    const auto u64 = TestTypes().MakeInteger(TIntegerType::U64);
+    TTestSchema schema("x", u64);
+    auto square = Bin("*", Id("x"), Id("x"), u64);
+    auto predicate = Bin(">", std::move(square), Num(0), BoolType());
+    auto evaluator = TRowGroupPredicateEvaluator::Compile(TestTypes(),
+        predicate, schema.Schema, "", Annotation());
+    ASSERT_TRUE(evaluator);
+
+    const uint64_t edge = uint64_t{1} << 32;
+    EXPECT_TRUE(evaluator->MayBeTrue(TRanges{U64Range(edge - 1, edge)}));
+}
+
+// Rescaling d to scale 1 multiplies the bounds by 10; the upper bound is one
+// past the largest value that fits, so the range must stay unbounded.
+TEST(RowGroupPredicate, DecimalRescaleOverflowIsExact) {
+    TTestSchema schema("d", MakeDecimalType(TestTypes(), {38, 0}));
+    auto predicate = Bin(">", Id("d"), Fraction(0.5), BoolType());
+    auto evaluator = TRowGroupPredicateEvaluator::Compile(TestTypes(),
+        predicate, schema.Schema, "", Annotation());
+    ASSERT_TRUE(evaluator);
+
+    const __int128 max = static_cast<__int128>(
+        (~static_cast<unsigned __int128>(0)) >> 1);
+    EXPECT_TRUE(evaluator->MayBeTrue(TRanges{DecimalRange(5, max / 10 + 1)}));
+}
+
 TEST(RowGroupPredicate, SupportsFloatArithmeticWithOutwardBounds) {
     TTestSchema schema("x", TestTypes().MakeFloat());
     auto offset = NQumir::MakeIntrusive<TNumberExpr>(NQumir::TLocation{}, 0.1, TestTypes());

@@ -1,15 +1,17 @@
 {
   "version": 1,
   "fixtures": {
-    "values": {"json": "tables/t.json", "parquet": {"row_group_rows": 2}}
+    "values": {"json": "tables/t.json", "parquet": {"row_group_rows": 2}},
+    "wide": {"json": "tables/wide.json", "parquet": {"row_group_rows": 3}}
   },
-  "tables": {"t": "values"},
+  "tables": {"t": "values", "w": "wide"},
   "variants": ["single", "threaded"],
   "cases": {
     "project_required.sql": {"order": "ordered"},
     "project_nullable.sql": {"order": "ordered"},
     "filter_required.sql": {"order": "ordered"},
     "filter_nullable.sql": {"order": "ordered"},
-    "filter_cast_decimal.sql": {"order": "ordered"}
+    "filter_cast_decimal.sql": {"order": "ordered"},
+    "filter_overflow_bounds.sql": {"order": "ordered"}
   }
 }

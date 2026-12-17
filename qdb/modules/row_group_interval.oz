@@ -104,7 +104,7 @@
        ((var a <named RgRange [i128]>) (var factor i128)) -> <named RgRange [i128]>
     (block
       (var flags = (& (field a Flags) 6))
-      (var limit = (/ (call rg_i128_max) factor))
+      (var limit = (// (call rg_i128_max) factor))
       (if (&& (call rg_has_bounds a)
                (<= (field a Lo) limit) (>= (field a Lo) (- (: 0 i128) limit))
                (<= (field a Hi) limit) (>= (field a Hi) (- (: 0 i128) limit)))
@@ -222,16 +222,16 @@
        ((var a i64) (var b i64) (var lo i64) (var hi i64)) -> bool
     (block
       ;; Check with division before multiplying; the VM never has to execute
-      ;; an overflowing signed multiply.
+      ;; an overflowing signed multiply. `//` is exact; `/` divides in f64.
       (if (> a 0)
         (block
-          (if (> b 0) (block (return (> a (/ hi b)))))
-          (if (< b 0) (block (return (< b (/ lo a)))))
+          (if (> b 0) (block (return (> a (// hi b)))))
+          (if (< b 0) (block (return (< b (// lo a)))))
           (return #f)))
       (if (< a 0)
         (block
-          (if (> b 0) (block (return (< a (/ lo b)))))
-          (if (< b 0) (block (return (< b (/ hi a)))))
+          (if (> b 0) (block (return (< a (// lo b)))))
+          (if (< b 0) (block (return (< b (// hi a)))))
           (return #f)))
       (return #f)))
 
@@ -337,7 +337,7 @@
 
   (fun rg_u64_mul_overflow ((var a u64) (var b u64) (var hi u64)) -> bool
     (block
-      (return (&& (!= b (: 0 u64)) (> a (/ hi b))))))
+      (return (&& (!= b (: 0 u64)) (> a (// hi b))))))
 
   (fun rg_u64_mul
        ((var a <named RgRange [u64]>) (var b <named RgRange [u64]>)
