@@ -279,7 +279,9 @@ constexpr const char* CacheSchemaVersion = "v1";
 // A pipeline rebases the string offsets of the rows it hands through mid-batch.
 // The hash batch kernels run a loop of their own for a batch without a selection.
 // qumirdb.oz gains qdb_dict_entry, qdb_dict_size and qdb_dict_test (dictionary tables).
-constexpr const char* KernelLibVersion = "102";
+// StringDictionary trades Unique for the interned Codes; qumirdb.oz gains DictKey and
+// qdb_dict_code, string_ops.oz the DictKey qdb_string_hash.
+constexpr const char* KernelLibVersion = "103";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

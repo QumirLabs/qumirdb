@@ -251,6 +251,7 @@ NQumir::NAst::TExprPtr HashKeyValue(
     auto named = TMaybeType<TNamedType>(originalType);
     if (named && (named.Cast()->Name == "StringView" ||
                   named.Cast()->Name == "OwnedString" ||
+                  named.Cast()->Name == "DictKey" ||
                   named.Cast()->Name == "DictString")) {
         // qdb_dict_hash equals qdb_string_hash of the entry: a code meets its stored string.
         const char* hash = named.Cast()->Name == "DictString" ? "qdb_dict_hash" : "qdb_string_hash";
@@ -411,11 +412,13 @@ NQumir::NAst::TExprPtr EqualKeyValue(
     };
     const bool leftCode = IsDictStringValueType(leftType);
     const bool rightCode = IsDictStringValueType(rightType);
-    if (leftCode && rightCode) {
+    // A stored key of an interned column compares by its code (qdb_dict_eq overloads).
+    if ((leftCode || IsDictKeyType(leftType)) && (rightCode || IsDictKeyType(rightType))) {
+        const bool swap = leftCode && !rightCode;
         return NQumir::MakeIntrusive<TCallExpr>(loc,
             NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_dict_eq"),
             std::vector<TExprPtr>{
-                KeyValueExpr("left", path), KeyValueExpr("right", path)});
+                KeyValueExpr(swap ? "right" : "left", path), KeyValueExpr(swap ? "left" : "right", path)});
     }
     if (leftString || rightString || leftCode || rightCode) {
         if (!(leftString || leftCode) || !(rightString || rightCode)) {
@@ -509,7 +512,8 @@ NQumir::NAst::TExprPtr EqualKeyValue(
 bool IsStringHandleType(const NQumir::NAst::TTypePtr& type) {
     auto named = NQumir::NAst::TMaybeType<NQumir::NAst::TNamedType>(type);
     return named && (named.Cast()->Name == "StringView" ||
-                     named.Cast()->Name == "OwnedString");
+                     named.Cast()->Name == "OwnedString" ||
+                     named.Cast()->Name == "DictKey");
 }
 
 NQumir::NAst::TTypePtr FindStringViewType(
@@ -630,14 +634,35 @@ NQumir::NAst::TExprPtr CloneKeyValue(
     // may be any string: it copies nothing, as KeyOwnedBytesExpr counts nothing for it.
     const bool code = IsDictStringValueType(lookupType);
     std::string viewName;
+    // A DictKey keeps the code of its string in the query's TStringCodes, -1 for NULL.
+    std::string codeName;
+    if (IsDictKeyType(storedType)) {
+        codeName = "owned_code_" + std::to_string(nextTemporary++);
+        body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, codeName, i64Type));
+        auto none = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{-1}, types);
+        none->Type = i64Type;
+        body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, codeName,
+            IsDictKeyType(lookupType)
+                ? TExprPtr(NQumir::MakeIntrusive<TFieldAccessExpr>(loc, KeyValueExpr(root, path), "Code"))
+                : TExprPtr(std::move(none))));
+    }
     if (code && IsStringHandleType(storedType)) {
         viewName = "owned_view_" + std::to_string(nextTemporary++);
         auto view = NQumir::MakeIntrusive<TCallExpr>(loc, ident("qdb_dict_view"),
             std::vector<TExprPtr>{KeyValueExpr(root, path)});
         body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, viewName,
             NQumir::NRegistry::QumirDbNamedType(types, "StringView")));
+        std::vector<TExprPtr> taken;
+        taken.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, viewName, std::move(view)));
+        if (!codeName.empty()) {
+            taken.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, codeName,
+                NQumir::MakeIntrusive<TCallExpr>(loc, ident("qdb_dict_code"),
+                    std::vector<TExprPtr>{KeyValueExpr(root, path)})));
+        }
         if (validPath.empty()) {
-            body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, viewName, std::move(view)));
+            for (auto& stmt : taken) {
+                body.push_back(std::move(stmt));
+            }
         } else {
             auto zero = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types);
             zero->Type = i64Type;
@@ -646,7 +671,7 @@ NQumir::NAst::TExprPtr CloneKeyValue(
                     std::vector<TExprPtr>{
                         NQumir::MakeIntrusive<TCastExpr>(loc, zero, ptrU8Type), zero})));
             body.push_back(NQumir::MakeIntrusive<TIfExpr>(loc, KeyValueExpr(root, validPath),
-                NQumir::MakeIntrusive<TAssignExpr>(loc, viewName, std::move(view)), nullptr));
+                NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(taken)), nullptr));
         }
     }
     auto field = [&](const std::string& name) -> TExprPtr {
@@ -674,9 +699,12 @@ NQumir::NAst::TExprPtr CloneKeyValue(
                 std::vector<TExprPtr>{
                     ident(dataName), field("Data"), field("Size")})));
         body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, valueName, storedType));
+        std::vector<TExprPtr> fields{ident(dataName), field("Size")};
+        if (!codeName.empty()) {
+            fields.push_back(ident(codeName));
+        }
         body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, valueName,
-            NQumir::MakeIntrusive<TStructConstructExpr>(loc, storedType,
-                std::vector<TExprPtr>{ident(dataName), field("Size")})));
+            NQumir::MakeIntrusive<TStructConstructExpr>(loc, storedType, std::move(fields))));
         body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "owned_offset",
             NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("+"),
                 ident("owned_offset"), field("Size"))));

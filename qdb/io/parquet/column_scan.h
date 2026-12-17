@@ -1,6 +1,7 @@
 #pragma once
 
 #include <qdb/io/io.h>
+#include <qdb/io/string_codes.h>
 
 #include <arrow/api.h>
 #include <parquet/file_reader.h>
@@ -17,8 +18,9 @@ namespace NQdb {
 struct TScanDictionary {
     std::vector<int64_t> Offsets{0};
     std::vector<uint8_t> Data;
-    // A qdb_string_hash_bytes per entry, or none.
+    // A qdb_string_hash_bytes and a TStringCodes code per entry of an interned column, or none.
     std::vector<uint64_t> Hashes;
+    std::vector<int32_t> Codes;
     TStringDictionary Handle{};
 
     TScanDictionary() = default;
@@ -27,14 +29,15 @@ struct TScanDictionary {
 
     int64_t Size() const;
     void Append(const uint8_t* data, int64_t size);
+    // Hashes the entries and takes their codes from `codes`.
+    void Intern(TStringCodes& codes);
     // Points Handle at the entries, of which there is at least one: code 0 of a NULL row.
-    void Seal(bool unique);
+    void Seal();
 };
 
-// The copy of a Parquet column chunk's dictionary. Unique compares the bytes of the
-// entries whose hashes are equal; the hashes stay only when `keepHashes`.
+// The copy of a Parquet column chunk's dictionary, interned in `codes` when given.
 std::shared_ptr<const TScanDictionary> CopyChunkDictionary(
-    std::span<const parquet::ByteArray> entries, bool keepHashes);
+    std::span<const parquet::ByteArray> entries, TStringCodes* codes);
 
 // What a Read returns: the values, or the codes and the one dictionary they index.
 struct TColumnRead {
@@ -55,18 +58,19 @@ public:
     // How a string column is read.
     enum class EStrings {
         Values,
-        // Codes into a dictionary, with the hashes of its entries or without.
+        // Codes into a dictionary.
         Codes,
-        CodesWithHashes,
     };
 
+    // A column read as Codes with `interned` interns its dictionaries there.
     TParquetColumnScan(
         parquet::ParquetFileReader& file,
         int column,
         const std::shared_ptr<arrow::DataType>& fieldType,
         std::vector<int> rowGroups,
         arrow::MemoryPool* memoryPool,
-        EStrings strings = EStrings::Values);
+        EStrings strings = EStrings::Values,
+        std::shared_ptr<TStringCodes> interned = nullptr);
     ~TParquetColumnScan();
 
     // Whether the scan reads this column, the leaf of a top-level field of Arrow type `fieldType`.
@@ -99,6 +103,7 @@ private:
     const parquet::ColumnDescriptor* Descriptor_;
     std::shared_ptr<arrow::DataType> Type_;
     const EStrings Strings_;
+    const std::shared_ptr<TStringCodes> Interned_;
     // The reader of the current row group.
     std::shared_ptr<parquet::ColumnReader> Reader_;
     // The copy of the dictionary of the current row group's chunk, once read.

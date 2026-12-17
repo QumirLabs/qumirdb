@@ -631,10 +631,11 @@ TParquetFile::~TParquetFile() = default;
 std::unique_ptr<ISource> TParquetFile::MakeSource(
     std::optional<std::vector<int>> rowGroups,
     std::optional<std::unordered_set<std::string>> restrictedColumns,
-    std::vector<TDictionaryColumn> dictionaryColumns) const
+    std::vector<TDictionaryColumn> dictionaryColumns,
+    std::shared_ptr<TStringCodes> stringCodes) const
 {
-    return std::unique_ptr<ISource>(new TParquetSource(
-        Data_, std::move(rowGroups), std::move(restrictedColumns), std::move(dictionaryColumns)));
+    return std::unique_ptr<ISource>(new TParquetSource(Data_, std::move(rowGroups), std::move(restrictedColumns),
+        std::move(dictionaryColumns), std::move(stringCodes)));
 }
 
 namespace {
@@ -702,11 +703,13 @@ TParquetSource::TParquetSource(
     std::shared_ptr<TParquetFileData> file,
     std::optional<std::vector<int>> rowGroups,
     std::optional<std::unordered_set<std::string>> restrictedColumns,
-    std::vector<TDictionaryColumn> dictionaryColumns)
+    std::vector<TDictionaryColumn> dictionaryColumns,
+    std::shared_ptr<TStringCodes> stringCodes)
     : File_(std::move(file))
     , RowGroups_(std::move(rowGroups))
     , RestrictedColumns_(std::move(restrictedColumns))
     , DictionaryColumns_(std::move(dictionaryColumns))
+    , StringCodes_(std::move(stringCodes))
 {
     SelectColumns();
 }
@@ -757,16 +760,21 @@ void TParquetSource::SelectColumns() {
             continue;
         }
         auto strings = TParquetColumnScan::EStrings::Values;
+        std::shared_ptr<TStringCodes> interned;
         if (dictionary != DictionaryColumns_.end()) {
-            strings = dictionary->NeedHashes
-                ? TParquetColumnScan::EStrings::CodesWithHashes
-                : TParquetColumnScan::EStrings::Codes;
+            strings = TParquetColumnScan::EStrings::Codes;
+            if (dictionary->Interned) {
+                if (!StringCodes_) {
+                    throw std::logic_error("parquet scan: '" + name + "' is interned without the graph's string codes");
+                }
+                interned = StringCodes_;
+            }
         }
         ColumnScans_.push_back({
             .Position = position,
             .Scan = std::make_unique<TParquetColumnScan>(
                 *File_->FileReader->parquet_reader(), leaf, File_->FileSchema->field(field)->type(),
-                rowGroups, GetMemoryPool(), strings),
+                rowGroups, GetMemoryPool(), strings, std::move(interned)),
         });
     }
     Reader_.reset();

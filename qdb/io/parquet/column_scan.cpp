@@ -9,7 +9,6 @@
 #include <bit>
 #include <cstring>
 #include <limits>
-#include <numeric>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -158,28 +157,6 @@ std::vector<uint64_t> HashEntries(const TScanDictionary& dictionary) {
     return hashes;
 }
 
-// Whether the entries are distinct: those whose hashes are equal compare by their bytes.
-bool Distinct(const TScanDictionary& dictionary, const std::vector<uint64_t>& hashes) {
-    std::vector<int64_t> order(hashes.size());
-    std::iota(order.begin(), order.end(), 0);
-    std::ranges::sort(order, {}, [&](int64_t index) { return hashes[index]; });
-    for (size_t first = 0; first < order.size();) {
-        size_t end = first + 1;
-        while (end < order.size() && hashes[order[end]] == hashes[order[first]]) {
-            ++end;
-        }
-        for (size_t i = first; i < end; ++i) {
-            for (size_t j = i + 1; j < end; ++j) {
-                if (Entry(dictionary, order[i]) == Entry(dictionary, order[j])) {
-                    return false;
-                }
-            }
-        }
-        first = end;
-    }
-    return true;
-}
-
 // Reads `rows` values into `out`, decoding each raw value with `decode`; a NULL row stores zero.
 template <typename TDType, typename TStorage, typename TReader, typename TDecode>
 void ReadRows(
@@ -300,18 +277,23 @@ void TScanDictionary::Append(const uint8_t* data, int64_t size) {
     Offsets.push_back(static_cast<int64_t>(Data.size()));
 }
 
-void TScanDictionary::Seal(bool unique) {
+void TScanDictionary::Intern(TStringCodes& codes) {
+    Hashes = HashEntries(*this);
+    Codes = codes.Intern(Offsets.data(), Data.data(), Size());
+}
+
+void TScanDictionary::Seal() {
     Handle = {
         .Size = Size(),
         .Offsets = Offsets.data(),
         .Data = Data.data(),
         .Hashes = Hashes.empty() ? nullptr : Hashes.data(),
-        .Unique = unique,
+        .Codes = Codes.empty() ? nullptr : Codes.data(),
     };
 }
 
 std::shared_ptr<const TScanDictionary> CopyChunkDictionary(
-    std::span<const parquet::ByteArray> entries, bool keepHashes)
+    std::span<const parquet::ByteArray> entries, TStringCodes* codes)
 {
     auto dictionary = std::make_shared<TScanDictionary>();
     int64_t bytes = 0;
@@ -326,12 +308,10 @@ std::shared_ptr<const TScanDictionary> CopyChunkDictionary(
     if (entries.empty()) {
         dictionary->Append(nullptr, 0);
     }
-    auto hashes = HashEntries(*dictionary);
-    const bool unique = Distinct(*dictionary, hashes);
-    if (keepHashes) {
-        dictionary->Hashes = std::move(hashes);
+    if (codes) {
+        dictionary->Intern(*codes);
     }
-    dictionary->Seal(unique);
+    dictionary->Seal();
     return dictionary;
 }
 
@@ -341,7 +321,8 @@ TParquetColumnScan::TParquetColumnScan(
     const std::shared_ptr<arrow::DataType>& fieldType,
     std::vector<int> rowGroups,
     arrow::MemoryPool* memoryPool,
-    EStrings strings)
+    EStrings strings,
+    std::shared_ptr<TStringCodes> interned)
     : File_(file)
     , Column_(column)
     , RowGroups_(std::move(rowGroups))
@@ -349,6 +330,7 @@ TParquetColumnScan::TParquetColumnScan(
     , Descriptor_(File_.metadata()->schema()->Column(Column_))
     , Type_(fieldType)
     , Strings_(strings)
+    , Interned_(std::move(interned))
 {
     if (Strings_ != EStrings::Values) {
         if (!IsStringType(*Type_)) {
@@ -533,7 +515,6 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadStrings(int64_t rows) {
 
 TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
     const int16_t maxDef = Descriptor_->max_definition_level();
-    const bool keepHashes = Strings_ == EStrings::CodesWithHashes;
     auto buffer = Allocate(rows * static_cast<int64_t>(sizeof(int32_t)), MemoryPool_);
     auto* codes = reinterpret_cast<int32_t*>(buffer->mutable_data());
     TNulls nulls{.Rows = rows, .MemoryPool = MemoryPool_};
@@ -571,7 +552,7 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
             }
             if (!ChunkDictionary_) {
                 // The page of the dictionary belongs to the reader: it is copied once per chunk.
-                ChunkDictionary_ = CopyChunkDictionary({entries, static_cast<size_t>(size)}, keepHashes);
+                ChunkDictionary_ = CopyChunkDictionary({entries, static_cast<size_t>(size)}, Interned_.get());
             }
             part.Dictionary = ChunkDictionary_;
             return levels;
@@ -607,10 +588,10 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
         if (entries.Size() == 0) {
             entries.Append(nullptr, 0);
         }
-        if (keepHashes) {
-            entries.Hashes = HashEntries(entries);
+        if (Interned_) {
+            entries.Intern(*Interned_);
         }
-        entries.Seal(/*unique=*/false);
+        entries.Seal();
         part.Dictionary = std::move(part.Values);
     }
 
@@ -634,11 +615,10 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
             for (size_t i = 1; i < entries.Offsets.size(); ++i) {
                 joined->Offsets.push_back(base + entries.Offsets[i]);
             }
-            if (keepHashes) {
-                joined->Hashes.insert(joined->Hashes.end(), entries.Hashes.begin(), entries.Hashes.end());
-            }
+            joined->Hashes.insert(joined->Hashes.end(), entries.Hashes.begin(), entries.Hashes.end());
+            joined->Codes.insert(joined->Codes.end(), entries.Codes.begin(), entries.Codes.end());
         }
-        joined->Seal(/*unique=*/false);
+        joined->Seal();
         dictionary = std::move(joined);
     }
     return {
