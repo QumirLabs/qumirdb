@@ -163,8 +163,9 @@ public:
 private:
     struct TBoundStage : TStage {
         std::shared_ptr<TRuntimeFilterProbeState> State;
+        ERuntimeFilterBatch Batch = ERuntimeFilterBatch::Skip;
         bool Active = false;
-        // This batch: the rows that came in selected, and those accepted.
+        // This batch: the rows that came to the stage selected, and those accepted.
         size_t Rows = 0;
         size_t Accepted = 0;
     };

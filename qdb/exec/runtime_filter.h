@@ -177,6 +177,15 @@ public:
     virtual void FinishProducer(TRuntimeFilterPartial&& partial) = 0;
 };
 
+// How a consumer takes its next batch.
+enum class ERuntimeFilterBatch {
+    Probe,
+    // The filter is not ready or has no words: the batch passes.
+    Skip,
+    // The weak-filter policy pauses the probe: the batch passes.
+    Pause,
+};
+
 class IRuntimeFilterProbe {
 public:
     virtual ~IRuntimeFilterProbe() = default;
@@ -186,7 +195,11 @@ public:
     virtual std::shared_ptr<TRuntimeFilterProbeState> CreateProbeState();
     // Check before allocating masks or computing hashes. False passes the input
     // through unchanged. rows counts only rows in the incoming selection.
-    virtual bool BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const;
+    bool BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const;
+    // BeginBatch in two steps, for a consumer that learns the rows coming to the
+    // filter only after it decides: how the next batch is taken, then its rows.
+    virtual ERuntimeFilterBatch NextBatch(TRuntimeFilterProbeState& state) const;
+    virtual void CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch batch) const;
     // Requires a successful BeginBatch. Returns the number of accepted rows.
     size_t MayContainBatch(
         std::span<const uint64_t> hashes,
@@ -254,7 +267,8 @@ public:
     void SetProducerCount(size_t producers);
     void FinishProducer(TRuntimeFilterPartial&& partial) override;
     std::shared_ptr<TRuntimeFilterProbeState> CreateProbeState() override;
-    bool BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const override;
+    ERuntimeFilterBatch NextBatch(TRuntimeFilterProbeState& state) const override;
+    void CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch batch) const override;
     size_t MayContainWindow(
         std::span<const uint64_t> hashes,
         std::span<uint8_t> output,

@@ -129,8 +129,20 @@ std::shared_ptr<TRuntimeFilterProbeState> IRuntimeFilterProbe::CreateProbeState(
 }
 
 bool IRuntimeFilterProbe::BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const {
+    if (!rows) {
+        return false;
+    }
+    const auto batch = NextBatch(state);
+    CountBatch(state, rows, batch);
+    return batch == ERuntimeFilterBatch::Probe;
+}
+
+ERuntimeFilterBatch IRuntimeFilterProbe::NextBatch(TRuntimeFilterProbeState&) const {
+    return ERuntimeFilterBatch::Probe;
+}
+
+void IRuntimeFilterProbe::CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch) const {
     state.ProbeRows += rows;
-    return rows != 0;
 }
 
 size_t IRuntimeFilterProbe::MayContainBatch(
@@ -426,22 +438,25 @@ std::shared_ptr<TRuntimeFilterProbeState> TRuntimeFilter::CreateProbeState() {
     return state;
 }
 
-bool TRuntimeFilter::BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const {
-    state.ProbeRows += rows;
-    if (!rows) {
-        return false;
-    }
+ERuntimeFilterBatch TRuntimeFilter::NextBatch(TRuntimeFilterProbeState& state) const {
     if (!Ready() || Data_.Words.empty()) {
-        state.SkippedProbeRows += rows;
-        return false;
+        return ERuntimeFilterBatch::Skip;
     }
     if (state.PauseBatches) {
         --state.PauseBatches;
-        state.SkippedProbeRows += rows;
-        state.PausedProbeRows += rows;
-        return false;
+        return ERuntimeFilterBatch::Pause;
     }
-    return true;
+    return ERuntimeFilterBatch::Probe;
+}
+
+void TRuntimeFilter::CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch batch) const {
+    state.ProbeRows += rows;
+    if (batch != ERuntimeFilterBatch::Probe) {
+        state.SkippedProbeRows += rows;
+    }
+    if (batch == ERuntimeFilterBatch::Pause) {
+        state.PausedProbeRows += rows;
+    }
 }
 
 size_t TRuntimeFilter::MayContainWindow(

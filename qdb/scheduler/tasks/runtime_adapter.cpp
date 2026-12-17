@@ -481,8 +481,9 @@ bool TScanFilter::Begin(size_t rows) {
         if (!stage.State) {
             stage.State = stage.Probe->CreateProbeState();
         }
-        // A stage counts the rows of the batch, not those the stages before it keep.
-        stage.Active = stage.Probe->BeginBatch(*stage.State, rows);
+        // A stage counts the rows the stages before it keep, known after the windows.
+        stage.Batch = stage.Probe->NextBatch(*stage.State);
+        stage.Active = stage.Batch == ERuntimeFilterBatch::Probe;
         stage.Rows = 0;
         stage.Accepted = 0;
         if (stage.Active) {
@@ -491,6 +492,9 @@ bool TScanFilter::Begin(size_t rows) {
         }
     }
     if (!active) {
+        for (auto& stage : Stages_) {
+            stage.Probe->CountBatch(*stage.State, rows, stage.Batch);
+        }
         return false;
     }
     Selection_ = std::make_unique_for_overwrite<uint8_t[]>(rows);
@@ -514,6 +518,7 @@ void TScanFilter::Window(TRowSet& window, size_t start) {
     })) : rows;
     for (size_t i = 0; i < Stages_.size(); ++i) {
         auto& stage = Stages_[i];
+        stage.Rows += selected;
         if (!stage.Active) {
             continue;
         }
@@ -527,7 +532,6 @@ void TScanFilter::Window(TRowSet& window, size_t start) {
         const size_t accepted = stage.Probe->MayContainWindow(
             std::span<const uint64_t>(hashes, rows), std::span<uint8_t>(output, rows),
             selection ? std::span<const uint8_t>(selection, rows) : std::span<const uint8_t>{});
-        stage.Rows += selected;
         stage.Accepted += accepted;
         selection = output;
         selected = accepted;
@@ -537,6 +541,11 @@ void TScanFilter::Window(TRowSet& window, size_t start) {
 
 size_t TScanFilter::End() {
     for (auto& stage : Stages_) {
+        // A stage the stages before it left no row has not taken the batch.
+        if (!stage.Rows) {
+            continue;
+        }
+        stage.Probe->CountBatch(*stage.State, stage.Rows, stage.Batch);
         if (stage.Active) {
             stage.Probe->EndBatch(*stage.State, stage.Rows, stage.Accepted);
         }
