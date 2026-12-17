@@ -1339,7 +1339,7 @@ std::vector<size_t> TParquetSource::KeyScans(std::span<const int64_t> columns) c
     std::vector<size_t> scans;
     for (const auto column : columns) {
         const auto found = std::ranges::find(ColumnScans_, static_cast<size_t>(column), &TColumnScan::Position);
-        if (found == ColumnScans_.end() || !found->Scan->Windowed()) {
+        if (found == ColumnScans_.end() || !found->Scan->FixedWidth()) {
             return {};
         }
         scans.push_back(static_cast<size_t>(found - ColumnScans_.begin()));
@@ -1354,10 +1354,12 @@ size_t TParquetSource::FilterKeys(
 {
     std::vector<TColumn> columns(SelectedColumns_.size() + (RowIdRequested() ? 1 : 0), TColumn{});
     for (const auto scan : scans) {
-        auto& columnScan = *ColumnScans_[scan].Scan;
-        columnScan.Begin(rows);
-        columns[ColumnScans_[scan].Position] = columnScan.Window(rows);
-        reads[scan] = columnScan.Finish();
+        reads[scan] = ColumnScans_[scan].Scan->Read(rows);
+        const auto& values = reads[scan].Values;
+        columns[ColumnScans_[scan].Position] = TColumn{
+            .Data = NumericData(values),
+            .Mask = values->null_count() > 0 ? values->null_bitmap_data() : nullptr,
+        };
     }
     TRowSet keys{
         .Columns = columns.data(),

@@ -101,7 +101,7 @@ private:
     // The rows of the row group being read.
     int64_t RowGroupRows() const;
     bool Read(TRowSet& rowSet, IScanFilter* filter);
-    // The ColumnScans_ of the row `columns` when they all decode in place (Windowed), else none.
+    // The ColumnScans_ of the row `columns` when they all are FixedWidth, else none.
     std::vector<size_t> KeyScans(std::span<const int64_t> columns) const;
     // Decodes the `scans` of a batch of `rows` into `reads` and runs `filter` over them: the
     // rows it keeps.

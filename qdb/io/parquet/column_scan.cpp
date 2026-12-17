@@ -81,8 +81,7 @@ std::shared_ptr<arrow::ResizableBuffer> AllocateResizable(int64_t bytes, arrow::
     return std::move(*allocated);
 }
 
-// The validity bitmap of a batch of Rows, allocated at its first NULL, as one read fills it
-// from row Base on.
+// The validity bitmap of a batch of Rows, allocated at its first NULL.
 struct TNulls {
     void Mark(int64_t row, const int16_t* defLevels, int16_t maxDef, int64_t levels) {
         if (!Bitmap) {
@@ -91,7 +90,7 @@ struct TNulls {
         }
         for (int64_t i = 0; i < levels; ++i) {
             if (defLevels[i] != maxDef) {
-                arrow::bit_util::ClearBit(Bitmap->mutable_data(), Base + row + i);
+                arrow::bit_util::ClearBit(Bitmap->mutable_data(), row + i);
                 ++Count;
             }
         }
@@ -101,7 +100,6 @@ struct TNulls {
     arrow::MemoryPool* const MemoryPool;
     std::shared_ptr<arrow::Buffer> Bitmap;
     int64_t Count = 0;
-    int64_t Base = 0;
 };
 
 // Reads `rows` values in chunks of at most one page and ChunkRows rows, and marks their NULLs.
@@ -659,53 +657,28 @@ TColumnRead TParquetColumnScan::Read(int64_t rows, const uint8_t* selection) {
     if (Type_->id() == arrow::Type::BOOL) {
         return {.Values = ReadBooleans(rows)};
     }
-    Begin(rows);
-    Window(rows, selection);
-    return Finish();
+    return ReadFixed(rows, selection);
 }
 
-bool TParquetColumnScan::Windowed() const {
+bool TParquetColumnScan::FixedWidth() const {
     return Strings_ == EStrings::Values && !IsStringType(*Type_) && Type_->id() != arrow::Type::BOOL;
 }
 
-void TParquetColumnScan::Begin(int64_t rows) {
+TColumnRead TParquetColumnScan::ReadFixed(int64_t rows, const uint8_t* selection) {
     const auto width = static_cast<const arrow::FixedWidthType&>(*Type_).bit_width() / 8;
-    Batch_ = {.Rows = rows, .Values = Allocate(rows * width, MemoryPool_)};
-}
-
-TColumn TParquetColumnScan::Window(int64_t rows, const uint8_t* selection) {
-    const auto width = static_cast<const arrow::FixedWidthType&>(*Type_).bit_width() / 8;
-    auto* values = Batch_.Values->mutable_data() + Batch_.Start * width;
-    TNulls nulls{.Rows = Batch_.Rows, .MemoryPool = MemoryPool_, .Bitmap = std::move(Batch_.Nulls), .Base = Batch_.Start};
+    auto values = Allocate(rows * width, MemoryPool_);
+    TNulls nulls{.Rows = rows, .MemoryPool = MemoryPool_};
     auto reader = [this]() -> parquet::ColumnReader& {
         return Reader();
     };
     const TDictionaryRows dictionary{.Entries = DecodedDictionary_, .MemoryPool = MemoryPool_, .Selection = selection};
     if (Type_->id() == arrow::Type::DECIMAL64 || Type_->id() == arrow::Type::DECIMAL128) {
-        ReadDecimalRows(*Descriptor_, reader, values, rows, nulls, dictionary);
+        ReadDecimalRows(*Descriptor_, reader, values->mutable_data(), rows, nulls, dictionary);
     } else {
-        ReadFixedRows(*Type_, *Descriptor_, reader, values, rows, nulls, dictionary);
+        ReadFixedRows(*Type_, *Descriptor_, reader, values->mutable_data(), rows, nulls, dictionary);
     }
-    Batch_.Nulls = std::move(nulls.Bitmap);
-    Batch_.NullCount += nulls.Count;
-    const TColumn column{
-        .Data = reinterpret_cast<char*>(values),
-        .Mask = Batch_.Nulls ? Batch_.Nulls->data() : nullptr,
-        .MaskBitOffset = static_cast<int32_t>(Batch_.Start),
-        .Offsets = nullptr,
-        .OffsetWidth = 0,
-    };
-    Batch_.Start += rows;
-    return column;
-}
-
-TColumnRead TParquetColumnScan::Finish() {
-    if (Batch_.Start != Batch_.Rows) {
-        throw std::logic_error("parquet column scan: the windows do not cover the batch");
-    }
-    auto batch = std::exchange(Batch_, {});
     return {.Values = arrow::MakeArray(arrow::ArrayData::Make(
-        Type_, batch.Rows, {std::move(batch.Nulls), std::move(batch.Values)}, batch.NullCount))};
+        Type_, rows, {std::move(nulls.Bitmap), std::move(values)}, nulls.Count))};
 }
 
 void TParquetColumnScan::Skip(int64_t rows) {
@@ -753,7 +726,7 @@ parquet::ColumnReader& TParquetColumnScan::Reader() {
         ChunkDictionary_.reset();
         DecodedDictionary_.reset();
         // Arrow exposes the dictionary only when the encoding stats prove every data page uses it.
-        Reader_ = Strings_ == EStrings::Codes || Windowed()
+        Reader_ = Strings_ == EStrings::Codes || FixedWidth()
             ? rowGroup->ColumnWithExposeEncoding(Column_, parquet::ExposedEncoding::DICTIONARY)
             : parquet::ColumnReader::Make(Descriptor_, rowGroup->GetColumnPageReader(Column_), MemoryPool_);
     }

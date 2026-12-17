@@ -206,8 +206,8 @@ public:
         std::span<uint8_t> output,
         TRuntimeFilterProbeState& state,
         std::span<const uint8_t> selection = {}) const;
-    // MayContainBatch of a batch probed in windows: MayContainWindow for each, then
-    // EndBatch once with the rows that came in selected and the rows accepted.
+    // MayContainBatch is MayContainWindow, then EndBatch with the rows that came in
+    // selected and the rows accepted.
     virtual size_t MayContainWindow(
         std::span<const uint64_t> hashes,
         std::span<uint8_t> output,

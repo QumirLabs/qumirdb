@@ -533,10 +533,9 @@ size_t TScanFilter::Filter(TRowSet& batch) {
         }
         uint8_t* output = i == Last_ ? Selection_.get()
             : selection == StageMasks_[0].data() ? StageMasks_[1].data() : StageMasks_[0].data();
-        const size_t accepted = stage.Probe->MayContainWindow(
-            std::span<const uint64_t>(hashes, rows), std::span<uint8_t>(output, rows),
+        const size_t accepted = stage.Probe->MayContainBatch(
+            std::span<const uint64_t>(hashes, rows), std::span<uint8_t>(output, rows), *stage.State,
             selection ? std::span<const uint8_t>(selection, rows) : std::span<const uint8_t>{});
-        stage.Probe->EndBatch(*stage.State, selected, accepted);
         selection = output;
         selected = accepted;
     }

@@ -90,14 +90,9 @@ public:
     // the rows it keeps; the others hold zero.
     TColumnRead Read(int64_t rows, const uint8_t* selection = nullptr);
 
-    // Whether the next `rows` values can be read in windows: those of a number, a date or a
-    // decimal, which are decoded into a buffer of the batch window after window.
-    bool Windowed() const;
-    void Begin(int64_t rows);
-    // Decodes the next `rows` rows of the batch: the column of those rows. `selection` as in Read.
-    TColumn Window(int64_t rows, const uint8_t* selection = nullptr);
-    // The batch, once the windows cover it.
-    TColumnRead Finish();
+    // Whether Read gives a buffer of fixed-width values, which a scan's filter reads in place:
+    // those of a number, a date or a decimal.
+    bool FixedWidth() const;
 
     // Passes the next `rows` rows without storing them: a page they cover whole is not decoded.
     void Skip(int64_t rows);
@@ -111,16 +106,8 @@ private:
     // whose data pages are all dictionary-encoded gives the codes of its chunk's dictionary;
     // any other gives its values a batch dictionary of their own.
     TColumnRead ReadCodes(int64_t rows);
-
-    // The batch that Begin starts.
-    struct TBatch {
-        int64_t Rows = 0;
-        int64_t Start = 0;
-        std::shared_ptr<arrow::Buffer> Values;
-        std::shared_ptr<arrow::Buffer> Nulls;
-        int64_t NullCount = 0;
-    };
-    TBatch Batch_;
+    // Read of a FixedWidth column.
+    TColumnRead ReadFixed(int64_t rows, const uint8_t* selection);
 
     parquet::ParquetFileReader& File_;
     const int Column_;
