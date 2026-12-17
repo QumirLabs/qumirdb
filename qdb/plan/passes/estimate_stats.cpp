@@ -47,6 +47,13 @@ double EstimateTypeWidth(const TTypePtr& type) {
     return 8.0;
 }
 
+namespace {
+
+constexpr double JoinOutputBatchRows = 1024.0;
+constexpr double JoinOutputBatchPenalty = 4096.0;
+
+} // namespace
+
 double EstimateJoinCost(
     double leftCost,
     double rightCost,
@@ -56,9 +63,6 @@ double EstimateJoinCost(
     double outputRowWidth,
     double keyWidth)
 {
-    constexpr double JoinOutputBatchRows = 1024.0;
-    constexpr double JoinOutputBatchPenalty = 4096.0;
-
     const double safeLeftRows = std::max(leftRows, 0.0);
     const double safeRightRows = std::max(rightRows, 0.0);
     const double safeOutputRows = std::max(outputRows, 0.0);
@@ -71,6 +75,11 @@ double EstimateJoinCost(
         + (safeLeftRows + safeRightRows) * safeKeyWidth
         + safeOutputRows * safeOutputWidth
         + batches * JoinOutputBatchPenalty;
+}
+
+double JoinCostPerLeftRow(double share, double outputRowWidth, double keyWidth) {
+    return std::max(keyWidth, 0.0)
+        + std::max(share, 0.0) * (std::max(outputRowWidth, 1.0) + JoinOutputBatchPenalty / JoinOutputBatchRows);
 }
 
 /*

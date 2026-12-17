@@ -5,9 +5,11 @@
     "s": {"json": "tables/s.json", "parquet": {"row_group_rows": 2}},
     "w": {"json": "tables/w.json", "parquet": {"row_group_rows": 8}},
     "ws": {"json": "tables/ws.json", "parquet": {"row_group_rows": 8}},
-    "ts": {"json": "tables/ts.json", "parquet": {"row_group_rows": 2}}
+    "ts": {"json": "tables/ts.json", "parquet": {"row_group_rows": 2}},
+    "r": {"json": "tables/r.json", "parquet": {"row_group_rows": 8}},
+    "u": {"json": "tables/u.json", "parquet": {"row_group_rows": 8}}
   },
-  "tables": {"t": "t", "s": "s", "w": "w", "ws": "ws", "ts": "ts"},
+  "tables": {"t": "t", "s": "s", "w": "w", "ws": "ws", "ts": "ts", "r": "r", "u": "u"},
   "variants": ["single", "threaded"],
   "cases": {
     "not_exists_false.sql": {"order": "unordered"},
@@ -23,6 +25,7 @@
     "exists_build_subquery_side.sql": {"order": "unordered"},
     "not_in_null_values.sql": {"order": "unordered", "variants": ["single", "threaded", "js"]},
     "semi_anti_order.sql": {"order": "unordered"},
-    "semi_anti_order_no_estimate.sql": {"order": "ordered", "variants": ["single", "threaded", "js"]}
+    "semi_anti_order_no_estimate.sql": {"order": "ordered", "variants": ["single", "threaded", "js"]},
+    "semi_anti_rank.sql": {"order": "unordered"}
   }
 }

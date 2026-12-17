@@ -50,8 +50,9 @@ TOperatorPtr ReorderJoins(
 // Applied recursively so the semi sinks as far as it can. This is what lets e.g.
 // TPC-H Q18 apply its `o_orderkey IN (...)` filter on orders (~|orders| rows)
 // instead of on customer join orders join lineitem (~|lineitem| rows).
-// Semi and anti joins stacked over the same input commute; the one estimated to
-// keep the smallest share of its rows goes first:
+// Semi and anti joins stacked over the same input commute; they go in the order
+// that minimizes their estimated cost, or stay as written when one has no
+// estimate or no keys, e.g.
 //   (A semijoin B) antijoin C  ->  (A antijoin C) semijoin B
 //
 // Runs after ExtractEquiJoins and AnnotateTypes (needs join keys and output
