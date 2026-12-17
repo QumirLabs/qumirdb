@@ -224,13 +224,14 @@ BuildFilterProgramAst(
     NQumir::NAst::TExprPtr predicate,
     const NQumir::NAst::TStructType& inputType,
     const std::unordered_map<std::string, int32_t>& fieldIndices,
+    const std::vector<TKernelRangeCheck>& rangeChecks,
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
     NQumir::NAst::TTypePtr stringViewType)
 {
     using namespace NQumir::NAst;
     auto entry = GenFilterKernelAst(
-        types, std::move(predicate), inputType, fieldIndices, columnType, rowSetType,
+        types, std::move(predicate), inputType, fieldIndices, rangeChecks, columnType, rowSetType,
         stringViewType);
     auto block = TMaybeNode<TBlockExpr>(entry);
     if (!block) {

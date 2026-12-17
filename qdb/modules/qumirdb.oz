@@ -1607,22 +1607,33 @@
     (block (return value)))
   (fun qdb_decimal_as ((var value BinInt) (var witness <ptr i64>)) -> i64
     (block (return (call qdb_decimal64_narrow value))))
-  ;; A column value in [lo, hi], the min/max statistics ExpandDecimal narrows its
-  ;; storage by; outside them it raises rather than overflow the narrowed arithmetic.
-  (fun qdb_decimal_statistics_violation () -> i64
+  ;; Raises the error of a value outside the Parquet min/max statistics of its column.
+  (fun qdb_decimal_statistics_violation () -> void
     (attrs extern) (block))
-  (fun qdb_decimal_in_range ((var value i64) (var lo i64) (var hi i64)) -> i64
+  ;; A kernel computes on a DECIMAL column stored in i64 in the digits of its statistics
+  ;; range [lo, hi]; it checks the n rows of a batch here first. The min and max of the
+  ;; values a mask leaves are one loop, not a branch per row.
+  (fun qdb_decimal_check_range ((var column TColumn) (var n i64) (var lo i64) (var hi i64))
     (block
-      (if (|| (< value lo) (> value hi))
-        (block (return (call qdb_decimal_statistics_violation))))
-      (return value)))
-  (fun qdb_decimal_in_range ((var value BinInt) (var lo i64) (var hi i64)) -> i64
-    (block
-      (var wide i128)
-      (= wide (field value V))
-      (if (|| (< wide (cast lo i128)) (> wide (cast hi i128)))
-        (block (return (call qdb_decimal_statistics_violation))))
-      (return (cast wide i64))))
+      (var values = (cast (field column Data) <ptr i64>))
+      (var mask = (field column Mask))
+      (var offset = (cast (field column MaskBitOffset) i64))
+      (var all = (== (cast mask i64) 0))
+      (var low = lo)
+      (var high = hi)
+      (var i = 0)
+      (while (< i n)
+        (block
+          (var value = (index values i))
+          (if (! (|| all (call bitoff mask i offset)))
+            (block (= value lo)))
+          (if (< value low)
+            (block (= low value)))
+          (if (> value high)
+            (block (= high value)))
+          (= i (+ i 1))))
+      (if (|| (< low lo) (> high hi))
+        (block (call qdb_decimal_statistics_violation)))))
 
   (fun qdb_decimal_add ((var left BinInt) (var right BinInt)) -> BinInt
     (attrs (operator "+"))

@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <string>
 
 namespace NQdb {
 
@@ -18,6 +20,10 @@ struct TDecimalRange {
 
     bool operator==(const TDecimalRange&) const = default;
 };
+
+// The range of the unscaled values of a DECIMAL column by name (DecimalInputRanges in
+// plan/passes/decimal_ranges.h); nullopt: only the column's type bounds it.
+using TDecimalColumnRanges = std::function<std::optional<TDecimalRange>(const std::string&)>;
 
 // 10^digits for digits in [0, 38].
 inline __int128 DecimalPow10(int32_t digits) {

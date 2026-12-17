@@ -275,8 +275,9 @@ constexpr const char* CacheSchemaVersion = "v1";
 // and the filter entry returns the rows it keeps.
 // The project step leaves the slots of dropped rows unset instead of zeroed.
 // aht_init takes the empty key of an aggregate without keys.
-// qumirdb.oz gains qdb_decimal_in_range, which checks a column against its Parquet statistics.
-constexpr const char* KernelLibVersion = "101";
+// qumirdb.oz gains qdb_decimal_check_range, which checks a column against its Parquet
+// statistics once per batch.
+constexpr const char* KernelLibVersion = "102";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -2220,7 +2221,7 @@ NQumir::NAst::TExprPtr TKernelCompiler::BuildFilterProgram(
     auto stringViewType = QumirDbNamedType(types, "StringView");
 
     auto kernelAst = NKernel::BuildFilterProgramAst(
-        types, ClonePredicate(predicate), *inputType.Cast(), fieldIndices, columnType,
+        types, ClonePredicate(predicate), *inputType.Cast(), fieldIndices, spec.RangeChecks, columnType,
         rowSetType, stringViewType);
     if (!kernelAst) {
         throw NQumir::TError(
@@ -2274,7 +2275,7 @@ NQumir::NAst::TExprPtr TKernelCompiler::BuildProjectProgram(
     }
 
     auto kernelAst = NKernel::GenProjectKernelAst(
-        types, std::move(cloned), computedTypes, *inputType.Cast(), fieldIndices,
+        types, std::move(cloned), computedTypes, *inputType.Cast(), fieldIndices, spec.RangeChecks,
         columnType, rowSetType, stringViewType);
 
     if (Diagnostics_) {

@@ -1036,11 +1036,35 @@ std::vector<NQumir::NAst::TExprPtr> GenStageEntriesAst(
 
 // Kernel takes (ref TRowSet) directly. Column data pointers are extracted via
 // TRowSet.Columns[colIdx].Data with a two-step cast: <ptr i8> -> i64 -> <ptr T>.
+namespace {
+
+// A kernel computes on the columns of `checks` in the digits of their ranges: it checks
+// them once per batch, before its loop over the rows.
+std::vector<NQumir::NAst::TExprPtr> RangeCheckCalls(
+    NQumir::NAst::TTypeFactory& types,
+    const std::vector<TKernelRangeCheck>& checks,
+    const std::unordered_map<std::string, int32_t>& fieldIndices)
+{
+    std::vector<NQumir::NAst::TExprPtr> calls;
+    for (const auto& check : checks) {
+        calls.push_back(NOz::Call("qdb_decimal_check_range", {
+            NOz::Index("cols", NOz::TypedInt(types, fieldIndices.at(check.Column.Name), types.MakeInteger())),
+            NOz::Ident("n"),
+            NOz::TypedInt(types, check.Lo, types.MakeInteger()),
+            NOz::TypedInt(types, check.Hi, types.MakeInteger()),
+        }));
+    }
+    return calls;
+}
+
+} // namespace
+
 NQumir::NAst::TExprPtr GenFilterKernelAst(
     NQumir::NAst::TTypeFactory& types,
     NQumir::NAst::TExprPtr predicate,
     const NQumir::NAst::TStructType& inputType,
     const std::unordered_map<std::string, int32_t>& fieldIndices,
+    const std::vector<TKernelRangeCheck>& rangeChecks,
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
     NQumir::NAst::TTypePtr stringViewType)
@@ -1083,6 +1107,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     auto columnValueType = PointerPointeeOr(types, ptrColumnType, columnType);
     bodyStmts.push_back(NOz::Var("cols", ptrColumnType));
     bodyStmts.push_back(NOz::Assign("cols", fieldOf("Columns")));
+    std::ranges::move(RangeCheckCalls(types, rangeChecks, fieldIndices), std::back_inserter(bodyStmts));
 
     // Bind every input field through the common nullable column materializer.
     std::vector<TExprPtr> loopSetup;
@@ -1543,6 +1568,7 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
     const std::vector<NQumir::NAst::TTypePtr>& computedTypes,
     const NQumir::NAst::TStructType& inputType,
     const std::unordered_map<std::string, int32_t>& fieldIndices,
+    const std::vector<TKernelRangeCheck>& rangeChecks,
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
     NQumir::NAst::TTypePtr stringViewType)
@@ -1635,6 +1661,7 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
     auto columnValueType = PointerPointeeOr(types, ptrColumnType, columnType);
     bodyStmts.push_back(var("cols", ptrColumnType));
     bodyStmts.push_back(assign("cols", fieldOf("Columns")));
+    std::ranges::move(RangeCheckCalls(types, rangeChecks, fieldIndices), std::back_inserter(bodyStmts));
 
     // Bind + materialize only columns referenced in computed expressions.
     std::vector<TExprPtr> loopSetup;

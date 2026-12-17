@@ -136,6 +136,27 @@ void RejectRegexCall(
     }
 }
 
+// One check per column, in the order of the input; a column's range is the same in every
+// expression of the kernel.
+std::vector<TKernelRangeCheck> RangeChecks(
+    const NQumir::NAst::TStructType& inputType,
+    const std::vector<TDecimalColumnCheck>& checks)
+{
+    std::vector<TKernelRangeCheck> result;
+    for (int32_t i = 0; i < static_cast<int32_t>(inputType.Fields.size()); ++i) {
+        const auto& [name, type] = inputType.Fields[i];
+        auto check = std::ranges::find(checks, name, &TDecimalColumnCheck::Column);
+        if (check != checks.end()) {
+            result.push_back({
+                .Column = {.Name = name, .Index = i, .Type = type},
+                .Lo = static_cast<int64_t>(check->Range.Lo),
+                .Hi = static_cast<int64_t>(check->Range.Hi),
+            });
+        }
+    }
+    return result;
+}
+
 } // namespace
 
 std::string_view KernelKindName(EOperatorKernelKind kind) {
@@ -157,11 +178,13 @@ TOperatorKernelSpec BuildFilterKernelSpec(
     const NKernel::TAnnotationContext& annotation,
     const NQumir::NAst::TStructType& inputType,
     const NQumir::NAst::TExprPtr& predicate,
-    TRuntimeContext* runtimeContext)
+    TRuntimeContext* runtimeContext,
+    const TDecimalColumnRanges& decimalRanges)
 {
     // Make NULL propagation explicit right before compilation (never in logical planning).
+    TDecimalRanges ranges{.Columns = decimalRanges};
     auto expanded = NKernel::ExpandKernelPredicate(
-        types, predicate, inputType, annotation).first;
+        types, predicate, inputType, annotation, &ranges).first;
     expanded = LowerRegexExpression(
         types, expanded, runtimeContext ? &runtimeContext->Regexes : nullptr);
     const auto refs = FindUnboundVars(expanded);
@@ -184,6 +207,7 @@ TOperatorKernelSpec BuildFilterKernelSpec(
         .InputSchemas = {types.MakeStruct(std::vector(inputType.Fields))},
         .OutputSchema = types.MakeStruct(std::vector(inputType.Fields)),
         .ReferencedColumns = std::move(referenced),
+        .RangeChecks = RangeChecks(inputType, ranges.Checks),
         .Expressions = {expanded},
         .Entrypoints = {
             {.Name = "filter_entry", .Abi = "i64(ref TRowSet, ptr u8, ptr i8, ptr ptr i8)"},
@@ -198,7 +222,8 @@ TOperatorKernelSpec BuildProjectKernelSpec(
     const NQumir::NAst::TStructType& inputType,
     const std::vector<NQumir::NAst::TExprPtr>& computedExprs,
     const std::vector<NQumir::NAst::TTypePtr>& computedTypes,
-    TRuntimeContext* runtimeContext)
+    TRuntimeContext* runtimeContext,
+    const TDecimalColumnRanges& decimalRanges)
 {
     std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>> outputFields;
     outputFields.reserve(computedTypes.size());
@@ -208,9 +233,10 @@ TOperatorKernelSpec BuildProjectKernelSpec(
 
     std::vector<NQumir::NAst::TExprPtr> expanded;
     expanded.reserve(computedExprs.size());
+    TDecimalRanges ranges{.Columns = decimalRanges};
     for (const auto& expr : computedExprs) {
         auto kernelExpr = NKernel::ExpandKernelValue(
-            types, expr, inputType, annotation).first;
+            types, expr, inputType, annotation, &ranges).first;
         expanded.push_back(LowerRegexExpression(
             types, kernelExpr, runtimeContext ? &runtimeContext->Regexes : nullptr));
     }
@@ -239,6 +265,7 @@ TOperatorKernelSpec BuildProjectKernelSpec(
         .InputSchemas = {types.MakeStruct(std::vector(inputType.Fields))},
         .OutputSchema = types.MakeStruct(std::move(outputFields)),
         .ReferencedColumns = std::move(referenced),
+        .RangeChecks = RangeChecks(inputType, ranges.Checks),
         .Expressions = expanded,
         .Entrypoints = {
             {.Name = "project_entry", .Abi = "void(ref TRowSet, ptr ptr u8, ptr i8, ptr ptr i8, ptr u8)"},

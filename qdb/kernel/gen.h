@@ -2,6 +2,7 @@
 
 #include <qdb/kernel/aggregate_key.h>
 #include <qdb/kernel/column_value.h>
+#include <qdb/kernel/spec.h>
 
 #include <qumir/parser/ast.h>
 #include <qumir/parser/type.h>
@@ -130,12 +131,14 @@ std::vector<NQumir::NAst::TExprPtr> GenStageEntriesAst(
 // mask of the rows of rowSet that pass into selection and returns their
 // count. A row outside rowSet.Selection (null = every row) gets 0 and its
 // columns are not read.
-// fieldIndices maps each field name to its index in TRowSet.Columns.
+// fieldIndices maps each field name to its index in TRowSet.Columns. The columns of
+// rangeChecks are checked first.
 NQumir::NAst::TExprPtr GenFilterKernelAst(
     NQumir::NAst::TTypeFactory& types,
     NQumir::NAst::TExprPtr predicate,
     const NQumir::NAst::TStructType& inputType,
     const std::unordered_map<std::string, int32_t>& fieldIndices,
+    const std::vector<TKernelRangeCheck>& rangeChecks,
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
     NQumir::NAst::TTypePtr stringViewType);
@@ -200,12 +203,14 @@ NQumir::NAst::TExprPtr GenJoinResidualFilterAst(
 // buffer k holds values of computedTypes[k]; the explicit cast pins the buffer
 // type. A non-null inputSelection limits the rows evaluated to the ones it
 // selects. Ident projections are not here: the library passes their columns on.
+// The columns of rangeChecks are checked first.
 NQumir::NAst::TExprPtr GenProjectKernelAst(
     NQumir::NAst::TTypeFactory& types,
     std::vector<NQumir::NAst::TExprPtr> computedExprs,
     const std::vector<NQumir::NAst::TTypePtr>& computedTypes,
     const NQumir::NAst::TStructType& inputType,
     const std::unordered_map<std::string, int32_t>& fieldIndices,
+    const std::vector<TKernelRangeCheck>& rangeChecks,
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType,
     NQumir::NAst::TTypePtr stringViewType);

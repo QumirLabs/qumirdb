@@ -2514,24 +2514,23 @@ TTypePtr Expand(
 // that the range proves.
 struct TDecimalNode {
     TTypePtr Type;
-    // nullopt: only the type bounds the value.
+    // nullopt: only the type bounds the value; for a nullable, the range of its `.Value`.
     std::optional<TDecimalRange> Range;
-    // The statistics range of a nullable column, checked where its `.Value` is read.
-    std::optional<TDecimalRange> Claimed;
     // nullopt: the storage of Type. Only a non-nullable DECIMAL has another one.
     std::optional<TDecimalSpec> Storage;
 };
 
 using TTypeEnv = std::unordered_map<std::string, TDecimalNode>;
 
-// One expansion of a kernel expression. With UseRanges the columns TAnnotationContext::
-// DecimalRange bounds are read through a check of their range, and an operation computes
-// in the fewest digits its operands and its result need.
+// One expansion of a kernel expression. With Ranges an input column is read in the digits
+// of its range, and an operation computes in the fewest digits its operands and its result
+// need; Checks collects the columns read so, which the kernel checks once per batch.
 struct TDecimalExpansion {
     NQumir::NAst::TTypeFactory& Types;
     const TAnnotationContext& Context;
     const TStructType& InputType;
-    bool UseRanges = false;
+    const TDecimalColumnRanges* Ranges = nullptr;
+    std::map<std::string, TDecimalRange> Checks;
     // A product of a type stored in i128 computes in i64 (NoteProduct).
     bool Narrowed = false;
 };
@@ -2654,7 +2653,7 @@ std::optional<TDecimalRange> Hull(std::optional<TDecimalRange> a, std::optional<
 // The storage of a `spec` value of `range`: the digits the range proves, never fewer
 // than the scale.
 TDecimalSpec StorageFor(const TDecimalExpansion& x, TDecimalSpec spec, const std::optional<TDecimalRange>& range) {
-    if (!x.UseRanges || !range) {
+    if (!x.Ranges || !range) {
         return spec;
     }
     const int32_t digits = std::max(DecimalRangeDigits(*range), std::max(spec.Scale, 1));
@@ -2686,44 +2685,31 @@ TExprPtr AsDeclared(NQumir::NAst::TTypeFactory& types, TExprPtr expr, const TDec
     return DecimalValueAs(types, std::move(expr), StorageType(types, node), *DecimalSpecOfValueType(node.Type), loc);
 }
 
-// A column read through the check of its statistics range, in the storage of the range.
-TExprPtr CheckedColumn(NQumir::NAst::TTypeFactory& types, TExprPtr value, TDecimalRange range, TLocation loc) {
-    return Call("qdb_decimal_in_range", {
-        std::move(value),
-        Int64(types, loc, static_cast<int64_t>(range.Lo)),
-        Int64(types, loc, static_cast<int64_t>(range.Hi)),
-    }, loc);
-}
-
-// The statistics range of an input column, when it holds the column in i64 with fewer
-// digits than the type.
+// The range of an input column stored in i64, when it proves fewer digits than the type.
 std::optional<TDecimalRange> ColumnRange(const TDecimalExpansion& x, const std::string& name, const TTypePtr& type) {
     auto decimal = type ? DecimalSpecOfValueType(ValueType(type)) : std::nullopt;
-    if (!x.UseRanges || !decimal || !x.Context.DecimalRange) {
+    if (!x.Ranges || !decimal || !IsDecimal64(*decimal)) {
         return std::nullopt;
     }
-    auto range = x.Context.DecimalRange(name);
-    if (!range) {
+    auto range = (*x.Ranges)(name);
+    if (!range || StorageFor(x, *decimal, range).Precision == decimal->Precision) {
         return std::nullopt;
     }
-    const TDecimalSpec storage = StorageFor(x, *decimal, range);
-    return IsDecimal64(storage) && storage.Precision < decimal->Precision
-        ? range
-        : std::nullopt;
+    return range;
 }
 
-// A value of the column reads as its range proves, past the check; it is unchecked yet
-// for a nullable column, whose `.Value` is checked.
-TDecimalNode InputColumn(TDecimalExpansion& x, TExprPtr& e, const std::string& name, TTypePtr type) {
+// The values of a column with a range compute in its digits: the kernel checks the column
+// once per batch. A nullable column's range is that of its `.Value`.
+TDecimalNode InputColumn(TDecimalExpansion& x, const std::string& name, TTypePtr type) {
     auto range = ColumnRange(x, name, type);
     if (!range) {
         return {.Type = std::move(type)};
     }
+    x.Checks.emplace(name, *range);
     if (IsNullableType(type)) {
-        return {.Type = std::move(type), .Claimed = range};
+        return {.Type = std::move(type), .Range = range};
     }
     const TDecimalSpec spec = *DecimalSpecOfValueType(type);
-    e = CheckedColumn(x.Types, e, *range, e->Location);
     return {.Type = std::move(type), .Range = range, .Storage = StorageFor(x, spec, range)};
 }
 
@@ -2959,7 +2945,7 @@ TDecimalNode ExpandDecimalNode(TDecimalExpansion& x, TExprPtr& e, TTypeEnv& env)
         if (auto it = env.find(id.Cast()->Name); it != env.end()) {
             return it->second;
         }
-        return InputColumn(x, e, id.Cast()->Name, LookupIdentType(id.Cast()->Name, inputType));
+        return InputColumn(x, id.Cast()->Name, LookupIdentType(id.Cast()->Name, inputType));
     }
     if (auto fa = TMaybeNode<TFieldAccessExpr>(e)) {
         auto node = fa.Cast();
@@ -2969,12 +2955,8 @@ TDecimalNode ExpandDecimalNode(TDecimalExpansion& x, TExprPtr& e, TTypeEnv& env)
             if (node->FieldName == "Value") {
                 TDecimalNode value{.Type = UnwrapNullableType(objectType), .Range = object.Range};
                 auto decimal = DecimalSpecOfValueType(value.Type);
-                if (object.Claimed) {
-                    e = CheckedColumn(types, e, *object.Claimed, node->Location);
-                    value.Range = object.Claimed;
-                    value.Storage = StorageFor(x, *decimal, object.Claimed);
-                } else if (decimal && value.Range) {
-                    // A computed value lies in its range already: its storage narrows unchecked.
+                if (decimal && value.Range) {
+                    // The value lies in its range: its storage narrows unchecked.
                     const TDecimalSpec storage = StorageFor(x, *decimal, value.Range);
                     if (IsDecimal64(storage) && storage.Precision < decimal->Precision) {
                         if (!IsDecimal64(*decimal)) {
@@ -3200,7 +3182,6 @@ TDecimalNode ExpandDecimalNode(TDecimalExpansion& x, TExprPtr& e, TTypeEnv& env)
                 types, assign.Cast()->Value, StorageType(types, value), StorageSpec(variable), assign.Cast()->Location);
         }
         variable.Range.reset();
-        variable.Claimed.reset();
         return variable;
     }
     for (auto& child : e->MutableChildren()) {
@@ -3210,12 +3191,17 @@ TDecimalNode ExpandDecimalNode(TDecimalExpansion& x, TExprPtr& e, TTypeEnv& env)
     return {.Type = InferType(types, context, e, inputType)};
 }
 
-std::pair<TExprPtr, TTypePtr> ExpandDecimalOnce(TDecimalExpansion& x, const TExprPtr& expr) {
+std::pair<TExprPtr, TTypePtr> ExpandDecimalOnce(
+    TDecimalExpansion& x, const TExprPtr& expr, std::optional<TDecimalRange>* range = nullptr)
+{
     TExprPtr e = CloneExpr(expr);
     TTypeEnv env;
     TDecimalNode root = ExpandDecimalNode(x, e, env);
     if (root.Storage) {
         e = AsDeclared(x.Types, e, root, e->Location);
+    }
+    if (range) {
+        *range = root.Range;
     }
     return {e, root.Type ? root.Type : InferType(x.Types, x.Context, e, x.InputType)};
 }
@@ -3226,12 +3212,18 @@ std::pair<TExprPtr, TTypePtr> ExpandDecimal(
     NQumir::NAst::TTypeFactory& types,
     const TAnnotationContext& context,
     const TExprPtr& expr,
-    const TStructType& inputType)
+    const TStructType& inputType,
+    TDecimalRanges* ranges)
 {
-    if (context.DecimalRange) {
-        TDecimalExpansion ranged{.Types = types, .Context = context, .InputType = inputType, .UseRanges = true};
-        auto expanded = ExpandDecimalOnce(ranged, expr);
+    if (ranges && ranges->Columns) {
+        TDecimalExpansion ranged{.Types = types, .Context = context, .InputType = inputType, .Ranges = &ranges->Columns};
+        std::optional<TDecimalRange> value;
+        auto expanded = ExpandDecimalOnce(ranged, expr, &value);
         if (ranged.Narrowed) {
+            for (const auto& [column, range] : ranged.Checks) {
+                ranges->Checks.push_back({.Column = column, .Range = range});
+            }
+            ranges->Value = value;
             return expanded;
         }
     }
@@ -3660,7 +3652,8 @@ bool IsNullStrictCallArgument(const std::string& name, size_t index) {
 
 std::pair<TExprPtr, TTypePtr> ExpandKernelExpr(NQumir::NAst::TTypeFactory& types, const TExprPtr& expr,
     const TStructType& inputType,
-    const TAnnotationContext& annotation)
+    const TAnnotationContext& annotation,
+    TDecimalRanges* ranges)
 {
     TExprPtr coerced = expr;
     if (SchemaHasDictString(inputType)) {
@@ -3674,7 +3667,7 @@ std::pair<TExprPtr, TTypePtr> ExpandKernelExpr(NQumir::NAst::TTypeFactory& types
     auto nullable = ExpandNullable(types, coerced, inputType, annotation);
     auto expanded = !SchemaHasDecimal(inputType) && !ContainsDecimalTypeRef(nullable.first)
         ? std::move(nullable)
-        : ExpandDecimal(types, annotation, nullable.first, inputType);
+        : ExpandDecimal(types, annotation, nullable.first, inputType, ranges);
     // The plan's own nodes keep their DATE types: a node may be lowered into more than one kernel.
     if (expanded.first == expr && TDateEraser(types).Holds(expr)) {
         expanded.first = CloneExpr(expr);
@@ -3685,19 +3678,21 @@ std::pair<TExprPtr, TTypePtr> ExpandKernelExpr(NQumir::NAst::TTypeFactory& types
 
 std::pair<TExprPtr, TTypePtr> ExpandKernelPredicate(NQumir::NAst::TTypeFactory& types, const TExprPtr& expr,
     const TStructType& inputType,
-    const TAnnotationContext& annotation)
+    const TAnnotationContext& annotation,
+    TDecimalRanges* ranges)
 {
     return TypeUntypedNull(types,
-        ExpandKernelExpr(types, expr, inputType, annotation),
+        ExpandKernelExpr(types, expr, inputType, annotation, ranges),
         types.Make<TBoolType>());
 }
 
 std::pair<TExprPtr, TTypePtr> ExpandKernelValue(NQumir::NAst::TTypeFactory& types, const TExprPtr& expr,
     const TStructType& inputType,
-    const TAnnotationContext& annotation)
+    const TAnnotationContext& annotation,
+    TDecimalRanges* ranges)
 {
     return TypeUntypedNull(types,
-        ExpandKernelExpr(types, expr, inputType, annotation),
+        ExpandKernelExpr(types, expr, inputType, annotation, ranges),
         UntypedNullValueType(types));
 }
 

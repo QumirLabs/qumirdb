@@ -62,9 +62,20 @@ struct TAnnotationContext {
     // Whether an input column holds only an untyped NULL (`SELECT NULL AS x` below), which
     // is typed INTEGER; a quoted literal beside it is not read as a date. Unset: none does.
     std::function<bool(const std::string&)> IsNullColumn;
-    // The range of the unscaled values of a DECIMAL input column (KernelInputContext in
-    // plan/passes/decimal_ranges.h). Unset or nullopt: only the column's type bounds it.
-    std::function<std::optional<TDecimalRange>(const std::string&)> DecimalRange;
+};
+
+// An input column a kernel computes on in the digits its range proves.
+struct TDecimalColumnCheck {
+    std::string Column;
+    TDecimalRange Range;
+};
+
+// The ranges a kernel expression may compute with, and what its expansion relies on: the
+// columns the kernel checks once per batch, and the range of the expression's value.
+struct TDecimalRanges {
+    TDecimalColumnRanges Columns;
+    std::vector<TDecimalColumnCheck> Checks;
+    std::optional<TDecimalRange> Value;
 };
 
 // The context of a query whose factory `types` is a child of `base`.
@@ -136,12 +147,15 @@ std::pair<NQumir::NAst::TExprPtr, NQumir::NAst::TTypePtr> ExpandNullable(
 bool IsNullStrictCallArgument(const std::string& name, size_t index);
 
 // Final expression rewrite for kernel compilation. Applies the existing nullable
-// normalization and then qdb-only decimal erasure (Decimal -> qumirdb.oz BinInt).
+// normalization and then qdb-only decimal erasure (Decimal -> qumirdb.oz BinInt). With
+// `ranges`, a DECIMAL may compute in the digits the ranges of its input columns prove, and
+// the expansion fills in what it relies on.
 std::pair<NQumir::NAst::TExprPtr, NQumir::NAst::TTypePtr> ExpandKernelExpr(
     NQumir::NAst::TTypeFactory& types,
     const NQumir::NAst::TExprPtr& expr,
     const NQumir::NAst::TStructType& inputType,
-    const TAnnotationContext& annotation);
+    const TAnnotationContext& annotation,
+    TDecimalRanges* ranges = nullptr);
 
 // Whether every value of `expr` derives from bare NULLs (`NULL`, `CASE WHEN c THEN NULL END`).
 bool IsNullOnly(const NQumir::NAst::TExprPtr& expr);
@@ -161,7 +175,8 @@ std::pair<NQumir::NAst::TExprPtr, NQumir::NAst::TTypePtr> ExpandKernelPredicate(
     NQumir::NAst::TTypeFactory& types,
     const NQumir::NAst::TExprPtr& expr,
     const NQumir::NAst::TStructType& inputType,
-    const TAnnotationContext& annotation);
+    const TAnnotationContext& annotation,
+    TDecimalRanges* ranges = nullptr);
 
 // ExpandKernelExpr for a projected column or an aggregate argument. Nothing there types
 // an untyped NULL (`SELECT NULL AS x`), so it becomes NULL[INTEGER], the type
@@ -170,6 +185,7 @@ std::pair<NQumir::NAst::TExprPtr, NQumir::NAst::TTypePtr> ExpandKernelValue(
     NQumir::NAst::TTypeFactory& types,
     const NQumir::NAst::TExprPtr& expr,
     const NQumir::NAst::TStructType& inputType,
-    const TAnnotationContext& annotation);
+    const TAnnotationContext& annotation,
+    TDecimalRanges* ranges = nullptr);
 
 } // namespace NQdb::NKernel

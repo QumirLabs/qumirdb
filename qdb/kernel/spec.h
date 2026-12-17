@@ -3,6 +3,7 @@
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/sort.h>
+#include <qdb/plan/types/decimal_range.h>
 
 #include <qumir/parser/ast.h>
 #include <qumir/parser/type.h>
@@ -30,6 +31,14 @@ struct TKernelColumnRef {
     std::string Name;
     int32_t Index = -1;
     NQumir::NAst::TTypePtr Type = nullptr;
+};
+
+// A DECIMAL input column the kernel computes on in the digits of its unscaled range Lo..Hi:
+// the kernel checks the column once per batch (qdb_decimal_check_range).
+struct TKernelRangeCheck {
+    TKernelColumnRef Column;
+    int64_t Lo = 0;
+    int64_t Hi = 0;
 };
 
 struct TKernelKeySpec {
@@ -69,6 +78,7 @@ struct TOperatorKernelSpec {
     std::vector<NQumir::NAst::TTypePtr> InputSchemas;
     NQumir::NAst::TTypePtr OutputSchema = nullptr;
     std::vector<TKernelColumnRef> ReferencedColumns;
+    std::vector<TKernelRangeCheck> RangeChecks;
     std::vector<NQumir::NAst::TExprPtr> Expressions;
     std::vector<TKernelKeySpec> Keys;
     std::vector<TKernelAggregateSpec> Aggregates;
@@ -102,7 +112,8 @@ TOperatorKernelSpec BuildFilterKernelSpec(
     const NKernel::TAnnotationContext& annotation,
     const NQumir::NAst::TStructType& inputType,
     const NQumir::NAst::TExprPtr& predicate,
-    TRuntimeContext* runtimeContext = nullptr);
+    TRuntimeContext* runtimeContext = nullptr,
+    const TDecimalColumnRanges& decimalRanges = {});
 
 TOperatorKernelSpec BuildProjectKernelSpec(
     NQumir::NAst::TTypeFactory& types,
@@ -110,7 +121,8 @@ TOperatorKernelSpec BuildProjectKernelSpec(
     const NQumir::NAst::TStructType& inputType,
     const std::vector<NQumir::NAst::TExprPtr>& computedExprs,
     const std::vector<NQumir::NAst::TTypePtr>& computedTypes,
-    TRuntimeContext* runtimeContext = nullptr);
+    TRuntimeContext* runtimeContext = nullptr,
+    const TDecimalColumnRanges& decimalRanges = {});
 
 TOperatorKernelSpec BuildAggregateKernelSpec(
     NQumir::NAst::TTypeFactory& types,

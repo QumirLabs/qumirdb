@@ -97,12 +97,10 @@ std::optional<TDecimalRange> ColumnRange(const TOperatorPtr& op, const std::stri
 
 } // namespace
 
-NKernel::TAnnotationContext KernelInputContext(const NKernel::TAnnotationContext& context, const TOperatorPtr& input) {
-    auto result = context;
-    result.DecimalRange = [input, ranges = std::make_shared<TColumnRanges>()](const std::string& column) {
+TDecimalColumnRanges DecimalInputRanges(const TOperatorPtr& input) {
+    return [input, ranges = std::make_shared<TColumnRanges>()](const std::string& column) {
         return ColumnRange(input, column, *ranges);
     };
-    return result;
 }
 
 } // namespace NQdb

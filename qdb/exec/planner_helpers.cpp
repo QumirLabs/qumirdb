@@ -663,7 +663,7 @@ TFilterStagePlan PlanFilterStage(
     TRuntimeContext* runtimeContext)
 {
     auto spec = NKernel::BuildFilterKernelSpec(
-        types, KernelInputContext(annotation, filter.Input()), inputType, filter.Predicate(), runtimeContext);
+        types, annotation, inputType, filter.Predicate(), runtimeContext, DecimalInputRanges(filter.Input()));
     auto columnPlan = BuildFilterColumnPlan(types, filter, &inputType);
     return {
         .OutputType = std::move(columnPlan.OutputType),
@@ -855,8 +855,8 @@ TProjectStagePlan PlanProjectStage(
     // A project without computed columns still runs the step: it only passes the
     // columns on.
     auto spec = NKernel::BuildProjectKernelSpec(
-        types, KernelInputContext(annotation, project.Input()), inputType, plan.ComputedExprs, plan.ComputedJitTypes,
-        runtimeContext);
+        types, annotation, inputType, plan.ComputedExprs, plan.ComputedJitTypes, runtimeContext,
+        DecimalInputRanges(project.Input()));
     TProjectStagePlan stage;
     stage.OutputType = std::move(plan.OutputType);
     stage.Plan = {
