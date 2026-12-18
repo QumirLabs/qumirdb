@@ -1,0 +1,4 @@
+project (id, x)
+└─ sort [__sort_0 asc, __sort_1 desc, __sort_2 asc, id asc]
+   └─ project (id, x, __sort_0, __sort_1, __sort_2)
+      └─ source t AS t
