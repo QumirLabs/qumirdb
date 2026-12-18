@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -13,7 +14,31 @@ namespace NQdb {
 
 using namespace NQumir::NAst;
 
-TExprPtr CloneExpr(const TExprPtr& expr) {
+namespace {
+
+// Clones each source node once: a node the source shares stays one node in the clone.
+class TCloner {
+public:
+    TExprPtr CloneExpr(const TExprPtr& expr) {
+        // Only a node with more than one owner can be reached again.
+        if (expr->Count == 1) {
+            return Clone(expr);
+        }
+        auto& clone = Clones_[expr.Get()];
+        if (!clone) {
+            clone = Clone(expr);
+        }
+        return clone;
+    }
+
+private:
+    TExprPtr Clone(const TExprPtr& expr);
+
+    std::unordered_map<const TExpr*, TExprPtr> Clones_;
+};
+
+// The children are cloned by TCloner::CloneExpr, through the memo.
+TExprPtr TCloner::Clone(const TExprPtr& expr) {
     TExprPtr result;
     if (auto ident = TMaybeNode<TIdentExpr>(expr)) {
         result = NQumir::MakeIntrusive<TIdentExpr>(
@@ -140,6 +165,12 @@ TExprPtr CloneExpr(const TExprPtr& expr) {
     }
     result->Type = expr->Type;
     return result;
+}
+
+} // namespace
+
+TExprPtr CloneExpr(const TExprPtr& expr) {
+    return TCloner().CloneExpr(expr);
 }
 
 } // namespace NQdb

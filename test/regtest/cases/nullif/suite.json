@@ -8,6 +8,8 @@
   "cases": {
     "column.sql": {"order": "ordered"},
     "expression.sql": {"order": "ordered"},
-    "null_argument.sql": {"order": "ordered"}
+    "null_argument.sql": {"order": "ordered"},
+    "between.sql": {"order": "ordered"},
+    "union_swapped_columns.sql": {"order": "ordered"}
   }
 }

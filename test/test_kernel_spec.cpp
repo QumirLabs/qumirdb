@@ -4,15 +4,20 @@
 #include <qdb/kernel/builder.h>
 #include <qdb/kernel/column_value.h>
 #include <qdb/kernel/spec.h>
+#include <qdb/plan/clone_expr.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
 
 #include <qumir/parser/ast.h>
+#include <qumir/parser/core/lexer.h>
+#include <qumir/parser/core/parser.h>
 #include <qumir/parser/core/printer.h>
 #include <qumir/parser/type.h>
 
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 #include "test_types.h"
@@ -379,6 +384,74 @@ TEST(KernelSpec, FixedValueWidthIsTheByteWidthOfOneValue) {
     // Nullability does not change the width.
     EXPECT_EQ(width(MakeNullableType(TestTypes(), TestTypes().MakeFloat(TFloatType::F32))), 4);
     EXPECT_EQ(width(MakeNullableType(TestTypes(), TestTypes().MakeFloat())), 8);
+}
+
+namespace {
+
+NQumir::NAst::TExprPtr ParseOz(const std::string& source) {
+    std::istringstream input(source);
+    NQumir::NAst::NCore::TTokenStream tokens(input);
+    NQumir::NAst::NCore::TParser parser(TestTypes());
+    auto parsed = parser.Parse(tokens);
+    if (!parsed) {
+        throw std::runtime_error(parsed.error().ToString());
+    }
+    return std::move(*parsed);
+}
+
+void ReplaceIdent(NQumir::NAst::TExprPtr& node, const std::string& name, const NQumir::NAst::TExprPtr& shared) {
+    if (auto ident = NQumir::NAst::TMaybeNode<NQumir::NAst::TIdentExpr>(node); ident && ident.Cast()->Name == name) {
+        node = shared;
+        return;
+    }
+    for (auto& child : node->MutableChildren()) {
+        if (child) {
+            ReplaceIdent(child, name, shared);
+        }
+    }
+}
+
+// `source` with every identifier `name` replaced by the one node `shared`.
+NQumir::NAst::TExprPtr Share(
+    const std::string& source,
+    const std::string& name,
+    const NQumir::NAst::TExprPtr& shared)
+{
+    auto expr = ParseOz(source);
+    ReplaceIdent(expr, name, shared);
+    return expr;
+}
+
+bool ReachesNodeTwice(const NQumir::NAst::TExprPtr& expr, std::unordered_set<const NQumir::NAst::TExpr*>& seen) {
+    if (!seen.insert(expr.Get()).second) {
+        return true;
+    }
+    for (const auto& child : expr->Children()) {
+        if (child && ReachesNodeTwice(child, seen)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether a node is reachable from `expr` along two paths.
+bool HasSharedNode(const NQumir::NAst::TExprPtr& expr) {
+    std::unordered_set<const NQumir::NAst::TExpr*> seen;
+    return ReachesNodeTwice(expr, seen);
+}
+
+} // namespace
+
+TEST(CloneExpr, KeepsTheStructure) {
+    using namespace NQumir::NAst;
+    auto between = Share("(&& (>= x 30) (<= x 60))", "x", ParseOz("(* b 2)"));
+    auto cloned = CloneExpr(between);
+    auto clone = TMaybeNode<TBinaryExpr>(cloned).Cast();
+    const auto& operand = TMaybeNode<TBinaryExpr>(clone->Left()).Cast()->Left();
+    EXPECT_EQ(operand, TMaybeNode<TBinaryExpr>(clone->Right()).Cast()->Left());
+    EXPECT_NE(operand, TMaybeNode<TBinaryExpr>(TMaybeNode<TBinaryExpr>(between).Cast()->Left()).Cast()->Left());
+    // Equal subtrees that are separate nodes stay separate.
+    EXPECT_FALSE(HasSharedNode(CloneExpr(ParseOz("(&& (>= (* b 2) 30) (<= (* b 2) 60))"))));
 }
 
 int main(int argc, char** argv) {

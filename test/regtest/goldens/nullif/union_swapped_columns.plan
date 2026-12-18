@@ -1,0 +1,12 @@
+sort [a asc, b asc]
+└─ project (a, b)
+   └─ project (v.a, v.b)
+      └─ union-all
+         ├─ project (a, b)
+         │  └─ project (a, b)
+         │     └─ filter (&& (<= 1 (if (call qdb_is_true (== (* |t.a| 2) |t.b|)) (call qdb_sql_null) (* |t.a| 2))) (<= (if (call qdb_is_true (== (* |t.a| 2) |t.b|)) (call qdb_sql_null) (* |t.a| 2)) 50))
+         │        └─ source t AS t row-groups (&& (<= 1 (if (call qdb_is_true (== (* |t.a| 2) |t.b|)) (call qdb_sql_null) (* |t.a| 2))) (<= (if (call qdb_is_true (== (* |t.a| 2) |t.b|)) (call qdb_sql_null) (* |t.a| 2)) 50))
+         └─ project (b, a)
+            └─ project (b, a)
+               └─ filter (&& (<= 1 (if (call qdb_is_true (== (* |t_1.b| 2) |t_1.a|)) (call qdb_sql_null) (* |t_1.b| 2))) (<= (if (call qdb_is_true (== (* |t_1.b| 2) |t_1.a|)) (call qdb_sql_null) (* |t_1.b| 2)) 50))
+                  └─ source t AS t_1 row-groups (&& (<= 1 (if (call qdb_is_true (== (* |t_1.b| 2) |t_1.a|)) (call qdb_sql_null) (* |t_1.b| 2))) (<= (if (call qdb_is_true (== (* |t_1.b| 2) |t_1.a|)) (call qdb_sql_null) (* |t_1.b| 2)) 50))
