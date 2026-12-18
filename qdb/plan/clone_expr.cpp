@@ -6,7 +6,6 @@
 
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -20,21 +19,20 @@ namespace {
 class TCloner {
 public:
     TExprPtr CloneExpr(const TExprPtr& expr) {
-        // Only a node with more than one owner can be reached again.
-        if (expr->Count == 1) {
+        auto* clone = Clones_.Result(expr);
+        if (!clone) {
             return Clone(expr);
         }
-        auto& clone = Clones_[expr.Get()];
-        if (!clone) {
-            clone = Clone(expr);
+        if (!*clone) {
+            *clone = Clone(expr);
         }
-        return clone;
+        return *clone;
     }
 
 private:
     TExprPtr Clone(const TExprPtr& expr);
 
-    std::unordered_map<const TExpr*, TExprPtr> Clones_;
+    TSharedNodes Clones_;
 };
 
 // The children are cloned by TCloner::CloneExpr, through the memo.
@@ -171,6 +169,14 @@ TExprPtr TCloner::Clone(const TExprPtr& expr) {
 
 TExprPtr CloneExpr(const TExprPtr& expr) {
     return TCloner().CloneExpr(expr);
+}
+
+TExprPtr* TSharedNodes::Result(const TExprPtr& node) {
+    // Only a node with more than one owner can be reached again.
+    if (node->Count == 1) {
+        return nullptr;
+    }
+    return &Results_.try_emplace(node.Get(), node, TExprPtr()).first->second.second;
 }
 
 } // namespace NQdb

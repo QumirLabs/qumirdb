@@ -20,6 +20,7 @@
     "alias_shadowed.sql": {"order": "ordered"},
     "alias_aggregated_scope.sql": {"order": "ordered"},
     "alias_subquery.sql": {"order": "ordered"},
+    "alias_shared_operand.sql": {"order": "ordered"},
     "empty.sql": {
       "tables": {"t": "empty"},
       "order": "ordered"

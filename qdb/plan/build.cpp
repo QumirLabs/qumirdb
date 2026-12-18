@@ -653,51 +653,68 @@ public:
     // Rewrites the column references of `expression` to physical columns, in
     // place. A name no input has is an error unless `fallback` resolves it.
     std::expected<void, TError> Bind(NAst::TExprPtr& expression, const TFallback& fallback = {}) const {
-        // The parser shares subtrees, e.g. the operand of BETWEEN or of a simple
-        // CASE; each binds once.
-        std::unordered_set<const NAst::TExpr*> visited;
-        auto bind = [&](const auto& self, NAst::TExprPtr& node) -> std::expected<void, TError> {
-            if (!node || !visited.insert(node.Get()).second) {
-                return {};
-            }
-            if (auto ident = NAst::TMaybeNode<NAst::TIdentExpr>(node)) {
-                const auto name = ident.Cast()->Name;
-                // count(*) takes a synthetic `*` argument.
-                if (name == "*") {
-                    return {};
-                }
-                auto resolved = Resolve(node);
-                if (resolved && !*resolved && fallback) {
-                    resolved = fallback(node);
-                }
-                if (!resolved) {
-                    return std::unexpected(resolved.error());
-                }
-                if (!*resolved) {
-                    return std::unexpected(TError(node->Location, "unknown input column: " + name));
-                }
-                return {};
-            }
-            // A call's callee names a function, not a column.
-            if (auto call = NAst::TMaybeNode<NAst::TCallExpr>(node)) {
-                for (auto& argument : call.Cast()->Args()) {
-                    if (auto bound = self(self, argument); !bound) {
-                        return bound;
-                    }
-                }
-                return {};
-            }
-            for (auto& child : node->MutableChildren()) {
-                if (auto bound = self(self, child); !bound) {
-                    return bound;
-                }
-            }
-            return {};
-        };
-        return bind(bind, expression);
+        TSharedNodes bound;
+        return BindOnce(expression, fallback, bound);
     }
 
 private:
+    // The parser shares subtrees, e.g. the operand of BETWEEN or of a simple CASE.
+    // Each binds once, and its other slots get what the first got: the fallback may
+    // replace a reference with another node.
+    std::expected<void, TError> BindOnce(NAst::TExprPtr& node, const TFallback& fallback, TSharedNodes& bound) const {
+        if (!node) {
+            return {};
+        }
+        auto* result = bound.Result(node);
+        if (result && *result) {
+            node = *result;
+            return {};
+        }
+        if (auto ok = BindNode(node, fallback, bound); !ok) {
+            return ok;
+        }
+        if (result) {
+            *result = node;
+        }
+        return {};
+    }
+
+    std::expected<void, TError> BindNode(NAst::TExprPtr& node, const TFallback& fallback, TSharedNodes& bound) const {
+        if (auto ident = NAst::TMaybeNode<NAst::TIdentExpr>(node)) {
+            const auto name = ident.Cast()->Name;
+            // count(*) takes a synthetic `*` argument.
+            if (name == "*") {
+                return {};
+            }
+            auto resolved = Resolve(node);
+            if (resolved && !*resolved && fallback) {
+                resolved = fallback(node);
+            }
+            if (!resolved) {
+                return std::unexpected(resolved.error());
+            }
+            if (!*resolved) {
+                return std::unexpected(TError(node->Location, "unknown input column: " + name));
+            }
+            return {};
+        }
+        // A call's callee names a function, not a column.
+        if (auto call = NAst::TMaybeNode<NAst::TCallExpr>(node)) {
+            for (auto& argument : call.Cast()->Args()) {
+                if (auto result = BindOnce(argument, fallback, bound); !result) {
+                    return result;
+                }
+            }
+            return {};
+        }
+        for (auto& child : node->MutableChildren()) {
+            if (auto result = BindOnce(child, fallback, bound); !result) {
+                return result;
+            }
+        }
+        return {};
+    }
+
     void Add(const std::string& name, const std::string& column) {
         if (auto [it, inserted] = Columns_.emplace(name, column); !inserted) {
             it->second.reset();

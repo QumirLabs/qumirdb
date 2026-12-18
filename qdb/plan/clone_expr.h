@@ -2,6 +2,9 @@
 
 #include <qumir/parser/ast.h>
 
+#include <unordered_map>
+#include <utility>
+
 namespace NQdb {
 
 // Deep-clones an expression (every node freshly allocated). Passes such as
@@ -10,5 +13,19 @@ namespace NQdb {
 // independent. A node shared within the expression, like the operand of BETWEEN,
 // stays one node in the clone. Throws NQumir::TError on an unsupported node type.
 NQumir::NAst::TExprPtr CloneExpr(const NQumir::NAst::TExprPtr& expr);
+
+// The clone or rewrite of each node an expression shares, like the operand of BETWEEN,
+// made once by a walk over it, so that every slot of the node gets the same result.
+class TSharedNodes {
+public:
+    // Where the result for `node` goes, empty on its first visit and valid while more
+    // nodes are added. Null for a node with one owner, which no other slot can reach.
+    NQumir::NAst::TExprPtr* Result(const NQumir::NAst::TExprPtr& node);
+
+private:
+    // The key node is held so its address stays unique.
+    std::unordered_map<const NQumir::NAst::TExpr*,
+        std::pair<NQumir::NAst::TExprPtr, NQumir::NAst::TExprPtr>> Results_;
+};
 
 } // namespace NQdb
