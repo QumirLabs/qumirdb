@@ -137,9 +137,10 @@ TSealedTaskGraph ApplySplit(TLoweredPlan& lowered, TSplitPlan&& plan);
 std::vector<TGraphSpec> ExtractFragmentSpecs(const TLoweredPlan& lowered);
 
 // Attach a terminal sink that writes every output rowset to `sink`, then run the
-// graph on the configured scheduler, whose workers come from `workers`.
+// graph on the configured scheduler, whose workers come from `workers`. The caller
+// keeps `lowered`: freeing its compiled kernels is not part of the run.
 std::expected<void, NQumir::TError> RunPlanIntoSink(
-    TLoweredPlan lowered,
+    TLoweredPlan& lowered,
     ISink& sink,
     TSettings settings,
     TWorkerPool& workers,

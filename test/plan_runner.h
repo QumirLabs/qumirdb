@@ -110,7 +110,7 @@ inline std::unique_ptr<TTestRuntime> RunPlan(
 
     NTestDetail::TCollectingSink sink;
     if (auto run = NScheduler::RunPlanIntoSink(
-            std::move(lowered), sink, settings, TestWorkerPool(), nullptr); !run) {
+            lowered, sink, settings, TestWorkerPool(), nullptr); !run) {
         throw std::runtime_error(run.error().what());
     }
     if (timings) {
