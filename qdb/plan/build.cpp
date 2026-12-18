@@ -653,38 +653,33 @@ public:
     // Rewrites the column references of `expression` to physical columns, in
     // place. A name no input has is an error unless `fallback` resolves it.
     std::expected<void, TError> Bind(NAst::TExprPtr& expression, const TFallback& fallback = {}) const {
-        TBound bound;
+        TSharedNodes bound;
         return BindOnce(expression, fallback, bound);
     }
 
 private:
-    // The node each shared node was bound to; the key node is held so its address stays unique.
-    using TBound = std::unordered_map<const NAst::TExpr*, std::pair<NAst::TExprPtr, NAst::TExprPtr>>;
-
     // The parser shares subtrees, e.g. the operand of BETWEEN or of a simple CASE.
     // Each binds once, and its other slots get what the first got: the fallback may
     // replace a reference with another node.
-    std::expected<void, TError> BindOnce(NAst::TExprPtr& node, const TFallback& fallback, TBound& bound) const {
+    std::expected<void, TError> BindOnce(NAst::TExprPtr& node, const TFallback& fallback, TSharedNodes& bound) const {
         if (!node) {
             return {};
         }
-        if (auto done = bound.find(node.Get()); done != bound.end()) {
-            node = done->second.second;
+        auto* result = bound.Result(node);
+        if (result && *result) {
+            node = *result;
             return {};
         }
-        // Only a node with more than one owner can be reached again.
-        const bool shared = node->Count > 1;
-        const auto source = node;
-        if (auto result = BindNode(node, fallback, bound); !result) {
-            return result;
+        if (auto ok = BindNode(node, fallback, bound); !ok) {
+            return ok;
         }
-        if (shared) {
-            bound.emplace(source.Get(), std::pair{source, node});
+        if (result) {
+            *result = node;
         }
         return {};
     }
 
-    std::expected<void, TError> BindNode(NAst::TExprPtr& node, const TFallback& fallback, TBound& bound) const {
+    std::expected<void, TError> BindNode(NAst::TExprPtr& node, const TFallback& fallback, TSharedNodes& bound) const {
         if (auto ident = NAst::TMaybeNode<NAst::TIdentExpr>(node)) {
             const auto name = ident.Cast()->Name;
             // count(*) takes a synthetic `*` argument.
