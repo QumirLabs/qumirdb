@@ -241,6 +241,7 @@
     | "CAST" "(" <expr> "AS" <type_name> ")"
     | "EXISTS" "(" <select_stmt> ")"
     | "GROUPING" "(" <expr> ")"
+    | "NULLIF" "(" <expr> "," <expr> ")"
     | "(" <expr> ")"
     | "(" <select_stmt> ")"
 
@@ -2165,6 +2166,36 @@ TAstExprTask primary_expr(TParserContext& ctx) {
         }
     }
 
+    // NULLIF is lexed as an identifier: it must be taken before the generic function call.
+    if (IsWord(token, "NULLIF")) {
+        auto next = ctx.Stream.Next();
+        if (!IsOp(next, '(')) {
+            co_return Error(next, "'(' expected");
+        }
+
+        auto left = co_await expr(ctx);
+
+        next = ctx.Stream.Next();
+        if (!IsOp(next, ',')) {
+            co_return Error(next, "',' expected");
+        }
+
+        auto right = co_await expr(ctx);
+
+        next = ctx.Stream.Next();
+        if (!IsOp(next, ')')) {
+            co_return Error(next, "')' expected");
+        }
+
+        // if left == right then NULL else left. left is shared by the condition and the
+        // else branch, like the operand of a simple CASE. `left == right` is
+        // Nullable[bool] when either side is nullable; qdb_is_true makes a NULL
+        // comparison false (the result is then left), as in CASE.
+        auto null = call(loc, "qdb_sql_null", {});
+        auto cond = call(loc, "qdb_is_true", {binary(loc, "=="_op, left, right)});
+        co_return NQumir::MakeIntrusive<NQumir::NAst::TIfExpr>(loc, std::move(cond), std::move(null), std::move(left));
+    }
+
     if (token.Type == TToken::Identifier) {
         ctx.Stream.Unget(token);
         co_return co_await function_call(ctx);
@@ -2394,6 +2425,8 @@ TAstExprTask case_expr(TParserContext& ctx) {
         operand = co_await expr(ctx);
         token = ctx.Stream.Next();
     }
+    // The operand is shared by every WHEN comparison: the planner binds a shared subtree
+    // once (see TNameScope::Bind), so it stays a plain subtree rather than a local var.
 
     while (IsKeyword(token, "WHEN")) {
         auto cond = co_await expr(ctx);

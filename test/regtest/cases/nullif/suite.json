@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "fixtures": {
+    "t": {"json": "tables/t.json"}
+  },
+  "tables": {"t": "t"},
+  "variants": ["single", "threaded"],
+  "cases": {
+    "column.sql": {"order": "ordered"},
+    "expression.sql": {"order": "ordered"},
+    "null_argument.sql": {"order": "ordered"}
+  }
+}
