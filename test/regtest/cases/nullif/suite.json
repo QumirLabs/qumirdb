@@ -4,7 +4,7 @@
     "t": {"json": "tables/t.json"}
   },
   "tables": {"t": "t"},
-  "variants": ["single", "threaded"],
+  "variants": ["single", "threaded", "js"],
   "cases": {
     "column.sql": {"order": "ordered"},
     "expression.sql": {"order": "ordered"},

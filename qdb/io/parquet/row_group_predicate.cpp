@@ -2,6 +2,7 @@
 
 #include <qdb/kernel/annotate_type.h>
 #include <qdb/kernel/vm_function.h>
+#include <qdb/plan/clone_expr.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
@@ -708,8 +709,7 @@ std::unique_ptr<TRowGroupPredicateEvaluator> TRowGroupPredicateEvaluator::Compil
             }
         };
         TPredicateLowerer lowerer(types, schema, sourceAlias);
-        // A tree: the typing below sets the type of a literal from its sibling.
-        auto typedPredicate = NQumir::NAst::DeepCloneExpr(predicate);
+        auto typedPredicate = CloneExpr(predicate);
         std::vector<std::pair<std::string, TTypePtr>> fields;
         fields.reserve(schema.Columns.size() * (sourceAlias.empty() ? 1 : 2));
         for (const auto& column : schema.Columns) {
