@@ -1,0 +1,7 @@
+sort [id asc]
+└─ project (id, c)
+   └─ join left
+      ├─ source t AS t
+      └─ project (__scalar_0__)
+         └─ aggregate aggs=[max_0=max]
+            └─ source u AS u

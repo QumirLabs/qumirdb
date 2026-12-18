@@ -1,0 +1,4 @@
+sort [id asc]
+└─ project (id)
+   └─ filter (! (call qdb_between (+ |t.b| 0) 15 35))
+      └─ source t AS t row-groups (! (call qdb_between (+ |t.b| 0) 15 35))

@@ -1,3 +1,1 @@
-(rel project
-  (rel source "t" "t")
-  (s (if (call qdb_is_true (== (+ |t.a| |t.b|) 10)) 1 (if (call qdb_is_true (== (+ |t.a| |t.b|) 20)) 2 0))))
+(rel project (rel source "t" "t") (s (call qdb_case (+ |t.a| |t.b|) 10 1 20 2 0)))

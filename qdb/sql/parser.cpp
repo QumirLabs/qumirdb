@@ -633,6 +633,15 @@ NQumir::NAst::TExprPtr list(TLocation loc, std::vector<NQumir::NAst::TExprPtr> i
     return NQumir::MakeIntrusive<NQumir::NAst::TBlockExpr>(loc, std::move(items));
 }
 
+// A column or a literal: reading it again costs nothing, so BETWEEN and a simple CASE
+// repeat it in their comparisons. Any other operand is kept in one place, as an
+// argument of qdb_between / qdb_case, which kernel type expansion evaluates once.
+bool IsTrivialOperand(const NQumir::NAst::TExprPtr& expr) {
+    return NQumir::NAst::TMaybeNode<NQumir::NAst::TIdentExpr>(expr)
+        || NQumir::NAst::TMaybeNode<NQumir::NAst::TNumberExpr>(expr)
+        || NQumir::NAst::TMaybeNode<NQumir::NAst::TStringLiteralExpr>(expr);
+}
+
 NQumir::NAst::TExprPtr BuildInListPredicate(
     TLocation loc,
     NQumir::NAst::TExprPtr lhs,
@@ -1811,10 +1820,14 @@ TAstExprTask comparison_expr(TParserContext& ctx) {
             co_return Error(next, "`AND' expected");
         }
         auto right = co_await concat_expr(ctx);
-        // left <= ret && ret <= right
-        ret = binary(loc, "&&"_op,
-            binary(loc, "<="_op, left, ret),
-            binary(loc, "<="_op, ret, right));
+        if (IsTrivialOperand(ret)) {
+            // left <= ret && ret <= right
+            ret = binary(loc, "&&"_op,
+                binary(loc, "<="_op, left, ret),
+                binary(loc, "<="_op, ret, right));
+        } else {
+            ret = call(loc, "qdb_between", {std::move(ret), std::move(left), std::move(right)});
+        }
     } else if (IsKeyword(opToken, "LIKE")) {
         ret = call(loc, "qdb_string_view_sql_like",
             {ret, co_await concat_expr(ctx)});
@@ -2187,13 +2200,8 @@ TAstExprTask primary_expr(TParserContext& ctx) {
             co_return Error(next, "')' expected");
         }
 
-        // if left == right then NULL else left. left is shared by the condition and the
-        // else branch, like the operand of a simple CASE. `left == right` is
-        // Nullable[bool] when either side is nullable; qdb_is_true makes a NULL
-        // comparison false (the result is then left), as in CASE.
-        auto null = call(loc, "qdb_sql_null", {});
-        auto cond = call(loc, "qdb_is_true", {binary(loc, "=="_op, left, right)});
-        co_return NQumir::MakeIntrusive<NQumir::NAst::TIfExpr>(loc, std::move(cond), std::move(null), std::move(left));
+        // Kept as a call until kernel type expansion, which evaluates both arguments once.
+        co_return call(loc, "nullif", {std::move(left), std::move(right)});
     }
 
     if (token.Type == TToken::Identifier) {
@@ -2425,12 +2433,14 @@ TAstExprTask case_expr(TParserContext& ctx) {
         operand = co_await expr(ctx);
         token = ctx.Stream.Next();
     }
-    // The operand is shared by every WHEN comparison: the planner binds a shared subtree
-    // once (see TNameScope::Bind), so it stays a plain subtree rather than a local var.
+    // A computed operand is kept in one place, as the first argument of qdb_case; any
+    // other operand is the shared subtree of the WHEN comparisons (the planner binds a
+    // shared subtree once, see TNameScope::Bind).
+    const bool keepOperand = operand && !IsTrivialOperand(operand);
 
     while (IsKeyword(token, "WHEN")) {
         auto cond = co_await expr(ctx);
-        if (operand) {
+        if (operand && !keepOperand) {
             cond = binary(token.Location, "=="_op, operand, cond);
         }
 
@@ -2452,7 +2462,8 @@ TAstExprTask case_expr(TParserContext& ctx) {
     }
 
     NQumir::NAst::TExprPtr ret = nullptr;
-    if (IsKeyword(token, "ELSE")) {
+    const bool hasElse = IsKeyword(token, "ELSE");
+    if (hasElse) {
         ret = co_await expr(ctx);
         // The ELSE result is the last link of the chain.
         if (!chain.Extend()) {
@@ -2465,6 +2476,21 @@ TAstExprTask case_expr(TParserContext& ctx) {
 
     if (!IsKeyword(token, "END")) {
         co_return Error(token, "`END' expected");
+    }
+
+    if (keepOperand) {
+        // qdb_case(operand, when, then, ..., [else]): the ELSE is present when the
+        // argument count is even.
+        std::vector<NQumir::NAst::TExprPtr> args;
+        args.push_back(std::move(operand));
+        for (auto& [when, then] : branches) {
+            args.push_back(std::move(when));
+            args.push_back(std::move(then));
+        }
+        if (hasElse) {
+            args.push_back(std::move(ret));
+        }
+        co_return call(loc, "qdb_case", std::move(args));
     }
 
     for (auto it = branches.rbegin(); it != branches.rend(); ++it) {

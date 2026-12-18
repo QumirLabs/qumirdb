@@ -2,7 +2,7 @@
   (select
     (select-list
       (item as s
-        (if (call qdb_is_true (== (+ a b) 10)) 1 (if (call qdb_is_true (== (+ a b) 20)) 2 0))
+        (call qdb_case (+ a b) 10 1 20 2 0)
       )
     )
     (from

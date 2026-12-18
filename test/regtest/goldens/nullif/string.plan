@@ -1,0 +1,3 @@
+sort [id asc]
+└─ project (id, c)
+   └─ source names AS names

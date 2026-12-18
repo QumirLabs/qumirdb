@@ -606,7 +606,8 @@ TTypePtr UntypedNullValueType(NQumir::NAst::TTypeFactory& types) {
 // concat, greatest, least) must be added here, or the pass will drop rows.
 bool IsExcludedCall(const std::string& name) {
     return name == "qdb_is_null" || name == "qdb_is_true" ||
-           name == "coalesce" || name == "nullif" || name == "nvl" || name == "ifnull";
+           name == "coalesce" || name == "nullif" || name == "nvl" || name == "ifnull" ||
+           name == "qdb_case";
 }
 
 // SQL string functions that produce new bytes: `strcat` (the parser's `a || b`),
@@ -1119,6 +1120,37 @@ EOperandClass OperandClass(const TTypePtr& value) {
 // (i32 then, i64 else -> i64), otherwise assume the branches already agree. The branch
 // expressions, when given, tell an integer literal beside a decimal (IntegerDecimalSpec)
 // and a value REAL absorbs (AbsorbedByReal, which sees CASE chains with the schema).
+// qdb_between(x, lo, hi) and qdb_case(x, when, then, ..., [else]) keep the operand that
+// is neither a column nor a literal in one place, so that it is evaluated once. These
+// build the comparisons they stand for around `operand`, as the SQL spells them.
+TExprPtr BetweenTree(const TExprPtr& operand, const TCallExpr& call) {
+    const auto& args = call.Args();
+    if (args.size() != 3) {
+        throw NQumir::TError(call.Location, "qdb_between expects three arguments");
+    }
+    return Bin("&&", Bin("<=", args[1], operand, call.Location),
+        Bin("<=", operand, args[2], call.Location), call.Location);
+}
+
+TExprPtr CaseTree(const TExprPtr& operand, const TCallExpr& call) {
+    const auto& args = call.Args();
+    const TLocation loc = call.Location;
+    // The operand, then WHEN/THEN pairs, then an optional ELSE.
+    if (args.size() < 3) {
+        throw NQumir::TError(loc, "qdb_case expects an operand and at least one WHEN");
+    }
+    const bool hasElse = args.size() % 2 == 0;
+    const size_t branches = (args.size() - 1 - (hasElse ? 1 : 0)) / 2;
+    TExprPtr result = hasElse ? args.back() : MakeNull(loc);
+    for (size_t i = branches; i-- > 0;) {
+        // A WHEN condition may be Nullable[bool]; qdb_is_true makes NULL not TRUE.
+        auto condition = NQumir::MakeIntrusive<TCallExpr>(loc, Ident("qdb_is_true", loc),
+            std::vector<TExprPtr>{Bin("==", operand, args[1 + 2 * i], loc)});
+        result = NQumir::MakeIntrusive<TIfExpr>(loc, condition, args[2 + 2 * i], result);
+    }
+    return result;
+}
+
 TTypePtr UnifyBranchTypes(
     NQumir::NAst::TTypeFactory& types,
     const TAnnotationContext& context,
@@ -1466,6 +1498,21 @@ TTypePtr InferType(
             if (!v) return nullptr;
             return allNullable
                 ? MakeNullableType(types, v) : v;
+        }
+        if (name == "qdb_between" || name == "qdb_case") {
+            // Typed as the comparisons it stands for.
+            auto tree = name == "qdb_between"
+                ? BetweenTree(node->Args().front(), *node)
+                : CaseTree(node->Args().front(), *node);
+            return InferType(types, context, tree, schema);
+        }
+        if (name == "nullif") {
+            if (at.size() != 2) {
+                throw NQumir::TError(node->Location, "nullif expects two arguments");
+            }
+            CheckComparable(types, context, "=="_op, node->Args()[0], node->Args()[1], at[0], at[1]);
+            // The first argument or NULL: the type of the first argument, nullable.
+            return at[0] ? MakeNullableType(types, ValueType(at[0])) : nullptr;
         }
         if (name == "qdb_in_list") {
             for (size_t i = 1; i < at.size(); ++i) {
@@ -2173,6 +2220,100 @@ std::pair<TExprPtr, TTypePtr> ExpandCoalesce(
         resultNullable ? MakeNullableType(types, T) : T};
 }
 
+bool InvolvesReal(NQumir::NAst::TTypeFactory& types, const TExprPtr& e, const TStructType& inputType);
+void CoerceRealOperands(
+    NQumir::NAst::TTypeFactory& types,
+    const TAnnotationContext& context,
+    TExprPtr& e,
+    const TStructType& inputType);
+
+// qdb_between(x, lo, hi) and qdb_case(x, ...): `x` is expanded once and bound to a temp;
+// the comparisons they stand for (BetweenTree, CaseTree) read the temp by name and are
+// expanded as the SQL spells them, so the operand is evaluated once however many WHEN
+// branches compare it. The temp is typed like a column: it is added to the schema the
+// comparisons are expanded against.
+std::pair<TExprPtr, TTypePtr> ExpandOperandForm(
+    NQumir::NAst::TTypeFactory& types,
+    const TAnnotationContext& context,
+    const TCallExpr& node,
+    const TStructType& inputType,
+    uint64_t& counter)
+{
+    const TLocation loc = node.Location;
+    const auto& callee = TMaybeNode<TIdentExpr>(node.Callee()).Cast()->Name;
+    const auto tree = [&](const TExprPtr& operand) {
+        return callee == "qdb_between" ? BetweenTree(operand, node) : CaseTree(operand, node);
+    };
+    TExprPtr operand = node.Args().front();
+    TTypePtr operandType = Expand(types, context, operand, inputType, counter);
+    if (!operandType) {
+        // A bare NULL operand costs nothing to repeat.
+        TExprPtr whole = tree(operand);
+        TTypePtr type = Expand(types, context, whole, inputType, counter);
+        return {whole, type};
+    }
+
+    std::vector<TExprPtr> stmts;
+    TExprPtr ref = BindTemp(operand, stmts, counter, loc);
+    auto fields = inputType.Fields;
+    fields.emplace_back(TMaybeNode<TIdentExpr>(ref).Cast()->Name, operandType);
+    const auto extended = types.MakeStruct(std::move(fields));
+    TExprPtr whole = tree(ref);
+    if (InvolvesReal(types, whole, *extended)) {
+        CoerceRealOperands(types, context, whole, *extended);
+    }
+    TTypePtr type = Expand(types, context, whole, *extended, counter);
+    stmts.push_back(std::move(whole));
+    return {NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts)), type};
+}
+
+// NULLIF(a, b) -> `if (a is valid and b is valid and a == b) null else a`, as
+// Nullable[type of a]. Both arguments are bound to temps, so each is evaluated once.
+// A NULL second argument never matches, a NULL first argument stays NULL.
+std::pair<TExprPtr, TTypePtr> ExpandNullIf(
+    NQumir::NAst::TTypeFactory& types,
+    const TAnnotationContext& context,
+    const TCallExpr& node,
+    const TStructType& inputType,
+    uint64_t& counter)
+{
+    const TLocation loc = node.Location;
+    if (node.Args().size() != 2) {
+        throw NQumir::TError(loc, "nullif expects two arguments");
+    }
+    TExprPtr left = node.Args()[0];
+    TExprPtr right = node.Args()[1];
+    TTypePtr leftType = Expand(types, context, left, inputType, counter);
+    TTypePtr rightType = Expand(types, context, right, inputType, counter);
+    if (!leftType) {
+        return {MakeNull(loc), nullptr}; // NULLIF(NULL, x) is NULL
+    }
+    const TTypePtr value = ValueType(leftType);
+    const TTypePtr nullableValue = MakeNullableType(types, value);
+
+    std::vector<TExprPtr> stmts;
+    TExprPtr leftRef = BindTemp(left, stmts, counter, loc);
+    TExprPtr kept = CoerceBranch(types, leftRef, leftType, /*isNull*/false, value, counter, loc);
+    if (!rightType) {
+        stmts.push_back(std::move(kept));
+        return {NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts)), nullableValue};
+    }
+
+    TExprPtr rightRef = IsNullableType(rightType) ? BindTemp(right, stmts, counter, loc) : right;
+    TExprPtr equal = Bin("==", OpValue(types, leftRef, leftType, loc),
+        OpValue(types, rightRef, rightType, loc), loc);
+    if (IsNullableType(rightType)) {
+        equal = Bin("&&", FieldOf(rightRef, "Valid", loc), std::move(equal), loc);
+    }
+    if (IsNullableType(leftType)) {
+        equal = Bin("&&", FieldOf(leftRef, "Valid", loc), std::move(equal), loc);
+    }
+    stmts.push_back(NQumir::MakeIntrusive<TIfExpr>(loc, std::move(equal),
+        NQumir::MakeIntrusive<TCastExpr>(loc, MakeNull(loc), NullableQ(types, value)),
+        std::move(kept)));
+    return {NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts)), nullableValue};
+}
+
 struct TLikeFastPath {
     const char* Func;
     std::string Literal;
@@ -2410,6 +2551,16 @@ TTypePtr Expand(
         }
         if (name == "coalesce") {
             auto [expr, type] = ExpandCoalesce(types, context, *node, inputType, counter);
+            e = expr;
+            return type;
+        }
+        if (name == "qdb_between" || name == "qdb_case") {
+            auto [expr, type] = ExpandOperandForm(types, context, *node, inputType, counter);
+            e = expr;
+            return type;
+        }
+        if (name == "nullif") {
+            auto [expr, type] = ExpandNullIf(types, context, *node, inputType, counter);
             e = expr;
             return type;
         }
@@ -3114,7 +3265,8 @@ bool ContainsMustExpandCall(
     if (auto call = TMaybeNode<TCallExpr>(e)) {
         if (auto id = TMaybeNode<TIdentExpr>(call.Cast()->Callee())) {
             const std::string& name = id.Cast()->Name;
-            if (name == "coalesce" || name == "qdb_in_list" || ArenaStringFunction(name) ||
+            if (name == "coalesce" || name == "nullif" || name == "qdb_between" || name == "qdb_case" ||
+                name == "qdb_in_list" || ArenaStringFunction(name) ||
                 name == "qdb_string_view_sql_like")
             {
                 return true;
@@ -3569,7 +3721,8 @@ bool IsNullStrictCallArgument(const std::string& name, size_t index) {
     if (IsExcludedCall(name)) {
         return false;
     }
-    return name != "qdb_in_list" || index == 0;
+    // The operand of IN and BETWEEN is the only one whose NULL makes the result NULL.
+    return (name != "qdb_in_list" && name != "qdb_between") || index == 0;
 }
 
 std::pair<TExprPtr, TTypePtr> ExpandKernelExpr(NQumir::NAst::TTypeFactory& types, const TExprPtr& expr,

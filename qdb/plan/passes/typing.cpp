@@ -846,6 +846,31 @@ void CoerceStringLiterals(
         return;
     }
     auto callee = TMaybeNode<TIdentExpr>(call.Cast()->Callee());
+    if (callee && callee.Cast()->Name == "qdb_between") {
+        auto args = call.Cast()->Args();
+        if (args.size() == 3) {
+            CoerceQuotedLiteral(types, args[1], args[0], schema, context);
+            CoerceQuotedLiteral(types, args[2], args[0], schema, context);
+        }
+        return;
+    }
+    if (callee && callee.Cast()->Name == "qdb_case") {
+        // The operand, then WHEN/THEN pairs, then an optional ELSE.
+        auto args = call.Cast()->Args();
+        const size_t branches = args.empty() ? 0 : (args.size() - 1) / 2;
+        for (size_t i = 0; i < branches; ++i) {
+            CoerceQuotedLiteral(types, args[1 + 2 * i], args[0], schema, context);
+        }
+        return;
+    }
+    if (callee && callee.Cast()->Name == "nullif") {
+        auto args = call.Cast()->Args();
+        if (args.size() == 2) {
+            CoerceQuotedLiteral(types, args[0], args[1], schema, context);
+            CoerceQuotedLiteral(types, args[1], args[0], schema, context);
+        }
+        return;
+    }
     if (callee && callee.Cast()->Name == "qdb_in_list") {
         auto args = call.Cast()->Args();
         for (size_t i = 1; i < args.size(); ++i) {

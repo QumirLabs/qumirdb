@@ -1,0 +1,1 @@
+SELECT id, (SELECT max(x) FROM u) BETWEEN b - 10 AND 5 AS c FROM t ORDER BY id;
