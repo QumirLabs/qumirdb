@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "fixtures": {
+    "z": {"json": "tables/z.json"}
+  },
+  "tables": {"z": "z"},
+  "variants": ["single", "threaded", "js"],
+  "execute": ["llvm", "vm"],
+  "cases": {
+    "between_null_bound.sql": {"expect_error": true, "execute": true},
+    "nullif_null_argument.sql": {"expect_error": true, "execute": true},
+    "case_null_comparand.sql": {"expect_error": true, "execute": true},
+    "operand_before_bounds.sql": {"expect_error": true, "execute": true},
+    "folded_comparands.sql": {"order": "ordered"},
+    "guarded.sql": {"order": "ordered"},
+    "nested_nullif.sql": {"order": "ordered"},
+    "evaluated_once.sql": {"variants": ["single"], "execute": true}
+  }
+}

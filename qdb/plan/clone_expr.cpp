@@ -171,6 +171,15 @@ TExprPtr CloneExpr(const TExprPtr& expr) {
     return TCloner().CloneExpr(expr);
 }
 
+std::vector<TExprPtr> CloneExprs(const std::vector<TExprPtr>& exprs) {
+    TCloner cloner;
+    std::vector<TExprPtr> result;
+    for (const auto& expr : exprs) {
+        result.push_back(cloner.CloneExpr(expr));
+    }
+    return result;
+}
+
 TExprPtr* TSharedNodes::Result(const TExprPtr& node) {
     // Only a node with more than one owner can be reached again.
     if (node->Count == 1) {

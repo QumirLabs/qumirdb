@@ -1,0 +1,4 @@
+sort [id asc]
+└─ project (id)
+   └─ filter (&& (&& (> |z.a| (- 10)) (<= |z.lo| (if (call qdb_is_true (== (call abs |z.a|) 6)) (call qdb_sql_null) (call abs |z.a|)))) (<= (if (call qdb_is_true (== (call abs |z.a|) 6)) (call qdb_sql_null) (call abs |z.a|)) 9))
+      └─ source z AS z row-groups (&& (&& (> |z.a| (- 10)) (<= (if (call qdb_is_true (== (call abs |z.a|) 6)) (call qdb_sql_null) (call abs |z.a|)) 9)) (<= |z.lo| (if (call qdb_is_true (== (call abs |z.a|) 6)) (call qdb_sql_null) (call abs |z.a|))))

@@ -166,10 +166,10 @@ TOperatorKernelSpec BuildFilterKernelSpec(
     std::vector<TDictTable> tables;
     std::vector<NQumir::NAst::TExprPtr> conjuncts;
     FlattenConjuncts(predicate, conjuncts);
+    conjuncts = NKernel::ExpandKernelPredicates(types, conjuncts, inputType, annotation, &tables);
     std::unordered_set<std::string> refs;
     for (auto& conjunct : conjuncts) {
-        conjunct = LowerRegexExpression(types,
-            NKernel::ExpandKernelPredicate(types, conjunct, inputType, annotation, &tables).first,
+        conjunct = LowerRegexExpression(types, conjunct,
             runtimeContext ? &runtimeContext->Regexes : nullptr);
         refs.merge(FindUnboundVars(conjunct));
     }

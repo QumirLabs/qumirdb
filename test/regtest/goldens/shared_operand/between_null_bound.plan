@@ -1,0 +1,4 @@
+sort [id asc]
+└─ project (id)
+   └─ filter (&& (<= |z.lo| (call abs |z.a|)) (<= (call abs |z.a|) 7))
+      └─ source z AS z row-groups (&& (<= (call abs |z.a|) 7) (<= |z.lo| (call abs |z.a|)))

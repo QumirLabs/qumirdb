@@ -173,6 +173,15 @@ std::pair<NQumir::NAst::TExprPtr, NQumir::NAst::TTypePtr> ExpandKernelPredicate(
     const TAnnotationContext& annotation,
     std::vector<TDictTable>* tables = nullptr);
 
+// ExpandKernelPredicate of the conjuncts of one filter. The conjuncts that share a node,
+// like the two halves of BETWEEN, become one, so that the kernel evaluates it once.
+std::vector<NQumir::NAst::TExprPtr> ExpandKernelPredicates(
+    NQumir::NAst::TTypeFactory& types,
+    const std::vector<NQumir::NAst::TExprPtr>& exprs,
+    const NQumir::NAst::TStructType& inputType,
+    const TAnnotationContext& annotation,
+    std::vector<TDictTable>* tables = nullptr);
+
 // ExpandKernelExpr for a projected column or an aggregate argument. Nothing there types
 // an untyped NULL (`SELECT NULL AS x`), so it becomes NULL[INTEGER], the type
 // AnnotateExprType gives the column.
