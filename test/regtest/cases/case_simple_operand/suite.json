@@ -11,6 +11,7 @@
     "nullable_expression_without_else.sql": {"order": "ordered"},
     "nested.sql": {"order": "ordered"},
     "aggregate_operand.sql": {"order": "ordered"},
-    "subquery_operand.sql": {"order": "ordered"}
+    "subquery_operand.sql": {"order": "ordered"},
+    "union_swapped_columns.sql": {"order": "ordered"}
   }
 }

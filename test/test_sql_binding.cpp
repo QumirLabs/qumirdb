@@ -6,6 +6,7 @@
 #include <qdb/catalog/external_module.h>
 #include <qdb/io/parquet/source.h>
 #include <qdb/plan/build.h>
+#include <qdb/plan/clone_expr.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/source.h>
@@ -20,6 +21,9 @@
 #include <gtest/gtest.h>
 
 #include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
 
 using namespace NQdb;
 
@@ -42,6 +46,19 @@ std::expected<TOperatorPtr, NQumir::TError> Build(
     {
         return NQumir::MakeIntrusive<TSourceOperator>(types, Borrow(source), std::string(name));
     });
+}
+
+// The WHERE condition of `SELECT * FROM t WHERE <condition>`, as the parser builds it.
+NQumir::NAst::TExprPtr ParseCondition(const std::string& condition)
+{
+    std::istringstream input("SELECT * FROM t WHERE " + condition);
+    NSql::TTokenStream tokens(input);
+    auto parsed = NSql::TParser(TestTypes(), DefaultMaxNesting).Parse(tokens);
+    if (!parsed) {
+        throw std::runtime_error(parsed.error().ToString());
+    }
+    auto* query = NSql::TMaybeNode<NSql::TSqlQuery>(*parsed).Cast();
+    return NSql::TMaybeNode<NSql::TSqlSelect>(query->Body()).Cast()->Where();
 }
 
 } // namespace
@@ -263,6 +280,24 @@ TEST(SqlBinding, UnsupportedSourceColumnTypeNamesTheColumn) {
         EXPECT_EQ(std::string(plan.error().what()), "column \"l\" has unsupported type LIST");
     }
     EXPECT_TRUE(TryBuildSqlPlan("SELECT a FROM t", file));
+}
+
+TEST(CloneExpr, KeepsTheSharedOperandOfBetween) {
+    using namespace NQumir::NAst;
+    // The parser builds (&& (<= 30 x) (<= x 60)) with one node x.
+    auto uses = [](const TExprPtr& between) {
+        auto both = TMaybeNode<TBinaryExpr>(between).Cast();
+        return std::pair{
+            TMaybeNode<TBinaryExpr>(both->Left()).Cast()->Right(),
+            TMaybeNode<TBinaryExpr>(both->Right()).Cast()->Left()};
+    };
+    auto source = ParseCondition("b * 2 BETWEEN 30 AND 60");
+    auto [low, high] = uses(CloneExpr(source));
+    EXPECT_EQ(low, high);
+    EXPECT_NE(low, uses(source).first);
+    // Equal subtrees that are separate nodes stay separate.
+    auto [first, second] = uses(CloneExpr(ParseCondition("30 <= b * 2 AND b * 2 <= 60")));
+    EXPECT_NE(first, second);
 }
 
 int main(int argc, char** argv) {

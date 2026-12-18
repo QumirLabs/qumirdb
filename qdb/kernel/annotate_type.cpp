@@ -32,6 +32,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -3572,11 +3573,34 @@ bool IsNullStrictCallArgument(const std::string& name, size_t index) {
     return name != "qdb_in_list" || index == 0;
 }
 
+namespace {
+
+bool ReachesNodeTwice(const TExprPtr& expr, std::unordered_set<const TExpr*>& seen) {
+    // Only a node with more than one owner can be reached again.
+    if (expr->Count > 1 && !seen.insert(expr.Get()).second) {
+        return true;
+    }
+    for (const auto& child : expr->Children()) {
+        if (child && ReachesNodeTwice(child, seen)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 std::pair<TExprPtr, TTypePtr> ExpandKernelExpr(NQumir::NAst::TTypeFactory& types, const TExprPtr& expr,
     const TStructType& inputType,
     const TAnnotationContext& annotation,
     std::vector<TDictTable>* tables)
 {
+    // The passes below rewrite in place: a node `expr` shares, like the operand of BETWEEN,
+    // gets a copy per use.
+    std::unordered_set<const TExpr*> seen;
+    if (ReachesNodeTwice(expr, seen)) {
+        return ExpandKernelExpr(types, DeepCloneExpr(expr), inputType, annotation, tables);
+    }
     TExprPtr coerced = expr;
     if (SchemaHasDictString(inputType)) {
         coerced = CloneExpr(expr);

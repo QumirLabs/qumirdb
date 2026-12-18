@@ -4,10 +4,12 @@
     "t": {"json": "tables/t.json"}
   },
   "tables": {"t": "t"},
-  "variants": ["single", "threaded"],
+  "variants": ["single", "threaded", "js"],
   "cases": {
     "column.sql": {"order": "ordered"},
     "expression.sql": {"order": "ordered"},
-    "null_argument.sql": {"order": "ordered"}
+    "null_argument.sql": {"order": "ordered"},
+    "between.sql": {"order": "ordered"},
+    "union_swapped_columns.sql": {"order": "ordered"}
   }
 }

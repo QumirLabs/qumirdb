@@ -218,7 +218,21 @@ struct TRemapTarget {
     NQumir::NAst::TExprPtr Expr;
 };
 
-void RemapIdents(NQumir::NAst::TExprPtr& expr, const std::unordered_map<std::string, TRemapTarget>& renameFromTo) {
+// The node each shared node was remapped to; the key node is held so its address stays unique.
+using TRemapped = std::unordered_map<const NQumir::NAst::TExpr*, std::pair<NQumir::NAst::TExprPtr, NQumir::NAst::TExprPtr>>;
+
+void RemapIdents(
+    NQumir::NAst::TExprPtr& expr,
+    const std::unordered_map<std::string, TRemapTarget>& renameFromTo,
+    TRemapped& remapped)
+{
+    // A shared node is remapped once, as a second rename could map it again.
+    if (auto done = remapped.find(expr.Get()); done != remapped.end()) {
+        expr = done->second.second;
+        return;
+    }
+    const bool shared = expr->Count > 1;
+    const auto source = expr;
     if (auto maybeIdent = TMaybeNode<NQumir::NAst::TIdentExpr>(expr)) {
         auto ident = maybeIdent.Cast();
         auto name = ident->Name;
@@ -234,12 +248,19 @@ void RemapIdents(NQumir::NAst::TExprPtr& expr, const std::unordered_map<std::str
                 ident->Name = target.Name;
             }
         }
-        return;
+    } else {
+        for (auto& child : expr->MutableChildren()) {
+            RemapIdents(child, renameFromTo, remapped);
+        }
     }
+    if (shared) {
+        remapped.emplace(source.Get(), std::pair{source, expr});
+    }
+}
 
-    for (auto& child : expr->MutableChildren()) {
-        RemapIdents(child, renameFromTo);
-    }
+void RemapIdents(NQumir::NAst::TExprPtr& expr, const std::unordered_map<std::string, TRemapTarget>& renameFromTo) {
+    TRemapped remapped;
+    RemapIdents(expr, renameFromTo, remapped);
 }
 
 struct TContext {

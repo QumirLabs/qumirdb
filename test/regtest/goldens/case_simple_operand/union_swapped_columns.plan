@@ -1,0 +1,12 @@
+sort [a asc, b asc]
+└─ project (a, b)
+   └─ project (v.a, v.b)
+      └─ union-all
+         ├─ project (a, b)
+         │  └─ project (a, b)
+         │     └─ filter (if (call qdb_is_true (== (- |t.a| |t.b|) (- 9))) #t (if (call qdb_is_true (== (- |t.a| |t.b|) 18)) #t #f))
+         │        └─ source t AS t row-groups (if (call qdb_is_true (== (- |t.a| |t.b|) (- 9))) #t (if (call qdb_is_true (== (- |t.a| |t.b|) 18)) #t #f))
+         └─ project (b, a)
+            └─ project (b, a)
+               └─ filter (if (call qdb_is_true (== (- |t_1.b| |t_1.a|) (- 9))) #t (if (call qdb_is_true (== (- |t_1.b| |t_1.a|) 18)) #t #f))
+                  └─ source t AS t_1 row-groups (if (call qdb_is_true (== (- |t_1.b| |t_1.a|) (- 9))) #t (if (call qdb_is_true (== (- |t_1.b| |t_1.a|) 18)) #t #f))

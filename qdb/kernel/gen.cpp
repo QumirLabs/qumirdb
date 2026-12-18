@@ -1474,71 +1474,6 @@ void CollectIdentNames(
     }
 }
 
-// Deep-copies a filter predicate AST so the in-place rewrites
-// (BindColumnRefs) don't mutate a predicate
-// shared across multiple compilations (CompileJoin compiles each entry from a
-// fresh program). Covers the node kinds that appear in filter predicates.
-NQumir::NAst::TExprPtr CloneFilterExpr(NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TExprPtr& expr) {
-    using namespace NQumir::NAst;
-    if (!expr) {
-        return nullptr;
-    }
-    const NQumir::TLocation loc = expr->Location;
-    TExprPtr out;
-    if (auto n = TMaybeNode<TIdentExpr>(expr)) {
-        out = NQumir::MakeIntrusive<TIdentExpr>(loc, n.Cast()->Name);
-    } else if (auto n = TMaybeNode<TNumberExpr>(expr)) {
-        out = n.Cast()->IsFloat()
-            ? NQumir::MakeIntrusive<TNumberExpr>(loc, n.Cast()->FloatValue, types)
-            : NQumir::MakeIntrusive<TNumberExpr>(loc, n.Cast()->IntValue, types);
-    } else if (auto n = TMaybeNode<TStringLiteralExpr>(expr)) {
-        out = NQumir::MakeIntrusive<TStringLiteralExpr>(loc, n.Cast()->Value, types);
-    } else if (auto n = TMaybeNode<TUnaryExpr>(expr)) {
-        out = NQumir::MakeIntrusive<TUnaryExpr>(loc, n.Cast()->Operator,
-            CloneFilterExpr(types, n.Cast()->Operand));
-    } else if (auto n = TMaybeNode<TBinaryExpr>(expr)) {
-        out = NQumir::MakeIntrusive<TBinaryExpr>(loc, n.Cast()->Operator,
-            CloneFilterExpr(types, n.Cast()->Left()), CloneFilterExpr(types, n.Cast()->Right()));
-    } else if (auto n = TMaybeNode<TCallExpr>(expr)) {
-        std::vector<TExprPtr> args;
-        args.reserve(n.Cast()->Args().size());
-        for (const auto& a : n.Cast()->Args()) {
-            args.push_back(CloneFilterExpr(types, a));
-        }
-        out = NQumir::MakeIntrusive<TCallExpr>(loc,
-            CloneFilterExpr(types, n.Cast()->Callee()), std::move(args));
-    } else if (auto n = TMaybeNode<TCastExpr>(expr)) {
-        out = NQumir::MakeIntrusive<TCastExpr>(loc,
-            CloneFilterExpr(types, n.Cast()->Operand), n.Cast()->Type);
-    } else if (auto n = TMaybeNode<TIndexExpr>(expr)) {
-        out = NQumir::MakeIntrusive<TIndexExpr>(loc,
-            CloneFilterExpr(types, n.Cast()->Collection()), CloneFilterExpr(types, n.Cast()->Index()));
-    } else if (auto n = TMaybeNode<TIfExpr>(expr)) {
-        auto ifExpr = n.Cast();
-        out = NQumir::MakeIntrusive<TIfExpr>(loc,
-            CloneFilterExpr(types, ifExpr->Cond()), CloneFilterExpr(types, ifExpr->Then()),
-            ifExpr->Else() ? CloneFilterExpr(types, ifExpr->Else()) : nullptr);
-    } else if (auto n = TMaybeNode<TFieldAccessExpr>(expr)) {
-        out = NQumir::MakeIntrusive<TFieldAccessExpr>(loc,
-            CloneFilterExpr(types, n.Cast()->Object), n.Cast()->FieldName);
-    } else if (auto n = TMaybeNode<TBlockExpr>(expr)) {
-        std::vector<TExprPtr> stmts;
-        stmts.reserve(n.Cast()->Stmts.size());
-        for (const auto& s : n.Cast()->Stmts) stmts.push_back(CloneFilterExpr(types, s));
-        out = NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts));
-    } else if (auto n = TMaybeNode<TVarStmt>(expr)) {
-        auto v = NQumir::MakeIntrusive<TVarStmt>(loc, n.Cast()->Name, n.Cast()->Type);
-        if (n.Cast()->Init()) v->Init() = CloneFilterExpr(types, n.Cast()->Init());
-        out = std::move(v);
-    } else {
-        throw std::logic_error(
-            "residual filter: cannot clone predicate node '" +
-            expr->Kind.ToString() + "'");
-    }
-    out->Type = expr->Type;
-    return out;
-}
-
 } // namespace
 
 NQumir::NAst::TExprPtr GenPairPredicateAst(
@@ -1557,7 +1492,7 @@ NQumir::NAst::TExprPtr GenPairPredicateAst(
 
     // Work on a private copy - a compiler builds each entry from a fresh
     // program, so the shared predicate must not be mutated in place.
-    predicate = CloneFilterExpr(types, predicate);
+    predicate = CloneExpr(predicate);
 
     // Per-field value-variable names (matching GenFilterKernelAst's scheme).
     std::unordered_map<std::string, std::string> values;
