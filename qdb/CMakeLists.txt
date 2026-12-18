@@ -83,6 +83,7 @@ add_library(qumirdb
     kernel/vm_program.cpp
     kernel/column_value.cpp
     kernel/gen.cpp
+    kernel/common_subexpressions.cpp
     kernel/aggregate_key.cpp
     kernel/join_key.cpp
     kernel/join_gen.cpp

@@ -931,6 +931,24 @@ WHERE a < 0.7 AND b * c < 0.7 AND n % 10 <> 0   -- one vector loop
 WHERE v > -10 AND abs(v) < 10                   -- abs(v) only where v > -10
 ```
 
+### 4.14 Repeated subexpressions in a kernel
+
+A kernel computes a repeated subexpression of a row once: a filter predicate,
+the output columns of a project, a join residual, and the predicate of a
+dictionary table. `x BETWEEN a AND b`, a simple `CASE x WHEN ...`, `NULLIF(x, y)`
+and expressions such as `l_extendedprice * (1 - l_discount)` in TPC-H Q1 repeat
+`x`; the plan keeps the repeats, so its passes see plain comparisons. This is
+common subexpression elimination by value numbering (Cocke,
+[Global Common Subexpression Elimination (SIGPLAN Notices 5(7),
+1970)](https://doi.org/10.1145/390013.808480)).
+
+The first occurrence is bound to a local where it runs, and the later ones read
+the local, when it runs on every path to them. An occurrence in a `CASE` arm or
+in the right operand of a short-circuit `AND` or `OR` is never moved out of it.
+Binding before something that ran earlier is allowed only when one of the two
+cannot fail, so a row raises the same error as before. Memory reads are never
+merged.
+
 ## 5. Helpers that are not optimizations
 
 - `TConstFolder` is a helper, not a pipeline pass. UNION ALL pushdown uses it

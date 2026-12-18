@@ -1,5 +1,6 @@
 #include <qdb/kernel/gen.h>
 #include <qdb/kernel/builder.h>
+#include <qdb/kernel/common_subexpressions.h>
 #include <qdb/kernel/column_value.h>
 #include <qdb/io/io.h>
 #include <qdb/plan/clone_expr.h>
@@ -1042,7 +1043,7 @@ const std::unordered_set<std::string_view> TotalFunctions{
     "qdb_decimal64_scale_up", "qdb_decimal64_narrow", "qdb_decimal_scale_up",
     "qdb_decimal_from_unscaled", "qdb_decimal_wide", "qdb_decimal_neg", "qdb_decimal_mul",
     "qdb_decimal_mul_i64", "qdb_decimal_eq", "qdb_decimal_ne", "qdb_decimal_lt",
-    "qdb_decimal_le", "qdb_decimal_gt", "qdb_decimal_ge",
+    "qdb_decimal_le", "qdb_decimal_gt", "qdb_decimal_ge", "qdb_sv_from_ptr",
 };
 
 // A cast is total into a float, a bool, i64 or i128 (Qumir defines float -> i64 for every
@@ -1061,8 +1062,10 @@ bool IsTotalCastTarget(const NQumir::NAst::TTypePtr& type)
         integer.Cast()->Width == TIntegerType::I128);
 }
 
-// Whether `expr` cannot fail on any input: values, local bindings, TotalOperators,
-// TotalFunctions, total casts, and / or % by a literal other than 0 and -1 (no MIN / -1).
+} // namespace
+
+// Values, local bindings, TotalOperators, TotalFunctions, total casts, bitcasts, and / or %
+// by a literal other than 0 and -1 (no MIN / -1).
 bool IsTotal(const NQumir::NAst::TExprPtr& expr)
 {
     using namespace NQumir::NAst;
@@ -1077,6 +1080,7 @@ bool IsTotal(const NQumir::NAst::TExprPtr& expr)
         });
     }
     bool total = TMaybeNode<TIdentExpr>(expr) || TMaybeNode<TNumberExpr>(expr) ||
+        TMaybeNode<TStringLiteralExpr>(expr) || TMaybeNode<TBitcastExpr>(expr) ||
         TMaybeNode<TBlockExpr>(expr) || TMaybeNode<TVarStmt>(expr) || TMaybeNode<TIfExpr>(expr) ||
         TMaybeNode<TFieldAccessExpr>(expr) || TMaybeNode<TStructConstructExpr>(expr);
     if (auto binary = TMaybeNode<TBinaryExpr>(expr)) {
@@ -1098,6 +1102,8 @@ bool IsTotal(const NQumir::NAst::TExprPtr& expr)
         return !child || IsTotal(child);
     });
 }
+
+namespace {
 
 // Whether the filter may compute `conjunct` for every row its input selects, whatever the
 // other conjuncts decide: it is total and reads only fixed-width columns. A string conjunct
@@ -1252,6 +1258,8 @@ NQumir::NAst::TExprPtr GenDictTablesAst(
         };
         const auto size = table.Name + "size";
         const auto entry = table.Name + "at";
+        auto predicate = CloneExpr(table.Predicate);
+        EvaluateRepeatsOnce(predicate);
         builder
             .Var(size, i64Type)
             .Assign(size, NOz::Call("qdb_dict_size", {dictionary()}))
@@ -1264,7 +1272,7 @@ NQumir::NAst::TExprPtr GenDictTablesAst(
             .Stmt(NOz::While(NOz::Bin("<"_op, NOz::Ident(entry), NOz::Ident(size)), NOz::Block({
                 NOz::Var(table.Entry, QumirDbNamedType(types, "StringView")),
                 NOz::Assign(table.Entry, NOz::Call("qdb_dict_entry", {dictionary(), NOz::Ident(entry)})),
-                NOz::ArrayAssign(table.Name, NOz::Ident(entry), NOz::Cast(CloneExpr(table.Predicate), u8Type)),
+                NOz::ArrayAssign(table.Name, NOz::Ident(entry), NOz::Cast(predicate, u8Type)),
                 NOz::Assign(entry, NOz::Add(NOz::Ident(entry), NOz::Int(types, 1))),
             })))
             .Stmt(NOz::ArrayAssign("__tables__", NOz::Int(types, static_cast<int64_t>(j)), NOz::Ident(table.Name)));
@@ -1404,6 +1412,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
         }
         mask = NOz::Cast(std::move(passes), u8Type);
     }
+    EvaluateRepeatsOnce(mask);
     auto writeSel = NQumir::MakeIntrusive<TArrayAssignExpr>(loc, "selection",
         std::vector<TExprPtr>{NQumir::MakeIntrusive<TIdentExpr>(loc, "i")},
         std::move(mask));
@@ -1611,6 +1620,7 @@ NQumir::NAst::TExprPtr GenPairPredicateAst(
         }
     }
 
+    EvaluateRepeatsOnce(predicate);
     // Evaluate the predicate (with three-valued-logic truth when nullable).
     TExprPtr result;
     if (!HasNullableBoolCast(predicate) &&
@@ -1980,16 +1990,26 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
             emitValue(std::move(value));
         }
     };
-    for (size_t k = 0; k < computedExprs.size(); ++k) {
+    // The columns run in order, so a later column may read a local bound for an earlier
+    // one: EvaluateRepeatsOnce puts the bindings between them, and they go into the loop body.
+    TExprPtr columns = NOz::Block(std::move(computedExprs));
+    EvaluateRepeatsOnce(columns);
+    size_t column = 0;
+    for (auto& expr : TMaybeNode<TBlockExpr>(columns).Cast()->Stmts) {
+        if (TMaybeNode<TVarStmt>(expr)) {
+            loopSetup.push_back(std::move(expr));
+            continue;
+        }
+        const size_t k = column++;
         const auto* structType = RecordFields(computedTypes[k]);
         if (!structType) {
-            emitOutput(std::move(computedExprs[k]), computedTypes[k]);
+            emitOutput(std::move(expr), computedTypes[k]);
             continue;
         }
 
         const std::string resultName = "project_result_" + std::to_string(k);
         loopSetup.push_back(var(resultName, computedTypes[k]));
-        loopSetup.push_back(assign(resultName, std::move(computedExprs[k])));
+        loopSetup.push_back(assign(resultName, std::move(expr)));
         for (const auto& [fieldName, fieldType] : structType->Fields) {
             emitOutput(field(resultName, fieldName), fieldType);
         }

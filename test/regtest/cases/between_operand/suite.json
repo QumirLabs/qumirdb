@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "fixtures": {
+    "t": {"json": "tables/t.json"},
+    "u": {"json": "tables/u.json"}
+  },
+  "tables": {"t": "t", "u": "u"},
+  "variants": ["single", "threaded", "js"],
+  "cases": {
+    "computed.sql": {"order": "ordered"},
+    "nullable.sql": {"order": "ordered"},
+    "negated.sql": {"order": "ordered"},
+    "subquery.sql": {"order": "ordered"}
+  }
+}

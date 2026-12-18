@@ -117,6 +117,9 @@ NQumir::NAst::TExprPtr KernelParamIdent(
     NQumir::NAst::TTypeFactory& types, const std::string& name, NQumir::TLocation loc);
 bool IsKernelParamIdent(const NQumir::NAst::TIdentExpr& ident);
 
+// Whether `expr` cannot fail on any input, NULL included (#1064).
+bool IsTotal(const NQumir::NAst::TExprPtr& expr);
+
 // The loop of `row` over [0, rows) of a batch whose mask is `selection`: a null
 // mask runs `body` for every row, any other runs it for the rows the mask
 // selects and `rejected` (if given) for the others. Two loops, not a per-row

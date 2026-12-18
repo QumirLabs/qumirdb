@@ -286,6 +286,10 @@ TEST(RowGroupPushdownE2E, MatchesFullScanAcrossParquetPhysicalTypes) {
         path,
         "SELECT id FROM t WHERE nullable_value > 50",
         {2});
+    ExpectSameAsFullScan(
+        path,
+        "SELECT id FROM t WHERE signed_value + 0 BETWEEN 50 AND 200",
+        {2, 3});
 }
 
 // DECIMAL statistics are read from every Parquet storage: INT64 and

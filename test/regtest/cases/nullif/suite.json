@@ -1,13 +1,18 @@
 {
   "version": 1,
   "fixtures": {
-    "t": {"json": "tables/t.json"}
+    "t": {"json": "tables/t.json"},
+    "names": {"json": "tables/names.json"},
+    "reals": {"json": "tables/reals.json"}
   },
-  "tables": {"t": "t"},
+  "tables": {"t": "t", "names": "names", "reals": "reals"},
   "variants": ["single", "threaded"],
   "cases": {
     "column.sql": {"order": "ordered"},
     "expression.sql": {"order": "ordered"},
-    "null_argument.sql": {"order": "ordered"}
+    "null_argument.sql": {"order": "ordered"},
+    "string.sql": {"order": "ordered"},
+    "predicate.sql": {"order": "ordered"},
+    "real.sql": {"order": "ordered"}
   }
 }

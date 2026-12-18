@@ -1,0 +1,4 @@
+sort [id asc]
+└─ project (id)
+   └─ filter (! (&& (<= 15 (+ |t.b| 0)) (<= (+ |t.b| 0) 35)))
+      └─ source t AS t row-groups (! (&& (<= 15 (+ |t.b| 0)) (<= (+ |t.b| 0) 35)))

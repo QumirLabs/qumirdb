@@ -1,0 +1,4 @@
+sort [id asc]
+└─ project (id, c)
+   └─ filter (> |t.v| (- 10))
+      └─ source t AS t row-groups (> |t.v| (- 10))

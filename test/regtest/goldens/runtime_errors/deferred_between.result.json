@@ -1,0 +1,7 @@
+{
+  "schema": "<struct (id i32) (c bool)>",
+  "rows": [
+    [1, false],
+    [4, true]
+  ]
+}
