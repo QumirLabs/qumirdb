@@ -117,8 +117,10 @@ NQumir::NAst::TExprPtr KernelParamIdent(
     NQumir::NAst::TTypeFactory& types, const std::string& name, NQumir::TLocation loc);
 bool IsKernelParamIdent(const NQumir::NAst::TIdentExpr& ident);
 
-// Whether `expr` cannot fail on any input, NULL included (#1064).
-bool IsTotal(const NQumir::NAst::TExprPtr& expr);
+// Whether `expr` cannot fail on any input, NULL included (#1064). The subtrees in `locals` count
+// as reads of local bindings.
+bool IsTotal(
+    const NQumir::NAst::TExprPtr& expr, const std::unordered_set<const NQumir::NAst::TExpr*>& locals = {});
 
 // The loop of `row` over [0, rows) of a batch whose mask is `selection`: a null
 // mask runs `body` for every row, any other runs it for the rows the mask

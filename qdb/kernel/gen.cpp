@@ -1066,17 +1066,21 @@ bool IsTotalCastTarget(const NQumir::NAst::TTypePtr& type)
 
 // Values (string literals included), local bindings, TotalOperators, TotalFunctions, total
 // casts, bitcasts, and / or % by a literal other than 0 and -1 (no MIN / -1).
-bool IsTotal(const NQumir::NAst::TExprPtr& expr)
+bool IsTotal(
+    const NQumir::NAst::TExprPtr& expr, const std::unordered_set<const NQumir::NAst::TExpr*>& locals)
 {
     using namespace NQumir::NAst;
     using namespace NQumir::NAst::NLiterals;
+    if (locals.contains(expr.Get())) {
+        return true;
+    }
     if (auto call = TMaybeNode<TCallExpr>(expr)) {
         auto callee = TMaybeNode<TIdentExpr>(call.Cast()->Callee());
         if (!callee || !TotalFunctions.contains(callee.Cast()->Name)) {
             return false;
         }
-        return std::ranges::all_of(call.Cast()->Args(), [](const TExprPtr& arg) {
-            return IsTotal(arg);
+        return std::ranges::all_of(call.Cast()->Args(), [&](const TExprPtr& arg) {
+            return IsTotal(arg, locals);
         });
     }
     bool total = TMaybeNode<TIdentExpr>(expr) || TMaybeNode<TNumberExpr>(expr) ||
@@ -1098,8 +1102,8 @@ bool IsTotal(const NQumir::NAst::TExprPtr& expr)
     } else if (auto cast = TMaybeNode<TCastExpr>(expr)) {
         total = IsTotalCastTarget(cast.Cast()->Type);
     }
-    return total && std::ranges::all_of(expr->Children(), [](const TExprPtr& child) {
-        return !child || IsTotal(child);
+    return total && std::ranges::all_of(expr->Children(), [&](const TExprPtr& child) {
+        return !child || IsTotal(child, locals);
     });
 }
 

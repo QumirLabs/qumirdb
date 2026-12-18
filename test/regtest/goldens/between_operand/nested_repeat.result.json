@@ -1,0 +1,9 @@
+{
+  "schema": "<struct (id i64) (x <named Nullable [bool]>) (y <named Nullable [i64]>)>",
+  "rows": [
+    ["1", true, "21"],
+    ["2", true, "81"],
+    ["3", null, null],
+    ["4", true, "81"]
+  ]
+}

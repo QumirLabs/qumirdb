@@ -103,11 +103,21 @@ TEST(CommonSubexpressions, LeavesASharedNodeAsIs) {
         Print("(&& (>= (call h (call f a) (index p 0)) 1) (<= (call h (call f a) (index p 0)) 9))"));
 }
 
+TEST(CommonSubexpressions, BindsARepeatInsideABoundOneNext) {
+    // (* c d) repeats inside both members of the outer repeat, which its binding drops.
+    EXPECT_EQ(Once("(- (* (+ (* c d) (* c d)) 2) (* (+ (* c d) (* c d)) 2))"),
+        Print("(block (var __cse0 = (* (block (var __cse1 = (* c d)) (+ __cse1 __cse1)) 2)) (- __cse0 __cse0))"));
+}
+
 TEST(CommonSubexpressions, BindsIndependentRepeatsTogether) {
     // Columns (* (+ a k) (+ b k)) and (+ (* (+ a k) (+ b k)) 1), k = 0, 1.
     EXPECT_EQ(Once("(block (* (+ a 0) (+ b 0)) (* (+ a 1) (+ b 1)) (+ (* (+ a 0) (+ b 0)) 1) (+ (* (+ a 1) (+ b 1)) 1))"),
         Print("(block (var __cse0 = (* (+ a 0) (+ b 0))) __cse0 (var __cse1 = (* (+ a 1) (+ b 1))) __cse1"
               " (+ __cse0 1) (+ __cse1 1))"));
+    // Leaders in one statement, bound before it in the order they ran: each may fail.
+    EXPECT_EQ(Once("(block (+ (call f a) (+ (call g a) (call k a))) (call k a) (call g a) (call f a))"),
+        Print("(block (var __cse0 = (call f a)) (var __cse1 = (call g a)) (var __cse2 = (call k a))"
+              " (+ __cse0 (+ __cse1 __cse2)) __cse2 __cse1 __cse0)"));
 }
 
 int main(int argc, char** argv)

@@ -11,6 +11,7 @@
     "nullable.sql": {"order": "ordered"},
     "negated.sql": {"order": "ordered"},
     "subquery.sql": {"order": "ordered"},
-    "join_residual.sql": {"order": "ordered"}
+    "join_residual.sql": {"order": "ordered"},
+    "nested_repeat.sql": {"order": "ordered"}
   }
 }

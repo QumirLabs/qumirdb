@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <tuple>
@@ -104,7 +105,7 @@ public:
     {}
 
     // Binds the repeats of one numbering whose rewrites do not overlap; the count of them.
-    // Renumbering after each binding made a region with n repeats O(n^2).
+    // A repeat inside a rewritten one waits for the next round, so rounds follow nesting depth.
     size_t BindRound(uint32_t& counter)
     {
         Nodes_.clear();
@@ -113,6 +114,7 @@ public:
         Outer_.clear();
         Seen_.clear();
         Claimed_.clear();
+        Hoisted_.clear();
         Next_ = 1;
         Plain_ = true;
         Visit(Root_, -1, EEdge::Always);
@@ -139,15 +141,20 @@ public:
             const auto rightSize = Nodes_[right->front()].End - right->front();
             return leftSize != rightSize ? leftSize > rightSize : left->front() < right->front();
         });
-        std::vector<TInsert> inserts;
-        size_t bound = 0;
+        std::vector<TBinding> bindings;
         for (const auto* nodes : repeated) {
             for (size_t i = 0; i + 1 < nodes->size(); ++i) {
-                if (Bind((*nodes)[i], std::span(*nodes).subspan(i + 1), counter, inserts)) {
-                    ++bound;
+                if (auto binding = Decide((*nodes)[i], std::span(*nodes).subspan(i + 1))) {
+                    binding->Name = "__cse" + std::to_string(counter++);
+                    bindings.push_back(std::move(*binding));
                     break;
                 }
             }
+        }
+        // Every binding is decided on the region as numbered: a rewrite frees its members.
+        std::vector<TInsert> inserts;
+        for (const auto& binding : bindings) {
+            Apply(binding, inserts);
         }
         // Each before its statement, in the order the leaders ran.
         std::ranges::sort(inserts, [](const TInsert& left, const TInsert& right) {
@@ -156,10 +163,20 @@ public:
         for (auto& insert : inserts) {
             insert.Block->Stmts.insert(insert.Block->Stmts.begin() + insert.Position, std::move(insert.Binding));
         }
-        return bound;
+        return bindings.size();
     }
 
 private:
+    // A repeat to bind: the leader, the occurrences that read it, and where it is bound.
+    struct TBinding {
+        uint32_t Leader = 0;
+        std::vector<uint32_t> Members;
+        uint32_t Anchor = 0;
+        int32_t Split = -1;
+        bool InBlock = false;
+        std::string Name;
+    };
+
     // A binding put before a statement once the round's rewrites are done.
     struct TInsert {
         TBlockExpr* Block = nullptr;
@@ -168,7 +185,7 @@ private:
         TExprPtr Binding;
     };
 
-    // Whether no binding of this round has read or rewritten a node of [begin, end).
+    // Whether no binding of this round rewrites a node of [begin, end).
     bool Unclaimed(uint32_t begin, uint32_t end) const
     {
         auto it = Claimed_.lower_bound(end);
@@ -358,11 +375,11 @@ private:
         return true;
     }
 
-    bool Bind(uint32_t leader, std::span<const uint32_t> later, uint32_t& counter, std::vector<TInsert>& inserts)
+    std::optional<TBinding> Decide(uint32_t leader, std::span<const uint32_t> later)
     {
         // The later occurrences that run only after the leader, and the shallowest of
         // their common ancestors with it: the leader runs whenever that anchor does.
-        std::vector<uint32_t> members;
+        TBinding binding{.Leader = leader};
         int32_t anchor = -1;
         for (const auto member : later) {
             auto common = Nodes_[member].Parent;
@@ -373,41 +390,41 @@ private:
             if (member < Nodes_[leader].End || !Runs(common, Path(common, leader), split)) {
                 continue;
             }
-            members.push_back(member);
+            binding.Members.push_back(member);
             anchor = anchor < 0 ? common : std::min(anchor, common);
         }
-        if (members.empty()) {
-            return false;
+        if (binding.Members.empty()) {
+            return std::nullopt;
         }
-        const auto path = Path(anchor, leader);
-        int32_t split = -1;
-        Runs(anchor, path, split);
-        const bool block = TMaybeNode<TBlockExpr>(*Nodes_[anchor].Slot) && split < 0;
+        binding.Anchor = static_cast<uint32_t>(anchor);
+        const auto path = Path(binding.Anchor, leader);
+        Runs(binding.Anchor, path, binding.Split);
+        binding.InBlock = TMaybeNode<TBlockExpr>(*Nodes_[anchor].Slot) && binding.Split < 0;
 
-        // What this binding reads and rewrites: the anchor, or in a block the leader's
-        // statement up to the leader and the members.
+        // What the binding rewrites: in a block the leader and the members, else the anchor.
         std::vector<std::pair<uint32_t, uint32_t>> claims;
-        if (block) {
-            claims.emplace_back(path.front(), Nodes_[leader].End);
-            for (const auto member : members) {
+        if (binding.InBlock) {
+            claims.emplace_back(leader, Nodes_[leader].End);
+            for (const auto member : binding.Members) {
                 claims.emplace_back(member, Nodes_[member].End);
             }
         } else {
-            claims.emplace_back(anchor, Nodes_[anchor].End);
+            claims.emplace_back(binding.Anchor, Nodes_[anchor].End);
         }
         for (const auto& [begin, end] : claims) {
             if (!Unclaimed(begin, end)) {
-                return false;
+                return std::nullopt;
             }
         }
 
         // The leader now runs before what preceded it in its statement (or the anchor, or the
         // split chain's part from it on): nothing there may change what it reads, and one of
-        // the two must be total, so that a row raises the same error first.
-        size_t first = block ? 1 : 0;
-        if (split >= 0) {
+        // the two must be total, so that a row raises the same error first. The leaders bound
+        // before this statement already run before it, in order.
+        size_t first = binding.InBlock ? 1 : 0;
+        if (binding.Split >= 0) {
             first = static_cast<size_t>(std::ranges::find_if(path, [&](uint32_t node) {
-                return Nodes_[node].Parent == split;
+                return Nodes_[node].Parent == binding.Split;
             }) - path.begin()) + 1;
         }
         const auto& expr = *Nodes_[leader].Slot;
@@ -415,55 +432,65 @@ private:
         std::unordered_set<std::string> free;
         CollectFree(expr, declared, free);
         const bool total = IsTotal(expr);
+        auto& hoisted = Hoisted_[binding.Anchor];
         for (size_t i = first; i < path.size(); ++i) {
             const auto parent = static_cast<uint32_t>(Nodes_[path[i]].Parent);
             for (auto sibling = parent + 1; sibling < path[i]; sibling = Nodes_[sibling].End) {
-                if (!total && !IsTotal(*Nodes_[sibling].Slot)) {
-                    return false;
+                if (!total && !IsTotal(*Nodes_[sibling].Slot, hoisted)) {
+                    return std::nullopt;
                 }
                 for (auto node = sibling; node < Nodes_[sibling].End; ++node) {
                     const auto& stmt = *Nodes_[node].Slot;
                     auto var = TMaybeNode<TVarStmt>(stmt);
                     auto assign = TMaybeNode<TAssignExpr>(stmt);
                     if ((var && free.contains(var.Cast()->Name)) || (assign && free.contains(assign.Cast()->Name))) {
-                        return false;
+                        return std::nullopt;
                     }
                 }
             }
         }
-
         for (const auto& [begin, end] : claims) {
             Claimed_.emplace(begin, end);
         }
-        const auto location = expr->Location;
-        const auto name = "__cse" + std::to_string(counter++);
-        for (const auto member : members) {
-            *Nodes_[member].Slot = NQumir::MakeIntrusive<TIdentExpr>(location, name);
+        if (binding.InBlock) {
+            hoisted.insert(expr.Get());
         }
-        auto binding = NQumir::MakeIntrusive<TVarStmt>(location, name, nullptr);
-        binding->Init() = std::move(*Nodes_[leader].Slot);
-        *Nodes_[leader].Slot = NQumir::MakeIntrusive<TIdentExpr>(location, name);
-        auto& anchorSlot = *Nodes_[anchor].Slot;
-        if (block) {
-            auto* stmts = TMaybeNode<TBlockExpr>(anchorSlot).Cast();
+        return binding;
+    }
+
+    void Apply(const TBinding& binding, std::vector<TInsert>& inserts)
+    {
+        const auto location = (*Nodes_[binding.Leader].Slot)->Location;
+        for (const auto member : binding.Members) {
+            *Nodes_[member].Slot = NQumir::MakeIntrusive<TIdentExpr>(location, binding.Name);
+        }
+        auto var = NQumir::MakeIntrusive<TVarStmt>(location, binding.Name, nullptr);
+        var->Init() = std::move(*Nodes_[binding.Leader].Slot);
+        *Nodes_[binding.Leader].Slot = NQumir::MakeIntrusive<TIdentExpr>(location, binding.Name);
+        auto& anchorSlot = *Nodes_[binding.Anchor].Slot;
+        if (binding.InBlock) {
+            auto* block = TMaybeNode<TBlockExpr>(anchorSlot).Cast();
+            auto statement = binding.Leader;
+            while (static_cast<uint32_t>(Nodes_[statement].Parent) != binding.Anchor) {
+                statement = static_cast<uint32_t>(Nodes_[statement].Parent);
+            }
             inserts.push_back({
-                .Block = stmts,
-                .Position = static_cast<size_t>(Nodes_[path.front()].Slot - stmts->Stmts.data()),
-                .Leader = leader,
-                .Binding = std::move(binding),
+                .Block = block,
+                .Position = static_cast<size_t>(Nodes_[statement].Slot - block->Stmts.data()),
+                .Leader = binding.Leader,
+                .Binding = std::move(var),
             });
-        } else if (split >= 0) {
+        } else if (binding.Split >= 0) {
             // (op (op .. (op a b) ..) c) -> (op a (block binding (op .. (op b ..) .. c))): the
             // operands run in the same order and on the same rows.
-            TExprPtr link = *Nodes_[split].Slot;
+            TExprPtr link = *Nodes_[binding.Split].Slot;
             auto& right = TMaybeNode<TBinaryExpr>(link).Cast()->Right();
-            *Nodes_[split].Slot = right;
-            right = NOz::Block({std::move(binding), anchorSlot});
+            *Nodes_[binding.Split].Slot = right;
+            right = NOz::Block({std::move(var), anchorSlot});
             anchorSlot = std::move(link);
         } else {
-            anchorSlot = NOz::Block({std::move(binding), anchorSlot});
+            anchorSlot = NOz::Block({std::move(var), anchorSlot});
         }
-        return true;
     }
 
     TExprPtr& Root_;
@@ -474,8 +501,10 @@ private:
     std::vector<std::pair<std::string, uint32_t>> Locals_;
     std::unordered_map<std::string, uint32_t> Outer_;
     std::unordered_set<const TExpr*> Seen_;
-    // The node ranges [begin, end) the bindings of this round read or rewrote, by begin.
+    // The node ranges [begin, end) the bindings of this round rewrite, by begin.
     std::map<uint32_t, uint32_t> Claimed_;
+    // The leaders of this round bound before their statement, by block.
+    std::unordered_map<uint32_t, std::unordered_set<const TExpr*>> Hoisted_;
     bool Plain_ = true;
 };
 
