@@ -55,7 +55,7 @@ void Execute(const NCompiler::TPreparedQuery& prepared, bool explain, size_t sca
     TCsvSink sink(schema, text);
     // The single-threaded scheduler takes no threads from it.
     NScheduler::TWorkerPool workers;
-    (void)NScheduler::RunPlanIntoSink(std::move(lowered), sink, settings, workers, nullptr);
+    (void)NScheduler::RunPlanIntoSink(lowered, sink, settings, workers, nullptr);
 }
 
 } // namespace

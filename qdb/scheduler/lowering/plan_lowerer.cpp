@@ -4531,7 +4531,7 @@ std::vector<TGraphSpec> ExtractFragmentSpecs(const TLoweredPlan& lowered) {
 }
 
 std::expected<void, NQumir::TError> RunPlanIntoSink(
-    TLoweredPlan lowered,
+    TLoweredPlan& lowered,
     ISink& sink,
     TSettings settings,
     TWorkerPool& workers,

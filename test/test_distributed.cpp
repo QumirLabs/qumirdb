@@ -4454,7 +4454,7 @@ std::string RunLocally(const std::string& sql, const NQdb::NScheduler::TSettings
     const TSchema schema{columns};
     std::ostringstream out;
     TCsvSink sink(schema, out);
-    if (auto run = RunPlanIntoSink(std::move(lowered), sink, settings, TestWorkerPool(), nullptr); !run) {
+    if (auto run = RunPlanIntoSink(lowered, sink, settings, TestWorkerPool(), nullptr); !run) {
         throw std::runtime_error(run.error().what());
     }
     return out.str();
