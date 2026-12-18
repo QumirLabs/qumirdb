@@ -6,8 +6,11 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <iterator>
+#include <map>
 #include <span>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -100,19 +103,23 @@ public:
         : Root_(root)
     {}
 
-    // Binds one repeated subexpression to a local; false when none is left.
-    bool BindOne(uint32_t& counter)
+    // Binds the repeats of one numbering whose rewrites do not overlap; the count of them.
+    // Renumbering after each binding made a region with n repeats O(n^2).
+    size_t BindRound(uint32_t& counter)
     {
         Nodes_.clear();
         Numbers_.clear();
         Locals_.clear();
         Outer_.clear();
+        Seen_.clear();
+        Claimed_.clear();
         Next_ = 1;
         Plain_ = true;
         Visit(Root_, -1, EEdge::Always);
-        // A construct the numbering does not model (a loop, a return) leaves the region as is.
+        // A construct the numbering does not model (a loop, a return, a node reached twice)
+        // leaves the region as is.
         if (!Plain_) {
-            return false;
+            return 0;
         }
         std::unordered_map<uint32_t, std::vector<uint32_t>> occurrences;
         for (uint32_t i = 0; i < Nodes_.size(); ++i) {
@@ -132,17 +139,42 @@ public:
             const auto rightSize = Nodes_[right->front()].End - right->front();
             return leftSize != rightSize ? leftSize > rightSize : left->front() < right->front();
         });
+        std::vector<TInsert> inserts;
+        size_t bound = 0;
         for (const auto* nodes : repeated) {
             for (size_t i = 0; i + 1 < nodes->size(); ++i) {
-                if (Bind((*nodes)[i], std::span(*nodes).subspan(i + 1), counter)) {
-                    return true;
+                if (Bind((*nodes)[i], std::span(*nodes).subspan(i + 1), counter, inserts)) {
+                    ++bound;
+                    break;
                 }
             }
         }
-        return false;
+        // Each before its statement, in the order the leaders ran.
+        std::ranges::sort(inserts, [](const TInsert& left, const TInsert& right) {
+            return std::tie(left.Block, left.Position, left.Leader) > std::tie(right.Block, right.Position, right.Leader);
+        });
+        for (auto& insert : inserts) {
+            insert.Block->Stmts.insert(insert.Block->Stmts.begin() + insert.Position, std::move(insert.Binding));
+        }
+        return bound;
     }
 
 private:
+    // A binding put before a statement once the round's rewrites are done.
+    struct TInsert {
+        TBlockExpr* Block = nullptr;
+        size_t Position = 0;
+        uint32_t Leader = 0;
+        TExprPtr Binding;
+    };
+
+    // Whether no binding of this round has read or rewritten a node of [begin, end).
+    bool Unclaimed(uint32_t begin, uint32_t end) const
+    {
+        auto it = Claimed_.lower_bound(end);
+        return it == Claimed_.begin() || std::prev(it)->second <= begin;
+    }
+
     uint32_t Number(const std::string& key)
     {
         auto [it, inserted] = Numbers_.try_emplace(key, Next_);
@@ -182,6 +214,11 @@ private:
         const auto index = static_cast<uint32_t>(Nodes_.size());
         Nodes_.push_back({.Slot = &slot, .Parent = parent, .Edge = edge});
         TExpr* expr = slot.Get();
+        // A binding rewrites the slot of each occurrence, so a node must have one.
+        if (!Seen_.insert(expr).second) {
+            Plain_ = false;
+            return 0;
+        }
         std::string key;
         Append(key, expr->Kind);
         Append(key, reinterpret_cast<uintptr_t>(expr->Type));
@@ -321,7 +358,7 @@ private:
         return true;
     }
 
-    bool Bind(uint32_t leader, std::span<const uint32_t> later, uint32_t& counter)
+    bool Bind(uint32_t leader, std::span<const uint32_t> later, uint32_t& counter, std::vector<TInsert>& inserts)
     {
         // The later occurrences that run only after the leader, and the shallowest of
         // their common ancestors with it: the leader runs whenever that anchor does.
@@ -347,10 +384,26 @@ private:
         Runs(anchor, path, split);
         const bool block = TMaybeNode<TBlockExpr>(*Nodes_[anchor].Slot) && split < 0;
 
-        // The binding runs before the statement of the block that holds the leader, or
-        // before the anchor (the split chain's part from the leader on). What ran before
-        // the leader there then runs after it: no variable it reads may change there, and
-        // one of the two must be total, so that a row error stays the same one.
+        // What this binding reads and rewrites: the anchor, or in a block the leader's
+        // statement up to the leader and the members.
+        std::vector<std::pair<uint32_t, uint32_t>> claims;
+        if (block) {
+            claims.emplace_back(path.front(), Nodes_[leader].End);
+            for (const auto member : members) {
+                claims.emplace_back(member, Nodes_[member].End);
+            }
+        } else {
+            claims.emplace_back(anchor, Nodes_[anchor].End);
+        }
+        for (const auto& [begin, end] : claims) {
+            if (!Unclaimed(begin, end)) {
+                return false;
+            }
+        }
+
+        // The leader now runs before what preceded it in its statement (or the anchor, or the
+        // split chain's part from it on): nothing there may change what it reads, and one of
+        // the two must be total, so that a row raises the same error first.
         size_t first = block ? 1 : 0;
         if (split >= 0) {
             first = static_cast<size_t>(std::ranges::find_if(path, [&](uint32_t node) {
@@ -379,6 +432,9 @@ private:
             }
         }
 
+        for (const auto& [begin, end] : claims) {
+            Claimed_.emplace(begin, end);
+        }
         const auto location = expr->Location;
         const auto name = "__cse" + std::to_string(counter++);
         for (const auto member : members) {
@@ -389,8 +445,13 @@ private:
         *Nodes_[leader].Slot = NQumir::MakeIntrusive<TIdentExpr>(location, name);
         auto& anchorSlot = *Nodes_[anchor].Slot;
         if (block) {
-            auto& stmts = TMaybeNode<TBlockExpr>(anchorSlot).Cast()->Stmts;
-            stmts.insert(stmts.begin() + (Nodes_[path.front()].Slot - stmts.data()), std::move(binding));
+            auto* stmts = TMaybeNode<TBlockExpr>(anchorSlot).Cast();
+            inserts.push_back({
+                .Block = stmts,
+                .Position = static_cast<size_t>(Nodes_[path.front()].Slot - stmts->Stmts.data()),
+                .Leader = leader,
+                .Binding = std::move(binding),
+            });
         } else if (split >= 0) {
             // (op (op .. (op a b) ..) c) -> (op a (block binding (op .. (op b ..) .. c))): the
             // operands run in the same order and on the same rows.
@@ -412,6 +473,9 @@ private:
     // The variables in scope, innermost last, with the numbers of their values.
     std::vector<std::pair<std::string, uint32_t>> Locals_;
     std::unordered_map<std::string, uint32_t> Outer_;
+    std::unordered_set<const TExpr*> Seen_;
+    // The node ranges [begin, end) the bindings of this round read or rewrote, by begin.
+    std::map<uint32_t, uint32_t> Claimed_;
     bool Plain_ = true;
 };
 
@@ -424,7 +488,7 @@ void EvaluateRepeatsOnce(TExprPtr& expr)
     }
     uint32_t counter = 0;
     TRepeats repeats(expr);
-    while (repeats.BindOne(counter)) {
+    while (repeats.BindRound(counter) > 0) {
     }
 }
 

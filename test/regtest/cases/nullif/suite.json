@@ -6,7 +6,7 @@
     "reals": {"json": "tables/reals.json"}
   },
   "tables": {"t": "t", "names": "names", "reals": "reals"},
-  "variants": ["single", "threaded"],
+  "variants": ["single", "threaded", "js"],
   "cases": {
     "column.sql": {"order": "ordered"},
     "expression.sql": {"order": "ordered"},

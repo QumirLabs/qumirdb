@@ -17,6 +17,7 @@
     "deferred_case.sql": {"tables": {"t": "deferred"}, "order": "ordered", "execute": ["llvm", "vm"]},
     "deferred_between.sql": {"tables": {"t": "deferred"}, "order": "ordered", "execute": ["llvm", "vm"]},
     "degenerate_operand.sql": {"tables": {"t": "deferred"}, "order": "ordered", "execute": ["llvm", "vm"]},
+    "repeat_first_error.sql": {"tables": {"t": "deferred"}, "expect_error": true},
     "deferred_coalesce.sql": {"tables": {"t": "deferred"}, "order": "ordered", "execute": ["llvm", "vm"]},
     "deferred_decimal.sql": {"tables": {"t": "deferred"}, "order": "ordered"},
     "masked_filtered_out.sql": {"tables": {"t": "masked"}, "order": "ordered", "execute": ["llvm", "vm"]},

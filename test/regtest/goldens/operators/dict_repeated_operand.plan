@@ -1,0 +1,5 @@
+sort [m asc]
+└─ project (m, n)
+   └─ aggregate keys=[t.m] aggs=[count_0=count]
+      └─ filter (|| (== (call strcat (call upper |t.m|) (call upper |t.m|)) (cast "AIRAIR" <named StringView>)) (== (call strcat (call upper |t.m|) (call upper |t.m|)) (cast "MAILMAIL" <named StringView>)))
+         └─ source t AS t row-groups (|| (== (call strcat (call upper |t.m|) (call upper |t.m|)) (cast "AIRAIR" <named StringView>)) (== (call strcat (call upper |t.m|) (call upper |t.m|)) (cast "MAILMAIL" <named StringView>)))

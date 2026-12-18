@@ -937,10 +937,12 @@ A kernel computes a repeated subexpression of a row once: a filter predicate,
 the output columns of a project, a join residual, and the predicate of a
 dictionary table. `x BETWEEN a AND b`, a simple `CASE x WHEN ...`, `NULLIF(x, y)`
 and expressions such as `l_extendedprice * (1 - l_discount)` in TPC-H Q1 repeat
-`x`; the plan keeps the repeats, so its passes see plain comparisons. This is
-common subexpression elimination by value numbering (Cocke,
-[Global Common Subexpression Elimination (SIGPLAN Notices 5(7),
-1970)](https://doi.org/10.1145/390013.808480)).
+`x`; the plan keeps the repeats, so its passes see plain comparisons. Equal
+values are found by hash-based value numbering (Briggs, Cooper and Simpson,
+[Value Numbering (Software: Practice and Experience 27(6),
+1997)](https://doi.org/10.1002/(SICI)1097-024X(199706)27:6%3C701::AID-SPE104%3E3.0.CO;2-0)):
+a local takes the number of the value it is bound to, so two expansions that name
+their temporaries differently still match.
 
 The first occurrence is bound to a local where it runs, and the later ones read
 the local, when it runs on every path to them. An occurrence in a `CASE` arm or

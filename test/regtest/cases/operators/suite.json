@@ -28,6 +28,7 @@
     "dict_predicates.sql": {"tables": {"t": "modes"}, "order": "ordered"},
     "dict_predicate_values.sql": {"tables": {"t": "modes"}, "order": "ordered"},
     "dict_computed_operand.sql": {"tables": {"t": "modes"}, "order": "ordered"},
+    "dict_repeated_operand.sql": {"tables": {"t": "modes"}, "order": "ordered"},
     "dict_predicate_windows.sql": {"tables": {"t": "dict_windows"}, "order": "ordered", "variants": ["single", "threaded"]},
     "string_min_max.sql": {"tables": {"t": "words"}, "order": "unordered"},
     "join.sql": {"order": "unordered"},

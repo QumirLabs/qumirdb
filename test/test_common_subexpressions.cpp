@@ -5,7 +5,9 @@
 #include <qumir/parser/core/lexer.h>
 #include <qumir/parser/core/parser.h>
 #include <qumir/parser/core/printer.h>
+#include <qumir/parser/operator.h>
 
+#include <cstdint>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -86,6 +88,26 @@ TEST(CommonSubexpressions, NumbersValuesNotNames) {
         Print("(block (var x = a) (var p = (* x 2)) (= x b) (+ p (* x 2)))"));
     // Memory may change in between.
     EXPECT_EQ(Once("(+ (* (index p 0) 2) (* (index p 0) 2))"), Print("(+ (* (index p 0) 2) (* (index p 0) 2))"));
+}
+
+TEST(CommonSubexpressions, LeavesASharedNodeAsIs) {
+    // One node object under both comparisons: rewriting a slot of it would rewrite the other.
+    auto shared = Parse("(call h (call f a) (index p 0))");
+    auto both = [&](const char* op, int64_t bound) -> TExprPtr {
+        return NQumir::MakeIntrusive<TBinaryExpr>(NQumir::TLocation{}, TOperator(op), shared,
+            NQumir::MakeIntrusive<TNumberExpr>(NQumir::TLocation{}, bound, TestTypes()));
+    };
+    TExprPtr expr = NQumir::MakeIntrusive<TBinaryExpr>(NQumir::TLocation{}, TOperator("&&"), both(">=", 1), both("<=", 9));
+    NKernel::EvaluateRepeatsOnce(expr);
+    EXPECT_EQ(NCore::PrintAst(expr),
+        Print("(&& (>= (call h (call f a) (index p 0)) 1) (<= (call h (call f a) (index p 0)) 9))"));
+}
+
+TEST(CommonSubexpressions, BindsIndependentRepeatsTogether) {
+    // Columns (* (+ a k) (+ b k)) and (+ (* (+ a k) (+ b k)) 1), k = 0, 1.
+    EXPECT_EQ(Once("(block (* (+ a 0) (+ b 0)) (* (+ a 1) (+ b 1)) (+ (* (+ a 0) (+ b 0)) 1) (+ (* (+ a 1) (+ b 1)) 1))"),
+        Print("(block (var __cse0 = (* (+ a 0) (+ b 0))) __cse0 (var __cse1 = (* (+ a 1) (+ b 1))) __cse1"
+              " (+ __cse0 1) (+ __cse1 1))"));
 }
 
 int main(int argc, char** argv)

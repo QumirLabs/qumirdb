@@ -1,0 +1,5 @@
+sort [li asc, ri asc]
+└─ project (li, ri)
+   └─ join inner [r.a = l.a] residual (&& (<= 0 (- |l.b| |r.b|)) (<= (- |l.b| |r.b|) 30))
+      ├─ source t AS r
+      └─ source t AS l

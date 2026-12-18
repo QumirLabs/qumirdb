@@ -1064,8 +1064,8 @@ bool IsTotalCastTarget(const NQumir::NAst::TTypePtr& type)
 
 } // namespace
 
-// Values, local bindings, TotalOperators, TotalFunctions, total casts, bitcasts, and / or %
-// by a literal other than 0 and -1 (no MIN / -1).
+// Values (string literals included), local bindings, TotalOperators, TotalFunctions, total
+// casts, bitcasts, and / or % by a literal other than 0 and -1 (no MIN / -1).
 bool IsTotal(const NQumir::NAst::TExprPtr& expr)
 {
     using namespace NQumir::NAst;
