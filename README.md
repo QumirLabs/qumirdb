@@ -1,31 +1,101 @@
 # QumirDB
 
-**A compiled SQL engine for Parquet, running natively and in the browser.**
+QumirDB is a compiled SQL engine with three uses:
 
-QumirDB runs analytical SQL queries directly over Parquet files: filtering
-large datasets, joining tables, computing aggregates, and sorting results.
-Use it from a native application or command line, or explore datasets in
-the [browser workbench](https://db.qumir.dev).
+- **Embedded**, at several levels: SQL through the
+  [query compiler](qdb/compiler/query.h), a logical plan as an
+  [S-expression](benchmark/tpch/queries/sexpr/q1.sexp) (`qdb --sexpr`), or the
+  [physical task graph](docs/arch/scheduler_runtime.md) and its kernels.
+- **Single node**: the `qdb` command line and the `qdb_web` server, both
+  multithreaded, and the [browser workbench](https://db.qumir.dev).
+- **Distributed**: [`qdbd`](#distributed-execution), one daemon per node.
 
-QumirDB compiles the query's expressions and operator computations into
-machine code or WebAssembly before processing data. An expression
-interpreter evaluates a query through an expression tree or a sequence of
-opcodes, even when it processes column batches and uses optimized SIMD
-routines. QumirDB generates code specialized for the query's expressions
-and types, which LLVM can optimize together.
+It reads Parquet, the only source implemented so far; the
+[`ITable`](qdb/io/table.h) and [`ISource`](qdb/io/io.h) source API lets it
+read other formats. It compiles the query's computations through
+[Qumir](https://github.com/QumirLabs/qumir) to machine code or WebAssembly,
+and inlines [Rust UDF](#udfs-that-disappear-into-the-query) bitcode into the
+query.
 
-The compilation layer comes from [Qumir](https://github.com/QumirLabs/qumir).
-QumirDB generates kernels as Qumir ASTs; **oz-lang** is the S-expression
-textual representation of that AST. Qumir lowers the generated computation
-through its own SSA IR to LLVM. The same kernel generation path supports
-native execution and WebAssembly execution over browser datasets.
+QumirDB follows five principles:
 
-Custom computations can use the same optimization pipeline. Register a Rust
-module with `CREATE MODULE`, then call its functions from SQL. The module's
-LLVM bitcode is linked with the generated query code before optimization,
-allowing LLVM to inline functions, propagate constants, and vectorize across
-the SQL and user-code boundary. See
-[UDFs that disappear into the query](#udfs-that-disappear-into-the-query).
+1. **A database at the forefront of the field.** QumirDB draws on modern
+   database ideas. Beauty, clarity, and coherence of code and architecture
+   are the project's highest priority.
+2. **All computation in [oz-lang](https://github.com/QumirLabs/qumir/blob/master/docs/arch/core-lang.md).**
+   Operator computation is expressed in oz-lang and executed through a
+   pipeline compiled by the JIT.
+3. **A pipeline split into operators and tasks.** Explicit execution
+   boundaries and data exchange contracts provide the foundation for
+   distributed execution across threads, processes, and nodes.
+4. **Complex analytical queries.** The engine is designed for joins across
+   many tables, complex join conditions, and correlated subqueries.
+5. **Speed throughout query processing.** Optimize planning, compilation,
+   and execution. Confirm improvements with measurements while preserving
+   code and architecture quality.
+
+QumirDB's [author](docs/index.md#about-the-author) built Distributed Query
+(DQ), the distributed query engine for YQL at Yandex, and QumirDB builds on
+their ideas. As in YQL, the logical plan and its expressions form one typed
+AST with an S-expression text form, and rewrite passes alternate with type
+annotation. As in DQ, the physical plan is a graph of tasks joined by
+connections: `qdbd` compiles it once, splits it into one fragment per node,
+and runs the fragments in compute actors that stream rows to each other.
+
+The design rests on these papers:
+
+- **Cost-based optimization.** Selinger, Astrahan, Chamberlin, Lorie, Price,
+  [Access Path Selection in a Relational Database Management System](https://doi.org/10.1145/582095.582099),
+  SIGMOD 1979: plans costed from cardinality estimates that assume
+  independent predicates and uniform values.
+- **Outer join simplification.** Galindo-Legaria, Rosenthal,
+  [Outerjoin Simplification and Reordering for Query Optimization](https://doi.org/10.1145/244810.244812),
+  ACM TODS 1997: a null-rejecting predicate turns an outer join into an
+  inner join.
+- **Join enumeration.** Moerkotte, Neumann,
+  [Analysis of Two Existing and One New Dynamic Programming Algorithm for the Generation of Optimal Bushy Join Trees without Cross Products](https://www.vldb.org/conf/2006/p930-moerkotte.pdf),
+  VLDB 2006: the join order search over pairs of connected subgraphs and
+  their complements (DPccp).
+- **Hash joins.** Graefe,
+  [Query Evaluation Techniques for Large Databases](https://doi.org/10.1145/152610.152611),
+  ACM Computing Surveys 1993: build the smaller input and stream the other;
+  an outer join builds its null-supplying side.
+- **Compiled pipelines.** Neumann,
+  [Efficiently Compiling Efficient Query Plans for Modern Hardware](https://doi.org/10.14778/2002938.2002940),
+  PVLDB 2011: the operators of a pipeline, up to its breaker, run as one
+  generated kernel.
+- **Morsel-driven parallelism.** Leis, Boncz, Kemper, Neumann,
+  [Morsel-Driven Parallelism: A NUMA-Aware Query Evaluation Framework for the Many-Core Age](https://doi.org/10.1145/2588555.2610507),
+  SIGMOD 2014: the lanes of a scan share small runs of row groups, so an
+  idle lane takes work a busy one has not started.
+- **Partial aggregation.** Larson,
+  [Data Reduction by Partial Preaggregation](https://doi.org/10.1109/ICDE.2002.994787),
+  ICDE 2002: a bounded partial table absorbs what it can and emits the rest,
+  and the final phase completes the groups.
+- **Data skipping.** Moerkotte,
+  [Small Materialized Aggregates: A Light Weight Index Structure for Data Warehousing](https://www.vldb.org/conf/1998/p476.pdf),
+  VLDB 1998: min/max statistics skip the Parquet row groups that a predicate
+  or a runtime filter cannot match.
+- **Sideways information passing.** Ives, Taylor,
+  [Sideways Information Passing for Push-Style Query Processing](https://doi.org/10.1109/ICDE.2008.4497486),
+  ICDE 2008: runtime filters carry the build side's keys to the probe side's
+  scans.
+- **Bloom filters.** Bloom,
+  [Space/Time Trade-offs in Hash Coding with Allowable Errors](https://doi.org/10.1145/362686.362692),
+  CACM 1970: a runtime filter is a Bloom filter of the build keys' hashes.
+- **Blocked Bloom filters.** Lang, Neumann, Kemper, Boncz,
+  [Performance-Optimal Filtering: Bloom Overtakes Cuckoo at High Throughput](https://doi.org/10.14778/3303753.3303757),
+  PVLDB 2019: the register-blocked layout, where a probe is one load and one
+  compare.
+
+## Try it
+
+Live playground: **[db.qumir.dev](https://db.qumir.dev)**. Write SQL,
+inspect the logical and physical plans, and run the query natively on the
+server or in your own browser.
+
+To build and run locally, see
+[docs/building.md](docs/building.md).
 
 ## How a query runs
 
@@ -54,8 +124,13 @@ unused columns, and attach Parquet row-group pruning conditions.
 Physical lowering builds a graph of executable tasks and the connections
 that carry data between them. It also generates the kernels those tasks
 will call. These kernels use the **Qumir AST**, a separate representation
-for executable computation, which Qumir and LLVM compile into one module
-for the query.
+for executable computation; **oz-lang** is its S-expression text form. Qumir
+lowers the kernels through its own SSA IR to LLVM, and they compile into one
+module for the query. An expression interpreter evaluates a query through an
+expression tree or a sequence of opcodes, even when it processes column
+batches and uses optimized SIMD routines. The generated code is instead
+specialized for the query's expressions and types, which LLVM can optimize
+together.
 
 At execution time, the scheduler runs the tasks, Parquet readers supply
 column batches, and compiled kernels perform the query's computations.
@@ -98,26 +173,6 @@ Node `i` serves HTTP on port `8100 + i` and talks to other nodes on `7100 + i`.
 the nodes on several machines. The TPC-H stand
 [run_tpch_cluster.sh](benchmark/cluster/run_tpch_cluster.sh) runs the 22 queries
 on a cluster and compares the results with a single-process run.
-
-## Project principles
-
-1. **A database at the forefront of the field.** QumirDB draws on modern
-   database ideas. Beauty, clarity, and coherence of code and architecture
-   are the project's highest priority.
-
-2. **All computation in [oz-lang](https://github.com/QumirLabs/qumir/blob/master/docs/arch/core-lang.md).** Operator computation is expressed in
-   [oz-lang](https://github.com/QumirLabs/qumir/blob/master/docs/arch/core-lang.md) and executed through a pipeline compiled by the JIT.
-
-3. **A pipeline split into operators and tasks.** Explicit execution
-   boundaries and data exchange contracts provide the foundation for
-   distributed execution across threads, processes, and nodes.
-
-4. **Complex analytical queries.** The engine is designed for joins across
-   many tables, complex join conditions, and correlated subqueries.
-
-5. **Speed throughout query processing.** Optimize planning, compilation,
-   and execution. Confirm improvements with measurements while preserving
-   code and architecture quality.
 
 ## SQL, plainly
 
@@ -251,15 +306,6 @@ a custom Rust output format.
 - **Not tied to Rust.** Any language with an LLVM backend and a C ABI can use
   the same path. Rust just has no GC to fight and a small, clear boundary.
   See [external-module requirements](docs/building.md#external-modules).
-
-## Try it
-
-Live playground: **[db.qumir.dev](https://db.qumir.dev)**. Write SQL,
-inspect the logical and physical plans, and run the query natively on the
-server or in your own browser.
-
-To build and run locally, see
-[docs/building.md](docs/building.md).
 
 ## Architecture
 

@@ -1,7 +1,7 @@
 # Working on QumirDB
 
 QumirDB is an analytical SQL engine for Parquet, built on Qumir's compiler and
-runtime. The [project principles](README.md#project-principles) guide design and
+runtime. The [project principles](README.md) guide design and
 implementation decisions. Follow the user's task instructions when choosing
 scope, validation, and publication steps.
 
