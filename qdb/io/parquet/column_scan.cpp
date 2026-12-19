@@ -276,11 +276,9 @@ bool ReadsFixed(parquet::Type::type physical, const arrow::DataType& type) {
         case arrow::Type::INT32:
         case arrow::Type::UINT8:
         case arrow::Type::UINT16:
-        case arrow::Type::DATE32:
-        case arrow::Type::DATE64:
-            return physical == parquet::Type::INT32;
         case arrow::Type::UINT32:
-            return physical == parquet::Type::INT32 || physical == parquet::Type::INT64;
+        case arrow::Type::DATE32:
+            return physical == parquet::Type::INT32;
         case arrow::Type::INT64:
         case arrow::Type::UINT64:
             return physical == parquet::Type::INT64;
@@ -447,56 +445,45 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadFixed(int64_t rows) {
     const int16_t maxDef = Descriptor_->max_definition_level();
     TNulls nulls{.Rows = rows, .MemoryPool = MemoryPool_};
     std::shared_ptr<arrow::Buffer> values;
-    auto read = [&]<typename TDType, typename TStorage>(TDType, TStorage, auto decode) {
+    auto read = [&]<typename TDType, typename TStorage>(TDType, TStorage) {
         values = Allocate(rows * static_cast<int64_t>(sizeof(TStorage)), MemoryPool_);
-        ReadRows<TDType>(rows, maxDef, reader, decode, reinterpret_cast<TStorage*>(values->mutable_data()), nulls);
-    };
-    auto same = [](auto value) {
-        return value;
+        ReadRows<TDType>(rows, maxDef, reader, [](auto value) { return value; },
+            reinterpret_cast<TStorage*>(values->mutable_data()), nulls);
     };
     switch (Type_->id()) {
         case arrow::Type::INT8:
-            read(parquet::Int32Type{}, int8_t{}, same);
+            read(parquet::Int32Type{}, int8_t{});
             break;
         case arrow::Type::INT16:
-            read(parquet::Int32Type{}, int16_t{}, same);
+            read(parquet::Int32Type{}, int16_t{});
             break;
         case arrow::Type::INT32:
         case arrow::Type::DATE32:
-            read(parquet::Int32Type{}, int32_t{}, same);
+            read(parquet::Int32Type{}, int32_t{});
             break;
         case arrow::Type::UINT8:
-            read(parquet::Int32Type{}, uint8_t{}, same);
+            read(parquet::Int32Type{}, uint8_t{});
             break;
         case arrow::Type::UINT16:
-            read(parquet::Int32Type{}, uint16_t{}, same);
+            read(parquet::Int32Type{}, uint16_t{});
             break;
         case arrow::Type::UINT32:
-            if (Descriptor_->physical_type() == parquet::Type::INT64) {
-                read(parquet::Int64Type{}, uint32_t{}, same);
-            } else {
-                read(parquet::Int32Type{}, uint32_t{}, same);
-            }
+            read(parquet::Int32Type{}, uint32_t{});
             break;
         case arrow::Type::INT64:
-            read(parquet::Int64Type{}, int64_t{}, same);
+            read(parquet::Int64Type{}, int64_t{});
             break;
         case arrow::Type::UINT64:
-            read(parquet::Int64Type{}, uint64_t{}, same);
-            break;
-        case arrow::Type::DATE64:
-            read(parquet::Int32Type{}, int64_t{}, [](int32_t days) {
-                return int64_t{days} * 86'400'000;
-            });
+            read(parquet::Int64Type{}, uint64_t{});
             break;
         case arrow::Type::FLOAT:
-            read(parquet::FloatType{}, float{}, same);
+            read(parquet::FloatType{}, float{});
             break;
         case arrow::Type::DOUBLE:
-            read(parquet::DoubleType{}, double{}, same);
+            read(parquet::DoubleType{}, double{});
             break;
         case arrow::Type::BOOL: {
-            read(parquet::BooleanType{}, bool{}, same);
+            read(parquet::BooleanType{}, bool{});
             const auto* bytes = reinterpret_cast<const bool*>(values->data());
             auto bits = Allocate(arrow::bit_util::BytesForBits(rows), MemoryPool_);
             std::memset(bits->mutable_data(), 0, static_cast<size_t>(bits->size()));
