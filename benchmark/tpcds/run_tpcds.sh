@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# TPC-DS runner. Unlike the TPC-H harness this does no templating yet: the query
-# files carry concrete literals and are run as-is. Tables are referenced by bare
-# name and resolved by qdb's --data <dir> to <dir>/<table>.parquet.
+# TPC-DS runner. Unlike the TPC-H harness this does no templating: the query files
+# carry concrete literals and are run as-is. A query uses queries/sf<N>/ at scale N
+# if the file exists there (dsqgen scales some parameters), else queries/sql/.
+# Tables are referenced by bare name and resolved by qdb's --data <dir> to
+# <dir>/<table>.parquet.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 QDB_BIN="${QDB_BIN:-"$(cd "$SCRIPT_DIR/../.." && pwd)/build/bin/qdb"}"
@@ -149,6 +151,7 @@ for scale in "${SCALES[@]}"; do
         base="$(basename "$template" .sql)"  # e.g. q06
         q_num="${base#q}"
         query_enabled "$q_num" || continue
+        [[ -f "$SCRIPT_DIR/queries/sf${sf_num}/$base.sql" ]] && template="$SCRIPT_DIR/queries/sf${sf_num}/$base.sql"
 
         read -r seconds cpu plan build jit rc <<< "$(run_query "${base} sf${sf_num}" \
             ${EXTRA_QDB_ARGS[@]+"${EXTRA_QDB_ARGS[@]}"} --sql -i "$template" --data "$data_dir")"
