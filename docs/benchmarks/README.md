@@ -13,7 +13,8 @@ the **best** of the available runs. Benchmarks are
 re-run independently, so each section on the benchmark pages carries its own
 run date.
 
-Engine builds: DuckDB v1.5.5 (Variegata) `d8cdaa33fd`; ClickHouse
+Engine builds: DuckDB v2.0.1 (Cyanoptera) `8d78114e90` for TPC-H and TPC-DS
+(ClickBench still uses the DuckDB v1.5.5 (Variegata) `d8cdaa33fd` run); ClickHouse
 `clickhouse-local` 26.9.1.347 (official build); DataFusion CLI 55.2.0;
 qdb built from this repository.
 
@@ -66,12 +67,12 @@ of qdb will not need it.
 | Benchmark | Scale | qdb (s) | DuckDB (s) | DataFusion (s) | ClickHouse (s) | qdb ÷ DuckDB | qdb ÷ DataFusion | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | ClickBench | — | 10.729 | 14.44 | — | 14.95 | 0.74× | — | qdb: one SQL run |
-| TPC-H | 1 | 0.732 | 1.17 | 0.96 | 2.610 | 0.63× | 0.76× | qdb: one SQL run |
-| TPC-H | 10 | 3.097 | 4.03 | 4.18 | 8.510 | 0.77× | 0.74× | qdb: one SQL run |
-| TPC-H | 100 | 26.306 | 32.10 | 62.68 | 360.240 | 0.82× | 0.42× | qdb: one SQL run |
-| TPC-DS | 1 | 4.508 | 5.13 | — | — | 0.88× | — | qdb: one SQL run |
-| TPC-DS | 10 | 19.081 | 15.89 | — | — | 1.20× | — | qdb: one SQL run |
-| TPC-DS | 100 | 120.023 | 117.86 | — | — | 1.02× | — | qdb: one SQL run |
+| TPC-H | 1 | 0.732 | 1.36 | 0.96 | 2.610 | 0.54× | 0.76× | qdb: one SQL run |
+| TPC-H | 10 | 3.097 | 3.79 | 4.18 | 8.510 | 0.82× | 0.74× | qdb: one SQL run |
+| TPC-H | 100 | 26.306 | 24.58 | 62.68 | 360.240 | 1.07× | 0.42× | qdb: one SQL run |
+| TPC-DS | 1 | 4.508 | 6.25 | — | — | 0.72× | — | qdb: one SQL run |
+| TPC-DS | 10 | 19.081 | 15.27 | — | — | 1.25× | — | qdb: one SQL run |
+| TPC-DS | 100 | 120.023 | 90.85 | — | — | 1.32× | — | qdb: one SQL run |
 
 Totals cover the queries each engine completed. Rows with failures or skipped
 queries compare different subsets, as indicated in the Notes column.
