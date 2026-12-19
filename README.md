@@ -37,11 +37,10 @@ QumirDB follows five principles:
 QumirDB's [author](docs/index.md#about-the-author) built Distributed Query
 (DQ), the distributed query engine for YQL at Yandex, and QumirDB builds on
 their ideas. As in YQL, the logical plan and its expressions form one typed
-AST with an S-expression text form (`qdb --sexpr` runs a plan written that
-way), and rewrite passes alternate with type annotation. As in DQ, the
-physical plan is a graph of tasks joined by connections: `qdbd` compiles it
-once, splits it into one fragment per node, and runs the fragments in compute
-actors that stream rows to each other.
+AST with an S-expression text form, and rewrite passes alternate with type
+annotation. As in DQ, the physical plan is a graph of tasks joined by
+connections: `qdbd` compiles it once, splits it into one fragment per node,
+and runs the fragments in compute actors that stream rows to each other.
 
 The design rests on these papers:
 
