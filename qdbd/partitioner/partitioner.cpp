@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <ranges>
 #include <stack>
 #include <stdexcept>
 #include <tuple>
@@ -278,10 +279,27 @@ void TPartitioner::Color() {
     for (auto levelIt = levels.rbegin(); levelIt != levels.rend(); ++levelIt) {
         auto& level = *levelIt;
         std::vector<int> budget(Partitions_);
+        // One level mixes heavy operators with tiny or pinned ones: the lanes of each operator
+        // spread evenly on their own. TaskGroupId alone repeats across exec stages.
+        struct TGroup {
+            int Lanes = 0;
+            std::vector<int> Budget;
+        };
+        std::map<std::pair<TExecStageId, TTaskGroupId>, TGroup> groups;
+        for (auto* node : level) {
+            auto& group = groups[{node->ExecStageId, node->TaskGroupId}];
+            ++group.Lanes;
+            group.Budget.resize(Partitions_);
+        }
 
         auto place = [&](TTaskNode* node) {
+            auto& group = groups.at({node->ExecStageId, node->TaskGroupId});
+            // The level's budget breaks ties.
+            auto usage = [&](int color) {
+                return std::pair(group.Budget[color], budget[color]);
+            };
             int color = invalidColor;
-            int colorUsage = std::numeric_limits<int>::max();
+            auto colorUsage = std::pair(std::numeric_limits<int>::max(), 0);
 
             bool pinned = false;
             for (auto* edge : node->Outbound) {
@@ -296,21 +314,25 @@ void TPartitioner::Color() {
                         pinned = true;
                         break;
                     }
-                    if (colorUsage > budget[it->second]) {
+                    if (colorUsage > usage(it->second)) {
                         color = it->second;
-                        colorUsage = budget[it->second];
+                        colorUsage = usage(it->second);
                     }
                 }
             }
 
-            auto it = std::min_element(budget.begin(), budget.end());
-            int globalMin = it - budget.begin();
+            const int globalMin = *std::ranges::min_element(std::views::iota(0, Partitions_), {}, usage);
 
-            if (!pinned && (color == invalidColor || budget[color] != budget[globalMin])) {
+            // A lane follows a consumer that keeps its operator even, so one-to-one chains stay
+            // whole. Every color keeps a single task even: it follows a consumer only on a least
+            // loaded color.
+            const auto& evenBudget = group.Lanes > 1 ? group.Budget : budget;
+            if (!pinned && (color == invalidColor || evenBudget[color] != evenBudget[globalMin])) {
                 color = globalMin;
             }
 
             Colors_[node] = color;
+            ++group.Budget[color];
             ++budget[color];
         };
 

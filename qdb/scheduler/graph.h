@@ -50,7 +50,7 @@ struct TTaskNode {
     TExecStageId ExecStageId = InvalidExecStageId;
     // Stable physical grouping assigned monotonically during one lowering.
     // ExecStageId remains the semantic identity; this ID is only for grouping
-    // scheduler plumbing and physical lanes in instrumentation.
+    // scheduler plumbing and physical lanes in instrumentation and partitioning.
     TTaskGroupId TaskGroupId = InvalidTaskGroupId;
     std::string DebugKind;
     std::string DebugLabel;

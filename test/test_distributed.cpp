@@ -4155,14 +4155,16 @@ TEST(DistributedScheduler, ComputeActorFinishesARootWhileAnotherWaitsOnItsSource
 
 constexpr const char* JoinSql = "SELECT a.id, b.id AS bid FROM t a JOIN t b ON a.id = b.id WHERE a.id % 5 = 0";
 
-// A join over four scan lanes per side, colored into three fragments. Each
-// fragment spec stands alone: the ports of its records, including those Apply
-// moved, match its edges, and it holds the placeholders of its side of each cut.
+// A cross join over four scan lanes per side, colored into three fragments: its
+// broadcast cuts move input ports, its gather cuts output ports. Each fragment
+// spec stands alone: the ports of its records, including those Apply moved, match
+// its edges, and it holds the placeholders of its side of each cut.
 TEST(DistributedScheduler, SplitsALoweredPlanIntoFragmentSpecs) {
     using namespace NQdb::NScheduler;
     TSettings settings;
     settings.ScanSplit.MaxScanTasks = 4;
-    TSplitQuery query(JoinSql, settings);
+    TSplitQuery query(
+        "SELECT a.id, b.id AS bid FROM t a CROSS JOIN t b WHERE a.id % 5 = 0 AND b.id % 7 = 0", settings);
     auto& lowered = query.Lowered;
     auto plan = query.Partition(3);
     std::set<EReboundPort> rebound;
