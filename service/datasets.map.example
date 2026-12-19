@@ -1,0 +1,20 @@
+# Example datasets.map. Copy it to <data-dir>/datasets.map (the packaged
+# service reads /var/lib/qumirdb-data/datasets.map).
+#
+# <kind> <path> [alias]
+# kind: server | local
+#   server  queries run on the server
+#   local   the browser downloads the parquet files into OPFS and queries them there
+#
+# remote <url-template> [alias]
+#   The browser lists the files the template expands to and downloads the ones
+#   the user ticks. The server fetches each file from its URL on first request
+#   (so the remote host needs no CORS headers) and caches it under --cache.
+#   Only URLs written here are ever fetched. {A..B} expands to a range:
+#   {2024-01..2024-12} months, {1..12} or {01..12} integers (padding is kept).
+#   A file name (the last URL segment) must end in .parquet; a table is named
+#   after its file without the extension, so quote it in SQL:
+#   SELECT COUNT(*) FROM "yellow_tripdata_2024-01"
+
+remote https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_{2023-01..2024-12}.parquet NYC yellow taxi
+remote https://d37ci6vzurychx.cloudfront.net/trip-data/green_tripdata_{2023-01..2024-12}.parquet NYC green taxi

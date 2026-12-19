@@ -190,12 +190,35 @@ at a directory holding a `datasets.map` descriptor:
 
 server  data/sample          sample
 local   ~/Projects/tpch/pq1  tpch_scale1
+
+# remote <url-template> [alias]
+remote  https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_{2023-01..2024-12}.parquet  NYC yellow taxi
 ```
 
 Lines starting with `#` are comments, relative paths are resolved against the
 directory holding the map, and `~` is expanded. The packaged systemd unit uses
 `--data-dir /var/lib/qumirdb-data`, so a deployment is configured by editing
 `/var/lib/qumirdb-data/datasets.map` rather than the unit file.
+
+### Remote datasets
+
+A `remote` line describes files that live on another host. `{A..B}` expands to
+a range: `{2024-01..2024-12}` for months, `{1..12}` or `{01..12}` for integers
+(the zero padding of the start is kept). Several groups in one template are
+combined, the result is limited to 1000 files, and every file name must end in
+`.parquet`. `service/datasets.map.example` lists NYC taxi trip records as an
+example.
+
+The UI lists the files of a remote dataset with their sizes and checkboxes, and
+downloads the selected ones into the browser like a `local` dataset. The browser
+only talks to the QumirDB server: on the first request for a file the server
+fetches it with `curl`, checks that it is a Parquet file, caches it under
+`--cache <dir>/remote` (the system temp directory when `--cache` is not given)
+and serves the copy afterwards. This needs no CORS headers on the remote host.
+Only URLs produced by a template in `datasets.map` can be fetched, never a URL
+sent by a client. Deleting the cache directory is safe, files are fetched again
+when needed. Each file becomes one table named after the file, for example
+`"yellow_tripdata_2024-01"`.
 
 `--local-data` does not run queries directly. The UI shows a download action;
 pressing it downloads the parquet files from the server into browser OPFS and

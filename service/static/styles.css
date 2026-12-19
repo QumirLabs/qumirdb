@@ -473,6 +473,35 @@ button:hover {
   font-size: 12px;
 }
 
+.download-select {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.download-files {
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+}
+
+.download-files label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.download-files label:hover {
+  background: rgba(127, 127, 127, 0.12);
+}
+
+.download-files label small {
+  margin-left: auto;
+  color: var(--muted);
+}
+
 .download-dialog-actions {
   display: flex;
   justify-content: flex-end;

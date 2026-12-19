@@ -204,9 +204,14 @@ limit 100;
       <h2>Download dataset?</h2>
       <p id="dataset-download-message"></p>
       <p id="dataset-download-size" class="download-dialog-meta"></p>
+      <div id="dataset-download-select" class="download-select" hidden>
+        <button type="button" id="dataset-download-all" class="secondary">Select all</button>
+        <button type="button" id="dataset-download-none" class="secondary">Select none</button>
+      </div>
+      <div id="dataset-download-files" class="download-files" hidden></div>
       <div class="download-dialog-actions">
         <button type="submit" value="cancel" class="secondary">Cancel</button>
-        <button type="submit" value="download" class="primary">Download and continue</button>
+        <button type="submit" value="download" id="dataset-download-submit" class="primary">Download and continue</button>
       </div>
     </form>
   </dialog>

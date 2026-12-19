@@ -3,6 +3,7 @@ import { renderGraph } from './graph.js';
 import { tpchQueries } from './tpch_queries.js';
 import { tpcdsQueries } from './tpcds_queries.js';
 import { externalQueries } from './external_queries.js';
+import { nycTaxiQueries } from './nyc_taxi_queries.js';
 import { initGitHubProject } from './github.js';
 import {
   addFilesToBrowserDataset,
@@ -40,6 +41,7 @@ const BROWSER_EXPLAIN_PREFETCH_CONCURRENCY = 4;
 const TPCH_QUERY_FOLDER_ID = 'tpch';
 const TPCDS_QUERY_FOLDER_ID = 'tpcds';
 const EXTERNAL_QUERY_FOLDER_ID = 'external';
+const NYC_TAXI_QUERY_FOLDER_ID = 'nyc-taxi';
 const OBSOLETE_BENCHMARK_QUERY_IDS = new Set([
   'tpcds-q14',
   'tpcds-q23',
@@ -721,7 +723,8 @@ function benchmarkQuerySets() {
   return [
     { folderId: TPCH_QUERY_FOLDER_ID, queries: tpchQueries },
     { folderId: TPCDS_QUERY_FOLDER_ID, queries: tpcdsQueries },
-    { folderId: EXTERNAL_QUERY_FOLDER_ID, queries: externalQueries }
+    { folderId: EXTERNAL_QUERY_FOLDER_ID, queries: externalQueries },
+    { folderId: NYC_TAXI_QUERY_FOLDER_ID, queries: nycTaxiQueries }
   ];
 }
 
@@ -801,6 +804,7 @@ function defaultQueryFolders() {
     { id: TPCH_QUERY_FOLDER_ID, name: 'TPC-H' },
     { id: TPCDS_QUERY_FOLDER_ID, name: 'TPC-DS' },
     { id: EXTERNAL_QUERY_FOLDER_ID, name: 'External Functions' },
+    { id: NYC_TAXI_QUERY_FOLDER_ID, name: 'NYC Taxi' },
     { id: DEFAULT_QUERY_FOLDER_ID, name: 'Queries' }
   ];
 }
@@ -1320,9 +1324,9 @@ async function addFilesToActiveBrowserDataset(files) {
   }
 }
 
-async function downloadLocalDataset(dataset) {
+async function downloadLocalDataset(dataset, pickedNames = null) {
   const source = dataset.source || {};
-  const files = source.files || [];
+  const files = (source.files || []).filter(item => !pickedNames || pickedNames.includes(item.name));
   if (source.kind !== 'local' || !files.length) {
     showDetails({ ok: false, error: { message: 'No downloadable parquet files.' } });
     selectTab('details');
@@ -1370,7 +1374,13 @@ async function downloadLocalDataset(dataset) {
         LOCAL_DATA_DOWNLOAD_CONCURRENCY,
         updateFileProgress);
 
-      const tableByFile = new Map((dataset.tables || []).map(table => [
+      let tableSource = dataset;
+      if (source.remote) {
+        // The server reads a remote file's schema only after fetching it.
+        serverDatasets = await loadServerDatasets();
+        tableSource = serverDatasets.find(item => item.id === dataset.id) || dataset;
+      }
+      const tableByFile = new Map((tableSource.tables || []).map(table => [
         table.sourceFile || `${table.name}.parquet`,
         table
       ]));
@@ -1467,26 +1477,76 @@ function downloadedBrowserDatasetFor(dataset) {
   return browserDatasets.find(item => item.source?.downloadedFrom?.id === dataset.id) || null;
 }
 
-function showDatasetDownloadDialog(dataset) {
+// Resolves to the names of the files to download, or null when cancelled.
+// A remote dataset lists its files with checkboxes; others download everything.
+function showDatasetDownloadDialog(dataset, { choose = false } = {}) {
   const dialog = $('#dataset-download-dialog');
   const files = dataset.source?.files || [];
+  const remote = Boolean(dataset.source?.remote);
+  const allNames = files.map(file => file.name);
   if (!dialog || typeof dialog.showModal !== 'function') {
     return Promise.resolve(window.confirm(
-      `Download ${dataset.name} to this browser and continue?`));
+      `Download ${dataset.name} to this browser and continue?`) ? allNames : null);
   }
   if (dialog.open) {
-    return Promise.resolve(false);
+    return Promise.resolve(null);
   }
-  const totalBytes = files.reduce(
-    (sum, file) => sum + Math.max(Number(file.size || 0), 0), 0);
-  $('#dataset-download-message').textContent =
-    `This query uses “${dataset.name}”. Download it to this browser before continuing.`;
-  $('#dataset-download-size').textContent = `${files.length} file${files.length === 1 ? '' : 's'}` +
-    (totalBytes ? ` · ${formatBytes(totalBytes)}` : '');
+  const list = $('#dataset-download-files');
+  const submit = $('#dataset-download-submit');
+  const meta = $('#dataset-download-size');
+  const updateSummary = () => {
+    const checked = remote
+      ? [...list.querySelectorAll('input:checked')].map(input => input.value)
+      : allNames;
+    const bytes = files
+      .filter(file => checked.includes(file.name))
+      .reduce((sum, file) => sum + Math.max(Number(file.size || 0), 0), 0);
+    meta.textContent = `${checked.length} of ${files.length} file${files.length === 1 ? '' : 's'}` +
+      (bytes ? ` · ${formatBytes(bytes)}` : '');
+    submit.disabled = checked.length === 0;
+  };
+  $('#dataset-download-message').textContent = choose
+    ? `Choose the files of “${dataset.name}” to download to this browser.`
+    : `This query uses “${dataset.name}”. Download it to this browser before continuing.`;
+  list.textContent = '';
+  list.hidden = !remote;
+  $('#dataset-download-select').hidden = !remote;
+  if (remote) {
+    const downloaded = new Set((downloadedBrowserDatasetFor(dataset)?.source?.files || [])
+      .map(file => file.name));
+    for (const file of files) {
+      const label = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.value = file.name;
+      input.checked = downloaded.size === 0 && files.length === 1;
+      input.addEventListener('change', updateSummary);
+      const name = document.createElement('span');
+      name.textContent = file.name;
+      const note = document.createElement('small');
+      note.textContent = downloaded.has(file.name) ? 'downloaded'
+        : (file.size ? formatBytes(Number(file.size)) : '');
+      label.append(input, name, note);
+      list.appendChild(label);
+    }
+    const setAll = value => {
+      list.querySelectorAll('input').forEach(input => { input.checked = value; });
+      updateSummary();
+    };
+    $('#dataset-download-all').onclick = () => setAll(true);
+    $('#dataset-download-none').onclick = () => setAll(false);
+  }
+  updateSummary();
   dialog.returnValue = 'cancel';
   return new Promise(resolve => {
     dialog.addEventListener('close', () => {
-      resolve(dialog.returnValue === 'download');
+      if (dialog.returnValue !== 'download') {
+        resolve(null);
+        return;
+      }
+      resolve(remote
+        ? [...list.querySelectorAll('input:checked')].map(input => input.value)
+        : allNames);
     }, { once: true });
     dialog.showModal();
   });
@@ -1524,10 +1584,11 @@ async function ensureRunnableDataset(dataset) {
     renderDatasets();
     return downloaded;
   }
-  if (!await showDatasetDownloadDialog(dataset)) {
+  const picked = await showDatasetDownloadDialog(dataset);
+  if (!picked) {
     return null;
   }
-  return await downloadLocalDataset(dataset);
+  return await downloadLocalDataset(dataset, picked);
 }
 
 async function deleteDownloadedLocalDataset(dataset) {
@@ -1610,6 +1671,13 @@ function renderDatasets() {
         event.stopPropagation();
         switchActiveDataset(dataset.id);
         renderDatasets();
+        if (dataset.source?.remote) {
+          const picked = await showDatasetDownloadDialog(dataset, { choose: true });
+          if (picked) {
+            await downloadLocalDataset(dataset, picked);
+          }
+          return;
+        }
         await downloadLocalDataset(dataset);
       });
       row.appendChild(download);

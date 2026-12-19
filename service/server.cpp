@@ -65,6 +65,9 @@ struct TServerDataset {
     std::string Name;
     std::filesystem::path Path;
     EDatasetKind Kind = EDatasetKind::Server;
+    // Non-empty for a `remote` dataset: file name -> source URL. Path is then
+    // the cache directory the files are fetched into on first download.
+    std::vector<std::pair<std::string, std::string>> RemoteFiles;
     llvm::json::Object Json;
 };
 
@@ -244,9 +247,144 @@ TDataDirArg ParseDataDirArg(
 struct TDataDirEntry {
     EDatasetKind Kind = EDatasetKind::Server;
     TDataDirArg Dir;
+    // Set for `remote <url-template> [alias]`; Kind is Local and Dir.Path unused.
+    std::string RemoteTemplate;
 };
 
-// `<server|local> <path> [alias]` per line, '#' starts a comment.
+constexpr size_t MaxRemoteFiles = 1000;
+
+// TPipe runs the program with execv, which does not search PATH.
+std::string FindExecutable(const std::string& name) {
+    const char* pathEnv = std::getenv("PATH");
+    std::string paths = pathEnv ? pathEnv : "/usr/local/bin:/usr/bin:/bin";
+    std::istringstream stream(paths);
+    for (std::string dir; std::getline(stream, dir, ':'); ) {
+        if (dir.empty()) {
+            continue;
+        }
+        const auto candidate = std::filesystem::path(dir) / name;
+        if (::access(candidate.c_str(), X_OK) == 0) {
+            return candidate.string();
+        }
+    }
+    return name;
+}
+
+// One `{A..B}` group of a remote URL template.
+struct TRemoteRange {
+    std::vector<std::string> Values;
+};
+
+// Expands `{2023-01..2024-12}` (months) and `{1..12}` / `{01..12}` (integers,
+// zero padding of the start is kept). Returns false on a malformed group.
+bool ParseRemoteRange(std::string_view text, TRemoteRange& range) {
+    const auto dots = text.find("..");
+    if (dots == std::string_view::npos) {
+        return false;
+    }
+    const auto from = text.substr(0, dots);
+    const auto to = text.substr(dots + 2);
+    auto isDigits = [](std::string_view v) {
+        return !v.empty() && std::all_of(v.begin(), v.end(),
+            [](char c) { return c >= '0' && c <= '9'; });
+    };
+    auto isMonth = [&](std::string_view v) {
+        return v.size() == 7 && v[4] == '-' && isDigits(v.substr(0, 4)) &&
+            isDigits(v.substr(5)) && std::stoi(std::string(v.substr(5))) >= 1 &&
+            std::stoi(std::string(v.substr(5))) <= 12;
+    };
+    if (isMonth(from) && isMonth(to)) {
+        int y = std::stoi(std::string(from.substr(0, 4)));
+        int m = std::stoi(std::string(from.substr(5)));
+        const int yEnd = std::stoi(std::string(to.substr(0, 4)));
+        const int mEnd = std::stoi(std::string(to.substr(5)));
+        while ((y < yEnd || (y == yEnd && m <= mEnd)) &&
+               range.Values.size() <= MaxRemoteFiles)
+        {
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "%04d-%02d", y, m);
+            range.Values.emplace_back(buf);
+            if (++m > 12) {
+                m = 1;
+                ++y;
+            }
+        }
+        return !range.Values.empty();
+    }
+    if (isDigits(from) && isDigits(to) && from.size() < 10 && to.size() < 10) {
+        const long begin = std::stol(std::string(from));
+        const long end = std::stol(std::string(to));
+        const size_t width = from.front() == '0' ? from.size() : 0;
+        for (long v = begin; v <= end && range.Values.size() <= MaxRemoteFiles; ++v) {
+            std::string value = std::to_string(v);
+            if (value.size() < width) {
+                value.insert(0, width - value.size(), '0');
+            }
+            range.Values.push_back(std::move(value));
+        }
+        return !range.Values.empty();
+    }
+    return false;
+}
+
+// Expands a remote URL template into (file name, url) pairs. Only http(s)
+// URLs whose last path segment ends in `.parquet` are accepted.
+std::vector<std::pair<std::string, std::string>> ExpandRemoteTemplate(
+    const std::string& text)
+{
+    std::vector<std::pair<std::string, std::string>> result;
+    if (!(text.starts_with("https://") || text.starts_with("http://"))) {
+        return result;
+    }
+    std::vector<std::string> urls{""};
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const auto open = text.find('{', pos);
+        std::string literal = text.substr(pos, open == std::string::npos ? open : open - pos);
+        for (auto& url : urls) {
+            url += literal;
+        }
+        if (open == std::string::npos) {
+            break;
+        }
+        const auto close = text.find('}', open);
+        TRemoteRange range;
+        if (close == std::string::npos ||
+            !ParseRemoteRange(std::string_view(text).substr(open + 1, close - open - 1), range))
+        {
+            return {};
+        }
+        std::vector<std::string> next;
+        for (const auto& url : urls) {
+            for (const auto& value : range.Values) {
+                next.push_back(url + value);
+                if (next.size() > MaxRemoteFiles) {
+                    return {};
+                }
+            }
+        }
+        urls = std::move(next);
+        pos = close + 1;
+    }
+
+    std::unordered_map<std::string, bool> seen;
+    for (auto& url : urls) {
+        const auto query = url.find_first_of("?#");
+        const auto path = url.substr(0, query);
+        const auto name = path.substr(path.find_last_of('/') + 1);
+        if (name.size() <= 8 || !name.ends_with(".parquet") ||
+            name.find_first_of("\\/\"") != std::string::npos || seen[name])
+        {
+            return {};
+        }
+        seen[name] = true;
+        result.emplace_back(name, std::move(url));
+    }
+    return result;
+}
+
+// `<server|local> <path> [alias]` or `remote <url-template> [alias]` per line,
+// '#' starts a comment.
 std::vector<TDataDirEntry> ReadDatasetMap(const std::filesystem::path& root) {
     std::vector<TDataDirEntry> entries;
     const auto mapPath = root / DatasetMapName;
@@ -271,7 +409,17 @@ std::vector<TDataDirEntry> ReadDatasetMap(const std::filesystem::path& root) {
         }
 
         EDatasetKind kind;
-        if (kindText == "server") {
+        if (kindText == "remote") {
+            const auto templateEnd = rest.find_first_of(" \t");
+            TDataDirEntry entry;
+            entry.Kind = EDatasetKind::Local;
+            entry.RemoteTemplate = rest.substr(0, templateEnd);
+            if (templateEnd != std::string::npos) {
+                entry.Dir.Alias = Trim(std::string_view(rest).substr(templateEnd));
+            }
+            entries.push_back(std::move(entry));
+            continue;
+        } else if (kindText == "server") {
             kind = EDatasetKind::Server;
         } else if (kindText == "local") {
             kind = EDatasetKind::Local;
@@ -980,8 +1128,40 @@ private:
             ServerDatasets_.push_back(std::move(dataset));
         };
 
+        auto addRemote = [&](const TDataDirEntry& entry, size_t index) {
+            auto files = ExpandRemoteTemplate(entry.RemoteTemplate);
+            if (files.empty()) {
+                std::cerr << "[QumirDB Web] skip remote dataset, bad template: "
+                          << entry.RemoteTemplate << "\n";
+                return;
+            }
+            const fs::path cacheRoot = Options_.CacheDir.empty()
+                ? fs::temp_directory_path() / "qumirdb-cache"
+                : fs::path(Options_.CacheDir);
+            const auto key = std::to_string(std::hash<std::string>{}(entry.RemoteTemplate));
+            std::error_code ec;
+            const fs::path dir = cacheRoot / "remote" / key;
+            fs::create_directories(dir, ec);
+            if (ec) {
+                std::cerr << "[QumirDB Web] cannot create " << dir << ": " << ec.message() << "\n";
+                return;
+            }
+            TServerDataset dataset;
+            dataset.Id = "local:" + std::to_string(index);
+            dataset.Name = entry.Dir.Alias ? *entry.Dir.Alias : files.front().first;
+            dataset.Path = dir;
+            dataset.Kind = EDatasetKind::Local;
+            dataset.RemoteFiles = std::move(files);
+            dataset.Json = BuildDatasetJson(dataset);
+            ServerDatasets_.push_back(std::move(dataset));
+        };
+
         for (const auto& root : Options_.DataRoots) {
             for (const auto& entry : ReadDatasetMap(ExpandUserPath(root))) {
+                if (!entry.RemoteTemplate.empty()) {
+                    addRemote(entry, localIndex++);
+                    continue;
+                }
                 addDir(
                     entry.Dir,
                     entry.Kind,
@@ -1051,7 +1231,20 @@ private:
         }
 
         llvm::json::Array sourceFiles;
-        if (dataset.Kind == EDatasetKind::Local) {
+        if (dataset.Kind == EDatasetKind::Local && !dataset.RemoteFiles.empty()) {
+            // Every file of the template is listed; only fetched ones have
+            // table metadata and a known size.
+            for (const auto& [name, url] : dataset.RemoteFiles) {
+                std::error_code ec;
+                const auto size = fs::file_size(dataset.Path / name, ec);
+                sourceFiles.push_back(llvm::json::Object{
+                    {"name", name},
+                    {"size", ec ? 0 : static_cast<int64_t>(size)},
+                    {"url", "/api/local-data/" + UrlEncode(dataset.Id) + "/" +
+                        UrlEncode(name)},
+                });
+            }
+        } else if (dataset.Kind == EDatasetKind::Local) {
             for (const auto& file : files) {
                 std::error_code ec;
                 const auto size = fs::file_size(file, ec);
@@ -1070,6 +1263,9 @@ private:
         };
         if (dataset.Kind == EDatasetKind::Local) {
             source["files"] = std::move(sourceFiles);
+            if (!dataset.RemoteFiles.empty()) {
+                source["remote"] = true;
+            }
         }
 
         return llvm::json::Object{
@@ -1143,6 +1339,65 @@ private:
         }
     }
 
+    // Downloads `url` into `target` with curl (a temp file renamed on
+    // success, so a partial download is never served). Only URLs from a
+    // datasets.map template reach this. Returns an error text, empty on success.
+    TFuture<std::string> FetchRemoteFile(
+        const std::string& url, const std::filesystem::path& target)
+    {
+        static std::atomic<uint64_t> nextId{0};
+        const auto temp = target.string() + ".part." +
+            std::to_string(nextId.fetch_add(1, std::memory_order_relaxed));
+        auto pipe = Options_.PipeFactory(
+            FindExecutable("curl"),
+            std::vector<std::string>{
+                "--fail", "--silent", "--show-error", "--location",
+                "--proto", "=http,https", "--max-redirs", "5",
+                "--max-filesize", "4294967296", "--max-time", "1800",
+                "--output", temp, "--", url},
+            /*stderrToStdout=*/true);
+        pipe.CloseWrite();
+
+        std::string output;
+        char buf[512];
+        auto reader = TByteReader(pipe);
+        for (;;) {
+            ssize_t n = co_await reader.ReadSome(buf, sizeof(buf));
+            if (n < 0) {
+                continue;
+            }
+            if (n == 0) {
+                break;
+            }
+            if (output.size() < 2048) {
+                output.append(buf, static_cast<size_t>(n));
+            }
+        }
+        const int exitCode = co_await WaitForPipe(pipe);
+
+        std::error_code ec;
+        auto fail = [&](std::string message) {
+            std::filesystem::remove(temp, ec);
+            return message;
+        };
+        if (exitCode != 0) {
+            co_return fail("curl exited with " + std::to_string(exitCode) + ": " + output);
+        }
+        char magic[4] = {};
+        {
+            std::ifstream input(temp, std::ios::binary);
+            input.read(magic, sizeof(magic));
+            if (input.gcount() != 4 || std::memcmp(magic, "PAR1", 4) != 0) {
+                co_return fail("not a parquet file");
+            }
+        }
+        std::filesystem::rename(temp, target, ec);
+        if (ec) {
+            co_return fail("rename failed: " + ec.message());
+        }
+        co_return std::string{};
+    }
+
     TFuture<void> ServeLocalData(TResponse& response, const std::string& uriPath) {
         namespace fs = std::filesystem;
         constexpr std::string_view prefix = "/api/local-data/";
@@ -1170,6 +1425,30 @@ private:
         }
 
         std::error_code ec;
+        if (!dataset->RemoteFiles.empty()) {
+            const auto remote = std::find_if(
+                dataset->RemoteFiles.begin(), dataset->RemoteFiles.end(),
+                [&](const auto& item) { return item.first == fileName; });
+            if (remote == dataset->RemoteFiles.end()) {
+                response.SetStatus(404);
+                co_await SendText(response, "Not Found", "text/plain; charset=utf-8");
+                co_return;
+            }
+            if (!fs::exists(dataset->Path / rel, ec)) {
+                const auto error = co_await FetchRemoteFile(
+                    remote->second, dataset->Path / rel);
+                if (!error.empty()) {
+                    std::cerr << "[QumirDB Web] fetch " << remote->second
+                              << " failed: " << error << "\n";
+                    response.SetStatus(502);
+                    co_await SendText(response, "Failed to fetch the remote file",
+                        "text/plain; charset=utf-8");
+                    co_return;
+                }
+                // The table metadata of a fetched file is now available.
+                dataset->Json = BuildDatasetJson(*dataset);
+            }
+        }
         const fs::path base = fs::canonical(dataset->Path, ec);
         if (ec) {
             response.SetStatus(404);
@@ -1390,6 +1669,7 @@ int main(int argc, char** argv) {
                       << "\n--data-dir reads " << DatasetMapName
                       << " from the given directory; each line is\n"
                          "  <server|local> <path> [alias]\n"
+                         "  remote <url-template> [alias]   e.g. https://host/f_{2024-01..2024-12}.parquet\n"
                          "with '#' comments and paths taken relative to that directory.\n";
             return 0;
         }
