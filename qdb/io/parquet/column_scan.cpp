@@ -200,7 +200,7 @@ int64_t ReadIndices(
         top = std::max(top, static_cast<uint32_t>(indices[i]));
     }
     if (*valuesRead > 0 && top >= static_cast<uint32_t>(size)) {
-        throw NQumir::TError("parquet column scan: a dictionary index is out of range");
+        throw parquet::ParquetException("a dictionary index of column '", column.descr()->name(), "' is out of range");
     }
     dictionary = {entries, static_cast<size_t>(size)};
     return levels;
