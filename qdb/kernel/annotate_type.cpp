@@ -3648,41 +3648,37 @@ public:
         }
         const auto* input = Locals_.empty() ? &InputType_ : Types_.MakeStruct(std::vector(Fields_));
         std::vector<TExpanded> expanded;
-        // The conjunct of `expanded` that uses each local, exprs.size() while none does.
-        std::vector<size_t> owner(Locals_.size(), exprs.size());
         for (const auto& root : roots) {
             expanded.push_back(ExpandTree(Types_, root, *input, Annotation_, Tables_));
-            size_t head = expanded.size() - 1;
-            std::vector<size_t> used;
-            for (size_t i = 0; i < Locals_.size(); ++i) {
-                if (Uses(expanded.back().first, Locals_[i].Name)) {
-                    used.push_back(i);
-                    head = std::min(head, owner[i]);
-                }
-            }
-            // Conjuncts that use one local become one, in their order: `a && b`.
-            for (size_t i = head + 1; i < expanded.size(); ++i) {
-                expanded[head] = {Bin("&&", IsTrue(std::move(expanded[head])), IsTrue(std::move(expanded[i])),
-                    root->Location), Types_.Make<TBoolType>()};
-            }
-            expanded.resize(head + 1);
-            for (auto& index : owner) {
-                index = index < exprs.size() ? std::min(index, head) : index;
-            }
-            for (size_t i : used) {
-                owner[i] = head;
-            }
+        }
+        if (Locals_.empty()) {
+            return expanded;
+        }
+        // The conjuncts of a filter become one chain `c0 && c1 && …` and come apart after the
+        // declarations: a local that several of them use wraps those conjuncts only (Declare).
+        auto [expr, type] = std::move(expanded.front());
+        const auto loc = expr->Location;
+        for (size_t i = 1; i < expanded.size(); ++i) {
+            expr = Bin("&&", IsTrue({std::move(expr), type}), IsTrue(std::move(expanded[i])), loc);
+            type = Types_.Make<TBoolType>();
         }
         // Outer locals first: the value of one holds the uses of the locals inside it. An
         // untyped NULL stays bare, the caller replaces it.
         for (size_t i = Locals_.size(); i-- > 0;) {
-            for (auto& [expr, type] : expanded) {
-                if (size_t uses = Uses(expr, Locals_[i].Name); uses && !IsUntypedNull(expr, type)) {
-                    Declare(expr, Locals_[i], uses);
-                }
+            if (size_t uses = Uses(expr, Locals_[i].Name); uses && !IsUntypedNull(expr, type)) {
+                Declare(expr, Locals_[i], uses);
             }
         }
-        return expanded;
+        if (exprs.size() == 1) {
+            return {{expr, type}};
+        }
+        std::vector<TExprPtr> conjuncts;
+        Flatten(expr, "&&"_op, conjuncts);
+        std::vector<TExpanded> result;
+        for (auto& conjunct : conjuncts) {
+            result.emplace_back(std::move(conjunct), type);
+        }
+        return result;
     }
 
 private:
@@ -3745,6 +3741,17 @@ private:
         return uses;
     }
 
+    // The operands of the chain of `op` at `node`, left to right.
+    static void Flatten(const TExprPtr& node, TOperator op, std::vector<TExprPtr>& operands) {
+        auto maybeBinary = TMaybeNode<TBinaryExpr>(node);
+        if (maybeBinary && maybeBinary.Cast()->Operator == op) {
+            Flatten(maybeBinary.Cast()->Left(), op, operands);
+            Flatten(maybeBinary.Cast()->Right(), op, operands);
+            return;
+        }
+        operands.push_back(node);
+    }
+
     // Declares `local` at the lowest node that holds all `total` of its uses, the construct
     // that shares it. Returns the uses under `node`, plus one once the declaration is there,
     // so that no ancestor declares it again.
@@ -3755,13 +3762,44 @@ private:
             uses += child ? Declare(child, local, total) : 0;
         }
         if (uses == total) {
-            node = NOz::Block({
-                NOz::Var(local.Name, ToQumirType(Types_, local.Type)),
-                NOz::Assign(local.Name, local.Value),
-                std::move(node)});
+            DeclareAround(node, local);
             ++uses;
         }
         return uses;
+    }
+
+    // In a chain of `&&` or `||` (a plan pass may rebuild one left-deep) the declaration wraps
+    // only the operands from the first use to the last, in their order, so that an operand
+    // before them, like a guard, still runs first: `g && {var s = …; c1 && c2}`.
+    void DeclareAround(TExprPtr& node, const TLocal& local) {
+        auto maybeBinary = TMaybeNode<TBinaryExpr>(node);
+        const auto op = maybeBinary && maybeBinary.Cast()->Operator == "||"_op ? "||"_op : "&&"_op;
+        std::vector<TExprPtr> operands;
+        Flatten(node, op, operands);
+        size_t first = operands.size();
+        size_t last = 0;
+        for (size_t i = 0; i < operands.size(); ++i) {
+            if (Uses(operands[i], local.Name)) {
+                first = std::min(first, i);
+                last = i;
+            }
+        }
+        auto run = NOz::Block({
+            NOz::Var(local.Name, ToQumirType(Types_, local.Type)),
+            NOz::Assign(local.Name, local.Value),
+            Join(op, operands, first, last + 1)});
+        operands.erase(operands.begin() + first + 1, operands.begin() + last + 1);
+        operands[first] = std::move(run);
+        node = Join(op, operands, 0, operands.size());
+    }
+
+    // operands[begin] op … op operands[end - 1], left-deep.
+    static TExprPtr Join(TOperator op, const std::vector<TExprPtr>& operands, size_t begin, size_t end) {
+        auto joined = operands[begin];
+        for (size_t i = begin + 1; i < end; ++i) {
+            joined = NOz::Bin(op, std::move(joined), operands[i]);
+        }
+        return joined;
     }
 
     TExprPtr IsTrue(TExpanded expanded) {

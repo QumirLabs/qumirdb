@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "schema": "<struct (k i64) (lo i64)>",
+  "rows": [
+    ["1", "0"]
+  ]
+}

@@ -1,6 +1,0 @@
-sort [b asc, c asc]
-└─ project (b, c, n)
-   └─ aggregate keys=[gb_0, gb_1] aggs=[count_0=count]
-      └─ project (gb_0, gb_1)
-         └─ filter (&& (<= (cast "air" <named StringView>) (call lower |t.m|)) (<= (call lower |t.m|) (cast "rail" <named StringView>)))
-            └─ source t AS t row-groups (&& (<= (cast "air" <named StringView>) (call lower |t.m|)) (<= (call lower |t.m|) (cast "rail" <named StringView>)))
