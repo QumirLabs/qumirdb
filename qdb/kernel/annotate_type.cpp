@@ -7,6 +7,8 @@
 #include <qdb/kernel/query_modules.h>
 #include <qdb/kernel/vm_function.h>
 #include <qdb/plan/clone_expr.h>
+#include <qdb/plan/passes/flatten_conjuncts.h>
+#include <qdb/plan/passes/flatten_disjuncts.h>
 #include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
@@ -3656,14 +3658,18 @@ public:
         }
         // The conjuncts of a filter become one chain `c0 && c1 && ...` and come apart after the
         // declarations: a local that several of them use wraps those conjuncts only (Declare).
-        auto [expr, type] = std::move(expanded.front());
-        const auto loc = expr->Location;
-        for (size_t i = 1; i < expanded.size(); ++i) {
-            expr = Bin("&&", IsTrue({std::move(expr), type}), IsTrue(std::move(expanded[i])), loc);
+        auto [expr, type] = expanded.front();
+        if (expanded.size() > 1) {
+            std::vector<TExprPtr> conjuncts;
+            for (auto& conjunct : expanded) {
+                conjuncts.push_back(IsTrue(std::move(conjunct)));
+            }
+            expr = Combine(conjuncts, "&&"_op);
             type = Types_.Make<TBoolType>();
         }
-        // Outer locals first: the value of one holds the uses of the locals inside it. An
-        // untyped NULL stays bare, the caller replaces it.
+        // Outer locals first: the value of one holds the uses of the locals inside it. Extract
+        // numbers siblings in tree order, so of two interleaved locals the earlier wraps the later
+        // and each value runs at its first use. An untyped NULL stays bare, the caller replaces it.
         for (size_t i = Locals_.size(); i-- > 0;) {
             if (size_t uses = Uses(expr, Locals_[i].Name); uses && !IsUntypedNull(expr, type)) {
                 Declare(expr, Locals_[i], uses);
@@ -3673,7 +3679,7 @@ public:
             return {{expr, type}};
         }
         std::vector<TExprPtr> conjuncts;
-        Flatten(expr, "&&"_op, conjuncts);
+        FlattenConjuncts(expr, conjuncts);
         std::vector<TExpanded> result;
         for (auto& conjunct : conjuncts) {
             result.emplace_back(std::move(conjunct), type);
@@ -3741,17 +3747,6 @@ private:
         return uses;
     }
 
-    // The operands of the chain of `op` at `node`, left to right.
-    static void Flatten(const TExprPtr& node, TOperator op, std::vector<TExprPtr>& operands) {
-        auto maybeBinary = TMaybeNode<TBinaryExpr>(node);
-        if (maybeBinary && maybeBinary.Cast()->Operator == op) {
-            Flatten(maybeBinary.Cast()->Left(), op, operands);
-            Flatten(maybeBinary.Cast()->Right(), op, operands);
-            return;
-        }
-        operands.push_back(node);
-    }
-
     // Declares `local` at the lowest node that holds all `total` of its uses, the construct
     // that shares it. Returns the uses under `node`, plus one once the declaration is there,
     // so that no ancestor declares it again.
@@ -3775,7 +3770,11 @@ private:
         auto maybeBinary = TMaybeNode<TBinaryExpr>(node);
         const auto op = maybeBinary && maybeBinary.Cast()->Operator == "||"_op ? "||"_op : "&&"_op;
         std::vector<TExprPtr> operands;
-        Flatten(node, op, operands);
+        if (op == "||"_op) {
+            FlattenDisjuncts(node, operands);
+        } else {
+            FlattenConjuncts(node, operands);
+        }
         size_t first = operands.size();
         size_t last = 0;
         for (size_t i = 0; i < operands.size(); ++i) {
@@ -3787,19 +3786,10 @@ private:
         auto run = NOz::Block({
             NOz::Var(local.Name, ToQumirType(Types_, local.Type)),
             NOz::Assign(local.Name, local.Value),
-            Join(op, operands, first, last + 1)});
+            Combine(std::vector(operands.begin() + first, operands.begin() + last + 1), op)});
         operands.erase(operands.begin() + first + 1, operands.begin() + last + 1);
         operands[first] = std::move(run);
-        node = Join(op, operands, 0, operands.size());
-    }
-
-    // operands[begin] op ... op operands[end - 1], left-deep.
-    static TExprPtr Join(TOperator op, const std::vector<TExprPtr>& operands, size_t begin, size_t end) {
-        auto joined = operands[begin];
-        for (size_t i = begin + 1; i < end; ++i) {
-            joined = NOz::Bin(op, std::move(joined), operands[i]);
-        }
-        return joined;
+        node = Combine(operands, op);
     }
 
     TExprPtr IsTrue(TExpanded expanded) {

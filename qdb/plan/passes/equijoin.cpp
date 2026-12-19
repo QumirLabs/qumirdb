@@ -174,16 +174,6 @@ bool SingleRelation(const TConjuct& conj) {
     return !first;
 }
 
-TExprPtr Combine(const std::vector<TExprPtr>& parts, TOperator op) {
-    TExprPtr result;
-    for (const auto& part : parts) {
-        result = result
-            ? NQumir::MakeIntrusive<TBinaryExpr>(part->Location, op, result, part)
-            : part;
-    }
-    return result;
-}
-
 // Weakens a disjunction into a single-side necessary condition: per disjunct,
 // keep only the atoms over `side`; if a disjunct constrains no `side` column,
 // nothing can be derived. Returns null when there is nothing to push.
