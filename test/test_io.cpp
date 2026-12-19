@@ -1812,6 +1812,10 @@ public:
         return static_cast<size_t>(std::ranges::count(Selection_, 1));
     }
 
+    const uint8_t* Selection() const override {
+        return Selection_.data();
+    }
+
     void Attach(TRowSet& batch) override {
         Kept.push_back(std::move(Selection_));
         batch.Selection = Kept.back().data();
@@ -1827,19 +1831,64 @@ private:
     std::vector<uint8_t> Selection_;
 };
 
+// Makes the dictionary page of a column chunk of 1000 entries claim 64, so its data pages
+// index past it.
+void ShrinkDictionary(const std::string& path, int rowGroup, int column) {
+    std::string bytes;
+    {
+        std::ifstream in(path, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    const int64_t dictionaryOffset = parquet::ParquetFileReader::OpenFile(path)
+        ->metadata()->RowGroup(rowGroup)->ColumnChunk(column)->dictionary_page_offset();
+    ASSERT_GT(dictionaryOffset, 0);
+    // PageHeader in Thrift compact: field 7 is the DictionaryPageHeader, its field 1 is num_values.
+    auto varintEnd = [&](size_t pos) {
+        while (bytes[pos++] & 0x80) {
+        }
+        return pos;
+    };
+    size_t pos = static_cast<size_t>(dictionaryOffset);
+    int field = 0;
+    bool patched = false;
+    while (!patched) {
+        const auto header = static_cast<uint8_t>(bytes[pos++]);
+        field += header >> 4;
+        if (field == 7 && (header & 0x0F) == 12) {
+            ASSERT_EQ(static_cast<uint8_t>(bytes[pos]), 0x15);
+            ASSERT_EQ(varintEnd(pos + 1) - (pos + 1), 2u);
+            // Zigzag varints: 1000 entries become 64.
+            ASSERT_EQ(static_cast<uint8_t>(bytes[pos + 1]), 0xD0);
+            ASSERT_EQ(static_cast<uint8_t>(bytes[pos + 2]), 0x0F);
+            bytes[pos + 1] = static_cast<char>(0x80);
+            bytes[pos + 2] = 0x01;
+            patched = true;
+        } else {
+            pos = varintEnd(pos);
+        }
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
 } // namespace
 
 // A filtered scan decodes the filter's key of a batch and runs the filter before it decodes the
-// other columns. A batch the filter drops whole comes back empty, and the next batches still
-// line up with their keys across row groups.
+// other columns. A batch the filter drops whole comes back empty with its other columns skipped,
+// not decoded, and the next batches still line up with their keys across row groups. From
+// dictionary pages, the other columns are stored only for the rows the filter keeps.
 TEST(IOTest, FilteredScanProbesTheKeysOfABatchFirst) {
     constexpr int64_t batchRows = int64_t{1} << 18;
     constexpr int64_t rows = 3 * batchRows;
+    constexpr int64_t rowGroupRows = 100000;
     auto value = [](int64_t row) -> std::optional<int32_t> {
         if (row % 7 == 3) {
             return std::nullopt;
         }
         return static_cast<int32_t>(row % 50);
+    };
+    auto plainOf = [](int64_t row) {
+        return row % 1000 * 3;
     };
     // The filter drops the second batch whole and keeps every tenth row of the others.
     auto keep = [](int64_t key) {
@@ -1854,7 +1903,7 @@ TEST(IOTest, FilteredScanProbesTheKeysOfABatchFirst) {
             ASSERT_TRUE(keys.Append(row).ok());
             const auto v = value(row);
             ASSERT_TRUE((v ? values.Append(*v) : values.AppendNull()).ok());
-            ASSERT_TRUE(plain.Append(row * 3).ok());
+            ASSERT_TRUE(plain.Append(plainOf(row)).ok());
         }
         auto schema = arrow::schema({
             arrow::field("k", arrow::int64(), false),
@@ -1864,8 +1913,12 @@ TEST(IOTest, FilteredScanProbesTheKeysOfABatchFirst) {
         auto table = arrow::Table::Make(schema, {
             keys.Finish().ValueOrDie(), values.Finish().ValueOrDie(), plain.Finish().ValueOrDie()});
         auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
-        ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, 100000).ok());
+        ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, rowGroupRows).ok());
+        ASSERT_TRUE(output->Close().ok());
     }
+    // Row group 3 lies inside the dropped batch: a decode of its column p would fail.
+    ShrinkDictionary(path, 3, 2);
+    ASSERT_FALSE(HasFatalFailure());
     TKeyFilter filter(keep);
     NQdb::TParquetFile file(path);
     auto source = file.MakeSource(std::nullopt, TColumnNames{"k", "v", "p"});
@@ -1889,7 +1942,7 @@ TEST(IOTest, FilteredScanProbesTheKeysOfABatchFirst) {
             const int64_t row = keys[i];
             ASSERT_EQ(row, keys[0] + i);
             ASSERT_EQ(rowSet.Selection[i] != 0, keep(row)) << "row " << row;
-            EXPECT_EQ(plain[i], row * 3) << "row " << row;
+            EXPECT_EQ(plain[i], rowSet.Selection[i] ? plainOf(row) : 0) << "row " << row;
             if (!rowSet.Selection[i]) {
                 continue;
             }
@@ -1912,6 +1965,119 @@ TEST(IOTest, FilteredScanProbesTheKeysOfABatchFirst) {
     EXPECT_EQ(kept, expected);
     EXPECT_EQ(filter.Batches, 3u);
     EXPECT_TRUE(filter.KeysFirst);
+}
+
+// A batch the filter drops in a row group of more than 2^18 rows ends inside a page: the skip
+// passes part of the page, and the next batch reads on from the row after it. Strings read as
+// codes and as values, booleans, FLBA decimals and numbers read as dictionary indices, in v1
+// and v2 pages of a few kilobytes.
+TEST(IOTest, FilteredScanSkipsToTheMiddleOfAPage) {
+    constexpr int64_t batchRows = int64_t{1} << 18;
+    constexpr int64_t rows = batchRows + 3000;
+    auto label = [](int64_t row) {
+        return "label-" + std::to_string(row % 37);
+    };
+    auto text = [](int64_t row) -> std::optional<std::string> {
+        if (row % 11 == 4) {
+            return std::nullopt;
+        }
+        return "row-" + std::to_string(row);
+    };
+    auto flag = [](int64_t row) {
+        return row % 3 == 1;
+    };
+    auto decimal = [](int64_t row) {
+        return (static_cast<__int128>(row) << 64) + row * 7 - 5000;
+    };
+    auto number = [](int64_t row) {
+        return static_cast<int32_t>(row % 1000);
+    };
+    const auto decimalType = arrow::decimal128(30, 2);
+    for (const auto version : {parquet::ParquetDataPageVersion::V1, parquet::ParquetDataPageVersion::V2}) {
+        const std::string name = version == parquet::ParquetDataPageVersion::V1 ? "v1" : "v2";
+        const std::string path = "/tmp/test_io_qdb_skip_in_page.parquet";
+        {
+            arrow::Int64Builder keys;
+            arrow::StringBuilder labels;
+            arrow::StringBuilder texts;
+            arrow::BooleanBuilder flags;
+            arrow::Decimal128Builder decimals(decimalType);
+            arrow::Int32Builder numbers;
+            for (int64_t row = 0; row < rows; ++row) {
+                ASSERT_TRUE(keys.Append(row).ok());
+                ASSERT_TRUE(labels.Append(label(row)).ok());
+                const auto value = text(row);
+                ASSERT_TRUE((value ? texts.Append(*value) : texts.AppendNull()).ok());
+                ASSERT_TRUE(flags.Append(flag(row)).ok());
+                const __int128 unscaled = decimal(row);
+                ASSERT_TRUE(decimals.Append(arrow::Decimal128(
+                    static_cast<int64_t>(unscaled >> 64), static_cast<uint64_t>(unscaled))).ok());
+                ASSERT_TRUE(numbers.Append(number(row)).ok());
+            }
+            auto schema = arrow::schema({
+                arrow::field("k", arrow::int64(), false),
+                arrow::field("s", arrow::utf8(), false),
+                arrow::field("t", arrow::utf8()),
+                arrow::field("b", arrow::boolean(), false),
+                arrow::field("d", decimalType, false),
+                arrow::field("n", arrow::int32(), false),
+            });
+            auto table = arrow::Table::Make(schema, {
+                keys.Finish().ValueOrDie(), labels.Finish().ValueOrDie(), texts.Finish().ValueOrDie(),
+                flags.Finish().ValueOrDie(), decimals.Finish().ValueOrDie(), numbers.Finish().ValueOrDie()});
+            parquet::WriterProperties::Builder properties;
+            properties.data_pagesize(3000)->write_batch_size(777)->data_page_version(version);
+            auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+            ASSERT_TRUE(parquet::arrow::WriteTable(
+                *table, arrow::default_memory_pool(), output, rows, properties.build()).ok());
+            ASSERT_TRUE(output->Close().ok());
+        }
+        // The filter drops the first batch whole and keeps every tenth row of the second.
+        TKeyFilter filter([](int64_t key) {
+            return key >= batchRows && key % 10 == 0;
+        });
+        NQdb::TParquetFile file(path);
+        auto source = file.MakeSource(std::nullopt, TColumnNames{"k", "s", "t", "b", "d", "n"}, {{.Name = "s"}});
+        std::vector<int64_t> firstKeys;
+        int64_t kept = 0;
+        TRowSet rowSet{};
+        while (source->NextFiltered(rowSet, filter)) {
+            if (!rowSet.RowCount) {
+                continue;
+            }
+            ASSERT_EQ(rowSet.ColumnCount, 6) << name;
+            const auto* keys = reinterpret_cast<const int64_t*>(rowSet.Columns[0].Data);
+            const auto& texts = rowSet.Columns[2];
+            const auto& flags = rowSet.Columns[3];
+            const auto* decimals = reinterpret_cast<const __int128*>(rowSet.Columns[4].Data);
+            const auto* numbers = reinterpret_cast<const int32_t*>(rowSet.Columns[5].Data);
+            firstKeys.push_back(keys[0]);
+            for (int64_t i = 0; i < rowSet.RowCount; ++i) {
+                if (!rowSet.Selection[i]) {
+                    continue;
+                }
+                const int64_t row = keys[i];
+                ++kept;
+                ASSERT_EQ(DictionaryEntry(rowSet.Columns[1], i), label(row)) << name << " row " << row;
+                const int64_t bit = texts.MaskBitOffset + i;
+                const bool valid = !texts.Mask || (texts.Mask[bit / 8] >> (bit % 8) & 1);
+                ASSERT_EQ(valid, text(row).has_value()) << name << " row " << row;
+                if (valid) {
+                    const auto* offsets = static_cast<const int32_t*>(texts.Offsets);
+                    const std::string value(texts.Data + (offsets[i] - offsets[0]),
+                        static_cast<size_t>(offsets[i + 1] - offsets[i]));
+                    ASSERT_EQ(value, *text(row)) << name << " row " << row;
+                }
+                const int64_t flagBit = flags.DataBitOffset + i;
+                ASSERT_EQ((flags.Data[flagBit / 8] >> (flagBit % 8) & 1) != 0, flag(row)) << name << " row " << row;
+                ASSERT_TRUE(decimals[i] == decimal(row)) << name << " row " << row;
+                ASSERT_EQ(numbers[i], number(row)) << name << " row " << row;
+            }
+            NQdb::Release(&rowSet);
+        }
+        EXPECT_EQ(firstKeys, (std::vector<int64_t>{batchRows})) << name;
+        EXPECT_EQ(kept, 300) << name;
+    }
 }
 
 // The scan reads a string column as codes only when the footer proves it for every chunk
@@ -1981,43 +2147,8 @@ TEST(IOTest, DictionaryIndexPastTheDictionaryFailsTheScan) {
         ASSERT_TRUE(parquet::arrow::WriteTable(
             *table, arrow::default_memory_pool(), output, rows, properties.build()).ok());
     }
-    std::string bytes;
-    {
-        std::ifstream in(path, std::ios::binary);
-        bytes.assign(std::istreambuf_iterator<char>(in), {});
-    }
-    const int64_t dictionaryOffset = parquet::ParquetFileReader::OpenFile(path)
-        ->metadata()->RowGroup(0)->ColumnChunk(0)->dictionary_page_offset();
-    ASSERT_GT(dictionaryOffset, 0);
-    // PageHeader in Thrift compact: field 7 is the DictionaryPageHeader, its field 1 is num_values.
-    auto varintEnd = [&](size_t pos) {
-        while (bytes[pos++] & 0x80) {
-        }
-        return pos;
-    };
-    size_t pos = static_cast<size_t>(dictionaryOffset);
-    int field = 0;
-    bool patched = false;
-    while (!patched) {
-        const auto header = static_cast<uint8_t>(bytes[pos++]);
-        field += header >> 4;
-        if (field == 7 && (header & 0x0F) == 12) {
-            ASSERT_EQ(static_cast<uint8_t>(bytes[pos]), 0x15);
-            ASSERT_EQ(varintEnd(pos + 1) - (pos + 1), 2u);
-            // Zigzag varints: 1000 entries become 64.
-            ASSERT_EQ(static_cast<uint8_t>(bytes[pos + 1]), 0xD0);
-            ASSERT_EQ(static_cast<uint8_t>(bytes[pos + 2]), 0x0F);
-            bytes[pos + 1] = static_cast<char>(0x80);
-            bytes[pos + 2] = 0x01;
-            patched = true;
-        } else {
-            pos = varintEnd(pos);
-        }
-    }
-    {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    }
+    ShrinkDictionary(path, 0, 0);
+    ASSERT_FALSE(HasFatalFailure());
 
     NQdb::TParquetFile file(path);
     auto source = file.MakeSource(std::nullopt, TColumnNames{"s"}, {{.Name = "s"}});

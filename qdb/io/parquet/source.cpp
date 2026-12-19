@@ -1417,19 +1417,25 @@ bool TParquetSource::ReadNext(TRowSet& rowSet, IScanFilter* filter) {
         ReadBatch(rows, reads, rowSet);
         return true;
     }
-    const size_t kept = FilterKeys(rows, keyScans, *filter, reads);
-    ReadBatch(rows, reads, rowSet);
-    if (!kept) {
-        // Its other columns are read all the same, so their readers stay at the next batch.
-        Release(&rowSet);
+    if (!FilterKeys(rows, keyScans, *filter, reads)) {
+        // The other columns of a batch the filters drop are not decoded.
+        for (size_t scan = 0; scan < ColumnScans_.size(); ++scan) {
+            if (!reads[scan].Values) {
+                ColumnScans_[scan].Scan->Skip(rows);
+            }
+        }
+        Advance(rows, nullptr);
         rowSet = TRowSet{};
         return true;
     }
+    ReadBatch(rows, reads, rowSet, filter->Selection());
     filter->Attach(rowSet);
     return true;
 }
 
-void TParquetSource::ReadBatch(int64_t rows, std::vector<TColumnRead>& reads, TRowSet& rowSet) {
+void TParquetSource::ReadBatch(
+    int64_t rows, std::vector<TColumnRead>& reads, TRowSet& rowSet, const uint8_t* selection)
+{
     std::vector<std::shared_ptr<const TScanDictionary>> dictionaries;
     std::vector<std::shared_ptr<arrow::Array>> columns;
     columns.reserve(SelectedColumns_.size());
@@ -1442,7 +1448,7 @@ void TParquetSource::ReadBatch(int64_t rows, std::vector<TColumnRead>& reads, TR
         }
         auto& read = reads[nextScan];
         if (!read.Values) {
-            read = ColumnScans_[nextScan].Scan->Read(rows);
+            read = ColumnScans_[nextScan].Scan->Read(rows, selection);
         }
         ++nextScan;
         auto& column = read.Values;
@@ -1465,6 +1471,28 @@ void TParquetSource::ReadBatch(int64_t rows, std::vector<TColumnRead>& reads, TR
             throw std::runtime_error(status.ToString());
         }
     }
+    Advance(rows, rowIds ? &*rowIds : nullptr);
+    if (rowIds) {
+        auto rowIdArray = rowIds->Finish();
+        if (!rowIdArray.ok()) {
+            throw std::runtime_error(rowIdArray.status().ToString());
+        }
+        auto withRowIds = batch->AddColumn(
+            batch->num_columns(),
+            arrow::field(
+                std::string(InternalRowIdColumnName),
+                arrow::uint64(),
+                false),
+            *rowIdArray);
+        if (!withRowIds.ok()) {
+            throw std::runtime_error(withRowIds.status().ToString());
+        }
+        batch = std::move(*withRowIds);
+    }
+    RecordBatchToRowSet(std::move(batch), rowSet, std::move(dictionaries));
+}
+
+void TParquetSource::Advance(int64_t rows, arrow::UInt64Builder* rowIds) {
     for (int64_t left = rows; left > 0;) {
         if (ReaderRowOffset_ == RowGroupRows()) {
             ++ReaderRowGroupIndex_;
@@ -1484,24 +1512,6 @@ void TParquetSource::ReadBatch(int64_t rows, std::vector<TColumnRead>& reads, TR
         ReaderRowOffset_ += count;
         left -= count;
     }
-    if (rowIds) {
-        auto rowIdArray = rowIds->Finish();
-        if (!rowIdArray.ok()) {
-            throw std::runtime_error(rowIdArray.status().ToString());
-        }
-        auto withRowIds = batch->AddColumn(
-            batch->num_columns(),
-            arrow::field(
-                std::string(InternalRowIdColumnName),
-                arrow::uint64(),
-                false),
-            *rowIdArray);
-        if (!withRowIds.ok()) {
-            throw std::runtime_error(withRowIds.status().ToString());
-        }
-        batch = std::move(*withRowIds);
-    }
-    RecordBatchToRowSet(std::move(batch), rowSet, std::move(dictionaries));
 }
 
 int64_t TParquetSource::RowGroupRows() const
