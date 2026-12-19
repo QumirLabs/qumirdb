@@ -623,12 +623,29 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
     // The rows of one row group and the dictionary their codes index.
     struct TPart {
         size_t RowGroup = 0;
-        int64_t FirstRow = 0;
+        // Where the part's dictionary starts in the batch's: its codes are read shifted by it,
+        // so joining the dictionaries does not take another pass over the rows.
+        int32_t First = 0;
         std::shared_ptr<const TScanDictionary> Dictionary;
         // The values of a row group read without its dictionary.
         std::shared_ptr<TScanDictionary> Values;
     };
     std::vector<TPart> parts;
+    // Once its row group is read, a part read as values takes them as its dictionary.
+    auto seal = [this](TPart& part) {
+        if (!part.Values) {
+            return;
+        }
+        auto& entries = *part.Values;
+        if (entries.Size() == 0) {
+            entries.Append(nullptr, 0);
+        }
+        if (Interned_) {
+            entries.Intern(*Interned_);
+        }
+        entries.Seal();
+        part.Dictionary = std::move(part.Values);
+    };
     std::vector<parquet::ByteArray> values;
     auto reader = [this]() -> parquet::ColumnReader& {
         return Reader();
@@ -637,7 +654,12 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
         int64_t* valuesRead) -> int64_t
     {
         if (parts.empty() || parts.back().RowGroup != NextRowGroup_) {
-            parts.push_back({.RowGroup = NextRowGroup_, .FirstRow = row});
+            int32_t first = 0;
+            if (!parts.empty()) {
+                seal(parts.back());
+                first = parts.back().First + static_cast<int32_t>(parts.back().Dictionary->Size());
+            }
+            parts.push_back({.RowGroup = NextRowGroup_, .First = first});
         }
         auto& part = parts.back();
         auto& typed = static_cast<parquet::TypedColumnReader<parquet::ByteArrayType>&>(column);
@@ -651,6 +673,7 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
                 if (static_cast<uint32_t>(codes[row + i]) >= static_cast<uint32_t>(size)) {
                     throw NQumir::TError("parquet column scan: a dictionary index is out of range");
                 }
+                codes[row + i] += part.First;
             }
             if (!ChunkDictionary_) {
                 // The page of the dictionary belongs to the reader: it is copied once per chunk.
@@ -665,7 +688,7 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
             part.Values = std::make_shared<TScanDictionary>();
         }
         for (int64_t i = 0; i < *valuesRead; ++i) {
-            codes[row + i] = static_cast<int32_t>(part.Values->Size());
+            codes[row + i] = part.First + static_cast<int32_t>(part.Values->Size());
             part.Values->Append(values[i].ptr, values[i].len);
         }
         return levels;
@@ -682,19 +705,8 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
                 target[i] = defLevels[i] == maxDef ? target[--next] : 0;
             }
         });
-    for (auto& part : parts) {
-        if (!part.Values) {
-            continue;
-        }
-        auto& entries = *part.Values;
-        if (entries.Size() == 0) {
-            entries.Append(nullptr, 0);
-        }
-        if (Interned_) {
-            entries.Intern(*Interned_);
-        }
-        entries.Seal();
-        part.Dictionary = std::move(part.Values);
+    if (!parts.empty()) {
+        seal(parts.back());
     }
 
     std::shared_ptr<const TScanDictionary> dictionary;
@@ -703,15 +715,8 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
     } else {
         // A batch has one dictionary: rows of several row groups index the join of theirs.
         auto joined = std::make_shared<TScanDictionary>();
-        for (size_t k = 0; k < parts.size(); ++k) {
-            const auto& entries = *parts[k].Dictionary;
-            const auto shift = static_cast<int32_t>(joined->Size());
-            const int64_t end = k + 1 < parts.size() ? parts[k + 1].FirstRow : rows;
-            for (int64_t row = parts[k].FirstRow; row < end; ++row) {
-                if (!nulls.Bitmap || arrow::bit_util::GetBit(nulls.Bitmap->data(), row)) {
-                    codes[row] += shift;
-                }
-            }
+        for (const auto& part : parts) {
+            const auto& entries = *part.Dictionary;
             const auto base = static_cast<int64_t>(joined->Data.size());
             joined->Data.insert(joined->Data.end(), entries.Data.begin(), entries.Data.end());
             for (size_t i = 1; i < entries.Offsets.size(); ++i) {
