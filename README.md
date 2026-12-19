@@ -4,7 +4,7 @@ QumirDB is a compiled SQL engine with three uses:
 
 - **Embedded**, at several levels: SQL through the
   [query compiler](qdb/compiler/query.h), a logical plan as an
-  [S-expression](benchmark/tpch/queries/sexpr/Q1.sexp) (`qdb --sexpr`), or the
+  [S-expression](benchmark/tpch/queries/sexpr/q1.sexp) (`qdb --sexpr`), or the
   [physical task graph](docs/arch/scheduler_runtime.md) and its kernels.
 - **Single node**: the `qdb` command line and the `qdb_web` server, both
   multithreaded, and the [browser workbench](https://db.qumir.dev).
