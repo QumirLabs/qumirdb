@@ -17,9 +17,8 @@ install(PROGRAMS $<TARGET_FILE:qdb_web>
     RENAME qumirdb-service
     COMPONENT service)
 
-# github-stats.json in the source tree is a snapshot for a working copy. The
-# installed copy is written by the hourly updater and by the postinst, so the
-# package must not ship (and on every upgrade restore) the stale snapshot.
+# github-stats.json is generated (hourly job, postinst), never part of the
+# package. The exclusion keeps a copy generated into a working copy out of it.
 install(DIRECTORY static/
     DESTINATION share/qumirdb-service/static
     COMPONENT service

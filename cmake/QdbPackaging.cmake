@@ -30,7 +30,7 @@ if(QDB_BUILD_SERVICE)
     set(CPACK_DEBIAN_SERVICE_PACKAGE_DEPENDS "qumirdb (>= ${PROJECT_VERSION}), adduser, python3, ca-certificates, cron")
     # Preserve administrator changes to the hourly GitHub statistics job.
     set(CPACK_DEBIAN_SERVICE_PACKAGE_CONTROL_EXTRA
-        "${CMAKE_SOURCE_DIR}/service/postinst;${CMAKE_SOURCE_DIR}/service/conffiles")
+        "${CMAKE_SOURCE_DIR}/service/postinst;${CMAKE_SOURCE_DIR}/service/postrm;${CMAKE_SOURCE_DIR}/service/conffiles")
     set(CPACK_COMPONENT_SERVICE_DESCRIPTION
         "QumirDB workbench web service.\n HTTP server backing the browser workbench: SQL editor,\n plan viewer and dataset management.")
 endif()

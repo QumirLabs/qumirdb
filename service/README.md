@@ -10,9 +10,10 @@ keeps the Star, Forks and Releases links.
 Browsers load `github-stats.json` from the workbench. They do not contact the
 GitHub API. The Debian service package depends on `cron` and installs
 `/etc/cron.hourly/qumirdb-service-github-stats`, which refreshes the file every
-hour. Updates are atomic; API or network failures preserve the previous
-statistics. Before the first cron run, the UI uses the statistics shipped in
-the package.
+hour. The package does not contain the file: the postinst writes it once after
+an install or upgrade by running that job, and the postrm removes it. Updates
+are atomic; API or network failures preserve the previous statistics. Without
+the file the UI keeps the plain links.
 
 The cron job is registered as a Debian configuration file, so administrator
 changes survive package upgrades. After package removal it exits without doing

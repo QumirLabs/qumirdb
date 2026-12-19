@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+# github-stats.json is written by the hourly job, not shipped in the package.
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    rm -f /usr/share/qumirdb-service/static/github-stats.json
+fi
+
+exit 0
