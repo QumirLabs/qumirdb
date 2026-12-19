@@ -190,12 +190,59 @@ at a directory holding a `datasets.map` descriptor:
 
 server  data/sample          sample
 local   ~/Projects/tpch/pq1  tpch_scale1
+
+# remote <url-template> [alias]
+remote  https://example.com/data/trips_{2024-01..2024-12}.parquet  trips
+
+# queries <dir> [name]
+queries queries/trips  Trips
 ```
 
 Lines starting with `#` are comments, relative paths are resolved against the
 directory holding the map, and `~` is expanded. The packaged systemd unit uses
 `--data-dir /var/lib/qumirdb-data`, so a deployment is configured by editing
 `/var/lib/qumirdb-data/datasets.map` rather than the unit file.
+
+### Remote datasets
+
+A `remote` line describes files that live on another host. `{A..B}` expands to
+a range: `{2024-01..2024-12}` for months, `{1..12}` or `{01..12}` for integers
+(the zero padding of the start is kept). Several groups in one template are
+combined, the result is limited to 1000 files, and every file name must end in
+`.parquet`.
+
+The UI lists the files of a remote dataset with their sizes and checkboxes, and
+downloads the selected ones into the browser like a `local` dataset. The browser
+only talks to the QumirDB server: on the first request for a file the server
+fetches it with `curl`, checks that it is a Parquet file, caches it under
+`--cache <dir>/remote` (the system temp directory when `--cache` is not given)
+and serves the copy afterwards. This needs no CORS headers on the remote host.
+Only URLs produced by a template in `datasets.map` can be fetched, never a URL
+sent by a client. Deleting the cache directory is safe, files are fetched again
+when needed. Each file becomes one table named after the file, for example
+`"yellow_tripdata_2024-01"`.
+
+### Example queries
+
+The workbench ships no example queries: the server serves the tree of examples
+from its configuration. A `queries <dir> [name]` line adds one folder to the
+query tree, named `name` (the directory name when omitted):
+
+```text
+queries  queries/tpch  TPC-H
+```
+
+Every `*.sql` file in the directory (up to 500 files of 256 KiB each) is one
+query, in natural order (`q2` before `q10`). A query is titled after its file
+name with `_` shown as a space, or by a first line `-- name: <title>`, which is
+not part of the SQL. The folder id is the directory name and a query id is
+`<folder id>-<file name without .sql>`, so a browser's saved copy of a query
+stays in its folder across restarts and a query dropped from the configuration
+disappears from the browser too.
+
+The directories are read on each page load, so adding or editing a query needs
+no restart. A browser keeps its own copy of a query once it has been shown, so
+later edits to a file reach only browsers that have not seen it yet.
 
 `--local-data` does not run queries directly. The UI shows a download action;
 pressing it downloads the parquet files from the server into browser OPFS and
