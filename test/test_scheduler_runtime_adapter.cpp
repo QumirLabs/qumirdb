@@ -178,9 +178,12 @@ TFilteredBatch FilterKeys(TScanFilter& filter, std::vector<int64_t> first, std::
     if (!result.Kept) {
         return result;
     }
+    // A scan decodes its other columns for this selection before it attaches it.
+    const uint8_t* kept = filter.Selection();
+    result.Selection.assign(kept, kept + rows);
     TRowSet batch{.RowCount = rows, .RefCount = 1};
     filter.Attach(batch);
-    result.Selection.assign(batch.Selection, batch.Selection + rows);
+    EXPECT_EQ(batch.Selection, kept);
     if (batch.Hash) {
         result.Hashes.assign(batch.Hash, batch.Hash + rows);
     }

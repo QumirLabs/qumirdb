@@ -98,6 +98,8 @@ public:
     virtual bool Begin(size_t rows, const uint8_t* selection = nullptr) = 0;
     // The rows of `batch`, which holds Columns(), that it keeps; none drops the batch.
     virtual size_t Filter(TRowSet& batch) = 0;
+    // After Filter: a nonzero byte for each row of the batch it keeps.
+    virtual const uint8_t* Selection() const = 0;
     // Gives `batch`, which Filter kept, the selection of its rows and their hashes.
     virtual void Attach(TRowSet& batch) = 0;
 };

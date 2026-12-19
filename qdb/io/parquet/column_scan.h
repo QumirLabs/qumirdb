@@ -54,6 +54,8 @@ struct TColumnRead {
 // - a DECIMAL comes out in the storage of its precision (DecimalStorageOf): an INT64 column at i64
 //   storage is written straight into the output, INT32 is widened, and (FIXED_LEN_)BYTE_ARRAY is
 //   decoded from its big-endian bytes;
+// - of a number, date or DECIMAL, a chunk whose data pages are all dictionary-encoded is read as
+//   indices into its dictionary, which is decoded once;
 // - a string (BYTE_ARRAY) is copied into the offsets and data of its Arrow type, STRING or LARGE_STRING;
 // - or, for a dictionary string column, a string comes as its int32 code (see ReadCodes).
 class TParquetColumnScan {
@@ -84,12 +86,17 @@ public:
     const std::shared_ptr<arrow::DataType>& Type() const;
 
     // The next `rows` values of the column, continuing across row groups. A STRING read of more
-    // than 2 GiB comes as LARGE_STRING, where Arrow would split the batch.
-    TColumnRead Read(int64_t rows);
+    // than 2 GiB comes as LARGE_STRING, where Arrow would split the batch. With `selection`, a
+    // nonzero byte per row, a number, date or decimal from a dictionary page is stored only for
+    // the rows it keeps; the others hold zero.
+    TColumnRead Read(int64_t rows, const uint8_t* selection = nullptr);
 
     // Whether Read gives a buffer of fixed-width values, which a scan's filter reads in place:
     // those of a number, a date or a decimal.
     bool FixedWidth() const;
+
+    // Passes the next `rows` rows without storing them: a page they cover whole is not decoded.
+    void Skip(int64_t rows);
 
     // Counts the row groups left after the last row: no batch reads them, as they have no rows,
     // and their chunks must yield no values either.
@@ -111,8 +118,8 @@ private:
     // The chunk with rows left: the current row group's or the next one's, which must have values.
     TChunk& Chunk();
     void OpenNextChunk();
-    std::shared_ptr<arrow::Array> ReadFixed(int64_t rows);
-    std::shared_ptr<arrow::Array> ReadDecimals(int64_t rows);
+    std::shared_ptr<arrow::Array> ReadFixed(int64_t rows, const uint8_t* selection);
+    std::shared_ptr<arrow::Array> ReadDecimals(int64_t rows, const uint8_t* selection);
     std::shared_ptr<arrow::Array> ReadStrings(int64_t rows);
     // The codes of the rows into one dictionary, NULL rows code 0. A row group whose data
     // pages are all dictionary-encoded gives the codes of its chunk's dictionary; any other
@@ -132,6 +139,8 @@ private:
     TChunk Chunk_;
     // The copy of the dictionary of the current row group's chunk, once read.
     std::shared_ptr<const TScanDictionary> ChunkDictionary_;
+    // The entries of that dictionary in the storage of a number, date or decimal, once read.
+    std::shared_ptr<arrow::Buffer> DecodedDictionary_;
 };
 
 } // namespace NQdb

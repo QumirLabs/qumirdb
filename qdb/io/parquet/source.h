@@ -8,6 +8,8 @@
 
 #include <qumir/parser/ast.h>
 
+#include <arrow/type_fwd.h>
+
 #include <memory>
 #include <iosfwd>
 #include <optional>
@@ -16,8 +18,6 @@
 #include <string_view>
 #include <unordered_set>
 #include <vector>
-
-namespace arrow { class Schema; }
 
 namespace NQdb {
 
@@ -106,8 +106,13 @@ private:
     // rows it keeps.
     size_t FilterKeys(
         int64_t rows, const std::vector<size_t>& scans, IScanFilter& filter, std::vector<TColumnRead>& reads);
-    // The batch of the next `rows` rows: `reads` holds the columns already read.
-    void ReadBatch(int64_t rows, std::vector<TColumnRead>& reads, TRowSet& rowSet);
+    // The batch of the next `rows` rows: `reads` holds the columns already read. With
+    // `selection`, the other columns are stored for the rows it keeps (TParquetColumnScan::Read).
+    void ReadBatch(
+        int64_t rows, std::vector<TColumnRead>& reads, TRowSet& rowSet, const uint8_t* selection = nullptr);
+    // Moves the reader past the next `rows` rows, across row groups; appends their ids to
+    // `rowIds` when given.
+    void Advance(int64_t rows, arrow::UInt64Builder* rowIds);
     bool RowIdRequested() const;
     // The rows of the row group being read.
     int64_t RowGroupRows() const;
