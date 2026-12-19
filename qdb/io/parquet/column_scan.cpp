@@ -433,23 +433,33 @@ void TParquetColumnScan::TChunk::Yielded(int64_t levels) {
     }
 }
 
+void TParquetColumnScan::OpenNextChunk() {
+    const int index = RowGroups_[NextRowGroup_++];
+    auto rowGroup = File_.RowGroup(index);
+    ChunkDictionary_.reset();
+    // Arrow exposes the dictionary only when the encoding stats prove every data page uses it.
+    Chunk_ = {
+        .Reader = Strings_ == EStrings::Values
+            ? parquet::ColumnReader::Make(Descriptor_, rowGroup->GetColumnPageReader(Column_), MemoryPool_)
+            : rowGroup->ColumnWithExposeEncoding(Column_, parquet::ExposedEncoding::DICTIONARY),
+        .RowGroup = index,
+        .RowsLeft = rowGroup->metadata()->num_rows(),
+    };
+    Chunk_.Yielded(0);
+}
+
+void TParquetColumnScan::Finish() {
+    while (NextRowGroup_ < RowGroups_.size()) {
+        OpenNextChunk();
+    }
+}
+
 TParquetColumnScan::TChunk& TParquetColumnScan::Chunk() {
     while (Chunk_.RowsLeft == 0) {
         if (NextRowGroup_ == RowGroups_.size()) {
             throw std::logic_error("parquet column scan ran past its row groups");
         }
-        const int index = RowGroups_[NextRowGroup_++];
-        auto rowGroup = File_.RowGroup(index);
-        ChunkDictionary_.reset();
-        // Arrow exposes the dictionary only when the encoding stats prove every data page uses it.
-        Chunk_ = {
-            .Reader = Strings_ == EStrings::Values
-                ? parquet::ColumnReader::Make(Descriptor_, rowGroup->GetColumnPageReader(Column_), MemoryPool_)
-                : rowGroup->ColumnWithExposeEncoding(Column_, parquet::ExposedEncoding::DICTIONARY),
-            .RowGroup = index,
-            .RowsLeft = rowGroup->metadata()->num_rows(),
-        };
-        Chunk_.Yielded(0);
+        OpenNextChunk();
     }
     if (!Chunk_.Reader->HasNext()) {
         throw parquet::ParquetException(

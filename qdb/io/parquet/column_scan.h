@@ -87,6 +87,10 @@ public:
     // than 2 GiB comes as LARGE_STRING, where Arrow would split the batch.
     TColumnRead Read(int64_t rows);
 
+    // Counts the row groups left after the last row: no batch reads them, as they have no rows,
+    // and their chunks must yield no values either.
+    void Finish();
+
 private:
     // The reader of a row group's chunk and the rows it has yet to yield. A batch reads on into
     // the next row group, so a chunk must yield exactly the rows of its row group, whatever its
@@ -102,6 +106,7 @@ private:
 
     // The chunk with rows left: the current row group's or the next one's, which must have values.
     TChunk& Chunk();
+    void OpenNextChunk();
     std::shared_ptr<arrow::Array> ReadFixed(int64_t rows);
     std::shared_ptr<arrow::Array> ReadDecimals(int64_t rows);
     std::shared_ptr<arrow::Array> ReadStrings(int64_t rows);

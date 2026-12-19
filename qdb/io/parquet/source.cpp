@@ -1329,11 +1329,23 @@ std::optional<TLateMaterializationCost> TParquetRowLookup::EstimateLookup(
 }
 
 bool TParquetSource::Next(TRowSet& rowSet) {
+    try {
+        return ReadNext(rowSet);
+    } catch (const parquet::ParquetException& error) {
+        // A corrupt page or row group is an error of the file, not the end of the data.
+        throw NQumir::TError(File_->Path + ": " + error.what());
+    }
+}
+
+bool TParquetSource::ReadNext(TRowSet& rowSet) {
     while (ReaderRowGroupIndex_ < ReaderRowGroups_.size() && ReaderRowOffset_ == RowGroupRows()) {
         ++ReaderRowGroupIndex_;
         ReaderRowOffset_ = 0;
     }
     if (ReaderRowGroupIndex_ == ReaderRowGroups_.size()) {
+        for (auto& scan : ColumnScans_) {
+            scan.Scan->Finish();
+        }
         return false;
     }
     // A batch reads on across row groups: small row groups do not make small batches.
@@ -1352,13 +1364,7 @@ bool TParquetSource::Next(TRowSet& rowSet) {
             columns.push_back(std::make_shared<arrow::NullArray>(rows));
             continue;
         }
-        TColumnRead read;
-        try {
-            read = ColumnScans_[nextScan++].Scan->Read(rows);
-        } catch (const parquet::ParquetException& error) {
-            // A corrupt page is an error of the file, not the end of the data.
-            throw NQumir::TError(File_->Path + ": " + error.what());
-        }
+        TColumnRead read = ColumnScans_[nextScan++].Scan->Read(rows);
         auto& column = read.Values;
         const auto field = schema->field(static_cast<int>(position));
         if (column->type_id() != field->type()->id()) {

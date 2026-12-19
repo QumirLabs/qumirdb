@@ -95,6 +95,8 @@ private:
 
     void SelectColumns();
     void RefreshSchema();
+    // Next, with the errors of the Parquet reader not yet tied to the file.
+    bool ReadNext(TRowSet& rowSet);
     bool RowIdRequested() const;
     // The rows of the row group being read.
     int64_t RowGroupRows() const;
