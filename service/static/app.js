@@ -1499,7 +1499,7 @@ function downloadedBrowserDatasetFor(dataset) {
 
 // Resolves to the names of the files to download, or null when cancelled.
 // A remote dataset lists its files with checkboxes; others download everything.
-function showDatasetDownloadDialog(dataset, { choose = false } = {}) {
+function showDatasetDownloadDialog(dataset, { choose = false, preselect = null } = {}) {
   const dialog = $('#dataset-download-dialog');
   const files = dataset.source?.files || [];
   const remote = Boolean(dataset.source?.remote);
@@ -1525,9 +1525,14 @@ function showDatasetDownloadDialog(dataset, { choose = false } = {}) {
       (bytes ? ` · ${formatBytes(bytes)}` : '');
     submit.disabled = checked.length === 0;
   };
-  $('#dataset-download-message').textContent = choose
-    ? `Choose the files of “${dataset.name}” to download to this browser.`
-    : `This query uses “${dataset.name}”. Download it to this browser before continuing.`;
+  const preselected = new Set(preselect || []);
+  $('#dataset-download-message').textContent = preselect?.length
+    ? `This query uses ${preselect.length} file${preselect.length === 1 ? '' : 's'} of ` +
+      `“${dataset.name}” that ${preselect.length === 1 ? 'is' : 'are'} not in this browser yet. ` +
+      'Download to continue.'
+    : choose
+      ? `Choose the files of “${dataset.name}” to download to this browser.`
+      : `This query uses “${dataset.name}”. Download it to this browser before continuing.`;
   list.textContent = '';
   list.hidden = !remote;
   $('#dataset-download-select').hidden = !remote;
@@ -1539,7 +1544,9 @@ function showDatasetDownloadDialog(dataset, { choose = false } = {}) {
       const input = document.createElement('input');
       input.type = 'checkbox';
       input.value = file.name;
-      input.checked = downloaded.size === 0 && files.length === 1;
+      input.checked = preselect
+        ? preselected.has(file.name)
+        : downloaded.size === 0 && files.length === 1;
       input.addEventListener('change', updateSummary);
       const name = document.createElement('span');
       name.textContent = file.name;
@@ -1572,7 +1579,7 @@ function showDatasetDownloadDialog(dataset, { choose = false } = {}) {
   });
 }
 
-async function ensureRunnableDataset(dataset) {
+async function ensureRunnableDataset(dataset, sql = '') {
   if (pendingSharedDatasetHint) {
     dataset = findDatasetForHint(pendingSharedDatasetHint);
     if (!dataset) {
@@ -1594,6 +1601,9 @@ async function ensureRunnableDataset(dataset) {
     selectTab('details');
     return null;
   }
+  if (dataset.source?.kind === 'browser') {
+    return await offerMissingFiles(dataset, sql);
+  }
   if (dataset.source?.kind !== 'local') {
     return dataset;
   }
@@ -1602,13 +1612,49 @@ async function ensureRunnableDataset(dataset) {
   if (downloaded) {
     switchActiveDataset(downloaded.id);
     renderDatasets();
-    return downloaded;
+    return await offerMissingFiles(downloaded, sql);
   }
-  const picked = await showDatasetDownloadDialog(dataset);
+  const wanted = referencedRemoteFiles(dataset, sql);
+  const picked = await showDatasetDownloadDialog(
+    dataset, wanted.length ? { preselect: wanted } : {});
   if (!picked) {
     return null;
   }
   return await downloadLocalDataset(dataset, picked);
+}
+
+// Names of the files of a remote server dataset whose table the SQL mentions.
+// A table is named after its file without `.parquet`.
+function referencedRemoteFiles(server, sql) {
+  if (!server?.source?.remote || !sql) {
+    return [];
+  }
+  return (server.source.files || []).filter(file => {
+    const table = file.name.replace(/[.]parquet$/, '')
+      .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(^|[^A-Za-z0-9_-])${table}($|[^A-Za-z0-9_-])`).test(sql);
+  }).map(file => file.name);
+}
+
+// A browser copy of a remote dataset may lack files the query refers to:
+// offer to download them. Resolves to the dataset to run on, or null.
+async function offerMissingFiles(copy, sql) {
+  const origin = copy.source?.downloadedFrom;
+  const server = origin && serverDatasets.find(item =>
+    item.id === origin.id && item.name === origin.name);
+  if (!server?.source?.remote) {
+    return copy;
+  }
+  const have = new Set((copy.source.files || []).map(file => file.name));
+  const missing = referencedRemoteFiles(server, sql).filter(name => !have.has(name));
+  if (!missing.length) {
+    return copy;
+  }
+  const picked = await showDatasetDownloadDialog(server, { preselect: missing });
+  if (!picked) {
+    return null;
+  }
+  return await downloadLocalDataset(server, picked);
 }
 
 async function deleteDownloadedLocalDataset(dataset) {
@@ -1905,7 +1951,7 @@ function initActions() {
     }
     const queryId = activeQueryId;
     const sql = getSql();
-    const dataset = await ensureRunnableDataset(activeDataset());
+    const dataset = await ensureRunnableDataset(activeDataset(), sql);
     if (!dataset) {
       return;
     }
@@ -1945,7 +1991,7 @@ async function enqueueRun(sql, dataset) {
     selectTab('details');
     return;
   }
-  dataset = await ensureRunnableDataset(dataset);
+  dataset = await ensureRunnableDataset(dataset, sql);
   if (!dataset) {
     return;
   }
@@ -1956,7 +2002,8 @@ async function enqueueRun(sql, dataset) {
 }
 
 async function enqueueFolderRun(folderId, dataset) {
-  dataset = await ensureRunnableDataset(dataset);
+  dataset = await ensureRunnableDataset(
+    dataset, queriesInFolder(folderId).map(query => query.sql || '').join('\n'));
   if (!dataset) {
     return;
   }
