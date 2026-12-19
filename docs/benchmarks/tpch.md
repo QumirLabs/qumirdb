@@ -154,7 +154,7 @@ Answers were compared with DuckDB 2.0.1 on the same Parquet and the same query t
 
 ## Distributed runs (4 nodes)
 
-Distributed runs on a 4-node cluster were made on 2026-12-13 at scales 10 and
+Distributed runs on a 4-node cluster were made on 2026-12-19 at scales 10 and
 100. They are separate from the single-machine results above and are not
 included in the benchmark index summary. ClickHouse was not rerun: its columns
 come from the 2026-11-14/15 run with ClickHouse 26.8.37 (the LTS series), and
@@ -170,8 +170,8 @@ the ratios are recomputed from the new qdb values.
   32 MiB L3; no AVX-512. Ubuntu 26.04.1 LTS, kernel 7.0.0-44-generic.
 - **Data:** TPC-H Parquet with decimals stored as INT64 (the decimal datasets),
   a full copy on every node.
-- **qdb:** `qdbd` from master `3617f3ae`, Debian packages 0.6.0-56 from
-  Actions run 49040217834, one 4-node cluster, network poller epoll
+- **qdb:** `qdbd` from master `00539211`, Debian packages 0.6.0-65 from
+  Actions run 50535298934, one 4-node cluster, network poller epoll
   (`--net:poller=epoll`), four actor threads
   (`--actors:threads=4`), extent memory allocator
   (`--memory:allocator=extent`). Queries are the `benchmark/tpch` templates
@@ -201,33 +201,33 @@ the ratios are recomputed from the new qdb values.
 
 All 22 queries completed on both systems. 20 of 22 qdb answers match DuckDB
 2.0.1 on the same Parquet and queries; q11 and q17 differ as noted under the
-table. Peak `qdbd` RSS per node: 0.7-0.8 GiB.
+table. Peak `qdbd` RSS per node: 0.6-0.7 GiB.
 
 | Query | qdb (s) | ClickHouse (s) | qdb ÷ ClickHouse |
 | --- | --- | --- | --- |
-| q1 | 0.550 | 0.335 | 1.64× |
-| q2\* | 0.155 | 0.421 | 0.37× |
-| q3 | 0.543 | 4.601 | 0.12× |
-| q4\* | 0.314 | 0.521 | 0.60× |
-| q5 | 0.506 | 1.657 | 0.31× |
-| q6 | 0.186 | 0.143 | 1.30× |
-| q7 | 0.501 | 0.973 | 0.51× |
-| q8 | 0.465 | 1.235 | 0.38× |
-| q9 | 0.907 | 23.279 | 0.04× |
-| q10 | 0.758 | 1.554 | 0.49× |
+| q1 | 0.487 | 0.335 | 1.45× |
+| q2\* | 0.151 | 0.421 | 0.36× |
+| q3 | 0.456 | 4.601 | 0.10× |
+| q4\* | 0.259 | 0.521 | 0.50× |
+| q5 | 0.452 | 1.657 | 0.27× |
+| q6 | 0.211 | 0.143 | 1.48× |
+| q7 | 0.473 | 0.973 | 0.49× |
+| q8 | 0.443 | 1.235 | 0.36× |
+| q9 | 0.882 | 23.279 | 0.04× |
+| q10 | 0.741 | 1.554 | 0.48× |
 | q11 | 0.103† | 0.175 | 0.59× |
-| q12 | 0.521 | 0.180 | 2.89× |
-| q13 | 0.496 | 1.363 | 0.36× |
-| q14 | 0.283 | 0.168 | 1.68× |
-| q15 | 0.224 | 0.424 | 0.53× |
-| q16 | 0.160 | 0.277 | 0.58× |
-| q17\* | 0.476‡ | 0.933 | 0.51× |
-| q18 | 0.477 | 4.489 | 0.11× |
-| q19 | 0.571 | 0.341 | 1.67× |
-| q20\* | 0.304 | 0.431 | 0.71× |
-| q21\* | 0.947 | 2.382 | 0.40× |
-| q22\* | 0.280 | 0.226 | 1.24× |
-| **total** | **9.73** | **46.11** | **0.21×** |
+| q12 | 0.333 | 0.180 | 1.85× |
+| q13 | 0.582 | 1.363 | 0.43× |
+| q14 | 0.331 | 0.168 | 1.97× |
+| q15 | 0.275 | 0.424 | 0.65× |
+| q16 | 0.195 | 0.277 | 0.70× |
+| q17\* | 0.405‡ | 0.933 | 0.43× |
+| q18 | 0.644 | 4.489 | 0.14× |
+| q19 | 0.346 | 0.341 | 1.01× |
+| q20\* | 0.285 | 0.431 | 0.66× |
+| q21\* | 0.639 | 2.382 | 0.27× |
+| q22\* | 0.207 | 0.226 | 0.92× |
+| **total** | **8.90** | **46.11** | **0.19×** |
 
 \* Decorrelated rewrite for ClickHouse; qdb runs the original SQL.
 
@@ -241,49 +241,49 @@ truncation #623).
 
 The qdb answers were compared with an earlier qdb run on the same data (no
 DuckDB check at scale 100): all equal, except q11 (‡). Peak memory: `qdbd`
-5.3-5.5 GiB RSS per node, `clickhouse-server` 5.8-6.3 GB RSS per node.
+4.6-4.9 GiB RSS per node, `clickhouse-server` 5.8-6.3 GB RSS per node.
 Loading into MergeTree took 282 s, plus 80 s for `OPTIMIZE TABLE ... FINAL`;
 both are excluded from the times.
 
 | Query | qdb (s) | ClickHouse (s) | qdb ÷ ClickHouse |
 | --- | --- | --- | --- |
-| q1 | 5.552 | 3.234 | 1.72× |
-| q2\* | 1.562 | 5.110 | 0.31× |
-| q3 | 5.775 | 67.810 | 0.09× |
-| q4\* | 4.550 | 7.908 | 0.58× |
-| q5 | 7.077 | 16.768 | 0.42× |
-| q6 | 2.025 | 1.406 | 1.44× |
-| q7 | 5.749 | 29.908 | 0.19× |
-| q8 | 5.690 | 13.575 | 0.42× |
-| q9 | 11.848 | `MEMORY_LIMIT_EXCEEDED`† | — |
-| q10 | 7.691 | 55.289 | 0.14× |
-| q11 | 1.133‡ | 2.004 | 0.57× |
-| q12 | 5.046 | 2.072 | 2.44× |
-| q13 | 4.912 | 46.637 | 0.11× |
-| q14 | 2.788 | 1.872 | 1.49× |
-| q15 | 2.575 | 2.705 | 0.95× |
-| q16 | 1.682 | 3.437 | 0.49× |
-| q17\* | 5.057 | 18.793 | 0.27× |
-| q18 | 5.628 | `MEMORY_LIMIT_EXCEEDED`† | — |
-| q19 | 5.402 | 3.611 | 1.50× |
-| q20\* | 3.158 | 4.322 | 0.73× |
-| q21\* | 13.207 | 90.729 | 0.15× |
-| q22\* | 2.780 | 3.895 | 0.71× |
-| **total, 20 queries completed by both** | **93.41** | **381.08** | **0.25×** |
+| q1 | 4.513 | 3.234 | 1.40× |
+| q2\* | 1.305 | 5.110 | 0.26× |
+| q3 | 4.810 | 67.810 | 0.07× |
+| q4\* | 2.612 | 7.908 | 0.33× |
+| q5 | 4.722 | 16.768 | 0.28× |
+| q6 | 1.854 | 1.406 | 1.32× |
+| q7 | 5.086 | 29.908 | 0.17× |
+| q8 | 4.560 | 13.575 | 0.34× |
+| q9 | 9.992 | `MEMORY_LIMIT_EXCEEDED`† | — |
+| q10 | 6.187 | 55.289 | 0.11× |
+| q11 | 0.809‡ | 2.004 | 0.40× |
+| q12 | 2.465 | 2.072 | 1.19× |
+| q13 | 4.914 | 46.637 | 0.11× |
+| q14 | 2.699 | 1.872 | 1.44× |
+| q15 | 2.497 | 2.705 | 0.92× |
+| q16 | 1.505 | 3.437 | 0.44× |
+| q17\* | 3.089 | 18.793 | 0.16× |
+| q18 | 6.497 | `MEMORY_LIMIT_EXCEEDED`† | — |
+| q19 | 2.928 | 3.611 | 0.81× |
+| q20\* | 3.313 | 4.322 | 0.77× |
+| q21\* | 8.217 | 90.729 | 0.09× |
+| q22\* | 2.626 | 3.895 | 0.67× |
+| **total, 20 queries completed by both** | **70.71** | **381.08** | **0.19×** |
 
 \* Decorrelated rewrite for ClickHouse; qdb runs the original SQL.
 
 † ClickHouse failed with `MEMORY_LIMIT_EXCEEDED` (server limit 5.71 GiB, 90% of
 RAM). For q9 the cold run passed in 81.2 s and all 3 hot runs failed; q18
 failed in all runs. The totals cover the 20 queries both systems completed;
-qdb over all 22 queries: 110.89 s.
+qdb over all 22 queries: 87.20 s.
 
 ‡ Same rows as the earlier run; rows with equal `value` (the `ORDER BY` key)
 come in a different order.
 
 ## Distributed runs, TPDE (1, 2 and 4 × CCX53)
 
-Runs on 1, 2 and 4 Hetzner CCX53 nodes were made on 2026-12-13
+Runs on 1, 2 and 4 Hetzner CCX53 nodes were made on 2026-12-19
 at scale 100, qdb only. They are separate from the single-machine results above
 and are not included in the benchmark index summary.
 
@@ -297,8 +297,8 @@ and are not included in the benchmark index summary.
   core and 32 MiB L3; no AVX-512. Ubuntu 26.04.1 LTS, kernel 7.0.0-44-generic.
 - **Data:** TPC-H SF100 Parquet with decimals stored as INT64 (the decimal
   datasets), a full copy on every node.
-- **qdb:** `qdbd` from master `3617f3ae`, Debian packages 0.6.0-56 from
-  Actions run 49040217834, flags `--kernel:backend=tpde --actors:threads=4
+- **qdb:** `qdbd` from master `00539211`, Debian packages 0.6.0-65 from
+  Actions run 50535298934, flags `--kernel:backend=tpde --actors:threads=4
   --memory:allocator=extent` (kernels built by TPDE, four actor threads,
   extent memory allocator). The plan width is
   nodes × 32. The 1-node runs use the same `qdbd` cluster with one node.
@@ -315,34 +315,34 @@ and are not included in the benchmark index summary.
 All 22 queries completed in all three configurations. The answers were
 compared with an earlier qdb run on the same data (no DuckDB check at scale
 100): all equal, except q11 on 1 and 2 nodes (†). Peak `qdbd` RSS per node:
-18.1 GiB on 1 node, 11.3 GiB on 2, 7.6 GiB on 4; the extent allocator does
+16.6 GiB on 1 node, 11.1 GiB on 2, 7.6 GiB on 4; the extent allocator does
 not return memory to the system.
 
 | Query | 1 node (s) | 2 nodes (s) | 4 nodes (s) | 1 node ÷ 4 nodes |
 | --- | --- | --- | --- | --- |
-| q1 | 9.425 | 4.780 | 2.431 | 3.88× |
-| q2 | 0.950 | 0.901 | 0.668 | 1.42× |
-| q3 | 2.016 | 1.275 | 0.998 | 2.02× |
-| q4 | 1.512 | 0.877 | 0.557 | 2.71× |
-| q5 | 2.244 | 1.484 | 0.958 | 2.34× |
-| q6 | 1.299 | 0.657 | 0.334 | 3.89× |
-| q7 | 2.065 | 1.465 | 0.856 | 2.41× |
-| q8 | 1.729 | 1.164 | 0.772 | 2.24× |
-| q9 | 5.178 | 4.087 | 2.611 | 1.98× |
-| q10 | 2.937 | 3.248 | 2.043 | 1.44× |
-| q11† | 0.454 | 0.337 | 0.219 | 2.07× |
-| q12 | 1.998 | 1.166 | 0.783 | 2.55× |
-| q13 | 2.565 | 1.943 | 1.172 | 2.19× |
-| q14 | 1.178 | 0.690 | 0.492 | 2.39× |
-| q15 | 1.867 | 1.242 | 0.625 | 2.99× |
-| q16 | 0.788 | 0.704 | 0.545 | 1.45× |
-| q17 | 1.597 | 0.875 | 0.520 | 3.07× |
-| q18 | 2.413 | 2.371 | 1.428 | 1.69× |
-| q19 | 4.196 | 2.256 | 1.323 | 3.17× |
-| q20 | 1.234 | 0.784 | 0.720 | 1.71× |
-| q21 | 4.342 | 2.581 | 1.736 | 2.50× |
-| q22 | 1.418 | 1.413 | 1.036 | 1.37× |
-| **total** | **53.40** | **36.30** | **22.83** | **2.34×** |
+| q1 | 8.504 | 4.338 | 2.574 | 3.30× |
+| q2 | 0.769 | 0.578 | 0.652 | 1.18× |
+| q3 | 2.166 | 1.269 | 1.050 | 2.06× |
+| q4 | 1.396 | 0.794 | 0.543 | 2.57× |
+| q5 | 1.909 | 1.142 | 1.044 | 1.83× |
+| q6 | 0.707 | 0.367 | 0.224 | 3.16× |
+| q7 | 1.917 | 1.158 | 0.889 | 2.16× |
+| q8 | 1.501 | 0.880 | 0.877 | 1.71× |
+| q9 | 5.115 | 2.850 | 2.756 | 1.86× |
+| q10 | 2.698 | 2.212 | 2.118 | 1.27× |
+| q11† | 0.372 | 0.222 | 0.231 | 1.61× |
+| q12 | 0.966 | 0.561 | 0.419 | 2.31× |
+| q13 | 2.404 | 1.561 | 1.139 | 2.11× |
+| q14 | 1.001 | 0.576 | 0.519 | 1.93× |
+| q15 | 0.963 | 0.608 | 0.429 | 2.24× |
+| q16 | 0.769 | 0.506 | 0.513 | 1.50× |
+| q17 | 1.306 | 0.697 | 0.491 | 2.66× |
+| q18 | 2.238 | 1.660 | 1.469 | 1.52× |
+| q19 | 3.225 | 1.656 | 1.000 | 3.23× |
+| q20 | 1.135 | 0.644 | 0.677 | 1.68× |
+| q21 | 3.592 | 2.071 | 1.622 | 2.21× |
+| q22 | 1.330 | 0.882 | 0.794 | 1.68× |
+| **total** | **45.98** | **27.23** | **22.03** | **2.09×** |
 
 † On 1 and 2 nodes q11 returns the same rows as the reference, but rows with
 equal `value` (the `ORDER BY` key) come in a different order.
