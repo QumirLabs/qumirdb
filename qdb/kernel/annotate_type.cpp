@@ -3654,7 +3654,7 @@ public:
         if (Locals_.empty()) {
             return expanded;
         }
-        // The conjuncts of a filter become one chain `c0 && c1 && …` and come apart after the
+        // The conjuncts of a filter become one chain `c0 && c1 && ...` and come apart after the
         // declarations: a local that several of them use wraps those conjuncts only (Declare).
         auto [expr, type] = std::move(expanded.front());
         const auto loc = expr->Location;
@@ -3770,7 +3770,7 @@ private:
 
     // In a chain of `&&` or `||` (a plan pass may rebuild one left-deep) the declaration wraps
     // only the operands from the first use to the last, in their order, so that an operand
-    // before them, like a guard, still runs first: `g && {var s = …; c1 && c2}`.
+    // before them, like a guard, still runs first: `g && {var s = ...; c1 && c2}`.
     void DeclareAround(TExprPtr& node, const TLocal& local) {
         auto maybeBinary = TMaybeNode<TBinaryExpr>(node);
         const auto op = maybeBinary && maybeBinary.Cast()->Operator == "||"_op ? "||"_op : "&&"_op;
@@ -3793,7 +3793,7 @@ private:
         node = Join(op, operands, 0, operands.size());
     }
 
-    // operands[begin] op … op operands[end - 1], left-deep.
+    // operands[begin] op ... op operands[end - 1], left-deep.
     static TExprPtr Join(TOperator op, const std::vector<TExprPtr>& operands, size_t begin, size_t end) {
         auto joined = operands[begin];
         for (size_t i = begin + 1; i < end; ++i) {
