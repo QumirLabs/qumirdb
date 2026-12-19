@@ -235,7 +235,9 @@ queries  queries/tpch  TPC-H
 Every `*.sql` file in the directory (up to 500 files of 256 KiB each) is one
 query, in natural order (`q2` before `q10`). A query is titled after its file
 name with `_` shown as a space, or by a first line `-- name: <title>`, which is
-not part of the SQL. The folder id is the directory name and a query id is
+not part of the SQL. A leading line `-- dataset: <dataset name>` (in any order
+with `-- name:`) names the dataset the query is written for: selecting the query
+activates that dataset, or the browser's copy of it. The folder id is the directory name and a query id is
 `<folder id>-<file name without .sql>`, so a browser's saved copy of a query
 stays in its folder across restarts and a query dropped from the configuration
 disappears from the browser too.
