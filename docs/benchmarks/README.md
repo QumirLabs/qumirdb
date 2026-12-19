@@ -71,8 +71,8 @@ of qdb will not need it.
 | TPC-H | 10 | 2.180 | 3.71 | 4.18 | 8.510 | 0.59× | 0.52× | qdb: one SQL run |
 | TPC-H | 100 | 19.828 | 23.72 | 62.68 | 360.240 | 0.84× | 0.32× | qdb: one SQL run |
 | TPC-DS | 1 | 3.311 | 6.32 | — | — | 0.52× | — | qdb: one SQL run |
-| TPC-DS | 10 | 12.327 | 15.99 | — | — | 0.77× | — | qdb: one SQL run |
-| TPC-DS | 100 | 107.715 | 96.11 | — | — | 1.12× | — | qdb: one SQL run |
+| TPC-DS | 10 | 12.403 | 16.03 | — | — | 0.77× | — | qdb: one SQL run |
+| TPC-DS | 100 | 105.149 | 90.08 | — | — | 1.17× | — | qdb: one SQL run |
 
 Totals cover the queries each engine completed. Rows with failures or skipped
 queries compare different subsets, as indicated in the Notes column.
