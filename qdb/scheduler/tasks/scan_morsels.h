@@ -60,6 +60,8 @@ struct TMorselSourceState {
     std::shared_ptr<TScanMorselQueue> Queue;
     std::unique_ptr<ISource> Source;
     std::vector<std::shared_ptr<TRuntimeFilterProbeState>> FilterStates;
+    // The runtime filters the lane probes as it decodes their keys, if any.
+    std::shared_ptr<IScanFilter> Filter;
 };
 
 // Source code that reads TMorselSourceState until its queue is empty.

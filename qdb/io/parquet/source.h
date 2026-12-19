@@ -22,6 +22,7 @@ namespace arrow { class Schema; }
 namespace NQdb {
 
 class TParquetColumnScan;
+struct TColumnRead;
 struct TParquetFileData;
 
 // Arrow memory pools are process singletons, so the choice is process-wide.
@@ -80,6 +81,7 @@ public:
     TSchema Schema(NQumir::NAst::TTypeFactory& types) const override;
     const TStatsPtr Stats() const override;
     bool Next(TRowSet& rowSet) override;
+    bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override;
 
 private:
     friend class TParquetFile;
@@ -95,8 +97,17 @@ private:
 
     void SelectColumns();
     void RefreshSchema();
-    // Next, with the errors of the Parquet reader not yet tied to the file.
-    bool ReadNext(TRowSet& rowSet);
+    bool Read(TRowSet& rowSet, IScanFilter* filter);
+    // Read, with the errors of the Parquet reader not yet tied to the file.
+    bool ReadNext(TRowSet& rowSet, IScanFilter* filter);
+    // The ColumnScans_ of the row `columns` when they all are FixedWidth, else none.
+    std::vector<size_t> KeyScans(std::span<const int64_t> columns) const;
+    // Decodes the `scans` of a batch of `rows` into `reads` and runs `filter` over them: the
+    // rows it keeps.
+    size_t FilterKeys(
+        int64_t rows, const std::vector<size_t>& scans, IScanFilter& filter, std::vector<TColumnRead>& reads);
+    // The batch of the next `rows` rows: `reads` holds the columns already read.
+    void ReadBatch(int64_t rows, std::vector<TColumnRead>& reads, TRowSet& rowSet);
     bool RowIdRequested() const;
     // The rows of the row group being read.
     int64_t RowGroupRows() const;

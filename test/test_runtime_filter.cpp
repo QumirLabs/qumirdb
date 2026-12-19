@@ -92,7 +92,7 @@ size_t ProbeBatch(IRuntimeFilterProbe& filter, TRuntimeFilterProbeState& state,
 {
     const size_t rows = selection.empty() ? hashes.size() : Kept(selection);
     if (filter.BeginBatch(state, rows)) {
-        return filter.MayContainBatch(hashes, output, state, selection);
+        return filter.MayContainBatch(hashes, output, state, rows, selection);
     }
     for (size_t i = 0; i < output.size(); ++i) {
         output[i] = selection.empty() || selection[i] ? 0xff : 0;
@@ -449,7 +449,7 @@ TEST_F(RuntimeFilter, WeakBloomPausesAndRechecks) {
     }
     // A weak sample on one lane must not pause another lane's probe.
     EXPECT_TRUE(filter.BeginBatch(*otherLane, matching.size()));
-    filter.MayContainBatch(matching, output, *otherLane);
+    filter.MayContainBatch(matching, output, *otherLane, matching.size());
     for (size_t batch = 0; batch < 4; ++batch) {
         ProbeBatch(filter, *state, matching, output);
     }

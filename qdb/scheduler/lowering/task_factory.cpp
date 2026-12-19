@@ -10,9 +10,10 @@ std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode()
     return std::make_shared<NScheduler::TSourceCode>(
         [](void* state, TRowSet& rowSet) {
             auto* sourceState = static_cast<TSchedulerSourceState*>(state);
-            return sourceState->Source->Next(rowSet)
-                ? NScheduler::ETaskResult::OK
-                : NScheduler::ETaskResult::FINISHED;
+            const bool read = sourceState->Filter
+                ? sourceState->Source->NextFiltered(rowSet, *sourceState->Filter)
+                : sourceState->Source->Next(rowSet);
+            return read ? NScheduler::ETaskResult::OK : NScheduler::ETaskResult::FINISHED;
         });
 }
 

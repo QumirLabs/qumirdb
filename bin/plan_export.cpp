@@ -169,6 +169,10 @@ public:
         return false;
     }
 
+    bool NextFiltered(NQdb::TRowSet&, NQdb::IScanFilter&) override {
+        return false;
+    }
+
 private:
     NQdb::TSchema Schema_;
     NQdb::TStatsPtr Stats_;

@@ -87,6 +87,10 @@ public:
     // than 2 GiB comes as LARGE_STRING, where Arrow would split the batch.
     TColumnRead Read(int64_t rows);
 
+    // Whether Read gives a buffer of fixed-width values, which a scan's filter reads in place:
+    // those of a number, a date or a decimal.
+    bool FixedWidth() const;
+
     // Counts the row groups left after the last row: no batch reads them, as they have no rows,
     // and their chunks must yield no values either.
     void Finish();

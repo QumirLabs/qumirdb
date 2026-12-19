@@ -145,6 +145,21 @@ struct TScanMorselsSpec {
     }
 };
 
+// A runtime filter a scan probes as it decodes its key columns, once the filter
+// is published. The build lanes it waits for are the sources of the scan's
+// dependency edges.
+struct TScanProbeSpec {
+    // The probe side of a join hash over the scan's key columns.
+    TJoinHashPlanData Hash;
+    uint32_t Filter = 0;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.Hash);
+        v(self.Filter);
+    }
+};
+
 // Path names the same file wherever the graph runs.
 struct TParquetScanNode {
     TPortSpec Out;
@@ -157,6 +172,8 @@ struct TParquetScanNode {
     std::optional<TScanMorselsSpec> Morsels;
     // String columns read as dictionary codes, as the lowering chose them from the footer.
     std::vector<TDictionaryColumn> DictionaryColumns;
+    // In plan order: the rows go on with the hashes of the last one.
+    std::vector<TScanProbeSpec> Probes;
 
     void Fields(this auto& self, auto& v)
     {
@@ -166,6 +183,7 @@ struct TParquetScanNode {
         v(self.RowGroups);
         v(self.Morsels);
         v(self.DictionaryColumns);
+        v(self.Probes);
     }
 };
 
@@ -814,7 +832,8 @@ void AppendRuntimeFilterBindings(
 // lowerer builds the tasks of these kinds through this too. A runtime filter
 // task stays unbound until BindRuntimeFilterTask, a runtime filter sink until
 // TRuntimeFilterSinkTask::BindNode, a scan's runtime filters until
-// BindScanRuntimeFilters. Throws std::runtime_error on an invalid body.
+// BindScanRuntimeFilters and its probes until BindScanProbe. Throws
+// std::runtime_error on an invalid body.
 std::unique_ptr<ITask> MakeNodeTask(
     const TNodeBody& body, const std::vector<IConnection*>& connections, TNodeTaskContext& context);
 
@@ -826,6 +845,10 @@ void BindRuntimeFilterTask(
 // Adds the runtime filters of a scan lane, which MakeNodeTask leaves out, to
 // the morsel queue of its scan.
 void BindScanRuntimeFilters(const TParquetScanNode& node, const TNodeTaskContext& context);
+
+// Binds probe `index` of the scan task MakeNodeTask built for `node`, held by `task`.
+void BindScanProbe(
+    const TParquetScanNode& node, size_t index, TTaskNode& task, const TNodeTaskContext& context);
 
 // Builds an unsealed graph: node i has ExecutionSlot i. Remote source and sink
 // tasks, runtime filter and CTE sources and sinks among them, have empty code,
