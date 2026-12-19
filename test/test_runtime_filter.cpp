@@ -26,6 +26,7 @@
 using namespace NQdb;
 using NQdb::NTest::ProbeRuntimeFilter;
 using NQdb::NTest::RuntimeFilterMayContain;
+using NQdb::NTest::TakeBatch;
 using NQdb::NTest::UnknownL2CacheBytes;
 
 namespace {
@@ -91,8 +92,8 @@ size_t ProbeBatch(IRuntimeFilterProbe& filter, TRuntimeFilterProbeState& state,
     std::span<const uint8_t> selection = {})
 {
     const size_t rows = selection.empty() ? hashes.size() : Kept(selection);
-    if (filter.BeginBatch(state, rows)) {
-        return filter.MayContainBatch(hashes, output, state, selection);
+    if (TakeBatch(filter, state, rows)) {
+        return filter.MayContainBatch(hashes, output, state, rows, selection);
     }
     for (size_t i = 0; i < output.size(); ++i) {
         output[i] = selection.empty() || selection[i] ? 0xff : 0;
@@ -240,7 +241,7 @@ TEST_F(RuntimeFilter, RegistersProbeStatesFromConcurrentLanes) {
             }
             for (size_t i = 0; i < StatesPerLane; ++i) {
                 auto state = filter.CreateProbeState();
-                filter.BeginBatch(*state, 1);
+                TakeBatch(filter, *state, 1);
             }
         });
     }
@@ -448,8 +449,8 @@ TEST_F(RuntimeFilter, WeakBloomPausesAndRechecks) {
         ProbeBatch(filter, *state, matching, output);
     }
     // A weak sample on one lane must not pause another lane's probe.
-    EXPECT_TRUE(filter.BeginBatch(*otherLane, matching.size()));
-    filter.MayContainBatch(matching, output, *otherLane);
+    EXPECT_TRUE(TakeBatch(filter, *otherLane, matching.size()));
+    filter.MayContainBatch(matching, output, *otherLane, matching.size());
     for (size_t batch = 0; batch < 4; ++batch) {
         ProbeBatch(filter, *state, matching, output);
     }

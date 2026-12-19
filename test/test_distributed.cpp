@@ -4569,6 +4569,8 @@ TEST(DistributedScheduler, SplitsRuntimeFiltersSoEveryProbeMergesEveryBuildLane)
                     local += build->Filter == filter;
                 } else if (const auto* probe = std::get_if<TRuntimeFilterNode>(&body)) {
                     probes += probe->Filter == filter;
+                } else if (const auto* scan = std::get_if<TParquetScanNode>(&body)) {
+                    probes += std::ranges::count(scan->Probes, filter, &TScanProbeSpec::Filter);
                 } else if (const auto* from = std::get_if<TRuntimeFilterSourceNode>(&body)) {
                     remote += from->Filter == filter ? remoteLanes.at({fragment, node}) : 0;
                 }

@@ -177,6 +177,15 @@ public:
     virtual void FinishProducer(TRuntimeFilterPartial&& partial) = 0;
 };
 
+// How a consumer takes its next batch.
+enum class ERuntimeFilterBatch {
+    Probe,
+    // The filter is not ready or has no words: the batch passes.
+    Skip,
+    // The weak-filter policy pauses the probe: the batch passes.
+    Pause,
+};
+
 class IRuntimeFilterProbe {
 public:
     virtual ~IRuntimeFilterProbe() = default;
@@ -184,16 +193,20 @@ public:
     virtual bool Ready() const = 0;
     // Created lazily by each consumer task after the filter is published.
     virtual std::shared_ptr<TRuntimeFilterProbeState> CreateProbeState();
-    // Check before allocating masks or computing hashes. False passes the input
-    // through unchanged. rows counts only rows in the incoming selection.
-    virtual bool BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const;
-    // Requires a successful BeginBatch. Returns the number of accepted rows.
+    // How the next batch is taken, checked before allocating masks or computing hashes.
+    virtual ERuntimeFilterBatch NextBatch(const TRuntimeFilterProbeState& state) const;
+    // Takes the batch as NextBatch said, once its rows reach the filter: a batch dropped
+    // before them neither counts nor spends a pause. rows counts its selected rows.
+    virtual void CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch batch) const;
+    // Requires a batch taken as Probe, whose rows `selected` are: those `selection`
+    // selects, all without one. Returns the number of accepted rows.
     // The hashes of unselected rows may hold any bits: they are read, but they
     // never decide an output.
     virtual size_t MayContainBatch(
         std::span<const uint64_t> hashes,
         std::span<uint8_t> output,
         TRuntimeFilterProbeState& state,
+        size_t selected,
         std::span<const uint8_t> selection = {}) const = 0;
     // Once Ready(): one range per join key, or none when a producer did not
     // track them.
@@ -253,11 +266,13 @@ public:
     void SetProducerCount(size_t producers);
     void FinishProducer(TRuntimeFilterPartial&& partial) override;
     std::shared_ptr<TRuntimeFilterProbeState> CreateProbeState() override;
-    bool BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const override;
+    ERuntimeFilterBatch NextBatch(const TRuntimeFilterProbeState& state) const override;
+    void CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch batch) const override;
     size_t MayContainBatch(
         std::span<const uint64_t> hashes,
         std::span<uint8_t> output,
         TRuntimeFilterProbeState& state,
+        size_t selected,
         std::span<const uint8_t> selection = {}) const override;
     std::span<const TRuntimeFilterKeyRange> KeyRanges() const override;
 

@@ -481,9 +481,10 @@ public:
         std::vector<NScheduler::TTaskNode*> Nodes;
         std::vector<std::string> ProbeKeys;
         NQumir::NAst::TTypePtr OutputType = nullptr;
-        bool AtSource = false;
         // Indexes MorselScans_.
         std::vector<TFilterScan> Scans;
+        // Set when Nodes are scan lanes, which probe the filter as their probe ScanProbe.
+        std::optional<size_t> ScanProbe;
     };
 
     struct TMorselScan {
@@ -724,6 +725,9 @@ public:
         if (op->RuntimeFilterUses.empty()) {
             return LowerRaw(op, outConn, outLaneOffset, codes);
         }
+        if (auto source = TMaybeOp<TSourceOperator>(op)) {
+            return LowerScanWithProbes(*source.Cast(), op, outConn, outLaneOffset, codes);
+        }
         const size_t lanes = OutputLanes(op);
         // The filters hash their keys as the join does, so the keys come as strings.
         TCodeUse inputCodes{.Accept = true, .Interned = codes.Interned, .Dense = codes.Dense};
@@ -763,7 +767,6 @@ public:
             TFilterConsumerTasks consumer{
                 .ProbeKeys = use.ProbeKeys,
                 .OutputType = lowered.OutputType,
-                .AtSource = static_cast<bool>(TMaybeOp<TSourceOperator>(op)),
                 .Scans = FilterScans(op, use.ProbeKeys, firstScan),
             };
             consumer.Nodes.reserve(lanes);
@@ -788,6 +791,31 @@ public:
             input = output;
         }
         FinishStageOutput(op.Get(), lowered, chainOut, outConn, outLaneOffset);
+        return lowered;
+    }
+
+    // A scan that probes the filters of `op` as it decodes their keys, while they
+    // are in cache, so the filters need no tasks of their own.
+    TLoweredOutput LowerScanWithProbes(
+        TSourceOperator& src,
+        const TOperatorPtr& op,
+        NScheduler::IConnection& outConn,
+        size_t outLaneOffset,
+        const TCodeUse& codes)
+    {
+        const size_t firstScan = MorselScans_.size();
+        TScanLanes scan;
+        auto lowered = LowerSource(src, outConn, outLaneOffset, codes, &scan);
+        for (size_t index = 0; index < op->RuntimeFilterUses.size(); ++index) {
+            const auto& use = op->RuntimeFilterUses[index];
+            FilterConsumers_[use.Id].push_back({
+                .Nodes = scan.Nodes,
+                .ProbeKeys = use.ProbeKeys,
+                .OutputType = scan.OutputType,
+                .Scans = FilterScans(op, use.ProbeKeys, firstScan),
+                .ScanProbe = index,
+            });
+        }
         return lowered;
     }
 
@@ -1380,6 +1408,13 @@ public:
                     : probeHash(compiler.CompileJoinHash(consumerHashSpec));
                 AppendKernelSlots();
                 for (auto* probeNode : consumer.Nodes) {
+                    if (consumer.ScanProbe) {
+                        auto& scan = std::get<NScheduler::TParquetScanNode>(
+                            NodeSpecs_[probeNode->ExecutionSlot]->Body);
+                        scan.Probes[*consumer.ScanProbe] = {.Hash = hash, .Filter = producer.Filter};
+                        NScheduler::BindScanProbe(scan, *consumer.ScanProbe, *probeNode, TaskContext_);
+                        continue;
+                    }
                     auto& record = std::get<NScheduler::TRuntimeFilterNode>(
                         NodeSpecs_[probeNode->ExecutionSlot]->Body);
                     record.Hash = hash;
@@ -1399,12 +1434,12 @@ public:
                 .Id = producer.Id,
                 .Probe = TaskContext_.RuntimeFilterBindings[producer.Filter].Probe,
                 .AtSource = std::all_of(consumers.begin(), consumers.end(),
-                    [](const auto& consumer) { return consumer.AtSource; }),
+                    [](const auto& consumer) { return consumer.ScanProbe.has_value(); }),
             });
         }
     }
 
-    // No dependency edge: a scan never waits for the filter.
+    // No dependency edge: only a scan that probes the filter waits for it.
     void BindFilterScans(uint32_t filterIndex, const std::vector<TFilterScan>& scans) {
         for (const auto& scan : scans) {
             for (auto* lane : MorselScans_[scan.Scan].Lanes) {
@@ -1941,12 +1976,31 @@ private:
         return chosen;
     }
 
+    // The lanes of a scan and the type of their rows, before any dict-decode stage.
+    struct TScanLanes {
+        std::vector<NScheduler::TTaskNode*> Nodes;
+        NQumir::NAst::TTypePtr OutputType = nullptr;
+    };
+
+    // With `scan`, which receives the lanes, they probe the runtime filters of `src`,
+    // which WireRuntimeFilters binds.
     TLoweredOutput LowerSource(
         TSourceOperator& src,
         NScheduler::IConnection& outConn,
         size_t outLaneOffset,
-        const TCodeUse& codes)
+        const TCodeUse& codes,
+        TScanLanes* scan = nullptr)
     {
+        const size_t probes = scan ? src.RuntimeFilterUses.size() : 0;
+        // Probing scans drop rows before a dict-decode stage, which then decodes only the
+        // rows kept; the filters hash their keys as the join does, so the keys come as strings.
+        TCodeUse scanCodes = codes;
+        if (probes) {
+            scanCodes.Accept = true;
+            for (const auto& use : src.RuntimeFilterUses) {
+                scanCodes.Dense.insert(use.ProbeKeys.begin(), use.ProbeKeys.end());
+            }
+        }
         auto outputType = BuildSourceRuntimeType(*Types_, src);
         const auto execStageId = NewExecStage(
             &src, EExecPlanNodeKind::Source);
@@ -1958,7 +2012,7 @@ private:
 
         const size_t lanes = std::max<size_t>(
             splitPlan ? splitPlan->size() : 0, 1);
-        const auto dictionaryColumns = ChooseDictionaryColumns(src, outputType, splitPlan, codes);
+        const auto dictionaryColumns = ChooseDictionaryColumns(src, outputType, splitPlan, scanCodes);
         if (!dictionaryColumns.empty()) {
             auto& stage = ExecStages_[execStageId - 1];
             for (const auto& column : dictionaryColumns) {
@@ -2001,6 +2055,7 @@ private:
                     .RowGroups = std::move(rowGroups),
                     .Morsels = std::move(morsels),
                     .DictionaryColumns = dictionaryColumns,
+                    .Probes = std::vector<NScheduler::TScanProbeSpec>(probes),
                 },
             });
             result.Producers.push_back(&node);
@@ -2010,6 +2065,9 @@ private:
         }
         if (!morselLanes.empty()) {
             MorselScans_.push_back({.Source = &src, .Lanes = std::move(morselLanes)});
+        }
+        if (scan) {
+            *scan = {.Nodes = result.Producers, .OutputType = result.OutputType};
         }
         FinishStageOutput(&src, result, scanOut, outConn, outLaneOffset);
         return result;
@@ -4444,9 +4502,9 @@ TSealedTaskGraph ApplySplit(TLoweredPlan& lowered, TSplitPlan&& plan) {
             continue;
         }
         if (cuts[i].Kind == ETaskEdgeKind::Dependency) {
-            // A dependency cut carries the filter of the tasks its source wakes.
-            const auto& probe = *cuts[i].Source->Outbound.front()->Dst;
-            const auto filter = std::get<TRuntimeFilterNode>(records[probe.ExecutionSlot].value().Body).Filter;
+            // A dependency cut carries the filter of the build lane behind it.
+            const auto& build = *cuts[i].Sink->Inbound.front()->Src;
+            const auto filter = std::get<TRuntimeFilterBuildNode>(records[build.ExecutionSlot].value().Body).Filter;
             records[cuts[i].Sink->ExecutionSlot] = TNodeSpec{
                 .DebugKind = cuts[i].Sink->DebugKind,
                 .Body = TRuntimeFilterSinkNode{.Filter = filter},

@@ -2,6 +2,7 @@
 
 #include <qdb/io/physical_row_id.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -72,10 +73,47 @@ inline void Retain(TRowSet* rs) {
     ++rs->RefCount;
 }
 
+// The rows of `rows` that `selection` selects: all without one.
+inline size_t SelectedRows(size_t rows, const uint8_t* selection) {
+    return selection
+        ? static_cast<size_t>(std::count_if(selection, selection + rows, [](uint8_t value) { return value != 0; }))
+        : rows;
+}
+
 inline void Release(TRowSet* rs) {
     if (--rs->RefCount == 0 && rs->Destroy) {
         rs->Destroy(rs);
     }
+}
+
+// A filter that a scan runs on each batch as it reads it: over the filter's columns, decoded
+// first, before the other columns.
+class IScanFilter {
+public:
+    virtual ~IScanFilter() = default;
+    // The columns of the scan's rows that it reads.
+    virtual std::span<const int64_t> Columns() const = 0;
+    // Before a batch of `rows`, of which `selection`, when given, selects some; false passes
+    // the batch on unfiltered.
+    virtual bool Begin(size_t rows, const uint8_t* selection = nullptr) = 0;
+    // The rows of `batch`, which holds Columns(), that it keeps; none drops the batch.
+    virtual size_t Filter(TRowSet& batch) = 0;
+    // Gives `batch`, which Filter kept, the selection of its rows and their hashes.
+    virtual void Attach(TRowSet& batch) = 0;
+};
+
+// Runs `filter` over the whole of `batch`; a batch it keeps no row of is released and
+// left empty.
+inline void FilterBatch(TRowSet& batch, IScanFilter& filter) {
+    if (!filter.Begin(static_cast<size_t>(batch.RowCount), batch.Selection)) {
+        return;
+    }
+    if (filter.Filter(batch) == 0) {
+        Release(&batch);
+        batch = TRowSet{};
+        return;
+    }
+    filter.Attach(batch);
 }
 
 struct ISource {
@@ -83,6 +121,10 @@ struct ISource {
     virtual TSchema Schema(NQumir::NAst::TTypeFactory& types) const = 0;
     virtual const TStatsPtr Stats() const = 0;
     virtual bool Next(TRowSet& rowSet) = 0;
+    // Next, keeping the rows of each batch that `filter` selects; a batch it drops whole
+    // comes back empty, and the caller reads on. A source that decodes
+    // its columns itself runs it before it decodes the others.
+    virtual bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) = 0;
 };
 
 class IPhysicalRowReader {

@@ -1,5 +1,6 @@
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/exec/runtime_context.h>
+#include <qdb/io/io.h>
 #include <qdb/kernel/generated.h>
 #include <qdb/scheduler/lowering/pipeline_window.h>
 
@@ -99,11 +100,6 @@ void Free(std::vector<T>& storage) {
     std::vector<T>().swap(storage);
 }
 
-size_t SelectedRows(size_t rows, std::span<const uint8_t> selection) {
-    return selection.empty() ? rows : static_cast<size_t>(std::count_if(
-        selection.begin(), selection.end(), [](uint8_t value) { return value != 0; }));
-}
-
 void CheckBatchSizes(size_t rows, size_t output, size_t selection) {
     if (rows != output || (selection != 0 && selection != rows)) {
         throw std::logic_error("runtime filter batch size mismatch");
@@ -130,9 +126,12 @@ std::shared_ptr<TRuntimeFilterProbeState> IRuntimeFilterProbe::CreateProbeState(
     return std::make_shared<TRuntimeFilterProbeState>();
 }
 
-bool IRuntimeFilterProbe::BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const {
+ERuntimeFilterBatch IRuntimeFilterProbe::NextBatch(const TRuntimeFilterProbeState&) const {
+    return ERuntimeFilterBatch::Probe;
+}
+
+void IRuntimeFilterProbe::CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch) const {
     state.ProbeRows += rows;
-    return rows != 0;
 }
 
 TRuntimeFilterBloom::TRuntimeFilterBloom(
@@ -174,7 +173,7 @@ void TRuntimeFilterBuilder::Add(
     std::span<const uint64_t> hashes, std::span<const uint8_t> selection)
 {
     CheckBatchSizes(hashes.size(), hashes.size(), selection.size());
-    BuildRows_ += SelectedRows(hashes.size(), selection);
+    BuildRows_ += SelectedRows(hashes.size(), selection.empty() ? nullptr : selection.data());
     size_t row = 0;
     // The kernel stops only to ask for storage or an insert, and continues
     // from that row.
@@ -424,32 +423,32 @@ std::shared_ptr<TRuntimeFilterProbeState> TRuntimeFilter::CreateProbeState() {
     return state;
 }
 
-bool TRuntimeFilter::BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const {
-    state.ProbeRows += rows;
-    if (!rows) {
-        return false;
-    }
+ERuntimeFilterBatch TRuntimeFilter::NextBatch(const TRuntimeFilterProbeState& state) const {
     if (!Ready() || Data_.Words.empty()) {
-        state.SkippedProbeRows += rows;
-        return false;
+        return ERuntimeFilterBatch::Skip;
     }
-    if (state.PauseBatches) {
+    return state.PauseBatches ? ERuntimeFilterBatch::Pause : ERuntimeFilterBatch::Probe;
+}
+
+void TRuntimeFilter::CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch batch) const {
+    state.ProbeRows += rows;
+    if (batch != ERuntimeFilterBatch::Probe) {
+        state.SkippedProbeRows += rows;
+    }
+    if (batch == ERuntimeFilterBatch::Pause) {
         --state.PauseBatches;
-        state.SkippedProbeRows += rows;
         state.PausedProbeRows += rows;
-        return false;
     }
-    return true;
 }
 
 size_t TRuntimeFilter::MayContainBatch(
     std::span<const uint64_t> hashes,
     std::span<uint8_t> output,
     TRuntimeFilterProbeState& state,
+    size_t selected,
     std::span<const uint8_t> selection) const
 {
     CheckBatchSizes(hashes.size(), output.size(), selection.size());
-    const size_t rows = SelectedRows(hashes.size(), selection);
     const TFilterData data{
         .Words = Data_.Words.data(),
         .WordCount = static_cast<int64_t>(Data_.Words.size()),
@@ -457,8 +456,8 @@ size_t TRuntimeFilter::MayContainBatch(
     const auto accepted = static_cast<size_t>(CallEntry<TProbe>(*RuntimeContext_, EEntry::Probe,
         &data, hashes.data(), selection.empty() ? nullptr : selection.data(),
         output.data(), static_cast<int64_t>(hashes.size())));
-    state.RecordBloomBatch(rows, accepted);
-    state.RejectedRows += rows - accepted;
+    state.RecordBloomBatch(selected, accepted);
+    state.RejectedRows += selected - accepted;
     return accepted;
 }
 

@@ -284,14 +284,7 @@ void PutOffset(char* offsets, uint64_t index, uint8_t width, uint64_t value) {
 }
 
 uint64_t SelectedRows(const TRowSet& rowSet) {
-    if (!rowSet.Selection) {
-        return static_cast<uint64_t>(rowSet.RowCount);
-    }
-    uint64_t rows = 0;
-    for (int64_t row = 0; row < rowSet.RowCount; ++row) {
-        rows += rowSet.Selection[row] != 0;
-    }
-    return rows;
+    return NQdb::SelectedRows(static_cast<size_t>(rowSet.RowCount), rowSet.Selection);
 }
 
 // The bytes of the selected strings; checks the offsets the writer then trusts.
@@ -904,7 +897,7 @@ namespace NRemote {
 
 size_t RowSetWireSize(const TRowSet& rowSet, std::span<const TValueLayout> layouts) {
     using namespace NNet::NActors;
-    return PartLayoutSize(rowSet, layouts.data(), SelectedRows(rowSet), [&](const TColumn& column) {
+    return PartLayoutSize(rowSet, layouts.data(), NNet::NActors::SelectedRows(rowSet), [&](const TColumn& column) {
         uint64_t bytes = 0;
         // An empty row set may have no offsets.
         if (!column.Offsets || rowSet.RowCount == 0) {

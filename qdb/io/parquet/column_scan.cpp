@@ -425,6 +425,10 @@ TColumnRead TParquetColumnScan::Read(int64_t rows) {
     return {.Values = ReadFixed(rows)};
 }
 
+bool TParquetColumnScan::FixedWidth() const {
+    return Strings_ == EStrings::Values && !IsStringType(*Type_) && Type_->id() != arrow::Type::BOOL;
+}
+
 void TParquetColumnScan::TChunk::Yielded(int64_t levels) {
     RowsLeft -= levels;
     if (RowsLeft == 0 && Reader->HasNext()) {
