@@ -1058,8 +1058,28 @@ async function selectQuery(queryId) {
   // The status label reflects live activity, not the selected query, so a
   // run still in flight for the previous query must not read as this one's.
   setStatus('idle');
+  linkQueryDataset(queryId);
   renderQueries();
   await restoreWorkspaceState();
+}
+
+// A server query may name the dataset it is written for (`-- dataset: <name>`
+// in its file). Selecting it activates that dataset, or its browser copy.
+function linkQueryDataset(queryId) {
+  const name = serverQueryFolders
+    .flatMap(folder => folder.queries)
+    .find(query => query.id === queryId)?.dataset;
+  const server = name && serverDatasets.find(dataset => dataset.name === name);
+  if (!server) {
+    return;
+  }
+  const target = downloadedBrowserDatasetFor(server) || server;
+  if (target.id !== activeDatasetId) {
+    pendingSharedDatasetHint = null;
+    activeDatasetId = target.id;
+    localStorage.setItem(ACTIVE_DATASET_KEY, activeDatasetId);
+    renderDatasets();
+  }
 }
 
 function selectQueryFolder(folderId) {
@@ -1391,7 +1411,7 @@ async function downloadLocalDataset(dataset, pickedNames = null) {
     });
     browserDatasets = await loadBrowserDatasets();
     const updated = browserDatasets.find(item =>
-      item.source?.downloadedFrom?.id === dataset.id) ||
+      isCopyOf(item, dataset)) ||
       browserDatasets.find(item => item.id === target.id);
     switchActiveDataset(updated?.id || target.id);
     renderDatasets();
@@ -1466,8 +1486,15 @@ async function parallelMapLimit(items, limit, fn) {
   return results;
 }
 
+// Server dataset ids are positions in datasets.map, so a copy is matched by
+// name as well: after the map changes another dataset may reuse an old id.
+function isCopyOf(item, dataset) {
+  const origin = item.source?.downloadedFrom;
+  return Boolean(origin) && origin.id === dataset.id && origin.name === dataset.name;
+}
+
 function downloadedBrowserDatasetFor(dataset) {
-  return browserDatasets.find(item => item.source?.downloadedFrom?.id === dataset.id) || null;
+  return browserDatasets.find(item => isCopyOf(item, dataset)) || null;
 }
 
 // Resolves to the names of the files to download, or null when cancelled.

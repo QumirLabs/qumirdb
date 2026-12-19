@@ -1392,22 +1392,39 @@ private:
                 std::string sql = text.str();
                 std::string name = file.stem().string();
                 std::replace(name.begin(), name.end(), '_', ' ');
-                // An optional first line `-- name: <title>` sets the title.
-                constexpr std::string_view marker = "-- name:";
-                if (sql.starts_with(marker)) {
+                // Optional leading lines `-- name: <title>` and `-- dataset: <name>`
+                // set the title and the dataset the query is written for.
+                std::string dataset;
+                for (;;) {
                     const auto eol = sql.find('\n');
-                    const auto title = Trim(std::string_view(sql).substr(
-                        marker.size(), eol == std::string::npos ? eol : eol - marker.size()));
-                    if (!title.empty()) {
-                        name = title;
-                        sql.erase(0, eol == std::string::npos ? sql.size() : eol + 1);
+                    const std::string_view line = std::string_view(sql).substr(
+                        0, eol == std::string::npos ? sql.size() : eol);
+                    std::string* target = nullptr;
+                    std::string_view prefix;
+                    if (line.starts_with("-- name:")) {
+                        target = &name;
+                        prefix = "-- name:";
+                    } else if (line.starts_with("-- dataset:")) {
+                        target = &dataset;
+                        prefix = "-- dataset:";
+                    } else {
+                        break;
                     }
+                    const auto value = Trim(line.substr(prefix.size()));
+                    if (!value.empty()) {
+                        *target = value;
+                    }
+                    sql.erase(0, eol == std::string::npos ? sql.size() : eol + 1);
                 }
-                queries.push_back(llvm::json::Object{
+                llvm::json::Object query{
                     {"id", folder.Id + "-" + file.stem().string()},
                     {"name", std::move(name)},
                     {"sql", std::move(sql)},
-                });
+                };
+                if (!dataset.empty()) {
+                    query["dataset"] = std::move(dataset);
+                }
+                queries.push_back(std::move(query));
             }
             folders.push_back(llvm::json::Object{
                 {"id", folder.Id},
