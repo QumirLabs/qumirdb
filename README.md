@@ -1,21 +1,21 @@
 # QumirDB
 
-QumirDB is a compiled SQL engine for Parquet that runs natively and in the
-browser. It runs analytical SQL queries (filters, joins, aggregates, sorting)
-directly over Parquet files: from a native application or the command line,
-distributed over `qdbd` with one daemon per node, or in the
-[browser workbench](https://db.qumir.dev). Before it processes data, it
-compiles the query's expressions and operator computations through
-[Qumir](https://github.com/QumirLabs/qumir). The kernels are Qumir ASTs, whose
-S-expression text form is **oz-lang**, and Qumir lowers them through its own
-SSA IR to LLVM, which emits machine code natively or WebAssembly over browser
-datasets from the same kernels. Unlike an expression interpreter, even one
-that runs SIMD routines over column batches, the generated code is
-specialized for the query's expressions and types, which LLVM can optimize
-together. A Rust module registered with `CREATE MODULE` joins the query as
-LLVM bitcode before optimization, so LLVM can inline, propagate constants,
-and vectorize across the SQL and user-code boundary
-([UDFs](#udfs-that-disappear-into-the-query)).
+QumirDB is a compiled SQL engine with three uses:
+
+- **Embedded**, at several levels: SQL through the
+  [query compiler](qdb/compiler/query.h), a logical plan as an
+  [S-expression](benchmark/tpch/queries/sexpr/Q1.sexp) (`qdb --sexpr`), or the
+  [physical task graph](docs/arch/scheduler_runtime.md) and its kernels.
+- **Single node**: the `qdb` command line and the `qdb_web` server, both
+  multithreaded, and the [browser workbench](https://db.qumir.dev).
+- **Distributed**: [`qdbd`](#distributed-execution), one daemon per node.
+
+It reads Parquet, the only source implemented so far; the
+[`ITable`](qdb/io/table.h) and [`ISource`](qdb/io/io.h) source API lets it
+read other formats. It compiles the query's computations through
+[Qumir](https://github.com/QumirLabs/qumir) to machine code or WebAssembly,
+and inlines [Rust UDF](#udfs-that-disappear-into-the-query) bitcode into the
+query.
 
 QumirDB follows five principles:
 
@@ -125,8 +125,13 @@ unused columns, and attach Parquet row-group pruning conditions.
 Physical lowering builds a graph of executable tasks and the connections
 that carry data between them. It also generates the kernels those tasks
 will call. These kernels use the **Qumir AST**, a separate representation
-for executable computation, which Qumir and LLVM compile into one module
-for the query.
+for executable computation; **oz-lang** is its S-expression text form. Qumir
+lowers the kernels through its own SSA IR to LLVM, and they compile into one
+module for the query. An expression interpreter evaluates a query through an
+expression tree or a sequence of opcodes, even when it processes column
+batches and uses optimized SIMD routines. The generated code is instead
+specialized for the query's expressions and types, which LLVM can optimize
+together.
 
 At execution time, the scheduler runs the tasks, Parquet readers supply
 column batches, and compiled kernels perform the query's computations.
