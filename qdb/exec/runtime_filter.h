@@ -193,14 +193,12 @@ public:
     virtual bool Ready() const = 0;
     // Created lazily by each consumer task after the filter is published.
     virtual std::shared_ptr<TRuntimeFilterProbeState> CreateProbeState();
-    // Check before allocating masks or computing hashes. False passes the input
-    // through unchanged. rows counts only rows in the incoming selection.
-    bool BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const;
-    // BeginBatch in two steps, for a consumer that learns the rows coming to the
-    // filter only after it decides: how the next batch is taken, then its rows.
-    virtual ERuntimeFilterBatch NextBatch(TRuntimeFilterProbeState& state) const;
+    // How the next batch is taken, checked before allocating masks or computing hashes.
+    virtual ERuntimeFilterBatch NextBatch(const TRuntimeFilterProbeState& state) const;
+    // Takes the batch as NextBatch said, once its rows reach the filter: a batch dropped
+    // before them neither counts nor spends a pause. rows counts its selected rows.
     virtual void CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch batch) const;
-    // Requires a successful BeginBatch, whose rows `selected` are: those `selection`
+    // Requires a batch taken as Probe, whose rows `selected` are: those `selection`
     // selects, all without one. Returns the number of accepted rows.
     // The hashes of unselected rows may hold any bits: they are read, but they
     // never decide an output.
@@ -268,7 +266,7 @@ public:
     void SetProducerCount(size_t producers);
     void FinishProducer(TRuntimeFilterPartial&& partial) override;
     std::shared_ptr<TRuntimeFilterProbeState> CreateProbeState() override;
-    ERuntimeFilterBatch NextBatch(TRuntimeFilterProbeState& state) const override;
+    ERuntimeFilterBatch NextBatch(const TRuntimeFilterProbeState& state) const override;
     void CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch batch) const override;
     size_t MayContainBatch(
         std::span<const uint64_t> hashes,

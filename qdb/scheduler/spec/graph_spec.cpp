@@ -574,7 +574,7 @@ std::unique_ptr<ITask> MakeNodeTask(
             return std::make_unique<TCteSourceTask>(spool, node.Seal, std::move(outputs));
         } else if constexpr (std::is_same_v<TNode, TRuntimeFilterNode>) {
             return std::make_unique<TRuntimeFilterTask>(
-                nullptr, InputPort(connections, node.In), OutputPort(connections, node.Out));
+                InputPort(connections, node.In), OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TRuntimeFilterBuildNode>) {
             auto code = std::make_shared<TRuntimeFilterBuildCode>(TRuntimeFilterBuildCode{
                 .Hash = BindJoinHashPlan(node.Hash, context),
@@ -662,34 +662,31 @@ void BindScanRuntimeFilters(const TParquetScanNode& node, const TNodeTaskContext
     }
 }
 
+namespace {
+
+void BindProbe(TScanFilter& filter, size_t index, const TJoinHashPlanData& hash, uint32_t probe,
+    TTaskNode& task, const TNodeTaskContext& context)
+{
+    filter.Bind(index, {
+        .Hash = BindJoinHashPlan(hash, context),
+        .KeyColumns = hash.KeyColumns,
+        .Probe = RuntimeFilterAt(context, probe).Probe,
+    }, task);
+}
+
+} // namespace
+
 void BindScanProbe(
     const TParquetScanNode& node, size_t index, TTaskNode& task, const TNodeTaskContext& context)
 {
     const auto& probe = node.Probes.at(index);
-    auto* filter = static_cast<TSourceTask*>(task.Task)->Filter();
-    if (!filter) {
-        Invalid("a scan with probes needs its filter");
-    }
-    filter->Bind(index, {
-        .Hash = BindJoinHashPlan(probe.Hash, context),
-        .KeyColumns = probe.Hash.KeyColumns,
-        .Probe = RuntimeFilterAt(context, probe.Filter).Probe,
-    }, task);
+    BindProbe(*static_cast<TSourceTask*>(task.Task)->Filter(), index, probe.Hash, probe.Filter, task, context);
 }
 
 void BindRuntimeFilterTask(
     const TRuntimeFilterNode& node, TTaskNode& task, const TNodeTaskContext& context)
 {
-    const auto& probe = RuntimeFilterAt(context, node.Filter).Probe;
-    auto auxInput = std::make_shared<TAuxInput>();
-    auxInput->AddFilter(probe);
-    auxInput->SetConsumer(task);
-    auto code = std::make_shared<TRuntimeFilterCode>(TRuntimeFilterCode{
-        .Hash = BindJoinHashPlan(node.Hash, context),
-        .Probe = probe,
-        .AuxInput = std::move(auxInput),
-    });
-    static_cast<TRuntimeFilterTask*>(task.Task)->BindCode(std::move(code));
+    BindProbe(static_cast<TRuntimeFilterTask*>(task.Task)->Filter(), 0, node.Hash, node.Filter, task, context);
 }
 
 std::string SerializeGraphSpec(const TGraphSpec& spec)

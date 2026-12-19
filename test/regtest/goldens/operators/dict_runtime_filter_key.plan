@@ -1,0 +1,6 @@
+project (m, n)
+└─ aggregate keys=[t.m] aggs=[count_0=count]
+   └─ join inner [b.m = t.m] emit-filter 1 from left
+      ├─ filter (== |b.k| 4)
+      │  └─ source t AS b row-groups (== |b.k| 4)
+      └─ source t AS t use-filter 1 keys=[t.m]

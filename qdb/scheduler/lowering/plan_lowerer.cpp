@@ -481,7 +481,6 @@ public:
         std::vector<NScheduler::TTaskNode*> Nodes;
         std::vector<std::string> ProbeKeys;
         NQumir::NAst::TTypePtr OutputType = nullptr;
-        bool AtSource = false;
         // Indexes MorselScans_.
         std::vector<TFilterScan> Scans;
         // Set when Nodes are scan lanes, which probe the filter as their probe ScanProbe.
@@ -768,7 +767,6 @@ public:
             TFilterConsumerTasks consumer{
                 .ProbeKeys = use.ProbeKeys,
                 .OutputType = lowered.OutputType,
-                .AtSource = static_cast<bool>(TMaybeOp<TSourceOperator>(op)),
                 .Scans = FilterScans(op, use.ProbeKeys, firstScan),
             };
             consumer.Nodes.reserve(lanes);
@@ -814,7 +812,6 @@ public:
                 .Nodes = scan.Nodes,
                 .ProbeKeys = use.ProbeKeys,
                 .OutputType = scan.OutputType,
-                .AtSource = true,
                 .Scans = FilterScans(op, use.ProbeKeys, firstScan),
                 .ScanProbe = index,
             });
@@ -1437,12 +1434,12 @@ public:
                 .Id = producer.Id,
                 .Probe = TaskContext_.RuntimeFilterBindings[producer.Filter].Probe,
                 .AtSource = std::all_of(consumers.begin(), consumers.end(),
-                    [](const auto& consumer) { return consumer.AtSource; }),
+                    [](const auto& consumer) { return consumer.ScanProbe.has_value(); }),
             });
         }
     }
 
-    // No dependency edge: a scan never waits for the filter.
+    // No dependency edge: only a scan that probes the filter waits for it.
     void BindFilterScans(uint32_t filterIndex, const std::vector<TFilterScan>& scans) {
         for (const auto& scan : scans) {
             for (auto* lane : MorselScans_[scan.Scan].Lanes) {

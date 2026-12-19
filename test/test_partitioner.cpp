@@ -97,12 +97,11 @@ protected:
     // A runtime filter task of `filter` that feeds `root`.
     TTaskNode& AddProbe(const std::shared_ptr<NQdb::IRuntimeFilterProbe>& filter, TTaskNode& root) {
         auto& connection = Graph_.AddConnection(std::make_unique<TOneToOneConnection>());
-        auto code = std::make_shared<TRuntimeFilterCode>();
-        code->Probe = filter;
         auto& probe = Graph_.AddOwnedNode(std::make_unique<TRuntimeFilterTask>(
-            std::move(code), TInputPort{}, TOutputPort{.Connection = &connection}));
+            TInputPort{}, TOutputPort{.Connection = &connection}));
         Task(root).Inputs.push_back({.Connection = &connection});
         Graph_.AddEdge(probe, root, connection);
+        ProbeFilters_[&probe] = filter.get();
         return probe;
     }
 
@@ -307,6 +306,8 @@ protected:
 
     TTaskGraph Graph_;
     std::vector<TCut> Cuts_;
+    // The filter of each AddProbe task.
+    std::map<const TTaskNode*, const NQdb::IRuntimeFilterProbe*> ProbeFilters_;
     std::array<std::shared_ptr<NQdb::IRuntimeFilterProbe>, 2> Filters_{
         std::make_shared<TFilter>(), std::make_shared<TFilter>()};
     std::array<std::shared_ptr<NQdb::IRuntimeFilterProducer>, 2> Producers_{
@@ -637,7 +638,7 @@ TEST_F(TPartitionerTest, GroupsRuntimeFilterGatesByFilterAndColors) {
     std::map<std::tuple<const NQdb::IRuntimeFilterProbe*, int, int>, size_t> expected;
     for (const auto& [build, probe] : gates) {
         if (colors.at(build) != colors.at(probe)) {
-            ++expected[{static_cast<const TRuntimeFilterTask*>(probe->Task)->Filter(),
+            ++expected[{ProbeFilters_.at(probe),
                 colors.at(build), colors.at(probe)}];
         }
     }
@@ -649,10 +650,10 @@ TEST_F(TPartitionerTest, GroupsRuntimeFilterGatesByFilterAndColors) {
         ASSERT_EQ(plan.DependencySplits.size(), expected.size());
         for (const auto& split : plan.DependencySplits) {
             ASSERT_FALSE(split.Edges.empty());
-            const auto* filter = static_cast<const TRuntimeFilterTask*>(split.Edges.front()->Dst->Task)->Filter();
+            const auto* filter = ProbeFilters_.at(split.Edges.front()->Dst);
             EXPECT_EQ(split.Edges.size(), expected.at({filter, split.SinkColor, split.SourceColor}));
             for (const auto* edge : split.Edges) {
-                EXPECT_EQ(static_cast<const TRuntimeFilterTask*>(edge->Dst->Task)->Filter(), filter);
+                EXPECT_EQ(ProbeFilters_.at(edge->Dst), filter);
             }
         }
         // The four-lane filter has lanes and probes on both colors.

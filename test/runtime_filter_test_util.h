@@ -32,6 +32,17 @@ protected:
     std::shared_ptr<TRuntimeContext> Context_;
 };
 
+// Takes a batch of `rows` selected rows as a consumer task does; true when the filter
+// probes it.
+inline bool TakeBatch(const IRuntimeFilterProbe& filter, TRuntimeFilterProbeState& state, size_t rows) {
+    if (!rows) {
+        return false;
+    }
+    const auto batch = filter.NextBatch(state);
+    filter.CountBatch(state, rows, batch);
+    return batch == ERuntimeFilterBatch::Probe;
+}
+
 // Probes the way a consumer task does: an unpublished or inactive filter
 // passes every row. Returns one flag per hash.
 inline std::vector<uint8_t> ProbeRuntimeFilter(
@@ -39,7 +50,7 @@ inline std::vector<uint8_t> ProbeRuntimeFilter(
 {
     std::vector<uint8_t> output(hashes.size(), 0xff);
     auto state = filter.CreateProbeState();
-    if (filter.BeginBatch(*state, hashes.size())) {
+    if (TakeBatch(filter, *state, hashes.size())) {
         filter.MayContainBatch(hashes, output, *state, hashes.size());
     }
     return output;

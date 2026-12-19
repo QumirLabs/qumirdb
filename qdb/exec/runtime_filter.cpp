@@ -126,16 +126,7 @@ std::shared_ptr<TRuntimeFilterProbeState> IRuntimeFilterProbe::CreateProbeState(
     return std::make_shared<TRuntimeFilterProbeState>();
 }
 
-bool IRuntimeFilterProbe::BeginBatch(TRuntimeFilterProbeState& state, size_t rows) const {
-    if (!rows) {
-        return false;
-    }
-    const auto batch = NextBatch(state);
-    CountBatch(state, rows, batch);
-    return batch == ERuntimeFilterBatch::Probe;
-}
-
-ERuntimeFilterBatch IRuntimeFilterProbe::NextBatch(TRuntimeFilterProbeState&) const {
+ERuntimeFilterBatch IRuntimeFilterProbe::NextBatch(const TRuntimeFilterProbeState&) const {
     return ERuntimeFilterBatch::Probe;
 }
 
@@ -432,15 +423,11 @@ std::shared_ptr<TRuntimeFilterProbeState> TRuntimeFilter::CreateProbeState() {
     return state;
 }
 
-ERuntimeFilterBatch TRuntimeFilter::NextBatch(TRuntimeFilterProbeState& state) const {
+ERuntimeFilterBatch TRuntimeFilter::NextBatch(const TRuntimeFilterProbeState& state) const {
     if (!Ready() || Data_.Words.empty()) {
         return ERuntimeFilterBatch::Skip;
     }
-    if (state.PauseBatches) {
-        --state.PauseBatches;
-        return ERuntimeFilterBatch::Pause;
-    }
-    return ERuntimeFilterBatch::Probe;
+    return state.PauseBatches ? ERuntimeFilterBatch::Pause : ERuntimeFilterBatch::Probe;
 }
 
 void TRuntimeFilter::CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch batch) const {
@@ -449,6 +436,7 @@ void TRuntimeFilter::CountBatch(TRuntimeFilterProbeState& state, size_t rows, ER
         state.SkippedProbeRows += rows;
     }
     if (batch == ERuntimeFilterBatch::Pause) {
+        --state.PauseBatches;
         state.PausedProbeRows += rows;
     }
 }

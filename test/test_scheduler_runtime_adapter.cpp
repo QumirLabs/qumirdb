@@ -83,12 +83,8 @@ TEST_F(SchedulerRuntimeFilter, FilterDependencyNotifiesOnlyOnPublication) {
     TTaskNode node;
     std::vector<TTaskEdge> edges;
     AddDependencies(node, edges, {&producer});
-    auto code = std::make_shared<TRuntimeFilterCode>();
-    code->Probe = filter;
-    code->AuxInput = std::make_shared<TAuxInput>();
-    code->AuxInput->AddFilter(filter);
-    code->AuxInput->SetConsumer(node);
-    TRuntimeFilterTask consumer(code, {}, {});
+    TRuntimeFilterTask consumer({}, {});
+    consumer.Filter().Bind(0, {.Probe = filter}, node);
     TTaskEdge dependency{.Kind = ETaskEdgeKind::Dependency};
 
     EXPECT_FALSE(consumer.TryNotifyDependency());
@@ -108,15 +104,11 @@ TEST_F(SchedulerRuntimeFilter, MissingFilterPublicationFailsInExecute) {
     TTaskNode node;
     std::vector<TTaskEdge> edges;
     AddDependencies(node, edges, {&producer});
-    auto code = std::make_shared<TRuntimeFilterCode>();
-    code->Probe = filter;
-    code->AuxInput = std::make_shared<TAuxInput>();
-    code->AuxInput->AddFilter(filter);
-    code->AuxInput->SetConsumer(node);
-    TRuntimeFilterTask consumer(code, {}, {});
+    TRuntimeFilterTask consumer({}, {});
+    consumer.Filter().Bind(0, {.Probe = filter}, node);
     TTaskEdge dependency{.Kind = ETaskEdgeKind::Dependency};
 
-    EXPECT_EQ(code->AuxInput->Poll(), EAuxInputStatus::Failed);
+    EXPECT_EQ(consumer.Filter().AuxInput().Poll(), EAuxInputStatus::Failed);
     EXPECT_FALSE(consumer.WantsInput(dependency));
     EXPECT_TRUE(consumer.TryNotifyDependency());
     EXPECT_THROW(consumer.Execute(), std::logic_error);
@@ -198,7 +190,8 @@ TFilteredBatch FilterKeys(TScanFilter& filter, std::vector<int64_t> first, std::
 
 // A scan's filters chain over its batch: a stage probes only the rows the stages before it
 // kept and counts only those, and the rows go on with the last stage's hashes. A paused
-// last stage passes its rows on without hashes, and a batch no row passes is dropped.
+// last stage passes its rows on without hashes, and a batch no row passes is dropped
+// without reaching the stages after, which spend no pause on it.
 TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStages) {
     constexpr int64_t rows = 40000;
     constexpr size_t batches = 12;
@@ -232,10 +225,36 @@ TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStages) {
     strong->MayContainBatch(firstHashes, expected, scratch, firstHashes.size());
     const auto kept = static_cast<size_t>(std::ranges::count_if(expected, [](uint8_t v) { return v != 0; }));
     ASSERT_GE(kept, static_cast<size_t>(rows / 4));
+    // Keys the first stage rejects, for a batch that drops there.
+    std::vector<int64_t> rejected;
+    {
+        std::vector<uint64_t> hashes;
+        for (int64_t i = 0; i < rows; ++i) {
+            hashes.push_back(MixKey(4 * rows + 4 * i + 1));
+        }
+        std::vector<uint8_t> mask(rows);
+        strong->MayContainBatch(hashes, mask, scratch, hashes.size());
+        for (int64_t i = 0; i < rows; ++i) {
+            if (!mask[static_cast<size_t>(i)]) {
+                rejected.push_back(4 * rows + 4 * i + 1);
+            }
+        }
+    }
+    ASSERT_FALSE(rejected.empty());
+    const std::vector<int64_t> rejectedSecond(second.begin(), second.begin() + static_cast<ptrdiff_t>(rejected.size()));
 
     size_t pausedBatches = 0;
     for (size_t batch = 0; batch < batches; ++batch) {
         SCOPED_TRACE(batch);
+        if (batch == 7) {
+            // While the second stage pauses.
+            const auto before = every->StatsSnapshot();
+            const auto dropped = FilterKeys(filter, rejected, rejectedSecond);
+            ASSERT_TRUE(dropped.Filtered);
+            EXPECT_EQ(dropped.Kept, 0u);
+            EXPECT_TRUE(dropped.Selection.empty());
+            EXPECT_EQ(every->StatsSnapshot().ProbeRows, before.ProbeRows);
+        }
         const auto result = FilterKeys(filter, first, second);
         ASSERT_TRUE(result.Filtered);
         ASSERT_EQ(result.Kept, kept);
@@ -252,18 +271,19 @@ TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStages) {
             }
         }
     }
-    EXPECT_GT(pausedBatches, 0u);
+    // The weak sample of the first six batches pauses the next four, the dropped batch aside.
+    EXPECT_EQ(pausedBatches, 4u);
     const auto strongStats = strong->StatsSnapshot();
     const auto everyStats = every->StatsSnapshot();
-    EXPECT_EQ(strongStats.ProbeRows, batches * rows);
-    EXPECT_EQ(strongStats.RejectedRows, batches * (rows - kept));
+    EXPECT_EQ(strongStats.ProbeRows, batches * rows + rejected.size());
+    EXPECT_EQ(strongStats.RejectedRows, batches * (rows - kept) + rejected.size());
     // The second stage sees only the rows the first kept, probed or paused.
     EXPECT_EQ(everyStats.ProbeRows, batches * kept);
     EXPECT_EQ(everyStats.PausedProbeRows, pausedBatches * kept);
     EXPECT_EQ(everyStats.SkippedProbeRows, pausedBatches * kept);
     EXPECT_EQ(everyStats.RejectedRows, 0u);
 
-    // A batch selected on the way in counts its selected rows; one that no row passes drops.
+    // A batch selected on the way in counts its selected rows.
     std::vector<uint8_t> half(rows, 0);
     std::fill(half.begin(), half.begin() + rows / 2, 1);
     const auto before = strong->StatsSnapshot().ProbeRows;
@@ -273,19 +293,6 @@ TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStages) {
     for (int64_t i = rows / 2; i < rows; ++i) {
         ASSERT_EQ(selected.Selection[static_cast<size_t>(i)], 0) << i;
     }
-    std::vector<int64_t> odd(rows);
-    for (int64_t i = 0; i < rows; ++i) {
-        odd[static_cast<size_t>(i)] = 4 * rows + 4 * i + 1;
-    }
-    std::vector<uint8_t> none(rows);
-    std::vector<uint64_t> oddHashes;
-    for (const auto key : odd) {
-        oddHashes.push_back(MixKey(key));
-    }
-    const size_t falsePositives = strong->MayContainBatch(oddHashes, none, scratch, oddHashes.size());
-    const auto dropped = FilterKeys(filter, odd, second);
-    ASSERT_TRUE(dropped.Filtered);
-    EXPECT_EQ(dropped.Kept, falsePositives);
 
     // A filter not published yet passes a batch on and counts its selected rows.
     auto unpublished = std::make_shared<TRuntimeFilter>(Context_, UnknownL2CacheBytes);
@@ -3301,7 +3308,7 @@ TEST(SchedulerRuntimeAdapter, TasksRebindOnlyTheMatchingPort) {
     EXPECT_FALSE(sink.RebindPort({.Kind = EPortKind::Input, .From = &in, .FromLane = 1, .To = &out}));
 
     TUnaryTask unary(nullptr, nullptr, in0, out0);
-    TRuntimeFilterTask filter(nullptr, in0, out0);
+    TRuntimeFilterTask filter(in0, out0);
     TBlockingTask blocking(nullptr, nullptr, in0, out0);
     TCteProducerTask producer(nullptr, 0, in0, out0);
     TCtePublishTask publish(nullptr, in0, out0);
@@ -3333,15 +3340,10 @@ protected:
         builder.Add(keys);
         Filter_->FinishProducer(std::move(builder).TakePartial());
 
-        auto code = std::make_shared<TRuntimeFilterCode>();
-        code->Hash = HashSelectedValues;
-        code->Probe = Filter_;
-        code->AuxInput = std::make_shared<TAuxInput>();
-        code->AuxInput->AddFilter(Filter_);
         Task_ = std::make_unique<TRuntimeFilterTask>(
-            code,
             TInputPort{.Connection = &Input_},
             TOutputPort{.Connection = &Output_});
+        Task_->Filter().Bind(0, {.Hash = HashSelectedValues, .Probe = Filter_}, Node_);
     }
 
     // An empty selection vector means the rowset has no selection.
@@ -3357,6 +3359,7 @@ protected:
     TOneToOneConnection Input_{1};
     TOneToOneConnection Output_{1};
     std::shared_ptr<TRuntimeFilter> Filter_;
+    TTaskNode Node_;
     std::unique_ptr<TRuntimeFilterTask> Task_;
 };
 
@@ -3837,6 +3840,17 @@ TEST_F(RuntimeFilterTask, FullSelectionMatchesNoSelection) {
     const auto stats = Filter_->StatsSnapshot();
     EXPECT_EQ(stats.ProbeRows, 8u);
     EXPECT_EQ(stats.RejectedRows, 2u);
+}
+
+// FilterBatch drops a batch the filter keeps no row of: the run releases it and pushes nothing.
+TEST_F(RuntimeFilterTask, BatchWithNoKeptRowIsDropped) {
+    Push({33, 44}, {});
+    EXPECT_EQ(Task_->Execute(), ETaskResult::OK);
+
+    TRowSet rowSet{};
+    EXPECT_EQ(Output_.Fetch(0, rowSet), EFetchResult::NO_DATA);
+    EXPECT_EQ(DestroyCount_, 1);
+    EXPECT_EQ(Filter_->StatsSnapshot().RejectedRows, 2u);
 }
 
 TEST_F(RuntimeFilterTask, BlockedOutputProbesTheBatchOnce) {

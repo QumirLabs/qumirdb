@@ -131,15 +131,9 @@ struct TFanOutCode {
     TRequiredInput RequiredInput;
 };
 
-struct TRuntimeFilterCode {
-    THashShuffleCode::THash Hash;
-    std::shared_ptr<IRuntimeFilterProbe> Probe;
-    std::shared_ptr<TAuxInput> AuxInput;
-};
-
 // The runtime filters a scan probes in plan order once it decodes their keys
-// (IScanFilter); its rows go on with the hashes of the last one. Its task waits
-// until every filter is published.
+// (IScanFilter), or the one of a runtime filter task; the rows go on with the
+// hashes of the last one. Its task waits until every filter is published.
 class TScanFilter final : public IScanFilter {
 public:
     struct TStage {
@@ -249,10 +243,7 @@ private:
 
 class TRuntimeFilterTask final : public ITask {
 public:
-    TRuntimeFilterTask(
-        std::shared_ptr<const TRuntimeFilterCode> code,
-        TInputPort input,
-        TOutputPort output);
+    TRuntimeFilterTask(TInputPort input, TOutputPort output);
     ~TRuntimeFilterTask() override;
 
     ETaskResult Execute() override;
@@ -261,13 +252,11 @@ public:
     bool WantsInput(const TTaskEdge& edge) const noexcept override;
     bool TryNotifyDependency() noexcept override;
 
-    // Only for a task built with empty code, before it is scheduled.
-    void BindCode(std::shared_ptr<const TRuntimeFilterCode> code);
-    const IRuntimeFilterProbe* Filter() const;
+    // Its one stage is bound before the task is scheduled.
+    TScanFilter& Filter();
 
 private:
-    std::shared_ptr<const TRuntimeFilterCode> Code_;
-    std::shared_ptr<TRuntimeFilterProbeState> ProbeState_;
+    TScanFilter Filter_{1};
     TInputPort Input_;
     TOutputPort Output_;
     TRowSet CurrentInput_ = {};
