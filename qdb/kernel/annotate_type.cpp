@@ -1,11 +1,14 @@
 #include <qdb/kernel/annotate_type.h>
 
 #include <qdb/catalog/external_module.h>
+#include <qdb/kernel/builder.h>
 #include <qdb/kernel/cast_rules.h>
 #include <qdb/kernel/gen.h>
 #include <qdb/kernel/query_modules.h>
 #include <qdb/kernel/vm_function.h>
 #include <qdb/plan/clone_expr.h>
+#include <qdb/plan/passes/flatten_conjuncts.h>
+#include <qdb/plan/passes/flatten_disjuncts.h>
 #include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
@@ -3588,19 +3591,12 @@ bool ReachesNodeTwice(const TExprPtr& expr, std::unordered_set<const TExpr*>& se
     return false;
 }
 
-} // namespace
-
-std::pair<TExprPtr, TTypePtr> ExpandKernelExpr(NQumir::NAst::TTypeFactory& types, const TExprPtr& expr,
+// ExpandKernelExpr of a tree: the passes rewrite it in place.
+std::pair<TExprPtr, TTypePtr> ExpandTree(NQumir::NAst::TTypeFactory& types, const TExprPtr& expr,
     const TStructType& inputType,
     const TAnnotationContext& annotation,
     std::vector<TDictTable>* tables)
 {
-    // The passes below rewrite in place: a node `expr` shares, like the operand of BETWEEN,
-    // gets a copy per use.
-    std::unordered_set<const TExpr*> seen;
-    if (ReachesNodeTwice(expr, seen)) {
-        return ExpandKernelExpr(types, DeepCloneExpr(expr), inputType, annotation, tables);
-    }
     TExprPtr coerced = expr;
     if (SchemaHasDictString(inputType)) {
         coerced = CloneExpr(expr);
@@ -3622,6 +3618,205 @@ std::pair<TExprPtr, TTypePtr> ExpandKernelExpr(NQumir::NAst::TTypeFactory& types
     return expanded;
 }
 
+// ExpandKernelExpr of the expressions of one kernel. A node they share, like the operand
+// of BETWEEN, a simple CASE or NULLIF, is expanded once into a local that the construct
+// declares before the rest of it: the kernel evaluates it once and first, as PostgreSQL.
+class TSharedNodeExpander {
+public:
+    using TExpanded = std::pair<TExprPtr, TTypePtr>;
+
+    TSharedNodeExpander(NQumir::NAst::TTypeFactory& types,
+        const TStructType& inputType,
+        const TAnnotationContext& annotation,
+        std::vector<TDictTable>* tables)
+        : Types_(types)
+        , InputType_(inputType)
+        , Annotation_(annotation)
+        , Tables_(tables)
+        , Fields_(inputType.Fields)
+    {}
+
+    std::vector<TExpanded> Expand(const std::vector<TExprPtr>& exprs) {
+        std::unordered_set<const TExpr*> seen;
+        const bool shares = std::ranges::any_of(exprs, [&seen](const TExprPtr& expr) {
+            return ReachesNodeTwice(expr, seen);
+        });
+        // Without a shared node the passes copy what they rewrite.
+        auto roots = shares ? CloneExprs(exprs) : exprs;
+        if (shares) {
+            for (auto& root : roots) {
+                Extract(root);
+            }
+        }
+        const auto* input = Locals_.empty() ? &InputType_ : Types_.MakeStruct(std::vector(Fields_));
+        std::vector<TExpanded> expanded;
+        for (const auto& root : roots) {
+            expanded.push_back(ExpandTree(Types_, root, *input, Annotation_, Tables_));
+        }
+        if (Locals_.empty()) {
+            return expanded;
+        }
+        // The conjuncts of a filter become one chain `c0 && c1 && ...` and come apart after the
+        // declarations: a local that several of them use wraps those conjuncts only (Declare).
+        auto [expr, type] = expanded.front();
+        if (expanded.size() > 1) {
+            std::vector<TExprPtr> conjuncts;
+            for (auto& conjunct : expanded) {
+                conjuncts.push_back(IsTrue(std::move(conjunct)));
+            }
+            expr = Combine(conjuncts, "&&"_op);
+            type = Types_.Make<TBoolType>();
+        }
+        // Outer locals first: the value of one holds the uses of the locals inside it. Extract
+        // numbers siblings in tree order, so of two interleaved locals the earlier wraps the later
+        // and each value runs at its first use. An untyped NULL stays bare, the caller replaces it.
+        for (size_t i = Locals_.size(); i-- > 0;) {
+            if (size_t uses = Uses(expr, Locals_[i].Name); uses && !IsUntypedNull(expr, type)) {
+                Declare(expr, Locals_[i], uses);
+            }
+        }
+        if (exprs.size() == 1) {
+            return {{expr, type}};
+        }
+        std::vector<TExprPtr> conjuncts;
+        FlattenConjuncts(expr, conjuncts);
+        std::vector<TExpanded> result;
+        for (auto& conjunct : conjuncts) {
+            result.emplace_back(std::move(conjunct), type);
+        }
+        return result;
+    }
+
+private:
+    struct TLocal {
+        std::string Name;
+        TTypePtr Type;
+        TExprPtr Value;
+    };
+
+    // Whether `node` reads the row; `dict` is set when it reads a DictString column.
+    bool ReadsRow(const TExprPtr& node, bool& dict) const {
+        if (auto maybeIdent = TMaybeNode<TIdentExpr>(node)) {
+            dict = dict || IsDictStringColumn(node, InputType_);
+            const auto& name = maybeIdent.Cast()->Name;
+            return std::ranges::any_of(Fields_, [&name](const auto& field) {
+                return field.first == name;
+            });
+        }
+        bool reads = false;
+        for (const auto& child : node->Children()) {
+            reads = (child && ReadsRow(child, dict)) || reads;
+        }
+        return reads;
+    }
+
+    // Inner nodes first: a shared node inside another is a column of the outer one. A node
+    // over a DictString column stays a copy per use: its predicate runs per dictionary entry.
+    void Extract(TExprPtr& node) {
+        auto* result = Extracted_.Result(node);
+        if (result && *result) {
+            node = DeepCloneExpr(*result);
+            return;
+        }
+        for (auto& child : node->MutableChildren()) {
+            if (child) {
+                Extract(child);
+            }
+        }
+        bool dict = false;
+        if (result && !TMaybeNode<TIdentExpr>(node) && ReadsRow(node, dict) && !dict) {
+            auto [value, type] = TypeUntypedNull(Types_,
+                ExpandTree(Types_, node, *Types_.MakeStruct(std::vector(Fields_)), Annotation_, Tables_),
+                UntypedNullValueType(Types_));
+            const auto name = "__shared" + std::to_string(Locals_.size()) + "__";
+            Fields_.emplace_back(name, type);
+            Locals_.push_back({name, type, value});
+            node = Ident(name, node->Location);
+        }
+        if (result) {
+            *result = node;
+        }
+    }
+
+    static size_t Uses(const TExprPtr& node, const std::string& name) {
+        auto maybeIdent = TMaybeNode<TIdentExpr>(node);
+        size_t uses = maybeIdent && maybeIdent.Cast()->Name == name;
+        for (const auto& child : node->Children()) {
+            uses += child ? Uses(child, name) : 0;
+        }
+        return uses;
+    }
+
+    // Declares `local` at the lowest node that holds all `total` of its uses, the construct
+    // that shares it. Returns the uses under `node`, plus one once the declaration is there,
+    // so that no ancestor declares it again.
+    size_t Declare(TExprPtr& node, const TLocal& local, size_t total) {
+        auto maybeIdent = TMaybeNode<TIdentExpr>(node);
+        size_t uses = maybeIdent && maybeIdent.Cast()->Name == local.Name;
+        for (auto& child : node->MutableChildren()) {
+            uses += child ? Declare(child, local, total) : 0;
+        }
+        if (uses == total) {
+            DeclareAround(node, local);
+            ++uses;
+        }
+        return uses;
+    }
+
+    // In a chain of `&&` or `||` (a plan pass may rebuild one left-deep) the declaration wraps
+    // only the operands from the first use to the last, in their order, so that an operand
+    // before them, like a guard, still runs first: `g && {var s = ...; c1 && c2}`.
+    void DeclareAround(TExprPtr& node, const TLocal& local) {
+        auto maybeBinary = TMaybeNode<TBinaryExpr>(node);
+        const auto op = maybeBinary && maybeBinary.Cast()->Operator == "||"_op ? "||"_op : "&&"_op;
+        std::vector<TExprPtr> operands;
+        if (op == "||"_op) {
+            FlattenDisjuncts(node, operands);
+        } else {
+            FlattenConjuncts(node, operands);
+        }
+        size_t first = operands.size();
+        size_t last = 0;
+        for (size_t i = 0; i < operands.size(); ++i) {
+            if (Uses(operands[i], local.Name)) {
+                first = std::min(first, i);
+                last = i;
+            }
+        }
+        auto run = NOz::Block({
+            NOz::Var(local.Name, ToQumirType(Types_, local.Type)),
+            NOz::Assign(local.Name, local.Value),
+            Combine(std::vector(operands.begin() + first, operands.begin() + last + 1), op)});
+        operands.erase(operands.begin() + first + 1, operands.begin() + last + 1);
+        operands[first] = std::move(run);
+        node = Combine(operands, op);
+    }
+
+    TExprPtr IsTrue(TExpanded expanded) {
+        auto [expr, type] = TypeUntypedNull(Types_, std::move(expanded), Types_.Make<TBoolType>());
+        return IsNullableType(type) ? NOz::Call("qdb_is_true", {std::move(expr)}) : expr;
+    }
+
+    NQumir::NAst::TTypeFactory& Types_;
+    const TStructType& InputType_;
+    const TAnnotationContext& Annotation_;
+    std::vector<TDictTable>* Tables_;
+    // The input fields and then the locals, as columns.
+    std::vector<std::pair<std::string, TTypePtr>> Fields_;
+    TSharedNodes Extracted_;
+    std::vector<TLocal> Locals_;
+};
+
+} // namespace
+
+std::pair<TExprPtr, TTypePtr> ExpandKernelExpr(NQumir::NAst::TTypeFactory& types, const TExprPtr& expr,
+    const TStructType& inputType,
+    const TAnnotationContext& annotation,
+    std::vector<TDictTable>* tables)
+{
+    return TSharedNodeExpander(types, inputType, annotation, tables).Expand({expr}).front();
+}
+
 std::pair<TExprPtr, TTypePtr> ExpandKernelPredicate(NQumir::NAst::TTypeFactory& types, const TExprPtr& expr,
     const TStructType& inputType,
     const TAnnotationContext& annotation,
@@ -3630,6 +3825,19 @@ std::pair<TExprPtr, TTypePtr> ExpandKernelPredicate(NQumir::NAst::TTypeFactory& 
     return TypeUntypedNull(types,
         ExpandKernelExpr(types, expr, inputType, annotation, tables),
         types.Make<TBoolType>());
+}
+
+std::vector<TExprPtr> ExpandKernelPredicates(NQumir::NAst::TTypeFactory& types,
+    const std::vector<TExprPtr>& exprs,
+    const TStructType& inputType,
+    const TAnnotationContext& annotation,
+    std::vector<TDictTable>* tables)
+{
+    std::vector<TExprPtr> predicates;
+    for (auto& expanded : TSharedNodeExpander(types, inputType, annotation, tables).Expand(exprs)) {
+        predicates.push_back(TypeUntypedNull(types, std::move(expanded), types.Make<TBoolType>()).first);
+    }
+    return predicates;
 }
 
 std::pair<TExprPtr, TTypePtr> ExpandKernelValue(NQumir::NAst::TTypeFactory& types, const TExprPtr& expr,

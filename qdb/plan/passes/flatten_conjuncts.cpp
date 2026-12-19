@@ -14,5 +14,15 @@ void FlattenConjuncts(const TExprPtr& expr, std::vector<TExprPtr>& out) {
     }
 }
 
+TExprPtr Combine(const std::vector<TExprPtr>& parts, TOperator op) {
+    TExprPtr result;
+    for (const auto& part : parts) {
+        result = result
+            ? NQumir::MakeIntrusive<TBinaryExpr>(part->Location, op, result, part)
+            : part;
+    }
+    return result;
+}
+
 
 } // namespace

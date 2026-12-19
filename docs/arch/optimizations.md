@@ -901,7 +901,8 @@ when an underscore follows the `%`.
 
 ### 4.13 Branch-free filter predicates
 
-A filter kernel expands each top-level conjunct of its predicate on its own. A
+A filter kernel expands each top-level conjunct of its predicate on its own;
+conjuncts that share a node, like the two halves of BETWEEN, become one. A
 row passes when every conjunct is TRUE, so the AND between them needs no
 three-valued logic: a conjunct over nullable values counts only when it is TRUE.
 

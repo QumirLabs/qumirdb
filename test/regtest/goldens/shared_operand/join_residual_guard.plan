@@ -1,0 +1,5 @@
+sort [id asc]
+└─ project (id, k)
+   └─ join left [zn.k = wn.k] residual (&& (&& (> |zn.a| (- 10)) (<= |wn.lo| (call abs |zn.a|))) (<= (call abs |zn.a|) 7))
+      ├─ source zn AS zn
+      └─ source wn AS wn

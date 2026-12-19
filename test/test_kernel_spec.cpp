@@ -5,6 +5,7 @@
 #include <qdb/kernel/column_value.h>
 #include <qdb/kernel/spec.h>
 #include <qdb/plan/types/decimal.h>
+#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 
 #include <qumir/parser/ast.h>
@@ -38,6 +39,20 @@ TEST(KernelSpec, LikeConstantPatternPicksFastPath) {
     EXPECT_NE(lowered("google").find("qdb_like_equals"), std::string::npos);
     EXPECT_NE(lowered("%goo_le%").find("qdb_string_view_sql_like"), std::string::npos);
     EXPECT_NE(lowered("a%b").find("qdb_string_view_sql_like"), std::string::npos);
+}
+
+// A node that BETWEEN shares over a DictString column stays a copy per use, so that each
+// comparison is a test of a dictionary table: a local would compare strings per row.
+TEST(KernelSpec, SharedNodeOverDictStringStaysDictionaryTests) {
+    using namespace NQumir::NAst;
+    const auto& input = *TestTypes().MakeStruct({{"s", MakeDictStringType(TestTypes())}});
+    auto upper = NKernel::NOz::Call("upper", {NKernel::NOz::Ident("s")});
+    auto between = NKernel::NOz::Bin(TOperator("&&"),
+        NKernel::NOz::Bin(TOperator("<="), NKernel::NOz::String(TestTypes(), "B"), upper),
+        NKernel::NOz::Bin(TOperator("<="), upper, NKernel::NOz::String(TestTypes(), "M")));
+    std::vector<NKernel::TDictTable> tables;
+    NKernel::ExpandKernelExpr(TestTypes(), between, input, TestAnnotation(), &tables);
+    EXPECT_EQ(tables.size(), 1u);
 }
 
 TEST(KernelSpec, PrintsStableDebugDescription) {

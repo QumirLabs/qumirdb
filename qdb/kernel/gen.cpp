@@ -1038,7 +1038,7 @@ constexpr std::array TotalOperators{
     NQumir::NAst::TOperator("*"), NQumir::NAst::TOperator("!"),
 };
 const std::unordered_set<std::string_view> TotalFunctions{
-    "qdb_sql_null", "qdb_is_null", "qdb_bool_to_i64",
+    "qdb_sql_null", "qdb_is_null", "qdb_is_true", "qdb_bool_to_i64",
     "qdb_decimal64_scale_up", "qdb_decimal64_narrow", "qdb_decimal_scale_up",
     "qdb_decimal_from_unscaled", "qdb_decimal_wide", "qdb_decimal_neg", "qdb_decimal_mul",
     "qdb_decimal_mul_i64", "qdb_decimal_eq", "qdb_decimal_ne", "qdb_decimal_lt",
@@ -1078,7 +1078,8 @@ bool IsTotal(const NQumir::NAst::TExprPtr& expr)
     }
     bool total = TMaybeNode<TIdentExpr>(expr) || TMaybeNode<TNumberExpr>(expr) ||
         TMaybeNode<TBlockExpr>(expr) || TMaybeNode<TVarStmt>(expr) || TMaybeNode<TIfExpr>(expr) ||
-        TMaybeNode<TFieldAccessExpr>(expr) || TMaybeNode<TStructConstructExpr>(expr);
+        TMaybeNode<TFieldAccessExpr>(expr) || TMaybeNode<TStructConstructExpr>(expr) ||
+        TMaybeNode<TAssignExpr>(expr);
     if (auto binary = TMaybeNode<TBinaryExpr>(expr)) {
         const auto op = binary.Cast()->Operator;
         if (op == "/"_op || op == "%"_op) {

@@ -1,0 +1,5 @@
+project (calls)
+└─ aggregate aggs=[max_0=max]
+   └─ project (arg_0)
+      └─ filter (&& (<= 1 (call tick |z.id|)) (<= (call tick |z.id|) 100))
+         └─ source z AS z row-groups (&& (<= 1 (call tick |z.id|)) (<= (call tick |z.id|) 100))
