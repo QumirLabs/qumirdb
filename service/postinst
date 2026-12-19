@@ -15,6 +15,14 @@ if [ "$1" = "configure" ]; then
     mkdir -p "$DATA_DIR/cache" "$DATA_DIR/shared"
     chown qumirdb:qumirdb "$DATA_DIR" "$DATA_DIR/cache" "$DATA_DIR/shared"
     chmod 0755 "$DATA_DIR"
+
+    # The package does not ship github-stats.json: write it now instead of
+    # waiting for the hourly job. A failure (no network) leaves the file absent
+    # or as it was, and the hourly job retries.
+    statsJob=/etc/cron.hourly/qumirdb-service-github-stats
+    if [ -x "$statsJob" ]; then
+        timeout 30 "$statsJob" || true
+    fi
 fi
 
 if [ -d /run/systemd/system ]; then
