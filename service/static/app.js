@@ -3,7 +3,6 @@ import { renderGraph } from './graph.js';
 import { tpchQueries } from './tpch_queries.js';
 import { tpcdsQueries } from './tpcds_queries.js';
 import { externalQueries } from './external_queries.js';
-import { nycTaxiQueries } from './nyc_taxi_queries.js';
 import { initGitHubProject } from './github.js';
 import {
   addFilesToBrowserDataset,
@@ -41,7 +40,7 @@ const BROWSER_EXPLAIN_PREFETCH_CONCURRENCY = 4;
 const TPCH_QUERY_FOLDER_ID = 'tpch';
 const TPCDS_QUERY_FOLDER_ID = 'tpcds';
 const EXTERNAL_QUERY_FOLDER_ID = 'external';
-const NYC_TAXI_QUERY_FOLDER_ID = 'nyc-taxi';
+let serverQueryFolders = [];
 const OBSOLETE_BENCHMARK_QUERY_IDS = new Set([
   'tpcds-q14',
   'tpcds-q23',
@@ -93,6 +92,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   initTabs();
   initGraphControls();
   initDiagnosticCopy();
+  serverQueryFolders = await loadServerQueryFolders();
   initQueries();
   await initDatasets();
   initActions();
@@ -724,7 +724,7 @@ function benchmarkQuerySets() {
     { folderId: TPCH_QUERY_FOLDER_ID, queries: tpchQueries },
     { folderId: TPCDS_QUERY_FOLDER_ID, queries: tpcdsQueries },
     { folderId: EXTERNAL_QUERY_FOLDER_ID, queries: externalQueries },
-    { folderId: NYC_TAXI_QUERY_FOLDER_ID, queries: nycTaxiQueries }
+    ...serverQueryFolders.map(folder => ({ folderId: folder.id, queries: folder.queries }))
   ];
 }
 
@@ -804,7 +804,7 @@ function defaultQueryFolders() {
     { id: TPCH_QUERY_FOLDER_ID, name: 'TPC-H' },
     { id: TPCDS_QUERY_FOLDER_ID, name: 'TPC-DS' },
     { id: EXTERNAL_QUERY_FOLDER_ID, name: 'External Functions' },
-    { id: NYC_TAXI_QUERY_FOLDER_ID, name: 'NYC Taxi' },
+    ...serverQueryFolders.map(folder => ({ id: folder.id, name: folder.name })),
     { id: DEFAULT_QUERY_FOLDER_ID, name: 'Queries' }
   ];
 }
@@ -1209,6 +1209,16 @@ async function loadBrowserDatasets() {
         message: error.message || String(error)
       }
     });
+    return [];
+  }
+}
+
+// Example queries the server operator configured (`queries` in datasets.map).
+async function loadServerQueryFolders() {
+  try {
+    const result = await getJson('/api/queries');
+    return result.ok === false ? [] : (result.folders || []);
+  } catch {
     return [];
   }
 }

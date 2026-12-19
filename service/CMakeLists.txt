@@ -39,7 +39,3 @@ configure_file(github_stats.cron.in qumirdb-service-github-stats @ONLY)
 install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/qumirdb-service-github-stats
     DESTINATION /etc/cron.hourly
     COMPONENT service)
-
-install(FILES datasets.map.example
-    DESTINATION share/doc/qumirdb-service
-    COMPONENT service)

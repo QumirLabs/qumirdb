@@ -192,7 +192,10 @@ server  data/sample          sample
 local   ~/Projects/tpch/pq1  tpch_scale1
 
 # remote <url-template> [alias]
-remote  https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_{2023-01..2024-12}.parquet  NYC yellow taxi
+remote  https://example.com/data/trips_{2024-01..2024-12}.parquet  trips
+
+# queries <dir> [name]
+queries examples/trips  Trips
 ```
 
 Lines starting with `#` are comments, relative paths are resolved against the
@@ -206,8 +209,7 @@ A `remote` line describes files that live on another host. `{A..B}` expands to
 a range: `{2024-01..2024-12}` for months, `{1..12}` or `{01..12}` for integers
 (the zero padding of the start is kept). Several groups in one template are
 combined, the result is limited to 1000 files, and every file name must end in
-`.parquet`. `service/datasets.map.example` lists NYC taxi trip records as an
-example.
+`.parquet`.
 
 The UI lists the files of a remote dataset with their sizes and checkboxes, and
 downloads the selected ones into the browser like a `local` dataset. The browser
@@ -219,6 +221,16 @@ Only URLs produced by a template in `datasets.map` can be fetched, never a URL
 sent by a client. Deleting the cache directory is safe, files are fetched again
 when needed. Each file becomes one table named after the file, for example
 `"yellow_tripdata_2024-01"`.
+
+### Example queries
+
+A `queries <dir> [name]` line adds a folder to the workbench's query tree. Every
+`*.sql` file in the directory (up to 500 files of 256 KiB each) is one query,
+named after the file with `_` shown as a space. The directory is read on each
+page load, so adding or editing a query needs no restart. A browser keeps its own
+copy of a query once it has been shown, so later edits to a file reach only
+browsers that have not seen it yet. Datasets and example queries are both
+configured by the server operator; the repository ships none.
 
 `--local-data` does not run queries directly. The UI shows a download action;
 pressing it downloads the parquet files from the server into browser OPFS and

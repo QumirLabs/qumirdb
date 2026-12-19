@@ -249,6 +249,15 @@ struct TDataDirEntry {
     TDataDirArg Dir;
     // Set for `remote <url-template> [alias]`; Kind is Local and Dir.Path unused.
     std::string RemoteTemplate;
+    // True for `queries <dir> [name]`: Dir is a directory of example .sql files.
+    bool Queries = false;
+};
+
+// A directory of example queries shown as a folder in the workbench.
+struct TQueryFolder {
+    std::string Id;
+    std::string Name;
+    std::filesystem::path Path;
 };
 
 constexpr size_t MaxRemoteFiles = 1000;
@@ -383,8 +392,8 @@ std::vector<std::pair<std::string, std::string>> ExpandRemoteTemplate(
     return result;
 }
 
-// `<server|local> <path> [alias]` or `remote <url-template> [alias]` per line,
-// '#' starts a comment.
+// `<server|local> <path> [alias]`, `remote <url-template> [alias]` or
+// `queries <dir> [name]` per line, '#' starts a comment.
 std::vector<TDataDirEntry> ReadDatasetMap(const std::filesystem::path& root) {
     std::vector<TDataDirEntry> entries;
     const auto mapPath = root / DatasetMapName;
@@ -409,6 +418,18 @@ std::vector<TDataDirEntry> ReadDatasetMap(const std::filesystem::path& root) {
         }
 
         EDatasetKind kind;
+        if (kindText == "queries") {
+            // The directory is the first word; the rest is the folder name.
+            const auto pathEnd = rest.find_first_of(" \t");
+            TDataDirEntry entry;
+            entry.Dir.Path = ResolveDataPath(rest.substr(0, pathEnd), root);
+            if (pathEnd != std::string::npos) {
+                entry.Dir.Alias = Trim(std::string_view(rest).substr(pathEnd));
+            }
+            entry.Queries = true;
+            entries.push_back(std::move(entry));
+            continue;
+        }
         if (kindText == "remote") {
             const auto templateEnd = rest.find_first_of(" \t");
             TDataDirEntry entry;
@@ -733,6 +754,10 @@ private:
         }
         if (path == "/api/datasets") {
             co_await SendJson(response, ServerDatasetsJson());
+            co_return;
+        }
+        if (path == "/api/queries") {
+            co_await SendJson(response, ServerQueriesJson());
             co_return;
         }
         if (path == "/api/share") {
@@ -1156,8 +1181,23 @@ private:
             ServerDatasets_.push_back(std::move(dataset));
         };
 
+        QueryFolders_.clear();
         for (const auto& root : Options_.DataRoots) {
             for (const auto& entry : ReadDatasetMap(ExpandUserPath(root))) {
+                if (entry.Queries) {
+                    std::error_code ec;
+                    auto dir = fs::weakly_canonical(entry.Dir.Path, ec);
+                    if (ec || !fs::is_directory(dir)) {
+                        std::cerr << "[QumirDB Web] skip queries dir: " << entry.Dir.Path << "\n";
+                        continue;
+                    }
+                    QueryFolders_.push_back({
+                        .Id = "server-queries:" + std::to_string(QueryFolders_.size()),
+                        .Name = entry.Dir.Alias ? *entry.Dir.Alias : BaseName(dir),
+                        .Path = std::move(dir),
+                    });
+                    continue;
+                }
                 if (!entry.RemoteTemplate.empty()) {
                     addRemote(entry, localIndex++);
                     continue;
@@ -1274,6 +1314,55 @@ private:
             {"source", std::move(source)},
             {"tables", std::move(tables)},
         };
+    }
+
+    // Example queries configured with `queries <dir> [name]`: every *.sql file
+    // is a query named after the file. The directories are read on each request,
+    // so editing a query needs no restart.
+    std::string ServerQueriesJson() const {
+        namespace fs = std::filesystem;
+        constexpr size_t MaxQueriesPerFolder = 500;
+        constexpr uintmax_t MaxQuerySize = 256 * 1024;
+        llvm::json::Array folders;
+        for (const auto& folder : QueryFolders_) {
+            std::vector<fs::path> files;
+            std::error_code ec;
+            for (fs::directory_iterator it(folder.Path, ec), end; !ec && it != end; it.increment(ec)) {
+                if (it->is_regular_file(ec) && it->path().extension() == ".sql") {
+                    files.push_back(it->path());
+                }
+            }
+            std::sort(files.begin(), files.end());
+            llvm::json::Array queries;
+            for (const auto& file : files) {
+                if (queries.size() >= MaxQueriesPerFolder) {
+                    break;
+                }
+                const auto size = fs::file_size(file, ec);
+                if (ec || size > MaxQuerySize) {
+                    continue;
+                }
+                std::ifstream input(file, std::ios::binary);
+                std::stringstream text;
+                text << input.rdbuf();
+                std::string name = file.stem().string();
+                std::replace(name.begin(), name.end(), '_', ' ');
+                queries.push_back(llvm::json::Object{
+                    {"id", folder.Id + ":" + file.stem().string()},
+                    {"name", std::move(name)},
+                    {"sql", text.str()},
+                });
+            }
+            folders.push_back(llvm::json::Object{
+                {"id", folder.Id},
+                {"name", folder.Name},
+                {"queries", std::move(queries)},
+            });
+        }
+        return ToJsonString(llvm::json::Object{
+            {"ok", true},
+            {"folders", std::move(folders)},
+        });
     }
 
     std::string ServerDatasetsJson() const {
@@ -1630,6 +1719,7 @@ private:
     std::filesystem::path BinaryBase_;
     std::filesystem::path SharedLinksBase_;
     std::vector<TServerDataset> ServerDatasets_;
+    std::vector<TQueryFolder> QueryFolders_;
     std::unordered_map<std::string, int> ActiveRuns_;
     static constexpr std::chrono::minutes VersionCacheDuration{5};
     std::string EngineVersion_;
@@ -1670,6 +1760,7 @@ int main(int argc, char** argv) {
                       << " from the given directory; each line is\n"
                          "  <server|local> <path> [alias]\n"
                          "  remote <url-template> [alias]   e.g. https://host/f_{2024-01..2024-12}.parquet\n"
+                         "  queries <dir> [name]            a folder of example *.sql queries\n"
                          "with '#' comments and paths taken relative to that directory.\n";
             return 0;
         }
