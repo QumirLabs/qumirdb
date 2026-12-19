@@ -3,6 +3,7 @@
 #include <qdb/plan/types/decimal.h>
 
 #include <parquet/column_reader.h>
+#include <parquet/exception.h>
 #include <parquet/schema.h>
 
 #include <algorithm>
@@ -427,7 +428,15 @@ parquet::ColumnReader& TParquetColumnScan::Reader() {
         if (NextRowGroup_ == RowGroups_.size()) {
             throw std::logic_error("parquet column scan ran past its row groups");
         }
-        auto rowGroup = File_.RowGroup(RowGroups_[NextRowGroup_++]);
+        const int index = RowGroups_[NextRowGroup_++];
+        auto rowGroup = File_.RowGroup(index);
+        // A batch reads on into the next row group, so a chunk with more or fewer values than
+        // its rows would shift every row after it.
+        const auto* metadata = rowGroup->metadata();
+        if (const int64_t values = metadata->ColumnChunk(Column_)->num_values(); values != metadata->num_rows()) {
+            throw parquet::ParquetException("row group ", index, " has ", values, " values of column '",
+                Descriptor_->name(), "' but ", metadata->num_rows(), " rows");
+        }
         ChunkDictionary_.reset();
         // Arrow exposes the dictionary only when the encoding stats prove every data page uses it.
         Reader_ = Strings_ == EStrings::Values

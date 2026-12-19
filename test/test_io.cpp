@@ -188,6 +188,67 @@ TEST(IOTest, ParquetCorruptPageIsAnError) {
     EXPECT_THROW(source->Next(rowSet), NQumir::TError);
 }
 
+// A row group whose footer claims more or fewer rows than its chunk has values is refused by the
+// path and the row group, not read with every row after it shifted.
+TEST(IOTest, ScanRefusesARowGroupWhoseRowsDisagreeWithItsValues) {
+    const std::string path = "/tmp/test_io_qdb_row_count.parquet";
+    constexpr int64_t rowGroupRows = 10000;
+    // A zigzag varint of Thrift's compact protocol.
+    auto varint = [](int64_t value) {
+        auto zigzag = static_cast<uint64_t>((value << 1) ^ (value >> 63));
+        std::string bytes;
+        while (zigzag >= 0x80) {
+            bytes.push_back(static_cast<char>(zigzag | 0x80));
+            zigzag >>= 7;
+        }
+        bytes.push_back(static_cast<char>(zigzag));
+        return bytes;
+    };
+    for (const int64_t claimed : {rowGroupRows + 1, rowGroupRows - 1}) {
+        {
+            arrow::Int64Builder ids;
+            for (int64_t row = 0; row < 3 * rowGroupRows; ++row) {
+                ASSERT_TRUE(ids.Append(row).ok());
+            }
+            auto table = arrow::Table::Make(
+                arrow::schema({arrow::field("id", arrow::int64(), false)}), {ids.Finish().ValueOrDie()});
+            auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+            ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, rowGroupRows).ok());
+            ASSERT_TRUE(output->Close().ok());
+        }
+        std::string bytes;
+        {
+            std::ifstream in(path, std::ios::binary);
+            bytes.assign(std::istreambuf_iterator<char>(in), {});
+        }
+        // The footer's first RowGroup: total_byte_size (field 2), then num_rows (field 3), both i64.
+        const auto totalBytes = parquet::ParquetFileReader::OpenFile(path)->metadata()->RowGroup(0)->total_byte_size();
+        const std::string rows = "\x16" + varint(totalBytes) + "\x16" + varint(rowGroupRows);
+        const auto found = bytes.find(rows);
+        ASSERT_NE(found, std::string::npos);
+        ASSERT_EQ(varint(claimed).size(), varint(rowGroupRows).size());
+        bytes.replace(found + rows.size() - varint(claimed).size(), varint(claimed).size(), varint(claimed));
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
+
+        NQdb::TParquetFile file(path);
+        auto source = file.MakeSource();
+        TRowSet rowSet{};
+        try {
+            while (source->Next(rowSet)) {
+                NQdb::Release(&rowSet);
+            }
+            ADD_FAILURE() << "a row group of " << claimed << " rows was read";
+        } catch (const NQumir::TError& error) {
+            const std::string message = error.what();
+            EXPECT_NE(message.find(path), std::string::npos) << message;
+            EXPECT_NE(message.find("row group 0 "), std::string::npos) << message;
+        }
+    }
+}
+
 TEST(IOTest, ParquetReadsDoNotTouchArrowDefaultPoolUnderSystemAllocator) {
     const std::string path = "/tmp/test_io_qdb_pool.parquet";
     arrow::Int64Builder ids;
