@@ -68,11 +68,11 @@ of qdb will not need it.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | ClickBench | — | 10.729 | 14.44 | — | 14.95 | 0.74× | — | qdb: one SQL run |
 | TPC-H | 1 | 0.732 | 1.36 | 0.96 | 2.610 | 0.54× | 0.76× | qdb: one SQL run |
-| TPC-H | 10 | 3.097 | 3.79 | 4.18 | 8.510 | 0.82× | 0.74× | qdb: one SQL run |
-| TPC-H | 100 | 26.306 | 24.58 | 62.68 | 360.240 | 1.07× | 0.42× | qdb: one SQL run |
-| TPC-DS | 1 | 4.508 | 6.25 | — | — | 0.72× | — | qdb: one SQL run |
-| TPC-DS | 10 | 19.081 | 15.27 | — | — | 1.25× | — | qdb: one SQL run |
-| TPC-DS | 100 | 120.023 | 90.85 | — | — | 1.32× | — | qdb: one SQL run |
+| TPC-H | 10 | 3.097 | 3.71 | 4.18 | 8.510 | 0.83× | 0.74× | qdb: one SQL run |
+| TPC-H | 100 | 26.306 | 23.72 | 62.68 | 360.240 | 1.11× | 0.42× | qdb: one SQL run |
+| TPC-DS | 1 | 4.508 | 6.32 | — | — | 0.71× | — | qdb: one SQL run |
+| TPC-DS | 10 | 19.081 | 15.99 | — | — | 1.19× | — | qdb: one SQL run |
+| TPC-DS | 100 | 120.023 | 96.11 | — | — | 1.25× | — | qdb: one SQL run |
 
 Totals cover the queries each engine completed. Rows with failures or skipped
 queries compare different subsets, as indicated in the Notes column.
