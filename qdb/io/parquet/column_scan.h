@@ -48,6 +48,9 @@ struct TColumnRead {
 // Reads one flat column of a scan with the Parquet column reader instead of Arrow's FileReader,
 // whose builders convert and append the values one by one. The values are taken from where the
 // page decoder points, in the page or its dictionary, without an Arrow builder between:
+// - a number, date or boolean comes out as its Arrow type: the page decoder writes an INT32,
+//   INT64, FLOAT or DOUBLE of that width straight into the output, a narrower or unsigned integer
+//   is converted, and a boolean is packed into bits;
 // - a DECIMAL comes out in the storage of its precision (DecimalStorageOf): an INT64 column at i64
 //   storage is written straight into the output, INT32 is widened, and (FIXED_LEN_)BYTE_ARRAY is
 //   decoded from its big-endian bytes;
@@ -76,17 +79,35 @@ public:
     // Whether the scan reads this column, the leaf of a top-level field of Arrow type `fieldType`.
     static bool Supports(const parquet::ColumnDescriptor& descriptor, const arrow::DataType& fieldType);
 
-    // The Arrow type of the arrays Read returns: Decimal64 or Decimal128 by storage, the string
-    // type, or int32 codes.
+    // The Arrow type of the arrays Read returns: the field's, Decimal64 or Decimal128 by storage
+    // for a decimal, or int32 codes.
     const std::shared_ptr<arrow::DataType>& Type() const;
 
     // The next `rows` values of the column, continuing across row groups. A STRING read of more
     // than 2 GiB comes as LARGE_STRING, where Arrow would split the batch.
     TColumnRead Read(int64_t rows);
 
+    // Counts the row groups left after the last row: no batch reads them, as they have no rows,
+    // and their chunks must yield no values either.
+    void Finish();
+
 private:
-    // The column reader of the current row group with values left.
-    parquet::ColumnReader& Reader();
+    // The reader of a row group's chunk and the rows it has yet to yield. A batch reads on into
+    // the next row group, so a chunk must yield exactly the rows of its row group, whatever its
+    // footer says of its values: more or fewer would shift every row after it.
+    struct TChunk {
+        std::shared_ptr<parquet::ColumnReader> Reader;
+        int RowGroup = 0;
+        int64_t RowsLeft = 0;
+
+        // Counts `levels` rows read: once its rows are read, the reader must have no values left.
+        void Yielded(int64_t levels);
+    };
+
+    // The chunk with rows left: the current row group's or the next one's, which must have values.
+    TChunk& Chunk();
+    void OpenNextChunk();
+    std::shared_ptr<arrow::Array> ReadFixed(int64_t rows);
     std::shared_ptr<arrow::Array> ReadDecimals(int64_t rows);
     std::shared_ptr<arrow::Array> ReadStrings(int64_t rows);
     // The codes of the rows into one dictionary, NULL rows code 0. A row group whose data
@@ -104,8 +125,7 @@ private:
     std::shared_ptr<arrow::DataType> Type_;
     const EStrings Strings_;
     const std::shared_ptr<TStringCodes> Interned_;
-    // The reader of the current row group.
-    std::shared_ptr<parquet::ColumnReader> Reader_;
+    TChunk Chunk_;
     // The copy of the dictionary of the current row group's chunk, once read.
     std::shared_ptr<const TScanDictionary> ChunkDictionary_;
 };

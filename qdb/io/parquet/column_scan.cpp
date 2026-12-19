@@ -3,6 +3,7 @@
 #include <qdb/plan/types/decimal.h>
 
 #include <parquet/column_reader.h>
+#include <parquet/exception.h>
 #include <parquet/schema.h>
 
 #include <algorithm>
@@ -100,7 +101,7 @@ struct TNulls {
 };
 
 // Reads `rows` values in chunks of at most one page and ChunkRows rows, and marks their NULLs.
-// `reader` returns the column reader of the current row group with values left;
+// `reader` returns the chunk of the current row group with rows left;
 // `read(reader, row, batch, defLevels, valuesRead)` reads at most `batch` rows of the chunk
 // starting at `row` and returns their levels; `store(row, levels, valuesRead, defLevels)`
 // takes the chunk: `valuesRead` dense values for `levels` rows.
@@ -115,13 +116,15 @@ void ReadChunks(
 {
     std::vector<int16_t> defLevels(maxDef > 0 ? ChunkRows : 0);
     for (int64_t row = 0; row < rows;) {
+        auto& chunk = reader();
         int64_t valuesRead = 0;
         const int64_t levels = read(
-            reader(),
+            *chunk.Reader,
             row,
-            std::min(rows - row, ChunkRows),
+            std::min({rows - row, ChunkRows, chunk.RowsLeft}),
             maxDef > 0 ? defLevels.data() : nullptr,
             &valuesRead);
+        chunk.Yielded(levels);
         if (valuesRead != levels) {
             nulls.Mark(row, defLevels.data(), maxDef, levels);
         }
@@ -266,6 +269,32 @@ bool IsStringType(const arrow::DataType& type) {
     return type.id() == arrow::Type::STRING || type.id() == arrow::Type::LARGE_STRING;
 }
 
+// Whether a column of `physical` type reads as the fixed-width Arrow type `type`, as Arrow
+// converts it: an INT32 also holds the narrower integers and the dates.
+bool ReadsFixed(parquet::Type::type physical, const arrow::DataType& type) {
+    switch (type.id()) {
+        case arrow::Type::INT8:
+        case arrow::Type::INT16:
+        case arrow::Type::INT32:
+        case arrow::Type::UINT8:
+        case arrow::Type::UINT16:
+        case arrow::Type::UINT32:
+        case arrow::Type::DATE32:
+            return physical == parquet::Type::INT32;
+        case arrow::Type::INT64:
+        case arrow::Type::UINT64:
+            return physical == parquet::Type::INT64;
+        case arrow::Type::FLOAT:
+            return physical == parquet::Type::FLOAT;
+        case arrow::Type::DOUBLE:
+            return physical == parquet::Type::DOUBLE;
+        case arrow::Type::BOOL:
+            return physical == parquet::Type::BOOLEAN;
+        default:
+            return false;
+    }
+}
+
 } // namespace
 
 int64_t TScanDictionary::Size() const {
@@ -359,7 +388,7 @@ bool TParquetColumnScan::Supports(const parquet::ColumnDescriptor& descriptor, c
         case arrow::Type::DECIMAL128:
             break;
         default:
-            return false;
+            return ReadsFixed(descriptor.physical_type(), fieldType);
     }
     if (descriptor.converted_type() != parquet::ConvertedType::DECIMAL ||
         descriptor.type_precision() <= 0 ||
@@ -390,27 +419,122 @@ TColumnRead TParquetColumnScan::Read(int64_t rows) {
     if (IsStringType(*Type_)) {
         return {.Values = ReadStrings(rows)};
     }
-    return {.Values = ReadDecimals(rows)};
+    if (Type_->id() == arrow::Type::DECIMAL64 || Type_->id() == arrow::Type::DECIMAL128) {
+        return {.Values = ReadDecimals(rows)};
+    }
+    return {.Values = ReadFixed(rows)};
 }
 
-parquet::ColumnReader& TParquetColumnScan::Reader() {
-    while (!Reader_ || !Reader_->HasNext()) {
+void TParquetColumnScan::TChunk::Yielded(int64_t levels) {
+    RowsLeft -= levels;
+    if (RowsLeft == 0 && Reader->HasNext()) {
+        throw parquet::ParquetException(
+            "row group ", RowGroup, " has more values of column '", Reader->descr()->name(), "' than rows");
+    }
+}
+
+void TParquetColumnScan::OpenNextChunk() {
+    const int index = RowGroups_[NextRowGroup_++];
+    auto rowGroup = File_.RowGroup(index);
+    ChunkDictionary_.reset();
+    // Arrow exposes the dictionary only when the encoding stats prove every data page uses it.
+    Chunk_ = {
+        .Reader = Strings_ == EStrings::Values
+            ? parquet::ColumnReader::Make(Descriptor_, rowGroup->GetColumnPageReader(Column_), MemoryPool_)
+            : rowGroup->ColumnWithExposeEncoding(Column_, parquet::ExposedEncoding::DICTIONARY),
+        .RowGroup = index,
+        .RowsLeft = rowGroup->metadata()->num_rows(),
+    };
+    Chunk_.Yielded(0);
+}
+
+void TParquetColumnScan::Finish() {
+    while (NextRowGroup_ < RowGroups_.size()) {
+        OpenNextChunk();
+    }
+}
+
+TParquetColumnScan::TChunk& TParquetColumnScan::Chunk() {
+    while (Chunk_.RowsLeft == 0) {
         if (NextRowGroup_ == RowGroups_.size()) {
             throw std::logic_error("parquet column scan ran past its row groups");
         }
-        auto rowGroup = File_.RowGroup(RowGroups_[NextRowGroup_++]);
-        ChunkDictionary_.reset();
-        // Arrow exposes the dictionary only when the encoding stats prove every data page uses it.
-        Reader_ = Strings_ == EStrings::Values
-            ? parquet::ColumnReader::Make(Descriptor_, rowGroup->GetColumnPageReader(Column_), MemoryPool_)
-            : rowGroup->ColumnWithExposeEncoding(Column_, parquet::ExposedEncoding::DICTIONARY);
+        OpenNextChunk();
     }
-    return *Reader_;
+    if (!Chunk_.Reader->HasNext()) {
+        throw parquet::ParquetException(
+            "row group ", Chunk_.RowGroup, " has fewer values of column '", Descriptor_->name(), "' than rows");
+    }
+    return Chunk_;
+}
+
+std::shared_ptr<arrow::Array> TParquetColumnScan::ReadFixed(int64_t rows) {
+    auto reader = [this]() -> TChunk& {
+        return Chunk();
+    };
+    const int16_t maxDef = Descriptor_->max_definition_level();
+    TNulls nulls{.Rows = rows, .MemoryPool = MemoryPool_};
+    std::shared_ptr<arrow::Buffer> values;
+    auto read = [&]<typename TDType, typename TStorage>(TDType, TStorage) {
+        values = Allocate(rows * static_cast<int64_t>(sizeof(TStorage)), MemoryPool_);
+        ReadRows<TDType>(rows, maxDef, reader, [](auto value) { return value; },
+            reinterpret_cast<TStorage*>(values->mutable_data()), nulls);
+    };
+    switch (Type_->id()) {
+        case arrow::Type::INT8:
+            read(parquet::Int32Type{}, int8_t{});
+            break;
+        case arrow::Type::INT16:
+            read(parquet::Int32Type{}, int16_t{});
+            break;
+        case arrow::Type::INT32:
+        case arrow::Type::DATE32:
+            read(parquet::Int32Type{}, int32_t{});
+            break;
+        case arrow::Type::UINT8:
+            read(parquet::Int32Type{}, uint8_t{});
+            break;
+        case arrow::Type::UINT16:
+            read(parquet::Int32Type{}, uint16_t{});
+            break;
+        case arrow::Type::UINT32:
+            read(parquet::Int32Type{}, uint32_t{});
+            break;
+        case arrow::Type::INT64:
+            read(parquet::Int64Type{}, int64_t{});
+            break;
+        case arrow::Type::UINT64:
+            read(parquet::Int64Type{}, uint64_t{});
+            break;
+        case arrow::Type::FLOAT:
+            read(parquet::FloatType{}, float{});
+            break;
+        case arrow::Type::DOUBLE:
+            read(parquet::DoubleType{}, double{});
+            break;
+        case arrow::Type::BOOL: {
+            read(parquet::BooleanType{}, bool{});
+            const auto* bytes = reinterpret_cast<const bool*>(values->data());
+            auto bits = Allocate(arrow::bit_util::BytesForBits(rows), MemoryPool_);
+            std::memset(bits->mutable_data(), 0, static_cast<size_t>(bits->size()));
+            for (int64_t row = 0; row < rows; ++row) {
+                if (bytes[row]) {
+                    arrow::bit_util::SetBit(bits->mutable_data(), row);
+                }
+            }
+            values = std::move(bits);
+            break;
+        }
+        default:
+            throw std::logic_error("parquet column scan: unsupported fixed-width type " + Type_->ToString());
+    }
+    return arrow::MakeArray(arrow::ArrayData::Make(
+        Type_, rows, {std::move(nulls.Bitmap), std::move(values)}, nulls.Count));
 }
 
 std::shared_ptr<arrow::Array> TParquetColumnScan::ReadDecimals(int64_t rows) {
-    auto reader = [this]() -> parquet::ColumnReader& {
-        return Reader();
+    auto reader = [this]() -> TChunk& {
+        return Chunk();
     };
     const TDecimalSpec spec = DecimalSpecOf(*Descriptor_);
     const int16_t maxDef = Descriptor_->max_definition_level();
@@ -468,8 +592,8 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadStrings(int64_t rows) {
     int64_t bytes = 0;
     TNulls nulls{.Rows = rows, .MemoryPool = MemoryPool_};
     std::vector<parquet::ByteArray> values(ChunkRows);
-    auto reader = [this]() -> parquet::ColumnReader& {
-        return Reader();
+    auto reader = [this]() -> TChunk& {
+        return Chunk();
     };
     auto valuesAt = [&](int64_t) {
         return values.data();
@@ -521,21 +645,43 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
     // The rows of one row group and the dictionary their codes index.
     struct TPart {
         size_t RowGroup = 0;
-        int64_t FirstRow = 0;
+        // Where the part's dictionary starts in the batch's: its codes are read shifted by it,
+        // so joining the dictionaries does not take another pass over the rows.
+        int32_t First = 0;
         std::shared_ptr<const TScanDictionary> Dictionary;
         // The values of a row group read without its dictionary.
         std::shared_ptr<TScanDictionary> Values;
     };
     std::vector<TPart> parts;
+    // Once its row group is read, a part read as values takes them as its dictionary.
+    auto seal = [this](TPart& part) {
+        if (!part.Values) {
+            return;
+        }
+        auto& entries = *part.Values;
+        if (entries.Size() == 0) {
+            entries.Append(nullptr, 0);
+        }
+        if (Interned_) {
+            entries.Intern(*Interned_);
+        }
+        entries.Seal();
+        part.Dictionary = std::move(part.Values);
+    };
     std::vector<parquet::ByteArray> values;
-    auto reader = [this]() -> parquet::ColumnReader& {
-        return Reader();
+    auto reader = [this]() -> TChunk& {
+        return Chunk();
     };
     auto read = [&](parquet::ColumnReader& column, int64_t row, int64_t batch, int16_t* defLevels,
         int64_t* valuesRead) -> int64_t
     {
         if (parts.empty() || parts.back().RowGroup != NextRowGroup_) {
-            parts.push_back({.RowGroup = NextRowGroup_, .FirstRow = row});
+            int32_t first = 0;
+            if (!parts.empty()) {
+                seal(parts.back());
+                first = parts.back().First + static_cast<int32_t>(parts.back().Dictionary->Size());
+            }
+            parts.push_back({.RowGroup = NextRowGroup_, .First = first});
         }
         auto& part = parts.back();
         auto& typed = static_cast<parquet::TypedColumnReader<parquet::ByteArrayType>&>(column);
@@ -549,6 +695,7 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
                 if (static_cast<uint32_t>(codes[row + i]) >= static_cast<uint32_t>(size)) {
                     throw NQumir::TError("parquet column scan: a dictionary index is out of range");
                 }
+                codes[row + i] += part.First;
             }
             if (!ChunkDictionary_) {
                 // The page of the dictionary belongs to the reader: it is copied once per chunk.
@@ -563,7 +710,7 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
             part.Values = std::make_shared<TScanDictionary>();
         }
         for (int64_t i = 0; i < *valuesRead; ++i) {
-            codes[row + i] = static_cast<int32_t>(part.Values->Size());
+            codes[row + i] = part.First + static_cast<int32_t>(part.Values->Size());
             part.Values->Append(values[i].ptr, values[i].len);
         }
         return levels;
@@ -580,19 +727,8 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
                 target[i] = defLevels[i] == maxDef ? target[--next] : 0;
             }
         });
-    for (auto& part : parts) {
-        if (!part.Values) {
-            continue;
-        }
-        auto& entries = *part.Values;
-        if (entries.Size() == 0) {
-            entries.Append(nullptr, 0);
-        }
-        if (Interned_) {
-            entries.Intern(*Interned_);
-        }
-        entries.Seal();
-        part.Dictionary = std::move(part.Values);
+    if (!parts.empty()) {
+        seal(parts.back());
     }
 
     std::shared_ptr<const TScanDictionary> dictionary;
@@ -601,15 +737,8 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
     } else {
         // A batch has one dictionary: rows of several row groups index the join of theirs.
         auto joined = std::make_shared<TScanDictionary>();
-        for (size_t k = 0; k < parts.size(); ++k) {
-            const auto& entries = *parts[k].Dictionary;
-            const auto shift = static_cast<int32_t>(joined->Size());
-            const int64_t end = k + 1 < parts.size() ? parts[k + 1].FirstRow : rows;
-            for (int64_t row = parts[k].FirstRow; row < end; ++row) {
-                if (!nulls.Bitmap || arrow::bit_util::GetBit(nulls.Bitmap->data(), row)) {
-                    codes[row] += shift;
-                }
-            }
+        for (const auto& part : parts) {
+            const auto& entries = *part.Dictionary;
             const auto base = static_cast<int64_t>(joined->Data.size());
             joined->Data.insert(joined->Data.end(), entries.Data.begin(), entries.Data.end());
             for (size_t i = 1; i < entries.Offsets.size(); ++i) {

@@ -17,7 +17,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace arrow { class RecordBatchReader; class Schema; }
+namespace arrow { class Schema; }
 
 namespace NQdb {
 
@@ -90,14 +90,16 @@ private:
         std::vector<TDictionaryColumn> dictionaryColumns,
         std::shared_ptr<TStringCodes> stringCodes);
 
-    void ResetReader();
     std::vector<int> EffectiveRowGroups() const;
     std::vector<int> EffectiveFileColumnIndexes() const;
 
     void SelectColumns();
     void RefreshSchema();
+    // Next, with the errors of the Parquet reader not yet tied to the file.
+    bool ReadNext(TRowSet& rowSet);
     bool RowIdRequested() const;
-    void EnsureOpen();
+    // The rows of the row group being read.
+    int64_t RowGroupRows() const;
 
     std::shared_ptr<TParquetFileData> File_;
     // nullopt means the full file; an engaged empty vector is an empty scan.
@@ -106,8 +108,7 @@ private:
     // String columns read as codes; each must be a column that ColumnScans_ read.
     std::vector<TDictionaryColumn> DictionaryColumns_;
     std::shared_ptr<TStringCodes> StringCodes_;
-    std::shared_ptr<arrow::RecordBatchReader> Reader_;
-    // File fields in output order; the decimal and string ones are read by ColumnScans_.
+    // File fields in output order; ColumnScans_ read those of a type qdb has.
     std::vector<int> SelectedColumns_;
     struct TColumnScan {
         size_t Position = 0;
