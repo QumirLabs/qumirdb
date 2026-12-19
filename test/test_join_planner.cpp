@@ -53,8 +53,8 @@ public:
         ++Created;
         ProducerCount = producerCount;
         RequestedBloomBytes = bloomBytes;
-        Filter = std::make_shared<TRuntimeFilter>(
-            std::move(runtimeContext), MaxKeys_, BloomBytes_);
+        Filter = std::make_shared<TRuntimeFilter>(std::move(runtimeContext),
+            /*cacheBytes=*/TRuntimeFilter::DefaultBloomBytes, MaxKeys_, BloomBytes_);
         Filter->SetProducerCount(producerCount);
         return {.Producer = Filter, .Probe = Filter};
     }

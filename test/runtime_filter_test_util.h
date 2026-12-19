@@ -15,6 +15,10 @@
 
 namespace NQdb::NTest {
 
+// The fold bound of a host whose L2 size is unknown: a filter of at most
+// 2 MiB never folds.
+inline constexpr size_t UnknownL2CacheBytes = TRuntimeFilter::DefaultBloomBytes;
+
 // Runtime filters work only through the runtime-filter kernel. Each test
 // compiles its own, the way lowering does for a query. LLVM must be
 // initialized first (TLLVMInitializer).

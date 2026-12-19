@@ -36,6 +36,7 @@
 
 using namespace NQdb;
 using namespace NQdb::NScheduler;
+using NQdb::NTest::UnknownL2CacheBytes;
 
 namespace {
 
@@ -51,7 +52,7 @@ void AddDependencies(TTaskNode& consumer, std::vector<TTaskEdge>& edges, std::in
 }
 
 TEST_F(SchedulerRuntimeFilter, AuxInputWaitsForAllProducers) {
-    auto filter = std::make_shared<TRuntimeFilter>(Context_, 16, 1024);
+    auto filter = std::make_shared<TRuntimeFilter>(Context_, UnknownL2CacheBytes, 16, 1024);
     filter->SetProducerCount(2);
     TTaskNode first;
     TTaskNode second;
@@ -77,7 +78,7 @@ TEST_F(SchedulerRuntimeFilter, AuxInputWaitsForAllProducers) {
 }
 
 TEST_F(SchedulerRuntimeFilter, FilterDependencyNotifiesOnlyOnPublication) {
-    auto filter = std::make_shared<TRuntimeFilter>(Context_, 16, 1024);
+    auto filter = std::make_shared<TRuntimeFilter>(Context_, UnknownL2CacheBytes, 16, 1024);
     TTaskNode producer;
     TTaskNode node;
     std::vector<TTaskEdge> edges;
@@ -101,7 +102,7 @@ TEST_F(SchedulerRuntimeFilter, FilterDependencyNotifiesOnlyOnPublication) {
 }
 
 TEST_F(SchedulerRuntimeFilter, MissingFilterPublicationFailsInExecute) {
-    auto filter = std::make_shared<TRuntimeFilter>(Context_, 16, 1024);
+    auto filter = std::make_shared<TRuntimeFilter>(Context_, UnknownL2CacheBytes, 16, 1024);
     TTaskNode producer;
     producer.State.store(ETaskState::Finished);
     TTaskNode node;
@@ -128,7 +129,7 @@ TRuntimeFilterPartial KeyPartial(const IRuntimeFilterProducer& producer, uint64_
 }
 
 TEST_F(SchedulerRuntimeFilter, FilterSinkSendsTheMergeOnceEveryProducerDelivered) {
-    auto filter = std::make_shared<TRuntimeFilter>(Context_, 16, 1024);
+    auto filter = std::make_shared<TRuntimeFilter>(Context_, UnknownL2CacheBytes, 16, 1024);
     filter->SetProducerCount(3);
     auto lanes = std::make_shared<TRuntimeFilterExport>(filter, /*forward=*/false, /*producers=*/2);
     TTaskNode first;
@@ -172,7 +173,7 @@ TEST_F(SchedulerRuntimeFilter, FilterSinkSendsTheMergeOnceEveryProducerDelivered
 // and finishes before the sink runs. The sink's one wake went to the abandonment;
 // if this run waited, the wake of the second lane's later abandonment would be lost.
 TEST_F(SchedulerRuntimeFilter, FilterSinkPassesAllAfterAnAbandonedLaneFinishes) {
-    auto filter = std::make_shared<TRuntimeFilter>(Context_);
+    auto filter = std::make_shared<TRuntimeFilter>(Context_, UnknownL2CacheBytes);
     filter->SetProducerCount(2);
     auto lanes = std::make_shared<TRuntimeFilterExport>(filter, /*forward=*/false, /*producers=*/2);
     TTaskNode first;
@@ -205,7 +206,7 @@ TEST_F(SchedulerRuntimeFilter, FilterSinkPassesAllAfterAnAbandonedLaneFinishes) 
 }
 
 TEST_F(SchedulerRuntimeFilter, FilterSourceHandsTheArrivedPartialToItsFilter) {
-    auto filter = std::make_shared<TRuntimeFilter>(Context_, 16, 1024);
+    auto filter = std::make_shared<TRuntimeFilter>(Context_, UnknownL2CacheBytes, 16, 1024);
     filter->SetProducerCount(3);
     TRuntimeFilterSourceTask source(filter);
     std::optional<TRuntimeFilterPartial> inbox;
@@ -1361,7 +1362,7 @@ TEST_F(SchedulerRuntimeFilter, RuntimeFilterBuildPublishesAtItsInputEnd) {
     ASSERT_TRUE(input.Push(0, MakeInt64RowSet({11, 22}, &destroyCount)));
     input.Finish(0);
     ASSERT_TRUE(output.Push(0, MakeRowSet(1, &destroyCount)));
-    auto filter = std::make_shared<TRuntimeFilter>(Context_);
+    auto filter = std::make_shared<TRuntimeFilter>(Context_, UnknownL2CacheBytes);
     TRuntimeFilterBuildTask task(
         std::make_shared<TRuntimeFilterBuildCode>(TRuntimeFilterBuildCode{.Hash = HashSelectedValues, .Producer = filter}),
         TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
@@ -1394,7 +1395,7 @@ TEST_F(SchedulerRuntimeFilter, FilterSinkSendsOnceItsBuildLanePublishes) {
     TOneToOneConnection output(1);
     ASSERT_TRUE(input.Push(0, MakeInt64RowSet({11, 22}, &destroyCount)));
     input.Finish(0);
-    auto filter = std::make_shared<TRuntimeFilter>(Context_);
+    auto filter = std::make_shared<TRuntimeFilter>(Context_, UnknownL2CacheBytes);
     auto lanes = std::make_shared<TRuntimeFilterExport>(filter, /*forward=*/false, /*producers=*/1);
     TRuntimeFilterBuildTask task(
         std::make_shared<TRuntimeFilterBuildCode>(TRuntimeFilterBuildCode{.Hash = HashSelectedValues, .Producer = lanes}),
@@ -1436,7 +1437,7 @@ TEST_F(SchedulerRuntimeFilter, FilterSinkSendsPassAllWhenItsBuildLaneIsAbandoned
     for (size_t workers : {size_t{0}, size_t{2}}) {
         SCOPED_TRACE(workers);
         std::atomic<int> destroyed = 0;
-        auto filter = std::make_shared<TRuntimeFilter>(Context_);
+        auto filter = std::make_shared<TRuntimeFilter>(Context_, UnknownL2CacheBytes);
         auto lanes = std::make_shared<TRuntimeFilterExport>(filter, /*forward=*/false, /*producers=*/1);
         std::vector<TRuntimeFilterPartial> sent;
         TTaskGraph graph;
@@ -1956,7 +1957,7 @@ TEST_F(SchedulerRuntimeFilter, RuntimeFilterBuildAddsHashesOfSelectedRowsOnly) {
     ASSERT_TRUE(input.Push(0, std::move(second)));
     ASSERT_TRUE(input.Push(0, std::move(empty)));
     input.Finish(0);
-    auto filter = std::make_shared<TRuntimeFilter>(Context_);
+    auto filter = std::make_shared<TRuntimeFilter>(Context_, UnknownL2CacheBytes);
     TRuntimeFilterBuildTask task(
         std::make_shared<TRuntimeFilterBuildCode>(TRuntimeFilterBuildCode{
             .Hash = HashSelectedValues, .Producer = filter}),
@@ -3053,7 +3054,7 @@ class RuntimeFilterTask : public NTest::TRuntimeFilterTest {
 protected:
     void SetUp() override {
         NTest::TRuntimeFilterTest::SetUp();
-        Filter_ = std::make_shared<TRuntimeFilter>(Context_);
+        Filter_ = std::make_shared<TRuntimeFilter>(Context_, UnknownL2CacheBytes);
         const std::vector<uint64_t> keys = {0, 11, 22};
         auto builder = Filter_->MakeBuilder();
         builder.Add(keys);

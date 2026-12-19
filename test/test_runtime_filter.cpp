@@ -26,6 +26,7 @@
 using namespace NQdb;
 using NQdb::NTest::ProbeRuntimeFilter;
 using NQdb::NTest::RuntimeFilterMayContain;
+using NQdb::NTest::UnknownL2CacheBytes;
 
 namespace {
 
@@ -168,7 +169,7 @@ TEST(RuntimeFilterKernel, BindsWhenTheQueryIsFinalized) {
     FinalizeKernels(
         kernels, SharedTestTypes(), TestAnnotation(), EKernelBackend::Llvm);
 
-    TRuntimeFilter filter(context, /*maxKeys=*/8, /*bloomBytes=*/512);
+    TRuntimeFilter filter(context, UnknownL2CacheBytes, /*maxKeys=*/8, /*bloomBytes=*/512);
     auto keys = Hashes(200, 23);
     PublishKeys(filter, keys);
     ASSERT_TRUE(filter.UsesBloom());
@@ -176,14 +177,14 @@ TEST(RuntimeFilterKernel, BindsWhenTheQueryIsFinalized) {
 }
 
 TEST_F(RuntimeFilter, RequiresTheKernel) {
-    EXPECT_THROW(TRuntimeFilter(nullptr), std::logic_error);
-    EXPECT_THROW(TRuntimeFilter(std::make_shared<TRuntimeContext>()), std::logic_error);
+    EXPECT_THROW(TRuntimeFilter(nullptr, UnknownL2CacheBytes), std::logic_error);
+    EXPECT_THROW(TRuntimeFilter(std::make_shared<TRuntimeContext>(), UnknownL2CacheBytes), std::logic_error);
     EXPECT_THROW(TRuntimeFilterBuilder(nullptr, 8, nullptr), std::logic_error);
     EXPECT_THROW(TRuntimeFilterBuilder(Context_, 8, nullptr), std::logic_error);
 }
 
 TEST_F(RuntimeFilter, NeverRejectsAKeyItWasGiven) {
-    TRuntimeFilter filter(Context_);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes);
     auto keys = Hashes(5000, 1);
     PublishKeys(filter, keys);
 
@@ -195,7 +196,7 @@ TEST_F(RuntimeFilter, NeverRejectsAKeyItWasGiven) {
 TEST_F(RuntimeFilter, HandlesZeroHash) {
     // Hash 0 mixes to 0, whose six bits are all bit 0 of word 0.
     for (const auto& keys : {std::vector<uint64_t>{0, 7}, std::vector<uint64_t>{8, 0}}) {
-        TRuntimeFilter filter(Context_);
+        TRuntimeFilter filter(Context_, UnknownL2CacheBytes);
         PublishKeys(filter, keys);
 
         const std::vector<uint64_t> probes = {keys[0], keys[1], 9, 16};
@@ -212,10 +213,10 @@ TEST_F(RuntimeFilter, RejectsKeyZeroLikeAnyKey) {
     size_t bloomPassed = 0;
     for (uint64_t build = 0; build < 300; ++build) {
         const auto keys = Hashes(1000, build + 1000);
-        TRuntimeFilter distinct(Context_);
+        TRuntimeFilter distinct(Context_, UnknownL2CacheBytes);
         PublishKeys(distinct, keys);
         distinctPassed += RuntimeFilterMayContain(distinct, zero);
-        TRuntimeFilter bloom(Context_, /*maxKeys=*/8, /*bloomBytes=*/2048);
+        TRuntimeFilter bloom(Context_, UnknownL2CacheBytes, /*maxKeys=*/8, /*bloomBytes=*/2048);
         PublishKeys(bloom, keys);
         ASSERT_TRUE(bloom.UsesBloom());
         bloomPassed += RuntimeFilterMayContain(bloom, zero);
@@ -226,7 +227,7 @@ TEST_F(RuntimeFilter, RejectsKeyZeroLikeAnyKey) {
 }
 
 TEST_F(RuntimeFilter, RegistersProbeStatesFromConcurrentLanes) {
-    TRuntimeFilter filter(Context_);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes);
     constexpr size_t Lanes = 16;
     constexpr size_t StatesPerLane = 64;
     std::atomic<bool> start{false};
@@ -260,7 +261,7 @@ TEST_F(RuntimeFilter, DistinctKeyFilterKeepsTheKeySet) {
         probes.insert(probes.end(), keys.begin(), keys.end());
         probes.push_back(0);
 
-        TRuntimeFilter filter(Context_, /*maxKeys=*/8192, /*bloomBytes=*/512);
+        TRuntimeFilter filter(Context_, UnknownL2CacheBytes, /*maxKeys=*/8192, /*bloomBytes=*/512);
         EXPECT_EQ(Kept(ProbeRuntimeFilter(filter, probes)), probes.size());
         PublishKeys(filter, keys);
         ASSERT_FALSE(filter.UsesBloom());
@@ -294,7 +295,7 @@ TEST_F(RuntimeFilter, DistinctKeyFilterKeepsTheKeySet) {
 // A batch gets the answers of its rows whatever the batch boundaries, with and
 // without a selection.
 TEST_F(RuntimeFilter, BloomAnswersDoNotDependOnBatchSize) {
-    TRuntimeFilter filter(Context_, /*maxKeys=*/8, /*bloomBytes=*/2048);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes, /*maxKeys=*/8, /*bloomBytes=*/2048);
     auto keys = Hashes(2000, 24);
     PublishKeys(filter, keys);
     ASSERT_TRUE(filter.UsesBloom());
@@ -335,7 +336,7 @@ TEST_F(RuntimeFilter, BloomAnswersDoNotDependOnBatchSize) {
 
 TEST_F(RuntimeFilter, BatchRespectsSelectionAndCountsOnlySelectedRows) {
     for (size_t cap : {size_t{8}, size_t{256}}) {
-        TRuntimeFilter filter(Context_, cap, /*bloomBytes=*/512);
+        TRuntimeFilter filter(Context_, UnknownL2CacheBytes, cap, /*bloomBytes=*/512);
         auto state = filter.CreateProbeState();
         auto keys = Hashes(200, 26);
         PublishKeys(filter, keys);
@@ -408,7 +409,8 @@ TEST_F(RuntimeFilter, UnselectedHashSlotsDoNotChangeBuildOrProbe) {
 
         for (size_t cap : {size_t{1} << 20, size_t{8}}) {
             auto publish = [&](std::span<const uint64_t> hashes) {
-                auto filter = std::make_unique<TRuntimeFilter>(Context_, cap, /*bloomBytes=*/1 << 16);
+                auto filter = std::make_unique<TRuntimeFilter>(
+                    Context_, UnknownL2CacheBytes, cap, /*bloomBytes=*/1 << 16);
                 auto builder = filter->MakeBuilder();
                 builder.Add(hashes, buildSelection);
                 filter->FinishProducer(std::move(builder).TakePartial());
@@ -432,7 +434,7 @@ TEST_F(RuntimeFilter, UnselectedHashSlotsDoNotChangeBuildOrProbe) {
 }
 
 TEST_F(RuntimeFilter, WeakBloomPausesAndRechecks) {
-    TRuntimeFilter filter(Context_, /*maxKeys=*/8, /*bloomBytes=*/512);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes, /*maxKeys=*/8, /*bloomBytes=*/512);
     auto keys = Hashes(200, 31);
     PublishKeys(filter, keys);
 
@@ -467,18 +469,18 @@ TEST_F(RuntimeFilter, WeakBloomPausesAndRechecks) {
 }
 
 TEST_F(RuntimeFilter, RejectsKeysItWasNotGiven) {
-    TRuntimeFilter filter(Context_);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes);
     PublishKeys(filter, Hashes(1000, 2));
 
     EXPECT_LT(Kept(ProbeRuntimeFilter(filter, Hashes(10000, 99))), 10u);
 }
 
 TEST_F(RuntimeFilter, PassesEverythingWhenItCannotAnswer) {
-    TRuntimeFilter unpublished(Context_);
+    TRuntimeFilter unpublished(Context_, UnknownL2CacheBytes);
     EXPECT_FALSE(unpublished.Ready());
     EXPECT_TRUE(RuntimeFilterMayContain(unpublished, 12345));
 
-    TRuntimeFilter overflowed(Context_, /*maxKeys=*/8, /*bloomBytes=*/0);
+    TRuntimeFilter overflowed(Context_, UnknownL2CacheBytes, /*maxKeys=*/8, /*bloomBytes=*/0);
     auto builder = overflowed.MakeBuilder();
     builder.Add(Hashes(64, 3));
     EXPECT_TRUE(builder.Overflowed());
@@ -488,14 +490,14 @@ TEST_F(RuntimeFilter, PassesEverythingWhenItCannotAnswer) {
     EXPECT_TRUE(RuntimeFilterMayContain(overflowed, 12345));
 
     // Too many keys for the exact set appear only at publication.
-    TRuntimeFilter merged(Context_, /*maxKeys=*/8, /*bloomBytes=*/0);
+    TRuntimeFilter merged(Context_, UnknownL2CacheBytes, /*maxKeys=*/8, /*bloomBytes=*/0);
     PublishKeys(merged, Hashes(9, 4));
     EXPECT_TRUE(merged.StatsSnapshot().BloomDisabled);
     EXPECT_TRUE(RuntimeFilterMayContain(merged, 12345));
 }
 
 TEST_F(RuntimeFilter, MergedOverflowUsesBloom) {
-    TRuntimeFilter filter(Context_, /*maxKeys=*/16, /*bloomBytes=*/512);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes, /*maxKeys=*/16, /*bloomBytes=*/512);
     filter.SetProducerCount(4);
     std::vector<uint64_t> allKeys;
     for (uint64_t seed = 0; seed < 4; ++seed) {
@@ -513,7 +515,7 @@ TEST_F(RuntimeFilter, MergedOverflowUsesBloom) {
 
 TEST_F(RuntimeFilter, RepeatsAtTheCapStayExact) {
     constexpr size_t Cap = 4096;
-    TRuntimeFilter filter(Context_, Cap);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes, Cap);
     auto keys = Hashes(Cap, 11);
     auto builder = filter.MakeBuilder();
     for (int repeat = 0; repeat < 201; ++repeat) {
@@ -575,7 +577,7 @@ TEST_F(RuntimeFilter, KeyRoomDependsOnTheCapNotOnTheBatch) {
 
         // The last row is the first hash over the cap.
         input.push_back(keys.back());
-        TRuntimeFilter filter(Context_, cap, /*bloomBytes=*/512);
+        TRuntimeFilter filter(Context_, UnknownL2CacheBytes, cap, /*bloomBytes=*/512);
         PublishKeys(filter, input);
         EXPECT_TRUE(filter.UsesBloom());
         ExpectContainsAll(filter, keys);
@@ -584,7 +586,7 @@ TEST_F(RuntimeFilter, KeyRoomDependsOnTheCapNotOnTheBatch) {
 
 TEST_F(RuntimeFilter, PromotesAfterDuplicateHeavyExactBuildGetsNewKey) {
     constexpr size_t Cap = 64;
-    TRuntimeFilter filter(Context_, Cap, /*bloomBytes=*/512);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes, Cap, /*bloomBytes=*/512);
     auto keys = Hashes(Cap, 21);
     auto builder = filter.MakeBuilder();
     for (int repeat = 0; repeat < 100; ++repeat) {
@@ -664,7 +666,7 @@ TEST_F(RuntimeFilter, BloomLayoutIsStable) {
 TEST_F(RuntimeFilter, CapIsEnforcedAtPublication) {
     constexpr size_t Cap = 8;
     for (size_t distinct : {Cap, Cap + 1}) {
-        TRuntimeFilter filter(Context_, Cap, /*bloomBytes=*/512);
+        TRuntimeFilter filter(Context_, UnknownL2CacheBytes, Cap, /*bloomBytes=*/512);
         auto keys = Hashes(distinct, 13);
         auto builder = filter.MakeBuilder();
         builder.Add(keys);
@@ -679,7 +681,7 @@ TEST_F(RuntimeFilter, CapIsEnforcedAtPublication) {
 
 TEST_F(RuntimeFilter, CapIsEnforcedAcrossBuildersAtPublication) {
     constexpr size_t Cap = 8;
-    TRuntimeFilter filter(Context_, Cap, /*bloomBytes=*/512);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes, Cap, /*bloomBytes=*/512);
     filter.SetProducerCount(3);
     std::vector<uint64_t> allKeys;
     for (uint64_t producer = 0; producer < 3; ++producer) {
@@ -713,7 +715,7 @@ TEST_F(RuntimeFilter, CappedCountAtPublicationKeepsTheFilter) {
     };
     const auto probes = Hashes(2000, 64);
     for (const auto& test : cases) {
-        TRuntimeFilter filter(Context_, Cap, /*bloomBytes=*/4096);
+        TRuntimeFilter filter(Context_, UnknownL2CacheBytes, Cap, /*bloomBytes=*/4096);
         filter.SetProducerCount(test.Partials.size());
         std::vector<uint64_t> all;
         for (const auto& keys : test.Partials) {
@@ -727,7 +729,7 @@ TEST_F(RuntimeFilter, CappedCountAtPublicationKeepsTheFilter) {
             EXPECT_EQ(filter.StatsSnapshot().ExactKeys, Cap);
             continue;
         }
-        TRuntimeFilter direct(Context_, /*maxKeys=*/0, /*bloomBytes=*/4096);
+        TRuntimeFilter direct(Context_, UnknownL2CacheBytes, /*maxKeys=*/0, /*bloomBytes=*/4096);
         PublishKeys(direct, all);
         EXPECT_EQ(filter.StatsSnapshot().BloomSetBits, direct.StatsSnapshot().BloomSetBits);
         EXPECT_EQ(Flags(ProbeRuntimeFilter(filter, probes)), Flags(ProbeRuntimeFilter(direct, probes)));
@@ -736,8 +738,8 @@ TEST_F(RuntimeFilter, CappedCountAtPublicationKeepsTheFilter) {
 
 TEST_F(RuntimeFilter, BloomFragmentsMergeFromSeveralProducers) {
     constexpr size_t Producers = 4;
-    TRuntimeFilter filter(Context_, /*maxKeys=*/32, /*bloomBytes=*/4096);
-    TRuntimeFilter single(Context_, /*maxKeys=*/32, /*bloomBytes=*/4096);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes, /*maxKeys=*/32, /*bloomBytes=*/4096);
+    TRuntimeFilter single(Context_, UnknownL2CacheBytes, /*maxKeys=*/32, /*bloomBytes=*/4096);
     filter.SetProducerCount(Producers);
     std::vector<uint64_t> allKeys;
     for (size_t i = 0; i < Producers; ++i) {
@@ -775,6 +777,46 @@ TEST_F(RuntimeFilter, BloomFragmentsMergeFromSeveralProducers) {
     EXPECT_LT(Kept(answers), 2000u);
 }
 
+// Publication halves a Bloom sized from the estimate while it is larger than the
+// cache and at most 3/8 of the half's bits are set. Words 2j and 2j + 1 fold into
+// word j, where the same keys go at half the size, so the result is the filter
+// built at that size.
+TEST_F(RuntimeFilter, PublicationFoldsTheBloomToItsKeys) {
+    const auto keys = Hashes(2000, 80);
+    // With no cache bound only the density stops the fold.
+    TRuntimeFilter large(Context_, /*cacheBytes=*/0, /*maxKeys=*/8, /*bloomBytes=*/1u << 20);
+    PublishKeys(large, keys);
+    // At 16 bits a key 30% of the bits are set, at 8 bits half of them.
+    ASSERT_TRUE(large.UsesBloom());
+    EXPECT_EQ(large.StatsSnapshot().BloomBytes, 4096u);
+    ExpectContainsAll(large, keys);
+
+    TRuntimeFilter direct(Context_, /*cacheBytes=*/0, /*maxKeys=*/8, /*bloomBytes=*/4096);
+    PublishKeys(direct, keys);
+    EXPECT_EQ(direct.StatsSnapshot().BloomBytes, 4096u);
+    EXPECT_EQ(large.StatsSnapshot().BloomSetBits, direct.StatsSnapshot().BloomSetBits);
+    const auto probes = Hashes(20000, 81);
+    EXPECT_EQ(Flags(ProbeRuntimeFilter(large, probes)), Flags(ProbeRuntimeFilter(direct, probes)));
+
+    // A filter folds until it fits the cache, here an M5 core's L2 share, and one
+    // that fits it does not fold.
+    constexpr size_t M5CacheBytes = 2796202;
+    for (size_t bytes : {4u << 20, 2u << 20}) {
+        TRuntimeFilter cached(Context_, M5CacheBytes, /*maxKeys=*/8, bytes);
+        PublishKeys(cached, keys);
+        EXPECT_EQ(cached.StatsSnapshot().BloomBytes, 2u << 20);
+        ExpectContainsAll(cached, keys);
+    }
+
+    // A filter keeps at least 8 words.
+    const auto few = Hashes(3, 82);
+    TRuntimeFilter tiny(Context_, /*cacheBytes=*/0, /*maxKeys=*/2, /*bloomBytes=*/4096);
+    PublishKeys(tiny, few);
+    ASSERT_TRUE(tiny.UsesBloom());
+    EXPECT_EQ(tiny.StatsSnapshot().BloomBytes, 64u);
+    ExpectContainsAll(tiny, few);
+}
+
 // Lanes on several threads queue their keys into the filter's one Bloom, also
 // while they move their exact keys there, and it matches the Bloom that
 // publication builds from the same keys given exactly.
@@ -782,7 +824,7 @@ TEST_F(RuntimeFilter, ConcurrentLanesBuildOneSharedBloom) {
     constexpr size_t Lanes = 8;
     constexpr size_t KeysPerLane = 60000;
     constexpr size_t BloomBytes = 1u << 20;
-    TRuntimeFilter filter(Context_, /*maxKeys=*/20000, BloomBytes);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes, /*maxKeys=*/20000, BloomBytes);
     filter.SetProducerCount(Lanes);
     std::vector<std::thread> workers;
     for (size_t lane = 0; lane < Lanes; ++lane) {
@@ -798,7 +840,7 @@ TEST_F(RuntimeFilter, ConcurrentLanesBuildOneSharedBloom) {
     for (auto& worker : workers) {
         worker.join();
     }
-    TRuntimeFilter exact(Context_, /*maxKeys=*/KeysPerLane, BloomBytes);
+    TRuntimeFilter exact(Context_, UnknownL2CacheBytes, /*maxKeys=*/KeysPerLane, BloomBytes);
     exact.SetProducerCount(Lanes);
     std::vector<uint64_t> keys;
     for (size_t lane = 0; lane < Lanes; ++lane) {
@@ -817,7 +859,7 @@ TEST_F(RuntimeFilter, ConcurrentLanesBuildOneSharedBloom) {
 }
 
 TEST_F(RuntimeFilter, MergesExactEmptyAndBloomContributionsWithoutLosingZeroHash) {
-    TRuntimeFilter filter(Context_, /*maxKeys=*/8, /*bloomBytes=*/1000);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes, /*maxKeys=*/8, /*bloomBytes=*/1000);
     filter.SetProducerCount(3);
     PublishKeys(filter, std::vector<uint64_t>{0, 1});
     filter.FinishProducer(filter.MakeBuilder().TakePartial());
@@ -835,9 +877,9 @@ TEST_F(RuntimeFilter, MergesExactEmptyAndBloomContributionsWithoutLosingZeroHash
 
 // Words of another size, or the shared Bloom of another filter.
 TEST_F(RuntimeFilter, IncompatibleBloomContributionPassesEverything) {
-    TRuntimeFilter other(Context_, /*maxKeys=*/8, /*bloomBytes=*/512);
+    TRuntimeFilter other(Context_, UnknownL2CacheBytes, /*maxKeys=*/8, /*bloomBytes=*/512);
     for (bool shared : {false, true}) {
-        TRuntimeFilter filter(Context_, /*maxKeys=*/8, /*bloomBytes=*/512);
+        TRuntimeFilter filter(Context_, UnknownL2CacheBytes, /*maxKeys=*/8, /*bloomBytes=*/512);
         auto builder = shared ? other.MakeBuilder()
             : TRuntimeFilterBuilder(Context_, 8, std::make_shared<TRuntimeFilterBloom>(Context_, 64));
         builder.Add(Hashes(64, 72));
@@ -856,7 +898,7 @@ TEST_F(RuntimeFilter, IncompatibleBloomContributionPassesEverything) {
 }
 
 TEST_F(RuntimeFilter, SaturatedBloomPassesEverything) {
-    TRuntimeFilter filter(Context_, /*maxKeys=*/8, /*bloomBytes=*/64);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes, /*maxKeys=*/8, /*bloomBytes=*/64);
     PublishKeys(filter, Hashes(10000, 88));
 
     EXPECT_TRUE(filter.StatsSnapshot().BloomDisabled);
@@ -865,7 +907,7 @@ TEST_F(RuntimeFilter, SaturatedBloomPassesEverything) {
 }
 
 TEST_F(RuntimeFilter, RepeatedKeysDoNotConsumeTheCap) {
-    TRuntimeFilter filter(Context_, /*maxKeys=*/64);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes, /*maxKeys=*/64);
     auto keys = Hashes(50, 7);
     auto builder = filter.MakeBuilder();
     for (int repeat = 0; repeat < 1000; ++repeat) {
@@ -880,7 +922,7 @@ TEST_F(RuntimeFilter, RepeatedKeysDoNotConsumeTheCap) {
 }
 
 TEST_F(RuntimeFilter, RepeatedKeysAcrossBuildersDoNotConsumeTheCap) {
-    TRuntimeFilter filter(Context_, /*maxKeys=*/64);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes, /*maxKeys=*/64);
     filter.SetProducerCount(20);
     auto keys = Hashes(50, 8);
     for (int producer = 0; producer < 20; ++producer) {
@@ -894,7 +936,7 @@ TEST_F(RuntimeFilter, RepeatedKeysAcrossBuildersDoNotConsumeTheCap) {
 }
 
 TEST_F(RuntimeFilter, PublishesWhenTheLastProducerFinishes) {
-    TRuntimeFilter filter(Context_);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes);
     filter.SetProducerCount(3);
 
     std::vector<std::vector<uint64_t>> parts;
@@ -912,7 +954,7 @@ TEST_F(RuntimeFilter, PublishesWhenTheLastProducerFinishes) {
 }
 
 TEST_F(RuntimeFilter, PublishesOnceUnderContention) {
-    TRuntimeFilter filter(Context_);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes);
     constexpr size_t Producers = 8;
     constexpr size_t KeysPerProducer = 500;
     filter.SetProducerCount(Producers);
@@ -936,7 +978,7 @@ TEST_F(RuntimeFilter, PublishesOnceUnderContention) {
 }
 
 TEST_F(RuntimeFilter, PartialCanBeMergedAfterLeavingTheProducer) {
-    TRuntimeFilter filter(Context_, /*maxKeys=*/8);
+    TRuntimeFilter filter(Context_, UnknownL2CacheBytes, /*maxKeys=*/8);
     filter.SetProducerCount(2);
 
     auto first = filter.MakeBuilder();
@@ -963,7 +1005,8 @@ TEST_F(RuntimeFilter, MergedLanesOfAnotherFragmentPublishLikeTheLanes) {
     for (const size_t keysPerLane : {0, 3, 20, 100}) {
         SCOPED_TRACE(keysPerLane);
         auto filter = [&] {
-            auto made = std::make_shared<TRuntimeFilter>(Context_, /*maxKeys=*/32, /*bloomBytes=*/4096);
+            auto made = std::make_shared<TRuntimeFilter>(
+                Context_, UnknownL2CacheBytes, /*maxKeys=*/32, /*bloomBytes=*/4096);
             made->SetProducerCount(Lanes);
             return made;
         };
@@ -1015,7 +1058,7 @@ TEST_F(RuntimeFilter, MergedLanesOfAnotherFragmentPublishLikeTheLanes) {
 TEST_F(RuntimeFilter, KeyRangesCoverEveryProducer) {
     for (const bool everyLaneTracks : {true, false}) {
         SCOPED_TRACE(everyLaneTracks);
-        TRuntimeFilter filter(Context_);
+        TRuntimeFilter filter(Context_, UnknownL2CacheBytes);
         filter.SetProducerCount(3);
         for (int64_t lane = 0; lane < 3; ++lane) {
             EXPECT_TRUE(filter.KeyRanges().empty());
@@ -1042,7 +1085,7 @@ TEST_F(RuntimeFilter, KeyRangesCoverEveryProducer) {
 
 // Without forwarding, the export only merges: the fragment does not probe.
 TEST_F(RuntimeFilter, ExportKeepsTheMergeWithoutForwarding) {
-    auto filter = std::make_shared<TRuntimeFilter>(Context_, /*maxKeys=*/8);
+    auto filter = std::make_shared<TRuntimeFilter>(Context_, UnknownL2CacheBytes, /*maxKeys=*/8);
     TRuntimeFilterExport lanes(filter, /*forward=*/false, /*producers=*/2);
     for (uint64_t key : {11, 22}) {
         EXPECT_FALSE(lanes.Complete());
@@ -1062,7 +1105,7 @@ TEST_F(RuntimeFilter, ExportKeepsTheMergeWithoutForwarding) {
 // non-probing fragment does not publish: the merge takes those words, the Bloom
 // one builder makes of the lane's keys.
 TEST_F(RuntimeFilter, ExportWithoutForwardingTakesTheSharedBloom) {
-    auto filter = std::make_shared<TRuntimeFilter>(Context_, /*maxKeys=*/8, /*bloomBytes=*/4096);
+    auto filter = std::make_shared<TRuntimeFilter>(Context_, UnknownL2CacheBytes, /*maxKeys=*/8, /*bloomBytes=*/4096);
     TRuntimeFilterExport lanes(filter, /*forward=*/false, /*producers=*/2);
     const auto overflowing = Hashes(300, 110);
     const auto exact = Hashes(3, 111);
@@ -1083,7 +1126,7 @@ TEST_F(RuntimeFilter, ExportWithoutForwardingTakesTheSharedBloom) {
         BloomWords(BuildPartial(/*maxKeys=*/8, /*bloomBytes=*/4096, overflowing, overflowing.size())));
 
     // A probing fragment publishes every key from it.
-    TRuntimeFilter remote(Context_, /*maxKeys=*/8, /*bloomBytes=*/4096);
+    TRuntimeFilter remote(Context_, UnknownL2CacheBytes, /*maxKeys=*/8, /*bloomBytes=*/4096);
     remote.SetProducerCount(2);
     remote.FinishProducer(TRuntimeFilterPartial(merged));
     ASSERT_TRUE(remote.UsesBloom());
