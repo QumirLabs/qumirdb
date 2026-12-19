@@ -258,7 +258,7 @@ TRuntimeFilterPartial TRuntimeFilterBuilder::TakePartial() && {
 }
 
 TRuntimeFilter::TRuntimeFilter(std::shared_ptr<TRuntimeContext> runtimeContext,
-    size_t maxKeys, size_t bloomBytes, size_t cacheBytes)
+    size_t cacheBytes, size_t maxKeys, size_t bloomBytes)
     : RuntimeContext_(std::move(runtimeContext))
     , MaxKeys_(maxKeys)
     , CacheBytes_(cacheBytes)
@@ -552,10 +552,12 @@ TRuntimeFilterBinding TLocalRuntimeFilterBindingFactory::Create(
     std::shared_ptr<TRuntimeContext> runtimeContext)
 {
     (void)id;
-    // Folding stops at a core's L2 share. On an M5, folding Q17's 2 MiB filter
-    // (20K keys) on to 32 KiB passed 4.6M more rows: +4% CPU, +86% peak RSS (SF100).
+    // Folding stops at a core's L2 share, or at 2 MiB where it is unknown. On an M5,
+    // folding Q17's 2 MiB filter (20K keys) on to 32 KiB passed 4.6M more rows: +4% CPU,
+    // +86% peak RSS (SF100).
     auto filter = std::make_shared<TRuntimeFilter>(std::move(runtimeContext),
-        TRuntimeFilter::DefaultMaxKeys, bloomBytes, NScheduler::L2CacheBytesPerCore().value_or(0));
+        NScheduler::L2CacheBytesPerCore().value_or(TRuntimeFilter::DefaultBloomBytes),
+        TRuntimeFilter::DefaultMaxKeys, bloomBytes);
     filter->SetProducerCount(producerCount);
     return TRuntimeFilterBinding{.Producer = filter, .Probe = std::move(filter)};
 }

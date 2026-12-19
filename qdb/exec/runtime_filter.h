@@ -241,9 +241,9 @@ public:
     // cacheBytes: a filter that fits the cache probes little faster smaller,
     // and passes more rows.
     explicit TRuntimeFilter(std::shared_ptr<TRuntimeContext> runtimeContext,
+        size_t cacheBytes,
         size_t maxKeys = DefaultMaxKeys,
-        size_t bloomBytes = DefaultBloomBytes,
-        size_t cacheBytes = 0);
+        size_t bloomBytes = DefaultBloomBytes);
 
     TRuntimeFilterBuilder MakeBuilder() const override {
         return TRuntimeFilterBuilder(RuntimeContext_, MaxKeys_, Bloom_);
