@@ -67,8 +67,10 @@
   ;; word for every two of min(keys, MaxKeys) keys, at least 8, rounded up to
   ;; a power of two.
   ;; Bloom is zeroed, or with BloomSeeded already holds one fragment, which
-  ;; makes the result the Bloom words. Kind: 0 cannot answer, 1 the filter of
-  ;; the distinct keys in Table (TableSize words), 2 the Bloom words.
+  ;; makes the result the Bloom words; rf_publish folds them only while they
+  ;; are more than CacheWords, at least 8. Kind: 0 cannot answer, 1 the filter
+  ;; of the distinct keys in Table (TableSize words), 2 the first BloomWords
+  ;; words of Bloom, which rf_publish lowers when it folds them.
   (type RuntimeFilterPublish <struct
     (MaxKeys i64)
     (Keys <ptr u64>)
@@ -79,6 +81,7 @@
     (Bloom <ptr u64>)
     (BloomWords i64)
     (BloomSeeded i64)
+    (CacheWords i64)
     (Kind i64)
     (ExactKeys i64)
     (TableSize i64)
@@ -170,8 +173,32 @@
           (= i (+ i 1))))
       (return bits)))
 
-  ;; One word load per row and no branch on the data: an unselected row is
-  ;; probed too and then dropped.
+  ;; Halving a filter ORs words 2j and 2j + 1 into word j, where their keys
+  ;; go at the next shift; the mask bits do not depend on the size.
+  (fun rf_bloom_fold ((var words <ptr u64>) (var word_count i64))
+    (block
+      (var half = (// word_count 2))
+      (var j = 0)
+      (while (< j half)
+        (block
+          (= words [j] (| (index words (* j 2)) (index words (+ (* j 2) 1))))
+          (= j (+ j 1))))))
+
+  ;; The set bits of the half rf_bloom_fold would leave.
+  (fun rf_bloom_fold_bits ((var words <ptr u64>) (var word_count i64)) -> i64
+    (block
+      (var half = (// word_count 2))
+      (var bits = 0)
+      (var j = 0)
+      (while (< j half)
+        (block
+          (= bits (+ bits (call builtin::ctpop
+                            (| (index words (* j 2)) (index words (+ (* j 2) 1))))))
+          (= j (+ j 1))))
+      (return bits)))
+
+  ;; One word load per row and no branch on the data: an unselected row's
+  ;; hash slot may hold any bits; it is probed too, within bounds, and dropped.
   (fun rf_bloom_probe
        ((var words <ptr u64>) (var shift u64) (var hashes <ptr u64>)
         (var selection <ptr u8>) (var output <ptr u8>) (var count i64)) -> i64
@@ -479,9 +506,24 @@
           (call rf_bloom_add bloom shift (field partial Keys)
             no_selection (field partial KeyCount))
           (= p (+ p 1))))
+      ;; The Bloom is sized from the build estimate; fold it while it is
+      ;; larger than the cache and the half keeps at most 3/8 of its bits set,
+      ;; about 12 bits a key.
+      (var words = bloom_words)
+      (var bits = (call rf_bloom_popcount bloom words))
+      (var folding = #t)
+      (while (&& folding (> words (field state CacheWords)))
+        (block
+          (var half_bits = (call rf_bloom_fold_bits bloom words))
+          (if (> (* half_bits 8) (* (// words 2) 192))
+            (block (= folding #f))
+            (block
+              (call rf_bloom_fold bloom words)
+              (= words (// words 2))
+              (= bits half_bits)))))
       (field_assign state Kind 2)
-      (field_assign state BloomSetBits
-        (call rf_bloom_popcount bloom bloom_words))))
+      (field_assign state BloomWords words)
+      (field_assign state BloomSetBits bits)))
 
   ;; Tests the selected hashes.
   (fun rf_probe
