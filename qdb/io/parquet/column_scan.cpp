@@ -9,7 +9,6 @@
 #include <bit>
 #include <cstring>
 #include <limits>
-#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -612,11 +611,15 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
     auto buffer = Allocate(rows * static_cast<int64_t>(sizeof(int32_t)), MemoryPool_);
     auto* codes = reinterpret_cast<int32_t*>(buffer->mutable_data());
     TNulls nulls{.Rows = rows, .MemoryPool = MemoryPool_};
-    // The dictionary the codes index: their chunk's, or the values of a row group read
-    // without it.
-    std::shared_ptr<const TScanDictionary> dictionary;
-    std::shared_ptr<TScanDictionary> plain;
-    std::optional<size_t> rowGroup;
+    // The rows of one row group and the dictionary their codes index.
+    struct TPart {
+        size_t RowGroup = 0;
+        int64_t FirstRow = 0;
+        std::shared_ptr<const TScanDictionary> Dictionary;
+        // The values of a row group read without its dictionary.
+        std::shared_ptr<TScanDictionary> Values;
+    };
+    std::vector<TPart> parts;
     std::vector<parquet::ByteArray> values;
     auto reader = [this]() -> parquet::ColumnReader& {
         return Reader();
@@ -624,10 +627,10 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
     auto read = [&](parquet::ColumnReader& column, int64_t row, int64_t batch, int16_t* defLevels,
         int64_t* valuesRead) -> int64_t
     {
-        if (rowGroup.value_or(NextRowGroup_) != NextRowGroup_) {
-            throw std::logic_error("parquet column scan: a read of codes crosses its row group");
+        if (parts.empty() || parts.back().RowGroup != NextRowGroup_) {
+            parts.push_back({.RowGroup = NextRowGroup_, .FirstRow = row});
         }
-        rowGroup = NextRowGroup_;
+        auto& part = parts.back();
         auto& typed = static_cast<parquet::TypedColumnReader<parquet::ByteArrayType>&>(column);
         if (column.GetExposedEncoding() == parquet::ExposedEncoding::DICTIONARY) {
             const parquet::ByteArray* entries = nullptr;
@@ -644,17 +647,17 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
                 // The page of the dictionary belongs to the reader: it is copied once per chunk.
                 ChunkDictionary_ = CopyChunkDictionary({entries, static_cast<size_t>(size)}, Interned_.get());
             }
-            dictionary = ChunkDictionary_;
+            part.Dictionary = ChunkDictionary_;
             return levels;
         }
         values.resize(ChunkRows);
         const int64_t levels = typed.ReadBatch(batch, defLevels, nullptr, values.data(), valuesRead);
-        if (!plain) {
-            plain = std::make_shared<TScanDictionary>();
+        if (!part.Values) {
+            part.Values = std::make_shared<TScanDictionary>();
         }
         for (int64_t i = 0; i < *valuesRead; ++i) {
-            codes[row + i] = static_cast<int32_t>(plain->Size());
-            plain->Append(values[i].ptr, values[i].len);
+            codes[row + i] = static_cast<int32_t>(part.Values->Size());
+            part.Values->Append(values[i].ptr, values[i].len);
         }
         return levels;
     };
@@ -670,15 +673,46 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
                 target[i] = defLevels[i] == maxDef ? target[--next] : 0;
             }
         });
-    if (plain) {
-        if (plain->Size() == 0) {
-            plain->Append(nullptr, 0);
+    for (auto& part : parts) {
+        if (!part.Values) {
+            continue;
+        }
+        auto& entries = *part.Values;
+        if (entries.Size() == 0) {
+            entries.Append(nullptr, 0);
         }
         if (Interned_) {
-            plain->Intern(*Interned_);
+            entries.Intern(*Interned_);
         }
-        plain->Seal();
-        dictionary = std::move(plain);
+        entries.Seal();
+        part.Dictionary = std::move(part.Values);
+    }
+
+    std::shared_ptr<const TScanDictionary> dictionary;
+    if (parts.size() == 1) {
+        dictionary = parts.front().Dictionary;
+    } else {
+        // A batch has one dictionary: rows of several row groups index the join of theirs.
+        auto joined = std::make_shared<TScanDictionary>();
+        for (size_t k = 0; k < parts.size(); ++k) {
+            const auto& entries = *parts[k].Dictionary;
+            const auto shift = static_cast<int32_t>(joined->Size());
+            const int64_t end = k + 1 < parts.size() ? parts[k + 1].FirstRow : rows;
+            for (int64_t row = parts[k].FirstRow; row < end; ++row) {
+                if (!nulls.Bitmap || arrow::bit_util::GetBit(nulls.Bitmap->data(), row)) {
+                    codes[row] += shift;
+                }
+            }
+            const auto base = static_cast<int64_t>(joined->Data.size());
+            joined->Data.insert(joined->Data.end(), entries.Data.begin(), entries.Data.end());
+            for (size_t i = 1; i < entries.Offsets.size(); ++i) {
+                joined->Offsets.push_back(base + entries.Offsets[i]);
+            }
+            joined->Hashes.insert(joined->Hashes.end(), entries.Hashes.begin(), entries.Hashes.end());
+            joined->Codes.insert(joined->Codes.end(), entries.Codes.begin(), entries.Codes.end());
+        }
+        joined->Seal();
+        dictionary = std::move(joined);
     }
     return {
         .Values = arrow::MakeArray(arrow::ArrayData::Make(

@@ -93,9 +93,10 @@ private:
     std::shared_ptr<arrow::Array> ReadFixed(int64_t rows);
     std::shared_ptr<arrow::Array> ReadDecimals(int64_t rows);
     std::shared_ptr<arrow::Array> ReadStrings(int64_t rows);
-    // The codes of rows of one row group into one dictionary, NULL rows code 0. A row group
-    // whose data pages are all dictionary-encoded gives the codes of its chunk's dictionary;
-    // any other gives its values a batch dictionary of their own.
+    // The codes of the rows into one dictionary, NULL rows code 0. A row group whose data
+    // pages are all dictionary-encoded gives the codes of its chunk's dictionary; any other
+    // gives its values a batch dictionary of their own. Rows of several row groups take a
+    // dictionary that joins theirs.
     TColumnRead ReadCodes(int64_t rows);
 
     parquet::ParquetFileReader& File_;

@@ -1213,15 +1213,13 @@ TEST(GraphSpec, ScanLanesShareTheMorselsOfTheirScan)
         return result;
     };
 
-    // A batch per row group: the slow lane has read half of its morsel.
     std::vector<int32_t> slowIds;
     ASSERT_EQ(read(slow, slowIds), ETaskResult::OK);
-    EXPECT_EQ(slowIds, RowGroupIds({0}));
+    EXPECT_EQ(slowIds, RowGroupIds({0, 1}));
     std::vector<int32_t> fastIds;
     while (read(fast, fastIds) == ETaskResult::OK) {
     }
     EXPECT_EQ(fastIds, RowGroupIds({2, 7, 9}));
-    EXPECT_EQ(read(slow, slowIds), ETaskResult::OK);
     EXPECT_EQ(read(slow, slowIds), ETaskResult::FINISHED);
     EXPECT_EQ(slowIds, RowGroupIds({0, 1}));
 }

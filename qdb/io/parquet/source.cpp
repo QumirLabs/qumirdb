@@ -1329,7 +1329,6 @@ std::optional<TLateMaterializationCost> TParquetRowLookup::EstimateLookup(
 }
 
 bool TParquetSource::Next(TRowSet& rowSet) {
-    // A batch ends at its row group, whose dictionary its codes index.
     while (ReaderRowGroupIndex_ < ReaderRowGroups_.size() && ReaderRowOffset_ == RowGroupRows()) {
         ++ReaderRowGroupIndex_;
         ReaderRowOffset_ = 0;
@@ -1337,7 +1336,12 @@ bool TParquetSource::Next(TRowSet& rowSet) {
     if (ReaderRowGroupIndex_ == ReaderRowGroups_.size()) {
         return false;
     }
-    const int64_t rows = std::min(RowGroupRows() - ReaderRowOffset_, BatchRows);
+    // A batch reads on across row groups: small row groups do not make small batches.
+    int64_t rows = RowGroupRows() - ReaderRowOffset_;
+    for (size_t group = ReaderRowGroupIndex_ + 1; rows < BatchRows && group < ReaderRowGroups_.size(); ++group) {
+        rows += File_->RowGroups[static_cast<size_t>(ReaderRowGroups_[group])].RowCount;
+    }
+    rows = std::min(rows, BatchRows);
     std::vector<std::shared_ptr<const TScanDictionary>> dictionaries;
     std::vector<std::shared_ptr<arrow::Array>> columns;
     columns.reserve(SelectedColumns_.size());
@@ -1368,20 +1372,34 @@ bool TParquetSource::Next(TRowSet& rowSet) {
         columns.push_back(std::move(column));
     }
     auto batch = arrow::RecordBatch::Make(std::move(schema), rows, std::move(columns));
+    std::optional<arrow::UInt64Builder> rowIds;
     if (RowIdRequested()) {
-        arrow::UInt64Builder rowIds(GetMemoryPool());
-        if (auto status = rowIds.Reserve(rows); !status.ok()) {
+        rowIds.emplace(GetMemoryPool());
+        if (auto status = rowIds->Reserve(rows); !status.ok()) {
             throw std::runtime_error(status.ToString());
         }
-        const int rg = ReaderRowGroups_[ReaderRowGroupIndex_];
-        for (int64_t i = 0; i < rows; ++i) {
-            // The file metadata check in TParquetFileData proves that the
-            // row-group id and row offset fit in the locator fields.
-            rowIds.UnsafeAppend(MakeParquetRowIdUnchecked(
-                static_cast<uint32_t>(rg),
-                static_cast<uint32_t>(ReaderRowOffset_ + i)));
+    }
+    for (int64_t left = rows; left > 0;) {
+        if (ReaderRowOffset_ == RowGroupRows()) {
+            ++ReaderRowGroupIndex_;
+            ReaderRowOffset_ = 0;
+            continue;
         }
-        auto rowIdArray = rowIds.Finish();
+        const int64_t count = std::min(left, RowGroupRows() - ReaderRowOffset_);
+        if (rowIds) {
+            const auto rowGroup = static_cast<uint32_t>(ReaderRowGroups_[ReaderRowGroupIndex_]);
+            for (int64_t i = 0; i < count; ++i) {
+                // The file metadata check in TParquetFileData proves that the
+                // row-group id and row offset fit in the locator fields.
+                rowIds->UnsafeAppend(MakeParquetRowIdUnchecked(
+                    rowGroup, static_cast<uint32_t>(ReaderRowOffset_ + i)));
+            }
+        }
+        ReaderRowOffset_ += count;
+        left -= count;
+    }
+    if (rowIds) {
+        auto rowIdArray = rowIds->Finish();
         if (!rowIdArray.ok()) {
             throw std::runtime_error(rowIdArray.status().ToString());
         }
@@ -1397,7 +1415,6 @@ bool TParquetSource::Next(TRowSet& rowSet) {
         }
         batch = std::move(*withRowIds);
     }
-    ReaderRowOffset_ += rows;
     RecordBatchToRowSet(std::move(batch), rowSet, std::move(dictionaries));
     return true;
 }

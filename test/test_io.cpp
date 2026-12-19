@@ -1152,8 +1152,8 @@ TEST(IOTest, ScanDecimalPagesOfEveryPhysicalType) {
 // offsets, REQUIRED and with NULLs, from dictionary pages that fall back to PLAIN, PLAIN v1 and v2
 // pages, and DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY pages (whose decoder hands out pointers
 // into its own buffer). Values are empty, 1 to 23 bytes long and longer than a page; a row group
-// is all NULL (all empty when REQUIRED). Every row group is a batch, read alone or beside another
-// column. Read as dictionary codes, the chunks that are not all dictionary-encoded give batch
+// is all NULL (all empty when REQUIRED). A batch of 2^18 rows crosses row groups and ends inside a
+// page. Read as dictionary codes, the chunks that are not all dictionary-encoded give batch
 // dictionaries of their values.
 TEST(IOTest, ScanStringPagesOfEveryLayout) {
     constexpr int64_t rows = 300007;
@@ -1262,9 +1262,9 @@ TEST(IOTest, ScanStringPagesOfEveryLayout) {
                     auto source = file.MakeSource(std::nullopt, columns, dictionaryColumns);
                     int64_t row = 0;
                     int64_t mismatches = 0;
-                    int64_t allNullBatches = 0;
                     TRowSet rowSet{};
                     while (source->Next(rowSet)) {
+                        EXPECT_EQ(rowSet.RowCount, std::min(rows - row, int64_t{1} << 18)) << read;
                         const auto& column = rowSet.Columns[0];
                         if (codes) {
                             ASSERT_TRUE(column.Dictionary) << read;
@@ -1273,7 +1273,6 @@ TEST(IOTest, ScanStringPagesOfEveryLayout) {
                         } else {
                             EXPECT_EQ(column.OffsetWidth, type->id() == arrow::Type::STRING ? 4 : 8) << read;
                         }
-                        int64_t nulls = 0;
                         for (int64_t i = 0; i < rowSet.RowCount; ++i, ++row) {
                             const int64_t bit = column.MaskBitOffset + i;
                             const bool valid = !column.Mask || (column.Mask[bit / 8] >> (bit % 8) & 1);
@@ -1290,7 +1289,6 @@ TEST(IOTest, ScanStringPagesOfEveryLayout) {
                             } else if (codes) {
                                 EXPECT_EQ(reinterpret_cast<const int32_t*>(column.Data)[i], 0) << read;
                             }
-                            nulls += !valid;
                             if (scanned != expected(row) && mismatches++ < 5) {
                                 ADD_FAILURE() << read << " row " << row;
                             }
@@ -1298,14 +1296,10 @@ TEST(IOTest, ScanStringPagesOfEveryLayout) {
                                 EXPECT_EQ(reinterpret_cast<const int64_t*>(rowSet.Columns[1].Data)[i], row) << read;
                             }
                         }
-                        allNullBatches += nulls == rowSet.RowCount;
                         NQdb::Release(&rowSet);
                     }
                     EXPECT_EQ(row, rows) << read;
                     EXPECT_EQ(mismatches, 0) << read;
-                    if (nullable) {
-                        EXPECT_EQ(allNullBatches, 1) << read;
-                    }
                 }
             }
         }
@@ -1435,8 +1429,9 @@ TEST(IOTest, ScansInternTheirChunksConcurrently) {
 }
 
 // A column whose chunks are all dictionary-encoded comes as int32 codes into the dictionary
-// of its chunk, a batch per row group: a NULL row has code 0. An interned column hashes the
-// entries and gives a string one code in every batch.
+// of its chunk: a NULL row has code 0, and a batch across row groups indexes one dictionary
+// that joins theirs. An interned column hashes the entries and gives a string one code in
+// every batch.
 TEST(IOTest, ScanDictionaryStringsAsCodes) {
     constexpr int64_t rowGroupRows = 1000;
     constexpr int64_t rows = 3 * rowGroupRows;
@@ -1476,17 +1471,16 @@ TEST(IOTest, ScanDictionaryStringsAsCodes) {
             const std::string read = std::string(alone ? "alone" : "with i") + (interned ? " interned" : "");
             auto source = file.MakeSource(std::nullopt, columns, {{.Name = "s", .Interned = interned}}, codes);
             int64_t row = 0;
-            size_t batch = 0;
             TRowSet rowSet{};
             while (source->Next(rowSet)) {
                 const auto& column = rowSet.Columns[0];
                 ASSERT_TRUE(column.Dictionary) << read;
                 const auto& dictionary = *column.Dictionary;
-                EXPECT_EQ(rowSet.RowCount, rowGroupRows) << read;
-                const auto size = batch < values.size() ? values[batch].size() : 1;
-                EXPECT_EQ(dictionary.Size, static_cast<int64_t>(size)) << read << " batch " << batch;
-                EXPECT_EQ(static_cast<bool>(dictionary.Hashes), interned) << read << " batch " << batch;
-                EXPECT_EQ(static_cast<bool>(dictionary.Codes), interned) << read << " batch " << batch;
+                // One batch: the dictionaries of the row groups, the all-NULL one's a single entry.
+                EXPECT_EQ(rowSet.RowCount, rows) << read;
+                EXPECT_EQ(dictionary.Size, static_cast<int64_t>(values[0].size() + values[1].size() + 1)) << read;
+                EXPECT_EQ(static_cast<bool>(dictionary.Hashes), interned) << read;
+                EXPECT_EQ(static_cast<bool>(dictionary.Codes), interned) << read;
                 for (int64_t i = 0; dictionary.Hashes && i < dictionary.Size; ++i) {
                     EXPECT_EQ(dictionary.Hashes[i], EntryHash(dictionary, i)) << read;
                     byString.try_emplace(HandleEntry(dictionary, i), dictionary.Codes[i]);
@@ -1502,7 +1496,6 @@ TEST(IOTest, ScanDictionaryStringsAsCodes) {
                     }
                     EXPECT_EQ(DictionaryEntry(column, i), expected(row)) << read << " row " << row;
                 }
-                ++batch;
                 NQdb::Release(&rowSet);
             }
             EXPECT_EQ(row, rows) << read;
