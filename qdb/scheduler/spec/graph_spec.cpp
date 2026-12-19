@@ -51,6 +51,20 @@ std::unique_ptr<IConnection> MakeConnection(const TConnectionSpec& spec)
     return connection;
 }
 
+// The rowsets a lane of a local connection holds.
+size_t LaneCapacity(const IConnection& connection)
+{
+    switch (connection.Kind()) {
+        case EConnectionKind::OneToOne:
+            return static_cast<const TOneToOneConnection&>(connection).Capacity();
+        case EConnectionKind::Gather:
+            return static_cast<const TGatherConnection&>(connection).Capacity();
+        case EConnectionKind::Broadcast:
+            return static_cast<const TBroadcastConnection&>(connection).Capacity();
+    }
+    Invalid("unknown connection kind");
+}
+
 IConnection& ConnectionAt(
     const std::vector<IConnection*>& connections, uint32_t index)
 {
@@ -158,14 +172,16 @@ std::unique_ptr<ITask> MakeParquetScanTask(
             .Queue = AddScanMorsels(node, context),
             .Filter = filter,
         });
-        return std::make_unique<TSourceTask>(MakeMorselSourceCode(), std::move(state), output, std::move(filter));
+        return std::make_unique<TSourceTask>(
+            MakeMorselSourceCode(), std::move(state), output, std::move(filter), LaneCapacity(*output.Connection));
     }
     auto state = std::make_shared<NLowering::TSchedulerSourceState>();
     state->OwnedSource = table->MakeSource(
         node.RowGroups, std::move(columns), node.DictionaryColumns, std::move(stringCodes));
     state->Source = state->OwnedSource.get();
     state->Filter = filter;
-    return std::make_unique<TSourceTask>(NLowering::MakeSourceCode(), std::move(state), output, std::move(filter));
+    return std::make_unique<TSourceTask>(
+        NLowering::MakeSourceCode(), std::move(state), output, std::move(filter), LaneCapacity(*output.Connection));
 }
 
 std::unique_ptr<ITask> MakeOneRowTask(TOutputPort output)
@@ -372,17 +388,7 @@ TConnectionSpec ExtractConnection(const IConnection& connection)
         .DebugName = connection.DebugName(),
     };
     spec.RowLayouts.assign(connection.RowLayouts().begin(), connection.RowLayouts().end());
-    switch (spec.Kind) {
-        case EConnectionKind::OneToOne:
-            spec.Capacity = static_cast<const TOneToOneConnection&>(connection).Capacity();
-            break;
-        case EConnectionKind::Gather:
-            spec.Capacity = static_cast<const TGatherConnection&>(connection).Capacity();
-            break;
-        case EConnectionKind::Broadcast:
-            spec.Capacity = static_cast<const TBroadcastConnection&>(connection).Capacity();
-            break;
-    }
+    spec.Capacity = LaneCapacity(connection);
     return spec;
 }
 

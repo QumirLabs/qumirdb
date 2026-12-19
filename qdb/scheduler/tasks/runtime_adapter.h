@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -138,8 +139,8 @@ struct TRuntimeFilterCode {
 };
 
 // The runtime filters a scan probes in plan order once it decodes their keys
-// (IScanFilter); its rows go on with the hashes of the last one. Its task waits
-// until every filter is published.
+// (IScanFilter); its rows go on with the hashes of the last one. Until every
+// filter is published, its task only reads ahead.
 class TScanFilter final : public IScanFilter {
 public:
     struct TStage {
@@ -153,6 +154,9 @@ public:
     // Binds stage `index` of the scan task `consumer`.
     void Bind(size_t index, TStage stage, const TTaskNode& consumer);
     const TAuxInput& AuxInput() const;
+    // Whether a filter is not published yet. Until the next call, Begin then passes
+    // batches on uncounted, for the task to probe once every filter is.
+    bool Pending();
 
     std::span<const int64_t> Columns() const override;
     bool Begin(size_t rows, const uint8_t* selection = nullptr) override;
@@ -176,6 +180,7 @@ private:
     // The hashes and selections of the stages before the last.
     std::vector<uint64_t> StageHashes_;
     std::vector<uint8_t> StageMasks_[2];
+    bool Pending_ = false;
 };
 
 struct TRuntimeFilterBuildCode {
@@ -220,12 +225,15 @@ struct TMergeCode {
 
 class TSourceTask final : public ITask {
 public:
-    // A scan with `filter`, which its state passes to its source, waits for the filter.
+    // A scan with `filter`, which its state passes to its source, reads up to `readAhead`
+    // batches while the filter is pending, and probes them first once it is published.
     TSourceTask(
         std::shared_ptr<const TSourceCode> code,
         std::shared_ptr<void> state,
         TOutputPort output,
-        std::shared_ptr<TScanFilter> filter = nullptr);
+        std::shared_ptr<TScanFilter> filter = nullptr,
+        size_t readAhead = 0);
+    ~TSourceTask() override;
 
     ETaskResult Execute() override;
     void ConfigureInstrumentation(TTaskInstrumentationSetup& setup) override;
@@ -239,10 +247,17 @@ public:
     TScanFilter* Filter() const;
 
 private:
+    ETaskResult Next(TRowSet& rowSet, bool pending);
+
     std::shared_ptr<const TSourceCode> Code_;
     std::shared_ptr<void> State_;
     TOutputPort Output_;
     std::shared_ptr<TScanFilter> Filter_;
+    // The batches read while the filter was pending, not probed yet.
+    std::deque<TRowSet> ReadAhead_;
+    size_t ReadAheadLimit_ = 0;
+    // The source ended while the filter was pending.
+    bool SourceEnded_ = false;
     bool Finished_ = false;
     std::atomic<bool> DependencyNotified_ = false;
 };

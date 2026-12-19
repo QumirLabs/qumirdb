@@ -337,6 +337,78 @@ TEST_F(SchedulerRuntimeFilter, ScanWaitsForTheLastOfItsFilters) {
     EXPECT_FALSE(*read);
 }
 
+// While its filter is pending, a scan reads ahead as many batches as it may, uncounted. Once
+// the filter is published it probes those first, dropping the one no row passes, then reads on.
+TEST_F(SchedulerRuntimeFilter, ScanProbesTheBatchesItReadAheadFirst) {
+    auto keys = std::make_shared<TRuntimeFilter>(Context_, UnknownL2CacheBytes);
+    TTaskNode build;
+    build.State.store(ETaskState::Queued);
+    TTaskNode node;
+    std::vector<TTaskEdge> edges;
+    AddDependencies(node, edges, {&build});
+    auto filter = std::make_shared<TScanFilter>(1);
+    filter->Bind(0, KeyStage(keys, 0), node);
+
+    struct TBatches {
+        std::vector<std::vector<int64_t>> Keys{{10, 11}, {20, 21}, {10}};
+        std::vector<TColumn> Columns = std::vector<TColumn>(3);
+        std::shared_ptr<TScanFilter> Filter;
+        size_t Read = 0;
+    };
+    auto batches = std::make_shared<TBatches>();
+    batches->Filter = filter;
+    // A source that probes a batch once it has read it whole.
+    auto code = std::make_shared<TSourceCode>([](void* state, TRowSet& rowSet) {
+        auto& batches = *static_cast<TBatches*>(state);
+        const size_t index = batches.Read++;
+        if (index == batches.Keys.size()) {
+            return ETaskResult::FINISHED;
+        }
+        batches.Columns[index].Data = reinterpret_cast<char*>(batches.Keys[index].data());
+        rowSet = TRowSet{
+            .Columns = &batches.Columns[index],
+            .ColumnCount = 1,
+            .RowCount = static_cast<int64_t>(batches.Keys[index].size()),
+            .RefCount = 1,
+        };
+        FilterBatch(rowSet, *batches.Filter);
+        return ETaskResult::OK;
+    });
+    TOneToOneConnection connection;
+    connection.Resize(1, 1);
+    TSourceTask scan(code, batches, TOutputPort{.Connection = &connection}, filter, 2);
+    TRowSet rowSet{};
+
+    EXPECT_EQ(scan.Execute(), ETaskResult::OK);
+    EXPECT_EQ(scan.Execute(), ETaskResult::OK);
+    EXPECT_EQ(scan.Execute(), ETaskResult::NEED_DATA);
+    EXPECT_EQ(batches->Read, 2u);
+    EXPECT_EQ(connection.Fetch(0, rowSet), EFetchResult::NO_DATA);
+    EXPECT_EQ(keys->StatsSnapshot().ProbeRows, 0u);
+
+    auto builder = keys->MakeBuilder();
+    const uint64_t key = MixKey(10);
+    builder.Add({&key, 1});
+    keys->FinishProducer(std::move(builder).TakePartial());
+    build.State.store(ETaskState::Finished);
+    EXPECT_TRUE(scan.TryNotifyDependency());
+
+    EXPECT_EQ(scan.Execute(), ETaskResult::OK);
+    ASSERT_EQ(connection.Fetch(0, rowSet), EFetchResult::OK);
+    EXPECT_EQ(std::vector<uint8_t>(rowSet.Selection, rowSet.Selection + 2), (std::vector<uint8_t>{1, 0}));
+    EXPECT_EQ(rowSet.Hash[0], MixKey(10));
+    Release(&rowSet);
+    EXPECT_EQ(scan.Execute(), ETaskResult::OK);
+    EXPECT_EQ(batches->Read, 3u);
+    ASSERT_EQ(connection.Fetch(0, rowSet), EFetchResult::OK);
+    EXPECT_EQ(reinterpret_cast<const int64_t*>(rowSet.Columns[0].Data)[0], 10);
+    Release(&rowSet);
+    EXPECT_EQ(scan.Execute(), ETaskResult::FINISHED);
+    EXPECT_EQ(connection.Fetch(0, rowSet), EFetchResult::FINISHED);
+    EXPECT_EQ(keys->StatsSnapshot().ProbeRows, 5u);
+    EXPECT_EQ(keys->StatsSnapshot().RejectedRows, 3u);
+}
+
 // The batches a scan's filters drop whole come to the source task empty: none reaches its
 // output, a run answers OK only when it pushes a batch, and the task still ends.
 TEST(SchedulerRuntimeAdapter, SourceTaskReadsOnPastDroppedBatches) {
