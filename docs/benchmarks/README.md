@@ -67,12 +67,12 @@ of qdb will not need it.
 | Benchmark | Scale | qdb (s) | DuckDB (s) | DataFusion (s) | ClickHouse (s) | qdb ÷ DuckDB | qdb ÷ DataFusion | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | ClickBench | — | 10.729 | 14.44 | — | 14.95 | 0.74× | — | qdb: one SQL run |
-| TPC-H | 1 | 0.732 | 1.36 | 0.96 | 2.610 | 0.54× | 0.76× | qdb: one SQL run |
-| TPC-H | 10 | 3.097 | 3.71 | 4.18 | 8.510 | 0.83× | 0.74× | qdb: one SQL run |
-| TPC-H | 100 | 26.306 | 23.72 | 62.68 | 360.240 | 1.11× | 0.42× | qdb: one SQL run |
-| TPC-DS | 1 | 4.508 | 6.32 | — | — | 0.71× | — | qdb: one SQL run |
-| TPC-DS | 10 | 19.081 | 15.99 | — | — | 1.19× | — | qdb: one SQL run |
-| TPC-DS | 100 | 120.023 | 96.11 | — | — | 1.25× | — | qdb: one SQL run |
+| TPC-H | 1 | 0.532 | 1.36 | 0.96 | 2.610 | 0.39× | 0.55× | qdb: one SQL run |
+| TPC-H | 10 | 2.180 | 3.71 | 4.18 | 8.510 | 0.59× | 0.52× | qdb: one SQL run |
+| TPC-H | 100 | 19.828 | 23.72 | 62.68 | 360.240 | 0.84× | 0.32× | qdb: one SQL run |
+| TPC-DS | 1 | 3.311 | 6.32 | — | — | 0.52× | — | qdb: one SQL run |
+| TPC-DS | 10 | 12.327 | 15.99 | — | — | 0.77× | — | qdb: one SQL run |
+| TPC-DS | 100 | 107.715 | 96.11 | — | — | 1.12× | — | qdb: one SQL run |
 
 Totals cover the queries each engine completed. Rows with failures or skipped
 queries compare different subsets, as indicated in the Notes column.
