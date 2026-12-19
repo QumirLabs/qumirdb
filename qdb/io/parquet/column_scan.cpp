@@ -101,7 +101,7 @@ struct TNulls {
 };
 
 // Reads `rows` values in chunks of at most one page and ChunkRows rows, and marks their NULLs.
-// `reader` returns the column reader of the current row group with values left;
+// `reader` returns the chunk of the current row group with rows left;
 // `read(reader, row, batch, defLevels, valuesRead)` reads at most `batch` rows of the chunk
 // starting at `row` and returns their levels; `store(row, levels, valuesRead, defLevels)`
 // takes the chunk: `valuesRead` dense values for `levels` rows.
@@ -116,13 +116,15 @@ void ReadChunks(
 {
     std::vector<int16_t> defLevels(maxDef > 0 ? ChunkRows : 0);
     for (int64_t row = 0; row < rows;) {
+        auto& chunk = reader();
         int64_t valuesRead = 0;
         const int64_t levels = read(
-            reader(),
+            *chunk.Reader,
             row,
-            std::min(rows - row, ChunkRows),
+            std::min({rows - row, ChunkRows, chunk.RowsLeft}),
             maxDef > 0 ? defLevels.data() : nullptr,
             &valuesRead);
+        chunk.Yielded(levels);
         if (valuesRead != levels) {
             nulls.Mark(row, defLevels.data(), maxDef, levels);
         }
@@ -423,32 +425,42 @@ TColumnRead TParquetColumnScan::Read(int64_t rows) {
     return {.Values = ReadFixed(rows)};
 }
 
-parquet::ColumnReader& TParquetColumnScan::Reader() {
-    while (!Reader_ || !Reader_->HasNext()) {
+void TParquetColumnScan::TChunk::Yielded(int64_t levels) {
+    RowsLeft -= levels;
+    if (RowsLeft == 0 && Reader->HasNext()) {
+        throw parquet::ParquetException(
+            "row group ", RowGroup, " has more values of column '", Reader->descr()->name(), "' than rows");
+    }
+}
+
+TParquetColumnScan::TChunk& TParquetColumnScan::Chunk() {
+    while (Chunk_.RowsLeft == 0) {
         if (NextRowGroup_ == RowGroups_.size()) {
             throw std::logic_error("parquet column scan ran past its row groups");
         }
         const int index = RowGroups_[NextRowGroup_++];
         auto rowGroup = File_.RowGroup(index);
-        // A batch reads on into the next row group, so a chunk with more or fewer values than
-        // its rows would shift every row after it.
-        const auto* metadata = rowGroup->metadata();
-        if (const int64_t values = metadata->ColumnChunk(Column_)->num_values(); values != metadata->num_rows()) {
-            throw parquet::ParquetException("row group ", index, " has ", values, " values of column '",
-                Descriptor_->name(), "' but ", metadata->num_rows(), " rows");
-        }
         ChunkDictionary_.reset();
         // Arrow exposes the dictionary only when the encoding stats prove every data page uses it.
-        Reader_ = Strings_ == EStrings::Values
-            ? parquet::ColumnReader::Make(Descriptor_, rowGroup->GetColumnPageReader(Column_), MemoryPool_)
-            : rowGroup->ColumnWithExposeEncoding(Column_, parquet::ExposedEncoding::DICTIONARY);
+        Chunk_ = {
+            .Reader = Strings_ == EStrings::Values
+                ? parquet::ColumnReader::Make(Descriptor_, rowGroup->GetColumnPageReader(Column_), MemoryPool_)
+                : rowGroup->ColumnWithExposeEncoding(Column_, parquet::ExposedEncoding::DICTIONARY),
+            .RowGroup = index,
+            .RowsLeft = rowGroup->metadata()->num_rows(),
+        };
+        Chunk_.Yielded(0);
     }
-    return *Reader_;
+    if (!Chunk_.Reader->HasNext()) {
+        throw parquet::ParquetException(
+            "row group ", Chunk_.RowGroup, " has fewer values of column '", Descriptor_->name(), "' than rows");
+    }
+    return Chunk_;
 }
 
 std::shared_ptr<arrow::Array> TParquetColumnScan::ReadFixed(int64_t rows) {
-    auto reader = [this]() -> parquet::ColumnReader& {
-        return Reader();
+    auto reader = [this]() -> TChunk& {
+        return Chunk();
     };
     const int16_t maxDef = Descriptor_->max_definition_level();
     TNulls nulls{.Rows = rows, .MemoryPool = MemoryPool_};
@@ -511,8 +523,8 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadFixed(int64_t rows) {
 }
 
 std::shared_ptr<arrow::Array> TParquetColumnScan::ReadDecimals(int64_t rows) {
-    auto reader = [this]() -> parquet::ColumnReader& {
-        return Reader();
+    auto reader = [this]() -> TChunk& {
+        return Chunk();
     };
     const TDecimalSpec spec = DecimalSpecOf(*Descriptor_);
     const int16_t maxDef = Descriptor_->max_definition_level();
@@ -570,8 +582,8 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadStrings(int64_t rows) {
     int64_t bytes = 0;
     TNulls nulls{.Rows = rows, .MemoryPool = MemoryPool_};
     std::vector<parquet::ByteArray> values(ChunkRows);
-    auto reader = [this]() -> parquet::ColumnReader& {
-        return Reader();
+    auto reader = [this]() -> TChunk& {
+        return Chunk();
     };
     auto valuesAt = [&](int64_t) {
         return values.data();
@@ -647,8 +659,8 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
         part.Dictionary = std::move(part.Values);
     };
     std::vector<parquet::ByteArray> values;
-    auto reader = [this]() -> parquet::ColumnReader& {
-        return Reader();
+    auto reader = [this]() -> TChunk& {
+        return Chunk();
     };
     auto read = [&](parquet::ColumnReader& column, int64_t row, int64_t batch, int16_t* defLevels,
         int64_t* valuesRead) -> int64_t

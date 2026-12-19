@@ -88,8 +88,20 @@ public:
     TColumnRead Read(int64_t rows);
 
 private:
-    // The column reader of the current row group with values left.
-    parquet::ColumnReader& Reader();
+    // The reader of a row group's chunk and the rows it has yet to yield. A batch reads on into
+    // the next row group, so a chunk must yield exactly the rows of its row group, whatever its
+    // footer says of its values: more or fewer would shift every row after it.
+    struct TChunk {
+        std::shared_ptr<parquet::ColumnReader> Reader;
+        int RowGroup = 0;
+        int64_t RowsLeft = 0;
+
+        // Counts `levels` rows read: once its rows are read, the reader must have no values left.
+        void Yielded(int64_t levels);
+    };
+
+    // The chunk with rows left: the current row group's or the next one's, which must have values.
+    TChunk& Chunk();
     std::shared_ptr<arrow::Array> ReadFixed(int64_t rows);
     std::shared_ptr<arrow::Array> ReadDecimals(int64_t rows);
     std::shared_ptr<arrow::Array> ReadStrings(int64_t rows);
@@ -108,8 +120,7 @@ private:
     std::shared_ptr<arrow::DataType> Type_;
     const EStrings Strings_;
     const std::shared_ptr<TStringCodes> Interned_;
-    // The reader of the current row group.
-    std::shared_ptr<parquet::ColumnReader> Reader_;
+    TChunk Chunk_;
     // The copy of the dictionary of the current row group's chunk, once read.
     std::shared_ptr<const TScanDictionary> ChunkDictionary_;
 };

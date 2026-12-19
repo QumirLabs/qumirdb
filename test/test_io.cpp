@@ -188,8 +188,9 @@ TEST(IOTest, ParquetCorruptPageIsAnError) {
     EXPECT_THROW(source->Next(rowSet), NQumir::TError);
 }
 
-// A row group whose footer claims more or fewer rows than its chunk has values is refused by the
-// path and the row group, not read with every row after it shifted.
+// A row group whose chunk yields more or fewer values than its rows is refused by the path and
+// the row group, not read with every row after it shifted: whether the footer's num_rows is
+// false, or the num_values of the chunk agrees with it and the pages hold another count.
 TEST(IOTest, ScanRefusesARowGroupWhoseRowsDisagreeWithItsValues) {
     const std::string path = "/tmp/test_io_qdb_row_count.parquet";
     constexpr int64_t rowGroupRows = 10000;
@@ -204,16 +205,35 @@ TEST(IOTest, ScanRefusesARowGroupWhoseRowsDisagreeWithItsValues) {
         bytes.push_back(static_cast<char>(zigzag));
         return bytes;
     };
-    for (const int64_t claimed : {rowGroupRows + 1, rowGroupRows - 1}) {
+    struct TCase {
+        // The values the first row group's chunk holds.
+        int64_t Written;
+        // The footer's num_rows of that row group, and num_values of its chunk if `Values`.
+        int64_t Claimed;
+        bool Values;
+    };
+    for (const auto& [written, claimed, values] : std::vector<TCase>{
+        {rowGroupRows, rowGroupRows + 1, false},
+        {rowGroupRows, rowGroupRows - 1, false},
+        {rowGroupRows + 1, rowGroupRows, true},
+        {rowGroupRows - 1, rowGroupRows, true},
+    }) {
+        const std::string label = std::to_string(written) + " values as " + std::to_string(claimed)
+            + (values ? " rows and values" : " rows");
         {
-            arrow::Int64Builder ids;
-            for (int64_t row = 0; row < 3 * rowGroupRows; ++row) {
-                ASSERT_TRUE(ids.Append(row).ok());
-            }
-            auto table = arrow::Table::Make(
-                arrow::schema({arrow::field("id", arrow::int64(), false)}), {ids.Finish().ValueOrDie()});
+            auto schema = arrow::schema({arrow::field("id", arrow::int64(), false)});
             auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
-            ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, rowGroupRows).ok());
+            auto writer = parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), output,
+                parquet::default_writer_properties()).ValueOrDie();
+            int64_t row = 0;
+            for (const int64_t rows : {written, rowGroupRows, rowGroupRows}) {
+                arrow::Int64Builder ids;
+                for (const int64_t end = row + rows; row < end; ++row) {
+                    ASSERT_TRUE(ids.Append(row).ok());
+                }
+                ASSERT_TRUE(writer->WriteTable(*arrow::Table::Make(schema, {ids.Finish().ValueOrDie()}), rows).ok());
+            }
+            ASSERT_TRUE(writer->Close().ok());
             ASSERT_TRUE(output->Close().ok());
         }
         std::string bytes;
@@ -221,13 +241,21 @@ TEST(IOTest, ScanRefusesARowGroupWhoseRowsDisagreeWithItsValues) {
             std::ifstream in(path, std::ios::binary);
             bytes.assign(std::istreambuf_iterator<char>(in), {});
         }
-        // The footer's first RowGroup: total_byte_size (field 2), then num_rows (field 3), both i64.
-        const auto totalBytes = parquet::ParquetFileReader::OpenFile(path)->metadata()->RowGroup(0)->total_byte_size();
-        const std::string rows = "\x16" + varint(totalBytes) + "\x16" + varint(rowGroupRows);
-        const auto found = bytes.find(rows);
-        ASSERT_NE(found, std::string::npos);
-        ASSERT_EQ(varint(claimed).size(), varint(rowGroupRows).size());
-        bytes.replace(found + rows.size() - varint(claimed).size(), varint(claimed).size(), varint(claimed));
+        auto patch = [&](const std::string& before, const std::string& after) {
+            const auto found = bytes.find(before);
+            ASSERT_NE(found, std::string::npos) << label;
+            ASSERT_EQ(before.size(), after.size()) << label;
+            bytes.replace(found, before.size(), after);
+        };
+        // All i64: the first RowGroup's total_byte_size (field 2) and num_rows (field 3), and
+        // its chunk's num_values (field 5) and total_uncompressed_size (field 6).
+        const auto metadata = parquet::ParquetFileReader::OpenFile(path)->metadata();
+        const auto totalBytes = metadata->RowGroup(0)->total_byte_size();
+        const auto chunkBytes = metadata->RowGroup(0)->ColumnChunk(0)->total_uncompressed_size();
+        patch("\x16" + varint(totalBytes) + "\x16" + varint(written), "\x16" + varint(totalBytes) + "\x16" + varint(claimed));
+        if (values) {
+            patch("\x16" + varint(written) + "\x16" + varint(chunkBytes), "\x16" + varint(claimed) + "\x16" + varint(chunkBytes));
+        }
         {
             std::ofstream out(path, std::ios::binary | std::ios::trunc);
             out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
@@ -240,11 +268,11 @@ TEST(IOTest, ScanRefusesARowGroupWhoseRowsDisagreeWithItsValues) {
             while (source->Next(rowSet)) {
                 NQdb::Release(&rowSet);
             }
-            ADD_FAILURE() << "a row group of " << claimed << " rows was read";
+            ADD_FAILURE() << label << " was read";
         } catch (const NQumir::TError& error) {
             const std::string message = error.what();
-            EXPECT_NE(message.find(path), std::string::npos) << message;
-            EXPECT_NE(message.find("row group 0 "), std::string::npos) << message;
+            EXPECT_NE(message.find(path), std::string::npos) << label << ": " << message;
+            EXPECT_NE(message.find("row group 0 "), std::string::npos) << label << ": " << message;
         }
     }
 }
