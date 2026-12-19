@@ -1,8 +1,5 @@
 import { getJson, postJson } from './api.js';
 import { renderGraph } from './graph.js';
-import { tpchQueries } from './tpch_queries.js';
-import { tpcdsQueries } from './tpcds_queries.js';
-import { externalQueries } from './external_queries.js';
 import { initGitHubProject } from './github.js';
 import {
   addFilesToBrowserDataset,
@@ -37,16 +34,7 @@ const WASM_BITS_PREF_KEY = 'qdb.web.wasmBitsPreference';
 const LOCAL_DATA_DOWNLOAD_CONCURRENCY = 4;
 const MAX_PERSISTED_RESULT_ROWS = 1000;
 const BROWSER_EXPLAIN_PREFETCH_CONCURRENCY = 4;
-const TPCH_QUERY_FOLDER_ID = 'tpch';
-const TPCDS_QUERY_FOLDER_ID = 'tpcds';
-const EXTERNAL_QUERY_FOLDER_ID = 'external';
 let serverQueryFolders = [];
-const OBSOLETE_BENCHMARK_QUERY_IDS = new Set([
-  'tpcds-q14',
-  'tpcds-q23',
-  'tpcds-q24',
-  'tpcds-q39'
-]);
 const DEFAULT_QUERY_FOLDER_ID = 'default';
 
 let editor = null;
@@ -683,9 +671,7 @@ function initQueries() {
     activeFolderId = '';
   }
   if (!activeQueryId && !activeFolderId) {
-    activeQueryId = queries.find(query => query.id === 'tpch-q21')?.id ||
-      queries[0]?.id ||
-      '';
+    activeQueryId = queries[0]?.id || '';
   }
 
   const activeQuery = queries.find(query => query.id === activeQueryId);
@@ -721,9 +707,6 @@ function initQueries() {
 
 function benchmarkQuerySets() {
   return [
-    { folderId: TPCH_QUERY_FOLDER_ID, queries: tpchQueries },
-    { folderId: TPCDS_QUERY_FOLDER_ID, queries: tpcdsQueries },
-    { folderId: EXTERNAL_QUERY_FOLDER_ID, queries: externalQueries },
     ...serverQueryFolders.map(folder => ({ folderId: folder.id, queries: folder.queries }))
   ];
 }
@@ -762,7 +745,10 @@ function normalizeQueries(queries) {
   const benchmarkMetaByQueryId = benchmarkQueryMetaById();
   const normalized = (Array.isArray(queries) ? queries : [])
     .filter(query => query && query.id && query.name)
-    .filter(query => !OBSOLETE_BENCHMARK_QUERY_IDS.has(query.id))
+    // A server query that was removed from the configuration goes away here too.
+    .filter(query => benchmarkMetaByQueryId.has(query.id) ||
+      !serverQueryFolders.some(folder =>
+        query.folderId === folder.id && query.id.startsWith(`${folder.id}-`)))
     .map(query => {
       const benchmarkMeta = benchmarkMetaByQueryId.get(query.id);
       const fallbackFolderId = benchmarkMeta?.folderId ||
@@ -801,9 +787,6 @@ function saveQueries(queries) {
 
 function defaultQueryFolders() {
   return [
-    { id: TPCH_QUERY_FOLDER_ID, name: 'TPC-H' },
-    { id: TPCDS_QUERY_FOLDER_ID, name: 'TPC-DS' },
-    { id: EXTERNAL_QUERY_FOLDER_ID, name: 'External Functions' },
     ...serverQueryFolders.map(folder => ({ id: folder.id, name: folder.name })),
     { id: DEFAULT_QUERY_FOLDER_ID, name: 'Queries' }
   ];

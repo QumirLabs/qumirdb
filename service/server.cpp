@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -1191,8 +1192,16 @@ private:
                         std::cerr << "[QumirDB Web] skip queries dir: " << entry.Dir.Path << "\n";
                         continue;
                     }
+                    // The id is the directory name, so ids stay stable across
+                    // restarts and a browser's saved queries keep their folder.
+                    std::string id = BaseName(dir);
+                    for (const auto& other : QueryFolders_) {
+                        if (other.Id == id) {
+                            id += "-" + std::to_string(QueryFolders_.size());
+                        }
+                    }
                     QueryFolders_.push_back({
-                        .Id = "server-queries:" + std::to_string(QueryFolders_.size()),
+                        .Id = std::move(id),
                         .Name = entry.Dir.Alias ? *entry.Dir.Alias : BaseName(dir),
                         .Path = std::move(dir),
                     });
@@ -1332,7 +1341,42 @@ private:
                     files.push_back(it->path());
                 }
             }
-            std::sort(files.begin(), files.end());
+            // Natural order: q2 before q10.
+            std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
+                const auto x = a.filename().string();
+                const auto y = b.filename().string();
+                size_t i = 0;
+                size_t j = 0;
+                while (i < x.size() && j < y.size()) {
+                    if (std::isdigit(static_cast<unsigned char>(x[i])) &&
+                        std::isdigit(static_cast<unsigned char>(y[j])))
+                    {
+                        size_t ie = i;
+                        size_t je = j;
+                        while (ie < x.size() && std::isdigit(static_cast<unsigned char>(x[ie]))) ++ie;
+                        while (je < y.size() && std::isdigit(static_cast<unsigned char>(y[je]))) ++je;
+                        const auto xn = x.substr(i, ie - i).find_first_not_of('0');
+                        const auto yn = y.substr(j, je - j).find_first_not_of('0');
+                        const auto xd = xn == std::string::npos ? std::string("0") : x.substr(i + xn, ie - i - xn);
+                        const auto yd = yn == std::string::npos ? std::string("0") : y.substr(j + yn, je - j - yn);
+                        if (xd.size() != yd.size()) {
+                            return xd.size() < yd.size();
+                        }
+                        if (xd != yd) {
+                            return xd < yd;
+                        }
+                        i = ie;
+                        j = je;
+                    } else {
+                        if (x[i] != y[j]) {
+                            return x[i] < y[j];
+                        }
+                        ++i;
+                        ++j;
+                    }
+                }
+                return x.size() - i < y.size() - j;
+            });
             llvm::json::Array queries;
             for (const auto& file : files) {
                 if (queries.size() >= MaxQueriesPerFolder) {
@@ -1345,12 +1389,24 @@ private:
                 std::ifstream input(file, std::ios::binary);
                 std::stringstream text;
                 text << input.rdbuf();
+                std::string sql = text.str();
                 std::string name = file.stem().string();
                 std::replace(name.begin(), name.end(), '_', ' ');
+                // An optional first line `-- name: <title>` sets the title.
+                constexpr std::string_view marker = "-- name:";
+                if (sql.starts_with(marker)) {
+                    const auto eol = sql.find('\n');
+                    const auto title = Trim(std::string_view(sql).substr(
+                        marker.size(), eol == std::string::npos ? eol : eol - marker.size()));
+                    if (!title.empty()) {
+                        name = title;
+                        sql.erase(0, eol == std::string::npos ? sql.size() : eol + 1);
+                    }
+                }
                 queries.push_back(llvm::json::Object{
-                    {"id", folder.Id + ":" + file.stem().string()},
+                    {"id", folder.Id + "-" + file.stem().string()},
                     {"name", std::move(name)},
-                    {"sql", text.str()},
+                    {"sql", std::move(sql)},
                 });
             }
             folders.push_back(llvm::json::Object{

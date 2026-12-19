@@ -195,7 +195,7 @@ local   ~/Projects/tpch/pq1  tpch_scale1
 remote  https://example.com/data/trips_{2024-01..2024-12}.parquet  trips
 
 # queries <dir> [name]
-queries examples/trips  Trips
+queries queries/trips  Trips
 ```
 
 Lines starting with `#` are comments, relative paths are resolved against the
@@ -224,13 +224,25 @@ when needed. Each file becomes one table named after the file, for example
 
 ### Example queries
 
-A `queries <dir> [name]` line adds a folder to the workbench's query tree. Every
-`*.sql` file in the directory (up to 500 files of 256 KiB each) is one query,
-named after the file with `_` shown as a space. The directory is read on each
-page load, so adding or editing a query needs no restart. A browser keeps its own
-copy of a query once it has been shown, so later edits to a file reach only
-browsers that have not seen it yet. Datasets and example queries are both
-configured by the server operator; the repository ships none.
+The workbench ships no example queries: the server serves the tree of examples
+from its configuration. A `queries <dir> [name]` line adds one folder to the
+query tree, named `name` (the directory name when omitted):
+
+```text
+queries  queries/tpch  TPC-H
+```
+
+Every `*.sql` file in the directory (up to 500 files of 256 KiB each) is one
+query, in natural order (`q2` before `q10`). A query is titled after its file
+name with `_` shown as a space, or by a first line `-- name: <title>`, which is
+not part of the SQL. The folder id is the directory name and a query id is
+`<folder id>-<file name without .sql>`, so a browser's saved copy of a query
+stays in its folder across restarts and a query dropped from the configuration
+disappears from the browser too.
+
+The directories are read on each page load, so adding or editing a query needs
+no restart. A browser keeps its own copy of a query once it has been shown, so
+later edits to a file reach only browsers that have not seen it yet.
 
 `--local-data` does not run queries directly. The UI shows a download action;
 pressing it downloads the parquet files from the server into browser OPFS and
