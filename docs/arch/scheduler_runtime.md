@@ -171,6 +171,10 @@ kernel when it builds and probes, and the join and aggregate kernels that take a
 precomputed hash. A selection only shrinks on the way downstream, so a row that
 is still selected always has its hash.
 
+Column values follow the same rule: what an unselected row holds in a column of
+a `TRowSet` is not that row's value, so every reader of a column checks the
+selection first.
+
 A runtime error of a row that a filter has dropped (an integer `abs` overflow, a
 value that does not fit its DECIMAL precision) does not fail the query. A
 conjunct that can fail runs only for the rows the conjuncts that cannot fail

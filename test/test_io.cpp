@@ -1965,6 +1965,18 @@ TEST(IOTest, FilteredScanProbesTheKeysOfABatchFirst) {
     EXPECT_EQ(kept, expected);
     EXPECT_EQ(filter.Batches, 3u);
     EXPECT_TRUE(filter.KeysFirst);
+
+    // Read unfiltered, the shrunk dictionary fails the scan, and the error names the file.
+    auto unfiltered = file.MakeSource(std::nullopt, TColumnNames{"p"});
+    try {
+        while (unfiltered->Next(rowSet)) {
+            NQdb::Release(&rowSet);
+        }
+        ADD_FAILURE() << "the shrunk dictionary was read";
+    } catch (const NQumir::TError& error) {
+        EXPECT_NE(std::string(error.what()).find(path + ": a dictionary index of column 'p' is out of range"),
+            std::string::npos) << error.what();
+    }
 }
 
 // A batch the filter drops in a row group of more than 2^18 rows ends inside a page: the skip
