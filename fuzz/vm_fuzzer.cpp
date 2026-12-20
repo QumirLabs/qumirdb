@@ -19,9 +19,33 @@ namespace {
 
 using namespace NQdb;
 
-// A cross product of more scans takes seconds even over five-row tables and
-// would read as a hang.
-constexpr size_t MaxScans = 6;
+// A cross product of six scans takes seconds even over five-row tables and
+// would read as a hang; five take over a second.
+constexpr size_t MaxScans = 5;
+
+// Compiling the kernels takes superlinear time in their size: grouping sets over
+// hundreds of keys need seconds and gigabytes under ASan.
+constexpr size_t MaxKernelNodes = 50'000;
+
+size_t CountNodes(const std::vector<TGeneratedKernel>& kernels) {
+    size_t count = 0;
+    std::vector<const NQumir::NAst::TExprPtr*> pending;
+    for (const auto& kernel : kernels) {
+        pending.push_back(&kernel.Ast);
+    }
+    while (!pending.empty()) {
+        const auto& node = *pending.back();
+        pending.pop_back();
+        if (!node) {
+            continue;
+        }
+        ++count;
+        for (const auto& child : node->Children()) {
+            pending.push_back(&child);
+        }
+    }
+    return count;
+}
 
 // Lowering, VM kernel compilation and a single-threaded run into a CSV sink, as
 // `qdb --sql --kernel:backend=vm --scheduler:mode=single` runs the query.
@@ -41,6 +65,9 @@ void Execute(const NCompiler::TPreparedQuery& prepared, bool explain, size_t sca
     settings.Kernel.Backend = EKernelBackend::Vm;
     auto lowered = NScheduler::LowerPlanToGraph(
         prepared.Plan, prepared.Types, settings, nullptr, prepared.Annotation);
+    if (CountNodes(lowered.Kernels) > MaxKernelNodes) {
+        return;
+    }
     FinalizeKernels(lowered.Kernels, lowered.Types, lowered.Annotation, settings.Kernel.Backend);
     const auto outputType = lowered.OutputType;
     auto output = NQumir::NAst::TMaybeType<NQumir::NAst::TStructType>(outputType);
