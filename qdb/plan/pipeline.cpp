@@ -86,8 +86,7 @@ void OptimizeOne(
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: limit moved below strip projections
     plan = ApplyTopSort(types, plan);
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: top-sort replaces limit(sort(...))
-    ApplyWindowTopK(types, plan, folder); stage("ApplyWindowTopK");
-    AnnotateTypes(types, plan, options.Annotation); // re-annotate: partial ranking windows sit below windows
+    ApplyWindowTopK(plan, folder); stage("ApplyWindowTopK");
     CoerceSetOpBranches(types, plan, options.Annotation); stage("CoerceSetOpBranches");
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: coercion added cast projections on union branches
     ApplyColumnPruning(types, plan); stage("ApplyColumnPruning");

@@ -5,12 +5,8 @@
 
 namespace NQdb {
 
-// Adds a partial top-K below a ranking window that a filter bounds by a constant
-// rank, so each lane drops the rows that cannot pass before the exchange into the
-// window.
-void ApplyWindowTopK(
-    NQumir::NAst::TTypeFactory& types,
-    const TOperatorPtr& root,
-    TConstFolder& folder);
+// Bounds a ranking window that a filter bounds by a constant rank: the window
+// keeps only the rows of the first ranks of each partition (TWindowTopK).
+void ApplyWindowTopK(const TOperatorPtr& root, TConstFolder& folder);
 
 } // namespace NQdb

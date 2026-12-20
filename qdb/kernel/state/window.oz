@@ -5,8 +5,8 @@
   ;; key range of the range scheme (TWindowRangeNode, wiki Window-parallelism).
   ;; Its words (KernelParams.Words): the sort key count K, each key's DESC flag,
   ;; each key's NULLS FIRST flag, the radix work slots per row, the bound of a
-  ;; partial window (-1 for a full one), and 1 when it reads partial carries on
-  ;; input 1 after the rows of input 0.
+  ;; window that keeps its top K (-1 for none), and 1 when it reads partial
+  ;; carries on input 1 after the rows of input 0.
   ;;
   ;; It keeps the batches of input 0 (qdb_kernel_keep) and their selected rows as
   ;; packed row ids (batch << 32 | row). After the end of its inputs one Run call
@@ -22,7 +22,7 @@
     (Capacity i64)>)
 
   ;; The state. Run (window_run): sorts the n row ids when do_sort, folds the carries and
-  ;; materializes every row into the output. Top (window_top, a partial
+  ;; materializes every row into the output. Top (window_top, a bounded
   ;; window's, else null): sorts the n row ids and keeps those ranked at most k
   ;; in front; returns their count.
   (type WindowState <struct
@@ -139,7 +139,7 @@
       (call window_add (index windows 0) input)
       (return (call qdb_kernel_need_input 0))))
 
-  ;; Keeps input and its selected rows. A partial window compacts its rows once
+  ;; Keeps input and its selected rows. A bounded window compacts its rows once
   ;; those added since the last compaction reach both 16384 rows and the rows
   ;; the last one kept, so it sorts cache-sized runs.
   (fun window_add ((var window <ref WindowState>) (var lent <ptr TRowSet>))
@@ -194,9 +194,9 @@
   ;; finishes when it has no rows.
   (fun window_output ((var window <ref WindowState>) (var output <ref TRowSet>)) -> i64
     (block
-      (var partial = (>= (field window TopK) 0))
-      ;; A partial window's rows of the last compaction are sorted already.
-      (if (&& partial (> (field window RowCount) (field window Kept)))
+      (var bounded = (>= (field window TopK) 0))
+      ;; A bounded window's rows of the last compaction are sorted already.
+      (if (&& bounded (> (field window RowCount) (field window Kept)))
         (block (call window_compact window)))
       (var n = (field window RowCount))
       (if (== n 0)
@@ -208,7 +208,7 @@
       ;; oz requires a call's result to be bound; output carries this row count.
       (var materialized = (call (field window Run)
         (field (field window Batches) Items) (field window Rows) (field window Work)
-        (field window Counts) n (field window Descs) (field window NullsFirsts) (! partial)
+        (field window Counts) n (field window Descs) (field window NullsFirsts) (! bounded)
         (field (field window Carries) Items) (field (field window Carries) Count) output))
       (call window_release window)
       (field_assign window Phase 3)

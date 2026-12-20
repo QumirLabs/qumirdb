@@ -174,7 +174,7 @@ std::vector<int32_t> WindowCarryWidths(
 // TRowId permutation by `keys` and materializes a kernel-owned TRowSet whose
 // columns are the input columns (in sorted order) followed by one computed
 // column per window function. A topFunc ("rank" or "row_number") adds the Top
-// slot window_top for a partial window.
+// slot window_top for a window that keeps its top K.
 NQumir::NAst::TExprPtr BuildWindowProgramAst(
     NKernel::TQueryModules& modules,
     const std::vector<TSortRadixKeyInput>& keys,
@@ -356,7 +356,7 @@ public:
     // Window stage kernel (kernel/state/window.oz): sorts by `keys` (partition
     // ++ order), then materializes input columns followed by one column per
     // window function. With rangeEntries the program also has the
-    // TWindowRangeDispatch entries; a topFunc makes a partial window (not both).
+    // TWindowRangeDispatch entries; a topFunc keeps the top K (not both).
     TGeneratedKernel CompileWindow(
         const std::vector<TSortRadixKeyInput>& keys,
         const NQumir::NAst::TStructType& inputType,

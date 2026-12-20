@@ -588,7 +588,7 @@ public:
         if (auto n = TMaybeOp<TWindowOperator>(op)) {
             auto window = n.Cast();
             const size_t childLanes = OutputLanes(window->Input());
-            if (childLanes == 0 || window->Partial() || KeepsInputPartitions(*window)) {
+            if (childLanes == 0 || KeepsInputPartitions(*window)) {
                 return childLanes;
             }
             if (childLanes > 1 &&
@@ -1741,7 +1741,7 @@ private:
         }
         if (auto n = TMaybeOp<TWindowOperator>(op)) {
             const auto& window = *n.Cast();
-            if (window.Partial() || KeepsInputPartitions(window)) {
+            if (KeepsInputPartitions(window)) {
                 return OutputPartitioning(window.Input());
             }
             const size_t childLanes = OutputLanes(window.Input());
@@ -1786,7 +1786,7 @@ private:
     // partition lies on one lane.
     bool KeepsInputPartitions(const TWindowOperator& window) const {
         const size_t childLanes = OutputLanes(window.Input());
-        if (window.Partial() || window.PartitionKeys().empty() || childLanes <= 1
+        if (window.PartitionKeys().empty() || childLanes <= 1
             || UsesWindowRanges(window, childLanes))
         {
             return false;
@@ -2276,15 +2276,32 @@ private:
             inputConn = &AddConn<NScheduler::TGatherConnection>(
                 lanes, 1, "blocking-input-gather");
         }
-        auto childOut = Lower(child, *inputConn, 0, lanes == 1 ? childCodes : TCodeUse{});
+        return AddBlockingStage(
+            Lower(child, *inputConn, 0, lanes == 1 ? childCodes : TCodeUse{}), *inputConn,
+            std::move(stageKind), std::move(stageGroup), execStageId, std::move(buildStage),
+            outConn, outLaneOffset, codes);
+    }
 
+    // One task of the stage over the lowered lanes childOut, which inputConn gathers.
+    template <typename TStageBuilder>
+    TLoweredOutput AddBlockingStage(
+        const TLoweredOutput& childOut,
+        NScheduler::IConnection& inputConn,
+        std::string stageKind,
+        std::string stageGroup,
+        TExecStageId execStageId,
+        TStageBuilder buildStage,
+        NScheduler::IConnection& outConn,
+        size_t outLaneOffset,
+        const TCodeUse& codes = {})
+    {
         TStageDiagnosticsScope diagnosticsScope(Diagnostics_, stageGroup);
         auto stage = buildStage(childOut.OutputType);
         const auto output = StageOutput(stage.OutputType, codes, 1, outConn, outLaneOffset);
         auto& node = AddStageNode(
-            stage, stageKind, stageKind, execStageId, *inputConn, 0, *output.Conn, output.LaneOffset);
-        for (size_t p = 0; p < lanes; ++p) {
-            Graph_.AddEdge(*childOut.Producers[p], node, *inputConn, p, 0);
+            stage, stageKind, stageKind, execStageId, inputConn, 0, *output.Conn, output.LaneOffset);
+        for (size_t p = 0; p < childOut.Producers.size(); ++p) {
+            Graph_.AddEdge(*childOut.Producers[p], node, inputConn, p, 0);
         }
         TLoweredOutput result{
             .Producers = {&node},
@@ -3604,44 +3621,33 @@ private:
         const auto execStageId = NewExecStage(
             &window, EExecPlanNodeKind::Window);
         const auto windowGroup = StageLabel("window", execStageId);
+        auto buildStage = [&, windowGroup](const NQumir::NAst::TTypePtr& childType) {
+            return BuildWindowStage(childType, window, windowGroup, execStageId);
+        };
 
-        // A partial window ranks the rows of its own lane, before any exchange;
-        // input lanes that hold whole window partitions need none either.
-        if (window.Partial() || KeepsInputPartitions(window)) {
+        // Input lanes that hold whole window partitions need no exchange.
+        if (KeepsInputPartitions(window)) {
             return LowerUnary(
-                window.Input(),
-                "window",
-                windowGroup,
-                execStageId,
-                [&, windowGroup](const NQumir::NAst::TTypePtr& childType) {
-                    return BuildWindowStage(
-                        childType, window, windowGroup, execStageId);
-                },
-                outConn,
-                outLaneOffset);
+                window.Input(), "window", windowGroup, execStageId, buildStage, outConn, outLaneOffset);
         }
-
-        if (childLanes > 1 && UsesWindowRanges(window, childLanes)) {
+        if (childLanes <= 1) {
+            return LowerBlocking(
+                window.Input(), "window", windowGroup, execStageId, buildStage, outConn, outLaneOffset);
+        }
+        if (UsesWindowRanges(window, childLanes)) {
             return LowerWindowRanges(window, childLanes, execStageId, windowGroup, outConn, outLaneOffset);
         }
-        if (childLanes <= 1 || window.PartitionKeys().empty()) {
-            return LowerBlocking(
-                window.Input(),
-                "window",
-                windowGroup,
-                execStageId,
-                [&, windowGroup](const NQumir::NAst::TTypePtr& childType) {
-                    return BuildWindowStage(
-                        childType, window, windowGroup, execStageId);
-                },
-                outConn,
-                outLaneOffset);
+        if (window.PartitionKeys().empty()) {
+            auto& gatherRef = AddConn<NScheduler::TGatherConnection>(childLanes, 1, "window-input-gather");
+            return AddBlockingStage(
+                LowerExchangedWindowInput(window, gatherRef), gatherRef,
+                "window", windowGroup, execStageId, buildStage, outConn, outLaneOffset);
         }
 
         const size_t parts = WindowPartitions(window, childLanes);
         auto& childConnRef = AddConn<NScheduler::TOneToOneConnection>(
             childLanes, childLanes, "window-shuffle-input");
-        auto childOut = Lower(window.Input(), childConnRef);
+        auto childOut = LowerExchangedWindowInput(window, childConnRef);
 
         auto childType = childOut.OutputType;
         auto* childStruct =
@@ -3687,6 +3693,36 @@ private:
         return result;
     }
 
+    // Lowers the input lanes of a window that an exchange separates from them
+    // into conn. A bounded window's lanes first keep their own top K, the
+    // partial phase, so the exchange carries only the rows that may pass.
+    TLoweredOutput LowerExchangedWindowInput(TWindowOperator& window, NScheduler::IConnection& conn)
+    {
+        if (!window.TopK()) {
+            return Lower(window.Input(), conn);
+        }
+        // Ranking functions ignore the frame.
+        auto partial = NQumir::MakeIntrusive<TWindowOperator>(
+            *Types_, window.Input(), window.PartitionKeys(), window.OrderKeys(), std::nullopt,
+            std::vector<TWindowFunc>{});
+        partial->MutableTopK() = window.TopK();
+        const auto stageId = NewExecStage(partial.Get(), EExecPlanNodeKind::Window, partial);
+        const auto group = StageLabel("window-partial", stageId);
+        auto lowered = LowerUnary(
+            window.Input(),
+            "window partial",
+            group,
+            stageId,
+            [&, group](const NQumir::NAst::TTypePtr& childType) {
+                return BuildWindowStage(childType, *partial, group, stageId);
+            },
+            conn,
+            0);
+        // Lower names the rows of its connection; LowerUnary does not.
+        SetRowType(conn, lowered.OutputType);
+        return lowered;
+    }
+
     // The range scheme (wiki Window-parallelism):
     //   child[N] -> window-sample[N] -rows-> window-route[N] -> window[P]
     //   window-sample -sample-> sort[1] -broadcast-> window-route
@@ -3702,7 +3738,7 @@ private:
         const size_t ranges = WindowPartitions(window, lanes);
         auto& childConn = AddConn<NScheduler::TOneToOneConnection>(
             lanes, lanes, "window-sample-input");
-        auto childOut = Lower(window.Input(), childConn);
+        auto childOut = LowerExchangedWindowInput(window, childConn);
         const auto childType = childOut.OutputType;
 
         TWindowPlanData plan;

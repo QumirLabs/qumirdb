@@ -1025,6 +1025,50 @@ TEST(ExecPlanBuilder, RangeWindowGraphRunsFromItsSerializedSpec) {
     EXPECT_EQ(ranges, hash);
 }
 
+// A bounded window gets a partial phase, one window task per input lane, only
+// before an exchange: none on one lane or on lanes that hold whole partitions (#1181).
+TEST(ExecPlanBuilder, BoundedWindowKeepsItsTopKPerLaneOnlyBeforeAnExchange) {
+    const std::string partitioned =
+        "SELECT id, r FROM (SELECT id, rank() OVER (PARTITION BY id % 4 ORDER BY id DESC) AS r FROM t) x "
+        "WHERE r <= 2";
+    const std::string global =
+        "SELECT id, r FROM (SELECT id, rank() OVER (ORDER BY id DESC) AS r FROM t) x WHERE r <= 2";
+    const std::string afterSum =
+        "SELECT id, s, r FROM (SELECT id, sum(id) OVER (PARTITION BY id % 4) AS s, "
+        "rank() OVER (PARTITION BY id % 4 ORDER BY id DESC) AS r FROM t) x WHERE r <= 2";
+    const std::vector<std::string> partitionedRows{
+        "248,2", "249,2", "250,2", "251,2", "252,1", "253,1", "254,1", "255,1", "id,r"};
+    const std::vector<std::string> globalRows{"254,2", "255,1", "id,r"};
+    const auto hash = WindowRangeSettings(NScheduler::EWindowRangeMode::Off);
+    const auto ranges = WindowRangeSettings(NScheduler::EWindowRangeMode::On);
+    struct TCase {
+        std::string Name;
+        const std::string& Sql;
+        NScheduler::TSettings Settings;
+        // TWindowNode tasks; MultiSettings has 4 scan lanes and 2 window partitions.
+        size_t Windows;
+        std::vector<std::string> Rows;
+    };
+    const std::vector<TCase> cases{
+        {"one lane", partitioned, SingleSettings(), 1, partitionedRows},
+        {"hash shuffle", partitioned, hash, 4 + 2, partitionedRows},
+        // The key ranges run as TWindowRangeNode.
+        {"range route", partitioned, ranges, 4, partitionedRows},
+        {"gather", global, hash, 4 + 1, globalRows},
+        // The sum window shuffles into 2 partitions; the rank window runs on their lanes.
+        {"lanes of the sum window", afterSum, hash, 2 + 2,
+            {"248,8064,2", "249,8128,2", "250,8192,2", "251,8256,2", "252,8064,1", "253,8128,1", "254,8192,1",
+                "255,8256,1", "id,s,r"}},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.Name);
+        const auto rows = ExpectQueryFromSpec(c.Sql, c.Settings, false, [&](const NScheduler::TGraphSpec& spec) {
+            EXPECT_EQ(CountNodes<NScheduler::TWindowNode>(spec), c.Windows);
+        });
+        EXPECT_EQ(rows, c.Rows);
+    }
+}
+
 TWindowOperator* FindWindow(const TOperatorPtr& node) {
     if (auto window = TMaybeOp<TWindowOperator>(node)) {
         return window.Cast().Get();

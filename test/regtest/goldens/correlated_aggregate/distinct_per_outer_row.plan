@@ -17,11 +17,10 @@ project (a, c, k, found, next_k)
    │                 └─ source v AS v_1 row-groups (! (call qdb_is_null |v_1.a|)) use-filter 2 keys=[v_1.a]
    └─ project (__corr_2_0__, __scalar_2__)
       └─ filter (<= __row_number_0 2)
-         └─ window partition=[__corr_2_0__] fns=[__row_number_0=row_number]
-            └─ window partial row_number top=2 partition=[__corr_2_0__]
-               └─ project (__corr_2_0__, col1)
-                  └─ aggregate keys=[__corr_2_0__, col1]
-                     └─ project (__corr_2_0__, col1)
-                        └─ aggregate keys=[v_2.a]
-                           └─ filter (! (call qdb_is_null |v_2.a|))
-                              └─ source v AS v_2 row-groups (! (call qdb_is_null |v_2.a|))
+         └─ window row_number top=2 partition=[__corr_2_0__] fns=[__row_number_0=row_number]
+            └─ project (__corr_2_0__, col1)
+               └─ aggregate keys=[__corr_2_0__, col1]
+                  └─ project (__corr_2_0__, col1)
+                     └─ aggregate keys=[v_2.a]
+                        └─ filter (! (call qdb_is_null |v_2.a|))
+                           └─ source v AS v_2 row-groups (! (call qdb_is_null |v_2.a|))

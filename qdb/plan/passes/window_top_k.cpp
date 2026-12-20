@@ -67,21 +67,15 @@ std::optional<int64_t> RankBound(
     return strict ? value - 1 : value;
 }
 
-// A plan optimized before (a sexpr query pasted from EXPLAIN) already has one.
-bool HasPartialTopK(const TWindowOperator& window) {
-    auto maybePartial = TMaybeOp<TWindowOperator>(window.Input());
-    return maybePartial && maybePartial.Cast()->Partial();
-}
-
 void Rewrite(
-    TTypeFactory& types,
     TFilterOperator& filter,
     TWindowOperator& window,
     TConstFolder& folder)
 {
-    // Any other function (sum, max, ...) reads rows the partial window drops.
+    // Any other function (sum, max, ...) reads rows the bound drops. A plan
+    // optimized before (a sexpr query pasted from EXPLAIN) is bounded already.
     const auto& functions = window.Functions();
-    if (window.Partial() || HasPartialTopK(window)
+    if (window.TopK()
         || !std::ranges::all_of(functions, [](const TWindowFunc& func) {
             return IsRankingWindowFunction(func.Func);
         }))
@@ -107,29 +101,18 @@ void Rewrite(
             }
         }
     }
-    if (!top) {
-        return;
-    }
-    // Ranking functions ignore the frame.
-    auto partial = NQumir::MakeIntrusive<TWindowOperator>(
-        types, window.Input(), window.PartitionKeys(), window.OrderKeys(), std::nullopt,
-        std::vector<TWindowFunc>{});
-    partial->MutableTopK() = std::move(top);
-    window.MutableInput() = std::move(partial);
+    window.MutableTopK() = std::move(top);
 }
 
 } // namespace
 
-void ApplyWindowTopK(
-    TTypeFactory& types,
-    const TOperatorPtr& root,
-    TConstFolder& folder)
+void ApplyWindowTopK(const TOperatorPtr& root, TConstFolder& folder)
 {
     if (!root) {
         return;
     }
     for (const auto& input : root->Inputs()) {
-        ApplyWindowTopK(types, input, folder);
+        ApplyWindowTopK(input, folder);
     }
     auto maybeFilter = TMaybeOp<TFilterOperator>(root);
     if (!maybeFilter) {
@@ -141,7 +124,7 @@ void ApplyWindowTopK(
         return;
     }
     auto window = maybeWindow.Cast();
-    Rewrite(types, *filter, *window, folder);
+    Rewrite(*filter, *window, folder);
 }
 
 } // namespace NQdb

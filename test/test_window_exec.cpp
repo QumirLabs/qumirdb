@@ -35,6 +35,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -1070,11 +1071,12 @@ TEST(WindowExec, RankI64WithoutPartition) {
     EXPECT_FALSE(runtime->Next(second));
 }
 
-// A partial window keeps the rows ranked at most K per partition. Batches
-// larger than its 16384-row chunk compact while rows arrive, in the middle of a batch;
-// one row per partition stops the compactions, which then keep everything. The
-// order key is nullable: the first rows are NULL, which rank first (DESC).
-TEST(WindowExec, PartialRankKeepsTopKAcrossCompactions) {
+// A bounded window keeps the rows ranked at most K per partition and ranks them
+// as over all rows. Batches larger than its 16384-row chunk compact while rows
+// arrive, in the middle of a batch; one row per partition stops the compactions,
+// which then keep everything. The order key is nullable: the first rows are
+// NULL, which rank first (DESC).
+TEST(WindowExec, BoundedRankKeepsTopKAcrossCompactions) {
     constexpr int64_t K = 5;
     // kernel/state/window.oz compacts every 16384 rows.
     constexpr int64_t Rows = 3 * 16384 + 1000;
@@ -1117,31 +1119,32 @@ TEST(WindowExec, PartialRankKeepsTopKAcrossCompactions) {
                 .RefCount = 1,
             });
         }
-        std::multiset<std::pair<int64_t, int64_t>> expected;
+        std::multiset<std::tuple<int64_t, int64_t, int64_t>> expected;
         for (auto& [k, orders] : byPartition) {
             std::ranges::sort(orders, std::greater{});
             for (size_t pos = 0; pos < orders.size(); ++pos) {
                 const auto first = std::ranges::find(orders, orders[pos]) - orders.begin();
                 if (first < K) {
-                    expected.emplace(k, orders[pos]);
+                    expected.emplace(k, orders[pos], first + 1);
                 }
             }
         }
         auto i64 = TestTypes().MakeInteger();
         TMockSource source({"k", "o"}, std::move(batches), {i64, MakeNullableType(TestTypes(), i64)});
         auto root = ParsePlan(
-            "(rel window (rel source \"data.parquet\") (partial rank " + std::to_string(K) + ") "
-            "(partition k) (order (o desc nulls-default)))",
+            "(rel window (rel source \"data.parquet\") (top rank " + std::to_string(K) + ") "
+            "(partition k) (order (o desc nulls-default)) (fn r rank))",
             source);
         auto runtime = RunPlan(root);
-        std::multiset<std::pair<int64_t, int64_t>> kept;
+        std::multiset<std::tuple<int64_t, int64_t, int64_t>> kept;
         TRowSet result{};
         while (runtime->Next(result)) {
-            ASSERT_EQ(result.ColumnCount, 2);
+            ASSERT_EQ(result.ColumnCount, 3);
             const auto* keys = reinterpret_cast<const int64_t*>(result.Columns[0].Data);
             const auto* orders = reinterpret_cast<const int64_t*>(result.Columns[1].Data);
+            const auto* ranks = reinterpret_cast<const int64_t*>(result.Columns[2].Data);
             for (int64_t row = 0; row < result.RowCount; ++row) {
-                kept.emplace(keys[row], IsValid(result.Columns[1], row) ? orders[row] : Null);
+                kept.emplace(keys[row], IsValid(result.Columns[1], row) ? orders[row] : Null, ranks[row]);
             }
             Release(&result);
         }
