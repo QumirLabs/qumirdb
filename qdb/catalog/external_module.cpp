@@ -18,6 +18,7 @@
 #include <qumir/semantics/name_resolution/name_resolver.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -203,6 +204,15 @@ std::string RustCrateName(std::string_view moduleName) {
     return result;
 }
 
+// One release profile for native and browser modules: integer overflow wraps
+// on every target. The panic strategy follows the target's std runtime.
+constexpr std::array<std::string_view, 8> RustCodegenFlags{
+    "-C", "opt-level=2",
+    "-C", "debug-assertions=off",
+    "-C", "overflow-checks=off",
+    "-C", "codegen-units=1",
+};
+
 std::string RustModuleCacheKey(
     const std::string& moduleName,
     const std::string& source,
@@ -214,7 +224,7 @@ std::string RustModuleCacheKey(
         input.append(value);
         input.push_back('\0');
     };
-    add("qdb-rust-module-v1");
+    add("qdb-rust-module-v2");
     add(moduleName);
     add(source);
     add(target);
@@ -353,9 +363,7 @@ path = "module.rs"
 crate-type = ["rlib"]
 
 [profile.release]
-opt-level = 2
 panic = "abort"
-codegen-units = 1
 )";
         if (!cacheDir.empty()) {
             auto written = WriteFileAtomically(
@@ -379,7 +387,6 @@ codegen-units = 1
             "-Z", "build-std=std,panic_abort",
             "--",
             "--emit=llvm-bc=" + outputPath.string(),
-            "-C", "codegen-units=1",
         };
     } else {
         args = {
@@ -396,6 +403,7 @@ codegen-units = 1
             args.push_back(target);
         }
     }
+    args.insert(args.end(), RustCodegenFlags.begin(), RustCodegenFlags.end());
     std::vector<char*> argv;
     argv.reserve(args.size() + 1);
     for (auto& arg : args) {
