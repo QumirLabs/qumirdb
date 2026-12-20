@@ -423,6 +423,9 @@ panic = "abort"
         }
         if (wasm64) {
             ::setenv("RUSTC_BOOTSTRAP", "1", 1);
+            // Cargo prefers CARGO_ENCODED_RUSTFLAGS to RUSTFLAGS and appends it
+            // after RustCodegenFlags; drop it so the environment cannot change them.
+            ::unsetenv("CARGO_ENCODED_RUSTFLAGS");
             ::setenv("RUSTFLAGS", "-C panic=abort", 1);
         }
         ::execvp(argv[0], argv.data());
