@@ -154,7 +154,7 @@ Answers were compared with DuckDB 2.0.1 on the same Parquet and the same query t
 
 ## Distributed runs (4 nodes)
 
-Distributed runs on a 4-node cluster were made on 2026-12-19 at scales 10 and
+Distributed runs on a 4-node cluster were made on 2026-12-20 at scales 10 and
 100. They are separate from the single-machine results above and are not
 included in the benchmark index summary. ClickHouse was not rerun: its columns
 come from the 2026-11-14/15 run with ClickHouse 26.8.37 (the LTS series), and
@@ -170,8 +170,8 @@ the ratios are recomputed from the new qdb values.
   32 MiB L3; no AVX-512. Ubuntu 26.04.1 LTS, kernel 7.0.0-44-generic.
 - **Data:** TPC-H Parquet with decimals stored as INT64 (the decimal datasets),
   a full copy on every node.
-- **qdb:** `qdbd` from master `00539211`, Debian packages 0.6.0-65 from
-  Actions run 50535298934, one 4-node cluster, network poller epoll
+- **qdb:** `qdbd` from master `78b25a3e`, Debian packages 0.6.0-66 from
+  Actions run 50622819455, one 4-node cluster, network poller epoll
   (`--net:poller=epoll`), four actor threads
   (`--actors:threads=4`), extent memory allocator
   (`--memory:allocator=extent`). Queries are the `benchmark/tpch` templates
@@ -191,8 +191,9 @@ the ratios are recomputed from the new qdb values.
     so q2, q4, q17, q20, q21 and q22 (marked \*) are decorrelated rewrites
     for ClickHouse only.
 - **Measurement:** execution time only: qdb `X-Qdb-Execute-Seconds`,
-  ClickHouse `clickhouse-client --time`. Each query is the best of 3 hot runs
-  after 1 cold run; the page cache is dropped before each query's cold run.
+  ClickHouse `clickhouse-client --time`. Each query value is the mean of two
+  passes, each the best of 3 hot runs after 1 cold run; the page cache is
+  dropped before each query's cold run.
   Loading into MergeTree, planning, JIT compilation and wall time are
   excluded. Totals are the sums of the per-query values. Ratios use the
   rounded values shown.
@@ -205,29 +206,29 @@ table. Peak `qdbd` RSS per node: 0.6-0.7 GiB.
 
 | Query | qdb (s) | ClickHouse (s) | qdb ÷ ClickHouse |
 | --- | --- | --- | --- |
-| q1 | 0.487 | 0.335 | 1.45× |
-| q2\* | 0.151 | 0.421 | 0.36× |
-| q3 | 0.456 | 4.601 | 0.10× |
-| q4\* | 0.259 | 0.521 | 0.50× |
-| q5 | 0.452 | 1.657 | 0.27× |
-| q6 | 0.211 | 0.143 | 1.48× |
-| q7 | 0.473 | 0.973 | 0.49× |
-| q8 | 0.443 | 1.235 | 0.36× |
-| q9 | 0.882 | 23.279 | 0.04× |
-| q10 | 0.741 | 1.554 | 0.48× |
-| q11 | 0.103† | 0.175 | 0.59× |
-| q12 | 0.333 | 0.180 | 1.85× |
-| q13 | 0.582 | 1.363 | 0.43× |
-| q14 | 0.331 | 0.168 | 1.97× |
-| q15 | 0.275 | 0.424 | 0.65× |
-| q16 | 0.195 | 0.277 | 0.70× |
-| q17\* | 0.405‡ | 0.933 | 0.43× |
-| q18 | 0.644 | 4.489 | 0.14× |
-| q19 | 0.346 | 0.341 | 1.01× |
-| q20\* | 0.285 | 0.431 | 0.66× |
-| q21\* | 0.639 | 2.382 | 0.27× |
-| q22\* | 0.207 | 0.226 | 0.92× |
-| **total** | **8.90** | **46.11** | **0.19×** |
+| q1 | 0.419 | 0.335 | 1.25× |
+| q2\* | 0.127 | 0.421 | 0.30× |
+| q3 | 0.440 | 4.601 | 0.10× |
+| q4\* | 0.236 | 0.521 | 0.45× |
+| q5 | 0.415 | 1.657 | 0.25× |
+| q6 | 0.176 | 0.143 | 1.23× |
+| q7 | 0.422 | 0.973 | 0.43× |
+| q8 | 0.416 | 1.235 | 0.34× |
+| q9 | 0.841 | 23.279 | 0.04× |
+| q10 | 0.668 | 1.554 | 0.43× |
+| q11 | 0.069† | 0.175 | 0.39× |
+| q12 | 0.269 | 0.180 | 1.49× |
+| q13 | 0.618 | 1.363 | 0.45× |
+| q14 | 0.287 | 0.168 | 1.71× |
+| q15 | 0.246 | 0.424 | 0.58× |
+| q16 | 0.155 | 0.277 | 0.56× |
+| q17\* | 0.305‡ | 0.933 | 0.33× |
+| q18 | 0.540 | 4.489 | 0.12× |
+| q19 | 0.311 | 0.341 | 0.91× |
+| q20\* | 0.235 | 0.431 | 0.55× |
+| q21\* | 0.602 | 2.382 | 0.25× |
+| q22\* | 0.167 | 0.226 | 0.74× |
+| **total** | **7.96** | **46.11** | **0.17×** |
 
 \* Decorrelated rewrite for ClickHouse; qdb runs the original SQL.
 
@@ -240,46 +241,50 @@ truncation #623).
 ### Scale 100
 
 The qdb answers were compared with an earlier qdb run on the same data (no
-DuckDB check at scale 100): all equal, except q11 (‡). Peak memory: `qdbd`
-4.6-4.9 GiB RSS per node, `clickhouse-server` 5.8-6.3 GB RSS per node.
+DuckDB check at scale 100): all equal, except q11 (‡), and q3 and q18, which
+need review (§). Peak memory: `qdbd` 4.5-4.9 GiB RSS per node,
+`clickhouse-server` 5.8-6.3 GB RSS per node.
 Loading into MergeTree took 282 s, plus 80 s for `OPTIMIZE TABLE ... FINAL`;
 both are excluded from the times.
 
 | Query | qdb (s) | ClickHouse (s) | qdb ÷ ClickHouse |
 | --- | --- | --- | --- |
-| q1 | 4.513 | 3.234 | 1.40× |
-| q2\* | 1.305 | 5.110 | 0.26× |
-| q3 | 4.810 | 67.810 | 0.07× |
-| q4\* | 2.612 | 7.908 | 0.33× |
-| q5 | 4.722 | 16.768 | 0.28× |
-| q6 | 1.854 | 1.406 | 1.32× |
-| q7 | 5.086 | 29.908 | 0.17× |
-| q8 | 4.560 | 13.575 | 0.34× |
-| q9 | 9.992 | `MEMORY_LIMIT_EXCEEDED`† | — |
-| q10 | 6.187 | 55.289 | 0.11× |
-| q11 | 0.809‡ | 2.004 | 0.40× |
-| q12 | 2.465 | 2.072 | 1.19× |
-| q13 | 4.914 | 46.637 | 0.11× |
-| q14 | 2.699 | 1.872 | 1.44× |
-| q15 | 2.497 | 2.705 | 0.92× |
-| q16 | 1.505 | 3.437 | 0.44× |
-| q17\* | 3.089 | 18.793 | 0.16× |
-| q18 | 6.497 | `MEMORY_LIMIT_EXCEEDED`† | — |
-| q19 | 2.928 | 3.611 | 0.81× |
-| q20\* | 3.313 | 4.322 | 0.77× |
-| q21\* | 8.217 | 90.729 | 0.09× |
-| q22\* | 2.626 | 3.895 | 0.67× |
-| **total, 20 queries completed by both** | **70.71** | **381.08** | **0.19×** |
+| q1 | 4.129 | 3.234 | 1.28× |
+| q2\* | 1.249 | 5.110 | 0.24× |
+| q3 | 4.631§ | 67.810 | 0.07× |
+| q4\* | 2.853 | 7.908 | 0.36× |
+| q5 | 4.969 | 16.768 | 0.30× |
+| q6 | 1.733 | 1.406 | 1.23× |
+| q7 | 4.494 | 29.908 | 0.15× |
+| q8 | 4.217 | 13.575 | 0.31× |
+| q9 | 10.147 | `MEMORY_LIMIT_EXCEEDED`† | — |
+| q10 | 6.363 | 55.289 | 0.12× |
+| q11 | 0.655‡ | 2.004 | 0.33× |
+| q12 | 2.693 | 2.072 | 1.30× |
+| q13 | 5.154 | 46.637 | 0.11× |
+| q14 | 2.708 | 1.872 | 1.45× |
+| q15 | 2.466 | 2.705 | 0.91× |
+| q16 | 1.412 | 3.437 | 0.41× |
+| q17\* | 2.831 | 18.793 | 0.15× |
+| q18 | 5.957§ | `MEMORY_LIMIT_EXCEEDED`† | — |
+| q19 | 3.039 | 3.611 | 0.84× |
+| q20\* | 2.755 | 4.322 | 0.64× |
+| q21\* | 7.642 | 90.729 | 0.08× |
+| q22\* | 1.764 | 3.895 | 0.45× |
+| **total, 20 queries completed by both** | **67.76** | **381.08** | **0.18×** |
 
 \* Decorrelated rewrite for ClickHouse; qdb runs the original SQL.
 
 † ClickHouse failed with `MEMORY_LIMIT_EXCEEDED` (server limit 5.71 GiB, 90% of
 RAM). For q9 the cold run passed in 81.2 s and all 3 hot runs failed; q18
 failed in all runs. The totals cover the 20 queries both systems completed;
-qdb over all 22 queries: 87.20 s.
+qdb over all 22 queries: 83.86 s.
 
 ‡ Same rows as the earlier run; rows with equal `value` (the `ORDER BY` key)
 come in a different order.
+
+§ The query has a `LIMIT`, and the result differs from the earlier run at the
+limit boundary; ties at the boundary are not proven.
 
 ## Distributed runs, TPDE (1, 2 and 4 × CCX53)
 
