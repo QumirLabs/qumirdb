@@ -112,7 +112,8 @@
       (return #t)))
 
   ;; Stable LSD sort of ids[0, n) by keys over key_bits bits. The passes move
-  ;; the arrays back and forth; the sorted ids end in ids.
+  ;; the arrays back and forth; the sorted ids end in ids, and the sorted keys in
+  ;; keys or keys_work, which it returns.
   (fun sr_keyed_sort [Key]
        ((var keys <ptr Key>)
         (var ids <ptr i64>)
@@ -121,7 +122,7 @@
         (var counts <ptr u32>)
         (var n i64)
         (var key_bits i64)
-        (var desc bool))
+        (var desc bool)) -> <ptr Key>
     (block
       (var src_keys = keys)
       (var src_ids = ids)
@@ -145,7 +146,8 @@
           (while (< i n)
             (block
               (= ids [i] (index src_ids i))
-              (= i (+ i (: 1 i64)))))))))
+              (= i (+ i (: 1 i64)))))))
+      (return src_keys)))
 
   (fun sort_fixed_rowids [Value Key]
        ((var store <ptr TRowSet>)
@@ -590,32 +592,35 @@
       (return (- (call sr_col_offset col (+ row (: 1 i64)))
                  (call sr_col_offset col row)))))
 
-  ;; First 8 bytes as a big-endian u64; short strings are zero-padded.
-  (fun sr_make_prefix
-       ((var store <ptr TRowSet>) (var column_idx i64) (var row_id i64)) -> u64
+  ;; MSD radix over 7-byte chunks (McIlroy, Bostic, McIlroy, "Engineering Radix Sort", 1993):
+  ;; a chunk's key is its bytes, zero-padded, over the bytes left clipped to 8, so a string
+  ;; that ends in the chunk sorts first and only ties with 8 left read the next chunk.
+  (fun sr_string_key
+       ((var store <ptr TRowSet>) (var column_idx i64) (var row_id i64) (var depth i64)) -> u64
     (block
       (var col = (call sr_column store row_id column_idx))
       (var data = (cast (cast (field col Data) i64) <ptr u8>))
       (var row = (call sr_row_index row_id))
-      (var begin = (call sr_col_begin col row))
-      (var size = (call sr_col_size col row))
-      (var limit = size)
-      (if (> limit (: 8 i64))
-        (block (= limit (: 8 i64))))
-      (var prefix = (: 0 u64))
-      (var i i64)
-      (= i (: 0 i64))
+      (var begin = (+ (call sr_col_begin col row) depth))
+      (var left = (- (call sr_col_size col row) depth))
+      (var limit = left)
+      (if (> limit 7)
+        (block (= limit 7)))
+      (var key = (: 0 u64))
+      (var i = 0)
       (while (< i limit)
         (block
-          (= prefix (| (<< prefix (: 8 u64))
-                       (cast (index data (+ begin i)) u64)))
-          (= i (+ i (: 1 i64)))))
-      (= prefix (<< prefix (cast (* (: 8 i64) (- (: 8 i64) limit)) u64)))
-      (return prefix)))
+          (= key (| (<< key (: 8 u64)) (cast (index data (+ begin i)) u64)))
+          (= i (+ i 1))))
+      (= key (<< key (cast (* 8 (- 7 limit)) u64)))
+      (if (> left 8)
+        (block (= left 8)))
+      (return (| (<< key (: 8 u64)) (cast left u64)))))
 
-  ;; memcmp + length tie-break over row ids: -1 / 0 / 1.
+  ;; memcmp + length tie-break of rows a and b past their first `from` bytes, which
+  ;; are equal: -1 / 0 / 1.
   (fun sr_sort_compare
-       ((var store <ptr TRowSet>) (var column_idx i64) (var a i64) (var b i64)) -> i64
+       ((var store <ptr TRowSet>) (var column_idx i64) (var a i64) (var b i64) (var from i64)) -> i64
     (block
       (var a_col = (call sr_column store a column_idx))
       (var b_col = (call sr_column store b column_idx))
@@ -630,8 +635,7 @@
       (var limit = a_size)
       (if (< b_size limit)
         (block (= limit b_size)))
-      (var i i64)
-      (= i (: 0 i64))
+      (var i = from)
       (while (< i limit)
         (block
           (var a_byte = (cast (index a_data (+ a_begin i)) i64))
@@ -647,232 +651,124 @@
         (block (return (: 1 i64))))
       (return (: 0 i64))))
 
-  ;; True when the pair at `a` must stay before/at the pair at `b`
-  ;; (stable keep-order test over full strings).
-  (fun sr_pair_keep_order
+  ;; Stable insertion sort of ids[lo, hi) by their strings past `from` equal bytes.
+  (fun sr_string_insertion
        ((var store <ptr TRowSet>)
         (var column_idx i64)
-        (var pairs <ptr u64>)
-        (var a i64)
-        (var b i64)
-        (var desc bool)) -> bool
-    (block
-      (var row_a = (cast (index pairs (+ (* a (: 2 i64)) (: 1 i64))) i64))
-      (var row_b = (cast (index pairs (+ (* b (: 2 i64)) (: 1 i64))) i64))
-      (var cmp = (call sr_sort_compare store column_idx row_a row_b))
-      (if desc
-        (block (return (>= cmp (: 0 i64)))))
-      (return (<= cmp (: 0 i64)))))
-
-  ;; One stable counting pass over prefix byte `digit` (bits), from pairs into
-  ;; work.
-  (fun sr_pair_count_pass
-       ((var pairs <ptr u64>)
-        (var work <ptr u64>)
-        (var counts <ptr u32>)
-        (var n i64)
-        (var digit i64)
-        (var desc bool))
-    (block
-      (var i i64)
-      (= i (: 0 i64))
-      (while (< i (: 256 i64))
-        (block
-          (= counts [i] (: 0 u32))
-          (= i (+ i (: 1 i64)))))
-
-      (= i (: 0 i64))
-      (while (< i n)
-        (block
-          (var bucket = (cast (& (>> (index pairs (* i (: 2 i64)))
-                                     (cast digit u64))
-                                 (: 255 u64)) i64))
-          (if desc
-            (block (= bucket (- (: 255 i64) bucket))))
-          (= counts [bucket] (+ (index counts bucket) (: 1 u32)))
-          (= i (+ i (: 1 i64)))))
-
-      (= i (: 1 i64))
-      (while (< i (: 256 i64))
-        (block
-          (= counts [i] (+ (index counts i) (index counts (- i (: 1 i64)))))
-          (= i (+ i (: 1 i64)))))
-
-      (= i n)
-      (while (> i (: 0 i64))
-        (block
-          (= i (- i (: 1 i64)))
-          (var bucket = (cast (& (>> (index pairs (* i (: 2 i64)))
-                                     (cast digit u64))
-                                 (: 255 u64)) i64))
-          (if desc
-            (block (= bucket (- (: 255 i64) bucket))))
-          (var place = (cast (- (index counts bucket) (: 1 u32)) i64))
-          (= work [(* place (: 2 i64))] (index pairs (* i (: 2 i64))))
-          (= work [(+ (* place (: 2 i64)) (: 1 i64))]
-             (index pairs (+ (* i (: 2 i64)) (: 1 i64))))
-          (= counts [bucket] (cast place u32))))))
-
-  ;; True when the row at pair position `j` must move past `key_row`.
-  (fun sr_pair_shifts
-       ((var store <ptr TRowSet>)
-        (var column_idx i64)
-        (var pairs <ptr u64>)
-        (var j i64)
-        (var key_row i64)
-        (var desc bool)) -> bool
-    (block
-      (var j_row = (cast (index pairs (+ (* j (: 2 i64)) (: 1 i64))) i64))
-      (var cmp = (call sr_sort_compare store column_idx j_row key_row))
-      (if desc
-        (block (return (< cmp (: 0 i64)))))
-      (return (> cmp (: 0 i64)))))
-
-  ;; Stable insertion sort of pairs[lo, hi) by full string compare.
-  (fun sr_pair_insertion
-       ((var store <ptr TRowSet>)
-        (var column_idx i64)
-        (var pairs <ptr u64>)
+        (var ids <ptr i64>)
         (var lo i64)
         (var hi i64)
+        (var from i64)
         (var desc bool))
     (block
-      (var i = (+ lo (: 1 i64)))
+      (var i = (+ lo 1))
       (while (< i hi)
         (block
-          (var key_prefix = (index pairs (* i (: 2 i64))))
-          (var key_row = (index pairs (+ (* i (: 2 i64)) (: 1 i64))))
-          (var j = (- i (: 1 i64)))
+          (var row = (index ids i))
+          (var j = (- i 1))
           (var moving = #t)
           (while (&& (>= j lo) moving)
             (block
-              (if (call sr_pair_shifts store column_idx
-                    pairs j (cast key_row i64) desc)
+              (var cmp = (call sr_sort_compare store column_idx (index ids j) row from))
+              (if desc
+                (block (= cmp (- 0 cmp))))
+              (if (> cmp 0)
                 (block
-                  (= pairs [(* (+ j (: 1 i64)) (: 2 i64))]
-                     (index pairs (* j (: 2 i64))))
-                  (= pairs [(+ (* (+ j (: 1 i64)) (: 2 i64)) (: 1 i64))]
-                     (index pairs (+ (* j (: 2 i64)) (: 1 i64))))
-                  (= j (- j (: 1 i64))))
-                (block
-                  (= moving #f)))))
-          (= pairs [(* (+ j (: 1 i64)) (: 2 i64))] key_prefix)
-          (= pairs [(+ (* (+ j (: 1 i64)) (: 2 i64)) (: 1 i64))] key_row)
-          (= i (+ i (: 1 i64)))))))
+                  (= ids [(+ j 1)] (index ids j))
+                  (= j (- j 1)))
+                (block (= moving #f)))))
+          (= ids [(+ j 1)] row)
+          (= i (+ i 1))))))
 
-  ;; Stable bottom-up merge sort of pairs[lo, hi); `work` holds pairs too.
-  (fun sr_pair_merge_range
+  ;; Sorts ids[lo, hi) by their chunk keys at `depth` in keys[lo, hi), then each tie with
+  ;; 8 bytes left: a short one at once, a longer one later from the stack (lo, hi, depth).
+  ;; Returns the new stack top.
+  (fun sr_string_sort_range
        ((var store <ptr TRowSet>)
         (var column_idx i64)
-        (var pairs <ptr u64>)
-        (var work <ptr u64>)
+        (var ids <ptr i64>)
+        (var keys <ptr u64>)
+        (var keys_work <ptr u64>)
+        (var ids_work <ptr i64>)
+        (var stack <ptr i64>)
+        (var top i64)
+        (var counts <ptr u32>)
         (var lo i64)
         (var hi i64)
+        (var depth i64)
+        (var desc bool)) -> i64
+    (block
+      (var n = (- hi lo))
+      (var at = (* lo 8))
+      (var sorted = (call sr_keyed_sort
+        (cast (+ (cast keys i64) at) <ptr u64>)
+        (cast (+ (cast ids i64) at) <ptr i64>)
+        (cast (+ (cast keys_work i64) at) <ptr u64>)
+        (cast (+ (cast ids_work i64) at) <ptr i64>)
+        counts n 64 desc))
+      (var next = (+ depth 7))
+      (var a = 0)
+      (while (< a n)
+        (block
+          (var key = (index sorted a))
+          (var b = (+ a 1))
+          (while (&& (< b n) (== (index sorted b) key))
+            (block (= b (+ b 1))))
+          (if (&& (== (& key (: 255 u64)) (: 8 u64)) (> (- b a) 1))
+            (block
+              ;; McIlroy et al. 1993, section 3: cutoffs of 10 to 50 work well, the value is not
+              ;; critical. 32 is not tuned; it also bounds the stack in sr_string_sort.
+              (if (<= (- b a) 32)
+                (block
+                  (call sr_string_insertion store column_idx ids (+ lo a) (+ lo b) next desc))
+                (block
+                  (= stack [top] (+ lo a))
+                  (= stack [(+ top 1)] (+ lo b))
+                  (= stack [(+ top 2)] next)
+                  (= top (+ top 3))))))
+          (= a b)))
+      (return top)))
+
+  ;; Stable sort of ids[0, n) with their first chunk keys in work[0, n). work has stride
+  ;; slots each for the keys, their scatter copy, the scattered ids and the stack, whose
+  ;; runs are disjoint and longer than 32, so it never holds more than stride / 11 slots.
+  (fun sr_string_sort
+       ((var store <ptr TRowSet>)
+        (var column_idx i64)
+        (var ids <ptr i64>)
+        (var work <ptr u64>)
+        (var stride i64)
+        (var counts <ptr u32>)
+        (var n i64)
         (var desc bool))
     (block
-      (if (<= (- hi lo) (: 32 i64))
+      ;; The same insertion cutoff as in sr_string_sort_range.
+      (if (<= n 32)
         (block
-          (call sr_pair_insertion store column_idx pairs lo hi desc)
+          (call sr_string_insertion store column_idx ids 0 n 0 desc)
           (return)))
-
-      (var block_lo = lo)
-      (while (< block_lo hi)
+      (var keys = work)
+      (var keys_work = (cast (+ (cast work i64) (* stride 8)) <ptr u64>))
+      (var ids_work = (cast (+ (cast work i64) (* stride 16)) <ptr i64>))
+      (var stack = (cast (+ (cast work i64) (* stride 24)) <ptr i64>))
+      (var top = (call sr_string_sort_range store column_idx ids keys keys_work ids_work
+        stack 0 counts 0 n 0 desc))
+      (while (> top 0)
         (block
-          (var block_hi = (+ block_lo (: 32 i64)))
-          (if (> block_hi hi)
-            (block (= block_hi hi)))
-          (call sr_pair_insertion store column_idx pairs block_lo block_hi desc)
-          (= block_lo block_hi)))
-
-      (var width = (: 32 i64))
-      (while (< width (- hi lo))
-        (block
-          (var left = lo)
-          (while (< left hi)
+          (= top (- top 3))
+          (var lo = (index stack top))
+          (var hi = (index stack (+ top 1)))
+          (var depth = (index stack (+ top 2)))
+          (var i = lo)
+          (while (< i hi)
             (block
-              (var mid = (+ left width))
-              (var right = (+ mid width))
-              (if (> mid hi)
-                (block (= mid hi)))
-              (if (> right hi)
-                (block (= right hi)))
-              (var i = left)
-              (var j = mid)
-              (var k = left)
-              (while (&& (< i mid) (< j right))
-                (block
-                  (if (call sr_pair_keep_order store column_idx pairs i j desc)
-                    (block
-                      (= work [(* k (: 2 i64))] (index pairs (* i (: 2 i64))))
-                      (= work [(+ (* k (: 2 i64)) (: 1 i64))]
-                         (index pairs (+ (* i (: 2 i64)) (: 1 i64))))
-                      (= i (+ i (: 1 i64))))
-                    (block
-                      (= work [(* k (: 2 i64))] (index pairs (* j (: 2 i64))))
-                      (= work [(+ (* k (: 2 i64)) (: 1 i64))]
-                         (index pairs (+ (* j (: 2 i64)) (: 1 i64))))
-                      (= j (+ j (: 1 i64)))))
-                  (= k (+ k (: 1 i64)))))
-              (while (< i mid)
-                (block
-                  (= work [(* k (: 2 i64))] (index pairs (* i (: 2 i64))))
-                  (= work [(+ (* k (: 2 i64)) (: 1 i64))]
-                     (index pairs (+ (* i (: 2 i64)) (: 1 i64))))
-                  (= i (+ i (: 1 i64)))
-                  (= k (+ k (: 1 i64)))))
-              (while (< j right)
-                (block
-                  (= work [(* k (: 2 i64))] (index pairs (* j (: 2 i64))))
-                  (= work [(+ (* k (: 2 i64)) (: 1 i64))]
-                     (index pairs (+ (* j (: 2 i64)) (: 1 i64))))
-                  (= j (+ j (: 1 i64)))
-                  (= k (+ k (: 1 i64)))))
-              (var copy = (* left (: 2 i64)))
-              (while (< copy (* right (: 2 i64)))
-                (block
-                  (= pairs [copy] (index work copy))
-                  (= copy (+ copy (: 1 i64)))))
-              (= left (+ left (* width (: 2 i64))))))
-          (= width (* width (: 2 i64)))))))
+              (= keys [i] (call sr_string_key store column_idx (index ids i) depth))
+              (= i (+ i 1))))
+          (= top (call sr_string_sort_range store column_idx ids keys keys_work ids_work
+            stack top counts lo hi depth desc))))))
 
-  ;; Tie-break every run of equal prefixes in pairs[lo, hi).
-  (fun sr_pair_tiebreak_runs
-       ((var store <ptr TRowSet>)
-        (var column_idx i64)
-        (var pairs <ptr u64>)
-        (var work <ptr u64>)
-        (var lo i64)
-        (var hi i64)
-        (var desc bool))
-    (block
-      (var run_start = lo)
-      (var i = (+ lo (: 1 i64)))
-      (while (<= i hi)
-        (block
-          (var boundary = (== i hi))
-          (if (! boundary)
-            (block
-              (= boundary (!= (index pairs (* run_start (: 2 i64)))
-                              (index pairs (* i (: 2 i64)))))))
-          (if boundary
-            (block
-              (if (> (- i run_start) (: 1 i64))
-                (block
-                  (call sr_pair_merge_range store column_idx
-                    pairs work run_start i desc)))
-              (= run_start i)))
-          (= i (+ i (: 1 i64)))))))
-
-  (fun sr_pairs_to_row_ids ((var pairs <ptr u64>) (var row_ids <ptr i64>) (var n i64))
-    (block
-      (var i = (: 0 i64))
-      (while (< i n)
-        (block
-          (= row_ids [i] (cast (index pairs (+ (* i (: 2 i64)) (: 1 i64))) i64))
-          (= i (+ i (: 1 i64)))))))
-
-  ;; Entry: stable sort of row_ids[0, n) by one string column. `work` must hold
-  ;; two pair arrays: 32 * n bytes.
+  ;; Entry: stable sort of row_ids[0, n) by one string column. `work` must hold 32 * n
+  ;; bytes.
   (fun sort_string_rowids
        ((var store <ptr TRowSet>)
         (var column_idx i64)
@@ -882,106 +778,15 @@
         (var n i64)
         (var desc bool))
     (block
-      (var pairs = work)
-      (var pair_work = (cast (+ (cast pairs i64) (* n (: 16 i64))) <ptr u64>))
-
-      (var i i64)
-      (= i (: 0 i64))
+      (var i = 0)
       (while (< i n)
         (block
-          (var row = (index row_ids i))
-          (= pairs [(* i (: 2 i64))]
-             (call sr_make_prefix store column_idx row))
-          (= pairs [(+ (* i (: 2 i64)) (: 1 i64))] (cast row u64))
-          (= i (+ i (: 1 i64)))))
+          (= work [i] (call sr_string_key store column_idx (index row_ids i) 0))
+          (= i (+ i 1))))
+      (call sr_string_sort store column_idx row_ids work n counts n desc)))
 
-      ;; Two passes per step move the pairs to pair_work and back.
-      (var digit = (: 0 i64))
-      (while (< digit (: 64 i64))
-        (block
-          (call sr_pair_count_pass pairs pair_work counts n digit desc)
-          (call sr_pair_count_pass pair_work pairs counts n (+ digit (: 8 i64)) desc)
-          (= digit (+ digit (: 16 i64)))))
-
-      (call sr_pair_tiebreak_runs store column_idx
-        pairs pair_work (: 0 i64) n desc)
-
-      (call sr_pairs_to_row_ids pairs row_ids n)))
-
-  ;; Nullable stable counting pass from pairs into work: bucket 0 or 256 holds
-  ;; nulls per nulls_first.
-  (fun sr_pair_count_pass_nullable
-       ((var store <ptr TRowSet>)
-        (var column_idx i64)
-        (var pairs <ptr u64>)
-        (var work <ptr u64>)
-        (var counts <ptr u32>)
-        (var n i64)
-        (var digit i64)
-        (var desc bool)
-        (var nulls_first bool))
-    (block
-      (var i i64)
-      (= i (: 0 i64))
-      (while (< i (: 257 i64))
-        (block
-          (= counts [i] (: 0 u32))
-          (= i (+ i (: 1 i64)))))
-
-      (= i (: 0 i64))
-      (while (< i n)
-        (block
-          (var row = (cast (index pairs (+ (* i (: 2 i64)) (: 1 i64))) i64))
-          (var bucket i64)
-          (if (! (call sr_row_valid store row column_idx))
-            (block
-              (if nulls_first
-                (block (= bucket (: 0 i64)))
-                (block (= bucket (: 256 i64)))))
-            (block
-              (= bucket (cast (& (>> (index pairs (* i (: 2 i64)))
-                                     (cast digit u64))
-                                 (: 255 u64)) i64))
-              (if desc
-                (block (= bucket (- (: 255 i64) bucket))))
-              (if nulls_first
-                (block (= bucket (+ bucket (: 1 i64)))))))
-          (= counts [bucket] (+ (index counts bucket) (: 1 u32)))
-          (= i (+ i (: 1 i64)))))
-
-      (= i (: 1 i64))
-      (while (< i (: 257 i64))
-        (block
-          (= counts [i] (+ (index counts i) (index counts (- i (: 1 i64)))))
-          (= i (+ i (: 1 i64)))))
-
-      (= i n)
-      (while (> i (: 0 i64))
-        (block
-          (= i (- i (: 1 i64)))
-          (var row = (cast (index pairs (+ (* i (: 2 i64)) (: 1 i64))) i64))
-          (var bucket i64)
-          (if (! (call sr_row_valid store row column_idx))
-            (block
-              (if nulls_first
-                (block (= bucket (: 0 i64)))
-                (block (= bucket (: 256 i64)))))
-            (block
-              (= bucket (cast (& (>> (index pairs (* i (: 2 i64)))
-                                     (cast digit u64))
-                                 (: 255 u64)) i64))
-              (if desc
-                (block (= bucket (- (: 255 i64) bucket))))
-              (if nulls_first
-                (block (= bucket (+ bucket (: 1 i64)))))))
-          (var place = (cast (- (index counts bucket) (: 1 u32)) i64))
-          (= work [(* place (: 2 i64))] (index pairs (* i (: 2 i64))))
-          (= work [(+ (* place (: 2 i64)) (: 1 i64))]
-             (index pairs (+ (* i (: 2 i64)) (: 1 i64))))
-          (= counts [bucket] (cast place u32))))))
-
-  ;; Nullable entry: nulls are grouped at the chosen end by the passes; the
-  ;; tie-break runs only over the contiguous valid region.
+  ;; NULL rows keep their input order at the chosen end, as in sort_fixed_rowids_nullable;
+  ;; only the valid rows are sorted.
   (fun sort_string_rowids_nullable
        ((var store <ptr TRowSet>)
         (var column_idx i64)
@@ -992,52 +797,40 @@
         (var desc bool)
         (var nulls_first bool))
     (block
-      (var pairs = work)
-      (var pair_work = (cast (+ (cast pairs i64) (* n (: 16 i64))) <ptr u64>))
-
-      (var i i64)
-      (= i (: 0 i64))
+      ;; Valid rows go to the front of ids_work, NULL rows to its back.
+      (var ids_work = (cast (+ (cast work i64) (* n 16)) <ptr i64>))
+      (var valid = 0)
+      (var nulls = 0)
+      (var i = 0)
       (while (< i n)
         (block
           (var row = (index row_ids i))
-          (var prefix = (: 0 u64))
           (if (call sr_row_valid store row column_idx)
             (block
-              (= prefix (call sr_make_prefix store column_idx row))))
-          (= pairs [(* i (: 2 i64))] prefix)
-          (= pairs [(+ (* i (: 2 i64)) (: 1 i64))] (cast row u64))
-          (= i (+ i (: 1 i64)))))
+              (= work [valid] (call sr_string_key store column_idx row 0))
+              (= ids_work [valid] row)
+              (= valid (+ valid 1)))
+            (block
+              (= nulls (+ nulls 1))
+              (= ids_work [(- n nulls)] row)))
+          (= i (+ i 1))))
 
-      ;; Two passes per step move the pairs to pair_work and back.
-      (var digit = (: 0 i64))
-      (while (< digit (: 64 i64))
+      (var valid_base = 0)
+      (var null_base = valid)
+      (if nulls_first
         (block
-          (call sr_pair_count_pass_nullable
-            store column_idx pairs pair_work counts n digit desc nulls_first)
-          (call sr_pair_count_pass_nullable
-            store column_idx pair_work pairs counts n (+ digit (: 8 i64)) desc nulls_first)
-          (= digit (+ digit (: 16 i64)))))
-
-      (var lo = (: 0 i64))
-      (var hi = n)
-      (var scanning = #t)
-      (while (&& (< lo hi) scanning)
+          (= valid_base nulls)
+          (= null_base 0)))
+      (= i 0)
+      (while (< i valid)
         (block
-          (if (! (call sr_row_valid store
-                    (cast (index pairs (+ (* lo (: 2 i64)) (: 1 i64))) i64)
-                    column_idx))
-            (block (= lo (+ lo (: 1 i64))))
-            (block (= scanning #f)))))
-      (= scanning #t)
-      (while (&& (< lo hi) scanning)
+          (= row_ids [(+ valid_base i)] (index ids_work i))
+          (= i (+ i 1))))
+      (= i 0)
+      (while (< i nulls)
         (block
-          (if (! (call sr_row_valid store
-                    (cast (index pairs (+ (* (- hi (: 1 i64)) (: 2 i64)) (: 1 i64))) i64)
-                    column_idx))
-            (block (= hi (- hi (: 1 i64))))
-            (block (= scanning #f)))))
-      (call sr_pair_tiebreak_runs store column_idx
-        pairs pair_work lo hi desc)
-
-      (call sr_pairs_to_row_ids pairs row_ids n)))
+          (= row_ids [(+ null_base i)] (index ids_work (- (- n 1) i)))
+          (= i (+ i 1))))
+      (var valid_ids = (cast (+ (cast row_ids i64) (* valid_base 8)) <ptr i64>))
+      (call sr_string_sort store column_idx valid_ids work n counts valid desc)))
 )

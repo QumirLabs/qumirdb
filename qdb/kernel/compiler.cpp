@@ -286,7 +286,9 @@ constexpr const char* CacheSchemaVersion = "v1";
 // runtime_filter.oz: one register-blocked Bloom filter; rf_exact_* and the vector probe go.
 // rf_publish folds the Bloom down to its keys (rf_bloom_fold) while it is larger than CacheWords,
 // and leaves its size in BloomWords.
-constexpr const char* KernelLibVersion = "107";
+// sort_string_rowids sorts by 7-byte chunk keys, the first chunk first; the prefix pairs and their
+// merge tie-break go, and sr_sort_compare starts past the bytes known equal.
+constexpr const char* KernelLibVersion = "108";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -417,7 +419,7 @@ TRowIdSort RowIdSortOf(const TValueType& value)
 {
     using EKind = TRowIdSort::EKind;
     if (value.Kind == EValueKind::String) {
-        // {prefix, row id} pairs and their scatter copy.
+        // Chunk keys, their scatter copy, the scattered row ids and the stack of runs.
         return {.Kind = EKind::String, .WorkSlots = 4};
     }
     if (value.Kind == EValueKind::Bool) {
@@ -1824,6 +1826,7 @@ NQumir::NAst::TExprPtr BuildWindowKeyComparatorAst(
                         Int64Literal(types, static_cast<int64_t>(key.ColumnIndex)),
                         Oz::Ident("left_row_id"),
                         Oz::Ident("right_row_id"),
+                        Int64Literal(types, 0),
                     }),
                     Int64Literal(types, 0)),
                 Oz::Block({Oz::Return(Oz::Bool(types, false))})));
