@@ -10,6 +10,7 @@
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/union.h>
 #include <qdb/plan/ops/window.h>
+#include <qdb/plan/ops/hop.h>
 
 #include <qumir/parser/ast.h>
 #include <qumir/parser/type.h>
@@ -187,6 +188,20 @@ const TStructType* QualifyColumnsImpl(NQumir::NAst::TTypeFactory& types, const T
     if (auto maybe = TMaybeOp<TLimitOperator>(op)) {
         auto limit = maybe.Cast();
         return QualifyColumnsImpl(types, limit->Input());
+    }
+
+    if (auto maybe = TMaybeOp<THopOperator>(op)) {
+        auto hop = maybe.Cast();
+        auto childSchema = QualifyColumnsImpl(types, hop->Input());
+        if (!childSchema) {
+            return nullptr;
+        }
+        hop->MutableTimeColumn() = QualifyIdent(*childSchema, hop->TimeColumn());
+        // The window columns are made here, so the parent sees them in the schema.
+        auto outFields = childSchema->Fields;
+        outFields.emplace_back(std::string(THopOperator::WindowStartColumn), nullptr);
+        outFields.emplace_back(std::string(THopOperator::WindowEndColumn), nullptr);
+        return types.MakeStruct(std::move(outFields));
     }
 
     // -- Join ----------------------------------------------------------------

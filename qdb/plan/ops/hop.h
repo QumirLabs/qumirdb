@@ -49,6 +49,7 @@ public:
     TOperatorPtr Input() const { return Input_; }
     TOperatorPtr& MutableInput() { return Input_; }
     const std::string& TimeColumn() const { return TimeColumn_; }
+    std::string& MutableTimeColumn() { return TimeColumn_; }
     uint64_t Slide() const { return Slide_; }
     uint64_t Size() const { return Size_; }
     std::optional<uint64_t> Offset() const { return Offset_; }
