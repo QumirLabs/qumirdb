@@ -331,6 +331,8 @@ struct TExportRequest {
     TCatalog Catalog;
     NQdb::NScheduler::TSettings Scheduler;
     bool EmbedWasm = false;
+    // options.graphsOnly: leave out exec, artifacts and plans.physicalText.
+    bool GraphsOnly = false;
     // Defaults to 64 so old clients that omit this field keep current behavior.
     int WasmBits = 64;
     // options.maxNesting, as sql:max_nesting of the CLI.
@@ -1003,6 +1005,12 @@ bool ParseEmbedWasm(const llvm::json::Object& root) {
     return options->getBoolean("embedWasm").value_or(false);
 }
 
+bool ParseGraphsOnly(const llvm::json::Object& root) {
+    const auto* optionsValue = root.get("options");
+    const auto* options = optionsValue ? optionsValue->getAsObject() : nullptr;
+    return options && options->getBoolean("graphsOnly").value_or(false);
+}
+
 int ParseWasmBits(const llvm::json::Object& root) {
     const auto* optionsValue = root.get("options");
     const auto* options = optionsValue ? optionsValue->getAsObject() : nullptr;
@@ -1049,6 +1057,7 @@ std::expected<TExportRequest, std::string> ParseRequest(
             .Catalog = std::move(catalog),
             .Scheduler = ParseSchedulerSettings(*root),
             .EmbedWasm = ParseEmbedWasm(*root),
+            .GraphsOnly = ParseGraphsOnly(*root),
             .WasmBits = ParseWasmBits(*root),
             .MaxNesting = ParseMaxNesting(*root),
         };
@@ -2568,6 +2577,15 @@ llvm::json::Object EncodeExecPlan(
     }
 }
 
+// Graph nodes name artifacts by id; without the artifacts the names would dangle.
+void DropNodeArtifacts(llvm::json::Object& graph) {
+    if (auto* nodes = graph.getArray("nodes")) {
+        for (auto& node : *nodes) {
+            node.getAsObject()->erase("artifacts");
+        }
+    }
+}
+
 llvm::json::Object BuildBundle(
     TExportRequest& request,
     const std::string& cacheDir)
@@ -2730,7 +2748,7 @@ llvm::json::Object BuildBundle(
             : execPlanError);
     }
 
-    return llvm::json::Object{
+    llvm::json::Object bundle{
             {"ok", true},
             {"format", "qdb.runtime.bundle"},
             {"version", 1},
@@ -2755,6 +2773,16 @@ llvm::json::Object BuildBundle(
             {"artifacts", artifacts.Take()},
             {"diagnostics", std::move(diagnostics)},
     };
+    if (request.GraphsOnly) {
+        // The plan was built and lowered in full, so errors are those of a full bundle.
+        bundle.erase("exec");
+        bundle.erase("artifacts");
+        bundle.getObject("plans")->erase("physicalText");
+        DropNodeArtifacts(*bundle.getObject("graphs")->getObject("logical"));
+        DropNodeArtifacts(*bundle.getObject("graphs")->getObject("physical"));
+        DropNodeArtifacts(*bundle.getObject("graph"));
+    }
+    return bundle;
 }
 
 void PrintHelp(const char* argv0) {

@@ -270,6 +270,11 @@ when debugging plan generation:
   --stdin-json --stdout-json --cache /path/to/jit-cache < request.json
 ```
 
+With `"options": {"graphsOnly": true}` in the request, the bundle leaves out
+`exec`, `artifacts`, `plans.physicalText` and the `artifacts` references of the
+graph nodes. A caller that only draws `graphs` reads a small bundle. The plan is
+still built and lowered, so errors are the same as without the option.
+
 The cache stores reusable wasm64 objects per cacheable symbol; the
 query-specific object and final `.wasm` module are rebuilt for every request.
 
