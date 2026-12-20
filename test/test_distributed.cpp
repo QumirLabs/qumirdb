@@ -4155,74 +4155,78 @@ TEST(DistributedScheduler, ComputeActorFinishesARootWhileAnotherWaitsOnItsSource
 
 constexpr const char* JoinSql = "SELECT a.id, b.id AS bid FROM t a JOIN t b ON a.id = b.id WHERE a.id % 5 = 0";
 
-// A cross join over four scan lanes per side, colored into three fragments: its
-// broadcast cuts move input ports, its gather cuts output ports. Each fragment
-// spec stands alone: the ports of its records, including those Apply moved, match
-// its edges, and it holds the placeholders of its side of each cut.
+// A join and a cross join over four scan lanes per side, each colored into three
+// fragments: shuffle and gather cuts move output ports, broadcast cuts input ports.
+// Each fragment spec stands alone: the ports of its records, including those Apply
+// moved, match its edges, and it holds the placeholders of its side of each cut.
 TEST(DistributedScheduler, SplitsALoweredPlanIntoFragmentSpecs) {
     using namespace NQdb::NScheduler;
     TSettings settings;
     settings.ScanSplit.MaxScanTasks = 4;
-    TSplitQuery query(
-        "SELECT a.id, b.id AS bid FROM t a CROSS JOIN t b WHERE a.id % 5 = 0 AND b.id % 7 = 0", settings);
-    auto& lowered = query.Lowered;
-    auto plan = query.Partition(3);
+    constexpr const char* crossJoinSql =
+        "SELECT a.id, b.id AS bid FROM t a CROSS JOIN t b WHERE a.id % 5 = 0 AND b.id % 7 = 0";
     std::set<EReboundPort> rebound;
-    for (const auto& split : plan.Splits) {
-        rebound.insert(split.ReboundPort);
-    }
-    EXPECT_EQ(rebound.size(), 2u) << "the plan should move both an input and an output port";
-
-    const auto split = ApplySplit(lowered, std::move(plan));
-    const auto fragments = ExtractFragmentSpecs(lowered);
-    ASSERT_EQ(fragments.size(), 3u);
-    ASSERT_EQ(split.Graphs().size(), 3u);
-    auto image = CompileKernelImage(lowered.Kernels, *lowered.Annotation.Modules);
-    std::vector<std::shared_ptr<TKernelSlot>> slots;
-    for (size_t i = 0; i < image.Entrypoints.size(); ++i) {
-        slots.push_back(std::make_shared<TKernelSlot>());
-    }
-    LoadKernelImage(image, slots);
-
-    size_t nodes = 0;
-    std::vector<std::unique_ptr<TTaskGraph>> graphs;
-    std::vector<TSealedTaskGraph> sealed;
-    for (const auto& fragment : fragments) {
-        const auto bytes = SerializeGraphSpec(fragment);
-        EXPECT_EQ(SerializeGraphSpec(DeserializeGraphSpec(bytes)), bytes);
-        auto& graph = graphs.emplace_back(MaterializeGraph(DeserializeGraphSpec(bytes), &query.Sink, slots));
-        sealed.push_back(Unwrap(graph->Seal()));
-        nodes += graph->Nodes().size();
-        // A no-op rebind finds a task's port bound to the lane of its edge.
-        for (const auto& edge : graph->Edges()) {
-            if (edge->Kind != ETaskEdgeKind::Rowset) {
-                continue;
-            }
-            const auto lane = [&](EPortKind kind, size_t index) {
-                return TPortRebind{.Kind = kind, .From = edge->Connection, .FromLane = index,
-                    .To = edge->Connection, .ToLane = index};
-            };
-            EXPECT_TRUE(edge->Src->Task->RebindPort(lane(EPortKind::Output, edge->SrcLane)))
-                << edge->Src->DebugKind << " -> " << edge->Dst->DebugKind;
-            EXPECT_TRUE(edge->Dst->Task->RebindPort(lane(EPortKind::Input, edge->DstLane)))
-                << edge->Src->DebugKind << " -> " << edge->Dst->DebugKind;
+    for (const char* sql : {JoinSql, crossJoinSql}) {
+        SCOPED_TRACE(sql);
+        TSplitQuery query(sql, settings);
+        auto& lowered = query.Lowered;
+        auto plan = query.Partition(3);
+        for (const auto& split : plan.Splits) {
+            rebound.insert(split.ReboundPort);
         }
+
+        const auto split = ApplySplit(lowered, std::move(plan));
+        const auto fragments = ExtractFragmentSpecs(lowered);
+        ASSERT_EQ(fragments.size(), 3u);
+        ASSERT_EQ(split.Graphs().size(), 3u);
+        auto image = CompileKernelImage(lowered.Kernels, *lowered.Annotation.Modules);
+        std::vector<std::shared_ptr<TKernelSlot>> slots;
+        for (size_t i = 0; i < image.Entrypoints.size(); ++i) {
+            slots.push_back(std::make_shared<TKernelSlot>());
+        }
+        LoadKernelImage(image, slots);
+
+        size_t nodes = 0;
+        std::vector<std::unique_ptr<TTaskGraph>> graphs;
+        std::vector<TSealedTaskGraph> sealed;
+        for (const auto& fragment : fragments) {
+            const auto bytes = SerializeGraphSpec(fragment);
+            EXPECT_EQ(SerializeGraphSpec(DeserializeGraphSpec(bytes)), bytes);
+            auto& graph = graphs.emplace_back(MaterializeGraph(DeserializeGraphSpec(bytes), &query.Sink, slots));
+            sealed.push_back(Unwrap(graph->Seal()));
+            nodes += graph->Nodes().size();
+            // A no-op rebind finds a task's port bound to the lane of its edge.
+            for (const auto& edge : graph->Edges()) {
+                if (edge->Kind != ETaskEdgeKind::Rowset) {
+                    continue;
+                }
+                const auto lane = [&](EPortKind kind, size_t index) {
+                    return TPortRebind{.Kind = kind, .From = edge->Connection, .FromLane = index,
+                        .To = edge->Connection, .ToLane = index};
+                };
+                EXPECT_TRUE(edge->Src->Task->RebindPort(lane(EPortKind::Output, edge->SrcLane)))
+                    << edge->Src->DebugKind << " -> " << edge->Dst->DebugKind;
+                EXPECT_TRUE(edge->Dst->Task->RebindPort(lane(EPortKind::Input, edge->DstLane)))
+                    << edge->Src->DebugKind << " -> " << edge->Dst->DebugKind;
+            }
+        }
+        EXPECT_EQ(nodes, lowered.Graph->Nodes().size());
+        const auto cuts = split.Cuts();
+        ASSERT_FALSE(cuts.empty());
+        for (size_t i = 0; i < cuts.size(); ++i) {
+            const auto* sinkNode = sealed.at(cuts[i].SinkColor).ExternalNode(2 * i);
+            const auto* sourceNode = sealed.at(cuts[i].SourceColor).ExternalNode(2 * i + 1);
+            ASSERT_TRUE(sinkNode && sourceNode);
+            EXPECT_TRUE(dynamic_cast<const TSinkTask*>(sinkNode->Task));
+            EXPECT_TRUE(dynamic_cast<const TSourceTask*>(sourceNode->Task));
+        }
+        size_t externals = 0;
+        for (const auto& fragment : fragments) {
+            externals += fragment.Externals.size();
+        }
+        EXPECT_EQ(externals, 2 * cuts.size());
     }
-    EXPECT_EQ(nodes, lowered.Graph->Nodes().size());
-    const auto cuts = split.Cuts();
-    ASSERT_FALSE(cuts.empty());
-    for (size_t i = 0; i < cuts.size(); ++i) {
-        const auto* sinkNode = sealed.at(cuts[i].SinkColor).ExternalNode(2 * i);
-        const auto* sourceNode = sealed.at(cuts[i].SourceColor).ExternalNode(2 * i + 1);
-        ASSERT_TRUE(sinkNode && sourceNode);
-        EXPECT_TRUE(dynamic_cast<const TSinkTask*>(sinkNode->Task));
-        EXPECT_TRUE(dynamic_cast<const TSourceTask*>(sourceNode->Task));
-    }
-    size_t externals = 0;
-    for (const auto& fragment : fragments) {
-        externals += fragment.Externals.size();
-    }
-    EXPECT_EQ(externals, 2 * cuts.size());
+    EXPECT_EQ(rebound.size(), 2u) << "the plans should move both input and output ports";
 }
 
 // The lanes of a scan with morsels keep their row groups in their fragment, so

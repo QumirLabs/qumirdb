@@ -324,7 +324,7 @@ void TPartitioner::Color() {
             const int globalMin = *std::ranges::min_element(std::views::iota(0, Partitions_), {}, usage);
 
             // A lane follows a consumer that keeps its operator even, so one-to-one chains stay
-            // whole. Every color keeps a single task even: it follows a consumer only on a least
+            // whole. A single task keeps the level even: it follows a consumer only on a least
             // loaded color.
             const auto& evenBudget = group.Lanes > 1 ? group.Budget : budget;
             if (!pinned && (color == invalidColor || evenBudget[color] != evenBudget[globalMin])) {

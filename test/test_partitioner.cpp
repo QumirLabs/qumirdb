@@ -422,22 +422,32 @@ TEST_F(TPartitionerTest, DictionaryCodesStayWithTheirDecoder) {
     ASSERT_NO_FATAL_FAILURE(ApplyPlan(partitioner));
 }
 
-// The lanes of a scan spread evenly over the colors even when lanes pinned by dictionary
-// codes sit on their level and take one color.
+// The lanes of each operator spread evenly over the colors, even next to lanes pinned by
+// dictionary codes. Plumbing that repeats a scan's TaskGroupId in another stage spreads on its
+// own, and the level's budget makes the two leave different colors short.
 TEST_F(TPartitionerTest, ScanLanesSpreadEvenlyNextToPinnedLanes) {
     constexpr int partitions = 4;
     constexpr size_t factLanes = 7;
     constexpr size_t dimensionLanes = 3;
     auto& root = AddNode();
     root.TaskGroupId = 1;
-    auto factConnection = std::make_unique<TGatherConnection>();
-    factConnection->Resize(factLanes, 1);
-    auto& facts = Graph_.AddConnection(std::move(factConnection));
+    std::array<IConnection*, 2> gathers;
+    for (auto& gather : gathers) {
+        auto connection = std::make_unique<TGatherConnection>();
+        connection->Resize(factLanes, 1);
+        gather = &Graph_.AddConnection(std::move(connection));
+    }
+    // The lanes of the scan and of the plumbing alternate on the level.
     std::array<TTaskNode*, factLanes> fact;
+    std::array<TTaskNode*, factLanes> plumbing;
     for (size_t lane = 0; lane < factLanes; ++lane) {
         fact[lane] = &AddNode();
+        fact[lane]->ExecStageId = 2;
         fact[lane]->TaskGroupId = 2;
-        AddEdge(*fact[lane], root, facts, lane, 0, 0);
+        AddEdge(*fact[lane], root, *gathers[0], lane, 0, 0);
+        plumbing[lane] = &AddNode();
+        plumbing[lane]->TaskGroupId = 2;
+        AddEdge(*plumbing[lane], root, *gathers[1], lane, 0, 1);
     }
     // Added last, so the pinned lanes are placed first on the level.
     auto codeConnection = std::make_unique<TGatherConnection>();
@@ -448,7 +458,7 @@ TEST_F(TPartitionerTest, ScanLanesSpreadEvenlyNextToPinnedLanes) {
     for (size_t lane = 0; lane < dimensionLanes; ++lane) {
         dimension[lane] = &AddNode();
         dimension[lane]->TaskGroupId = 3;
-        AddEdge(*dimension[lane], root, codes, lane, 0, 1);
+        AddEdge(*dimension[lane], root, codes, lane, 0, 2);
     }
     const auto sealed = Unwrap(Graph_.Seal());
 
@@ -459,12 +469,20 @@ TEST_F(TPartitionerTest, ScanLanesSpreadEvenlyNextToPinnedLanes) {
     for (auto* lane : dimension) {
         EXPECT_EQ(colors.at(lane), colors.at(&root));
     }
-    std::vector<size_t> counts(partitions);
-    for (auto* lane : fact) {
-        ++counts[colors.at(lane)];
+    const auto spread = [](const std::vector<size_t>& counts) {
+        const auto [minCount, maxCount] = std::ranges::minmax(counts);
+        return maxCount - minCount;
+    };
+    std::vector<size_t> total(partitions);
+    for (const auto& lanes : {fact, plumbing}) {
+        std::vector<size_t> counts(partitions);
+        for (auto* lane : lanes) {
+            ++counts[colors.at(lane)];
+            ++total[colors.at(lane)];
+        }
+        EXPECT_LE(spread(counts), 1u) << testing::PrintToString(counts);
     }
-    const auto [minCount, maxCount] = std::ranges::minmax_element(counts);
-    EXPECT_LE(*maxCount - *minCount, 1u) << counts[0] << "/" << counts[1] << "/" << counts[2] << "/" << counts[3];
+    EXPECT_LE(spread(total), 1u) << testing::PrintToString(total);
     ASSERT_NO_FATAL_FAILURE(ApplyPlan(partitioner));
 }
 
