@@ -2,6 +2,7 @@
 
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/filter.h>
+#include <qdb/plan/ops/hop.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/late_materialize.h>
 #include <qdb/plan/ops/limit.h>
@@ -154,6 +155,27 @@ void PrintRelBody(NQumir::NAst::TExpr& expr, TPrinter& printer, TPrintFrame fram
         if (limit.Offset() != 0) {
             printer.Separator(frame.Level + 1);
             out << "(offset " << limit.Offset() << ')';
+        }
+        out << ')';
+        return;
+    }
+
+    if (rel == THopOperator::OpId) {
+        auto& hop = static_cast<THopOperator&>(op);
+        out << "(rel hop";
+        printer.Separator(frame.Level + 1);
+        printer.PrintExpr(hop.Input(), frame.AllowTypeWrap, frame.Level + 1);
+        printer.Separator(frame.Level + 1);
+        out << "(time ";
+        printer.PrintIdentifier(hop.TimeColumn());
+        out << ')';
+        printer.Separator(frame.Level + 1);
+        out << "(slide " << hop.Slide() << ')';
+        printer.Separator(frame.Level + 1);
+        out << "(size " << hop.Size() << ')';
+        if (hop.Offset()) {
+            printer.Separator(frame.Level + 1);
+            out << "(offset " << *hop.Offset() << ')';
         }
         out << ')';
         return;

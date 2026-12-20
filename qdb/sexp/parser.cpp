@@ -2,6 +2,7 @@
 
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/filter.h>
+#include <qdb/plan/ops/hop.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/late_materialize.h>
 #include <qdb/plan/ops/limit.h>
@@ -482,6 +483,50 @@ TNodeParserMap MakeRelParsers(TRelParserOptions options) {
                 co_return TError(loc, "(rel limit) requires (limit N)");
             }
             co_return NQumir::MakeIntrusive<TLimitOperator>(h.Types(), std::move(input), *limit, offset);
+        }
+
+        if (*relName == THopOperator::OpId) {
+            auto inputExpr = co_await h.Expr();
+            auto input = NQumir::StaticPointerCast<IOperator>(inputExpr);
+            std::optional<std::string> timeColumn;
+            std::optional<uint64_t> slide;
+            std::optional<uint64_t> size;
+            std::optional<uint64_t> offset;
+
+            while (true) {
+                auto tok = h.Next();
+                if (IParseHandle::IsOp(tok, ')')) break;
+                if (!IParseHandle::IsOp(tok, '(')) {
+                    co_return IParseHandle::MakeError(tok, "expected '(' before hop option");
+                }
+                auto optTok = h.Next();
+                auto optName = ReadIdentifier(h, optTok);
+                if (!optName) {
+                    co_return IParseHandle::MakeError(optTok, "expected hop option name");
+                }
+                if (*optName == "time") {
+                    auto columnTok = h.Next();
+                    timeColumn = ReadIdentifier(h, columnTok);
+                    if (!timeColumn) {
+                        co_return IParseHandle::MakeError(columnTok, "expected hop time column name");
+                    }
+                } else if (*optName == "slide" || *optName == "size" || *optName == "offset") {
+                    auto valueTok = h.Next();
+                    if (valueTok.Type != TToken::Integer || valueTok.Value.i64 < 0) {
+                        co_return IParseHandle::MakeError(valueTok, "expected non-negative integer hop option value");
+                    }
+                    auto& target = *optName == "slide" ? slide : *optName == "size" ? size : offset;
+                    target = static_cast<uint64_t>(valueTok.Value.i64);
+                } else {
+                    co_return IParseHandle::MakeError(optTok, "unknown hop option: " + *optName);
+                }
+                co_await h.Take(')');
+            }
+            if (!timeColumn || !slide || !size) {
+                co_return TError(loc, "(rel hop) requires (time C), (slide N) and (size N)");
+            }
+            co_return NQumir::MakeIntrusive<THopOperator>(
+                h.Types(), std::move(input), *timeColumn, *slide, *size, offset);
         }
 
         if (*relName == TAggregateOperator::OpId) {
