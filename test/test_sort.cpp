@@ -515,8 +515,9 @@ TEST_P(SortKernelTask, OrdersNullKeysAsAsked) {
         std::vector<TSortRow>(descending.begin(), descending.begin() + 3));
 }
 
-// Strings of a shared prefix longer than 8 bytes, duplicates and empty strings, in batches
-// that start their offsets at a base, with Data at that byte, as the Parquet source slices a buffer.
+// Strings of a shared prefix longer than 8 bytes, duplicates, empty strings and zero bytes, in
+// batches that start their offsets at a base, with Data at that byte, as the Parquet source slices
+// a buffer.
 TEST_P(SortKernelTask, SortsStringKeys) {
     std::mt19937 random(42);
     struct TStringBatch {
@@ -560,7 +561,7 @@ TEST_P(SortKernelTask, SortsStringKeys) {
             std::string value = (i % 3 == 0) ? "shared-prefix-longer-than-8-" : "";
             const int length = static_cast<int>(random() % 12);
             for (int j = 0; j < length; ++j) {
-                value += static_cast<char>('a' + random() % 4);
+                value += "\0abc"[random() % 4];
             }
             const bool null = v % 7 == 0;
             if (null) {

@@ -931,6 +931,23 @@ WHERE a < 0.7 AND b * c < 0.7 AND n % 10 <> 0   -- one vector loop
 WHERE v > -10 AND abs(v) < 10                   -- abs(v) only where v > -10
 ```
 
+### 4.14 Radix sort of string keys
+
+A sort, a top-sort and a window order their row ids one key at a time, the last
+key first, each with a stable radix sort. A fixed-width key is one integer per row,
+sorted a byte per pass; a pass is skipped when every key has the same byte there.
+A string key is sorted most significant chunk first (MSD radix sort; McIlroy,
+Bostic and McIlroy, "Engineering Radix Sort", Computing Systems 6(1), 1993,
+[pdf](https://static.usenix.org/publications/compsystems/1993/win_mcilroy.pdf)).
+The key of a row is an integer of 7 string bytes, zero-padded, and then the count
+of bytes left, clipped to 8. A string that ends in the chunk orders before the
+longer strings that share its bytes, so the order stays the byte order of SQL
+strings, and equal keys with fewer than 8 bytes left are equal strings. Only the
+rows that tie with 8 bytes left are sorted again, on their next chunk; a tie of
+at most 32 rows is sorted by insertion, comparing bytes from that chunk on. Values
+with a long common prefix, such as `customer1`, `customer2`, cost a radix sort
+per 7 shared bytes instead of a comparison sort of all the rows that share them.
+
 ## 5. Helpers that are not optimizations
 
 - `TConstFolder` is a helper, not a pipeline pass. UNION ALL pushdown uses it

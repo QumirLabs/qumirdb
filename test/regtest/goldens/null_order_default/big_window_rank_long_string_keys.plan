@@ -1,0 +1,5 @@
+sort [id asc]
+└─ project (id, r)
+   └─ window partition=[big.g] order=[wk_0 asc, wk_1 desc] fns=[w_0=rank]
+      └─ project (big.id, big.g, wk_1, wk_0)
+         └─ source big AS big

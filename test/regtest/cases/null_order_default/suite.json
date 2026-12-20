@@ -85,6 +85,7 @@
     "big_window_rank_few_partitions.sql": {"order": "ordered"},
     "big_window_rank_one_partition.sql": {"order": "ordered"},
     "big_window_rank_string_key.sql": {"order": "ordered"},
+    "big_window_rank_long_string_keys.sql": {"order": "ordered"},
     "big_window_rank_skew.sql": {"order": "ordered"},
     "big_window_rank_many_partitions.sql": {"order": "ordered"},
     "big_window_rank_null_partition.sql": {"order": "ordered"},
