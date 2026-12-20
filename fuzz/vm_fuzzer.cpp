@@ -25,8 +25,9 @@ constexpr size_t MaxScans = 5;
 
 // Compiling the kernels takes superlinear time in their size: grouping sets over
 // hundreds of keys need seconds and gigabytes under ASan.
-constexpr size_t MaxKernelNodes = 50'000;
+constexpr size_t MaxKernelNodes = 100'000;
 
+// Counts the AST nodes of the kernels, the input of FinalizeKernels.
 size_t CountNodes(const std::vector<TGeneratedKernel>& kernels) {
     size_t count = 0;
     std::vector<const NQumir::NAst::TExprPtr*> pending;
