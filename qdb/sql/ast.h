@@ -265,6 +265,28 @@ struct TSqlSubqueryTable : TSqlChildren<TSqlSubqueryTable, TSqlTableRef, TClause
     }
 };
 
+struct TSqlHop : TSqlChildren<TSqlHop, TSqlTableRef, TClauseSlots<1>, TExprSlots<3>> {
+    static constexpr TSqlNodeId NodeId{"Hop"};
+
+    std::vector<std::string> TimeColumn;
+
+    auto Input(this auto& self) {
+        return SlotAs<TSqlTableRef>(self.ClauseChildren[0]);
+    }
+
+    auto Slide(this auto& self) {
+        return self.ExprChildren[0];
+    }
+
+    auto Size(this auto& self) {
+        return self.ExprChildren[1];
+    }
+
+    auto Offset(this auto& self) {
+        return self.ExprChildren[2];
+    }
+};
+
 enum class ESqlJoinType {
     Inner,
     Left,

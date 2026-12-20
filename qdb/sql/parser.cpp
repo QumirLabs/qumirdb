@@ -119,6 +119,16 @@
       <qualified_name> [ [ "AS" ] <ident> ]
     | "(" <select_stmt> ")" [ [ "AS" ] <ident> ]
     | "(" <table_ref> ")"
+    | <hop_call> [ [ "AS" ] <ident> ]
+
+<hop_call> ::=
+    "HOP" "(" <hop_input> "," <qualified_name> ","
+        <expr> "," <expr> [ "," <expr> ]
+    ")"
+
+<hop_input> ::=
+      <qualified_name>
+    | "(" <select_stmt> ")"
 
 <join_clause> ::=
     [ <join_type> ] "JOIN" <table_factor> <join_condition>
@@ -772,6 +782,7 @@ TAstTask<TSqlNode> grouping_element(TParserContext& ctx);
 TAstTask<TSqlNode> grouping_set(TParserContext& ctx);
 TAstTask<TSqlTableRef> table_ref(TParserContext& ctx);
 TAstTask<TSqlTableRef> table_factor(TParserContext& ctx);
+TAstTask<TSqlHop> hop_call(TParserContext& ctx);
 TAstTask<TJoinCondition> join_condition(TParserContext& ctx);
 TAstTask<TIdentList> ident_list(TParserContext& ctx);
 TAstTask<TSqlWindowFrame> window_frame(TParserContext& ctx);
@@ -1506,36 +1517,41 @@ TAstTask<TJoinCondition> join_condition(TParserContext& ctx) {
     co_return join_cond;
 }
 
+TAstTask<TSqlSubqueryTable> select_subquery(TParserContext& ctx) {
+    auto sub = MakeSql<TSqlSubqueryTable>();
+    sub->Query() = co_await select_stmt(ctx);
+
+    auto rparen = ctx.Stream.Next();
+    if (!IsOp(rparen, ')')) {
+        co_return Error(rparen, "expected ')' after subquery");
+    }
+    sub->Alias = co_await opt_alias(ctx);
+
+    // optional column rename list: ( <ident_list> )
+    auto cols = ctx.Stream.Next();
+    if (IsOp(cols, '(')) {
+        sub->ColumnAliases() = co_await ident_list(ctx);
+        auto rp = ctx.Stream.Next();
+        if (!IsOp(rp, ')')) {
+            co_return Error(rp, "expected ')' after column alias list");
+        }
+    } else {
+        ctx.Stream.Unget(cols);
+    }
+    co_return sub;
+}
+
 // <table_factor> ::=
 //       <qualified_name> [ [ "AS" ] <ident> ]
 //     | "(" <select_stmt> ")" [ [ "AS" ] <ident> ]
 //     | "(" <table_ref> ")"
+//     | <hop_call> [ [ "AS" ] <ident> ]
 TAstTask<TSqlTableRef> table_factor(TParserContext& ctx) {
     auto token = ctx.Stream.Next();
 
     if (IsOp(token, '(')) {
         if (StartsQueryAfterOpenParen(ctx)) {
-            auto sub = MakeSql<TSqlSubqueryTable>();
-            sub->Query() = co_await select_stmt(ctx);
-
-            auto rparen = ctx.Stream.Next();
-            if (!IsOp(rparen, ')')) {
-                co_return Error(rparen, "expected ')' after subquery");
-            }
-            sub->Alias = co_await opt_alias(ctx);
-
-            // optional column rename list: ( <ident_list> )
-            auto cols = ctx.Stream.Next();
-            if (IsOp(cols, '(')) {
-                sub->ColumnAliases() = co_await ident_list(ctx);
-                auto rp = ctx.Stream.Next();
-                if (!IsOp(rp, ')')) {
-                    co_return Error(rp, "expected ')' after column alias list");
-                }
-            } else {
-                ctx.Stream.Unget(cols);
-            }
-            co_return sub;
+            co_return co_await select_subquery(ctx);
         }
 
         auto inner = co_await table_ref(ctx);
@@ -1546,6 +1562,18 @@ TAstTask<TSqlTableRef> table_factor(TParserContext& ctx) {
         co_return inner;
     }
 
+    if (IsWord(token, "HOP")) {
+        // HOP is a word, not a reserved one: a table may still be named hop.
+        auto next = ctx.Stream.Next();
+        ctx.Stream.Unget(next);
+        if (IsOp(next, '(')) {
+            ctx.Stream.Unget(token);
+            auto hop = co_await hop_call(ctx);
+            hop->Alias = co_await opt_alias(ctx);
+            co_return hop;
+        }
+    }
+
     ctx.Stream.Unget(token);
 
     auto table = MakeSql<TSqlTableName>();
@@ -1553,6 +1581,59 @@ TAstTask<TSqlTableRef> table_factor(TParserContext& ctx) {
     table->Name = co_await qualified_name(ctx);
     table->Alias = co_await opt_alias(ctx);
     co_return table;
+}
+
+// <hop_call> ::=
+//     "HOP" "(" <hop_input> "," <qualified_name> ","
+//         <expr> "," <expr> [ "," <expr> ]
+//     ")"
+TAstTask<TSqlHop> hop_call(TParserContext& ctx) {
+    auto hop = MakeSql<TSqlHop>();
+    auto token = ctx.Stream.Next(); // HOP
+    token = ctx.Stream.Next();
+    if (!IsOp(token, '(')) {
+        co_return Error(token, "expected '(' after HOP");
+    }
+
+    token = ctx.Stream.Next();
+    if (IsOp(token, '(') && StartsQueryAfterOpenParen(ctx)) {
+        hop->Input() = co_await select_subquery(ctx);
+    } else {
+        ctx.Stream.Unget(token);
+        auto table = MakeSql<TSqlTableName>();
+        table->Location = token.Location;
+        table->Name = co_await qualified_name(ctx);
+        hop->Input() = std::move(table);
+    }
+
+    token = ctx.Stream.Next();
+    if (!IsOp(token, ',')) {
+        co_return Error(token, "expected ',' after HOP input");
+    }
+    hop->TimeColumn = co_await qualified_name(ctx);
+
+    token = ctx.Stream.Next();
+    if (!IsOp(token, ',')) {
+        co_return Error(token, "expected ',' after HOP time column");
+    }
+    hop->Slide() = co_await expr(ctx);
+
+    token = ctx.Stream.Next();
+    if (!IsOp(token, ',')) {
+        co_return Error(token, "expected ',' after HOP slide");
+    }
+    hop->Size() = co_await expr(ctx);
+
+    token = ctx.Stream.Next();
+    if (IsOp(token, ',')) {
+        hop->Offset() = co_await expr(ctx);
+        token = ctx.Stream.Next();
+    }
+    if (!IsOp(token, ')')) {
+        co_return Error(token, "expected ')' after HOP arguments");
+    }
+
+    co_return hop;
 }
 
 // <ident_list> ::= <ident> { "," <ident> }
