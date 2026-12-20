@@ -74,6 +74,42 @@ async function typeErrorDiagnostics({ qdb }) {
   assert.doesNotMatch(bundle.exec.reason, /kernel failed to compile to wasm/);
 }
 
+// graphsOnly drops exec, artifacts and the physical text, keeps the graphs, and
+// reports errors as the full bundle does.
+async function graphsOnly({ qdb }) {
+  const request = singleColumnRequest('SELECT amount FROM t ORDER BY amount', 'i64');
+  const full = await runExporter(qdb, request);
+  assert.equal(full.ok, true, full.error?.message);
+  assert.ok(full.exec && full.artifacts && full.plans.physicalText, 'the default bundle lost a field');
+
+  request.options.graphsOnly = true;
+  const slim = await runExporter(qdb, request);
+  assert.equal(slim.ok, true, slim.error?.message);
+  for (const field of ['exec', 'artifacts']) {
+    assert.equal(field in slim, false, `${field} is left in`);
+  }
+  assert.equal('physicalText' in slim.plans, false);
+  assert.deepEqual(slim.plans.logicalText, full.plans.logicalText);
+  for (const graph of [slim.graphs.logical, slim.graphs.physical, slim.graph]) {
+    assert.ok(graph.nodes.length > 0);
+    assert.ok(graph.nodes.every(node => !('artifacts' in node)));
+  }
+  assert.deepEqual(slim.graphs.logical.edges, full.graphs.logical.edges);
+  assert.deepEqual(slim.graphs.physical.edges, full.graphs.physical.edges);
+  assert.deepEqual(slim.diagnostics, full.diagnostics);
+
+  // A type error is found by wasm finalization, a bind error before the graphs.
+  for (const sql of ['SELECT amount + amount FROM t', 'SELECT missing FROM t']) {
+    const bad = singleColumnRequest(sql, 'string');
+    const fullBad = await runExporter(qdb, bad);
+    bad.options.graphsOnly = true;
+    const slimBad = await runExporter(qdb, bad);
+    assert.deepEqual(slimBad.error, fullBad.error);
+    assert.deepEqual(slimBad.diagnostics, fullBad.diagnostics);
+    assert.equal(slimBad.ok, fullBad.ok);
+  }
+}
+
 // Statistics that make the native planner add a runtime filter to the join;
 // the browser bundle must run without one.
 async function runtimeFiltersStayNative({ qdb, regtest, runtime }) {
@@ -114,6 +150,7 @@ async function partialAggregatesStayNative({ qdb, regtest, runtime }) {
 export function tests(context) {
   return [
     { name: 'exporter/schema-types', run: () => schemaTypes(context) },
+    { name: 'exporter/graphs-only', run: () => graphsOnly(context) },
     { name: 'exporter/type-error-diagnostics', run: () => typeErrorDiagnostics(context) },
     { name: 'exporter/runtime-filters-stay-native', run: () => runtimeFiltersStayNative(context) },
     { name: 'exporter/partial-aggregates-stay-native', run: () => partialAggregatesStayNative(context) },
