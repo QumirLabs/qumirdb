@@ -4,6 +4,7 @@
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/ops/filter.h>
+#include <qdb/plan/ops/hop.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/late_materialize.h>
 #include <qdb/plan/ops/limit.h>
@@ -531,6 +532,33 @@ TEST(SexpParser, LimitPrintRoundtrip) {
 
     auto printed = PrintAst(NQumir::StaticPointerCast<TExpr>(expr), MakePrintOpts());
     EXPECT_EQ(printed, input);
+}
+
+TEST(SexpParser, HopPrintRoundtrip) {
+    NQdb::TMockSource src({"ts", "x"});
+    const std::string input =
+        "(rel hop (rel source \"data.parquet\") (time ts) (slide 5) (size 10) (offset 1))";
+
+    TRelParserOptions opts;
+    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
+        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src), std::string(path));
+    };
+    auto p = MakeParser(std::move(opts));
+
+    auto expr = Parse(p, input);
+    ASSERT_NE(expr, nullptr);
+
+    auto& hop = static_cast<THopOperator&>(*expr);
+    EXPECT_EQ(hop.TimeColumn(), "ts");
+    EXPECT_EQ(hop.Slide(), 5u);
+    EXPECT_EQ(hop.Size(), 10u);
+    EXPECT_EQ(hop.Offset(), std::optional<uint64_t>(1));
+    // The input columns, then the window start and end.
+    ASSERT_EQ(hop.OutputColumns()->Fields.size(), 4u);
+    EXPECT_EQ(hop.OutputColumns()->Fields[2].first, THopOperator::WindowStartColumn);
+    EXPECT_EQ(hop.OutputColumns()->Fields[3].first, THopOperator::WindowEndColumn);
+
+    EXPECT_EQ(PrintAst(NQumir::StaticPointerCast<TExpr>(expr), MakePrintOpts()), input);
 }
 
 TEST(SexpParser, OneRowPrintRoundtrip) {
