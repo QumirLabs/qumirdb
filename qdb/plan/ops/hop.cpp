@@ -24,12 +24,18 @@ THopOperator::THopOperator(
     , Size_(size)
     , Offset_(offset)
 {
+    AnnotateType(types);
+}
+
+void THopOperator::AnnotateType(TTypeFactory& types) {
     auto inputSchema = Input_->OutputColumns();
     auto timeType = FieldType(inputSchema, TimeColumn_);
     if (!timeType) {
+        // The builder checks the column; a miss here is a bug.
         throw std::logic_error("hop: no time column " + TimeColumn_ + " in the input");
     }
 
+    // Rows with a NULL time are dropped, so the window bounds are never NULL.
     auto windowType = UnwrapNullableType(timeType);
     auto fields = inputSchema->Fields;
     fields.emplace_back(std::string(WindowStartColumn), windowType);
