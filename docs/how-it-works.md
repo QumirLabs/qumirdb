@@ -116,6 +116,11 @@ WHERE orbit_is_neo(a, e) AND e < 0.3;
 The module's LLVM bitcode is linked with the generated query code before
 optimization. LLVM can inline functions, propagate constants, and vectorize
 across the SQL and user-code boundary. A Rust struct becomes multiple SQL
-columns. Any language with an LLVM backend and a C ABI can use the same path
+columns. A TEXT argument arrives as
+[`StringView`](arch/string_values.md#value-types), the C struct
+`{ data: *const u8, size: i64 }`. It is borrowed for the duration of the call
+and is not NUL-terminated. `data` may be null when `size` is 0, so check `size`
+before `slice::from_raw_parts` in Rust. Any language with an LLVM backend and a
+C ABI can use the same path
 ([external modules](building.md#external-modules)). The
 [README](../README.md#udfs-that-disappear-into-the-query) shows more examples.

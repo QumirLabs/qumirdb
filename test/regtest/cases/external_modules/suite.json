@@ -2,12 +2,14 @@
   "version": 1,
   "fixtures": {
     "pair": {"json": "tables/pair.json"},
-    "triple": {"json": "tables/triple.json"}
+    "triple": {"json": "tables/triple.json"},
+    "words": {"json": "tables/words.json"}
   },
   "tables": {"t": "pair"},
   "variants": ["single", "threaded", "js"],
   "cases": {
     "rust_struct_result.sql": {"order": "unordered"},
+    "rust_text_argument.sql": {"tables": {"t": "words"}, "order": "unordered"},
     "kumir_function.sql": {"order": "unordered"},
     "kumir_aggregate_argument.sql": {"tables": {"t": "triple"}, "order": "ordered"}
   }
