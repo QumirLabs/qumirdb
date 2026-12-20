@@ -2,6 +2,7 @@
 
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/filter.h>
+#include <qdb/plan/ops/hop.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/limit.h>
 #include <qdb/plan/ops/one_row.h>
@@ -1084,6 +1085,112 @@ std::vector<std::string> CommonColumns(const TRelation& left, const TRelation& r
 std::expected<TRelation, TError> BuildTableRef(
     NQumir::NAst::TTypeFactory& types,
     NSql::TSqlTableRef* ref,
+    TBuildContext& context);
+
+// A HOP row is repeated once per window, so the number of windows per row is bounded.
+constexpr uint64_t MaxHopWindowsPerRow = 1000;
+
+bool ContainsHop(const TOperatorPtr& plan) {
+    if (!plan) {
+        return false;
+    }
+    if (TMaybeOp<THopOperator>(plan)) {
+        return true;
+    }
+    return std::ranges::any_of(plan->Inputs(), [](const TOperatorPtr& input) {
+        return ContainsHop(input);
+    });
+}
+
+// A HOP slide, size or offset: an integer literal in the units of the time column,
+// which includes a day INTERVAL. A month or year INTERVAL is a call, not a literal.
+std::expected<uint64_t, TError> HopConstant(const NAst::TExprPtr& expr, std::string_view name) {
+    auto number = NAst::TMaybeNode<NAst::TNumberExpr>(expr);
+    if (!number || number.Cast()->IsFloat()) {
+        return std::unexpected(TError(expr->Location,
+            "HOP " + std::string(name) + " must be an integer literal or a day INTERVAL"));
+    }
+    if (number.Cast()->IntValue < 0) {
+        return std::unexpected(TError(expr->Location,
+            "HOP " + std::string(name) + " must be non-negative"));
+    }
+    return static_cast<uint64_t>(number.Cast()->IntValue);
+}
+
+std::expected<TRelation, TError> BuildHop(
+    NQumir::NAst::TTypeFactory& types,
+    NSql::TSqlHop& hop,
+    TBuildContext& context)
+{
+    auto input = BuildTableRef(types, hop.Input(), context);
+    if (!input) {
+        return input;
+    }
+
+    const auto timeName = TableName(hop.TimeColumn);
+    auto physical = TNameScope({std::cref(*input)}).Find(timeName, TLocation{});
+    if (!physical) {
+        return std::unexpected(physical.error());
+    }
+    if (!*physical) {
+        return std::unexpected(TError("HOP time column not found: " + timeName));
+    }
+    const auto timeType = FieldType(input->Plan->OutputColumns(), **physical);
+    const auto bare = timeType ? UnwrapNullableType(timeType) : timeType;
+    if (!bare || (bare->Kind != NAst::TIntegerType::TypeId && !IsDateType(bare))) {
+        return std::unexpected(TError("HOP time column " + timeName + " must be an integer or a date"));
+    }
+
+    auto slide = HopConstant(hop.Slide(), "slide");
+    if (!slide) {
+        return std::unexpected(slide.error());
+    }
+    auto size = HopConstant(hop.Size(), "size");
+    if (!size) {
+        return std::unexpected(size.error());
+    }
+    if (*slide == 0) {
+        return std::unexpected(TError(hop.Slide()->Location, "HOP slide must be positive"));
+    }
+    if (*size < *slide) {
+        return std::unexpected(TError(hop.Size()->Location, "HOP size must not be less than the slide"));
+    }
+    if ((*size + *slide - 1) / *slide > MaxHopWindowsPerRow) {
+        return std::unexpected(TError(hop.Size()->Location,
+            "HOP puts a row into more than " + std::to_string(MaxHopWindowsPerRow) + " windows"));
+    }
+    std::optional<uint64_t> offset;
+    if (hop.Offset()) {
+        auto value = HopConstant(hop.Offset(), "offset");
+        if (!value) {
+            return std::unexpected(value.error());
+        }
+        if (*value >= *slide) {
+            return std::unexpected(TError(hop.Offset()->Location, "HOP offset must be less than the slide"));
+        }
+        offset = *value;
+    }
+
+    auto labels = std::move(input->Labels);
+    auto qualifiedOnly = std::move(input->QualifiedOnly);
+    auto plan = NQumir::MakeIntrusive<THopOperator>(
+        types, std::move(input->Plan), **physical, *slide, *size, offset);
+    // The window columns have no label: SQL cannot name them and `*` skips them.
+    labels.resize(plan->OutputColumns()->Fields.size());
+    if (hop.Alias) {
+        for (auto& label : labels) {
+            if (!label.empty()) {
+                label = *hop.Alias + "." + BareColumnName(label);
+            }
+        }
+        qualifiedOnly.clear();
+    }
+    return TRelation{.Plan = std::move(plan), .Labels = std::move(labels), .QualifiedOnly = std::move(qualifiedOnly)};
+}
+
+std::expected<TRelation, TError> BuildTableRef(
+    NQumir::NAst::TTypeFactory& types,
+    NSql::TSqlTableRef* ref,
     TBuildContext& context)
 {
     if (auto table = NSql::TMaybeNode<NSql::TSqlTableName>(ref)) {
@@ -1127,6 +1234,10 @@ std::expected<TRelation, TError> BuildTableRef(
         return plan;
     }
 
+    if (auto hop = NSql::TMaybeNode<NSql::TSqlHop>(ref)) {
+        return BuildHop(types, *hop.Cast(), context);
+    }
+
     if (auto maybeJoin = NSql::TMaybeNode<NSql::TSqlJoin>(ref)) {
         auto join = maybeJoin.Cast();
         auto left = BuildTableRef(types, join->Left(), context);
@@ -1136,6 +1247,9 @@ std::expected<TRelation, TError> BuildTableRef(
         auto right = BuildTableRef(types, join->Right(), context);
         if (!right) {
             return std::unexpected(right.error());
+        }
+        if (ContainsHop(left->Plan) && ContainsHop(right->Plan)) {
+            return std::unexpected(TError("HOP on both sides of a join is not supported"));
         }
         right = SeparateRight(types, *left, std::move(*right), context);
         if (!right) {

@@ -178,6 +178,7 @@ ut(test_exec_plan_builder test_exec_plan_builder.cpp)
 target_compile_definitions(test_exec_plan_builder PRIVATE QDB_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 ut(test_scheduler_threaded test_scheduler_threaded.cpp)
 ut(test_window_plan test_window_plan.cpp)
+ut(test_hop_plan test_hop_plan.cpp)
 ut(test_window_exec test_window_exec.cpp)
 
 # JavaScript execution tests (Node.js required), matching externals/qumir.

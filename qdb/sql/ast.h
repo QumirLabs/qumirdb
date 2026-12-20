@@ -274,15 +274,15 @@ struct TSqlHop : TSqlChildren<TSqlHop, TSqlTableRef, TClauseSlots<1>, TExprSlots
         return SlotAs<TSqlTableRef>(self.ClauseChildren[0]);
     }
 
-    auto Slide(this auto& self) {
+    auto& Slide(this auto& self) {
         return self.ExprChildren[0];
     }
 
-    auto Size(this auto& self) {
+    auto& Size(this auto& self) {
         return self.ExprChildren[1];
     }
 
-    auto Offset(this auto& self) {
+    auto& Offset(this auto& self) {
         return self.ExprChildren[2];
     }
 };
