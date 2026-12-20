@@ -11,6 +11,7 @@
 #include <qdb/plan/ops/cte_ref.h>
 #include <qdb/plan/ops/union.h>
 #include <qdb/plan/ops/window.h>
+#include <qdb/plan/ops/hop.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/decimal.h>
@@ -350,6 +351,11 @@ void AnnotateOperatorType(
         root->Type = types.MakeFunction(
             std::vector<TTypePtr>{schema},
             schema);
+        return;
+    }
+
+    if (auto maybe = TMaybeOp<THopOperator>(root)) {
+        maybe.Cast()->AnnotateType(types);
         return;
     }
 

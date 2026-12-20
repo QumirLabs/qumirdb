@@ -28,6 +28,11 @@ public:
         std::optional<uint64_t> offset = std::nullopt);
 
     std::string_view RelName() const override { return OpId; }
+
+    // Sets Type from the input's schema: the input columns plus the window
+    // start and end. The constructor calls it, and the typing pass again once
+    // the input's types are final.
+    void AnnotateType(NQumir::NAst::TTypeFactory& types);
     std::vector<TColumnReference> ColumnReferences() const override;
     std::unordered_set<std::string> RequiredColumnsForChild(
         size_t childIdx, const std::unordered_set<std::string>& needed) const override;
