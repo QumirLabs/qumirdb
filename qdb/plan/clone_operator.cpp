@@ -14,6 +14,7 @@
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/union.h>
 #include <qdb/plan/ops/window.h>
+#include <qdb/plan/ops/hop.h>
 
 #include <stdexcept>
 
@@ -148,6 +149,12 @@ TOperatorPtr Reconstruct(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& 
     if (auto n = TMaybeOp<TLimitOperator>(op)) {
         return NQumir::MakeIntrusive<TLimitOperator>(
             types, StructuralClone(types, n.Cast()->Input()), n.Cast()->Limit(), n.Cast()->Offset());
+    }
+    if (auto n = TMaybeOp<THopOperator>(op)) {
+        auto hop = n.Cast();
+        return NQumir::MakeIntrusive<THopOperator>(
+            types, StructuralClone(types, hop->Input()), hop->TimeColumn(),
+            hop->Slide(), hop->Size(), hop->Offset());
     }
     if (auto n = TMaybeOp<TLateMaterializeOperator>(op)) {
         return NQumir::MakeIntrusive<TLateMaterializeOperator>(
