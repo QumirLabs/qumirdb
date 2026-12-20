@@ -3708,7 +3708,7 @@ private:
         partial->MutableTopK() = window.TopK();
         const auto stageId = NewExecStage(partial.Get(), EExecPlanNodeKind::Window, partial);
         const auto group = StageLabel("window-partial", stageId);
-        return LowerUnary(
+        auto lowered = LowerUnary(
             window.Input(),
             "window partial",
             group,
@@ -3718,6 +3718,9 @@ private:
             },
             conn,
             0);
+        // Lower names the rows of its connection; LowerUnary does not.
+        SetRowType(conn, lowered.OutputType);
+        return lowered;
     }
 
     // The range scheme (wiki Window-parallelism):
