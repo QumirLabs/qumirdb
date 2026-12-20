@@ -716,6 +716,8 @@
             (block (= b (+ b 1))))
           (if (&& (== (& key (: 255 u64)) (: 8 u64)) (> (- b a) 1))
             (block
+              ;; McIlroy et al. 1993, section 3: cutoffs of 10 to 50 work well, the value is not
+              ;; critical. 32 is not tuned; it also bounds the stack in sr_string_sort.
               (if (<= (- b a) 32)
                 (block
                   (call sr_string_insertion store column_idx ids (+ lo a) (+ lo b) next desc))
@@ -740,6 +742,7 @@
         (var n i64)
         (var desc bool))
     (block
+      ;; The same insertion cutoff as in sr_string_sort_range.
       (if (<= n 32)
         (block
           (call sr_string_insertion store column_idx ids 0 n 0 desc)
