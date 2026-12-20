@@ -40,6 +40,7 @@ add_library(qumirdb
     plan/ops/window.cpp
     plan/ops/cte_ref.cpp
     plan/ops/cte_consumer.cpp
+    plan/ops/hop.cpp
     sexp/printer.cpp
     sexp/parser.cpp
     sql/ast.cpp
