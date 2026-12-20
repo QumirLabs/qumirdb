@@ -1273,7 +1273,7 @@ std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>> WindowTopParams(
     };
 }
 
-// window_top: a partial window's compaction. Sorts the n row ids and keeps
+// window_top: a bounded window's compaction. Sorts the n row ids and keeps
 // those ranked at most k (window_keep_top); returns their count.
 NQumir::NAst::TExprPtr BuildWindowTopAst(
     NQumir::NAst::TTypeFactory& types,
@@ -1307,7 +1307,7 @@ NQumir::NAst::TExprPtr FunctionSlot(const std::string& function)
     return NKernel::NOz::Unary("fnptr"_op, NKernel::NOz::Ident(function));
 }
 
-// The Top slot of kernel/state/window.oz: window_top of a partial window, else null.
+// The Top slot of kernel/state/window.oz: window_top of a bounded window, else null.
 NQumir::NAst::TExprPtr WindowTopSlot(NQumir::NAst::TTypeFactory& types, bool top)
 {
     if (top) {
@@ -2097,7 +2097,7 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
         // window_keep_top keeps rank or row_number; a dense_rank bound would
         // need more rows than rank keeps.
         if (topFunc != "rank" && topFunc != "row_number") {
-            throw NQumir::TError("BuildWindowProgramAst: no partial window for " + std::string(topFunc));
+            throw NQumir::TError("BuildWindowProgramAst: no window top K for " + std::string(topFunc));
         }
         programStmts.push_back(BuildWindowTopAst(types, keys, nullable, topFunc == "row_number"));
     }
@@ -2442,9 +2442,9 @@ TGeneratedKernel TKernelCompiler::CompileWindow(
     if (keys.empty()) {
         throw NQumir::TError("CompileWindow: empty key list");
     }
-    // A key range of the range scheme is never a partial window.
+    // A key range of the range scheme keeps no top K.
     if (rangeEntries && !topFunc.empty()) {
-        throw NQumir::TError("CompileWindow: a partial window has no range entries");
+        throw NQumir::TError("CompileWindow: a bounded window has no range entries");
     }
 
     auto program = BuildWindowProgramAst(

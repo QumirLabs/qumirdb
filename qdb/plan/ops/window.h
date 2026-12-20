@@ -49,8 +49,9 @@ struct TWindowFrame {
     TFrameBound End;
 };
 
-// The bound of a partial window: it keeps the rows of its lane that Func
-// ("rank" or "row_number") ranks at most K.
+// The bound of a window: it keeps only the rows that Func ("rank" or
+// "row_number") ranks at most K, the first rows of each partition, and
+// computes its functions over them. They rank the same as over all rows.
 struct TWindowTopK {
     std::string Func;
     int64_t K = 0;
@@ -121,13 +122,7 @@ public:
         return Functions_;
     }
 
-    // A partial window has no functions: it keeps the rows of each lane that
-    // TopK ranks at most K, so its result depends on the lane split. It is
-    // meaningful only under the window that ApplyWindowTopK puts above it.
-    bool Partial() const {
-        return TopK_.has_value();
-    }
-
+    // Set by ApplyWindowTopK under a filter that bounds the rank.
     const std::optional<TWindowTopK>& TopK() const {
         return TopK_;
     }

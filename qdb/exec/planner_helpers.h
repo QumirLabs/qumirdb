@@ -256,8 +256,8 @@ std::vector<TSortKey> WindowSortKeys(const TWindowOperator& window);
 
 // The words of a window stage (KernelParams.Words, kernel/state/window.oz): the
 // key count, each key's DESC flag, each key's NULLS FIRST flag, the radix work
-// slots per row, the partial window's bound (-1 for none), and 1 when the stage
-// reads the carries of a key range on input 1.
+// slots per row, the window's bound (-1 for none), and 1 when the stage reads
+// the carries of a key range on input 1.
 std::vector<int64_t> WindowStageWords(
     const TWindowOperator& window,
     const NQumir::NAst::TTypePtr& inputType,
@@ -280,7 +280,8 @@ std::vector<TSortColumnRef> SortKeyColumns(
     const std::vector<TSortKey>& keys);
 
 // Compiles the window kernel and returns the plan data the task binds it from.
-// rangeEntries adds the entries of the range scheme (wiki Window-parallelism).
+// rangeEntries adds the entries of the range scheme (wiki Window-parallelism):
+// a key range ranks on from the carries before it, so it keeps no top K.
 TWindowPlanData BuildWindowPlanData(
     NQumir::NAst::TTypeFactory& types,
     TWindowOperator& window,

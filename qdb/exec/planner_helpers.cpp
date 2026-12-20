@@ -964,7 +964,7 @@ std::vector<int64_t> WindowStageWords(
         words.push_back(key.NullsFirst);
     }
     words.push_back(static_cast<int64_t>(RadixWorkStride(SortColumnRefs(keys))));
-    words.push_back(window.TopK() ? window.TopK()->K : -1);
+    words.push_back(window.TopK() && !readsCarries ? window.TopK()->K : -1);
     words.push_back(readsCarries);
     return words;
 }
@@ -1100,7 +1100,7 @@ TWindowPlanData BuildWindowPlanData(
     TKernelCompiler compiler(std::move(options));
     const auto kernel = compiler.CompileWindow(
         radixKeys, inputStruct, partitionRadixKeys, orderRadixKeys, funcs, rangeEntries,
-        window.TopK() ? std::string_view(window.TopK()->Func) : std::string_view{});
+        window.TopK() && !rangeEntries ? std::string_view(window.TopK()->Func) : std::string_view{});
     // Only a key range of the range scheme reads carries.
     TWindowPlanData plan{.Kernel = kernel.Index, .Words = WindowStageWords(window, inputType, rangeEntries)};
     if (rangeEntries) {

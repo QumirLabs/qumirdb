@@ -694,14 +694,14 @@ TNodeParserMap MakeRelParsers(TRelParserOptions options) {
                     co_return IParseHandle::MakeError(sectionTok, "expected window section name");
                 }
 
-                if (*section == "partial") {
+                if (*section == "top") {
                     auto funcTok = h.Next();
                     if (funcTok.Type != TToken::Identifier) {
-                        co_return IParseHandle::MakeError(funcTok, "expected partial window ranking function");
+                        co_return IParseHandle::MakeError(funcTok, "expected window top ranking function");
                     }
                     auto topTok = h.Next();
                     if (topTok.Type != TToken::Integer) {
-                        co_return IParseHandle::MakeError(topTok, "expected integer partial window bound");
+                        co_return IParseHandle::MakeError(topTok, "expected integer window top bound");
                     }
                     topK = TWindowTopK{.Func = funcTok.Name, .K = topTok.Value.i64};
                     co_await h.Take(')');

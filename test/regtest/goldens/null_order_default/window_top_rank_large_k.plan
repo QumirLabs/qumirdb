@@ -3,6 +3,5 @@ sort [g asc]
    └─ aggregate keys=[x.g] aggs=[count_0=count, max_0=max]
       └─ project (x.g, x.r)
          └─ filter (<= w_0 1000)
-            └─ window partition=[big.g] order=[big.s asc, big.id asc] fns=[w_0=rank]
-               └─ window partial rank top=1000 partition=[big.g] order=[big.s asc, big.id asc]
-                  └─ source big AS big
+            └─ window rank top=1000 partition=[big.g] order=[big.s asc, big.id asc] fns=[w_0=rank]
+               └─ source big AS big

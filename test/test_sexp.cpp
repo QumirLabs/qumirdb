@@ -432,13 +432,13 @@ TEST(SexpParser, WindowNoFrameRoundtrip) {
     EXPECT_EQ(printed, input);
 }
 
-TEST(SexpParser, WindowPartialRoundtrip) {
+TEST(SexpParser, WindowTopRoundtrip) {
     NQdb::TMockSource src({"a", "b"});
     auto sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src));
 
     const std::string input =
-        "(rel window (rel source \"data.parquet\") (partial row_number 3) (partition a) "
-        "(order (b asc nulls-default)))";
+        "(rel window (rel source \"data.parquet\") (top row_number 3) (partition a) "
+        "(order (b asc nulls-default)) (fn w_0 row_number))";
 
     TRelParserOptions opts;
     opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
@@ -453,7 +453,7 @@ TEST(SexpParser, WindowPartialRoundtrip) {
     ASSERT_TRUE(window.TopK());
     EXPECT_EQ(window.TopK()->Func, "row_number");
     EXPECT_EQ(window.TopK()->K, 3);
-    EXPECT_TRUE(window.Functions().empty());
+    EXPECT_EQ(window.Functions().size(), 1u);
     auto clone = CloneOperator(TestTypes(), NQumir::StaticPointerCast<IOperator>(expr));
     auto* cloned = dynamic_cast<TWindowOperator*>(clone.Get());
     ASSERT_NE(cloned, nullptr);

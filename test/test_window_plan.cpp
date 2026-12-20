@@ -148,7 +148,7 @@ TEST(WindowPlan, FullPipelineOverJoin) {
     EXPECT_FALSE(join->Keys().empty());
 }
 
-TEST(WindowPlan, RankFilterAddsOnePartialTopK) {
+TEST(WindowPlan, RankFilterBoundsTheWindow) {
     NQdb::TMockSource t({"a", "b"});
     std::map<std::string, ITable*> tables = {{"t", &t}};
 
@@ -157,8 +157,8 @@ TEST(WindowPlan, RankFilterAddsOnePartialTopK) {
         "WHERE r <= 10 AND r < 4", tables);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
 
-    // The tightest conjunct bounds the partial window. Optimizing the sexpr
-    // plan EXPLAIN prints keeps the one partial window.
+    // The tightest conjunct bounds the window. Optimizing the sexpr plan
+    // EXPLAIN prints keeps that bound.
     TOperatorPtr current = *plan;
     for (int pass = 0; pass < 2; ++pass) {
         if (pass > 0) {
@@ -177,21 +177,17 @@ TEST(WindowPlan, RankFilterAddsOnePartialTopK) {
             NQumir::NAst::NCore::TTokenStream tokens(in);
             auto parsed = parser.Parse(tokens);
             ASSERT_TRUE(parsed.has_value()) << printed.str();
-            ASSERT_NE(printed.str().find("(partial rank 3)"), std::string::npos) << printed.str();
+            ASSERT_NE(printed.str().find("(top rank 3)"), std::string::npos) << printed.str();
             current = NQumir::StaticPointerCast<IOperator>(*parsed);
         }
         ApplyPlanPasses(TestTypes(), current, {.Annotation = TestAnnotation()});
-        EXPECT_EQ(CountWindows(current.Get()), 2);
+        EXPECT_EQ(CountWindows(current.Get()), 1);
         auto* window = FindWindow(current.Get());
         ASSERT_NE(window, nullptr);
-        EXPECT_FALSE(window->Partial());
-        // The partial window keeps the rows that may pass: no filter between.
-        auto* partial = dynamic_cast<TWindowOperator*>(window->Input().Get());
-        ASSERT_NE(partial, nullptr);
-        ASSERT_TRUE(partial->TopK());
-        EXPECT_EQ(partial->TopK()->Func, "rank");
-        EXPECT_EQ(partial->TopK()->K, 3);
-        EXPECT_TRUE(partial->Functions().empty());
+        ASSERT_TRUE(window->TopK());
+        EXPECT_EQ(window->TopK()->Func, "rank");
+        EXPECT_EQ(window->TopK()->K, 3);
+        EXPECT_EQ(window->Functions().size(), 1u);
     }
 }
 

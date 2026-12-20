@@ -530,28 +530,38 @@ limit 2                                project (a)
 ### 2.10 ApplyWindowTopK
 
 A filter that bounds a ranking window (`rank`, `row_number`) by a constant, such
-as `rank <= 3`, keeps only the rows of the first ranks of each partition. A row
-whose rank among the rows of its own lane is already above the bound cannot
-reach a lower rank once all lanes meet, so each lane may drop it before the
-exchange into the window. The pass adds below the window a partial window that
-computes no column: it keeps the rows that the ranking function ranks at most
-`K`, and the original window and filter stay and decide the final ranks. It
-applies when every function of the window is a ranking one and a conjunct is
-`f <= K`, `f < K`, `K >= f`, `K > f` or `f = K` for a `rank` or `row_number`
-column `f` and a constant `K`; of several such conjuncts the smallest `K` wins.
-A `dense_rank` bound gives no partial window: it would keep more rows than
-`rank` does. Without `ORDER BY` every row is a peer, so only `row_number`
-qualifies.
+as `rank <= 3`, keeps only the rows of the first ranks of each partition. The
+pass gives the window that bound: the window keeps only the rows that its
+ranking function ranks at most `K` and computes its functions over them. Those
+rows lead their partitions in sorted order, so they rank the same as over all
+rows; the filter stays and decides the final rows. It applies when every
+function of the window is a ranking one and a conjunct is `f <= K`, `f < K`,
+`K >= f`, `K > f` or `f = K` for a `rank` or `row_number` column `f` and a
+constant `K`; of several such conjuncts the smallest `K` wins. A `dense_rank`
+bound gives none: it would keep more rows than `rank` does. Without `ORDER BY`
+every row is a peer, so only `row_number` qualifies.
 
-The partial window does not sort its whole lane. Whenever the rows that arrived
+A bounded window does not sort its whole input. Whenever the rows that arrived
 since its last compaction reach both 16384 and the number of rows it kept, it
 sorts them together with the kept rows and keeps the first `K` ranks of each
-partition, which lead their partitions in sorted order and so rank the same as
-over all rows. With few partitions it holds a few times `K` row ids per
-partition, sorts runs that fit in the cache and materializes only the rows it
-keeps; the arrived batches stay in its row store until the end. A compaction
-that keeps most of its rows (many small partitions) stops further ones, and the
-lane is sorted once at its end.
+partition. With few partitions it holds a few times `K` row ids per partition,
+sorts runs that fit in the cache and materializes only the rows it keeps; the
+arrived batches stay in its row store until the end. A compaction that keeps
+most of its rows (many small partitions) stops further ones, and the input is
+sorted once at its end.
+
+When an exchange separates the window from its input lanes (a hash shuffle, a
+gather, or the key ranges of the
+[range scheme](https://github.com/QumirLabs/qumirdb/wiki/Window-parallelism)), the
+lowering adds a partial phase on every input lane, as two-phase aggregation
+does: a copy of the window without functions that keeps the first `K` ranks of
+the lane's own rows. A row whose rank among the rows of its lane is already
+above the bound cannot reach a lower rank once all lanes meet, so the exchange
+and the window behind it see only the rows that may pass. Without an exchange
+(one input lane, or lanes that hold whole partitions) there is no partial
+phase, which would only sort the rows that the window sorts again. A key range
+continues the ranks of the ranges before it, so there only the partial phase
+keeps a top `K`.
 
 ```sql
 SELECT id, r FROM (SELECT id, rank() OVER (PARTITION BY id % 3 ORDER BY d9) AS r FROM t) WHERE r <= 3;
@@ -560,10 +570,15 @@ SELECT id, r FROM (SELECT id, rank() OVER (PARTITION BY id % 3 ORDER BY d9) AS r
 ```
 before                          after
 filter (<= w_0 3)               filter (<= w_0 3)
-└─ window fns=[w_0=rank]        └─ window fns=[w_0=rank]
-   └─ project                      └─ window partial rank top=3
-      └─ source t                     └─ project
-                                         └─ source t
+└─ window fns=[w_0=rank]        └─ window rank top=3 fns=[w_0=rank]
+   └─ project                      └─ project
+      └─ source t                     └─ source t
+```
+
+```text
+one input lane:  input[1] -> window rank top=3[1]
+N input lanes:   input[N] -> window partial rank top=3[N] -> repartition(partition keys, N -> P)
+                          -> window rank top=3[P]
 ```
 
 ### 2.11 ApplyColumnPruning
