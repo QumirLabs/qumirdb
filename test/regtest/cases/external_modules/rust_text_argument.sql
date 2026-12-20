@@ -29,4 +29,7 @@ pub extern "C" fn char_count(s: StringView) -> i64 {
 $$;
 CREATE FUNCTION first_byte(s TEXT) RETURNS BIGINT SET MODULE TO text_fns;
 CREATE FUNCTION char_count(s VARCHAR) RETURNS BIGINT SET MODULE TO text_fns;
-SELECT id, first_byte(s) AS b, char_count(s) AS c FROM t;
+-- A literal '' has a null data pointer; lower() gives a computed string.
+SELECT id, first_byte(s) AS b, char_count(s) AS c,
+       first_byte('') AS e, char_count(lower(s)) AS l
+FROM t;
