@@ -1,0 +1,2 @@
+project (id, b, c)
+└─ source t AS t

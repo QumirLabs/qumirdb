@@ -1,5 +1,6 @@
 #include <qdb/catalog/external_module.h>
 
+#include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/type_text.h>
@@ -576,6 +577,14 @@ TExternalCatalogSnapshot::TState::TDeclaration DeclarationText(const TFunDecl& f
     return result;
 }
 
+// Kernels pass a TEXT value as StringView, borrowing the column's bytes; the
+// function's key keeps the SQL type, so calls still match by SQL types.
+TTypePtr ModuleParamType(TTypeFactory& types, const TTypePtr& type) {
+    return TMaybeType<TStringType>(type)
+        ? NQumir::NRegistry::QumirDbNamedType(types, "StringView")
+        : type;
+}
+
 NQumir::TIntrusivePtr<TFunDecl> ParseDeclaration(
     TTypeFactory& types,
     const TExternalCatalogSnapshot::TState::TDeclaration& text)
@@ -583,7 +592,8 @@ NQumir::TIntrusivePtr<TFunDecl> ParseDeclaration(
     std::vector<TParam> params;
     std::vector<TTypePtr> paramTypes;
     for (const auto& [name, type] : text.Params) {
-        params.push_back(NQumir::MakeIntrusive<TVarStmt>(TLocation{}, name, ParseTypeText(types, type)));
+        params.push_back(NQumir::MakeIntrusive<TVarStmt>(
+            TLocation{}, name, ModuleParamType(types, ParseTypeText(types, type))));
         paramTypes.push_back(params.back()->Type);
     }
     const TTypePtr returnType = ParseTypeText(types, text.ReturnType);
