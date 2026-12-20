@@ -2356,10 +2356,11 @@ TTypePtr Expand(
         }
         if (!ot || !IsNullableType(ot)) {
             // Non-nullable operand cast to a nullable target (e.g. a UNION-branch
-            // coercion `cast(i32, Nullable[i32])`): emit nullable_from_value. The cast
-            // target must be the qumir Nullable type - a raw planner Nullable does not
-            // compile - and the value is widened to the target base if needed. (Checked
-            // on the raw node->Type: FromQumirType strips the planner Nullable.)
+            // coercion `cast(i32, Nullable[i32])`): emit nullable_from_value. NullableQ
+            // gives the qumir Nullable (a raw planner one does not compile) but keeps a
+            // DECIMAL for ExpandDecimal, to which its i64 storage would be a BIGINT. The
+            // value is widened to the target base if needed. (Checked on the raw
+            // node->Type: FromQumirType strips the planner Nullable.)
             if (ot && IsNullableType(node->Type)) {
                 TTypePtr base = UnwrapNullableType(node->Type);
                 TExprPtr val = node->Operand;
@@ -2368,7 +2369,7 @@ TTypePtr Expand(
                     // still turn a float/int -> decimal cast into qdb_decimal_from_*.
                     val = ConvertValue(types, val, from, base, base, node->Location);
                 }
-                e = NQumir::MakeIntrusive<TCastExpr>(node->Location, val, ToQumirType(types, node->Type));
+                e = NQumir::MakeIntrusive<TCastExpr>(node->Location, val, NullableQ(types, base));
                 return MakeNullableType(types, base);
             }
             // Without a rule the plain cast stays as written: its target may be a type
