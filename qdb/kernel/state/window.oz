@@ -22,7 +22,7 @@
     (Capacity i64)>)
 
   ;; The state. Run (window_run): sorts the n row ids when do_sort, folds the carries and
-  ;; materializes every row into the output. Top (window_top, a partial
+  ;; materializes every row into the output. Top (window_top, a bounded
   ;; window's, else null): sorts the n row ids and keeps those ranked at most k
   ;; in front; returns their count.
   (type WindowState <struct
@@ -194,9 +194,9 @@
   ;; finishes when it has no rows.
   (fun window_output ((var window <ref WindowState>) (var output <ref TRowSet>)) -> i64
     (block
-      (var partial = (>= (field window TopK) 0))
+      (var bounded = (>= (field window TopK) 0))
       ;; A bounded window's rows of the last compaction are sorted already.
-      (if (&& partial (> (field window RowCount) (field window Kept)))
+      (if (&& bounded (> (field window RowCount) (field window Kept)))
         (block (call window_compact window)))
       (var n = (field window RowCount))
       (if (== n 0)
@@ -208,7 +208,7 @@
       ;; oz requires a call's result to be bound; output carries this row count.
       (var materialized = (call (field window Run)
         (field (field window Batches) Items) (field window Rows) (field window Work)
-        (field window Counts) n (field window Descs) (field window NullsFirsts) (! partial)
+        (field window Counts) n (field window Descs) (field window NullsFirsts) (! bounded)
         (field (field window Carries) Items) (field (field window Carries) Count) output))
       (call window_release window)
       (field_assign window Phase 3)

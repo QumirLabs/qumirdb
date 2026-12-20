@@ -362,7 +362,7 @@
           (= data [i] rank)
           (= i (+ i (: 1 i64)))))))
 
-  ;; A partial window's compaction: keeps, of the sorted row ids, the rows that
+  ;; The compaction of a bounded window: keeps, of the sorted row ids, the rows that
   ;; rank() (row_number() when by_position) puts at most k inside their
   ;; partition, and returns their count. They lead their partitions, so they
   ;; stay sorted and rank as before.
