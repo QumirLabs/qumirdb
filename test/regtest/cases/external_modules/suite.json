@@ -8,6 +8,7 @@
   "tables": {"t": "pair"},
   "variants": ["single", "threaded", "js"],
   "cases": {
+    "rust_integer_overflow.sql": {"order": "unordered"},
     "rust_struct_result.sql": {"order": "unordered"},
     "rust_text_argument.sql": {"tables": {"t": "words"}, "order": "unordered"},
     "kumir_function.sql": {"order": "unordered"},

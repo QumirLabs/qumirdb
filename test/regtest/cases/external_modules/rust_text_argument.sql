@@ -1,6 +1,6 @@
 -- A TEXT argument reaches Rust as StringView: a byte pointer and a length.
--- The is_null tests let LLVM drop the null-dereference panics of a Rust debug
--- build, which the browser cannot link (#1188).
+-- The pointer of an empty string may be null, so byte() never reads past
+-- size and also tests the pointer.
 CREATE MODULE text_fns LANGUAGE rust AS $$
 #[repr(C)]
 pub struct StringView { pub data: *const u8, pub size: i64 }
