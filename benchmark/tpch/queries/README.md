@@ -1,6 +1,6 @@
 # TPC-H benchmark queries
 
-`run_tpch.sh` runs the queries in two modes (`MODE=sexpr` default, `MODE=sql`),
+`run_tpch.sh` runs the queries in two modes (`MODE=sql` default, `MODE=sexpr`),
 both parametrized per scale from `../params/sf<N>.sh`:
 
 - **sexpr** — hand-written logical plans in [`sexpr/`](sexpr/). Table paths and

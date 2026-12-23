@@ -188,7 +188,7 @@ and keep the same output mode in comparisons. Use the benchmark runners to rende
 TPC-H templates with their scale parameters:
 
 ```sh
-MODE=sql QDB_ARGS="--jit:cache_dir=$PWD/build/jit-cache" \
+QDB_ARGS="--jit:cache_dir=$PWD/build/jit-cache" \
   OUT_DIR="$PWD/build/results/tpch" \
   bash benchmark/tpch/run_tpch.sh /path/to/tpch 100
 QDB_ARGS="--jit:cache_dir=$PWD/build/jit-cache" OUT_DIR="$PWD/build/results/tpcds" \
