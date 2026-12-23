@@ -4,6 +4,7 @@
 #include <qdb/scheduler/graph.h>
 #include <qdb/scheduler/impl/worker_pool.h>
 #include <qdb/scheduler/utils/mpmc.h>
+#include <qdb/scheduler/utils/work_permits.h>
 
 #include <atomic>
 #include <cstddef>
@@ -11,7 +12,6 @@
 #include <functional>
 #include <mutex>
 #include <optional>
-#include <semaphore>
 #include <string>
 
 namespace NQdb {
@@ -79,7 +79,7 @@ private:
     TMPMCQueue<TTaskNode*> Ready_;
     // One permit is released per task pushed to Ready_; idle workers block on
     // it (after a short spin) instead of busy-yielding until work arrives.
-    std::counting_semaphore<> WorkAvailable_{0};
+    TWorkPermits WorkAvailable_;
     std::atomic<size_t> UnfinishedRoots_ = 0;
     // Set with Error_, under ErrorMutex_; Work() reads it without the lock.
     std::atomic<bool> Failed_ = false;

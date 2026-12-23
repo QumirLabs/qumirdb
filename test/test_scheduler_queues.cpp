@@ -3,6 +3,7 @@
 #include <qdb/scheduler/utils/mpmc.h>
 #include <qdb/scheduler/utils/mpsc.h>
 #include <qdb/scheduler/utils/spsc.h>
+#include <qdb/scheduler/utils/work_permits.h>
 
 #include <atomic>
 #include <chrono>
@@ -391,6 +392,67 @@ TEST(MPMC, TransfersAllItemsWithMultipleProducersAndConsumers) {
     for (int i = 0; i < itemCount; ++i) {
         EXPECT_EQ(seen[i].load(std::memory_order_relaxed), 1) << i;
     }
+}
+
+TEST(WorkPermits, TakesOnlyReleasedPermits) {
+    TWorkPermits permits;
+    EXPECT_FALSE(permits.TryAcquire());
+    permits.Release(2);
+    EXPECT_TRUE(permits.TryAcquire());
+    permits.Acquire();
+    EXPECT_FALSE(permits.TryAcquire());
+}
+
+TEST(WorkPermits, ReleaseWakesParkedWorkers) {
+    constexpr int workerCount = 4;
+    TWorkPermits permits;
+    std::atomic<int> woken = 0;
+    std::vector<std::thread> workers;
+    for (int i = 0; i < workerCount; ++i) {
+        workers.emplace_back([&] {
+            permits.Acquire();
+            woken.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+    // Long enough for the workers to park, so Release has to wake them.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(woken.load(std::memory_order_relaxed), 0);
+    permits.Release();
+    permits.Release(workerCount - 1);
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    EXPECT_EQ(woken.load(std::memory_order_relaxed), workerCount);
+    EXPECT_FALSE(permits.TryAcquire());
+}
+
+TEST(WorkPermits, NeverLosesAPermit) {
+    constexpr int producerCount = 4;
+    constexpr int consumerCount = 4;
+    constexpr int permitsPerProducer = 20000;
+    TWorkPermits permits;
+    std::atomic<int> taken = 0;
+    std::vector<std::thread> threads;
+    for (int i = 0; i < consumerCount; ++i) {
+        threads.emplace_back([&] {
+            for (int j = 0; j < producerCount * permitsPerProducer / consumerCount; ++j) {
+                permits.Acquire();
+                taken.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (int i = 0; i < producerCount; ++i) {
+        threads.emplace_back([&] {
+            for (int j = 0; j < permitsPerProducer; ++j) {
+                permits.Release();
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    EXPECT_EQ(taken.load(std::memory_order_relaxed), producerCount * permitsPerProducer);
+    EXPECT_FALSE(permits.TryAcquire());
 }
 
 } // namespace
