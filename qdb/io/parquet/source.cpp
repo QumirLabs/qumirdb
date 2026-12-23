@@ -636,7 +636,8 @@ namespace {
 
 // The pool of a scan's window reads: a block freed is handed out again to the next allocation of
 // its size, so a window decodes into the buffers of the window before, still in cache, and the
-// allocator sees no traffic per window.
+// allocator sees no traffic per window. Without it TPC-H SF100 ran 2.6% slower on the Mac at 18
+// workers (system malloc); on hpz2 the extent allocator keeps freed blocks too, and it is neutral.
 class TWindowPool final : public arrow::MemoryPool {
 public:
     explicit TWindowPool(arrow::MemoryPool* base)
@@ -1478,6 +1479,8 @@ bool TParquetSource::NextWindowed(TRowSet& rowSet, IScanFilter* filter) {
         std::vector<std::shared_ptr<const TScanDictionary>> dictionaries(columns);
         for (size_t scan = 0; scan < ColumnScans_.size(); ++scan) {
             if (ColumnScans_[scan].Codes) {
+                // Freed first, so the read takes the 1 MiB block of the batch before (2^18 codes of
+                // 4 bytes) back from the pool rather than from the allocator.
                 windowed.BatchReads[scan] = {};
                 windowed.BatchReads[scan] = ColumnScans_[scan].Scan->Read(rows, nullptr, &windowed.Pool);
                 dictionaries[ColumnScans_[scan].Position] = windowed.BatchReads[scan].Dictionary;
