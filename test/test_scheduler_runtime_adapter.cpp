@@ -197,7 +197,6 @@ TFilteredBatch FilterKeys(TScanFilter& filter, std::vector<int64_t> first, std::
 // without reaching the stages after, which spend no pause on it.
 TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStages) {
     constexpr int64_t rows = 40000;
-    constexpr size_t batches = 12;
     std::vector<int64_t> quarter;
     std::vector<int64_t> all;
     for (int64_t key = 0; key < rows; ++key) {
@@ -207,7 +206,7 @@ TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStages) {
         }
     }
     // The first stage keeps a quarter of the keys of column 0, the second every key of
-    // column 1: a weak filter, which its pause policy stops probing after a few batches.
+    // column 1: a weak filter, which its pause policy stops probing after a sample.
     auto strong = KeyFilter(Context_, quarter);
     auto every = KeyFilter(Context_, all);
     TTaskNode consumer;
@@ -246,10 +245,17 @@ TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStages) {
     ASSERT_FALSE(rejected.empty());
     const std::vector<int64_t> rejectedSecond(second.begin(), second.begin() + static_cast<ptrdiff_t>(rejected.size()));
 
+    // The second stage sees the kept rows of each batch; its policy counts them, a sample of
+    // six scan batches of rows and a pause of four.
+    const auto policyBatches = [&](size_t count) {
+        return (count * TRuntimeFilterProbeState::PolicyBatchRows + kept - 1) / kept;
+    };
+    const size_t sampleBatches = policyBatches(6);
+    const size_t batches = sampleBatches + policyBatches(4) + 1;
     size_t pausedBatches = 0;
     for (size_t batch = 0; batch < batches; ++batch) {
         SCOPED_TRACE(batch);
-        if (batch == 7) {
+        if (batch == sampleBatches + 1) {
             // While the second stage pauses.
             const auto before = every->StatsSnapshot();
             const auto dropped = FilterKeys(filter, rejected, rejectedSecond);
@@ -274,8 +280,8 @@ TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStages) {
             }
         }
     }
-    // The weak sample of the first six batches pauses the next four, the dropped batch aside.
-    EXPECT_EQ(pausedBatches, 4u);
+    // The weak sample pauses the batches after it, the dropped batch aside.
+    EXPECT_EQ(pausedBatches, policyBatches(4));
     const auto strongStats = strong->StatsSnapshot();
     const auto everyStats = every->StatsSnapshot();
     EXPECT_EQ(strongStats.ProbeRows, batches * rows + rejected.size());
