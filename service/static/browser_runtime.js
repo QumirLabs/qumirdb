@@ -1321,7 +1321,11 @@ function createQdbEnv(getMemory, holder) {
     // counters when the query is instrumented.
     qdb_kernel_keep: (input) => toWasmPtr(runningTask('qdb_kernel_keep').keep(Number(input))),
     qdb_kernel_release: (kept) => runningTask('qdb_kernel_release').release(Number(kept)),
-    qdb_kernel_forget: (kept) => runningTask('qdb_kernel_forget').forget(Number(kept)),
+    // A pipeline takes a batch it keeps only for a column of dictionary codes,
+    // which the browser's sources do not read.
+    qdb_kernel_forget: () => {
+      throw new Error('qdb_kernel_forget: the browser has no dictionary codes');
+    },
     qdb_observe_hash: (table, side, join, buffers, count) => holder.task?.instrumentation?.hash(
       Number(table), Number(side), Number(join) !== 0, Number(buffers), Number(count)),
     qdb_observe_hash_released: (side) =>
@@ -2217,19 +2221,6 @@ class KernelTask {
       throw new Error('qdb_kernel_release: the batch is not kept');
     }
     this.releaseKept(kept);
-  }
-
-  // qdb_kernel_forget: qdb_rowset_take moved the kept batch into an output,
-  // whose owner record releases it.
-  forget(kept) {
-    if (!this.kept.has(kept)) {
-      throw new Error('qdb_kernel_forget: the batch is not kept');
-    }
-    if (readPointer(this.shared.arena.view(), kept + this.layout.rowset.destroy) !== 0) {
-      throw new Error('qdb_kernel_forget: the batch is not taken into an output');
-    }
-    this.kept.delete(kept);
-    this.shared.arena.free(kept);
   }
 
   releaseKept(kept) {
