@@ -195,11 +195,14 @@ int64_t ReadIndices(
     int32_t size = 0;
     const int64_t levels = static_cast<parquet::TypedColumnReader<TDType>&>(column).ReadBatchWithDictionary(
         batch, defLevels, nullptr, indices, valuesRead, &entries, &size);
-    uint32_t top = 0;
+    // An OR of compares, not an unsigned max: baseline x86-64 lacks that max (SSE4.1), and its
+    // emulation was 4x slower and 10% of single-threaded TPC-H q12 on a Zen 5 core.
+    const auto limit = static_cast<uint32_t>(size);
+    uint32_t outside = 0;
     for (int64_t i = 0; i < *valuesRead; ++i) {
-        top = std::max(top, static_cast<uint32_t>(indices[i]));
+        outside |= static_cast<uint32_t>(indices[i]) >= limit;
     }
-    if (*valuesRead > 0 && top >= static_cast<uint32_t>(size)) {
+    if (outside) {
         throw parquet::ParquetException("a dictionary index of column '", column.descr()->name(), "' is out of range");
     }
     dictionary = {entries, static_cast<size_t>(size)};
