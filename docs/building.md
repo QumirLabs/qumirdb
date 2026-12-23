@@ -293,7 +293,7 @@ for example:
     ...
 ```
 
-Run all discovered scales in s-expression mode:
+Run all discovered scales (`MODE=sexpr` runs the s-expression plans instead of SQL):
 
 ```bash
 benchmark/tpch/run_tpch.sh /path/to/tpch
@@ -302,7 +302,6 @@ benchmark/tpch/run_tpch.sh /path/to/tpch
 Run SF1 SQL query 21 with the single-threaded scheduler:
 
 ```bash
-MODE=sql \
 QDB_ARGS="--scheduler:mode=single" \
 benchmark/tpch/run_tpch.sh /path/to/tpch 1 21
 ```
@@ -310,7 +309,7 @@ benchmark/tpch/run_tpch.sh /path/to/tpch 1 21
 Run several queries:
 
 ```bash
-MODE=sql benchmark/tpch/run_tpch.sh /path/to/tpch 1 1,4,21
+benchmark/tpch/run_tpch.sh /path/to/tpch 1 1,4,21
 ```
 
 Benchmark logs are written to `./results/` by default. Override with `OUT_DIR`.
