@@ -2853,7 +2853,8 @@ TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {
     auto words = [&](const TPipelineKernel& kernel, const TPartialAggregatePolicy& policy, int64_t windowRows = 1024) {
         return PipelineStageWords({
             .WindowRows = windowRows,
-            .InputLayouts = PipelineInputLayouts(&input),
+            .InputLayouts = PipelineLayoutCodes(&input),
+            .OutputLayouts = PipelineLayoutCodes(&input),
             .Sink = TPipelineSink{
                 .StringMetadataBuffers = kernel.Sink->StringMetadataBuffers,
                 .Partial = policy,
@@ -2895,7 +2896,7 @@ TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {
         .SampleRows = 4, .MinReduction = 2, .MaxGroups = 1 << 20};
 
     // Distinct keys: once the sample is in, the table is emitted and every later
-    // batch passes through untouched, with the largest factor too.
+    // batch passes through, with the largest factor too.
     for (const uint64_t minReduction : {uint64_t{2}, uint64_t{1} << 62}) {
         auto policy = judgeAfterFour;
         policy.MinReduction = minReduction;
@@ -2907,7 +2908,8 @@ TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {
         run.Add(next.RowSet());
         auto outputs = run.TakeOutputs();
         ASSERT_EQ(outputs.size(), 1u);
-        EXPECT_EQ(outputs[0].Columns[0].Data, next.Columns[0].Data);
+        const auto* keys = reinterpret_cast<const int64_t*>(outputs[0].Columns[0].Data);
+        EXPECT_EQ(std::vector<int64_t>(keys, keys + outputs[0].RowCount), next.Keys);
         EXPECT_EQ(sums(std::move(outputs)), (TOutputs{{2, 110}}));
         EXPECT_TRUE(run.Finish().empty());
     }

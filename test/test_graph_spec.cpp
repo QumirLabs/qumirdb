@@ -213,6 +213,7 @@ TEST(GraphSpec, ScanPipelineRecordsRoundTrip)
         .In = {0, 2}, .Out = {1, 2}, .Kernel = 2, .Plan = {.Steps = {TFilterPlanData{}}}}));
     spec.Nodes.push_back(Node("pipeline", "", TPipelineNode{.Kernel = 4, .Plan = {
         .InputLayouts = {8, -1, 0},
+        .OutputLayouts = {0, -1, 8},
         .Steps = {
             TFilterPlanData{.KeptInputColumns = std::vector<int32_t>{2, 0}},
             TProjectPlanData{
@@ -266,6 +267,7 @@ TEST(GraphSpec, ScanPipelineRecordsRoundTrip)
     const auto& pipeline = std::get<TPipelineNode>(back.Nodes[6].Body);
     EXPECT_EQ(pipeline.Kernel, 4u);
     EXPECT_EQ(pipeline.Plan.InputLayouts, (std::vector<int64_t>{8, -1, 0}));
+    EXPECT_EQ(pipeline.Plan.OutputLayouts, (std::vector<int64_t>{0, -1, 8}));
     EXPECT_FALSE(pipeline.Plan.Sink);
     ASSERT_EQ(pipeline.Plan.Steps.size(), 2u);
     EXPECT_EQ(std::get<TFilterPlanData>(pipeline.Plan.Steps[0]).KeptInputColumns,
@@ -989,11 +991,11 @@ TEST(GraphSpec, RejectsInvalidSpecs)
         .ComputedIsString = {false},
         .ComputedIsNullable = {false}});
     expectMessage("project column index is out of range");
-    // A pipeline runs something, and its sink in windows.
+    // A pipeline runs something, in windows.
     spec.Nodes[1].Body = TPipelineNode{.In = {0, 0}, .Out = {1, 0}};
     expectMessage("a pipeline has a step or a sink");
     spec.Nodes[1].Body = TPipelineNode{.In = {0, 0}, .Out = {1, 0}, .Plan = {.Sink = TPipelineSink{}}};
-    expectMessage("a pipeline with a sink runs in windows");
+    expectMessage("a pipeline runs in windows");
 
     // Runtime filters need the runtime-filter kernel; records index the filter table.
     spec = FanOutSpec();

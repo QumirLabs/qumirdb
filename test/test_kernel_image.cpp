@@ -103,7 +103,7 @@ NKernel::TOperatorKernelSpec FilterSpec()
     return NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), KeyValueType(), Parse("(&& (> v 2) (!= k 4))"));
 }
 
-std::vector<uint8_t> RunFilter(const TGeneratedKernel& kernel)
+std::vector<uint8_t> RunFilter(const NTest::TStepKernel& kernel)
 {
     TKeyValueBatch batch{.Keys = {1, 2, 3, 4, 5}, .Values = {5, 1, 3, 9, 2}};
     return NTest::FilterSelection(kernel, batch.RowSet());
@@ -117,7 +117,7 @@ NKernel::TOperatorKernelSpec ProjectSpec()
     return NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types);
 }
 
-std::vector<int64_t> RunProject(const TGeneratedKernel& kernel)
+std::vector<int64_t> RunProject(const NTest::TStepKernel& kernel)
 {
     TKeyValueBatch batch{.Keys = {1, 2, 3}, .Values = {7, 8, 9}};
     auto output = NTest::ExecuteProjectKernel(kernel, batch.RowSet(), {8});

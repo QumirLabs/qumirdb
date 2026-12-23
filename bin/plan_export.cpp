@@ -2242,13 +2242,13 @@ struct TExecPlanCodec {
     }
 
     // A pipeline (kernel/state/pipeline.oz): the steps of the Fused nodes before
-    // it and its own stage. The browser does not know its L2, so a sink runs in
+    // it and its own stage. The browser does not know its L2, so it runs in
     // fixed windows, and keeps every aggregate in the swiss table.
     void AddPipelineNode(const NQdb::TExecPlanNode& node)
     {
         auto plan = *node.Pipeline;
+        plan.WindowRows = NQdb::NScheduler::FallbackPipelineWindowRows;
         if (plan.Sink) {
-            plan.WindowRows = NQdb::NScheduler::FallbackPipelineWindowRows;
             plan.Sink->Table = {.InitialCapacity = EstimateAggregateInitialCapacity(
                 *static_cast<const NQdb::TAggregateOperator*>(node.Operator), 1)};
         }

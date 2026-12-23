@@ -323,12 +323,14 @@ struct TPipelineSink {
     }
 };
 
-// What a pipeline needs besides its kernel. With a sink, it runs a batch in
-// windows of WindowRows rows, slicing the input columns by their layout codes:
-// a width in bytes, 0 for a bitmap, -1 for a string.
+// What a pipeline needs besides its kernel. It runs a batch in windows of
+// WindowRows rows, slicing the input columns by their layout codes: a width in
+// bytes, 0 for a bitmap, -1 for a string. The rows no aggregate takes are packed
+// into columns of OutputLayouts.
 struct TPipelinePlan {
     int64_t WindowRows = 0;
     std::vector<int64_t> InputLayouts;
+    std::vector<int64_t> OutputLayouts;
     std::vector<TPipelineStep> Steps;
     std::optional<TPipelineSink> Sink;
 
@@ -336,14 +338,16 @@ struct TPipelinePlan {
     {
         v(self.WindowRows);
         v(self.InputLayouts);
+        v(self.OutputLayouts);
         v(self.Steps);
         v(self.Sink);
     }
 };
 
 // The words of a pipeline (kernel/state/pipeline.oz): the window rows, the
-// count and the layout codes of the input columns, the count of parts, then per
-// part, the steps, the sink and its tail, the count of its words and its words.
+// count and the layout codes of the input columns, then of the output columns,
+// the count of parts, then per part, the steps, the sink and its tail, the
+// count of its words and its words.
 inline std::vector<int64_t> PipelineStageWords(const TPipelinePlan& plan)
 {
     std::vector<std::vector<int64_t>> parts;
@@ -368,6 +372,8 @@ inline std::vector<int64_t> PipelineStageWords(const TPipelinePlan& plan)
     }
     std::vector<int64_t> words{plan.WindowRows, static_cast<int64_t>(plan.InputLayouts.size())};
     words.insert(words.end(), plan.InputLayouts.begin(), plan.InputLayouts.end());
+    words.push_back(static_cast<int64_t>(plan.OutputLayouts.size()));
+    words.insert(words.end(), plan.OutputLayouts.begin(), plan.OutputLayouts.end());
     words.push_back(static_cast<int64_t>(parts.size()));
     for (const auto& part : parts) {
         words.push_back(static_cast<int64_t>(part.size()));

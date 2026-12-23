@@ -211,8 +211,8 @@ std::shared_ptr<const TKernelCode> BindPipelineCode(const TPipelineNode& node, c
     if (plan.Steps.empty() && !plan.Sink) {
         Invalid("a pipeline has a step or a sink");
     }
-    if (plan.Sink && plan.WindowRows <= 0) {
-        Invalid("a pipeline with a sink runs in windows");
+    if (plan.WindowRows <= 0) {
+        Invalid("a pipeline runs in windows");
     }
     return std::make_shared<TKernelCode>(TKernelCode{
         .Slot = SlotAt(context, node.Kernel),

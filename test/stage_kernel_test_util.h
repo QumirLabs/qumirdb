@@ -13,37 +13,79 @@
 
 #include <cstdint>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace NQdb::NTest {
 
-// A pipeline kernel of one filter or project step (kernel/state/pipeline.oz).
-inline TGeneratedKernel CompileFilterKernel(TKernelCompiler& compiler, const NKernel::TOperatorKernelSpec& spec)
+// A pipeline kernel of one filter or project step, with the layout codes of
+// the rows it reads.
+struct TStepKernel : TGeneratedKernel {
+    std::vector<int64_t> InputLayouts;
+};
+
+inline TStepKernel CompileStepKernel(
+    TKernelCompiler& compiler, EPipelineStepKind kind, const NKernel::TOperatorKernelSpec& spec)
 {
-    return compiler.CompilePipeline({{.Kind = EPipelineStepKind::Filter, .Spec = &spec}}).Kernel;
+    return {compiler.CompilePipeline({{.Kind = kind, .Spec = &spec}}).Kernel, PipelineLayoutCodes(spec.InputSchemas.at(0))};
 }
 
-inline TGeneratedKernel CompileFilterKernel(TKernelCompiler&& compiler, const NKernel::TOperatorKernelSpec& spec)
+inline TStepKernel CompileFilterKernel(TKernelCompiler& compiler, const NKernel::TOperatorKernelSpec& spec)
+{
+    return CompileStepKernel(compiler, EPipelineStepKind::Filter, spec);
+}
+
+inline TStepKernel CompileFilterKernel(TKernelCompiler&& compiler, const NKernel::TOperatorKernelSpec& spec)
 {
     return CompileFilterKernel(compiler, spec);
 }
 
-inline TGeneratedKernel CompileProjectKernel(TKernelCompiler& compiler, const NKernel::TOperatorKernelSpec& spec)
+inline TStepKernel CompileProjectKernel(TKernelCompiler& compiler, const NKernel::TOperatorKernelSpec& spec)
 {
-    return compiler.CompilePipeline({{.Kind = EPipelineStepKind::Project, .Spec = &spec}}).Kernel;
+    return CompileStepKernel(compiler, EPipelineStepKind::Project, spec);
 }
 
-inline TGeneratedKernel CompileProjectKernel(TKernelCompiler&& compiler, const NKernel::TOperatorKernelSpec& spec)
+inline TStepKernel CompileProjectKernel(TKernelCompiler&& compiler, const NKernel::TOperatorKernelSpec& spec)
 {
     return CompileProjectKernel(compiler, spec);
 }
 
-// The words of a pipeline of one step over whole batches.
-inline std::vector<int64_t> StepWords(TPipelineStep step)
+// The words of a pipeline of `step` of kernel, which hands on its rows in
+// windows of windowRows rows.
+inline std::vector<int64_t> StepWords(
+    const TStepKernel& kernel,
+    TPipelineStep step,
+    int64_t windowRows = NScheduler::FallbackPipelineWindowRows)
 {
-    return PipelineStageWords({.Steps = {std::move(step)}});
+    std::vector<int64_t> output;
+    if (const auto* filter = std::get_if<TFilterPlanData>(&step)) {
+        if (!filter->KeptInputColumns) {
+            output = kernel.InputLayouts;
+        } else {
+            for (const auto column : *filter->KeptInputColumns) {
+                output.push_back(kernel.InputLayouts.at(column));
+            }
+        }
+    } else {
+        const auto& project = std::get<TProjectPlanData>(step);
+        for (const auto& column : project.Columns) {
+            if (!column.Computed) {
+                output.push_back(kernel.InputLayouts.at(column.Index));
+            } else if (project.ComputedIsString.at(column.Index)) {
+                output.push_back(-1);
+            } else {
+                output.push_back(static_cast<int64_t>(project.ComputedWidths.at(column.Index)));
+            }
+        }
+    }
+    return PipelineStageWords({
+        .WindowRows = windowRows,
+        .InputLayouts = kernel.InputLayouts,
+        .OutputLayouts = std::move(output),
+        .Steps = {std::move(step)},
+    });
 }
 
 // An aggregate kernel as the lowering makes it: the sink of a pipeline of no
@@ -57,7 +99,7 @@ inline TAggregateKernel CompileAggregateKernel(TKernelCompiler& compiler, const 
 {
     const TPipelineSinkSpec sink{.Kind = EPipelineSinkKind::Aggregate, .Spec = &spec};
     auto pipeline = compiler.CompilePipeline({}, &sink);
-    return {*pipeline.Sink, std::move(pipeline.Kernel.Slot), PipelineInputLayouts(spec.InputSchemas.at(0))};
+    return {*pipeline.Sink, std::move(pipeline.Kernel.Slot), PipelineLayoutCodes(spec.InputSchemas.at(0))};
 }
 
 inline TAggregateKernel CompileAggregateKernel(TKernelCompiler&& compiler, const NKernel::TOperatorKernelSpec& spec)
@@ -83,7 +125,7 @@ inline std::vector<int64_t> AggregateWords(
 inline TRowSet ExecuteStageKernel(
     const TGeneratedKernel& kernel,
     TRowSet input,
-    const std::vector<int64_t>& words = StepWords(TFilterPlanData{}),
+    const std::vector<int64_t>& words,
     void** regexes = nullptr)
 {
     // The state lives in the heap of the call, as in a query's task heap.
@@ -235,7 +277,7 @@ inline std::vector<TRowSet> RunStageKernel(
 // computed column k of the given widths; a string column is a width 16 view buffer.
 // The caller releases the output.
 inline TRowSet ExecuteProjectKernel(
-    const TGeneratedKernel& kernel,
+    const TStepKernel& kernel,
     TRowSet input,
     std::vector<size_t> widths,
     std::vector<bool> isString = {},
@@ -247,16 +289,32 @@ inline TRowSet ExecuteProjectKernel(
     for (size_t k = 0; k < plan.ComputedWidths.size(); ++k) {
         plan.Columns.push_back({.Computed = true, .Index = static_cast<int32_t>(k)});
     }
-    return ExecuteStageKernel(kernel, input, StepWords(std::move(plan)), regexes);
+    return ExecuteStageKernel(kernel, input, StepWords(kernel, std::move(plan)), regexes);
 }
 
-// The selection a filter kernel computes over the rows input.Selection selects.
-// The input stays the caller's: the kernel takes an unowned copy.
-inline std::vector<uint8_t> FilterSelection(const TGeneratedKernel& kernel, TRowSet input)
+// The selection a filter kernel computes over the rows input.Selection selects,
+// 0xff for a row that passes. The kernel reads the input with a column of row
+// numbers appended, which the rows that pass hand on. The input stays the
+// caller's: the kernel takes an unowned copy.
+inline std::vector<uint8_t> FilterSelection(const TStepKernel& kernel, TRowSet input)
 {
+    std::vector<int64_t> rows(input.RowCount);
+    std::iota(rows.begin(), rows.end(), 0);
+    std::vector<TColumn> columns(input.Columns, input.Columns + input.ColumnCount);
+    columns.push_back(TColumn{.Data = reinterpret_cast<char*>(rows.data())});
+    input.Columns = columns.data();
+    input.ColumnCount = static_cast<int64_t>(columns.size());
     input.Destroy = nullptr;
-    auto output = ExecuteStageKernel(kernel, input);
-    std::vector<uint8_t> selection(output.Selection, output.Selection + output.RowCount);
+    auto numbered = kernel;
+    numbered.InputLayouts.push_back(sizeof(int64_t));
+    auto output = ExecuteStageKernel(kernel, input, StepWords(numbered, TFilterPlanData{}));
+    std::vector<uint8_t> selection(rows.size());
+    if (output.RowCount > 0) {
+        const auto* passed = reinterpret_cast<const int64_t*>(output.Columns[columns.size() - 1].Data);
+        for (int64_t i = 0; i < output.RowCount; ++i) {
+            selection[passed[i]] = 0xff;
+        }
+    }
     Release(&output);
     return selection;
 }

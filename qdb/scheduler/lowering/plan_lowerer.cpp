@@ -1125,7 +1125,7 @@ public:
         const auto kernel = TKernelCompiler(KernelOptions(group, stageId))
             .CompilePipeline(steps, sink ? &sinkSpec : nullptr);
 
-        TPipelinePlan plan{.InputLayouts = PipelineInputLayouts(pipeline.InputType)};
+        TPipelinePlan plan{.InputLayouts = PipelineLayoutCodes(pipeline.InputType)};
         for (const auto& step : pipeline.Steps) {
             plan.Steps.push_back(step.Plan);
         }
@@ -1138,10 +1138,11 @@ public:
                 .Partial = sink->Policy,
                 .PassThrough = sink->PassThrough ? std::optional(sink->PassThrough->Plan) : std::nullopt,
             };
-            plan.WindowRows = NScheduler::PipelineWindowRows(PipelineRowBytes(plan));
             label += AggregateTableLabel(table);
             outputType = sink->Spec.OutputSchema;
         }
+        plan.OutputLayouts = PipelineLayoutCodes(outputType);
+        plan.WindowRows = NScheduler::PipelineWindowRows(PipelineRowBytes(plan));
         SetRowType(output, outputType);
         std::vector<NScheduler::TTaskNode*> nodes;
         for (size_t task = 0; task < pipeline.Inputs.size(); ++task) {
