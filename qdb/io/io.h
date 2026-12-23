@@ -127,7 +127,8 @@ using TSourceWake = std::function<void()>;
 // A batch whose columns its source decodes a window at a time, as a pipeline asks for them
 // (kernel/state/pipeline.oz): a window stays in cache from its decode to the pipeline's sink.
 // Such a batch has no columns of its own; its Private is the IBatchWindows and its Destroy is
-// DestroyBatchWindows. It does not leave the task that reads its source.
+// DestroyBatchWindows. Only the task that reads its source reads its windows; an output that
+// takes the batch for its columns of codes keeps it for their dictionaries.
 class IBatchWindows {
 public:
     virtual ~IBatchWindows() = default;
