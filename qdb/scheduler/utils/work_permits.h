@@ -10,7 +10,7 @@ namespace NScheduler {
 
 // Permits for idle workers, one per queued task. Acquire polls briefly, then parks;
 // Release enters the kernel only for a parked worker. Unlike std::counting_semaphore,
-// it never calls sched_yield and spins the same on every platform.
+// it never calls sched_yield and polls the same number of times on every platform.
 class TWorkPermits {
 public:
     bool TryAcquire();

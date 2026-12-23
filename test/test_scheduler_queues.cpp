@@ -403,7 +403,7 @@ TEST(WorkPermits, TakesOnlyReleasedPermits) {
     EXPECT_FALSE(permits.TryAcquire());
 }
 
-TEST(WorkPermits, ReleaseWakesParkedWorkers) {
+TEST(WorkPermits, ReleaseWakesAsManyParkedWorkersAsPermits) {
     constexpr int workerCount = 4;
     TWorkPermits permits;
     std::atomic<int> woken = 0;
@@ -414,11 +414,22 @@ TEST(WorkPermits, ReleaseWakesParkedWorkers) {
             woken.fetch_add(1, std::memory_order_relaxed);
         });
     }
+    auto expectWoken = [&](int count) {
+        while (woken.load(std::memory_order_relaxed) < count) {
+            std::this_thread::yield();
+        }
+        // A worker woken without a permit of its own would show up within this time.
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        EXPECT_EQ(woken.load(std::memory_order_relaxed), count);
+    };
     // Long enough for the workers to park, so Release has to wake them.
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     EXPECT_EQ(woken.load(std::memory_order_relaxed), 0);
     permits.Release();
-    permits.Release(workerCount - 1);
+    expectWoken(1);
+    permits.Release(2);
+    expectWoken(3);
+    permits.Release(workerCount - 3);
     for (auto& worker : workers) {
         worker.join();
     }
