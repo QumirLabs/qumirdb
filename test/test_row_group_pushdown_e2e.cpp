@@ -220,7 +220,7 @@ TRunResult RunQuery(
         auto lowered = NScheduler::LowerPlanToGraph(plan, SharedTestTypes(), settings, &diagnostics, TestAnnotation());
         const auto lanes = std::ranges::count_if(
             lowered.Graph->Nodes(), [](const auto& node) {
-                return node->DebugKind == "source";
+                return !ScanLaneLabel(*node).empty();
             });
         EXPECT_EQ(lanes, enablePruning ? 1 : 3);
         EXPECT_NE(diagnostics.str().find(" bytes=" + std::to_string(projectedBytes)),
@@ -390,8 +390,8 @@ TEST(RowGroupPushdownE2E, AutoJoinRunsWithUnequalSourceWidths) {
     auto lowered = NScheduler::LowerPlanToGraph(plan, SharedTestTypes(), settings, nullptr, TestAnnotation());
     std::unordered_map<std::string, size_t> lanes;
     for (const auto& node : lowered.Graph->Nodes()) {
-        if (node->DebugKind == "source") {
-            ++lanes[node->DebugLabel];
+        if (const auto label = ScanLaneLabel(*node); !label.empty()) {
+            ++lanes[std::string(label)];
         }
     }
     EXPECT_EQ(lanes.at("source l"), 2u);

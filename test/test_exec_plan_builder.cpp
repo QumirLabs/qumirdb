@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include "mock_source.h"
+#include "plan_runner.h"
 #include "test_types.h"
 #include "expected_result.h"
 #include "test_util.h"
@@ -257,8 +258,8 @@ TBuiltPlan Lower(
     std::vector<TBuiltPlan::TRepartition> repartitions;
     std::unordered_map<std::string, size_t> sourceLanes;
     for (const auto& node : lowered.Graph->Nodes()) {
-        if (node->DebugKind == "source") {
-            ++sourceLanes[node->DebugLabel];
+        if (const auto label = ScanLaneLabel(*node); !label.empty()) {
+            ++sourceLanes[std::string(label)];
         }
     }
     // The shuffle tasks of one exchange share a task group.
@@ -904,10 +905,20 @@ size_t CountNodes(const NScheduler::TGraphSpec& spec)
 }
 
 // Whether a task is a pipeline that ends in an aggregate, a partial one or not.
+// The plan of a pipeline task, also of one that runs its scan first, else null.
+const TPipelinePlan* PipelinePlan(const NScheduler::TNodeSpec& node)
+{
+    if (const auto* pipeline = std::get_if<NScheduler::TPipelineNode>(&node.Body)) {
+        return &pipeline->Plan;
+    }
+    const auto* scan = std::get_if<NScheduler::TParquetScanNode>(&node.Body);
+    return scan && scan->Pipeline ? &scan->Pipeline->Plan : nullptr;
+}
+
 bool IsAggregate(const NScheduler::TNodeSpec& node, bool partial = false)
 {
-    const auto* pipeline = std::get_if<NScheduler::TPipelineNode>(&node.Body);
-    return pipeline && pipeline->Plan.Sink && pipeline->Plan.Sink->Partial.has_value() == partial;
+    const auto* plan = PipelinePlan(node);
+    return plan && plan->Sink && plan->Sink->Partial.has_value() == partial;
 }
 
 size_t CountAggregates(const NScheduler::TGraphSpec& spec, bool partial = false)
@@ -1722,7 +1733,7 @@ std::vector<std::string> ExpectPartialAggregateFromSpec(NScheduler::TSettings se
             EXPECT_EQ(CountAggregates(spec), 2u);
             for (const auto& node : spec.Nodes) {
                 if (IsAggregate(node, /*partial=*/true)) {
-                    const auto& sink = *std::get<NScheduler::TPipelineNode>(node.Body).Plan.Sink;
+                    const auto& sink = *PipelinePlan(node)->Sink;
                     EXPECT_TRUE(sink.PassThrough);
                     EXPECT_EQ(sink.Partial->SampleRows, settings.Aggregate.PartialSampleRows);
                     EXPECT_EQ(sink.Partial->MinReduction, settings.Aggregate.PartialMinReductionFactor);

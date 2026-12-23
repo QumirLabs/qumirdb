@@ -1335,6 +1335,11 @@ function createQdbEnv(getMemory, holder) {
       holder.task?.instrumentation?.releaseAt(Number(batch), Number(input)),
     // The browser reports a pipeline as one stage, without its steps.
     qdb_observe_step: () => {},
+    // The browser's scans hand their batches to the pipelines through connections.
+    qdb_batch_windowed: () => 0n,
+    qdb_batch_window: () => {
+      throw new Error('qdb_batch_window: the browser has no windowed batches');
+    },
 
     // builtin::memcmp is declared as an external symbol rather than lowered to
     // an LLVM intrinsic, so wasm imports it. Returns i32, not i64.

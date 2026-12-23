@@ -82,9 +82,12 @@ public:
     const TStatsPtr Stats() const override;
     bool Next(TRowSet& rowSet) override;
     bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override;
+    bool NextWindowed(TRowSet& rowSet, IScanFilter* filter) override;
 
 private:
     friend class TParquetFile;
+    friend class TParquetBatchWindows;
+    struct TWindowed;
     TParquetSource(
         std::shared_ptr<TParquetFileData> file,
         std::optional<std::vector<int>> rowGroups,
@@ -98,14 +101,21 @@ private:
     void SelectColumns();
     void RefreshSchema();
     bool Read(TRowSet& rowSet, IScanFilter* filter);
+    // The rows of the next batch, 0 after the last.
+    int64_t NextBatchRows();
     // Read, with the errors of the Parquet reader not yet tied to the file.
     bool ReadNext(TRowSet& rowSet, IScanFilter* filter);
+    // IBatchWindows::Window of the batch NextWindowed handed out last.
+    size_t Window(size_t start, size_t rows, TRowSet& view);
+    // Window, with the errors of the Parquet reader not yet tied to the file.
+    size_t ReadWindow(size_t start, int64_t rows, TRowSet& view);
     // The ColumnScans_ of the row `columns` when they all are FixedWidth, else none.
     std::vector<size_t> KeyScans(std::span<const int64_t> columns) const;
-    // Decodes the `scans` of a batch of `rows` into `reads` and runs `filter` over them: the
-    // rows it keeps.
+    // Decodes the `scans` of a batch of `rows` into `reads`, from `pool` when given, and runs
+    // `filter` over them: the rows it keeps.
     size_t FilterKeys(
-        int64_t rows, const std::vector<size_t>& scans, IScanFilter& filter, std::vector<TColumnRead>& reads);
+        int64_t rows, const std::vector<size_t>& scans, IScanFilter& filter, std::vector<TColumnRead>& reads,
+        arrow::MemoryPool* pool = nullptr);
     // The batch of the next `rows` rows: `reads` holds the columns already read. With
     // `selection`, the other columns are stored for the rows it keeps (TParquetColumnScan::Read).
     void ReadBatch(
@@ -128,6 +138,8 @@ private:
     std::vector<int> SelectedColumns_;
     struct TColumnScan {
         size_t Position = 0;
+        // Whether the scan reads dictionary codes.
+        bool Codes = false;
         std::unique_ptr<TParquetColumnScan> Scan;
     };
     std::vector<TColumnScan> ColumnScans_;
@@ -135,6 +147,7 @@ private:
     std::vector<int> ReaderRowGroups_;
     size_t ReaderRowGroupIndex_ = 0;
     int64_t ReaderRowOffset_ = 0;
+    std::unique_ptr<TWindowed> Windowed_;
 };
 
 } // namespace NQdb

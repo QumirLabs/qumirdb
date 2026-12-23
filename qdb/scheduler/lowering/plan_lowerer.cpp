@@ -1145,6 +1145,30 @@ public:
         plan.WindowRows = NScheduler::PipelineWindowRows(PipelineRowBytes(plan));
         SetRowType(output, outputType);
         std::vector<NScheduler::TTaskNode*> nodes;
+        // A scan whose lanes the pipeline reads one-to-one runs in its tasks, first of their stages:
+        // the pipeline decodes the batches of a lane a window at a time, which stays in cache.
+        if (const auto scanStage = FusableScan(pipeline); scanStage != InvalidExecStageId) {
+            ExecStages_[scanStage - 1].FusedInto = stageId;
+            ExecStages_[(pipeline.Steps.empty() ? stageId : pipeline.Steps.front().StageId) - 1].FusedInput = scanStage;
+            fused.insert(fused.begin(), {
+                .ExecStageId = scanStage,
+                .DebugKind = "source",
+                .Widths = InstrumentationColumnWidths(pipeline.InputType),
+            });
+            AppendKernelSlots();
+            for (size_t task = 0; task < pipeline.Inputs.size(); ++task) {
+                auto& node = *pipeline.Inputs[task].Producers.front().first;
+                RunPipelineInScanLane(node, {
+                    .ExecStageId = stageId,
+                    .TaskGroupId = stageId,
+                    .DebugKind = sink ? "aggregate" : pipeline.Steps.back().Label,
+                    .DebugLabel = node.DebugLabel + " -> " + label,
+                    .FusedStages = fused,
+                }, {.Kernel = kernel.Kernel.Index, .Plan = plan}, output, outputLane + task);
+                nodes.push_back(&node);
+            }
+            return nodes;
+        }
         for (size_t task = 0; task < pipeline.Inputs.size(); ++task) {
             const auto& input = pipeline.Inputs[task];
             auto& node = AddNode({
@@ -1166,6 +1190,56 @@ public:
             nodes.push_back(&node);
         }
         return nodes;
+    }
+
+    // The exec stage of the scan whose lanes write the inputs of `pipeline` one-to-one, else
+    // InvalidExecStageId.
+    TExecStageId FusableScan(const TOpenPipeline& pipeline) const
+    {
+        TExecStageId stage = InvalidExecStageId;
+        for (const auto& input : pipeline.Inputs) {
+            if (input.Producers.size() != 1
+                || input.Connection->Kind() != NScheduler::EConnectionKind::OneToOne)
+            {
+                return InvalidExecStageId;
+            }
+            const auto* node = input.Producers.front().first;
+            const auto& record = NodeSpecs_[node->ExecutionSlot];
+            const auto* scan = record ? std::get_if<NScheduler::TParquetScanNode>(&record->Body) : nullptr;
+            if (!scan || scan->Pipeline || (stage != InvalidExecStageId && node->ExecStageId != stage)) {
+                return InvalidExecStageId;
+            }
+            stage = node->ExecStageId;
+        }
+        return stage;
+    }
+
+    // Turns scan lane `node` into a task of a pipeline, which `stage` describes: the lane runs
+    // `pipeline` over its batches and writes the rows to lane `lane` of `output`.
+    void RunPipelineInScanLane(
+        NScheduler::TTaskNode& node,
+        NScheduler::TNodeSpec stage,
+        NScheduler::TScanPipelineSpec pipeline,
+        NScheduler::IConnection& output,
+        size_t lane)
+    {
+        auto& record = *NodeSpecs_[node.ExecutionSlot];
+        auto& scan = std::get<NScheduler::TParquetScanNode>(record.Body);
+        scan.Out = PortSpec(Graph_, &output, lane);
+        scan.Pipeline = std::move(pipeline);
+        stage.Body = std::move(record.Body);
+        record = std::move(stage);
+        node.ExecStageId = record.ExecStageId;
+        node.TaskGroupId = record.TaskGroupId;
+        node.DebugKind = record.DebugKind;
+        node.DebugLabel = record.DebugLabel;
+        node.FusedStages = record.FusedStages;
+        const NScheduler::TOutputPort port{.Connection = &output, .Lane = lane};
+        const auto& spec = *std::get<NScheduler::TParquetScanNode>(record.Body).Pipeline;
+        Graph_.WrapTask(node, [&](std::unique_ptr<NScheduler::ITask> task) {
+            std::unique_ptr<NScheduler::TSourceTask> source(static_cast<NScheduler::TSourceTask*>(task.release()));
+            return NScheduler::MakeScanPipelineTask(spec, std::move(source), port, TaskContext_);
+        });
     }
 
     // `aggregate` over rows of inputType in stage stageId, as the sink of a

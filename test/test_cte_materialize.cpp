@@ -280,7 +280,8 @@ TEST(CteMaterialize, ParallelSpoolKeepsDefinitionLanes) {
         }
         auto lowered = NScheduler::LowerPlanToGraph(
             BuildOptimizedPlan(sql, sources), SharedTestTypes(), settings, nullptr, TestAnnotation());
-        EXPECT_EQ(CountTasks(*lowered.Graph, "source"), 4u);
+        EXPECT_EQ(std::ranges::count_if(lowered.Graph->Nodes(),
+            [](const auto& node) { return !ScanLaneLabel(*node).empty(); }), 4);
         EXPECT_EQ(CountTasks(*lowered.Graph, "cte-producer"), 4u);
         EXPECT_EQ(CountTasks(*lowered.Graph, "cte-consumer"), 8u);
         EXPECT_EQ(lowered.Lanes, 8u);

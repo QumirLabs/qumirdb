@@ -928,6 +928,8 @@
   ;; Runs the windows of batch from Next on through the steps and the sink. An
   ;; output of the aggregate ends the call: the batch is kept for the windows
   ;; left. The output's rows of the batch go out once its last window is done.
+  ;; A batch of a scan the task reads (qdb_batch_windowed) has its windows
+  ;; decoded by the scan, which drops those its runtime filters reject.
   (fun qdb_pipeline_windows
        ((var pipeline <ptr PipelineState>)
         (var batch <ptr TRowSet>)
@@ -939,6 +941,7 @@
       (var view = (field state View))
       (var sink = (field state Sink))
       (var rows_out = (field state Output))
+      (var windowed = (!= (call qdb_batch_windowed batch) 0))
       (while (< (field (index pipeline 0) Next) n)
         (block
           (var start = (field (index pipeline 0) Next))
@@ -946,28 +949,35 @@
           (if (> rows window)
             (block (= rows window)))
           (field_assign (index pipeline 0) Next (+ start rows))
-          (call qdb_pipeline_slice pipeline (index batch 0) start rows)
-          (call qdb_pipeline_run (field state Steps) (field state StepCount) view window #t
-            (field (index pipeline 0) Fresh))
-          (field_assign (index pipeline 0) Fresh #f)
-          (if (&& (!= (cast sink i64) 0) (! (call qdb_pipeline_passing state)))
+          (var selected = rows)
+          (if windowed
+            (block (= selected (call qdb_batch_window batch start rows view)))
+            (block (call qdb_pipeline_slice pipeline (index batch 0) start rows)))
+          (if (> selected 0)
             (block
-              (var status = (call (field state SinkExecute) sink 0 view output))
-              (if (== status (call qdb_kernel_error))
-                (block (return status)))
-              (if (&& (|| (> (field output RowCount) 0) (!= (cast (field output Private) i64) 0))
-                      (< (+ start rows) n))
+              ;; Step -1: a scan the task reads, the stage before the first step.
+              (call qdb_observe_step view -1)
+              (call qdb_pipeline_run (field state Steps) (field state StepCount) view window #t
+                (field (index pipeline 0) Fresh))
+              (field_assign (index pipeline 0) Fresh #f)
+              (if (&& (!= (cast sink i64) 0) (! (call qdb_pipeline_passing state)))
                 (block
-                  (if (== (cast (field (index pipeline 0) Kept) i64) 0)
-                    (block (field_assign (index pipeline 0) Kept (call qdb_kernel_keep batch))))
-                  (return (call qdb_kernel_has_output)))))
-            (block
-              (if (!= (cast sink i64) 0)
+                  (var status = (call (field state SinkExecute) sink 0 view output))
+                  (if (== status (call qdb_kernel_error))
+                    (block (return status)))
+                  (if (&& (|| (> (field output RowCount) 0) (!= (cast (field output Private) i64) 0))
+                          (< (+ start rows) n))
+                    (block
+                      (if (== (cast (field (index pipeline 0) Kept) i64) 0)
+                        (block (field_assign (index pipeline 0) Kept (call qdb_kernel_keep batch))))
+                      (return (call qdb_kernel_has_output)))))
                 (block
-                  (call qdb_pipeline_run (field state Tail) (field state TailCount) view window #f
-                    (field (index pipeline 0) TailFresh))
-                  (field_assign (index pipeline 0) TailFresh #f)))
-              (call qdb_output_append rows_out view n)))))
+                  (if (!= (cast sink i64) 0)
+                    (block
+                      (call qdb_pipeline_run (field state Tail) (field state TailCount) view window #f
+                        (field (index pipeline 0) TailFresh))
+                      (field_assign (index pipeline 0) TailFresh #f)))
+                  (call qdb_output_append rows_out view n)))))))
       (var kept = (field (index pipeline 0) Kept))
       (field_assign (index pipeline 0) Kept (cast 0 <ptr TRowSet>))
       (var taken = #f)

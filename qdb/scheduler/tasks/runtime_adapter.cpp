@@ -276,8 +276,9 @@ EAuxInputStatus TAuxInput::Poll() const {
     return producers;
 }
 
-TSourceCode::TSourceCode(TNext next, TBindWake bindWake)
+TSourceCode::TSourceCode(TNext next, TNext nextWindowed, TBindWake bindWake)
     : Next(std::move(next))
+    , NextWindowed(std::move(nextWindowed))
     , BindWake(std::move(bindWake))
 {}
 
@@ -385,6 +386,28 @@ TScanFilter* TSourceTask::Filter() const {
     return Filter_.get();
 }
 
+ETaskResult TSourceTask::Read(const TSourceCode::TNext& next, TRowSet& rowSet) {
+    auto result = next(State_.get(), rowSet);
+    // A run answers OK only when it hands on a batch, so it reads on past the empty ones.
+    while (result == ETaskResult::OK && !rowSet.RowCount) {
+        Release(&rowSet);
+        rowSet = TRowSet{};
+        result = next(State_.get(), rowSet);
+    }
+    Finished_ = result == ETaskResult::FINISHED;
+    return result;
+}
+
+ETaskResult TSourceTask::ReadWindowed(TRowSet& rowSet) {
+    if (Finished_) {
+        return ETaskResult::FINISHED;
+    }
+    if (Filter_ && AuxInputPending(Filter_->AuxInput())) {
+        return ETaskResult::NEED_DATA;
+    }
+    return Read(Code_->NextWindowed, rowSet);
+}
+
 bool TSourceTask::WantsInput(const TTaskEdge& edge) const noexcept {
     return !Filter_ || WantsAuxInput(Filter_->AuxInput(), edge);
 }
@@ -421,18 +444,11 @@ ETaskResult TSourceTask::Execute() {
     }
 
     TRowSet rowSet{};
-    auto next = Code_->Next(State_.get(), rowSet);
-    // A run answers OK only when it pushes a batch, so it reads on past the empty ones.
-    while (next == ETaskResult::OK && !rowSet.RowCount) {
-        Release(&rowSet);
-        rowSet = TRowSet{};
-        next = Code_->Next(State_.get(), rowSet);
-    }
+    const auto next = Read(Code_->Next, rowSet);
     if (next == ETaskResult::WAITING) {
         return ETaskResult::WAITING;
     }
     if (next == ETaskResult::FINISHED) {
-        Finished_ = true;
         Output_.Finish();
         return ETaskResult::FINISHED;
     }
@@ -509,9 +525,14 @@ bool TScanFilter::Begin(size_t rows, const uint8_t* selection) {
         }
         return false;
     }
-    Selection_ = std::make_unique_for_overwrite<uint8_t[]>(rows);
-    // A previous filter may have hashed a different key: only the last one's hashes go on.
-    Hashes_ = Stages_.back().Active ? std::make_unique_for_overwrite<uint64_t[]>(rows) : nullptr;
+    if (Capacity_ < rows) {
+        Selection_ = std::make_unique_for_overwrite<uint8_t[]>(rows);
+        Hashes_.reset();
+        Capacity_ = rows;
+    }
+    if (Stages_.back().Active && !Hashes_) {
+        Hashes_ = std::make_unique_for_overwrite<uint64_t[]>(Capacity_);
+    }
     return true;
 }
 
@@ -554,13 +575,19 @@ const uint8_t* TScanFilter::Selection() const {
     return Selection_.get();
 }
 
+// A previous filter may have hashed a different key: only the last one's hashes go on.
+const uint64_t* TScanFilter::Hashes() const {
+    return Stages_.back().Active ? Hashes_.get() : nullptr;
+}
+
 void TScanFilter::Attach(TRowSet& batch) {
     auto data = std::make_unique<TRuntimeFilterRowSetData>();
     data->Input = batch;
+    batch.Selection = Selection_.get();
+    batch.Hash = const_cast<uint64_t*>(Hashes());
     data->Selection = std::move(Selection_);
     data->Hashes = std::move(Hashes_);
-    batch.Selection = data->Selection.get();
-    batch.Hash = data->Hashes.get();
+    Capacity_ = 0;
     batch.Destroy = DestroyRuntimeFilterRowSet;
     batch.Private = data.release();
     batch.RefCount = 1;
@@ -894,6 +921,18 @@ TKernelTask::TKernelTask(
     , Output_(output)
 {}
 
+TKernelTask::TKernelTask(
+    std::shared_ptr<const TKernelCode> code, std::unique_ptr<TSourceTask> scan, TOutputPort output)
+    : TKernelTask(std::move(code), std::vector<TInputPort>{}, output)
+{
+    Scan_ = std::move(scan);
+    InputEnded_.assign(1, false);
+}
+
+TSourceTask* TKernelTask::Scan() const {
+    return Scan_.get();
+}
+
 TKernelTask::~TKernelTask() {
     if (HasPending_) {
         Release(&Pending_);
@@ -901,8 +940,15 @@ TKernelTask::~TKernelTask() {
 }
 
 bool TKernelTask::WantsInput(const TTaskEdge& edge) const noexcept {
+    if (Scan_) {
+        return Scan_->WantsInput(edge);
+    }
     return edge.Kind == ETaskEdgeKind::Dependency
         || !edge.Connection->Readable(edge.SrcLane, edge.DstLane);
+}
+
+bool TKernelTask::TryNotifyDependency() noexcept {
+    return !Scan_ || Scan_->TryNotifyDependency();
 }
 
 EFetchResult TKernelTask::FetchInput(TRowSet& input, int64_t& port) {
@@ -928,14 +974,31 @@ ETaskResult TKernelTask::Execute() {
         return ETaskResult::BLOCKED_OUTPUT;
     }
     // Reads on until there is output: a run per batch costs a trip through the
-    // ready queue for each and keeps its producers' buffers longer.
-    while (!HasPending_ && !Finished_) {
+    // ready queue for each and keeps its producers' buffers longer. A batch of the
+    // scan is a run of its own, as the scan task's push was: the task does not
+    // hold a worker for the whole scan.
+    for (bool scanned = false; !HasPending_ && !Finished_;) {
         TRowSet input = {};
         // The input is lent for the call: a kernel that keeps it moves it out, and
         // this release becomes a no-op. A throwing kernel still releases it.
         std::unique_ptr<TRowSet, void (*)(TRowSet*)> lent(nullptr, Release);
         int64_t port = KernelNoInput;
-        if (Status_ != KernelHasOutput) {
+        if (Status_ != KernelHasOutput && Scan_) {
+            if (scanned) {
+                return ETaskResult::OK;
+            }
+            port = 0;
+            const auto read = Scan_->ReadWindowed(input);
+            if (read == ETaskResult::NEED_DATA || read == ETaskResult::WAITING) {
+                return read;
+            }
+            if (read == ETaskResult::OK) {
+                lent.reset(&input);
+                scanned = true;
+            } else {
+                InputEnded_[port] = true;
+            }
+        } else if (Status_ != KernelHasOutput) {
             const auto fetch = FetchInput(input, port);
             if (fetch == EFetchResult::NO_DATA) {
                 return ETaskResult::NEED_DATA;
@@ -976,9 +1039,9 @@ ETaskResult TKernelTask::Execute() {
             throw std::logic_error("kernel task: the kernel failed with status ERROR");
         } else if (Status_ != KernelHasOutput) {
             const auto asked = AskedPort(Status_);
-            if (asked >= static_cast<int64_t>(Inputs_.size())) {
+            if (asked >= static_cast<int64_t>(InputEnded_.size())) {
                 throw std::logic_error("kernel task: the kernel asks for input " + std::to_string(asked)
-                    + " of " + std::to_string(Inputs_.size()));
+                    + " of " + std::to_string(InputEnded_.size()));
             }
             if (InputEnded_[asked]) {
                 throw std::logic_error(
@@ -1781,6 +1844,10 @@ void TKernelTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
         setup.Input(input);
     }
     setup.Output(Output_);
+    if (Scan_) {
+        // The scan is the first of the node's fused stages.
+        setup.Counters().FirstKernelStep = 1;
+    }
 }
 
 void TSinkTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {

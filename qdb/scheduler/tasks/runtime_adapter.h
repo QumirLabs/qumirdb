@@ -54,9 +54,12 @@ struct TSourceCode {
     // Optional; gives the state's source the wake of its task.
     using TBindWake = std::function<void(void*, TSourceWake)>;
 
-    explicit TSourceCode(TNext next, TBindWake bindWake = {});
+    explicit TSourceCode(TNext next, TNext nextWindowed = nullptr, TBindWake bindWake = {});
 
     TNext Next;
+    // Next for the pipeline that reads the source in its own task (TKernelTask): a batch
+    // whose windows the source decodes as the pipeline reads them (ISource::NextWindowed).
+    TNext NextWindowed;
     TBindWake BindWake;
 };
 
@@ -157,6 +160,7 @@ public:
     bool Begin(size_t rows, const uint8_t* selection = nullptr) override;
     size_t Filter(TRowSet& batch) override;
     const uint8_t* Selection() const override;
+    const uint64_t* Hashes() const override;
     void Attach(TRowSet& batch) override;
 
 private:
@@ -169,9 +173,11 @@ private:
     std::vector<TBoundStage> Stages_;
     std::vector<int64_t> Columns_;
     std::shared_ptr<TAuxInput> AuxInput_;
-    // The batch's selection, and the last stage's hashes when it is active.
+    // The batch's selection and the last stage's hashes, for Capacity_ rows; the windows of a
+    // batch (IBatchWindows) reuse them, a batch Attach gives them to takes them.
     std::unique_ptr<uint8_t[]> Selection_;
     std::unique_ptr<uint64_t[]> Hashes_;
+    size_t Capacity_ = 0;
     size_t Last_ = 0;
     // The hashes and selections of the stages before the last.
     std::vector<uint64_t> StageHashes_;
@@ -240,7 +246,14 @@ public:
     const std::shared_ptr<const TSourceCode>& Code() const;
     TScanFilter* Filter() const;
 
+    // For the kernel task that runs the scan's pipeline instead (TKernelTask): the next batch
+    // of TSourceCode::NextWindowed. OK, NEED_DATA while the filter waits, WAITING or FINISHED.
+    ETaskResult ReadWindowed(TRowSet& rowSet);
+
 private:
+    // The next batch of `next` with rows.
+    ETaskResult Read(const TSourceCode::TNext& next, TRowSet& rowSet);
+
     std::shared_ptr<const TSourceCode> Code_;
     std::shared_ptr<void> State_;
     TOutputPort Output_;
@@ -402,12 +415,18 @@ class TKernelTask final : public ITask {
 public:
     // Input port p of the kernel is inputs[p].
     TKernelTask(std::shared_ptr<const TKernelCode> code, std::vector<TInputPort> inputs, TOutputPort output);
+    // A pipeline whose input port 0 is `scan`, read in this task a window at a time, so a window
+    // stays in cache from its decode to the pipeline's sink (TSourceTask::ReadWindowed).
+    TKernelTask(std::shared_ptr<const TKernelCode> code, std::unique_ptr<TSourceTask> scan, TOutputPort output);
     ~TKernelTask() override;
 
     ETaskResult Execute() override;
     bool WantsInput(const TTaskEdge& edge) const noexcept override;
+    bool TryNotifyDependency() noexcept override;
     void ConfigureInstrumentation(TTaskInstrumentationSetup& setup) override;
     bool RebindPort(const TPortRebind& rebind) override;
+
+    TSourceTask* Scan() const;
 
 private:
     // Fetches what Status_ asks for; port gets the input that answered. Every call
@@ -426,6 +445,7 @@ private:
     // HAS_OUTPUT: the kernel names the port it reads first.
     int64_t Status_ = KernelHasOutput;
     std::vector<TInputPort> Inputs_;
+    std::unique_ptr<TSourceTask> Scan_;
     std::vector<bool> InputEnded_;
     TOutputPort Output_;
     // The last call's output until it is pushed.

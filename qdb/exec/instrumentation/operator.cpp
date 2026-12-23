@@ -206,8 +206,12 @@ void qdb_observe_released(const NQdb::TRowSet* batch, int64_t input) {
 
 void qdb_observe_step(const NQdb::TRowSet* view, int64_t step) {
     auto* counters = NQdb::RunningCounters();
-    if (counters && static_cast<size_t>(step) < counters->Steps.size()) {
-        counters->Steps[step].Add(*view);
+    if (!counters) {
+        return;
+    }
+    const auto index = step + static_cast<int64_t>(counters->FirstKernelStep);
+    if (index >= 0 && static_cast<size_t>(index) < counters->Steps.size()) {
+        counters->Steps[static_cast<size_t>(index)].Add(*view);
     }
 }
 

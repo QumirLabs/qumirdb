@@ -290,7 +290,9 @@ constexpr const char* CacheSchemaVersion = "v1";
 // merge tie-break go, and sr_sort_compare starts past the bytes known equal.
 // A pipeline always runs in windows into an aggregate or the output, which packs the rows of a
 // batch; qumirdb.oz loses OwnedBuffers and qdb_rowset_from_view.
-constexpr const char* KernelLibVersion = "110";
+// A pipeline reads the windows of a batch of the scan its task runs (qdb_batch_windowed,
+// qdb_batch_window); qdb_observe_step counts the scan as step -1.
+constexpr const char* KernelLibVersion = "111";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

@@ -261,7 +261,7 @@ TEST(AggregateE2E, AutoCascadeFollowsTheParquetEstimate) {
 
         auto lowered = NScheduler::LowerPlanToGraph(root, SharedTestTypes(), settings, nullptr, TestAnnotation());
         EXPECT_EQ(std::ranges::count_if(lowered.Graph->Nodes(),
-            [](const auto& node) { return node->DebugKind == "source"; }), 4);
+            [](const auto& node) { return !ScanLaneLabel(*node).empty(); }), 4);
         std::vector<EAggregatePhase> phases;
         for (const auto& stage : lowered.ExecStages) {
             if (stage.Kind == EExecPlanNodeKind::Aggregate) {

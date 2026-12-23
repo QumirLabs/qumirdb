@@ -101,6 +101,8 @@ public:
     virtual size_t Filter(TRowSet& batch) = 0;
     // After Filter: a nonzero byte for each row of the batch it keeps.
     virtual const uint8_t* Selection() const = 0;
+    // After Filter: the hashes of the rows it keeps, which go on with them, or null.
+    virtual const uint64_t* Hashes() const = 0;
     // Gives `batch`, which Filter kept, the selection of its rows and their hashes.
     virtual void Attach(TRowSet& batch) = 0;
 };
@@ -122,6 +124,21 @@ inline void FilterBatch(TRowSet& batch, IScanFilter& filter) {
 // Wakes the task of a source that waits for its rows; any thread may call it.
 using TSourceWake = std::function<void()>;
 
+// A batch whose columns its source decodes a window at a time, as a pipeline asks for them
+// (kernel/state/pipeline.oz): a window stays in cache from its decode to the pipeline's sink.
+// Such a batch has no columns of its own; its Private is the IBatchWindows and its Destroy is
+// DestroyBatchWindows. It does not leave the task that reads its source.
+class IBatchWindows {
+public:
+    virtual ~IBatchWindows() = default;
+    // Points `view` at the rows [start, start + rows) of the batch, the next window, which
+    // stay valid until the next call; the scan's filter selects them. Returns the rows
+    // selected, 0 for none.
+    virtual size_t Window(size_t start, size_t rows, TRowSet& view) = 0;
+};
+
+void DestroyBatchWindows(TRowSet* batch);
+
 struct ISource {
     virtual ~ISource() = default;
     virtual TSchema Schema(NQumir::NAst::TTypeFactory& types) const = 0;
@@ -138,6 +155,13 @@ struct ISource {
         return false;
     }
     virtual void BindWake(TSourceWake) {}
+    // Next, or NextFiltered with `filter`, for a pipeline that reads the batches in its own
+    // task: a source that decodes its columns itself hands out IBatchWindows batches and runs
+    // `filter` per window.
+    virtual bool NextWindowed(TRowSet& rowSet, IScanFilter* filter)
+    {
+        return filter ? NextFiltered(rowSet, *filter) : Next(rowSet);
+    }
 };
 
 class IPhysicalRowReader {

@@ -326,6 +326,18 @@ TTaskNode& TTaskGraph::AddOwnedNode(std::unique_ptr<ITask> task) {
     return AddNode(*ptr);
 }
 
+void TTaskGraph::WrapTask(
+    TTaskNode& node, const std::function<std::unique_ptr<ITask>(std::unique_ptr<ITask>)>& wrap)
+{
+    CheckMutable();
+    const auto owned = std::ranges::find(OwnedTasks_, node.Task, &std::unique_ptr<ITask>::get);
+    if (owned == OwnedTasks_.end()) {
+        throw std::logic_error("only a task the graph owns can be wrapped");
+    }
+    *owned = wrap(std::move(*owned));
+    node.Task = owned->get();
+}
+
 void TTaskGraph::MarkExternal(TTaskNode& node, uint64_t id) {
     CheckMutable();
     if (std::ranges::none_of(Nodes_, [&](const auto& owned) { return owned.get() == &node; })) {

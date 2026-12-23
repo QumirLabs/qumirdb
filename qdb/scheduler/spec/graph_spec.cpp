@@ -133,7 +133,7 @@ std::shared_ptr<TScanMorselQueue> AddScanMorsels(const TParquetScanNode& node, T
     return queue;
 }
 
-std::unique_ptr<ITask> MakeParquetScanTask(
+std::unique_ptr<TSourceTask> MakeParquetScanTask(
     const TParquetScanNode& node, TOutputPort output, TNodeTaskContext& context)
 {
     std::optional<std::unordered_set<std::string>> columns;
@@ -197,9 +197,9 @@ void ValidateProjectPlan(const TProjectPlanData& plan)
     }
 }
 
-std::shared_ptr<const TKernelCode> BindPipelineCode(const TPipelineNode& node, const TNodeTaskContext& context)
+std::shared_ptr<const TKernelCode> BindPipelineCode(
+    uint32_t kernel, const TPipelinePlan& plan, const TNodeTaskContext& context)
 {
-    const auto& plan = node.Plan;
     for (const auto& step : plan.Steps) {
         if (const auto* project = std::get_if<TProjectPlanData>(&step)) {
             ValidateProjectPlan(*project);
@@ -215,7 +215,7 @@ std::shared_ptr<const TKernelCode> BindPipelineCode(const TPipelineNode& node, c
         Invalid("a pipeline runs in windows");
     }
     return std::make_shared<TKernelCode>(TKernelCode{
-        .Slot = SlotAt(context, node.Kernel),
+        .Slot = SlotAt(context, kernel),
         .Runtime = context.Runtime,
         .Words = PipelineStageWords(plan),
     });
@@ -400,12 +400,16 @@ std::unique_ptr<ITask> MakeNodeTask(
     return std::visit([&](const auto& node) -> std::unique_ptr<ITask> {
         using TNode = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<TNode, TParquetScanNode>) {
+            if (node.Pipeline) {
+                return MakeScanPipelineTask(
+                    *node.Pipeline, MakeParquetScanTask(node, {}, context), OutputPort(connections, node.Out), context);
+            }
             return MakeParquetScanTask(node, OutputPort(connections, node.Out), context);
         } else if constexpr (std::is_same_v<TNode, TOneRowNode>) {
             return MakeOneRowTask(OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TPipelineNode>) {
             return std::make_unique<TKernelTask>(
-                BindPipelineCode(node, context),
+                BindPipelineCode(node.Kernel, node.Plan, context),
                 std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TSortNode>) {
             auto code = std::make_shared<TKernelCode>(TKernelCode{
@@ -681,7 +685,16 @@ void BindScanProbe(
     const TParquetScanNode& node, size_t index, TTaskNode& task, const TNodeTaskContext& context)
 {
     const auto& probe = node.Probes.at(index);
-    BindProbe(*static_cast<TSourceTask*>(task.Task)->Filter(), index, probe.Hash, probe.Filter, task, context);
+    auto* scan = node.Pipeline ? static_cast<TKernelTask*>(task.Task)->Scan() : static_cast<TSourceTask*>(task.Task);
+    BindProbe(*scan->Filter(), index, probe.Hash, probe.Filter, task, context);
+}
+
+std::unique_ptr<ITask> MakeScanPipelineTask(
+    const TScanPipelineSpec& pipeline, std::unique_ptr<TSourceTask> scan, TOutputPort output,
+    const TNodeTaskContext& context)
+{
+    return std::make_unique<TKernelTask>(
+        BindPipelineCode(pipeline.Kernel, pipeline.Plan, context), std::move(scan), output);
 }
 
 void BindRuntimeFilterTask(

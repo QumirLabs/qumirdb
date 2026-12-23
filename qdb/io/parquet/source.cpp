@@ -116,6 +116,71 @@ char* NumericData(const std::shared_ptr<arrow::Array>& arr) {
 
 arrow::MemoryPool* GetMemoryPool();
 
+// The column of `arr`; a decimal stored wider than its storage leaves its copy in `decimals`.
+TColumn ArrayColumn(const std::shared_ptr<arrow::Array>& arr, std::vector<std::shared_ptr<arrow::Buffer>>& decimals)
+{
+    TColumn col{};
+    if (arr->null_count() > 0) {
+        col.Mask = arr->null_bitmap_data();
+        col.MaskBitOffset = static_cast<int32_t>(arr->offset());
+    }
+
+    switch (arr->type_id()) {
+        case arrow::Type::INT8:
+        case arrow::Type::INT16:
+        case arrow::Type::INT32:
+        case arrow::Type::INT64:
+        case arrow::Type::UINT8:
+        case arrow::Type::UINT16:
+        case arrow::Type::UINT32:
+        case arrow::Type::UINT64:
+        case arrow::Type::FLOAT:
+        case arrow::Type::DOUBLE:
+        case arrow::Type::DATE32:
+        case arrow::Type::DATE64: {
+            col.Data = NumericData(arr);
+            break;
+        }
+        case arrow::Type::DECIMAL32:
+        case arrow::Type::DECIMAL64:
+        case arrow::Type::DECIMAL128: {
+            auto values = DecimalStorageValues(*arr, GetMemoryPool());
+            col.Data = const_cast<char*>(reinterpret_cast<const char*>(values->data()));
+            decimals.push_back(std::move(values));
+            break;
+        }
+        case arrow::Type::BOOL: {
+            auto bitmap = arr->data()->buffers[1];
+            col.Data = const_cast<char*>(reinterpret_cast<const char*>(bitmap->data()));
+            col.DataBitOffset = static_cast<int32_t>(arr->offset());
+            break;
+        }
+        case arrow::Type::STRING: {
+            auto typed = std::static_pointer_cast<arrow::StringArray>(arr);
+            const int32_t* src = typed->raw_value_offsets() + arr->offset();
+            int32_t base = src[0];
+            col.Offsets = const_cast<int32_t*>(src);
+            col.OffsetWidth = 4;
+            col.Data = const_cast<char*>(reinterpret_cast<const char*>(typed->raw_data()) + base);
+            break;
+        }
+        case arrow::Type::LARGE_STRING: {
+            auto typed = std::static_pointer_cast<arrow::LargeStringArray>(arr);
+            const int64_t* src = typed->raw_value_offsets() + arr->offset();
+            int64_t base = src[0];
+            col.Offsets = const_cast<int64_t*>(src);
+            col.OffsetWidth = 8;
+            col.Data = const_cast<char*>(reinterpret_cast<const char*>(typed->raw_data()) + base);
+            break;
+        }
+        default: {
+            col.Data = nullptr;
+            break;
+        }
+    }
+    return col;
+}
+
 // `dictionaries` holds the dictionary of each column read as codes, by position.
 void RecordBatchToRowSet(
     std::shared_ptr<arrow::RecordBatch> batch,
@@ -131,74 +196,9 @@ void RecordBatchToRowSet(
     data->Dictionaries = std::move(dictionaries);
 
     for (int32_t i = 0; i < numCols; ++i) {
-        auto arr = data->Batch->column(i);
-        TColumn& col = data->Columns[i];
-        col.Offsets = nullptr;
-        col.OffsetWidth = 0;
-        col.DataBitOffset = 0;
-        col.Mask = nullptr;
-        col.MaskBitOffset = 0;
-
-        if (arr->null_count() > 0) {
-            col.Mask = arr->null_bitmap_data();
-            col.MaskBitOffset = static_cast<int32_t>(arr->offset());
-        }
-
-        switch (arr->type_id()) {
-            case arrow::Type::INT8:
-            case arrow::Type::INT16:
-            case arrow::Type::INT32:
-            case arrow::Type::INT64:
-            case arrow::Type::UINT8:
-            case arrow::Type::UINT16:
-            case arrow::Type::UINT32:
-            case arrow::Type::UINT64:
-            case arrow::Type::FLOAT:
-            case arrow::Type::DOUBLE:
-            case arrow::Type::DATE32:
-            case arrow::Type::DATE64: {
-                col.Data = NumericData(arr);
-                break;
-            }
-            case arrow::Type::DECIMAL32:
-            case arrow::Type::DECIMAL64:
-            case arrow::Type::DECIMAL128: {
-                auto values = DecimalStorageValues(*arr, GetMemoryPool());
-                col.Data = const_cast<char*>(reinterpret_cast<const char*>(values->data()));
-                data->DecimalValues.push_back(std::move(values));
-                break;
-            }
-            case arrow::Type::BOOL: {
-                auto bitmap = arr->data()->buffers[1];
-                col.Data = const_cast<char*>(reinterpret_cast<const char*>(bitmap->data()));
-                col.DataBitOffset = static_cast<int32_t>(arr->offset());
-                break;
-            }
-            case arrow::Type::STRING: {
-                auto typed = std::static_pointer_cast<arrow::StringArray>(arr);
-                const int32_t* src = typed->raw_value_offsets() + arr->offset();
-                int32_t base = src[0];
-                col.Offsets = const_cast<int32_t*>(src);
-                col.OffsetWidth = 4;
-                col.Data = const_cast<char*>(reinterpret_cast<const char*>(typed->raw_data()) + base);
-                break;
-            }
-            case arrow::Type::LARGE_STRING: {
-                auto typed = std::static_pointer_cast<arrow::LargeStringArray>(arr);
-                const int64_t* src = typed->raw_value_offsets() + arr->offset();
-                int64_t base = src[0];
-                col.Offsets = const_cast<int64_t*>(src);
-                col.OffsetWidth = 8;
-                col.Data = const_cast<char*>(reinterpret_cast<const char*>(typed->raw_data()) + base);
-                break;
-            }
-            default: {
-                col.Data = nullptr;
-                break;
-            }
-        }
+        data->Columns[i] = ArrayColumn(data->Batch->column(i), data->DecimalValues);
         if (static_cast<size_t>(i) < data->Dictionaries.size() && data->Dictionaries[i]) {
-            col.Dictionary = &data->Dictionaries[i]->Handle;
+            data->Columns[i].Dictionary = &data->Dictionaries[i]->Handle;
         }
     }
 
@@ -632,6 +632,111 @@ TParquetFile::TParquetFile(const std::string& path)
 
 TParquetFile::~TParquetFile() = default;
 
+namespace {
+
+// The pool of a scan's window reads: a block freed is handed out again to the next allocation of
+// its size, so a window decodes into the buffers of the window before, still in cache, and the
+// allocator sees no traffic per window.
+class TWindowPool final : public arrow::MemoryPool {
+public:
+    explicit TWindowPool(arrow::MemoryPool* base)
+        : Base_(base)
+    {}
+
+    ~TWindowPool() override
+    {
+        Trim();
+    }
+
+    arrow::Status Allocate(int64_t size, int64_t alignment, uint8_t** out) override
+    {
+        const auto found = std::ranges::find_if(Free_, [&](const TBlock& block) {
+            return block.Size == size && block.Alignment == alignment;
+        });
+        if (found == Free_.end()) {
+            return Base_->Allocate(size, alignment, out);
+        }
+        *out = found->Data;
+        Free_.erase(found);
+        return arrow::Status::OK();
+    }
+
+    arrow::Status Reallocate(int64_t oldSize, int64_t newSize, int64_t alignment, uint8_t** ptr) override
+    {
+        return Base_->Reallocate(oldSize, newSize, alignment, ptr);
+    }
+
+    void Free(uint8_t* buffer, int64_t size, int64_t alignment) override
+    {
+        Free_.push_back({.Data = buffer, .Size = size, .Alignment = alignment});
+    }
+
+    // Gives the blocks no allocation took since they were freed back to the base pool: the pool
+    // keeps at most the blocks of one window.
+    void Trim()
+    {
+        for (const auto& block : Free_) {
+            Base_->Free(block.Data, block.Size, block.Alignment);
+        }
+        Free_.clear();
+    }
+
+    int64_t bytes_allocated() const override
+    {
+        return Base_->bytes_allocated();
+    }
+
+    int64_t total_bytes_allocated() const override
+    {
+        return Base_->total_bytes_allocated();
+    }
+
+    int64_t num_allocations() const override
+    {
+        return Base_->num_allocations();
+    }
+
+    std::string backend_name() const override
+    {
+        return Base_->backend_name();
+    }
+
+private:
+    struct TBlock {
+        uint8_t* Data = nullptr;
+        int64_t Size = 0;
+        int64_t Alignment = 0;
+    };
+
+    arrow::MemoryPool* const Base_;
+    std::vector<TBlock> Free_;
+};
+
+} // namespace
+
+// The batch NextWindowed handed out last, which Window decodes.
+struct TParquetSource::TWindowed {
+    TWindowed(size_t scans, size_t columns)
+        : BatchReads(scans)
+        , Reads(scans)
+        , Columns(columns)
+    {}
+
+    // First: the reads below go back to it before it goes.
+    TWindowPool Pool{GetMemoryPool()};
+    IScanFilter* Filter = nullptr;
+    std::vector<size_t> KeyScans;
+    int64_t Rows = 0;
+    int64_t Next = 0;
+    // Codes index one dictionary per batch (TParquetColumnScan::ReadCodes): they are read for the
+    // whole batch.
+    std::vector<TColumnRead> BatchReads;
+    std::vector<TColumnRead> Reads;
+    std::vector<std::shared_ptr<arrow::Buffer>> Decimals;
+    std::shared_ptr<arrow::Array> RowIds;
+    std::vector<TColumn> Columns;
+};
+
 std::unique_ptr<ISource> TParquetFile::MakeSource(
     std::optional<std::vector<int>> rowGroups,
     std::optional<std::unordered_set<std::string>> restrictedColumns,
@@ -771,6 +876,7 @@ void TParquetSource::SelectColumns() {
         }
         ColumnScans_.push_back({
             .Position = position,
+            .Codes = strings == TParquetColumnScan::EStrings::Codes,
             .Scan = std::make_unique<TParquetColumnScan>(
                 *File_->FileReader->parquet_reader(), leaf, File_->FileSchema->field(field)->type(),
                 rowGroups, GetMemoryPool(), strings, std::move(interned)),
@@ -1332,6 +1438,162 @@ bool TParquetSource::Next(TRowSet& rowSet) {
     return Read(rowSet, nullptr);
 }
 
+// A batch of NextWindowed. It keeps the dictionaries of its codes: an output that takes a column
+// of codes takes the batch, which may then outlive the source.
+class TParquetBatchWindows final : public IBatchWindows {
+public:
+    TParquetBatchWindows(TParquetSource& source, std::vector<std::shared_ptr<const TScanDictionary>> dictionaries)
+        : Source_(source)
+        , Dictionaries_(std::move(dictionaries))
+    {}
+
+    size_t Window(size_t start, size_t rows, TRowSet& view) override
+    {
+        return Source_.Window(start, rows, view);
+    }
+
+private:
+    TParquetSource& Source_;
+    std::vector<std::shared_ptr<const TScanDictionary>> Dictionaries_;
+};
+
+bool TParquetSource::NextWindowed(TRowSet& rowSet, IScanFilter* filter) {
+    try {
+        const int64_t rows = NextBatchRows();
+        if (!rows) {
+            return false;
+        }
+        const size_t columns = SelectedColumns_.size() + (RowIdRequested() ? 1 : 0);
+        if (!Windowed_) {
+            Windowed_ = std::make_unique<TWindowed>(ColumnScans_.size(), columns);
+        }
+        auto& windowed = *Windowed_;
+        if (windowed.Next != windowed.Rows) {
+            throw std::logic_error("parquet source: a batch is read before the windows of the one before");
+        }
+        windowed.Filter = filter;
+        windowed.KeyScans = filter ? KeyScans(filter->Columns()) : std::vector<size_t>{};
+        windowed.Rows = rows;
+        windowed.Next = 0;
+        std::vector<std::shared_ptr<const TScanDictionary>> dictionaries(columns);
+        for (size_t scan = 0; scan < ColumnScans_.size(); ++scan) {
+            if (ColumnScans_[scan].Codes) {
+                windowed.BatchReads[scan] = {};
+                windowed.BatchReads[scan] = ColumnScans_[scan].Scan->Read(rows, nullptr, &windowed.Pool);
+                dictionaries[ColumnScans_[scan].Position] = windowed.BatchReads[scan].Dictionary;
+            }
+        }
+        windowed.Pool.Trim();
+        rowSet = TRowSet{
+            .Columns = nullptr,
+            .ColumnCount = static_cast<int64_t>(columns),
+            .RowCount = rows,
+            .Selection = nullptr,
+            .Hash = nullptr,
+            .Destroy = DestroyBatchWindows,
+            .Private = static_cast<IBatchWindows*>(new TParquetBatchWindows(*this, std::move(dictionaries))),
+            .RefCount = 1,
+        };
+        return true;
+    } catch (const parquet::ParquetException& error) {
+        throw NQumir::TError(File_->Path + ": " + error.what());
+    }
+}
+
+size_t TParquetSource::Window(size_t start, size_t rows, TRowSet& view) {
+    try {
+        return ReadWindow(start, static_cast<int64_t>(rows), view);
+    } catch (const parquet::ParquetException& error) {
+        throw NQumir::TError(File_->Path + ": " + error.what());
+    }
+}
+
+size_t TParquetSource::ReadWindow(size_t start, int64_t rows, TRowSet& view) {
+    auto& windowed = *Windowed_;
+    if (static_cast<int64_t>(start) != windowed.Next || rows > windowed.Rows - windowed.Next) {
+        throw std::logic_error("parquet source: the windows of a batch are read in order");
+    }
+    windowed.Next += rows;
+    // The window before gives its buffers back for this one.
+    for (auto& read : windowed.Reads) {
+        read = {};
+    }
+    windowed.Decimals.clear();
+    windowed.RowIds.reset();
+    auto* filter = windowed.Filter;
+    const uint8_t* selection = nullptr;
+    size_t selected = static_cast<size_t>(rows);
+    if (!windowed.KeyScans.empty() && filter->Begin(static_cast<size_t>(rows))) {
+        selected = FilterKeys(rows, windowed.KeyScans, *filter, windowed.Reads, &windowed.Pool);
+        if (!selected) {
+            // The other columns of a window the filters drop are not decoded.
+            for (size_t scan = 0; scan < ColumnScans_.size(); ++scan) {
+                if (!windowed.Reads[scan].Values && !ColumnScans_[scan].Codes) {
+                    ColumnScans_[scan].Scan->Skip(rows);
+                }
+            }
+            Advance(rows, nullptr);
+            windowed.Pool.Trim();
+            return 0;
+        }
+        selection = filter->Selection();
+    }
+    auto& columns = windowed.Columns;
+    std::ranges::fill(columns, TColumn{});
+    for (size_t scan = 0; scan < ColumnScans_.size(); ++scan) {
+        auto& column = columns[ColumnScans_[scan].Position];
+        if (ColumnScans_[scan].Codes) {
+            const auto& read = windowed.BatchReads[scan];
+            column = ArrayColumn(read.Values, windowed.Decimals);
+            column.Data += static_cast<int64_t>(start) * static_cast<int64_t>(sizeof(int32_t));
+            column.MaskBitOffset += static_cast<int32_t>(start);
+            column.Dictionary = &read.Dictionary->Handle;
+            continue;
+        }
+        auto& read = windowed.Reads[scan];
+        if (!read.Values) {
+            read = ColumnScans_[scan].Scan->Read(rows, selection, &windowed.Pool);
+        }
+        column = ArrayColumn(read.Values, windowed.Decimals);
+    }
+    if (RowIdRequested()) {
+        arrow::UInt64Builder rowIds(&windowed.Pool);
+        if (auto status = rowIds.Reserve(rows); !status.ok()) {
+            throw std::runtime_error(status.ToString());
+        }
+        Advance(rows, &rowIds);
+        auto finished = rowIds.Finish();
+        if (!finished.ok()) {
+            throw std::runtime_error(finished.status().ToString());
+        }
+        windowed.RowIds = std::move(*finished);
+        columns.back() = ArrayColumn(windowed.RowIds, windowed.Decimals);
+    } else {
+        Advance(rows, nullptr);
+    }
+    view = TRowSet{
+        .Columns = columns.data(),
+        .ColumnCount = static_cast<int64_t>(columns.size()),
+        .RowCount = rows,
+        .Selection = nullptr,
+        .Hash = nullptr,
+        .Destroy = nullptr,
+        .Private = nullptr,
+        .RefCount = 1,
+    };
+    if (filter && windowed.KeyScans.empty() && filter->Begin(static_cast<size_t>(rows))) {
+        // The filter's keys are not all of fixed width: it runs over the decoded window.
+        selected = filter->Filter(view);
+        selection = selected ? filter->Selection() : nullptr;
+    }
+    if (selection) {
+        view.Selection = const_cast<uint8_t*>(selection);
+        view.Hash = const_cast<uint64_t*>(filter->Hashes());
+    }
+    windowed.Pool.Trim();
+    return selected;
+}
+
 bool TParquetSource::NextFiltered(TRowSet& rowSet, IScanFilter& filter) {
     return Read(rowSet, &filter);
 }
@@ -1361,11 +1623,12 @@ std::vector<size_t> TParquetSource::KeyScans(std::span<const int64_t> columns) c
 // The keys of the whole batch are decoded before the probe: a probe interleaved with the
 // decode evicted the pages and the Bloom words each other from L2 (rpi5 TPC-H q9: +8%).
 size_t TParquetSource::FilterKeys(
-    int64_t rows, const std::vector<size_t>& scans, IScanFilter& filter, std::vector<TColumnRead>& reads)
+    int64_t rows, const std::vector<size_t>& scans, IScanFilter& filter, std::vector<TColumnRead>& reads,
+    arrow::MemoryPool* pool)
 {
     std::vector<TColumn> columns(SelectedColumns_.size() + (RowIdRequested() ? 1 : 0), TColumn{});
     for (const auto scan : scans) {
-        reads[scan] = ColumnScans_[scan].Scan->Read(rows);
+        reads[scan] = ColumnScans_[scan].Scan->Read(rows, nullptr, pool);
         const auto& values = reads[scan].Values;
         columns[ColumnScans_[scan].Position] = TColumn{
             .Data = NumericData(values),
@@ -1386,7 +1649,7 @@ size_t TParquetSource::FilterKeys(
     return filter.Filter(keys);
 }
 
-bool TParquetSource::ReadNext(TRowSet& rowSet, IScanFilter* filter) {
+int64_t TParquetSource::NextBatchRows() {
     while (ReaderRowGroupIndex_ < ReaderRowGroups_.size() && ReaderRowOffset_ == RowGroupRows()) {
         ++ReaderRowGroupIndex_;
         ReaderRowOffset_ = 0;
@@ -1395,14 +1658,21 @@ bool TParquetSource::ReadNext(TRowSet& rowSet, IScanFilter* filter) {
         for (auto& scan : ColumnScans_) {
             scan.Scan->Finish();
         }
-        return false;
+        return 0;
     }
     // A batch reads on across row groups: small row groups do not make small batches.
     int64_t rows = RowGroupRows() - ReaderRowOffset_;
     for (size_t group = ReaderRowGroupIndex_ + 1; rows < BatchRows && group < ReaderRowGroups_.size(); ++group) {
         rows += File_->RowGroups[static_cast<size_t>(ReaderRowGroups_[group])].RowCount;
     }
-    rows = std::min(rows, BatchRows);
+    return std::min(rows, BatchRows);
+}
+
+bool TParquetSource::ReadNext(TRowSet& rowSet, IScanFilter* filter) {
+    const int64_t rows = NextBatchRows();
+    if (!rows) {
+        return false;
+    }
     std::vector<TColumnRead> reads(ColumnScans_.size());
     // The filter's keys are decoded first when they all can be.
     const auto keyScans = filter ? KeyScans(filter->Columns()) : std::vector<size_t>{};

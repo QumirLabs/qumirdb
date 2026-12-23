@@ -530,17 +530,20 @@ const std::shared_ptr<arrow::DataType>& TParquetColumnScan::Type() const {
     return Type_;
 }
 
-TColumnRead TParquetColumnScan::Read(int64_t rows, const uint8_t* selection) {
+TColumnRead TParquetColumnScan::Read(int64_t rows, const uint8_t* selection, arrow::MemoryPool* pool) {
+    if (!pool) {
+        pool = MemoryPool_;
+    }
     if (Strings_ != EStrings::Values) {
-        return ReadCodes(rows);
+        return ReadCodes(rows, pool);
     }
     if (IsStringType(*Type_)) {
-        return {.Values = ReadStrings(rows)};
+        return {.Values = ReadStrings(rows, pool)};
     }
     if (Type_->id() == arrow::Type::DECIMAL64 || Type_->id() == arrow::Type::DECIMAL128) {
-        return {.Values = ReadDecimals(rows, selection)};
+        return {.Values = ReadDecimals(rows, selection, pool)};
     }
-    return {.Values = ReadFixed(rows, selection)};
+    return {.Values = ReadFixed(rows, selection, pool)};
 }
 
 bool TParquetColumnScan::FixedWidth() const {
@@ -630,16 +633,18 @@ TParquetColumnScan::TChunk& TParquetColumnScan::Chunk() {
     return Chunk_;
 }
 
-std::shared_ptr<arrow::Array> TParquetColumnScan::ReadFixed(int64_t rows, const uint8_t* selection) {
+std::shared_ptr<arrow::Array> TParquetColumnScan::ReadFixed(
+    int64_t rows, const uint8_t* selection, arrow::MemoryPool* pool)
+{
     auto reader = [this]() -> TChunk& {
         return Chunk();
     };
     const int16_t maxDef = Descriptor_->max_definition_level();
-    TNulls nulls{.Rows = rows, .MemoryPool = MemoryPool_};
+    TNulls nulls{.Rows = rows, .MemoryPool = pool};
     const TDictionaryRows dictionary{.Entries = DecodedDictionary_, .MemoryPool = MemoryPool_, .Selection = selection};
     std::shared_ptr<arrow::Buffer> values;
     auto read = [&]<typename TDType, typename TStorage>(TDType, TStorage) {
-        values = Allocate(rows * static_cast<int64_t>(sizeof(TStorage)), MemoryPool_);
+        values = Allocate(rows * static_cast<int64_t>(sizeof(TStorage)), pool);
         ReadRows<TDType>(rows, maxDef, reader, [](auto value) { return value; },
             reinterpret_cast<TStorage*>(values->mutable_data()), nulls, dictionary);
     };
@@ -678,7 +683,7 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadFixed(int64_t rows, const 
         case arrow::Type::BOOL: {
             read(parquet::BooleanType{}, bool{});
             const auto* bytes = reinterpret_cast<const bool*>(values->data());
-            auto bits = Allocate(arrow::bit_util::BytesForBits(rows), MemoryPool_);
+            auto bits = Allocate(arrow::bit_util::BytesForBits(rows), pool);
             std::memset(bits->mutable_data(), 0, static_cast<size_t>(bits->size()));
             for (int64_t row = 0; row < rows; ++row) {
                 if (bytes[row]) {
@@ -695,14 +700,16 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadFixed(int64_t rows, const 
         Type_, rows, {std::move(nulls.Bitmap), std::move(values)}, nulls.Count));
 }
 
-std::shared_ptr<arrow::Array> TParquetColumnScan::ReadDecimals(int64_t rows, const uint8_t* selection) {
+std::shared_ptr<arrow::Array> TParquetColumnScan::ReadDecimals(
+    int64_t rows, const uint8_t* selection, arrow::MemoryPool* pool)
+{
     auto reader = [this]() -> TChunk& {
         return Chunk();
     };
     const TDecimalSpec spec = DecimalSpecOf(*Descriptor_);
     const int16_t maxDef = Descriptor_->max_definition_level();
-    auto values = Allocate(rows * DecimalStorageBytes(spec), MemoryPool_);
-    TNulls nulls{.Rows = rows, .MemoryPool = MemoryPool_};
+    auto values = Allocate(rows * DecimalStorageBytes(spec), pool);
+    TNulls nulls{.Rows = rows, .MemoryPool = pool};
     const TDictionaryRows dictionary{.Entries = DecodedDictionary_, .MemoryPool = MemoryPool_, .Selection = selection};
     auto read = [&]<typename TStorage>(TStorage* out) {
         auto rowsOf = [&]<typename TDType>(TDType, auto decode) {
@@ -743,18 +750,18 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadDecimals(int64_t rows, con
         Type_, rows, {std::move(nulls.Bitmap), std::move(values)}, nulls.Count));
 }
 
-std::shared_ptr<arrow::Array> TParquetColumnScan::ReadStrings(int64_t rows) {
+std::shared_ptr<arrow::Array> TParquetColumnScan::ReadStrings(int64_t rows, arrow::MemoryPool* pool) {
     const int16_t maxDef = Descriptor_->max_definition_level();
     bool wide = Type_->id() == arrow::Type::LARGE_STRING;
     const int64_t offsetWidth = wide
         ? sizeof(int64_t)
         : sizeof(int32_t);
-    auto offsets = Allocate((rows + 1) * offsetWidth, MemoryPool_);
+    auto offsets = Allocate((rows + 1) * offsetWidth, pool);
     std::memset(offsets->mutable_data(), 0, offsetWidth);
     // A byte per row to start; doubled when a chunk does not fit.
-    auto data = AllocateResizable(rows, MemoryPool_);
+    auto data = AllocateResizable(rows, pool);
     int64_t bytes = 0;
-    TNulls nulls{.Rows = rows, .MemoryPool = MemoryPool_};
+    TNulls nulls{.Rows = rows, .MemoryPool = pool};
     std::vector<parquet::ByteArray> values(ChunkRows);
     auto reader = [this]() -> TChunk& {
         return Chunk();
@@ -770,7 +777,7 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadStrings(int64_t rows) {
             }
             if (!wide && bytes + chunkBytes > std::numeric_limits<int32_t>::max()) {
                 // Past 2 GiB the read goes on with 64-bit offsets, as LARGE_STRING.
-                auto widened = Allocate((rows + 1) * static_cast<int64_t>(sizeof(int64_t)), MemoryPool_);
+                auto widened = Allocate((rows + 1) * static_cast<int64_t>(sizeof(int64_t)), pool);
                 const auto* narrow = reinterpret_cast<const int32_t*>(offsets->data());
                 std::copy(narrow, narrow + row + 1, reinterpret_cast<int64_t*>(widened->mutable_data()));
                 offsets = std::move(widened);
@@ -801,11 +808,11 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadStrings(int64_t rows) {
         std::move(type), rows, {std::move(nulls.Bitmap), std::move(offsets), std::move(data)}, nulls.Count));
 }
 
-TColumnRead TParquetColumnScan::ReadCodes(int64_t rows) {
+TColumnRead TParquetColumnScan::ReadCodes(int64_t rows, arrow::MemoryPool* pool) {
     const int16_t maxDef = Descriptor_->max_definition_level();
-    auto buffer = Allocate(rows * static_cast<int64_t>(sizeof(int32_t)), MemoryPool_);
+    auto buffer = Allocate(rows * static_cast<int64_t>(sizeof(int32_t)), pool);
     auto* codes = reinterpret_cast<int32_t*>(buffer->mutable_data());
-    TNulls nulls{.Rows = rows, .MemoryPool = MemoryPool_};
+    TNulls nulls{.Rows = rows, .MemoryPool = pool};
     // The rows of one row group and the dictionary their codes index.
     struct TPart {
         size_t RowGroup = 0;

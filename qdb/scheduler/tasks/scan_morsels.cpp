@@ -55,27 +55,33 @@ void TScanMorselQueue::Prune(
 
 std::shared_ptr<const TSourceCode> MakeMorselSourceCode()
 {
-    return std::make_shared<TSourceCode>([](void* state, TRowSet& rowSet) {
-        auto& lane = *static_cast<TMorselSourceState*>(state);
-        while (true) {
-            if (!lane.Source) {
-                auto morsel = lane.Queue->Take();
-                if (!morsel) {
-                    return ETaskResult::FINISHED;
+    auto next = [](bool windowed) {
+        return [windowed](void* state, TRowSet& rowSet) {
+            auto& lane = *static_cast<TMorselSourceState*>(state);
+            while (true) {
+                if (!lane.Source) {
+                    auto morsel = lane.Queue->Take();
+                    if (!morsel) {
+                        return ETaskResult::FINISHED;
+                    }
+                    lane.Queue->Prune(*lane.Table, *morsel, lane.FilterStates);
+                    if (morsel->empty()) {
+                        continue;
+                    }
+                    lane.Source = lane.Table->MakeSource(
+                        std::move(morsel), lane.Columns, lane.DictionaryColumns, lane.StringCodes);
                 }
-                lane.Queue->Prune(*lane.Table, *morsel, lane.FilterStates);
-                if (morsel->empty()) {
-                    continue;
+                const bool read = windowed ? lane.Source->NextWindowed(rowSet, lane.Filter.get())
+                    : lane.Filter ? lane.Source->NextFiltered(rowSet, *lane.Filter)
+                    : lane.Source->Next(rowSet);
+                if (read) {
+                    return ETaskResult::OK;
                 }
-                lane.Source = lane.Table->MakeSource(
-                    std::move(morsel), lane.Columns, lane.DictionaryColumns, lane.StringCodes);
+                lane.Source.reset();
             }
-            if (lane.Filter ? lane.Source->NextFiltered(rowSet, *lane.Filter) : lane.Source->Next(rowSet)) {
-                return ETaskResult::OK;
-            }
-            lane.Source.reset();
-        }
-    });
+        };
+    };
+    return std::make_shared<TSourceCode>(next(false), next(true));
 }
 
 } // namespace NQdb::NScheduler

@@ -293,8 +293,18 @@
     (attrs extern) (block))
   (fun qdb_observe_released ((var batch <ptr TRowSet>) (var input i64)) -> void
     (attrs extern) (block))
-  ;; The rows step `step` of a pipeline hands on (kernel/state/pipeline.oz).
+  ;; The rows step `step` of a pipeline hands on (kernel/state/pipeline.oz);
+  ;; step -1 is the scan before the first step.
   (fun qdb_observe_step ((var view <ptr TRowSet>) (var step i64)) -> void
+    (attrs extern) (block))
+
+  ;; A batch of a scan that the running task reads itself (IBatchWindows,
+  ;; qdb/io/io.h): its columns are decoded a window at a time. Windowed returns
+  ;; 1 for such a batch. Window points view at the rows [start, start + rows),
+  ;; the next window, and returns the rows the scan's runtime filters keep.
+  (fun qdb_batch_windowed ((var batch <ptr TRowSet>)) -> i64 (attrs extern) (block))
+  (fun qdb_batch_window
+       ((var batch <ptr TRowSet>) (var start i64) (var rows i64) (var view <ptr TRowSet>)) -> i64
     (attrs extern) (block))
 
   ;; Zeroed bytes, rounded up to whole words so the last byte is zeroed too.
