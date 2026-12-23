@@ -31,9 +31,9 @@ FIRST_HOST="$(read -r -a h <<< "${HOSTS:-127.0.0.1}"; echo "${h[0]}")"
 
 # Reference: the existing runner renders the SQL with the sf$SF params and runs one qdb process.
 if [[ "$EXPLAIN" != 1 ]]; then
-    OUT_DIR="$OUT_DIR/local" QDB_ARGS="--format <escape>csv" bash "$ROOT/benchmark/tpch/run_tpch.sh" "$BASE_DIR" "$SF" "$QUERY_FILTER"
+    MODE=sql OUT_DIR="$OUT_DIR/local" QDB_ARGS="--format <escape>csv" bash "$ROOT/benchmark/tpch/run_tpch.sh" "$BASE_DIR" "$SF" "$QUERY_FILTER"
 else
-    OUT_DIR="$OUT_DIR/local" RENDER_ONLY=1 bash "$ROOT/benchmark/tpch/run_tpch.sh" "$BASE_DIR" "$SF" "$QUERY_FILTER" > /dev/null
+    MODE=sql OUT_DIR="$OUT_DIR/local" RENDER_ONLY=1 bash "$ROOT/benchmark/tpch/run_tpch.sh" "$BASE_DIR" "$SF" "$QUERY_FILTER" > /dev/null
 fi
 
 source "$HERE/cluster_lib.sh"
