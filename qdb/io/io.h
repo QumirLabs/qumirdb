@@ -140,6 +140,12 @@ public:
 
 void DestroyBatchWindows(TRowSet* batch);
 
+struct ISource;
+
+// The next batch of `source` for a scan that probes `filter`, if any: windowed when a pipeline
+// reads the batches in the scan's task (ISource::NextWindowed).
+inline bool ReadSource(ISource& source, TRowSet& rowSet, IScanFilter* filter, bool windowed);
+
 struct ISource {
     virtual ~ISource() = default;
     virtual TSchema Schema(NQumir::NAst::TTypeFactory& types) const = 0;
@@ -156,14 +162,22 @@ struct ISource {
         return false;
     }
     virtual void BindWake(TSourceWake) {}
-    // Next, or NextFiltered with `filter`, for a pipeline that reads the batches in its own
-    // task: a source that decodes its columns itself hands out IBatchWindows batches and runs
-    // `filter` per window.
+    // For a pipeline that reads the batches in its own task: a source that decodes its columns
+    // itself hands out IBatchWindows batches and runs `filter` per window; others, as test
+    // sources, read on as Next or NextFiltered.
     virtual bool NextWindowed(TRowSet& rowSet, IScanFilter* filter)
     {
-        return filter ? NextFiltered(rowSet, *filter) : Next(rowSet);
+        return ReadSource(*this, rowSet, filter, false);
     }
 };
+
+inline bool ReadSource(ISource& source, TRowSet& rowSet, IScanFilter* filter, bool windowed)
+{
+    if (windowed) {
+        return source.NextWindowed(rowSet, filter);
+    }
+    return filter ? source.NextFiltered(rowSet, *filter) : source.Next(rowSet);
+}
 
 class IPhysicalRowReader {
 public:

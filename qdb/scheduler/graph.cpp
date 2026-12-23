@@ -359,6 +359,20 @@ IConnection& TTaskGraph::AddConnection(std::unique_ptr<IConnection> connection) 
     return *ptr;
 }
 
+void TTaskGraph::RemoveConnection(IConnection& connection) {
+    CheckMutable();
+    if (std::ranges::any_of(Edges_, [&](const auto& edge) { return edge->Connection == &connection; })) {
+        throw std::logic_error("a connection that an edge uses cannot be removed");
+    }
+    const auto owned = std::ranges::find(OwnedConnections_, &connection, &std::unique_ptr<IConnection>::get);
+    if (owned == OwnedConnections_.end()) {
+        throw std::logic_error("only a connection the graph owns can be removed");
+    }
+    for (auto it = OwnedConnections_.erase(owned); it != OwnedConnections_.end(); ++it) {
+        (*it)->SetId(static_cast<uint32_t>(it - OwnedConnections_.begin()));
+    }
+}
+
 TTaskEdge& TTaskGraph::AddEdge(
     TTaskNode& src,
     TTaskNode& dst,

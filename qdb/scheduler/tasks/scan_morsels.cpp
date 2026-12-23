@@ -71,10 +71,7 @@ std::shared_ptr<const TSourceCode> MakeMorselSourceCode()
                     lane.Source = lane.Table->MakeSource(
                         std::move(morsel), lane.Columns, lane.DictionaryColumns, lane.StringCodes);
                 }
-                const bool read = windowed ? lane.Source->NextWindowed(rowSet, lane.Filter.get())
-                    : lane.Filter ? lane.Source->NextFiltered(rowSet, *lane.Filter)
-                    : lane.Source->Next(rowSet);
-                if (read) {
+                if (ReadSource(*lane.Source, rowSet, lane.Filter.get(), windowed)) {
                     return ETaskResult::OK;
                 }
                 lane.Source.reset();

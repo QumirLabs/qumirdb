@@ -88,6 +88,62 @@ NScheduler::TPortSpec PortSpec(
     };
 }
 
+// Moves the ports of node records off connection `removed`, which the graph dropped: the ids
+// of the connections after it go down by one.
+class TConnectionRemoval {
+public:
+    explicit TConnectionRemoval(uint32_t removed)
+        : Removed_(removed)
+    {}
+
+    void operator()(NScheduler::TPortSpec& port) const
+    {
+        if (port.Connection == Removed_) {
+            throw std::logic_error("a task port uses a removed connection");
+        }
+        if (port.Connection > Removed_) {
+            --port.Connection;
+        }
+    }
+
+    template <class T>
+    void operator()(std::vector<T>& values) const
+    {
+        for (auto& value : values) {
+            (*this)(value);
+        }
+    }
+
+    void operator()(std::vector<bool>&) const
+    {
+    }
+
+    template <class T>
+    void operator()(std::optional<T>& value) const
+    {
+        if (value) {
+            (*this)(*value);
+        }
+    }
+
+    template <class... Ts>
+    void operator()(std::variant<Ts...>& value) const
+    {
+        std::visit(*this, value);
+    }
+
+    template <class T>
+    void operator()(T& value) const
+    {
+        if constexpr (requires { value.Fields(*this); }) {
+            value.Fields(*this);
+        }
+    }
+
+private:
+    const uint32_t Removed_;
+};
+
 std::vector<NScheduler::IConnection*> GraphConnections(const NScheduler::TTaskGraph& graph)
 {
     std::vector<NScheduler::IConnection*> connections;
@@ -1158,7 +1214,7 @@ public:
             AppendKernelSlots();
             for (size_t task = 0; task < pipeline.Inputs.size(); ++task) {
                 auto& node = *pipeline.Inputs[task].Producers.front().first;
-                RunPipelineInScanLane(node, {
+                RunPipelineInScanLane(node, pipeline.Inputs[task], {
                     .ExecStageId = stageId,
                     .TaskGroupId = stageId,
                     .DebugKind = sink ? "aggregate" : pipeline.Steps.back().Label,
@@ -1167,6 +1223,7 @@ public:
                 }, {.Kernel = kernel.Kernel.Index, .Plan = plan}, output, outputLane + task);
                 nodes.push_back(&node);
             }
+            RemoveConnection(*pipeline.Inputs.front().Connection);
             return nodes;
         }
         for (size_t task = 0; task < pipeline.Inputs.size(); ++task) {
@@ -1192,13 +1249,13 @@ public:
         return nodes;
     }
 
-    // The exec stage of the scan whose lanes write the inputs of `pipeline` one-to-one, else
-    // InvalidExecStageId.
+    // The exec stage of the scan whose lanes write the inputs of `pipeline` one-to-one over one
+    // connection, else InvalidExecStageId.
     TExecStageId FusableScan(const TOpenPipeline& pipeline) const
     {
         TExecStageId stage = InvalidExecStageId;
         for (const auto& input : pipeline.Inputs) {
-            if (input.Producers.size() != 1
+            if (input.Producers.size() != 1 || input.Connection != pipeline.Inputs.front().Connection
                 || input.Connection->Kind() != NScheduler::EConnectionKind::OneToOne)
             {
                 return InvalidExecStageId;
@@ -1214,10 +1271,12 @@ public:
         return stage;
     }
 
-    // Turns scan lane `node` into a task of a pipeline, which `stage` describes: the lane runs
-    // `pipeline` over its batches and writes the rows to lane `lane` of `output`.
+    // Turns scan lane `node`, which wrote `input`, into a task of a pipeline, which `stage`
+    // describes: the lane runs `pipeline` over its batches and writes the rows to lane `lane`
+    // of `output`.
     void RunPipelineInScanLane(
         NScheduler::TTaskNode& node,
+        const TPipelineInput& input,
         NScheduler::TNodeSpec stage,
         NScheduler::TScanPipelineSpec pipeline,
         NScheduler::IConnection& output,
@@ -1238,8 +1297,19 @@ public:
         const auto& spec = *std::get<NScheduler::TParquetScanNode>(record.Body).Pipeline;
         Graph_.WrapTask(node, [&](std::unique_ptr<NScheduler::ITask> task) {
             std::unique_ptr<NScheduler::TSourceTask> source(static_cast<NScheduler::TSourceTask*>(task.release()));
+            // The pipeline task writes the rows; the scan has no port, as in MakeNodeTask.
+            source->RebindPort({.Kind = NScheduler::EPortKind::Output, .From = input.Connection,
+                .FromLane = input.Producers.front().second});
             return NScheduler::MakeScanPipelineTask(spec, std::move(source), port, TaskContext_);
         });
+    }
+
+    // Drops `connection`, which no task uses any more, from the graph and the node records.
+    void RemoveConnection(NScheduler::IConnection& connection)
+    {
+        const auto id = connection.Id().value();
+        Graph_.RemoveConnection(connection);
+        TConnectionRemoval{id}(NodeSpecs_);
     }
 
     // `aggregate` over rows of inputType in stage stageId, as the sink of a
