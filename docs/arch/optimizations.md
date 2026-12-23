@@ -746,6 +746,9 @@ count otherwise. Single-threaded execution stays serial by default. Positive
 `max_tasks` values preserve the explicit limit. See
 [Scan parallelism](scan_parallelism.md).
 
+A pipeline runs each batch in cache-sized windows. A scan lane that it reads
+one-to-one runs in its task and decodes a batch a window at a time.
+
 ### 4.3 Hash-shuffled grouped aggregate
 
 Always on for a grouped aggregate over parallel input: the input is shuffled by
