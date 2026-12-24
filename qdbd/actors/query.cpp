@@ -192,17 +192,34 @@ struct TQueryState {
     TCompileThread* Compile = nullptr;
     // instrumentation:actor_handlers: counts the handlers of the collector.
     THandlerTimes* HandlerTimes = nullptr;
+    // The asker of TExecuteQuery, then of each TFetchQueryResult, until it gets its part.
     TActorId RespondTo;
     TActorId Collector;
     // Stopped when the query completes.
     std::vector<TActorId> ComputeActors;
     // Shared with the compile job in flight; outlives Sink, which reads its schema.
     std::shared_ptr<TQueryBuild> Build;
+    // The rows that came since the last part: the result sink's window bounds them.
     std::ostringstream Out;
+    // The last chunk in Out, which the client confirms once it has written the part, or 0.
+    uint64_t OutSeq = 0;
+    // The peer of the client's confirms.
+    TActorId ResultSink;
     std::unique_ptr<TCsvSink> Sink;
     TClock::time_point ExecuteStart;
     // Set by a cancel that comes while the collector gathers the compute actors.
     bool Cancelled = false;
+    // A part with More has gone: the client's fetch for the next one is on its way.
+    bool FetchDue = false;
+    // The end of a query that ended while a fetch was due.
+    std::optional<TExecuteQueryResponse> End;
+
+    std::string TakeOut()
+    {
+        auto text = std::move(Out).str();
+        Out.str({});
+        return text;
+    }
 };
 
 struct TBaseBehavior {
@@ -218,10 +235,13 @@ struct TBaseBehavior {
         Logger(str.str());
     }
 
-    // The one answer of the query. It and the steps below are defined after TQueryActor,
+    // The last part of the answer. It and the steps below are defined after TQueryActor,
     // whose behaviors they take.
-    void Complete(const std::expected<std::string, NQumir::TError>& res, TActorContext::TPtr& ctx, bool unavailable = false,
+    void Complete(std::expected<std::string, NQumir::TError> res, TActorContext::TPtr& ctx, bool unavailable = false,
         std::optional<TQueryTiming> timing = std::nullopt);
+
+    // `last` to the client that waits for it; the actor then stops.
+    void Reply(TExecuteQueryResponse last, TActorContext::TPtr& ctx);
 
     void Fail(std::string message, TActorContext::TPtr& ctx) {
         Complete(std::unexpected(Error(std::move(message))), ctx);
@@ -376,9 +396,12 @@ struct TQueryActor : public IBehaviorActor {
         }
     };
 
-    // Takes the rows of the result sink and confirms them, as a remote source would.
+    // Takes the rows of the result sink as a remote source would, and passes them on to the
+    // client as parts of the answer. The client confirms a part once it has written it, so a
+    // client that does not read stops the sink at its window.
     struct TMonitorQuery : public TBaseBehavior,
-        public TBehavior<TMonitorQuery, TDataChunk, TFinish, TComputeStatus, TComputeError, TCancelQuery>
+        public TBehavior<TMonitorQuery, TDataChunk, TFetchQueryResult, TDataConfirm, TFinish, TComputeStatus,
+            TComputeError, TCancelQuery>
     {
         TMonitorQuery(TQueryState* state, IBehaviorActor* parent, std::function<void(const std::string&)> logger)
             : TBaseBehavior(state, parent, logger)
@@ -395,14 +418,27 @@ struct TQueryActor : public IBehaviorActor {
                 Fail(e.what(), ctx);
                 return;
             }
-            ctx->Send<TDataConfirm>(ctx->Sender(), TDataConfirm{.SinkId = ResultSinkId, .LastApplied = chunk.Seq});
+            State->ResultSink = ctx->Sender();
+            State->OutSeq = chunk.Seq;
+            SendPart(ctx);
+        }
+
+        void Receive(TFetchQueryResult&&, TBlob, TActorContext::TPtr ctx) {
+            State->RespondTo = ctx->Sender();
+            State->FetchDue = false;
+            SendPart(ctx);
+        }
+
+        void Receive(TDataConfirm&& confirm, TBlob, TActorContext::TPtr ctx) {
+            ctx->Send<TDataConfirm>(State->ResultSink,
+                TDataConfirm{.SinkId = ResultSinkId, .LastApplied = confirm.LastApplied});
         }
 
         void Receive(TFinish&&, TBlob, TActorContext::TPtr ctx) {
             State->Sink->Flush();
             auto& timing = State->Build->Timing;
             timing.Execute = Seconds(State->ExecuteStart);
-            Complete(State->Out.str(), ctx, false, timing);
+            Complete(State->TakeOut(), ctx, false, timing);
         }
 
         void Receive(TComputeStatus&&, TBlob, TActorContext::TPtr) {
@@ -414,6 +450,38 @@ struct TQueryActor : public IBehaviorActor {
 
         void Receive(TCancelQuery&&, TBlob, TActorContext::TPtr ctx) {
             Cancel(ctx);
+        }
+
+        // The rows that came since the last part, to a client that waits for them.
+        void SendPart(TActorContext::TPtr& ctx) {
+            if (!State->RespondTo || State->OutSeq == 0) {
+                return;
+            }
+            ctx->Send<TExecuteQueryResponse>(std::exchange(State->RespondTo, TActorId{}), TExecuteQueryResponse{
+                .Response = State->TakeOut(),
+                .Timing = State->Build->Timing,
+                .More = true,
+                .Seq = std::exchange(State->OutSeq, 0),
+            });
+            State->FetchDue = true;
+        }
+    };
+
+    // The query has ended while its client wrote a part: the fetch the client sent before
+    // that takes the end. Chunks, confirms and a cancel still on their way are dropped.
+    struct TAwaitFetch : public TBaseBehavior,
+        public TBehavior<TAwaitFetch, TFetchQueryResult>
+    {
+        TAwaitFetch(TQueryState* state, IBehaviorActor* parent, std::function<void(const std::string&)> logger)
+            : TBaseBehavior(state, parent, logger)
+        { }
+
+        void Receive(TFetchQueryResult&&, TBlob, TActorContext::TPtr ctx) {
+            State->RespondTo = ctx->Sender();
+            Reply(std::move(*State->End), ctx);
+        }
+
+        void HandleUnknownMessage(TMessageId, TBlob, TActorContext::TPtr) {
         }
     };
 
@@ -430,6 +498,7 @@ struct TQueryActor : public IBehaviorActor {
         , WaitComputeActors(&State, this, logger)
         , SplitQuery(&State, this, logger)
         , MonitorQuery(&State, this, logger)
+        , AwaitFetch(&State, this, logger)
     {
         State.Build->Compiler = compilerFactory();
         State.Build->Settings = std::move(settings);
@@ -457,6 +526,7 @@ struct TQueryActor : public IBehaviorActor {
     TWaitComputeActors WaitComputeActors;
     TSplitQuery SplitQuery;
     TMonitorQuery MonitorQuery;
+    TAwaitFetch AwaitFetch;
     TCompleted Completed;
 };
 
@@ -499,20 +569,31 @@ void TBaseBehavior::Split(std::vector<TActorId> actorIds, TActorContext::TPtr& c
     Parent->Become(&static_cast<TQueryActor*>(Parent)->SplitQuery);
 }
 
-void TBaseBehavior::Complete(const std::expected<std::string, NQumir::TError>& res, TActorContext::TPtr& ctx,
+void TBaseBehavior::Complete(std::expected<std::string, NQumir::TError> res, TActorContext::TPtr& ctx,
     bool unavailable, std::optional<TQueryTiming> timing)
 {
     State->Build->Answered.store(true, std::memory_order_relaxed);
-    // The reply goes first; the stops to other nodes leave with the network drain after this pass.
-    ctx->Send<TExecuteQueryResponse>(State->RespondTo, TExecuteQueryResponse {
-        .Response = res,
+    TExecuteQueryResponse last{
+        .Response = std::move(res),
         .Unavailable = unavailable,
-        .Timing = timing
-    });
+        .Timing = timing,
+    };
+    // The reply goes first; the stops to other nodes leave with the network drain after this pass.
+    if (State->FetchDue) {
+        State->End = std::move(last);
+        Parent->Become(&static_cast<TQueryActor*>(Parent)->AwaitFetch);
+    } else {
+        Reply(std::move(last), ctx);
+    }
     for (const auto actor : State->ComputeActors) {
         ctx->Send<TPoison>(actor, TPoison{});
     }
     State->ComputeActors.clear();
+}
+
+void TBaseBehavior::Reply(TExecuteQueryResponse last, TActorContext::TPtr& ctx)
+{
+    ctx->Send<TExecuteQueryResponse>(State->RespondTo, std::move(last));
     ctx->Send<TPoison>(ctx->Self(), TPoison{});
     Parent->Become(&static_cast<TQueryActor*>(Parent)->Completed);
 }

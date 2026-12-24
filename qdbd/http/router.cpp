@@ -84,22 +84,13 @@ struct TRouter final : public IRouter {
                 .PlanWidth = planWidth,
             });
             const auto cancel = CancelOnHangUp(request, query);
-            auto res = co_await reply;
-
-            if (res.Response) {
-                if (res.Timing) {
-                    response.SetHeader("X-Qdb-Rows", std::to_string(res.Timing->Rows));
-                    response.SetHeader("X-Qdb-Planning-Seconds", std::to_string(res.Timing->Planning));
-                    response.SetHeader("X-Qdb-KernelBuild-Seconds", std::to_string(res.Timing->KernelBuild));
-                    response.SetHeader("X-Qdb-JitLLVM-Seconds", std::to_string(res.Timing->JitLLVM));
-                    response.SetHeader("X-Qdb-Execute-Seconds", std::to_string(res.Timing->Execute));
-                }
-                co_return co_await SendText(response, res.Response.value(), "text/plain; charset=utf-8");
-            } else {
+            auto part = co_await reply;
+            if (!part.Response) {
                 // A failed query is the client's error; only a lack of compute nodes asks to retry.
-                co_return co_await SendText(response, res.Response.error().ToString(), "text/plain; charset=utf-8",
-                    res.Unavailable ? 503 : 400);
+                co_return co_await SendText(response, part.Response.error().ToString(), "text/plain; charset=utf-8",
+                    part.Unavailable ? 503 : 400);
             }
+            co_return co_await SendAnswer(response, query, std::move(part));
         }
 
         co_await SendText(response, "Not Found", "text/plain; charset=utf-8", 404);
@@ -116,11 +107,71 @@ struct TRouter final : public IRouter {
         Runtime->Send<TCancelQuery>(TActorId{}, query, TCancelQuery{});
     }
 
+    // Writes each part of the answer as a chunk as soon as it comes. The row count and the
+    // execution time are known at the end only: they are trailers. An error after the headers
+    // ends the body without the last chunk, so the client sees an incomplete transfer.
+    TFuture<void> SendAnswer(TResponse& response, TActorId query, TExecuteQueryResponse part) {
+        response.SetStatus(200);
+        response.SetHeader("Access-Control-Allow-Origin", "*");
+        response.SetHeader("Content-Type", "text/plain; charset=utf-8");
+        response.SetHeader("Transfer-Encoding", "chunked");
+        if (part.Timing) {
+            response.SetHeader("X-Qdb-Planning-Seconds", std::to_string(part.Timing->Planning));
+            response.SetHeader("X-Qdb-KernelBuild-Seconds", std::to_string(part.Timing->KernelBuild));
+            response.SetHeader("X-Qdb-JitLLVM-Seconds", std::to_string(part.Timing->JitLLVM));
+            response.SetHeader("Trailer", "X-Qdb-Rows, X-Qdb-Execute-Seconds");
+        }
+        bool clientReads = true;
+        while (part.More) {
+            // Asked before the write: the query answers it even when the write fails.
+            auto next = Runtime->Ask<TExecuteQueryResponse>(query, TFetchQueryResult{});
+            if (clientReads) {
+                clientReads = co_await WriteChunk(response, *part.Response);
+                // The written rows let the sink send more; a client that is gone stops the query.
+                if (clientReads) {
+                    Runtime->Send<TDataConfirm>(TActorId{}, query, TDataConfirm{.LastApplied = part.Seq});
+                } else {
+                    Runtime->Send<TCancelQuery>(TActorId{}, query, TCancelQuery{});
+                }
+            }
+            part = co_await next;
+        }
+        if (!clientReads) {
+            co_return;
+        }
+        if (!part.Response) {
+            co_await WriteChunk(response, part.Response.error().ToString());
+            co_return;
+        }
+        if (co_await WriteChunk(response, *part.Response)) {
+            TResponseHeaders trailers;
+            if (part.Timing) {
+                trailers["X-Qdb-Rows"] = std::to_string(part.Timing->Rows);
+                trailers["X-Qdb-Execute-Seconds"] = std::to_string(part.Timing->Execute);
+            }
+            co_await response.WriteLastChunk(trailers);
+        }
+    }
+
+    // Sends the headers once and `text` as a chunk; false if the client is gone.
+    static TFuture<bool> WriteChunk(TResponse& response, const std::string& text) {
+        try {
+            co_await response.SendHeaders();
+            // A chunk of zero length would end the body.
+            if (!text.empty()) {
+                co_await response.WriteBodyChunk(text.data(), text.size());
+            }
+        } catch (const std::exception&) {
+            co_return false;
+        }
+        co_return true;
+    }
+
     TFuture<void> SendText(
         TResponse& response,
         const std::string& body,
         const std::string& contentType,
-        int status = 200)
+        int status)
     {
         response.SetStatus(status);
         response.SetHeader("Access-Control-Allow-Origin", "*");

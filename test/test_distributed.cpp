@@ -51,6 +51,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <coroutine>
 #include <cstring>
@@ -2346,12 +2347,119 @@ TEST(DistributedHttp, QueryResultAndErrorKeepTheirStatusCodes) {
         EXPECT_TRUE(output.starts_with(lines[index]));
         EXPECT_NE(output.find(mode == EReply::Result ? "query result" : "query failed"), std::string::npos);
         EXPECT_NE(output.find("Access-Control-Allow-Origin: *\r\n"), std::string::npos);
-        EXPECT_EQ(output.find("X-Qdb-Rows: 7\r\n") != std::string::npos, mode == EReply::Result);
-        EXPECT_EQ(output.find("X-Qdb-Execute-Seconds: 0.5") != std::string::npos, mode == EReply::Result);
         for (const char* name : {"Planning", "KernelBuild", "JitLLVM"}) {
             EXPECT_EQ(output.find(std::string("X-Qdb-") + name + "-Seconds: ") != std::string::npos,
                 mode == EReply::Result);
         }
+        // The row count and the execution time are trailers, after the last chunk.
+        EXPECT_EQ(output.ends_with("\r\n0\r\nX-Qdb-Execute-Seconds: 0.500000\r\nX-Qdb-Rows: 7\r\n\r\n"),
+            mode == EReply::Result);
+        EXPECT_EQ(output.find("Trailer: X-Qdb-Rows, X-Qdb-Execute-Seconds\r\n") != std::string::npos,
+            mode == EReply::Result);
+    }
+}
+
+namespace {
+
+// Plays the gateway and its query actor: answers in two parts, the second rows or an error,
+// and keeps the confirms of its client.
+class TPartsProbe : public IActor {
+public:
+    TPartsProbe(bool failLate, std::vector<uint64_t>& confirms)
+        : FailLate_(failLate)
+        , Confirms_(confirms)
+    {}
+
+    void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx) override {
+        if (messageId == TSpawnQueryActor::MessageId) {
+            ctx->Send<TSpawnQueryActorResponse>(ctx->Sender(), TSpawnQueryActorResponse{.ActorId = ctx->Self()});
+            return;
+        }
+        if (messageId == TDataConfirm::MessageId) {
+            if (auto lock = ProbeWrite()) {
+                Confirms_.push_back(ReadMessage<TDataConfirm>(blob).LastApplied);
+            }
+            return;
+        }
+        if (messageId == TExecuteQuery::MessageId) {
+            ctx->Send<TExecuteQueryResponse>(ctx->Sender(), TExecuteQueryResponse{
+                .Response = "x\n1\n",
+                .Timing = TQueryTiming{.Rows = 1, .Planning = 0.1, .KernelBuild = 0.2, .JitLLVM = 0.3},
+                .More = true,
+                .Seq = 1,
+            });
+            return;
+        }
+        ASSERT_EQ(messageId, TFetchQueryResult::MessageId);
+        if (FailLate_) {
+            ctx->Send<TExecuteQueryResponse>(ctx->Sender(), TExecuteQueryResponse{
+                .Response = std::unexpected(NQumir::TError("query failed")),
+            });
+        } else {
+            ctx->Send<TExecuteQueryResponse>(ctx->Sender(), TExecuteQueryResponse{
+                .Response = "2\n",
+                .Timing = TQueryTiming{.Rows = 2, .Planning = 0.1, .KernelBuild = 0.2, .JitLLVM = 0.3, .Execute = 0.5},
+            });
+        }
+    }
+
+private:
+    bool FailLate_;
+    std::vector<uint64_t>& Confirms_;
+};
+
+} // namespace
+
+// Each part is a chunk, written before the next comes and then confirmed. The compile times
+// are headers, the row count and the execution time trailers. An error after the headers
+// ends the body with its text and no last chunk, and the connection closes.
+TEST(DistributedHttp, AnswerPartsAreChunksAndALateErrorAbortsTheBody) {
+    const std::string headers =
+        "HTTP/1.1 200 OK\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n"
+        "Trailer: X-Qdb-Rows, X-Qdb-Execute-Seconds\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "X-Qdb-JitLLVM-Seconds: 0.300000\r\n"
+        "X-Qdb-KernelBuild-Seconds: 0.200000\r\n"
+        "X-Qdb-Planning-Seconds: 0.100000\r\n"
+        "\r\n"
+        "4\r\nx\n1\n\r\n";
+    const auto error = NQumir::TError("query failed").ToString();
+    std::array<char, 16> size{};
+    const auto sizeEnd = std::to_chars(size.data(), size.data() + size.size(), error.size(), 16).ptr;
+    for (const bool failLate : {false, true}) {
+        SCOPED_TRACE(failLate ? "late error" : "rows");
+        // Declared before the cluster: it goes once the loops are joined.
+        NNet::TFuture<void> serving;
+        TTestCluster cluster;
+        std::vector<uint64_t> confirms;
+        const auto gateway = cluster.Follower.Register(std::make_unique<TPartsProbe>(failLate, confirms));
+        auto router = NHttp::CreateRouter(&cluster.Follower.Runtime(), gateway);
+        NNet::TRequest request("POST /api/run HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+            [](char*, size_t) -> NNet::TFuture<ssize_t> { co_return 0; });
+        std::string output;
+        NNet::TResponse response([&](const void* data, size_t size) -> NNet::TFuture<ssize_t> {
+            output.append(static_cast<const char*>(data), size);
+            co_return size;
+        });
+        bool handled = false;
+        std::exception_ptr failure;
+        cluster.Follower.RunOnHome([&] {
+            serving = HandleAndNote(*router, request, response, handled, failure);
+        });
+        cluster.PumpUntil([&] {
+            return handled && !confirms.empty();
+        });
+        ASSERT_TRUE(handled);
+        ASSERT_FALSE(failure);
+        EXPECT_EQ(confirms, std::vector<uint64_t>{1});
+        if (failLate) {
+            EXPECT_EQ(output, headers + std::string(size.data(), sizeEnd) + "\r\n" + error + "\r\n");
+        } else {
+            EXPECT_EQ(output, headers + "2\r\n2\n\r\n0\r\nX-Qdb-Execute-Seconds: 0.500000\r\nX-Qdb-Rows: 2\r\n\r\n");
+        }
+        EXPECT_EQ(response.IsClosed(), failLate);
     }
 }
 
@@ -4381,22 +4489,34 @@ TEST(DistributedScheduler, SplitsEachShuffleLaneIntoOneStreamPerFragment) {
 
 namespace {
 
-// Plays the client of a query actor: keeps its answer.
+// Plays the client of a query actor: fetches and confirms each part of the answer, as
+// the router does, and keeps the whole answer once its last part comes.
 class TAnswerProbe : public IActor {
 public:
     explicit TAnswerProbe(std::optional<TExecuteQueryResponse>& answer)
         : Answer_(answer)
     {}
 
-    void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr) override {
+    void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx) override {
         ASSERT_EQ(messageId, TExecuteQueryResponse::MessageId);
+        auto part = DeserializeNear<TExecuteQueryResponse>(blob);
+        if (part.More) {
+            Text_ += *part.Response;
+            ctx->Send<TFetchQueryResult>(ctx->Sender(), TFetchQueryResult{});
+            ctx->Send<TDataConfirm>(ctx->Sender(), TDataConfirm{.LastApplied = part.Seq});
+            return;
+        }
+        if (part.Response) {
+            part.Response = Text_ + *part.Response;
+        }
         if (auto lock = ProbeWrite()) {
-            Answer_ = DeserializeNear<TExecuteQueryResponse>(blob);
+            Answer_ = std::move(part);
         }
     }
 
 private:
     std::optional<TExecuteQueryResponse>& Answer_;
+    std::string Text_;
 };
 
 const TPlanPassOptions WithoutRuntimeFilters{.EnableCbo = false, .EnableRuntimeFilters = false};
@@ -4801,6 +4921,7 @@ struct TQueryCluster {
             Cleaners.push_back(std::make_shared<NQdb::NScheduler::TGraphCleaner>(RetiredGraphs));
             auto resources = std::make_shared<TRuntimeResources>();
             resources->Scheduler = Settings.Scheduler;
+            resources->Transport = Settings.Transport;
             resources->GraphCleaner = Cleaners.back();
             Cluster.Attach(*resources, *system);
             Resources.push_back(resources);
@@ -5192,6 +5313,249 @@ TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUp) {
     ASSERT_TRUE(answer->Response) << answer->Response.error().ToString();
     EXPECT_EQ(*answer->Response, RunLocally(next, cluster.Settings));
     EXPECT_EQ(cluster.WorkerThreads(), std::vector<size_t>(2, cluster.Settings.Scheduler.WorkerCount));
+}
+
+namespace {
+
+// 65536 rows in sorted order: with small chunks the answer takes many of them.
+constexpr const char* StreamedSql = "SELECT a.id AS x, b.id AS y FROM t a, t b ORDER BY x, y";
+
+// The body and the trailer fields of a chunked response; Ended once its last chunk has come.
+struct TChunkedBody {
+    std::string Data;
+    std::string Trailers;
+    bool Ended = false;
+};
+
+TChunkedBody DecodeChunked(std::string_view response)
+{
+    TChunkedBody body;
+    auto pos = response.find("\r\n\r\n");
+    if (pos == std::string_view::npos) {
+        return body;
+    }
+    pos += 4;
+    while (pos < response.size()) {
+        const auto lineEnd = response.find("\r\n", pos);
+        size_t size = 0;
+        if (lineEnd == std::string_view::npos
+            || std::from_chars(response.data() + pos, response.data() + lineEnd, size, 16).ec != std::errc())
+        {
+            break;
+        }
+        pos = lineEnd + 2;
+        if (size == 0) {
+            body.Trailers = response.substr(pos);
+            body.Ended = true;
+            break;
+        }
+        body.Data += response.substr(pos, size);
+        pos += size + 2;
+    }
+    return body;
+}
+
+// A request to /api/run through a router on the follower of a TQueryCluster. Its client
+// takes the writes of the answer until it holds ReadUpTo bytes, as a client that reads that
+// far; once Gone the writes fail, as on a socket whose client hung up. Declared before the
+// cluster: the request goes once the loops are joined.
+struct TStreamedRun {
+    TStreamedRun()
+        : Request("POST /api/run HTTP/1.1\r\nContent-Length: " + std::to_string(Body.size()) + "\r\n\r\n",
+            [this](char* buffer, size_t size) -> NNet::TFuture<ssize_t> {
+                const auto copied = std::min(size, Body.size());
+                std::memcpy(buffer, Body.data(), copied);
+                Body.remove_prefix(copied);
+                co_return static_cast<ssize_t>(copied);
+            },
+            {},
+            [this]() -> NNet::TFuture<void> {
+                co_await HangUp;
+            })
+        , Response([this](const void* data, size_t size) -> NNet::TFuture<ssize_t> {
+            co_await TGate{*this};
+            auto lock = ProbeWrite();
+            if (!lock || Gone) {
+                co_return -1;
+            }
+            Output.append(static_cast<const char*>(data), size);
+            co_return static_cast<ssize_t>(size);
+        })
+    { }
+
+    // What a write waits on while the client does not read.
+    struct TGate {
+        TStreamedRun& Run;
+
+        bool await_ready() const noexcept
+        {
+            return false;
+        }
+
+        bool await_suspend(std::coroutine_handle<> waiter) noexcept
+        {
+            auto lock = ProbeWrite();
+            if (!lock || Run.Output.size() < Run.ReadUpTo || Run.Gone) {
+                return false;
+            }
+            Run.Waiter = waiter;
+            return true;
+        }
+
+        void await_resume() const noexcept
+        {
+        }
+    };
+
+    void Start(TQueryCluster& cluster, TDecimalsCompiler& compiler)
+    {
+        auto& follower = cluster.Cluster.Follower;
+        const auto gateway = follower.Register(std::unique_ptr<IActor>(CreateGatewayActor(
+            [&] { return compiler.MakeQueryCompiler(); }, cluster.Settings, cluster.Cluster.Compile, ProbeLog(Log),
+            &Times)));
+        FollowerActors = follower.ActorsSize();
+        Router = NHttp::CreateRouter(&follower.Runtime(), gateway);
+        // The request runs where the Asks of the router resume: loop 0 of a pool.
+        follower.RunOnHome([this] {
+            Serving = HandleAndNote(*Router, Request, Response, Handled, Failure);
+        });
+    }
+
+    // The client reads up to `bytes`; a write that waits goes on, on loop 0.
+    void Read(TQueryCluster& cluster, size_t bytes = std::numeric_limits<size_t>::max())
+    {
+        ReadUpTo = bytes;
+        if (const auto waiter = std::exchange(Waiter, {})) {
+            cluster.Cluster.Follower.RunOnHome([waiter] {
+                waiter.resume();
+            });
+        }
+    }
+
+    // The chunks of the result sink that have reached the query actor.
+    uint64_t ChunksReceived() const
+    {
+        std::ostringstream report;
+        Times.Report(report);
+        const std::string prefix = "[QumirDB]   query " + std::to_string(TDataChunk::MessageId) + " ";
+        std::istringstream lines(report.str());
+        for (std::string line; std::getline(lines, line);) {
+            if (line.starts_with(prefix)) {
+                uint64_t count = 0;
+                std::from_chars(line.data() + prefix.size(), line.data() + line.size(), count);
+                return count;
+            }
+        }
+        return 0;
+    }
+
+    // Pumps until the query actor and the compute actors of both nodes are gone.
+    void ExpectStopped(TQueryCluster& cluster)
+    {
+        auto& follower = cluster.Cluster.Follower;
+        cluster.Cluster.PumpUntil([&] {
+            return cluster.Cluster.Leader.ActorsSize() == cluster.LeaderActors
+                && follower.ActorsSize() == FollowerActors;
+        });
+        EXPECT_EQ(cluster.Cluster.Leader.ActorsSize(), cluster.LeaderActors);
+        EXPECT_EQ(follower.ActorsSize(), FollowerActors);
+        for (const auto& resources : cluster.Resources) {
+            EXPECT_EQ(resources->UsedSlots.load(), 0u);
+        }
+    }
+
+    std::string Sql = StreamedSql;
+    std::string_view Body = Sql;
+    THangUp HangUp;
+    std::string Output;
+    size_t ReadUpTo = 0;
+    bool Gone = false;
+    std::coroutine_handle<> Waiter;
+    NNet::TRequest Request;
+    NNet::TResponse Response;
+    std::vector<std::string> Log;
+    THandlerTimes Times;
+    size_t FollowerActors = 0;
+    std::unique_ptr<NNet::IRouter> Router;
+    bool Handled = false;
+    std::exception_ptr Failure;
+    NNet::TFuture<void> Serving;
+};
+
+} // namespace
+
+// The answer leaves in chunks as the rows come. A client that does not read holds the query:
+// no more than the result sink's window reaches the query actor, and nothing finishes.
+// Once the client reads, the whole answer comes, with the row count as a trailer.
+TEST(DistributedScheduler, QueryActorStreamsTheAnswerAsItsClientReads) {
+    TStreamedRun run;
+    TQueryCluster cluster;
+    cluster.Settings.Transport.ChunkBytes = 4 << 10;
+    cluster.Settings.Transport.WindowChunks = 2;
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TDecimalsCompiler compiler;
+    run.Start(cluster, compiler);
+    // The first part has come: the router waits to write the headers.
+    cluster.Cluster.PumpUntil([&] {
+        return static_cast<bool>(run.Waiter);
+    });
+    ASSERT_TRUE(run.Waiter);
+    cluster.Cluster.PumpFor(std::chrono::milliseconds(300));
+    EXPECT_FALSE(run.Handled);
+    EXPECT_TRUE(run.Output.empty());
+    EXPECT_EQ(run.ChunksReceived(), cluster.Settings.Transport.WindowChunks);
+    EXPECT_GT(cluster.Resources[0]->UsedSlots.load() + cluster.Resources[1]->UsedSlots.load(), 0u);
+
+    run.Read(cluster);
+    cluster.Cluster.PumpUntil([&] {
+        return run.Handled;
+    });
+    ASSERT_TRUE(run.Handled);
+    ASSERT_FALSE(run.Failure);
+    EXPECT_GT(run.ChunksReceived(), 4 * cluster.Settings.Transport.WindowChunks);
+    EXPECT_TRUE(run.Output.starts_with("HTTP/1.1 200 OK\r\n"));
+    const auto body = DecodeChunked(run.Output);
+    ASSERT_TRUE(body.Ended);
+    EXPECT_EQ(body.Data, RunLocally(StreamedSql, cluster.Settings));
+    EXPECT_TRUE(body.Trailers.starts_with("X-Qdb-Execute-Seconds: "));
+    EXPECT_TRUE(body.Trailers.ends_with("\r\nX-Qdb-Rows: 65536\r\n\r\n"));
+    EXPECT_FALSE(run.Response.IsClosed());
+    run.ExpectStopped(cluster);
+}
+
+// A client that stops reading and then hangs up in the middle of the answer cancels the
+// query: the compute actors of both nodes stop, and the body has no last chunk.
+TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUpMidStream) {
+    TStreamedRun run;
+    TQueryCluster cluster;
+    cluster.Settings.Transport.ChunkBytes = 4 << 10;
+    cluster.Settings.Transport.WindowChunks = 2;
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TDecimalsCompiler compiler;
+    run.Start(cluster, compiler);
+    // The client reads a part of the answer, then stops.
+    run.Read(cluster, 16 << 10);
+    cluster.Cluster.PumpUntil([&] {
+        return static_cast<bool>(run.Waiter);
+    });
+    ASSERT_TRUE(run.Waiter);
+    ASSERT_FALSE(run.Handled);
+    EXPECT_FALSE(DecodeChunked(run.Output).Data.empty());
+    ASSERT_TRUE(run.HangUp.Waiter);
+    run.Gone = true;
+    cluster.Cluster.Follower.RunOnHome([&run] {
+        std::exchange(run.HangUp.Waiter, {}).resume();
+    });
+    run.Read(cluster);
+    cluster.Cluster.PumpUntil([&] {
+        return run.Handled;
+    });
+    ASSERT_TRUE(run.Handled);
+    ASSERT_FALSE(run.Failure);
+    EXPECT_TRUE(std::ranges::contains(run.Log, std::string("Query: cancelled")));
+    EXPECT_FALSE(DecodeChunked(run.Output).Ended);
+    EXPECT_TRUE(run.Response.IsClosed());
+    run.ExpectStopped(cluster);
 }
 
 // A cancel while the collector gathers the compute actors waits for its answer and stops

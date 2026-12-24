@@ -39,6 +39,11 @@ for q in "$queries"/q*.sql; do
         rc=timeout
     elif [[ $curl_rc -ne 0 ]]; then
         rc=$curl_rc
+        # 18: the answer was aborted after its first rows; its error text ends the body.
+        if [[ $curl_rc -eq 18 ]]; then
+            tail -c 2000 "$out/$name.csv" >> "$out/$name.err"
+            : > "$out/$name.csv"
+        fi
     elif [[ "$code" == 200 ]]; then
         rc=0
     else

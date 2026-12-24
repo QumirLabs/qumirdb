@@ -13,7 +13,8 @@ namespace NRemote {
 using TCompilerFactory = std::function<std::unique_ptr<NCompiler::TQueryCompiler>()>;
 
 // Query orchestrator: lowers a query with `settings`, splits it into one
-// fragment per compute actor, starts them and answers with the rows as CSV.
+// fragment per compute actor, starts them and answers with the rows as CSV,
+// in parts as they come (see TExecuteQueryResponse).
 // The compiler runs on `compile`, which outlives the actor.
 // Non-null `handlerTimes` counts the handlers of its collector.
 NNet::NActors::IActor* CreateQueryActor(
