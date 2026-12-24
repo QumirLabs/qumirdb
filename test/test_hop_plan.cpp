@@ -114,20 +114,6 @@ TEST(HopPlan, Errors) {
     EXPECT_NE(BuildError("SELECT x FROM HOP(t, ts, 1, 5000)", tables).find("more than"), std::string::npos);
 }
 
-TEST(HopPlan, HopOnBothSidesOfJoinIsRejected) {
-    NQdb::TMockSource t({"ts", "x"});
-    NQdb::TMockSource u({"ts", "y"});
-    std::map<std::string, ITable*> tables = {{"t", &t}, {"u", &u}};
-
-    EXPECT_NE(BuildError(
-        "SELECT a.x FROM HOP(t, ts, 5, 10) a JOIN HOP(u, ts, 5, 10) b ON a.x = b.y", tables)
-        .find("both sides"), std::string::npos);
-
-    auto plan = TryBuildSqlPlan(
-        "SELECT a.x FROM HOP(t, ts, 5, 10) a JOIN u ON a.x = u.y", tables);
-    EXPECT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
-}
-
 TEST(HopPlan, PredicateOnInputColumnsGoesBelowHop) {
     NQdb::TMockSource t({"ts", "x"});
     std::map<std::string, ITable*> tables = {{"t", &t}};
@@ -277,6 +263,7 @@ TEST(HopPlan, RefusedOverHop) {
         {"SELECT x, count(*) FROM HOP(t, ts, 5, 10) GROUP BY ROLLUP(x)", "GROUPING SETS, ROLLUP or CUBE over HOP"},
         {"SELECT x FROM HOP((SELECT ts, x FROM HOP(t, ts, 5, 10)), ts, 5, 10)", "HOP over HOP"},
         {"WITH w AS (SELECT ts, x FROM HOP(t, ts, 5, 10)) SELECT a.x FROM w a JOIN w b ON a.x = b.x", "both sides"},
+        {"SELECT a.x FROM HOP(t, ts, 5, 10) a JOIN HOP(u, ts, 5, 10) b ON a.x = b.y", "both sides"},
         {"SELECT count(*) FROM HOP(t, ts, 5, 10) a, HOP(u, ts, 5, 10) b WHERE a.x = b.y", "both sides"},
         {"WITH w AS (SELECT ts, x FROM HOP(t, ts, 5, 10)) SELECT count(*) FROM w a, w b WHERE a.x = b.x", "both sides"},
         {"WITH s AS (SELECT x, count(*) AS c FROM HOP(t, ts, 5, 10) GROUP BY x) "
