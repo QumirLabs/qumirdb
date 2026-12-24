@@ -70,6 +70,7 @@ add_library(qumirdb
     plan/passes/flatten_disjuncts.cpp
     plan/passes/factor_conjuncts.cpp
     plan/passes/flatten_joins.cpp
+    plan/passes/hop_windows.cpp
     plan/clone_expr.cpp
     plan/clone_operator.cpp
     plan/passes/cte_reuse.cpp

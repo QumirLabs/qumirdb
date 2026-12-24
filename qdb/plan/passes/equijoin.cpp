@@ -2,6 +2,7 @@
 
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/filter.h>
+#include <qdb/plan/ops/hop.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/limit.h>
 #include <qdb/plan/ops/project.h>
@@ -357,6 +358,28 @@ TOperatorPtr ProcessWindow(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusive
 
     window->MutableInput() = Process(types, window->Input(), {std::move(pushable), ctx.Mode, ctx.Folder});
     return Materialize(types, window, keep);
+}
+
+// HOP repeats each row once per window and computes only the window columns, so
+// a predicate over its input columns holds for the copies as for the row.
+TOperatorPtr ProcessHop(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePtr<THopOperator> hop, TContext ctx) {
+    std::unordered_set<std::string> inputCols;
+    for (const auto& [name, _] : hop->Input()->OutputColumns()->Fields) {
+        inputCols.insert(name);
+    }
+
+    std::vector<TConjuct> pushable;
+    std::vector<TConjuct> keep;
+    for (auto& conj : ctx.Conjucts) {
+        if (Covers(ColumnsOf(conj), inputCols)) {
+            pushable.push_back(std::move(conj));
+        } else {
+            keep.push_back(std::move(conj));
+        }
+    }
+
+    hop->MutableInput() = Process(types, hop->Input(), {std::move(pushable), ctx.Mode, ctx.Folder});
+    return Materialize(types, hop, keep);
 }
 
 // A closed projection is a constant within its branch, so it can be substituted
@@ -836,6 +859,8 @@ TOperatorPtr Process(NQumir::NAst::TTypeFactory& types, TOperatorPtr node, TCont
     } else if (auto maybeWindow = TMaybeOp<TWindowOperator>(node)) {
         auto window = maybeWindow.Cast();
         return ProcessWindow(types, window, std::move(ctx));
+    } else if (auto maybeHop = TMaybeOp<THopOperator>(node)) {
+        return ProcessHop(types, maybeHop.Cast(), std::move(ctx));
     } else if (auto maybeUnion = TMaybeOp<TUnionAllOperator>(node)) {
         auto unionAll = maybeUnion.Cast();
         return ProcessUnion(types, unionAll, std::move(ctx));
