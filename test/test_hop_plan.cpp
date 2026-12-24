@@ -2,25 +2,63 @@
 #include "mock_source.h"
 #include "sql_plan.h"
 
+#include <qdb/plan/ops/aggregate.h>
+#include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/hop.h>
+#include <qdb/plan/ops/join.h>
+#include <qdb/plan/ops/source.h>
+#include <qdb/plan/passes/unbound_vars.h>
+#include <qdb/plan/pipeline.h>
 
 #include <map>
 #include <string>
+#include <utility>
+#include <vector>
 
 using namespace NQdb;
+using namespace NQumir::NAst::NLiterals;
 
 namespace {
 
-const THopOperator* FindHop(const IOperator* op) {
-    if (auto* hop = dynamic_cast<const THopOperator*>(op)) {
-        return hop;
+template <class T>
+TMaybeOp<T> Find(const TOperatorPtr& op) {
+    if (auto maybeFound = TMaybeOp<T>(op)) {
+        return maybeFound;
     }
     for (const auto& child : op->Inputs()) {
-        if (auto* found = FindHop(child.Get())) {
-            return found;
+        if (auto maybeFound = Find<T>(child)) {
+            return maybeFound;
         }
     }
-    return nullptr;
+    return TMaybeOp<T>(nullptr);
+}
+
+void CollectAggregates(const TOperatorPtr& op, std::vector<TMaybeOp<TAggregateOperator>>& out) {
+    if (auto maybeAggregate = TMaybeOp<TAggregateOperator>(op)) {
+        out.push_back(maybeAggregate);
+    }
+    for (const auto& child : op->Inputs()) {
+        CollectAggregates(child, out);
+    }
+}
+
+// The plan of `sql` after the optimizer.
+TOperatorPtr OptimizedPlan(const std::string& sql, std::map<std::string, ITable*>& tables) {
+    auto plan = TryBuildSqlPlan(sql, tables);
+    EXPECT_TRUE(plan.has_value()) << sql << ": " << (plan ? "" : plan.error().ToString());
+    if (!plan) {
+        return nullptr;
+    }
+    ApplyPlanPasses(TestTypes(), *plan, {.Annotation = TestAnnotation()});
+    return *plan;
+}
+
+std::vector<std::string> ColumnNames(const IOperator& op) {
+    std::vector<std::string> names;
+    for (const auto& [name, _] : op.OutputColumns()->Fields) {
+        names.push_back(BareColumnName(name));
+    }
+    return names;
 }
 
 std::string BuildError(const std::string& sql, std::map<std::string, ITable*>& tables) {
@@ -37,8 +75,9 @@ TEST(HopPlan, Structure) {
     auto plan = TryBuildSqlPlan("SELECT x FROM HOP(t, ts, 5, 10, 2) AS h", tables);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
 
-    auto* hop = FindHop(plan->Get());
-    ASSERT_NE(hop, nullptr);
+    auto maybeHop = Find<THopOperator>(*plan);
+    ASSERT_TRUE(maybeHop);
+    auto hop = maybeHop.Cast();
     EXPECT_EQ(hop->Slide(), 5u);
     EXPECT_EQ(hop->Size(), 10u);
     EXPECT_EQ(hop->Offset(), std::optional<uint64_t>(2));
@@ -53,7 +92,7 @@ TEST(HopPlan, OverSubquery) {
 
     auto plan = TryBuildSqlPlan("SELECT x FROM HOP((SELECT ts, x FROM t), ts, 5, 10)", tables);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
-    EXPECT_NE(FindHop(plan->Get()), nullptr);
+    EXPECT_TRUE(Find<THopOperator>(*plan));
 }
 
 TEST(HopPlan, TableNamedHop) {
@@ -62,7 +101,7 @@ TEST(HopPlan, TableNamedHop) {
 
     auto plan = TryBuildSqlPlan("SELECT x FROM hop", tables);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
-    EXPECT_EQ(FindHop(plan->Get()), nullptr);
+    EXPECT_FALSE(Find<THopOperator>(*plan));
 }
 
 TEST(HopPlan, Errors) {
@@ -76,18 +115,179 @@ TEST(HopPlan, Errors) {
     EXPECT_NE(BuildError("SELECT x FROM HOP(t, ts, 1, 5000)", tables).find("more than"), std::string::npos);
 }
 
-TEST(HopPlan, HopOnBothSidesOfJoinIsRejected) {
+TEST(HopPlan, PredicateOnInputColumnsGoesBelowHop) {
+    NQdb::TMockSource t({"ts", "x"});
+    std::map<std::string, ITable*> tables = {{"t", &t}};
+
+    auto plan = TryBuildSqlPlan("SELECT x FROM HOP(t, ts, 5, 10) WHERE x > 1", tables);
+    ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
+    // SQL cannot name the window columns, so a predicate on one is added by hand.
+    auto maybeFilter = Find<TFilterOperator>(*plan);
+    ASSERT_TRUE(maybeFilter);
+    auto filter = maybeFilter.Cast();
+    const std::string windowStart(THopOperator::WindowStartColumn);
+    filter->MutablePredicate() = NQumir::MakeIntrusive<NQumir::NAst::TBinaryExpr>(
+        NQumir::TLocation{}, "&&"_op, filter->Predicate(),
+        NQumir::MakeIntrusive<NQumir::NAst::TBinaryExpr>(
+            NQumir::TLocation{}, ">"_op,
+            NQumir::MakeIntrusive<NQumir::NAst::TIdentExpr>(NQumir::TLocation{}, windowStart),
+            NQumir::MakeIntrusive<NQumir::NAst::TNumberExpr>(NQumir::TLocation{}, int64_t{3}, TestTypes())));
+    ApplyPlanPasses(TestTypes(), *plan, {.Annotation = TestAnnotation()});
+
+    auto maybeAbove = Find<TFilterOperator>(*plan);
+    ASSERT_TRUE(maybeAbove);
+    auto above = maybeAbove.Cast();
+    EXPECT_EQ(FindUnboundVars(above->Predicate()), std::unordered_set<std::string>{windowStart});
+    auto maybeHop = TMaybeOp<THopOperator>(above->Input());
+    ASSERT_TRUE(maybeHop);
+    auto maybeBelow = TMaybeOp<TFilterOperator>(maybeHop.Cast()->Input());
+    ASSERT_TRUE(maybeBelow);
+    EXPECT_EQ(maybeBelow.Cast()->ComputeReferencedColumns(), std::unordered_set<std::string>{"t.x"});
+}
+
+TEST(HopPlan, PruningKeepsTheTimeColumn) {
+    NQdb::TMockSource t({"ts", "x", "y"});
+    std::map<std::string, ITable*> tables = {{"t", &t}};
+
+    auto plan = OptimizedPlan("SELECT y FROM HOP(t, ts, 5, 10)", tables);
+    ASSERT_NE(plan, nullptr);
+    auto maybeSource = Find<TSourceOperator>(plan);
+    ASSERT_TRUE(maybeSource);
+    EXPECT_EQ(ColumnNames(*maybeSource.Cast()), (std::vector<std::string>{"ts", "y"}));
+}
+
+TEST(HopPlan, RowEstimate) {
+    NQdb::TNdvMockSource t({"ts", "x"}, {}, 1000, {500, 10});
+    std::map<std::string, ITable*> tables = {{"t", &t}};
+
+    // A row lies in size / slide = 2.5 windows on average.
+    auto plan = OptimizedPlan("SELECT x FROM HOP(t, ts, 4, 10)", tables);
+    ASSERT_NE(plan, nullptr);
+    auto maybeHop = Find<THopOperator>(plan);
+    ASSERT_TRUE(maybeHop);
+    auto hop = maybeHop.Cast();
+    ASSERT_NE(hop->Stats_, nullptr);
+    EXPECT_EQ(hop->Stats_->RowCount, 2500u);
+}
+
+TEST(HopPlan, AggregateGroupsByWindowStart) {
+    NQdb::TMockSource t({"ts", "x"});
+    std::map<std::string, ITable*> tables = {{"t", &t}};
+
+    auto plan = OptimizedPlan("SELECT x, count(*) AS c FROM HOP(t, ts, 5, 10) GROUP BY x", tables);
+    ASSERT_NE(plan, nullptr);
+    auto maybeAggregate = Find<TAggregateOperator>(plan);
+    ASSERT_TRUE(maybeAggregate);
+    EXPECT_EQ(maybeAggregate.Cast()->GroupKeys(),
+        (std::vector<std::string>{std::string(THopOperator::WindowStartColumn), "t.x"}));
+    // The query output is unchanged: the window columns have no SQL name.
+    EXPECT_EQ(ColumnNames(*plan), (std::vector<std::string>{"x", "c"}));
+}
+
+TEST(HopPlan, AggregateWithoutGroupByGivesRowPerWindow) {
+    NQdb::TMockSource t({"ts", "x"});
+    std::map<std::string, ITable*> tables = {{"t", &t}};
+
+    // Through a derived table, a CTE and the two aggregates of COUNT(DISTINCT).
+    for (const std::string sql : {
+        "SELECT count(*) FROM HOP(t, ts, 5, 10)",
+        "SELECT count(*) FROM (SELECT x FROM HOP(t, ts, 5, 10)) s",
+        "WITH w AS (SELECT x FROM HOP(t, ts, 5, 10)) SELECT count(*) FROM w",
+        "SELECT count(DISTINCT x) FROM HOP(t, ts, 5, 10)",
+    }) {
+        auto plan = OptimizedPlan(sql, tables);
+        ASSERT_NE(plan, nullptr);
+        std::vector<TMaybeOp<TAggregateOperator>> aggregates;
+        CollectAggregates(plan, aggregates);
+        ASSERT_FALSE(aggregates.empty()) << sql;
+        for (const auto& maybeAggregate : aggregates) {
+            auto aggregate = maybeAggregate.Cast();
+            EXPECT_FALSE(aggregate->IsGlobal()) << sql;
+            ASSERT_FALSE(aggregate->GroupKeys().empty()) << sql;
+            EXPECT_EQ(aggregate->GroupKeys().front(), THopOperator::WindowStartColumn) << sql;
+        }
+    }
+}
+
+TEST(HopPlan, JoinWithHopOnOneSide) {
+    NQdb::TMockSource t({"ts", "x"});
+    NQdb::TMockSource u({"x", "y"});
+    std::map<std::string, ITable*> tables = {{"t", &t}, {"u", &u}};
+
+    for (const std::string sql : {
+        "SELECT u.y, count(*) FROM HOP(t, ts, 5, 10) h JOIN u ON h.x = u.x GROUP BY u.y",
+        "SELECT u.y, count(*) FROM u JOIN HOP(t, ts, 5, 10) h ON h.x = u.x GROUP BY u.y",
+        "SELECT u.y, count(*) FROM HOP(t, ts, 5, 10) h LEFT JOIN u ON h.x = u.x GROUP BY u.y",
+        "SELECT u.y, count(*) FROM u RIGHT JOIN HOP(t, ts, 5, 10) h ON h.x = u.x GROUP BY u.y",
+    }) {
+        auto plan = OptimizedPlan(sql, tables);
+        ASSERT_NE(plan, nullptr);
+        auto maybeJoin = Find<TJoinOperator>(plan);
+        ASSERT_TRUE(maybeJoin) << sql;
+        EXPECT_EQ(maybeJoin.Cast()->Keys().size(), 1u) << sql;
+        auto maybeAggregate = Find<TAggregateOperator>(plan);
+        ASSERT_TRUE(maybeAggregate) << sql;
+        EXPECT_EQ(maybeAggregate.Cast()->GroupKeys().front(), THopOperator::WindowStartColumn) << sql;
+    }
+}
+
+TEST(HopPlan, RuntimeFilterReachesTheScanBelowHop) {
+    NQdb::TNdvMockSource f({"ts", "k"}, {}, 1000000, {1000000, 1000});
+    NQdb::TNdvMockSource d({"k", "v"}, {}, 1000, {1000, 10});
+    std::map<std::string, ITable*> tables = {{"f", &f}, {"d", &d}};
+
+    auto plan = TryBuildSqlPlan("SELECT d.v FROM HOP(f, ts, 5, 10) h JOIN d ON h.k = d.k WHERE d.v = 1", tables);
+    ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
+    ApplyPlanPasses(TestTypes(), *plan, {.EnableCbo = false, .ForceRuntimeFilters = true, .Annotation = TestAnnotation()});
+    auto maybeHop = Find<THopOperator>(*plan);
+    ASSERT_TRUE(maybeHop);
+    auto hop = maybeHop.Cast();
+    EXPECT_TRUE(hop->RuntimeFilterUses.empty());
+    auto maybeScan = Find<TSourceOperator>(hop);
+    ASSERT_TRUE(maybeScan);
+    auto scan = maybeScan.Cast();
+    ASSERT_EQ(scan->RuntimeFilterUses.size(), 1u);
+    EXPECT_EQ(scan->RuntimeFilterUses.front().ProbeKeys, std::vector<std::string>{"f.k"});
+}
+
+TEST(HopPlan, RefusedOverHop) {
     NQdb::TMockSource t({"ts", "x"});
     NQdb::TMockSource u({"ts", "y"});
     std::map<std::string, ITable*> tables = {{"t", &t}, {"u", &u}};
 
-    EXPECT_NE(BuildError(
-        "SELECT a.x FROM HOP(t, ts, 5, 10) a JOIN HOP(u, ts, 5, 10) b ON a.x = b.y", tables)
-        .find("both sides"), std::string::npos);
-
-    auto plan = TryBuildSqlPlan(
-        "SELECT a.x FROM HOP(t, ts, 5, 10) a JOIN u ON a.x = u.y", tables);
-    EXPECT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"SELECT x FROM HOP(t, ts, 5, 10) ORDER BY x", "ORDER BY over HOP"},
+        {"SELECT x, count(*) AS c FROM HOP(t, ts, 5, 10) GROUP BY x ORDER BY c", "ORDER BY over HOP"},
+        {"SELECT x FROM HOP(t, ts, 5, 10) LIMIT 3", "LIMIT over HOP"},
+        {"SELECT DISTINCT x FROM HOP(t, ts, 5, 10)", "SELECT DISTINCT over HOP"},
+        {"SELECT x, rank() OVER (ORDER BY ts) FROM HOP(t, ts, 5, 10)", "a window function over HOP"},
+        {"SELECT x FROM HOP(t, ts, 5, 10) UNION ALL SELECT x FROM t", "UNION, INTERSECT or EXCEPT over HOP"},
+        {"SELECT x FROM HOP(t, ts, 5, 10) INTERSECT SELECT x FROM t", "UNION, INTERSECT or EXCEPT over HOP"},
+        {"SELECT x FROM t EXCEPT SELECT y FROM HOP(u, ts, 5, 10)", "UNION, INTERSECT or EXCEPT over HOP"},
+        {"SELECT x FROM t WHERE x IN (SELECT y FROM HOP(u, ts, 5, 10))", "a subquery over HOP"},
+        {"SELECT x FROM t WHERE EXISTS (SELECT 1 FROM HOP(u, ts, 5, 10) h WHERE h.y = t.x)", "a subquery over HOP"},
+        {"SELECT x, (SELECT count(*) FROM HOP(u, ts, 5, 10)) FROM t", "a subquery over HOP"},
+        {"SELECT x FROM t WHERE x > (SELECT max(y) FROM HOP(u, ts, 5, 10) h WHERE h.y = t.x)", "a subquery over HOP"},
+        {"WITH w AS (SELECT y FROM HOP(u, ts, 5, 10)) SELECT x FROM t WHERE x IN (SELECT y FROM w)",
+            "a subquery over HOP"},
+        {"SELECT max(c) FROM (SELECT x, count(*) AS c FROM HOP(t, ts, 5, 10) GROUP BY x) s",
+            "an aggregate over an aggregate over HOP"},
+        {"SELECT x, count(*) FROM HOP(t, ts, 5, 10) GROUP BY ROLLUP(x)", "GROUPING SETS, ROLLUP or CUBE over HOP"},
+        {"SELECT x FROM HOP((SELECT ts, x FROM HOP(t, ts, 5, 10)), ts, 5, 10)", "HOP over HOP"},
+        {"WITH w AS (SELECT ts, x FROM HOP(t, ts, 5, 10)) SELECT a.x FROM w a JOIN w b ON a.x = b.x", "both sides"},
+        {"SELECT a.x FROM HOP(t, ts, 5, 10) a JOIN HOP(u, ts, 5, 10) b ON a.x = b.y", "both sides"},
+        {"SELECT count(*) FROM HOP(t, ts, 5, 10) a, HOP(u, ts, 5, 10) b WHERE a.x = b.y", "both sides"},
+        {"WITH w AS (SELECT ts, x FROM HOP(t, ts, 5, 10)) SELECT count(*) FROM w a, w b WHERE a.x = b.x", "both sides"},
+        {"WITH s AS (SELECT x, count(*) AS c FROM HOP(t, ts, 5, 10) GROUP BY x) "
+            "SELECT s.c FROM s, HOP(u, ts, 5, 10) h WHERE s.x = h.y", "both sides"},
+        {"SELECT count(*) FROM u LEFT JOIN HOP(t, ts, 5, 10) h ON h.x = u.y", "null-supplying side"},
+        {"SELECT count(*) FROM HOP(t, ts, 5, 10) h RIGHT JOIN u ON h.x = u.y", "null-supplying side"},
+        {"SELECT count(*) FROM HOP(t, ts, 5, 10) h FULL JOIN u ON h.x = u.y", "null-supplying side"},
+        {"SELECT count(*) FROM u FULL JOIN HOP(t, ts, 5, 10) h ON h.x = u.y", "null-supplying side"},
+    };
+    for (const auto& [sql, error] : cases) {
+        EXPECT_NE(BuildError(sql, tables).find(error), std::string::npos) << sql << ": " << BuildError(sql, tables);
+    }
 }
 
 int main(int argc, char** argv) {

@@ -10,6 +10,7 @@
 #include <qdb/plan/ops/cte_ref.h>
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/filter.h>
+#include <qdb/plan/ops/hop.h>
 #include <qdb/plan/ops/project.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/late_materialize.h>
@@ -1659,6 +1660,22 @@ TStatsPtr ComputeSourceStats(const NQumir::TIntrusivePtr<TSourceOperator>& sourc
     return out;
 }
 
+// HOP puts a row into size / slide windows on average. The copies keep the values
+// of the row, so the input's column statistics stay; the window columns have none.
+TStatsPtr ComputeHopStats(const NQumir::TIntrusivePtr<THopOperator>& hop) {
+    auto inputStats = hop->Input()->Stats_;
+    if (!inputStats) {
+        return nullptr;
+    }
+    const double rows = static_cast<double>(inputStats->RowCount)
+        * static_cast<double>(hop->Size()) / static_cast<double>(hop->Slide());
+    auto outputStats = std::make_shared<TStats>();
+    outputStats->RowCount = std::max<uint64_t>(1, static_cast<uint64_t>(std::min(rows, 0x1p63)));
+    outputStats->Cost = inputStats->Cost + rows * std::max(OutputRowWidth(hop), 1.0);
+    outputStats->ColumnStats = inputStats->ColumnStats;
+    return outputStats;
+}
+
 TStatsPtr ComputeUnionStats(const NQumir::TIntrusivePtr<TUnionAllOperator>& un) {
     auto&& outStruct = un->OutputColumns();
     if (!outStruct) {
@@ -1849,6 +1866,9 @@ TStatsPtr ComputeStatsFor(TOperatorPtr op, TConstFolder& folder) {
     }
     if (auto maybeAggregate = TMaybeOp<TAggregateOperator>(op)) {
         return ComputeAggregateStats(maybeAggregate.Cast());
+    }
+    if (auto maybeHop = TMaybeOp<THopOperator>(op)) {
+        return ComputeHopStats(maybeHop.Cast());
     }
     if (auto maybeLate = TMaybeOp<TLateMaterializeOperator>(op)) {
         auto result = std::make_shared<TStats>();

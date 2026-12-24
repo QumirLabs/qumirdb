@@ -4,6 +4,7 @@
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/cte_ref.h>
 #include <qdb/plan/ops/filter.h>
+#include <qdb/plan/ops/hop.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/project.h>
 #include <qdb/plan/ops/source.h>
@@ -599,8 +600,9 @@ std::vector<TConsumerPlacement> PlacementCandidates(
 {
     std::vector<TConsumerPlacement> candidates{
         TConsumerPlacement{{.Operator = target, .ProbeKeys = probeKeys}}};
-    if (auto predicate = TMaybeOp<TFilterOperator>(target)) {
-        auto input = predicate.Cast()->Input();
+    // HOP repeats rows, so a key of its input passes through it as through a filter.
+    if (TMaybeOp<TFilterOperator>(target) || TMaybeOp<THopOperator>(target)) {
+        auto input = target->Inputs().front();
         if (PreservesKeys(target, input, probeKeys)) {
             AppendUpstreamCandidates(candidates, target, input, probeKeys,
                 buildKey, inReference);

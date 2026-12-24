@@ -17,6 +17,7 @@
 #include <qdb/kernel/spec.h>
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/filter.h>
+#include <qdb/plan/ops/hop.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/late_materialize.h>
 #include <qdb/plan/ops/limit.h>
@@ -1718,8 +1719,9 @@ private:
     }
 
     std::optional<THashPartitioning> DerivePartitioning(const TOperatorPtr& op) const {
-        if (auto n = TMaybeOp<TFilterOperator>(op)) {
-            return OutputPartitioning(n.Cast()->Input());
+        // A HOP lane repeats the rows of its input lane.
+        if (TMaybeOp<TFilterOperator>(op) || TMaybeOp<THopOperator>(op)) {
+            return OutputPartitioning(op->Inputs().front());
         }
         if (auto n = TMaybeOp<TProjectOperator>(op)) {
             const auto& input = OutputPartitioning(n.Cast()->Input());
