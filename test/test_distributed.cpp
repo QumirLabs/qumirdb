@@ -3149,6 +3149,24 @@ TEST(DistributedScheduler, NotificationChannelHoldsEveryState) {
     EXPECT_FALSE(channel.SourceQueue().TryPop(source));
 }
 
+// The wakes of scans whose sources waited share one TNotify, as the other queues do.
+TEST(DistributedScheduler, NotificationChannelQueuesScanWakes) {
+    using namespace NQdb::NScheduler;
+    TNotifyCounter wakeups;
+    TActorNotificationChannel channel(wakeups, TNotifyCounter::Actor, 0, 0, 0, 2);
+    TTaskNode first;
+    TTaskNode second;
+    channel.Notify(&first);
+    channel.Notify(&second);
+    EXPECT_EQ(wakeups.Sends.load(), 1u);
+    TTaskNode* scan = nullptr;
+    EXPECT_TRUE(channel.ScanQueue().TryPop(scan));
+    EXPECT_EQ(scan, &first);
+    EXPECT_TRUE(channel.ScanQueue().TryPop(scan));
+    EXPECT_EQ(scan, &second);
+    EXPECT_FALSE(channel.ScanQueue().TryPop(scan));
+}
+
 TEST(DistributedScheduler, RemoteSourceConfirmsConsumedChunks) {
     using namespace NQdb::NScheduler;
     std::atomic<int> destroyed = 0;

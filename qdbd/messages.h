@@ -27,13 +27,6 @@ struct TNotify {
     using LocalMessage = void;
 };
 
-// A scan of the compute actor's graph that waited has rows or their end: the actor wakes its task.
-struct TWakeSource {
-    static constexpr NNet::NActors::TMessageId MessageId = 12;
-    using LocalMessage = void;
-    NScheduler::TTaskNode* Node = nullptr;
-};
-
 struct TPing {
     static constexpr NNet::NActors::TMessageId MessageId = 100;
     uint64_t TotalSlots = 0;
@@ -294,6 +287,8 @@ struct TGraphBuilt {
     std::unique_ptr<NScheduler::TTaskGraph> Graph;
     NScheduler::TSealedTaskGraph Sealed;
     std::vector<TRemoteEndpoint> Endpoints;
+    // Their sources may wait for rows from outside: the actor binds their wakes.
+    std::vector<NScheduler::TTaskNode*> Scans;
     std::string Error;
 };
 

@@ -12,46 +12,32 @@ TKafkaInbox::TKafkaInbox(size_t limitBytes, std::function<void()> changed)
 {}
 
 bool TKafkaInbox::Push(std::string value) {
-    TSourceWake wake;
-    bool room = false;
-    {
-        std::lock_guard lock(Mutex_);
-        if (Closed_) {
-            return true;
-        }
-        Bytes_ += value.size();
-        Values_.push_back(std::move(value));
-        IsFull_ = IsFull_ || Bytes_ >= Limit_;
-        room = !IsFull_;
-        wake = std::exchange(Wake_, {});
+    std::lock_guard lock(Mutex_);
+    if (Closed_) {
+        return true;
     }
+    Bytes_ += value.size();
+    Values_.push_back(std::move(value));
+    IsFull_ = IsFull_ || Bytes_ >= Limit_;
     // Only a scan that found the inbox empty waits: one wake per empty inbox that fills.
-    if (wake) {
-        wake();
-    }
-    return room;
+    WakeLocked();
+    return !IsFull_;
 }
 
 void TKafkaInbox::Finish() {
-    TSourceWake wake;
-    {
-        std::lock_guard lock(Mutex_);
-        Ended_ = true;
-        wake = std::exchange(Wake_, {});
-    }
-    if (wake) {
-        wake();
-    }
+    std::lock_guard lock(Mutex_);
+    Ended_ = true;
+    WakeLocked();
 }
 
 void TKafkaInbox::Fail(std::string error) {
-    TSourceWake wake;
-    {
-        std::lock_guard lock(Mutex_);
-        Error_ = std::move(error);
-        wake = std::exchange(Wake_, {});
-    }
-    if (wake) {
+    std::lock_guard lock(Mutex_);
+    Error_ = std::move(error);
+    WakeLocked();
+}
+
+void TKafkaInbox::WakeLocked() {
+    if (auto wake = std::exchange(Wake_, {})) {
         wake();
     }
 }

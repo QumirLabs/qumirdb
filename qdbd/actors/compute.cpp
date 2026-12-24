@@ -35,9 +35,11 @@ template <class TState>
 using TStates = std::unordered_map<uint64_t, std::tuple<std::shared_ptr<TState>, NScheduler::TTaskNode*>>;
 
 // A stopped graph with its scheduler and remote states, which point into it and die first.
-// It outlives its actor: the states keep the actor's ActorChannel and the CTE sink wake captures
-// the actor, so nothing may call them once the scheduler's workers are back in the pool.
+// It outlives its actor, so it takes the actor's channel, which dies last: a scan's source may
+// wake it until the graph is gone. The CTE sink wake captures the actor, so nothing may call it
+// once the scheduler's workers are back in the pool.
 struct TRetiredGraph {
+    std::unique_ptr<NScheduler::TActorNotificationChannel> ActorChannel;
     std::unique_ptr<NScheduler::TTaskGraph> OwnedGraph;
     std::unique_ptr<NScheduler::TThreadedScheduler> Scheduler;
     TStates<NScheduler::TRemoteSourceState> SourceStates;
@@ -45,10 +47,8 @@ struct TRetiredGraph {
     TStates<NScheduler::TRuntimeFilterSourceState> FilterSourceStates;
 };
 
-// Links the kernel image of `message` and builds its graph, which its endpoints must fit. A scan
-// that waits for its rows wakes its task through `actor`.
-TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableResolver, bool perf,
-    NNet::NActors::IActorRuntime* runtime, NNet::NActors::TActorId actor)
+// Links the kernel image of `message` and builds its graph, which its endpoints must fit.
+TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableResolver, bool perf)
 {
     TGraphBuilt built{.Endpoints = std::move(message.Endpoints)};
     try {
@@ -65,13 +65,9 @@ TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableRes
         // No sink: a compute actor's results leave through its remote sinks.
         built.Graph = NScheduler::MaterializeGraph(spec, nullptr, std::move(slots), nullptr, tableResolver);
         // Node i is the task of spec node i.
-        const auto& nodes = built.Graph->Nodes();
         for (size_t i = 0; i < spec.Nodes.size(); ++i) {
             if (std::holds_alternative<NScheduler::TParquetScanNode>(spec.Nodes[i].Body)) {
-                auto* node = nodes[i].get();
-                static_cast<NScheduler::TSourceTask*>(node->Task)->BindWake([runtime, actor, node] {
-                    runtime->Send<TWakeSource>(actor, actor, TWakeSource{.Node = node});
-                });
+                built.Scans.push_back(built.Graph->Nodes()[i].get());
             }
         }
         if (auto sealed = built.Graph->Seal(); sealed) {
@@ -95,7 +91,7 @@ TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableRes
 
 struct TComputeActor : public IBehaviorActor {
     struct TDefaultBehavior : public TBehavior<TDefaultBehavior, TTaskGraphMessage, TGraphBuilt, TDataChunk, TDataConfirm,
-        TFinish, TFilterPartial, TWakeUp, TNotify, TWakeSource>
+        TFinish, TFilterPartial, TWakeUp, TNotify>
     {
         TDefaultBehavior(TComputeActor* parent)
             : Parent(parent)
@@ -131,10 +127,6 @@ struct TComputeActor : public IBehaviorActor {
 
         void Receive(TNotify&&, TBlob, TActorContext::TPtr ctx) {
             Parent->ProcessNotifications(ctx);
-        }
-
-        void Receive(TWakeSource&& message, TBlob, TActorContext::TPtr) {
-            Parent->WakeSource(message.Node);
         }
 
         void HandleUnknownMessage(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx)
@@ -190,6 +182,10 @@ struct TComputeActor : public IBehaviorActor {
             NQdb::NScheduler::TRuntimeFilterSinkState* filterSink = nullptr;
             while (ActorChannel->FilterSinkQueue().TryPop(filterSink)) {
                 filterSink->SendPartial(ctx);
+            }
+            NQdb::NScheduler::TTaskNode* scan = nullptr;
+            while (ActorChannel->ScanQueue().TryPop(scan)) {
+                SchedulerChannel->Notify(scan);
             }
         } catch (const std::exception& e) {
             Fail(ctx, e.what());
@@ -253,6 +249,7 @@ struct TComputeActor : public IBehaviorActor {
             return;
         }
         Resources->GraphCleaner->Retire(std::make_shared<TRetiredGraph>(TRetiredGraph{
+            .ActorChannel = std::move(ActorChannel),
             .OwnedGraph = std::move(OwnedGraph),
             .Scheduler = std::move(Scheduler),
             .SourceStates = std::move(SourceStates),
@@ -271,13 +268,12 @@ struct TComputeActor : public IBehaviorActor {
         QueryActorId = ctx->Sender();
         Building = true;
         Resources->Compile->Run<TGraphBuilt>(ctx->Self(),
-            [message = std::move(message), tableResolver = Resources->TableResolver, perf = Resources->PerfJit, stopped = Stopped,
-                runtime = Resources->Runtime, self = ctx->Self()]()
+            [message = std::move(message), tableResolver = Resources->TableResolver, perf = Resources->PerfJit, stopped = Stopped]()
                 mutable -> std::optional<TGraphBuilt> {
                 if (stopped->load(std::memory_order_relaxed)) {
                     return std::nullopt;
                 }
-                auto built = MakeGraph(message, tableResolver, perf, runtime, self);
+                auto built = MakeGraph(message, tableResolver, perf);
                 // An actor stopped during the build: its graph is freed here, not on the actor thread.
                 if (stopped->load(std::memory_order_relaxed)) {
                     return std::nullopt;
@@ -303,7 +299,7 @@ struct TComputeActor : public IBehaviorActor {
         const auto filterSinks = count(ERemoteEndpointKind::FilterSink);
         // The workers send the TNotify: a notifier belongs to one loop, the actor to none.
         ActorChannel = std::make_unique<NScheduler::TActorNotificationChannel>(
-            *Resources->Runtime, ctx->Self(), sinks, sources, filterSinks);
+            *Resources->Runtime, ctx->Self(), sinks, sources, filterSinks, built.Scans.size());
         for (const auto& endpoint : built.Endpoints) {
             auto* node = Graph.ExternalNode(endpoint.Id);
             switch (endpoint.Kind) {
@@ -331,6 +327,12 @@ struct TComputeActor : public IBehaviorActor {
                 }
             }
         }
+        // Every scan gets the wake; a source that never waits ignores it.
+        for (auto* scan : built.Scans) {
+            static_cast<NScheduler::TSourceTask*>(scan->Task)->BindWake([channel = ActorChannel.get(), scan] {
+                channel->Notify(scan);
+            });
+        }
         Scheduler = std::make_unique<NScheduler::TThreadedScheduler>(
             Graph, Resources->Workers, SchedulerSettings.WorkerCount, SchedulerSettings.ReadyQueueCapacity,
             SchedulerSettings.MemoryAllocator
@@ -354,13 +356,6 @@ struct TComputeActor : public IBehaviorActor {
             OnFilterPartial(std::move(partial), ctx);
         }
         ScheduleStatus(ctx);
-    }
-
-    // The scheduler of a released slot is stopped or gone with its graph: the wake is late.
-    void WakeSource(NScheduler::TTaskNode* node) {
-        if (Scheduler && !Stopped->load(std::memory_order_relaxed)) {
-            Scheduler->Schedule(node);
-        }
     }
 
     // A peer may send before this actor gets its graph or while the graph is built.
@@ -505,10 +500,11 @@ struct TComputeActor : public IBehaviorActor {
     std::shared_ptr<TRuntimeResources> Resources;
     NScheduler::TSchedulerSettings SchedulerSettings;
     NScheduler::TRemoteStreamLimits Limits;
+    // Outlives the graph: a scan's wake may come until its source is gone.
+    std::unique_ptr<NScheduler::TActorNotificationChannel> ActorChannel;
     // Declared before Graph and Scheduler: they point into it and die first.
     std::unique_ptr<NScheduler::TTaskGraph> OwnedGraph;
     NScheduler::TSealedTaskGraph Graph;
-    std::unique_ptr<NScheduler::TActorNotificationChannel> ActorChannel;
     std::unique_ptr<NScheduler::TSchedulerChannel> SchedulerChannel;
     std::unique_ptr<NScheduler::TThreadedScheduler> Scheduler;
     TStates<NScheduler::TRemoteSourceState> SourceStates;

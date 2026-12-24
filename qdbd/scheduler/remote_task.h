@@ -30,20 +30,23 @@ struct TRemoteSourceState;
 struct TRuntimeFilterSinkState;
 
 // Wakes the ComputeActor; carries the sink states that have rows in their outbox,
-// the source states that have consumed chunks to confirm and the runtime filter
-// sink states that have their partial. A state is queued at most once, so queues
-// sized by the number of states never fill up.
+// the source states that have consumed chunks to confirm, the runtime filter
+// sink states that have their partial and the scans whose sources have rows from
+// outside. A state is queued at most once, so queues sized by the number of states
+// never fill up: a scan's source wakes it once per wait, and a waiting task runs
+// again only after the actor schedules it.
 class TActorNotificationChannel {
 public:
     // The worker that queues a state sends `actor` the TNotify itself, through `runtime`, the
     // pool's Home(), whose Send takes any thread.
     TActorNotificationChannel(NNet::NActors::IActorRuntime& runtime, NNet::NActors::TActorId actor,
-        size_t sinks, size_t sources, size_t filterSinks = 0)
+        size_t sinks, size_t sources, size_t filterSinks = 0, size_t scans = 0)
         : Runtime(runtime)
         , Actor(actor)
         , SinkReady(std::max<size_t>(sinks, 2)) // 2 is the queue minimum
         , SourceReady(std::max<size_t>(sources, 2))
         , FilterSinkReady(std::max<size_t>(filterSinks, 2))
+        , ScanReady(std::max<size_t>(scans, 2))
     { }
 
     TMPSCQueue<TRemoteSinkState*>& SinkQueue() {
@@ -58,6 +61,10 @@ public:
         return FilterSinkReady;
     }
 
+    TMPSCQueue<TTaskNode*>& ScanQueue() {
+        return ScanReady;
+    }
+
     void Notify(TRemoteSinkState* state) {
         Push(SinkReady, state);
     }
@@ -68,6 +75,11 @@ public:
 
     void Notify(TRuntimeFilterSinkState* state) {
         Push(FilterSinkReady, state);
+    }
+
+    // The source of `scan` got rows or their end while its task waited.
+    void Notify(TTaskNode* scan) {
+        Push(ScanReady, scan);
     }
 
     // The actor calls it before it drains the queues, so a push after the drain sends a new wakeup.
@@ -100,6 +112,7 @@ private:
     TMPSCQueue<TRemoteSinkState*> SinkReady;
     TMPSCQueue<TRemoteSourceState*> SourceReady;
     TMPSCQueue<TRuntimeFilterSinkState*> FilterSinkReady;
+    TMPSCQueue<TTaskNode*> ScanReady;
 };
 
 // Flow control of one remote stream, in serialized bytes of row sets. A sink

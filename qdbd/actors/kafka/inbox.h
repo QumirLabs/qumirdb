@@ -40,6 +40,10 @@ public:
     void Close();
 
 private:
+    // A wake runs under the mutex, and Close drops it there: once the scan's source is gone,
+    // no wake runs, so a wake may point into the scan's graph.
+    void WakeLocked();
+
     const size_t Limit_;
     const std::function<void()> Changed_;
     mutable std::mutex Mutex_;
