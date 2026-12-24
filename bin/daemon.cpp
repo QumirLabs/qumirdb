@@ -250,12 +250,18 @@ int RunDaemon(const TDaemonOptions& options, const char* pollerName)
     }
     const auto& EngineSettings = options.Engine;
     const auto& dataDir = options.DataDir;
+    // What the node shares with its compute actors; declared before the actor system, so it outlives them.
+    auto resources = std::make_shared<TRuntimeResources>();
     // Opens the tables of planning and of the compute actors' graphs; Parquet files through one cache.
     auto tablesCache = std::make_shared<TTableCache>();
-    TTableResolver tableResolver = [tablesCache](const std::string& path) -> std::shared_ptr<const ITable> {
+#ifdef QDB_ENABLE_KAFKA
+    // The scans of Kafka tables read through the node's Kafka actor.
+    auto kafka = std::make_shared<NKafka::TKafkaReader>(*resources);
+#endif
+    TTableResolver tableResolver = [=](const std::string& path) -> std::shared_ptr<const ITable> {
 #ifdef QDB_ENABLE_KAFKA
         if (path.ends_with(NKafka::KafkaTableExtension)) {
-            auto table = NKafka::TKafkaTable::Load(path);
+            auto table = NKafka::TKafkaTable::Load(path, kafka);
             if (!table) {
                 throw table.error();
             }
@@ -264,8 +270,6 @@ int RunDaemon(const TDaemonOptions& options, const char* pollerName)
 #endif
         return tablesCache->Open(path);
     };
-    // What the node shares with its compute actors; declared before the actor system, so it outlives them.
-    auto resources = std::make_shared<TRuntimeResources>();
     resources->Scheduler = EngineSettings.Scheduler.Scheduler;
     resources->Transport = EngineSettings.Scheduler.Transport;
     resources->TableResolver = tableResolver;

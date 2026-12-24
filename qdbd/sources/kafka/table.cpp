@@ -34,7 +34,9 @@ const NUtils::TConfigSchema& FileSchema() {
 
 } // namespace
 
-std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> TKafkaTable::Load(const std::string& path) {
+std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> TKafkaTable::Load(
+    const std::string& path, std::shared_ptr<TKafkaReader> reader)
+{
     auto fail = [&](const std::string& message) {
         return std::unexpected(NQumir::TError(path + ": " + message));
     };
@@ -78,7 +80,8 @@ std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> TKafkaTable::L
         config.GetString("kafka", "brokers"),
         config.GetString("kafka", "topic"),
         KafkaColumns(fields),
-        std::move(*codec)));
+        std::move(*codec),
+        std::move(reader)));
 }
 
 TKafkaTable::TKafkaTable(
@@ -86,12 +89,14 @@ TKafkaTable::TKafkaTable(
     std::string brokers,
     std::string topic,
     std::vector<TKafkaColumn> columns,
-    TRawCodec codec)
+    TRawCodec codec,
+    std::shared_ptr<TKafkaReader> reader)
     : Path_(std::move(path))
     , Brokers_(std::move(brokers))
     , Topic_(std::move(topic))
     , Columns_(std::move(columns))
     , Codec_(std::make_shared<const TRawCodec>(std::move(codec)))
+    , Reader_(std::move(reader))
 {}
 
 const std::string& TKafkaTable::Brokers() const {
@@ -102,14 +107,20 @@ const std::string& TKafkaTable::Topic() const {
     return Topic_;
 }
 
-// The Kafka actor that fills the input of each scan comes next.
 std::unique_ptr<ISource> TKafkaTable::MakeSource(
-    std::optional<std::vector<int>>,
-    std::optional<std::unordered_set<std::string>>,
+    std::optional<std::vector<int>> rowGroups,
+    std::optional<std::unordered_set<std::string>> restrictedColumns,
     std::vector<TDictionaryColumn>,
     std::shared_ptr<TStringCodes>) const
 {
-    throw NQumir::TError(std::format("cannot scan Kafka table '{}': nothing reads topic '{}' yet", Path_, Topic_));
+    std::optional<std::vector<int32_t>> partitions;
+    if (rowGroups) {
+        partitions.emplace(rowGroups->begin(), rowGroups->end());
+    }
+    return std::make_unique<TKafkaSource>(Path_, Columns_, restrictedColumns, Codec_, std::move(partitions),
+        [reader = Reader_, brokers = Brokers_, topic = Topic_](int32_t partition) {
+            return reader->Read(brokers, topic, partition);
+        });
 }
 
 TSchema TKafkaTable::Schema(NQumir::NAst::TTypeFactory& types) const {
@@ -128,7 +139,10 @@ std::unique_ptr<IRowLookupSource> TKafkaTable::MakeLookupSource() const {
     return nullptr;
 }
 
-// One unit of unknown rows: the count of the topic's partitions comes from the brokers.
+bool TKafkaTable::IsStream() const {
+    return true;
+}
+
 std::vector<NScheduler::TScanRowGroup> TKafkaTable::PruneRowGroups(
     NQumir::NAst::TTypeFactory&,
     const NQumir::NAst::TExprPtr&,
@@ -137,7 +151,11 @@ std::vector<NScheduler::TScanRowGroup> TKafkaTable::PruneRowGroups(
     std::ostream*,
     const std::unordered_set<std::string>*) const
 {
-    return {{.RowGroup = 0}};
+    std::vector<NScheduler::TScanRowGroup> partitions(Reader_->Partitions(Brokers_, Topic_));
+    for (size_t partition = 0; partition < partitions.size(); ++partition) {
+        partitions[partition].RowGroup = partition;
+    }
+    return partitions;
 }
 
 } // namespace NKafka

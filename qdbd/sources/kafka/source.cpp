@@ -5,6 +5,7 @@
 #include <qumir/error.h>
 
 #include <cstdint>
+#include <stdexcept>
 #include <utility>
 
 namespace NQdb {
@@ -44,35 +45,28 @@ TSchema KafkaSchema(NQumir::NAst::TTypeFactory& types, const std::vector<TKafkaC
     return schema;
 }
 
-void TKafkaMessages::Push(std::string value) {
-    std::lock_guard lock(Mutex_);
-    Values_.push_back(std::move(value));
-}
-
-std::optional<std::string> TKafkaMessages::Pop() {
-    std::lock_guard lock(Mutex_);
-    if (Values_.empty()) {
-        return std::nullopt;
-    }
-    auto value = std::move(Values_.front());
-    Values_.pop_front();
-    return value;
-}
-
 TKafkaSource::TKafkaSource(
     std::string path,
     const std::vector<TKafkaColumn>& columns,
     const std::optional<std::unordered_set<std::string>>& restrictedColumns,
     std::shared_ptr<const TRawCodec> codec,
-    std::shared_ptr<TKafkaMessages> input)
+    std::optional<std::vector<int32_t>> partitions,
+    TKafkaAttach attach)
     : Path_(std::move(path))
     , Codec_(std::move(codec))
-    , Input_(std::move(input))
+    , Partitions_(std::move(partitions))
+    , Attach_(std::move(attach))
 {
     for (const auto& column : columns) {
         if (!restrictedColumns || restrictedColumns->contains(column.Name)) {
             Columns_.push_back(column);
         }
+    }
+}
+
+TKafkaSource::~TKafkaSource() {
+    if (Inbox_) {
+        Inbox_->Close();
     }
 }
 
@@ -92,27 +86,58 @@ bool TKafkaSource::NextFiltered(TRowSet& rowSet, IScanFilter& filter) {
     return Read(rowSet, &filter);
 }
 
+bool TKafkaSource::Waiting() const {
+    return Waiting_;
+}
+
+void TKafkaSource::BindWake(TSourceWake wake) {
+    Wake_ = std::move(wake);
+}
+
 bool TKafkaSource::Read(TRowSet& rowSet, IScanFilter* filter) {
+    if (!Partitions_) {
+        throw std::logic_error(Path_ + ": a Kafka scan reads the partitions of its lane");
+    }
+    Waiting_ = false;
     std::vector<std::string> values;
     size_t rows = 0;
-    while (rows < BatchRows) {
-        auto value = Input_->Pop();
-        if (!value) {
+    while (values.empty()) {
+        if (!Inbox_) {
+            if (NextPartition_ == Partitions_->size()) {
+                return false;
+            }
+            Inbox_ = Attach_((*Partitions_)[NextPartition_++]);
+        }
+        while (rows < BatchRows) {
+            auto value = Inbox_->Pop();
+            if (!value) {
+                break;
+            }
+            const auto valueRows = Codec_->Rows(*value);
+            if (!valueRows) {
+                throw NQumir::TError(Path_ + ": " + valueRows.error());
+            }
+            // A value without rows, such as a tombstone, adds nothing.
+            if (*valueRows == 0) {
+                continue;
+            }
+            rows += *valueRows;
+            values.push_back(std::move(*value));
+        }
+        if (!values.empty()) {
             break;
         }
-        const auto valueRows = Codec_->Rows(*value);
-        if (!valueRows) {
-            throw NQumir::TError(Path_ + ": " + valueRows.error());
-        }
-        // A value without rows, such as a tombstone, adds nothing.
-        if (*valueRows == 0) {
+        if (Inbox_->Ended()) {
+            Inbox_.reset();
             continue;
         }
-        rows += *valueRows;
-        values.push_back(std::move(*value));
-    }
-    if (values.empty()) {
-        return false;
+        if (!Wake_) {
+            throw std::logic_error(Path_ + ": a Kafka scan runs only where its task can wait");
+        }
+        if (Inbox_->Wait(Wake_)) {
+            Waiting_ = true;
+            return false;
+        }
     }
 
     auto* batch = new TBatch{

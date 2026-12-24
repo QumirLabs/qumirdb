@@ -2,12 +2,14 @@
 
 #include "raw_codec.h"
 
+#include <qdbd/actors/kafka/inbox.h>
+
 #include <qdb/io/io.h>
 
 #include <cstddef>
-#include <deque>
+#include <cstdint>
+#include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -32,20 +34,12 @@ std::vector<TKafkaColumn> KafkaColumns(const std::vector<std::pair<std::string, 
 // The schema of `columns`, whose names it views.
 TSchema KafkaSchema(NQumir::NAst::TTypeFactory& types, const std::vector<TKafkaColumn>& columns);
 
-// The message values of one scan in arrival order: the Kafka actor pushes them, the scan pops them.
-class TKafkaMessages {
-public:
-    void Push(std::string value);
-    // The oldest value; none when the queue is empty.
-    std::optional<std::string> Pop();
+// Opens the inbox of a partition for a scan.
+using TKafkaAttach = std::function<std::shared_ptr<TKafkaInbox>(int32_t partition)>;
 
-private:
-    std::mutex Mutex_;
-    std::deque<std::string> Values_;
-};
-
-// Decodes the values of its own `input` with `codec` into batches of the `restrictedColumns`
-// of `columns` (nullopt: all of them), in table order.
+// Decodes the values of its `partitions`, one after another, with `codec` into batches of the
+// `restrictedColumns` of `columns` (nullopt: all of them), in table order. It attaches each
+// partition when it gets to it; a batch holds the values of one partition.
 class TKafkaSource final : public ISource {
 public:
     TKafkaSource(
@@ -53,14 +47,18 @@ public:
         const std::vector<TKafkaColumn>& columns,
         const std::optional<std::unordered_set<std::string>>& restrictedColumns,
         std::shared_ptr<const TRawCodec> codec,
-        std::shared_ptr<TKafkaMessages> input);
+        std::optional<std::vector<int32_t>> partitions,
+        TKafkaAttach attach);
+    ~TKafkaSource() override;
 
     TSchema Schema(NQumir::NAst::TTypeFactory& types) const override;
     const TStatsPtr Stats() const override;
-    // A batch takes the queued values until it reaches about 2^18 rows: a value is never split.
-    // The scan ends when the queue is empty.
+    // A batch takes the values of its partition's inbox until it reaches about 2^18 rows: a
+    // value is never split.
     bool Next(TRowSet& rowSet) override;
     bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override;
+    bool Waiting() const override;
+    void BindWake(TSourceWake wake) override;
 
 private:
     bool Read(TRowSet& rowSet, IScanFilter* filter);
@@ -68,7 +66,13 @@ private:
     const std::string Path_;
     std::vector<TKafkaColumn> Columns_;
     const std::shared_ptr<const TRawCodec> Codec_;
-    const std::shared_ptr<TKafkaMessages> Input_;
+    const std::optional<std::vector<int32_t>> Partitions_;
+    const TKafkaAttach Attach_;
+    // The next partition to attach and the inbox of the one it reads.
+    size_t NextPartition_ = 0;
+    std::shared_ptr<TKafkaInbox> Inbox_;
+    TSourceWake Wake_;
+    bool Waiting_ = false;
 };
 
 } // namespace NKafka

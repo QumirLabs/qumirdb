@@ -276,8 +276,9 @@ EAuxInputStatus TAuxInput::Poll() const {
     return producers;
 }
 
-TSourceCode::TSourceCode(TNext next)
+TSourceCode::TSourceCode(TNext next, TBindWake bindWake)
     : Next(std::move(next))
+    , BindWake(std::move(bindWake))
 {}
 
 TUnaryCode::TUnaryCode(TProcess process)
@@ -396,6 +397,12 @@ void TSourceTask::BindCode(std::shared_ptr<const TSourceCode> code, std::shared_
     assert(!Code_);
     Code_ = std::move(code);
     State_ = std::move(state);
+}
+
+void TSourceTask::BindWake(TSourceWake wake) {
+    if (Code_->BindWake) {
+        Code_->BindWake(State_.get(), std::move(wake));
+    }
 }
 
 const std::shared_ptr<const TSourceCode>& TSourceTask::Code() const {

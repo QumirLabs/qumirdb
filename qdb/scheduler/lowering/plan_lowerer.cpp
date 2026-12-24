@@ -1652,8 +1652,13 @@ private:
             return empty;
         }
         auto splitSettings = Settings_.ScanSplit;
-        splitSettings.MaxScanTasks = NScheduler::ChooseScanTaskCount(
-            rowGroups, Settings_, SourcesFeedingJoins_.contains(&src));
+        if (src.GetTable()->IsStream()) {
+            // A row group of a stream may never end: each one gets a lane of its own.
+            splitSettings = {.MaxScanTasks = rowGroups.size(), .MorselRows = 0};
+        } else {
+            splitSettings.MaxScanTasks = NScheduler::ChooseScanTaskCount(
+                rowGroups, Settings_, SourcesFeedingJoins_.contains(&src));
+        }
         auto splits = NScheduler::BuildScanSplits(rowGroups, splitSettings);
         if (Diagnostics_ && Settings_.ScanSplit.MaxScanTasks == 0) {
             int64_t rows = 0;

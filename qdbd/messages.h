@@ -27,6 +27,13 @@ struct TNotify {
     using LocalMessage = void;
 };
 
+// A scan of the compute actor's graph that waited has rows or their end: the actor wakes its task.
+struct TWakeSource {
+    static constexpr NNet::NActors::TMessageId MessageId = 12;
+    using LocalMessage = void;
+    NScheduler::TTaskNode* Node = nullptr;
+};
+
 struct TPing {
     static constexpr NNet::NActors::TMessageId MessageId = 100;
     uint64_t TotalSlots = 0;

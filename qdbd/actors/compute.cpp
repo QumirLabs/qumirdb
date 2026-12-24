@@ -45,8 +45,10 @@ struct TRetiredGraph {
     TStates<NScheduler::TRuntimeFilterSourceState> FilterSourceStates;
 };
 
-// Links the kernel image of `message` and builds its graph, which its endpoints must fit.
-TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableResolver, bool perf)
+// Links the kernel image of `message` and builds its graph, which its endpoints must fit. A scan
+// that waits for its rows wakes its task through `actor`.
+TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableResolver, bool perf,
+    NNet::NActors::IActorRuntime* runtime, NNet::NActors::TActorId actor)
 {
     TGraphBuilt built{.Endpoints = std::move(message.Endpoints)};
     try {
@@ -62,6 +64,16 @@ TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableRes
         }
         // No sink: a compute actor's results leave through its remote sinks.
         built.Graph = NScheduler::MaterializeGraph(spec, nullptr, std::move(slots), nullptr, tableResolver);
+        // Node i is the task of spec node i.
+        const auto& nodes = built.Graph->Nodes();
+        for (size_t i = 0; i < spec.Nodes.size(); ++i) {
+            if (std::holds_alternative<NScheduler::TParquetScanNode>(spec.Nodes[i].Body)) {
+                auto* node = nodes[i].get();
+                static_cast<NScheduler::TSourceTask*>(node->Task)->BindWake([runtime, actor, node] {
+                    runtime->Send<TWakeSource>(actor, actor, TWakeSource{.Node = node});
+                });
+            }
+        }
         if (auto sealed = built.Graph->Seal(); sealed) {
             built.Sealed = *sealed;
         } else {
@@ -83,7 +95,7 @@ TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableRes
 
 struct TComputeActor : public IBehaviorActor {
     struct TDefaultBehavior : public TBehavior<TDefaultBehavior, TTaskGraphMessage, TGraphBuilt, TDataChunk, TDataConfirm,
-        TFinish, TFilterPartial, TWakeUp, TNotify>
+        TFinish, TFilterPartial, TWakeUp, TNotify, TWakeSource>
     {
         TDefaultBehavior(TComputeActor* parent)
             : Parent(parent)
@@ -119,6 +131,10 @@ struct TComputeActor : public IBehaviorActor {
 
         void Receive(TNotify&&, TBlob, TActorContext::TPtr ctx) {
             Parent->ProcessNotifications(ctx);
+        }
+
+        void Receive(TWakeSource&& message, TBlob, TActorContext::TPtr) {
+            Parent->WakeSource(message.Node);
         }
 
         void HandleUnknownMessage(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx)
@@ -255,12 +271,13 @@ struct TComputeActor : public IBehaviorActor {
         QueryActorId = ctx->Sender();
         Building = true;
         Resources->Compile->Run<TGraphBuilt>(ctx->Self(),
-            [message = std::move(message), tableResolver = Resources->TableResolver, perf = Resources->PerfJit, stopped = Stopped]()
+            [message = std::move(message), tableResolver = Resources->TableResolver, perf = Resources->PerfJit, stopped = Stopped,
+                runtime = Resources->Runtime, self = ctx->Self()]()
                 mutable -> std::optional<TGraphBuilt> {
                 if (stopped->load(std::memory_order_relaxed)) {
                     return std::nullopt;
                 }
-                auto built = MakeGraph(message, tableResolver, perf);
+                auto built = MakeGraph(message, tableResolver, perf, runtime, self);
                 // An actor stopped during the build: its graph is freed here, not on the actor thread.
                 if (stopped->load(std::memory_order_relaxed)) {
                     return std::nullopt;
@@ -337,6 +354,13 @@ struct TComputeActor : public IBehaviorActor {
             OnFilterPartial(std::move(partial), ctx);
         }
         ScheduleStatus(ctx);
+    }
+
+    // The scheduler of a released slot is stopped or gone with its graph: the wake is late.
+    void WakeSource(NScheduler::TTaskNode* node) {
+        if (Scheduler && !Stopped->load(std::memory_order_relaxed)) {
+            Scheduler->Schedule(node);
+        }
     }
 
     // A peer may send before this actor gets its graph or while the graph is built.

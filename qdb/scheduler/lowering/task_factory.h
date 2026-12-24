@@ -32,7 +32,7 @@ struct TSchedulerSourceState {
     std::shared_ptr<IScanFilter> Filter;
 };
 
-// Source code that reads TSchedulerSourceState::Source until it ends.
+// Source code that reads TSchedulerSourceState::Source until it ends; it waits while the source does.
 std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode();
 
 struct TLimitBlockingState : TProcessorTaskState<TLimitBlockingState> {

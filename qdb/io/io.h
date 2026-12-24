@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -118,6 +119,9 @@ inline void FilterBatch(TRowSet& batch, IScanFilter& filter) {
     filter.Attach(batch);
 }
 
+// Wakes the task of a source that waits for its rows; any thread may call it.
+using TSourceWake = std::function<void()>;
+
 struct ISource {
     virtual ~ISource() = default;
     virtual TSchema Schema(NQumir::NAst::TTypeFactory& types) const = 0;
@@ -127,6 +131,12 @@ struct ISource {
     // comes back empty, and the caller reads on. A source that decodes
     // its columns itself runs it before it decodes the others.
     virtual bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) = 0;
+    // For a source fed from outside: after a false Next, whether its rows have not come yet
+    // rather than ended. It then calls the wake it was bound once they or their end come.
+    virtual bool Waiting() const {
+        return false;
+    }
+    virtual void BindWake(TSourceWake) {}
 };
 
 class IPhysicalRowReader {

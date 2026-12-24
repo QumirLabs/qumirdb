@@ -1,34 +1,64 @@
 #include "test_types.h"
 #include "test_util.h"
 
+#include <qdbd/actors.h>
+#include <qdbd/actors/compile_thread.h>
+#include <qdbd/actors/local_scheduler.h>
+#include <qdbd/actors/query.h>
+#include <qdbd/actors/runtime_resources.h>
+#include <qdbd/actors/scheduler.h>
+#include <qdbd/messages.h>
+#include <qdbd/scheduler/graph_cleaner.h>
 #include <qdbd/sources/kafka/table.h>
+#include <qdbd/time_source.h>
 
+#include <qdb/catalog/external_module.h>
+#include <qdb/compiler/query.h>
+#include <qdb/io/parquet/table_cache.h>
+#include <qdb/plan/ops/source.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/type_text.h>
 
 #include <qumir/error.h>
 #include <qumir/parser/type.h>
 
+#include <coroio/all.hpp>
+#include <coroio/actors/pool_actorsystem.hpp>
+#include <coroio/loop_pool.hpp>
+
+#include <librdkafka/rdkafka.h>
+#include <librdkafka/rdkafka_mock.h>
+
+#include <arrow/api.h>
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <filesystem>
 #include <format>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <ranges>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
 using namespace NQdb;
 using namespace NQdb::NKafka;
+using namespace NQdb::NRemote;
+using namespace NNet::NActors;
 using NQumir::NAst::TFloatType;
 using NQumir::NAst::TIntegerType;
 
@@ -75,7 +105,7 @@ std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> LoadFile(std::
     TTempDir dir;
     const auto path = (dir.Path() / "t.kafka").string();
     std::ofstream(path) << text;
-    return TKafkaTable::Load(path);
+    return TKafkaTable::Load(path, nullptr);
 }
 
 std::string LoadError(std::string_view text) {
@@ -83,12 +113,13 @@ std::string LoadError(std::string_view text) {
     return table ? std::string{} : table.error().what();
 }
 
-// A source of the rows of `schema` from `input`, with the columns and the codec a table of
-// that schema gives its scans.
+// A source of the rows of `schema` from the inboxes of `partitions`, with the columns and the codec
+// a table of that schema gives its scans; a wake counts in `wakes`.
 std::unique_ptr<ISource> MakeSource(
     std::string_view schema,
-    std::shared_ptr<TKafkaMessages> input,
-    std::optional<std::unordered_set<std::string>> restrictedColumns = std::nullopt)
+    std::vector<std::shared_ptr<TKafkaInbox>> partitions,
+    std::optional<std::unordered_set<std::string>> restrictedColumns = std::nullopt,
+    std::shared_ptr<int> wakes = std::make_shared<int>())
 {
     const auto& fields = NQumir::NAst::TMaybeType<NQumir::NAst::TStructType>(
         ParseTypeText(TestTypes(), schema)).Cast()->Fields;
@@ -96,12 +127,25 @@ std::unique_ptr<ISource> MakeSource(
     if (!codec) {
         throw std::runtime_error(codec.error());
     }
-    return std::make_unique<TKafkaSource>(
+    std::vector<int32_t> ids(partitions.size());
+    std::ranges::iota(ids, 0);
+    auto source = std::make_unique<TKafkaSource>(
         "t.kafka",
         KafkaColumns(fields),
         restrictedColumns,
         std::make_shared<const TRawCodec>(std::move(*codec)),
-        std::move(input));
+        std::move(ids),
+        [partitions](int32_t partition) {
+            return partitions.at(static_cast<size_t>(partition));
+        });
+    source->BindWake([wakes] {
+        ++*wakes;
+    });
+    return source;
+}
+
+std::shared_ptr<TKafkaInbox> MakeInbox() {
+    return std::make_shared<TKafkaInbox>(TKafkaReader::DefaultInboxBytes, [] {});
 }
 
 // Keeps the rows whose user, column 1, is 7; notes whether another column was decoded before it.
@@ -151,7 +195,7 @@ TEST(KafkaTable, LoadsTheTableFile) {
     TTempDir dir;
     const auto path = (dir.Path() / "events.kafka").string();
     std::ofstream(path) << EventsFile;
-    auto loaded = TKafkaTable::Load(path);
+    auto loaded = TKafkaTable::Load(path, nullptr);
     ASSERT_TRUE(loaded) << loaded.error().what();
     const auto& table = *loaded;
     EXPECT_EQ(table->Brokers(), "localhost:9092,localhost:9093");
@@ -159,6 +203,7 @@ TEST(KafkaTable, LoadsTheTableFile) {
     EXPECT_EQ(table->Path(), path);
     EXPECT_EQ(table->Stats(), nullptr);
     EXPECT_EQ(table->MakeLookupSource(), nullptr);
+    EXPECT_TRUE(table->IsStream());
 
     auto& types = TestTypes();
     const auto schema = table->Schema(types);
@@ -172,20 +217,6 @@ TEST(KafkaTable, LoadsTheTableFile) {
     for (size_t i = 0; i < expected.size(); ++i) {
         EXPECT_EQ(schema.Columns[i].Name, expected[i].first);
         EXPECT_EQ(schema.Columns[i].Type, expected[i].second) << expected[i].first;
-    }
-}
-
-TEST(KafkaTable, ScanFailsNamingTheTable) {
-    TTempDir dir;
-    const auto path = (dir.Path() / "events.kafka").string();
-    std::ofstream(path) << EventsFile;
-    const auto table = TKafkaTable::Load(path);
-    ASSERT_TRUE(table) << table.error().what();
-    try {
-        (*table)->MakeSource(std::nullopt, std::nullopt, {}, nullptr);
-        FAIL() << "a scan of a Kafka table started";
-    } catch (const NQumir::TError& error) {
-        EXPECT_EQ(std::string(error.what()), "cannot scan Kafka table '" + path + "': nothing reads topic 'events' yet");
     }
 }
 
@@ -225,10 +256,11 @@ TEST(KafkaTable, RefusesAnUnknownCodec) {
 }
 
 TEST(KafkaSource, DecodesSeveralRowsPerMessage) {
-    auto input = std::make_shared<TKafkaMessages>();
-    input->Push(Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}}));
-    input->Push(Pack({{3, 9, 0.125, 20002}}));
-    auto source = MakeSource(EventsSchema, input);
+    auto inbox = MakeInbox();
+    inbox->Push(Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}}));
+    inbox->Push(Pack({{3, 9, 0.125, 20002}}));
+    inbox->Finish();
+    auto source = MakeSource(EventsSchema, {inbox});
 
     TRowSet rows;
     ASSERT_TRUE(source->Next(rows));
@@ -243,15 +275,16 @@ TEST(KafkaSource, DecodesSeveralRowsPerMessage) {
     EXPECT_EQ(At<double>(rows, 2, 1), -2.25);
     Release(&rows);
     EXPECT_FALSE(source->Next(rows));
+    EXPECT_FALSE(source->Waiting());
 }
 
 TEST(KafkaSource, DecodesNarrowColumns) {
-    auto input = std::make_shared<TKafkaMessages>();
+    auto inbox = MakeInbox();
     std::string value;
     Append(value, int8_t{-3}, uint16_t{65000}, 2.5f, uint64_t{1} << 63);
     Append(value, int8_t{127}, uint16_t{1}, -0.75f, uint64_t{5});
-    input->Push(value);
-    auto source = MakeSource("<struct (a i8) (b u16) (c f32) (d u64)>", input);
+    inbox->Push(value);
+    auto source = MakeSource("<struct (a i8) (b u16) (c f32) (d u64)>", {inbox});
 
     TRowSet rows;
     ASSERT_TRUE(source->Next(rows));
@@ -268,24 +301,26 @@ TEST(KafkaSource, DecodesNarrowColumns) {
 }
 
 TEST(KafkaSource, SkipsEmptyValues) {
-    auto input = std::make_shared<TKafkaMessages>();
-    input->Push("");
-    input->Push(Pack({{1, 7, 1.5, 20000}}));
-    input->Push("");
-    auto source = MakeSource(EventsSchema, input);
+    auto inbox = MakeInbox();
+    inbox->Push("");
+    inbox->Push(Pack({{1, 7, 1.5, 20000}}));
+    inbox->Push("");
+    auto source = MakeSource(EventsSchema, {inbox});
     TRowSet rows;
     ASSERT_TRUE(source->Next(rows));
     EXPECT_EQ(rows.RowCount, 1);
     Release(&rows);
 
-    input->Push("");
+    inbox->Push("");
+    inbox->Finish();
     EXPECT_FALSE(source->Next(rows));
+    EXPECT_FALSE(source->Waiting());
 }
 
 TEST(KafkaSource, RefusesAValueOfPartialRows) {
-    auto input = std::make_shared<TKafkaMessages>();
-    input->Push(Pack({{1, 7, 1.5, 20000}}) + "x");
-    auto source = MakeSource(EventsSchema, input);
+    auto inbox = MakeInbox();
+    inbox->Push(Pack({{1, 7, 1.5, 20000}}) + "x");
+    auto source = MakeSource(EventsSchema, {inbox});
     TRowSet rows;
     try {
         source->Next(rows);
@@ -297,9 +332,9 @@ TEST(KafkaSource, RefusesAValueOfPartialRows) {
 }
 
 TEST(KafkaSource, ReadsTheRestrictedColumns) {
-    auto input = std::make_shared<TKafkaMessages>();
-    input->Push(Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}}));
-    auto source = MakeSource(EventsSchema, input, std::unordered_set<std::string>{"amount", "ts"});
+    auto inbox = MakeInbox();
+    inbox->Push(Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}}));
+    auto source = MakeSource(EventsSchema, {inbox}, std::unordered_set<std::string>{"amount", "ts"});
 
     const auto schema = source->Schema(TestTypes());
     ASSERT_EQ(schema.Columns.size(), 2u);
@@ -316,11 +351,11 @@ TEST(KafkaSource, ReadsTheRestrictedColumns) {
 }
 
 TEST(KafkaSource, FiltersBeforeItDecodesTheOtherColumns) {
-    auto input = std::make_shared<TKafkaMessages>();
-    auto source = MakeSource(EventsSchema, input);
+    auto inbox = MakeInbox();
+    auto source = MakeSource(EventsSchema, {inbox});
     TUserFilter filter;
 
-    input->Push(Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}, {3, 7, 4.0, 20002}}));
+    inbox->Push(Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}, {3, 7, 4.0, 20002}}));
     TRowSet rows;
     ASSERT_TRUE(source->NextFiltered(rows, filter));
     ASSERT_EQ(rows.RowCount, 3);
@@ -331,9 +366,440 @@ TEST(KafkaSource, FiltersBeforeItDecodesTheOtherColumns) {
     Release(&rows);
 
     // A batch the filter drops whole comes back empty.
-    input->Push(Pack({{4, 8, 1.0, 20003}}));
+    inbox->Push(Pack({{4, 8, 1.0, 20003}}));
+    inbox->Finish();
     ASSERT_TRUE(source->NextFiltered(rows, filter));
     EXPECT_EQ(rows.RowCount, 0);
     EXPECT_FALSE(filter.OthersFirst);
     EXPECT_FALSE(source->NextFiltered(rows, filter));
+}
+
+// An empty inbox makes the scan wait; the next value wakes it once.
+TEST(KafkaSource, WaitsForAnEmptyInbox) {
+    auto inbox = MakeInbox();
+    auto wakes = std::make_shared<int>();
+    auto source = MakeSource(EventsSchema, {inbox}, std::nullopt, wakes);
+    TRowSet rows;
+    EXPECT_FALSE(source->Next(rows));
+    EXPECT_TRUE(source->Waiting());
+    EXPECT_EQ(*wakes, 0);
+
+    inbox->Push(Pack({{1, 7, 1.5, 20000}}));
+    inbox->Push(Pack({{2, 7, 1.5, 20000}}));
+    EXPECT_EQ(*wakes, 1);
+    ASSERT_TRUE(source->Next(rows));
+    EXPECT_EQ(rows.RowCount, 2);
+    Release(&rows);
+
+    EXPECT_FALSE(source->Next(rows));
+    EXPECT_TRUE(source->Waiting());
+    inbox->Finish();
+    EXPECT_EQ(*wakes, 2);
+    EXPECT_FALSE(source->Next(rows));
+    EXPECT_FALSE(source->Waiting());
+}
+
+// The partitions of a lane are read one after another; a batch holds one of them.
+TEST(KafkaSource, KeepsPartitionsApart) {
+    std::vector<std::shared_ptr<TKafkaInbox>> partitions{MakeInbox(), MakeInbox()};
+    partitions[0]->Push(Pack({{1, 7, 1.5, 20000}}));
+    partitions[1]->Push(Pack({{2, 8, 1.5, 20000}, {3, 8, 1.5, 20000}}));
+    for (const auto& inbox : partitions) {
+        inbox->Finish();
+    }
+    auto source = MakeSource(EventsSchema, partitions);
+    TRowSet rows;
+    for (const int64_t count : {1, 2}) {
+        ASSERT_TRUE(source->Next(rows));
+        EXPECT_EQ(rows.RowCount, count);
+        EXPECT_EQ(At<int32_t>(rows, 1, 0), count + 6);
+        Release(&rows);
+    }
+    EXPECT_FALSE(source->Next(rows));
+}
+
+namespace {
+
+constexpr std::string_view RowSchema = "<struct (ts i64) (kind i32) (side i32) (qty f64)>";
+constexpr int16_t FetchRequest = 1;
+constexpr int16_t ListOffsetsRequest = 2;
+
+// librdkafka's in-process cluster of three brokers, with a producer.
+class TMockKafka {
+public:
+    TMockKafka() {
+        char error[512];
+        auto* conf = rd_kafka_conf_new();
+        if (rd_kafka_conf_set(conf, "test.mock.num.brokers", "3", error, sizeof(error)) != RD_KAFKA_CONF_OK) {
+            throw std::runtime_error(error);
+        }
+        Producer_ = rd_kafka_new(RD_KAFKA_PRODUCER, conf, error, sizeof(error));
+        if (!Producer_) {
+            throw std::runtime_error(error);
+        }
+        Cluster_ = rd_kafka_handle_mock_cluster(Producer_);
+    }
+
+    ~TMockKafka() {
+        rd_kafka_destroy(Producer_);
+    }
+
+    std::string Brokers() const {
+        return rd_kafka_mock_cluster_bootstraps(Cluster_);
+    }
+
+    rd_kafka_mock_cluster_t* Cluster() const {
+        return Cluster_;
+    }
+
+    void CreateTopic(const std::string& topic, int partitions) {
+        ASSERT_EQ(rd_kafka_mock_topic_create(Cluster_, topic.c_str(), partitions, 1), RD_KAFKA_RESP_ERR_NO_ERROR);
+    }
+
+    void Produce(const std::string& topic, int32_t partition, const std::string& value) {
+        ASSERT_EQ(rd_kafka_producev(Producer_, RD_KAFKA_V_TOPIC(topic.c_str()), RD_KAFKA_V_PARTITION(partition),
+            RD_KAFKA_V_VALUE(const_cast<char*>(value.data()), value.size()), RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
+            RD_KAFKA_V_END), RD_KAFKA_RESP_ERR_NO_ERROR);
+    }
+
+    void Flush() {
+        ASSERT_EQ(rd_kafka_flush(Producer_, 10000), RD_KAFKA_RESP_ERR_NO_ERROR);
+    }
+
+    // The requests with `apiKey` since the cluster began to track them.
+    size_t Requests(int16_t apiKey) const {
+        size_t count = 0;
+        auto** requests = rd_kafka_mock_get_requests(Cluster_, &count);
+        const auto found = std::ranges::count_if(std::span(requests, count), [apiKey](auto* request) {
+            return rd_kafka_mock_request_api_key(request) == apiKey;
+        });
+        rd_kafka_mock_request_destroy_array(requests, count);
+        return static_cast<size_t>(found);
+    }
+
+private:
+    rd_kafka_t* Producer_ = nullptr;
+    rd_kafka_mock_cluster_t* Cluster_ = nullptr;
+};
+
+// Takes the answer of a query actor.
+class TAnswerProbe final : public IActor {
+public:
+    explicit TAnswerProbe(std::promise<TExecuteQueryResponse> answer)
+        : Answer_(std::move(answer))
+    {}
+
+    void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr) override {
+        if (messageId == TExecuteQueryResponse::MessageId) {
+            Answer_.set_value(std::move(DeserializeNear<TExecuteQueryResponse>(blob)));
+        }
+    }
+
+private:
+    std::promise<TExecuteQueryResponse> Answer_;
+};
+
+// One qdbd node with its data directory: the queries name its <table>.kafka and <table>.parquet
+// files, and its Kafka actor reads with inboxes of `inboxBytes`.
+class TKafkaNode {
+public:
+    explicit TKafkaNode(size_t inboxBytes = TKafkaReader::DefaultInboxBytes)
+        : Reader_(std::make_shared<TKafkaReader>(*Resources_, inboxBytes))
+    {
+        Settings_.Scheduler.WorkerCount = 2;
+        Resources_->Scheduler = Settings_.Scheduler;
+        Resources_->Runtime = &System_.Home();
+        Resources_->Compile = &Compile_;
+        Resources_->GraphCleaner = Cleaner_;
+        Resources_->TableResolver = [reader = Reader_, tables = std::make_shared<TTableCache>()](const std::string& path)
+            -> std::shared_ptr<const ITable>
+        {
+            if (path.ends_with(KafkaTableExtension)) {
+                auto table = TKafkaTable::Load(path, reader);
+                if (!table) {
+                    throw table.error();
+                }
+                return *table;
+            }
+            return tables->Open(path);
+        };
+        Compile_.Attach(Id, System_.Home());
+        System_.RegisterWellKnown(static_cast<TLocalActorId>(EWellKnownActors::Scheduler),
+            std::unique_ptr<IActor>(CreateSchedulerActor(&Clock_, Id, [](const std::string&) {})));
+        System_.RegisterWellKnown(static_cast<TLocalActorId>(EWellKnownActors::LocalScheduler),
+            std::unique_ptr<IActor>(CreateLocalScheduler(Id, 1, Resources_)));
+        Pool_.Start();
+    }
+
+    ~TKafkaNode() {
+        Pool_.Stop();
+        Pool_.Join();
+    }
+
+    const std::filesystem::path& Dir() const {
+        return Dir_.Path();
+    }
+
+    void AddKafkaTable(const std::string& name, const std::string& brokers, const std::string& topic) {
+        std::ofstream(Dir() / (name + ".kafka"))
+            << std::format("[kafka]\nbrokers = {}\ntopic = {}\ncodec = raw\nschema = {}\n", brokers, topic, RowSchema);
+    }
+
+    // Sends `sql` and returns its query actor and the future answer; the client retries
+    // while the node's scheduler has not seen the node yet.
+    std::pair<TActorId, std::future<TExecuteQueryResponse>> Send(const std::string& sql) {
+        std::promise<TExecuteQueryResponse> promise;
+        auto answer = promise.get_future();
+        const auto client = System_.Register(std::make_unique<TAnswerProbe>(std::move(promise)));
+        const auto query = System_.Register(std::unique_ptr<IActor>(CreateQueryActor(
+            [this] { return MakeCompiler(); }, Settings_, Compile_, [](const std::string&) {})));
+        System_.Send<TExecuteQuery>(client, query, TExecuteQuery{.Query = sql});
+        return {query, std::move(answer)};
+    }
+
+    // The answer to `sql`, CSV with a header; its graph is destroyed on return.
+    std::expected<std::string, NQumir::TError> Run(const std::string& sql) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        for (;;) {
+            auto [query, answer] = Send(sql);
+            if (answer.wait_until(deadline) != std::future_status::ready) {
+                throw std::runtime_error("no answer to " + sql);
+            }
+            auto response = answer.get();
+            if (response.Unavailable && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+            AwaitGraphs();
+            return std::move(response.Response);
+        }
+    }
+
+    void Cancel(TActorId query) {
+        System_.Send<TCancelQuery>(query, query, TCancelQuery{});
+    }
+
+    // Until the compute actors have released their graphs and the cleaner has destroyed them.
+    void AwaitGraphs() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (Resources_->UsedSlots.load() != 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_EQ(Resources_->UsedSlots.load(), 0u);
+        std::promise<void> destroyed;
+        auto done = destroyed.get_future();
+        Cleaner_->Retire(std::shared_ptr<void>(nullptr, [&destroyed](void*) {
+            destroyed.set_value();
+        }));
+        done.wait();
+    }
+
+private:
+    static constexpr TNodeId Id = 1;
+
+    std::unique_ptr<NCompiler::TQueryCompiler> MakeCompiler() {
+        auto tables = [this](NQumir::NAst::TTypeFactory& types, std::string_view name)
+            -> std::expected<TOperatorPtr, NQumir::TError>
+        {
+            auto path = (Dir() / (std::string(name) + std::string(KafkaTableExtension))).string();
+            if (!std::filesystem::exists(path)) {
+                path = (Dir() / (std::string(name) + ".parquet")).string();
+            }
+            try {
+                return NQumir::MakeIntrusive<TSourceOperator>(types, Resources_->TableResolver(path), path);
+            } catch (const std::exception& e) {
+                return std::unexpected(NQumir::TError(e.what()));
+            }
+        };
+        return std::make_unique<NCompiler::TQueryCompiler>(TestModuleBase(), Catalog_, tables);
+    }
+
+    TTempDir Dir_;
+    TTimeSource Clock_;
+    TExternalModuleCatalog Catalog_;
+    NScheduler::TSettings Settings_;
+    std::shared_ptr<NScheduler::TGraphCleaner> Cleaner_ = std::make_shared<NScheduler::TGraphCleaner>(2);
+    std::shared_ptr<TRuntimeResources> Resources_ = std::make_shared<TRuntimeResources>();
+    std::shared_ptr<TKafkaReader> Reader_;
+    NNet::TLoopPool<NNet::TDefaultPoller> Pool_{2};
+    TPoolActorSystem<NNet::TDefaultPoller> System_{Pool_, Id};
+    // Declared after the system, so it stops first.
+    TCompileThread Compile_;
+};
+
+struct TRow {
+    int64_t Ts;
+    int32_t Kind;
+    int32_t Side;
+    double Qty;
+};
+
+// Row i of a topic: qty takes -1.5, -0.5, 0.5 and 1.5, which print exactly.
+TRow MakeRow(int64_t i) {
+    return {.Ts = i, .Kind = static_cast<int32_t>(i % 5), .Side = static_cast<int32_t>(i % 2), .Qty = static_cast<double>(i % 4) - 1.5};
+}
+
+std::string Value(std::span<const TRow> rows) {
+    std::string value;
+    for (const auto& row : rows) {
+        Append(value, row.Ts, row.Kind, row.Side, row.Qty);
+    }
+    return value;
+}
+
+// The lines of `csv` after its header, sorted: a stream has no order.
+std::vector<std::string> SortedRows(const std::string& csv) {
+    std::vector<std::string> lines;
+    std::istringstream input(csv);
+    std::string line;
+    std::getline(input, line);
+    while (std::getline(input, line)) {
+        lines.push_back(line);
+    }
+    std::ranges::sort(lines);
+    return lines;
+}
+
+std::vector<std::string> Sorted(std::vector<std::string> lines) {
+    std::ranges::sort(lines);
+    return lines;
+}
+
+// Topic events: partition 0 has five messages of two rows, partition 1 two messages of three
+// rows, partition 2 none.
+class KafkaQuery : public ::testing::Test {
+protected:
+    void SetUp() override {
+        Kafka.CreateTopic("events", 3);
+        for (int64_t message = 0; message < 5; ++message) {
+            AddMessage(0, 2);
+        }
+        for (int64_t message = 0; message < 2; ++message) {
+            AddMessage(1, 3);
+        }
+        Kafka.Flush();
+        Node.AddKafkaTable("events", Kafka.Brokers(), "events");
+    }
+
+    void AddMessage(int32_t partition, int64_t rows) {
+        std::vector<TRow> value;
+        for (int64_t row = 0; row < rows; ++row) {
+            value.push_back(MakeRow(Rows.size()));
+            Rows.push_back(value.back());
+        }
+        Kafka.Produce("events", partition, Value(value));
+    }
+
+    TMockKafka Kafka;
+    TKafkaNode Node;
+    std::vector<TRow> Rows;
+};
+
+std::string Qty(double qty) {
+    return std::format("{}", qty);
+}
+
+} // namespace
+
+TEST_F(KafkaQuery, ScansEveryPartition) {
+    const auto answer = Node.Run("SELECT ts, kind, side, qty FROM events");
+    ASSERT_TRUE(answer) << answer.error().what();
+    std::vector<std::string> expected;
+    for (const auto& row : Rows) {
+        expected.push_back(std::format("{},{},{},{}", row.Ts, row.Kind, row.Side, Qty(row.Qty)));
+    }
+    EXPECT_EQ(SortedRows(*answer), Sorted(expected));
+}
+
+TEST_F(KafkaQuery, FiltersAndProjects) {
+    const auto answer = Node.Run("SELECT ts, qty FROM events WHERE kind = 2 AND side = 1 AND qty > 0");
+    ASSERT_TRUE(answer) << answer.error().what();
+    std::vector<std::string> expected;
+    for (const auto& row : Rows) {
+        if (row.Kind == 2 && row.Side == 1 && row.Qty > 0) {
+            expected.push_back(std::format("{},{}", row.Ts, Qty(row.Qty)));
+        }
+    }
+    ASSERT_FALSE(expected.empty());
+    EXPECT_EQ(SortedRows(*answer), Sorted(expected));
+}
+
+// The stream probes, the table is built (StreamPlan.JoinBuildsTheTable).
+TEST_F(KafkaQuery, JoinsAParquetTable) {
+    arrow::Int32Builder ids;
+    arrow::StringBuilder names;
+    for (int32_t id = 0; id < 7; ++id) {
+        ASSERT_TRUE(ids.Append(id).ok());
+        ASSERT_TRUE(names.Append(std::format("k{}", id)).ok());
+    }
+    auto schema = arrow::schema({arrow::field("id", arrow::int32()), arrow::field("name", arrow::utf8())});
+    ASSERT_NO_FATAL_FAILURE(WriteParquet((Node.Dir() / "syms.parquet").string(),
+        arrow::RecordBatch::Make(schema, 7, {ids.Finish().ValueOrDie(), names.Finish().ValueOrDie()})));
+
+    const auto answer = Node.Run("SELECT e.ts, s.name, e.qty FROM events e JOIN syms s ON e.kind = s.id "
+        "WHERE e.qty > 0 AND s.name IN ('k0', 'k2')");
+    ASSERT_TRUE(answer) << answer.error().what();
+    std::vector<std::string> expected;
+    for (const auto& row : Rows) {
+        if (row.Qty > 0 && (row.Kind == 0 || row.Kind == 2)) {
+            expected.push_back(std::format("{},k{},{}", row.Ts, row.Kind, Qty(row.Qty)));
+        }
+    }
+    ASSERT_FALSE(expected.empty());
+    EXPECT_EQ(SortedRows(*answer), Sorted(expected));
+}
+
+TEST_F(KafkaQuery, NamesAMissingTopic) {
+    Node.AddKafkaTable("gone", Kafka.Brokers(), "gone");
+    const auto answer = Node.Run("SELECT ts FROM gone");
+    ASSERT_FALSE(answer);
+    EXPECT_NE(std::string(answer.error().what()).find("Kafka topic 'gone'"), std::string::npos) << answer.error().what();
+    EXPECT_NE(std::string(answer.error().what()).find("Unknown topic or partition"), std::string::npos) << answer.error().what();
+}
+
+// A cancelled query closes the inbox of its scan, which waits for the end offset: the Kafka
+// actor drops the read and never fetches.
+TEST_F(KafkaQuery, CancelDropsTheRead) {
+    rd_kafka_mock_start_request_tracking(Kafka.Cluster());
+    for (int32_t broker = 1; broker <= 3; ++broker) {
+        ASSERT_EQ(rd_kafka_mock_broker_push_request_error_rtts(
+            Kafka.Cluster(), broker, ListOffsetsRequest, 1, RD_KAFKA_RESP_ERR_NO_ERROR, 2000), RD_KAFKA_RESP_ERR_NO_ERROR);
+    }
+    std::optional<std::pair<TActorId, std::future<TExecuteQueryResponse>>> sent;
+    // Retried until the node's scheduler knows the node.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (Kafka.Requests(ListOffsetsRequest) == 0 && std::chrono::steady_clock::now() < deadline) {
+        if (!sent || sent->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            sent = Node.Send("SELECT ts FROM events");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_GT(Kafka.Requests(ListOffsetsRequest), 0u);
+    Node.Cancel(sent->first);
+    ASSERT_EQ(sent->second.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_FALSE(sent->second.get().Response);
+    Node.AwaitGraphs();
+    // Past the delayed end offsets.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    EXPECT_EQ(Kafka.Requests(FetchRequest), 0u);
+}
+
+// An inbox far smaller than the topic pauses the partition again and again; no message is lost
+// or read twice.
+TEST(KafkaBackpressure, ReadsATopicLargerThanTheInbox) {
+    TMockKafka kafka;
+    kafka.CreateTopic("events", 1);
+    std::vector<std::string> expected;
+    for (int64_t message = 0; message < 2000; ++message) {
+        const std::array rows{MakeRow(2 * message), MakeRow(2 * message + 1)};
+        kafka.Produce("events", 0, Value(rows));
+        expected.push_back(std::to_string(rows[0].Ts));
+        expected.push_back(std::to_string(rows[1].Ts));
+    }
+    kafka.Flush();
+    TKafkaNode node(1024);
+    node.AddKafkaTable("events", kafka.Brokers(), "events");
+    const auto answer = node.Run("SELECT ts FROM events");
+    ASSERT_TRUE(answer) << answer.error().what();
+    EXPECT_EQ(SortedRows(*answer), Sorted(expected));
 }
