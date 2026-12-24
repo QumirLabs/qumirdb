@@ -12,6 +12,11 @@ target_compile_definitions(qdb PRIVATE ${LLVM_DEFINITIONS}
 if(QDB_BUILD_DAEMON)
     add_executable(qdbd daemon.cpp)
     target_link_libraries(qdbd PUBLIC qumirdb_remote)
+    if(QDB_ENABLE_KAFKA)
+        pkg_check_modules(RDKAFKA REQUIRED IMPORTED_TARGET rdkafka++)
+        target_link_libraries(qdbd PUBLIC PkgConfig::RDKAFKA)
+        target_compile_definitions(qdbd PRIVATE QDB_ENABLE_KAFKA)
+    endif()
 endif()
 
 install(TARGETS qdb

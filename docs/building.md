@@ -11,6 +11,7 @@ Requirements:
 - Readline
 - liburing (optional, Linux): enables the `uring` poller in coroio; the Debian packages are built with it
 - GoogleTest
+- With `-DQDB_ENABLE_KAFKA=ON` (default OFF, needs `-DQDB_BUILD_DAEMON=ON`): librdkafka with its C++ API (`rdkafka++` in `pkg-config`), linked into `qdbd` only
 - With `-DQDB_BUILD_PARQUET_READER_WASM=ON` (default OFF): clang with the
   WebAssembly target (the clang of the LLVM installation is found first) and
   `wasm-ld`, which build the browser's Parquet reader module from
