@@ -25,6 +25,10 @@
 #include "qdb/compiler/query.h"
 #include "qumir/error.h"
 
+#ifdef QDB_ENABLE_KAFKA
+#include <qdbd/sources/kafka/table.h>
+#endif
+
 namespace NQdb {
 namespace NRemote {
 
@@ -88,6 +92,21 @@ void Lower(TQueryBuild& build, const NCompiler::TPreparedQuery& query)
     }
 }
 
+#ifdef QDB_ENABLE_KAFKA
+// The path of a Kafka table that `lowered` scans. A compute node has no reader of such a
+// table yet: it would open the path as Parquet.
+std::optional<std::string> KafkaScanPath(const NScheduler::TLoweredPlan& lowered)
+{
+    for (const auto& node : lowered.NodeSpecs) {
+        const auto* scan = node ? std::get_if<NScheduler::TParquetScanNode>(&node->Body) : nullptr;
+        if (scan && scan->Path.ends_with(NKafka::KafkaTableExtension)) {
+            return scan->Path;
+        }
+    }
+    return std::nullopt;
+}
+#endif
+
 // Parses, plans and lowers `text` into `build`; returns the answer of a query that ends here.
 std::optional<std::expected<std::string, NQumir::TError>> LowerQuery(TQueryBuild& build, const std::string& text)
 {
@@ -134,6 +153,11 @@ std::optional<std::expected<std::string, NQumir::TError>> LowerQuery(TQueryBuild
     } catch (const std::exception& e) {
         return std::unexpected(Error(e.what()));
     }
+#ifdef QDB_ENABLE_KAFKA
+    if (const auto path = KafkaScanPath(*build.Lowered)) {
+        return std::unexpected(Error("scans of Kafka table '" + *path + "' are not supported yet"));
+    }
+#endif
     return std::nullopt;
 }
 

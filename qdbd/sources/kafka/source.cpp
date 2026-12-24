@@ -1,0 +1,149 @@
+#include "source.h"
+
+#include <qdb/plan/types/type_text.h>
+
+#include <qumir/error.h>
+
+#include <cstdint>
+#include <utility>
+
+namespace NQdb {
+namespace NKafka {
+
+namespace {
+
+// Rows per batch, as a Parquet scan reads them.
+constexpr size_t BatchRows = 1 << 18;
+
+struct TBatch {
+    std::vector<std::unique_ptr<uint8_t[]>> Values;
+    std::vector<TColumn> Columns;
+};
+
+void DestroyBatch(TRowSet* rowSet) {
+    delete static_cast<TBatch*>(rowSet->Private);
+}
+
+} // namespace
+
+TSchema KafkaSchema(NQumir::NAst::TTypeFactory& types, const std::vector<TKafkaColumn>& columns) {
+    TSchema schema;
+    schema.Columns.reserve(columns.size());
+    for (const auto& column : columns) {
+        schema.Columns.push_back({.Name = column.Name, .Type = ParseTypeText(types, column.Type)});
+    }
+    return schema;
+}
+
+void TKafkaMessages::Push(std::string value) {
+    std::lock_guard lock(Mutex_);
+    Values_.push_back(std::move(value));
+}
+
+std::optional<std::string> TKafkaMessages::Pop() {
+    std::lock_guard lock(Mutex_);
+    if (Values_.empty()) {
+        return std::nullopt;
+    }
+    auto value = std::move(Values_.front());
+    Values_.pop_front();
+    return value;
+}
+
+TKafkaSource::TKafkaSource(
+    std::string path,
+    std::vector<TKafkaColumn> columns,
+    std::shared_ptr<const TRawCodec> codec,
+    std::shared_ptr<TKafkaMessages> messages)
+    : Path_(std::move(path))
+    , Columns_(std::move(columns))
+    , Codec_(std::move(codec))
+    , Messages_(std::move(messages))
+{}
+
+TSchema TKafkaSource::Schema(NQumir::NAst::TTypeFactory& types) const {
+    return KafkaSchema(types, Columns_);
+}
+
+const TStatsPtr TKafkaSource::Stats() const {
+    return nullptr;
+}
+
+bool TKafkaSource::Next(TRowSet& rowSet) {
+    return Read(rowSet, nullptr);
+}
+
+bool TKafkaSource::NextFiltered(TRowSet& rowSet, IScanFilter& filter) {
+    return Read(rowSet, &filter);
+}
+
+bool TKafkaSource::Read(TRowSet& rowSet, IScanFilter* filter) {
+    std::vector<std::string> values;
+    size_t rows = 0;
+    while (rows < BatchRows) {
+        auto value = Messages_->Pop();
+        if (!value) {
+            break;
+        }
+        const auto valueRows = Codec_->Rows(*value);
+        if (!valueRows) {
+            throw NQumir::TError(Path_ + ": " + valueRows.error());
+        }
+        // A value without rows, such as a tombstone, adds nothing.
+        if (*valueRows == 0) {
+            continue;
+        }
+        rows += *valueRows;
+        values.push_back(std::move(*value));
+    }
+    if (values.empty()) {
+        return false;
+    }
+
+    auto* batch = new TBatch{
+        .Values = std::vector<std::unique_ptr<uint8_t[]>>(Columns_.size()),
+        .Columns = std::vector<TColumn>(Columns_.size()),
+    };
+    rowSet = TRowSet{
+        .Columns = batch->Columns.data(),
+        .ColumnCount = static_cast<int64_t>(Columns_.size()),
+        .RowCount = static_cast<int64_t>(rows),
+        .Selection = nullptr,
+        .Hash = nullptr,
+        .Destroy = DestroyBatch,
+        .Private = batch,
+        .RefCount = 1,
+    };
+    auto decode = [&](size_t column) {
+        auto& data = batch->Values[column];
+        if (data) {
+            return;
+        }
+        const auto field = Columns_[column].Field;
+        data = std::make_unique_for_overwrite<uint8_t[]>(rows * Codec_->Width(field));
+        Codec_->Decode(field, values, data.get());
+        batch->Columns[column].Data = reinterpret_cast<char*>(data.get());
+    };
+    // The filter's columns are decoded first: a batch it drops whole decodes no other.
+    const bool filtered = filter && filter->Begin(rows);
+    if (filtered) {
+        for (const auto column : filter->Columns()) {
+            decode(static_cast<size_t>(column));
+        }
+        if (filter->Filter(rowSet) == 0) {
+            Release(&rowSet);
+            rowSet = TRowSet{};
+            return true;
+        }
+    }
+    for (size_t column = 0; column < Columns_.size(); ++column) {
+        decode(column);
+    }
+    if (filtered) {
+        filter->Attach(rowSet);
+    }
+    return true;
+}
+
+} // namespace NKafka
+} // namespace NQdb

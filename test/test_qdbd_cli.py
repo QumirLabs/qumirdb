@@ -12,6 +12,10 @@ import unittest
 import urllib.request
 
 QDBD = sys.argv.pop(1)
+# qdbd is built with QDB_ENABLE_KAFKA.
+KAFKA = "--kafka" in sys.argv
+if KAFKA:
+    sys.argv.remove("--kafka")
 
 
 def free_port():
@@ -234,6 +238,23 @@ class TestQdbdCli(unittest.TestCase):
                 time.sleep(0.25)
             self.assertEqual(status, 200, body)
             self.assertIn("256", body)
+
+    @unittest.skipUnless(KAFKA, "qdbd is built without Kafka")
+    def test_kafka_table_is_planned_but_not_scanned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "events.kafka"), "w") as f:
+                f.write("[kafka]\nbrokers = 127.0.0.1:9092\ntopic = events\ncodec = raw\n"
+                        "schema = <struct (ts i64) (user i64) (amount i64)>\n")
+            with cluster(1, "--data", tmp) as (ports, nodes):
+                for sql in ("EXPLAIN SELECT user, SUM(amount) FROM events GROUP BY user",
+                            "EXPLAIN SELECT COUNT(*) FROM HOP(events, ts, 10, 60)"):
+                    status, body = query(ports[1], sql)
+                    self.assertEqual(status, 200, body)
+                    self.assertIn("events.kafka", body)
+                status, body = query(ports[1], "SELECT user, SUM(amount) FROM events GROUP BY user")
+                self.assertEqual(status, 400, body)
+                self.assertIn("scans of Kafka table", body)
+                self.assertIsNone(nodes[0].proc.poll(), f"the node exited: {nodes[0]}")
 
     def test_unavailable_poller_lists_the_available_ones(self):
         missing = "kqueue" if sys.platform.startswith("linux") else "epoll"

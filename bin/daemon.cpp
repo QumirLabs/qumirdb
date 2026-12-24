@@ -19,6 +19,9 @@
 #include <qdbd/messages.h>
 #include <qdbd/serialization.h>
 #include <qdbd/time_source.h>
+#ifdef QDB_ENABLE_KAFKA
+#include <qdbd/sources/kafka/table.h>
+#endif
 
 #include <qdb/utils/config.h>
 #include <qdb/compiler/query.h>
@@ -40,15 +43,21 @@ using namespace NQdb::NRemote;
 
 namespace {
 
+// The file of `table`: <table>.parquet, or <table>.kafka when Kafka is on and that file exists.
 std::string ResolveTablePath(const std::string& dataDir, std::string_view table)
 {
     if (table.ends_with(".parquet")) {
         return std::string(table);
     }
-    if (dataDir.empty()) {
-        return std::string(table) + ".parquet";
+    const auto base = dataDir.empty()
+        ? std::string(table)
+        : dataDir + "/" + std::string(table);
+#ifdef QDB_ENABLE_KAFKA
+    if (auto kafka = base + std::string(NKafka::KafkaTableExtension); std::filesystem::exists(kafka)) {
+        return kafka;
     }
-    return dataDir + "/" + std::string(table) + ".parquet";
+#endif
+    return base + ".parquet";
 }
 
 std::optional<int> ParseNumber(std::string_view flag, const std::string& text, int min, int max)
@@ -254,6 +263,16 @@ int RunDaemon(const TDaemonOptions& options, const char* pollerName)
             -> std::expected<NQdb::TOperatorPtr, NQumir::TError>
         {
             const auto path = ResolveTablePath(dataDir, table);
+#ifdef QDB_ENABLE_KAFKA
+            if (path.ends_with(NKafka::KafkaTableExtension)) {
+                auto kafka = NKafka::TKafkaTable::Load(path);
+                if (!kafka) {
+                    return std::unexpected(NQumir::TError(
+                        "cannot open table '" + std::string(table) + "': " + kafka.error().what()));
+                }
+                return NQumir::MakeIntrusive<TSourceOperator>(types, std::move(*kafka), path);
+            }
+#endif
             try {
                 return NQumir::MakeIntrusive<TSourceOperator>(types, tablesCache->Open(path), path);
             } catch (const std::exception& e) {
