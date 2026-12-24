@@ -1257,9 +1257,6 @@ std::expected<TRelation, TError> BuildTableRef(
         if (!right) {
             return std::unexpected(right.error());
         }
-        if (ContainsHop(left->Plan) && ContainsHop(right->Plan)) {
-            return std::unexpected(TError("HOP on both sides of a join is not supported"));
-        }
         right = SeparateRight(types, *left, std::move(*right), context);
         if (!right) {
             return std::unexpected(right.error());
@@ -4270,7 +4267,9 @@ std::expected<TOperatorPtr, TError> BuildPlan(
     if (!plan) {
         return plan;
     }
-    GroupByHopWindows(types, *plan, annotation);
+    if (auto grouped = GroupByHopWindows(types, *plan, annotation); !grouped) {
+        return std::unexpected(grouped.error());
+    }
     AssignCteIds(*plan);
     return plan;
 }

@@ -3,6 +3,10 @@
 #include <qdb/kernel/annotate_type.h>
 #include <qdb/plan/ops/operator.h>
 
+#include <qumir/error.h>
+
+#include <expected>
+
 namespace NQdb {
 
 // How the rows of a plan come from HOP windows.
@@ -22,7 +26,9 @@ EWindowing Windowing(const TOperatorPtr& plan);
 // $window_start becomes its first group key, so without GROUP BY it gives one row
 // per non-empty window. The projections between HOP and the aggregate pass
 // $window_start on. Retypes the plan and its CTE definitions when it changes them.
-void GroupByHopWindows(
+// Refuses the joins that would give a row two windows or none: HOP on both sides,
+// or on the null-supplying side of an outer join.
+std::expected<void, NQumir::TError> GroupByHopWindows(
     NQumir::NAst::TTypeFactory& types,
     TOperatorPtr& plan,
     const NKernel::TAnnotationContext& context);

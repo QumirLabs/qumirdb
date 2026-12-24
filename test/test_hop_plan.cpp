@@ -221,6 +221,8 @@ TEST(HopPlan, JoinWithHopOnOneSide) {
     for (const std::string sql : {
         "SELECT u.y, count(*) FROM HOP(t, ts, 5, 10) h JOIN u ON h.x = u.x GROUP BY u.y",
         "SELECT u.y, count(*) FROM u JOIN HOP(t, ts, 5, 10) h ON h.x = u.x GROUP BY u.y",
+        "SELECT u.y, count(*) FROM HOP(t, ts, 5, 10) h LEFT JOIN u ON h.x = u.x GROUP BY u.y",
+        "SELECT u.y, count(*) FROM u RIGHT JOIN HOP(t, ts, 5, 10) h ON h.x = u.x GROUP BY u.y",
     }) {
         auto plan = OptimizedPlan(sql, tables);
         ASSERT_NE(plan, nullptr);
@@ -275,6 +277,14 @@ TEST(HopPlan, RefusedOverHop) {
         {"SELECT x, count(*) FROM HOP(t, ts, 5, 10) GROUP BY ROLLUP(x)", "GROUPING SETS, ROLLUP or CUBE over HOP"},
         {"SELECT x FROM HOP((SELECT ts, x FROM HOP(t, ts, 5, 10)), ts, 5, 10)", "HOP over HOP"},
         {"WITH w AS (SELECT ts, x FROM HOP(t, ts, 5, 10)) SELECT a.x FROM w a JOIN w b ON a.x = b.x", "both sides"},
+        {"SELECT count(*) FROM HOP(t, ts, 5, 10) a, HOP(u, ts, 5, 10) b WHERE a.x = b.y", "both sides"},
+        {"WITH w AS (SELECT ts, x FROM HOP(t, ts, 5, 10)) SELECT count(*) FROM w a, w b WHERE a.x = b.x", "both sides"},
+        {"WITH s AS (SELECT x, count(*) AS c FROM HOP(t, ts, 5, 10) GROUP BY x) "
+            "SELECT s.c FROM s, HOP(u, ts, 5, 10) h WHERE s.x = h.y", "both sides"},
+        {"SELECT count(*) FROM u LEFT JOIN HOP(t, ts, 5, 10) h ON h.x = u.y", "null-supplying side"},
+        {"SELECT count(*) FROM HOP(t, ts, 5, 10) h RIGHT JOIN u ON h.x = u.y", "null-supplying side"},
+        {"SELECT count(*) FROM HOP(t, ts, 5, 10) h FULL JOIN u ON h.x = u.y", "null-supplying side"},
+        {"SELECT count(*) FROM u FULL JOIN HOP(t, ts, 5, 10) h ON h.x = u.y", "null-supplying side"},
     };
     for (const auto& [sql, error] : cases) {
         EXPECT_NE(BuildError(sql, tables).find(error), std::string::npos) << sql << ": " << BuildError(sql, tables);
