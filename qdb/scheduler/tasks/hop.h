@@ -1,0 +1,116 @@
+#pragma once
+
+#include <qdb/io/io.h>
+#include <qdb/io/rowset_ops.h>
+#include <qdb/io/value_type.h>
+#include <qdb/kernel/compiler.h>
+#include <qdb/scheduler/port.h>
+#include <qdb/scheduler/task.h>
+
+#include <qumir/error.h>
+#include <qumir/parser/type.h>
+
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace NQdb {
+namespace NScheduler {
+
+// The prepared code of a HOP operator, shared by its tasks. Window n covers the
+// times [Offset + n * Slide, Offset + n * Slide + Size), n >= 0: the grid is
+// absolute, so the windows of every batch and of every lane agree.
+struct THopCode {
+    using TFillWindowStart = std::function<void(char* out, int64_t rows, uint64_t start)>;
+    using TCompact = std::function<int64_t(TRowSet* input, TRowSet* output)>;
+    using TRebaseStringOffsets = std::function<void(const void* offsets, int64_t width, int64_t rows, char* out)>;
+
+    TFillWindowStart FillWindowStart;
+    TCompact Compact;
+    TRebaseStringOffsets RebaseStringOffsets;
+    int64_t TimeColumn = 0;
+    // Signed, Unsigned or Date; $window_start has this type, never NULL.
+    TValueType Time;
+    // One per input column: a fixed-width value or a plain string.
+    std::vector<TValueLayout> Layouts;
+    uint64_t Slide = 1;
+    uint64_t Size = 1;
+    uint64_t Offset = 0;
+};
+
+// Checks that HOP can window rows of `inputType` by `timeColumn` and binds `kernels`,
+// the CompileHop of the same row type and column. The time must be an integer or a
+// DATE, slide and size positive. A window shares the buffers of its batch from its
+// first row on, so every column needs a layout whose rows start at a byte: a bool
+// column (bit-packed) and a DictString column are refused here.
+std::expected<std::shared_ptr<const THopCode>, NQumir::TError> MakeHopCode(
+    TKernelCompiler::THopDispatch kernels,
+    const NQumir::NAst::TStructType& inputType,
+    const std::string& timeColumn,
+    uint64_t slide,
+    uint64_t size,
+    uint64_t offset);
+
+std::expected<std::shared_ptr<const THopCode>, NQumir::TError> CompileHopCode(
+    TKernelCompiler& compiler,
+    const NQumir::NAst::TStructType& inputType,
+    const std::string& timeColumn,
+    uint64_t slide,
+    uint64_t size,
+    uint64_t offset);
+
+// One lane of HOP: repeats every row of its input once per window that holds it.
+// The output has the input columns and then $window_start, the start of the row's window.
+//
+// Precondition: the selected rows with a time of every input batch are sorted by
+// the time, ascending. The task neither checks nor sorts.
+//
+// A window is a view of its batch: it copies no value and writes only its own
+// $window_start and, past the first row of the batch, its string offsets. Each
+// Execute pushes at most one window, so the windows of a batch never hold their
+// buffers all at once.
+// A window that spans batches comes out as one piece per batch; the task carries
+// nothing from one batch to the next. Rows with a NULL time and unselected rows
+// are in no window: a batch that has them is compacted first (hop_compact).
+class THopTask final : public ITask {
+public:
+    THopTask(std::shared_ptr<const THopCode> code, TInputPort input, TOutputPort output);
+    ~THopTask() override;
+
+    ETaskResult Execute() override;
+    void ConfigureInstrumentation(TTaskInstrumentationSetup& setup) override;
+    bool RebindPort(const TPortRebind& rebind) override;
+
+private:
+    // Takes the reference of `batch`.
+    void OpenBatch(TRowSet& batch);
+    void CloseBatch();
+    bool NextWindow(TRowSet& window);
+    TRowSet MakeWindow(int64_t begin, int64_t end, uint64_t start) const;
+    int64_t LowerBound(int64_t from, uint64_t bound) const;
+
+    std::shared_ptr<const THopCode> Code_;
+    TInputPort Input_;
+    TOutputPort Output_;
+
+    // The open batch, which its windows share: the last of them releases it.
+    std::shared_ptr<TRowSet> Batch_;
+    const char* Times_ = nullptr;
+    int64_t Rows_ = 0;
+    uint64_t Window_ = 0;
+    uint64_t LastWindow_ = 0;
+    // The bounds of the previous window: those of the next are not before them.
+    int64_t Begin_ = 0;
+    int64_t End_ = 0;
+
+    // A window whose push was refused.
+    TRowSet Pending_ = {};
+    bool HasPending_ = false;
+    bool OutputFinished_ = false;
+};
+
+} // namespace NScheduler
+} // namespace NQdb

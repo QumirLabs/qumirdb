@@ -110,6 +110,7 @@ add_library(qumirdb
     scheduler/connections/local.cpp
     scheduler/port.cpp
     scheduler/tasks/cte_spool.cpp
+    scheduler/tasks/hop.cpp
     scheduler/tasks/scan_morsels.cpp
     scheduler/settings/engine_settings.cpp
     scheduler/impl/executor.cpp
@@ -206,6 +207,7 @@ install(FILES
     COMPONENT engine)
 
 install(FILES
+    kernel/hop.oz
     kernel/instrumentation.oz
     kernel/row_table.oz
     kernel/aggregation/sum_runs.oz
