@@ -11,12 +11,15 @@
 #include <qdb/plan/passes/hop_windows.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/pipeline.h>
+#include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/scheduler/settings/settings.h>
 
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 using namespace NQdb;
@@ -81,6 +84,30 @@ std::vector<std::string> ColumnNames(const IOperator& op) {
 std::string BuildError(const std::string& sql, std::map<std::string, ITable*>& tables) {
     auto plan = TryBuildSqlPlan(sql, tables);
     return plan ? "" : plan.error().ToString();
+}
+
+// The records of the `T` tasks of `plan` lowered on `table`.
+template <class T>
+std::vector<T> LoweredNodes(const TOperatorPtr& plan, NScheduler::EJoinTableKind table) {
+    NScheduler::TSettings settings;
+    settings.Join.Table = table;
+    const auto lowered = NScheduler::LowerPlanToGraph(plan, SharedTestTypes(), settings, nullptr, TestAnnotation());
+    std::vector<T> nodes;
+    for (const auto& spec : lowered.NodeSpecs) {
+        if (const auto* node = spec ? std::get_if<T>(&spec->Body) : nullptr) {
+            nodes.push_back(*node);
+        }
+    }
+    return nodes;
+}
+
+std::string LoweringError(const TOperatorPtr& plan) {
+    try {
+        NScheduler::LowerPlanToGraph(plan, SharedTestTypes(), {}, nullptr, TestAnnotation());
+    } catch (const NQumir::TError& error) {
+        return error.ToString();
+    }
+    return "";
 }
 
 } // namespace
@@ -360,8 +387,9 @@ TEST(StreamPlan, JoinBuildsTheTable) {
             if (force) {
                 std::vector<TMaybeOp<TSourceOperator>> scans;
                 Collect(plan, scans);
-                EXPECT_TRUE(std::ranges::any_of(scans, [&](const TMaybeOp<TSourceOperator>& scan) {
-                    return scan.Cast()->GetTable().get() == &s && !scan.Cast()->RuntimeFilterUses.empty();
+                EXPECT_TRUE(std::ranges::any_of(scans, [&](const TMaybeOp<TSourceOperator>& maybeScan) {
+                    const auto scan = maybeScan.Cast();
+                    return scan->GetTable().get() == &s && !scan->RuntimeFilterUses.empty();
                 })) << sql;
             }
         }
@@ -394,6 +422,65 @@ TEST(StreamPlan, OuterJoinPreservesTheStream) {
     }) {
         EXPECT_NE(BuildError(sql, tables).find("a stream on the null-supplying side"), std::string::npos)
             << sql << ": " << BuildError(sql, tables);
+    }
+}
+
+// A keyless inner join streams the stream and broadcasts the table, even the far larger one;
+// the other keyless joins store their right input, so a stream there is refused.
+TEST(StreamPlan, KeylessJoinStreamsTheStream) {
+    NQdb::TNdvMockSource s({"k", "x"}, {}, 1000, {1000, 1000});
+    s.Stream = true;
+    NQdb::TNdvMockSource t({"k", "v"}, {}, 100000000, {100000000, 10});
+    NQdb::TNdvMockSource u({"w"}, {}, 100000000, {10});
+    std::map<std::string, ITable*> tables = {{"s", &s}, {"t", &t}, {"u", &u}};
+
+    for (const std::string sql : {
+        "SELECT s.k FROM t, s WHERE s.x < t.v",
+        "SELECT t.v, u.w FROM s, t, u WHERE s.k = t.k",
+    }) {
+        auto plan = OptimizedPlan(sql, tables);
+        ASSERT_NE(plan, nullptr);
+        std::vector<TMaybeOp<TJoinOperator>> joins;
+        Collect(plan, joins);
+        std::optional<bool> streamRight;
+        for (const auto& maybeJoin : joins) {
+            auto join = maybeJoin.Cast();
+            if (join->Keys().empty()) {
+                streamRight = Reads(join->Right(), s);
+            }
+        }
+        ASSERT_TRUE(streamRight) << sql;
+        const auto nodes = LoweredNodes<NScheduler::TCrossJoinNode>(plan, NScheduler::EJoinTableKind::Row);
+        ASSERT_FALSE(nodes.empty()) << sql;
+        for (const auto& node : nodes) {
+            EXPECT_EQ(node.StreamRight, *streamRight) << sql;
+        }
+    }
+    auto plan = OptimizedPlan("SELECT t.v FROM t RIGHT JOIN s ON s.x < t.v", tables);
+    ASSERT_NE(plan, nullptr);
+    EXPECT_NE(LoweringError(plan).find("a stream on the right of an outer, SEMI or ANTI join without equality keys"),
+        std::string::npos) << LoweringError(plan);
+}
+
+// The symmetric table runs the residual of an outer, SEMI or ANTI join only with the
+// preserved side built, so a stream there takes the row table.
+TEST(StreamPlan, ResidualJoinTakesTheRowTable) {
+    NQdb::TNdvMockSource s({"k", "x"}, {}, 1000, {1000, 1000});
+    s.Stream = true;
+    NQdb::TNdvMockSource t({"k", "v"}, {}, 100000000, {1000, 10});
+    std::map<std::string, ITable*> tables = {{"s", &s}, {"t", &t}};
+
+    for (const std::string sql : {
+        "SELECT t.v FROM s LEFT JOIN t ON s.k = t.k AND s.x > t.v",
+        "SELECT t.v FROM t RIGHT JOIN s ON s.k = t.k AND s.x > t.v",
+        "SELECT k FROM s WHERE EXISTS (SELECT 1 FROM t WHERE t.k = s.k AND t.v < s.x)",
+        "SELECT k FROM s WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.k = s.k AND t.v < s.x)",
+    }) {
+        auto plan = OptimizedPlan(sql, tables);
+        ASSERT_NE(plan, nullptr);
+        const auto table = NScheduler::EJoinTableKind::Symmetric;
+        EXPECT_TRUE(LoweredNodes<NScheduler::THashJoinNode>(plan, table).empty()) << sql;
+        EXPECT_FALSE(LoweredNodes<NScheduler::TRowJoinNode>(plan, table).empty()) << sql;
     }
 }
 

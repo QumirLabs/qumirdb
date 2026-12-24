@@ -27,6 +27,7 @@
 #include <qdb/plan/ops/union.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/window.h>
+#include <qdb/plan/passes/hop_windows.h>
 #include <qdb/plan/passes/runtime_filters.h>
 #include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/types/decimal.h>
@@ -649,8 +650,16 @@ public:
     };
 
     // Left outer/semi/anti keep the left lanes; RIGHT / FULL need the whole left
-    // input, so one lane; an inner join picks by cost (ChooseKeylessInnerJoin).
+    // input, so one lane; an inner join streams a stream, else picks by cost
+    // (ChooseKeylessInnerJoin).
     TKeylessJoinPlan KeylessJoinPlan(const TJoinOperator& join) const {
+        // The broadcast input is stored until it ends, which a stream never does;
+        // only an inner join can broadcast its left input instead.
+        const auto build = StreamJoinBuildSide(join);
+        if (build == EJoinFilterSide::Left && join.JoinType() != EJoinType::Inner) {
+            throw NQumir::TError(
+                "a stream on the right of an outer, SEMI or ANTI join without equality keys is not supported");
+        }
         const size_t leftLanes = OutputLanes(join.Left());
         const size_t rightLanes = OutputLanes(join.Right());
         if (leftLanes == 0 || rightLanes == 0) {
@@ -658,6 +667,11 @@ public:
         }
         switch (join.JoinType()) {
             case EJoinType::Inner:
+                if (build) {
+                    return *build == EJoinFilterSide::Left
+                        ? TKeylessJoinPlan{.StreamRight = true, .Lanes = rightLanes}
+                        : TKeylessJoinPlan{.Lanes = leftLanes};
+                }
                 return InnerKeylessJoinPlan(join, leftLanes, rightLanes);
             case EJoinType::Left:
             case EJoinType::LeftSemi:
@@ -1675,7 +1689,12 @@ private:
     // estimates or by a runtime filter. A join without estimates keeps the
     // symmetric Robin Hood join.
     bool UsesRowJoinTable(const TJoinOperator& join, EJoinBuildSide buildSide) const {
-        return RowJoinTableServes(join, Settings_.Join.Table, buildSide);
+        // The symmetric table runs an outer, SEMI or ANTI residual only with the
+        // preserved side built, and a stream there is never built.
+        const bool streamResidual = join.Filter() && join.JoinType() != EJoinType::Inner
+            && StreamJoinBuildSide(join);
+        const auto table = streamResidual ? NScheduler::EJoinTableKind::Row : Settings_.Join.Table;
+        return RowJoinTableServes(join, table, buildSide);
     }
 
     size_t WindowPartitions(const TWindowOperator& window, size_t inputLanes) const {

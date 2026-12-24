@@ -33,14 +33,9 @@ EWindowing Windowing(const TOperatorPtr& plan);
 // a stream, which never ends; nullopt without a stream.
 std::optional<EJoinFilterSide> StreamJoinBuildSide(const TJoinOperator& join);
 
-// An aggregate over windowed rows groups per window, as in the Dataflow model:
-// $window_start becomes its first group key, so without GROUP BY it gives one row
-// per non-empty window. The projections between HOP and the aggregate pass
-// $window_start on. Retypes the plan and its CTE definitions when it changes them.
-// Refuses an aggregate over a stream, with or without HOP, and the joins that would
-// give a row two windows or none, or that would wait for a stream to end: two
-// streams, HOP on both sides, a stream with HOP over a table, and either on the
-// null-supplying side of an outer join.
+// Makes an aggregate over windowed rows group by $window_start first and retypes the
+// plan; refuses aggregates over streams and the joins that would give a row two
+// windows or none, or wait for a stream to end (wiki HOP-windows).
 std::expected<void, NQumir::TError> GroupByHopWindows(
     NQumir::NAst::TTypeFactory& types,
     TOperatorPtr& plan,
