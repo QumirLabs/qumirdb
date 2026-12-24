@@ -6,6 +6,7 @@
 #include <qumir/parser/type.h>
 #include <qumir/parser/type_factory.h>
 
+#include <algorithm>
 #include <format>
 #include <utility>
 
@@ -16,6 +17,7 @@ namespace {
 
 using NQumir::NAst::TMaybeType;
 using NQumir::NAst::TTypePtr;
+using TSchemaField = std::pair<std::string, TTypePtr>;
 
 const NUtils::TConfigSchema& FileSchema() {
     static const NUtils::TConfigSchema schema = [] {
@@ -62,19 +64,20 @@ std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> TKafkaTable::L
     if (fields.empty()) {
         return fail("the schema has no columns");
     }
+    for (auto field = fields.begin(); field != fields.end(); ++field) {
+        if (std::ranges::contains(fields.begin(), field, field->first, &TSchemaField::first)) {
+            return fail(std::format("column '{}' appears twice in the schema", field->first));
+        }
+    }
     auto codec = TRawCodec::Make(fields);
     if (!codec) {
         return fail(codec.error());
-    }
-    std::vector<TKafkaColumn> columns;
-    for (size_t field = 0; field < fields.size(); ++field) {
-        columns.push_back({.Name = fields[field].first, .Type = PrintTypeText(fields[field].second), .Field = field});
     }
     return std::shared_ptr<const TKafkaTable>(new TKafkaTable(
         path,
         config.GetString("kafka", "brokers"),
         config.GetString("kafka", "topic"),
-        std::move(columns),
+        KafkaColumns(fields),
         std::move(*codec)));
 }
 
@@ -89,7 +92,6 @@ TKafkaTable::TKafkaTable(
     , Topic_(std::move(topic))
     , Columns_(std::move(columns))
     , Codec_(std::make_shared<const TRawCodec>(std::move(codec)))
-    , Messages_(std::make_shared<TKafkaMessages>())
 {}
 
 const std::string& TKafkaTable::Brokers() const {
@@ -100,24 +102,14 @@ const std::string& TKafkaTable::Topic() const {
     return Topic_;
 }
 
-const std::shared_ptr<TKafkaMessages>& TKafkaTable::Messages() const {
-    return Messages_;
-}
-
-// The topic is one unit and no column is a string: row groups and dictionary columns select nothing.
+// The Kafka actor that fills the input of each scan comes next.
 std::unique_ptr<ISource> TKafkaTable::MakeSource(
     std::optional<std::vector<int>>,
-    std::optional<std::unordered_set<std::string>> restrictedColumns,
+    std::optional<std::unordered_set<std::string>>,
     std::vector<TDictionaryColumn>,
     std::shared_ptr<TStringCodes>) const
 {
-    std::vector<TKafkaColumn> columns;
-    for (const auto& column : Columns_) {
-        if (!restrictedColumns || restrictedColumns->contains(column.Name)) {
-            columns.push_back(column);
-        }
-    }
-    return std::make_unique<TKafkaSource>(Path_, std::move(columns), Codec_, Messages_);
+    throw NQumir::TError(std::format("cannot scan Kafka table '{}': nothing reads topic '{}' yet", Path_, Topic_));
 }
 
 TSchema TKafkaTable::Schema(NQumir::NAst::TTypeFactory& types) const {

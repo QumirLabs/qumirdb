@@ -10,6 +10,8 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace NQdb {
@@ -24,10 +26,13 @@ struct TKafkaColumn {
     size_t Field = 0;
 };
 
+// The columns of a row of `fields`, in order.
+std::vector<TKafkaColumn> KafkaColumns(const std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>>& fields);
+
 // The schema of `columns`, whose names it views.
 TSchema KafkaSchema(NQumir::NAst::TTypeFactory& types, const std::vector<TKafkaColumn>& columns);
 
-// The message values of a topic in arrival order: the Kafka actor pushes them, a scan pops them.
+// The message values of one scan in arrival order: the Kafka actor pushes them, the scan pops them.
 class TKafkaMessages {
 public:
     void Push(std::string value);
@@ -39,18 +44,21 @@ private:
     std::deque<std::string> Values_;
 };
 
-// Decodes message values with `codec` into batches of `columns`.
+// Decodes the values of its own `input` with `codec` into batches of the `restrictedColumns`
+// of `columns` (nullopt: all of them), in table order.
 class TKafkaSource final : public ISource {
 public:
     TKafkaSource(
         std::string path,
-        std::vector<TKafkaColumn> columns,
+        const std::vector<TKafkaColumn>& columns,
+        const std::optional<std::unordered_set<std::string>>& restrictedColumns,
         std::shared_ptr<const TRawCodec> codec,
-        std::shared_ptr<TKafkaMessages> messages);
+        std::shared_ptr<TKafkaMessages> input);
 
     TSchema Schema(NQumir::NAst::TTypeFactory& types) const override;
     const TStatsPtr Stats() const override;
-    // A batch holds the queued values, up to a row budget; the scan ends when the queue is empty.
+    // A batch takes the queued values until it reaches about 2^18 rows: a value is never split.
+    // The scan ends when the queue is empty.
     bool Next(TRowSet& rowSet) override;
     bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override;
 
@@ -58,9 +66,9 @@ private:
     bool Read(TRowSet& rowSet, IScanFilter* filter);
 
     const std::string Path_;
-    const std::vector<TKafkaColumn> Columns_;
+    std::vector<TKafkaColumn> Columns_;
     const std::shared_ptr<const TRawCodec> Codec_;
-    const std::shared_ptr<TKafkaMessages> Messages_;
+    const std::shared_ptr<TKafkaMessages> Input_;
 };
 
 } // namespace NKafka

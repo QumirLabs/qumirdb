@@ -15,7 +15,8 @@ namespace NQdb {
 namespace NKafka {
 
 // The codec "raw": a message value holds whole rows, each the columns packed little-endian in
-// schema order, without padding or nulls. Columns are integers, f32, f64 or <named DATE [i32]>.
+// schema order, without padding or nulls. Columns are integers, f32, f64 or <named DATE [i32]>,
+// an i32 of days since 1970-01-01 as Parquet DATE32.
 class TRawCodec {
 public:
     // The row layout of `fields`; an error names a column of another type.

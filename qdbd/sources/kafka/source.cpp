@@ -26,6 +26,15 @@ void DestroyBatch(TRowSet* rowSet) {
 
 } // namespace
 
+std::vector<TKafkaColumn> KafkaColumns(const std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>>& fields) {
+    std::vector<TKafkaColumn> columns;
+    columns.reserve(fields.size());
+    for (size_t field = 0; field < fields.size(); ++field) {
+        columns.push_back({.Name = fields[field].first, .Type = PrintTypeText(fields[field].second), .Field = field});
+    }
+    return columns;
+}
+
 TSchema KafkaSchema(NQumir::NAst::TTypeFactory& types, const std::vector<TKafkaColumn>& columns) {
     TSchema schema;
     schema.Columns.reserve(columns.size());
@@ -52,14 +61,20 @@ std::optional<std::string> TKafkaMessages::Pop() {
 
 TKafkaSource::TKafkaSource(
     std::string path,
-    std::vector<TKafkaColumn> columns,
+    const std::vector<TKafkaColumn>& columns,
+    const std::optional<std::unordered_set<std::string>>& restrictedColumns,
     std::shared_ptr<const TRawCodec> codec,
-    std::shared_ptr<TKafkaMessages> messages)
+    std::shared_ptr<TKafkaMessages> input)
     : Path_(std::move(path))
-    , Columns_(std::move(columns))
     , Codec_(std::move(codec))
-    , Messages_(std::move(messages))
-{}
+    , Input_(std::move(input))
+{
+    for (const auto& column : columns) {
+        if (!restrictedColumns || restrictedColumns->contains(column.Name)) {
+            Columns_.push_back(column);
+        }
+    }
+}
 
 TSchema TKafkaSource::Schema(NQumir::NAst::TTypeFactory& types) const {
     return KafkaSchema(types, Columns_);
@@ -81,7 +96,7 @@ bool TKafkaSource::Read(TRowSet& rowSet, IScanFilter* filter) {
     std::vector<std::string> values;
     size_t rows = 0;
     while (rows < BatchRows) {
-        auto value = Messages_->Pop();
+        auto value = Input_->Pop();
         if (!value) {
             break;
         }

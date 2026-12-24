@@ -44,6 +44,7 @@ using namespace NQdb::NRemote;
 namespace {
 
 // The file of `table`: <table>.parquet, or <table>.kafka when Kafka is on and that file exists.
+// Throws when both exist.
 std::string ResolveTablePath(const std::string& dataDir, std::string_view table)
 {
     if (table.ends_with(".parquet")) {
@@ -52,12 +53,17 @@ std::string ResolveTablePath(const std::string& dataDir, std::string_view table)
     const auto base = dataDir.empty()
         ? std::string(table)
         : dataDir + "/" + std::string(table);
+    const auto parquet = base + ".parquet";
 #ifdef QDB_ENABLE_KAFKA
-    if (auto kafka = base + std::string(NKafka::KafkaTableExtension); std::filesystem::exists(kafka)) {
+    const auto kafka = base + std::string(NKafka::KafkaTableExtension);
+    if (std::error_code error; std::filesystem::is_regular_file(kafka, error)) {
+        if (std::filesystem::is_regular_file(parquet, error)) {
+            throw NQumir::TError("ambiguous table: both " + kafka + " and " + parquet + " exist");
+        }
         return kafka;
     }
 #endif
-    return base + ".parquet";
+    return parquet;
 }
 
 std::optional<int> ParseNumber(std::string_view flag, const std::string& text, int min, int max)
@@ -94,7 +100,11 @@ void PrintUsage(std::ostream& out, const char* program)
         << "  --node-id n           id of this node (default 1)\n"
         << "  --leader-id n         id of the leader node (default 1)\n"
         << "  --node host:port:id   cluster node, repeat for every node; required, one entry must have this node's id\n"
+#ifdef QDB_ENABLE_KAFKA
+        << "  --data dir            directory with <table>.parquet and <table>.kafka files\n"
+#else
         << "  --data dir            directory with <table>.parquet files\n"
+#endif
         << "  --config path         engine config file\n"
         << "  --section:key=value   engine config override\n"
         << "                        --net:poller=name network poller, one of: " << AvailablePollers << " (default auto)\n"
@@ -240,13 +250,25 @@ int RunDaemon(const TDaemonOptions& options, const char* pollerName)
     }
     const auto& EngineSettings = options.Engine;
     const auto& dataDir = options.DataDir;
-    // Shared by planning and the compute actors' graphs.
+    // Opens the tables of planning and of the compute actors' graphs; Parquet files through one cache.
     auto tablesCache = std::make_shared<TTableCache>();
+    TTableResolver tableResolver = [tablesCache](const std::string& path) -> std::shared_ptr<const ITable> {
+#ifdef QDB_ENABLE_KAFKA
+        if (path.ends_with(NKafka::KafkaTableExtension)) {
+            auto table = NKafka::TKafkaTable::Load(path);
+            if (!table) {
+                throw table.error();
+            }
+            return *table;
+        }
+#endif
+        return tablesCache->Open(path);
+    };
     // What the node shares with its compute actors; declared before the actor system, so it outlives them.
     auto resources = std::make_shared<TRuntimeResources>();
     resources->Scheduler = EngineSettings.Scheduler.Scheduler;
     resources->Transport = EngineSettings.Scheduler.Transport;
-    resources->Tables = tablesCache;
+    resources->TableResolver = tableResolver;
     resources->PerfJit = EngineSettings.Scheduler.Jit.Perf;
     // Frees the graphs of finished queries off the actor thread; at most two wait for it.
     resources->GraphCleaner = std::make_shared<NScheduler::TGraphCleaner>(2);
@@ -259,22 +281,12 @@ int RunDaemon(const TDaemonOptions& options, const char* pollerName)
     // the cleaner frees the retired graphs, and resources->Workers joins its threads last. A failed
     // loop of the pool aborts the process and joins nothing.
     auto compilerFactory = [&]() {
-        auto tableFactory = [&dataDir, tablesCache](NQumir::NAst::TTypeFactory& types, std::string_view table)
+        auto tableFactory = [&dataDir, tableResolver](NQumir::NAst::TTypeFactory& types, std::string_view table)
             -> std::expected<NQdb::TOperatorPtr, NQumir::TError>
         {
-            const auto path = ResolveTablePath(dataDir, table);
-#ifdef QDB_ENABLE_KAFKA
-            if (path.ends_with(NKafka::KafkaTableExtension)) {
-                auto kafka = NKafka::TKafkaTable::Load(path);
-                if (!kafka) {
-                    return std::unexpected(NQumir::TError(
-                        "cannot open table '" + std::string(table) + "': " + kafka.error().what()));
-                }
-                return NQumir::MakeIntrusive<TSourceOperator>(types, std::move(*kafka), path);
-            }
-#endif
             try {
-                return NQumir::MakeIntrusive<TSourceOperator>(types, tablesCache->Open(path), path);
+                const auto path = ResolveTablePath(dataDir, table);
+                return NQumir::MakeIntrusive<TSourceOperator>(types, tableResolver(path), path);
             } catch (const std::exception& e) {
                 return std::unexpected(NQumir::TError(
                     "cannot open table '" + std::string(table) + "': " + e.what()));

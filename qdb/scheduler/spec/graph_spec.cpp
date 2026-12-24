@@ -101,7 +101,7 @@ const std::shared_ptr<const ITable>& ResolveTable(TNodeTaskContext& context, con
 {
     auto& table = context.Tables[path];
     if (!table) {
-        table = context.TableCache ? context.TableCache->Open(path) : std::make_shared<TParquetFile>(path);
+        table = context.TableResolver ? context.TableResolver(path) : std::make_shared<TParquetFile>(path);
     }
     return table;
 }
@@ -709,10 +709,10 @@ TGraphSpec DeserializeGraphSpec(std::string_view bytes)
 
 std::unique_ptr<TTaskGraph> MaterializeGraph(
     const TGraphSpec& spec, ISink* sink, std::vector<std::shared_ptr<TKernelSlot>> slots,
-    std::shared_ptr<IRuntimeFilterBindingFactory> filterBindings, std::shared_ptr<TTableCache> tableCache)
+    std::shared_ptr<IRuntimeFilterBindingFactory> filterBindings, TTableResolver tableResolver)
 {
     auto graph = std::make_unique<TTaskGraph>();
-    TNodeTaskContext context{.Slots = std::move(slots), .TableCache = std::move(tableCache), .Sink = sink};
+    TNodeTaskContext context{.Slots = std::move(slots), .TableResolver = std::move(tableResolver), .Sink = sink};
     std::shared_ptr<TKernelSlot> filterKernel;
     if (spec.RuntimeFilterKernel) {
         filterKernel = SlotAt(context, *spec.RuntimeFilterKernel);

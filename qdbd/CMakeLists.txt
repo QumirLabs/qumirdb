@@ -20,7 +20,6 @@ if(QDB_ENABLE_KAFKA)
         sources/kafka/source.cpp
         sources/kafka/table.cpp
     )
-    target_compile_definitions(qumirdb_remote PRIVATE QDB_ENABLE_KAFKA)
 endif()
 target_compile_features(qumirdb_remote PUBLIC cxx_std_23)
 target_link_libraries(qumirdb_remote PUBLIC

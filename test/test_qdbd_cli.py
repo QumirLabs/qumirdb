@@ -240,20 +240,26 @@ class TestQdbdCli(unittest.TestCase):
             self.assertIn("256", body)
 
     @unittest.skipUnless(KAFKA, "qdbd is built without Kafka")
-    def test_kafka_table_is_planned_but_not_scanned(self):
+    def test_kafka_table_is_planned_and_its_scan_fails(self):
+        kafka = ("[kafka]\nbrokers = 127.0.0.1:9092\ntopic = events\ncodec = raw\n"
+                 "schema = <struct (ts i64) (user i64) (amount i64)>\n")
         with tempfile.TemporaryDirectory() as tmp:
-            with open(os.path.join(tmp, "events.kafka"), "w") as f:
-                f.write("[kafka]\nbrokers = 127.0.0.1:9092\ntopic = events\ncodec = raw\n"
-                        "schema = <struct (ts i64) (user i64) (amount i64)>\n")
+            for name in ("events", "both"):
+                with open(os.path.join(tmp, f"{name}.kafka"), "w") as f:
+                    f.write(kafka)
+            shutil.copyfile(os.path.join(TABLES, "decimals.parquet"), os.path.join(tmp, "both.parquet"))
             with cluster(1, "--data", tmp) as (ports, nodes):
                 for sql in ("EXPLAIN SELECT user, SUM(amount) FROM events GROUP BY user",
                             "EXPLAIN SELECT COUNT(*) FROM HOP(events, ts, 10, 60)"):
                     status, body = query(ports[1], sql)
                     self.assertEqual(status, 200, body)
                     self.assertIn("events.kafka", body)
+                status, body = query(ports[1], "SELECT COUNT(*) FROM both")
+                self.assertEqual(status, 400, body)
+                self.assertIn("ambiguous table: both", body)
                 status, body = query(ports[1], "SELECT user, SUM(amount) FROM events GROUP BY user")
                 self.assertEqual(status, 400, body)
-                self.assertIn("scans of Kafka table", body)
+                self.assertIn("cannot scan Kafka table", body)
                 self.assertIsNone(nodes[0].proc.poll(), f"the node exited: {nodes[0]}")
 
     def test_unavailable_poller_lists_the_available_ones(self):

@@ -20,8 +20,8 @@ namespace NKafka {
 // The extension of a Kafka table file in a data directory.
 inline constexpr std::string_view KafkaTableExtension = ".kafka";
 
-// A topic as a table. Its ini file names the brokers, the topic, the codec of the message
-// values and the schema in [kafka].
+// A topic as a table: the metadata of its ini file, which names the brokers, the topic, the
+// codec of the message values and the schema in [kafka]. Each scan has an input of its own.
 class TKafkaTable final : public ITable {
 public:
     // Reads the table file at `path`; an error names the file and the key or column at fault.
@@ -29,9 +29,8 @@ public:
 
     const std::string& Brokers() const;
     const std::string& Topic() const;
-    // The input of the table's scans.
-    const std::shared_ptr<TKafkaMessages>& Messages() const;
 
+    // Fails, naming the table: nothing reads the topic yet.
     std::unique_ptr<ISource> MakeSource(
         std::optional<std::vector<int>> rowGroups,
         std::optional<std::unordered_set<std::string>> restrictedColumns,
@@ -64,7 +63,6 @@ private:
     const std::string Topic_;
     const std::vector<TKafkaColumn> Columns_;
     const std::shared_ptr<const TRawCodec> Codec_;
-    const std::shared_ptr<TKafkaMessages> Messages_;
 };
 
 } // namespace NKafka
