@@ -21,24 +21,24 @@ using namespace NQumir::NAst::NLiterals;
 namespace {
 
 template <class T>
-const T* Find(const IOperator* op) {
-    if (auto* found = dynamic_cast<const T*>(op)) {
-        return found;
+TMaybeOp<T> Find(const TOperatorPtr& op) {
+    if (auto maybeFound = TMaybeOp<T>(op)) {
+        return maybeFound;
     }
     for (const auto& child : op->Inputs()) {
-        if (auto* found = Find<T>(child.Get())) {
-            return found;
+        if (auto maybeFound = Find<T>(child)) {
+            return maybeFound;
         }
     }
-    return nullptr;
+    return TMaybeOp<T>(nullptr);
 }
 
-void CollectAggregates(const IOperator* op, std::vector<const TAggregateOperator*>& out) {
-    if (auto* aggregate = dynamic_cast<const TAggregateOperator*>(op)) {
-        out.push_back(aggregate);
+void CollectAggregates(const TOperatorPtr& op, std::vector<TMaybeOp<TAggregateOperator>>& out) {
+    if (auto maybeAggregate = TMaybeOp<TAggregateOperator>(op)) {
+        out.push_back(maybeAggregate);
     }
     for (const auto& child : op->Inputs()) {
-        CollectAggregates(child.Get(), out);
+        CollectAggregates(child, out);
     }
 }
 
@@ -75,8 +75,9 @@ TEST(HopPlan, Structure) {
     auto plan = TryBuildSqlPlan("SELECT x FROM HOP(t, ts, 5, 10, 2) AS h", tables);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
 
-    auto* hop = Find<THopOperator>(plan->Get());
-    ASSERT_NE(hop, nullptr);
+    auto maybeHop = Find<THopOperator>(*plan);
+    ASSERT_TRUE(maybeHop);
+    auto hop = maybeHop.Cast();
     EXPECT_EQ(hop->Slide(), 5u);
     EXPECT_EQ(hop->Size(), 10u);
     EXPECT_EQ(hop->Offset(), std::optional<uint64_t>(2));
@@ -91,7 +92,7 @@ TEST(HopPlan, OverSubquery) {
 
     auto plan = TryBuildSqlPlan("SELECT x FROM HOP((SELECT ts, x FROM t), ts, 5, 10)", tables);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
-    EXPECT_NE(Find<THopOperator>(plan->Get()), nullptr);
+    EXPECT_TRUE(Find<THopOperator>(*plan));
 }
 
 TEST(HopPlan, TableNamedHop) {
@@ -100,7 +101,7 @@ TEST(HopPlan, TableNamedHop) {
 
     auto plan = TryBuildSqlPlan("SELECT x FROM hop", tables);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
-    EXPECT_EQ(Find<THopOperator>(plan->Get()), nullptr);
+    EXPECT_FALSE(Find<THopOperator>(*plan));
 }
 
 TEST(HopPlan, Errors) {
@@ -121,8 +122,9 @@ TEST(HopPlan, PredicateOnInputColumnsGoesBelowHop) {
     auto plan = TryBuildSqlPlan("SELECT x FROM HOP(t, ts, 5, 10) WHERE x > 1", tables);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
     // SQL cannot name the window columns, so a predicate on one is added by hand.
-    auto* filter = const_cast<TFilterOperator*>(Find<TFilterOperator>(plan->Get()));
-    ASSERT_NE(filter, nullptr);
+    auto maybeFilter = Find<TFilterOperator>(*plan);
+    ASSERT_TRUE(maybeFilter);
+    auto filter = maybeFilter.Cast();
     const std::string windowStart(THopOperator::WindowStartColumn);
     filter->MutablePredicate() = NQumir::MakeIntrusive<NQumir::NAst::TBinaryExpr>(
         NQumir::TLocation{}, "&&"_op, filter->Predicate(),
@@ -132,13 +134,15 @@ TEST(HopPlan, PredicateOnInputColumnsGoesBelowHop) {
             NQumir::MakeIntrusive<NQumir::NAst::TNumberExpr>(NQumir::TLocation{}, int64_t{3}, TestTypes())));
     ApplyPlanPasses(TestTypes(), *plan, {.Annotation = TestAnnotation()});
 
-    auto* above = Find<TFilterOperator>(plan->Get());
-    ASSERT_NE(above, nullptr);
-    ASSERT_NE(dynamic_cast<const THopOperator*>(above->Input().Get()), nullptr);
+    auto maybeAbove = Find<TFilterOperator>(*plan);
+    ASSERT_TRUE(maybeAbove);
+    auto above = maybeAbove.Cast();
     EXPECT_EQ(FindUnboundVars(above->Predicate()), std::unordered_set<std::string>{windowStart});
-    auto* below = dynamic_cast<const TFilterOperator*>(Find<THopOperator>(plan->Get())->Input().Get());
-    ASSERT_NE(below, nullptr);
-    EXPECT_EQ(below->ComputeReferencedColumns(), std::unordered_set<std::string>{"t.x"});
+    auto maybeHop = TMaybeOp<THopOperator>(above->Input());
+    ASSERT_TRUE(maybeHop);
+    auto maybeBelow = TMaybeOp<TFilterOperator>(maybeHop.Cast()->Input());
+    ASSERT_TRUE(maybeBelow);
+    EXPECT_EQ(maybeBelow.Cast()->ComputeReferencedColumns(), std::unordered_set<std::string>{"t.x"});
 }
 
 TEST(HopPlan, PruningKeepsTheTimeColumn) {
@@ -147,7 +151,9 @@ TEST(HopPlan, PruningKeepsTheTimeColumn) {
 
     auto plan = OptimizedPlan("SELECT y FROM HOP(t, ts, 5, 10)", tables);
     ASSERT_NE(plan, nullptr);
-    EXPECT_EQ(ColumnNames(*Find<TSourceOperator>(plan.Get())), (std::vector<std::string>{"ts", "y"}));
+    auto maybeSource = Find<TSourceOperator>(plan);
+    ASSERT_TRUE(maybeSource);
+    EXPECT_EQ(ColumnNames(*maybeSource.Cast()), (std::vector<std::string>{"ts", "y"}));
 }
 
 TEST(HopPlan, RowEstimate) {
@@ -157,7 +163,9 @@ TEST(HopPlan, RowEstimate) {
     // A row lies in size / slide = 2.5 windows on average.
     auto plan = OptimizedPlan("SELECT x FROM HOP(t, ts, 4, 10)", tables);
     ASSERT_NE(plan, nullptr);
-    auto* hop = Find<THopOperator>(plan.Get());
+    auto maybeHop = Find<THopOperator>(plan);
+    ASSERT_TRUE(maybeHop);
+    auto hop = maybeHop.Cast();
     ASSERT_NE(hop->Stats_, nullptr);
     EXPECT_EQ(hop->Stats_->RowCount, 2500u);
 }
@@ -168,9 +176,10 @@ TEST(HopPlan, AggregateGroupsByWindowStart) {
 
     auto plan = OptimizedPlan("SELECT x, count(*) AS c FROM HOP(t, ts, 5, 10) GROUP BY x", tables);
     ASSERT_NE(plan, nullptr);
-    auto* aggregate = Find<TAggregateOperator>(plan.Get());
-    ASSERT_NE(aggregate, nullptr);
-    EXPECT_EQ(aggregate->GroupKeys(), (std::vector<std::string>{std::string(THopOperator::WindowStartColumn), "t.x"}));
+    auto maybeAggregate = Find<TAggregateOperator>(plan);
+    ASSERT_TRUE(maybeAggregate);
+    EXPECT_EQ(maybeAggregate.Cast()->GroupKeys(),
+        (std::vector<std::string>{std::string(THopOperator::WindowStartColumn), "t.x"}));
     // The query output is unchanged: the window columns have no SQL name.
     EXPECT_EQ(ColumnNames(*plan), (std::vector<std::string>{"x", "c"}));
 }
@@ -188,10 +197,11 @@ TEST(HopPlan, AggregateWithoutGroupByGivesRowPerWindow) {
     }) {
         auto plan = OptimizedPlan(sql, tables);
         ASSERT_NE(plan, nullptr);
-        std::vector<const TAggregateOperator*> aggregates;
-        CollectAggregates(plan.Get(), aggregates);
+        std::vector<TMaybeOp<TAggregateOperator>> aggregates;
+        CollectAggregates(plan, aggregates);
         ASSERT_FALSE(aggregates.empty()) << sql;
-        for (const auto* aggregate : aggregates) {
+        for (const auto& maybeAggregate : aggregates) {
+            auto aggregate = maybeAggregate.Cast();
             EXPECT_FALSE(aggregate->IsGlobal()) << sql;
             ASSERT_FALSE(aggregate->GroupKeys().empty()) << sql;
             EXPECT_EQ(aggregate->GroupKeys().front(), THopOperator::WindowStartColumn) << sql;
@@ -212,12 +222,12 @@ TEST(HopPlan, JoinWithHopOnOneSide) {
     }) {
         auto plan = OptimizedPlan(sql, tables);
         ASSERT_NE(plan, nullptr);
-        auto* join = Find<TJoinOperator>(plan.Get());
-        ASSERT_NE(join, nullptr);
-        EXPECT_EQ(join->Keys().size(), 1u) << sql;
-        auto* aggregate = Find<TAggregateOperator>(plan.Get());
-        ASSERT_NE(aggregate, nullptr);
-        EXPECT_EQ(aggregate->GroupKeys().front(), THopOperator::WindowStartColumn) << sql;
+        auto maybeJoin = Find<TJoinOperator>(plan);
+        ASSERT_TRUE(maybeJoin) << sql;
+        EXPECT_EQ(maybeJoin.Cast()->Keys().size(), 1u) << sql;
+        auto maybeAggregate = Find<TAggregateOperator>(plan);
+        ASSERT_TRUE(maybeAggregate) << sql;
+        EXPECT_EQ(maybeAggregate.Cast()->GroupKeys().front(), THopOperator::WindowStartColumn) << sql;
     }
 }
 
@@ -229,11 +239,13 @@ TEST(HopPlan, RuntimeFilterReachesTheScanBelowHop) {
     auto plan = TryBuildSqlPlan("SELECT d.v FROM HOP(f, ts, 5, 10) h JOIN d ON h.k = d.k WHERE d.v = 1", tables);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
     ApplyPlanPasses(TestTypes(), *plan, {.EnableCbo = false, .ForceRuntimeFilters = true, .Annotation = TestAnnotation()});
-    auto* hop = Find<THopOperator>(plan->Get());
-    ASSERT_NE(hop, nullptr);
+    auto maybeHop = Find<THopOperator>(*plan);
+    ASSERT_TRUE(maybeHop);
+    auto hop = maybeHop.Cast();
     EXPECT_TRUE(hop->RuntimeFilterUses.empty());
-    auto* scan = Find<TSourceOperator>(hop);
-    ASSERT_NE(scan, nullptr);
+    auto maybeScan = Find<TSourceOperator>(hop);
+    ASSERT_TRUE(maybeScan);
+    auto scan = maybeScan.Cast();
     ASSERT_EQ(scan->RuntimeFilterUses.size(), 1u);
     EXPECT_EQ(scan->RuntimeFilterUses.front().ProbeKeys, std::vector<std::string>{"f.k"});
 }
