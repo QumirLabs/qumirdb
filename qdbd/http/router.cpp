@@ -90,7 +90,7 @@ struct TRouter final : public IRouter {
                 co_return co_await SendText(response, part.Response.error().ToString(), "text/plain; charset=utf-8",
                     part.Unavailable ? 503 : 400);
             }
-            co_return co_await SendAnswer(response, query, std::move(part));
+            co_return co_await SendAnswer(response, query, std::move(part), request.Version() != "HTTP/1.0");
         }
 
         co_await SendText(response, "Not Found", "text/plain; charset=utf-8", 404);
@@ -110,16 +110,21 @@ struct TRouter final : public IRouter {
     // Writes each part of the answer as a chunk as soon as it comes. The row count and the
     // execution time are known at the end only: they are trailers. An error after the headers
     // ends the body without the last chunk, so the client sees an incomplete transfer.
-    TFuture<void> SendAnswer(TResponse& response, TActorId query, TExecuteQueryResponse part) {
+    // HTTP/1.0 has no chunks (RFC 9112, section 6.1): its body ends with the connection.
+    TFuture<void> SendAnswer(TResponse& response, TActorId query, TExecuteQueryResponse part, bool chunked) {
         response.SetStatus(200);
         response.SetHeader("Access-Control-Allow-Origin", "*");
         response.SetHeader("Content-Type", "text/plain; charset=utf-8");
-        response.SetHeader("Transfer-Encoding", "chunked");
+        if (chunked) {
+            response.SetHeader("Transfer-Encoding", "chunked");
+        }
         if (part.Timing) {
             response.SetHeader("X-Qdb-Planning-Seconds", std::to_string(part.Timing->Planning));
             response.SetHeader("X-Qdb-KernelBuild-Seconds", std::to_string(part.Timing->KernelBuild));
             response.SetHeader("X-Qdb-JitLLVM-Seconds", std::to_string(part.Timing->JitLLVM));
-            response.SetHeader("Trailer", "X-Qdb-Rows, X-Qdb-Execute-Seconds");
+            if (chunked) {
+                response.SetHeader("Trailer", "X-Qdb-Rows, X-Qdb-Execute-Seconds");
+            }
         }
         bool clientReads = true;
         while (part.More) {
@@ -143,7 +148,7 @@ struct TRouter final : public IRouter {
             co_await WriteChunk(response, part.Response.error().ToString());
             co_return;
         }
-        if (co_await WriteChunk(response, *part.Response)) {
+        if (co_await WriteChunk(response, *part.Response) && chunked) {
             TResponseHeaders trailers;
             if (part.Timing) {
                 trailers["X-Qdb-Rows"] = std::to_string(part.Timing->Rows);
@@ -157,10 +162,7 @@ struct TRouter final : public IRouter {
     static TFuture<bool> WriteChunk(TResponse& response, const std::string& text) {
         try {
             co_await response.SendHeaders();
-            // A chunk of zero length would end the body.
-            if (!text.empty()) {
-                co_await response.WriteBodyChunk(text.data(), text.size());
-            }
+            co_await response.WriteBodyChunk(text.data(), text.size());
         } catch (const std::exception&) {
             co_return false;
         }

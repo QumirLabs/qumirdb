@@ -2412,31 +2412,36 @@ private:
 
 // Each part is a chunk, written before the next comes and then confirmed. The compile times
 // are headers, the row count and the execution time trailers. An error after the headers
-// ends the body with its text and no last chunk, and the connection closes.
+// ends the body with its text and no last chunk, and the connection closes. HTTP/1.0 gets
+// the parts as they are, and its body ends with the connection.
 TEST(DistributedHttp, AnswerPartsAreChunksAndALateErrorAbortsTheBody) {
-    const std::string headers =
+    const std::string status =
         "HTTP/1.1 200 OK\r\n"
         "Access-Control-Allow-Origin: *\r\n"
-        "Content-Type: text/plain; charset=utf-8\r\n"
-        "Trailer: X-Qdb-Rows, X-Qdb-Execute-Seconds\r\n"
-        "Transfer-Encoding: chunked\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n";
+    const std::string compileTimes =
         "X-Qdb-JitLLVM-Seconds: 0.300000\r\n"
         "X-Qdb-KernelBuild-Seconds: 0.200000\r\n"
         "X-Qdb-Planning-Seconds: 0.100000\r\n"
-        "\r\n"
+        "\r\n";
+    const std::string headers = status +
+        "Trailer: X-Qdb-Rows, X-Qdb-Execute-Seconds\r\n"
+        "Transfer-Encoding: chunked\r\n" + compileTimes +
         "4\r\nx\n1\n\r\n";
     const auto error = NQumir::TError("query failed").ToString();
     std::array<char, 16> size{};
     const auto sizeEnd = std::to_chars(size.data(), size.data() + size.size(), error.size(), 16).ptr;
-    for (const bool failLate : {false, true}) {
-        SCOPED_TRACE(failLate ? "late error" : "rows");
+    const std::array<std::pair<bool, bool>, 4> cases{{{false, false}, {false, true}, {true, false}, {true, true}}};
+    for (const auto& [http10, failLate] : cases) {
+        SCOPED_TRACE(std::string(http10 ? "HTTP/1.0, " : "HTTP/1.1, ") + (failLate ? "late error" : "rows"));
         // Declared before the cluster: it goes once the loops are joined.
         NNet::TFuture<void> serving;
         TTestCluster cluster;
         std::vector<uint64_t> confirms;
         const auto gateway = cluster.Follower.Register(std::make_unique<TPartsProbe>(failLate, confirms));
         auto router = NHttp::CreateRouter(&cluster.Follower.Runtime(), gateway);
-        NNet::TRequest request("POST /api/run HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+        NNet::TRequest request(std::string("POST /api/run ") + (http10 ? "HTTP/1.0" : "HTTP/1.1")
+                + "\r\nContent-Length: 0\r\n\r\n",
             [](char*, size_t) -> NNet::TFuture<ssize_t> { co_return 0; });
         std::string output;
         NNet::TResponse response([&](const void* data, size_t size) -> NNet::TFuture<ssize_t> {
@@ -2454,12 +2459,16 @@ TEST(DistributedHttp, AnswerPartsAreChunksAndALateErrorAbortsTheBody) {
         ASSERT_TRUE(handled);
         ASSERT_FALSE(failure);
         EXPECT_EQ(confirms, std::vector<uint64_t>{1});
-        if (failLate) {
+        if (http10) {
+            EXPECT_EQ(output, status + compileTimes + "x\n1\n" + (failLate ? error : "2\n"));
+            EXPECT_TRUE(request.RequireConnectionClose());
+        } else if (failLate) {
             EXPECT_EQ(output, headers + std::string(size.data(), sizeEnd) + "\r\n" + error + "\r\n");
         } else {
             EXPECT_EQ(output, headers + "2\r\n2\n\r\n0\r\nX-Qdb-Execute-Seconds: 0.500000\r\nX-Qdb-Rows: 2\r\n\r\n");
         }
-        EXPECT_EQ(response.IsClosed(), failLate);
+        // An unended chunked body closes the connection.
+        EXPECT_EQ(response.IsComplete(), http10 || !failLate);
     }
 }
 
@@ -5519,7 +5528,7 @@ TEST(DistributedScheduler, QueryActorStreamsTheAnswerAsItsClientReads) {
     EXPECT_EQ(body.Data, RunLocally(StreamedSql, cluster.Settings));
     EXPECT_TRUE(body.Trailers.starts_with("X-Qdb-Execute-Seconds: "));
     EXPECT_TRUE(body.Trailers.ends_with("\r\nX-Qdb-Rows: 65536\r\n\r\n"));
-    EXPECT_FALSE(run.Response.IsClosed());
+    EXPECT_TRUE(run.Response.IsComplete());
     run.ExpectStopped(cluster);
 }
 
@@ -5554,7 +5563,7 @@ TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUpMidStream
     ASSERT_FALSE(run.Failure);
     EXPECT_TRUE(std::ranges::contains(run.Log, std::string("Query: cancelled")));
     EXPECT_FALSE(DecodeChunked(run.Output).Ended);
-    EXPECT_TRUE(run.Response.IsClosed());
+    EXPECT_FALSE(run.Response.IsComplete());
     run.ExpectStopped(cluster);
 }
 
