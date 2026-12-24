@@ -330,7 +330,32 @@ public:
         std::shared_ptr<TKernelSlot> Slot;
     };
 
+    // The entries of a HOP program, which a HOP task calls for what a view of its
+    // batch cannot share.
+    struct THopDispatch {
+        void FillWindowStart(char* out, int64_t rows, uint64_t start) const;
+        // Returns the number of rows that are selected and have a time. Only when
+        // that drops some rows and keeps others, `output` becomes a kernel-owned
+        // rowset of the kept ones, without Selection; otherwise it is untouched.
+        int64_t Compact(TRowSet* input, TRowSet* output) const;
+        void RebaseStringOffsets(const void* offsets, int64_t width, int64_t rows, char* out) const;
+
+        explicit operator bool() const
+        {
+            return Slot != nullptr;
+        }
+
+        std::shared_ptr<TKernelSlot> Slot;
+        // Index of the kernel in the sink (0 without a sink).
+        uint32_t Kernel = 0;
+    };
+
     std::shared_ptr<TKernelSlot> CompileInstrumentation();
+
+    // Compiles the HOP program of rows of `inputType` whose time is column
+    // `timeColumn`, an integer or a DATE. Raises TError on another time type or
+    // on a column the row-id materializer cannot gather.
+    THopDispatch CompileHop(const NQumir::NAst::TStructType& inputType, int32_t timeColumn);
 
     // Compiles a pipeline kernel (kernel/state/pipeline.oz): the steps in order,
     // then the sink when not null. A filter step writes the selection of its
@@ -473,6 +498,9 @@ TKernelCompiler::TAggregateHashDispatch BindAggregateHash(
     std::vector<int64_t> keyColumns);
 
 TKernelCompiler::TWindowRangeDispatch BindWindowRange(
+    std::shared_ptr<TKernelSlot> slot);
+
+TKernelCompiler::THopDispatch BindHop(
     std::shared_ptr<TKernelSlot> slot);
 
 } // namespace NQdb

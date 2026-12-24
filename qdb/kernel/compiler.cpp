@@ -288,7 +288,7 @@ constexpr const char* CacheSchemaVersion = "v1";
 // and leaves its size in BloomWords.
 // sort_string_rowids sorts by 7-byte chunk keys, the first chunk first; the prefix pairs and their
 // merge tie-break go, and sr_sort_compare starts past the bytes known equal.
-constexpr const char* KernelLibVersion = "108";
+constexpr const char* KernelLibVersion = "109";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -2496,6 +2496,135 @@ int64_t TKernelCompiler::TWindowRangeDispatch::Gather(
 {
     using TFn = int64_t(*)(TRowSet*, int64_t*, int64_t, int64_t, TRowSet*);
     return Slot->Call<TFn>(4, store, rowIds, start, limit, output);
+}
+
+namespace {
+
+// hop_compact gathers through the row-id materializer of the sort, so a compacted
+// batch has the layout of a sorted one.
+NQumir::NAst::TExprPtr BuildHopProgramAst(
+    NKernel::TQueryModules& modules,
+    const NQumir::NAst::TStructType& inputType,
+    int32_t timeColumn,
+    const NQumir::NAst::TTypePtr& timeType)
+{
+    using namespace NQumir::NAst;
+    using namespace NQumir::NAst::NLiterals;
+    namespace Oz = NKernel::NOz;
+    auto& types = modules.Types();
+
+    auto i64Type = types.MakeInteger();
+    auto ptrI8Type = Ptr(types, types.MakeInteger(TIntegerType::I8));
+    auto ptrI64Type = Ptr(types, i64Type);
+    auto rowSetType = QumirDbNamedType(types, "TRowSet");
+
+    std::vector<TExprPtr> program;
+    AppendKernelLibrary(modules, program, "sort", "radix.oz", "BuildHopProgramAst");
+    AppendKernelLibrary(modules, program, "sort", "sort_rowids.oz", "BuildHopProgramAst", true);
+    AddSortMaterializeLibrary(modules, program, "BuildHopProgramAst");
+    AppendKernelLibrary(modules, program, ".", "hop.oz", "BuildHopProgramAst", true);
+    program.push_back(BuildSortMaterializeWrapperAst(types, inputType, "hop_gather"));
+
+    Oz::TFunBuilder fill("hop_window_start");
+    fill
+        .Param("out", ptrI8Type)
+        .Param("rows", i64Type)
+        .Param("start", i64Type)
+        .Return(types.Make<TVoidType>())
+        .Stmt(Oz::Call("hop_fill_window_start", {
+            Oz::Cast(Oz::Ident("out"), Ptr(types, timeType)),
+            Oz::Ident("rows"),
+            Oz::Ident("start"),
+        }));
+    program.push_back(std::move(fill).Build());
+
+    // Gathers only a batch that loses some rows and keeps others: the host
+    // passes a dense batch on as it is and drops an empty one.
+    auto partial = Oz::Bin("&&"_op,
+        Oz::Bin(">"_op, Oz::Ident("kept"), Int64Literal(types, 0)),
+        Oz::Bin("<"_op, Oz::Ident("kept"), Oz::Ident("rows")));
+    Oz::TFunBuilder compact("hop_compact");
+    compact
+        .Param("input", Ptr(types, rowSetType))
+        .Param("out", types.MakeReference(rowSetType))
+        .Return(i64Type)
+        .Var("rows", i64Type)
+        .Assign("rows", Oz::Field(Oz::Index("input", Int64Literal(types, 0)), "RowCount"))
+        .Var("row_ids", ptrI64Type)
+        .Assign("row_ids", Oz::Cast(
+            Oz::Call("qdb_alloc", {Oz::Mul(Oz::Ident("rows"), Int64Literal(types, 8))}), ptrI64Type))
+        .Var("kept", i64Type)
+        .Assign("kept", Oz::Call("hop_select_rows", {
+            Oz::Ident("input"),
+            Int64Literal(types, timeColumn),
+            Oz::Ident("row_ids"),
+        }))
+        .Stmt(Oz::If(std::move(partial), Oz::Block({
+            Oz::Assign("kept", Oz::Call("hop_gather", {
+                Oz::Ident("input"),
+                Oz::Ident("row_ids"),
+                Int64Literal(types, 0),
+                Oz::Ident("kept"),
+                Oz::Ident("out"),
+            })),
+        })))
+        .Stmt(Oz::Call("qdb_free", {Oz::Cast(Oz::Ident("row_ids"), ptrI8Type)}))
+        .Stmt(Oz::Return(Oz::Ident("kept")));
+    program.push_back(std::move(compact).Build());
+    return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(program));
+}
+
+} // namespace
+
+TKernelCompiler::THopDispatch TKernelCompiler::CompileHop(
+    const NQumir::NAst::TStructType& inputType, int32_t timeColumn)
+{
+    using namespace NQumir::NAst;
+    auto& types = *Types_;
+    if (timeColumn < 0 || static_cast<size_t>(timeColumn) >= inputType.Fields.size()) {
+        throw std::logic_error("CompileHop: no time column " + std::to_string(timeColumn));
+    }
+    const auto& timeType = inputType.Fields[timeColumn].second;
+    auto coreType = SortCoreType(types, timeType);
+    if (!coreType || !MaybeIntegerType(coreType)) {
+        throw NQumir::TError("hop: the time column must be an integer or a DATE, not " + SqlTypeName(timeType));
+    }
+
+    auto program = BuildHopProgramAst(*Annotation_.Modules, inputType, timeColumn, coreType);
+    PrintKernelAst(Diagnostics_, "hop", program);
+    // In THopDispatch order.
+    auto kernel = EmitKernel(
+        "hop", {"hop_window_start", "hop_compact", "hop_rebase_string_offsets"}, std::move(program));
+    FinishKernelDiagnostics(Diagnostics_);
+
+    auto dispatch = BindHop(kernel.Slot);
+    dispatch.Kernel = kernel.Index;
+    return dispatch;
+}
+
+TKernelCompiler::THopDispatch BindHop(std::shared_ptr<TKernelSlot> slot)
+{
+    return {.Slot = std::move(slot)};
+}
+
+void TKernelCompiler::THopDispatch::FillWindowStart(char* out, int64_t rows, uint64_t start) const
+{
+    using TFn = void(*)(char*, int64_t, int64_t);
+    // The kernel truncates the word to the time type, so a u64 start passes as its bits.
+    Slot->Call<TFn>(0, out, rows, static_cast<int64_t>(start));
+}
+
+int64_t TKernelCompiler::THopDispatch::Compact(TRowSet* input, TRowSet* output) const
+{
+    using TFn = int64_t(*)(TRowSet*, TRowSet*);
+    return Slot->Call<TFn>(1, input, output);
+}
+
+void TKernelCompiler::THopDispatch::RebaseStringOffsets(
+    const void* offsets, int64_t width, int64_t rows, char* out) const
+{
+    using TFn = void(*)(const void*, int64_t, int64_t, char*);
+    Slot->Call<TFn>(2, offsets, width, rows, out);
 }
 
 TGeneratedKernel TKernelCompiler::CompileSumRuns(const NKernel::TOperatorKernelSpec& spec)
