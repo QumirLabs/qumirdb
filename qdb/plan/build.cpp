@@ -1091,19 +1091,20 @@ std::expected<TRelation, TError> BuildTableRef(
 // A HOP row is repeated once per window, so the number of windows per row is bounded.
 constexpr uint64_t MaxHopWindowsPerRow = 1000;
 
-bool ContainsHop(const TOperatorPtr& plan) {
-    return Windowing(plan) != EWindowing::None;
+// Support over streams and HOP windows grows step by step; the rest is refused
+// (wiki HOP-windows).
+TError NotSupportedOver(std::string_view construct, EWindowing windowing) {
+    const auto* over = windowing == EWindowing::Stream ? "a stream" : "HOP";
+    return TError(std::string(construct) + " over " + over + " is not supported");
 }
 
-// Support over HOP windows grows step by step; the rest is refused (wiki HOP-windows).
-TError NotSupportedOverHop(std::string_view construct) {
-    return TError(std::string(construct) + " over HOP is not supported");
-}
-
-// The relation of an expression subquery, which may not read HOP yet.
+// The relation of an expression subquery, which may not read a stream or HOP yet.
 std::expected<TRelation, TError> SubqueryRelation(std::expected<TRelation, TError> relation) {
-    if (relation && ContainsHop(relation->Plan)) {
-        return std::unexpected(NotSupportedOverHop("a subquery"));
+    if (!relation) {
+        return relation;
+    }
+    if (const auto windowing = Windowing(relation->Plan); windowing != EWindowing::None) {
+        return std::unexpected(NotSupportedOver("a subquery", windowing));
     }
     return relation;
 }
@@ -1132,8 +1133,10 @@ std::expected<TRelation, TError> BuildHop(
     if (!input) {
         return input;
     }
-    if (ContainsHop(input->Plan)) {
-        return std::unexpected(NotSupportedOverHop("HOP"));
+    if (const auto windowing = Windowing(input->Plan);
+        windowing != EWindowing::None && windowing != EWindowing::Stream)
+    {
+        return std::unexpected(NotSupportedOver("HOP", windowing));
     }
 
     const auto timeName = TableName(hop.TimeColumn);
@@ -3472,8 +3475,8 @@ std::expected<TRelation, TError> BuildSelect(
         if (windows.Empty()) {
             return n;
         }
-        if (ContainsHop(n.Plan)) {
-            return std::unexpected(NotSupportedOverHop("a window function"));
+        if (const auto windowing = Windowing(n.Plan); windowing != EWindowing::None) {
+            return std::unexpected(NotSupportedOver("a window function", windowing));
         }
         auto windowed = windows.Build(types, n.Plan);
         if (!windowed) {
@@ -3572,8 +3575,8 @@ std::expected<TRelation, TError> BuildSelect(
         if (!distinct) {
             return projected;
         }
-        if (ContainsHop(n.Plan)) {
-            return std::unexpected(NotSupportedOverHop("SELECT DISTINCT"));
+        if (const auto windowing = Windowing(n.Plan); windowing != EWindowing::None) {
+            return std::unexpected(NotSupportedOver("SELECT DISTINCT", windowing));
         }
         const auto columns = ColumnNames(projected->Plan);
         return ApplyDistinct(types, std::move(*projected), columns, context);
@@ -3605,10 +3608,10 @@ std::expected<TRelation, TError> BuildSelect(
     // groups its groups yet.
     const auto windowing = Windowing(node.Plan);
     if (windowing == EWindowing::Aggregated) {
-        return std::unexpected(NotSupportedOverHop("an aggregate over an aggregate"));
+        return std::unexpected(NotSupportedOver("an aggregate over an aggregate", windowing));
     }
     if (windowing == EWindowing::Windowed && multiSet) {
-        return std::unexpected(NotSupportedOverHop("GROUPING SETS, ROLLUP or CUBE"));
+        return std::unexpected(NotSupportedOver("GROUPING SETS, ROLLUP or CUBE", windowing));
     }
     auto aggregate = BuildAggregate(
         types, std::move(node),
@@ -4004,8 +4007,11 @@ std::expected<TRelation, TError> BuildQueryBody(
     }
     if (auto setOp = NSql::TMaybeNode<NSql::TSqlSetOp>(body)) {
         auto relation = BuildSetOp(types, *setOp.Cast(), context, output);
-        if (relation && ContainsHop(relation->Plan)) {
-            return std::unexpected(NotSupportedOverHop("UNION, INTERSECT or EXCEPT"));
+        if (!relation) {
+            return relation;
+        }
+        if (const auto windowing = Windowing(relation->Plan); windowing != EWindowing::None) {
+            return std::unexpected(NotSupportedOver("UNION, INTERSECT or EXCEPT", windowing));
         }
         return relation;
     }
@@ -4157,8 +4163,10 @@ std::expected<TRelation, TError> BuildQuery(
             *output = std::move(select);
             return plan;
         }
-        if ((query.OrderBy() || query.Limit() || query.Offset()) && ContainsHop(plan->Plan)) {
-            return std::unexpected(NotSupportedOverHop(query.OrderBy() ? "ORDER BY" : "LIMIT"));
+        if (query.OrderBy() || query.Limit() || query.Offset()) {
+            if (const auto windowing = Windowing(plan->Plan); windowing != EWindowing::None) {
+                return std::unexpected(NotSupportedOver(query.OrderBy() ? "ORDER BY" : "LIMIT", windowing));
+            }
         }
         if (bindingColumns > 0) {
             return ApplyBindingLimit(
