@@ -22,9 +22,7 @@ namespace {
 using TDefinitionWindowing = std::unordered_map<const TCteDefinition*, EWindowing>;
 
 bool IsStream(EWindowing windowing) {
-    return windowing == EWindowing::Stream
-        || windowing == EWindowing::WindowedStream
-        || windowing == EWindowing::AggregatedStream;
+    return windowing == EWindowing::Stream || windowing == EWindowing::WindowedStream;
 }
 
 // The windowing of `op` from those of its inputs. Two inputs other than tables are
@@ -40,13 +38,8 @@ EWindowing OwnWindowing(const TOperatorPtr& op, const std::vector<EWindowing>& i
     if (TMaybeOp<THopOperator>(op)) {
         return input == EWindowing::Stream ? EWindowing::WindowedStream : EWindowing::Windowed;
     }
-    if (TMaybeOp<TAggregateOperator>(op)) {
-        if (input == EWindowing::Windowed) {
-            return EWindowing::Aggregated;
-        }
-        if (input == EWindowing::WindowedStream) {
-            return EWindowing::AggregatedStream;
-        }
+    if (TMaybeOp<TAggregateOperator>(op) && input == EWindowing::Windowed) {
+        return EWindowing::Aggregated;
     }
     return input;
 }
@@ -154,12 +147,12 @@ std::expected<EWindowing, NQumir::TError> GroupByWindows(TOperatorPtr& op, TGrou
     if (!maybeAggregate) {
         return windowing;
     }
-    // Without HOP it never finishes. Checked on the plan, so it covers every route
-    // to an aggregate, as the join checks do.
-    if (windowing == EWindowing::Stream) {
+    // Without HOP it never finishes; over HOP it needs watermarks and a window flush,
+    // which do not exist yet. Checked on the plan, so it covers every route to an aggregate.
+    if (IsStream(windowing)) {
         return std::unexpected(NQumir::TError("an aggregate over a stream is not supported"));
     }
-    if (windowing != EWindowing::Aggregated && windowing != EWindowing::AggregatedStream) {
+    if (windowing != EWindowing::Aggregated) {
         return windowing;
     }
     auto aggregate = maybeAggregate.Cast();

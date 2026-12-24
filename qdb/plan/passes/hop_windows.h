@@ -21,10 +21,9 @@ enum class EWindowing {
     Aggregated,
     // The rows of a stream, through the same operators.
     Stream,
-    // The rows of HOP over a stream, through the same operators.
+    // The rows of HOP over a stream, through the same operators. Told apart from
+    // Stream only by HOP over it, which is refused.
     WindowedStream,
-    // The groups of an aggregate over a windowed stream, through the same operators.
-    AggregatedStream,
 };
 
 // Sees through CTE references.
@@ -38,10 +37,10 @@ std::optional<EJoinFilterSide> StreamJoinBuildSide(const TJoinOperator& join);
 // $window_start becomes its first group key, so without GROUP BY it gives one row
 // per non-empty window. The projections between HOP and the aggregate pass
 // $window_start on. Retypes the plan and its CTE definitions when it changes them.
-// Refuses an aggregate over a stream without HOP, which never finishes, and the
-// joins that would give a row two windows or none, or that would wait for a stream
-// to end: two streams, HOP on both sides, a stream with HOP over a table, and
-// either on the null-supplying side of an outer join.
+// Refuses an aggregate over a stream, with or without HOP, and the joins that would
+// give a row two windows or none, or that would wait for a stream to end: two
+// streams, HOP on both sides, a stream with HOP over a table, and either on the
+// null-supplying side of an outer join.
 std::expected<void, NQumir::TError> GroupByHopWindows(
     NQumir::NAst::TTypeFactory& types,
     TOperatorPtr& plan,

@@ -319,7 +319,6 @@ TEST(StreamPlan, Windowing) {
         {"SELECT t.v FROM s JOIN t ON s.k = t.k", EWindowing::Stream},
         {"SELECT k FROM HOP(s, ts, 5, 10)", EWindowing::WindowedStream},
         {"SELECT t.v FROM HOP(s, ts, 5, 10) h JOIN t ON h.k = t.k", EWindowing::WindowedStream},
-        {"SELECT k, count(*) FROM HOP(s, ts, 5, 10) GROUP BY k", EWindowing::AggregatedStream},
     };
     for (const auto& [sql, windowing] : cases) {
         auto plan = TryBuildSqlPlan(sql, tables);
@@ -342,7 +341,7 @@ TEST(StreamPlan, JoinBuildsTheTable) {
         "SELECT t.v FROM t JOIN s ON s.k = t.k",
         "SELECT t.v, u.w FROM s, t, u WHERE s.k = t.k AND s.j = u.j",
         "SELECT k FROM s WHERE k IN (SELECT k FROM t)",
-        "SELECT t.v FROM (SELECT k, count(*) AS c FROM HOP(s, ts, 5, 10) GROUP BY k) a JOIN t ON a.k = t.k",
+        "SELECT t.v FROM HOP(s, ts, 5, 10) h JOIN t ON h.k = t.k",
     }) {
         for (const bool force : {false, true}) {
             auto plan = OptimizedPlan(sql, tables, {.ForceRuntimeFilters = force});
@@ -398,29 +397,6 @@ TEST(StreamPlan, OuterJoinPreservesTheStream) {
     }
 }
 
-TEST(StreamPlan, AggregateNeedsHop) {
-    NQdb::TMockSource s({"ts", "k"});
-    s.Stream = true;
-    NQdb::TMockSource t({"k", "v"});
-    std::map<std::string, ITable*> tables = {{"s", &s}, {"t", &t}};
-
-    for (const std::string sql : {
-        "SELECT count(*) FROM s",
-        "SELECT k, count(*) FROM s GROUP BY k",
-        "SELECT t.v, count(*) FROM s JOIN t ON s.k = t.k GROUP BY t.v",
-    }) {
-        EXPECT_NE(BuildError(sql, tables).find("an aggregate over a stream is not supported"), std::string::npos)
-            << sql << ": " << BuildError(sql, tables);
-    }
-
-    auto plan = OptimizedPlan("SELECT k, count(*) AS c FROM HOP(s, ts, 5, 10) GROUP BY k", tables);
-    ASSERT_NE(plan, nullptr);
-    auto maybeAggregate = Find<TAggregateOperator>(plan);
-    ASSERT_TRUE(maybeAggregate);
-    EXPECT_EQ(maybeAggregate.Cast()->GroupKeys(),
-        (std::vector<std::string>{std::string(THopOperator::WindowStartColumn), "s.k"}));
-}
-
 TEST(StreamPlan, RefusedOverStream) {
     NQdb::TMockSource s({"ts", "k"});
     s.Stream = true;
@@ -430,6 +406,11 @@ TEST(StreamPlan, RefusedOverStream) {
     std::map<std::string, ITable*> tables = {{"s", &s}, {"r", &r}, {"t", &t}};
 
     const std::vector<std::pair<std::string, std::string>> cases = {
+        {"SELECT count(*) FROM s", "an aggregate over a stream"},
+        {"SELECT t.k, count(*) FROM s JOIN t ON s.k = t.k GROUP BY t.k", "an aggregate over a stream"},
+        {"SELECT k, count(*) FROM HOP(s, ts, 5, 10) GROUP BY k", "an aggregate over a stream"},
+        {"SELECT count(DISTINCT k) FROM HOP(s, ts, 5, 10)", "an aggregate over a stream"},
+        {"SELECT k, count(*) FROM HOP(s, ts, 5, 10) GROUP BY ROLLUP(k)", "an aggregate over a stream"},
         {"SELECT k FROM s ORDER BY k", "ORDER BY over a stream"},
         {"SELECT k FROM s LIMIT 3", "LIMIT over a stream"},
         {"SELECT DISTINCT k FROM s", "SELECT DISTINCT over a stream"},

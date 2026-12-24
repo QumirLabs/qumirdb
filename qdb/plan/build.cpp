@@ -3607,10 +3607,10 @@ std::expected<TRelation, TError> BuildSelect(
     // An aggregate over windowed rows groups per window (GroupByHopWindows); nothing
     // groups its groups yet.
     const auto windowing = Windowing(node.Plan);
-    if (windowing == EWindowing::Aggregated || windowing == EWindowing::AggregatedStream) {
+    if (windowing == EWindowing::Aggregated) {
         return std::unexpected(NotSupportedOver("an aggregate over an aggregate", windowing));
     }
-    if ((windowing == EWindowing::Windowed || windowing == EWindowing::WindowedStream) && multiSet) {
+    if (windowing == EWindowing::Windowed && multiSet) {
         return std::unexpected(NotSupportedOver("GROUPING SETS, ROLLUP or CUBE", windowing));
     }
     auto aggregate = BuildAggregate(
