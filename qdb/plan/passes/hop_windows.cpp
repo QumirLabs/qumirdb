@@ -5,6 +5,7 @@
 #include <qdb/plan/ops/hop.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/project.h>
+#include <qdb/plan/ops/source.h>
 #include <qdb/plan/passes/typing.h>
 
 #include <algorithm>
@@ -20,19 +21,34 @@ namespace {
 
 using TDefinitionWindowing = std::unordered_map<const TCteDefinition*, EWindowing>;
 
-// The windowing of `op` from those of its inputs. Two windowed inputs are refused
-// (joins here, set operations in the builder), so the first windowed one decides.
+bool IsStream(EWindowing windowing) {
+    return windowing == EWindowing::Stream
+        || windowing == EWindowing::WindowedStream
+        || windowing == EWindowing::AggregatedStream;
+}
+
+// The windowing of `op` from those of its inputs. Two inputs other than tables are
+// refused (joins here, set operations in the builder), so the first such one decides.
 EWindowing OwnWindowing(const TOperatorPtr& op, const std::vector<EWindowing>& inputs) {
-    if (TMaybeOp<THopOperator>(op)) {
-        return EWindowing::Windowed;
+    if (auto source = TMaybeOp<TSourceOperator>(op)) {
+        return source.Cast()->GetTable()->IsStream() ? EWindowing::Stream : EWindowing::None;
     }
-    const auto windowed = std::ranges::find_if(inputs, [](EWindowing input) {
+    const auto found = std::ranges::find_if(inputs, [](EWindowing input) {
         return input != EWindowing::None;
     });
-    if (windowed == inputs.end()) {
-        return EWindowing::None;
+    const auto input = found == inputs.end() ? EWindowing::None : *found;
+    if (TMaybeOp<THopOperator>(op)) {
+        return input == EWindowing::Stream ? EWindowing::WindowedStream : EWindowing::Windowed;
     }
-    return TMaybeOp<TAggregateOperator>(op) ? EWindowing::Aggregated : *windowed;
+    if (TMaybeOp<TAggregateOperator>(op)) {
+        if (input == EWindowing::Windowed) {
+            return EWindowing::Aggregated;
+        }
+        if (input == EWindowing::WindowedStream) {
+            return EWindowing::AggregatedStream;
+        }
+    }
+    return input;
 }
 
 EWindowing Windowing(const TOperatorPtr& plan, TDefinitionWindowing& definitions) {
@@ -52,17 +68,26 @@ EWindowing Windowing(const TOperatorPtr& plan, TDefinitionWindowing& definitions
     return OwnWindowing(plan, inputs);
 }
 
-// A windowed row keeps the $window_start of exactly one HOP, never a NULL one.
+// A windowed row keeps the $window_start of exactly one HOP, never a NULL one. A
+// stream joins only a table without HOP, and the join never waits for it to end.
 std::expected<void, NQumir::TError> CheckJoin(EJoinType type, EWindowing left, EWindowing right) {
-    const bool leftHop = left != EWindowing::None;
-    const bool rightHop = right != EWindowing::None;
-    if (leftHop && rightHop) {
-        return std::unexpected(NQumir::TError("HOP on both sides of a join is not supported"));
+    if (IsStream(left) && IsStream(right)) {
+        return std::unexpected(NQumir::TError("a join of two streams is not supported"));
+    }
+    if (left != EWindowing::None && right != EWindowing::None) {
+        return std::unexpected(NQumir::TError(IsStream(left) || IsStream(right)
+            ? "a join of a stream with HOP over a table is not supported"
+            : "HOP on both sides of a join is not supported"));
     }
     const bool padsLeft = type == EJoinType::Right || type == EJoinType::Full;
     const bool padsRight = type == EJoinType::Left || type == EJoinType::Full;
-    if ((padsLeft && leftHop) || (padsRight && rightHop)) {
-        return std::unexpected(NQumir::TError("HOP on the null-supplying side of an outer join is not supported"));
+    const auto padded = padsLeft && left != EWindowing::None ? left
+        : padsRight ? right
+        : EWindowing::None;
+    if (padded != EWindowing::None) {
+        return std::unexpected(NQumir::TError(IsStream(padded)
+            ? "a stream on the null-supplying side of an outer join is not supported"
+            : "HOP on the null-supplying side of an outer join is not supported"));
     }
     return {};
 }
@@ -126,7 +151,15 @@ std::expected<EWindowing, NQumir::TError> GroupByWindows(TOperatorPtr& op, TGrou
     }
     const auto windowing = OwnWindowing(op, inputs);
     auto maybeAggregate = TMaybeOp<TAggregateOperator>(op);
-    if (!maybeAggregate || windowing == EWindowing::None) {
+    if (!maybeAggregate) {
+        return windowing;
+    }
+    // Without HOP it never finishes. Checked on the plan, so it covers every route
+    // to an aggregate, as the join checks do.
+    if (windowing == EWindowing::Stream) {
+        return std::unexpected(NQumir::TError("an aggregate over a stream is not supported"));
+    }
+    if (windowing != EWindowing::Aggregated && windowing != EWindowing::AggregatedStream) {
         return windowing;
     }
     auto aggregate = maybeAggregate.Cast();
@@ -145,6 +178,16 @@ std::expected<EWindowing, NQumir::TError> GroupByWindows(TOperatorPtr& op, TGrou
 EWindowing Windowing(const TOperatorPtr& plan) {
     TDefinitionWindowing definitions;
     return Windowing(plan, definitions);
+}
+
+std::optional<EJoinFilterSide> StreamJoinBuildSide(const TJoinOperator& join) {
+    if (IsStream(Windowing(join.Left()))) {
+        return EJoinFilterSide::Right;
+    }
+    if (IsStream(Windowing(join.Right()))) {
+        return EJoinFilterSide::Left;
+    }
+    return std::nullopt;
 }
 
 std::expected<void, NQumir::TError> GroupByHopWindows(

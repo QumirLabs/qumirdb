@@ -2,14 +2,18 @@
 #include "mock_source.h"
 #include "sql_plan.h"
 
+#include <qdb/exec/planner_helpers.h>
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/hop.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/source.h>
+#include <qdb/plan/passes/hop_windows.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/pipeline.h>
+#include <qdb/scheduler/settings/settings.h>
 
+#include <algorithm>
 #include <map>
 #include <string>
 #include <utility>
@@ -33,23 +37,36 @@ TMaybeOp<T> Find(const TOperatorPtr& op) {
     return TMaybeOp<T>(nullptr);
 }
 
-void CollectAggregates(const TOperatorPtr& op, std::vector<TMaybeOp<TAggregateOperator>>& out) {
-    if (auto maybeAggregate = TMaybeOp<TAggregateOperator>(op)) {
-        out.push_back(maybeAggregate);
+template <class T>
+void Collect(const TOperatorPtr& op, std::vector<TMaybeOp<T>>& out) {
+    if (auto maybeFound = TMaybeOp<T>(op)) {
+        out.push_back(maybeFound);
     }
     for (const auto& child : op->Inputs()) {
-        CollectAggregates(child, out);
+        Collect<T>(child, out);
     }
 }
 
+bool Reads(const TOperatorPtr& op, const ITable& table) {
+    if (auto source = TMaybeOp<TSourceOperator>(op); source && source.Cast()->GetTable().get() == &table) {
+        return true;
+    }
+    return std::ranges::any_of(op->Inputs(), [&](const TOperatorPtr& child) {
+        return Reads(child, table);
+    });
+}
+
 // The plan of `sql` after the optimizer.
-TOperatorPtr OptimizedPlan(const std::string& sql, std::map<std::string, ITable*>& tables) {
+TOperatorPtr OptimizedPlan(
+    const std::string& sql, std::map<std::string, ITable*>& tables, TPlanPassOptions options = {})
+{
     auto plan = TryBuildSqlPlan(sql, tables);
     EXPECT_TRUE(plan.has_value()) << sql << ": " << (plan ? "" : plan.error().ToString());
     if (!plan) {
         return nullptr;
     }
-    ApplyPlanPasses(TestTypes(), *plan, {.Annotation = TestAnnotation()});
+    options.Annotation = TestAnnotation();
+    ApplyPlanPasses(TestTypes(), *plan, options);
     return *plan;
 }
 
@@ -198,7 +215,7 @@ TEST(HopPlan, AggregateWithoutGroupByGivesRowPerWindow) {
         auto plan = OptimizedPlan(sql, tables);
         ASSERT_NE(plan, nullptr);
         std::vector<TMaybeOp<TAggregateOperator>> aggregates;
-        CollectAggregates(plan, aggregates);
+        Collect(plan, aggregates);
         ASSERT_FALSE(aggregates.empty()) << sql;
         for (const auto& maybeAggregate : aggregates) {
             auto aggregate = maybeAggregate.Cast();
@@ -284,6 +301,149 @@ TEST(HopPlan, RefusedOverHop) {
         {"SELECT count(*) FROM HOP(t, ts, 5, 10) h RIGHT JOIN u ON h.x = u.y", "null-supplying side"},
         {"SELECT count(*) FROM HOP(t, ts, 5, 10) h FULL JOIN u ON h.x = u.y", "null-supplying side"},
         {"SELECT count(*) FROM u FULL JOIN HOP(t, ts, 5, 10) h ON h.x = u.y", "null-supplying side"},
+    };
+    for (const auto& [sql, error] : cases) {
+        EXPECT_NE(BuildError(sql, tables).find(error), std::string::npos) << sql << ": " << BuildError(sql, tables);
+    }
+}
+
+TEST(StreamPlan, Windowing) {
+    NQdb::TMockSource s({"ts", "k"});
+    s.Stream = true;
+    NQdb::TMockSource t({"ts", "k", "v"});
+    std::map<std::string, ITable*> tables = {{"s", &s}, {"t", &t}};
+
+    const std::vector<std::pair<std::string, EWindowing>> cases = {
+        {"SELECT v FROM t", EWindowing::None},
+        {"SELECT k FROM s WHERE k > 1", EWindowing::Stream},
+        {"SELECT t.v FROM s JOIN t ON s.k = t.k", EWindowing::Stream},
+        {"SELECT k FROM HOP(s, ts, 5, 10)", EWindowing::WindowedStream},
+        {"SELECT t.v FROM HOP(s, ts, 5, 10) h JOIN t ON h.k = t.k", EWindowing::WindowedStream},
+        {"SELECT k, count(*) FROM HOP(s, ts, 5, 10) GROUP BY k", EWindowing::AggregatedStream},
+    };
+    for (const auto& [sql, windowing] : cases) {
+        auto plan = TryBuildSqlPlan(sql, tables);
+        ASSERT_TRUE(plan.has_value()) << sql << ": " << plan.error().ToString();
+        EXPECT_EQ(Windowing(*plan), windowing) << sql;
+    }
+}
+
+// A stream is never a build side, even the far smaller input, and runtime filters
+// go from the tables into the stream.
+TEST(StreamPlan, JoinBuildsTheTable) {
+    NQdb::TNdvMockSource s({"ts", "k", "j"}, {}, 1000, {1000, 1000, 1000});
+    s.Stream = true;
+    NQdb::TNdvMockSource t({"k", "v"}, {}, 100000000, {1000, 10});
+    NQdb::TNdvMockSource u({"j", "w"}, {}, 100000000, {1000, 10});
+    std::map<std::string, ITable*> tables = {{"s", &s}, {"t", &t}, {"u", &u}};
+
+    for (const std::string sql : {
+        "SELECT t.v FROM s JOIN t ON s.k = t.k",
+        "SELECT t.v FROM t JOIN s ON s.k = t.k",
+        "SELECT t.v, u.w FROM s, t, u WHERE s.k = t.k AND s.j = u.j",
+        "SELECT k FROM s WHERE k IN (SELECT k FROM t)",
+        "SELECT t.v FROM (SELECT k, count(*) AS c FROM HOP(s, ts, 5, 10) GROUP BY k) a JOIN t ON a.k = t.k",
+    }) {
+        for (const bool force : {false, true}) {
+            auto plan = OptimizedPlan(sql, tables, {.ForceRuntimeFilters = force});
+            ASSERT_NE(plan, nullptr);
+            std::vector<TMaybeOp<TJoinOperator>> joins;
+            Collect(plan, joins);
+            ASSERT_FALSE(joins.empty()) << sql;
+            for (const auto& maybeJoin : joins) {
+                auto join = maybeJoin.Cast();
+                for (const auto table : {NScheduler::EJoinTableKind::Row, NScheduler::EJoinTableKind::Symmetric}) {
+                    const auto build = ChooseJoinBuildSide(*join, table);
+                    ASSERT_NE(build, EJoinBuildSide::Auto) << sql;
+                    EXPECT_FALSE(Reads(build == EJoinBuildSide::Left ? join->Left() : join->Right(), s)) << sql;
+                }
+            }
+            if (force) {
+                std::vector<TMaybeOp<TSourceOperator>> scans;
+                Collect(plan, scans);
+                EXPECT_TRUE(std::ranges::any_of(scans, [&](const TMaybeOp<TSourceOperator>& scan) {
+                    return scan.Cast()->GetTable().get() == &s && !scan.Cast()->RuntimeFilterUses.empty();
+                })) << sql;
+            }
+        }
+    }
+}
+
+TEST(StreamPlan, OuterJoinPreservesTheStream) {
+    NQdb::TNdvMockSource s({"k"}, {}, 1000, {1000});
+    s.Stream = true;
+    NQdb::TNdvMockSource t({"k", "v"}, {}, 100000000, {1000, 10});
+    std::map<std::string, ITable*> tables = {{"s", &s}, {"t", &t}};
+
+    for (const std::string sql : {
+        "SELECT t.v FROM s LEFT JOIN t ON s.k = t.k",
+        "SELECT t.v FROM t RIGHT JOIN s ON s.k = t.k",
+    }) {
+        auto plan = OptimizedPlan(sql, tables);
+        ASSERT_NE(plan, nullptr);
+        auto maybeJoin = Find<TJoinOperator>(plan);
+        ASSERT_TRUE(maybeJoin) << sql;
+        auto join = maybeJoin.Cast();
+        const auto build = ChooseJoinBuildSide(*join, NScheduler::EJoinTableKind::Row);
+        ASSERT_NE(build, EJoinBuildSide::Auto) << sql;
+        EXPECT_FALSE(Reads(build == EJoinBuildSide::Left ? join->Left() : join->Right(), s)) << sql;
+    }
+    for (const std::string sql : {
+        "SELECT t.v FROM t LEFT JOIN s ON s.k = t.k",
+        "SELECT t.v FROM s RIGHT JOIN t ON s.k = t.k",
+        "SELECT t.v FROM s FULL JOIN t ON s.k = t.k",
+    }) {
+        EXPECT_NE(BuildError(sql, tables).find("a stream on the null-supplying side"), std::string::npos)
+            << sql << ": " << BuildError(sql, tables);
+    }
+}
+
+TEST(StreamPlan, AggregateNeedsHop) {
+    NQdb::TMockSource s({"ts", "k"});
+    s.Stream = true;
+    NQdb::TMockSource t({"k", "v"});
+    std::map<std::string, ITable*> tables = {{"s", &s}, {"t", &t}};
+
+    for (const std::string sql : {
+        "SELECT count(*) FROM s",
+        "SELECT k, count(*) FROM s GROUP BY k",
+        "SELECT t.v, count(*) FROM s JOIN t ON s.k = t.k GROUP BY t.v",
+    }) {
+        EXPECT_NE(BuildError(sql, tables).find("an aggregate over a stream is not supported"), std::string::npos)
+            << sql << ": " << BuildError(sql, tables);
+    }
+
+    auto plan = OptimizedPlan("SELECT k, count(*) AS c FROM HOP(s, ts, 5, 10) GROUP BY k", tables);
+    ASSERT_NE(plan, nullptr);
+    auto maybeAggregate = Find<TAggregateOperator>(plan);
+    ASSERT_TRUE(maybeAggregate);
+    EXPECT_EQ(maybeAggregate.Cast()->GroupKeys(),
+        (std::vector<std::string>{std::string(THopOperator::WindowStartColumn), "s.k"}));
+}
+
+TEST(StreamPlan, RefusedOverStream) {
+    NQdb::TMockSource s({"ts", "k"});
+    s.Stream = true;
+    NQdb::TMockSource r({"ts", "k"});
+    r.Stream = true;
+    NQdb::TMockSource t({"ts", "k"});
+    std::map<std::string, ITable*> tables = {{"s", &s}, {"r", &r}, {"t", &t}};
+
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"SELECT k FROM s ORDER BY k", "ORDER BY over a stream"},
+        {"SELECT k FROM s LIMIT 3", "LIMIT over a stream"},
+        {"SELECT DISTINCT k FROM s", "SELECT DISTINCT over a stream"},
+        {"SELECT k, rank() OVER (ORDER BY ts) FROM s", "a window function over a stream"},
+        {"SELECT k FROM s UNION ALL SELECT k FROM t", "UNION, INTERSECT or EXCEPT over a stream"},
+        {"SELECT k FROM t WHERE k IN (SELECT k FROM s)", "a subquery over a stream"},
+        {"SELECT k FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.k)", "a subquery over a stream"},
+        {"SELECT k, (SELECT max(k) FROM s) FROM t", "a subquery over a stream"},
+        {"SELECT s.k FROM s JOIN r ON s.k = r.k", "two streams"},
+        {"SELECT count(*) FROM HOP(s, ts, 5, 10) a, r WHERE a.k = r.k", "two streams"},
+        {"WITH w AS (SELECT k FROM s) SELECT a.k FROM w a JOIN w b ON a.k = b.k", "two streams"},
+        {"SELECT s.k FROM s JOIN HOP(t, ts, 5, 10) h ON s.k = h.k", "a stream with HOP over a table"},
+        {"SELECT k FROM HOP((SELECT ts, k FROM HOP(s, ts, 5, 10)), ts, 5, 10)", "HOP over HOP"},
+        {"SELECT k FROM HOP(s, ts, 5, 10) ORDER BY k", "ORDER BY over HOP"},
     };
     for (const auto& [sql, error] : cases) {
         EXPECT_NE(BuildError(sql, tables).find(error), std::string::npos) << sql << ": " << BuildError(sql, tables);

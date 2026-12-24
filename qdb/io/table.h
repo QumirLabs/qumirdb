@@ -66,6 +66,11 @@ struct ITable {
     // Random access by physical row locator; null if the table has none.
     virtual std::unique_ptr<IRowLookupSource> MakeLookupSource() const = 0;
 
+    // A stream is an unbounded source: its rows never end.
+    virtual bool IsStream() const {
+        return false;
+    }
+
     // A locality hint. It says nothing about order within each row group.
     virtual bool HasOrderedIntegerRanges(std::string_view, bool) const { return false; }
 

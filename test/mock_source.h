@@ -67,6 +67,7 @@ struct TMockSource : ISource, ITable {
     std::vector<TRowSet> Batches;
     size_t Index = 0;
     std::string Path_ = NextMockTablePath();
+    bool Stream = false;
 
     TMockSource() = default;
 
@@ -119,6 +120,10 @@ struct TMockSource : ISource, ITable {
     }
     const TStatsPtr Stats() const override { return nullptr; }
     const std::string& Path() const override { return Path_; }
+
+    bool IsStream() const override {
+        return Stream;
+    }
 
     bool Next(TRowSet& rowSet) override {
         if (Index >= Batches.size()) {

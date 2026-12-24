@@ -10,6 +10,7 @@
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/stats.h>
 #include <qdb/plan/ops/union.h>
+#include <qdb/plan/passes/hop_windows.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -283,6 +284,10 @@ std::optional<TScoredPlacement> BestReusePlacement(
 }
 
 bool CanPublishRuntimeFilter(const TJoinOperator& join, EJoinFilterSide side) {
+    // The producer becomes the build side, which a stream never is.
+    if (const auto build = StreamJoinBuildSide(join); build && *build != side) {
+        return false;
+    }
     switch (join.JoinType()) {
         case EJoinType::Inner:
             return true;

@@ -7,6 +7,7 @@
 #include <qdb/plan/ops/limit.h>
 #include <qdb/plan/ops/late_materialize.h>
 #include <qdb/plan/ops/one_row.h>
+#include <qdb/plan/passes/hop_windows.h>
 #include <qdb/kernel/column_value.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/annotate_type.h>
@@ -559,6 +560,10 @@ EJoinBuildSide ChooseJoinBuildSide(
     const bool semiAnti = type == EJoinType::LeftSemi || type == EJoinType::LeftAnti;
     if ((type != EJoinType::Inner && !outer && !semiAnti) || join.Keys().empty()) {
         return EJoinBuildSide::Auto;
+    }
+    // A stream never ends, so the join builds the other input whatever the estimates.
+    if (const auto build = StreamJoinBuildSide(join)) {
+        return *build == EJoinFilterSide::Left ? EJoinBuildSide::Left : EJoinBuildSide::Right;
     }
     // A residual decides each pair, not each key. The row join table runs it
     // on every key match. On the symmetric table only the row marks of a
