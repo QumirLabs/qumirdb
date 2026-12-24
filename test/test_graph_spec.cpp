@@ -1303,16 +1303,19 @@ TEST(GraphSpec, MaterializationsReuseCachedTableUntilFileIdentityChanges)
 
     TCountingSink sink;
     auto cache = std::make_shared<TTableCache>();
+    const TTableResolver resolver = [cache](const std::string& tablePath) {
+        return cache->Open(tablePath);
+    };
     auto table = cache->Open(path);
-    MaterializeGraph(spec, &sink, {}, nullptr, cache);
-    MaterializeGraph(spec, &sink, {}, nullptr, cache);
+    MaterializeGraph(spec, &sink, {}, nullptr, resolver);
+    MaterializeGraph(spec, &sink, {}, nullptr, resolver);
     EXPECT_EQ(cache->Open(path), table);
 
     // A scan of a changed file replaces the entry; the old table dies with its last user.
     std::weak_ptr<const ITable> old = table;
     table.reset();
     fs::last_write_time(path, fs::last_write_time(path) + std::chrono::seconds(10));
-    MaterializeGraph(spec, &sink, {}, nullptr, cache);
+    MaterializeGraph(spec, &sink, {}, nullptr, resolver);
     EXPECT_TRUE(old.expired());
 
     // A replacement that keeps the mtime still changes the identity (inode and size).

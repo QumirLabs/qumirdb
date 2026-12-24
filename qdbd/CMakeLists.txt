@@ -14,6 +14,13 @@ add_library(qumirdb_remote
     scheduler/remote_task.cpp
     http/router.cpp
 )
+if(QDB_ENABLE_KAFKA)
+    target_sources(qumirdb_remote PRIVATE
+        sources/kafka/raw_codec.cpp
+        sources/kafka/source.cpp
+        sources/kafka/table.cpp
+    )
+endif()
 target_compile_features(qumirdb_remote PUBLIC cxx_std_23)
 target_link_libraries(qumirdb_remote PUBLIC
     coroio_actors

@@ -46,7 +46,7 @@ struct TRetiredGraph {
 };
 
 // Links the kernel image of `message` and builds its graph, which its endpoints must fit.
-TGraphBuilt MakeGraph(TTaskGraphMessage& message, const std::shared_ptr<TTableCache>& tables, bool perf)
+TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableResolver, bool perf)
 {
     TGraphBuilt built{.Endpoints = std::move(message.Endpoints)};
     try {
@@ -61,7 +61,7 @@ TGraphBuilt MakeGraph(TTaskGraphMessage& message, const std::shared_ptr<TTableCa
             LoadKernelImage(image, slots, perf);
         }
         // No sink: a compute actor's results leave through its remote sinks.
-        built.Graph = NScheduler::MaterializeGraph(spec, nullptr, std::move(slots), nullptr, tables);
+        built.Graph = NScheduler::MaterializeGraph(spec, nullptr, std::move(slots), nullptr, tableResolver);
         if (auto sealed = built.Graph->Seal(); sealed) {
             built.Sealed = *sealed;
         } else {
@@ -255,12 +255,12 @@ struct TComputeActor : public IBehaviorActor {
         QueryActorId = ctx->Sender();
         Building = true;
         Resources->Compile->Run<TGraphBuilt>(ctx->Self(),
-            [message = std::move(message), tables = Resources->Tables, perf = Resources->PerfJit, stopped = Stopped]()
+            [message = std::move(message), tableResolver = Resources->TableResolver, perf = Resources->PerfJit, stopped = Stopped]()
                 mutable -> std::optional<TGraphBuilt> {
                 if (stopped->load(std::memory_order_relaxed)) {
                     return std::nullopt;
                 }
-                auto built = MakeGraph(message, tables, perf);
+                auto built = MakeGraph(message, tableResolver, perf);
                 // An actor stopped during the build: its graph is freed here, not on the actor thread.
                 if (stopped->load(std::memory_order_relaxed)) {
                     return std::nullopt;

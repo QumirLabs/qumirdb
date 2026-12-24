@@ -3,7 +3,7 @@
 #include <atomic>
 #include <memory>
 
-#include <qdb/io/parquet/table_cache.h>
+#include <qdb/io/table.h>
 #include <qdb/scheduler/impl/worker_pool.h>
 #include <qdb/scheduler/settings/settings.h>
 #include <qdbd/scheduler/graph_cleaner.h>
@@ -20,8 +20,8 @@ struct TRuntimeResources {
     // How compute actors build their scheduler; filled once at node start.
     NScheduler::TSchedulerSettings Scheduler;
     NScheduler::TTransportSettings Transport;
-    // Tables opened by the node's earlier queries; null opens every file anew.
-    std::shared_ptr<TTableCache> Tables;
+    // Opens the tables that the node's graphs scan; null opens every path as a Parquet file anew.
+    TTableResolver TableResolver;
     // The Home() of the pool, whose Send takes any thread; the scheduler workers wake the
     // compute actors through it.
     NNet::NActors::IActorRuntime* Runtime = nullptr;

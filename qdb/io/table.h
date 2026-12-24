@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -83,5 +85,9 @@ struct ITable {
         std::ostream* diagnostics = nullptr,
         const std::unordered_set<std::string>* columnNames = nullptr) const = 0;
 };
+
+// The table that a scan's path names, on whichever node the graph runs; throws when it cannot
+// open one.
+using TTableResolver = std::function<std::shared_ptr<const ITable>(const std::string& path)>;
 
 } // namespace NQdb
