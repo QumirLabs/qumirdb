@@ -26,16 +26,6 @@
                       SumRunsState))
       (return (cast state <ptr u8>))))
 
-  ;; Sets column to data, without a mask.
-  (fun qdb_sum_runs_column ((var column <ref TColumn>) (var data <ptr i8>))
-    (block
-      (field_assign column Data data)
-      (field_assign column DataBitOffset (: 0 i32))
-      (field_assign column Mask (cast 0 <ptr u8>))
-      (field_assign column MaskBitOffset (: 0 i32))
-      (field_assign column Offsets (cast 0 <ptr i64>))
-      (field_assign column OffsetWidth (: 0 u8))))
-
   ;; Fills output with the runs of each batch of input 0 and finishes at the end
   ;; of the input.
   (fun qdb_sum_runs_execute
@@ -60,7 +50,8 @@
       (var sums = (call qdb_alloc (* n (field sum_runs SumWidth))))
       (call qdb_rowset_own output 1 keys)
       (call qdb_rowset_own output 2 sums)
-      (call qdb_sum_runs_column (index columns 0) keys)
-      (call qdb_sum_runs_column (index columns 1) sums)
+      ;; The columns come zeroed: no mask, no offsets.
+      (field_assign (index columns 0) Data keys)
+      (field_assign (index columns 1) Data sums)
       (field_assign output RowCount (call (field sum_runs Entry) (index input 0) output))
       (return (call qdb_kernel_need_input 0)))))
