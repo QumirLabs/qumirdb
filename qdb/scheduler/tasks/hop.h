@@ -1,7 +1,7 @@
 #pragma once
 
 #include <qdb/exec/plan_data.h>
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/scheduler/port.h>
 #include <qdb/scheduler/task.h>

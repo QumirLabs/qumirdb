@@ -1,7 +1,7 @@
 #include <qdb/kernel/gen.h>
 #include <qdb/kernel/builder.h>
 #include <qdb/kernel/column_value.h>
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/plan/clone_expr.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/modules/qumirdb.h>

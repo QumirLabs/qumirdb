@@ -11,7 +11,7 @@
 
 #include <qdb/exec/instrumentation/operator.h>
 #include <qdb/exec/planner_helpers.h>
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/kernel/aggregate_key.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/gen.h>
@@ -533,9 +533,9 @@ public:
         }
         Selected_.assign(Selection_.begin(), Selection_.end());
         return TRowSet{
-            .Columns = Columns_.data(),
             .ColumnCount = static_cast<int64_t>(Columns_.size()),
             .RowCount = static_cast<int64_t>(rows),
+            .Columns = Columns_.data(),
             .Selection = Selected_.data(),
             .RefCount = 1,
         };
@@ -1272,9 +1272,9 @@ TEST_F(AggregateTable, MoveIsSizedFromTheEstimate) {
             columns[0].Data = reinterpret_cast<char*>(keys.data() + begin);
             columns[1].Data = columns[0].Data;
             TRowSet batch{
-                .Columns = columns.data(),
                 .ColumnCount = 2,
                 .RowCount = std::min(BatchRows, Groups - begin),
+                .Columns = columns.data(),
                 .RefCount = 1,
             };
             run.Add(batch);
@@ -1464,9 +1464,9 @@ TEST_F(AggregateTable, DISABLED_LayoutMicrobenchmark) {
                             const_cast<int64_t*>(task.Values.data() + begin));
                         columns[3].Data = columns[2].Data;
                         TRowSet batch{
-                            .Columns = columns.data(),
                             .ColumnCount = 4,
                             .RowCount = std::min(BatchRows, rows - begin),
+                            .Columns = columns.data(),
                             .RefCount = 1,
                         };
                         stage.Add(batch);

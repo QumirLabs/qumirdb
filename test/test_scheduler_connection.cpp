@@ -21,9 +21,9 @@ void CountDestroy(TRowSet* rowSet) {
 
 TRowSet MakeRowSet(int64_t rows, std::atomic<int>* destroyCount = nullptr) {
     return TRowSet{
-        .Columns = nullptr,
         .ColumnCount = 0,
         .RowCount = rows,
+        .Columns = nullptr,
         .Selection = nullptr,
         .Destroy = destroyCount ? CountDestroy : nullptr,
         .Private = destroyCount,

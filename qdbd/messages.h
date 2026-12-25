@@ -1,7 +1,7 @@
 #pragma once
 #include <coroio/actors/actor.hpp>
 #include <qdb/exec/runtime_filter.h>
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/io/rowset_ops.h>
 #include <qdb/scheduler/graph.h>
 

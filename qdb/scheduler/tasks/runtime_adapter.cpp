@@ -1514,9 +1514,9 @@ void THashShuffleTask::ForwardInput(const std::shared_ptr<TRowSet>& input) {
     Pending_.push_back(TPendingOutput{
         .Destination = 0,
         .RowSet = TRowSet{
-            .Columns = input->Columns,
             .ColumnCount = input->ColumnCount,
             .RowCount = input->RowCount,
+            .Columns = input->Columns,
             .Selection = input->Selection,
             .Hash = Code_->UseInputHash ? input->Hash : nullptr,
             .Destroy = DestroyHashShuffleRowSet,
@@ -1721,9 +1721,9 @@ void THashShuffleTask::EmitOutput(size_t dst, bool shrink) {
     Pending_.push_back(TPendingOutput{
         .Destination = dst,
         .RowSet = TRowSet{
-            .Columns = data->Columns.data(),
             .ColumnCount = static_cast<int64_t>(data->Columns.size()),
             .RowCount = static_cast<int64_t>(open.Rows),
+            .Columns = data->Columns.data(),
             .Selection = nullptr,
             .Hash = data->Hashes.get(),
             .Destroy = DestroyMaterializedShuffleRowSet,
@@ -1782,9 +1782,9 @@ void THashShuffleTask::ScatterViews(const std::shared_ptr<TRowSet>& input) {
         Pending_.push_back(TPendingOutput{
             .Destination = dst,
             .RowSet = TRowSet{
-                .Columns = input->Columns,
                 .ColumnCount = input->ColumnCount,
                 .RowCount = input->RowCount,
+                .Columns = input->Columns,
                 .Selection = data->Selection.data(),
                 .Hash = data->Hashes.get(),
                 .Destroy = DestroyHashShuffleRowSet,

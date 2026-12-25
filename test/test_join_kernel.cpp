@@ -2,9 +2,9 @@
 
 #include <gtest/gtest.h>
 
-#include <qdb/io/io.h>
 #include <qdb/exec/instrumentation/operator.h>
 #include <qdb/exec/runtime_filter.h>
+#include <qdb/io/rowset.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/lib.h>
 #include <qdb/modules/qumirdb.h>
@@ -213,9 +213,9 @@ TEST_F(CompileJoin, ProducesWorkingInnerJoinKernels) {
                 TColumn{.Data = reinterpret_cast<char*>(keys.data())},
             };
             return TRowSet{
-                .Columns = cols.data(),
                 .ColumnCount = 2,
                 .RowCount = static_cast<int64_t>(keys.size()),
+                .Columns = cols.data(),
                 .RefCount = 1,
             };
         };
@@ -279,8 +279,8 @@ TEST_F(CompileJoin, RejectsGeneralOuterFinalizationWithResidual) {
         TColumn{.Data = reinterpret_cast<char*>(rk.data())},
         TColumn{.Data = reinterpret_cast<char*>(rv.data())},
     };
-    const TRowSet lbatch{.Columns = lcols.data(), .ColumnCount = 2, .RowCount = 2, .RefCount = 1};
-    const TRowSet rbatch{.Columns = rcols.data(), .ColumnCount = 2, .RowCount = 2, .RefCount = 1};
+    const TRowSet lbatch{.ColumnCount = 2, .RowCount = 2, .Columns = lcols.data(), .RefCount = 1};
+    const TRowSet rbatch{.ColumnCount = 2, .RowCount = 2, .Columns = rcols.data(), .RefCount = 1};
 
     for (auto type : {EJoinType::Left, EJoinType::Right}) {
         SCOPED_TRACE(static_cast<int>(type));
@@ -329,15 +329,15 @@ TEST_F(CompileJoinHash, ProducesMatchingSideHashes) {
         TColumn{.Data = reinterpret_cast<char*>(rkeys.data())},
     };
     TRowSet lbatch{
-        .Columns = lcols.data(),
         .ColumnCount = 2,
         .RowCount = static_cast<int64_t>(lkeys.size()),
+        .Columns = lcols.data(),
         .RefCount = 1,
     };
     TRowSet rbatch{
-        .Columns = rcols.data(),
         .ColumnCount = 2,
         .RowCount = static_cast<int64_t>(rkeys.size()),
+        .Columns = rcols.data(),
         .RefCount = 1,
     };
 
@@ -378,7 +378,7 @@ TEST_F(CompileJoinHash, KeyRangesCoverSelectedIntegerKeys) {
         TColumn{.Data = reinterpret_cast<char*>(ri.data()), .Mask = &valid},
         TColumn{.Data = reinterpret_cast<char*>(rd.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 4, .RowCount = 4, .Selection = selection.data(), .RefCount = 1};
+    TRowSet batch{.ColumnCount = 4, .RowCount = 4, .Columns = cols.data(), .Selection = selection.data(), .RefCount = 1};
 
     for (const bool nullsEqual : {false, true}) {
         SCOPED_TRACE(nullsEqual);
@@ -436,8 +436,8 @@ TEST_F(CompileJoinHash, F32KeyCanonicalizesZeroAndNaN) {
         TColumn{.Data = reinterpret_cast<char*>(li.data())},
         TColumn{.Data = reinterpret_cast<char*>(ll.data())},
     };
-    TRowSet lbatch{.Columns = lcols.data(), .ColumnCount = 3, .RowCount = 4, .RefCount = 1};
-    TRowSet rbatch{.Columns = rcols.data(), .ColumnCount = 3, .RowCount = 4, .RefCount = 1};
+    TRowSet lbatch{.ColumnCount = 3, .RowCount = 4, .Columns = lcols.data(), .RefCount = 1};
+    TRowSet rbatch{.ColumnCount = 3, .RowCount = 4, .Columns = rcols.data(), .RefCount = 1};
     std::vector<uint64_t> leftHashes(4, 0);
     std::vector<uint64_t> rightHashes(4, 0);
     ASSERT_TRUE(kernels.Left(&lbatch, leftHashes.data()));
@@ -476,9 +476,9 @@ TEST_F(CompileJoin, F32KeyMatchesSignedZeroAndNaN) {
             TColumn{.Data = reinterpret_cast<char*>(keys.data())},
         };
         return TRowSet{
-            .Columns = cols.data(),
             .ColumnCount = 2,
             .RowCount = static_cast<int64_t>(keys.size()),
+            .Columns = cols.data(),
             .RefCount = 1,
         };
     };
@@ -527,9 +527,9 @@ protected:
         side.Column = TColumn{.Data = reinterpret_cast<char*>(side.Keys.data())};
         side.Hashes.assign(side.Keys.size(), NoHash_);
         side.Batch = TRowSet{
-            .Columns = &side.Column,
             .ColumnCount = 1,
             .RowCount = static_cast<int64_t>(side.Keys.size()),
+            .Columns = &side.Column,
             .Selection = side.Selection.empty() ? nullptr : side.Selection.data(),
             .RefCount = 1,
         };
@@ -657,9 +657,9 @@ TEST_P(JoinKernelTask, ManyRowsMatchNestedLoop) {
                     TColumn{.Data = reinterpret_cast<char*>(Values[batch].data())},
                 };
                 batches.push_back(TRowSet{
-                    .Columns = Columns[batch].data(),
                     .ColumnCount = 2,
                     .RowCount = static_cast<int64_t>(Keys[batch].size()),
+                    .Columns = Columns[batch].data(),
                     .RefCount = 1,
                 });
             }
@@ -771,7 +771,7 @@ TEST_F(JoinMaterialize, GathersFixedAndStringColumnsWithNullPadding) {
         TColumn{.Data = reinterpret_cast<char*>(lk.data())},
         TColumn{.Data = lnameBytes.data(), .Offsets = lnameOffsets.data(), .OffsetWidth = 8},
     };
-    TRowSet lbatch{.Columns = lcols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
+    TRowSet lbatch{.ColumnCount = 2, .RowCount = 3, .Columns = lcols.data(), .RefCount = 1};
 
     // Right: 2 rows with an i32 payload column.
     std::vector<int64_t> rk = {1, 2};
@@ -780,7 +780,7 @@ TEST_F(JoinMaterialize, GathersFixedAndStringColumnsWithNullPadding) {
         TColumn{.Data = reinterpret_cast<char*>(rk.data())},
         TColumn{.Data = reinterpret_cast<char*>(rv.data())},
     };
-    TRowSet rbatch{.Columns = rcols.data(), .ColumnCount = 2, .RowCount = 2, .RefCount = 1};
+    TRowSet rbatch{.ColumnCount = 2, .RowCount = 2, .Columns = rcols.data(), .RefCount = 1};
 
     using TRow = std::tuple<std::optional<int64_t>, std::string, std::optional<int64_t>, std::optional<int32_t>>;
     for (const auto build : AllBuildSides) {
@@ -823,15 +823,15 @@ TEST_F(JoinMaterialize, PropagatesSourceNullsFromEveryBatch) {
         TColumn{.Data = reinterpret_cast<char*>(lk.data())},
         TColumn{.Data = reinterpret_cast<char*>(lv.data()), .Mask = lvMask.data()},
     };
-    TRowSet lbatch{.Columns = lcols.data(), .ColumnCount = 2, .RowCount = 2, .RefCount = 1};
+    TRowSet lbatch{.ColumnCount = 2, .RowCount = 2, .Columns = lcols.data(), .RefCount = 1};
 
     // Right: two batches, the second match in the second one.
     std::vector<int64_t> rkFirst = {1};
     std::vector<TColumn> rcolsFirst = {TColumn{.Data = reinterpret_cast<char*>(rkFirst.data())}};
-    TRowSet rfirst{.Columns = rcolsFirst.data(), .ColumnCount = 1, .RowCount = 1, .RefCount = 1};
+    TRowSet rfirst{.ColumnCount = 1, .RowCount = 1, .Columns = rcolsFirst.data(), .RefCount = 1};
     std::vector<int64_t> rkSecond = {42, 2};
     std::vector<TColumn> rcolsSecond = {TColumn{.Data = reinterpret_cast<char*>(rkSecond.data())}};
-    TRowSet rsecond{.Columns = rcolsSecond.data(), .ColumnCount = 1, .RowCount = 2, .RefCount = 1};
+    TRowSet rsecond{.ColumnCount = 1, .RowCount = 2, .Columns = rcolsSecond.data(), .RefCount = 1};
 
     using TRow = std::tuple<std::optional<int64_t>, std::optional<int64_t>, std::optional<int64_t>>;
     for (const auto build : AllBuildSides) {
@@ -860,10 +860,10 @@ TEST_F(JoinMaterialize, FullOuterPadsBothSides) {
 
     std::vector<int64_t> leftValues = {1, 2};
     std::vector<TColumn> leftColumns = {TColumn{.Data = reinterpret_cast<char*>(leftValues.data())}};
-    TRowSet leftBatch{.Columns = leftColumns.data(), .ColumnCount = 1, .RowCount = 2, .RefCount = 1};
+    TRowSet leftBatch{.ColumnCount = 1, .RowCount = 2, .Columns = leftColumns.data(), .RefCount = 1};
     std::vector<int64_t> rightValues = {1, 3};
     std::vector<TColumn> rightColumns = {TColumn{.Data = reinterpret_cast<char*>(rightValues.data())}};
-    TRowSet rightBatch{.Columns = rightColumns.data(), .ColumnCount = 1, .RowCount = 2, .RefCount = 1};
+    TRowSet rightBatch{.ColumnCount = 1, .RowCount = 2, .Columns = rightColumns.data(), .RefCount = 1};
 
     const auto rows = OutputRows(RunJoinStage(kernels, EJoinType::Full, EJoinBuildSide::Auto, {leftBatch}, {rightBatch}),
         [](const TRowSet& out, int64_t row) {
@@ -885,10 +885,10 @@ TEST_F(JoinMaterialize, SemiAntiOutputsLeftColumnsOnly) {
         TColumn{.Data = reinterpret_cast<char*>(lk.data())},
         TColumn{.Data = reinterpret_cast<char*>(lv.data())},
     };
-    TRowSet lbatch{.Columns = lcols.data(), .ColumnCount = 2, .RowCount = 2, .RefCount = 1};
+    TRowSet lbatch{.ColumnCount = 2, .RowCount = 2, .Columns = lcols.data(), .RefCount = 1};
     std::vector<int64_t> rk = {2};
     std::vector<TColumn> rcols = {TColumn{.Data = reinterpret_cast<char*>(rk.data())}};
-    TRowSet rbatch{.Columns = rcols.data(), .ColumnCount = 1, .RowCount = 1, .RefCount = 1};
+    TRowSet rbatch{.ColumnCount = 1, .RowCount = 1, .Columns = rcols.data(), .RefCount = 1};
 
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
     for (const auto type : {EJoinType::LeftSemi, EJoinType::LeftAnti}) {
@@ -925,7 +925,7 @@ TEST_F(JoinMaterialize, GathersBoolAndDecimalWorkers) {
         TColumn{.Data = reinterpret_cast<char*>(lk.data())},
         TColumn{.Data = reinterpret_cast<char*>(flags.data()), .DataBitOffset = 2},
     };
-    TRowSet lbatch{.Columns = lcols.data(), .ColumnCount = 2, .RowCount = 2, .RefCount = 1};
+    TRowSet lbatch{.ColumnCount = 2, .RowCount = 2, .Columns = lcols.data(), .RefCount = 1};
 
     std::vector<int64_t> rk = {1};
     std::vector<qdb_bin_int> amounts = {{.Lo = 1234, .Hi = 0}};
@@ -933,7 +933,7 @@ TEST_F(JoinMaterialize, GathersBoolAndDecimalWorkers) {
         TColumn{.Data = reinterpret_cast<char*>(rk.data())},
         TColumn{.Data = reinterpret_cast<char*>(amounts.data())},
     };
-    TRowSet rbatch{.Columns = rcols.data(), .ColumnCount = 2, .RowCount = 1, .RefCount = 1};
+    TRowSet rbatch{.ColumnCount = 2, .RowCount = 1, .Columns = rcols.data(), .RefCount = 1};
 
     using TRow = std::tuple<std::optional<int64_t>, bool, std::optional<uint64_t>, std::optional<uint64_t>>;
     for (const auto build : AllBuildSides) {
@@ -971,13 +971,13 @@ TEST_P(JoinKernelTask, CrossJoinPairsSelectedRowsInStreamOrder) {
         TColumn{.Data = lnameBytes.data(), .Offsets = lnameOffsets.data(), .OffsetWidth = 8},
     };
     TRowSet lbatch{
-        .Columns = lcols.data(), .ColumnCount = 2, .RowCount = 3, .Selection = lsel.data(), .RefCount = 1};
+        .ColumnCount = 2, .RowCount = 3, .Columns = lcols.data(), .Selection = lsel.data(), .RefCount = 1};
 
     std::vector<int64_t> rv = {10, 20, 30};
     std::vector<uint8_t> rsel = {0, 1, 1};
     std::vector<TColumn> rcols = {TColumn{.Data = reinterpret_cast<char*>(rv.data())}};
     TRowSet rbatch{
-        .Columns = rcols.data(), .ColumnCount = 1, .RowCount = 3, .Selection = rsel.data(), .RefCount = 1};
+        .ColumnCount = 1, .RowCount = 3, .Columns = rcols.data(), .Selection = rsel.data(), .RefCount = 1};
 
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
     const auto kernel = compiler.CompileCrossJoin(
@@ -1025,8 +1025,8 @@ TEST_P(JoinKernelTask, CrossJoinMatchesNestedLoop) {
             }
             for (size_t i = 0; i < side.size(); ++i) {
                 RowSets.push_back(TRowSet{
-                    .Columns = Columns[i].data(), .ColumnCount = 1,
-                    .RowCount = static_cast<int64_t>(side[i].size()),
+                    .ColumnCount = 1, .RowCount = static_cast<int64_t>(side[i].size()),
+                    .Columns = Columns[i].data(),
                     .Selection = Selections[i].data(), .RefCount = 1});
             }
         }
@@ -1184,12 +1184,12 @@ TEST_F(JoinStringKey, InnerJoinMatchesAndMaterializes) {
     TStringColumn lk({"apple", "banana", "apple"});
     std::vector<int64_t> lv = {10, 20, 30};
     std::vector<TColumn> lcols = {lk.Column(), TColumn{.Data = reinterpret_cast<char*>(lv.data())}};
-    TRowSet lbatch{.Columns = lcols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
+    TRowSet lbatch{.ColumnCount = 2, .RowCount = 3, .Columns = lcols.data(), .RefCount = 1};
 
     TStringColumn rk({"banana", "apple", "cherry"});
     std::vector<int64_t> rv = {100, 200, 300};
     std::vector<TColumn> rcols = {rk.Column(), TColumn{.Data = reinterpret_cast<char*>(rv.data())}};
-    TRowSet rbatch{.Columns = rcols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
+    TRowSet rbatch{.ColumnCount = 2, .RowCount = 3, .Columns = rcols.data(), .RefCount = 1};
 
     using TRow = std::tuple<std::string, std::optional<int64_t>, std::optional<int64_t>>;
     for (const auto build : AllBuildSides) {
@@ -1237,9 +1237,9 @@ TEST_F(JoinStringKey, SemiAntiClonesRightKeysAndSurvivesRehash) {
     TStringColumn lk(leftKeys);
     std::vector<TColumn> lcols = {lk.Column(), TColumn{.Data = reinterpret_cast<char*>(lv.data())}};
     TRowSet lbatch{
-        .Columns = lcols.data(),
         .ColumnCount = 2,
         .RowCount = static_cast<int64_t>(leftKeys.size()),
+        .Columns = lcols.data(),
         .RefCount = 1,
     };
 
@@ -1259,9 +1259,9 @@ TEST_F(JoinStringKey, SemiAntiClonesRightKeysAndSurvivesRehash) {
         TStringColumn rk(rightKeys);
         std::vector<TColumn> rcols = {rk.Column()};
         TRowSet rbatch{
-            .Columns = rcols.data(),
             .ColumnCount = 1,
             .RowCount = static_cast<int64_t>(rightKeys.size()),
+            .Columns = rcols.data(),
             .Destroy = [](TRowSet* batch) {
                 auto& bytes = static_cast<TStringColumn*>(batch->Private)->Bytes;
                 std::ranges::fill(bytes, '#');
@@ -1299,7 +1299,7 @@ TEST_F(JoinStringKey, CompositeStringIntKey) {
         TColumn{.Data = reinterpret_cast<char*>(ln.data())},
         TColumn{.Data = reinterpret_cast<char*>(lv.data())},
     };
-    TRowSet lbatch{.Columns = lcols.data(), .ColumnCount = 3, .RowCount = 3, .RefCount = 1};
+    TRowSet lbatch{.ColumnCount = 3, .RowCount = 3, .Columns = lcols.data(), .RefCount = 1};
 
     TStringColumn rk({"a", "b", "a"});
     std::vector<int64_t> rn = {1, 1, 3};
@@ -1309,7 +1309,7 @@ TEST_F(JoinStringKey, CompositeStringIntKey) {
         TColumn{.Data = reinterpret_cast<char*>(rn.data())},
         TColumn{.Data = reinterpret_cast<char*>(rv.data())},
     };
-    TRowSet rbatch{.Columns = rcols.data(), .ColumnCount = 3, .RowCount = 3, .RefCount = 1};
+    TRowSet rbatch{.ColumnCount = 3, .RowCount = 3, .Columns = rcols.data(), .RefCount = 1};
 
     using TRow = std::tuple<std::string, std::optional<int64_t>, std::optional<int64_t>, std::optional<int64_t>>;
     for (const auto build : AllBuildSides) {
@@ -1387,7 +1387,7 @@ TEST_P(RowJoinStage, ChainsNullKeysAndStringPayload) {
         TColumn{.Data = reinterpret_cast<char*>(lk.data()), .Mask = lkMask.data()},
         TColumn{.Data = lnameBytes.data(), .Offsets = lnameOffsets.data(), .OffsetWidth = 8},
     };
-    TRowSet leftBatch{.Columns = lcols.data(), .ColumnCount = 2, .RowCount = 5, .RefCount = 1};
+    TRowSet leftBatch{.ColumnCount = 2, .RowCount = 5, .Columns = lcols.data(), .RefCount = 1};
 
     // Build (right): key 1 twice (a chain), NULL, 2, 9.
     std::vector<int64_t> rk = {1, 1, 0, 2, 9};
@@ -1397,7 +1397,7 @@ TEST_P(RowJoinStage, ChainsNullKeysAndStringPayload) {
         TColumn{.Data = reinterpret_cast<char*>(rk.data()), .Mask = rkMask.data()},
         TColumn{.Data = reinterpret_cast<char*>(rv.data())},
     };
-    TRowSet rightBatch{.Columns = rcols.data(), .ColumnCount = 2, .RowCount = 5, .RefCount = 1};
+    TRowSet rightBatch{.ColumnCount = 2, .RowCount = 5, .Columns = rcols.data(), .RefCount = 1};
 
     auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
     using TRow = std::tuple<int64_t, std::string, int64_t, int64_t>;
@@ -1445,7 +1445,7 @@ TEST_P(RowJoinStage, BuildLeftStringPayloadInBuildOrder) {
         TColumn{.Data = reinterpret_cast<char*>(lk.data())},
         TColumn{.Data = lnameBytes.data(), .Offsets = lnameOffsets.data(), .OffsetWidth = 8},
     };
-    TRowSet build{.Columns = lcols.data(), .ColumnCount = 2, .RowCount = 4, .RefCount = 1};
+    TRowSet build{.ColumnCount = 2, .RowCount = 4, .Columns = lcols.data(), .RefCount = 1};
 
     std::vector<int64_t> rk = {5, 6, 8};
     std::vector<int64_t> rv = {50, 60, 80};
@@ -1453,7 +1453,7 @@ TEST_P(RowJoinStage, BuildLeftStringPayloadInBuildOrder) {
         TColumn{.Data = reinterpret_cast<char*>(rk.data())},
         TColumn{.Data = reinterpret_cast<char*>(rv.data())},
     };
-    TRowSet probe{.Columns = rcols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
+    TRowSet probe{.ColumnCount = 2, .RowCount = 3, .Columns = rcols.data(), .RefCount = 1};
 
     auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
     using TRow = std::tuple<int64_t, std::string, int64_t, int64_t>;
@@ -1561,9 +1561,9 @@ private:
     TRowSet Batch(size_t input)
     {
         return TRowSet{
-            .Columns = Columns_[input].data(),
             .ColumnCount = 2,
             .RowCount = 2,
+            .Columns = Columns_[input].data(),
             .Destroy = [](TRowSet* batch) { ++*static_cast<int*>(batch->Private); },
             .Private = &Released_,
             .RefCount = 1,
@@ -1678,7 +1678,7 @@ TEST_P(RowJoinStage, ManyArenaBlocksAndSaltCollisions) {
         TColumn{.Data = reinterpret_cast<char*>(rk.data())},
         TColumn{.Data = reinterpret_cast<char*>(rv.data())},
     };
-    TRowSet build{.Columns = rcols.data(), .ColumnCount = 2, .RowCount = buildRows, .RefCount = 1};
+    TRowSet build{.ColumnCount = 2, .RowCount = buildRows, .Columns = rcols.data(), .RefCount = 1};
 
     std::vector<int64_t> lk(probeRows);
     for (int64_t i = 0; i < probeRows; ++i) {
@@ -1692,9 +1692,9 @@ TEST_P(RowJoinStage, ManyArenaBlocksAndSaltCollisions) {
     for (size_t b = 0; b < lcols.size(); ++b) {
         const int64_t start = static_cast<int64_t>(b) * probeBatchRows;
         probes.push_back(TRowSet{
-            .Columns = lcols[b].data(),
             .ColumnCount = 1,
             .RowCount = std::min(probeBatchRows, probeRows - start),
+            .Columns = lcols[b].data(),
             .RefCount = 1,
         });
     }
@@ -1763,9 +1763,9 @@ TEST_P(RowJoinStage, LeftOuterPadsUnmatchedProbeRows) {
         TColumn{.Data = lname1Bytes.data(), .Offsets = lname1Offsets.data(), .OffsetWidth = 8},
     };
     TRowSet probe1{
-        .Columns = lcols1.data(),
         .ColumnCount = 2,
         .RowCount = 5,
+        .Columns = lcols1.data(),
         .Selection = selection1.data(),
         .RefCount = 1,
     };
@@ -1778,7 +1778,7 @@ TEST_P(RowJoinStage, LeftOuterPadsUnmatchedProbeRows) {
         TColumn{.Data = reinterpret_cast<char*>(lk2.data()), .Mask = lk2Mask.data()},
         TColumn{.Data = lname2Bytes.data(), .Offsets = lname2Offsets.data(), .OffsetWidth = 8},
     };
-    TRowSet probe2{.Columns = lcols2.data(), .ColumnCount = 2, .RowCount = 2, .RefCount = 1};
+    TRowSet probe2{.ColumnCount = 2, .RowCount = 2, .Columns = lcols2.data(), .RefCount = 1};
 
     // Build: (1, 100, "x"), (1, NULL, "yy"), (NULL, 300, "null"), (2, 400, NULL), (9, 500, "nine").
     std::vector<int64_t> rk = {1, 1, 0, 2, 9};
@@ -1798,7 +1798,7 @@ TEST_P(RowJoinStage, LeftOuterPadsUnmatchedProbeRows) {
             .OffsetWidth = 8,
         },
     };
-    TRowSet build{.Columns = rcols.data(), .ColumnCount = 3, .RowCount = 5, .RefCount = 1};
+    TRowSet build{.ColumnCount = 3, .RowCount = 5, .Columns = rcols.data(), .RefCount = 1};
 
     auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Left);
     using TRow = std::tuple<
@@ -1857,7 +1857,7 @@ TEST_P(RowJoinStage, RightOuterMultiColumnKeyBuildsLeft) {
         TColumn{.Data = reinterpret_cast<char*>(lb.data()), .Mask = lbMask.data()},
         TColumn{.Data = reinterpret_cast<char*>(lv.data())},
     };
-    TRowSet build{.Columns = lcols.data(), .ColumnCount = 3, .RowCount = 5, .RefCount = 1};
+    TRowSet build{.ColumnCount = 3, .RowCount = 5, .Columns = lcols.data(), .RefCount = 1};
 
     // Probe: (1, 10, 1), (1, 30, 2), (2, 20, 3), (3, NULL, 4), (2, 10, 5).
     std::vector<int64_t> ra = {1, 1, 2, 3, 2};
@@ -1869,7 +1869,7 @@ TEST_P(RowJoinStage, RightOuterMultiColumnKeyBuildsLeft) {
         TColumn{.Data = reinterpret_cast<char*>(rb.data()), .Mask = rbMask.data()},
         TColumn{.Data = reinterpret_cast<char*>(rv.data())},
     };
-    TRowSet probe{.Columns = rcols.data(), .ColumnCount = 3, .RowCount = 5, .RefCount = 1};
+    TRowSet probe{.ColumnCount = 3, .RowCount = 5, .Columns = rcols.data(), .RefCount = 1};
 
     auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
         leftType, rightType, {{"la", "ra"}, {"lb", "rb"}}, EJoinType::Right);
@@ -1912,7 +1912,7 @@ TEST_P(RowJoinStage, LeftOuterEmptySides) {
 
     std::vector<int64_t> lk = {4, 5, 4};
     std::vector<TColumn> lcols = {TColumn{.Data = reinterpret_cast<char*>(lk.data())}};
-    TRowSet probe{.Columns = lcols.data(), .ColumnCount = 1, .RowCount = 3, .RefCount = 1};
+    TRowSet probe{.ColumnCount = 1, .RowCount = 3, .Columns = lcols.data(), .RefCount = 1};
     std::vector<std::pair<int64_t, std::optional<std::string>>> got;
     for (auto& out : RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, {probe}, {})) {
         for (int64_t i = 0; i < out.RowCount; ++i) {
@@ -1932,7 +1932,7 @@ TEST_P(RowJoinStage, LeftOuterEmptySides) {
         TColumn{.Data = reinterpret_cast<char*>(rk.data())},
         TColumn{.Data = rsBytes.data(), .Offsets = rsOffsets.data(), .OffsetWidth = 8},
     };
-    TRowSet build{.Columns = rcols.data(), .ColumnCount = 2, .RowCount = 1, .RefCount = 1};
+    TRowSet build{.ColumnCount = 2, .RowCount = 1, .Columns = rcols.data(), .RefCount = 1};
     EXPECT_TRUE(RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, {}, {build}).empty());
 }
 
@@ -1980,7 +1980,7 @@ TEST_P(RowJoinStage, SemiAntiEmitsEachLeftRowOnceFromEitherBuildSide) {
     TStringColumn lname1({"a", "bb", "n", "c"});
     TNullableColumn<int64_t> lv1({10, std::nullopt, 30, 40});
     std::vector<TColumn> lcols1 = {lk1.Column(), lname1.Column(), lv1.Column()};
-    TRowSet left1{.Columns = lcols1.data(), .ColumnCount = 3, .RowCount = 4, .RefCount = 1};
+    TRowSet left1{.ColumnCount = 3, .RowCount = 4, .Columns = lcols1.data(), .RefCount = 1};
     // Left batch 2: (5, "e", 50), (7, "z", 70) unselected, (NULL, "m", NULL), (2, "d", 80).
     TNullableColumn<int64_t> lk2({5, 7, std::nullopt, 2});
     TStringColumn lname2({"e", "z", "m", "d"});
@@ -1988,9 +1988,9 @@ TEST_P(RowJoinStage, SemiAntiEmitsEachLeftRowOnceFromEitherBuildSide) {
     std::vector<uint8_t> selection2 = {1, 0, 1, 1};
     std::vector<TColumn> lcols2 = {lk2.Column(), lname2.Column(), lv2.Column()};
     TRowSet left2{
-        .Columns = lcols2.data(),
         .ColumnCount = 3,
         .RowCount = 4,
+        .Columns = lcols2.data(),
         .Selection = selection2.data(),
         .RefCount = 1,
     };
@@ -1998,14 +1998,14 @@ TEST_P(RowJoinStage, SemiAntiEmitsEachLeftRowOnceFromEitherBuildSide) {
     // Right batch 1: 1, 1, NULL, 9. Right batch 2: 1, 2, 5 (unselected), 1, NULL.
     TNullableColumn<int64_t> rk1({1, 1, std::nullopt, 9});
     std::vector<TColumn> rcols1 = {rk1.Column()};
-    TRowSet right1{.Columns = rcols1.data(), .ColumnCount = 1, .RowCount = 4, .RefCount = 1};
+    TRowSet right1{.ColumnCount = 1, .RowCount = 4, .Columns = rcols1.data(), .RefCount = 1};
     TNullableColumn<int64_t> rk2({1, 2, 5, 1, std::nullopt});
     std::vector<uint8_t> rightSelection2 = {1, 1, 0, 1, 1};
     std::vector<TColumn> rcols2 = {rk2.Column()};
     TRowSet right2{
-        .Columns = rcols2.data(),
         .ColumnCount = 1,
         .RowCount = 5,
+        .Columns = rcols2.data(),
         .Selection = rightSelection2.data(),
         .RefCount = 1,
     };
@@ -2043,10 +2043,10 @@ TEST_P(RowJoinStage, SemiAntiEmptySides) {
     TStringColumn lname({"x", "y", "z"});
     TNullableColumn<int64_t> lv({1, 2, std::nullopt});
     std::vector<TColumn> lcols = {lk.Column(), lname.Column(), lv.Column()};
-    TRowSet left{.Columns = lcols.data(), .ColumnCount = 3, .RowCount = 3, .RefCount = 1};
+    TRowSet left{.ColumnCount = 3, .RowCount = 3, .Columns = lcols.data(), .RefCount = 1};
     TNullableColumn<int64_t> rk({4});
     std::vector<TColumn> rcols = {rk.Column()};
-    TRowSet right{.Columns = rcols.data(), .ColumnCount = 1, .RowCount = 1, .RefCount = 1};
+    TRowSet right{.ColumnCount = 1, .RowCount = 1, .Columns = rcols.data(), .RefCount = 1};
 
     const auto null = std::nullopt;
     for (auto buildSide : {EJoinBuildSide::Left, EJoinBuildSide::Right}) {
@@ -2087,7 +2087,7 @@ TEST_P(RowJoinStage, SemiAntiManyBlocks) {
         TColumn{.Data = reinterpret_cast<char*>(lk.data())},
         TColumn{.Data = reinterpret_cast<char*>(lv.data())},
     };
-    TRowSet left{.Columns = lcols.data(), .ColumnCount = 2, .RowCount = leftRows, .RefCount = 1};
+    TRowSet left{.ColumnCount = 2, .RowCount = leftRows, .Columns = lcols.data(), .RefCount = 1};
     std::vector<int64_t> rk;
     for (int64_t i = 0; i < leftRows; i += 3) {
         rk.push_back(i);
@@ -2101,7 +2101,7 @@ TEST_P(RowJoinStage, SemiAntiManyBlocks) {
             SCOPED_TRACE(JoinTypeName(type));
             left.RefCount = 1;
             std::vector<TRowSet> rights(3, TRowSet{
-                .Columns = rcols.data(), .ColumnCount = 1, .RowCount = rightRows, .RefCount = 1});
+                .ColumnCount = 1, .RowCount = rightRows, .Columns = rcols.data(), .RefCount = 1});
             auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, type);
             std::vector<int64_t> got;
             for (auto& out : RunRowJoin(GetParam(), spec, buildSide, {left}, rights)) {
@@ -2180,9 +2180,9 @@ TEST_P(RowJoinStage, BuildRowsOwnTheirStrings) {
         NTest::TStageKernelRun run(
             kernels.Slot, RowJoinStageWords(kernels, EJoinBuildSide::Right, TestProbeHoldBytes), nullptr, 2);
         run.Add(TRowSet{
-            .Columns = rcols.data(),
             .ColumnCount = 3,
             .RowCount = 6,
+            .Columns = rcols.data(),
             .Selection = selection.data(),
             .Destroy = scribble,
             .Private = &strings,
@@ -2191,7 +2191,7 @@ TEST_P(RowJoinStage, BuildRowsOwnTheirStrings) {
         run.End(1);
         run.Run();
         EXPECT_EQ(strings.Destroyed, 1) << "the build batch is given back before the probe";
-        run.Add(TRowSet{.Columns = lcols.data(), .ColumnCount = 3, .RowCount = 5, .RefCount = 1}, 0);
+        run.Add(TRowSet{.ColumnCount = 3, .RowCount = 5, .Columns = lcols.data(), .RefCount = 1}, 0);
         run.End(0);
         run.Run();
         using TRow = std::tuple<int64_t, std::optional<std::string>, std::optional<std::string>>;
@@ -2280,9 +2280,9 @@ TEST_P(RowJoinStage, BuildLeftRowsOwnTheirStrings) {
         NTest::TStageKernelRun run(
             kernels.Slot, RowJoinStageWords(kernels, EJoinBuildSide::Left, TestProbeHoldBytes), nullptr, 2);
         run.Add(TRowSet{
-            .Columns = lcols.data(),
             .ColumnCount = 3,
             .RowCount = 6,
+            .Columns = lcols.data(),
             .Selection = selection.data(),
             .Destroy = scribble,
             .Private = &strings,
@@ -2291,7 +2291,7 @@ TEST_P(RowJoinStage, BuildLeftRowsOwnTheirStrings) {
         run.End(0);
         run.Run();
         EXPECT_EQ(strings.Destroyed, 1) << "the build batch is given back before the probe";
-        run.Add(TRowSet{.Columns = rcols.data(), .ColumnCount = 3, .RowCount = 4, .RefCount = 1}, 1);
+        run.Add(TRowSet{.ColumnCount = 3, .RowCount = 4, .Columns = rcols.data(), .RefCount = 1}, 1);
         run.End(1);
         run.Run();
         using TRow = std::tuple<std::optional<int64_t>, std::optional<std::string>, std::optional<std::string>>;
@@ -2381,9 +2381,9 @@ THeldChunksRun RunHeldChunks(EKernelBackend backend, EJoinType type, bool stopAf
             &counters, 2);
         for (auto& columns : probeCols) {
             task.Add(TRowSet{
-                .Columns = columns.data(),
                 .ColumnCount = 1,
                 .RowCount = probeBatchRows,
+                .Columns = columns.data(),
                 .Destroy = [](TRowSet* batch) { ++*static_cast<int*>(batch->Private); },
                 .Private = &run.DestroyedProbes,
                 .RefCount = 1,
@@ -2391,7 +2391,7 @@ THeldChunksRun RunHeldChunks(EKernelBackend backend, EJoinType type, bool stopAf
             EXPECT_TRUE(task.Taken(1 - build));
         }
         task.End(1 - build);
-        task.Push(TRowSet{.Columns = buildCols.data(), .ColumnCount = 2, .RowCount = buildRows, .RefCount = 1}, build);
+        task.Push(TRowSet{.ColumnCount = 2, .RowCount = buildRows, .Columns = buildCols.data(), .RefCount = 1}, build);
         task.End(build);
         auto result = NScheduler::ETaskResult::OK;
         while (result != NScheduler::ETaskResult::FINISHED && !(stopAfterFirst && !run.Chunks.empty())) {

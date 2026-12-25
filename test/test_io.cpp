@@ -882,9 +882,9 @@ TEST(IOTest, SinkPrintsF32AtFloatPrecision) {
     };
     TColumn column{.Data = reinterpret_cast<char*>(const_cast<float*>(values.data()))};
     TRowSet rowSet{
-        .Columns = &column,
         .ColumnCount = 1,
         .RowCount = static_cast<int64_t>(values.size()),
+        .Columns = &column,
         .RefCount = 1,
     };
     const std::vector<TColumnSchema> columns{
@@ -932,9 +932,9 @@ TEST(IOTest, SinksPrintEveryValueKind) {
         {},
     };
     TRowSet rowSet{
-        .Columns = columns.data(),
         .ColumnCount = static_cast<int64_t>(columns.size()),
         .RowCount = 3,
+        .Columns = columns.data(),
         .RefCount = 1,
     };
     const std::vector<TColumnSchema> schemaColumns{

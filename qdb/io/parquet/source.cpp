@@ -203,9 +203,9 @@ void RecordBatchToRowSet(
     }
 
     rowSet = {
-        .Columns = data->Columns.data(),
         .ColumnCount = numCols,
         .RowCount = len,
+        .Columns = data->Columns.data(),
         .Selection = nullptr,
         .Destroy = DestroyBatch,
         .Private = data,
@@ -1483,9 +1483,9 @@ bool TParquetSource::NextWindowed(TRowSet& rowSet, IScanFilter* filter) {
         }
         windowed.Pool.Trim();
         rowSet = TRowSet{
-            .Columns = nullptr,
             .ColumnCount = static_cast<int64_t>(columns),
             .RowCount = rows,
+            .Columns = nullptr,
             .Selection = nullptr,
             .Hash = nullptr,
             .Destroy = DestroyBatchWindows,
@@ -1570,9 +1570,9 @@ size_t TParquetSource::ReadWindow(size_t start, int64_t rows, TRowSet& view) {
         Advance(rows, nullptr);
     }
     view = TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = static_cast<int64_t>(columns.size()),
         .RowCount = rows,
+        .Columns = columns.data(),
         .Selection = nullptr,
         .Hash = nullptr,
         .Destroy = nullptr,
@@ -1635,9 +1635,9 @@ size_t TParquetSource::FilterKeys(
         };
     }
     TRowSet keys{
-        .Columns = columns.data(),
         .ColumnCount = static_cast<int64_t>(columns.size()),
         .RowCount = rows,
+        .Columns = columns.data(),
         .Selection = nullptr,
         .Hash = nullptr,
         .Destroy = nullptr,

@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/annotate_type.h>
@@ -76,7 +76,7 @@ TEST(ProjectKernel, ComputesF64AndI64Columns) {
         TColumn{.Data = reinterpret_cast<char*>(d.data())},
         TColumn{.Data = reinterpret_cast<char*>(k.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 3, .RowCount = 3, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 3, .RowCount = 3, .Columns = cols.data(), .RefCount = 1};
 
     auto output = NTest::ExecuteProjectKernel(kernel, batch, {8, 8});
     ASSERT_EQ(output.ColumnCount, 2);
@@ -104,7 +104,7 @@ TEST(ProjectKernel, CompilesFromKernelSpec) {
     std::array<TColumn, 1> cols = {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 1, .RowCount = 3, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 1, .RowCount = 3, .Columns = cols.data(), .RefCount = 1};
     auto output = NTest::ExecuteProjectKernel(kernel, batch, {8});
     const auto* result = reinterpret_cast<const int64_t*>(output.Columns[0].Data);
     EXPECT_EQ(std::vector<int64_t>(result, result + 3), (std::vector<int64_t>{11, 12, 13}));
@@ -131,7 +131,7 @@ TEST(ProjectKernel, CastsIntegerIfBranchesBeforeLoweringPhi) {
         TColumn{.Data = reinterpret_cast<char*>(d.data())},
         TColumn{.Data = reinterpret_cast<char*>(qty.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 2, .RowCount = 3, .Columns = cols.data(), .RefCount = 1};
     // The native annotator unifies the branches (i32 qty, i64 literal 0) to i64.
     auto output = NTest::ExecuteProjectKernel(kernel, batch, {8});
     const auto* result = reinterpret_cast<const int64_t*>(output.Columns[0].Data);
@@ -178,9 +178,9 @@ TEST(ProjectKernel, RegexpReplaceUsesCompiledQueryHandle) {
         },
     };
     TRowSet batch{
-        .Columns = columns.data(),
         .ColumnCount = 1,
         .RowCount = static_cast<int64_t>(values.size()),
+        .Columns = columns.data(),
         .RefCount = 1,
     };
     auto output = NTest::ExecuteProjectKernel(
@@ -266,9 +266,9 @@ TEST_P(ProjectKernelTask, ProjectsEveryBatchAndReleasesIt) {
         std::vector{NScheduler::TInputPort{.Connection = &input}}, NScheduler::TOutputPort{.Connection = &output});
     for (size_t i = 0; i < values.size(); ++i) {
         ASSERT_TRUE(input.Push(0, TRowSet{
-            .Columns = &columns[i],
             .ColumnCount = 1,
             .RowCount = static_cast<int64_t>(values[i].size()),
+            .Columns = &columns[i],
             .Destroy = CountRelease,
             .Private = &released,
             .RefCount = 1,
@@ -321,7 +321,7 @@ TEST_P(ProjectKernelTask, HandsOnTheSelectedRows) {
     std::array<uint8_t, 3> selection = {1, 0, 1};
     TColumn column{.Data = reinterpret_cast<char*>(values.data())};
     auto output = NTest::ExecuteStageKernel(kernel,
-        {.Columns = &column, .ColumnCount = 1, .RowCount = 3, .Selection = selection.data(), .RefCount = 1},
+        {.ColumnCount = 1, .RowCount = 3, .Columns = &column, .Selection = selection.data(), .RefCount = 1},
         Words(kernel));
     ASSERT_EQ(output.RowCount, 2);
     EXPECT_EQ(output.Selection, nullptr);
@@ -340,7 +340,7 @@ TEST_P(ProjectKernelTask, ComputesNullableColumnsWithTheirValidity) {
     std::array<uint8_t, 1> validity = {0b0101};
     TColumn column{.Data = reinterpret_cast<char*>(values.data()), .Mask = validity.data()};
     auto output = NTest::ExecuteStageKernel(kernel,
-        {.Columns = &column, .ColumnCount = 1, .RowCount = 4, .RefCount = 1},
+        {.ColumnCount = 1, .RowCount = 4, .Columns = &column, .RefCount = 1},
         Words(kernel, /*nullable=*/true));
     ASSERT_NE(output.Columns[1].Mask, nullptr);
     EXPECT_EQ(output.Columns[1].Mask[0] & 0b1111, 0b0101);
@@ -361,7 +361,7 @@ TEST_P(ProjectKernelTask, RaisesRowErrorsOfSelectedRowsOnly) {
     std::array<uint8_t, 3> selected = {1, 1, 1};
     auto run = [&](uint8_t* selection) {
         return NTest::ExecuteStageKernel(kernel,
-            {.Columns = &column, .ColumnCount = 1, .RowCount = 3, .Selection = selection, .RefCount = 1},
+            {.ColumnCount = 1, .RowCount = 3, .Columns = &column, .Selection = selection, .RefCount = 1},
             Words(kernel));
     };
     auto output = run(dense.data());

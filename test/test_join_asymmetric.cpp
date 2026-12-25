@@ -6,7 +6,7 @@
 
 #include <qdb/exec/join_exec.h>
 #include <qdb/exec/planner_helpers.h>
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/join.h>
@@ -1418,9 +1418,9 @@ public:
         }
         auto& batch = Batches_[Fetched_++];
         rowSet = TRowSet{
-            .Columns = batch.Columns.data(),
             .ColumnCount = 2,
             .RowCount = static_cast<int64_t>(batch.Keys.size()),
+            .Columns = batch.Columns.data(),
             .Destroy = [](TRowSet* released) {
                 ++static_cast<TSideInput*>(released->Private)->Released_;
             },

@@ -65,6 +65,63 @@ TEST(SPSC, SupportsMoveOnlyValues) {
     EXPECT_EQ(*value, 42);
 }
 
+TEST(SPSC, PreservesCapacityAndOrderAcrossWraparound) {
+    for (size_t capacity : {1, 2, 3, 7}) {
+        SCOPED_TRACE(capacity);
+        TSPSC<int> queue(capacity);
+        int value = -1;
+        for (int round = 0; round < 200; ++round) {
+            for (size_t i = 0; i < capacity; ++i) {
+                int item = round * capacity + i;
+                ASSERT_TRUE(queue.TryPush(std::move(item)));
+            }
+            EXPECT_FALSE(queue.CanPush());
+            int extra = -2;
+            EXPECT_FALSE(queue.TryPush(std::move(extra)));
+            for (size_t i = 0; i < capacity; ++i) {
+                ASSERT_TRUE(queue.TryPop(value));
+                EXPECT_EQ(value, round * capacity + i);
+            }
+            EXPECT_TRUE(queue.Empty());
+            value = -1;
+            EXPECT_FALSE(queue.TryPop(value));
+            EXPECT_EQ(value, -1);
+        }
+    }
+}
+
+// Slots hold values raw: a popped one is moved out, the ones left go with the queue.
+TEST(SPSC, DestroysRemainingValuesOnce) {
+    struct TDeleter {
+        int* Destroyed;
+        void operator()(int* value) const {
+            ++*Destroyed;
+            delete value;
+        }
+    };
+    using TValue = std::unique_ptr<int, TDeleter>;
+    int destroyed = 0;
+    {
+        TSPSC<TValue> queue(3);
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_TRUE(queue.TryPush(TValue(new int(i), TDeleter{&destroyed})));
+        }
+        TValue value(nullptr, TDeleter{&destroyed});
+        for (int i = 0; i < 2; ++i) {
+            ASSERT_TRUE(queue.TryPop(value));
+            EXPECT_EQ(*value, i);
+            value.reset();
+        }
+        EXPECT_EQ(destroyed, 2);
+        // The second push wraps to the first slot.
+        for (int i = 3; i < 5; ++i) {
+            ASSERT_TRUE(queue.TryPush(TValue(new int(i), TDeleter{&destroyed})));
+        }
+        EXPECT_EQ(destroyed, 2);
+    }
+    EXPECT_EQ(destroyed, 5);
+}
+
 TEST(MPSC, PreservesCapacityAndOrderAcrossWraparound) {
     for (size_t capacity : {1, 2, 3, 7}) {
         SCOPED_TRACE(capacity);

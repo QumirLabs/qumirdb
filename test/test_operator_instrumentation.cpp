@@ -146,7 +146,7 @@ TEST(OperatorInstrumentation, CountsSelectedNonNullPayloadAndBothOffsetWidths) {
                 .Offsets = large ? static_cast<void*>(wide.data()) : static_cast<void*>(narrow.data()),
                 .OffsetWidth = static_cast<uint8_t>(large ? 8 : 4)},
         };
-        TRowSet batch{.Columns = columns, .ColumnCount = 2, .RowCount = 4,
+        TRowSet batch{.ColumnCount = 2, .RowCount = 4, .Columns = columns,
             .Selection = selection.data(), .RefCount = 1};
         TRowSetInstrumentation counters{.Kernel = kernel, .Widths = {4, -1}};
         counters.Add(batch);
@@ -168,7 +168,7 @@ TEST(OperatorInstrumentation, BackpressureRetriesDoNotCountFailedPushOrEmptyFetc
     connection.Resize(1, 1);
     int64_t value = 42;
     TColumn column{.Data = reinterpret_cast<char*>(&value)};
-    TRowSet batch{.Columns = &column, .ColumnCount = 1, .RowCount = 1, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 1, .RowCount = 1, .Columns = &column, .RefCount = 1};
     TRowSetInstrumentation sent{.Kernel = kernel, .Widths = {8}};
     TRowSetInstrumentation received{.Kernel = kernel, .Widths = {8}};
     TOutputPort output{.Connection = &connection, .Instrumentation = &sent};
@@ -222,7 +222,7 @@ TEST(OperatorInstrumentation, CountsSwissGrowthAfterAnotherTableMovesToRows) {
         {{0, 1}, {0}}, 2, {.Layout = EAggregateTableLayout::Row, .InitialGroups = 1024},
         kernels.Sets.StringMetadataBuffers, {.InitialCapacity = 8}, kernels.Merge.StringMetadataBuffers);
     for (auto& output : NTest::RunStageKernel(kernels.Slot, words,
-             {TRowSet{.Columns = columns.data(), .ColumnCount = 2, .RowCount = 100, .RefCount = 1}}, &counters))
+             {TRowSet{.ColumnCount = 2, .RowCount = 100, .Columns = columns.data(), .RefCount = 1}}, &counters))
     {
         Release(&output);
     }
@@ -261,7 +261,7 @@ TEST(OperatorInstrumentation, StringStateMemoryCountsOnlyTheGroupsAfterRehash) {
             {.Data = data.data(), .Offsets = offsets.data(), .OffsetWidth = 8}};
         auto outputs = NTest::RunStageKernel(kernels.Slot,
             NTest::AggregateWords(kernels, {.InitialCapacity = 8}),
-            {TRowSet{.Columns = columns, .ColumnCount = 2, .RowCount = groups, .RefCount = 1}}, &counters);
+            {TRowSet{.ColumnCount = 2, .RowCount = groups, .Columns = columns, .RefCount = 1}}, &counters);
         EXPECT_EQ(counters.Groups, static_cast<uint64_t>(groups));
         EXPECT_GT(counters.Rehashes, 0u);
         for (auto& output : outputs) {
@@ -296,7 +296,7 @@ TEST(OperatorInstrumentation, ReportsFilterAggregateCardinalitiesInBothScheduler
         }
         TColumn columns[] = {{.Data = reinterpret_cast<char*>(keys.data())},
             {.Data = reinterpret_cast<char*>(values.data())}};
-        TRowSet batch{.Columns = columns, .ColumnCount = 2, .RowCount = 100, .RefCount = 1};
+        TRowSet batch{.ColumnCount = 2, .RowCount = 100, .Columns = columns, .RefCount = 1};
         TMockSource source({"k", "v"}, {batch});
         auto plan = SqlPlan("SELECT k, SUM(v) AS s FROM t WHERE v >= 10 GROUP BY k", source);
         TSettings settings;
@@ -336,7 +336,7 @@ TEST(OperatorInstrumentation, WindowRetainsItsInputUpToItsOutput) {
         std::array<int64_t, 4> values = {5, 3, 2, 4};
         TColumn columns[] = {{.Data = reinterpret_cast<char*>(keys.data())},
             {.Data = reinterpret_cast<char*>(values.data())}};
-        TRowSet batch{.Columns = columns, .ColumnCount = 2, .RowCount = 4, .RefCount = 1};
+        TRowSet batch{.ColumnCount = 2, .RowCount = 4, .Columns = columns, .RefCount = 1};
         TMockSource source({"k", "v"}, {batch, batch});
         auto plan = SqlPlan("SELECT k, v, SUM(v) OVER (PARTITION BY k ORDER BY v) AS s FROM t", source);
         TSettings settings;
@@ -371,8 +371,8 @@ TEST(OperatorInstrumentation, WindowRangesCountOnlyTheRowsOfTheirInput) {
             {.Data = reinterpret_cast<char*>(values.data())}};
         TColumn second[] = {{.Data = reinterpret_cast<char*>(keys.data() + 100)},
             {.Data = reinterpret_cast<char*>(values.data() + 100)}};
-        TMockSource t({"k", "v"}, {{.Columns = first, .ColumnCount = 2, .RowCount = 100, .RefCount = 1}});
-        TMockSource u({"k", "v"}, {{.Columns = second, .ColumnCount = 2, .RowCount = 100, .RefCount = 1}});
+        TMockSource t({"k", "v"}, {{.ColumnCount = 2, .RowCount = 100, .Columns = first, .RefCount = 1}});
+        TMockSource u({"k", "v"}, {{.ColumnCount = 2, .RowCount = 100, .Columns = second, .RefCount = 1}});
         auto plan = SqlPlan(
             "SELECT k, SUM(v) OVER (ORDER BY k) AS s FROM (SELECT k, v FROM t UNION ALL SELECT k, v FROM u)", t, &u);
         TSettings settings;
@@ -417,8 +417,8 @@ TEST(OperatorInstrumentation, StreamingResidualsKeepCountersAcrossFinalization) 
                 {.Data = reinterpret_cast<char*>(leftValues.data())}};
             TColumn rightColumns[] = {{.Data = reinterpret_cast<char*>(rightKeys.data())},
                 {.Data = reinterpret_cast<char*>(rightValues.data())}};
-            TRowSet leftBatch{.Columns = leftColumns, .ColumnCount = 2, .RowCount = 4, .RefCount = 1};
-            TRowSet rightBatch{.Columns = rightColumns, .ColumnCount = 2, .RowCount = 4, .RefCount = 1};
+            TRowSet leftBatch{.ColumnCount = 2, .RowCount = 4, .Columns = leftColumns, .RefCount = 1};
+            TRowSet rightBatch{.ColumnCount = 2, .RowCount = 4, .Columns = rightColumns, .RefCount = 1};
             TMockSource left({"lk", "lv"}, {leftBatch});
             TMockSource right({"rk", "rv"}, {rightBatch});
             auto residual = NKernel::NOz::Bin("<"_op, NKernel::NOz::Ident("lv"), NKernel::NOz::Ident("rv"));
@@ -469,12 +469,12 @@ TEST(OperatorInstrumentation, UnionShufflesKeepTheirOwnInputSchemas) {
         }
         TColumn columns[] = {{.Data = reinterpret_cast<char*>(keys.data())},
             {.Data = reinterpret_cast<char*>(values.data())}};
-        TRowSet batch{.Columns = columns, .ColumnCount = 2, .RowCount = 100, .RefCount = 1};
+        TRowSet batch{.ColumnCount = 2, .RowCount = 100, .Columns = columns, .RefCount = 1};
         TMockSource first({"k", "v"}, {batch});
         std::array<int64_t, 10> matches;
         std::iota(matches.begin(), matches.end(), 0);
         TColumn matchColumn{.Data = reinterpret_cast<char*>(matches.data())};
-        TRowSet matchBatch{.Columns = &matchColumn, .ColumnCount = 1, .RowCount = 10, .RefCount = 1};
+        TRowSet matchBatch{.ColumnCount = 1, .RowCount = 10, .Columns = &matchColumn, .RefCount = 1};
         TMockSource second({"r"}, {matchBatch});
         TMockSource third({"k", "v"}, {batch});
         TMockSource fourth({"r"}, {matchBatch});
@@ -539,7 +539,7 @@ TEST(OperatorInstrumentation, ShuffleAccountsTheBuffersOfItsOpenOutputs) {
         selected[9998] = selected[9999] = 0xff;
         TColumn columns[] = {{.Data = reinterpret_cast<char*>(keys.data())},
             {.Data = reinterpret_cast<char*>(values.data())}};
-        TRowSet batch{.Columns = columns, .ColumnCount = 2, .RowCount = 10000,
+        TRowSet batch{.ColumnCount = 2, .RowCount = 10000, .Columns = columns,
             .Selection = selected.data(), .RefCount = 1};
         auto i64 = TestTypes().MakeInteger();
         auto schema = TestTypes().MakeStruct(std::vector<std::pair<std::string, TTypePtr>>{
@@ -640,7 +640,7 @@ TEST(OperatorInstrumentation, KernelsReportToTheCountersOfTheirTask) {
     output.SetRowLayouts(RowLayouts(schema));
     TTaskInstrumentationSetup setup(node);
     task.ConfigureInstrumentation(setup);
-    ASSERT_TRUE(input.Push(0, TRowSet{.Columns = &column, .ColumnCount = 1, .RowCount = 4, .RefCount = 1}));
+    ASSERT_TRUE(input.Push(0, TRowSet{.ColumnCount = 1, .RowCount = 4, .Columns = &column, .RefCount = 1}));
     TExecutionState state(1);
     TExecutionContext context{.State = &state};
 
@@ -688,8 +688,8 @@ TEST(OperatorInstrumentation, KernelsReportTheirHashTables) {
     EXPECT_EQ(ExecuteTask(node, context), ETaskResult::NEED_DATA);
     const auto& counters = *node.Instrumentation;
     EXPECT_FALSE(counters.HasHash);
-    ASSERT_TRUE(input.Push(0, TRowSet{.Columns = &first, .ColumnCount = 1, .RowCount = 50, .RefCount = 1}));
-    ASSERT_TRUE(input.Push(0, TRowSet{.Columns = &second, .ColumnCount = 1, .RowCount = 50, .RefCount = 1}));
+    ASSERT_TRUE(input.Push(0, TRowSet{.ColumnCount = 1, .RowCount = 50, .Columns = &first, .RefCount = 1}));
+    ASSERT_TRUE(input.Push(0, TRowSet{.ColumnCount = 1, .RowCount = 50, .Columns = &second, .RefCount = 1}));
     EXPECT_EQ(ExecuteTask(node, context), ETaskResult::NEED_DATA);
     EXPECT_EQ(counters.Groups, 100u);
     EXPECT_EQ(counters.HashCapacity, 128u);

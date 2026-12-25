@@ -1,6 +1,6 @@
 #pragma once
 
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>
@@ -33,7 +33,7 @@ inline TRowSet KeyValBatch(int64_t* keys, int64_t* vals, int64_t rows, std::vect
 {
     cols = {TColumn{.Data = reinterpret_cast<char*>(keys)},
             TColumn{.Data = reinterpret_cast<char*>(vals)}};
-    return TRowSet{.Columns = cols.data(), .ColumnCount = 2, .RowCount = rows, .RefCount = 1};
+    return TRowSet{.ColumnCount = 2, .RowCount = rows, .Columns = cols.data(), .RefCount = 1};
 }
 
 // Fixture directory, removed with the test.

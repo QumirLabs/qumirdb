@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/kernel/annotate_type.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/finalize.h>
@@ -59,9 +59,9 @@ struct TKeyValueBatch {
             TColumn{.Data = reinterpret_cast<char*>(Values.data())},
         };
         return TRowSet{
-            .Columns = Columns.data(),
             .ColumnCount = 2,
             .RowCount = static_cast<int64_t>(Keys.size()),
+            .Columns = Columns.data(),
             .Selection = selection,
             .RefCount = 1,
         };

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 
 #include <cstdint>
 #include <span>

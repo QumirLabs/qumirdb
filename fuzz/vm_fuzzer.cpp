@@ -1,6 +1,6 @@
 #include "pipeline.h"
 
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/io/schema.h>
 #include <qdb/io/text/sink.h>
 #include <qdb/kernel/finalize.h>

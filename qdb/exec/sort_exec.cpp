@@ -430,9 +430,9 @@ bool TMergeProcessor::Next(TRowSet& rowSet)
     }
 
     rowSet = TRowSet{
-        .Columns = data->Columns.data(),
         .ColumnCount = static_cast<int64_t>(data->Columns.size()),
         .RowCount = static_cast<int64_t>(n),
+        .Columns = data->Columns.data(),
         .Selection = nullptr,
         .Destroy = DestroySortedRowSet,
         .Private = data,
@@ -487,9 +487,9 @@ bool TLimitProcessor::Process(TRowSet& input, TRowSet& rowSet)
     }
 
     rowSet = TRowSet{
-        .Columns = input.Columns,
         .ColumnCount = input.ColumnCount,
         .RowCount = input.RowCount,
+        .Columns = input.Columns,
         .Selection = data->Selection.data(),
         .Destroy = DestroyLimitRowSet,
         .Private = data,

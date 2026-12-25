@@ -146,9 +146,9 @@ bool TKafkaSource::Read(TRowSet& rowSet, IScanFilter* filter) {
         .Columns = std::vector<TColumn>(Columns_.size()),
     };
     rowSet = TRowSet{
-        .Columns = batch->Columns.data(),
         .ColumnCount = static_cast<int64_t>(Columns_.size()),
         .RowCount = static_cast<int64_t>(rows),
+        .Columns = batch->Columns.data(),
         .Selection = nullptr,
         .Hash = nullptr,
         .Destroy = DestroyBatch,

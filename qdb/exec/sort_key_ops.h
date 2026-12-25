@@ -1,7 +1,7 @@
 #pragma once
 
 #include <qdb/exec/sort_exec.h>
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 
 #include <cstddef>
 #include <cstdint>

@@ -137,14 +137,14 @@ TEST(SortRowId, SortsSeveralBatchesByMixedNumericKeys) {
     };
     std::array<NQdb::TRowSet, 2> store = {
         NQdb::TRowSet{
-            .Columns = columns0.data(),
             .ColumnCount = static_cast<int64_t>(columns0.size()),
             .RowCount = static_cast<int64_t>(primary0.size()),
+            .Columns = columns0.data(),
         },
         NQdb::TRowSet{
-            .Columns = columns1.data(),
             .ColumnCount = static_cast<int64_t>(columns1.size()),
             .RowCount = static_cast<int64_t>(primary1.size()),
+            .Columns = columns1.data(),
         },
     };
 
@@ -189,8 +189,8 @@ std::vector<int64_t> SortFloatKeyRows(bool desc, int64_t topLimit) {
         NQdb::TColumn{.Data = reinterpret_cast<char*>(secondary1.data())},
     };
     std::array<NQdb::TRowSet, 2> store = {
-        NQdb::TRowSet{.Columns = columns0.data(), .ColumnCount = 2, .RowCount = 4},
-        NQdb::TRowSet{.Columns = columns1.data(), .ColumnCount = 2, .RowCount = 4},
+        NQdb::TRowSet{.ColumnCount = 2, .RowCount = 4, .Columns = columns0.data()},
+        NQdb::TRowSet{.ColumnCount = 2, .RowCount = 4, .Columns = columns1.data()},
     };
     auto rows = MakeRowIds(store);
     if (topLimit == 0) {
@@ -285,9 +285,9 @@ TEST(SortRowId, SortsNullableStringsWithSqlNullOrder) {
                            "12345678beta", "unused", "12345678alpha"},
                           {0b00101101});
     NQdb::TRowSet batch = {
-        .Columns = &strings.Column,
         .ColumnCount = 1,
         .RowCount = 6,
+        .Columns = &strings.Column,
     };
     auto stringType =
         NQdb::MakeNullableType(NQdb::TestTypes(), NQdb::TestTypes().Make<TStringType>());
@@ -364,14 +364,14 @@ TEST(HeapTopK, SelectsSortedPrefixFromRandomRows) {
     };
     std::array<NQdb::TRowSet, 2> store = {
         NQdb::TRowSet{
-            .Columns = columns0.data(),
             .ColumnCount = static_cast<int64_t>(columns0.size()),
             .RowCount = batchRows,
+            .Columns = columns0.data(),
         },
         NQdb::TRowSet{
-            .Columns = columns1.data(),
             .ColumnCount = static_cast<int64_t>(columns1.size()),
             .RowCount = batchRows,
+            .Columns = columns1.data(),
         },
     };
 
@@ -415,9 +415,9 @@ TEST(HeapTopK, AppliesNullableStringOrder) {
                            "12345678beta", "unused", "12345678alpha"},
                           {0b00101101});
     NQdb::TRowSet batch = {
-        .Columns = &strings.Column,
         .ColumnCount = 1,
         .RowCount = 6,
+        .Columns = &strings.Column,
     };
     auto stringType =
         NQdb::MakeNullableType(NQdb::TestTypes(), NQdb::TestTypes().Make<TStringType>());
@@ -456,7 +456,7 @@ TEST(HeapTopK, KeepsSortedPrefixAtSmallSizes) {
             keys[i] = (i * 7) % 5;
         }
         NQdb::TColumn column{.Data = reinterpret_cast<char*>(keys.data())};
-        NQdb::TRowSet batch = {.Columns = &column, .ColumnCount = 1, .RowCount = size};
+        NQdb::TRowSet batch = {.ColumnCount = 1, .RowCount = size, .Columns = &column};
         std::vector<int64_t> expected = MakeSingleBatchRowIds(batch);
         std::sort(expected.begin(), expected.end(), [&](int64_t left, int64_t right) {
             const auto l = keys[NQdb::RowIndex(left)];
@@ -498,7 +498,7 @@ TEST(HeapTopK, SortsRandomStringsWithSharedPrefixes) {
         ASSERT_NE(compiled.TopK, nullptr);
         for (int32_t offsetBase : {0, 1000}) {
             TStringColumn strings(values, {}, offsetBase);
-            NQdb::TRowSet batch = {.Columns = &strings.Column, .ColumnCount = 1, .RowCount = size};
+            NQdb::TRowSet batch = {.ColumnCount = 1, .RowCount = size, .Columns = &strings.Column};
             auto expected = MakeSingleBatchRowIds(batch);
             std::stable_sort(expected.begin(), expected.end(), [&](int64_t left, int64_t right) {
                 const auto& l = values[NQdb::RowIndex(left)];

@@ -1,11 +1,12 @@
 #pragma once
 
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/io/rowset_ops.h>
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>

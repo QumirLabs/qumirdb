@@ -2,7 +2,7 @@
 
 #include <qdb/exec/instrumentation/operator.h>
 #include <qdb/exec/plan_data.h>
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/io/value_type.h>
 #include <qdb/kernel/annotate_type.h>
 #include <qdb/kernel/backend.h>

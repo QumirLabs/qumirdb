@@ -453,9 +453,9 @@ TRowSet THopTask::MakeWindow(int64_t begin, int64_t end, uint64_t start) const {
     }
 
     TRowSet window{
-        .Columns = data->Columns.get(),
         .ColumnCount = static_cast<int64_t>(columns + 1),
         .RowCount = rows,
+        .Columns = data->Columns.get(),
         // A windowed batch has no unselected row, even if it came with a Selection
         // that selects them all.
         .Selection = nullptr,

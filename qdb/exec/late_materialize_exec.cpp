@@ -98,9 +98,9 @@ void MergeLateMaterializedColumns(
     data->Partitions = std::move(partitions);
 
     output = TRowSet{
-        .Columns = data->Columns.get(),
         .ColumnCount = columnCount,
         .RowCount = rowCount,
+        .Columns = data->Columns.get(),
         .Selection = nullptr,
         .Hash = nullptr,
         .Destroy = DestroyLateMaterializedColumns,

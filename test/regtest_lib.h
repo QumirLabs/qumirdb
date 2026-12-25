@@ -7,7 +7,7 @@
 #include <span>
 #include <string>
 #include <vector>
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/plan/ops/stats.h>
 #include <qdb/scheduler/settings/engine_settings.h>
 

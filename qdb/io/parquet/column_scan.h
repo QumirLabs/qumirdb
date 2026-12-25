@@ -1,6 +1,6 @@
 #pragma once
 
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/io/string_codes.h>
 
 #include <arrow/api.h>

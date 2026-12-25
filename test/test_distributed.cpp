@@ -171,9 +171,9 @@ struct TMixedBatch {
         Message.Seq = 7;
         Message.Descriptor = Layouts.data();
         Message.RowSets = {TRowSet{
-            .Columns = Columns.data(),
             .ColumnCount = static_cast<int64_t>(Columns.size()),
             .RowCount = 3,
+            .Columns = Columns.data(),
             .Hash = Hash.data(),
         }};
     }
@@ -294,9 +294,9 @@ TEST(DistributedSerialization, ChunkCarriesSeveralRowSetsSharingTheBlob) {
         TColumn{.Data = reinterpret_cast<char*>(third.data())}};
     const TValueLayout layout{.Width = 8};
     TDataChunk original(5, 9, {
-        {.Columns = &columns[0], .ColumnCount = 1, .RowCount = 3},
-        {.Columns = &columns[1], .ColumnCount = 1, .RowCount = 0},
-        {.Columns = &columns[2], .ColumnCount = 1, .RowCount = 2, .Selection = selection.data()}}, &layout, {4, 0, 7});
+        {.ColumnCount = 1, .RowCount = 3, .Columns = &columns[0]},
+        {.ColumnCount = 1, .RowCount = 0, .Columns = &columns[1]},
+        {.ColumnCount = 1, .RowCount = 2, .Columns = &columns[2], .Selection = selection.data()}}, &layout, {4, 0, 7});
     auto blob = MakeBlob(Encode(original));
     const auto* begin = static_cast<const char*>(blob.Data.get());
     const auto* end = begin + blob.Size;
@@ -331,7 +331,7 @@ TEST(DistributedSerialization, ChunkCarriesSeveralRowSetsSharingTheBlob) {
     EXPECT_THROW(Encode(original), std::runtime_error);
     original.Segments.clear();
     TColumn wide[2] = {};
-    original.RowSets.push_back({.Columns = wide, .ColumnCount = 2, .RowCount = 0});
+    original.RowSets.push_back({.ColumnCount = 2, .RowCount = 0, .Columns = wide});
     EXPECT_THROW(Encode(original), std::runtime_error);
 }
 
@@ -450,7 +450,7 @@ TEST(DistributedSerialization, FixedWidthsAndNullMasks) {
             TValueLayout layout{.Width = width};
             TDataChunk original;
             original.Descriptor = &layout;
-            original.RowSets = {{.Columns = &column, .ColumnCount = 1, .RowCount = 3}};
+            original.RowSets = {{.ColumnCount = 1, .RowCount = 3, .Columns = &column}};
             TDecodedChunk decoded(Encode(original));
             EXPECT_EQ(std::memcmp(decoded.Message.RowSets[0].Columns[0].Data, data.data(), data.size()), 0);
             const auto* validity = decoded.Message.RowSets[0].Columns[0].Mask;
@@ -479,7 +479,7 @@ TEST(DistributedSerialization, BitmapSlicesAcrossByteBoundaries) {
             TValueLayout layout{.Bitmap = true};
             TDataChunk original;
             original.Descriptor = &layout;
-            original.RowSets = {{.Columns = &column, .ColumnCount = 1, .RowCount = rows}};
+            original.RowSets = {{.ColumnCount = 1, .RowCount = rows, .Columns = &column}};
             TDecodedChunk decoded(Encode(original));
             const auto& result = decoded.Message.RowSets[0].Columns[0];
             for (int row = 0; row < rows; ++row) {
@@ -517,7 +517,7 @@ TEST(DistributedSerialization, SelectedRowsAreWrittenWithoutChangingTheSource) {
             columns[3] = TColumn{.Data = chars.data(), .Offsets = offsets64.data(), .OffsetWidth = 8};
             TDataChunk original;
             original.Descriptor = layouts.data();
-            original.RowSets = {{.Columns = columns.data(), .ColumnCount = 4, .RowCount = 7,
+            original.RowSets = {{.ColumnCount = 4, .RowCount = 7, .Columns = columns.data(),
                 .Selection = selection.data(), .Hash = hashed ? hash.data() : nullptr}};
 
             const auto fixedBefore = fixed;
@@ -665,7 +665,7 @@ TEST(DistributedSerialization, RejectsDictionaryColumns) {
     TColumn column{.Data = reinterpret_cast<char*>(codes.data())};
     TDataChunk message;
     message.Descriptor = &layout;
-    message.RowSets = {{.Columns = &column, .ColumnCount = 1, .RowCount = 3}};
+    message.RowSets = {{.ColumnCount = 1, .RowCount = 3, .Columns = &column}};
     try {
         Encode(message);
         ADD_FAILURE() << "a dictionary column was encoded";
@@ -681,7 +681,7 @@ TEST(DistributedSerialization, RejectsInvalidStringOffsets) {
     TColumn column{.Data = data.data(), .Offsets = offsets.data(), .OffsetWidth = 4};
     TDataChunk message;
     message.Descriptor = &layout;
-    message.RowSets = {{.Columns = &column, .ColumnCount = 1, .RowCount = 3}};
+    message.RowSets = {{.ColumnCount = 1, .RowCount = 3, .Columns = &column}};
     const auto bytes = Encode(message);
     // The offset width of the column is byte 59; its offsets start at the aligned byte 64.
     auto invalid = bytes;
@@ -1830,9 +1830,9 @@ void CountDestroy(TRowSet* rowSet) {
 TRowSet CountedRows(int64_t rows, std::atomic<int>* destroyed) {
     static TColumn column{};
     return TRowSet{
-        .Columns = &column,
         .ColumnCount = 1,
         .RowCount = rows,
+        .Columns = &column,
         .Destroy = CountDestroy,
         .Private = destroyed,
         .RefCount = 1,
@@ -3610,9 +3610,9 @@ TRowSet SelectedInts(std::vector<int64_t> values, std::vector<uint8_t> selection
         .OriginalValues = values, .OriginalSelection = selection, .Intact = intact};
     data->Column.Data = reinterpret_cast<char*>(data->Values.data());
     return TRowSet{
-        .Columns = &data->Column,
         .ColumnCount = 1,
         .RowCount = static_cast<int64_t>(data->Values.size()),
+        .Columns = &data->Column,
         .Selection = data->Selection.data(),
         .Destroy = [](TRowSet* rowSet) {
             auto* data = static_cast<TSelectedInts*>(rowSet->Private);
@@ -3704,7 +3704,7 @@ TEST(DistributedScheduler, PoolReceiverHoldsWhatItReceived) {
     const auto hoarder = cluster.Follower.Register(std::make_unique<TChunkHoarder>(received));
     for (uint64_t seq = 1; seq <= Chunks; ++seq) {
         // A view with RefCount 0: the chunk never releases it.
-        const TRowSet rows{.Columns = &column, .ColumnCount = 1, .RowCount = Rows};
+        const TRowSet rows{.ColumnCount = 1, .RowCount = Rows, .Columns = &column};
         cluster.Leader.Send<TDataChunk>(hoarder, hoarder, TDataChunk(1, seq, {rows}, layouts.data()));
     }
     cluster.PumpUntil([&] {

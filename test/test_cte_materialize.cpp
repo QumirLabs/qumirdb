@@ -58,9 +58,9 @@ std::unique_ptr<TTable> MakeTable(int64_t rows, size_t batches) {
             TColumn{.Data = reinterpret_cast<char*>(t->Vals.data() + off)},
         };
         t->Batches.push_back(TRowSet{
-            .Columns = t->Columns[b].data(),
             .ColumnCount = 2,
             .RowCount = static_cast<int64_t>(count),
+            .Columns = t->Columns[b].data(),
             .Selection = nullptr,
             .Destroy = nullptr,
             .Private = nullptr,
@@ -360,9 +360,9 @@ TEST(CteMaterialize, ChainedSelfJoinHonorsFilteredConsumerSelection) {
         TColumn{.Data = reinterpret_cast<char*>(rn.data())},
     };
     TRowSet batch{
-        .Columns = cols.data(),
         .ColumnCount = 2,
         .RowCount = 4,
+        .Columns = cols.data(),
         .RefCount = 1,
     };
     TMockSource t({"k", "rn"}, {batch});
@@ -399,8 +399,8 @@ void RunFilteredCteSelfJoin(NScheduler::TSettings settings) {
         TColumn{.Data = reinterpret_cast<char*>(flag2.data())},
     };
     std::vector<TRowSet> batches = {
-        TRowSet{.Columns = cols1.data(), .ColumnCount = 2, .RowCount = 2, .RefCount = 1},
-        TRowSet{.Columns = cols2.data(), .ColumnCount = 2, .RowCount = 2, .RefCount = 1},
+        TRowSet{.ColumnCount = 2, .RowCount = 2, .Columns = cols1.data(), .RefCount = 1},
+        TRowSet{.ColumnCount = 2, .RowCount = 2, .Columns = cols2.data(), .RefCount = 1},
     };
     TMockSource t({"id", "flag"}, std::move(batches));
     std::unordered_map<std::string, ITable*> sources = {{"t", &t}};
@@ -433,7 +433,7 @@ TEST(CteMaterialize, CountStarWithFilterKeepsTechnicalColumn) {
         TColumn{.Data = reinterpret_cast<char*>(flag.data())},
     };
     TRowSet batch{
-        .Columns = cols.data(), .ColumnCount = 2, .RowCount = 4, .RefCount = 1};
+        .ColumnCount = 2, .RowCount = 4, .Columns = cols.data(), .RefCount = 1};
     TMockSource t({"id", "flag"}, {batch});
     std::unordered_map<std::string, ITable*> sources = {{"t", &t}};
 

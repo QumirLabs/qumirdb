@@ -2,7 +2,7 @@
 #include "test_types.h"
 #include "mock_source.h"
 
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/io/schema.h>
 #include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/join.h>
