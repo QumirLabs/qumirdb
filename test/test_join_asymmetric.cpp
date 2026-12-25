@@ -97,7 +97,7 @@ public:
         , Asked_(asked)
     {}
 
-    EFetchResult Fetch(size_t, TRowSet& rowSet) override {
+    EFetchResult Fetch(size_t, TRowSet& rowSet, uint64_t&) override {
         const auto fetched = Source_(rowSet);
         if (fetched != EFetchResult::NO_DATA && Asked_) {
             Asked_->push_back(Port_);

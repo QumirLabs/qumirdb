@@ -70,6 +70,9 @@ std::shared_ptr<const THopCode> MakeHopCode(TKernelCompiler::THopDispatch kernel
 // A window that spans batches comes out as one piece per batch; the task carries
 // nothing from one batch to the next. Rows with a NULL time and unselected rows
 // are in no window: a batch that has them is compacted first (hop_compact).
+//
+// A watermark W of the input becomes a bound on the $window_start of later rows: the
+// start of the first window that holds W, sent when it rises.
 class THopTask final : public ITask {
 public:
     THopTask(std::shared_ptr<const THopCode> code, TInputPort input, TOutputPort output);
@@ -104,6 +107,8 @@ private:
     // A window whose push was refused.
     TRowSet Pending_ = {};
     bool HasPending_ = false;
+    TPendingWatermark Watermark_;
+    uint64_t SentBound_ = 0;
     bool OutputFinished_ = false;
 };
 

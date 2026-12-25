@@ -17,6 +17,16 @@ EFetchResult TInputPort::Fetch(TRowSet& rowSet) const {
     return result;
 }
 
+EFetchResult TInputPort::Fetch(TRowSet& rowSet, uint64_t& watermark) const {
+    const auto result = Connection
+        ? Connection->Fetch(Lane, rowSet, watermark)
+        : EFetchResult::FINISHED;
+    if (result == EFetchResult::OK && Instrumentation) {
+        Instrumentation->Add(rowSet);
+    }
+    return result;
+}
+
 bool TOutputPort::CanPush() const {
     return !Connection || Connection->CanPush(Lane);
 }
@@ -35,10 +45,22 @@ bool TOutputPort::Push(TRowSet&& rowSet) const {
     return pushed;
 }
 
+bool TOutputPort::PushWatermark(uint64_t time) const {
+    return !Connection || Connection->PushWatermark(Lane, time);
+}
+
 void TOutputPort::Finish() const {
     if (Connection) {
         Connection->Finish(Lane);
     }
+}
+
+bool TPendingWatermark::Push(const TOutputPort& output) {
+    if (Time && !output.PushWatermark(*Time)) {
+        return false;
+    }
+    Time.reset();
+    return true;
 }
 
 bool TPortRebind::Apply(TInputPort& port) const {

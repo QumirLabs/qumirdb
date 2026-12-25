@@ -3,21 +3,19 @@
 #include <qdb/io/rowset.h>
 #include <qdb/scheduler/utils/spsc.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <format>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace NQdb {
 namespace NScheduler {
 namespace {
-
-TRowSet TakeRowSet(TRowSet& rowSet) {
-    auto out = rowSet;
-    rowSet = {};
-    return out;
-}
 
 // Holds the shared source rowset behind a broadcast copy; releasing the last
 // copy releases the original.
@@ -37,15 +35,19 @@ struct TConnectionLane {
     {}
 
     ~TConnectionLane() {
-        TRowSet rowSet{};
-        while (Queue.TryPop(rowSet)) {
-            Release(&rowSet);
+        TSlot slot;
+        while (Queue.TryPop(slot)) {
+            if (!slot.IsWatermark()) {
+                Release(&slot.RowSet);
+            }
         }
     }
 
-    TSPSC<TRowSet> Queue;
+    TSPSC<TSlot> Queue;
     std::atomic<bool> Finished = false;
     std::atomic<bool> Closed = false;
+    // The consumer's: the last watermark it took.
+    uint64_t Watermark = 0;
 };
 
 bool TLocalConnection::LaneCanPush(TConnectionLane& lane) const {
@@ -61,14 +63,59 @@ bool TLocalConnection::LaneReadable(const TConnectionLane& lane) const {
 }
 
 bool TLocalConnection::LanePush(TConnectionLane& lane, TRowSet& rowSet) const {
-    auto moved = TakeRowSet(rowSet);
-    if (lane.Queue.TryPush(std::move(moved))) {
+    if (!LanePush(lane, TSlot{.RowSet = rowSet})) {
+        return false;
+    }
+    rowSet = {};
+    return true;
+}
+
+bool TLocalConnection::LanePush(TConnectionLane& lane, TSlot slot) const {
+    if (lane.Queue.TryPush(std::move(slot))) {
         CountPushed();
         return true;
     }
     CountBlockedPush();
-    rowSet = TakeRowSet(moved);
     return false;
+}
+
+EFetchResult TLocalConnection::LanePop(TConnectionLane& lane, TRowSet& rowSet, uint64_t& watermark) const {
+    TSlot slot;
+    if (!lane.Queue.TryPop(slot)) {
+        return EFetchResult::NO_DATA;
+    }
+    CountPopped();
+    if (!slot.IsWatermark()) {
+        rowSet = slot.RowSet;
+        return EFetchResult::OK;
+    }
+    if (slot.Watermark.Time < lane.Watermark) {
+        throw std::logic_error(std::format("connection {}: a lane's watermark went down from {} to {}",
+            DebugName(), lane.Watermark, slot.Watermark.Time));
+    }
+    lane.Watermark = slot.Watermark.Time;
+    watermark = lane.Watermark;
+    return EFetchResult::WATERMARK;
+}
+
+EFetchResult TLocalConnection::LaneFetch(TConnectionLane& lane, const std::atomic<bool>& finished,
+    TRowSet& rowSet, uint64_t& watermark) const
+{
+    auto result = LanePop(lane, rowSet, watermark);
+    if (result != EFetchResult::NO_DATA) {
+        return result;
+    }
+    if (!finished.load(std::memory_order_acquire)) {
+        CountEmptyFetch();
+        return EFetchResult::NO_DATA;
+    }
+    // Pushes before the finish are visible now.
+    result = LanePop(lane, rowSet, watermark);
+    if (result != EFetchResult::NO_DATA) {
+        return result;
+    }
+    CountFinishedFetch();
+    return EFetchResult::FINISHED;
 }
 
 TOneToOneConnection::TOneToOneConnection(size_t capacity)
@@ -115,6 +162,11 @@ bool TOneToOneConnection::Push(size_t srcId, TRowSet&& rowSet) {
     return LanePush(*Lanes_[srcId], rowSet);
 }
 
+bool TOneToOneConnection::PushWatermark(size_t srcId, uint64_t time) {
+    assert(srcId < Size_);
+    return LanePush(*Lanes_[srcId], TSlot{.Watermark = {.Time = time}});
+}
+
 void TOneToOneConnection::Finish(size_t srcId) {
     assert(srcId < Size_);
     if (!Lanes_[srcId]->Finished.exchange(true, std::memory_order_acq_rel)) {
@@ -122,23 +174,10 @@ void TOneToOneConnection::Finish(size_t srcId) {
     }
 }
 
-EFetchResult TOneToOneConnection::Fetch(size_t dstId, TRowSet& rowSet) {
+EFetchResult TOneToOneConnection::Fetch(size_t dstId, TRowSet& rowSet, uint64_t& watermark) {
     assert(dstId < Size_);
-    if (Lanes_[dstId]->Queue.TryPop(rowSet)) {
-        CountPopped();
-        return EFetchResult::OK;
-    }
-
-    if (!Lanes_[dstId]->Finished.load(std::memory_order_acquire)) {
-        CountEmptyFetch();
-        return EFetchResult::NO_DATA;
-    }
-    if (Lanes_[dstId]->Queue.TryPop(rowSet)) {
-        CountPopped();
-        return EFetchResult::OK;
-    }
-    CountFinishedFetch();
-    return EFetchResult::FINISHED;
+    auto& lane = *Lanes_[dstId];
+    return LaneFetch(lane, lane.Finished, rowSet, watermark);
 }
 
 bool TOneToOneConnection::Readable(size_t srcId, size_t) const {
@@ -166,6 +205,8 @@ void TGatherConnection::Resize(size_t srcCount, size_t dstCount) {
     assert(dstCount == 1);
     Size_ = srcCount;
     FetchId_ = 0;
+    SentWatermark_ = 0;
+    HighestWatermark_ = 0;
     FinishedCount_.store(0, std::memory_order_release);
     Lanes_.clear();
     Lanes_.reserve(Size_);
@@ -192,6 +233,11 @@ bool TGatherConnection::Push(size_t srcId, TRowSet&& rowSet) {
     return LanePush(*Lanes_[srcId], rowSet);
 }
 
+bool TGatherConnection::PushWatermark(size_t srcId, uint64_t time) {
+    assert(srcId < Size_);
+    return LanePush(*Lanes_[srcId], TSlot{.Watermark = {.Time = time}});
+}
+
 void TGatherConnection::Finish(size_t srcId) {
     assert(srcId < Size_);
     if (!Lanes_[srcId]->Finished.exchange(true, std::memory_order_acq_rel)) {
@@ -200,38 +246,70 @@ void TGatherConnection::Finish(size_t srcId) {
     }
 }
 
-EFetchResult TGatherConnection::Fetch(size_t dstId, TRowSet& rowSet) {
+EFetchResult TGatherConnection::Fetch(size_t dstId, TRowSet& rowSet, uint64_t& watermark) {
     assert(dstId == 0);
     if (Size_ == 0) {
         return EFetchResult::FINISHED;
     }
 
-    auto fetch = [&]() {
-        auto from = (FetchId_ + 1) % Size_;
-        FetchId_ = from;
-        for (size_t i = 0; i < Size_; ++i) {
-            auto index = (from + i) % Size_;
-            if (Lanes_[index]->Queue.TryPop(rowSet)) {
-                CountPopped();
-                return true;
-            }
-        }
-        return false;
-    };
-
-    if (fetch()) {
-        return EFetchResult::OK;
+    auto result = PopAny(rowSet, watermark);
+    if (result != EFetchResult::NO_DATA) {
+        return result;
     }
 
     if (FinishedCount_.load(std::memory_order_acquire) != Size_) {
+        // A lane that has drained since leaves the minimum.
+        if (HighestWatermark_ > SentWatermark_ && RaiseWatermark(watermark)) {
+            return EFetchResult::WATERMARK;
+        }
         CountEmptyFetch();
         return EFetchResult::NO_DATA;
     }
-    if (fetch()) {
-        return EFetchResult::OK;
+    result = PopAny(rowSet, watermark);
+    if (result != EFetchResult::NO_DATA) {
+        return result;
     }
     CountFinishedFetch();
     return EFetchResult::FINISHED;
+}
+
+EFetchResult TGatherConnection::PopAny(TRowSet& rowSet, uint64_t& watermark) {
+    const auto from = (FetchId_ + 1) % Size_;
+    FetchId_ = from;
+    for (size_t i = 0; i < Size_; ++i) {
+        auto& lane = *Lanes_[(from + i) % Size_];
+        auto result = LanePop(lane, rowSet, watermark);
+        while (result == EFetchResult::WATERMARK) {
+            HighestWatermark_ = std::max(HighestWatermark_, watermark);
+            if (RaiseWatermark(watermark)) {
+                return EFetchResult::WATERMARK;
+            }
+            result = LanePop(lane, rowSet, watermark);
+        }
+        if (result == EFetchResult::OK) {
+            return result;
+        }
+    }
+    return EFetchResult::NO_DATA;
+}
+
+bool TGatherConnection::RaiseWatermark(uint64_t& watermark) {
+    auto minimum = std::numeric_limits<uint64_t>::max();
+    bool open = false;
+    for (const auto& lane : Lanes_) {
+        // Finished first: the queue then holds all that the lane will ever bring.
+        if (lane->Finished.load(std::memory_order_acquire) && lane->Queue.Empty()) {
+            continue;
+        }
+        open = true;
+        minimum = std::min(minimum, lane->Watermark);
+    }
+    if (!open || minimum <= SentWatermark_) {
+        return false;
+    }
+    SentWatermark_ = minimum;
+    watermark = minimum;
+    return true;
 }
 
 bool TGatherConnection::Readable(size_t srcId, size_t) const {
@@ -303,9 +381,8 @@ bool TBroadcastConnection::Push(size_t srcId, TRowSet&& rowSet) {
         return false;
     }
 
-    auto moved = TakeRowSet(rowSet);
     auto input = std::shared_ptr<TRowSet>(
-        new TRowSet(moved),
+        new TRowSet(std::exchange(rowSet, {})),
         [](TRowSet* p) {
             Release(p);
             delete p;
@@ -325,7 +402,24 @@ bool TBroadcastConnection::Push(size_t srcId, TRowSet&& rowSet) {
             .Private = data,
             .RefCount = 1,
         };
-        const bool pushed = lane->Queue.TryPush(std::move(copy));
+        const bool pushed = lane->Queue.TryPush(TSlot{.RowSet = copy});
+        assert(pushed);
+        (void)pushed;
+    }
+    CountPushed();
+    return true;
+}
+
+bool TBroadcastConnection::PushWatermark(size_t srcId, uint64_t time) {
+    assert(srcId == 0);
+    if (!CanPush(srcId)) {
+        return false;
+    }
+    for (auto& lane : Lanes_) {
+        if (lane->Closed.load(std::memory_order_acquire)) {
+            continue;
+        }
+        const bool pushed = lane->Queue.TryPush(TSlot{.Watermark = {.Time = time}});
         assert(pushed);
         (void)pushed;
     }
@@ -340,22 +434,9 @@ void TBroadcastConnection::Finish(size_t srcId) {
     }
 }
 
-EFetchResult TBroadcastConnection::Fetch(size_t dstId, TRowSet& rowSet) {
+EFetchResult TBroadcastConnection::Fetch(size_t dstId, TRowSet& rowSet, uint64_t& watermark) {
     assert(dstId < Lanes_.size());
-    if (Lanes_[dstId]->Queue.TryPop(rowSet)) {
-        CountPopped();
-        return EFetchResult::OK;
-    }
-    if (!Finished_.load(std::memory_order_acquire)) {
-        CountEmptyFetch();
-        return EFetchResult::NO_DATA;
-    }
-    if (Lanes_[dstId]->Queue.TryPop(rowSet)) {
-        CountPopped();
-        return EFetchResult::OK;
-    }
-    CountFinishedFetch();
-    return EFetchResult::FINISHED;
+    return LaneFetch(*Lanes_[dstId], Finished_, rowSet, watermark);
 }
 
 bool TBroadcastConnection::Readable(size_t, size_t dstId) const {

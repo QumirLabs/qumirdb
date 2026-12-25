@@ -1,6 +1,7 @@
 #pragma once
 
 #include <qdb/io/rowset.h>
+#include <qdb/scheduler/connection.h>
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>
@@ -26,6 +27,26 @@ inline bool IsValid(const TColumn& column, int64_t row)
     }
     const int64_t bit = column.MaskBitOffset + row;
     return ((column.Mask[bit / 8] >> (bit % 8)) & 1) != 0;
+}
+
+// What a reader takes from a lane until it has nothing: "r<rows>" for a row set, which it
+// releases, and "w<time>" for a watermark.
+inline std::vector<std::string> LaneItems(NScheduler::IConnection& connection, size_t lane = 0)
+{
+    std::vector<std::string> items;
+    TRowSet rowSet{};
+    uint64_t watermark = 0;
+    for (;;) {
+        const auto result = connection.Fetch(lane, rowSet, watermark);
+        if (result == NScheduler::EFetchResult::OK) {
+            items.push_back("r" + std::to_string(rowSet.RowCount));
+            Release(&rowSet);
+        } else if (result == NScheduler::EFetchResult::WATERMARK) {
+            items.push_back("w" + std::to_string(watermark));
+        } else {
+            return items;
+        }
+    }
 }
 
 // A two-column i64 batch over the caller's arrays; `cols` owns the columns the batch points to.

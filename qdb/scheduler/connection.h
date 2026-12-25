@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace NQdb {
@@ -24,7 +25,32 @@ enum class EFetchResult {
     OK = 0,
     NO_DATA = 1,
     FINISHED = 2,
+    // Only for a reader that takes watermarks.
+    WATERMARK = 3,
 };
+
+// An event-time watermark of a lane: every later row on it has an event time >= Time.
+// Tag shares the place of TRowSet::ColumnCount, which no row set has negative.
+struct TWatermark {
+    int64_t Tag = -1;
+    uint64_t Time = 0;
+};
+
+// An item of a lane: a row set or a watermark, told apart through the common initial
+// sequence of the two. RowSet{} keeps the default constructor, which Tag's initializer
+// would otherwise delete.
+union TSlot {
+    TRowSet RowSet{};
+    TWatermark Watermark;
+
+    bool IsWatermark() const
+    {
+        return RowSet.ColumnCount < 0;
+    }
+};
+
+static_assert(sizeof(TSlot) == 64);
+static_assert(std::is_trivially_copyable_v<TSlot>);
 
 struct TConnectionStats {
     uint64_t Pushed = 0;
@@ -46,9 +72,15 @@ public:
 
     virtual bool CanPush(size_t srcId) const = 0;
     virtual bool Push(size_t srcId, TRowSet&& rowSet) = 0;
+    // A watermark of lane `srcId`, after the row sets pushed before it. A lane's
+    // watermarks never go down.
+    virtual bool PushWatermark(size_t srcId, uint64_t time) = 0;
     virtual void Finish(size_t srcId) = 0;
 
-    virtual EFetchResult Fetch(size_t dstId, TRowSet& rowSet) = 0;
+    // OK with a row set, WATERMARK with the time of a watermark, NO_DATA or FINISHED.
+    virtual EFetchResult Fetch(size_t dstId, TRowSet& rowSet, uint64_t& watermark) = 0;
+    // For a reader that takes no watermark: one on its lane is a bug (std::logic_error).
+    EFetchResult Fetch(size_t dstId, TRowSet& rowSet);
     // Whether the lane from producer `srcId` to consumer `dstId` holds a rowset
     // or has finished. Read by the producer after its run: a lane its consumer
     // has emptied gives that consumer nothing to wake for.

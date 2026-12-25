@@ -1949,6 +1949,7 @@ TEST(IOTest, FilteredScanProbesTheKeysOfABatchFirst) {
     int64_t first = 0;
     while (windowed->NextWindowed(rowSet, &windowFilter)) {
         ASSERT_EQ(rowSet.Destroy, NQdb::DestroyBatchWindows);
+        EXPECT_FALSE(NQdb::NScheduler::TSlot{.RowSet = rowSet}.IsWatermark());
         auto& windows = *static_cast<NQdb::IBatchWindows*>(rowSet.Private);
         for (int64_t start = 0; start < rowSet.RowCount;) {
             const auto count = std::min(rowGroupRows - (first + start) % rowGroupRows, rowSet.RowCount - start);

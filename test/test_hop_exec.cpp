@@ -961,6 +961,27 @@ TEST_F(HopExec, FinishesAfterTheInput) {
     EXPECT_EQ(harness.Task->Execute(), ETaskResult::FINISHED);
 }
 
+// A watermark W becomes the start of the first window that ends after W: none below the
+// offset, then one per slide, after the windows of the rows before it.
+TEST_F(HopExec, WatermarkBecomesAWindowStartBound) {
+    THopHarness harness(HopCode(TimeI64, 10, 30, 5), 8, 8);
+    ASSERT_TRUE(harness.Input.PushWatermark(0, 3));
+    ASSERT_TRUE(harness.Input.Push(0, MakeBatch(RowsAt({7, 8}), {})));
+    for (const uint64_t time : {7, 20, 34, 35, 44, 45}) {
+        ASSERT_TRUE(harness.Input.PushWatermark(0, time));
+    }
+    std::vector<std::string> items;
+    for (int step = 0; step < 20; ++step) {
+        const auto result = harness.Task->Execute();
+        auto taken = LaneItems(harness.Output);
+        items.insert(items.end(), taken.begin(), taken.end());
+        if (result == ETaskResult::NEED_DATA) {
+            break;
+        }
+    }
+    EXPECT_EQ(items, (std::vector<std::string>{"r2", "w5", "w15", "w25"}));
+}
+
 TEST_F(HopExec, UnsupportedColumnsFailWhenPrepared) {
     auto& types = TestTypes();
     const auto i64 = types.MakeInteger();
