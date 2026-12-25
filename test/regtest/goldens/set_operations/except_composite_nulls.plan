@@ -1,9 +1,7 @@
 join left_anti [a IS NOT DISTINCT FROM a, b IS NOT DISTINCT FROM b] build=right
-├─ project (a, b)
-│  └─ aggregate keys=[a, b]
-│     └─ project (a, b)
-│        └─ source lc AS lc
-└─ project (a, b)
-   └─ aggregate keys=[a, b]
-      └─ project (a, b)
-         └─ source rc AS rc
+├─ aggregate keys=[a, b]
+│  └─ project (a, b)
+│     └─ source lc AS lc
+└─ aggregate keys=[a, b]
+   └─ project (a, b)
+      └─ source rc AS rc

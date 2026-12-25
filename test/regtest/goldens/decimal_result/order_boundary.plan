@@ -1,8 +1,7 @@
 sort [n asc]
-└─ project (n)
-   └─ union-all
-      ├─ project (n)
-      │  └─ source t AS t
-      └─ project (col0)
-         └─ filter (== |t_1.id| 1)
-            └─ source t AS t_1 row-groups (== |t_1.id| 1)
+└─ union-all
+   ├─ project (n)
+   │  └─ source t AS t
+   └─ project (col0)
+      └─ filter (== |t_1.id| 1)
+         └─ source t AS t_1 row-groups (== |t_1.id| 1)

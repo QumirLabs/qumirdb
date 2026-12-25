@@ -10,32 +10,28 @@ union-all
 ├─ project (__scope_0, __scope_1, __scope_2)
 │  └─ project (t.ok)
 │     └─ join left_semi [ok IS NOT DISTINCT FROM ck] build=right emit-filter 2 from right
-│        ├─ project (ok)
-│        │  └─ aggregate keys=[ok]
-│        │     └─ project (ok)
-│        │        └─ join left [o_1.flag = p_1.pk] build=right
-│        │           ├─ source o AS o_1 use-filter 2 keys=[o_1.ok]
-│        │           └─ source p AS p_1
-│        └─ project (ck)
-│           └─ aggregate keys=[ck]
-│              └─ project (ck)
-│                 └─ filter (call qdb_in_list |c_1.grp| 1 4)
-│                    └─ source c AS c_1 row-groups (call qdb_in_list |c_1.grp| 1 4)
+│        ├─ aggregate keys=[ok]
+│        │  └─ project (ok)
+│        │     └─ join left [o_1.flag = p_1.pk] build=right
+│        │        ├─ source o AS o_1 use-filter 2 keys=[o_1.ok]
+│        │        └─ source p AS p_1
+│        └─ aggregate keys=[ck]
+│           └─ project (ck)
+│              └─ filter (call qdb_in_list |c_1.grp| 1 4)
+│                 └─ source c AS c_1 row-groups (call qdb_in_list |c_1.grp| 1 4)
 └─ project (__scope_0, __scope_1, __scope_2)
    └─ project (u.ok)
       └─ join left_semi [ok IS NOT DISTINCT FROM ck] build=right emit-filter 3 from right
-         ├─ project (ok)
-         │  └─ aggregate keys=[ok]
-         │     └─ project (ok)
-         │        └─ join full [o.flag = p.pk] build=auto use-filter 3 keys=[o.ok]
-         │           ├─ project (o.ok, o.flag)
-         │           │  └─ filter (! (call qdb_is_null |o_2.ok|))
-         │           │     └─ source o AS o_2 row-groups (! (call qdb_is_null |o_2.ok|))
-         │           └─ project (p.pk)
-         │              └─ filter (! (call qdb_is_null |p_2.pk|))
-         │                 └─ source p AS p_2 row-groups (! (call qdb_is_null |p_2.pk|))
-         └─ project (ck)
-            └─ aggregate keys=[ck]
-               └─ project (ck)
-                  └─ filter (call qdb_in_list |c_2.cv| 20 40)
-                     └─ source c AS c_2 row-groups (call qdb_in_list |c_2.cv| 20 40)
+         ├─ aggregate keys=[ok]
+         │  └─ project (ok)
+         │     └─ join full [o.flag = p.pk] build=auto use-filter 3 keys=[o.ok]
+         │        ├─ project (o.ok, o.flag)
+         │        │  └─ filter (! (call qdb_is_null |o_2.ok|))
+         │        │     └─ source o AS o_2 row-groups (! (call qdb_is_null |o_2.ok|))
+         │        └─ project (p.pk)
+         │           └─ filter (! (call qdb_is_null |p_2.pk|))
+         │              └─ source p AS p_2 row-groups (! (call qdb_is_null |p_2.pk|))
+         └─ aggregate keys=[ck]
+            └─ project (ck)
+               └─ filter (call qdb_in_list |c_2.cv| 20 40)
+                  └─ source c AS c_2 row-groups (call qdb_in_list |c_2.cv| 20 40)

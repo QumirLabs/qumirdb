@@ -1,4 +1,3 @@
 project (ga, gb, c)
 └─ aggregate keys=[g.a, g.b] aggs=[count_0=count]
-   └─ project (g.a, g.b)
-      └─ source g AS g
+   └─ source g AS g

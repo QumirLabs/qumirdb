@@ -2,12 +2,10 @@ sort [id asc]
 └─ project (id)
    └─ join left_anti [$join_key_0 IS NOT DISTINCT FROM col0] build=right
       ├─ project (id, $join_key_0)
-      │  └─ project (id)
-      │     └─ aggregate keys=[id]
-      │        └─ project (id)
-      │           └─ source t AS t
-      └─ project (col0)
-         └─ aggregate keys=[col0]
-            └─ project (col0)
-               └─ filter (> |t_1.id| 2)
-                  └─ source t AS t_1 row-groups (> |t_1.id| 2)
+      │  └─ aggregate keys=[id]
+      │     └─ project (id)
+      │        └─ source t AS t
+      └─ aggregate keys=[col0]
+         └─ project (col0)
+            └─ filter (> |t_1.id| 2)
+               └─ source t AS t_1 row-groups (> |t_1.id| 2)

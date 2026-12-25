@@ -1,5 +1,4 @@
 project (k, c, sv)
 └─ aggregate keys=[t.k] aggs=[count_0=count, sum_0=sum]
-   └─ project (t.k, t.v)
-      └─ filter (> |t.v| 1000)
-         └─ source t AS t row-groups (> |t.v| 1000)
+   └─ filter (> |t.v| 1000)
+      └─ source t AS t row-groups (> |t.v| 1000)

@@ -174,11 +174,19 @@ void ApplyPlanPasses(NQumir::NAst::TTypeFactory& types, TOperatorPtr& plan, TPla
     if (options.Diagnostics) {
         options.Diagnostics->LateMaterialization = std::move(lateDiagnostics);
     }
+    auto stage = [&](const char* name) {
+        if (options.DumpPasses) {
+            *options.DumpPasses << "\n===== after " << name << " =====\n";
+            PrintPlanTreeWithCtes(*options.DumpPasses, plan);
+        }
+    };
     auto decisions = ChooseCteReuse(plan, usage, options.EnableRuntimeFilters);
     plan = ApplyCteReuse(types, std::move(plan), decisions);
+    stage("ApplyCteReuse");
     ForEachPlan(plan, [](TOperatorPtr& current, TCteDefinition*) {
         AttachRowGroupPredicates(current);
     });
+    stage("AttachRowGroupPredicates");
     if (options.EnableRuntimeFilters) {
         // Run after restructuring, with one id counter across the query.
         // Shared materialization plans are visited separately.
@@ -190,11 +198,14 @@ void ApplyPlanPasses(NQumir::NAst::TTypeFactory& types, TOperatorPtr& plan, TPla
         ForEachPlan(plan, [&](TOperatorPtr& current, TCteDefinition*) {
             AttachRuntimeFilters(current, nextFilterId, options.ForceRuntimeFilters);
         });
+        stage("AttachRuntimeFilters");
     }
-    if (options.DumpPasses) {
-        *options.DumpPasses << "\n===== after ApplyCteReuse =====\n";
-        PrintPlanTreeWithCtes(*options.DumpPasses, plan);
+    // Last: CTE reuse and runtime filter placement are costed with these projections in place.
+    for (const auto& materialization : CollectMaterializations(plan)) {
+        DropIdentityProjections(materialization.Materialization->Plan);
     }
+    DropIdentityProjections(plan);
+    stage("DropIdentityProjections");
 }
 
 } // namespace NQdb

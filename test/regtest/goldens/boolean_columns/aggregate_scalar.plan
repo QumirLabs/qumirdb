@@ -3,8 +3,7 @@ project (mnb, mxb, mnn, mxn, cb, cn, ban, bon, ball, evb, sub)
    └─ project (t.b, t.n, arg_0, arg_1)
       └─ join left [t.x = $in_mark_0] build=right
          ├─ source t AS t
-         └─ project ($in_mark_0)
-            └─ aggregate keys=[$in_mark_0]
-               └─ project ($in_mark_0)
-                  └─ filter (> |t_1.x| 1000)
-                     └─ source t AS t_1 row-groups (> |t_1.x| 1000)
+         └─ aggregate keys=[$in_mark_0]
+            └─ project ($in_mark_0)
+               └─ filter (> |t_1.x| 1000)
+                  └─ source t AS t_1 row-groups (> |t_1.x| 1000)

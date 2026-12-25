@@ -1,4 +1,3 @@
 sort [id asc]
 └─ project (id, v)
-   └─ project (id, v)
-      └─ source t AS t
+   └─ source t AS t

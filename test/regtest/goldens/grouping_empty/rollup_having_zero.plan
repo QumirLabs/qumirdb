@@ -1,5 +1,4 @@
 project (k, c)
 └─ filter (== count_0 0)
    └─ aggregate keys=[t.k] aggs=[count_0=count]
-      └─ project (t.k)
-         └─ source t AS t
+      └─ source t AS t

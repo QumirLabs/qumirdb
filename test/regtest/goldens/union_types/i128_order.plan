@@ -1,21 +1,20 @@
 sort [w asc]
-└─ project (w)
-   └─ union-all
-      ├─ project (w)
-      │  └─ project (v.w)
-      │     └─ union-all
-      │        ├─ project (w)
-      │        │  └─ project (w)
-      │        │     └─ source wide AS wide
-      │        └─ project (b)
-      │           └─ project (b)
-      │              └─ source wide AS wide_1
-      └─ project (col0)
-         └─ project (v.w)
-            └─ union-all
-               ├─ project (w)
-               │  └─ project (w)
-               │     └─ source wide AS wide
+└─ union-all
+   ├─ project (w)
+   │  └─ project (v.w)
+   │     └─ union-all
+   │        ├─ project (w)
+   │        │  └─ project (w)
+   │        │     └─ source wide AS wide
+   │        └─ project (b)
+   │           └─ project (b)
+   │              └─ source wide AS wide_1
+   └─ project (col0)
+      └─ project (v.w)
+         └─ union-all
+            ├─ project (w)
+            │  └─ project (w)
+            │     └─ source wide AS wide
+            └─ project (b)
                └─ project (b)
-                  └─ project (b)
-                     └─ source wide AS wide_1
+                  └─ source wide AS wide_1

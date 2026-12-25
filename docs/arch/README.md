@@ -57,6 +57,8 @@ SQL → logical plan → typed rewrite passes → physical task graph and kernel
    [late_materialization.md](late_materialization.md).
 8. **AttachRowGroupPredicates / AttachRuntimeFilters** — attach conservative
    scan and join-filter hints after plan restructuring.
+   **DropIdentityProjections** then removes the projections that pass their
+   input on unchanged.
 9. **Lower / compile / execute** — select scan lanes and exchanges, generate
    kernels, finalize their code, and schedule tasks.
    [scheduler_runtime.md](scheduler_runtime.md),

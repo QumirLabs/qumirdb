@@ -1,5 +1,4 @@
 sort [x asc nulls-last, n asc nulls-last, c asc]
 └─ project (x, n, c)
    └─ aggregate keys=[t.x, t.n] aggs=[count_0=count]
-      └─ project (t.x, t.n)
-         └─ source t AS t
+      └─ source t AS t

@@ -213,6 +213,27 @@ void Prune(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& root, const TC
     walk(root, initial);
 }
 
+bool IsIdentityProjection(const TProjectOperator& project) {
+    // A runtime filter was placed on this operator and is costed for it.
+    if (!project.RuntimeFilterUses.empty()) {
+        return false;
+    }
+    const auto output = project.OutputColumns();
+    // Types are interned: the input's struct is this one only with the same names,
+    // order and types.
+    if (output != project.Input()->OutputColumns() || output->Fields.size() != project.Projections().size()) {
+        return false;
+    }
+    for (size_t i = 0; i < output->Fields.size(); ++i) {
+        const auto& spec = project.Projections()[i];
+        auto ident = TMaybeNode<TIdentExpr>(spec.Expression);
+        if (!ident || ident.Cast()->Name != spec.Name || spec.Name != output->Fields[i].first) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 void ApplyColumnPruning(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& root) {
@@ -240,6 +261,20 @@ TCteUsageMap PropagateCteDemands(NQumir::NAst::TTypeFactory& types, const TOpera
         ApplyColumnPruning(types, (*it)->Plan, &u->second.RequiredOutputs, &usage);
     }
     return usage;
+}
+
+void DropIdentityProjections(TOperatorPtr& plan) {
+    for (auto& input : plan->MutableInputs()) {
+        DropIdentityProjections(input);
+    }
+    auto maybeProject = TMaybeOp<TProjectOperator>(plan);
+    if (!maybeProject) {
+        return;
+    }
+    auto project = maybeProject.Cast();
+    if (IsIdentityProjection(*project)) {
+        plan = project->Input();
+    }
 }
 
 } // namespace NQdb

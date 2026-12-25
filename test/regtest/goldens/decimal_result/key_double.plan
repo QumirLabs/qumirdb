@@ -16,13 +16,12 @@ sort [k asc]
    │           └─ source t AS y
    ├─ project (col0, col1)
    │  └─ aggregate aggs=[count_0=count]
-   │     └─ project (x.d)
-   │        └─ join left_semi [x.d = $join_key_2] build=right
-   │           ├─ project (x.d)
-   │           │  └─ source t AS t_2
-   │           └─ project ($join_key_2)
-   │              └─ project ($in_id)
-   │                 └─ source t AS t_3
+   │     └─ join left_semi [x.d = $join_key_2] build=right
+   │        ├─ project (x.d)
+   │        │  └─ source t AS t_2
+   │        └─ project ($join_key_2)
+   │           └─ project ($in_id)
+   │              └─ source t AS t_3
    └─ project (col0, col1)
       └─ aggregate aggs=[count_0=count]
          └─ join inner [x.d = $join_key_3] build=right

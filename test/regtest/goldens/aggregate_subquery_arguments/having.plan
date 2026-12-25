@@ -4,7 +4,6 @@ project (g, c)
       └─ project (gb_0, arg_0)
          └─ join left [t.a = $in_mark_0] build=right
             ├─ source t AS t
-            └─ project ($in_mark_0)
-               └─ aggregate keys=[$in_mark_0]
-                  └─ project ($in_mark_0)
-                     └─ source s AS s
+            └─ aggregate keys=[$in_mark_0]
+               └─ project ($in_mark_0)
+                  └─ source s AS s

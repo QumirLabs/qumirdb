@@ -2,10 +2,9 @@ project (x, y)
 └─ filter (|| (! (call qdb_is_null $in_mark_0)) (== |t.y| 4))
    └─ join left [t.x = $in_mark_0] build=right
       ├─ source t AS t
-      └─ project ($in_mark_0)
-         └─ aggregate keys=[$in_mark_0]
-            └─ project ($in_mark_0)
-               └─ project (c.k)
-                  └─ project (k)
-                     └─ filter (== (- |u.z| 8) 1)
-                        └─ source u AS u row-groups (== (- |u.z| 8) 1)
+      └─ aggregate keys=[$in_mark_0]
+         └─ project ($in_mark_0)
+            └─ project (c.k)
+               └─ project (k)
+                  └─ filter (== (- |u.z| 8) 1)
+                     └─ source u AS u row-groups (== (- |u.z| 8) 1)

@@ -1,5 +1,4 @@
 project (a, a)
 └─ sort [__scope_1 asc]
    └─ project (__scope_0, __scope_1)
-      └─ project (__scope_0, __scope_1)
-         └─ source p AS p
+      └─ source p AS p

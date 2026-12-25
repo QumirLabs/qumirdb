@@ -1,0 +1,10 @@
+project (c, s)
+└─ aggregate aggs=[count_0=count, sum_0=sum]
+   └─ project (u.a)
+      └─ join left_semi [a IS NOT DISTINCT FROM a] build=right
+         ├─ aggregate keys=[a]
+         │  └─ project (a)
+         │     └─ source l AS l
+         └─ aggregate keys=[a]
+            └─ project (a)
+               └─ source r AS r
