@@ -4,6 +4,7 @@
 #include "mock_source.h"
 #include "test_types.h"
 #include "expected_result.h"
+#include "test_util.h"
 #include "test_worker_pool.h"
 
 #include <qdb/exec/plan_builder.h>
@@ -21,6 +22,7 @@
 #include <qdb/plan/plan_print.h>
 #include <qdb/plan/passes/runtime_filters.h>
 #include <qdb/scheduler/impl/executor.h>
+#include <qdb/scheduler/impl/threaded_scheduler.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
 #include <qdb/scheduler/lowering/scan_split.h>
@@ -29,6 +31,8 @@
 #include <qumir/codegen/llvm/llvm_initializer.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <expected>
 #include <functional>
 #include <initializer_list>
@@ -40,6 +44,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -215,8 +220,12 @@ NScheduler::TSettings MultiSettings() {
 }
 
 struct TCollectSink : ISink {
-    void Write(const TRowSet&) override
-    {}
+    void Write(const TRowSet& rowSet) override
+    {
+        Rows += SelectedRows(static_cast<size_t>(rowSet.RowCount), rowSet.Selection);
+    }
+
+    std::atomic<size_t> Rows = 0;
 };
 
 struct TBuiltPlan {
@@ -1958,6 +1967,138 @@ TEST(ExecPlanBuilder, RuntimeFilterHashJoinGraphRunsFromItsSerializedSpec) {
 
 TEST(ExecPlanBuilder, RuntimeFilterRowJoinGraphRunsFromItsSerializedSpec) {
     ExpectRuntimeFilterJoinFromSpec(NScheduler::EJoinTableKind::Row);
+}
+
+// A stream whose partitions, one per row group, give one batch each, then wait until it ends.
+class TWaitingStream final : public TMockSource {
+public:
+    TWaitingStream(std::vector<std::string> names, std::vector<TRowSet> partitions)
+        : TMockSource(std::move(names), std::move(partitions))
+    {
+        Stream = true;
+    }
+
+    std::vector<NScheduler::TScanRowGroup> PruneRowGroups(
+        NQumir::NAst::TTypeFactory&,
+        const NQumir::NAst::TExprPtr&,
+        std::string_view,
+        const NQdb::NKernel::TAnnotationContext&,
+        std::ostream*,
+        const std::unordered_set<std::string>*) const override
+    {
+        std::vector<NScheduler::TScanRowGroup> groups;
+        for (size_t i = 0; i < Batches.size(); ++i) {
+            groups.push_back({.RowGroup = i, .RowCount = Batches[i].RowCount});
+        }
+        return groups;
+    }
+
+    std::unique_ptr<ISource> MakeSource(
+        std::optional<std::vector<int>> rowGroups,
+        std::optional<std::unordered_set<std::string>>,
+        std::vector<TDictionaryColumn>,
+        std::shared_ptr<TStringCodes>) const override
+    {
+        std::vector<TRowSet> batches;
+        if (!rowGroups) {
+            batches = Batches;
+        } else {
+            for (const auto group : *rowGroups) {
+                batches.push_back(Batches.at(static_cast<size_t>(group)));
+            }
+        }
+        return std::make_unique<TReader>(*this, std::move(batches));
+    }
+
+    std::atomic<bool> Ended = false;
+
+private:
+    struct TReader final : ISource {
+        TReader(const TWaitingStream& stream, std::vector<TRowSet> batches)
+            : Stream(stream)
+            , Batches(std::move(batches))
+        {}
+
+        TSchema Schema(NQumir::NAst::TTypeFactory& types) const override
+        {
+            return Stream.Schema(types);
+        }
+
+        const TStatsPtr Stats() const override
+        {
+            return nullptr;
+        }
+
+        bool Next(TRowSet& rowSet) override
+        {
+            if (Index >= Batches.size()) {
+                return false;
+            }
+            rowSet = Batches[Index++];
+            return true;
+        }
+
+        bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override
+        {
+            return NextFilteredBatch(*this, rowSet, filter);
+        }
+
+        bool Waiting() const override
+        {
+            return !Stream.Ended.load();
+        }
+
+        const TWaitingStream& Stream;
+        std::vector<TRowSet> Batches;
+        size_t Index = 0;
+    };
+};
+
+// A stream joined with a table passes its rows on while it waits for more (#1221).
+TEST(ExecPlanBuilder, StreamJoinDeliversRowsBeforeTheStreamEnds) {
+    // Two partitions of 8 rows; each kind matches one row of syms.
+    std::vector<int64_t> ts(16);
+    std::vector<int64_t> kinds(16);
+    for (size_t i = 0; i < ts.size(); ++i) {
+        ts[i] = static_cast<int64_t>(i);
+        kinds[i] = static_cast<int64_t>(i % 4);
+    }
+    std::vector<int64_t> ids{0, 1, 2, 3};
+    std::vector<int64_t> names{10, 11, 12, 13};
+    std::vector<TColumn> first;
+    std::vector<TColumn> second;
+    std::vector<TColumn> symbols;
+    TWaitingStream events({"ts", "kind"}, {
+        KeyValBatch(ts.data(), kinds.data(), 8, first),
+        KeyValBatch(ts.data() + 8, kinds.data() + 8, 8, second),
+    });
+    TMockSource syms({"id", "name"}, {KeyValBatch(ids.data(), names.data(), 4, symbols)});
+    const std::unordered_map<std::string, ITable*> sources{{"events", &events}, {"syms", &syms}};
+    const auto settings = MultiSettings();
+    auto plan = BuildSqlPlan("SELECT e.ts, s.name FROM events e JOIN syms s ON e.kind = s.id", sources);
+    auto lowered = NScheduler::LowerPlanToGraph(plan, SharedTestTypes(), settings, nullptr, TestAnnotation());
+    TCollectSink sink;
+    NScheduler::AttachSink(lowered, sink);
+    FinalizeKernels(lowered.Kernels, SharedTestTypes(), lowered.Annotation, settings.Kernel.Backend);
+    NScheduler::TThreadedScheduler scheduler(
+        Unwrap(lowered.Graph->Seal()), TestWorkerPool(), settings.Scheduler.WorkerCount);
+    ASSERT_TRUE(Succeeded(scheduler.Start()));
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (sink.Rows.load() < 16 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(sink.Rows.load(), 16u);
+
+    // The end wakes the scans that wait; the others ignore the wake.
+    events.Ended = true;
+    for (const auto& node : lowered.Graph->Nodes()) {
+        if (node->DebugKind == "source") {
+            scheduler.Schedule(node.get());
+        }
+    }
+    EXPECT_TRUE(Succeeded(scheduler.Wait()));
+    EXPECT_EQ(sink.Rows.load(), 16u);
 }
 
 // One spool of `segments` segments that `references` references read; each

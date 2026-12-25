@@ -317,6 +317,7 @@ std::unique_ptr<ITask> MakeHashShuffleTask(
         BindShuffleHash(node.Hash, context), node.InputLayouts,
         node.TargetOutputBatchRows, node.MaxOutputBatchRows, node.TargetOutputBatchBytes);
     code->UseInputHash = node.UseInputHash;
+    code->StreamInput = node.StreamInput;
     code->Routes = node.Routes;
     return std::make_unique<THashShuffleTask>(
         std::move(code), InputPort(connections, node.In), std::move(outputs));
