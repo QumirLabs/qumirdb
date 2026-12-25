@@ -1,0 +1,14 @@
+cte #0 (materialized, ×2):
+aggregate keys=[a, b]
+└─ project (a, b)
+   └─ source lc AS lc
+main:
+union-all
+├─ project (a, b)
+│  └─ project (c.a, c.b)
+│     └─ filter (> a 0)
+│        └─ cte-consumer #0 (×2)
+└─ project (a, b)
+   └─ project (c.a, c.b)
+      └─ filter (< b 3)
+         └─ cte-consumer #0 (×2)
