@@ -59,22 +59,18 @@ union-all
 │        └─ source ts AS ts_2
 ├─ project (kind, col1)
 │  └─ join left_semi [k IS NOT DISTINCT FROM k] build=right
-│     ├─ project (k)
-│     │  └─ aggregate keys=[k]
-│     │     └─ project (k)
-│     │        └─ source ws AS ws_3
-│     └─ project (k)
-│        └─ aggregate keys=[k]
-│           └─ project (k)
-│              └─ source ts AS ts_3
+│     ├─ aggregate keys=[k]
+│     │  └─ project (k)
+│     │     └─ source ws AS ws_3
+│     └─ aggregate keys=[k]
+│        └─ project (k)
+│           └─ source ts AS ts_3
 └─ project (kind, col1)
    └─ project (kind, col1)
       └─ join left_anti [k IS NOT DISTINCT FROM k] build=right
-         ├─ project (k)
-         │  └─ aggregate keys=[k]
-         │     └─ project (k)
-         │        └─ source ws AS ws_4
-         └─ project (k)
-            └─ aggregate keys=[k]
-               └─ project (k)
-                  └─ source ts AS ts_4
+         ├─ aggregate keys=[k]
+         │  └─ project (k)
+         │     └─ source ws AS ws_4
+         └─ aggregate keys=[k]
+            └─ project (k)
+               └─ source ts AS ts_4

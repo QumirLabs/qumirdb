@@ -13,7 +13,6 @@ project (c, lo, n)
          │     └─ aggregate keys=[s_1.k] aggs=[min_0=min]
          │        └─ filter (! (call qdb_is_null |s_1.k|))
          │           └─ source s AS s_1 row-groups (! (call qdb_is_null |s_1.k|))
-         └─ project ($in_mark_2)
-            └─ aggregate keys=[$in_mark_2]
-               └─ project ($in_mark_2)
-                  └─ source s AS s_2
+         └─ aggregate keys=[$in_mark_2]
+            └─ project ($in_mark_2)
+               └─ source s AS s_2

@@ -1,5 +1,4 @@
 sort [f asc]
-└─ project (f)
-   └─ aggregate keys=[f]
-      └─ project (f)
-         └─ source r AS r
+└─ aggregate keys=[f]
+   └─ project (f)
+      └─ source r AS r

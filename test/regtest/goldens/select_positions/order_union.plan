@@ -1,9 +1,8 @@
 sort [k desc]
-└─ project (k)
-   └─ aggregate keys=[k]
-      └─ union-all
-         ├─ project (k)
-         │  └─ source t AS t
-         └─ project (y)
-            └─ filter (< |t_1.y| 30)
-               └─ source t AS t_1 row-groups (< |t_1.y| 30)
+└─ aggregate keys=[k]
+   └─ union-all
+      ├─ project (k)
+      │  └─ source t AS t
+      └─ project (y)
+         └─ filter (< |t_1.y| 30)
+            └─ source t AS t_1 row-groups (< |t_1.y| 30)

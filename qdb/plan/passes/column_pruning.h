@@ -26,4 +26,9 @@ void ApplyColumnPruning(
 
 TCteUsageMap PropagateCteDemands(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& main);
 
+// Removes each projection that passes its input's columns on unchanged, with the same names,
+// order and types. Pruning leaves them, and each costs a task per lane where its consumer
+// lowers its input separately.
+void DropIdentityProjections(TOperatorPtr& plan);
+
 } // namespace NQdb

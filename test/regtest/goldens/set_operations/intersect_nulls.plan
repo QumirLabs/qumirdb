@@ -1,9 +1,7 @@
 join left_semi [a IS NOT DISTINCT FROM a] build=right
-├─ project (a)
-│  └─ aggregate keys=[a]
-│     └─ project (a)
-│        └─ source ln AS ln
-└─ project (a)
-   └─ aggregate keys=[a]
-      └─ project (a)
-         └─ source rn AS rn
+├─ aggregate keys=[a]
+│  └─ project (a)
+│     └─ source ln AS ln
+└─ aggregate keys=[a]
+   └─ project (a)
+      └─ source rn AS rn

@@ -3,14 +3,12 @@ sort [a asc]
    └─ join left_semi [$join_key_0 IS NOT DISTINCT FROM $join_key_1, $join_key_2 IS NOT DISTINCT FROM col1] build=left
       ├─ project (a, k, $join_key_0, $join_key_2)
       │  └─ project (a, k, $join_key_0)
-      │     └─ project (a, k)
-      │        └─ aggregate keys=[a, k]
-      │           └─ project (a, k)
-      │              └─ filter (< |t.id| 4)
-      │                 └─ source t AS t row-groups (< |t.id| 4)
+      │     └─ aggregate keys=[a, k]
+      │        └─ project (a, k)
+      │           └─ filter (< |t.id| 4)
+      │              └─ source t AS t row-groups (< |t.id| 4)
       └─ project (col1, $join_key_1)
-         └─ project (col0, col1)
-            └─ aggregate keys=[col0, col1]
-               └─ project (col0, col1)
-                  └─ filter (> |t_1.id| 1)
-                     └─ source t AS t_1 row-groups (> |t_1.id| 1)
+         └─ aggregate keys=[col0, col1]
+            └─ project (col0, col1)
+               └─ filter (> |t_1.id| 1)
+                  └─ source t AS t_1 row-groups (> |t_1.id| 1)

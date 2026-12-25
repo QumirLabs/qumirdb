@@ -191,6 +191,11 @@ void ApplyPlanPasses(NQumir::NAst::TTypeFactory& types, TOperatorPtr& plan, TPla
             AttachRuntimeFilters(current, nextFilterId, options.ForceRuntimeFilters);
         });
     }
+    // Last: CTE reuse and runtime filter placement are costed with these projections in place.
+    for (const auto& materialization : CollectMaterializations(plan)) {
+        DropIdentityProjections(materialization.Materialization->Plan);
+    }
+    DropIdentityProjections(plan);
     if (options.DumpPasses) {
         *options.DumpPasses << "\n===== after ApplyCteReuse =====\n";
         PrintPlanTreeWithCtes(*options.DumpPasses, plan);

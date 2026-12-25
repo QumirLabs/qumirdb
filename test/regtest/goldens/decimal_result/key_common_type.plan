@@ -41,43 +41,38 @@ sort [k asc]
    │        └─ project (a)
    │           └─ join left_semi [$join_key_7 IS NOT DISTINCT FROM $join_key_8] build=right
    │              ├─ project (a, $join_key_7)
-   │              │  └─ project (a)
-   │              │     └─ aggregate keys=[a]
-   │              │        └─ project (a)
-   │              │           └─ source t AS t_8
+   │              │  └─ aggregate keys=[a]
+   │              │     └─ project (a)
+   │              │        └─ source t AS t_8
    │              └─ project ($join_key_8)
-   │                 └─ project (id)
-   │                    └─ aggregate keys=[id]
-   │                       └─ project (id)
-   │                          └─ source t AS t_9
+   │                 └─ aggregate keys=[id]
+   │                    └─ project (id)
+   │                       └─ source t AS t_9
    ├─ project (col0, col1)
    │  └─ aggregate aggs=[count_0=count]
    │     └─ project (z.a)
    │        └─ project (a)
    │           └─ join left_anti [$join_key_9 IS NOT DISTINCT FROM $join_key_10] build=right
    │              ├─ project (a, $join_key_9)
-   │              │  └─ project (a)
-   │              │     └─ aggregate keys=[a]
-   │              │        └─ project (a)
-   │              │           └─ source t AS t_10
+   │              │  └─ aggregate keys=[a]
+   │              │     └─ project (a)
+   │              │        └─ source t AS t_10
    │              └─ project ($join_key_10)
-   │                 └─ project (id)
-   │                    └─ aggregate keys=[id]
-   │                       └─ project (id)
-   │                          └─ filter (> |t_11.id| 2)
-   │                             └─ source t AS t_11 row-groups (> |t_11.id| 2)
+   │                 └─ aggregate keys=[id]
+   │                    └─ project (id)
+   │                       └─ filter (> |t_11.id| 2)
+   │                          └─ source t AS t_11 row-groups (> |t_11.id| 2)
    ├─ project (col0, col1)
    │  └─ aggregate aggs=[count_0=count]
    │     └─ project (t_12.id)
-   │        └─ project (t_12.id)
-   │           └─ join left_semi [$join_key_11 = $join_key_12] build=right
-   │              ├─ project (t_12.id, $join_key_11)
-   │              │  └─ project (t_12.id, $join_expr_0)
-   │              │     └─ source t AS t_12
-   │              └─ project ($join_key_12)
-   │                 └─ project ($in_col0)
-   │                    └─ filter (< |t_13.id| 4)
-   │                       └─ source t AS t_13 row-groups (< |t_13.id| 4)
+   │        └─ join left_semi [$join_key_11 = $join_key_12] build=right
+   │           ├─ project (t_12.id, $join_key_11)
+   │           │  └─ project (t_12.id, $join_expr_0)
+   │           │     └─ source t AS t_12
+   │           └─ project ($join_key_12)
+   │              └─ project ($in_col0)
+   │                 └─ filter (< |t_13.id| 4)
+   │                    └─ source t AS t_13 row-groups (< |t_13.id| 4)
    ├─ project (col0, col1)
    │  └─ aggregate aggs=[count_0=count]
    │     └─ join inner [$join_key_13 = $join_key_14] build=right
@@ -110,22 +105,20 @@ sort [k asc]
    ├─ project (col0, col1)
    │  └─ aggregate aggs=[count_0=count]
    │     └─ project (t_20.id)
-   │        └─ project (t_20.id)
-   │           └─ join left_anti [$join_key_20 = $in_col0] build=right
-   │              ├─ project (t_20.id, $join_key_20)
-   │              │  └─ project (t_20.id, $join_expr_1)
-   │              │     └─ source t AS t_20
-   │              └─ project ($in_col0)
-   │                 └─ filter (< |t_21.id| 3)
-   │                    └─ source t AS t_21 row-groups (< |t_21.id| 3)
+   │        └─ join left_anti [$join_key_20 = $in_col0] build=right
+   │           ├─ project (t_20.id, $join_key_20)
+   │           │  └─ project (t_20.id, $join_expr_1)
+   │           │     └─ source t AS t_20
+   │           └─ project ($in_col0)
+   │              └─ filter (< |t_21.id| 3)
+   │                 └─ source t AS t_21 row-groups (< |t_21.id| 3)
    └─ project (col0, col1)
       └─ aggregate aggs=[count_0=count]
          └─ project (x.id)
-            └─ project (x.id)
-               └─ join left_anti [$join_key_21 = $join_expr_3] build=right
-                  ├─ project (x.id, $join_key_21)
-                  │  └─ project (x.id, $join_expr_2)
-                  │     └─ source t AS x
-                  └─ project ($join_expr_3)
-                     └─ filter (< |y.id| 3)
-                        └─ source t AS y row-groups (< |y.id| 3)
+            └─ join left_anti [$join_key_21 = $join_expr_3] build=right
+               ├─ project (x.id, $join_key_21)
+               │  └─ project (x.id, $join_expr_2)
+               │     └─ source t AS x
+               └─ project ($join_expr_3)
+                  └─ filter (< |y.id| 3)
+                     └─ source t AS y row-groups (< |y.id| 3)

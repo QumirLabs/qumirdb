@@ -699,6 +699,34 @@ join inner [w.a = u.a]                  join inner [w.a = u.a]
                                         └─ source u AS u
 ```
 
+### 3.4 DropIdentityProjections
+
+Pruning can leave a projection that passes every column of its input on unchanged:
+the same names, order and types, and no expressions. It computes nothing, but a
+consumer that runs its input as tasks of its own (a join input, a shuffled or
+gathered aggregate) would run it as one more task per lane. The last plan pass
+removes such projections. It runs after CTE reuse and runtime filter placement,
+whose costs count a projection as work, so it changes no cost-based decision. A
+projection that drops columns stays, because a join or a shuffle would otherwise
+carry the dropped columns.
+
+```sql
+SELECT a FROM l INTERSECT SELECT a FROM r;
+```
+
+```
+before                                  after
+join left_semi [a IS NOT DISTINCT ...]  join left_semi [a IS NOT DISTINCT ...]
+├─ project (a)                          ├─ aggregate keys=[a]
+│  └─ aggregate keys=[a]                │  └─ project (a)
+│     └─ project (a)                    │     └─ source l AS l
+│        └─ source l AS l               └─ aggregate keys=[a]
+└─ project (a)                             └─ project (a)
+   └─ aggregate keys=[a]                      └─ source r AS r
+      └─ project (a)
+         └─ source r AS r
+```
+
 ## 4. Outside the plan pipeline
 
 ### 4.1 Parquet row-group pruning

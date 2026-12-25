@@ -1,7 +1,6 @@
-project (a)
-└─ aggregate keys=[a]
-   └─ union-all
-      ├─ project (a)
-      │  └─ source l AS l
-      └─ project (a)
-         └─ source r AS r
+aggregate keys=[a]
+└─ union-all
+   ├─ project (a)
+   │  └─ source l AS l
+   └─ project (a)
+      └─ source r AS r

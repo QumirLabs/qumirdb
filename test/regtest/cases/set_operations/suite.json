@@ -21,6 +21,7 @@
     "except_nulls.sql": {"order": "unordered"},
     "intersect_composite_nulls.sql": {"order": "unordered"},
     "except_composite_nulls.sql": {"order": "unordered"},
-    "union_composite_nulls.sql": {"order": "unordered"}
+    "union_composite_nulls.sql": {"order": "unordered"},
+    "intersect_count.sql": {}
   }
 }

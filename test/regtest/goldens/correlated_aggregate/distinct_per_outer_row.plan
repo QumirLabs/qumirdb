@@ -18,9 +18,8 @@ project (a, c, k, found, next_k)
    └─ project ($corr_2_0, $scalar_2)
       └─ filter (<= __row_number_0 2)
          └─ window row_number top=2 partition=[$corr_2_0] fns=[__row_number_0=row_number]
-            └─ project ($corr_2_0, col1)
-               └─ aggregate keys=[$corr_2_0, col1]
-                  └─ project ($corr_2_0, col1)
-                     └─ aggregate keys=[v_2.a]
-                        └─ filter (! (call qdb_is_null |v_2.a|))
-                           └─ source v AS v_2 row-groups (! (call qdb_is_null |v_2.a|))
+            └─ aggregate keys=[$corr_2_0, col1]
+               └─ project ($corr_2_0, col1)
+                  └─ aggregate keys=[v_2.a]
+                     └─ filter (! (call qdb_is_null |v_2.a|))
+                        └─ source v AS v_2 row-groups (! (call qdb_is_null |v_2.a|))

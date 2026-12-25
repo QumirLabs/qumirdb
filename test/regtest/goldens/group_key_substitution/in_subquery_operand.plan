@@ -4,7 +4,6 @@ sort [g asc]
       ├─ aggregate keys=[gb_0]
       │  └─ project (gb_0)
       │     └─ source t AS t
-      └─ project ($in_mark_0)
-         └─ aggregate keys=[$in_mark_0]
-            └─ project ($in_mark_0)
-               └─ source u AS u
+      └─ aggregate keys=[$in_mark_0]
+         └─ project ($in_mark_0)
+            └─ source u AS u
