@@ -3,6 +3,7 @@
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/cte_ref.h>
 #include <qdb/plan/ops/filter.h>
+#include <qdb/plan/ops/hop.h>
 #include <qdb/plan/ops/project.h>
 #include <qdb/plan/ops/source.h>
 
@@ -162,6 +163,21 @@ void Prune(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& root, const TC
                     }
                     setSignature(std::vector(fun->ParamTypes), narrowStruct(fun->ReturnType, keptOutputs));
                 }
+            }
+        }
+
+        // HOP reads its time column itself, so it outputs only the columns read above it.
+        // With none read its output stays: zero-column rowsets are unsupported.
+        if (fun && TMaybeOp<THopOperator>(op)) {
+            auto* rt = static_cast<const TStructType*>(fun->ReturnType);
+            TColumnSet keep;
+            for (const auto& [name, _] : rt->Fields) {
+                if (needed.contains(name)) {
+                    keep.insert(name);
+                }
+            }
+            if (!keep.empty() && keep.size() < rt->Fields.size()) {
+                setSignature(std::vector(fun->ParamTypes), narrowStruct(fun->ReturnType, keep));
             }
         }
 

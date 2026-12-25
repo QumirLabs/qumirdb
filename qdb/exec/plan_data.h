@@ -161,6 +161,10 @@ struct THopPlanData {
     TValueType Time;
     // One per input column: a fixed-width value or a plain string.
     std::vector<TValueLayout> Layouts;
+    // The input columns a window carries, in order; $window_start follows them when
+    // WindowStart. The time column is read whether carried or not.
+    std::vector<int64_t> Outputs;
+    bool WindowStart = false;
     uint64_t Slide = 1;
     uint64_t Size = 1;
     uint64_t Offset = 0;
@@ -171,6 +175,8 @@ struct THopPlanData {
         v(self.TimeColumn);
         v(self.Time);
         v(self.Layouts);
+        v(self.Outputs);
+        v(self.WindowStart);
         v(self.Slide);
         v(self.Size);
         v(self.Offset);

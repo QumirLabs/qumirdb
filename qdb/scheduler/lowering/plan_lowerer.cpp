@@ -3769,7 +3769,8 @@ private:
             const auto& input = RowStruct(childType);
             TKernelCompiler compiler(KernelOptions(group, execStageId));
             auto plan = NScheduler::CompileHopPlan(
-                compiler, input, hop.TimeColumn(), hop.Slide(), hop.Size(), hop.Offset().value_or(0));
+                compiler, input, hop.TimeColumn(), hop.CarriedColumns(), hop.OutputsWindowStart(),
+                hop.Slide(), hop.Size(), hop.Offset().value_or(0));
             if (!plan) {
                 throw plan.error();
             }

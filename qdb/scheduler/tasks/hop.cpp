@@ -159,6 +159,8 @@ int64_t OffsetAt(const TColumn& column, int64_t row) {
 std::expected<THopPlanData, NQumir::TError> PlanHop(
     const NQumir::NAst::TStructType& inputType,
     const std::string& timeColumn,
+    const std::vector<std::string>& outputs,
+    bool windowStart,
     uint64_t slide,
     uint64_t size,
     uint64_t offset)
@@ -167,7 +169,7 @@ std::expected<THopPlanData, NQumir::TError> PlanHop(
     if (slide == 0 || size == 0) {
         throw std::logic_error("hop: slide and size must be positive");
     }
-    THopPlanData plan{.TimeColumn = -1, .Slide = slide, .Size = size, .Offset = offset};
+    THopPlanData plan{.TimeColumn = -1, .WindowStart = windowStart, .Slide = slide, .Size = size, .Offset = offset};
     for (size_t c = 0; c < inputType.Fields.size(); ++c) {
         const auto& [name, type] = inputType.Fields[c];
         const auto value = ValueTypeOf(type);
@@ -192,6 +194,15 @@ std::expected<THopPlanData, NQumir::TError> PlanHop(
         // The plan builder resolves the column.
         throw std::logic_error("hop: no time column " + timeColumn + " in the input");
     }
+    for (const auto& name : outputs) {
+        const auto found = std::ranges::find_if(inputType.Fields, [&](const auto& field) {
+            return field.first == name;
+        });
+        if (found == inputType.Fields.end()) {
+            throw std::logic_error("hop: no output column " + name + " in the input");
+        }
+        plan.Outputs.push_back(found - inputType.Fields.begin());
+    }
     return plan;
 }
 
@@ -199,12 +210,14 @@ std::expected<THopPlanData, NQumir::TError> CompileHopPlan(
     TKernelCompiler& compiler,
     const NQumir::NAst::TStructType& inputType,
     const std::string& timeColumn,
+    const std::vector<std::string>& outputs,
+    bool windowStart,
     uint64_t slide,
     uint64_t size,
     uint64_t offset)
 {
     // Before the kernel: a refused column is named here, not by the kernel generator.
-    auto plan = PlanHop(inputType, timeColumn, slide, size, offset);
+    auto plan = PlanHop(inputType, timeColumn, outputs, windowStart, slide, size, offset);
     if (!plan) {
         return plan;
     }
@@ -423,15 +436,16 @@ TRowSet THopTask::MakeWindow(int64_t begin, int64_t end, uint64_t start) const {
     const auto& plan = code.Plan;
     const TRowSet& batch = *Batch_;
     const int64_t rows = end - begin;
-    const size_t columns = plan.Layouts.size();
+    const size_t carried = plan.Outputs.size();
+    const size_t columns = carried + (plan.WindowStart ? 1 : 0);
 
     // A row of a string column is read as Data + Offsets[r] - Offsets[0] by kernels
     // and as Data + Offsets[r] by host code, which relies on the offsets of a batch
     // that leaves a task starting at 0. Offsets shared from row `begin` on start
     // past 0 and satisfy only the first reading, so such a window gets its own.
-    const size_t windowStartBytes = Padded(static_cast<size_t>(rows) * plan.Time.Width);
+    const size_t windowStartBytes = plan.WindowStart ? Padded(static_cast<size_t>(rows) * plan.Time.Width) : 0;
     size_t bytes = windowStartBytes;
-    for (size_t c = 0; c < columns; ++c) {
+    for (const int64_t c : plan.Outputs) {
         const auto& column = batch.Columns[c];
         if (plan.Layouts[c].IsString() && OffsetAt(column, begin) != 0) {
             bytes += Padded(static_cast<size_t>(rows + 1) * column.OffsetWidth);
@@ -440,20 +454,23 @@ TRowSet THopTask::MakeWindow(int64_t begin, int64_t end, uint64_t start) const {
 
     auto data = std::make_unique<THopWindowData>();
     data->Batch = Batch_;
-    data->Columns = std::make_unique_for_overwrite<TColumn[]>(columns + 1);
+    data->Columns = std::make_unique_for_overwrite<TColumn[]>(columns);
     data->Buffers = std::make_unique_for_overwrite<char[]>(bytes);
 
     char* buffer = data->Buffers.get();
-    code.FillWindowStart(buffer, rows, start);
-    data->Columns[columns] = TColumn{
-        .Data = buffer,
-        .Mask = nullptr,
-        .Offsets = nullptr,
-        .OffsetWidth = 0,
-    };
-    buffer += windowStartBytes;
+    if (plan.WindowStart) {
+        code.FillWindowStart(buffer, rows, start);
+        data->Columns[carried] = TColumn{
+            .Data = buffer,
+            .Mask = nullptr,
+            .Offsets = nullptr,
+            .OffsetWidth = 0,
+        };
+        buffer += windowStartBytes;
+    }
 
-    for (size_t c = 0; c < columns; ++c) {
+    for (size_t i = 0; i < carried; ++i) {
+        const int64_t c = plan.Outputs[i];
         TColumn column = batch.Columns[c];
         if (!plan.Layouts[c].IsString()) {
             column.Data += begin * plan.Layouts[c].Width;
@@ -471,11 +488,11 @@ TRowSet THopTask::MakeWindow(int64_t begin, int64_t end, uint64_t start) const {
         if (column.Mask) {
             column.MaskBitOffset += static_cast<int32_t>(begin);
         }
-        data->Columns[c] = column;
+        data->Columns[i] = column;
     }
 
     TRowSet window{
-        .ColumnCount = static_cast<int64_t>(columns + 1),
+        .ColumnCount = static_cast<int64_t>(columns),
         .RowCount = rows,
         .Columns = data->Columns.get(),
         // A windowed batch has no unselected row, even if it came with a Selection

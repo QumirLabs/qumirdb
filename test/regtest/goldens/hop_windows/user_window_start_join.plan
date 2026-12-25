@@ -3,6 +3,5 @@ project (col0)
    └─ join inner
       ├─ project ($window_start)
       │  └─ source d AS d
-      └─ project ($window_start)
-         └─ hop
-            └─ source e AS e
+      └─ hop
+         └─ source e AS e

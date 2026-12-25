@@ -199,6 +199,30 @@ TEST(HopPlan, PruningKeepsTheTimeColumn) {
     EXPECT_EQ(ColumnNames(*maybeSource.Cast()), (std::vector<std::string>{"ts", "y"}));
 }
 
+TEST(HopPlan, OutputsOnlyTheColumnsReadAboveIt) {
+    NQdb::TMockSource t({"ts", "x", "y"});
+    std::map<std::string, ITable*> tables = {{"t", &t}};
+
+    // Nothing above reads the time column or the window start, so HOP outputs neither,
+    // and no projection is left over it to drop them.
+    auto plan = OptimizedPlan("SELECT y FROM HOP(t, ts, 5, 10)", tables);
+    ASSERT_NE(plan, nullptr);
+    auto maybeHop = Find<THopOperator>(plan);
+    ASSERT_TRUE(maybeHop);
+    auto hop = maybeHop.Cast();
+    EXPECT_EQ(ColumnNames(*hop), std::vector<std::string>{"y"});
+    ASSERT_EQ(plan->Inputs().size(), 1u);
+    EXPECT_EQ(plan->Inputs().front().Get(), hop.Get());
+
+    const auto nodes = LoweredNodes<NScheduler::THopNode>(plan, NScheduler::EJoinTableKind::Row);
+    ASSERT_FALSE(nodes.empty());
+    for (const auto& node : nodes) {
+        ASSERT_EQ(node.Plan.Outputs.size(), 1u);
+        EXPECT_NE(node.Plan.Outputs[0], node.Plan.TimeColumn);
+        EXPECT_FALSE(node.Plan.WindowStart);
+    }
+}
+
 TEST(HopPlan, RowEstimate) {
     NQdb::TNdvMockSource t({"ts", "x"}, {}, 1000, {500, 10});
     std::map<std::string, ITable*> tables = {{"t", &t}};

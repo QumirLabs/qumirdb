@@ -32,14 +32,17 @@ struct THopCode {
     THopPlanData Plan;
 };
 
-// Checks that HOP can window rows of `inputType` by `timeColumn`; the plan's Kernel
-// is left 0. The time must be an integer or a DATE, slide and size positive. A window
-// shares the buffers of its batch from its first row on, so every column needs a layout
-// whose rows start at a byte: a bool column (bit-packed) and a DictString column are
-// refused here.
+// Checks that HOP can window rows of `inputType` by `timeColumn`, whose windows carry
+// the input columns named in `outputs` and then $window_start when `windowStart`; the
+// plan's Kernel is left 0. The time must be an integer or a DATE, slide and size positive.
+// A window shares the buffers of its batch from its first row on, so every column needs
+// a layout whose rows start at a byte: a bool column (bit-packed) and a DictString column
+// are refused here.
 std::expected<THopPlanData, NQumir::TError> PlanHop(
     const NQumir::NAst::TStructType& inputType,
     const std::string& timeColumn,
+    const std::vector<std::string>& outputs,
+    bool windowStart,
     uint64_t slide,
     uint64_t size,
     uint64_t offset);
@@ -50,6 +53,8 @@ std::expected<THopPlanData, NQumir::TError> CompileHopPlan(
     TKernelCompiler& compiler,
     const NQumir::NAst::TStructType& inputType,
     const std::string& timeColumn,
+    const std::vector<std::string>& outputs,
+    bool windowStart,
     uint64_t slide,
     uint64_t size,
     uint64_t offset);
@@ -58,7 +63,8 @@ std::expected<THopPlanData, NQumir::TError> CompileHopPlan(
 std::shared_ptr<const THopCode> MakeHopCode(TKernelCompiler::THopDispatch kernels, THopPlanData plan);
 
 // One lane of HOP: repeats every row of its input once per window that holds it.
-// The output has the input columns and then $window_start, the start of the row's window.
+// The output has the input columns of the plan's Outputs and then, when the plan says
+// so, $window_start, the start of the row's window.
 //
 // Precondition: the selected rows with a time of every input batch are sorted by
 // the time, ascending. The task neither checks nor sorts.

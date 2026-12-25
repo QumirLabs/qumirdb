@@ -4295,7 +4295,6 @@ std::expected<TOperatorPtr, TError> BuildPlan(
     if (auto grouped = GroupByHopWindows(types, *plan, annotation); !grouped) {
         return std::unexpected(grouped.error());
     }
-    DropUnreadWindowEnds(types, *plan, annotation);
     AssignCteIds(*plan);
     return plan;
 }

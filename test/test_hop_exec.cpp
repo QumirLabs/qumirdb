@@ -68,6 +68,7 @@ const NQumir::NAst::TStructType& RowType(const TTimeType& time) {
     });
 }
 
+const std::vector<std::string> RowColumns = {"ts", "v", "name", "id"};
 constexpr int64_t WindowStartColumn = 4;
 
 // One compiled program per time type: the windows of a case only change the words of the code.
@@ -84,7 +85,7 @@ TKernelCompiler::THopDispatch HopKernels(const TTimeType& time) {
 std::shared_ptr<const THopCode> HopCode(
     const TTimeType& time, uint64_t slide, uint64_t size, uint64_t offset = 0)
 {
-    auto plan = PlanHop(RowType(time), "ts", slide, size, offset);
+    auto plan = PlanHop(RowType(time), "ts", RowColumns, true, slide, size, offset);
     if (!plan) {
         throw std::runtime_error(plan.error().ToString());
     }
@@ -643,6 +644,41 @@ TEST_F(HopExec, DenseBatchIsViewedNotCopied) {
     }
 }
 
+TEST_F(HopExec, WindowsCarryOnlyThePlannedColumns) {
+    // Without the time column: the windows past the first rebase the name offsets.
+    const auto rows = RowsAt({1, 5, 12, 18, 25, 31});
+    const auto expected = Oracle(rows, TimeI64, 10, 30, 0);
+    for (const bool windowStart : {false, true}) {
+        SCOPED_TRACE(windowStart ? "with the window start" : "without the window start");
+        auto plan = PlanHop(RowType(TimeI64), "ts", {"id", "name"}, windowStart, 10, 30, 0);
+        ASSERT_TRUE(plan) << plan.error().ToString();
+        THopHarness harness(MakeHopCode(HopKernels(TimeI64), std::move(*plan)));
+        ASSERT_TRUE(harness.Input.Push(0, MakeBatch(rows, {})));
+        harness.Input.Finish(0);
+        std::vector<TWindowRows> windows;
+        while (harness.Task->Execute() != ETaskResult::FINISHED) {
+            auto window = harness.Fetch();
+            ASSERT_TRUE(window);
+            ASSERT_EQ(window->ColumnCount, windowStart ? 3 : 2);
+            ASSERT_LT(windows.size(), expected.size());
+            const auto* ids = reinterpret_cast<const int32_t*>(window->Columns[0].Data);
+            const auto& name = window->Columns[1];
+            const auto* offsets = static_cast<const int32_t*>(name.Offsets);
+            TWindowRows read{
+                .Start = windowStart ? LoadTime(window->Columns[2].Data, TimeI64, 0) : expected[windows.size()].Start,
+            };
+            for (int64_t row = 0; row < window->RowCount; ++row) {
+                read.Ids.push_back(ids[row]);
+                const std::string text(name.Data + offsets[row], static_cast<size_t>(offsets[row + 1] - offsets[row]));
+                EXPECT_EQ(text, ids[row] % 5 != 0 ? NameOf(ids[row]) : "") << "row " << ids[row];
+            }
+            windows.push_back(std::move(read));
+            Release(&*window);
+        }
+        EXPECT_EQ(windows, expected);
+    }
+}
+
 TEST_F(HopExec, TimeTypes) {
     const std::vector<TTimeType> types = {
         {.Kind = TIntegerType::I8, .Width = 1},
@@ -725,7 +761,7 @@ TEST_F(HopExec, RunsOnTheVm) {
         .Backend = EKernelBackend::Vm,
     });
     const TTimeType date{.Kind = TIntegerType::I32, .Width = 4, .Date = true, .Nullable = true};
-    auto plan = PlanHop(RowType(date), "ts", 10, 30, 5);
+    auto plan = PlanHop(RowType(date), "ts", RowColumns, true, 10, 30, 5);
     ASSERT_TRUE(plan) << plan.error().ToString();
     const auto code = MakeHopCode(compiler.CompileHop(RowType(date), 0), std::move(*plan));
 
@@ -987,7 +1023,7 @@ TEST_F(HopExec, UnsupportedColumnsFailWhenPrepared) {
     const auto i64 = types.MakeInteger();
     const auto error = [&](std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>> fields) -> std::string {
         TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-        auto plan = CompileHopPlan(compiler, *types.MakeStruct(std::move(fields)), "ts", 10, 30, 0);
+        auto plan = CompileHopPlan(compiler, *types.MakeStruct(std::move(fields)), "ts", {"ts"}, true, 10, 30, 0);
         return plan ? "" : plan.error().ToString();
     };
 

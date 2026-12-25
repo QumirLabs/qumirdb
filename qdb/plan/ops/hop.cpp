@@ -45,9 +45,33 @@ void THopOperator::AnnotateType(TTypeFactory& types) {
 }
 
 TTypePtr THopOperator::TaskRowType(TTypeFactory& types, const TStructType& input) const {
-    auto fields = input.Fields;
-    fields.push_back(OutputColumns()->Fields.back());
+    auto fields = OutputColumns()->Fields;
+    for (auto& [name, type] : fields) {
+        if (name == WindowStartColumn) {
+            continue;
+        }
+        type = FieldType(&input, name);
+        if (!type) {
+            // A pipeline below HOP keeps the columns HOP outputs; a miss here is a bug.
+            throw std::logic_error("hop: no column " + name + " in the lowered input");
+        }
+    }
     return types.MakeStruct(std::move(fields));
+}
+
+std::vector<std::string> THopOperator::CarriedColumns() const {
+    std::vector<std::string> carried;
+    for (const auto& [name, _] : OutputColumns()->Fields) {
+        if (name != WindowStartColumn) {
+            carried.push_back(name);
+        }
+    }
+    return carried;
+}
+
+bool THopOperator::OutputsWindowStart() const {
+    const auto& fields = OutputColumns()->Fields;
+    return !fields.empty() && fields.back().first == WindowStartColumn;
 }
 
 std::vector<TColumnReference> THopOperator::ColumnReferences() const {
