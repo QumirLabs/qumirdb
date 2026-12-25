@@ -123,10 +123,8 @@ void CheckBatchLayout(const THopPlanData& plan, const TRowSet& batch) {
             + " columns for a schema of " + std::to_string(plan.Layouts.size()));
     }
     for (size_t c = 0; c < plan.Layouts.size(); ++c) {
+        // Dictionary is not read: only a DictString column sets it, and the plan refuses those.
         const auto& column = batch.Columns[c];
-        if (column.Dictionary) {
-            throw std::logic_error("hop: column " + std::to_string(c) + " is dictionary-encoded");
-        }
         const bool string = plan.Layouts[c].IsString();
         if (string != (column.Offsets != nullptr)
             || (string && column.OffsetWidth != 4 && column.OffsetWidth != 8))

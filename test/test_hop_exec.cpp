@@ -991,17 +991,7 @@ TEST_F(HopExec, UnsupportedColumnsFailWhenPrepared) {
 }
 
 TEST_F(HopExec, BatchThatBreaksItsSchemaFails) {
-    // The schema says a plain string; a dictionary column would be cut as one.
-    TStringDictionary dictionary{};
     int destroyed = 0;
-    {
-        THopHarness harness(HopCode(TimeI64, 10, 30));
-        TRowSet batch = MakeBatch(RowsAt({1, 2}), {}, &destroyed);
-        batch.Columns[2].Dictionary = &dictionary;
-        ASSERT_TRUE(harness.Input.Push(0, std::move(batch)));
-        EXPECT_THROW(harness.Task->Execute(), std::logic_error);
-    }
-    EXPECT_EQ(destroyed, 1);
     {
         THopHarness harness(HopCode(TimeI64, 10, 30));
         TRowSet batch = MakeBatch(RowsAt({1, 2}), {}, &destroyed);
@@ -1009,7 +999,21 @@ TEST_F(HopExec, BatchThatBreaksItsSchemaFails) {
         ASSERT_TRUE(harness.Input.Push(0, std::move(batch)));
         EXPECT_THROW(harness.Task->Execute(), std::logic_error);
     }
-    EXPECT_EQ(destroyed, 2);
+    EXPECT_EQ(destroyed, 1);
+}
+
+// Only a DictString column reads its Dictionary; a join leaves it unset in the others.
+TEST_F(HopExec, IgnoresTheDictionaryOfAPlainColumn) {
+    TStringDictionary dictionary{};
+    THopHarness harness(HopCode(TimeI64, 10, 30));
+    TRowSet batch = MakeBatch(RowsAt({1, 2}), {});
+    batch.Columns[1].Dictionary = &dictionary;
+    batch.Columns[2].Dictionary = &dictionary;
+    ASSERT_TRUE(harness.Input.Push(0, std::move(batch)));
+    EXPECT_NO_THROW(harness.Task->Execute());
+    auto window = harness.Fetch();
+    ASSERT_TRUE(window);
+    Release(&*window);
 }
 
 int main(int argc, char** argv) {
