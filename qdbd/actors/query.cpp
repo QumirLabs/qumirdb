@@ -442,7 +442,13 @@ struct TQueryActor : public IBehaviorActor {
             Complete(State->TakeOut(), ctx, false, timing);
         }
 
-        void Receive(TComputeStatus&&, TBlob, TActorContext::TPtr) {
+        // A compute actor on another node stops its graph once its statuses go unanswered. Only this query's
+        // own get answers: after this node restarts, the orphans of an old actor with this id must stop.
+        void Receive(TComputeStatus&&, TBlob, TActorContext::TPtr ctx) {
+            const auto sender = ctx->Sender();
+            if (sender.NodeId() != ctx->Self().NodeId() && std::ranges::contains(State->ComputeActors, sender)) {
+                ctx->Send<TQueryStatus>(sender, TQueryStatus{});
+            }
         }
 
         void Receive(TComputeError&& error, TBlob, TActorContext::TPtr ctx) {

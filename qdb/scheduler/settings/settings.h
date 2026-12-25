@@ -46,7 +46,8 @@ struct TSchedulerSettings {
     // hardware_concurrency may be unknown (zero); always keep one worker.
     size_t WorkerCount = std::max(1u, std::thread::hardware_concurrency());
     size_t ReadyQueueCapacity = 1024;
-    // Period of the compute actor's TComputeStatus to the query actor.
+    // Period of the compute actor's TComputeStatus to the query actor. A query actor on another
+    // node that answers none of 10 in a row is lost: the compute actor stops its graph.
     size_t StatusPeriodMs = 1000;
     // Process-wide: qdb and qdbd also pass it to SetArrowMemoryPool at startup. Extent keeps
     // freed batch buffers mapped, where glibc malloc gives them back and faults them in again:

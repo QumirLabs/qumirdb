@@ -16,6 +16,11 @@ terminates. On failure it stops the compute actors whose IDs it has received;
 it does not wait for late replies. Duplicate replies do not count toward
 completion.
 
-The Query-to-compute-actor lifecycle protocol, distributed query execution, and
-graph partitioning are outside this preparatory change. Compute actor cleanup
-when a Query disappears belongs to that future lifecycle protocol.
+A compute actor runs its graph until the Query stops it. A Query on another node
+may be lost with its node, or its stop may be lost on the way, so the compute
+actor's periodic status is also a heartbeat: the Query answers each status of its
+own compute actors on other nodes, and a compute actor that gets no answer to 10
+statuses in a row stops its graph and frees its slot as if the Query had stopped
+it. Loss is a timeout rather than a connection event, since a node that dies with
+its host or is cut off closes no connection. A compute actor on the Query's own
+node shares its process and needs no heartbeat.

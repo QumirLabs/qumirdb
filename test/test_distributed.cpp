@@ -1039,6 +1039,14 @@ public:
         }
     }
 
+    // As a node that dies or is cut off: its actors and sockets stay, silent. Its probes may write
+    // until its loops are joined.
+    void StopNode(TTestNode& node) {
+        Probes_.unlock();
+        node.Stop();
+        Probes_.lock();
+    }
+
 protected:
     // `stop` stops the loops; the probes write nothing once it has begun.
     void StopLoops(const std::function<void()>& stop) {
@@ -3349,6 +3357,8 @@ public:
         }
         if (messageId == TComputeStatus::MessageId) {
             ++Statuses_[ctx->Sender().ToString()];
+            // As the query actor answers: a compute actor on another node stops without answers.
+            ctx->Send<TQueryStatus>(ctx->Sender(), TQueryStatus{});
         } else {
             ASSERT_EQ(messageId, TComputeError::MessageId);
             Errors_.push_back(ReadMessage<TComputeError>(blob).Message);
@@ -5338,6 +5348,38 @@ TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUp) {
     ASSERT_TRUE(answer->Response) << answer->Response.error().ToString();
     EXPECT_EQ(*answer->Response, RunLocally(next, cluster.Settings));
     EXPECT_EQ(cluster.WorkerThreads(), std::vector<size_t>(2, cluster.Settings.Scheduler.WorkerCount));
+}
+
+// The leader runs the query actor and stops while the query runs, as a node that dies or is cut
+// off: no TPoison comes, and the follower's compute actor stops its graph and frees its slot.
+TEST(DistributedScheduler, QueryActorLostWithItsNodeLeavesNoGraphOnTheOtherNode) {
+    TQueryCluster cluster;
+    // The follower gives the query up after 10 unanswered statuses, within 100 ms.
+    cluster.Settings.Scheduler.StatusPeriodMs = 10;
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TDecimalsCompiler compiler;
+    auto& leader = cluster.Cluster.Leader;
+    auto& follower = cluster.Cluster.Follower;
+    auto& followerResources = *cluster.Resources[1];
+    const auto followerActors = follower.ActorsSize();
+    std::optional<TExecuteQueryResponse> answer;
+    const auto client = leader.Register(std::make_unique<TAnswerProbe>(answer));
+    const auto query = leader.Register(std::unique_ptr<IActor>(CreateQueryActor(
+        [&] { return compiler.MakeQueryCompiler(); }, cluster.Settings, cluster.Cluster.Compile,
+        [](const std::string&) {})));
+    leader.Send<TExecuteQuery>(client, query, TExecuteQuery{.Query = EndlessCrossJoinSql});
+    // The follower's graph runs: its scheduler has taken workers.
+    cluster.Cluster.PumpUntil([&] {
+        return followerResources.Workers.Threads() > 0;
+    });
+    ASSERT_GT(followerResources.Workers.Threads(), 0u);
+    ASSERT_EQ(followerResources.UsedSlots.load(), 1u);
+    cluster.Cluster.StopNode(leader);
+    cluster.Cluster.PumpUntil([&] {
+        return follower.ActorsSize() == followerActors;
+    });
+    EXPECT_EQ(follower.ActorsSize(), followerActors);
+    EXPECT_EQ(followerResources.UsedSlots.load(), 0u);
 }
 
 namespace {

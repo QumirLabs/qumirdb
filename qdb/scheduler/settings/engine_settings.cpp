@@ -135,7 +135,8 @@ TEngineConfigBuilder BuildEngineConfig() {
     b.Size("ready_queue_capacity", [](auto& s) -> auto& { return s.Scheduler.Scheduler.ReadyQueueCapacity; },
         "Capacity of the queue of ready tasks.", 1);
     b.Size("status_period_ms", [](auto& s) -> auto& { return s.Scheduler.Scheduler.StatusPeriodMs; },
-        "Period in milliseconds of a compute actor's status message to its query actor.", 1);
+        "Period in milliseconds of a compute actor's status message to its query actor; a query actor on "
+        "another node that answers none of 10 in a row is lost, and the compute actor stops its graph.", 1);
 
     b.Section("queue");
     b.Size("depth", [](auto& s) -> auto& { return s.Scheduler.Queue.RowsetCapacityPerLane; },
