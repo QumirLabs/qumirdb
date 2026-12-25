@@ -2276,7 +2276,7 @@ TEST(DistributedAllocation, HandlerTimesCountEachHandlerAndTheTeardown) {
 }
 
 TEST(DistributedHttp, UnknownRoutesReturnNotFound) {
-    auto router = NHttp::CreateRouter(nullptr, {});
+    auto router = NHttp::CreateRouter(nullptr, {}, {}, {});
     for (const std::string method : {"GET", "POST"}) {
         SCOPED_TRACE(method);
         NNet::TRequest request(method + " /missing HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
@@ -2321,7 +2321,7 @@ TEST(DistributedHttp, QueryResultAndErrorKeepTheirStatusCodes) {
         NNet::TFuture<void> serving;
         TTestCluster cluster;
         const auto gateway = cluster.Follower.Register(std::make_unique<TQueryReplyProbe>(mode));
-        auto router = NHttp::CreateRouter(&cluster.Follower.Runtime(), gateway);
+        auto router = NHttp::CreateRouter(&cluster.Follower.Runtime(), gateway, {}, {});
         NNet::TRequest request("POST /api/run HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
             [](char*, size_t) -> NNet::TFuture<ssize_t> { co_return 0; });
         std::string output;
@@ -2434,7 +2434,7 @@ TEST(DistributedHttp, AnswerPartsAreChunksAndALateErrorAbortsTheBody) {
         TTestCluster cluster;
         std::vector<uint64_t> confirms;
         const auto gateway = cluster.Follower.Register(std::make_unique<TPartsProbe>(failLate, confirms));
-        auto router = NHttp::CreateRouter(&cluster.Follower.Runtime(), gateway);
+        auto router = NHttp::CreateRouter(&cluster.Follower.Runtime(), gateway, {}, {});
         NNet::TRequest request(std::string("POST /api/run ") + (http10 ? "HTTP/1.0" : "HTTP/1.1")
                 + "\r\nContent-Length: 0\r\n\r\n",
             [](char*, size_t) -> NNet::TFuture<ssize_t> { co_return 0; });
@@ -2519,7 +2519,7 @@ TEST(DistributedHttp, PlanWidthHeaderReachesTheQuery) {
         TTestCluster cluster;
         std::vector<std::optional<size_t>> widths;
         const auto gateway = cluster.Follower.Register(std::make_unique<TPlanWidthProbe>(widths));
-        auto router = NHttp::CreateRouter(&cluster.Follower.Runtime(), gateway);
+        auto router = NHttp::CreateRouter(&cluster.Follower.Runtime(), gateway, {}, {});
         NNet::TRequest request("POST /api/run HTTP/1.1\r\n" + c.Header + "Content-Length: 0\r\n\r\n",
             [](char*, size_t) -> NNet::TFuture<ssize_t> { co_return 0; });
         std::string output;
@@ -5254,7 +5254,8 @@ struct THangUp {
 } // namespace
 
 // A client that hangs up while its query runs cancels it: the compute actors of both
-// nodes stop, and their workers are back in the pools for the next query.
+// nodes stop, and their workers are back in the pools for the next query. The write timeout
+// does not cancel a query that runs longer without an answer: no write waits for the client.
 TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUp) {
     // Declared before the cluster: it goes once the loops are joined, as loop 0 may still
     // be finishing the request after it sets `handled`.
@@ -5267,7 +5268,8 @@ TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUp) {
     const auto gateway = follower.Register(std::unique_ptr<IActor>(CreateGatewayActor(
         [&] { return compiler.MakeQueryCompiler(); }, cluster.Settings, cluster.Cluster.Compile, ProbeLog(log))));
     const auto followerActors = follower.ActorsSize();
-    auto router = NHttp::CreateRouter(&follower.Runtime(), gateway);
+    const std::chrono::milliseconds writeTimeout(100);
+    auto router = NHttp::CreateRouter(&follower.Runtime(), gateway, writeTimeout, ProbeLog(log));
     const std::string sql = EndlessCrossJoinSql;
     std::string_view body = sql;
     THangUp hangUp;
@@ -5302,6 +5304,7 @@ TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUp) {
         cluster.Cluster.Pump();
     }
     ASSERT_TRUE(started());
+    cluster.Cluster.PumpFor(3 * writeTimeout);
     ASSERT_FALSE(handled);
     ASSERT_TRUE(hangUp.Waiter);
     follower.RunOnHome([&] {
@@ -5434,7 +5437,7 @@ struct TStreamedRun {
             [&] { return compiler.MakeQueryCompiler(); }, cluster.Settings, cluster.Cluster.Compile, ProbeLog(Log),
             &Times)));
         FollowerActors = follower.ActorsSize();
-        Router = NHttp::CreateRouter(&follower.Runtime(), gateway);
+        Router = NHttp::CreateRouter(&follower.Runtime(), gateway, WriteTimeout, ProbeLog(Log));
         // The request runs where the Asks of the router resume: loop 0 of a pool.
         follower.RunOnHome([this] {
             Serving = HandleAndNote(*Router, Request, Response, Handled, Failure);
@@ -5486,6 +5489,7 @@ struct TStreamedRun {
 
     std::string Sql = StreamedSql;
     std::string_view Body = Sql;
+    std::chrono::milliseconds WriteTimeout{0};
     THangUp HangUp;
     std::string Output;
     size_t ReadUpTo = 0;
@@ -5574,6 +5578,34 @@ TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUpMidStream
     ASSERT_FALSE(run.Failure);
     EXPECT_TRUE(std::ranges::contains(run.Log, std::string("Query: cancelled")));
     EXPECT_FALSE(DecodeChunked(run.Output).Ended);
+    EXPECT_FALSE(run.Response.IsComplete());
+    run.ExpectStopped(cluster);
+}
+
+// A client that stops reading in the middle of the answer and stays connected cancels the
+// query once a part has waited the write timeout for it, as a hang-up does.
+TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientStopsReading) {
+    TStreamedRun run;
+    run.WriteTimeout = std::chrono::milliseconds(100);
+    TQueryCluster cluster;
+    cluster.Settings.Transport.ChunkBytes = 4 << 10;
+    cluster.Settings.Transport.WindowChunks = 2;
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TDecimalsCompiler compiler;
+    run.Start(cluster, compiler);
+    run.Read(cluster, 16 << 10);
+    cluster.Cluster.PumpUntil([&] {
+        return run.Handled;
+    });
+    ASSERT_TRUE(run.Handled);
+    ASSERT_FALSE(run.Failure);
+    EXPECT_TRUE(std::ranges::contains(run.Log,
+        std::string("HTTP: a client left a part of its answer unread for 100 ms; closing the connection")));
+    EXPECT_TRUE(std::ranges::contains(run.Log, std::string("Query: cancelled")));
+    const auto body = DecodeChunked(run.Output);
+    EXPECT_FALSE(body.Data.empty());
+    EXPECT_FALSE(body.Ended);
+    // An unended chunked body closes the connection.
     EXPECT_FALSE(run.Response.IsComplete());
     run.ExpectStopped(cluster);
 }

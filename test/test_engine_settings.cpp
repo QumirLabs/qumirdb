@@ -138,6 +138,7 @@ TEST(EngineSettings, OverridesReachTheirFields) {
              "transport:chunk_bytes=1024",
              "transport:window_bytes=8192",
              "transport:window_chunks=2",
+             "http:write_timeout_ms=0",
          })
     {
         const auto result = config.Override(spec);
@@ -176,6 +177,7 @@ TEST(EngineSettings, OverridesReachTheirFields) {
     EXPECT_EQ(settings.Scheduler.Transport.ChunkBytes, 1024u);
     EXPECT_EQ(settings.Scheduler.Transport.WindowBytes, 8192u);
     EXPECT_EQ(settings.Scheduler.Transport.WindowChunks, 2u);
+    EXPECT_EQ(settings.HttpWriteTimeoutMs, 0u);
 }
 
 TEST(EngineSettings, BadSettingsAreErrorsThatListTheAccepted) {

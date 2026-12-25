@@ -272,6 +272,11 @@ TEngineConfigBuilder BuildEngineConfig() {
         "Loops of the thread pool of qdbd that runs its actors and sockets, which also serialize and parse "
         "the data chunks.", 1, 64);
 
+    b.Section("http");
+    b.Size("write_timeout_ms", [](auto& s) -> auto& { return s.HttpWriteTimeoutMs; },
+        "Milliseconds a part of a qdbd answer may wait for its client to read it; then the query is "
+        "cancelled and the connection closed. 0 means no limit.");
+
     b.Section("transport");
     b.Size("outbox_row_sets", [](auto& s) -> auto& { return s.Scheduler.Transport.OutboxRowSets; },
         "Row sets a remote sink queues for its node's network actor.", 1);

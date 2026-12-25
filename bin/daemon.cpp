@@ -110,6 +110,8 @@ void PrintUsage(std::ostream& out, const char* program)
         << "                        --net:poller=name network poller, one of: " << AvailablePollers << " (default auto)\n"
         << "                        --actors:threads=n loops of the thread pool that runs the actors and their\n"
         << "                          sockets, which also serialize and parse the data chunks (default 3)\n"
+        << "                        --http:write_timeout_ms=n how long a part of an answer may wait for its client\n"
+        << "                          to read it before the query is cancelled; 0 means no limit (default 60000)\n"
         << "  --help                print this text\n";
 }
 
@@ -215,7 +217,8 @@ int RunOnPool(const TDaemonOptions& options, const char* pollerName, TMessagesFa
         CreateLocalScheduler(options.LeaderId, pingPeriodMs, resources))));
 
     // The requests run on loop 0, where the Asks of Home() resume.
-    auto router = NHttp::CreateRouter(&sys.Home(), gatewayActorId);
+    auto router = NHttp::CreateRouter(&sys.Home(), gatewayActorId,
+        std::chrono::milliseconds(settings.HttpWriteTimeoutMs), logger);
     TWebServer<TSocket> server(std::move(*httpListenSocket), *router, logger);
     server.Start();
 
