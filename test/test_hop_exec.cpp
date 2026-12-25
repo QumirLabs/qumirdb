@@ -199,9 +199,9 @@ TRowSet MakeBatch(const std::vector<TRow>& rows, const TBatchOptions& options, i
         TColumn{.Data = reinterpret_cast<char*>(data->Id.data())},
     };
     return TRowSet{
-        .Columns = data->Columns.data(),
         .ColumnCount = 4,
         .RowCount = static_cast<int64_t>(n),
+        .Columns = data->Columns.data(),
         .Selection = anyUnselected || options.ForceSelection ? data->Selection.data() : nullptr,
         .Hash = nullptr,
         .Destroy = DestroyBatch,

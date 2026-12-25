@@ -1152,8 +1152,8 @@ TEST(JoinPlanner, Int32KeyE2E) {
                                   TColumn{.Data = reinterpret_cast<char*>(lv.data())}};
     std::vector<TColumn> rcols = {TColumn{.Data = reinterpret_cast<char*>(rk.data())},
                                   TColumn{.Data = reinterpret_cast<char*>(rv.data())}};
-    TRowSet lbatch{.Columns = lcols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
-    TRowSet rbatch{.Columns = rcols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
+    TRowSet lbatch{.ColumnCount = 2, .RowCount = 3, .Columns = lcols.data(), .RefCount = 1};
+    TRowSet rbatch{.ColumnCount = 2, .RowCount = 3, .Columns = rcols.data(), .RefCount = 1};
 
     NQdb::TMockSource left({"lk", "lv"}, {lbatch}, {I32(), I64T()});
     NQdb::TMockSource right({"rk", "rv"}, {rbatch}, {I32(), I64T()});
@@ -1189,8 +1189,8 @@ TEST(JoinPlanner, CompositeI32KeyE2E) {
                                   TColumn{.Data = reinterpret_cast<char*>(lb.data())}};
     std::vector<TColumn> rcols = {TColumn{.Data = reinterpret_cast<char*>(ra.data())},
                                   TColumn{.Data = reinterpret_cast<char*>(rb.data())}};
-    TRowSet lbatch{.Columns = lcols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
-    TRowSet rbatch{.Columns = rcols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
+    TRowSet lbatch{.ColumnCount = 2, .RowCount = 3, .Columns = lcols.data(), .RefCount = 1};
+    TRowSet rbatch{.ColumnCount = 2, .RowCount = 3, .Columns = rcols.data(), .RefCount = 1};
 
     NQdb::TMockSource left({"la", "lb"}, {lbatch}, {I32(), I32()});
     NQdb::TMockSource right({"ra", "rb"}, {rbatch}, {I32(), I32()});

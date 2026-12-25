@@ -80,7 +80,7 @@
       (if (>= limit 0)
         (block
           (= store (cast (call qdb_alloc (call builtin::sizeof store)) <ptr TRowSet>))
-          (= store [0] (: (struct ((Columns (cast 0 <ptr TColumn>)) (ColumnCount 0) (RowCount 0)
+          (= store [0] (: (struct ((ColumnCount 0) (RowCount 0) (Columns (cast 0 <ptr TColumn>))
                                    (Selection (cast 0 <ptr u8>)) (Hash (cast 0 <ptr u64>))
                                    (Destroy (cast 0 <ptr i64>)) (Private (cast 0 <ptr i64>))
                                    (RefCount 0))) TRowSet))
@@ -200,7 +200,7 @@
           (field_assign s PickIdx
             (cast (call qdb_alloc (* picks (call builtin::sizeof (cast 0 <ptr u32>)))) <ptr u32>))
           (field_assign s PickCapacity picks)))
-      (var kept = (: (struct ((Columns (cast 0 <ptr TColumn>)) (ColumnCount 0) (RowCount 0)
+      (var kept = (: (struct ((ColumnCount 0) (RowCount 0) (Columns (cast 0 <ptr TColumn>))
                               (Selection (cast 0 <ptr u8>)) (Hash (cast 0 <ptr u64>))
                               (Destroy (cast 0 <ptr i64>)) (Private (cast 0 <ptr i64>))
                               (RefCount 0))) TRowSet))
@@ -259,7 +259,7 @@
                         <ptr i64>))
       (var counts = (cast (call qdb_alloc (* (field s Buckets) (call builtin::sizeof (cast 0 <ptr u32>))))
                           <ptr u32>))
-      (var unused = (: (struct ((Columns (cast 0 <ptr TColumn>)) (ColumnCount 0) (RowCount 0)
+      (var unused = (: (struct ((ColumnCount 0) (RowCount 0) (Columns (cast 0 <ptr TColumn>))
                                 (Selection (cast 0 <ptr u8>)) (Hash (cast 0 <ptr u64>))
                                 (Destroy (cast 0 <ptr i64>)) (Private (cast 0 <ptr i64>))
                                 (RefCount 0))) TRowSet))

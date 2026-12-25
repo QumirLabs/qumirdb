@@ -74,9 +74,9 @@ std::array<uint8_t, 4> RunStringLiteralFilter(
     auto kernel = NTest::CompileFilterKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}),
         NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), inputType, predicate));
     TRowSet rowSet{
-        .Columns = columns.data(),
         .ColumnCount = static_cast<int64_t>(columns.size()),
         .RowCount = 4,
+        .Columns = columns.data(),
         .RefCount = 1,
     };
     const auto selection = NTest::FilterSelection(kernel, rowSet);
@@ -104,9 +104,9 @@ std::array<uint8_t, 6> RunNullableIntegerFilter(
         NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
             inputType, ParsePredicate(predicateSource)));
     TRowSet rowSet{
-        .Columns = columns.data(),
         .ColumnCount = static_cast<int64_t>(columns.size()),
         .RowCount = 6,
+        .Columns = columns.data(),
         .RefCount = 1,
     };
     std::array<uint8_t, 6> selection{};
@@ -138,9 +138,9 @@ protected:
         auto kernel = NTest::CompileFilterKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}),
             NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), inputType, ParsePredicate(predicate)));
         TRowSet rowSet{
-            .Columns = &column,
             .ColumnCount = 1,
             .RowCount = static_cast<int64_t>(values.size()),
+            .Columns = &column,
             .Selection = selection.empty() ? nullptr : selection.data(),
             .RefCount = 1,
         };
@@ -202,9 +202,9 @@ TEST(FilterKernel, ClearsOutputOfRejectedRows) {
             inputType, ParsePredicate("(== value \"same\")")));
     std::array<uint8_t, 4> inputSelection = {0, 1, 0xff, 0};
     TRowSet rowSet{
-        .Columns = &column,
         .ColumnCount = 1,
         .RowCount = 4,
+        .Columns = &column,
         .Selection = inputSelection.data(),
         .RefCount = 1,
     };
@@ -246,9 +246,9 @@ TEST(FilterKernel, ComparesStringColumnsWithoutMutatingLogicalPredicate) {
         auto kernel = NTest::CompileFilterKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}),
             NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), inputType, predicate));
         TRowSet rowSet{
-            .Columns = columns.data(),
             .ColumnCount = static_cast<int64_t>(columns.size()),
             .RowCount = 4,
+            .Columns = columns.data(),
             .RefCount = 1,
         };
         EXPECT_EQ(NTest::FilterSelection(kernel, rowSet),
@@ -305,9 +305,9 @@ TEST(FilterKernel, StringViewLiteralKeepsItsLength) {
     auto kernel = NTest::CompileFilterKernel(compiler,
         NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), inputType, predicate));
     TRowSet rowSet{
-        .Columns = columns.data(),
         .ColumnCount = static_cast<int64_t>(columns.size()),
         .RowCount = 4,
+        .Columns = columns.data(),
         .RefCount = 1,
     };
 
@@ -337,9 +337,9 @@ TEST(FilterKernel, HandsOnTheRowsThatPassWithTheirHashes) {
     auto kernel = NTest::CompileFilterKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}),
         NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), inputType, ParsePredicate("(> value 0)")));
     TRowSet rowSet{
-        .Columns = &column,
         .ColumnCount = 1,
         .RowCount = 3,
+        .Columns = &column,
         .Selection = inputSelection.data(),
         .Hash = hashes.data(),
         .RefCount = 1,
@@ -392,9 +392,9 @@ TEST(FilterKernel, CompilesFromKernelSpec) {
         inputType, ParsePredicate("(> value 1)"));
     auto kernel = NTest::CompileFilterKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}), spec);
     TRowSet rowSet{
-        .Columns = columns.data(),
         .ColumnCount = static_cast<int64_t>(columns.size()),
         .RowCount = 4,
+        .Columns = columns.data(),
         .RefCount = 1,
     };
 
@@ -451,9 +451,9 @@ TEST_P(FilterKernelTask, PacksTheRowsOfEveryBatchAndReleasesIt) {
         {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
     for (size_t i = 0; i < values.size(); ++i) {
         ASSERT_TRUE(input.Push(0, TRowSet{
-            .Columns = &columns[i],
             .ColumnCount = 1,
             .RowCount = static_cast<int64_t>(values[i].size()),
+            .Columns = &columns[i],
             .Destroy = CountRelease,
             .Private = &released,
             .RefCount = 1,
@@ -522,7 +522,7 @@ TEST_P(FilterKernelTask, DecodesItsWordsOnceAtCreate) {
         auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
         std::ranges::fill(words, -1);
         int released = 0;
-        TRowSet input{.Columns = columns, .ColumnCount = 2, .RowCount = 3,
+        TRowSet input{.ColumnCount = 2, .RowCount = 3, .Columns = columns,
             .Destroy = CountRelease, .Private = &released, .RefCount = 1};
         TRowSet output = {};
 

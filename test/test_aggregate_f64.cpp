@@ -62,7 +62,7 @@ TEST(AggregateF64, SumMinMaxOverFloatColumn) {
         TColumn{.Data = reinterpret_cast<char*>(k.data())},
         TColumn{.Data = reinterpret_cast<char*>(v.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 2, .RowCount = 4, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 2, .RowCount = 4, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src({"k", "v"},
         {TestTypes().MakeInteger(TIntegerType::I64), TestTypes().MakeFloat()},
         {batch});
@@ -109,7 +109,7 @@ TEST(AggregateF64, MultipleDistinctColumns) {
         TColumn{.Data = reinterpret_cast<char*>(a.data())},
         TColumn{.Data = reinterpret_cast<char*>(b.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 3, .RowCount = 4, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 3, .RowCount = 4, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src({"k", "a", "b"},
         {TestTypes().MakeInteger(TIntegerType::I64),
          TestTypes().MakeInteger(TIntegerType::I64),
@@ -157,9 +157,9 @@ TEST(AggregateF64, SchedulerUnaryPrefixFeedsAggregate) {
         TColumn{.Data = reinterpret_cast<char*>(v.data())},
     };
     TRowSet batch{
-        .Columns = cols.data(),
         .ColumnCount = 2,
         .RowCount = 4,
+        .Columns = cols.data(),
         .RefCount = 1,
     };
     NQdb::TMockSource src(
@@ -206,7 +206,7 @@ TEST(AggregateF64, Float32ArgumentFeedsF64States) {
         TColumn{.Data = reinterpret_cast<char*>(k.data())},
         TColumn{.Data = reinterpret_cast<char*>(v.data()), .Mask = mask.data()},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 2, .RowCount = 8, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 2, .RowCount = 8, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src({"k", "v"},
         {TestTypes().MakeInteger(TIntegerType::I64),
          MakeNullableType(TestTypes(), TestTypes().MakeFloat(TFloatType::F32))},

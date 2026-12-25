@@ -102,9 +102,9 @@ TTypePtr RowSetType(TTypeFactory& types) {
     auto voidPtrType = types.MakePointer(i64Type);
     auto ptrColumnType = types.MakePointer(types.MakeNamed("TColumn", ColumnType(types)));
     return types.MakeStruct(TFields{
-        {"Columns", ptrColumnType},
         {"ColumnCount", i64Type},
         {"RowCount", i64Type},
+        {"Columns", ptrColumnType},
         {"Selection", ptrU8Type},
         {"Hash", types.MakePointer(types.MakeInteger(TIntegerType::U64))},
         {"Destroy", voidPtrType},

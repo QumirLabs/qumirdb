@@ -82,9 +82,9 @@ TEST(WindowExec, PrefixSumI64ResetsPerPartition) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 3,
         .RowCount = static_cast<int64_t>(keys.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -139,9 +139,9 @@ TEST(WindowExec, PrefixSumI32OutputsI64) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 3,
         .RowCount = static_cast<int64_t>(keys.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -196,9 +196,9 @@ TEST(WindowExec, RankI64WithPeersResetsPerPartition) {
         TColumn{.Data = reinterpret_cast<char*>(payload.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 3,
         .RowCount = static_cast<int64_t>(keys.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -256,9 +256,9 @@ TEST(WindowExec, RankResetsPerStringAndI64Partition) {
         TColumn{.Data = reinterpret_cast<char*>(payload.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 4,
         .RowCount = static_cast<int64_t>(shards.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -328,9 +328,9 @@ void ExpectAvgBroadcastsPerPartition(NQumir::NAst::TTypePtr valueType)
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 2,
         .RowCount = static_cast<int64_t>(keys.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -393,9 +393,9 @@ TEST(WindowExec, AvgDecimalBroadcastsPerPartition) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 2,
         .RowCount = static_cast<int64_t>(keys.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -476,9 +476,9 @@ TEST(WindowExec, AvgDecimalKeepsFractionalPrecision) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 2,
         .RowCount = 3,
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -522,9 +522,9 @@ TEST(WindowExec, Q47LikeStackedAvgThenRank) {
         TColumn{.Data = reinterpret_cast<char*>(sales.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 6,
         .RowCount = static_cast<int64_t>(sales.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -591,9 +591,9 @@ TEST(WindowExec, Q47LikeCteSelfJoinUsesWindowRankNeighbors) {
         TColumn{.Data = reinterpret_cast<char*>(sales.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 6,
         .RowCount = static_cast<int64_t>(sales.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -709,9 +709,9 @@ TEST(WindowExec, Q47LikeCteSelfJoinKeepsDecimalWindowAvg) {
         TColumn{.Data = reinterpret_cast<char*>(sales.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 6,
         .RowCount = static_cast<int64_t>(sales.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -829,9 +829,9 @@ TEST(WindowExec, Q47LikeCteConsumerAppliesDecimalOutlierFilter) {
         TColumn{.Data = reinterpret_cast<char*>(sales.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 6,
         .RowCount = static_cast<int64_t>(sales.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -923,9 +923,9 @@ TEST(WindowExec, Q47LikeCteSelfJoinAppliesDecimalOutlierFilter) {
         TColumn{.Data = reinterpret_cast<char*>(sales.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 6,
         .RowCount = static_cast<int64_t>(sales.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -1030,9 +1030,9 @@ TEST(WindowExec, RankI64WithoutPartition) {
         TColumn{.Data = reinterpret_cast<char*>(payload.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 2,
         .RowCount = static_cast<int64_t>(order.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -1110,9 +1110,9 @@ TEST(WindowExec, BoundedRankKeepsTopKAcrossCompactions) {
                 TColumn{.Data = reinterpret_cast<char*>(data[b][1].data()), .Mask = masks[b].data()},
             };
             batches.push_back(TRowSet{
-                .Columns = columns[b].data(),
                 .ColumnCount = 2,
                 .RowCount = static_cast<int64_t>(data[b][0].size()),
+                .Columns = columns[b].data(),
                 .RefCount = 1,
             });
         }
@@ -1164,9 +1164,9 @@ TEST(WindowExec, RankDecimalWithoutPartition) {
         TColumn{.Data = reinterpret_cast<char*>(payload.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 2,
         .RowCount = static_cast<int64_t>(order.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -1225,9 +1225,9 @@ TEST(WindowExec, SumDecimalBroadcastsNullForAllNullPartition) {
         },
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 2,
         .RowCount = static_cast<int64_t>(keys.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -1296,9 +1296,9 @@ void ExpectPrefixDecimal(const char* fn, const std::array<int64_t, 5>& values, u
         },
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 3,
         .RowCount = static_cast<int64_t>(keys.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -1380,9 +1380,9 @@ TEST(WindowExec, PrefixSumGroupsNullPartitionKey) {
         TColumn{.Data = reinterpret_cast<char*>(v.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 3,
         .RowCount = 4,
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -1437,9 +1437,9 @@ TEST(WindowExec, RangeSumSharesValueAcrossOrderPeers) {
         TColumn{.Data = reinterpret_cast<char*>(v.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 2,
         .RowCount = 5,
+        .Columns = columns.data(),
         .Selection = nullptr,
         .RefCount = 1,
     }};
@@ -1495,9 +1495,9 @@ struct TF32WindowRun {
             TColumn{.Data = reinterpret_cast<char*>(values.data()), .Mask = valueMask.data()},
         };
         std::vector<TRowSet> batches = {TRowSet{
-            .Columns = Columns.data(),
             .ColumnCount = 3,
             .RowCount = static_cast<int64_t>(keys.size()),
+            .Columns = Columns.data(),
             .Selection = nullptr,
             .RefCount = 1,
         }};
@@ -1649,9 +1649,9 @@ TEST_P(WindowKernelTask, SortsAllBatchesAndGivesThemBackWithTheOutput) {
         {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
     for (size_t i = 0; i < values.size(); ++i) {
         ASSERT_TRUE(input.Push(0, TRowSet{
-            .Columns = columns[i].data(),
             .ColumnCount = 2,
             .RowCount = static_cast<int64_t>(values[i][0].size()),
+            .Columns = columns[i].data(),
             .Destroy = CountRelease,
             .Private = &released,
             .RefCount = 1,
@@ -1689,9 +1689,9 @@ TEST_P(WindowKernelTask, FoldsTheCarriesIntoTheFirstPartition) {
     int released = 0;
     const auto batch = [&](auto& batchColumns, int64_t rows) {
         return TRowSet{
-            .Columns = batchColumns.data(),
             .ColumnCount = static_cast<int64_t>(batchColumns.size()),
             .RowCount = rows,
+            .Columns = batchColumns.data(),
             .Destroy = CountRelease,
             .Private = &released,
             .RefCount = 1,

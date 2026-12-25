@@ -55,9 +55,9 @@ TRowSet MakeStringI64Batch(const std::string& names, int64_t* offsets, int64_t* 
         TColumn{.Data = reinterpret_cast<char*>(values)},
     };
     return TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 2,
         .RowCount = rows,
+        .Columns = columns.data(),
         .Selection = selection,
         .RefCount = 1,
     };
@@ -71,9 +71,9 @@ TRowSet MakeI64I64Batch(int64_t* left, int64_t* right, int64_t rows,
         TColumn{.Data = reinterpret_cast<char*>(right)},
     };
     return TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 2,
         .RowCount = rows,
+        .Columns = columns.data(),
         .RefCount = 1,
     };
 }
@@ -601,8 +601,8 @@ std::vector<int64_t> SortFloatKeyPayload(const char* sql, bool topSort) {
         TColumn{.Data = reinterpret_cast<char*>(keys2), .Mask = mask2},
         TColumn{.Data = reinterpret_cast<char*>(payload2)},
     };
-    TRowSet batch1{.Columns = columns1.data(), .ColumnCount = 2, .RowCount = 5, .RefCount = 1};
-    TRowSet batch2{.Columns = columns2.data(), .ColumnCount = 2, .RowCount = 4, .RefCount = 1};
+    TRowSet batch1{.ColumnCount = 2, .RowCount = 5, .Columns = columns1.data(), .RefCount = 1};
+    TRowSet batch2{.ColumnCount = 2, .RowCount = 4, .Columns = columns2.data(), .RefCount = 1};
 
     auto floatType = TestTypes().MakeFloat(
         sizeof(TFloat) == 4 ? TFloatType::F32 : TFloatType::F64);
@@ -681,8 +681,8 @@ std::vector<int64_t> SortIntKeyPayload(const std::vector<TInt>& keys, uint8_t nu
         TColumn{.Data = reinterpret_cast<char*>(keys2.data()), .Mask = mask2},
         TColumn{.Data = reinterpret_cast<char*>(payload2.data())},
     };
-    TRowSet batch1{.Columns = columns1.data(), .ColumnCount = 2, .RowCount = static_cast<int64_t>(half), .RefCount = 1};
-    TRowSet batch2{.Columns = columns2.data(), .ColumnCount = 2, .RowCount = static_cast<int64_t>(half), .RefCount = 1};
+    TRowSet batch1{.ColumnCount = 2, .RowCount = static_cast<int64_t>(half), .Columns = columns1.data(), .RefCount = 1};
+    TRowSet batch2{.ColumnCount = 2, .RowCount = static_cast<int64_t>(half), .Columns = columns2.data(), .RefCount = 1};
 
     auto intType = TestTypes().MakeInteger(sizeof(TInt) == 4 ? TIntegerType::I32 : TIntegerType::I64);
     NQdb::TMockSource source(
@@ -1007,9 +1007,9 @@ TEST(SortExec, TopSortHandlesNullableNumericKeys) {
         TColumn{.Data = reinterpret_cast<char*>(payload)},
     };
     TRowSet batch{
-        .Columns = columns.data(),
         .ColumnCount = 2,
         .RowCount = 5,
+        .Columns = columns.data(),
         .RefCount = 1,
     };
 
@@ -1177,9 +1177,9 @@ TEST(SortExec, MaterializesNullableDecimalPayload) {
         TColumn{.Data = reinterpret_cast<char*>(amounts), .Mask = amountMask},
     };
     TRowSet batch{
-        .Columns = columns.data(),
         .ColumnCount = 2,
         .RowCount = 3,
+        .Columns = columns.data(),
         .RefCount = 1,
     };
 
@@ -1232,9 +1232,9 @@ void ExpectNullableKeyOrder(ESortDirection direction, ESortNulls nulls,
         TColumn{.Data = reinterpret_cast<char*>(payload)},
     };
     TRowSet batch{
-        .Columns = columns.data(),
         .ColumnCount = 2,
         .RowCount = 5,
+        .Columns = columns.data(),
         .RefCount = 1,
     };
 

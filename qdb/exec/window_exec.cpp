@@ -46,9 +46,9 @@ struct TWindowRouteProcessor::TCarryTable {
             Columns.push_back(TColumn{.Data = Buffers.back().data()});
         }
         RowSet = TRowSet{
-            .Columns = Columns.data(),
             .ColumnCount = static_cast<int64_t>(Columns.size()),
             .RowCount = static_cast<int64_t>(rows),
+            .Columns = Columns.data(),
         };
     }
 
@@ -230,9 +230,9 @@ bool TWindowRouteProcessor::Carry(size_t range, TRowSet& carry)
         });
     }
     carry = TRowSet{
-        .Columns = data->Columns.data(),
         .ColumnCount = static_cast<int64_t>(data->Columns.size()),
         .RowCount = 1,
+        .Columns = data->Columns.data(),
         .Destroy = DestroyCarryRow,
         .Private = data,
         .RefCount = 1,

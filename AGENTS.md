@@ -121,7 +121,7 @@ or in the wiki; architectural chapters should explain the algorithms themselves.
 | Join keys and generated matching/materialization | `qdb/kernel/join_key.cpp`, `qdb/kernel/join_gen.cpp` |
 | Generic oz-lang algorithms | `qdb/kernel/aggregation/`, `qdb/kernel/join/`, `qdb/kernel/sort/` |
 | Operator state and lifetimes | `qdb/kernel/state/`, `qdb/exec/sort_exec.cpp` |
-| Column values and runtime ABI | `qdb/io/io.h`, `qdb/kernel/column_value.cpp`, `qdb/modules/qumirdb.cpp`, `qdb/modules/qumirdb_runtime.cpp` |
+| Column values and runtime ABI | `qdb/io/rowset.h`, `qdb/kernel/column_value.cpp`, `qdb/modules/qumirdb.cpp`, `qdb/modules/qumirdb_runtime.cpp` |
 | Runtime filters | `qdb/plan/passes/runtime_filters.cpp`, `qdb/exec/runtime_filter.cpp`, `qdb/kernel/join/runtime_filter.oz` |
 | Parquet scans and late lookup | `qdb/io/parquet/source.cpp`, `qdb/io/parquet/row_reader.cpp`, `qdb/plan/passes/late_materialization.cpp` |
 | Execution-plan export and browser dispatch | `qdb/exec/plan_builder.cpp`, `bin/plan_export.cpp`, `service/static/` |

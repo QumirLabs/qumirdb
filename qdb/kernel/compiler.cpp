@@ -293,7 +293,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // A pipeline reads the windows of a batch of the scan its task runs (qdb_batch_windowed,
 // qdb_batch_window); qdb_observe_step counts the scan as step -1.
 // qdb_rowset_begin zeroes the columns it hands out; qdb_alloc_zeroed is cacheable.
-constexpr const char* KernelLibVersion = "112";
+// TRowSet starts with ColumnCount and RowCount, then Columns.
+constexpr const char* KernelLibVersion = "113";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

@@ -727,9 +727,9 @@ void ReadChunk(TDataChunk& message, TBlob& blob) {
         segments.push_back(part.Segment);
         part.Storage->Bytes = bytes;
         rowSets.push_back(TRowSet{
-            .Columns = part.Storage->Columns.data(),
             .ColumnCount = static_cast<int64_t>(columns),
             .RowCount = static_cast<int64_t>(part.Rows),
+            .Columns = part.Storage->Columns.data(),
             .Selection = nullptr,
             .Hash = part.Hash,
             .Destroy = [](TRowSet* rowSet) {

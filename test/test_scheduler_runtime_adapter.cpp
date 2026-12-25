@@ -169,9 +169,9 @@ TFilteredBatch FilterKeys(TScanFilter& filter, std::vector<int64_t> first, std::
         {.Data = reinterpret_cast<char*>(second.data())},
     };
     TRowSet rowSet{
-        .Columns = columns,
         .ColumnCount = 2,
         .RowCount = rows,
+        .Columns = columns,
         .Selection = const_cast<uint8_t*>(selection),
     };
     result.Kept = filter.Filter(rowSet);
@@ -564,9 +564,9 @@ void DestroyInt64RowSet(TRowSet* rowSet) {
 
 TRowSet MakeRowSet(int64_t rows, std::atomic<int>* destroyCount) {
     return TRowSet{
-        .Columns = nullptr,
         .ColumnCount = 0,
         .RowCount = rows,
+        .Columns = nullptr,
         .Selection = nullptr,
         .Destroy = CountDestroy,
         .Private = destroyCount,
@@ -587,9 +587,9 @@ TRowSet MakeInt64RowSet(std::vector<int64_t> values,
     });
     data->DestroyCount = destroyCount;
     return TRowSet{
-        .Columns = data->Columns.data(),
         .ColumnCount = 1,
         .RowCount = static_cast<int64_t>(data->Values.size()),
+        .Columns = data->Columns.data(),
         .Selection = nullptr,
         .Destroy = DestroyInt64RowSet,
         .Private = data,
@@ -1965,9 +1965,9 @@ struct TShufflePayload {
 TRowSet PayloadRowSet(std::unique_ptr<TShufflePayload> data, int64_t rows) {
     auto* payload = data.release();
     return TRowSet{
-        .Columns = &payload->Column,
         .ColumnCount = 1,
         .RowCount = rows,
+        .Columns = &payload->Column,
         .Destroy = [](TRowSet* rowSet) {
             auto* payload = static_cast<TShufflePayload*>(rowSet->Private);
             ++*payload->Destroyed;
@@ -3034,9 +3034,9 @@ TRowSet MakeWideBatch(int64_t rows, uint64_t seed, bool nullable, EWideSelection
     }
     auto* batch = data.release();
     return TRowSet{
-        .Columns = batch->Columns.data(),
         .ColumnCount = static_cast<int64_t>(batch->Columns.size()),
         .RowCount = rows,
+        .Columns = batch->Columns.data(),
         .Selection = batch->Selection.empty() ? nullptr : batch->Selection.data(),
         .Destroy = [](TRowSet* rowSet) {
             auto* batch = static_cast<TWideBatch*>(rowSet->Private);

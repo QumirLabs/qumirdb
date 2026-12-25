@@ -316,9 +316,9 @@ bool TBroadcastConnection::Push(size_t srcId, TRowSet&& rowSet) {
         }
         auto* data = new TBroadcastRowSetData{input};
         TRowSet copy{
-            .Columns = input->Columns,
             .ColumnCount = input->ColumnCount,
             .RowCount = input->RowCount,
+            .Columns = input->Columns,
             .Selection = input->Selection,
             .Destroy = DestroyBroadcastRowSet,
             .Private = data,

@@ -1418,9 +1418,9 @@ public:
         }
         auto& batch = Batches_[Fetched_++];
         rowSet = TRowSet{
-            .Columns = batch.Columns.data(),
             .ColumnCount = 2,
             .RowCount = static_cast<int64_t>(batch.Keys.size()),
+            .Columns = batch.Columns.data(),
             .Destroy = [](TRowSet* released) {
                 ++static_cast<TSideInput*>(released->Private)->Released_;
             },

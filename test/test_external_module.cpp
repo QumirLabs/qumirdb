@@ -180,9 +180,9 @@ TEST(ExternalModuleCatalog, RustFunctionRunsThroughSqlPlan) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     TRowSet batch{
-        .Columns = columns.data(),
         .ColumnCount = 1,
         .RowCount = 2,
+        .Columns = columns.data(),
         .RefCount = 1,
     };
     TMockSource source(
@@ -284,9 +284,9 @@ TEST(ExternalModuleCatalog, DerivedTableQualifiesStructAliasGroup) {
             TColumn{.Data = reinterpret_cast<char*>(values.data())},
         };
         TRowSet batch{
-            .Columns = columns.data(),
             .ColumnCount = 1,
             .RowCount = 3,
+            .Columns = columns.data(),
             .RefCount = 1,
         };
         TMockSource source(
@@ -353,9 +353,9 @@ TEST(ExternalModuleCatalog, KumirFunctionsAreExportedAndRunWithoutCreateFunction
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     TRowSet batch{
-        .Columns = columns.data(),
         .ColumnCount = 1,
         .RowCount = 1,
+        .Columns = columns.data(),
         .RefCount = 1,
     };
     TMockSource source(
@@ -405,9 +405,9 @@ TEST(ExternalModuleCatalog, OzlangFunctionsAreExportedAndRunWithoutCreateFunctio
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     TRowSet batch{
-        .Columns = columns.data(),
         .ColumnCount = 1,
         .RowCount = 1,
+        .Columns = columns.data(),
         .RefCount = 1,
     };
     TMockSource source(
@@ -454,9 +454,9 @@ TEST(ExternalModuleCatalog, VmBackendRejectsExternalModules) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     TRowSet batch{
-        .Columns = columns.data(),
         .ColumnCount = 1,
         .RowCount = 1,
+        .Columns = columns.data(),
         .RefCount = 1,
     };
     TMockSource source(
@@ -503,9 +503,9 @@ TEST(ExternalModuleCatalog, StddevArgumentTypesExternalFunctions) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     TRowSet batch{
-        .Columns = columns.data(),
         .ColumnCount = 1,
         .RowCount = 3,
+        .Columns = columns.data(),
         .RefCount = 1,
     };
     TMockSource source(
@@ -606,9 +606,9 @@ TEST(ExternalModuleCatalog, RustFunctionRunsInFilter) {
         },
     };
     TRowSet batch{
-        .Columns = columns.data(),
         .ColumnCount = 1,
         .RowCount = 4,
+        .Columns = columns.data(),
         .RefCount = 1,
     };
     TMockSource source(

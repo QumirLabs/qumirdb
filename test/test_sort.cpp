@@ -369,9 +369,9 @@ struct TSortBatch {
             TColumn{.Data = reinterpret_cast<char*>(V.data())},
         };
         return TRowSet{
-            .Columns = Columns.data(),
             .ColumnCount = 2,
             .RowCount = static_cast<int64_t>(K.size()),
+            .Columns = Columns.data(),
             .Selection = Selection.empty() ? nullptr : Selection.data(),
             .Destroy = CountRelease,
             .Private = released,
@@ -541,9 +541,9 @@ TEST_P(SortKernelTask, SortsStringKeys) {
                 TColumn{.Data = reinterpret_cast<char*>(V.data())},
             };
             return TRowSet{
-                .Columns = Columns.data(),
                 .ColumnCount = 2,
                 .RowCount = static_cast<int64_t>(K.size()),
+                .Columns = Columns.data(),
                 .Destroy = CountRelease,
                 .Private = released,
                 .RefCount = 1,

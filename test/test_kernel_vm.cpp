@@ -59,9 +59,9 @@ struct TKeyValueBatch {
             TColumn{.Data = reinterpret_cast<char*>(Values.data())},
         };
         return TRowSet{
-            .Columns = Columns.data(),
             .ColumnCount = 2,
             .RowCount = static_cast<int64_t>(Keys.size()),
+            .Columns = Columns.data(),
             .Selection = selection,
             .RefCount = 1,
         };

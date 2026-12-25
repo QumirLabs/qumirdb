@@ -70,8 +70,8 @@ struct TTable {
         std::vector<TRowSet> batches;
         if (!Keys.empty()) {
             batches.push_back(TRowSet{
-                .Columns = Columns.data(), .ColumnCount = 2,
-                .RowCount = static_cast<int64_t>(Keys.size()), .RefCount = 1});
+                .ColumnCount = 2, .RowCount = static_cast<int64_t>(Keys.size()),
+                .Columns = Columns.data(), .RefCount = 1});
         }
         Source = TMockSource({"key", "value"}, std::move(batches),
             std::vector<TTypePtr>{keyType, valueType});

@@ -163,7 +163,7 @@ struct TTwoColumns {
 
     TRowSet Batch()
     {
-        return {.Columns = Columns.data(), .ColumnCount = 2, .RowCount = 4, .RefCount = 1};
+        return {.ColumnCount = 2, .RowCount = 4, .Columns = Columns.data(), .RefCount = 1};
     }
 };
 
@@ -264,7 +264,7 @@ TEST(ProjectE2E, DictDecodeCopiesOnlyTheSelectedRows) {
         TColumn{.Data = reinterpret_cast<char*>(codes.data()), .Dictionary = &dictionary},
         TColumn{.Data = reinterpret_cast<char*>(keys.data())},
     };
-    TRowSet batch{.Columns = columns.data(), .ColumnCount = 2, .RowCount = 4,
+    TRowSet batch{.ColumnCount = 2, .RowCount = 4, .Columns = columns.data(),
         .Selection = selection.data(), .RefCount = 1};
     auto rowType = TestTypes().MakeStruct({
         {"s", MakeDictStringType(TestTypes())},
@@ -313,7 +313,7 @@ TEST(ProjectE2E, IdentPlusComputed) {
         TColumn{.Data = reinterpret_cast<char*>(z.data())},
         TColumn{.Data = reinterpret_cast<char*>(w.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 3, .RowCount = 3, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 3, .RowCount = 3, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src({"x", "z", "w"},
         {TestTypes().MakeFloat(), TestTypes().MakeFloat(),
          TestTypes().MakeFloat()},
@@ -349,7 +349,7 @@ TEST(ProjectE2E, NormalizesBareNullIfBranchBeforeProjectKernel) {
     std::array<TColumn, 1> cols = {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 1, .RowCount = 4, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 1, .RowCount = 4, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src({"value"}, {TestTypes().MakeInteger()}, {batch});
 
     auto plan = Plan(
@@ -390,7 +390,7 @@ TEST(ProjectE2E, NormalizesBareNullStringIfBranchBeforeProjectKernel) {
             .OffsetWidth = 8,
         },
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 2, .RowCount = 4, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 2, .RowCount = 4, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src(
         {"flag", "label"},
         {TestTypes().MakeInteger(), TestTypes().Make<TStringType>()},
@@ -436,7 +436,7 @@ TEST(ProjectE2E, DecimalProjectComputesWithI64Storage) {
     std::array<TColumn, 1> cols = {
         TColumn{.Data = reinterpret_cast<char*>(amount.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 1, .RowCount = 3, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 1, .RowCount = 3, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src({"amount"}, {MakeDecimalType(TestTypes(), {7, 2})}, {batch});
 
     auto plan = Plan(
@@ -487,7 +487,7 @@ TEST(ProjectE2E, Decimal64KernelsConvertI64Storage) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
         TColumn{.Data = reinterpret_cast<char*>(wide.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 2, .RowCount = 5, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 2, .RowCount = 5, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src(
         {"v", "big"},
         {TestTypes().MakeInteger(), MakeDecimalType(TestTypes(), {20, 2})},
@@ -539,7 +539,7 @@ TEST(ProjectE2E, Decimal64FromF64RoundsHalfAwayFromZero) {
     std::array<TColumn, 1> cols = {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 1, .RowCount = 5, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 1, .RowCount = 5, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src({"x"}, {TestTypes().MakeFloat()}, {batch});
 
     auto plan = Plan(
@@ -567,7 +567,7 @@ TEST(ProjectE2E, DecimalDecimalDivisionScalesUpInI128) {
         TColumn{.Data = reinterpret_cast<char*>(amount.data())},
         TColumn{.Data = reinterpret_cast<char*>(divisor.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 2, .RowCount = 3, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src(
         {"amount", "divisor"},
         {MakeDecimalType(TestTypes(), {7, 2}),
@@ -605,7 +605,7 @@ TEST(ProjectE2E, DecimalRemainderAlignsScalesAndKeepsDividendSign) {
         TColumn{.Data = reinterpret_cast<char*>(amount.data())},
         TColumn{.Data = reinterpret_cast<char*>(divisor.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 2, .RowCount = 3, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src(
         {"amount", "divisor"},
         {MakeDecimalType(TestTypes(), {10, 2}),
@@ -655,7 +655,7 @@ TEST(ProjectE2E, DecimalAverageShapeDividesSumByCount) {
         TColumn{.Data = reinterpret_cast<char*>(keys.data())},
         TColumn{.Data = reinterpret_cast<char*>(amount.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 2, .RowCount = 3, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src(
         {"k", "amount"},
         {TestTypes().MakeInteger(), MakeDecimalType(TestTypes(), {7, 2})},
@@ -693,7 +693,7 @@ TEST(ProjectE2E, NullableDecimalProjectPropagatesValidity) {
             .Mask = mask.data(),
         },
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 1, .RowCount = 3, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 1, .RowCount = 3, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src(
         {"amount"},
         {MakeNullableType(TestTypes(), MakeDecimalType(TestTypes(), {7, 2}))},
@@ -732,7 +732,7 @@ TEST(ProjectE2E, DecimalDivisionByZeroIsNull) {
         TColumn{.Data = reinterpret_cast<char*>(divisor.data())},
         TColumn{.Data = reinterpret_cast<char*>(count.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 3, .RowCount = 3, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 3, .RowCount = 3, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src(
         {"amount", "divisor", "cnt"},
         {MakeDecimalType(TestTypes(), {7, 2}),
@@ -776,7 +776,7 @@ TEST(FilterE2E, DecimalFilterAlignsIntegerLiteralScale) {
     std::array<TColumn, 1> cols = {
         TColumn{.Data = reinterpret_cast<char*>(amount.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 1, .RowCount = 3, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 1, .RowCount = 3, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src({"amount"}, {MakeDecimalType(TestTypes(), {7, 2})}, {batch});
 
     auto plan = Plan("(rel filter (rel source \"L\") (> amount 12))", src);
@@ -796,7 +796,7 @@ TEST(FilterE2E, NullableDecimalDivisionComparesWithFloatLiteral) {
         TColumn{.Data = reinterpret_cast<char*>(a.data())},
         TColumn{.Data = reinterpret_cast<char*>(b.data()), .Mask = bMask.data()},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 2, .RowCount = 3, .Columns = cols.data(), .RefCount = 1};
     auto nullableI64 = MakeNullableType(TestTypes(), TestTypes().MakeInteger());
     NQdb::TMockSource src({"a", "b"}, {nullableI64, nullableI64}, {batch});
 
@@ -825,7 +825,7 @@ TEST(FilterE2E, DecimalAbsDivisionComparesWithFloatLiteral) {
         TColumn{.Data = reinterpret_cast<char*>(sumSales.data())},
         TColumn{.Data = reinterpret_cast<char*>(avgSales.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 2, .RowCount = 3, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src(
         {"sum_sales", "avg_sales"},
         {MakeDecimalType(TestTypes(), {15, 2}),
@@ -860,7 +860,7 @@ TEST(FilterE2E, FloatAbsDivisionComparesWithFloatLiteral) {
         TColumn{.Data = reinterpret_cast<char*>(sumSales.data())},
         TColumn{.Data = reinterpret_cast<char*>(avgSales.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 2, .RowCount = 3, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 2, .RowCount = 3, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src(
         {"sum_sales", "avg_sales"},
         {TestTypes().MakeFloat(),
@@ -899,7 +899,7 @@ TEST(FilterE2E, NullableFloatAbsDivisionComparesWithFloatLiteral) {
         TColumn{.Data = reinterpret_cast<char*>(sumSales.data()), .Mask = sumMask.data()},
         TColumn{.Data = reinterpret_cast<char*>(avgSales.data()), .Mask = avgMask.data()},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 2, .RowCount = 4, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 2, .RowCount = 4, .Columns = cols.data(), .RefCount = 1};
     auto nullableF64 = MakeNullableType(TestTypes(), TestTypes().MakeFloat());
     NQdb::TMockSource src(
         {"sum_sales", "avg_sales"},
@@ -927,7 +927,7 @@ TEST(ProjectE2E, FloatAbsClearsNegativeZero) {
     std::array<TColumn, 1> cols = {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 1, .RowCount = 2, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 1, .RowCount = 2, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src(
         {"v"},
         {TestTypes().MakeFloat()},
@@ -984,7 +984,7 @@ TEST(FilterE2E, DecimalOutlierPredicateCombinesWithIntegerConjuncts) {
         TColumn{.Data = reinterpret_cast<char*>(sumSales.data())},
         TColumn{.Data = reinterpret_cast<char*>(avgSales.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 3, .RowCount = 4, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 3, .RowCount = 4, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src(
         {"y", "sum_sales", "avg_sales"},
         {TestTypes().MakeInteger(),
@@ -1027,7 +1027,7 @@ TEST(FilterE2E, DecimalOutlierPredicateWithCaseNull) {
         TColumn{.Data = reinterpret_cast<char*>(sumSales.data())},
         TColumn{.Data = reinterpret_cast<char*>(avgSales.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 3, .RowCount = 4, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 3, .RowCount = 4, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src(
         {"y", "sum_sales", "avg_sales"},
         {TestTypes().MakeInteger(),
@@ -1059,7 +1059,7 @@ TEST(FilterE2E, HandsOnTheRowsThatPassFromUnaryStreamingShell) {
     std::array<TColumn, 1> cols = {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 1, .RowCount = 4, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 1, .RowCount = 4, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src({"value"}, {TestTypes().MakeInteger()}, {batch});
 
     auto plan = Plan("(rel filter (rel source \"L\") (> value 1))", src);
@@ -1076,7 +1076,7 @@ TEST(FilterE2E, NormalizesBareNullIfBranchBeforeFilterKernel) {
     std::array<TColumn, 1> cols = {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
-    TRowSet batch{.Columns = cols.data(), .ColumnCount = 1, .RowCount = 4, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 1, .RowCount = 4, .Columns = cols.data(), .RefCount = 1};
     NQdb::TMockSource src({"value"}, {TestTypes().MakeInteger()}, {batch});
 
     auto plan = Plan(
@@ -1099,9 +1099,9 @@ TEST(ProjectE2E, SchedulerRuntimeRunsUnaryPipeline) {
         TColumn{.Data = reinterpret_cast<char*>(payload.data())},
     };
     TRowSet batch{
-        .Columns = cols.data(),
         .ColumnCount = 2,
         .RowCount = 4,
+        .Columns = cols.data(),
         .RefCount = 1,
     };
     NQdb::TMockSource src(
@@ -1137,15 +1137,15 @@ TEST(ProjectE2E, SchedulerRuntimeRunsLimitTail) {
         TColumn{.Data = reinterpret_cast<char*>(second.data())},
     };
     TRowSet firstBatch{
-        .Columns = firstCols.data(),
         .ColumnCount = 1,
         .RowCount = 3,
+        .Columns = firstCols.data(),
         .RefCount = 1,
     };
     TRowSet secondBatch{
-        .Columns = secondCols.data(),
         .ColumnCount = 1,
         .RowCount = 3,
+        .Columns = secondCols.data(),
         .RefCount = 1,
     };
     NQdb::TMockSource src(

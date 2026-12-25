@@ -40,9 +40,9 @@
     (Dictionary <ptr StringDictionary>)>)
 
   (type TRowSet <struct
-    (Columns <ptr TColumn>)
     (ColumnCount i64)
     (RowCount i64)
+    (Columns <ptr TColumn>)
     (Selection <ptr u8>)
     (Hash <ptr u64>)
     (Destroy <ptr i64>)

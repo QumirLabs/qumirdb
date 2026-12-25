@@ -1931,13 +1931,13 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
             }},
             {"rowset", llvm::json::Object{
                 {"size", 48},
-                {"columns", 0},
-                {"columnCount", 8},
-                {"rowCount", 16},
-                {"selection", 24},
-                {"hash", 28},
-                {"destroy", 32},
-                {"private", 36},
+                {"columnCount", 0},
+                {"rowCount", 8},
+                {"columns", 16},
+                {"selection", 20},
+                {"hash", 24},
+                {"destroy", 28},
+                {"private", 32},
             }},
             {"kernelParams", llvm::json::Object{
                 {"size", 12},
@@ -1966,9 +1966,9 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
             }},
             {"rowset", llvm::json::Object{
                 {"size", 64},
-                {"columns", 0},
-                {"columnCount", 8},
-                {"rowCount", 16},
+                {"columnCount", 0},
+                {"rowCount", 8},
+                {"columns", 16},
                 {"selection", 24},
                 {"hash", 32},
                 // A lent input carries its release token in Destroy and Private.

@@ -179,7 +179,7 @@ TEST(AggregateE2E, GlobalIdentitySurvivesParallelCascade) {
                     std::vector<TRowSet> result;
                     if (input != 0) {
                         result.push_back(TRowSet{
-                            .Columns = &column, .ColumnCount = 1, .RowCount = 3, .RefCount = 1});
+                            .ColumnCount = 1, .RowCount = 3, .Columns = &column, .RefCount = 1});
                     }
                     return result;
                 };
@@ -375,8 +375,8 @@ TEST(AggregateE2E, PartialAggregateModesAgree) {
                     .Mask = d.Mask.data(), .MaskBitOffset = static_cast<int32_t>(first)},
             };
             result.push_back(TRowSet{
-                .Columns = d.Columns[b].data(), .ColumnCount = 3,
-                .RowCount = RowsPerBatch, .RefCount = 1});
+                .ColumnCount = 3, .RowCount = RowsPerBatch,
+                .Columns = d.Columns[b].data(), .RefCount = 1});
         }
         return result;
     };
@@ -577,9 +577,9 @@ TEST(AggregateE2E, MultipleGroups) {
             TColumn{.Data = reinterpret_cast<char*>(vals.data() + b * batchSize)},
         };
         batches.push_back(TRowSet{
-            .Columns = batchColumns[b].data(),
             .ColumnCount = 2,
             .RowCount = static_cast<int64_t>(batchSize),
+            .Columns = batchColumns[b].data(),
             .Selection = nullptr,
             .Destroy = nullptr,
             .Private = nullptr,
@@ -634,9 +634,9 @@ TEST(AggregateE2E, SingleGroup) {
         TColumn{.Data = reinterpret_cast<char*>(vals.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 2,
         .RowCount = static_cast<int64_t>(keys.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .Destroy = nullptr,
         .Private = nullptr,
@@ -675,7 +675,7 @@ TEST(AggregateE2E, SumDecimalUsesBinIntState) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(), .ColumnCount = 2, .RowCount = 5,
+        .ColumnCount = 2, .RowCount = 5, .Columns = columns.data(),
         .Selection = nullptr, .RefCount = 1}};
     NQdb::TMockSource source(
         {"k", "v"}, std::move(batches),
@@ -737,9 +737,9 @@ TEST(AggregateE2E, CompositeIntegerKeysProduceSeparateColumns) {
             TColumn{.Data = reinterpret_cast<char*>(values.data() + b * batchSize)},
         };
         batches.push_back(TRowSet{
-            .Columns = batchColumns[b].data(),
             .ColumnCount = 3,
             .RowCount = static_cast<int64_t>(batchSize),
+            .Columns = batchColumns[b].data(),
             .Selection = nullptr,
             .Destroy = nullptr,
             .Private = nullptr,
@@ -786,9 +786,9 @@ TEST(AggregateE2E, ScalarI32KeyPreservesTypedOutput) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 2,
         .RowCount = static_cast<int64_t>(keys.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .Destroy = nullptr,
         .Private = nullptr,
@@ -852,10 +852,10 @@ TEST(AggregateE2E, ScalarStringKeyOwnsFinalizedOutput) {
     };
     std::vector<TRowSet> batches = {
         TRowSet{
-            .Columns = batchColumns[0].data(), .ColumnCount = 2, .RowCount = 3,
+            .ColumnCount = 2, .RowCount = 3, .Columns = batchColumns[0].data(),
             .Selection = selection1.data(), .RefCount = 1},
         TRowSet{
-            .Columns = batchColumns[1].data(), .ColumnCount = 2, .RowCount = 3,
+            .ColumnCount = 2, .RowCount = 3, .Columns = batchColumns[1].data(),
             .Selection = nullptr, .RefCount = 1},
     };
     NQdb::TMockSource source(
@@ -907,10 +907,10 @@ TEST(AggregateE2E, StringMinMaxOwnsAndGrowsReducerValues) {
         TColumn{.Data = data2.data(), .Offsets = offsets2.data(), .OffsetWidth = 8},
     };
     std::vector<TRowSet> batches = {
-        TRowSet{.Columns = batchColumns[0].data(), .ColumnCount = 2,
-            .RowCount = 4, .RefCount = 1},
-        TRowSet{.Columns = batchColumns[1].data(), .ColumnCount = 2,
-            .RowCount = 4, .RefCount = 1},
+        TRowSet{.ColumnCount = 2, .RowCount = 4,
+            .Columns = batchColumns[0].data(), .RefCount = 1},
+        TRowSet{.ColumnCount = 2, .RowCount = 4,
+            .Columns = batchColumns[1].data(), .RefCount = 1},
     };
     TMockSource source(
         {"k", "v"}, std::move(batches),
@@ -950,7 +950,7 @@ TEST(AggregateE2E, NullableStringMinMaxReturnsNullForAllNullGroup) {
             .Offsets = offsets.data(), .OffsetWidth = 4},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(), .ColumnCount = 2, .RowCount = 5,
+        .ColumnCount = 2, .RowCount = 5, .Columns = columns.data(),
         .RefCount = 1}};
     TMockSource source(
         {"k", "v"}, std::move(batches),
@@ -995,7 +995,7 @@ TEST(AggregateE2E, NullStringKeysGroupTogetherAndDifferFromEmpty) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(), .ColumnCount = 2, .RowCount = 4,
+        .ColumnCount = 2, .RowCount = 4, .Columns = columns.data(),
         .Selection = nullptr, .RefCount = 1}};
     NQdb::TMockSource source(
         {"k", "v"}, std::move(batches),
@@ -1035,7 +1035,7 @@ TEST(AggregateE2E, CountDistinctString) {
         TColumn{.Data = data.data(), .Offsets = offsets.data(), .OffsetWidth = 4},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(), .ColumnCount = 2, .RowCount = 5,
+        .ColumnCount = 2, .RowCount = 5, .Columns = columns.data(),
         .RefCount = 1}};
     TMockSource source(
         {"g", "v"}, std::move(batches),
@@ -1064,7 +1064,7 @@ TEST(AggregateE2E, CountDistinctNullableStringIgnoresNull) {
             .Offsets = offsets.data(), .OffsetWidth = 4},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(), .ColumnCount = 2, .RowCount = 5,
+        .ColumnCount = 2, .RowCount = 5, .Columns = columns.data(),
         .RefCount = 1}};
     TMockSource source(
         {"g", "v"}, std::move(batches),
@@ -1092,7 +1092,7 @@ TEST(AggregateE2E, NullIntegerKeysIgnorePayloadAndDifferFromZero) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(), .ColumnCount = 2, .RowCount = 4,
+        .ColumnCount = 2, .RowCount = 4, .Columns = columns.data(),
         .Selection = nullptr, .RefCount = 1}};
     NQdb::TMockSource source(
         {"k", "v"}, std::move(batches),
@@ -1137,7 +1137,7 @@ TEST(AggregateE2E, CompositeNullKeysTrackValidityPerPosition) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(), .ColumnCount = 3, .RowCount = 6,
+        .ColumnCount = 3, .RowCount = 6, .Columns = columns.data(),
         .Selection = nullptr, .RefCount = 1}};
     NQdb::TMockSource source(
         {"k1", "k2", "v"}, std::move(batches),
@@ -1203,9 +1203,9 @@ TEST(AggregateE2E, MixedStringI32KeysFinalizeToSeparateColumns) {
         TColumn{.Data = reinterpret_cast<char*>(values2.data())},
     };
     std::vector<TRowSet> batches = {
-        TRowSet{.Columns = columns[0].data(), .ColumnCount = 3, .RowCount = 4,
+        TRowSet{.ColumnCount = 3, .RowCount = 4, .Columns = columns[0].data(),
             .Selection = selection1.data(), .RefCount = 1},
-        TRowSet{.Columns = columns[1].data(), .ColumnCount = 3, .RowCount = 3,
+        TRowSet{.ColumnCount = 3, .RowCount = 3, .Columns = columns[1].data(),
             .Selection = nullptr, .RefCount = 1},
     };
     NQdb::TMockSource source(
@@ -1269,7 +1269,7 @@ TEST(AggregateE2E, MixedI32StringKeysPreserveReducersAcrossGrow) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(), .ColumnCount = 3, .RowCount = rowCount,
+        .ColumnCount = 3, .RowCount = rowCount, .Columns = columns.data(),
         .Selection = nullptr, .RefCount = 1}};
     NQdb::TMockSource source(
         {"id", "name", "v"}, std::move(batches),
@@ -1312,7 +1312,7 @@ TEST(AggregateE2E, TwoStringKeysFinalizeIndependentColumns) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(), .ColumnCount = 3, .RowCount = 5,
+        .ColumnCount = 3, .RowCount = 5, .Columns = columns.data(),
         .Selection = nullptr, .RefCount = 1}};
     NQdb::TMockSource source(
         {"left", "right", "v"}, std::move(batches),
@@ -1382,9 +1382,9 @@ void ExpectFloatKeyCanonicalizesZeroAndNaN(std::vector<TFloat> keys, std::vector
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(),
         .ColumnCount = 2,
         .RowCount = static_cast<int64_t>(keys.size()),
+        .Columns = columns.data(),
         .Selection = nullptr,
         .Destroy = nullptr,
         .Private = nullptr,
@@ -1448,9 +1448,9 @@ TEST(AggregateE2E, MixedI32F64CompositeKeyPreservesLayoutAndTypedColumns) {
             TColumn{.Data = reinterpret_cast<char*>(values.data() + b * batchSize)},
         };
         batches.push_back(TRowSet{
-            .Columns = batchColumns[b].data(),
             .ColumnCount = 3,
             .RowCount = static_cast<int64_t>(batchSize),
+            .Columns = batchColumns[b].data(),
             .Selection = nullptr,
             .Destroy = nullptr,
             .Private = nullptr,
@@ -1510,7 +1510,7 @@ TEST(AggregateE2E, NullableF32KeyGroupsNullSeparately) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(), .ColumnCount = 2, .RowCount = 6, .RefCount = 1}};
+        .ColumnCount = 2, .RowCount = 6, .Columns = columns.data(), .RefCount = 1}};
     NQdb::TMockSource source(
         {"k", "v"}, std::move(batches),
         {MakeNullableType(TestTypes(), TestTypes().MakeFloat(TFloatType::F32)),
@@ -1553,7 +1553,7 @@ TEST(AggregateE2E, MixedI32F32I64CompositeKeyPreservesLayoutAndTypedColumns) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(), .ColumnCount = 4, .RowCount = 8, .RefCount = 1}};
+        .ColumnCount = 4, .RowCount = 8, .Columns = columns.data(), .RefCount = 1}};
     NQdb::TMockSource source(
         {"k1", "k2", "k3", "v"}, std::move(batches),
         {TestTypes().MakeInteger(TIntegerType::I32),
@@ -1654,9 +1654,9 @@ TEST(AggregateE2E, PlannerUsesPhysicalPrunedSchemaForKeyDescriptor) {
             Columns_[1].Data = reinterpret_cast<char*>(F64Keys_.data());
             Columns_[2].Data = reinterpret_cast<char*>(I32Keys_.data());
             rowSet = TRowSet{
-                .Columns = Columns_.data(),
                 .ColumnCount = static_cast<int64_t>(Columns_.size()),
                 .RowCount = static_cast<int64_t>(Values_.size()),
+                .Columns = Columns_.data(),
                 .Selection = nullptr,
                 .Destroy = nullptr,
                 .Private = nullptr,
@@ -1776,9 +1776,9 @@ TEST(AggregateE2E, CompileAggregateHashMatchesEqualCompositeKeys) {
         TColumn{.Data = reinterpret_cast<char*>(k2.data())},
     };
     TRowSet batch{
-        .Columns = cols.data(),
         .ColumnCount = 2,
         .RowCount = static_cast<int64_t>(k1.size()),
+        .Columns = cols.data(),
         .RefCount = 1,
     };
 
@@ -1806,9 +1806,9 @@ TEST(AggregateE2E, CompileAggregateHashDistinguishesNullFromValue) {
         TColumn{.Data = reinterpret_cast<char*>(v.data()), .Mask = &mask},
     };
     TRowSet batch{
-        .Columns = cols.data(),
         .ColumnCount = 2,
         .RowCount = static_cast<int64_t>(k.size()),
+        .Columns = cols.data(),
         .RefCount = 1,
     };
 
@@ -1849,7 +1849,7 @@ TEST(AggregateE2E, NullableReducerArgumentSeparatesCountStarFromCountArg) {
             .Mask = mask.data()},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(), .ColumnCount = 2, .RowCount = 6,
+        .ColumnCount = 2, .RowCount = 6, .Columns = columns.data(),
         .Selection = nullptr, .RefCount = 1}};
     NQdb::TMockSource source(
         {"k", "v"}, std::move(batches),
@@ -1925,7 +1925,7 @@ TEST(AggregateE2E, NullableReducerArgumentHonoursSelectionMask) {
             .Mask = mask.data()},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(), .ColumnCount = 2, .RowCount = 5,
+        .ColumnCount = 2, .RowCount = 5, .Columns = columns.data(),
         .Selection = selection.data(), .RefCount = 1}};
     NQdb::TMockSource source(
         {"k", "v"}, std::move(batches),
@@ -2008,8 +2008,8 @@ TEST(AggregateE2E, NullableReducerArgumentAccumulatesAcrossBatchesAndGrow) {
                 .Mask = maskStore[b].data()},
         };
         batches.push_back(TRowSet{
-            .Columns = columnStore[b].data(), .ColumnCount = 2,
-            .RowCount = PerBatch, .Selection = nullptr, .RefCount = 1});
+            .ColumnCount = 2, .RowCount = PerBatch,
+            .Columns = columnStore[b].data(), .Selection = nullptr, .RefCount = 1});
     }
 
     NQdb::TMockSource source(
@@ -2059,7 +2059,7 @@ TEST(AggregateE2E, NonNullableReducerArgumentKeepsAggregateOutputNonNull) {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(), .ColumnCount = 2, .RowCount = 5,
+        .ColumnCount = 2, .RowCount = 5, .Columns = columns.data(),
         .Selection = nullptr, .RefCount = 1}};
     NQdb::TMockSource source(
         {"k", "v"}, std::move(batches),
@@ -2119,7 +2119,7 @@ TEST(AggregateE2E, NullableReducerArgumentWithCompositeStringKey) {
             .Mask = mask.data()},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(), .ColumnCount = 3, .RowCount = 5,
+        .ColumnCount = 3, .RowCount = 5, .Columns = columns.data(),
         .Selection = nullptr, .RefCount = 1}};
     NQdb::TMockSource source(
         {"id", "name", "v"}, std::move(batches),
@@ -2185,7 +2185,7 @@ TEST(AggregateE2E, NullableReducerArgumentWithNullStringKey) {
             .Mask = valMask.data()},
     };
     std::vector<TRowSet> batches = {TRowSet{
-        .Columns = columns.data(), .ColumnCount = 2, .RowCount = 4,
+        .ColumnCount = 2, .RowCount = 4, .Columns = columns.data(),
         .Selection = nullptr, .RefCount = 1}};
     NQdb::TMockSource source(
         {"k", "v"}, std::move(batches),
@@ -2273,7 +2273,7 @@ TEST(AggregateE2E, DictionaryKeysHashAsTheirStrings) {
     auto hashOf = [&](const TTypePtr& keyType, TColumn column) {
         auto hash = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()})
             .CompileAggregateHash(*types.MakeStruct({{"k", keyType}}), {"k"});
-        TRowSet batch{.Columns = &column, .ColumnCount = 1, .RowCount = 4, .RefCount = 1};
+        TRowSet batch{.ColumnCount = 1, .RowCount = 4, .Columns = &column, .RefCount = 1};
         std::vector<uint64_t> hashes(4);
         EXPECT_TRUE(hash(&batch, hashes.data()));
         return hashes;
@@ -2357,7 +2357,7 @@ TEST(AggregateE2E, DictionaryKeysGroupByTheirStrings) {
             TColumn{.Data = reinterpret_cast<char*>(mCodes.data()), .Dictionary = &mValues.Dictionary},
             TColumn{.Data = reinterpret_cast<char*>(values.data())},
         };
-        TRowSet rows{.Columns = columns.data(), .ColumnCount = 3, .RowCount = 200, .RefCount = 1};
+        TRowSet rows{.ColumnCount = 3, .RowCount = 200, .Columns = columns.data(), .RefCount = 1};
         stage.Add(rows);
     }
 
@@ -2422,8 +2422,8 @@ void CheckAggregateStatesAcrossRepeatedGrowth(bool stringKeys) {
                 .Offsets = stringKeys ? offsets.data() : nullptr, .OffsetWidth = 8},
             TColumn{.Data = reinterpret_cast<char*>(values.data())},
         };
-        TRowSet rows{.Columns = columns.data(), .ColumnCount = 2,
-            .RowCount = 197, .RefCount = 1};
+        TRowSet rows{.ColumnCount = 2, .RowCount = 197,
+            .Columns = columns.data(), .RefCount = 1};
         stage.Add(rows);
     }
     auto results = stage.Finish();
@@ -2551,9 +2551,9 @@ TEST(AggregateE2E, NullableFloatAndWideStatesSurviveRepeatedGrowth) {
             TColumn{.Data = reinterpret_cast<char*>(wide.data()), .Mask = validity.data()},
         };
         TRowSet rows{
-            .Columns = columns.data(),
             .ColumnCount = 3,
             .RowCount = rowsPerBatch,
+            .Columns = columns.data(),
             .Selection = selection.data(),
             .RefCount = 1,
         };
@@ -2640,9 +2640,9 @@ TEST(AggregateE2E, MixedStringAndNumericReducersSurviveRepeatedGrowth) {
             TColumn{.Data = data.data(), .Offsets = offsets.data(), .OffsetWidth = 8},
         };
         TRowSet rows{
-            .Columns = columns.data(),
             .ColumnCount = 3,
             .RowCount = rowsPerBatch,
+            .Columns = columns.data(),
             .RefCount = 1,
         };
         stage.Add(rows);
@@ -2716,9 +2716,9 @@ protected:
                 TColumn{.Data = reinterpret_cast<char*>(batches[i].second.data())},
             };
             EXPECT_TRUE(input.Push(0, TRowSet{
-                .Columns = columns[i].data(),
                 .ColumnCount = 2,
                 .RowCount = static_cast<int64_t>(batches[i].first.size()),
+                .Columns = columns[i].data(),
                 .Destroy = CountRelease,
                 .Private = &released,
                 .RefCount = 1,
@@ -2874,8 +2874,8 @@ TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {
                 TColumn{.Data = reinterpret_cast<char*>(Values.data())},
             };
             return TRowSet{
-                .Columns = Columns.data(), .ColumnCount = 2,
-                .RowCount = static_cast<int64_t>(Keys.size()), .RefCount = 1};
+                .ColumnCount = 2, .RowCount = static_cast<int64_t>(Keys.size()),
+                .Columns = Columns.data(), .RefCount = 1};
         }
     };
     // The rows and the sum of the sums of each output, which it releases.
@@ -3013,9 +3013,9 @@ protected:
         };
         if (!keys.empty()) {
             EXPECT_TRUE(input.Push(0, TRowSet{
-                .Columns = columns.data(),
                 .ColumnCount = 2,
                 .RowCount = static_cast<int64_t>(keys.size()),
+                .Columns = columns.data(),
                 .RefCount = 1,
             }));
         }

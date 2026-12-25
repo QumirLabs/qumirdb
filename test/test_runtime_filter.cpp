@@ -128,7 +128,7 @@ uint64_t JoinHashOfKeyZero() {
         .CompileJoinHash(NKernel::BuildJoinKernelSpec(types, leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner));
     int64_t key = 0;
     TColumn column{.Data = reinterpret_cast<char*>(&key)};
-    TRowSet batch{.Columns = &column, .ColumnCount = 1, .RowCount = 1, .RefCount = 1};
+    TRowSet batch{.ColumnCount = 1, .RowCount = 1, .Columns = &column, .RefCount = 1};
     uint64_t hash = 0;
     EXPECT_TRUE(kernels.Right(&batch, &hash));
     return hash;
