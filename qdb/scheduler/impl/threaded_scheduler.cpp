@@ -115,7 +115,7 @@ bool TThreadedScheduler::Fail(std::string error) {
             first = true;
         }
     }
-    WorkAvailable_.release(static_cast<ptrdiff_t>(WorkerCount_));
+    WorkAvailable_.Release(static_cast<int64_t>(WorkerCount_));
     return first;
 }
 
@@ -181,7 +181,7 @@ void TThreadedScheduler::Wake(TTaskNode* node, EWake wake) {
     Scheduled_.fetch_add(1, std::memory_order_relaxed);
     // Wake one idle worker (release synchronizes with the acquiring worker, so
     // the pushed node is visible before it pops).
-    WorkAvailable_.release();
+    WorkAvailable_.Release();
 }
 
 TTaskNode* TThreadedScheduler::PopReady() {
@@ -245,23 +245,11 @@ void TThreadedScheduler::Work() {
         return Failed_.load(std::memory_order_acquire) ||
             UnfinishedRoots_.load(std::memory_order_acquire) == 0;
     };
-    // Brief spin on the work permit before blocking, so bursts of scheduling
-    // are picked up without an OS wakeup; then park on the semaphore.
-    constexpr int acquireSpin = 64;
     for (;;) {
         if (done()) {
             return;
         }
-        bool gotPermit = false;
-        for (int i = 0; i < acquireSpin; ++i) {
-            if (WorkAvailable_.try_acquire()) {
-                gotPermit = true;
-                break;
-            }
-        }
-        if (!gotPermit) {
-            WorkAvailable_.acquire();
-        }
+        WorkAvailable_.Acquire();
         if (done()) {
             return;
         }
@@ -363,7 +351,7 @@ void TThreadedScheduler::FinishNode(TTaskNode* node) {
         // The last root is done: the graph's output is complete. Wake every worker
         // so they observe termination and exit instead of parking on the permit
         // while upstream branches sit unfinished (abandoned by early termination).
-        WorkAvailable_.release(static_cast<ptrdiff_t>(WorkerCount_));
+        WorkAvailable_.Release(static_cast<int64_t>(WorkerCount_));
     }
 }
 
