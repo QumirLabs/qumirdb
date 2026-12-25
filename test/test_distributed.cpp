@@ -5254,8 +5254,7 @@ struct THangUp {
 } // namespace
 
 // A client that hangs up while its query runs cancels it: the compute actors of both
-// nodes stop, and their workers are back in the pools for the next query. The write timeout
-// does not cancel a query that runs longer without an answer: no write waits for the client.
+// nodes stop, and their workers are back in the pools for the next query.
 TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUp) {
     // Declared before the cluster: it goes once the loops are joined, as loop 0 may still
     // be finishing the request after it sets `handled`.
@@ -5304,7 +5303,6 @@ TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUp) {
         cluster.Cluster.Pump();
     }
     ASSERT_TRUE(started());
-    cluster.Cluster.PumpFor(3 * writeTimeout);
     ASSERT_FALSE(handled);
     ASSERT_TRUE(hangUp.Waiter);
     follower.RunOnHome([&] {
@@ -5409,6 +5407,15 @@ struct TStreamedRun {
     // What a write waits on while the client does not read.
     struct TGate {
         TStreamedRun& Run;
+        std::coroutine_handle<> Mine;
+
+        // Any destroys the frame of a write it outruns: its handle must not be resumed later.
+        ~TGate()
+        {
+            if (auto lock = ProbeWrite(); lock && Run.Waiter == Mine) {
+                Run.Waiter = {};
+            }
+        }
 
         bool await_ready() const noexcept
         {
@@ -5421,7 +5428,7 @@ struct TStreamedRun {
             if (!lock || Run.Output.size() < Run.ReadUpTo || Run.Gone) {
                 return false;
             }
-            Run.Waiter = waiter;
+            Run.Waiter = Mine = waiter;
             return true;
         }
 
@@ -5436,6 +5443,13 @@ struct TStreamedRun {
         const auto gateway = follower.Register(std::unique_ptr<IActor>(CreateGatewayActor(
             [&] { return compiler.MakeQueryCompiler(); }, cluster.Settings, cluster.Cluster.Compile, ProbeLog(Log),
             &Times)));
+        Start(cluster, gateway);
+    }
+
+    // The request goes to `gateway`, which may be a probe.
+    void Start(TQueryCluster& cluster, TActorId gateway)
+    {
+        auto& follower = cluster.Cluster.Follower;
         FollowerActors = follower.ActorsSize();
         Router = NHttp::CreateRouter(&follower.Runtime(), gateway, WriteTimeout, ProbeLog(Log));
         // The request runs where the Asks of the router resume: loop 0 of a pool.
@@ -5608,6 +5622,77 @@ TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientStopsReading) {
     // An unended chunked body closes the connection.
     EXPECT_FALSE(run.Response.IsComplete());
     run.ExpectStopped(cluster);
+}
+
+namespace {
+
+// Plays the gateway and its query actor: a first part with more to come, then the last part
+// once it gets TWakeUp, as a query that computes in silence between its parts.
+class TSilentQueryProbe : public IActor {
+public:
+    explicit TSilentQueryProbe(std::atomic<bool>& cancelled)
+        : Cancelled_(cancelled)
+    {}
+
+    void Receive(TMessageId messageId, TBlob, TActorContext::TPtr ctx) override
+    {
+        if (messageId == TSpawnQueryActor::MessageId) {
+            ctx->Send<TSpawnQueryActorResponse>(ctx->Sender(), TSpawnQueryActorResponse{.ActorId = ctx->Self()});
+        } else if (messageId == TExecuteQuery::MessageId) {
+            ctx->Send<TExecuteQueryResponse>(ctx->Sender(),
+                TExecuteQueryResponse{.Response = std::string("first;"), .More = true, .Seq = 1});
+        } else if (messageId == TFetchQueryResult::MessageId) {
+            Fetch_ = ctx->Sender();
+        } else if (messageId == TWakeUp::MessageId) {
+            ctx->Send<TExecuteQueryResponse>(Fetch_, TExecuteQueryResponse{.Response = std::string("last"),
+                .Timing = TQueryTiming{.Rows = 2, .Execute = 0.5}});
+        } else if (messageId == TCancelQuery::MessageId) {
+            Cancelled_ = true;
+        }
+    }
+
+private:
+    std::atomic<bool>& Cancelled_;
+    TActorId Fetch_;
+};
+
+} // namespace
+
+// A write that waits for its client but wins its race against the write timeout leaves no clock
+// behind: the query may then be silent for longer than the timeout, as one that waits for Kafka.
+TEST(DistributedScheduler, QuerySilentLongerThanTheWriteTimeoutAfterAWinningWriteIsNotCancelled) {
+    TStreamedRun run;
+    run.WriteTimeout = std::chrono::milliseconds(300);
+    std::atomic<bool> cancelled = false;
+    TQueryCluster cluster;
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    auto& follower = cluster.Cluster.Follower;
+    const auto probe = follower.Register(std::make_unique<TSilentQueryProbe>(cancelled));
+    run.Start(cluster, probe);
+    cluster.Cluster.PumpUntil([&] {
+        return static_cast<bool>(run.Waiter);
+    });
+    ASSERT_TRUE(run.Waiter);
+    // The client reads after a sixth of the timeout.
+    cluster.Cluster.PumpFor(std::chrono::milliseconds(50));
+    run.Read(cluster);
+    // Silence for more than the timeout.
+    cluster.Cluster.PumpFor(std::chrono::milliseconds(450));
+    EXPECT_FALSE(run.Handled);
+    EXPECT_FALSE(cancelled);
+    EXPECT_EQ(DecodeChunked(run.Output).Data, "first;");
+    follower.Send<TWakeUp>(cluster.Cluster.Client, probe, TWakeUp{});
+    cluster.Cluster.PumpUntil([&] {
+        return run.Handled;
+    });
+    ASSERT_TRUE(run.Handled);
+    ASSERT_FALSE(run.Failure);
+    const auto body = DecodeChunked(run.Output);
+    EXPECT_TRUE(body.Ended);
+    EXPECT_EQ(body.Data, "first;last");
+    EXPECT_TRUE(run.Response.IsComplete());
+    EXPECT_FALSE(cancelled);
+    EXPECT_TRUE(run.Log.empty());
 }
 
 // A cancel while the collector gathers the compute actors waits for its answer and stops
