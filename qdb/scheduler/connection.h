@@ -1,6 +1,6 @@
 #pragma once
 
-#include <qdb/io/io_fwd.h>
+#include <qdb/io/rowset.h>
 #include <qdb/io/rowset_ops.h>
 
 #include <atomic>
