@@ -2826,10 +2826,11 @@ std::expected<void, TError> ExtractAggregateArgumentSubqueries(
 // `projections` and `having` are bound against `node`, already reference the
 // collector's aggregate columns and are rewritten onto computed group keys and
 // GROUPING() values. A GROUP BY position names one of the `positioned` outputs
-// of `projections`.
+// of `projections`. `windowing` is that of `node`.
 std::expected<TRelation, TError> BuildAggregate(
     NQumir::NAst::TTypeFactory& types,
     TRelation node,
+    EWindowing windowing,
     TAggCollector& collector,
     TFreshNames& names,
     std::optional<TGroupingParse> grouping,
@@ -2939,7 +2940,9 @@ std::expected<TRelation, TError> BuildAggregate(
     bindAliases(having);
     // An aggregate over HOP groups by the window start first (wiki HOP-windows), and
     // GROUP BY window_start names the same key. GroupByHopWindows adds one not shown here.
-    if (const std::string start(THopOperator::WindowStartColumn); physicalColumns.contains(start)) {
+    if (const std::string start(THopOperator::WindowStartColumn);
+        windowing != EWindowing::None && physicalColumns.contains(start))
+    {
         groupKeys.insert(groupKeys.begin(), TGroupKey{.Name = start, .Expression = Ident({}, start)});
         for (auto& set : groupingSets) {
             for (auto& key : set) {
@@ -3654,6 +3657,7 @@ std::expected<TRelation, TError> BuildSelect(
     }
     auto aggregate = BuildAggregate(
         types, std::move(node),
+        windowing,
         collector,
         names,
         std::move(parsedGrouping),

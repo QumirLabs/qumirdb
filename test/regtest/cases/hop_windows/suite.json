@@ -27,6 +27,8 @@
     "select_star.sql": {"order": "unordered"},
     "group_by_window_start.sql": {"order": "unordered"},
     "group_by_key_window.sql": {"order": "unordered"},
-    "join_subquery_window.sql": {"order": "unordered"}
+    "join_subquery_window.sql": {"order": "unordered"},
+    "group_by_window_end.sql": {"order": "unordered"},
+    "no_hop_window_start_column.sql": {"order": "unordered"}
   }
 }

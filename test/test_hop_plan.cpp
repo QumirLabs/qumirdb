@@ -165,6 +165,8 @@ TEST(HopPlan, Errors) {
         .find("unknown input column: t.window_start"), std::string::npos);
     EXPECT_NE(BuildError("SELECT hop.window_end FROM HOP(t, ts, 5, 10) AS h", tables)
         .find("unknown input column: hop.window_end"), std::string::npos);
+    EXPECT_NE(BuildError("SELECT window_start FROM HOP(t, ts, 5, 10), (SELECT x AS window_start FROM t) s", tables)
+        .find("ambiguous"), std::string::npos);
 }
 
 TEST(HopPlan, PredicateOnInputColumnsGoesBelowHop) {
