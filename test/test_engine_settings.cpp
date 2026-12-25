@@ -83,6 +83,13 @@ TEST(EngineSettings, ActorThreadsIsBounded) {
     }
 }
 
+// A deadline of more than a day would overflow the clock's nanoseconds and expire at once.
+TEST(EngineSettings, HttpWriteTimeoutIsBoundedByADay) {
+    auto config = MakeConfig();
+    EXPECT_TRUE(config.Override("http:write_timeout_ms=86400000").has_value());
+    EXPECT_FALSE(config.Override("http:write_timeout_ms=86400001").has_value());
+}
+
 TEST(EngineSettings, EveryDefaultSurvivesApplyingTheWholeDump) {
     // A dumped default config sets every key; applying it must change nothing.
     auto dumped = MakeConfig();

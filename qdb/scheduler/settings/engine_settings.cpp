@@ -275,7 +275,7 @@ TEngineConfigBuilder BuildEngineConfig() {
     b.Section("http");
     b.Size("write_timeout_ms", [](auto& s) -> auto& { return s.HttpWriteTimeoutMs; },
         "Milliseconds a part of a qdbd answer may wait for its client to read it; then the query is "
-        "cancelled and the connection closed. 0 means no limit.");
+        "cancelled and the connection closed. 0 means no limit.", 0, 86400000);
 
     b.Section("transport");
     b.Size("outbox_row_sets", [](auto& s) -> auto& { return s.Scheduler.Transport.OutboxRowSets; },
