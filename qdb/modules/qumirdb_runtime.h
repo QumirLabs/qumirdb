@@ -72,6 +72,10 @@ void qdb_observe_retained(const NQdb::TRowSet* batch, int64_t input);
 void qdb_observe_released(const NQdb::TRowSet* batch, int64_t input);
 void qdb_observe_step(const NQdb::TRowSet* view, int64_t step);
 
+// The windows of a batch of a scan the running task reads itself (NQdb::IBatchWindows).
+int64_t qdb_batch_windowed(const NQdb::TRowSet* batch);
+int64_t qdb_batch_window(NQdb::TRowSet* batch, int64_t start, int64_t rows, NQdb::TRowSet* view);
+
 // BeginRowErrorDeferral and EndRowErrorDeferral of execution_context.h for
 // oz-lang stages; end returns 1 when a row failed in between.
 int64_t qdb_row_errors_begin();

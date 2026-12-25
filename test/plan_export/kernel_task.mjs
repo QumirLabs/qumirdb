@@ -198,9 +198,9 @@ async function keepAndGiveBack(context) {
 }
 
 // The kernel keeps every batch and filters them one per call after its input
-// ends: the filter takes each into its output, and the kernel forgets it. The
-// output releases the batch, once.
-async function keepAndTake(context) {
+// ends: the output holds copies of the rows, and the kernel releases the batch,
+// once.
+async function keepAndRunLater(context) {
   const { test, tables, exec } = await filterProject(context);
   const batches = [];
   let releasedWhileKept = 0;
@@ -219,7 +219,7 @@ async function keepAndTake(context) {
       }
       const batch = kept.shift();
       execute(state, 0n, batch, output);
-      env.qdb_kernel_forget(batch);
+      env.qdb_kernel_release(batch);
       return BigInt(kept.length > 0 ? statuses.hasOutput : statuses.finished);
     };
   }, { source: recordingSource(tables, batches) });
@@ -242,31 +242,6 @@ async function keepAndFail(context) {
       }
       return BigInt(Number(port) === statuses.noInput ? statuses.needInput : statuses.error);
     }, { source: recordingSource(tables, batches) }), /the kernel failed with status ERROR/);
-  assert.ok(batches.length >= 1);
-  assert.equal(releasedCount(batches), batches.length);
-}
-
-// A call that fails after a take releases the taken batch through the output it
-// was building; the task's teardown releases the batches still kept.
-async function takeAndThrow(context) {
-  const { tables, exec } = await filterProject(context);
-  const batches = [];
-  await assert.rejects(runExecWithKernel(context, exec, tables, (execute, { statuses, env }) => {
-    const kept = [];
-    return (state, port, input, output) => {
-      if (Number(input) !== 0) {
-        kept.push(env.qdb_kernel_keep(input));
-        return BigInt(statuses.needInput);
-      }
-      if (Number(port) === statuses.noInput) {
-        return BigInt(statuses.needInput);
-      }
-      const batch = kept.shift();
-      execute(state, 0n, batch, output);
-      env.qdb_kernel_forget(batch);
-      throw new Error('the kernel fails after a take');
-    };
-  }, { source: recordingSource(tables, batches) }), /the kernel fails after a take/);
   assert.ok(batches.length >= 1);
   assert.equal(releasedCount(batches), batches.length);
 }
@@ -306,7 +281,7 @@ async function observes(context) {
       env.qdb_observe_build_table(0n, 3n, 8n, 100n);
       const status = execute(state, port, kept, output);
       env.qdb_observe_released(kept, 0n);
-      env.qdb_kernel_forget(kept);
+      env.qdb_kernel_release(kept);
       return status;
     }, { options: instrumented });
   checkResult(test, exec, result);
@@ -335,9 +310,8 @@ export function tests(context) {
       ...Array(batches - 1).fill([[1, true], [0, true]]).flat(), [1, true], [1, false], [0, true], [0, false],
     ]) },
     { name: 'kernel-task/keep-give-back', run: () => keepAndGiveBack(context) },
-    { name: 'kernel-task/keep-take', run: () => keepAndTake(context) },
+    { name: 'kernel-task/keep-run-later', run: () => keepAndRunLater(context) },
     { name: 'kernel-task/keep-fail', run: () => keepAndFail(context) },
-    { name: 'kernel-task/take-throw', run: () => takeAndThrow(context) },
     { name: 'kernel-task/keep-twice', run: () => keepTwice(context) },
     { name: 'kernel-task/observes', run: () => observes(context) },
   ];

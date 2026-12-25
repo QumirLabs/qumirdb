@@ -441,24 +441,26 @@ TEST_F(RuntimeFilter, WeakBloomPausesAndRechecks) {
 
     ASSERT_TRUE(filter.UsesBloom());
 
+    // Windows of a scan batch: the policy samples six batches of rows and pauses four.
     std::vector<uint64_t> matching(8192, keys[0]);
+    const size_t windows = TRuntimeFilterProbeState::PolicyBatchRows / matching.size();
     std::vector<uint8_t> output(matching.size());
     auto state = filter.CreateProbeState();
     auto otherLane = filter.CreateProbeState();
-    for (size_t batch = 0; batch < 6; ++batch) {
+    for (size_t window = 0; window < 6 * windows; ++window) {
         ProbeBatch(filter, *state, matching, output);
     }
     // A weak sample on one lane must not pause another lane's probe.
     EXPECT_TRUE(TakeBatch(filter, *otherLane, matching.size()));
     filter.MayContainBatch(matching, output, *otherLane, matching.size());
-    for (size_t batch = 0; batch < 4; ++batch) {
-        ProbeBatch(filter, *state, matching, output);
+    for (size_t window = 0; window < 4 * windows; ++window) {
+        EXPECT_FALSE(TakeBatch(filter, *state, matching.size()));
     }
     auto stats = filter.StatsSnapshot();
     EXPECT_EQ(stats.BuildRows, keys.size());
-    EXPECT_EQ(stats.ProbeRows, matching.size() * 11);
-    EXPECT_EQ(stats.SkippedProbeRows, matching.size() * 4);
-    EXPECT_EQ(stats.PausedProbeRows, matching.size() * 4);
+    EXPECT_EQ(stats.ProbeRows, matching.size() * (10 * windows + 1));
+    EXPECT_EQ(stats.SkippedProbeRows, matching.size() * 4 * windows);
+    EXPECT_EQ(stats.PausedProbeRows, matching.size() * 4 * windows);
     EXPECT_EQ(stats.RejectedRows, 0u);
     EXPECT_EQ(stats.BloomBytes, 512u);
     EXPECT_GT(stats.BloomSetBits, 0u);

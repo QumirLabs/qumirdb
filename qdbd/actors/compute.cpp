@@ -69,8 +69,9 @@ TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableRes
         built.Graph = NScheduler::MaterializeGraph(spec, nullptr, std::move(slots), nullptr, tableResolver);
         // Node i is the task of spec node i.
         for (size_t i = 0; i < spec.Nodes.size(); ++i) {
-            if (std::holds_alternative<NScheduler::TParquetScanNode>(spec.Nodes[i].Body)) {
-                built.Scans.push_back(built.Graph->Nodes()[i].get());
+            if (const auto* scan = std::get_if<NScheduler::TParquetScanNode>(&spec.Nodes[i].Body)) {
+                auto& node = *built.Graph->Nodes()[i];
+                built.Scans.push_back({.Node = &node, .Task = &NScheduler::ScanTask(*scan, node)});
             }
         }
         if (auto sealed = built.Graph->Seal(); sealed) {
@@ -198,7 +199,7 @@ struct TComputeActor : public IBehaviorActor {
             size_t scan = 0;
             while (ActorChannel->ScanQueue().TryPop(scan)) {
                 ActorChannel->TakeScan(scan);
-                SchedulerChannel->Notify(Scans[scan]);
+                SchedulerChannel->Notify(Scans[scan].Node);
             }
         } catch (const std::exception& e) {
             Fail(ctx, e.what());
@@ -266,8 +267,8 @@ struct TComputeActor : public IBehaviorActor {
             StopScheduler();
             // No task runs now. A source fed from outside lets go of its feed here, while the actors
             // that feed it exist: the cleaner may free the graph after them.
-            for (auto* scan : Scans) {
-                static_cast<NScheduler::TSourceTask*>(scan->Task)->BindWake({});
+            for (const auto& scan : Scans) {
+                scan.Task->BindWake({});
             }
             RetireGraph();
             Resources->UsedSlots.fetch_sub(1, std::memory_order_relaxed);
@@ -362,7 +363,7 @@ struct TComputeActor : public IBehaviorActor {
         // Every scan gets the wake; a source that never waits ignores it.
         Scans = built.Scans;
         for (size_t scan = 0; scan < Scans.size(); ++scan) {
-            static_cast<NScheduler::TSourceTask*>(Scans[scan]->Task)->BindWake([channel = ActorChannel, scan] {
+            Scans[scan].Task->BindWake([channel = ActorChannel, scan] {
                 channel->NotifyScan(scan);
             });
         }
@@ -542,7 +543,7 @@ struct TComputeActor : public IBehaviorActor {
     // Declared before Graph and Scheduler: they point into it and die first.
     std::unique_ptr<NScheduler::TTaskGraph> OwnedGraph;
     NScheduler::TSealedTaskGraph Graph;
-    std::vector<NScheduler::TTaskNode*> Scans;
+    std::vector<TGraphBuilt::TScan> Scans;
     std::unique_ptr<NScheduler::TSchedulerChannel> SchedulerChannel;
     std::unique_ptr<NScheduler::TThreadedScheduler> Scheduler;
     TStates<NScheduler::TRemoteSourceState> SourceStates;

@@ -88,8 +88,8 @@ public:
     // The next `rows` values of the column, continuing across row groups. A STRING read of more
     // than 2 GiB comes as LARGE_STRING, where Arrow would split the batch. With `selection`, a
     // nonzero byte per row, a number, date or decimal from a dictionary page is stored only for
-    // the rows it keeps; the others hold zero.
-    TColumnRead Read(int64_t rows, const uint8_t* selection = nullptr);
+    // the rows it keeps; the others hold zero. With `pool`, the values are allocated there.
+    TColumnRead Read(int64_t rows, const uint8_t* selection = nullptr, arrow::MemoryPool* pool = nullptr);
 
     // Whether Read gives a buffer of fixed-width values, which a scan's filter reads in place:
     // those of a number, a date or a decimal.
@@ -118,14 +118,14 @@ private:
     // The chunk with rows left: the current row group's or the next one's, which must have values.
     TChunk& Chunk();
     void OpenNextChunk();
-    std::shared_ptr<arrow::Array> ReadFixed(int64_t rows, const uint8_t* selection);
-    std::shared_ptr<arrow::Array> ReadDecimals(int64_t rows, const uint8_t* selection);
-    std::shared_ptr<arrow::Array> ReadStrings(int64_t rows);
+    std::shared_ptr<arrow::Array> ReadFixed(int64_t rows, const uint8_t* selection, arrow::MemoryPool* pool);
+    std::shared_ptr<arrow::Array> ReadDecimals(int64_t rows, const uint8_t* selection, arrow::MemoryPool* pool);
+    std::shared_ptr<arrow::Array> ReadStrings(int64_t rows, arrow::MemoryPool* pool);
     // The codes of the rows into one dictionary, NULL rows code 0. A row group whose data
     // pages are all dictionary-encoded gives the codes of its chunk's dictionary; any other
     // gives its values a batch dictionary of their own. Rows of several row groups take a
     // dictionary that joins theirs.
-    TColumnRead ReadCodes(int64_t rows);
+    TColumnRead ReadCodes(int64_t rows, arrow::MemoryPool* pool);
 
     parquet::ParquetFileReader& File_;
     const int Column_;

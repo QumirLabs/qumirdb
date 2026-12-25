@@ -222,7 +222,7 @@ void CountRelease(TRowSet* rowSet) {
 // column 1 is the computed expression of width 8.
 class ProjectKernelTask : public testing::TestWithParam<EKernelBackend> {
 protected:
-    TGeneratedKernel Compile(const std::string& expression, bool nullable = false) const {
+    NTest::TStepKernel Compile(const std::string& expression, bool nullable = false) const {
         TTypePtr valueType = TestTypes().MakeInteger(TIntegerType::I64);
         if (nullable) {
             valueType = MakeNullableType(TestTypes(), valueType);
@@ -237,8 +237,8 @@ protected:
             NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types));
     }
 
-    static std::vector<int64_t> Words(bool nullable = false) {
-        return NTest::StepWords(TProjectPlanData{
+    static std::vector<int64_t> Words(const NTest::TStepKernel& kernel, bool nullable = false) {
+        return NTest::StepWords(kernel, TProjectPlanData{
             .Columns = {{.Index = 0}, {.Computed = true, .Index = 0}},
             .ComputedWidths = {8},
             .ComputedIsString = {false},
@@ -247,7 +247,7 @@ protected:
     }
 };
 
-TEST_P(ProjectKernelTask, ProjectsEveryBatchAndReleasesItWithTheOutput) {
+TEST_P(ProjectKernelTask, ProjectsEveryBatchAndReleasesIt) {
     auto kernel = Compile("(+ value 10)");
     std::vector<std::vector<int64_t>> values = {{1, 2, 3}, {5, 6}};
     std::vector<TColumn> columns;
@@ -262,7 +262,7 @@ TEST_P(ProjectKernelTask, ProjectsEveryBatchAndReleasesItWithTheOutput) {
     NScheduler::TOneToOneConnection output(values.size() + 1);
     NScheduler::TKernelTask task(
         std::make_shared<NScheduler::TKernelCode>(
-            NScheduler::TKernelCode{.Slot = kernel.Slot, .Words = Words()}),
+            NScheduler::TKernelCode{.Slot = kernel.Slot, .Words = Words(kernel)}),
         std::vector{NScheduler::TInputPort{.Connection = &input}}, NScheduler::TOutputPort{.Connection = &output});
     for (size_t i = 0; i < values.size(); ++i) {
         ASSERT_TRUE(input.Push(0, TRowSet{
@@ -291,11 +291,11 @@ TEST_P(ProjectKernelTask, ProjectsEveryBatchAndReleasesItWithTheOutput) {
     EXPECT_EQ(column(0, 0), values[0]);
     EXPECT_EQ(column(0, 1), (std::vector<int64_t>{11, 12, 13}));
     EXPECT_EQ(column(1, 1), (std::vector<int64_t>{15, 16}));
-    EXPECT_EQ(released, 0);
+    // The outputs hold copies of the rows: each batch is released once its call ends.
+    EXPECT_EQ(released, 2);
     for (auto& rowSet : outputs) {
         Release(&rowSet);
     }
-    EXPECT_EQ(released, 2);
 }
 
 // The call without input asks for the next output: the project keeps none.
@@ -304,7 +304,7 @@ TEST_P(ProjectKernelTask, AnswersTheCallWithoutInputWithNeedInput) {
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
     TStringArena strings;
-    const auto words = Words();
+    const auto words = Words(kernel);
     const TKernelParams params{.Strings = &strings, .Words = words.data()};
     auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
     TRowSet output = {};
@@ -315,18 +315,22 @@ TEST_P(ProjectKernelTask, AnswersTheCallWithoutInputWithNeedInput) {
     EXPECT_EQ(output.Private, nullptr);
 }
 
-TEST_P(ProjectKernelTask, KeepsTheSelection) {
+TEST_P(ProjectKernelTask, HandsOnTheSelectedRows) {
     auto kernel = Compile("(+ value 10)");
     std::array<int64_t, 3> values = {1, 2, 3};
     std::array<uint8_t, 3> selection = {1, 0, 1};
     TColumn column{.Data = reinterpret_cast<char*>(values.data())};
-    auto output = NTest::ExecuteStageKernel({.Slot = kernel.Slot},
+    auto output = NTest::ExecuteStageKernel(kernel,
         {.Columns = &column, .ColumnCount = 1, .RowCount = 3, .Selection = selection.data(), .RefCount = 1},
-        Words());
-    EXPECT_EQ(output.Selection, selection.data());
+        Words(kernel));
+    ASSERT_EQ(output.RowCount, 2);
+    EXPECT_EQ(output.Selection, nullptr);
+    const auto* passed = reinterpret_cast<const int64_t*>(output.Columns[0].Data);
     const auto* computed = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
+    EXPECT_EQ(passed[0], 1);
+    EXPECT_EQ(passed[1], 3);
     EXPECT_EQ(computed[0], 11);
-    EXPECT_EQ(computed[2], 13);
+    EXPECT_EQ(computed[1], 13);
     Release(&output);
 }
 
@@ -335,9 +339,9 @@ TEST_P(ProjectKernelTask, ComputesNullableColumnsWithTheirValidity) {
     std::array<int64_t, 4> values = {1, 2, 3, 4};
     std::array<uint8_t, 1> validity = {0b0101};
     TColumn column{.Data = reinterpret_cast<char*>(values.data()), .Mask = validity.data()};
-    auto output = NTest::ExecuteStageKernel({.Slot = kernel.Slot},
+    auto output = NTest::ExecuteStageKernel(kernel,
         {.Columns = &column, .ColumnCount = 1, .RowCount = 4, .RefCount = 1},
-        Words(/*nullable=*/true));
+        Words(kernel, /*nullable=*/true));
     ASSERT_NE(output.Columns[1].Mask, nullptr);
     EXPECT_EQ(output.Columns[1].Mask[0] & 0b1111, 0b0101);
     const auto* computed = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
@@ -356,18 +360,18 @@ TEST_P(ProjectKernelTask, RaisesRowErrorsOfSelectedRowsOnly) {
     std::array<uint8_t, 3> sparse = {0, 0, 1};
     std::array<uint8_t, 3> selected = {1, 1, 1};
     auto run = [&](uint8_t* selection) {
-        return NTest::ExecuteStageKernel({.Slot = kernel.Slot},
+        return NTest::ExecuteStageKernel(kernel,
             {.Columns = &column, .ColumnCount = 1, .RowCount = 3, .Selection = selection, .RefCount = 1},
-            Words());
+            Words(kernel));
     };
     auto output = run(dense.data());
     const auto* computed = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
     EXPECT_EQ(computed[0], 5);
-    EXPECT_EQ(computed[2], 7);
+    EXPECT_EQ(computed[1], 7);
     Release(&output);
     output = run(sparse.data());
     computed = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
-    EXPECT_EQ(computed[2], 7);
+    EXPECT_EQ(computed[0], 7);
     Release(&output);
     // The VM wraps the error in its own type (#977).
     EXPECT_THROW(run(selected.data()), std::exception);

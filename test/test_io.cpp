@@ -1816,6 +1816,10 @@ public:
         return Selection_.data();
     }
 
+    const uint64_t* Hashes() const override {
+        return nullptr;
+    }
+
     void Attach(TRowSet& batch) override {
         Kept.push_back(std::move(Selection_));
         batch.Selection = Kept.back().data();
@@ -1876,7 +1880,8 @@ void ShrinkDictionary(const std::string& path, int rowGroup, int column) {
 // A filtered scan decodes the filter's key of a batch and runs the filter before it decodes the
 // other columns. A batch the filter drops whole comes back empty with its other columns skipped,
 // not decoded, and the next batches still line up with their keys across row groups. From
-// dictionary pages, the other columns are stored only for the rows the filter keeps.
+// dictionary pages, the other columns are stored only for the rows the filter keeps. A scan read
+// a window at a time does the same per window: a window the filter drops is not decoded.
 TEST(IOTest, FilteredScanProbesTheKeysOfABatchFirst) {
     constexpr int64_t batchRows = int64_t{1} << 18;
     constexpr int64_t rows = 3 * batchRows;
@@ -1916,22 +1921,10 @@ TEST(IOTest, FilteredScanProbesTheKeysOfABatchFirst) {
         ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, rowGroupRows).ok());
         ASSERT_TRUE(output->Close().ok());
     }
-    // Row group 3 lies inside the dropped batch: a decode of its column p would fail.
-    ShrinkDictionary(path, 3, 2);
-    ASSERT_FALSE(HasFatalFailure());
-    TKeyFilter filter(keep);
-    NQdb::TParquetFile file(path);
-    auto source = file.MakeSource(std::nullopt, TColumnNames{"k", "v", "p"});
     std::vector<int64_t> firstKeys;
     int64_t kept = 0;
-    int64_t batches = 0;
-    TRowSet rowSet{};
-    while (source->NextFiltered(rowSet, filter)) {
-        // A dropped batch comes back empty: one call reads one batch.
-        ++batches;
-        if (!rowSet.RowCount) {
-            continue;
-        }
+    // Checks the rows of `rowSet` that start at key `first`.
+    auto check = [&](const TRowSet& rowSet, int64_t first) {
         ASSERT_EQ(rowSet.ColumnCount, 3);
         ASSERT_NE(rowSet.Selection, nullptr);
         const auto* keys = reinterpret_cast<const int64_t*>(rowSet.Columns[0].Data);
@@ -1940,7 +1933,7 @@ TEST(IOTest, FilteredScanProbesTheKeysOfABatchFirst) {
         firstKeys.push_back(keys[0]);
         for (int64_t i = 0; i < rowSet.RowCount; ++i) {
             const int64_t row = keys[i];
-            ASSERT_EQ(row, keys[0] + i);
+            ASSERT_EQ(row, first + i);
             ASSERT_EQ(rowSet.Selection[i] != 0, keep(row)) << "row " << row;
             EXPECT_EQ(plain[i], rowSet.Selection[i] ? plainOf(row) : 0) << "row " << row;
             if (!rowSet.Selection[i]) {
@@ -1954,11 +1947,57 @@ TEST(IOTest, FilteredScanProbesTheKeysOfABatchFirst) {
                 EXPECT_EQ(reinterpret_cast<const int32_t*>(values.Data)[i], *value(row)) << "row " << row;
             }
         }
-        NQdb::Release(&rowSet);
-    }
+    };
     int64_t expected = 0;
     for (int64_t row = 0; row < rows; ++row) {
         expected += keep(row);
+    }
+    // Row group 3 lies inside the dropped batch: a decode of its column p would fail.
+    ShrinkDictionary(path, 3, 2);
+    ASSERT_FALSE(HasFatalFailure());
+    NQdb::TParquetFile file(path);
+    TRowSet rowSet{};
+    // Read a window at a time, the filter runs per window: the windows of the second batch are
+    // dropped before their other columns are decoded, and the windows line up with their keys.
+    // Windows end at row groups, so the one of row group 3 skips its pages whole.
+    TKeyFilter windowFilter(keep);
+    auto windowed = file.MakeSource(std::nullopt, TColumnNames{"k", "v", "p"});
+    int64_t first = 0;
+    while (windowed->NextWindowed(rowSet, &windowFilter)) {
+        ASSERT_EQ(rowSet.Destroy, NQdb::DestroyBatchWindows);
+        auto& windows = *static_cast<NQdb::IBatchWindows*>(rowSet.Private);
+        for (int64_t start = 0; start < rowSet.RowCount;) {
+            const auto count = std::min(rowGroupRows - (first + start) % rowGroupRows, rowSet.RowCount - start);
+            TRowSet view{};
+            if (windows.Window(static_cast<size_t>(start), static_cast<size_t>(count), view)) {
+                ASSERT_EQ(view.RowCount, count);
+                check(view, first + start);
+            }
+            start += count;
+        }
+        first += rowSet.RowCount;
+        NQdb::Release(&rowSet);
+    }
+    EXPECT_EQ(first, rows);
+    EXPECT_EQ(firstKeys, (std::vector<int64_t>{0, 100000, 200000, 2 * batchRows, 600000, 700000}));
+    EXPECT_EQ(kept, expected);
+    EXPECT_EQ(windowFilter.Batches, 10u);
+    EXPECT_TRUE(windowFilter.KeysFirst);
+    windowed.reset();
+    firstKeys.clear();
+    kept = 0;
+
+    TKeyFilter filter(keep);
+    auto source = file.MakeSource(std::nullopt, TColumnNames{"k", "v", "p"});
+    int64_t batches = 0;
+    while (source->NextFiltered(rowSet, filter)) {
+        // A dropped batch comes back empty: one call reads one batch.
+        ++batches;
+        if (!rowSet.RowCount) {
+            continue;
+        }
+        check(rowSet, reinterpret_cast<const int64_t*>(rowSet.Columns[0].Data)[0]);
+        NQdb::Release(&rowSet);
     }
     EXPECT_EQ(firstKeys, (std::vector<int64_t>{0, 2 * batchRows}));
     EXPECT_EQ(batches, 3);

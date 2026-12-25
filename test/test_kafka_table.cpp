@@ -179,6 +179,10 @@ public:
         return Selection_.data();
     }
 
+    const uint64_t* Hashes() const override {
+        return nullptr;
+    }
+
     void Attach(TRowSet& batch) override {
         Kept = Selection_;
         batch.Selection = Kept.data();

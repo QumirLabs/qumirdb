@@ -144,9 +144,10 @@ struct TStageSnapshot {
         Materializes |= counters.MaterializesOutput;
     }
 
-    // A fused stage of a task: `rows` and `bytes` came in, `output` went on.
-    void AddStep(uint64_t rows, uint64_t bytes, const TRowSetInstrumentation& output) {
-        TaskRows.push_back(rows);
+    // A fused stage of a task: `rows` and `bytes` came in, `output` went on. A source, which
+    // has no input, counts the rows it read, as Add does.
+    void AddStep(uint64_t rows, uint64_t bytes, const TRowSetInstrumentation& output, bool source) {
+        TaskRows.push_back(source ? output.Rows : rows);
         ActualRowsIn += rows;
         BytesIn += bytes;
         RowsOut += output.Rows;
@@ -244,7 +245,8 @@ void PrintOperatorInstrumentation(std::ostream& out, const TTaskGraph& graph) {
         }
         for (size_t i = 0; i < counters.Steps.size(); ++i) {
             const auto& stage = node->FusedStages[i];
-            stages[{stage.ExecStageId, stage.ExecStageId, stage.DebugKind}].AddStep(rows, bytes, counters.Steps[i]);
+            stages[{stage.ExecStageId, stage.ExecStageId, stage.DebugKind}].AddStep(
+                rows, bytes, counters.Steps[i], i == 0 && counters.Inputs.empty());
             rows = counters.Steps[i].Rows;
             bytes = counters.Steps[i].Bytes;
         }

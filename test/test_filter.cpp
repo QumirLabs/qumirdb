@@ -326,7 +326,7 @@ TEST(FilterKernel, AppliesSqlThreeValuedLogicToNullableColumns) {
         (std::array<uint8_t, 6>{0xff, 0, 0, 0, 0, 0xff}));
 }
 
-TEST(FilterKernel, PreservesInputSelectionAndPrecomputedHashes) {
+TEST(FilterKernel, HandsOnTheRowsThatPassWithTheirHashes) {
     std::array<int64_t, 3> values = {1, 2, -1};
     std::array<uint8_t, 3> inputSelection = {2, 0, 0xff};
     std::array<uint64_t, 3> hashes = {11, 22, 33};
@@ -344,12 +344,13 @@ TEST(FilterKernel, PreservesInputSelectionAndPrecomputedHashes) {
         .Hash = hashes.data(),
         .RefCount = 1,
     };
-    auto view = NTest::ExecuteStageKernel(kernel, rowSet);
-    EXPECT_EQ((std::array<uint8_t, 3>{
-        view.Selection[0], view.Selection[1], view.Selection[2]}),
-        (std::array<uint8_t, 3>{0xff, 0, 0}));
-    EXPECT_EQ(view.Hash, hashes.data());
-    Release(&view);
+    auto output = NTest::ExecuteStageKernel(kernel, rowSet, NTest::StepWords(kernel, TFilterPlanData{}));
+    ASSERT_EQ(output.RowCount, 1);
+    EXPECT_EQ(output.Selection, nullptr);
+    EXPECT_EQ(reinterpret_cast<const int64_t*>(output.Columns[0].Data)[0], 1);
+    ASSERT_NE(output.Hash, nullptr);
+    EXPECT_EQ(output.Hash[0], 11u);
+    Release(&output);
 }
 
 TEST(FilterKernel, InListHoistsNullableLhsGuard) {
@@ -422,7 +423,7 @@ void CountRelease(TRowSet* rowSet) {
 // for each backend, driven by TKernelTask through the status loop.
 class FilterKernelTask : public testing::TestWithParam<EKernelBackend> {
 protected:
-    TGeneratedKernel Compile() const {
+    NTest::TStepKernel Compile() const {
         const auto& inputType = *TestTypes().MakeStruct({{"value", TestTypes().MakeInteger()}});
         TKernelCompiler compiler({
             .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
@@ -431,7 +432,7 @@ protected:
     }
 };
 
-TEST_P(FilterKernelTask, ViewsEveryBatchAndReleasesItWithTheView) {
+TEST_P(FilterKernelTask, PacksTheRowsOfEveryBatchAndReleasesIt) {
     auto kernel = Compile();
     std::vector<std::vector<int64_t>> values = {{0, 2, 3}, {5, 1}};
     std::vector<TColumn> columns;
@@ -443,9 +444,10 @@ TEST_P(FilterKernelTask, ViewsEveryBatchAndReleasesItWithTheView) {
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
     TOneToOneConnection input(values.size());
-    // Room for every view and the end: a full output blocks the task before its call.
+    // Room for every output and the end: a full output blocks the task before its call.
     TOneToOneConnection output(values.size() + 1);
-    TKernelTask task(std::make_shared<TKernelCode>(TKernelCode{.Slot = kernel.Slot, .Words = NTest::StepWords(TFilterPlanData{})}),
+    TKernelTask task(
+        std::make_shared<TKernelCode>(TKernelCode{.Slot = kernel.Slot, .Words = NTest::StepWords(kernel, TFilterPlanData{})}),
         {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
     for (size_t i = 0; i < values.size(); ++i) {
         ASSERT_TRUE(input.Push(0, TRowSet{
@@ -459,23 +461,25 @@ TEST_P(FilterKernelTask, ViewsEveryBatchAndReleasesItWithTheView) {
     }
     input.Finish(0);
 
-    // A view per batch; the first run also makes the call without input.
+    // An output per batch; the first run also makes the call without input.
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
-    std::vector<TRowSet> views(values.size());
-    for (auto& view : views) {
-        ASSERT_EQ(output.Fetch(0, view), EFetchResult::OK);
+    std::vector<TRowSet> outputs(values.size());
+    for (auto& rows : outputs) {
+        ASSERT_EQ(output.Fetch(0, rows), EFetchResult::OK);
     }
-    EXPECT_EQ(std::vector<uint8_t>(views[0].Selection, views[0].Selection + 3),
-        (std::vector<uint8_t>{0, 0xff, 0xff}));
-    EXPECT_EQ(std::vector<uint8_t>(views[1].Selection, views[1].Selection + 2),
-        (std::vector<uint8_t>{0xff, 0}));
-    EXPECT_EQ(released, 0);
-    for (auto& view : views) {
-        Release(&view);
-    }
+    auto passed = [&](size_t batch) {
+        const auto* data = reinterpret_cast<const int64_t*>(outputs[batch].Columns[0].Data);
+        return std::vector<int64_t>(data, data + outputs[batch].RowCount);
+    };
+    EXPECT_EQ(passed(0), (std::vector<int64_t>{2, 3}));
+    EXPECT_EQ(passed(1), (std::vector<int64_t>{5}));
+    // The outputs hold copies of the rows: each batch is released once its call ends.
     EXPECT_EQ(released, 2);
+    for (auto& rows : outputs) {
+        Release(&rows);
+    }
 }
 
 // The call without input asks for the next output: the filter keeps none, so it
@@ -485,7 +489,7 @@ TEST_P(FilterKernelTask, AnswersTheCallWithoutInputWithNeedInput) {
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
     TStringArena strings;
-    const auto words = NTest::StepWords(TFilterPlanData{});
+    const auto words = NTest::StepWords(kernel, TFilterPlanData{});
     const TKernelParams params{.Strings = &strings, .Words = words.data()};
     auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
     TRowSet output = {};
@@ -500,6 +504,7 @@ TEST_P(FilterKernelTask, AnswersTheCallWithoutInputWithNeedInput) {
 // change, to column 1 or to no column.
 TEST_P(FilterKernelTask, DecodesItsWordsOnceAtCreate) {
     auto kernel = Compile();
+    kernel.InputLayouts.push_back(sizeof(int64_t));
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
     TStringArena strings;
@@ -512,7 +517,7 @@ TEST_P(FilterKernelTask, DecodesItsWordsOnceAtCreate) {
     for (const std::vector<int32_t>& keptColumns : {std::vector<int32_t>{1}, std::vector<int32_t>{}}) {
         const auto kept = static_cast<int64_t>(keptColumns.size());
         SCOPED_TRACE(kept);
-        auto words = NTest::StepWords(TFilterPlanData{.KeptInputColumns = keptColumns});
+        auto words = NTest::StepWords(kernel, TFilterPlanData{.KeptInputColumns = keptColumns});
         const TKernelParams params{.Strings = &strings, .Words = words.data()};
         auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
         std::ranges::fill(words, -1);
@@ -524,13 +529,14 @@ TEST_P(FilterKernelTask, DecodesItsWordsOnceAtCreate) {
         EXPECT_EQ(kernel.Slot->Call<TKernelExecuteFn>(1, state, int64_t{0}, &input, &output),
             KernelNeedInput);
         ASSERT_EQ(output.ColumnCount, kept);
+        ASSERT_EQ(output.RowCount, 2);
         if (kept == 1) {
-            EXPECT_EQ(output.Columns[0].Data, columns[1].Data);
+            const auto* data = reinterpret_cast<const int64_t*>(output.Columns[0].Data);
+            EXPECT_EQ(std::vector<int64_t>(data, data + 2), (std::vector<int64_t>{8, 9}));
         }
         Release(&input);
-        EXPECT_EQ(released, 0);
-        DestroyKernelOwnedRowSet(&output);
         EXPECT_EQ(released, 1);
+        DestroyKernelOwnedRowSet(&output);
     }
 }
 

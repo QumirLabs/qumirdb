@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include "mock_source.h"
+#include "plan_runner.h"
 #include "test_types.h"
 #include "expected_result.h"
 #include "test_util.h"
@@ -257,8 +258,8 @@ TBuiltPlan Lower(
     std::vector<TBuiltPlan::TRepartition> repartitions;
     std::unordered_map<std::string, size_t> sourceLanes;
     for (const auto& node : lowered.Graph->Nodes()) {
-        if (node->DebugKind == "source") {
-            ++sourceLanes[node->DebugLabel];
+        if (const auto label = ScanLaneLabel(*node); !label.empty()) {
+            ++sourceLanes[std::string(label)];
         }
     }
     // The shuffle tasks of one exchange share a task group.
@@ -904,10 +905,20 @@ size_t CountNodes(const NScheduler::TGraphSpec& spec)
 }
 
 // Whether a task is a pipeline that ends in an aggregate, a partial one or not.
+// The plan of a pipeline task, also of one that runs its scan first, else null.
+const TPipelinePlan* PipelinePlan(const NScheduler::TNodeSpec& node)
+{
+    if (const auto* pipeline = std::get_if<NScheduler::TPipelineNode>(&node.Body)) {
+        return &pipeline->Plan;
+    }
+    const auto* scan = std::get_if<NScheduler::TParquetScanNode>(&node.Body);
+    return scan && scan->Pipeline ? &scan->Pipeline->Plan : nullptr;
+}
+
 bool IsAggregate(const NScheduler::TNodeSpec& node, bool partial = false)
 {
-    const auto* pipeline = std::get_if<NScheduler::TPipelineNode>(&node.Body);
-    return pipeline && pipeline->Plan.Sink && pipeline->Plan.Sink->Partial.has_value() == partial;
+    const auto* plan = PipelinePlan(node);
+    return plan && plan->Sink && plan->Sink->Partial.has_value() == partial;
 }
 
 size_t CountAggregates(const NScheduler::TGraphSpec& spec, bool partial = false)
@@ -1722,7 +1733,7 @@ std::vector<std::string> ExpectPartialAggregateFromSpec(NScheduler::TSettings se
             EXPECT_EQ(CountAggregates(spec), 2u);
             for (const auto& node : spec.Nodes) {
                 if (IsAggregate(node, /*partial=*/true)) {
-                    const auto& sink = *std::get<NScheduler::TPipelineNode>(node.Body).Plan.Sink;
+                    const auto& sink = *PipelinePlan(node)->Sink;
                     EXPECT_TRUE(sink.PassThrough);
                     EXPECT_EQ(sink.Partial->SampleRows, settings.Aggregate.PartialSampleRows);
                     EXPECT_EQ(sink.Partial->MinReduction, settings.Aggregate.PartialMinReductionFactor);
@@ -2059,7 +2070,8 @@ private:
     };
 };
 
-// A stream joined with a table passes its rows on while it waits for more (#1221).
+// A stream joined with a table passes its rows on while it waits for more (#1221). A filter on
+// the stream runs its scan lanes in the filter's tasks, which wait for it.
 TEST(ExecPlanBuilder, StreamJoinDeliversRowsBeforeTheStreamEnds) {
     // Two partitions of 8 rows; each kind matches one row of syms.
     std::vector<int64_t> ts(16);
@@ -2070,50 +2082,59 @@ TEST(ExecPlanBuilder, StreamJoinDeliversRowsBeforeTheStreamEnds) {
     }
     std::vector<int64_t> ids{0, 1, 2, 3};
     std::vector<int64_t> names{10, 11, 12, 13};
-    std::vector<TColumn> first;
-    std::vector<TColumn> second;
-    std::vector<TColumn> symbols;
-    TWaitingStream events({"ts", "kind"}, {
-        KeyValBatch(ts.data(), kinds.data(), 8, first),
-        KeyValBatch(ts.data() + 8, kinds.data() + 8, 8, second),
-    });
-    TMockSource syms({"id", "name"}, {KeyValBatch(ids.data(), names.data(), 4, symbols)});
-    const std::unordered_map<std::string, ITable*> sources{{"events", &events}, {"syms", &syms}};
-    const auto settings = MultiSettings();
-    auto plan = BuildSqlPlan("SELECT e.ts, s.name FROM events e JOIN syms s ON e.kind = s.id", sources);
-    auto lowered = NScheduler::LowerPlanToGraph(plan, SharedTestTypes(), settings, nullptr, TestAnnotation());
-    // Only the shuffles of the stream, the left input, pass on their open batches early.
-    std::vector<std::pair<std::string, bool>> shuffles;
-    for (const auto& record : lowered.NodeSpecs) {
-        if (const auto* shuffle = record ? std::get_if<NScheduler::THashShuffleNode>(&record->Body) : nullptr) {
-            shuffles.emplace_back(record->DebugLabel, shuffle->StreamInput);
+    for (const bool filtered : {false, true}) {
+        const std::string sql = std::string("SELECT e.ts, s.name FROM events e JOIN syms s ON e.kind = s.id")
+            + (filtered ? " WHERE e.ts + 1 > 0" : "");
+        std::vector<TColumn> first;
+        std::vector<TColumn> second;
+        std::vector<TColumn> symbols;
+        TWaitingStream events({"ts", "kind"}, {
+            KeyValBatch(ts.data(), kinds.data(), 8, first),
+            KeyValBatch(ts.data() + 8, kinds.data() + 8, 8, second),
+        });
+        TMockSource syms({"id", "name"}, {KeyValBatch(ids.data(), names.data(), 4, symbols)});
+        const std::unordered_map<std::string, ITable*> sources{{"events", &events}, {"syms", &syms}};
+        const auto settings = MultiSettings();
+        auto plan = BuildSqlPlan(sql, sources);
+        auto lowered = NScheduler::LowerPlanToGraph(plan, SharedTestTypes(), settings, nullptr, TestAnnotation());
+        // Only the shuffles of the stream, the left input, pass on their open batches early.
+        std::vector<std::pair<std::string, bool>> shuffles;
+        for (const auto& record : lowered.NodeSpecs) {
+            if (const auto* shuffle = record ? std::get_if<NScheduler::THashShuffleNode>(&record->Body) : nullptr) {
+                shuffles.emplace_back(record->DebugLabel, shuffle->StreamInput);
+            }
         }
-    }
-    std::ranges::sort(shuffles);
-    EXPECT_EQ(shuffles, (std::vector<std::pair<std::string, bool>>{
-        {"join-left-repartition", true}, {"join-left-repartition", true}, {"join-right-repartition", false}}));
-    TCollectSink sink;
-    NScheduler::AttachSink(lowered, sink);
-    FinalizeKernels(lowered.Kernels, SharedTestTypes(), lowered.Annotation, settings.Kernel.Backend);
-    NScheduler::TThreadedScheduler scheduler(
-        Unwrap(lowered.Graph->Seal()), TestWorkerPool(), settings.Scheduler.WorkerCount);
-    ASSERT_TRUE(Succeeded(scheduler.Start()));
+        std::ranges::sort(shuffles);
+        EXPECT_EQ(shuffles, (std::vector<std::pair<std::string, bool>>{
+            {"join-left-repartition", true}, {"join-left-repartition", true}, {"join-right-repartition", false}}))
+            << sql;
+        const auto fused = std::ranges::any_of(lowered.Graph->Nodes(), [](const auto& node) {
+            return node->DebugKind != "source" && !ScanLaneLabel(*node).empty();
+        });
+        EXPECT_EQ(fused, filtered) << sql;
+        TCollectSink sink;
+        NScheduler::AttachSink(lowered, sink);
+        FinalizeKernels(lowered.Kernels, SharedTestTypes(), lowered.Annotation, settings.Kernel.Backend);
+        NScheduler::TThreadedScheduler scheduler(
+            Unwrap(lowered.Graph->Seal()), TestWorkerPool(), settings.Scheduler.WorkerCount);
+        ASSERT_TRUE(Succeeded(scheduler.Start()));
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (sink.Rows.load() < 16 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    EXPECT_EQ(sink.Rows.load(), 16u);
-
-    // The end wakes the scans that wait; the others ignore the wake.
-    events.Ended = true;
-    for (const auto& node : lowered.Graph->Nodes()) {
-        if (node->DebugKind == "source") {
-            scheduler.Schedule(node.get());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (sink.Rows.load() < 16 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        EXPECT_EQ(sink.Rows.load(), 16u) << sql;
+
+        // The end wakes the scans that wait, fused or not; the others ignore the wake.
+        events.Ended = true;
+        for (const auto& node : lowered.Graph->Nodes()) {
+            if (!ScanLaneLabel(*node).empty()) {
+                scheduler.Schedule(node.get());
+            }
+        }
+        EXPECT_TRUE(Succeeded(scheduler.Wait())) << sql;
+        EXPECT_EQ(sink.Rows.load(), 16u) << sql;
     }
-    EXPECT_TRUE(Succeeded(scheduler.Wait()));
-    EXPECT_EQ(sink.Rows.load(), 16u);
 }
 
 // One spool of `segments` segments that `references` references read; each

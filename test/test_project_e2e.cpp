@@ -67,6 +67,14 @@ TOperatorPtr ParseRel(const std::string& sexp, ITable& src)
     return root;
 }
 
+// The values of column `column` of the rows a filter hands on.
+template <class T>
+std::vector<T> Passed(const TRowSet& out, int64_t column)
+{
+    const auto* values = reinterpret_cast<const T*>(out.Columns[column].Data);
+    return std::vector<T>(values, values + out.RowCount);
+}
+
 std::unique_ptr<TTestRuntime> Plan(
     const std::string& sexp,
     ITable& src,
@@ -186,8 +194,8 @@ template <class TPlanned>
 std::vector<std::vector<int64_t>> RunStep(EPipelineStepKind kind, const TPlanned& planned, TRowSet batch)
 {
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    const auto kernel = compiler.CompilePipeline({{.Kind = kind, .Spec = &planned.Spec}}).Kernel;
-    return SelectedRows(NTest::ExecuteStageKernel(kernel, batch, NTest::StepWords(planned.Plan)));
+    const auto kernel = NTest::CompileStepKernel(compiler, kind, planned.Spec);
+    return SelectedRows(NTest::ExecuteStageKernel(kernel, batch, NTest::StepWords(kernel, planned.Plan)));
 }
 
 } // namespace
@@ -265,19 +273,20 @@ TEST(ProjectE2E, DictDecodeCopiesOnlyTheSelectedRows) {
 
     auto decode = PlanDictDecodeStage(
         TestTypes(), *static_cast<const NQumir::NAst::TStructType*>(rowType), TestAnnotation(), nullptr);
-    batch = NTest::ExecuteStageKernel(
-        NTest::CompileProjectKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}),
-            decode.Spec),
-        batch, NTest::StepWords(decode.Plan));
+    const auto kernel = NTest::CompileProjectKernel(
+        TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}), decode.Spec);
+    batch = NTest::ExecuteStageKernel(kernel, batch, NTest::StepWords(kernel, decode.Plan));
 
     ASSERT_EQ(batch.ColumnCount, 2);
+    ASSERT_EQ(batch.RowCount, 2);
     const auto& strings = batch.Columns[0];
     ASSERT_EQ(strings.OffsetWidth, 8);
     const auto* offsets = static_cast<const int64_t*>(strings.Offsets);
-    EXPECT_EQ((std::vector<int64_t>{offsets, offsets + 5}), (std::vector<int64_t>{0, 0, 3, 6, 6}));
+    EXPECT_EQ((std::vector<int64_t>{offsets, offsets + 3}), (std::vector<int64_t>{0, 3, 6}));
     EXPECT_EQ(std::string(strings.Data, 6), "abcabc");
-    EXPECT_EQ(batch.Selection, selection.data());
-    EXPECT_EQ(batch.Columns[1].Data, reinterpret_cast<char*>(keys.data()));
+    EXPECT_EQ(batch.Selection, nullptr);
+    const auto* kept = reinterpret_cast<const int64_t*>(batch.Columns[1].Data);
+    EXPECT_EQ((std::vector<int64_t>{kept, kept + 2}), (std::vector<int64_t>{8, 9}));
     Release(&batch);
 }
 
@@ -295,7 +304,7 @@ TEST(ProjectE2E, ProjectWithoutComputedColumnsRebuildsFromPlanData) {
         (std::vector<std::vector<int64_t>>{{10, 1}, {20, 3}, {30, 5}, {40, 2}}));
 }
 
-TEST(ProjectE2E, IdentZeroCopyPlusComputed) {
+TEST(ProjectE2E, IdentPlusComputed) {
     std::array<double, 3> x = {10.0, 20.0, 4.0};
     std::array<double, 3> z = {0.5, 0.25, 0.75};
     std::array<double, 3> w = {7.0, 8.0, 9.0}; // unused column -> pruned away
@@ -327,8 +336,6 @@ TEST(ProjectE2E, IdentZeroCopyPlusComputed) {
     ASSERT_EQ(out.RowCount, 3);
     const auto* keptX = reinterpret_cast<const double*>(out.Columns[0].Data);
     const auto* c = reinterpret_cast<const double*>(out.Columns[1].Data);
-    // kept_x is zero-copy: points into the input column.
-    EXPECT_EQ(out.Columns[0].Data, reinterpret_cast<const char*>(x.data()));
     for (int i = 0; i < 3; ++i) {
         EXPECT_DOUBLE_EQ(keptX[i], x[i]);
         EXPECT_DOUBLE_EQ(c[i], x[i] * (2.0 - z[i]));
@@ -776,10 +783,7 @@ TEST(FilterE2E, DecimalFilterAlignsIntegerLiteralScale) {
 
     TRowSet out{};
     ASSERT_TRUE(plan->Next(out));
-    ASSERT_NE(out.Selection, nullptr);
-    EXPECT_EQ(
-        std::vector<uint8_t>(out.Selection, out.Selection + out.RowCount),
-        (std::vector<uint8_t>{0, 0xff, 0xff}));
+    EXPECT_EQ(Passed<int64_t>(out, 0), (std::vector<int64_t>{1250, 2500}));
     Release(&out);
     EXPECT_FALSE(plan->Next(out));
 }
@@ -804,10 +808,7 @@ TEST(FilterE2E, NullableDecimalDivisionComparesWithFloatLiteral) {
 
     TRowSet out{};
     ASSERT_TRUE(plan->Next(out));
-    ASSERT_NE(out.Selection, nullptr);
-    EXPECT_EQ(
-        std::vector<uint8_t>(out.Selection, out.Selection + out.RowCount),
-        (std::vector<uint8_t>{0xff, 0, 0}));
+    EXPECT_EQ(Passed<int64_t>(out, 0), (std::vector<int64_t>{8}));
     Release(&out);
     EXPECT_FALSE(plan->Next(out));
 }
@@ -839,10 +840,7 @@ TEST(FilterE2E, DecimalAbsDivisionComparesWithFloatLiteral) {
 
     TRowSet out{};
     ASSERT_TRUE(plan->Next(out));
-    ASSERT_NE(out.Selection, nullptr);
-    EXPECT_EQ(
-        std::vector<uint8_t>(out.Selection, out.Selection + out.RowCount),
-        (std::vector<uint8_t>{0xff, 0, 0xff}));
+    EXPECT_EQ(Passed<int64_t>(out, 0), (std::vector<int64_t>{1000, 3000}));
     Release(&out);
     EXPECT_FALSE(plan->Next(out));
 }
@@ -877,10 +875,7 @@ TEST(FilterE2E, FloatAbsDivisionComparesWithFloatLiteral) {
 
     TRowSet out{};
     ASSERT_TRUE(plan->Next(out));
-    ASSERT_NE(out.Selection, nullptr);
-    EXPECT_EQ(
-        std::vector<uint8_t>(out.Selection, out.Selection + out.RowCount),
-        (std::vector<uint8_t>{0xff, 0, 0xff}));
+    EXPECT_EQ(Passed<double>(out, 0), (std::vector<double>{10.0, 30.0}));
     Release(&out);
     EXPECT_FALSE(plan->Next(out));
 }
@@ -919,10 +914,7 @@ TEST(FilterE2E, NullableFloatAbsDivisionComparesWithFloatLiteral) {
 
     TRowSet out{};
     ASSERT_TRUE(plan->Next(out));
-    ASSERT_NE(out.Selection, nullptr);
-    EXPECT_EQ(
-        std::vector<uint8_t>(out.Selection, out.Selection + out.RowCount),
-        (std::vector<uint8_t>{0xff, 0, 0xff, 0}));
+    EXPECT_EQ(Passed<double>(out, 0), (std::vector<double>{10.0, 30.0}));
     Release(&out);
     EXPECT_FALSE(plan->Next(out));
 }
@@ -1011,10 +1003,7 @@ TEST(FilterE2E, DecimalOutlierPredicateCombinesWithIntegerConjuncts) {
 
     TRowSet out{};
     ASSERT_TRUE(plan->Next(out));
-    ASSERT_NE(out.Selection, nullptr);
-    EXPECT_EQ(
-        std::vector<uint8_t>(out.Selection, out.Selection + out.RowCount),
-        (std::vector<uint8_t>{0, 0xff, 0xff, 0}));
+    EXPECT_EQ(Passed<int64_t>(out, 0), (std::vector<int64_t>{2000, 2000}));
     Release(&out);
     EXPECT_FALSE(plan->Next(out));
 }
@@ -1060,15 +1049,12 @@ TEST(FilterE2E, DecimalOutlierPredicateWithCaseNull) {
 
     TRowSet out{};
     ASSERT_TRUE(plan->Next(out));
-    ASSERT_NE(out.Selection, nullptr);
-    EXPECT_EQ(
-        std::vector<uint8_t>(out.Selection, out.Selection + out.RowCount),
-        (std::vector<uint8_t>{0, 0xff, 0xff, 0}));
+    EXPECT_EQ(Passed<int64_t>(out, 0), (std::vector<int64_t>{2000, 2000}));
     Release(&out);
     EXPECT_FALSE(plan->Next(out));
 }
 
-TEST(FilterE2E, PublishesSelectionFromUnaryStreamingShell) {
+TEST(FilterE2E, HandsOnTheRowsThatPassFromUnaryStreamingShell) {
     std::array<int64_t, 4> values = {0, 1, 2, 3};
     std::array<TColumn, 1> cols = {
         TColumn{.Data = reinterpret_cast<char*>(values.data())},
@@ -1080,10 +1066,7 @@ TEST(FilterE2E, PublishesSelectionFromUnaryStreamingShell) {
 
     TRowSet out{};
     ASSERT_TRUE(plan->Next(out));
-    ASSERT_NE(out.Selection, nullptr);
-    EXPECT_EQ(
-        std::vector<uint8_t>(out.Selection, out.Selection + out.RowCount),
-        (std::vector<uint8_t>{0, 0, 0xff, 0xff}));
+    EXPECT_EQ(Passed<int64_t>(out, 0), (std::vector<int64_t>{2, 3}));
     Release(&out);
     EXPECT_FALSE(plan->Next(out));
 }
@@ -1103,10 +1086,7 @@ TEST(FilterE2E, NormalizesBareNullIfBranchBeforeFilterKernel) {
 
     TRowSet out{};
     ASSERT_TRUE(plan->Next(out));
-    ASSERT_NE(out.Selection, nullptr);
-    EXPECT_EQ(
-        std::vector<uint8_t>(out.Selection, out.Selection + out.RowCount),
-        (std::vector<uint8_t>{0xff, 0, 0xff, 0}));
+    EXPECT_EQ(Passed<int64_t>(out, 0), (std::vector<int64_t>{1, 2}));
     Release(&out);
     EXPECT_FALSE(plan->Next(out));
 }
@@ -1141,20 +1121,8 @@ TEST(ProjectE2E, SchedulerRuntimeRunsUnaryPipeline) {
     TRowSet out{};
     ASSERT_TRUE(plan->Next(out));
     ASSERT_EQ(out.ColumnCount, 2);
-    ASSERT_EQ(out.RowCount, 4);
-    ASSERT_NE(out.Selection, nullptr);
-    EXPECT_EQ(
-        std::vector<uint8_t>(out.Selection, out.Selection + out.RowCount),
-        (std::vector<uint8_t>{0, 0, 0xff, 0xff}));
-    const auto* outValue = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
-    const auto* shifted = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
-    // The project computes only the rows the filter selects.
-    for (int i = 0; i < 4; ++i) {
-        EXPECT_EQ(outValue[i], values[i]);
-        if (out.Selection[i]) {
-            EXPECT_EQ(shifted[i], payload[i] + 100);
-        }
-    }
+    EXPECT_EQ(Passed<int64_t>(out, 0), (std::vector<int64_t>{2, 3}));
+    EXPECT_EQ(Passed<int64_t>(out, 1), (std::vector<int64_t>{112, 113}));
     Release(&out);
     EXPECT_FALSE(plan->Next(out));
 }

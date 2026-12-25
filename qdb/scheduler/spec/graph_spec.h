@@ -31,6 +31,7 @@ namespace NScheduler {
 class TCteConsumerState;
 class TCteSpool;
 class TScanMorselQueue;
+class TSourceTask;
 
 // Plain-data description of a task graph. Connections, nodes and edges are
 // referenced by their position, which is also the order they are built in.
@@ -159,8 +160,22 @@ struct TScanProbeSpec {
     }
 };
 
+// A pipeline (kernel/state/pipeline.oz) that a scan lane's task runs: it reads the lane's
+// batches a window at a time, so a window stays in cache from its decode to the sink.
+struct TScanPipelineSpec {
+    uint32_t Kernel = 0;
+    TPipelinePlan Plan;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.Kernel);
+        v(self.Plan);
+    }
+};
+
 // Path names the same file wherever the graph runs.
 struct TParquetScanNode {
+    // The rows of the scan, or of its Pipeline.
     TPortSpec Out;
     std::string Path;
     // File columns to read, sorted; nullopt reads all of them.
@@ -173,6 +188,7 @@ struct TParquetScanNode {
     std::vector<TDictionaryColumn> DictionaryColumns;
     // In plan order: the rows go on with the hashes of the last one.
     std::vector<TScanProbeSpec> Probes;
+    std::optional<TScanPipelineSpec> Pipeline;
 
     void Fields(this auto& self, auto& v)
     {
@@ -183,6 +199,7 @@ struct TParquetScanNode {
         v(self.Morsels);
         v(self.DictionaryColumns);
         v(self.Probes);
+        v(self.Pipeline);
     }
 };
 
@@ -848,9 +865,18 @@ void BindRuntimeFilterTask(
 // the morsel queue of its scan.
 void BindScanRuntimeFilters(const TParquetScanNode& node, const TNodeTaskContext& context);
 
+// The scan task MakeNodeTask built for `node`, held by `task`: the task itself, or the one
+// the kernel task of its fused pipeline owns.
+TSourceTask& ScanTask(const TParquetScanNode& node, TTaskNode& task);
+
 // Binds probe `index` of the scan task MakeNodeTask built for `node`, held by `task`.
 void BindScanProbe(
     const TParquetScanNode& node, size_t index, TTaskNode& task, const TNodeTaskContext& context);
+
+// The task of a scan lane that runs `pipeline`: its kernel task, which reads `scan`.
+std::unique_ptr<ITask> MakeScanPipelineTask(
+    const TScanPipelineSpec& pipeline, std::unique_ptr<TSourceTask> scan, TOutputPort output,
+    const TNodeTaskContext& context);
 
 // Builds an unsealed graph: node i has ExecutionSlot i. Remote source and sink
 // tasks, runtime filter and CTE sources and sinks among them, have empty code,

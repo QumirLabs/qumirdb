@@ -326,6 +326,18 @@ TTaskNode& TTaskGraph::AddOwnedNode(std::unique_ptr<ITask> task) {
     return AddNode(*ptr);
 }
 
+void TTaskGraph::WrapTask(
+    TTaskNode& node, const std::function<std::unique_ptr<ITask>(std::unique_ptr<ITask>)>& wrap)
+{
+    CheckMutable();
+    const auto owned = std::ranges::find(OwnedTasks_, node.Task, &std::unique_ptr<ITask>::get);
+    if (owned == OwnedTasks_.end()) {
+        throw std::logic_error("only a task the graph owns can be wrapped");
+    }
+    *owned = wrap(std::move(*owned));
+    node.Task = owned->get();
+}
+
 void TTaskGraph::MarkExternal(TTaskNode& node, uint64_t id) {
     CheckMutable();
     if (std::ranges::none_of(Nodes_, [&](const auto& owned) { return owned.get() == &node; })) {
@@ -345,6 +357,20 @@ IConnection& TTaskGraph::AddConnection(std::unique_ptr<IConnection> connection) 
     connection->SetId(OwnedConnections_.size());
     OwnedConnections_.push_back(std::move(connection));
     return *ptr;
+}
+
+void TTaskGraph::RemoveConnection(IConnection& connection) {
+    CheckMutable();
+    if (std::ranges::any_of(Edges_, [&](const auto& edge) { return edge->Connection == &connection; })) {
+        throw std::logic_error("a connection that an edge uses cannot be removed");
+    }
+    const auto owned = std::ranges::find(OwnedConnections_, &connection, &std::unique_ptr<IConnection>::get);
+    if (owned == OwnedConnections_.end()) {
+        throw std::logic_error("only a connection the graph owns can be removed");
+    }
+    for (auto it = OwnedConnections_.erase(owned); it != OwnedConnections_.end(); ++it) {
+        (*it)->SetId(static_cast<uint32_t>(it - OwnedConnections_.begin()));
+    }
 }
 
 TTaskEdge& TTaskGraph::AddEdge(

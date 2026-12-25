@@ -76,8 +76,11 @@ private:
             }
             StageNodes_[node->ExecStageId].push_back(node.get());
             if (i < Lowered_.NodeSpecs.size() && Lowered_.NodeSpecs[i]) {
-                if (const auto* pipeline = std::get_if<NScheduler::TPipelineNode>(&Lowered_.NodeSpecs[i]->Body)) {
+                const auto& body = Lowered_.NodeSpecs[i]->Body;
+                if (const auto* pipeline = std::get_if<NScheduler::TPipelineNode>(&body)) {
                     Pipelines_.emplace(node->ExecStageId, &pipeline->Plan);
+                } else if (const auto* scan = std::get_if<NScheduler::TParquetScanNode>(&body); scan && scan->Pipeline) {
+                    Pipelines_.emplace(node->ExecStageId, &scan->Pipeline->Plan);
                 }
             }
         }

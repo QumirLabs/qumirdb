@@ -196,6 +196,21 @@ TEST(SchedulerGraph, ExposesConnectionsAndExternals) {
     EXPECT_EQ(graph.Externals()[1].Node, &source);
 }
 
+TEST(SchedulerGraph, RemovesAnUnusedConnection) {
+    TNoopTask task;
+    TTaskGraph graph;
+    auto& source = graph.AddNode(task);
+    auto& sink = graph.AddNode(task);
+    auto& unused = graph.AddConnection(std::make_unique<TOneToOneConnection>());
+    auto& edge = graph.AddOwnedEdge(source, sink, std::make_unique<TOneToOneConnection>());
+    EXPECT_THROW(graph.RemoveConnection(*edge.Connection), std::logic_error);
+
+    graph.RemoveConnection(unused);
+    ASSERT_EQ(graph.Connections().size(), 1u);
+    EXPECT_EQ(graph.Connections()[0].get(), edge.Connection);
+    EXPECT_EQ(edge.Connection->Id(), 0u);
+}
+
 TEST(SchedulerGraph, RejectsEmptyGraph) {
     TTaskGraph graph;
     const std::string error = ErrorOf(graph.Seal());

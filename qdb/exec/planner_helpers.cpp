@@ -903,7 +903,7 @@ TProjectStagePlan PlanDictDecodeStage(
     return plan;
 }
 
-std::vector<int64_t> PipelineInputLayouts(const NQumir::NAst::TTypePtr& rowType)
+std::vector<int64_t> PipelineLayoutCodes(const NQumir::NAst::TTypePtr& rowType)
 {
     std::vector<int64_t> codes;
     for (const auto& layout : RowLayouts(rowType)) {

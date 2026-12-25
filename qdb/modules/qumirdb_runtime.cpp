@@ -1,4 +1,5 @@
 #include <qdb/modules/qumirdb_runtime.h>
+#include <qdb/io/io.h>
 #include <qdb/kernel/execution_context.h>
 #include <qdb/utils/regex.h>
 
@@ -239,6 +240,15 @@ int64_t qdb_row_errors_end(int64_t saved) {
 
 void qdb_kernel_fail(const char* message) {
     throw std::logic_error(message);
+}
+
+int64_t qdb_batch_windowed(const NQdb::TRowSet* batch) {
+    return batch->Destroy == NQdb::DestroyBatchWindows ? 1 : 0;
+}
+
+int64_t qdb_batch_window(NQdb::TRowSet* batch, int64_t start, int64_t rows, NQdb::TRowSet* view) {
+    auto& windows = *static_cast<NQdb::IBatchWindows*>(batch->Private);
+    return static_cast<int64_t>(windows.Window(static_cast<size_t>(start), static_cast<size_t>(rows), *view));
 }
 
 int64_t qdb_filter_string_compare(

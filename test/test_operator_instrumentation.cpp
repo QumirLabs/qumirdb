@@ -319,6 +319,8 @@ TEST(OperatorInstrumentation, ReportsFilterAggregateCardinalitiesInBothScheduler
         }
         EXPECT_EQ(groups, 10u);
         EXPECT_EQ(StageSum(instrumentation.str(), "source", "rows_out"), 100u);
+        // The scan lane runs in the filter's task and counts the rows it read.
+        EXPECT_EQ(StageSum(instrumentation.str(), "source", "task_rows_max"), 100u);
         EXPECT_EQ(StageSum(instrumentation.str(), "filter", "rows_out"), 90u);
         EXPECT_EQ(StageSum(instrumentation.str(), "aggregate", "groups"), 10u);
         EXPECT_EQ(StageSum(instrumentation.str(), "aggregate", "rows_in"), 90u);

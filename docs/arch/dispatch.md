@@ -9,7 +9,7 @@ and the JavaScript runtime in the browser, and both drive the same kernels.
 | Stage | Runs in | Host code |
 |---|---|---|
 | filter, project, aggregate (also partial and grouping sets), sort, window, every join | a stage kernel: `qdb/kernel/state/*.oz` with the query's functions in its slots | one driver for all of them: `TKernelTask` in C++, `KernelTask` in JavaScript |
-| source, sink | host | reads files, writes results |
+| source, sink | host | reads files, writes results; a scan lane that a pipeline reads one-to-one runs in the pipeline's task |
 | limit, merge of sorted streams, window routing, CTE spool, late materialization | host | a small task of its own |
 | hash shuffle, runtime filter | host, with a kernel for the work per row | routes batches; waits until a filter is complete |
 

@@ -88,6 +88,10 @@ bool IsFixedWidth(int32_t w) {
 
 namespace NQdb {
 
+void DestroyBatchWindows(TRowSet* batch) {
+    delete static_cast<IBatchWindows*>(batch->Private);
+}
+
 int64_t CompactRowSet(TRowSet& rowSet, std::span<const TValueLayout> layouts) {
     if (!rowSet.Selection) {
         return rowSet.RowCount;

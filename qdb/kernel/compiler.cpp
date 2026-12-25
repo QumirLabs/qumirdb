@@ -288,7 +288,11 @@ constexpr const char* CacheSchemaVersion = "v1";
 // and leaves its size in BloomWords.
 // sort_string_rowids sorts by 7-byte chunk keys, the first chunk first; the prefix pairs and their
 // merge tie-break go, and sr_sort_compare starts past the bytes known equal.
-constexpr const char* KernelLibVersion = "109";
+// A pipeline always runs in windows into an aggregate or the output, which packs the rows of a
+// batch; qumirdb.oz loses OwnedBuffers and qdb_rowset_from_view.
+// A pipeline reads the windows of a batch of the scan its task runs (qdb_batch_windowed,
+// qdb_batch_window); qdb_observe_step counts the scan as step -1.
+constexpr const char* KernelLibVersion = "111";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

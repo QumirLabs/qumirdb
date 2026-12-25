@@ -238,8 +238,8 @@ TProjectStagePlan PlanDictDecodeStage(
     const NKernel::TAnnotationContext& annotation,
     TRuntimeContext* runtimeContext);
 
-// The layout codes of the columns of a pipeline's input rows (TPipelinePlan).
-std::vector<int64_t> PipelineInputLayouts(const NQumir::NAst::TTypePtr& rowType);
+// The layout codes of the columns of rows a pipeline reads or hands on (TPipelinePlan).
+std::vector<int64_t> PipelineLayoutCodes(const NQumir::NAst::TTypePtr& rowType);
 
 // Compiles the sort kernel and returns the plan data the task binds it from.
 // topLimit makes it a top-sort that keeps that many rows.

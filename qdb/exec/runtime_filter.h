@@ -153,6 +153,10 @@ private:
 // Owned by a scheduler task, not a worker thread: tasks may migrate.
 // Policy and counters have one writer and are read after execution finishes.
 struct alignas(64) TRuntimeFilterProbeState {
+    // The pause policy counts rows in units of a scan batch, the 2^18 rows its constants were
+    // set in: a scan that probes a window at a time pauses as long as one that probes batches.
+    static constexpr uint64_t PolicyBatchRows = 1 << 18;
+
     uint64_t ProbeRows = 0;
     uint64_t RejectedRows = 0;
     uint64_t SkippedProbeRows = 0;
@@ -161,8 +165,7 @@ struct alignas(64) TRuntimeFilterProbeState {
     uint64_t SkippedRowGroups = 0;
     uint64_t SampleRows = 0;
     uint64_t SampleAccepted = 0;
-    size_t SampleBatches = 0;
-    size_t PauseBatches = 0;
+    uint64_t PauseRows = 0;
     size_t PauseMultiplier = 0;
 
     void RecordBloomBatch(size_t rows, size_t accepted);

@@ -17,6 +17,7 @@
 #include <chrono>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -118,6 +119,20 @@ inline std::unique_ptr<TTestRuntime> RunPlan(
     }
     return std::make_unique<TTestRuntime>(
         std::move(sink.RowSets), std::move(outputType));
+}
+
+// The label of the scan whose lane `node` reads, else empty: a source task's, or the head of the
+// label of a pipeline task that runs its scan first (FusedStages).
+inline std::string_view ScanLaneLabel(const NScheduler::TTaskNode& node)
+{
+    const std::string_view label = node.DebugLabel;
+    if (node.DebugKind == "source") {
+        return label;
+    }
+    if (!node.FusedStages.empty() && node.FusedStages.front().DebugKind == "source") {
+        return label.substr(0, label.find(" -> "));
+    }
+    return {};
 }
 
 } // namespace NQdb

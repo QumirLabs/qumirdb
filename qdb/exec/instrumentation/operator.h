@@ -38,6 +38,9 @@ struct TOperatorInstrumentation {
     // The rows each stage that runs before the task's own hands on
     // (TTaskNode::FusedStages).
     std::vector<TRowSetInstrumentation> Steps;
+    // The Steps index of a pipeline kernel's step 0: 1 when a scan runs before
+    // the steps, as step -1.
+    size_t FirstKernelStep = 0;
     uint64_t ExecutionCpuNanoseconds = 0;
     uint64_t Groups = 0;
     uint64_t HashCapacity = 0;

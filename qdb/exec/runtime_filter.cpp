@@ -427,7 +427,7 @@ ERuntimeFilterBatch TRuntimeFilter::NextBatch(const TRuntimeFilterProbeState& st
     if (!Ready() || Data_.Words.empty()) {
         return ERuntimeFilterBatch::Skip;
     }
-    return state.PauseBatches ? ERuntimeFilterBatch::Pause : ERuntimeFilterBatch::Probe;
+    return state.PauseRows ? ERuntimeFilterBatch::Pause : ERuntimeFilterBatch::Probe;
 }
 
 void TRuntimeFilter::CountBatch(TRuntimeFilterProbeState& state, size_t rows, ERuntimeFilterBatch batch) const {
@@ -436,7 +436,7 @@ void TRuntimeFilter::CountBatch(TRuntimeFilterProbeState& state, size_t rows, ER
         state.SkippedProbeRows += rows;
     }
     if (batch == ERuntimeFilterBatch::Pause) {
-        --state.PauseBatches;
+        state.PauseRows -= std::min<uint64_t>(rows, state.PauseRows);
         state.PausedProbeRows += rows;
     }
 }
@@ -464,19 +464,17 @@ size_t TRuntimeFilter::MayContainBatch(
 void TRuntimeFilterProbeState::RecordBloomBatch(size_t rows, size_t accepted) {
     SampleRows += rows;
     SampleAccepted += accepted;
-    ++SampleBatches;
-    if (SampleBatches < 6 || SampleRows < 32768) {
+    if (SampleRows < 6 * PolicyBatchRows) {
         return;
     }
     if (SampleAccepted * 2 >= SampleRows) {
         PauseMultiplier = std::min<size_t>(PauseMultiplier + 1, 16);
-        PauseBatches = PauseMultiplier * 4;
+        PauseRows = PauseMultiplier * 4 * PolicyBatchRows;
     } else {
         PauseMultiplier = 0;
     }
     SampleRows = 0;
     SampleAccepted = 0;
-    SampleBatches = 0;
 }
 
 std::span<const TRuntimeFilterKeyRange> TRuntimeFilter::KeyRanges() const {

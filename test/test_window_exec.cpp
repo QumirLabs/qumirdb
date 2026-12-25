@@ -882,18 +882,15 @@ TEST(WindowExec, Q47LikeCteConsumerAppliesDecimalOutlierFilter) {
     TRowSet result{};
     ASSERT_TRUE(runtime->Next(result));
     ASSERT_EQ(result.ColumnCount, 3);
-    ASSERT_EQ(result.RowCount, 4);
-    ASSERT_NE(result.Selection, nullptr);
-    EXPECT_EQ(
-        std::vector<uint8_t>(result.Selection, result.Selection + result.RowCount),
-        (std::vector<uint8_t>{0, 0xff, 0xff, 0}));
+    ASSERT_EQ(result.RowCount, 2);
+    EXPECT_EQ(result.Selection, nullptr);
 
     auto* outMonth = reinterpret_cast<int64_t*>(result.Columns[0].Data);
     auto* outSales = reinterpret_cast<int64_t*>(result.Columns[1].Data);
     auto* outAvg = reinterpret_cast<qdb_bin_int*>(result.Columns[2].Data);
-    const std::array<int64_t, 4> expectedMonth = {12, 1, 2, 1};
-    const std::array<int64_t, 4> expectedSales = {500, 1000, 3000, 5000};
-    const std::array<uint64_t, 4> expectedAvg = {5000000, 20000000, 20000000, 50000000};
+    const std::array<int64_t, 2> expectedMonth = {1, 2};
+    const std::array<int64_t, 2> expectedSales = {1000, 3000};
+    const std::array<uint64_t, 2> expectedAvg = {20000000, 20000000};
     for (int64_t row = 0; row < result.RowCount; ++row) {
         EXPECT_EQ(outMonth[row], expectedMonth[row]) << "row " << row;
         EXPECT_TRUE(IsValid(result.Columns[2], row)) << "row " << row;

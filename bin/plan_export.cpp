@@ -2242,13 +2242,13 @@ struct TExecPlanCodec {
     }
 
     // A pipeline (kernel/state/pipeline.oz): the steps of the Fused nodes before
-    // it and its own stage. The browser does not know its L2, so a sink runs in
+    // it and its own stage. The browser does not know its L2, so it runs in
     // fixed windows, and keeps every aggregate in the swiss table.
     void AddPipelineNode(const NQdb::TExecPlanNode& node)
     {
         auto plan = *node.Pipeline;
+        plan.WindowRows = NQdb::NScheduler::FallbackPipelineWindowRows;
         if (plan.Sink) {
-            plan.WindowRows = NQdb::NScheduler::FallbackPipelineWindowRows;
             plan.Sink->Table = {.InitialCapacity = EstimateAggregateInitialCapacity(
                 *static_cast<const NQdb::TAggregateOperator*>(node.Operator), 1)};
         }
@@ -2257,11 +2257,18 @@ struct TExecPlanCodec {
             *static_cast<const NQumir::NAst::TStructType*>(node.OutputType));
     }
 
+    // Whether the browser runs `node` in the kernel of a pipeline. It reads a scan in a task of
+    // its own, also one that runs in the tasks of its pipeline natively.
+    static bool InPipeline(const NQdb::TExecPlanNode& node)
+    {
+        return node.Fused && node.Kind != NQdb::EExecPlanNodeKind::Source;
+    }
+
     // The input of a pipeline: the input of its first step.
     NQdb::TExecPlanNodeId PipelineInput(const NQdb::TExecPlanNode& node) const
     {
         auto input = node.Inputs.at(0);
-        while (Plan.Nodes.at(input).Fused) {
+        while (InPipeline(Plan.Nodes.at(input))) {
             input = Plan.Nodes[input].Inputs.at(0);
         }
         return input;
@@ -2271,7 +2278,7 @@ struct TExecPlanCodec {
     std::string PipelineLabel(const NQdb::TExecPlanNode& node) const
     {
         std::string label = StepLabel(node);
-        for (const auto* step = &node; !step->Inputs.empty() && Plan.Nodes.at(step->Inputs[0]).Fused;) {
+        for (const auto* step = &node; !step->Inputs.empty() && InPipeline(Plan.Nodes.at(step->Inputs[0]));) {
             step = &Plan.Nodes[step->Inputs[0]];
             label = StepLabel(*step) + " -> " + label;
         }
@@ -2495,7 +2502,7 @@ struct TExecPlanCodec {
                 return UnsupportedExec(
                     "exec codec: typed plan node ids are not contiguous");
             }
-            if (node.Fused) {
+            if (InPipeline(node)) {
                 continue;
             }
             EncodeNode(node);
@@ -2504,7 +2511,7 @@ struct TExecPlanCodec {
             }
         }
         for (const auto& node : Plan.Nodes) {
-            if (node.Fused) {
+            if (InPipeline(node)) {
                 continue;
             }
             for (size_t input = 0; input < node.Inputs.size(); ++input) {

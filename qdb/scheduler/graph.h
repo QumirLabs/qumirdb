@@ -198,7 +198,12 @@ class TTaskGraph {
 public:
     TTaskNode& AddNode(ITask& task);
     TTaskNode& AddOwnedNode(std::unique_ptr<ITask> task);
+    // Gives the owned task of `node` to `wrap`; the node runs the task wrap returns instead.
+    void WrapTask(TTaskNode& node, const std::function<std::unique_ptr<ITask>(std::unique_ptr<ITask>)>& wrap);
     IConnection& AddConnection(std::unique_ptr<IConnection> connection);
+    // Drops `connection`, which no edge and no task port uses; the connections after it move
+    // down by one id.
+    void RemoveConnection(IConnection& connection);
 
     TTaskEdge& AddEdge(
         TTaskNode& src,
