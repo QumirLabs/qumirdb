@@ -51,10 +51,13 @@ struct TSourceCode {
     // any time, so Next must tolerate a call before the external wake.
     // FINISHED: no more data.
     using TNext = std::function<ETaskResult(void*, TRowSet&)>;
+    // Optional; gives the state's source the wake of its task.
+    using TBindWake = std::function<void(void*, TSourceWake)>;
 
-    explicit TSourceCode(TNext next);
+    explicit TSourceCode(TNext next, TBindWake bindWake = {});
 
     TNext Next;
+    TBindWake BindWake;
 };
 
 struct TUnaryCode {
@@ -230,6 +233,8 @@ public:
 
     // Only for a task built with empty code (a remote source), before it is scheduled.
     void BindCode(std::shared_ptr<const TSourceCode> code, std::shared_ptr<void> state);
+    // Before the task is scheduled; a no-op for code that cannot wait.
+    void BindWake(TSourceWake wake);
     const std::shared_ptr<const TSourceCode>& Code() const;
     TScanFilter* Filter() const;
 

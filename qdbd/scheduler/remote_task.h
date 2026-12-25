@@ -29,21 +29,21 @@ struct TRemoteSinkState;
 struct TRemoteSourceState;
 struct TRuntimeFilterSinkState;
 
-// Wakes the ComputeActor; carries the sink states that have rows in their outbox,
-// the source states that have consumed chunks to confirm and the runtime filter
-// sink states that have their partial. A state is queued at most once, so queues
-// sized by the number of states never fill up.
+// Wakes the ComputeActor with the sink, source and runtime filter sink states and the scans that
+// need it. A state or scan is queued at most once, so queues sized by their count never fill up.
 class TActorNotificationChannel {
 public:
     // The worker that queues a state sends `actor` the TNotify itself, through `runtime`, the
     // pool's Home(), whose Send takes any thread.
     TActorNotificationChannel(NNet::NActors::IActorRuntime& runtime, NNet::NActors::TActorId actor,
-        size_t sinks, size_t sources, size_t filterSinks = 0)
+        size_t sinks, size_t sources, size_t filterSinks = 0, size_t scans = 0)
         : Runtime(runtime)
         , Actor(actor)
         , SinkReady(std::max<size_t>(sinks, 2)) // 2 is the queue minimum
         , SourceReady(std::max<size_t>(sources, 2))
         , FilterSinkReady(std::max<size_t>(filterSinks, 2))
+        , ScanReady(std::max<size_t>(scans, 2))
+        , ScanQueued(scans)
     { }
 
     TMPSCQueue<TRemoteSinkState*>& SinkQueue() {
@@ -58,6 +58,10 @@ public:
         return FilterSinkReady;
     }
 
+    TMPSCQueue<size_t>& ScanQueue() {
+        return ScanReady;
+    }
+
     void Notify(TRemoteSinkState* state) {
         Push(SinkReady, state);
     }
@@ -70,6 +74,19 @@ public:
         Push(FilterSinkReady, state);
     }
 
+    // The source of the actor's scan `scan` got rows or their end while its task waited. The flag,
+    // not the wait, keeps a scan queued once: a one-off scheduler wake may run it meanwhile.
+    void NotifyScan(size_t scan) {
+        if (!ScanQueued[scan].exchange(true)) {
+            Push(ScanReady, scan);
+        }
+    }
+
+    // The actor's, before it schedules the scan: a wake after it queues the scan again.
+    void TakeScan(size_t scan) {
+        ScanQueued[scan].store(false);
+    }
+
     // The actor calls it before it drains the queues, so a push after the drain sends a new wakeup.
     void ReleaseWakeup() {
         WakeupInFlight.store(false, std::memory_order_release);
@@ -78,9 +95,9 @@ public:
     }
 
 private:
-    template <class TState>
-    void Push(TMPSCQueue<TState*>& queue, TState* state) {
-        [[maybe_unused]] const bool pushed = queue.TryPush(std::move(state));
+    template <class T>
+    void Push(TMPSCQueue<T>& queue, T value) {
+        [[maybe_unused]] const bool pushed = queue.TryPush(std::move(value));
         assert(pushed);
         if (ClaimWakeup()) {
             Runtime.Send<NRemote::TNotify>(Actor, Actor, NRemote::TNotify{});
@@ -100,6 +117,8 @@ private:
     TMPSCQueue<TRemoteSinkState*> SinkReady;
     TMPSCQueue<TRemoteSourceState*> SourceReady;
     TMPSCQueue<TRuntimeFilterSinkState*> FilterSinkReady;
+    TMPSCQueue<size_t> ScanReady;
+    std::vector<std::atomic<bool>> ScanQueued;
 };
 
 // Flow control of one remote stream, in serialized bytes of row sets. A sink

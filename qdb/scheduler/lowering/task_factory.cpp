@@ -13,7 +13,13 @@ std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode()
             const bool read = sourceState->Filter
                 ? sourceState->Source->NextFiltered(rowSet, *sourceState->Filter)
                 : sourceState->Source->Next(rowSet);
-            return read ? NScheduler::ETaskResult::OK : NScheduler::ETaskResult::FINISHED;
+            if (read) {
+                return NScheduler::ETaskResult::OK;
+            }
+            return sourceState->Source->Waiting() ? NScheduler::ETaskResult::WAITING : NScheduler::ETaskResult::FINISHED;
+        },
+        [](void* state, TSourceWake wake) {
+            static_cast<TSchedulerSourceState*>(state)->Source->BindWake(std::move(wake));
         });
 }
 

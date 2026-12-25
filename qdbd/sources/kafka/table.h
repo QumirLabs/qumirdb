@@ -2,6 +2,8 @@
 
 #include "source.h"
 
+#include <qdbd/actors/kafka/reader.h>
+
 #include <qdb/io/table.h>
 
 #include <qumir/error.h>
@@ -21,16 +23,18 @@ namespace NKafka {
 inline constexpr std::string_view KafkaTableExtension = ".kafka";
 
 // A topic as a table: the metadata of its ini file, which names the brokers, the topic, the
-// codec of the message values and the schema in [kafka]. Each scan has an input of its own.
+// codec of the message values and the schema in [kafka]. Its row groups are the partitions of
+// the topic, which the node's `reader` reads for the scans.
 class TKafkaTable final : public ITable {
 public:
     // Reads the table file at `path`; an error names the file and the key or column at fault.
-    static std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> Load(const std::string& path);
+    static std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> Load(
+        const std::string& path, std::shared_ptr<TKafkaReader> reader);
 
     const std::string& Brokers() const;
     const std::string& Topic() const;
 
-    // Fails, naming the table: nothing reads the topic yet.
+    // Connects to nothing: each partition of `rowGroups` is attached when the scan gets to it.
     std::unique_ptr<ISource> MakeSource(
         std::optional<std::vector<int>> rowGroups,
         std::optional<std::unordered_set<std::string>> restrictedColumns,
@@ -42,6 +46,8 @@ public:
     // open the table.
     const std::string& Path() const override;
     std::unique_ptr<IRowLookupSource> MakeLookupSource() const override;
+    bool IsStream() const override;
+    // One per partition, with unknown rows; asks the brokers for the partition count.
     std::vector<NScheduler::TScanRowGroup> PruneRowGroups(
         NQumir::NAst::TTypeFactory& types,
         const NQumir::NAst::TExprPtr& predicate,
@@ -56,13 +62,15 @@ private:
         std::string brokers,
         std::string topic,
         std::vector<TKafkaColumn> columns,
-        TRawCodec codec);
+        TRawCodec codec,
+        std::shared_ptr<TKafkaReader> reader);
 
     const std::string Path_;
     const std::string Brokers_;
     const std::string Topic_;
     const std::vector<TKafkaColumn> Columns_;
     const std::shared_ptr<const TRawCodec> Codec_;
+    const std::shared_ptr<TKafkaReader> Reader_;
 };
 
 } // namespace NKafka

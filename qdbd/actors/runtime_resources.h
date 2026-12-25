@@ -1,7 +1,9 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <memory>
+#include <string>
 
 #include <qdb/io/table.h>
 #include <qdb/scheduler/impl/worker_pool.h>
@@ -25,6 +27,8 @@ struct TRuntimeResources {
     // The Home() of the pool, whose Send takes any thread; the scheduler workers wake the
     // compute actors through it.
     NNet::NActors::IActorRuntime* Runtime = nullptr;
+    // The node's log, a line per call; empty logs nothing.
+    std::function<void(const std::string&)> Logger;
     // jit:perf: the kernel image links write perf jitdump records.
     bool PerfJit = false;
     // The threads of the compute actors' schedulers, kept between queries. Declared

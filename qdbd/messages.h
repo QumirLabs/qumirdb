@@ -287,6 +287,8 @@ struct TGraphBuilt {
     std::unique_ptr<NScheduler::TTaskGraph> Graph;
     NScheduler::TSealedTaskGraph Sealed;
     std::vector<TRemoteEndpoint> Endpoints;
+    // Their sources may wait for rows from outside: the actor binds their wakes.
+    std::vector<NScheduler::TTaskNode*> Scans;
     std::string Error;
 };
 

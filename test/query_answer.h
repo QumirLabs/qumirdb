@@ -1,0 +1,38 @@
+#pragma once
+
+#include <qdbd/messages.h>
+
+#include <coroio/actors/actor.hpp>
+
+#include <optional>
+#include <string>
+
+namespace NQdb {
+namespace NRemote {
+
+// The client's side of a query actor's answer: fetches and confirms each part, as the router
+// does, and gives the whole answer once its last part comes.
+class TAnswerParts {
+public:
+    std::optional<TExecuteQueryResponse> Take(const NNet::NActors::TBlob& blob,
+        const NNet::NActors::TActorContext::TPtr& ctx)
+    {
+        auto part = NNet::NActors::DeserializeNear<TExecuteQueryResponse>(blob);
+        if (part.More) {
+            Text_ += *part.Response;
+            ctx->Send<TFetchQueryResult>(ctx->Sender(), TFetchQueryResult{});
+            ctx->Send<TDataConfirm>(ctx->Sender(), TDataConfirm{.LastApplied = part.Seq});
+            return std::nullopt;
+        }
+        if (part.Response) {
+            part.Response = Text_ + *part.Response;
+        }
+        return part;
+    }
+
+private:
+    std::string Text_;
+};
+
+} // namespace NRemote
+} // namespace NQdb

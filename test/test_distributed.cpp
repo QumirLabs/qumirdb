@@ -1,5 +1,6 @@
 #include <qdbd/serialization.h>
 #include "mock_source.h"
+#include "query_answer.h"
 #include "test_types.h"
 #include "expected_result.h"
 #include "test_worker_pool.h"
@@ -3149,6 +3150,30 @@ TEST(DistributedScheduler, NotificationChannelHoldsEveryState) {
     EXPECT_FALSE(channel.SourceQueue().TryPop(source));
 }
 
+// The wakes of scans whose sources waited share one TNotify, as the other queues do; a scan is
+// queued once until the actor takes it.
+TEST(DistributedScheduler, NotificationChannelQueuesScanWakes) {
+    using namespace NQdb::NScheduler;
+    TNotifyCounter wakeups;
+    TActorNotificationChannel channel(wakeups, TNotifyCounter::Actor, 0, 0, 0, 2);
+    channel.NotifyScan(0);
+    channel.NotifyScan(1);
+    // Still queued: the second wake of scan 0 adds nothing.
+    channel.NotifyScan(0);
+    EXPECT_EQ(wakeups.Sends.load(), 1u);
+    size_t scan = 0;
+    EXPECT_TRUE(channel.ScanQueue().TryPop(scan));
+    EXPECT_EQ(scan, 0u);
+    channel.TakeScan(0);
+    EXPECT_TRUE(channel.ScanQueue().TryPop(scan));
+    EXPECT_EQ(scan, 1u);
+    EXPECT_FALSE(channel.ScanQueue().TryPop(scan));
+    // Taken: its next wake queues it again.
+    channel.NotifyScan(0);
+    EXPECT_TRUE(channel.ScanQueue().TryPop(scan));
+    EXPECT_EQ(scan, 0u);
+}
+
 TEST(DistributedScheduler, RemoteSourceConfirmsConsumedChunks) {
     using namespace NQdb::NScheduler;
     std::atomic<int> destroyed = 0;
@@ -4492,8 +4517,7 @@ TEST(DistributedScheduler, SplitsEachShuffleLaneIntoOneStreamPerFragment) {
 
 namespace {
 
-// Plays the client of a query actor: fetches and confirms each part of the answer, as
-// the router does, and keeps the whole answer once its last part comes.
+// Plays the client of a query actor and keeps the whole answer once its last part comes.
 class TAnswerProbe : public IActor {
 public:
     explicit TAnswerProbe(std::optional<TExecuteQueryResponse>& answer)
@@ -4502,24 +4526,18 @@ public:
 
     void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx) override {
         ASSERT_EQ(messageId, TExecuteQueryResponse::MessageId);
-        auto part = DeserializeNear<TExecuteQueryResponse>(blob);
-        if (part.More) {
-            Text_ += *part.Response;
-            ctx->Send<TFetchQueryResult>(ctx->Sender(), TFetchQueryResult{});
-            ctx->Send<TDataConfirm>(ctx->Sender(), TDataConfirm{.LastApplied = part.Seq});
+        auto answer = Parts_.Take(blob, ctx);
+        if (!answer) {
             return;
         }
-        if (part.Response) {
-            part.Response = Text_ + *part.Response;
-        }
         if (auto lock = ProbeWrite()) {
-            Answer_ = std::move(part);
+            Answer_ = std::move(answer);
         }
     }
 
 private:
     std::optional<TExecuteQueryResponse>& Answer_;
-    std::string Text_;
+    TAnswerParts Parts_;
 };
 
 const TPlanPassOptions WithoutRuntimeFilters{.EnableCbo = false, .EnableRuntimeFilters = false};
