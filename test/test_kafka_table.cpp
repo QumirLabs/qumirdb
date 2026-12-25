@@ -466,8 +466,12 @@ public:
         ASSERT_EQ(rd_kafka_flush(Producer_, 10000), RD_KAFKA_RESP_ERR_NO_ERROR);
     }
 
+    // The brokers answer as if `topic` were deleted (librdkafka 2.13, which CI uses, has no topic delete).
+    // The mock Fetch ignores the topic error, so failed fetches make the client refresh the metadata.
     void DeleteTopic(const std::string& topic) {
-        ASSERT_EQ(rd_kafka_mock_topic_delete(Cluster_, topic.c_str()), RD_KAFKA_RESP_ERR_NO_ERROR);
+        rd_kafka_mock_topic_set_error(Cluster_, topic.c_str(), RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART);
+        const std::vector errors(100, RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART);
+        rd_kafka_mock_push_request_errors_array(Cluster_, FetchRequest, errors.size(), errors.data());
     }
 
     // The next `count` requests with `apiKey` to each broker are answered after `delayMs`.
