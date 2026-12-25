@@ -91,20 +91,42 @@ std::expected<void, NQumir::TError> TThreadedScheduler::Wait() {
 
 std::optional<std::string> TThreadedScheduler::Failure() const {
     std::lock_guard lock(ErrorMutex_);
-    // Empty also for a moment after a failure, until its error is stored.
-    if (Error_.empty()) {
+    if (!Failed_.load(std::memory_order_relaxed)) {
         return std::nullopt;
     }
     return Error_;
 }
 
+void TThreadedScheduler::BindFailureNotifier(std::function<void()> notifier) {
+    FailureNotifier_ = std::move(notifier);
+}
+
 void TThreadedScheduler::Cancel() {
-    bool expected = false;
-    if (Failed_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    Fail("scheduler cancelled");
+}
+
+bool TThreadedScheduler::Fail(std::string error) {
+    bool first = false;
+    {
         std::lock_guard lock(ErrorMutex_);
-        Error_ = "scheduler cancelled";
+        if (!Failed_.load(std::memory_order_relaxed)) {
+            Error_ = std::move(error);
+            Failed_.store(true, std::memory_order_release);
+            first = true;
+        }
     }
     WorkAvailable_.release(static_cast<ptrdiff_t>(WorkerCount_));
+    return first;
+}
+
+void TThreadedScheduler::FailTask(std::string error) {
+    // An exception without a message still fails the run, so its error must not be empty.
+    if (error.empty()) {
+        error = "scheduler task failed with an exception without a message";
+    }
+    if (Fail(std::move(error)) && FailureNotifier_) {
+        FailureNotifier_();
+    }
 }
 
 void TThreadedScheduler::Schedule(TTaskNode* node) {
@@ -279,24 +301,10 @@ void TThreadedScheduler::Work() {
         try {
             result = ExecuteTask(*node, context);
         } catch (const std::exception& e) {
-            bool expected = false;
-            if (Failed_.compare_exchange_strong(
-                    expected, true, std::memory_order_acq_rel))
-            {
-                std::lock_guard lock(ErrorMutex_);
-                Error_ = e.what();
-            }
-            WorkAvailable_.release(static_cast<ptrdiff_t>(WorkerCount_));
+            FailTask(e.what());
             return;
         } catch (...) {
-            bool expected = false;
-            if (Failed_.compare_exchange_strong(
-                    expected, true, std::memory_order_acq_rel))
-            {
-                std::lock_guard lock(ErrorMutex_);
-                Error_ = "scheduler task failed with an unknown exception";
-            }
-            WorkAvailable_.release(static_cast<ptrdiff_t>(WorkerCount_));
+            FailTask("scheduler task failed with an unknown exception");
             return;
         }
         Executed_.fetch_add(1, std::memory_order_relaxed);

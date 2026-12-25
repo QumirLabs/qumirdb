@@ -4929,6 +4929,8 @@ struct TQueryCluster {
     std::vector<std::shared_ptr<NQdb::NScheduler::TGraphCleaner>> Cleaners;
     // Of the leader and the follower.
     std::vector<std::shared_ptr<TRuntimeResources>> Resources;
+    // Opens the tables that the compute actors scan; null opens each path as a Parquet file.
+    TTableResolver TableResolver;
 
     TQueryCluster() {
         using namespace NQdb::NScheduler;
@@ -4944,6 +4946,7 @@ struct TQueryCluster {
             resources->Scheduler = Settings.Scheduler;
             resources->Transport = Settings.Transport;
             resources->GraphCleaner = Cleaners.back();
+            resources->TableResolver = TableResolver;
             Cluster.Attach(*resources, *system);
             Resources.push_back(resources);
             system->RegisterWellKnown(
@@ -5775,6 +5778,48 @@ TEST(DistributedScheduler, QueryActorAnswersAnErrorThrownWhileItCompiles) {
     ASSERT_TRUE(answer);
     ASSERT_TRUE(answer->Response) << answer->Response.error().ToString();
     EXPECT_EQ(*answer->Response, RunLocally(next, cluster.Settings));
+}
+
+// A task that throws on a compute node ends the query with its error instead of a hang.
+TEST(DistributedScheduler, QueryActorAnswersAnErrorThrownByATask) {
+    TQueryCluster cluster;
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TDecimalsCompiler compiler;
+    std::vector<std::string> log;
+    // d15 holds values far beyond 99.99, so the cast throws while the scans run.
+    const auto failed = cluster.Run(compiler, "SELECT CAST(d15 AS DECIMAL(4,2)) AS c FROM t", std::nullopt, log);
+    ASSERT_TRUE(failed);
+    ASSERT_FALSE(failed->Response);
+    EXPECT_NE(failed->Response.error().ToString().find("value does not fit DECIMAL precision 4"), std::string::npos)
+        << failed->Response.error().ToString();
+}
+
+namespace {
+
+// A table whose scans throw an exception without a message.
+struct TSilentlyFailingTable final : TMockSource {
+    bool Next(TRowSet&) override {
+        throw std::runtime_error("");
+    }
+};
+
+} // namespace
+
+// The scheduler gives a task's exception without a message a text of its own, so it still fails the query.
+TEST(DistributedScheduler, QueryActorAnswersAnErrorWithoutAMessageThrownByATask) {
+    TQueryCluster cluster;
+    const auto table = std::make_shared<TSilentlyFailingTable>();
+    cluster.TableResolver = [table](const std::string&) {
+        return table;
+    };
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TDecimalsCompiler compiler;
+    std::vector<std::string> log;
+    const auto failed = cluster.Run(compiler, "SELECT id FROM t", std::nullopt, log);
+    ASSERT_TRUE(failed);
+    ASSERT_FALSE(failed->Response);
+    EXPECT_NE(failed->Response.error().ToString().find("scheduler task failed with an exception without a message"),
+        std::string::npos) << failed->Response.error().ToString();
 }
 
 // The plan of an answered query is freed on the compile thread, not with the actor.
