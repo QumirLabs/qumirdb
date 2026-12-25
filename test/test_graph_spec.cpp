@@ -519,6 +519,7 @@ TEST(GraphSpec, JoinAndJoinHashShuffleRecordsRoundTrip)
         .Out = {{1, 2}},
         .Hash = TJoinHashPlanData{.Kernel = 5, .Entry = 1, .KeyColumns = {1, 0}},
         .InputLayouts = {{.Width = 4}},
+        .StreamInput = true,
     }));
     spec.Nodes.push_back(Node("join", "join inner", THashJoinNode{
         .Left = {1, 0},
@@ -565,6 +566,7 @@ TEST(GraphSpec, JoinAndJoinHashShuffleRecordsRoundTrip)
     EXPECT_EQ(hash.KeyColumns, (std::vector<int64_t>{1, 0}));
     ASSERT_EQ(shuffle.InputLayouts.size(), 1u);
     EXPECT_EQ(shuffle.InputLayouts[0].Width, 4);
+    EXPECT_TRUE(shuffle.StreamInput);
 
     const auto& hashJoin = std::get<THashJoinNode>(back.Nodes[1].Body);
     EXPECT_EQ(hashJoin.Left.Connection, 1u);

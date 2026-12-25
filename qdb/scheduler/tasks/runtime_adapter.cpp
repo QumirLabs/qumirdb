@@ -1286,16 +1286,17 @@ ETaskResult THashShuffleTask::Execute() {
     TRowSet rowSet{};
     auto fetch = InputFinished_ ? EFetchResult::FINISHED : Input_.Fetch(rowSet);
     if (fetch == EFetchResult::NO_DATA) {
-        return ETaskResult::NEED_DATA;
+        if (!Code_->StreamInput) {
+            return ETaskResult::NEED_DATA;
+        }
+        // The OK of PushPending wakes the consumers; NEED_DATA would not.
+        EmitOpenOutputs();
+        return Pending_.empty() ? ETaskResult::NEED_DATA : PushPending();
     }
     if (fetch == EFetchResult::FINISHED) {
         if (!InputFinished_) {
             InputFinished_ = true;
-            // A tail would keep the slack of its buffers in a consumer that
-            // retains its input.
-            for (size_t dst = 0; dst < Open_.size(); ++dst) {
-                EmitOutput(dst, /*shrink=*/true);
-            }
+            EmitOpenOutputs();
         }
         auto result = PushPending();
         if (result != ETaskResult::OK) {
@@ -1668,6 +1669,13 @@ void THashShuffleTask::EmitOutput(size_t dst, bool shrink) {
         },
     });
     open = {};
+}
+
+// A tail would keep the slack of its buffers in a consumer that retains its input.
+void THashShuffleTask::EmitOpenOutputs() {
+    for (size_t dst = 0; dst < Open_.size(); ++dst) {
+        EmitOutput(dst, /*shrink=*/true);
+    }
 }
 
 void THashShuffleTask::ScatterViews(const std::shared_ptr<TRowSet>& input) {

@@ -109,6 +109,8 @@ struct THashShuffleCode {
     size_t TargetOutputBatchBytes = 0;
     // Reuse hashes produced by a preceding runtime-filter task for this key.
     bool UseInputHash = false;
+    // A stream may never end or fill a batch: the open rowsets go on whenever it has no data.
+    bool StreamInput = false;
     // Partition p = hash mod Routes.size() goes to output Routes[p]; without
     // Routes, partition p = hash mod outputs goes to output p.
     std::vector<uint32_t> Routes;
@@ -565,6 +567,7 @@ private:
     void AppendRows(size_t dst, const TRowSet& input, std::span<const int32_t> rows,
         const uint64_t* hashes);
     void EmitOutput(size_t dst, bool shrink = false);
+    void EmitOpenOutputs();
     ETaskResult PushPending();
     void ClearPending();
     void ObserveInstrumentation();

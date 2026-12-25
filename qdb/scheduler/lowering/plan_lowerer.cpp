@@ -3452,6 +3452,10 @@ private:
         const std::array<size_t, 2> lanes{leftLanes, rightLanes};
         // Whether a side's shuffle may reuse the join hashes on its input.
         std::array<bool, 2> reuseInputHash{};
+        // A stream is never built, so it is the side opposite a stream join's build side.
+        const auto streamBuild = StreamJoinBuildSide(join);
+        const std::array<bool, 2> streamInput{
+            streamBuild == EJoinFilterSide::Right, streamBuild == EJoinFilterSide::Left};
         // The probe side is lowered, so its consumers know their scans.
         const bool keyRanges = join.RuntimeFilter() && HasFilterScans(join.RuntimeFilter()->Id);
         std::optional<TJoinHashKernels> hashKernels;
@@ -3563,13 +3567,13 @@ private:
                 // shuffles here hashes its key three times (permuted keys or another key type).
                 kernelSpec.HasPrecomputedHash[side] = joinHashAlike;
                 shuffles[side] = BuildRepartitionExchange(*outs[side], *pipes[side], lanes[side], joinParts,
-                    hash, labels[side], reuseInputHash[side] && joinHashAlike);
+                    hash, labels[side], reuseInputHash[side] && joinHashAlike, streamInput[side]);
             }
         } else {
             kernelSpec.HasPrecomputedHash = {true, true};
             for (size_t side = 0; side < 2; ++side) {
                 shuffles[side] = BuildRepartitionExchange(*outs[side], *pipes[side], lanes[side], joinParts,
-                    joinHash(side), labels[side], reuseInputHash[side]);
+                    joinHash(side), labels[side], reuseInputHash[side], streamInput[side]);
             }
         }
         const auto joinNode = compileJoin();
@@ -3890,7 +3894,8 @@ private:
         size_t partitions,
         NScheduler::THashShuffleNode::THash hash,
         const std::string& label,
-        bool useInputHash = false)
+        bool useInputHash = false,
+        bool streamInput = false)
     {
         TRepartitionExchange side;
         const auto layouts = RowLayouts(input.OutputType);
@@ -3921,6 +3926,7 @@ private:
                     .MaxOutputBatchRows = Settings_.HashShuffle.MaxOutputBatchRows,
                     .TargetOutputBatchBytes = Settings_.HashShuffle.TargetOutputBatchBytes,
                     .UseInputHash = useInputHash,
+                    .StreamInput = streamInput,
                 },
             };
             auto& node = AddNode(std::move(record));
