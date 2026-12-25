@@ -344,7 +344,7 @@ TOperatorPtr ApplyLateMaterialization(
     chain->Source->EnableRowId(types);
     const std::string qualifiedLocator = chain->Source->RowIdColumn();
     narrowProjections.push_back({
-        .Name = std::string(InternalRowIdColumnName),
+        .Name = InternalRowIdColumnName,
         .Expression = NQumir::MakeIntrusive<TIdentExpr>(
             NQumir::TLocation{}, qualifiedLocator),
     });
@@ -383,7 +383,7 @@ TOperatorPtr ApplyLateMaterialization(
     }
     return NQumir::MakeIntrusive<TLateMaterializeOperator>(
         types, std::move(bounded),
-        std::string(InternalRowIdColumnName),
+        InternalRowIdColumnName,
         std::move(*columns));
 }
 

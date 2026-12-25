@@ -1,8 +1,8 @@
 project (k, k2)
-└─ join inner [__join_key_0__ = __join_key_1__] build=left
-   ├─ project (sa.k, __join_key_0__)
-   │  └─ project (sa.k, __join_expr_0__)
+└─ join inner [$join_key_0 = $join_key_1] build=left
+   ├─ project (sa.k, $join_key_0)
+   │  └─ project (sa.k, $join_expr_0)
    │     └─ source sa AS sa
-   └─ project (sb.k, __join_key_1__)
-      └─ project (sb.k, __join_expr_1__)
+   └─ project (sb.k, $join_key_1)
+      └─ project (sb.k, $join_expr_1)
          └─ source sb AS sb

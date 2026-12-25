@@ -85,9 +85,9 @@ SELECT t.a FROM t WHERE t.a IN (SELECT u.a FROM u);
 ```
 after (===== initial =====)
 project (a)
-└─ join left_semi residual (== |t.a| __qdb_in__a)
+└─ join left_semi residual (== |t.a| $in_a)
    ├─ source t.parquet
-   └─ project (__qdb_in__a)
+   └─ project ($in_a)
       └─ source u.parquet
 ```
 

@@ -1,5 +1,5 @@
 project (k)
-└─ join left_semi [sa.s = __join_expr_0__] build=left
+└─ join left_semi [sa.s = $join_expr_0] build=left
    ├─ source sa AS sa
-   └─ project (__join_expr_0__)
+   └─ project ($join_expr_0)
       └─ source sb AS sb

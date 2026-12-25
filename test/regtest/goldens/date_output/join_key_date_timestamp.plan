@@ -1,6 +1,6 @@
 project (id, uid)
-└─ join inner [t.d = __join_key_0__] build=right
+└─ join inner [t.d = $join_key_0] build=right
    ├─ source date_values AS t
-   └─ project (u.id, __join_key_0__)
-      └─ project (u.id, __join_expr_0__)
+   └─ project (u.id, $join_key_0)
+      └─ project (u.id, $join_expr_0)
          └─ source date_values AS u

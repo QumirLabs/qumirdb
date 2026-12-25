@@ -13,6 +13,7 @@
 #include <string_view>
 
 #include <qdb/io/schema.h>
+#include <qdb/plan/internal_names.h>
 #include <qdb/plan/ops/stats.h>
 
 #include <qumir/error.h>
@@ -189,7 +190,7 @@ public:
         TRowSet& output) const = 0;
 };
 
-inline constexpr std::string_view InternalRowIdColumnName = "__row_id__";
+inline const std::string InternalRowIdColumnName = InternalName("row_id");
 
 // Conservative byte estimates used by the logical late-materialization rule.
 // Sources that cannot provide stable physical row locators simply do not

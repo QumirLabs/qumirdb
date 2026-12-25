@@ -410,7 +410,7 @@ std::expected<NAst::TExprPtr, TError> BuildGroupingValue(
         auto condition = NQumir::MakeIntrusive<NAst::TBinaryExpr>(
             expr->Location,
             NAst::TOperator("=="),
-            Ident(expr->Location, "__grouping_id__"),
+            Ident(expr->Location, TAggregateOperator::GroupingIdColumn),
             I32Literal(types, expr->Location, static_cast<int32_t>(setId)));
         result = NQumir::MakeIntrusive<NAst::TIfExpr>(
             expr->Location,

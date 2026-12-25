@@ -1,6 +1,7 @@
 #include <qdb/plan/plan_print.h>
 
 #include <qdb/exec/planner_helpers.h>
+#include <qdb/plan/internal_names.h>
 #include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/ops/cte_ref.h>
 #include <qdb/plan/ops/filter.h>
@@ -16,16 +17,40 @@
 #include <iomanip>
 #include <ostream>
 #include <sstream>
+#include <unordered_map>
 
 namespace NQdb {
+
+namespace {
+
+void CollectPrintableNames(
+    const NQumir::NAst::TExprPtr& expr,
+    std::unordered_map<const NQumir::NAst::TExpr*, std::string>& names)
+{
+    if (auto ident = NQumir::NAst::TMaybeNode<NQumir::NAst::TIdentExpr>(expr)) {
+        if (ident.Cast()->Name.contains(InternalNameMarker)) {
+            names.emplace(expr.Get(), PrintableName(ident.Cast()->Name));
+        }
+    }
+    for (const auto& child : expr->Children()) {
+        if (child) {
+            CollectPrintableNames(child, names);
+        }
+    }
+}
+
+} // namespace
 
 std::string ExprLine(const NQumir::NAst::TExprPtr& expr) {
     if (!expr) {
         return "";
     }
+    std::unordered_map<const NQumir::NAst::TExpr*, std::string> names;
+    CollectPrintableNames(expr, names);
     return NQumir::NAst::NCore::PrintAst(
         expr,
-        NQumir::NAst::NCore::TPrintOptions{.Pretty = false, .ShortNamedTypes = PlanNamedTypes()});
+        NQumir::NAst::NCore::TPrintOptions{
+            .Pretty = false, .ShortNamedTypes = PlanNamedTypes(), .Names = &names});
 }
 
 std::string JoinPlanLabel(
@@ -35,8 +60,8 @@ std::string JoinPlanLabel(
     std::string label = "join " + std::string(JoinTypeName(join.JoinType()));
     const auto& keys = join.Keys();
     for (size_t i = 0; i < keys.size(); ++i) {
-        label += (i ? ", " : " [") + keys[i].Left
-            + (keys[i].NullsEqual ? " IS NOT DISTINCT FROM " : " = ") + keys[i].Right;
+        label += (i ? ", " : " [") + PrintableName(keys[i].Left)
+            + (keys[i].NullsEqual ? " IS NOT DISTINCT FROM " : " = ") + PrintableName(keys[i].Right);
     }
     if (!keys.empty()) {
         label += "]";
@@ -59,14 +84,14 @@ std::string AggregatePlanLabel(const TAggregateOperator& aggregate) {
     std::string label = "aggregate";
     const auto& keys = aggregate.GroupKeys();
     for (size_t i = 0; i < keys.size(); ++i) {
-        label += (i ? ", " : " keys=[") + keys[i];
+        label += (i ? ", " : " keys=[") + PrintableName(keys[i]);
     }
     if (!keys.empty()) {
         label += "]";
     }
     const auto& aggs = aggregate.Aggs();
     for (size_t i = 0; i < aggs.size(); ++i) {
-        label += (i ? ", " : " aggs=[") + aggs[i].Name + "=" + aggs[i].Func;
+        label += (i ? ", " : " aggs=[") + PrintableName(aggs[i].Name) + "=" + aggs[i].Func;
     }
     if (!aggs.empty()) {
         label += "]";
@@ -108,7 +133,7 @@ std::string FormatEstimate(double value) {
 }
 
 std::string SortKeyLabel(const TSortKey& key) {
-    std::string label = key.Column;
+    std::string label = PrintableName(key.Column);
     label += " " + std::string(SortDirectionName(key.Direction));
     if (key.Nulls != ESortNulls::Default) {
         label += " " + std::string(SortNullsName(key.Nulls));
@@ -142,7 +167,7 @@ std::string WindowPlanLabel(const TWindowOperator& window) {
         : "window";
     const auto& parts = window.PartitionKeys();
     for (size_t i = 0; i < parts.size(); ++i) {
-        label += (i ? ", " : " partition=[") + parts[i];
+        label += (i ? ", " : " partition=[") + PrintableName(parts[i]);
     }
     if (!parts.empty()) {
         label += "]";
@@ -156,7 +181,7 @@ std::string WindowPlanLabel(const TWindowOperator& window) {
     }
     const auto& funcs = window.Functions();
     for (size_t i = 0; i < funcs.size(); ++i) {
-        label += (i ? ", " : " fns=[") + funcs[i].Name + "=" + funcs[i].Func;
+        label += (i ? ", " : " fns=[") + PrintableName(funcs[i].Name) + "=" + funcs[i].Func;
     }
     if (!funcs.empty()) {
         label += "]";
@@ -183,7 +208,7 @@ std::string PlanLabel(const TOperatorPtr& op, std::optional<NScheduler::EJoinTab
         std::string label = "project (";
         const auto& specs = project.Cast()->Projections();
         for (size_t i = 0; i < specs.size(); ++i) {
-            label += (i ? ", " : "") + specs[i].Name;
+            label += (i ? ", " : "") + PrintableName(specs[i].Name);
         }
         return label + ")";
     }
@@ -235,7 +260,7 @@ void PrintPlanTree(
             if (i) {
                 out << ", ";
             }
-            out << use.ProbeKeys[i];
+            out << PrintableName(use.ProbeKeys[i]);
         }
         out << ']';
     }

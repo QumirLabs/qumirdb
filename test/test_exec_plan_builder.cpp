@@ -1788,7 +1788,7 @@ void ExpectGroupingSetsFromSpec(const std::string& groupBy, size_t groups)
         sql, MultiSettings(), false, [](const NScheduler::TGraphSpec& spec) {
             EXPECT_EQ(CountNodes<NScheduler::TGroupingSetsAggregateNode>(spec), 4u);
             EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 4u);
-            // The combines, by __grouping_id__ and the keys.
+            // The combines, by the grouping id and the keys.
             EXPECT_EQ(CountAggregates(spec), 2u);
         });
     EXPECT_EQ(cascade.size(), 1u + groups) << groupBy;

@@ -1,12 +1,12 @@
 project (id, max_c)
-└─ join left [t.id = __corr_1_0__] build=left
-   ├─ filter (|| (! (call qdb_is_null __in_mark_0__)) (> |t.b| 35))
-   │  └─ join left [t.a = __in_mark_0__] build=right
+└─ join left [t.id = $corr_1_0] build=left
+   ├─ filter (|| (! (call qdb_is_null $in_mark_0)) (> |t.b| 35))
+   │  └─ join left [t.a = $in_mark_0] build=right
    │     ├─ source t AS t
-   │     └─ project (__in_mark_0__)
-   │        └─ aggregate keys=[__in_mark_0__]
-   │           └─ project (__in_mark_0__)
+   │     └─ project ($in_mark_0)
+   │        └─ aggregate keys=[$in_mark_0]
+   │           └─ project ($in_mark_0)
    │              └─ source s AS s
-   └─ project (__corr_1_0__, __scalar_1__)
+   └─ project ($corr_1_0, $scalar_1)
       └─ aggregate keys=[s_1.id] aggs=[max_0=max]
          └─ source s AS s_1

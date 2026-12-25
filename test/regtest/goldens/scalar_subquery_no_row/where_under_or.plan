@@ -1,7 +1,7 @@
 project (id)
-└─ filter (|| (== |t.id| 3) (< |t.id| __scalar_0__))
+└─ filter (|| (== |t.id| 3) (< |t.id| $scalar_0))
    └─ join left
       ├─ source t AS t
-      └─ project (__scalar_0__)
+      └─ project ($scalar_0)
          └─ filter (> |u.x| 100)
             └─ source u AS u row-groups (> |u.x| 100)

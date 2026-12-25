@@ -1,8 +1,8 @@
 sort [id asc]
 └─ project (id)
    └─ project (t.id)
-      └─ join left_semi [t.id = s.k, __join_expr_0__ = __join_expr_1__] build=left
-         ├─ project (t.id, __join_expr_0__)
+      └─ join left_semi [t.id = s.k, $join_expr_0 = $join_expr_1] build=left
+         ├─ project (t.id, $join_expr_0)
          │  └─ source t AS t
-         └─ project (s.k, __join_expr_1__)
+         └─ project (s.k, $join_expr_1)
             └─ source s AS s

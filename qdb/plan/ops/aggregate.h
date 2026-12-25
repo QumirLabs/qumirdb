@@ -1,5 +1,6 @@
 #pragma once
 
+#include <qdb/plan/internal_names.h>
 #include <qdb/plan/ops/operator.h>
 
 #include <qumir/error.h>
@@ -21,6 +22,8 @@ struct TAggregateSpec {
 class TAggregateOperator : public IOperator {
 public:
     static constexpr const char* OpId = "aggregate";
+    // The leading key of a grouping-sets aggregate: the index of the row's set.
+    static inline const std::string GroupingIdColumn = InternalName("grouping_id");
 
     TAggregateOperator(NQumir::NAst::TTypeFactory& types, TOperatorPtr input, std::vector<std::string> groupKeys,
         std::vector<TAggregateSpec> aggs, bool global = false);
@@ -43,7 +46,7 @@ public:
     // Ids of the groups that exist over an empty input: the global aggregate's one
     // group (id 0, it has no key), or the sets of GroupingSets() that group by no key
     // (ROLLUP's and CUBE's grand total), identified by their index, which is the
-    // `__grouping_id__` the executor feeds. Their aggregates are NULL (COUNT 0) there.
+    // GroupingIdColumn the executor feeds. Their aggregates are NULL (COUNT 0) there.
     std::vector<int64_t> EmptyInputGroups() const;
     const std::vector<TAggregateSpec>& Aggs() const { return Aggs_; }
     std::vector<TAggregateSpec>& MutableAggs() { return Aggs_; }

@@ -1,6 +1,6 @@
 project (value)
-└─ join inner [__corr_0_0__ = t.key] build=left residual (> |t.value| __scalar_0__)
-   ├─ project (__corr_0_0__, __scalar_0__)
+└─ join inner [$corr_0_0 = t.key] build=left residual (> |t.value| $scalar_0)
+   ├─ project ($corr_0_0, $scalar_0)
    │  └─ aggregate keys=[u.key] aggs=[min_0=min]
    │     └─ filter (! (call qdb_is_null |u.key|))
    │        └─ source u AS u row-groups (! (call qdb_is_null |u.key|))

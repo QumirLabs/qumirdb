@@ -4,6 +4,7 @@
 #include "sql_plan.h"
 
 #include <qdb/plan/build.h>
+#include <qdb/plan/internal_names.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/window.h>
@@ -244,7 +245,7 @@ TEST(WindowPlan, HavingScalarSubqueryIgnoresFunctionCalleeForCorrelation) {
         scalarJoin->OutputColumns());
     ASSERT_NE(output, nullptr);
     EXPECT_TRUE(std::ranges::any_of(output->Fields, [](const auto& field) {
-        return field.first == "__scalar_0__";
+        return field.first == InternalName("scalar_0");
     }));
 }
 

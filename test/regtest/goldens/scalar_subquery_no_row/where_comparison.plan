@@ -1,6 +1,6 @@
 project (id)
-└─ join inner residual (< |t.id| __scalar_0__)
+└─ join inner residual (< |t.id| $scalar_0)
    ├─ source t AS t
-   └─ project (__scalar_0__)
+   └─ project ($scalar_0)
       └─ filter (> |u.x| 100)
          └─ source u AS u row-groups (> |u.x| 100)

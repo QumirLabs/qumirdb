@@ -2,9 +2,9 @@ project (g, c)
 └─ filter (> sum_0 30)
    └─ aggregate keys=[gb_0] aggs=[count_0=count, sum_0=sum]
       └─ project (gb_0, arg_0)
-         └─ join left [t.a = __in_mark_0__] build=right
+         └─ join left [t.a = $in_mark_0] build=right
             ├─ source t AS t
-            └─ project (__in_mark_0__)
-               └─ aggregate keys=[__in_mark_0__]
-                  └─ project (__in_mark_0__)
+            └─ project ($in_mark_0)
+               └─ aggregate keys=[$in_mark_0]
+                  └─ project ($in_mark_0)
                      └─ source s AS s

@@ -1,5 +1,6 @@
 #include <qdb/plan/passes/push_outer_join_count.h>
 
+#include <qdb/plan/internal_names.h>
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/project.h>
@@ -84,7 +85,7 @@ TOperatorPtr Rewrite(NQumir::NAst::TTypeFactory& types, const TAggregateOperator
         const auto& agg = aggregate.Aggs()[i];
         std::string state;
         do {
-            state = "__join_count_" + std::to_string(nextState++) + "__";
+            state = InternalName("join_count_" + std::to_string(nextState++));
         } while (FieldType(join.OutputColumns(), state));
 
         counts.push_back({.Name = state, .Func = "count", .Arg = agg.Arg});

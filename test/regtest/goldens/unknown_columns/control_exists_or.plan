@@ -1,10 +1,10 @@
 project (id)
-└─ join left_semi [t.id = __exists_key__] build=right
+└─ join left_semi [t.id = $exists_key] build=right
    ├─ source t AS t
    └─ union-all
-      ├─ project (__exists_key__)
+      ├─ project ($exists_key)
       │  └─ filter (> |s.c| 150)
       │     └─ source s AS s row-groups (> |s.c| 150)
-      └─ project (__exists_key__)
+      └─ project ($exists_key)
          └─ filter (call qdb_is_null |s_1.a|)
             └─ source s AS s_1 row-groups (call qdb_is_null |s_1.a|)

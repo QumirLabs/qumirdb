@@ -1,5 +1,6 @@
 #include <qdb/plan/passes/typing.h>
 
+#include <qdb/plan/internal_names.h>
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/join.h>
@@ -134,8 +135,8 @@ void RequireInputColumns(const TOperatorPtr& op) {
             && bare != bareNameCounts.end()
             && bare->second > 1;
         const auto message = (ambiguous)
-            ? "ambiguous input column: " + reference.Name
-            : "unknown input column: " + reference.Name;
+            ? "ambiguous input column: " + PrintableName(reference.Name)
+            : "unknown input column: " + PrintableName(reference.Name);
         // Planner-generated identifiers carry no source location.
         if (reference.Ident && reference.Ident->Location.Line > 0) {
             throw NQumir::TError(reference.Ident->Location, message);
@@ -770,7 +771,7 @@ void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root, size_
             auto& side = isLeft ? join.Cast()->MutableLeft() : join.Cast()->MutableRight();
             const auto target = IsNullableType(sideType)
                 ? MakeNullableType(types, common) : common;
-            const auto alias = "__join_key_" + std::to_string(aliasCounter++) + "__";
+            const auto alias = InternalName("join_key_" + std::to_string(aliasCounter++));
             coerced = true;
             side = AddCastedKey(types, side, column, target, alias);
             column = alias;

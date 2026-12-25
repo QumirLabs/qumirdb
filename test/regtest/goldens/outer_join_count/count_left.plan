@@ -4,5 +4,5 @@ sort [g asc]
       └─ aggregate keys=[p.g] aggs=[count_0=sum, count_1=sum]
          └─ join left [p.k = m.k, p.tag = m.tag] build=right
             ├─ source preserved AS p
-            └─ aggregate keys=[m.k, m.tag] aggs=[__join_count_0__=count, __join_count_1__=count]
+            └─ aggregate keys=[m.k, m.tag] aggs=[$join_count_0=count, $join_count_1=count]
                └─ source matches AS m

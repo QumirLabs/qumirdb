@@ -1,6 +1,6 @@
 project (k, s)
-└─ join inner [sb.k = sa.k, __join_expr_0__ = __join_expr_1__, __join_expr_2__ = __join_expr_3__] build=right
-   ├─ project (sb.k, sb.s, __join_expr_0__, __join_expr_2__)
+└─ join inner [sb.k = sa.k, $join_expr_0 = $join_expr_1, $join_expr_2 = $join_expr_3] build=right
+   ├─ project (sb.k, sb.s, $join_expr_0, $join_expr_2)
    │  └─ source sb AS sb
-   └─ project (sa.k, __join_expr_1__, __join_expr_3__)
+   └─ project (sa.k, $join_expr_1, $join_expr_3)
       └─ source sa AS sa

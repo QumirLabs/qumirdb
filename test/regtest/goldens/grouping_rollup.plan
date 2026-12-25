@@ -8,6 +8,6 @@
     (agg count_0 count))
   (a |t.a|)
   (b |t.b|)
-  (ga (if (== __grouping_id__ (: 2 i32)) 1 0))
-  (gb (if (== __grouping_id__ (: 1 i32)) 1 (if (== __grouping_id__ (: 2 i32)) 1 0)))
+  (ga (if (== |$grouping_id| (: 2 i32)) 1 0))
+  (gb (if (== |$grouping_id| (: 1 i32)) 1 (if (== |$grouping_id| (: 2 i32)) 1 0)))
   (c count_0))

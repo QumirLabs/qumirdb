@@ -76,9 +76,9 @@ node. Two cases.
 ### Uncorrelated → broadcast join
 
 The subquery is evaluated once, and a keyless join appends its value to every
-outer row. Its single output column is renamed `__scalar_N__`. A subquery that
+outer row. Its single output column is renamed `$scalar_N`. A subquery that
 returns no row has the value NULL, so the join is a `LEFT` join in general: with
-an empty right side the outer rows survive with `__scalar_N__` NULL
+an empty right side the outer rows survive with `$scalar_N` NULL
 ([join.md](join.md#joins-without-equi-keys)):
 
 ```
@@ -87,7 +87,7 @@ SELECT id, (SELECT x FROM u WHERE x > 100) AS m FROM t
 project (id, m)                            # m is NULL for every row
 └─ join left
    ├─ source t
-   └─ project (__scalar_0__)
+   └─ project ($scalar_0)
       └─ filter (> u.x 100)
          └─ source u
 ```
@@ -102,10 +102,10 @@ q15 compare a column with the subquery):
 ```
 ... AND c_acctbal > (SELECT avg(c_acctbal) FROM customer WHERE c_acctbal>0)
 =>
-filter (> c_acctbal __scalar_0__)
+filter (> c_acctbal $scalar_0)
 └─ join inner                              # 1-row right side
    ├─ <outer>
-   └─ project (__scalar_0__ = avg…)        # global aggregate, one row
+   └─ project ($scalar_0 = avg…)           # global aggregate, one row
 ```
 
 Used by q11 (HAVING), q15, q22. Under `IS NULL`, `CASE` or `coalesce`, in an
@@ -141,13 +141,13 @@ Rewrite of the subquery:
 - `GROUP BY` each `localCol` when the subquery aggregates (an aggregate, GROUP
   BY or HAVING), or when it is a `SELECT DISTINCT` of constants and correlation
   columns, which that grouping computes; a plain subquery keeps its rows;
-- prepend `localCol AS __corr_N_k__` to its SELECT (a fresh, unambiguous name);
+- prepend `localCol AS $corr_N_k` to its SELECT (a fresh, unambiguous name);
 - `WHERE` keeps the local predicates; each correlation equality is renamed
   to `localCol = localCol`.
 
 Then `LEFT JOIN` the outer node with the rewritten subquery on
-`outerCol == __corr_N_k__`, and rename the original single output to
-`__scalar_N__`.
+`outerCol == $corr_N_k`, and rename the original single output to
+`$scalar_N`.
 
 ```
 SELECT sum(l_extendedprice)/7.0 FROM lineitem, part
@@ -155,12 +155,12 @@ WHERE p_partkey=l_partkey AND p_brand=B AND p_container=C
   AND l_quantity < (SELECT 0.2*avg(l_quantity) FROM lineitem
                     WHERE l_partkey = p_partkey)        -- correlated on p_partkey
 =>
-filter (< l_quantity __scalar_0__)
-└─ join left [p_partkey = __corr_0_0__]
+filter (< l_quantity $scalar_0)
+└─ join left [p_partkey = $corr_0_0]
    ├─ <lineitem × part with the other WHERE conjuncts>
-   └─ project (__corr_0_0__, __scalar_0__)
-      └─ aggregate keys=[__corr_0_0__] aggs=[__scalar_0__ = 0.2*avg(l_quantity)]
-         └─ source lineitem            -- group by l_partkey, exposed as __corr_0_0__
+   └─ project ($corr_0_0, $scalar_0)
+      └─ aggregate keys=[$corr_0_0] aggs=[$scalar_0 = 0.2*avg(l_quantity)]
+         └─ source lineitem            -- group by l_partkey, exposed as $corr_0_0
 ```
 
 `LEFT` keeps the outer rows wherever the subquery appears: a part with no
@@ -187,12 +187,12 @@ a `row_number()` window partitioned by the correlation columns and ordered by th
 ```
 SELECT t.id, (SELECT s.v FROM s WHERE s.k = t.id ORDER BY s.v LIMIT 1) FROM t
 =>
-join left [t.id = __corr_0_0__]
+join left [t.id = $corr_0_0]
 ├─ source t
-└─ project (__corr_0_0__, __scalar_0__)
+└─ project ($corr_0_0, $scalar_0)
    └─ filter (<= __row_number_0 1)
-      └─ window partition=[__corr_0_0__] order=[v asc] fns=[__row_number_0=row_number]
-         └─ project (__corr_0_0__, v)
+      └─ window partition=[$corr_0_0] order=[v asc] fns=[__row_number_0=row_number]
+         └─ project ($corr_0_0, v)
             └─ source s
 ```
 
@@ -209,7 +209,7 @@ recursively while that `IN`'s body is built (q20: correlation on `ps_partkey` an
 
 ### Interaction with the optimizer
 
-When the WHERE comparison with `__scalar_N__` rejects its NULL, the usual case,
+When the WHERE comparison with `$scalar_N` rejects its NULL, the usual case,
 outer-join simplification makes the decorrelation join inner before join
 ordering. The aggregated subquery is then one more relation of the inner region,
 and the comparison becomes a key of the join that brings it in when it is an

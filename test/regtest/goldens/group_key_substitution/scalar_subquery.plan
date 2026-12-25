@@ -4,6 +4,6 @@ sort [g asc]
       ├─ aggregate keys=[gb_0]
       │  └─ project (gb_0)
       │     └─ source t AS t
-      └─ project (__scalar_0__)
+      └─ project ($scalar_0)
          └─ aggregate aggs=[max_0=max]
             └─ source u AS u

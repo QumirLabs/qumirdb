@@ -1,7 +1,7 @@
 sort [y asc]
 └─ project (x, y, n)
-   └─ join inner residual (> |t.x| __scalar_0__)
+   └─ join inner residual (> |t.x| $scalar_0)
       ├─ source t AS t
-      └─ project (__scalar_0__)
+      └─ project ($scalar_0)
          └─ aggregate aggs=[min_0=min]
             └─ source t AS t_1

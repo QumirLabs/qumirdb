@@ -1,9 +1,9 @@
 project (x, y)
-└─ join left_semi [t.x = __exists_key__] build=left
+└─ join left_semi [t.x = $exists_key] build=left
    ├─ source t AS t
    └─ union-all
-      ├─ project (__exists_key__)
+      ├─ project ($exists_key)
       │  └─ project (d.k)
       │     └─ source u AS u
-      └─ project (__exists_key__)
+      └─ project ($exists_key)
          └─ source u AS u_1

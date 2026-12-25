@@ -1,7 +1,7 @@
 project (id)
-└─ filter (call qdb_is_null __scalar_0__)
+└─ filter (call qdb_is_null $scalar_0)
    └─ join left
       ├─ source t AS t
-      └─ project (__scalar_0__)
+      └─ project ($scalar_0)
          └─ filter (> |u.x| 100)
             └─ source u AS u row-groups (> |u.x| 100)

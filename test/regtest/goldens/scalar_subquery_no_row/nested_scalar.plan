@@ -2,122 +2,122 @@ project (col0)
 └─ join left
    ├─ filter (== |u.x| 1)
    │  └─ source u AS u row-groups (== |u.x| 1)
-   └─ project (__scalar_0__)
+   └─ project ($scalar_0)
       └─ join left
          ├─ filter (== |u_1.x| 1)
          │  └─ source u AS u_1 row-groups (== |u_1.x| 1)
-         └─ project (__scalar_0__)
+         └─ project ($scalar_0)
             └─ join left
                ├─ filter (== |u_2.x| 1)
                │  └─ source u AS u_2 row-groups (== |u_2.x| 1)
-               └─ project (__scalar_0__)
+               └─ project ($scalar_0)
                   └─ join left
                      ├─ filter (== |u_3.x| 1)
                      │  └─ source u AS u_3 row-groups (== |u_3.x| 1)
-                     └─ project (__scalar_0__)
+                     └─ project ($scalar_0)
                         └─ join left
                            ├─ filter (== |u_4.x| 1)
                            │  └─ source u AS u_4 row-groups (== |u_4.x| 1)
-                           └─ project (__scalar_0__)
+                           └─ project ($scalar_0)
                               └─ join left
                                  ├─ filter (== |u_5.x| 1)
                                  │  └─ source u AS u_5 row-groups (== |u_5.x| 1)
-                                 └─ project (__scalar_0__)
+                                 └─ project ($scalar_0)
                                     └─ join left
                                        ├─ filter (== |u_6.x| 1)
                                        │  └─ source u AS u_6 row-groups (== |u_6.x| 1)
-                                       └─ project (__scalar_0__)
+                                       └─ project ($scalar_0)
                                           └─ join left
                                              ├─ filter (== |u_7.x| 1)
                                              │  └─ source u AS u_7 row-groups (== |u_7.x| 1)
-                                             └─ project (__scalar_0__)
+                                             └─ project ($scalar_0)
                                                 └─ join left
                                                    ├─ filter (== |u_8.x| 1)
                                                    │  └─ source u AS u_8 row-groups (== |u_8.x| 1)
-                                                   └─ project (__scalar_0__)
+                                                   └─ project ($scalar_0)
                                                       └─ join left
                                                          ├─ filter (== |u_9.x| 1)
                                                          │  └─ source u AS u_9 row-groups (== |u_9.x| 1)
-                                                         └─ project (__scalar_0__)
+                                                         └─ project ($scalar_0)
                                                             └─ join left
                                                                ├─ filter (== |u_10.x| 1)
                                                                │  └─ source u AS u_10 row-groups (== |u_10.x| 1)
-                                                               └─ project (__scalar_0__)
+                                                               └─ project ($scalar_0)
                                                                   └─ join left
                                                                      ├─ filter (== |u_11.x| 1)
                                                                      │  └─ source u AS u_11 row-groups (== |u_11.x| 1)
-                                                                     └─ project (__scalar_0__)
+                                                                     └─ project ($scalar_0)
                                                                         └─ join left
                                                                            ├─ filter (== |u_12.x| 1)
                                                                            │  └─ source u AS u_12 row-groups (== |u_12.x| 1)
-                                                                           └─ project (__scalar_0__)
+                                                                           └─ project ($scalar_0)
                                                                               └─ join left
                                                                                  ├─ filter (== |u_13.x| 1)
                                                                                  │  └─ source u AS u_13 row-groups (== |u_13.x| 1)
-                                                                                 └─ project (__scalar_0__)
+                                                                                 └─ project ($scalar_0)
                                                                                     └─ join left
                                                                                        ├─ filter (== |u_14.x| 1)
                                                                                        │  └─ source u AS u_14 row-groups (== |u_14.x| 1)
-                                                                                       └─ project (__scalar_0__)
+                                                                                       └─ project ($scalar_0)
                                                                                           └─ join left
                                                                                              ├─ filter (== |u_15.x| 1)
                                                                                              │  └─ source u AS u_15 row-groups (== |u_15.x| 1)
-                                                                                             └─ project (__scalar_0__)
+                                                                                             └─ project ($scalar_0)
                                                                                                 └─ join left
                                                                                                    ├─ filter (== |u_16.x| 1)
                                                                                                    │  └─ source u AS u_16 row-groups (== |u_16.x| 1)
-                                                                                                   └─ project (__scalar_0__)
+                                                                                                   └─ project ($scalar_0)
                                                                                                       └─ join left
                                                                                                          ├─ filter (== |u_17.x| 1)
                                                                                                          │  └─ source u AS u_17 row-groups (== |u_17.x| 1)
-                                                                                                         └─ project (__scalar_0__)
+                                                                                                         └─ project ($scalar_0)
                                                                                                             └─ join left
                                                                                                                ├─ filter (== |u_18.x| 1)
                                                                                                                │  └─ source u AS u_18 row-groups (== |u_18.x| 1)
-                                                                                                               └─ project (__scalar_0__)
+                                                                                                               └─ project ($scalar_0)
                                                                                                                   └─ join left
                                                                                                                      ├─ filter (== |u_19.x| 1)
                                                                                                                      │  └─ source u AS u_19 row-groups (== |u_19.x| 1)
-                                                                                                                     └─ project (__scalar_0__)
+                                                                                                                     └─ project ($scalar_0)
                                                                                                                         └─ join left
                                                                                                                            ├─ filter (== |u_20.x| 1)
                                                                                                                            │  └─ source u AS u_20 row-groups (== |u_20.x| 1)
-                                                                                                                           └─ project (__scalar_0__)
+                                                                                                                           └─ project ($scalar_0)
                                                                                                                               └─ join left
                                                                                                                                  ├─ filter (== |u_21.x| 1)
                                                                                                                                  │  └─ source u AS u_21 row-groups (== |u_21.x| 1)
-                                                                                                                                 └─ project (__scalar_0__)
+                                                                                                                                 └─ project ($scalar_0)
                                                                                                                                     └─ join left
                                                                                                                                        ├─ filter (== |u_22.x| 1)
                                                                                                                                        │  └─ source u AS u_22 row-groups (== |u_22.x| 1)
-                                                                                                                                       └─ project (__scalar_0__)
+                                                                                                                                       └─ project ($scalar_0)
                                                                                                                                           └─ join left
                                                                                                                                              ├─ filter (== |u_23.x| 1)
                                                                                                                                              │  └─ source u AS u_23 row-groups (== |u_23.x| 1)
-                                                                                                                                             └─ project (__scalar_0__)
+                                                                                                                                             └─ project ($scalar_0)
                                                                                                                                                 └─ join left
                                                                                                                                                    ├─ filter (== |u_24.x| 1)
                                                                                                                                                    │  └─ source u AS u_24 row-groups (== |u_24.x| 1)
-                                                                                                                                                   └─ project (__scalar_0__)
+                                                                                                                                                   └─ project ($scalar_0)
                                                                                                                                                       └─ join left
                                                                                                                                                          ├─ filter (== |u_25.x| 1)
                                                                                                                                                          │  └─ source u AS u_25 row-groups (== |u_25.x| 1)
-                                                                                                                                                         └─ project (__scalar_0__)
+                                                                                                                                                         └─ project ($scalar_0)
                                                                                                                                                             └─ join left
                                                                                                                                                                ├─ filter (== |u_26.x| 1)
                                                                                                                                                                │  └─ source u AS u_26 row-groups (== |u_26.x| 1)
-                                                                                                                                                               └─ project (__scalar_0__)
+                                                                                                                                                               └─ project ($scalar_0)
                                                                                                                                                                   └─ join left
                                                                                                                                                                      ├─ filter (== |u_27.x| 1)
                                                                                                                                                                      │  └─ source u AS u_27 row-groups (== |u_27.x| 1)
-                                                                                                                                                                     └─ project (__scalar_0__)
+                                                                                                                                                                     └─ project ($scalar_0)
                                                                                                                                                                         └─ join left
                                                                                                                                                                            ├─ filter (== |u_28.x| 1)
                                                                                                                                                                            │  └─ source u AS u_28 row-groups (== |u_28.x| 1)
-                                                                                                                                                                           └─ project (__scalar_0__)
+                                                                                                                                                                           └─ project ($scalar_0)
                                                                                                                                                                               └─ join left
                                                                                                                                                                                  ├─ filter (== |u_29.x| 1)
                                                                                                                                                                                  │  └─ source u AS u_29 row-groups (== |u_29.x| 1)
-                                                                                                                                                                                 └─ project (__scalar_0__)
+                                                                                                                                                                                 └─ project ($scalar_0)
                                                                                                                                                                                     └─ filter (== |u_30.x| 1)
                                                                                                                                                                                        └─ source u AS u_30 row-groups (== |u_30.x| 1)

@@ -1,7 +1,7 @@
 project (x, y)
-└─ join inner residual (< |t.y| __scalar_0__)
+└─ join inner residual (< |t.y| $scalar_0)
    ├─ source t AS t
-   └─ project (__scalar_0__)
+   └─ project ($scalar_0)
       └─ aggregate aggs=[max_0=max]
          └─ join inner [d.x = u.z] build=right
             ├─ project (d.x)

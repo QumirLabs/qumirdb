@@ -37,7 +37,7 @@ void THopOperator::AnnotateType(TTypeFactory& types) {
 
     // Rows with a NULL time are dropped, so the window start is never NULL.
     auto fields = inputSchema->Fields;
-    fields.emplace_back(std::string(WindowStartColumn), UnwrapNullableType(timeType));
+    fields.emplace_back(WindowStartColumn, UnwrapNullableType(timeType));
 
     Type = types.MakeFunction(
         std::vector<TTypePtr>{inputSchema},

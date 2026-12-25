@@ -1,7 +1,7 @@
 project (a, c)
-└─ join inner [t.c = __scalar_0__, t.a = __corr_0_0__] build=left
+└─ join inner [t.c = $scalar_0, t.a = $corr_0_0] build=left
    ├─ source t AS t
-   └─ project (__corr_0_0__, __scalar_0__)
+   └─ project ($corr_0_0, $scalar_0)
       └─ aggregate keys=[v.a] aggs=[min_0=min]
          └─ filter (! (call qdb_is_null |v.a|))
             └─ source v AS v row-groups (! (call qdb_is_null |v.a|))

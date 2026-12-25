@@ -1,0 +1,8 @@
+project (col0)
+└─ aggregate keys=[$window_start] aggs=[count_0=count]
+   └─ join inner
+      ├─ project ($window_start)
+      │  └─ source d AS d
+      └─ project ($window_start)
+         └─ hop
+            └─ source e AS e

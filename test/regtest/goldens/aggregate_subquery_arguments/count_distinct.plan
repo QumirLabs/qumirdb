@@ -1,9 +1,9 @@
 project (a, m)
 └─ aggregate aggs=[count_0=count, sum_0=sum]
    └─ aggregate keys=[t.a] aggs=[partial_0=sum]
-      └─ join left [t.a = __corr_0_0__] build=right
+      └─ join left [t.a = $corr_0_0] build=right
          ├─ source t AS t
-         └─ project (__corr_0_0__, __scalar_0__)
+         └─ project ($corr_0_0, $scalar_0)
             └─ aggregate keys=[s.k] aggs=[max_0=max]
                └─ filter (! (call qdb_is_null |s.k|))
                   └─ source s AS s row-groups (! (call qdb_is_null |s.k|))

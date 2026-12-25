@@ -222,7 +222,7 @@ TEST(HopPlan, AggregateGroupsByWindowStart) {
     auto maybeAggregate = Find<TAggregateOperator>(plan);
     ASSERT_TRUE(maybeAggregate);
     EXPECT_EQ(maybeAggregate.Cast()->GroupKeys(),
-        (std::vector<std::string>{std::string(THopOperator::WindowStartColumn), "t.x"}));
+        (std::vector<std::string>{THopOperator::WindowStartColumn, "t.x"}));
     // The window start is a key, but an output only when selected.
     EXPECT_EQ(ColumnNames(*plan), (std::vector<std::string>{"x", "c"}));
 }

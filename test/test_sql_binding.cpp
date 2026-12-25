@@ -126,6 +126,21 @@ TEST(SqlBinding, AggregatesBindAfterInputSchemasAreResolved) {
     }
 }
 
+TEST(SqlBinding, TableCannotBringInAnInternalName) {
+    arrow::Int64Builder ints;
+    ASSERT_TRUE(ints.AppendValues({1, 2}).ok());
+    auto values = ints.Finish().ValueOrDie();
+    TTempDir dir;
+    const auto path = (dir.Path() / "t.parquet").string();
+    WriteParquet(path, arrow::RecordBatch::Make(
+        arrow::schema({arrow::field("a", arrow::int64()), arrow::field(InternalRowIdColumnName, arrow::int64())}),
+        2, {values, values}));
+    TParquetFile file(path);
+    auto plan = TryBuildSqlPlan("SELECT a FROM t", file);
+    ASSERT_FALSE(plan);
+    EXPECT_EQ(std::string(plan.error().what()), "table 't': the name of column 2 contains the control character U+0001");
+}
+
 TEST(SqlBinding, SubqueryWidthsUseResolvedDistinctOutputs) {
     TMockSource source(std::vector<std::string>{"x", "y"});
     for (const auto* sql : {

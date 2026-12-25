@@ -40,7 +40,7 @@
       "label": "project",
       "output": [
         {
-          "name": "__qdb_in__rk",
+          "name": "\u0001in_rk",
           "nullable": false,
           "type": "i64"
         }
@@ -63,7 +63,7 @@
       "entrypoints": {},
       "id": 3,
       "kind": "kernel",
-      "label": "join left_semi [l.k = __qdb_in__rk]",
+      "label": "join left_semi [l.k = $in_rk]",
       "output": [
         {
           "name": "k",

@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "test_types.h"
 
+#include <qdb/plan/internal_names.h>
 #include <qdb/sql/lexer.h>
 #include <qdb/sql/parser.h>
 
@@ -151,6 +152,12 @@ TEST(SqlLexer, BacktickIdentifier) {
 
     EXPECT_EQ(tokens[0].Type, TToken::Identifier);
     EXPECT_EQ(tokens[0].Name, "Column Name");
+}
+
+TEST(SqlLexer, QuotedIdentifierCannotSpellAnInternalName) {
+    EXPECT_THROW(Tokenize("\"" + NQdb::InternalName("window_start") + "\""), NQumir::TError);
+    EXPECT_THROW(Tokenize("`a" + NQdb::InternalName("b") + "`"), NQumir::TError);
+    EXPECT_EQ(Tokenize("\"$window_start\"").at(0).Name, "$window_start");
 }
 
 TEST(SqlLexer, LineComment) {

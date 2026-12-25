@@ -1,27 +1,27 @@
 project (a, c, max_e, matches, skipped, top_e)
-└─ join left [t.a = __corr_3_0__] build=auto
-   ├─ join left [t.a = __corr_2_0__] build=auto
-   │  ├─ join left [t.a = __corr_1_0__] build=left
-   │  │  ├─ join left [t.a = __corr_0_0__] build=left emit-filter 2 from left
+└─ join left [t.a = $corr_3_0] build=auto
+   ├─ join left [t.a = $corr_2_0] build=auto
+   │  ├─ join left [t.a = $corr_1_0] build=left
+   │  │  ├─ join left [t.a = $corr_0_0] build=left emit-filter 2 from left
    │  │  │  ├─ source t AS t
-   │  │  │  └─ project (__corr_0_0__, __scalar_0__)
+   │  │  │  └─ project ($corr_0_0, $scalar_0)
    │  │  │     └─ aggregate keys=[v.a] aggs=[max_0=max]
    │  │  │        └─ filter (! (call qdb_is_null |v.a|))
    │  │  │           └─ source v AS v row-groups (! (call qdb_is_null |v.a|)) use-filter 2 keys=[v.a]
-   │  │  └─ project (__corr_1_0__, __scalar_1_state_0__)
+   │  │  └─ project ($corr_1_0, $scalar_1_state_0)
    │  │     └─ aggregate keys=[v_1.a] aggs=[count_0=count]
    │  │        └─ filter (! (call qdb_is_null |v_1.a|))
    │  │           └─ source v AS v_1 row-groups (! (call qdb_is_null |v_1.a|)) use-filter 2 keys=[v_1.a]
-   │  └─ project (__corr_2_0__, __scalar_2__)
-   │     └─ project (__corr_2_0__, col1)
+   │  └─ project ($corr_2_0, $scalar_2)
+   │     └─ project ($corr_2_0, col1)
    │        └─ limit
    │           └─ aggregate keys=[v_2.a] aggs=[count_0=count]
    │              └─ filter (! (call qdb_is_null |v_2.a|))
    │                 └─ source v AS v_2 row-groups (! (call qdb_is_null |v_2.a|))
-   └─ project (__corr_3_0__, __scalar_3__)
+   └─ project ($corr_3_0, $scalar_3)
       └─ filter (<= __row_number_0 1)
-         └─ window row_number top=1 partition=[__corr_3_0__] order=[e desc] fns=[__row_number_0=row_number]
-            └─ project (__corr_3_0__, e)
+         └─ window row_number top=1 partition=[$corr_3_0] order=[e desc] fns=[__row_number_0=row_number]
+            └─ project ($corr_3_0, e)
                └─ aggregate keys=[v_3.e, v_3.a]
                   └─ filter (! (call qdb_is_null |v_3.a|))
                      └─ source v AS v_3 row-groups (! (call qdb_is_null |v_3.a|))

@@ -7,23 +7,23 @@ sort [kind asc, a_id asc, b_id asc]
    │     └─ project (b.id, b.f2)
    │        └─ source t AS t_1
    ├─ project (__scope_0, __scope_1, __scope_2)
-   │  └─ join inner [__join_key_0__ = b.d] build=right
-   │     ├─ project (a.id, __join_key_0__)
+   │  └─ join inner [$join_key_0 = b.d] build=right
+   │     ├─ project (a.id, $join_key_0)
    │     │  └─ project (a.id, a.f)
    │     │     └─ source t AS t_2
    │     └─ source t AS b
    ├─ project (__scope_0, __scope_1, __scope_2)
-   │  └─ join inner [__join_key_1__ = __join_key_2__] build=right
-   │     ├─ project (a.id, __join_key_1__)
+   │  └─ join inner [$join_key_1 = $join_key_2] build=right
+   │     ├─ project (a.id, $join_key_1)
    │     │  └─ project (a.id, a.f)
    │     │     └─ source t AS t_3
-   │     └─ project (b.id, __join_key_2__)
+   │     └─ project (b.id, $join_key_2)
    │        └─ source t AS b
    └─ project (__scope_0, __scope_1, __scope_2)
-      └─ join inner [__join_key_3__ = __join_key_4__] build=right
-         ├─ project (a.id, __join_key_3__)
+      └─ join inner [$join_key_3 = $join_key_4] build=right
+         ├─ project (a.id, $join_key_3)
          │  └─ project (a.id, a.g)
          │     └─ source t AS t_4
-         └─ project (b.id, __join_key_4__)
+         └─ project (b.id, $join_key_4)
             └─ project (b.id, b.x)
                └─ source t AS t_5

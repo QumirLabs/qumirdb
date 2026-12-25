@@ -1,9 +1,9 @@
 project (n)
 └─ aggregate aggs=[count_0=count]
-   └─ filter (>= |t.threshold| (call coalesce __scalar_0_state_0__ 0))
-      └─ join left [t.k = __corr_0_0__] build=right
+   └─ filter (>= |t.threshold| (call coalesce $scalar_0_state_0 0))
+      └─ join left [t.k = $corr_0_0] build=right
          ├─ source t AS t
-         └─ project (__corr_0_0__, __scalar_0_state_0__)
+         └─ project ($corr_0_0, $scalar_0_state_0)
             └─ aggregate keys=[v.k] aggs=[count_0=count]
                └─ filter (! (call qdb_is_null |v.k|))
                   └─ source v AS v row-groups (! (call qdb_is_null |v.k|))
