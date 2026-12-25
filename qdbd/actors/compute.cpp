@@ -34,10 +34,9 @@ namespace {
 template <class TState>
 using TStates = std::unordered_map<uint64_t, std::tuple<std::shared_ptr<TState>, NScheduler::TTaskNode*>>;
 
-// A stopped graph with its scheduler and remote states, which point into it and die first.
-// It outlives its actor and shares the actor's channel with the scans' wakes, so the channel
-// dies last. The CTE sink wake captures the actor, so nothing may call it once the scheduler's
-// workers are back in the pool.
+// A stopped graph with its scheduler and remote states, which point into it and die first; the
+// channel, shared with the scans' wakes, dies last. The CTE sink wake captures the actor, so
+// nothing may call it once the scheduler's workers are back in the pool.
 struct TRetiredGraph {
     std::shared_ptr<NScheduler::TActorNotificationChannel> ActorChannel;
     std::unique_ptr<NScheduler::TTaskGraph> OwnedGraph;
@@ -183,9 +182,10 @@ struct TComputeActor : public IBehaviorActor {
             while (ActorChannel->FilterSinkQueue().TryPop(filterSink)) {
                 filterSink->SendPartial(ctx);
             }
-            NQdb::NScheduler::TTaskNode* scan = nullptr;
+            size_t scan = 0;
             while (ActorChannel->ScanQueue().TryPop(scan)) {
-                SchedulerChannel->Notify(scan);
+                ActorChannel->TakeScan(scan);
+                SchedulerChannel->Notify(Scans[scan]);
             }
         } catch (const std::exception& e) {
             Fail(ctx, e.what());
@@ -339,9 +339,9 @@ struct TComputeActor : public IBehaviorActor {
         }
         // Every scan gets the wake; a source that never waits ignores it.
         Scans = built.Scans;
-        for (auto* scan : Scans) {
-            static_cast<NScheduler::TSourceTask*>(scan->Task)->BindWake([channel = ActorChannel, scan] {
-                channel->Notify(scan);
+        for (size_t scan = 0; scan < Scans.size(); ++scan) {
+            static_cast<NScheduler::TSourceTask*>(Scans[scan]->Task)->BindWake([channel = ActorChannel, scan] {
+                channel->NotifyScan(scan);
             });
         }
         Scheduler = std::make_unique<NScheduler::TThreadedScheduler>(

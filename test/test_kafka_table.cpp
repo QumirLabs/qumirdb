@@ -480,6 +480,14 @@ public:
         }
     }
 
+    // Takes every broker down, closing its connections, or brings it back up.
+    void SetDown(bool down) {
+        for (int32_t broker = 1; broker <= 3; ++broker) {
+            ASSERT_EQ(down ? rd_kafka_mock_broker_set_down(Cluster_, broker) : rd_kafka_mock_broker_set_up(Cluster_, broker),
+                RD_KAFKA_RESP_ERR_NO_ERROR);
+        }
+    }
+
     // The requests with `apiKey` since the cluster began to track them.
     size_t Requests(int16_t apiKey) const {
         size_t count = 0;
@@ -853,6 +861,41 @@ TEST(KafkaErrors, FailsTheReadOfADeletedTopic) {
     const auto response = sent->second.get();
     ASSERT_FALSE(response.Response);
     EXPECT_NE(std::string(response.Response.error().what()).find("Kafka topic 'events' partition 0"), std::string::npos)
+        << response.Response.error().what();
+    node.AwaitGraphs();
+}
+
+// An outage that loses the request for the end offset fails the read instead of reading an empty
+// partition: librdkafka still reports that request as a success, with no offset.
+TEST(KafkaErrors, FailsAReadWhoseEndOffsetIsLost) {
+    TMockKafka kafka;
+    kafka.CreateTopic("events", 1);
+    const std::array rows{MakeRow(1)};
+    kafka.Produce("events", 0, Value(rows));
+    kafka.Flush();
+    TKafkaNode node;
+    node.AddKafkaTable("events", kafka.Brokers(), "events");
+    rd_kafka_mock_start_request_tracking(kafka.Cluster());
+    // The brokers go down while they hold the request.
+    kafka.Delay(ListOffsetsRequest, 1, 2000);
+    std::optional<std::pair<TActorId, std::future<TExecuteQueryResponse>>> sent;
+    // Retried until the node's scheduler knows the node.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (kafka.Requests(ListOffsetsRequest) == 0 && std::chrono::steady_clock::now() < deadline) {
+        if (!sent || sent->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            sent = node.Send("SELECT ts FROM events");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_GT(kafka.Requests(ListOffsetsRequest), 0u);
+    kafka.SetDown(true);
+    ASSERT_EQ(sent->second.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    kafka.SetDown(false);
+    const auto response = sent->second.get();
+    ASSERT_FALSE(response.Response);
+    EXPECT_NE(std::string(response.Response.error().what()).find("Kafka topic 'events' partition 0"), std::string::npos)
+        << response.Response.error().what();
+    EXPECT_NE(std::string(response.Response.error().what()).find("end offset is unknown"), std::string::npos)
         << response.Response.error().what();
     node.AwaitGraphs();
 }

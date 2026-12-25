@@ -329,7 +329,12 @@ private:
             return;
         }
         read.End = partition->offset;
-        if (read.End <= 0) {
+        // A request lost to a disconnect still succeeds, with no offset: the partition is not empty.
+        if (read.End < 0) {
+            Fail(id, "the end offset is unknown");
+            return;
+        }
+        if (read.End == 0) {
             Finish(id);
             return;
         }
