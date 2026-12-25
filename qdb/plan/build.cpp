@@ -1184,11 +1184,17 @@ std::expected<TRelation, TError> BuildHop(
     }
 
     auto labels = std::move(input->Labels);
+    for (const auto& label : labels) {
+        if (const auto bare = BareColumnName(label); bare == "window_start" || bare == "window_end") {
+            return std::unexpected(TError("HOP input column " + bare + " clashes with the window column " + bare));
+        }
+    }
     auto qualifiedOnly = std::move(input->QualifiedOnly);
-    auto plan = NQumir::MakeIntrusive<THopOperator>(
+    auto windows = NQumir::MakeIntrusive<THopOperator>(
         types, std::move(input->Plan), **physical, *slide, *size, offset);
-    // The window column has no label: SQL cannot name it and `*` skips it.
-    labels.resize(plan->OutputColumns()->Fields.size());
+    // The window columns belong to the HOP relation, named `hop` without an alias, as a
+    // table function in FROM is in PostgreSQL.
+    const auto qualifier = hop.Alias.value_or("hop");
     if (hop.Alias) {
         for (auto& label : labels) {
             if (!label.empty()) {
@@ -1196,6 +1202,20 @@ std::expected<TRelation, TError> BuildHop(
             }
         }
         qualifiedOnly.clear();
+    }
+    labels.push_back(qualifier + ".window_start");
+    labels.push_back(qualifier + ".window_end");
+    auto projections = PassThroughProjections(*windows->OutputColumns());
+    // The size literal takes the time type, which it fits for every window THopTask makes.
+    projections.push_back({
+        .Name = std::string(THopOperator::WindowEndColumn),
+        .Expression = NQumir::MakeIntrusive<NAst::TBinaryExpr>(TLocation{}, "+"_op,
+            Ident({}, std::string(THopOperator::WindowStartColumn)),
+            NQumir::MakeIntrusive<NAst::TNumberExpr>(TLocation{}, static_cast<int64_t>(*size), types)),
+    });
+    TOperatorPtr plan = NQumir::MakeIntrusive<TProjectOperator>(types, std::move(windows), std::move(projections));
+    if (auto annotated = Annotate(types, plan, context); !annotated) {
+        return std::unexpected(annotated.error());
     }
     return TRelation{.Plan = std::move(plan), .Labels = std::move(labels), .QualifiedOnly = std::move(qualifiedOnly)};
 }
@@ -2917,6 +2937,17 @@ std::expected<TRelation, TError> BuildAggregate(
         bindAliases(projection.Expression);
     }
     bindAliases(having);
+    // An aggregate over HOP groups by the window start first (wiki HOP-windows), and
+    // GROUP BY window_start names the same key. GroupByHopWindows adds one not shown here.
+    if (const std::string start(THopOperator::WindowStartColumn); physicalColumns.contains(start)) {
+        groupKeys.insert(groupKeys.begin(), TGroupKey{.Name = start, .Expression = Ident({}, start)});
+        for (auto& set : groupingSets) {
+            for (auto& key : set) {
+                ++key;
+            }
+            set.insert(set.begin(), 0);
+        }
+    }
     MergeColumnKeys(groupKeys, groupingSets);
 
     // GROUPING() reads every GROUP BY key: the keys that narrowing drops below are
@@ -3613,6 +3644,14 @@ std::expected<TRelation, TError> BuildSelect(
     if (windowing == EWindowing::Windowed && multiSet) {
         return std::unexpected(NotSupportedOver("GROUPING SETS, ROLLUP or CUBE", windowing));
     }
+    // Above the aggregate, window_end comes from the window start key.
+    if (auto end = WindowEnd(node.Plan)) {
+        const std::unordered_map<std::string, NAst::TExprPtr> ends{{std::string(THopOperator::WindowEndColumn), end}};
+        for (auto& projection : projections) {
+            ReplaceIdents(projection.Expression, ends);
+        }
+        ReplaceIdents(having, ends);
+    }
     auto aggregate = BuildAggregate(
         types, std::move(node),
         collector,
@@ -4278,6 +4317,7 @@ std::expected<TOperatorPtr, TError> BuildPlan(
     if (auto grouped = GroupByHopWindows(types, *plan, annotation); !grouped) {
         return std::unexpected(grouped.error());
     }
+    DropUnreadWindowEnds(types, *plan, annotation);
     AssignCteIds(*plan);
     return plan;
 }

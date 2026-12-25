@@ -1,0 +1,6 @@
+project (k, ts, window_start, window_end)
+└─ project (e.ts, e.k, $window_start, $window_end)
+   └─ filter (<= (+ $window_start 10) 20)
+      └─ hop
+         └─ filter (!= |e.k| 2)
+            └─ source e AS e row-groups (!= |e.k| 2)
