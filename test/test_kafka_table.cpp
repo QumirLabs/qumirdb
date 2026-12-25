@@ -508,21 +508,34 @@ private:
     rd_kafka_mock_cluster_t* Cluster_ = nullptr;
 };
 
-// Takes the answer of a query actor.
+// Takes the answer of a query actor: fetches and confirms each part, as the router does, and
+// keeps the whole answer once its last part comes.
 class TAnswerProbe final : public IActor {
 public:
     explicit TAnswerProbe(std::promise<TExecuteQueryResponse> answer)
         : Answer_(std::move(answer))
     {}
 
-    void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr) override {
-        if (messageId == TExecuteQueryResponse::MessageId) {
-            Answer_.set_value(std::move(DeserializeNear<TExecuteQueryResponse>(blob)));
+    void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx) override {
+        if (messageId != TExecuteQueryResponse::MessageId) {
+            return;
         }
+        auto part = DeserializeNear<TExecuteQueryResponse>(blob);
+        if (part.More) {
+            Text_ += *part.Response;
+            ctx->Send<TFetchQueryResult>(ctx->Sender(), TFetchQueryResult{});
+            ctx->Send<TDataConfirm>(ctx->Sender(), TDataConfirm{.LastApplied = part.Seq});
+            return;
+        }
+        if (part.Response) {
+            part.Response = Text_ + *part.Response;
+        }
+        Answer_.set_value(std::move(part));
     }
 
 private:
     std::promise<TExecuteQueryResponse> Answer_;
+    std::string Text_;
 };
 
 // One qdbd node with its data directory: the queries name its <table>.kafka and <table>.parquet
