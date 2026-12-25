@@ -1,4 +1,4 @@
 project (col0)
-└─ join left [t.x = u.y]
+└─ join left [t.x = u.y] build=left
    ├─ source t AS t
    └─ source u AS u

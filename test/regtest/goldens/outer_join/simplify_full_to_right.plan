@@ -1,5 +1,5 @@
 project (cv, ov)
-└─ join right [c.ck = o.ok]
+└─ join right [c.ck = o.ok] build=left
    ├─ source c AS c
    └─ filter (== |o.flag| 3)
       └─ source o AS o row-groups (== |o.flag| 3)

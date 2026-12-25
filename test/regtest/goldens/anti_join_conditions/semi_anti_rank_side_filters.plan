@@ -1,6 +1,6 @@
 project (id)
-└─ join left_anti [r.name = ts.k]
-   ├─ join left_anti [r.id = u.id] residual (|| (|| (== |u.name| (cast "n01" <named StringView>)) (&& (== |u.name| (cast "n02" <named StringView>)) (> |r.id| 5))) (&& (== |u.name| (cast "n03" <named StringView>)) (> |r.id| 7)))
+└─ join left_anti [r.name = ts.k] build=right
+   ├─ join left_anti [r.id = u.id] build=right residual (|| (|| (== |u.name| (cast "n01" <named StringView>)) (&& (== |u.name| (cast "n02" <named StringView>)) (> |r.id| 5))) (&& (== |u.name| (cast "n03" <named StringView>)) (> |r.id| 7)))
    │  ├─ source r AS r
    │  └─ filter (|| (|| (== |u.name| (cast "n01" <named StringView>)) (== |u.name| (cast "n02" <named StringView>))) (== |u.name| (cast "n03" <named StringView>)))
    │     └─ source u AS u row-groups (|| (|| (== |u.name| (cast "n01" <named StringView>)) (== |u.name| (cast "n02" <named StringView>))) (== |u.name| (cast "n03" <named StringView>)))

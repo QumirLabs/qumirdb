@@ -1,8 +1,8 @@
 sort [id asc]
 └─ project (id, third_i, fourth_s, second_id)
-   └─ join left [t.g = __corr_2_0__]
-      ├─ join left [t.g = __corr_1_0__]
-      │  ├─ join left [t.g = __corr_0_0__]
+   └─ join left [t.g = __corr_2_0__] build=auto
+      ├─ join left [t.g = __corr_1_0__] build=auto
+      │  ├─ join left [t.g = __corr_0_0__] build=auto
       │  │  ├─ source t AS t
       │  │  └─ project (__corr_0_0__, __scalar_0__)
       │  │     └─ filter (&& (<= __row_number_0 3) (> __row_number_0 2))

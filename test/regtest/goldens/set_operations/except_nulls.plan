@@ -1,4 +1,4 @@
-join left_anti [a IS NOT DISTINCT FROM a]
+join left_anti [a IS NOT DISTINCT FROM a] build=right
 ├─ project (a)
 │  └─ aggregate keys=[a]
 │     └─ project (a)

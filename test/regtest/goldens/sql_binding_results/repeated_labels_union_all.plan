@@ -1,11 +1,11 @@
 union-all
 ├─ project (y)
 │  └─ project (__scope_1)
-│     └─ join inner [u.x = t.x]
+│     └─ join inner [u.x = t.x] build=left
 │        ├─ source u AS u
 │        └─ source t AS t
 └─ project (z)
    └─ project (__scope_3)
-      └─ join inner [u_1.x = t_1.x]
+      └─ join inner [u_1.x = t_1.x] build=left
          ├─ source u AS u_1
          └─ source t AS t_1

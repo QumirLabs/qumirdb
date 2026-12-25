@@ -1,5 +1,5 @@
 project (a, c)
-└─ join inner [__scalar_0__ = t.a]
+└─ join inner [__scalar_0__ = t.a] build=left
    ├─ filter (== __scalar_0__ __corr_0_0__)
    │  └─ project (__corr_0_0__, __scalar_0__)
    │     └─ aggregate keys=[__corr_0_0__, a]

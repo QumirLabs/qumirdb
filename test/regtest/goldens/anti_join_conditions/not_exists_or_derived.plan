@@ -1,5 +1,5 @@
 project (id)
-└─ join left_anti [t.id = s.k] residual (|| (&& (== |t.a| 1) (== |s.v| 5)) (&& (== |t.a| 2) (== |s.v| 7)))
+└─ join left_anti [t.id = s.k] build=right residual (|| (&& (== |t.a| 1) (== |s.v| 5)) (&& (== |t.a| 2) (== |s.v| 7)))
    ├─ source t AS t
    └─ filter (|| (== |s.v| 5) (== |s.v| 7))
       └─ source s AS s row-groups (|| (== |s.v| 5) (== |s.v| 7))

@@ -1,5 +1,5 @@
 project (id)
-└─ join left_semi [t.id = __exists_key__]
+└─ join left_semi [t.id = __exists_key__] build=right
    ├─ source t AS t
    └─ union-all
       ├─ project (__exists_key__)

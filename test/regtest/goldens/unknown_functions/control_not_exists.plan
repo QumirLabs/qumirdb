@@ -1,5 +1,5 @@
 project (k)
-└─ join left_anti [sa.k = sb.k]
+└─ join left_anti [sa.k = sb.k] build=right
    ├─ source sa AS sa
    └─ filter (== (call substr |sb.s| 2 1) (cast "x" <named StringView>))
       └─ source sb AS sb row-groups (== (call substr |sb.s| 2 1) (cast "x" <named StringView>))

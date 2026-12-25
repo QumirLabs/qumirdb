@@ -1,26 +1,26 @@
 sort [kind asc, a_id asc, b_id asc]
 └─ union-all
    ├─ project (kind, a_id, b_id)
-   │  └─ join inner [a.f = b.f2]
+   │  └─ join inner [a.f = b.f2] build=right
    │     ├─ project (a.id, a.f)
    │     │  └─ source t AS t
    │     └─ project (b.id, b.f2)
    │        └─ source t AS t_1
    ├─ project (__scope_0, __scope_1, __scope_2)
-   │  └─ join inner [__join_key_0__ = b.d]
+   │  └─ join inner [__join_key_0__ = b.d] build=right
    │     ├─ project (a.id, __join_key_0__)
    │     │  └─ project (a.id, a.f)
    │     │     └─ source t AS t_2
    │     └─ source t AS b
    ├─ project (__scope_0, __scope_1, __scope_2)
-   │  └─ join inner [__join_key_1__ = __join_key_2__]
+   │  └─ join inner [__join_key_1__ = __join_key_2__] build=right
    │     ├─ project (a.id, __join_key_1__)
    │     │  └─ project (a.id, a.f)
    │     │     └─ source t AS t_3
    │     └─ project (b.id, __join_key_2__)
    │        └─ source t AS b
    └─ project (__scope_0, __scope_1, __scope_2)
-      └─ join inner [__join_key_3__ = __join_key_4__]
+      └─ join inner [__join_key_3__ = __join_key_4__] build=right
          ├─ project (a.id, __join_key_3__)
          │  └─ project (a.id, a.g)
          │     └─ source t AS t_4

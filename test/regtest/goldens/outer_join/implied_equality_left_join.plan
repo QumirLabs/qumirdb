@@ -1,8 +1,8 @@
 project (cv, ov, pv, sn)
-└─ join inner [p.pk = c.ck]
-   ├─ join inner [s.sk = p.pk]
+└─ join inner [p.pk = c.ck] build=left
+   ├─ join inner [s.sk = p.pk] build=right
    │  ├─ source s AS s
    │  └─ source p AS p
-   └─ join left [c.ck = o.ok]
+   └─ join left [c.ck = o.ok] build=left
       ├─ source c AS c
       └─ source o AS o

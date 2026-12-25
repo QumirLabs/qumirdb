@@ -1,5 +1,5 @@
 project (cv, ov)
-└─ join inner [o.ok = c.ck]
+└─ join inner [o.ok = c.ck] build=right
    ├─ filter (|| (== |o.flag| 3) (< |o.ov| 150))
    │  └─ source o AS o row-groups (|| (== |o.flag| 3) (< |o.ov| 150))
    └─ source c AS c

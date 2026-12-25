@@ -5,7 +5,7 @@ union-all
 │  └─ project (id, col1)
 │     └─ source t AS t_1
 └─ project (id, d)
-   └─ join left [t_2.id = u.id]
+   └─ join left [t_2.id = u.id] build=left
       ├─ source t AS t_2
       └─ project (u.id, u.d)
          └─ filter (> |t_3.id| 1)

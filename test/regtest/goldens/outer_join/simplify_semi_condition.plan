@@ -1,6 +1,6 @@
 project (cv, ov)
-└─ join inner [o.ok = c.ck]
-   ├─ join left_semi [o.flag = p.pk]
+└─ join inner [o.ok = c.ck] build=right
+   ├─ join left_semi [o.flag = p.pk] build=right
    │  ├─ source o AS o
    │  └─ source p AS p
    └─ source c AS c

@@ -1,6 +1,6 @@
 project (value)
 └─ project (s.value)
    └─ filter (! (call qdb_is_null |u.key|))
-      └─ join left [t.key = u.key]
+      └─ join left [t.key = u.key] build=right
          ├─ source t AS t
          └─ source u AS u

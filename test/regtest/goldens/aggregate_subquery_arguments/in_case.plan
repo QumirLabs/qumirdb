@@ -1,7 +1,7 @@
 project (c, n)
 └─ aggregate aggs=[count_0=count, sum_0=sum]
    └─ project (arg_0)
-      └─ join left [t.a = __in_mark_0__]
+      └─ join left [t.a = __in_mark_0__] build=right
          ├─ source t AS t
          └─ project (__in_mark_0__)
             └─ aggregate keys=[__in_mark_0__]

@@ -1,6 +1,6 @@
 sort [id asc, x asc]
 └─ project (id, x, p, q)
    └─ project (id, x, t.p, u.q)
-      └─ join full [t.id = u.id, t.x = u.x]
+      └─ join full [t.id = u.id, t.x = u.x] build=auto
          ├─ source t AS t
          └─ source u AS u

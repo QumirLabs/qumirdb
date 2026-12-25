@@ -1,6 +1,6 @@
 project (a, c)
 └─ filter (call qdb_is_null (/ __scalar_0_state_0__ (cast (call coalesce __scalar_0_state_1__ 0) f64)))
-   └─ join left [t.a = __corr_0_0__] emit-filter 1 from left
+   └─ join left [t.a = __corr_0_0__] build=left emit-filter 1 from left
       ├─ source t AS t
       └─ project (__corr_0_0__, __scalar_0_state_0__, __scalar_0_state_1__)
          └─ aggregate keys=[v.a] aggs=[sum_0=sum, count_0=count]

@@ -2,7 +2,7 @@ sort [g asc]
 └─ project (g, values_count, keys_count)
    └─ project (p.g, count_0, count_1)
       └─ aggregate keys=[p.g] aggs=[count_0=sum, count_1=sum]
-         └─ join left [p.k = m.k, p.tag = m.tag]
+         └─ join left [p.k = m.k, p.tag = m.tag] build=right
             ├─ source preserved AS p
             └─ aggregate keys=[m.k, m.tag] aggs=[__join_count_0__=count, __join_count_1__=count]
                └─ source matches AS m

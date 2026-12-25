@@ -1,6 +1,6 @@
 project (n, ln, rn, lv, rv)
 └─ aggregate aggs=[count_0=count, count_1=count, count_2=count, sum_0=sum, sum_1=sum]
-   └─ join full [l.k = r.k]
+   └─ join full [l.k = r.k] build=auto
       ├─ project (l.v, l.k)
       │  └─ join inner
       │     ├─ join inner

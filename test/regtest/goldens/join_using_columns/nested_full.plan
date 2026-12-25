@@ -1,9 +1,9 @@
 sort [x asc]
 └─ project (x, tx, ux, wx, p, q, r)
    └─ project (x, t.x, t.p, u.x, u.q, w.x, w.r)
-      └─ join full [x = w.x]
+      └─ join full [x = w.x] build=auto
          ├─ project (x, t.x, t.p, u.x, u.q)
-         │  └─ join full [t.x = u.x]
+         │  └─ join full [t.x = u.x] build=auto
          │     ├─ source t AS t
          │     └─ source u AS u
          └─ source w AS w

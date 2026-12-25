@@ -1,6 +1,6 @@
 sort [cv asc, ov asc]
 └─ project (ck, cv, ok, ov)
-   └─ join left [c.ck = o.ok] emit-filter 1 from left
+   └─ join left [c.ck = o.ok] build=left emit-filter 1 from left
       ├─ filter (== |c.grp| 1)
       │  └─ source c AS c row-groups (== |c.grp| 1)
       └─ source o AS o use-filter 1 keys=[o.ok]

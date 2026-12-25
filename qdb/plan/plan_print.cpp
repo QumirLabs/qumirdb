@@ -1,5 +1,6 @@
 #include <qdb/plan/plan_print.h>
 
+#include <qdb/exec/planner_helpers.h>
 #include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/ops/cte_ref.h>
 #include <qdb/plan/ops/filter.h>
@@ -36,6 +37,9 @@ std::string JoinPlanLabel(const TJoinOperator& join) {
     }
     if (!keys.empty()) {
         label += "]";
+        // The decision lowering takes; EXPLAIN knows no settings, so the default table.
+        label += " build=" + std::string(JoinBuildSideName(
+            ChooseJoinBuildSide(join, NScheduler::TJoinSettings{}.Table)));
     }
     if (const auto& runtimeFilter = join.RuntimeFilter()) {
         label += " emit-filter " + std::to_string(runtimeFilter->Id) + " from "

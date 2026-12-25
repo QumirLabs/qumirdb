@@ -1,6 +1,6 @@
 project (cnt) (rows≈1 cost≈5.3K)
 └─ aggregate aggs=[count_0=count] (rows≈1 cost≈5.3K)
-   └─ join inner [__scalar_0__ = t.grp] emit-filter 1 from left (rows≈8 cost≈5.2K)
+   └─ join inner [__scalar_0__ = t.grp] build=left emit-filter 1 from left (rows≈8 cost≈5.2K)
       ├─ project (__scalar_0__) (rows≈1 cost≈716)
       │  └─ aggregate keys=[grp] (rows≈5 cost≈696)
       │     └─ project (grp) (rows≈5 cost≈676)

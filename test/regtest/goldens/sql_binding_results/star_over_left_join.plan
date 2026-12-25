@@ -1,5 +1,5 @@
 sort [x asc, y asc]
 └─ project (x, y, z)
-   └─ join left [t.x = u.x]
+   └─ join left [t.x = u.x] build=right
       ├─ source t AS t
       └─ source u AS u

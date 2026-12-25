@@ -11,6 +11,7 @@
 #include <qdb/plan/passes/hop_windows.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/pipeline.h>
+#include <qdb/plan/plan_print.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/scheduler/settings/settings.h>
 
@@ -393,6 +394,27 @@ TEST(StreamPlan, JoinBuildsTheTable) {
                 })) << sql;
             }
         }
+    }
+}
+
+// EXPLAIN prints the side the lowering builds: the table, never the stream.
+TEST(StreamPlan, ExplainShowsTheBuildSide) {
+    NQdb::TNdvMockSource s({"ts", "k"}, {}, 1000, {1000, 1000});
+    s.Stream = true;
+    NQdb::TNdvMockSource t({"k", "v"}, {}, 100000000, {1000, 10});
+    std::map<std::string, ITable*> tables = {{"s", &s}, {"t", &t}};
+
+    for (const std::string sql : {
+        "SELECT t.v FROM s JOIN t ON s.k = t.k",
+        "SELECT t.v FROM t JOIN s ON s.k = t.k",
+    }) {
+        auto plan = OptimizedPlan(sql, tables);
+        ASSERT_NE(plan, nullptr);
+        auto maybeJoin = Find<TJoinOperator>(plan);
+        ASSERT_TRUE(maybeJoin) << sql;
+        auto join = maybeJoin.Cast();
+        const std::string side = Reads(join->Left(), s) ? " build=right" : " build=left";
+        EXPECT_NE(PlanLabel(join).find(side), std::string::npos) << sql << ": " << PlanLabel(join);
     }
 }
 

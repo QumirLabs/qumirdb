@@ -1,6 +1,6 @@
 sort [sname asc, sk asc, rname asc]
 └─ project (sk, sname, rk, rname)
-   └─ join left [s.sk = r.rk]
+   └─ join left [s.sk = r.rk] build=right
       ├─ filter (== |s.sq| 2)
       │  └─ source s AS s row-groups (== |s.sq| 2)
       └─ source r AS r

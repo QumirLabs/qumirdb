@@ -1,5 +1,5 @@
 project (value)
-└─ join inner [r.key = s.key]
+└─ join inner [r.key = s.key] build=left
    ├─ filter (! (call qdb_is_null |r.key|))
    │  └─ source returns AS r row-groups (! (call qdb_is_null |r.key|))
    └─ source sales AS s

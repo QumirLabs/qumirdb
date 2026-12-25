@@ -1,6 +1,6 @@
 cte #0 (materialized, ×2):
 project (y, z)
-└─ join inner [ju.x = jt.x]
+└─ join inner [ju.x = jt.x] build=left
    ├─ source ju AS ju
    └─ source jt AS jt
 main:

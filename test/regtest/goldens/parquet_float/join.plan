@@ -1,6 +1,6 @@
 sort [id asc]
 └─ project (id, f, n)
-   └─ join inner [b.d = __join_key_0__]
+   └─ join inner [b.d = __join_key_0__] build=right
       ├─ source t AS b
       └─ project (a.id, a.f, __join_key_0__)
          └─ source t AS a

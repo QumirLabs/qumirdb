@@ -1,5 +1,5 @@
 sort [sname asc, sk asc, rname asc]
 └─ project (rk, rname, rq, sk, sname)
-   └─ join right [r.rk = s.sk]
+   └─ join right [r.rk = s.sk] build=left
       ├─ source r AS r
       └─ source s AS s

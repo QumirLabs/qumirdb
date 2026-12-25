@@ -1,6 +1,6 @@
 project (k)
 └─ project (sa.k)
-   └─ join left_semi [__join_expr_0__ = __qdb_in__s]
+   └─ join left_semi [__join_expr_0__ = __qdb_in__s] build=left
       ├─ project (sa.k, __join_expr_0__)
       │  └─ source sa AS sa
       └─ project (__qdb_in__s)

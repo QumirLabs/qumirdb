@@ -1,5 +1,5 @@
 project (id)
-└─ join inner [t.d = __join_key_0__]
+└─ join inner [t.d = __join_key_0__] build=right
    ├─ source date_values AS t
    └─ project (__join_key_0__)
       └─ project (m.mt)

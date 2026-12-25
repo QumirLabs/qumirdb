@@ -1,6 +1,6 @@
 project (x, y)
 └─ filter (|| (! (call qdb_is_null __in_mark_0__)) (== |t.y| 4))
-   └─ join left [t.x = __in_mark_0__]
+   └─ join left [t.x = __in_mark_0__] build=right
       ├─ source t AS t
       └─ project (__in_mark_0__)
          └─ aggregate keys=[__in_mark_0__]

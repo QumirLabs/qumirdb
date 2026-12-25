@@ -1,4 +1,4 @@
 project (value)
-└─ join left_anti [s.key = r.key] residual (> |s.value| |r.value|)
+└─ join left_anti [s.key = r.key] build=right residual (> |s.value| |r.value|)
    ├─ source sales AS s
    └─ source returns AS r

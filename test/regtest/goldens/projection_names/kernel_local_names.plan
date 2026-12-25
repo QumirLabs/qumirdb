@@ -2,7 +2,7 @@ sort [i asc]
 └─ project (i, c, s, u)
    └─ aggregate keys=[b.i] aggs=[count_0=count, sum_0=sum, max_0=max]
       └─ project (b.i, arg_0, arg_1)
-         └─ join inner [a.cols = b.k] residual (> (+ (+ |a.n| |b.i|) |b.rowset|) 6)
+         └─ join inner [a.cols = b.k] build=auto residual (> (+ (+ |a.n| |b.i|) |b.rowset|) 6)
             ├─ project (a.n, a.cols, a.selection, a.left_row, a.upper)
             │  └─ filter (&& (&& (&& (&& (&& (> n 1) (!= cols (cast "z" <named StringView>))) (> __c0_value 2)) (> __arena__ 3)) (!= (call strcat cols (cast "y" <named StringView>)) (cast "zz" <named StringView>))) (!= (call regexp_replace cols (cast "x" <named StringView>) (cast "q" <named StringView>)) (cast "q" <named StringView>)))
             │     └─ top-sort [n asc] limit 10

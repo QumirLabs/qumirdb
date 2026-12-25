@@ -1,5 +1,5 @@
 project (value)
 └─ filter (call qdb_is_null |r.key|)
-   └─ join full [s.key = r.key]
+   └─ join full [s.key = r.key] build=auto
       ├─ source sales AS s
       └─ source returns AS r

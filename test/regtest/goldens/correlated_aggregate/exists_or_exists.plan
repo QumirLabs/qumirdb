@@ -1,5 +1,5 @@
 project (c)
-└─ join left_semi [t.a = __exists_key__] emit-filter 1 from left
+└─ join left_semi [t.a = __exists_key__] build=left emit-filter 1 from left
    ├─ filter (call qdb_in_list |t.a| 1 2)
    │  └─ source t AS t row-groups (call qdb_in_list |t.a| 1 2)
    └─ union-all

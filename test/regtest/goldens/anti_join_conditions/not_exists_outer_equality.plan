@@ -1,4 +1,4 @@
 project (id)
-└─ join left_anti [t.id = s.k] residual (== |t.id| |t.a|)
+└─ join left_anti [t.id = s.k] build=left residual (== |t.id| |t.a|)
    ├─ source t AS t
    └─ source s AS s

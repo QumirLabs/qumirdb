@@ -1,6 +1,6 @@
 sort [sname asc, sk asc, rname asc]
 └─ project (sk, sname, rk, rname)
-   └─ join left [s.sk = r.rk]
+   └─ join left [s.sk = r.rk] build=right
       ├─ filter (call qdb_in_list |s.sk| 1 2 4)
       │  └─ source s AS s row-groups (call qdb_in_list |s.sk| 1 2 4)
       └─ filter (&& (== |r.rq| 1) (call qdb_in_list |r.rk| 1 2 4))

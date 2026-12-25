@@ -1,6 +1,6 @@
 sort [y asc]
 └─ project (y)
-   └─ join left_semi [t.x = u.x]
+   └─ join left_semi [t.x = u.x] build=right
       ├─ source t AS t
       └─ filter (> |u.z| 150)
          └─ source u AS u row-groups (> |u.z| 150)

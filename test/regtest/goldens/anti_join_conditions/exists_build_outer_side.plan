@@ -1,17 +1,17 @@
 union-all
 ├─ project (kind, id)
-│  └─ join left_semi [t.a = w.k]
+│  └─ join left_semi [t.a = w.k] build=left
 │     ├─ source t AS t
 │     └─ source w AS w
 ├─ project (kind, id)
-│  └─ join left_anti [t_1.a = w_1.k]
+│  └─ join left_anti [t_1.a = w_1.k] build=left
 │     ├─ source t AS t_1
 │     └─ source w AS w_1
 ├─ project (kind, id)
-│  └─ join left_semi [t_2.a = w_2.k] residual (> |w_2.v| |t_2.b|)
+│  └─ join left_semi [t_2.a = w_2.k] build=left residual (> |w_2.v| |t_2.b|)
 │     ├─ source t AS t_2
 │     └─ source w AS w_2
 └─ project (kind, id)
-   └─ join left_anti [t_3.a = w_3.k] residual (> |w_3.v| |t_3.b|)
+   └─ join left_anti [t_3.a = w_3.k] build=left residual (> |w_3.v| |t_3.b|)
       ├─ source t AS t_3
       └─ source w AS w_3

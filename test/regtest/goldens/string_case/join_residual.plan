@@ -1,5 +1,5 @@
 sort [k asc]
 └─ project (k, id)
-   └─ join inner [n.id = t.k] residual (!= |t.t| (call upper |n.name|))
+   └─ join inner [n.id = t.k] build=left residual (!= |t.t| (call upper |n.name|))
       ├─ source n AS n
       └─ source t AS t

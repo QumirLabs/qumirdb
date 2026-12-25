@@ -1,4 +1,4 @@
 project (key)
-└─ join left_anti [s.key = r.key, s.value = r.value]
+└─ join left_anti [s.key = r.key, s.value = r.value] build=left
    ├─ source sales AS s
    └─ source returns AS r

@@ -1,5 +1,5 @@
 project (ux, tx, y)
-└─ join inner [t.y = u.y]
+└─ join inner [t.y = u.y] build=right
    ├─ project (t.x, t.y)
    │  └─ project (x, y)
    │     └─ project (u.x, u.y)

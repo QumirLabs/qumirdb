@@ -1,6 +1,6 @@
 sort [g asc]
 └─ project (g, m)
-   └─ join left [gb_0 = __in_mark_0__]
+   └─ join left [gb_0 = __in_mark_0__] build=right
       ├─ aggregate keys=[gb_0]
       │  └─ project (gb_0)
       │     └─ source t AS t

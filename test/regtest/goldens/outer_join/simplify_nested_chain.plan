@@ -1,7 +1,7 @@
 project (cv, ov, pv)
-└─ join inner [p.pk = o.flag]
+└─ join inner [p.pk = o.flag] build=left
    ├─ filter (== |p.pv| 1)
    │  └─ source p AS p row-groups (== |p.pv| 1)
-   └─ join inner [o.ok = c.ck]
+   └─ join inner [o.ok = c.ck] build=right
       ├─ source o AS o
       └─ source c AS c

@@ -1,5 +1,5 @@
 project (a, c)
-└─ join inner [t.c = __scalar_0__, t.a = __corr_0_0__]
+└─ join inner [t.c = __scalar_0__, t.a = __corr_0_0__] build=left
    ├─ source t AS t
    └─ project (__corr_0_0__, __scalar_0__)
       └─ aggregate keys=[v.a] aggs=[min_0=min]

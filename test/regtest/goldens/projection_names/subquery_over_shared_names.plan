@@ -1,5 +1,5 @@
 project (id, b)
 └─ project (d.id, d.b)
-   └─ join inner [u.id = t.id]
+   └─ join inner [u.id = t.id] build=right
       ├─ source u AS u
       └─ source t AS t

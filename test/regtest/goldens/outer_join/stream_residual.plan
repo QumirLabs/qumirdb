@@ -1,5 +1,5 @@
 sort [sname asc, sk asc, rname asc]
 └─ project (sk, sname, sq, rk, rname, rq)
-   └─ join left [s.sk = r.rk] residual (< |s.sq| |r.rq|)
+   └─ join left [s.sk = r.rk] build=right residual (< |s.sq| |r.rq|)
       ├─ source s AS s
       └─ source r AS r

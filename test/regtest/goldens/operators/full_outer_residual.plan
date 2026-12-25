@@ -1,4 +1,4 @@
 project (k, v, rk, w)
-└─ join full [l.k = r.rk] residual (< |l.v| |r.w|)
+└─ join full [l.k = r.rk] build=auto residual (< |l.v| |r.w|)
    ├─ source l AS l
    └─ source r AS r
