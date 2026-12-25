@@ -7,7 +7,6 @@
 #include <qdb/io/parquet/source.h>
 #include <qdb/kernel/query_modules.h>
 #include <qdb/plan/build.h>
-#include <qdb/plan/internal_names.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/pipeline.h>
 #include <qdb/plan/plan_print.h>
@@ -124,8 +123,7 @@ std::expected<std::string, std::string> BuildPlanText(std::istream& input) {
     std::ostringstream output;
     NSexp::PrintRelPlan(output, *plan);
     output << '\n';
-    // The s-expression keeps internal names as they are, so that it reads back; the golden shows them.
-    return PrintableName(output.str());
+    return output.str();
 }
 
 TValue ReadJson(const fs::path& path) {
