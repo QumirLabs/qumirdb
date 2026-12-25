@@ -1819,6 +1819,11 @@ TEST(ExecPlanBuilder, HashJoinGraphRunsFromItsSerializedSpec) {
             // Four scan lanes per side shuffle into two partition joins.
             EXPECT_EQ(CountNodes<NScheduler::THashJoinNode>(spec), 2u);
             EXPECT_EQ(JoinHashEntries(spec), (std::vector<uint32_t>{0, 0, 0, 0, 1, 1, 1, 1}));
+            // Shuffles of tables keep their batches open until they fill or the input ends.
+            EXPECT_TRUE(std::ranges::none_of(spec.Nodes, [](const auto& node) {
+                const auto* shuffle = std::get_if<NScheduler::THashShuffleNode>(&node.Body);
+                return shuffle && shuffle->StreamInput;
+            }));
         });
     EXPECT_EQ(rows.size(), 1u + 170u);
 }
@@ -2077,6 +2082,16 @@ TEST(ExecPlanBuilder, StreamJoinDeliversRowsBeforeTheStreamEnds) {
     const auto settings = MultiSettings();
     auto plan = BuildSqlPlan("SELECT e.ts, s.name FROM events e JOIN syms s ON e.kind = s.id", sources);
     auto lowered = NScheduler::LowerPlanToGraph(plan, SharedTestTypes(), settings, nullptr, TestAnnotation());
+    // Only the shuffles of the stream, the left input, pass on their open batches early.
+    std::vector<std::pair<std::string, bool>> shuffles;
+    for (const auto& record : lowered.NodeSpecs) {
+        if (const auto* shuffle = record ? std::get_if<NScheduler::THashShuffleNode>(&record->Body) : nullptr) {
+            shuffles.emplace_back(record->DebugLabel, shuffle->StreamInput);
+        }
+    }
+    std::ranges::sort(shuffles);
+    EXPECT_EQ(shuffles, (std::vector<std::pair<std::string, bool>>{
+        {"join-left-repartition", true}, {"join-left-repartition", true}, {"join-right-repartition", false}}));
     TCollectSink sink;
     NScheduler::AttachSink(lowered, sink);
     FinalizeKernels(lowered.Kernels, SharedTestTypes(), lowered.Annotation, settings.Kernel.Backend);
