@@ -84,11 +84,11 @@ TKernelCompiler::THopDispatch HopKernels(const TTimeType& time) {
 std::shared_ptr<const THopCode> HopCode(
     const TTimeType& time, uint64_t slide, uint64_t size, uint64_t offset = 0)
 {
-    auto code = MakeHopCode(HopKernels(time), RowType(time), "ts", slide, size, offset);
-    if (!code) {
-        throw std::runtime_error(code.error().ToString());
+    auto plan = PlanHop(RowType(time), "ts", slide, size, offset);
+    if (!plan) {
+        throw std::runtime_error(plan.error().ToString());
     }
-    return *code;
+    return MakeHopCode(HopKernels(time), std::move(*plan));
 }
 
 struct TRow {
@@ -698,7 +698,7 @@ TEST_F(HopExec, UnsignedTimesAboveTheSignedRange) {
 }
 
 TEST_F(HopExec, WindowEndPastTheTimeTypeFails) {
-    // [100, 130) does not end at an i8 time: no wrapped $window_end.
+    // [100, 130) does not end at an i8 time: no wrapped window end.
     const TTimeType i8{.Kind = TIntegerType::I8, .Width = 1};
     int destroyed = 0;
     EXPECT_THROW(RunHop(HopCode(i8, 10, 30), {RowsAt({1, 105})}, {.Time = i8}, &destroyed), NQumir::TError);
@@ -725,16 +725,17 @@ TEST_F(HopExec, RunsOnTheVm) {
         .Backend = EKernelBackend::Vm,
     });
     const TTimeType date{.Kind = TIntegerType::I32, .Width = 4, .Date = true, .Nullable = true};
-    auto code = MakeHopCode(compiler.CompileHop(RowType(date), 0), RowType(date), "ts", 10, 30, 5);
-    ASSERT_TRUE(code) << code.error().ToString();
+    auto plan = PlanHop(RowType(date), "ts", 10, 30, 5);
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    const auto code = MakeHopCode(compiler.CompileHop(RowType(date), 0), std::move(*plan));
 
     auto rows = RowsAt({1, 5, 12, 18, 25, 31, 44, 47, 90});
     const std::vector<std::vector<TRow>> dense = {rows};
-    EXPECT_EQ(RunHop(*code, dense, {.Time = date}), OracleOf(dense, date, 10, 30, 5));
+    EXPECT_EQ(RunHop(code, dense, {.Time = date}), OracleOf(dense, date, 10, 30, 5));
     rows[2].Selected = false;
     rows[6].Time.reset();
     const std::vector<std::vector<TRow>> sparse = {rows};
-    EXPECT_EQ(RunHop(*code, sparse, {.Time = date}), OracleOf(sparse, date, 10, 30, 5));
+    EXPECT_EQ(RunHop(code, sparse, {.Time = date}), OracleOf(sparse, date, 10, 30, 5));
 }
 
 // The batch lives until its last window is released, in any order of release.
@@ -965,8 +966,8 @@ TEST_F(HopExec, UnsupportedColumnsFailWhenPrepared) {
     const auto i64 = types.MakeInteger();
     const auto error = [&](std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>> fields) -> std::string {
         TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-        auto code = CompileHopCode(compiler, *types.MakeStruct(std::move(fields)), "ts", 10, 30, 0);
-        return code ? "" : code.error().ToString();
+        auto plan = CompileHopPlan(compiler, *types.MakeStruct(std::move(fields)), "ts", 10, 30, 0);
+        return plan ? "" : plan.error().ToString();
     };
 
     // A bool column is bit-packed and a DictString column is codes into a dictionary
@@ -990,17 +991,7 @@ TEST_F(HopExec, UnsupportedColumnsFailWhenPrepared) {
 }
 
 TEST_F(HopExec, BatchThatBreaksItsSchemaFails) {
-    // The schema says a plain string; a dictionary column would be cut as one.
-    TStringDictionary dictionary{};
     int destroyed = 0;
-    {
-        THopHarness harness(HopCode(TimeI64, 10, 30));
-        TRowSet batch = MakeBatch(RowsAt({1, 2}), {}, &destroyed);
-        batch.Columns[2].Dictionary = &dictionary;
-        ASSERT_TRUE(harness.Input.Push(0, std::move(batch)));
-        EXPECT_THROW(harness.Task->Execute(), std::logic_error);
-    }
-    EXPECT_EQ(destroyed, 1);
     {
         THopHarness harness(HopCode(TimeI64, 10, 30));
         TRowSet batch = MakeBatch(RowsAt({1, 2}), {}, &destroyed);
@@ -1008,7 +999,21 @@ TEST_F(HopExec, BatchThatBreaksItsSchemaFails) {
         ASSERT_TRUE(harness.Input.Push(0, std::move(batch)));
         EXPECT_THROW(harness.Task->Execute(), std::logic_error);
     }
-    EXPECT_EQ(destroyed, 2);
+    EXPECT_EQ(destroyed, 1);
+}
+
+// Only a DictString column reads its Dictionary; a join leaves it unset in the others.
+TEST_F(HopExec, IgnoresTheDictionaryOfAPlainColumn) {
+    TStringDictionary dictionary{};
+    THopHarness harness(HopCode(TimeI64, 10, 30));
+    TRowSet batch = MakeBatch(RowsAt({1, 2}), {});
+    batch.Columns[1].Dictionary = &dictionary;
+    batch.Columns[2].Dictionary = &dictionary;
+    ASSERT_TRUE(harness.Input.Push(0, std::move(batch)));
+    EXPECT_NO_THROW(harness.Task->Execute());
+    auto window = harness.Fetch();
+    ASSERT_TRUE(window);
+    Release(&*window);
 }
 
 int main(int argc, char** argv) {

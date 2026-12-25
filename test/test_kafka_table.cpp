@@ -50,7 +50,6 @@
 #include <numeric>
 #include <optional>
 #include <ranges>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -715,19 +714,6 @@ std::string Value(std::span<const TRow> rows) {
     return value;
 }
 
-// The lines of `csv` after its header, sorted: a stream has no order.
-std::vector<std::string> SortedRows(const std::string& csv) {
-    std::vector<std::string> lines;
-    std::istringstream input(csv);
-    std::string line;
-    std::getline(input, line);
-    while (std::getline(input, line)) {
-        lines.push_back(line);
-    }
-    std::ranges::sort(lines);
-    return lines;
-}
-
 std::vector<std::string> Sorted(std::vector<std::string> lines) {
     std::ranges::sort(lines);
     return lines;
@@ -929,6 +915,25 @@ TEST_F(KafkaQuery, TailsThroughAnOutage) {
     }
     Kafka.Flush();
     ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    Node.Cancel(query);
+    ASSERT_EQ(answer.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_FALSE(answer.get().Response);
+    Node.AwaitGraphs();
+}
+
+// HOP over a table without an end passes each row on, once per window, as it comes.
+TEST_F(KafkaQuery, HopPassesTheRowsOfAStreamOn) {
+    ASSERT_TRUE(Node.Run("SELECT ts FROM events"));
+    Node.AddKafkaTable("stream", Kafka.Brokers(), "events", "");
+    const auto text = std::make_shared<TAnswerText>();
+    auto [query, answer] = Node.Send("SELECT ts, kind FROM HOP(stream, ts, 4, 8)", text);
+    std::vector<std::string> expected;
+    for (const auto& row : Rows) {
+        // Windows [4n, 4n + 8), n >= 0: ts 0 to 3 lie in one window, later ones in two.
+        expected.insert(expected.end(), row.Ts < 4 ? 1 : 2, std::format("{},{}", row.Ts, row.Kind));
+    }
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    ASSERT_NE(answer.wait_for(std::chrono::seconds(0)), std::future_status::ready);
     Node.Cancel(query);
     ASSERT_EQ(answer.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     EXPECT_FALSE(answer.get().Response);

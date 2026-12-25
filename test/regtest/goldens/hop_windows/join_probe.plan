@@ -1,0 +1,6 @@
+project (label, c, s)
+└─ aggregate keys=[$window_start, d.label] aggs=[count_0=count, sum_0=sum]
+   └─ join inner [d.k = e.k] build=left
+      ├─ source d AS d
+      └─ hop
+         └─ source e AS e

@@ -151,6 +151,32 @@ struct TWindowPlanData {
     }
 };
 
+// What a HOP task (scheduler/tasks/hop.h) needs besides its kernel. Window n covers
+// the times [Offset + n * Slide, Offset + n * Slide + Size), n >= 0.
+struct THopPlanData {
+    // Index of the HOP kernel in the sink (0 without a sink).
+    uint32_t Kernel = 0;
+    int64_t TimeColumn = 0;
+    // Signed, Unsigned or Date; $window_start has this type, never NULL.
+    TValueType Time;
+    // One per input column: a fixed-width value or a plain string.
+    std::vector<TValueLayout> Layouts;
+    uint64_t Slide = 1;
+    uint64_t Size = 1;
+    uint64_t Offset = 0;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.Kernel);
+        v(self.TimeColumn);
+        v(self.Time);
+        v(self.Layouts);
+        v(self.Slide);
+        v(self.Size);
+        v(self.Offset);
+    }
+};
+
 // The plain data of a compiled aggregate kernel: the planner sizes its table
 // from it.
 struct TAggregateKernelMeta {

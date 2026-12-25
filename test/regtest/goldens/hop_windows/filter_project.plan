@@ -1,0 +1,4 @@
+project (ts, name, w)
+└─ hop
+   └─ filter (!= |e.k| 2)
+      └─ source e AS e row-groups (!= |e.k| 2)

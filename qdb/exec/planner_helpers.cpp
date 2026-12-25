@@ -3,6 +3,7 @@
 #include <qdb/exec/sort_key_ops.h>
 #include <qdb/io/row_layouts.h>
 #include <qdb/plan/ops/aggregate.h>
+#include <qdb/plan/ops/hop.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/limit.h>
 #include <qdb/plan/ops/late_materialize.h>
@@ -1177,6 +1178,11 @@ void PrintRuntimePlanNode(
     }
     if (auto node = TMaybeOp<TAggregateOperator>(root)) {
         out << "aggregate [JIT: update + finalize]\n";
+        PrintRuntimePlanNode(out, node.Cast()->Input(), depth + 1, table);
+        return;
+    }
+    if (auto node = TMaybeOp<THopOperator>(root)) {
+        out << "hop [window views of each batch]\n";
         PrintRuntimePlanNode(out, node.Cast()->Input(), depth + 1, table);
         return;
     }

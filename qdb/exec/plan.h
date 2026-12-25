@@ -34,6 +34,7 @@ enum class EExecPlanNodeKind {
     UnionAll,
     // Decodes the dictionary codes of a scan into dense strings.
     DictDecode,
+    Hop,
 };
 
 enum class EAggregatePhase {
@@ -63,6 +64,7 @@ inline std::string_view ExecPlanNodeKindName(EExecPlanNodeKind kind) {
         case EExecPlanNodeKind::LateMaterialize: return "late-materialize";
         case EExecPlanNodeKind::UnionAll: return "union-all";
         case EExecPlanNodeKind::DictDecode: return "dict-decode";
+        case EExecPlanNodeKind::Hop: return "hop";
     }
     return "unknown";
 }

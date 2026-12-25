@@ -4,6 +4,7 @@
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/ops/filter.h>
+#include <qdb/plan/ops/hop.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/late_materialize.h>
 #include <qdb/plan/ops/limit.h>
@@ -436,6 +437,12 @@ private:
             case EExecPlanNodeKind::LateMaterialize: {
                 auto* late = static_cast<const TLateMaterializeOperator*>(stage.Operator);
                 outputType = late->OutputColumns();
+                break;
+            }
+            case EExecPlanNodeKind::Hop: {
+                auto* hop = static_cast<const THopOperator*>(stage.Operator);
+                outputType = hop->TaskRowType(
+                    *Lowered_.Types, *static_cast<const TStructType*>(inputs[0].OutputType));
                 break;
             }
             case EExecPlanNodeKind::UnionAll:

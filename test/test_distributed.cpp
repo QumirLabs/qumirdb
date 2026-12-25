@@ -6206,6 +6206,27 @@ TEST(DistributedScheduler, QueryActorRunsCtesAcrossNodes) {
     }
 }
 
+// The HOP lanes travel in the graph spec and run on the node of their input lane.
+TEST(DistributedScheduler, QueryActorRunsHopAcrossNodes) {
+    TQueryCluster cluster;
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TDecimalsCompiler compiler;
+    for (const std::string sql : {
+             "SELECT id % 3 AS k, COUNT(*) AS n, SUM(d15) AS total, MIN(s) AS lo FROM HOP(t, id, 16, 40) GROUP BY id % 3",
+             "SELECT id, s FROM HOP(t, id, 16, 40, 4) WHERE id % 5 = 0",
+         }) {
+        for (const std::optional<size_t> width : {std::optional<size_t>(), std::optional<size_t>(4)}) {
+            SCOPED_TRACE(sql + " width " + std::to_string(width.value_or(2)));
+            std::vector<std::string> log;
+            const auto answer = cluster.Run(compiler, sql, width, log);
+            ASSERT_TRUE(answer);
+            ASSERT_TRUE(answer->Response) << answer->Response.error().ToString();
+            EXPECT_TRUE(std::ranges::contains(log, std::string("Query: started 2 fragments")));
+            EXPECT_EQ(SortedRows(*answer->Response), SortedRows(RunLocally(sql, cluster.Settings)));
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     std::vector<std::string> overrides;

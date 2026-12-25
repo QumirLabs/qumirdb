@@ -35,15 +35,19 @@ void THopOperator::AnnotateType(TTypeFactory& types) {
         throw std::logic_error("hop: no time column " + TimeColumn_ + " in the input");
     }
 
-    // Rows with a NULL time are dropped, so the window bounds are never NULL.
-    auto windowType = UnwrapNullableType(timeType);
+    // Rows with a NULL time are dropped, so the window start is never NULL.
     auto fields = inputSchema->Fields;
-    fields.emplace_back(std::string(WindowStartColumn), windowType);
-    fields.emplace_back(std::string(WindowEndColumn), windowType);
+    fields.emplace_back(std::string(WindowStartColumn), UnwrapNullableType(timeType));
 
     Type = types.MakeFunction(
         std::vector<TTypePtr>{inputSchema},
         types.MakeStruct(std::move(fields)));
+}
+
+TTypePtr THopOperator::TaskRowType(TTypeFactory& types, const TStructType& input) const {
+    auto fields = input.Fields;
+    fields.push_back(OutputColumns()->Fields.back());
+    return types.MakeStruct(std::move(fields));
 }
 
 std::vector<TColumnReference> THopOperator::ColumnReferences() const {

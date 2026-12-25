@@ -1,8 +1,7 @@
 #pragma once
 
+#include <qdb/exec/plan_data.h>
 #include <qdb/io/io.h>
-#include <qdb/io/rowset_ops.h>
-#include <qdb/io/value_type.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/scheduler/port.h>
 #include <qdb/scheduler/task.h>
@@ -20,9 +19,8 @@
 namespace NQdb {
 namespace NScheduler {
 
-// The prepared code of a HOP operator, shared by its tasks. Window n covers the
-// times [Offset + n * Slide, Offset + n * Slide + Size), n >= 0: the grid is
-// absolute, so the windows of every batch and of every lane agree.
+// The prepared code of a HOP operator, shared by its tasks. The grid of its windows
+// is absolute, so the windows of every batch and of every lane agree.
 struct THopCode {
     using TFillWindowStart = std::function<void(char* out, int64_t rows, uint64_t start)>;
     using TCompact = std::function<int64_t(TRowSet* input, TRowSet* output)>;
@@ -31,36 +29,33 @@ struct THopCode {
     TFillWindowStart FillWindowStart;
     TCompact Compact;
     TRebaseStringOffsets RebaseStringOffsets;
-    int64_t TimeColumn = 0;
-    // Signed, Unsigned or Date; $window_start has this type, never NULL.
-    TValueType Time;
-    // One per input column: a fixed-width value or a plain string.
-    std::vector<TValueLayout> Layouts;
-    uint64_t Slide = 1;
-    uint64_t Size = 1;
-    uint64_t Offset = 0;
+    THopPlanData Plan;
 };
 
-// Checks that HOP can window rows of `inputType` by `timeColumn` and binds `kernels`,
-// the CompileHop of the same row type and column. The time must be an integer or a
-// DATE, slide and size positive. A window shares the buffers of its batch from its
-// first row on, so every column needs a layout whose rows start at a byte: a bool
-// column (bit-packed) and a DictString column are refused here.
-std::expected<std::shared_ptr<const THopCode>, NQumir::TError> MakeHopCode(
-    TKernelCompiler::THopDispatch kernels,
+// Checks that HOP can window rows of `inputType` by `timeColumn`; the plan's Kernel
+// is left 0. The time must be an integer or a DATE, slide and size positive. A window
+// shares the buffers of its batch from its first row on, so every column needs a layout
+// whose rows start at a byte: a bool column (bit-packed) and a DictString column are
+// refused here.
+std::expected<THopPlanData, NQumir::TError> PlanHop(
     const NQumir::NAst::TStructType& inputType,
     const std::string& timeColumn,
     uint64_t slide,
     uint64_t size,
     uint64_t offset);
 
-std::expected<std::shared_ptr<const THopCode>, NQumir::TError> CompileHopCode(
+// PlanHop, then compiles its program: the plan's Kernel is the program's index in the
+// compiler's sink.
+std::expected<THopPlanData, NQumir::TError> CompileHopPlan(
     TKernelCompiler& compiler,
     const NQumir::NAst::TStructType& inputType,
     const std::string& timeColumn,
     uint64_t slide,
     uint64_t size,
     uint64_t offset);
+
+// Binds `kernels`, the program of the plan's rows and time column, to `plan`.
+std::shared_ptr<const THopCode> MakeHopCode(TKernelCompiler::THopDispatch kernels, THopPlanData plan);
 
 // One lane of HOP: repeats every row of its input once per window that holds it.
 // The output has the input columns and then $window_start, the start of the row's window.
