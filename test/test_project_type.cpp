@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <qdb/kernel/annotate_type.h>
-#include <qdb/plan/internal_names.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
 
@@ -261,7 +260,7 @@ TEST(ProjectType, InListExpansionUsesOneNullableLhsGuard) {
     const std::string printed = NQumir::NAst::NCore::PrintAst(expr);
     EXPECT_EQ(printed.find("qdb_in_list"), std::string::npos);
     EXPECT_EQ(CountOccurrences(printed, "qdb_sql_null"), 1u);
-    EXPECT_EQ(CountOccurrences(printed, "(field |" + NQdb::InternalName("nx0") + "| Valid)"), 1u);
+    EXPECT_EQ(CountOccurrences(printed, "(field |\\x01nx0| Valid)"), 1u);
     EXPECT_EQ(CountOccurrences(printed, "(||"), 2u);
 }
 
@@ -428,7 +427,7 @@ TEST(ProjectType, CaseMappingCallsTakeTheStringArena) {
     ASSERT_TRUE(IsNullable(type));
     EXPECT_TRUE(TMaybeType<TStringType>(NullableInner(type)));
     const std::string printed = NQumir::NAst::NCore::PrintAst(expr);
-    EXPECT_NE(printed.find("(call qdb_string_lower __arena__ (field |" + NQdb::InternalName("nx0") + "| Value))"),
+    EXPECT_NE(printed.find("(call qdb_string_lower __arena__ (field |\\x01nx0| Value))"),
         std::string::npos) << printed;
     EXPECT_THROW(AnnotateExprType(NQdb::TestTypes(), Parse("(call upper k)"), Schema(), NQdb::TestAnnotation()), NQumir::TError);
     EXPECT_THROW(AnnotateExprType(NQdb::TestTypes(), Parse("(call lower s s)"), Schema(), NQdb::TestAnnotation()), NQumir::TError);

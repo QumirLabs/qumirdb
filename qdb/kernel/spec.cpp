@@ -4,6 +4,7 @@
 #include <qdb/kernel/gen.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/plan/clone_expr.h>
+#include <qdb/plan/internal_names.h>
 #include <qdb/plan/passes/flatten_conjuncts.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/types/dict_string.h>
@@ -24,12 +25,13 @@ namespace NKernel {
 
 namespace {
 
+// The dump shows internal names as EXPLAIN does, also the field names of a struct.
 std::string TypeName(const NQumir::NAst::TTypePtr& type) {
-    return type ? type->ToString() : std::string("<null>");
+    return type ? PrintableName(type->ToString()) : std::string("<null>");
 }
 
 void PrintColumn(std::ostream& out, const TKernelColumnRef& column) {
-    out << column.Name << "#" << column.Index << ":" << TypeName(column.Type);
+    out << PrintableName(column.Name) << "#" << column.Index << ":" << TypeName(column.Type);
 }
 
 const NQumir::NAst::TStringLiteralExpr* StringLiteral(
@@ -543,7 +545,7 @@ void PrintKernelSpec(std::ostream& out, const TOperatorKernelSpec& spec) {
     } else {
         out << "\n";
         for (const auto& key : spec.Keys) {
-            out << "    " << key.Name << ":";
+            out << "    " << PrintableName(key.Name) << ":";
             if (key.Columns.empty()) {
                 out << " []";
             } else {
@@ -562,7 +564,7 @@ void PrintKernelSpec(std::ostream& out, const TOperatorKernelSpec& spec) {
     } else {
         out << "\n";
         for (const auto& agg : spec.Aggregates) {
-            out << "    " << agg.Name << ": " << agg.Func << "(";
+            out << "    " << PrintableName(agg.Name) << ": " << agg.Func << "(";
             if (agg.HasArg) {
                 PrintColumn(out, agg.Arg);
             } else {

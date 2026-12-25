@@ -73,6 +73,13 @@ function assertPrintableLabels(bundle) {
   }
 }
 
+// The physical text is for people too: no control byte but newline and tab.
+function assertPrintableText(bundle) {
+  const text = bundle.plans.physicalText;
+  const at = text.search(/[\x00-\x08\x0b-\x1f\x7f]/);
+  assert.equal(at, -1, `control byte in plans.physicalText: ${JSON.stringify(text.slice(Math.max(0, at - 40), at + 40))}`);
+}
+
 // The temporary-file rename keeps a golden replacement atomic if the run is
 // interrupted.
 function writeGolden(file, snapshot) {
@@ -93,6 +100,7 @@ async function checkSnapshot(context, name, mode) {
   const exec = browserExec(exported.bundle);
   assertStablePhysicalGroups(exported.bundle);
   assertPrintableLabels(exported.bundle);
+  assertPrintableText(exported.bundle);
   if (BUILD_SIDES[name]) {
     const joins = exec.nodes.filter(node => node.kind === 'kernel' && node.label.startsWith('join '));
     assert.ok(joins.length > 0, 'join stage is missing');
