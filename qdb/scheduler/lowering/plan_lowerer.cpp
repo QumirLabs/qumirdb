@@ -43,6 +43,7 @@
 #include <qdb/scheduler/lowering/pipeline_window.h>
 #include <qdb/scheduler/lowering/scan_split.h>
 #include <qdb/scheduler/lowering/task_factory.h>
+#include <qdb/scheduler/settings/settings.h>
 #include <qdb/scheduler/spec/graph_spec.h>
 
 #include <algorithm>

@@ -1,6 +1,7 @@
 #include <qdb/exec/planner_helpers.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/exec/sort_key_ops.h>
+#include <qdb/io/io.h>
 #include <qdb/io/row_layouts.h>
 #include <qdb/io/table.h>
 #include <qdb/plan/ops/aggregate.h>

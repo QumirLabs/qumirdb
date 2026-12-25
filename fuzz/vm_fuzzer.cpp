@@ -5,6 +5,7 @@
 #include <qdb/io/text/sink.h>
 #include <qdb/kernel/finalize.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
+#include <qdb/scheduler/settings/settings.h>
 
 #include <qumir/parser/type.h>
 

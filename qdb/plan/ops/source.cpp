@@ -1,4 +1,5 @@
 #include <qdb/plan/ops/source.h>
+#include <qdb/io/io.h>
 #include <qdb/io/table.h>
 #include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/project.h>
