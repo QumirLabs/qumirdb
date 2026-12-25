@@ -1,7 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <qdb/exec/kernel_rowset.h>
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/spec.h>
 #include <qdb/plan/types/nullable.h>

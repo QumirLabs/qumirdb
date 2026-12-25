@@ -1,5 +1,7 @@
 #include "rowset_ops.h"
 
+#include <qdb/io/io.h>
+
 #include <qumir/error.h>
 
 #include <cstring>

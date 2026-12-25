@@ -1,5 +1,7 @@
 #include "serialization.h"
 
+#include <qdb/io/io.h>
+
 #include <bit>
 #include <cassert>
 #include <concepts>

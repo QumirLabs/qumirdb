@@ -2,9 +2,9 @@
 
 #include <gtest/gtest.h>
 
-#include <qdb/io/io.h>
 #include <qdb/exec/instrumentation/operator.h>
 #include <qdb/exec/runtime_filter.h>
+#include <qdb/io/rowset.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/lib.h>
 #include <qdb/modules/qumirdb.h>

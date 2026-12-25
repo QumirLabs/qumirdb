@@ -10,7 +10,7 @@
 #include "test_types.h"
 #include "test_util.h"
 #include <qdb/exec/runtime_filter.h>
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/project.h>

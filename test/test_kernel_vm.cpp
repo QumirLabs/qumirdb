@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/kernel/annotate_type.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/finalize.h>

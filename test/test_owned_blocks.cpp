@@ -1,7 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <qdb/exec/kernel_rowset.h>
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/kernel/execution_context.h>
 #include <qdb/kernel/finalize.h>
 #include <qdb/kernel/generated.h>

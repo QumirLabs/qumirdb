@@ -8,7 +8,7 @@
 
 #include "plan_runner.h"
 #include "test_types.h"
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/passes/column_pruning.h>
 #include <qdb/plan/passes/typing.h>

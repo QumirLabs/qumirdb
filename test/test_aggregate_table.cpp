@@ -11,7 +11,7 @@
 
 #include <qdb/exec/instrumentation/operator.h>
 #include <qdb/exec/planner_helpers.h>
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 #include <qdb/kernel/aggregate_key.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/gen.h>

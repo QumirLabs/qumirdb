@@ -11,8 +11,9 @@
 namespace NQdb {
 namespace NScheduler {
 
-#ifdef __cpp_lib_hardware_interference_size
-inline constexpr size_t SpscLineSize = std::hardware_destructive_interference_size;
+// Apple M-series cache lines are 128 bytes, the others (x86, Linux aarch64) 64.
+#if defined(__APPLE__) && defined(__aarch64__)
+inline constexpr size_t SpscLineSize = 128;
 #else
 inline constexpr size_t SpscLineSize = 64;
 #endif

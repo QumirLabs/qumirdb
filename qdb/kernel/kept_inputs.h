@@ -1,6 +1,6 @@
 #pragma once
 
-#include <qdb/io/io.h>
+#include <qdb/io/rowset.h>
 
 #include <memory>
 #include <unordered_map>

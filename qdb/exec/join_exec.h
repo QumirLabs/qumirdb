@@ -1,8 +1,8 @@
 #pragma once
 
-#include <qdb/io/io.h>
 #include <qdb/exec/instrumentation/operator.h>
 #include <qdb/exec/plan_data.h>
+#include <qdb/io/rowset.h>
 #include <qdb/kernel/compiler.h>
 
 #include <cstdint>
