@@ -1,8 +1,10 @@
 #pragma once
 
-#include <qdb/io/rowset.h>
+#include <qdb/io/io_fwd.h>
 #include <qdb/io/rowset_ops.h>
-#include <qdb/kernel/generated.h>
+#include <qdb/kernel/generated_fwd.h>
+
+#include <qumir/parser/type.h>
 
 #include <cstdint>
 #include <memory>

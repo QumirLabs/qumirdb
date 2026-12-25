@@ -20,6 +20,7 @@
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/scheduler/connections/local.h>
+#include <qdb/scheduler/settings/settings.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>

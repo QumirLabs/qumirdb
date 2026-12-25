@@ -14,6 +14,7 @@
 #include "test_util.h"
 #include <qdb/io/io.h>
 #include <qdb/io/parquet/source.h>
+#include <qdb/io/string_codes.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/plan/build.h>

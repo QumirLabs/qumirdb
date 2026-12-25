@@ -3,6 +3,7 @@
 #include <qdb/exec/kernel_rowset.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/io/parquet/source.h>
+#include <qdb/io/string_codes.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/lowering/task_factory.h>

@@ -1,5 +1,6 @@
 #include <qdb/plan/passes/late_materialization.h>
 
+#include <qdb/io/table.h>
 #include <qdb/plan/internal_names.h>
 #include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/late_materialize.h>

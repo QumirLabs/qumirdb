@@ -1,7 +1,9 @@
 #include <qdb/exec/planner_helpers.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/exec/sort_key_ops.h>
+#include <qdb/io/io.h>
 #include <qdb/io/row_layouts.h>
+#include <qdb/io/table.h>
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/hop.h>
 #include <qdb/plan/ops/join.h>
@@ -19,6 +21,7 @@
 #include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/type_text.h>
+#include <qdb/scheduler/settings/settings.h>
 
 #include <qumir/parser/type.h>
 

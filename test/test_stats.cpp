@@ -20,6 +20,7 @@
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
+#include <qdb/scheduler/settings/settings.h>
 
 #include <qumir/parser/core/printer.h>
 #include <qumir/parser/type.h>

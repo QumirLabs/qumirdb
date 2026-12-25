@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <iosfwd>
 #include <memory>
 #include <optional>
 #include <span>
@@ -17,8 +18,7 @@
 #include <qdb/plan/ops/stats.h>
 
 #include "schema.h"
-#include "io.h"
-#include "string_codes.h"
+#include "io_fwd.h"
 
 namespace NQdb {
 

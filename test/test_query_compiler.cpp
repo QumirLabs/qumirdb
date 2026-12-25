@@ -7,6 +7,7 @@
 #include <qdb/modules/qumirdb.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
+#include <qdb/scheduler/settings/settings.h>
 #include <qdb/utils/module_path.h>
 
 #include <gtest/gtest.h>

@@ -4,6 +4,7 @@
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/io/io.h>
 #include <qdb/io/table.h>
+#include <qdb/kernel/generated_fwd.h>
 #include <qdb/kernel/regex.h>
 #include <qdb/plan/ops/join_type.h>
 #include <qdb/scheduler/connection.h>
@@ -23,7 +24,6 @@
 
 namespace NQdb {
 
-struct TKernelSlot;
 struct TRuntimeContext;
 
 namespace NScheduler {
