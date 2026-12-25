@@ -1,5 +1,6 @@
 #include <qdb/plan/passes/late_materialization.h>
 
+#include <qdb/plan/internal_names.h>
 #include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/late_materialize.h>
 #include <qdb/plan/ops/limit.h>
@@ -270,7 +271,7 @@ TOperatorPtr ApplyLateMaterialization(
         return root;
     }
     if (HasPhysicalRowIdCollision(*chain->Source)) {
-        SetReason(diagnostics, "source contains a physical __row_id__ column");
+        SetReason(diagnostics, "source contains a physical " + PrintableName(InternalRowIdColumnName) + " column");
         return root;
     }
 

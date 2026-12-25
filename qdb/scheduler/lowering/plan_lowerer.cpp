@@ -29,6 +29,7 @@
 #include <qdb/plan/ops/window.h>
 #include <qdb/plan/passes/hop_windows.h>
 #include <qdb/plan/passes/runtime_filters.h>
+#include <qdb/plan/plan_print.h>
 #include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/dict_string.h>
@@ -1696,13 +1697,7 @@ private:
         if (join.Keys().empty()) {
             return "cross-join " + std::string(JoinTypeName(join.JoinType()));
         }
-        std::string label = "join " + std::string(JoinTypeName(join.JoinType()));
-        const auto& keys = join.Keys();
-        for (size_t i = 0; i < keys.size(); ++i) {
-            label += (i ? ", " : " [") + keys[i].Left
-                + (keys[i].NullsEqual ? " IS NOT DISTINCT FROM " : " = ") + keys[i].Right;
-        }
-        label += "]";
+        std::string label = "join " + std::string(JoinTypeName(join.JoinType())) + JoinKeysLabel(join);
         if (join.Filter()) {
             label += " residual";
         }

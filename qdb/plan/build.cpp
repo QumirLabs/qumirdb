@@ -3187,7 +3187,7 @@ std::expected<TRelation, TError> BuildSelect(
     // Extracts scalar subqueries out of a finished projection list, broadcasting
     // each onto `n` (uncorrelated -> keyless left join; correlated -> decorrelated
     // left join). Shares `subqueries` with the WHERE/HAVING extraction so the
-    // __scalar_N__ names stay unique. Called just before the final project so the
+    // $scalar_N names stay unique. Called just before the final project so the
     // broadcast joins attach above any aggregate (matching HAVING).
     auto extractProjectionSubqueries =
         [&](std::vector<TProjectionSpec>& projs, TRelation& n)

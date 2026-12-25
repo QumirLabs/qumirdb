@@ -7,6 +7,7 @@
 #include <qdb/kernel/query_modules.h>
 #include <qdb/kernel/vm_function.h>
 #include <qdb/plan/clone_expr.h>
+#include <qdb/plan/internal_names.h>
 #include <qdb/plan/passes/flatten_conjuncts.h>
 #include <qdb/plan/passes/flatten_disjuncts.h>
 #include <qdb/modules/qumirdb.h>
@@ -1552,7 +1553,7 @@ TTypePtr ResultTypeUnary(NQumir::NAst::TTypeFactory& types, TOperator op, const 
 TExprPtr BindTemp(const TExprPtr& expr, std::vector<TExprPtr>& stmts, uint64_t& counter,
     TLocation loc)
 {
-    std::string name = "__nx" + std::to_string(counter++);
+    std::string name = InternalName("nx" + std::to_string(counter++));
     auto var = NQumir::MakeIntrusive<TVarStmt>(loc, name, nullptr);
     var->Init() = expr;
     stmts.push_back(var);
@@ -3729,7 +3730,7 @@ private:
             auto [value, type] = TypeUntypedNull(Types_,
                 ExpandTree(Types_, node, *Types_.MakeStruct(std::vector(Fields_)), Annotation_, Tables_),
                 UntypedNullValueType(Types_));
-            const auto name = "__shared" + std::to_string(Locals_.size()) + "__";
+            const auto name = InternalName("shared" + std::to_string(Locals_.size()));
             Fields_.emplace_back(name, type);
             Locals_.push_back({name, type, value});
             node = Ident(name, node->Location);

@@ -169,12 +169,14 @@ one CTE definition or the main query reads the table again (`date_dim`,
 
 Columns that the engine adds under fixed names, wherever it adds them, have
 internal names: a subquery's outputs, the bounds of a HOP window, the join keys
-that passes compute, the grouping-set id, the Parquet row locator. An internal
-name starts with the control character U+0001. The lexer refuses it in quoted
-identifiers, and the builder refuses a table whose column name holds it, so no
-SQL name or table column equals an internal name. EXPLAIN shows the character as
-`$` (`$scalar_0`). Generated names that skip every name of their SELECT, such as
-aggregate slots (`count_0`) and sort helpers, need no marker.
+that passes compute, the grouping-set id, the Parquet row locator. So do the
+temporaries that kernel expansion puts beside input columns (a nullable operand,
+a shared operand). An internal name starts with the control character U+0001.
+The lexer refuses it in quoted identifiers, and the builder refuses a table
+whose column name holds it, so no SQL name or table column equals an internal
+name. EXPLAIN shows the character as `$` (`$scalar_0`). Generated names that
+skip every name of their SELECT, such as aggregate slots (`count_0`) and sort
+helpers, need no marker.
 
 Grouping expressions and aggregate calls bind against the aggregate input, and
 the SELECT output is typed before DISTINCT and ORDER BY. Stars expand over the

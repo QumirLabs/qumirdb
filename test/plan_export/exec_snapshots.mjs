@@ -62,6 +62,17 @@ function assertStablePhysicalGroups(bundle) {
   assert.deepEqual(bundle.graph, physical, 'legacy physical graph mirror drifted');
 }
 
+// Graph labels show an internal name as $name: its marker byte is for bindings only.
+function assertPrintableLabels(bundle) {
+  for (const graph of Object.values(bundle.graphs)) {
+    for (const node of graph.nodes) {
+      for (const label of [node.label, node.details?.label]) {
+        assert.ok(!label?.includes('\u0001'), `raw internal name in label ${JSON.stringify(label)}`);
+      }
+    }
+  }
+}
+
 // The temporary-file rename keeps a golden replacement atomic if the run is
 // interrupted.
 function writeGolden(file, snapshot) {
@@ -81,6 +92,7 @@ async function checkSnapshot(context, name, mode) {
   const exported = await exportCase(test, context.qdb, { options });
   const exec = browserExec(exported.bundle);
   assertStablePhysicalGroups(exported.bundle);
+  assertPrintableLabels(exported.bundle);
   if (BUILD_SIDES[name]) {
     const joins = exec.nodes.filter(node => node.kind === 'kernel' && node.label.startsWith('join '));
     assert.ok(joins.length > 0, 'join stage is missing');

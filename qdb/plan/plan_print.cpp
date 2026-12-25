@@ -53,11 +53,8 @@ std::string ExprLine(const NQumir::NAst::TExprPtr& expr) {
             .Pretty = false, .ShortNamedTypes = PlanNamedTypes(), .Names = &names});
 }
 
-std::string JoinPlanLabel(
-    const TJoinOperator& join,
-    std::optional<NScheduler::EJoinTableKind> joinTable)
-{
-    std::string label = "join " + std::string(JoinTypeName(join.JoinType()));
+std::string JoinKeysLabel(const TJoinOperator& join) {
+    std::string label;
     const auto& keys = join.Keys();
     for (size_t i = 0; i < keys.size(); ++i) {
         label += (i ? ", " : " [") + PrintableName(keys[i].Left)
@@ -65,10 +62,18 @@ std::string JoinPlanLabel(
     }
     if (!keys.empty()) {
         label += "]";
-        // The decision lowering takes; no mark join kernel exists to build.
-        if (joinTable && join.JoinType() != EJoinType::LeftMark) {
-            label += " build=" + std::string(JoinBuildSideName(ChooseJoinBuildSide(join, *joinTable)));
-        }
+    }
+    return label;
+}
+
+std::string JoinPlanLabel(
+    const TJoinOperator& join,
+    std::optional<NScheduler::EJoinTableKind> joinTable)
+{
+    std::string label = "join " + std::string(JoinTypeName(join.JoinType())) + JoinKeysLabel(join);
+    // The decision lowering takes; no mark join kernel exists to build.
+    if (!join.Keys().empty() && joinTable && join.JoinType() != EJoinType::LeftMark) {
+        label += " build=" + std::string(JoinBuildSideName(ChooseJoinBuildSide(join, *joinTable)));
     }
     if (const auto& runtimeFilter = join.RuntimeFilter()) {
         label += " emit-filter " + std::to_string(runtimeFilter->Id) + " from "

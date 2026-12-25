@@ -18,6 +18,8 @@
 namespace NQdb {
 
 std::string ExprLine(const NQumir::NAst::TExprPtr& expr);
+// " [l = r, ...]" with the names as EXPLAIN shows them; empty for a join without keys.
+std::string JoinKeysLabel(const TJoinOperator& join);
 // A join line names its build side only when `joinTable` is given: the side
 // depends on the table the engine runs.
 std::string JoinPlanLabel(

@@ -1,0 +1,17 @@
+{
+  "schema": "<struct (n i64) (a <named Nullable [i64]>) (b <named Nullable [bool]>) (c i64)>",
+  "rows": [
+    ["0", "1", false, "3"],
+    ["1", "3", false, "5"],
+    ["2", "5", false, "7"],
+    ["3", "7", true, "6"],
+    ["4", "5", false, "9"],
+    ["5", "7", false, "8"],
+    ["6", "9", false, "9"],
+    ["7", null, null, "10"],
+    ["8", "9", false, "11"],
+    ["9", "11", false, "12"],
+    ["10", "13", false, "13"],
+    ["11", "15", false, "14"]
+  ]
+}
