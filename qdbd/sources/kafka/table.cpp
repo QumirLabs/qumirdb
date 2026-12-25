@@ -55,6 +55,13 @@ std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> TKafkaTable::L
             return fail(std::format("no value for '{}' in [kafka]", key));
         }
     }
+    const TKafkaReadMode mode{
+        .FromLatest = config.GetString("kafka", "start") == "latest",
+        .Bounded = config.GetString("kafka", "end") == "latest",
+    };
+    if (mode.FromLatest && mode.Bounded) {
+        return fail("'start = latest' with 'end = latest' in [kafka]: a read would always be empty");
+    }
 
     NQumir::NAst::TTypeFactory types;
     TTypePtr type = nullptr;
@@ -86,10 +93,7 @@ std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> TKafkaTable::L
         config.GetString("kafka", "topic"),
         KafkaColumns(fields),
         std::move(*codec),
-        TKafkaReadMode{
-            .FromLatest = config.GetString("kafka", "start") == "latest",
-            .Bounded = config.GetString("kafka", "end") == "latest",
-        },
+        mode,
         std::move(reader)));
 }
 

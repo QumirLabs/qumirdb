@@ -23,7 +23,7 @@ namespace NKafka {
 
 // Where a read of a partition starts and whether it ends.
 struct TKafkaReadMode {
-    // At the end offset when the read starts, not at the earliest offset.
+    // At the end offset when the read starts, not at the earliest offset; only without an end.
     bool FromLatest = false;
     // Up to the end offset when the read starts; otherwise until the scan closes its inbox.
     bool Bounded = false;

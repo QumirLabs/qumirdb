@@ -258,6 +258,12 @@ TEST(KafkaTable, RefusesAnUnknownCodec) {
     EXPECT_NE(error.find("invalid value 'json' for 'codec': expected one of: raw"), std::string::npos) << error;
 }
 
+TEST(KafkaTable, RefusesAReadThatStartsAndEndsAtTheEnd) {
+    const auto error = LoadError(std::string(EventsFile) + "start = latest\nend = latest\n");
+    EXPECT_NE(error.find("'start = latest' with 'end = latest' in [kafka]: a read would always be empty"),
+        std::string::npos) << error;
+}
+
 TEST(KafkaSource, DecodesSeveralRowsPerMessage) {
     auto inbox = MakeInbox();
     inbox->Push({Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}})});

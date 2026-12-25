@@ -350,7 +350,7 @@ private:
             Finish(id);
             return;
         }
-        Consume(id, read, read.Mode.FromLatest ? read.End : RD_KAFKA_OFFSET_BEGINNING);
+        Consume(id, read, RD_KAFKA_OFFSET_BEGINNING);
     }
 
     void Consume(uint64_t id, TRead& read, int64_t offset) {
