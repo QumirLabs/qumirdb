@@ -554,8 +554,9 @@ private:
 // files, and its Kafka actor reads with inboxes of `inboxBytes`.
 class TKafkaNode {
 public:
-    explicit TKafkaNode(size_t inboxBytes = TKafkaReader::DefaultInboxBytes)
-        : Reader_(std::make_shared<TKafkaReader>(*Resources_, inboxBytes))
+    explicit TKafkaNode(size_t inboxBytes = TKafkaReader::DefaultInboxBytes,
+        std::chrono::milliseconds metadataTimeout = TKafkaReader::DefaultMetadataTimeout)
+        : Reader_(std::make_shared<TKafkaReader>(*Resources_, inboxBytes, metadataTimeout))
     {
         Settings_.Scheduler.WorkerCount = 2;
         Resources_->Scheduler = Settings_.Scheduler;
@@ -585,6 +586,8 @@ public:
     ~TKafkaNode() {
         Pool_.Stop();
         Pool_.Join();
+        // Its metadata thread sends to the actors, so it stops before they go.
+        Reader_->Stop();
     }
 
     const std::filesystem::path& Dir() const {
@@ -745,6 +748,19 @@ bool AwaitRows(TAnswerText& text, const std::vector<std::string>& expected) {
     return true;
 }
 
+// Table syms of `node`: ids 0 to 6 named k0 to k6.
+void AddSyms(const TKafkaNode& node) {
+    arrow::Int32Builder ids;
+    arrow::StringBuilder names;
+    for (int32_t id = 0; id < 7; ++id) {
+        ASSERT_TRUE(ids.Append(id).ok());
+        ASSERT_TRUE(names.Append(std::format("k{}", id)).ok());
+    }
+    auto schema = arrow::schema({arrow::field("id", arrow::int32()), arrow::field("name", arrow::utf8())});
+    ASSERT_NO_FATAL_FAILURE(WriteParquet((node.Dir() / "syms.parquet").string(),
+        arrow::RecordBatch::Make(schema, 7, {ids.Finish().ValueOrDie(), names.Finish().ValueOrDie()})));
+}
+
 // Topic events: partition 0 has five messages of two rows, partition 1 two messages of three
 // rows, partition 2 none.
 class KafkaQuery : public ::testing::Test {
@@ -806,16 +822,7 @@ TEST_F(KafkaQuery, FiltersAndProjects) {
 
 // The stream probes, the table is built (StreamPlan.JoinBuildsTheTable).
 TEST_F(KafkaQuery, JoinsAParquetTable) {
-    arrow::Int32Builder ids;
-    arrow::StringBuilder names;
-    for (int32_t id = 0; id < 7; ++id) {
-        ASSERT_TRUE(ids.Append(id).ok());
-        ASSERT_TRUE(names.Append(std::format("k{}", id)).ok());
-    }
-    auto schema = arrow::schema({arrow::field("id", arrow::int32()), arrow::field("name", arrow::utf8())});
-    ASSERT_NO_FATAL_FAILURE(WriteParquet((Node.Dir() / "syms.parquet").string(),
-        arrow::RecordBatch::Make(schema, 7, {ids.Finish().ValueOrDie(), names.Finish().ValueOrDie()})));
-
+    ASSERT_NO_FATAL_FAILURE(AddSyms(Node));
     const auto answer = Node.Run("SELECT e.ts, s.name, e.qty FROM events e JOIN syms s ON e.kind = s.id "
         "WHERE e.qty > 0 AND s.name IN ('k0', 'k2')");
     ASSERT_TRUE(answer) << answer.error().what();
@@ -982,6 +989,96 @@ TEST_F(KafkaQuery, ConcurrentQueriesReadEveryRowOnce) {
         EXPECT_EQ(SortedRows(*response.Response), Sorted(expected));
     }
     Node.AwaitGraphs();
+}
+
+// The partitions of a topic on brokers that are down are awaited off the compile thread: a Parquet
+// query on the node runs meanwhile, and the Kafka query fails once the wait times out.
+TEST(KafkaErrors, AwaitsThePartitionsOffTheCompileThread) {
+    TMockKafka kafka;
+    kafka.CreateTopic("events", 1);
+    constexpr auto Timeout = std::chrono::seconds(2);
+    TKafkaNode node(TKafkaReader::DefaultInboxBytes, Timeout);
+    // A read without an end needs the partition count too.
+    node.AddKafkaTable("events", kafka.Brokers(), "events", "");
+    ASSERT_NO_FATAL_FAILURE(AddSyms(node));
+    // After one query the node's scheduler knows the node.
+    ASSERT_TRUE(node.Run("SELECT id FROM syms"));
+    kafka.SetDown(true);
+    const auto start = std::chrono::steady_clock::now();
+    auto sent = node.Send("SELECT ts FROM events");
+    // Its compile job asks for the partitions before the Parquet query's job runs.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto parquetStart = std::chrono::steady_clock::now();
+    const auto parquet = node.Run("SELECT name FROM syms WHERE id = 3");
+    EXPECT_LT(std::chrono::steady_clock::now() - parquetStart, std::chrono::seconds(1));
+    ASSERT_TRUE(parquet) << parquet.error().what();
+    EXPECT_EQ(SortedRows(*parquet), std::vector<std::string>{"k3"});
+    ASSERT_NE(sent.second.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+    ASSERT_EQ(sent.second.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    EXPECT_GE(std::chrono::steady_clock::now() - start, Timeout);
+    kafka.SetDown(false);
+    const auto response = sent.second.get();
+    ASSERT_FALSE(response.Response);
+    const std::string error = response.Response.error().what();
+    EXPECT_NE(error.find(std::format("Kafka topic 'events' on '{}'", kafka.Brokers())), std::string::npos) << error;
+}
+
+// Any live broker gives the partition count: with the controller down and the leader up, a query
+// answers at once. Admin requests such as DescribeTopics would wait for the controller.
+TEST(KafkaErrors, AsksAnyBrokerForThePartitions) {
+    TMockKafka kafka;
+    // The mock names broker 0 as the controller but numbers its brokers from 1.
+    ASSERT_EQ(rd_kafka_mock_broker_add(kafka.Cluster(), 0), RD_KAFKA_RESP_ERR_NO_ERROR);
+    kafka.CreateTopic("events", 1);
+    ASSERT_EQ(rd_kafka_mock_partition_set_leader(kafka.Cluster(), "events", 0, 1), RD_KAFKA_RESP_ERR_NO_ERROR);
+    const std::array rows{MakeRow(1)};
+    kafka.Produce("events", 0, Value(rows));
+    kafka.Flush();
+    TKafkaNode node(TKafkaReader::DefaultInboxBytes, std::chrono::seconds(3));
+    node.AddKafkaTable("events", kafka.Brokers(), "events", "end = latest");
+    // After one query the node's scheduler knows the node, and its consumers know the controller.
+    ASSERT_TRUE(node.Run("SELECT ts FROM events"));
+    ASSERT_EQ(rd_kafka_mock_broker_set_down(kafka.Cluster(), 0), RD_KAFKA_RESP_ERR_NO_ERROR);
+    // Until the consumers see the disconnect.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto start = std::chrono::steady_clock::now();
+    const auto answer = node.Run("SELECT ts FROM events");
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(1));
+    ASSERT_TRUE(answer) << answer.error().what();
+    EXPECT_EQ(SortedRows(*answer), std::vector<std::string>{"1"});
+}
+
+// The requests for one topic on brokers that are down share one call: they fail after one timeout,
+// not one each.
+TEST(KafkaErrors, AsksOnceForTheRequestsOfATopic) {
+    TMockKafka kafka;
+    kafka.CreateTopic("events", 1);
+    kafka.SetDown(true);
+    // Declared before the node, which answers them until it stops.
+    std::array<std::promise<std::expected<int32_t, std::string>>, 4> answers;
+    std::vector<std::future<std::expected<int32_t, std::string>>> futures;
+    for (auto& answer : answers) {
+        futures.push_back(answer.get_future());
+    }
+    constexpr auto Timeout = std::chrono::seconds(1);
+    TKafkaNode node(TKafkaReader::DefaultInboxBytes, Timeout);
+    const auto start = std::chrono::steady_clock::now();
+    for (auto& answer : answers) {
+        node.Reader().Partitions(kafka.Brokers(), "events", [&answer](std::expected<int32_t, std::string> partitions) {
+            answer.set_value(std::move(partitions));
+        });
+    }
+    for (auto& future : futures) {
+        ASSERT_EQ(future.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+        const auto partitions = future.get();
+        ASSERT_FALSE(partitions);
+        EXPECT_NE(partitions.error().find(std::format("Kafka topic 'events' on '{}'", kafka.Brokers())),
+            std::string::npos) << partitions.error();
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_GE(elapsed, Timeout);
+    EXPECT_LT(elapsed, 2 * Timeout);
+    kafka.SetDown(false);
 }
 
 // A topic deleted during a read fails the query, naming the topic.

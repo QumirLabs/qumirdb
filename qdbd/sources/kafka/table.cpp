@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <format>
+#include <stdexcept>
 #include <utility>
 
 namespace NQdb {
@@ -158,6 +159,19 @@ bool TKafkaTable::IsStream() const {
     return true;
 }
 
+void TKafkaTable::Prepare(std::function<void(std::expected<void, NQumir::TError>)> done) const {
+    Reader_->Partitions(Brokers_, Topic_, [table = shared_from_this(), done = std::move(done)](
+        std::expected<int32_t, std::string> partitions)
+    {
+        if (!partitions) {
+            done(std::unexpected(NQumir::TError(partitions.error())));
+            return;
+        }
+        table->Partitions_ = *partitions;
+        done({});
+    });
+}
+
 std::vector<NScheduler::TScanRowGroup> TKafkaTable::PruneRowGroups(
     NQumir::NAst::TTypeFactory&,
     const NQumir::NAst::TExprPtr&,
@@ -166,7 +180,10 @@ std::vector<NScheduler::TScanRowGroup> TKafkaTable::PruneRowGroups(
     std::ostream*,
     const std::unordered_set<std::string>*) const
 {
-    std::vector<NScheduler::TScanRowGroup> partitions(Reader_->Partitions(Brokers_, Topic_));
+    if (Partitions_ == 0) {
+        throw std::logic_error(Path_ + ": a Kafka table is prepared before it is lowered");
+    }
+    std::vector<NScheduler::TScanRowGroup> partitions(static_cast<size_t>(Partitions_));
     for (size_t partition = 0; partition < partitions.size(); ++partition) {
         partitions[partition].RowGroup = partition;
     }

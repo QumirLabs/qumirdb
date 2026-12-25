@@ -6,6 +6,7 @@
 
 #include <librdkafka/rdkafka.h>
 
+#include <algorithm>
 #include <format>
 #include <functional>
 #include <limits>
@@ -26,7 +27,6 @@ namespace {
 
 using namespace NNet::NActors;
 
-constexpr int MetadataTimeoutMs = 10000;
 // A drain takes this many events of each consumer at most, so the loop runs other actors too.
 constexpr size_t DrainBatch = 256;
 constexpr size_t DrainBatches = 16;
@@ -54,6 +54,15 @@ struct TInboxChanged {
     static constexpr TMessageId MessageId = 1202;
     using LocalMessage = void;
     uint64_t Id = 0;
+};
+
+// The reader's metadata thread -> the actor: the answer for every `done` of a brokers and topic,
+// which run on the actor's thread.
+struct TPartitionsAnswer {
+    static constexpr TMessageId MessageId = 1203;
+    using LocalMessage = void;
+    std::vector<TPartitionsDone> Done;
+    std::expected<int32_t, std::string> Partitions;
 };
 
 // A consumer without a group: partitions are started by hand and nothing is committed.
@@ -139,6 +148,13 @@ public:
             case TInboxChanged::MessageId:
                 OnChanged(DeserializeNear<TInboxChanged>(blob).Id);
                 break;
+            case TPartitionsAnswer::MessageId: {
+                const auto& answer = DeserializeNear<TPartitionsAnswer>(blob);
+                for (const auto& done : answer.Done) {
+                    done(answer.Partitions);
+                }
+                break;
+            }
             default:
                 break;
         }
@@ -484,39 +500,117 @@ private:
 
 } // namespace
 
-TKafkaReader::TKafkaReader(const NRemote::TRuntimeResources& node, size_t inboxBytes)
+TKafkaReader::TKafkaReader(const NRemote::TRuntimeResources& node, size_t inboxBytes,
+    std::chrono::milliseconds metadataTimeout)
     : Node_(node)
     , InboxBytes_(inboxBytes)
+    , MetadataTimeout_(metadataTimeout)
+    , MetadataThread_([this] {
+        ServeMetadata();
+    })
 {}
 
 TKafkaReader::~TKafkaReader() {
+    Stop();
     for (auto& [brokers, handle] : Metadata_) {
         rd_kafka_destroy(handle);
     }
 }
 
-int32_t TKafkaReader::Partitions(const std::string& brokers, const std::string& topic) {
-    rd_kafka_t* handle = nullptr;
+void TKafkaReader::Stop() {
+    std::deque<TMetadataRequest> dropped;
     {
         std::lock_guard lock(Mutex_);
-        auto found = Metadata_.find(brokers);
-        if (found == Metadata_.end()) {
-            found = Metadata_.emplace(brokers, MakeConsumer(brokers)).first;
-        }
-        handle = found->second;
+        Stopping_ = true;
+        dropped.swap(Requests_);
     }
-    auto* known = rd_kafka_topic_new(handle, topic.c_str(), nullptr);
+    HasRequests_.notify_one();
+    if (MetadataThread_.joinable()) {
+        MetadataThread_.join();
+    }
+}
+
+TActorId TKafkaReader::Actor() {
+    std::call_once(Started_, [&] {
+        auto& runtime = *Node_.Runtime;
+        Actor_ = runtime.Register(std::make_unique<TKafkaActor>(runtime, Node_.Logger));
+    });
+    return Actor_;
+}
+
+void TKafkaReader::Partitions(const std::string& brokers, const std::string& topic, TPartitionsDone done) {
+    // Registers the actor, which the thread sends the answer to.
+    Actor();
+    {
+        std::lock_guard lock(Mutex_);
+        // Nothing would answer it, and its `done` would keep the reader through the table.
+        if (Stopping_) {
+            return;
+        }
+        auto same = std::ranges::find_if(Requests_, [&](const TMetadataRequest& request) {
+            return request.Brokers == brokers && request.Topic == topic;
+        });
+        if (same == Requests_.end()) {
+            same = Requests_.insert(Requests_.end(), TMetadataRequest{.Brokers = brokers, .Topic = topic});
+        }
+        same->Done.push_back(std::move(done));
+    }
+    HasRequests_.notify_one();
+}
+
+void TKafkaReader::ServeMetadata() {
+    std::unique_lock lock(Mutex_);
+    while (true) {
+        HasRequests_.wait(lock, [this] {
+            return !Requests_.empty() || Stopping_;
+        });
+        if (Stopping_) {
+            return;
+        }
+        // The front request stays queued during the call, so the requests for its pair join it.
+        const auto brokers = Requests_.front().Brokers;
+        const auto topic = Requests_.front().Topic;
+        lock.unlock();
+        auto partitions = AskPartitions(brokers, topic);
+        lock.lock();
+        if (Stopping_) {
+            return;
+        }
+        // Sent under the lock, so nothing goes to the actor once Stop has had it.
+        Node_.Runtime->Send<TPartitionsAnswer>(Actor_, Actor_, TPartitionsAnswer{
+            .Done = std::move(Requests_.front().Done),
+            .Partitions = std::move(partitions),
+        });
+        Requests_.pop_front();
+    }
+}
+
+// Any live broker answers rd_kafka_metadata, which admin requests such as DescribeTopics do not:
+// they wait for the controller.
+std::expected<int32_t, std::string> TKafkaReader::AskPartitions(const std::string& brokers, const std::string& topic) {
+    auto fail = [&](const std::string& error) {
+        return std::unexpected(std::format("Kafka topic '{}' on '{}': {}", topic, brokers, error));
+    };
+    auto found = Metadata_.find(brokers);
+    if (found == Metadata_.end()) {
+        try {
+            found = Metadata_.emplace(brokers, MakeConsumer(brokers)).first;
+        } catch (const std::exception& e) {
+            return fail(e.what());
+        }
+    }
+    auto* known = rd_kafka_topic_new(found->second, topic.c_str(), nullptr);
     const rd_kafka_metadata_t* metadata = nullptr;
-    const auto err = rd_kafka_metadata(handle, 0, known, &metadata, MetadataTimeoutMs);
+    const auto timeoutMs = static_cast<int>(MetadataTimeout_.count());
+    const auto err = rd_kafka_metadata(found->second, 0, known, &metadata, timeoutMs);
     rd_kafka_topic_destroy(known);
     if (err) {
-        throw std::runtime_error(std::format("Kafka topic '{}' on '{}': {}", topic, brokers, rd_kafka_err2str(err)));
+        return fail(rd_kafka_err2str(err));
     }
     std::unique_ptr<const rd_kafka_metadata_t, decltype(&rd_kafka_metadata_destroy)> owned(metadata, &rd_kafka_metadata_destroy);
     if (metadata->topic_cnt != 1 || metadata->topics[0].err || metadata->topics[0].partition_cnt <= 0) {
-        const auto error = metadata->topic_cnt == 1 && metadata->topics[0].err
-            ? rd_kafka_err2str(metadata->topics[0].err) : "it has no partitions";
-        throw std::runtime_error(std::format("Kafka topic '{}' on '{}': {}", topic, brokers, error));
+        return fail(metadata->topic_cnt == 1 && metadata->topics[0].err
+            ? rd_kafka_err2str(metadata->topics[0].err) : "it has no partitions");
     }
     return metadata->topics[0].partition_cnt;
 }
@@ -525,10 +619,7 @@ std::shared_ptr<TKafkaInbox> TKafkaReader::Read(const std::string& brokers, cons
     TKafkaReadMode mode, TSourceWake wake)
 {
     auto& runtime = *Node_.Runtime;
-    std::call_once(Started_, [&] {
-        Actor_ = runtime.Register(std::make_unique<TKafkaActor>(runtime, Node_.Logger));
-    });
-    const auto actor = Actor_;
+    const auto actor = Actor();
     const auto id = NextRead_.fetch_add(1, std::memory_order_relaxed);
     auto inbox = std::make_shared<TKafkaInbox>(InboxBytes_, std::move(wake), [&runtime, actor, id] {
         runtime.Send<TInboxChanged>(actor, actor, TInboxChanged{.Id = id});
