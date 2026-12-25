@@ -2480,6 +2480,9 @@ struct TExecPlanCodec {
                     "late-materialize is only supported by the native runtime");
                 return;
             }
+            case NQdb::EExecPlanNodeKind::Hop:
+                Unsupported = UnsupportedExec("HOP is only supported by the native runtime");
+                return;
             // Steps of a pipeline: encoded with it.
             case NQdb::EExecPlanNodeKind::Filter:
             case NQdb::EExecPlanNodeKind::Project:

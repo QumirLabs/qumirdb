@@ -709,6 +709,20 @@ struct TSumRunsNode {
     }
 };
 
+// One lane of HOP: repeats every row of In once per window that holds it.
+struct THopNode {
+    TPortSpec In;
+    TPortSpec Out;
+    THopPlanData Plan;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.In);
+        v(self.Out);
+        v(self.Plan);
+    }
+};
+
 using TNodeBody = std::variant<
     TForwardNode, TRemoteSourceNode, TRemoteSinkNode, TSinkWriterNode,
     TParquetScanNode, TOneRowNode, TPipelineNode, TSortNode, TSortMergeNode,
@@ -717,7 +731,7 @@ using TNodeBody = std::variant<
     TCteProducerNode, TCtePublishNode, TCteConsumerNode, TCteSinkNode, TCteSourceNode,
     TGroupingSetsAggregateNode, TRuntimeFilterNode, TRuntimeFilterBuildNode,
     TRuntimeFilterSinkNode, TRuntimeFilterSourceNode,
-    TWindowSampleNode, TWindowRouteNode, TWindowRangeNode, TSumRunsNode>;
+    TWindowSampleNode, TWindowRouteNode, TWindowRangeNode, TSumRunsNode, THopNode>;
 
 struct TNodeSpec {
     uint64_t ExecStageId = InvalidExecStageId;

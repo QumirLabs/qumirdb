@@ -108,26 +108,26 @@ uint64_t MaxTime(const TValueType& time) {
 
 // The first window that holds the time `at`, which is not before the offset: the
 // first n with offset + n * slide + size > at.
-uint64_t FirstWindowOf(const THopCode& code, uint64_t at) {
-    const uint64_t sinceOffset = at - code.Offset;
-    return sinceOffset < code.Size
+uint64_t FirstWindowOf(const THopPlanData& plan, uint64_t at) {
+    const uint64_t sinceOffset = at - plan.Offset;
+    return sinceOffset < plan.Size
         ? 0
-        : (sinceOffset - code.Size) / code.Slide + 1;
+        : (sinceOffset - plan.Size) / plan.Slide + 1;
 }
 
 // The layout the code was prepared for is a promise of the plan: a batch that
 // breaks it would be cut at wrong bytes, so it fails here instead.
-void CheckBatchLayout(const THopCode& code, const TRowSet& batch) {
-    if (batch.ColumnCount != static_cast<int64_t>(code.Layouts.size())) {
+void CheckBatchLayout(const THopPlanData& plan, const TRowSet& batch) {
+    if (batch.ColumnCount != static_cast<int64_t>(plan.Layouts.size())) {
         throw std::logic_error("hop: a batch of " + std::to_string(batch.ColumnCount)
-            + " columns for a schema of " + std::to_string(code.Layouts.size()));
+            + " columns for a schema of " + std::to_string(plan.Layouts.size()));
     }
-    for (size_t c = 0; c < code.Layouts.size(); ++c) {
+    for (size_t c = 0; c < plan.Layouts.size(); ++c) {
         const auto& column = batch.Columns[c];
         if (column.Dictionary) {
             throw std::logic_error("hop: column " + std::to_string(c) + " is dictionary-encoded");
         }
-        const bool string = code.Layouts[c].IsString();
+        const bool string = plan.Layouts[c].IsString();
         if (string != (column.Offsets != nullptr)
             || (string && column.OffsetWidth != 4 && column.OffsetWidth != 8))
         {
@@ -148,24 +148,20 @@ int64_t OffsetAt(const TColumn& column, int64_t row) {
         : static_cast<const int64_t*>(column.Offsets)[row];
 }
 
-struct THopSchema {
-    int64_t TimeColumn = 0;
-    TValueType Time;
-    std::vector<TValueLayout> Layouts;
-};
+} // namespace
 
-std::expected<THopSchema, NQumir::TError> HopSchema(
+std::expected<THopPlanData, NQumir::TError> PlanHop(
     const NQumir::NAst::TStructType& inputType,
     const std::string& timeColumn,
     uint64_t slide,
-    uint64_t size)
+    uint64_t size,
+    uint64_t offset)
 {
     // The plan builder rejects both in the query.
     if (slide == 0 || size == 0) {
         throw std::logic_error("hop: slide and size must be positive");
     }
-    THopSchema schema;
-    schema.TimeColumn = -1;
+    THopPlanData plan{.TimeColumn = -1, .Slide = slide, .Size = size, .Offset = offset};
     for (size_t c = 0; c < inputType.Fields.size(); ++c) {
         const auto& [name, type] = inputType.Fields[c];
         const auto value = ValueTypeOf(type);
@@ -181,24 +177,40 @@ std::expected<THopSchema, NQumir::TError> HopSchema(
                 return std::unexpected(NQumir::TError(
                     "HOP time column " + name + " must be an integer or a date, not " + SqlTypeName(type)));
             }
-            schema.TimeColumn = static_cast<int64_t>(c);
-            schema.Time = *value;
+            plan.TimeColumn = static_cast<int64_t>(c);
+            plan.Time = *value;
         }
-        schema.Layouts.push_back({.Width = value->Width});
+        plan.Layouts.push_back({.Width = value->Width});
     }
-    if (schema.TimeColumn < 0) {
+    if (plan.TimeColumn < 0) {
         // The plan builder resolves the column.
         throw std::logic_error("hop: no time column " + timeColumn + " in the input");
     }
-    return schema;
+    return plan;
 }
 
-std::shared_ptr<const THopCode> BindHopCode(
-    TKernelCompiler::THopDispatch kernels,
-    THopSchema schema,
+std::expected<THopPlanData, NQumir::TError> CompileHopPlan(
+    TKernelCompiler& compiler,
+    const NQumir::NAst::TStructType& inputType,
+    const std::string& timeColumn,
     uint64_t slide,
     uint64_t size,
     uint64_t offset)
+{
+    // Before the kernel: a refused column is named here, not by the kernel generator.
+    auto plan = PlanHop(inputType, timeColumn, slide, size, offset);
+    if (!plan) {
+        return plan;
+    }
+    try {
+        plan->Kernel = compiler.CompileHop(inputType, static_cast<int32_t>(plan->TimeColumn)).Kernel;
+    } catch (const NQumir::TError& error) {
+        return std::unexpected(error);
+    }
+    return plan;
+}
+
+std::shared_ptr<const THopCode> MakeHopCode(TKernelCompiler::THopDispatch kernels, THopPlanData plan)
 {
     if (!kernels) {
         throw std::logic_error("hop: no kernels");
@@ -213,52 +225,8 @@ std::shared_ptr<const THopCode> BindHopCode(
     code->RebaseStringOffsets = [kernels](const void* offsets, int64_t width, int64_t rows, char* out) {
         kernels.RebaseStringOffsets(offsets, width, rows, out);
     };
-    code->TimeColumn = schema.TimeColumn;
-    code->Time = schema.Time;
-    code->Layouts = std::move(schema.Layouts);
-    code->Slide = slide;
-    code->Size = size;
-    code->Offset = offset;
+    code->Plan = std::move(plan);
     return code;
-}
-
-} // namespace
-
-std::expected<std::shared_ptr<const THopCode>, NQumir::TError> MakeHopCode(
-    TKernelCompiler::THopDispatch kernels,
-    const NQumir::NAst::TStructType& inputType,
-    const std::string& timeColumn,
-    uint64_t slide,
-    uint64_t size,
-    uint64_t offset)
-{
-    auto schema = HopSchema(inputType, timeColumn, slide, size);
-    if (!schema) {
-        return std::unexpected(schema.error());
-    }
-    return BindHopCode(std::move(kernels), std::move(*schema), slide, size, offset);
-}
-
-std::expected<std::shared_ptr<const THopCode>, NQumir::TError> CompileHopCode(
-    TKernelCompiler& compiler,
-    const NQumir::NAst::TStructType& inputType,
-    const std::string& timeColumn,
-    uint64_t slide,
-    uint64_t size,
-    uint64_t offset)
-{
-    // Before the kernel: a refused column is named here, not by the kernel generator.
-    auto schema = HopSchema(inputType, timeColumn, slide, size);
-    if (!schema) {
-        return std::unexpected(schema.error());
-    }
-    TKernelCompiler::THopDispatch kernels;
-    try {
-        kernels = compiler.CompileHop(inputType, static_cast<int32_t>(schema->TimeColumn));
-    } catch (const NQumir::TError& error) {
-        return std::unexpected(error);
-    }
-    return BindHopCode(std::move(kernels), std::move(*schema), slide, size, offset);
 }
 
 THopTask::THopTask(std::shared_ptr<const THopCode> code, TInputPort input, TOutputPort output)
@@ -308,21 +276,21 @@ ETaskResult THopTask::Execute() {
 }
 
 void THopTask::OpenBatch(TRowSet& batch) {
-    const auto& code = *Code_;
+    const auto& plan = Code_->Plan;
     // Owned from the first line, so every early return and throw releases it.
     std::shared_ptr<TRowSet> dense(new TRowSet(std::exchange(batch, {})), DestroySharedBatch);
     if (dense->RowCount <= 0) {
         return;
     }
-    CheckBatchLayout(code, *dense);
+    CheckBatchLayout(plan, *dense);
 
     // The time of an unselected row and of a NULL is undefined, so a search over
     // such a batch would be wrong: its rows are gathered into a batch without them.
-    if (dense->Selection || dense->Columns[code.TimeColumn].Mask) {
+    if (dense->Selection || dense->Columns[plan.TimeColumn].Mask) {
         TRowSet compacted = {};
         int64_t kept = 0;
         try {
-            kept = code.Compact(dense.get(), &compacted);
+            kept = Code_->Compact(dense.get(), &compacted);
         } catch (...) {
             DestroyKernelOwnedRowSet(&compacted);
             throw;
@@ -343,16 +311,16 @@ void THopTask::OpenBatch(TRowSet& batch) {
         }
     }
 
-    const char* times = dense->Columns[code.TimeColumn].Data;
+    const char* times = dense->Columns[plan.TimeColumn].Data;
     const int64_t last = dense->RowCount - 1;
     // Sorted: when the last row is before the first window, every row is.
-    if (TimeBefore(times, code.Time, last, code.Offset)) {
+    if (TimeBefore(times, plan.Time, last, plan.Offset)) {
         return;
     }
-    const uint64_t lastWindow = (TimeAt(times, code.Time, last) - code.Offset) / code.Slide;
-    const uint64_t firstWindow = TimeBefore(times, code.Time, 0, code.Offset)
+    const uint64_t lastWindow = (TimeAt(times, plan.Time, last) - plan.Offset) / plan.Slide;
+    const uint64_t firstWindow = TimeBefore(times, plan.Time, 0, plan.Offset)
         ? 0
-        : FirstWindowOf(code, TimeAt(times, code.Time, 0));
+        : FirstWindowOf(plan, TimeAt(times, plan.Time, 0));
     // A window shorter than the slide leaves gaps: the first row can lie past every
     // window that starts no later than the last row.
     if (firstWindow > lastWindow) {
@@ -378,7 +346,7 @@ int64_t THopTask::LowerBound(int64_t from, uint64_t bound) const {
     int64_t hi = Rows_;
     while (lo < hi) {
         const int64_t mid = lo + (hi - lo) / 2;
-        if (TimeBefore(Times_, Code_->Time, mid, bound)) {
+        if (TimeBefore(Times_, Code_->Plan.Time, mid, bound)) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -388,10 +356,10 @@ int64_t THopTask::LowerBound(int64_t from, uint64_t bound) const {
 }
 
 bool THopTask::NextWindow(TRowSet& window) {
-    const auto& code = *Code_;
+    const auto& plan = Code_->Plan;
     while (Batch_) {
         // Not past the last time of the batch, as Window_ <= LastWindow_: no overflow.
-        const uint64_t start = code.Offset + Window_ * code.Slide;
+        const uint64_t start = plan.Offset + Window_ * plan.Slide;
         // Windows start later and later, so the search goes on from the last bounds.
         const int64_t begin = LowerBound(Begin_, start);
         if (begin == Rows_) {
@@ -400,11 +368,11 @@ bool THopTask::NextWindow(TRowSet& window) {
             continue;
         }
         Begin_ = begin;
-        const uint64_t first = TimeAt(Times_, code.Time, begin);
-        if (first - start >= code.Size) {
+        const uint64_t first = TimeAt(Times_, plan.Time, begin);
+        if (first - start >= plan.Size) {
             // A gap in time: go on from the first window of the next row, not through
             // every empty window before it. It is past this one, as the row is.
-            Window_ = FirstWindowOf(code, first);
+            Window_ = FirstWindowOf(plan, first);
             if (Window_ > LastWindow_) {
                 CloseBatch();
             }
@@ -413,11 +381,11 @@ bool THopTask::NextWindow(TRowSet& window) {
         // The end of a window that holds rows must be a time: $window_end is
         // $window_start + size in the time type, and a wrapped end would put the
         // rows into a window that does not hold them.
-        if (code.Size > MaxTime(code.Time) - start) {
+        if (plan.Size > MaxTime(plan.Time) - start) {
             throw NQumir::TError("HOP window starting at " + std::to_string(start) + " of size "
-                + std::to_string(code.Size) + " ends past the range of the time column");
+                + std::to_string(plan.Size) + " ends past the range of the time column");
         }
-        const int64_t end = LowerBound(std::max(begin + 1, End_), start + code.Size);
+        const int64_t end = LowerBound(std::max(begin + 1, End_), start + plan.Size);
         End_ = end;
         window = MakeWindow(begin, end, start);
         if (Window_ == LastWindow_) {
@@ -432,19 +400,20 @@ bool THopTask::NextWindow(TRowSet& window) {
 
 TRowSet THopTask::MakeWindow(int64_t begin, int64_t end, uint64_t start) const {
     const auto& code = *Code_;
+    const auto& plan = code.Plan;
     const TRowSet& batch = *Batch_;
     const int64_t rows = end - begin;
-    const size_t columns = code.Layouts.size();
+    const size_t columns = plan.Layouts.size();
 
     // A row of a string column is read as Data + Offsets[r] - Offsets[0] by kernels
     // and as Data + Offsets[r] by host code, which relies on the offsets of a batch
     // that leaves a task starting at 0. Offsets shared from row `begin` on start
     // past 0 and satisfy only the first reading, so such a window gets its own.
-    const size_t windowStartBytes = Padded(static_cast<size_t>(rows) * code.Time.Width);
+    const size_t windowStartBytes = Padded(static_cast<size_t>(rows) * plan.Time.Width);
     size_t bytes = windowStartBytes;
     for (size_t c = 0; c < columns; ++c) {
         const auto& column = batch.Columns[c];
-        if (code.Layouts[c].IsString() && OffsetAt(column, begin) != 0) {
+        if (plan.Layouts[c].IsString() && OffsetAt(column, begin) != 0) {
             bytes += Padded(static_cast<size_t>(rows + 1) * column.OffsetWidth);
         }
     }
@@ -466,8 +435,8 @@ TRowSet THopTask::MakeWindow(int64_t begin, int64_t end, uint64_t start) const {
 
     for (size_t c = 0; c < columns; ++c) {
         TColumn column = batch.Columns[c];
-        if (!code.Layouts[c].IsString()) {
-            column.Data += begin * code.Layouts[c].Width;
+        if (!plan.Layouts[c].IsString()) {
+            column.Data += begin * plan.Layouts[c].Width;
         } else if (const int64_t first = OffsetAt(column, begin); first != 0) {
             column.Data += first - OffsetAt(column, 0);
             const char* offsets = static_cast<const char*>(column.Offsets) + begin * column.OffsetWidth;

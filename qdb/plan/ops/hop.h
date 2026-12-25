@@ -33,6 +33,10 @@ public:
     // start and end. The constructor calls it, and the typing pass again once
     // the input's types are final.
     void AnnotateType(NQumir::NAst::TTypeFactory& types);
+    // The rows of a HOP task over `input` rows: the input columns, then $window_start.
+    // Nothing can name $window_end, so the task does not compute it.
+    NQumir::NAst::TTypePtr TaskRowType(
+        NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TStructType& input) const;
     std::vector<TColumnReference> ColumnReferences() const override;
     std::unordered_set<std::string> RequiredColumnsForChild(
         size_t childIdx, const std::unordered_set<std::string>& needed) const override;

@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "fixtures": {
+    "e": {"json": "tables/e.json", "parquet": {"row_group_rows": 4}},
+    "empty": {"json": "tables/empty.json"},
+    "d": {"json": "tables/d.json"},
+    "s": {"json": "tables/s.json"}
+  },
+  "tables": {"e": "e", "d": "d", "s": "s"},
+  "variants": ["single", "threaded"],
+  "cases": {
+    "window_aggregate.sql": {"order": "unordered"},
+    "group_by_key.sql": {"order": "unordered"},
+    "offset.sql": {"order": "unordered"},
+    "size_not_multiple.sql": {"order": "unordered"},
+    "filter_project.sql": {"order": "unordered"},
+    "join_probe.sql": {"order": "unordered"},
+    "join_build.sql": {"order": "unordered"},
+    "left_join.sql": {"order": "unordered"},
+    "partitioned_input.sql": {"order": "unordered"},
+    "empty_input.sql": {"tables": {"e": "empty"}, "order": "unordered"}
+  }
+}

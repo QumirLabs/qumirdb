@@ -7,6 +7,7 @@
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/lowering/task_factory.h>
 #include <qdb/scheduler/tasks/cte_spool.h>
+#include <qdb/scheduler/tasks/hop.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
 #include <qdb/scheduler/tasks/scan_morsels.h>
 #include <qdb/utils/binary_io.h>
@@ -469,6 +470,10 @@ std::unique_ptr<ITask> MakeNodeTask(
             });
             return std::make_unique<TKernelTask>(
                 std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
+        } else if constexpr (std::is_same_v<TNode, THopNode>) {
+            return std::make_unique<THopTask>(
+                MakeHopCode(BindHop(SlotAt(context, node.Plan.Kernel)), node.Plan),
+                InputPort(connections, node.In), OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TGroupingSetsAggregateNode>) {
             auto code = std::make_shared<TKernelCode>(TKernelCode{
                 .Slot = SlotAt(context, node.Kernel),

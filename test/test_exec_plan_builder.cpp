@@ -1522,6 +1522,21 @@ TEST(ExecPlanBuilder, WindowReusesJoinPartitions) {
     EXPECT_EQ(rows, (std::vector<std::string>{"4096,6144", "n,top"}));
 }
 
+// A HOP lane repeats the rows of its join lane, so the aggregate by the window and ak takes
+// them lane to lane. A constant time keeps every batch sorted; it falls in two windows.
+TEST(ExecPlanBuilder, HopKeepsJoinPartitions) {
+    const auto rows = ExpectPartitionedQuery(
+        PartitionedSql("SELECT ak, COUNT(*) AS n FROM HOP((SELECT ak, 1 AS ts FROM", {
+            PartitionedA, "JOIN", PartitionedB, "ON ak = bk), ts, 1, 2) GROUP BY ak"}),
+        [](const NScheduler::TGraphSpec& spec) {
+            EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 8u);
+            EXPECT_EQ(LaneToLaneInputs(spec, [](const auto& node) { return std::holds_alternative<NScheduler::THopNode>(node.Body); }), 2u);
+            EXPECT_EQ(LaneToLaneInputs(spec, [](const auto& node) { return IsAggregate(node); }), 2u);
+        });
+    EXPECT_EQ(rows, (std::vector<std::string>{
+        "0,1024", "0,1024", "2,1024", "2,1024", "4,1024", "4,1024", "6,1024", "6,1024", "ak,n"}));
+}
+
 // Nullable keys: NULL where id is a multiple of 5 (n) or of 3 (m).
 constexpr std::string_view PartitionedN = "(SELECT CASE WHEN id % 5 = 0 THEN NULL ELSE id % 8 END AS nk FROM t) n";
 constexpr std::string_view PartitionedM = "(SELECT CASE WHEN id % 3 = 0 THEN NULL ELSE id % 8 END AS mk FROM t) m";

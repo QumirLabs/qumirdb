@@ -1,0 +1,4 @@
+project (c, cv, s, lo)
+└─ aggregate keys=[$window_start] aggs=[count_0=count, count_1=count, sum_0=sum, min_0=min]
+   └─ hop
+      └─ source e AS e

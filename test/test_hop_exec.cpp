@@ -84,11 +84,11 @@ TKernelCompiler::THopDispatch HopKernels(const TTimeType& time) {
 std::shared_ptr<const THopCode> HopCode(
     const TTimeType& time, uint64_t slide, uint64_t size, uint64_t offset = 0)
 {
-    auto code = MakeHopCode(HopKernels(time), RowType(time), "ts", slide, size, offset);
-    if (!code) {
-        throw std::runtime_error(code.error().ToString());
+    auto plan = PlanHop(RowType(time), "ts", slide, size, offset);
+    if (!plan) {
+        throw std::runtime_error(plan.error().ToString());
     }
-    return *code;
+    return MakeHopCode(HopKernels(time), std::move(*plan));
 }
 
 struct TRow {
@@ -725,16 +725,17 @@ TEST_F(HopExec, RunsOnTheVm) {
         .Backend = EKernelBackend::Vm,
     });
     const TTimeType date{.Kind = TIntegerType::I32, .Width = 4, .Date = true, .Nullable = true};
-    auto code = MakeHopCode(compiler.CompileHop(RowType(date), 0), RowType(date), "ts", 10, 30, 5);
-    ASSERT_TRUE(code) << code.error().ToString();
+    auto plan = PlanHop(RowType(date), "ts", 10, 30, 5);
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    const auto code = MakeHopCode(compiler.CompileHop(RowType(date), 0), std::move(*plan));
 
     auto rows = RowsAt({1, 5, 12, 18, 25, 31, 44, 47, 90});
     const std::vector<std::vector<TRow>> dense = {rows};
-    EXPECT_EQ(RunHop(*code, dense, {.Time = date}), OracleOf(dense, date, 10, 30, 5));
+    EXPECT_EQ(RunHop(code, dense, {.Time = date}), OracleOf(dense, date, 10, 30, 5));
     rows[2].Selected = false;
     rows[6].Time.reset();
     const std::vector<std::vector<TRow>> sparse = {rows};
-    EXPECT_EQ(RunHop(*code, sparse, {.Time = date}), OracleOf(sparse, date, 10, 30, 5));
+    EXPECT_EQ(RunHop(code, sparse, {.Time = date}), OracleOf(sparse, date, 10, 30, 5));
 }
 
 // The batch lives until its last window is released, in any order of release.
@@ -965,8 +966,8 @@ TEST_F(HopExec, UnsupportedColumnsFailWhenPrepared) {
     const auto i64 = types.MakeInteger();
     const auto error = [&](std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>> fields) -> std::string {
         TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-        auto code = CompileHopCode(compiler, *types.MakeStruct(std::move(fields)), "ts", 10, 30, 0);
-        return code ? "" : code.error().ToString();
+        auto plan = CompileHopPlan(compiler, *types.MakeStruct(std::move(fields)), "ts", 10, 30, 0);
+        return plan ? "" : plan.error().ToString();
     };
 
     // A bool column is bit-packed and a DictString column is codes into a dictionary

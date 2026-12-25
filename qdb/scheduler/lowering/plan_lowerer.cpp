@@ -37,6 +37,7 @@
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/impl/executor.h>
 #include <qdb/scheduler/graph.h>
+#include <qdb/scheduler/tasks/hop.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
 #include <qdb/scheduler/lowering/pipeline_window.h>
 #include <qdb/scheduler/lowering/scan_split.h>
@@ -622,6 +623,9 @@ public:
             return OutputLanes(n.Cast()->Input());
         }
         if (auto n = TMaybeOp<TProjectOperator>(op)) {
+            return OutputLanes(n.Cast()->Input());
+        }
+        if (auto n = TMaybeOp<THopOperator>(op)) {
             return OutputLanes(n.Cast()->Input());
         }
         if (auto n = TMaybeOp<TAggregateOperator>(op)) {
@@ -1423,6 +1427,9 @@ public:
         }
         if (auto n = TMaybeOp<TWindowOperator>(op)) {
             return LowerWindow(*n.Cast(), outConn, outLaneOffset);
+        }
+        if (auto n = TMaybeOp<THopOperator>(op)) {
+            return LowerHop(*n.Cast(), outConn, outLaneOffset);
         }
         if (auto n = TMaybeOp<TLimitOperator>(op)) {
             return LowerLimit(*n.Cast(), outConn, outLaneOffset, codes);
@@ -3751,6 +3758,31 @@ private:
             result.Producers.push_back(&node);
         }
         return result;
+    }
+
+    // A HOP task per input lane. The windows lie on one absolute grid, so the lanes need
+    // no exchange and keep the partitioning of their input.
+    TLoweredOutput LowerHop(
+        THopOperator& hop,
+        NScheduler::IConnection& outConn,
+        size_t outLaneOffset)
+    {
+        const auto execStageId = NewExecStage(&hop, EExecPlanNodeKind::Hop);
+        const auto group = StageLabel("hop", execStageId);
+        auto buildStage = [&](const NQumir::NAst::TTypePtr& childType) {
+            const auto& input = RowStruct(childType);
+            TKernelCompiler compiler(KernelOptions(group, execStageId));
+            auto plan = NScheduler::CompileHopPlan(
+                compiler, input, hop.TimeColumn(), hop.Slide(), hop.Size(), hop.Offset().value_or(0));
+            if (!plan) {
+                throw plan.error();
+            }
+            return TUnaryNodeStage<NScheduler::THopNode>{
+                .Node = {.Plan = std::move(*plan)},
+                .OutputType = hop.TaskRowType(*Types_, input),
+            };
+        };
+        return LowerUnary(hop.Input(), "hop", group, execStageId, buildStage, outConn, outLaneOffset);
     }
 
     TUnaryNodeStage<NScheduler::TWindowNode> BuildWindowStage(

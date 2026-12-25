@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "schema": "<struct (k i64) (label string)>",
+  "rows": [
+    ["1", "one"],
+    ["2", "two"],
+    ["4", "four"]
+  ]
+}
