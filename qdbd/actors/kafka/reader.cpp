@@ -8,6 +8,7 @@
 
 #include <format>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -38,6 +39,7 @@ struct TStartRead {
     std::string Brokers;
     std::string Topic;
     int32_t Partition = 0;
+    TKafkaReadMode Mode;
     std::shared_ptr<TKafkaInbox> Inbox;
 };
 
@@ -128,7 +130,7 @@ public:
             case TStartRead::MessageId: {
                 auto& message = DeserializeNear<TStartRead>(blob);
                 Start(message.Id, std::move(message.Brokers), std::move(message.Topic), message.Partition,
-                    std::move(message.Inbox));
+                    message.Mode, std::move(message.Inbox));
                 break;
             }
             case TDrain::MessageId:
@@ -157,9 +159,10 @@ private:
         std::string Brokers;
         std::string Topic;
         int32_t Partition = 0;
+        TKafkaReadMode Mode;
         std::shared_ptr<TKafkaInbox> Inbox;
         TClient* Client = nullptr;
-        // The end offset when the read began: it stops before it.
+        // The end offset when a bounded read began: it stops before it.
         int64_t End = -1;
         // After the last offset it pushed.
         int64_t Next = 0;
@@ -178,7 +181,9 @@ private:
         actor->Runtime_.Send<TDrain>(actor->Self_, actor->Self_, TDrain{});
     }
 
-    void Start(uint64_t id, std::string brokers, std::string topic, int32_t partition, std::shared_ptr<TKafkaInbox> inbox) {
+    void Start(uint64_t id, std::string brokers, std::string topic, int32_t partition, TKafkaReadMode mode,
+        std::shared_ptr<TKafkaInbox> inbox)
+    {
         TClient* client = nullptr;
         try {
             client = &ClientFor(brokers, topic, partition);
@@ -192,9 +197,16 @@ private:
             .Brokers = std::move(brokers),
             .Topic = std::move(topic),
             .Partition = partition,
+            .Mode = mode,
             .Inbox = std::move(inbox),
             .Client = client,
         };
+        if (!mode.Bounded) {
+            // No end offset: the read takes new messages until its scan closes the inbox.
+            read.End = std::numeric_limits<int64_t>::max();
+            Consume(id, read, mode.FromLatest ? RD_KAFKA_OFFSET_END : RD_KAFKA_OFFSET_BEGINNING);
+            return;
+        }
         auto* partitions = PartitionList(read.Topic, read.Partition);
         partitions->elems[0].offset = RD_KAFKA_OFFSET_SPEC_LATEST;
         auto* options = rd_kafka_AdminOptions_new(client->Handle, RD_KAFKA_ADMIN_OP_LISTOFFSETS);
@@ -237,7 +249,7 @@ private:
         for (size_t i = 0; i < Clients_.size(); ++i) {
             auto& client = *Clients_[i];
             while (auto* event = rd_kafka_queue_poll(client.Admin, 0)) {
-                OnEndOffset(client, event);
+                OnEndOffset(event);
                 rd_kafka_event_destroy(event);
             }
             for (size_t batch = 0; batch < DrainBatches; ++batch) {
@@ -302,7 +314,7 @@ private:
         }
     }
 
-    void OnEndOffset(TClient& client, rd_kafka_event_t* event) {
+    void OnEndOffset(rd_kafka_event_t* event) {
         if (rd_kafka_event_type(event) != RD_KAFKA_EVENT_LISTOFFSETS_RESULT) {
             return;
         }
@@ -338,7 +350,12 @@ private:
             Finish(id);
             return;
         }
-        if (rd_kafka_consume_start_queue(Topic(client, read.Topic), read.Partition, RD_KAFKA_OFFSET_BEGINNING, client.Messages) != 0) {
+        Consume(id, read, RD_KAFKA_OFFSET_BEGINNING);
+    }
+
+    void Consume(uint64_t id, TRead& read, int64_t offset) {
+        auto& client = *read.Client;
+        if (rd_kafka_consume_start_queue(Topic(client, read.Topic), read.Partition, offset, client.Messages) != 0) {
             Fail(id, rd_kafka_err2str(rd_kafka_last_error()));
             return;
         }
@@ -395,6 +412,13 @@ private:
         }
         auto& read = found->second;
         if (read.Inbox->Closed()) {
+            if (Logger_) {
+                Logger_(read.First < 0
+                    ? std::format("Kafka: {} partition {} read no message until its scan closed", read.Topic,
+                        read.Partition)
+                    : std::format("Kafka: {} partition {} read offsets [{}, {}) until its scan closed", read.Topic,
+                        read.Partition, read.First, read.Next));
+            }
             Stop(id);
         } else if (read.Paused) {
             SetPaused(read, false);
@@ -498,7 +522,7 @@ int32_t TKafkaReader::Partitions(const std::string& brokers, const std::string& 
 }
 
 std::shared_ptr<TKafkaInbox> TKafkaReader::Read(const std::string& brokers, const std::string& topic, int32_t partition,
-    TSourceWake wake)
+    TKafkaReadMode mode, TSourceWake wake)
 {
     auto& runtime = *Node_.Runtime;
     std::call_once(Started_, [&] {
@@ -514,6 +538,7 @@ std::shared_ptr<TKafkaInbox> TKafkaReader::Read(const std::string& brokers, cons
         .Brokers = brokers,
         .Topic = topic,
         .Partition = partition,
+        .Mode = mode,
         .Inbox = inbox,
     });
     return inbox;

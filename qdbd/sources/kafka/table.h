@@ -23,8 +23,8 @@ namespace NKafka {
 inline constexpr std::string_view KafkaTableExtension = ".kafka";
 
 // A topic as a table: the metadata of its ini file, which names the brokers, the topic, the
-// codec of the message values and the schema in [kafka]. Its row groups are the partitions of
-// the topic, which the node's `reader` reads for the scans.
+// codec of the message values and the schema in [kafka], and where reads start and end. Its row
+// groups are the partitions of the topic, which the node's `reader` reads for the scans.
 class TKafkaTable final : public ITable {
 public:
     // Reads the table file at `path`; an error names the file and the key or column at fault.
@@ -63,6 +63,7 @@ private:
         std::string topic,
         std::vector<TKafkaColumn> columns,
         TRawCodec codec,
+        TKafkaReadMode mode,
         std::shared_ptr<TKafkaReader> reader);
 
     const std::string Path_;
@@ -70,6 +71,7 @@ private:
     const std::string Topic_;
     const std::vector<TKafkaColumn> Columns_;
     const std::shared_ptr<const TRawCodec> Codec_;
+    const TKafkaReadMode Mode_;
     const std::shared_ptr<TKafkaReader> Reader_;
 };
 

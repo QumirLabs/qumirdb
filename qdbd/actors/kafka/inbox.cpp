@@ -56,6 +56,10 @@ bool TKafkaInbox::Closed() const {
     return Closed_.load(std::memory_order_acquire);
 }
 
+bool TKafkaInbox::Full() const {
+    return Full_.load();
+}
+
 std::optional<std::string> TKafkaInbox::Pop() {
     if (Failed_.load(std::memory_order_acquire)) {
         throw std::runtime_error(Error_);

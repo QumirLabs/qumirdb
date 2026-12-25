@@ -35,6 +35,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -45,6 +46,7 @@
 #include <future>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <ranges>
@@ -254,6 +256,12 @@ TEST(KafkaTable, RefusesAnUnknownCodec) {
     text.replace(text.find("codec = raw"), 11, "codec = json");
     const auto error = LoadError(text);
     EXPECT_NE(error.find("invalid value 'json' for 'codec': expected one of: raw"), std::string::npos) << error;
+}
+
+TEST(KafkaTable, RefusesAReadThatStartsAndEndsAtTheEnd) {
+    const auto error = LoadError(std::string(EventsFile) + "start = latest\nend = latest\n");
+    EXPECT_NE(error.find("'start = latest' with 'end = latest' in [kafka]: a read would always be empty"),
+        std::string::npos) << error;
 }
 
 TEST(KafkaSource, DecodesSeveralRowsPerMessage) {
@@ -509,11 +517,19 @@ private:
     rd_kafka_mock_cluster_t* Cluster_ = nullptr;
 };
 
-// Takes the whole answer of a query actor once its last part comes.
+// The answer of a query that has not ended, as its parts come.
+struct TAnswerText {
+    std::mutex Mutex;
+    std::string Text;
+};
+
+// Takes the whole answer of a query actor once its last part comes; a non-null `text` gets the
+// parts before.
 class TAnswerProbe final : public IActor {
 public:
-    explicit TAnswerProbe(std::promise<TExecuteQueryResponse> answer)
+    TAnswerProbe(std::promise<TExecuteQueryResponse> answer, std::shared_ptr<TAnswerText> text)
         : Answer_(std::move(answer))
+        , Text_(std::move(text))
     {}
 
     void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx) override {
@@ -522,11 +538,15 @@ public:
         }
         if (auto answer = Parts_.Take(blob, ctx)) {
             Answer_.set_value(std::move(*answer));
+        } else if (Text_) {
+            std::lock_guard lock(Text_->Mutex);
+            Text_->Text = Parts_.Text();
         }
     }
 
 private:
     std::promise<TExecuteQueryResponse> Answer_;
+    const std::shared_ptr<TAnswerText> Text_;
     TAnswerParts Parts_;
 };
 
@@ -571,17 +591,27 @@ public:
         return Dir_.Path();
     }
 
-    void AddKafkaTable(const std::string& name, const std::string& brokers, const std::string& topic) {
-        std::ofstream(Dir() / (name + ".kafka"))
-            << std::format("[kafka]\nbrokers = {}\ntopic = {}\ncodec = raw\nschema = {}\n", brokers, topic, RowSchema);
+    TKafkaReader& Reader() {
+        return *Reader_;
     }
 
-    // Sends `sql` and returns its query actor and the future answer; the client retries
-    // while the node's scheduler has not seen the node yet.
-    std::pair<TActorId, std::future<TExecuteQueryResponse>> Send(const std::string& sql) {
+    // `keys` are more lines of [kafka], such as "end = latest".
+    void AddKafkaTable(const std::string& name, const std::string& brokers, const std::string& topic,
+        std::string_view keys)
+    {
+        std::ofstream(Dir() / (name + ".kafka")) << std::format(
+            "[kafka]\nbrokers = {}\ntopic = {}\ncodec = raw\nschema = {}\n{}\n", brokers, topic, RowSchema, keys);
+    }
+
+    // Sends `sql` and returns its query actor and the future answer, whose parts a non-null
+    // `text` gets as they come; the client retries while the node's scheduler has not seen the
+    // node yet.
+    std::pair<TActorId, std::future<TExecuteQueryResponse>> Send(const std::string& sql,
+        std::shared_ptr<TAnswerText> text = nullptr)
+    {
         std::promise<TExecuteQueryResponse> promise;
         auto answer = promise.get_future();
-        const auto client = System_.Register(std::make_unique<TAnswerProbe>(std::move(promise)));
+        const auto client = System_.Register(std::make_unique<TAnswerProbe>(std::move(promise), std::move(text)));
         const auto query = System_.Register(std::unique_ptr<IActor>(CreateQueryActor(
             [this] { return MakeCompiler(); }, Settings_, Compile_, [](const std::string&) {})));
         System_.Send<TExecuteQuery>(client, query, TExecuteQuery{.Query = sql});
@@ -696,6 +726,25 @@ std::vector<std::string> Sorted(std::vector<std::string> lines) {
     return lines;
 }
 
+std::vector<std::string> RowsSoFar(TAnswerText& text) {
+    std::lock_guard lock(text.Mutex);
+    return SortedRows(text.Text);
+}
+
+// Whether the parts in `text` come to the `expected` rows, in any order, within 30 s: a reconnect
+// after an outage waits up to 10 s.
+bool AwaitRows(TAnswerText& text, const std::vector<std::string>& expected) {
+    const auto sorted = Sorted(expected);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (RowsSoFar(text) != sorted) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
+}
+
 // Topic events: partition 0 has five messages of two rows, partition 1 two messages of three
 // rows, partition 2 none.
 class KafkaQuery : public ::testing::Test {
@@ -709,7 +758,7 @@ protected:
             AddMessage(1, 3);
         }
         Kafka.Flush();
-        Node.AddKafkaTable("events", Kafka.Brokers(), "events");
+        Node.AddKafkaTable("events", Kafka.Brokers(), "events", "end = latest");
     }
 
     void AddMessage(int32_t partition, int64_t rows) {
@@ -781,7 +830,7 @@ TEST_F(KafkaQuery, JoinsAParquetTable) {
 }
 
 TEST_F(KafkaQuery, NamesAMissingTopic) {
-    Node.AddKafkaTable("gone", Kafka.Brokers(), "gone");
+    Node.AddKafkaTable("gone", Kafka.Brokers(), "gone", "end = latest");
     const auto answer = Node.Run("SELECT ts FROM gone");
     ASSERT_FALSE(answer);
     EXPECT_NE(std::string(answer.error().what()).find("Kafka topic 'gone'"), std::string::npos) << answer.error().what();
@@ -810,6 +859,98 @@ TEST_F(KafkaQuery, CancelDropsTheRead) {
     // Past the delayed end offsets.
     std::this_thread::sleep_for(std::chrono::milliseconds(2500));
     EXPECT_EQ(Kafka.Requests(FetchRequest), 0u);
+}
+
+// A table without an end takes what the producers write while its query runs, until the query is
+// cancelled. The cancel stops the reads, and the next query reads the partitions again.
+TEST_F(KafkaQuery, TailsThePartitionsUntilCancelled) {
+    // After one query the node's scheduler knows the node.
+    ASSERT_TRUE(Node.Run("SELECT ts FROM events"));
+    Node.AddKafkaTable("stream", Kafka.Brokers(), "events", "");
+    rd_kafka_mock_start_request_tracking(Kafka.Cluster());
+    const auto text = std::make_shared<TAnswerText>();
+    auto [query, answer] = Node.Send("SELECT ts FROM stream", text);
+    std::vector<std::string> expected;
+    for (const auto& row : Rows) {
+        expected.push_back(std::to_string(row.Ts));
+    }
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    for (int32_t partition = 0; partition < 3; ++partition) {
+        AddMessage(partition, 1);
+        expected.push_back(std::to_string(Rows.back().Ts));
+    }
+    Kafka.Flush();
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    ASSERT_NE(answer.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+    Node.Cancel(query);
+    ASSERT_EQ(answer.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_FALSE(answer.get().Response);
+    Node.AwaitGraphs();
+    // The Kafka actor stops the reads once the scans have closed their inboxes.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const auto fetches = Kafka.Requests(FetchRequest);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    EXPECT_EQ(Kafka.Requests(FetchRequest), fetches);
+    const auto bounded = Node.Run("SELECT ts FROM events");
+    ASSERT_TRUE(bounded) << bounded.error().what();
+    EXPECT_EQ(SortedRows(*bounded), Sorted(expected));
+}
+
+// A table without an end waits through an outage of the brokers: librdkafka reconnects, and the
+// rows written after it come.
+TEST_F(KafkaQuery, TailsThroughAnOutage) {
+    ASSERT_TRUE(Node.Run("SELECT ts FROM events"));
+    Node.AddKafkaTable("stream", Kafka.Brokers(), "events", "");
+    const auto text = std::make_shared<TAnswerText>();
+    auto [query, answer] = Node.Send("SELECT ts FROM stream", text);
+    std::vector<std::string> expected;
+    for (const auto& row : Rows) {
+        expected.push_back(std::to_string(row.Ts));
+    }
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    Kafka.SetDown(true);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    Kafka.SetDown(false);
+    ASSERT_NE(answer.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+    for (int32_t partition = 0; partition < 3; ++partition) {
+        AddMessage(partition, 1);
+        expected.push_back(std::to_string(Rows.back().Ts));
+    }
+    Kafka.Flush();
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    Node.Cancel(query);
+    ASSERT_EQ(answer.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_FALSE(answer.get().Response);
+    Node.AwaitGraphs();
+}
+
+// A table that starts at the end skips the messages written before its query.
+TEST_F(KafkaQuery, StartsAtTheEnd) {
+    ASSERT_TRUE(Node.Run("SELECT ts FROM events"));
+    Node.AddKafkaTable("recent", Kafka.Brokers(), "events", "start = latest");
+    const auto text = std::make_shared<TAnswerText>();
+    auto [query, answer] = Node.Send("SELECT ts FROM recent", text);
+    const auto old = static_cast<int64_t>(Rows.size());
+    // Written until rows come, as the reads start at the end some time after the query.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (int32_t partition = 0; RowsSoFar(*text).empty() && std::chrono::steady_clock::now() < deadline;
+        partition = (partition + 1) % 3)
+    {
+        AddMessage(partition, 1);
+        Kafka.Flush();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    const auto rows = RowsSoFar(*text);
+    ASSERT_FALSE(rows.empty());
+    for (const auto& row : rows) {
+        int64_t ts = 0;
+        ASSERT_EQ(std::from_chars(row.data(), row.data() + row.size(), ts).ec, std::errc{}) << row;
+        EXPECT_GE(ts, old);
+    }
+    Node.Cancel(query);
+    ASSERT_EQ(answer.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_FALSE(answer.get().Response);
+    Node.AwaitGraphs();
 }
 
 // Two queries read the same partitions at once, each with a consumer of its own; each gets
@@ -853,7 +994,7 @@ TEST(KafkaErrors, FailsTheReadOfADeletedTopic) {
     }
     kafka.Flush();
     TKafkaNode node(128);
-    node.AddKafkaTable("events", kafka.Brokers(), "events");
+    node.AddKafkaTable("events", kafka.Brokers(), "events", "end = latest");
     rd_kafka_mock_start_request_tracking(kafka.Cluster());
     std::optional<std::pair<TActorId, std::future<TExecuteQueryResponse>>> sent;
     // Retried until the node's scheduler knows the node; the topic goes once the read fetches.
@@ -883,7 +1024,7 @@ TEST(KafkaErrors, FailsAReadWhoseEndOffsetIsLost) {
     kafka.Produce("events", 0, Value(rows));
     kafka.Flush();
     TKafkaNode node;
-    node.AddKafkaTable("events", kafka.Brokers(), "events");
+    node.AddKafkaTable("events", kafka.Brokers(), "events", "end = latest");
     rd_kafka_mock_start_request_tracking(kafka.Cluster());
     // The brokers go down while they hold the request.
     kafka.Delay(ListOffsetsRequest, 1, 2000);
@@ -923,7 +1064,35 @@ TEST(KafkaBackpressure, ReadsATopicLargerThanTheInbox) {
     }
     kafka.Flush();
     TKafkaNode node(1024);
-    node.AddKafkaTable("events", kafka.Brokers(), "events");
+    node.AddKafkaTable("events", kafka.Brokers(), "events", "end = latest");
+    const auto answer = node.Run("SELECT ts FROM events");
+    ASSERT_TRUE(answer) << answer.error().what();
+    EXPECT_EQ(SortedRows(*answer), Sorted(expected));
+}
+
+// A read without an end whose inbox nobody empties pauses its partition; once the inbox closes,
+// the partition is resumed and free, and the next query reads it through the same consumer.
+TEST(KafkaBackpressure, StopsAPausedReadWithoutAnEnd) {
+    TMockKafka kafka;
+    kafka.CreateTopic("events", 1);
+    std::vector<std::string> expected;
+    for (int64_t message = 0; message < 2000; ++message) {
+        const std::array rows{MakeRow(2 * message), MakeRow(2 * message + 1)};
+        kafka.Produce("events", 0, Value(rows));
+        expected.push_back(std::to_string(rows[0].Ts));
+        expected.push_back(std::to_string(rows[1].Ts));
+    }
+    kafka.Flush();
+    TKafkaNode node(1024);
+    node.AddKafkaTable("events", kafka.Brokers(), "events", "end = latest");
+    const auto inbox = node.Reader().Read(kafka.Brokers(), "events", 0, TKafkaReadMode{}, [] {});
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!inbox->Full() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    // The actor pauses in the step that filled the inbox, before it sees the close.
+    ASSERT_TRUE(inbox->Full());
+    inbox->Close();
     const auto answer = node.Run("SELECT ts FROM events");
     ASSERT_TRUE(answer) << answer.error().what();
     EXPECT_EQ(SortedRows(*answer), Sorted(expected));

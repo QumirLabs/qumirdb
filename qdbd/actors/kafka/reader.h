@@ -21,9 +21,17 @@ struct TRuntimeResources;
 
 namespace NKafka {
 
+// Where a read of a partition starts and whether it ends.
+struct TKafkaReadMode {
+    // At the end offset when the read starts, not at the earliest offset; only without an end.
+    bool FromLatest = false;
+    // Up to the end offset when the read starts; otherwise until the scan closes its inbox.
+    bool Bounded = false;
+};
+
 // Reads Kafka partitions for a node's scans through its Kafka actor, which owns the consumers (no
-// group, no commits): from the earliest offset to the end offset at the read's start, into an
-// inbox that pauses the partition while full. Any thread may use the reader.
+// group, no commits), into an inbox that pauses the partition while full. Any thread may use the
+// reader.
 class TKafkaReader {
 public:
     // The bytes of an inbox before the actor pauses its partition.
@@ -39,9 +47,9 @@ public:
     // The partition count of `topic`, from the brokers. Blocks for up to 10 s, so it runs on
     // the compile thread, never on an actor thread; throws std::runtime_error.
     int32_t Partitions(const std::string& brokers, const std::string& topic);
-    // An inbox that the actor fills with `partition`, waking its scan with `wake`.
+    // An inbox that the actor fills with `partition` as `mode` says, waking its scan with `wake`.
     std::shared_ptr<TKafkaInbox> Read(const std::string& brokers, const std::string& topic, int32_t partition,
-        TSourceWake wake);
+        TKafkaReadMode mode, TSourceWake wake);
 
 private:
     const NRemote::TRuntimeResources& Node_;

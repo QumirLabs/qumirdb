@@ -26,7 +26,12 @@ const NUtils::TConfigSchema& FileSchema() {
             .String("brokers", "", "the bootstrap brokers: host:port[,host:port...]")
             .String("topic", "", "the topic")
             .Enum("codec", {"raw"}, "raw", "the encoding of the rows in a message value")
-            .String("schema", "", "the row type: a struct of the columns");
+            .String("schema", "", "the row type: a struct of the columns")
+            .Enum("start", {"earliest", "latest"}, "earliest",
+                "where a read starts: the earliest offset, or the end offset when it starts")
+            .Enum("end", {"none", "latest"}, "none",
+                "none: a read takes new messages until the query is cancelled; latest: it stops at the end "
+                "offset when it starts");
         return result;
     }();
     return schema;
@@ -49,6 +54,13 @@ std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> TKafkaTable::L
         if (!config.IsSet("kafka", key) || config.GetString("kafka", key).empty()) {
             return fail(std::format("no value for '{}' in [kafka]", key));
         }
+    }
+    const TKafkaReadMode mode{
+        .FromLatest = config.GetString("kafka", "start") == "latest",
+        .Bounded = config.GetString("kafka", "end") == "latest",
+    };
+    if (mode.FromLatest && mode.Bounded) {
+        return fail("'start = latest' with 'end = latest' in [kafka]: a read would always be empty");
     }
 
     NQumir::NAst::TTypeFactory types;
@@ -81,6 +93,7 @@ std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> TKafkaTable::L
         config.GetString("kafka", "topic"),
         KafkaColumns(fields),
         std::move(*codec),
+        mode,
         std::move(reader)));
 }
 
@@ -90,12 +103,14 @@ TKafkaTable::TKafkaTable(
     std::string topic,
     std::vector<TKafkaColumn> columns,
     TRawCodec codec,
+    TKafkaReadMode mode,
     std::shared_ptr<TKafkaReader> reader)
     : Path_(std::move(path))
     , Brokers_(std::move(brokers))
     , Topic_(std::move(topic))
     , Columns_(std::move(columns))
     , Codec_(std::make_shared<const TRawCodec>(std::move(codec)))
+    , Mode_(mode)
     , Reader_(std::move(reader))
 {}
 
@@ -118,8 +133,8 @@ std::unique_ptr<ISource> TKafkaTable::MakeSource(
         partitions.emplace(rowGroups->begin(), rowGroups->end());
     }
     return std::make_unique<TKafkaSource>(Path_, Columns_, restrictedColumns, Codec_, std::move(partitions),
-        [reader = Reader_, brokers = Brokers_, topic = Topic_](int32_t partition, TSourceWake wake) {
-            return reader->Read(brokers, topic, partition, std::move(wake));
+        [reader = Reader_, brokers = Brokers_, topic = Topic_, mode = Mode_](int32_t partition, TSourceWake wake) {
+            return reader->Read(brokers, topic, partition, mode, std::move(wake));
         });
 }
 
