@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -10,6 +11,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <qumir/error.h>
 #include <qumir/parser/ast.h>
 #include <qdb/scheduler/lowering/scan_split.h>
 #include <qdb/plan/ops/stats.h>
@@ -71,6 +73,12 @@ struct ITable {
     // A stream is an unbounded source: its rows never end.
     virtual bool IsStream() const {
         return false;
+    }
+
+    // Gets what PruneRowGroups needs from outside the process without blocking. Only qdbd calls
+    // it, once per table of a query before lowering; `done` runs once, on any thread.
+    virtual void Prepare(std::function<void(std::expected<void, NQumir::TError>)> done) const {
+        done({});
     }
 
     // A locality hint. It says nothing about order within each row group.

@@ -7,6 +7,8 @@
 
 #include <qdb/io/text/sink.h>
 #include <qdb/kernel/image.h>
+#include <qdb/plan/ops/cte_consumer.h>
+#include <qdb/plan/ops/source.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/scheduler/spec/graph_spec.h>
 
@@ -57,6 +59,8 @@ struct TQueryBuild {
     // Owns the table sources the lowered plan reads: declared before Lowered.
     std::unique_ptr<NCompiler::TQueryCompiler> Compiler;
     NScheduler::TSettings Settings;
+    // Planned, while its tables prepare for lowering.
+    std::optional<NCompiler::TPreparedQuery> Planned;
     // Lowered on the request, split once the compute actors are known.
     std::optional<NScheduler::TLoweredPlan> Lowered;
     NScheduler::TSealedTaskGraph Sealed;
@@ -88,8 +92,8 @@ void Lower(TQueryBuild& build, const NCompiler::TPreparedQuery& query)
     }
 }
 
-// Parses, plans and lowers `text` into `build`; returns the answer of a query that ends here.
-std::optional<std::expected<std::string, NQumir::TError>> LowerQuery(TQueryBuild& build, const std::string& text)
+// Parses and plans `text` into build.Planned; returns the answer of a query that ends here.
+std::optional<std::expected<std::string, NQumir::TError>> PlanQuery(TQueryBuild& build, const std::string& text)
 {
     std::istringstream input(text);
     auto parseResult = build.Compiler->Parse(input);
@@ -128,14 +132,84 @@ std::optional<std::expected<std::string, NQumir::TError>> LowerQuery(TQueryBuild
         return std::unexpected(Error("no SELECT statement to run"));
     }
     build.Timing.Planning = Seconds(planStart);
+    build.Planned = std::move(query);
+    return std::nullopt;
+}
+
+// Lowers build.Planned, whose tables are prepared; returns the error, if any. KernelBuild counts
+// from `buildStart`, so it takes in the wait for the tables.
+std::optional<std::expected<std::string, NQumir::TError>> LowerQuery(TQueryBuild& build, TClock::time_point buildStart)
+{
+    const auto query = std::move(*build.Planned);
+    build.Planned.reset();
     try {
-        const auto buildStart = TClock::now();
-        Lower(build, *query);
+        Lower(build, query);
         build.Timing.KernelBuild = Seconds(buildStart);
     } catch (const std::exception& e) {
         return std::unexpected(Error(e.what()));
     }
     return std::nullopt;
+}
+
+void CollectTables(const TOperatorPtr& op, std::vector<std::shared_ptr<const ITable>>& tables)
+{
+    if (auto source = TMaybeOp<TSourceOperator>(op)) {
+        tables.push_back(source.Cast()->GetTable());
+    }
+    for (const auto& input : op->Inputs()) {
+        CollectTables(input, tables);
+    }
+}
+
+// The answers of the tables of a planned query that prepare for lowering (ITable::Prepare).
+struct TTablesPreparation {
+    TClock::time_point Start = TClock::now();
+    std::vector<std::expected<void, NQumir::TError>> Results;
+    // The tables still preparing and the job that asked them.
+    std::atomic<size_t> Pending = 0;
+};
+
+std::optional<TQueryLowered> LowerPrepared(TQueryBuild& build, const TTablesPreparation& preparation)
+{
+    if (build.Answered.load(std::memory_order_relaxed)) {
+        return std::nullopt;
+    }
+    for (const auto& result : preparation.Results) {
+        if (!result) {
+            return TQueryLowered{.Answer = std::unexpected(result.error())};
+        }
+    }
+    return TQueryLowered{.Answer = LowerQuery(build, preparation.Start)};
+}
+
+// Lowers build.Planned once its tables are prepared. A table that prepares on another thread
+// queues the lowering on `compile` again, so no job waits for it meanwhile.
+std::optional<TQueryLowered> PrepareTables(const std::shared_ptr<TQueryBuild>& build, TCompileThread& compile,
+    TActorId self)
+{
+    std::vector<std::shared_ptr<const ITable>> tables;
+    CollectTables(build->Planned->Plan, tables);
+    // A shared CTE's plan is no input of its consumers.
+    for (const auto& materialization : CollectMaterializations(build->Planned->Plan)) {
+        CollectTables(materialization.Materialization->Plan, tables);
+    }
+    auto preparation = std::make_shared<TTablesPreparation>();
+    preparation->Results.resize(tables.size());
+    preparation->Pending = tables.size() + 1;
+    for (size_t i = 0; i < tables.size(); ++i) {
+        tables[i]->Prepare([build, preparation, i, &compile, self](std::expected<void, NQumir::TError> result) {
+            preparation->Results[i] = std::move(result);
+            if (preparation->Pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                compile.Run<TQueryLowered>(self, [build, preparation]() -> std::optional<TQueryLowered> {
+                    return LowerPrepared(*build, *preparation);
+                });
+            }
+        });
+    }
+    if (preparation->Pending.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+        return std::nullopt;
+    }
+    return LowerPrepared(*build, *preparation);
 }
 
 // Splits the graph into one fragment per compute actor (fewer when the
@@ -539,13 +613,18 @@ void TBaseBehavior::Execute(TExecuteQuery&& req, TActorContext::TPtr& ctx)
         State->Build->Settings.Scheduler.WorkerCount = *req.PlanWidth;
     }
     State->Compile->Run<TQueryLowered>(ctx->Self(),
-        [build = State->Build, text = std::move(req.Query)]() -> std::optional<TQueryLowered> {
+        [build = State->Build, text = std::move(req.Query), compile = State->Compile, self = ctx->Self()]()
+            -> std::optional<TQueryLowered>
+        {
             if (build->Answered.load(std::memory_order_relaxed)) {
                 return std::nullopt;
             }
             // The lexer and the planner's checks throw; an exception here would end the process.
             try {
-                return TQueryLowered{.Answer = LowerQuery(*build, text)};
+                if (auto answer = PlanQuery(*build, text)) {
+                    return TQueryLowered{.Answer = std::move(*answer)};
+                }
+                return PrepareTables(build, *compile, self);
             } catch (const std::exception& e) {
                 return TQueryLowered{.Answer = std::unexpected(Error(e.what()))};
             }

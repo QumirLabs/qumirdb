@@ -4,6 +4,7 @@
 #include <optional>
 #include <stdexcept>
 #include <filesystem>
+#include <functional>
 
 #include <coroio/all.hpp>
 #include <coroio/actors/pool_actorsystem.hpp>
@@ -125,9 +126,11 @@ struct TDaemonOptions {
 // The actors, their sockets and the HTTP server run on the loops of one pool (actors:threads).
 // A data chunk goes to a node as an object: the loop of the node's socket writes it, and the
 // loop of an inbound connection parses it.
+// `stopSources` stops the threads of the table sources, which send to the actors.
 template <typename TPoller>
 int RunOnPool(const TDaemonOptions& options, const char* pollerName, TMessagesFactory& factory,
-    const std::shared_ptr<TRuntimeResources>& resources, const TCompilerFactory& compilerFactory)
+    const std::shared_ptr<TRuntimeResources>& resources, const TCompilerFactory& compilerFactory,
+    const std::function<void()>& stopSources)
 {
     using TSocket = typename TPoller::TSocket;
     const auto myNodeId = options.MyNodeId;
@@ -235,6 +238,8 @@ int RunOnPool(const TDaemonOptions& options, const char* pollerName, TMessagesFa
     pool.Start();
     // The loops run until the process is killed.
     pool.Join();
+    // Before the compile thread and the actors go.
+    stopSources();
     return 0;
 }
 
@@ -302,7 +307,12 @@ int RunDaemon(const TDaemonOptions& options, const char* pollerName)
 
     TMessagesFactory factory;
     RegisterMessages(factory);
-    return RunOnPool<TPoller>(options, pollerName, factory, resources, compilerFactory);
+    auto stopSources = [&] {
+#ifdef QDB_ENABLE_KAFKA
+        kafka->Stop();
+#endif
+    };
+    return RunOnPool<TPoller>(options, pollerName, factory, resources, compilerFactory, stopSources);
 }
 
 } // namespace

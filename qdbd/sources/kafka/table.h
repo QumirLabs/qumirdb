@@ -8,7 +8,9 @@
 
 #include <qumir/error.h>
 
+#include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,7 +27,7 @@ inline constexpr std::string_view KafkaTableExtension = ".kafka";
 // A topic as a table: the metadata of its ini file, which names the brokers, the topic, the
 // codec of the message values and the schema in [kafka], and where reads start and end. Its row
 // groups are the partitions of the topic, which the node's `reader` reads for the scans.
-class TKafkaTable final : public ITable {
+class TKafkaTable final : public ITable, public std::enable_shared_from_this<TKafkaTable> {
 public:
     // Reads the table file at `path`; an error names the file and the key or column at fault.
     static std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> Load(
@@ -47,7 +49,9 @@ public:
     const std::string& Path() const override;
     std::unique_ptr<IRowLookupSource> MakeLookupSource() const override;
     bool IsStream() const override;
-    // One per partition, with unknown rows; asks the brokers for the partition count.
+    // Asks the brokers for the partition count through the reader.
+    void Prepare(std::function<void(std::expected<void, NQumir::TError>)> done) const override;
+    // One per partition, with unknown rows; the count is the one Prepare got.
     std::vector<NScheduler::TScanRowGroup> PruneRowGroups(
         NQumir::NAst::TTypeFactory& types,
         const NQumir::NAst::TExprPtr& predicate,
@@ -73,6 +77,9 @@ private:
     const std::shared_ptr<const TRawCodec> Codec_;
     const TKafkaReadMode Mode_;
     const std::shared_ptr<TKafkaReader> Reader_;
+    // Set by Prepare before its `done` runs. No two queries share it: the resolver loads a table
+    // for each reference.
+    mutable int32_t Partitions_ = 0;
 };
 
 } // namespace NKafka
