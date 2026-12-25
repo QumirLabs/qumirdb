@@ -213,7 +213,8 @@
   ;; Fills out over column_count fresh columns (at least one is allocated), which
   ;; are buffer 0 of its owner record, then `buffers` more set by qdb_rowset_own
   ;; and room for `inputs` taken inputs. Selection and Hash stay null. Returns
-  ;; the columns.
+  ;; the columns, zeroed: a producer sets the fields it uses, and Dictionary
+  ;; stays null unless it sets one (io.h).
   (fun qdb_rowset_begin
        ((var out <ref TRowSet>)
         (var column_count i64)
@@ -226,7 +227,7 @@
       (if (< allocated 1)
         (block (= allocated 1)))
       (var columns =
-        (cast (call qdb_alloc (* allocated (call builtin::sizeof (cast 0 <ptr TColumn>))))
+        (cast (call qdb_alloc_zeroed (* allocated (call builtin::sizeof (cast 0 <ptr TColumn>))))
               <ptr TColumn>))
       (call qdb_rowset_init
         out columns column_count row_count (cast 0 <ptr u8>) (+ buffers 1) inputs)
@@ -308,7 +309,9 @@
     (attrs extern) (block))
 
   ;; Zeroed bytes, rounded up to whole words so the last byte is zeroed too.
+  ;; Cacheable, as qdb_rowset_begin calls it.
   (fun qdb_alloc_zeroed ((var bytes i64)) -> <ptr i8>
+    (attrs cacheable)
     (block
       (var words = (>> (+ bytes 7) 3))
       (var memory = (cast (call qdb_alloc (* words 8)) <ptr i64>))

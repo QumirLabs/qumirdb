@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -96,7 +97,12 @@ constexpr const char* ArenaAdapterTestSource = R"(
     (block
       (var columns = (call qdb_rowset_begin out 1 5 0 1))
       (call qdb_rowset_take out input)
-      (call qdb_rowset_free out))))
+      (call qdb_rowset_free out)))
+
+  ;; Builds a rowset over three fresh columns.
+  (fun test_rowset_columns ((var out <ref TRowSet>))
+    (block
+      (var columns = (call qdb_rowset_begin out 3 1 0 0)))))
 )";
 
 // The kernel library of the tests, with the test functions, as one program.
@@ -321,6 +327,29 @@ TEST(OwnedBlocks, RowSetFreeReturnsItsBuffersToTheHeap) {
     NQdb::TKernelHeapScope scope(heap);
     NQdb::TRowSet out{};
     EXPECT_TRUE(reinterpret_cast<bool (*)(NQdb::TRowSet*)>(entry)(&out));
+    EXPECT_EQ(heap.Bytes(), 0u);
+}
+
+// Producers fill their columns field by field and leave Dictionary as it comes, which
+// must be null (io.h): the pipeline's output takes the batch of a column that has one.
+TEST(OwnedBlocks, RowSetBeginHandsOutColumnsWithoutDictionaries) {
+    void* entry = nullptr;
+    auto runner = CompileOwnedBlocks("test_rowset_columns", entry);
+    ASSERT_NE(entry, nullptr);
+    NQdb::TKernelHeap heap;
+    NQdb::TKernelHeapScope scope(heap);
+    // glibc's malloc hands this block out again with its bytes; macOS zeroes it on free.
+    constexpr size_t columnBytes = 3 * sizeof(NQdb::TColumn);
+    void* stale = qdb_alloc(columnBytes);
+    std::memset(stale, 0xA5, columnBytes);
+    qdb_free(stale);
+    NQdb::TRowSet out{};
+    reinterpret_cast<void (*)(NQdb::TRowSet*)>(entry)(&out);
+    ASSERT_EQ(out.ColumnCount, 3);
+    for (int64_t c = 0; c < out.ColumnCount; ++c) {
+        EXPECT_EQ(out.Columns[c].Dictionary, nullptr) << "column " << c;
+    }
+    NQdb::DestroyKernelOwnedRowSet(&out);
     EXPECT_EQ(heap.Bytes(), 0u);
 }
 

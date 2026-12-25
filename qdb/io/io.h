@@ -44,7 +44,8 @@ struct TColumn {
     void* Offsets;
     uint8_t OffsetWidth; // 4 for STRING, 8 for LARGE_STRING, 0 otherwise
     // The dictionary of a DictString column, whose Data holds an int32 code per row (0 for
-    // a NULL row). Only such a column reads it, as only a bool column reads DataBitOffset.
+    // a NULL row); null in any other column, as a pipeline's output keeps the batch of a
+    // column that has one.
     const TStringDictionary* Dictionary = nullptr;
 };
 

@@ -34,8 +34,7 @@
       (field_assign column Mask (cast 0 <ptr u8>))
       (field_assign column MaskBitOffset (: 0 i32))
       (field_assign column Offsets (cast 0 <ptr i64>))
-      (field_assign column OffsetWidth (: 0 u8))
-      (field_assign column Dictionary (cast 0 <ptr StringDictionary>))))
+      (field_assign column OffsetWidth (: 0 u8))))
 
   ;; Fills output with the runs of each batch of input 0 and finishes at the end
   ;; of the input.
