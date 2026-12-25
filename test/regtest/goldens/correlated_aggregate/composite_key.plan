@@ -1,6 +1,6 @@
 project (a, b, c)
-└─ join inner [t.c = __scalar_0__, t.a = __corr_0_0__, t.b = __corr_0_1__] build=left
+└─ join inner [t.c = $scalar_0, t.a = $corr_0_0, t.b = $corr_0_1] build=left
    ├─ source t AS t
-   └─ project (__corr_0_0__, __corr_0_1__, __scalar_0__)
+   └─ project ($corr_0_0, $corr_0_1, $scalar_0)
       └─ aggregate keys=[v.a, v.b] aggs=[sum_0=sum]
          └─ source v AS v

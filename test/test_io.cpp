@@ -512,7 +512,7 @@ TEST(IOTest, RowIdColumnIsAppendedAfterFileColumns) {
     EXPECT_EQ(idOnly->Schema(TestTypes()).Columns[0].Name, "id");
 
     auto source = file.MakeSource(
-        std::nullopt, TColumnNames{"id", std::string(InternalRowIdColumnName)});
+        std::nullopt, TColumnNames{"id", InternalRowIdColumnName});
     ASSERT_EQ(source->Schema(TestTypes()).Columns.size(), 2u);
     EXPECT_EQ(source->Schema(TestTypes()).Columns[0].Name, "id");
     EXPECT_EQ(source->Schema(TestTypes()).Columns[1].Name, InternalRowIdColumnName);
@@ -535,7 +535,7 @@ TEST(IOTest, RowIdColumnIsAppendedAfterFileColumns) {
 
 TEST(IOTest, RowIdColumnWithoutAnyFileColumn) {
     NQdb::TParquetFile file(WriteRowIdFixture());
-    const TColumnNames rowIdOnly{std::string(InternalRowIdColumnName)};
+    const TColumnNames rowIdOnly{InternalRowIdColumnName};
     auto source = file.MakeSource(std::nullopt, rowIdOnly);
     ASSERT_EQ(source->Schema(TestTypes()).Columns.size(), 1u);
     EXPECT_EQ(source->Schema(TestTypes()).Columns[0].Name, InternalRowIdColumnName);
@@ -551,7 +551,7 @@ TEST(IOTest, RowIdColumnWithoutAnyFileColumn) {
 
 TEST(IOTest, RowIdColumnKeepsFileWideLocatorsInSplitScans) {
     NQdb::TParquetFile file(WriteRowIdFixture());
-    const TColumnNames columns{"id", std::string(InternalRowIdColumnName)};
+    const TColumnNames columns{"id", InternalRowIdColumnName};
 
     // A split source scans one row group but must still report file-wide
     // locators, otherwise a later lookup would read the wrong rows.
@@ -581,7 +581,7 @@ TEST(IOTest, SplitSourceRebuildsFromItsFileAndScanParameters) {
 
     // A scan task makes its split from the spec's row groups and columns.
     auto split = table.MakeSource(
-        std::vector<int>{1}, TColumnNames{"id", std::string(InternalRowIdColumnName)}, {}, nullptr);
+        std::vector<int>{1}, TColumnNames{"id", InternalRowIdColumnName}, {}, nullptr);
     std::vector<int64_t> ids;
     EXPECT_EQ(DrainRowIds(*split, 1, &ids), (std::vector<TPhysicalRowId>{
         MakeParquetRowId(1, 0),
@@ -595,7 +595,7 @@ TEST(IOTest, ScannedRowIdsResolveBackToTheirRows) {
     const auto path = WriteRowIdFixture();
     NQdb::TParquetFile file(path);
     auto source = file.MakeSource(
-        std::nullopt, TColumnNames{"id", std::string(InternalRowIdColumnName)});
+        std::nullopt, TColumnNames{"id", InternalRowIdColumnName});
     std::vector<int64_t> ids;
     const auto rowIds = DrainRowIds(*source, 1, &ids);
     ASSERT_EQ(rowIds.size(), 7u);
@@ -616,22 +616,6 @@ TEST(IOTest, ScannedRowIdsResolveBackToTheirRows) {
         EXPECT_EQ(payload[row], ids[row] * 10) << "row " << row;
     }
     Release(&lookup);
-}
-
-TEST(IOTest, RejectsFileWithReservedRowIdColumnName) {
-    const std::string path = "/tmp/test_io_qdb_reserved_row_id.parquet";
-    arrow::Int64Builder values;
-    (void)values.AppendValues({1, 2});
-    auto batch = arrow::RecordBatch::Make(
-        arrow::schema({
-            arrow::field(std::string(InternalRowIdColumnName),
-                arrow::int64(), false),
-        }),
-        2,
-        {values.Finish().ValueOrDie()});
-    WriteParquet(path, batch);
-
-    EXPECT_THROW(NQdb::TParquetFile{path}, NQumir::TError);
 }
 
 TEST(IOTest, EstimateLookupChargesPagesNotWholeChunks) {
@@ -681,7 +665,7 @@ TEST(IOTest, EstimateLookupChargesPagesNotWholeChunks) {
 
     // The synthetic locator is not a file column and costs nothing.
     const std::vector<std::string> earlyWithLocator{
-        "id", std::string(InternalRowIdColumnName)};
+        "id", InternalRowIdColumnName};
     auto withLocator = file.MakeLookupSource()->EstimateLookup(earlyWithLocator, fetch, 2);
     ASSERT_TRUE(withLocator);
     EXPECT_EQ(withLocator->NarrowBytes, few->NarrowBytes);
@@ -776,7 +760,7 @@ TEST(IOTest, FloatColumnIsReadAsFloat) {
 
                 NQdb::TParquetFile file(path);
                 auto source = file.MakeSource(
-                    std::nullopt, TColumnNames{"f", std::string(InternalRowIdColumnName)});
+                    std::nullopt, TColumnNames{"f", InternalRowIdColumnName});
                 auto type = NQumir::NAst::TMaybeType<NQumir::NAst::TFloatType>(
                     UnwrapNullableType(source->Schema(TestTypes()).Columns[0].Type));
                 ASSERT_TRUE(type);

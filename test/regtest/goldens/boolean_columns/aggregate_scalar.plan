@@ -1,10 +1,10 @@
 project (mnb, mxb, mnn, mxn, cb, cn, ban, bon, ball, evb, sub)
 └─ aggregate aggs=[min_0=min, max_0=max, min_1=min, max_1=max, count_0=count, count_1=count, min_2=min, max_2=max]
    └─ project (t.b, t.n, arg_0, arg_1)
-      └─ join left [t.x = __in_mark_0__] build=right
+      └─ join left [t.x = $in_mark_0] build=right
          ├─ source t AS t
-         └─ project (__in_mark_0__)
-            └─ aggregate keys=[__in_mark_0__]
-               └─ project (__in_mark_0__)
+         └─ project ($in_mark_0)
+            └─ aggregate keys=[$in_mark_0]
+               └─ project ($in_mark_0)
                   └─ filter (> |t_1.x| 1000)
                      └─ source t AS t_1 row-groups (> |t_1.x| 1000)

@@ -14,6 +14,7 @@
 #include <qdb/plan/ops/window.h>
 
 #include <qdb/plan/clone_expr.h>
+#include <qdb/plan/internal_names.h>
 #include <qdb/plan/sql_lowering.h>
 #include <qdb/plan/passes/flatten_conjuncts.h>
 #include <qdb/plan/passes/flatten_disjuncts.h>
@@ -53,21 +54,6 @@ using namespace NAst::NLiterals;
 using NQumir::TError;
 using NQumir::TLocation;
 using namespace NQumir::NAst::NLiterals;
-
-bool IsReservedOutputColumnName(std::string_view name) {
-    return name == InternalRowIdColumnName;
-}
-
-std::expected<void, TError> ValidateOutputColumnName(
-    std::string_view name,
-    const std::optional<TLocation>& location = {})
-{
-    if (IsReservedOutputColumnName(name)) {
-        const auto message = "output column name '" + std::string(name) + "' is reserved";
-        return std::unexpected(location ? TError(*location, message) : TError(message));
-    }
-    return {};
-}
 
 // The first subquery in `expr`, or null.
 NAst::TExprPtr FindSubquery(const NAst::TExprPtr& expr) {
@@ -808,11 +794,6 @@ std::expected<TRelation, TError> ApplyColumnAliases(
     const std::vector<std::string>& aliases,
     const TBuildContext& context)
 {
-    for (const auto& alias : aliases) {
-        if (auto valid = ValidateOutputColumnName(alias); !valid) {
-            return std::unexpected(valid.error());
-        }
-    }
     return Relabel(types, std::move(relation), aliases, context);
 }
 
@@ -1208,9 +1189,9 @@ std::expected<TRelation, TError> BuildHop(
     auto projections = PassThroughProjections(*windows->OutputColumns());
     // The size literal takes the time type, which it fits for every window THopTask makes.
     projections.push_back({
-        .Name = std::string(THopOperator::WindowEndColumn),
+        .Name = THopOperator::WindowEndColumn,
         .Expression = NQumir::MakeIntrusive<NAst::TBinaryExpr>(TLocation{}, "+"_op,
-            Ident({}, std::string(THopOperator::WindowStartColumn)),
+            Ident({}, THopOperator::WindowStartColumn),
             NQumir::MakeIntrusive<NAst::TNumberExpr>(TLocation{}, static_cast<int64_t>(*size), types)),
     });
     TOperatorPtr plan = NQumir::MakeIntrusive<TProjectOperator>(types, std::move(windows), std::move(projections));
@@ -1510,7 +1491,7 @@ std::expected<NAst::TExprPtr, TError> AttachInListFacts(
     const TBuildContext& context)
 {
     const auto value = ColumnNames(list.Plan).front();
-    const std::vector<std::string> names{"__in_list_rows__", "__in_list_values__"};
+    const std::vector<std::string> names{InternalName("in_list_rows"), InternalName("in_list_values")};
     auto counts = NQumir::MakeIntrusive<TAggregateOperator>(types, std::move(list.Plan),
         std::vector<std::string>{},
         std::vector<TAggregateSpec>{
@@ -1571,7 +1552,7 @@ std::expected<TRelation, TError> DecorrelateIn(
     // key extraction drops entirely, leaving a keyless (unschedulable,
     // condition-less) semi-join. The name is internal - a semi/anti join exposes
     // only its left side.
-    right = SubqueryOutputs(types, left, std::move(*right), {"__qdb_in__" + columns.front()}, context);
+    right = SubqueryOutputs(types, left, std::move(*right), {InternalName("in_" + columns.front())}, context);
     if (!right) {
         return std::unexpected(right.error());
     }
@@ -2280,7 +2261,7 @@ std::expected<std::optional<TRelation>, TError> DecorrelateExistsOr(
         }
         TOperatorPtr filtered = NQumir::MakeIntrusive<TFilterOperator>(types, std::move(body->Plan), std::move(where));
         std::vector<TProjectionSpec> projs{
-            { .Name = "__exists_key__", .Expression = std::move(key) }};
+            { .Name = InternalName("exists_key"), .Expression = std::move(key) }};
         branches.push_back(NQumir::MakeIntrusive<TProjectOperator>(
             types, std::move(filtered), std::move(projs)));
         if (auto annotated = Annotate(types, branches.back(), context); !annotated) {
@@ -2520,7 +2501,7 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
                 counted = std::move(*shared);
             }
             auto right = SubqueryOutputs(
-                types, node, std::move(*plan), {"__in_mark_" + std::to_string(extracted.Counter++) + "__"}, context);
+                types, node, std::move(*plan), {InternalName("in_mark_" + std::to_string(extracted.Counter++))}, context);
             if (!right) {
                 return std::unexpected(right.error());
             }
@@ -2639,7 +2620,7 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
                 for (size_t k = 0; k < correlation.size(); ++k) {
                     const auto& [outerCol, localCol] = correlation[k];
                     std::string corrName =
-                        "__corr_" + std::to_string(id) + "_" + std::to_string(k) + "__";
+                        InternalName("corr_" + std::to_string(id) + "_" + std::to_string(k));
                     auto item = NSql::MakeSql<NSql::TSqlSelectItem>();
                     item->Expr() = Ident({}, localCol);
                     item->Alias = corrName;
@@ -2692,12 +2673,12 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
                         return std::unexpected(annotated.error());
                     }
                     for (size_t i = 0; i < counts->Aggregates.size(); ++i) {
-                        outputs.push_back("__scalar_" + std::to_string(id) +
-                            "_state_" + std::to_string(i) + "__");
+                        outputs.push_back(InternalName(
+                            "scalar_" + std::to_string(id) + "_state_" + std::to_string(i)));
                     }
                     plan = std::move(states);
                 } else {
-                    outputs.push_back("__scalar_" + std::to_string(id) + "__");
+                    outputs.push_back(InternalName("scalar_" + std::to_string(id)));
                 }
                 auto right = SubqueryOutputs(types, node, std::move(*plan), std::move(outputs), context);
                 if (!right) {
@@ -2739,7 +2720,7 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
             return std::unexpected(TError("scalar subquery must return exactly one column"));
         }
         auto right = SubqueryOutputs(
-            types, node, std::move(*plan), {"__scalar_" + std::to_string(extracted.Counter++) + "__"}, context);
+            types, node, std::move(*plan), {InternalName("scalar_" + std::to_string(extracted.Counter++))}, context);
         if (!right) {
             return std::unexpected(right.error());
         }
@@ -2940,7 +2921,7 @@ std::expected<TRelation, TError> BuildAggregate(
     bindAliases(having);
     // An aggregate over HOP groups by the window start first (wiki HOP-windows), and
     // GROUP BY window_start names the same key. GroupByHopWindows adds one not shown here.
-    if (const std::string start(THopOperator::WindowStartColumn);
+    if (const auto& start = THopOperator::WindowStartColumn;
         windowing != EWindowing::None && physicalColumns.contains(start))
     {
         groupKeys.insert(groupKeys.begin(), TGroupKey{.Name = start, .Expression = Ident({}, start)});
@@ -3206,7 +3187,7 @@ std::expected<TRelation, TError> BuildSelect(
     // Extracts scalar subqueries out of a finished projection list, broadcasting
     // each onto `n` (uncorrelated -> keyless left join; correlated -> decorrelated
     // left join). Shares `subqueries` with the WHERE/HAVING extraction so the
-    // __scalar_N__ names stay unique. Called just before the final project so the
+    // $scalar_N names stay unique. Called just before the final project so the
     // broadcast joins attach above any aggregate (matching HAVING).
     auto extractProjectionSubqueries =
         [&](std::vector<TProjectionSpec>& projs, TRelation& n)
@@ -3443,23 +3424,6 @@ std::expected<TRelation, TError> BuildSelect(
             }
             continue;
         }
-        const auto outputLocation = item->Expr()
-            ? std::optional<TLocation>(item->Expr()->Location)
-            : std::nullopt;
-        if (item->Alias) {
-            if (auto valid = ValidateOutputColumnName(
-                    *item->Alias, outputLocation); !valid)
-            {
-                return std::unexpected(valid.error());
-            }
-        }
-        for (const auto& alias : item->ColumnAliases) {
-            if (auto valid = ValidateOutputColumnName(
-                    alias, outputLocation); !valid)
-            {
-                return std::unexpected(valid.error());
-            }
-        }
         std::string name = std::move(itemNames[i]);
         texts.push_back(std::move(boundTexts[i]));
         auto expr = collector.Rewrite(types, std::move(bound[i]));
@@ -3649,7 +3613,7 @@ std::expected<TRelation, TError> BuildSelect(
     }
     // Above the aggregate, window_end comes from the window start key.
     if (auto end = WindowEnd(node.Plan)) {
-        const std::unordered_map<std::string, NAst::TExprPtr> ends{{std::string(THopOperator::WindowEndColumn), end}};
+        const std::unordered_map<std::string, NAst::TExprPtr> ends{{THopOperator::WindowEndColumn, end}};
         for (auto& projection : projections) {
             ReplaceIdents(projection.Expression, ends);
         }
@@ -4303,6 +4267,16 @@ std::expected<TOperatorPtr, TError> BuildPlan(
             auto plan = sources(types, table);
             if (!plan) {
                 return std::unexpected(plan.error());
+            }
+            // Every loader's table comes through here, and none may bring in an internal name.
+            if (auto source = TMaybeOp<TSourceOperator>(*plan)) {
+                const auto& columns = source.Cast()->TableSchema().Columns;
+                for (size_t i = 0; i < columns.size(); ++i) {
+                    if (columns[i].Name.contains(InternalNameMarker)) {
+                        return std::unexpected(TError("table '" + std::string(table) + "': the name of column "
+                            + std::to_string(i + 1) + " contains the control character U+0001"));
+                    }
+                }
             }
             return Relation(std::move(*plan));
         },

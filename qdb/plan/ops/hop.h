@@ -1,5 +1,6 @@
 #pragma once
 
+#include <qdb/plan/internal_names.h>
 #include <qdb/plan/ops/operator.h>
 
 #include <cstdint>
@@ -16,10 +17,10 @@ class THopOperator : public IOperator {
 public:
     static constexpr const char* OpId = "hop";
 
-    static constexpr std::string_view WindowStartColumn = "$window_start";
+    static inline const std::string WindowStartColumn = InternalName("window_start");
     // Not an output of HOP: a projection over it computes $window_start + size
     // (BuildHop), so that nothing computes it when nothing reads it.
-    static constexpr std::string_view WindowEndColumn = "$window_end";
+    static inline const std::string WindowEndColumn = InternalName("window_end");
 
     THopOperator(
         NQumir::NAst::TTypeFactory& types,

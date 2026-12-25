@@ -1,8 +1,8 @@
 sort [k asc]
 └─ project (k, a)
-   └─ join left_anti [__join_key_0__ IS NOT DISTINCT FROM col0, __join_key_1__ IS NOT DISTINCT FROM col1] build=right
-      ├─ project (k, a, __join_key_0__, __join_key_1__)
-      │  └─ project (k, a, __join_key_0__)
+   └─ join left_anti [$join_key_0 IS NOT DISTINCT FROM col0, $join_key_1 IS NOT DISTINCT FROM col1] build=right
+      ├─ project (k, a, $join_key_0, $join_key_1)
+      │  └─ project (k, a, $join_key_0)
       │     └─ project (k, a)
       │        └─ aggregate keys=[k, a]
       │           └─ project (k, a)

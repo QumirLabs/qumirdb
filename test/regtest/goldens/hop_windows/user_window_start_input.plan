@@ -1,0 +1,5 @@
+project (col0)
+└─ aggregate keys=[$window_start] aggs=[count_0=count]
+   └─ hop
+      └─ project (ts)
+         └─ source e AS e

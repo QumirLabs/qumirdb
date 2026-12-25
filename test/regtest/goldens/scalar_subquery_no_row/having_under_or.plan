@@ -1,8 +1,8 @@
 project (a, c)
-└─ filter (|| (call qdb_is_null |t.a|) (> count_0 __scalar_0__))
+└─ filter (|| (call qdb_is_null |t.a|) (> count_0 $scalar_0))
    └─ join left
       ├─ aggregate keys=[t.a] aggs=[count_0=count]
       │  └─ source t AS t
-      └─ project (__scalar_0__)
+      └─ project ($scalar_0)
          └─ filter (> |u.x| 100)
             └─ source u AS u row-groups (> |u.x| 100)

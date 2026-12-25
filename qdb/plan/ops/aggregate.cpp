@@ -74,7 +74,7 @@ TTypePtr ComputeAggregateOutputType(
     // The kernel emits the grouping-set id as the leading key so masked-NULL and
     // real-NULL groups stay distinct; downstream references keys by name.
     if (nullableKeys) {
-        outFields.emplace_back("__grouping_id__", types.MakeInteger(TIntegerType::I32));
+        outFields.emplace_back(TAggregateOperator::GroupingIdColumn, types.MakeInteger(TIntegerType::I32));
     }
     // A dictionary code column groups and aggregates as the strings it stands for.
     auto sqlType = [&](const std::string& name) {

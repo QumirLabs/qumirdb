@@ -643,11 +643,11 @@ TEST(RegSuiteInfrastructure, PlanOnlyCasesFollowExpectError) {
 TEST(RegSuiteInfrastructure, ErrorWithoutLocationHasNoLocationSuffix) {
     TCaseDirectory dir;
     dir.Write("suite.json", ErrorManifest(R"("expect_error":true)"));
-    dir.Write("query.sql", R"(WITH c("__row_id__") AS (SELECT v FROM t) SELECT * FROM c;)");
+    dir.Write("query.sql", R"(WITH c(a, b) AS (SELECT v FROM t) SELECT * FROM c;)");
     const auto tests = dir.Collect();
     NRegTest::PrepareCases(tests);
     const auto result = NRegTest::CheckCase(tests[0], true);
-    EXPECT_EQ(result.Plan.Actual, "Error: output column name '__row_id__' is reserved\n\n");
+    EXPECT_EQ(result.Plan.Actual, "Error: column alias count does not match output columns\n\n");
 }
 
 TEST(RegSuiteInfrastructure, RejectsNonBooleanExpectError) {

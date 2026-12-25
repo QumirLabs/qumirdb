@@ -1,8 +1,8 @@
 project (b)
-└─ join inner [__join_key_0__ = __scalar_0__] build=right
-   ├─ project (x.b, __join_key_0__)
+└─ join inner [$join_key_0 = $scalar_0] build=right
+   ├─ project (x.b, $join_key_0)
    │  └─ project (x.a32, x.b)
    │     └─ source t AS t
-   └─ project (__scalar_0__)
+   └─ project ($scalar_0)
       └─ aggregate aggs=[max_0=max]
          └─ source s AS s

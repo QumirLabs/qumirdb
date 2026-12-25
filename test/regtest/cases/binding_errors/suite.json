@@ -47,8 +47,6 @@
     "nesting_coalesce_too_deep.sql": {},
     "order_by_repeated_label.sql": {},
     "quoted_date_invalid.sql": {},
-    "reserved_cte_column.sql": {},
-    "reserved_select_alias.sql": {},
     "scalar_subquery_distinct_two_columns.sql": {},
     "string_arithmetic_join_key.sql": {},
     "ungrouped_column.sql": {},

@@ -2976,11 +2976,11 @@ protected:
         };
         auto nullableI64 = MakeNullableType(TestTypes(), TestTypes().MakeInteger());
         const auto& input = *TestTypes().MakeStruct({
-            {"__grouping_id__", TestTypes().MakeInteger(TIntegerType::I32)},
+            {TAggregateOperator::GroupingIdColumn, TestTypes().MakeInteger(TIntegerType::I32)},
             {"k", nullableI64},
             {"v", TestTypes().MakeInteger()},
         });
-        const std::vector<std::string> keys = {"__grouping_id__", "k"};
+        const std::vector<std::string> keys = {TAggregateOperator::GroupingIdColumn, "k"};
         auto spec = NKernel::BuildAggregateKernelSpec(
             TestTypes(), TestAnnotation(), input, keys, {{.Name = "s", .Func = "sum", .Arg = ident("v")}}, {1});
         auto mergeSpec = NKernel::BuildAggregateKernelSpec(

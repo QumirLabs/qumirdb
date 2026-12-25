@@ -1,6 +1,6 @@
 project (id, m)
 └─ join left
    ├─ source t AS t
-   └─ project (__scalar_0__)
+   └─ project ($scalar_0)
       └─ filter (> |u.x| 100)
          └─ source u AS u row-groups (> |u.x| 100)

@@ -1,7 +1,7 @@
 sort [y desc]
 └─ project (x, y, m)
-   └─ join left [t.x = __corr_0_0__] build=right
+   └─ join left [t.x = $corr_0_0] build=right
       ├─ source t AS t
-      └─ project (__corr_0_0__, __scalar_0__)
+      └─ project ($corr_0_0, $scalar_0)
          └─ aggregate keys=[u.x] aggs=[max_0=max]
             └─ source u AS u

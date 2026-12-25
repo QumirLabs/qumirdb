@@ -96,7 +96,7 @@ void PassWindowStart(const TOperatorPtr& op) {
         return;
     }
     if (auto project = TMaybeOp<TProjectOperator>(op)) {
-        const std::string name(THopOperator::WindowStartColumn);
+        const auto& name = THopOperator::WindowStartColumn;
         auto& projections = project.Cast()->MutableProjections();
         if (std::ranges::none_of(projections, [&](const TProjectionSpec& spec) { return spec.Name == name; })) {
             projections.push_back({.Name = name, .Expression = NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, name)});
@@ -161,7 +161,7 @@ std::expected<EWindowing, NQumir::TError> GroupByWindows(TOperatorPtr& op, TGrou
         return windowing;
     }
     PassWindowStart(aggregate->Input());
-    std::vector<std::string> keys{std::string(THopOperator::WindowStartColumn)};
+    std::vector<std::string> keys{THopOperator::WindowStartColumn};
     keys.insert(keys.end(), aggregate->GroupKeys().begin(), aggregate->GroupKeys().end());
     // Rebuilt: an aggregate without GROUP BY is global, and it no longer is.
     op = NQumir::MakeIntrusive<TAggregateOperator>(
@@ -175,7 +175,7 @@ bool HasHop(const TOperatorPtr& op) {
 }
 
 bool ReadsWindowEnd(const TOperatorPtr& op) {
-    return op->ComputeReferencedColumns().contains(std::string(THopOperator::WindowEndColumn))
+    return op->ComputeReferencedColumns().contains(THopOperator::WindowEndColumn)
         || std::ranges::any_of(op->Inputs(), ReadsWindowEnd);
 }
 

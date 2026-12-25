@@ -1,9 +1,9 @@
 project (a, c)
-└─ join inner [__scalar_0__ = t.a] build=left
-   ├─ filter (== __scalar_0__ __corr_0_0__)
-   │  └─ project (__corr_0_0__, __scalar_0__)
-   │     └─ aggregate keys=[__corr_0_0__, a]
-   │        └─ project (__corr_0_0__, a)
+└─ join inner [$scalar_0 = t.a] build=left
+   ├─ filter (== $scalar_0 $corr_0_0)
+   │  └─ project ($corr_0_0, $scalar_0)
+   │     └─ aggregate keys=[$corr_0_0, a]
+   │        └─ project ($corr_0_0, a)
    │           └─ aggregate keys=[v.a]
    │              └─ filter (! (call qdb_is_null |v.a|))
    │                 └─ source v AS v row-groups (! (call qdb_is_null |v.a|))

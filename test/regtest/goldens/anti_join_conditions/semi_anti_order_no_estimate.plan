@@ -1,9 +1,9 @@
 sort [id asc]
 └─ project (id)
    └─ join left_anti [t.id = w.k] build=auto
-      ├─ join left_semi [t.id = __qdb_in__k] build=auto
+      ├─ join left_semi [t.id = $in_k] build=auto
       │  ├─ source t AS t
-      │  └─ project (__qdb_in__k)
+      │  └─ project ($in_k)
       │     └─ project (k)
       │        └─ limit
       │           └─ source s AS s

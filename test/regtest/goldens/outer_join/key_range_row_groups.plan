@@ -20,9 +20,9 @@ union-all
 │           └─ source o AS o_2 use-filter 3 keys=[o_2.ok]
 ├─ project (kind, ok, ov)
 │  └─ project (kind, ok, ov)
-│     └─ join left_semi [o_3.ok = __qdb_in__ck] build=right emit-filter 4 from right
+│     └─ join left_semi [o_3.ok = $in_ck] build=right emit-filter 4 from right
 │        ├─ source o AS o_3 use-filter 4 keys=[o_3.ok]
-│        └─ project (__qdb_in__ck)
+│        └─ project ($in_ck)
 │           └─ filter (== |c_3.grp| 1)
 │              └─ source c AS c_3 row-groups (== |c_3.grp| 1)
 └─ project (kind, ok, ov)

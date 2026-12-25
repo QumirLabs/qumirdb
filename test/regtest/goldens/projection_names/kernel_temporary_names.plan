@@ -1,0 +1,4 @@
+sort [n asc]
+└─ project (n, a, b, c)
+   └─ project (n, i, __nx0, __shared0__)
+      └─ source kernel_locals AS kernel_locals

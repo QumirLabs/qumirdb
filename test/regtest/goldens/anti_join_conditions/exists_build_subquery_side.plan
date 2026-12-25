@@ -43,9 +43,9 @@ union-all
 │           └─ source t AS t_7 row-groups (< (* |t_7.id| |t_7.b|) 0)
 ├─ project (kind, v)
 │  └─ project (kind, v)
-│     └─ join left_semi [ws.k = __qdb_in__k] build=right
+│     └─ join left_semi [ws.k = $in_k] build=right
 │        ├─ source ws AS ws
-│        └─ project (__qdb_in__k)
+│        └─ project ($in_k)
 │           └─ source ts AS ts
 ├─ project (kind, v)
 │  └─ project (kind, v)

@@ -367,10 +367,6 @@ void TParquetFileData::Open()
     }
     FileNames.reserve(FileSchema->num_fields());
     for (const auto& field : FileSchema->fields()) {
-        if (field->name() == InternalRowIdColumnName) {
-            throw NQumir::TError(
-                "parquet column name '" + field->name() + "' is reserved");
-        }
         FileNames.push_back(field->name());
     }
 
@@ -890,8 +886,7 @@ void TParquetSource::SelectColumns() {
 }
 
 bool TParquetSource::RowIdRequested() const {
-    return RestrictedColumns_ && RestrictedColumns_->contains(
-        std::string(InternalRowIdColumnName));
+    return RestrictedColumns_ && RestrictedColumns_->contains(InternalRowIdColumnName);
 }
 
 std::vector<int> TParquetSource::EffectiveFileColumnIndexes() const
@@ -1753,7 +1748,7 @@ void TParquetSource::ReadBatch(
         auto withRowIds = batch->AddColumn(
             batch->num_columns(),
             arrow::field(
-                std::string(InternalRowIdColumnName),
+                InternalRowIdColumnName,
                 arrow::uint64(),
                 false),
             *rowIdArray);

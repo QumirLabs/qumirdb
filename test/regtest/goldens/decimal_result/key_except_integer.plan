@@ -1,7 +1,7 @@
 sort [id asc]
 └─ project (id)
-   └─ join left_anti [__join_key_0__ IS NOT DISTINCT FROM col0] build=right
-      ├─ project (id, __join_key_0__)
+   └─ join left_anti [$join_key_0 IS NOT DISTINCT FROM col0] build=right
+      ├─ project (id, $join_key_0)
       │  └─ project (id)
       │     └─ aggregate keys=[id]
       │        └─ project (id)

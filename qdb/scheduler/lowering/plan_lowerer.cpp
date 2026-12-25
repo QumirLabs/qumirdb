@@ -29,6 +29,7 @@
 #include <qdb/plan/ops/window.h>
 #include <qdb/plan/passes/hop_windows.h>
 #include <qdb/plan/passes/runtime_filters.h>
+#include <qdb/plan/plan_print.h>
 #include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/dict_string.h>
@@ -1696,13 +1697,7 @@ private:
         if (join.Keys().empty()) {
             return "cross-join " + std::string(JoinTypeName(join.JoinType()));
         }
-        std::string label = "join " + std::string(JoinTypeName(join.JoinType()));
-        const auto& keys = join.Keys();
-        for (size_t i = 0; i < keys.size(); ++i) {
-            label += (i ? ", " : " [") + keys[i].Left
-                + (keys[i].NullsEqual ? " IS NOT DISTINCT FROM " : " = ") + keys[i].Right;
-        }
-        label += "]";
+        std::string label = "join " + std::string(JoinTypeName(join.JoinType())) + JoinKeysLabel(join);
         if (join.Filter()) {
             label += " residual";
         }
@@ -2525,10 +2520,10 @@ private:
         const auto& inputType = AggregateInputType(childType);
         const size_t numKeys = aggregate.GroupKeys().size();
 
-        // Kernel input = leading i32 __grouping_id__ ++ nullable keys ++ args; the
+        // Kernel input = leading i32 grouping id ++ nullable keys ++ args; the
         // masked batches the driver feeds match this layout column-for-column.
         std::vector<std::pair<std::string, TTypePtr>> extFields;
-        extFields.emplace_back("__grouping_id__", Types_->MakeInteger(TIntegerType::I32));
+        extFields.emplace_back(TAggregateOperator::GroupingIdColumn, Types_->MakeInteger(TIntegerType::I32));
         for (size_t i = 0; i < inputType.Fields.size(); ++i) {
             auto [name, type] = inputType.Fields[i];
             if (i < numKeys && !IsNullableType(type)) {
@@ -2540,7 +2535,7 @@ private:
 
         std::vector<std::string> extKeys;
         extKeys.reserve(numKeys + 1);
-        extKeys.push_back("__grouping_id__");
+        extKeys.push_back(TAggregateOperator::GroupingIdColumn);
         for (const auto& key : aggregate.GroupKeys()) {
             extKeys.push_back(key);
         }
@@ -2668,14 +2663,14 @@ private:
 
     // A plain aggregate stage; grouping sets take BuildGroupingSetsAggregateStage.
     // Combine phase for a parallelized grouping-sets aggregate: a plain grouped
-    // aggregate over the partials, keyed by the synthetic `__grouping_id__`
+    // aggregate over the partials, keyed by the grouping id
     // (leading key that keeps masked-NULL sets distinct) plus the original keys.
     NQumir::TIntrusivePtr<TAggregateOperator> BuildGroupingSetsCombineAggregate(
         TAggregateOperator& aggregate)
     {
         std::vector<std::string> keys;
         keys.reserve(aggregate.GroupKeys().size() + 1);
-        keys.push_back("__grouping_id__");
+        keys.push_back(TAggregateOperator::GroupingIdColumn);
         for (const auto& key : aggregate.GroupKeys()) {
             keys.push_back(key);
         }
@@ -2713,7 +2708,7 @@ private:
     }
 
     // child[N] -> partial grouping-sets aggregate[N] -> hash-shuffle by
-    // (__grouping_id__ + keys) into `parts` -> grouped combine[parts]. Raw input
+    // (grouping id + keys) into `parts` -> grouped combine[parts]. Raw input
     // cannot be shuffled (coarse rollup sets group by a key prefix, scattering a
     // group across partitions); the partial materializes the masked keys and set
     // id first, so the (already small) partials shuffle into disjoint groups.

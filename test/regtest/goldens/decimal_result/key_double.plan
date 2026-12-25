@@ -2,32 +2,32 @@ sort [k asc]
 └─ union-all
    ├─ project (k, c)
    │  └─ aggregate aggs=[count_0=count]
-   │     └─ join inner [x.d = __join_key_0__] build=right
+   │     └─ join inner [x.d = $join_key_0] build=right
    │        ├─ project (x.d)
    │        │  └─ source t AS t
-   │        └─ project (__join_key_0__)
+   │        └─ project ($join_key_0)
    │           └─ source t AS y
    ├─ project (col0, col1)
    │  └─ aggregate aggs=[count_0=count]
-   │     └─ join inner [x.d = __join_key_1__] build=right
+   │     └─ join inner [x.d = $join_key_1] build=right
    │        ├─ project (x.d)
    │        │  └─ source t AS t_1
-   │        └─ project (__join_key_1__)
+   │        └─ project ($join_key_1)
    │           └─ source t AS y
    ├─ project (col0, col1)
    │  └─ aggregate aggs=[count_0=count]
    │     └─ project (x.d)
-   │        └─ join left_semi [x.d = __join_key_2__] build=right
+   │        └─ join left_semi [x.d = $join_key_2] build=right
    │           ├─ project (x.d)
    │           │  └─ source t AS t_2
-   │           └─ project (__join_key_2__)
-   │              └─ project (__qdb_in__id)
+   │           └─ project ($join_key_2)
+   │              └─ project ($in_id)
    │                 └─ source t AS t_3
    └─ project (col0, col1)
       └─ aggregate aggs=[count_0=count]
-         └─ join inner [x.d = __join_key_3__] build=right
+         └─ join inner [x.d = $join_key_3] build=right
             ├─ project (x.d)
             │  └─ source t AS t_4
-            └─ project (__join_key_3__)
+            └─ project ($join_key_3)
                └─ project (y.v)
                   └─ source t AS t_5

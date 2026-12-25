@@ -1,5 +1,5 @@
 project (k, v)
-└─ join left_semi [l.k = __qdb_in__rk] build=right emit-filter 1 from right
+└─ join left_semi [l.k = $in_rk] build=right emit-filter 1 from right
    ├─ source l AS l use-filter 1 keys=[l.k]
-   └─ project (__qdb_in__rk)
+   └─ project ($in_rk)
       └─ source r AS r

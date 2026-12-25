@@ -148,14 +148,14 @@ TEST(LateMaterialization, RewritesWideFilteredTopK) {
     auto late = TMaybeOp<TLateMaterializeOperator>(*plan);
     ASSERT_TRUE(late);
     EXPECT_EQ(late.Cast()->Columns().size(), 6u);
-    EXPECT_EQ(late.Cast()->LocatorColumn(), "__row_id__");
+    EXPECT_EQ(late.Cast()->LocatorColumn(), InternalRowIdColumnName);
     auto top = TMaybeOp<TTopSortOperator>(late.Cast()->Input());
     ASSERT_TRUE(top);
     auto narrow = TMaybeOp<TProjectOperator>(top.Cast()->Input());
     ASSERT_TRUE(narrow);
     ASSERT_EQ(narrow.Cast()->Projections().size(), 2u);
     EXPECT_EQ(narrow.Cast()->Projections()[0].Name, "EventTime");
-    EXPECT_EQ(narrow.Cast()->Projections()[1].Name, "__row_id__");
+    EXPECT_EQ(narrow.Cast()->Projections()[1].Name, InternalRowIdColumnName);
     auto sourceOp = NarrowSource(*plan);
     ASSERT_TRUE(sourceOp);
     EXPECT_TRUE(sourceOp->EmitsRowId());
@@ -207,7 +207,7 @@ TEST(LateMaterialization, FetchesOnlyOutputWhenSortKeyIsHidden) {
         narrow.Cast()->Projections()[0].Expression);
     ASSERT_TRUE(sortIdent);
     EXPECT_EQ(sortIdent.Cast()->Name, "hits.EventTime");
-    EXPECT_EQ(narrow.Cast()->Projections()[1].Name, "__row_id__");
+    EXPECT_EQ(narrow.Cast()->Projections()[1].Name, InternalRowIdColumnName);
 
     TLookupMockSource offsetSource;
     auto offsetPlan = TryBuildSqlPlan(
@@ -586,7 +586,7 @@ TEST(LateMaterialization, ExecutesParquetLookupAfterGlobalTopK) {
     auto integerType = TestTypes().MakeInteger();
     auto multiLanePlan = NQumir::MakeIntrusive<TLateMaterializeOperator>(TestTypes(),
         sourcePlan,
-        std::string(InternalRowIdColumnName),
+        InternalRowIdColumnName,
         std::vector<TLateMaterializeColumn>{
             {"Payload0", "Payload", integerType},
             {"Payload0", "PayloadCopy", integerType},

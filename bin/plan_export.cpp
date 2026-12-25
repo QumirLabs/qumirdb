@@ -7,6 +7,7 @@
 #include <qdb/exec/runtime_context.h>
 #include <qdb/io/io.h>
 #include <qdb/plan/build.h>
+#include <qdb/plan/internal_names.h>
 #include <qdb/plan/pipeline.h>
 #include <qdb/plan/plan_print.h>
 #include <qdb/plan/stats_codec.h>
@@ -1283,10 +1284,10 @@ std::string ConnectionKindName(NQdb::NScheduler::EConnectionKind kind) {
     return "unknown";
 }
 
-llvm::json::Array StringArray(const std::vector<std::string>& values) {
+llvm::json::Array NameArray(const std::vector<std::string>& names) {
     llvm::json::Array out;
-    for (const auto& value : values) {
-        out.push_back(value);
+    for (const auto& name : names) {
+        out.push_back(NQdb::PrintableName(name));
     }
     return out;
 }
@@ -1295,7 +1296,7 @@ llvm::json::Array SortKeysJson(const std::vector<NQdb::TSortKey>& keys) {
     llvm::json::Array out;
     for (const auto& key : keys) {
         out.push_back(llvm::json::Object{
-            {"column", key.Column},
+            {"column", NQdb::PrintableName(key.Column)},
             {"direction", std::string(NQdb::SortDirectionName(key.Direction))},
             {"nulls", std::string(NQdb::SortNullsName(key.Nulls))},
         });
@@ -1332,7 +1333,7 @@ llvm::json::Object LogicalNodeDetails(const NQdb::TOperatorPtr& op) {
         llvm::json::Array projections;
         for (const auto& spec : project.Cast()->Projections()) {
             projections.push_back(llvm::json::Object{
-                {"name", spec.Name},
+                {"name", PrintableName(spec.Name)},
                 {"expr", SafeExprLine(spec.Expression)},
             });
         }
@@ -1345,13 +1346,13 @@ llvm::json::Object LogicalNodeDetails(const NQdb::TOperatorPtr& op) {
         llvm::json::Array aggs;
         for (const auto& spec : agg->Aggs()) {
             aggs.push_back(llvm::json::Object{
-                {"name", spec.Name},
+                {"name", PrintableName(spec.Name)},
                 {"func", spec.Func},
                 {"arg", SafeExprLine(spec.Arg)},
             });
         }
         return llvm::json::Object{
-            {"groupKeys", StringArray(agg->GroupKeys())},
+            {"groupKeys", NameArray(agg->GroupKeys())},
             {"aggregates", std::move(aggs)},
         };
     }
@@ -1360,8 +1361,8 @@ llvm::json::Object LogicalNodeDetails(const NQdb::TOperatorPtr& op) {
         llvm::json::Array keys;
         for (const auto& key : j->Keys()) {
             keys.push_back(llvm::json::Object{
-                {"left", key.Left},
-                {"right", key.Right},
+                {"left", PrintableName(key.Left)},
+                {"right", PrintableName(key.Right)},
             });
         }
         return llvm::json::Object{

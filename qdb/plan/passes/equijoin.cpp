@@ -10,6 +10,7 @@
 #include <qdb/plan/ops/union.h>
 #include <qdb/plan/ops/window.h>
 #include <qdb/plan/clone_expr.h>
+#include <qdb/plan/internal_names.h>
 #include <qdb/plan/passes/simplify_outer_joins.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/types/nullable.h>
@@ -907,7 +908,7 @@ std::string KeyColumn(const TExprPtr& expr, std::vector<TProjectionSpec>& comput
     if (auto ident = TMaybeNode<TIdentExpr>(expr)) {
         return ident.Cast()->Name;
     }
-    auto name = "__join_expr_" + std::to_string(aliasCounter++) + "__";
+    auto name = InternalName("join_expr_" + std::to_string(aliasCounter++));
     computed.push_back({.Name = name, .Expression = expr});
     return name;
 }

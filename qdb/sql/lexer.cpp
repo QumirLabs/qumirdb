@@ -1,11 +1,14 @@
 #include "lexer.h"
 
+#include <qdb/plan/internal_names.h>
+
 #include <cctype>
 #include <charconv>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
 
+#include <qumir/error.h>
 #include <qumir/parser/operator.h>
 
 namespace NQdb {
@@ -347,6 +350,13 @@ void TTokenStream::Read() {
         return std::isalnum(ch) || ch == '_';
     };
 
+    // Only quoted identifiers could hold the marker, and SQL must not spell internal names.
+    auto checkQuotedIdentifier = [](const std::string& value, TLocation location) {
+        if (value.contains(InternalNameMarker)) {
+            throw TError(location, "a quoted identifier cannot contain the control character U+0001");
+        }
+    };
+
     while (Tokens.empty() && In.peek() != -1) {
         auto next = In.peek();
         if (std::isspace(next)) {
@@ -399,6 +409,7 @@ void TTokenStream::Read() {
         } else if (next == '"') {
             take();
             auto [value, rawValue] = readSqlQuotedIdentifier();
+            checkQuotedIdentifier(value, tokenLocation);
             Tokens.emplace_back(TToken {
                 .Name = value,
                 .RawValue = rawValue,
@@ -417,6 +428,7 @@ void TTokenStream::Read() {
         } else if (next == '`') {
             take();
             auto [value, rawValue] = readQuoted('`');
+            checkQuotedIdentifier(value, tokenLocation);
             Tokens.emplace_back(TToken {
                 .Name = value,
                 .RawValue = rawValue,

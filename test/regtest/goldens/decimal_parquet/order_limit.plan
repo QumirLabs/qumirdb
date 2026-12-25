@@ -1,4 +1,4 @@
 late-materialize [6 columns]
 └─ top-sort [id asc] limit 4
-   └─ project (id, __row_id__)
+   └─ project (id, $row_id)
       └─ source t AS t

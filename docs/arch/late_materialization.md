@@ -43,8 +43,9 @@ data buffers in place, so it does not copy their data.
 The row locator is one `u64` value. The high 32 bits store the Parquet row
 group id. The low 32 bits store the row offset in that group.
 
-The name `__row_id__` is reserved. A Parquet file cannot have a column with
-this name. A SQL query cannot use it as an output name.
+The locator column has an internal name
+([name binding](logical_plan_build.md#name-binding-and-output-labels)), so no
+column of the file and no SQL name can clash with it.
 
 ## Planner Rule
 

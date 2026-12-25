@@ -1,13 +1,13 @@
 sort [k asc, id asc]
 └─ union-all
    ├─ project (k, id)
-   │  └─ join inner [__join_expr_0__ = __join_expr_1__] build=right
-   │     ├─ project (t.k, __join_expr_0__)
+   │  └─ join inner [$join_expr_0 = $join_expr_1] build=right
+   │     ├─ project (t.k, $join_expr_0)
    │     │  └─ source t AS t
-   │     └─ project (n.id, __join_expr_1__)
+   │     └─ project (n.id, $join_expr_1)
    │        └─ source n AS n
    └─ project (k, id)
-      └─ join inner [__join_expr_2__ = n_1.name] build=right
-         ├─ project (t_1.k, __join_expr_2__)
+      └─ join inner [$join_expr_2 = n_1.name] build=right
+         ├─ project (t_1.k, $join_expr_2)
          │  └─ source t AS t_1
          └─ source n AS n_1

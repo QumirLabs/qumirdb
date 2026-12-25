@@ -85,9 +85,9 @@ SELECT t.a FROM t WHERE t.a IN (SELECT u.a FROM u);
 ```
 after (===== initial =====)
 project (a)
-└─ join left_semi residual (== |t.a| __qdb_in__a)
+└─ join left_semi residual (== |t.a| $in_a)
    ├─ source t.parquet
-   └─ project (__qdb_in__a)
+   └─ project ($in_a)
       └─ source u.parquet
 ```
 
@@ -98,10 +98,10 @@ SELECT t.a FROM t WHERE t.c > (SELECT avg(v.e) FROM v WHERE v.a = t.a);
 ```
 after (===== initial =====)
 project (a)
-└─ filter (> |t.c| __scalar_0__)
-   └─ join left [t.a = __corr_0_0__]
+└─ filter (> |t.c| $scalar_0)
+   └─ join left [t.a = $corr_0_0]
       ├─ source t.parquet
-      └─ project (__corr_0_0__, __scalar_0__)
+      └─ project ($corr_0_0, $scalar_0)
          └─ aggregate keys=[v.a] aggs=[sum_0=sum, count_0=count]
             └─ filter (== |v.a| |v.a|)
                └─ source v.parquet
@@ -428,10 +428,10 @@ SELECT s_store_sk FROM store, v1 WHERE substr(s_zip, 1, 2) = substr(v1.ca_zip, 1
 
 ```
 before                                        after
-join inner residual                           join inner [__join_expr_0__ = __join_expr_1__]
-     (== (call substr |store.s_zip| 1 2)      ├─ project (store.s_store_sk, __join_expr_0__)
+join inner residual                           join inner [$join_expr_0 = $join_expr_1]
+     (== (call substr |store.s_zip| 1 2)      ├─ project (store.s_store_sk, $join_expr_0)
          (call substr |v1.ca_zip| 1 2))       │  └─ source store AS store
-├─ source store AS store                      └─ project (__join_expr_1__)
+├─ source store AS store                      └─ project ($join_expr_1)
 └─ source v1 AS v1                               └─ source v1 AS v1
 ```
 
@@ -792,7 +792,7 @@ lanes below it or without an estimate; `true` and `false` force one shape.
 ### 4.5 Parallel grouping sets
 
 ROLLUP/GROUPING SETS over parallel input always use `partial → shuffle →
-combine`, keyed by a synthetic `__grouping_id__` so masked-NULL sets stay
+combine`, keyed by a synthetic `$grouping_id` so masked-NULL sets stay
 distinct. Unlike the global cascade this one is not behind a flag. Each partial
 reads its input once into the finest sets and folds every coarser set from the
 groups of its smallest superset ([Aggregation](aggregation.md#grouping-sets)).

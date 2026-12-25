@@ -2,6 +2,6 @@ sort [id asc]
 └─ project (id, a, b, c, e)
    └─ join left
       ├─ source date_values AS date_values
-      └─ project (__scalar_0__)
+      └─ project ($scalar_0)
          └─ aggregate aggs=[max_0=max]
             └─ source date_values AS date_values_1

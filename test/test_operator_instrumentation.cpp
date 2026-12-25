@@ -11,6 +11,7 @@
 #include <qdb/kernel/builder.h>
 #include <qdb/kernel/spec.h>
 #include <qdb/plan/build.h>
+#include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/project.h>
 #include <qdb/plan/ops/source.h>
@@ -195,11 +196,11 @@ TEST(OperatorInstrumentation, CountsSwissGrowthAfterAnotherTableMovesToRows) {
     // rows that never grow, set (k) its 100 groups in a swiss table of 8 slots.
     auto nullableI64 = MakeNullableType(TestTypes(), TestTypes().MakeInteger());
     const auto& inputType = *TestTypes().MakeStruct({
-        {"__grouping_id__", TestTypes().MakeInteger(TIntegerType::I32)},
+        {TAggregateOperator::GroupingIdColumn, TestTypes().MakeInteger(TIntegerType::I32)},
         {"k", nullableI64},
         {"j", nullableI64},
     });
-    const std::vector<std::string> keys = {"__grouping_id__", "k", "j"};
+    const std::vector<std::string> keys = {TAggregateOperator::GroupingIdColumn, "k", "j"};
     auto spec = NKernel::BuildAggregateKernelSpec(
         TestTypes(), TestAnnotation(), inputType, keys, {{.Name = "n", .Func = "count"}});
     spec.AggregateRowLayout = true;

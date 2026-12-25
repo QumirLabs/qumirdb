@@ -1,5 +1,5 @@
 project (id, x) (rows≈7 cost≈4.6K)
-└─ join full [__join_expr_0__ = u.x] build=auto (rows≈7 cost≈4.4K)
-   ├─ project (t.id, __join_expr_0__) (rows≈4 cost≈96)
+└─ join full [$join_expr_0 = u.x] build=auto (rows≈7 cost≈4.4K)
+   ├─ project (t.id, $join_expr_0) (rows≈4 cost≈96)
    │  └─ source t AS t (rows≈4 cost≈32)
    └─ source u AS u (rows≈3 cost≈24)

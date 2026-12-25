@@ -1,9 +1,9 @@
 project (id)
-└─ join left_semi [t.id = __exists_key__] build=right
+└─ join left_semi [t.id = $exists_key] build=right
    ├─ source t AS t
    └─ union-all
-      ├─ project (__exists_key__)
+      ├─ project ($exists_key)
       │  └─ filter (> |s.v| 8)
       │     └─ source s AS s row-groups (> |s.v| 8)
-      └─ project (__exists_key__)
+      └─ project ($exists_key)
          └─ source u AS u

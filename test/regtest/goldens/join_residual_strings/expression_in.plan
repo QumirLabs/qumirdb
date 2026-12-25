@@ -1,7 +1,7 @@
 project (k)
 └─ project (sa.k)
-   └─ join left_semi [__join_expr_0__ = __qdb_in__s] build=left
-      ├─ project (sa.k, __join_expr_0__)
+   └─ join left_semi [$join_expr_0 = $in_s] build=left
+      ├─ project (sa.k, $join_expr_0)
       │  └─ source sa AS sa
-      └─ project (__qdb_in__s)
+      └─ project ($in_s)
          └─ source sb AS sb

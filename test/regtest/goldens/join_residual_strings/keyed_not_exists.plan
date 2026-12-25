@@ -1,6 +1,6 @@
 project (k)
 └─ project (sa.k)
-   └─ join left_anti [sa.k = sb.k, __join_expr_0__ = sb.s] build=left
-      ├─ project (sa.k, __join_expr_0__)
+   └─ join left_anti [sa.k = sb.k, $join_expr_0 = sb.s] build=left
+      ├─ project (sa.k, $join_expr_0)
       │  └─ source sa AS sa
       └─ source sb AS sb

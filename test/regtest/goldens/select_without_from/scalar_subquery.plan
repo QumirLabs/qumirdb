@@ -1,5 +1,5 @@
 project (x)
 └─ join left
    ├─ one-row
-   └─ project (__scalar_0__)
+   └─ project ($scalar_0)
       └─ one-row
