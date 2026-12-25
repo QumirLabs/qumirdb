@@ -83,6 +83,13 @@ TEST(EngineSettings, ActorThreadsIsBounded) {
     }
 }
 
+// A deadline of more than a day would overflow the clock's nanoseconds and expire at once.
+TEST(EngineSettings, HttpWriteTimeoutIsBoundedByADay) {
+    auto config = MakeConfig();
+    EXPECT_TRUE(config.Override("http:write_timeout_ms=86400000").has_value());
+    EXPECT_FALSE(config.Override("http:write_timeout_ms=86400001").has_value());
+}
+
 TEST(EngineSettings, EveryDefaultSurvivesApplyingTheWholeDump) {
     // A dumped default config sets every key; applying it must change nothing.
     auto dumped = MakeConfig();
@@ -138,6 +145,7 @@ TEST(EngineSettings, OverridesReachTheirFields) {
              "transport:chunk_bytes=1024",
              "transport:window_bytes=8192",
              "transport:window_chunks=2",
+             "http:write_timeout_ms=0",
          })
     {
         const auto result = config.Override(spec);
@@ -176,6 +184,7 @@ TEST(EngineSettings, OverridesReachTheirFields) {
     EXPECT_EQ(settings.Scheduler.Transport.ChunkBytes, 1024u);
     EXPECT_EQ(settings.Scheduler.Transport.WindowBytes, 8192u);
     EXPECT_EQ(settings.Scheduler.Transport.WindowChunks, 2u);
+    EXPECT_EQ(settings.HttpWriteTimeoutMs, 0u);
 }
 
 TEST(EngineSettings, BadSettingsAreErrorsThatListTheAccepted) {

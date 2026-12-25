@@ -22,6 +22,7 @@ struct TEngineSettings {
     EPollerBackend Poller = EPollerBackend::Auto;
     uint32_t ActorThreads = 3;
     bool ActorHandlerTimes = false;
+    size_t HttpWriteTimeoutMs = 60000;
 };
 
 // The one table of settings the config accepts: every section and key with its

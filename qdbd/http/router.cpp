@@ -8,9 +8,13 @@
 #include "router.h"
 
 #include <charconv>
+#include <chrono>
+#include <functional>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 using namespace NNet;
 using namespace NNet::NActors;
@@ -24,6 +28,9 @@ namespace {
 
 constexpr std::string_view PlanWidthHeader = "X-Qdb-Plan-Width";
 constexpr size_t MaxPlanWidth = 4096;
+// A part (up to the sink's window) goes out in chunks of this size, each with its own write
+// timeout: the clock then counts the client's progress, so a slow but steady reader keeps its query.
+constexpr size_t WriteSliceBytes = 64 << 10;
 
 std::optional<size_t> ParsePlanWidth(std::string_view text) {
     while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) {
@@ -38,9 +45,12 @@ std::optional<size_t> ParsePlanWidth(std::string_view text) {
 }
 
 struct TRouter final : public IRouter {
-    explicit TRouter(IActorRuntime* runtime, TActorId gatewayId)
+    explicit TRouter(IActorRuntime* runtime, TActorId gatewayId, std::chrono::milliseconds writeTimeout,
+        std::function<void(const std::string&)> logger)
         : Runtime(runtime)
         , GatewayId(gatewayId)
+        , WriteTimeout(writeTimeout)
+        , Logger(std::move(logger))
     {
     }
 
@@ -131,7 +141,7 @@ struct TRouter final : public IRouter {
             auto next = Runtime->Ask<TExecuteQueryResponse>(query, TFetchQueryResult{});
             if (clientReads) {
                 clientReads = co_await WriteChunk(response, *part.Response);
-                // The written rows let the sink send more; a client that is gone stops the query.
+                // The written rows let the sink send more; a client that is gone or stalls stops the query.
                 if (clientReads) {
                     Runtime->Send<TDataConfirm>(TActorId{}, query, TDataConfirm{.LastApplied = part.Seq});
                 } else {
@@ -157,8 +167,32 @@ struct TRouter final : public IRouter {
         }
     }
 
-    // Sends the headers once and `text` as a chunk; false if the client is gone.
-    static TFuture<bool> WriteChunk(TResponse& response, const std::string& text) {
+    // Sends the headers once and `text` in chunks of WriteSliceBytes; false if the client is gone, or
+    // leaves a chunk unread for WriteTimeout. The clock runs only while a write waits, not while the
+    // query computes.
+    TFuture<bool> WriteChunk(TResponse& response, const std::string& text) {
+        std::string_view rest = text;
+        do {
+            const auto slice = rest.substr(0, WriteSliceBytes);
+            rest.remove_prefix(slice.size());
+            auto write = TryWriteChunk(response, slice);
+            bool written = false;
+            if (write.done() || WriteTimeout == std::chrono::milliseconds::zero()) {
+                written = co_await write;
+            } else {
+                std::vector<TFuture<bool>> race;
+                race.push_back(std::move(write));
+                race.push_back(WriteExpiry());
+                written = co_await Any(std::move(race));
+            }
+            if (!written) {
+                co_return false;
+            }
+        } while (!rest.empty());
+        co_return true;
+    }
+
+    static TFuture<bool> TryWriteChunk(TResponse& response, std::string_view text) {
         try {
             co_await response.SendHeaders();
             co_await response.WriteBodyChunk(text.data(), text.size());
@@ -166,6 +200,15 @@ struct TRouter final : public IRouter {
             co_return false;
         }
         co_return true;
+    }
+
+    // Any drops the write it outruns, which leaves the body without its last chunk: the server
+    // then closes the connection.
+    TFuture<bool> WriteExpiry() {
+        co_await Runtime->Sleep(WriteTimeout);
+        Logger("HTTP: a client left a part of its answer unread for " + std::to_string(WriteTimeout.count())
+            + " ms; closing the connection");
+        co_return false;
     }
 
     TFuture<void> SendText(
@@ -184,12 +227,16 @@ struct TRouter final : public IRouter {
 
     IActorRuntime* Runtime;
     TActorId GatewayId;
+    std::chrono::milliseconds WriteTimeout;
+    std::function<void(const std::string&)> Logger;
 };
 
 } // namespace
 
-std::unique_ptr<IRouter> CreateRouter(IActorRuntime* runtime, TActorId actorId) {
-    return std::unique_ptr<IRouter>(new TRouter(runtime, actorId));
+std::unique_ptr<IRouter> CreateRouter(IActorRuntime* runtime, TActorId actorId, std::chrono::milliseconds writeTimeout,
+    std::function<void(const std::string&)> logger)
+{
+    return std::unique_ptr<IRouter>(new TRouter(runtime, actorId, writeTimeout, std::move(logger)));
 }
 
 } // namespace NHttp
