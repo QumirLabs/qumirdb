@@ -5399,8 +5399,10 @@ struct TStreamedRun {
             if (!lock || Gone) {
                 co_return -1;
             }
-            Output.append(static_cast<const char*>(data), size);
-            co_return static_cast<ssize_t>(size);
+            // As a socket, a write takes only what the client has made room for.
+            const auto taken = std::min(size, ReadUpTo - Output.size());
+            Output.append(static_cast<const char*>(data), taken);
+            co_return static_cast<ssize_t>(taken);
         })
     { }
 
@@ -5630,8 +5632,9 @@ namespace {
 // once it gets TWakeUp, as a query that computes in silence between its parts.
 class TSilentQueryProbe : public IActor {
 public:
-    explicit TSilentQueryProbe(std::atomic<bool>& cancelled)
+    explicit TSilentQueryProbe(std::atomic<bool>& cancelled, std::string first = "first;")
         : Cancelled_(cancelled)
+        , First_(std::move(first))
     {}
 
     void Receive(TMessageId messageId, TBlob, TActorContext::TPtr ctx) override
@@ -5640,7 +5643,7 @@ public:
             ctx->Send<TSpawnQueryActorResponse>(ctx->Sender(), TSpawnQueryActorResponse{.ActorId = ctx->Self()});
         } else if (messageId == TExecuteQuery::MessageId) {
             ctx->Send<TExecuteQueryResponse>(ctx->Sender(),
-                TExecuteQueryResponse{.Response = std::string("first;"), .More = true, .Seq = 1});
+                TExecuteQueryResponse{.Response = First_, .More = true, .Seq = 1});
         } else if (messageId == TFetchQueryResult::MessageId) {
             Fetch_ = ctx->Sender();
         } else if (messageId == TWakeUp::MessageId) {
@@ -5653,6 +5656,7 @@ public:
 
 private:
     std::atomic<bool>& Cancelled_;
+    std::string First_;
     TActorId Fetch_;
 };
 
@@ -5693,6 +5697,37 @@ TEST(DistributedScheduler, QuerySilentLongerThanTheWriteTimeoutAfterAWinningWrit
     EXPECT_TRUE(run.Response.IsComplete());
     EXPECT_FALSE(cancelled);
     EXPECT_TRUE(run.Log.empty());
+}
+
+// A client that reads steadily, though slower than a whole part per write timeout, keeps its
+// query: the clock counts the chunks of a part, not the part.
+TEST(DistributedScheduler, QueryWhoseClientReadsSlowlyButSteadilyIsNotCancelled) {
+    TStreamedRun run;
+    run.WriteTimeout = std::chrono::milliseconds(250);
+    std::atomic<bool> cancelled = false;
+    TQueryCluster cluster;
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    auto& follower = cluster.Cluster.Follower;
+    const std::string first(512 << 10, 'x');
+    const auto probe = follower.Register(std::make_unique<TSilentQueryProbe>(cancelled, first));
+    run.Start(cluster, probe);
+    // 32 KiB every 20 ms: a 64 KiB chunk waits about 60 ms for the client, the whole part over 300 ms.
+    while (!cancelled && DecodeChunked(run.Output).Data.size() < first.size()) {
+        cluster.Cluster.PumpFor(std::chrono::milliseconds(20));
+        run.Read(cluster, run.ReadUpTo + (32 << 10));
+    }
+    follower.Send<TWakeUp>(cluster.Cluster.Client, probe, TWakeUp{});
+    run.Read(cluster);
+    cluster.Cluster.PumpUntil([&] {
+        return run.Handled;
+    });
+    ASSERT_TRUE(run.Handled);
+    ASSERT_FALSE(run.Failure);
+    EXPECT_FALSE(cancelled);
+    EXPECT_TRUE(run.Log.empty());
+    const auto body = DecodeChunked(run.Output);
+    EXPECT_TRUE(body.Ended);
+    EXPECT_TRUE(body.Data == first + "last");
 }
 
 // A cancel while the collector gathers the compute actors waits for its answer and stops

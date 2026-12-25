@@ -28,6 +28,9 @@ namespace {
 
 constexpr std::string_view PlanWidthHeader = "X-Qdb-Plan-Width";
 constexpr size_t MaxPlanWidth = 4096;
+// A part (up to the sink's window) goes out in chunks of this size, each with its own write
+// timeout: the clock then counts the client's progress, so a slow but steady reader keeps its query.
+constexpr size_t WriteSliceBytes = 64 << 10;
 
 std::optional<size_t> ParsePlanWidth(std::string_view text) {
     while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) {
@@ -164,20 +167,32 @@ struct TRouter final : public IRouter {
         }
     }
 
-    // Sends the headers once and `text` as a chunk; false if the client is gone, or leaves the chunk
-    // unread for WriteTimeout. The clock runs only while the write waits, not while the query computes.
+    // Sends the headers once and `text` in chunks of WriteSliceBytes; false if the client is gone, or
+    // leaves a chunk unread for WriteTimeout. The clock runs only while a write waits, not while the
+    // query computes.
     TFuture<bool> WriteChunk(TResponse& response, const std::string& text) {
-        auto write = TryWriteChunk(response, text);
-        if (write.done() || WriteTimeout == std::chrono::milliseconds::zero()) {
-            co_return co_await write;
-        }
-        std::vector<TFuture<bool>> race;
-        race.push_back(std::move(write));
-        race.push_back(WriteExpiry());
-        co_return co_await Any(std::move(race));
+        std::string_view rest = text;
+        do {
+            const auto slice = rest.substr(0, WriteSliceBytes);
+            rest.remove_prefix(slice.size());
+            auto write = TryWriteChunk(response, slice);
+            bool written = false;
+            if (write.done() || WriteTimeout == std::chrono::milliseconds::zero()) {
+                written = co_await write;
+            } else {
+                std::vector<TFuture<bool>> race;
+                race.push_back(std::move(write));
+                race.push_back(WriteExpiry());
+                written = co_await Any(std::move(race));
+            }
+            if (!written) {
+                co_return false;
+            }
+        } while (!rest.empty());
+        co_return true;
     }
 
-    static TFuture<bool> TryWriteChunk(TResponse& response, const std::string& text) {
+    static TFuture<bool> TryWriteChunk(TResponse& response, std::string_view text) {
         try {
             co_await response.SendHeaders();
             co_await response.WriteBodyChunk(text.data(), text.size());
