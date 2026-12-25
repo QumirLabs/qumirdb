@@ -926,11 +926,14 @@ TEST_F(KafkaQuery, HopPassesTheRowsOfAStreamOn) {
     ASSERT_TRUE(Node.Run("SELECT ts FROM events"));
     Node.AddKafkaTable("stream", Kafka.Brokers(), "events", "");
     const auto text = std::make_shared<TAnswerText>();
-    auto [query, answer] = Node.Send("SELECT ts, kind FROM HOP(stream, ts, 4, 8)", text);
+    auto [query, answer] = Node.Send("SELECT ts, kind, window_start FROM HOP(stream, ts, 4, 8)", text);
     std::vector<std::string> expected;
     for (const auto& row : Rows) {
         // Windows [4n, 4n + 8), n >= 0: ts 0 to 3 lie in one window, later ones in two.
-        expected.insert(expected.end(), row.Ts < 4 ? 1 : 2, std::format("{},{}", row.Ts, row.Kind));
+        const int64_t last = row.Ts / 4 * 4;
+        for (int64_t start = std::max<int64_t>(last - 4, 0); start <= last; start += 4) {
+            expected.push_back(std::format("{},{},{}", row.Ts, row.Kind, start));
+        }
     }
     ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
     ASSERT_NE(answer.wait_for(std::chrono::seconds(0)), std::future_status::ready);

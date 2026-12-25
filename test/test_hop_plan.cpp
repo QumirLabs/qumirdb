@@ -24,7 +24,6 @@
 #include <vector>
 
 using namespace NQdb;
-using namespace NQumir::NAst::NLiterals;
 
 namespace {
 
@@ -157,28 +156,28 @@ TEST(HopPlan, Errors) {
     EXPECT_NE(BuildError("SELECT x FROM HOP(t, ts, 10, 5)", tables).find("not be less than the slide"), std::string::npos);
     EXPECT_NE(BuildError("SELECT x FROM HOP(t, ts, 5, 10, 5)", tables).find("offset must be less"), std::string::npos);
     EXPECT_NE(BuildError("SELECT x FROM HOP(t, ts, 1, 5000)", tables).find("more than"), std::string::npos);
+    EXPECT_NE(BuildError("SELECT x FROM HOP((SELECT ts, x AS window_start FROM t), ts, 5, 10)", tables)
+        .find("HOP input column window_start clashes with the window column"), std::string::npos);
+    EXPECT_NE(BuildError("SELECT x FROM HOP((SELECT ts, x AS window_end FROM t), ts, 5, 10)", tables)
+        .find("HOP input column window_end clashes with the window column"), std::string::npos);
+    // The window columns belong to the HOP relation, not to its input.
+    EXPECT_NE(BuildError("SELECT t.window_start FROM HOP(t, ts, 5, 10)", tables)
+        .find("unknown input column: t.window_start"), std::string::npos);
+    EXPECT_NE(BuildError("SELECT hop.window_end FROM HOP(t, ts, 5, 10) AS h", tables)
+        .find("unknown input column: hop.window_end"), std::string::npos);
+    EXPECT_NE(BuildError("SELECT window_start FROM HOP(t, ts, 5, 10), (SELECT x AS window_start FROM t) s", tables)
+        .find("ambiguous"), std::string::npos);
 }
 
 TEST(HopPlan, PredicateOnInputColumnsGoesBelowHop) {
     NQdb::TMockSource t({"ts", "x"});
     std::map<std::string, ITable*> tables = {{"t", &t}};
 
-    auto plan = TryBuildSqlPlan("SELECT x FROM HOP(t, ts, 5, 10) WHERE x > 1", tables);
-    ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
-    // SQL cannot name the window column, so a predicate on it is added by hand.
-    auto maybeFilter = Find<TFilterOperator>(*plan);
-    ASSERT_TRUE(maybeFilter);
-    auto filter = maybeFilter.Cast();
-    const std::string windowStart(THopOperator::WindowStartColumn);
-    filter->MutablePredicate() = NQumir::MakeIntrusive<NQumir::NAst::TBinaryExpr>(
-        NQumir::TLocation{}, "&&"_op, filter->Predicate(),
-        NQumir::MakeIntrusive<NQumir::NAst::TBinaryExpr>(
-            NQumir::TLocation{}, ">"_op,
-            NQumir::MakeIntrusive<NQumir::NAst::TIdentExpr>(NQumir::TLocation{}, windowStart),
-            NQumir::MakeIntrusive<NQumir::NAst::TNumberExpr>(NQumir::TLocation{}, int64_t{3}, TestTypes())));
-    ApplyPlanPasses(TestTypes(), *plan, {.Annotation = TestAnnotation()});
+    auto plan = OptimizedPlan("SELECT x FROM HOP(t, ts, 5, 10) WHERE x > 1 AND window_start > 3", tables);
+    ASSERT_NE(plan, nullptr);
 
-    auto maybeAbove = Find<TFilterOperator>(*plan);
+    const std::string windowStart(THopOperator::WindowStartColumn);
+    auto maybeAbove = Find<TFilterOperator>(plan);
     ASSERT_TRUE(maybeAbove);
     auto above = maybeAbove.Cast();
     EXPECT_EQ(FindUnboundVars(above->Predicate()), std::unordered_set<std::string>{windowStart});
@@ -224,7 +223,7 @@ TEST(HopPlan, AggregateGroupsByWindowStart) {
     ASSERT_TRUE(maybeAggregate);
     EXPECT_EQ(maybeAggregate.Cast()->GroupKeys(),
         (std::vector<std::string>{std::string(THopOperator::WindowStartColumn), "t.x"}));
-    // The query output is unchanged: the window column has no SQL name.
+    // The window start is a key, but an output only when selected.
     EXPECT_EQ(ColumnNames(*plan), (std::vector<std::string>{"x", "c"}));
 }
 
@@ -232,12 +231,14 @@ TEST(HopPlan, AggregateWithoutGroupByGivesRowPerWindow) {
     NQdb::TMockSource t({"ts", "x"});
     std::map<std::string, ITable*> tables = {{"t", &t}};
 
-    // Through a derived table, a CTE and the two aggregates of COUNT(DISTINCT).
+    // Through a derived table, a CTE, the two aggregates of COUNT(DISTINCT) and a HOP
+    // whose columns are renamed apart from those of another FROM item.
     for (const std::string sql : {
         "SELECT count(*) FROM HOP(t, ts, 5, 10)",
         "SELECT count(*) FROM (SELECT x FROM HOP(t, ts, 5, 10)) s",
         "WITH w AS (SELECT x FROM HOP(t, ts, 5, 10)) SELECT count(*) FROM w",
         "SELECT count(DISTINCT x) FROM HOP(t, ts, 5, 10)",
+        "SELECT count(*), sum(h.x) FROM (SELECT x FROM t), HOP((SELECT ts, x FROM t), ts, 5, 10) AS h",
     }) {
         auto plan = OptimizedPlan(sql, tables);
         ASSERT_NE(plan, nullptr);

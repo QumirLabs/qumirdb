@@ -29,6 +29,10 @@ enum class EWindowing {
 // Sees through CTE references.
 EWindowing Windowing(const TOperatorPtr& plan);
 
+// $window_end over $window_start, as the projection over the HOP that `plan` reads
+// computes it (BuildHop); null without HOP. Does not see through CTE references.
+NQumir::NAst::TExprPtr WindowEnd(const TOperatorPtr& plan);
+
 // The input that `join` builds whatever the statistics say when the other one is
 // a stream, which never ends; nullopt without a stream.
 std::optional<EJoinFilterSide> StreamJoinBuildSide(const TJoinOperator& join);
@@ -37,6 +41,14 @@ std::optional<EJoinFilterSide> StreamJoinBuildSide(const TJoinOperator& join);
 // plan; refuses aggregates over streams and the joins that would give a row two
 // windows or none, or wait for a stream to end (wiki HOP-windows).
 std::expected<void, NQumir::TError> GroupByHopWindows(
+    NQumir::NAst::TTypeFactory& types,
+    TOperatorPtr& plan,
+    const NKernel::TAnnotationContext& context);
+
+// Drops $window_end and the projection over HOP that computes it when nothing reads
+// it, and retypes the plan. Pruning would leave that projection as a step that only
+// passes the columns of HOP on.
+void DropUnreadWindowEnds(
     NQumir::NAst::TTypeFactory& types,
     TOperatorPtr& plan,
     const NKernel::TAnnotationContext& context);

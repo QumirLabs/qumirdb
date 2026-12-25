@@ -156,6 +156,10 @@ std::expected<EWindowing, NQumir::TError> GroupByWindows(TOperatorPtr& op, TGrou
         return windowing;
     }
     auto aggregate = maybeAggregate.Cast();
+    // The builder grouped by the window start it saw in the aggregate input.
+    if (!aggregate->GroupKeys().empty() && aggregate->GroupKeys().front() == THopOperator::WindowStartColumn) {
+        return windowing;
+    }
     PassWindowStart(aggregate->Input());
     std::vector<std::string> keys{std::string(THopOperator::WindowStartColumn)};
     keys.insert(keys.end(), aggregate->GroupKeys().begin(), aggregate->GroupKeys().end());
@@ -166,11 +170,69 @@ std::expected<EWindowing, NQumir::TError> GroupByWindows(TOperatorPtr& op, TGrou
     return windowing;
 }
 
+bool HasHop(const TOperatorPtr& op) {
+    return TMaybeOp<THopOperator>(op) || std::ranges::any_of(op->Inputs(), HasHop);
+}
+
+bool ReadsWindowEnd(const TOperatorPtr& op) {
+    return op->ComputeReferencedColumns().contains(std::string(THopOperator::WindowEndColumn))
+        || std::ranges::any_of(op->Inputs(), ReadsWindowEnd);
+}
+
+// Takes $window_end out of the projections over HOP, and drops the ones left passing
+// the columns of HOP on: one renamed in place, as SeparateRight does, stays.
+void DropWindowEnds(TOperatorPtr& op) {
+    if (auto maybeProject = TMaybeOp<TProjectOperator>(op)) {
+        auto project = maybeProject.Cast();
+        if (TMaybeOp<THopOperator>(project->Input())) {
+            auto& projections = project->MutableProjections();
+            std::erase_if(projections, [](const TProjectionSpec& spec) {
+                return spec.Name == THopOperator::WindowEndColumn;
+            });
+            const bool passes = std::ranges::all_of(projections, [](const TProjectionSpec& spec) {
+                auto ident = TMaybeNode<TIdentExpr>(spec.Expression);
+                return ident && ident.Cast()->Name == spec.Name;
+            });
+            if (passes) {
+                op = project->Input();
+            }
+        }
+    }
+    for (auto& input : op->MutableInputs()) {
+        DropWindowEnds(input);
+    }
+}
+
+void Retype(TTypeFactory& types, TOperatorPtr& plan, const NKernel::TAnnotationContext& context) {
+    for (const auto& def : CollectCteDefinitions(plan)) {
+        AnnotateTypes(types, def->Plan, context);
+        def->OutputType = def->Plan->OutputColumns();
+    }
+    AnnotateTypes(types, plan, context);
+}
+
 } // namespace
 
 EWindowing Windowing(const TOperatorPtr& plan) {
     TDefinitionWindowing definitions;
     return Windowing(plan, definitions);
+}
+
+NQumir::NAst::TExprPtr WindowEnd(const TOperatorPtr& plan) {
+    if (auto maybeProject = TMaybeOp<TProjectOperator>(plan)) {
+        auto project = maybeProject.Cast();
+        if (TMaybeOp<THopOperator>(project->Input())) {
+            const auto& projections = project->Projections();
+            const auto end = std::ranges::find(projections, THopOperator::WindowEndColumn, &TProjectionSpec::Name);
+            return end == projections.end() ? nullptr : end->Expression;
+        }
+    }
+    for (const auto& input : plan->Inputs()) {
+        if (auto end = WindowEnd(input)) {
+            return end;
+        }
+    }
+    return nullptr;
 }
 
 std::optional<EJoinFilterSide> StreamJoinBuildSide(const TJoinOperator& join) {
@@ -192,15 +254,34 @@ std::expected<void, NQumir::TError> GroupByHopWindows(
     if (auto windowing = GroupByWindows(plan, grouping); !windowing) {
         return std::unexpected(windowing.error());
     }
-    if (!grouping.Changed) {
-        return {};
+    if (grouping.Changed) {
+        Retype(types, plan, context);
     }
-    for (const auto& def : CollectCteDefinitions(plan)) {
-        AnnotateTypes(types, def->Plan, context);
-        def->OutputType = def->Plan->OutputColumns();
-    }
-    AnnotateTypes(types, plan, context);
     return {};
+}
+
+void DropUnreadWindowEnds(
+    NQumir::NAst::TTypeFactory& types,
+    TOperatorPtr& plan,
+    const NKernel::TAnnotationContext& context)
+{
+    const auto definitions = CollectCteDefinitions(plan);
+    std::vector<TOperatorPtr*> plans{&plan};
+    for (const auto& def : definitions) {
+        plans.push_back(&def->Plan);
+    }
+    const auto any = [&](bool (*test)(const TOperatorPtr&)) {
+        return std::ranges::any_of(plans, [&](const TOperatorPtr* each) {
+            return test(*each);
+        });
+    };
+    if (!any(HasHop) || any(ReadsWindowEnd)) {
+        return;
+    }
+    for (auto* each : plans) {
+        DropWindowEnds(*each);
+    }
+    Retype(types, plan, context);
 }
 
 } // namespace NQdb

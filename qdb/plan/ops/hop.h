@@ -16,8 +16,10 @@ class THopOperator : public IOperator {
 public:
     static constexpr const char* OpId = "hop";
 
-    // $window_end = start + size comes together with window names visible in SQL.
     static constexpr std::string_view WindowStartColumn = "$window_start";
+    // Not an output of HOP: a projection over it computes $window_start + size
+    // (BuildHop), so that nothing computes it when nothing reads it.
+    static constexpr std::string_view WindowEndColumn = "$window_end";
 
     THopOperator(
         NQumir::NAst::TTypeFactory& types,

@@ -19,6 +19,16 @@
     "join_build.sql": {"order": "unordered"},
     "left_join.sql": {"order": "unordered"},
     "partitioned_input.sql": {"order": "unordered"},
-    "empty_input.sql": {"tables": {"e": "empty"}, "order": "unordered"}
+    "empty_input.sql": {"tables": {"e": "empty"}, "order": "unordered"},
+    "window_names_alias.sql": {"order": "unordered"},
+    "window_names_no_alias.sql": {"order": "unordered"},
+    "window_names_unqualified.sql": {"order": "unordered"},
+    "window_end_date.sql": {"order": "unordered"},
+    "select_star.sql": {"order": "unordered"},
+    "group_by_window_start.sql": {"order": "unordered"},
+    "group_by_key_window.sql": {"order": "unordered"},
+    "join_subquery_window.sql": {"order": "unordered"},
+    "group_by_window_end.sql": {"order": "unordered"},
+    "no_hop_window_start_column.sql": {"order": "unordered"}
   }
 }

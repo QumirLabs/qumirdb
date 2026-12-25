@@ -1,0 +1,4 @@
+project (c)
+└─ aggregate aggs=[count_0=count]
+   └─ project ($window_start)
+      └─ source d AS d
