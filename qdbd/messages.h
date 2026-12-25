@@ -140,7 +140,8 @@ struct TFinish {
 };
 
 // The consumer's source task has taken every chunk up to LastApplied; SinkId
-// selects the producer's sink, which may then send more.
+// selects the producer's sink, which may then send more. A client confirms the
+// parts of its answer to the query actor the same way, once it has written them.
 struct TDataConfirm {
     static constexpr NNet::NActors::TMessageId MessageId = 203;
     uint64_t SinkId = 0;
@@ -199,7 +200,8 @@ struct TTaskGraphMessage {
 
 // client-side
 // Client -> gateway: a query actor for one query. The client then sends it
-// TExecuteQuery and, once nobody waits for the answer, TCancelQuery.
+// TExecuteQuery, TFetchQueryResult for each further part of the answer and,
+// once nobody waits for the answer, TCancelQuery.
 struct TSpawnQueryActor {
     static constexpr NNet::NActors::TMessageId MessageId = 1002;
     using LocalMessage = void;
@@ -229,8 +231,8 @@ struct TExecuteQuery {
 // What a distributed run spent, like the local run: Planning is prepare after
 // parsing, KernelBuild lowers, seals and splits the graph, JitLLVM builds the
 // kernel image. Execute runs from sending the fragments to the last chunk, so it
-// includes the compute actors' image load. Parsing and the wait for the compute
-// actors are in no phase.
+// includes the compute actors' image load and the waits for a slow client.
+// Parsing and the wait for the compute actors are in no phase.
 struct TQueryTiming {
     uint64_t Rows = 0;
     double Planning = 0;
@@ -239,14 +241,27 @@ struct TQueryTiming {
     double Execute = 0;
 };
 
+// Query actor -> client: the next part of the answer, sent as soon as the rows come.
+// An error ends the answer, also after parts with rows.
 struct TExecuteQueryResponse {
     static constexpr NNet::NActors::TMessageId MessageId = 1001;
     using LocalMessage = void;
     std::expected<std::string, NQumir::TError> Response;
     // The error is a lack of compute nodes, not a bad query: the client may retry.
     bool Unavailable = false;
-    // Set for an executed query only.
+    // Set for an executed query only; Rows and Execute are final in the last part.
     std::optional<TQueryTiming> Timing;
+    // More parts follow: the client asks for the next one with TFetchQueryResult, and
+    // confirms this one with TDataConfirm of Seq once written, which lets the rows flow.
+    bool More = false;
+    uint64_t Seq = 0;
+};
+
+// Client -> query actor, after each part with More: the answer is the next part.
+// Sent before the client writes the part, so the query always has a fetch to end with.
+struct TFetchQueryResult {
+    static constexpr NNet::NActors::TMessageId MessageId = 1005;
+    using LocalMessage = void;
 };
 
 // The compile thread -> an actor that sent it a job (qdbd/actors/compile_thread.h).
@@ -293,6 +308,7 @@ inline void RegisterMessages(TMessagesFactory& factory) {
     factory.template RegisterSerializer<TCancelQuery>();
     factory.template RegisterSerializer<TExecuteQuery>();
     factory.template RegisterSerializer<TExecuteQueryResponse>();
+    factory.template RegisterSerializer<TFetchQueryResult>();
 }
 
 
