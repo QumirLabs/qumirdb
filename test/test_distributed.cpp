@@ -2351,11 +2351,6 @@ TEST(DistributedHttp, QueryResultAndErrorKeepTheirStatusCodes) {
             EXPECT_EQ(output.find(std::string("X-Qdb-") + name + "-Seconds: ") != std::string::npos,
                 mode == EReply::Result);
         }
-        // The row count and the execution time are trailers, after the last chunk.
-        EXPECT_EQ(output.ends_with("\r\n0\r\nX-Qdb-Execute-Seconds: 0.500000\r\nX-Qdb-Rows: 7\r\n\r\n"),
-            mode == EReply::Result);
-        EXPECT_EQ(output.find("Trailer: X-Qdb-Rows, X-Qdb-Execute-Seconds\r\n") != std::string::npos,
-            mode == EReply::Result);
     }
 }
 
@@ -2410,10 +2405,9 @@ private:
 
 } // namespace
 
-// Each part is a chunk, written before the next comes and then confirmed. The compile times
-// are headers, the row count and the execution time trailers. An error after the headers
-// ends the body with its text and no last chunk, and the connection closes. HTTP/1.0 gets
-// the parts as they are, and its body ends with the connection.
+// Each part is a chunk, written before the next comes and then confirmed; the timings known at
+// the end are trailers. A late error leaves the body without its last chunk. HTTP/1.0 gets the
+// parts as they are, and its body ends with the connection.
 TEST(DistributedHttp, AnswerPartsAreChunksAndALateErrorAbortsTheBody) {
     const std::string status =
         "HTTP/1.1 200 OK\r\n"
@@ -5364,10 +5358,9 @@ TChunkedBody DecodeChunked(std::string_view response)
     return body;
 }
 
-// A request to /api/run through a router on the follower of a TQueryCluster. Its client
-// takes the writes of the answer until it holds ReadUpTo bytes, as a client that reads that
-// far; once Gone the writes fail, as on a socket whose client hung up. Declared before the
-// cluster: the request goes once the loops are joined.
+// A request to /api/run through a router on the follower. Its client takes writes up to ReadUpTo
+// bytes, as a client that reads that far; once Gone they fail, as after a hang-up. Declared
+// before the cluster: the request goes once the loops are joined.
 struct TStreamedRun {
     TStreamedRun()
         : Request("POST /api/run HTTP/1.1\r\nContent-Length: " + std::to_string(Body.size()) + "\r\n\r\n",

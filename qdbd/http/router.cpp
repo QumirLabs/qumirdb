@@ -107,9 +107,8 @@ struct TRouter final : public IRouter {
         Runtime->Send<TCancelQuery>(TActorId{}, query, TCancelQuery{});
     }
 
-    // Writes each part of the answer as a chunk as soon as it comes. The row count and the
-    // execution time are known at the end only: they are trailers. An error after the headers
-    // ends the body without the last chunk, so the client sees an incomplete transfer.
+    // Each part is a chunk as soon as it comes; the row count and the execution time are known
+    // only at the end, so they are trailers. A late error omits the last chunk to abort the body.
     // HTTP/1.0 has no chunks (RFC 9112, section 6.1): its body ends with the connection.
     TFuture<void> SendAnswer(TResponse& response, TActorId query, TExecuteQueryResponse part, bool chunked) {
         response.SetStatus(200);

@@ -51,17 +51,18 @@ for q in $(seq 1 22); do
     headers="$OUT_DIR/q${q}.headers"
     if [[ "$EXPLAIN" == 1 ]]; then { echo "EXPLAIN"; cat "$sql"; } > "$body"; else cp "$sql" "$body"; fi
     rm -f "$out" "$headers"
-    code_time="$(cluster_query "$body" "$out" "$headers" 3600 "$PLAN_WIDTH" "$FIRST_HOST:$((HTTP_PORT_BASE + 1))")" || code_time="000 0"
-    read -r code wall <<< "$code_time"
+    rc=0
+    code_time="$(cluster_query "$body" "$out" "$headers" 3600 "$PLAN_WIDTH" "$FIRST_HOST:$((HTTP_PORT_BASE + 1))")" || rc=$?
+    read -r code wall <<< "${code_time:-000 0}"
     # Server-side timings from the response headers and trailers; "-" when one is absent.
     server=""
     for h in Planning KernelBuild JitLLVM Execute; do
         server+="$(tr -d '\r' < "$headers" 2>/dev/null | awk -F': ' -v h="X-Qdb-$h-Seconds" 'tolower($1) == tolower(h) {print $2; f=1} END {if (!f) print "-"}')"$'\t'
     done
     status=OK
-    if [[ "$code" != 200 || ! -f "$out" ]]; then
-        # The error text ends the body, also of an answer aborted after its first rows.
-        status="ERROR(http $code): $( [[ -f "$out" ]] && tail -c 200 "$out" | tr '\n' ' ' || true)"
+    if [[ "$rc" != 0 || "$code" != 200 || ! -f "$out" ]]; then
+        # The error text ends the body, also of an answer aborted after its first rows (curl 18).
+        status="ERROR(http $code, curl $rc): $( [[ -f "$out" ]] && tail -c 200 "$out" | tr '\n' ' ' || true)"
     elif [[ "$EXPLAIN" != 1 ]]; then
         reference="$OUT_DIR/local/queries/Q${q}_sf$SF.stdout"
         verdict="$(python3 -I -c '
