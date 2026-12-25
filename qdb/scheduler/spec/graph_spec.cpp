@@ -681,12 +681,16 @@ void BindProbe(TScanFilter& filter, size_t index, const TJoinHashPlanData& hash,
 
 } // namespace
 
+TSourceTask& ScanTask(const TParquetScanNode& node, TTaskNode& task)
+{
+    return node.Pipeline ? *static_cast<TKernelTask*>(task.Task)->Scan() : *static_cast<TSourceTask*>(task.Task);
+}
+
 void BindScanProbe(
     const TParquetScanNode& node, size_t index, TTaskNode& task, const TNodeTaskContext& context)
 {
     const auto& probe = node.Probes.at(index);
-    auto* scan = node.Pipeline ? static_cast<TKernelTask*>(task.Task)->Scan() : static_cast<TSourceTask*>(task.Task);
-    BindProbe(*scan->Filter(), index, probe.Hash, probe.Filter, task, context);
+    BindProbe(*ScanTask(node, task).Filter(), index, probe.Hash, probe.Filter, task, context);
 }
 
 std::unique_ptr<ITask> MakeScanPipelineTask(

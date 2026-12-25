@@ -15,6 +15,10 @@
 #include <vector>
 
 namespace NQdb {
+namespace NScheduler {
+class TSourceTask;
+}
+
 namespace NRemote {
 
 struct TWakeUp {
@@ -287,8 +291,13 @@ struct TGraphBuilt {
     std::unique_ptr<NScheduler::TTaskGraph> Graph;
     NScheduler::TSealedTaskGraph Sealed;
     std::vector<TRemoteEndpoint> Endpoints;
+    struct TScan {
+        NScheduler::TTaskNode* Node = nullptr;
+        // The node's task, or the one the kernel task of its fused pipeline owns.
+        NScheduler::TSourceTask* Task = nullptr;
+    };
     // Their sources may wait for rows from outside: the actor binds their wakes.
-    std::vector<NScheduler::TTaskNode*> Scans;
+    std::vector<TScan> Scans;
     std::string Error;
 };
 

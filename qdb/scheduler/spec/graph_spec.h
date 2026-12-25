@@ -865,6 +865,10 @@ void BindRuntimeFilterTask(
 // the morsel queue of its scan.
 void BindScanRuntimeFilters(const TParquetScanNode& node, const TNodeTaskContext& context);
 
+// The scan task MakeNodeTask built for `node`, held by `task`: the task itself, or the one
+// the kernel task of its fused pipeline owns.
+TSourceTask& ScanTask(const TParquetScanNode& node, TTaskNode& task);
+
 // Binds probe `index` of the scan task MakeNodeTask built for `node`, held by `task`.
 void BindScanProbe(
     const TParquetScanNode& node, size_t index, TTaskNode& task, const TNodeTaskContext& context);
