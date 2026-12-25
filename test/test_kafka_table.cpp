@@ -1048,6 +1048,39 @@ TEST(KafkaErrors, AsksAnyBrokerForThePartitions) {
     EXPECT_EQ(SortedRows(*answer), std::vector<std::string>{"1"});
 }
 
+// The requests for one topic on brokers that are down share one call: they fail after one timeout,
+// not one each.
+TEST(KafkaErrors, AsksOnceForTheRequestsOfATopic) {
+    TMockKafka kafka;
+    kafka.CreateTopic("events", 1);
+    kafka.SetDown(true);
+    // Declared before the node, which answers them until it stops.
+    std::array<std::promise<std::expected<int32_t, std::string>>, 4> answers;
+    std::vector<std::future<std::expected<int32_t, std::string>>> futures;
+    for (auto& answer : answers) {
+        futures.push_back(answer.get_future());
+    }
+    constexpr auto Timeout = std::chrono::seconds(1);
+    TKafkaNode node(TKafkaReader::DefaultInboxBytes, Timeout);
+    const auto start = std::chrono::steady_clock::now();
+    for (auto& answer : answers) {
+        node.Reader().Partitions(kafka.Brokers(), "events", [&answer](std::expected<int32_t, std::string> partitions) {
+            answer.set_value(std::move(partitions));
+        });
+    }
+    for (auto& future : futures) {
+        ASSERT_EQ(future.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+        const auto partitions = future.get();
+        ASSERT_FALSE(partitions);
+        EXPECT_NE(partitions.error().find(std::format("Kafka topic 'events' on '{}'", kafka.Brokers())),
+            std::string::npos) << partitions.error();
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_GE(elapsed, Timeout);
+    EXPECT_LT(elapsed, 2 * Timeout);
+    kafka.SetDown(false);
+}
+
 // A topic deleted during a read fails the query, naming the topic.
 TEST(KafkaErrors, FailsTheReadOfADeletedTopic) {
     TMockKafka kafka;

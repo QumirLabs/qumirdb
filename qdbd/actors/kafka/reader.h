@@ -17,6 +17,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 struct rd_kafka_s;
 
@@ -56,7 +57,8 @@ public:
     TKafkaReader& operator=(const TKafkaReader&) = delete;
 
     // Asks any live broker for the partition count of `topic` on the reader's metadata thread, which
-    // waits up to `metadataTimeout`; `done` gets the count or the error on the actor's thread.
+    // waits up to `metadataTimeout`; `done` gets the count or the error on the actor's thread. The
+    // requests for one brokers and topic that wait meanwhile share one call.
     void Partitions(const std::string& brokers, const std::string& topic, TPartitionsDone done);
     // An inbox that the actor fills with `partition` as `mode` says, waking its scan with `wake`.
     std::shared_ptr<TKafkaInbox> Read(const std::string& brokers, const std::string& topic, int32_t partition,
@@ -66,10 +68,11 @@ public:
     void Stop();
 
 private:
+    // The requests for one brokers and topic.
     struct TMetadataRequest {
         std::string Brokers;
         std::string Topic;
-        TPartitionsDone Done;
+        std::vector<TPartitionsDone> Done;
     };
 
     NNet::NActors::TActorId Actor();
@@ -84,6 +87,7 @@ private:
     std::atomic<uint64_t> NextRead_ = 0;
     std::mutex Mutex_;
     std::condition_variable HasRequests_;
+    // One per brokers and topic; the front one stays while the thread asks for it.
     std::deque<TMetadataRequest> Requests_;
     bool Stopping_ = false;
     // The metadata thread's consumers by broker list; they read no partition.

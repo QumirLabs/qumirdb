@@ -6,6 +6,7 @@
 
 #include <librdkafka/rdkafka.h>
 
+#include <algorithm>
 #include <format>
 #include <functional>
 #include <limits>
@@ -55,11 +56,12 @@ struct TInboxChanged {
     uint64_t Id = 0;
 };
 
-// The reader's metadata thread -> the actor: the answer for `Done`, which runs on the actor's thread.
+// The reader's metadata thread -> the actor: the answer for every `done` of a brokers and topic,
+// which run on the actor's thread.
 struct TPartitionsAnswer {
     static constexpr TMessageId MessageId = 1203;
     using LocalMessage = void;
-    TPartitionsDone Done;
+    std::vector<TPartitionsDone> Done;
     std::expected<int32_t, std::string> Partitions;
 };
 
@@ -147,8 +149,10 @@ public:
                 OnChanged(DeserializeNear<TInboxChanged>(blob).Id);
                 break;
             case TPartitionsAnswer::MessageId: {
-                auto& answer = DeserializeNear<TPartitionsAnswer>(blob);
-                answer.Done(std::move(answer.Partitions));
+                const auto& answer = DeserializeNear<TPartitionsAnswer>(blob);
+                for (const auto& done : answer.Done) {
+                    done(answer.Partitions);
+                }
                 break;
             }
             default:
@@ -539,7 +543,17 @@ void TKafkaReader::Partitions(const std::string& brokers, const std::string& top
     Actor();
     {
         std::lock_guard lock(Mutex_);
-        Requests_.push_back({.Brokers = brokers, .Topic = topic, .Done = std::move(done)});
+        // Nothing would answer it, and its `done` would keep the reader through the table.
+        if (Stopping_) {
+            return;
+        }
+        auto same = std::ranges::find_if(Requests_, [&](const TMetadataRequest& request) {
+            return request.Brokers == brokers && request.Topic == topic;
+        });
+        if (same == Requests_.end()) {
+            same = Requests_.insert(Requests_.end(), TMetadataRequest{.Brokers = brokers, .Topic = topic});
+        }
+        same->Done.push_back(std::move(done));
     }
     HasRequests_.notify_one();
 }
@@ -553,19 +567,21 @@ void TKafkaReader::ServeMetadata() {
         if (Stopping_) {
             return;
         }
-        auto request = std::move(Requests_.front());
-        Requests_.pop_front();
+        // The front request stays queued during the call, so the requests for its pair join it.
+        const auto brokers = Requests_.front().Brokers;
+        const auto topic = Requests_.front().Topic;
         lock.unlock();
-        auto partitions = AskPartitions(request.Brokers, request.Topic);
+        auto partitions = AskPartitions(brokers, topic);
         lock.lock();
         if (Stopping_) {
             return;
         }
         // Sent under the lock, so nothing goes to the actor once Stop has had it.
         Node_.Runtime->Send<TPartitionsAnswer>(Actor_, Actor_, TPartitionsAnswer{
-            .Done = std::move(request.Done),
+            .Done = std::move(Requests_.front().Done),
             .Partitions = std::move(partitions),
         });
+        Requests_.pop_front();
     }
 }
 
