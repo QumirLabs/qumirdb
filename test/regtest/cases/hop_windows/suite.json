@@ -13,6 +13,7 @@
     "group_by_key.sql": {"order": "unordered"},
     "offset.sql": {"order": "unordered"},
     "size_not_multiple.sql": {"order": "unordered"},
+    "date_interval.sql": {"order": "unordered"},
     "filter_project.sql": {"order": "unordered"},
     "join_probe.sql": {"order": "unordered"},
     "join_build.sql": {"order": "unordered"},

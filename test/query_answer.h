@@ -4,8 +4,11 @@
 
 #include <coroio/actors/actor.hpp>
 
+#include <algorithm>
 #include <optional>
+#include <sstream>
 #include <string>
+#include <vector>
 
 namespace NQdb {
 namespace NRemote {
@@ -38,6 +41,20 @@ public:
 private:
     std::string Text_;
 };
+
+// The lines of an answer's CSV after its header, sorted: a stream or a HOP has no order.
+inline std::vector<std::string> SortedRows(const std::string& csv)
+{
+    std::vector<std::string> lines;
+    std::istringstream input(csv);
+    std::string line;
+    std::getline(input, line);
+    while (std::getline(input, line)) {
+        lines.push_back(line);
+    }
+    std::ranges::sort(lines);
+    return lines;
+}
 
 } // namespace NRemote
 } // namespace NQdb

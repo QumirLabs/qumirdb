@@ -6206,22 +6206,6 @@ TEST(DistributedScheduler, QueryActorRunsCtesAcrossNodes) {
     }
 }
 
-namespace {
-
-// The lines of `csv` sorted: the rows of a HOP have no order.
-std::vector<std::string> SortedLines(const std::string& csv)
-{
-    std::vector<std::string> lines;
-    std::istringstream input(csv);
-    for (std::string line; std::getline(input, line);) {
-        lines.push_back(line);
-    }
-    std::ranges::sort(lines);
-    return lines;
-}
-
-} // namespace
-
 // The HOP lanes travel in the graph spec and run on the node of their input lane.
 TEST(DistributedScheduler, QueryActorRunsHopAcrossNodes) {
     TQueryCluster cluster;
@@ -6238,7 +6222,7 @@ TEST(DistributedScheduler, QueryActorRunsHopAcrossNodes) {
             ASSERT_TRUE(answer);
             ASSERT_TRUE(answer->Response) << answer->Response.error().ToString();
             EXPECT_TRUE(std::ranges::contains(log, std::string("Query: started 2 fragments")));
-            EXPECT_EQ(SortedLines(*answer->Response), SortedLines(RunLocally(sql, cluster.Settings)));
+            EXPECT_EQ(SortedRows(*answer->Response), SortedRows(RunLocally(sql, cluster.Settings)));
         }
     }
 }

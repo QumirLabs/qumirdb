@@ -50,7 +50,6 @@
 #include <numeric>
 #include <optional>
 #include <ranges>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -713,19 +712,6 @@ std::string Value(std::span<const TRow> rows) {
         Append(value, row.Ts, row.Kind, row.Side, row.Qty);
     }
     return value;
-}
-
-// The lines of `csv` after its header, sorted: a stream has no order.
-std::vector<std::string> SortedRows(const std::string& csv) {
-    std::vector<std::string> lines;
-    std::istringstream input(csv);
-    std::string line;
-    std::getline(input, line);
-    while (std::getline(input, line)) {
-        lines.push_back(line);
-    }
-    std::ranges::sort(lines);
-    return lines;
 }
 
 std::vector<std::string> Sorted(std::vector<std::string> lines) {
