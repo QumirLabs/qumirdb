@@ -5354,8 +5354,8 @@ TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUp) {
 // off: no TPoison comes, and the follower's compute actor stops its graph and frees its slot.
 TEST(DistributedScheduler, QueryActorLostWithItsNodeLeavesNoGraphOnTheOtherNode) {
     TQueryCluster cluster;
-    // The follower gives the query up after 10 unanswered statuses, within 100 ms.
-    cluster.Settings.Scheduler.StatusPeriodMs = 10;
+    // The follower gives the query up after 10 unanswered statuses, within 500 ms.
+    cluster.Settings.Scheduler.StatusPeriodMs = 50;
     ASSERT_NO_FATAL_FAILURE(cluster.Start());
     TDecimalsCompiler compiler;
     auto& leader = cluster.Cluster.Leader;
@@ -5373,7 +5373,10 @@ TEST(DistributedScheduler, QueryActorLostWithItsNodeLeavesNoGraphOnTheOtherNode)
         return followerResources.Workers.Threads() > 0;
     });
     ASSERT_GT(followerResources.Workers.Threads(), 0u);
+    // While the leader answers, the follower's graph runs on, past 10 periods.
+    cluster.Cluster.PumpFor(std::chrono::seconds(1));
     ASSERT_EQ(followerResources.UsedSlots.load(), 1u);
+    ASSERT_FALSE(answer);
     cluster.Cluster.StopNode(leader);
     cluster.Cluster.PumpUntil([&] {
         return follower.ActorsSize() == followerActors;
@@ -5813,18 +5816,30 @@ TEST(DistributedScheduler, QueryActorCancelledWhileItGathersComputeActorsStopsTh
 // The end of a query and a cancel in one pass: the query answers once, with its end, and
 // stops the compute actors of both nodes.
 TEST(DistributedScheduler, QueryActorAnswersOnceWhenItsEndMeetsACancel) {
-    TQueryCluster cluster;
-    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TTestCluster cluster;
     TDecimalsCompiler compiler;
-    auto& follower = cluster.Cluster.Follower;
+    NQdb::NScheduler::TSettings settings;
+    settings.Scheduler.WorkerCount = 2;
+    settings.ScanSplit.MaxScanTasks = 4;
+    // Local schedulers that note the compute actors they create: the end comes from one of them.
+    std::vector<TActorId> workers;
+    for (auto* node : {&cluster.Leader, &cluster.Follower}) {
+        workers.push_back(cluster.AddWorker(node == &cluster.Leader, 10));
+        auto& resources = *cluster.Worker(workers.back()).Resources;
+        resources.Scheduler = settings.Scheduler;
+        cluster.Attach(resources, *node);
+        cluster.Ping(workers.back());
+    }
+    auto& follower = cluster.Follower;
     for (const bool failed : {false, true}) {
         SCOPED_TRACE(failed ? "compute error" : "finish");
         std::vector<std::string> log;
         std::vector<TExecuteQueryResponse> answers;
+        const auto leaderActors = cluster.Leader.ActorsSize();
         const auto followerActors = follower.ActorsSize();
         const auto client = follower.Register(std::make_unique<TAnswersProbe>(answers));
         const auto query = follower.Register(std::unique_ptr<IActor>(CreateQueryActor(
-            [&] { return compiler.MakeQueryCompiler(); }, cluster.Settings, cluster.Cluster.Compile, ProbeLog(log))));
+            [&] { return compiler.MakeQueryCompiler(); }, settings, cluster.Compile, ProbeLog(log))));
         follower.Send<TExecuteQuery>(client, query, TExecuteQuery{.Query = EndlessCrossJoinSql});
         const auto started = [&] {
             return std::ranges::contains(log, std::string("Query: started 2 fragments"));
@@ -5832,38 +5847,69 @@ TEST(DistributedScheduler, QueryActorAnswersOnceWhenItsEndMeetsACancel) {
         // The deadlines only guard against a hang.
         auto deadline = NNet::TClock::now() + std::chrono::seconds(60);
         while (!started() && answers.empty() && NNet::TClock::now() < deadline) {
-            cluster.Cluster.Pump();
+            cluster.Pump();
         }
         ASSERT_TRUE(started());
         ASSERT_TRUE(answers.empty());
+        const auto computeActor = cluster.Worker(workers.front()).LastResponse->ActorIds.front();
         // Both wait in the query actor's mailbox until the next pass.
         if (failed) {
-            follower.Send<TComputeError>(client, query, TComputeError{.Message = "fragment failed"});
+            follower.Send<TComputeError>(computeActor, query, TComputeError{.Message = "fragment failed"});
         } else {
-            follower.Send<TFinish>(client, query, TFinish{});
+            follower.Send<TFinish>(computeActor, query, TFinish{});
         }
         follower.Send<TCancelQuery>(client, query, TCancelQuery{});
         deadline = NNet::TClock::now() + std::chrono::seconds(10);
         do {
-            cluster.Cluster.Pump();
-        } while ((cluster.Cluster.Leader.ActorsSize() != cluster.LeaderActors
-                     || follower.ActorsSize() != followerActors + 1 || answers.empty())
+            cluster.Pump();
+        } while ((cluster.Leader.ActorsSize() != leaderActors || follower.ActorsSize() != followerActors + 1
+                     || answers.empty())
             && NNet::TClock::now() < deadline);
         ASSERT_EQ(answers.size(), 1u);
         EXPECT_EQ(answers.front().Response.has_value(), !failed);
         EXPECT_FALSE(std::ranges::contains(log, std::string("Query: cancelled")));
-        EXPECT_EQ(cluster.Cluster.Leader.ActorsSize(), cluster.LeaderActors);
+        EXPECT_EQ(cluster.Leader.ActorsSize(), leaderActors);
         EXPECT_EQ(follower.ActorsSize(), followerActors + 1);
-        for (const auto& resources : cluster.Resources) {
-            EXPECT_EQ(resources->UsedSlots.load(), 0u);
+        for (const auto worker : workers) {
+            EXPECT_EQ(cluster.Worker(worker).Resources->UsedSlots.load(), 0u);
         }
         // On the pool one pump does not process the poison; the next iteration's baseline must not count the client.
         follower.Send<TPoison>(client, client, TPoison{});
-        cluster.Cluster.PumpUntil([&] {
+        cluster.PumpUntil([&] {
             return follower.ActorsSize() == followerActors;
         });
         EXPECT_EQ(follower.ActorsSize(), followerActors);
     }
+}
+
+// After its node restarts, a query actor may get the id of one that died, whose compute actors on
+// other nodes still send to it: what does not come from its own compute actors must not end it.
+TEST(DistributedScheduler, QueryActorTakesItsEndOnlyFromItsComputeActors) {
+    TQueryCluster cluster;
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TDecimalsCompiler compiler;
+    auto& follower = cluster.Cluster.Follower;
+    std::vector<std::string> log;
+    std::vector<TExecuteQueryResponse> answers;
+    const auto client = follower.Register(std::make_unique<TAnswersProbe>(answers));
+    const auto query = follower.Register(std::unique_ptr<IActor>(CreateQueryActor(
+        [&] { return compiler.MakeQueryCompiler(); }, cluster.Settings, cluster.Cluster.Compile, ProbeLog(log))));
+    follower.Send<TExecuteQuery>(client, query, TExecuteQuery{.Query = EndlessCrossJoinSql});
+    cluster.Cluster.PumpUntil([&] {
+        return std::ranges::contains(log, std::string("Query: started 2 fragments"));
+    });
+    ASSERT_TRUE(std::ranges::contains(log, std::string("Query: started 2 fragments")));
+    follower.Send<TFinish>(client, query, TFinish{});
+    follower.Send<TComputeError>(client, query, TComputeError{.Message = "an orphan stopped"});
+    cluster.Cluster.PumpFor(std::chrono::milliseconds(100));
+    EXPECT_TRUE(answers.empty());
+    follower.Send<TCancelQuery>(client, query, TCancelQuery{});
+    cluster.Cluster.PumpUntil([&] {
+        return !answers.empty();
+    });
+    ASSERT_EQ(answers.size(), 1u);
+    ASSERT_FALSE(answers.front().Response);
+    EXPECT_NE(answers.front().Response.error().ToString().find("query cancelled"), std::string::npos);
 }
 
 namespace {

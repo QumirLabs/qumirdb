@@ -232,6 +232,8 @@ struct TComputeActor : public IBehaviorActor {
                 Resources->Logger("Compute: " + lost + ", graph stopped");
             }
             SendError(ctx, "compute actor stopped: " + lost);
+            // Its timer has fired: nothing for BeforeUnregister to cancel.
+            StatusEvent.reset();
             ctx->Send<TPoison>(ctx->Self(), TPoison{});
             return;
         }
