@@ -37,6 +37,8 @@ public:
     void Finish();
     void Fail(std::string error);
     bool Closed() const;
+    // The actor has paused the partition, or is about to, until the scan takes the inbox to half.
+    bool Full() const;
 
     // The scan's side. The oldest value; none while the inbox is empty. Throws
     // std::runtime_error once the read failed.

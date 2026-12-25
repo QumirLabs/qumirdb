@@ -1079,15 +1079,13 @@ TEST(KafkaBackpressure, StopsAPausedReadWithoutAnEnd) {
     kafka.Flush();
     TKafkaNode node(1024);
     node.AddKafkaTable("events", kafka.Brokers(), "events", "end = latest");
-    rd_kafka_mock_start_request_tracking(kafka.Cluster());
     const auto inbox = node.Reader().Read(kafka.Brokers(), "events", 0, TKafkaReadMode{}, [] {});
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (kafka.Requests(FetchRequest) == 0 && std::chrono::steady_clock::now() < deadline) {
+    while (!inbox->Full() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    ASSERT_GT(kafka.Requests(FetchRequest), 0u);
-    // One fetch takes the whole topic, far more than the inbox holds.
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    // The actor pauses in the step that filled the inbox, before it sees the close.
+    ASSERT_TRUE(inbox->Full());
     inbox->Close();
     const auto answer = node.Run("SELECT ts FROM events");
     ASSERT_TRUE(answer) << answer.error().what();

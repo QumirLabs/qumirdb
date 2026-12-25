@@ -413,8 +413,11 @@ private:
         auto& read = found->second;
         if (read.Inbox->Closed()) {
             if (Logger_) {
-                Logger_(std::format("Kafka: {} partition {} read offsets [{}, {}) until its scan closed", read.Topic,
-                    read.Partition, read.First < 0 ? read.Next : read.First, read.Next));
+                Logger_(read.First < 0
+                    ? std::format("Kafka: {} partition {} read no message until its scan closed", read.Topic,
+                        read.Partition)
+                    : std::format("Kafka: {} partition {} read offsets [{}, {}) until its scan closed", read.Topic,
+                        read.Partition, read.First, read.Next));
             }
             Stop(id);
         } else if (read.Paused) {
