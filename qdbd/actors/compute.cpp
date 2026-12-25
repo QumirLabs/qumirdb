@@ -34,6 +34,10 @@ namespace {
 template <class TState>
 using TStates = std::unordered_map<uint64_t, std::tuple<std::shared_ptr<TState>, NScheduler::TTaskNode*>>;
 
+// Statuses in a row that a query actor on another node leaves unanswered before it counts as lost,
+// as the scheduler counts a node lost after 10 s without its pings.
+constexpr size_t LostQueryStatuses = 10;
+
 // A stopped graph with its scheduler and remote states, which point into it and die first; the
 // channel, shared with the scans' wakes, dies last. The CTE sink wake captures the actor, so
 // nothing may call it once the scheduler's workers are back in the pool.
@@ -90,7 +94,7 @@ TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableRes
 
 struct TComputeActor : public IBehaviorActor {
     struct TDefaultBehavior : public TBehavior<TDefaultBehavior, TTaskGraphMessage, TGraphBuilt, TDataChunk, TDataConfirm,
-        TFinish, TFilterPartial, TWakeUp, TNotify>
+        TFinish, TFilterPartial, TWakeUp, TNotify, TQueryStatus>
     {
         TDefaultBehavior(TComputeActor* parent)
             : Parent(parent)
@@ -126,6 +130,10 @@ struct TComputeActor : public IBehaviorActor {
 
         void Receive(TNotify&&, TBlob, TActorContext::TPtr ctx) {
             Parent->ProcessNotifications(ctx);
+        }
+
+        void Receive(TQueryStatus&&, TBlob, TActorContext::TPtr) {
+            Parent->UnansweredStatuses = 0;
         }
 
         void HandleUnknownMessage(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx)
@@ -215,6 +223,20 @@ struct TComputeActor : public IBehaviorActor {
     }
 
     void SendStatus(TActorContext::TPtr& ctx) {
+        // A query actor on another node that stops answering is gone, perhaps with its node, and its
+        // TPoison never comes. One that is only slow gets the error and fails the query.
+        if (QueryActorId.NodeId() != ctx->Self().NodeId() && ++UnansweredStatuses > LostQueryStatuses) {
+            const auto lost = "query actor " + QueryActorId.ToString() + " answered none of "
+                + std::to_string(LostQueryStatuses) + " statuses";
+            if (Resources->Logger) {
+                Resources->Logger("Compute: " + lost + ", graph stopped");
+            }
+            SendError(ctx, "compute actor stopped: " + lost);
+            // Its timer has fired: nothing for BeforeUnregister to cancel.
+            StatusEvent.reset();
+            ctx->Send<TPoison>(ctx->Self(), TPoison{});
+            return;
+        }
         ctx->Send<TComputeStatus>(QueryActorId, TComputeStatus{});
         ScheduleStatus(ctx);
     }
@@ -537,6 +559,8 @@ struct TComputeActor : public IBehaviorActor {
     std::vector<TFilterPartial> EarlyFilterPartials;
     bool Failed = false;
     std::optional<NNet::NActors::TEvent> StatusEvent;
+    // Sent since the last answer of a query actor on another node.
+    size_t UnansweredStatuses = 0;
 };
 
 } // namespace

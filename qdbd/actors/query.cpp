@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <type_traits>
 #include <unordered_map>
 
 #include "query.h"
@@ -34,6 +35,11 @@ namespace {
 
 // The external id of the sink that sends the query's rows to the query actor.
 constexpr uint64_t ResultSinkId = 0;
+
+// What a query actor takes only from its own compute actors.
+template <class TMessage>
+constexpr bool FromComputeActors = std::is_same_v<TMessage, TDataChunk> || std::is_same_v<TMessage, TFinish>
+    || std::is_same_v<TMessage, TComputeStatus> || std::is_same_v<TMessage, TComputeError>;
 
 using TClock = std::chrono::steady_clock;
 
@@ -408,8 +414,18 @@ struct TQueryActor : public IBehaviorActor {
             : TBaseBehavior(state, parent, logger)
         { }
 
+        // After this node restarts, the compute actors of a dead query actor with this id may still send
+        // to it: an orphan must not write rows into this query, end it, fail it or get its answers.
+        template <class TMessage>
+            requires FromComputeActors<TMessage>
+        void Receive(TMessage&& message, TBlob, TActorContext::TPtr ctx) {
+            if (std::ranges::contains(State->ComputeActors, ctx->Sender())) {
+                Take(std::move(message), ctx);
+            }
+        }
+
         // The chunk releases its rows when the handler returns.
-        void Receive(TDataChunk&& chunk, TBlob, TActorContext::TPtr ctx) {
+        void Take(TDataChunk&& chunk, TActorContext::TPtr& ctx) {
             try {
                 for (const auto& rowSet : chunk.RowSets) {
                     State->Sink->Write(rowSet);
@@ -435,17 +451,21 @@ struct TQueryActor : public IBehaviorActor {
                 TDataConfirm{.SinkId = ResultSinkId, .LastApplied = confirm.LastApplied});
         }
 
-        void Receive(TFinish&&, TBlob, TActorContext::TPtr ctx) {
+        void Take(TFinish&&, TActorContext::TPtr& ctx) {
             State->Sink->Flush();
             auto& timing = State->Build->Timing;
             timing.Execute = Seconds(State->ExecuteStart);
             Complete(State->TakeOut(), ctx, false, timing);
         }
 
-        void Receive(TComputeStatus&&, TBlob, TActorContext::TPtr) {
+        // A compute actor on another node stops its graph once its statuses go unanswered.
+        void Take(TComputeStatus&&, TActorContext::TPtr& ctx) {
+            if (ctx->Sender().NodeId() != ctx->Self().NodeId()) {
+                ctx->Send<TQueryStatus>(ctx->Sender(), TQueryStatus{});
+            }
         }
 
-        void Receive(TComputeError&& error, TBlob, TActorContext::TPtr ctx) {
+        void Take(TComputeError&& error, TActorContext::TPtr& ctx) {
             Fail(std::move(error.Message), ctx);
         }
 

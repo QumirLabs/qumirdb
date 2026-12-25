@@ -161,6 +161,11 @@ struct TComputeStatus {
     static constexpr NNet::NActors::TMessageId MessageId = 204;
 };
 
+// Query actor -> its compute actor on another node, the answer to each TComputeStatus: the query is alive.
+struct TQueryStatus {
+    static constexpr NNet::NActors::TMessageId MessageId = 207;
+};
+
 // Compute actor -> query actor: a protocol or startup error; the query actor decides what to do.
 struct TComputeError {
     static constexpr NNet::NActors::TMessageId MessageId = 205;
@@ -303,6 +308,7 @@ inline void RegisterMessages(TMessagesFactory& factory) {
     factory.template RegisterSerializer<TDataConfirm>();
     factory.template RegisterSerializer<TFilterPartial>();
     factory.template RegisterSerializer<TComputeStatus>();
+    factory.template RegisterSerializer<TQueryStatus>();
     factory.template RegisterSerializer<TComputeError>();
     factory.template RegisterSerializer<TTaskGraphMessage>();
     factory.template RegisterSerializer<TSpawnQueryActor>();
