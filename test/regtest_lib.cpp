@@ -1417,7 +1417,11 @@ TCaseResult CheckCase(const TQueryCase& test, bool canonize, const TRegTestOptio
     if (planError) {
         planOutput << *planError;
     } else {
-        PrintPlanTreeWithCtes(planOutput, plan, {.Estimates = test.Suite->Estimates});
+        // The plan goldens are of the default join table, whatever the run's settings.
+        PrintPlanTreeWithCtes(planOutput, plan, {
+            .Estimates = test.Suite->Estimates,
+            .JoinTable = NScheduler::EJoinTableKind::Row,
+        });
     }
     const auto planComparison = ComparePlan(test, planOutput.str(), canonize);
     const auto planGoldenMs = mark();

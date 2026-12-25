@@ -1,5 +1,5 @@
 project (x, y)
-└─ join left_anti [t.x = __qdb_in__x]
+└─ join left_anti [t.x = __qdb_in__x] build=right
    ├─ source t AS t
    └─ project (__qdb_in__x)
       └─ project (c.x)

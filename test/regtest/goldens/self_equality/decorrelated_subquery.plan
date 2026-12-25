@@ -1,5 +1,5 @@
 project (value)
-└─ join inner [__corr_0_0__ = t.key] residual (> |t.value| __scalar_0__)
+└─ join inner [__corr_0_0__ = t.key] build=left residual (> |t.value| __scalar_0__)
    ├─ project (__corr_0_0__, __scalar_0__)
    │  └─ aggregate keys=[u.key] aggs=[min_0=min]
    │     └─ source u AS u

@@ -1,7 +1,7 @@
 project (id, max_c)
-└─ join left [t.id = __corr_1_0__]
+└─ join left [t.id = __corr_1_0__] build=left
    ├─ filter (|| (! (call qdb_is_null __in_mark_0__)) (> |t.b| 35))
-   │  └─ join left [t.a = __in_mark_0__]
+   │  └─ join left [t.a = __in_mark_0__] build=right
    │     ├─ source t AS t
    │     └─ project (__in_mark_0__)
    │        └─ aggregate keys=[__in_mark_0__]

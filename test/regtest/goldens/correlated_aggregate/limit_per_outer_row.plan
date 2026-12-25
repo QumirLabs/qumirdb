@@ -1,8 +1,8 @@
 project (a, c, max_e, matches, skipped, top_e)
-└─ join left [t.a = __corr_3_0__]
-   ├─ join left [t.a = __corr_2_0__]
-   │  ├─ join left [t.a = __corr_1_0__]
-   │  │  ├─ join left [t.a = __corr_0_0__] emit-filter 2 from left
+└─ join left [t.a = __corr_3_0__] build=auto
+   ├─ join left [t.a = __corr_2_0__] build=auto
+   │  ├─ join left [t.a = __corr_1_0__] build=left
+   │  │  ├─ join left [t.a = __corr_0_0__] build=left emit-filter 2 from left
    │  │  │  ├─ source t AS t
    │  │  │  └─ project (__corr_0_0__, __scalar_0__)
    │  │  │     └─ aggregate keys=[v.a] aggs=[max_0=max]

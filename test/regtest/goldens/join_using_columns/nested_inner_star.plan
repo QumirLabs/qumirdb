@@ -1,6 +1,6 @@
 project (id, x, p, q, id, r)
-└─ join inner [w.x = t.x]
-   ├─ join inner [w.x = u.x]
+└─ join inner [w.x = t.x] build=right
+   ├─ join inner [w.x = u.x] build=right
    │  ├─ source w AS w
    │  └─ source u AS u
    └─ source t AS t

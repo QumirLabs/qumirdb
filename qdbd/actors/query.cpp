@@ -104,7 +104,8 @@ std::optional<std::expected<std::string, NQumir::TError>> LowerQuery(TQueryBuild
             if (!prepareResult) {
                 return std::unexpected(prepareResult.error());
             }
-            NCompiler::Explain(explainOutput, prepareResult->value().Plan, NCompiler::EExplainMode::Text);
+            NCompiler::Explain(
+                explainOutput, prepareResult->value().Plan, NCompiler::EExplainMode::Text, build.Settings.Join.Table);
         }
         return explainOutput.str();
     }

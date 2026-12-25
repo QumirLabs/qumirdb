@@ -1,5 +1,5 @@
 sort [a asc, b asc]
 └─ project (a, b)
-   └─ join inner [a.f = b.f]
+   └─ join inner [a.f = b.f] build=right
       ├─ source r AS a
       └─ source r AS b

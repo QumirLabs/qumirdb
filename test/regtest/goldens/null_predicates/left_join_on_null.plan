@@ -1,6 +1,6 @@
 sort [id asc]
 └─ project (id, v)
-   └─ join left [t.id = s.k]
+   └─ join left [t.id = s.k] build=right
       ├─ source t AS t
       └─ filter (call qdb_sql_null)
          └─ source s AS s row-groups (call qdb_sql_null)

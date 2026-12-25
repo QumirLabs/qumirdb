@@ -2,14 +2,14 @@ sort [k asc]
 └─ union-all
    ├─ project (k, c)
    │  └─ aggregate aggs=[count_0=count]
-   │     └─ join inner [x.d = __join_key_0__]
+   │     └─ join inner [x.d = __join_key_0__] build=right
    │        ├─ project (x.d)
    │        │  └─ source t AS t
    │        └─ project (__join_key_0__)
    │           └─ source t AS y
    ├─ project (col0, col1)
    │  └─ aggregate aggs=[count_0=count]
-   │     └─ join inner [x.d = __join_key_1__]
+   │     └─ join inner [x.d = __join_key_1__] build=right
    │        ├─ project (x.d)
    │        │  └─ source t AS t_1
    │        └─ project (__join_key_1__)
@@ -17,7 +17,7 @@ sort [k asc]
    ├─ project (col0, col1)
    │  └─ aggregate aggs=[count_0=count]
    │     └─ project (x.d)
-   │        └─ join left_semi [x.d = __join_key_2__]
+   │        └─ join left_semi [x.d = __join_key_2__] build=right
    │           ├─ project (x.d)
    │           │  └─ source t AS t_2
    │           └─ project (__join_key_2__)
@@ -25,7 +25,7 @@ sort [k asc]
    │                 └─ source t AS t_3
    └─ project (col0, col1)
       └─ aggregate aggs=[count_0=count]
-         └─ join inner [x.d = __join_key_3__]
+         └─ join inner [x.d = __join_key_3__] build=right
             ├─ project (x.d)
             │  └─ source t AS t_4
             └─ project (__join_key_3__)

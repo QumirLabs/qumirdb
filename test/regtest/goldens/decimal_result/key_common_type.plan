@@ -2,7 +2,7 @@ sort [k asc]
 └─ union-all
    ├─ project (k, c)
    │  └─ aggregate aggs=[count_0=count]
-   │     └─ join inner [__join_key_0__ = __join_key_1__]
+   │     └─ join inner [__join_key_0__ = __join_key_1__] build=right
    │        ├─ project (__join_key_0__)
    │        │  └─ project (x.a)
    │        │     └─ source t AS t
@@ -11,7 +11,7 @@ sort [k asc]
    │              └─ source t AS t_1
    ├─ project (col0, col1)
    │  └─ aggregate aggs=[count_0=count]
-   │     └─ join inner [__join_key_2__ = __join_key_3__]
+   │     └─ join inner [__join_key_2__ = __join_key_3__] build=right
    │        ├─ project (__join_key_2__)
    │        │  └─ project (x.a)
    │        │     └─ source t AS t_2
@@ -20,7 +20,7 @@ sort [k asc]
    │              └─ source t AS t_3
    ├─ project (col0, col1)
    │  └─ aggregate aggs=[count_0=count]
-   │     └─ join inner [__join_key_4__ = __join_key_5__]
+   │     └─ join inner [__join_key_4__ = __join_key_5__] build=right
    │        ├─ project (__join_key_4__)
    │        │  └─ project (x.a)
    │        │     └─ source t AS t_4
@@ -29,7 +29,7 @@ sort [k asc]
    │              └─ source t AS t_5
    ├─ project (col0, col1)
    │  └─ aggregate aggs=[count_0=count]
-   │     └─ join inner [__join_key_6__ = y.b]
+   │     └─ join inner [__join_key_6__ = y.b] build=right
    │        ├─ project (__join_key_6__)
    │        │  └─ project (x.a)
    │        │     └─ source t AS t_6
@@ -39,7 +39,7 @@ sort [k asc]
    │  └─ aggregate aggs=[count_0=count]
    │     └─ project (z.a)
    │        └─ project (a)
-   │           └─ join left_semi [__join_key_7__ IS NOT DISTINCT FROM __join_key_8__]
+   │           └─ join left_semi [__join_key_7__ IS NOT DISTINCT FROM __join_key_8__] build=right
    │              ├─ project (a, __join_key_7__)
    │              │  └─ project (a)
    │              │     └─ aggregate keys=[a]
@@ -54,7 +54,7 @@ sort [k asc]
    │  └─ aggregate aggs=[count_0=count]
    │     └─ project (z.a)
    │        └─ project (a)
-   │           └─ join left_anti [__join_key_9__ IS NOT DISTINCT FROM __join_key_10__]
+   │           └─ join left_anti [__join_key_9__ IS NOT DISTINCT FROM __join_key_10__] build=right
    │              ├─ project (a, __join_key_9__)
    │              │  └─ project (a)
    │              │     └─ aggregate keys=[a]
@@ -70,7 +70,7 @@ sort [k asc]
    │  └─ aggregate aggs=[count_0=count]
    │     └─ project (t_12.id)
    │        └─ project (t_12.id)
-   │           └─ join left_semi [__join_key_11__ = __join_key_12__]
+   │           └─ join left_semi [__join_key_11__ = __join_key_12__] build=right
    │              ├─ project (t_12.id, __join_key_11__)
    │              │  └─ project (t_12.id, __join_expr_0__)
    │              │     └─ source t AS t_12
@@ -80,7 +80,7 @@ sort [k asc]
    │                       └─ source t AS t_13 row-groups (< |t_13.id| 4)
    ├─ project (col0, col1)
    │  └─ aggregate aggs=[count_0=count]
-   │     └─ join inner [__join_key_13__ = __join_key_14__]
+   │     └─ join inner [__join_key_13__ = __join_key_14__] build=right
    │        ├─ project (__join_key_13__)
    │        │  └─ project (x.k)
    │        │     └─ source t AS t_14
@@ -89,7 +89,7 @@ sort [k asc]
    │              └─ source t AS t_15
    ├─ project (col0, col1)
    │  └─ aggregate aggs=[count_0=count]
-   │     └─ join inner [__join_key_15__ = __join_key_16__, __join_key_17__ = y.i]
+   │     └─ join inner [__join_key_15__ = __join_key_16__, __join_key_17__ = y.i] build=right
    │        ├─ project (__join_key_15__, __join_key_17__)
    │        │  └─ project (x.i, __join_key_15__)
    │        │     └─ project (x.k, x.i)
@@ -99,7 +99,7 @@ sort [k asc]
    │              └─ source t AS t_17
    ├─ project (col0, col1)
    │  └─ aggregate aggs=[count_0=count]
-   │     └─ join left [__join_key_18__ = __join_key_19__]
+   │     └─ join left [__join_key_18__ = __join_key_19__] build=right
    │        ├─ project (__join_key_18__)
    │        │  └─ project (x.a)
    │        │     └─ source t AS t_18
@@ -111,7 +111,7 @@ sort [k asc]
    │  └─ aggregate aggs=[count_0=count]
    │     └─ project (t_20.id)
    │        └─ project (t_20.id)
-   │           └─ join left_anti [__join_key_20__ = __qdb_in__col0]
+   │           └─ join left_anti [__join_key_20__ = __qdb_in__col0] build=right
    │              ├─ project (t_20.id, __join_key_20__)
    │              │  └─ project (t_20.id, __join_expr_1__)
    │              │     └─ source t AS t_20
@@ -122,7 +122,7 @@ sort [k asc]
       └─ aggregate aggs=[count_0=count]
          └─ project (x.id)
             └─ project (x.id)
-               └─ join left_anti [__join_key_21__ = __join_expr_3__]
+               └─ join left_anti [__join_key_21__ = __join_expr_3__] build=right
                   ├─ project (x.id, __join_key_21__)
                   │  └─ project (x.id, __join_expr_2__)
                   │     └─ source t AS x

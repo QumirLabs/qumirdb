@@ -1,5 +1,5 @@
 project (cv, ov)
-└─ join inner [o.ok = c.ck]
+└─ join inner [o.ok = c.ck] build=right
    ├─ filter (! (call qdb_in_list |o.flag| 1))
    │  └─ source o AS o row-groups (! (call qdb_in_list |o.flag| 1))
    └─ source c AS c

@@ -1,5 +1,5 @@
 project (id)
-└─ join left_anti [t.id = s.k]
+└─ join left_anti [t.id = s.k] build=right
    ├─ filter (> |t.b| 15)
    │  └─ source t AS t row-groups (> |t.b| 15)
    └─ filter (> |s.v| 4)

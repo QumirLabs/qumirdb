@@ -3,6 +3,6 @@ sort [y asc]
    └─ project (f.y, f.z)
       └─ project (e.y, e.z)
          └─ project (__scope_1, __scope_3)
-            └─ join inner [u.x = t.x]
+            └─ join inner [u.x = t.x] build=left
                ├─ source u AS u
                └─ source t AS t

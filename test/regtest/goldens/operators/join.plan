@@ -1,4 +1,4 @@
 project (k, total)
-└─ join inner [r.rk = l.k]
+└─ join inner [r.rk = l.k] build=left
    ├─ source r AS r
    └─ source l AS l

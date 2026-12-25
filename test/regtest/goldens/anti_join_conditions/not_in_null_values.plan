@@ -15,7 +15,7 @@ union-all
 ├─ project (form, id)
 │  └─ project (form, id)
 │     └─ join inner residual (|| (== __in_list_rows__ 0) (&& (! (call qdb_is_null |t.a|)) (== __in_list_rows__ __in_list_values__)))
-│        ├─ join left_anti [t.a = __qdb_in__k]
+│        ├─ join left_anti [t.a = __qdb_in__k] build=right
 │        │  ├─ source t AS t
 │        │  └─ project (__qdb_in__k)
 │        │     └─ cte-consumer #0 (×2)
@@ -25,7 +25,7 @@ union-all
 ├─ project (col0, id)
 │  └─ project (col0, id)
 │     └─ join inner residual (|| (== __in_list_rows__ 0) (&& (! (call qdb_is_null |t_1.id|)) (== __in_list_rows__ __in_list_values__)))
-│        ├─ join left_anti [t_1.id = __qdb_in__k]
+│        ├─ join left_anti [t_1.id = __qdb_in__k] build=left
 │        │  ├─ source t AS t_1
 │        │  └─ project (__qdb_in__k)
 │        │     └─ project (k)
@@ -37,7 +37,7 @@ union-all
 ├─ project (col0, id)
 │  └─ project (col0, id)
 │     └─ join inner residual (|| (== __in_list_rows__ 0) (&& (! (call qdb_is_null |t_2.a|)) (== __in_list_rows__ __in_list_values__)))
-│        ├─ join left_anti [t_2.a = __qdb_in__k]
+│        ├─ join left_anti [t_2.a = __qdb_in__k] build=right
 │        │  ├─ source t AS t_2
 │        │  └─ project (__qdb_in__k)
 │        │     └─ cte-consumer #2 (×2)
@@ -46,7 +46,7 @@ union-all
 │              └─ cte-consumer #2 (×2)
 └─ project (col0, m)
    └─ join inner residual (|| (== __in_list_rows__ 0) (&& (! (call qdb_is_null |ts.k|)) (== __in_list_rows__ __in_list_values__)))
-      ├─ join left_anti [ts.k = __qdb_in__k]
+      ├─ join left_anti [ts.k = __qdb_in__k] build=right
       │  ├─ source ts AS ts
       │  └─ project (__qdb_in__k)
       │     └─ cte-consumer #3 (×2)

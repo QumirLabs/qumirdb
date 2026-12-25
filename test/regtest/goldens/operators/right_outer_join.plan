@@ -1,4 +1,4 @@
 project (k, v, rk, w)
-└─ join right [r.rk = l.k]
+└─ join right [r.rk = l.k] build=right
    ├─ source r AS r
    └─ source l AS l

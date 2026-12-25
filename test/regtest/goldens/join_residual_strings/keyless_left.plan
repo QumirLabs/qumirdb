@@ -1,5 +1,5 @@
 project (k, k2)
-└─ join left [__join_expr_0__ = sb.s]
+└─ join left [__join_expr_0__ = sb.s] build=left
    ├─ project (sa.k, __join_expr_0__)
    │  └─ source sa AS sa
    └─ source sb AS sb

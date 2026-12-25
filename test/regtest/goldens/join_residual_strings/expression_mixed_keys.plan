@@ -1,5 +1,5 @@
 project (k, s)
-└─ join inner [sb.k = sa.k, __join_expr_0__ = __join_expr_1__, __join_expr_2__ = __join_expr_3__]
+└─ join inner [sb.k = sa.k, __join_expr_0__ = __join_expr_1__, __join_expr_2__ = __join_expr_3__] build=right
    ├─ project (sb.k, sb.s, __join_expr_0__, __join_expr_2__)
    │  └─ source sb AS sb
    └─ project (sa.k, __join_expr_1__, __join_expr_3__)

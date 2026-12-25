@@ -1,5 +1,5 @@
 sort [cv asc, ov asc]
 └─ project (ok, ov, ck, cv)
-   └─ join right [o.ok = c.ck]
+   └─ join right [o.ok = c.ck] build=right
       ├─ source o AS o
       └─ source c AS c

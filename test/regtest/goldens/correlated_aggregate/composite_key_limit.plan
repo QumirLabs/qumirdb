@@ -1,6 +1,6 @@
 project (a, b, low_e, high_e)
-└─ join left [t.a = __corr_1_0__, t.b = __corr_1_1__]
-   ├─ join left [t.a = __corr_0_0__, t.b = __corr_0_1__]
+└─ join left [t.a = __corr_1_0__, t.b = __corr_1_1__] build=auto
+   ├─ join left [t.a = __corr_0_0__, t.b = __corr_0_1__] build=auto
    │  ├─ source t AS t
    │  └─ project (__corr_0_0__, __corr_0_1__, __scalar_0__)
    │     └─ filter (<= __row_number_0 1)

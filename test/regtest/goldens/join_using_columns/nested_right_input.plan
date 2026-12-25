@@ -2,9 +2,9 @@ project (id, x, p, q, id, r)
 └─ sort [__scope_1 asc]
    └─ project (__scope_0, __scope_1, __scope_2, __scope_3, __scope_4, __scope_5)
       └─ project (t.id, x, t.p, u.q, u.id, w.r)
-         └─ join full [t.x = x]
+         └─ join full [t.x = x] build=auto
             ├─ source t AS t
             └─ project (x, u.q, u.id, w.r)
-               └─ join full [u.x = w.x]
+               └─ join full [u.x = w.x] build=auto
                   ├─ source u AS u
                   └─ source w AS w

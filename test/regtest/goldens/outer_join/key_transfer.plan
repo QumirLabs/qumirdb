@@ -1,7 +1,7 @@
 sort [ck asc]
 └─ project (grp, ck, total, n, m)
-   └─ join left [cs.ck = os.ok, cs.grp = os.flag] emit-filter 1 from left
-      ├─ join right [ps.pk = cs.ck, ps.pv = cs.grp]
+   └─ join left [cs.ck = os.ok, cs.grp = os.flag] build=left emit-filter 1 from left
+      ├─ join right [ps.pk = cs.ck, ps.pv = cs.grp] build=right
       │  ├─ project (ps.pv, ps.pk, ps.m)
       │  │  └─ project (pv, pk, m)
       │  │     └─ aggregate keys=[p.pv, p.pk] aggs=[count_0=count]

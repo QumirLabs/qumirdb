@@ -1,6 +1,6 @@
 project (a, c)
 └─ filter (== |t.c| (call coalesce __scalar_0_state_0__ 0))
-   └─ join left [t.a = __corr_0_0__] emit-filter 1 from left
+   └─ join left [t.a = __corr_0_0__] build=left emit-filter 1 from left
       ├─ source t AS t
       └─ project (__corr_0_0__, __scalar_0_state_0__)
          └─ aggregate keys=[v.a] aggs=[count_0=count]

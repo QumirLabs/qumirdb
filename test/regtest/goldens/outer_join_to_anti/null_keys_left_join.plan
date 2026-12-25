@@ -1,6 +1,6 @@
 project (n)
 └─ aggregate aggs=[count_0=count]
    └─ project (arg_0)
-      └─ join left [s.key = r.key]
+      └─ join left [s.key = r.key] build=left
          ├─ source sales AS s
          └─ source returns AS r

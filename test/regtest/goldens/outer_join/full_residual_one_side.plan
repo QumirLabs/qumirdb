@@ -1,4 +1,4 @@
 project (ck, cv, ok, ov)
-└─ join full [c.ck = o.ok] residual (&& (== |o.flag| 3) (== |c.grp| 1))
+└─ join full [c.ck = o.ok] build=auto residual (&& (== |o.flag| 3) (== |c.grp| 1))
    ├─ source c AS c
    └─ source o AS o

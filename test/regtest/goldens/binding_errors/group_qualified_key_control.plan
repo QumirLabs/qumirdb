@@ -1,5 +1,5 @@
 project (x, col1)
 └─ aggregate keys=[l.x] aggs=[count_0=count]
-   └─ join inner [r.y = l.y]
+   └─ join inner [r.y = l.y] build=right
       ├─ source t AS r
       └─ source t AS l

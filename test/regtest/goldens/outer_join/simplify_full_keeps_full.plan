@@ -1,5 +1,5 @@
 project (cv, ov)
 └─ filter (|| (== |c.grp| 1) (== |o.flag| 3))
-   └─ join full [c.ck = o.ok]
+   └─ join full [c.ck = o.ok] build=auto
       ├─ source c AS c
       └─ source o AS o

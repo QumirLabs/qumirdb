@@ -1,5 +1,5 @@
 project (id, n)
-└─ join left [t.k = __corr_0_0__]
+└─ join left [t.k = __corr_0_0__] build=right
    ├─ source t AS t
    └─ project (__corr_0_0__, __scalar_0_state_0__)
       └─ aggregate keys=[v.k] aggs=[count_0=count]

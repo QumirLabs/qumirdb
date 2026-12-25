@@ -1,5 +1,5 @@
 project (id)
-└─ join left_semi [t.id = s.k]
+└─ join left_semi [t.id = s.k] build=left
    ├─ filter (== |t.a| 1)
    │  └─ source t AS t row-groups (== |t.a| 1)
    └─ source s AS s

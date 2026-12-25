@@ -1,6 +1,6 @@
 project (id) (rows≈2 cost≈4.4K)
 └─ project (t.id) (rows≈2 cost≈4.3K)
-   └─ join left_semi [__join_expr_0__ = __qdb_in__x] (rows≈2 cost≈4.3K)
+   └─ join left_semi [__join_expr_0__ = __qdb_in__x] build=right (rows≈2 cost≈4.3K)
       ├─ project (t.id, __join_expr_0__) (rows≈4 cost≈96)
       │  └─ source t AS t (rows≈4 cost≈32)
       └─ project (__qdb_in__x) (rows≈3 cost≈48)

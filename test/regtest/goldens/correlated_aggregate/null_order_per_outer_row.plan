@@ -1,8 +1,8 @@
 project (a, c, low_e, high_e, second_e, near_e)
-└─ join left [t.a = __corr_3_0__]
-   ├─ join left [t.a = __corr_2_0__]
-   │  ├─ join left [t.a = __corr_1_0__]
-   │  │  ├─ join left [t.a = __corr_0_0__]
+└─ join left [t.a = __corr_3_0__] build=auto
+   ├─ join left [t.a = __corr_2_0__] build=auto
+   │  ├─ join left [t.a = __corr_1_0__] build=auto
+   │  │  ├─ join left [t.a = __corr_0_0__] build=auto
    │  │  │  ├─ source t AS t
    │  │  │  └─ project (__corr_0_0__, __scalar_0__)
    │  │  │     └─ filter (<= __row_number_0 1)

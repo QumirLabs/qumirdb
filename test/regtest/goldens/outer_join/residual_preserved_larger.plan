@@ -1,5 +1,5 @@
 sort [ov asc, cv asc]
 └─ project (ok, ov, ck, cv)
-   └─ join left [o.ok = c.ck] residual (< (* |c.cv| 10) |o.ov|)
+   └─ join left [o.ok = c.ck] build=right residual (< (* |c.cv| 10) |o.ov|)
       ├─ source o AS o
       └─ source c AS c

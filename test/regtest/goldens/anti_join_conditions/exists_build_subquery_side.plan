@@ -1,64 +1,64 @@
 union-all
 ├─ project (kind, v)
 │  └─ project (kind, v)
-│     └─ join left_semi [w.k = t.a]
+│     └─ join left_semi [w.k = t.a] build=right
 │        ├─ source w AS w
 │        └─ source t AS t
 ├─ project (kind, v)
 │  └─ project (kind, v)
-│     └─ join left_anti [w_1.k = t_1.a]
+│     └─ join left_anti [w_1.k = t_1.a] build=right
 │        ├─ source w AS w_1
 │        └─ source t AS t_1
 ├─ project (kind, v)
 │  └─ project (kind, v)
-│     └─ join left_semi [w_2.k = t_2.a, w_2.v = t_2.id] emit-filter 1 from right
+│     └─ join left_semi [w_2.k = t_2.a, w_2.v = t_2.id] build=right emit-filter 1 from right
 │        ├─ source w AS w_2 use-filter 1 keys=[w_2.k, w_2.v]
 │        └─ source t AS t_2
 ├─ project (kind, v)
 │  └─ project (kind, v)
-│     └─ join left_anti [w_3.k = t_3.a, w_3.v = t_3.id]
+│     └─ join left_anti [w_3.k = t_3.a, w_3.v = t_3.id] build=right
 │        ├─ source w AS w_3
 │        └─ source t AS t_3
 ├─ project (kind, v)
 │  └─ project (kind, v)
-│     └─ join left_semi [w_4.v = t_4.id] residual (!= |t_4.a| |w_4.k|)
+│     └─ join left_semi [w_4.v = t_4.id] build=right residual (!= |t_4.a| |w_4.k|)
 │        ├─ source w AS w_4
 │        └─ source t AS t_4
 ├─ project (kind, v)
 │  └─ project (kind, v)
-│     └─ join left_anti [w_5.v = t_5.id] residual (!= |t_5.a| |w_5.k|)
+│     └─ join left_anti [w_5.v = t_5.id] build=right residual (!= |t_5.a| |w_5.k|)
 │        ├─ source w AS w_5
 │        └─ source t AS t_5
 ├─ project (kind, v)
 │  └─ project (kind, v)
-│     └─ join left_semi [w_6.k = t_6.a]
+│     └─ join left_semi [w_6.k = t_6.a] build=right
 │        ├─ source w AS w_6
 │        └─ filter (< (* |t_6.id| |t_6.b|) 0)
 │           └─ source t AS t_6 row-groups (< (* |t_6.id| |t_6.b|) 0)
 ├─ project (kind, v)
 │  └─ project (kind, v)
-│     └─ join left_anti [w_7.k = t_7.a]
+│     └─ join left_anti [w_7.k = t_7.a] build=right
 │        ├─ source w AS w_7
 │        └─ filter (< (* |t_7.id| |t_7.b|) 0)
 │           └─ source t AS t_7 row-groups (< (* |t_7.id| |t_7.b|) 0)
 ├─ project (kind, v)
 │  └─ project (kind, v)
-│     └─ join left_semi [ws.k = __qdb_in__k]
+│     └─ join left_semi [ws.k = __qdb_in__k] build=right
 │        ├─ source ws AS ws
 │        └─ project (__qdb_in__k)
 │           └─ source ts AS ts
 ├─ project (kind, v)
 │  └─ project (kind, v)
-│     └─ join left_anti [ws_1.k = ts_1.k]
+│     └─ join left_anti [ws_1.k = ts_1.k] build=right
 │        ├─ source ws AS ws_1
 │        └─ source ts AS ts_1
 ├─ project (kind, v)
 │  └─ project (kind, v)
-│     └─ join left_semi [ws_2.k = ts_2.k, ws_2.m = ts_2.m]
+│     └─ join left_semi [ws_2.k = ts_2.k, ws_2.m = ts_2.m] build=right
 │        ├─ source ws AS ws_2
 │        └─ source ts AS ts_2
 ├─ project (kind, col1)
-│  └─ join left_semi [k IS NOT DISTINCT FROM k]
+│  └─ join left_semi [k IS NOT DISTINCT FROM k] build=right
 │     ├─ project (k)
 │     │  └─ aggregate keys=[k]
 │     │     └─ project (k)
@@ -69,7 +69,7 @@ union-all
 │              └─ source ts AS ts_3
 └─ project (kind, col1)
    └─ project (kind, col1)
-      └─ join left_anti [k IS NOT DISTINCT FROM k]
+      └─ join left_anti [k IS NOT DISTINCT FROM k] build=right
          ├─ project (k)
          │  └─ aggregate keys=[k]
          │     └─ project (k)

@@ -1,5 +1,5 @@
 project (b)
-└─ join inner [__join_key_0__ = __scalar_0__]
+└─ join inner [__join_key_0__ = __scalar_0__] build=right
    ├─ project (x.b, __join_key_0__)
    │  └─ project (x.a32, x.b)
    │     └─ source t AS t

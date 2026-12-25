@@ -1,6 +1,6 @@
 sort [y desc]
 └─ project (x, y, m)
-   └─ join left [t.x = __corr_0_0__]
+   └─ join left [t.x = __corr_0_0__] build=right
       ├─ source t AS t
       └─ project (__corr_0_0__, __scalar_0__)
          └─ aggregate keys=[u.x] aggs=[max_0=max]

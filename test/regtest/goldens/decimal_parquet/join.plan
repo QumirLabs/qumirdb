@@ -1,5 +1,5 @@
 sort [id asc]
 └─ project (id, d2, name)
-   └─ join left [w.d2 = m.d2]
+   └─ join left [w.d2 = m.d2] build=right
       ├─ source w AS w
       └─ source m AS m

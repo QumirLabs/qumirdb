@@ -1,6 +1,6 @@
 project (id)
-└─ join left_semi [r.name = u.name]
-   ├─ join left_anti [r.id = u_1.id]
+└─ join left_semi [r.name = u.name] build=right
+   ├─ join left_anti [r.id = u_1.id] build=right
    │  ├─ source r AS r
    │  └─ source u AS u_1
    └─ source u AS u

@@ -3,7 +3,7 @@ project (x, y)
    ├─ source t AS t
    └─ project (__scalar_0__)
       └─ aggregate aggs=[max_0=max]
-         └─ join inner [d.x = u.z]
+         └─ join inner [d.x = u.z] build=right
             ├─ project (d.x)
             │  └─ project (e.x)
             │     └─ source u AS u_1

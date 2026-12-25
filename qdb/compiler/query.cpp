@@ -169,7 +169,12 @@ std::expected<std::optional<TPreparedQuery>, NQumir::TError> TQueryCompiler::Pre
     return prepared;
 }
 
-void Explain(std::ostream& output, const TOperatorPtr& plan, EExplainMode mode) {
+void Explain(
+    std::ostream& output,
+    const TOperatorPtr& plan,
+    EExplainMode mode,
+    std::optional<NScheduler::EJoinTableKind> joinTable)
+{
     const bool sexprAvailable = CollectMaterializations(plan).empty();
     const bool wantSexpr = mode != EExplainMode::Text && sexprAvailable;
     const bool wantText = mode != EExplainMode::Sexpr || !sexprAvailable;
@@ -178,7 +183,7 @@ void Explain(std::ostream& output, const TOperatorPtr& plan, EExplainMode mode) 
         output << (wantText ? "\n\n" : "\n");
     }
     if (wantText) {
-        PrintPlanTreeWithCtes(output, plan);
+        PrintPlanTreeWithCtes(output, plan, {.JoinTable = joinTable});
     }
 }
 

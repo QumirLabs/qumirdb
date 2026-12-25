@@ -1,5 +1,5 @@
 project (cv, ov)
 └─ filter (call qdb_in_list |c.cv| |o.flag| 10)
-   └─ join left [c.ck = o.ok]
+   └─ join left [c.ck = o.ok] build=left
       ├─ source c AS c
       └─ source o AS o

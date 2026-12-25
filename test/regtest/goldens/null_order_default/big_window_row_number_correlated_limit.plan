@@ -1,7 +1,7 @@
 sort [id asc]
 └─ project (id, third_low, high)
-   └─ join left [b.g = __corr_1_0__]
-      ├─ join left [b.g = __corr_0_0__]
+   └─ join left [b.g = __corr_1_0__] build=auto
+      ├─ join left [b.g = __corr_0_0__] build=auto
       │  ├─ source big AS b
       │  └─ project (__corr_0_0__, __scalar_0__)
       │     └─ filter (&& (<= __row_number_0 3) (> __row_number_0 2))

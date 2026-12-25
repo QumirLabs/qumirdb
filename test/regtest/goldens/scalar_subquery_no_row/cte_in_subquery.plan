@@ -1,7 +1,7 @@
 project (id)
 └─ project (c.id)
    └─ project (id)
-      └─ join left_semi [t.a = __qdb_in__x]
+      └─ join left_semi [t.a = __qdb_in__x] build=right
          ├─ source t AS t
          └─ project (__qdb_in__x)
             └─ source u AS u

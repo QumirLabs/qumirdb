@@ -1,6 +1,6 @@
 project (n)
 └─ aggregate aggs=[count_0=count]
-   └─ join inner [t2 = t1]
+   └─ join inner [t2 = t1] build=right
       ├─ project (t2)
       │  └─ source t AS t_1
       └─ project (t1)

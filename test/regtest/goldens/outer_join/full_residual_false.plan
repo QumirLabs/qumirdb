@@ -1,4 +1,4 @@
 project (ck, cv, ok, ov)
-└─ join full [c.ck = o.ok] residual #f
+└─ join full [c.ck = o.ok] build=auto residual #f
    ├─ source c AS c
    └─ source o AS o

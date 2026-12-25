@@ -11,6 +11,7 @@
 #include <qdb/plan/passes/hop_windows.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/pipeline.h>
+#include <qdb/plan/plan_print.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/scheduler/settings/settings.h>
 
@@ -394,6 +395,43 @@ TEST(StreamPlan, JoinBuildsTheTable) {
             }
         }
     }
+}
+
+// EXPLAIN prints the side the lowering builds: the table, never the stream.
+TEST(StreamPlan, ExplainShowsTheBuildSide) {
+    NQdb::TNdvMockSource s({"ts", "k"}, {}, 1000, {1000, 1000});
+    s.Stream = true;
+    NQdb::TNdvMockSource t({"k", "v"}, {}, 100000000, {1000, 10});
+    std::map<std::string, ITable*> tables = {{"s", &s}, {"t", &t}};
+
+    for (const std::string sql : {
+        "SELECT t.v FROM s JOIN t ON s.k = t.k",
+        "SELECT t.v FROM t JOIN s ON s.k = t.k",
+    }) {
+        auto plan = OptimizedPlan(sql, tables);
+        ASSERT_NE(plan, nullptr);
+        auto maybeJoin = Find<TJoinOperator>(plan);
+        ASSERT_TRUE(maybeJoin) << sql;
+        auto join = maybeJoin.Cast();
+        const std::string side = Reads(join->Left(), s) ? " build=right" : " build=left";
+        EXPECT_NE(PlanLabel(join, NScheduler::EJoinTableKind::Row).find(side), std::string::npos) << sql;
+    }
+}
+
+// The side follows the engine's join table: a LEFT join with a residual builds
+// the smaller input on the row table and the preserved one on the symmetric one.
+TEST(StreamPlan, ExplainBuildSideFollowsTheJoinTable) {
+    NQdb::TNdvMockSource t({"k", "v"}, {}, 100000000, {1000, 10});
+    NQdb::TNdvMockSource u({"k", "w"}, {}, 1000, {1000, 10});
+    std::map<std::string, ITable*> tables = {{"t", &t}, {"u", &u}};
+
+    auto plan = OptimizedPlan("SELECT t.v FROM t LEFT JOIN u ON t.k = u.k AND t.v < u.w", tables);
+    ASSERT_NE(plan, nullptr);
+    auto join = Find<TJoinOperator>(plan);
+    ASSERT_TRUE(join);
+    EXPECT_NE(PlanLabel(join.Cast(), NScheduler::EJoinTableKind::Row).find(" build=right"), std::string::npos);
+    EXPECT_NE(PlanLabel(join.Cast(), NScheduler::EJoinTableKind::Symmetric).find(" build=left"), std::string::npos);
+    EXPECT_EQ(PlanLabel(join.Cast()).find(" build="), std::string::npos);
 }
 
 TEST(StreamPlan, OuterJoinPreservesTheStream) {

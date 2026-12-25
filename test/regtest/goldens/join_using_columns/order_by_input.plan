@@ -1,6 +1,6 @@
 project (id)
 └─ sort [__sort_0 desc]
    └─ project (id, __sort_0)
-      └─ join inner [u.x = t.x]
+      └─ join inner [u.x = t.x] build=right
          ├─ source u AS u
          └─ source t AS t

@@ -2,7 +2,7 @@ sort [y asc]
 └─ project (y, z)
    └─ project (e.y, e.z)
       └─ project (__scope_1, __scope_3)
-         └─ join inner [u.x = t.x]
+         └─ join inner [u.x = t.x] build=left
             ├─ filter (> |u.z| 100)
             │  └─ source u AS u row-groups (> |u.z| 100)
             └─ source t AS t

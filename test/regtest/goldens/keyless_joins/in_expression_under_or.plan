@@ -1,6 +1,6 @@
 project (id) (rows≈2 cost≈4.5K)
 └─ filter (|| (== |t.id| 3) (! (call qdb_is_null __in_mark_0__))) (rows≈2 cost≈4.5K)
-   └─ join left [__join_expr_0__ = __in_mark_0__] (rows≈4 cost≈4.4K)
+   └─ join left [__join_expr_0__ = __in_mark_0__] build=right (rows≈4 cost≈4.4K)
       ├─ project (t.id, __join_expr_0__) (rows≈4 cost≈96)
       │  └─ source t AS t (rows≈4 cost≈32)
       └─ project (__in_mark_0__) (rows≈2 cost≈88)

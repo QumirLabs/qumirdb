@@ -203,7 +203,7 @@ int ExecutePlan(
     }
 
     if (explain) {
-        NQdb::NCompiler::Explain(std::cout, plan, config.ExplainMode);
+        NQdb::NCompiler::Explain(std::cout, plan, config.ExplainMode, config.Engine.Scheduler.Join.Table);
         return 0;
     }
 

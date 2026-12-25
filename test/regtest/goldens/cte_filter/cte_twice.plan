@@ -4,7 +4,7 @@ project (k, v)
    └─ source r AS r
 main:
 project (k, v)
-└─ join inner [y.k = x.k, y.v = x.v]
+└─ join inner [y.k = x.k, y.v = x.v] build=right
    ├─ project (y.k, y.v)
    │  └─ cte-consumer #0 (×2)
    └─ project (x.k, x.v)

@@ -3,6 +3,6 @@ sort [x asc]
    └─ aggregate keys=[x] aggs=[count_0=count]
       └─ project (x)
          └─ filter (!= (call coalesce |t.x| |u.x|) (cast "b" <named StringView>))
-            └─ join full [t.x = u.x]
+            └─ join full [t.x = u.x] build=auto
                ├─ source t AS t
                └─ source u AS u

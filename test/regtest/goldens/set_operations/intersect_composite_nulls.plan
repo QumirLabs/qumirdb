@@ -1,4 +1,4 @@
-join left_semi [a IS NOT DISTINCT FROM a, b IS NOT DISTINCT FROM b]
+join left_semi [a IS NOT DISTINCT FROM a, b IS NOT DISTINCT FROM b] build=right
 ├─ project (a, b)
 │  └─ aggregate keys=[a, b]
 │     └─ project (a, b)

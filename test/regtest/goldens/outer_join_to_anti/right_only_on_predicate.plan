@@ -1,5 +1,5 @@
 project (value)
-└─ join left_anti [s.key = r.key]
+└─ join left_anti [s.key = r.key] build=right
    ├─ source sales AS s
    └─ filter (> |r.value| 1000)
       └─ source returns AS r row-groups (> |r.value| 1000)

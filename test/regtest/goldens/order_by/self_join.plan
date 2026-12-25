@@ -1,6 +1,6 @@
 sort [id asc]
 └─ project (id, a)
-   └─ join inner [r.id = l.id]
+   └─ join inner [r.id = l.id] build=right
       ├─ source t AS r
       └─ filter (call qdb_in_list |l.id| 1 3)
          └─ source t AS l row-groups (call qdb_in_list |l.id| 1 3)

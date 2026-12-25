@@ -1,6 +1,6 @@
 sort [k asc]
 └─ project (k, a)
-   └─ join left_anti [__join_key_0__ IS NOT DISTINCT FROM col0, __join_key_1__ IS NOT DISTINCT FROM col1]
+   └─ join left_anti [__join_key_0__ IS NOT DISTINCT FROM col0, __join_key_1__ IS NOT DISTINCT FROM col1] build=right
       ├─ project (k, a, __join_key_0__, __join_key_1__)
       │  └─ project (k, a, __join_key_0__)
       │     └─ project (k, a)

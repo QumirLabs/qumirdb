@@ -1,5 +1,5 @@
 sort [id asc]
 └─ project (id, flba, int64)
-   └─ join inner [a.id = b.id]
+   └─ join inner [a.id = b.id] build=right
       ├─ source a AS a
       └─ source b AS b

@@ -9,7 +9,7 @@ union-all
 │           └─ source sd AS sd_1
 └─ project (col0, s, col2, col3)
    └─ aggregate keys=[a.s] aggs=[count_0=count, min_0=min]
-      └─ join inner [a.s = b.s]
+      └─ join inner [a.s = b.s] build=left
          ├─ project (a.s)
          │  └─ filter (!= (% |sd_2.k| 7) 0)
          │     └─ source sd AS sd_2 row-groups (!= (% |sd_2.k| 7) 0)
