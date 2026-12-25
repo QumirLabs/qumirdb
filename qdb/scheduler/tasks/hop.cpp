@@ -253,8 +253,11 @@ ETaskResult THopTask::Execute() {
     }
     // Before any work: a window made while the output is blocked would wait there
     // with its column, and a batch fetched for it would wait with it.
-    if (!Output_.CanPush() || !Watermark_.Push(Output_)) {
+    if (!Output_.CanPush()) {
         return ETaskResult::BLOCKED_OUTPUT;
+    }
+    if (Watermark_.Time) {
+        return Watermark_.Push(Output_);
     }
     if (!HasPending_) {
         // A batch without a window costs no trip through the ready queue.
@@ -276,7 +279,7 @@ ETaskResult THopTask::Execute() {
                 if (bound > SentBound_) {
                     SentBound_ = bound;
                     Watermark_.Time = bound;
-                    return Watermark_.Push(Output_) ? ETaskResult::OK : ETaskResult::BLOCKED_OUTPUT;
+                    return Watermark_.Push(Output_);
                 }
                 continue;
             }

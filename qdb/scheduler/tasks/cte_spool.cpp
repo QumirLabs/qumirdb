@@ -159,6 +159,9 @@ ETaskResult TCteProducerTask::Execute() {
                 break;
             case EFetchResult::NO_DATA:
                 return ETaskResult::NEED_DATA;
+            case EFetchResult::WATERMARK:
+                // The plain fetch throws on a watermark instead.
+                std::unreachable();
             case EFetchResult::FINISHED:
                 // The finish signal publishes this segment to the barrier.
                 Spool_.reset();

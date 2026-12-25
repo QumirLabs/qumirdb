@@ -284,7 +284,7 @@ TEST_P(ProjectKernelTask, ProjectsEveryBatchAndReleasesIt) {
     std::vector<TRowSet> outputs(values.size());
     uint64_t watermark = 0;
     for (auto& rowSet : outputs) {
-        ASSERT_EQ(output.Fetch(0, rowSet, watermark), NScheduler::EFetchResult::OK);
+        ASSERT_EQ(output.Fetch(0, rowSet, &watermark), NScheduler::EFetchResult::OK);
     }
     auto column = [&](size_t batch, size_t index) {
         const auto* data = reinterpret_cast<const int64_t*>(outputs[batch].Columns[index].Data);

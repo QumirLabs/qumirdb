@@ -696,6 +696,121 @@ TEST(SchedulerRuntimeAdapter, UnaryTaskPassesWatermarksInOrder) {
     EXPECT_EQ(destroyCount.load(), 2);
 }
 
+// A watermark refused by a full output goes out in the next run, which then answers OK:
+// NEED_DATA would wake only the producers, and the consumer would not see it.
+TEST(SchedulerRuntimeAdapter, UnaryTaskAnswersOkAfterARetriedWatermark) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(4);
+    TOneToOneConnection output(1);
+    auto code = std::make_shared<TUnaryCode>([](void*, TRowSet&) {});
+    TUnaryTask task(code, nullptr, TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
+    ASSERT_TRUE(input.Push(0, MakeRowSet(1, &destroyCount)));
+    ASSERT_TRUE(input.PushWatermark(0, 5));
+
+    EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    EXPECT_EQ(task.Execute(), ETaskResult::BLOCKED_OUTPUT);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"r1"}));
+    EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"w5"}));
+    EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
+}
+
+struct TWaitingStream {
+    std::atomic<bool> Release = false;
+    int Calls = 0;
+    uint64_t Watermark = 0;
+};
+
+// Stops at its first watermark. It sleeps when it first sees data, so that the task
+// before it finds its output full when it takes the watermark behind the first batch.
+class TWatermarkProbe final : public ITask {
+public:
+    TWatermarkProbe(TInputPort input, std::atomic<uint64_t>& seen)
+        : Input_(input)
+        , Seen_(seen)
+    {}
+
+    ETaskResult Execute() override
+    {
+        if (!Slept_ && Input_.Connection->Readable(Input_.Lane, 0)) {
+            Slept_ = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        TRowSet rowSet{};
+        uint64_t watermark = 0;
+        const auto fetch = Input_.Fetch(rowSet, watermark);
+        if (fetch == EFetchResult::OK) {
+            Release(&rowSet);
+            return ETaskResult::OK;
+        }
+        if (fetch == EFetchResult::WATERMARK) {
+            Seen_.store(watermark, std::memory_order_release);
+            return ETaskResult::FINISHED;
+        }
+        return fetch == EFetchResult::FINISHED ? ETaskResult::FINISHED : ETaskResult::NEED_DATA;
+    }
+
+private:
+    TInputPort Input_;
+    std::atomic<uint64_t>& Seen_;
+    bool Slept_ = false;
+};
+
+// Source (one batch, then waits with W = 10) -> unary -> probe on the threaded scheduler:
+// the watermark reaches the probe while the source waits.
+TEST(SchedulerRuntimeAdapter, WatermarkReachesItsConsumerWhileTheSourceWaits) {
+    std::atomic<int> destroyCount = 0;
+    auto stream = std::make_shared<TWaitingStream>();
+    auto sourceCode = std::make_shared<TSourceCode>([&destroyCount](void* raw, TRowSet& rowSet) {
+        auto& waiting = *static_cast<TWaitingStream*>(raw);
+        if (waiting.Calls++ == 0) {
+            rowSet = MakeRowSet(1, &destroyCount);
+            waiting.Watermark = 10;
+            return ETaskResult::OK;
+        }
+        return waiting.Release.load(std::memory_order_acquire) ? ETaskResult::FINISHED : ETaskResult::WAITING;
+    });
+    sourceCode->Watermark = [](void* raw) {
+        return static_cast<TWaitingStream*>(raw)->Watermark;
+    };
+
+    TTaskGraph graph;
+    auto sourceToUnary = std::make_unique<TOneToOneConnection>(1);
+    auto unaryToProbe = std::make_unique<TOneToOneConnection>(1);
+    auto* first = sourceToUnary.get();
+    auto* second = unaryToProbe.get();
+    std::atomic<uint64_t> seen = 0;
+    auto& source = graph.AddOwnedNode(std::make_unique<TSourceTask>(sourceCode, stream, TOutputPort{.Connection = first}));
+    auto& unary = graph.AddOwnedNode(std::make_unique<TUnaryTask>(
+        std::make_shared<TUnaryCode>([](void*, TRowSet&) {}), nullptr,
+        TInputPort{.Connection = first}, TOutputPort{.Connection = second}));
+    auto& probe = graph.AddOwnedNode(std::make_unique<TWatermarkProbe>(TInputPort{.Connection = second}, seen));
+    graph.AddOwnedEdge(source, unary, std::move(sourceToUnary));
+    graph.AddOwnedEdge(unary, probe, std::move(unaryToProbe));
+    const auto sealed = Unwrap(graph.Seal());
+
+    TThreadedScheduler scheduler(sealed, TestWorkerPool(), 2);
+    TSchedulerChannel channel(scheduler);
+    std::atomic<bool> stalled = false;
+    std::thread waker([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!seen.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (!seen.load(std::memory_order_acquire)) {
+            // Ends the source, and with it the run.
+            stalled = true;
+            stream->Release.store(true, std::memory_order_release);
+            channel.Notify(&source);
+        }
+    });
+    const auto run = scheduler.Run();
+    waker.join();
+    ASSERT_TRUE(Succeeded(run));
+    EXPECT_FALSE(stalled.load()) << "w10 sat in the unary->probe lane for 3 s while the source waited";
+    EXPECT_EQ(seen.load(), 10u);
+}
+
 struct TPipeline {
     std::unique_ptr<TTaskGraph> Graph;
     std::shared_ptr<TSourceState> SourceState;
@@ -1768,6 +1883,47 @@ TEST(SchedulerRuntimeAdapter, HashShuffleSendsAWatermarkOncePerLane) {
     EXPECT_EQ(LaneItems(left), (std::vector<std::string>{"r1", "r1", "w40", "r1"}));
     EXPECT_EQ(LaneItems(right), (std::vector<std::string>{"r1", "w40", "r1"}));
     EXPECT_EQ(destroyCount.load(), 2);
+}
+
+// A watermark as the first item: the shuffle has nothing open yet, and the rows after it
+// follow it.
+TEST(SchedulerRuntimeAdapter, HashShuffleSendsAWatermarkBeforeItsFirstBatch) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(4);
+    TOneToOneConnection left(8);
+    TOneToOneConnection right(8);
+    ASSERT_TRUE(input.PushWatermark(0, 7));
+    ASSERT_TRUE(input.Push(0, MakeInt64RowSet({0, 1}, &destroyCount)));
+    input.Finish(0);
+
+    const std::vector<TValueLayout> layouts = {{.Width = 8}};
+    auto code = std::make_shared<THashShuffleCode>(
+        [](TRowSet* batch, uint64_t* hashes) {
+            auto* values = reinterpret_cast<int64_t*>(batch->Columns[0].Data);
+            for (int64_t row = 0; row < batch->RowCount; ++row) {
+                hashes[row] = static_cast<uint64_t>(values[row]);
+            }
+            return true;
+        },
+        layouts,
+        16,
+        64,
+        1024 * 1024);
+    THashShuffleTask task(
+        code,
+        TInputPort{.Connection = &input},
+        {TOutputPort{.Connection = &left}, TOutputPort{.Connection = &right}});
+    EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    EXPECT_EQ(LaneItems(left), (std::vector<std::string>{"w7"}));
+    EXPECT_EQ(LaneItems(right), (std::vector<std::string>{"w7"}));
+    auto result = ETaskResult::OK;
+    for (int step = 0; step < 20 && result != ETaskResult::FINISHED; ++step) {
+        result = task.Execute();
+    }
+    ASSERT_EQ(result, ETaskResult::FINISHED);
+    EXPECT_EQ(LaneItems(left), (std::vector<std::string>{"r1"}));
+    EXPECT_EQ(LaneItems(right), (std::vector<std::string>{"r1"}));
+    EXPECT_EQ(destroyCount.load(), 1);
 }
 
 // Stands in for the hash kernel over one i64 column: the hash is the value,
@@ -3975,6 +4131,18 @@ TEST(SchedulerRuntimeAdapter, CtePlaceholdersBindTheirPortsInTurn) {
     EXPECT_FALSE(source.RebindPort({.Kind = EPortKind::Output, .To = &lanes}));
     ExpectRebinds(sink, EPortKind::Input, lanes, 1);
     ExpectRebinds(source, EPortKind::Output, lanes, 1);
+}
+
+// A watermark follows the batch before it, also when the output first refuses it.
+TEST_F(RuntimeFilterTask, PassesAWatermarkInOrder) {
+    Push({11, 22}, {});
+    EXPECT_EQ(Task_->Execute(), ETaskResult::OK);
+    ASSERT_TRUE(Input_.PushWatermark(0, 7));
+    EXPECT_EQ(Task_->Execute(), ETaskResult::BLOCKED_OUTPUT);
+    EXPECT_EQ(LaneItems(Output_), (std::vector<std::string>{"r2"}));
+    EXPECT_EQ(Task_->Execute(), ETaskResult::OK);
+    EXPECT_EQ(LaneItems(Output_), (std::vector<std::string>{"w7"}));
+    EXPECT_EQ(Task_->Execute(), ETaskResult::NEED_DATA);
 }
 
 TEST_F(RuntimeFilterTask, SparseSelectionProbesOnlySelectedRows) {

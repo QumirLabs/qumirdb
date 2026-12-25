@@ -1,6 +1,7 @@
 #pragma once
 
 #include <qdb/scheduler/connection.h>
+#include <qdb/scheduler/task.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -35,13 +36,14 @@ struct TOutputPort {
     void Finish() const;
 };
 
-// A watermark a task passes on. It goes out before the task reads on, so it never
-// overtakes a row set; a later one replaces it.
+// A watermark a task passes on. A run that holds one only pushes it, before the task
+// reads on, so it never overtakes a row set. The run then answers OK, which wakes the
+// consumer; NEED_DATA would not.
 struct TPendingWatermark {
     std::optional<uint64_t> Time;
 
-    // Pushes it, if any; false while the output is full.
-    bool Push(const TOutputPort& output);
+    // OK once pushed; BLOCKED_OUTPUT while the output is full, and it stays pending.
+    ETaskResult Push(const TOutputPort& output);
 };
 
 enum class EPortKind { Input, Output };

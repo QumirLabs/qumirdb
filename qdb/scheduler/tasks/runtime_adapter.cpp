@@ -649,8 +649,8 @@ ETaskResult TRuntimeFilterTask::Execute() {
         return ETaskResult::NEED_DATA;
     }
 
-    if (!Watermark_.Push(Output_)) {
-        return ETaskResult::BLOCKED_OUTPUT;
+    if (Watermark_.Time) {
+        return Watermark_.Push(Output_);
     }
     if (!HasInput_ && !InputFinished_) {
         uint64_t watermark = 0;
@@ -659,7 +659,7 @@ ETaskResult TRuntimeFilterTask::Execute() {
             HasInput_ = true;
         } else if (fetch == EFetchResult::WATERMARK) {
             Watermark_.Time = watermark;
-            return Watermark_.Push(Output_) ? ETaskResult::OK : ETaskResult::BLOCKED_OUTPUT;
+            return Watermark_.Push(Output_);
         } else if (fetch == EFetchResult::FINISHED) {
             InputFinished_ = true;
         } else {
@@ -893,8 +893,8 @@ ETaskResult TUnaryTask::Execute() {
     if (OutputFinished_) {
         return ETaskResult::FINISHED;
     }
-    if (!Watermark_.Push(Output_)) {
-        return ETaskResult::BLOCKED_OUTPUT;
+    if (Watermark_.Time) {
+        return Watermark_.Push(Output_);
     }
 
     if (!HasInput_ && !InputFinished_) {
@@ -904,7 +904,7 @@ ETaskResult TUnaryTask::Execute() {
             HasInput_ = true;
         } else if (fetch == EFetchResult::WATERMARK) {
             Watermark_.Time = watermark;
-            return Watermark_.Push(Output_) ? ETaskResult::OK : ETaskResult::BLOCKED_OUTPUT;
+            return Watermark_.Push(Output_);
         } else if (fetch == EFetchResult::FINISHED) {
             InputFinished_ = true;
         } else {

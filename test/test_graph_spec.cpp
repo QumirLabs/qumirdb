@@ -893,7 +893,7 @@ struct TForeignConnection : IConnection {
     void Finish(size_t) override
     {}
 
-    EFetchResult Fetch(size_t, TRowSet&, uint64_t&) override
+    EFetchResult Fetch(size_t, TRowSet&, uint64_t*) override
     {
         return EFetchResult::NO_DATA;
     }

@@ -307,6 +307,16 @@ TEST(SchedulerConnection, GatherLeavesAFinishedLaneOutOfTheMinimum) {
     EXPECT_EQ(conn.Fetch(0, out), EFetchResult::FINISHED);
 }
 
+// Also a watermark that does not raise the minimum, which a reader that takes them would
+// not see.
+TEST(SchedulerConnection, GatherPlainFetchThrowsOnAnyWatermark) {
+    TGatherConnection conn(4);
+    conn.Resize(2, 1);
+    ASSERT_TRUE(conn.PushWatermark(0, 10));
+    TRowSet out{};
+    EXPECT_THROW(conn.Fetch(0, out), std::logic_error);
+}
+
 TEST(SchedulerConnection, GatherThrowsOnALaneWatermarkThatGoesDown) {
     TGatherConnection conn(4);
     conn.Resize(2, 1);

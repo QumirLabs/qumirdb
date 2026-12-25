@@ -77,9 +77,10 @@ public:
     virtual bool PushWatermark(size_t srcId, uint64_t time) = 0;
     virtual void Finish(size_t srcId) = 0;
 
-    // OK with a row set, WATERMARK with the time of a watermark, NO_DATA or FINISHED.
-    virtual EFetchResult Fetch(size_t dstId, TRowSet& rowSet, uint64_t& watermark) = 0;
-    // For a reader that takes no watermark: one on its lane is a bug (std::logic_error).
+    // OK with a row set, WATERMARK with the time of a watermark in `watermark`, NO_DATA or
+    // FINISHED. Null `watermark`: the reader takes none, and any watermark on its lane is a
+    // bug (std::logic_error), one a gather would absorb included.
+    virtual EFetchResult Fetch(size_t dstId, TRowSet& rowSet, uint64_t* watermark) = 0;
     EFetchResult Fetch(size_t dstId, TRowSet& rowSet);
     // Whether the lane from producer `srcId` to consumer `dstId` holds a rowset
     // or has finished. Read by the producer after its run: a lane its consumer

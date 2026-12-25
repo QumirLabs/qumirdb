@@ -37,7 +37,7 @@ inline std::vector<std::string> LaneItems(NScheduler::IConnection& connection, s
     TRowSet rowSet{};
     uint64_t watermark = 0;
     for (;;) {
-        const auto result = connection.Fetch(lane, rowSet, watermark);
+        const auto result = connection.Fetch(lane, rowSet, &watermark);
         if (result == NScheduler::EFetchResult::OK) {
             items.push_back("r" + std::to_string(rowSet.RowCount));
             Release(&rowSet);

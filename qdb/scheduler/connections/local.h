@@ -22,11 +22,12 @@ protected:
     bool LanePush(TConnectionLane& lane, TRowSet& rowSet) const;
     bool LanePush(TConnectionLane& lane, TSlot slot) const;
     bool LaneReadable(const TConnectionLane& lane) const;
-    // The lane's next item, or NO_DATA. A watermark below the lane's last one is a bug.
-    EFetchResult LanePop(TConnectionLane& lane, TRowSet& rowSet, uint64_t& watermark) const;
+    // The lane's next item, or NO_DATA. A watermark below the lane's last one is a bug, and
+    // so is any for a reader that takes none (null `watermark`).
+    EFetchResult LanePop(TConnectionLane& lane, TRowSet& rowSet, uint64_t* watermark) const;
     // LanePop, and FINISHED once `finished` is set and the lane is empty.
     EFetchResult LaneFetch(TConnectionLane& lane, const std::atomic<bool>& finished,
-        TRowSet& rowSet, uint64_t& watermark) const;
+        TRowSet& rowSet, uint64_t* watermark) const;
 };
 
 class TOneToOneConnection : public TLocalConnection {
@@ -45,7 +46,7 @@ public:
     void Finish(size_t srcId) override;
 
     using IConnection::Fetch;
-    EFetchResult Fetch(size_t dstId, TRowSet& rowSet, uint64_t& watermark) override;
+    EFetchResult Fetch(size_t dstId, TRowSet& rowSet, uint64_t* watermark) override;
     bool Readable(size_t srcId, size_t dstId) const override;
 
     size_t Capacity() const;
@@ -74,7 +75,7 @@ public:
     void Finish(size_t srcId) override;
 
     using IConnection::Fetch;
-    EFetchResult Fetch(size_t dstId, TRowSet& rowSet, uint64_t& watermark) override;
+    EFetchResult Fetch(size_t dstId, TRowSet& rowSet, uint64_t* watermark) override;
     bool Readable(size_t srcId, size_t dstId) const override;
 
     size_t Capacity() const;
@@ -82,7 +83,7 @@ public:
 private:
     // The next row set of any lane from the one after the last, or a watermark that
     // raises the minimum; the others are absorbed.
-    EFetchResult PopAny(TRowSet& rowSet, uint64_t& watermark);
+    EFetchResult PopAny(TRowSet& rowSet, uint64_t* watermark);
     // Whether the minimum watermark of the lanes not drained rose since the last sent.
     bool RaiseWatermark(uint64_t& watermark);
 
@@ -115,7 +116,7 @@ public:
     void Finish(size_t srcId) override;
 
     using IConnection::Fetch;
-    EFetchResult Fetch(size_t dstId, TRowSet& rowSet, uint64_t& watermark) override;
+    EFetchResult Fetch(size_t dstId, TRowSet& rowSet, uint64_t* watermark) override;
     bool Readable(size_t srcId, size_t dstId) const override;
     void Close(size_t dstId) override;
 

@@ -79,7 +79,7 @@ bool TLocalConnection::LanePush(TConnectionLane& lane, TSlot slot) const {
     return false;
 }
 
-EFetchResult TLocalConnection::LanePop(TConnectionLane& lane, TRowSet& rowSet, uint64_t& watermark) const {
+EFetchResult TLocalConnection::LanePop(TConnectionLane& lane, TRowSet& rowSet, uint64_t* watermark) const {
     TSlot slot;
     if (!lane.Queue.TryPop(slot)) {
         return EFetchResult::NO_DATA;
@@ -89,17 +89,21 @@ EFetchResult TLocalConnection::LanePop(TConnectionLane& lane, TRowSet& rowSet, u
         rowSet = slot.RowSet;
         return EFetchResult::OK;
     }
+    if (!watermark) {
+        throw std::logic_error(std::format("connection {}: a watermark reached a reader that takes none",
+            DebugName()));
+    }
     if (slot.Watermark.Time < lane.Watermark) {
         throw std::logic_error(std::format("connection {}: a lane's watermark went down from {} to {}",
             DebugName(), lane.Watermark, slot.Watermark.Time));
     }
     lane.Watermark = slot.Watermark.Time;
-    watermark = lane.Watermark;
+    *watermark = lane.Watermark;
     return EFetchResult::WATERMARK;
 }
 
 EFetchResult TLocalConnection::LaneFetch(TConnectionLane& lane, const std::atomic<bool>& finished,
-    TRowSet& rowSet, uint64_t& watermark) const
+    TRowSet& rowSet, uint64_t* watermark) const
 {
     auto result = LanePop(lane, rowSet, watermark);
     if (result != EFetchResult::NO_DATA) {
@@ -174,7 +178,7 @@ void TOneToOneConnection::Finish(size_t srcId) {
     }
 }
 
-EFetchResult TOneToOneConnection::Fetch(size_t dstId, TRowSet& rowSet, uint64_t& watermark) {
+EFetchResult TOneToOneConnection::Fetch(size_t dstId, TRowSet& rowSet, uint64_t* watermark) {
     assert(dstId < Size_);
     auto& lane = *Lanes_[dstId];
     return LaneFetch(lane, lane.Finished, rowSet, watermark);
@@ -246,7 +250,7 @@ void TGatherConnection::Finish(size_t srcId) {
     }
 }
 
-EFetchResult TGatherConnection::Fetch(size_t dstId, TRowSet& rowSet, uint64_t& watermark) {
+EFetchResult TGatherConnection::Fetch(size_t dstId, TRowSet& rowSet, uint64_t* watermark) {
     assert(dstId == 0);
     if (Size_ == 0) {
         return EFetchResult::FINISHED;
@@ -259,7 +263,7 @@ EFetchResult TGatherConnection::Fetch(size_t dstId, TRowSet& rowSet, uint64_t& w
 
     if (FinishedCount_.load(std::memory_order_acquire) != Size_) {
         // A lane that has drained since leaves the minimum.
-        if (HighestWatermark_ > SentWatermark_ && RaiseWatermark(watermark)) {
+        if (watermark && HighestWatermark_ > SentWatermark_ && RaiseWatermark(*watermark)) {
             return EFetchResult::WATERMARK;
         }
         CountEmptyFetch();
@@ -273,15 +277,15 @@ EFetchResult TGatherConnection::Fetch(size_t dstId, TRowSet& rowSet, uint64_t& w
     return EFetchResult::FINISHED;
 }
 
-EFetchResult TGatherConnection::PopAny(TRowSet& rowSet, uint64_t& watermark) {
+EFetchResult TGatherConnection::PopAny(TRowSet& rowSet, uint64_t* watermark) {
     const auto from = (FetchId_ + 1) % Size_;
     FetchId_ = from;
     for (size_t i = 0; i < Size_; ++i) {
         auto& lane = *Lanes_[(from + i) % Size_];
         auto result = LanePop(lane, rowSet, watermark);
         while (result == EFetchResult::WATERMARK) {
-            HighestWatermark_ = std::max(HighestWatermark_, watermark);
-            if (RaiseWatermark(watermark)) {
+            HighestWatermark_ = std::max(HighestWatermark_, *watermark);
+            if (RaiseWatermark(*watermark)) {
                 return EFetchResult::WATERMARK;
             }
             result = LanePop(lane, rowSet, watermark);
@@ -434,7 +438,7 @@ void TBroadcastConnection::Finish(size_t srcId) {
     }
 }
 
-EFetchResult TBroadcastConnection::Fetch(size_t dstId, TRowSet& rowSet, uint64_t& watermark) {
+EFetchResult TBroadcastConnection::Fetch(size_t dstId, TRowSet& rowSet, uint64_t* watermark) {
     assert(dstId < Lanes_.size());
     return LaneFetch(*Lanes_[dstId], Finished_, rowSet, watermark);
 }
