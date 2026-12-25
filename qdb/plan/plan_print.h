@@ -5,6 +5,8 @@
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/sort.h>
 
+#include <qdb/scheduler/settings/settings.h>
+
 #include <qumir/parser/ast.h>
 
 #include <iosfwd>
@@ -16,17 +18,25 @@
 namespace NQdb {
 
 std::string ExprLine(const NQumir::NAst::TExprPtr& expr);
-std::string JoinPlanLabel(const TJoinOperator& join);
+// A join line names its build side only when `joinTable` is given: the side
+// depends on the table the engine runs.
+std::string JoinPlanLabel(
+    const TJoinOperator& join,
+    std::optional<NScheduler::EJoinTableKind> joinTable = std::nullopt);
 std::string AggregatePlanLabel(const TAggregateOperator& aggregate);
 std::string SortPlanLabel(
     std::string_view kind,
     const std::vector<TSortKey>& keys,
     std::optional<int64_t> limit = std::nullopt);
-std::string PlanLabel(const TOperatorPtr& op);
+std::string PlanLabel(
+    const TOperatorPtr& op,
+    std::optional<NScheduler::EJoinTableKind> joinTable = std::nullopt);
 
 struct TPlanPrintOptions {
     // The row and cost estimates of each operator, as EXPLAIN prints them.
     bool Estimates = true;
+    // The join table of the engine; set, join lines print their build side.
+    std::optional<NScheduler::EJoinTableKind> JoinTable;
 };
 
 void PrintPlanTree(

@@ -414,8 +414,24 @@ TEST(StreamPlan, ExplainShowsTheBuildSide) {
         ASSERT_TRUE(maybeJoin) << sql;
         auto join = maybeJoin.Cast();
         const std::string side = Reads(join->Left(), s) ? " build=right" : " build=left";
-        EXPECT_NE(PlanLabel(join).find(side), std::string::npos) << sql << ": " << PlanLabel(join);
+        EXPECT_NE(PlanLabel(join, NScheduler::EJoinTableKind::Row).find(side), std::string::npos) << sql;
     }
+}
+
+// The side follows the engine's join table: a LEFT join with a residual builds
+// the smaller input on the row table and the preserved one on the symmetric one.
+TEST(StreamPlan, ExplainBuildSideFollowsTheJoinTable) {
+    NQdb::TNdvMockSource t({"k", "v"}, {}, 100000000, {1000, 10});
+    NQdb::TNdvMockSource u({"k", "w"}, {}, 1000, {1000, 10});
+    std::map<std::string, ITable*> tables = {{"t", &t}, {"u", &u}};
+
+    auto plan = OptimizedPlan("SELECT t.v FROM t LEFT JOIN u ON t.k = u.k AND t.v < u.w", tables);
+    ASSERT_NE(plan, nullptr);
+    auto join = Find<TJoinOperator>(plan);
+    ASSERT_TRUE(join);
+    EXPECT_NE(PlanLabel(join.Cast(), NScheduler::EJoinTableKind::Row).find(" build=right"), std::string::npos);
+    EXPECT_NE(PlanLabel(join.Cast(), NScheduler::EJoinTableKind::Symmetric).find(" build=left"), std::string::npos);
+    EXPECT_EQ(PlanLabel(join.Cast()).find(" build="), std::string::npos);
 }
 
 TEST(StreamPlan, OuterJoinPreservesTheStream) {

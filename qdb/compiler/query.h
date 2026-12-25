@@ -3,6 +3,7 @@
 #include <qdb/catalog/external_module.h>
 #include <qdb/plan/build.h>
 #include <qdb/plan/pipeline.h>
+#include <qdb/scheduler/settings/settings.h>
 
 #include <iosfwd>
 #include <optional>
@@ -61,7 +62,12 @@ private:
     TPlanPassOptions Options_;
 };
 
-void Explain(std::ostream& output, const TOperatorPtr& plan, EExplainMode mode);
+// The text form prints each join's build side when `joinTable` is given.
+void Explain(
+    std::ostream& output,
+    const TOperatorPtr& plan,
+    EExplainMode mode,
+    std::optional<NScheduler::EJoinTableKind> joinTable = std::nullopt);
 
 } // namespace NCompiler
 } // namespace NQdb

@@ -28,7 +28,10 @@ std::string ExprLine(const NQumir::NAst::TExprPtr& expr) {
         NQumir::NAst::NCore::TPrintOptions{.Pretty = false, .ShortNamedTypes = PlanNamedTypes()});
 }
 
-std::string JoinPlanLabel(const TJoinOperator& join) {
+std::string JoinPlanLabel(
+    const TJoinOperator& join,
+    std::optional<NScheduler::EJoinTableKind> joinTable)
+{
     std::string label = "join " + std::string(JoinTypeName(join.JoinType()));
     const auto& keys = join.Keys();
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -37,9 +40,10 @@ std::string JoinPlanLabel(const TJoinOperator& join) {
     }
     if (!keys.empty()) {
         label += "]";
-        // The decision lowering takes; EXPLAIN knows no settings, so the default table.
-        label += " build=" + std::string(JoinBuildSideName(
-            ChooseJoinBuildSide(join, NScheduler::TJoinSettings{}.Table)));
+        // The decision lowering takes; no mark join kernel exists to build.
+        if (joinTable && join.JoinType() != EJoinType::LeftMark) {
+            label += " build=" + std::string(JoinBuildSideName(ChooseJoinBuildSide(join, *joinTable)));
+        }
     }
     if (const auto& runtimeFilter = join.RuntimeFilter()) {
         label += " emit-filter " + std::to_string(runtimeFilter->Id) + " from "
@@ -160,7 +164,7 @@ std::string WindowPlanLabel(const TWindowOperator& window) {
     return label;
 }
 
-std::string PlanLabel(const TOperatorPtr& op) {
+std::string PlanLabel(const TOperatorPtr& op, std::optional<NScheduler::EJoinTableKind> joinTable) {
     if (auto source = TMaybeOp<TSourceOperator>(op)) {
         auto src = source.Cast();
         std::string label = "source " + src->SourcePath();
@@ -187,7 +191,7 @@ std::string PlanLabel(const TOperatorPtr& op) {
         return AggregatePlanLabel(*aggregate.Cast());
     }
     if (auto join = TMaybeOp<TJoinOperator>(op)) {
-        return JoinPlanLabel(*join.Cast());
+        return JoinPlanLabel(*join.Cast(), joinTable);
     }
     if (auto sort = TMaybeOp<TSortOperator>(op)) {
         return SortPlanLabel("sort", sort.Cast()->Keys());
@@ -224,7 +228,7 @@ void PrintPlanTree(
     if (!isRoot) {
         out << (isLast ? "└─ " : "├─ ");
     }
-    out << PlanLabel(op);
+    out << PlanLabel(op, options.JoinTable);
     for (const auto& use : op->RuntimeFilterUses) {
         out << " use-filter " << use.Id << " keys=[";
         for (size_t i = 0; i < use.ProbeKeys.size(); ++i) {
