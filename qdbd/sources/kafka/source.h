@@ -34,8 +34,8 @@ std::vector<TKafkaColumn> KafkaColumns(const std::vector<std::pair<std::string, 
 // The schema of `columns`, whose names it views.
 TSchema KafkaSchema(NQumir::NAst::TTypeFactory& types, const std::vector<TKafkaColumn>& columns);
 
-// Opens the inbox of a partition for a scan.
-using TKafkaAttach = std::function<std::shared_ptr<TKafkaInbox>(int32_t partition)>;
+// Opens the inbox of a partition for a scan, which `wake` wakes.
+using TKafkaAttach = std::function<std::shared_ptr<TKafkaInbox>(int32_t partition, TSourceWake wake)>;
 
 // Decodes the values of its `partitions`, one after another, with `codec` into batches of the
 // `restrictedColumns` of `columns` (nullopt: all of them), in table order. It attaches each
@@ -49,7 +49,6 @@ public:
         std::shared_ptr<const TRawCodec> codec,
         std::optional<std::vector<int32_t>> partitions,
         TKafkaAttach attach);
-    ~TKafkaSource() override;
 
     TSchema Schema(NQumir::NAst::TTypeFactory& types) const override;
     const TStatsPtr Stats() const override;

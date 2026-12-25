@@ -114,12 +114,11 @@ std::string LoadError(std::string_view text) {
 }
 
 // A source of the rows of `schema` from the inboxes of `partitions`, with the columns and the codec
-// a table of that schema gives its scans; a wake counts in `wakes`.
+// a table of that schema gives its scans.
 std::unique_ptr<ISource> MakeSource(
     std::string_view schema,
     std::vector<std::shared_ptr<TKafkaInbox>> partitions,
-    std::optional<std::unordered_set<std::string>> restrictedColumns = std::nullopt,
-    std::shared_ptr<int> wakes = std::make_shared<int>())
+    std::optional<std::unordered_set<std::string>> restrictedColumns = std::nullopt)
 {
     const auto& fields = NQumir::NAst::TMaybeType<NQumir::NAst::TStructType>(
         ParseTypeText(TestTypes(), schema)).Cast()->Fields;
@@ -135,17 +134,18 @@ std::unique_ptr<ISource> MakeSource(
         restrictedColumns,
         std::make_shared<const TRawCodec>(std::move(*codec)),
         std::move(ids),
-        [partitions](int32_t partition) {
+        [partitions](int32_t partition, TSourceWake) {
             return partitions.at(static_cast<size_t>(partition));
         });
-    source->BindWake([wakes] {
-        ++*wakes;
-    });
+    source->BindWake([] {});
     return source;
 }
 
-std::shared_ptr<TKafkaInbox> MakeInbox() {
-    return std::make_shared<TKafkaInbox>(TKafkaReader::DefaultInboxBytes, [] {});
+// An inbox whose wakes count in `wakes`.
+std::shared_ptr<TKafkaInbox> MakeInbox(std::shared_ptr<int> wakes = std::make_shared<int>()) {
+    return std::make_shared<TKafkaInbox>(TKafkaReader::DefaultInboxBytes, [wakes] {
+        ++*wakes;
+    }, [] {});
 }
 
 // Keeps the rows whose user, column 1, is 7; notes whether another column was decoded before it.
@@ -257,8 +257,8 @@ TEST(KafkaTable, RefusesAnUnknownCodec) {
 
 TEST(KafkaSource, DecodesSeveralRowsPerMessage) {
     auto inbox = MakeInbox();
-    inbox->Push(Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}}));
-    inbox->Push(Pack({{3, 9, 0.125, 20002}}));
+    inbox->Push({Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}})});
+    inbox->Push({Pack({{3, 9, 0.125, 20002}})});
     inbox->Finish();
     auto source = MakeSource(EventsSchema, {inbox});
 
@@ -283,7 +283,7 @@ TEST(KafkaSource, DecodesNarrowColumns) {
     std::string value;
     Append(value, int8_t{-3}, uint16_t{65000}, 2.5f, uint64_t{1} << 63);
     Append(value, int8_t{127}, uint16_t{1}, -0.75f, uint64_t{5});
-    inbox->Push(value);
+    inbox->Push({value});
     auto source = MakeSource("<struct (a i8) (b u16) (c f32) (d u64)>", {inbox});
 
     TRowSet rows;
@@ -302,16 +302,16 @@ TEST(KafkaSource, DecodesNarrowColumns) {
 
 TEST(KafkaSource, SkipsEmptyValues) {
     auto inbox = MakeInbox();
-    inbox->Push("");
-    inbox->Push(Pack({{1, 7, 1.5, 20000}}));
-    inbox->Push("");
+    inbox->Push({""});
+    inbox->Push({Pack({{1, 7, 1.5, 20000}})});
+    inbox->Push({""});
     auto source = MakeSource(EventsSchema, {inbox});
     TRowSet rows;
     ASSERT_TRUE(source->Next(rows));
     EXPECT_EQ(rows.RowCount, 1);
     Release(&rows);
 
-    inbox->Push("");
+    inbox->Push({""});
     inbox->Finish();
     EXPECT_FALSE(source->Next(rows));
     EXPECT_FALSE(source->Waiting());
@@ -319,7 +319,7 @@ TEST(KafkaSource, SkipsEmptyValues) {
 
 TEST(KafkaSource, RefusesAValueOfPartialRows) {
     auto inbox = MakeInbox();
-    inbox->Push(Pack({{1, 7, 1.5, 20000}}) + "x");
+    inbox->Push({Pack({{1, 7, 1.5, 20000}}) + "x"});
     auto source = MakeSource(EventsSchema, {inbox});
     TRowSet rows;
     try {
@@ -333,7 +333,7 @@ TEST(KafkaSource, RefusesAValueOfPartialRows) {
 
 TEST(KafkaSource, ReadsTheRestrictedColumns) {
     auto inbox = MakeInbox();
-    inbox->Push(Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}}));
+    inbox->Push({Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}})});
     auto source = MakeSource(EventsSchema, {inbox}, std::unordered_set<std::string>{"amount", "ts"});
 
     const auto schema = source->Schema(TestTypes());
@@ -355,7 +355,7 @@ TEST(KafkaSource, FiltersBeforeItDecodesTheOtherColumns) {
     auto source = MakeSource(EventsSchema, {inbox});
     TUserFilter filter;
 
-    inbox->Push(Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}, {3, 7, 4.0, 20002}}));
+    inbox->Push({Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}, {3, 7, 4.0, 20002}})});
     TRowSet rows;
     ASSERT_TRUE(source->NextFiltered(rows, filter));
     ASSERT_EQ(rows.RowCount, 3);
@@ -366,7 +366,7 @@ TEST(KafkaSource, FiltersBeforeItDecodesTheOtherColumns) {
     Release(&rows);
 
     // A batch the filter drops whole comes back empty.
-    inbox->Push(Pack({{4, 8, 1.0, 20003}}));
+    inbox->Push({Pack({{4, 8, 1.0, 20003}})});
     inbox->Finish();
     ASSERT_TRUE(source->NextFiltered(rows, filter));
     EXPECT_EQ(rows.RowCount, 0);
@@ -376,16 +376,16 @@ TEST(KafkaSource, FiltersBeforeItDecodesTheOtherColumns) {
 
 // An empty inbox makes the scan wait; the next value wakes it once.
 TEST(KafkaSource, WaitsForAnEmptyInbox) {
-    auto inbox = MakeInbox();
     auto wakes = std::make_shared<int>();
-    auto source = MakeSource(EventsSchema, {inbox}, std::nullopt, wakes);
+    auto inbox = MakeInbox(wakes);
+    auto source = MakeSource(EventsSchema, {inbox});
     TRowSet rows;
     EXPECT_FALSE(source->Next(rows));
     EXPECT_TRUE(source->Waiting());
     EXPECT_EQ(*wakes, 0);
 
-    inbox->Push(Pack({{1, 7, 1.5, 20000}}));
-    inbox->Push(Pack({{2, 7, 1.5, 20000}}));
+    inbox->Push({Pack({{1, 7, 1.5, 20000}})});
+    inbox->Push({Pack({{2, 7, 1.5, 20000}})});
     EXPECT_EQ(*wakes, 1);
     ASSERT_TRUE(source->Next(rows));
     EXPECT_EQ(rows.RowCount, 2);
@@ -402,8 +402,8 @@ TEST(KafkaSource, WaitsForAnEmptyInbox) {
 // The partitions of a lane are read one after another; a batch holds one of them.
 TEST(KafkaSource, KeepsPartitionsApart) {
     std::vector<std::shared_ptr<TKafkaInbox>> partitions{MakeInbox(), MakeInbox()};
-    partitions[0]->Push(Pack({{1, 7, 1.5, 20000}}));
-    partitions[1]->Push(Pack({{2, 8, 1.5, 20000}, {3, 8, 1.5, 20000}}));
+    partitions[0]->Push({Pack({{1, 7, 1.5, 20000}})});
+    partitions[1]->Push({Pack({{2, 8, 1.5, 20000}, {3, 8, 1.5, 20000}})});
     for (const auto& inbox : partitions) {
         inbox->Finish();
     }
@@ -464,6 +464,20 @@ public:
 
     void Flush() {
         ASSERT_EQ(rd_kafka_flush(Producer_, 10000), RD_KAFKA_RESP_ERR_NO_ERROR);
+    }
+
+    void DeleteTopic(const std::string& topic) {
+        ASSERT_EQ(rd_kafka_mock_topic_delete(Cluster_, topic.c_str()), RD_KAFKA_RESP_ERR_NO_ERROR);
+    }
+
+    // The next `count` requests with `apiKey` to each broker are answered after `delayMs`.
+    void Delay(int16_t apiKey, size_t count, int delayMs) {
+        for (int32_t broker = 1; broker <= 3; ++broker) {
+            for (size_t i = 0; i < count; ++i) {
+                ASSERT_EQ(rd_kafka_mock_broker_push_request_error_rtts(
+                    Cluster_, broker, apiKey, 1, RD_KAFKA_RESP_ERR_NO_ERROR, delayMs), RD_KAFKA_RESP_ERR_NO_ERROR);
+            }
+        }
     }
 
     // The requests with `apiKey` since the cluster began to track them.
@@ -761,10 +775,7 @@ TEST_F(KafkaQuery, NamesAMissingTopic) {
 // actor drops the read and never fetches.
 TEST_F(KafkaQuery, CancelDropsTheRead) {
     rd_kafka_mock_start_request_tracking(Kafka.Cluster());
-    for (int32_t broker = 1; broker <= 3; ++broker) {
-        ASSERT_EQ(rd_kafka_mock_broker_push_request_error_rtts(
-            Kafka.Cluster(), broker, ListOffsetsRequest, 1, RD_KAFKA_RESP_ERR_NO_ERROR, 2000), RD_KAFKA_RESP_ERR_NO_ERROR);
-    }
+    Kafka.Delay(ListOffsetsRequest, 1, 2000);
     std::optional<std::pair<TActorId, std::future<TExecuteQueryResponse>>> sent;
     // Retried until the node's scheduler knows the node.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -782,6 +793,68 @@ TEST_F(KafkaQuery, CancelDropsTheRead) {
     // Past the delayed end offsets.
     std::this_thread::sleep_for(std::chrono::milliseconds(2500));
     EXPECT_EQ(Kafka.Requests(FetchRequest), 0u);
+}
+
+// Two queries read the same partitions at once, each with a consumer of its own; each gets
+// every row once.
+TEST_F(KafkaQuery, ConcurrentQueriesReadEveryRowOnce) {
+    // After one query the node's scheduler knows the node.
+    ASSERT_TRUE(Node.Run("SELECT ts FROM events"));
+    rd_kafka_mock_start_request_tracking(Kafka.Cluster());
+    // The reads of both queries wait for their end offsets, so they overlap.
+    Kafka.Delay(ListOffsetsRequest, 6, 2000);
+    auto first = Node.Send("SELECT ts FROM events");
+    auto second = Node.Send("SELECT ts FROM events");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (Kafka.Requests(ListOffsetsRequest) < 6 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(Kafka.Requests(ListOffsetsRequest), 6u);
+    // Both read every partition now.
+    ASSERT_NE(first.second.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+    ASSERT_NE(second.second.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+    std::vector<std::string> expected;
+    for (const auto& row : Rows) {
+        expected.push_back(std::to_string(row.Ts));
+    }
+    for (auto* sent : {&first, &second}) {
+        ASSERT_EQ(sent->second.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+        const auto response = sent->second.get();
+        ASSERT_TRUE(response.Response) << response.Response.error().what();
+        EXPECT_EQ(SortedRows(*response.Response), Sorted(expected));
+    }
+    Node.AwaitGraphs();
+}
+
+// A topic deleted during a read fails the query, naming the topic.
+TEST(KafkaErrors, FailsTheReadOfADeletedTopic) {
+    TMockKafka kafka;
+    kafka.CreateTopic("events", 1);
+    for (int64_t message = 0; message < 3000; ++message) {
+        const std::array rows{MakeRow(message)};
+        kafka.Produce("events", 0, Value(rows));
+    }
+    kafka.Flush();
+    TKafkaNode node(128);
+    node.AddKafkaTable("events", kafka.Brokers(), "events");
+    rd_kafka_mock_start_request_tracking(kafka.Cluster());
+    std::optional<std::pair<TActorId, std::future<TExecuteQueryResponse>>> sent;
+    // Retried until the node's scheduler knows the node; the topic goes once the read fetches.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (kafka.Requests(FetchRequest) == 0 && std::chrono::steady_clock::now() < deadline) {
+        if (!sent || sent->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            sent = node.Send("SELECT ts FROM events");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_GT(kafka.Requests(FetchRequest), 0u);
+    kafka.DeleteTopic("events");
+    ASSERT_EQ(sent->second.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    const auto response = sent->second.get();
+    ASSERT_FALSE(response.Response);
+    EXPECT_NE(std::string(response.Response.error().what()).find("Kafka topic 'events' partition 0"), std::string::npos)
+        << response.Response.error().what();
+    node.AwaitGraphs();
 }
 
 // An inbox far smaller than the topic pauses the partition again and again; no message is lost

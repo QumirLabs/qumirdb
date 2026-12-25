@@ -64,12 +64,6 @@ TKafkaSource::TKafkaSource(
     }
 }
 
-TKafkaSource::~TKafkaSource() {
-    if (Inbox_) {
-        Inbox_->Close();
-    }
-}
-
 TSchema TKafkaSource::Schema(NQumir::NAst::TTypeFactory& types) const {
     return KafkaSchema(types, Columns_);
 }
@@ -92,6 +86,11 @@ bool TKafkaSource::Waiting() const {
 
 void TKafkaSource::BindWake(TSourceWake wake) {
     Wake_ = std::move(wake);
+    // Unbound once its graph stops: the read ends now, while the actors that feed it run.
+    if (!Wake_ && Inbox_) {
+        Inbox_->Close();
+        Inbox_.reset();
+    }
 }
 
 bool TKafkaSource::Read(TRowSet& rowSet, IScanFilter* filter) {
@@ -101,12 +100,15 @@ bool TKafkaSource::Read(TRowSet& rowSet, IScanFilter* filter) {
     Waiting_ = false;
     std::vector<std::string> values;
     size_t rows = 0;
+    if (!Wake_) {
+        throw std::logic_error(Path_ + ": a Kafka scan runs only where its task can wait");
+    }
     while (values.empty()) {
         if (!Inbox_) {
             if (NextPartition_ == Partitions_->size()) {
                 return false;
             }
-            Inbox_ = Attach_((*Partitions_)[NextPartition_++]);
+            Inbox_ = Attach_((*Partitions_)[NextPartition_++], Wake_);
         }
         while (rows < BatchRows) {
             auto value = Inbox_->Pop();
@@ -127,16 +129,15 @@ bool TKafkaSource::Read(TRowSet& rowSet, IScanFilter* filter) {
         if (!values.empty()) {
             break;
         }
-        if (Inbox_->Ended()) {
-            Inbox_.reset();
-            continue;
-        }
-        if (!Wake_) {
-            throw std::logic_error(Path_ + ": a Kafka scan runs only where its task can wait");
-        }
-        if (Inbox_->Wait(Wake_)) {
-            Waiting_ = true;
-            return false;
+        switch (Inbox_->Wait()) {
+            case TKafkaInbox::EWait::Ready:
+                break;
+            case TKafkaInbox::EWait::Ended:
+                Inbox_.reset();
+                break;
+            case TKafkaInbox::EWait::Waiting:
+                Waiting_ = true;
+                return false;
         }
     }
 

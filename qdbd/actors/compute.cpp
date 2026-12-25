@@ -35,11 +35,11 @@ template <class TState>
 using TStates = std::unordered_map<uint64_t, std::tuple<std::shared_ptr<TState>, NScheduler::TTaskNode*>>;
 
 // A stopped graph with its scheduler and remote states, which point into it and die first.
-// It outlives its actor, so it takes the actor's channel, which dies last: a scan's source may
-// wake it until the graph is gone. The CTE sink wake captures the actor, so nothing may call it
-// once the scheduler's workers are back in the pool.
+// It outlives its actor and shares the actor's channel with the scans' wakes, so the channel
+// dies last. The CTE sink wake captures the actor, so nothing may call it once the scheduler's
+// workers are back in the pool.
 struct TRetiredGraph {
-    std::unique_ptr<NScheduler::TActorNotificationChannel> ActorChannel;
+    std::shared_ptr<NScheduler::TActorNotificationChannel> ActorChannel;
     std::unique_ptr<NScheduler::TTaskGraph> OwnedGraph;
     std::unique_ptr<NScheduler::TThreadedScheduler> Scheduler;
     TStates<NScheduler::TRemoteSourceState> SourceStates;
@@ -210,6 +210,11 @@ struct TComputeActor : public IBehaviorActor {
     }
 
     void SendStatus(TActorContext::TPtr& ctx) {
+        // A task that threw stopped the graph, and only this check tells the query actor.
+        if (auto failure = Scheduler->Failure(); failure && !Failed) {
+            Fail(ctx, *failure);
+            return;
+        }
         ctx->Send<TComputeStatus>(QueryActorId, TComputeStatus{});
         ScheduleStatus(ctx);
     }
@@ -237,6 +242,11 @@ struct TComputeActor : public IBehaviorActor {
         // The scheduler runs on Resources->Workers, so it is stopped while they exist.
         if (Resources) {
             StopScheduler();
+            // No task runs now. A source fed from outside lets go of its feed here, while the actors
+            // that feed it exist: the cleaner may free the graph after them.
+            for (auto* scan : Scans) {
+                static_cast<NScheduler::TSourceTask*>(scan->Task)->BindWake({});
+            }
             RetireGraph();
             Resources->UsedSlots.fetch_sub(1, std::memory_order_relaxed);
             Resources.reset();
@@ -298,7 +308,7 @@ struct TComputeActor : public IBehaviorActor {
         const auto sources = count(ERemoteEndpointKind::Source) + count(ERemoteEndpointKind::CteSource);
         const auto filterSinks = count(ERemoteEndpointKind::FilterSink);
         // The workers send the TNotify: a notifier belongs to one loop, the actor to none.
-        ActorChannel = std::make_unique<NScheduler::TActorNotificationChannel>(
+        ActorChannel = std::make_shared<NScheduler::TActorNotificationChannel>(
             *Resources->Runtime, ctx->Self(), sinks, sources, filterSinks, built.Scans.size());
         for (const auto& endpoint : built.Endpoints) {
             auto* node = Graph.ExternalNode(endpoint.Id);
@@ -328,8 +338,9 @@ struct TComputeActor : public IBehaviorActor {
             }
         }
         // Every scan gets the wake; a source that never waits ignores it.
-        for (auto* scan : built.Scans) {
-            static_cast<NScheduler::TSourceTask*>(scan->Task)->BindWake([channel = ActorChannel.get(), scan] {
+        Scans = built.Scans;
+        for (auto* scan : Scans) {
+            static_cast<NScheduler::TSourceTask*>(scan->Task)->BindWake([channel = ActorChannel, scan] {
                 channel->Notify(scan);
             });
         }
@@ -500,11 +511,13 @@ struct TComputeActor : public IBehaviorActor {
     std::shared_ptr<TRuntimeResources> Resources;
     NScheduler::TSchedulerSettings SchedulerSettings;
     NScheduler::TRemoteStreamLimits Limits;
-    // Outlives the graph: a scan's wake may come until its source is gone.
-    std::unique_ptr<NScheduler::TActorNotificationChannel> ActorChannel;
+    // Outlives the graph, and a scan's wake holds it: a wake after the graph is gone queues the scan
+    // into a channel nobody drains, and its TNotify finds this actor gone.
+    std::shared_ptr<NScheduler::TActorNotificationChannel> ActorChannel;
     // Declared before Graph and Scheduler: they point into it and die first.
     std::unique_ptr<NScheduler::TTaskGraph> OwnedGraph;
     NScheduler::TSealedTaskGraph Graph;
+    std::vector<NScheduler::TTaskNode*> Scans;
     std::unique_ptr<NScheduler::TSchedulerChannel> SchedulerChannel;
     std::unique_ptr<NScheduler::TThreadedScheduler> Scheduler;
     TStates<NScheduler::TRemoteSourceState> SourceStates;

@@ -1,106 +1,115 @@
 #include "inbox.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
 namespace NQdb {
 namespace NKafka {
 
-TKafkaInbox::TKafkaInbox(size_t limitBytes, std::function<void()> changed)
+TKafkaInbox::TKafkaInbox(size_t limitBytes, TSourceWake wake, std::function<void()> changed)
     : Limit_(limitBytes)
+    , Wake_(std::move(wake))
     , Changed_(std::move(changed))
+    , Batches_(Capacity)
 {}
 
-bool TKafkaInbox::Push(std::string value) {
-    std::lock_guard lock(Mutex_);
-    if (Closed_) {
-        return true;
+bool TKafkaInbox::Push(std::vector<std::string> values) {
+    const auto cost = Cost(values);
+    // Counted before the scan can take it, so the count never drops below zero.
+    const auto bytes = Bytes_.fetch_add(cost) + cost;
+    // A paused partition gets no messages, so the actor pushes only below the limit: Cost leaves room.
+    if (!Batches_.TryPush(std::move(values))) {
+        throw std::logic_error("a Kafka inbox got a batch while full");
     }
-    Bytes_ += value.size();
-    Values_.push_back(std::move(value));
-    IsFull_ = IsFull_ || Bytes_ >= Limit_;
-    // Only a scan that found the inbox empty waits: one wake per empty inbox that fills.
-    WakeLocked();
-    return !IsFull_;
+    bool room = bytes < Limit_;
+    if (!room) {
+        // Store-then-load against the scan's take: either it sees Full_ and resumes the actor, or
+        // the actor sees the scan's half and does not pause.
+        Full_.store(true);
+        room = Bytes_.load() <= Limit_ / 2 && Full_.exchange(false);
+    }
+    WakeScan();
+    return room;
 }
 
 void TKafkaInbox::Finish() {
-    std::lock_guard lock(Mutex_);
-    Ended_ = true;
-    WakeLocked();
+    Ended_.store(true, std::memory_order_release);
+    WakeScan();
 }
 
 void TKafkaInbox::Fail(std::string error) {
-    std::lock_guard lock(Mutex_);
     Error_ = std::move(error);
-    WakeLocked();
+    Failed_.store(true, std::memory_order_release);
+    WakeScan();
 }
 
-void TKafkaInbox::WakeLocked() {
-    if (auto wake = std::exchange(Wake_, {})) {
-        wake();
+void TKafkaInbox::WakeScan() {
+    // Pairs with the fence in Wait: the change before it and the scan's flag cannot both miss.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (Waiting_.exchange(false, std::memory_order_acq_rel)) {
+        Wake_();
     }
-}
-
-bool TKafkaInbox::Full() const {
-    std::lock_guard lock(Mutex_);
-    return IsFull_;
 }
 
 bool TKafkaInbox::Closed() const {
-    std::lock_guard lock(Mutex_);
-    return Closed_;
+    return Closed_.load(std::memory_order_acquire);
 }
 
 std::optional<std::string> TKafkaInbox::Pop() {
-    bool drained = false;
-    std::optional<std::string> value;
-    {
-        std::lock_guard lock(Mutex_);
-        if (!Error_.empty()) {
-            throw std::runtime_error(Error_);
-        }
-        if (Values_.empty()) {
-            return std::nullopt;
-        }
-        value = std::move(Values_.front());
-        Values_.pop_front();
-        Bytes_ -= value->size();
-        // Resuming at half the limit, not below it, keeps the actor from pausing again at once.
-        if (IsFull_ && Bytes_ <= Limit_ / 2) {
-            IsFull_ = false;
-            drained = true;
-        }
+    if (Failed_.load(std::memory_order_acquire)) {
+        throw std::runtime_error(Error_);
     }
-    if (drained) {
-        Changed_();
+    if (CurrentPos_ == Current_.size() && !Take()) {
+        return std::nullopt;
     }
-    return value;
+    return std::move(Current_[CurrentPos_++]);
 }
 
-bool TKafkaInbox::Ended() const {
-    std::lock_guard lock(Mutex_);
-    return Ended_ && Values_.empty();
-}
-
-bool TKafkaInbox::Wait(const TSourceWake& wake) {
-    std::lock_guard lock(Mutex_);
-    if (!Values_.empty() || Ended_ || !Error_.empty()) {
-        return false;
+TKafkaInbox::EWait TKafkaInbox::Wait() {
+    // The flag before the second look, as the actor changes the inbox before it reads the flag.
+    Waiting_.store(true, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    // Values pushed before the end are visible once it is.
+    const bool ended = Ended_.load(std::memory_order_acquire);
+    if (!Failed_.load(std::memory_order_acquire) && !Take() && !ended) {
+        return EWait::Waiting;
     }
-    Wake_ = wake;
-    return true;
+    // A change came: the scan takes its flag back, unless the actor took it and its wake is on the
+    // way. One queued wake per scan keeps the channel's scan queue from filling up.
+    if (!Waiting_.exchange(false, std::memory_order_acq_rel)) {
+        return EWait::Waiting;
+    }
+    return ended && CurrentPos_ == Current_.size() ? EWait::Ended : EWait::Ready;
 }
 
 void TKafkaInbox::Close() {
-    {
-        std::lock_guard lock(Mutex_);
-        Closed_ = true;
-        Wake_ = {};
-        Values_.clear();
-        Bytes_ = 0;
-    }
+    Closed_.store(true, std::memory_order_release);
     Changed_();
+}
+
+bool TKafkaInbox::Take() {
+    Current_.clear();
+    CurrentPos_ = 0;
+    if (!Batches_.TryPop(Current_)) {
+        return false;
+    }
+    const auto cost = Cost(Current_);
+    const auto bytes = Bytes_.fetch_sub(cost) - cost;
+    // Resuming at half the limit, not below it, keeps the actor from pausing again at once.
+    if (bytes <= Limit_ / 2 && Full_.load() && Full_.exchange(false)) {
+        Changed_();
+    }
+    return true;
+}
+
+size_t TKafkaInbox::Cost(const std::vector<std::string>& values) const {
+    size_t bytes = 0;
+    for (const auto& value : values) {
+        bytes += value.size();
+    }
+    // A batch costs at least 1/Capacity of the limit, so below the limit the queue has room.
+    return std::max(bytes, (Limit_ + Capacity - 1) / Capacity);
 }
 
 } // namespace NKafka

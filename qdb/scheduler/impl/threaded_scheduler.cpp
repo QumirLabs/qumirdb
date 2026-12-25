@@ -89,6 +89,15 @@ std::expected<void, NQumir::TError> TThreadedScheduler::Wait() {
     return {};
 }
 
+std::optional<std::string> TThreadedScheduler::Failure() const {
+    std::lock_guard lock(ErrorMutex_);
+    // Empty also for a moment after a failure, until its error is stored.
+    if (Error_.empty()) {
+        return std::nullopt;
+    }
+    return Error_;
+}
+
 void TThreadedScheduler::Cancel() {
     bool expected = false;
     if (Failed_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {

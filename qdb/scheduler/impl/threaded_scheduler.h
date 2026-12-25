@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <semaphore>
 #include <string>
 
@@ -43,6 +44,8 @@ public:
     std::expected<void, NQumir::TError> Wait();
     // Makes a running Run() fail; safe from any thread.
     void Cancel();
+    // The error that stopped the run, a task's or the cancel's; none while it runs. Any thread.
+    std::optional<std::string> Failure() const;
     TSchedulerRunStats Stats() const;
     void Schedule(TTaskNode* node) override;
 

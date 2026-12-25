@@ -143,6 +143,7 @@ int RunOnPool(const TDaemonOptions& options, const char* pollerName, TMessagesFa
     std::vector<std::unique_ptr<TResolver>> resolvers(pool.Size());
     TPoolActorSystem<TPoller> sys(pool, myNodeId, logger);
     resources->Runtime = &sys.Home();
+    resources->Logger = logger;
 
     // This node listens on the port of its own --node entry.
     std::optional<int> port;

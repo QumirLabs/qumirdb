@@ -6,8 +6,8 @@
 
 #include <librdkafka/rdkafka.h>
 
-#include <cstdio>
 #include <format>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -26,7 +26,7 @@ namespace {
 using namespace NNet::NActors;
 
 constexpr int MetadataTimeoutMs = 10000;
-// A drain takes this many messages of each consumer at most, so the loop runs other actors too.
+// A drain takes this many events of each consumer at most, so the loop runs other actors too.
 constexpr size_t DrainBatch = 256;
 constexpr size_t DrainBatches = 16;
 
@@ -65,6 +65,9 @@ rd_kafka_t* MakeConsumer(const std::string& brokers) {
         {"enable.auto.offset.store", "false"},
         // Retention may delete the next offset of a read: it goes on from the earliest one.
         {"auto.offset.reset", "earliest"},
+        // A read starts only on a topic the metadata showed, so one the brokers no longer know was
+        // deleted: its reads fail within a second, not after librdkafka's default 30 s.
+        {"topic.metadata.propagation.max.ms", "1000"},
     };
     for (const auto& [name, value] : settings) {
         if (rd_kafka_conf_set(conf, name, value, error, sizeof(error)) != RD_KAFKA_CONF_OK) {
@@ -88,8 +91,9 @@ rd_kafka_topic_partition_list_t* PartitionList(const std::string& topic, int32_t
 
 class TKafkaActor final : public IActor {
 public:
-    explicit TKafkaActor(IActorRuntime& runtime)
+    TKafkaActor(IActorRuntime& runtime, std::function<void(const std::string&)> logger)
         : Runtime_(runtime)
+        , Logger_(std::move(logger))
     {}
 
     ~TKafkaActor() override {
@@ -160,6 +164,8 @@ private:
         // After the last offset it pushed.
         int64_t Next = 0;
         int64_t First = -1;
+        // The values since the last flush.
+        std::vector<std::string> Batch;
         bool Started = false;
         bool Paused = false;
     };
@@ -228,7 +234,6 @@ private:
 
     void Drain() {
         bool more = false;
-        std::vector<rd_kafka_message_t*> messages(DrainBatch);
         for (size_t i = 0; i < Clients_.size(); ++i) {
             auto& client = *Clients_[i];
             while (auto* event = rd_kafka_queue_poll(client.Admin, 0)) {
@@ -236,12 +241,23 @@ private:
                 rd_kafka_event_destroy(event);
             }
             for (size_t batch = 0; batch < DrainBatches; ++batch) {
-                const auto count = rd_kafka_consume_batch_queue(client.Messages, 0, messages.data(), messages.size());
-                for (ssize_t m = 0; m < count; ++m) {
-                    OnMessage(client, *messages[m]);
-                    rd_kafka_message_destroy(messages[m]);
+                size_t events = 0;
+                for (; events < DrainBatch; ++events) {
+                    auto* event = rd_kafka_queue_poll(client.Messages, 0);
+                    if (!event) {
+                        break;
+                    }
+                    OnEvent(client, event);
+                    rd_kafka_event_destroy(event);
                 }
-                if (count < static_cast<ssize_t>(messages.size())) {
+                // A pause drops only what librdkafka still holds, so a read moves a batch per pause
+                // rather than a few messages per fetch round trip.
+                for (const auto id : std::exchange(Touched_, {})) {
+                    if (auto found = Reads_.find(id); found != Reads_.end()) {
+                        Flush(found->second);
+                    }
+                }
+                if (events < DrainBatch) {
                     break;
                 }
                 // librdkafka calls OnQueueEvent again only once the queue is empty.
@@ -250,6 +266,39 @@ private:
         }
         if (more) {
             Runtime_.Send<TDrain>(Self_, Self_, TDrain{});
+        }
+    }
+
+    // Events, not messages: a partition's errors, such as a deleted topic, come only as events.
+    void OnEvent(const TClient& client, rd_kafka_event_t* event) {
+        if (rd_kafka_event_type(event) == RD_KAFKA_EVENT_FETCH) {
+            while (const auto* message = rd_kafka_event_message_next(event)) {
+                OnMessage(client, *message);
+            }
+        } else if (rd_kafka_event_type(event) == RD_KAFKA_EVENT_ERROR) {
+            // None for an error of the consumer, which librdkafka retries by itself.
+            const std::unique_ptr<rd_kafka_topic_partition_t, decltype(&rd_kafka_topic_partition_destroy)> partition(
+                rd_kafka_event_topic_partition(event), &rd_kafka_topic_partition_destroy);
+            if (partition) {
+                OnError(client, partition->topic, partition->partition, partition->err, partition->offset,
+                    rd_kafka_event_error_string(event));
+            }
+        }
+    }
+
+    // A read's error ends it, unless it is the partition end before the end offset.
+    void OnError(const TClient& client, const char* topic, int32_t partition, rd_kafka_resp_err_t error,
+        int64_t offset, const char* text)
+    {
+        const auto found = ReadOf_.find(TPartitionKey{&client, topic, partition});
+        if (found == ReadOf_.end()) {
+            return;
+        }
+        const auto id = found->second;
+        if (error != RD_KAFKA_RESP_ERR__PARTITION_EOF) {
+            Fail(id, text);
+        } else if (offset >= Reads_.at(id).End) {
+            Finish(id);
         }
     }
 
@@ -292,8 +341,9 @@ private:
     }
 
     void OnMessage(const TClient& client, const rd_kafka_message_t& message) {
-        // An error of the consumer, not of a partition: librdkafka retries by itself.
-        if (!message.rkt) {
+        if (message.err) {
+            OnError(client, rd_kafka_topic_name(message.rkt), message.partition, message.err, message.offset,
+                rd_kafka_message_errstr(&message));
             return;
         }
         auto found = ReadOf_.find(TPartitionKey{&client, rd_kafka_topic_name(message.rkt), message.partition});
@@ -303,16 +353,6 @@ private:
         }
         const auto id = found->second;
         auto& read = Reads_.at(id);
-        if (message.err == RD_KAFKA_RESP_ERR__PARTITION_EOF) {
-            if (message.offset >= read.End) {
-                Finish(id);
-            }
-            return;
-        }
-        if (message.err) {
-            Fail(id, rd_kafka_message_errstr(&message));
-            return;
-        }
         // Past a transaction marker before the end.
         if (message.offset >= read.End) {
             Finish(id);
@@ -326,11 +366,19 @@ private:
             read.First = message.offset;
         }
         read.Next = message.offset + 1;
+        if (read.Batch.empty()) {
+            Touched_.push_back(id);
+        }
         auto value = message.len ? std::string(static_cast<const char*>(message.payload), message.len) : std::string();
-        const bool room = read.Inbox->Push(std::move(value));
+        read.Batch.push_back(std::move(value));
         if (read.Next >= read.End) {
             Finish(id);
-        } else if (!room && !read.Paused) {
+        }
+    }
+
+    // The values of the read since its last flush go to its inbox as one batch.
+    void Flush(TRead& read) {
+        if (!read.Batch.empty() && !read.Inbox->Push(std::exchange(read.Batch, {})) && !read.Paused) {
             SetPaused(read, true);
         }
     }
@@ -343,7 +391,7 @@ private:
         auto& read = found->second;
         if (read.Inbox->Closed()) {
             Stop(id);
-        } else if (read.Paused && !read.Inbox->Full()) {
+        } else if (read.Paused) {
             SetPaused(read, false);
         }
     }
@@ -361,9 +409,15 @@ private:
 
     void Finish(uint64_t id) {
         auto& read = Reads_.at(id);
+        // A full inbox is no reason to pause a read that ends.
+        if (!read.Batch.empty()) {
+            read.Inbox->Push(std::exchange(read.Batch, {}));
+        }
         read.Inbox->Finish();
-        std::fprintf(stderr, "[QumirDB] Kafka: %s partition %d read offsets [%lld, %lld)\n", read.Topic.c_str(),
-            read.Partition, static_cast<long long>(read.First < 0 ? read.End : read.First), static_cast<long long>(read.End));
+        if (Logger_) {
+            Logger_(std::format("Kafka: {} partition {} read offsets [{}, {})", read.Topic, read.Partition,
+                read.First < 0 ? read.End : read.First, read.End));
+        }
         Stop(id);
     }
 
@@ -390,10 +444,13 @@ private:
     }
 
     IActorRuntime& Runtime_;
+    const std::function<void(const std::string&)> Logger_;
     TActorId Self_;
     std::vector<std::unique_ptr<TClient>> Clients_;
     std::unordered_map<uint64_t, TRead> Reads_;
     std::map<TPartitionKey, uint64_t> ReadOf_;
+    // The reads with values to flush.
+    std::vector<uint64_t> Touched_;
 };
 
 } // namespace
@@ -435,14 +492,16 @@ int32_t TKafkaReader::Partitions(const std::string& brokers, const std::string& 
     return metadata->topics[0].partition_cnt;
 }
 
-std::shared_ptr<TKafkaInbox> TKafkaReader::Read(const std::string& brokers, const std::string& topic, int32_t partition) {
+std::shared_ptr<TKafkaInbox> TKafkaReader::Read(const std::string& brokers, const std::string& topic, int32_t partition,
+    TSourceWake wake)
+{
     auto& runtime = *Node_.Runtime;
     std::call_once(Started_, [&] {
-        Actor_ = runtime.Register(std::make_unique<TKafkaActor>(runtime));
+        Actor_ = runtime.Register(std::make_unique<TKafkaActor>(runtime, Node_.Logger));
     });
     const auto actor = Actor_;
     const auto id = NextRead_.fetch_add(1, std::memory_order_relaxed);
-    auto inbox = std::make_shared<TKafkaInbox>(InboxBytes_, [&runtime, actor, id] {
+    auto inbox = std::make_shared<TKafkaInbox>(InboxBytes_, std::move(wake), [&runtime, actor, id] {
         runtime.Send<TInboxChanged>(actor, actor, TInboxChanged{.Id = id});
     });
     runtime.Send<TStartRead>(actor, actor, TStartRead{
