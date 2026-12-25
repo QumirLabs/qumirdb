@@ -5,7 +5,7 @@
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/sort.h>
 
-#include <qdb/scheduler/settings/settings.h>
+#include <qdb/scheduler/settings/settings_fwd.h>
 
 #include <qumir/parser/ast.h>
 

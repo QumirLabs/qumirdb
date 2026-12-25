@@ -3,6 +3,7 @@
 #include "expected_result.h"
 #include "test_worker_pool.h"
 
+#include <qdb/io/rowset.h>
 #include <qdb/scheduler/channel.h>
 #include <qdb/scheduler/connection.h>
 #include <qdb/scheduler/connections/local.h>

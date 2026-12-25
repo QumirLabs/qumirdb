@@ -1,5 +1,7 @@
 #include <qdb/scheduler/lowering/scan_split.h>
 
+#include <qdb/scheduler/settings/settings.h>
+
 #include <algorithm>
 
 namespace NQdb {

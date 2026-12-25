@@ -5,6 +5,7 @@
 
 #include <qdb/exec/runtime_filter.h>
 #include <qdb/exec/runtime_context.h>
+#include <qdb/io/rowset.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/execution_context.h>
 #include <qdb/kernel/finalize.h>

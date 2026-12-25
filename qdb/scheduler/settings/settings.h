@@ -2,6 +2,7 @@
 
 #include <qdb/kernel/allocator.h>
 #include <qdb/kernel/backend.h>
+#include <qdb/scheduler/settings/settings_fwd.h>
 
 #include <algorithm>
 #include <cstddef>

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <qdb/io/io_fwd.h>
 #include <qdb/io/physical_row_id.h>
 #include <qdb/io/rowset.h>
 
@@ -80,8 +81,6 @@ public:
 };
 
 void DestroyBatchWindows(TRowSet* batch);
-
-struct ISource;
 
 // The next batch of `source` for a scan that probes `filter`, if any: windowed when a pipeline
 // reads the batches in the scan's task (ISource::NextWindowed).

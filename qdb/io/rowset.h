@@ -1,5 +1,7 @@
 #pragma once
 
+#include <qdb/io/io_fwd.h>
+
 #include <cstdint>
 
 namespace NQdb {

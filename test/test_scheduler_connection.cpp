@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <qdb/io/rowset.h>
 #include <qdb/scheduler/connection.h>
 #include <qdb/scheduler/connections/local.h>
 

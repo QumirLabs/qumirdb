@@ -1,12 +1,16 @@
 #pragma once
 
 #include <qdb/plan/ops/operator.h>
-#include <qdb/io/table.h>
+#include <qdb/io/io_fwd.h>
+#include <qdb/io/schema.h>
 
+#include <memory>
+#include <optional>
 #include <unordered_set>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace NQdb {
 

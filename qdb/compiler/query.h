@@ -3,7 +3,7 @@
 #include <qdb/catalog/external_module.h>
 #include <qdb/plan/build.h>
 #include <qdb/plan/pipeline.h>
-#include <qdb/scheduler/settings/settings.h>
+#include <qdb/scheduler/settings/settings_fwd.h>
 
 #include <iosfwd>
 #include <optional>

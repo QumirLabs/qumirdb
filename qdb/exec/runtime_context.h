@@ -1,5 +1,6 @@
 #pragma once
 
+#include <qdb/kernel/generated_fwd.h>
 #include <qdb/kernel/regex.h>
 
 #include <cstdint>
@@ -8,8 +9,6 @@
 #include <vector>
 
 namespace NQdb {
-
-struct TKernelSlot;
 
 // Query-lifetime runtime services shared by every physical stage. Keep the
 // scalar kernel ABI in terms of direct handles; this object owns those handles

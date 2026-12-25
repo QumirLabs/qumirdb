@@ -1,7 +1,9 @@
 #include <qdb/exec/instrumentation/operator.h>
 
+#include <qdb/io/rowset.h>
 #include <qdb/kernel/column_value.h>
 #include <qdb/kernel/execution_context.h>
+#include <qdb/kernel/generated.h>
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>

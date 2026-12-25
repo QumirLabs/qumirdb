@@ -1,6 +1,6 @@
 #include <qdb/plan/ops/late_materialize.h>
 
-#include <qdb/io/rowset.h>
+#include <qdb/io/table.h>
 #include <qdb/plan/ops/source.h>
 
 #include <qumir/parser/core/printer.h>

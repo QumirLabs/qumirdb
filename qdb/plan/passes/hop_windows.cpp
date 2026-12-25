@@ -1,5 +1,6 @@
 #include <qdb/plan/passes/hop_windows.h>
 
+#include <qdb/io/table.h>
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/cte_ref.h>
 #include <qdb/plan/ops/hop.h>

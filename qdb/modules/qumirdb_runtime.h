@@ -1,5 +1,6 @@
 #pragma once
 
+#include <qdb/io/io_fwd.h>
 #include <qdb/utils/regex.h>
 
 #include <cstdint>
@@ -8,10 +9,6 @@
 #include <vector>
 
 struct qdb_string_view;
-
-namespace NQdb {
-struct TRowSet;
-} // namespace NQdb
 
 // Chunked bump arena for strings produced during kernel evaluation (e.g. `||`
 // concatenation via qdb_string_concat). It never moves bytes it has already handed

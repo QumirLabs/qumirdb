@@ -8,7 +8,7 @@
 #include <qdb/scheduler/connection.h>
 #include <qdb/scheduler/graph.h>
 #include <qdb/scheduler/impl/worker_pool.h>
-#include <qdb/scheduler/settings/settings.h>
+#include <qdb/scheduler/settings/settings_fwd.h>
 #include <qdb/scheduler/spec/graph_spec.h>
 
 #include <cstdint>

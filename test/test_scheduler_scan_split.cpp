@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <qdb/scheduler/lowering/scan_split.h>
+#include <qdb/scheduler/settings/settings.h>
 
 #include <vector>
 

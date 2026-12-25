@@ -1,7 +1,9 @@
 #pragma once
 
 #include <qdb/exec/stage.h>
+#include <qdb/io/io_fwd.h>
 #include <qdb/kernel/execution_context.h>
+#include <qdb/kernel/generated_fwd.h>
 
 #include <qumir/parser/ast.h>
 #include <qumir/parser/type_factory.h>
@@ -25,7 +27,6 @@ class TStringArena;
 namespace NQdb {
 
 class TRuntimeContext;
-struct TRowSet;
 struct TVmProgram;
 
 // The parameters the host creates every kernel with: the query's regex handles,

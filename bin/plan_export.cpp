@@ -40,6 +40,7 @@
 #include <qdb/scheduler/lowering/pipeline_window.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/scheduler/lowering/scan_split.h>
+#include <qdb/scheduler/settings/settings.h>
 #include <qdb/sexp/printer.h>
 #include <qdb/sql/parser.h>
 

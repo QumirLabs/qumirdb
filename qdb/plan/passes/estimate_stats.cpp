@@ -4,6 +4,7 @@
 #include "flatten_disjuncts.h"
 #include "unbound_vars.h"
 
+#include <qdb/io/table.h>
 #include <qdb/kernel/column_value.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/one_row.h>
