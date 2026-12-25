@@ -1,5 +1,6 @@
 #include <qdbd/serialization.h>
 #include "mock_source.h"
+#include "query_answer.h"
 #include "test_types.h"
 #include "expected_result.h"
 #include "test_worker_pool.h"
@@ -4516,8 +4517,7 @@ TEST(DistributedScheduler, SplitsEachShuffleLaneIntoOneStreamPerFragment) {
 
 namespace {
 
-// Plays the client of a query actor: fetches and confirms each part of the answer, as
-// the router does, and keeps the whole answer once its last part comes.
+// Plays the client of a query actor and keeps the whole answer once its last part comes.
 class TAnswerProbe : public IActor {
 public:
     explicit TAnswerProbe(std::optional<TExecuteQueryResponse>& answer)
@@ -4526,24 +4526,18 @@ public:
 
     void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx) override {
         ASSERT_EQ(messageId, TExecuteQueryResponse::MessageId);
-        auto part = DeserializeNear<TExecuteQueryResponse>(blob);
-        if (part.More) {
-            Text_ += *part.Response;
-            ctx->Send<TFetchQueryResult>(ctx->Sender(), TFetchQueryResult{});
-            ctx->Send<TDataConfirm>(ctx->Sender(), TDataConfirm{.LastApplied = part.Seq});
+        auto answer = Parts_.Take(blob, ctx);
+        if (!answer) {
             return;
         }
-        if (part.Response) {
-            part.Response = Text_ + *part.Response;
-        }
         if (auto lock = ProbeWrite()) {
-            Answer_ = std::move(part);
+            Answer_ = std::move(answer);
         }
     }
 
 private:
     std::optional<TExecuteQueryResponse>& Answer_;
-    std::string Text_;
+    TAnswerParts Parts_;
 };
 
 const TPlanPassOptions WithoutRuntimeFilters{.EnableCbo = false, .EnableRuntimeFilters = false};
