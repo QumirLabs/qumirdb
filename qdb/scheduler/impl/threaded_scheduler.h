@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <semaphore>
@@ -44,6 +45,9 @@ public:
     std::expected<void, NQumir::TError> Wait();
     // Makes a running Run() fail; safe from any thread.
     void Cancel();
+    // Set before Start(). Called once, on the worker, when a task's exception stops the run
+    // and Failure() has its error; never for a Cancel().
+    void BindFailureNotifier(std::function<void()> notifier);
     // The error that stopped the run, a task's or the cancel's; none while it runs. Any thread.
     std::optional<std::string> Failure() const;
     TSchedulerRunStats Stats() const;
@@ -59,6 +63,10 @@ private:
     // An event (a finish) wakes every consumer, a neighbour's wake those with something to fetch.
     void ScheduleOutput(TTaskNode* node, EWake wake);
     void Work();
+    // Stores the first error, of a task or the cancel, and wakes every worker to leave.
+    // False for a later one: its error is dropped.
+    bool Fail(std::string error);
+    void FailTask(std::string error);
     // Ends a run and returns the state it had: Reschedule or Notified asks for another run.
     ETaskState FinishRun(TTaskNode* node, ETaskState nextState = ETaskState::Idle);
     void FinishNode(TTaskNode* node);
@@ -73,9 +81,11 @@ private:
     // it (after a short spin) instead of busy-yielding until work arrives.
     std::counting_semaphore<> WorkAvailable_{0};
     std::atomic<size_t> UnfinishedRoots_ = 0;
+    // Set with Error_, under ErrorMutex_; Work() reads it without the lock.
     std::atomic<bool> Failed_ = false;
     mutable std::mutex ErrorMutex_;
     std::string Error_;
+    std::function<void()> FailureNotifier_;
     std::atomic<uint64_t> Scheduled_ = 0;
     std::atomic<uint64_t> Popped_ = 0;
     std::atomic<uint64_t> Executed_ = 0;

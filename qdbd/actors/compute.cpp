@@ -165,6 +165,11 @@ struct TComputeActor : public IBehaviorActor {
         if (Failed) {
             return;
         }
+        // A task's exception stopped the scheduler: no data moves for the graph any more.
+        if (ActorChannel->Failed()) {
+            Fail(ctx, *Scheduler->Failure());
+            return;
+        }
         // A send that throws fails the graph and tells the query actor instead of leaving the handler.
         try {
             auto& queue = ActorChannel->SinkQueue();
@@ -210,11 +215,6 @@ struct TComputeActor : public IBehaviorActor {
     }
 
     void SendStatus(TActorContext::TPtr& ctx) {
-        // A task that threw stopped the graph, and only this check tells the query actor.
-        if (auto failure = Scheduler->Failure(); failure && !Failed) {
-            Fail(ctx, *failure);
-            return;
-        }
         ctx->Send<TComputeStatus>(QueryActorId, TComputeStatus{});
         ScheduleStatus(ctx);
     }
@@ -348,6 +348,9 @@ struct TComputeActor : public IBehaviorActor {
             Graph, Resources->Workers, SchedulerSettings.WorkerCount, SchedulerSettings.ReadyQueueCapacity,
             SchedulerSettings.MemoryAllocator
         );
+        Scheduler->BindFailureNotifier([channel = ActorChannel] {
+            channel->NotifyFailure();
+        });
         SchedulerChannel = std::make_unique<NScheduler::TSchedulerChannel>(
             *Scheduler
         );

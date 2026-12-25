@@ -30,7 +30,8 @@ struct TRemoteSourceState;
 struct TRuntimeFilterSinkState;
 
 // Wakes the ComputeActor with the sink, source and runtime filter sink states and the scans that
-// need it. A state or scan is queued at most once, so queues sized by their count never fill up.
+// need it, and when a task's exception stops its scheduler. A state or scan is queued at most once,
+// so queues sized by their count never fill up.
 class TActorNotificationChannel {
 public:
     // The worker that queues a state sends `actor` the TNotify itself, through `runtime`, the
@@ -87,6 +88,16 @@ public:
         ScanQueued[scan].store(false);
     }
 
+    // The scheduler's failure notifier: the actor then fails the query with the scheduler's Failure().
+    void NotifyFailure() {
+        SchedulerFailed.store(true);
+        SendWakeup();
+    }
+
+    bool Failed() const {
+        return SchedulerFailed.load();
+    }
+
     // The actor calls it before it drains the queues, so a push after the drain sends a new wakeup.
     void ReleaseWakeup() {
         WakeupInFlight.store(false, std::memory_order_release);
@@ -99,6 +110,10 @@ private:
     void Push(TMPSCQueue<T>& queue, T value) {
         [[maybe_unused]] const bool pushed = queue.TryPush(std::move(value));
         assert(pushed);
+        SendWakeup();
+    }
+
+    void SendWakeup() {
         if (ClaimWakeup()) {
             Runtime.Send<NRemote::TNotify>(Actor, Actor, NRemote::TNotify{});
         }
@@ -106,7 +121,7 @@ private:
 
     // True for the caller that must send the actor a TNotify; the others find one in flight.
     bool ClaimWakeup() {
-        // Pairs with the fence in ReleaseWakeup: the queue push before it and the flag read cannot both miss.
+        // Pairs with the fence in ReleaseWakeup: the queue push or failure before it and the flag read cannot both miss.
         std::atomic_thread_fence(std::memory_order_seq_cst);
         return !WakeupInFlight.exchange(true, std::memory_order_acq_rel);
     }
@@ -119,6 +134,7 @@ private:
     TMPSCQueue<TRuntimeFilterSinkState*> FilterSinkReady;
     TMPSCQueue<size_t> ScanReady;
     std::vector<std::atomic<bool>> ScanQueued;
+    std::atomic<bool> SchedulerFailed{false};
 };
 
 // Flow control of one remote stream, in serialized bytes of row sets. A sink
