@@ -376,9 +376,9 @@ bool THopTask::NextWindow(TRowSet& window) {
             }
             continue;
         }
-        // The end of a window that holds rows must be a time: $window_end is
-        // $window_start + size in the time type, and a wrapped end would put the
-        // rows into a window that does not hold them.
+        // The end of a window that holds rows must be a time: it is start + size
+        // in the time type, and a wrapped end would put the rows into a window
+        // that does not hold them.
         if (plan.Size > MaxTime(plan.Time) - start) {
             throw NQumir::TError("HOP window starting at " + std::to_string(start) + " of size "
                 + std::to_string(plan.Size) + " ends past the range of the time column");

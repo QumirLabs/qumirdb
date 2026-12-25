@@ -360,7 +360,7 @@ TOperatorPtr ProcessWindow(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusive
     return Materialize(types, window, keep);
 }
 
-// HOP repeats each row once per window and computes only the window columns, so
+// HOP repeats each row once per window and computes only the window column, so
 // a predicate over its input columns holds for the copies as for the row.
 TOperatorPtr ProcessHop(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePtr<THopOperator> hop, TContext ctx) {
     std::unordered_set<std::string> inputCols;

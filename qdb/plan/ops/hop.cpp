@@ -27,27 +27,17 @@ THopOperator::THopOperator(
     AnnotateType(types);
 }
 
-namespace {
-
-// The input fields, then $window_start of the type of the time.
-std::vector<std::pair<std::string, TTypePtr>> WindowStartFields(const TStructType& input, const std::string& time) {
-    auto timeType = FieldType(&input, time);
-    if (!timeType) {
-        // The builder checks the column; a miss here is a bug.
-        throw std::logic_error("hop: no time column " + time + " in the input");
-    }
-    // Rows with a NULL time are dropped, so the window bounds are never NULL.
-    auto fields = input.Fields;
-    fields.emplace_back(std::string(THopOperator::WindowStartColumn), UnwrapNullableType(timeType));
-    return fields;
-}
-
-} // namespace
-
 void THopOperator::AnnotateType(TTypeFactory& types) {
     auto inputSchema = Input_->OutputColumns();
-    auto fields = WindowStartFields(*inputSchema, TimeColumn_);
-    fields.emplace_back(std::string(WindowEndColumn), fields.back().second);
+    auto timeType = FieldType(inputSchema, TimeColumn_);
+    if (!timeType) {
+        // The builder checks the column; a miss here is a bug.
+        throw std::logic_error("hop: no time column " + TimeColumn_ + " in the input");
+    }
+
+    // Rows with a NULL time are dropped, so the window start is never NULL.
+    auto fields = inputSchema->Fields;
+    fields.emplace_back(std::string(WindowStartColumn), UnwrapNullableType(timeType));
 
     Type = types.MakeFunction(
         std::vector<TTypePtr>{inputSchema},
@@ -55,7 +45,9 @@ void THopOperator::AnnotateType(TTypeFactory& types) {
 }
 
 TTypePtr THopOperator::TaskRowType(TTypeFactory& types, const TStructType& input) const {
-    return types.MakeStruct(WindowStartFields(input, TimeColumn_));
+    auto fields = input.Fields;
+    fields.push_back(OutputColumns()->Fields.back());
+    return types.MakeStruct(std::move(fields));
 }
 
 std::vector<TColumnReference> THopOperator::ColumnReferences() const {

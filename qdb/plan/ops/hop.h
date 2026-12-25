@@ -16,8 +16,8 @@ class THopOperator : public IOperator {
 public:
     static constexpr const char* OpId = "hop";
 
+    // $window_end = start + size comes together with window names visible in SQL.
     static constexpr std::string_view WindowStartColumn = "$window_start";
-    static constexpr std::string_view WindowEndColumn = "$window_end";
 
     THopOperator(
         NQumir::NAst::TTypeFactory& types,
@@ -30,11 +30,11 @@ public:
     std::string_view RelName() const override { return OpId; }
 
     // Sets Type from the input's schema: the input columns plus the window
-    // start and end. The constructor calls it, and the typing pass again once
-    // the input's types are final.
+    // start. The constructor calls it, and the typing pass again once the
+    // input's types are final.
     void AnnotateType(NQumir::NAst::TTypeFactory& types);
-    // The rows of a HOP task over `input` rows: the input columns, then $window_start.
-    // Nothing can name $window_end, so the task does not compute it.
+    // The rows of a HOP task: its lowered `input` columns, then $window_start. A pipeline
+    // below HOP drops the columns only its own steps read, so they may be fewer than here.
     NQumir::NAst::TTypePtr TaskRowType(
         NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TStructType& input) const;
     std::vector<TColumnReference> ColumnReferences() const override;

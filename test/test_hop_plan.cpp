@@ -126,9 +126,8 @@ TEST(HopPlan, Structure) {
     EXPECT_EQ(hop->Slide(), 5u);
     EXPECT_EQ(hop->Size(), 10u);
     EXPECT_EQ(hop->Offset(), std::optional<uint64_t>(2));
-    ASSERT_EQ(hop->OutputColumns()->Fields.size(), 4u);
+    ASSERT_EQ(hop->OutputColumns()->Fields.size(), 3u);
     EXPECT_EQ(hop->OutputColumns()->Fields[2].first, THopOperator::WindowStartColumn);
-    EXPECT_EQ(hop->OutputColumns()->Fields[3].first, THopOperator::WindowEndColumn);
 }
 
 TEST(HopPlan, OverSubquery) {
@@ -166,7 +165,7 @@ TEST(HopPlan, PredicateOnInputColumnsGoesBelowHop) {
 
     auto plan = TryBuildSqlPlan("SELECT x FROM HOP(t, ts, 5, 10) WHERE x > 1", tables);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
-    // SQL cannot name the window columns, so a predicate on one is added by hand.
+    // SQL cannot name the window column, so a predicate on it is added by hand.
     auto maybeFilter = Find<TFilterOperator>(*plan);
     ASSERT_TRUE(maybeFilter);
     auto filter = maybeFilter.Cast();
@@ -225,7 +224,7 @@ TEST(HopPlan, AggregateGroupsByWindowStart) {
     ASSERT_TRUE(maybeAggregate);
     EXPECT_EQ(maybeAggregate.Cast()->GroupKeys(),
         (std::vector<std::string>{std::string(THopOperator::WindowStartColumn), "t.x"}));
-    // The query output is unchanged: the window columns have no SQL name.
+    // The query output is unchanged: the window column has no SQL name.
     EXPECT_EQ(ColumnNames(*plan), (std::vector<std::string>{"x", "c"}));
 }
 

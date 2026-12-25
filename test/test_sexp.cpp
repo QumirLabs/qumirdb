@@ -553,10 +553,9 @@ TEST(SexpParser, HopPrintRoundtrip) {
     EXPECT_EQ(hop.Slide(), 5u);
     EXPECT_EQ(hop.Size(), 10u);
     EXPECT_EQ(hop.Offset(), std::optional<uint64_t>(1));
-    // The input columns, then the window start and end.
-    ASSERT_EQ(hop.OutputColumns()->Fields.size(), 4u);
+    // The input columns, then the window start.
+    ASSERT_EQ(hop.OutputColumns()->Fields.size(), 3u);
     EXPECT_EQ(hop.OutputColumns()->Fields[2].first, THopOperator::WindowStartColumn);
-    EXPECT_EQ(hop.OutputColumns()->Fields[3].first, THopOperator::WindowEndColumn);
 
     EXPECT_EQ(PrintAst(NQumir::StaticPointerCast<TExpr>(expr), MakePrintOpts()), input);
 }

@@ -197,10 +197,9 @@ const TStructType* QualifyColumnsImpl(NQumir::NAst::TTypeFactory& types, const T
             return nullptr;
         }
         hop->MutableTimeColumn() = QualifyIdent(*childSchema, hop->TimeColumn());
-        // The window columns are made here, so the parent sees them in the schema.
+        // The window column is made here, so the parent sees it in the schema.
         auto outFields = childSchema->Fields;
         outFields.emplace_back(std::string(THopOperator::WindowStartColumn), nullptr);
-        outFields.emplace_back(std::string(THopOperator::WindowEndColumn), nullptr);
         return types.MakeStruct(std::move(outFields));
     }
 

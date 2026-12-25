@@ -1187,7 +1187,7 @@ std::expected<TRelation, TError> BuildHop(
     auto qualifiedOnly = std::move(input->QualifiedOnly);
     auto plan = NQumir::MakeIntrusive<THopOperator>(
         types, std::move(input->Plan), **physical, *slide, *size, offset);
-    // The window columns have no label: SQL cannot name them and `*` skips them.
+    // The window column has no label: SQL cannot name it and `*` skips it.
     labels.resize(plan->OutputColumns()->Fields.size());
     if (hop.Alias) {
         for (auto& label : labels) {

@@ -698,7 +698,7 @@ TEST_F(HopExec, UnsignedTimesAboveTheSignedRange) {
 }
 
 TEST_F(HopExec, WindowEndPastTheTimeTypeFails) {
-    // [100, 130) does not end at an i8 time: no wrapped $window_end.
+    // [100, 130) does not end at an i8 time: no wrapped window end.
     const TTimeType i8{.Kind = TIntegerType::I8, .Width = 1};
     int destroyed = 0;
     EXPECT_THROW(RunHop(HopCode(i8, 10, 30), {RowsAt({1, 105})}, {.Time = i8}, &destroyed), NQumir::TError);

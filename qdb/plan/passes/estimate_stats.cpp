@@ -1661,7 +1661,7 @@ TStatsPtr ComputeSourceStats(const NQumir::TIntrusivePtr<TSourceOperator>& sourc
 }
 
 // HOP puts a row into size / slide windows on average. The copies keep the values
-// of the row, so the input's column statistics stay; the window columns have none.
+// of the row, so the input's column statistics stay; the window column has none.
 TStatsPtr ComputeHopStats(const NQumir::TIntrusivePtr<THopOperator>& hop) {
     auto inputStats = hop->Input()->Stats_;
     if (!inputStats) {
