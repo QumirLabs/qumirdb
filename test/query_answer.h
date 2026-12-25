@@ -30,6 +30,11 @@ public:
         return part;
     }
 
+    // The text of the parts so far.
+    const std::string& Text() const {
+        return Text_;
+    }
+
 private:
     std::string Text_;
 };
