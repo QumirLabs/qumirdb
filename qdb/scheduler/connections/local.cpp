@@ -1,6 +1,7 @@
 #include <qdb/scheduler/connections/local.h>
 
 #include <qdb/io/rowset.h>
+#include <qdb/scheduler/slot.h>
 #include <qdb/scheduler/utils/spsc.h>
 
 #include <algorithm>

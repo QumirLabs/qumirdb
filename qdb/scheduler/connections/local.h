@@ -12,6 +12,7 @@ namespace NQdb {
 namespace NScheduler {
 
 struct TConnectionLane;
+union TSlot; // slot.h
 
 class TLocalConnection : public IConnection {
 protected:

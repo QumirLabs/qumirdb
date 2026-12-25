@@ -14,6 +14,7 @@
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
+#include <qdb/scheduler/slot.h>
 
 #include <algorithm>
 #include <bit>

@@ -3,6 +3,7 @@
 #include <qdb/io/rowset.h>
 #include <qdb/scheduler/connection.h>
 #include <qdb/scheduler/connections/local.h>
+#include <qdb/scheduler/slot.h>
 
 #include "test_util.h"
 

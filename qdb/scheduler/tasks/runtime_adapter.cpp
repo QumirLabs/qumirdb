@@ -5,6 +5,7 @@
 
 #include <qdb/scheduler/graph.h>
 #include <qdb/scheduler/instrumentation/task.h>
+#include <qdb/scheduler/slot.h>
 
 #include <algorithm>
 #include <bit>
