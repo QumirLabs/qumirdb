@@ -98,12 +98,15 @@ std::shared_ptr<arrow::ResizableBuffer> AllocateResizable(int64_t bytes, arrow::
 
 // The validity bitmap of one Read, allocated at its first NULL.
 struct TNulls {
-    void Mark(int64_t row, const int16_t* defLevels, int16_t maxDef, int64_t levels) {
+    // Returns how many of the rows have a value.
+    int64_t Mark(int64_t row, const int16_t* defLevels, int16_t maxDef, int64_t levels) {
         if (!Bitmap) {
             Bitmap = Allocate(arrow::bit_util::BytesForBits(Rows), MemoryPool);
             std::memset(Bitmap->mutable_data(), 0xff, Bitmap->size());
         }
-        Count += levels - qdb_parquet_write_mask(Bitmap->mutable_data(), row, defLevels, levels, maxDef);
+        const int64_t valid = qdb_parquet_write_mask(Bitmap->mutable_data(), row, defLevels, levels, maxDef);
+        Count += levels - valid;
+        return valid;
     }
 
     const int64_t Rows;
@@ -138,7 +141,12 @@ void ReadChunks(
             &valuesRead);
         chunk.Yielded(levels);
         if (valuesRead != levels) {
-            nulls.Mark(row, defLevels.data(), maxDef, levels);
+            const int64_t valid = nulls.Mark(row, defLevels.data(), maxDef, levels);
+            // Arrow returns the values a corrupt page has, even when its definition levels promise more.
+            if (valuesRead != valid) {
+                throw parquet::ParquetException("row group ", chunk.RowGroup, " has fewer values of column '",
+                    chunk.Reader->descr()->name(), "' than its definition levels promise");
+            }
         }
         store(row, levels, valuesRead, defLevels.data());
         row += levels;
