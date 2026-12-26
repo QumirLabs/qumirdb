@@ -1,0 +1,19 @@
+union-all
+├─ project (place, m, n)
+│  └─ aggregate keys=[t.m] aggs=[count_0=count]
+│     └─ join inner [b.m = t.m] build=left emit-filter 1 from left
+│        ├─ filter (== |b.k| 4)
+│        │  └─ source t AS b row-groups (== |b.k| 4)
+│        └─ project (t.m)
+│           └─ join left_anti [t.k = r.rk] build=right
+│              ├─ source t AS t use-filter 1 keys=[t.m]
+│              └─ source r AS r
+└─ project (place, m, n)
+   └─ aggregate keys=[t_1.m] aggs=[count_0=count]
+      └─ join inner [b.m = t_1.m] build=left emit-filter 2 from left
+         ├─ filter (== |b.k| 4)
+         │  └─ source t AS b row-groups (== |b.k| 4)
+         └─ join inner [a.k = t_1.k] build=left emit-filter 3 from left use-filter 2 keys=[t_1.m]
+            ├─ filter (&& (== |a.m| (cast "MAIL" <named StringView>)) (== |a.n| (cast "COD" <named StringView>)))
+            │  └─ source t AS a row-groups (&& (== |a.m| (cast "MAIL" <named StringView>)) (== |a.n| (cast "COD" <named StringView>)))
+            └─ source t AS t_1 use-filter 3 keys=[t_1.k]

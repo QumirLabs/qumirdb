@@ -443,3 +443,13 @@ safety margin; missing NDVs or a nonpositive estimated benefit leave the join
 unfiltered. These work weights are heuristics and need
 calibration against representative queries before relying on them for precise
 latency predictions.
+
+The same costs choose where the filter is tested: at the input of its join, or
+deeper, through the operators that keep its keys, down to the scan. A deeper test
+reads more rows, but the rows it rejects skip the work in between. The largest
+part of that work is another join: its shuffle and probe, and the decoding of the
+columns it carries. In `(sales ANTI JOIN returns) JOIN dates`, the filter built
+from `dates` is therefore tested in the `sales` scan. The rows that the crossed
+join would drop with a filter of its own do not count, because they skip its work
+anyway: when the crossed join keeps one month of sales, the filter of the join
+above it is tested on that month and not on the whole table.

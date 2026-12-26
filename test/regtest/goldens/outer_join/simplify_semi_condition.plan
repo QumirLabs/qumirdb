@@ -1,6 +1,6 @@
 project (cv, ov)
-└─ join inner [o.ok = c.ck] build=right
+└─ join inner [o.ok = c.ck] build=right emit-filter 1 from right
    ├─ join left_semi [o.flag = p.pk] build=right
-   │  ├─ source o AS o
+   │  ├─ source o AS o use-filter 1 keys=[o.ok]
    │  └─ source p AS p
    └─ source c AS c
