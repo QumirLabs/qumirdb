@@ -326,6 +326,8 @@ struct TParquetFileData {
     std::shared_ptr<arrow::Schema> FileSchema;
     std::vector<std::string> FileNames;
     // Per field: the leaf column TParquetColumnScan reads, else -1: the column comes without values.
+    // The footer describes leaves. After a nested field their numbers differ from those of the
+    // fields, and a leaf inside it may have the name of another field.
     std::vector<int> ColumnScanColumns;
     std::vector<NScheduler::TScanRowGroup> RowGroups;
     std::vector<std::vector<TRowGroupColumnRange>> RowGroupRanges;
@@ -514,12 +516,6 @@ void TParquetFileData::LoadRowGroupRanges()
     const int numRowGroups = metadata->num_row_groups();
     RowGroupRanges.resize(static_cast<size_t>(numRowGroups));
 
-    std::unordered_map<std::string_view, size_t> fieldByName;
-    fieldByName.reserve(FileNames.size());
-    for (size_t field = 0; field < FileNames.size(); ++field) {
-        fieldByName.emplace(FileNames[field], field);
-    }
-
     for (int rg = 0; rg < numRowGroups; ++rg) {
         const auto rowGroup = metadata->RowGroup(rg);
         auto& ranges = RowGroupRanges[static_cast<size_t>(rg)];
@@ -529,13 +525,12 @@ void TParquetFileData::LoadRowGroupRanges()
             ranges[field].MayBeValue = rowGroup->num_rows() > 0;
         }
 
-        for (int column = 0; column < metadata->num_columns(); ++column) {
-            const auto* descriptor = metadata->schema()->Column(column);
-            auto found = fieldByName.find(descriptor->name());
-            if (found == fieldByName.end()) {
-                continue; // nested/unsupported schema shape
+        for (size_t field = 0; field < FileNames.size(); ++field) {
+            const int column = ColumnScanColumns[field];
+            if (column < 0) {
+                continue;
             }
-            const size_t field = found->second;
+            const auto* descriptor = metadata->schema()->Column(column);
             auto& range = ranges[field];
             const auto typeId = FileSchema->field(static_cast<int>(field))->type()->id();
             range.MayBeNaN =
@@ -994,11 +989,14 @@ TSchema TParquetSource::Schema(NQumir::NAst::TTypeFactory& types) const {
 void TParquetFileData::LoadStandardColumnStats(TStats& stats)
 {
     auto metadata = FileReader->parquet_reader()->metadata();
-    const int numColumns = metadata->num_columns();
     const int numRowGroups = metadata->num_row_groups();
     const parquet::SchemaDescriptor* schema = metadata->schema();
 
-    for (int c = 0; c < numColumns; ++c) {
+    for (size_t field = 0; field < FileNames.size(); ++field) {
+        const int c = ColumnScanColumns[field];
+        if (c < 0) {
+            continue;
+        }
         const parquet::ColumnDescriptor* descr = schema->Column(c);
         const parquet::Type::type physType = descr->physical_type();
         const bool isFloat =
@@ -1083,7 +1081,7 @@ void TParquetFileData::LoadStandardColumnStats(TStats& stats)
             continue;
         }
 
-        auto& columnStats = stats.ColumnStats[descr->name()];
+        auto& columnStats = stats.ColumnStats[FileNames[field]];
         if (!columnStats) {
             columnStats = std::make_shared<TStats::TColumnStats>();
         }
@@ -1320,14 +1318,17 @@ std::vector<NScheduler::TScanRowGroup> TParquetFile::ScanRowGroupsForColumns(
         return Data_->RowGroups;
     }
     auto groups = Data_->RowGroups;
-    const auto columns = FileColumnIndexes(*Data_, *columnNames);
+    const auto fields = FileColumnIndexes(*Data_, *columnNames);
     const auto metadata = Data_->FileReader->parquet_reader()->metadata();
     for (auto& group : groups) {
         group.ByteSize = 0;
         const auto rowGroup = metadata->RowGroup(static_cast<int>(group.RowGroup));
-        for (int column : columns) {
-            group.ByteSize += rowGroup->ColumnChunk(column)
-                ->total_uncompressed_size();
+        for (int field : fields) {
+            const int column = Data_->ColumnScanColumns[static_cast<size_t>(field)];
+            if (column >= 0) {
+                group.ByteSize += rowGroup->ColumnChunk(column)
+                    ->total_uncompressed_size();
+            }
         }
     }
     return groups;
@@ -1403,8 +1404,8 @@ std::optional<TLateMaterializationCost> TParquetRowLookup::EstimateLookup(
 {
     auto metadata = Data_->FileReader->parquet_reader()->metadata();
     std::unordered_map<std::string, int> columnIndexes;
-    for (int i = 0; i < static_cast<int>(Data_->FileNames.size()); ++i) {
-        columnIndexes.emplace(Data_->FileNames[static_cast<size_t>(i)], i);
+    for (size_t field = 0; field < Data_->FileNames.size(); ++field) {
+        columnIndexes.emplace(Data_->FileNames[field], Data_->ColumnScanColumns[field]);
     }
 
     auto normalize = [&](std::span<const std::string> columns)
@@ -1417,7 +1418,7 @@ std::optional<TLateMaterializationCost> TParquetRowLookup::EstimateLookup(
                 continue;
             }
             auto it = columnIndexes.find(column);
-            if (it == columnIndexes.end()) {
+            if (it == columnIndexes.end() || it->second < 0) {
                 return std::nullopt;
             }
             if (seen.insert(it->second).second) {

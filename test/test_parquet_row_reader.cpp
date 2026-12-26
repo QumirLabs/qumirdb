@@ -393,7 +393,7 @@ TEST(ParquetRowReaderTest, RejectsWideFixedLengthDecimal) {
         NQumir::TError);
 }
 
-TEST(ParquetRowReaderTest, RejectsNestedFileSchema) {
+TEST(ParquetRowReaderTest, RejectsNestedColumn) {
     const std::string path = "/tmp/test_parquet_row_reader_nested_qdb.parquet";
 
     arrow::Int64Builder values;

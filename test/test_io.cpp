@@ -827,6 +827,24 @@ TEST(IOTest, EstimateLookupChargesPagesNotWholeChunks) {
     EXPECT_EQ(withLocator->NarrowBytes, few->NarrowBytes);
     EXPECT_EQ(withLocator->LookupBytes, few->LookupBytes);
 
+    // A nested field with several leaves does not shift the chunks of the columns after it, and a
+    // leaf with the name of a column leaves the statistics of that column alone.
+    const std::string nestedPath = "/tmp/test_io_qdb_estimate_nested.parquet";
+    const auto zeros = arrow::MakeArrayFromScalar(arrow::Int64Scalar(0), rowCount).ValueOrDie();
+    const auto leaves = arrow::StructArray::Make(
+        {zeros, zeros}, std::vector<std::string>{"id", "other"}).ValueOrDie();
+    WriteParquet(nestedPath, batch->AddColumn(0, "nested", leaves).ValueOrDie(), rowCount);
+    NQdb::TParquetFile nestedFile(nestedPath);
+    auto nested = nestedFile.MakeLookupSource()->EstimateLookup(early, fetch, 2);
+    ASSERT_TRUE(nested);
+    EXPECT_EQ(nested->NarrowBytes, few->NarrowBytes);
+    EXPECT_EQ(nested->LookupBytes, few->LookupBytes);
+    EXPECT_EQ(nestedFile.ScanRowGroups(TColumnNames{"id"})[0].ByteSize,
+        file.ScanRowGroups(TColumnNames{"id"})[0].ByteSize);
+    EXPECT_EQ(nestedFile.Stats()->ColumnStats.size(), 2u);
+    EXPECT_FALSE(nestedFile.MakeLookupSource()->EstimateLookup(
+        early, std::vector<std::string>{"nested"}, 2));
+
     EXPECT_FALSE(file.MakeLookupSource()->EstimateLookup(early, fetch, 0));
     EXPECT_FALSE(file.MakeLookupSource()->EstimateLookup(early, std::vector<std::string>{}, 2));
     EXPECT_FALSE(file.MakeLookupSource()->EstimateLookup(
