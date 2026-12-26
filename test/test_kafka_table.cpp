@@ -58,6 +58,7 @@
 #include <fstream>
 #include <future>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -718,6 +719,11 @@ public:
         return Reader_;
     }
 
+    // What the queries sent from now on run with.
+    NScheduler::TSettings& Settings() {
+        return Settings_;
+    }
+
     // `keys` are more lines of [kafka], such as "end = latest".
     void AddKafkaTable(const std::string& name, const std::string& brokers, const std::string& topic,
         std::string_view keys)
@@ -902,6 +908,41 @@ std::string Qty(double qty) {
     return std::format("{}", qty);
 }
 
+// The starts of the windows of HOP(slide, size, offset) that hold `ts`: offset + n * slide, n >= 0.
+std::vector<int64_t> WindowStarts(int64_t ts, int64_t slide, int64_t size, int64_t offset) {
+    std::vector<int64_t> starts;
+    for (int64_t start = offset; start <= ts; start += slide) {
+        if (ts < start + size) {
+            starts.push_back(start);
+        }
+    }
+    return starts;
+}
+
+// Sends `sql` over table stream, which has no end, once the node's scheduler knows the node.
+std::pair<TActorId, std::future<TExecuteQueryResponse>> SendTailing(
+    TKafkaNode& node, TMockKafka& kafka, const std::string& sql, std::shared_ptr<TAnswerText> text)
+{
+    EXPECT_TRUE(node.Run("SELECT ts FROM events"));
+    node.AddKafkaTable("stream", kafka.Brokers(), "events", "");
+    return node.Send(sql, std::move(text));
+}
+
+// Cancels a query that runs still, and waits for its graph to go.
+void CancelTailing(TKafkaNode& node, std::pair<TActorId, std::future<TExecuteQueryResponse>>& sent) {
+    ASSERT_NE(sent.second.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+    node.Cancel(sent.first);
+    ASSERT_EQ(sent.second.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_FALSE(sent.second.get().Response);
+    node.AwaitGraphs();
+}
+
+// Whether no row past `expected` comes within 300 ms.
+bool NoMoreRows(TAnswerText& text, const std::vector<std::string>& expected) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    return RowsSoFar(text) == Sorted(expected);
+}
+
 } // namespace
 
 TEST_F(KafkaQuery, ScansEveryPartition) {
@@ -1058,6 +1099,153 @@ TEST_F(KafkaQuery, HopPassesTheRowsOfAStreamOn) {
     ASSERT_EQ(answer.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     EXPECT_FALSE(answer.get().Response);
     Node.AwaitGraphs();
+}
+
+// An aggregate over HOP of a bounded read emits every window at its end, whatever the order of
+// the times across the partitions; a gap in the times leaves its windows out. The expected rows
+// are those of DuckDB over the same rows as VALUES, grouped by computed windows.
+TEST_F(KafkaQuery, HopAggregatesABoundedRead) {
+    // Times 0 to 12 and 40 to 45, dealt over three partitions in messages of two rows.
+    Kafka.CreateTopic("mixed", 3);
+    std::vector<TRow> rows;
+    for (int64_t ts = 0; ts < 46; ++ts) {
+        if (ts <= 12 || ts >= 40) {
+            rows.push_back(MakeRow(ts));
+        }
+    }
+    for (int32_t partition = 0; partition < 3; ++partition) {
+        std::vector<TRow> value;
+        for (const auto& row : rows) {
+            if (row.Ts % 3 == partition) {
+                value.push_back(row);
+            }
+            if (value.size() == 2) {
+                Kafka.Produce("mixed", partition, Value(value));
+                value.clear();
+            }
+        }
+        if (!value.empty()) {
+            Kafka.Produce("mixed", partition, Value(value));
+        }
+    }
+    Kafka.Flush();
+    Node.AddKafkaTable("mixed", Kafka.Brokers(), "mixed", "end = latest");
+    // Tumbling, sliding, and sliding past an offset.
+    for (const auto& [slide, size, offset] : {std::tuple{4, 4, 0}, {3, 6, 0}, {5, 10, 2}}) {
+        const auto sql = std::format("SELECT window_start, kind, count(*), sum(side), max(ts) "
+            "FROM HOP(mixed, ts, {}, {}, {}) GROUP BY window_start, kind", slide, size, offset);
+        std::map<std::pair<int64_t, int32_t>, std::tuple<int64_t, int64_t, int64_t>> windows;
+        for (const auto& row : rows) {
+            for (const auto start : WindowStarts(row.Ts, slide, size, offset)) {
+                auto& [count, sides, last] = windows[{start, row.Kind}];
+                ++count;
+                sides += row.Side;
+                last = std::max(last, row.Ts);
+            }
+        }
+        std::vector<std::string> expected;
+        for (const auto& [key, value] : windows) {
+            expected.push_back(std::format("{},{},{},{},{}",
+                key.first, key.second, std::get<0>(value), std::get<1>(value), std::get<2>(value)));
+        }
+        const auto answer = Node.Run(sql);
+        ASSERT_TRUE(answer) << sql << ": " << answer.error().what();
+        EXPECT_EQ(SortedRows(*answer), Sorted(expected)) << sql;
+    }
+}
+
+// The watermark is the least over the partitions: one that has sent no row holds every window,
+// and its first row closes those that start before the windows of the least time.
+TEST_F(KafkaQuery, ASilentPartitionHoldsTheHopWindows) {
+    const auto text = std::make_shared<TAnswerText>();
+    auto sent = SendTailing(Node, Kafka,
+        "SELECT window_start, count(*) FROM HOP(stream, ts, 4, 8) GROUP BY window_start", text);
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    EXPECT_TRUE(RowsSoFar(*text).empty()) << testing::PrintToString(RowsSoFar(*text));
+    // Times 16 in partition 2, 9 and 15 last in the others: time 9 lies in windows 4 and 8.
+    AddMessage(2, 1);
+    Kafka.Flush();
+    const std::vector<std::string> expected = {"0,8"};
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    EXPECT_TRUE(NoMoreRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    ASSERT_NO_FATAL_FAILURE(CancelTailing(Node, sent));
+}
+
+// Each row that raises the least time over the partitions closes the windows before its own.
+TEST_F(KafkaQuery, HopWindowsCloseWhileTailing) {
+    AddMessage(2, 1);
+    Kafka.Flush();
+    const auto text = std::make_shared<TAnswerText>();
+    auto sent = SendTailing(Node, Kafka,
+        "SELECT window_start, count(*) FROM HOP(stream, ts, 4, 4) GROUP BY window_start", text);
+    // Times 9, 15 and 16 last in partitions 0, 1 and 2.
+    std::vector<std::string> expected = {"0,4", "4,4"};
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    EXPECT_TRUE(NoMoreRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    // Times 18, 15 and 16.
+    AddMessage(0, 2);
+    Kafka.Flush();
+    expected.push_back("8,4");
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    // Times 18, 19 and 16: window 16 waits for a time past 19 in partition 2.
+    AddMessage(1, 1);
+    Kafka.Flush();
+    expected.push_back("12,4");
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    EXPECT_TRUE(NoMoreRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    ASSERT_NO_FATAL_FAILURE(CancelTailing(Node, sent));
+}
+
+// The scan of HOP's time checks that it never decreases within a partition (#1254).
+TEST_F(KafkaQuery, ADecreasingTimeFailsTheHopAggregate) {
+    Kafka.Produce("events", 0, Value(std::vector{MakeRow(3)}));
+    Kafka.Flush();
+    const auto answer = Node.Run("SELECT window_start, count(*) FROM HOP(events, ts, 4, 4) GROUP BY window_start");
+    ASSERT_FALSE(answer);
+    EXPECT_NE(std::string(answer.error().what()).find("partition 0 offset 5: event time 3 in column ts is before 9"),
+        std::string::npos) << answer.error().what();
+}
+
+// The windows of a stream that probes a join with a Parquet table close while it tails: the
+// built table passes the watermarks of the stream on.
+TEST_F(KafkaQuery, HopWindowsJoinAParquetTable) {
+    ASSERT_NO_FATAL_FAILURE(AddSyms(Node));
+    AddMessage(2, 1);
+    Kafka.Flush();
+    const auto text = std::make_shared<TAnswerText>();
+    auto sent = SendTailing(Node, Kafka, "SELECT window_start, s.name, count(*) FROM HOP(stream, ts, 4, 4) h "
+        "JOIN syms s ON h.kind = s.id WHERE s.id < 3 GROUP BY window_start, s.name", text);
+    // The least time, 9, closes windows 0 and 4.
+    std::map<std::pair<int64_t, int32_t>, int64_t> windows;
+    for (const auto& row : Rows) {
+        if (row.Ts < 8 && row.Kind < 3) {
+            ++windows[{row.Ts / 4 * 4, row.Kind}];
+        }
+    }
+    std::vector<std::string> expected;
+    for (const auto& [key, count] : windows) {
+        expected.push_back(std::format("{},k{},{}", key.first, key.second, count));
+    }
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    EXPECT_TRUE(NoMoreRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    ASSERT_NO_FATAL_FAILURE(CancelTailing(Node, sent));
+}
+
+// An outer join builds the table, its null-supplying side, also on the symmetric join table,
+// which would hold the watermarks of the stream to its end.
+TEST_F(KafkaQuery, HopWindowsOuterJoinAParquetTable) {
+    ASSERT_NO_FATAL_FAILURE(AddSyms(Node));
+    Node.Settings().Join.Table = NScheduler::EJoinTableKind::Symmetric;
+    AddMessage(2, 1);
+    Kafka.Flush();
+    const auto text = std::make_shared<TAnswerText>();
+    auto sent = SendTailing(Node, Kafka, "SELECT window_start, count(*), count(s.name) FROM HOP(stream, ts, 4, 4) h "
+        "LEFT JOIN (SELECT id, name FROM syms WHERE id < 3) s ON h.kind = s.id GROUP BY window_start", text);
+    // Kinds 3 and 4 find no name: times 3 and 4.
+    const std::vector<std::string> expected = {"0,4,3", "4,4,3"};
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    EXPECT_TRUE(NoMoreRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    ASSERT_NO_FATAL_FAILURE(CancelTailing(Node, sent));
 }
 
 // A table that starts at the end skips the messages written before its query.

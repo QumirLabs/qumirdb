@@ -1,0 +1,31 @@
+(query
+  (select
+    (select-list
+      (item
+        (call sum n)
+      )
+    )
+    (from
+      (subquery-table as w
+        (query
+          (select
+            (select-list
+              (item
+                k
+              )
+              (item as n
+                (call count *)
+              )
+            )
+            (from
+              (unknown-table)
+            )
+            (group-by
+              k
+            )
+          )
+        )
+      )
+    )
+  )
+)

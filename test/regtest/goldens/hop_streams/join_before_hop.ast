@@ -1,0 +1,12 @@
+(query
+  (select
+    (select-list
+      (item
+        (call count *)
+      )
+    )
+    (from
+      (unknown-table)
+    )
+  )
+)

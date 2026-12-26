@@ -1075,7 +1075,9 @@ constexpr uint64_t MaxHopWindowsPerRow = 1000;
 // Support over streams and HOP windows grows step by step; the rest is refused
 // (wiki HOP-windows).
 TError NotSupportedOver(std::string_view construct, EWindowing windowing) {
-    const auto* over = windowing == EWindowing::Stream ? "a stream" : "HOP";
+    const auto* over = windowing == EWindowing::Stream ? "a stream"
+        : windowing == EWindowing::AggregatedStream ? "a windowed aggregate of a stream"
+        : "HOP";
     return TError(std::string(construct) + " over " + over + " is not supported");
 }
 
@@ -2987,6 +2989,10 @@ std::expected<TRelation, TError> BuildAggregate(
         return std::unexpected(
             TError("GROUPING SETS with COUNT(DISTINCT) is not supported yet"));
     }
+    // Its inner aggregate would take the watermarks that the outer one needs.
+    if (windowing == EWindowing::WindowedStream && collector.DistinctColumn()) {
+        return std::unexpected(TError("COUNT(DISTINCT) over a stream is not supported"));
+    }
 
     if (auto distinctColumn = collector.DistinctColumn()) {
         if (!computedKeys.empty()) {
@@ -3608,7 +3614,10 @@ std::expected<TRelation, TError> BuildSelect(
     if (windowing == EWindowing::Aggregated) {
         return std::unexpected(NotSupportedOver("an aggregate over an aggregate", windowing));
     }
-    if (windowing == EWindowing::Windowed && multiSet) {
+    if (windowing == EWindowing::AggregatedStream) {
+        return std::unexpected(NotSupportedOver("an aggregate", windowing));
+    }
+    if ((windowing == EWindowing::Windowed || windowing == EWindowing::WindowedStream) && multiSet) {
         return std::unexpected(NotSupportedOver("GROUPING SETS, ROLLUP or CUBE", windowing));
     }
     // Above the aggregate, window_end comes from the window start key.

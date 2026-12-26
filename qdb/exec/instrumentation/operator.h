@@ -65,8 +65,10 @@ struct TOperatorInstrumentation {
     // A retained batch of `input` was given back.
     void ReleaseInput(const TRowSet& rowSet, size_t input);
 
-    // `side` numbers the hash tables of the operator: the sides of a join, or
-    // the sets of a grouping-sets aggregate.
+    // `side` numbers the hash tables of the operator: the sides of a join, the
+    // sets of a grouping-sets aggregate, or the open windows of a windowed one.
+    // A side observed after its release is a new table: the groups of the old
+    // one stay counted.
     void ObserveHash(
         void* table,
         size_t side,
@@ -88,6 +90,9 @@ private:
     std::vector<uint64_t> Capacities_;
     std::vector<uint64_t> Groups_;
     std::vector<uint64_t> Memory_;
+    std::vector<bool> Released_;
+    // The groups of the tables a new one replaced at their side.
+    uint64_t ReplacedGroups_ = 0;
     // The rebuilds of an aggregate table in the row layout at the last
     // observation; 0 while it is swiss.
     std::vector<uint64_t> RowRebuilds_;

@@ -1,0 +1,23 @@
+(query
+  (select
+    (select-list
+      (item
+        window_start
+      )
+      (item as n
+        (call count *)
+      )
+    )
+    (from
+      (unknown-table)
+    )
+    (group-by
+      window_start
+    )
+  )
+  (order-by
+    (order asc
+      n
+    )
+  )
+)

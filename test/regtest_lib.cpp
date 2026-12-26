@@ -95,6 +95,11 @@ std::unique_ptr<TMockSource> MakePlanSource(std::string_view table) {
     if (table == "u") {
         return std::make_unique<TMockSource>(std::vector<std::string>{"a"});
     }
+    if (table == "events") {
+        auto stream = std::make_unique<TMockSource>(std::vector<std::string>{"ts", "k", "v"});
+        stream->Stream = true;
+        return stream;
+    }
     if (table == "customer_address") {
         return std::make_unique<TMockSource>(
             std::vector<std::string>{"ca_zip"},

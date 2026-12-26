@@ -709,6 +709,52 @@ TEST(OperatorInstrumentation, KernelsReportTheirHashTables) {
     Release(&groups);
 }
 
+// The windowed aggregate reports the table of each window. A closed window hands its id on, and
+// the table of the next one counts as new: the groups add up, and so do the rehashes of each
+// table from its own 8 slots, while the memory peak stays that of one window.
+TEST(OperatorInstrumentation, WindowedAggregateReportsTheTableOfEachWindow) {
+    auto i64 = TestTypes().MakeInteger();
+    const auto& inputType = *TestTypes().MakeStruct({{"w", i64}, {"k", i64}});
+    auto spec = NKernel::BuildAggregateKernelSpec(
+        TestTypes(), TestAnnotation(), inputType, {"w", "k"}, {{.Name = "n", .Func = "count"}});
+    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    const auto kernel = NTest::CompileAggregateKernel(compiler, spec, EPipelineSinkKind::WindowedAggregate);
+    TOperatorInstrumentation counters;
+    counters.Kernel = MeasurementKernel();
+    NTest::TStageKernelRun run(kernel.Slot,
+        NTest::AggregateWords(kernel, {.InitialCapacity = 8}, NScheduler::FallbackPipelineWindowRows,
+            TAggregateWindow{.Column = 0, .Width = 8}),
+        &counters);
+    // Windows 0, 10 and 20, one at a time, of 10 groups each: a table of 8 slots doubles once.
+    std::array<int64_t, 30> starts;
+    std::array<int64_t, 30> keys;
+    for (size_t i = 0; i < starts.size(); ++i) {
+        starts[i] = static_cast<int64_t>(i / 10 * 10);
+        keys[i] = static_cast<int64_t>(i % 10);
+    }
+    uint64_t windowPeak = 0;
+    for (size_t window = 0; window < 3; ++window) {
+        std::array columns{
+            TColumn{.Data = reinterpret_cast<char*>(starts.data() + window * 10)},
+            TColumn{.Data = reinterpret_cast<char*>(keys.data() + window * 10)},
+        };
+        run.Add(TRowSet{.ColumnCount = 2, .RowCount = 10, .Columns = columns.data(), .RefCount = 1});
+        run.PushWatermark(window * 10 + 10);
+        run.Run();
+        windowPeak = window == 0 ? counters.HashMemoryPeakBytes : windowPeak;
+    }
+    auto outputs = run.TakeOutputs();
+    EXPECT_EQ(outputs.size(), 3u);
+    for (auto& output : outputs) {
+        Release(&output);
+    }
+    EXPECT_EQ(counters.Groups, 30u);
+    EXPECT_EQ(counters.Rehashes, 3u);
+    EXPECT_EQ(counters.HashCapacity, 16u);
+    EXPECT_GT(windowPeak, 0u);
+    EXPECT_EQ(counters.HashMemoryPeakBytes, windowPeak);
+}
+
 TEST(OperatorInstrumentation, ThreadCpuExcludesSleepingAndSurvivesWorkerMigration) {
     class TSleepTask final : public ITask {
     public:
