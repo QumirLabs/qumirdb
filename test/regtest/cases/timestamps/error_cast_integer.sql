@@ -1,0 +1,1 @@
+SELECT CAST(id AS TIMESTAMP) AS t FROM stamps;

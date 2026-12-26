@@ -133,13 +133,13 @@ TRepresentedKeyType RepresentKeyType(NQumir::NAst::TTypeFactory& types, const NQ
 
     const bool nullable = IsNullableType(original);
     auto inner = nullable ? UnwrapNullableType(original) : original;
-    // A decimal key is its storage: a BinInt, or the plain i64 of p <= 18. A DATE key
-    // is its storage integer, as kernels read it.
+    // A decimal key is its storage: a BinInt, or the plain i64 of p <= 18. A DATE,
+    // TIMESTAMP or INTERVAL key is its storage integer, as kernels read it.
     if (auto decimal = DecimalSpecOf(inner)) {
         inner = DecimalStorageType(types, *decimal);
     }
-    if (const auto* date = DateStorageType(inner)) {
-        inner = date;
+    if (const auto* storage = TemporalStorageType(inner)) {
+        inner = storage;
     }
     if (IsBinIntStorageType(inner)) {
         auto storage = BinIntStorageType(types);

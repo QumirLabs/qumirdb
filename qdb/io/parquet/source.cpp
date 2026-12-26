@@ -63,6 +63,7 @@ TTypePtr ArrowTypeToQumir(NQumir::NAst::TTypeFactory& types, const std::shared_p
         case arrow::Type::LARGE_STRING: return types.Make<NQumir::NAst::TStringType>();
         case arrow::Type::DATE32: return MakeDateType(types);
         case arrow::Type::DATE64: return types.MakeInteger(TIntegerType::I64);
+        case arrow::Type::TIMESTAMP: return MakeTimestampType(types);
         case arrow::Type::DECIMAL128: {
             auto decimal = std::static_pointer_cast<arrow::Decimal128Type>(type);
             return MakeDecimalType(types, {decimal->precision(), decimal->scale()});
@@ -81,9 +82,14 @@ TTypePtr ArrowFieldToQumir(NQumir::NAst::TTypeFactory& types, const std::shared_
     return type;
 }
 
+// `scanned`: whether the column scan reads the column. A TIMESTAMP it does not read is an
+// INT96 one, deprecated by Parquet, which qdb leaves untyped rather than convert inexactly.
 TColumnSchema ColumnSchemaOf(
-    NQumir::NAst::TTypeFactory& types, std::string_view name, const std::shared_ptr<arrow::Field>& field)
+    NQumir::NAst::TTypeFactory& types, std::string_view name, const std::shared_ptr<arrow::Field>& field, bool scanned)
 {
+    if (field->type()->id() == arrow::Type::TIMESTAMP && !scanned) {
+        return {.Name = name, .Type = nullptr, .UnsupportedType = "INT96"};
+    }
     TColumnSchema column{.Name = name, .Type = ArrowFieldToQumir(types, field)};
     if (!column.Type) {
         column.UnsupportedType = field->type()->name();
@@ -97,8 +103,8 @@ TColumnSchema ColumnSchemaOf(
 struct TBatchData {
     std::shared_ptr<arrow::RecordBatch> Batch;
     std::vector<TColumn> Columns;
-    // Decimal values copied to the width of their storage.
-    std::vector<std::shared_ptr<arrow::Buffer>> DecimalValues;
+    // Decimal values copied to the width of their storage, timestamps converted to microseconds.
+    std::vector<std::shared_ptr<arrow::Buffer>> ConvertedValues;
     // Per column: the dictionary that its codes index, else null.
     std::vector<std::shared_ptr<const TScanDictionary>> Dictionaries;
 };
@@ -116,8 +122,24 @@ char* NumericData(const std::shared_ptr<arrow::Array>& arr) {
 
 arrow::MemoryPool* GetMemoryPool();
 
-// The column of `arr`; a decimal stored wider than its storage leaves its copy in `decimals`.
-TColumn ArrayColumn(const std::shared_ptr<arrow::Array>& arr, std::vector<std::shared_ptr<arrow::Buffer>>& decimals)
+// The microseconds of a timestamp array of another unit, from Arrow's reader of a lookup.
+std::shared_ptr<arrow::Buffer> TimestampMicrosValues(const arrow::Array& arr) {
+    const auto unit = static_cast<const arrow::TimestampType&>(*arr.type()).unit();
+    const auto& typed = static_cast<const arrow::TimestampArray&>(arr);
+    auto values = arrow::AllocateBuffer(arr.length() * static_cast<int64_t>(sizeof(int64_t)), GetMemoryPool());
+    if (!values.ok()) {
+        throw std::runtime_error(values.status().ToString());
+    }
+    auto* micros = reinterpret_cast<int64_t*>((*values)->mutable_data());
+    for (int64_t row = 0; row < arr.length(); ++row) {
+        micros[row] = arr.IsNull(row) ? 0 : TimestampMicros(typed.Value(row), unit);
+    }
+    return std::move(*values);
+}
+
+// The column of `arr`; a decimal stored wider than its storage, or a timestamp not in
+// microseconds, leaves its copy in `converted`.
+TColumn ArrayColumn(const std::shared_ptr<arrow::Array>& arr, std::vector<std::shared_ptr<arrow::Buffer>>& converted)
 {
     TColumn col{};
     if (arr->null_count() > 0) {
@@ -146,7 +168,17 @@ TColumn ArrayColumn(const std::shared_ptr<arrow::Array>& arr, std::vector<std::s
         case arrow::Type::DECIMAL128: {
             auto values = DecimalStorageValues(*arr, GetMemoryPool());
             col.Data = const_cast<char*>(reinterpret_cast<const char*>(values->data()));
-            decimals.push_back(std::move(values));
+            converted.push_back(std::move(values));
+            break;
+        }
+        case arrow::Type::TIMESTAMP: {
+            if (static_cast<const arrow::TimestampType&>(*arr->type()).unit() == arrow::TimeUnit::MICRO) {
+                col.Data = NumericData(arr);
+                break;
+            }
+            auto values = TimestampMicrosValues(*arr);
+            col.Data = const_cast<char*>(reinterpret_cast<const char*>(values->data()));
+            converted.push_back(std::move(values));
             break;
         }
         case arrow::Type::BOOL: {
@@ -196,7 +228,7 @@ void RecordBatchToRowSet(
     data->Dictionaries = std::move(dictionaries);
 
     for (int32_t i = 0; i < numCols; ++i) {
-        data->Columns[i] = ArrayColumn(data->Batch->column(i), data->DecimalValues);
+        data->Columns[i] = ArrayColumn(data->Batch->column(i), data->ConvertedValues);
         if (static_cast<size_t>(i) < data->Dictionaries.size() && data->Dictionaries[i]) {
             data->Columns[i].Dictionary = &data->Dictionaries[i]->Handle;
         }
@@ -537,6 +569,32 @@ void TParquetFileData::LoadRowGroupRanges()
                     auto typed = std::static_pointer_cast<parquet::Int64Statistics>(stats);
                     const int64_t lo = typed->min();
                     const int64_t hi = typed->max();
+                    if (lo <= hi) {
+                        range.MinValue = std::bit_cast<uint64_t>(lo);
+                        range.MaxValue = std::bit_cast<uint64_t>(hi);
+                        range.HasBounds = true;
+                        range.I64Bounds = true;
+                    }
+                    break;
+                }
+                case arrow::Type::TIMESTAMP: {
+                    // Bounds in microseconds: nanoseconds widen outward, milliseconds that
+                    // overflow give none.
+                    const auto unit = TimestampUnitOf(*descriptor);
+                    if (!unit) {
+                        break;
+                    }
+                    auto typed = std::static_pointer_cast<parquet::Int64Statistics>(stats);
+                    int64_t lo = typed->min();
+                    int64_t hi = typed->max();
+                    if (*unit == arrow::TimeUnit::NANO) {
+                        lo = lo / 1'000 - (lo % 1'000 < 0);
+                        hi = hi / 1'000 + (hi % 1'000 > 0);
+                    } else if (*unit == arrow::TimeUnit::MILLI
+                        && (__builtin_mul_overflow(lo, int64_t{1'000}, &lo) || __builtin_mul_overflow(hi, int64_t{1'000}, &hi)))
+                    {
+                        break;
+                    }
                     if (lo <= hi) {
                         range.MinValue = std::bit_cast<uint64_t>(lo);
                         range.MaxValue = std::bit_cast<uint64_t>(hi);
@@ -917,8 +975,8 @@ TSchema TParquetSource::Schema(NQumir::NAst::TTypeFactory& types) const {
     TSchema schema;
     schema.Columns.reserve(SelectedColumns_.size() + (RowIdRequested() ? 1 : 0));
     for (const int field : SelectedColumns_) {
-        schema.Columns.push_back(ColumnSchemaOf(
-            types, File_->FileNames[static_cast<size_t>(field)], File_->FileSchema->field(field)));
+        schema.Columns.push_back(ColumnSchemaOf(types, File_->FileNames[static_cast<size_t>(field)],
+            File_->FileSchema->field(field), File_->ColumnScanColumns[static_cast<size_t>(field)] >= 0));
     }
     if (RowIdRequested()) {
         schema.Columns.push_back({
@@ -1165,8 +1223,8 @@ TSchema TParquetFile::Schema(NQumir::NAst::TTypeFactory& types) const
     TSchema schema;
     schema.Columns.reserve(Data_->FileNames.size());
     for (size_t field = 0; field < Data_->FileNames.size(); ++field) {
-        schema.Columns.push_back(ColumnSchemaOf(
-            types, Data_->FileNames[field], Data_->FileSchema->field(static_cast<int>(field))));
+        schema.Columns.push_back(ColumnSchemaOf(types, Data_->FileNames[field],
+            Data_->FileSchema->field(static_cast<int>(field)), Data_->ColumnScanColumns[field] >= 0));
     }
     return schema;
 }

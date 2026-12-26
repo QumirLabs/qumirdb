@@ -1,4 +1,5 @@
 #include <qdb/io/parquet/row_reader.h>
+#include <qdb/io/parquet/column_scan.h>
 
 #include <qumir/error.h>
 
@@ -113,6 +114,10 @@ TCompiledColumn CompileColumn(
                 column.Read = EColumnRead::Primitive;
                 column.StorageType = arrow::int64();
                 column.DecimalStorage = true;
+            } else if (const auto unit = TimestampUnitOf(*descriptor); type == arrow::Type::TIMESTAMP && unit) {
+                // The values in the column's own unit, which the batch converts to microseconds.
+                column.Read = EColumnRead::Primitive;
+                column.StorageType = arrow::timestamp(*unit);
             }
             break;
         case parquet::Type::FLOAT:

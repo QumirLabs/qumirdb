@@ -5,6 +5,7 @@
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
+#include <qdb/plan/types/type_text.h>
 
 #include <qumir/error.h>
 #include <qumir/parser/ast.h>
@@ -33,8 +34,8 @@ TTypePtr AggregateResultType(NQumir::NAst::TTypeFactory& types, const std::strin
             TTypePtr dateType = MakeDateType(types, TIntegerType::I64);
             return nullable ? MakeNullableType(types, std::move(dateType)) : dateType;
         }
-        if (IsDateType(inner) && (func == "sum" || func == "avg")) {
-            throw NQumir::TError("function " + func + "(DATE) does not exist");
+        if (IsTemporalType(inner) && (func == "sum" || func == "avg")) {
+            throw NQumir::TError("function " + func + "(" + SqlTypeName(inner) + ") does not exist");
         }
         if (inner && inner->Kind == TIntegerType::TypeId) {
             // i64 state for every integer aggregate, incl. min/max over narrow ints.

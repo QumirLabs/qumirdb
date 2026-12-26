@@ -1,0 +1,3 @@
+sort [id asc]
+└─ project (id, plus, plus_left, minus, difference, since_epoch, times, interval_minus, date_plus)
+   └─ source stamps AS stamps

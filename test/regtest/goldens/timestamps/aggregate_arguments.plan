@@ -1,0 +1,4 @@
+project (next_day, hour_later, second_before, days)
+└─ aggregate aggs=[max_0=max, max_1=max, min_0=min, max_2=max]
+   └─ project (arg_0, arg_1, arg_2, arg_3)
+      └─ source stamps AS stamps

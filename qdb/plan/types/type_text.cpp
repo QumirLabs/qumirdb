@@ -54,6 +54,17 @@ std::expected<TTypePtr, std::string> BuildDate(TTypeFactory& types, TArgs args) 
     return MakeDateType(types, kind);
 }
 
+// `<named TIMESTAMP [i64]>` and `<named INTERVAL [i64]>`: an i64 of microseconds.
+std::expected<TTypePtr, std::string> BuildMicros(TTypeFactory& types, TArgs args, std::string_view name) {
+    auto maybeStorage = args.size() == 1 && args[0].Kind == TGenericArg::EKind::Type
+        ? TMaybeType<TIntegerType>(args[0].Type)
+        : TMaybeType<TIntegerType>(nullptr);
+    if (!maybeStorage || maybeStorage.Cast()->Width != TIntegerType::I64) {
+        return std::unexpected(std::string(name) + " expects an i64 storage argument");
+    }
+    return name == "TIMESTAMP" ? MakeTimestampType(types) : MakeIntervalType(types);
+}
+
 std::expected<TTypePtr, std::string> BuildDecimal(TTypeFactory& types, TArgs args) {
     if (args.size() != 2 || args[0].Kind != TGenericArg::EKind::Value ||
         args[1].Kind != TGenericArg::EKind::Value)
@@ -77,6 +88,12 @@ const NCore::TTypeParserMap& TypeParsers() {
     static const NCore::TTypeParserMap parsers = {
         {"Nullable", BuildNullable},
         {"DATE", BuildDate},
+        {"TIMESTAMP", [](TTypeFactory& types, TArgs args) {
+            return BuildMicros(types, std::move(args), "TIMESTAMP");
+        }},
+        {"INTERVAL", [](TTypeFactory& types, TArgs args) {
+            return BuildMicros(types, std::move(args), "INTERVAL");
+        }},
         {"DECIMAL", [](TTypeFactory& types, TArgs args) {
             // A bare DECIMAL means the default precision and scale.
             return args.empty()
@@ -91,7 +108,8 @@ const NCore::TTypeParserMap& TypeParsers() {
 } // namespace
 
 const std::set<std::string>& PlanNamedTypes() {
-    static const std::set<std::string> names = {"Nullable", "DATE", "StringView", "OwnedString", "BinInt"};
+    static const std::set<std::string> names = {
+        "Nullable", "DATE", "TIMESTAMP", "INTERVAL", "StringView", "OwnedString", "BinInt"};
     return names;
 }
 
@@ -110,6 +128,12 @@ std::string SqlTypeName(const TTypePtr& type) {
     const TTypePtr value = UnwrapNullableType(type);
     if (IsDateType(value)) {
         return "DATE";
+    }
+    if (IsTimestampType(value)) {
+        return "TIMESTAMP";
+    }
+    if (IsIntervalType(value)) {
+        return "INTERVAL";
     }
     if (auto decimal = DecimalSpecOfValueType(value)) {
         return "DECIMAL(" + std::to_string(decimal->Precision) + "," + std::to_string(decimal->Scale) + ")";

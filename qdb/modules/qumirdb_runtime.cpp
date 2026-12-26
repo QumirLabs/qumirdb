@@ -572,6 +572,108 @@ int32_t qdb_sql_date(qdb_string_view date) {
     return days;
 }
 
+namespace {
+
+// The statuses of qdb_try_parse_timestamp.
+enum ETimestampInput : int32_t {
+    TimestampOk = 0,
+    TimestampSyntax = 1,
+    TimestampOffset = 2,
+    TimestampRange = 3,
+};
+
+constexpr int64_t MicrosPerDay = 86'400'000'000;
+
+bool TakeChar(std::string_view& text, char c) {
+    if (text.empty() || text.front() != c) {
+        return false;
+    }
+    text.remove_prefix(1);
+    return true;
+}
+
+// A time field of exactly two digits at the front of `text`, at most `limit`.
+bool TakeTwoDigits(std::string_view& text, int64_t limit, int64_t& value) {
+    if (text.size() < 2) {
+        return false;
+    }
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + 2, value);
+    if (ec != std::errc() || end != text.data() + 2 || value < 0 || value > limit) {
+        return false;
+    }
+    text.remove_prefix(2);
+    return true;
+}
+
+} // namespace
+
+int32_t qdb_try_parse_timestamp(qdb_string_view input, int64_t* micros) {
+    std::string_view text(reinterpret_cast<const char*>(input.Data), static_cast<size_t>(input.Size));
+    while (!text.empty() && text.front() == ' ') {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && text.back() == ' ') {
+        text.remove_suffix(1);
+    }
+    const size_t split = text.find_first_of("T ");
+    int32_t days = 0;
+    if (split == std::string_view::npos
+        || !qdb_try_parse_date({reinterpret_cast<const uint8_t*>(text.data()), static_cast<int64_t>(split)}, &days))
+    {
+        return TimestampSyntax;
+    }
+    auto time = text.substr(split + 1);
+    int64_t hour = 0;
+    int64_t minute = 0;
+    int64_t second = 0;
+    if (!TakeTwoDigits(time, 23, hour) || !TakeChar(time, ':') || !TakeTwoDigits(time, 59, minute)
+        || !TakeChar(time, ':') || !TakeTwoDigits(time, 59, second))
+    {
+        return TimestampSyntax;
+    }
+    int64_t fraction = 0;
+    if (TakeChar(time, '.')) {
+        static constexpr int64_t scale[] = {0, 100'000, 10'000, 1'000, 100, 10, 1};
+        const size_t digits = std::min(time.find_first_not_of("0123456789"), time.size());
+        const auto [end, ec] = std::from_chars(time.data(), time.data() + digits, fraction);
+        if (digits == 0 || digits > 6 || ec != std::errc()) {
+            return TimestampSyntax;
+        }
+        fraction *= scale[digits];
+        time.remove_prefix(digits);
+    }
+    TakeChar(time, 'Z');
+    if (!time.empty()) {
+        return time.front() == '+' || time.front() == '-' ? TimestampOffset : TimestampSyntax;
+    }
+    const int64_t timeOfDay = ((hour * 60 + minute) * 60 + second) * 1'000'000 + fraction;
+    int64_t result = 0;
+    if (__builtin_mul_overflow(static_cast<int64_t>(days), MicrosPerDay, &result)
+        || __builtin_add_overflow(result, timeOfDay, &result))
+    {
+        return TimestampRange;
+    }
+    *micros = result;
+    return TimestampOk;
+}
+
+int64_t qdb_sql_timestamp(qdb_string_view text) {
+    int64_t micros = 0;
+    const int32_t status = qdb_try_parse_timestamp(text, &micros);
+    if (status != TimestampOk && !NQdb::DeferRowError()) {
+        throw NQumir::TError(NQdb::TimestampInputError(status,
+            std::string_view(reinterpret_cast<const char*>(text.Data), static_cast<size_t>(text.Size))));
+    }
+    return micros;
+}
+
+int64_t qdb_temporal_overflow(int64_t kind) {
+    if (!NQdb::DeferRowError()) {
+        throw NQumir::TError(kind == 0 ? "timestamp out of range" : "interval out of range");
+    }
+    return 0;
+}
+
 // DATE literal + months at plan time, like qumirdb.oz's qdb_date_add_months: the day is
 // kept and clamped to the last day of the target month.
 int32_t qdb_sql_date_add_months(int32_t days, int64_t months) {
@@ -626,9 +728,70 @@ static int32_t ParseIntervalAmount(qdb_string_view amount) {
     return n;
 }
 
-// INTERVAL '<amount>' DAY -> days.
-int32_t qdb_sql_interval(qdb_string_view amount) {
-    return ParseIntervalAmount(amount);
+// INTERVAL '<amount>' MICROSECOND to DAY -> microseconds, a day being exactly 86400 s. The
+// amount may have a fraction, as long as the interval is a whole number of microseconds.
+int64_t qdb_sql_interval_micros(qdb_string_view amount, qdb_string_view unit) {
+    static constexpr std::pair<std::string_view, int64_t> units[] = {
+        {"microsecond", 1},
+        {"millisecond", 1'000},
+        {"second", 1'000'000},
+        {"minute", 60'000'000},
+        {"hour", 3'600'000'000},
+        {"day", MicrosPerDay},
+    };
+    std::string_view name(reinterpret_cast<const char*>(unit.Data), static_cast<size_t>(unit.Size));
+    if (name.ends_with('s')) {
+        name.remove_suffix(1);
+    }
+    const auto found = std::ranges::find(units, name, &std::pair<std::string_view, int64_t>::first);
+    if (found == std::end(units)) {
+        throw std::logic_error("qdb_sql_interval_micros: unit " + std::string(name));
+    }
+    std::string_view text(reinterpret_cast<const char*>(amount.Data), static_cast<size_t>(amount.Size));
+    while (!text.empty() && text.front() == ' ') {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && text.back() == ' ') {
+        text.remove_suffix(1);
+    }
+    const std::string written(text);
+    const bool negative = TakeChar(text, '-');
+    if (!negative) {
+        TakeChar(text, '+');
+    }
+    const size_t point = std::min(text.find('.'), text.size());
+    const auto whole = text.substr(0, point);
+    const auto digits = point < text.size() ? text.substr(point + 1) : std::string_view{};
+    int64_t wholeValue = 0;
+    int64_t fractionValue = 0;
+    const auto wholeRead = std::from_chars(whole.data(), whole.data() + whole.size(), wholeValue);
+    const auto fractionRead = std::from_chars(digits.data(), digits.data() + digits.size(), fractionValue);
+    if (wholeRead.ec == std::errc::result_out_of_range) {
+        throw NQumir::TError("interval field value out of range");
+    }
+    // At most 18 fraction digits, so that 10^digits fits an i64.
+    if (wholeRead.ec != std::errc() || wholeRead.ptr != whole.data() + whole.size() || digits.size() > 18
+        || (point < text.size() && (digits.empty() || fractionRead.ec != std::errc()
+            || fractionRead.ptr != digits.data() + digits.size())))
+    {
+        throw NQumir::TError("invalid input syntax for interval amount");
+    }
+    __int128 power = 1;
+    for (size_t i = 0; i < digits.size(); ++i) {
+        power *= 10;
+    }
+    const __int128 scaled = static_cast<__int128>(fractionValue) * found->second;
+    if (scaled % power != 0) {
+        throw NQumir::TError("an INTERVAL is a whole number of microseconds: '" + written + "' " + std::string(name));
+    }
+    __int128 micros = static_cast<__int128>(wholeValue) * found->second + scaled / power;
+    if (negative) {
+        micros = -micros;
+    }
+    if (micros < std::numeric_limits<int64_t>::min() || micros > std::numeric_limits<int64_t>::max()) {
+        throw NQumir::TError("interval field value out of range");
+    }
+    return static_cast<int64_t>(micros);
 }
 
 // INTERVAL '<amount>' MONTH|YEAR -> months, applied calendar-wise by the date kernels.
@@ -767,3 +930,18 @@ bool qdb_decimal_ge(qdb_bin_int left, qdb_bin_int right) {
 }
 
 } // extern "C"
+
+namespace NQdb {
+
+std::string TimestampInputError(int32_t status, std::string_view text) {
+    switch (status) {
+        case TimestampOffset:
+            return "a TIMESTAMP is UTC: only 'Z' may follow the time, not an offset: \"" + std::string(text) + "\"";
+        case TimestampRange:
+            return "timestamp out of range: \"" + std::string(text) + "\"";
+        default:
+            return "invalid input syntax for type timestamp: \"" + std::string(text) + "\"";
+    }
+}
+
+} // namespace NQdb

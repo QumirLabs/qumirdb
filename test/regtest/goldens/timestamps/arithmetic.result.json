@@ -1,0 +1,9 @@
+{
+  "schema": "<struct (id <named Nullable [i32]>) (plus <named Nullable [i64]>) (plus_left <named Nullable [i64]>) (minus <named Nullable [i64]>) (difference <named Nullable [i64]>) (since_epoch <named Nullable [i64]>) (times <named Nullable [i64]>) (interval_minus i64) (date_plus <named Nullable [i32]>)>",
+  "rows": [
+    [1, "2026-12-26T16:37:26.123456Z", "2026-12-27T16:37:25.123456Z", "2026-12-26T16:37:25.123455Z", "P0DT0H0M0.000456S", "P20813DT16H37M25.123456S", "P0DT0H0M0.456000S", "P0DT0H59M0.000000S", "2026-12-28"],
+    [2, "1970-01-01T00:00:00.999999Z", "1970-01-01T23:59:59.999999Z", "1969-12-31T23:59:59.999998Z", "P0DT0H0M0.000999S", "-P0DT0H0M0.000001S", "P0DT0H0M0.999000S", "P0DT0H59M0.000000S", "1970-01-02"],
+    [3, "1970-01-01T00:00:01.000000Z", "1970-01-02T00:00:00.000000Z", "1969-12-31T23:59:59.999999Z", "P0DT0H0M0.000000S", "P0DT0H0M0.000000S", "P0DT0H0M0.000000S", "P0DT0H59M0.000000S", "1970-01-03"],
+    [4, null, null, null, null, null, null, "P0DT0H59M0.000000S", null]
+  ]
+}

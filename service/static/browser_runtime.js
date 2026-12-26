@@ -1203,35 +1203,56 @@ function createQdbEnv(getMemory, holder) {
   };
   // BinInt{Lo,Hi} is a 128-bit two's-complement value, little-endian.
   // Size-aware: CAST(<string column> AS DATE) passes a non-null-terminated StringView.
+  // The day count of 'Y-M-D', or null (qdb_try_parse_date natively).
+  const parseDate = (text) => {
+    const m = /^([0-9]+)-([0-9]+)-([0-9]+)$/.exec(text);
+    if (!m) {
+      return null;
+    }
+    const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    const dim = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if (year >= 1 && year <= 5874897 && month >= 1 && month <= 12 && day >= 1 &&
+        day <= 2147483647 && day <= dim[month - 1] + (month === 2 && leap ? 1 : 0)) {
+      return daysFromCivil(year, month, day);
+    }
+    return null;
+  };
   const sqlDate = (str) => {
     const bytes = svBytes(str);
-    const text = new TextDecoder().decode(bytes).replace(/^ +| +$/g, '');
-    const m = /^([0-9]+)-([0-9]+)-([0-9]+)$/.exec(text);
-    if (m) {
-      const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
-      const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-      const dim = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-      if (year >= 1 && year <= 5874897 && month >= 1 && month <= 12 && day >= 1 &&
-          day <= 2147483647 && day <= dim[month - 1] + (month === 2 && leap ? 1 : 0)) {
-        return daysFromCivil(year, month, day);
-      }
+    const days = parseDate(new TextDecoder().decode(bytes).replace(/^ +| +$/g, ''));
+    if (days !== null) {
+      return days;
     }
     if (deferRowError()) {
       return 0;
     }
     throw new Error('invalid input syntax for type date: "' + new TextDecoder().decode(bytes) + '"');
   };
-  // DAY interval; amount is a StringView.
-  const sqlInterval = (amount) => {
-    const text = new TextDecoder().decode(svBytes(amount)).trim();
-    if (!/^(\+?[0-9]+|-[0-9]+)$/.test(text)) {
-      throw new Error('invalid input syntax for interval amount');
+  // CAST(<string> AS TIMESTAMP) as qdb_sql_timestamp natively: 'Y-M-D HH:MI:SS[.f]' with a
+  // 'T' or a space, up to six fraction digits and an optional 'Z', as microseconds since
+  // 1970-01-01T00:00:00Z.
+  const sqlTimestamp = (str) => {
+    const raw = new TextDecoder().decode(svBytes(str));
+    const m = /^([^T ]*)[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,6}))?(Z?)(.*)$/.exec(raw.replace(/^ +| +$/g, ''));
+    let error = 'invalid input syntax for type timestamp: "' + raw + '"';
+    const days = m ? parseDate(m[1]) : null;
+    const valid = days !== null && Number(m[2]) <= 23 && Number(m[3]) <= 59 && Number(m[4]) <= 59;
+    if (valid && (m[7][0] === '+' || m[7][0] === '-')) {
+      error = "a TIMESTAMP is UTC: only 'Z' may follow the time, not an offset: \"" + raw + '"';
+    } else if (valid && m[7] === '') {
+      const [hour, minute, second] = [Number(m[2]), Number(m[3]), Number(m[4])];
+      const micros = BigInt(days) * 86400000000n + BigInt((hour * 60 + minute) * 60 + second) * 1000000n
+        + BigInt((m[5] || '').padEnd(6, '0'));
+      if (micros === BigInt.asIntN(64, micros)) {
+        return micros;
+      }
+      error = 'timestamp out of range: "' + raw + '"';
     }
-    const n = Number(text);
-    if (n > 2147483647 || n < -2147483648) {
-      throw new Error('interval field value out of range');
+    if (deferRowError()) {
+      return 0n;
     }
-    return n;
+    throw new Error(error);
   };
   const substring = (out, str, start, length) => {
     const view = new DataView(getMemory().buffer);
@@ -1420,7 +1441,13 @@ function createQdbEnv(getMemory, holder) {
     qdb_regexp_replace: regexpReplace,
     qdb_date_year: dateYear,
     qdb_sql_date: sqlDate,
-    qdb_sql_interval: sqlInterval,
+    qdb_sql_timestamp: sqlTimestamp,
+    qdb_temporal_overflow: (kind) => {
+      if (!deferRowError()) {
+        throw new Error(BigInt(kind) === 0n ? 'timestamp out of range' : 'interval out of range');
+      }
+      return 0n;
+    },
     // SQL ROUND: round half away from zero (Math.round is half-up, so split the sign).
     qdb_round: (value, digits) => {
       const factor = Math.pow(10, digits);

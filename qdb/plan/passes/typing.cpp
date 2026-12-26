@@ -27,6 +27,7 @@
 #include <functional>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -78,9 +79,10 @@ TTypePtr UnifyUnionBase(NQumir::NAst::TTypeFactory& types, const TTypePtr& a, co
     if (!a || !b) {
         return nullptr;
     }
-    // PostgreSQL has no DATE with a number.
-    if (IsDateType(a) || IsDateType(b)) {
-        return IsDateType(a) && IsDateType(b) ? a : nullptr;
+    // PostgreSQL has no DATE with a number; a TIMESTAMP or an INTERVAL goes with its own type
+    // only.
+    if (IsTemporalType(a) || IsTemporalType(b)) {
+        return (IsDateType(a) && IsDateType(b)) || a == b ? a : nullptr;
     }
     if (a == b) {
         return a;
@@ -671,41 +673,24 @@ TTypePtr CommonKeyType(NQumir::NAst::TTypeFactory& types, const TTypePtr& left, 
     return MakeDecimalType(types, {integerDigits + scale, scale});
 }
 
-// The integer that holds the day count of a DATE key or of a TIMESTAMP key, else null.
-// qdb types a TIMESTAMP as its INTEGER day count, so only the cast that computes the
-// key tells it apart from an INTEGER.
-const TIntegerType* DayCount(const TTypePtr& type, const TExprPtr& definition) {
-    if (const auto* storage = DateStorageType(type)) {
-        return storage;
-    }
-    auto cast = TMaybeNode<TCastExpr>(definition);
-    if (!cast) {
-        return nullptr;
-    }
-    auto target = TMaybeType<TNamedType>(UnwrapNullableType(cast.Cast()->Type));
-    auto integer = MaybeIntegerType(type);
-    return target && target.Cast()->Name == "TIMESTAMP" && integer
-        ? integer.Cast()
-        : nullptr;
-}
-
-// A DATE key equals a DATE or a TIMESTAMP, as of that day's midnight in PostgreSQL, so
-// both sides key on the DATE of the wider day count. nullptr when the sides share a type
-// or the other side is neither, as PostgreSQL has no DATE = INTEGER.
-TTypePtr CommonDateKeyType(
-    NQumir::NAst::TTypeFactory& types,
-    const TTypePtr& left, const TExprPtr& leftDefinition,
-    const TTypePtr& right, const TExprPtr& rightDefinition)
-{
+// Both sides of a DATE or TIMESTAMP key take the finer type: a DATE equals a TIMESTAMP
+// at that day's midnight UTC, and a DATE key of either width the wider DATE. nullptr when
+// the sides share a type or no common type exists (no DATE = INTEGER).
+TTypePtr CommonTemporalKeyType(NQumir::NAst::TTypeFactory& types, const TTypePtr& left, const TTypePtr& right) {
     if (left == right) {
         return nullptr;
     }
-    const auto* leftDays = DayCount(left, leftDefinition);
-    const auto* rightDays = DayCount(right, rightDefinition);
-    if (!leftDays || !rightDays) {
-        return nullptr;
+    const bool leftDate = IsDateType(left);
+    const bool rightDate = IsDateType(right);
+    if (leftDate && rightDate) {
+        const auto* leftDays = DateStorageType(left);
+        const auto* rightDays = DateStorageType(right);
+        return MakeDateType(types, leftDays->BitWidth() >= rightDays->BitWidth() ? leftDays->Width : rightDays->Width);
     }
-    return MakeDateType(types, leftDays->BitWidth() >= rightDays->BitWidth() ? leftDays->Width : rightDays->Width);
+    if ((leftDate || IsTimestampType(left)) && (rightDate || IsTimestampType(right))) {
+        return MakeTimestampType(types);
+    }
+    return nullptr;
 }
 
 // Key types without a common type, named as the query writes them: a computed key
@@ -752,8 +737,8 @@ void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root, size_
         const auto rightValue = UnwrapNullableType(rightType);
         const auto leftDefinition = DefiningExpression(join.Cast()->Left(), key.Left);
         const auto rightDefinition = DefiningExpression(join.Cast()->Right(), key.Right);
-        const auto common = IsDateType(leftValue) || IsDateType(rightValue)
-            ? CommonDateKeyType(types, leftValue, leftDefinition, rightValue, rightDefinition)
+        const auto common = IsTemporalType(leftValue) || IsTemporalType(rightValue)
+            ? CommonTemporalKeyType(types, leftValue, rightValue)
             : CommonKeyType(types, leftValue, rightValue);
         if (!common) {
             if (leftValue != rightValue) {
@@ -814,9 +799,52 @@ void CoerceQuotedLiteral(
     const auto type = UnwrapNullableType(NKernel::AnnotateExprType(types, other, schema, context));
     if (IsDateType(type)) {
         ReplaceWithConstant(operand, ParseDateLiteral(types, operand->Location, literal->Value));
+    } else if (IsTimestampType(type)) {
+        ReplaceWithConstant(operand, ParseTimestampLiteral(types, operand->Location, literal->Value));
     } else if (TMaybeType<TBoolType>(type)) {
         ReplaceWithConstant(operand, ParseBoolLiteral(types, operand->Location, literal->Value));
     }
+}
+
+// A DATE compared with a TIMESTAMP is the TIMESTAMP of its midnight UTC: the DATE operands
+// of a comparison or an IN list with a TIMESTAMP operand are cast to TIMESTAMP.
+void PromoteDates(
+    NQumir::NAst::TTypeFactory& types,
+    std::span<TExprPtr> operands,
+    const TStructType& schema,
+    const NKernel::TAnnotationContext& context)
+{
+    std::vector<TTypePtr> operandTypes;
+    for (const auto& operand : operands) {
+        operandTypes.push_back(NKernel::AnnotateExprType(types, operand, schema, context));
+    }
+    if (std::ranges::none_of(operandTypes, [](const TTypePtr& type) { return IsTimestampType(type); })) {
+        return;
+    }
+    for (size_t i = 0; i < operands.size(); ++i) {
+        if (IsDateType(operandTypes[i])) {
+            operands[i] = NQumir::MakeIntrusive<TCastExpr>(operands[i]->Location, operands[i], MakeTimestampType(types));
+        }
+    }
+}
+
+// DATE +- INTERVAL '<n>' DAY is the DATE arithmetic on the day count, which AnnotateTypes
+// requires of a day count (IsDayCountType): estimates and row-group pruning then see days,
+// not microseconds.
+void CoerceDayInterval(
+    NQumir::NAst::TTypeFactory& types,
+    TExprPtr& interval,
+    const TExprPtr& other,
+    const TStructType& schema,
+    const NKernel::TAnnotationContext& context)
+{
+    const auto days = IntervalLiteralDays(interval);
+    if (!days || !IsDayCountType(NKernel::AnnotateExprType(types, other, schema, context))) {
+        return;
+    }
+    auto count = NQumir::MakeIntrusive<TNumberExpr>(interval->Location, static_cast<int64_t>(*days), types);
+    count->Type = types.MakeInteger(TIntegerType::I32);
+    interval = count;
 }
 
 void CoerceStringLiterals(
@@ -836,6 +864,8 @@ void CoerceStringLiterals(
         const auto* literal = QuotedLiteral(cast.Cast()->Operand);
         if (target && target.Cast()->Name == "DATE" && literal) {
             ReplaceWithConstant(expr, ParseDateLiteral(types, expr->Location, literal->Value));
+        } else if (IsTimestampType(cast.Cast()->Type) && literal) {
+            ReplaceWithConstant(expr, ParseTimestampLiteral(types, expr->Location, literal->Value));
         }
         return;
     }
@@ -845,6 +875,15 @@ void CoerceStringLiterals(
         if (op == "=="_op || op == "!="_op || op == "<"_op || op == "<="_op || op == ">"_op || op == ">="_op) {
             CoerceQuotedLiteral(types, binary->Left(), binary->Right(), schema, context);
             CoerceQuotedLiteral(types, binary->Right(), binary->Left(), schema, context);
+            TExprPtr operands[] = {binary->Left(), binary->Right()};
+            PromoteDates(types, operands, schema, context);
+            binary->Left() = operands[0];
+            binary->Right() = operands[1];
+        } else if (op == "+"_op || op == "-"_op) {
+            CoerceDayInterval(types, binary->Right(), binary->Left(), schema, context);
+            if (op == "+"_op) {
+                CoerceDayInterval(types, binary->Left(), binary->Right(), schema, context);
+            }
         }
         return;
     }
@@ -858,15 +897,11 @@ void CoerceStringLiterals(
         for (size_t i = 1; i < args.size(); ++i) {
             CoerceQuotedLiteral(types, args[i], args[0], schema, context);
         }
+        PromoteDates(types, args, schema, context);
     }
 }
 
 } // namespace
-
-bool HoldsDayCount(const TTypePtr& type, const TExprPtr& expr, const TOperatorPtr& input) {
-    auto ident = TMaybeNode<TIdentExpr>(expr);
-    return DayCount(UnwrapNullableType(type), ident ? DefiningExpression(input, ident.Cast()->Name) : expr);
-}
 
 void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root) {
     size_t aliasCounter = 0;

@@ -60,9 +60,9 @@ namespace {
         "project type inference [" + std::string(stage) + "]: " + cause);
 }
 
-class TDateEraser {
+class TTemporalEraser {
 public:
-    explicit TDateEraser(NQumir::NAst::TTypeFactory& types)
+    explicit TTemporalEraser(NQumir::NAst::TTypeFactory& types)
         : Types_(types)
     {}
 
@@ -118,9 +118,10 @@ public:
     }
 
 private:
-    // Named types other than Nullable are the kernels' own and hold no DATE.
+    // Named types other than Nullable are the kernels' own and hold no DATE, TIMESTAMP or
+    // INTERVAL.
     TTypePtr EraseNew(const TTypePtr& type) {
-        if (const auto* storage = DateStorageType(type)) {
+        if (const auto* storage = TemporalStorageType(type)) {
             return storage;
         }
         if (IsNullableType(type)) {
@@ -175,8 +176,8 @@ TTypePtr ToQumirType(NQumir::NAst::TTypeFactory& types, const TTypePtr& type) {
     if (auto decimal = DecimalSpecOfValueType(type)) {
         return DecimalStorageType(types, *decimal);
     }
-    if (const auto* date = DateStorageType(type)) {
-        return date;
+    if (const auto* storage = TemporalStorageType(type)) {
+        return storage;
     }
     if (TMaybeType<TStringType>(type)) {
         return NQumir::NRegistry::QumirDbNamedType(types, "StringView");
@@ -188,7 +189,7 @@ TTypePtr ToQumirType(NQumir::NAst::TTypeFactory& types, const TTypePtr& type) {
 // planner types.
 TTypePtr FromQumirType(NQumir::NAst::TTypeFactory& types, const TTypePtr& type) {
     TTypePtr t = type;
-    if (IsDecimalType(t) || DateStorageType(t)) {
+    if (IsDecimalType(t) || TemporalStorageType(t)) {
         return t;
     }
     if (auto named = TMaybeType<TNamedType>(t);
@@ -200,12 +201,9 @@ TTypePtr FromQumirType(NQumir::NAst::TTypeFactory& types, const TTypePtr& type) 
         return types.Make<TStringType>();
     }
     // A `cast(... as date)` target and the qumirdb.oz DATE carry no argument, so map
-    // them explicitly. DATE is an i32 to kernels; TIMESTAMP is plain i32.
+    // them explicitly. DATE is an i32 to kernels.
     if (auto named = TMaybeType<TNamedType>(t); named && named.Cast()->Name == "DATE") {
         return MakeDateType(types);
-    }
-    if (auto named = TMaybeType<TNamedType>(t); named && named.Cast()->Name == "TIMESTAMP") {
-        return types.MakeInteger(TIntegerType::I32);
     }
     return UnwrapNamedValueType(UnwrapNullableType(t));
 }
@@ -277,7 +275,7 @@ public:
 
         // Annotation writes ->Type in place, so type a clone, not the plan's node.
         auto cloned = CloneExpr(expr);
-        EraseDateTypes(Frontend_.Types(), cloned);
+        EraseTemporalTypes(Frontend_.Types(), cloned);
         // Unique names also make diagnostics and any resolver-owned generated
         // symbols unambiguous across independent annotation calls.
         const std::string functionName =
@@ -445,8 +443,8 @@ TTypePtr TExternalTypingResolver::ResolveQumirdbCall(
     return Impl_->Typing().ResolveQumirdbCall(name, argTypes);
 }
 
-void EraseDateTypes(NQumir::NAst::TTypeFactory& types, const TExprPtr& ast) {
-    TDateEraser(types).Erase(ast);
+void EraseTemporalTypes(NQumir::NAst::TTypeFactory& types, const TExprPtr& ast) {
+    TTemporalEraser(types).Erase(ast);
 }
 
 TAnnotationContext MakeAnnotationContext(
@@ -495,16 +493,52 @@ const std::string& SqlFunctionName(const std::string& name) {
     return found == constructs.end() ? name : found->second;
 }
 
+[[noreturn]] void ThrowNoFunction(const TCallExpr& call, const std::string& name, const std::vector<TTypePtr>& argTypes) {
+    std::string names;
+    for (const auto& argType : argTypes) {
+        names += (names.empty() ? "" : ", ") + SqlTypeName(argType);
+    }
+    throw NQumir::TError(call.Location, "function " + SqlFunctionName(name) + "(" + names + ") does not exist");
+}
+
+// timestamp_s/ms/us(BIGINT) -> TIMESTAMP and epoch_s/ms/us(TIMESTAMP) -> BIGINT, else
+// nullptr: kernels see both as i64, so the planner checks the SQL types. Calendar months
+// (the parser's qdb_date_add_months) have no fixed length, so they apply to a DATE only.
+TTypePtr TimeCallType(NQumir::NAst::TTypeFactory& types, const TCallExpr& call, const std::string& name,
+    const std::vector<TTypePtr>& argTypes)
+{
+    if ((name == "qdb_date_add_months" || name == "qdb_date_sub_months") && !argTypes.empty()
+        && (IsTimestampType(argTypes[0]) || IsIntervalType(argTypes[0])))
+    {
+        throw NQumir::TError(call.Location,
+            "a month or year INTERVAL applies to a DATE only, not to " + SqlTypeName(UnwrapNullableType(argTypes[0])));
+    }
+    const bool toTimestamp = name == "timestamp_s" || name == "timestamp_ms" || name == "timestamp_us";
+    if (!toTimestamp && name != "epoch_s" && name != "epoch_ms" && name != "epoch_us") {
+        return nullptr;
+    }
+    const TTypePtr arg = argTypes.size() == 1 && argTypes[0] ? UnwrapNullableType(argTypes[0]) : nullptr;
+    const bool integer = MaybeIntegerType(arg) && !IsTemporalType(arg);
+    if (argTypes.size() != 1 || (arg && !(toTimestamp ? integer : IsTimestampType(arg)))) {
+        ThrowNoFunction(call, name, argTypes);
+    }
+    return toTimestamp ? MakeTimestampType(types) : types.MakeInteger();
+}
+
 // A call is typed by a compiled-module function from the external catalog or by the
 // qumirdb.oz overload that takes its argument types. Any other name is an unknown
 // function: left untyped, the call would read as a bare NULL and turn the expression
 // around it into NULL.
 TTypePtr CallReturnType(
+    NQumir::NAst::TTypeFactory& types,
     const TAnnotationContext& context,
     const TCallExpr& call,
     const std::string& name,
     const std::vector<TTypePtr>& argTypes)
 {
+    if (auto type = TimeCallType(types, call, name, argTypes)) {
+        return type;
+    }
     if (auto type = ExternalReturnType(context, name, argTypes)) {
         return type;
     }
@@ -519,11 +553,7 @@ TTypePtr CallReturnType(
     if (auto resolved = context.Resolver->ResolveQumirdbCall(name, argTypes)) {
         return resolved;
     }
-    std::string names;
-    for (const auto& argType : argTypes) {
-        names += (names.empty() ? "" : ", ") + SqlTypeName(argType);
-    }
-    throw NQumir::TError(call.Location, "function " + SqlFunctionName(name) + "(" + names + ") does not exist");
+    ThrowNoFunction(call, name, argTypes);
 }
 
 using NQumir::TLocation;
@@ -704,7 +734,12 @@ bool IsFloat(const TTypePtr& t) {
 // A number a DATE does not mix with: a plain integer, a float or a decimal.
 bool IsNumber(const TTypePtr& type) {
     const TTypePtr value = UnwrapNamedValueType(type);
-    return (IsInt(value) && !IsDateType(value)) || IsFloat(value) || DecimalSpecOfValueType(value);
+    return (IsInt(value) && !IsTemporalType(value)) || IsFloat(value) || DecimalSpecOfValueType(value);
+}
+
+// A TIMESTAMP or an INTERVAL: microseconds, with operators of their own.
+bool IsMicros(const TTypePtr& type) {
+    return IsTimestampType(type) || IsIntervalType(type);
 }
 
 bool IsReal(const TTypePtr& t) {
@@ -1137,6 +1172,7 @@ TTypePtr UnifyBranchTypes(
     if (!b) return UnwrapNullableType(a);
     TTypePtr va = UnwrapNullableType(a), vb = UnwrapNullableType(b);
     if ((IsDateType(va) && IsNumber(vb)) || (IsNumber(va) && IsDateType(vb))
+        || ((IsMicros(va) || IsMicros(vb)) && va != vb)
         || OperandClass(UnwrapNamedValueType(va)) != OperandClass(UnwrapNamedValueType(vb)))
     {
         const std::string message =
@@ -1171,7 +1207,7 @@ TTypePtr UnifyBranchTypes(
         }
         return MakeDecimalType(types, da ? *da : *db);
     }
-    if (IsDateType(va) && IsDateType(vb)) {
+    if (IsTemporalType(va) && IsTemporalType(vb)) {
         return va;
     }
     if ((IsInt(va) || IsFloat(va)) && (IsInt(vb) || IsFloat(vb))) {
@@ -1240,14 +1276,38 @@ bool HoldsUntypedNull(const TAnnotationContext& context, const TExprPtr& e) {
     return ident && context.IsNullColumn && context.IsNullColumn(ident.Cast()->Name);
 }
 
+// A TIMESTAMP compares with a TIMESTAMP, a DATE (cast to TIMESTAMP by CoerceStringLiterals)
+// and a quoted literal, read as a timestamp; an INTERVAL with an INTERVAL only.
+void CheckMicrosComparable(NQumir::NAst::TTypeFactory& types, const TAnnotationContext& context, TOperator op,
+    const TExprPtr& le, const TExprPtr& re, const TTypePtr& vl, const TTypePtr& vr)
+{
+    if (vl == vr || (IsTimestampType(vl) && IsDateType(vr)) || (IsDateType(vl) && IsTimestampType(vr))) {
+        return;
+    }
+    const bool quotedLeft = IsStringValue(vl);
+    const auto& quoted = quotedLeft ? le : re;
+    const auto* literal = QuotedLiteral(quoted);
+    if (literal && IsTimestampType(quotedLeft ? vr : vl)) {
+        if (!HoldsUntypedNull(context, quotedLeft ? re : le)) {
+            CheckLiteralText(quoted, ParseTimestampLiteral(types, quoted->Location, literal->Value));
+        }
+        return;
+    }
+    ThrowNoOperator(op, le, vl, vr);
+}
+
 // Operands of different classes do not compare. A quoted literal is read as a BOOLEAN
 // beside a BOOLEAN, as a date beside a DATE (both CoerceStringLiterals) and beside an
-// INTEGER, which kernels compare as a day count (a TIMESTAMP is one).
+// INTEGER, which kernels compare as a day count.
 void CheckComparable(NQumir::NAst::TTypeFactory& types, const TAnnotationContext& context, TOperator op,
     const TExprPtr& le, const TExprPtr& re, const TTypePtr& lt, const TTypePtr& rt)
 {
     const TTypePtr vl = UnwrapNamedValueType(ValueType(lt));
     const TTypePtr vr = UnwrapNamedValueType(ValueType(rt));
+    if (vl && vr && (IsMicros(vl) || IsMicros(vr))) {
+        CheckMicrosComparable(types, context, op, le, re, vl, vr);
+        return;
+    }
     if (!vl || !vr || OperandClass(vl) == OperandClass(vr)) {
         return;
     }
@@ -1302,6 +1362,64 @@ TTypePtr DateBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, co
     ThrowNoOperator(op, le, vl, vr);
 }
 
+// Exact time arithmetic: TIMESTAMP +- INTERVAL and INTERVAL + TIMESTAMP are a TIMESTAMP,
+// TIMESTAMP - TIMESTAMP, INTERVAL +- INTERVAL and INTERVAL * integer an INTERVAL. A day
+// count (IsDayCountType) takes an INTERVAL constant of whole days only, which
+// CoerceStringLiterals turns into its days; any other INTERVAL needs a TIMESTAMP.
+TTypePtr MicrosBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, const TExprPtr& le, const TExprPtr& re,
+    const TTypePtr& vl, const TTypePtr& vr)
+{
+    const bool plus = op == "+";
+    const bool minus = op == "-";
+    if (IsTimestampType(vl) && IsIntervalType(vr) && (plus || minus)) {
+        return vl;
+    }
+    if (IsIntervalType(vl) && IsTimestampType(vr) && plus) {
+        return vr;
+    }
+    if ((IsTimestampType(vl) && IsTimestampType(vr) && minus) || (IsIntervalType(vl) && IsIntervalType(vr) && (plus || minus))) {
+        return MakeIntervalType(types);
+    }
+    const auto isInteger = [](const TTypePtr& type) {
+        return IsInt(type) && !IsTemporalType(type);
+    };
+    if (op == "*" && ((IsIntervalType(vl) && isInteger(vr)) || (isInteger(vl) && IsIntervalType(vr)))) {
+        return MakeIntervalType(types);
+    }
+    const bool dateLeft = IsDayCountType(vl) && IsIntervalType(vr) && (plus || minus);
+    if (dateLeft || (IsIntervalType(vl) && IsDayCountType(vr) && plus)) {
+        const auto& interval = dateLeft ? re : le;
+        if (!IntervalLiteralDays(interval)) {
+            throw NQumir::TError(interval ? interval->Location : le->Location,
+                "a DATE takes an INTERVAL of whole days only; cast the DATE to TIMESTAMP for this one");
+        }
+        return dateLeft ? vl : vr;
+    }
+    ThrowNoOperator(op, le, vl, vr);
+}
+
+// TIMESTAMP and INTERVAL arithmetic of plain operands `a` and `b`: a checked qumirdb.oz call,
+// as an overflow raises instead of wrapping in i64; nullptr for any other operation.
+TExprPtr MicrosArithmetic(NQumir::NAst::TTypeFactory& types, TOperator op, const TTypePtr& vl, const TTypePtr& vr,
+    TExprPtr a, TExprPtr b, TLocation loc)
+{
+    if (!IsMicros(vl) && !IsMicros(vr)) {
+        return nullptr;
+    }
+    if (op != "*" && (IsDayCountType(vl) || IsDayCountType(vr))) {
+        throw std::logic_error("a day count +- INTERVAL is turned into days by CoerceStringLiterals");
+    }
+    // The result is a TIMESTAMP (overflow kind 0) when exactly one operand is one.
+    const int64_t kind = IsTimestampType(vl) != IsTimestampType(vr) ? 0 : 1;
+    const char* name = op == "+" ? "qdb_temporal_add" : op == "-" ? "qdb_temporal_sub" : "qdb_temporal_mul";
+    const auto wide = [&types, loc](TExprPtr operand, const TTypePtr& type) -> TExprPtr {
+        return IsMicros(type) ? operand : NQumir::MakeIntrusive<TCastExpr>(loc, std::move(operand), types.MakeInteger());
+    };
+    auto literal = NQumir::MakeIntrusive<TNumberExpr>(loc, kind, types);
+    return NQumir::MakeIntrusive<TCallExpr>(loc, NQumir::MakeIntrusive<TIdentExpr>(loc, name),
+        std::vector<TExprPtr>{wide(std::move(a), vl), wide(std::move(b), vr), std::move(literal)});
+}
+
 // The plain (non-null-propagated) result value type of a binary op, matching qumir's
 // AnnotateBinary: `/` -> a float (the common one, else DOUBLE), `+ - * %`/bitwise ->
 // CommonNumeric, comparisons/logical -> bool. An integer-literal operand adopts the other
@@ -1314,6 +1432,9 @@ TTypePtr BinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, const 
     }
     TTypePtr vl = UnwrapNamedValueType(ValueType(lt));
     TTypePtr vr = UnwrapNamedValueType(ValueType(rt));
+    if (IsMicros(vl) || IsMicros(vr)) {
+        return MicrosBinaryValueType(types, op, le, re, vl, vr);
+    }
     if (vl && vr && (OperandClass(vl) != OperandClass(vr) || OperandClass(vl) == EOperandClass::Boolean)) {
         ThrowNoOperator(op, le, vl, vr);
     }
@@ -1430,7 +1551,7 @@ TTypePtr InferType(
         auto node =un.Cast();
         TTypePtr ot = InferType(types, context, node->Operand, schema);
         const TTypePtr value = UnwrapNamedValueType(ValueType(ot));
-        if (IsDateType(ot) || (value && node->Operator != "!" && OperandClass(value) != EOperandClass::Other)) {
+        if (IsTemporalType(ot) || (value && node->Operator != "!" && OperandClass(value) != EOperandClass::Other)) {
             throw NQumir::TError(node->Location,
                 "operator does not exist: " + node->Operator.ToString() + " " + SqlTypeName(ot));
         }
@@ -1445,6 +1566,9 @@ TTypePtr InferType(
         auto target = TMaybeType<TNamedType>(node->Type);
         if (const auto* literal = QuotedLiteral(node->Operand); literal && target && target.Cast()->Name == "DATE") {
             CheckLiteralText(e, ParseDateLiteral(types, e->Location, literal->Value));
+        }
+        if (const auto* literal = QuotedLiteral(node->Operand); literal && IsTimestampType(node->Type)) {
+            CheckLiteralText(e, ParseTimestampLiteral(types, e->Location, literal->Value));
         }
         // A cast whose target is itself nullable (e.g. the UNION-branch coercion
         // `cast(i32, Nullable[i32])`) is Nullable[base] regardless of the operand.
@@ -1500,7 +1624,7 @@ TTypePtr InferType(
         if (auto value = NumericPreservingUnaryCall(name, at)) {
             return Propagate(types, {at[0]}, value);
         }
-        TTypePtr ret = CallReturnType(context, *node, name, at);
+        TTypePtr ret = CallReturnType(types, context, *node, name, at);
         bool nullable = false;
         for (const auto& t : at) nullable = nullable || !t || IsNullableType(t);
         TTypePtr base = UnwrapNullableType(ret);
@@ -2290,7 +2414,13 @@ TTypePtr Expand(
             }
         }
         if (!lNull && !rNull) {
-            return BinaryValueType(types, op, node->Left(), node->Right(), lt, rt);
+            TTypePtr R = BinaryValueType(types, op, node->Left(), node->Right(), lt, rt);
+            if (!IsComparison(op)) {
+                if (auto call = MicrosArithmetic(types, op, lt, rt, node->Left(), node->Right(), node->Location)) {
+                    e = call;
+                }
+            }
+            return R;
         }
         // Bare-NULL operand => the whole op is unconditionally NULL[R].
         if (!lt || !rt) {
@@ -2305,8 +2435,13 @@ TTypePtr Expand(
         }
         TTypePtr R = BinaryValueType(types, op, node->Left(), node->Right(), lt, rt);
         TExprPtr l = node->Left(), r = node->Right();
+        const TTypePtr vl = IsComparison(op) ? nullptr : ValueType(lt);
+        const TTypePtr vr = IsComparison(op) ? nullptr : ValueType(rt);
         e = BuildNullStrict(types, {{l, lNull}, {r, rNull}},
-            [op, node](std::vector<TExprPtr> a) {
+            [op, node, vl, vr, &types](std::vector<TExprPtr> a) -> TExprPtr {
+                if (auto call = MicrosArithmetic(types, op, vl, vr, a[0], a[1], node->Location)) {
+                    return call;
+                }
                 return NQumir::MakeIntrusive<TBinaryExpr>(node->Location, op, a[0], a[1]);
             }, R, counter, node->Location);
         return MakeNullableType(types, R);
@@ -2485,7 +2620,7 @@ TTypePtr Expand(
                 }, value, counter, node->Location);
             return MakeNullableType(types, value);
         }
-        TTypePtr ret = CallReturnType(context, *node, name, argTypes);
+        TTypePtr ret = CallReturnType(types, context, *node, name, argTypes);
         TTypePtr R = UnwrapNullableType(ret);
         if (!anyNull) {
             return ret;
@@ -3150,6 +3285,35 @@ bool ContainsMustExpandCall(
     return false;
 }
 
+// Whether a node of `e` is a TIMESTAMP or an INTERVAL: a typed constant, a cast to one or
+// timestamp_s/ms/us.
+bool HoldsMicrosNode(const TExprPtr& e) {
+    if (!e) {
+        return false;
+    }
+    if (IsMicros(UnwrapNullableType(e->Type))) {
+        return true;
+    }
+    if (auto cast = TMaybeNode<TCastExpr>(e); cast && IsMicros(UnwrapNullableType(cast.Cast()->Type))) {
+        return true;
+    }
+    if (auto call = TMaybeNode<TCallExpr>(e)) {
+        auto id = TMaybeNode<TIdentExpr>(call.Cast()->Callee());
+        if (id && id.Cast()->Name.starts_with("timestamp_")) {
+            return true;
+        }
+    }
+    return std::ranges::any_of(e->Children(), HoldsMicrosNode);
+}
+
+// Whether `e` may compute with a TIMESTAMP or an INTERVAL, whose arithmetic only Expand
+// turns into checked calls.
+bool InvolvesMicros(const TExprPtr& e, const TStructType& inputType) {
+    return std::ranges::any_of(inputType.Fields, [](const auto& field) {
+        return IsMicros(UnwrapNullableType(field.second));
+    }) || HoldsMicrosNode(e);
+}
+
 bool ContainsDecimalTypeRef(const TExprPtr& e) {
     if (!e) {
         return false;
@@ -3560,7 +3724,9 @@ std::pair<TExprPtr, TTypePtr> ExpandNullable(
     for (const auto& [name, type] : inputType.Fields) {
         if (IsNullableType(type)) { anyNullable = true; break; }
     }
-    if (!anyNullable && !ContainsNull(expr) && !ContainsMustExpandCall(types, annotation, expr, inputType)) {
+    if (!anyNullable && !ContainsNull(expr) && !ContainsMustExpandCall(types, annotation, expr, inputType)
+        && !InvolvesMicros(expr, inputType))
+    {
         return {expr, InferType(types, annotation, expr, inputType)};
     }
     // Rewrite a clone - this runs at kernel build on the plan's shared expression, which
@@ -3613,10 +3779,10 @@ std::pair<TExprPtr, TTypePtr> ExpandTree(NQumir::NAst::TTypeFactory& types, cons
         ? std::move(nullable)
         : ExpandDecimal(types, annotation, nullable.first, inputType);
     // The plan's own nodes keep their DATE types: a node may be lowered into more than one kernel.
-    if (expanded.first == expr && TDateEraser(types).Holds(expr)) {
+    if (expanded.first == expr && TTemporalEraser(types).Holds(expr)) {
         expanded.first = CloneExpr(expr);
     }
-    EraseDateTypes(types, expanded.first);
+    EraseTemporalTypes(types, expanded.first);
     return expanded;
 }
 

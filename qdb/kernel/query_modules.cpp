@@ -31,6 +31,8 @@ void AddNamedTypes(NQumir::NAst::TTypeFactory& types) {
     DateCastTarget(types);
     MakeDateType(types, TIntegerType::I32);
     MakeDateType(types, TIntegerType::I64);
+    MakeTimestampType(types);
+    MakeIntervalType(types);
     MakeNullableType(types, types.Make<NQumir::NAst::TBoolType>());
     MakeNullableType(types, types.MakeInteger(TIntegerType::I64));
 }

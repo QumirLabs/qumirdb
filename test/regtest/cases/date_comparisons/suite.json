@@ -21,6 +21,7 @@
     "cast_column_nullable.sql": {"order": "unordered"},
     "cast_string_column_nullable.sql": {"order": "ordered", "variants": ["single", "threaded"]},
     "cast_string_column_invalid.sql": {"expect_error": true},
+    "cast_string_timestamp.sql": {"order": "ordered"},
     "cast_string_column_invalid_filtered.sql": {"order": "unordered", "variants": ["single", "threaded"]},
     "literal_out_of_range.sql": {"expect_error": true},
     "cast_date_varchar_nullable.sql": {"order": "ordered"},

@@ -1,7 +1,7 @@
 project (id)
-└─ join inner [t.d = $join_key_0] build=right
-   ├─ source date_values AS t
-   └─ project ($join_key_0)
-      └─ project (m.mt)
-         └─ aggregate aggs=[max_0=max]
-            └─ source date_values AS date_values
+└─ join inner [$join_expr_0 = m.mt] build=right
+   ├─ project (t.id, $join_expr_0)
+   │  └─ source date_values AS t
+   └─ project (m.mt)
+      └─ aggregate aggs=[max_0=max]
+         └─ source date_values AS date_values

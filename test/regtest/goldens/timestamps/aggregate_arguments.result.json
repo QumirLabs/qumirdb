@@ -1,0 +1,6 @@
+{
+  "schema": "<struct (next_day <named Nullable [i64]>) (hour_later <named Nullable [i64]>) (second_before <named Nullable [i64]>) (days <named Nullable [i64]>)>",
+  "rows": [
+    ["2026-12-27", "2026-12-26T17:37:25.123456Z", "1969-12-31T23:59:58.999999Z", "2551"]
+  ]
+}

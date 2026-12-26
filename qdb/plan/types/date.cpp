@@ -24,6 +24,39 @@ std::expected<NQumir::NAst::TExprPtr, std::string> ParseDateLiteral(
     return MakeDateLiteral(types, loc, days);
 }
 
+NQumir::NAst::TExprPtr MakeTimestampLiteral(NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, int64_t micros) {
+    auto literal = NQumir::MakeIntrusive<NQumir::NAst::TNumberExpr>(loc, micros, types);
+    literal->Type = MakeTimestampType(types);
+    return literal;
+}
+
+NQumir::NAst::TExprPtr MakeIntervalLiteral(NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, int64_t micros) {
+    auto literal = NQumir::MakeIntrusive<NQumir::NAst::TNumberExpr>(loc, micros, types);
+    literal->Type = MakeIntervalType(types);
+    return literal;
+}
+
+std::optional<int32_t> IntervalLiteralDays(const NQumir::NAst::TExprPtr& expr) {
+    auto number = NQumir::NAst::TMaybeNode<NQumir::NAst::TNumberExpr>(expr);
+    if (!number || NamedStorageType(number.Cast()->Type, "INTERVAL") == nullptr
+        || number.Cast()->IntValue % MicrosPerDay != 0)
+    {
+        return std::nullopt;
+    }
+    return static_cast<int32_t>(number.Cast()->IntValue / MicrosPerDay);
+}
+
+std::expected<NQumir::NAst::TExprPtr, std::string> ParseTimestampLiteral(
+    NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, std::string_view text)
+{
+    int64_t micros = 0;
+    const qdb_string_view view{reinterpret_cast<const uint8_t*>(text.data()), static_cast<int64_t>(text.size())};
+    if (const int32_t status = qdb_try_parse_timestamp(view, &micros); status != 0) {
+        return std::unexpected(TimestampInputError(status, text));
+    }
+    return MakeTimestampLiteral(types, loc, micros);
+}
+
 std::expected<NQumir::NAst::TExprPtr, std::string> ParseBoolLiteral(
     NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, std::string_view text)
 {

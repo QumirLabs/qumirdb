@@ -23,6 +23,8 @@ enum class EKind {
     Float,
     String,
     Date,
+    Timestamp,
+    Interval,
     Decimal,
     Other,
 };
@@ -39,12 +41,18 @@ EKind KindOf(const TTypePtr& type) {
     if (IsDateType(type)) {
         return EKind::Date;
     }
+    if (IsTimestampType(type)) {
+        return EKind::Timestamp;
+    }
+    if (IsIntervalType(type)) {
+        return EKind::Interval;
+    }
     if (auto named = TMaybeType<TNamedType>(type)) {
         const std::string& name = named.Cast()->Name;
         if (name == "StringView") {
             return EKind::String;
         }
-        if (name == "DATE" || name == "TIMESTAMP") {
+        if (name == "DATE") {
             return EKind::Date;
         }
         return KindOf(named.Cast()->UnderlyingType());
@@ -132,6 +140,29 @@ TExprPtr StringToDate(NQumir::NAst::TTypeFactory& types, const TExprPtr& operand
 TExprPtr DateToString(NQumir::NAst::TTypeFactory& types, const TExprPtr& operand, const TTypePtr&, const TTypePtr&, TLocation loc) {
     auto date = NQumir::MakeIntrusive<TCastExpr>(loc, operand, DateCastTarget(types));
     return Call("qdb_string_from_date", {KernelParamIdent(types, "__arena__", loc), std::move(date)}, loc);
+}
+
+// The conversions of a TIMESTAMP, an i64 of microseconds since 1970-01-01T00:00:00Z, are
+// qumirdb.oz functions: DATE -> TIMESTAMP is midnight UTC and raises outside the TIMESTAMP
+// range, TIMESTAMP -> DATE rounds toward minus infinity, and the text is ISO 8601 UTC.
+TExprPtr DateToTimestamp(NQumir::NAst::TTypeFactory& types, const TExprPtr& operand, const TTypePtr&, const TTypePtr&, TLocation loc) {
+    return Call("qdb_timestamp_from_date", {CastToI64(types, operand, loc)}, loc);
+}
+
+TExprPtr TimestampToDate(NQumir::NAst::TTypeFactory&, const TExprPtr& operand, const TTypePtr&, const TTypePtr&, TLocation loc) {
+    return Call("qdb_date_from_timestamp", {operand}, loc);
+}
+
+TExprPtr TimestampToString(NQumir::NAst::TTypeFactory& types, const TExprPtr& operand, const TTypePtr&, const TTypePtr&, TLocation loc) {
+    return Call("qdb_string_from_timestamp", {KernelParamIdent(types, "__arena__", loc), operand}, loc);
+}
+
+TExprPtr StringToTimestamp(NQumir::NAst::TTypeFactory&, const TExprPtr& operand, const TTypePtr&, const TTypePtr&, TLocation loc) {
+    return Call("qdb_sql_timestamp", {operand}, loc);
+}
+
+TExprPtr IntervalToString(NQumir::NAst::TTypeFactory& types, const TExprPtr& operand, const TTypePtr&, const TTypePtr&, TLocation loc) {
+    return Call("qdb_string_from_interval", {KernelParamIdent(types, "__arena__", loc), operand}, loc);
 }
 
 bool IsDecimal64(const TTypePtr& type) {
@@ -275,10 +306,11 @@ struct TCastRule {
 // qumirdb.oz cannot: integer -> VARCHAR and DATE -> VARCHAR need the kernel's arena,
 // which a one-argument operator cannot receive, and a DECIMAL conversion needs the scale
 // of the types. VARCHAR -> DATE is an operator (qdb_sql_date), the row only survives the
-// planner's erasure of DATE to i32. Boolean -> number is a row because Qumir forbids a
-// `cast` operator between its own types. A cast a plain operator can express (boolean ->
-// VARCHAR) belongs in qumirdb.oz instead; ExpandNullable spells the target of a cast to
-// VARCHAR as StringView so that such an operator is a candidate.
+// planner's erasure of DATE to i32, as the TIMESTAMP rows survive that of TIMESTAMP to i64.
+// Boolean -> number is a row because Qumir forbids a `cast` operator between its own types.
+// A cast a plain operator can express (boolean -> VARCHAR) belongs in qumirdb.oz instead;
+// ExpandNullable spells the target of a cast to VARCHAR as StringView so that such an
+// operator is a candidate.
 // The rows with a DECIMAL side are applied by ExpandDecimal, the others by
 // ExpandNullable (see cast_rules.h).
 const TCastRule CastRules[] = {
@@ -287,6 +319,11 @@ const TCastRule CastRules[] = {
     {EKind::Integer, EKind::String, IntegerToString},
     {EKind::Date, EKind::String, DateToString},
     {EKind::String, EKind::Date, StringToDate},
+    {EKind::Date, EKind::Timestamp, DateToTimestamp},
+    {EKind::Timestamp, EKind::Date, TimestampToDate},
+    {EKind::Timestamp, EKind::String, TimestampToString},
+    {EKind::String, EKind::Timestamp, StringToTimestamp},
+    {EKind::Interval, EKind::String, IntervalToString},
     {EKind::Integer, EKind::Decimal, IntegerToDecimal},
     {EKind::Float, EKind::Decimal, FloatToDecimal},
     {EKind::Decimal, EKind::Decimal, DecimalToDecimal},
@@ -316,10 +353,16 @@ bool IsUnsupportedToString(EKind from, EKind to) {
 }
 
 // PostgreSQL has no cast of a DATE to a number. The reverse is left alone: the regression
-// fixtures hold day counts in JSON, which cannot say DATE, and cast them to DATE.
-bool IsUnsupportedDateCast(EKind from, EKind to) {
-    return from == EKind::Date &&
-        (to == EKind::Integer || to == EKind::Float || to == EKind::Decimal);
+// fixtures hold day counts in JSON, which cannot say DATE, and cast them to DATE. A
+// TIMESTAMP or an INTERVAL converts by the rows above only: its unit is not a number's,
+// so timestamp_s/ms/us and epoch_s/ms/us name it.
+bool IsUnsupportedTemporalCast(EKind from, EKind to) {
+    if (from == EKind::Date && (to == EKind::Integer || to == EKind::Float || to == EKind::Decimal)) {
+        return true;
+    }
+    const bool micros = from == EKind::Timestamp || from == EKind::Interval
+        || to == EKind::Timestamp || to == EKind::Interval;
+    return micros && from != to && !FindCastRule(from, to);
 }
 
 } // namespace
@@ -342,7 +385,7 @@ TExprPtr ApplyCastRule(
         throw NQumir::TError(loc,
             "CAST from " + SqlTypeName(from) + " to VARCHAR is not implemented");
     }
-    if (IsUnsupportedDateCast(fromKind, toKind)) {
+    if (IsUnsupportedTemporalCast(fromKind, toKind)) {
         throw NQumir::TError(loc,
             "cannot cast type " + SqlTypeName(from) + " to " + SqlTypeName(to));
     }
@@ -371,7 +414,7 @@ bool HasCastRule(const TTypePtr& from, const TTypePtr& to) {
     const EKind fromKind = KindOf(from);
     const EKind toKind = KindOf(to);
     return (!HasDecimalSide(fromKind, toKind) && FindCastRule(fromKind, toKind))
-        || IsUnsupportedToString(fromKind, toKind) || IsUnsupportedDateCast(fromKind, toKind);
+        || IsUnsupportedToString(fromKind, toKind) || IsUnsupportedTemporalCast(fromKind, toKind);
 }
 
 } // namespace NKernel

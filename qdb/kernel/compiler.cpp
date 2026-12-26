@@ -348,7 +348,7 @@ TGeneratedKernel TKernelCompiler::EmitKernel(
     std::vector<std::string> entrypoints,
     NQumir::NAst::TExprPtr ast)
 {
-    NKernel::EraseDateTypes(*Types_, ast);
+    NKernel::EraseTemporalTypes(*Types_, ast);
     TGeneratedKernel kernel{
         .Name = std::move(name),
         .Stage = Stage_,

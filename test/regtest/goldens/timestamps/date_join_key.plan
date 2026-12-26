@@ -1,0 +1,5 @@
+project (id, tid)
+└─ join inner [$join_expr_0 = t.ts_ms] build=right
+   ├─ project (s.id, $join_expr_0)
+   │  └─ source stamps AS s
+   └─ source stamps AS t

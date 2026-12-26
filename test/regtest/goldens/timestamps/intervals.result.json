@@ -1,0 +1,6 @@
+{
+  "schema": "<struct (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h string)>",
+  "rows": [
+    ["P0DT0H0M0.000001S", "P0DT0H0M0.001500S", "P0DT0H1M30.250000S", "P0DT1H30M0.000000S", "P1DT1H0M0.000000S", "-P1DT12H0M0.000000S", "P0DT0H0M0.000000S", "P0DT2H0M0.000000S"]
+  ]
+}

@@ -297,6 +297,25 @@ TEST(SqlBinding, UnsupportedSourceColumnTypeNamesTheColumn) {
     EXPECT_TRUE(TryBuildSqlPlan("SELECT a FROM t", file));
 }
 
+// An INT96 timestamp is refused, not converted to microseconds with Arrow's inexact rules.
+TEST(SqlBinding, Int96TimestampIsUnsupported) {
+    arrow::TimestampBuilder stamps(arrow::timestamp(arrow::TimeUnit::NANO), arrow::default_memory_pool());
+    ASSERT_TRUE(stamps.Append(1000).ok());
+    auto table = arrow::Table::Make(arrow::schema({arrow::field("s", arrow::timestamp(arrow::TimeUnit::NANO))}),
+        {stamps.Finish().ValueOrDie()});
+    TTempDir dir;
+    const auto path = (dir.Path() / "t.parquet").string();
+    auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, 1024,
+        parquet::default_writer_properties(),
+        parquet::ArrowWriterProperties::Builder().enable_deprecated_int96_timestamps()->build()).ok());
+    ASSERT_TRUE(output->Close().ok());
+    TParquetFile file(path);
+    auto plan = TryBuildSqlPlan("SELECT s FROM t", file);
+    ASSERT_FALSE(plan);
+    EXPECT_EQ(std::string(plan.error().what()), "column \"s\" has unsupported type INT96");
+}
+
 TEST(CloneExpr, KeepsTheSharedOperandOfBetween) {
     using namespace NQumir::NAst;
     // The parser builds (&& (<= 30 x) (<= x 60)) with one node x.

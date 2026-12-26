@@ -1,0 +1,1 @@
+SELECT ts + INTERVAL '1' MONTH AS t FROM stamps;

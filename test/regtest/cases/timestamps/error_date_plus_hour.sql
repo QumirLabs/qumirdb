@@ -1,0 +1,1 @@
+SELECT d + INTERVAL '12' HOUR AS t FROM stamps;
