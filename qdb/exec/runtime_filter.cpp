@@ -2,7 +2,7 @@
 #include <qdb/exec/runtime_context.h>
 #include <qdb/io/io.h>
 #include <qdb/kernel/generated.h>
-#include <qdb/scheduler/lowering/pipeline_window.h>
+#include <qdb/scheduler/pipeline_window.h>
 
 #include <algorithm>
 #include <bit>

@@ -38,9 +38,9 @@
 #include <qdb/kernel/join_key.h>
 #include <qdb/kernel/annotate_type.h>
 #include <qdb/kernel/query_modules.h>
-#include <qdb/scheduler/lowering/pipeline_window.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/scheduler/lowering/scan_split.h>
+#include <qdb/scheduler/pipeline_window.h>
 #include <qdb/scheduler/settings/settings.h>
 #include <qdb/sexp/printer.h>
 #include <qdb/sql/parser.h>
