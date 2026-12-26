@@ -439,27 +439,16 @@ std::optional<arrow::TimeUnit::type> TimestampUnitOf(const parquet::ColumnDescri
 }
 
 int64_t TimestampMicros(int64_t value, arrow::TimeUnit::type unit) {
+    if (unit == arrow::TimeUnit::NANO) {
+        if (value % 1'000 != 0) {
+            throw NQumir::TError("parquet TIMESTAMP value " + std::to_string(value)
+                + " ns is not a whole number of microseconds");
+        }
+        return value / 1'000;
+    }
     int64_t micros = value;
-    switch (unit) {
-        case arrow::TimeUnit::SECOND:
-            if (__builtin_mul_overflow(value, int64_t{1'000'000}, &micros)) {
-                throw NQumir::TError("parquet TIMESTAMP value " + std::to_string(value) + " s is out of range");
-            }
-            break;
-        case arrow::TimeUnit::MILLI:
-            if (__builtin_mul_overflow(value, int64_t{1'000}, &micros)) {
-                throw NQumir::TError("parquet TIMESTAMP value " + std::to_string(value) + " ms is out of range");
-            }
-            break;
-        case arrow::TimeUnit::MICRO:
-            break;
-        case arrow::TimeUnit::NANO:
-            if (value % 1'000 != 0) {
-                throw NQumir::TError("parquet TIMESTAMP value " + std::to_string(value)
-                    + " ns is not a whole number of microseconds");
-            }
-            micros = value / 1'000;
-            break;
+    if (unit == arrow::TimeUnit::MILLI && __builtin_mul_overflow(value, int64_t{1'000}, &micros)) {
+        throw NQumir::TError("parquet TIMESTAMP value " + std::to_string(value) + " ms is out of range");
     }
     return micros;
 }

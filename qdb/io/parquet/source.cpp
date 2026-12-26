@@ -128,9 +128,8 @@ std::optional<int64_t> TimestampStatMicros(int64_t value, arrow::TimeUnit::type 
     if (unit == arrow::TimeUnit::NANO) {
         return value / 1'000 + (up ? value % 1'000 > 0 : -(value % 1'000 < 0));
     }
-    const int64_t scale = unit == arrow::TimeUnit::SECOND ? 1'000'000 : unit == arrow::TimeUnit::MILLI ? 1'000 : 1;
     int64_t micros = 0;
-    if (__builtin_mul_overflow(value, scale, &micros)) {
+    if (__builtin_mul_overflow(value, unit == arrow::TimeUnit::MILLI ? 1'000 : 1, &micros)) {
         return std::nullopt;
     }
     return micros;
