@@ -1,0 +1,3 @@
+project (a, b, c, e, f, g)
+└─ filter (== |stamps.id| 1)
+   └─ source stamps AS stamps row-groups (== |stamps.id| 1)

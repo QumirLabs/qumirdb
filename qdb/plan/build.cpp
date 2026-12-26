@@ -1107,7 +1107,7 @@ std::expected<uint64_t, TError> HopConstant(const NAst::TExprPtr& expr, std::str
     }
     int64_t value = number.Cast()->IntValue;
     if (IsIntervalType(number.Cast()->Type)) {
-        const auto days = IntervalLiteralDays(expr);
+        const auto days = IntervalConstantDays(expr);
         if (!dateTime || !days) {
             return std::unexpected(TError(expr->Location,
                 "HOP " + std::string(name) + " INTERVAL needs a DATE time column and whole days"));
@@ -3915,7 +3915,7 @@ std::expected<int64_t, TError> ConstNonNegativeI64(
         return int64_t{0};
     }
     auto number = NAst::TMaybeNode<NAst::TNumberExpr>(expr);
-    if (!number || number.Cast()->IsFloat()) {
+    if (!number || !NAst::TMaybeType<NAst::TIntegerType>(number.Cast()->Type)) {
         return std::unexpected(TError(expr->Location,
             std::string(clauseName) + " currently requires an integer literal"));
     }
@@ -4151,6 +4151,18 @@ std::expected<TRelation, TError> BuildSetOp(
         auto rightDistinct = ApplyDistinct(types, std::move(*right), *rightNames, context);
         if (!rightDistinct) {
             return rightDistinct;
+        }
+        // As in UNION, a DATE, TIMESTAMP or INTERVAL column matches its own type only, not
+        // through the promotion of a join key.
+        const auto& leftColumns = leftDistinct->Plan->OutputColumns()->Fields;
+        const auto& rightColumns = rightDistinct->Plan->OutputColumns()->Fields;
+        for (size_t i = 0; i < leftColumns.size() && i < rightColumns.size(); ++i) {
+            const auto leftType = UnwrapNullableType(leftColumns[i].second);
+            const auto rightType = UnwrapNullableType(rightColumns[i].second);
+            if ((IsTemporalType(leftType) || IsTemporalType(rightType)) && !TemporalTypesMatch(leftType, rightType)) {
+                return std::unexpected(TError(opName + " column " + std::to_string(i) + ": types "
+                    + SqlTypeName(leftType) + " and " + SqlTypeName(rightType) + " cannot be matched; CAST one of them"));
+            }
         }
 
         std::vector<std::pair<std::string, std::string>> keys;

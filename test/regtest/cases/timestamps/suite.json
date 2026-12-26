@@ -2,9 +2,12 @@
   "version": 1,
   "fixtures": {
     "stamps": {"parquet_file": "tables/stamps.parquet"},
-    "stamps_ns_inexact": {"parquet_file": "tables/stamps_ns_inexact.parquet"}
+    "stamps_ns_inexact": {"parquet_file": "tables/stamps_ns_inexact.parquet"},
+    "instants_ms": {"parquet_file": "tables/instants_ms.parquet"},
+    "instants_us": {"parquet_file": "tables/instants_us.parquet"},
+    "unsigned": {"json": "tables/unsigned.json"}
   },
-  "tables": {"stamps": "stamps", "stamps_ns_inexact": "stamps_ns_inexact"},
+  "tables": {"stamps": "stamps", "stamps_ns_inexact": "stamps_ns_inexact", "instants_ms": "instants_ms", "instants_us": "instants_us", "unsigned": "unsigned"},
   "variants": ["single", "threaded"],
   "cases": {
     "literals.sql": {"order": "ordered"},
@@ -17,6 +20,10 @@
     "aggregate_arguments.sql": {"order": "ordered"},
     "order_by_constant.sql": {"order": "ordered"},
     "date_join_key.sql": {"order": "unordered"},
+    "stats_ms_join.sql": {"order": "ordered"},
+    "null_operands.sql": {"order": "ordered"},
+    "interval_amounts.sql": {"order": "ordered"},
+    "date_interval_constants.sql": {"order": "ordered"},
     "error_offset.sql": {"expect_error": true},
     "error_date_only.sql": {"expect_error": true},
     "error_add_overflow.sql": {"expect_error": true},
@@ -33,6 +40,13 @@
     "error_ns_inexact.sql": {"expect_error": true},
     "error_sum.sql": {"expect_error": true},
     "error_union_date.sql": {"expect_error": true},
-    "error_epoch_integer.sql": {"expect_error": true}
+    "error_epoch_integer.sql": {"expect_error": true},
+    "error_interval_ubigint.sql": {"expect_error": true},
+    "error_timestamp_s_ubigint.sql": {"expect_error": true},
+    "error_limit_interval.sql": {"expect_error": true},
+    "error_limit_date.sql": {"expect_error": true},
+    "error_intersect_date.sql": {"expect_error": true},
+    "error_year_sign.sql": {"expect_error": true},
+    "error_date_plus_column_interval.sql": {"expect_error": true}
   }
 }

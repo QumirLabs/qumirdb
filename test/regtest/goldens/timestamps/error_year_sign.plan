@@ -1,0 +1,2 @@
+Error: invalid input syntax for type timestamp: "-0001-12-31 00:00:00" @ Line: 1, Byte: 18, Column: 18
+

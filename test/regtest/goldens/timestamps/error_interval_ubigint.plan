@@ -1,0 +1,2 @@
+Error: operator does not exist: INTERVAL * UBIGINT @ Line: 1, Byte: 8, Column: 8
+

@@ -152,6 +152,7 @@ TEST(TypeText, SqlTypeNames) {
     EXPECT_EQ(SqlTypeName(MakeIntervalType(TestTypes())), "INTERVAL");
     EXPECT_EQ(SqlTypeName(Int(TIntegerType::I64)), "BIGINT");
     EXPECT_EQ(SqlTypeName(Int(TIntegerType::I32)), "INTEGER");
+    EXPECT_EQ(SqlTypeName(Int(TIntegerType::U64)), "UBIGINT");
     EXPECT_EQ(SqlTypeName(TestTypes().MakeFloat(TFloatType::F32)), "REAL");
     EXPECT_EQ(SqlTypeName(TestTypes().MakeFloat(TFloatType::F64)), "DOUBLE");
 }

@@ -1,2 +1,2 @@
-Error: UNION ALL branch 1 column 0 type mismatch
+Error: UNION ALL branch 1 column 0: types DATE and TIMESTAMP cannot be matched; CAST one of them
 

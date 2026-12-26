@@ -306,11 +306,10 @@ struct TCastRule {
 // qumirdb.oz cannot: integer -> VARCHAR and DATE -> VARCHAR need the kernel's arena,
 // which a one-argument operator cannot receive, and a DECIMAL conversion needs the scale
 // of the types. VARCHAR -> DATE is an operator (qdb_sql_date), the row only survives the
-// planner's erasure of DATE to i32, as the TIMESTAMP rows survive that of TIMESTAMP to i64.
-// Boolean -> number is a row because Qumir forbids a `cast` operator between its own types.
-// A cast a plain operator can express (boolean -> VARCHAR) belongs in qumirdb.oz instead;
-// ExpandNullable spells the target of a cast to VARCHAR as StringView so that such an
-// operator is a candidate.
+// planner's erasure of DATE to i32. Boolean -> number is a row because Qumir forbids a
+// `cast` operator between its own types. A cast a plain operator can express (boolean ->
+// VARCHAR) belongs in qumirdb.oz instead; ExpandNullable spells the target of a cast to
+// VARCHAR as StringView so that such an operator is a candidate.
 // The rows with a DECIMAL side are applied by ExpandDecimal, the others by
 // ExpandNullable (see cast_rules.h).
 const TCastRule CastRules[] = {
@@ -352,10 +351,9 @@ bool IsUnsupportedToString(EKind from, EKind to) {
     return to == EKind::String && (from == EKind::Float || from == EKind::Decimal);
 }
 
-// PostgreSQL has no cast of a DATE to a number. The reverse is left alone: the regression
-// fixtures hold day counts in JSON, which cannot say DATE, and cast them to DATE. A
-// TIMESTAMP or an INTERVAL converts by the rows above only: its unit is not a number's,
-// so timestamp_s/ms/us and epoch_s/ms/us name it.
+// No DATE, TIMESTAMP or INTERVAL casts to a number, nor a number to a TIMESTAMP or INTERVAL
+// (timestamp_s/ms/us and epoch_s/ms/us name the unit). A number casts to a DATE: regression
+// fixtures hold day counts in JSON, which cannot say DATE.
 bool IsUnsupportedTemporalCast(EKind from, EKind to) {
     if (from == EKind::Date && (to == EKind::Integer || to == EKind::Float || to == EKind::Decimal)) {
         return true;

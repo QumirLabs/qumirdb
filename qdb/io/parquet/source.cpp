@@ -122,6 +122,20 @@ char* NumericData(const std::shared_ptr<arrow::Array>& arr) {
 
 arrow::MemoryPool* GetMemoryPool();
 
+// A TIMESTAMP statistic of `unit` in microseconds, nanoseconds rounded down or `up` so that a
+// bound stays one; nullopt when a coarser unit overflows.
+std::optional<int64_t> TimestampStatMicros(int64_t value, arrow::TimeUnit::type unit, bool up) {
+    if (unit == arrow::TimeUnit::NANO) {
+        return value / 1'000 + (up ? value % 1'000 > 0 : -(value % 1'000 < 0));
+    }
+    const int64_t scale = unit == arrow::TimeUnit::SECOND ? 1'000'000 : unit == arrow::TimeUnit::MILLI ? 1'000 : 1;
+    int64_t micros = 0;
+    if (__builtin_mul_overflow(value, scale, &micros)) {
+        return std::nullopt;
+    }
+    return micros;
+}
+
 // The microseconds of a timestamp array of another unit, from Arrow's reader of a lookup.
 std::shared_ptr<arrow::Buffer> TimestampMicrosValues(const arrow::Array& arr) {
     const auto unit = static_cast<const arrow::TimestampType&>(*arr.type()).unit();
@@ -578,26 +592,16 @@ void TParquetFileData::LoadRowGroupRanges()
                     break;
                 }
                 case arrow::Type::TIMESTAMP: {
-                    // Bounds in microseconds: nanoseconds widen outward, milliseconds that
-                    // overflow give none.
                     const auto unit = TimestampUnitOf(*descriptor);
                     if (!unit) {
                         break;
                     }
                     auto typed = std::static_pointer_cast<parquet::Int64Statistics>(stats);
-                    int64_t lo = typed->min();
-                    int64_t hi = typed->max();
-                    if (*unit == arrow::TimeUnit::NANO) {
-                        lo = lo / 1'000 - (lo % 1'000 < 0);
-                        hi = hi / 1'000 + (hi % 1'000 > 0);
-                    } else if (*unit == arrow::TimeUnit::MILLI
-                        && (__builtin_mul_overflow(lo, int64_t{1'000}, &lo) || __builtin_mul_overflow(hi, int64_t{1'000}, &hi)))
-                    {
-                        break;
-                    }
-                    if (lo <= hi) {
-                        range.MinValue = std::bit_cast<uint64_t>(lo);
-                        range.MaxValue = std::bit_cast<uint64_t>(hi);
+                    const auto lo = TimestampStatMicros(typed->min(), *unit, false);
+                    const auto hi = TimestampStatMicros(typed->max(), *unit, true);
+                    if (lo && hi && *lo <= *hi) {
+                        range.MinValue = std::bit_cast<uint64_t>(*lo);
+                        range.MaxValue = std::bit_cast<uint64_t>(*hi);
                         range.HasBounds = true;
                         range.I64Bounds = true;
                     }
@@ -1067,6 +1071,14 @@ void TParquetFileData::LoadStandardColumnStats(TStats& stats)
             }
         }
 
+        // TIMESTAMP bounds in microseconds, as the row-group ranges have them.
+        if (const auto unit = TimestampUnitOf(*descr); unit && haveMinMax) {
+            const auto lo = TimestampStatMicros(minI, *unit, false);
+            const auto hi = TimestampStatMicros(maxI, *unit, true);
+            haveMinMax = lo && hi;
+            minI = lo.value_or(0);
+            maxI = hi.value_or(0);
+        }
         if (!haveNull && !haveMinMax) {
             continue;
         }
@@ -1145,29 +1157,35 @@ void TParquetFileData::LoadColumnStats()
         }
         const size_t idx = found->second;
 
-        const auto typeId =
-            FileSchema->field(static_cast<int>(idx))->type()->id();
+        const auto& fieldType = FileSchema->field(static_cast<int>(idx))->type();
+        const auto typeId = fieldType->id();
+        const auto timestampUnit = typeId == arrow::Type::TIMESTAMP
+            ? std::optional(static_cast<const arrow::TimestampType&>(*fieldType).unit()) : std::nullopt;
         const bool isFloat =
             typeId == arrow::Type::FLOAT || typeId == arrow::Type::DOUBLE;
         const bool isString =
             typeId == arrow::Type::STRING || typeId == arrow::Type::LARGE_STRING;
 
         // Store the raw 8-byte pattern matching the column's type: doubles keep
-        // their bit representation, every other numeric is widened to int64.
-        auto encode = [&](const llvm::json::Value& v) -> std::optional<uint64_t> {
+        // their bit representation, every other numeric is widened to int64, a TIMESTAMP
+        // in microseconds, rounded `up` for an upper bound.
+        auto encode = [&](const llvm::json::Value& v, bool up) -> std::optional<uint64_t> {
             if (isFloat) {
                 if (auto d = v.getAsNumber()) {
                     return std::bit_cast<uint64_t>(*d);
                 }
                 return std::nullopt;
             }
-            if (auto i = v.getAsInteger()) {
-                return std::bit_cast<uint64_t>(*i);
+            std::optional<int64_t> value = v.getAsInteger();
+            if (!value) {
+                if (auto d = v.getAsNumber()) {
+                    value = static_cast<int64_t>(*d);
+                }
             }
-            if (auto d = v.getAsNumber()) {
-                return std::bit_cast<uint64_t>(static_cast<int64_t>(*d));
+            if (value && timestampUnit) {
+                value = TimestampStatMicros(*value, *timestampUnit, up);
             }
-            return std::nullopt;
+            return value ? std::optional(std::bit_cast<uint64_t>(*value)) : std::nullopt;
         };
 
         // Merge onto the standard stats already loaded for this column: the
@@ -1190,19 +1208,19 @@ void TParquetFileData::LoadColumnStats()
         if (!isString) {
             if (!columnStats->MinValue) {
                 if (const auto* minValue = col->get("min")) {
-                    columnStats->MinValue = encode(*minValue);
+                    columnStats->MinValue = encode(*minValue, false);
                 }
             }
             if (!columnStats->MaxValue) {
                 if (const auto* maxValue = col->get("max")) {
-                    columnStats->MaxValue = encode(*maxValue);
+                    columnStats->MaxValue = encode(*maxValue, true);
                 }
             }
             if (const llvm::json::Array* hist = col->getArray("histogram")) {
                 columnStats->Histogram.clear();
                 columnStats->Histogram.reserve(hist->size());
                 for (const auto& bucket : *hist) {
-                    if (auto encoded = encode(bucket)) {
+                    if (auto encoded = encode(bucket, false)) {
                         columnStats->Histogram.push_back(*encoded);
                     }
                 }

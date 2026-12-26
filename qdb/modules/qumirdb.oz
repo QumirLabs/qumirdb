@@ -842,18 +842,33 @@
       (= out [(+ pos 5)] (cast (+ (% day 10) 48) u8))
       (return (cast (struct ((Data out) (Size size))) StringView))))
 
-  ;; CAST(<timestamp> AS VARCHAR): ISO 8601 in UTC with six fraction digits,
-  ;; yyyy-mm-ddThh:mi:ss.ffffffZ. The date is qdb_string_from_date's text, copied, so that
-  ;; the DATE cast keeps its own code.
+  ;; CAST(<timestamp> AS VARCHAR): yyyy-mm-ddThh:mi:ss.ffffffZ, the date qdb_string_from_date's
+  ;; text with a year outside 0000..9999 given a sign and at least five digits (ISO 8601
+  ;; expanded years), as FormatTimestamp (qdb/plan/types/date.h) prints it.
   (fun qdb_string_from_timestamp ((var arena <ptr i8>) (var micros i64)) -> StringView
     (block
       (var days = (call qdb_floor_div micros 86400000000))
       (var time = (- micros (* days 86400000000)))
       (var date = (call qdb_string_from_date arena (bitcast (cast days i32) DATE)))
-      (var date_size = (field date Size))
+      (var text = (field date Data))
+      (var negative = (== (index text 0) (: 45 u8)))
+      (var extra = 0)
+      (if (|| (&& negative (== (field date Size) 11)) (&& (! negative) (> (field date Size) 10)))
+        (block (= extra 1)))
+      (var date_size = (+ (field date Size) extra))
       (var size = (+ date_size 17))
       (var out = (call qdb_string_arena_alloc arena size))
-      (var copied = (call qdb_string_copy_bytes out (field date Data) date_size))
+      (var i = 0)
+      (while (< i (field date Size))
+        (block
+          (= out [(+ i extra)] (index text i))
+          (= i (+ i 1))))
+      (if (&& (== extra 1) negative)
+        (block
+          (= out [0] (: 45 u8))
+          (= out [1] (: 48 u8))))
+      (if (&& (== extra 1) (! negative))
+        (block (= out [0] (: 43 u8))))
       (var seconds = (// time 1000000))
       (= out [date_size] (: 84 u8))
       (call qdb_write_two_digits out (+ date_size 1) (// seconds 3600))
@@ -1912,10 +1927,9 @@
     (block (return (call qdb_temporal_mul days 86400000000 0))))
   (fun qdb_date_from_timestamp ((var micros i64)) -> i32
     (block (return (cast (call qdb_floor_div micros 86400000000) i32))))
-  ;; timestamp_s/ms/us(<bigint>): the instant that many seconds, milliseconds or
-  ;; microseconds after 1970-01-01T00:00:00Z. epoch_s/ms/us(<timestamp>): the reverse,
-  ;; rounded toward minus infinity. The planner checks the argument types, which a kernel
-  ;; sees as i64 both.
+  ;; timestamp_s/ms/us(<bigint>): the instant that many units after 1970-01-01T00:00:00Z;
+  ;; epoch_s/ms/us(<timestamp>) the reverse, rounded toward minus infinity. A kernel sees
+  ;; both as i64, so the planner checks the argument types.
   (fun timestamp_s ((var seconds i64)) -> i64
     (block (return (call qdb_temporal_mul seconds 1000000 0))))
   (fun timestamp_ms ((var millis i64)) -> i64

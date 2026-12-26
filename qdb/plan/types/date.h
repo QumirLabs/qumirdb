@@ -17,10 +17,7 @@
 
 namespace NQdb {
 
-// DATE, TIMESTAMP and INTERVAL are integers in a column, each a named type over its storage
-// integer. DATE is a day count since 1970-01-01, `<named DATE [i32]>`. TIMESTAMP is an
-// instant, microseconds since 1970-01-01T00:00:00Z, `<named TIMESTAMP [i64]>`; it has no
-// time zones. INTERVAL is an exact duration in microseconds, `<named INTERVAL [i64]>`. A
+// DATE is a day count, an i32 in a column: `<named DATE [i32]>` over that i32. A
 // min/max aggregate keeps its value in the i64 state of every integer aggregate, so its
 // DATE is an I64 one. The argument keeps the two apart.
 inline NQumir::NAst::TTypePtr MakeDateType(
@@ -31,11 +28,13 @@ inline NQumir::NAst::TTypePtr MakeDateType(
     return types.MakeNamed("DATE", storage, {NQumir::NAst::TGenericArg::TypeArg(storage)});
 }
 
+// An instant in microseconds since 1970-01-01T00:00:00Z, without a time zone.
 inline NQumir::NAst::TTypePtr MakeTimestampType(NQumir::NAst::TTypeFactory& types) {
     const NQumir::NAst::TTypePtr storage = types.MakeInteger(NQumir::NAst::TIntegerType::I64);
     return types.MakeNamed("TIMESTAMP", storage, {NQumir::NAst::TGenericArg::TypeArg(storage)});
 }
 
+// An exact duration in microseconds.
 inline NQumir::NAst::TTypePtr MakeIntervalType(NQumir::NAst::TTypeFactory& types) {
     const NQumir::NAst::TTypePtr storage = types.MakeInteger(NQumir::NAst::TIntegerType::I64);
     return types.MakeNamed("INTERVAL", storage, {NQumir::NAst::TGenericArg::TypeArg(storage)});
@@ -94,10 +93,15 @@ inline bool IsTemporalType(const NQumir::NAst::TTypePtr& type) {
     return TemporalStorageType(UnwrapNullableType(type)) != nullptr;
 }
 
-// Qumir's UnwrapNamedType that keeps a DATE, TIMESTAMP or INTERVAL: each is an integer to
-// move and compare, but its rules and output are its own. A DictString is kept too: code
-// that does not know dictionaries then fails on an unsupported type instead of reading
-// codes as a struct.
+// Whether a column of type `a` and one of type `b`, at least one of them a DATE, TIMESTAMP or
+// INTERVAL, make one set-operation column: only of one type, a DATE of either width.
+inline bool TemporalTypesMatch(const NQumir::NAst::TTypePtr& a, const NQumir::NAst::TTypePtr& b) {
+    return a == b || (IsDateType(a) && IsDateType(b));
+}
+
+// Qumir's UnwrapNamedType that keeps a DATE, TIMESTAMP or INTERVAL, whose rules and output
+// are their own. A DictString is kept too: code that does not know dictionaries then fails
+// on an unsupported type instead of reading codes as a struct.
 inline NQumir::NAst::TTypePtr UnwrapNamedValueType(const NQumir::NAst::TTypePtr& type) {
     return TemporalStorageType(type) || IsDictStringValueType(type) ? type : NQumir::NAst::UnwrapNamedType(type);
 }
@@ -142,8 +146,8 @@ inline std::string FormatDate(int64_t days) {
 
 inline constexpr int64_t MicrosPerDay = 86'400'000'000;
 
-// The ISO 8601 UTC text of a TIMESTAMP, as qdb_string_from_timestamp prints it: the date
-// as FormatDate prints it, then the time with six fraction digits and `Z`.
+// The ISO 8601 UTC text of a TIMESTAMP, as qdb_string_from_timestamp prints it. A year
+// outside 0000..9999 has a sign and at least five digits (ISO 8601 expanded years).
 inline std::string FormatTimestamp(int64_t micros) {
     // Floor division: an instant before 1970 belongs to the day that starts before it.
     const int64_t days = micros / MicrosPerDay - (micros % MicrosPerDay < 0);
@@ -152,7 +156,13 @@ inline std::string FormatTimestamp(int64_t micros) {
     const int size = std::snprintf(buf, sizeof(buf), "T%02d:%02d:%02d.%06dZ",
         static_cast<int>(time / 3'600'000'000), static_cast<int>(time / 60'000'000 % 60),
         static_cast<int>(time / 1'000'000 % 60), static_cast<int>(time % 1'000'000));
-    return FormatDate(days) + std::string(buf, static_cast<size_t>(size));
+    std::string date = FormatDate(days);
+    if (date[0] != '-' && date.size() > 10) {
+        date.insert(0, "+");
+    } else if (date[0] == '-' && date.size() == 11) {
+        date.insert(1, "0");
+    }
+    return date + std::string(buf, static_cast<size_t>(size));
 }
 
 // The text of an INTERVAL, as qdb_string_from_interval prints it: an XML Schema
@@ -178,8 +188,9 @@ NQumir::NAst::TExprPtr MakeDateLiteral(NQumir::NAst::TTypeFactory& types, NQumir
 NQumir::NAst::TExprPtr MakeTimestampLiteral(NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, int64_t micros);
 NQumir::NAst::TExprPtr MakeIntervalLiteral(NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, int64_t micros);
 
-// The day count of an INTERVAL constant of whole days, else nullopt.
-std::optional<int32_t> IntervalLiteralDays(const NQumir::NAst::TExprPtr& expr);
+// The day count of a constant INTERVAL expression of whole days, else nullopt. Constant
+// means INTERVAL literals under +, - and * by an integer literal; an overflow raises.
+std::optional<int32_t> IntervalConstantDays(const NQumir::NAst::TExprPtr& expr);
 
 // The TIMESTAMP constant of a timestamp string (qdb_try_parse_timestamp), or the error.
 std::expected<NQumir::NAst::TExprPtr, std::string> ParseTimestampLiteral(

@@ -79,10 +79,8 @@ TTypePtr UnifyUnionBase(NQumir::NAst::TTypeFactory& types, const TTypePtr& a, co
     if (!a || !b) {
         return nullptr;
     }
-    // PostgreSQL has no DATE with a number; a TIMESTAMP or an INTERVAL goes with its own type
-    // only.
     if (IsTemporalType(a) || IsTemporalType(b)) {
-        return (IsDateType(a) && IsDateType(b)) || a == b ? a : nullptr;
+        return TemporalTypesMatch(a, b) ? a : nullptr;
     }
     if (a == b) {
         return a;
@@ -530,9 +528,9 @@ void AnnotateOperatorType(
                     } else if (auto merged = UnifyUnionColumn(types, unified[i].second, other->Fields[i].second)) {
                         unified[i].second = merged;
                     } else {
-                        throw NQumir::TError(
-                            "UNION ALL branch " + std::to_string(b) + " column " +
-                            std::to_string(i) + " type mismatch");
+                        throw NQumir::TError("UNION ALL branch " + std::to_string(b) + " column " + std::to_string(i)
+                            + ": types " + SqlTypeName(unified[i].second) + " and " + SqlTypeName(other->Fields[i].second)
+                            + " cannot be matched; CAST one of them");
                     }
                 }
             }
@@ -828,9 +826,8 @@ void PromoteDates(
     }
 }
 
-// DATE +- INTERVAL '<n>' DAY is the DATE arithmetic on the day count, which AnnotateTypes
-// requires of a day count (IsDayCountType): estimates and row-group pruning then see days,
-// not microseconds.
+// DATE +- a constant INTERVAL of whole days is the DATE arithmetic on the day count, so
+// estimates and row-group pruning see days, not microseconds.
 void CoerceDayInterval(
     NQumir::NAst::TTypeFactory& types,
     TExprPtr& interval,
@@ -838,7 +835,7 @@ void CoerceDayInterval(
     const TStructType& schema,
     const NKernel::TAnnotationContext& context)
 {
-    const auto days = IntervalLiteralDays(interval);
+    const auto days = IntervalConstantDays(interval);
     if (!days || !IsDayCountType(NKernel::AnnotateExprType(types, other, schema, context))) {
         return;
     }

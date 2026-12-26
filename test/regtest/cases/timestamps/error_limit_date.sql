@@ -1,0 +1,1 @@
+SELECT id FROM stamps ORDER BY id LIMIT DATE '1970-01-03';

@@ -303,9 +303,9 @@
 // The string is 'Y-M-D', spaces around it allowed.
 <date_literal> ::= "DATE" <string_literal>
 
-// The string is ISO 8601 in UTC: 'Y-M-D', "T" or one space, 'hh:mm:ss', an optional "."
-// with 1 to 6 digits and an optional "Z"; an offset is an error. Without a string,
-// TIMESTAMP is a name.
+// The string is ISO 8601 in UTC: 'yyyy-mm-dd' (a year outside 0000..9999 with a sign and 5
+// to 7 digits), "T" or one space, 'hh:mm:ss', an optional "." with 1 to 6 digits and
+// an optional "Z"; an offset is an error. Without a string, TIMESTAMP is a name.
 <timestamp_literal> ::= "TIMESTAMP" <string_literal>
 
 // The string is a signed amount: an integer for MONTH and YEAR, else a decimal that

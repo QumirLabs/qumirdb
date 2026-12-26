@@ -501,6 +501,13 @@ const std::string& SqlFunctionName(const std::string& name) {
     throw NQumir::TError(call.Location, "function " + SqlFunctionName(name) + "(" + names + ") does not exist");
 }
 
+// An integer whose every value is a BIGINT: an argument of timestamp_s/ms/us or a factor of
+// an INTERVAL, which a plain cast to BIGINT would wrap otherwise.
+bool IsBigintRange(const TTypePtr& t) {
+    auto integer = TMaybeType<TIntegerType>(t);
+    return integer && integer.Cast()->BitWidth() <= (integer.Cast()->IsSigned() ? 64 : 32);
+}
+
 // timestamp_s/ms/us(BIGINT) -> TIMESTAMP and epoch_s/ms/us(TIMESTAMP) -> BIGINT, else
 // nullptr: kernels see both as i64, so the planner checks the SQL types. Calendar months
 // (the parser's qdb_date_add_months) have no fixed length, so they apply to a DATE only.
@@ -518,8 +525,7 @@ TTypePtr TimeCallType(NQumir::NAst::TTypeFactory& types, const TCallExpr& call, 
         return nullptr;
     }
     const TTypePtr arg = argTypes.size() == 1 && argTypes[0] ? UnwrapNullableType(argTypes[0]) : nullptr;
-    const bool integer = MaybeIntegerType(arg) && !IsTemporalType(arg);
-    if (argTypes.size() != 1 || (arg && !(toTimestamp ? integer : IsTimestampType(arg)))) {
+    if (argTypes.size() != 1 || (arg && !(toTimestamp ? IsBigintRange(arg) : IsTimestampType(arg)))) {
         ThrowNoFunction(call, name, argTypes);
     }
     return toTimestamp ? MakeTimestampType(types) : types.MakeInteger();
@@ -1362,10 +1368,9 @@ TTypePtr DateBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, co
     ThrowNoOperator(op, le, vl, vr);
 }
 
-// Exact time arithmetic: TIMESTAMP +- INTERVAL and INTERVAL + TIMESTAMP are a TIMESTAMP,
-// TIMESTAMP - TIMESTAMP, INTERVAL +- INTERVAL and INTERVAL * integer an INTERVAL. A day
-// count (IsDayCountType) takes an INTERVAL constant of whole days only, which
-// CoerceStringLiterals turns into its days; any other INTERVAL needs a TIMESTAMP.
+// TIMESTAMP +- INTERVAL is a TIMESTAMP; TIMESTAMP - TIMESTAMP, INTERVAL +- INTERVAL and
+// INTERVAL * integer an INTERVAL. A day count takes only a constant INTERVAL of whole days,
+// which CoerceStringLiterals turns into its days.
 TTypePtr MicrosBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, const TExprPtr& le, const TExprPtr& re,
     const TTypePtr& vl, const TTypePtr& vr)
 {
@@ -1380,18 +1385,16 @@ TTypePtr MicrosBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, 
     if ((IsTimestampType(vl) && IsTimestampType(vr) && minus) || (IsIntervalType(vl) && IsIntervalType(vr) && (plus || minus))) {
         return MakeIntervalType(types);
     }
-    const auto isInteger = [](const TTypePtr& type) {
-        return IsInt(type) && !IsTemporalType(type);
-    };
-    if (op == "*" && ((IsIntervalType(vl) && isInteger(vr)) || (isInteger(vl) && IsIntervalType(vr)))) {
+    if (op == "*" && ((IsIntervalType(vl) && IsBigintRange(vr)) || (IsBigintRange(vl) && IsIntervalType(vr)))) {
         return MakeIntervalType(types);
     }
     const bool dateLeft = IsDayCountType(vl) && IsIntervalType(vr) && (plus || minus);
     if (dateLeft || (IsIntervalType(vl) && IsDayCountType(vr) && plus)) {
         const auto& interval = dateLeft ? re : le;
-        if (!IntervalLiteralDays(interval)) {
+        if (!IntervalConstantDays(interval)) {
             throw NQumir::TError(interval ? interval->Location : le->Location,
-                "a DATE takes an INTERVAL of whole days only; cast the DATE to TIMESTAMP for this one");
+                "a DATE takes only a constant INTERVAL of whole days; add an INTEGER number of days, "
+                "or CAST the DATE AS TIMESTAMP");
         }
         return dateLeft ? vl : vr;
     }
@@ -1471,8 +1474,14 @@ TTypePtr BinaryValueTypeWithNull(NQumir::NAst::TTypeFactory& types, TOperator op
     const TTypePtr& lt, const TTypePtr& rt)
 {
     TTypePtr nullType = lt ? lt : rt;
+    // Beside a DATE or TIMESTAMP the NULL is what may be added to it or subtracted from it.
+    const bool added = op == "+" || (op == "-" && !rt);
     if (op == "*" && nullType && DecimalSpecOfValueType(ValueType(nullType))) {
         nullType = types.MakeInteger(TIntegerType::I32);
+    } else if ((added && IsDateType(nullType)) || (op == "*" && IsIntervalType(nullType))) {
+        nullType = types.MakeInteger(TIntegerType::I32);
+    } else if (added && IsTimestampType(nullType)) {
+        nullType = MakeIntervalType(types);
     }
     return BinaryValueType(types, op, le, re, lt ? lt : nullType, rt ? rt : nullType);
 }

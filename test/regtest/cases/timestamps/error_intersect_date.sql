@@ -1,0 +1,1 @@
+SELECT d AS t FROM stamps INTERSECT SELECT ts FROM stamps;

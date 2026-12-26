@@ -2,8 +2,11 @@
 
 #include <qdb/modules/qumirdb_runtime.h>
 
+#include <qumir/error.h>
+
 #include <algorithm>
 #include <cctype>
+#include <limits>
 
 namespace NQdb {
 
@@ -36,14 +39,62 @@ NQumir::NAst::TExprPtr MakeIntervalLiteral(NQumir::NAst::TTypeFactory& types, NQ
     return literal;
 }
 
-std::optional<int32_t> IntervalLiteralDays(const NQumir::NAst::TExprPtr& expr) {
+namespace {
+
+// The value of an integer literal, else nullopt.
+std::optional<int64_t> IntegerLiteralValue(const NQumir::NAst::TExprPtr& expr) {
     auto number = NQumir::NAst::TMaybeNode<NQumir::NAst::TNumberExpr>(expr);
-    if (!number || NamedStorageType(number.Cast()->Type, "INTERVAL") == nullptr
-        || number.Cast()->IntValue % MicrosPerDay != 0)
+    if (!number || !NQumir::NAst::TMaybeType<NQumir::NAst::TIntegerType>(number.Cast()->Type)) {
+        return std::nullopt;
+    }
+    return number.Cast()->IntValue;
+}
+
+// The microseconds of a constant INTERVAL expression (IntervalConstantDays), else nullopt.
+std::optional<int64_t> IntervalConstantMicros(const NQumir::NAst::TExprPtr& expr) {
+    if (auto number = NQumir::NAst::TMaybeNode<NQumir::NAst::TNumberExpr>(expr)) {
+        if (!IsIntervalType(number.Cast()->Type)) {
+            return std::nullopt;
+        }
+        return number.Cast()->IntValue;
+    }
+    auto binary = NQumir::NAst::TMaybeNode<NQumir::NAst::TBinaryExpr>(expr);
+    if (!binary) {
+        return std::nullopt;
+    }
+    const auto op = binary.Cast()->Operator;
+    const auto left = IntervalConstantMicros(binary.Cast()->Left());
+    const auto right = IntervalConstantMicros(binary.Cast()->Right());
+    int64_t result = 0;
+    bool overflow = false;
+    if (left && right && (op == "+" || op == "-")) {
+        overflow = op == "+" ? __builtin_add_overflow(*left, *right, &result)
+            : __builtin_sub_overflow(*left, *right, &result);
+    } else if (op == "*" && (left || right)) {
+        const auto factor = left ? IntegerLiteralValue(binary.Cast()->Right()) : IntegerLiteralValue(binary.Cast()->Left());
+        if (!factor) {
+            return std::nullopt;
+        }
+        overflow = __builtin_mul_overflow(left ? *left : *right, *factor, &result);
+    } else {
+        return std::nullopt;
+    }
+    if (overflow) {
+        throw NQumir::TError(expr->Location, "interval out of range");
+    }
+    return result;
+}
+
+} // namespace
+
+std::optional<int32_t> IntervalConstantDays(const NQumir::NAst::TExprPtr& expr) {
+    const auto micros = IntervalConstantMicros(expr);
+    if (!micros || *micros % MicrosPerDay != 0 || *micros / MicrosPerDay < std::numeric_limits<int32_t>::min()
+        || *micros / MicrosPerDay > std::numeric_limits<int32_t>::max())
     {
         return std::nullopt;
     }
-    return static_cast<int32_t>(number.Cast()->IntValue / MicrosPerDay);
+    return static_cast<int32_t>(*micros / MicrosPerDay);
 }
 
 std::expected<NQumir::NAst::TExprPtr, std::string> ParseTimestampLiteral(

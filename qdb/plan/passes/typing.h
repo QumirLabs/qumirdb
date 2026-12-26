@@ -43,13 +43,9 @@ void CoerceSetOpBranches(
 // re-annotate. A semi or anti join (INTERSECT, EXCEPT, IN) keeps its original output columns.
 void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root);
 
-// PostgreSQL gives a quoted literal the type of the operand it is compared with; the parser
-// types it VARCHAR. A string literal compared with a DATE, a TIMESTAMP or a BOOLEAN, an
-// IN-list item of one, or a string literal cast to DATE or TIMESTAMP becomes its constant,
-// so estimates and kernels see a constant, not a string parsed per row. Run after
-// AnnotateTypes, which reports invalid text, as PostgreSQL does. The pass also gives
-// time operands their kernel form: a DATE compared with a TIMESTAMP is cast to one, and
-// an INTERVAL of whole days added to a DATE becomes its day count.
+// A quoted literal beside a DATE, TIMESTAMP or BOOLEAN, or cast to DATE or TIMESTAMP, becomes
+// its constant (AnnotateTypes, run before, checks the text). A DATE compared with a TIMESTAMP
+// is cast to one; a constant INTERVAL of whole days added to a DATE becomes its day count.
 void CoerceStringLiterals(
     NQumir::NAst::TTypeFactory& types,
     const TOperatorPtr& root,

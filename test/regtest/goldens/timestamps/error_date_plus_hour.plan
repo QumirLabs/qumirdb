@@ -1,2 +1,2 @@
-Error: a DATE takes an INTERVAL of whole days only; cast the DATE to TIMESTAMP for this one @ Line: 1, Byte: 12, Column: 12
+Error: a DATE takes only a constant INTERVAL of whole days; add an INTEGER number of days, or CAST the DATE AS TIMESTAMP @ Line: 1, Byte: 12, Column: 12
 

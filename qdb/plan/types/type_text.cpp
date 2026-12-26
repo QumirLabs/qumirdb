@@ -140,8 +140,11 @@ std::string SqlTypeName(const TTypePtr& type) {
     }
     const TTypePtr plain = UnwrapNamedValueType(value);
     if (auto integer = TMaybeType<TIntegerType>(plain)) {
+        // DuckDB's names, as PostgreSQL has neither unsigned nor 8- and 128-bit integers.
         const auto bits = integer.Cast()->BitWidth();
-        return bits == 64 ? "BIGINT" : bits == 16 ? "SMALLINT" : "INTEGER";
+        const std::string name = bits == 8 ? "TINYINT" : bits == 16 ? "SMALLINT" : bits == 32 ? "INTEGER"
+            : bits == 64 ? "BIGINT" : "HUGEINT";
+        return integer.Cast()->IsSigned() ? name : "U" + name;
     }
     if (auto floating = TMaybeType<TFloatType>(plain)) {
         return floating.Cast()->Width == TFloatType::F32 ? "REAL" : "DOUBLE";
