@@ -268,13 +268,17 @@ bool AnnotateSubtree(
 
 } // namespace
 
+bool IsNullColumn(const TOperatorPtr& input, const std::string& column) {
+    TVisitedColumns visited;
+    return VisitDefinitions(input, column, [](const TExprPtr& definition) {
+        return definition && NKernel::IsNullOnly(definition);
+    }, visited);
+}
+
 NKernel::TAnnotationContext InputContext(const NKernel::TAnnotationContext& context, const TOperatorPtr& input) {
     auto result = context;
     result.IsNullColumn = [input](const std::string& column) {
-        TVisitedColumns visited;
-        return VisitDefinitions(input, column, [](const TExprPtr& definition) {
-            return definition && NKernel::IsNullOnly(definition);
-        }, visited);
+        return IsNullColumn(input, column);
     };
     return result;
 }
@@ -607,13 +611,12 @@ namespace {
 // the operators above the join.
 TOperatorPtr AddCastedKey(
     NQumir::NAst::TTypeFactory& types,
-    const TOperatorPtr& input, const std::string& column, const TTypePtr& target, const std::string& alias)
+    const TOperatorPtr& input, TExprPtr value, const TTypePtr& target, const std::string& alias)
 {
     auto projections = PassThroughProjections(*input->OutputColumns());
     projections.push_back({
         .Name = alias,
-        .Expression = NQumir::MakeIntrusive<TCastExpr>(NQumir::TLocation{},
-            NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, column), target),
+        .Expression = NQumir::MakeIntrusive<TCastExpr>(NQumir::TLocation{}, std::move(value), target),
     });
     return NQumir::MakeIntrusive<TProjectOperator>(types, input, std::move(projections));
 }
@@ -735,7 +738,12 @@ void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root, size_
         const auto rightValue = UnwrapNullableType(rightType);
         const auto leftDefinition = DefiningExpression(join.Cast()->Left(), key.Left);
         const auto rightDefinition = DefiningExpression(join.Cast()->Right(), key.Right);
-        const auto common = IsTemporalType(leftValue) || IsTemporalType(rightValue)
+        // An untyped NULL key (`INTERSECT SELECT NULL`, `IN (SELECT NULL)`) takes the type of
+        // the other side, as in UNION, and is cast as a NULL: no cast from INTEGER is needed.
+        const bool leftNull = IsNullColumn(join.Cast()->Left(), key.Left);
+        const bool rightNull = IsNullColumn(join.Cast()->Right(), key.Right);
+        const auto common = leftNull != rightNull ? (leftNull ? rightValue : leftValue)
+            : IsTemporalType(leftValue) || IsTemporalType(rightValue)
             ? CommonTemporalKeyType(types, leftValue, rightValue)
             : CommonKeyType(types, leftValue, rightValue);
         if (!common) {
@@ -756,7 +764,13 @@ void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root, size_
                 ? MakeNullableType(types, common) : common;
             const auto alias = InternalName("join_key_" + std::to_string(aliasCounter++));
             coerced = true;
-            side = AddCastedKey(types, side, column, target, alias);
+            const NQumir::TLocation loc{};
+            TExprPtr value = NQumir::MakeIntrusive<TIdentExpr>(loc, column);
+            if (isLeft ? leftNull : rightNull) {
+                value = NQumir::MakeIntrusive<TCallExpr>(loc, NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_sql_null"),
+                    std::vector<TExprPtr>{});
+            }
+            side = AddCastedKey(types, side, std::move(value), target, alias);
             column = alias;
         }
     }

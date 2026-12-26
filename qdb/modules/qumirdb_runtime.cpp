@@ -516,7 +516,12 @@ static int32_t DaysFromCivil(int y, int m, int d) {
 // PostgreSQL's DATE range: the last year whose day number fits int32.
 constexpr int kMaxDateYear = 5874897;
 
-constexpr int kDaysInMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+// The days of `month` (1 to 12) of `year` in the proleptic Gregorian calendar.
+static int64_t DaysInMonth(int64_t year, int64_t month) {
+    constexpr int64_t days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    return days[month - 1] + (month == 2 && leap);
+}
 
 static int64_t DaysFromCivil64(int64_t y, int m, int d) {
     y -= m <= 2;
@@ -556,8 +561,7 @@ bool qdb_try_parse_date(qdb_string_view date, int32_t* days) {
     {
         return false;
     }
-    const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    if (day > kDaysInMonth[month - 1] + (month == 2 && leap)) {
+    if (day > DaysInMonth(year, month)) {
         return false;
     }
     *days = DaysFromCivil(year, month, day);
@@ -627,12 +631,8 @@ bool TakeTimestampDate(std::string_view& text, int64_t& days) {
     int64_t month = 0;
     int64_t day = 0;
     if (!TakeChar(text, '-') || !TakeTwoDigits(text, 12, month) || !TakeChar(text, '-')
-        || !TakeTwoDigits(text, 31, day) || month < 1 || day < 1)
+        || !TakeTwoDigits(text, 31, day) || month < 1 || day < 1 || day > DaysInMonth(year, month))
     {
-        return false;
-    }
-    const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    if (day > kDaysInMonth[month - 1] + (month == 2 && leap)) {
         return false;
     }
     days = DaysFromCivil64(year, static_cast<int>(month), static_cast<int>(day));
@@ -727,9 +727,7 @@ int32_t qdb_sql_date_add_months(int32_t days, int64_t months) {
         --ny;
     }
     ++nm;
-    const bool leap = ny % 4 == 0 && (ny % 100 != 0 || ny % 400 == 0);
-    static const int32_t dim[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    const int32_t last = nm == 2 && leap ? 29 : dim[nm - 1];
+    const int32_t last = static_cast<int32_t>(DaysInMonth(ny, nm));
     const int64_t r = DaysFromCivil64(ny, static_cast<int32_t>(nm), std::min(day, last));
     if (r < std::numeric_limits<int32_t>::min() || r > std::numeric_limits<int32_t>::max()) {
         throw std::overflow_error("date out of range");

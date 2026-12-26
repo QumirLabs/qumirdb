@@ -24,6 +24,10 @@ void AnnotateOperatorType(
     const TOperatorPtr& root,
     const NKernel::TAnnotationContext& context);
 
+// Whether `column` of `input` holds only an untyped NULL (`SELECT NULL AS x`), typed INTEGER
+// until a set operation or a join key gives it the type of the other side.
+bool IsNullColumn(const TOperatorPtr& input, const std::string& column);
+
 // `context` for expressions over the rows of `input`: it tells the columns of untyped
 // NULLs (TAnnotationContext::IsNullColumn).
 NKernel::TAnnotationContext InputContext(const NKernel::TAnnotationContext& context, const TOperatorPtr& input);

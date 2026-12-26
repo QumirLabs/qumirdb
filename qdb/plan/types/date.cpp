@@ -41,60 +41,91 @@ NQumir::NAst::TExprPtr MakeIntervalLiteral(NQumir::NAst::TTypeFactory& types, NQ
 
 namespace {
 
-// The value of an integer literal, else nullopt.
-std::optional<int64_t> IntegerLiteralValue(const NQumir::NAst::TExprPtr& expr) {
-    auto number = NQumir::NAst::TMaybeNode<NQumir::NAst::TNumberExpr>(expr);
-    if (!number || !NQumir::NAst::TMaybeType<NQumir::NAst::TIntegerType>(number.Cast()->Type)) {
-        return std::nullopt;
+// A folded constant: an integer, or an INTERVAL in microseconds.
+struct TConstant {
+    int64_t Value = 0;
+    bool Interval = false;
+};
+
+bool FitsInteger(int64_t value, const NQumir::NAst::TIntegerType& type) {
+    const int width = type.BitWidth();
+    if (width >= 64) {
+        return type.IsSigned() || value >= 0;
     }
-    return number.Cast()->IntValue;
+    return type.IsSigned() ? (value >> (width - 1)) == 0 || (value >> (width - 1)) == -1
+        : value >= 0 && (value >> width) == 0;
 }
 
-// The microseconds of a constant INTERVAL expression (IntervalConstantDays), else nullopt.
-std::optional<int64_t> IntervalConstantMicros(const NQumir::NAst::TExprPtr& expr) {
+// An INTERVAL overflow raises; an integer one is no constant, and the kernel computes it.
+std::optional<TConstant> Checked(const NQumir::NAst::TExprPtr& expr, bool overflow, TConstant result) {
+    if (overflow && result.Interval) {
+        throw NQumir::TError(expr->Location, "interval out of range");
+    }
+    return overflow ? std::nullopt : std::optional<TConstant>(result);
+}
+
+// The value of a constant expression (IntervalConstantDays), else nullopt.
+std::optional<TConstant> FoldConstant(const NQumir::NAst::TExprPtr& expr) {
     if (auto number = NQumir::NAst::TMaybeNode<NQumir::NAst::TNumberExpr>(expr)) {
-        if (!IsIntervalType(number.Cast()->Type)) {
+        const auto& type = number.Cast()->Type;
+        auto integer = NQumir::NAst::TMaybeType<NQumir::NAst::TIntegerType>(type);
+        if (!IsIntervalType(type) && (!integer || !integer.Cast()->IsSigned())) {
             return std::nullopt;
         }
-        return number.Cast()->IntValue;
+        return TConstant{number.Cast()->IntValue, IsIntervalType(type)};
+    }
+    if (auto cast = NQumir::NAst::TMaybeNode<NQumir::NAst::TCastExpr>(expr)) {
+        auto target = NQumir::NAst::TMaybeType<NQumir::NAst::TIntegerType>(cast.Cast()->Type);
+        const auto operand = target ? FoldConstant(cast.Cast()->Operand) : std::nullopt;
+        if (!operand || operand->Interval || !FitsInteger(operand->Value, *target.Cast())) {
+            return std::nullopt;
+        }
+        return operand;
+    }
+    if (auto unary = NQumir::NAst::TMaybeNode<NQumir::NAst::TUnaryExpr>(expr)) {
+        auto operand = unary.Cast()->Operator == "-" ? FoldConstant(unary.Cast()->Operand) : std::nullopt;
+        if (!operand) {
+            return std::nullopt;
+        }
+        return Checked(expr, __builtin_sub_overflow(int64_t{0}, operand->Value, &operand->Value), *operand);
     }
     auto binary = NQumir::NAst::TMaybeNode<NQumir::NAst::TBinaryExpr>(expr);
     if (!binary) {
         return std::nullopt;
     }
     const auto op = binary.Cast()->Operator;
-    const auto left = IntervalConstantMicros(binary.Cast()->Left());
-    const auto right = IntervalConstantMicros(binary.Cast()->Right());
-    int64_t result = 0;
+    const auto left = FoldConstant(binary.Cast()->Left());
+    const auto right = FoldConstant(binary.Cast()->Right());
+    if (!left || !right) {
+        return std::nullopt;
+    }
+    TConstant result{.Interval = left->Interval || right->Interval};
     bool overflow = false;
-    if (left && right && (op == "+" || op == "-")) {
-        overflow = op == "+" ? __builtin_add_overflow(*left, *right, &result)
-            : __builtin_sub_overflow(*left, *right, &result);
-    } else if (op == "*" && (left || right)) {
-        const auto factor = left ? IntegerLiteralValue(binary.Cast()->Right()) : IntegerLiteralValue(binary.Cast()->Left());
-        if (!factor) {
-            return std::nullopt;
-        }
-        overflow = __builtin_mul_overflow(left ? *left : *right, *factor, &result);
+    if ((op == "+" || op == "-") && left->Interval == right->Interval) {
+        overflow = op == "+" ? __builtin_add_overflow(left->Value, right->Value, &result.Value)
+            : __builtin_sub_overflow(left->Value, right->Value, &result.Value);
+    } else if (op == "*" && !(left->Interval && right->Interval)) {
+        overflow = __builtin_mul_overflow(left->Value, right->Value, &result.Value);
     } else {
         return std::nullopt;
     }
-    if (overflow) {
-        throw NQumir::TError(expr->Location, "interval out of range");
-    }
-    return result;
+    return Checked(expr, overflow, result);
 }
 
 } // namespace
 
 std::optional<int32_t> IntervalConstantDays(const NQumir::NAst::TExprPtr& expr) {
-    const auto micros = IntervalConstantMicros(expr);
-    if (!micros || *micros % MicrosPerDay != 0 || *micros / MicrosPerDay < std::numeric_limits<int32_t>::min()
-        || *micros / MicrosPerDay > std::numeric_limits<int32_t>::max())
+    const auto constant = FoldConstant(expr);
+    if (!constant || !constant->Interval) {
+        return std::nullopt;
+    }
+    const int64_t micros = constant->Value;
+    if (micros % MicrosPerDay != 0 || micros / MicrosPerDay < std::numeric_limits<int32_t>::min()
+        || micros / MicrosPerDay > std::numeric_limits<int32_t>::max())
     {
         return std::nullopt;
     }
-    return static_cast<int32_t>(*micros / MicrosPerDay);
+    return static_cast<int32_t>(micros / MicrosPerDay);
 }
 
 std::expected<NQumir::NAst::TExprPtr, std::string> ParseTimestampLiteral(

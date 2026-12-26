@@ -1423,6 +1423,17 @@ TExprPtr MicrosArithmetic(NQumir::NAst::TTypeFactory& types, TOperator op, const
         std::vector<TExprPtr>{wide(std::move(a), vl), wide(std::move(b), vr), std::move(literal)});
 }
 
+// `-a` of an INTERVAL `a`: 0 - a, checked, as -INT64_MIN does not exist; nullptr for any other.
+TExprPtr NegatedInterval(NQumir::NAst::TTypeFactory& types, TOperator op, const TTypePtr& type, TExprPtr a,
+    TLocation loc)
+{
+    if (op != "-" || !IsIntervalType(type)) {
+        return nullptr;
+    }
+    auto zero = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types);
+    return MicrosArithmetic(types, op, types.MakeInteger(), type, std::move(zero), std::move(a), loc);
+}
+
 // The plain (non-null-propagated) result value type of a binary op, matching qumir's
 // AnnotateBinary: `/` -> a float (the common one, else DOUBLE), `+ - * %`/bitwise ->
 // CommonNumeric, comparisons/logical -> bool. An integer-literal operand adopts the other
@@ -1560,7 +1571,10 @@ TTypePtr InferType(
         auto node =un.Cast();
         TTypePtr ot = InferType(types, context, node->Operand, schema);
         const TTypePtr value = UnwrapNamedValueType(ValueType(ot));
-        if (IsTemporalType(ot) || (value && node->Operator != "!" && OperandClass(value) != EOperandClass::Other)) {
+        const bool intervalMinus = node->Operator == "-" && IsIntervalType(ot);
+        if ((IsTemporalType(ot) && !intervalMinus)
+            || (value && node->Operator != "!" && OperandClass(value) != EOperandClass::Other))
+        {
             throw NQumir::TError(node->Location,
                 "operator does not exist: " + node->Operator.ToString() + " " + SqlTypeName(ot));
         }
@@ -2472,11 +2486,17 @@ TTypePtr Expand(
             return MakeNullableType(types, R);
         }
         if (!ot || !IsNullableType(ot)) {
+            if (auto negated = NegatedInterval(types, op, R, node->Operand, node->Location)) {
+                e = negated;
+            }
             return ot ? R : nullptr;
         }
         TExprPtr operand = node->Operand;
         e = BuildNullStrict(types, {{operand, true}},
-            [op, node](std::vector<TExprPtr> a) {
+            [&types, op, node, R](std::vector<TExprPtr> a) -> TExprPtr {
+                if (auto negated = NegatedInterval(types, op, R, a[0], node->Location)) {
+                    return negated;
+                }
                 return NQumir::MakeIntrusive<TUnaryExpr>(node->Location, op, a[0]);
             }, R, counter, node->Location);
         return MakeNullableType(types, R);

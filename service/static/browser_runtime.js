@@ -1131,6 +1131,12 @@ function daysFromCivil(y, m, d) {
   return (era * 146097 + doe - 719468) | 0;
 }
 
+// The days of `month` (1 to 12) of `year` in the proleptic Gregorian calendar.
+function daysInMonth(year, month) {
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  return [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] + (month === 2 && leap ? 1 : 0);
+}
+
 function dateYear(days) {
   const z = (Number(days) | 0) + 719468;
   const era = divTrunc(z >= 0 ? z : z - 146096, 146097);
@@ -1209,10 +1215,8 @@ function createQdbEnv(getMemory, holder) {
     const m = /^([0-9]+)-([0-9]+)-([0-9]+)$/.exec(text);
     if (m) {
       const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
-      const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-      const dim = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
       if (year >= 1 && year <= 5874897 && month >= 1 && month <= 12 && day >= 1 &&
-          day <= 2147483647 && day <= dim[month - 1] + (month === 2 && leap ? 1 : 0)) {
+          day <= 2147483647 && day <= daysInMonth(year, month)) {
         return daysFromCivil(year, month, day);
       }
     }
@@ -1231,10 +1235,8 @@ function createQdbEnv(getMemory, holder) {
     let error = 'invalid input syntax for type timestamp: "' + raw + '"';
     const year = m ? Number(m[1]) : 0;
     const [month, day] = m ? [Number(m[2]), Number(m[3])] : [0, 0];
-    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-    const dim = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
     const valid = m && !(m[1][0] === '+' && year <= 9999) && !(m[1][0] === '-' && year === 0)
-      && month >= 1 && month <= 12 && day >= 1 && day <= dim[month - 1] + (month === 2 && leap ? 1 : 0)
+      && month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth(year, month)
       && Number(m[4]) <= 23 && Number(m[5]) <= 59 && Number(m[6]) <= 59;
     if (valid && (m[9][0] === '+' || m[9][0] === '-')) {
       error = "a TIMESTAMP is UTC: only 'Z' may follow the time, not an offset: \"" + raw + '"';
