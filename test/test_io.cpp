@@ -297,6 +297,100 @@ TEST(IOTest, ScanRefusesARowGroupWhoseRowsDisagreeWithItsValues) {
     }
 }
 
+// A page with fewer values than its definition levels promise is refused by the path and the
+// column: Arrow returns the values there are without an error. Strings read as values and as
+// codes, integers, doubles and FLBA decimals, in the encodings that carry their own count.
+TEST(IOTest, ScanRefusesAPageWithFewerValuesThanItsLevels) {
+    const std::string path = "/tmp/test_io_qdb_value_count.parquet";
+    constexpr int64_t half = 4096;
+    {
+        const auto decimalType = arrow::decimal128(30, 2);
+        arrow::StringBuilder strings;
+        arrow::Int64Builder integers;
+        arrow::DoubleBuilder doubles;
+        arrow::Decimal128Builder decimals(decimalType);
+        const std::vector<arrow::ArrayBuilder*> builders = {&strings, &integers, &doubles, &decimals};
+        for (auto* builder : builders) {
+            ASSERT_TRUE(builder->AppendNulls(half).ok());
+        }
+        for (int64_t row = 0; row < half; ++row) {
+            ASSERT_TRUE(strings.Append("row-" + std::to_string(row)).ok());
+            ASSERT_TRUE(integers.Append(row).ok());
+            ASSERT_TRUE(doubles.Append(static_cast<double>(row)).ok());
+            ASSERT_TRUE(decimals.Append(arrow::Decimal128(row)).ok());
+        }
+        auto schema = arrow::schema({
+            arrow::field("s", arrow::utf8()),
+            arrow::field("i", arrow::int64()),
+            arrow::field("d", arrow::float64()),
+            arrow::field("m", decimalType),
+        });
+        auto table = arrow::Table::Make(schema, {strings.Finish().ValueOrDie(), integers.Finish().ValueOrDie(),
+            doubles.Finish().ValueOrDie(), decimals.Finish().ValueOrDie()});
+        parquet::WriterProperties::Builder properties;
+        properties.disable_dictionary()
+            ->compression(parquet::Compression::UNCOMPRESSED)
+            ->encoding("s", parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY)
+            ->encoding("i", parquet::Encoding::DELTA_BINARY_PACKED)
+            ->encoding("d", parquet::Encoding::BYTE_STREAM_SPLIT)
+            ->encoding("m", parquet::Encoding::BYTE_STREAM_SPLIT);
+        auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+        ASSERT_TRUE(parquet::arrow::WriteTable(
+            *table, arrow::default_memory_pool(), output, 2 * half, properties.build()).ok());
+        ASSERT_TRUE(output->Close().ok());
+    }
+    // The rows of `column` that are not NULL.
+    auto countValues = [&](const std::string& column, bool codes) {
+        std::vector<TDictionaryColumn> dictionaryColumns;
+        if (codes) {
+            dictionaryColumns.push_back({.Name = column});
+        }
+        auto source = NQdb::TParquetFile(path).MakeSource(std::nullopt, TColumnNames{column}, dictionaryColumns);
+        int64_t values = 0;
+        TRowSet rowSet{};
+        while (source->Next(rowSet)) {
+            for (int64_t row = 0; row < rowSet.RowCount; ++row) {
+                values += IsValid(rowSet.Columns[0], row);
+            }
+            NQdb::Release(&rowSet);
+        }
+        return values;
+    };
+    const std::vector<std::pair<std::string, bool>> reads = {
+        {"s", false}, {"s", true}, {"i", false}, {"d", false}, {"m", false}};
+    for (const auto& [column, codes] : reads) {
+        EXPECT_EQ(countValues(column, codes), half) << column << (codes ? " as codes" : "");
+    }
+
+    // The levels of a page are a run of 4096 zeros and a run of 4096 ones; make both ones.
+    std::string bytes;
+    {
+        std::ifstream in(path, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    const std::string levels("\x80\x40\x00\x80\x40\x01", 6);
+    int patched = 0;
+    for (auto at = bytes.find(levels); at != std::string::npos; at = bytes.find(levels, at + levels.size())) {
+        bytes[at + 2] = 0x01;
+        ++patched;
+    }
+    ASSERT_EQ(patched, 4);
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    for (const auto& [column, codes] : reads) {
+        const std::string label = column + (codes ? " as codes" : "");
+        try {
+            const int64_t values = countValues(column, codes);
+            ADD_FAILURE() << label << " was read with " << values << " values";
+        } catch (const NQumir::TError& error) {
+            EXPECT_NE(std::string(error.what()).find(path + ": row group 0 has fewer values of column '" + column + "'"),
+                std::string::npos) << label << ": " << error.what();
+        }
+    }
+}
+
 TEST(IOTest, ParquetReadsDoNotTouchArrowDefaultPoolUnderSystemAllocator) {
     const std::string path = "/tmp/test_io_qdb_pool.parquet";
     arrow::Int64Builder ids;
