@@ -52,10 +52,10 @@ struct TRetiredGraph {
 };
 
 // "chunk 7" or "watermark 8", for the errors about an item of a stream.
-std::string ItemName(const TStreamItem& item)
+template <class TItem>
+std::string ItemName(const TItem& item)
 {
-    const auto seq = std::to_string(std::visit([](const auto& message) { return message.Seq; }, item));
-    return (std::holds_alternative<TDataChunk>(item) ? "chunk " : "watermark ") + seq;
+    return (std::is_same_v<TItem, TDataChunk> ? "chunk " : "watermark ") + std::to_string(item.Seq);
 }
 
 // Links the kernel image of `message` and builds its graph, which its endpoints must fit.
@@ -396,7 +396,9 @@ struct TComputeActor : public IBehaviorActor {
         }
         // Each source gets its chunks and watermarks before its finish, as its sink sent them.
         for (auto& item : std::exchange(EarlyChunks, {})) {
-            OnStreamItem(std::move(item), ctx);
+            std::visit([&](auto& message) {
+                OnStreamItem(std::move(message), ctx);
+            }, item);
         }
         for (const auto& finish : std::exchange(EarlyFinishes, {})) {
             OnFinish(finish, ctx);
@@ -412,16 +414,18 @@ struct TComputeActor : public IBehaviorActor {
         return !QueryActorId || Building;
     }
 
-    // A chunk or a watermark; a chunk that is not pushed releases its rows itself.
-    void OnStreamItem(TStreamItem&& item, TActorContext::TPtr& ctx) {
+    // A TDataChunk or a TWatermarkMessage, built in the inbox without a variant on the way; a
+    // chunk that is not pushed releases its rows itself.
+    template <class TItem>
+    void OnStreamItem(TItem&& item, TActorContext::TPtr& ctx) {
         if (AwaitsGraph()) {
-            EarlyChunks.push_back(std::move(item));
+            EarlyChunks.emplace_back(std::move(item));
             return;
         }
         if (Failed) {
             return;
         }
-        const auto dstTaskId = std::visit([](const auto& message) { return message.DstTaskId; }, item);
+        const auto dstTaskId = item.DstTaskId;
         auto it = SourceStates.find(dstTaskId);
         if (it == SourceStates.end()) {
             SendError(ctx, "dropped " + ItemName(item) + " for unknown task " + std::to_string(dstTaskId));
@@ -521,8 +525,10 @@ struct TComputeActor : public IBehaviorActor {
             });
             SinkStates.emplace(endpoint.Id, std::tuple{std::move(state), node});
         } else {
-            auto [code, state] = NScheduler::MakeRemoteSink(
-                endpoint.Id, endpoint.PeerActor, endpoint.PeerTaskId, layouts, *ActorChannel, Limits);
+            // The query actor confirms chunks only: watermarks would close the window, so the
+            // result sink takes none and fails on one.
+            auto [code, state] = NScheduler::MakeRemoteSink(endpoint.Id, endpoint.PeerActor,
+                endpoint.PeerTaskId, layouts, *ActorChannel, Limits, endpoint.PeerActor != QueryActorId);
             sinkTask.BindCode(std::move(code), state);
             SinkStates.emplace(endpoint.Id, std::tuple{std::move(state), node});
         }

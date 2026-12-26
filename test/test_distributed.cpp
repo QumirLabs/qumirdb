@@ -2745,7 +2745,9 @@ void RunRemotePipeline(const TRemotePipeline& options) {
                 if (seq == 0) {
                     EXPECT_EQ(delivered, options.Total);
                     sourceState->Finish();
-                } else if (sourceState->Push(std::move(item))) {
+                } else if (std::visit([&](auto& message) {
+                    return sourceState->Push(std::move(message));
+                }, item)) {
                     delivered += count;
                 } else {
                     ADD_FAILURE() << "item " << seq << " does not fit";
@@ -3395,6 +3397,27 @@ TEST(DistributedScheduler, RemoteCteSourceFailsOnAWatermark) {
     EXPECT_THROW(code->Next(state.get(), rowSet, segment), std::logic_error);
 }
 
+// The sender's lane refuses a watermark that goes down, so one at a remote source means a
+// broken stream.
+TEST(DistributedScheduler, RemoteSourceFailsOnAWatermarkThatGoesDown) {
+    using namespace NQdb::NScheduler;
+    TNotifyCounter wakeups;
+    TActorNotificationChannel channel(wakeups, TNotifyCounter::Actor, 2, 2);
+    TRemoteSourceState state(2, TActorId{}, 1, channel, 4);
+    ASSERT_TRUE(state.Push(TWatermarkMessage{.DstTaskId = 2, .Seq = 1, .Time = 10}));
+    ASSERT_TRUE(state.Push(TWatermarkMessage{.DstTaskId = 2, .Seq = 2, .Time = 5}));
+    TRowSet rowSet{};
+    uint32_t segment = 0;
+    EXPECT_EQ(state.Next(rowSet, segment), ETaskResult::WAITING);
+    EXPECT_EQ(state.Watermark(), 10u);
+    try {
+        state.Next(rowSet, segment);
+        ADD_FAILURE() << "a watermark that goes down passed";
+    } catch (const std::logic_error& error) {
+        EXPECT_STREQ(error.what(), "remote source 2: the watermark went down from 10 to 5");
+    }
+}
+
 TEST(DistributedScheduler, ValidatesRemoteEndpoints) {
     using namespace NQdb::NScheduler;
     TNotifyCounter wakeups;
@@ -3535,11 +3558,9 @@ private:
 // compacted rows; one on this node hands over its row set.
 class TResultProbe : public IActor {
 public:
-    TResultProbe(uint64_t sinkId, std::function<void(const TRowSet&)> onRows, std::atomic<bool>& finished,
-        std::function<void(uint64_t)> onWatermark = {})
+    TResultProbe(uint64_t sinkId, std::function<void(const TRowSet&)> onRows, std::atomic<bool>& finished)
         : SinkId_(sinkId)
         , OnRows_(std::move(onRows))
-        , OnWatermark_(std::move(onWatermark))
         , Finished_(finished)
     {}
 
@@ -3552,13 +3573,7 @@ public:
             Finished_.store(true);
             return;
         }
-        if (messageId == TWatermarkMessage::MessageId) {
-            const auto watermark = ReadMessage<TWatermarkMessage>(blob);
-            ASSERT_TRUE(OnWatermark_) << "watermark " << watermark.Time;
-            OnWatermark_(watermark.Time);
-            ctx->Send<TDataConfirm>(ctx->Sender(), TDataConfirm{.SinkId = SinkId_, .LastApplied = watermark.Seq});
-            return;
-        }
+        // Like the query actor, it confirms chunks only.
         ASSERT_EQ(messageId, TDataChunk::MessageId);
         // The chunk releases its rows: a decoded one here, a handed-over one with the blob.
         const auto confirm = [&](const TDataChunk& chunk) {
@@ -3577,8 +3592,37 @@ public:
 private:
     uint64_t SinkId_;
     std::function<void(const TRowSet&)> OnRows_;
-    std::function<void(uint64_t)> OnWatermark_;
     std::atomic<bool>& Finished_;
+};
+
+// The compute actor of the next stage: it applies chunks and watermarks in Seq order and
+// confirms both, as TRemoteSourceState does.
+class TStageProbe final : public TResultProbe {
+public:
+    TStageProbe(uint64_t sinkId, std::function<void(const TRowSet&)> onRows, std::atomic<bool>& finished,
+        std::function<void(uint64_t)> onWatermark)
+        : TResultProbe(sinkId, std::move(onRows), finished)
+        , SinkId_(sinkId)
+        , OnWatermark_(std::move(onWatermark))
+    {}
+
+    void Receive(TMessageId messageId, TBlob blob, TActorContext::TPtr ctx) override {
+        if (messageId != TWatermarkMessage::MessageId) {
+            TResultProbe::Receive(messageId, std::move(blob), std::move(ctx));
+            return;
+        }
+        auto lock = ProbeWrite();
+        if (!lock) {
+            return;
+        }
+        const auto watermark = ReadMessage<TWatermarkMessage>(blob);
+        OnWatermark_(watermark.Time);
+        ctx->Send<TDataConfirm>(ctx->Sender(), TDataConfirm{.SinkId = SinkId_, .LastApplied = watermark.Seq});
+    }
+
+private:
+    uint64_t SinkId_;
+    std::function<void(uint64_t)> OnWatermark_;
 };
 
 } // namespace
@@ -4269,7 +4313,7 @@ TEST(DistributedScheduler, ComputeActorKeepsWhatArrivesBeforeItsGraph) {
     std::map<std::string, int> statuses;
     std::vector<std::string> errors;
     const auto query = cluster.Follower.Register(std::make_unique<TReportProbe>(statuses, errors));
-    const auto result = cluster.Leader.Register(std::make_unique<TResultProbe>(1, [&](const TRowSet& rowSet) {
+    const auto result = cluster.Leader.Register(std::make_unique<TStageProbe>(1, [&](const TRowSet& rowSet) {
         const auto* data = reinterpret_cast<const int64_t*>(rowSet.Columns[0].Data);
         for (int64_t row = 0; row < rowSet.RowCount; ++row) {
             received.push_back(std::to_string(data[row]));
@@ -4326,6 +4370,31 @@ TEST(DistributedScheduler, ComputeActorReportsAWatermarkOutOfOrder) {
     });
     EXPECT_EQ(errors, (std::vector<std::string>{
         "dropped watermark 2 for task 2: out of order or beyond the window"}));
+    cluster.Follower.Send<TPoison>(query, actor, TPoison{});
+    cluster.Pump();
+}
+
+// The query actor confirms chunks only, so watermarks would close the result sink's window and
+// stall the query. The sink whose peer is the query actor takes none: a watermark fails the
+// query, as at a local reader that takes none.
+TEST(DistributedScheduler, ResultSinkFailsOnAWatermarkItsQueryActorWouldNeverConfirm) {
+    using namespace NQdb::NScheduler;
+    auto resources = std::make_shared<TRuntimeResources>();
+    resources->Scheduler.WorkerCount = 2;
+    TTestCluster cluster;
+    std::map<std::string, int> statuses;
+    std::vector<std::string> errors;
+    const auto query = cluster.Follower.Register(std::make_unique<TReportProbe>(statuses, errors));
+    const auto peer = cluster.Follower.Register(std::make_unique<TBlackHole>());
+    cluster.Attach(*resources, cluster.Follower);
+    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    cluster.Follower.Send<TTaskGraphMessage>(query, actor, GraphMessage(RelaySpec(), RelayEndpoints(query, peer)));
+    cluster.Follower.Send<TWatermarkMessage>(peer, actor, TWatermarkMessage{.DstTaskId = 2, .Seq = 1, .Time = 15});
+    cluster.PumpUntil([&] {
+        return !errors.empty();
+    });
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_NE(errors[0].find("a watermark reached a reader that takes none"), std::string::npos) << errors[0];
     cluster.Follower.Send<TPoison>(query, actor, TPoison{});
     cluster.Pump();
 }
@@ -4431,7 +4500,7 @@ private:
 
 // On the follower, stream A goes through a hash shuffle to remote sinks 2 and 3, and the slower
 // stream B to remote sink 4. A compute actor on the leader gathers its sources 2, 3 and 4 into
-// remote sink 1, which sends to the result probe beside it. The probe sees the minimum of the
+// remote sink 1, which sends to a stage probe beside it. The probe sees the minimum of the
 // streams' watermarks rise to B's last time while both streams wait, and never a row older
 // than a watermark it saw.
 TEST(DistributedScheduler, WatermarksCrossNodesThroughAShuffleToAGather) {
@@ -4467,7 +4536,7 @@ TEST(DistributedScheduler, WatermarksCrossNodesThroughAShuffleToAGather) {
     std::map<std::string, int> statuses;
     std::vector<std::string> errors;
     const auto query = cluster.Leader.Register(std::make_unique<TReportProbe>(statuses, errors));
-    const auto result = cluster.Leader.Register(std::make_unique<TResultProbe>(1, [&](const TRowSet& rowSet) {
+    const auto result = cluster.Leader.Register(std::make_unique<TStageProbe>(1, [&](const TRowSet& rowSet) {
         const auto* data = reinterpret_cast<const int64_t*>(rowSet.Columns[0].Data);
         for (int64_t row = 0; row < rowSet.RowCount; ++row) {
             if (!rowSet.Selection || rowSet.Selection[row]) {

@@ -181,15 +181,6 @@ TRemoteSourceState::TRemoteSourceState(
     , Cte(cte)
 { }
 
-bool TRemoteSourceState::Push(TStreamItem&& item) {
-    const auto seq = std::visit([](const auto& message) { return message.Seq; }, item);
-    if (seq != Received + 1 || !Inbox.TryPush(std::move(item))) {
-        return false;
-    }
-    Received = seq;
-    return true;
-}
-
 void TRemoteSourceState::Finish() {
     Finished.store(true, std::memory_order_release);
 }
@@ -247,25 +238,35 @@ EFetchResult TRemoteSourceState::Take() {
     while (CurrentPos == Current.RowSets.size()) {
         Current = {};
         CurrentPos = 0;
-        TStreamItem item;
-        if (!Inbox.TryPop(item)) {
+        auto* item = Inbox.Front();
+        if (!item) {
             return EFetchResult::NO_DATA;
         }
+        // The chunk moves straight out of its cell.
+        auto* chunk = std::get_if<TDataChunk>(item);
+        const auto time = chunk ? 0 : std::get<TWatermarkMessage>(*item).Time;
+        if (chunk) {
+            Current = std::move(*chunk);
+        }
+        Inbox.Pop();
         // Seqs arrive without gaps, so the pop count is the Seq of this item.
         Applied.fetch_add(1);
         if (!Queued.exchange(true)) {
             ActorChannel.Notify(this);
         }
-        if (auto* chunk = std::get_if<TDataChunk>(&item)) {
-            Current = std::move(*chunk);
+        if (chunk) {
             continue;
         }
-        const auto time = std::get<TWatermarkMessage>(item).Time;
         if (Cte) {
             throw std::logic_error("remote cte source " + std::to_string(Id)
                 + ": a watermark reached a stream that takes none");
         }
-        // One that does not rise says nothing new, and Next must not wait while the inbox holds more.
+        // The sender's lane refuses a lower one, so one here means a broken stream.
+        if (time < LastWatermark) {
+            throw std::logic_error("remote source " + std::to_string(Id) + ": the watermark went down from "
+                + std::to_string(LastWatermark) + " to " + std::to_string(time));
+        }
+        // An equal one says nothing new, and Next must not wait while the inbox holds more.
         if (time > LastWatermark) {
             LastWatermark = time;
             return EFetchResult::WATERMARK;
@@ -428,7 +429,8 @@ std::pair<std::shared_ptr<const TSinkCode>, std::shared_ptr<TRemoteSinkState>> M
     uint64_t dstTaskId,
     std::span<const TValueLayout> descriptor,
     TActorNotificationChannel& actorChannel,
-    TRemoteStreamLimits limits)
+    TRemoteStreamLimits limits,
+    bool watermarks)
 {
     auto code = std::make_shared<TSinkCode>(
         [](void* state, const TRowSet& rowSet) {
@@ -437,9 +439,11 @@ std::pair<std::shared_ptr<const TSinkCode>, std::shared_ptr<TRemoteSinkState>> M
         [](void* state) {
             return static_cast<TRemoteSinkState*>(state)->Finish();
         });
-    code->WriteWatermark = [](void* state, uint64_t time) {
-        return static_cast<TRemoteSinkState*>(state)->WriteWatermark(time);
-    };
+    if (watermarks) {
+        code->WriteWatermark = [](void* state, uint64_t time) {
+            return static_cast<TRemoteSinkState*>(state)->WriteWatermark(time);
+        };
+    }
     auto state = std::make_shared<TRemoteSinkState>(id, actorId, dstTaskId, descriptor, actorChannel, limits);
     return {std::move(code), std::move(state)};
 }

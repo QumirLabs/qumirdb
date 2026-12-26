@@ -299,14 +299,14 @@ private:
         std::vector<TRowSet> rowSets;
         std::vector<uint32_t> segments;
         uint64_t bytes = 0;
-        TQueued queued;
         while (bytes < Limits.ChunkBytes) {
             // A watermark never joins a chunk: the row sets before it go first.
             const auto* next = Outbox.Front();
             if (!next || (next->Item.IsWatermark() && !rowSets.empty())) {
                 break;
             }
-            Outbox.TryPop(queued);
+            const auto queued = *next;
+            Outbox.Pop();
             ++Popped;
             if (queued.Item.IsWatermark()) {
                 InFlight.push_back(0);
@@ -348,11 +348,19 @@ struct TRemoteSourceState {
         size_t inboxCapacity = TRemoteStreamLimits{}.WindowChunks,
         bool cte = false);
 
-    // ComputeActor side. False if the item's Seq is not the next one or the
-    // inbox is full; the item is then left untouched. The peer keeps at most
-    // its window of items unconfirmed, so an inbox that holds the window never
-    // fills up.
-    bool Push(NRemote::TStreamItem&& item);
+    // ComputeActor side: a TDataChunk or a TWatermarkMessage, built in its inbox
+    // cell. False if its Seq is not the next one or the inbox is full; it is then
+    // left untouched. The peer keeps at most its window of items unconfirmed, so
+    // an inbox that holds the window never fills up.
+    template <class TItem>
+    bool Push(TItem&& item) {
+        const auto seq = item.Seq;
+        if (seq != Received + 1 || !Inbox.TryPush(std::move(item))) {
+            return false;
+        }
+        Received = seq;
+        return true;
+    }
     void Finish();
 
     // ComputeActor side, on a wake: the last applied Seq if it moved since the
@@ -362,7 +370,7 @@ struct TRemoteSourceState {
 
     // TSourceCode::TNext and TCteSourceCode::TNext. A watermark that rises ends the
     // run with WAITING: TSourceTask then pushes Watermark() in its place and answers
-    // OK. A CTE stream throws on a watermark (std::logic_error).
+    // OK. One that goes down, or any in a CTE stream, throws std::logic_error.
     ETaskResult Next(TRowSet& rowSet, uint32_t& segment);
     // TSourceCode::TGetWatermark: the last watermark Next took.
     uint64_t Watermark() const;
@@ -443,14 +451,16 @@ std::string ValidateEndpoints(
     const TSealedTaskGraph& graph,
     std::span<const NRemote::TRemoteEndpoint> endpoints);
 
-// Code and state for TSinkTask / TSourceTask.
+// Code and state for TSinkTask / TSourceTask. A sink without `watermarks` takes
+// none: a watermark on its input then throws, as at a local reader that takes none.
 std::pair<std::shared_ptr<const TSinkCode>, std::shared_ptr<TRemoteSinkState>> MakeRemoteSink(
     uint64_t id,
     NNet::NActors::TActorId actorId,
     uint64_t dstTaskId,
     std::span<const TValueLayout> descriptor,
     TActorNotificationChannel& actorChannel,
-    TRemoteStreamLimits limits = {});
+    TRemoteStreamLimits limits = {},
+    bool watermarks = true);
 
 std::pair<std::shared_ptr<const TSourceCode>, std::shared_ptr<TRemoteSourceState>> MakeRemoteSource(
     uint64_t id,
