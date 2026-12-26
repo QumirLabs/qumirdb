@@ -216,10 +216,12 @@ void RecordBatchToRowSet(
 class TParquetPhysicalRowReader final : public IPhysicalRowReader {
 public:
     TParquetPhysicalRowReader(
+        std::string path,
         std::shared_ptr<parquet::arrow::FileReader> reader,
         std::span<const std::string> columnNames,
         arrow::MemoryPool* memoryPool)
-        : Reader_(std::move(reader), columnNames, memoryPool)
+        : Path_(std::move(path))
+        , Reader_(std::move(reader), columnNames, memoryPool)
     {}
 
     std::expected<void, NQumir::TError> ReadRows(
@@ -228,13 +230,14 @@ public:
     {
         auto batch = Reader_.ReadRows(rowIds);
         if (!batch.ok()) {
-            return std::unexpected(NQumir::TError(batch.status().ToString()));
+            return std::unexpected(NQumir::TError(Path_ + ": " + batch.status().ToString()));
         }
         RecordBatchToRowSet(std::move(*batch), output);
         return {};
     }
 
 private:
+    std::string Path_;
     TParquetRowReader Reader_;
 };
 
@@ -1307,7 +1310,7 @@ std::shared_ptr<const IPhysicalRowReader> TParquetRowLookup::CompileReader(
     std::span<const std::string> columnNames) const
 {
     return std::make_shared<TParquetPhysicalRowReader>(
-        Data_->FileReader, columnNames, GetMemoryPool());
+        Data_->Path, Data_->FileReader, columnNames, GetMemoryPool());
 }
 
 std::unique_ptr<IRowLookupSource> TParquetFile::MakeLookupSource() const

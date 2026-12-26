@@ -716,6 +716,54 @@ TEST(IOTest, ScannedRowIdsResolveBackToTheirRows) {
     Release(&lookup);
 }
 
+// A chunk that lacks a data page fails the lookup, naming the file and the column, instead of
+// shifting the rows of the next row groups. Values outside a narrow integer type are truncated,
+// as in the scan.
+TEST(IOTest, LookupRefusesAChunkWithFewerValuesThanRows) {
+    const std::string path = "/tmp/test_io_qdb_lookup_short_chunk.parquet";
+    parquet::SchemaDescriptor schema;
+    schema.Init(parquet::schema::GroupNode::Make("schema", parquet::Repetition::REQUIRED,
+        {parquet::schema::PrimitiveNode::Make("v", parquet::Repetition::REQUIRED, parquet::Type::INT32,
+            parquet::ConvertedType::INT_8)}));
+    // Looks up the first row of both row groups. Each has two rows, a page per row: 300, 301 and
+    // 302, 303. The first chunk has only its first `pages` pages.
+    auto lookup = [&](int32_t pages, TRowSet& rows) {
+        auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+        EXPECT_TRUE(output->Write("PAR1", 4).ok());
+        auto footer = parquet::FileMetaDataBuilder::Make(&schema, parquet::default_writer_properties());
+        for (const int32_t group : {0, 1}) {
+            auto* rowGroup = footer->AppendRowGroup();
+            rowGroup->set_num_rows(2);
+            auto writer = parquet::PageWriter::Open(
+                output, parquet::Compression::UNCOMPRESSED, rowGroup->NextColumnChunk());
+            for (int32_t page = 0; page < (group == 0 ? pages : 2); ++page) {
+                const std::vector<int32_t> value{300 + 2 * group + page};
+                writer->WriteDataPage(parquet::DataPageV1(arrow::Buffer::Wrap(value), 1,
+                    parquet::Encoding::PLAIN, parquet::Encoding::RLE, parquet::Encoding::RLE, sizeof(int32_t)));
+            }
+            writer->Close(false, false);
+            rowGroup->Finish(2 * sizeof(int32_t), static_cast<int16_t>(group));
+        }
+        parquet::WriteFileMetaData(*footer->Finish(), output.get());
+        EXPECT_TRUE(output->Close().ok());
+        const std::vector<std::string> columns{"v"};
+        return NQdb::TParquetFile(path).MakeLookupSource()->CompileReader(columns)->ReadRows(
+            std::vector<TPhysicalRowId>{MakeParquetRowId(0, 0), MakeParquetRowId(1, 0)}, rows);
+    };
+    TRowSet rows{};
+    ASSERT_TRUE(lookup(2, rows));
+    const auto* values = reinterpret_cast<const int8_t*>(rows.Columns[0].Data);
+    EXPECT_EQ(values[0], 300 - 256);
+    EXPECT_EQ(values[1], 302 - 256);
+    Release(&rows);
+
+    const auto read = lookup(1, rows);
+    ASSERT_FALSE(read) << "read " << int(reinterpret_cast<const int8_t*>(rows.Columns[0].Data)[1]) << " for 46";
+    const std::string message = read.error().what();
+    EXPECT_NE(message.find(path), std::string::npos) << message;
+    EXPECT_NE(message.find("row group 0, column 'v'"), std::string::npos) << message;
+}
+
 TEST(IOTest, EstimateLookupChargesPagesNotWholeChunks) {
     const std::string path = "/tmp/test_io_qdb_estimate.parquet";
     constexpr int64_t rowCount = 30000;
