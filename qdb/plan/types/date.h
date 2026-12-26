@@ -188,11 +188,6 @@ NQumir::NAst::TExprPtr MakeDateLiteral(NQumir::NAst::TTypeFactory& types, NQumir
 NQumir::NAst::TExprPtr MakeTimestampLiteral(NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, int64_t micros);
 NQumir::NAst::TExprPtr MakeIntervalLiteral(NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, int64_t micros);
 
-// The day count of a constant INTERVAL expression of whole days, else nullopt. Constant
-// means INTERVAL and integer literals under unary -, +, -, * and CASTs to an integer type;
-// an INTERVAL overflow raises.
-std::optional<int32_t> IntervalConstantDays(const NQumir::NAst::TExprPtr& expr);
-
 // The TIMESTAMP constant of a timestamp string (qdb_try_parse_timestamp), or the error.
 std::expected<NQumir::NAst::TExprPtr, std::string> ParseTimestampLiteral(
     NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, std::string_view text);

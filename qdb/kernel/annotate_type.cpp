@@ -1370,7 +1370,7 @@ TTypePtr DateBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, co
 
 // TIMESTAMP +- INTERVAL is a TIMESTAMP; TIMESTAMP - TIMESTAMP, INTERVAL +- INTERVAL and
 // INTERVAL * integer an INTERVAL. A day count takes only a constant INTERVAL of whole days,
-// which CoerceStringLiterals turns into its days.
+// which CoerceStringLiterals checks and turns into its days.
 TTypePtr MicrosBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, const TExprPtr& le, const TExprPtr& re,
     const TTypePtr& vl, const TTypePtr& vr)
 {
@@ -1390,12 +1390,6 @@ TTypePtr MicrosBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, 
     }
     const bool dateLeft = IsDayCountType(vl) && IsIntervalType(vr) && (plus || minus);
     if (dateLeft || (IsIntervalType(vl) && IsDayCountType(vr) && plus)) {
-        const auto& interval = dateLeft ? re : le;
-        if (!IntervalConstantDays(interval)) {
-            throw NQumir::TError(interval ? interval->Location : le->Location,
-                "a DATE takes only a constant INTERVAL of whole days; add an INTEGER number of days, "
-                "or CAST the DATE AS TIMESTAMP");
-        }
         return dateLeft ? vl : vr;
     }
     ThrowNoOperator(op, le, vl, vr);

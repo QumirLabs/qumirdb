@@ -1,4 +1,5 @@
 #include <qdb/plan/passes/typing.h>
+#include <qdb/plan/passes/const_fold.h>
 
 #include <qdb/plan/internal_names.h>
 #include <qdb/plan/ops/aggregate.h>
@@ -25,6 +26,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <set>
 #include <span>
@@ -840,20 +842,32 @@ void PromoteDates(
     }
 }
 
-// DATE +- a constant INTERVAL of whole days is the DATE arithmetic on the day count, so
-// estimates and row-group pruning see days, not microseconds.
+// DATE +- INTERVAL is the DATE arithmetic on a day count, so estimates and row-group pruning
+// see days: the INTERVAL must fold to whole days (TConstFolder, the kernels' checked arithmetic).
 void CoerceDayInterval(
     NQumir::NAst::TTypeFactory& types,
     TExprPtr& interval,
     const TExprPtr& other,
     const TStructType& schema,
-    const NKernel::TAnnotationContext& context)
+    const NKernel::TAnnotationContext& context,
+    TConstFolder& folder)
 {
-    const auto days = IntervalConstantDays(interval);
-    if (!days || !IsDayCountType(NKernel::AnnotateExprType(types, other, schema, context))) {
+    if (!IsIntervalType(NKernel::AnnotateExprType(types, interval, schema, context))
+        || !IsDayCountType(NKernel::AnnotateExprType(types, other, schema, context)))
+    {
         return;
     }
-    auto count = NQumir::MakeIntrusive<TNumberExpr>(interval->Location, static_cast<int64_t>(*days), types);
+    // A literal needs no VM compilation.
+    const TExprPtr constant = TMaybeNode<TNumberExpr>(interval) ? interval : folder.Fold(interval);
+    auto folded = TMaybeNode<TNumberExpr>(constant);
+    const int64_t micros = folded ? folded.Cast()->IntValue : 0;
+    if (!folded || micros % MicrosPerDay != 0 || micros / MicrosPerDay < std::numeric_limits<int32_t>::min()
+        || micros / MicrosPerDay > std::numeric_limits<int32_t>::max())
+    {
+        throw NQumir::TError(interval->Location, "a DATE takes only a constant INTERVAL of whole days; "
+            "add an INTEGER number of days, or CAST the DATE AS TIMESTAMP");
+    }
+    auto count = NQumir::MakeIntrusive<TNumberExpr>(interval->Location, micros / MicrosPerDay, types);
     count->Type = types.MakeInteger(TIntegerType::I32);
     interval = count;
 }
@@ -862,13 +876,14 @@ void CoerceStringLiterals(
     NQumir::NAst::TTypeFactory& types,
     TExprPtr& expr,
     const TStructType& schema,
-    const NKernel::TAnnotationContext& context)
+    const NKernel::TAnnotationContext& context,
+    TConstFolder& folder)
 {
     if (!expr) {
         return;
     }
     for (auto& child : expr->MutableChildren()) {
-        CoerceStringLiterals(types, child, schema, context);
+        CoerceStringLiterals(types, child, schema, context, folder);
     }
     if (auto cast = TMaybeNode<TCastExpr>(expr)) {
         auto target = TMaybeType<TNamedType>(cast.Cast()->Type);
@@ -891,9 +906,9 @@ void CoerceStringLiterals(
             binary->Left() = operands[0];
             binary->Right() = operands[1];
         } else if (op == "+"_op || op == "-"_op) {
-            CoerceDayInterval(types, binary->Right(), binary->Left(), schema, context);
+            CoerceDayInterval(types, binary->Right(), binary->Left(), schema, context, folder);
             if (op == "+"_op) {
-                CoerceDayInterval(types, binary->Left(), binary->Right(), schema, context);
+                CoerceDayInterval(types, binary->Left(), binary->Right(), schema, context, folder);
             }
         }
         return;
@@ -922,27 +937,30 @@ void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root) {
 void CoerceStringLiterals(
     NQumir::NAst::TTypeFactory& types,
     const TOperatorPtr& root,
-    const NKernel::TAnnotationContext& context)
+    const NKernel::TAnnotationContext& context,
+    TConstFolder& folder)
 {
     for (const auto& input : root->Inputs()) {
-        CoerceStringLiterals(types, input, context);
+        CoerceStringLiterals(types, input, context, folder);
     }
     if (auto filter = TMaybeOp<TFilterOperator>(root)) {
-        CoerceStringLiterals(types, filter.Cast()->MutablePredicate(), *filter.Cast()->Input()->OutputColumns(), context);
+        CoerceStringLiterals(types, filter.Cast()->MutablePredicate(), *filter.Cast()->Input()->OutputColumns(), context,
+            folder);
     } else if (auto project = TMaybeOp<TProjectOperator>(root)) {
         for (auto& spec : project.Cast()->MutableProjections()) {
-            CoerceStringLiterals(types, spec.Expression, *project.Cast()->Input()->OutputColumns(), context);
+            CoerceStringLiterals(types, spec.Expression, *project.Cast()->Input()->OutputColumns(), context, folder);
         }
     } else if (auto aggregate = TMaybeOp<TAggregateOperator>(root)) {
         for (auto& spec : aggregate.Cast()->MutableAggs()) {
-            CoerceStringLiterals(types, spec.Arg, *aggregate.Cast()->Input()->OutputColumns(), context);
+            CoerceStringLiterals(types, spec.Arg, *aggregate.Cast()->Input()->OutputColumns(), context, folder);
         }
     } else if (auto window = TMaybeOp<TWindowOperator>(root)) {
         for (auto& func : window.Cast()->MutableFunctions()) {
-            CoerceStringLiterals(types, func.Arg, *window.Cast()->Input()->OutputColumns(), context);
+            CoerceStringLiterals(types, func.Arg, *window.Cast()->Input()->OutputColumns(), context, folder);
         }
     } else if (auto join = TMaybeOp<TJoinOperator>(root)) {
-        CoerceStringLiterals(types, join.Cast()->MutableFilter(), *JoinFilterSchema(types, *join.Cast()), context);
+        CoerceStringLiterals(types, join.Cast()->MutableFilter(), *JoinFilterSchema(types, *join.Cast()), context,
+            folder);
     }
 }
 

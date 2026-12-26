@@ -1107,12 +1107,11 @@ std::expected<uint64_t, TError> HopConstant(const NAst::TExprPtr& expr, std::str
     }
     int64_t value = number.Cast()->IntValue;
     if (IsIntervalType(number.Cast()->Type)) {
-        const auto days = IntervalConstantDays(expr);
-        if (!dateTime || !days) {
+        if (!dateTime || value % MicrosPerDay != 0) {
             return std::unexpected(TError(expr->Location,
                 "HOP " + std::string(name) + " INTERVAL needs a DATE time column and whole days"));
         }
-        value = *days;
+        value /= MicrosPerDay;
     }
     if (value < 0) {
         return std::unexpected(TError(expr->Location,
