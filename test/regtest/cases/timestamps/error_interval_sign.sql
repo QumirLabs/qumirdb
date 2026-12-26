@@ -1,0 +1,1 @@
+SELECT INTERVAL '1.-5' SECOND AS t FROM stamps;

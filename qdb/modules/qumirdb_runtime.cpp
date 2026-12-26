@@ -762,6 +762,12 @@ int64_t qdb_sql_interval_micros(qdb_string_view amount, qdb_string_view unit) {
     const size_t point = std::min(text.find('.'), text.size());
     const auto whole = text.substr(0, point);
     const auto digits = point < text.size() ? text.substr(point + 1) : std::string_view{};
+    // Digits only after the one sign: from_chars would take a second '-' in either part.
+    if (whole.find_first_not_of("0123456789") != std::string_view::npos
+        || digits.find_first_not_of("0123456789") != std::string_view::npos)
+    {
+        throw NQumir::TError("invalid input syntax for interval amount");
+    }
     int64_t wholeValue = 0;
     int64_t fractionValue = 0;
     const auto wholeRead = std::from_chars(whole.data(), whole.data() + whole.size(), wholeValue);

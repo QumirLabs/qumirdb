@@ -28,6 +28,7 @@
     "error_plus_month.sql": {"expect_error": true},
     "error_plus_integer.sql": {"expect_error": true},
     "error_interval_fraction.sql": {"expect_error": true},
+    "error_interval_sign.sql": {"expect_error": true},
     "error_interval_week.sql": {"expect_error": true},
     "error_ns_inexact.sql": {"expect_error": true},
     "error_sum.sql": {"expect_error": true},
