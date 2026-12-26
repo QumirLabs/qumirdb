@@ -3287,7 +3287,16 @@ bool ContainsMustExpandCall(
             return true;
         }
     }
-    if (auto bin = TMaybeNode<TBinaryExpr>(e)) {
+    // TIMESTAMP and INTERVAL arithmetic is a checked call that only Expand writes.
+    auto bin = TMaybeNode<TBinaryExpr>(e);
+    if (((bin && !IsComparison(bin.Cast()->Operator)) || TMaybeNode<TUnaryExpr>(e))
+        && std::ranges::any_of(e->Children(), [&](const TExprPtr& operand) {
+            return IsMicros(InferType(types, context, operand, inputType));
+        }))
+    {
+        return true;
+    }
+    if (bin) {
         const TOperator op = bin.Cast()->Operator;
         if ((op == "%" || op == "/") && MayBeZero(bin.Cast()->Right())) {
             if (TTypePtr type = InferType(types, context, e, inputType); type && IsNullOnZeroDivisor(op, type)) {
@@ -3299,35 +3308,6 @@ bool ContainsMustExpandCall(
         if (ContainsMustExpandCall(types, context, child, inputType)) return true;
     }
     return false;
-}
-
-// Whether a node of `e` is a TIMESTAMP or an INTERVAL: a typed constant, a cast to one or
-// timestamp_s/ms/us.
-bool HoldsMicrosNode(const TExprPtr& e) {
-    if (!e) {
-        return false;
-    }
-    if (IsMicros(UnwrapNullableType(e->Type))) {
-        return true;
-    }
-    if (auto cast = TMaybeNode<TCastExpr>(e); cast && IsMicros(UnwrapNullableType(cast.Cast()->Type))) {
-        return true;
-    }
-    if (auto call = TMaybeNode<TCallExpr>(e)) {
-        auto id = TMaybeNode<TIdentExpr>(call.Cast()->Callee());
-        if (id && id.Cast()->Name.starts_with("timestamp_")) {
-            return true;
-        }
-    }
-    return std::ranges::any_of(e->Children(), HoldsMicrosNode);
-}
-
-// Whether `e` may compute with a TIMESTAMP or an INTERVAL, whose arithmetic only Expand
-// turns into checked calls.
-bool InvolvesMicros(const TExprPtr& e, const TStructType& inputType) {
-    return std::ranges::any_of(inputType.Fields, [](const auto& field) {
-        return IsMicros(UnwrapNullableType(field.second));
-    }) || HoldsMicrosNode(e);
 }
 
 bool ContainsDecimalTypeRef(const TExprPtr& e) {
@@ -3740,9 +3720,7 @@ std::pair<TExprPtr, TTypePtr> ExpandNullable(
     for (const auto& [name, type] : inputType.Fields) {
         if (IsNullableType(type)) { anyNullable = true; break; }
     }
-    if (!anyNullable && !ContainsNull(expr) && !ContainsMustExpandCall(types, annotation, expr, inputType)
-        && !InvolvesMicros(expr, inputType))
-    {
+    if (!anyNullable && !ContainsNull(expr) && !ContainsMustExpandCall(types, annotation, expr, inputType)) {
         return {expr, InferType(types, annotation, expr, inputType)};
     }
     // Rewrite a clone - this runs at kernel build on the plan's shared expression, which
