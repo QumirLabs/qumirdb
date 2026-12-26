@@ -69,14 +69,11 @@ The source resolves column names and types once for each lookup task. Each task
 gets a read-only physical row reader. The readers share the `FileReader` that
 the source has already opened. QDB does not open the file again.
 
-For supported flat primitive and string columns, the reader first tries the
-page path. This path reads only pages that contain requested rows. Some column
-types and page layouts cannot use this path. In that case, the reader loads the
-affected row groups and then selects the rows. Both paths keep column order and
-duplicate column names.
-
-If the page path starts, only `Invalid` and `NotImplemented` can cause a move
-to the row-group path. An I/O error or a memory error stops the query.
+The reader decodes only pages that contain requested rows. It finds them by the
+row counts of the page headers. If these counts do not add up to the rows of the
+row group, the file is damaged and the query stops with an error: a guess would
+return values of other rows. The output keeps column order and duplicate column
+names.
 
 The shared `FileReader` depends on three current rules:
 
