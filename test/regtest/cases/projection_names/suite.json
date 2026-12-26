@@ -12,6 +12,7 @@
     "subquery_over_shared_names.sql": {"tables": {"u": "rows"}, "order": "unordered"},
     "kernel_local_names.sql": {"tables": {"kernel_locals": "locals"}, "order": "ordered"},
     "kernel_temporary_names.sql": {"tables": {"kernel_locals": "locals"}, "order": "ordered"},
-    "unread_subquery_columns.sql": {"tables": {"kernel_locals": "locals"}, "order": "unordered"}
+    "unread_subquery_columns.sql": {"tables": {"kernel_locals": "locals"}, "order": "unordered"},
+    "unread_computed_columns.sql": {"tables": {"kernel_locals": "locals"}}
   }
 }

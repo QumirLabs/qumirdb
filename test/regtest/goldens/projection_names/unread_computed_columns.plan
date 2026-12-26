@@ -1,0 +1,4 @@
+project (c)
+└─ aggregate aggs=[count_0=count]
+   └─ project (t.one)
+      └─ source kernel_locals AS kernel_locals
