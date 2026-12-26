@@ -379,18 +379,18 @@ TEST(CteReuse, RuntimeFilterOnReferencesFavorsInline) {
     }
 }
 
-// A filter on the join's output, or on the dimension under a GROUP BY of its key,
-// leaves the scan of t in full in each copy, so both stay spooled. t is below
-// FilteredBuildMinProbeRows, so the copy's join chains no filter into t.
+// A filter on the join's output (the join's own filter drops 99% of t), or on the
+// dimension under a GROUP BY of its key, leaves the scan of t in full in each copy, so
+// both stay spooled. t is below FilteredBuildMinProbeRows: no filter chains into it.
 TEST(CteReuse, RuntimeFilterSparingNoFactWorkKeepsSpool) {
     auto integer = TestTypes().MakeInteger();
     NQdb::TNdvMockSource t({"o", "w"}, {integer, integer}, 999'999, {100'000, 1'000});
-    NQdb::TNdvMockSource g({"w", "f"}, {integer, integer}, 1'000, {1'000, 2});
+    NQdb::TNdvMockSource g({"w", "f"}, {integer, integer}, 1'000, {1'000, 100});
     NQdb::TNdvMockSource d({"k", "f"}, {integer, integer}, 1'000, {1'000, 100});
     std::map<std::string, ITable*> tables = {{"t", &t}, {"g", &g}, {"d", &d}};
 
     for (const std::string definition : {
-            "SELECT t.o FROM t JOIN g ON t.w = g.w WHERE g.f <> 0",
+            "SELECT t.o FROM t JOIN g ON t.w = g.w WHERE g.f = 1",
             "SELECT g.w AS o, count(*) AS n FROM t JOIN g ON t.w = g.w GROUP BY g.w"}) {
         auto plan = BuildSqlPlan("WITH x AS (" + definition + ") "
             "SELECT d.k FROM d WHERE d.f = 1 "
