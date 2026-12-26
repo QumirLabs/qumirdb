@@ -1,0 +1,16 @@
+(query
+  (cte 0
+    (rel project (rel filter (rel source "events" "events") (> |events.v| 0)) (time |events.ts|) (k |events.k|)))
+  (main
+    (rel project
+      (rel aggregate
+        (rel project
+          (rel hop (rel project (rel cte-ref 0) (|w.time| time) (|w.k| k)) (time |w.time|) (slide 5) (size 10))
+          (|w.time| |w.time|)
+          (|w.k| |w.k|)
+          (|\x01window_start| |\x01window_start|)
+          (|\x01window_end| (+ |\x01window_start| 10)))
+        (keys |\x01window_start|)
+        (agg count_0 count))
+      (window_start |\x01window_start|)
+      (col1 count_0))))

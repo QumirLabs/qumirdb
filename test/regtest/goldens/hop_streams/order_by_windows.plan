@@ -1,0 +1,2 @@
+Error: ORDER BY over a windowed aggregate of a stream is not supported
+

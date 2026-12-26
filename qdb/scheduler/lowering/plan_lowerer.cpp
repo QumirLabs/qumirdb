@@ -1020,6 +1020,7 @@ public:
         std::optional<TProjectStagePlan> PassThrough;
         TAggregateTaskEstimate Estimate;
         std::optional<TPartialAggregatePolicy> Policy;
+        std::optional<TAggregateWindow> Window;
         std::string Label;
     };
 
@@ -1199,6 +1200,7 @@ public:
                 .Table = table,
                 .Partial = sink->Policy,
                 .PassThrough = sink->PassThrough ? std::optional(sink->PassThrough->Plan) : std::nullopt,
+                .Window = sink->Window,
             };
             label += AggregateTableLabel(table);
             outputType = sink->Spec.OutputSchema;
@@ -1346,6 +1348,21 @@ public:
         sink.Spec.AggregateRowLayout = AggregateMayUseRowLayout(Settings_.Aggregate.Table, aggregate);
         if (policy) {
             sink.PassThrough = PartialAggregatePassThrough(aggregate, input, sink.Spec);
+        }
+        // Over HOP over a stream it closes the windows that the event time passes (wiki
+        // Watermarks-plan). A window holds a slice of the groups: its tables start small and grow.
+        if (Windowing(aggregate.Input()) == EWindowing::WindowedStream) {
+            const auto start = std::ranges::find(
+                input.Fields, THopOperator::WindowStartColumn, &std::pair<std::string, NQumir::NAst::TTypePtr>::first);
+            if (policy || start == input.Fields.end()) {
+                throw std::logic_error("scheduler lowering: a windowed aggregate without its window start");
+            }
+            sink.Kind = EPipelineSinkKind::WindowedAggregate;
+            sink.Window = TAggregateWindow{
+                .Column = start - input.Fields.begin(),
+                .Width = NKernel::FixedValueWidth(start->second),
+            };
+            sink.Estimate = {};
         }
         return sink;
     }
@@ -1842,11 +1859,14 @@ private:
     // estimates or by a runtime filter. A join without estimates keeps the
     // symmetric Robin Hood join.
     bool UsesRowJoinTable(const TJoinOperator& join, EJoinBuildSide buildSide) const {
-        // The symmetric table runs an outer, SEMI or ANTI residual only with the
-        // preserved side built, and a stream there is never built.
-        const bool streamResidual = join.Filter() && join.JoinType() != EJoinType::Inner
-            && StreamJoinBuildSide(join);
-        const auto table = streamResidual ? NScheduler::EJoinTableKind::Row : Settings_.Join.Table;
+        // The symmetric table builds only the preserved side of an outer join, and runs an outer,
+        // SEMI or ANTI residual only with it built; a stream there is never built, and a symmetric
+        // join holds the stream's watermarks to its end (wiki Watermarks-plan).
+        const auto type = join.JoinType();
+        const bool outer = type == EJoinType::Left || type == EJoinType::Right;
+        const bool rowOnly = StreamJoinBuildSide(join)
+            && (outer || (join.Filter() && type != EJoinType::Inner));
+        const auto table = rowOnly ? NScheduler::EJoinTableKind::Row : Settings_.Join.Table;
         return RowJoinTableServes(join, table, buildSide);
     }
 
@@ -2196,6 +2216,8 @@ private:
         }
         const auto scanOut = StageOutput(outputType, codes, lanes, outConn, outLaneOffset);
         const auto morselQueue = ScanMorselQueues_++;
+        const auto found = EventTimeColumns_.find(&src);
+        const auto eventTime = found == EventTimeColumns_.end() ? std::nullopt : std::optional(found->second);
         std::vector<NScheduler::TTaskNode*> morselLanes;
         TLoweredOutput result;
         result.OutputType = std::move(outputType);
@@ -2230,6 +2252,7 @@ private:
                     .Morsels = std::move(morsels),
                     .DictionaryColumns = dictionaryColumns,
                     .Probes = std::vector<NScheduler::TScanProbeSpec>(probes),
+                    .EventTimeColumn = eventTime,
                 },
             });
             result.Producers.push_back(&node);
@@ -2869,6 +2892,16 @@ private:
         NScheduler::IConnection& outConn,
         size_t outLaneOffset)
     {
+        // Over HOP over a stream it ends in the windowed sink (AggregateSink), which closes windows on
+        // the event time of the stream's scan; no partial phase, whose groups would wait for the end.
+        const bool windowed = Windowing(aggregate.Input()) == EWindowing::WindowedStream;
+        if (windowed) {
+            auto traced = TraceEventTime(StreamHop(aggregate.Input()));
+            if (!traced) {
+                throw std::logic_error(std::string("scheduler lowering: ") + traced.error().what());
+            }
+            EventTimeColumns_.emplace(traced->Scan, std::move(traced->Column));
+        }
         const size_t childLanes = OutputLanes(aggregate.Input());
         // Non-parallel input: single aggregate, nothing to parallelize.
         if (childLanes <= 1) {
@@ -2926,8 +2959,8 @@ private:
                 outConn, outLaneOffset, true);
         }
 
-        const bool sumRuns = ShouldUseSumRuns(*Types_, aggregate, Settings_);
-        if (sumRuns || NScheduler::ShouldUsePartialAggregate(aggregate, Settings_)) {
+        const bool sumRuns = !windowed && ShouldUseSumRuns(*Types_, aggregate, Settings_);
+        if (sumRuns || (!windowed && NScheduler::ShouldUsePartialAggregate(aggregate, Settings_))) {
             return LowerGroupedAggregateCascade(
                 aggregate, childLanes, outConn, outLaneOffset, sumRuns);
         }
@@ -4228,6 +4261,8 @@ private:
     NScheduler::TNodeTaskContext TaskContext_;
     std::unordered_set<const TSourceOperator*> SourcesFeedingJoins_;
     std::unordered_map<const IOperator*, uint64_t> RowsOnJoinLanes_;
+    // The stream column whose event time a scan reports as its watermark (LowerAggregate).
+    std::unordered_map<const TSourceOperator*, std::string> EventTimeColumns_;
     // Split planning includes Parquet predicate compilation and evaluation;
     // OutputLanes and LowerSource both query it. nullopt means "use the original
     // source", while an engaged empty vector is a proven empty scan.

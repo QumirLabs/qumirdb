@@ -1,0 +1,18 @@
+(query
+  (select
+    (select-list
+      (item
+        (call count *)
+      )
+    )
+    (from
+      (join left-semi
+        (table t)
+        (unknown-table)
+        (on
+          (== |t.k| |h.k|)
+        )
+      )
+    )
+  )
+)

@@ -407,6 +407,8 @@ TEST(StreamPlan, Windowing) {
         {"SELECT t.v FROM s JOIN t ON s.k = t.k", EWindowing::Stream},
         {"SELECT k FROM HOP(s, ts, 5, 10)", EWindowing::WindowedStream},
         {"SELECT t.v FROM HOP(s, ts, 5, 10) h JOIN t ON h.k = t.k", EWindowing::WindowedStream},
+        {"SELECT window_start, count(*) FROM HOP(s, ts, 5, 10) GROUP BY window_start HAVING count(*) > 1",
+            EWindowing::AggregatedStream},
     };
     for (const auto& [sql, windowing] : cases) {
         auto plan = TryBuildSqlPlan(sql, tables);
@@ -560,15 +562,17 @@ TEST(StreamPlan, KeylessJoinStreamsTheStream) {
         std::string::npos) << LoweringError(plan);
 }
 
-// The symmetric table runs the residual of an outer, SEMI or ANTI join only with the
-// preserved side built, so a stream there takes the row table.
-TEST(StreamPlan, ResidualJoinTakesTheRowTable) {
+// The symmetric table builds only the preserved side of an outer join, and runs the residual
+// of an outer, SEMI or ANTI join only with it built, so a stream there takes the row table.
+TEST(StreamPlan, OuterOrResidualJoinTakesTheRowTable) {
     NQdb::TNdvMockSource s({"k", "x"}, {}, 1000, {1000, 1000});
     s.Stream = true;
     NQdb::TNdvMockSource t({"k", "v"}, {}, 100000000, {1000, 10});
     std::map<std::string, ITable*> tables = {{"s", &s}, {"t", &t}};
 
     for (const std::string sql : {
+        "SELECT t.v FROM s LEFT JOIN t ON s.k = t.k",
+        "SELECT t.v FROM t RIGHT JOIN s ON s.k = t.k",
         "SELECT t.v FROM s LEFT JOIN t ON s.k = t.k AND s.x > t.v",
         "SELECT t.v FROM t RIGHT JOIN s ON s.k = t.k AND s.x > t.v",
         "SELECT k FROM s WHERE EXISTS (SELECT 1 FROM t WHERE t.k = s.k AND t.v < s.x)",
@@ -579,6 +583,39 @@ TEST(StreamPlan, ResidualJoinTakesTheRowTable) {
         const auto table = NScheduler::EJoinTableKind::Symmetric;
         EXPECT_TRUE(LoweredNodes<NScheduler::THashJoinNode>(plan, table).empty()) << sql;
         EXPECT_FALSE(LoweredNodes<NScheduler::TRowJoinNode>(plan, table).empty()) << sql;
+    }
+}
+
+// An aggregate over HOP over a stream ends in the windowed sink, with no partial phase and tables
+// that start small whatever the estimates, and the scan reports the event time of HOP's column.
+TEST(StreamPlan, WindowedAggregateTakesTheEventTime) {
+    NQdb::TNdvMockSource s({"ts", "k"}, {}, 100000000, {100000000, 100000000});
+    s.Stream = true;
+    std::map<std::string, ITable*> tables = {{"s", &s}};
+
+    for (const std::string sql : {
+        "SELECT window_start, k, count(*) FROM HOP(s, ts, 5, 10) GROUP BY window_start, k",
+        "SELECT k, count(*) FROM HOP((SELECT ts AS time, k FROM s WHERE k > 0), time, 5, 10) GROUP BY k "
+            "HAVING count(*) > 1",
+    }) {
+        auto plan = OptimizedPlan(sql, tables);
+        ASSERT_NE(plan, nullptr);
+        const auto scans = LoweredNodes<NScheduler::TParquetScanNode>(plan, NScheduler::EJoinTableKind::Row);
+        ASSERT_FALSE(scans.empty()) << sql;
+        for (const auto& scan : scans) {
+            EXPECT_EQ(scan.EventTimeColumn, std::optional<std::string>("ts")) << sql;
+        }
+        size_t sinks = 0;
+        for (const auto& node : LoweredNodes<NScheduler::TPipelineNode>(plan, NScheduler::EJoinTableKind::Row)) {
+            if (const auto& sink = node.Plan.Sink) {
+                ++sinks;
+                ASSERT_TRUE(sink->Window) << sql;
+                EXPECT_EQ(sink->Window->Width, 8) << sql;
+                EXPECT_FALSE(sink->Partial) << sql;
+                EXPECT_EQ(sink->Table.InitialCapacity, 8) << sql;
+            }
+        }
+        EXPECT_GT(sinks, 0u) << sql;
     }
 }
 
@@ -593,9 +630,8 @@ TEST(StreamPlan, RefusedOverStream) {
     const std::vector<std::pair<std::string, std::string>> cases = {
         {"SELECT count(*) FROM s", "an aggregate over a stream"},
         {"SELECT t.k, count(*) FROM s JOIN t ON s.k = t.k GROUP BY t.k", "an aggregate over a stream"},
-        {"SELECT k, count(*) FROM HOP(s, ts, 5, 10) GROUP BY k", "an aggregate over a stream"},
-        {"SELECT count(DISTINCT k) FROM HOP(s, ts, 5, 10)", "an aggregate over a stream"},
-        {"SELECT k, count(*) FROM HOP(s, ts, 5, 10) GROUP BY ROLLUP(k)", "an aggregate over a stream"},
+        {"SELECT count(DISTINCT k) FROM HOP(s, ts, 5, 10)", "COUNT(DISTINCT) over a stream"},
+        {"SELECT k, count(*) FROM HOP(s, ts, 5, 10) GROUP BY ROLLUP(k)", "GROUPING SETS, ROLLUP or CUBE over HOP"},
         {"SELECT k FROM s ORDER BY k", "ORDER BY over a stream"},
         {"SELECT k FROM s LIMIT 3", "LIMIT over a stream"},
         {"SELECT DISTINCT k FROM s", "SELECT DISTINCT over a stream"},

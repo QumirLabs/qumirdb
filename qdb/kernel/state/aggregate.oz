@@ -94,7 +94,12 @@
     (Emitted i64)
     ;; The largest bound taken: every window that starts before it has closed.
     (Bound u64)
-    (Ended bool)>)
+    (Ended bool)
+    ;; The instrumentation ids of the windows that went out, Capacity of them, for the windows that
+    ;; open next; Ids counts those handed out, so they stay as few as the windows open at once.
+    (Free <ptr i64>)
+    (FreeCount i64)
+    (Ids i64)>)
 
   (fun qdb_aggregate_create
        ((var params <ptr KernelParams>)
@@ -131,7 +136,7 @@
   ;; Initializes the table as the words plan it; `swiss_init` is the operation
   ;; that inits a swiss one, 0 or 6. `batch` is any rowset: these operations do
   ;; not read it. False when the table cannot be initialized. The caller reports
-  ;; the table: the windowed aggregate reports none of its own.
+  ;; the table.
   (fun qdb_aggregate_init
        ((var aggregates <ptr AggregateState>) (var batch <ref TRowSet>) (var swiss_init i64))
        -> bool
@@ -512,13 +517,15 @@
       (var capacity = 8)
       (var windows = (cast (call qdb_alloc (* capacity (call builtin::sizeof (cast 0 <ptr OpenWindow>))))
                            <ptr OpenWindow>))
+      (var free = (cast (call qdb_alloc (* capacity (call builtin::sizeof (cast 0 <ptr i64>)))) <ptr i64>))
       (var state = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr WindowedAggregateState>)))
                          <ptr WindowedAggregateState>))
       (= state [0] (: (struct ((Params (call qdb_aggregate_params params 2))
                                (Dispatch dispatch) (Finalize finalize)
                                (Column (index words 0)) (Width (index words 1))
                                (Windows windows) (Count 0) (Capacity capacity) (Emitted 0)
-                               (Bound (: 0 u64)) (Ended #f)))
+                               (Bound (: 0 u64)) (Ended #f)
+                               (Free free) (FreeCount 0) (Ids 0)))
                       WindowedAggregateState))
       (return (cast state <ptr u8>))))
 
@@ -555,11 +562,24 @@
       ;; A window opens with its first row: its table has no groups of an empty input.
       (if (! (call qdb_aggregate_init aggregates batch 6))
         (block (return (cast 0 <ptr AggregateState>))))
+      (var free = (field windowed Free))
+      (var free_count = (field windowed FreeCount))
+      (if (> free_count 0)
+        (block
+          (field_assign (index aggregates 0) Id (index free (- free_count 1)))
+          (field_assign (index states 0) FreeCount (- free_count 1)))
+        (block
+          (field_assign (index aggregates 0) Id (field windowed Ids))
+          (field_assign (index states 0) Ids (+ (field windowed Ids) 1))))
+      (call qdb_aggregate_observe (index aggregates 0))
       (if (== count (field windowed Capacity))
         (block
           (var bytes = (* count (call builtin::sizeof (cast 0 <ptr OpenWindow>))))
           (= windows (cast (call qdb_realloc (cast windows <ptr i8>) bytes (* bytes 2)) <ptr OpenWindow>))
           (field_assign (index states 0) Windows windows)
+          (var free_bytes = (* count (call builtin::sizeof (cast 0 <ptr i64>))))
+          (field_assign (index states 0) Free
+            (cast (call qdb_realloc (cast free <ptr i8>) free_bytes (* free_bytes 2)) <ptr i64>))
           (field_assign (index states 0) Capacity (* count 2))))
       (var i = count)
       (while (> i at)
@@ -643,6 +663,7 @@
           (field_assign (index batch 0) RowCount rows)
           (if (< folded 0)
             (block (return #f)))
+          (call qdb_aggregate_observe aggregate)
           (= r end)))
       (return #t)))
 
@@ -661,6 +682,10 @@
       (var finalized = (call (field aggregate Finalize) (index table 0) output))
       (call qdb_free (cast table <ptr i8>))
       (call qdb_free (cast aggregates <ptr i8>))
+      (call qdb_observe_hash_released (field aggregate Id))
+      (var free = (field windowed Free))
+      (= free [(field windowed FreeCount)] (field aggregate Id))
+      (field_assign (index states 0) FreeCount (+ (field windowed FreeCount) 1))
       (field_assign (index states 0) Emitted (+ at 1))
       (return (>= finalized 0))))
 

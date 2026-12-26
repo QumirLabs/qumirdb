@@ -1,0 +1,34 @@
+(query
+  (select
+    (select-list
+      (item
+        window_start
+      )
+      (item
+        (call count *)
+      )
+    )
+    (from
+      (unknown-table)
+    )
+    (group-by
+      window_start
+    )
+    (having
+      (> (call count *)
+        (subquery scalar (query
+        (select
+          (select-list
+            (item
+              (call count *)
+            )
+          )
+          (from
+            (table t)
+          )
+        )
+      )
+      ))
+    )
+  )
+)

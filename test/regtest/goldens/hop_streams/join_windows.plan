@@ -1,0 +1,2 @@
+Error: a join with a windowed aggregate of a stream is not supported
+

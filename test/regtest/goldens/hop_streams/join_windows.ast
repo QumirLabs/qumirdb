@@ -1,0 +1,40 @@
+(query
+  (select
+    (select-list
+      (item
+        |w.n|
+      )
+      (item
+        |t.v|
+      )
+    )
+    (from
+      (join inner
+        (subquery-table as w
+          (query
+            (select
+              (select-list
+                (item
+                  k
+                )
+                (item as n
+                  (call count *)
+                )
+              )
+              (from
+                (unknown-table)
+              )
+              (group-by
+                k
+              )
+            )
+          )
+        )
+        (table t)
+        (on
+          (== |w.k| |t.k|)
+        )
+      )
+    )
+  )
+)

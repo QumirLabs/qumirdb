@@ -1,0 +1,40 @@
+(query
+  (with
+    (cte w
+      (query
+        (select
+          (select-list
+            (item as time
+              ts
+            )
+            (item
+              k
+            )
+          )
+          (from
+            (table events)
+          )
+          (where
+            (> v 0)
+          )
+        )
+      )
+    )
+  )
+  (select
+    (select-list
+      (item
+        window_start
+      )
+      (item
+        (call count *)
+      )
+    )
+    (from
+      (unknown-table)
+    )
+    (group-by
+      window_start
+    )
+  )
+)

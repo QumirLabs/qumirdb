@@ -3,6 +3,7 @@
 #include <qdb/io/table.h>
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/cte_ref.h>
+#include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/hop.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/project.h>
@@ -10,6 +11,7 @@
 #include <qdb/plan/passes/typing.h>
 
 #include <algorithm>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -23,7 +25,8 @@ namespace {
 using TDefinitionWindowing = std::unordered_map<const TCteDefinition*, EWindowing>;
 
 bool IsStream(EWindowing windowing) {
-    return windowing == EWindowing::Stream || windowing == EWindowing::WindowedStream;
+    return windowing == EWindowing::Stream || windowing == EWindowing::WindowedStream
+        || windowing == EWindowing::AggregatedStream;
 }
 
 // The windowing of `op` from those of its inputs. Two inputs other than tables are
@@ -31,6 +34,17 @@ bool IsStream(EWindowing windowing) {
 EWindowing OwnWindowing(const TOperatorPtr& op, const std::vector<EWindowing>& inputs) {
     if (auto source = TMaybeOp<TSourceOperator>(op)) {
         return source.Cast()->GetTable()->IsStream() ? EWindowing::Stream : EWindowing::None;
+    }
+    // A SEMI or ANTI join outputs the rows of one input alone: the windows of HOP over a stream on
+    // the other stay behind, and the rows are a stream's, with no event time.
+    if (auto join = TMaybeOp<TJoinOperator>(op)) {
+        const auto type = join.Cast()->JoinType();
+        const bool left = type == EJoinType::LeftSemi || type == EJoinType::LeftAnti;
+        if ((left || type == EJoinType::RightSemi || type == EJoinType::RightAnti)
+            && inputs[left ? 0 : 1] == EWindowing::None && inputs[left ? 1 : 0] == EWindowing::WindowedStream)
+        {
+            return EWindowing::Stream;
+        }
     }
     const auto found = std::ranges::find_if(inputs, [](EWindowing input) {
         return input != EWindowing::None;
@@ -41,6 +55,9 @@ EWindowing OwnWindowing(const TOperatorPtr& op, const std::vector<EWindowing>& i
     }
     if (TMaybeOp<TAggregateOperator>(op) && input == EWindowing::Windowed) {
         return EWindowing::Aggregated;
+    }
+    if (TMaybeOp<TAggregateOperator>(op) && input == EWindowing::WindowedStream) {
+        return EWindowing::AggregatedStream;
     }
     return input;
 }
@@ -84,6 +101,22 @@ std::expected<void, NQumir::TError> CheckJoin(EJoinType type, EWindowing left, E
             : "HOP on the null-supplying side of an outer join is not supported"));
     }
     return {};
+}
+
+// The refusal of `op` over the windows of an aggregate of a stream, which only filters and
+// projections read: the builder refuses the other constructs over them.
+NQumir::TError NotSupportedOverStreamWindows(const TOperatorPtr& op) {
+    if (TMaybeOp<TJoinOperator>(op)) {
+        return NQumir::TError("a join with a windowed aggregate of a stream is not supported");
+    }
+    if (TMaybeOp<TAggregateOperator>(op)) {
+        return NQumir::TError("an aggregate over a windowed aggregate of a stream is not supported");
+    }
+    throw std::logic_error("a windowed aggregate of a stream under " + std::string(op->RelName()));
+}
+
+bool HasColumn(const TOperatorPtr& op, const std::string& column) {
+    return std::ranges::contains(op->OutputColumns()->Fields, column, &std::pair<std::string, TTypePtr>::first);
 }
 
 // Makes the windowed rows of `op` carry $window_start.
@@ -138,6 +171,13 @@ std::expected<EWindowing, NQumir::TError> GroupByWindows(TOperatorPtr& op, TGrou
         }
         inputs.push_back(*windowing);
     }
+    // The windowed aggregate of a stream takes the watermarks (Watermarks-plan), so only
+    // row-by-row operators may read its windows.
+    if (std::ranges::contains(inputs, EWindowing::AggregatedStream)
+        && !TMaybeOp<TFilterOperator>(op) && !TMaybeOp<TProjectOperator>(op))
+    {
+        return std::unexpected(NotSupportedOverStreamWindows(op));
+    }
     if (auto join = TMaybeOp<TJoinOperator>(op)) {
         if (auto checked = CheckJoin(join.Cast()->JoinType(), inputs[0], inputs[1]); !checked) {
             return std::unexpected(checked.error());
@@ -148,15 +188,21 @@ std::expected<EWindowing, NQumir::TError> GroupByWindows(TOperatorPtr& op, TGrou
     if (!maybeAggregate) {
         return windowing;
     }
-    // Without HOP it never finishes; over HOP it needs watermarks and a window flush,
-    // which do not exist yet. Checked on the plan, so it covers every route to an aggregate.
-    if (IsStream(windowing)) {
+    // Without HOP it never finishes. Checked on the plan, so it covers every route to an aggregate.
+    if (windowing == EWindowing::Stream) {
         return std::unexpected(NQumir::TError("an aggregate over a stream is not supported"));
     }
-    if (windowing != EWindowing::Aggregated) {
+    auto aggregate = maybeAggregate.Cast();
+    // Over HOP it closes its windows on watermarks, which come from the event time of a stream column.
+    if (windowing == EWindowing::AggregatedStream) {
+        if (auto traced = TraceEventTime(StreamHop(aggregate->Input())); !traced) {
+            return std::unexpected(NQumir::TError(
+                std::string("an aggregate over a stream is not supported: ") + traced.error().what()));
+        }
+    }
+    if (windowing != EWindowing::Aggregated && windowing != EWindowing::AggregatedStream) {
         return windowing;
     }
-    auto aggregate = maybeAggregate.Cast();
     // The builder grouped by the window start it saw in the aggregate input.
     if (!aggregate->GroupKeys().empty() && aggregate->GroupKeys().front() == THopOperator::WindowStartColumn) {
         return windowing;
@@ -184,6 +230,71 @@ void Retype(TTypeFactory& types, TOperatorPtr& plan, const NKernel::TAnnotationC
 EWindowing Windowing(const TOperatorPtr& plan) {
     TDefinitionWindowing definitions;
     return Windowing(plan, definitions);
+}
+
+const THopOperator& StreamHop(const TOperatorPtr& plan) {
+    std::vector<TOperatorPtr> pending{plan};
+    while (!pending.empty()) {
+        auto op = std::move(pending.back());
+        pending.pop_back();
+        if (auto hop = TMaybeOp<THopOperator>(op)) {
+            return *hop.Cast();
+        }
+        if (auto ref = TMaybeOp<TCteRef>(op)) {
+            pending.push_back(ref.Cast()->Def()->Plan);
+            continue;
+        }
+        pending.insert(pending.end(), op->Inputs().begin(), op->Inputs().end());
+    }
+    throw std::logic_error("a windowed stream without HOP");
+}
+
+std::expected<TEventTime, NQumir::TError> TraceEventTime(const THopOperator& hop) {
+    const auto name = "HOP's time column " + BareColumnName(hop.TimeColumn());
+    auto column = hop.TimeColumn();
+    auto op = hop.Input();
+    for (;;) {
+        if (auto ref = TMaybeOp<TCteRef>(op)) {
+            op = ref.Cast()->Def()->Plan;
+        } else if (auto filter = TMaybeOp<TFilterOperator>(op)) {
+            op = filter.Cast()->Input();
+        } else if (auto maybeProject = TMaybeOp<TProjectOperator>(op)) {
+            auto project = maybeProject.Cast();
+            const auto& projections = project->Projections();
+            const auto found = std::ranges::find(projections, column, &TProjectionSpec::Name);
+            if (found == projections.end()) {
+                throw std::logic_error("HOP's time column " + column + " is not an output of its input");
+            }
+            auto ident = TMaybeNode<TIdentExpr>(found->Expression);
+            if (!ident) {
+                return std::unexpected(NQumir::TError(name + " is computed by an expression"));
+            }
+            column = ident.Cast()->Name;
+            op = project->Input();
+        } else if (auto maybeJoin = TMaybeOp<TJoinOperator>(op)) {
+            // A table carries no event time, and a join gives the pairs of a probe batch out of its
+            // row order (kernel/join/join_rows.oz), while HOP needs each batch in time order.
+            auto join = maybeJoin.Cast();
+            const auto side = HasColumn(join->Left(), column) ? join->Left() : join->Right();
+            if (!IsStream(Windowing(side))) {
+                return std::unexpected(NQumir::TError(name + " comes from a table joined with the stream"));
+            }
+            return std::unexpected(NQumir::TError("the rows of the stream pass a join before HOP, which does not "
+                "keep their time order; join the windows of HOP instead"));
+        } else if (auto maybeSource = TMaybeOp<TSourceOperator>(op); maybeSource
+            && maybeSource.Cast()->GetTable()->IsStream())
+        {
+            auto source = maybeSource.Cast();
+            for (const auto& tableColumn : source->TableSchema().Columns) {
+                if (source->OutputColumnName(tableColumn.Name) == column) {
+                    return TEventTime{.Scan = source.Get(), .Column = std::string(tableColumn.Name)};
+                }
+            }
+            throw std::logic_error("HOP's time column " + column + " is not a column of its stream");
+        } else {
+            throw std::logic_error("HOP over a stream reads " + std::string(op->RelName()));
+        }
+    }
 }
 
 NQumir::NAst::TExprPtr WindowEnd(const TOperatorPtr& plan) {

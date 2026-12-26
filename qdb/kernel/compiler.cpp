@@ -298,7 +298,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // range entries move to 3-5; qdb_partial_aggregate_flush becomes qdb_partial_aggregate_emit.
 // Op 1 of aggregate_dispatch folds the rows from its arg on; state/aggregate.oz gains the windowed
 // final aggregate (qdb_windowed_aggregate_*), whose flush takes a watermark.
-constexpr const char* KernelLibVersion = "115";
+// The windowed aggregate reports the table of each window, by an id a closed window hands on.
+constexpr const char* KernelLibVersion = "116";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

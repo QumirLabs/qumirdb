@@ -91,6 +91,14 @@ void TOperatorInstrumentation::ObserveHash(
     HasHash = true;
     HasBuildMemory = true;
     Grow(side);
+    if (Released_[side]) {
+        // Its growth counts from its own initial capacity, which is not a rehash.
+        ReplacedGroups_ += Groups_[side];
+        ReplacedCapacity_ += Capacities_[side];
+        Capacities_[side] = 0;
+        RowRebuilds_[side] = 0;
+        Released_[side] = false;
+    }
     const bool rowLayout = values[3] != 0;
     RowLayout = RowLayout || rowLayout;
     const uint64_t capacity = values[1];
@@ -139,6 +147,7 @@ void TOperatorInstrumentation::ReleaseHash(size_t side)
 {
     if (side < Memory_.size()) {
         Memory_[side] = 0;
+        Released_[side] = true;
         Update();
     }
 }
@@ -150,13 +159,14 @@ void TOperatorInstrumentation::Grow(size_t side)
         Groups_.resize(side + 1);
         Memory_.resize(side + 1);
         RowRebuilds_.resize(side + 1);
+        Released_.resize(side + 1);
     }
 }
 
 void TOperatorInstrumentation::Update()
 {
-    Groups = std::accumulate(Groups_.begin(), Groups_.end(), uint64_t{0});
-    HashCapacity = std::accumulate(Capacities_.begin(), Capacities_.end(), uint64_t{0});
+    Groups = ReplacedGroups_ + std::accumulate(Groups_.begin(), Groups_.end(), uint64_t{0});
+    HashCapacity = ReplacedCapacity_ + std::accumulate(Capacities_.begin(), Capacities_.end(), uint64_t{0});
     const uint64_t memory = std::accumulate(Memory_.begin(), Memory_.end(), uint64_t{0});
     HashMemoryPeakBytes = std::max(HashMemoryPeakBytes, memory);
     BuildMemoryPeakBytes = std::max(BuildMemoryPeakBytes, RetainedInputBytes + memory);

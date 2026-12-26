@@ -1,0 +1,2 @@
+Error: an aggregate over a stream is not supported: the rows of the stream pass a join before HOP, which does not keep their time order; join the windows of HOP instead
+

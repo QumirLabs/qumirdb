@@ -1,0 +1,2 @@
+Error: LIMIT over a windowed aggregate of a stream is not supported
+
