@@ -1,8 +1,8 @@
 project (cv, ov, pv, sn)
-└─ join inner [p.pk = c.ck] build=left
+└─ join inner [p.pk = c.ck] build=left emit-filter 1 from left
    ├─ join inner [s.sk = p.pk] build=right
    │  ├─ source s AS s
    │  └─ source p AS p
    └─ join left [c.ck = o.ok] build=left
-      ├─ source c AS c
+      ├─ source c AS c use-filter 1 keys=[c.ck]
       └─ source o AS o

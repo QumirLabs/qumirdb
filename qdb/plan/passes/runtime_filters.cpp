@@ -32,6 +32,9 @@ constexpr double FilterBuildWork = 1.0; // collect hashes + possible Bloom merge
 constexpr double FilterProbeWork = 0.75; // lookup + possible one-lane shuffle
 constexpr double UpstreamOperatorWork = 0.5; // filter/project work per input row
 constexpr double AggregateRowWork = 1.0; // group lookup/update per input row
+// A join between the filter and its consumer: a rejected row skips the decode of
+// its other columns, the shuffle, the probe and the copy into the join's output.
+constexpr double CrossedJoinRowWork = 8.0;
 constexpr double ForcedBuildWork = 2.0; // blocking a join that would run Auto
 constexpr double InexactNdvSafetyFactor = 2.0;
 // The NDV cost path bounds unfiltered builds. Filtered builds have a separate
@@ -580,6 +583,22 @@ TOperatorPtr JoinKeyInput(const TJoinOperator& join,
     return input;
 }
 
+// The share of the rows of `input` that a filter the join publishes into it lets
+// through: the others skip the join's work without an enclosing join's filter.
+// Attach decides on that filter later, so its estimate stands for it.
+double OwnFilterPassFraction(const TJoinOperator& join, const TOperatorPtr& input) {
+    const bool buildLeft = input == join.Right();
+    const auto buildSide = buildLeft ? EJoinFilterSide::Left : EJoinFilterSide::Right;
+    const auto& build = buildLeft ? join.Left() : join.Right();
+    const auto buildKey = KeyNdv(build->Stats_, JoinSideKeys(join, buildSide));
+    const auto probeKey = KeyNdv(input->Stats_, ProbeKeys(join, buildSide));
+    if (!CanPublishRuntimeFilter(join, buildSide) || !buildKey || !probeKey) {
+        return 1.0;
+    }
+    return EstimatedPassFraction(static_cast<double>(build->Stats_->RowCount),
+        static_cast<double>(input->Stats_->RowCount), *buildKey, *probeKey).value_or(1.0);
+}
+
 void AppendUpstreamCandidates(std::vector<TConsumerPlacement>& candidates,
     const TOperatorPtr& target, const TOperatorPtr& input,
     const std::vector<std::string>& inputKeys,
@@ -667,13 +686,10 @@ std::vector<TConsumerPlacement> PlacementCandidates(
             candidates.push_back(std::move(fanout));
         }
     } else if (auto join = TMaybeOp<TJoinOperator>(target)) {
-        auto input = JoinKeyInput(*join.Cast(), probeKeys);
-        if (input) {
-            auto deeper = PlacementCandidates(
-                std::move(input), std::move(probeKeys), buildKey, inReference);
-            candidates.insert(candidates.end(),
-                std::make_move_iterator(deeper.begin()),
-                std::make_move_iterator(deeper.end()));
+        if (auto input = JoinKeyInput(*join.Cast(), probeKeys)) {
+            AppendUpstreamCandidates(candidates, target, input, probeKeys,
+                buildKey, inReference,
+                CrossedJoinRowWork * OwnFilterPassFraction(*join.Cast(), input));
         }
     } else if (auto ref = TMaybeOp<TCteRef>(target); ref && !inReference) {
         // References exist only before ApplyCteReuse. An inlined copy replaces
