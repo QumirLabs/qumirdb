@@ -2609,7 +2609,8 @@ TKernelCompiler::THopDispatch TKernelCompiler::CompileHop(
     const auto& timeType = inputType.Fields[timeColumn].second;
     auto coreType = SortCoreType(types, timeType);
     if (!coreType || !MaybeIntegerType(coreType)) {
-        throw NQumir::TError("hop: the time column must be an integer or a DATE, not " + SqlTypeName(timeType));
+        throw NQumir::TError(
+            "hop: the time column must be an integer, a DATE or a TIMESTAMP, not " + SqlTypeName(timeType));
     }
 
     auto program = BuildHopProgramAst(*Annotation_.Modules, inputType, timeColumn, coreType);

@@ -179,11 +179,11 @@ std::expected<THopPlanData, NQumir::TError> PlanHop(
         }
         if (name == timeColumn) {
             const bool integer = value->Kind == EValueKind::Signed || value->Kind == EValueKind::Unsigned
-                || value->Kind == EValueKind::Date;
+                || value->Kind == EValueKind::Date || value->Kind == EValueKind::Timestamp;
             // The bounds of the windows are uint64.
             if (!integer || value->Width > 8) {
-                return std::unexpected(NQumir::TError(
-                    "HOP time column " + name + " must be an integer or a date, not " + SqlTypeName(type)));
+                return std::unexpected(NQumir::TError("HOP time column " + name
+                    + " must be an integer, a DATE or a TIMESTAMP, not " + SqlTypeName(type)));
             }
             plan.TimeColumn = static_cast<int64_t>(c);
             plan.Time = *value;

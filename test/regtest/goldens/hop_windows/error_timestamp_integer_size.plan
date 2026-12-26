@@ -1,0 +1,2 @@
+Error: HOP size over a TIMESTAMP time column must be an INTERVAL @ Line: 2, Byte: 55, Column: 55
+

@@ -1,0 +1,4 @@
+project (window_start, k, c, lo)
+└─ aggregate keys=[$window_start, stamps.k] aggs=[count_0=count, min_0=min]
+   └─ hop
+      └─ source stamps AS stamps

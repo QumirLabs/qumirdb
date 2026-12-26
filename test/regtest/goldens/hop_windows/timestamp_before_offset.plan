@@ -1,0 +1,3 @@
+project (name, ts, window_start)
+└─ hop
+   └─ source stamps AS stamps

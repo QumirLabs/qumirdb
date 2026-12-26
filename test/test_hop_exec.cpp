@@ -1048,15 +1048,16 @@ TEST_F(HopExec, UnsupportedColumnsFailWhenPrepared) {
     EXPECT_NE(error({{"ts", i64}, {"city", MakeDictStringType(types)}})
         .find("HOP does not support column city"), std::string::npos);
 
-    // The time is an integer or a DATE.
+    // The time is an integer, a DATE or a TIMESTAMP.
     EXPECT_NE(error({{"ts", types.MakeFloat(NQumir::NAst::TFloatType::F64)}, {"x", i64}})
-        .find("HOP time column ts must be an integer or a date"), std::string::npos);
+        .find("HOP time column ts must be an integer, a DATE or a TIMESTAMP"), std::string::npos);
     EXPECT_NE(error({{"ts", types.Make<NQumir::NAst::TStringType>()}, {"x", i64}})
-        .find("HOP time column ts must be an integer or a date"), std::string::npos);
+        .find("HOP time column ts must be an integer, a DATE or a TIMESTAMP"), std::string::npos);
     EXPECT_NE(error({{"ts", MakeDecimalType(types, {.Precision = 30, .Scale = 2})}, {"x", i64}})
-        .find("HOP time column ts must be an integer or a date"), std::string::npos);
+        .find("HOP time column ts must be an integer, a DATE or a TIMESTAMP"), std::string::npos);
 
     EXPECT_EQ(error({{"ts", MakeDateType(types)}, {"x", types.MakeFloat(NQumir::NAst::TFloatType::F64)}}), "");
+    EXPECT_EQ(error({{"ts", MakeTimestampType(types)}, {"x", i64}}), "");
 }
 
 TEST_F(HopExec, BatchThatBreaksItsSchemaFails) {
