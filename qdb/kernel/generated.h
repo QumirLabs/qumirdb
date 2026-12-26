@@ -66,6 +66,50 @@ inline constexpr int64_t KernelNoInput = -1;
 // event time at or after `bound` (TWatermark). The host calls it only while the last execute
 // asked for input, and the kernel answers an EKernelFlush. Execute's statuses leave no room
 // for it, so it is an entry of its own.
+//
+// The answers as the host sees them. Lanes move right: on a lane, the item farthest right
+// went first. b{7,9} is a batch with rows at event times 7 and 9; W10 is a watermark of 10.
+//
+// Passed: a filter keeps no rows between batches, so the same W10 goes on after b{9}.
+//
+//                                    +----------------+
+//   -- b{11,14} -- W10 -- b{7,9} --> | filter         | -- b{11,14} -- W10 -- b{9} -->
+//                                    | flush(0, 10)   |
+//                                    |   => Passed    |
+//                                    +----------------+
+//
+// Held: until the table ends, the stored probe rows 7 and 9 can still pair with a new table
+// row, and a pair carries the probe's time. A W of the table side is never passed on.
+//
+//   probe -- b{11} -- W10 -- b{7,9} ----+
+//                                       |    +-----------+
+//                                       +--> | hash join | --> pairs
+//                                       |    +-----------+
+//   table -- end -- t2 -- t1 -----------+
+//
+//   step  arrives       kernel                           goes out
+//   ----  ------------  -------------------------------  ----------------------------
+//   1     table t1      stores t1                        -
+//   2     probe b{7,9}  stores 7, 9, pairs them with t1  pairs at 7, 9
+//   3     probe W10     flush(probe, 10) => Held         nothing: the host keeps W10
+//   4     table t2      pairs the stored 7, 9 with t2    pairs at 7, 9, older than 10
+//   5     table end     flush again => Passed            W10
+//   6     probe b{11}   pairs 11 with the table          pairs at 11
+//
+// Output and Taken (a windowed aggregate; w0 is the window that starts at 0): each call fills
+// one batch, which the host pushes before it calls again with the same bound. Taken keeps W.
+//
+//                          +------------------------+
+//   -- W10 -- b{w0,w5} --> | windowed aggregate     | -- rows of w5 -- rows of w0 -->
+//                          | flush(0, 10) => Output | <- the rows of w0
+//                          | flush(0, 10) => Output | <- the rows of w5
+//                          | flush(0, 10) => Taken  | <- frees w0 and w5; W10 stops
+//                          +------------------------+
+//
+//                                  +------------------------+
+//   -- b{w15} -- W10 -- b{w10} --> | windowed aggregate     | --> nothing yet
+//                                  | flush(0, 10) => Taken  | <- no window starts before 10
+//                                  +------------------------+
 enum EKernelFlush : int64_t {
     // It filled `output`: the host pushes it, then calls flush again with the same bound.
     KernelFlushOutput = 0,
