@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <stdexcept>
-#include <utility>
 
 namespace NQdb::NScheduler::NLowering {
 
@@ -184,7 +183,8 @@ std::shared_ptr<const NScheduler::TMergeCode> MakeLateMergeCode()
                         break;
                     case NScheduler::EFetchResult::WATERMARK:
                         // The plain fetch throws on a watermark instead.
-                        std::unreachable();
+                        throw std::logic_error(
+                            "late materialize: a watermark from the plain fetch");
                     case NScheduler::EFetchResult::FINISHED:
                         merge->Finished[i] = true;
                         break;

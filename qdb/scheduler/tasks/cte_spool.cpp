@@ -161,7 +161,7 @@ ETaskResult TCteProducerTask::Execute() {
                 return ETaskResult::NEED_DATA;
             case EFetchResult::WATERMARK:
                 // The plain fetch throws on a watermark instead.
-                std::unreachable();
+                throw std::logic_error("cte producer: a watermark from the plain fetch");
             case EFetchResult::FINISHED:
                 // The finish signal publishes this segment to the barrier.
                 Spool_.reset();
