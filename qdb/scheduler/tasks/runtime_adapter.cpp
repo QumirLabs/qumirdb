@@ -48,9 +48,8 @@ std::optional<ETaskResult> FlushPendingOutput(
     return ETaskResult::OK;
 }
 
-// The least selected rows per output before the shuffle gathers them. At 128
-// outputs, gathers of fewer rows slowed sparse batches by 2% (TPC-H q8, TPC-DS
-// q88), and a minimum of 128 slowed wide dense ones by 6% (Zen 5).
+// A gather has a fixed cost per output and column; with fewer rows than this per
+// output it is no longer small next to the cost of copying them.
 constexpr size_t MinRowsPerGather = 32;
 
 struct THashShuffleRowSetData {
@@ -1741,8 +1740,8 @@ void THashShuffleTask::ScatterCopies(const std::shared_ptr<TRowSet>& input) {
     size_t routed = 0;
     for (size_t begin = 0; begin < rows; begin += portion) {
         const size_t end = std::min(begin + portion, rows);
-        // A radix scatter through a per-row output array was 5-15% slower on
-        // sparse batches (Apple M5).
+        // Lists of the selected rows: a scatter by a per-row array of outputs
+        // would go over the dropped rows again for every column.
         RouteRows(*input, begin, hashValues.subspan(begin, end - begin), [&](size_t row, size_t output) {
             Rows_[output].push_back(static_cast<int32_t>(row));
             ++routed;
