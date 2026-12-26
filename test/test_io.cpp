@@ -35,9 +35,12 @@
 #include <arrow/api.h>
 #include <arrow/io/api.h>
 #include <parquet/arrow/writer.h>
+#include <parquet/column_page.h>
+#include <parquet/column_reader.h>
 #include <parquet/column_writer.h>
 #include <parquet/file_reader.h>
 #include <parquet/file_writer.h>
+#include <parquet/metadata.h>
 
 #include "test_types.h"
 #include "test_util.h"
@@ -1750,6 +1753,163 @@ TEST(IOTest, ScanNullRowsAtEveryOffset) {
                         begin += count;
                     }
                     EXPECT_EQ(mismatches, 0) << label;
+                }
+            }
+        }
+    }
+}
+
+// A data page may hold no values at all. The scan reads and skips past such pages, first, last,
+// between others or several in a row, and still refuses a chunk with fewer or more values than rows.
+TEST(IOTest, ScanReadsPastEmptyPages) {
+    constexpr int64_t rows = 100;
+    constexpr int64_t rowGroupRows = 40;
+    constexpr int64_t pageRows = 7;
+    const auto schema = arrow::schema({arrow::field("i", arrow::int64(), false),
+        arrow::field("n", arrow::int64()), arrow::field("s", arrow::utf8())});
+    // The run of NULLs fills pages that have rows but no values: those are not empty.
+    auto textOf = [](size_t column, int64_t row) -> std::string {
+        if (column > 0 && (row % 5 == 3 || (row >= 50 && row < 70))) {
+            return "null";
+        }
+        return (column == 2 ? "v" : "") + std::to_string(row % 10);
+    };
+    auto write = [&](parquet::ParquetDataPageVersion version, bool dictionary) {
+        arrow::Int64Builder required;
+        arrow::Int64Builder numbers;
+        arrow::StringBuilder strings;
+        for (int64_t row = 0; row < rows; ++row) {
+            const bool null = textOf(1, row) == "null";
+            EXPECT_TRUE(required.Append(row % 10).ok());
+            EXPECT_TRUE((null ? numbers.AppendNull() : numbers.Append(row % 10)).ok());
+            EXPECT_TRUE((null ? strings.AppendNull() : strings.Append(textOf(2, row))).ok());
+        }
+        auto table = arrow::Table::Make(schema, {required.Finish().ValueOrDie(),
+            numbers.Finish().ValueOrDie(), strings.Finish().ValueOrDie()});
+        parquet::WriterProperties::Builder properties;
+        properties.data_page_version(version)->max_rows_per_page(pageRows)->write_batch_size(pageRows);
+        if (!dictionary) {
+            properties.disable_dictionary();
+        }
+        auto output = arrow::io::BufferOutputStream::Create().ValueOrDie();
+        EXPECT_TRUE(parquet::arrow::WriteTable(
+            *table, arrow::default_memory_pool(), output, rowGroupRows, properties.build()).ok());
+        return output->Finish().ValueOrDie();
+    };
+    // Copies a file page by page, as Arrow writes no empty pages in a flat column: two go before the
+    // first page of a chunk, one before every other page and one after the last. The footer claims
+    // `firstRows` rows for the first row group.
+    auto addEmptyPages = [](const std::shared_ptr<arrow::Buffer>& bytes, int64_t firstRows) {
+        auto from = parquet::ParquetFileReader::Open(std::make_shared<arrow::io::BufferReader>(bytes));
+        const auto metadata = from->metadata();
+        auto output = arrow::io::BufferOutputStream::Create().ValueOrDie();
+        EXPECT_TRUE(output->Write("PAR1", 4).ok());
+        auto footer = parquet::FileMetaDataBuilder::Make(metadata->schema(), parquet::default_writer_properties());
+        for (int group = 0; group < metadata->num_row_groups(); ++group) {
+            auto* rowGroup = footer->AppendRowGroup();
+            rowGroup->set_num_rows(group == 0 ? firstRows : metadata->RowGroup(group)->num_rows());
+            const int64_t begin = output->Tell().ValueOrDie();
+            for (int column = 0; column < metadata->num_columns(); ++column) {
+                auto pages = from->RowGroup(group)->GetColumnPageReader(column);
+                auto writer = parquet::PageWriter::Open(
+                    output, parquet::Compression::UNCOMPRESSED, rowGroup->NextColumnChunk());
+                const bool nullable = metadata->schema()->Column(column)->max_definition_level() > 0;
+                // An empty page keeps the length of its levels, four bytes of a v1 page, and the bit
+                // width of its dictionary indices.
+                auto writeEmpty = [&](const parquet::DataPage& like) {
+                    const bool v1 = like.type() == parquet::PageType::DATA_PAGE;
+                    const size_t size = (v1 && nullable ? 4 : 0) + (like.encoding() == parquet::Encoding::PLAIN ? 0 : 1);
+                    const auto body = arrow::Buffer::FromString(std::string(size, '\0'));
+                    if (v1) {
+                        writer->WriteDataPage(parquet::DataPageV1(body, 0, like.encoding(),
+                            parquet::Encoding::RLE, parquet::Encoding::RLE, body->size()));
+                    } else {
+                        writer->WriteDataPage(parquet::DataPageV2(body, 0, 0, 0, like.encoding(), 0, 0, body->size()));
+                    }
+                };
+                bool dictionary = false;
+                std::shared_ptr<parquet::DataPage> last;
+                for (int64_t index = 0; auto page = pages->NextPage();) {
+                    if (page->type() == parquet::PageType::DICTIONARY_PAGE) {
+                        writer->WriteDictionaryPage(static_cast<const parquet::DictionaryPage&>(*page));
+                        dictionary = true;
+                        continue;
+                    }
+                    last = std::static_pointer_cast<parquet::DataPage>(page);
+                    for (int64_t empty = index == 0 ? 2 : index % 2; empty > 0; --empty) {
+                        writeEmpty(*last);
+                    }
+                    writer->WriteDataPage(*last);
+                    ++index;
+                }
+                writeEmpty(*last);
+                writer->Close(dictionary, false);
+            }
+            rowGroup->Finish(output->Tell().ValueOrDie() - begin, static_cast<int16_t>(group));
+        }
+        parquet::WriteFileMetaData(*footer->Finish(), output.get());
+        return output->Finish().ValueOrDie();
+    };
+    using EStrings = TParquetColumnScan::EStrings;
+    auto scanOf = [&](parquet::ParquetFileReader& file, int column, EStrings strings) {
+        return TParquetColumnScan(
+            file, column, schema->field(column)->type(), {0, 1, 2}, arrow::default_memory_pool(), strings);
+    };
+    auto cellOf = [](const TColumnRead& read, int64_t row) -> std::string {
+        const auto cell = read.Values->GetScalar(row).ValueOrDie();
+        if (!cell->is_valid || !read.Dictionary) {
+            return cell->ToString();
+        }
+        const auto& entries = *read.Dictionary;
+        const auto code = static_cast<const arrow::Int32Scalar&>(*cell).value;
+        return {entries.Data.begin() + entries.Offsets[code], entries.Data.begin() + entries.Offsets[code + 1]};
+    };
+    const std::vector<std::pair<int, EStrings>> reads = {
+        {0, EStrings::Values}, {1, EStrings::Values}, {2, EStrings::Values}, {2, EStrings::Codes}};
+    for (const auto version : {parquet::ParquetDataPageVersion::V1, parquet::ParquetDataPageVersion::V2}) {
+        for (const bool dictionary : {true, false}) {
+            const auto bytes = write(version, dictionary);
+            auto open = [&](int64_t firstRows) {
+                return parquet::ParquetFileReader::Open(
+                    std::make_shared<arrow::io::BufferReader>(addEmptyPages(bytes, firstRows)));
+            };
+            for (const auto& [column, strings] : reads) {
+                const std::string label = schema->field(column)->name() +
+                    (strings == EStrings::Codes ? " as codes" : "") + (dictionary ? " dictionary" : " plain") +
+                    (version == parquet::ParquetDataPageVersion::V1 ? " v1" : " v2");
+                for (const bool skips : {false, true}) {
+                    auto file = open(rowGroupRows);
+                    auto scan = scanOf(*file, column, strings);
+                    int64_t begin = 0;
+                    for (size_t step = 0; begin < rows; ++step) {
+                        constexpr int64_t sizes[] = {1, 7, 3, 20, 11};
+                        const int64_t count = std::min(sizes[step % std::size(sizes)], rows - begin);
+                        if (skips && step % 2 == 0) {
+                            scan.Skip(count);
+                        } else {
+                            const auto read = scan.Read(count);
+                            for (int64_t i = 0; i < count; ++i) {
+                                EXPECT_EQ(cellOf(read, i), textOf(static_cast<size_t>(column), begin + i))
+                                    << label << (skips ? " with skips" : "") << " row " << begin + i;
+                            }
+                        }
+                        begin += count;
+                    }
+                    scan.Finish();
+                }
+                // The page of the last five rows of the first row group follows an empty one.
+                for (const auto& [claimed, message] : std::vector<std::pair<int64_t, std::string>>{
+                    {rowGroupRows + 1, "fewer values"}, {rowGroupRows - 5, "more values"}})
+                {
+                    auto file = open(claimed);
+                    auto scan = scanOf(*file, column, strings);
+                    try {
+                        scan.Read(claimed);
+                        ADD_FAILURE() << label << ": " << claimed << " rows were read";
+                    } catch (const parquet::ParquetException& error) {
+                        EXPECT_NE(std::string(error.what()).find(message), std::string::npos)
+                            << label << ": " << error.what();
+                    }
                 }
             }
         }
