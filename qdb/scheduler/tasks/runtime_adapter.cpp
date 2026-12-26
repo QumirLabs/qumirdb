@@ -6,6 +6,7 @@
 
 #include <qdb/scheduler/graph.h>
 #include <qdb/scheduler/instrumentation/task.h>
+#include <qdb/scheduler/pipeline_window.h>
 #include <qdb/scheduler/slot.h>
 
 #include <algorithm>
@@ -46,6 +47,10 @@ std::optional<ETaskResult> FlushPendingOutput(
     hasOutput = false;
     return ETaskResult::OK;
 }
+
+// A gather has a fixed cost per output and column; with fewer rows than this per
+// output it is no longer small next to the cost of copying them.
+constexpr size_t MinRowsPerGather = 32;
 
 struct THashShuffleRowSetData {
     std::shared_ptr<TRowSet> Input;
@@ -1579,7 +1584,9 @@ bool THashShuffleTask::BatchingEnabled() const {
 }
 
 template <typename TFn>
-void THashShuffleTask::RouteRows(const TRowSet& input, std::span<const uint64_t> hashes, TFn&& fn) {
+void THashShuffleTask::RouteRows(const TRowSet& input, size_t firstRow, std::span<const uint64_t> hashes,
+    TFn&& fn)
+{
     const auto& routes = Code_->Routes;
     if (!Router_) {
         // The qdbd partitioner builds relay tasks without code, so the
@@ -1592,11 +1599,12 @@ void THashShuffleTask::RouteRows(const TRowSet& input, std::span<const uint64_t>
     // Routing and handing over a row in one pass: a separate pass that stored
     // each output first cost 0.4 ns per row more on Apple M5.
     auto route = [&](auto partitionOf) {
-        for (size_t row = 0; row < hashes.size(); ++row) {
+        for (size_t i = 0; i < hashes.size(); ++i) {
+            const size_t row = firstRow + i;
             if (selection && selection[row] == 0) {
                 continue;
             }
-            const uint64_t partition = partitionOf(hashes[row]);
+            const uint64_t partition = partitionOf(hashes[i]);
             const size_t output = routes.empty() ? partition : routes[partition];
             // A partition routed nowhere (NoRoute) belongs to another node.
             if (output >= outputs) [[unlikely]] {
@@ -1693,10 +1701,6 @@ void THashShuffleTask::ScatterCopies(const std::shared_ptr<TRowSet>& input) {
         throw std::logic_error("hash shuffle rowset has fewer columns than schema");
     }
     const auto rows = static_cast<size_t>(input->RowCount);
-    for (auto& selected : Rows_) {
-        selected.clear();
-    }
-    const uint64_t* hashes = nullptr;
     if (ManyToOne()) {
         // A dense input that fills an output alone goes on as it is.
         if (!input->Selection && (rows >= RowsPerOutput_ || (Code_->TargetOutputBatchBytes > 0
@@ -1707,38 +1711,58 @@ void THashShuffleTask::ScatterCopies(const std::shared_ptr<TRowSet>& input) {
             ForwardInput(input);
             return;
         }
-        hashes = Code_->UseInputHash ? input->Hash : nullptr;
         for (size_t row = 0; row < rows; ++row) {
             if (RowSelected(*input, static_cast<int64_t>(row))) {
                 Rows_[0].push_back(static_cast<int32_t>(row));
             }
         }
-    } else {
-        if (Code_->UseInputHash && input->Hash) {
-            hashes = input->Hash;
-        } else {
-            Hashes_.resize(rows);
-            if (!Code_->Hash(input.get(), Hashes_.data())) {
-                throw std::runtime_error("hash shuffle hash kernel failed");
-            }
-            hashes = Hashes_.data();
-        }
-        const std::span<const uint64_t> hashValues(hashes, rows);
-        // Each output then gathers its rows from the batch while it is hot. A
-        // radix scatter through a per-row output array was 5-15% slower on
-        // sparse batches, 14% faster on dense ones at P=32 (Apple M5).
-        RouteRows(*input, hashValues, [&](size_t row, size_t output) {
-            Rows_[output].push_back(static_cast<int32_t>(row));
-        });
+        GatherRows(*input, Code_->UseInputHash ? input->Hash : nullptr);
+        return;
     }
 
+    const uint64_t* hashes = nullptr;
+    if (Code_->UseInputHash && input->Hash) {
+        hashes = input->Hash;
+    } else {
+        Hashes_.resize(rows);
+        if (!Code_->Hash(input.get(), Hashes_.data())) {
+            throw std::runtime_error("hash shuffle hash kernel failed");
+        }
+        hashes = Hashes_.data();
+    }
+    const std::span<const uint64_t> hashValues(hashes, rows);
+    // Every output reads all columns, and a whole batch does not fit in L2: the
+    // outputs gather it portion by portion. A portion with few rows per output
+    // takes in the next ones, so that no gather is short.
+    const size_t rowBytes = FixedRowBytes_ + sizeof(uint64_t) + StringPayloadBytes(*input, layouts) / rows;
+    const auto portion = static_cast<size_t>(PipelineWindowRows(static_cast<double>(rowBytes)));
+    const size_t enough = MinRowsPerGather * Outputs_.size();
+    size_t routed = 0;
+    for (size_t begin = 0; begin < rows; begin += portion) {
+        const size_t end = std::min(begin + portion, rows);
+        // Lists of the selected rows: a scatter by a per-row array of outputs
+        // would go over the dropped rows again for every column.
+        RouteRows(*input, begin, hashValues.subspan(begin, end - begin), [&](size_t row, size_t output) {
+            Rows_[output].push_back(static_cast<int32_t>(row));
+            ++routed;
+        });
+        if (routed >= enough || end == rows) {
+            GatherRows(*input, hashes);
+            routed = 0;
+        }
+    }
+}
+
+// Appends the rows of Rows_ to the rowsets of their outputs and clears it.
+void THashShuffleTask::GatherRows(const TRowSet& input, const uint64_t* hashes) {
     for (size_t dst = 0; dst < Rows_.size(); ++dst) {
-        const auto& selected = Rows_[dst];
+        auto& selected = Rows_[dst];
         if (selected.empty()) {
             continue;
         }
         ReserveOutput(dst, selected.size(), hashes != nullptr);
-        AppendRows(dst, *input, selected, hashes);
+        AppendRows(dst, input, selected, hashes);
+        selected.clear();
         const auto& open = Open_[dst];
         if (open.Rows >= RowsPerOutput_ || (Code_->TargetOutputBatchBytes > 0
                 && open.Bytes >= Code_->TargetOutputBatchBytes))
@@ -1929,7 +1953,7 @@ void THashShuffleTask::ScatterViews(const std::shared_ptr<TRowSet>& input) {
     const std::span<const uint64_t> hashValues(hashes.get(), input->RowCount);
     std::vector<std::vector<uint8_t>> selections(outputs);
     std::vector<size_t> counts(outputs, 0);
-    RouteRows(*input, hashValues, [&](size_t row, size_t output) {
+    RouteRows(*input, 0, hashValues, [&](size_t row, size_t output) {
         auto& selection = selections[output];
         if (selection.empty()) {
             selection.assign(input->RowCount, uint8_t{0});

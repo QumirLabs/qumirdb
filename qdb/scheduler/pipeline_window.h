@@ -13,10 +13,9 @@ inline constexpr int64_t FallbackPipelineWindowRows = 2048;
 // nullopt when the OS does not tell.
 std::optional<size_t> L2CacheBytesPerCore();
 
-// The rows of a pipeline window whose rows take `bytesPerRow` in the steps'
-// buffers and the input slices: half the L2 of a core, the other half left to
-// the sink's table, as a power of two in [1024, 8192]. Windows above 8K rows
-// were measured no faster on the A76, below 1K the per-window calls show.
+// The rows of `bytesPerRow` that fit in half the L2 of a core; what they are written
+// to has the other half. A power of two in [1024, 8192]: with fewer rows the fixed
+// cost of a window shows, with more there is little of it left to save.
 int64_t PipelineWindowRows(double bytesPerRow);
 
 } // namespace NQdb::NScheduler

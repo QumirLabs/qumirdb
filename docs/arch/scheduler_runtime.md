@@ -224,6 +224,19 @@ The shuffle sends each row to the output of partition `hash mod partitions`
 and emits an output rowset when it reaches the configured row or byte
 threshold, and at EOF. Pending output is drained before reading another input,
 so backpressure does not grow the buffered set.
+
+The outputs copy their rows column by column, so each of them reads all the
+columns of the batch. The shuffle therefore works through a batch in portions
+that stay in the cache of the core until the last output has read them; the size
+of a portion follows from the width of a row and the cache of the machine. The
+trade-off is that of the vector size in Boncz et al., "MonetDB/X100:
+Hyper-Pipelining Query Execution"
+([CIDR 2005](https://www.cidrdb.org/cidr2005/papers/P19.pdf)): a portion that
+outgrows the cache is read from memory once per output, and one that holds too
+few rows for each output spends its time on the calls. A portion with few
+selected rows therefore takes in more of the batch. The rows of each output keep
+their order.
+
 Aggregate tasks own separate hash table state; compiled aggregate kernels are
 shared.
 

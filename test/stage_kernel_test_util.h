@@ -8,7 +8,7 @@
 #include <qdb/kernel/generated.h>
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/scheduler/connections/local.h>
-#include <qdb/scheduler/lowering/pipeline_window.h>
+#include <qdb/scheduler/pipeline_window.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
 
 #include <cstdint>
