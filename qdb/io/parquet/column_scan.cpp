@@ -9,12 +9,28 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
-#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+
+// The rows of a chunk that has NULLs, qdb/kernel/parquet/nulls.oz. `width` is the size of a value.
+extern "C" {
+int64_t qdb_parquet_write_mask(
+    uint8_t* mask, int64_t row, const int16_t* defLevels, int64_t levels, int64_t maxDef);
+void qdb_parquet_spread(
+    void* values, int64_t width, int64_t valuesRead, const int16_t* defLevels, int64_t levels, int64_t maxDef);
+void qdb_parquet_store_indexed(
+    const void* entries,
+    int64_t width,
+    const int32_t* indices,
+    const int16_t* defLevels,
+    int64_t levels,
+    int64_t maxDef,
+    const uint8_t* selection,
+    void* out);
+}
 
 namespace NQdb {
 
@@ -87,12 +103,7 @@ struct TNulls {
             Bitmap = Allocate(arrow::bit_util::BytesForBits(Rows), MemoryPool);
             std::memset(Bitmap->mutable_data(), 0xff, Bitmap->size());
         }
-        for (int64_t i = 0; i < levels; ++i) {
-            if (defLevels[i] != maxDef) {
-                arrow::bit_util::ClearBit(Bitmap->mutable_data(), row + i);
-                ++Count;
-            }
-        }
+        Count += levels - qdb_parquet_write_mask(Bitmap->mutable_data(), row, defLevels, levels, maxDef);
     }
 
     const int64_t Rows;
@@ -161,24 +172,6 @@ std::vector<uint64_t> HashEntries(const TScanDictionary& dictionary) {
     return hashes;
 }
 
-// Moves the `valuesRead` dense values of a chunk of `levels` rows to the rows that are not NULL,
-// as `convert` makes them; a NULL row takes zero. From the back, so `from` may be `to`.
-template <typename TTo, typename TFrom, typename TConvert = std::identity>
-void SpreadDense(
-    const TFrom* from,
-    TTo* to,
-    int64_t valuesRead,
-    int64_t levels,
-    const int16_t* defLevels,
-    int16_t maxDef,
-    TConvert convert = {})
-{
-    int64_t next = valuesRead;
-    for (int64_t i = levels; i-- > 0;) {
-        to[i] = defLevels[i] == maxDef ? static_cast<TTo>(convert(from[--next])) : TTo{0};
-    }
-}
-
 // The read of ReadChunks for a chunk whose data pages are all dictionary-encoded: the indices of
 // its values into `indices`, and its dictionary into `dictionary`. Arrow does not check the
 // indices against the dictionary, and a corrupt file can index past it.
@@ -209,9 +202,9 @@ int64_t ReadIndices(
     return levels;
 }
 
-// Where ReadRows takes a chunk whose data pages are all dictionary-encoded: `Entries` holds the
-// dictionary in the storage of the output, decoded at the chunk's first read and reset with the
-// chunk. Only the rows `Selection` keeps, when given, are stored; the others hold zero.
+// Where ReadRows takes a chunk whose data pages are all dictionary-encoded: `Entries` holds a zero
+// and then the dictionary in the storage of the output, decoded at the chunk's first read and reset
+// with the chunk. Only the rows `Selection` keeps, when given, are stored; the others hold zero.
 struct TDictionaryRows {
     std::shared_ptr<arrow::Buffer>& Entries;
     arrow::MemoryPool* MemoryPool;
@@ -220,11 +213,11 @@ struct TDictionaryRows {
 
 // Stores the values of `levels` rows from the dictionary indices of the rows: the dense
 // indices of the `valuesRead` rows that are not NULL. A NULL row, or one the selection drops,
-// stores zero without a load from the dictionary, which may not fit in a cache.
+// takes the zero at entries[-1]: its own entry may not be in a cache.
 template <typename TStorage>
 void StoreIndexed(
     const TStorage* entries,
-    int32_t* indices,
+    const int32_t* indices,
     int64_t valuesRead,
     int64_t levels,
     const int16_t* defLevels,
@@ -232,25 +225,18 @@ void StoreIndexed(
     const uint8_t* selection,
     TStorage* target)
 {
-    auto store = [&](auto stored) {
+    if (valuesRead != levels) {
+        qdb_parquet_store_indexed(
+            entries, sizeof(TStorage), indices, defLevels, levels, maxDef, selection, target);
+    } else if (selection) {
         for (int64_t i = 0; i < levels; ++i) {
-            const bool keep = stored(i);
-            const TStorage value = entries[keep ? indices[i] : 0];
-            target[i] = keep ? value : TStorage{0};
+            target[i] = entries[indices[i] | -static_cast<int32_t>(selection[i] == 0)];
         }
-    };
-    if (valuesRead == levels) {
-        if (selection) {
-            store([&](int64_t i) { return selection[i] != 0; });
-        } else {
-            for (int64_t i = 0; i < levels; ++i) {
-                target[i] = entries[indices[i]];
-            }
+    } else {
+        for (int64_t i = 0; i < levels; ++i) {
+            target[i] = entries[indices[i]];
         }
-        return;
     }
-    SpreadDense(indices, indices, valuesRead, levels, defLevels, maxDef);
-    store([&](int64_t i) { return defLevels[i] == maxDef && (!selection || selection[i] != 0); });
 }
 
 // Reads `rows` values into `out`, decoding each raw value with `decode`; a NULL row stores zero.
@@ -290,13 +276,12 @@ void ReadRows(
         std::span<const TValue> entries;
         const int64_t levels = ReadIndices<TDType>(column, batch, defLevels, indices.data(), valuesRead, entries);
         if (!dictionary.Entries) {
-            // At least slot 0, which a NULL or dropped row loads before it stores zero.
-            const auto count = std::max<int64_t>(static_cast<int64_t>(entries.size()), 1);
+            const auto count = static_cast<int64_t>(entries.size()) + 1;
             dictionary.Entries = Allocate(count * static_cast<int64_t>(sizeof(TStorage)), dictionary.MemoryPool);
             auto* decoded = reinterpret_cast<TStorage*>(dictionary.Entries->mutable_data());
             decoded[0] = TStorage{0};
             for (size_t i = 0; i < entries.size(); ++i) {
-                decoded[i] = static_cast<TStorage>(decode(entries[i]));
+                decoded[i + 1] = static_cast<TStorage>(decode(entries[i]));
             }
         }
         return levels;
@@ -305,22 +290,19 @@ void ReadRows(
         [&](int64_t row, int64_t levels, int64_t valuesRead, const int16_t* defLevels) {
             TStorage* target = out + row;
             if (indexed) {
-                StoreIndexed(reinterpret_cast<const TStorage*>(dictionary.Entries->data()),
+                StoreIndexed(reinterpret_cast<const TStorage*>(dictionary.Entries->data()) + 1,
                     indices.data(), valuesRead, levels, defLevels, maxDef,
                     dictionary.Selection ? dictionary.Selection + row : nullptr, target);
                 return;
             }
-            const TValue* values = valuesAt(row);
-            if (valuesRead == levels) {
-                if constexpr (!direct) {
-                    for (int64_t i = 0; i < levels; ++i) {
-                        target[i] = static_cast<TStorage>(decode(values[i]));
-                    }
+            if constexpr (!direct) {
+                for (int64_t i = 0; i < valuesRead; ++i) {
+                    target[i] = static_cast<TStorage>(decode(chunk[i]));
                 }
-                return;
             }
-            // A direct read is spread in place.
-            SpreadDense(values, target, valuesRead, levels, defLevels, maxDef, decode);
+            if (valuesRead != levels) {
+                qdb_parquet_spread(target, sizeof(TStorage), valuesRead, defLevels, levels, maxDef);
+            }
         });
 }
 
@@ -886,11 +868,10 @@ TColumnRead TParquetColumnScan::ReadCodes(int64_t rows, arrow::MemoryPool* pool)
     };
     ReadChunks(rows, maxDef, reader, read, nulls,
         [&](int64_t row, int64_t levels, int64_t valuesRead, const int16_t* defLevels) {
-            if (valuesRead == levels) {
-                return;
+            if (valuesRead != levels) {
+                // A NULL row takes code 0.
+                qdb_parquet_spread(codes + row, sizeof(int32_t), valuesRead, defLevels, levels, maxDef);
             }
-            // A NULL row takes code 0.
-            SpreadDense(codes + row, codes + row, valuesRead, levels, defLevels, maxDef);
         });
     if (!parts.empty()) {
         seal(parts.back());

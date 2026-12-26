@@ -1,4 +1,5 @@
 (block
+  (use nulls)
   (use qumirdb)
   (use snappy)
 
@@ -1028,15 +1029,6 @@
       (field_assign plain Pos pos)
       (return 0)))
 
-  (fun pq_set_bit ((var bitmap <ptr u8>) (var at i64) (var value i64)) (attrs inline)
-    (block
-      (var byte = (>> at 3))
-      (var bit = (<< 1 (& at 7)))
-      (var old = (cast (index bitmap byte) i64))
-      (if (!= value 0)
-        (block (= bitmap [byte] (cast (| old bit) u8)))
-        (block (= bitmap [byte] (cast (& old (^ bit 255)) u8))))))
-
   (fun pq_get_bit ((var bitmap <ptr u8>) (var at i64)) -> i64 (attrs inline)
     (block
       (return (& (>> (cast (index bitmap (>> at 3)) i64) (& at 7)) 1))))
@@ -1093,21 +1085,6 @@
                     (field col TypeLength) (field col Width)))))
       (return -2)))
 
-  ;; Writes the validity bits of rows [row, row + n) and returns how many
-  ;; are valid.
-  (fun pq_write_mask ((var mask <ptr u8>) (var row i64) (var levels <ptr u32>)
-                      (var n i64) (var max_def u32)) -> i64
-    (block
-      (var valid = 0)
-      (var i = 0)
-      (while (< i n)
-        (block
-          (var present = (if (== (index levels i) max_def) 1 0))
-          (call pq_set_bit mask (+ row i) present)
-          (= valid (+ valid present))
-          (= i (+ i 1))))
-      (return valid)))
-
   ;; The valid values of rows [row, row + n) were decoded densely into the
   ;; first `valid` slots; move each to its row, back to front, and give
   ;; null rows a zero value or an empty string.
@@ -1115,47 +1092,13 @@
                   (var levels <ptr u32>) (var n i64) (var valid i64) (var max_def u32))
     (block
       (var kind = (field col Kind))
-      (var fixed = (|| (== kind 1) (== kind 4)))
       (var j = (- valid 1))
       (var i = (- n 1))
-      (if (&& fixed (== (field col Width) 4))
+      (if (|| (== kind 1) (== kind 4))
         (block
-          (var data = (cast (call pq_at (field out Data) (* row 4)) <ptr u32>))
-          (while (>= i 0)
-            (block
-              (if (== (index levels i) max_def)
-                (block
-                  (= data [i] (index data j))
-                  (= j (- j 1)))
-                (block (= data [i] (: 0 u32))))
-              (= i (- i 1))))
-          (return)))
-      (if (&& fixed (== (field col Width) 8))
-        (block
-          (var data = (cast (call pq_at (field out Data) (* row 8)) <ptr u64>))
-          (while (>= i 0)
-            (block
-              (if (== (index levels i) max_def)
-                (block
-                  (= data [i] (index data j))
-                  (= j (- j 1)))
-                (block (= data [i] (: 0 u64))))
-              (= i (- i 1))))
-          (return)))
-      (if (&& fixed (== (field col Width) 16))
-        (block
-          (var data = (cast (call pq_at (field out Data) (* row 16)) <ptr u64>))
-          (while (>= i 0)
-            (block
-              (if (== (index levels i) max_def)
-                (block
-                  (= data [(* i 2)] (index data (* j 2)))
-                  (= data [(+ (* i 2) 1)] (index data (+ (* j 2) 1)))
-                  (= j (- j 1)))
-                (block
-                  (= data [(* i 2)] (: 0 u64))
-                  (= data [(+ (* i 2) 1)] (: 0 u64))))
-              (= i (- i 1))))
+          (var width = (field col Width))
+          (var data = (call pq_at (field out Data) (* row width)))
+          (call pq_spread_fixed data width valid levels n max_def)
           (return)))
       (if (== kind 2)
         (block

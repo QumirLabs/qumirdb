@@ -1,5 +1,5 @@
-# The browser's Parquet reader: decode.oz, snappy.oz and the ZSTD decompressor
-# (decompress.c), a static module for wasm32 and wasm64 that each query
+# The browser's Parquet reader: decode.oz, nulls.oz, snappy.oz and the ZSTD
+# decompressor (decompress.c), a static module for wasm32 and wasm64 that each query
 # instantiates on its own memory. Kernel modules leave [256 KiB, 1 MiB) of that
 # memory unused (their stack is below 256 KiB, their data starts at 1 MiB, see
 # RunWasmLd in bin/plan_export.cpp); the reader's data and stack are linked
@@ -58,7 +58,7 @@ foreach(bits 32 64)
         list(APPEND objects ${object})
     endforeach()
 
-    # decode.oz uses snappy.oz, found next to it, and qumirdb.oz. Chrome has wasm
+    # decode.oz uses nulls.oz and snappy.oz, found next to it, and qumirdb.oz. Chrome has wasm
     # SIMD since version 91: 16-byte copies become v128 loads and stores.
     set(decoder ${CMAKE_CURRENT_BINARY_DIR}/wasm${bits}/decode.o)
     add_custom_command(
@@ -67,8 +67,8 @@ foreach(bits 32 64)
             --module-path ${CMAKE_SOURCE_DIR}/qdb/modules
             ${QDB_PQ_QUMIRC_EXPORTS}
             ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/decode.oz -o ${decoder}
-        DEPENDS qumirc ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/decode.oz ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/snappy.oz
-            ${CMAKE_SOURCE_DIR}/qdb/modules/qumirdb.oz
+        DEPENDS qumirc ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/decode.oz ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/nulls.oz
+            ${CMAKE_SOURCE_DIR}/qdb/kernel/parquet/snappy.oz ${CMAKE_SOURCE_DIR}/qdb/modules/qumirdb.oz
         COMMENT "Compiling qdb/kernel/parquet for wasm${bits}"
         VERBATIM)
 

@@ -1571,6 +1571,97 @@ TEST(IOTest, ScanFixedWidthPagesOfEveryLayout) {
     }
 }
 
+// The scan takes the NULL rows of a page in blocks, checked here against the rows one by one: pages
+// of 13 and 5003 rows and reads of odd sizes put a page at every bit of a validity byte, and runs of
+// 97 rows have no NULL, only NULLs, NULLs at either end, or mix them. Values of every width, from
+// dictionary and PLAIN pages, with and without a selection.
+TEST(IOTest, ScanNullRowsAtEveryOffset) {
+    constexpr int64_t rows = 20011;
+    const std::vector<std::shared_ptr<arrow::DataType>> types = {
+        arrow::int8(), arrow::int16(), arrow::int32(), arrow::int64(), arrow::decimal128(38, 0)};
+    auto isNull = [](int64_t row) {
+        const int64_t at = row % 97;
+        switch (row / 97 % 7) {
+            case 0: return false;
+            case 1: return true;
+            case 2: return at < 40;
+            case 3: return at >= 40;
+            case 4: return row % 2 == 0;
+            case 5: return row % 23 == 0;
+            default: return row % 23 != 0;
+        }
+    };
+    auto valueOf = [](int64_t row) {
+        return static_cast<__int128>(row * 7 % 100 - 50);
+    };
+    std::vector<uint8_t> selection;
+    for (int64_t row = 0; row < rows; ++row) {
+        selection.push_back(row % 3 == 0 ? 0 : 1 << row % 8);
+    }
+    arrow::FieldVector fields;
+    arrow::ArrayVector arrays;
+    for (const auto& type : types) {
+        auto values = arrow::AllocateBuffer(rows * type->byte_width()).ValueOrDie();
+        auto validity = arrow::AllocateBuffer(arrow::bit_util::BytesForBits(rows)).ValueOrDie();
+        for (int64_t row = 0; row < rows; ++row) {
+            const __int128 value = valueOf(row);
+            std::memcpy(values->mutable_data() + row * type->byte_width(), &value, static_cast<size_t>(type->byte_width()));
+            arrow::bit_util::SetBitTo(validity->mutable_data(), row, !isNull(row));
+        }
+        fields.push_back(arrow::field(type->ToString(), type));
+        arrays.push_back(arrow::MakeArray(arrow::ArrayData::Make(
+            type, rows, {std::shared_ptr<arrow::Buffer>(std::move(validity)), std::shared_ptr<arrow::Buffer>(std::move(values))})));
+    }
+    const std::string path = "/tmp/test_io_qdb_null_rows.parquet";
+    for (const bool dictionary : {true, false}) {
+        for (const int64_t pageRows : {13, 5003}) {
+            parquet::WriterProperties::Builder properties;
+            // A page is cut after every write of a batch.
+            properties.data_pagesize(1)->write_batch_size(pageRows);
+            if (!dictionary) {
+                properties.disable_dictionary();
+            }
+            auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+            ASSERT_TRUE(parquet::arrow::WriteTable(*arrow::Table::Make(arrow::schema(fields), arrays),
+                arrow::default_memory_pool(), output, 9001, properties.build()).ok());
+            ASSERT_TRUE(output->Close().ok());
+            auto file = parquet::ParquetFileReader::OpenFile(path);
+            for (size_t column = 0; column < types.size(); ++column) {
+                for (const bool selected : {false, true}) {
+                    const std::string label = types[column]->ToString() + (dictionary ? " dictionary" : " plain") +
+                        " pages of " + std::to_string(pageRows) + (selected ? " selected" : "");
+                    const auto width = static_cast<size_t>(types[column]->byte_width());
+                    TParquetColumnScan scan(*file, static_cast<int>(column), types[column], {0, 1, 2}, arrow::default_memory_pool());
+                    int64_t mismatches = 0;
+                    int64_t begin = 0;
+                    for (size_t read = 0; begin < rows; ++read) {
+                        constexpr int64_t sizes[] = {1, 7, 64, 100, 4099, 9000};
+                        const int64_t count = std::min(sizes[read % std::size(sizes)], rows - begin);
+                        const auto values = scan.Read(count, selected ? selection.data() + begin : nullptr).Values;
+                        ASSERT_EQ(values->length(), count) << label;
+                        int64_t nulls = 0;
+                        for (int64_t i = 0; i < count; ++i) {
+                            const int64_t row = begin + i;
+                            nulls += isNull(row);
+                            // A PLAIN page stores the rows the selection drops as well.
+                            const bool dropped = dictionary && selected && selection[row] == 0;
+                            const __int128 expected = isNull(row) || dropped ? 0 : valueOf(row);
+                            const bool same = values->IsNull(i) == isNull(row) &&
+                                std::memcmp(values->data()->buffers[1]->data() + i * width, &expected, width) == 0;
+                            if (!same && mismatches++ < 5) {
+                                ADD_FAILURE() << label << " row " << row;
+                            }
+                        }
+                        EXPECT_EQ(values->null_count(), nulls) << label;
+                        begin += count;
+                    }
+                    EXPECT_EQ(mismatches, 0) << label;
+                }
+            }
+        }
+    }
+}
+
 namespace {
 
 std::vector<parquet::ByteArray> ByteArrays(const std::vector<std::string>& values) {
