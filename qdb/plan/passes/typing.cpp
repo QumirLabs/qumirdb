@@ -82,7 +82,7 @@ TTypePtr UnifyUnionBase(NQumir::NAst::TTypeFactory& types, const TTypePtr& a, co
         return nullptr;
     }
     if (IsTemporalType(a) || IsTemporalType(b)) {
-        return TemporalTypesMatch(a, b) ? a : nullptr;
+        return CommonTemporalType(types, a, b);
     }
     if (a == b) {
         return a;
@@ -268,14 +268,16 @@ bool AnnotateSubtree(
     return typed && root->OutputColumns();
 }
 
-} // namespace
-
+// Whether `column` of `input` holds only an untyped NULL (`SELECT NULL AS x`), typed INTEGER
+// until a set operation or a join key gives it the type of the other side.
 bool IsNullColumn(const TOperatorPtr& input, const std::string& column) {
     TVisitedColumns visited;
     return VisitDefinitions(input, column, [](const TExprPtr& definition) {
         return definition && NKernel::IsNullOnly(definition);
     }, visited);
 }
+
+} // namespace
 
 NKernel::TAnnotationContext InputContext(const NKernel::TAnnotationContext& context, const TOperatorPtr& input) {
     auto result = context;
@@ -676,26 +678,6 @@ TTypePtr CommonKeyType(NQumir::NAst::TTypeFactory& types, const TTypePtr& left, 
     return MakeDecimalType(types, {integerDigits + scale, scale});
 }
 
-// Both sides of a DATE or TIMESTAMP key take the finer type: a DATE equals a TIMESTAMP
-// at that day's midnight UTC, and a DATE key of either width the wider DATE. nullptr when
-// the sides share a type or no common type exists (no DATE = INTEGER).
-TTypePtr CommonTemporalKeyType(NQumir::NAst::TTypeFactory& types, const TTypePtr& left, const TTypePtr& right) {
-    if (left == right) {
-        return nullptr;
-    }
-    const bool leftDate = IsDateType(left);
-    const bool rightDate = IsDateType(right);
-    if (leftDate && rightDate) {
-        const auto* leftDays = DateStorageType(left);
-        const auto* rightDays = DateStorageType(right);
-        return MakeDateType(types, leftDays->BitWidth() >= rightDays->BitWidth() ? leftDays->Width : rightDays->Width);
-    }
-    if ((leftDate || IsTimestampType(left)) && (rightDate || IsTimestampType(right))) {
-        return MakeTimestampType(types);
-    }
-    return nullptr;
-}
-
 // Key types without a common type, named as the query writes them: a computed key
 // column has an internal name.
 [[noreturn]] void ThrowIncomparableKeys(
@@ -746,7 +728,7 @@ void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root, size_
         const bool rightNull = IsNullColumn(join.Cast()->Right(), key.Right);
         const auto common = leftNull != rightNull ? (leftNull ? rightValue : leftValue)
             : IsTemporalType(leftValue) || IsTemporalType(rightValue)
-            ? CommonTemporalKeyType(types, leftValue, rightValue)
+            ? CommonTemporalType(types, leftValue, rightValue)
             : CommonKeyType(types, leftValue, rightValue);
         if (!common) {
             if (leftValue != rightValue) {
@@ -820,8 +802,8 @@ void CoerceQuotedLiteral(
     }
 }
 
-// A DATE compared with a TIMESTAMP is the TIMESTAMP of its midnight UTC: the DATE operands
-// of a comparison or an IN list with a TIMESTAMP operand are cast to TIMESTAMP.
+// A DATE beside a TIMESTAMP is the TIMESTAMP of its midnight UTC (CommonTemporalType): the
+// DATE operands of a comparison, an IN list, CASE or COALESCE with a TIMESTAMP operand are cast.
 void PromoteDates(
     NQumir::NAst::TTypeFactory& types,
     std::span<TExprPtr> operands,
@@ -913,6 +895,11 @@ void CoerceStringLiterals(
         }
         return;
     }
+    if (auto branch = TMaybeNode<TIfExpr>(expr)) {
+        PromoteDates(types, std::span(branch.Cast()->Branches).subspan(1, branch.Cast()->Else() ? 2 : 1), schema,
+            context);
+        return;
+    }
     auto call = TMaybeNode<TCallExpr>(expr);
     if (!call) {
         return;
@@ -924,6 +911,8 @@ void CoerceStringLiterals(
             CoerceQuotedLiteral(types, args[i], args[0], schema, context);
         }
         PromoteDates(types, args, schema, context);
+    } else if (callee && callee.Cast()->Name == "coalesce") {
+        PromoteDates(types, call.Cast()->Args(), schema, context);
     }
 }
 

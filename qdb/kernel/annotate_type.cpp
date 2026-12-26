@@ -737,12 +737,6 @@ bool IsFloat(const TTypePtr& t) {
     return static_cast<bool>(TMaybeType<TFloatType>(t));
 }
 
-// A number a DATE does not mix with: a plain integer, a float or a decimal.
-bool IsNumber(const TTypePtr& type) {
-    const TTypePtr value = UnwrapNamedValueType(type);
-    return (IsInt(value) && !IsTemporalType(value)) || IsFloat(value) || DecimalSpecOfValueType(value);
-}
-
 // A TIMESTAMP or an INTERVAL: microseconds, with operators of their own.
 bool IsMicros(const TTypePtr& type) {
     return IsTimestampType(type) || IsIntervalType(type);
@@ -1177,8 +1171,7 @@ TTypePtr UnifyBranchTypes(
     if (!a) return b ? UnwrapNullableType(b) : nullptr;
     if (!b) return UnwrapNullableType(a);
     TTypePtr va = UnwrapNullableType(a), vb = UnwrapNullableType(b);
-    if ((IsDateType(va) && IsNumber(vb)) || (IsNumber(va) && IsDateType(vb))
-        || ((IsMicros(va) || IsMicros(vb)) && va != vb)
+    if (((IsTemporalType(va) || IsTemporalType(vb)) && !CommonTemporalType(types, va, vb))
         || OperandClass(UnwrapNamedValueType(va)) != OperandClass(UnwrapNamedValueType(vb)))
     {
         const std::string message =
@@ -1213,8 +1206,8 @@ TTypePtr UnifyBranchTypes(
         }
         return MakeDecimalType(types, da ? *da : *db);
     }
-    if (IsTemporalType(va) && IsTemporalType(vb)) {
-        return va;
+    if (IsTemporalType(va)) {
+        return CommonTemporalType(types, va, vb);
     }
     if ((IsInt(va) || IsFloat(va)) && (IsInt(vb) || IsFloat(vb))) {
         if (IsReal(va) && AbsorbedByReal(types, context, eb, schema)) {
@@ -1287,7 +1280,7 @@ bool HoldsUntypedNull(const TAnnotationContext& context, const TExprPtr& e) {
 void CheckMicrosComparable(NQumir::NAst::TTypeFactory& types, const TAnnotationContext& context, TOperator op,
     const TExprPtr& le, const TExprPtr& re, const TTypePtr& vl, const TTypePtr& vr)
 {
-    if (vl == vr || (IsTimestampType(vl) && IsDateType(vr)) || (IsDateType(vl) && IsTimestampType(vr))) {
+    if (CommonTemporalType(types, vl, vr)) {
         return;
     }
     const bool quotedLeft = IsStringValue(vl);

@@ -1,1 +1,0 @@
-SELECT d AS t FROM stamps UNION ALL SELECT ts FROM stamps;

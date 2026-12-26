@@ -4151,24 +4151,6 @@ std::expected<TRelation, TError> BuildSetOp(
         if (!rightDistinct) {
             return rightDistinct;
         }
-        // As in UNION, a DATE, TIMESTAMP or INTERVAL column matches its own type only, not
-        // through the promotion of a join key; an untyped NULL takes the other side's type.
-        const auto& leftColumns = leftDistinct->Plan->OutputColumns()->Fields;
-        const auto& rightColumns = rightDistinct->Plan->OutputColumns()->Fields;
-        for (size_t i = 0; i < leftColumns.size() && i < rightColumns.size(); ++i) {
-            if (IsNullColumn(leftDistinct->Plan, leftColumns[i].first)
-                || IsNullColumn(rightDistinct->Plan, rightColumns[i].first))
-            {
-                continue;
-            }
-            const auto leftType = UnwrapNullableType(leftColumns[i].second);
-            const auto rightType = UnwrapNullableType(rightColumns[i].second);
-            if ((IsTemporalType(leftType) || IsTemporalType(rightType)) && !TemporalTypesMatch(leftType, rightType)) {
-                return std::unexpected(TError(opName + " column " + std::to_string(i) + ": types "
-                    + SqlTypeName(leftType) + " and " + SqlTypeName(rightType) + " cannot be matched; CAST one of them"));
-            }
-        }
-
         std::vector<std::pair<std::string, std::string>> keys;
         keys.reserve(leftNames->size());
         for (size_t i = 0; i < leftNames->size(); ++i) {

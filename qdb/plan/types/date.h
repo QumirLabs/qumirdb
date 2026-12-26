@@ -93,11 +93,11 @@ inline bool IsTemporalType(const NQumir::NAst::TTypePtr& type) {
     return TemporalStorageType(UnwrapNullableType(type)) != nullptr;
 }
 
-// Whether a column of type `a` and one of type `b`, at least one of them a DATE, TIMESTAMP or
-// INTERVAL, make one set-operation column: only of one type, a DATE of either width.
-inline bool TemporalTypesMatch(const NQumir::NAst::TTypePtr& a, const NQumir::NAst::TTypePtr& b) {
-    return a == b || (IsDateType(a) && IsDateType(b));
-}
+// The type that value types `a` and `b`, one of them a DATE, TIMESTAMP or INTERVAL, meet in
+// (comparisons, join keys, set operations, CASE, COALESCE): a DATE beside a TIMESTAMP is the
+// TIMESTAMP of its midnight UTC, two DATEs the wider one; null when there is none.
+NQumir::NAst::TTypePtr CommonTemporalType(
+    NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TTypePtr& a, const NQumir::NAst::TTypePtr& b);
 
 // Qumir's UnwrapNamedType that keeps a DATE, TIMESTAMP or INTERVAL, whose rules and output
 // are their own. A DictString is kept too: code that does not know dictionaries then fails

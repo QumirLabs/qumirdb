@@ -26,6 +26,7 @@
     "date_interval_constants.sql": {"order": "ordered"},
     "interval_negation.sql": {"order": "ordered"},
     "null_set_operations.sql": {"order": "ordered"},
+    "date_timestamp_promotion.sql": {"order": "ordered"},
     "error_offset.sql": {"expect_error": true},
     "error_date_only.sql": {"expect_error": true},
     "error_add_overflow.sql": {"expect_error": true},
@@ -43,13 +44,11 @@
     "error_interval_week.sql": {"expect_error": true},
     "error_ns_inexact.sql": {"expect_error": true},
     "error_sum.sql": {"expect_error": true},
-    "error_union_date.sql": {"expect_error": true},
     "error_epoch_integer.sql": {"expect_error": true},
     "error_interval_ubigint.sql": {"expect_error": true},
     "error_timestamp_s_ubigint.sql": {"expect_error": true},
     "error_limit_interval.sql": {"expect_error": true},
     "error_limit_date.sql": {"expect_error": true},
-    "error_intersect_date.sql": {"expect_error": true},
     "error_year_sign.sql": {"expect_error": true},
     "error_date_plus_column_interval.sql": {"expect_error": true}
   }
