@@ -6,7 +6,7 @@
 
 #include <qdb/scheduler/graph.h>
 #include <qdb/scheduler/instrumentation/task.h>
-#include <qdb/scheduler/lowering/pipeline_window.h>
+#include <qdb/scheduler/pipeline_window.h>
 #include <qdb/scheduler/slot.h>
 
 #include <algorithm>

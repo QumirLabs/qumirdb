@@ -109,6 +109,7 @@ add_library(qumirdb
     exec/plan_builder.cpp
     scheduler/connection.cpp
     scheduler/connections/local.cpp
+    scheduler/pipeline_window.cpp
     scheduler/port.cpp
     scheduler/tasks/cte_spool.cpp
     scheduler/tasks/hop.cpp
@@ -117,7 +118,6 @@ add_library(qumirdb
     scheduler/impl/executor.cpp
     scheduler/graph.cpp
     scheduler/spec/graph_spec.cpp
-    scheduler/lowering/pipeline_window.cpp
     scheduler/lowering/plan_lowerer.cpp
     scheduler/tasks/runtime_adapter.cpp
     scheduler/lowering/scan_split.cpp
