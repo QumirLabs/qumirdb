@@ -6,6 +6,7 @@
 #include <qdb/scheduler/graph.h>
 #include <qdb/scheduler/port.h>
 #include <qdb/scheduler/settings/settings.h>
+#include <qdb/scheduler/slot.h>
 #include <qdb/scheduler/utils/mpsc.h>
 #include <qdb/io/rowset_ops.h>
 
@@ -142,7 +143,8 @@ private:
 // packs them into chunks and keeps at most WindowBytes unconfirmed. A chunk
 // closes once it holds ChunkBytes, so its last row set may overshoot it; so
 // may the last row set the outbox takes. The peer's inbox holds WindowChunks
-// chunks, so that many may be unconfirmed too.
+// chunks, so that many may be unconfirmed too. A watermark counts as a chunk
+// of 0 bytes.
 struct TRemoteStreamLimits {
     size_t OutboxCapacity = TTransportSettings{}.OutboxRowSets;
     size_t OutboxBytes = TTransportSettings{}.OutboxBytes;
@@ -164,10 +166,11 @@ struct TRemoteStreamLimits {
     }
 };
 
-// Worker -> ComputeActor. The sink task writes into a bounded outbox; the actor
-// is its only consumer. The external id of the sink node is kept here so the
-// actor can wake the node with Graph.ExternalNode(Id). The actor numbers the
-// chunks it sends from 1.
+// Worker -> ComputeActor. The sink task writes row sets and watermarks into a
+// bounded outbox, in its input's order; the actor is its only consumer. The
+// external id of the sink node is kept here so the actor can wake the node with
+// Graph.ExternalNode(Id). The actor numbers the chunks and watermarks it sends
+// from 1.
 struct TRemoteSinkState {
     TRemoteSinkState(
         uint64_t id,
@@ -180,15 +183,18 @@ struct TRemoteSinkState {
 
     // TSinkCode::TWrite and TCteSinkCode::TWrite: OK or WAITING (the outbox is full).
     ETaskResult Write(const TRowSet& rowSet, uint32_t segment = 0);
+    // TSinkCode::TWriteWatermark: OK or WAITING (the outbox is full).
+    ETaskResult WriteWatermark(uint64_t time);
     // TSinkCode::TFinish
     ETaskResult Finish();
 
     // ComputeActor side. While the window is open, packs the queued row sets
     // into chunks and passes each to `send`; a chunk takes what is queued and
-    // never waits for more. Calls `finish` once after the last row of a
-    // finished sink. Queued stays set while the actor owns the state: from the
-    // queue pop until the outbox is empty, or parked on a closed window until
-    // Confirm resumes the drain.
+    // never waits for more. A queued watermark ends the chunk before it and
+    // goes to `send` alone, as a TWatermarkMessage. Calls `finish` once after
+    // the last item of a finished sink. Queued stays set while the actor owns
+    // the state: from the queue pop until the outbox is empty, or parked on a
+    // closed window until Confirm resumes the drain.
     template <class TSend, class TSendFinish>
     void Drain(TSend&& send, TSendFinish&& finish) {
         for (;;) {
@@ -245,9 +251,9 @@ struct TRemoteSinkState {
     std::span<const TValueLayout> Descriptor;
     TActorNotificationChannel& ActorChannel;
     const TRemoteStreamLimits Limits;
-    // A row set and its bytes, counted once by the worker.
+    // A row set and its bytes, counted once by the worker, or a watermark of 0 bytes.
     struct TQueued {
-        TRowSet RowSet{};
+        TSlot Item{};
         uint64_t Bytes = 0;
         uint32_t Segment = 0;
     };
@@ -257,8 +263,8 @@ struct TRemoteSinkState {
     std::atomic<bool> Flush = false;
     std::atomic<bool> Queued = false;
     std::atomic<bool> InputFinished = false;
-    uint64_t Written = 0; // worker only until InputFinished: rows pushed into the outbox
-    // Actor only: row sets taken from the outbox, the last sent and the last
+    uint64_t Written = 0; // worker only until InputFinished: items pushed into the outbox
+    // Actor only: items taken from the outbox, the last sent and the last
     // confirmed Seq, and the bytes of each unconfirmed chunk.
     uint64_t Popped = 0;
     uint64_t Sent = 0;
@@ -281,7 +287,8 @@ private:
         return InFlightBytes < Limits.WindowBytes && Sent - Confirmed < Limits.WindowChunks;
     }
 
-    // Packs queued row sets up to ChunkBytes into the next chunk; false if none is queued.
+    // Packs queued row sets up to ChunkBytes into the next chunk, or sends the
+    // watermark at the head alone; false if nothing is queued.
     template <class TSend>
     bool SendQueued(TSend& send) {
         if (Limits.FullChunks && QueuedBytes.load() < FullChunkBytes() && !InputFinished.load()
@@ -293,12 +300,24 @@ private:
         std::vector<uint32_t> segments;
         uint64_t bytes = 0;
         TQueued queued;
-        while (bytes < Limits.ChunkBytes && Outbox.TryPop(queued)) {
+        while (bytes < Limits.ChunkBytes) {
+            // A watermark never joins a chunk: the row sets before it go first.
+            const auto* next = Outbox.Front();
+            if (!next || (next->Item.IsWatermark() && !rowSets.empty())) {
+                break;
+            }
+            Outbox.TryPop(queued);
+            ++Popped;
+            if (queued.Item.IsWatermark()) {
+                InFlight.push_back(0);
+                send(NRemote::TWatermarkMessage{
+                    .DstTaskId = DstTaskId, .Seq = ++Sent, .Time = queued.Item.Watermark.Time});
+                return true;
+            }
             QueuedBytes.fetch_sub(queued.Bytes);
-            rowSets.push_back(queued.RowSet);
+            rowSets.push_back(queued.Item.RowSet);
             segments.push_back(queued.Segment);
             bytes += queued.Bytes;
-            ++Popped;
         }
         if (rowSets.empty()) {
             return false;
@@ -309,27 +328,31 @@ private:
         return true;
     }
 
-    void SendChunk(NNet::NActors::TActorContext::TPtr& ctx, NRemote::TDataChunk&& chunk);
+    void Send(NNet::NActors::TActorContext::TPtr& ctx, NRemote::TDataChunk&& chunk);
+    void Send(NNet::NActors::TActorContext::TPtr& ctx, const NRemote::TWatermarkMessage& watermark);
     void SendFinish(NNet::NActors::TActorContext::TPtr& ctx);
 };
 
-// ComputeActor -> worker. The actor pushes received chunks into a bounded
-// inbox and then wakes the source node with Graph.ExternalNode(Id). A chunk is
-// applied once Next takes it from the inbox; the worker then wakes the actor,
-// which confirms the last applied Seq to the peer sink (PeerActor, PeerTaskId).
+// ComputeActor -> worker. The actor pushes received chunks and watermarks into
+// a bounded inbox and then wakes the source node with Graph.ExternalNode(Id).
+// An item is applied once Next takes it from the inbox; the worker then wakes
+// the actor, which confirms the last applied Seq to the peer sink (PeerActor,
+// PeerTaskId).
 struct TRemoteSourceState {
+    // A CTE stream (`cte`) takes no watermark.
     TRemoteSourceState(
         uint64_t id,
         NNet::NActors::TActorId peerActor,
         uint64_t peerTaskId,
         TActorNotificationChannel& actorChannel,
-        size_t inboxCapacity = TRemoteStreamLimits{}.WindowChunks);
+        size_t inboxCapacity = TRemoteStreamLimits{}.WindowChunks,
+        bool cte = false);
 
-    // ComputeActor side. False if the chunk's Seq is not the next one or the
-    // inbox is full; the chunk is then left untouched. The peer keeps at most
-    // its window of chunks unconfirmed, so an inbox that holds the window never
+    // ComputeActor side. False if the item's Seq is not the next one or the
+    // inbox is full; the item is then left untouched. The peer keeps at most
+    // its window of items unconfirmed, so an inbox that holds the window never
     // fills up.
-    bool Push(NRemote::TDataChunk&& chunk);
+    bool Push(NRemote::TStreamItem&& item);
     void Finish();
 
     // ComputeActor side, on a wake: the last applied Seq if it moved since the
@@ -337,28 +360,35 @@ struct TRemoteSourceState {
     uint64_t TakeApplied();
     void SendConfirm(NNet::NActors::TActorContext::TPtr& ctx);
 
-    // TSourceCode::TNext and TCteSourceCode::TNext.
+    // TSourceCode::TNext and TCteSourceCode::TNext. A watermark that rises ends the
+    // run with WAITING: TSourceTask then pushes Watermark() in its place and answers
+    // OK. A CTE stream throws on a watermark (std::logic_error).
     ETaskResult Next(TRowSet& rowSet, uint32_t& segment);
+    // TSourceCode::TGetWatermark: the last watermark Next took.
+    uint64_t Watermark() const;
 
     const uint64_t Id;
     NNet::NActors::TActorId PeerActor;
     uint64_t PeerTaskId;
     TActorNotificationChannel& ActorChannel;
     // The chunks release the rows they still hold.
-    TMPSCQueue<NRemote::TDataChunk> Inbox;
+    TMPSCQueue<NRemote::TStreamItem> Inbox;
     std::atomic<bool> Finished = false;
-    std::atomic<uint64_t> Applied = 0; // worker: the Seq of the last chunk taken from the inbox
+    std::atomic<uint64_t> Applied = 0; // worker: the Seq of the last item taken from the inbox
     std::atomic<bool> Queued = false;
     // Actor only: the last received and the last confirmed Seq.
     uint64_t Received = 0;
     uint64_t Confirmed = 0;
 
 private:
-    bool Pop(TRowSet& rowSet, uint32_t& segment);
+    // OK with a row set, WATERMARK after a watermark that rose, else NO_DATA.
+    EFetchResult Pop(TRowSet& rowSet, uint32_t& segment);
 
-    // Worker only: the chunk being handed out and its next row set.
+    const bool Cte;
+    // Worker only: the chunk being handed out, its next row set and the last watermark.
     NRemote::TDataChunk Current;
     size_t CurrentPos = 0;
+    uint64_t LastWatermark = 0;
 };
 
 // Worker -> ComputeActor: a runtime filter sink task hands its partial over

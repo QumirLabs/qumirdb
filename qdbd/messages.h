@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace NQdb {
@@ -64,7 +65,7 @@ struct TDataChunk {
     // A received chunk's row sets point into its payload only if the payload is 16-byte aligned.
     static constexpr size_t PayloadAlignment = 16;
     uint64_t DstTaskId = 0;
-    // Numbers the chunks of one DstTaskId from 1; TDataConfirm acknowledges them.
+    // Numbers the chunks and watermarks of one DstTaskId from 1; TDataConfirm acknowledges them.
     uint64_t Seq = 0;
     // Each held while RefCount > 0; a view with RefCount 0 is never released.
     std::vector<TRowSet> RowSets;
@@ -136,6 +137,19 @@ private:
         RowSets.clear();
     }
 };
+
+// An event-time watermark of a sink's input lane (NScheduler::TWatermark). It takes the next
+// Seq of its DstTaskId, between the chunks it came between, so the gap check and TDataConfirm
+// treat it as a chunk of 0 bytes.
+struct TWatermarkMessage {
+    static constexpr NNet::NActors::TMessageId MessageId = 208;
+    uint64_t DstTaskId = 0;
+    uint64_t Seq = 0;
+    uint64_t Time = 0;
+};
+
+// What a sink sends its source, in Seq order.
+using TStreamItem = std::variant<TDataChunk, TWatermarkMessage>;
 
 // The receiving RemoteSource is selected by DstTaskId and finishes its own output lane.
 struct TFinish {
@@ -313,6 +327,7 @@ inline void RegisterMessages(TMessagesFactory& factory) {
     factory.template RegisterSerializer<TSpawnComputeActor>();
     factory.template RegisterSerializer<TSpawnComputeActorResponse>();
     factory.template RegisterSerializer<TDataChunk>();
+    factory.template RegisterSerializer<TWatermarkMessage>();
     factory.template RegisterSerializer<TFinish>();
     factory.template RegisterSerializer<TDataConfirm>();
     factory.template RegisterSerializer<TFilterPartial>();

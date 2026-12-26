@@ -64,6 +64,12 @@ public:
         return true;
     }
 
+    // The value TryPop takes next, or null; consumer only.
+    const T* Front() const {
+        const auto& cell = Buffer_[ReadPos_ % Capacity_];
+        return cell.Ready.load(std::memory_order_acquire) ? &*cell.Value : nullptr;
+    }
+
 private:
     struct TCell {
         std::atomic<bool> Ready = false;

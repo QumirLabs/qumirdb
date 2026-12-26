@@ -1218,8 +1218,8 @@ TSinkTask::TSinkTask(
 {}
 
 TSinkTask::~TSinkTask() {
-    if (HasPending_) {
-        Release(&Pending_);
+    if (HasPending_ && !Pending_.IsWatermark()) {
+        Release(&Pending_.RowSet);
     }
 }
 
@@ -1237,22 +1237,35 @@ const IConnection* TSinkTask::InputConnection() const {
     return Input_.Connection;
 }
 
+ETaskResult TSinkTask::Write(TSlot& item) {
+    if (item.IsWatermark()) {
+        return Code_->WriteWatermark(State_.get(), item.Watermark.Time);
+    }
+    const auto result = Code_->Write(State_.get(), item.RowSet);
+    if (result != ETaskResult::WAITING) {
+        Release(&item.RowSet);
+    }
+    return result;
+}
+
 ETaskResult TSinkTask::Execute() {
     if (Finished_) {
         return ETaskResult::FINISHED;
     }
 
     if (HasPending_) {
-        if (Code_->Write(State_.get(), Pending_) == ETaskResult::WAITING) {
+        if (Write(Pending_) == ETaskResult::WAITING) {
             return ETaskResult::WAITING;
         }
         HasPending_ = false;
-        Release(&Pending_);
         return ETaskResult::OK;
     }
 
-    TRowSet rowSet{};
-    auto fetch = InputFinished_ ? EFetchResult::FINISHED : Input_.Fetch(rowSet);
+    TSlot item{};
+    uint64_t watermark = 0;
+    auto fetch = InputFinished_ ? EFetchResult::FINISHED
+        : Code_->WriteWatermark ? Input_.Fetch(item.RowSet, watermark)
+        : Input_.Fetch(item.RowSet);
     if (fetch == EFetchResult::NO_DATA) {
         return ETaskResult::NEED_DATA;
     }
@@ -1264,13 +1277,15 @@ ETaskResult TSinkTask::Execute() {
         Finished_ = true;
         return ETaskResult::FINISHED;
     }
+    if (fetch == EFetchResult::WATERMARK) {
+        item = TSlot{.Watermark = {.Time = watermark}};
+    }
 
-    if (Code_->Write(State_.get(), rowSet) == ETaskResult::WAITING) {
-        Pending_ = rowSet;
+    if (Write(item) == ETaskResult::WAITING) {
+        Pending_ = item;
         HasPending_ = true;
         return ETaskResult::WAITING;
     }
-    Release(&rowSet);
     return ETaskResult::OK;
 }
 
