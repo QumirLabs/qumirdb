@@ -3640,10 +3640,10 @@ uint64_t WideKeyOf(const TRowSet& rowSet, int64_t row) {
 
 // Dense, sparse and empty batches, with and without nulls, in both orders (so
 // a mask can start after rows without nulls), and row and byte targets small
-// enough to emit and reopen outputs mid-stream: every value of every layout
-// arrives unchanged and in order in the partition of its key, and a copied null
-// has a zero value. A many-to-one shuffle forwards a dense batch that fills an
-// output alone.
+// enough to emit and reopen outputs mid-stream, also with batches of more rows
+// than a portion has: every value of every layout arrives unchanged and in order
+// in the partition of its key, and a copied null has a zero value. A many-to-one
+// shuffle forwards a dense batch that fills an output alone.
 TEST(SchedulerRuntimeAdapter, HashShuffleCopiesEveryValueLayout) {
     const std::vector<std::pair<EWideSelection, bool>> batches = {
         {EWideSelection::Dense, true}, {EWideSelection::Sparse, true},
@@ -3653,10 +3653,11 @@ TEST(SchedulerRuntimeAdapter, HashShuffleCopiesEveryValueLayout) {
     struct TTargets {
         size_t Rows;
         size_t Bytes;
+        int64_t BatchRows = 300;
     };
     auto check = [&](TTargets targets, bool reversed, size_t partitions) {
         SCOPED_TRACE(testing::Message() << "rows " << targets.Rows << " bytes " << targets.Bytes
-            << " reversed " << reversed << " partitions " << partitions);
+            << " batch rows " << targets.BatchRows << " reversed " << reversed << " partitions " << partitions);
         std::atomic<int> destroyed = 0;
         TOneToOneConnection input(batches.size());
         TShuffleOutputs output(1024, partitions);
@@ -3665,7 +3666,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleCopiesEveryValueLayout) {
         std::vector<const TColumn*> inputColumns;
         for (size_t n = 0; n < batches.size(); ++n) {
             const size_t i = reversed ? batches.size() - 1 - n : n;
-            auto rowSet = MakeWideBatch(300, 1000 + i, batches[i].second, batches[i].first, &destroyed);
+            auto rowSet = MakeWideBatch(targets.BatchRows, 1000 + i, batches[i].second, batches[i].first, &destroyed);
             for (int64_t row = 0; row < rowSet.RowCount; ++row) {
                 if (rowSet.Selection && rowSet.Selection[row] == 0) {
                     continue;
@@ -3739,7 +3740,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleCopiesEveryValueLayout) {
         EXPECT_GE(emitted, partitions);
         EXPECT_EQ(destroyed.load(), static_cast<int>(batches.size()));
     };
-    for (const auto targets : {TTargets{4096, 0}, TTargets{7, 0}, TTargets{64, 1000}}) {
+    for (const auto targets : {TTargets{4096, 0}, TTargets{7, 0}, TTargets{64, 1000}, TTargets{1000, 0, 20000}}) {
         for (bool reversed : {false, true}) {
             for (size_t partitions : {1, 2, 16, 18, 32}) {
                 check(targets, reversed, partitions);

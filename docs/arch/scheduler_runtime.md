@@ -224,6 +224,16 @@ The shuffle sends each row to the output of partition `hash mod partitions`
 and emits an output rowset when it reaches the configured row or byte
 threshold, and at EOF. Pending output is drained before reading another input,
 so backpressure does not grow the buffered set.
+
+Each output copies its rows column by column, so all outputs read the same
+columns in turn. A scan batch of 256K rows is larger than the L2 cache, and every
+output would load it again. The shuffle therefore routes and copies a batch in
+portions: a portion has the rows that fit in half the L2 cache of a core, and
+the other half is left to the output rowsets. Where a selection leaves only a few
+rows per output, a portion takes in more of the batch, up to all of it, because
+a copy of a few rows costs more than the cache misses it saves. Portions keep the
+order of the rows in each output.
+
 Aggregate tasks own separate hash table state; compiled aggregate kernels are
 shared.
 

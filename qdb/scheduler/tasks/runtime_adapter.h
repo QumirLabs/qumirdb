@@ -609,14 +609,15 @@ private:
     bool BatchingEnabled() const;
     bool ManyToOne() const;
     void Prepare();
-    // Calls fn(row, output) for each selected row, in row order.
+    // Calls fn(row, output) for each selected row of [begin, end), in row order.
     template <typename TFn>
-    void RouteRows(const TRowSet& input, std::span<const uint64_t> hashes, TFn&& fn);
+    void RouteRows(const TRowSet& input, const uint64_t* hashes, size_t begin, size_t end, TFn&& fn);
     std::shared_ptr<uint64_t> ComputeHashes(const std::shared_ptr<TRowSet>& input);
     void Scatter(TRowSet& rowSet);
     void ScatterCopies(const std::shared_ptr<TRowSet>& input);
     void ScatterViews(const std::shared_ptr<TRowSet>& input);
     void ForwardInput(const std::shared_ptr<TRowSet>& input);
+    void GatherRows(const TRowSet& input, const uint64_t* hashes);
     void ReserveOutput(size_t dst, size_t rows, bool hashed);
     void AppendRows(size_t dst, const TRowSet& input, std::span<const int32_t> rows,
         const uint64_t* hashes);
@@ -636,7 +637,7 @@ private:
     std::vector<TOpenOutput> Open_;
     size_t FixedRowBytes_ = 1;
     size_t RowsPerOutput_ = 1;
-    // Per-batch scratch: the selected rows of each output, computed hashes.
+    // Scratch: the routed rows of each output, not gathered yet; computed hashes.
     std::vector<std::vector<int32_t>> Rows_;
     std::vector<uint64_t> Hashes_;
     std::vector<TPendingOutput> Pending_;
