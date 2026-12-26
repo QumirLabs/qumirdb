@@ -159,7 +159,7 @@
   (fun qdb_row_errors_begin () -> i64 (attrs extern) (block))
   (fun qdb_row_errors_end ((var saved i64)) -> i64 (attrs extern) (block))
 
-  ;; The statuses of a stage kernel's execute (EKernelStatus, qdb/kernel/generated.h).
+  ;; The statuses of a stage kernel's execute (EKernelStatus, qdb/kernel/abi.h).
   (fun qdb_kernel_need_input ((var port i64)) -> i64 (block (return port)))
   (fun qdb_kernel_prefer_input ((var port i64)) -> i64 (block (return (- -4 port))))
   (fun qdb_kernel_has_output () -> i64 (block (return -2)))
@@ -167,7 +167,7 @@
   (fun qdb_kernel_error () -> i64 (block (return -1)))
   ;; The port of the call without input that asks for the next output (KernelNoInput).
   (fun qdb_kernel_no_input () -> i64 (block (return -1)))
-  ;; The answers of a stage kernel's flush (EKernelFlush, qdb/kernel/generated.h).
+  ;; The answers of a stage kernel's flush (EKernelFlush, qdb/kernel/abi.h).
   (fun qdb_kernel_flush_output () -> i64 (block (return 0)))
   (fun qdb_kernel_flush_passed () -> i64 (block (return 1)))
   (fun qdb_kernel_flush_taken () -> i64 (block (return 2)))

@@ -6,6 +6,7 @@
 #include <qdb/exec/planner_helpers.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/io/io.h>
+#include <qdb/kernel/abi.h>
 #include <qdb/plan/build.h>
 #include <qdb/plan/internal_names.h>
 #include <qdb/plan/pipeline.h>

@@ -23,7 +23,7 @@ batches and calls the kernel.
 ## The stage kernel
 
 A stage kernel has two entries ([#298](https://github.com/QumirLabs/qumirdb/issues/298),
-`qdb/kernel/generated.h`):
+`qdb/kernel/abi.h`):
 
 - `create(params) -> state`. The params hold the query's regular expressions, the
   string arena of the task (none in the browser) and the words of the stage:
