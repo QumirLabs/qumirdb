@@ -2513,7 +2513,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
     std::vector<TExprPtr> update;
     if (rows) {
         update.push_back(NOz::If(call("agr_active", {ident("ht")}), block({
-            NOz::Return(call("agg_rows_update", {ident("ht"), ident("batch"), numI64(0)})),
+            NOz::Return(call("agg_rows_update", {ident("ht"), ident("batch"), ident("arg")})),
         })));
     }
     for (auto& stmt : row.Prologue()) {
@@ -2525,8 +2525,9 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
     update.push_back(assign("is_new", numI64(0)));
     update.push_back(var("stored_witness", key.StoredType));
     update.push_back(assign("stored_witness", ZeroValueExpr(types, key.StoredType)));
+    // Op 1 folds the rows from arg on: the windowed aggregate folds a run of a batch at a time.
     update.push_back(var("i", i64Type));
-    update.push_back(assign("i", numI64(0)));
+    update.push_back(assign("i", ident("arg")));
 
     // Scalar states live at the probe slot; string reducers retain their dense
     // ownership buffers. This policy must match aggregate finalization.

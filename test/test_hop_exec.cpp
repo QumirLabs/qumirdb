@@ -1,28 +1,40 @@
 #include <gtest/gtest.h>
+#include "expected_result.h"
 #include "kernel_heap_fixture.h"
+#include "stage_kernel_test_util.h"
 #include "test_types.h"
 #include "test_util.h"
+#include "test_worker_pool.h"
 
 #include <qdb/kernel/compiler.h>
+#include <qdb/kernel/spec.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
+#include <qdb/scheduler/channel.h>
 #include <qdb/scheduler/connections/local.h>
+#include <qdb/scheduler/graph.h>
+#include <qdb/scheduler/impl/threaded_scheduler.h>
 #include <qdb/scheduler/tasks/hop.h>
+#include <qdb/scheduler/tasks/runtime_adapter.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -1071,6 +1083,136 @@ TEST_F(HopExec, IgnoresTheDictionaryOfAPlainColumn) {
     auto window = harness.Fetch();
     ASSERT_TRUE(window);
     Release(&*window);
+}
+
+namespace {
+
+// A stream of HOP input: each call hands out a batch of rows at `Times`, or waits when it
+// has none, and then vouches for the times below `Watermark`. After the last call it waits
+// until released, then ends.
+struct TTimedCall {
+    std::vector<int64_t> Times;
+    uint64_t Watermark = 0;
+};
+
+struct TTimedStream {
+    std::vector<TTimedCall> Calls;
+    size_t Next = 0;
+    int64_t NextId = 1;
+    uint64_t Watermark = 0;
+    std::atomic<bool> Released = false;
+};
+
+// What the windowed aggregate emitted: per window its start, count(*) and sum(id).
+struct TCollectedWindows {
+    std::mutex Lock;
+    std::vector<std::tuple<uint64_t, int64_t, int64_t>> Windows;
+};
+
+} // namespace
+
+// HOP and the windowed final aggregate on the threaded scheduler, over a stream that reports
+// event time. HOP turns the source's W into W', the start of the first window that holds W, and
+// the aggregate emits exactly the windows that start before W' while the source waits; the
+// end of the stream emits the rest. Sliding windows, slide 10 and size 30, on a grid shifted by 5.
+TEST_F(HopExec, WindowedAggregateClosesTheWindowsBeforeTheHopBound) {
+    // Ids 1-3 at 5, 12, 17 with W 17, ids 4-6 at 26, 34, 38 with W 38, then a wait with W 45.
+    // W' is 5 (nothing closes), 15 (window 5 closes) and 25 (window 15 closes; window 25 holds
+    // the time 45, so it stays open).
+    auto stream = std::make_shared<TTimedStream>();
+    stream->Calls = {{{5, 12, 17}, 17}, {{26, 34, 38}, 38}, {{}, 45}};
+    auto sourceCode = std::make_shared<TSourceCode>([](void* raw, TRowSet& rowSet) {
+        auto& timed = *static_cast<TTimedStream*>(raw);
+        if (timed.Next == timed.Calls.size()) {
+            return timed.Released.load(std::memory_order_acquire) ? ETaskResult::FINISHED : ETaskResult::WAITING;
+        }
+        const auto& call = timed.Calls[timed.Next++];
+        timed.Watermark = call.Watermark;
+        if (call.Times.empty()) {
+            return ETaskResult::WAITING;
+        }
+        rowSet = MakeBatch(RowsAt(call.Times, timed.NextId), {});
+        timed.NextId += static_cast<int64_t>(call.Times.size());
+        return ETaskResult::OK;
+    });
+    sourceCode->Watermark = [](void* raw) {
+        return static_cast<TTimedStream*>(raw)->Watermark;
+    };
+
+    // count(*) and sum(id) by the window start, the HOP column after the input columns.
+    auto& types = TestTypes();
+    auto fields = RowType(TimeI64).Fields;
+    fields.emplace_back("window_start", types.MakeInteger());
+    const auto& input = *types.MakeStruct(std::move(fields));
+    const auto spec = NKernel::BuildAggregateKernelSpec(types, TestAnnotation(), input, {"window_start"}, {
+        {.Name = "n", .Func = "count"},
+        {.Name = "s", .Func = "sum", .Arg = NQumir::MakeIntrusive<NQumir::NAst::TIdentExpr>(NQumir::TLocation{}, "id")},
+    });
+    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    const auto kernel = NTest::CompileAggregateKernel(compiler, spec, EPipelineSinkKind::WindowedAggregate);
+    auto code = std::make_shared<TKernelCode>(TKernelCode{
+        .Slot = kernel.Slot,
+        .Words = NTest::AggregateWords(kernel, {}, FallbackPipelineWindowRows,
+            TAggregateWindow{.Column = WindowStartColumn, .Width = 8}),
+    });
+    auto collected = std::make_shared<TCollectedWindows>();
+    // Its plain fetch fails on a watermark: the bound stops at the aggregate.
+    auto sinkCode = std::make_shared<TSinkCode>([](void* raw, const TRowSet& rows) {
+        auto& windows = *static_cast<TCollectedWindows*>(raw);
+        std::lock_guard lock(windows.Lock);
+        for (int64_t row = 0; row < rows.RowCount; ++row) {
+            windows.Windows.emplace_back(
+                reinterpret_cast<const uint64_t*>(rows.Columns[0].Data)[row],
+                reinterpret_cast<const int64_t*>(rows.Columns[1].Data)[row],
+                reinterpret_cast<const int64_t*>(rows.Columns[2].Data)[row]);
+        }
+        return ETaskResult::OK;
+    });
+
+    TTaskGraph graph;
+    auto sourceToHop = std::make_unique<TOneToOneConnection>(1);
+    auto hopToAggregate = std::make_unique<TOneToOneConnection>(1);
+    auto aggregateToSink = std::make_unique<TOneToOneConnection>(1);
+    auto& source = graph.AddOwnedNode(std::make_unique<TSourceTask>(
+        sourceCode, stream, TOutputPort{.Connection = sourceToHop.get()}));
+    auto& hop = graph.AddOwnedNode(std::make_unique<THopTask>(HopCode(TimeI64, 10, 30, 5),
+        TInputPort{.Connection = sourceToHop.get()}, TOutputPort{.Connection = hopToAggregate.get()}));
+    auto& aggregate = graph.AddOwnedNode(std::make_unique<TKernelTask>(code,
+        std::vector{TInputPort{.Connection = hopToAggregate.get()}},
+        TOutputPort{.Connection = aggregateToSink.get()}));
+    auto& sink = graph.AddOwnedNode(std::make_unique<TSinkTask>(
+        sinkCode, collected, TInputPort{.Connection = aggregateToSink.get()}));
+    graph.AddOwnedEdge(source, hop, std::move(sourceToHop));
+    graph.AddOwnedEdge(hop, aggregate, std::move(hopToAggregate));
+    graph.AddOwnedEdge(aggregate, sink, std::move(aggregateToSink));
+
+    TThreadedScheduler scheduler(Unwrap(graph.Seal()), TestWorkerPool(), 2);
+    TSchedulerChannel channel(scheduler);
+    using TWindows = std::vector<std::tuple<uint64_t, int64_t, int64_t>>;
+    TWindows whileWaiting;
+    std::thread waker([&] {
+        const auto count = [&] {
+            std::lock_guard lock(collected->Lock);
+            return collected->Windows.size();
+        };
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (count() < 2 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        // Room for a window that the bound leaves open to come out by mistake.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        {
+            std::lock_guard lock(collected->Lock);
+            whileWaiting = collected->Windows;
+        }
+        stream->Released.store(true, std::memory_order_release);
+        channel.Notify(&source);
+    });
+    const auto run = scheduler.Run();
+    waker.join();
+    ASSERT_TRUE(Succeeded(run));
+    EXPECT_EQ(whileWaiting, (TWindows{{5, 5, 15}, {15, 4, 18}}));
+    EXPECT_EQ(collected->Windows, (TWindows{{5, 5, 15}, {15, 4, 18}, {25, 3, 15}, {35, 1, 6}}));
 }
 
 int main(int argc, char** argv) {

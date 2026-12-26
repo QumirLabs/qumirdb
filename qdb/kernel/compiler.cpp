@@ -296,7 +296,9 @@ constexpr const char* CacheSchemaVersion = "v1";
 // TRowSet starts with ColumnCount and RowCount, then Columns.
 // Stage kernels gain entry 2, <op>_flush, which takes a watermark (EKernelFlush), and the window
 // range entries move to 3-5; qdb_partial_aggregate_flush becomes qdb_partial_aggregate_emit.
-constexpr const char* KernelLibVersion = "114";
+// Op 1 of aggregate_dispatch folds the rows from its arg on; state/aggregate.oz gains the windowed
+// final aggregate (qdb_windowed_aggregate_*), whose flush takes a watermark.
+constexpr const char* KernelLibVersion = "115";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -2339,7 +2341,8 @@ TPipelineKernel TKernelCompiler::CompilePipeline(
         programs.push_back(stepProgram(step.Kind, *step.Spec));
     }
     const bool partial = sink && sink->Kind == EPipelineSinkKind::PartialAggregate;
-    const std::string sinkOp = partial ? "partial_aggregate" : "aggregate";
+    const bool windowed = sink && sink->Kind == EPipelineSinkKind::WindowedAggregate;
+    const std::string sinkOp = partial ? "partial_aggregate" : windowed ? "windowed_aggregate" : "aggregate";
     std::optional<TAggregateKernelMeta> table;
     if (sink) {
         auto program = BuildAggregateProgram(*sink->Spec, sinkOp);
@@ -2387,7 +2390,7 @@ TPipelineKernel TKernelCompiler::CompilePipeline(
         AppendKernelLibrary(*Annotation_.Modules, stmts, "state", "aggregate.oz", "CompilePipeline", true);
         const auto& tableEntries = fused.UniqueEntrypoints[steps.size()];
         AppendStageEntries(types, stmts, sinkOp, {FunctionSlot(tableEntries[0]), FunctionSlot(tableEntries[1])},
-            /*watermarks=*/false);
+            /*watermarks=*/windowed);
         auto passing = NKernel::NOz::NullPtr(
             types, Ptr(types, types.MakeFunction({ptrU8}, types.Make<TBoolType>())));
         if (partial) {

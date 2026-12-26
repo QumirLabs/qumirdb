@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -95,9 +96,12 @@ struct TAggregateKernel : TAggregateKernelMeta {
     std::vector<int64_t> InputLayouts;
 };
 
-inline TAggregateKernel CompileAggregateKernel(TKernelCompiler& compiler, const NKernel::TOperatorKernelSpec& spec)
+inline TAggregateKernel CompileAggregateKernel(
+    TKernelCompiler& compiler,
+    const NKernel::TOperatorKernelSpec& spec,
+    EPipelineSinkKind kind = EPipelineSinkKind::Aggregate)
 {
-    const TPipelineSinkSpec sink{.Kind = EPipelineSinkKind::Aggregate, .Spec = &spec};
+    const TPipelineSinkSpec sink{.Kind = kind, .Spec = &spec};
     auto pipeline = compiler.CompilePipeline({}, &sink);
     return {*pipeline.Sink, std::move(pipeline.Kernel.Slot), PipelineLayoutCodes(spec.InputSchemas.at(0))};
 }
@@ -107,16 +111,19 @@ inline TAggregateKernel CompileAggregateKernel(TKernelCompiler&& compiler, const
     return CompileAggregateKernel(compiler, spec);
 }
 
-// The words of an aggregate kernel with `table`, in windows of windowRows rows.
+// The words of an aggregate kernel with `table`, in windows of windowRows rows;
+// of a windowed one with `window`.
 inline std::vector<int64_t> AggregateWords(
     const TAggregateKernel& kernel,
     const TAggregateTablePlan& table = {},
-    int64_t windowRows = NScheduler::FallbackPipelineWindowRows)
+    int64_t windowRows = NScheduler::FallbackPipelineWindowRows,
+    std::optional<TAggregateWindow> window = std::nullopt)
 {
     return PipelineStageWords({
         .WindowRows = windowRows,
         .InputLayouts = kernel.InputLayouts,
-        .Sink = TPipelineSink{.StringMetadataBuffers = kernel.StringMetadataBuffers, .Table = table},
+        .Sink = TPipelineSink{
+            .StringMetadataBuffers = kernel.StringMetadataBuffers, .Table = table, .Window = window},
     });
 }
 

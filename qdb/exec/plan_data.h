@@ -335,16 +335,45 @@ inline std::vector<int64_t> PartialAggregateStageWords(
     return words;
 }
 
+// The window of a windowed final aggregate: the input column of its first key, which
+// holds the HOP window start, and the width of that column in bytes. A start is never
+// negative, so the kernel reads a signed column as unsigned.
+struct TAggregateWindow {
+    int64_t Column = 0;
+    int64_t Width = 8;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.Column);
+        v(self.Width);
+    }
+};
+
+// The words of a windowed aggregate (kernel/state/aggregate.oz): its window, then
+// the words of the aggregate of a window.
+inline std::vector<int64_t> WindowedAggregateStageWords(
+    const TAggregateWindow& window,
+    const TAggregateTablePlan& plan,
+    const std::vector<int64_t>& stringBuffers)
+{
+    std::vector<int64_t> words{window.Column, window.Width};
+    const auto aggregate = AggregateStageWords(plan, stringBuffers);
+    words.insert(words.end(), aggregate.begin(), aggregate.end());
+    return words;
+}
+
 // A step of a pipeline (kernel/state/pipeline.oz).
 using TPipelineStep = std::variant<TFilterPlanData, TProjectPlanData>;
 
-// The aggregate a pipeline ends in: its table, and for the partial phase of a
-// grouped cascade its policy and the project its tail hands rows through with.
+// The aggregate a pipeline ends in: its table, for the partial phase of a grouped
+// cascade its policy and the project its tail hands rows through with, and for a
+// final aggregate per HOP window, which takes watermarks, its window.
 struct TPipelineSink {
     std::vector<int64_t> StringMetadataBuffers;
     TAggregateTablePlan Table;
     std::optional<TPartialAggregatePolicy> Partial;
     std::optional<TProjectPlanData> PassThrough;
+    std::optional<TAggregateWindow> Window;
 
     void Fields(this auto& self, auto& v)
     {
@@ -352,6 +381,7 @@ struct TPipelineSink {
         v(self.Table);
         v(self.Partial);
         v(self.PassThrough);
+        v(self.Window);
     }
 };
 
@@ -395,6 +425,8 @@ inline std::vector<int64_t> PipelineStageWords(const TPipelinePlan& plan)
         if (sink.Partial) {
             parts.push_back(PartialAggregateStageWords(
                 *sink.Partial, sink.Table, sink.StringMetadataBuffers, sink.PassThrough.has_value()));
+        } else if (sink.Window) {
+            parts.push_back(WindowedAggregateStageWords(*sink.Window, sink.Table, sink.StringMetadataBuffers));
         } else {
             parts.push_back(AggregateStageWords(sink.Table, sink.StringMetadataBuffers));
         }
