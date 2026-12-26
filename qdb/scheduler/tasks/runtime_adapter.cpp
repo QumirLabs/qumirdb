@@ -1731,16 +1731,16 @@ void THashShuffleTask::ScatterCopies(const std::shared_ptr<TRowSet>& input) {
         hashes = Hashes_.data();
     }
     // Every output reads all columns, and a whole batch does not fit in L2: the
-    // outputs gather it portion by portion, each while its rows are in L2. A
-    // sparse portion takes in the next ones, so that no gather is short. A radix
-    // scatter through a per-row output array was 5-15% slower on sparse batches
-    // (Apple M5).
+    // outputs gather it portion by portion. A portion with few rows per output
+    // takes in the next ones, so that no gather is short.
     const size_t rowBytes = FixedRowBytes_ + sizeof(uint64_t) + StringPayloadBytes(*input, layouts) / rows;
     const auto portion = static_cast<size_t>(PipelineWindowRows(static_cast<double>(rowBytes)));
     const size_t enough = MinRowsPerGather * Outputs_.size();
     size_t routed = 0;
     for (size_t begin = 0; begin < rows; begin += portion) {
         const size_t end = std::min(begin + portion, rows);
+        // A radix scatter through a per-row output array was 5-15% slower on
+        // sparse batches (Apple M5).
         RouteRows(*input, hashes, begin, end, [&](size_t row, size_t output) {
             Rows_[output].push_back(static_cast<int32_t>(row));
             ++routed;

@@ -3638,12 +3638,9 @@ uint64_t WideKeyOf(const TRowSet& rowSet, int64_t row) {
     return key;
 }
 
-// Dense, sparse and empty batches, with and without nulls, in both orders (so
-// a mask can start after rows without nulls), and row and byte targets small
-// enough to emit and reopen outputs mid-stream, also with batches of more rows
-// than a portion has: every value of every layout arrives unchanged and in order
-// in the partition of its key, and a copied null has a zero value. A many-to-one
-// shuffle forwards a dense batch that fills an output alone.
+// Every value of every layout arrives unchanged and in order in the partition of
+// its key, a copied null as zeros, also from batches of several portions. A
+// many-to-one shuffle forwards a dense batch that fills an output alone.
 TEST(SchedulerRuntimeAdapter, HashShuffleCopiesEveryValueLayout) {
     const std::vector<std::pair<EWideSelection, bool>> batches = {
         {EWideSelection::Dense, true}, {EWideSelection::Sparse, true},
@@ -3655,6 +3652,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleCopiesEveryValueLayout) {
         size_t Bytes;
         int64_t BatchRows = 300;
     };
+    // In both orders, so that a mask can also start after rows without nulls.
     auto check = [&](TTargets targets, bool reversed, size_t partitions) {
         SCOPED_TRACE(testing::Message() << "rows " << targets.Rows << " bytes " << targets.Bytes
             << " batch rows " << targets.BatchRows << " reversed " << reversed << " partitions " << partitions);
