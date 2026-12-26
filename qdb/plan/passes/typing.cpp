@@ -26,7 +26,6 @@
 
 #include <algorithm>
 #include <functional>
-#include <limits>
 #include <optional>
 #include <set>
 #include <span>
@@ -845,9 +844,7 @@ void CoerceDayInterval(
     const TExprPtr constant = TMaybeNode<TNumberExpr>(interval) ? interval : folder.Fold(interval);
     auto folded = TMaybeNode<TNumberExpr>(constant);
     const int64_t micros = folded ? folded.Cast()->IntValue : 0;
-    if (!folded || micros % MicrosPerDay != 0 || micros / MicrosPerDay < std::numeric_limits<int32_t>::min()
-        || micros / MicrosPerDay > std::numeric_limits<int32_t>::max())
-    {
+    if (!folded || micros % MicrosPerDay != 0) {
         throw NQumir::TError(interval->Location, "a DATE takes only a constant INTERVAL of whole days; "
             "add an INTEGER number of days, or CAST the DATE AS TIMESTAMP");
     }
