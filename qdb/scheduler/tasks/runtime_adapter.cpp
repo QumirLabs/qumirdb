@@ -1585,7 +1585,7 @@ bool THashShuffleTask::BatchingEnabled() const {
 }
 
 template <typename TFn>
-void THashShuffleTask::RouteRows(const TRowSet& input, const uint64_t* hashes, size_t begin, size_t end,
+void THashShuffleTask::RouteRows(const TRowSet& input, size_t firstRow, std::span<const uint64_t> hashes,
     TFn&& fn)
 {
     const auto& routes = Code_->Routes;
@@ -1600,11 +1600,12 @@ void THashShuffleTask::RouteRows(const TRowSet& input, const uint64_t* hashes, s
     // Routing and handing over a row in one pass: a separate pass that stored
     // each output first cost 0.4 ns per row more on Apple M5.
     auto route = [&](auto partitionOf) {
-        for (size_t row = begin; row < end; ++row) {
+        for (size_t i = 0; i < hashes.size(); ++i) {
+            const size_t row = firstRow + i;
             if (selection && selection[row] == 0) {
                 continue;
             }
-            const uint64_t partition = partitionOf(hashes[row]);
+            const uint64_t partition = partitionOf(hashes[i]);
             const size_t output = routes.empty() ? partition : routes[partition];
             // A partition routed nowhere (NoRoute) belongs to another node.
             if (output >= outputs) [[unlikely]] {
@@ -1730,6 +1731,7 @@ void THashShuffleTask::ScatterCopies(const std::shared_ptr<TRowSet>& input) {
         }
         hashes = Hashes_.data();
     }
+    const std::span<const uint64_t> hashValues(hashes, rows);
     // Every output reads all columns, and a whole batch does not fit in L2: the
     // outputs gather it portion by portion. A portion with few rows per output
     // takes in the next ones, so that no gather is short.
@@ -1741,7 +1743,7 @@ void THashShuffleTask::ScatterCopies(const std::shared_ptr<TRowSet>& input) {
         const size_t end = std::min(begin + portion, rows);
         // A radix scatter through a per-row output array was 5-15% slower on
         // sparse batches (Apple M5).
-        RouteRows(*input, hashes, begin, end, [&](size_t row, size_t output) {
+        RouteRows(*input, begin, hashValues.subspan(begin, end - begin), [&](size_t row, size_t output) {
             Rows_[output].push_back(static_cast<int32_t>(row));
             ++routed;
         });
@@ -1949,9 +1951,10 @@ void THashShuffleTask::ScatterViews(const std::shared_ptr<TRowSet>& input) {
     }
 
     auto hashes = ComputeHashes(input);
+    const std::span<const uint64_t> hashValues(hashes.get(), input->RowCount);
     std::vector<std::vector<uint8_t>> selections(outputs);
     std::vector<size_t> counts(outputs, 0);
-    RouteRows(*input, hashes.get(), 0, static_cast<size_t>(input->RowCount), [&](size_t row, size_t output) {
+    RouteRows(*input, 0, hashValues, [&](size_t row, size_t output) {
         auto& selection = selections[output];
         if (selection.empty()) {
             selection.assign(input->RowCount, uint8_t{0});

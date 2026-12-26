@@ -609,9 +609,10 @@ private:
     bool BatchingEnabled() const;
     bool ManyToOne() const;
     void Prepare();
-    // Calls fn(row, output) for each selected row of [begin, end), in row order.
+    // Calls fn(row, output) for each selected row, in row order; `hashes` are
+    // those of the rows from firstRow on.
     template <typename TFn>
-    void RouteRows(const TRowSet& input, const uint64_t* hashes, size_t begin, size_t end, TFn&& fn);
+    void RouteRows(const TRowSet& input, size_t firstRow, std::span<const uint64_t> hashes, TFn&& fn);
     std::shared_ptr<uint64_t> ComputeHashes(const std::shared_ptr<TRowSet>& input);
     void Scatter(TRowSet& rowSet);
     void ScatterCopies(const std::shared_ptr<TRowSet>& input);
