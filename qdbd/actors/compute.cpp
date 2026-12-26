@@ -7,6 +7,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <coroio/actors/actorsystem.hpp>
@@ -49,6 +50,13 @@ struct TRetiredGraph {
     TStates<NScheduler::TRemoteSinkState> SinkStates;
     TStates<NScheduler::TRuntimeFilterSourceState> FilterSourceStates;
 };
+
+// "chunk 7" or "watermark 8", for the errors about an item of a stream.
+template <class TItem>
+std::string ItemName(const TItem& item)
+{
+    return (std::is_same_v<TItem, TDataChunk> ? "chunk " : "watermark ") + std::to_string(item.Seq);
+}
 
 // Links the kernel image of `message` and builds its graph, which its endpoints must fit.
 TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableResolver, bool perf)
@@ -94,8 +102,8 @@ TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableRes
 }
 
 struct TComputeActor : public IBehaviorActor {
-    struct TDefaultBehavior : public TBehavior<TDefaultBehavior, TTaskGraphMessage, TGraphBuilt, TDataChunk, TDataConfirm,
-        TFinish, TFilterPartial, TWakeUp, TNotify, TQueryStatus>
+    struct TDefaultBehavior : public TBehavior<TDefaultBehavior, TTaskGraphMessage, TGraphBuilt, TDataChunk,
+        TWatermarkMessage, TDataConfirm, TFinish, TFilterPartial, TWakeUp, TNotify, TQueryStatus>
     {
         TDefaultBehavior(TComputeActor* parent)
             : Parent(parent)
@@ -110,7 +118,11 @@ struct TComputeActor : public IBehaviorActor {
         }
 
         void Receive(TDataChunk&& message, TBlob, TActorContext::TPtr ctx) {
-            Parent->OnDataChunk(std::move(message), ctx);
+            Parent->OnStreamItem(std::move(message), ctx);
+        }
+
+        void Receive(TWatermarkMessage&& message, TBlob, TActorContext::TPtr ctx) {
+            Parent->OnStreamItem(std::move(message), ctx);
         }
 
         void Receive(TDataConfirm&& message, TBlob, TActorContext::TPtr ctx) {
@@ -382,9 +394,11 @@ struct TComputeActor : public IBehaviorActor {
             Fail(ctx, std::string("cannot start the scheduler: ") + started.error().what());
             return;
         }
-        // Each source gets its chunks before its finish, as its sink sent them.
-        for (auto& chunk : std::exchange(EarlyChunks, {})) {
-            OnDataChunk(std::move(chunk), ctx);
+        // Each source gets its chunks and watermarks before its finish, as its sink sent them.
+        for (auto& item : std::exchange(EarlyChunks, {})) {
+            std::visit([&](auto& message) {
+                OnStreamItem(std::move(message), ctx);
+            }, item);
         }
         for (const auto& finish : std::exchange(EarlyFinishes, {})) {
             OnFinish(finish, ctx);
@@ -400,26 +414,28 @@ struct TComputeActor : public IBehaviorActor {
         return !QueryActorId || Building;
     }
 
-    // A chunk that is not pushed releases its rows itself.
-    void OnDataChunk(TDataChunk&& chunk, TActorContext::TPtr& ctx) {
+    // A TDataChunk or a TWatermarkMessage, built in the inbox without a variant on the way; a
+    // chunk that is not pushed releases its rows itself.
+    template <class TItem>
+    void OnStreamItem(TItem&& item, TActorContext::TPtr& ctx) {
         if (AwaitsGraph()) {
-            EarlyChunks.push_back(std::move(chunk));
+            EarlyChunks.emplace_back(std::move(item));
             return;
         }
         if (Failed) {
             return;
         }
-        auto it = SourceStates.find(chunk.DstTaskId);
+        const auto dstTaskId = item.DstTaskId;
+        auto it = SourceStates.find(dstTaskId);
         if (it == SourceStates.end()) {
-            SendError(ctx, "dropped chunk " + std::to_string(chunk.Seq) + " for unknown task "
-                + std::to_string(chunk.DstTaskId));
+            SendError(ctx, "dropped " + ItemName(item) + " for unknown task " + std::to_string(dstTaskId));
             return;
         }
         auto& [state, node] = it->second;
-        // A chunk the inbox refuses stays here and releases its rows.
-        if (!state->Push(std::move(chunk))) {
-            SendError(ctx, "dropped chunk " + std::to_string(chunk.Seq) + " for task "
-                + std::to_string(chunk.DstTaskId) + ": out of order or beyond the window");
+        // An item the inbox refuses stays here, and a chunk releases its rows.
+        if (!state->Push(std::move(item))) {
+            SendError(ctx, "dropped " + ItemName(item) + " for task " + std::to_string(dstTaskId)
+                + ": out of order or beyond the window");
             return;
         }
         Scheduler->Schedule(node);
@@ -509,8 +525,10 @@ struct TComputeActor : public IBehaviorActor {
             });
             SinkStates.emplace(endpoint.Id, std::tuple{std::move(state), node});
         } else {
-            auto [code, state] = NScheduler::MakeRemoteSink(
-                endpoint.Id, endpoint.PeerActor, endpoint.PeerTaskId, layouts, *ActorChannel, Limits);
+            // The query actor confirms chunks only: watermarks would close the window, so the
+            // result sink takes none and fails on one.
+            auto [code, state] = NScheduler::MakeRemoteSink(endpoint.Id, endpoint.PeerActor,
+                endpoint.PeerTaskId, layouts, *ActorChannel, Limits, endpoint.PeerActor != QueryActorId);
             sinkTask.BindCode(std::move(code), state);
             SinkStates.emplace(endpoint.Id, std::tuple{std::move(state), node});
         }
@@ -554,8 +572,9 @@ struct TComputeActor : public IBehaviorActor {
     bool Building = false;
     // Tells the build that the actor is gone.
     std::shared_ptr<std::atomic<bool>> Stopped = std::make_shared<std::atomic<bool>>(false);
-    // What peers send while the actor awaits its graph waits here until the sources are bound.
-    std::vector<TDataChunk> EarlyChunks;
+    // What peers send while the actor awaits its graph waits here until the sources are bound,
+    // chunks and watermarks in one order.
+    std::vector<TStreamItem> EarlyChunks;
     std::vector<TFinish> EarlyFinishes;
     std::vector<TFilterPartial> EarlyFilterPartials;
     bool Failed = false;

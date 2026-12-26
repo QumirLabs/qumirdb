@@ -9,6 +9,7 @@
 #include <optional>
 #include <stdexcept>
 #include <unordered_set>
+#include <variant>
 
 namespace NQdb {
 namespace NScheduler {
@@ -52,7 +53,9 @@ TRemoteSinkState::TRemoteSinkState(
 TRemoteSinkState::~TRemoteSinkState() {
     TQueued queued;
     while (Outbox.TryPop(queued)) {
-        Release(&queued.RowSet);
+        if (!queued.Item.IsWatermark()) {
+            Release(&queued.Item.RowSet);
+        }
     }
 }
 
@@ -67,8 +70,8 @@ ETaskResult TRemoteSinkState::Write(const TRowSet& rowSet, uint32_t segment) {
     // one taken here and is released by whoever drains it.
     auto& task = const_cast<TRowSet&>(rowSet);
     Retain(&task);
-    TQueued queued{.RowSet = task, .Bytes = bytes, .Segment = segment};
-    queued.RowSet.RefCount = 1;
+    TQueued queued{.Item = {.RowSet = task}, .Bytes = bytes, .Segment = segment};
+    queued.Item.RowSet.RefCount = 1;
     // Counted before the push, so the actor's pop never takes the count below zero.
     const auto queuedBytes = QueuedBytes.fetch_add(queued.Bytes) + queued.Bytes;
     const bool pushed = Outbox.TryPush(std::move(queued));
@@ -91,6 +94,19 @@ ETaskResult TRemoteSinkState::Write(const TRowSet& rowSet, uint32_t segment) {
     return pushed ? ETaskResult::OK : ETaskResult::WAITING;
 }
 
+ETaskResult TRemoteSinkState::WriteWatermark(uint64_t time) {
+    if (!Outbox.TryPush(TQueued{.Item = {.Watermark = {.Time = time}}})) {
+        return ETaskResult::WAITING;
+    }
+    ++Written;
+    // Pairs with the fence in Drain: the push must be visible before Queued is read.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!Queued.exchange(true)) {
+        ActorChannel.Notify(this);
+    }
+    return ETaskResult::OK;
+}
+
 ETaskResult TRemoteSinkState::Finish() {
     InputFinished.store(true);
     if (!Queued.exchange(true)) {
@@ -101,8 +117,8 @@ ETaskResult TRemoteSinkState::Finish() {
 
 void TRemoteSinkState::SendQueue(NNet::NActors::TActorContext::TPtr& ctx) {
     Drain(
-        [&](TDataChunk&& chunk) {
-            SendChunk(ctx, std::move(chunk));
+        [&](auto&& message) {
+            Send(ctx, std::move(message));
         },
         [&] {
             SendFinish(ctx);
@@ -112,8 +128,8 @@ void TRemoteSinkState::SendQueue(NNet::NActors::TActorContext::TPtr& ctx) {
 bool TRemoteSinkState::OnConfirm(uint64_t lastApplied, NNet::NActors::TActorContext::TPtr& ctx) {
     return Confirm(
         lastApplied,
-        [&](TDataChunk&& chunk) {
-            SendChunk(ctx, std::move(chunk));
+        [&](auto&& message) {
+            Send(ctx, std::move(message));
         },
         [&] {
             SendFinish(ctx);
@@ -121,7 +137,7 @@ bool TRemoteSinkState::OnConfirm(uint64_t lastApplied, NNet::NActors::TActorCont
 }
 
 // The chunk releases its rows also when the check throws.
-void TRemoteSinkState::SendChunk(NNet::NActors::TActorContext::TPtr& ctx, TDataChunk&& chunk) {
+void TRemoteSinkState::Send(NNet::NActors::TActorContext::TPtr& ctx, TDataChunk&& chunk) {
     for (const auto& rowSet : chunk.RowSets) {
         if (static_cast<size_t>(rowSet.ColumnCount) != Descriptor.size()) {
             throw std::logic_error("remote sink " + std::to_string(Id) + ": row set columns do not match layouts");
@@ -140,6 +156,10 @@ void TRemoteSinkState::SendChunk(NNet::NActors::TActorContext::TPtr& ctx, TDataC
     ctx->Send(ActorId, TDataChunk::MessageId, std::move(blob));
 }
 
+void TRemoteSinkState::Send(NNet::NActors::TActorContext::TPtr& ctx, const TWatermarkMessage& watermark) {
+    ctx->Send<TWatermarkMessage>(ActorId, watermark);
+}
+
 void TRemoteSinkState::SendFinish(NNet::NActors::TActorContext::TPtr& ctx) {
     ctx->Send<TFinish>(ActorId, TFinish {
         .DstTaskId = DstTaskId,
@@ -151,22 +171,15 @@ TRemoteSourceState::TRemoteSourceState(
     NNet::NActors::TActorId peerActor,
     uint64_t peerTaskId,
     TActorNotificationChannel& actorChannel,
-    size_t inboxCapacity)
+    size_t inboxCapacity,
+    bool cte)
     : Id(id)
     , PeerActor(peerActor)
     , PeerTaskId(peerTaskId)
     , ActorChannel(actorChannel)
     , Inbox(inboxCapacity)
+    , Cte(cte)
 { }
-
-bool TRemoteSourceState::Push(TDataChunk&& chunk) {
-    const auto seq = chunk.Seq;
-    if (seq != Received + 1 || !Inbox.TryPush(std::move(chunk))) {
-        return false;
-    }
-    Received = seq;
-    return true;
-}
 
 void TRemoteSourceState::Finish() {
     Finished.store(true, std::memory_order_release);
@@ -193,33 +206,73 @@ void TRemoteSourceState::SendConfirm(NNet::NActors::TActorContext::TPtr& ctx) {
 }
 
 ETaskResult TRemoteSourceState::Next(TRowSet& rowSet, uint32_t& segment) {
-    if (Pop(rowSet, segment)) {
-        return ETaskResult::OK;
-    }
-    if (!Finished.load(std::memory_order_acquire)) {
-        return ETaskResult::WAITING;
-    }
-    // Rows pushed before Finish are visible now.
-    return Pop(rowSet, segment) ? ETaskResult::OK : ETaskResult::FINISHED;
-}
-
-bool TRemoteSourceState::Pop(TRowSet& rowSet, uint32_t& segment) {
-    while (CurrentPos == Current.RowSets.size()) {
-        Current = {};
-        CurrentPos = 0;
-        if (!Inbox.TryPop(Current)) {
-            return false;
+    // Take runs once a chunk, out of line: inside this path the hand-out of each row set
+    // took ~40 more instructions (chunk path microbenchmark, PR #1250).
+    if (CurrentPos == Current.RowSets.size()) {
+        auto taken = Take();
+        if (taken == EFetchResult::NO_DATA) {
+            if (!Finished.load(std::memory_order_acquire)) {
+                return ETaskResult::WAITING;
+            }
+            // Items pushed before Finish are visible now.
+            taken = Take();
+            if (taken == EFetchResult::NO_DATA) {
+                return ETaskResult::FINISHED;
+            }
         }
-        // Seqs arrive without gaps, so the pop count is the Seq of this chunk.
-        Applied.fetch_add(1);
-        if (!Queued.exchange(true)) {
-            ActorChannel.Notify(this);
+        if (taken == EFetchResult::WATERMARK) {
+            return ETaskResult::WAITING;
         }
     }
     // The row set handed out belongs to the task now.
     segment = Current.Segment(CurrentPos);
     rowSet = std::exchange(Current.RowSets[CurrentPos++], TRowSet{});
-    return true;
+    return ETaskResult::OK;
+}
+
+uint64_t TRemoteSourceState::Watermark() const {
+    return LastWatermark;
+}
+
+EFetchResult TRemoteSourceState::Take() {
+    while (CurrentPos == Current.RowSets.size()) {
+        Current = {};
+        CurrentPos = 0;
+        auto* item = Inbox.Front();
+        if (!item) {
+            return EFetchResult::NO_DATA;
+        }
+        // The chunk moves straight out of its cell.
+        auto* chunk = std::get_if<TDataChunk>(item);
+        const auto time = chunk ? 0 : std::get<TWatermarkMessage>(*item).Time;
+        if (chunk) {
+            Current = std::move(*chunk);
+        }
+        Inbox.Pop();
+        // Seqs arrive without gaps, so the pop count is the Seq of this item.
+        Applied.fetch_add(1);
+        if (!Queued.exchange(true)) {
+            ActorChannel.Notify(this);
+        }
+        if (chunk) {
+            continue;
+        }
+        if (Cte) {
+            throw std::logic_error("remote cte source " + std::to_string(Id)
+                + ": a watermark reached a stream that takes none");
+        }
+        // The sender's lane refuses a lower one, so one here means a broken stream.
+        if (time < LastWatermark) {
+            throw std::logic_error("remote source " + std::to_string(Id) + ": the watermark went down from "
+                + std::to_string(LastWatermark) + " to " + std::to_string(time));
+        }
+        // An equal one says nothing new, and Next must not wait while the inbox holds more.
+        if (time > LastWatermark) {
+            LastWatermark = time;
+            return EFetchResult::WATERMARK;
+        }
+    }
+    return EFetchResult::OK;
 }
 
 TRuntimeFilterSinkState::TRuntimeFilterSinkState(
@@ -376,15 +429,21 @@ std::pair<std::shared_ptr<const TSinkCode>, std::shared_ptr<TRemoteSinkState>> M
     uint64_t dstTaskId,
     std::span<const TValueLayout> descriptor,
     TActorNotificationChannel& actorChannel,
-    TRemoteStreamLimits limits)
+    TRemoteStreamLimits limits,
+    bool watermarks)
 {
-    auto code = std::make_shared<const TSinkCode>(
+    auto code = std::make_shared<TSinkCode>(
         [](void* state, const TRowSet& rowSet) {
             return static_cast<TRemoteSinkState*>(state)->Write(rowSet);
         },
         [](void* state) {
             return static_cast<TRemoteSinkState*>(state)->Finish();
         });
+    if (watermarks) {
+        code->WriteWatermark = [](void* state, uint64_t time) {
+            return static_cast<TRemoteSinkState*>(state)->WriteWatermark(time);
+        };
+    }
     auto state = std::make_shared<TRemoteSinkState>(id, actorId, dstTaskId, descriptor, actorChannel, limits);
     return {std::move(code), std::move(state)};
 }
@@ -396,10 +455,13 @@ std::pair<std::shared_ptr<const TSourceCode>, std::shared_ptr<TRemoteSourceState
     TActorNotificationChannel& actorChannel,
     size_t inboxCapacity)
 {
-    auto code = std::make_shared<const TSourceCode>([](void* state, TRowSet& rowSet) {
+    auto code = std::make_shared<TSourceCode>([](void* state, TRowSet& rowSet) {
         uint32_t segment = 0;
         return static_cast<TRemoteSourceState*>(state)->Next(rowSet, segment);
     });
+    code->Watermark = [](void* state) {
+        return static_cast<TRemoteSourceState*>(state)->Watermark();
+    };
     auto state = std::make_shared<TRemoteSourceState>(
         id, peerActor, peerTaskId, actorChannel, inboxCapacity);
     return {std::move(code), std::move(state)};
@@ -439,7 +501,8 @@ std::pair<std::shared_ptr<const TCteSourceCode>, std::shared_ptr<TRemoteSourceSt
             return static_cast<TRemoteSourceState*>(state)->Next(rowSet, segment);
         },
     });
-    return {std::move(code), std::make_shared<TRemoteSourceState>(id, peerActor, peerTaskId, actorChannel, inboxCapacity)};
+    return {std::move(code),
+        std::make_shared<TRemoteSourceState>(id, peerActor, peerTaskId, actorChannel, inboxCapacity, true)};
 }
 
 std::pair<std::shared_ptr<const TRuntimeFilterSinkCode>, std::shared_ptr<TRuntimeFilterSinkState>>

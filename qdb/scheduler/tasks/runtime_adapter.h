@@ -9,6 +9,7 @@
 #include <qdb/kernel/kept_inputs.h>
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/scheduler/port.h>
+#include <qdb/scheduler/slot.h>
 #include <qdb/scheduler/task.h>
 #include <qdb/scheduler/tasks/task_state.h>
 
@@ -82,11 +83,15 @@ struct TSinkCode {
     // Optional; called after the last Write. OK: the task finishes. WAITING:
     // called again, maybe before the external wake, so it must be idempotent.
     using TFinish = std::function<ETaskResult(void*)>;
+    // Optional: takes a watermark of the input in order with the row sets, OK or
+    // WAITING as Write. Without it a watermark on the input is a bug.
+    using TWriteWatermark = std::function<ETaskResult(void*, uint64_t)>;
 
     explicit TSinkCode(TWrite write, TFinish finish = {});
 
     TWrite Write;
     TFinish Finish;
+    TWriteWatermark WriteWatermark;
 };
 
 struct TBlockingCode {
@@ -502,7 +507,8 @@ private:
     std::shared_ptr<const TSinkCode> Code_;
     std::shared_ptr<void> State_;
     TInputPort Input_;
-    TRowSet Pending_{};
+    // An item the code refused, written again first.
+    TSlot Pending_{};
     bool HasPending_ = false;
     bool InputFinished_ = false;
     bool Finished_ = false;

@@ -28,7 +28,11 @@ public:
     TMPSCQueue(const TMPSCQueue&) = delete;
     TMPSCQueue& operator=(const TMPSCQueue&) = delete;
 
-    bool TryPush(T&& value) {
+    // Constructs the value in its cell from `value`, so a variant T takes an alternative
+    // without a move on the way.
+    template <class U>
+    bool TryPush(U&& value) {
+        static_assert(std::is_nothrow_constructible_v<T, U&&>);
         for (;;) {
             // PopPos_ first, so pos - popPos cannot wrap around.
             const auto popPos = PopPos_.load(std::memory_order_acquire);
@@ -44,7 +48,7 @@ public:
             }
             if (PushPos_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
                 auto& cell = Buffer_[pos % Capacity_];
-                cell.Value.emplace(std::move(value));
+                cell.Value.emplace(std::forward<U>(value));
                 cell.Ready.store(true, std::memory_order_release);
                 return true;
             }
@@ -62,6 +66,20 @@ public:
         cell.Ready.store(false, std::memory_order_relaxed);
         PopPos_.store(++ReadPos_, std::memory_order_release);
         return true;
+    }
+
+    // The value TryPop takes next, or null; consumer only. It may be moved from before Pop.
+    T* Front() {
+        auto& cell = Buffer_[ReadPos_ % Capacity_];
+        return cell.Ready.load(std::memory_order_acquire) ? &*cell.Value : nullptr;
+    }
+
+    // Drops the value Front returned; consumer only.
+    void Pop() {
+        auto& cell = Buffer_[ReadPos_ % Capacity_];
+        cell.Value.reset();
+        cell.Ready.store(false, std::memory_order_relaxed);
+        PopPos_.store(++ReadPos_, std::memory_order_release);
     }
 
 private:

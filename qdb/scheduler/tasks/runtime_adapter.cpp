@@ -1218,8 +1218,8 @@ TSinkTask::TSinkTask(
 {}
 
 TSinkTask::~TSinkTask() {
-    if (HasPending_) {
-        Release(&Pending_);
+    if (HasPending_ && !Pending_.IsWatermark()) {
+        Release(&Pending_.RowSet);
     }
 }
 
@@ -1242,35 +1242,42 @@ ETaskResult TSinkTask::Execute() {
         return ETaskResult::FINISHED;
     }
 
+    TSlot item{};
     if (HasPending_) {
-        if (Code_->Write(State_.get(), Pending_) == ETaskResult::WAITING) {
-            return ETaskResult::WAITING;
+        item = Pending_;
+    } else {
+        uint64_t watermark = 0;
+        const auto fetch = InputFinished_ ? EFetchResult::FINISHED
+            : Code_->WriteWatermark ? Input_.Fetch(item.RowSet, watermark)
+            : Input_.Fetch(item.RowSet);
+        if (fetch == EFetchResult::NO_DATA) {
+            return ETaskResult::NEED_DATA;
         }
-        HasPending_ = false;
-        Release(&Pending_);
-        return ETaskResult::OK;
+        if (fetch == EFetchResult::FINISHED) {
+            InputFinished_ = true;
+            if (Code_->Finish && Code_->Finish(State_.get()) == ETaskResult::WAITING) {
+                return ETaskResult::WAITING;
+            }
+            Finished_ = true;
+            return ETaskResult::FINISHED;
+        }
+        if (fetch == EFetchResult::WATERMARK) {
+            item = TSlot{.Watermark = {.Time = watermark}};
+        }
     }
 
-    TRowSet rowSet{};
-    auto fetch = InputFinished_ ? EFetchResult::FINISHED : Input_.Fetch(rowSet);
-    if (fetch == EFetchResult::NO_DATA) {
-        return ETaskResult::NEED_DATA;
-    }
-    if (fetch == EFetchResult::FINISHED) {
-        InputFinished_ = true;
-        if (Code_->Finish && Code_->Finish(State_.get()) == ETaskResult::WAITING) {
-            return ETaskResult::WAITING;
-        }
-        Finished_ = true;
-        return ETaskResult::FINISHED;
-    }
-
-    if (Code_->Write(State_.get(), rowSet) == ETaskResult::WAITING) {
-        Pending_ = rowSet;
-        HasPending_ = true;
+    const bool isWatermark = item.IsWatermark();
+    const auto result = isWatermark
+        ? Code_->WriteWatermark(State_.get(), item.Watermark.Time)
+        : Code_->Write(State_.get(), item.RowSet);
+    HasPending_ = result == ETaskResult::WAITING;
+    if (HasPending_) {
+        Pending_ = item;
         return ETaskResult::WAITING;
     }
-    Release(&rowSet);
+    if (!isWatermark) {
+        Release(&item.RowSet);
+    }
     return ETaskResult::OK;
 }
 
