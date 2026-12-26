@@ -212,7 +212,7 @@ bool TKafkaSource::Read(TRowSet& rowSet, IScanFilter* filter) {
     }
     Waiting_ = false;
     std::vector<std::string> values;
-    // The offset of each value, for an event-time error.
+    // The offset of each value, for an event-time error; empty without event time.
     std::vector<int64_t> offsets;
     size_t rows = 0;
     if (!Wake_) {
@@ -240,7 +240,9 @@ bool TKafkaSource::Read(TRowSet& rowSet, IScanFilter* filter) {
             }
             rows += *valueRows;
             values.push_back(std::move(message->Value));
-            offsets.push_back(message->Offset);
+            if (EventTime_) {
+                offsets.push_back(message->Offset);
+            }
         }
         if (!values.empty()) {
             break;

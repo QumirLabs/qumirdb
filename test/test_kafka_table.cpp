@@ -518,6 +518,24 @@ TEST(KafkaSource, FailsOnAnEventTimeThatGoesDown) {
         expectError(*source, "t.kafka: Kafka topic 'events' partition 0 offset 1: event time 2024-10-03 in column day "
             "is before 2024-10-04" + rule);
     }
+    {
+        // An unsigned time goes on up past the sign bit of its width.
+        auto inbox = MakeInbox();
+        auto source = MakeSource("<struct (t u8)>", {inbox});
+        source->TrackEventTime("t");
+        std::string value;
+        Append(value, uint8_t{127}, uint8_t{128});
+        inbox->Push({{.Offset = 0, .Value = value}});
+        TRowSet rows;
+        ASSERT_TRUE(source->Next(rows));
+        Release(&rows);
+        EXPECT_EQ(source->Watermark(), 128u);
+        value.clear();
+        Append(value, uint8_t{200}, uint8_t{3});
+        inbox->Push({{.Offset = 1, .Value = value}});
+        expectError(*source,
+            "t.kafka: Kafka topic 'events' partition 0 offset 1: event time 3 in column t is before 200" + rule);
+    }
 }
 
 // Event time is checked within a partition: a lane of two partitions, or a time column that is
