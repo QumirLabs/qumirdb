@@ -1013,11 +1013,9 @@ TOperatorPtr RewriteAntiJoins(
         if (join && (join.Cast()->JoinType() == EJoinType::Left
             || join.Cast()->JoinType() == EJoinType::Right))
         {
-            // TPC-DS Q78's store-sales CTE includes:
-            // SELECT ss_item_sk, sum(ss_quantity) FROM store_sales
-            // LEFT JOIN store_returns ON sr_ticket_number = ss_ticket_number
-            //                        AND sr_item_sk = ss_item_sk
-            // WHERE sr_ticket_number IS NULL GROUP BY ss_item_sk
+            // SELECT sales.x FROM sales
+            // LEFT JOIN returns ON returns.id = sales.id
+            // WHERE returns.id IS NULL
             // is an anti join: ordinary equality cannot match a NULL key,
             // even when the source key is nullable. A nullable payload such
             // as returns.comment is not a marker: matched rows may have NULL there.

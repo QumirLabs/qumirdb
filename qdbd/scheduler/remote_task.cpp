@@ -206,8 +206,8 @@ void TRemoteSourceState::SendConfirm(NNet::NActors::TActorContext::TPtr& ctx) {
 }
 
 ETaskResult TRemoteSourceState::Next(TRowSet& rowSet, uint32_t& segment) {
-    // Take runs once a chunk, out of line: inside this path the hand-out of each row set
-    // took ~40 more instructions (chunk path microbenchmark, PR #1250).
+    // Take runs once a chunk, out of line: inside this path it would add instructions to
+    // the hand-out of each row set.
     if (CurrentPos == Current.RowSets.size()) {
         auto taken = Take();
         if (taken == EFetchResult::NO_DATA) {

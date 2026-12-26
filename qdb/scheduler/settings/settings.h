@@ -51,9 +51,8 @@ struct TSchedulerSettings {
     // node that answers none of 10 in a row is lost: the compute actor stops its graph.
     size_t StatusPeriodMs = 1000;
     // Process-wide: qdb and qdbd also pass it to SetArrowMemoryPool at startup. Extent keeps
-    // freed batch buffers mapped, where glibc malloc gives them back and faults them in again:
-    // TPC-H SF10 on a Cortex-A76 ran 6% faster on one core, 16% on four. Outside Linux it is
-    // the system allocator.
+    // freed batch buffers mapped, where glibc malloc gives them back and faults them in again.
+    // Outside Linux it is the system allocator.
     EMemoryAllocator MemoryAllocator = EMemoryAllocator::Extent;
 };
 
@@ -70,9 +69,9 @@ struct TTransportSettings {
 
 struct TQueueSettings {
     // Rowset slots per connection lane. Depth 1 ping-pongs producer/consumer on
-    // every batch; a small buffer (measured sweet spot ~4) lets a producer run
-    // ahead, cutting handoff/scheduling overhead (~10-17% on TPC-H at 8-16
-    // workers) with negligible memory cost. Override with [queue] depth.
+    // every batch; a small buffer lets a producer run ahead, cutting
+    // handoff/scheduling overhead with negligible memory cost. Override with
+    // [queue] depth.
     size_t RowsetCapacityPerLane = 4;
     bool EnableDebugCounters = false;
 };
@@ -125,10 +124,7 @@ struct TJoinSettings {
     // below the budget, so the one that crosses it is still accepted (a single
     // batch larger than the budget too, when nothing is held): the peak can
     // exceed the budget by one batch per task.
-    // 16 MiB: measured on TPC-DS SF10 q74 and TPC-H SF100 Q15/Q18, where the
-    // hold peaks at 40, 62 and 37 MB per task. Budgets of 4 to 64 MiB gave the
-    // same time and peak RSS there, so the default is the one that keeps the
-    // worst case small: 16 partitions hold about 256 MiB.
+    // 16 MiB keeps the worst case small: 16 partitions hold about 256 MiB.
     size_t RowJoinProbeHoldBytes = 16 * 1024 * 1024;
 };
 

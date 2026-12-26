@@ -693,8 +693,7 @@ namespace {
 
 // The pool of a scan's window reads: a block freed is handed out again to the next allocation of
 // its size, so a window decodes into the buffers of the window before, still in cache, and the
-// allocator sees no traffic per window. Without it TPC-H SF100 ran 2.6% slower on the Mac at 18
-// workers (system malloc); on hpz2 the extent allocator keeps freed blocks too, and it is neutral.
+// allocator sees no traffic per window.
 class TWindowPool final : public arrow::MemoryPool {
 public:
     explicit TWindowPool(arrow::MemoryPool* base)
@@ -808,9 +807,8 @@ std::unique_ptr<ISource> TParquetFile::MakeSource(
 namespace {
 
 // Arrow exposes the codes of a chunk whose encoding stats show a dictionary page and only
-// dictionary-encoded data pages. The dictionary must also be under half the chunk: the
-// threshold of the #233 measurements, where reading a dictionary paid off from about four
-// repeats of each value on and lost at two.
+// dictionary-encoded data pages. The dictionary must also be under half the chunk: a scan
+// copies all its entries, which pays only when many rows share them.
 bool ReadsAsCodes(const parquet::ColumnChunkMetaData& chunk) {
     const auto& pages = chunk.encoding_stats();
     if (!chunk.has_dictionary_page() || pages.empty()) {
@@ -1693,8 +1691,8 @@ std::vector<size_t> TParquetSource::KeyScans(std::span<const int64_t> columns) c
     return scans;
 }
 
-// The keys of the whole batch are decoded before the probe: a probe interleaved with the
-// decode evicted the pages and the Bloom words each other from L2 (rpi5 TPC-H q9: +8%).
+// The keys of the whole batch are decoded before the probe: interleaved, the pages of the
+// decode and the Bloom words of the probe would evict each other from L2.
 size_t TParquetSource::FilterKeys(
     int64_t rows, const std::vector<size_t>& scans, IScanFilter& filter, std::vector<TColumnRead>& reads,
     arrow::MemoryPool* pool)

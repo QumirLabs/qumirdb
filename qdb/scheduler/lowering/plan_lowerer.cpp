@@ -1881,9 +1881,8 @@ private:
     }
 
     // A join, or a plain partial aggregate on its lanes, does too little work
-    // per row to repay more output rowsets per producer lane (+8% on 8M rows
-    // into a 50-group aggregate): only a grouping-sets partial widens it. With
-    // a table per set it still pays: without it q22 SF100 +24%, q67 SF100 +7%.
+    // per row to repay more output rowsets per producer lane: only a
+    // grouping-sets partial, which fills a table per set, widens it.
     size_t JoinPartitions(const TJoinOperator& join) const {
         const auto rows = RowsOnJoinLanes_.find(&join);
         return NScheduler::ChooseShufflePartitionCount(
@@ -4353,8 +4352,8 @@ bool ShouldCascadeGlobalAggregate(
 
     // The cascade saves the serial fold of the whole input but costs a second
     // compiled program, so it pays off from an input size on. The grouped
-    // partial aggregate's bound is reused; it mainly guards the cold JIT cache
-    // (sweep: wiki, Aggregation-implementation). Without an estimate: gather.
+    // partial aggregate's bound is reused; it mainly guards the cold JIT cache.
+    // Without an estimate: gather.
     const auto inputStats = aggregate.Input()->Stats_;
     return inputStats &&
         inputStats->RowCount >= settings.Aggregate.PartialMinInputRows;
@@ -4429,9 +4428,9 @@ std::optional<uint64_t> AggregateWideningGroups(
         }
     }
 
-    // For smaller/filtered inputs the extra scheduler and hash-shuffle fanout
-    // outweighed the added aggregate parallelism in ClickBench. Require at
-    // least two target-sized chunks of input per worker before widening.
+    // On smaller/filtered inputs the extra tasks and hash-shuffle fanout cost
+    // more than the added aggregate parallelism saves. Require at least two
+    // target-sized chunks of input per worker before widening.
     const size_t workers = std::max<size_t>(settings.Scheduler.WorkerCount, 1);
     if (inputStats->RowCount / ShuffleRowsPerPartition < 2 * workers) {
         return std::nullopt;

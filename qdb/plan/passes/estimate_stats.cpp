@@ -1188,8 +1188,8 @@ TJoinCardinality EstimateEquiJoin(
     // reduces a side's row count but not its key domain (ColumnStats ndv is not
     // rescaled), so capping ndv to the filtered row count would collapse the
     // domain and make a PK-FK join look non-reducing - e.g. a filtered dimension
-    // whose surviving rows exceed the fact-side FK ndv (TPC-DS q72). For an
-    // unfiltered base table ndv <= rows already, so this leaves it unchanged.
+    // whose surviving rows exceed the fact-side FK ndv. For an unfiltered base
+    // table ndv <= rows already, so this leaves it unchanged.
     //
     // Only keys inside the range both sides span can match, so each side's
     // domain is restricted to that range: a fact references a few years of a

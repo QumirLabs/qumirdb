@@ -205,7 +205,7 @@ void Prune(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& root, const TC
         }
 
         // A filter and HOP pass their input's columns on: drop from the output those only
-        // the operator itself reads (a predicate's p_name in a LIKE, HOP's time column);
+        // the operator itself reads (a column of the predicate, HOP's time column);
         // it still reads them via the child.
         TColumnSet effectiveNeeded = needed;
         if (fun && (TMaybeOp<TFilterOperator>(op) || TMaybeOp<THopOperator>(op))) {

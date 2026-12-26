@@ -106,7 +106,7 @@ are pushed/keyed at the deeper joins.
 ## Disjunctions: factoring and DeriveSideFilter
 
 `FactorConjuncts` rewrites `(a∧x) ∨ (a∧y) ≡ a ∧ (x∨y)` so a join equality buried
-in an `OR` is exposed (TPC-H q19): the common `p_partkey == l_partkey` is hoisted
+in an `OR` is exposed: the common `p_partkey == l_partkey` is hoisted
 to the pool and becomes a key; the reduced `OR` stays as the residual.
 
 For a residual disjunction that still spans both sides, `DeriveSideFilter`
@@ -174,8 +174,8 @@ join left [c_custkey = o_custkey]
 ```
 
   Over aggregated inputs the copy passes the aggregate when the column is a
-  grouping key. TPC-DS q78 joins three per-year aggregates `ss`, `ws` and `cs`
-  with `ss LEFT JOIN ws ON ws_sold_year = ss_sold_year ...` and filters
+  grouping key. For example, a query joins three per-year aggregates `ss`, `ws`
+  and `cs` with `ss LEFT JOIN ws ON ws_sold_year = ss_sold_year ...` and filters
   `ss_sold_year = 2000`; the copies make `ws` and `cs` aggregate one year too.
 
 ## Preserved inputs

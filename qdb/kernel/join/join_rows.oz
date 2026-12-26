@@ -191,7 +191,7 @@
   ;; emitted with a null row pointer when emit_unmatched is set. Pairs are
   ;; (stream row id, row pointer) in (left, right) order. Inlined into the
   ;; generated jr_probe_batch so that its constant arguments fold away in
-  ;; jr_match_chain: left as checks per chain row they cost an inner join 6%.
+  ;; jr_match_chain, which would otherwise check them for every chain row.
   (fun jr_probe_candidates [StoredKey LookupKey]
        ((var table <ref RowTable>) (var s <ref RowScratch>)
         (var pairs <ref PairBuffer>) (var batch <ref TRowSet>)

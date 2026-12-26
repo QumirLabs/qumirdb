@@ -96,8 +96,7 @@ A filter keeps a row only when its predicate is TRUE. When a `WHERE` or
 `HAVING` conjunct compares a column with the subquery value, a NULL value makes
 the conjunct NULL and drops the row anyway. Outer-join simplification
 ([optimizations.md](optimizations.md)) then turns the join into an `inner`
-one, which join reordering can move and equi-join extraction can key (q6 and
-q15 compare a column with the subquery):
+one, which join reordering can move and equi-join extraction can key:
 
 ```
 ... AND c_acctbal > (SELECT avg(c_acctbal) FROM customer WHERE c_acctbal>0)
@@ -108,7 +107,7 @@ filter (> c_acctbal $scalar_0)
    └─ project ($scalar_0 = avg…)           # global aggregate, one row
 ```
 
-Used by q11 (HAVING), q15, q22. Under `IS NULL`, `CASE` or `coalesce`, in an
+Under `IS NULL`, `CASE` or `coalesce`, in an
 `OR` whose other branch does not reject the NULL, and in the SELECT list, the
 join stays `LEFT`. The same rule applies to the LEFT join of a correlated
 subquery below.
@@ -204,8 +203,7 @@ and any other `LIMIT` keeps the row.
 Multiple correlation columns are supported (one join key each, and one group
 key each in a grouped subquery).
 The correlated subquery may itself sit inside an `IN` subquery — it is handled
-recursively while that `IN`'s body is built (q20: correlation on `ps_partkey` and
-`ps_suppkey`).
+recursively while that `IN`'s body is built.
 
 ### Interaction with the optimizer
 
@@ -213,11 +211,11 @@ When the WHERE comparison with `$scalar_N` rejects its NULL, the usual case,
 outer-join simplification makes the decorrelation join inner before join
 ordering. The aggregated subquery is then one more relation of the inner region,
 and the comparison becomes a key of the join that brings it in when it is an
-equality (TPC-H q2), or its residual otherwise (q17, q20). A decorrelation join
+equality, or its residual otherwise. A decorrelation join
 that stays LEFT separates the outer WHERE filter from the inner FROM chain.
 Reorder threads the filter's equalities **through** the LEFT join so the inner
-chain still reorders connectedly, as in the q72 example in
-[join_reorder.md](join_reorder.md).
+chain still reorders connectedly, as in the example in
+[join_reorder.md](join_reorder.md#chain-under-an-outer-join).
 
 The renamed equality `localCol = localCol` only rejects NULL keys, which the
 join would not match anyway. `SimplifySelfEquality` drops it for a non-nullable
