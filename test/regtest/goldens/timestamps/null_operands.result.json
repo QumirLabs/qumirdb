@@ -1,6 +1,6 @@
 {
-  "schema": "<struct (a <named Nullable [i64]>) (b <named Nullable [i64]>) (c <named Nullable [i64]>) (e i64) (f <named Nullable [i32]>) (g <named Nullable [i32]>)>",
+  "schema": "<struct (a <named Nullable [i64]>) (b <named Nullable [i64]>) (c <named Nullable [i64]>) (e i64) (f <named Nullable [i32]>) (g <named Nullable [i32]>) (h i64) (i i64)>",
   "rows": [
-    ["2026-12-26T16:37:25.123456Z", "2026-12-26T16:37:25.123456Z", "P0DT0H0M0.000000S", "P2DT0H0M0.000000S", "2026-12-26", "2026-12-26"]
+    ["2026-12-26T16:37:25.123456Z", "2026-12-26T16:37:25.123456Z", "P0DT0H0M0.000000S", "P2DT0H0M0.000000S", "2026-12-26", "2026-12-26", "P2DT0H0M0.000000S", "P2DT0H0M0.000000S"]
   ]
 }

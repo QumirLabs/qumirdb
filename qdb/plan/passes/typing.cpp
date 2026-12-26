@@ -834,7 +834,9 @@ void CoerceDayInterval(
     const NKernel::TAnnotationContext& context,
     TConstFolder& folder)
 {
+    // A bare NULL beside the INTERVAL is a NULL INTERVAL (BinaryValueTypeWithNull), not days.
     if (!IsIntervalType(NKernel::AnnotateExprType(types, interval, schema, context))
+        || NKernel::IsUntypedNullValue(types, other, schema, context)
         || !IsDayCountType(NKernel::AnnotateExprType(types, other, schema, context)))
     {
         return;
