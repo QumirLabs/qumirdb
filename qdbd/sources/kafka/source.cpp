@@ -81,6 +81,9 @@ std::string TimeText(const TValueType& type, uint64_t key) {
         return std::to_string(key);
     }
     const auto time = static_cast<int64_t>(key ^ SignBit);
+    if (type.Kind == EValueKind::Timestamp) {
+        return FormatTimestamp(time);
+    }
     return type.Kind == EValueKind::Date ? FormatDate(time) : std::to_string(time);
 }
 
@@ -165,10 +168,10 @@ void TKafkaSource::TrackEventTime(const std::string& column) {
     NQumir::NAst::TTypeFactory types;
     const auto type = ValueTypeOf(ParseTypeText(types, found->Type));
     if (!type || (type->Kind != EValueKind::Signed && type->Kind != EValueKind::Unsigned
-            && type->Kind != EValueKind::Date))
+            && type->Kind != EValueKind::Date && type->Kind != EValueKind::Timestamp))
     {
-        throw std::logic_error(std::format("{}: event time column {} is {}, not an integer or a DATE", Path_, column,
-            found->Type));
+        throw std::logic_error(std::format("{}: event time column {} is {}, not an integer, a DATE or a TIMESTAMP",
+            Path_, column, found->Type));
     }
     EventTime_ = TEventTime{.Column = static_cast<size_t>(found - Columns_.begin()), .Type = *type};
 }

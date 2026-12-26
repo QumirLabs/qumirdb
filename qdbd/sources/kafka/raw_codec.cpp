@@ -22,13 +22,17 @@ using NQumir::NAst::TTypePtr;
 // Values are copied as they are: every target of qdb is little-endian, as the codec is.
 static_assert(std::endian::native == std::endian::little);
 
-// The bytes of a column of `type`: an integer, a float or a DATE, which scans read as
-// fixed-width values; none for any other type.
+// The bytes of a column of `type`: an integer, a float, a DATE or a TIMESTAMP, which scans read
+// as fixed-width values; none for any other type.
 std::optional<size_t> ColumnWidth(const TTypePtr& type) {
     if (const auto* date = DateStorageType(type)) {
         return date->Width == TIntegerType::I32
             ? std::optional<size_t>(4)
             : std::nullopt;
+    }
+    // The type text admits only an i64 TIMESTAMP.
+    if (NamedStorageType(type, "TIMESTAMP")) {
+        return 8;
     }
     if (auto maybeInteger = TMaybeType<TIntegerType>(type)) {
         const auto bits = static_cast<size_t>(maybeInteger.Cast()->BitWidth());
@@ -79,7 +83,8 @@ std::expected<TRawCodec, std::string> TRawCodec::Make(
         const auto width = ColumnWidth(type);
         if (!width) {
             return std::unexpected(std::format(
-                "column '{}' has type {}; a raw column is a non-nullable integer, f32, f64 or <named DATE [i32]>",
+                "column '{}' has type {}; a raw column is a non-nullable integer, f32, f64, <named DATE [i32]> or "
+                "<named TIMESTAMP [i64]>",
                 name, PrintTypeText(type)));
         }
         codec.Fields_.push_back({.Offset = codec.RowSize_, .Width = *width});
