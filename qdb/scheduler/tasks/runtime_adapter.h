@@ -4,7 +4,8 @@
 #include <qdb/exec/instrumentation/operator.h>
 #include <qdb/io/io.h>
 #include <qdb/io/rowset_ops.h>
-#include <qdb/kernel/generated.h>
+#include <qdb/kernel/abi.h>
+#include <qdb/kernel/generated_fwd.h>
 #include <qdb/kernel/kept_inputs.h>
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/scheduler/port.h>
