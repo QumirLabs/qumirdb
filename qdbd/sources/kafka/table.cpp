@@ -133,7 +133,7 @@ std::unique_ptr<ISource> TKafkaTable::MakeSource(
     if (rowGroups) {
         partitions.emplace(rowGroups->begin(), rowGroups->end());
     }
-    return std::make_unique<TKafkaSource>(Path_, Columns_, restrictedColumns, Codec_, std::move(partitions),
+    return std::make_unique<TKafkaSource>(Path_, Topic_, Columns_, restrictedColumns, Codec_, std::move(partitions),
         [reader = Reader_, brokers = Brokers_, topic = Topic_, mode = Mode_](int32_t partition, TSourceWake wake) {
             return reader->Read(brokers, topic, partition, mode, std::move(wake));
         });

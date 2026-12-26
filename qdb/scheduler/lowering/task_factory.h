@@ -33,7 +33,9 @@ struct TSchedulerSourceState {
 };
 
 // Source code that reads TSchedulerSourceState::Source until it ends; it waits while the source does.
-std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode();
+// With `watermark` it reports the source's Watermark(): only an event-time scan has one, so the
+// others make no call for it per batch.
+std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode(bool watermark);
 
 struct TLimitBlockingState : TProcessorTaskState<TLimitBlockingState> {
     TLimitBlockingState(int64_t limit, int64_t offset)

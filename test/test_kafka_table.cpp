@@ -1,6 +1,9 @@
+#include "expected_result.h"
 #include "query_answer.h"
+#include "stage_kernel_test_util.h"
 #include "test_types.h"
 #include "test_util.h"
+#include "test_worker_pool.h"
 
 #include <qdbd/actors.h>
 #include <qdbd/actors/compile_thread.h>
@@ -16,9 +19,18 @@
 #include <qdb/catalog/external_module.h>
 #include <qdb/compiler/query.h>
 #include <qdb/io/parquet/table_cache.h>
+#include <qdb/kernel/compiler.h>
+#include <qdb/kernel/spec.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/type_text.h>
+#include <qdb/scheduler/channel.h>
+#include <qdb/scheduler/connections/local.h>
+#include <qdb/scheduler/graph.h>
+#include <qdb/scheduler/impl/threaded_scheduler.h>
+#include <qdb/scheduler/lowering/task_factory.h>
+#include <qdb/scheduler/tasks/hop.h>
+#include <qdb/scheduler/tasks/runtime_adapter.h>
 
 #include <qumir/error.h>
 #include <qumir/parser/type.h>
@@ -35,6 +47,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -54,6 +67,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
@@ -132,6 +146,7 @@ std::unique_ptr<ISource> MakeSource(
     std::ranges::iota(ids, 0);
     auto source = std::make_unique<TKafkaSource>(
         "t.kafka",
+        "events",
         KafkaColumns(fields),
         restrictedColumns,
         std::make_shared<const TRawCodec>(std::move(*codec)),
@@ -269,8 +284,8 @@ TEST(KafkaTable, RefusesAReadThatStartsAndEndsAtTheEnd) {
 
 TEST(KafkaSource, DecodesSeveralRowsPerMessage) {
     auto inbox = MakeInbox();
-    inbox->Push({Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}})});
-    inbox->Push({Pack({{3, 9, 0.125, 20002}})});
+    inbox->Push({{.Value = Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}})}});
+    inbox->Push({{.Value = Pack({{3, 9, 0.125, 20002}})}});
     inbox->Finish();
     auto source = MakeSource(EventsSchema, {inbox});
 
@@ -295,7 +310,7 @@ TEST(KafkaSource, DecodesNarrowColumns) {
     std::string value;
     Append(value, int8_t{-3}, uint16_t{65000}, 2.5f, uint64_t{1} << 63);
     Append(value, int8_t{127}, uint16_t{1}, -0.75f, uint64_t{5});
-    inbox->Push({value});
+    inbox->Push({{.Value = value}});
     auto source = MakeSource("<struct (a i8) (b u16) (c f32) (d u64)>", {inbox});
 
     TRowSet rows;
@@ -314,16 +329,16 @@ TEST(KafkaSource, DecodesNarrowColumns) {
 
 TEST(KafkaSource, SkipsEmptyValues) {
     auto inbox = MakeInbox();
-    inbox->Push({""});
-    inbox->Push({Pack({{1, 7, 1.5, 20000}})});
-    inbox->Push({""});
+    inbox->Push({{.Value = ""}});
+    inbox->Push({{.Value = Pack({{1, 7, 1.5, 20000}})}});
+    inbox->Push({{.Value = ""}});
     auto source = MakeSource(EventsSchema, {inbox});
     TRowSet rows;
     ASSERT_TRUE(source->Next(rows));
     EXPECT_EQ(rows.RowCount, 1);
     Release(&rows);
 
-    inbox->Push({""});
+    inbox->Push({{.Value = ""}});
     inbox->Finish();
     EXPECT_FALSE(source->Next(rows));
     EXPECT_FALSE(source->Waiting());
@@ -331,7 +346,7 @@ TEST(KafkaSource, SkipsEmptyValues) {
 
 TEST(KafkaSource, RefusesAValueOfPartialRows) {
     auto inbox = MakeInbox();
-    inbox->Push({Pack({{1, 7, 1.5, 20000}}) + "x"});
+    inbox->Push({{.Value = Pack({{1, 7, 1.5, 20000}}) + "x"}});
     auto source = MakeSource(EventsSchema, {inbox});
     TRowSet rows;
     try {
@@ -345,7 +360,7 @@ TEST(KafkaSource, RefusesAValueOfPartialRows) {
 
 TEST(KafkaSource, ReadsTheRestrictedColumns) {
     auto inbox = MakeInbox();
-    inbox->Push({Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}})});
+    inbox->Push({{.Value = Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}})}});
     auto source = MakeSource(EventsSchema, {inbox}, std::unordered_set<std::string>{"amount", "ts"});
 
     const auto schema = source->Schema(TestTypes());
@@ -367,7 +382,7 @@ TEST(KafkaSource, FiltersBeforeItDecodesTheOtherColumns) {
     auto source = MakeSource(EventsSchema, {inbox});
     TUserFilter filter;
 
-    inbox->Push({Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}, {3, 7, 4.0, 20002}})});
+    inbox->Push({{.Value = Pack({{1, 7, 1.5, 20000}, {2, 8, -2.25, 20001}, {3, 7, 4.0, 20002}})}});
     TRowSet rows;
     ASSERT_TRUE(source->NextFiltered(rows, filter));
     ASSERT_EQ(rows.RowCount, 3);
@@ -378,7 +393,7 @@ TEST(KafkaSource, FiltersBeforeItDecodesTheOtherColumns) {
     Release(&rows);
 
     // A batch the filter drops whole comes back empty.
-    inbox->Push({Pack({{4, 8, 1.0, 20003}})});
+    inbox->Push({{.Value = Pack({{4, 8, 1.0, 20003}})}});
     inbox->Finish();
     ASSERT_TRUE(source->NextFiltered(rows, filter));
     EXPECT_EQ(rows.RowCount, 0);
@@ -396,8 +411,8 @@ TEST(KafkaSource, WaitsForAnEmptyInbox) {
     EXPECT_TRUE(source->Waiting());
     EXPECT_EQ(*wakes, 0);
 
-    inbox->Push({Pack({{1, 7, 1.5, 20000}})});
-    inbox->Push({Pack({{2, 7, 1.5, 20000}})});
+    inbox->Push({{.Value = Pack({{1, 7, 1.5, 20000}})}});
+    inbox->Push({{.Value = Pack({{2, 7, 1.5, 20000}})}});
     EXPECT_EQ(*wakes, 1);
     ASSERT_TRUE(source->Next(rows));
     EXPECT_EQ(rows.RowCount, 2);
@@ -414,8 +429,8 @@ TEST(KafkaSource, WaitsForAnEmptyInbox) {
 // The partitions of a lane are read one after another; a batch holds one of them.
 TEST(KafkaSource, KeepsPartitionsApart) {
     std::vector<std::shared_ptr<TKafkaInbox>> partitions{MakeInbox(), MakeInbox()};
-    partitions[0]->Push({Pack({{1, 7, 1.5, 20000}})});
-    partitions[1]->Push({Pack({{2, 8, 1.5, 20000}, {3, 8, 1.5, 20000}})});
+    partitions[0]->Push({{.Value = Pack({{1, 7, 1.5, 20000}})}});
+    partitions[1]->Push({{.Value = Pack({{2, 8, 1.5, 20000}, {3, 8, 1.5, 20000}})}});
     for (const auto& inbox : partitions) {
         inbox->Finish();
     }
@@ -428,6 +443,90 @@ TEST(KafkaSource, KeepsPartitionsApart) {
         Release(&rows);
     }
     EXPECT_FALSE(source->Next(rows));
+}
+
+// An event-time scan reports the time of the last row it read, across batches; the rows a filter
+// drops move it too, and a time below zero leaves it at 0.
+TEST(KafkaSource, ReportsTheEventTimeOfTheLastRow) {
+    auto inbox = MakeInbox();
+    auto source = MakeSource(EventsSchema, {inbox});
+    source->TrackEventTime("ts");
+    EXPECT_EQ(source->Watermark(), 0u);
+    TUserFilter filter;
+
+    inbox->Push({{.Offset = 0, .Value = Pack({{-5, 7, 1.0, 20000}, {-2, 8, 1.0, 20000}})}});
+    TRowSet rows;
+    ASSERT_TRUE(source->NextFiltered(rows, filter));
+    EXPECT_EQ(rows.RowCount, 2);
+    EXPECT_EQ(source->Watermark(), 0u);
+    Release(&rows);
+
+    inbox->Push({{.Offset = 1, .Value = Pack({{-2, 7, 1.0, 20000}, {4, 7, 1.0, 20000}})}});
+    inbox->Push({{.Offset = 2, .Value = Pack({{4, 7, 1.0, 20000}, {9, 8, 1.0, 20000}})}});
+    ASSERT_TRUE(source->NextFiltered(rows, filter));
+    EXPECT_EQ(rows.RowCount, 4);
+    EXPECT_EQ(source->Watermark(), 9u);
+    Release(&rows);
+
+    inbox->Push({{.Offset = 3, .Value = Pack({{12, 8, 1.0, 20000}})}});
+    ASSERT_TRUE(source->NextFiltered(rows, filter));
+    EXPECT_EQ(rows.RowCount, 0);
+    EXPECT_EQ(source->Watermark(), 12u);
+    EXPECT_FALSE(source->NextFiltered(rows, filter));
+    EXPECT_TRUE(source->Waiting());
+    EXPECT_EQ(source->Watermark(), 12u);
+}
+
+// A time below the one before it fails the query, also when the row before it came in an earlier
+// batch; the error names the topic, the partition, the offset of the message and both times.
+TEST(KafkaSource, FailsOnAnEventTimeThatGoesDown) {
+    auto expectError = [](ISource& source, const std::string& expected) {
+        TRowSet rows;
+        try {
+            source.Next(rows);
+            ADD_FAILURE() << "no error, expected: " << expected;
+            Release(&rows);
+        } catch (const NQumir::TError& error) {
+            EXPECT_EQ(std::string(error.what()), expected);
+        }
+    };
+    const std::string rule = ", the time of the row before it; event time must not decrease within a partition";
+    {
+        auto inbox = MakeInbox();
+        auto source = MakeSource(EventsSchema, {inbox});
+        source->TrackEventTime("ts");
+        inbox->Push({{.Offset = 3, .Value = Pack({{1, 7, 1.0, 20000}, {5, 7, 1.0, 20000}})}});
+        TRowSet rows;
+        ASSERT_TRUE(source->Next(rows));
+        Release(&rows);
+        // An equal time passes; the message of the row names it.
+        inbox->Push({{.Offset = 4, .Value = Pack({{5, 7, 1.0, 20000}, {6, 7, 1.0, 20000}})}});
+        inbox->Push({{.Offset = 9, .Value = Pack({{7, 7, 1.0, 20000}, {2, 7, 1.0, 20000}})}});
+        expectError(*source, "t.kafka: Kafka topic 'events' partition 0 offset 9: event time 2 in column ts is before 7"
+            + rule);
+    }
+    {
+        auto inbox = MakeInbox();
+        auto source = MakeSource(EventsSchema, {inbox});
+        source->TrackEventTime("day");
+        inbox->Push({{.Offset = 0, .Value = Pack({{1, 7, 1.0, 20000}})}});
+        TRowSet rows;
+        ASSERT_TRUE(source->Next(rows));
+        Release(&rows);
+        EXPECT_EQ(source->Watermark(), 20000u);
+        inbox->Push({{.Offset = 1, .Value = Pack({{2, 7, 1.0, 19999}})}});
+        expectError(*source, "t.kafka: Kafka topic 'events' partition 0 offset 1: event time 2024-10-03 in column day "
+            "is before 2024-10-04" + rule);
+    }
+}
+
+// Event time is checked within a partition: a lane of two partitions, or a time column that is
+// not an integer or a DATE, is a bug of the lowering.
+TEST(KafkaSource, TracksEventTimeOnlyOnALaneOfOnePartition) {
+    EXPECT_THROW(MakeSource(EventsSchema, {MakeInbox(), MakeInbox()})->TrackEventTime("ts"), std::logic_error);
+    EXPECT_THROW(MakeSource(EventsSchema, {MakeInbox()})->TrackEventTime("amount"), std::logic_error);
+    EXPECT_THROW(MakeSource(EventsSchema, {MakeInbox()}, std::unordered_set<std::string>{"user"})->TrackEventTime("ts"),
+        std::logic_error);
 }
 
 namespace {
@@ -597,8 +696,8 @@ public:
         return Dir_.Path();
     }
 
-    TKafkaReader& Reader() {
-        return *Reader_;
+    const std::shared_ptr<TKafkaReader>& Reader() const {
+        return Reader_;
     }
 
     // `keys` are more lines of [kafka], such as "end = latest".
@@ -1076,7 +1175,7 @@ TEST(KafkaErrors, AsksOnceForTheRequestsOfATopic) {
     TKafkaNode node(TKafkaReader::DefaultInboxBytes, Timeout);
     const auto start = std::chrono::steady_clock::now();
     for (auto& answer : answers) {
-        node.Reader().Partitions(kafka.Brokers(), "events", [&answer](std::expected<int32_t, std::string> partitions) {
+        node.Reader()->Partitions(kafka.Brokers(), "events", [&answer](std::expected<int32_t, std::string> partitions) {
             answer.set_value(std::move(partitions));
         });
     }
@@ -1194,7 +1293,7 @@ TEST(KafkaBackpressure, StopsAPausedReadWithoutAnEnd) {
     kafka.Flush();
     TKafkaNode node(1024);
     node.AddKafkaTable("events", kafka.Brokers(), "events", "end = latest");
-    const auto inbox = node.Reader().Read(kafka.Brokers(), "events", 0, TKafkaReadMode{}, [] {});
+    const auto inbox = node.Reader()->Read(kafka.Brokers(), "events", 0, TKafkaReadMode{}, [] {});
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (!inbox->Full() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -1205,4 +1304,186 @@ TEST(KafkaBackpressure, StopsAPausedReadWithoutAnEnd) {
     const auto answer = node.Run("SELECT ts FROM events");
     ASSERT_TRUE(answer) << answer.error().what();
     EXPECT_EQ(SortedRows(*answer), Sorted(expected));
+}
+
+// The Kafka actor hands each value on with its offset: a scan of the mock brokers names the offset
+// of the message whose time goes down.
+TEST(KafkaEventTime, NamesTheOffsetOfTheMessageWhoseTimeGoesDown) {
+    TMockKafka kafka;
+    kafka.CreateTopic("events", 1);
+    for (const auto& times : {std::vector<int64_t>{0, 1}, {2, 3}, {3, 1}}) {
+        std::vector<TRow> rows;
+        for (const auto time : times) {
+            rows.push_back({.Ts = time});
+        }
+        kafka.Produce("events", 0, Value(rows));
+    }
+    kafka.Flush();
+    TKafkaNode node;
+    node.AddKafkaTable("events", kafka.Brokers(), "events", "end = latest");
+    const auto table = TKafkaTable::Load((node.Dir() / "events.kafka").string(), node.Reader());
+    ASSERT_TRUE(table) << table.error().what();
+    const auto source = (*table)->MakeSource(std::vector<int>{0}, std::nullopt, {}, nullptr);
+    source->BindWake([] {});
+    source->TrackEventTime("ts");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    try {
+        for (;;) {
+            TRowSet rows;
+            if (source->Next(rows)) {
+                Release(&rows);
+                continue;
+            }
+            ASSERT_TRUE(source->Waiting()) << "the read ended without an error";
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    } catch (const NQumir::TError& error) {
+        EXPECT_NE(std::string(error.what()).find(
+            "Kafka topic 'events' partition 0 offset 2: event time 1 in column ts is before 3"), std::string::npos)
+            << error.what();
+    }
+    source->BindWake({});
+}
+
+namespace {
+
+// Per window: its start, count(*) and sum(ts).
+using TWindows = std::vector<std::tuple<uint64_t, int64_t, int64_t>>;
+
+struct TClosedWindows {
+    std::mutex Lock;
+    TWindows Windows;
+};
+
+} // namespace
+
+// Why per-partition order is enough: each lane reads one partition, so its W only rises. A gather
+// sends the minimum of its lanes' W, and a later row of partition p has a time >= W_p >= that
+// minimum, so no row is late; it passes batches whole, so each batch of HOP is still sorted. Two
+// partitions with interleaved times through a gather, HOP (tumbling windows of 10) and the windowed
+// aggregate: a silent partition holds every window open, the windows close at the minimum, and the
+// end emits the rest.
+TEST(KafkaEventTime, PartitionLanesCloseWindowsAtTheirMinimum) {
+    using namespace NQdb::NScheduler;
+    auto& types = TestTypes();
+    const auto& rowType = *types.MakeStruct({{"ts", types.MakeInteger()}});
+    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    auto hopPlan = PlanHop(rowType, "ts", {"ts"}, true, 10, 10, 0);
+    ASSERT_TRUE(hopPlan) << hopPlan.error().what();
+    const auto hopCode = MakeHopCode(compiler.CompileHop(rowType, 0), std::move(*hopPlan));
+    // count(*) and sum(ts) by the window start, which HOP adds after ts.
+    const auto& windowed = *types.MakeStruct({{"ts", types.MakeInteger()}, {"window_start", types.MakeInteger()}});
+    const auto spec = NKernel::BuildAggregateKernelSpec(types, TestAnnotation(), windowed, {"window_start"}, {
+        {.Name = "n", .Func = "count"},
+        {.Name = "s", .Func = "sum", .Arg = NQumir::MakeIntrusive<NQumir::NAst::TIdentExpr>(NQumir::TLocation{}, "ts")},
+    });
+    const auto kernel = NTest::CompileAggregateKernel(compiler, spec, EPipelineSinkKind::WindowedAggregate);
+    auto aggregateCode = std::make_shared<TKernelCode>(TKernelCode{
+        .Slot = kernel.Slot,
+        .Words = NTest::AggregateWords(kernel, {}, FallbackPipelineWindowRows,
+            TAggregateWindow{.Column = 1, .Width = 8}),
+    });
+    auto closed = std::make_shared<TClosedWindows>();
+    auto sinkCode = std::make_shared<TSinkCode>([](void* raw, const TRowSet& rows) {
+        auto& windows = *static_cast<TClosedWindows*>(raw);
+        std::lock_guard lock(windows.Lock);
+        for (int64_t row = 0; row < rows.RowCount; ++row) {
+            windows.Windows.emplace_back(
+                reinterpret_cast<const uint64_t*>(rows.Columns[0].Data)[row],
+                reinterpret_cast<const int64_t*>(rows.Columns[1].Data)[row],
+                reinterpret_cast<const int64_t*>(rows.Columns[2].Data)[row]);
+        }
+        return ETaskResult::OK;
+    });
+
+    // Partition p is read by lane p of the gather; its inbox wakes the lane once the scheduler is there.
+    TTaskGraph graph;
+    auto& gather = graph.AddConnection(std::make_unique<TGatherConnection>(4));
+    gather.Resize(2, 1);
+    auto& hopToAggregate = graph.AddConnection(std::make_unique<TOneToOneConnection>(1));
+    auto& aggregateToSink = graph.AddConnection(std::make_unique<TOneToOneConnection>(1));
+    auto wakes = std::make_shared<std::array<std::function<void()>, 2>>();
+    std::array<std::shared_ptr<TKafkaInbox>, 2> inboxes;
+    std::array<TTaskNode*, 2> scans{};
+    for (size_t p = 0; p < 2; ++p) {
+        inboxes[p] = std::make_shared<TKafkaInbox>(TKafkaReader::DefaultInboxBytes, [wakes, p] {
+            (*wakes)[p]();
+        }, [] {});
+        auto state = std::make_shared<NLowering::TSchedulerSourceState>();
+        state->OwnedSource = MakeSource("<struct (ts i64)>", {inboxes[p]});
+        state->Source = state->OwnedSource.get();
+        state->Source->TrackEventTime("ts");
+        scans[p] = &graph.AddOwnedNode(std::make_unique<TSourceTask>(
+            NLowering::MakeSourceCode(true), std::move(state), TOutputPort{.Connection = &gather, .Lane = p}));
+    }
+    auto& hop = graph.AddOwnedNode(std::make_unique<THopTask>(hopCode,
+        TInputPort{.Connection = &gather}, TOutputPort{.Connection = &hopToAggregate}));
+    auto& aggregate = graph.AddOwnedNode(std::make_unique<TKernelTask>(aggregateCode,
+        std::vector{TInputPort{.Connection = &hopToAggregate}}, TOutputPort{.Connection = &aggregateToSink}));
+    auto& sink = graph.AddOwnedNode(std::make_unique<TSinkTask>(
+        sinkCode, closed, TInputPort{.Connection = &aggregateToSink}));
+    for (size_t p = 0; p < 2; ++p) {
+        graph.AddEdge(*scans[p], hop, gather, p, 0);
+    }
+    graph.AddEdge(hop, aggregate, hopToAggregate);
+    graph.AddEdge(aggregate, sink, aggregateToSink);
+
+    TThreadedScheduler scheduler(Unwrap(graph.Seal()), TestWorkerPool(), 2);
+    TSchedulerChannel channel(scheduler);
+    for (size_t p = 0; p < 2; ++p) {
+        (*wakes)[p] = [&channel, scan = scans[p]] {
+            channel.Notify(scan);
+        };
+    }
+    auto push = [&](size_t partition, int64_t offset, std::initializer_list<int64_t> times) {
+        std::string value;
+        for (const auto time : times) {
+            Append(value, time);
+        }
+        inboxes[partition]->Push({{.Offset = offset, .Value = std::move(value)}});
+    };
+    // The windows closed once `count` of them came, with room for a wrong one to come too.
+    auto settle = [&](size_t count) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (;;) {
+            {
+                std::lock_guard lock(closed->Lock);
+                if (closed->Windows.size() >= count || std::chrono::steady_clock::now() >= deadline) {
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        std::lock_guard lock(closed->Lock);
+        return closed->Windows;
+    };
+    std::vector<TWindows> seen;
+    std::thread driver([&] {
+        // W of partition 0 reaches 23; partition 1 has sent nothing, so its W is 0 and nothing closes.
+        push(0, 0, {1, 4, 12});
+        push(0, 1, {15, 23});
+        seen.push_back(settle(0));
+        // The minimum is 14: window 0 closes, window 10 holds 14.
+        push(1, 0, {2, 9, 14});
+        seen.push_back(settle(1));
+        // The minimum is 23: window 10 closes.
+        push(1, 1, {16, 27, 31});
+        seen.push_back(settle(2));
+        // Older than partition 1's 27 and 31, yet not late: window 20 is open.
+        push(0, 2, {24});
+        seen.push_back(settle(2));
+        inboxes[0]->Finish();
+        inboxes[1]->Finish();
+    });
+    const auto run = scheduler.Run();
+    driver.join();
+    ASSERT_TRUE(Succeeded(run));
+    ASSERT_EQ(seen.size(), 4u);
+    EXPECT_EQ(seen[0], TWindows{});
+    EXPECT_EQ(seen[1], (TWindows{{0, 4, 16}}));
+    EXPECT_EQ(seen[2], (TWindows{{0, 4, 16}, {10, 4, 57}}));
+    EXPECT_EQ(seen[3], seen[2]);
+    EXPECT_EQ(closed->Windows, (TWindows{{0, 4, 16}, {10, 4, 57}, {20, 3, 74}, {30, 1, 31}}));
 }

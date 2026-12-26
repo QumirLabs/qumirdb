@@ -2,6 +2,7 @@
 
 #include <qdb/io/parquet/source.h>
 #include <qdb/io/parquet/table_cache.h>
+#include <qdb/plan/types/nullable.h>
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/impl/single_threaded_scheduler.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
@@ -21,7 +22,9 @@
 #include <vector>
 
 #include "expected_result.h"
+#include "mock_source.h"
 #include "test_types.h"
+#include "test_util.h"
 
 using namespace NQdb;
 using namespace NQdb::NScheduler;
@@ -203,7 +206,7 @@ TEST(GraphSpec, ScanPipelineRecordsRoundTrip)
             .Out = {0, 2}, .Path = "/data/t.parquet",
             .Columns = std::vector<std::string>{"a", "b"}, .RowGroups = rowGroups}));
     }
-    spec.Nodes.push_back(Node("source", "u", TParquetScanNode{.Path = "/data/u.parquet"}));
+    spec.Nodes.push_back(Node("source", "u", TParquetScanNode{.Path = "/data/u.parquet", .EventTimeColumn = "ts"}));
     spec.Nodes.push_back(Node("source", "t", TParquetScanNode{
         .Path = "/data/t.parquet", .RowGroups = std::vector<int32_t>{4, 5, 6},
         .Morsels = TScanMorselsSpec{
@@ -246,7 +249,9 @@ TEST(GraphSpec, ScanPipelineRecordsRoundTrip)
     EXPECT_EQ(scan.Columns, (std::vector<std::string>{"a", "b"}));
     EXPECT_EQ(scan.Out.Lane, 2u);
     EXPECT_FALSE(scan.Morsels);
+    EXPECT_FALSE(scan.EventTimeColumn);
     EXPECT_FALSE(std::get<TParquetScanNode>(back.Nodes[3].Body).Columns);
+    EXPECT_EQ(std::get<TParquetScanNode>(back.Nodes[3].Body).EventTimeColumn, "ts");
     const auto& morsels = std::get<TParquetScanNode>(back.Nodes[4].Body).Morsels;
     ASSERT_TRUE(morsels);
     EXPECT_EQ(morsels->Queue, 7u);
@@ -1317,6 +1322,47 @@ TEST(GraphSpec, MaterializedScanLanesFillOneMorselQueue)
     spec.Nodes[0] = MorselLane(0, {0, 1, 2, 5}, {2, 3, 4});
     std::get<TParquetScanNode>(spec.Nodes[0].Body).RowGroups.reset();
     EXPECT_THROW(MaterializeGraph(spec, &sink), std::runtime_error);
+}
+
+// An event-time scan sends the time of its last row after each batch, through the hooks of the
+// mock (ISource::TrackEventTime): a NULL time, whatever its bytes, leaves W as it is. A scan of
+// morsels or of a Parquet file cannot track it.
+TEST(GraphSpec, EventTimeScanSendsTheTimeOfItsLastRow)
+{
+    // The bytes under a NULL are 9 and 20: read as times, they would raise W.
+    std::vector<std::vector<int64_t>> times{{3, 5}, {7, 9}, {20}, {8}};
+    std::vector<uint8_t> masks{0b11, 0b01, 0b0, 0b1};
+    std::vector<TColumn> columns(times.size());
+    std::vector<TRowSet> batches;
+    for (size_t i = 0; i < times.size(); ++i) {
+        columns[i] = TColumn{.Data = reinterpret_cast<char*>(times[i].data()), .Mask = &masks[i]};
+        batches.push_back(TRowSet{.ColumnCount = 1, .RowCount = static_cast<int64_t>(times[i].size()),
+            .Columns = &columns[i], .RefCount = 1});
+    }
+    auto& types = TestTypes();
+    TMockSource table({"ts"}, {MakeNullableType(types, types.MakeInteger())}, batches);
+    table.Stream = true;
+    TGraphSpec spec;
+    spec.Connections = {{.Capacity = 8}};
+    spec.Nodes = {Node("source", "t", TParquetScanNode{.Out = {0, 0}, .Path = table.Path(), .EventTimeColumn = "ts"})};
+    const auto resolver = [&table](const std::string&) -> std::shared_ptr<const ITable> {
+        return Borrow(table);
+    };
+    auto graph = MaterializeGraph(DeserializeGraphSpec(SerializeGraphSpec(spec)), nullptr, {}, nullptr, resolver);
+    auto& source = *static_cast<TSourceTask*>(graph->Nodes()[0]->Task);
+    while (source.Execute() == ETaskResult::OK) {
+    }
+    EXPECT_EQ(LaneItems(*graph->Connections()[0]),
+        (std::vector<std::string>{"r2", "w5", "r2", "w7", "r1", "r1", "w8"}));
+
+    spec.Nodes[0] = MorselLane(0, {0, 1, 2, 5}, {2, 3, 4});
+    EXPECT_NO_THROW(MaterializeGraph(spec));
+    std::get<TParquetScanNode>(spec.Nodes[0].Body).EventTimeColumn = "id";
+    EXPECT_THROW(MaterializeGraph(spec), std::runtime_error);
+    spec.Nodes[0] = Node("source", "t", TParquetScanNode{.Path = DecimalsPath});
+    EXPECT_NO_THROW(MaterializeGraph(spec));
+    std::get<TParquetScanNode>(spec.Nodes[0].Body).EventTimeColumn = "id";
+    EXPECT_THROW(MaterializeGraph(spec), std::logic_error);
 }
 
 TEST(GraphSpec, MaterializationsReuseCachedTableUntilFileIdentityChanges)
