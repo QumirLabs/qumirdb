@@ -3553,8 +3553,8 @@ private:
 };
 
 // Plays the query actor at the end of a pipeline: hands the rows of each chunk
-// to `onRows` and the time of each watermark to `onWatermark`, confirms them to
-// sink `sinkId` and records the finish. A sink on another node sends decoded,
+// to `onRows`, confirms the chunk to sink `sinkId` and records the finish. Like
+// the query actor, it takes no watermark. A sink on another node sends decoded,
 // compacted rows; one on this node hands over its row set.
 class TResultProbe : public IActor {
 public:
@@ -3573,7 +3573,6 @@ public:
             Finished_.store(true);
             return;
         }
-        // Like the query actor, it confirms chunks only.
         ASSERT_EQ(messageId, TDataChunk::MessageId);
         // The chunk releases its rows: a decoded one here, a handed-over one with the blob.
         const auto confirm = [&](const TDataChunk& chunk) {
@@ -3589,8 +3588,10 @@ public:
         }
     }
 
-private:
+protected:
     uint64_t SinkId_;
+
+private:
     std::function<void(const TRowSet&)> OnRows_;
     std::atomic<bool>& Finished_;
 };
@@ -3602,7 +3603,6 @@ public:
     TStageProbe(uint64_t sinkId, std::function<void(const TRowSet&)> onRows, std::atomic<bool>& finished,
         std::function<void(uint64_t)> onWatermark)
         : TResultProbe(sinkId, std::move(onRows), finished)
-        , SinkId_(sinkId)
         , OnWatermark_(std::move(onWatermark))
     {}
 
@@ -3621,7 +3621,6 @@ public:
     }
 
 private:
-    uint64_t SinkId_;
     std::function<void(uint64_t)> OnWatermark_;
 };
 
@@ -4616,6 +4615,10 @@ TEST(DistributedScheduler, WatermarksCrossNodesThroughAShuffleToAGather) {
         return finished.load() || !errors.empty();
     });
     EXPECT_TRUE(finished.load());
+    if (!finished.load()) {
+        // The senders wait for confirms of a failed run: stop them, so the test fails, not hangs.
+        scheduler.Cancel();
+    }
     EXPECT_TRUE(Succeeded(scheduler.Wait()));
     EXPECT_EQ(errors, std::vector<std::string>{});
     cluster.Leader.Send<TPoison>(query, actor, TPoison{});

@@ -10,6 +10,7 @@
 #include <latch>
 #include <memory>
 #include <thread>
+#include <variant>
 #include <vector>
 
 using namespace NQdb::NScheduler;
@@ -185,6 +186,47 @@ TEST(MPSC, DestroysRemainingValues) {
         EXPECT_EQ(destroyed, 0);
     }
     EXPECT_EQ(destroyed, 2);
+}
+
+// TryPush builds a variant's alternative in its cell; Front shows the next value without
+// taking it, the consumer may move from it, and Pop frees the cell and destroys the value once.
+TEST(MPSC, FrontAndPopTakeTheValueInItsCell) {
+    struct TDeleter {
+        int* Destroyed;
+        void operator()(int* value) const {
+            ++*Destroyed;
+            delete value;
+        }
+    };
+    using TPtr = std::unique_ptr<int, TDeleter>;
+    using TValue = std::variant<TPtr, int>;
+    int destroyed = 0;
+    TMPSCQueue<TValue> queue(2);
+    EXPECT_EQ(queue.Front(), nullptr);
+    ASSERT_TRUE(queue.TryPush(TPtr(new int(1), TDeleter{&destroyed})));
+    ASSERT_TRUE(queue.TryPush(2));
+    auto* front = queue.Front();
+    ASSERT_NE(front, nullptr);
+    EXPECT_EQ(queue.Front(), front);
+    auto taken = std::move(std::get<TPtr>(*front));
+    EXPECT_EQ(*taken, 1);
+    // The moved-from value holds its cell until Pop.
+    EXPECT_FALSE(queue.TryPush(3));
+    queue.Pop();
+    EXPECT_EQ(destroyed, 0);
+    taken.reset();
+    EXPECT_EQ(destroyed, 1);
+    // The freed cell takes the next push, across the wraparound.
+    ASSERT_TRUE(queue.TryPush(3));
+    TValue value;
+    ASSERT_TRUE(queue.TryPop(value));
+    EXPECT_EQ(std::get<int>(value), 2);
+    front = queue.Front();
+    ASSERT_NE(front, nullptr);
+    EXPECT_EQ(std::get<int>(*front), 3);
+    queue.Pop();
+    EXPECT_EQ(queue.Front(), nullptr);
+    EXPECT_FALSE(queue.TryPop(value));
 }
 
 TEST(MPSC, WaitsForReservedSlotPublication) {
