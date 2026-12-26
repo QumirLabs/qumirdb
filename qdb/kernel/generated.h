@@ -121,6 +121,25 @@ enum EKernelFlush : int64_t {
     // execute that asks for input, until the port ends.
     KernelFlushHeld = 3,
 };
+// How the host drives the three entries (TKernelTask):
+//
+//   state  = create(&params)                              once, before the first execute
+//   status = execute(state, KernelNoInput, null, &out)    the kernel says what it wants
+//   loop:
+//     push out if it has rows                             at most one output per call
+//     switch status:
+//       NEED_INPUT(p)     read the next item of port p:
+//                           a batch      -> status = execute(state, p, &batch, &out)
+//                           its end      -> status = execute(state, p, null, &out)
+//                           a watermark  -> flush(state, p, bound, &out), see EKernelFlush
+//                           nothing yet  -> the task sleeps until p has an item
+//       PREFER_INPUT(p)   the same, from p or, while p has none, from any other open port
+//       HAS_OUTPUT        status = execute(state, KernelNoInput, null, &out)
+//       FINISHED          end the output lane; no more calls
+//       ERROR             fail the query
+//
+// The batch is lent for the call: a kernel that keeps it moves it out, else the host releases
+// it after the call. A flush leaves the status as it was, so the host reads on as it asked.
 using TKernelCreateFn = void* (*)(const TKernelParams* params);
 using TKernelExecuteFn = int64_t (*)(void* state, int64_t port, TRowSet* input, TRowSet* output);
 using TKernelFlushFn = int64_t (*)(void* state, int64_t port, uint64_t bound, TRowSet* output);
