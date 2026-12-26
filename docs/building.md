@@ -4,6 +4,7 @@
 
 Requirements:
 
+- On x86-64, a CPU with AVX2 (x86-64-v3) to run the build and the packages
 - CMake 3.30+
 - C++23 compiler
 - LLVM
