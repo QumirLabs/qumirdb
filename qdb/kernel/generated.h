@@ -121,7 +121,8 @@ enum EKernelFlush : int64_t {
     // execute that asks for input, until the port ends.
     KernelFlushHeld = 3,
 };
-// How the host drives the three entries (TKernelTask):
+// How the host drives the three entries (TKernelTask). held[p] is the last bound of port p
+// whose flush answered Held, none at first (TKernelTask::Held_).
 //
 //   state  = create(&params)                              once, before the first execute
 //   status = execute(state, KernelNoInput, null, &out)    the kernel says what it wants
