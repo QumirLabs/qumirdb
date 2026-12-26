@@ -112,6 +112,21 @@ auto OutputRows(std::vector<TRowSet> outputs, TRead read) {
 
 using TOptionalPair = std::tuple<std::optional<int64_t>, std::optional<int64_t>>;
 
+// Watermarks a join passed on, each with the count of output batches before it.
+using TWatermarks = std::vector<std::pair<size_t, uint64_t>>;
+
+// Runs `run`, which must fail the join with `error`: qdb_kernel_fail throws a logic_error
+// natively, a runtime_error from the VM.
+template <class TRun>
+void ExpectKernelFailure(TRun&& run, const std::string& error) {
+    try {
+        run();
+        ADD_FAILURE() << "no failure: " << error;
+    } catch (const std::exception& e) {
+        EXPECT_NE(std::string(e.what()).find(error), std::string::npos) << e.what();
+    }
+}
+
 } // namespace
 
 TEST_F(JoinKernel, PairBufferLayout) {
@@ -742,6 +757,128 @@ TEST_P(JoinKernelTask, ManyRowsMatchNestedLoop) {
                 });
             EXPECT_EQ(rows, want);
         }
+    }
+}
+
+namespace {
+
+// An inner join of (lk, lv) and (rk, rv) on lk = rk, and a batch of keys 1 and 2 for either
+// side: each probe batch makes one output.
+struct TWatermarkJoin {
+    explicit TWatermarkJoin(EKernelBackend backend)
+    {
+        using namespace NQumir::NAst;
+        auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
+        const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lv", i64}});
+        const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}, {"rv", i64}});
+        TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = backend});
+        Hash = compiler.CompileJoin(
+            NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner));
+        Cross = compiler.CompileCrossJoin(NKernel::BuildCrossJoinKernelSpec(TestTypes(), leftType, rightType));
+    }
+
+    TRowSet Batch()
+    {
+        return TRowSet{.ColumnCount = 2, .RowCount = 2, .Columns = Columns.data(), .RefCount = 1};
+    }
+
+    NTest::TStageKernelRun HashRun(EJoinBuildSide build) const
+    {
+        return NTest::TStageKernelRun(Hash.Slot, JoinStageWords(Hash, EJoinType::Inner, build), nullptr, 2);
+    }
+
+    TJoinKernels Hash;
+    TGeneratedKernel Cross;
+    std::vector<int64_t> Keys = {1, 2};
+    std::vector<int64_t> Values = {10, 20};
+    std::array<TColumn, 2> Columns = {
+        TColumn{.Data = reinterpret_cast<char*>(Keys.data())},
+        TColumn{.Data = reinterpret_cast<char*>(Values.data())},
+    };
+};
+
+// The outputs of a finished run; releases them.
+size_t OutputCount(NTest::TStageKernelRun& run) {
+    auto outputs = run.TakeOutputs();
+    for (auto& output : outputs) {
+        Release(&output);
+    }
+    return outputs.size();
+}
+
+} // namespace
+
+// A join passes a watermark of its probe input once the build input ended: every pair to come
+// reads a later probe row. While it stores both sides it holds one; once one side ends and the
+// other streams, the held watermark of the streamed side goes out after the next input it asks
+// for, and that of the ended side goes: its stored rows still pair with any row to come.
+TEST_P(JoinKernelTask, PassesAProbeWatermarkOnceTheBuildEnded) {
+    TWatermarkJoin join(GetParam());
+    {
+        SCOPED_TRACE("build left");
+        auto run = join.HashRun(EJoinBuildSide::Left);
+        run.Add(join.Batch(), 0);
+        run.End(0);
+        run.Run();
+        run.Add(join.Batch(), 1);
+        run.PushWatermark(10, 1);
+        run.Run();
+        run.Add(join.Batch(), 1);
+        run.End(1);
+        run.Run();
+        EXPECT_EQ(run.Watermarks(), (TWatermarks{{1, 10}}));
+        EXPECT_EQ(OutputCount(run), 2u);
+    }
+    {
+        SCOPED_TRACE("symmetric");
+        auto run = join.HashRun(EJoinBuildSide::Auto);
+        run.Add(join.Batch(), 1);
+        run.PushWatermark(10, 1);
+        run.Run();
+        run.PushWatermark(5, 0);
+        run.Run();
+        run.Add(join.Batch(), 0);
+        EXPECT_EQ(run.Watermarks(), (TWatermarks{}));
+        run.End(0);
+        run.Run();
+        EXPECT_EQ(run.Watermarks(), (TWatermarks{{1, 10}}));
+        run.Add(join.Batch(), 1);
+        run.End(1);
+        run.Run();
+        EXPECT_EQ(run.Watermarks(), (TWatermarks{{1, 10}}));
+        EXPECT_EQ(OutputCount(run), 2u);
+    }
+    {
+        SCOPED_TRACE("cross join");
+        NTest::TStageKernelRun run(
+            join.Cross.Slot, CrossJoinStageWords(EJoinType::Inner, /*streamRight=*/true, 100), nullptr, 2);
+        run.Add(join.Batch(), 0);
+        run.End(0);
+        run.Run();
+        run.Add(join.Batch(), 1);
+        run.PushWatermark(10, 1);
+        run.Run();
+        run.Add(join.Batch(), 1);
+        run.End(1);
+        run.Run();
+        EXPECT_EQ(run.Watermarks(), (TWatermarks{{1, 10}}));
+        EXPECT_EQ(OutputCount(run), 2u);
+    }
+}
+
+// A build input is a table, which has no watermark: one there is a plan bug.
+TEST_P(JoinKernelTask, FailsOnAWatermarkOfTheBuildInput) {
+    TWatermarkJoin join(GetParam());
+    {
+        auto run = join.HashRun(EJoinBuildSide::Left);
+        run.PushWatermark(10, 0);
+        ExpectKernelFailure([&] { run.Run(); }, "join: a watermark on the build input");
+    }
+    {
+        NTest::TStageKernelRun run(
+            join.Cross.Slot, CrossJoinStageWords(EJoinType::Inner, /*streamRight=*/true, 100), nullptr, 2);
+        run.PushWatermark(10, 0);
+        ExpectKernelFailure([&] { run.Run(); }, "cross join: a watermark on the buffered input");
     }
 }
 
@@ -1547,6 +1684,19 @@ public:
         Run_->Run();
     }
 
+    // Feeds a watermark of the probe input, or of the build input.
+    void Watermark(uint64_t time, bool probe = true)
+    {
+        const auto input = probe ? 1 - Build_ : Build_;
+        Run_->PushWatermark(time, input);
+        Run_->Run();
+    }
+
+    const std::vector<std::pair<size_t, uint64_t>>& Watermarks() const
+    {
+        return Run_->Watermarks();
+    }
+
     void DestroyTask()
     {
         Run_.reset();
@@ -1609,6 +1759,31 @@ TEST_P(RowJoinStage, HoldsProbeBatchesUntilTheTableIsBuilt) {
             EXPECT_EQ(run.Rows(), TRowJoinRows(probeEndsFirst ? 2 : 3, {2, 2, 200}));
         }
     }
+}
+
+// A watermark of the probe input waits while the join holds a probe batch taken before it for
+// the table, and goes out after that batch's rows; with no batch held it goes out at once.
+TEST_P(RowJoinStage, HoldsAProbeWatermarkWhileItHoldsProbeBatches) {
+    for (const auto build : {EJoinBuildSide::Left, EJoinBuildSide::Right}) {
+        SCOPED_TRACE(testing::Message() << "build " << static_cast<int>(build));
+        TRowJoinRun run(GetParam(), build, TestProbeHoldBytes);
+        run.Watermark(5);
+        EXPECT_EQ(run.Watermarks(), (TWatermarks{{0, 5}}));
+        EXPECT_TRUE(run.AddProbe());
+        run.Watermark(10);
+        EXPECT_EQ(run.Watermarks(), (TWatermarks{{0, 5}}));
+        run.FinishBuild();
+        EXPECT_EQ(run.Watermarks(), (TWatermarks{{0, 5}, {1, 10}}));
+        EXPECT_TRUE(run.AddProbe());
+        run.EndProbe();
+        EXPECT_EQ(run.Rows(), TRowJoinRows(2, {2, 2, 200}));
+    }
+}
+
+// The build input is a table, which has no watermark: one there is a plan bug.
+TEST_P(RowJoinStage, FailsOnAWatermarkOfTheBuildInput) {
+    TRowJoinRun run(GetParam(), EJoinBuildSide::Right, TestProbeHoldBytes);
+    ExpectKernelFailure([&] { run.Watermark(10, /*probe=*/false); }, "row join: a watermark on the build input");
 }
 
 // The hold is bounded: at the budget the join leaves the probe side alone and

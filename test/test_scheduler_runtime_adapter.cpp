@@ -2653,28 +2653,6 @@ TEST(SchedulerRuntimeAdapter, KernelTaskCreatesOnceAndReleasesAnEmptyOutput) {
     EXPECT_EQ(output.Fetch(0, none), EFetchResult::FINISHED);
 }
 
-// The kernel task takes no watermark yet: one on its input is a bug.
-TEST(SchedulerRuntimeAdapter, KernelTaskFailsOnAWatermark) {
-    TOneToOneConnection input(1);
-    TOneToOneConnection output(1);
-    input.SetDebugName("stream");
-    auto slot = std::make_shared<TKernelSlot>();
-    slot->Fns = {
-        reinterpret_cast<void*>(&DroppingKernelCreate),
-        reinterpret_cast<void*>(&DroppingKernelExecute),
-    };
-    TKernelTask task(
-        std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
-        {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
-    ASSERT_TRUE(input.PushWatermark(0, 10));
-    try {
-        task.Execute();
-        FAIL() << "the kernel task took a watermark";
-    } catch (const std::logic_error& e) {
-        EXPECT_NE(std::string(e.what()).find("connection stream"), std::string::npos) << e.what();
-    }
-}
-
 namespace {
 
 std::vector<int64_t> SplittingKernelPorts;
@@ -2741,6 +2719,114 @@ TEST(SchedulerRuntimeAdapter, KernelTaskCallsWithoutInputWhileTheKernelHasOutput
     }
     TRowSet none;
     EXPECT_EQ(output.Fetch(0, none), EFetchResult::FINISHED);
+}
+
+namespace {
+
+// The answers a flush plays, one per call: an EKernelFlush and the rows of its output, 0 for
+// none. Calls records each call's port and bound.
+std::vector<std::pair<int64_t, int64_t>> FlushAnswers;
+std::vector<std::pair<int64_t, uint64_t>> FlushCalls;
+
+int64_t ScriptedKernelFlush(void*, int64_t port, uint64_t bound, TRowSet* output) {
+    const auto [answer, rows] = FlushAnswers.at(FlushCalls.size());
+    FlushCalls.emplace_back(port, bound);
+    if (rows) {
+        *output = RowsOnlyOutput(rows);
+    }
+    return answer;
+}
+
+// A kernel that takes every batch and passes none on (DroppingKernelExecute), and flushes by
+// the script.
+std::unique_ptr<TKernelTask> MakeFlushingKernelTask(
+    std::vector<std::pair<int64_t, int64_t>> answers, TOneToOneConnection& input, TOneToOneConnection& output)
+{
+    FlushAnswers = std::move(answers);
+    FlushCalls.clear();
+    auto slot = std::make_shared<TKernelSlot>();
+    slot->Fns = {
+        reinterpret_cast<void*>(&DroppingKernelCreate),
+        reinterpret_cast<void*>(&DroppingKernelExecute),
+        reinterpret_cast<void*>(&ScriptedKernelFlush),
+    };
+    return std::make_unique<TKernelTask>(
+        std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
+        std::vector{TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
+}
+
+using TFlushCalls = std::vector<std::pair<int64_t, uint64_t>>;
+
+} // namespace
+
+// A flush that fills an output is called again with the same bound once the output is out,
+// also after the output was full; the bound it passes then goes after those outputs. Every run
+// that pushes answers OK, which wakes the consumer.
+TEST(SchedulerRuntimeAdapter, KernelTaskResumesAFlushThatFilledAnOutput) {
+    TOneToOneConnection input(2);
+    TOneToOneConnection output(1);
+    auto task = MakeFlushingKernelTask(
+        {{KernelFlushOutput, 1}, {KernelFlushOutput, 2}, {KernelFlushPassed, 0}}, input, output);
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    ASSERT_TRUE(input.PushWatermark(0, 10));
+
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(task->Execute(), ETaskResult::BLOCKED_OUTPUT);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"r1"}));
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"r2"}));
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"w10"}));
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}, {0, 10}, {0, 10}}));
+}
+
+// A held bound is flushed again after each execute that asks for input, not on a wake that
+// brings none, until the kernel passes it. A later bound of its port replaces it, and the
+// port's end drops it.
+TEST(SchedulerRuntimeAdapter, KernelTaskRetriesAHeldBoundAfterEachNeedInput) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(2);
+    TOneToOneConnection output(2);
+    auto task = MakeFlushingKernelTask(
+        {{KernelFlushHeld, 0}, {KernelFlushHeld, 0}, {KernelFlushHeld, 0}, {KernelFlushPassed, 0},
+            {KernelFlushHeld, 0}},
+        input, output);
+    ASSERT_TRUE(input.PushWatermark(0, 10));
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}}));
+
+    ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}, {0, 10}}));
+    ASSERT_TRUE(input.PushWatermark(0, 20));
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"w20"}));
+    EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}, {0, 10}, {0, 20}, {0, 20}}));
+
+    ASSERT_TRUE(input.PushWatermark(0, 30));
+    input.Finish(0);
+    EXPECT_EQ(task->Execute(), ETaskResult::FINISHED);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{}));
+    EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}, {0, 10}, {0, 20}, {0, 20}, {0, 30}}));
+    EXPECT_EQ(destroyCount.load(), 2);
+}
+
+// An answer outside EKernelFlush fails the task.
+TEST(SchedulerRuntimeAdapter, KernelTaskRejectsAFlushAnswerOutsideTheEnum) {
+    TOneToOneConnection input(1);
+    TOneToOneConnection output(1);
+    auto task = MakeFlushingKernelTask({{KernelFlushHeld + 1, 0}}, input, output);
+    ASSERT_TRUE(input.PushWatermark(0, 10));
+    try {
+        task->Execute();
+        FAIL() << "the task took the answer";
+    } catch (const std::logic_error& e) {
+        EXPECT_NE(std::string(e.what()).find("the kernel's flush answered 4"), std::string::npos) << e.what();
+    }
 }
 
 namespace {

@@ -1139,10 +1139,38 @@ void EvaluateLogicEagerly(NQumir::NAst::TTypeFactory& types, NQumir::NAst::TExpr
 
 } // namespace
 
+NQumir::NAst::TExprPtr GenStageFlushAst(
+    NQumir::NAst::TTypeFactory& types,
+    const std::string& op,
+    bool watermarks)
+{
+    using namespace NQumir::NAst;
+    auto i64Type = types.MakeInteger();
+    const auto stage = StageTypes(types);
+    NOz::TFunBuilder flush(op + "_flush");
+    flush
+        .Param("state", stage.PtrU8)
+        .Param("port", i64Type)
+        .Param("bound", types.MakeInteger(TIntegerType::U64))
+        .Param("output", stage.RowSetRef)
+        .Return(i64Type);
+    if (watermarks) {
+        flush.Stmt(NOz::Return(NOz::Call("qdb_" + op + "_flush", {
+            NOz::Ident("state"), NOz::Ident("port"), NOz::Ident("bound"), NOz::Ident("output")})));
+    } else {
+        flush
+            .Stmt(NOz::Call("qdb_kernel_fail", {
+                NOz::String(types, op + ": a watermark reached a stage that takes none")}))
+            .Stmt(NOz::Return(NOz::Call("qdb_kernel_flush_held")));
+    }
+    return std::move(flush).Build();
+}
+
 std::vector<NQumir::NAst::TExprPtr> GenStageEntriesAst(
     NQumir::NAst::TTypeFactory& types,
     const std::string& op,
-    std::vector<NQumir::NAst::TExprPtr> slots)
+    std::vector<NQumir::NAst::TExprPtr> slots,
+    bool watermarks)
 {
     using namespace NQumir::NAst;
     auto i64Type = types.MakeInteger();
@@ -1167,6 +1195,7 @@ std::vector<NQumir::NAst::TExprPtr> GenStageEntriesAst(
     std::vector<TExprPtr> entries;
     entries.push_back(std::move(create).Build());
     entries.push_back(std::move(execute).Build());
+    entries.push_back(GenStageFlushAst(types, op, watermarks));
     return entries;
 }
 

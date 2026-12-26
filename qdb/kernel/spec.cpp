@@ -340,6 +340,7 @@ TOperatorKernelSpec BuildAggregateKernelSpec(
         .Entrypoints = {
             {.Name = "aggregate_create", .Abi = "ptr u8(ptr KernelParams)"},
             {.Name = "aggregate_execute", .Abi = "i64(ptr u8, i64, ptr TRowSet, ref TRowSet)"},
+            {.Name = "aggregate_flush", .Abi = "i64(ptr u8, i64, u64, ref TRowSet)"},
         },
         .SourceModules = {"qumirdb"},
         .EmptyInputGroups = std::move(emptyInputGroups),
@@ -445,6 +446,7 @@ TOperatorKernelSpec BuildJoinKernelSpec(
         .Entrypoints = {
             {.Name = "join_create", .Abi = "ptr u8(ptr KernelParams)"},
             {.Name = "join_execute", .Abi = "i64(ptr u8, i64, ptr TRowSet, ref TRowSet)"},
+            {.Name = "join_flush", .Abi = "i64(ptr u8, i64, u64, ref TRowSet)"},
         },
         .SourceModules = {"qumirdb"},
     };
@@ -485,6 +487,7 @@ TOperatorKernelSpec BuildCrossJoinKernelSpec(
         .Entrypoints = {
             {.Name = "cross_join_create", .Abi = "ptr u8(ptr KernelParams)"},
             {.Name = "cross_join_execute", .Abi = "i64(ptr u8, i64, ptr TRowSet, ref TRowSet)"},
+            {.Name = "cross_join_flush", .Abi = "i64(ptr u8, i64, u64, ref TRowSet)"},
         },
         .SourceModules = {"qumirdb"},
     };

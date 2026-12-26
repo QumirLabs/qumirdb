@@ -182,6 +182,20 @@ public:
         Inputs_[input].Finish(0);
     }
 
+    // Puts a watermark on the queue of an input.
+    void PushWatermark(uint64_t time, size_t input = 0)
+    {
+        if (!Inputs_[input].PushWatermark(0, time)) {
+            throw std::logic_error("stage kernel input is full");
+        }
+    }
+
+    // The watermarks the kernel passed on, each with the count of output batches before it.
+    const std::vector<std::pair<size_t, uint64_t>>& Watermarks() const
+    {
+        return Watermarks_;
+    }
+
     // Whether the kernel took the last batch of an input.
     bool Taken(size_t input) const
     {
@@ -221,11 +235,19 @@ public:
     {
         TTaskExecutionGuard guard(Context_, 0, Counters_);
         const auto result = Task_.Execute();
-        TRowSet output{};
-        while (Output_.Fetch(0, output) == NScheduler::EFetchResult::OK) {
-            Outputs_.push_back(output);
+        for (;;) {
+            TRowSet output{};
+            uint64_t watermark = 0;
+            const auto fetch = Output_.Fetch(0, output, &watermark);
+            if (fetch == NScheduler::EFetchResult::WATERMARK) {
+                Watermarks_.emplace_back(Batches_, watermark);
+            } else if (fetch == NScheduler::EFetchResult::OK) {
+                Outputs_.push_back(output);
+                ++Batches_;
+            } else {
+                return result;
+            }
         }
-        return result;
     }
 
     // Runs the task until it wants a batch or finishes.
@@ -256,6 +278,8 @@ private:
     NScheduler::TOneToOneConnection Output_{1};
     NScheduler::TKernelTask Task_;
     std::vector<TRowSet> Outputs_;
+    size_t Batches_ = 0;
+    std::vector<std::pair<size_t, uint64_t>> Watermarks_;
 };
 
 // Runs the batches through a stage kernel to its end; the caller releases the

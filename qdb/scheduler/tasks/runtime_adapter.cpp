@@ -400,9 +400,6 @@ ETaskResult TSourceTask::Read(const TSourceCode::TNext& next, TRowSet& rowSet) {
 }
 
 ETaskResult TSourceTask::ReadWindowed(TRowSet& rowSet) {
-    if (Code_->Watermark) {
-        throw std::logic_error("source task: a pipeline that reads its scan takes no watermark");
-    }
     if (Finished_) {
         return ETaskResult::FINISHED;
     }
@@ -436,12 +433,25 @@ const std::shared_ptr<const TSourceCode>& TSourceTask::Code() const {
     return Code_;
 }
 
-bool TSourceTask::PushWatermark() {
+uint64_t TSourceTask::RisenWatermark() const {
     if (!Code_->Watermark) {
-        return true;
+        return 0;
     }
     const auto time = Code_->Watermark(State_.get());
-    if (time <= SentWatermark_) {
+    return time > SentWatermark_ ? time : 0;
+}
+
+uint64_t TSourceTask::TakeWatermark() {
+    const auto time = RisenWatermark();
+    if (time) {
+        SentWatermark_ = time;
+    }
+    return time;
+}
+
+bool TSourceTask::PushWatermark() {
+    const auto time = RisenWatermark();
+    if (!time) {
         return true;
     }
     if (!Output_.PushWatermark(time)) {
@@ -958,6 +968,7 @@ TKernelTask::TKernelTask(
       }
     , Inputs_(std::move(inputs))
     , InputEnded_(Inputs_.size(), false)
+    , Held_(Inputs_.size(), 0)
     , Output_(output)
 {}
 
@@ -967,6 +978,7 @@ TKernelTask::TKernelTask(
 {
     Scan_ = std::move(scan);
     InputEnded_.assign(1, false);
+    Held_.assign(1, 0);
 }
 
 TSourceTask* TKernelTask::Scan() const {
@@ -991,14 +1003,14 @@ bool TKernelTask::TryNotifyDependency() noexcept {
     return !Scan_ || Scan_->TryNotifyDependency();
 }
 
-EFetchResult TKernelTask::FetchInput(TRowSet& input, int64_t& port) {
+EFetchResult TKernelTask::FetchInput(TRowSet& input, int64_t& port, uint64_t& watermark) {
     const size_t candidates = Status_ <= KernelPreferInput ? Inputs_.size() : 1;
     for (size_t i = 0; i < candidates; ++i) {
         port = (AskedPort(Status_) + i) % Inputs_.size();
         if (InputEnded_[port]) {
             continue;
         }
-        const auto fetch = Inputs_[port].Fetch(input);
+        const auto fetch = Inputs_[port].Fetch(input, watermark);
         if (fetch != EFetchResult::NO_DATA) {
             return fetch;
         }
@@ -1018,6 +1030,18 @@ ETaskResult TKernelTask::Execute() {
     // scan is a run of its own, as the scan task's push was: the task does not
     // hold a worker for the whole scan.
     for (bool scanned = false; !HasPending_ && !Finished_;) {
+        // A passed bound goes out alone, after the outputs before it (TPendingWatermark).
+        if (Watermark_.Time) {
+            return Watermark_.Push(Output_);
+        }
+        if (FlushPort_ != KernelNoInput) {
+            Flush(FlushPort_, FlushBound_);
+            continue;
+        }
+        if (RetryHeld_) {
+            RetryHeld();
+            continue;
+        }
         TRowSet input = {};
         // The input is lent for the call: a kernel that keeps it moves it out, and
         // this release becomes a no-op. A throwing kernel still releases it.
@@ -1028,25 +1052,49 @@ ETaskResult TKernelTask::Execute() {
                 return ETaskResult::OK;
             }
             port = 0;
+            // The scan's watermark covers the batches read so far, which the kernel has taken
+            // whole: it asks for the next one.
+            if (const auto time = Scan_->TakeWatermark()) {
+                Flush(port, time);
+                continue;
+            }
             const auto read = Scan_->ReadWindowed(input);
-            if (read == ETaskResult::NEED_DATA || read == ETaskResult::WAITING) {
+            if (read == ETaskResult::NEED_DATA) {
                 return read;
+            }
+            if (read == ETaskResult::WAITING) {
+                // Windows close while the source waits, as in TSourceTask::Execute.
+                const auto time = Scan_->TakeWatermark();
+                if (!time) {
+                    return read;
+                }
+                Flush(port, time);
+                continue;
             }
             if (read == ETaskResult::OK) {
                 lent.reset(&input);
                 scanned = true;
             } else {
                 InputEnded_[port] = true;
+                Held_[port] = 0;
             }
         } else if (Status_ != KernelHasOutput) {
-            const auto fetch = FetchInput(input, port);
+            uint64_t watermark = 0;
+            const auto fetch = FetchInput(input, port, watermark);
             if (fetch == EFetchResult::NO_DATA) {
                 return ETaskResult::NEED_DATA;
+            }
+            if (fetch == EFetchResult::WATERMARK) {
+                Flush(port, watermark);
+                continue;
             }
             if (fetch == EFetchResult::OK) {
                 lent.reset(&input);
             } else {
+                // The rows before a held bound are in, and it says nothing of the pairs
+                // they still make with the other inputs.
                 InputEnded_[port] = true;
+                Held_[port] = 0;
             }
         }
         TRowSet output = {};
@@ -1087,6 +1135,7 @@ ETaskResult TKernelTask::Execute() {
                 throw std::logic_error(
                     "kernel task: the kernel asks for input " + std::to_string(asked) + " after its end");
             }
+            RetryHeld_ = std::ranges::any_of(Held_, [](uint64_t bound) { return bound != 0; });
         }
         if (output.RowCount > 0) {
             adopted.release();
@@ -1105,6 +1154,57 @@ ETaskResult TKernelTask::Execute() {
     }
     Output_.Finish();
     return ETaskResult::FINISHED;
+}
+
+void TKernelTask::Flush(int64_t port, uint64_t bound) {
+    TRowSet output = {};
+    int64_t answer = KernelFlushHeld;
+    {
+        TKeptInputsScope kept(Kept_);
+        Kept_.Lend(nullptr);
+        try {
+            answer = Code_->Slot->Call<TKernelFlushFn>(2, State_, port, bound, &output);
+        } catch (...) {
+            DestroyKernelOwnedRowSet(&output);
+            throw;
+        }
+    }
+    std::unique_ptr<TRowSet, void (*)(TRowSet*)> adopted(nullptr, Release);
+    if (output.RowCount > 0 || output.Private) {
+        AdoptKernelOwnedRowSet(output);
+        adopted.reset(&output);
+    }
+    FlushPort_ = KernelNoInput;
+    Held_[port] = 0;
+    if (answer == KernelFlushOutput) {
+        FlushPort_ = port;
+        FlushBound_ = bound;
+    } else if (answer == KernelFlushPassed) {
+        Watermark_.Time = bound;
+    } else if (answer == KernelFlushHeld) {
+        Held_[port] = bound;
+    } else if (answer != KernelFlushTaken) {
+        throw std::logic_error("kernel task: the kernel's flush answered " + std::to_string(answer));
+    }
+    if (output.RowCount > 0) {
+        adopted.release();
+        Pending_ = output;
+        HasPending_ = true;
+    }
+}
+
+void TKernelTask::RetryHeld() {
+    RetryHeld_ = false;
+    for (size_t port = 0; port < Held_.size(); ++port) {
+        if (!Held_[port]) {
+            continue;
+        }
+        Flush(static_cast<int64_t>(port), Held_[port]);
+        // What it hands on goes out first; the other ports wait for the next need-input.
+        if (HasPending_ || Watermark_.Time || FlushPort_ != KernelNoInput) {
+            return;
+        }
+    }
 }
 
 TSinkTask::TSinkTask(

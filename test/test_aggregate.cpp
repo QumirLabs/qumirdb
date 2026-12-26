@@ -2828,6 +2828,21 @@ TEST_P(AggregateKernelTask, AnswersTheCallWithoutInputWithNeedInput) {
     EXPECT_EQ(output.Private, nullptr);
 }
 
+// A plain aggregate ends only with its input: a watermark that reaches it is a plan bug, and
+// its flush fails the query.
+TEST_P(AggregateKernelTask, FailsOnAWatermark) {
+    const auto kernels = Compile();
+    NTest::TStageKernelRun run(kernels.Slot, NTest::AggregateWords(kernels));
+    run.PushWatermark(10);
+    try {
+        run.Run();
+        FAIL() << "the aggregate took a watermark";
+    } catch (const std::exception& e) {
+        EXPECT_NE(std::string(e.what()).find("aggregate: a watermark reached a stage that takes none"),
+            std::string::npos) << e.what();
+    }
+}
+
 // The partial stage hands rows through once its sample shows too little
 // reduction, and empties a table that reaches its group bound.
 TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {

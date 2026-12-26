@@ -62,8 +62,24 @@ enum EKernelStatus : int64_t {
     KernelPreferInput = -4,
 };
 inline constexpr int64_t KernelNoInput = -1;
+// Entry 2, flush, takes a watermark of input port `port`: every later row of the port has an
+// event time at or after `bound` (TWatermark). The host calls it only while the last execute
+// asked for input, and the kernel answers an EKernelFlush. Execute's statuses leave no room
+// for it, so it is an entry of its own.
+enum EKernelFlush : int64_t {
+    // It filled `output`: the host pushes it, then calls flush again with the same bound.
+    KernelFlushOutput = 0,
+    // The bound holds for the output too: the host passes it on.
+    KernelFlushPassed = 1,
+    // The kernel keeps the bound for itself.
+    KernelFlushTaken = 2,
+    // Rows before the bound may still come out: the host calls flush again after the next
+    // execute that asks for input, until the port ends.
+    KernelFlushHeld = 3,
+};
 using TKernelCreateFn = void* (*)(const TKernelParams* params);
 using TKernelExecuteFn = int64_t (*)(void* state, int64_t port, TRowSet* input, TRowSet* output);
+using TKernelFlushFn = int64_t (*)(void* state, int64_t port, uint64_t bound, TRowSet* output);
 
 // Kernel ABI: arguments are pointers, integers up to 64 bits or bool; the
 // result is void, an integer or bool.

@@ -219,9 +219,10 @@ TEST(KernelSpec, BuildsAggregateSpecFromGroupKeysAndAggregates) {
     EXPECT_EQ(spec.Aggregates[0].Func, "sum");
     EXPECT_TRUE(spec.Aggregates[0].HasArg);
     EXPECT_EQ(spec.Aggregates[0].Arg.Name, "v");
-    ASSERT_EQ(spec.Entrypoints.size(), 2u);
+    ASSERT_EQ(spec.Entrypoints.size(), 3u);
     EXPECT_EQ(spec.Entrypoints[0].Name, "aggregate_create");
     EXPECT_EQ(spec.Entrypoints[1].Name, "aggregate_execute");
+    EXPECT_EQ(spec.Entrypoints[2].Name, "aggregate_flush");
     ASSERT_EQ(spec.SourceModules.size(), 1u);
     EXPECT_EQ(spec.SourceModules[0], "qumirdb");
 }
@@ -281,9 +282,10 @@ TEST(KernelSpec, BuildsJoinSpecFromEquiKeys) {
     EXPECT_EQ(spec.JoinKeys[0].Left.Index, 0);
     EXPECT_EQ(spec.JoinKeys[0].Right.Name, "rk");
     EXPECT_EQ(spec.JoinKeys[0].Right.Index, 0);
-    ASSERT_EQ(spec.Entrypoints.size(), 2u);
+    ASSERT_EQ(spec.Entrypoints.size(), 3u);
     EXPECT_EQ(spec.Entrypoints[0].Name, "join_create");
     EXPECT_EQ(spec.Entrypoints[1].Name, "join_execute");
+    EXPECT_EQ(spec.Entrypoints[2].Name, "join_flush");
     ASSERT_EQ(spec.SourceModules.size(), 1u);
     EXPECT_EQ(spec.SourceModules[0], "qumirdb");
 }
@@ -306,9 +308,10 @@ TEST(KernelSpec, BuildsCrossJoinSpec) {
     EXPECT_EQ(spec.JoinType, EJoinType::Inner);
     ASSERT_EQ(spec.InputSchemas.size(), 2u);
     EXPECT_TRUE(spec.JoinKeys.empty());
-    ASSERT_EQ(spec.Entrypoints.size(), 2u);
+    ASSERT_EQ(spec.Entrypoints.size(), 3u);
     EXPECT_EQ(spec.Entrypoints[0].Name, "cross_join_create");
     EXPECT_EQ(spec.Entrypoints[1].Name, "cross_join_execute");
+    EXPECT_EQ(spec.Entrypoints[2].Name, "cross_join_flush");
     ASSERT_EQ(spec.SourceModules.size(), 1u);
     EXPECT_EQ(spec.SourceModules[0], "qumirdb");
 }

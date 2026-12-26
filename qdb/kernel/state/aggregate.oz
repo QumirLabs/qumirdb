@@ -421,7 +421,7 @@
       (return (cast state <ptr u8>))))
 
   ;; Emits the groups of the table; the next batch starts a new one.
-  (fun qdb_partial_aggregate_flush ((var aggregates <ptr AggregateState>) (var output <ref TRowSet>))
+  (fun qdb_partial_aggregate_emit ((var aggregates <ptr AggregateState>) (var output <ref TRowSet>))
        -> i64
     (block
       (var status = (call qdb_aggregate_execute
@@ -466,9 +466,9 @@
           (if (< (// rows (field partial MinReduction)) (+ (field partial EmittedGroups) groups))
             (block
               (field_assign (index partials 0) PassingThrough #t)
-              (return (call qdb_partial_aggregate_flush aggregates output))))))
+              (return (call qdb_partial_aggregate_emit aggregates output))))))
       (if (>= groups (field partial MaxGroups))
         (block
           (field_assign (index partials 0) EmittedGroups (+ (field partial EmittedGroups) groups))
-          (return (call qdb_partial_aggregate_flush aggregates output))))
+          (return (call qdb_partial_aggregate_emit aggregates output))))
       (return status))))

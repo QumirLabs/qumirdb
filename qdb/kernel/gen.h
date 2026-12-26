@@ -129,14 +129,23 @@ NQumir::NAst::TExprPtr SelectedRowsLoopAst(
     NQumir::NAst::TExprPtr body,
     NQumir::NAst::TExprPtr rejected = nullptr);
 
+// The flush entry of the stage kernel of `op` (EKernelFlush): <op>_flush(state, port, bound,
+// output) returns qdb_<op>_flush of the same when the stage takes watermarks. Else it fails
+// the query: only a plan bug sends a watermark there.
+NQumir::NAst::TExprPtr GenStageFlushAst(
+    NQumir::NAst::TTypeFactory& types,
+    const std::string& op,
+    bool watermarks);
+
 // The entries of the stage kernel of `op` (kernel ABI #298), which forward to
 // its library: <op>_create(params) returns qdb_<op>_create(params, slots...),
-// and <op>_execute(state, port, input, output) returns qdb_<op>_execute of the
-// same. slots are the library's function slots (fnptr expressions).
+// <op>_execute(state, port, input, output) returns qdb_<op>_execute of the
+// same, then GenStageFlushAst. slots are the library's function slots (fnptr expressions).
 std::vector<NQumir::NAst::TExprPtr> GenStageEntriesAst(
     NQumir::NAst::TTypeFactory& types,
     const std::string& op,
-    std::vector<NQumir::NAst::TExprPtr> slots);
+    std::vector<NQumir::NAst::TExprPtr> slots,
+    bool watermarks);
 
 // Builds the entry point of a filter step (kernel/state/pipeline.oz):
 // i64 filter_entry(rowSet, selection, arena, regexHandles, tables), which writes

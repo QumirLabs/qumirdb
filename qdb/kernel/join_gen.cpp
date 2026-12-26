@@ -1309,7 +1309,7 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
     finish("join_finalize_stream", finalizeStream());
     slots.push_back(fnptrTo("jt_materialize"));
     slots.push_back(fnptrTo("jt_destroy"));
-    for (auto& entry : GenStageEntriesAst(types, "join", std::move(slots))) {
+    for (auto& entry : GenStageEntriesAst(types, "join", std::move(slots), /*watermarks=*/true)) {
         program.push_back(std::move(entry));
     }
     return Oz::Block(std::move(program));
@@ -1383,7 +1383,7 @@ std::vector<NQumir::NAst::TExprPtr> GenCrossJoinStageAst(
         slot(keepsUnmatchedRight, "xj_emit_unmatched_right",
             {rowSetPtrType, i64Type, u8PtrType, pairBufferRefType}),
         slot(true, "jt_materialize", {}),
-    });
+    }, /*watermarks=*/true);
     program.insert(program.end(), std::make_move_iterator(entries.begin()), std::make_move_iterator(entries.end()));
     return program;
 }
@@ -2368,7 +2368,7 @@ std::vector<NQumir::NAst::TExprPtr> GenRowJoinStageAst(
         fnptrTo("jr_materialize"),
         fnptrTo("qdb_instrumentation_rows"),
     };
-    for (auto& entry : GenStageEntriesAst(types, "row_join", std::move(slots))) {
+    for (auto& entry : GenStageEntriesAst(types, "row_join", std::move(slots), /*watermarks=*/true)) {
         program.push_back(std::move(entry));
     }
     return program;
