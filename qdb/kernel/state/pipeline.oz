@@ -3,8 +3,10 @@
 
   ;; An operator on the kernel ABI (#298): qdb_<op>_create takes the KernelParams
   ;; and the fnptrs of the query's entry points (slots) and lays out a private
-  ;; state in the query heap; qdb_<op>_execute is the status loop over it. The
-  ;; generated <op>_create and <op>_execute only forward to them.
+  ;; state in the query heap; qdb_<op>_execute is the status loop over it, and
+  ;; qdb_<op>_flush takes a watermark. The generated <op>_create, <op>_execute and
+  ;; <op>_flush only forward to them; the flush of a stage that takes no watermark
+  ;; fails instead.
 
   ;; A pipeline: the streaming operators of one task, filters and projects (the
   ;; steps), then a sink, compiled into one kernel (Neumann, PVLDB 4(9) 2011).
@@ -104,6 +106,7 @@
     (TailCount i64)
     (Sink <ptr u8>)
     (SinkExecute <fnptr i64 (<ptr u8> i64 <ptr TRowSet> <ref TRowSet>)>)
+    (SinkFlush <fnptr i64 (<ptr u8> i64 u64 <ref TRowSet>)>)
     ;; Whether the sink hands its rows through: null for a sink that never does.
     (SinkPassing <fnptr bool (<ptr u8>)>)
     ;; The rows the steps see: a window of the batch.
@@ -167,6 +170,7 @@
         (TailCount 0)
         (Sink (cast 0 <ptr u8>))
         (SinkExecute (cast 0 <fnptr i64 (<ptr u8> i64 <ptr TRowSet> <ref TRowSet>)>))
+        (SinkFlush (cast 0 <fnptr i64 (<ptr u8> i64 u64 <ref TRowSet>)>))
         (SinkPassing (cast 0 <fnptr bool (<ptr u8>)>))
         (View (cast (call qdb_alloc_zeroed (call builtin::sizeof (cast 0 <ptr TRowSet>))) <ptr TRowSet>))
         (ViewColumns
@@ -287,11 +291,13 @@
        ((var pipeline <ptr u8>)
         (var sink <ptr u8>)
         (var execute <fnptr i64 (<ptr u8> i64 <ptr TRowSet> <ref TRowSet>)>)
+        (var flush <fnptr i64 (<ptr u8> i64 u64 <ref TRowSet>)>)
         (var passing <fnptr bool (<ptr u8>)>))
     (block
       (var states = (cast pipeline <ptr PipelineState>))
       (field_assign (index states 0) Sink sink)
       (field_assign (index states 0) SinkExecute execute)
+      (field_assign (index states 0) SinkFlush flush)
       (field_assign (index states 0) SinkPassing passing)))
 
   ;; Returns the rows the view selects after the step, whose buffers hold
@@ -1021,4 +1027,20 @@
       (field_assign (index pipeline 0) Next 0)
       (field_assign (index pipeline 0) Fresh #t)
       (field_assign (index pipeline 0) TailFresh #t)
-      (return (call qdb_pipeline_windows pipeline input output)))))
+      (return (call qdb_pipeline_windows pipeline input output))))
+
+  ;; Takes a watermark of input port 0 (EKernelFlush). The host flushes only between batches, and
+  ;; the steps keep no row of a batch past it: without a sink the bound holds for the output. A
+  ;; sink answers for itself.
+  (fun qdb_pipeline_flush
+       ((var state <ptr u8>)
+        (var port i64)
+        (var bound u64)
+        (var output <ref TRowSet>)) -> i64
+    (block
+      (var pipeline = (cast state <ptr PipelineState>))
+      (var current = (index pipeline 0))
+      (var sink = (field current Sink))
+      (if (== (cast sink i64) 0)
+        (block (return (call qdb_kernel_flush_passed))))
+      (return (call (field current SinkFlush) sink port bound output)))))

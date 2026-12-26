@@ -135,6 +135,20 @@
       (call qdb_free (cast (field (field st Pairs) Data) <ptr i8>))
       (return (call qdb_kernel_finished))))
 
+  ;; Takes a watermark of port (EKernelFlush). Every pair reads a streamed batch, and the host
+  ;; reads the streamed input only once the buffered one ended: the bound of the streamed input
+  ;; holds for the output. The buffered input carries none.
+  (fun qdb_cross_join_flush
+       ((var state <ptr u8>)
+        (var port i64)
+        (var bound u64)
+        (var output <ref TRowSet>)) -> i64
+    (block
+      (var states = (cast state <ptr CrossJoinState>))
+      (if (!= port (field (index states 0) StreamPort))
+        (block (call qdb_kernel_fail "cross join: a watermark on the buffered input")))
+      (return (call qdb_kernel_flush_passed))))
+
   (fun qdb_cross_join_execute
        ((var state <ptr u8>)
         (var port i64)

@@ -380,6 +380,22 @@
                 (block (return (call qdb_kernel_error))))))))
       (return (call qdb_kernel_finished))))
 
+  ;; Takes a watermark of port (EKernelFlush). Once a side ends, the other streams, and the pairs
+  ;; to come read later batches of it: its bound holds for them. Before that a stored row may
+  ;; still pair with any row to come, so the bound waits. A build side carries none.
+  (fun qdb_join_flush
+       ((var state <ptr u8>)
+        (var port i64)
+        (var bound u64)
+        (var output <ref TRowSet>)) -> i64
+    (block
+      (var states = (cast state <ptr JoinState>))
+      (if (== (field (index states 0) Build) (+ port 1))
+        (block (call qdb_kernel_fail "join: a watermark on the build input")))
+      (if (== (field (index states 0) Mode) (+ port 1))
+        (block (return (call qdb_kernel_flush_passed))))
+      (return (call qdb_kernel_flush_held))))
+
   (fun qdb_join_execute
        ((var state <ptr u8>)
         (var port i64)

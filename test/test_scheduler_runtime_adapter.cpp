@@ -756,12 +756,20 @@ private:
     bool Slept_ = false;
 };
 
-// Source (one batch, then waits with W = 10) -> unary -> probe on the threaded scheduler:
-// the watermark reaches the probe while the source waits.
-TEST(SchedulerRuntimeAdapter, WatermarkReachesItsConsumerWhileTheSourceWaits) {
+// What reads the source in ExpectWatermarkWhileTheSourceWaits.
+enum class EWatermarkHead {
+    Unary,
+    Kernel,
+    // The kernel task reads the scan itself (TSourceTask::ReadWindowed).
+    ScanLane,
+};
+
+// Source (one batch, then waits with W = 10) -> head -> probe on the threaded scheduler: the
+// watermark reaches the probe while the source waits. `kernel` is the code of a kernel head.
+void ExpectWatermarkWhileTheSourceWaits(EWatermarkHead head, std::shared_ptr<const TKernelCode> kernel = nullptr) {
     std::atomic<int> destroyCount = 0;
     auto stream = std::make_shared<TWaitingStream>();
-    auto sourceCode = std::make_shared<TSourceCode>([&destroyCount](void* raw, TRowSet& rowSet) {
+    const auto next = [&destroyCount](void* raw, TRowSet& rowSet) {
         auto& waiting = *static_cast<TWaitingStream*>(raw);
         if (waiting.Calls++ == 0) {
             rowSet = MakeRowSet(1, &destroyCount);
@@ -769,24 +777,39 @@ TEST(SchedulerRuntimeAdapter, WatermarkReachesItsConsumerWhileTheSourceWaits) {
             return ETaskResult::OK;
         }
         return waiting.Release.load(std::memory_order_acquire) ? ETaskResult::FINISHED : ETaskResult::WAITING;
-    });
+    };
+    auto sourceCode = std::make_shared<TSourceCode>(next, next);
     sourceCode->Watermark = [](void* raw) {
         return static_cast<TWaitingStream*>(raw)->Watermark;
     };
 
     TTaskGraph graph;
-    auto sourceToUnary = std::make_unique<TOneToOneConnection>(1);
-    auto unaryToProbe = std::make_unique<TOneToOneConnection>(1);
-    auto* first = sourceToUnary.get();
-    auto* second = unaryToProbe.get();
+    auto sourceToHead = std::make_unique<TOneToOneConnection>(1);
+    auto headToProbe = std::make_unique<TOneToOneConnection>(1);
+    auto* first = sourceToHead.get();
+    auto* second = headToProbe.get();
     std::atomic<uint64_t> seen = 0;
-    auto& source = graph.AddOwnedNode(std::make_unique<TSourceTask>(sourceCode, stream, TOutputPort{.Connection = first}));
-    auto& unary = graph.AddOwnedNode(std::make_unique<TUnaryTask>(
-        std::make_shared<TUnaryCode>([](void*, TRowSet&) {}), nullptr,
-        TInputPort{.Connection = first}, TOutputPort{.Connection = second}));
+    TTaskNode* source = nullptr;
+    TTaskNode* headNode = nullptr;
+    if (head == EWatermarkHead::ScanLane) {
+        headNode = &graph.AddOwnedNode(std::make_unique<TKernelTask>(kernel,
+            std::make_unique<TSourceTask>(sourceCode, stream, TOutputPort{}), TOutputPort{.Connection = second}));
+        source = headNode;
+    } else {
+        source = &graph.AddOwnedNode(
+            std::make_unique<TSourceTask>(sourceCode, stream, TOutputPort{.Connection = first}));
+        if (head == EWatermarkHead::Unary) {
+            headNode = &graph.AddOwnedNode(std::make_unique<TUnaryTask>(
+                std::make_shared<TUnaryCode>([](void*, TRowSet&) {}), nullptr,
+                TInputPort{.Connection = first}, TOutputPort{.Connection = second}));
+        } else {
+            headNode = &graph.AddOwnedNode(std::make_unique<TKernelTask>(kernel,
+                std::vector{TInputPort{.Connection = first}}, TOutputPort{.Connection = second}));
+        }
+        graph.AddOwnedEdge(*source, *headNode, std::move(sourceToHead));
+    }
     auto& probe = graph.AddOwnedNode(std::make_unique<TWatermarkProbe>(TInputPort{.Connection = second}, seen));
-    graph.AddOwnedEdge(source, unary, std::move(sourceToUnary));
-    graph.AddOwnedEdge(unary, probe, std::move(unaryToProbe));
+    graph.AddOwnedEdge(*headNode, probe, std::move(headToProbe));
     const auto sealed = Unwrap(graph.Seal());
 
     TThreadedScheduler scheduler(sealed, TestWorkerPool(), 2);
@@ -801,14 +824,18 @@ TEST(SchedulerRuntimeAdapter, WatermarkReachesItsConsumerWhileTheSourceWaits) {
             // Ends the source, and with it the run.
             stalled = true;
             stream->Release.store(true, std::memory_order_release);
-            channel.Notify(&source);
+            channel.Notify(source);
         }
     });
     const auto run = scheduler.Run();
     waker.join();
     ASSERT_TRUE(Succeeded(run));
-    EXPECT_FALSE(stalled.load()) << "w10 sat in the unary->probe lane for 3 s while the source waited";
+    EXPECT_FALSE(stalled.load()) << "w10 sat in the lane to the probe for 3 s while the source waited";
     EXPECT_EQ(seen.load(), 10u);
+}
+
+TEST(SchedulerRuntimeAdapter, WatermarkReachesItsConsumerWhileTheSourceWaits) {
+    ExpectWatermarkWhileTheSourceWaits(EWatermarkHead::Unary);
 }
 
 struct TPipeline {
@@ -2653,28 +2680,6 @@ TEST(SchedulerRuntimeAdapter, KernelTaskCreatesOnceAndReleasesAnEmptyOutput) {
     EXPECT_EQ(output.Fetch(0, none), EFetchResult::FINISHED);
 }
 
-// The kernel task takes no watermark yet: one on its input is a bug.
-TEST(SchedulerRuntimeAdapter, KernelTaskFailsOnAWatermark) {
-    TOneToOneConnection input(1);
-    TOneToOneConnection output(1);
-    input.SetDebugName("stream");
-    auto slot = std::make_shared<TKernelSlot>();
-    slot->Fns = {
-        reinterpret_cast<void*>(&DroppingKernelCreate),
-        reinterpret_cast<void*>(&DroppingKernelExecute),
-    };
-    TKernelTask task(
-        std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
-        {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
-    ASSERT_TRUE(input.PushWatermark(0, 10));
-    try {
-        task.Execute();
-        FAIL() << "the kernel task took a watermark";
-    } catch (const std::logic_error& e) {
-        EXPECT_NE(std::string(e.what()).find("connection stream"), std::string::npos) << e.what();
-    }
-}
-
 namespace {
 
 std::vector<int64_t> SplittingKernelPorts;
@@ -2741,6 +2746,235 @@ TEST(SchedulerRuntimeAdapter, KernelTaskCallsWithoutInputWhileTheKernelHasOutput
     }
     TRowSet none;
     EXPECT_EQ(output.Fetch(0, none), EFetchResult::FINISHED);
+}
+
+namespace {
+
+// The answers a flush plays, one per call: an EKernelFlush and the rows of its output, 0 for
+// none. Calls records each call's port and bound.
+std::vector<std::pair<int64_t, int64_t>> FlushAnswers;
+std::vector<std::pair<int64_t, uint64_t>> FlushCalls;
+
+int64_t ScriptedKernelFlush(void*, int64_t port, uint64_t bound, TRowSet* output) {
+    const auto [answer, rows] = FlushAnswers.at(FlushCalls.size());
+    FlushCalls.emplace_back(port, bound);
+    if (rows) {
+        *output = RowsOnlyOutput(rows);
+    }
+    return answer;
+}
+
+// A bit per ended input of DroppingTwoPortKernelExecute.
+int DroppingKernelEnded = 0;
+
+// Takes every batch of either input and passes none on, preferring an open input; finishes
+// when both ended.
+int64_t DroppingTwoPortKernelExecute(void*, int64_t port, TRowSet* input, TRowSet* output) {
+    if (input) {
+        *output = TakingOutput(input, 0);
+    } else if (port != KernelNoInput) {
+        DroppingKernelEnded |= 1 << port;
+    }
+    if (DroppingKernelEnded == 3) {
+        return KernelFinished;
+    }
+    return KernelPreferInput - (DroppingKernelEnded & 1);
+}
+
+// A kernel over `inputs` that runs `execute`, and flushes by the script.
+std::unique_ptr<TKernelTask> MakeFlushingKernelTask(
+    std::vector<std::pair<int64_t, int64_t>> answers,
+    std::vector<TOneToOneConnection*> inputs,
+    TOneToOneConnection& output,
+    TKernelExecuteFn execute)
+{
+    FlushAnswers = std::move(answers);
+    FlushCalls.clear();
+    DroppingKernelEnded = 0;
+    auto slot = std::make_shared<TKernelSlot>();
+    slot->Fns = {
+        reinterpret_cast<void*>(&DroppingKernelCreate),
+        reinterpret_cast<void*>(execute),
+        reinterpret_cast<void*>(&ScriptedKernelFlush),
+    };
+    std::vector<TInputPort> ports;
+    for (auto* input : inputs) {
+        ports.push_back(TInputPort{.Connection = input});
+    }
+    return std::make_unique<TKernelTask>(
+        std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}}),
+        std::move(ports), TOutputPort{.Connection = &output});
+}
+
+// A kernel that takes every batch and passes none on (DroppingKernelExecute), and flushes by
+// the script.
+std::unique_ptr<TKernelTask> MakeFlushingKernelTask(
+    std::vector<std::pair<int64_t, int64_t>> answers, TOneToOneConnection& input, TOneToOneConnection& output)
+{
+    return MakeFlushingKernelTask(std::move(answers), {&input}, output, &DroppingKernelExecute);
+}
+
+using TFlushCalls = std::vector<std::pair<int64_t, uint64_t>>;
+
+} // namespace
+
+// A flush that fills an output is called again with the same bound once the output is out,
+// also after the output was full; the bound it passes then goes after those outputs. Every run
+// that pushes answers OK, which wakes the consumer.
+TEST(SchedulerRuntimeAdapter, KernelTaskResumesAFlushThatFilledAnOutput) {
+    TOneToOneConnection input(2);
+    TOneToOneConnection output(1);
+    auto task = MakeFlushingKernelTask(
+        {{KernelFlushOutput, 1}, {KernelFlushOutput, 2}, {KernelFlushPassed, 0}}, input, output);
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    ASSERT_TRUE(input.PushWatermark(0, 10));
+
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(task->Execute(), ETaskResult::BLOCKED_OUTPUT);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"r1"}));
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"r2"}));
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"w10"}));
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}, {0, 10}, {0, 10}}));
+}
+
+// A held bound is flushed again after each execute that asks for input, not on a wake that
+// brings none, until the kernel passes it. A later bound of its port replaces it, and the
+// port's end drops it.
+TEST(SchedulerRuntimeAdapter, KernelTaskRetriesAHeldBoundAfterEachNeedInput) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(2);
+    TOneToOneConnection output(2);
+    auto task = MakeFlushingKernelTask(
+        {{KernelFlushHeld, 0}, {KernelFlushHeld, 0}, {KernelFlushHeld, 0}, {KernelFlushPassed, 0},
+            {KernelFlushHeld, 0}},
+        input, output);
+    ASSERT_TRUE(input.PushWatermark(0, 10));
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}}));
+
+    ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}, {0, 10}}));
+    ASSERT_TRUE(input.PushWatermark(0, 20));
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"w20"}));
+    EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}, {0, 10}, {0, 20}, {0, 20}}));
+
+    ASSERT_TRUE(input.PushWatermark(0, 30));
+    input.Finish(0);
+    EXPECT_EQ(task->Execute(), ETaskResult::FINISHED);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{}));
+    EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}, {0, 10}, {0, 20}, {0, 20}, {0, 30}}));
+    EXPECT_EQ(destroyCount.load(), 2);
+}
+
+// An answer outside EKernelFlush fails the task.
+TEST(SchedulerRuntimeAdapter, KernelTaskRejectsAFlushAnswerOutsideTheEnum) {
+    TOneToOneConnection input(1);
+    TOneToOneConnection output(1);
+    auto task = MakeFlushingKernelTask({{KernelFlushHeld + 1, 0}}, input, output);
+    ASSERT_TRUE(input.PushWatermark(0, 10));
+    try {
+        task->Execute();
+        FAIL() << "the task took the answer";
+    } catch (const std::logic_error& e) {
+        EXPECT_NE(std::string(e.what()).find("the kernel's flush answered 4"), std::string::npos) << e.what();
+    }
+}
+
+// Of the bounds held on several inputs, the retry after a need-input hands on only the first
+// that passes: the bound of the next input waits for the next need-input, so the two never
+// meet in one TPendingWatermark.
+TEST(SchedulerRuntimeAdapter, KernelTaskRetriesHeldBoundsUntilOnePasses) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection left(2);
+    TOneToOneConnection right(2);
+    TOneToOneConnection output(2);
+    auto task = MakeFlushingKernelTask(
+        {{KernelFlushHeld, 0}, {KernelFlushHeld, 0}, {KernelFlushPassed, 0}, {KernelFlushPassed, 0}},
+        {&left, &right}, output, &DroppingTwoPortKernelExecute);
+    ASSERT_TRUE(left.PushWatermark(0, 10));
+    ASSERT_TRUE(right.PushWatermark(0, 20));
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}, {1, 20}}));
+
+    ASSERT_TRUE(left.Push(0, MakeRowSet(1, &destroyCount)));
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"w10"}));
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}, {1, 20}, {0, 10}}));
+
+    ASSERT_TRUE(right.Push(0, MakeRowSet(1, &destroyCount)));
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"w20"}));
+    EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}, {1, 20}, {0, 10}, {1, 20}}));
+    left.Finish(0);
+    right.Finish(0);
+    EXPECT_EQ(task->Execute(), ETaskResult::FINISHED);
+    EXPECT_EQ(destroyCount.load(), 2);
+}
+
+// A bound the kernel takes goes no further and is not flushed again; the rows its flush
+// emitted before go out.
+TEST(SchedulerRuntimeAdapter, KernelTaskPassesNoBoundTheKernelTakes) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(2);
+    TOneToOneConnection output(2);
+    auto task = MakeFlushingKernelTask({{KernelFlushOutput, 2}, {KernelFlushTaken, 0}}, input, output);
+    ASSERT_TRUE(input.PushWatermark(0, 10));
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    ASSERT_TRUE(input.Push(0, MakeRowSet(1, &destroyCount)));
+    input.Finish(0);
+    EXPECT_EQ(task->Execute(), ETaskResult::FINISHED);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"r2"}));
+    EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}, {0, 10}}));
+    EXPECT_EQ(destroyCount.load(), 1);
+}
+
+namespace {
+
+// Passes every batch on, and every watermark.
+int64_t PassingKernelExecute(void*, int64_t port, TRowSet* input, TRowSet* output) {
+    if (port == KernelNoInput) {
+        return KernelNeedInput;
+    }
+    if (!input) {
+        return KernelFinished;
+    }
+    *output = TakingOutput(input, input->RowCount);
+    return KernelNeedInput;
+}
+
+int64_t PassingKernelFlush(void*, int64_t, uint64_t, TRowSet*) {
+    return KernelFlushPassed;
+}
+
+std::shared_ptr<const TKernelCode> PassingKernelCode() {
+    auto slot = std::make_shared<TKernelSlot>();
+    slot->Fns = {
+        reinterpret_cast<void*>(&DroppingKernelCreate),
+        reinterpret_cast<void*>(&PassingKernelExecute),
+        reinterpret_cast<void*>(&PassingKernelFlush),
+    };
+    return std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}});
+}
+
+} // namespace
+
+// A bound a kernel task passes wakes its consumer on the threaded scheduler, also when the
+// task reads its scan itself and the bound rises while the source waits.
+TEST(SchedulerRuntimeAdapter, KernelTaskWatermarkReachesItsConsumerWhileTheSourceWaits) {
+    for (const auto head : {EWatermarkHead::Kernel, EWatermarkHead::ScanLane}) {
+        SCOPED_TRACE(static_cast<int>(head));
+        ExpectWatermarkWhileTheSourceWaits(head, PassingKernelCode());
+    }
 }
 
 namespace {

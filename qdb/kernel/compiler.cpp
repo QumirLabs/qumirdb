@@ -294,7 +294,9 @@ constexpr const char* CacheSchemaVersion = "v1";
 // qdb_batch_window); qdb_observe_step counts the scan as step -1.
 // qdb_rowset_begin zeroes the columns it hands out; qdb_alloc_zeroed is cacheable.
 // TRowSet starts with ColumnCount and RowCount, then Columns.
-constexpr const char* KernelLibVersion = "113";
+// Stage kernels gain entry 2, <op>_flush, which takes a watermark (EKernelFlush), and the window
+// range entries move to 3-5; qdb_partial_aggregate_flush becomes qdb_partial_aggregate_emit.
+constexpr const char* KernelLibVersion = "114";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
@@ -1352,14 +1354,21 @@ void AppendKernelLibrary(
     }
 }
 
+// The names of the stage entries of `op` (GenStageEntriesAst), in the order of the kernel ABI.
+std::vector<std::string> StageEntrypoints(const std::string& op)
+{
+    return {op + "_create", op + "_execute", op + "_flush"};
+}
+
 // Appends the stage entries of `op` (GenStageEntriesAst) to `program`.
 void AppendStageEntries(
     NQumir::NAst::TTypeFactory& types,
     std::vector<NQumir::NAst::TExprPtr>& program,
     const std::string& op,
-    std::vector<NQumir::NAst::TExprPtr> slots)
+    std::vector<NQumir::NAst::TExprPtr> slots,
+    bool watermarks)
 {
-    for (auto& entry : NKernel::GenStageEntriesAst(types, op, std::move(slots))) {
+    for (auto& entry : NKernel::GenStageEntriesAst(types, op, std::move(slots), watermarks)) {
         program.push_back(std::move(entry));
     }
 }
@@ -2111,7 +2120,7 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
         programStmts.push_back(BuildWindowTopAst(types, keys, nullable, topFunc == "row_number"));
     }
     AppendStageEntries(types, programStmts, "window",
-        {FunctionSlot("window_run"), WindowTopSlot(types, !topFunc.empty())});
+        {FunctionSlot("window_run"), WindowTopSlot(types, !topFunc.empty())}, /*watermarks=*/false);
     return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(programStmts));
 }
 
@@ -2177,7 +2186,7 @@ NQumir::NAst::TExprPtr BuildSortProgramAst(
         program.push_back(BuildSortRowIdLessAst(types, keys));
         program.push_back(BuildHeapTopKEntryAst(types));
     }
-    AppendStageEntries(types, program, "sort", SortStageSlots(types, top));
+    AppendStageEntries(types, program, "sort", SortStageSlots(types, top), /*watermarks=*/false);
     return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(program));
 }
 
@@ -2377,7 +2386,8 @@ TPipelineKernel TKernelCompiler::CompilePipeline(
     if (sink) {
         AppendKernelLibrary(*Annotation_.Modules, stmts, "state", "aggregate.oz", "CompilePipeline", true);
         const auto& tableEntries = fused.UniqueEntrypoints[steps.size()];
-        AppendStageEntries(types, stmts, sinkOp, {FunctionSlot(tableEntries[0]), FunctionSlot(tableEntries[1])});
+        AppendStageEntries(types, stmts, sinkOp, {FunctionSlot(tableEntries[0]), FunctionSlot(tableEntries[1])},
+            /*watermarks=*/false);
         auto passing = NKernel::NOz::NullPtr(
             types, Ptr(types, types.MakeFunction({ptrU8}, types.Make<TBoolType>())));
         if (partial) {
@@ -2395,6 +2405,7 @@ TPipelineKernel TKernelCompiler::CompilePipeline(
             NKernel::NOz::Call(sinkOp + "_create",
                 {NKernel::NOz::Call("qdb_pipeline_part", {NKernel::NOz::Ident("pipeline")})}),
             FunctionSlot(sinkOp + "_execute"),
+            FunctionSlot(sinkOp + "_flush"),
             std::move(passing)}));
         if (sink->PassThrough) {
             addStep(EPipelineStepKind::Project, fused.UniqueEntrypoints.back(), sink->PassThrough->DictTables.size());
@@ -2413,9 +2424,10 @@ TPipelineKernel TKernelCompiler::CompilePipeline(
             NKernel::NOz::Ident("state"), NKernel::NOz::Ident("port"),
             NKernel::NOz::Ident("input"), NKernel::NOz::Ident("output")})));
     stmts.push_back(std::move(execute).Build());
+    stmts.push_back(NKernel::GenStageFlushAst(types, "pipeline", /*watermarks=*/true));
 
     PrintKernelAst(Diagnostics_, "pipeline", fused.Program);
-    auto kernel = EmitKernel("pipeline", {"pipeline_create", "pipeline_execute"}, std::move(fused.Program));
+    auto kernel = EmitKernel("pipeline", StageEntrypoints("pipeline"), std::move(fused.Program));
     FinishKernelDiagnostics(Diagnostics_);
     if (table) {
         table->Kernel = kernel.Index;
@@ -2433,7 +2445,7 @@ TGeneratedKernel TKernelCompiler::CompileSort(
 {
     auto program = BuildSortProgramAst(*Annotation_.Modules, keys, inputType, top);
     PrintKernelAst(Diagnostics_, "sort", program);
-    auto kernel = EmitKernel("sort", {"sort_create", "sort_execute"}, std::move(program));
+    auto kernel = EmitKernel("sort", StageEntrypoints("sort"), std::move(program));
     FinishKernelDiagnostics(Diagnostics_);
     return kernel;
 }
@@ -2460,7 +2472,7 @@ TGeneratedKernel TKernelCompiler::CompileWindow(
         *Annotation_.Modules, keys, inputType, partitionKeys, orderKeys, funcs, rangeEntries, topFunc);
     PrintKernelAst(Diagnostics_, "window", program);
 
-    std::vector<std::string> entries = {"window_create", "window_execute"};
+    auto entries = StageEntrypoints("window");
     if (rangeEntries) {
         // In TWindowRangeDispatch order.
         entries.insert(entries.end(), {
@@ -2485,7 +2497,7 @@ int64_t TKernelCompiler::TWindowRangeDispatch::Route(
 {
     using TFn = int64_t(*)(
         TRowSet*, int64_t*, int64_t, int64_t, int64_t*, int64_t*, int64_t*, TRowSet*);
-    return Slot->Call<TFn>(2,
+    return Slot->Call<TFn>(3,
         store, splitters, splitterCount, batch, ranges, offsets, rowIds, tails);
 }
 
@@ -2494,14 +2506,14 @@ int64_t TKernelCompiler::TWindowRangeDispatch::Carries(
     TRowSet* tails, TRowSet* carries) const
 {
     using TFn = int64_t(*)(TRowSet*, int64_t*, int64_t, TRowSet*, TRowSet*);
-    return Slot->Call<TFn>(3, store, splitters, splitterCount, tails, carries);
+    return Slot->Call<TFn>(4, store, splitters, splitterCount, tails, carries);
 }
 
 int64_t TKernelCompiler::TWindowRangeDispatch::Gather(
     TRowSet* store, int64_t* rowIds, int64_t start, int64_t limit, TRowSet* output) const
 {
     using TFn = int64_t(*)(TRowSet*, int64_t*, int64_t, int64_t, TRowSet*);
-    return Slot->Call<TFn>(4, store, rowIds, start, limit, output);
+    return Slot->Call<TFn>(5, store, rowIds, start, limit, output);
 }
 
 namespace {
@@ -2672,10 +2684,10 @@ TGeneratedKernel TKernelCompiler::CompileSumRuns(const NKernel::TOperatorKernelS
     // The stage entries of the kernel ABI: kernel/state/sum_runs.oz runs them,
     // calling sum_runs_entry through the slot create fills.
     AppendKernelLibrary(*Annotation_.Modules, *program, "state", "sum_runs.oz", "CompileSumRuns", true);
-    AppendStageEntries(types, *program, "sum_runs", {FunctionSlot("sum_runs_entry")});
+    AppendStageEntries(types, *program, "sum_runs", {FunctionSlot("sum_runs_entry")}, /*watermarks=*/false);
     auto ast = Oz::Block(std::move(*program));
     PrintKernelAst(Diagnostics_, "sum-runs", ast);
-    auto kernel = EmitKernel("sum-runs", {"sum_runs_create", "sum_runs_execute"}, std::move(ast));
+    auto kernel = EmitKernel("sum-runs", StageEntrypoints("sum_runs"), std::move(ast));
     FinishKernelDiagnostics(Diagnostics_);
     return kernel;
 }
@@ -2723,6 +2735,7 @@ TKernelCompiler::TAggregateProgram TKernelCompiler::BuildAggregateProgram(
         auto printed = spec;
         printed.Entrypoints[0].Name = stage + "_create";
         printed.Entrypoints[1].Name = stage + "_execute";
+        printed.Entrypoints[2].Name = stage + "_flush";
         NKernel::PrintKernelSpec(*Diagnostics_, printed);
         *Diagnostics_ << "=================================\n";
     }
@@ -2879,11 +2892,11 @@ TGroupingSetsKernels TKernelCompiler::CompileGroupingSetsAggregate(
     const auto& mergeTable = fused.UniqueEntrypoints[1];
     AppendStageEntries(*Types_, stmts, "grouping_sets", {
         FunctionSlot(setsTable[0]), FunctionSlot(setsTable[1]),
-        FunctionSlot(mergeTable[0]), FunctionSlot(mergeTable[1])});
+        FunctionSlot(mergeTable[0]), FunctionSlot(mergeTable[1])}, /*watermarks=*/false);
 
     PrintKernelAst(Diagnostics_, "grouping-sets", fused.Program);
     auto kernel = EmitKernel(
-        "grouping-sets", {"grouping_sets_create", "grouping_sets_execute"}, std::move(fused.Program));
+        "grouping-sets", StageEntrypoints("grouping_sets"), std::move(fused.Program));
     FinishKernelDiagnostics(Diagnostics_);
     if (Sink_) {
         auto& generated = (*Sink_)[kernel.Index];
@@ -2979,7 +2992,7 @@ TGeneratedKernel TKernelCompiler::CompileCrossJoin(
 
     auto program = NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(stmts));
     PrintKernelAst(Diagnostics_, "cross-join", program);
-    auto kernel = EmitKernel("cross-join", {"cross_join_create", "cross_join_execute"}, std::move(program));
+    auto kernel = EmitKernel("cross-join", StageEntrypoints("cross_join"), std::move(program));
     FinishKernelDiagnostics(Diagnostics_);
     return kernel;
 }
@@ -3284,7 +3297,7 @@ TRowJoinKernels TKernelCompiler::CompileRowJoin(
         return program;
     };
 
-    std::vector<std::string> entries = {"row_join_create", "row_join_execute"};
+    auto entries = StageEntrypoints("row_join");
     auto program = NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, buildProgram());
     PrintKernelAst(Diagnostics_, "row-join", program);
     auto kernel = EmitKernel("row-join", entries, std::move(program));
@@ -3435,7 +3448,7 @@ TJoinKernels TKernelCompiler::CompileJoin(
         return program;
     };
 
-    std::vector<std::string> entries = {"join_create", "join_execute"};
+    auto entries = StageEntrypoints("join");
 
     auto program = NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, buildProgram());
     PrintKernelAst(Diagnostics_, "join", program);

@@ -243,6 +243,22 @@
                     (block (return (call qdb_kernel_error))))))))))
       (return (call qdb_kernel_finished))))
 
+  ;; Takes a watermark of port (EKernelFlush). Every pair reads a probe batch, so the bound of
+  ;; the probe input holds for the output once no batch taken before it waits for the table.
+  ;; The build input carries none.
+  (fun qdb_row_join_flush
+       ((var state <ptr u8>)
+        (var port i64)
+        (var bound u64)
+        (var output <ref TRowSet>)) -> i64
+    (block
+      (var states = (cast state <ptr RowJoinState>))
+      (if (== port (field (index states 0) BuildPort))
+        (block (call qdb_kernel_fail "row join: a watermark on the build input")))
+      (if (< (field (index states 0) HeldNext) (field (field (index states 0) Held) Count))
+        (block (return (call qdb_kernel_flush_held))))
+      (return (call qdb_kernel_flush_passed))))
+
   (fun qdb_row_join_execute
        ((var state <ptr u8>)
         (var port i64)

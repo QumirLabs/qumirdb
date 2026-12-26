@@ -25,6 +25,7 @@
 
 #include "stage_kernel_test_util.h"
 #include "test_types.h"
+#include "test_util.h"
 
 namespace {
 
@@ -538,6 +539,95 @@ TEST_P(FilterKernelTask, DecodesItsWordsOnceAtCreate) {
         EXPECT_EQ(released, 1);
         DestroyKernelOwnedRowSet(&output);
     }
+}
+
+// A pipeline without a sink keeps no row past its batch: a watermark between two batches goes
+// out between their outputs.
+TEST_P(FilterKernelTask, PassesAWatermarkBetweenItsBatches) {
+    auto kernel = Compile();
+    std::vector<int64_t> first = {0, 2, 3};
+    std::vector<int64_t> second = {5, 1};
+    TColumn columns[] = {
+        {.Data = reinterpret_cast<char*>(first.data())},
+        {.Data = reinterpret_cast<char*>(second.data())},
+    };
+    NTest::TStageKernelRun run(kernel.Slot, NTest::StepWords(kernel, TFilterPlanData{}));
+    run.Add(TRowSet{.ColumnCount = 1, .RowCount = 3, .Columns = &columns[0], .RefCount = 1});
+    run.PushWatermark(10);
+    run.Run();
+    run.Add(TRowSet{.ColumnCount = 1, .RowCount = 2, .Columns = &columns[1], .RefCount = 1});
+    auto outputs = run.Finish();
+
+    EXPECT_EQ(run.Watermarks(), (std::vector<std::pair<size_t, uint64_t>>{{1, 10}}));
+    ASSERT_EQ(outputs.size(), 2u);
+    EXPECT_EQ(outputs[0].RowCount, 2);
+    EXPECT_EQ(outputs[1].RowCount, 1);
+    for (auto& rows : outputs) {
+        Release(&rows);
+    }
+}
+
+// A pipeline that reads its scan in its task (TSourceTask::ReadWindowed) flushes the scan's
+// watermark once the kernel has taken the last window of the batch before it: the rows of
+// all its windows go out first. A watermark that rose while the source waits goes out too.
+TEST_P(FilterKernelTask, FlushesTheScanWatermarkAfterTheLastWindowOfABatch) {
+    auto kernel = Compile();
+    // Per call of the source: the rows it hands out, none for WAITING, and its watermark then.
+    struct TScanCall {
+        std::vector<int64_t> Values;
+        uint64_t Watermark = 0;
+    };
+    struct TScan {
+        std::vector<TScanCall> Calls;
+        size_t Next = 0;
+        uint64_t Watermark = 0;
+        TColumn Column = {};
+    };
+    auto scan = std::make_shared<TScan>(TScan{.Calls = {
+        {.Values = {0, 2, 3, 4, 5}, .Watermark = 10},
+        {.Watermark = 10},
+        {.Watermark = 15},
+        {.Values = {7, 1}, .Watermark = 20},
+    }});
+    const auto next = [](void* raw, TRowSet& rowSet) {
+        auto& state = *static_cast<TScan*>(raw);
+        if (state.Next == state.Calls.size()) {
+            return ETaskResult::FINISHED;
+        }
+        auto& call = state.Calls[state.Next++];
+        state.Watermark = call.Watermark;
+        if (call.Values.empty()) {
+            return ETaskResult::WAITING;
+        }
+        state.Column = {.Data = reinterpret_cast<char*>(call.Values.data())};
+        rowSet = {.ColumnCount = 1, .RowCount = static_cast<int64_t>(call.Values.size()),
+            .Columns = &state.Column, .RefCount = 1};
+        return ETaskResult::OK;
+    };
+    auto code = std::make_shared<TSourceCode>(next, next);
+    code->Watermark = [](void* raw) {
+        return static_cast<TScan*>(raw)->Watermark;
+    };
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
+    TOneToOneConnection output(4);
+    // Windows of two rows: the first batch passes the pipeline in three.
+    TKernelTask task(
+        std::make_shared<TKernelCode>(TKernelCode{
+            .Slot = kernel.Slot, .Words = NTest::StepWords(kernel, TFilterPlanData{}, /*windowRows=*/2)}),
+        std::make_unique<TSourceTask>(code, scan, TOutputPort{}), TOutputPort{.Connection = &output});
+
+    std::vector<ETaskResult> results;
+    std::vector<std::string> items;
+    while (results.size() < 20 && (results.empty() || results.back() != ETaskResult::FINISHED)) {
+        results.push_back(task.Execute());
+        auto taken = LaneItems(output);
+        items.insert(items.end(), taken.begin(), taken.end());
+    }
+    EXPECT_EQ(items, (std::vector<std::string>{"r4", "w10", "w15", "r1", "w20"}));
+    EXPECT_EQ(results, (std::vector<ETaskResult>{
+        ETaskResult::OK, ETaskResult::OK, ETaskResult::WAITING, ETaskResult::OK, ETaskResult::OK,
+        ETaskResult::OK, ETaskResult::FINISHED}));
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, FilterKernelTask, testing::Values(

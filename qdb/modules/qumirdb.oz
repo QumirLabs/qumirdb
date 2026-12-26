@@ -167,6 +167,11 @@
   (fun qdb_kernel_error () -> i64 (block (return -1)))
   ;; The port of the call without input that asks for the next output (KernelNoInput).
   (fun qdb_kernel_no_input () -> i64 (block (return -1)))
+  ;; The answers of a stage kernel's flush (EKernelFlush, qdb/kernel/generated.h).
+  (fun qdb_kernel_flush_output () -> i64 (block (return 0)))
+  (fun qdb_kernel_flush_passed () -> i64 (block (return 1)))
+  (fun qdb_kernel_flush_taken () -> i64 (block (return 2)))
+  (fun qdb_kernel_flush_held () -> i64 (block (return 3)))
 
   ;; The owner record of a rowset a kernel builds (TRowSet.Private), in i64 words:
   ;; the count of buffers, the buffers, the count of taken inputs, the inputs. The

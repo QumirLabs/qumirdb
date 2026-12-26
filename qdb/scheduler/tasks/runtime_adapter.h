@@ -252,10 +252,14 @@ public:
     // For the kernel task that runs the scan's pipeline instead (TKernelTask): the next batch
     // of TSourceCode::NextWindowed. OK, NEED_DATA while the filter waits, WAITING or FINISHED.
     ETaskResult ReadWindowed(TRowSet& rowSet);
+    // For that task too: the source's watermark once it rose above the last one taken, else 0.
+    uint64_t TakeWatermark();
 
 private:
     // The next batch of `next` with rows.
     ETaskResult Read(const TSourceCode::TNext& next, TRowSet& rowSet);
+    // The source's watermark if it rose above the last one sent, else 0.
+    uint64_t RisenWatermark() const;
     // Pushes the source's watermark if it rose; false while the output is full.
     bool PushWatermark();
 
@@ -414,7 +418,8 @@ struct TKernelCode {
 // Drives a stage kernel with input ports 0..n-1 and one output: feeds it the
 // next batch of the port it asks for (of any open port if it only prefers one),
 // or null at that port's end, calls it without input while it has output, and
-// pushes each output batch it fills.
+// pushes each output batch it fills. A watermark of a port it reads goes to the
+// kernel's flush (EKernelFlush), which passes it on, takes it or holds it.
 // It wakes the producers whose lane it has emptied, asked for or not: waking only
 // the asked port's serialized the two pipelines of a symmetric join (TPC-DS SF1
 // +10%, q87 2x). A producer blocked on an unread batch would wake the task back,
@@ -439,7 +444,11 @@ public:
 private:
     // Fetches what Status_ asks for; port gets the input that answered. Every call
     // tries a preferred input first, so the others do not starve it.
-    EFetchResult FetchInput(TRowSet& input, int64_t& port);
+    EFetchResult FetchInput(TRowSet& input, int64_t& port, uint64_t& watermark);
+    // Calls the kernel's flush with the watermark `bound` of `port` and acts on its answer.
+    void Flush(int64_t port, uint64_t bound);
+    // Flushes the held bounds again, after an execute that asked for input.
+    void RetryHeld();
 
     std::shared_ptr<const TKernelCode> Code_;
     TStringArena Strings_;
@@ -455,10 +464,19 @@ private:
     std::vector<TInputPort> Inputs_;
     std::unique_ptr<TSourceTask> Scan_;
     std::vector<bool> InputEnded_;
+    // Per input port, the bound the kernel holds (KernelFlushHeld), 0 for none: flushed again
+    // after each execute that asks for input, dropped at the port's end.
+    std::vector<uint64_t> Held_;
+    bool RetryHeld_ = false;
+    // A flush that filled an output, called again once the output is out.
+    int64_t FlushPort_ = KernelNoInput;
+    uint64_t FlushBound_ = 0;
     TOutputPort Output_;
     // The last call's output until it is pushed.
     TRowSet Pending_ = {};
     bool HasPending_ = false;
+    // A bound the kernel passed, pushed after Pending_.
+    TPendingWatermark Watermark_;
     bool Finished_ = false;
 };
 
