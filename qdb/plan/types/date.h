@@ -165,8 +165,8 @@ inline std::string FormatTimestamp(int64_t micros) {
     return date + std::string(buf, static_cast<size_t>(size));
 }
 
-// The text of an INTERVAL, as qdb_string_from_interval prints it: an XML Schema
-// xs:dayTimeDuration with every field and six fraction digits, [-]PnDTnHnMn.nnnnnnS.
+// The text of an INTERVAL in results: an XML Schema xs:dayTimeDuration with every field
+// and six fraction digits, [-]PnDTnHnMn.nnnnnnS.
 // Hours stay below 24 and minutes and seconds below 60; a day is exactly 86400 s.
 inline std::string FormatInterval(int64_t micros) {
     const uint64_t magnitude = micros < 0 ? 0 - static_cast<uint64_t>(micros) : static_cast<uint64_t>(micros);

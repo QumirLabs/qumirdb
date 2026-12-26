@@ -161,10 +161,6 @@ TExprPtr StringToTimestamp(NQumir::NAst::TTypeFactory&, const TExprPtr& operand,
     return Call("qdb_sql_timestamp", {operand}, loc);
 }
 
-TExprPtr IntervalToString(NQumir::NAst::TTypeFactory& types, const TExprPtr& operand, const TTypePtr&, const TTypePtr&, TLocation loc) {
-    return Call("qdb_string_from_interval", {KernelParamIdent(types, "__arena__", loc), operand}, loc);
-}
-
 bool IsDecimal64(const TTypePtr& type) {
     return DecimalStorageOf(*DecimalSpecOfValueType(type)) == EDecimalStorage::I64;
 }
@@ -322,7 +318,6 @@ const TCastRule CastRules[] = {
     {EKind::Timestamp, EKind::Date, TimestampToDate},
     {EKind::Timestamp, EKind::String, TimestampToString},
     {EKind::String, EKind::Timestamp, StringToTimestamp},
-    {EKind::Interval, EKind::String, IntervalToString},
     {EKind::Integer, EKind::Decimal, IntegerToDecimal},
     {EKind::Float, EKind::Decimal, FloatToDecimal},
     {EKind::Decimal, EKind::Decimal, DecimalToDecimal},
@@ -352,8 +347,8 @@ bool IsUnsupportedToString(EKind from, EKind to) {
 }
 
 // No DATE, TIMESTAMP or INTERVAL casts to a number, nor a number to a TIMESTAMP or INTERVAL
-// (timestamp_s/ms/us and epoch_s/ms/us name the unit). A number casts to a DATE: regression
-// fixtures hold day counts in JSON, which cannot say DATE.
+// (timestamp_s/ms/us and epoch_s/ms/us name the unit), nor an INTERVAL to VARCHAR. A number
+// casts to a DATE: regression fixtures hold day counts in JSON, which cannot say DATE.
 bool IsUnsupportedTemporalCast(EKind from, EKind to) {
     if (from == EKind::Date && (to == EKind::Integer || to == EKind::Float || to == EKind::Decimal)) {
         return true;

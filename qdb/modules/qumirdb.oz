@@ -897,68 +897,6 @@
           (= out [i] (cast (+ (% rest 10) 48) u8))
           (= rest (// rest 10))))))
 
-  ;; The decimal digits of value >= 0.
-  (fun qdb_decimal_digits ((var value i64)) -> i64
-    (block
-      (var digits = 1)
-      (var rest = (// value 10))
-      (while (!= rest 0)
-        (block
-          (= digits (+ digits 1))
-          (= rest (// rest 10))))
-      (return digits)))
-
-  ;; Writes the digits of value >= 0 at out[pos..) and returns the position after them.
-  (fun qdb_write_decimal ((var out <ptr u8>) (var pos i64) (var value i64)) -> i64
-    (block
-      (var end = (+ pos (call qdb_decimal_digits value)))
-      (var rest = value)
-      (var i = end)
-      (while (> i pos)
-        (block
-          (= i (- i 1))
-          (= out [i] (cast (+ (% rest 10) 48) u8))
-          (= rest (// rest 10))))
-      (return end)))
-
-  ;; CAST(<interval> AS VARCHAR): an XML Schema xs:dayTimeDuration with every field and
-  ;; six fraction digits, [-]PnDTnHnMn.nnnnnnS, hours below 24 and minutes and seconds
-  ;; below 60, as FormatInterval (qdb/plan/types/date.h) prints it.
-  (fun qdb_string_from_interval ((var arena <ptr i8>) (var micros i64)) -> StringView
-    (block
-      ;; The magnitude as u64: negating the most negative i64 fits there.
-      (var negative = (< micros 0))
-      (var mag = (cast micros u64))
-      (if negative (block (= mag (- (: 0 u64) mag))))
-      (var days = (cast (// mag (: 86400000000 u64)) i64))
-      (var time = (cast (% mag (: 86400000000 u64)) i64))
-      (var seconds = (// time 1000000))
-      (var hours = (// seconds 3600))
-      (var minutes = (% (// seconds 60) 60))
-      (= seconds (% seconds 60))
-      (var size = (+ (+ 13 (+ (call qdb_decimal_digits days) (call qdb_decimal_digits hours)))
-                     (+ (call qdb_decimal_digits minutes) (call qdb_decimal_digits seconds))))
-      (var pos = 0)
-      (if negative (block (= size (+ size 1))))
-      (var out = (call qdb_string_arena_alloc arena size))
-      (if negative
-        (block
-          (= out [0] (: 45 u8))
-          (= pos 1)))
-      (= out [pos] (: 80 u8))
-      (= pos (call qdb_write_decimal out (+ pos 1) days))
-      (= out [pos] (: 68 u8))
-      (= out [(+ pos 1)] (: 84 u8))
-      (= pos (call qdb_write_decimal out (+ pos 2) hours))
-      (= out [pos] (: 72 u8))
-      (= pos (call qdb_write_decimal out (+ pos 1) minutes))
-      (= out [pos] (: 77 u8))
-      (= pos (call qdb_write_decimal out (+ pos 1) seconds))
-      (= out [pos] (: 46 u8))
-      (call qdb_write_fraction out (+ pos 1) (% time 1000000))
-      (= out [(+ pos 7)] (: 83 u8))
-      (return (cast (struct ((Data out) (Size size))) StringView))))
-
   ;; SQL TRUE is the number 1. Qumir's (cast <bool> i64) is -1, all bits set like a
   ;; vector mask lane, so a SQL conversion calls this function instead of a cast.
   (fun qdb_bool_to_i64 ((var value bool)) -> i64 (attrs inline)

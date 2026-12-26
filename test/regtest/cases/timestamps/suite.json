@@ -34,6 +34,7 @@
     "error_timestamp_s_overflow.sql": {"expect_error": true},
     "error_cast_bigint.sql": {"expect_error": true},
     "error_cast_integer.sql": {"expect_error": true},
+    "error_cast_interval_varchar.sql": {"expect_error": true},
     "error_date_plus_hour.sql": {"expect_error": true},
     "error_plus_month.sql": {"expect_error": true},
     "error_plus_integer.sql": {"expect_error": true},
