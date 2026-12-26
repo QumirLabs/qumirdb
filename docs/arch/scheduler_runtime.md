@@ -225,16 +225,17 @@ and emits an output rowset when it reaches the configured row or byte
 threshold, and at EOF. Pending output is drained before reading another input,
 so backpressure does not grow the buffered set.
 
-Each output copies its rows column by column, so all outputs read the same
-columns in turn. A scan batch of 256K rows is larger than the L2 cache, and every
-output would load it again. The shuffle therefore routes and copies a batch in
-portions: a portion has the rows that fit in half the L2 cache of a core, but
-from 1K to 8K of them, and the other half is left to the output rowsets. A
-portion that has fewer than 32 rows per output on average takes in more of the
-batch, up to all of it, because a copy of a few rows costs more than the cache
-misses it saves. This happens where a selection drops most rows, and in dense
-batches with many outputs (more than 32 for a portion of 1K rows). Portions keep
-the order of the rows in each output.
+The outputs copy their rows column by column, so each of them reads all the
+columns of the batch. The shuffle therefore works through a batch in portions
+that stay in the cache of the core until the last output has read them; the size
+of a portion follows from the width of a row and the cache of the machine. The
+trade-off is that of the vector size in Boncz et al., "MonetDB/X100:
+Hyper-Pipelining Query Execution"
+([CIDR 2005](https://www.cidrdb.org/cidr2005/papers/P19.pdf)): a portion that
+outgrows the cache is read from memory once per output, and one that holds too
+few rows for each output spends its time on the calls. A portion with few
+selected rows therefore takes in more of the batch. The rows of each output keep
+their order.
 
 Aggregate tasks own separate hash table state; compiled aggregate kernels are
 shared.
