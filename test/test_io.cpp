@@ -35,9 +35,12 @@
 #include <arrow/api.h>
 #include <arrow/io/api.h>
 #include <parquet/arrow/writer.h>
+#include <parquet/column_page.h>
 #include <parquet/column_writer.h>
 #include <parquet/file_reader.h>
 #include <parquet/file_writer.h>
+#include <parquet/metadata.h>
+#include <parquet/schema.h>
 
 #include "test_types.h"
 #include "test_util.h"
@@ -1778,6 +1781,77 @@ uint64_t EntryHash(const TStringDictionary& dictionary, int64_t index) {
 }
 
 } // namespace
+
+// A data page may hold no values at all. The scan reads and skips past such pages, and still refuses a
+// chunk with fewer or more values than rows.
+TEST(IOTest, ScanReadsPastEmptyPages) {
+    using EStrings = TParquetColumnScan::EStrings;
+    parquet::SchemaDescriptor schema;
+    schema.Init(parquet::schema::GroupNode::Make("schema", parquet::Repetition::REQUIRED,
+        {parquet::schema::ByteArray("s", parquet::Repetition::REQUIRED)}));
+    // The pages of the rows a, a, b. A PLAIN string is its length and bytes; dictionary indices are
+    // their bit width and a run: twice its length and the index.
+    struct TPage {
+        int32_t Values;
+        std::string Body;
+    };
+    const std::string a("\1\0\0\0a", 5);
+    const std::string b("\1\0\0\0b", 5);
+    const std::vector<TPage> plain = {{0, ""}, {2, a + a}, {0, ""}, {0, ""}, {1, b}, {0, ""}};
+    const std::vector<TPage> indices = {{0, {1}}, {2, {1, 4, 0}}, {0, {1}}, {0, {1}}, {1, {1, 2, 1}}, {0, {1}}};
+    auto fileOf = [&](bool v1, bool dictionary, int64_t rows) {
+        auto output = arrow::io::BufferOutputStream::Create().ValueOrDie();
+        EXPECT_TRUE(output->Write("PAR1", 4).ok());
+        auto footer = parquet::FileMetaDataBuilder::Make(&schema, parquet::default_writer_properties());
+        auto* rowGroup = footer->AppendRowGroup();
+        rowGroup->set_num_rows(rows);
+        auto writer = parquet::PageWriter::Open(output, parquet::Compression::UNCOMPRESSED, rowGroup->NextColumnChunk());
+        if (dictionary) {
+            writer->WriteDictionaryPage({arrow::Buffer::FromString(a + b), 2, parquet::Encoding::PLAIN});
+        }
+        const auto encoding = dictionary ? parquet::Encoding::RLE_DICTIONARY : parquet::Encoding::PLAIN;
+        for (const auto& [values, body] : dictionary ? indices : plain) {
+            const auto buffer = arrow::Buffer::FromString(body);
+            if (v1) {
+                writer->WriteDataPage(parquet::DataPageV1(
+                    buffer, values, encoding, parquet::Encoding::RLE, parquet::Encoding::RLE, buffer->size()));
+            } else {
+                writer->WriteDataPage(parquet::DataPageV2(buffer, values, 0, values, encoding, 0, 0, buffer->size()));
+            }
+        }
+        writer->Close(dictionary, false);
+        rowGroup->Finish(output->Tell().ValueOrDie() - 4, 0);
+        parquet::WriteFileMetaData(*footer->Finish(), output.get());
+        return parquet::ParquetFileReader::Open(
+            std::make_shared<arrow::io::BufferReader>(output->Finish().ValueOrDie()));
+    };
+    for (const bool v1 : {true, false}) {
+        for (const bool dictionary : {true, false}) {
+            for (const auto strings : {EStrings::Values, EStrings::Codes}) {
+                SCOPED_TRACE(testing::Message() << (v1 ? "v1" : "v2") << (dictionary ? " dictionary" : " plain")
+                    << (strings == EStrings::Codes ? " as codes" : " as values"));
+                // The strings of a row group of `rows` rows without its first `skipped`, joined.
+                auto read = [&](int64_t rows, int64_t skipped) {
+                    auto file = fileOf(v1, dictionary, rows);
+                    TParquetColumnScan scan(*file, 0, arrow::utf8(), {0}, arrow::default_memory_pool(), strings);
+                    scan.Skip(skipped);
+                    const auto [values, entries] = scan.Read(rows - skipped);
+                    std::string joined;
+                    for (int64_t row = 0; row < values->length(); ++row) {
+                        joined += entries
+                            ? HandleEntry(entries->Handle, static_cast<const arrow::Int32Array&>(*values).Value(row))
+                            : static_cast<const arrow::StringArray&>(*values).GetString(row);
+                    }
+                    return joined;
+                };
+                EXPECT_EQ(read(3, 0), "aab");
+                EXPECT_EQ(read(3, 2), "b");
+                EXPECT_THROW(read(4, 0), parquet::ParquetException);
+                EXPECT_THROW(read(2, 0), parquet::ParquetException);
+            }
+        }
+    }
+}
 
 // The scan, the kernels (qumirdb.oz) and the browser layout agree on one TColumn.
 TEST(IOTest, ColumnDictionaryEndsTheColumnAbi) {

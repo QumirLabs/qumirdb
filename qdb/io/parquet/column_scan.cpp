@@ -96,6 +96,36 @@ std::shared_ptr<arrow::ResizableBuffer> AllocateResizable(int64_t bytes, arrow::
     return std::move(*allocated);
 }
 
+// A row group read without its empty data pages. They are valid, but Arrow before 28 takes one for the
+// end of the chunk: HasNext() is false at a page without values (apache/arrow#54533).
+class TNonEmptyPages : public parquet::RowGroupReader::Contents {
+public:
+    TNonEmptyPages(std::shared_ptr<parquet::RowGroupReader> rowGroup, arrow::MemoryPool* memoryPool)
+        : RowGroup_(std::move(rowGroup))
+        , Properties_(memoryPool)
+    {}
+
+    std::unique_ptr<parquet::PageReader> GetColumnPageReader(int column) override {
+        auto pages = RowGroup_->GetColumnPageReader(column);
+        pages->set_data_page_filter([](const parquet::DataPageStats& page) {
+            return page.num_values == 0;
+        });
+        return pages;
+    }
+
+    const parquet::RowGroupMetaData* metadata() const override {
+        return RowGroup_->metadata();
+    }
+
+    const parquet::ReaderProperties* properties() const override {
+        return &Properties_;
+    }
+
+private:
+    std::shared_ptr<parquet::RowGroupReader> RowGroup_;
+    parquet::ReaderProperties Properties_;
+};
+
 // The validity bitmap of one Read, allocated at its first NULL.
 struct TNulls {
     // Returns how many of the rows have a value.
@@ -553,16 +583,16 @@ void TParquetColumnScan::TChunk::Yielded(int64_t levels) {
 
 void TParquetColumnScan::OpenNextChunk() {
     const int index = RowGroups_[NextRowGroup_++];
-    auto rowGroup = File_.RowGroup(index);
+    parquet::RowGroupReader rowGroup(std::make_unique<TNonEmptyPages>(File_.RowGroup(index), MemoryPool_));
     ChunkDictionary_.reset();
     DecodedDictionary_.reset();
     // Arrow exposes the dictionary only when the encoding stats prove every data page uses it.
     Chunk_ = {
         .Reader = Strings_ == EStrings::Codes || FixedWidth()
-            ? rowGroup->ColumnWithExposeEncoding(Column_, parquet::ExposedEncoding::DICTIONARY)
-            : parquet::ColumnReader::Make(Descriptor_, rowGroup->GetColumnPageReader(Column_), MemoryPool_),
+            ? rowGroup.ColumnWithExposeEncoding(Column_, parquet::ExposedEncoding::DICTIONARY)
+            : rowGroup.Column(Column_),
         .RowGroup = index,
-        .RowsLeft = rowGroup->metadata()->num_rows(),
+        .RowsLeft = rowGroup.metadata()->num_rows(),
     };
     Chunk_.Yielded(0);
 }
