@@ -1,0 +1,3 @@
+project (one)
+└─ project (s.i)
+   └─ source kernel_locals AS kernel_locals

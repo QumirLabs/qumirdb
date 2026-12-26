@@ -34,12 +34,16 @@ public:
 
     // Sets Type from the input's schema: the input columns plus the window
     // start. The constructor calls it, and the typing pass again once the
-    // input's types are final.
+    // input's types are final. Column pruning then narrows the output to the
+    // columns read above HOP, which may leave out the time column and the window start.
     void AnnotateType(NQumir::NAst::TTypeFactory& types);
-    // The rows of a HOP task: its lowered `input` columns, then $window_start. A pipeline
-    // below HOP drops the columns only its own steps read, so they may be fewer than here.
+    // The rows of a HOP task: the output columns, with their types in the lowered `input`.
     NQumir::NAst::TTypePtr TaskRowType(
         NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TStructType& input) const;
+    // The input columns that HOP outputs, in order; $window_start follows them when
+    // OutputsWindowStart().
+    std::vector<std::string> CarriedColumns() const;
+    bool OutputsWindowStart() const;
     std::vector<TColumnReference> ColumnReferences() const override;
     std::unordered_set<std::string> RequiredColumnsForChild(
         size_t childIdx, const std::unordered_set<std::string>& needed) const override;

@@ -45,12 +45,4 @@ std::expected<void, NQumir::TError> GroupByHopWindows(
     TOperatorPtr& plan,
     const NKernel::TAnnotationContext& context);
 
-// Drops $window_end and the projection over HOP that computes it when nothing reads
-// it, and retypes the plan. Pruning would leave that projection as a step that only
-// passes the columns of HOP on.
-void DropUnreadWindowEnds(
-    NQumir::NAst::TTypeFactory& types,
-    TOperatorPtr& plan,
-    const NKernel::TAnnotationContext& context);
-
 } // namespace NQdb

@@ -14,10 +14,15 @@
 #include <qdb/plan/plan_print.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/scheduler/settings/settings.h>
+#include <qdb/sexp/parser.h>
+
+#include <qumir/parser/core/lexer.h>
+#include <qumir/parser/core/parser.h>
 
 #include <algorithm>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <variant>
@@ -197,6 +202,61 @@ TEST(HopPlan, PruningKeepsTheTimeColumn) {
     auto maybeSource = Find<TSourceOperator>(plan);
     ASSERT_TRUE(maybeSource);
     EXPECT_EQ(ColumnNames(*maybeSource.Cast()), (std::vector<std::string>{"ts", "y"}));
+}
+
+TEST(HopPlan, OutputsOnlyTheColumnsReadAboveIt) {
+    NQdb::TMockSource t({"ts", "x", "y"});
+    std::map<std::string, ITable*> tables = {{"t", &t}};
+
+    // Nothing above reads the time column or the window start, so HOP outputs neither,
+    // and no projection is left over it to drop them.
+    auto plan = OptimizedPlan("SELECT y FROM HOP(t, ts, 5, 10)", tables);
+    ASSERT_NE(plan, nullptr);
+    auto maybeHop = Find<THopOperator>(plan);
+    ASSERT_TRUE(maybeHop);
+    auto hop = maybeHop.Cast();
+    EXPECT_EQ(ColumnNames(*hop), std::vector<std::string>{"y"});
+    ASSERT_EQ(plan->Inputs().size(), 1u);
+    EXPECT_EQ(plan->Inputs().front().Get(), hop.Get());
+
+    const auto nodes = LoweredNodes<NScheduler::THopNode>(plan, NScheduler::EJoinTableKind::Row);
+    ASSERT_FALSE(nodes.empty());
+    for (const auto& node : nodes) {
+        ASSERT_EQ(node.Plan.Outputs.size(), 1u);
+        EXPECT_NE(node.Plan.Outputs[0], node.Plan.TimeColumn);
+        EXPECT_FALSE(node.Plan.WindowStart);
+    }
+}
+
+TEST(HopPlan, NothingReadAboveKeepsTheTimeColumn) {
+    NQdb::TMockSource e({"ts", "v", "x"});
+    NSexp::TRelParserOptions options;
+    options.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
+        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(e), std::string(path));
+    };
+    NQumir::NAst::NCore::TParser parser(TestTypes());
+    for (auto& [name, parse] : NSexp::MakeRelParsers(std::move(options))) {
+        parser.NodeParsers[name] = std::move(parse);
+    }
+    // Typing puts v back into the filter's output before the last pruning, so HOP's
+    // output must follow what its input keeps, not what it had.
+    std::istringstream text(
+        "(rel project (rel hop (rel filter (rel source \"e\") (> v 12)) (time ts) (slide 5) (size 10)) (one 1))");
+    NQumir::NAst::NCore::TTokenStream tokens(text);
+    auto parsed = parser.Parse(tokens);
+    ASSERT_TRUE(parsed.has_value()) << (parsed ? "" : parsed.error().ToString());
+    auto plan = NQumir::StaticPointerCast<IOperator>(*parsed);
+    ApplyPlanPasses(TestTypes(), plan, {.Annotation = TestAnnotation()});
+
+    auto maybeHop = Find<THopOperator>(plan);
+    ASSERT_TRUE(maybeHop);
+    EXPECT_EQ(ColumnNames(*maybeHop.Cast()), std::vector<std::string>{"ts"});
+    const auto nodes = LoweredNodes<NScheduler::THopNode>(plan, NScheduler::EJoinTableKind::Row);
+    ASSERT_FALSE(nodes.empty());
+    for (const auto& node : nodes) {
+        EXPECT_EQ(node.Plan.Outputs, std::vector<int64_t>{node.Plan.TimeColumn});
+        EXPECT_FALSE(node.Plan.WindowStart);
+    }
 }
 
 TEST(HopPlan, RowEstimate) {

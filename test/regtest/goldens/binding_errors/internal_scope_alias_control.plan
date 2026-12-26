@@ -1,4 +1,4 @@
 aggregate keys=[__scope_0]
 └─ project (__scope_0)
-   └─ project (__scope_0, __scope_1)
+   └─ project (__scope_0)
       └─ source t AS t
