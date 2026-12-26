@@ -2981,6 +2981,343 @@ INSTANTIATE_TEST_SUITE_P(Backends, AggregateKernelTask, testing::Values(
 #endif
     EKernelBackend::Vm));
 
+namespace {
+
+// A row of a windowed batch. A row with Selected false is dropped by the batch's
+// selection, and its window start is garbage: 1 + its index, below the bounds the
+// tests push, so a sink that read it would fail on a late row.
+struct TWindowedRow {
+    uint64_t Window = 0;
+    int64_t Key = 0;
+    int64_t Value = 0;
+    bool Selected = true;
+};
+
+// A batch of (k i64, w, v i64), w of `width` bytes; it stays the caller's.
+class TWindowedBatch {
+public:
+    explicit TWindowedBatch(const std::vector<TWindowedRow>& rows, int64_t width = 8)
+        : Starts_(rows.size() * width)
+    {
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const uint64_t start = rows[i].Selected ? rows[i].Window : 1 + i;
+            std::memcpy(Starts_.data() + i * width, &start, width);
+            Keys_.push_back(rows[i].Key);
+            Values_.push_back(rows[i].Value);
+            Selection_.push_back(rows[i].Selected ? 1 : 0);
+            Dropped_ = Dropped_ || !rows[i].Selected;
+        }
+        Columns_ = {
+            TColumn{.Data = reinterpret_cast<char*>(Keys_.data())},
+            TColumn{.Data = Starts_.data()},
+            TColumn{.Data = reinterpret_cast<char*>(Values_.data())},
+        };
+    }
+
+    TRowSet RowSet()
+    {
+        return TRowSet{
+            .ColumnCount = 3,
+            .RowCount = static_cast<int64_t>(Keys_.size()),
+            .Columns = Columns_.data(),
+            .Selection = Dropped_ ? Selection_.data() : nullptr,
+            .RefCount = 1,
+        };
+    }
+
+private:
+    std::vector<char> Starts_;
+    std::vector<int64_t> Keys_;
+    std::vector<int64_t> Values_;
+    std::vector<uint8_t> Selection_;
+    bool Dropped_ = false;
+    std::array<TColumn, 3> Columns_;
+};
+
+// The groups of one window as an output holds them: its start and sum(v) by k.
+struct TWindowGroups {
+    uint64_t Start = 0;
+    std::map<int64_t, int64_t> Sums;
+
+    bool operator==(const TWindowGroups&) const = default;
+};
+
+std::ostream& operator<<(std::ostream& out, const TWindowGroups& window) {
+    out << "{w" << window.Start << ":";
+    for (const auto& [key, sum] : window.Sums) {
+        out << " " << key << "=" << sum;
+    }
+    return out << "}";
+}
+
+// The window of each output, which must hold one window; releases them.
+std::vector<TWindowGroups> WindowsOf(std::vector<TRowSet> outputs, int64_t width = 8) {
+    std::vector<TWindowGroups> windows;
+    for (auto& output : outputs) {
+        EXPECT_EQ(output.ColumnCount, 3);
+        EXPECT_GT(output.RowCount, 0);
+        TWindowGroups window;
+        for (int64_t row = 0; row < output.RowCount; ++row) {
+            uint64_t start = 0;
+            std::memcpy(&start, output.Columns[0].Data + row * width, width);
+            if (row == 0) {
+                window.Start = start;
+            }
+            EXPECT_EQ(start, window.Start) << "an output holds two windows";
+            const auto key = reinterpret_cast<const int64_t*>(output.Columns[1].Data)[row];
+            window.Sums[key] = reinterpret_cast<const int64_t*>(output.Columns[2].Data)[row];
+        }
+        windows.push_back(std::move(window));
+        Release(&output);
+    }
+    return windows;
+}
+
+// The windowed final aggregate (Watermarks-plan, stage 4): sum(v) by (w, k) over
+// (k, w, v), windowed by w, its first key in input column 1, on its real kernel for
+// each backend.
+class WindowedAggregateKernelTask : public testing::TestWithParam<EKernelBackend> {
+protected:
+    NTest::TAggregateKernel Compile(NQumir::NAst::TTypePtr window = nullptr) const {
+        auto& types = TestTypes();
+        const auto& input = *types.MakeStruct({
+            {"k", types.MakeInteger()},
+            {"w", window ? window : types.MakeInteger()},
+            {"v", types.MakeInteger()},
+        });
+        std::vector<TAggregateSpec> aggs = {{
+            .Name = "s",
+            .Func = "sum",
+            .Arg = NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "v"),
+        }};
+        auto spec = NKernel::BuildAggregateKernelSpec(types, TestAnnotation(), input, {"w", "k"}, aggs);
+        spec.AggregateRowLayout = true;
+        TKernelCompiler compiler({
+            .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
+        return NTest::CompileAggregateKernel(compiler, spec, EPipelineSinkKind::WindowedAggregate);
+    }
+
+    static std::vector<int64_t> Words(
+        const NTest::TAggregateKernel& kernel, int64_t width = 8, const TAggregateTablePlan& table = {})
+    {
+        return NTest::AggregateWords(
+            kernel, table, NScheduler::FallbackPipelineWindowRows, TAggregateWindow{.Column = 1, .Width = width});
+    }
+};
+
+using TWindows = std::vector<TWindowGroups>;
+
+} // namespace
+
+// HOP's bound promises that every later row belongs to windows that start at or after it,
+// so a bound closes exactly the windows that start before it: not the one that starts at
+// it, which later rows still reach, and a bound between two starts closes the earlier
+// one. The windows go out in start order, a batch each, and the bound stops here.
+TEST_P(WindowedAggregateKernelTask, ClosesTheWindowsThatStartBeforeTheBound) {
+    const auto kernel = Compile();
+    NTest::TStageKernelRun run(kernel.Slot, Words(kernel));
+    TWindowedBatch first({{0, 1, 1}, {0, 2, 2}, {0, 1, 3}, {10, 1, 4}});
+    run.Add(first.RowSet());
+    // Window 0 opened in the batch before.
+    TWindowedBatch second({{10, 2, 5}, {20, 1, 6}, {0, 2, 7}});
+    run.Add(second.RowSet());
+    run.PushWatermark(10);
+    run.Run();
+    EXPECT_EQ(WindowsOf(run.TakeOutputs()), (TWindows{{0, {{1, 4}, {2, 9}}}}));
+
+    TWindowedBatch third({{10, 1, 8}, {30, 1, 9}});
+    run.Add(third.RowSet());
+    run.PushWatermark(25);
+    run.Run();
+    EXPECT_EQ(WindowsOf(run.TakeOutputs()), (TWindows{{10, {{1, 12}, {2, 5}}}, {20, {{1, 6}}}}));
+    EXPECT_EQ(WindowsOf(run.Finish()), (TWindows{{30, {{1, 9}}}}));
+    EXPECT_TRUE(run.Watermarks().empty());
+}
+
+// On the kernel ABI: each flush call fills one output with the groups of the next window
+// that the bound closes and answers Output; the call that finds none fills nothing and
+// answers Taken. At the end of the input each call emits the next window left, and the
+// last one finishes.
+TEST_P(WindowedAggregateKernelTask, AnswersOutputForEachClosedWindowThenTaken) {
+    const auto kernel = Compile();
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
+    TStringArena strings;
+    const auto words = Words(kernel);
+    const TKernelParams params{.Strings = &strings, .Words = words.data()};
+    auto* state = kernel.Slot->Call<TKernelCreateFn>(0, &params);
+    TRowSet output = {};
+    EXPECT_EQ(kernel.Slot->Call<TKernelExecuteFn>(
+        1, state, KernelNoInput, static_cast<TRowSet*>(nullptr), &output), KernelNeedInput);
+    // Windows that open out of start order.
+    TWindowedBatch batch({{40, 1, 1}, {0, 1, 2}, {20, 1, 3}, {10, 1, 4}, {30, 1, 5}, {0, 2, 6}});
+    auto rows = batch.RowSet();
+    EXPECT_EQ(kernel.Slot->Call<TKernelExecuteFn>(1, state, int64_t{0}, &rows, &output), KernelNeedInput);
+    EXPECT_EQ(output.RowCount, 0);
+    EXPECT_EQ(output.Private, nullptr);
+
+    auto take = [&] {
+        AdoptKernelOwnedRowSet(output);
+        return WindowsOf({std::exchange(output, {})});
+    };
+    for (const auto& expected : TWindows{{0, {{1, 2}, {2, 6}}}, {10, {{1, 4}}}, {20, {{1, 3}}}}) {
+        EXPECT_EQ(kernel.Slot->Call<TKernelFlushFn>(2, state, int64_t{0}, uint64_t{25}, &output), KernelFlushOutput);
+        EXPECT_EQ(take(), TWindows{expected});
+    }
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(kernel.Slot->Call<TKernelFlushFn>(2, state, int64_t{0}, uint64_t{25}, &output), KernelFlushTaken);
+        EXPECT_EQ(output.RowCount, 0);
+        EXPECT_EQ(output.Private, nullptr);
+    }
+
+    EXPECT_EQ(kernel.Slot->Call<TKernelExecuteFn>(
+        1, state, int64_t{0}, static_cast<TRowSet*>(nullptr), &output), KernelHasOutput);
+    EXPECT_EQ(take(), (TWindows{{30, {{1, 5}}}}));
+    EXPECT_EQ(kernel.Slot->Call<TKernelExecuteFn>(
+        1, state, KernelNoInput, static_cast<TRowSet*>(nullptr), &output), KernelFinished);
+    EXPECT_EQ(take(), (TWindows{{40, {{1, 1}}}}));
+}
+
+// A row of a window that has closed is late: the bound promised none, so the aggregate
+// fails the query (std::logic_error natively), also for a window that never opened.
+TEST_P(WindowedAggregateKernelTask, FailsOnALateRow) {
+    const auto kernel = Compile();
+    for (const uint64_t late : {0, 5}) {
+        NTest::TStageKernelRun run(kernel.Slot, Words(kernel));
+        TWindowedBatch first({{0, 1, 1}});
+        run.Add(first.RowSet());
+        run.PushWatermark(10);
+        run.Run();
+        EXPECT_EQ(WindowsOf(run.TakeOutputs()), (TWindows{{0, {{1, 1}}}}));
+        TWindowedBatch second({{10, 1, 2}, {late, 1, 3}});
+        try {
+            run.Add(second.RowSet());
+            FAIL() << "the aggregate took a row of window " << late;
+        } catch (const std::exception& e) {
+            EXPECT_NE(std::string(e.what()).find("windowed aggregate: a row of a window that has closed"),
+                std::string::npos) << e.what();
+        }
+    }
+}
+
+// Without a bound every window stays open, and the end of the input emits them in start
+// order, though they opened out of it.
+TEST_P(WindowedAggregateKernelTask, EmitsTheOpenWindowsInStartOrderAtTheEnd) {
+    const auto kernel = Compile();
+    NTest::TStageKernelRun run(kernel.Slot, Words(kernel));
+    TWindowedBatch first({{20, 1, 1}, {0, 1, 2}});
+    run.Add(first.RowSet());
+    TWindowedBatch second({{10, 1, 3}, {20, 2, 4}});
+    run.Add(second.RowSet());
+    EXPECT_TRUE(run.TakeOutputs().empty());
+    EXPECT_EQ(WindowsOf(run.Finish()), (TWindows{{0, {{1, 2}}}, {10, {{1, 3}}}, {20, {{1, 1}, {2, 4}}}}));
+}
+
+// A bound before any row closes nothing; a window with no row never opens, also when the
+// selection drops every row that names it, and a dropped row, whose start is of a closed
+// window, ends no run.
+TEST_P(WindowedAggregateKernelTask, OpensAWindowWithItsFirstRow) {
+    const auto kernel = Compile();
+    NTest::TStageKernelRun run(kernel.Slot, Words(kernel));
+    run.PushWatermark(10);
+    run.Run();
+    EXPECT_TRUE(run.TakeOutputs().empty());
+    TWindowedBatch batch({
+        {10, 1, 1},
+        {0, 0, 100, false},
+        {10, 2, 2},
+        {20, 0, 100, false},
+        {30, 1, 3},
+        {40, 0, 100, false},
+    });
+    run.Add(batch.RowSet());
+    run.PushWatermark(35);
+    run.Run();
+    EXPECT_EQ(WindowsOf(run.TakeOutputs()), (TWindows{{10, {{1, 1}, {2, 2}}}, {30, {{1, 3}}}}));
+    EXPECT_TRUE(run.Finish().empty());
+    EXPECT_TRUE(run.Watermarks().empty());
+}
+
+// A run that starts within a batch folds from its first row, in each layout a table can
+// plan: swiss, rows, and a swiss table that moves to rows within the run.
+TEST_P(WindowedAggregateKernelTask, FoldsARunFromItsFirstRowInEveryTableLayout) {
+    const auto kernel = Compile();
+    std::vector<TWindowedRow> rows = {{0, 1, 1}, {0, 2, 2}, {0, 1, 3}};
+    TWindows expected = {{0, {{1, 4}, {2, 2}}}, {10, {}}, {20, {{1, 7}}}};
+    for (int64_t i = 0; i < 100; ++i) {
+        rows.push_back({10, i % 40, i});
+        expected[1].Sums[i % 40] += i;
+    }
+    rows.push_back({20, 1, 7});
+    for (const auto& table : {
+             TAggregateTablePlan{},
+             TAggregateTablePlan{.Layout = EAggregateTableLayout::Row, .InitialGroups = 4},
+             TAggregateTablePlan{.RowSwitchGroups = 4, .RowExpectedGroups = 64}})
+    {
+        NTest::TStageKernelRun run(kernel.Slot, Words(kernel, 8, table));
+        TWindowedBatch batch(rows);
+        run.Add(batch.RowSet());
+        EXPECT_EQ(WindowsOf(run.Finish()), expected);
+    }
+}
+
+// The start is read at its width, unsigned: a u32 start above the signed range stays.
+TEST_P(WindowedAggregateKernelTask, ReadsTheWindowStartAtItsWidth) {
+    auto& types = TestTypes();
+    const std::vector<std::tuple<NQumir::NAst::TTypePtr, int64_t, uint64_t>> cases = {
+        {types.MakeInteger(TIntegerType::U8), 1, 200},
+        {types.MakeInteger(TIntegerType::I16), 2, 30000},
+        {types.MakeInteger(TIntegerType::U32), 4, 3000000000ull},
+    };
+    for (const auto& [type, width, base] : cases) {
+        SCOPED_TRACE(width);
+        const auto kernel = Compile(type);
+        NTest::TStageKernelRun run(kernel.Slot, Words(kernel, width));
+        TWindowedBatch batch({{base, 1, 1}, {base + 10, 1, 2}, {base, 1, 3}}, width);
+        run.Add(batch.RowSet());
+        run.PushWatermark(base + 1);
+        run.Run();
+        EXPECT_EQ(WindowsOf(run.TakeOutputs(), width), (TWindows{{base, {{1, 4}}}}));
+        EXPECT_EQ(WindowsOf(run.Finish(), width), (TWindows{{base + 10, {{1, 2}}}}));
+    }
+}
+
+// A window that closes leaves whole: its table and records go back to the task heap.
+TEST_P(WindowedAggregateKernelTask, FreesEachWindowWhenItCloses) {
+    const auto kernel = Compile();
+    NTest::TStageKernelRun run(kernel.Slot, Words(kernel));
+    run.Run();
+    const auto empty = run.HeapBytes();
+    std::vector<TWindowedRow> rows;
+    for (uint64_t i = 0; i < 1000; ++i) {
+        rows.push_back({i * 10, static_cast<int64_t>(i % 3), 1});
+    }
+    TWindowedBatch batch(rows);
+    run.Add(batch.RowSet());
+    const auto open = run.HeapBytes() - empty;
+
+    run.PushWatermark(5000);
+    run.Run();
+    EXPECT_EQ(WindowsOf(run.TakeOutputs()).size(), 500u);
+    const auto half = run.HeapBytes() - empty;
+    EXPECT_GT(half, open * 2 / 5);
+    EXPECT_LT(half, open * 3 / 5);
+
+    run.PushWatermark(10000);
+    run.Run();
+    EXPECT_EQ(WindowsOf(run.TakeOutputs()).size(), 500u);
+    // The array of the open windows stays.
+    EXPECT_LT(run.HeapBytes() - empty, open / 20) << "open " << open;
+    EXPECT_TRUE(run.Finish().empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(Backends, WindowedAggregateKernelTask, testing::Values(
+    EKernelBackend::Llvm,
+#ifdef QUMIR_ENABLE_TPDE
+    EKernelBackend::Tpde,
+#endif
+    EKernelBackend::Vm));
+
 // ROLLUP(k) on the kernel ABI (#298): set 0 groups by k and folds the input,
 // set 1 is the empty set, seeded, that folds the groups of set 0.
 class GroupingSetsKernelTask : public testing::TestWithParam<EKernelBackend> {

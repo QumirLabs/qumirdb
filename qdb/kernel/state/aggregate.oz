@@ -16,7 +16,7 @@
   ;; serves the table operations `op`, with `arg`:
   ;;   0 init a swiss table of arg slots (a power of two of at least 8) with the
   ;;     groups that exist over an empty input; 6 the same without them
-  ;;   1 fold the batch
+  ;;   1 fold the rows of the batch from row arg on
   ;;   3 init the row layout (aggregation_rows.oz) with entries for arg groups
   ;;   7 add the empty-input group whose leading key is arg (after 6)
   ;; Inits and 7 return 0 on failure, 1 a negative value. An operation the
@@ -77,6 +77,25 @@
     (EmittedGroups i64)
     (PassingThrough bool)>)
 
+  ;; The state of the windowed aggregate below: an aggregate per open window.
+  (type OpenWindow <struct (Start u64) (Aggregate <ptr AggregateState>)>)
+
+  (type WindowedAggregateState <struct
+    ;; What the aggregate of a window is created from.
+    (Params <ptr KernelParams>)
+    (Dispatch <fnptr i64 (<ref HashTable> <ref TRowSet> i64 i64)>)
+    (Finalize <fnptr i64 (<ref HashTable> <ref TRowSet>)>)
+    (Column i64)
+    (Width i64)
+    ;; The open windows by start. The first Emitted went out in this flush, or since the end.
+    (Windows <ptr OpenWindow>)
+    (Count i64)
+    (Capacity i64)
+    (Emitted i64)
+    ;; The largest bound taken: every window that starts before it has closed.
+    (Bound u64)
+    (Ended bool)>)
+
   (fun qdb_aggregate_create
        ((var params <ptr KernelParams>)
         (var dispatch <fnptr i64 (<ref HashTable> <ref TRowSet> i64 i64)>)
@@ -111,7 +130,8 @@
 
   ;; Initializes the table as the words plan it; `swiss_init` is the operation
   ;; that inits a swiss one, 0 or 6. `batch` is any rowset: these operations do
-  ;; not read it. False when the table cannot be initialized.
+  ;; not read it. False when the table cannot be initialized. The caller reports
+  ;; the table: the windowed aggregate reports none of its own.
   (fun qdb_aggregate_init
        ((var aggregates <ptr AggregateState>) (var batch <ref TRowSet>) (var swiss_init i64))
        -> bool
@@ -129,7 +149,6 @@
         (block (return #f)))
       (field_assign (index table 0) RowSwitchGroups (field aggregate RowSwitchGroups))
       (field_assign (index table 0) RowExpectedGroups (field aggregate RowExpectedGroups))
-      (call qdb_aggregate_observe aggregate)
       (field_assign (index aggregates 0) Phase 1)
       (return #t)))
 
@@ -154,7 +173,8 @@
       (if (== (field aggregate Phase) 0)
         (block
           (if (! (call qdb_aggregate_init aggregates output 0))
-            (block (return (call qdb_kernel_error))))))
+            (block (return (call qdb_kernel_error))))
+          (call qdb_aggregate_observe aggregate)))
       (var table = (field aggregate Table))
       (if (== (cast input i64) 0)
         (block
@@ -254,13 +274,13 @@
           (var aggregates = (field (index all i) Aggregate))
           (if (! (call qdb_aggregate_init aggregates batch 6))
             (block (return #f)))
+          (var aggregate = (index aggregates 0))
           (if (field (index all i) Empty)
             (block
-              (var aggregate = (index aggregates 0))
               (var table = (field aggregate Table))
               (if (== (call (field aggregate Dispatch) (index table 0) batch (field aggregate Id) 7) 0)
-                (block (return #f)))
-              (call qdb_aggregate_observe aggregate)))
+                (block (return #f)))))
+          (call qdb_aggregate_observe aggregate)
           (= i (+ i 1))))
       (return #t)))
 
@@ -471,4 +491,242 @@
         (block
           (field_assign (index partials 0) EmittedGroups (+ (field partial EmittedGroups) groups))
           (return (call qdb_partial_aggregate_emit aggregates output))))
-      (return status))))
+      (return status)))
+
+  ;; The windowed final aggregate, the sink of a pipeline over the windows of HOP: the first key of
+  ;; its groups is the window start, held by an input column. It keeps an aggregate per open window,
+  ;; so a window that closes leaves whole and the tables never delete a group. A watermark of bound b
+  ;; closes the windows that start before b: HOP's bound promises that every later row belongs to
+  ;; windows that start at or after it (Akidau et al., PVLDB 8(12) 2015). Each flush call emits one
+  ;; such window, the earliest first, and frees it; then the bound stops here. The end of the input
+  ;; emits the windows left, in start order.
+  ;;
+  ;; Its words (WindowedAggregateStageWords): the input column of the window start and its width in
+  ;; bytes, then the words of the aggregate of a window.
+  (fun qdb_windowed_aggregate_create
+       ((var params <ptr KernelParams>)
+        (var dispatch <fnptr i64 (<ref HashTable> <ref TRowSet> i64 i64)>)
+        (var finalize <fnptr i64 (<ref HashTable> <ref TRowSet>)>)) -> <ptr u8>
+    (block
+      (var words = (field (index params 0) Words))
+      (var capacity = 8)
+      (var windows = (cast (call qdb_alloc (* capacity (call builtin::sizeof (cast 0 <ptr OpenWindow>))))
+                           <ptr OpenWindow>))
+      (var state = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr WindowedAggregateState>)))
+                         <ptr WindowedAggregateState>))
+      (= state [0] (: (struct ((Params (call qdb_aggregate_params params 2))
+                               (Dispatch dispatch) (Finalize finalize)
+                               (Column (index words 0)) (Width (index words 1))
+                               (Windows windows) (Count 0) (Capacity capacity) (Emitted 0)
+                               (Bound (: 0 u64)) (Ended #f)))
+                      WindowedAggregateState))
+      (return (cast state <ptr u8>))))
+
+  ;; The aggregate of the window that starts at `start`, opened when it is new; null when its table
+  ;; cannot be initialized. A row of a closed window is late: HOP's bound promised none, so it is a
+  ;; broken invariant that fails the query.
+  (fun qdb_windowed_aggregate_window
+       ((var states <ptr WindowedAggregateState>) (var start u64) (var batch <ref TRowSet>))
+       -> <ptr AggregateState>
+    (block
+      (var windowed = (index states 0))
+      (if (< start (field windowed Bound))
+        (block (call qdb_kernel_fail "windowed aggregate: a row of a window that has closed")))
+      (var windows = (field windowed Windows))
+      (var count = (field windowed Count))
+      ;; The first window that starts at or after `start`. Windows mostly open in start order, so
+      ;; the last one is tried before the search.
+      (var at = count)
+      (if (&& (> count 0) (<= start (field (index windows (- count 1)) Start)))
+        (block
+          (var low = 0)
+          (= at (- count 1))
+          (while (< low at)
+            (block
+              (var middle = (>> (+ low at) 1))
+              (if (< (field (index windows middle) Start) start)
+                (block (= low (+ middle 1)))
+                (block (= at middle)))))))
+      (if (&& (< at count) (== (field (index windows at) Start) start))
+        (block (return (field (index windows at) Aggregate))))
+      (var aggregates = (cast (call qdb_aggregate_create (field windowed Params) (field windowed Dispatch)
+                                (field windowed Finalize))
+                              <ptr AggregateState>))
+      ;; A window opens with its first row: its table has no groups of an empty input.
+      (if (! (call qdb_aggregate_init aggregates batch 6))
+        (block (return (cast 0 <ptr AggregateState>))))
+      (if (== count (field windowed Capacity))
+        (block
+          (var bytes = (* count (call builtin::sizeof (cast 0 <ptr OpenWindow>))))
+          (= windows (cast (call qdb_realloc (cast windows <ptr i8>) bytes (* bytes 2)) <ptr OpenWindow>))
+          (field_assign (index states 0) Windows windows)
+          (field_assign (index states 0) Capacity (* count 2))))
+      (var i = count)
+      (while (> i at)
+        (block
+          (= windows [i] (index windows (- i 1)))
+          (= i (- i 1))))
+      (= windows [at] (: (struct ((Start start) (Aggregate aggregates))) OpenWindow))
+      (field_assign (index states 0) Count (+ count 1))
+      (return aggregates)))
+
+  ;; The window start of row r of `data`, a column `width` bytes wide. A start is never negative,
+  ;; so a signed column reads the same unsigned.
+  (fun qdb_window_start ((var data <ptr i8>) (var width i64) (var r i64)) -> u64
+    (block
+      (if (== width 8)
+        (block
+          (var starts64 = (cast data <ptr u64>))
+          (return (index starts64 r))))
+      (if (== width 4)
+        (block
+          (var starts32 = (cast data <ptr u32>))
+          (return (cast (index starts32 r) u64))))
+      (if (== width 2)
+        (block
+          (var starts16 = (cast data <ptr u16>))
+          (return (cast (index starts16 r) u64))))
+      (var starts8 = (cast data <ptr u8>))
+      (return (cast (index starts8 r) u64))))
+
+  ;; The end of the run of the window of row `first`: the next row with another start. A row the
+  ;; selection drops has an undefined start and ends no run.
+  (fun qdb_windowed_aggregate_run_end
+       ((var data <ptr i8>) (var width i64) (var selection <ptr u8>) (var first i64) (var rows i64)) -> i64
+    (block
+      (var start = (call qdb_window_start data width first))
+      (var r = (+ first 1))
+      (if (== (cast selection i64) 0)
+        (block
+          (while (< r rows)
+            (block
+              (if (!= (call qdb_window_start data width r) start)
+                (block (return r)))
+              (= r (+ r 1))))
+          (return rows)))
+      (while (< r rows)
+        (block
+          (if (!= (index selection r) (: 0 u8))
+            (block
+              (if (!= (call qdb_window_start data width r) start)
+                (block (return r)))))
+          (= r (+ r 1))))
+      (return rows)))
+
+  ;; Folds each run of rows of one window into that window's table. HOP's batches hold one window
+  ;; each, so a row costs one compare with the start of its run.
+  (fun qdb_windowed_aggregate_fold ((var states <ptr WindowedAggregateState>) (var batch <ptr TRowSet>)) -> bool
+    (block
+      (var windowed = (index states 0))
+      (var columns = (field (index batch 0) Columns))
+      (var data = (field (index columns (field windowed Column)) Data))
+      (var width = (field windowed Width))
+      (var rows = (field (index batch 0) RowCount))
+      (var selection = (field (index batch 0) Selection))
+      (var r = 0)
+      (if (!= (cast selection i64) 0)
+        (block
+          (while (&& (< r rows) (== (index selection r) (: 0 u8)))
+            (block (= r (+ r 1))))))
+      (while (< r rows)
+        (block
+          (var end = (call qdb_windowed_aggregate_run_end data width selection r rows))
+          (var aggregates = (call qdb_windowed_aggregate_window states (call qdb_window_start data width r)
+                              (index batch 0)))
+          (if (== (cast aggregates i64) 0)
+            (block (return #f)))
+          (var aggregate = (index aggregates 0))
+          (var table = (field aggregate Table))
+          ;; The table folds the rows from its arg up to RowCount: those of the run.
+          (field_assign (index batch 0) RowCount end)
+          (var folded = (call (field aggregate Dispatch) (index table 0) (index batch 0) r 1))
+          (field_assign (index batch 0) RowCount rows)
+          (if (< folded 0)
+            (block (return #f)))
+          (= r end)))
+      (return #t)))
+
+  ;; Fills output with the groups of the next window, Emitted, and frees it. False when the table
+  ;; fails to finalize.
+  (fun qdb_windowed_aggregate_emit ((var states <ptr WindowedAggregateState>) (var output <ref TRowSet>))
+       -> bool
+    (block
+      (var windowed = (index states 0))
+      (var at = (field windowed Emitted))
+      (var windows = (field windowed Windows))
+      (var aggregates = (field (index windows at) Aggregate))
+      (var aggregate = (index aggregates 0))
+      (var table = (field aggregate Table))
+      ;; Finalize destroys the table, also when it fails: its records are left.
+      (var finalized = (call (field aggregate Finalize) (index table 0) output))
+      (call qdb_free (cast table <ptr i8>))
+      (call qdb_free (cast aggregates <ptr i8>))
+      (field_assign (index states 0) Emitted (+ at 1))
+      (return (>= finalized 0))))
+
+  ;; At the end of the input: emits the next window and finishes with the last.
+  (fun qdb_windowed_aggregate_end ((var states <ptr WindowedAggregateState>) (var output <ref TRowSet>))
+       -> i64
+    (block
+      (var count = (field (index states 0) Count))
+      (if (== (field (index states 0) Emitted) count)
+        (block (return (call qdb_kernel_finished))))
+      (if (! (call qdb_windowed_aggregate_emit states output))
+        (block (return (call qdb_kernel_error))))
+      (if (== (field (index states 0) Emitted) count)
+        (block (return (call qdb_kernel_finished))))
+      (return (call qdb_kernel_has_output))))
+
+  ;; Folds each batch of input 0 into the tables of its windows; at the end of the input emits the
+  ;; windows left, one per call. A table operation that fails returns ERROR.
+  (fun qdb_windowed_aggregate_execute
+       ((var state <ptr u8>)
+        (var port i64)
+        (var input <ptr TRowSet>)
+        (var output <ref TRowSet>)) -> i64
+    (block
+      (var states = (cast state <ptr WindowedAggregateState>))
+      (if (== port (call qdb_kernel_no_input))
+        (block
+          (if (field (index states 0) Ended)
+            (block (return (call qdb_windowed_aggregate_end states output))))
+          (return (call qdb_kernel_need_input 0))))
+      (if (== (cast input i64) 0)
+        (block
+          (field_assign (index states 0) Ended #t)
+          (return (call qdb_windowed_aggregate_end states output))))
+      (if (! (call qdb_windowed_aggregate_fold states input))
+        (block (return (call qdb_kernel_error))))
+      (return (call qdb_kernel_need_input 0))))
+
+  ;; Takes a watermark of input 0 (EKernelFlush): each call emits the next window that starts before
+  ;; the bound and answers Output; once none is left it drops the windows that went out and takes
+  ;; the bound. The host calls it only between batches, so no row arrives within a flush.
+  (fun qdb_windowed_aggregate_flush
+       ((var state <ptr u8>)
+        (var port i64)
+        (var bound u64)
+        (var output <ref TRowSet>)) -> i64
+    (block
+      (var states = (cast state <ptr WindowedAggregateState>))
+      (if (> bound (field (index states 0) Bound))
+        (block (field_assign (index states 0) Bound bound)))
+      (var windowed = (index states 0))
+      (var windows = (field windowed Windows))
+      (var next = (field windowed Emitted))
+      (if (&& (< next (field windowed Count)) (< (field (index windows next) Start) (field windowed Bound)))
+        (block
+          (if (! (call qdb_windowed_aggregate_emit states output))
+            (block (call qdb_kernel_fail "windowed aggregate: a window failed to finalize")))
+          (return (call qdb_kernel_flush_output))))
+      (var left = (- (field windowed Count) next))
+      (if (> next 0)
+        (block
+          (var i = 0)
+          (while (< i left)
+            (block
+              (= windows [i] (index windows (+ i next)))
+              (= i (+ i 1))))))
+      (field_assign (index states 0) Count left)
+      (field_assign (index states 0) Emitted 0)
+      (return (call qdb_kernel_flush_taken)))))

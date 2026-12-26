@@ -207,12 +207,13 @@ struct TPipelineStepSpec {
     const NKernel::TOperatorKernelSpec* Spec = nullptr;
 };
 
-// The sink of a pipeline kernel: an aggregate, or the partial phase of a grouped
+// The sink of a pipeline kernel: an aggregate, the partial phase of a grouped
 // cascade, whose tail is the project PassThrough hands rows through with (none
-// when null).
+// when null), or a final aggregate per HOP window that takes watermarks.
 enum class EPipelineSinkKind {
     Aggregate,
     PartialAggregate,
+    WindowedAggregate,
 };
 
 struct TPipelineSinkSpec {

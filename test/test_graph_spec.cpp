@@ -439,7 +439,7 @@ TEST(GraphSpec, PipelineAggregateAndHashShuffleRecordsRoundTrip)
     EXPECT_EQ(aggregate.Table.RowExpectedGroups, 9);
 }
 
-TEST(GraphSpec, PartialAndGroupingSetsAggregateRecordsRoundTrip)
+TEST(GraphSpec, PartialWindowedAndGroupingSetsAggregateRecordsRoundTrip)
 {
     TGraphSpec spec;
     spec.Nodes.push_back(Node("aggregate", "aggregate partial", TPipelineNode{
@@ -464,6 +464,12 @@ TEST(GraphSpec, PartialAndGroupingSetsAggregateRecordsRoundTrip)
         .Kernel = 5,
         .Plan = {.WindowRows = 1024, .Sink = TPipelineSink{.Partial = TPartialAggregatePolicy{}}},
     }));
+    spec.Nodes.push_back(Node("aggregate", "aggregate windowed", TPipelineNode{
+        .In = {0, 2},
+        .Out = {1, 2},
+        .Kernel = 6,
+        .Plan = {.WindowRows = 1024, .Sink = TPipelineSink{.Window = TAggregateWindow{.Column = 4, .Width = 2}}},
+    }));
     spec.Nodes.push_back(Node("aggregate", "aggregate", TGroupingSetsAggregateNode{
         .In = {1, 0},
         .Out = {2, 0},
@@ -484,7 +490,7 @@ TEST(GraphSpec, PartialAndGroupingSetsAggregateRecordsRoundTrip)
             std::runtime_error) << size;
     }
 
-    ASSERT_EQ(back.Nodes.size(), 3u);
+    ASSERT_EQ(back.Nodes.size(), 4u);
     const auto& node = std::get<TPipelineNode>(back.Nodes[0].Body);
     EXPECT_EQ(node.In.Lane, 3u);
     EXPECT_EQ(node.Out.Connection, 1u);
@@ -510,8 +516,16 @@ TEST(GraphSpec, PartialAndGroupingSetsAggregateRecordsRoundTrip)
     ASSERT_TRUE(bounded);
     EXPECT_TRUE(bounded->Partial);
     EXPECT_FALSE(bounded->PassThrough);
+    EXPECT_FALSE(bounded->Window);
 
-    const auto& sets = std::get<TGroupingSetsAggregateNode>(back.Nodes[2].Body);
+    const auto& windowed = std::get<TPipelineNode>(back.Nodes[2].Body).Plan.Sink;
+    ASSERT_TRUE(windowed);
+    EXPECT_FALSE(windowed->Partial);
+    ASSERT_TRUE(windowed->Window);
+    EXPECT_EQ(windowed->Window->Column, 4);
+    EXPECT_EQ(windowed->Window->Width, 2);
+
+    const auto& sets = std::get<TGroupingSetsAggregateNode>(back.Nodes[3].Body);
     EXPECT_EQ(sets.Out.Connection, 2u);
     EXPECT_EQ(sets.Kernel, 7u);
     EXPECT_EQ(sets.StringMetadataBuffers, (std::vector<int64_t>{2}));
