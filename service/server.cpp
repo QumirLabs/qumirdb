@@ -469,9 +469,9 @@ std::string SchemaTypeName(const NQumir::NAst::TTypePtr& type) {
         return "<named Decimal [" + std::to_string(decimal->Precision) + " " +
             std::to_string(decimal->Scale) + "]>";
     }
-    // The workbench schema has no DATE: it reads the day count as its integer.
-    if (const auto* date = NQdb::DateStorageType(type)) {
-        return NQumir::NAst::NCore::PrintType(date);
+    // The workbench schema has no DATE, TIMESTAMP or INTERVAL: it reads each as its integer.
+    if (const auto* storage = NQdb::TemporalStorageType(type)) {
+        return NQumir::NAst::NCore::PrintType(storage);
     }
     return NQumir::NAst::NCore::PrintType(type);
 }

@@ -223,7 +223,7 @@ std::expected<std::unique_ptr<TVmFunction>, std::string> TVmFunction::Compile(
         TExprPtr chunk = NQumir::MakeIntrusive<TBlockExpr>(
             loc, std::move(declarations));
 
-        NKernel::EraseDateTypes(context.Types(), chunk);
+        NKernel::EraseTemporalTypes(context.Types(), chunk);
         auto impl = std::make_unique<TImpl>();
         if (auto lowered = context.Lower(std::move(chunk), impl->Module, nullptr);
             !lowered)

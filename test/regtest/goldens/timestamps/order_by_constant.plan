@@ -1,0 +1,4 @@
+project (id, d)
+└─ sort [__sort_0 desc, __sort_1 asc, id asc]
+   └─ project (id, d, __sort_0, __sort_1)
+      └─ source stamps AS stamps

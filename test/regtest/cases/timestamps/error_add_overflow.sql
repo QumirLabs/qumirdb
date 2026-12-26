@@ -1,0 +1,1 @@
+SELECT ts + INTERVAL '106751991' DAY AS t FROM stamps;

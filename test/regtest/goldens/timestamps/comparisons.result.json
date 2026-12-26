@@ -1,0 +1,9 @@
+{
+  "schema": "<struct (id <named Nullable [i32]>) (after_epoch <named Nullable [bool]>) (before_day <named Nullable [bool]>) (midnight <named Nullable [bool]>) (around_epoch <named Nullable [bool]>) (listed <named Nullable [bool]>) (long_gap <named Nullable [bool]>)>",
+  "rows": [
+    [1, true, false, false, false, false, false],
+    [2, false, false, false, true, false, true],
+    [3, true, false, true, true, true, false],
+    [4, null, null, null, null, null, null]
+  ]
+}

@@ -1,0 +1,2 @@
+Error: a month or year INTERVAL applies to a DATE only, not to TIMESTAMP @ Line: 1, Byte: 8, Column: 8
+

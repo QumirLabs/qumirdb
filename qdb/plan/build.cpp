@@ -124,8 +124,8 @@ std::map<std::string, NSql::TSqlCte*> CteMap(const NSql::TSqlWithClause& with) {
 
 // A bare integer in GROUP BY or ORDER BY is the 1-based position of a SELECT
 // output. A negated one is a position too, which is out of range. TRUE and FALSE
-// are numbers of another type and stay constants, as does any other expression,
-// such as 1 + 0.
+// are numbers of another type and stay constants, as are DATE, TIMESTAMP and INTERVAL
+// constants and any other expression, such as 1 + 0.
 std::optional<int64_t> SelectPosition(const NAst::TExprPtr& expr) {
     auto operand = expr;
     int64_t sign = 1;
@@ -136,7 +136,7 @@ std::optional<int64_t> SelectPosition(const NAst::TExprPtr& expr) {
         sign = -1;
     }
     auto number = NAst::TMaybeNode<NAst::TNumberExpr>(operand);
-    if (!number || !MaybeIntegerType(number.Cast()->Type)) {
+    if (!number || !MaybeIntegerType(number.Cast()->Type) || IsTemporalType(number.Cast()->Type)) {
         return std::nullopt;
     }
     return sign * number.Cast()->IntValue;
@@ -1096,19 +1096,28 @@ std::expected<TRelation, TError> SubqueryRelation(const TRelation& outer, std::e
     return relation;
 }
 
-// A HOP slide, size or offset: an integer literal in the units of the time column,
-// which includes a day INTERVAL. A month or year INTERVAL is a call, not a literal.
-std::expected<uint64_t, TError> HopConstant(const NAst::TExprPtr& expr, std::string_view name) {
+// A HOP slide, size or offset: an integer literal in the units of the time column, or for
+// a DATE time column an INTERVAL of whole days. A month or year INTERVAL is a call, not a
+// literal.
+std::expected<uint64_t, TError> HopConstant(const NAst::TExprPtr& expr, std::string_view name, bool dateTime) {
     auto number = NAst::TMaybeNode<NAst::TNumberExpr>(expr);
     if (!number || number.Cast()->IsFloat()) {
         return std::unexpected(TError(expr->Location,
             "HOP " + std::string(name) + " must be an integer literal or a day INTERVAL"));
     }
-    if (number.Cast()->IntValue < 0) {
+    int64_t value = number.Cast()->IntValue;
+    if (IsIntervalType(number.Cast()->Type)) {
+        if (!dateTime || value % MicrosPerDay != 0) {
+            return std::unexpected(TError(expr->Location,
+                "HOP " + std::string(name) + " INTERVAL needs a DATE time column and whole days"));
+        }
+        value /= MicrosPerDay;
+    }
+    if (value < 0) {
         return std::unexpected(TError(expr->Location,
             "HOP " + std::string(name) + " must be non-negative"));
     }
-    return static_cast<uint64_t>(number.Cast()->IntValue);
+    return static_cast<uint64_t>(value);
 }
 
 std::expected<TRelation, TError> BuildHop(
@@ -1140,11 +1149,12 @@ std::expected<TRelation, TError> BuildHop(
         return std::unexpected(TError("HOP time column " + timeName + " must be an integer or a date"));
     }
 
-    auto slide = HopConstant(hop.Slide(), "slide");
+    const bool dateTime = IsDateType(bare);
+    auto slide = HopConstant(hop.Slide(), "slide", dateTime);
     if (!slide) {
         return std::unexpected(slide.error());
     }
-    auto size = HopConstant(hop.Size(), "size");
+    auto size = HopConstant(hop.Size(), "size", dateTime);
     if (!size) {
         return std::unexpected(size.error());
     }
@@ -1160,7 +1170,7 @@ std::expected<TRelation, TError> BuildHop(
     }
     std::optional<uint64_t> offset;
     if (hop.Offset()) {
-        auto value = HopConstant(hop.Offset(), "offset");
+        auto value = HopConstant(hop.Offset(), "offset", dateTime);
         if (!value) {
             return std::unexpected(value.error());
         }
@@ -1871,8 +1881,7 @@ bool ReturnsOneRow(const NSql::TSqlQuery& query) {
 }
 
 // A DATE key equals a DATE or a TIMESTAMP only, as in PostgreSQL. Typing accepts DATE
-// against INTEGER, a TIMESTAMP being typed as its INTEGER day count (#958), and the join
-// whose key CoerceJoinKeys would check is not built.
+// against INTEGER, and the join whose key CoerceJoinKeys would check is not built.
 void CheckDateKeys(
     NQumir::NAst::TTypeFactory& types,
     const NAst::TExprPtr& where,
@@ -1905,9 +1914,10 @@ void CheckDateKeys(
         }
         const auto leftType = NKernel::AnnotateExprType(types, left, *joined->OutputColumns(), annotation);
         const auto rightType = NKernel::AnnotateExprType(types, right, *joined->OutputColumns(), annotation);
-        if (IsDateType(leftType) != IsDateType(rightType)
-            && !(HoldsDayCount(leftType, left, joined) && HoldsDayCount(rightType, right, joined)))
-        {
+        const auto dayOrInstant = [](const NAst::TTypePtr& type) {
+            return IsDateType(type) || IsTimestampType(type);
+        };
+        if (IsDateType(leftType) != IsDateType(rightType) && !(dayOrInstant(leftType) && dayOrInstant(rightType))) {
             throw TError(left->Location,
                 "operator does not exist: " + SqlTypeName(leftType) + " = " + SqlTypeName(rightType));
         }
@@ -3904,7 +3914,7 @@ std::expected<int64_t, TError> ConstNonNegativeI64(
         return int64_t{0};
     }
     auto number = NAst::TMaybeNode<NAst::TNumberExpr>(expr);
-    if (!number || number.Cast()->IsFloat()) {
+    if (!number || !NAst::TMaybeType<NAst::TIntegerType>(number.Cast()->Type)) {
         return std::unexpected(TError(expr->Location,
             std::string(clauseName) + " currently requires an integer literal"));
     }
@@ -4141,7 +4151,6 @@ std::expected<TRelation, TError> BuildSetOp(
         if (!rightDistinct) {
             return rightDistinct;
         }
-
         std::vector<std::pair<std::string, std::string>> keys;
         keys.reserve(leftNames->size());
         for (size_t i = 0; i < leftNames->size(); ++i) {

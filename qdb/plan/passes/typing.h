@@ -5,6 +5,8 @@
 
 namespace NQdb {
 
+class TConstFolder;
+
 // Bottom-up pass: assigns TFunctionType([required], output) to every operator.
 //   Source : fun()          -> struct(all columns from schema)
 //   Filter : fun(input_schema) -> input_schema
@@ -43,19 +45,13 @@ void CoerceSetOpBranches(
 // re-annotate. A semi or anti join (INTERSECT, EXCEPT, IN) keeps its original output columns.
 void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root);
 
-// Whether `expr`, of `type` over the rows of `input`, holds a day count: a DATE, or an
-// INTEGER computed by a cast to TIMESTAMP, which only that cast tells apart (#958).
-bool HoldsDayCount(
-    const NQumir::NAst::TTypePtr& type, const NQumir::NAst::TExprPtr& expr, const TOperatorPtr& input);
-
-// PostgreSQL gives a quoted literal the type of the operand it is compared with; the parser
-// types it VARCHAR. A string literal compared with a DATE or a BOOLEAN, an IN-list item of
-// one, or a string literal cast to DATE becomes its constant, so estimates and kernels see
-// a constant, not a string parsed per row. Run after AnnotateTypes, which reports invalid
-// text, as PostgreSQL does.
+// A quoted literal beside a DATE, TIMESTAMP or BOOLEAN, or cast to DATE or TIMESTAMP, becomes
+// its constant (AnnotateTypes, run before, checks the text). A DATE compared with a TIMESTAMP
+// is cast to one; an INTERVAL added to a DATE must fold to whole days and becomes the day count.
 void CoerceStringLiterals(
     NQumir::NAst::TTypeFactory& types,
     const TOperatorPtr& root,
-    const NKernel::TAnnotationContext& context);
+    const NKernel::TAnnotationContext& context,
+    TConstFolder& folder);
 
 } // namespace NQdb

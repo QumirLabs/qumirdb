@@ -8,9 +8,10 @@
     "date_strings_nullable": {"json": "tables/date_strings_nullable.json"},
     "date_strings_invalid": {"json": "tables/date_strings_invalid.json"},
     "day_numbers_nullable": {"json": "tables/day_numbers_nullable.json"},
-    "month_edges": {"json": "tables/month_edges.json"}
+    "month_edges": {"json": "tables/month_edges.json"},
+    "timestamp_strings": {"json": "tables/timestamp_strings.json"}
   },
-  "tables": {"dates": "dates", "dates_nullable": "dates_nullable", "spans": "spans", "spans_nullable": "spans_nullable", "date_strings_nullable": "date_strings_nullable", "date_strings_invalid": "date_strings_invalid", "day_numbers_nullable": "day_numbers_nullable", "month_edges": "month_edges"},
+  "tables": {"dates": "dates", "dates_nullable": "dates_nullable", "spans": "spans", "spans_nullable": "spans_nullable", "date_strings_nullable": "date_strings_nullable", "date_strings_invalid": "date_strings_invalid", "day_numbers_nullable": "day_numbers_nullable", "month_edges": "month_edges", "timestamp_strings": "timestamp_strings"},
   "variants": ["single", "threaded", "js"],
   "cases": {
     "column_first.sql": {"order": "unordered"},
@@ -21,6 +22,11 @@
     "cast_column_nullable.sql": {"order": "unordered"},
     "cast_string_column_nullable.sql": {"order": "ordered", "variants": ["single", "threaded"]},
     "cast_string_column_invalid.sql": {"expect_error": true},
+    "cast_string_timestamp.sql": {"order": "ordered"},
+    "cast_string_timestamp_years.sql": {"order": "ordered"},
+    "timestamp_arithmetic.sql": {"order": "ordered"},
+    "error_timestamp_overflow.sql": {"expect_error": true},
+    "error_interval_overflow.sql": {"expect_error": true},
     "cast_string_column_invalid_filtered.sql": {"order": "unordered", "variants": ["single", "threaded"]},
     "literal_out_of_range.sql": {"expect_error": true},
     "cast_date_varchar_nullable.sql": {"order": "ordered"},

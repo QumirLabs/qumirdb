@@ -1,0 +1,6 @@
+project (n)
+└─ aggregate aggs=[count_0=count]
+   └─ join inner [m.t = u.t] build=right
+      ├─ filter (== |m.t| (: 1577836800000000 <named TIMESTAMP [i64]>))
+      │  └─ source instants_ms AS m row-groups (== |m.t| (: 1577836800000000 <named TIMESTAMP [i64]>))
+      └─ source instants_us AS u

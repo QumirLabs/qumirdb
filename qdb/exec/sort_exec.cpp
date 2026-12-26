@@ -147,7 +147,7 @@ int CompareUnsigned(const TColumn& left, int32_t leftRow,
     throw std::logic_error("sort: unsupported unsigned key width " + std::to_string(width));
 }
 
-// Dates and decimals compare as the signed integers they are stored as.
+// Dates, timestamps, intervals and decimals compare as the signed integers they are stored as.
 int CompareValues(const TColumn& left, int32_t leftRow,
     const TColumn& right, int32_t rightRow,
     const TValueType& value)
@@ -155,6 +155,8 @@ int CompareValues(const TColumn& left, int32_t leftRow,
     switch (value.Kind) {
         case EValueKind::Signed:
         case EValueKind::Date:
+        case EValueKind::Timestamp:
+        case EValueKind::Interval:
         case EValueKind::Decimal:
             return CompareSigned(left, leftRow, right, rightRow, value.Width);
         case EValueKind::Unsigned:

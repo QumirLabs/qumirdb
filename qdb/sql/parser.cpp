@@ -289,6 +289,9 @@
 <literal> ::=
       <number_literal>
     | <string_literal>
+    | <date_literal>
+    | <timestamp_literal>
+    | <interval_literal>
     | "NULL"
     | "TRUE"
     | "FALSE"
@@ -296,6 +299,30 @@
 <number_literal> ::= /[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?/
 
 <string_literal> ::= "'" { any_char_except_quote | "''" } "'"
+
+// The string is 'Y-M-D', spaces around it allowed.
+<date_literal> ::= "DATE" <string_literal>
+
+// The string is ISO 8601 in UTC, spaces around it allowed: 'yyyy-mm-dd' (a year outside
+// 0000..9999 with a sign and 5 to 7 digits), "T" or one space, 'hh:mm:ss', an optional "."
+// with 1 to 6 digits and an optional "Z"; an offset is an error. Without a string, TIMESTAMP is a name.
+<timestamp_literal> ::= "TIMESTAMP" <string_literal>
+
+// The string is a signed amount, spaces around it allowed: an integer for MONTH and YEAR,
+// else a decimal that makes a whole number of microseconds. `5 days` is this literal, not 5 AS days.
+<interval_literal> ::=
+      "INTERVAL" <string_literal> <interval_unit>
+    | <integer> ( "DAY" | "DAYS" | "MONTH" | "MONTHS" | "YEAR" | "YEARS" )
+
+<interval_unit> ::=
+      "MICROSECOND" | "MICROSECONDS"
+    | "MILLISECOND" | "MILLISECONDS"
+    | "SECOND" | "SECONDS"
+    | "MINUTE" | "MINUTES"
+    | "HOUR" | "HOURS"
+    | "DAY" | "DAYS"
+    | "MONTH" | "MONTHS"
+    | "YEAR" | "YEARS"
 
 <type_name> ::=
       "BOOL"
@@ -587,10 +614,16 @@ bool IsWord(const TToken& tok, const std::string& word) {
     return false;
 }
 
-bool IsIntervalUnit(const std::string& name) {
+// The units of an INTERVAL literal. The `<integer> <unit>` shorthand takes only DAY, MONTH
+// and YEAR, as before time units existed, so that `SELECT 5 second` still names a column.
+bool IsIntervalUnit(const std::string& name, bool shorthand) {
     std::string u = ToLowerStr(name);
-    return u == "day" || u == "days" || u == "month" || u == "months"
-        || u == "year" || u == "years";
+    if (u.ends_with('s')) {
+        u.pop_back();
+    }
+    const bool calendar = u == "day" || u == "month" || u == "year";
+    return calendar || (!shorthand && (u == "microsecond" || u == "millisecond" || u == "second" || u == "minute"
+        || u == "hour"));
 }
 
 NQumir::NAst::TExprPtr binary(TLocation loc, TOperator op, NQumir::NAst::TExprPtr left, NQumir::NAst::TExprPtr right)
@@ -627,7 +660,7 @@ qdb_string_view AsStringView(const std::string& s) {
 }
 
 // An INTERVAL in months is a marker call, consumed by add_expr into a calendar-wise
-// date kernel; a day interval is a plain day count.
+// date kernel; any other INTERVAL is an exact duration, its microseconds typed INTERVAL.
 const char* const IntervalMonthsMarker = "qdb_interval_months";
 
 NQumir::NAst::TExprPtr interval_literal(NQumir::NAst::TTypeFactory& types, TLocation loc, const std::string& amount, const std::string& unit) {
@@ -636,7 +669,7 @@ NQumir::NAst::TExprPtr interval_literal(NQumir::NAst::TTypeFactory& types, TLoca
         return call(loc, IntervalMonthsMarker,
             {i32_literal(types, loc, qdb_sql_interval_months(AsStringView(amount), AsStringView(u)))});
     }
-    return i32_literal(types, loc, qdb_sql_interval(AsStringView(amount)));
+    return MakeIntervalLiteral(types, loc, qdb_sql_interval_micros(AsStringView(amount), AsStringView(u)));
 }
 
 NQumir::NAst::TExprPtr list(TLocation loc, std::vector<NQumir::NAst::TExprPtr> items) {
@@ -1957,7 +1990,10 @@ NQumir::NAst::TExprPtr AddMonths(NQumir::NAst::TTypeFactory& types, TLocation lo
 {
     auto monthsNumber = NQumir::NAst::TMaybeNode<NQumir::NAst::TNumberExpr>(months);
     auto dateNumber = NQumir::NAst::TMaybeNode<NQumir::NAst::TNumberExpr>(date);
-    if (monthsNumber && dateNumber) {
+    // A TIMESTAMP or INTERVAL constant is left to the planner, which refuses calendar months.
+    if (monthsNumber && dateNumber && !IsTimestampType(dateNumber.Cast()->Type)
+        && !IsIntervalType(dateNumber.Cast()->Type))
+    {
         const int64_t n = monthsNumber.Cast()->IntValue;
         return MakeDateLiteral(types, loc, qdb_sql_date_add_months(
             static_cast<int32_t>(dateNumber.Cast()->IntValue), negate ? -n : n));
@@ -2180,7 +2216,7 @@ TAstExprTask primary_expr(TParserContext& ctx) {
         // keeps an implicit alias like `SELECT 5 x` from being eaten as a unit.
         auto unit = ctx.Stream.Next();
         if ((unit.Type == TToken::Identifier || unit.Type == TToken::Keyword)
-            && IsIntervalUnit(unit.Name)) {
+            && IsIntervalUnit(unit.Name, true)) {
             try {
                 co_return interval_literal(ctx.Types, loc, std::to_string(token.Value.i64), unit.Name);
             } catch (const std::exception& e) {
@@ -2228,15 +2264,29 @@ TAstExprTask primary_expr(TParserContext& ctx) {
         co_return *date;
     }
 
-    // <interval_literal> ::= "INTERVAL" <string_literal> <unit>
+    // <timestamp_literal> ::= "TIMESTAMP" <string_literal>; without the string, TIMESTAMP
+    // is a name, since time columns are often called so.
+    if (IsWord(token, "TIMESTAMP")) {
+        auto value = ctx.Stream.Next();
+        if (value.Type == TToken::String) {
+            auto timestamp = ParseTimestampLiteral(ctx.Types, loc, value.Name);
+            if (!timestamp) {
+                co_return Error(value, timestamp.error());
+            }
+            co_return *timestamp;
+        }
+        ctx.Stream.Unget(value);
+    }
+
+    // <interval_literal> ::= "INTERVAL" <string_literal> <interval_unit>
     if (IsWord(token, "INTERVAL")) {
         auto value = ctx.Stream.Next();
         if (value.Type != TToken::String) {
             co_return Error(value, "string literal expected after `INTERVAL'");
         }
         auto unit = ctx.Stream.Next();
-        if (unit.Type != TToken::Identifier) {
-            co_return Error(unit, "interval unit expected (e.g. day, month, year)");
+        if (unit.Type != TToken::Identifier || !IsIntervalUnit(unit.Name, false)) {
+            co_return Error(unit, "interval unit expected (e.g. second, hour, day, month)");
         }
         // TODO: constant functions should be expanded by Qumir constant folding,
         // not special-cased in the SQL parser.
@@ -2651,7 +2701,7 @@ TAstTypeTask type_name(TParserContext& ctx) {
     } else if (name == "DATE") {
         co_return DateCastTarget(ctx.Types);
     } else if (name == "TIMESTAMP") {
-        co_return ctx.Types.MakeNamed(name, nullptr);
+        co_return MakeTimestampType(ctx.Types);
     } else if (name == "DECIMAL") {
         int32_t precisionValue = DefaultDecimalPrecision;
         int32_t scaleValue = DefaultDecimalScale;

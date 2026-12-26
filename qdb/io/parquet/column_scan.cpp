@@ -2,6 +2,8 @@
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/plan/types/decimal.h>
 
+#include <qumir/error.h>
+
 #include <parquet/column_reader.h>
 #include <parquet/exception.h>
 #include <parquet/schema.h>
@@ -11,6 +13,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -35,6 +38,14 @@ void qdb_parquet_store_indexed(
 namespace NQdb {
 
 namespace {
+
+// The decode of a value stored as it is read: ReadRows then lets the page decoder write it
+// straight into the output when the storage is the value's own type.
+struct TAsRead {
+    auto operator()(auto value) const {
+        return value;
+    }
+};
 
 // Values per ReadBatch: the levels and raw values of a chunk stay in cache until stored.
 constexpr int64_t ChunkRows = 4096;
@@ -291,7 +302,7 @@ void ReadRows(
 {
     using TValue = typename TDType::c_type;
     // INT64 at i64 storage: the page decoder writes straight into the output.
-    constexpr bool direct = std::is_same_v<TValue, TStorage>;
+    constexpr bool direct = std::is_same_v<TValue, TStorage> && std::is_same_v<TDecode, TAsRead>;
     std::vector<TValue> chunk(direct ? 0 : ChunkRows);
     std::vector<int32_t> indices;
     bool indexed = false;
@@ -438,6 +449,48 @@ bool ReadsFixed(parquet::Type::type physical, const arrow::DataType& type) {
 
 } // namespace
 
+std::optional<arrow::TimeUnit::type> TimestampUnitOf(const parquet::ColumnDescriptor& descriptor) {
+    if (descriptor.physical_type() != parquet::Type::INT64) {
+        return std::nullopt;
+    }
+    const auto& logical = descriptor.logical_type();
+    if (logical && logical->is_timestamp()) {
+        switch (static_cast<const parquet::TimestampLogicalType&>(*logical).time_unit()) {
+            case parquet::LogicalType::TimeUnit::MILLIS:
+                return arrow::TimeUnit::MILLI;
+            case parquet::LogicalType::TimeUnit::MICROS:
+                return arrow::TimeUnit::MICRO;
+            case parquet::LogicalType::TimeUnit::NANOS:
+                return arrow::TimeUnit::NANO;
+            default:
+                return std::nullopt;
+        }
+    }
+    switch (descriptor.converted_type()) {
+        case parquet::ConvertedType::TIMESTAMP_MILLIS:
+            return arrow::TimeUnit::MILLI;
+        case parquet::ConvertedType::TIMESTAMP_MICROS:
+            return arrow::TimeUnit::MICRO;
+        default:
+            return std::nullopt;
+    }
+}
+
+int64_t TimestampMicros(int64_t value, arrow::TimeUnit::type unit) {
+    if (unit == arrow::TimeUnit::NANO) {
+        if (value % 1'000 != 0) {
+            throw NQumir::TError("parquet TIMESTAMP value " + std::to_string(value)
+                + " ns is not a whole number of microseconds");
+        }
+        return value / 1'000;
+    }
+    int64_t micros = value;
+    if (unit == arrow::TimeUnit::MILLI && __builtin_mul_overflow(value, int64_t{1'000}, &micros)) {
+        throw NQumir::TError("parquet TIMESTAMP value " + std::to_string(value) + " ms is out of range");
+    }
+    return micros;
+}
+
 int64_t TScanDictionary::Size() const {
     return static_cast<int64_t>(Offsets.size()) - 1;
 }
@@ -508,6 +561,10 @@ TParquetColumnScan::TParquetColumnScan(
         }
         Type_ = arrow::int32();
     }
+    if (Type_->id() == arrow::Type::TIMESTAMP) {
+        TimestampUnit_ = *TimestampUnitOf(*Descriptor_);
+        Type_ = arrow::timestamp(arrow::TimeUnit::MICRO);
+    }
     if (Type_->id() == arrow::Type::DECIMAL128) {
         const auto spec = DecimalSpecOf(*Descriptor_);
         Type_ = DecimalStorageOf(spec) == EDecimalStorage::I64
@@ -528,6 +585,8 @@ bool TParquetColumnScan::Supports(const parquet::ColumnDescriptor& descriptor, c
             return descriptor.physical_type() == parquet::Type::BYTE_ARRAY;
         case arrow::Type::DECIMAL128:
             break;
+        case arrow::Type::TIMESTAMP:
+            return TimestampUnitOf(descriptor).has_value();
         default:
             return ReadsFixed(descriptor.physical_type(), fieldType);
     }
@@ -666,9 +725,11 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadFixed(
     TNulls nulls{.Rows = rows, .MemoryPool = pool};
     const TDictionaryRows dictionary{.Entries = DecodedDictionary_, .MemoryPool = MemoryPool_, .Selection = selection};
     std::shared_ptr<arrow::Buffer> values;
-    auto read = [&]<typename TDType, typename TStorage>(TDType, TStorage) {
+    auto read = [&]<typename TDType, typename TStorage, typename TDecode = TAsRead>(
+        TDType, TStorage, TDecode decode = {})
+    {
         values = Allocate(rows * static_cast<int64_t>(sizeof(TStorage)), pool);
-        ReadRows<TDType>(rows, maxDef, reader, [](auto value) { return value; },
+        ReadRows<TDType>(rows, maxDef, reader, decode,
             reinterpret_cast<TStorage*>(values->mutable_data()), nulls, dictionary);
     };
     switch (Type_->id()) {
@@ -693,6 +754,15 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadFixed(
             break;
         case arrow::Type::INT64:
             read(parquet::Int64Type{}, int64_t{});
+            break;
+        case arrow::Type::TIMESTAMP:
+            if (TimestampUnit_ == arrow::TimeUnit::MICRO) {
+                read(parquet::Int64Type{}, int64_t{});
+            } else {
+                read(parquet::Int64Type{}, int64_t{}, [unit = TimestampUnit_](int64_t value) {
+                    return TimestampMicros(value, unit);
+                });
+            }
             break;
         case arrow::Type::UINT64:
             read(parquet::Int64Type{}, uint64_t{});
@@ -743,7 +813,7 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadDecimals(
                 rowsOf(parquet::Int32Type{}, [](int32_t value) { return value; });
                 break;
             case parquet::Type::INT64:
-                rowsOf(parquet::Int64Type{}, [](int64_t value) { return value; });
+                rowsOf(parquet::Int64Type{}, TAsRead{});
                 break;
             case parquet::Type::FIXED_LEN_BYTE_ARRAY:
                 WithLength(Descriptor_->type_length(), [&](auto length) {

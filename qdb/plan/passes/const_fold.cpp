@@ -146,6 +146,8 @@ TExprPtr TConstFolder::Fold(TExprPtr expr) {
     auto literal = Eval(rewritten, rewrittenType);
     if (literal && IsDateType(rewrittenType)) {
         literal->Type = MakeDateType(types);
+    } else if (literal && IsTemporalType(rewrittenType)) {
+        literal->Type = UnwrapNullableType(rewrittenType);
     }
     return literal ? literal : expr;
 }

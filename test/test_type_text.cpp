@@ -84,6 +84,8 @@ TEST(TypeText, NullableRoundTrip) {
 TEST(TypeText, ParsesQdbTypes) {
     EXPECT_EQ(PrintTypeText(Nullable(Int(TIntegerType::I64))), "<named Nullable [i64]>");
     EXPECT_EQ(PrintTypeText(MakeDateType(TestTypes())), "<named DATE [i32]>");
+    EXPECT_EQ(Parse("<named TIMESTAMP [i64]>"), MakeTimestampType(TestTypes()));
+    EXPECT_EQ(Parse("<named INTERVAL [i64]>"), MakeIntervalType(TestTypes()));
     EXPECT_EQ(PrintTypeText(MakeDecimalType(TestTypes(), {12, 3})), "<named DECIMAL [12 3]>");
 
     auto decimal = DecimalSpecOfValueType(Parse("<named DECIMAL [12 3]>"));
@@ -146,8 +148,11 @@ TEST(TypeText, BareDecimalIsDefault) {
 TEST(TypeText, SqlTypeNames) {
     EXPECT_EQ(SqlTypeName(Nullable(MakeDecimalType(TestTypes(), {15, 2}))), "DECIMAL(15,2)");
     EXPECT_EQ(SqlTypeName(MakeDateType(TestTypes())), "DATE");
+    EXPECT_EQ(SqlTypeName(Nullable(MakeTimestampType(TestTypes()))), "TIMESTAMP");
+    EXPECT_EQ(SqlTypeName(MakeIntervalType(TestTypes())), "INTERVAL");
     EXPECT_EQ(SqlTypeName(Int(TIntegerType::I64)), "BIGINT");
     EXPECT_EQ(SqlTypeName(Int(TIntegerType::I32)), "INTEGER");
+    EXPECT_EQ(SqlTypeName(Int(TIntegerType::U64)), "UBIGINT");
     EXPECT_EQ(SqlTypeName(TestTypes().MakeFloat(TFloatType::F32)), "REAL");
     EXPECT_EQ(SqlTypeName(TestTypes().MakeFloat(TFloatType::F64)), "DOUBLE");
 }
@@ -157,6 +162,7 @@ TEST(TypeText, RejectsBadInput) {
     EXPECT_THROW(Parse("<named DECIMAL [18]>"), NQumir::TError);
     EXPECT_THROW(Parse("<named DECIMAL [39 0]>"), NQumir::TError);
     EXPECT_THROW(Parse("<named DATE [f64]>"), NQumir::TError);
+    EXPECT_THROW(Parse("<named TIMESTAMP [i32]>"), NQumir::TError);
     EXPECT_THROW(Parse("i64 i64"), NQumir::TError);
     EXPECT_THROW(Parse("Nullable<DECIMAL(18,2)>"), NQumir::TError);
 }

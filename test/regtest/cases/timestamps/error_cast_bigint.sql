@@ -1,0 +1,1 @@
+SELECT CAST(ts AS BIGINT) AS t FROM stamps;

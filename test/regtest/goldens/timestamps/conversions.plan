@@ -1,0 +1,3 @@
+sort [id asc]
+└─ project (id, s, ms, us, from_s, from_ms, from_us, day, midnight, text)
+   └─ source stamps AS stamps

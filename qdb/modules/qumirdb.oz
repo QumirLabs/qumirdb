@@ -842,6 +842,61 @@
       (= out [(+ pos 5)] (cast (+ (% day 10) 48) u8))
       (return (cast (struct ((Data out) (Size size))) StringView))))
 
+  ;; CAST(<timestamp> AS VARCHAR): yyyy-mm-ddThh:mi:ss.ffffffZ, the date qdb_string_from_date's
+  ;; text with a year outside 0000..9999 given a sign and at least five digits (ISO 8601
+  ;; expanded years), as FormatTimestamp (qdb/plan/types/date.h) prints it.
+  (fun qdb_string_from_timestamp ((var arena <ptr i8>) (var micros i64)) -> StringView
+    (block
+      (var days = (call qdb_floor_div micros 86400000000))
+      (var time = (- micros (* days 86400000000)))
+      (var date = (call qdb_string_from_date arena (bitcast (cast days i32) DATE)))
+      (var text = (field date Data))
+      (var negative = (== (index text 0) (: 45 u8)))
+      (var extra = 0)
+      (if (|| (&& negative (== (field date Size) 11)) (&& (! negative) (> (field date Size) 10)))
+        (block (= extra 1)))
+      (var date_size = (+ (field date Size) extra))
+      (var size = (+ date_size 17))
+      (var out = (call qdb_string_arena_alloc arena size))
+      (var i = 0)
+      (while (< i (field date Size))
+        (block
+          (= out [(+ i extra)] (index text i))
+          (= i (+ i 1))))
+      (if (&& (== extra 1) negative)
+        (block
+          (= out [0] (: 45 u8))
+          (= out [1] (: 48 u8))))
+      (if (&& (== extra 1) (! negative))
+        (block (= out [0] (: 43 u8))))
+      (var seconds = (// time 1000000))
+      (= out [date_size] (: 84 u8))
+      (call qdb_write_two_digits out (+ date_size 1) (// seconds 3600))
+      (= out [(+ date_size 3)] (: 58 u8))
+      (call qdb_write_two_digits out (+ date_size 4) (% (// seconds 60) 60))
+      (= out [(+ date_size 6)] (: 58 u8))
+      (call qdb_write_two_digits out (+ date_size 7) (% seconds 60))
+      (= out [(+ date_size 9)] (: 46 u8))
+      (call qdb_write_fraction out (+ date_size 10) (% time 1000000))
+      (= out [(+ date_size 16)] (: 90 u8))
+      (return (cast (struct ((Data out) (Size size))) StringView))))
+
+  (fun qdb_write_two_digits ((var out <ptr u8>) (var pos i64) (var value i64)) -> void
+    (block
+      (= out [pos] (cast (+ (// value 10) 48) u8))
+      (= out [(+ pos 1)] (cast (+ (% value 10) 48) u8))))
+
+  ;; The six digits of the microseconds of a second at out[pos..pos+6).
+  (fun qdb_write_fraction ((var out <ptr u8>) (var pos i64) (var micros i64)) -> void
+    (block
+      (var rest = micros)
+      (var i = (+ pos 6))
+      (while (> i pos)
+        (block
+          (= i (- i 1))
+          (= out [i] (cast (+ (% rest 10) 48) u8))
+          (= rest (// rest 10))))))
+
   ;; SQL TRUE is the number 1. Qumir's (cast <bool> i64) is -1, all bits set like a
   ;; vector mask lane, so a SQL conversion calls this function instead of a cast.
   (fun qdb_bool_to_i64 ((var value bool)) -> i64 (attrs inline)
@@ -1714,7 +1769,6 @@
 
   (fun qdb_date_year ((var days i32)) -> i32 (attrs extern) (block))
   (fun qdb_sql_date ((var date StringView)) -> DATE (attrs extern (operator "cast")) (block))
-  (fun qdb_sql_interval ((var amount StringView)) -> i32 (attrs extern) (block))
 
   (fun qdb_date_to_i32 ((var d DATE)) -> i32 (attrs (operator "cast"))
     (block (return (bitcast d i32))))
@@ -1774,6 +1828,58 @@
     (block (return (bitcast (+ (bitcast d i32) n) DATE))))
   (fun qdb_date_sub ((var d DATE) (var n i32)) -> DATE (attrs (operator "-"))
     (block (return (bitcast (- (bitcast d i32) n) DATE))))
+
+  ;; TIMESTAMP is an i64 of microseconds since 1970-01-01T00:00:00Z and INTERVAL an exact
+  ;; duration in microseconds; the planner erases both to i64, as a DATE to its i32, and
+  ;; turns their arithmetic and conversions into the calls below.
+  (fun qdb_sql_timestamp ((var text StringView)) -> i64 (attrs extern) (block))
+  ;; Raises "timestamp out of range" (kind 0) or "interval out of range" (kind 1). While
+  ;; row errors are deferred it returns 0, so a caller returns its result at once.
+  (fun qdb_temporal_overflow ((var kind i64)) -> i64 (attrs extern) (block))
+  ;; Division by a positive divisor rounded toward minus infinity: an instant before 1970
+  ;; falls in the second, millisecond or day that starts before it.
+  (fun qdb_floor_div ((var value i64) (var divisor i64)) -> i64
+    (block
+      (var quotient = (// value divisor))
+      (if (< (% value divisor) 0) (block (= quotient (- quotient 1))))
+      (return quotient)))
+  ;; a + b, a - b and a * b of the kind's values: a result outside i64 raises, never wraps.
+  (fun qdb_temporal_add ((var a i64) (var b i64) (var kind i64)) -> i64
+    (block
+      (var r = (+ a b))
+      (if (< (& (^ a r) (^ b r)) 0) (block (return (call qdb_temporal_overflow kind))))
+      (return r)))
+  (fun qdb_temporal_sub ((var a i64) (var b i64) (var kind i64)) -> i64
+    (block
+      (var r = (- a b))
+      (if (< (& (^ a b) (^ a r)) 0) (block (return (call qdb_temporal_overflow kind))))
+      (return r)))
+  (fun qdb_temporal_mul ((var a i64) (var b i64) (var kind i64)) -> i64
+    (block
+      (var product = (* (cast a i128) (cast b i128)))
+      (var r = (cast product i64))
+      (if (!= (cast r i128) product) (block (return (call qdb_temporal_overflow kind))))
+      (return r)))
+  ;; DATE -> TIMESTAMP is midnight UTC of the day; TIMESTAMP -> DATE the day of the instant.
+  (fun qdb_timestamp_from_date ((var days i64)) -> i64
+    (block (return (call qdb_temporal_mul days 86400000000 0))))
+  (fun qdb_date_from_timestamp ((var micros i64)) -> i32
+    (block (return (cast (call qdb_floor_div micros 86400000000) i32))))
+  ;; timestamp_s/ms/us(<bigint>): the instant that many units after 1970-01-01T00:00:00Z;
+  ;; epoch_s/ms/us(<timestamp>) the reverse, rounded toward minus infinity. A kernel sees
+  ;; both as i64, so the planner checks the argument types.
+  (fun timestamp_s ((var seconds i64)) -> i64
+    (block (return (call qdb_temporal_mul seconds 1000000 0))))
+  (fun timestamp_ms ((var millis i64)) -> i64
+    (block (return (call qdb_temporal_mul millis 1000 0))))
+  (fun timestamp_us ((var micros i64)) -> i64
+    (block (return micros)))
+  (fun epoch_s ((var micros i64)) -> i64
+    (block (return (call qdb_floor_div micros 1000000))))
+  (fun epoch_ms ((var micros i64)) -> i64
+    (block (return (call qdb_floor_div micros 1000))))
+  (fun epoch_us ((var micros i64)) -> i64
+    (block (return micros)))
 
   ;; nullables
   (fun nullable_from_value [T] ((var value T)) -> <named Nullable [T]> (attrs (operator "cast"))
