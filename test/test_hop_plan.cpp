@@ -14,10 +14,15 @@
 #include <qdb/plan/plan_print.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/scheduler/settings/settings.h>
+#include <qdb/sexp/parser.h>
+
+#include <qumir/parser/core/lexer.h>
+#include <qumir/parser/core/parser.h>
 
 #include <algorithm>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <variant>
@@ -219,6 +224,37 @@ TEST(HopPlan, OutputsOnlyTheColumnsReadAboveIt) {
     for (const auto& node : nodes) {
         ASSERT_EQ(node.Plan.Outputs.size(), 1u);
         EXPECT_NE(node.Plan.Outputs[0], node.Plan.TimeColumn);
+        EXPECT_FALSE(node.Plan.WindowStart);
+    }
+}
+
+TEST(HopPlan, NothingReadAboveKeepsTheTimeColumn) {
+    NQdb::TMockSource e({"ts", "v", "x"});
+    NSexp::TRelParserOptions options;
+    options.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
+        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(e), std::string(path));
+    };
+    NQumir::NAst::NCore::TParser parser(TestTypes());
+    for (auto& [name, parse] : NSexp::MakeRelParsers(std::move(options))) {
+        parser.NodeParsers[name] = std::move(parse);
+    }
+    // Typing puts v back into the filter's output before the last pruning, so HOP's
+    // output must follow what its input keeps, not what it had.
+    std::istringstream text(
+        "(rel project (rel hop (rel filter (rel source \"e\") (> v 12)) (time ts) (slide 5) (size 10)) (one 1))");
+    NQumir::NAst::NCore::TTokenStream tokens(text);
+    auto parsed = parser.Parse(tokens);
+    ASSERT_TRUE(parsed.has_value()) << (parsed ? "" : parsed.error().ToString());
+    auto plan = NQumir::StaticPointerCast<IOperator>(*parsed);
+    ApplyPlanPasses(TestTypes(), plan, {.Annotation = TestAnnotation()});
+
+    auto maybeHop = Find<THopOperator>(plan);
+    ASSERT_TRUE(maybeHop);
+    EXPECT_EQ(ColumnNames(*maybeHop.Cast()), std::vector<std::string>{"ts"});
+    const auto nodes = LoweredNodes<NScheduler::THopNode>(plan, NScheduler::EJoinTableKind::Row);
+    ASSERT_FALSE(nodes.empty());
+    for (const auto& node : nodes) {
+        EXPECT_EQ(node.Plan.Outputs, std::vector<int64_t>{node.Plan.TimeColumn});
         EXPECT_FALSE(node.Plan.WindowStart);
     }
 }

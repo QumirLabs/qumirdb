@@ -6,10 +6,12 @@
 #include <qdb/plan/ops/hop.h>
 #include <qdb/plan/ops/project.h>
 #include <qdb/plan/ops/source.h>
+#include <qdb/plan/passes/estimate_stats.h>
 
 #include <qumir/parser/type.h>
 
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -87,8 +89,7 @@ void Prune(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& root, const TC
         }
 
         // Relational-output pruning: drop projected columns the consumer doesn't
-        // need, which also narrows this project's own input demand. Skipped when
-        // nothing is needed (a zero-column projection would produce empty rowsets).
+        // need, which also narrows this project's own input demand.
         if (auto proj = TMaybeOp<TProjectOperator>(op)) {
             auto& specs = proj.Cast()->MutableProjections();
             auto* output = fun
@@ -98,9 +99,12 @@ void Prune(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& root, const TC
             size_t kept = 0;
             std::vector<bool> keepSpecs;
             keepSpecs.reserve(specs.size());
+            std::vector<size_t> firstOutputs;
+            firstOutputs.reserve(specs.size());
             TColumnSet keptOutputs;
             for (const auto& spec : specs) {
                 const size_t arity = FlattenedProjectionArity(spec);
+                firstOutputs.push_back(outputIndex);
                 bool keep = false;
                 for (size_t i = 0; output && i < arity
                      && outputIndex + i < output->Fields.size(); ++i)
@@ -125,7 +129,32 @@ void Prune(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& root, const TC
                 keepSpecs.push_back(keep);
                 outputIndex += arity;
             }
-            if (kept > 0 && kept < specs.size()) {
+            // No demand above: keep one projection, as zero-column rowsets are unsupported.
+            // The narrowest bare column computes nothing and reads least below.
+            if (kept == 0 && !specs.empty()) {
+                size_t choice = 0;
+                double narrowest = std::numeric_limits<double>::infinity();
+                for (size_t i = 0; output && i < specs.size(); ++i) {
+                    const size_t first = firstOutputs[i];
+                    if (TMaybeNode<TIdentExpr>(specs[i].Expression) && first < output->Fields.size()) {
+                        const double width = EstimateTypeWidth(output->Fields[first].second);
+                        if (width < narrowest) {
+                            narrowest = width;
+                            choice = i;
+                        }
+                    }
+                }
+                keepSpecs[choice] = true;
+                ++kept;
+                const size_t arity = FlattenedProjectionArity(specs[choice]);
+                for (size_t i = 0; output && i < arity && firstOutputs[choice] + i < output->Fields.size(); ++i) {
+                    keptOutputs.insert(output->Fields[firstOutputs[choice] + i].first);
+                }
+                if (!output) {
+                    keptOutputs.insert(specs[choice].Name);
+                }
+            }
+            if (kept < specs.size()) {
                 size_t specIndex = 0;
                 std::erase_if(specs, [&](const TProjectionSpec&) {
                     return !keepSpecs[specIndex++];
@@ -166,21 +195,6 @@ void Prune(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& root, const TC
             }
         }
 
-        // HOP reads its time column itself, so it outputs only the columns read above it.
-        // With none read its output stays: zero-column rowsets are unsupported.
-        if (fun && TMaybeOp<THopOperator>(op)) {
-            auto* rt = static_cast<const TStructType*>(fun->ReturnType);
-            TColumnSet keep;
-            for (const auto& [name, _] : rt->Fields) {
-                if (needed.contains(name)) {
-                    keep.insert(name);
-                }
-            }
-            if (!keep.empty() && keep.size() < rt->Fields.size()) {
-                setSignature(std::vector(fun->ParamTypes), narrowStruct(fun->ReturnType, keep));
-            }
-        }
-
         // Drop from the filter's output the columns needed only by the predicate
         // (e.g. p_name in a LIKE); the predicate still reads them via the child.
         TColumnSet effectiveNeeded = needed;
@@ -211,6 +225,27 @@ void Prune(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& root, const TC
                 if (keep.size() < rt->Fields.size()) {
                     setSignature(std::vector(fun->ParamTypes), narrowStruct(fun->ReturnType, keep));
                 }
+            }
+        }
+
+        // HOP reads its time column itself, so it outputs only the columns read above it.
+        // With none read it outputs the time column, which it reads anyway: zero-column
+        // rowsets are unsupported. Its input keeps what it outputs.
+        if (auto maybeHop = TMaybeOp<THopOperator>(op); fun && maybeHop) {
+            auto* rt = static_cast<const TStructType*>(fun->ReturnType);
+            TColumnSet keep;
+            for (const auto& [name, _] : rt->Fields) {
+                if (needed.contains(name)) {
+                    keep.insert(name);
+                }
+            }
+            if (keep.empty()) {
+                const auto& time = maybeHop.Cast()->TimeColumn();
+                keep.insert(FieldType(rt, time) ? time : rt->Fields.front().first);
+            }
+            effectiveNeeded.insert(keep.begin(), keep.end());
+            if (keep.size() < rt->Fields.size()) {
+                setSignature(std::vector(fun->ParamTypes), narrowStruct(fun->ReturnType, keep));
             }
         }
 
