@@ -289,6 +289,9 @@
 <literal> ::=
       <number_literal>
     | <string_literal>
+    | <date_literal>
+    | <timestamp_literal>
+    | <interval_literal>
     | "NULL"
     | "TRUE"
     | "FALSE"
@@ -296,6 +299,30 @@
 <number_literal> ::= /[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?/
 
 <string_literal> ::= "'" { any_char_except_quote | "''" } "'"
+
+// The string is 'Y-M-D', spaces around it allowed.
+<date_literal> ::= "DATE" <string_literal>
+
+// The string is ISO 8601 in UTC: 'Y-M-D', "T" or one space, 'hh:mm:ss', an optional "."
+// with 1 to 6 digits and an optional "Z"; an offset is an error. Without a string,
+// TIMESTAMP is a name.
+<timestamp_literal> ::= "TIMESTAMP" <string_literal>
+
+// The string is a signed amount: an integer for MONTH and YEAR, else a decimal that
+// makes a whole number of microseconds. `5 days` is this literal, not 5 AS days.
+<interval_literal> ::=
+      "INTERVAL" <string_literal> <interval_unit>
+    | <integer> ( "DAY" | "DAYS" | "MONTH" | "MONTHS" | "YEAR" | "YEARS" )
+
+<interval_unit> ::=
+      "MICROSECOND" | "MICROSECONDS"
+    | "MILLISECOND" | "MILLISECONDS"
+    | "SECOND" | "SECONDS"
+    | "MINUTE" | "MINUTES"
+    | "HOUR" | "HOURS"
+    | "DAY" | "DAYS"
+    | "MONTH" | "MONTHS"
+    | "YEAR" | "YEARS"
 
 <type_name> ::=
       "BOOL"
@@ -2251,7 +2278,7 @@ TAstExprTask primary_expr(TParserContext& ctx) {
         ctx.Stream.Unget(value);
     }
 
-    // <interval_literal> ::= "INTERVAL" <string_literal> <unit>
+    // <interval_literal> ::= "INTERVAL" <string_literal> <interval_unit>
     if (IsWord(token, "INTERVAL")) {
         auto value = ctx.Stream.Next();
         if (value.Type != TToken::String) {
