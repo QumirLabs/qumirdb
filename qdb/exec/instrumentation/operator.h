@@ -67,8 +67,8 @@ struct TOperatorInstrumentation {
 
     // `side` numbers the hash tables of the operator: the sides of a join, the
     // sets of a grouping-sets aggregate, or the open windows of a windowed one.
-    // A side observed after its release is a new table: the groups of the old
-    // one stay counted.
+    // A side observed after its release is a new table: the groups and the
+    // capacity of the old one stay counted.
     void ObserveHash(
         void* table,
         size_t side,
@@ -91,8 +91,9 @@ private:
     std::vector<uint64_t> Groups_;
     std::vector<uint64_t> Memory_;
     std::vector<bool> Released_;
-    // The groups of the tables a new one replaced at their side.
+    // The groups and capacities of the tables a new one replaced at their side.
     uint64_t ReplacedGroups_ = 0;
+    uint64_t ReplacedCapacity_ = 0;
     // The rebuilds of an aggregate table in the row layout at the last
     // observation; 0 while it is swiss.
     std::vector<uint64_t> RowRebuilds_;

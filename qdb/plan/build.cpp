@@ -1081,10 +1081,14 @@ TError NotSupportedOver(std::string_view construct, EWindowing windowing) {
     return TError(std::string(construct) + " over " + over + " is not supported");
 }
 
-// The relation of an expression subquery, which may not read a stream or HOP yet.
-std::expected<TRelation, TError> SubqueryRelation(std::expected<TRelation, TError> relation) {
+// The relation of an expression subquery over `outer`, which may not read a stream or HOP yet.
+// Only filters and projections may read the windows of an aggregate of a stream.
+std::expected<TRelation, TError> SubqueryRelation(const TRelation& outer, std::expected<TRelation, TError> relation) {
     if (!relation) {
         return relation;
+    }
+    if (Windowing(outer.Plan) == EWindowing::AggregatedStream) {
+        return std::unexpected(NotSupportedOver("a subquery", EWindowing::AggregatedStream));
     }
     if (const auto windowing = Windowing(relation->Plan); windowing != EWindowing::None) {
         return std::unexpected(NotSupportedOver("a subquery", windowing));
@@ -1401,7 +1405,7 @@ std::expected<TRelation, TError> BuildExistsFrom(
     const TRelation& left,
     TBuildContext& context)
 {
-    auto right = SubqueryRelation(BuildFrom(types, *select.From(), context));
+    auto right = SubqueryRelation(left, BuildFrom(types, *select.From(), context));
     if (!right) {
         return std::unexpected(right.error());
     }
@@ -1531,7 +1535,7 @@ std::expected<TRelation, TError> DecorrelateIn(
     if (!subquery.Operand || HasSubquery(subquery.Operand)) {
         return std::unexpected(TError("unsupported IN operand"));
     }
-    auto right = SubqueryRelation(BuildQuery(types, *subquery.Query, context));
+    auto right = SubqueryRelation(left, BuildQuery(types, *subquery.Query, context));
     if (!right) {
         return std::unexpected(right.error());
     }
@@ -2248,7 +2252,7 @@ std::expected<std::optional<TRelation>, TError> DecorrelateExistsOr(
         } else if (*outerKey != outer) {
             return std::optional<TRelation>{}; // branches must share the outer key
         }
-        auto body = SubqueryRelation(BuildFrom(types, *select->From(), context));
+        auto body = SubqueryRelation(left, BuildFrom(types, *select->From(), context));
         if (!body) {
             return std::unexpected(body.error());
         }
@@ -2484,7 +2488,7 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
                         "correlated IN subquery in a boolean expression is not supported"));
                 }
             }
-            auto plan = SubqueryRelation(BuildQuery(types, *scalar->Query, context));
+            auto plan = SubqueryRelation(node, BuildQuery(types, *scalar->Query, context));
             if (!plan) {
                 return std::unexpected(plan.error());
             }
@@ -2652,7 +2656,8 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
                         unsupported("unsupported correlated subquery (outer column outside an equality)"));
                 }
 
-                auto plan = SubqueryRelation(BuildQuery(types, *scalar->Query, context, nullptr, correlation.size()));
+                auto plan = SubqueryRelation(
+                    node, BuildQuery(types, *scalar->Query, context, nullptr, correlation.size()));
                 if (!plan) {
                     return std::unexpected(plan.error());
                 }
@@ -2714,7 +2719,7 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
         }
 
         // Uncorrelated: the subquery's row is broadcast to every row of `node`.
-        auto plan = SubqueryRelation(BuildQuery(types, *scalar->Query, context));
+        auto plan = SubqueryRelation(node, BuildQuery(types, *scalar->Query, context));
         if (!plan) {
             return std::unexpected(plan.error());
         }

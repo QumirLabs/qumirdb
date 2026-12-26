@@ -1,0 +1,2 @@
+Error: a subquery over a windowed aggregate of a stream is not supported
+

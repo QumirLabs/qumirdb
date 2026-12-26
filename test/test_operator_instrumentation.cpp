@@ -710,8 +710,8 @@ TEST(OperatorInstrumentation, KernelsReportTheirHashTables) {
 }
 
 // The windowed aggregate reports the table of each window. A closed window hands its id on, and
-// the table of the next one counts as new: the groups add up, and so do the rehashes of each
-// table from its own 8 slots, while the memory peak stays that of one window.
+// the table of the next one counts as new: the groups and capacities add up, and so do the
+// rehashes of each table from its own slots, while the memory peak stays that of one window.
 TEST(OperatorInstrumentation, WindowedAggregateReportsTheTableOfEachWindow) {
     auto i64 = TestTypes().MakeInteger();
     const auto& inputType = *TestTypes().MakeStruct({{"w", i64}, {"k", i64}});
@@ -751,7 +751,7 @@ TEST(OperatorInstrumentation, WindowedAggregateReportsTheTableOfEachWindow) {
     }
     EXPECT_EQ(counters.Groups, 60u);
     EXPECT_EQ(counters.Rehashes, 3u);
-    EXPECT_EQ(counters.HashCapacity, 32u);
+    EXPECT_EQ(counters.HashCapacity, 3 * 32u);
     EXPECT_GT(windowPeak, 0u);
     EXPECT_EQ(counters.HashMemoryPeakBytes, windowPeak);
 }

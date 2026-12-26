@@ -984,6 +984,22 @@ TEST_F(KafkaQuery, JoinsAParquetTable) {
     EXPECT_EQ(SortedRows(*answer), Sorted(expected));
 }
 
+// A LEFT join of a stream takes the row join table also when the symmetric one is set: that
+// builds only the stream, its preserved side, and would give the unmatched rows at its end.
+TEST_F(KafkaQuery, TailsALeftJoinOnTheSymmetricTable) {
+    ASSERT_NO_FATAL_FAILURE(AddSyms(Node));
+    Node.Settings().Join.Table = NScheduler::EJoinTableKind::Symmetric;
+    const auto text = std::make_shared<TAnswerText>();
+    auto sent = SendTailing(Node, Kafka,
+        "SELECT e.ts, s.name FROM stream e LEFT JOIN (SELECT id, name FROM syms WHERE id < 3) s ON e.kind = s.id", text);
+    std::vector<std::string> expected;
+    for (const auto& row : Rows) {
+        expected.push_back(row.Kind < 3 ? std::format("{},k{}", row.Ts, row.Kind) : std::format("{},", row.Ts));
+    }
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    ASSERT_NO_FATAL_FAILURE(CancelTailing(Node, sent));
+}
+
 TEST_F(KafkaQuery, NamesAMissingTopic) {
     Node.AddKafkaTable("gone", Kafka.Brokers(), "gone", "end = latest");
     const auto answer = Node.Run("SELECT ts FROM gone");
