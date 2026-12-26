@@ -92,12 +92,17 @@ bool HasFilteredBuildInput(const TOperatorPtr& op) {
     if (auto source = TMaybeOp<TSourceOperator>(op)) {
         return static_cast<bool>(source.Cast()->RowGroupPredicate());
     }
+    if (auto maybeJoin = TMaybeOp<TJoinOperator>(op)) {
+        // Fewer rows in an input make fewer output rows when the join preserves it,
+        // and in the right input of a semi join.
+        const auto join = maybeJoin.Cast();
+        const auto type = join->JoinType();
+        return (PreservesLeftInput(type) && HasFilteredBuildInput(join->Left()))
+            || ((PreservesRightInput(type) || type == EJoinType::LeftSemi)
+                && HasFilteredBuildInput(join->Right()));
+    }
     if (op->Inputs().size() > 1) {
-        auto join = TMaybeOp<TJoinOperator>(op);
-        if (!join || (join.Cast()->JoinType() != EJoinType::Inner
-                && join.Cast()->JoinType() != EJoinType::LeftSemi)) {
-            return false;
-        }
+        return false;
     }
     for (const auto& child : op->Inputs()) {
         if (HasFilteredBuildInput(child)) {

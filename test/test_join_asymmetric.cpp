@@ -955,6 +955,33 @@ TEST(AttachRuntimeFilters, RuntimeFilteredBuildChainsAnotherFilter) {
     EXPECT_FALSE(j->Left()->RuntimeFilterUses.empty());
 }
 
+TEST(AttachRuntimeFilters, FilterBelowABuildJoinCountsWhenItDropsRows) {
+    struct TCase { EJoinType Type; bool Left; bool Right; };
+    for (const auto& [type, left, right] : {
+            TCase{EJoinType::Inner, true, true}, TCase{EJoinType::LeftSemi, true, true},
+            TCase{EJoinType::Left, true, false}, TCase{EJoinType::LeftAnti, true, false},
+            TCase{EJoinType::Right, false, true}, TCase{EJoinType::Full, false, false}}) {
+        for (const bool filterLeft : {true, false}) {
+            SCOPED_TRACE(std::string(JoinTypeName(type)) + (filterLeft ? " left" : " right"));
+            auto build = JoinOfType(type);
+            ASSERT_TRUE(build);
+            auto* j = static_cast<TJoinOperator*>(build.Get());
+            auto& input = filterLeft ? j->MutableLeft() : j->MutableRight();
+            auto filtered = MakeFilter(TestTypes(), input, filterLeft ? "(> lk 0)" : "(> rk 0)");
+            ASSERT_TRUE(filtered.has_value());
+            input = *filtered;
+            build->Stats_ = Rows(75000000);
+
+            auto probe = NQumir::MakeIntrusive<TFakeSource>(
+                std::vector<std::pair<std::string, TTypePtr>>{{"pk", I64Type()}});
+            probe->Stats_ = Rows(150000000);
+            auto join = MakeJoin(TestTypes(), probe, build, {{"pk", "lk"}}, EJoinType::Inner);
+            ASSERT_TRUE(join.has_value());
+            EXPECT_EQ(AttachTo(*join).has_value(), filterLeft ? left : right);
+        }
+    }
+}
+
 TEST(AttachRuntimeFilters, FilteredBuildCanCompensateForUnknownNdv) {
     auto join = JoinOfType(EJoinType::LeftSemi);
     ASSERT_TRUE(join);
