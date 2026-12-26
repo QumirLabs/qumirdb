@@ -2984,7 +2984,8 @@ INSTANTIATE_TEST_SUITE_P(Backends, AggregateKernelTask, testing::Values(
 namespace {
 
 // A row of a windowed batch. A row with Selected false is dropped by the batch's
-// selection, and its window start is garbage that no window has.
+// selection, and its window start is garbage: 1 + its index, below the bounds the
+// tests push, so a sink that read it would fail on a late row.
 struct TWindowedRow {
     uint64_t Window = 0;
     int64_t Key = 0;
@@ -2999,7 +3000,7 @@ public:
         : Starts_(rows.size() * width)
     {
         for (size_t i = 0; i < rows.size(); ++i) {
-            const uint64_t start = rows[i].Selected ? rows[i].Window : 0xa5a5a5a5a5a5a5a5ull - i;
+            const uint64_t start = rows[i].Selected ? rows[i].Window : 1 + i;
             std::memcpy(Starts_.data() + i * width, &start, width);
             Keys_.push_back(rows[i].Key);
             Values_.push_back(rows[i].Value);
@@ -3213,7 +3214,8 @@ TEST_P(WindowedAggregateKernelTask, EmitsTheOpenWindowsInStartOrderAtTheEnd) {
 }
 
 // A bound before any row closes nothing; a window with no row never opens, also when the
-// selection drops every row that names it, and a dropped row ends no run.
+// selection drops every row that names it, and a dropped row, whose start is of a closed
+// window, ends no run.
 TEST_P(WindowedAggregateKernelTask, OpensAWindowWithItsFirstRow) {
     const auto kernel = Compile();
     NTest::TStageKernelRun run(kernel.Slot, Words(kernel));
