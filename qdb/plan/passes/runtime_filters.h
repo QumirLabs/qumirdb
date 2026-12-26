@@ -11,6 +11,7 @@
 namespace NQdb {
 
 class TCteRef;
+class TJoinOperator;
 class TSourceOperator;
 
 // Share nextId across plan roots to keep filter ids unique.
@@ -23,6 +24,11 @@ void AttachRuntimeFilters(
 // Place consumers for hand-written or parsed emit-filter plans that do not
 // already carry a use-filter annotation. Idempotent during lowering.
 void PlaceRuntimeFilterConsumers(const TOperatorPtr& root);
+
+// The share of the rows of `input` that a filter the join publishes into it lets
+// through: the others skip the join's work without an enclosing join's filter.
+// The join's filter is decided later, so its estimate stands for it.
+double OwnFilterPassFraction(const TJoinOperator& join, const TOperatorPtr& input);
 
 // A runtime filter inside an inlined CTE reference: the share of rows it keeps
 // by the key NDVs and the operators of the definition's plan it tests.

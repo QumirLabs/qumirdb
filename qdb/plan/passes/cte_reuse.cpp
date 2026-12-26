@@ -234,9 +234,16 @@ std::optional<TFilteredCost> FilteredCost(const TOperatorPtr& op,
     }
     if (auto join = TMaybeOp<TJoinOperator>(op)) {
         const double out = std::min(filtered[0].Pass, filtered[1].Pass);
+        // Rows that the join's own filter drops at the scan are not saved by this one.
+        for (size_t i = 0; i < 2; ++i) {
+            const auto& input = op->Inputs()[i];
+            const double own = OwnFilterPassFraction(*join.Cast(), input);
+            const double scan = ScanWeight * ScanCost(input, scans);
+            filtered[i].Cost = scan + own * (filtered[i].Cost - scan);
+            rows[i] *= own * filtered[i].Pass;
+        }
         return TFilteredCost{
-            .Cost = EstimateJoinCost(filtered[0].Cost, filtered[1].Cost,
-                filtered[0].Pass * rows[0], filtered[1].Pass * rows[1],
+            .Cost = EstimateJoinCost(filtered[0].Cost, filtered[1].Cost, rows[0], rows[1],
                 out * static_cast<double>(op->Stats_->RowCount),
                 EstimateTypeWidth(op->OutputColumns()),
                 JoinKeyWidth(join.Cast()->Left(), join.Cast()->Right(), join.Cast()->Keys())),
@@ -254,12 +261,12 @@ std::optional<TFilteredCost> FilteredCost(const TOperatorPtr& op,
 double InlinedCopyCost(const TCteDefinition& def,
     const std::vector<TRuntimeFilterReach>& filters, TScanCosts& scans)
 {
-    const double full = WeightedCost(def.Plan, scans);
     double share = 1.0;
     for (const auto& filter : filters) {
+        const auto full = FilteredCost(def.Plan, filter.Targets, /*pass=*/1.0, scans);
         const auto filtered = FilteredCost(def.Plan, filter.Targets, filter.PassFraction, scans);
-        if (filtered && full > 0.0) {
-            share = std::min(share, filtered->Cost / full);
+        if (filtered && full->Cost > 0.0) {
+            share = std::min(share, filtered->Cost / full->Cost);
         }
     }
     return share * def.Plan->Stats_->Cost;

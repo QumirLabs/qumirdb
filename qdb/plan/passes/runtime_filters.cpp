@@ -588,9 +588,8 @@ TOperatorPtr JoinKeyInput(const TJoinOperator& join,
     return input;
 }
 
-// The share of the rows of `input` that a filter the join publishes into it lets
-// through: the others skip the join's work without an enclosing join's filter.
-// Attach decides on that filter later, so its estimate stands for it.
+} // namespace
+
 double OwnFilterPassFraction(const TJoinOperator& join, const TOperatorPtr& input) {
     const bool buildLeft = input == join.Right();
     const auto buildSide = buildLeft ? EJoinFilterSide::Left : EJoinFilterSide::Right;
@@ -603,6 +602,8 @@ double OwnFilterPassFraction(const TJoinOperator& join, const TOperatorPtr& inpu
     return EstimatedPassFraction(static_cast<double>(build->Stats_->RowCount),
         static_cast<double>(input->Stats_->RowCount), *buildKey, *probeKey).value_or(1.0);
 }
+
+namespace {
 
 void AppendUpstreamCandidates(std::vector<TConsumerPlacement>& candidates,
     const TOperatorPtr& target, const TOperatorPtr& input,
