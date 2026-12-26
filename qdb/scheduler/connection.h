@@ -24,6 +24,8 @@ enum class EFetchResult {
     OK = 0,
     NO_DATA = 1,
     FINISHED = 2,
+    // Only for a reader that takes watermarks.
+    WATERMARK = 3,
 };
 
 struct TConnectionStats {
@@ -46,9 +48,16 @@ public:
 
     virtual bool CanPush(size_t srcId) const = 0;
     virtual bool Push(size_t srcId, TRowSet&& rowSet) = 0;
+    // A watermark of lane `srcId`, after the row sets pushed before it. A lane's
+    // watermarks never go down.
+    virtual bool PushWatermark(size_t srcId, uint64_t time) = 0;
     virtual void Finish(size_t srcId) = 0;
 
-    virtual EFetchResult Fetch(size_t dstId, TRowSet& rowSet) = 0;
+    // OK with a row set, WATERMARK with the time of a watermark in `watermark`, NO_DATA or
+    // FINISHED. Null `watermark`: the reader takes none, and any watermark on its lane is a
+    // bug (std::logic_error), one a gather would absorb included.
+    virtual EFetchResult Fetch(size_t dstId, TRowSet& rowSet, uint64_t* watermark) = 0;
+    EFetchResult Fetch(size_t dstId, TRowSet& rowSet);
     // Whether the lane from producer `srcId` to consumer `dstId` holds a rowset
     // or has finished. Read by the producer after its run: a lane its consumer
     // has emptied gives that consumer nothing to wake for.

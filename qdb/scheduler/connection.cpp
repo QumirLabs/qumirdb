@@ -12,6 +12,10 @@ void IConnection::SetDebugName(std::string name) {
 void IConnection::Close(size_t) {
 }
 
+EFetchResult IConnection::Fetch(size_t dstId, TRowSet& rowSet) {
+    return Fetch(dstId, rowSet, nullptr);
+}
+
 const std::string& IConnection::DebugName() const {
     return DebugName_;
 }

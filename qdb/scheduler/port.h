@@ -1,8 +1,11 @@
 #pragma once
 
 #include <qdb/scheduler/connection.h>
+#include <qdb/scheduler/task.h>
 
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 
 namespace NQdb {
 
@@ -15,7 +18,10 @@ struct TInputPort {
     size_t Lane = 0;
     TRowSetInstrumentation* Instrumentation = nullptr;
 
+    // For a task that takes no watermark: one on its lane is a bug (std::logic_error).
     EFetchResult Fetch(TRowSet& rowSet) const;
+    // OK with a row set, or WATERMARK with its time in `watermark`.
+    EFetchResult Fetch(TRowSet& rowSet, uint64_t& watermark) const;
 };
 
 struct TOutputPort {
@@ -25,7 +31,19 @@ struct TOutputPort {
 
     bool CanPush() const;
     bool Push(TRowSet&& rowSet) const;
+    // A watermark counts no rows or bytes.
+    bool PushWatermark(uint64_t time) const;
     void Finish() const;
+};
+
+// A watermark a task passes on. A run that holds one only pushes it, before the task
+// reads on, so it never overtakes a row set. The run then answers OK, which wakes the
+// consumer; NEED_DATA would not.
+struct TPendingWatermark {
+    std::optional<uint64_t> Time;
+
+    // OK once pushed; BLOCKED_OUTPUT while the output is full, and it stays pending.
+    ETaskResult Push(const TOutputPort& output);
 };
 
 enum class EPortKind { Input, Output };

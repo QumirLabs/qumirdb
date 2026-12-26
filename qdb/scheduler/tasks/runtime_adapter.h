@@ -53,6 +53,8 @@ struct TSourceCode {
     using TNext = std::function<ETaskResult(void*, TRowSet&)>;
     // Optional; gives the state's source the wake of its task.
     using TBindWake = std::function<void(void*, TSourceWake)>;
+    // Optional: the event-time watermark of the rows handed out so far, 0 for none.
+    using TGetWatermark = std::function<uint64_t(void*)>;
 
     explicit TSourceCode(TNext next, TNext nextWindowed = nullptr, TBindWake bindWake = {});
 
@@ -61,6 +63,7 @@ struct TSourceCode {
     // whose windows the source decodes as the pipeline reads them (ISource::NextWindowed).
     TNext NextWindowed;
     TBindWake BindWake;
+    TGetWatermark Watermark;
 };
 
 struct TUnaryCode {
@@ -253,11 +256,14 @@ public:
 private:
     // The next batch of `next` with rows.
     ETaskResult Read(const TSourceCode::TNext& next, TRowSet& rowSet);
+    // Pushes the source's watermark if it rose; false while the output is full.
+    bool PushWatermark();
 
     std::shared_ptr<const TSourceCode> Code_;
     std::shared_ptr<void> State_;
     TOutputPort Output_;
     std::shared_ptr<TScanFilter> Filter_;
+    uint64_t SentWatermark_ = 0;
     bool Finished_ = false;
     std::atomic<bool> DependencyNotified_ = false;
 };
@@ -280,6 +286,7 @@ private:
     TScanFilter Filter_{1};
     TInputPort Input_;
     TOutputPort Output_;
+    TPendingWatermark Watermark_;
     TRowSet CurrentInput_ = {};
     bool HasInput_ = false;
     bool Prepared_ = false;
@@ -388,6 +395,7 @@ private:
     std::shared_ptr<void> State_;
     TInputPort Input_;
     TOutputPort Output_;
+    TPendingWatermark Watermark_;
     TRowSet CurrentInput_ = {};
     bool HasInput_ = false;
     bool InputFinished_ = false;
@@ -553,7 +561,8 @@ private:
     bool Finished_ = false;
 };
 
-// Routes each row by its key hash to the output of its partition.
+// Routes each row by its key hash to the output of its partition. A watermark goes
+// after the open rowsets to each distinct lane of the outputs.
 class THashShuffleTask final : public ITask {
 public:
     THashShuffleTask(
@@ -588,6 +597,7 @@ private:
         const uint64_t* hashes);
     void EmitOutput(size_t dst, bool shrink = false);
     void EmitOpenOutputs();
+    void QueueWatermark(uint64_t time);
     ETaskResult PushPending();
     void ClearPending();
     void ObserveInstrumentation();

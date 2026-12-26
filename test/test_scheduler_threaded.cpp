@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace NQdb::NScheduler;
@@ -478,6 +479,9 @@ public:
                     break;
                 case EFetchResult::NO_DATA:
                     return ETaskResult::NEED_DATA;
+                case EFetchResult::WATERMARK:
+                    // The plain fetch throws on a watermark instead.
+                    std::unreachable();
                 case EFetchResult::FINISHED:
                     return ETaskResult::FINISHED;
             }
@@ -688,6 +692,9 @@ public:
                 return ETaskResult::OK;
             case EFetchResult::NO_DATA:
                 return ETaskResult::NEED_DATA;
+            case EFetchResult::WATERMARK:
+                // The plain fetch throws on a watermark instead.
+                std::unreachable();
             case EFetchResult::FINISHED:
                 break;
         }
@@ -1081,6 +1088,9 @@ public:
                 return ETaskResult::OK;
             case EFetchResult::NO_DATA:
                 return ETaskResult::NEED_DATA;
+            case EFetchResult::WATERMARK:
+                // The plain fetch throws on a watermark instead.
+                std::unreachable();
             case EFetchResult::FINISHED:
                 break;
         }
@@ -1186,6 +1196,9 @@ public:
                 return ETaskResult::OK;
             case EFetchResult::NO_DATA:
                 return ETaskResult::NEED_DATA;
+            case EFetchResult::WATERMARK:
+                // The plain fetch throws on a watermark instead.
+                std::unreachable();
             case EFetchResult::FINISHED:
                 break;
         }

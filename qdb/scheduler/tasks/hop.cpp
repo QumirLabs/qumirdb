@@ -115,6 +115,14 @@ uint64_t FirstWindowOf(const THopPlanData& plan, uint64_t at) {
         : (sinceOffset - plan.Size) / plan.Slide + 1;
 }
 
+// A bound on the window start of every row at or after the time `watermark`: the start of
+// the first window that holds `watermark`, or 0 before the offset.
+uint64_t WindowStartBound(const THopPlanData& plan, uint64_t watermark) {
+    return watermark < plan.Offset
+        ? 0
+        : plan.Offset + FirstWindowOf(plan, watermark) * plan.Slide;
+}
+
 // The layout the code was prepared for is a promise of the plan: a batch that
 // breaks it would be cut at wrong bytes, so it fails here instead.
 void CheckBatchLayout(const THopPlanData& plan, const TRowSet& batch) {
@@ -248,11 +256,15 @@ ETaskResult THopTask::Execute() {
     if (!Output_.CanPush()) {
         return ETaskResult::BLOCKED_OUTPUT;
     }
+    if (Watermark_.Time) {
+        return Watermark_.Push(Output_);
+    }
     if (!HasPending_) {
         // A batch without a window costs no trip through the ready queue.
         while (!NextWindow(Pending_)) {
             TRowSet batch = {};
-            const auto fetch = Input_.Fetch(batch);
+            uint64_t watermark = 0;
+            const auto fetch = Input_.Fetch(batch, watermark);
             if (fetch == EFetchResult::NO_DATA) {
                 return ETaskResult::NEED_DATA;
             }
@@ -260,6 +272,16 @@ ETaskResult THopTask::Execute() {
                 OutputFinished_ = true;
                 Output_.Finish();
                 return ETaskResult::FINISHED;
+            }
+            if (fetch == EFetchResult::WATERMARK) {
+                // The bound moves once per slide.
+                const auto bound = WindowStartBound(Code_->Plan, watermark);
+                if (bound > SentBound_) {
+                    SentBound_ = bound;
+                    Watermark_.Time = bound;
+                    return Watermark_.Push(Output_);
+                }
+                continue;
             }
             OpenBatch(batch);
         }

@@ -3,10 +3,15 @@
 #include <qdb/io/rowset.h>
 #include <qdb/scheduler/connection.h>
 #include <qdb/scheduler/connections/local.h>
+#include <qdb/scheduler/slot.h>
+
+#include "test_util.h"
 
 #include <atomic>
 #include <algorithm>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -210,6 +215,147 @@ TEST(SchedulerConnection, FetchedRowSetOwnershipMovesToConsumer) {
 
     Release(&out);
     EXPECT_EQ(destroyCount.load(std::memory_order_relaxed), 1);
+}
+
+size_t Position(const std::vector<std::string>& items, const std::string& item) {
+    return std::ranges::find(items, item) - items.begin();
+}
+
+TEST(SchedulerConnection, RowSetsAreNotWatermarks) {
+    EXPECT_FALSE(TSlot{}.IsWatermark());
+    EXPECT_FALSE(TSlot{.RowSet = TRowSet{}}.IsWatermark());
+    EXPECT_FALSE(TSlot{.RowSet = MakeRowSet(0)}.IsWatermark());
+    EXPECT_FALSE(TSlot{.RowSet = MakeRowSet(5)}.IsWatermark());
+    EXPECT_TRUE(TSlot{.Watermark = {.Time = 0}}.IsWatermark());
+    EXPECT_TRUE(TSlot{.Watermark = {.Time = 7}}.IsWatermark());
+}
+
+TEST(SchedulerConnection, OneToOneKeepsWatermarksInOrderWithRowSets) {
+    TOneToOneConnection conn(5);
+    ASSERT_TRUE(conn.Push(0, MakeRowSet(1)));
+    ASSERT_TRUE(conn.PushWatermark(0, 100));
+    ASSERT_TRUE(conn.Push(0, MakeRowSet(2)));
+    ASSERT_TRUE(conn.PushWatermark(0, 100));
+    ASSERT_TRUE(conn.PushWatermark(0, 120));
+    conn.Finish(0);
+
+    EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"r1", "w100", "r2", "w100", "w120"}));
+    TRowSet out{};
+    EXPECT_EQ(conn.Fetch(0, out), EFetchResult::FINISHED);
+}
+
+TEST(SchedulerConnection, FetchWithoutAWatermarkThrowsOnOne) {
+    TOneToOneConnection conn(2);
+    conn.SetDebugName("stream");
+    ASSERT_TRUE(conn.PushWatermark(0, 10));
+    EXPECT_TRUE(conn.Readable(0, 0));
+    TRowSet out{};
+    try {
+        conn.Fetch(0, out);
+        FAIL() << "a reader that takes no watermark got one";
+    } catch (const std::logic_error& e) {
+        EXPECT_NE(std::string(e.what()).find("connection stream"), std::string::npos) << e.what();
+    }
+}
+
+// Lane 0 brings 180, lane 1 then 150: the gather sends min = 150 once both are known,
+// after the row sets before them, and later only a rise.
+TEST(SchedulerConnection, GatherSendsTheMinimumWatermarkWhenItRises) {
+    TGatherConnection conn(4);
+    conn.Resize(2, 1);
+    ASSERT_TRUE(conn.Push(0, MakeRowSet(1)));
+    ASSERT_TRUE(conn.PushWatermark(0, 180));
+    ASSERT_TRUE(conn.Push(0, MakeRowSet(2)));
+    ASSERT_TRUE(conn.Push(1, MakeRowSet(3)));
+    ASSERT_TRUE(conn.PushWatermark(1, 150));
+
+    auto items = LaneItems(conn);
+    ASSERT_EQ(items.size(), 4u);
+    EXPECT_EQ(std::ranges::count(items, "w150"), 1);
+    EXPECT_GT(Position(items, "w150"), Position(items, "r1"));
+    EXPECT_GT(Position(items, "w150"), Position(items, "r3"));
+    EXPECT_NE(Position(items, "r2"), items.size());
+
+    ASSERT_TRUE(conn.PushWatermark(1, 200));
+    EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"w180"}));
+    ASSERT_TRUE(conn.PushWatermark(0, 190));
+    EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"w190"}));
+    // Neither moves the minimum.
+    ASSERT_TRUE(conn.PushWatermark(0, 190));
+    ASSERT_TRUE(conn.PushWatermark(1, 210));
+    EXPECT_EQ(LaneItems(conn), std::vector<std::string>{});
+}
+
+// A lane that finished leaves the minimum once its consumer drained it.
+TEST(SchedulerConnection, GatherLeavesAFinishedLaneOutOfTheMinimum) {
+    TGatherConnection conn(4);
+    conn.Resize(3, 1);
+    ASSERT_TRUE(conn.PushWatermark(0, 100));
+    ASSERT_TRUE(conn.PushWatermark(1, 50));
+    // Lane 2 has sent no watermark: it holds the minimum at 0.
+    EXPECT_EQ(LaneItems(conn), std::vector<std::string>{});
+    ASSERT_TRUE(conn.Push(2, MakeRowSet(5)));
+    conn.Finish(2);
+    auto items = LaneItems(conn);
+    EXPECT_EQ(items, (std::vector<std::string>{"r5", "w50"}));
+
+    conn.Finish(1);
+    EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"w100"}));
+    ASSERT_TRUE(conn.PushWatermark(0, 120));
+    EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"w120"}));
+    conn.Finish(0);
+    TRowSet out{};
+    EXPECT_EQ(conn.Fetch(0, out), EFetchResult::FINISHED);
+}
+
+// Also a watermark that does not raise the minimum, which a reader that takes them would
+// not see.
+TEST(SchedulerConnection, GatherPlainFetchThrowsOnAnyWatermark) {
+    TGatherConnection conn(4);
+    conn.Resize(2, 1);
+    ASSERT_TRUE(conn.PushWatermark(0, 10));
+    TRowSet out{};
+    EXPECT_THROW(conn.Fetch(0, out), std::logic_error);
+}
+
+TEST(SchedulerConnection, GatherThrowsOnALaneWatermarkThatGoesDown) {
+    TGatherConnection conn(4);
+    conn.Resize(2, 1);
+    ASSERT_TRUE(conn.PushWatermark(1, 100));
+    ASSERT_TRUE(conn.PushWatermark(1, 90));
+    EXPECT_THROW(LaneItems(conn), std::logic_error);
+}
+
+TEST(SchedulerConnection, BroadcastCopiesWatermarksToItsOpenLanes) {
+    std::atomic<int> destroyCount = 0;
+    TBroadcastConnection conn(2);
+    conn.Resize(1, 3);
+    conn.Close(2);
+    ASSERT_TRUE(conn.Push(0, MakeRowSet(1, &destroyCount)));
+    ASSERT_TRUE(conn.PushWatermark(0, 70));
+    conn.Finish(0);
+
+    EXPECT_EQ(LaneItems(conn, 0), (std::vector<std::string>{"r1", "w70"}));
+    EXPECT_EQ(LaneItems(conn, 1), (std::vector<std::string>{"r1", "w70"}));
+    EXPECT_EQ(LaneItems(conn, 2), std::vector<std::string>{});
+    EXPECT_EQ(destroyCount.load(), 1);
+}
+
+TEST(SchedulerConnection, LanesDestroyedWithQueuedWatermarksReleaseOnlyRowSets) {
+    std::atomic<int> destroyCount = 0;
+    {
+        TOneToOneConnection oneToOne(4);
+        ASSERT_TRUE(oneToOne.Push(0, MakeRowSet(1, &destroyCount)));
+        ASSERT_TRUE(oneToOne.PushWatermark(0, 10));
+        ASSERT_TRUE(oneToOne.Push(0, MakeRowSet(2, &destroyCount)));
+        ASSERT_TRUE(oneToOne.PushWatermark(0, 20));
+
+        TBroadcastConnection broadcast(2);
+        broadcast.Resize(1, 2);
+        ASSERT_TRUE(broadcast.PushWatermark(0, 10));
+        ASSERT_TRUE(broadcast.Push(0, MakeRowSet(3, &destroyCount)));
+    }
+    EXPECT_EQ(destroyCount.load(), 3);
 }
 
 } // namespace

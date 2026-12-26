@@ -5,6 +5,7 @@
 
 #include <qdb/scheduler/graph.h>
 #include <qdb/scheduler/instrumentation/task.h>
+#include <qdb/scheduler/slot.h>
 
 #include <algorithm>
 #include <bit>
@@ -399,6 +400,9 @@ ETaskResult TSourceTask::Read(const TSourceCode::TNext& next, TRowSet& rowSet) {
 }
 
 ETaskResult TSourceTask::ReadWindowed(TRowSet& rowSet) {
+    if (Code_->Watermark) {
+        throw std::logic_error("source task: a pipeline that reads its scan takes no watermark");
+    }
     if (Finished_) {
         return ETaskResult::FINISHED;
     }
@@ -432,6 +436,21 @@ const std::shared_ptr<const TSourceCode>& TSourceTask::Code() const {
     return Code_;
 }
 
+bool TSourceTask::PushWatermark() {
+    if (!Code_->Watermark) {
+        return true;
+    }
+    const auto time = Code_->Watermark(State_.get());
+    if (time <= SentWatermark_) {
+        return true;
+    }
+    if (!Output_.PushWatermark(time)) {
+        return false;
+    }
+    SentWatermark_ = time;
+    return true;
+}
+
 ETaskResult TSourceTask::Execute() {
     if (Finished_) {
         return ETaskResult::FINISHED;
@@ -439,14 +458,21 @@ ETaskResult TSourceTask::Execute() {
     if (Filter_ && AuxInputPending(Filter_->AuxInput())) {
         return ETaskResult::NEED_DATA;
     }
-    if (!Output_.CanPush()) {
+    // The watermark of the rows pushed so far goes before the task reads on.
+    const auto sent = SentWatermark_;
+    if (!PushWatermark() || !Output_.CanPush()) {
         return ETaskResult::BLOCKED_OUTPUT;
     }
 
     TRowSet rowSet{};
     const auto next = Read(Code_->Next, rowSet);
     if (next == ETaskResult::WAITING) {
-        return ETaskResult::WAITING;
+        // Windows close while the source waits. OK wakes the consumer of a watermark
+        // pushed in this run, WAITING would not; the next run waits.
+        if (!PushWatermark()) {
+            return ETaskResult::BLOCKED_OUTPUT;
+        }
+        return SentWatermark_ == sent ? ETaskResult::WAITING : ETaskResult::OK;
     }
     if (next == ETaskResult::FINISHED) {
         Output_.Finish();
@@ -624,10 +650,17 @@ ETaskResult TRuntimeFilterTask::Execute() {
         return ETaskResult::NEED_DATA;
     }
 
+    if (Watermark_.Time) {
+        return Watermark_.Push(Output_);
+    }
     if (!HasInput_ && !InputFinished_) {
-        auto fetch = Input_.Fetch(CurrentInput_);
+        uint64_t watermark = 0;
+        auto fetch = Input_.Fetch(CurrentInput_, watermark);
         if (fetch == EFetchResult::OK) {
             HasInput_ = true;
+        } else if (fetch == EFetchResult::WATERMARK) {
+            Watermark_.Time = watermark;
+            return Watermark_.Push(Output_);
         } else if (fetch == EFetchResult::FINISHED) {
             InputFinished_ = true;
         } else {
@@ -861,11 +894,18 @@ ETaskResult TUnaryTask::Execute() {
     if (OutputFinished_) {
         return ETaskResult::FINISHED;
     }
+    if (Watermark_.Time) {
+        return Watermark_.Push(Output_);
+    }
 
     if (!HasInput_ && !InputFinished_) {
-        auto fetch = Input_.Fetch(CurrentInput_);
+        uint64_t watermark = 0;
+        auto fetch = Input_.Fetch(CurrentInput_, watermark);
         if (fetch == EFetchResult::OK) {
             HasInput_ = true;
+        } else if (fetch == EFetchResult::WATERMARK) {
+            Watermark_.Time = watermark;
+            return Watermark_.Push(Output_);
         } else if (fetch == EFetchResult::FINISHED) {
             InputFinished_ = true;
         } else {
@@ -1277,7 +1317,8 @@ bool TFanOutTask::WantsInput(const TTaskEdge& edge) const noexcept {
 
 struct THashShuffleTask::TPendingOutput {
     size_t Destination = 0;
-    TRowSet RowSet = {};
+    // A rowset, or a watermark of the destination's lane.
+    TSlot Item;
 };
 
 struct THashShuffleTask::TInstrumentationState {
@@ -1347,7 +1388,14 @@ ETaskResult THashShuffleTask::Execute() {
     }
 
     TRowSet rowSet{};
-    auto fetch = InputFinished_ ? EFetchResult::FINISHED : Input_.Fetch(rowSet);
+    uint64_t watermark = 0;
+    auto fetch = InputFinished_ ? EFetchResult::FINISHED : Input_.Fetch(rowSet, watermark);
+    if (fetch == EFetchResult::WATERMARK) {
+        // The rows before it go first.
+        EmitOpenOutputs();
+        QueueWatermark(watermark);
+        return PushPending();
+    }
     if (fetch == EFetchResult::NO_DATA) {
         if (!Code_->StreamInput) {
             return ETaskResult::NEED_DATA;
@@ -1401,7 +1449,10 @@ void THashShuffleTask::ObserveInstrumentation() {
         bytes += open.Allocated;
     }
     for (size_t i = PendingIndex_; i < Pending_.size(); ++i) {
-        const auto& rowSet = Pending_[i].RowSet;
+        if (Pending_[i].Item.IsWatermark()) {
+            continue;
+        }
+        const auto& rowSet = Pending_[i].Item.RowSet;
         if (rowSet.Destroy == DestroyHashShuffleRowSet) {
             const auto* view = static_cast<const THashShuffleRowSetData*>(rowSet.Private);
             retain(view->Input.get(), *view->Input);
@@ -1513,7 +1564,7 @@ void THashShuffleTask::ForwardInput(const std::shared_ptr<TRowSet>& input) {
     data->Input = input;
     Pending_.push_back(TPendingOutput{
         .Destination = 0,
-        .RowSet = TRowSet{
+        .Item = {.RowSet = TRowSet{
             .ColumnCount = input->ColumnCount,
             .RowCount = input->RowCount,
             .Columns = input->Columns,
@@ -1522,7 +1573,7 @@ void THashShuffleTask::ForwardInput(const std::shared_ptr<TRowSet>& input) {
             .Destroy = DestroyHashShuffleRowSet,
             .Private = data,
             .RefCount = 1,
-        },
+        }},
     });
 }
 
@@ -1720,7 +1771,7 @@ void THashShuffleTask::EmitOutput(size_t dst, bool shrink) {
     }
     Pending_.push_back(TPendingOutput{
         .Destination = dst,
-        .RowSet = TRowSet{
+        .Item = {.RowSet = TRowSet{
             .ColumnCount = static_cast<int64_t>(data->Columns.size()),
             .RowCount = static_cast<int64_t>(open.Rows),
             .Columns = data->Columns.data(),
@@ -1729,7 +1780,7 @@ void THashShuffleTask::EmitOutput(size_t dst, bool shrink) {
             .Destroy = DestroyMaterializedShuffleRowSet,
             .Private = data,
             .RefCount = 1,
-        },
+        }},
     });
     open = {};
 }
@@ -1738,6 +1789,18 @@ void THashShuffleTask::EmitOutput(size_t dst, bool shrink) {
 void THashShuffleTask::EmitOpenOutputs() {
     for (size_t dst = 0; dst < Open_.size(); ++dst) {
         EmitOutput(dst, /*shrink=*/true);
+    }
+}
+
+// Several outputs may share a lane, as the partitions a qdbd sink sends to one node.
+void THashShuffleTask::QueueWatermark(uint64_t time) {
+    for (size_t dst = 0; dst < Outputs_.size(); ++dst) {
+        const bool shared = std::any_of(Outputs_.begin(), Outputs_.begin() + dst, [&](const auto& output) {
+            return output.Connection == Outputs_[dst].Connection && output.Lane == Outputs_[dst].Lane;
+        });
+        if (!shared) {
+            Pending_.push_back(TPendingOutput{.Destination = dst, .Item = {.Watermark = {.Time = time}}});
+        }
     }
 }
 
@@ -1781,7 +1844,7 @@ void THashShuffleTask::ScatterViews(const std::shared_ptr<TRowSet>& input) {
         data->Hashes = hashes;
         Pending_.push_back(TPendingOutput{
             .Destination = dst,
-            .RowSet = TRowSet{
+            .Item = {.RowSet = TRowSet{
                 .ColumnCount = input->ColumnCount,
                 .RowCount = input->RowCount,
                 .Columns = input->Columns,
@@ -1790,7 +1853,7 @@ void THashShuffleTask::ScatterViews(const std::shared_ptr<TRowSet>& input) {
                 .Destroy = DestroyHashShuffleRowSet,
                 .Private = data,
                 .RefCount = 1,
-            },
+            }},
         });
     }
 }
@@ -1799,7 +1862,10 @@ ETaskResult THashShuffleTask::PushPending() {
     while (PendingIndex_ < Pending_.size()) {
         auto& pending = Pending_[PendingIndex_];
         const auto& output = Outputs_[pending.Destination];
-        if (!output.CanPush() || !output.Push(std::move(pending.RowSet))) {
+        const bool pushed = pending.Item.IsWatermark()
+            ? output.PushWatermark(pending.Item.Watermark.Time)
+            : output.CanPush() && output.Push(std::move(pending.Item.RowSet));
+        if (!pushed) {
             return ETaskResult::BLOCKED_OUTPUT;
         }
         ++PendingIndex_;
@@ -1812,8 +1878,9 @@ ETaskResult THashShuffleTask::PushPending() {
 
 void THashShuffleTask::ClearPending() {
     for (size_t i = PendingIndex_; i < Pending_.size(); ++i) {
-        if (Pending_[i].RowSet.RefCount) {
-            Release(&Pending_[i].RowSet);
+        auto& item = Pending_[i].Item;
+        if (!item.IsWatermark() && item.RowSet.RefCount) {
+            Release(&item.RowSet);
         }
     }
     Pending_.clear();
