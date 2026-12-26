@@ -155,8 +155,10 @@ target_link_libraries(qumirdb PUBLIC
 
 # The kernel/state libraries are host code on the native path: qumirc compiles them
 # with LLVM -O3 whatever backend the query JIT uses, and native kernels call them as
-# extern functions. Wasm kernels still compile them in.
+# extern functions. Wasm kernels still compile them in. The Parquet scan calls
+# kernel/parquet/nulls.oz the same way.
 set(QDB_STATE_LIBRARIES
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/parquet/nulls.oz
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/aggregate.oz
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/cross_join.oz
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/state/join.oz
@@ -180,8 +182,9 @@ foreach(library IN LISTS QDB_STATE_LIBRARIES)
     set(object ${CMAKE_CURRENT_BINARY_DIR}/kernel_state_${name}.o)
     # Only the library's own top-level functions stay global: qumirdb.oz brings the
     # `used` wasm helper __multi3, with a non-standard ABI, and generic instances.
+    # A generic function, `(fun <name> [...] ...)`, has no symbol to export.
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${library})
-    file(STRINGS ${library} functions REGEX "^[ \t]*\\(fun[ \t]+[A-Za-z0-9_]+")
+    file(STRINGS ${library} functions REGEX "^[ \t]*\\(fun[ \t]+[A-Za-z0-9_]+[ \t]*(\\(|$)")
     if(NOT functions)
         # qumirc without --export would export everything, __multi3 included.
         message(FATAL_ERROR "kernel/state/${name}.oz: no (fun <name> ...) to export")
