@@ -619,7 +619,7 @@ private:
     void ScatterViews(const std::shared_ptr<TRowSet>& input);
     void ForwardInput(const std::shared_ptr<TRowSet>& input);
     void GatherRows(const TRowSet& input, const uint64_t* hashes);
-    void ReserveOutput(size_t dst, size_t rows, bool hashed);
+    void ReserveOutput(size_t dst, const TRowSet& input, std::span<const int32_t> rows, bool hashed);
     void AppendRows(size_t dst, const TRowSet& input, std::span<const int32_t> rows,
         const uint64_t* hashes);
     void EmitOutput(size_t dst, bool shrink = false);

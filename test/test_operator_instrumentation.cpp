@@ -27,6 +27,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <numeric>
@@ -517,6 +518,78 @@ TEST(OperatorInstrumentation, UnionShufflesKeepTheirOwnInputSchemas) {
         }
         EXPECT_EQ(StageSum(instrumentation.str(), "source", "rows_out"), 220u);
     }
+}
+
+// An open output has room for the rows that it takes until the byte target. The
+// selected rows give their size: the dropped ones may be much longer.
+TEST(OperatorInstrumentation, ShuffleSizesItsOutputsForTheRowsTheyTake) {
+    constexpr size_t outputs = 2;
+    auto check = [&](size_t columns, size_t rows, size_t batches, size_t length,
+        size_t droppedLength, size_t targetBytes)
+    {
+        SCOPED_TRACE(columns);
+        // Both rows of every other pair are dropped if they have another length.
+        std::string data;
+        std::vector<int32_t> offsets = {0};
+        std::vector<uint8_t> selection;
+        for (size_t row = 0; row < rows; ++row) {
+            const bool keep = length == droppedLength || row % 4 < 2;
+            data.append(keep ? length : droppedLength, 'x');
+            offsets.push_back(static_cast<int32_t>(data.size()));
+            selection.push_back(keep ? 0xff : 0);
+        }
+        const auto selected = static_cast<size_t>(std::count(selection.begin(), selection.end(), 0xff));
+        std::vector<TColumn> strings(columns,
+            {.Data = data.data(), .Offsets = offsets.data(), .OffsetWidth = 4});
+        TTaskNode node;
+        node.Instrumentation = std::make_unique<TOperatorInstrumentation>();
+        node.Instrumentation->Kernel = MeasurementKernel();
+        node.Instrumentation->Inputs.reserve(1);
+        const std::vector<TValueLayout> layouts(columns);
+        TOneToOneConnection input(1);
+        input.Resize(1, 1);
+        input.SetRowLayouts(layouts);
+        std::vector<std::unique_ptr<TGatherConnection>> output;
+        std::vector<TOutputPort> ports;
+        for (size_t partition = 0; partition < outputs; ++partition) {
+            output.push_back(std::make_unique<TGatherConnection>(1));
+            output.back()->SetRowLayouts(layouts);
+            ports.push_back(TOutputPort{.Connection = output.back().get()});
+        }
+        auto code = std::make_shared<THashShuffleCode>(
+            [](TRowSet* batch, uint64_t* hashes) {
+                std::iota(hashes, hashes + batch->RowCount, uint64_t{0});
+                return true;
+            }, layouts, 16384, 16384, targetBytes);
+        THashShuffleTask task(code, TInputPort{.Connection = &input}, std::move(ports));
+        node.Task = &task;
+        TTaskInstrumentationSetup setup(node);
+        task.ConfigureInstrumentation(setup);
+        // The byte target counts the strings and their offsets, not the hash.
+        const size_t rowBytes = columns * (length + sizeof(int64_t));
+        const size_t hashedBytes = rowBytes + sizeof(uint64_t);
+        for (size_t batch = 1; batch <= batches; ++batch) {
+            ASSERT_TRUE(input.Push(0, TRowSet{.ColumnCount = static_cast<int64_t>(columns),
+                .RowCount = static_cast<int64_t>(rows), .Columns = strings.data(),
+                .Selection = selection.data(), .RefCount = 1}));
+            ASSERT_EQ(task.Execute(), ETaskResult::OK);
+            ASSERT_EQ(node.Instrumentation->Output.Rows, 0u);
+            const size_t room = node.Instrumentation->RetainedInputBytes;
+            EXPECT_GE(room, outputs * targetBytes);
+            EXPECT_LE(room, batch * selected * hashedBytes
+                + outputs * targetBytes * 17 / 16 * hashedBytes / rowBytes);
+        }
+        input.Finish(0);
+        EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
+        for (auto& connection : output) {
+            TRowSet rowSet{};
+            ASSERT_EQ(connection->Fetch(0, rowSet), EFetchResult::OK);
+            EXPECT_EQ(static_cast<size_t>(rowSet.RowCount), batches * selected / outputs);
+            Release(&rowSet);
+        }
+    };
+    check(8, 128, 1, 500, 500, 1 << 20);
+    check(1, 1024, 4, 10, 4000, 1 << 16);
 }
 
 // Two selected rows of a 160000-byte input go to two partitions. The shuffle

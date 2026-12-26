@@ -165,6 +165,17 @@ void GatherStringOffsets(const TColumn& col, std::span<const int32_t> rows, int6
     }
 }
 
+// The string bytes of the given rows; a null has none.
+size_t StringBytes(const TColumn& col, std::span<const int32_t> rows) {
+    size_t total = 0;
+    for (const int32_t row : rows) {
+        if (SourceValid(col, row)) {
+            total += static_cast<size_t>(OffsetAt(col, row + 1) - OffsetAt(col, row));
+        }
+    }
+    return total;
+}
+
 // Grows a string payload holding `used` bytes to at least `bytes`.
 void ReservePayload(TShuffleColumnData& column, size_t used, size_t bytes) {
     if (bytes <= column.PayloadCapacity) {
@@ -1760,7 +1771,7 @@ void THashShuffleTask::GatherRows(const TRowSet& input, const uint64_t* hashes) 
         if (selected.empty()) {
             continue;
         }
-        ReserveOutput(dst, selected.size(), hashes != nullptr);
+        ReserveOutput(dst, input, selected, hashes != nullptr);
         AppendRows(dst, input, selected, hashes);
         selected.clear();
         const auto& open = Open_[dst];
@@ -1772,29 +1783,48 @@ void THashShuffleTask::GatherRows(const TRowSet& input, const uint64_t* hashes) 
     }
 }
 
-// Makes room for `rows` more rows in the rowset of an output. Its rows either
-// all have hashes or none does.
-void THashShuffleTask::ReserveOutput(size_t dst, size_t rows, bool hashed) {
+// Makes room for more rows in the rowset of an output. Its rows either all have
+// hashes or none does.
+void THashShuffleTask::ReserveOutput(size_t dst, const TRowSet& input,
+    std::span<const int32_t> rows, bool hashed)
+{
     auto& open = Open_[dst];
-    if (open.Data && (open.Rows + rows > open.Capacity || static_cast<bool>(open.Data->Hashes) != hashed)) {
+    if (open.Data && (open.Rows + rows.size() > open.Capacity || static_cast<bool>(open.Data->Hashes) != hashed)) {
         EmitOutput(dst);
     }
     if (open.Data) {
         return;
     }
     const auto& layouts = Code_->InputLayouts;
-    open.Capacity = std::max(rows, RowsPerOutput_);
     open.Data = std::make_unique<TMaterializedShuffleRowSetData>();
     auto& data = *open.Data;
     data.Gathered.resize(layouts.size());
     data.Columns.resize(layouts.size());
+    size_t bytes = rows.size() * FixedRowBytes_;
+    for (size_t colIdx = 0; colIdx < layouts.size(); ++colIdx) {
+        if (layouts[colIdx].IsString()) {
+            data.Gathered[colIdx].PayloadCapacity = StringBytes(input.Columns[colIdx], rows);
+            bytes += data.Gathered[colIdx].PayloadCapacity;
+        }
+    }
+    // Room at once for the rows that come until the row or the byte target, if they
+    // are like the first ones: growing in steps would copy the rows each time, and
+    // more room would stay unused, also in a consumer that keeps the rowset.
+    size_t more = RowsPerOutput_ - std::min(RowsPerOutput_, rows.size());
+    if (const size_t target = Code_->TargetOutputBatchBytes; target > 0) {
+        more = bytes < target ? std::min(more, target * rows.size() / bytes) : 0;
+    }
+    open.Capacity = rows.size() + more;
     for (size_t colIdx = 0; colIdx < layouts.size(); ++colIdx) {
         const auto& layout = layouts[colIdx];
         auto& column = data.Gathered[colIdx];
         if (layout.IsString()) {
             column.Offsets = std::make_unique_for_overwrite<int64_t[]>(open.Capacity + 1);
             column.Offsets[0] = 0;
-            open.Allocated += (open.Capacity + 1) * sizeof(int64_t);
+            // 1/16 more, as the next strings may be longer.
+            column.PayloadCapacity += column.PayloadCapacity * more / rows.size() * 17 / 16;
+            column.Data = std::make_unique_for_overwrite<char[]>(column.PayloadCapacity);
+            open.Allocated += (open.Capacity + 1) * sizeof(int64_t) + column.PayloadCapacity;
         } else if (layout.Bitmap) {
             column.Data = std::make_unique<char[]>((open.Capacity + 7) / 8);
             open.Allocated += (open.Capacity + 7) / 8;
