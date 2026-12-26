@@ -190,7 +190,7 @@ TEST(ParquetRowReaderTest, ReadsSelectedPagesInLocatorOrder) {
         MakeParquetRowId(0, 3),
         MakeParquetRowId(0, 127),
     };
-    const std::vector<std::string> columnNames{"s", "i", "b"};
+    const std::vector<std::string> columnNames{"s", "i", "b", "i"};
     auto fileReader = OpenParquet(path);
     TParquetRowReader reader(fileReader, columnNames);
     auto result = reader.ReadRows(locators);
@@ -198,7 +198,8 @@ TEST(ParquetRowReaderTest, ReadsSelectedPagesInLocatorOrder) {
 
     const auto& output = *result;
     ASSERT_EQ(output->num_rows(), static_cast<int64_t>(locators.size()));
-    ASSERT_EQ(output->num_columns(), 3);
+    ASSERT_EQ(output->num_columns(), 4);
+    EXPECT_TRUE(output->column(1)->Equals(output->column(3)));
     auto outputStrings =
         std::static_pointer_cast<arrow::StringArray>(output->column(0));
     auto outputIntegers =
@@ -232,21 +233,10 @@ TEST(ParquetRowReaderTest, ReadsSelectedPagesInLocatorOrder) {
         std::vector<TPhysicalRowId>{MakeParquetRowId(2, 0)});
     EXPECT_FALSE(badLocator.ok());
 
-    const std::vector<std::string> fallbackColumnNames{"i", "raw", "i"};
-    TParquetRowReader fallbackReader(fileReader, fallbackColumnNames);
-    EXPECT_FALSE(fallbackReader.SupportsPageLookup());
-    auto fallbackResult = fallbackReader.ReadRows(locators);
-    ASSERT_TRUE(fallbackResult.ok()) << fallbackResult.status().ToString();
-    const auto& fallbackOutput = *fallbackResult;
-    ASSERT_EQ(fallbackOutput->num_rows(),
-        static_cast<int64_t>(locators.size()));
-    ASSERT_EQ(fallbackOutput->num_columns(), 3);
-    EXPECT_EQ(fallbackOutput->schema()->field(0)->name(), "i");
-    EXPECT_EQ(fallbackOutput->schema()->field(1)->name(), "raw");
-    EXPECT_EQ(fallbackOutput->schema()->field(2)->name(), "i");
-    EXPECT_TRUE(fallbackOutput->column(0)->Equals(
-        fallbackOutput->column(2)));
-
+    // No SQL type models BINARY.
+    EXPECT_THROW(
+        TParquetRowReader(fileReader, std::vector<std::string>{"raw"}),
+        NQumir::TError);
     EXPECT_THROW(
         TParquetRowReader(fileReader, std::vector<std::string>{"missing"}),
         std::logic_error);
@@ -348,7 +338,6 @@ TEST(ParquetRowReaderTest, ReadsDecimalColumnsFromEveryStorage) {
 
         const std::vector<std::string> columnNames{"d9", "d15", "d18", "d38"};
         TParquetRowReader reader(fileReader, columnNames);
-        EXPECT_TRUE(reader.SupportsPageLookup());
         auto result = reader.ReadRows(locators);
         ASSERT_TRUE(result.ok()) << result.status().ToString();
         EXPECT_TRUE((*result)->Equals(*expected))
@@ -374,7 +363,6 @@ TEST(ParquetRowReaderTest, ReadsDecimalFromVariableLengthByteArray) {
     auto fileReader = OpenParquet(path);
 
     TParquetRowReader reader(fileReader, std::vector<std::string>{"d"});
-    ASSERT_TRUE(reader.SupportsPageLookup());
     const std::vector<TPhysicalRowId> locators{
         MakeParquetRowId(0, 39),
         MakeParquetRowId(0, 0),
@@ -393,16 +381,16 @@ TEST(ParquetRowReaderTest, ReadsDecimalFromVariableLengthByteArray) {
         << (*result)->ToString();
 }
 
-// Decimal128 cannot hold a FIXED_LEN_BYTE_ARRAY wider than 16 bytes, so the
-// reader must refuse the page path instead of failing a fetch.
-TEST(ParquetRowReaderTest, WideFixedLengthDecimalFallsBack) {
+// Decimal128 cannot hold a FIXED_LEN_BYTE_ARRAY wider than 16 bytes, and the
+// scan refuses it too.
+TEST(ParquetRowReaderTest, RejectsWideFixedLengthDecimal) {
     const std::string path = "/tmp/test_parquet_row_reader_decimal_wide_qdb.parquet";
     WriteRawDecimal(
         path, parquet::Type::FIXED_LEN_BYTE_ARRAY, 20,
         {arrow::Decimal128(1), arrow::Decimal128(-2)});
-    TParquetRowReader reader(
-        OpenParquet(path), std::vector<std::string>{"d"});
-    EXPECT_FALSE(reader.SupportsPageLookup());
+    EXPECT_THROW(
+        TParquetRowReader(OpenParquet(path), std::vector<std::string>{"d"}),
+        NQumir::TError);
 }
 
 TEST(ParquetRowReaderTest, RejectsNestedFileSchema) {
