@@ -5,6 +5,7 @@
 #include <qdbd/actors/kafka/inbox.h>
 
 #include <qdb/io/io.h>
+#include <qdb/io/value_type.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -37,13 +38,14 @@ TSchema KafkaSchema(NQumir::NAst::TTypeFactory& types, const std::vector<TKafkaC
 // Opens the inbox of a partition for a scan, which `wake` wakes.
 using TKafkaAttach = std::function<std::shared_ptr<TKafkaInbox>(int32_t partition, TSourceWake wake)>;
 
-// Decodes the values of its `partitions`, one after another, with `codec` into batches of the
-// `restrictedColumns` of `columns` (nullopt: all of them), in table order. It attaches each
+// Decodes the values of its `partitions` of `topic`, one after another, with `codec` into batches of
+// the `restrictedColumns` of `columns` (nullopt: all of them), in table order. It attaches each
 // partition when it gets to it; a batch holds the values of one partition.
 class TKafkaSource final : public ISource {
 public:
     TKafkaSource(
         std::string path,
+        std::string topic,
         const std::vector<TKafkaColumn>& columns,
         const std::optional<std::unordered_set<std::string>>& restrictedColumns,
         std::shared_ptr<const TRawCodec> codec,
@@ -58,11 +60,28 @@ public:
     bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override;
     bool Waiting() const override;
     void BindWake(TSourceWake wake) override;
+    // Event time is assumed not to go down within a partition, so only a lane of one partition can
+    // check it; the lowering gives each partition a lane, so any other lane is a bug. `column` is an
+    // integer or a DATE, as HOP's time; the raw codec has no NULLs.
+    void TrackEventTime(const std::string& column) override;
+    uint64_t Watermark() const override;
 
 private:
+    struct TEventTime {
+        size_t Column = 0;
+        TValueType Type;
+        // The last time read as a key that orders as the times do; 0, below every key, before any.
+        uint64_t Last = 0;
+    };
+
     bool Read(TRowSet& rowSet, IScanFilter* filter);
+    // Fails the query at the first time of `times`, the event-time column of `values`, that is below
+    // the one before it.
+    void CheckEventTime(const std::vector<std::string>& values, const std::vector<int64_t>& offsets,
+        const uint8_t* times, size_t rows);
 
     const std::string Path_;
+    const std::string Topic_;
     std::vector<TKafkaColumn> Columns_;
     const std::shared_ptr<const TRawCodec> Codec_;
     const std::optional<std::vector<int32_t>> Partitions_;
@@ -72,6 +91,7 @@ private:
     std::shared_ptr<TKafkaInbox> Inbox_;
     TSourceWake Wake_;
     bool Waiting_ = false;
+    std::optional<TEventTime> EventTime_;
 };
 
 } // namespace NKafka

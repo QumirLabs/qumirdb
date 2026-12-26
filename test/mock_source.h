@@ -9,9 +9,13 @@
 
 #include <qumir/parser/type.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstring>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -53,6 +57,14 @@ struct TMockReader final : ISource {
         return Table.NextFiltered(rowSet, filter);
     }
 
+    void TrackEventTime(const std::string& column) override {
+        Table.TrackEventTime(column);
+    }
+
+    uint64_t Watermark() const override {
+        return Table.Watermark();
+    }
+
     ISource& Table;
 };
 
@@ -68,6 +80,9 @@ struct TMockSource : ISource, ITable {
     size_t Index = 0;
     std::string Path_ = NextMockTablePath();
     bool Stream = false;
+    // TrackEventTime: an i64 column, whose last non-NULL time is W; the order is not checked.
+    std::optional<size_t> EventTime;
+    uint64_t LastTime = 0;
 
     TMockSource() = default;
 
@@ -130,11 +145,35 @@ struct TMockSource : ISource, ITable {
             return false;
         }
         rowSet = Batches[Index++];
+        if (EventTime) {
+            const auto& times = rowSet.Columns[*EventTime];
+            for (int64_t row = 0; row < rowSet.RowCount; ++row) {
+                const auto bit = row + times.MaskBitOffset;
+                if (times.Mask && !((times.Mask[bit / 8] >> (bit % 8)) & 1)) {
+                    continue;
+                }
+                int64_t time = 0;
+                std::memcpy(&time, times.Data + row * sizeof(time), sizeof(time));
+                LastTime = time < 0 ? 0 : static_cast<uint64_t>(time);
+            }
+        }
         return true;
     }
 
     bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override {
         return NextFilteredBatch(*this, rowSet, filter);
+    }
+
+    void TrackEventTime(const std::string& column) override {
+        const auto found = std::ranges::find(Names, column);
+        if (found == Names.end()) {
+            throw std::logic_error("mock source: no column " + column);
+        }
+        EventTime = static_cast<size_t>(found - Names.begin());
+    }
+
+    uint64_t Watermark() const override {
+        return LastTime;
     }
 
     std::unique_ptr<IRowLookupSource> MakeLookupSource() const override {

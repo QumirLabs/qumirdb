@@ -5,7 +5,7 @@
 
 namespace NQdb::NScheduler::NLowering {
 
-std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode()
+std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode(bool watermark)
 {
     auto next = [](bool windowed) {
         return [windowed](void* state, TRowSet& rowSet) {
@@ -19,7 +19,13 @@ std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode()
     auto bindWake = [](void* state, TSourceWake wake) {
         static_cast<TSchedulerSourceState*>(state)->Source->BindWake(std::move(wake));
     };
-    return std::make_shared<NScheduler::TSourceCode>(next(false), next(true), bindWake);
+    auto code = std::make_shared<NScheduler::TSourceCode>(next(false), next(true), bindWake);
+    if (watermark) {
+        code->Watermark = [](void* state) {
+            return static_cast<TSchedulerSourceState*>(state)->Source->Watermark();
+        };
+    }
+    return code;
 }
 
 std::shared_ptr<const NScheduler::TFanOutCode> MakeWindowSampleCode()

@@ -14,12 +14,12 @@ TKafkaInbox::TKafkaInbox(size_t limitBytes, TSourceWake wake, std::function<void
     , Batches_(Capacity)
 {}
 
-bool TKafkaInbox::Push(std::vector<std::string> values) {
-    const auto cost = Cost(values);
+bool TKafkaInbox::Push(std::vector<TKafkaMessage> messages) {
+    const auto cost = Cost(messages);
     // Counted before the scan can take it, so the count never drops below zero.
     const auto bytes = Bytes_.fetch_add(cost) + cost;
     // A paused partition gets no messages, so the actor pushes only below the limit: Cost leaves room.
-    if (!Batches_.TryPush(std::move(values))) {
+    if (!Batches_.TryPush(std::move(messages))) {
         throw std::logic_error("a Kafka inbox got a batch while full");
     }
     bool room = bytes < Limit_;
@@ -60,7 +60,7 @@ bool TKafkaInbox::Full() const {
     return Full_.load();
 }
 
-std::optional<std::string> TKafkaInbox::Pop() {
+std::optional<TKafkaMessage> TKafkaInbox::Pop() {
     if (Failed_.load(std::memory_order_acquire)) {
         throw std::runtime_error(Error_);
     }
@@ -107,10 +107,10 @@ bool TKafkaInbox::Take() {
     return true;
 }
 
-size_t TKafkaInbox::Cost(const std::vector<std::string>& values) const {
+size_t TKafkaInbox::Cost(const std::vector<TKafkaMessage>& messages) const {
     size_t bytes = 0;
-    for (const auto& value : values) {
-        bytes += value.size();
+    for (const auto& message : messages) {
+        bytes += message.Value.size();
     }
     // A batch costs at least 1/Capacity of the limit, so below the limit the queue has room.
     return std::max(bytes, (Limit_ + Capacity - 1) / Capacity);

@@ -152,6 +152,9 @@ std::unique_ptr<TSourceTask> MakeParquetScanTask(
     }
     auto filter = node.Probes.empty() ? nullptr : std::make_shared<TScanFilter>(node.Probes.size());
     if (node.Morsels) {
+        if (node.EventTimeColumn) {
+            Invalid("an event-time scan reads its row groups in order, without morsels");
+        }
         auto state = std::make_shared<TMorselSourceState>(TMorselSourceState{
             .Table = table,
             .Columns = std::move(columns),
@@ -167,7 +170,11 @@ std::unique_ptr<TSourceTask> MakeParquetScanTask(
         node.RowGroups, std::move(columns), node.DictionaryColumns, std::move(stringCodes));
     state->Source = state->OwnedSource.get();
     state->Filter = filter;
-    return std::make_unique<TSourceTask>(NLowering::MakeSourceCode(), std::move(state), output, std::move(filter));
+    if (node.EventTimeColumn) {
+        state->Source->TrackEventTime(*node.EventTimeColumn);
+    }
+    return std::make_unique<TSourceTask>(
+        NLowering::MakeSourceCode(node.EventTimeColumn.has_value()), std::move(state), output, std::move(filter));
 }
 
 std::unique_ptr<ITask> MakeOneRowTask(TOutputPort output)

@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -102,6 +103,19 @@ struct ISource {
         return false;
     }
     virtual void BindWake(TSourceWake) {}
+    // Event time (Watermarks-plan), before the first read: the source checks that `column` never
+    // goes down from row to row and reports Watermark(). Only stream scans are asked, so a
+    // source that cannot is a bug.
+    virtual void TrackEventTime(const std::string& column)
+    {
+        throw std::logic_error("the source cannot track the event time of column " + column);
+    }
+    // W on HOP's time order: max(0, the time of the last row read), 0 before any. A row with a
+    // NULL time leaves it as it is (HOP drops such rows).
+    virtual uint64_t Watermark() const
+    {
+        return 0;
+    }
     // For a pipeline that reads the batches in its own task: a source that decodes its columns
     // itself hands out IBatchWindows batches and runs `filter` per window; others, as test
     // sources, read on as Next or NextFiltered.

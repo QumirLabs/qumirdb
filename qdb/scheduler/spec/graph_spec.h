@@ -189,6 +189,9 @@ struct TParquetScanNode {
     // In plan order: the rows go on with the hashes of the last one.
     std::vector<TScanProbeSpec> Probes;
     std::optional<TScanPipelineSpec> Pipeline;
+    // A stream scan's column whose event time it checks and sends as its watermark
+    // (ISource::TrackEventTime). Its lane reads its row groups in order, without morsels.
+    std::optional<std::string> EventTimeColumn;
 
     void Fields(this auto& self, auto& v)
     {
@@ -200,6 +203,7 @@ struct TParquetScanNode {
         v(self.DictionaryColumns);
         v(self.Probes);
         v(self.Pipeline);
+        v(self.EventTimeColumn);
     }
 };
 

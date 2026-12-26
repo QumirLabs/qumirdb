@@ -183,8 +183,8 @@ private:
         // After the last offset it pushed.
         int64_t Next = 0;
         int64_t First = -1;
-        // The values since the last flush.
-        std::vector<std::string> Batch;
+        // The messages since the last flush.
+        std::vector<TKafkaMessage> Batch;
         bool Started = false;
         bool Paused = false;
     };
@@ -408,13 +408,13 @@ private:
             Touched_.push_back(id);
         }
         auto value = message.len ? std::string(static_cast<const char*>(message.payload), message.len) : std::string();
-        read.Batch.push_back(std::move(value));
+        read.Batch.push_back({.Offset = message.offset, .Value = std::move(value)});
         if (read.Next >= read.End) {
             Finish(id);
         }
     }
 
-    // The values of the read since its last flush go to its inbox as one batch.
+    // The messages of the read since its last flush go to its inbox as one batch.
     void Flush(TRead& read) {
         if (!read.Batch.empty() && !read.Inbox->Push(std::exchange(read.Batch, {})) && !read.Paused) {
             SetPaused(read, true);
