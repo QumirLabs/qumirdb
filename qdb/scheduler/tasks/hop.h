@@ -71,8 +71,9 @@ std::shared_ptr<const THopCode> MakeHopCode(TKernelCompiler::THopDispatch kernel
 // nothing from one batch to the next. Rows with a NULL time and unselected rows
 // are in no window: a batch that has them is compacted first (hop_compact).
 //
-// A watermark W of the input becomes a bound on the $window_start of later rows: the
-// start of the first window that holds W, sent when it rises.
+// A watermark W of the input becomes W', the start of the first window that holds W,
+// sent when it rises. It bounds the window grid, not an output column: every later row
+// belongs to windows that start at or after W', so its time is >= W' too.
 class THopTask final : public ITask {
 public:
     THopTask(std::shared_ptr<const THopCode> code, TInputPort input, TOutputPort output);
