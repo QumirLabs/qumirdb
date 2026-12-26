@@ -5,6 +5,9 @@
 
 #include <qumir/parser/ast.h>
 
+#include <cstdio>
+#include <cstdlib>
+
 // One function of each kernel/state object, which qumirc compiles into libqumirdb;
 // qdb/CMakeLists.txt lists them. Only their addresses are taken.
 extern "C" {
@@ -12,6 +15,24 @@ extern "C" {
 #include "kernel_state_anchors.inc"
 #undef QDB_STATE_ANCHOR
 }
+
+#if defined(__x86_64__)
+namespace {
+
+// The kernel/state objects are x86-64-v3 (qdb/CMakeLists.txt); fail at load
+// with a message instead of SIGILL inside a query.
+__attribute__((constructor)) void RequireAvx2() {
+    __builtin_cpu_init();
+    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("bmi")
+        || !__builtin_cpu_supports("bmi2") || !__builtin_cpu_supports("fma"))
+    {
+        std::fputs("qdb: this build requires an x86-64 CPU with AVX2 (x86-64-v3)\n", stderr);
+        std::_Exit(1);
+    }
+}
+
+} // namespace
+#endif
 
 namespace NQumir {
 namespace NRegistry {

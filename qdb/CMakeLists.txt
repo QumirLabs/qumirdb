@@ -168,6 +168,13 @@ set(QDB_STATE_LIBRARIES
 )
 set(QDB_STATE_OBJECTS)
 set(QDB_STATE_ANCHORS)
+# qumirc targets the generic CPU; on x86-64 raise it to x86-64-v3. Keep the check
+# in modules/qumirdb.cpp in step.
+set(QDB_STATE_TARGET_FLAGS)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(QDB_STATE_TARGET_FLAGS --target-features
+        +cx16,+sahf,+popcnt,+sse3,+ssse3,+sse4.1,+sse4.2,+avx,+avx2,+bmi,+bmi2,+f16c,+fma,+lzcnt,+movbe,+xsave)
+endif()
 foreach(library IN LISTS QDB_STATE_LIBRARIES)
     get_filename_component(name ${library} NAME_WE)
     set(object ${CMAKE_CURRENT_BINARY_DIR}/kernel_state_${name}.o)
@@ -185,7 +192,8 @@ foreach(library IN LISTS QDB_STATE_LIBRARIES)
     string(APPEND QDB_STATE_ANCHORS "QDB_STATE_ANCHOR(${anchor})\n")
     add_custom_command(
         OUTPUT ${object}
-        COMMAND qumirc --core -c -O3 --module-path ${CMAKE_CURRENT_SOURCE_DIR}/modules ${functions}
+        COMMAND qumirc --core -c -O3 ${QDB_STATE_TARGET_FLAGS}
+            --module-path ${CMAKE_CURRENT_SOURCE_DIR}/modules ${functions}
             ${library} -o ${object}
         DEPENDS qumirc ${library} ${CMAKE_CURRENT_SOURCE_DIR}/modules/qumirdb.oz
         COMMENT "Compiling kernel/state/${name}.oz"
