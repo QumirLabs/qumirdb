@@ -130,16 +130,28 @@ enum EKernelFlush : int64_t {
 //     switch status:
 //       NEED_INPUT(p)     read the next item of port p:
 //                           a batch      -> status = execute(state, p, &batch, &out)
-//                           its end      -> status = execute(state, p, null, &out)
-//                           a watermark  -> flush(state, p, bound, &out), see EKernelFlush
+//                           its end      -> status = execute(state, p, null, &out);
+//                                           held[p] = none
+//                           a watermark  -> on_watermark(p, bound); status stays as it was
 //                           nothing yet  -> the task sleeps until p has an item
 //       PREFER_INPUT(p)   the same, from p or, while p has none, from any other open port
 //       HAS_OUTPUT        status = execute(state, KernelNoInput, null, &out)
 //       FINISHED          end the output lane; no more calls
 //       ERROR             fail the query
+//     after an execute that asks for input, for each port q with held[q]:
+//       on_watermark(q, held[q]), stopping at the first that hands something on
+//
+//   on_watermark(p, bound):
+//     loop:
+//       answer = flush(state, p, bound, &out)
+//       push out if it has rows
+//       Output -> call flush again with the same bound    more rows come before the bound
+//       Passed -> push the watermark bound after out; held[p] = none; stop
+//       Held   -> held[p] = bound; stop                   retried after the next ask
+//       Taken  -> held[p] = none; stop                    the kernel keeps it
 //
 // The batch is lent for the call: a kernel that keeps it moves it out, else the host releases
-// it after the call. A flush leaves the status as it was, so the host reads on as it asked.
+// it after the call.
 using TKernelCreateFn = void* (*)(const TKernelParams* params);
 using TKernelExecuteFn = int64_t (*)(void* state, int64_t port, TRowSet* input, TRowSet* output);
 using TKernelFlushFn = int64_t (*)(void* state, int64_t port, uint64_t bound, TRowSet* output);
