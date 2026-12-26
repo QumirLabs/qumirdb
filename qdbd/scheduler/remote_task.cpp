@@ -215,25 +215,35 @@ void TRemoteSourceState::SendConfirm(NNet::NActors::TActorContext::TPtr& ctx) {
 }
 
 ETaskResult TRemoteSourceState::Next(TRowSet& rowSet, uint32_t& segment) {
-    auto popped = Pop(rowSet, segment);
-    if (popped == EFetchResult::NO_DATA) {
-        if (!Finished.load(std::memory_order_acquire)) {
+    // Take runs once a chunk, out of line: inside this path the hand-out of each row set
+    // took ~40 more instructions (chunk path microbenchmark, PR #1250).
+    if (CurrentPos == Current.RowSets.size()) {
+        auto taken = Take();
+        if (taken == EFetchResult::NO_DATA) {
+            if (!Finished.load(std::memory_order_acquire)) {
+                return ETaskResult::WAITING;
+            }
+            // Items pushed before Finish are visible now.
+            taken = Take();
+            if (taken == EFetchResult::NO_DATA) {
+                return ETaskResult::FINISHED;
+            }
+        }
+        if (taken == EFetchResult::WATERMARK) {
             return ETaskResult::WAITING;
         }
-        // Items pushed before Finish are visible now.
-        popped = Pop(rowSet, segment);
-        if (popped == EFetchResult::NO_DATA) {
-            return ETaskResult::FINISHED;
-        }
     }
-    return popped == EFetchResult::OK ? ETaskResult::OK : ETaskResult::WAITING;
+    // The row set handed out belongs to the task now.
+    segment = Current.Segment(CurrentPos);
+    rowSet = std::exchange(Current.RowSets[CurrentPos++], TRowSet{});
+    return ETaskResult::OK;
 }
 
 uint64_t TRemoteSourceState::Watermark() const {
     return LastWatermark;
 }
 
-EFetchResult TRemoteSourceState::Pop(TRowSet& rowSet, uint32_t& segment) {
+EFetchResult TRemoteSourceState::Take() {
     while (CurrentPos == Current.RowSets.size()) {
         Current = {};
         CurrentPos = 0;
@@ -261,9 +271,6 @@ EFetchResult TRemoteSourceState::Pop(TRowSet& rowSet, uint32_t& segment) {
             return EFetchResult::WATERMARK;
         }
     }
-    // The row set handed out belongs to the task now.
-    segment = Current.Segment(CurrentPos);
-    rowSet = std::exchange(Current.RowSets[CurrentPos++], TRowSet{});
     return EFetchResult::OK;
 }
 

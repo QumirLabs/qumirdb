@@ -381,8 +381,9 @@ struct TRemoteSourceState {
     uint64_t Confirmed = 0;
 
 private:
-    // OK with a row set, WATERMARK after a watermark that rose, else NO_DATA.
-    EFetchResult Pop(TRowSet& rowSet, uint32_t& segment);
+    // Takes inbox items until Current holds a row set (OK), a watermark rises
+    // (WATERMARK) or the inbox is empty (NO_DATA).
+    EFetchResult Take();
 
     const bool Cte;
     // Worker only: the chunk being handed out, its next row set and the last watermark.

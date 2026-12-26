@@ -504,9 +504,6 @@ public:
     const IConnection* InputConnection() const;
 
 private:
-    // Writes a row set, which it then releases, or a watermark; WAITING keeps the item.
-    ETaskResult Write(TSlot& item);
-
     std::shared_ptr<const TSinkCode> Code_;
     std::shared_ptr<void> State_;
     TInputPort Input_;

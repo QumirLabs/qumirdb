@@ -1237,54 +1237,46 @@ const IConnection* TSinkTask::InputConnection() const {
     return Input_.Connection;
 }
 
-ETaskResult TSinkTask::Write(TSlot& item) {
-    if (item.IsWatermark()) {
-        return Code_->WriteWatermark(State_.get(), item.Watermark.Time);
-    }
-    const auto result = Code_->Write(State_.get(), item.RowSet);
-    if (result != ETaskResult::WAITING) {
-        Release(&item.RowSet);
-    }
-    return result;
-}
-
 ETaskResult TSinkTask::Execute() {
     if (Finished_) {
         return ETaskResult::FINISHED;
     }
 
-    if (HasPending_) {
-        if (Write(Pending_) == ETaskResult::WAITING) {
-            return ETaskResult::WAITING;
-        }
-        HasPending_ = false;
-        return ETaskResult::OK;
-    }
-
     TSlot item{};
-    uint64_t watermark = 0;
-    auto fetch = InputFinished_ ? EFetchResult::FINISHED
-        : Code_->WriteWatermark ? Input_.Fetch(item.RowSet, watermark)
-        : Input_.Fetch(item.RowSet);
-    if (fetch == EFetchResult::NO_DATA) {
-        return ETaskResult::NEED_DATA;
-    }
-    if (fetch == EFetchResult::FINISHED) {
-        InputFinished_ = true;
-        if (Code_->Finish && Code_->Finish(State_.get()) == ETaskResult::WAITING) {
-            return ETaskResult::WAITING;
+    if (HasPending_) {
+        item = Pending_;
+    } else {
+        uint64_t watermark = 0;
+        const auto fetch = InputFinished_ ? EFetchResult::FINISHED
+            : Code_->WriteWatermark ? Input_.Fetch(item.RowSet, watermark)
+            : Input_.Fetch(item.RowSet);
+        if (fetch == EFetchResult::NO_DATA) {
+            return ETaskResult::NEED_DATA;
         }
-        Finished_ = true;
-        return ETaskResult::FINISHED;
-    }
-    if (fetch == EFetchResult::WATERMARK) {
-        item = TSlot{.Watermark = {.Time = watermark}};
+        if (fetch == EFetchResult::FINISHED) {
+            InputFinished_ = true;
+            if (Code_->Finish && Code_->Finish(State_.get()) == ETaskResult::WAITING) {
+                return ETaskResult::WAITING;
+            }
+            Finished_ = true;
+            return ETaskResult::FINISHED;
+        }
+        if (fetch == EFetchResult::WATERMARK) {
+            item = TSlot{.Watermark = {.Time = watermark}};
+        }
     }
 
-    if (Write(item) == ETaskResult::WAITING) {
+    const bool isWatermark = item.IsWatermark();
+    const auto result = isWatermark
+        ? Code_->WriteWatermark(State_.get(), item.Watermark.Time)
+        : Code_->Write(State_.get(), item.RowSet);
+    HasPending_ = result == ETaskResult::WAITING;
+    if (HasPending_) {
         Pending_ = item;
-        HasPending_ = true;
         return ETaskResult::WAITING;
+    }
+    if (!isWatermark) {
+        Release(&item.RowSet);
     }
     return ETaskResult::OK;
 }
