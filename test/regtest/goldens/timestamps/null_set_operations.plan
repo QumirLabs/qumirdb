@@ -1,0 +1,32 @@
+sort [op asc, d asc]
+└─ union-all
+   ├─ project (op, d, ts)
+   │  └─ project (i.d, i.ts)
+   │     └─ join left_semi [d IS NOT DISTINCT FROM $join_key_0, ts IS NOT DISTINCT FROM $join_key_1] build=right
+   │        ├─ aggregate keys=[d, ts]
+   │        │  └─ project (d, ts)
+   │        │     └─ source stamps AS stamps
+   │        └─ project ($join_key_0, $join_key_1)
+   │           └─ project ($join_key_0)
+   │              └─ project (col0)
+   │                 └─ aggregate keys=[col0, col1]
+   │                    └─ project (col0, col1)
+   │                       └─ one-row
+   ├─ project (col0, d, ts)
+   │  └─ project (e.d, e.ts)
+   │     └─ join left_anti [d IS NOT DISTINCT FROM $join_key_2, ts IS NOT DISTINCT FROM $join_key_3] build=right
+   │        ├─ aggregate keys=[d, ts]
+   │        │  └─ project (d, ts)
+   │        │     └─ source stamps AS stamps_1
+   │        └─ project ($join_key_2, $join_key_3)
+   │           └─ project ($join_key_2)
+   │              └─ project (col0)
+   │                 └─ aggregate keys=[col0, col1]
+   │                    └─ project (col0, col1)
+   │                       └─ one-row
+   └─ project (col0, d, ts)
+      └─ join left_semi [stamps_2.d = $join_key_4] build=right
+         ├─ source stamps AS stamps_2
+         └─ project ($join_key_4)
+            └─ project ($in_col0)
+               └─ one-row

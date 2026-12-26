@@ -13,6 +13,23 @@ NQumir::NAst::TExprPtr MakeDateLiteral(NQumir::NAst::TTypeFactory& types, NQumir
     return literal;
 }
 
+NQumir::NAst::TTypePtr CommonTemporalType(
+    NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TTypePtr& a, const NQumir::NAst::TTypePtr& b)
+{
+    if (a == b) {
+        return a;
+    }
+    const auto* aDays = DateStorageType(a);
+    const auto* bDays = DateStorageType(b);
+    if (aDays && bDays) {
+        return MakeDateType(types, aDays->BitWidth() >= bDays->BitWidth() ? aDays->Width : bDays->Width);
+    }
+    if ((aDays || IsTimestampType(a)) && (bDays || IsTimestampType(b))) {
+        return MakeTimestampType(types);
+    }
+    return nullptr;
+}
+
 std::expected<NQumir::NAst::TExprPtr, std::string> ParseDateLiteral(
     NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, std::string_view text)
 {
@@ -22,6 +39,29 @@ std::expected<NQumir::NAst::TExprPtr, std::string> ParseDateLiteral(
         return std::unexpected("invalid input syntax for type date: \"" + std::string(text) + "\"");
     }
     return MakeDateLiteral(types, loc, days);
+}
+
+NQumir::NAst::TExprPtr MakeTimestampLiteral(NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, int64_t micros) {
+    auto literal = NQumir::MakeIntrusive<NQumir::NAst::TNumberExpr>(loc, micros, types);
+    literal->Type = MakeTimestampType(types);
+    return literal;
+}
+
+NQumir::NAst::TExprPtr MakeIntervalLiteral(NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, int64_t micros) {
+    auto literal = NQumir::MakeIntrusive<NQumir::NAst::TNumberExpr>(loc, micros, types);
+    literal->Type = MakeIntervalType(types);
+    return literal;
+}
+
+std::expected<NQumir::NAst::TExprPtr, std::string> ParseTimestampLiteral(
+    NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, std::string_view text)
+{
+    int64_t micros = 0;
+    const qdb_string_view view{reinterpret_cast<const uint8_t*>(text.data()), static_cast<int64_t>(text.size())};
+    if (const int32_t status = qdb_try_parse_timestamp(view, &micros); status != 0) {
+        return std::unexpected(TimestampInputError(status, text));
+    }
+    return MakeTimestampLiteral(types, loc, micros);
 }
 
 std::expected<NQumir::NAst::TExprPtr, std::string> ParseBoolLiteral(

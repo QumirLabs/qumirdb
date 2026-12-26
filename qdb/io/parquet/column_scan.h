@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -35,6 +36,13 @@ struct TScanDictionary {
     void Seal();
 };
 
+// The unit of an INT64 TIMESTAMP column, from its logical or converted type, else nullopt.
+std::optional<arrow::TimeUnit::type> TimestampUnitOf(const parquet::ColumnDescriptor& descriptor);
+
+// A TIMESTAMP value of `unit` in microseconds. Raises a TError when it is out of the i64
+// range, or when nanoseconds are not a whole number of microseconds.
+int64_t TimestampMicros(int64_t value, arrow::TimeUnit::type unit);
+
 // The copy of a Parquet column chunk's dictionary, interned in `codes` when given.
 std::shared_ptr<const TScanDictionary> CopyChunkDictionary(
     std::span<const parquet::ByteArray> entries, TStringCodes* codes);
@@ -54,6 +62,8 @@ struct TColumnRead {
 // - a DECIMAL comes out in the storage of its precision (DecimalStorageOf): an INT64 column at i64
 //   storage is written straight into the output, INT32 is widened, and (FIXED_LEN_)BYTE_ARRAY is
 //   decoded from its big-endian bytes;
+// - a TIMESTAMP in milliseconds, microseconds or nanoseconds comes out in microseconds
+//   (TimestampMicros), as Arrow's timestamp[us];
 // - of a number, date or DECIMAL, a chunk whose data pages are all dictionary-encoded is read as
 //   indices into its dictionary, which is decoded once;
 // - a string (BYTE_ARRAY) is copied into the offsets and data of its Arrow type, STRING or LARGE_STRING;
@@ -134,6 +144,8 @@ private:
     arrow::MemoryPool* MemoryPool_;
     const parquet::ColumnDescriptor* Descriptor_;
     std::shared_ptr<arrow::DataType> Type_;
+    // The unit of a TIMESTAMP column, whose values Read converts to microseconds.
+    arrow::TimeUnit::type TimestampUnit_ = arrow::TimeUnit::MICRO;
     const EStrings Strings_;
     const std::shared_ptr<TStringCodes> Interned_;
     TChunk Chunk_;

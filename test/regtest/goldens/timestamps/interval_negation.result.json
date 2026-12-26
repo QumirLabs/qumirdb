@@ -1,0 +1,9 @@
+{
+  "schema": "<struct (id <named Nullable [i32]>) (a i64) (b <named Nullable [i64]>) (c <named Nullable [i64]>)>",
+  "rows": [
+    [1, "-P2DT0H0M0.000000S", "2026-12-24T16:37:25.123456Z", "-P0DT0H0M0.000456S"],
+    [2, "-P2DT0H0M0.000000S", "1969-12-29T23:59:59.999999Z", "-P0DT0H0M0.000999S"],
+    [3, "-P2DT0H0M0.000000S", "1969-12-30T00:00:00.000000Z", "P0DT0H0M0.000000S"],
+    [4, "-P2DT0H0M0.000000S", null, null]
+  ]
+}

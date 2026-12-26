@@ -6,6 +6,7 @@
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
+#include <qdb/plan/types/type_text.h>
 
 #include <qumir/parser/core/printer.h>
 #include <qumir/parser/type.h>
@@ -160,13 +161,14 @@ struct TAffineForm {
     int64_t Offset = 0;
 };
 
+// A DATE, TIMESTAMP or INTERVAL constant is not one: its arithmetic has rules of its own.
 std::optional<int64_t> IntegerLiteral(const NAst::TExprPtr& expr) {
     auto maybeNumber = NAst::TMaybeNode<NAst::TNumberExpr>(expr);
     if (!maybeNumber) {
         return std::nullopt;
     }
     const auto number = maybeNumber.Cast();
-    if (number->IsFloat()) {
+    if (number->IsFloat() || IsTemporalType(number->Type)) {
         return std::nullopt;
     }
     return number->IntValue;
@@ -770,11 +772,13 @@ std::expected<NAst::TExprPtr, TError> TAggCollector::Emit(NQumir::NAst::TTypeFac
     NAst::TExprPtr arg = (agg.Func == "count" && agg.Star)
         ? nullptr
         : agg.Arg;
-    // PostgreSQL has no sum or avg of a DATE; avg would report the sum it is lowered to.
+    // No sum or avg of a DATE (PostgreSQL has none), a TIMESTAMP or an INTERVAL; avg would
+    // report the sum it is lowered to.
     if (arg && (agg.Func == "sum" || agg.Func == "avg") && InputSchema_ && !InputSchema_->Fields.empty()) {
         try {
-            if (IsDateType(NKernel::AnnotateExprType(types, arg, *InputSchema_, Context_))) {
-                return std::unexpected(TError(loc, "function " + agg.Func + "(DATE) does not exist"));
+            const auto type = UnwrapNullableType(NKernel::AnnotateExprType(types, arg, *InputSchema_, Context_));
+            if (IsTemporalType(type)) {
+                return std::unexpected(TError(loc, "function " + agg.Func + "(" + SqlTypeName(type) + ") does not exist"));
             }
         } catch (const TError& error) {
             return std::unexpected(error);

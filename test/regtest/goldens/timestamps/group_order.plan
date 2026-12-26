@@ -1,0 +1,5 @@
+sort [lo desc]
+└─ project (day, lo, hi, longest, c)
+   └─ aggregate keys=[gb_0] aggs=[min_0=min, max_0=max, max_1=max, count_0=count]
+      └─ project (gb_0, stamps.ts, stamps.ts_ns, arg_0)
+         └─ source stamps AS stamps

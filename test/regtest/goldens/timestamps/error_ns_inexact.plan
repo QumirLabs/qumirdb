@@ -1,0 +1,2 @@
+project (id, ts_ns)
+└─ source stamps_ns_inexact AS stamps_ns_inexact

@@ -1131,6 +1131,12 @@ function daysFromCivil(y, m, d) {
   return (era * 146097 + doe - 719468) | 0;
 }
 
+// The days of `month` (1 to 12) of `year` in the proleptic Gregorian calendar.
+function daysInMonth(year, month) {
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  return [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] + (month === 2 && leap ? 1 : 0);
+}
+
 function dateYear(days) {
   const z = (Number(days) | 0) + 719468;
   const era = divTrunc(z >= 0 ? z : z - 146096, 146097);
@@ -1209,10 +1215,8 @@ function createQdbEnv(getMemory, holder) {
     const m = /^([0-9]+)-([0-9]+)-([0-9]+)$/.exec(text);
     if (m) {
       const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
-      const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-      const dim = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
       if (year >= 1 && year <= 5874897 && month >= 1 && month <= 12 && day >= 1 &&
-          day <= 2147483647 && day <= dim[month - 1] + (month === 2 && leap ? 1 : 0)) {
+          day <= 2147483647 && day <= daysInMonth(year, month)) {
         return daysFromCivil(year, month, day);
       }
     }
@@ -1221,17 +1225,36 @@ function createQdbEnv(getMemory, holder) {
     }
     throw new Error('invalid input syntax for type date: "' + new TextDecoder().decode(bytes) + '"');
   };
-  // DAY interval; amount is a StringView.
-  const sqlInterval = (amount) => {
-    const text = new TextDecoder().decode(svBytes(amount)).trim();
-    if (!/^(\+?[0-9]+|-[0-9]+)$/.test(text)) {
-      throw new Error('invalid input syntax for interval amount');
+  // CAST(<string> AS TIMESTAMP) as qdb_sql_timestamp natively: 'yyyy-mm-dd hh:mi:ss[.f]', a
+  // year outside 0000..9999 with a sign and five to seven digits, 'T' or a space, up to six
+  // fraction digits and an optional 'Z', as microseconds since 1970-01-01T00:00:00Z.
+  const sqlTimestamp = (str) => {
+    const raw = new TextDecoder().decode(svBytes(str));
+    const m = /^([0-9]{4}|[+-](?:[0-9]{5}|[1-9][0-9]{5,6}))-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,6}))?(Z?)(.*)$/
+      .exec(raw.replace(/^ +| +$/g, ''));
+    let error = 'invalid input syntax for type timestamp: "' + raw + '"';
+    const year = m ? Number(m[1]) : 0;
+    const [month, day] = m ? [Number(m[2]), Number(m[3])] : [0, 0];
+    const valid = m && !(m[1][0] === '+' && year <= 9999) && !(m[1][0] === '-' && year === 0)
+      && month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth(year, month)
+      && Number(m[4]) <= 23 && Number(m[5]) <= 59 && Number(m[6]) <= 59;
+    if (valid && (m[9][0] === '+' || m[9][0] === '-')) {
+      error = "a TIMESTAMP is UTC: only 'Z' may follow the time, not an offset: \"" + raw + '"';
+    } else if (valid && m[9] === '') {
+      const [hour, minute, second] = [Number(m[4]), Number(m[5]), Number(m[6])];
+      // Past 300000 years no instant is in range, and daysFromCivil would leave the i32 range.
+      const days = Math.abs(year) > 300000 ? null : BigInt(daysFromCivil(year, month, day));
+      const micros = days === null ? null : days * 86400000000n
+        + BigInt((hour * 60 + minute) * 60 + second) * 1000000n + BigInt((m[7] || '').padEnd(6, '0'));
+      if (micros !== null && micros === BigInt.asIntN(64, micros)) {
+        return micros;
+      }
+      error = 'timestamp out of range: "' + raw + '"';
     }
-    const n = Number(text);
-    if (n > 2147483647 || n < -2147483648) {
-      throw new Error('interval field value out of range');
+    if (deferRowError()) {
+      return 0n;
     }
-    return n;
+    throw new Error(error);
   };
   const substring = (out, str, start, length) => {
     const view = new DataView(getMemory().buffer);
@@ -1420,7 +1443,13 @@ function createQdbEnv(getMemory, holder) {
     qdb_regexp_replace: regexpReplace,
     qdb_date_year: dateYear,
     qdb_sql_date: sqlDate,
-    qdb_sql_interval: sqlInterval,
+    qdb_sql_timestamp: sqlTimestamp,
+    qdb_temporal_overflow: (kind) => {
+      if (!deferRowError()) {
+        throw new Error(BigInt(kind) === 0n ? 'timestamp out of range' : 'interval out of range');
+      }
+      return 0n;
+    },
     // SQL ROUND: round half away from zero (Math.round is half-up, so split the sign).
     qdb_round: (value, digits) => {
       const factor = Math.pow(10, digits);

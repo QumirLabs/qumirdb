@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -137,8 +138,21 @@ bool qdb_try_parse_date(qdb_string_view date, int32_t* days);
 // SQL DATE '<yyyy-mm-dd>' literal -> days since 1970-01-01; an invalid one is a row error.
 int32_t qdb_sql_date(qdb_string_view date);
 
-// SQL INTERVAL '<amount>' DAY -> days; MONTH/YEAR -> months (year = 12 months).
-int32_t qdb_sql_interval(qdb_string_view amount);
+// Reads 'Y-M-D HH:MI:SS[.f]' with a 'T' or a space between the date and the time, up to six
+// fraction digits and an optional 'Z' (surrounding spaces allowed), as microseconds since
+// 1970-01-01T00:00:00Z. Returns 0 on success, else the status that TimestampInputError names.
+int32_t qdb_try_parse_timestamp(qdb_string_view text, int64_t* micros);
+
+// SQL CAST(<text> AS TIMESTAMP); an invalid text is a row error.
+int64_t qdb_sql_timestamp(qdb_string_view text);
+
+// Raises "timestamp out of range" (kind 0) or "interval out of range" (kind 1); returns 0
+// while row errors are deferred.
+int64_t qdb_temporal_overflow(int64_t kind);
+
+// SQL INTERVAL '<amount>' <unit>: MICROSECOND to DAY -> microseconds, the amount may have
+// a fraction; MONTH/YEAR -> months (year = 12 months), the amount is an integer.
+int64_t qdb_sql_interval_micros(qdb_string_view amount, qdb_string_view unit);
 int32_t qdb_sql_interval_months(qdb_string_view amount, qdb_string_view unit);
 // DATE literal (days) + months, the day clamped to the target month; throws past i32.
 int32_t qdb_sql_date_add_months(int32_t days, int64_t months);
@@ -173,3 +187,10 @@ bool qdb_decimal_gt(qdb_bin_int left, qdb_bin_int right);
 bool qdb_decimal_ge(qdb_bin_int left, qdb_bin_int right);
 
 } // extern "C"
+
+namespace NQdb {
+
+// The message of a qdb_try_parse_timestamp status for `text`.
+std::string TimestampInputError(int32_t status, std::string_view text);
+
+} // namespace NQdb

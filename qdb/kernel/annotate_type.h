@@ -70,9 +70,10 @@ TAnnotationContext MakeAnnotationContext(
     std::shared_ptr<const TExternalCatalogSnapshot> catalog,
     size_t maxNesting);
 
-// Kernels read a DATE as its storage integer, as qumirdb.oz declares DATE columns, so a
-// plan AST is erased before Qumir compiles it: every kernel and planning-time function.
-void EraseDateTypes(NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TExprPtr& ast);
+// Kernels read a DATE, TIMESTAMP or INTERVAL as its storage integer, as qumirdb.oz declares
+// DATE columns, so a plan AST is erased before Qumir compiles it: every kernel and
+// planning-time function.
+void EraseTemporalTypes(NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TExprPtr& ast);
 
 // Lightweight SQL type inference for a Project/filter/aggregate expression over
 // `inputType`. Operators use local promotion rules; catalog calls use the reusable

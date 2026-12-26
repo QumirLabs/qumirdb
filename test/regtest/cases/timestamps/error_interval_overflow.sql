@@ -1,0 +1,1 @@
+SELECT (ts - ts_ms) * 9223372036854775807 AS t FROM stamps;

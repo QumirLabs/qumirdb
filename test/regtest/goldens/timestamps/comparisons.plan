@@ -1,0 +1,3 @@
+sort [id asc]
+└─ project (id, after_epoch, before_day, midnight, around_epoch, listed, long_gap)
+   └─ source stamps AS stamps

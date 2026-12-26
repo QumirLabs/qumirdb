@@ -5,6 +5,7 @@
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
+#include <qdb/plan/types/type_text.h>
 
 #include <qumir/parser/ast.h>
 #include <qumir/parser/core/printer.h>
@@ -33,8 +34,8 @@ TTypePtr WindowResultType(NQumir::NAst::TTypeFactory& types, const std::string& 
         return nullable ? MakeNullableType(types, std::move(type)) : type;
     };
     if (func == "avg") {
-        if (IsDateType(UnwrapNullableType(argType))) {
-            throw NQumir::TError("function avg(DATE) does not exist");
+        if (IsTemporalType(argType)) {
+            throw NQumir::TError("function avg(" + SqlTypeName(UnwrapNullableType(argType)) + ") does not exist");
         }
         return ComputeWindowAvgResultType(types, argType);
     }

@@ -276,13 +276,14 @@ std::shared_ptr<arrow::DataType> ArrowType(const TTypePtr& type) {
 }
 
 // `schema`'s types are of `types`. The fixture syntax is plain Qumir type text: a Nullable
-// prints without the struct a kernel completes it with, a DATE as its storage integer.
+// prints without the struct a kernel completes it with, a DATE, TIMESTAMP or INTERVAL as
+// its storage integer.
 std::string PrintSchema(TTypeFactory& types, const TStructType* schema) {
     std::vector<std::pair<std::string, TTypePtr>> fields;
     for (const auto& [name, type] : schema->Fields) {
         const auto value = UnwrapNullableType(type);
-        const auto* date = DateStorageType(value);
-        const TTypePtr printed = date ? date : value;
+        const auto* storage = TemporalStorageType(value);
+        const TTypePtr printed = storage ? storage : value;
         fields.emplace_back(name, IsNullableType(type) ? MakeNullableType(types, printed) : printed);
     }
     NCore::TPrintOptions options;
@@ -1135,6 +1136,12 @@ TValue Cell(const TColumn& column, int64_t row, const TTypePtr& type) {
         return WideIntegerText(column.Data + row * 16, decimal->Scale);
     }
     if (IsDateType(valueType)) return FormatDate(DateCellDays(column.Data, row, valueType));
+    if (IsTimestampType(valueType)) {
+        return FormatTimestamp(reinterpret_cast<const int64_t*>(column.Data)[row]);
+    }
+    if (IsIntervalType(valueType)) {
+        return FormatInterval(reinterpret_cast<const int64_t*>(column.Data)[row]);
+    }
     if (auto integer = TMaybeType<TIntegerType>(valueType)) {
         switch (integer.Cast()->Width) {
             case TIntegerType::I8: return reinterpret_cast<const int8_t*>(column.Data)[row];

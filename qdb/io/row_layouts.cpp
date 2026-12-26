@@ -46,6 +46,12 @@ std::optional<TValueType> ValueTypeOf(const NQumir::NAst::TTypePtr& type) {
     if (const auto* date = DateStorageType(value)) {
         return TValueType{.Kind = EValueKind::Date, .Width = date->BitWidth() / 8, .Nullable = nullable};
     }
+    if (IsTimestampType(value)) {
+        return TValueType{.Kind = EValueKind::Timestamp, .Width = 8, .Nullable = nullable};
+    }
+    if (IsIntervalType(value)) {
+        return TValueType{.Kind = EValueKind::Interval, .Width = 8, .Nullable = nullable};
+    }
     if (IsDictStringValueType(value)) {
         return TValueType{.Kind = EValueKind::DictString, .Width = 4, .Nullable = nullable};
     }

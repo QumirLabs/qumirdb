@@ -1,0 +1,2 @@
+Error: a TIMESTAMP is UTC: only 'Z' may follow the time, not an offset: "2026-12-26 16:37:25+01:00" @ Line: 1, Byte: 18, Column: 18
+

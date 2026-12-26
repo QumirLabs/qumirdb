@@ -1,0 +1,3 @@
+sort [us asc]
+└─ project (s, us, printed, same)
+   └─ source timestamp_strings AS timestamp_strings

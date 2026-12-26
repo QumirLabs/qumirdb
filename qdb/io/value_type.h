@@ -17,6 +17,10 @@ enum class EValueKind : uint8_t {
     Decimal,
     // An int32 code into the column's TStringDictionary.
     DictString,
+    // An int64 of microseconds since 1970-01-01T00:00:00Z.
+    Timestamp,
+    // An exact duration, an int64 of microseconds.
+    Interval,
 };
 
 // How host code on a task reads the values of a column. It is computed from

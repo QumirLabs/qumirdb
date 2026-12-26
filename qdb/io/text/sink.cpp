@@ -189,6 +189,10 @@ std::string FormatCell(const TColumn& col, int32_t row, const std::optional<TVal
             return FormatDecimalCell(col, row, *value);
         case EValueKind::Date:
             return FormatDate(SignedCell(col, row, value->Width));
+        case EValueKind::Timestamp:
+            return FormatTimestamp(SignedCell(col, row, value->Width));
+        case EValueKind::Interval:
+            return FormatInterval(SignedCell(col, row, value->Width));
         case EValueKind::Signed:
         case EValueKind::Unsigned: {
             if (value->Width == 16) {
@@ -239,6 +243,12 @@ void WriteValue(std::ostream& out, const TColumn& col, int32_t row, const std::o
             return;
         case EValueKind::Date:
             WriteText(out, FormatDate(SignedCell(col, row, value->Width)));
+            return;
+        case EValueKind::Timestamp:
+            WriteText(out, FormatTimestamp(SignedCell(col, row, value->Width)));
+            return;
+        case EValueKind::Interval:
+            WriteText(out, FormatInterval(SignedCell(col, row, value->Width)));
             return;
         case EValueKind::Signed:
         case EValueKind::Unsigned:

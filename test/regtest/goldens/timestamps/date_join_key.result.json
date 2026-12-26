@@ -1,0 +1,6 @@
+{
+  "schema": "<struct (id <named Nullable [i32]>) (tid <named Nullable [i32]>)>",
+  "rows": [
+    [3, 3]
+  ]
+}
