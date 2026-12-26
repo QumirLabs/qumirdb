@@ -722,23 +722,24 @@ TEST(OperatorInstrumentation, WindowedAggregateReportsTheTableOfEachWindow) {
     TOperatorInstrumentation counters;
     counters.Kernel = MeasurementKernel();
     NTest::TStageKernelRun run(kernel.Slot,
-        NTest::AggregateWords(kernel, {.InitialCapacity = 8}, NScheduler::FallbackPipelineWindowRows,
+        NTest::AggregateWords(kernel, {.InitialCapacity = 16}, NScheduler::FallbackPipelineWindowRows,
             TAggregateWindow{.Column = 0, .Width = 8}),
         &counters);
-    // Windows 0, 10 and 20, one at a time, of 10 groups each: a table of 8 slots doubles once.
-    std::array<int64_t, 30> starts;
-    std::array<int64_t, 30> keys;
+    // Windows 0, 10 and 20, one at a time, of 20 groups each: a table of 16 slots (one SSE2
+    // group, as 8 would round up on x86) doubles once.
+    std::array<int64_t, 60> starts;
+    std::array<int64_t, 60> keys;
     for (size_t i = 0; i < starts.size(); ++i) {
-        starts[i] = static_cast<int64_t>(i / 10 * 10);
-        keys[i] = static_cast<int64_t>(i % 10);
+        starts[i] = static_cast<int64_t>(i / 20 * 10);
+        keys[i] = static_cast<int64_t>(i % 20);
     }
     uint64_t windowPeak = 0;
     for (size_t window = 0; window < 3; ++window) {
         std::array columns{
-            TColumn{.Data = reinterpret_cast<char*>(starts.data() + window * 10)},
-            TColumn{.Data = reinterpret_cast<char*>(keys.data() + window * 10)},
+            TColumn{.Data = reinterpret_cast<char*>(starts.data() + window * 20)},
+            TColumn{.Data = reinterpret_cast<char*>(keys.data() + window * 20)},
         };
-        run.Add(TRowSet{.ColumnCount = 2, .RowCount = 10, .Columns = columns.data(), .RefCount = 1});
+        run.Add(TRowSet{.ColumnCount = 2, .RowCount = 20, .Columns = columns.data(), .RefCount = 1});
         run.PushWatermark(window * 10 + 10);
         run.Run();
         windowPeak = window == 0 ? counters.HashMemoryPeakBytes : windowPeak;
@@ -748,9 +749,9 @@ TEST(OperatorInstrumentation, WindowedAggregateReportsTheTableOfEachWindow) {
     for (auto& output : outputs) {
         Release(&output);
     }
-    EXPECT_EQ(counters.Groups, 30u);
+    EXPECT_EQ(counters.Groups, 60u);
     EXPECT_EQ(counters.Rehashes, 3u);
-    EXPECT_EQ(counters.HashCapacity, 16u);
+    EXPECT_EQ(counters.HashCapacity, 32u);
     EXPECT_GT(windowPeak, 0u);
     EXPECT_EQ(counters.HashMemoryPeakBytes, windowPeak);
 }
