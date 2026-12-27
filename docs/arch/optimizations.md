@@ -598,21 +598,6 @@ source u.parquet AS u (cost≈96)         source u.parquet AS u (cost≈32)
 
 `t` has three columns and only `a` survives; the scan cost drops fourfold.
 
-### 2.12 Count before an outer join
-
-For a left or right equi-join, a grouped `COUNT` of a column from the
-null-extended side can be computed per join key before joining. The optimizer
-uses this rewrite when the grouping columns come from the preserved side,
-all counts read a column of the other side, and the join has no residual
-predicate. It uses the input row and distinct-value estimates to require a
-fourfold reduction to pay for the additional aggregate and exchange.
-
-After the join, the original groups sum the attached counts. Each duplicate
-preserved row still contributes its own count and a NULL input value never
-contributes to `COUNT(column)`. If the sum is NULL because none of the rows
-matched, the final projection returns zero. The pass runs after join key
-extraction, key coercion and estimation of the pruned plan.
-
 ## 3. CTE phase
 
 Runs once after every plan (main plus each definition) has been optimized.
@@ -699,7 +684,108 @@ join inner [w.a = u.a]                  join inner [w.a = u.a]
                                         └─ source u AS u
 ```
 
-### 3.4 DropIdentityProjections
+### 3.4 ApplyEagerAggregation
+
+When one input of a join holds many rows per group, an aggregate over the join
+is computed in two steps. That input is aggregated first, by every column the
+plan above reads from it, and the aggregate above the join merges the states:
+`count` by `sum`, and `sum`, `min` and `max` by themselves. The join, the
+projections and the final aggregate then read one row per group instead of
+every row. This is the eager group-by of [Yan and Larson, "Eager Aggregation
+and Lazy Aggregation" (VLDB 1995)](https://www.vldb.org/conf/1995/P345.PDF).
+
+```sql
+SELECT c.id, c.name, sum(s.amount) AS total, count(*) AS n
+FROM sales s JOIN customer c ON s.customer_id = c.id GROUP BY c.id, c.name;
+```
+
+```
+before
+aggregate keys=[c.id, c.name] aggs=[sum_0=sum, count_0=count] (rows≈50)
+└─ join inner [c.id = s.customer_id] build=left (rows≈1000)
+   ├─ source customer AS c (rows≈50)
+   └─ source sales AS s (rows≈1000)
+
+after
+aggregate keys=[c.id, c.name] aggs=[sum_0=sum, count_0=sum] (rows≈50)
+└─ join inner [c.id = s.customer_id] build=right (rows≈50)
+   ├─ source customer AS c (rows≈50)
+   └─ aggregate keys=[s.customer_id] aggs=[$preagg_0=sum, $preagg_1=count] (rows≈50)
+      └─ source sales AS s (rows≈1000)
+```
+
+The answer is the same because the rows of one group of the preaggregate agree
+on every column that the plan above reads. A join or a filter above keeps or
+drops them together and pairs them with the same rows of the other input, so
+they all fall into the same final groups, each as often as the group's row
+does. Two sales rows of customer 7 with amounts 10 and 20 become one row with
+the states (30, 2). If customer 7 matches three rows above, the final group
+gets (30, 2) three times, the same sum 90 and count 6 as from the six joined
+rows. The key of the preaggregate is the whole set of columns read above: group
+keys, join keys and the columns of filters and of join conditions.
+
+The preaggregate goes below inner, LEFT and RIGHT joins: to either input of an
+inner join and to the preserved input of an outer join. The null-padded input
+of a LEFT or RIGHT join also takes it when every argument is a plain column of
+that input. A padded row has no
+group below the join, so its states are NULL, as the column is, and a count
+that sums only NULLs is turned into zero above the aggregate. The preaggregate
+can sit below several joins and below `ROLLUP`, the second step of
+`count(DISTINCT)` and a `DISTINCT`, where it only removes duplicates.
+
+The pass leaves the plan alone when:
+
+- an argument reads columns of both inputs of a join, or the join is FULL;
+- a semi or anti join lies between the aggregate and the input. The answer
+  would be right there too, but the number of groups above such a join is not
+  estimated, and the cost rule below would compare with a number that is too
+  high;
+- an argument on the padded input is `count(*)`, a constant or an expression,
+  which are not NULL for a padded row;
+- an argument is an expression that can fail, such as a division: the
+  preaggregate would compute it for rows that the join drops;
+- a key of the preaggregate is a float: `0.0` and `-0.0` are one group, while
+  an expression above can tell them apart;
+- nothing above reads a column of the input, so the preaggregate would have no
+  key and would return a row for an empty input;
+- an argument is an expression of a projection below that reads a computed
+  column twice: put in place of each read, it would double at every such
+  projection;
+- the aggregate reads a stream or HOP windows.
+
+It also has to pay. The estimates must promise at least eight rows per group,
+the reduction the [partial phase](#410-partial-aggregate-decided-at-run-time)
+asks of itself, and every key must have statistics: a guessed distinct count
+is no evidence.
+
+The preaggregate must not have more groups than the aggregate above. A lookup
+into a hash table is a random access, which misses the caches and the TLB more
+once the table outgrows them, at every level of the memory hierarchy
+([Manegold, Boncz and Kersten, "Generic Database Cost Models for Hierarchical
+Memory Systems" (VLDB 2002)](https://doi.org/10.1016/B978-155860869-6/50025-1)).
+So a preaggregate with a larger table than the one the aggregate above keeps is
+refused. With a table no larger, the path between the two counts as saved. This
+is a bound and not a promise: the preaggregate keeps a table for each scan lane,
+and a query that only groups by the join key can run slower with it. Sales
+of 2M customers grouped by customer before the join with `customer` qualify
+when the query groups by the customer: both tables hold 2M groups. When it
+groups by one of 25 regions they do not: the join and a table of 25 groups can
+be cheaper than a table of 2M.
+
+Then the rows the operators above no longer read must outweigh the rows the
+preaggregate reads, and one more read of them when the arguments are computed
+first. An inner join that is estimated to keep few rows of the input therefore
+keeps its plan. Among
+several places the pass takes the one that saves the most. It runs after the
+CTE reuse decision, on the inlined copies and on the plans that are
+materialized: that decision weighs the runtime filters that reach the scans of
+a copy, and a preaggregate would hide from it the join they save.
+
+A join above can still send its runtime filter to the scan. The join key is a
+key of the preaggregate, so the filter passes it when the estimate of the rows
+it drops pays for testing every row of the scan.
+
+### 3.5 DropIdentityProjections
 
 Pruning can leave a projection that passes every column of its input on unchanged:
 the same names, order and types, and no expressions. It computes nothing, but a

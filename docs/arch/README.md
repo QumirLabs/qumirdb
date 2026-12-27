@@ -53,7 +53,9 @@ SQL → logical plan → typed rewrite passes → physical task graph and kernel
    **RewriteOuterJoinAsAnti** runs after pruning; a successful rewrite repeats
    typing, semi pushdown, and pruning before the final estimate.
 7. **CTE optimization** — push common consumer predicates, propagate demand,
-   apply late materialization, and choose inlining versus shared reuse.
+   apply late materialization, choose inlining versus shared reuse, and then
+   aggregate an input of a join before the join
+   ([optimizations.md](optimizations.md#34-applyeageraggregation)).
    [late_materialization.md](late_materialization.md).
 8. **AttachRowGroupPredicates / AttachRuntimeFilters** — attach conservative
    scan and join-filter hints after plan restructuring.
