@@ -4102,6 +4102,7 @@ private:
         TRepartitionExchange side;
         const auto layouts = RowLayouts(input.OutputType);
         side.Partitions.reserve(partitions);
+        // One slot per lane: a shuffle has lanes x partitions of them, each a batched rowset.
         for (size_t m = 0; m < partitions; ++m) {
             side.Partitions.push_back(&AddConn<NScheduler::TGatherConnection>(
                 inputLanes, 1, label, /*capacity=*/1));
@@ -4126,6 +4127,7 @@ private:
                     .InputLayouts = layouts,
                     .TargetOutputBatchRows = Settings_.HashShuffle.TargetOutputBatchRows,
                     .MaxOutputBatchRows = Settings_.HashShuffle.MaxOutputBatchRows,
+                    // A lane keeps an open batch per partition; 1 MiB bounds it for wide rows.
                     .TargetOutputBatchBytes = 1u << 20,
                     .UseInputHash = useInputHash,
                     .StreamInput = streamInput,

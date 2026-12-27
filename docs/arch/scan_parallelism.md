@@ -21,8 +21,9 @@ max_tasks = min(size_tasks, G, budget)
 ```
 
 The row grain is the setting `ScanSplit.TargetRowsPerTask`; zero disables it.
-Missing size estimates leave the source serial. An empty pruned scan produces an empty source task. Join detection
-follows shared CTE materializations as well as ordinary operator inputs.
+Missing size estimates leave the source serial. An empty pruned scan produces
+an empty source task. Join detection follows shared CTE materializations as
+well as ordinary operator inputs.
 
 The worker cap for join inputs limits fan-in and queue overhead. Large scans
 without joins can use additional lanes to overlap scan and downstream work.
