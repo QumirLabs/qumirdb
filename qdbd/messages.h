@@ -138,14 +138,15 @@ private:
     }
 };
 
-// An event-time watermark of a sink's input lane (NScheduler::TWatermark). It takes the next
-// Seq of its DstTaskId, between the chunks it came between, so the gap check and TDataConfirm
-// treat it as a chunk of 0 bytes.
+// An event-time watermark of a sink's input lane (NScheduler::TWatermark), or with Idle its
+// idle mark. It takes the next Seq of its DstTaskId, between the chunks it came between, so the
+// gap check and TDataConfirm treat it as a chunk of 0 bytes.
 struct TWatermarkMessage {
     static constexpr NNet::NActors::TMessageId MessageId = 208;
     uint64_t DstTaskId = 0;
     uint64_t Seq = 0;
     uint64_t Time = 0;
+    bool Idle = false;
 };
 
 // What a sink sends its source, in Seq order.

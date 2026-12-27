@@ -300,7 +300,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // final aggregate (qdb_windowed_aggregate_*), whose flush takes a watermark.
 // The windowed aggregate reports the table of each window, by an id a closed window hands on.
 // hop_compact becomes hop_sort, which also sorts a batch out of time order; hop.oz gains hop_scan_rows.
-constexpr const char* KernelLibVersion = "117";
+// The windowed aggregate's late row is no longer a broken invariant: its error names an idle partition.
+constexpr const char* KernelLibVersion = "118";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

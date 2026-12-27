@@ -2656,7 +2656,7 @@ void RunRemotePipeline(const TRemotePipeline& options) {
     producerCode->Watermark = [](void* state) {
         const auto* producer = static_cast<TProducerState*>(state);
         const auto last = producer->Next - 1;
-        return static_cast<uint64_t>(producer->WatermarkEvery ? last - last % producer->WatermarkEvery : 0);
+        return TWatermark{.Time = static_cast<uint64_t>(producer->WatermarkEvery ? last - last % producer->WatermarkEvery : 0)};
     };
     auto producerState = std::make_shared<TProducerState>(
         TProducerState{.Total = options.Total, .WatermarkEvery = options.WatermarkEvery});
@@ -2680,8 +2680,8 @@ void RunRemotePipeline(const TRemotePipeline& options) {
         static_cast<TCollectorState*>(state)->Items.push_back("r" + std::to_string(rowSet.RowCount));
         return ETaskResult::OK;
     });
-    collectorCode->WriteWatermark = [](void* state, uint64_t time) {
-        static_cast<TCollectorState*>(state)->Items.push_back("w" + std::to_string(time));
+    collectorCode->WriteWatermark = [](void* state, TWatermark watermark) {
+        static_cast<TCollectorState*>(state)->Items.push_back("w" + std::to_string(watermark.Time));
         return ETaskResult::OK;
     };
     auto collectorState = std::make_shared<TCollectorState>();
@@ -3327,17 +3327,17 @@ TEST(DistributedScheduler, RemoteSinkSendsAWatermarkAsAChunkOfNoBytes) {
 
     EXPECT_EQ(write(1), ETaskResult::OK);
     EXPECT_EQ(write(2), ETaskResult::OK);
-    EXPECT_EQ(code->WriteWatermark(state.get(), 10), ETaskResult::OK);
+    EXPECT_EQ(code->WriteWatermark(state.get(), {.Time = 10}), ETaskResult::OK);
     EXPECT_EQ(write(3), ETaskResult::OK);
     // The outbox holds four items of any kind.
-    EXPECT_EQ(code->WriteWatermark(state.get(), 20), ETaskResult::WAITING);
+    EXPECT_EQ(code->WriteWatermark(state.get(), {.Time = 20}), ETaskResult::WAITING);
     TRemoteSinkState* queued = nullptr;
     ASSERT_TRUE(channel.SinkQueue().TryPop(queued));
     queued->Drain(send, finish);
     // The chunk and the watermark fill the window of two, though its bytes leave room.
     EXPECT_EQ(sent, (std::vector<std::string>{"c1:1,2", "w2:10"}));
     EXPECT_EQ(state->InFlight, (std::deque<uint64_t>{CountedBytes(1) + CountedBytes(2), 0}));
-    EXPECT_EQ(code->WriteWatermark(state.get(), 20), ETaskResult::OK);
+    EXPECT_EQ(code->WriteWatermark(state.get(), {.Time = 20}), ETaskResult::OK);
     EXPECT_EQ(code->Finish(state.get()), ETaskResult::OK);
     EXPECT_FALSE(channel.SinkQueue().TryPop(queued));
 
@@ -3379,12 +3379,14 @@ TEST(DistributedScheduler, RemoteSourceHandsOutWatermarksInSeqOrder) {
     EXPECT_EQ(LaneItems(lane), (std::vector<std::string>{"r1", "w10", "r2", "r3", "w20"}));
     EXPECT_EQ(state->TakeApplied(), 5u);
 
-    // A watermark is the last item of the stream.
-    EXPECT_TRUE(state->Push(TWatermarkMessage{.DstTaskId = 2, .Seq = 6, .Time = 30}));
+    // An idle mark passes though its time does not rise; a watermark is the last item of the stream.
+    EXPECT_TRUE(state->Push(TWatermarkMessage{.DstTaskId = 2, .Seq = 6, .Time = 20, .Idle = true}));
+    EXPECT_TRUE(state->Push(TWatermarkMessage{.DstTaskId = 2, .Seq = 7, .Time = 30}));
     state->Finish();
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
+    EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
-    EXPECT_EQ(LaneItems(lane), (std::vector<std::string>{"w30"}));
+    EXPECT_EQ(LaneItems(lane), (std::vector<std::string>{"i20", "w30"}));
     EXPECT_EQ(destroyed.load(), 4);
 }
 
@@ -3412,7 +3414,7 @@ TEST(DistributedScheduler, RemoteSourceFailsOnAWatermarkThatGoesDown) {
     TRowSet rowSet{};
     uint32_t segment = 0;
     EXPECT_EQ(state.Next(rowSet, segment), ETaskResult::WAITING);
-    EXPECT_EQ(state.Watermark(), 10u);
+    EXPECT_EQ(state.Watermark().Time, 10u);
     try {
         state.Next(rowSet, segment);
         ADD_FAILURE() << "a watermark that goes down passed";
@@ -3604,7 +3606,7 @@ private:
 class TStageProbe final : public TResultProbe {
 public:
     TStageProbe(uint64_t sinkId, std::function<void(const TRowSet&)> onRows, std::atomic<bool>& finished,
-        std::function<void(uint64_t)> onWatermark)
+        std::function<void(const TWatermarkMessage&)> onWatermark)
         : TResultProbe(sinkId, std::move(onRows), finished)
         , OnWatermark_(std::move(onWatermark))
     {}
@@ -3619,12 +3621,12 @@ public:
             return;
         }
         const auto watermark = ReadMessage<TWatermarkMessage>(blob);
-        OnWatermark_(watermark.Time);
+        OnWatermark_(watermark);
         ctx->Send<TDataConfirm>(ctx->Sender(), TDataConfirm{.SinkId = SinkId_, .LastApplied = watermark.Seq});
     }
 
 private:
-    std::function<void(uint64_t)> OnWatermark_;
+    std::function<void(const TWatermarkMessage&)> OnWatermark_;
 };
 
 } // namespace
@@ -4320,8 +4322,8 @@ TEST(DistributedScheduler, ComputeActorKeepsWhatArrivesBeforeItsGraph) {
         for (int64_t row = 0; row < rowSet.RowCount; ++row) {
             received.push_back(std::to_string(data[row]));
         }
-    }, finished, [&](uint64_t time) {
-        received.push_back("w" + std::to_string(time));
+    }, finished, [&](const TWatermarkMessage& watermark) {
+        received.push_back("w" + std::to_string(watermark.Time));
     }));
     const auto peer = cluster.Follower.Register(std::make_unique<TBlackHole>());
     cluster.Attach(*resources, cluster.Follower);
@@ -4404,14 +4406,15 @@ TEST(DistributedScheduler, ResultSinkFailsOnAWatermarkItsQueryActorWouldNeverCon
 namespace {
 
 // Event times First, First + Step, ... up to Last, in batches of Batch rows. Its watermark is
-// the last time it handed out, as a stream partition's; after the last batch it waits until
-// Release.
+// the last time it handed out, as a stream partition's, an idle mark once Idle; after the last
+// batch it waits until Release.
 struct TTimeStream {
     int64_t Next = 1;
     int64_t Step = 1;
     int64_t Last = 0;
     size_t Batch = 1;
     std::atomic<bool> Release = false;
+    std::atomic<bool> Idle = false;
     uint64_t Watermark = 0;
 };
 
@@ -4451,7 +4454,9 @@ std::shared_ptr<NQdb::NScheduler::TSourceCode> TimeStreamCode() {
         return ETaskResult::OK;
     });
     code->Watermark = [](void* raw) {
-        return static_cast<TTimeStream*>(raw)->Watermark;
+        const auto& stream = *static_cast<TTimeStream*>(raw);
+        return TWatermark{
+            .Tag = stream.Idle.load() ? TWatermark::IdleTag : TWatermark::ActiveTag, .Time = stream.Watermark};
     };
     return code;
 }
@@ -4503,8 +4508,8 @@ private:
 // On the follower, stream A goes through a hash shuffle to remote sinks 2 and 3, and the slower
 // stream B to remote sink 4. A compute actor on the leader gathers its sources 2, 3 and 4 into
 // remote sink 1, which sends to a stage probe beside it. The probe sees the minimum of the
-// streams' watermarks rise to B's last time while both streams wait, and never a row older
-// than a watermark it saw.
+// streams' watermarks rise to B's last time while both streams wait, to A's once B is idle, and
+// an idle mark at A's once A is idle too; never a row older than a watermark it saw.
 TEST(DistributedScheduler, WatermarksCrossNodesThroughAShuffleToAGather) {
     using namespace NQdb::NScheduler;
     const std::vector<TValueLayout> layouts{{.Width = 8}};
@@ -4529,6 +4534,7 @@ TEST(DistributedScheduler, WatermarksCrossNodesThroughAShuffleToAGather) {
     // {false, time} for a row and {true, time} for a watermark, as the probe takes them.
     std::vector<std::pair<bool, int64_t>> received;
     std::atomic<uint64_t> lastWatermark = 0;
+    std::optional<uint64_t> idleAt;
     std::atomic<bool> finished = false;
     auto resources = std::make_shared<TRuntimeResources>();
     resources->Scheduler.WorkerCount = 2;
@@ -4545,9 +4551,13 @@ TEST(DistributedScheduler, WatermarksCrossNodesThroughAShuffleToAGather) {
                 received.emplace_back(false, data[row]);
             }
         }
-    }, finished, [&](uint64_t time) {
-        received.emplace_back(true, static_cast<int64_t>(time));
-        lastWatermark.store(time);
+    }, finished, [&](const TWatermarkMessage& watermark) {
+        if (watermark.Idle) {
+            idleAt = watermark.Time;
+            return;
+        }
+        received.emplace_back(true, static_cast<int64_t>(watermark.Time));
+        lastWatermark.store(watermark.Time);
     }));
     auto sinks = std::make_shared<TSenderSinks>();
     const auto driver = cluster.Follower.Register(std::make_unique<TSinkDriver>(sinks));
@@ -4608,7 +4618,20 @@ TEST(DistributedScheduler, WatermarksCrossNodesThroughAShuffleToAGather) {
     });
     EXPECT_EQ(errors, std::vector<std::string>{});
     EXPECT_EQ(lastWatermark.load(), 500u);
-    const auto beforeRelease = received.size();
+    const auto beforeIdle = received.size();
+    // Idle B leaves the gather's minimum through remote sink and source 4, idle A through the shuffle.
+    streamB->Idle.store(true);
+    sinks->Wake->Notify(&sourceB);
+    cluster.PumpUntil([&] {
+        return lastWatermark.load() >= 1000 || !errors.empty();
+    });
+    EXPECT_EQ(lastWatermark.load(), 1000u);
+    streamA->Idle.store(true);
+    sinks->Wake->Notify(&sourceA);
+    cluster.PumpUntil([&] {
+        return idleAt || !errors.empty();
+    });
+    EXPECT_EQ(idleAt, 1000u);
     for (auto* stream : {streamA.get(), streamB.get()}) {
         stream->Release.store(true);
     }
@@ -4634,7 +4657,7 @@ TEST(DistributedScheduler, WatermarksCrossNodesThroughAShuffleToAGather) {
         const auto [isWatermark, time] = received[i];
         if (isWatermark) {
             EXPECT_GT(time, watermark) << "the gather sends a watermark only when it rises";
-            EXPECT_LE(time, i < beforeRelease ? 500 : 1000) << "w" << time;
+            EXPECT_LE(time, i < beforeIdle ? 500 : 1000) << "w" << time;
             watermark = time;
             continue;
         }

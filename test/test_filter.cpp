@@ -606,7 +606,7 @@ TEST_P(FilterKernelTask, FlushesTheScanWatermarkAfterTheLastWindowOfABatch) {
     };
     auto code = std::make_shared<TSourceCode>(next, next);
     code->Watermark = [](void* raw) {
-        return static_cast<TScan*>(raw)->Watermark;
+        return TWatermark{.Time = static_cast<TScan*>(raw)->Watermark};
     };
     TKernelHeap heap;
     TKernelHeapScope scope(heap);

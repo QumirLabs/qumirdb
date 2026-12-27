@@ -68,6 +68,8 @@ public:
     // or a TIMESTAMP, as HOP's time; the raw codec has no NULLs.
     void TrackEventTime(const std::string& column) override;
     uint64_t Watermark() const override;
+    // The partition's read is idle (TKafkaReadMode::IdleTimeout) and the scan has taken all it read.
+    bool Idle() const override;
     uint64_t LateRows() const override;
 
 private:

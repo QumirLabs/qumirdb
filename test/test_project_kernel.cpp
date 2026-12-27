@@ -282,7 +282,7 @@ TEST_P(ProjectKernelTask, ProjectsEveryBatchAndReleasesIt) {
     EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::FINISHED);
     // A kernel's output rides its lane as a row set, never as a watermark.
     std::vector<TRowSet> outputs(values.size());
-    uint64_t watermark = 0;
+    NScheduler::TWatermark watermark;
     for (auto& rowSet : outputs) {
         ASSERT_EQ(output.Fetch(0, rowSet, &watermark), NScheduler::EFetchResult::OK);
     }

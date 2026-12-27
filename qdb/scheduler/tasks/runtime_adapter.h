@@ -55,8 +55,9 @@ struct TSourceCode {
     using TNext = std::function<ETaskResult(void*, TRowSet&)>;
     // Optional; gives the state's source the wake of its task.
     using TBindWake = std::function<void(void*, TSourceWake)>;
-    // Optional: the event-time watermark of the rows handed out so far, 0 for none.
-    using TGetWatermark = std::function<uint64_t(void*)>;
+    // Optional: the event-time watermark of the rows handed out so far, of time 0 for none; an
+    // idle mark while the source has no rows for now (ISource::Idle).
+    using TGetWatermark = std::function<TWatermark(void*)>;
     // Optional: the late rows its source dropped (ISource::LateRows); any thread may call it.
     using TGetLateRows = std::function<uint64_t(void*)>;
 
@@ -88,7 +89,7 @@ struct TSinkCode {
     using TFinish = std::function<ETaskResult(void*)>;
     // Optional: takes a watermark of the input in order with the row sets, OK or
     // WAITING as Write. Without it a watermark on the input is a bug.
-    using TWriteWatermark = std::function<ETaskResult(void*, uint64_t)>;
+    using TWriteWatermark = std::function<ETaskResult(void*, TWatermark)>;
 
     explicit TSinkCode(TWrite write, TFinish finish = {});
 
@@ -261,24 +262,25 @@ public:
     // For the kernel task that runs the scan's pipeline instead (TKernelTask): the next batch
     // of TSourceCode::NextWindowed. OK, NEED_DATA while the filter waits, WAITING or FINISHED.
     ETaskResult ReadWindowed(TRowSet& rowSet);
-    // For that task too: the source's watermark once it rose above the last one taken, else 0.
-    uint64_t TakeWatermark();
+    // For that task too: the source's watermark once it rose above the last one taken or turned
+    // idle or back, else none.
+    std::optional<TWatermark> TakeWatermark();
     // TSourceCode::LateRows, 0 without it.
     uint64_t LateRows() const;
 
 private:
     // The next batch of `next` with rows.
     ETaskResult Read(const TSourceCode::TNext& next, TRowSet& rowSet);
-    // The source's watermark if it rose above the last one sent, else 0.
-    uint64_t RisenWatermark() const;
-    // Pushes the source's watermark if it rose; false while the output is full.
+    // The source's watermark if it rose above the last one sent or turned idle or back, else none.
+    std::optional<TWatermark> RisenWatermark() const;
+    // Pushes RisenWatermark; false while the output is full.
     bool PushWatermark();
 
     std::shared_ptr<const TSourceCode> Code_;
     std::shared_ptr<void> State_;
     TOutputPort Output_;
     std::shared_ptr<TScanFilter> Filter_;
-    uint64_t SentWatermark_ = 0;
+    TWatermark SentWatermark_;
     bool Finished_ = false;
     std::atomic<bool> DependencyNotified_ = false;
 };
@@ -455,9 +457,10 @@ public:
 private:
     // Fetches what Status_ asks for; port gets the input that answered. Every call
     // tries a preferred input first, so the others do not starve it.
-    EFetchResult FetchInput(TRowSet& input, int64_t& port, uint64_t& watermark);
-    // Calls the kernel's flush with the watermark `bound` of `port` and acts on its answer.
-    void Flush(int64_t port, uint64_t bound);
+    EFetchResult FetchInput(TRowSet& input, int64_t& port, TWatermark& watermark);
+    // Calls the kernel's flush with the time of `watermark` of `port` as its bound and acts on its
+    // answer; an idle mark goes on as such where the bound would.
+    void Flush(int64_t port, TWatermark watermark);
     // Flushes the held bounds again, after an execute that asked for input.
     void RetryHeld();
 
@@ -475,13 +478,13 @@ private:
     std::vector<TInputPort> Inputs_;
     std::unique_ptr<TSourceTask> Scan_;
     std::vector<bool> InputEnded_;
-    // Per input port, the bound the kernel holds (KernelFlushHeld), 0 for none: flushed again
+    // Per input port, the watermark whose bound the kernel holds (KernelFlushHeld): flushed again
     // after each execute that asks for input, dropped at the port's end.
-    std::vector<uint64_t> Held_;
+    std::vector<std::optional<TWatermark>> Held_;
     bool RetryHeld_ = false;
     // A flush that filled an output, called again once the output is out.
     int64_t FlushPort_ = KernelNoInput;
-    uint64_t FlushBound_ = 0;
+    TWatermark FlushWatermark_;
     TOutputPort Output_;
     // The last call's output until it is pushed.
     TRowSet Pending_ = {};
@@ -629,7 +632,7 @@ private:
         const uint64_t* hashes);
     void EmitOutput(size_t dst, bool shrink = false);
     void EmitOpenOutputs();
-    void QueueWatermark(uint64_t time);
+    void QueueWatermark(TWatermark watermark);
     ETaskResult PushPending();
     void ClearPending();
     void ObserveInstrumentation();

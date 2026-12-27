@@ -185,7 +185,7 @@ struct TRemoteSinkState {
     // TSinkCode::TWrite and TCteSinkCode::TWrite: OK or WAITING (the outbox is full).
     ETaskResult Write(const TRowSet& rowSet, uint32_t segment = 0);
     // TSinkCode::TWriteWatermark: OK or WAITING (the outbox is full).
-    ETaskResult WriteWatermark(uint64_t time);
+    ETaskResult WriteWatermark(TWatermark watermark);
     // TSinkCode::TFinish
     ETaskResult Finish();
 
@@ -313,8 +313,8 @@ private:
             ++Popped;
             if (queued.Item.IsWatermark()) {
                 InFlight.push_back(0);
-                send(NRemote::TWatermarkMessage{
-                    .DstTaskId = DstTaskId, .Seq = ++Sent, .Time = queued.Item.Watermark.Time});
+                send(NRemote::TWatermarkMessage{.DstTaskId = DstTaskId, .Seq = ++Sent,
+                    .Time = queued.Item.Watermark.Time, .Idle = queued.Item.Watermark.Idle()});
                 return true;
             }
             QueuedBytes.fetch_sub(queued.Bytes);
@@ -371,12 +371,13 @@ struct TRemoteSourceState {
     uint64_t TakeApplied();
     void SendConfirm(NNet::NActors::TActorContext::TPtr& ctx);
 
-    // TSourceCode::TNext and TCteSourceCode::TNext. A watermark that rises ends the
-    // run with WAITING: TSourceTask then pushes Watermark() in its place and answers
-    // OK. One that goes down, or any in a CTE stream, throws std::logic_error.
+    // TSourceCode::TNext and TCteSourceCode::TNext. A watermark that rises, an idle mark and
+    // the watermark that ends it end the run with WAITING: TSourceTask then pushes Watermark()
+    // in its place and answers OK. One that goes down, or any in a CTE stream, throws
+    // std::logic_error.
     ETaskResult Next(TRowSet& rowSet, uint32_t& segment);
     // TSourceCode::TGetWatermark: the last watermark Next took.
-    uint64_t Watermark() const;
+    TWatermark Watermark() const;
 
     const uint64_t Id;
     NNet::NActors::TActorId PeerActor;
@@ -392,15 +393,15 @@ struct TRemoteSourceState {
     uint64_t Confirmed = 0;
 
 private:
-    // Takes inbox items until Current holds a row set (OK), a watermark rises
-    // (WATERMARK) or the inbox is empty (NO_DATA).
+    // Takes inbox items until Current holds a row set (OK), a watermark rises or turns idle
+    // or back (WATERMARK), or the inbox is empty (NO_DATA).
     EFetchResult Take();
 
     const bool Cte;
     // Worker only: the chunk being handed out, its next row set and the last watermark.
     NRemote::TDataChunk Current;
     size_t CurrentPos = 0;
-    uint64_t LastWatermark = 0;
+    TWatermark LastWatermark;
 };
 
 // Worker -> ComputeActor: a runtime filter sink task hands its partial over

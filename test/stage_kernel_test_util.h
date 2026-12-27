@@ -192,7 +192,7 @@ public:
     // Puts a watermark on the queue of an input.
     void PushWatermark(uint64_t time, size_t input = 0)
     {
-        if (!Inputs_[input].PushWatermark(0, time)) {
+        if (!Inputs_[input].PushWatermark(0, {.Time = time})) {
             throw std::logic_error("stage kernel input is full");
         }
     }
@@ -244,10 +244,10 @@ public:
         const auto result = Task_.Execute();
         for (;;) {
             TRowSet output{};
-            uint64_t watermark = 0;
+            NScheduler::TWatermark watermark;
             const auto fetch = Output_.Fetch(0, output, &watermark);
             if (fetch == NScheduler::EFetchResult::WATERMARK) {
-                Watermarks_.emplace_back(Batches_, watermark);
+                Watermarks_.emplace_back(Batches_, watermark.Time);
             } else if (fetch == NScheduler::EFetchResult::OK) {
                 Outputs_.push_back(output);
                 ++Batches_;

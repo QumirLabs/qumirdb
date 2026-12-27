@@ -291,6 +291,7 @@ TEST(KafkaTable, RefusesABadLateness) {
         {"lateness = -1", "invalid value '-1' for 'lateness'"},
         {"lateness = 1.5", "invalid value '1.5' for 'lateness'"},
         {"late = keep", "invalid value 'keep' for 'late': expected one of: drop, fail"},
+        {"idle_timeout = -1", "invalid value '-1' for 'idle_timeout'"},
     };
     for (const auto& [line, expected] : cases) {
         const auto error = LoadError(std::format("{}{}\n", EventsFile, line));
@@ -1267,6 +1268,37 @@ TEST_F(KafkaQuery, ASilentPartitionHoldsTheHopWindows) {
     ASSERT_NO_FATAL_FAILURE(CancelTailing(Node, sent));
 }
 
+// With `idle_timeout`, partitions 1 and 2, read to their end and without a message for that long,
+// are idle and hold the windows of partition 0 no longer; with every partition idle, W stays. A row
+// of a window that closed while its partition was idle fails the query.
+TEST_F(KafkaQuery, IdlePartitionsHoldNoHopWindows) {
+    ASSERT_TRUE(Node.Run("SELECT ts FROM events"));
+    Node.AddKafkaTable("stream", Kafka.Brokers(), "events", "idle_timeout = 100");
+    const auto text = std::make_shared<TAnswerText>();
+    auto sent = Node.Send("SELECT window_start, count(*) FROM HOP(stream, ts, 4, 4) GROUP BY window_start", text);
+    // Each message of time 19 makes partition 0 active, and once the others are idle W is 19,
+    // whichever partitions went idle first: the windows before 16 close, window 16 stays open.
+    const std::vector<std::string> expected = {"0,4", "4,4", "8,4", "12,4"};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (RowsSoFar(*text) != Sorted(expected) && std::chrono::steady_clock::now() < deadline) {
+        Kafka.Produce("events", 0, Value(std::vector{MakeRow(19)}));
+        Kafka.Flush();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_EQ(RowsSoFar(*text), Sorted(expected));
+    EXPECT_TRUE(NoMoreRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    // Partition 2 back with 5, below W.
+    Kafka.Produce("events", 2, Value(std::vector{MakeRow(5)}));
+    Kafka.Flush();
+    ASSERT_EQ(sent.second.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    const auto answer = sent.second.get();
+    ASSERT_FALSE(answer.Response);
+    EXPECT_NE(std::string(answer.Response.error().what()).find(
+        "windowed aggregate: a row of a closed window: a partition that was idle came back below the watermark"),
+        std::string::npos) << answer.Response.error().what();
+    Node.AwaitGraphs();
+}
+
 // Each row that raises the least time over the partitions closes the windows before its own.
 TEST_F(KafkaQuery, HopWindowsCloseWhileTailing) {
     AddMessage(2, 1);
@@ -1739,128 +1771,150 @@ struct TClosedWindows {
     TWindows Windows;
 };
 
+// Two partitions with times in column ts, each read by its lane of a gather, through HOP (tumbling
+// windows of 10) and the windowed aggregate of count(*) and sum(ts) by the window start.
+class TPartitionWindows {
+public:
+    TPartitionWindows() {
+        using namespace NQdb::NScheduler;
+        auto& types = TestTypes();
+        const auto& rowType = *types.MakeStruct({{"ts", types.MakeInteger()}});
+        auto hopPlan = PlanHop(rowType, "ts", {"ts"}, true, 10, 10, 0);
+        if (!hopPlan) {
+            throw std::runtime_error(hopPlan.error().what());
+        }
+        const auto hopCode = MakeHopCode(Compiler_.CompileHop(rowType, 0), std::move(*hopPlan));
+        // count(*) and sum(ts) by the window start, which HOP adds after ts.
+        const auto& windowed = *types.MakeStruct({{"ts", types.MakeInteger()}, {"window_start", types.MakeInteger()}});
+        const auto spec = NKernel::BuildAggregateKernelSpec(types, TestAnnotation(), windowed, {"window_start"}, {
+            {.Name = "n", .Func = "count"},
+            {.Name = "s", .Func = "sum", .Arg = NQumir::MakeIntrusive<NQumir::NAst::TIdentExpr>(NQumir::TLocation{}, "ts")},
+        });
+        const auto kernel = NTest::CompileAggregateKernel(Compiler_, spec, EPipelineSinkKind::WindowedAggregate);
+        auto aggregateCode = std::make_shared<TKernelCode>(TKernelCode{
+            .Slot = kernel.Slot,
+            .Words = NTest::AggregateWords(kernel, {}, FallbackPipelineWindowRows,
+                TAggregateWindow{.Column = 1, .Width = 8}),
+        });
+        auto sinkCode = std::make_shared<TSinkCode>([](void* raw, const TRowSet& rows) {
+            auto& windows = *static_cast<TClosedWindows*>(raw);
+            std::lock_guard lock(windows.Lock);
+            for (int64_t row = 0; row < rows.RowCount; ++row) {
+                windows.Windows.emplace_back(
+                    reinterpret_cast<const uint64_t*>(rows.Columns[0].Data)[row],
+                    reinterpret_cast<const int64_t*>(rows.Columns[1].Data)[row],
+                    reinterpret_cast<const int64_t*>(rows.Columns[2].Data)[row]);
+            }
+            return ETaskResult::OK;
+        });
+
+        // Partition p is read by lane p of the gather; its inbox wakes the lane once the scheduler is there.
+        auto& gather = Graph_.AddConnection(std::make_unique<TGatherConnection>(4));
+        gather.Resize(2, 1);
+        auto& hopToAggregate = Graph_.AddConnection(std::make_unique<TOneToOneConnection>(1));
+        auto& aggregateToSink = Graph_.AddConnection(std::make_unique<TOneToOneConnection>(1));
+        std::array<TTaskNode*, 2> scans{};
+        for (size_t p = 0; p < 2; ++p) {
+            Inboxes_[p] = std::make_shared<TKafkaInbox>(TKafkaReader::DefaultInboxBytes, [this, p] {
+                Wakes_[p]();
+            }, [] {});
+            auto state = std::make_shared<NLowering::TSchedulerSourceState>();
+            state->OwnedSource = MakeSource("<struct (ts i64)>", {Inboxes_[p]});
+            state->Source = state->OwnedSource.get();
+            state->Source->TrackEventTime("ts");
+            scans[p] = &Graph_.AddOwnedNode(std::make_unique<TSourceTask>(
+                NLowering::MakeSourceCode(true), std::move(state), TOutputPort{.Connection = &gather, .Lane = p}));
+        }
+        auto& hop = Graph_.AddOwnedNode(std::make_unique<THopTask>(hopCode,
+            TInputPort{.Connection = &gather}, TOutputPort{.Connection = &hopToAggregate}));
+        auto& aggregate = Graph_.AddOwnedNode(std::make_unique<TKernelTask>(aggregateCode,
+            std::vector{TInputPort{.Connection = &hopToAggregate}}, TOutputPort{.Connection = &aggregateToSink}));
+        auto& sink = Graph_.AddOwnedNode(std::make_unique<TSinkTask>(
+            sinkCode, Closed_, TInputPort{.Connection = &aggregateToSink}));
+        for (size_t p = 0; p < 2; ++p) {
+            Graph_.AddEdge(*scans[p], hop, gather, p, 0);
+        }
+        Graph_.AddEdge(hop, aggregate, hopToAggregate);
+        Graph_.AddEdge(aggregate, sink, aggregateToSink);
+
+        Scheduler_ = std::make_unique<TThreadedScheduler>(Unwrap(Graph_.Seal()), TestWorkerPool(), 2);
+        Channel_ = std::make_unique<TSchedulerChannel>(*Scheduler_);
+        for (size_t p = 0; p < 2; ++p) {
+            Wakes_[p] = [this, scan = scans[p]] {
+                Channel_->Notify(scan);
+            };
+        }
+    }
+
+    TKafkaInbox& Inbox(size_t partition) {
+        return *Inboxes_[partition];
+    }
+
+    void Push(size_t partition, int64_t offset, std::initializer_list<int64_t> times) {
+        std::string value;
+        for (const auto time : times) {
+            Append(value, time);
+        }
+        Inboxes_[partition]->Push({{.Offset = offset, .Value = std::move(value)}});
+    }
+
+    // The windows closed once `count` of them came, with room for a wrong one to come too.
+    TWindows Settle(size_t count) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (Closed().size() < count && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        return Closed();
+    }
+
+    TWindows Closed() {
+        std::lock_guard lock(Closed_->Lock);
+        return Closed_->Windows;
+    }
+
+    std::expected<void, NQumir::TError> Run() {
+        return Scheduler_->Run();
+    }
+
+private:
+    TKernelCompiler Compiler_{{.Types = SharedTestTypes(), .Annotation = TestAnnotation()}};
+    std::shared_ptr<TClosedWindows> Closed_ = std::make_shared<TClosedWindows>();
+    std::array<std::shared_ptr<TKafkaInbox>, 2> Inboxes_;
+    std::array<std::function<void()>, 2> Wakes_;
+    NScheduler::TTaskGraph Graph_;
+    std::unique_ptr<NScheduler::TThreadedScheduler> Scheduler_;
+    std::unique_ptr<NScheduler::TSchedulerChannel> Channel_;
+};
+
 } // namespace
 
 // Why per-partition order is enough: each lane reads one partition, so its W only rises. A gather
 // sends the minimum of its lanes' W, and a later row of partition p has a time >= W_p >= that
 // minimum, so no row is late; it passes batches whole, so each batch of HOP is still sorted. Two
-// partitions with interleaved times through a gather, HOP (tumbling windows of 10) and the windowed
-// aggregate: a silent partition holds every window open, the windows close at the minimum, and the
-// end emits the rest.
+// partitions with interleaved times: a silent partition holds every window open, the windows close
+// at the minimum, and the end emits the rest.
 TEST(KafkaEventTime, PartitionLanesCloseWindowsAtTheirMinimum) {
-    using namespace NQdb::NScheduler;
-    auto& types = TestTypes();
-    const auto& rowType = *types.MakeStruct({{"ts", types.MakeInteger()}});
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto hopPlan = PlanHop(rowType, "ts", {"ts"}, true, 10, 10, 0);
-    ASSERT_TRUE(hopPlan) << hopPlan.error().what();
-    const auto hopCode = MakeHopCode(compiler.CompileHop(rowType, 0), std::move(*hopPlan));
-    // count(*) and sum(ts) by the window start, which HOP adds after ts.
-    const auto& windowed = *types.MakeStruct({{"ts", types.MakeInteger()}, {"window_start", types.MakeInteger()}});
-    const auto spec = NKernel::BuildAggregateKernelSpec(types, TestAnnotation(), windowed, {"window_start"}, {
-        {.Name = "n", .Func = "count"},
-        {.Name = "s", .Func = "sum", .Arg = NQumir::MakeIntrusive<NQumir::NAst::TIdentExpr>(NQumir::TLocation{}, "ts")},
-    });
-    const auto kernel = NTest::CompileAggregateKernel(compiler, spec, EPipelineSinkKind::WindowedAggregate);
-    auto aggregateCode = std::make_shared<TKernelCode>(TKernelCode{
-        .Slot = kernel.Slot,
-        .Words = NTest::AggregateWords(kernel, {}, FallbackPipelineWindowRows,
-            TAggregateWindow{.Column = 1, .Width = 8}),
-    });
-    auto closed = std::make_shared<TClosedWindows>();
-    auto sinkCode = std::make_shared<TSinkCode>([](void* raw, const TRowSet& rows) {
-        auto& windows = *static_cast<TClosedWindows*>(raw);
-        std::lock_guard lock(windows.Lock);
-        for (int64_t row = 0; row < rows.RowCount; ++row) {
-            windows.Windows.emplace_back(
-                reinterpret_cast<const uint64_t*>(rows.Columns[0].Data)[row],
-                reinterpret_cast<const int64_t*>(rows.Columns[1].Data)[row],
-                reinterpret_cast<const int64_t*>(rows.Columns[2].Data)[row]);
-        }
-        return ETaskResult::OK;
-    });
-
-    // Partition p is read by lane p of the gather; its inbox wakes the lane once the scheduler is there.
-    TTaskGraph graph;
-    auto& gather = graph.AddConnection(std::make_unique<TGatherConnection>(4));
-    gather.Resize(2, 1);
-    auto& hopToAggregate = graph.AddConnection(std::make_unique<TOneToOneConnection>(1));
-    auto& aggregateToSink = graph.AddConnection(std::make_unique<TOneToOneConnection>(1));
-    auto wakes = std::make_shared<std::array<std::function<void()>, 2>>();
-    std::array<std::shared_ptr<TKafkaInbox>, 2> inboxes;
-    std::array<TTaskNode*, 2> scans{};
-    for (size_t p = 0; p < 2; ++p) {
-        inboxes[p] = std::make_shared<TKafkaInbox>(TKafkaReader::DefaultInboxBytes, [wakes, p] {
-            (*wakes)[p]();
-        }, [] {});
-        auto state = std::make_shared<NLowering::TSchedulerSourceState>();
-        state->OwnedSource = MakeSource("<struct (ts i64)>", {inboxes[p]});
-        state->Source = state->OwnedSource.get();
-        state->Source->TrackEventTime("ts");
-        scans[p] = &graph.AddOwnedNode(std::make_unique<TSourceTask>(
-            NLowering::MakeSourceCode(true), std::move(state), TOutputPort{.Connection = &gather, .Lane = p}));
-    }
-    auto& hop = graph.AddOwnedNode(std::make_unique<THopTask>(hopCode,
-        TInputPort{.Connection = &gather}, TOutputPort{.Connection = &hopToAggregate}));
-    auto& aggregate = graph.AddOwnedNode(std::make_unique<TKernelTask>(aggregateCode,
-        std::vector{TInputPort{.Connection = &hopToAggregate}}, TOutputPort{.Connection = &aggregateToSink}));
-    auto& sink = graph.AddOwnedNode(std::make_unique<TSinkTask>(
-        sinkCode, closed, TInputPort{.Connection = &aggregateToSink}));
-    for (size_t p = 0; p < 2; ++p) {
-        graph.AddEdge(*scans[p], hop, gather, p, 0);
-    }
-    graph.AddEdge(hop, aggregate, hopToAggregate);
-    graph.AddEdge(aggregate, sink, aggregateToSink);
-
-    TThreadedScheduler scheduler(Unwrap(graph.Seal()), TestWorkerPool(), 2);
-    TSchedulerChannel channel(scheduler);
-    for (size_t p = 0; p < 2; ++p) {
-        (*wakes)[p] = [&channel, scan = scans[p]] {
-            channel.Notify(scan);
-        };
-    }
-    auto push = [&](size_t partition, int64_t offset, std::initializer_list<int64_t> times) {
-        std::string value;
-        for (const auto time : times) {
-            Append(value, time);
-        }
-        inboxes[partition]->Push({{.Offset = offset, .Value = std::move(value)}});
-    };
-    // The windows closed once `count` of them came, with room for a wrong one to come too.
-    auto settle = [&](size_t count) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        for (;;) {
-            {
-                std::lock_guard lock(closed->Lock);
-                if (closed->Windows.size() >= count || std::chrono::steady_clock::now() >= deadline) {
-                    break;
-                }
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
-        std::lock_guard lock(closed->Lock);
-        return closed->Windows;
-    };
+    TPartitionWindows windows;
     std::vector<TWindows> seen;
     std::thread driver([&] {
         // W of partition 0 reaches 23; partition 1 has sent nothing, so its W is 0 and nothing closes.
-        push(0, 0, {1, 4, 12});
-        push(0, 1, {15, 23});
-        seen.push_back(settle(0));
+        windows.Push(0, 0, {1, 4, 12});
+        windows.Push(0, 1, {15, 23});
+        seen.push_back(windows.Settle(0));
         // The minimum is 14: window 0 closes, window 10 holds 14.
-        push(1, 0, {2, 9, 14});
-        seen.push_back(settle(1));
+        windows.Push(1, 0, {2, 9, 14});
+        seen.push_back(windows.Settle(1));
         // The minimum is 23: window 10 closes.
-        push(1, 1, {16, 27, 31});
-        seen.push_back(settle(2));
+        windows.Push(1, 1, {16, 27, 31});
+        seen.push_back(windows.Settle(2));
         // Older than partition 1's 27 and 31, yet not late: window 20 is open.
-        push(0, 2, {24});
-        seen.push_back(settle(2));
-        inboxes[0]->Finish();
-        inboxes[1]->Finish();
+        windows.Push(0, 2, {24});
+        seen.push_back(windows.Settle(2));
+        windows.Inbox(0).Finish();
+        windows.Inbox(1).Finish();
     });
-    const auto run = scheduler.Run();
+    const auto run = windows.Run();
     driver.join();
     ASSERT_TRUE(Succeeded(run));
     ASSERT_EQ(seen.size(), 4u);
@@ -1868,5 +1922,49 @@ TEST(KafkaEventTime, PartitionLanesCloseWindowsAtTheirMinimum) {
     EXPECT_EQ(seen[1], (TWindows{{0, 4, 16}}));
     EXPECT_EQ(seen[2], (TWindows{{0, 4, 16}, {10, 4, 57}}));
     EXPECT_EQ(seen[3], seen[2]);
-    EXPECT_EQ(closed->Windows, (TWindows{{0, 4, 16}, {10, 4, 57}, {20, 3, 74}, {30, 1, 31}}));
+    EXPECT_EQ(windows.Closed(), (TWindows{{0, 4, 16}, {10, 4, 57}, {20, 3, 74}, {30, 1, 31}}));
+}
+
+// An idle partition leaves the minimum: the other closes windows alone, and with both idle W
+// stays. A partition back with rows holds the minimum at its own W again; a row of a window that
+// closed while its partition was idle fails the query.
+TEST(KafkaEventTime, AnIdlePartitionLeavesTheMinimum) {
+    TPartitionWindows windows;
+    std::vector<TWindows> seen;
+    std::thread driver([&] {
+        // Partition 1 has sent nothing: it holds every window.
+        windows.Push(0, 0, {1, 4, 12});
+        windows.Push(0, 1, {15, 23});
+        seen.push_back(windows.Settle(0));
+        // Idle, it leaves the minimum to partition 0's 23: windows 0 and 10 close.
+        windows.Inbox(1).MarkIdle(0);
+        seen.push_back(windows.Settle(2));
+        // Both idle: W stays at 23.
+        windows.Inbox(0).MarkIdle(2);
+        seen.push_back(windows.Settle(2));
+        // Partition 1 back alone: its 31 closes window 20.
+        windows.Push(1, 0, {31});
+        seen.push_back(windows.Settle(3));
+        // Partition 0 back at 45: partition 1 holds window 30 open at 31.
+        windows.Push(0, 2, {45});
+        seen.push_back(windows.Settle(3));
+        // Partition 1 idle again: 45 closes window 30, and its 35 comes back late.
+        windows.Inbox(1).MarkIdle(1);
+        seen.push_back(windows.Settle(4));
+        windows.Push(1, 1, {35});
+    });
+    const auto run = windows.Run();
+    driver.join();
+    ASSERT_FALSE(run);
+    EXPECT_NE(std::string(run.error().what()).find(
+        "windowed aggregate: a row of a closed window: a partition that was idle came back below the watermark"),
+        std::string::npos) << run.error().what();
+    const TWindows closed = {{0, 2, 5}, {10, 2, 27}, {20, 1, 23}, {30, 1, 31}};
+    ASSERT_EQ(seen.size(), 6u);
+    EXPECT_EQ(seen[0], TWindows{});
+    EXPECT_EQ(seen[1], TWindows(closed.begin(), closed.begin() + 2));
+    EXPECT_EQ(seen[2], seen[1]);
+    EXPECT_EQ(seen[3], TWindows(closed.begin(), closed.begin() + 3));
+    EXPECT_EQ(seen[4], seen[3]);
+    EXPECT_EQ(seen[5], closed);
 }

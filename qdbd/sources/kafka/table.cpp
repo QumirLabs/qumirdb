@@ -7,6 +7,7 @@
 #include <qumir/parser/type_factory.h>
 
 #include <algorithm>
+#include <chrono>
 #include <format>
 #include <stdexcept>
 #include <utility>
@@ -33,7 +34,10 @@ const NUtils::TConfigSchema& FileSchema() {
             .Enum("end", {"none", "latest"}, "none",
                 "none: a read takes new messages until the query is cancelled; latest: it stops at the end "
                 "offset when it starts");
-        AddLatenessKeys(result);
+        AddLatenessKeys(result)
+            .Int("idle_timeout", 0,
+                "milliseconds without a message after which a partition read up to its end is idle and holds "
+                "the windows of the others no longer; 0: never");
         return result;
     }();
     return schema;
@@ -60,6 +64,7 @@ std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> TKafkaTable::L
     const TKafkaReadMode mode{
         .FromLatest = config.GetString("kafka", "start") == "latest",
         .Bounded = config.GetString("kafka", "end") == "latest",
+        .IdleTimeout = std::chrono::milliseconds(config.GetInt("kafka", "idle_timeout")),
     };
     if (mode.FromLatest && mode.Bounded) {
         return fail("'start = latest' with 'end = latest' in [kafka]: a read would always be empty");

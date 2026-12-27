@@ -1,19 +1,13 @@
 #pragma once
 
 #include <qdb/io/rowset.h>
+#include <qdb/scheduler/connection.h>
 
 #include <cstdint>
 #include <type_traits>
 
 namespace NQdb {
 namespace NScheduler {
-
-// An event-time watermark of a lane: every later row on it has an event time >= Time.
-// Tag shares the place of TRowSet::ColumnCount, which no row set has negative.
-struct TWatermark {
-    int64_t Tag = -1;
-    uint64_t Time = 0;
-};
 
 // An item of a lane: a row set or a watermark, told apart through the common initial
 // sequence of the two. RowSet{} keeps the default constructor, which Tag's initializer

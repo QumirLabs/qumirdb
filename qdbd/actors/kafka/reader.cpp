@@ -7,6 +7,7 @@
 #include <librdkafka/rdkafka.h>
 
 #include <algorithm>
+#include <chrono>
 #include <format>
 #include <functional>
 #include <limits>
@@ -52,6 +53,13 @@ struct TDrain {
 // An inbox -> the actor: its scan closed it or took it down to half.
 struct TInboxChanged {
     static constexpr TMessageId MessageId = 1202;
+    using LocalMessage = void;
+    uint64_t Id = 0;
+};
+
+// The actor -> itself, at the time a read that has taken all its partition has becomes idle.
+struct TIdleCheck {
+    static constexpr TMessageId MessageId = 1204;
     using LocalMessage = void;
     uint64_t Id = 0;
 };
@@ -148,6 +156,9 @@ public:
             case TInboxChanged::MessageId:
                 OnChanged(DeserializeNear<TInboxChanged>(blob).Id);
                 break;
+            case TIdleCheck::MessageId:
+                OnIdleCheck(DeserializeNear<TIdleCheck>(blob).Id);
+                break;
             case TPartitionsAnswer::MessageId: {
                 const auto& answer = DeserializeNear<TPartitionsAnswer>(blob);
                 for (const auto& done : answer.Done) {
@@ -187,6 +198,10 @@ private:
         std::vector<TKafkaMessage> Batch;
         bool Started = false;
         bool Paused = false;
+        // When the read began or got its last message, and whether it has taken all the partition
+        // has since.
+        NNet::TTime LastMessage;
+        bool AtEnd = false;
     };
 
     using TPartitionKey = std::tuple<const TClient*, std::string, int32_t>;
@@ -216,6 +231,7 @@ private:
             .Mode = mode,
             .Inbox = std::move(inbox),
             .Client = client,
+            .LastMessage = NNet::TClock::now(),
         };
         if (!mode.Bounded) {
             // No end offset: the read takes new messages until its scan closes the inbox.
@@ -327,6 +343,26 @@ private:
             Fail(id, text);
         } else if (offset >= Reads_.at(id).End) {
             Finish(id);
+        } else {
+            auto& read = Reads_.at(id);
+            read.AtEnd = true;
+            if (read.Mode.IdleTimeout > std::chrono::milliseconds::zero()) {
+                Runtime_.Schedule<TIdleCheck>(
+                    read.LastMessage + read.Mode.IdleTimeout, Self_, Self_, TIdleCheck{.Id = id});
+            }
+        }
+    }
+
+    // A read is idle once it has taken all its partition has and had no message for its idle
+    // timeout. A message since the check was set leaves it to the check of the next end.
+    void OnIdleCheck(uint64_t id) {
+        auto found = Reads_.find(id);
+        if (found == Reads_.end()) {
+            return;
+        }
+        auto& read = found->second;
+        if (read.AtEnd && NNet::TClock::now() >= read.LastMessage + read.Mode.IdleTimeout) {
+            read.Inbox->MarkIdle(read.Next);
         }
     }
 
@@ -404,6 +440,8 @@ private:
             read.First = message.offset;
         }
         read.Next = message.offset + 1;
+        read.LastMessage = NNet::TClock::now();
+        read.AtEnd = false;
         if (read.Batch.empty()) {
             Touched_.push_back(id);
         }

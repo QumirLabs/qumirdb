@@ -35,14 +35,14 @@ inline std::vector<std::string> LaneItems(NScheduler::IConnection& connection, s
 {
     std::vector<std::string> items;
     TRowSet rowSet{};
-    uint64_t watermark = 0;
+    NScheduler::TWatermark watermark;
     for (;;) {
         const auto result = connection.Fetch(lane, rowSet, &watermark);
         if (result == NScheduler::EFetchResult::OK) {
             items.push_back("r" + std::to_string(rowSet.RowCount));
             Release(&rowSet);
         } else if (result == NScheduler::EFetchResult::WATERMARK) {
-            items.push_back("w" + std::to_string(watermark));
+            items.push_back((watermark.Idle() ? "i" : "w") + std::to_string(watermark.Time));
         } else {
             return items;
         }

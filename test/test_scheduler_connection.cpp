@@ -233,10 +233,10 @@ TEST(SchedulerConnection, RowSetsAreNotWatermarks) {
 TEST(SchedulerConnection, OneToOneKeepsWatermarksInOrderWithRowSets) {
     TOneToOneConnection conn(5);
     ASSERT_TRUE(conn.Push(0, MakeRowSet(1)));
-    ASSERT_TRUE(conn.PushWatermark(0, 100));
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 100}));
     ASSERT_TRUE(conn.Push(0, MakeRowSet(2)));
-    ASSERT_TRUE(conn.PushWatermark(0, 100));
-    ASSERT_TRUE(conn.PushWatermark(0, 120));
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 100}));
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 120}));
     conn.Finish(0);
 
     EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"r1", "w100", "r2", "w100", "w120"}));
@@ -247,7 +247,7 @@ TEST(SchedulerConnection, OneToOneKeepsWatermarksInOrderWithRowSets) {
 TEST(SchedulerConnection, FetchWithoutAWatermarkThrowsOnOne) {
     TOneToOneConnection conn(2);
     conn.SetDebugName("stream");
-    ASSERT_TRUE(conn.PushWatermark(0, 10));
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 10}));
     EXPECT_TRUE(conn.Readable(0, 0));
     TRowSet out{};
     try {
@@ -264,10 +264,10 @@ TEST(SchedulerConnection, GatherSendsTheMinimumWatermarkWhenItRises) {
     TGatherConnection conn(4);
     conn.Resize(2, 1);
     ASSERT_TRUE(conn.Push(0, MakeRowSet(1)));
-    ASSERT_TRUE(conn.PushWatermark(0, 180));
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 180}));
     ASSERT_TRUE(conn.Push(0, MakeRowSet(2)));
     ASSERT_TRUE(conn.Push(1, MakeRowSet(3)));
-    ASSERT_TRUE(conn.PushWatermark(1, 150));
+    ASSERT_TRUE(conn.PushWatermark(1, {.Time = 150}));
 
     auto items = LaneItems(conn);
     ASSERT_EQ(items.size(), 4u);
@@ -276,13 +276,13 @@ TEST(SchedulerConnection, GatherSendsTheMinimumWatermarkWhenItRises) {
     EXPECT_GT(Position(items, "w150"), Position(items, "r3"));
     EXPECT_NE(Position(items, "r2"), items.size());
 
-    ASSERT_TRUE(conn.PushWatermark(1, 200));
+    ASSERT_TRUE(conn.PushWatermark(1, {.Time = 200}));
     EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"w180"}));
-    ASSERT_TRUE(conn.PushWatermark(0, 190));
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 190}));
     EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"w190"}));
     // Neither moves the minimum.
-    ASSERT_TRUE(conn.PushWatermark(0, 190));
-    ASSERT_TRUE(conn.PushWatermark(1, 210));
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 190}));
+    ASSERT_TRUE(conn.PushWatermark(1, {.Time = 210}));
     EXPECT_EQ(LaneItems(conn), std::vector<std::string>{});
 }
 
@@ -290,8 +290,8 @@ TEST(SchedulerConnection, GatherSendsTheMinimumWatermarkWhenItRises) {
 TEST(SchedulerConnection, GatherLeavesAFinishedLaneOutOfTheMinimum) {
     TGatherConnection conn(4);
     conn.Resize(3, 1);
-    ASSERT_TRUE(conn.PushWatermark(0, 100));
-    ASSERT_TRUE(conn.PushWatermark(1, 50));
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 100}));
+    ASSERT_TRUE(conn.PushWatermark(1, {.Time = 50}));
     // Lane 2 has sent no watermark: it holds the minimum at 0.
     EXPECT_EQ(LaneItems(conn), std::vector<std::string>{});
     ASSERT_TRUE(conn.Push(2, MakeRowSet(5)));
@@ -301,11 +301,49 @@ TEST(SchedulerConnection, GatherLeavesAFinishedLaneOutOfTheMinimum) {
 
     conn.Finish(1);
     EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"w100"}));
-    ASSERT_TRUE(conn.PushWatermark(0, 120));
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 120}));
     EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"w120"}));
     conn.Finish(0);
     TRowSet out{};
     EXPECT_EQ(conn.Fetch(0, out), EFetchResult::FINISHED);
+}
+
+// An idle lane leaves the minimum, so the others close windows; with every lane idle the
+// watermark stays, and the consumer's lane is idle too ("i"). A lane back with rows holds the
+// minimum at its own watermark again, and the watermark sent never goes down.
+TEST(SchedulerConnection, GatherLeavesIdleLanesOutOfTheMinimum) {
+    constexpr auto Idle = TWatermark::IdleTag;
+    TGatherConnection conn(4);
+    conn.Resize(2, 1);
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 100}));
+    ASSERT_TRUE(conn.PushWatermark(1, {.Time = 50}));
+    EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"w50"}));
+    ASSERT_TRUE(conn.PushWatermark(1, {.Tag = Idle, .Time = 50}));
+    EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"w100"}));
+    ASSERT_TRUE(conn.PushWatermark(0, {.Tag = Idle, .Time = 100}));
+    EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"i100"}));
+    // Back without rows, at the same watermark: so is the consumer's lane.
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 100}));
+    EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"w100"}));
+    ASSERT_TRUE(conn.PushWatermark(0, {.Tag = Idle, .Time = 100}));
+    EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"i100"}));
+    // Back with rows below the watermark sent: they pass, and lane 1's 60 does not lower it.
+    ASSERT_TRUE(conn.Push(1, MakeRowSet(3)));
+    ASSERT_TRUE(conn.PushWatermark(1, {.Time = 60}));
+    EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"r3"}));
+    ASSERT_TRUE(conn.PushWatermark(1, {.Time = 120}));
+    EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"w120"}));
+    // Lane 0 back at 100 holds the minimum until both pass 120.
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 100}));
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 130}));
+    EXPECT_EQ(LaneItems(conn), std::vector<std::string>{});
+    ASSERT_TRUE(conn.PushWatermark(1, {.Time = 140}));
+    EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"w130"}));
+    // Lane 0 alone holds the minimum at 130; once it ends, every lane left is idle.
+    ASSERT_TRUE(conn.PushWatermark(1, {.Tag = Idle, .Time = 140}));
+    EXPECT_EQ(LaneItems(conn), std::vector<std::string>{});
+    conn.Finish(0);
+    EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"i130"}));
 }
 
 // Also a watermark that does not raise the minimum, which a reader that takes them would
@@ -313,7 +351,7 @@ TEST(SchedulerConnection, GatherLeavesAFinishedLaneOutOfTheMinimum) {
 TEST(SchedulerConnection, GatherPlainFetchThrowsOnAnyWatermark) {
     TGatherConnection conn(4);
     conn.Resize(2, 1);
-    ASSERT_TRUE(conn.PushWatermark(0, 10));
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 10}));
     TRowSet out{};
     EXPECT_THROW(conn.Fetch(0, out), std::logic_error);
 }
@@ -321,8 +359,8 @@ TEST(SchedulerConnection, GatherPlainFetchThrowsOnAnyWatermark) {
 TEST(SchedulerConnection, GatherThrowsOnALaneWatermarkThatGoesDown) {
     TGatherConnection conn(4);
     conn.Resize(2, 1);
-    ASSERT_TRUE(conn.PushWatermark(1, 100));
-    ASSERT_TRUE(conn.PushWatermark(1, 90));
+    ASSERT_TRUE(conn.PushWatermark(1, {.Time = 100}));
+    ASSERT_TRUE(conn.PushWatermark(1, {.Time = 90}));
     EXPECT_THROW(LaneItems(conn), std::logic_error);
 }
 
@@ -332,7 +370,7 @@ TEST(SchedulerConnection, BroadcastCopiesWatermarksToItsOpenLanes) {
     conn.Resize(1, 3);
     conn.Close(2);
     ASSERT_TRUE(conn.Push(0, MakeRowSet(1, &destroyCount)));
-    ASSERT_TRUE(conn.PushWatermark(0, 70));
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 70}));
     conn.Finish(0);
 
     EXPECT_EQ(LaneItems(conn, 0), (std::vector<std::string>{"r1", "w70"}));
@@ -346,13 +384,13 @@ TEST(SchedulerConnection, LanesDestroyedWithQueuedWatermarksReleaseOnlyRowSets) 
     {
         TOneToOneConnection oneToOne(4);
         ASSERT_TRUE(oneToOne.Push(0, MakeRowSet(1, &destroyCount)));
-        ASSERT_TRUE(oneToOne.PushWatermark(0, 10));
+        ASSERT_TRUE(oneToOne.PushWatermark(0, {.Time = 10}));
         ASSERT_TRUE(oneToOne.Push(0, MakeRowSet(2, &destroyCount)));
-        ASSERT_TRUE(oneToOne.PushWatermark(0, 20));
+        ASSERT_TRUE(oneToOne.PushWatermark(0, {.Time = 20}));
 
         TBroadcastConnection broadcast(2);
         broadcast.Resize(1, 2);
-        ASSERT_TRUE(broadcast.PushWatermark(0, 10));
+        ASSERT_TRUE(broadcast.PushWatermark(0, {.Time = 10}));
         ASSERT_TRUE(broadcast.Push(0, MakeRowSet(3, &destroyCount)));
     }
     EXPECT_EQ(destroyCount.load(), 3);

@@ -904,7 +904,7 @@ struct TForeignConnection : IConnection {
         return true;
     }
 
-    bool PushWatermark(size_t, uint64_t) override
+    bool PushWatermark(size_t, TWatermark) override
     {
         return true;
     }
@@ -912,7 +912,7 @@ struct TForeignConnection : IConnection {
     void Finish(size_t) override
     {}
 
-    EFetchResult Fetch(size_t, TRowSet&, uint64_t*) override
+    EFetchResult Fetch(size_t, TRowSet&, TWatermark*) override
     {
         return EFetchResult::NO_DATA;
     }

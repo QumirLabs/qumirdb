@@ -1029,10 +1029,10 @@ TEST_F(HopExec, FinishesAfterTheInput) {
 // offset, then one per slide, after the windows of the rows before it.
 TEST_F(HopExec, WatermarkBecomesAWindowStartBound) {
     THopHarness harness(HopCode(TimeI64, 10, 30, 5), 8, 8);
-    ASSERT_TRUE(harness.Input.PushWatermark(0, 3));
+    ASSERT_TRUE(harness.Input.PushWatermark(0, {.Time = 3}));
     ASSERT_TRUE(harness.Input.Push(0, MakeBatch(RowsAt({7, 8}), {})));
     for (const uint64_t time : {7, 20, 34, 35, 44, 45}) {
-        ASSERT_TRUE(harness.Input.PushWatermark(0, time));
+        ASSERT_TRUE(harness.Input.PushWatermark(0, {.Time = time}));
     }
     std::vector<std::string> items;
     for (int step = 0; step < 20; ++step) {
@@ -1153,7 +1153,7 @@ TEST_F(HopExec, WindowedAggregateClosesTheWindowsBeforeTheHopBound) {
         return ETaskResult::OK;
     });
     sourceCode->Watermark = [](void* raw) {
-        return static_cast<TTimedStream*>(raw)->Watermark;
+        return TWatermark{.Time = static_cast<TTimedStream*>(raw)->Watermark};
     };
 
     // count(*) and sum(id) by the window start, the HOP column after the input columns.
