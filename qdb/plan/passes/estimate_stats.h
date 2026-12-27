@@ -45,7 +45,8 @@ uint64_t EstimateInnerJoinRows(
 // The combinations of values a set of columns holds, the groups of an
 // aggregate over them. See "Group count" in docs/arch/optimizations.md.
 struct TGroupCount {
-    // Of the columns that have an NDV; the others can only add groups.
+    // Of the columns with an NDV in `input` or below; the others can only add
+    // groups.
     double Known = 1.0;
     // Of all columns, with a default NDV for those without one.
     double Guessed = 1.0;

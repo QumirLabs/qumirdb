@@ -327,7 +327,9 @@ public:
                 }
             }
         }
-        return MaybeIntegerType(ColumnType(column))
+        // Doubles tell integers apart only below 2^53.
+        const bool exact = std::max(std::abs(first), std::abs(last)) < 0x1p53;
+        return exact && MaybeIntegerType(ColumnType(column))
             ? std::min(values, std::max(0.0, last - first + 1.0))
             : values;
     }
@@ -1882,9 +1884,9 @@ struct TGroupKey {
     std::string Column;
     double Ndv = std::numeric_limits<double>::infinity();
 
-    double Values() const {
+    double Values(double unknown) const {
         return std::isinf(Ndv)
-            ? UnknownNdv
+            ? unknown
             : Ndv;
     }
 };
@@ -1911,8 +1913,9 @@ double DistinctValues(const TOperatorPtr& op, const std::string& column) {
 
 // The combinations of `keys` in the rows of `op`: at most the product of those
 // its inputs hold, and at most its rows. So the columns of one table count at
-// most its filtered rows, however many of them are keys.
-double CountGroups(const TOperatorPtr& op, std::vector<TGroupKey> keys) {
+// most its filtered rows, however many of them are keys. A key without an NDV
+// anywhere counts `unknown` values.
+double CountGroups(const TOperatorPtr& op, std::vector<TGroupKey> keys, double unknown) {
     if (keys.empty()) {
         return 1.0;
     }
@@ -1950,10 +1953,11 @@ double CountGroups(const TOperatorPtr& op, std::vector<TGroupKey> keys) {
             } else if (FieldType(join->Right()->OutputColumns(), key.Column)) {
                 AddGroupKey(right, std::move(key));
             } else {
-                groups *= key.Values(); // the mark of a mark join
+                groups *= key.Values(unknown); // the mark of a mark join
             }
         }
-        groups *= CountGroups(join->Left(), std::move(left)) * CountGroups(join->Right(), std::move(right));
+        groups *= CountGroups(join->Left(), std::move(left), unknown)
+            * CountGroups(join->Right(), std::move(right), unknown);
     } else if (auto maybeUnion = TMaybeOp<TUnionAllOperator>(op)) {
         // The NDV of a union's column is the sum of its branches', so the
         // product is taken in each branch and summed.
@@ -1966,7 +1970,7 @@ double CountGroups(const TOperatorPtr& op, std::vector<TGroupKey> keys) {
                 const auto& column = branch->OutputColumns()->Fields[it - fields.begin()].first;
                 AddGroupKey(inner, {column, key.Ndv});
             }
-            groups += CountGroups(branch, std::move(inner));
+            groups += CountGroups(branch, std::move(inner), unknown);
         }
     } else {
         std::vector<TGroupKey> inner;
@@ -1974,11 +1978,11 @@ double CountGroups(const TOperatorPtr& op, std::vector<TGroupKey> keys) {
             if (const auto* column = PassedColumn(op, key.Column)) {
                 AddGroupKey(inner, {*column, key.Ndv});
             } else {
-                groups *= key.Values();
+                groups *= key.Values(unknown);
             }
         }
         if (!inner.empty()) {
-            groups *= CountGroups(op->Inputs().front(), std::move(inner));
+            groups *= CountGroups(op->Inputs().front(), std::move(inner), unknown);
         }
     }
     return op->Stats_
@@ -2050,15 +2054,13 @@ TStatsPtr ComputeStatsFor(TOperatorPtr op, TConstEvaluator& evaluator) {
 } // namespace
 
 TGroupCount EstimateGroups(const TOperatorPtr& input, const std::vector<std::string>& keys) {
-    std::vector<TGroupKey> known;
-    std::vector<TGroupKey> all;
+    std::vector<TGroupKey> groupKeys;
     for (const auto& key : keys) {
-        if (!std::isinf(DistinctValues(input, key))) {
-            AddGroupKey(known, {key});
-        }
-        AddGroupKey(all, {key});
+        AddGroupKey(groupKeys, {key});
     }
-    return {.Known = CountGroups(input, std::move(known)), .Guessed = CountGroups(input, std::move(all))};
+    return {
+        .Known = CountGroups(input, groupKeys, 1.0),
+        .Guessed = CountGroups(input, groupKeys, UnknownNdv)};
 }
 
 TStatsPtr EstimateJoinStats(

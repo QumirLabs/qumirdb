@@ -4312,8 +4312,9 @@ bool ShouldUsePartialAggregate(
     // rows. The groups of a key are at least those of any part of it, so the
     // estimate for the keys that have statistics argues against the partial on
     // its own; a key without statistics can only add groups. When none has any,
-    // the known part is one group, and the partial aggregate judges its
-    // reduction at run time (kernel/state/aggregate.oz).
+    // the known part is one group, or one for each branch of a UNION ALL, and
+    // the partial aggregate judges its reduction at run time
+    // (kernel/state/aggregate.oz).
     const auto groups = EstimateGroups(aggregate.Input(), aggregate.GroupKeys());
     const uint64_t reduction = std::max<size_t>(
         settings.Aggregate.PartialMinReductionFactor, 1);

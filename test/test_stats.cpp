@@ -568,13 +568,16 @@ TEST(StatsTest, PartialAggregateCountsKeysOfOneTableByItsRows) {
     left->SetAlias(NQdb::TestTypes(), "f");
     auto right = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(dimension), "d");
     right->SetAlias(NQdb::TestTypes(), "d");
-    auto join = NQumir::MakeIntrusive<NQdb::TJoinOperator>(NQdb::TestTypes(),
-        left, right, std::vector<NQdb::TJoinKey>{{.Left = "f.k", .Right = "d.id"}}, NQdb::EJoinType::Inner, nullptr);
-    NQdb::TAggregateOperator aggregate(NQdb::TestTypes(), join, {"d.x", "d.y"}, {});
-    ASSERT_TRUE(Estimate(join));
+    // Above the LEFT JOIN the keys have no NDV; the dimension below has it.
+    for (auto type : {NQdb::EJoinType::Inner, NQdb::EJoinType::Left}) {
+        auto join = NQumir::MakeIntrusive<NQdb::TJoinOperator>(NQdb::TestTypes(),
+            left, right, std::vector<NQdb::TJoinKey>{{.Left = "f.k", .Right = "d.id"}}, type, nullptr);
+        NQdb::TAggregateOperator aggregate(NQdb::TestTypes(), join, {"d.x", "d.y"}, {});
+        ASSERT_TRUE(Estimate(join));
 
-    EXPECT_EQ(NQdb::EstimateAggregateGroupCount(aggregate), 1'000'000u);
-    EXPECT_TRUE(NQdb::NScheduler::ShouldUsePartialAggregate(aggregate, {}));
+        EXPECT_EQ(NQdb::EstimateAggregateGroupCount(aggregate), 1'000'000u);
+        EXPECT_TRUE(NQdb::NScheduler::ShouldUsePartialAggregate(aggregate, {}));
+    }
 }
 
 TEST(StatsTest, PartialAggregateWithoutUsableEstimateDecidesAtRunTime) {

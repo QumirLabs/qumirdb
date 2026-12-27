@@ -3,9 +3,10 @@
   "estimates": true,
   "fixtures": {
     "numbers": {"json": "tables/numbers.json"},
-    "skewed": {"json": "tables/skewed.json"}
+    "skewed": {"json": "tables/skewed.json"},
+    "wide": {"json": "tables/wide.json"}
   },
-  "tables": {"t": "numbers", "skewed": "skewed"},
+  "tables": {"t": "numbers", "skewed": "skewed", "wide": "wide"},
   "variants": ["single", "threaded", "js"],
   "cases": {
     "bound_date_interval.sql": {"order": "ordered"},
@@ -64,6 +65,7 @@
     "group_rollup.sql": {"order": "ordered"},
     "group_repeated_condition.sql": {"order": "ordered"},
     "group_empty_disjunct.sql": {"order": "ordered"},
+    "group_wide_integers.sql": {"order": "ordered"},
     "group_equated_expression.sql": {"order": "ordered"},
     "group_skewed_range.sql": {"order": "ordered"},
     "group_repeated_range.sql": {"order": "ordered"},

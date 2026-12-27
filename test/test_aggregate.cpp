@@ -396,7 +396,7 @@ TEST(AggregateE2E, PartialAggregateModesAgree) {
         {"shuffle", false, 1 << 20, 8, 1 << 20},
         {"partial", true, 1 << 20, 8, 1 << 20},
         // Judged after one batch, no reduction is good enough: rows pass through.
-        {"pass-through", true, 1, 1 << 30, 1 << 20},
+        {"pass-through", true, 1, 1000, 1 << 20},
         // The table empties every few groups and never passes rows through.
         {"bounded", true, 1 << 20, 1, 3},
     };
