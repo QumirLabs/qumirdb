@@ -241,9 +241,20 @@ public:
         Type = TestTypes().MakeFunction(std::vector<NQumir::NAst::TTypePtr>{}, schema);
     }
 
-    std::string_view RelName() const override { return OpId; }
-    std::vector<TColumnReference> ColumnReferences() const override { return {}; }
-    const std::string ToString() const override { return "(rel fake_source)"; }
+    std::string_view RelName() const override
+    {
+        return OpId;
+    }
+
+    std::vector<TColumnReference> ColumnReferences() const override
+    {
+        return {};
+    }
+
+    const std::string ToString() const override
+    {
+        return "(rel fake_source)";
+    }
 };
 
 // Parses `sexp` as a plan whose (rel source "...") leaf is backed by `source`, runs

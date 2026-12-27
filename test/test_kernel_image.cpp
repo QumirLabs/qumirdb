@@ -288,7 +288,10 @@ struct TShiftedCompiler {
             ADD_FAILURE() << Kernels.size() << " kernels recorded";
             return false;
         }
-        EXPECT_EQ(index, 1u);
+        if (index != 1u) {
+            ADD_FAILURE() << "kernel index " << index << ", expected 1";
+            return false;
+        }
         EXPECT_EQ(Kernels[index].Slot, slot);
         return true;
     }

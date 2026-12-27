@@ -935,22 +935,39 @@ TPipeline MakePipeline() {
     return out;
 }
 
-TEST(SchedulerRuntimeAdapter, RunsSourceFilterProjectSink) {
-    for (const bool threaded : {false, true}) {
-        SCOPED_TRACE(threaded);
-        auto pipeline = MakePipeline();
-        const auto sealed = Unwrap(pipeline.Graph->Seal());
-        const auto run = threaded
-            ? TThreadedScheduler(sealed, TestWorkerPool(), 4).Run()
-            : TSingleThreadedScheduler(sealed).Run();
+namespace {
 
-        ASSERT_TRUE(Succeeded(run));
-        EXPECT_EQ(pipeline.FilterState->Calls, 4);
-        EXPECT_EQ(pipeline.ProjectState->Calls, 4);
-        EXPECT_EQ(pipeline.SinkState->Batches, 4);
-        EXPECT_EQ(pipeline.SinkState->Rows, 450);
-        EXPECT_EQ(pipeline.DestroyCount->load(std::memory_order_relaxed), 4);
+void ExpectPipelineRan(const TPipeline& pipeline)
+{
+    EXPECT_EQ(pipeline.FilterState->Calls, 4);
+    EXPECT_EQ(pipeline.ProjectState->Calls, 4);
+    EXPECT_EQ(pipeline.SinkState->Batches, 4);
+    EXPECT_EQ(pipeline.SinkState->Rows, 450);
+    EXPECT_EQ(pipeline.DestroyCount->load(std::memory_order_relaxed), 4);
+}
+
+// One mode of RunsSourceFilterProjectSink; the scheduler lives through the checks.
+void RunPipeline(bool threaded)
+{
+    SCOPED_TRACE(threaded ? "threaded" : "single");
+    auto pipeline = MakePipeline();
+    const auto sealed = Unwrap(pipeline.Graph->Seal());
+    if (threaded) {
+        TThreadedScheduler scheduler(sealed, TestWorkerPool(), 4);
+        ASSERT_TRUE(Succeeded(scheduler.Run()));
+        ExpectPipelineRan(pipeline);
+    } else {
+        TSingleThreadedScheduler scheduler(sealed);
+        ASSERT_TRUE(Succeeded(scheduler.Run()));
+        ExpectPipelineRan(pipeline);
     }
+}
+
+} // namespace
+
+TEST(SchedulerRuntimeAdapter, RunsSourceFilterProjectSink) {
+    RunPipeline(false);
+    RunPipeline(true);
 }
 
 namespace {

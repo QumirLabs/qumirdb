@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <memory>
+#include <source_location>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -39,8 +40,9 @@ std::string PrintGraph(const TTaskGraph& graph)
 }
 
 // Every proper prefix of `bytes` is refused.
-void ExpectPrefixesRefused(const std::string& bytes)
+void ExpectPrefixesRefused(const std::string& bytes, std::source_location where = std::source_location::current())
 {
+    SCOPED_TRACE(where.line());
     for (size_t size = 0; size < bytes.size(); ++size) {
         EXPECT_THROW(DeserializeGraphSpec(std::string_view(bytes).substr(0, size)),
             std::runtime_error) << size;
@@ -49,12 +51,13 @@ void ExpectPrefixesRefused(const std::string& bytes)
 
 // Serializes `spec`, checks that it decodes to the same bytes and that every proper prefix is
 // refused, and returns the decoded spec.
-TGraphSpec RoundTripRefusingPrefixes(const TGraphSpec& spec)
+TGraphSpec RoundTripRefusingPrefixes(const TGraphSpec& spec, std::source_location where = std::source_location::current())
 {
+    SCOPED_TRACE(where.line());
     const auto bytes = SerializeGraphSpec(spec);
     auto back = DeserializeGraphSpec(bytes);
     EXPECT_EQ(SerializeGraphSpec(back), bytes);
-    ExpectPrefixesRefused(bytes);
+    ExpectPrefixesRefused(bytes, where);
     return back;
 }
 
