@@ -2,8 +2,10 @@
 
 #include <qdb/kernel/annotate_type.h>
 
+#include <qumir/error.h>
 #include <qumir/parser/ast.h>
 
+#include <expected>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,7 +32,11 @@ public:
     TConstFolder& operator=(const TConstFolder&) = delete;
 
     // `expr` folded to a number literal, or `expr` itself when it is a literal, is
-    // open or cannot be typed or evaluated, so that folding never fails a query.
+    // open, does not compile or is no number; the error of its typing or evaluation
+    // otherwise.
+    std::expected<NQumir::NAst::TExprPtr, NQumir::TError> TryFold(NQumir::NAst::TExprPtr expr);
+
+    // TryFold that keeps `expr` on an error, so that folding never fails a query.
     NQumir::NAst::TExprPtr Fold(NQumir::NAst::TExprPtr expr);
 
     NQumir::NAst::TTypeFactory& Types() const {
@@ -43,7 +49,7 @@ public:
     NQumir::TIntrusivePtr<NQumir::NAst::TNumberExpr> FoldNumber(const NQumir::NAst::TExprPtr& expr);
 
 private:
-    NQumir::NAst::TExprPtr Eval(
+    std::expected<NQumir::NAst::TExprPtr, std::string> Eval(
         const NQumir::NAst::TExprPtr& expr,
         const NQumir::NAst::TTypePtr& type);
 

@@ -95,8 +95,9 @@ public:
     TVmFunction(TVmFunction&&) = delete;
     TVmFunction& operator=(TVmFunction&&) = delete;
 
-    std::optional<std::string> Eval(std::vector<int64_t> args) noexcept;
-    std::optional<int64_t> EvalRaw(std::vector<int64_t> args) noexcept;
+    // The error is the interpreter's, such as a failed runtime call.
+    std::expected<std::string, std::string> Eval(std::vector<int64_t> args) noexcept;
+    std::expected<int64_t, std::string> EvalRaw(std::vector<int64_t> args) noexcept;
 
 private:
     struct TImpl;

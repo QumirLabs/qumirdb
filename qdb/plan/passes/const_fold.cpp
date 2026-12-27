@@ -54,9 +54,10 @@ bool IsReal(const TTypePtr& type) {
 }
 
 // A compilation rewrites its expression, so each one gets its own copy. The result is a
-// literal of the expression's type. A REAL stays a typed REAL literal, read from the raw
+// literal of the expression's type, or null when it does not compile or is no number; the
+// error is that of the evaluation. A REAL stays a typed REAL literal, read from the raw
 // register: its text form would round it to 15 decimals and make it a DOUBLE.
-TExprPtr EvalClosed(
+std::expected<TExprPtr, std::string> EvalClosed(
     NQumir::NAst::TTypeFactory& types,
     TVmFrontendContext& context,
     std::vector<std::string> imports,
@@ -80,7 +81,7 @@ TExprPtr EvalClosed(
     if (IsReal(retType)) {
         auto raw = (*compiled)->EvalRaw({});
         if (!raw) {
-            return nullptr;
+            return std::unexpected(std::move(raw.error()));
         }
         auto literal = NQumir::MakeIntrusive<TNumberExpr>(loc,
             static_cast<double>(std::bit_cast<float>(static_cast<uint32_t>(*raw))), types);
@@ -88,7 +89,10 @@ TExprPtr EvalClosed(
         return literal;
     }
     auto result = (*compiled)->Eval({});
-    return result ? LiteralFromResult(types, *result) : nullptr;
+    if (!result) {
+        return std::unexpected(std::move(result.error()));
+    }
+    return LiteralFromResult(types, *result);
 }
 
 } // namespace
@@ -108,12 +112,12 @@ TConstFolder::~TConstFolder() = default;
 // the module and is compiled with it. The module defines operators only for
 // its own types and `%` on doubles, which Qumir does not accept, so an
 // expression that compiles without the module means the same as with it.
-TExprPtr TConstFolder::Eval(const TExprPtr& expr, const TTypePtr& type) {
+std::expected<TExprPtr, std::string> TConstFolder::Eval(const TExprPtr& expr, const TTypePtr& type) {
     auto& types = Types_;
     if (!Builtin_) {
         Builtin_ = std::make_unique<TVmFrontendContext>(types);
     }
-    if (auto result = EvalClosed(types, *Builtin_, {}, expr, type)) {
+    if (auto result = EvalClosed(types, *Builtin_, {}, expr, type); result && *result) {
         return result;
     }
     if (!Qumirdb_) {
@@ -123,33 +127,42 @@ TExprPtr TConstFolder::Eval(const TExprPtr& expr, const TTypePtr& type) {
     return EvalClosed(types, *Qumirdb_, {"qumirdb"}, expr, type);
 }
 
-TExprPtr TConstFolder::Fold(TExprPtr expr) {
+std::expected<TExprPtr, NQumir::TError> TConstFolder::TryFold(TExprPtr expr) {
     auto& types = Types_;
     if (!expr || TMaybeNode<TNumberExpr>(expr) || !FindUnboundVars(expr).empty()) {
         return expr;
     }
     // A closed expression can be typed against an empty input schema; expansion
     // rewrites SQL nullability/Decimal and yields the result type used to wrap it.
-    // It throws for what it cannot type, such as a decimal product: the caller
-    // then keeps the expression, as after any other failure to fold.
     TExprPtr rewritten;
     TTypePtr rewrittenType = nullptr;
     try {
         std::tie(rewritten, rewrittenType) =
             NKernel::ExpandKernelExpr(types, CloneExpr(expr), *types.MakeStruct({}), Annotation_);
-    } catch (const NQumir::TError&) {
-        return expr;
+    } catch (const NQumir::TError& error) {
+        return std::unexpected(error);
     }
     if (!rewrittenType) {
         return expr;
     }
     auto literal = Eval(rewritten, rewrittenType);
-    if (literal && IsDateType(rewrittenType)) {
-        literal->Type = MakeDateType(types);
-    } else if (literal && IsTemporalType(rewrittenType)) {
-        literal->Type = UnwrapNullableType(rewrittenType);
+    if (!literal) {
+        return std::unexpected(NQumir::TError(expr->Location, literal.error()));
     }
-    return literal ? literal : expr;
+    if (!*literal) {
+        return expr;
+    }
+    if (IsDateType(rewrittenType)) {
+        (*literal)->Type = MakeDateType(types);
+    } else if (IsTemporalType(rewrittenType)) {
+        (*literal)->Type = UnwrapNullableType(rewrittenType);
+    }
+    return *literal;
+}
+
+TExprPtr TConstFolder::Fold(TExprPtr expr) {
+    auto folded = TryFold(expr);
+    return folded ? *folded : expr;
 }
 
 NQumir::TIntrusivePtr<TNumberExpr> TConstFolder::FoldNumber(const TExprPtr& expr) {

@@ -260,12 +260,12 @@ std::expected<std::unique_ptr<TVmFunction>, std::string> TVmFunction::Compile(
     }
 }
 
-std::optional<std::string> TVmFunction::Eval(
+std::expected<std::string, std::string> TVmFunction::Eval(
     std::vector<int64_t> args) noexcept
 {
     auto raw = EvalRaw(std::move(args));
     if (!raw) {
-        return std::nullopt;
+        return std::unexpected(std::move(raw.error()));
     }
     // Formats the result the way TInterpreter::Eval does.
     try {
@@ -282,24 +282,31 @@ std::optional<std::string> TVmFunction::Eval(
         }
         return out.str();
     } catch (...) {
-        return std::nullopt;
+        return std::unexpected("the result cannot be formatted");
     }
 }
 
-std::optional<int64_t> TVmFunction::EvalRaw(
+std::expected<int64_t, std::string> TVmFunction::EvalRaw(
     std::vector<int64_t> args) noexcept
 {
     if (!Impl_ || !Impl_->Entry || !Impl_->Interpreter) {
-        return std::nullopt;
+        return std::unexpected("the function is not compiled");
     }
     try {
         auto result = Impl_->Interpreter->Invoke(*Impl_->Entry, std::move(args));
         if (!result) {
-            return std::nullopt;
+            // Invoke reports a throwing runtime call as "function `NAME' failed: MESSAGE";
+            // the caller gets MESSAGE, as the JIT reports it.
+            std::string message = result.error().what();
+            const std::string context = "function `" + Impl_->Entry->Name + "' failed: ";
+            if (message.starts_with(context)) {
+                message.erase(0, context.size());
+            }
+            return std::unexpected(std::move(message));
         }
         return *result;
     } catch (...) {
-        return std::nullopt;
+        return std::unexpected("the interpreter failed");
     }
 }
 
