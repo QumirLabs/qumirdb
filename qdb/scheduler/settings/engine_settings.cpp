@@ -150,10 +150,6 @@ TEngineConfigBuilder BuildEngineConfig() {
         "Cap on scan tasks per source; 0 chooses from the scan size, workers and consumers.");
     b.Size("target_rows_per_task", [](auto& s) -> auto& { return s.Scheduler.ScanSplit.TargetRowsPerTask; },
         "Rows a scan task aims to read.", 1);
-    b.Size("target_bytes_per_task", [](auto& s) -> auto& { return s.Scheduler.ScanSplit.TargetBytesPerTask; },
-        "Bytes a scan task aims to read.", 1);
-    b.Size("tiny_input_rows", [](auto& s) -> auto& { return s.Scheduler.ScanSplit.TinyInputRowsThreshold; },
-        "Scans of at most this many rows are not split; 0 splits every scan.");
     b.Size("morsel_rows", [](auto& s) -> auto& { return s.Scheduler.ScanSplit.MorselRows; },
         "Least rows of a morsel that the lanes of a split scan take in turn; 0 keeps static ranges.");
     b.Bool("dictionary_strings", [](auto& s) -> auto& { return s.Scheduler.Scan.DictionaryStrings; },

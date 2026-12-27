@@ -100,7 +100,6 @@ TEST(EngineSettings, EveryDefaultSurvivesApplyingTheWholeDump) {
     const TEngineSettings defaults;
     EXPECT_EQ(settings.Scheduler.Scheduler.WorkerCount, defaults.Scheduler.Scheduler.WorkerCount);
     EXPECT_EQ(settings.Scheduler.Scheduler.Mode, defaults.Scheduler.Scheduler.Mode);
-    EXPECT_EQ(settings.Scheduler.ScanSplit.TargetBytesPerTask, defaults.Scheduler.ScanSplit.TargetBytesPerTask);
     EXPECT_EQ(settings.Scheduler.HashShuffle.TargetOutputBatchRows, defaults.Scheduler.HashShuffle.TargetOutputBatchRows);
     EXPECT_EQ(settings.Scheduler.Join.RowJoinProbeHoldBytes, defaults.Scheduler.Join.RowJoinProbeHoldBytes);
     EXPECT_EQ(settings.Scheduler.Aggregate.PartialMinInputRows, defaults.Scheduler.Aggregate.PartialMinInputRows);

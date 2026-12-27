@@ -81,8 +81,6 @@ struct TScanSplitSettings {
     // A positive value is an explicit cap, including 1 for a serial scan.
     size_t MaxScanTasks = 0;
     size_t TargetRowsPerTask = 1024 * 1024;
-    size_t TargetBytesPerTask = 64 * 1024 * 1024;
-    size_t TinyInputRowsThreshold = 0;
     // Lanes of a split scan take morsels of whole row groups with at least this
     // many rows from a queue of their node; 0 pins every split to its lane.
     // One parquet reader batch: a smaller morsel would cut batches short.
