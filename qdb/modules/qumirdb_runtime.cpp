@@ -730,7 +730,7 @@ int32_t qdb_sql_date_add_months(int32_t days, int64_t months) {
     const int32_t last = static_cast<int32_t>(DaysInMonth(ny, nm));
     const int64_t r = DaysFromCivil64(ny, static_cast<int32_t>(nm), std::min(day, last));
     if (r < std::numeric_limits<int32_t>::min() || r > std::numeric_limits<int32_t>::max()) {
-        throw std::overflow_error("date out of range");
+        throw NQumir::TError("date out of range");
     }
     return static_cast<int32_t>(r);
 }
@@ -751,7 +751,7 @@ static int32_t ParseIntervalAmount(qdb_string_view amount) {
     int32_t n = 0;
     const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
     if (ec == std::errc::result_out_of_range) {
-        throw std::overflow_error("interval field value out of range");
+        throw NQumir::TError("interval field value out of range");
     }
     if (ec != std::errc() || end != text.data() + text.size()) {
         throw NQumir::TError("invalid input syntax for interval amount");
@@ -838,7 +838,7 @@ int32_t qdb_sql_interval_months(qdb_string_view amount, qdb_string_view unit) {
     std::string_view u(reinterpret_cast<const char*>(unit.Data),
                        static_cast<size_t>(unit.Size));
     if ((u == "year" || u == "years") && __builtin_mul_overflow(n, 12, &n)) {
-        throw std::overflow_error("interval is out of range");
+        throw NQumir::TError("interval is out of range");
     }
     return n;
 }
@@ -854,7 +854,7 @@ double qdb_round(double value, int32_t digits) {
 int32_t qdb_abs_i8(int32_t value) {
     if (value == std::numeric_limits<int8_t>::min()) {
         if (!NQdb::DeferRowError()) {
-            throw std::overflow_error("abs overflow for i8");
+            throw NQumir::TError("abs overflow for i8");
         }
         return value;
     }
@@ -864,7 +864,7 @@ int32_t qdb_abs_i8(int32_t value) {
 int32_t qdb_abs_i16(int32_t value) {
     if (value == std::numeric_limits<int16_t>::min()) {
         if (!NQdb::DeferRowError()) {
-            throw std::overflow_error("abs overflow for i16");
+            throw NQumir::TError("abs overflow for i16");
         }
         return value;
     }
@@ -874,7 +874,7 @@ int32_t qdb_abs_i16(int32_t value) {
 int32_t qdb_abs_i32(int32_t value) {
     if (value == std::numeric_limits<int32_t>::min()) {
         if (!NQdb::DeferRowError()) {
-            throw std::overflow_error("abs overflow for i32");
+            throw NQumir::TError("abs overflow for i32");
         }
         return value;
     }
@@ -884,7 +884,7 @@ int32_t qdb_abs_i32(int32_t value) {
 int64_t qdb_abs_i64(int64_t value) {
     if (value == std::numeric_limits<int64_t>::min()) {
         if (!NQdb::DeferRowError()) {
-            throw std::overflow_error("abs overflow for i64");
+            throw NQumir::TError("abs overflow for i64");
         }
         return value;
     }
@@ -897,7 +897,7 @@ double qdb_fabs(double value) {
 
 int64_t qdb_decimal64_overflow(int64_t precision) {
     if (!NQdb::DeferRowError()) {
-        throw std::overflow_error("value does not fit DECIMAL precision " + std::to_string(precision));
+        throw NQumir::TError("value does not fit DECIMAL precision " + std::to_string(precision));
     }
     return 0;
 }
@@ -926,7 +926,7 @@ qdb_bin_int qdb_decimal_sub(qdb_bin_int left, qdb_bin_int right) {
 
 qdb_bin_int qdb_decimal_neg(qdb_bin_int value) {
     if (IsI128Min(value)) {
-        throw std::overflow_error("decimal negation overflow");
+        throw NQumir::TError("decimal negation overflow");
     }
     return FromI128(-ToI128(value));
 }

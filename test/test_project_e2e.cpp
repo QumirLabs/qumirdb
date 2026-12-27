@@ -954,15 +954,15 @@ TEST(RuntimeAbs, IntegerMinThrows) {
     EXPECT_EQ(qdb_abs_i64(-7), 7);
     EXPECT_THROW(
         qdb_abs_i32(std::numeric_limits<int32_t>::min()),
-        std::overflow_error);
+        NQumir::TError);
     EXPECT_THROW(
         qdb_abs_i64(std::numeric_limits<int64_t>::min()),
-        std::overflow_error);
+        NQumir::TError);
 }
 
 TEST(RuntimeAbs, DecimalMinThrows) {
     qdb_bin_int minValue{.Lo = 0, .Hi = uint64_t{1} << 63};
-    EXPECT_THROW(qdb_decimal_neg(minValue), std::overflow_error);
+    EXPECT_THROW(qdb_decimal_neg(minValue), NQumir::TError);
 }
 
 TEST(FilterE2E, DecimalOutlierPredicateCombinesWithIntegerConjuncts) {

@@ -71,7 +71,8 @@ public:
         TRunningGuard running(*instance);
         auto result = instance->Interpreter.Invoke(function, std::move(args));
         if (!result) {
-            throw std::runtime_error("VM kernel call failed: " + result.error().ToString());
+            // A row error reaches the caller as the other backends report it.
+            throw result.error();
         }
         return *result;
     }
