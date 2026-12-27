@@ -585,6 +585,9 @@ private:
     }
 
     NQumir::TIntrusivePtr<TNumberExpr> ConstNumber(const TExprPtr& expr) {
+        if (auto number = TMaybeNode<TNumberExpr>(expr)) {
+            return NQumir::TIntrusivePtr<TNumberExpr>(number.Cast());
+        }
         if (!IsConstExpr(expr)) {
             return nullptr;
         }
