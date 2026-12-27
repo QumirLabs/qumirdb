@@ -6,6 +6,7 @@
 #include <qdb/exec/planner_helpers.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/io/io.h>
+#include <qdb/io/row_layouts.h>
 #include <qdb/kernel/abi.h>
 #include <qdb/plan/build.h>
 #include <qdb/plan/internal_names.h>
@@ -194,10 +195,13 @@ public:
         AllColumns_.reserve(fields.size());
         for (auto& [name, type] : fields) {
             Names_.push_back(std::move(name));
-            AllColumns_.push_back({
-                .Name = Names_.back(),
-                .Type = std::move(type),
-            });
+            NQdb::TColumnSchema column{.Name = Names_.back(), .Type = std::move(type)};
+            // As in a Parquet file: only a query that reads a column of a type like STRUCT is refused.
+            if (!NQdb::ValueTypeOf(column.Type)) {
+                column.UnsupportedType = NQdb::SqlTypeName(column.Type);
+                column.Type = nullptr;
+            }
+            AllColumns_.push_back(std::move(column));
         }
     }
 
