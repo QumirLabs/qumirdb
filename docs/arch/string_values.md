@@ -53,11 +53,11 @@ ordering, Parquet offsets, and CSV output all operate on UTF-8 bytes.
 
 ## Dictionary-encoded columns
 
-A string column whose Parquet chunks are all dictionary-encoded is read as
-`DictString`, a code and a pointer to the column's dictionary, by default
-(`scan:dictionary_strings`). Filters, projections and aggregates work on the
-codes. A stage before the first other reader decodes them into the
-representation above.
+By default (`scan:dictionary_strings`) a string column is read as `DictString`,
+a code and a pointer to the column's dictionary, but only when every scanned
+chunk is dictionary-encoded. Filters, projections and aggregates work on the
+codes. A dict-decode stage in front of the first stage that is not a filter,
+projection or aggregate decodes them into the representation above.
 
 ## Column materialization
 

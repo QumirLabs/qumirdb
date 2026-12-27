@@ -41,8 +41,8 @@ Compiling the kernels together preserves the graph's data dependencies and task
 state. Every stage of the plan is one kernel behind a fixed ABI: `create`
 builds the stage's state and `execute` takes at most one input batch and fills
 at most one output batch, so the scheduler never looks into a stage
-(`qdb/kernel/abi.h`, [dispatch](arch/dispatch.md)). The [architecture docs](arch/README.md) describe
-the passes in order.
+(`qdb/kernel/abi.h`, [dispatch](arch/dispatch.md)). The
+[architecture docs](arch/README.md) describe the passes in order.
 
 ## Compilation targets
 
