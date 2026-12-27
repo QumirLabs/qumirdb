@@ -45,6 +45,8 @@
     "error_column_slide.sql": {"expect_error": true},
     "error_negative_offset.sql": {"expect_error": true},
     "error_slide_overflow.sql": {"expect_error": true},
-    "error_slide_operator.sql": {"expect_error": true}
+    "error_slide_operator.sql": {"expect_error": true},
+    "error_window_end_timestamp.sql": {"expect_error": true},
+    "error_window_end_integer.sql": {"expect_error": true}
   }
 }
