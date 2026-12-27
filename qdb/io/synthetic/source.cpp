@@ -54,8 +54,7 @@ void Generate(const TSyntheticSpec& spec, size_t position, uint64_t partition, i
     const auto& column = spec.Columns[position];
     const uint64_t seed = SplitMix64(SplitMix64(spec.Seed, partition), position);
     switch (column.Kind) {
-        case TSyntheticColumn::EKind::Timestamp:
-        case TSyntheticColumn::EKind::Micros:
+        case TSyntheticColumn::EKind::Time:
             for (int64_t row = 0; row < rows; ++row) {
                 values[row] = static_cast<uint64_t>(spec.Time(first + row));
             }
@@ -74,9 +73,8 @@ void Generate(const TSyntheticSpec& spec, size_t position, uint64_t partition, i
 
 NQumir::NAst::TTypePtr ColumnType(NQumir::NAst::TTypeFactory& types, TSyntheticColumn::EKind kind) {
     switch (kind) {
-        case TSyntheticColumn::EKind::Timestamp:
+        case TSyntheticColumn::EKind::Time:
             return MakeTimestampType(types);
-        case TSyntheticColumn::EKind::Micros:
         case TSyntheticColumn::EKind::Partition:
         case TSyntheticColumn::EKind::Integer:
             return types.MakeInteger(NQumir::NAst::TIntegerType::I64);

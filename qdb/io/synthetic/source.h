@@ -16,9 +16,8 @@ namespace NQdb {
 // [Min, Max].
 struct TSyntheticColumn {
     enum class EKind {
-        // The event time, as a TIMESTAMP or as an i64 of microseconds.
-        Timestamp,
-        Micros,
+        // The event time, a TIMESTAMP.
+        Time,
         // The index of the row's partition, an i64.
         Partition,
         // An i64.

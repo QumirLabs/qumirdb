@@ -24,9 +24,9 @@ const NUtils::TConfigSchema& FileSchema() {
             .Int("partitions", 1, "the partitions, each a stream of its own", 1, 1024)
             // Bounded so that row * 10^6 never overflows.
             .Int("rows", 0, "the rows of each partition", 0, std::numeric_limits<int64_t>::max() / 1'000'000)
-            .String("start", "", "the event time of the first row: a timestamp, or microseconds for an i64 time")
+            .String("start", "1970-01-01T00:00:00Z", "the event time of the first row, a timestamp")
             .Int("rate", 1, "the rows of each partition per virtual second", 1)
-            .String("time", "", "the time column: <name> timestamp, or <name> i64 of microseconds")
+            .String("time", "", "the name of the time column, a TIMESTAMP")
             .String("columns", "",
                 "the other columns, comma-separated: <name> partition, or <name> i64 <min> <max>");
         return result;
@@ -56,19 +56,6 @@ std::optional<T> ParseInteger(std::string_view text) {
     return value;
 }
 
-std::expected<TSyntheticColumn, std::string> ParseTime(std::string_view text) {
-    const auto words = Words(text);
-    if (words.size() != 2 || (words[1] != "timestamp" && words[1] != "i64")) {
-        return std::unexpected("expected '<name> timestamp' or '<name> i64'");
-    }
-    return TSyntheticColumn{
-        .Name = std::string(words[0]),
-        .Kind = words[1] == "timestamp"
-            ? TSyntheticColumn::EKind::Timestamp
-            : TSyntheticColumn::EKind::Micros,
-    };
-}
-
 std::expected<TSyntheticColumn, std::string> ParseColumn(std::string_view text) {
     const auto words = Words(text);
     if (words.size() == 2 && words[1] == "partition") {
@@ -91,25 +78,6 @@ std::expected<TSyntheticColumn, std::string> ParseColumn(std::string_view text) 
         .Min = *min,
         .Max = *max,
     };
-}
-
-// Empty is 0, the epoch.
-std::expected<int64_t, std::string> ParseStart(std::string_view text, TSyntheticColumn::EKind time) {
-    if (text.empty()) {
-        return 0;
-    }
-    if (time == TSyntheticColumn::EKind::Micros) {
-        if (const auto micros = ParseInteger<int64_t>(text)) {
-            return *micros;
-        }
-        return std::unexpected("expected an integer of microseconds");
-    }
-    int64_t micros = 0;
-    const qdb_string_view view{reinterpret_cast<const uint8_t*>(text.data()), static_cast<int64_t>(text.size())};
-    if (const int32_t status = qdb_try_parse_timestamp(view, &micros); status != 0) {
-        return std::unexpected(TimestampInputError(status, text));
-    }
-    return micros;
 }
 
 } // namespace
@@ -138,23 +106,24 @@ std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> TSynthetic
         return invalid("seed", seedText,
             std::format("expected an integer in 0..{}", std::numeric_limits<uint64_t>::max()));
     }
-    const auto& timeText = config.GetString("synthetic", "time");
-    const auto time = ParseTime(timeText);
-    if (!time) {
-        return invalid("time", timeText, time.error());
+    const auto& time = config.GetString("synthetic", "time");
+    if (Words(time).size() != 1) {
+        return invalid("time", time, "expected the name of the time column");
     }
     const auto& startText = config.GetString("synthetic", "start");
-    const auto start = ParseStart(startText, time->Kind);
-    if (!start) {
-        return invalid("start", startText, start.error());
+    int64_t start = 0;
+    const qdb_string_view view{
+        reinterpret_cast<const uint8_t*>(startText.data()), static_cast<int64_t>(startText.size())};
+    if (const int32_t status = qdb_try_parse_timestamp(view, &start); status != 0) {
+        return invalid("start", startText, TimestampInputError(status, startText));
     }
     auto spec = std::make_shared<TSyntheticSpec>(TSyntheticSpec{
         .Seed = *seed,
         .Partitions = config.GetInt("synthetic", "partitions"),
         .Rows = config.GetInt("synthetic", "rows"),
-        .Start = *start,
+        .Start = start,
         .Rate = config.GetInt("synthetic", "rate"),
-        .Columns = {*time},
+        .Columns = {TSyntheticColumn{.Name = time, .Kind = TSyntheticColumn::EKind::Time}},
     });
     if (const auto& columns = config.GetString("synthetic", "columns"); !columns.empty()) {
         for (const auto item : std::views::split(std::string_view(columns), ',')) {
