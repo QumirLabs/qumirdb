@@ -1,6 +1,7 @@
 #pragma once
 #include <coroio/actors/actor.hpp>
 #include <qdb/exec/runtime_filter.h>
+#include <qdb/io/lateness.h>
 #include <qdb/io/rowset.h>
 #include <qdb/io/rowset_ops.h>
 #include <qdb/scheduler/graph.h>
@@ -17,6 +18,7 @@
 
 namespace NQdb {
 namespace NScheduler {
+class TKernelTask;
 class TSourceTask;
 }
 
@@ -156,9 +158,10 @@ using TStreamItem = std::variant<TDataChunk, TWatermarkMessage>;
 struct TFinish {
     static constexpr NNet::NActors::TMessageId MessageId = 201;
     uint64_t DstTaskId = 0;
-    // The late rows the sender's scans dropped and those of the finishes it got, which no finish of
-    // its own carried before: the result's finish brings the query actor all of them.
-    uint64_t LateRows = 0;
+    // The late rows the sender's scans dropped and the late window rows its windowed aggregates
+    // dropped, and those of the finishes it got, which no finish of its own carried before: the
+    // result's finish brings the query actor all of them.
+    TLateCounts Late;
 };
 
 // The consumer's source task has taken every chunk up to LastApplied; SinkId
@@ -262,8 +265,9 @@ struct TExecuteQuery {
 // Parsing and the wait for the compute actors are in no phase.
 struct TQueryTiming {
     uint64_t Rows = 0;
-    // The late rows the stream scans dropped (wiki Stream-correctness-plan).
-    uint64_t LateRows = 0;
+    // The late rows the stream scans dropped and the late window rows the windowed aggregates
+    // dropped (wiki Stream-correctness-plan).
+    TLateCounts Late;
     double Planning = 0;
     double KernelBuild = 0;
     double JitLLVM = 0;
@@ -278,7 +282,7 @@ struct TExecuteQueryResponse {
     std::expected<std::string, NQumir::TError> Response;
     // The error is a lack of compute nodes, not a bad query: the client may retry.
     bool Unavailable = false;
-    // Set for an executed query only; Rows, LateRows and Execute are final in the last part.
+    // Set for an executed query only; Rows, Late and Execute are final in the last part.
     std::optional<TQueryTiming> Timing;
     // More parts follow: the client asks for the next one with TFetchQueryResult, and
     // confirms this one with TDataConfirm of Seq once written, which lets the rows flow.
@@ -323,6 +327,8 @@ struct TGraphBuilt {
     };
     // Their sources may wait for rows from outside: the actor binds their wakes.
     std::vector<TScan> Scans;
+    // They drop the late rows of closed windows (TKernelTask::LateWindowRows).
+    std::vector<const NScheduler::TKernelTask*> WindowedAggregates;
     std::string Error;
 };
 

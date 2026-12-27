@@ -19,6 +19,7 @@
 
 #include "schema.h"
 #include "io_fwd.h"
+#include "lateness.h"
 
 namespace NQdb {
 
@@ -73,6 +74,12 @@ struct ITable {
     // A stream may never end, so a plan over it must not wait for its end.
     virtual bool IsStream() const {
         return false;
+    }
+
+    // The lateness of a stream's time column. Its `late` rules every late row of the table: at
+    // the scan and at a windowed aggregate over it (wiki Stream-correctness-plan, stage 3).
+    virtual TLateness Lateness() const {
+        return {};
     }
 
     // Gets what PruneRowGroups needs from outside the process without blocking. Only qdbd calls

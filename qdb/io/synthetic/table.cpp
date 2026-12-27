@@ -189,6 +189,10 @@ bool TSyntheticTable::IsStream() const {
     return true;
 }
 
+TLateness TSyntheticTable::Lateness() const {
+    return Spec_->Lateness;
+}
+
 std::vector<NScheduler::TScanRowGroup> TSyntheticTable::PruneRowGroups(
     NQumir::NAst::TTypeFactory&,
     const NQumir::NAst::TExprPtr&,

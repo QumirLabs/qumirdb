@@ -254,8 +254,12 @@ int ExecutePlan(
     std::cerr << "Returned " << counting.Rows() << " rows in "
               << std::chrono::duration<double>(elapsed).count() << " seconds\n";
     // A query without a late row says nothing of them: a Parquet one has none.
-    if (const auto late = NQdb::NScheduler::LateRows(lowered); late > 0) {
-        std::cerr << "Dropped " << late << " late rows\n";
+    const auto late = NQdb::NScheduler::LateRows(lowered);
+    if (late.Rows > 0) {
+        std::cerr << "Dropped " << late.Rows << " late rows\n";
+    }
+    if (late.WindowRows > 0) {
+        std::cerr << "Dropped " << late.WindowRows << " late window rows at the windowed aggregate\n";
     }
     return 0;
 }

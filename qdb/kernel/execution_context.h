@@ -82,9 +82,10 @@ struct TExecutionContext {
     // The running task's counters when the query is instrumented, set by
     // TTaskExecutionGuard: the kernel's qdb_observe_* calls report to them.
     TOperatorInstrumentation* Instrumentation = nullptr;
-    // Set by TKeptInputsScope for a driver's kernel calls: qdb_kernel_keep
-    // registers there.
+    // Set by TKernelTaskScope for a driver's kernel calls: qdb_kernel_keep
+    // registers there, and qdb_kernel_late_window_rows counts there.
     TKeptInputs* KeptInputs = nullptr;
+    std::atomic<uint64_t>* LateWindowRows = nullptr;
 
     int64_t Invoke(
         const std::shared_ptr<TVmProgram>& program,
@@ -121,19 +122,20 @@ private:
     TOperatorInstrumentation* PreviousInstrumentation_;
 };
 
-// Pins a driver's kept inputs for the kernel calls in its scope, on a context
-// of its own outside a scheduler.
-class TKeptInputsScope {
+// Pins a driver's kept inputs and its count of late window rows for the kernel calls
+// in its scope, on a context of its own outside a scheduler.
+class TKernelTaskScope {
 public:
-    explicit TKeptInputsScope(TKeptInputs& inputs) noexcept;
-    ~TKeptInputsScope();
-    TKeptInputsScope(const TKeptInputsScope&) = delete;
-    TKeptInputsScope& operator=(const TKeptInputsScope&) = delete;
+    TKernelTaskScope(TKeptInputs& inputs, std::atomic<uint64_t>& lateWindowRows) noexcept;
+    ~TKernelTaskScope();
+    TKernelTaskScope(const TKernelTaskScope&) = delete;
+    TKernelTaskScope& operator=(const TKernelTaskScope&) = delete;
 
 private:
     TExecutionContext Context_;
     TExecutionContext* Previous_;
     TKeptInputs* PreviousInputs_;
+    std::atomic<uint64_t>* PreviousLateWindowRows_;
 };
 
 // Standalone processor calls have no scheduler. They use their own heap,

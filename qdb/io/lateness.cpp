@@ -13,8 +13,8 @@ NUtils::TConfigSchema& AddLatenessKeys(NUtils::TConfigSchema& schema)
         .Int("lateness", 0,
             "the disorder bound of the time column, in its units (microseconds for a TIMESTAMP, days for a DATE)")
         .Enum("late", {"drop", "fail"}, "fail",
-            "what a row below the watermark of its partition does: drop counts it, fail fails the query; "
-            "unset, drop when lateness > 0");
+            "what a late row does, at the scan or at a windowed aggregate: drop drops and counts it, fail "
+            "fails the query; unset, drop when lateness > 0");
 }
 
 TLateness LatenessOf(const NUtils::TConfig& config, std::string_view section)

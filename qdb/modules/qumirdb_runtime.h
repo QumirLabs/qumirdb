@@ -60,6 +60,9 @@ void qdb_free(void* ptr);
 NQdb::TRowSet* qdb_kernel_keep(NQdb::TRowSet* input);
 void qdb_kernel_release(NQdb::TRowSet* kept);
 void qdb_kernel_forget(NQdb::TRowSet* kept);
+// The late window rows of the running kernel task, by the stream's `late`: counted with drop
+// (TKernelTask::LateWindowRows), a query error with fail.
+void qdb_kernel_late_window_rows(int64_t rows, int64_t drop);
 
 // The running task's operator instrumentation (exec/instrumentation/operator.h);
 // no-ops when the query is not instrumented.

@@ -1362,6 +1362,7 @@ public:
             sink.Window = TAggregateWindow{
                 .Column = start - input.Fields.begin(),
                 .Width = NKernel::FixedValueWidth(start->second),
+                .Late = WindowEventTime(aggregate).Scan->GetTable()->Lateness().Late,
             };
             sink.Estimate = {};
         }
@@ -2873,6 +2874,15 @@ private:
             outConn, outLaneOffset);
     }
 
+    // The event time of an aggregate over HOP over a stream; the plan checked that it traces.
+    static TEventTime WindowEventTime(const TAggregateOperator& aggregate) {
+        auto traced = TraceEventTime(StreamHop(aggregate.Input()));
+        if (!traced) {
+            throw std::logic_error(std::string("scheduler lowering: ") + traced.error().what());
+        }
+        return *std::move(traced);
+    }
+
     // An aggregate reads codes on a one-to-one input; it hashes its keys.
     static TCodeUse AggregateInputCodes(const TAggregateOperator& aggregate) {
         return {
@@ -2890,11 +2900,8 @@ private:
         // the event time of the stream's scan; no partial phase, whose groups would wait for the end.
         const bool windowed = Windowing(aggregate.Input()) == EWindowing::WindowedStream;
         if (windowed) {
-            auto traced = TraceEventTime(StreamHop(aggregate.Input()));
-            if (!traced) {
-                throw std::logic_error(std::string("scheduler lowering: ") + traced.error().what());
-            }
-            EventTimeColumns_.emplace(traced->Scan, std::move(traced->Column));
+            auto traced = WindowEventTime(aggregate);
+            EventTimeColumns_.emplace(traced.Scan, std::move(traced.Column));
         }
         const size_t childLanes = OutputLanes(aggregate.Input());
         // Non-parallel input: single aggregate, nothing to parallelize.
@@ -4913,17 +4920,24 @@ std::expected<void, NQumir::TError> RunPlanIntoSink(
     return {};
 }
 
-uint64_t LateRows(const TLoweredPlan& lowered)
+TLateCounts LateRows(const TLoweredPlan& lowered)
 {
-    uint64_t rows = 0;
+    TLateCounts late;
     for (size_t i = 0; i < lowered.NodeSpecs.size(); ++i) {
         const auto& record = lowered.NodeSpecs[i];
-        const auto* scan = record ? std::get_if<TParquetScanNode>(&record->Body) : nullptr;
+        if (!record) {
+            continue;
+        }
+        auto& node = *lowered.Graph->Nodes()[i];
+        const auto* scan = std::get_if<TParquetScanNode>(&record->Body);
         if (scan && scan->EventTimeColumn) {
-            rows += ScanTask(*scan, *lowered.Graph->Nodes()[i]).LateRows();
+            late.Rows += ScanTask(*scan, node).LateRows();
+        }
+        if (const auto* aggregate = WindowedAggregateTask(*record, node)) {
+            late.WindowRows += aggregate->LateWindowRows();
         }
     }
-    return rows;
+    return late;
 }
 
 } // namespace NScheduler

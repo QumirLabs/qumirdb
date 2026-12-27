@@ -302,7 +302,9 @@ constexpr const char* CacheSchemaVersion = "v1";
 // hop_compact becomes hop_sort, which also sorts a batch out of time order; hop.oz gains hop_scan_rows.
 // The windowed aggregate's late row is no longer a broken invariant: its error names an idle partition.
 // radix_sort_indices loses its key_bits and desc parameters.
-constexpr const char* KernelLibVersion = "120";
+// The windowed aggregate takes the stream's `late` as word 2 and drops the rows of a closed window;
+// qumirdb.oz gains qdb_kernel_late_window_rows, which counts them with drop and raises a query error with fail.
+constexpr const char* KernelLibVersion = "121";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

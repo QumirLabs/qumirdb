@@ -284,6 +284,11 @@
   (fun qdb_kernel_release ((var kept <ptr TRowSet>)) -> void (attrs extern) (block))
   (fun qdb_kernel_forget ((var kept <ptr TRowSet>)) -> void (attrs extern) (block))
 
+  ;; The late window rows of the running task's kernel, rows of windows that closed before they came,
+  ;; by the `late` of their stream: with drop (1) the task counts them (TKernelTask::LateWindowRows),
+  ;; with fail (0) they fail the query, a query error.
+  (fun qdb_kernel_late_window_rows ((var rows i64) (var drop i64)) -> void (attrs extern) (block))
+
   ;; The running task's operator instrumentation (EXPLAIN ANALYZE); no-ops when
   ;; the query is not instrumented. `side` numbers the operator's hash tables,
   ;; `input` its input ports; join is 1 for a join table.

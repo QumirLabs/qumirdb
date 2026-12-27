@@ -30,6 +30,7 @@ namespace NScheduler {
 
 class TCteConsumerState;
 class TCteSpool;
+class TKernelTask;
 class TScanMorselQueue;
 class TSourceTask;
 
@@ -886,6 +887,10 @@ void BindScanRuntimeFilters(const TParquetScanNode& node, const TNodeTaskContext
 // The scan task MakeNodeTask built for `node`, held by `task`: the task itself, or the one
 // the kernel task of its fused pipeline owns.
 TSourceTask& ScanTask(const TParquetScanNode& node, TTaskNode& task);
+
+// The kernel task MakeNodeTask built for `node`, held by `task`, when its pipeline ends in a windowed
+// aggregate, which drops the late rows of closed windows (TKernelTask::LateWindowRows); null otherwise.
+const TKernelTask* WindowedAggregateTask(const TNodeSpec& node, const TTaskNode& task);
 
 // Binds probe `index` of the scan task MakeNodeTask built for `node`, held by `task`.
 void BindScanProbe(

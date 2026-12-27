@@ -1349,6 +1349,10 @@ function createQdbEnv(getMemory, holder) {
     qdb_kernel_forget: () => {
       throw new Error('qdb_kernel_forget: the browser has no dictionary codes');
     },
+    // Only a windowed aggregate over a stream drops late rows, and the browser reads no streams.
+    qdb_kernel_late_window_rows: () => {
+      throw new Error('qdb_kernel_late_window_rows: the browser has no streams');
+    },
     qdb_observe_hash: (table, side, join, buffers, count) => holder.task?.instrumentation?.hash(
       Number(table), Number(side), Number(join) !== 0, Number(buffers), Number(count)),
     qdb_observe_hash_released: (side) =>

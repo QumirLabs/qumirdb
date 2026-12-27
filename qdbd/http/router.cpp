@@ -132,7 +132,8 @@ struct TRouter final : public IRouter {
             response.SetHeader("X-Qdb-KernelBuild-Seconds", std::to_string(part.Timing->KernelBuild));
             response.SetHeader("X-Qdb-JitLLVM-Seconds", std::to_string(part.Timing->JitLLVM));
             if (chunked) {
-                response.SetHeader("Trailer", "X-Qdb-Rows, X-Qdb-Execute-Seconds, X-Qdb-Late-Rows");
+                response.SetHeader(
+                    "Trailer", "X-Qdb-Rows, X-Qdb-Execute-Seconds, X-Qdb-Late-Rows, X-Qdb-Late-Window-Rows");
             }
         }
         bool clientReads = true;
@@ -162,7 +163,8 @@ struct TRouter final : public IRouter {
             if (part.Timing) {
                 trailers["X-Qdb-Rows"] = std::to_string(part.Timing->Rows);
                 trailers["X-Qdb-Execute-Seconds"] = std::to_string(part.Timing->Execute);
-                trailers["X-Qdb-Late-Rows"] = std::to_string(part.Timing->LateRows);
+                trailers["X-Qdb-Late-Rows"] = std::to_string(part.Timing->Late.Rows);
+                trailers["X-Qdb-Late-Window-Rows"] = std::to_string(part.Timing->Late.WindowRows);
             }
             co_await response.WriteLastChunk(trailers);
         }

@@ -89,6 +89,7 @@ struct TMockSource : ISource, ITable {
     size_t Index = 0;
     std::string Path_ = NextMockTablePath();
     bool Stream = false;
+    TLateness Lateness_;
     // TrackEventTime: an i64 column, whose last non-NULL time is W; the order is not checked.
     std::optional<size_t> EventTime;
     uint64_t LastTime = 0;
@@ -147,6 +148,10 @@ struct TMockSource : ISource, ITable {
 
     bool IsStream() const override {
         return Stream;
+    }
+
+    TLateness Lateness() const override {
+        return Lateness_;
     }
 
     bool Next(TRowSet& rowSet) override {

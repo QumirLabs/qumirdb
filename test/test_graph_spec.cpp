@@ -475,7 +475,7 @@ TEST(GraphSpec, PartialWindowedAndGroupingSetsAggregateRecordsRoundTrip)
         .In = {0, 2},
         .Out = {1, 2},
         .Kernel = 6,
-        .Plan = {.WindowRows = 1024, .Sink = TPipelineSink{.Window = TAggregateWindow{.Column = 4, .Width = 2}}},
+        .Plan = {.WindowRows = 1024, .Sink = TPipelineSink{.Window = TAggregateWindow{.Column = 4, .Width = 2, .Late = ELateRows::Drop}}},
     }));
     spec.Nodes.push_back(Node("aggregate", "aggregate", TGroupingSetsAggregateNode{
         .In = {1, 0},
@@ -525,6 +525,7 @@ TEST(GraphSpec, PartialWindowedAndGroupingSetsAggregateRecordsRoundTrip)
     ASSERT_TRUE(windowed->Window);
     EXPECT_EQ(windowed->Window->Column, 4);
     EXPECT_EQ(windowed->Window->Width, 2);
+    EXPECT_EQ(windowed->Window->Late, ELateRows::Drop);
 
     const auto& sets = std::get<TGroupingSetsAggregateNode>(back.Nodes[3].Body);
     EXPECT_EQ(sets.Out.Connection, 2u);

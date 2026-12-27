@@ -77,9 +77,12 @@ TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableRes
         built.Graph = NScheduler::MaterializeGraph(spec, nullptr, std::move(slots), nullptr, tableResolver);
         // Node i is the task of spec node i.
         for (size_t i = 0; i < spec.Nodes.size(); ++i) {
+            auto& node = *built.Graph->Nodes()[i];
             if (const auto* scan = std::get_if<NScheduler::TParquetScanNode>(&spec.Nodes[i].Body)) {
-                auto& node = *built.Graph->Nodes()[i];
                 built.Scans.push_back({.Node = &node, .Task = &NScheduler::ScanTask(*scan, node)});
+            }
+            if (const auto* aggregate = NScheduler::WindowedAggregateTask(spec.Nodes[i], node)) {
+                built.WindowedAggregates.push_back(aggregate);
             }
         }
         if (auto sealed = built.Graph->Seal(); sealed) {
@@ -372,6 +375,7 @@ struct TComputeActor : public IBehaviorActor {
                 }
             }
         }
+        WindowedAggregates = built.WindowedAggregates;
         // Every scan gets the wake; a source that never waits ignores it.
         Scans = built.Scans;
         for (size_t scan = 0; scan < Scans.size(); ++scan) {
@@ -450,20 +454,25 @@ struct TComputeActor : public IBehaviorActor {
             SendError(ctx, "dropped finish for unknown task " + std::to_string(finish.DstTaskId));
             return;
         }
-        LateRowsGot += finish.LateRows;
+        LateGot += finish.Late;
         auto& [state, node] = it->second;
         state->Finish();
         Scheduler->Schedule(node);
     }
 
-    // The late rows of its scans and of the finishes it got that no finish of its own has carried yet.
-    // A sink finishes after the scans and remote sources it reads, so the last one carries the rest.
-    uint64_t TakeLateRows() {
-        uint64_t total = LateRowsGot;
+    // The late rows of its scans, the late window rows of its windowed aggregates, and those of the
+    // finishes it got, that no finish of its own has carried yet. A sink finishes after the tasks and
+    // remote sources it reads, so the last one carries the rest.
+    TLateCounts TakeLate() {
+        TLateCounts total = LateGot;
         for (const auto& scan : Scans) {
-            total += scan.Task->LateRows();
+            total.Rows += scan.Task->LateRows();
         }
-        return total - std::exchange(LateRowsSent, total);
+        for (const auto* aggregate : WindowedAggregates) {
+            total.WindowRows += aggregate->LateWindowRows();
+        }
+        const auto sent = std::exchange(LateSent, total);
+        return {.Rows = total.Rows - sent.Rows, .WindowRows = total.WindowRows - sent.WindowRows};
     }
 
     void OnFilterPartial(TFilterPartial&& message, TActorContext::TPtr& ctx) {
@@ -533,8 +542,8 @@ struct TComputeActor : public IBehaviorActor {
             sinkTask.BindCode(std::move(code), state, [this, node] {
                 SchedulerChannel->Notify(node);
             });
-            state->TakeLateRows = [this] {
-                return TakeLateRows();
+            state->TakeLate = [this] {
+                return TakeLate();
             };
             SinkStates.emplace(endpoint.Id, std::tuple{std::move(state), node});
         } else {
@@ -543,8 +552,8 @@ struct TComputeActor : public IBehaviorActor {
             auto [code, state] = NScheduler::MakeRemoteSink(endpoint.Id, endpoint.PeerActor,
                 endpoint.PeerTaskId, layouts, *ActorChannel, Limits, endpoint.PeerActor != QueryActorId);
             sinkTask.BindCode(std::move(code), state);
-            state->TakeLateRows = [this] {
-                return TakeLateRows();
+            state->TakeLate = [this] {
+                return TakeLate();
             };
             SinkStates.emplace(endpoint.Id, std::tuple{std::move(state), node});
         }
@@ -578,6 +587,7 @@ struct TComputeActor : public IBehaviorActor {
     std::unique_ptr<NScheduler::TTaskGraph> OwnedGraph;
     NScheduler::TSealedTaskGraph Graph;
     std::vector<TGraphBuilt::TScan> Scans;
+    std::vector<const NScheduler::TKernelTask*> WindowedAggregates;
     std::unique_ptr<NScheduler::TSchedulerChannel> SchedulerChannel;
     std::unique_ptr<NScheduler::TThreadedScheduler> Scheduler;
     TStates<NScheduler::TRemoteSourceState> SourceStates;
@@ -594,9 +604,9 @@ struct TComputeActor : public IBehaviorActor {
     std::vector<TFinish> EarlyFinishes;
     std::vector<TFilterPartial> EarlyFilterPartials;
     bool Failed = false;
-    // See TakeLateRows.
-    uint64_t LateRowsGot = 0;
-    uint64_t LateRowsSent = 0;
+    // See TakeLate.
+    TLateCounts LateGot;
+    TLateCounts LateSent;
     std::optional<NNet::NActors::TEvent> StatusEvent;
     // Sent since the last answer of a query actor on another node.
     size_t UnansweredStatuses = 0;

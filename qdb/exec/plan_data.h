@@ -1,5 +1,6 @@
 #pragma once
 
+#include <qdb/io/lateness.h>
 #include <qdb/io/rowset_ops.h>
 #include <qdb/io/value_type.h>
 #include <qdb/plan/ops/join_type.h>
@@ -337,26 +338,29 @@ inline std::vector<int64_t> PartialAggregateStageWords(
 
 // The window of a windowed final aggregate: the input column of its first key, which
 // holds the HOP window start, and the width of that column in bytes. A start is never
-// negative, so the kernel reads a signed column as unsigned.
+// negative, so the kernel reads a signed column as unsigned. Late is the `late` of the
+// stream that HOP's time comes from: what a row of a closed window does.
 struct TAggregateWindow {
     int64_t Column = 0;
     int64_t Width = 8;
+    ELateRows Late = ELateRows::Fail;
 
     void Fields(this auto& self, auto& v)
     {
         v(self.Column);
         v(self.Width);
+        v(self.Late);
     }
 };
 
-// The words of a windowed aggregate (kernel/state/aggregate.oz): its window, then
-// the words of the aggregate of a window.
+// The words of a windowed aggregate (kernel/state/aggregate.oz): its window, 1 when it
+// drops a late row, then the words of the aggregate of a window.
 inline std::vector<int64_t> WindowedAggregateStageWords(
     const TAggregateWindow& window,
     const TAggregateTablePlan& plan,
     const std::vector<int64_t>& stringBuffers)
 {
-    std::vector<int64_t> words{window.Column, window.Width};
+    std::vector<int64_t> words{window.Column, window.Width, window.Late == ELateRows::Drop ? 1 : 0};
     const auto aggregate = AggregateStageWords(plan, stringBuffers);
     words.insert(words.end(), aggregate.begin(), aggregate.end());
     return words;

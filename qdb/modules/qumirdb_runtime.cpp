@@ -242,6 +242,18 @@ void qdb_kernel_fail(const char* message) {
     throw std::logic_error(message);
 }
 
+void qdb_kernel_late_window_rows(int64_t rows, int64_t drop) {
+    if (!drop) {
+        throw NQumir::TError("windowed aggregate: a row of a closed window: a partition that was idle came back "
+            "below the watermark; late = fail of its table fails the query on a late row");
+    }
+    auto* context = NQdb::TryExecutionContext();
+    if (!context || !context->LateWindowRows) {
+        throw std::logic_error("qdb_kernel_late_window_rows outside a kernel task");
+    }
+    context->LateWindowRows->fetch_add(static_cast<uint64_t>(rows), std::memory_order_relaxed);
+}
+
 int64_t qdb_batch_windowed(const NQdb::TRowSet* batch) {
     return batch->Destroy == NQdb::DestroyBatchWindows ? 1 : 0;
 }
