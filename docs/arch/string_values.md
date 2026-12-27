@@ -51,6 +51,14 @@ also referenced by dense output storage.
 Lengths are byte lengths, not Unicode symbol counts. Hashing, equality,
 ordering, Parquet offsets, and CSV output all operate on UTF-8 bytes.
 
+## Dictionary-encoded columns
+
+A string column whose Parquet chunks are all dictionary-encoded is read as
+`DictString`, a code and a pointer to the column's dictionary, by default
+(`scan:dictionary_strings`). Filters, projections and aggregates work on the
+codes. A stage before the first other reader decodes them into the
+representation above.
+
 ## Column materialization
 
 One generated helper must materialize logical row values for both filter and

@@ -368,21 +368,25 @@ The remaining C++ coupling is mostly in task state and rowset lifetime helpers.
 ### Border for a distributed scheduler
 
 The task graph is the physical plan for worker placement. The browser exec plan
-hides route tasks, so it is not the worker placement plan. A distributed
-scheduler can use these steps:
+hides route tasks, so it is not the worker placement plan. `qdbd` places the
+graph on nodes in these steps:
 
-1. Put source, unary, and partial aggregate task groups on workers.
-2. Read the partition count from the destination lane count.
-3. Assign destination lanes to workers.
-4. Send `TRowSet` batches over a network connection with the same
-   push/fetch/finish rules.
-5. Run final aggregate task groups. Each partition has its own state.
+1. `TPartitioner` colors the task nodes, one color per compute actor.
+2. Each edge between two colors becomes a sink and a source task that carry
+   `TRowSet` batches over the network under the same push/fetch/finish rules.
+   A hash shuffle into one color goes through a relay. The partition count of
+   a shuffle still comes from its destination lane count.
+3. The Query actor serializes each color as a graph fragment and sends it with
+   the query's compiled kernels to its compute actor. Each partition of a
+   final aggregate has its own state.
+
+[Distributed placement](distributed_placement.md) describes how nodes and
+compute actors are chosen.
 
 `BuildAggregateCombineOperator` creates the final aggregate. This rule does not
-belong to a scheduler. The exec plan also has `Single`, `Partial`, and `Final`
-aggregate phases. A distributed scheduler still needs a wire format, flow
-control, error recovery, and a placement policy. It does not need to find the
-aggregate keys again or change a single aggregate after worker placement.
+belong to the partitioner. The exec plan also has `Single`, `Partial`, and
+`Final` aggregate phases. Placement does not find the aggregate keys again or
+change a single aggregate after the cut.
 
 Runtime join filters use a query-scoped id in the logical join. For a join with
 an emitted filter, `LowerPlanToGraph` builds it from each build lane before any
