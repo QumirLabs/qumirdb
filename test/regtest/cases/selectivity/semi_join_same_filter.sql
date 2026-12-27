@@ -1,0 +1,1 @@
+SELECT count(*) AS cnt FROM (SELECT c.id FROM customers AS c JOIN orders AS o ON o.customer = c.id WHERE c.city = 1 AND o.status = 1 INTERSECT SELECT c.id FROM customers AS c JOIN orders AS o ON o.customer = c.id WHERE c.city = 1 AND o.status = 2) AS q;

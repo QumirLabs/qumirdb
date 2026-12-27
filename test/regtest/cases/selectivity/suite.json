@@ -4,9 +4,11 @@
   "fixtures": {
     "numbers": {"json": "tables/numbers.json"},
     "skewed": {"json": "tables/skewed.json"},
-    "wide": {"json": "tables/wide.json"}
+    "wide": {"json": "tables/wide.json"},
+    "customers": {"json": "tables/customers.json"},
+    "orders": {"json": "tables/orders.json"}
   },
-  "tables": {"t": "numbers", "skewed": "skewed", "wide": "wide"},
+  "tables": {"t": "numbers", "skewed": "skewed", "wide": "wide", "customers": "customers", "orders": "orders"},
   "variants": ["single", "threaded", "js"],
   "cases": {
     "bound_date_interval.sql": {"order": "ordered"},
@@ -55,6 +57,13 @@
     "join_composite_key_filtered.sql": {"order": "ordered"},
     "outer_join_key.sql": {"order": "ordered"},
     "anti_join_key.sql": {"order": "ordered"},
+    "anti_join_filtered_left.sql": {"order": "ordered"},
+    "anti_join_filtered_right.sql": {"order": "ordered"},
+    "semi_join_filtered_both.sql": {"order": "ordered"},
+    "semi_join_same_filter.sql": {"order": "ordered"},
+    "semi_join_two_table_key.sql": {"order": "ordered"},
+    "anti_join_grouped_key.sql": {"order": "ordered"},
+    "anti_join_composite_key.sql": {"order": "ordered"},
     "group_one_table.sql": {"order": "ordered"},
     "group_filtered_table.sql": {"order": "ordered"},
     "group_filtered_column.sql": {"order": "ordered"},

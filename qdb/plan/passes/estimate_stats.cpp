@@ -1072,12 +1072,6 @@ TStatsPtr ComputeProjectStats(const NQumir::TIntrusivePtr<TProjectOperator>& pro
 // Fallback NDV for a join key column that has no statistics.
 constexpr double UnknownNdv = 100.0;
 
-struct TJoinCardinality {
-    double Rows = 0.0;
-    double NdvL = 1.0; // \prod ndv over left key columns, clamped to leftRows
-    double NdvR = 1.0;
-};
-
 // One side of an equi-join key pair.
 struct TJoinKeySide {
     double Ndv = UnknownNdv;
@@ -1091,10 +1085,22 @@ struct TJoinKeyStats {
     TJoinKeySide Right;
 };
 
+// How far down a column is followed: to the relation that produces it, be it an
+// aggregate or a CTE, or through these to the table.
+enum class EOrigin {
+    Relation,
+    Table,
+};
+
 // A column as the relation that produces it names it.
 struct TColumnOrigin {
-    const IOperator* Relation = nullptr;
+    TOperatorPtr Relation;
     std::string Column;
+    // The distinct values that filters on the column itself leave, followed only
+    // to a table.
+    double ValuesLeft = std::numeric_limits<double>::infinity();
+    // The rows that all filters on the way leave of the table, without the joins.
+    double RowsLeft = std::numeric_limits<double>::infinity();
 };
 
 // The relation one side of a multi-key join takes its key from, and its
@@ -1212,17 +1218,24 @@ TJoinKeyStats EstimateJoinKey(
     return key;
 }
 
+// Where the keys that filters leave lie, which per-column statistics do not say.
+enum class EFilteredKeys {
+    Contained, // among the keys of the other side, as far as these can hold them
+    Independent, // spread as the unfiltered keys
+};
+
 // Inner equi-join cardinality over the range both sides' keys span: rows =
 // sharedL*sharedR / max(domainL, domainR), where a side's domain is its key ndv
 // inside that range and its shared rows are the rows there. `referencedRows`
 // are the rows of the relation a composite key references, when every key
 // pair joins the same two relations. See "Join cardinality" in
 // docs/arch/optimizations.md.
-TJoinCardinality EstimateEquiJoin(
+double EstimateEquiJoin(
     double leftRows,
     double rightRows,
     const std::vector<TJoinKeyStats>& keys,
-    std::optional<double> referencedRows)
+    std::optional<double> referencedRows,
+    EFilteredKeys filteredKeys = EFilteredKeys::Contained)
 {
     double ndvL = 1.0;
     double ndvR = 1.0;
@@ -1252,8 +1265,10 @@ TJoinCardinality EstimateEquiJoin(
     // filtered input keeps fewer keys, which are taken to fit: a query filters
     // a dimension for the rows it joins, so a filter on the date dimension is
     // judged against the dates the fact references, not against all of them.
-    auto sharedRows = [](double rows, double ndv, double domain) {
-        const double distinct = std::min(ndv, rows);
+    auto sharedRows = [&](double rows, double ndv, double domain) {
+        const double distinct = filteredKeys == EFilteredKeys::Contained
+            ? std::min(ndv, rows)
+            : ndv;
         return distinct > domain
             ? rows * domain / distinct
             : rows;
@@ -1284,11 +1299,7 @@ TJoinCardinality EstimateEquiJoin(
             rows = std::max(rows, sharedRowsL * sharedRowsR / std::max(*referencedRows, 1.0));
         }
     }
-    // Returned distinct counts are clamped to input rows (distinct-in-input) for
-    // semi/anti fractions and output column stats.
-    ndvL = std::min(ndvL, leftRows);
-    ndvR = std::min(ndvR, rightRows);
-    return {rows, ndvL, ndvR};
+    return rows;
 }
 
 // The input column that an operator passes on as `column`, or null when it
@@ -1320,19 +1331,40 @@ const std::string* PassedColumn(const TOperatorPtr& op, const std::string& colum
 // The relation that produces `column` in the rows of `op`, the operator that
 // computes it, reached through the joins, filters and renaming projections
 // that pass it on, and the column's name there.
-TColumnOrigin ColumnOrigin(const TOperatorPtr& op, const std::string& column) {
-    if (auto maybeJoin = TMaybeOp<TJoinOperator>(op)) {
-        auto join = maybeJoin.Cast();
-        return ColumnOrigin(
-            FieldType(join->Left()->OutputColumns(), column) ? join->Left() : join->Right(),
-            column);
+TColumnOrigin ColumnOrigin(const TOperatorPtr& op, const std::string& column, EOrigin end = EOrigin::Relation) {
+    const bool toTable = end == EOrigin::Table;
+    const TOperatorPtr* input = nullptr;
+    const std::string* name = &column;
+    if (TMaybeOp<TJoinOperator>(op)) {
+        const auto inputs = op->Inputs();
+        input = &inputs[FieldType(inputs[0]->OutputColumns(), column) ? 0 : 1];
+    } else if (
+        TMaybeOp<TFilterOperator>(op) || TMaybeOp<TProjectOperator>(op) ||
+        (toTable && TMaybeOp<TAggregateOperator>(op)))
+    {
+        name = PassedColumn(op, column);
+        input = name
+            ? &op->Inputs().front()
+            : nullptr;
+    } else if (auto maybeRef = TMaybeOp<TCteRef>(op); maybeRef && toTable) {
+        input = &maybeRef.Cast()->Def()->Plan;
     }
-    if (TMaybeOp<TFilterOperator>(op) || TMaybeOp<TProjectOperator>(op)) {
-        if (const auto* passed = PassedColumn(op, column)) {
-            return ColumnOrigin(op->Inputs().front(), *passed);
-        }
+    auto origin = input
+        ? ColumnOrigin(*input, *name, end)
+        : TColumnOrigin{.Relation = op, .Column = column};
+    if (!toTable || !op->Stats_) {
+        return origin;
     }
-    return {op.Get(), column};
+    const double rows = static_cast<double>(op->Stats_->RowCount);
+    if (!input) {
+        origin.RowsLeft = rows;
+    } else if (TMaybeOp<TFilterOperator>(op)) {
+        origin.RowsLeft *= rows / std::max(1.0, static_cast<double>((*input)->Stats_->RowCount));
+    }
+    if (const auto stats = ColumnStatsOf(op, column); stats && stats->FilteredNdv) {
+        origin.ValuesLeft = std::min(origin.ValuesLeft, static_cast<double>(*stats->FilteredNdv));
+    }
+    return origin;
 }
 
 // The rows of a key's relation, before the filters and joins above it; 0
@@ -1381,7 +1413,8 @@ void CollectKeyEqualities(const TOperatorPtr& op, std::vector<const TJoinKey*>& 
 std::vector<TColumnOrigin> EquatedColumns(
     const TOperatorPtr& op,
     const std::string& column,
-    const std::vector<const TJoinKey*>& equalities)
+    const std::vector<const TJoinKey*>& equalities,
+    EOrigin end)
 {
     std::vector<std::string_view> members{column};
     for (size_t i = 0; i < members.size(); ++i) {
@@ -1397,7 +1430,7 @@ std::vector<TColumnOrigin> EquatedColumns(
     std::vector<TColumnOrigin> origins;
     origins.reserve(members.size());
     for (const auto member : members) {
-        origins.push_back(ColumnOrigin(op, std::string(member)));
+        origins.push_back(ColumnOrigin(op, std::string(member), end));
     }
     return origins;
 }
@@ -1412,16 +1445,17 @@ std::vector<TColumnOrigin> EquatedColumns(
 std::optional<TKeyRelation> KeyRelation(
     const TOperatorPtr& input,
     const std::vector<TJoinKey>& keys,
-    std::string TJoinKey::* side)
+    std::string TJoinKey::* side,
+    EOrigin end)
 {
     std::vector<const TJoinKey*> equalities;
     CollectKeyEqualities(input, equalities);
     std::vector<std::vector<TColumnOrigin>> classes;
     classes.reserve(keys.size());
     for (const auto& key : keys) {
-        classes.push_back(EquatedColumns(input, key.*side, equalities));
+        classes.push_back(EquatedColumns(input, key.*side, equalities, end));
     }
-    auto columnOf = [](const std::vector<TColumnOrigin>& origins, const IOperator* relation) {
+    auto columnOf = [](const std::vector<TColumnOrigin>& origins, const TOperatorPtr& relation) {
         auto it = std::ranges::find(origins, relation, &TColumnOrigin::Relation);
         return it == origins.end()
             ? nullptr
@@ -1429,7 +1463,7 @@ std::optional<TKeyRelation> KeyRelation(
     };
     std::optional<TKeyRelation> best;
     for (const auto& candidate : classes.front()) {
-        TKeyRelation relation{.Relation = candidate.Relation};
+        TKeyRelation relation{.Relation = candidate.Relation.Get()};
         for (const auto& origins : classes) {
             const auto* column = columnOf(origins, candidate.Relation);
             if (!column) {
@@ -1454,13 +1488,17 @@ std::optional<TKeyRelation> KeyRelation(
 std::optional<double> ReferencedRows(
     const TOperatorPtr& left,
     const TOperatorPtr& right,
-    const std::vector<TJoinKey>& keys)
+    const std::vector<TJoinKey>& keys,
+    EOrigin end = EOrigin::Relation)
 {
-    auto keyLeft = KeyRelation(left, keys, &TJoinKey::Left);
+    if (keys.size() < 2) {
+        return std::nullopt;
+    }
+    auto keyLeft = KeyRelation(left, keys, &TJoinKey::Left, end);
     if (!keyLeft) {
         return std::nullopt;
     }
-    auto keyRight = KeyRelation(right, keys, &TJoinKey::Right);
+    auto keyRight = KeyRelation(right, keys, &TJoinKey::Right, end);
     if (!keyRight) {
         return std::nullopt;
     }
@@ -1548,6 +1586,108 @@ double ResidualSelectivity(
     return std::min(selectivity, 1.0);
 }
 
+// The distinct keys in the rows of `op`. The filters and joins between `op` and
+// the relation of the key lose a key only with all of its rows (Yao 1977,
+// doi:10.1145/359461.359475).
+double DistinctKeys(const TOperatorPtr& op, const std::vector<std::string>& columns) {
+    const double keys = EstimateGroups(op, columns).Guessed;
+    TOperatorPtr relation;
+    std::vector<std::string> relationColumns;
+    for (const auto& column : columns) {
+        auto origin = ColumnOrigin(op, column);
+        if (relation && relation != origin.Relation) {
+            return keys;
+        }
+        relation = std::move(origin.Relation);
+        relationColumns.push_back(std::move(origin.Column));
+    }
+    if (!relation || !relation->Stats_) {
+        return keys;
+    }
+    const double rows = static_cast<double>(relation->Stats_->RowCount);
+    const double relationKeys = EstimateGroups(relation, relationColumns).Guessed;
+    const double kept = static_cast<double>(op->Stats_->RowCount) / rows;
+    return std::min(keys, relationKeys * MatchAccepted(kept, rows, relationKeys));
+}
+
+bool SameTable(const TOperatorPtr& left, const TOperatorPtr& right) {
+    const auto leftSource = TMaybeOp<TSourceOperator>(left);
+    const auto rightSource = TMaybeOp<TSourceOperator>(right);
+    return leftSource && rightSource && leftSource.Cast()->SourcePath() == rightSource.Cast()->SourcePath();
+}
+
+// The domain of a join key. The columns of one table are taken together: they
+// have at most as many combinations as it has rows, whatever their NDVs give.
+double KeyDomain(std::vector<TColumnOrigin> key) {
+    double domain = 1.0;
+    for (auto column = key.begin(); column != key.end();) {
+        const auto table = column->Relation;
+        const auto end = std::stable_partition(column, key.end(), [&](const TColumnOrigin& other) {
+            return other.Relation == table;
+        });
+        std::vector<std::string> columns;
+        for (; column != end; ++column) {
+            columns.push_back(column->Column);
+        }
+        domain *= EstimateGroups(table, columns).Guessed;
+    }
+    return domain;
+}
+
+// The share of the rows of one input whose key has a match in the other: the
+// inner join with the distinct keys of the other input. The domains are those of
+// the tables, since the filters and joins below do not make the keys they leave
+// more likely to match. See "Join cardinality" in docs/arch/optimizations.md.
+double MatchedShare(
+    const TOperatorPtr& left,
+    const TOperatorPtr& right,
+    const std::vector<TJoinKey>& keys,
+    bool keepsLeft,
+    EFilteredKeys filteredKeys)
+{
+    std::vector<TColumnOrigin> leftKey;
+    std::vector<TColumnOrigin> rightKey;
+    for (const auto& key : keys) {
+        leftKey.push_back(ColumnOrigin(left, key.Left, EOrigin::Table));
+        rightKey.push_back(ColumnOrigin(right, key.Right, EOrigin::Table));
+    }
+    double compositeDomain = ReferencedRows(left, right, keys, EOrigin::Table)
+        .value_or(std::max(KeyDomain(leftKey), KeyDomain(rightKey)));
+    std::vector<TJoinKeyStats> keyStats;
+    std::vector<std::string> otherColumns;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        auto stats = EstimateJoinKey(
+            leftKey[i].Relation, leftKey[i].Column, rightKey[i].Relation, rightKey[i].Column);
+        // Filters on the key itself in both inputs are taken to leave the same
+        // part of the domain, the wider of the two. So are any filters of one
+        // table, such as the same year of a date dimension.
+        const bool sameRows = filteredKeys == EFilteredKeys::Contained
+            && SameTable(leftKey[i].Relation, rightKey[i].Relation);
+        auto valuesLeft = [&](const TColumnOrigin& column) {
+            return sameRows
+                ? std::min(column.ValuesLeft, column.RowsLeft)
+                : column.ValuesLeft;
+        };
+        const double part = std::min(1.0, std::max(
+            valuesLeft(leftKey[i]) / stats.Left.Ndv,
+            valuesLeft(rightKey[i]) / stats.Right.Ndv));
+        stats.Left.Ndv *= part;
+        stats.Right.Ndv *= part;
+        compositeDomain *= part;
+        keyStats.push_back(stats);
+        otherColumns.push_back(keepsLeft ? keys[i].Right : keys[i].Left);
+    }
+    const double rows = std::max(1.0, static_cast<double>((keepsLeft ? left : right)->Stats_->RowCount));
+    const double otherKeys = DistinctKeys(keepsLeft ? right : left, otherColumns);
+    const double matched = EstimateEquiJoin(
+        keepsLeft ? rows : otherKeys,
+        keepsLeft ? otherKeys : rows,
+        keyStats,
+        compositeDomain,
+        filteredKeys);
+    return std::min(1.0, matched / rows);
+}
+
 // Rows of a join of two inputs whose stats are estimated.
 uint64_t JoinRows(
     const TOperatorPtr& left,
@@ -1565,11 +1705,11 @@ uint64_t JoinRows(
     for (const auto& key : keys) {
         keyStats.push_back(EstimateJoinKey(left, key.Left, right, key.Right));
     }
-    auto card = EstimateEquiJoin(
+    const double matches = EstimateEquiJoin(
         leftStats.RowCount,
         rightStats.RowCount,
         keyStats,
-        keys.size() > 1 ? ReferencedRows(left, right, keys) : std::nullopt);
+        ReferencedRows(left, right, keys));
     // The residual accepts a share of the key matches, taken as independent
     // of the keys.
     const double residual = ResidualSelectivity(
@@ -1578,28 +1718,20 @@ uint64_t JoinRows(
         residualPredicate,
         derivedSideFilters,
         evaluator);
-    const double ndvL = card.NdvL;
-    const double ndvR = card.NdvR;
-    uint64_t rowCount = std::max<uint64_t>(1, (uint64_t)(card.Rows * residual));
+    uint64_t rowCount = std::max<uint64_t>(1, (uint64_t)(matches * residual));
     switch (type) {
         case EJoinType::LeftSemi:
-        case EJoinType::LeftAnti: {
-            double semiFrac = std::min(1.0, ndvR / std::max(ndvL, 1.0));
-            semiFrac *= MatchAccepted(residual, card.Rows, semiFrac * (double)leftStats.RowCount);
-            if (type == EJoinType::LeftAnti) {
-                semiFrac = 1.0 - semiFrac;
-            }
-            rowCount = std::max<uint64_t>(1, (uint64_t)(semiFrac * (double)leftStats.RowCount));
-            break;
-        }
+        case EJoinType::LeftAnti:
         case EJoinType::RightSemi:
         case EJoinType::RightAnti: {
-            double semiFrac = std::min(1.0, ndvL / std::max(ndvR, 1.0));
-            semiFrac *= MatchAccepted(residual, card.Rows, semiFrac * (double)rightStats.RowCount);
-            if (type == EJoinType::RightAnti) {
-                semiFrac = 1.0 - semiFrac;
-            }
-            rowCount = std::max<uint64_t>(1, (uint64_t)(semiFrac * (double)rightStats.RowCount));
+            const bool keepsLeft = type == EJoinType::LeftSemi || type == EJoinType::LeftAnti;
+            const bool anti = type == EJoinType::LeftAnti || type == EJoinType::RightAnti;
+            const double rows = static_cast<double>((keepsLeft ? leftStats : rightStats).RowCount);
+            // Each takes the assumption that keeps more rows.
+            double share = MatchedShare(left, right, keys, keepsLeft,
+                anti ? EFilteredKeys::Independent : EFilteredKeys::Contained);
+            share *= MatchAccepted(residual, matches, share * rows);
+            rowCount = std::max<uint64_t>(1, std::llround((anti ? 1.0 - share : share) * rows));
             break;
         }
         case EJoinType::Left:
