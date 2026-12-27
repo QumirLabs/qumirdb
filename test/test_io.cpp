@@ -97,7 +97,8 @@ std::vector<std::optional<__int128>> ScanDecimalStorage(const std::string& path,
 } // namespace
 
 TEST(IOTest, ParquetRoundtrip) {
-    const std::string path = "/tmp/test_io_qdb.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_io_qdb.parquet").string();
 
     arrow::Int64Builder ids;
     arrow::StringBuilder names;
@@ -165,7 +166,8 @@ TEST(IOTest, ParquetRoundtrip) {
 
 // A corrupt data page is an error, not the end of the data.
 TEST(IOTest, ParquetCorruptPageIsAnError) {
-    const std::string path = "/tmp/test_io_qdb_corrupt_page.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_io_qdb_corrupt_page.parquet").string();
 
     arrow::Int64Builder ids;
     for (int64_t i = 0; i < 1000; ++i) {
@@ -202,7 +204,8 @@ TEST(IOTest, ParquetCorruptPageIsAnError) {
 // false, or the num_values of the chunk agrees with it and the pages hold another count. An
 // empty row group that ends a scan or a lane is no exception.
 TEST(IOTest, ScanRefusesARowGroupWhoseRowsDisagreeWithItsValues) {
-    const std::string path = "/tmp/test_io_qdb_row_count.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_io_qdb_row_count.parquet").string();
     constexpr int64_t rowGroupRows = 10000;
     // A zigzag varint of Thrift's compact protocol, overlong up to `width` bytes.
     auto varint = [](int64_t value, size_t width = 0) {
@@ -307,7 +310,8 @@ TEST(IOTest, ScanRefusesARowGroupWhoseRowsDisagreeWithItsValues) {
 // column: Arrow returns the values there are without an error. Strings read as values and as
 // codes, integers, doubles and FLBA decimals, in the encodings that carry their own count.
 TEST(IOTest, ScanRefusesAPageWithFewerValuesThanItsLevels) {
-    const std::string path = "/tmp/test_io_qdb_value_count.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_io_qdb_value_count.parquet").string();
     constexpr int64_t half = 4096;
     {
         const auto decimalType = arrow::decimal128(30, 2);
@@ -398,7 +402,8 @@ TEST(IOTest, ScanRefusesAPageWithFewerValuesThanItsLevels) {
 }
 
 TEST(IOTest, ParquetReadsDoNotTouchArrowDefaultPoolUnderSystemAllocator) {
-    const std::string path = "/tmp/test_io_qdb_pool.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_io_qdb_pool.parquet").string();
     arrow::Int64Builder ids;
     ASSERT_TRUE(ids.AppendValues({1, 2, 3}).ok());
     WriteParquet(path, arrow::RecordBatch::Make(
@@ -415,7 +420,8 @@ TEST(IOTest, ParquetReadsDoNotTouchArrowDefaultPoolUnderSystemAllocator) {
 }
 
 TEST(IOTest, NullsInColumn) {
-    const std::string path = "/tmp/test_io_qdb_nulls.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_io_qdb_nulls.parquet").string();
 
     arrow::Int64Builder ids;
     (void)ids.Append(10);
@@ -452,7 +458,8 @@ TEST(IOTest, NullsInColumn) {
 }
 
 TEST(IOTest, ParquetRowGroupRangeSource) {
-    const std::string path = "/tmp/test_io_qdb_rowgroups.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_io_qdb_rowgroups.parquet").string();
 
     arrow::Int64Builder ids;
     arrow::Int64Builder payload;
@@ -554,8 +561,8 @@ int main(int argc, char** argv) {
 namespace {
 
 // Writes 7 rows in row groups of 3: (0,0..2) (1,0..2) (2,0).
-std::string WriteRowIdFixture() {
-    const std::string path = "/tmp/test_io_qdb_row_id.parquet";
+std::string WriteRowIdFixture(const TTempDir& dir) {
+    const std::string path = (dir.Path() / "test_io_qdb_row_id.parquet").string();
     arrow::Int64Builder ids;
     arrow::Int64Builder payload;
     (void)ids.AppendValues({1, 2, 3, 4, 5, 6, 7});
@@ -605,7 +612,8 @@ const std::vector<TPhysicalRowId> ExpectedRowIds = {
 } // namespace
 
 TEST(IOTest, RowIdColumnIsAppendedAfterFileColumns) {
-    NQdb::TParquetFile file(WriteRowIdFixture());
+    const TTempDir dir;
+    NQdb::TParquetFile file(WriteRowIdFixture(dir));
 
     // Without the request the synthetic column does not exist.
     auto idOnly = file.MakeSource(std::nullopt, TColumnNames{"id"});
@@ -635,7 +643,8 @@ TEST(IOTest, RowIdColumnIsAppendedAfterFileColumns) {
 }
 
 TEST(IOTest, RowIdColumnWithoutAnyFileColumn) {
-    NQdb::TParquetFile file(WriteRowIdFixture());
+    const TTempDir dir;
+    NQdb::TParquetFile file(WriteRowIdFixture(dir));
     const TColumnNames rowIdOnly{InternalRowIdColumnName};
     auto source = file.MakeSource(std::nullopt, rowIdOnly);
     ASSERT_EQ(source->Schema(TestTypes()).Columns.size(), 1u);
@@ -651,7 +660,8 @@ TEST(IOTest, RowIdColumnWithoutAnyFileColumn) {
 }
 
 TEST(IOTest, RowIdColumnKeepsFileWideLocatorsInSplitScans) {
-    NQdb::TParquetFile file(WriteRowIdFixture());
+    const TTempDir dir;
+    NQdb::TParquetFile file(WriteRowIdFixture(dir));
     const TColumnNames columns{"id", InternalRowIdColumnName};
 
     // A split source scans one row group but must still report file-wide
@@ -675,7 +685,8 @@ TEST(IOTest, RowIdColumnKeepsFileWideLocatorsInSplitScans) {
 }
 
 TEST(IOTest, SplitSourceRebuildsFromItsFileAndScanParameters) {
-    const auto path = WriteRowIdFixture();
+    const TTempDir dir;
+    const auto path = WriteRowIdFixture(dir);
     NQdb::TParquetFile file(path);
     const ITable& table = file;
     EXPECT_EQ(table.Path(), path);
@@ -693,7 +704,8 @@ TEST(IOTest, SplitSourceRebuildsFromItsFileAndScanParameters) {
 }
 
 TEST(IOTest, ScannedRowIdsResolveBackToTheirRows) {
-    const auto path = WriteRowIdFixture();
+    const TTempDir dir;
+    const auto path = WriteRowIdFixture(dir);
     NQdb::TParquetFile file(path);
     auto source = file.MakeSource(
         std::nullopt, TColumnNames{"id", InternalRowIdColumnName});
@@ -723,7 +735,8 @@ TEST(IOTest, ScannedRowIdsResolveBackToTheirRows) {
 // giving the values of other rows. Values outside a narrow integer type are truncated, and the
 // num_rows of a page is ignored, as in the scan.
 TEST(IOTest, LookupRefusesAChunkWithoutAValuePerRow) {
-    const std::string path = "/tmp/test_io_qdb_lookup_chunk_values.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_io_qdb_lookup_chunk_values.parquet").string();
     parquet::SchemaDescriptor schema;
     schema.Init(parquet::schema::GroupNode::Make("schema", parquet::Repetition::REQUIRED,
         {parquet::schema::PrimitiveNode::Make("v", parquet::Repetition::REQUIRED, parquet::Type::INT32,
@@ -778,7 +791,8 @@ TEST(IOTest, LookupRefusesAChunkWithoutAValuePerRow) {
 }
 
 TEST(IOTest, EstimateLookupChargesPagesNotWholeChunks) {
-    const std::string path = "/tmp/test_io_qdb_estimate.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_io_qdb_estimate.parquet").string();
     constexpr int64_t rowCount = 30000;
 
     arrow::Int64Builder ids;
@@ -832,7 +846,7 @@ TEST(IOTest, EstimateLookupChargesPagesNotWholeChunks) {
 
     // A nested field with several leaves does not shift the chunks of the columns after it, and a
     // leaf with the name of a column leaves the statistics of that column alone.
-    const std::string nestedPath = "/tmp/test_io_qdb_estimate_nested.parquet";
+    const std::string nestedPath = (dir.Path() / "test_io_qdb_estimate_nested.parquet").string();
     const auto zeros = arrow::MakeArrayFromScalar(arrow::Int64Scalar(0), rowCount).ValueOrDie();
     const auto leaves = arrow::StructArray::Make(
         {zeros, zeros}, std::vector<std::string>{"id", "other"}).ValueOrDie();
@@ -855,7 +869,7 @@ TEST(IOTest, EstimateLookupChargesPagesNotWholeChunks) {
 
     // Small row groups hold a single page each, so the page estimate falls back
     // to the whole-chunk bound.
-    const std::string smallPath = "/tmp/test_io_qdb_estimate_small.parquet";
+    const std::string smallPath = (dir.Path() / "test_io_qdb_estimate_small.parquet").string();
     WriteParquet(smallPath, batch, 500);
     NQdb::TParquetFile smallFile(smallPath);
     auto everyGroup = smallFile.MakeLookupSource()->EstimateLookup(early, fetch, rowCount);
@@ -913,7 +927,8 @@ TEST(IOTest, FloatColumnIsReadAsFloat) {
                 auto batch = arrow::RecordBatch::Make(
                     arrow::schema({arrow::field("f", arrow::float32(), nullable)}),
                     size, {builder.Finish().ValueOrDie()});
-                const std::string path = "/tmp/test_io_qdb_float.parquet";
+                const TTempDir dir;
+                const std::string path = (dir.Path() / "test_io_qdb_float.parquet").string();
                 {
                     parquet::WriterProperties::Builder properties;
                     if (!dictionary) {
@@ -1192,7 +1207,8 @@ TEST(IOTest, ScanDecimalColumnsInTheirStorage) {
         auto batch = arrow::RecordBatch::Make(
             arrow::schema({arrow::field("d", testCase.Type)}),
             static_cast<int64_t>(values.size()), {builder.Finish().ValueOrDie()});
-        const std::string path = "/tmp/test_io_qdb_decimal_scan.parquet";
+        const TTempDir dir;
+        const std::string path = (dir.Path() / "test_io_qdb_decimal_scan.parquet").string();
         {
             auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
             parquet::WriterProperties::Builder properties;
@@ -1215,7 +1231,8 @@ TEST(IOTest, ScanDecimalColumnsInTheirStorage) {
 // A DECIMAL in a FIXED_LEN_BYTE_ARRAY wider than the 16 bytes of its storage is refused by
 // name, required or nullable, not read as zero rows.
 TEST(IOTest, ScanRefusesADecimalWiderThanItsStorage) {
-    const std::string path = "/tmp/test_io_qdb_wide_decimal.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_io_qdb_wide_decimal.parquet").string();
     {
         using parquet::schema::GroupNode;
         using parquet::schema::PrimitiveNode;
@@ -1319,7 +1336,8 @@ TEST(IOTest, ScanDecimalPagesOfEveryPhysicalType) {
                     : (limit / (row % 997 + 2) + row % 7) * (row % 2 ? -1 : 1));
             }
 
-            const std::string path = "/tmp/test_io_qdb_decimal_pages.parquet";
+            const TTempDir dir;
+            const std::string path = (dir.Path() / "test_io_qdb_decimal_pages.parquet").string();
             {
                 using parquet::schema::GroupNode;
                 using parquet::schema::PrimitiveNode;
@@ -1459,7 +1477,8 @@ TEST(IOTest, ScanStringPagesOfEveryLayout) {
                 {"delta v2", false, parquet::Encoding::DELTA_BYTE_ARRAY, parquet::ParquetDataPageVersion::V2},
             }) {
                 const std::string label = type->ToString() + (nullable ? " nullable " : " required ") + encoding.Name;
-                const std::string path = "/tmp/test_io_qdb_string_pages.parquet";
+                const TTempDir dir;
+                const std::string path = (dir.Path() / "test_io_qdb_string_pages.parquet").string();
                 {
                     auto schema = arrow::schema({
                         arrow::field("s", type, nullable),
@@ -1631,7 +1650,8 @@ TEST(IOTest, ScanFixedWidthPagesOfEveryLayout) {
             auto isNull = [&](size_t column, int64_t row) {
                 return nullable && (row + static_cast<int64_t>(column)) % 11 == 3;
             };
-            const std::string path = "/tmp/test_io_qdb_fixed_pages.parquet";
+            const TTempDir dir;
+            const std::string path = (dir.Path() / "test_io_qdb_fixed_pages.parquet").string();
             {
                 arrow::FieldVector fields;
                 arrow::ArrayVector arrays;
@@ -1788,7 +1808,8 @@ TEST(IOTest, ScanNullRowsAtEveryOffset) {
         arrays.push_back(arrow::MakeArray(arrow::ArrayData::Make(
             type, rows, {std::shared_ptr<arrow::Buffer>(std::move(validity)), std::shared_ptr<arrow::Buffer>(std::move(values))})));
     }
-    const std::string path = "/tmp/test_io_qdb_null_rows.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_io_qdb_null_rows.parquet").string();
     for (const bool dictionary : {true, false}) {
         for (const int64_t pageRows : {13, 5003}) {
             parquet::WriterProperties::Builder properties;
@@ -2047,7 +2068,8 @@ TEST(IOTest, ScanDictionaryStringsAsCodes) {
         }
         return values[group][static_cast<size_t>(row) % values[group].size()];
     };
-    const std::string path = "/tmp/test_io_qdb_dictionary_codes.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_io_qdb_dictionary_codes.parquet").string();
     {
         arrow::StringBuilder strings;
         arrow::Int64Builder numbers;
@@ -2222,7 +2244,8 @@ TEST(IOTest, FilteredScanProbesTheKeysOfABatchFirst) {
     auto keep = [](int64_t key) {
         return key / batchRows != 1 && key % 10 == 0;
     };
-    const std::string path = "/tmp/test_io_qdb_filtered_scan.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_io_qdb_filtered_scan.parquet").string();
     {
         arrow::Int64Builder keys;
         arrow::Int32Builder values;
@@ -2370,7 +2393,8 @@ TEST(IOTest, FilteredScanSkipsToTheMiddleOfAPage) {
     const auto decimalType = arrow::decimal128(30, 2);
     for (const auto version : {parquet::ParquetDataPageVersion::V1, parquet::ParquetDataPageVersion::V2}) {
         const std::string name = version == parquet::ParquetDataPageVersion::V1 ? "v1" : "v2";
-        const std::string path = "/tmp/test_io_qdb_skip_in_page.parquet";
+        const TTempDir dir;
+        const std::string path = (dir.Path() / "test_io_qdb_skip_in_page.parquet").string();
         {
             arrow::Int64Builder keys;
             arrow::StringBuilder labels;
@@ -2460,7 +2484,8 @@ TEST(IOTest, FilteredScanSkipsToTheMiddleOfAPage) {
 // than half the chunk.
 TEST(IOTest, DictionaryColumnsComeFromTheFooter) {
     constexpr int64_t rowGroupRows = 2000;
-    const std::string path = "/tmp/test_io_qdb_dictionary_rule.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_io_qdb_dictionary_rule.parquet").string();
     {
         arrow::StringBuilder low;
         arrow::StringBuilder distinct;
@@ -2507,7 +2532,8 @@ TEST(IOTest, DictionaryColumnsComeFromTheFooter) {
 // A dictionary page that claims fewer entries than the data pages index fails the read of
 // codes, instead of coding rows past the dictionary.
 TEST(IOTest, DictionaryIndexPastTheDictionaryFailsTheScan) {
-    const std::string path = "/tmp/test_io_qdb_corrupt_dictionary.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_io_qdb_corrupt_dictionary.parquet").string();
     constexpr int64_t rows = 100000;
     {
         arrow::StringBuilder strings;
