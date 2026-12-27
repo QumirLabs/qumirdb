@@ -140,8 +140,8 @@ Edges: part–lineitem, supplier–lineitem, partsupp–lineitem, orders–linei
 supplier–nation. Greedy from `part`:
 
 ```
-part, lineitem, supplier, partsupp, orders, nation
-=> ((((part × lineitem) × supplier) × partsupp) × orders) × nation
+part, lineitem, partsupp, orders, supplier, nation
+=> ((((part × lineitem) × partsupp) × orders) × supplier) × nation
 ```
 
 Every join now has a direct equality; equijoin lifts a key on each. `supplier`
@@ -166,7 +166,7 @@ filter (d1.d_week_seq == d2.d_week_seq AND ...)        -- holds a chain edge
 
 The edge `d1.d_week_seq = d2.d_week_seq` is threaded **through** both LEFT joins
 into the inner chain. Ordering uses it as an edge between `d1` and `d2`, and
-equi-key extraction lifts it into a key of the join that brings in `d1`.
+equi-key extraction lifts it into a key of the join that brings them together.
 
 When a `WHERE` conjunct does reject the NULLs of an outer input, as the
 comparison with a scalar subquery value does after decorrelation,
