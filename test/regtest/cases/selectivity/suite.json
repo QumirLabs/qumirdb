@@ -33,6 +33,7 @@
     "range_outside_domain.sql": {"order": "ordered"},
     "range_inverted.sql": {"order": "ordered"},
     "range_ndv_zero.sql": {"order": "ordered"},
+    "range_wide_integers.sql": {"order": "ordered"},
     "in_list_duplicates.sql": {"order": "ordered"},
     "in_list_null.sql": {"order": "ordered"},
     "in_list_outside_domain.sql": {"order": "ordered"},

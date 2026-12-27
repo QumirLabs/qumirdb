@@ -110,9 +110,19 @@ struct TStats {
             T hi = val(Histogram[bucketIdx + 1]);
             double frac = 0.0;
             if (hi != lo) {
-                // In double: the int64 difference of two boundaries can overflow.
-                frac = (static_cast<double>(c) - static_cast<double>(lo))
-                    / (static_cast<double>(hi) - static_cast<double>(lo));
+                if constexpr (std::is_floating_point_v<T>) {
+                    // An infinite width does not tell where c lies.
+                    const double width = hi - lo;
+                    frac = std::isinf(width)
+                        ? 0.5
+                        : (c - lo) / width;
+                } else {
+                    // Unsigned: the difference of two int64 values can overflow,
+                    // and doubles beyond 2^53 lose it.
+                    const auto from = static_cast<uint64_t>(lo);
+                    frac = static_cast<double>(static_cast<uint64_t>(c) - from)
+                        / static_cast<double>(static_cast<uint64_t>(hi) - from);
+                }
             }
             return (bucketIdx + frac) / (double)(Histogram.size() - 1);
         }

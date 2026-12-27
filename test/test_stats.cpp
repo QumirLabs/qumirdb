@@ -134,6 +134,11 @@ TEST(StatsTest, FractionBelowAcceptsAnyBound) {
     wide.Histogram = Hist<int64_t>({std::numeric_limits<int64_t>::min(), 0,
         std::numeric_limits<int64_t>::max()});
     EXPECT_DOUBLE_EQ(wide.FractionBelow<int64_t>(0, true).value(), 0.5);
+    // Nor does the width of this one in a double.
+    const double max = std::numeric_limits<double>::max();
+    cs.Histogram = Hist<double>({-max, max});
+    EXPECT_DOUBLE_EQ(cs.FractionBelow(max / 2).value(), 0.5);
+    EXPECT_DOUBLE_EQ(cs.FractionBelow(-max / 2).value(), 0.5);
 }
 
 TEST(StatsTest, FractionBelowEmptyHistogram) {
