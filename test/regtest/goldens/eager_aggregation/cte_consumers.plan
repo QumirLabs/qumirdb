@@ -1,0 +1,15 @@
+cte #0 (materialized, ×2):
+project (h, sx, n)
+└─ aggregate keys=[d.h] aggs=[sum_0=sum, count_0=sum]
+   └─ join inner [d.k = s.k] build=right
+      ├─ source dim AS d
+      └─ aggregate keys=[s.k] aggs=[$preagg_0=sum, $preagg_1=count]
+         └─ source sales AS s
+main:
+sort [h asc]
+└─ project (h, sx, n)
+   └─ join inner [b.h = a.h] build=right
+      ├─ project (b.h, b.n)
+      │  └─ cte-consumer #0 (×2)
+      └─ project (a.h, a.sx)
+         └─ cte-consumer #0 (×2)

@@ -1,0 +1,4 @@
+SELECT d.h, SUM(t.x) AS sx
+FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x + x AS x FROM (SELECT k, x FROM sales) AS t0) AS t1) AS t2) AS t3) AS t4) AS t5) AS t6) AS t7) AS t8) AS t9) AS t10) AS t11) AS t12) AS t13) AS t14) AS t15) AS t16) AS t17) AS t18) AS t19) AS t JOIN dim AS d ON t.k = d.k
+GROUP BY d.h
+ORDER BY d.h;

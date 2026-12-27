@@ -1,0 +1,7 @@
+{
+  "schema": "<struct (h string) (nx i64)>",
+  "rows": [
+    ["x", "82"],
+    ["y", "82"]
+  ]
+}

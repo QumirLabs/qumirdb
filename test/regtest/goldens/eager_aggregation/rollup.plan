@@ -1,0 +1,10 @@
+sort [h asc, y asc]
+└─ project (h, y, n, sx, mx)
+   └─ aggregate keys=[d.h, days.y] aggs=[count_0=sum, sum_0=sum, max_0=max]
+      └─ project (d.h, days.y, $preagg_0, $preagg_1, $preagg_2)
+         └─ join inner [s.k = d.k] build=right
+            ├─ join inner [days.d = s.d] build=left
+            │  ├─ source days AS days
+            │  └─ aggregate keys=[s.k, s.d] aggs=[$preagg_0=count, $preagg_1=sum, $preagg_2=max]
+            │     └─ source sales AS s
+            └─ source dim AS d

@@ -1,0 +1,6 @@
+sort [h asc]
+└─ project (h, nx)
+   └─ aggregate keys=[f.h] aggs=[count_0=count]
+      └─ join inner
+         ├─ source sales AS s
+         └─ source far AS f

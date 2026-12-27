@@ -1,0 +1,9 @@
+sort [w asc, r asc]
+└─ project (w, r, n, sx)
+   └─ project (d.w, s.r, count_0, sum_0)
+      └─ aggregate keys=[d.w, s.r] aggs=[count_0=sum, sum_0=sum]
+         └─ filter (== (call coalesce |s.r| 0) 0)
+            └─ join left [d.k = s.k] build=left
+               ├─ source dim AS d
+               └─ aggregate keys=[s.k, s.r] aggs=[$preagg_0=count, $preagg_1=sum]
+                  └─ source sales AS s

@@ -1,0 +1,7 @@
+sort [h asc, d asc]
+└─ aggregate keys=[h, d]
+   └─ project (h, d)
+      └─ join inner [d.k = s.k] build=left
+         ├─ source dim AS d
+         └─ aggregate keys=[s.k, s.d]
+            └─ source sales AS s
