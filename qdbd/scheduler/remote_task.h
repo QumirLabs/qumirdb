@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cassert>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -251,6 +252,8 @@ struct TRemoteSinkState {
     std::span<const TValueLayout> Descriptor;
     TActorNotificationChannel& ActorChannel;
     const TRemoteStreamLimits Limits;
+    // Actor only, set by the compute actor: the late rows its finish carries (TFinish::LateRows).
+    std::function<uint64_t()> TakeLateRows;
     // A row set and its bytes, counted once by the worker, or a watermark of 0 bytes.
     struct TQueued {
         TSlot Item{};

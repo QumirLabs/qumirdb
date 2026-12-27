@@ -1,0 +1,4 @@
+project (part, late)
+└─ aggregate keys=[$window_start, late.part] aggs=[count_0=count]
+   └─ hop
+      └─ source late AS late

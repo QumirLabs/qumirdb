@@ -26,9 +26,11 @@ const NUtils::TConfigSchema& SpecSchema() {
             .Int("rows", 0, "the rows of each partition", 0, std::numeric_limits<int64_t>::max() / 1'000'000)
             .String("start", "1970-01-01T00:00:00Z", "the event time of the first row, a timestamp")
             .Int("rate", 1, "the rows of each partition per virtual second", 1)
+            .Int("jitter", 0, "the most the time of a row goes back from the clock, in microseconds")
             .String("time", "", "the name of the time column, a TIMESTAMP")
             .String("columns", "",
                 "the other columns, comma-separated: <name> partition, or <name> i64 <min> <max>");
+        AddLatenessKeys(result);
         return result;
     }();
     return schema;
@@ -115,6 +117,8 @@ std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> TSynthetic
         .Rows = config.GetInt("synthetic", "rows"),
         .Start = *start,
         .Rate = config.GetInt("synthetic", "rate"),
+        .Jitter = config.GetInt("synthetic", "jitter"),
+        .Lateness = LatenessOf(config, "synthetic"),
         .Columns = {TSyntheticColumn{.Name = time, .Kind = TSyntheticColumn::EKind::Time}},
     });
     if (const auto& columns = config.GetString("synthetic", "columns"); !columns.empty()) {
@@ -135,6 +139,9 @@ std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> TSynthetic
         && spec->Start > std::numeric_limits<int64_t>::max() - (spec->Rows - 1) * 1'000'000 / spec->Rate)
     {
         return fail("[synthetic] the event time of the last row is past the i64 range");
+    }
+    if (spec->Start < std::numeric_limits<int64_t>::min() + spec->Jitter) {
+        return fail("[synthetic] the event time of the first row less the jitter is before the i64 range");
     }
     return std::shared_ptr<const TSyntheticTable>(new TSyntheticTable(std::move(path), std::move(spec)));
 }

@@ -30,6 +30,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -2592,6 +2593,67 @@ TEST(SyntheticSource, ReportsTheEventTimeOfTheLastRow) {
     Release(&rows);
 }
 
+// Row i has the time start + i ms - u_i with u_i in [0, 20 ms]. With a lateness of 5 ms a row of the
+// second batch below the max of the first less 5 ms is dropped and counted, and W is the max time read
+// less 5 ms. Without `late` a lateness of 0 fails at the first time below the one before it; with
+// `late = fail` a lateness of 5 ms fails at the first late row.
+TEST(SyntheticSource, DropsTheRowsBelowTheWatermarkOfTheirBatch) {
+    const std::string spec = "[synthetic]\nrows = 300000\nrate = 1000\nstart = 2026-01-01T00:00:00Z\n"
+        "jitter = 20000\ntime = ts\n";
+    auto open = [&](const std::string& keys) {
+        auto source = TSyntheticTable::Load(spec + keys, "t").value()->MakeSource(std::vector<int>{0}, std::nullopt, {},
+            nullptr);
+        source->TrackEventTime("ts");
+        return source;
+    };
+    auto times = [](const TRowSet& rows) {
+        return std::span(reinterpret_cast<const int64_t*>(rows.Columns[0].Data), static_cast<size_t>(rows.RowCount));
+    };
+    const int64_t start = *ParseTimestamp("2026-01-01T00:00:00Z");
+    auto source = open("lateness = 5000\n");
+    TRowSet rows;
+    ASSERT_TRUE(source->Next(rows));
+    EXPECT_EQ(rows.Selection, nullptr);
+    const int64_t first = std::ranges::max(times(rows));
+    bool decreases = false;
+    for (int64_t row = 0; row < rows.RowCount; ++row) {
+        const int64_t jitter = start + row * 1000 - times(rows)[row];
+        ASSERT_TRUE(jitter >= 0 && jitter <= 20000) << row;
+        decreases = decreases || (row > 0 && times(rows)[row] < times(rows)[row - 1]);
+    }
+    EXPECT_TRUE(decreases);
+    EXPECT_EQ(source->Watermark(), static_cast<uint64_t>(first - 5000));
+    Release(&rows);
+
+    ASSERT_TRUE(source->Next(rows));
+    ASSERT_NE(rows.Selection, nullptr);
+    uint64_t late = 0;
+    for (int64_t row = 0; row < rows.RowCount; ++row) {
+        EXPECT_EQ(rows.Selection[row] == 0, times(rows)[row] < first - 5000) << row;
+        late += rows.Selection[row] == 0;
+    }
+    EXPECT_GT(late, 0u);
+    EXPECT_EQ(source->LateRows(), late);
+    EXPECT_EQ(source->Watermark(), static_cast<uint64_t>(std::max(first, std::ranges::max(times(rows))) - 5000));
+    Release(&rows);
+    EXPECT_FALSE(source->Next(rows));
+
+    auto expectError = [&](const std::string& keys, const std::string& expected) {
+        auto failing = open(keys);
+        try {
+            while (failing->Next(rows)) {
+                Release(&rows);
+            }
+            ADD_FAILURE() << "no error, expected: " << expected;
+        } catch (const NQumir::TError& error) {
+            EXPECT_NE(std::string(error.what()).find(expected), std::string::npos) << error.what();
+        }
+    };
+    expectError("", ", the time of the row before it; event time must not decrease within a partition");
+    expectError("lateness = 5000\nlate = fail\n",
+        ", the watermark of the partition with lateness 5000; late = fail fails the query on a late row");
+}
+
 // Each check of a [synthetic] text fails the load, naming the table and the key at fault.
 TEST(SyntheticTable, RefusesABadSpec) {
     const std::string base = "[synthetic]\nrows = 3\nrate = 1\n";
@@ -2608,6 +2670,12 @@ TEST(SyntheticTable, RefusesABadSpec) {
         {base + "time = ts\ncolumns = part partition, ts partition\n", "t: [synthetic] column 'ts' appears twice"},
         {"[synthetic]\nrows = 9223372036854\nrate = 1\nstart = 1970-01-01T00:00:02Z\ntime = ts\n",
             "t: [synthetic] the event time of the last row is past the i64 range"},
+        {base + "time = ts\njitter = -1\n", "t:5: [synthetic] invalid value '-1' for 'jitter'"},
+        {base + "time = ts\nstart = 1969-12-31T23:59:59Z\njitter = 9223372036854775807\n",
+            "t: [synthetic] the event time of the first row less the jitter is before the i64 range"},
+        {base + "time = ts\nlateness = 5 ms\n", "t:5: [synthetic] invalid value '5 ms' for 'lateness'"},
+        {base + "time = ts\nlate = keep\n",
+            "t:5: [synthetic] invalid value 'keep' for 'late': expected one of: drop, fail"},
     };
     for (const auto& [text, expected] : cases) {
         const auto table = TSyntheticTable::Load(text, "t");

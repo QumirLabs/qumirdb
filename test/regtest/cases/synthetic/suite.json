@@ -3,15 +3,22 @@
   "fixtures": {
     "sensors": {"synthetic": {"seed": 7, "partitions": 2, "rows": 20, "rate": 10, "time": "ts", "columns": "part partition, sensor i64 1 4, value i64 0 100"}},
     "readings": {"synthetic": {"seed": 1, "partitions": 2, "rows": 3, "start": "2026-01-01T00:00:00Z", "rate": 4, "time": "ts", "columns": "part partition, level i64 -5 5"}},
-    "batches": {"synthetic": {"seed": 3, "partitions": 2, "rows": 300000, "rate": 1000, "time": "ts", "columns": "part partition, v i64 0 1000000"}}
+    "batches": {"synthetic": {"seed": 3, "partitions": 2, "rows": 300000, "rate": 1000, "time": "ts", "columns": "part partition, v i64 0 1000000"}},
+    "jittered": {"synthetic": {"seed": 11, "partitions": 2, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000, "jitter": 5000, "lateness": 5000, "time": "ts", "columns": "part partition, v i64 0 1000000"}},
+    "late": {"synthetic": {"seed": 12, "partitions": 2, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000, "jitter": 20000, "lateness": 5000, "time": "ts", "columns": "part partition, v i64 0 1000000"}},
+    "strict": {"synthetic": {"seed": 12, "partitions": 1, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000, "jitter": 20000, "lateness": 5000, "late": "fail", "time": "ts", "columns": "part partition, v i64 0 1000000"}}
   },
-  "tables": {"sensors": "sensors", "readings": "readings", "batches": "batches"},
+  "tables": {"sensors": "sensors", "readings": "readings", "batches": "batches", "jittered": "jittered", "late": "late", "strict": "strict"},
   "variants": ["single", "threaded"],
   "cases": {
     "values.sql": {"order": "unordered"},
     "batch_boundary.sql": {"order": "unordered"},
     "hop_windows.sql": {"order": "unordered"},
     "hop_unsorted_column.sql": {"order": "unordered"},
-    "error_event_time.sql": {"expect_error": true}
+    "error_event_time.sql": {"expect_error": true},
+    "jitter_within_lateness.sql": {"order": "unordered"},
+    "late_rows.sql": {"order": "unordered"},
+    "late_rows_count.sql": {"order": "unordered"},
+    "error_late_row.sql": {"expect_error": true}
   }
 }

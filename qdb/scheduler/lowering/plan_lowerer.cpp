@@ -4931,5 +4931,18 @@ std::expected<void, NQumir::TError> RunPlanIntoSink(
     return {};
 }
 
+uint64_t LateRows(const TLoweredPlan& lowered)
+{
+    uint64_t rows = 0;
+    for (size_t i = 0; i < lowered.NodeSpecs.size(); ++i) {
+        const auto& record = lowered.NodeSpecs[i];
+        const auto* scan = record ? std::get_if<TParquetScanNode>(&record->Body) : nullptr;
+        if (scan && scan->EventTimeColumn) {
+            rows += ScanTask(*scan, *lowered.Graph->Nodes()[i]).LateRows();
+        }
+    }
+    return rows;
+}
+
 } // namespace NScheduler
 } // namespace NQdb

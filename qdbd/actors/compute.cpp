@@ -451,9 +451,20 @@ struct TComputeActor : public IBehaviorActor {
             SendError(ctx, "dropped finish for unknown task " + std::to_string(finish.DstTaskId));
             return;
         }
+        LateRowsGot += finish.LateRows;
         auto& [state, node] = it->second;
         state->Finish();
         Scheduler->Schedule(node);
+    }
+
+    // The late rows of its scans and of the finishes it got that no finish of its own has carried yet.
+    // A sink finishes after the scans and remote sources it reads, so the last one carries the rest.
+    uint64_t TakeLateRows() {
+        uint64_t total = LateRowsGot;
+        for (const auto& scan : Scans) {
+            total += scan.Task->LateRows();
+        }
+        return total - std::exchange(LateRowsSent, total);
     }
 
     void OnFilterPartial(TFilterPartial&& message, TActorContext::TPtr& ctx) {
@@ -523,6 +534,9 @@ struct TComputeActor : public IBehaviorActor {
             sinkTask.BindCode(std::move(code), state, [this, node] {
                 SchedulerChannel->Notify(node);
             });
+            state->TakeLateRows = [this] {
+                return TakeLateRows();
+            };
             SinkStates.emplace(endpoint.Id, std::tuple{std::move(state), node});
         } else {
             // The query actor confirms chunks only: watermarks would close the window, so the
@@ -530,6 +544,9 @@ struct TComputeActor : public IBehaviorActor {
             auto [code, state] = NScheduler::MakeRemoteSink(endpoint.Id, endpoint.PeerActor,
                 endpoint.PeerTaskId, layouts, *ActorChannel, Limits, endpoint.PeerActor != QueryActorId);
             sinkTask.BindCode(std::move(code), state);
+            state->TakeLateRows = [this] {
+                return TakeLateRows();
+            };
             SinkStates.emplace(endpoint.Id, std::tuple{std::move(state), node});
         }
     }
@@ -578,6 +595,9 @@ struct TComputeActor : public IBehaviorActor {
     std::vector<TFinish> EarlyFinishes;
     std::vector<TFilterPartial> EarlyFilterPartials;
     bool Failed = false;
+    // See TakeLateRows.
+    uint64_t LateRowsGot = 0;
+    uint64_t LateRowsSent = 0;
     std::optional<NNet::NActors::TEvent> StatusEvent;
     // Sent since the last answer of a query actor on another node.
     size_t UnansweredStatuses = 0;

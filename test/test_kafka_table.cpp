@@ -135,7 +135,8 @@ std::string LoadError(std::string_view text) {
 std::unique_ptr<ISource> MakeSource(
     std::string_view schema,
     std::vector<std::shared_ptr<TKafkaInbox>> partitions,
-    std::optional<std::unordered_set<std::string>> restrictedColumns = std::nullopt)
+    std::optional<std::unordered_set<std::string>> restrictedColumns = std::nullopt,
+    TLateness lateness = {})
 {
     const auto& fields = NQumir::NAst::TMaybeType<NQumir::NAst::TStructType>(
         ParseTypeText(TestTypes(), schema)).Cast()->Fields;
@@ -154,7 +155,8 @@ std::unique_ptr<ISource> MakeSource(
         std::move(ids),
         [partitions](int32_t partition, TSourceWake) {
             return partitions.at(static_cast<size_t>(partition));
-        });
+        },
+        lateness);
     source->BindWake([] {});
     return source;
 }
@@ -282,6 +284,18 @@ TEST(KafkaTable, RefusesAReadThatStartsAndEndsAtTheEnd) {
     const auto error = LoadError(std::string(EventsFile) + "start = latest\nend = latest\n");
     EXPECT_NE(error.find("'start = latest' with 'end = latest' in [kafka]: a read would always be empty"),
         std::string::npos) << error;
+}
+
+TEST(KafkaTable, RefusesABadLateness) {
+    const std::pair<std::string_view, std::string_view> cases[] = {
+        {"lateness = -1", "invalid value '-1' for 'lateness'"},
+        {"lateness = 1.5", "invalid value '1.5' for 'lateness'"},
+        {"late = keep", "invalid value 'keep' for 'late': expected one of: drop, fail"},
+    };
+    for (const auto& [line, expected] : cases) {
+        const auto error = LoadError(std::format("{}{}\n", EventsFile, line));
+        EXPECT_NE(error.find(expected), std::string::npos) << line << ": " << error;
+    }
 }
 
 TEST(KafkaSource, DecodesSeveralRowsPerMessage) {
@@ -539,6 +553,20 @@ TEST(KafkaSource, FailsOnAnEventTimeThatGoesDown) {
             "1969-12-31T23:59:59.999999Z in column t is before 1970-01-01T00:00:01.500000Z" + rule);
     }
     {
+        // With a lateness, only a row below the watermark fails: the max time read less the lateness.
+        auto inbox = MakeInbox();
+        auto source = MakeSource(EventsSchema, {inbox}, std::nullopt, TLateness{.Bound = 3, .Late = ELateRows::Fail});
+        source->TrackEventTime("ts");
+        inbox->Push({{.Offset = 0, .Value = Pack({{1, 7, 1.0, 20000}, {8, 7, 1.0, 20000}, {2, 7, 1.0, 20000}})}});
+        TRowSet rows;
+        ASSERT_TRUE(source->Next(rows));
+        Release(&rows);
+        EXPECT_EQ(source->Watermark(), 5u);
+        inbox->Push({{.Offset = 1, .Value = Pack({{6, 7, 1.0, 20000}, {4, 7, 1.0, 20000}})}});
+        expectError(*source, "t.kafka: Kafka topic 'events' partition 0 offset 1: event time 4 in column ts is before "
+            "5, the watermark of the partition with lateness 3; late = fail fails the query on a late row");
+    }
+    {
         // An unsigned time goes on up past the sign bit of its width.
         auto inbox = MakeInbox();
         auto source = MakeSource("<struct (t u8)>", {inbox});
@@ -556,6 +584,38 @@ TEST(KafkaSource, FailsOnAnEventTimeThatGoesDown) {
         expectError(*source,
             "t.kafka: Kafka topic 'events' partition 0 offset 1: event time 3 in column t is before 200" + rule);
     }
+}
+
+// With a lateness B, W is the max time read less B. A row below the W of the start of its batch is
+// late: it leaves the selection and is counted; a row below the max of its own batch is not. A batch
+// of late rows only comes back empty.
+TEST(KafkaSource, DropsTheRowsBelowTheWatermarkOfTheirBatch) {
+    auto inbox = MakeInbox();
+    auto source = MakeSource(EventsSchema, {inbox}, std::nullopt, TLateness{.Bound = 2, .Late = ELateRows::Drop});
+    source->TrackEventTime("ts");
+    inbox->Push({{.Offset = 0, .Value = Pack({{1, 7, 1.0, 20000}, {5, 7, 1.0, 20000}, {3, 7, 1.0, 20000}})}});
+    TRowSet rows;
+    ASSERT_TRUE(source->Next(rows));
+    EXPECT_EQ(rows.RowCount, 3);
+    EXPECT_EQ(rows.Selection, nullptr);
+    EXPECT_EQ(source->Watermark(), 3u);
+    Release(&rows);
+
+    inbox->Push({{.Offset = 1, .Value = Pack({{2, 7, 1.0, 20000}, {4, 7, 1.0, 20000}, {3, 7, 1.0, 20000}})}});
+    inbox->Push({{.Offset = 2, .Value = Pack({{9, 7, 1.0, 20000}})}});
+    ASSERT_TRUE(source->Next(rows));
+    ASSERT_EQ(rows.RowCount, 4);
+    ASSERT_NE(rows.Selection, nullptr);
+    EXPECT_EQ(std::vector<uint8_t>(rows.Selection, rows.Selection + 4), (std::vector<uint8_t>{0, 1, 1, 1}));
+    EXPECT_EQ(source->Watermark(), 7u);
+    EXPECT_EQ(source->LateRows(), 1u);
+    Release(&rows);
+
+    inbox->Push({{.Offset = 3, .Value = Pack({{6, 7, 1.0, 20000}, {1, 7, 1.0, 20000}})}});
+    ASSERT_TRUE(source->Next(rows));
+    EXPECT_EQ(rows.RowCount, 0);
+    EXPECT_EQ(source->Watermark(), 7u);
+    EXPECT_EQ(source->LateRows(), 3u);
 }
 
 // Event time is checked within a partition: a lane of two partitions, or a time column that is
@@ -1239,6 +1299,35 @@ TEST_F(KafkaQuery, ADecreasingTimeFailsTheHopAggregate) {
     ASSERT_FALSE(answer);
     EXPECT_NE(std::string(answer.error().what()).find("partition 0 offset 5: event time 3 in column ts is before 9"),
         std::string::npos) << answer.error().what();
+}
+
+// A table with `lateness = 2` drops the rows below its watermark, which is the max time read less 2:
+// the windows of the rows it drops are closed or never open.
+TEST_F(KafkaQuery, ALateRowLeavesTheHopAggregate) {
+    ASSERT_TRUE(Node.Run("SELECT ts FROM events"));
+    Kafka.CreateTopic("late", 1);
+    Node.AddKafkaTable("late", Kafka.Brokers(), "late", "lateness = 2");
+    const auto produce = [&](std::initializer_list<int64_t> times) {
+        std::vector<TRow> value;
+        for (const auto ts : times) {
+            value.push_back(MakeRow(ts));
+        }
+        Kafka.Produce("late", 0, Value(value));
+        Kafka.Flush();
+    };
+    const auto text = std::make_shared<TAnswerText>();
+    auto sent = Node.Send("SELECT window_start, count(*) FROM HOP(late, ts, 4, 4) GROUP BY window_start", text);
+    // W = 7 closes [0, 4).
+    produce({0, 1, 9});
+    std::vector<std::string> expected = {"0,2"};
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    // 5 and 6 are below W = 7, so [4, 8) never opens; 20 raises W to 18.
+    produce({5, 8, 6, 12});
+    produce({20});
+    expected.insert(expected.end(), {"8,2", "12,1"});
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    EXPECT_TRUE(NoMoreRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    ASSERT_NO_FATAL_FAILURE(CancelTailing(Node, sent));
 }
 
 // A TIMESTAMP event time: HOP takes INTERVALs, and the least time over the partitions closes its

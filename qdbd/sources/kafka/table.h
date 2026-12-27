@@ -25,8 +25,9 @@ namespace NKafka {
 inline constexpr std::string_view KafkaTableExtension = ".kafka";
 
 // A topic as a table: the metadata of its ini file, which names the brokers, the topic, the
-// codec of the message values and the schema in [kafka], and where reads start and end. Its row
-// groups are the partitions of the topic, which the node's `reader` reads for the scans.
+// codec of the message values and the schema in [kafka], where reads start and end, and the
+// lateness of its event time. Its row groups are the partitions of the topic, which the node's
+// `reader` reads for the scans.
 class TKafkaTable final : public ITable, public std::enable_shared_from_this<TKafkaTable> {
 public:
     // Reads the table file at `path`; an error names the file and the key or column at fault.
@@ -68,6 +69,7 @@ private:
         std::vector<TKafkaColumn> columns,
         TRawCodec codec,
         TKafkaReadMode mode,
+        TLateness lateness,
         std::shared_ptr<TKafkaReader> reader);
 
     const std::string Path_;
@@ -76,6 +78,7 @@ private:
     const std::vector<TKafkaColumn> Columns_;
     const std::shared_ptr<const TRawCodec> Codec_;
     const TKafkaReadMode Mode_;
+    const TLateness Lateness_;
     const std::shared_ptr<TKafkaReader> Reader_;
     // Set by Prepare before its `done` runs. No two queries share it: the resolver loads a table
     // for each reference.

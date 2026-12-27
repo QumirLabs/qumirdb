@@ -22,6 +22,7 @@
 #include <qdb/catalog/external_module.h>
 #include <qdb/compiler/query.h>
 #include <qdb/io/parquet/source.h>
+#include <qdb/io/synthetic/table.h>
 #include <qdb/io/text/sink.h>
 #include <qdb/kernel/finalize.h>
 #include <qdb/kernel/image.h>
@@ -2403,7 +2404,8 @@ public:
         } else {
             ctx->Send<TExecuteQueryResponse>(ctx->Sender(), TExecuteQueryResponse{
                 .Response = "2\n",
-                .Timing = TQueryTiming{.Rows = 2, .Planning = 0.1, .KernelBuild = 0.2, .JitLLVM = 0.3, .Execute = 0.5},
+                .Timing = TQueryTiming{
+                    .Rows = 2, .LateRows = 3, .Planning = 0.1, .KernelBuild = 0.2, .JitLLVM = 0.3, .Execute = 0.5},
             });
         }
     }
@@ -2429,7 +2431,7 @@ TEST(DistributedHttp, AnswerPartsAreChunksAndALateErrorAbortsTheBody) {
         "X-Qdb-Planning-Seconds: 0.100000\r\n"
         "\r\n";
     const std::string headers = status +
-        "Trailer: X-Qdb-Rows, X-Qdb-Execute-Seconds\r\n"
+        "Trailer: X-Qdb-Rows, X-Qdb-Execute-Seconds, X-Qdb-Late-Rows\r\n"
         "Transfer-Encoding: chunked\r\n" + compileTimes +
         "4\r\nx\n1\n\r\n";
     const auto error = NQumir::TError("query failed").ToString();
@@ -2469,7 +2471,8 @@ TEST(DistributedHttp, AnswerPartsAreChunksAndALateErrorAbortsTheBody) {
         } else if (failLate) {
             EXPECT_EQ(output, headers + std::string(size.data(), sizeEnd) + "\r\n" + error + "\r\n");
         } else {
-            EXPECT_EQ(output, headers + "2\r\n2\n\r\n0\r\nX-Qdb-Execute-Seconds: 0.500000\r\nX-Qdb-Rows: 2\r\n\r\n");
+            EXPECT_EQ(output, headers + "2\r\n2\n\r\n0\r\nX-Qdb-Execute-Seconds: 0.500000\r\nX-Qdb-Late-Rows: 3\r\n"
+                "X-Qdb-Rows: 2\r\n\r\n");
         }
         // An unended chunked body closes the connection.
         EXPECT_EQ(response.IsComplete(), http10 || !failLate);
@@ -5104,25 +5107,26 @@ struct TDecimalsCompiler {
 
 // The prepared `sql`, as the query actor prepares it: its plan is built in the
 // compiler's own type factory, which lowering must use too.
-NCompiler::TPreparedQuery PlanQuery(TDecimalsCompiler& compiler, const std::string& sql)
+NCompiler::TPreparedQuery PlanQuery(NCompiler::TQueryCompiler& compiler, const std::string& sql)
 {
     std::istringstream input(sql);
-    auto parsed = compiler.Compiler.Parse(input);
+    auto parsed = compiler.Parse(input);
     if (!parsed) {
         throw std::runtime_error(parsed.error().ToString());
     }
-    auto prepared = compiler.Compiler.Prepare(parsed->Statements.at(0));
+    auto prepared = compiler.Prepare(parsed->Statements.at(0));
     if (!prepared || !*prepared) {
         throw std::runtime_error("cannot prepare " + sql);
     }
     return std::move(**prepared);
 }
 
-// The CSV rows of `sql` run in this process.
-std::string RunLocally(const std::string& sql, const NQdb::NScheduler::TSettings& settings)
+// The CSV rows of `sql` planned by `compiler` and run in this process, as the CLI runs it; `lateRows`
+// gets the late rows its stream scans dropped.
+std::string RunLocally(NCompiler::TQueryCompiler& compiler, const std::string& sql,
+    const NQdb::NScheduler::TSettings& settings, uint64_t* lateRows = nullptr)
 {
     using namespace NQdb::NScheduler;
-    TDecimalsCompiler compiler;
     const auto prepared = PlanQuery(compiler, sql);
     auto lowered = LowerPlanToGraph(prepared.Plan, prepared.Types, settings, nullptr, prepared.Annotation);
     FinalizeKernels(lowered.Kernels, prepared.Types, lowered.Annotation, settings.Kernel.Backend);
@@ -5136,7 +5140,17 @@ std::string RunLocally(const std::string& sql, const NQdb::NScheduler::TSettings
     if (auto run = RunPlanIntoSink(lowered, sink, settings, TestWorkerPool(), nullptr); !run) {
         throw std::runtime_error(run.error().what());
     }
+    if (lateRows) {
+        *lateRows = LateRows(lowered);
+    }
     return out.str();
+}
+
+// The CSV rows of `sql` over the decimals file run in this process.
+std::string RunLocally(const std::string& sql, const NQdb::NScheduler::TSettings& settings)
+{
+    TDecimalsCompiler compiler;
+    return RunLocally(compiler.Compiler, sql, settings);
 }
 
 // The cuts through a relay when the query actor plans `sql` for `width`
@@ -5146,7 +5160,7 @@ size_t RelayCuts(TDecimalsCompiler& compiler, const std::string& sql,
 {
     using namespace NQdb::NScheduler;
     settings.Scheduler.WorkerCount = width;
-    const auto prepared = PlanQuery(compiler, sql);
+    const auto prepared = PlanQuery(compiler.Compiler, sql);
     auto lowered = LowerPlanToGraph(prepared.Plan, prepared.Types, settings, nullptr, prepared.Annotation);
     AttachRemoteSink(lowered);
     TPartitioner partitioner(Unwrap(lowered.Graph->Seal()), 2);
@@ -5504,12 +5518,19 @@ struct TQueryCluster {
     std::vector<std::optional<TExecuteQueryResponse>> RunAtOnce(TDecimalsCompiler& compiler,
         const std::vector<std::string>& sqls, std::optional<size_t> width, std::vector<std::string>& log)
     {
+        return RunAtOnce([&] { return compiler.MakeQueryCompiler(); }, sqls, width, log);
+    }
+
+    // The answers to `sqls` planned by the compilers of `compilers`.
+    std::vector<std::optional<TExecuteQueryResponse>> RunAtOnce(const TCompilerFactory& compilers,
+        const std::vector<std::string>& sqls, std::optional<size_t> width, std::vector<std::string>& log)
+    {
         std::vector<std::optional<TExecuteQueryResponse>> answers(sqls.size());
         std::vector<TActorId> clients;
         for (size_t i = 0; i < sqls.size(); ++i) {
             clients.push_back(Cluster.Follower.Register(std::make_unique<TAnswerProbe>(answers[i])));
             const auto query = Cluster.Follower.Register(std::unique_ptr<IActor>(CreateQueryActor(
-                [&] { return compiler.MakeQueryCompiler(); }, Settings, Cluster.Compile, ProbeLog(log))));
+                compilers, Settings, Cluster.Compile, ProbeLog(log))));
             Cluster.Follower.Send<TExecuteQuery>(
                 clients.back(), query, TExecuteQuery{.Query = sqls[i], .PlanWidth = width});
         }
@@ -6748,6 +6769,56 @@ TEST(DistributedScheduler, QueryActorRunsHopAcrossNodes) {
             EXPECT_EQ(SortedRows(*answer->Response), SortedRows(RunLocally(sql, cluster.Settings)));
         }
     }
+}
+
+// Two partitions of 300000 rows whose times go back by up to 20 ms; with a lateness of 5 ms the rows of
+// the second batch of 2^18 below the watermark of the first are late.
+TEST(DistributedScheduler, QueryActorCountsTheLateRowsOfEveryLane) {
+    const auto table = TSyntheticTable::Load("[synthetic]\nseed = 5\npartitions = 2\nrows = 300000\nrate = 1000\n"
+        "start = 2026-01-01T00:00:00Z\njitter = 20000\nlateness = 5000\ntime = ts\ncolumns = part partition\n",
+        "late").value();
+    std::vector<uint64_t> late;
+    for (const int partition : {0, 1}) {
+        const auto source = table->MakeSource(std::vector<int>{partition}, std::nullopt, {}, nullptr);
+        source->TrackEventTime("ts");
+        TRowSet rows;
+        while (source->Next(rows)) {
+            Release(&rows);
+        }
+        late.push_back(source->LateRows());
+    }
+    ASSERT_GT(late[0], 0u);
+    ASSERT_GT(late[1], 0u);
+
+    TQueryCluster cluster;
+    cluster.TableResolver = [table](const std::string&) {
+        return table;
+    };
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TExternalModuleCatalog catalog;
+    const TCompilerFactory compilers = [&] {
+        return std::make_unique<NCompiler::TQueryCompiler>(TestModuleBase(), catalog,
+            [table](NQumir::NAst::TTypeFactory& types, std::string_view) -> std::expected<TOperatorPtr, NQumir::TError> {
+                return NQumir::MakeIntrusive<TSourceOperator>(types, table, table->Path());
+            });
+    };
+    const std::string sql = "SELECT part, count(*) AS n FROM "
+        "HOP(late, ts, INTERVAL '1000' SECOND, INTERVAL '1000' SECOND) GROUP BY window_start, part";
+    const std::vector<std::string> rows = {
+        std::format("0,{}", 300000 - late[0]), std::format("1,{}", 300000 - late[1])};
+    std::vector<std::string> log;
+    const auto answer = cluster.RunAtOnce(compilers, {sql}, std::nullopt, log).front();
+    ASSERT_TRUE(answer);
+    ASSERT_TRUE(answer->Response) << answer->Response.error().ToString();
+    EXPECT_TRUE(std::ranges::contains(log, std::string("Query: started 2 fragments")));
+    EXPECT_EQ(SortedRows(*answer->Response), rows);
+    ASSERT_TRUE(answer->Timing);
+    EXPECT_EQ(answer->Timing->LateRows, late[0] + late[1]);
+
+    // The CLI runs it in its process.
+    uint64_t localLate = 0;
+    EXPECT_EQ(SortedRows(RunLocally(*compilers(), sql, cluster.Settings, &localLate)), rows);
+    EXPECT_EQ(localLate, late[0] + late[1]);
 }
 
 int main(int argc, char** argv) {

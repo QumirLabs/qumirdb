@@ -11,7 +11,6 @@
 #include <cstring>
 #include <format>
 #include <stdexcept>
-#include <type_traits>
 #include <utility>
 
 namespace NQdb {
@@ -25,52 +24,44 @@ constexpr size_t BatchRows = 1 << 18;
 struct TBatch {
     std::vector<std::unique_ptr<uint8_t[]>> Values;
     std::vector<TColumn> Columns;
+    // Unselects the late rows an event-time scan drops; null without them.
+    std::unique_ptr<uint8_t[]> Selection;
 };
 
 void DestroyBatch(TRowSet* rowSet) {
     delete static_cast<TBatch*>(rowSet->Private);
 }
 
-// Keys order as the times do: a signed time has its sign bit flipped.
-constexpr uint64_t SignBit = uint64_t{1} << 63;
+using TLateRow = TPartitionWatermark::TLateRow;
 
-// A row whose event time is below the one before it.
-struct TDecrease {
-    size_t Row = 0;
-    uint64_t Key = 0;
-};
-
-// From `last`, the key of the time before them, the first of `rows` times that is below the one
-// before it; `last` ends as the key of the last time that is not.
 template <typename T>
-std::optional<TDecrease> FindDecrease(const uint8_t* times, size_t rows, uint64_t& last) {
-    for (size_t row = 0; row < rows; ++row) {
+std::optional<TLateRow> CheckTimes(TPartitionWatermark& watermark, const uint8_t* times, size_t rows,
+    std::unique_ptr<uint8_t[]>& selection)
+{
+    return watermark.Check(rows, [times](size_t row) {
         T time;
         std::memcpy(&time, times + row * sizeof(T), sizeof(T));
-        // A signed time converts sign-extended.
-        uint64_t key = static_cast<uint64_t>(time);
-        if constexpr (std::is_signed_v<T>) {
-            key ^= SignBit;
-        }
-        if (key < last) {
-            return TDecrease{.Row = row, .Key = key};
-        }
-        last = key;
-    }
-    return std::nullopt;
+        return TimeKey(time);
+    }, selection);
 }
 
-std::optional<TDecrease> FindDecrease(const TValueType& type, const uint8_t* times, size_t rows, uint64_t& last) {
+std::optional<TLateRow> CheckTimes(const TValueType& type, TPartitionWatermark& watermark, const uint8_t* times,
+    size_t rows, std::unique_ptr<uint8_t[]>& selection)
+{
     const bool isUnsigned = type.Kind == EValueKind::Unsigned;
     switch (type.Width) {
         case 1:
-            return isUnsigned ? FindDecrease<uint8_t>(times, rows, last) : FindDecrease<int8_t>(times, rows, last);
+            return isUnsigned ? CheckTimes<uint8_t>(watermark, times, rows, selection)
+                : CheckTimes<int8_t>(watermark, times, rows, selection);
         case 2:
-            return isUnsigned ? FindDecrease<uint16_t>(times, rows, last) : FindDecrease<int16_t>(times, rows, last);
+            return isUnsigned ? CheckTimes<uint16_t>(watermark, times, rows, selection)
+                : CheckTimes<int16_t>(watermark, times, rows, selection);
         case 4:
-            return isUnsigned ? FindDecrease<uint32_t>(times, rows, last) : FindDecrease<int32_t>(times, rows, last);
+            return isUnsigned ? CheckTimes<uint32_t>(watermark, times, rows, selection)
+                : CheckTimes<int32_t>(watermark, times, rows, selection);
         case 8:
-            return isUnsigned ? FindDecrease<uint64_t>(times, rows, last) : FindDecrease<int64_t>(times, rows, last);
+            return isUnsigned ? CheckTimes<uint64_t>(watermark, times, rows, selection)
+                : CheckTimes<int64_t>(watermark, times, rows, selection);
         default:
             throw std::logic_error(std::format("Kafka scan: an event time of {} bytes", type.Width));
     }
@@ -80,7 +71,7 @@ std::string TimeText(const TValueType& type, uint64_t key) {
     if (type.Kind == EValueKind::Unsigned) {
         return std::to_string(key);
     }
-    const auto time = static_cast<int64_t>(key ^ SignBit);
+    const auto time = SignedTime(key);
     if (type.Kind == EValueKind::Timestamp) {
         return FormatTimestamp(time);
     }
@@ -114,12 +105,14 @@ TKafkaSource::TKafkaSource(
     const std::optional<std::unordered_set<std::string>>& restrictedColumns,
     std::shared_ptr<const TRawCodec> codec,
     std::optional<std::vector<int32_t>> partitions,
-    TKafkaAttach attach)
+    TKafkaAttach attach,
+    TLateness lateness)
     : Path_(std::move(path))
     , Topic_(std::move(topic))
     , Codec_(std::move(codec))
     , Partitions_(std::move(partitions))
     , Attach_(std::move(attach))
+    , Lateness_(lateness)
 {
     for (const auto& column : columns) {
         if (!restrictedColumns || restrictedColumns->contains(column.Name)) {
@@ -173,40 +166,41 @@ void TKafkaSource::TrackEventTime(const std::string& column) {
         throw std::logic_error(std::format("{}: event time column {} is {}, not an integer, a DATE or a TIMESTAMP",
             Path_, column, found->Type));
     }
-    EventTime_ = TEventTime{.Column = static_cast<size_t>(found - Columns_.begin()), .Type = *type};
+    EventTime_.emplace(static_cast<size_t>(found - Columns_.begin()), *type, Lateness_);
 }
 
+TKafkaSource::TEventTime::TEventTime(size_t column, TValueType type, TLateness lateness)
+    : Column(column)
+    , Type(type)
+    , Watermark(lateness, type.Kind != EValueKind::Unsigned)
+{}
+
 uint64_t TKafkaSource::Watermark() const {
-    if (!EventTime_) {
-        return 0;
-    }
-    const auto key = EventTime_->Last;
-    if (EventTime_->Type.Kind == EValueKind::Unsigned) {
-        return key;
-    }
-    // A time below zero is before every window of HOP, so W stays 0.
-    return key < SignBit ? 0 : key ^ SignBit;
+    return EventTime_ ? EventTime_->Watermark.Watermark() : 0;
+}
+
+uint64_t TKafkaSource::LateRows() const {
+    return EventTime_ ? EventTime_->Watermark.Dropped() : 0;
 }
 
 void TKafkaSource::CheckEventTime(const std::vector<std::string>& values, const std::vector<int64_t>& offsets,
-    const uint8_t* times, size_t rows)
+    const uint8_t* times, size_t rows, std::unique_ptr<uint8_t[]>& selection)
 {
     auto& eventTime = *EventTime_;
-    const auto decrease = FindDecrease(eventTime.Type, times, rows, eventTime.Last);
-    if (!decrease) {
+    const auto late = CheckTimes(eventTime.Type, eventTime.Watermark, times, rows, selection);
+    if (!late) {
         return;
     }
     // The value that holds the row names its offset.
     size_t value = 0;
     size_t end = *Codec_->Rows(values[0]);
-    while (end <= decrease->Row) {
+    while (end <= late->Row) {
         end += *Codec_->Rows(values[++value]);
     }
     throw NQumir::TError(std::format(
-        "{}: Kafka topic '{}' partition {} offset {}: event time {} in column {} is before {}, the time of the row "
-        "before it; event time must not decrease within a partition",
-        Path_, Topic_, (*Partitions_)[0], offsets[value], TimeText(eventTime.Type, decrease->Key),
-        Columns_[eventTime.Column].Name, TimeText(eventTime.Type, eventTime.Last)));
+        "{}: Kafka topic '{}' partition {} offset {}: event time {} in column {} is before {}{}",
+        Path_, Topic_, (*Partitions_)[0], offsets[value], TimeText(eventTime.Type, late->Time),
+        Columns_[eventTime.Column].Name, TimeText(eventTime.Type, late->Bound), eventTime.Watermark.Rule()));
 }
 
 bool TKafkaSource::Read(TRowSet& rowSet, IScanFilter* filter) {
@@ -280,20 +274,25 @@ bool TKafkaSource::Read(TRowSet& rowSet, IScanFilter* filter) {
     // Before the filter: the rows it drops are checked too, and their times move W.
     if (EventTime_) {
         decode(EventTime_->Column);
-        CheckEventTime(values, offsets, batch->Values[EventTime_->Column].get(), rows);
+        CheckEventTime(values, offsets, batch->Values[EventTime_->Column].get(), rows, batch->Selection);
+        // A batch of late rows only is dropped whole.
+        if (batch->Selection && SelectedRows(rows, batch->Selection.get()) == 0) {
+            rowSet = TRowSet{};
+            return true;
+        }
     }
     rowSet = TRowSet{
         .ColumnCount = static_cast<int64_t>(Columns_.size()),
         .RowCount = static_cast<int64_t>(rows),
         .Columns = batch->Columns.data(),
-        .Selection = nullptr,
+        .Selection = batch->Selection.get(),
         .Hash = nullptr,
         .Destroy = DestroyBatch,
         .Private = owner.release(),
         .RefCount = 1,
     };
     // The filter's columns are decoded first: a batch it drops whole decodes no other.
-    const bool filtered = filter && filter->Begin(rows);
+    const bool filtered = filter && filter->Begin(rows, rowSet.Selection);
     if (filtered) {
         for (const auto column : filter->Columns()) {
             decode(static_cast<size_t>(column));
