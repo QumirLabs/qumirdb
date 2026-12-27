@@ -149,16 +149,15 @@ bool TSyntheticSource::Next(TRowSet& rowSet) {
     }
     if (EventTime_) {
         const auto* times = batch->Values[EventTimeColumn_].get();
-        const auto late = EventTime_->Check(static_cast<size_t>(rows), [times](size_t row) {
+        const auto timeKey = [times](size_t row) {
             return TimeKey(static_cast<int64_t>(times[row]));
-        }, batch->Selection);
-        if (late) {
-            throw NQumir::TError(std::format("{}: partition {} row {}: event time {} in column {} is before {}{}",
-                Path_, partition, first + static_cast<int64_t>(late->Row), FormatTimestamp(SignedTime(late->Time)),
-                Spec_->Columns.front().Name, FormatTimestamp(SignedTime(late->Bound)), EventTime_->Rule()));
-        }
-        // A batch of late rows only is dropped whole.
-        if (batch->Selection && SelectedRows(static_cast<size_t>(rows), batch->Selection.get()) == 0) {
+        };
+        const auto error = [&](const TPartitionWatermark::TLateRow& late) {
+            return NQumir::TError(std::format("{}: partition {} row {}: event time {} in column {} is before {}{}",
+                Path_, partition, first + static_cast<int64_t>(late.Row), FormatTimestamp(SignedTime(late.TimeKey)),
+                Spec_->Columns.front().Name, FormatTimestamp(SignedTime(late.BoundKey)), EventTime_->Rule()));
+        };
+        if (!EventTime_->Check(static_cast<size_t>(rows), timeKey, batch->Selection, error)) {
             rowSet = TRowSet{};
             return true;
         }

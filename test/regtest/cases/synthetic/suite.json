@@ -6,9 +6,10 @@
     "batches": {"synthetic": {"seed": 3, "partitions": 2, "rows": 300000, "rate": 1000, "time": "ts", "columns": "part partition, v i64 0 1000000"}},
     "jittered": {"synthetic": {"seed": 11, "partitions": 2, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000, "jitter": 5000, "lateness": 5000, "time": "ts", "columns": "part partition, v i64 0 1000000"}},
     "late": {"synthetic": {"seed": 12, "partitions": 2, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000, "jitter": 20000, "lateness": 5000, "time": "ts", "columns": "part partition, v i64 0 1000000"}},
+    "unbounded": {"synthetic": {"seed": 12, "partitions": 2, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000, "jitter": 20000, "late": "drop", "time": "ts", "columns": "part partition, v i64 0 1000000"}},
     "strict": {"synthetic": {"seed": 12, "partitions": 1, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000, "jitter": 20000, "lateness": 5000, "late": "fail", "time": "ts", "columns": "part partition, v i64 0 1000000"}}
   },
-  "tables": {"sensors": "sensors", "readings": "readings", "batches": "batches", "jittered": "jittered", "late": "late", "strict": "strict"},
+  "tables": {"sensors": "sensors", "readings": "readings", "batches": "batches", "jittered": "jittered", "late": "late", "unbounded": "unbounded", "strict": "strict"},
   "variants": ["single", "threaded"],
   "cases": {
     "values.sql": {"order": "unordered"},
@@ -19,6 +20,7 @@
     "jitter_within_lateness.sql": {"order": "unordered"},
     "late_rows.sql": {"order": "unordered"},
     "late_rows_count.sql": {"order": "unordered"},
+    "late_rows_without_lateness.sql": {"order": "unordered"},
     "error_late_row.sql": {"expect_error": true}
   }
 }

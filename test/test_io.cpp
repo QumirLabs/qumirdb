@@ -2651,7 +2651,8 @@ TEST(SyntheticSource, DropsTheRowsBelowTheWatermarkOfTheirBatch) {
     };
     expectError("", ", the time of the row before it; event time must not decrease within a partition");
     expectError("lateness = 5000\nlate = fail\n",
-        ", the watermark of the partition with lateness 5000; late = fail fails the query on a late row");
+        ", the latest time of the earlier batches of the partition less the lateness 5000; late = fail fails the "
+        "query on a late row");
 }
 
 // Each check of a [synthetic] text fails the load, naming the table and the key at fault.

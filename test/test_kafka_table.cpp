@@ -564,7 +564,8 @@ TEST(KafkaSource, FailsOnAnEventTimeThatGoesDown) {
         EXPECT_EQ(source->Watermark(), 5u);
         inbox->Push({{.Offset = 1, .Value = Pack({{6, 7, 1.0, 20000}, {4, 7, 1.0, 20000}})}});
         expectError(*source, "t.kafka: Kafka topic 'events' partition 0 offset 1: event time 4 in column ts is before "
-            "5, the watermark of the partition with lateness 3; late = fail fails the query on a late row");
+            "5, the latest time of the earlier batches of the partition less the lateness 3; late = fail fails the "
+            "query on a late row");
     }
     {
         // An unsigned time goes on up past the sign bit of its width.

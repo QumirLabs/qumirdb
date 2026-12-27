@@ -81,8 +81,8 @@ private:
 
     bool Read(TRowSet& rowSet, IScanFilter* filter);
     // Checks `times`, the event-time column of `values`: fails the query at the first late row, or
-    // unselects the late rows in `selection`.
-    void CheckEventTime(const std::vector<std::string>& values, const std::vector<int64_t>& offsets,
+    // unselects the late rows in `selection`. False when no row is kept.
+    bool CheckEventTime(const std::vector<std::string>& values, const std::vector<int64_t>& offsets,
         const uint8_t* times, size_t rows, std::unique_ptr<uint8_t[]>& selection);
 
     const std::string Path_;

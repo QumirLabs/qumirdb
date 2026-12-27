@@ -29,14 +29,14 @@ TPartitionWatermark::TPartitionWatermark(TLateness lateness, bool isSigned)
     , Signed_(isSigned)
 {}
 
-uint64_t TPartitionWatermark::BoundKey() const
+uint64_t TPartitionWatermark::FloorKey() const
 {
     return Max_ > Lateness_.Bound ? Max_ - Lateness_.Bound : 0;
 }
 
 uint64_t TPartitionWatermark::Watermark() const
 {
-    const auto key = BoundKey();
+    const auto key = FloorKey();
     if (!Signed_) {
         return key;
     }
@@ -53,8 +53,8 @@ std::string TPartitionWatermark::Rule() const
     if (Lateness_.Bound == 0) {
         return ", the time of the row before it; event time must not decrease within a partition";
     }
-    return std::format(", the watermark of the partition with lateness {}; late = fail fails the query on a late row",
-        Lateness_.Bound);
+    return std::format(", the latest time of the earlier batches of the partition less the lateness {}; "
+        "late = fail fails the query on a late row", Lateness_.Bound);
 }
 
 } // namespace NQdb

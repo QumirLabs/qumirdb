@@ -34,34 +34,35 @@ void DestroyBatch(TRowSet* rowSet) {
 
 using TLateRow = TPartitionWatermark::TLateRow;
 
-template <typename T>
-std::optional<TLateRow> CheckTimes(TPartitionWatermark& watermark, const uint8_t* times, size_t rows,
-    std::unique_ptr<uint8_t[]>& selection)
+template <typename T, typename TErrorOf>
+bool CheckTimes(TPartitionWatermark& watermark, const uint8_t* times, size_t rows,
+    std::unique_ptr<uint8_t[]>& selection, const TErrorOf& error)
 {
     return watermark.Check(rows, [times](size_t row) {
         T time;
         std::memcpy(&time, times + row * sizeof(T), sizeof(T));
         return TimeKey(time);
-    }, selection);
+    }, selection, error);
 }
 
-std::optional<TLateRow> CheckTimes(const TValueType& type, TPartitionWatermark& watermark, const uint8_t* times,
-    size_t rows, std::unique_ptr<uint8_t[]>& selection)
+template <typename TErrorOf>
+bool CheckTimes(const TValueType& type, TPartitionWatermark& watermark, const uint8_t* times, size_t rows,
+    std::unique_ptr<uint8_t[]>& selection, const TErrorOf& error)
 {
     const bool isUnsigned = type.Kind == EValueKind::Unsigned;
     switch (type.Width) {
         case 1:
-            return isUnsigned ? CheckTimes<uint8_t>(watermark, times, rows, selection)
-                : CheckTimes<int8_t>(watermark, times, rows, selection);
+            return isUnsigned ? CheckTimes<uint8_t>(watermark, times, rows, selection, error)
+                : CheckTimes<int8_t>(watermark, times, rows, selection, error);
         case 2:
-            return isUnsigned ? CheckTimes<uint16_t>(watermark, times, rows, selection)
-                : CheckTimes<int16_t>(watermark, times, rows, selection);
+            return isUnsigned ? CheckTimes<uint16_t>(watermark, times, rows, selection, error)
+                : CheckTimes<int16_t>(watermark, times, rows, selection, error);
         case 4:
-            return isUnsigned ? CheckTimes<uint32_t>(watermark, times, rows, selection)
-                : CheckTimes<int32_t>(watermark, times, rows, selection);
+            return isUnsigned ? CheckTimes<uint32_t>(watermark, times, rows, selection, error)
+                : CheckTimes<int32_t>(watermark, times, rows, selection, error);
         case 8:
-            return isUnsigned ? CheckTimes<uint64_t>(watermark, times, rows, selection)
-                : CheckTimes<int64_t>(watermark, times, rows, selection);
+            return isUnsigned ? CheckTimes<uint64_t>(watermark, times, rows, selection, error)
+                : CheckTimes<int64_t>(watermark, times, rows, selection, error);
         default:
             throw std::logic_error(std::format("Kafka scan: an event time of {} bytes", type.Width));
     }
@@ -183,24 +184,22 @@ uint64_t TKafkaSource::LateRows() const {
     return EventTime_ ? EventTime_->Watermark.Dropped() : 0;
 }
 
-void TKafkaSource::CheckEventTime(const std::vector<std::string>& values, const std::vector<int64_t>& offsets,
+bool TKafkaSource::CheckEventTime(const std::vector<std::string>& values, const std::vector<int64_t>& offsets,
     const uint8_t* times, size_t rows, std::unique_ptr<uint8_t[]>& selection)
 {
     auto& eventTime = *EventTime_;
-    const auto late = CheckTimes(eventTime.Type, eventTime.Watermark, times, rows, selection);
-    if (!late) {
-        return;
-    }
-    // The value that holds the row names its offset.
-    size_t value = 0;
-    size_t end = *Codec_->Rows(values[0]);
-    while (end <= late->Row) {
-        end += *Codec_->Rows(values[++value]);
-    }
-    throw NQumir::TError(std::format(
-        "{}: Kafka topic '{}' partition {} offset {}: event time {} in column {} is before {}{}",
-        Path_, Topic_, (*Partitions_)[0], offsets[value], TimeText(eventTime.Type, late->Time),
-        Columns_[eventTime.Column].Name, TimeText(eventTime.Type, late->Bound), eventTime.Watermark.Rule()));
+    return CheckTimes(eventTime.Type, eventTime.Watermark, times, rows, selection, [&](const TLateRow& late) {
+        // The value that holds the row names its offset.
+        size_t value = 0;
+        size_t end = *Codec_->Rows(values[0]);
+        while (end <= late.Row) {
+            end += *Codec_->Rows(values[++value]);
+        }
+        return NQumir::TError(std::format(
+            "{}: Kafka topic '{}' partition {} offset {}: event time {} in column {} is before {}{}",
+            Path_, Topic_, (*Partitions_)[0], offsets[value], TimeText(eventTime.Type, late.TimeKey),
+            Columns_[eventTime.Column].Name, TimeText(eventTime.Type, late.BoundKey), eventTime.Watermark.Rule()));
+    });
 }
 
 bool TKafkaSource::Read(TRowSet& rowSet, IScanFilter* filter) {
@@ -274,9 +273,7 @@ bool TKafkaSource::Read(TRowSet& rowSet, IScanFilter* filter) {
     // Before the filter: the rows it drops are checked too, and their times move W.
     if (EventTime_) {
         decode(EventTime_->Column);
-        CheckEventTime(values, offsets, batch->Values[EventTime_->Column].get(), rows, batch->Selection);
-        // A batch of late rows only is dropped whole.
-        if (batch->Selection && SelectedRows(rows, batch->Selection.get()) == 0) {
+        if (!CheckEventTime(values, offsets, batch->Values[EventTime_->Column].get(), rows, batch->Selection)) {
             rowSet = TRowSet{};
             return true;
         }
