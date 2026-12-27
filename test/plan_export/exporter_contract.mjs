@@ -59,6 +59,35 @@ async function schemaTypes({ qdb, ozType }) {
   assert.match(legacy.error?.message || '', /Nullable expects one type argument/);
 }
 
+// The nested columns of a Parquet file, whose leaves have the names of flat ones: a query that reads
+// none of them runs, any other is refused as in native qdb.
+async function nestedColumns({ qdb, parquet }) {
+  const leaf = name => ({ name, type: 'INT64', repetition_type: 'REQUIRED' });
+  const group = (name, num_children, converted_type) => ({ name, num_children, converted_type });
+  const request = singleColumnRequest('SELECT key FROM t WHERE value > 1', 'i64');
+  const [table] = request.dataset.tables;
+  table.columns = parquet.schemaFields({ schema: [
+    group('schema', 6),
+    group('st', 2), leaf('key'), group('inner', 1), leaf('value'),
+    leaf('key'),
+    group('m', 1, 'MAP'), group('key_value', 2), leaf('key'), leaf('value'),
+    leaf('value'),
+    { ...leaf('repeated'), repetition_type: 'REPEATED' },
+    group('l', 1, 'LIST'), group('list', 1), leaf('element'),
+  ] });
+  assert.deepEqual(table.columns.map(({ name, type }) => `${name} ${type}`),
+    ['st STRUCT', 'key i64', 'm MAP', 'value i64', 'repeated LIST', 'l LIST']);
+
+  const bundle = await runExporter(qdb, request);
+  assert.equal(bundle.ok, true, bundle.error?.message);
+  const source = bundle.exec.nodes.find(node => node.kind === 'source');
+  assert.deepEqual(source.columns.map(({ name }) => name), ['key', 'value']);
+  for (const sql of ['SELECT st FROM t', 'SELECT * FROM t']) {
+    const refused = await runExporter(qdb, { ...request, sql });
+    assert.match(refused.error?.message ?? '', /column "st" has unsupported type STRUCT/, sql);
+  }
+}
+
 async function typeErrorDiagnostics({ qdb }) {
   const request = singleColumnRequest("SELECT amount + amount AS bad FROM t", 'string');
   request.options.embedWasm = true;
@@ -150,6 +179,7 @@ async function partialAggregatesStayNative({ qdb, regtest, runtime }) {
 export function tests(context) {
   return [
     { name: 'exporter/schema-types', run: () => schemaTypes(context) },
+    { name: 'exporter/nested-columns', run: () => nestedColumns(context) },
     { name: 'exporter/graphs-only', run: () => graphsOnly(context) },
     { name: 'exporter/type-error-diagnostics', run: () => typeErrorDiagnostics(context) },
     { name: 'exporter/runtime-filters-stay-native', run: () => runtimeFiltersStayNative(context) },

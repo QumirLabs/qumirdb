@@ -149,28 +149,36 @@ function parquetConvertedType(type) {
   ][type] || '';
 }
 
-function schemaFields(metadata) {
+// The type of a field with a value per row, else the name of a type the engine lacks: as in native
+// qdb, the column is listed and a query that reads it is refused.
+function fieldType(field, children) {
+  if (field.repetition_type === 'REPEATED') {
+    return 'LIST';
+  }
+  if (children > 0) {
+    return field.logical_type?.type ?? field.converted_type ?? 'STRUCT';
+  }
+  const type = parquetType(field);
+  return printType(parquetNullable(field) ? Type.named('Nullable', [type]) : type);
+}
+
+// The columns are the top-level fields; a leaf below them may have the name of a column. Elements
+// follow the root depth-first, so `nested` counts those left in the subtree of the last column.
+export function schemaFields(metadata) {
   const schema = metadata.schema || metadata.schemaElements || metadata.schema_elements || [];
   if (!Array.isArray(schema)) {
     throw new Error('parquet schema is not an array');
   }
-  return schema
-    .filter(field => field?.name)
-    .filter(field => {
-      const children = field.num_children ?? field.numChildren ?? 0;
-      return children === 0;
-    })
-    .filter((field, index) => index > 0 || field.type || field.physicalType)
-    .map(field => {
-      let type = parquetType(field);
-      if (parquetNullable(field)) {
-        type = Type.named('Nullable', [type]);
-      }
-      return {
-        name: field.name,
-        type: printType(type)
-      };
-    });
+  const fields = [];
+  let nested = 0;
+  for (const field of schema.slice(1)) {
+    const children = field.num_children ?? field.numChildren ?? 0;
+    if (nested === 0 && field.name) {
+      fields.push({ name: field.name, type: fieldType(field, children) });
+    }
+    nested = Math.max(nested - 1, 0) + children;
+  }
+  return fields;
 }
 
 function rowGroupStats(metadata) {

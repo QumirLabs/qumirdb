@@ -34,6 +34,7 @@ async function main() {
       + '<exec goldens> [--canonize] [--xml <junit.xml>]');
   }
   const runtimeFile = path.resolve(runtimePath);
+  const staticModule = name => import(pathToFileURL(path.join(path.dirname(runtimeFile), name)).href);
   const context = {
     qdb,
     regtest,
@@ -41,7 +42,8 @@ async function main() {
     canonize,
     printGoldens,
     runtime: await import(pathToFileURL(runtimeFile).href),
-    ozType: await import(pathToFileURL(path.join(path.dirname(runtimeFile), 'oz_type.js')).href),
+    ozType: await staticModule('oz_type.js'),
+    parquet: await staticModule('browser_parquet.js'),
   };
   const tests = [execSnapshots, exporterContract, bitmapAbi, instrumentation, kernelTask, wasmCache]
     .flatMap(module => module.tests(context));
