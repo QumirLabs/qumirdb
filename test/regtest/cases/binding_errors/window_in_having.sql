@@ -1,0 +1,1 @@
+SELECT x FROM t GROUP BY x HAVING rank() OVER (ORDER BY x) > 1;

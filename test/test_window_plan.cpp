@@ -301,22 +301,11 @@ TEST(WindowPlan, ScalarSubqueryIgnoresInListTemporaryForCorrelation) {
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
 }
 
-TEST(WindowPlan, WindowOutsideSelectListRejected) {
+TEST(WindowPlan, WindowInIndependentSubqueryInWhereIsAllowed) {
     NQdb::TMockSource t({"a", "b"});
     std::map<std::string, ITable*> tables = {{"t", &t}};
 
-    // Windows are only valid in the SELECT list / ORDER BY; elsewhere they must
-    // yield a clean error rather than crashing in later passes.
-    auto inWhere = TryBuildSqlPlan(
-        "SELECT a FROM t WHERE rank() OVER (ORDER BY b) > 1", tables);
-    EXPECT_FALSE(inWhere.has_value());
-
-    auto inHaving = TryBuildSqlPlan(
-        "SELECT a FROM t GROUP BY a HAVING rank() OVER (ORDER BY a) > 1", tables);
-    EXPECT_FALSE(inHaving.has_value());
-
-    // A window inside an independent subquery in WHERE is that subquery's own,
-    // and must NOT be rejected here.
+    // A window inside an independent subquery in WHERE is that subquery's own.
     auto inSubqueryOk = TryBuildSqlPlan(
         "SELECT a FROM t WHERE a IN "
         "(SELECT b FROM (SELECT b, rank() OVER (ORDER BY b) rk FROM t) s WHERE rk = 1)",

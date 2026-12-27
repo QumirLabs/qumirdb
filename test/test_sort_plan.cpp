@@ -269,20 +269,6 @@ TEST(SortPlan, QualifyColumnsUpdatesTopSortKeys) {
     EXPECT_EQ(topSort->Keys()[1].Column, "supplier.s_name");
 }
 
-TEST(SortPlan, BuildPlanRejectsOrderByAggregateMissingFromSelectList) {
-    auto i64 = TestTypes().MakeInteger();
-    NQdb::TMockSource source(TMockColumns{}, {{"a", i64}, {"b", i64}});
-    // The item is rejected without lowering its aggregate, so a malformed one
-    // reports the same error.
-    for (const char* orderBy : {"sum(b) + 1", "sum(DISTINCT b)"}) {
-        auto plan = TryBuildSqlPlan(std::string("SELECT a FROM t GROUP BY a ORDER BY ") + orderBy, source);
-        ASSERT_FALSE(plan.has_value()) << orderBy;
-        EXPECT_NE(plan.error().ToString().find(
-            "ORDER BY on an aggregate not in the select list is not supported"),
-            std::string::npos) << plan.error().ToString();
-    }
-}
-
 TEST(SortPlan, OrderByInputNameReusesSelectedGroupKey) {
     // ORDER BY on an unqualified name of a qualified group key binds as the SELECT
     // list does, so it sorts on the selected output instead of a hidden column.

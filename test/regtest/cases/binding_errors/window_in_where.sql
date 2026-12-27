@@ -1,0 +1,1 @@
+SELECT x FROM t WHERE rank() OVER (ORDER BY y) > 1;
