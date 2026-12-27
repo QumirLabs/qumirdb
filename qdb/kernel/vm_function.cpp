@@ -295,7 +295,14 @@ std::expected<int64_t, std::string> TVmFunction::EvalRaw(
     try {
         auto result = Impl_->Interpreter->Invoke(*Impl_->Entry, std::move(args));
         if (!result) {
-            return std::unexpected(result.error().what());
+            // Invoke reports a throwing runtime call as "function `NAME' failed: MESSAGE";
+            // the caller gets MESSAGE, as the JIT reports it.
+            std::string message = result.error().what();
+            const std::string context = "function `" + Impl_->Entry->Name + "' failed: ";
+            if (message.starts_with(context)) {
+                message.erase(0, context.size());
+            }
+            return std::unexpected(std::move(message));
         }
         return *result;
     } catch (...) {
