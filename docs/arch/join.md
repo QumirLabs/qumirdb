@@ -19,9 +19,10 @@ functions, output materialization, and optional residual predicates.
 The row join looks a probe batch up in the passes of the row table, as the
 [row layout of the aggregate](aggregation.md#row-layout) does, so the cache misses of
 different rows overlap. A round of passes takes a chunk of the batch, not all of it:
-the passes hand each other a few values per row, and those of a whole batch would
-leave the core's cache before the next pass reads them. It is the trade-off of the
-vector size in Boncz et al., "MonetDB/X100: Hyper-Pipelining Query Execution"
+the passes hand each other a few values per row, and those of a large chunk leave the
+core's cache before the next pass reads them, while a small chunk pays the fixed cost of
+a round too often and overlaps fewer misses. It is the trade-off of the vector size in
+Boncz et al., "MonetDB/X100: Hyper-Pipelining Query Execution"
 ([CIDR 2005](https://www.cidrdb.org/cidr2005/papers/P19.pdf)).
 
 The important performance property is adaptive streaming after one input side

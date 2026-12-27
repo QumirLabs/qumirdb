@@ -15,7 +15,7 @@
   ;; a partition. Linear probing stops at an empty entry or a salt match; only
   ;; then is the row's key compared.
   ;;
-  ;; A batch is looked up in passes over one scratch slot per row: the caller
+  ;; A chunk of a batch is looked up in passes over one scratch slot per row: the caller
   ;; fills the hashes and keys, rt_seek_all walks every row to its first
   ;; candidate entry, and the caller compares the keys there and sends the rows
   ;; that collided on through rt_seek_work. The rows of a pass are independent,

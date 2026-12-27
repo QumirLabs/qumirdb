@@ -321,11 +321,11 @@ enum class ERowJoinMatch : int64_t {
     Skip = 3,
 };
 
-// jr_probe_batch(table, scratch, batch, key_columns, pairs, strings) -> bool:
-// chunk by chunk of the batch, reads the key and hash of every selected probe
-// row into the scratch, then runs the pointer pass of the row table
-// (rt_seek_all) and the key pass of join_rows.oz (jr_probe_candidates), which
-// acts on a match by onMatch. False when an allocation failed. With
+// jr_probe_batch(table, scratch, batch, first, end, key_columns, pairs, strings)
+// -> bool: reads the key and hash of every selected probe row of [first, end)
+// into the scratch, then runs the pointer pass of the row table (rt_seek_all)
+// and the key pass of join_rows.oz (jr_probe_candidates), which acts on a match
+// by onMatch. False when an allocation failed. With
 // hasResidual a build row matches only when jr_residual accepts the pair. With
 // emitUnmatched, a selected row without a match, NULL keys included, gets one
 // pair with a null row pointer: the preserved side of an outer join, or the
