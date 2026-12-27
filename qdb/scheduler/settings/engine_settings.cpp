@@ -132,8 +132,6 @@ TEngineConfigBuilder BuildEngineConfig() {
         "Execution mode.");
     b.Size("workers", [](auto& s) -> auto& { return s.Scheduler.Scheduler.WorkerCount; },
         "Worker threads; the default is the logical CPU count.", 1);
-    b.Size("ready_queue_capacity", [](auto& s) -> auto& { return s.Scheduler.Scheduler.ReadyQueueCapacity; },
-        "Capacity of the queue of ready tasks.", 1);
     b.Size("status_period_ms", [](auto& s) -> auto& { return s.Scheduler.Scheduler.StatusPeriodMs; },
         "Period in milliseconds of a compute actor's status message to its query actor; a query actor on "
         "another node that answers none of 10 in a row is lost, and the compute actor stops its graph.", 1);
@@ -152,10 +150,6 @@ TEngineConfigBuilder BuildEngineConfig() {
         "Cap on scan tasks per source; 0 chooses from the scan size, workers and consumers.");
     b.Size("target_rows_per_task", [](auto& s) -> auto& { return s.Scheduler.ScanSplit.TargetRowsPerTask; },
         "Rows a scan task aims to read.", 1);
-    b.Size("target_bytes_per_task", [](auto& s) -> auto& { return s.Scheduler.ScanSplit.TargetBytesPerTask; },
-        "Bytes a scan task aims to read.", 1);
-    b.Size("tiny_input_rows", [](auto& s) -> auto& { return s.Scheduler.ScanSplit.TinyInputRowsThreshold; },
-        "Scans of at most this many rows are not split; 0 splits every scan.");
     b.Size("morsel_rows", [](auto& s) -> auto& { return s.Scheduler.ScanSplit.MorselRows; },
         "Least rows of a morsel that the lanes of a split scan take in turn; 0 keeps static ranges.");
     b.Bool("dictionary_strings", [](auto& s) -> auto& { return s.Scheduler.Scan.DictionaryStrings; },
@@ -166,8 +160,6 @@ TEngineConfigBuilder BuildEngineConfig() {
     b.Enum("table", NScheduler::JoinTableKindNames, NScheduler::ParseJoinTableKind,
         [](auto& s) -> auto& { return s.Scheduler.Join.Table; },
         "Hash table of equi-joins with a fixed build side: row serves inner, outer, SEMI and ANTI joins.");
-    b.Size("row_probe_hold_bytes", [](auto& s) -> auto& { return s.Scheduler.Join.RowJoinProbeHoldBytes; },
-        "Probe bytes a row join task holds while its build runs; 0 disables the hold.");
     b.Bool("runtime_filters", [](auto& s) -> auto& { return s.Optimizer.EnableRuntimeFilters; },
         "Push join runtime filters to the probe side scans.");
     b.Bool("force_runtime_filters", [](auto& s) -> auto& { return s.Optimizer.ForceRuntimeFilters; },
@@ -178,14 +170,10 @@ TEngineConfigBuilder BuildEngineConfig() {
         "Partition count of a hash shuffle; 0 chooses from the input lanes, the estimated rows and the workers.");
     b.Size("max_partitions", [](auto& s) -> auto& { return s.Scheduler.HashShuffle.MaxPartitionCount; },
         "Upper bound of the partition count; 0 means no bound beyond partitions.");
-    b.Size("queue", [](auto& s) -> auto& { return s.Scheduler.HashShuffle.MaxQueuedRowsetsPerLane; },
-        "Rowset queue capacity per shuffle lane.", 1);
     b.Size("target_rows", [](auto& s) -> auto& { return s.Scheduler.HashShuffle.TargetOutputBatchRows; },
         "Target rows per materialized shuffle batch.", 1);
     b.Size("max_rows", [](auto& s) -> auto& { return s.Scheduler.HashShuffle.MaxOutputBatchRows; },
         "Maximum rows per materialized shuffle batch.", 1);
-    b.Size("target_bytes", [](auto& s) -> auto& { return s.Scheduler.HashShuffle.TargetOutputBatchBytes; },
-        "Byte target per materialized shuffle batch.", 1);
 
     b.Section("aggregate");
     b.Enum("cascade_global", NScheduler::GlobalCascadeModeNames, NScheduler::ParseGlobalCascadeMode,

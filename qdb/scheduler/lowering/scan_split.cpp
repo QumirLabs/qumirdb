@@ -8,6 +8,8 @@ namespace NQdb {
 namespace NScheduler {
 namespace {
 
+constexpr size_t ScanTaskTargetBytes = 64 * 1024 * 1024;
+
 TScanSplit MakeSingleSplit(
     const std::vector<TScanRowGroup>& rowGroups,
     bool serialRead)
@@ -52,7 +54,7 @@ size_t ChooseScanTaskCount(
     };
     const uint64_t sizeTasks = std::max({
         tasksFor(rows, settings.ScanSplit.TargetRowsPerTask),
-        tasksFor(bytes, settings.ScanSplit.TargetBytesPerTask),
+        tasksFor(bytes, ScanTaskTargetBytes),
         uint64_t{1}});
 
     size_t budget = std::min(workers, rowGroups.size());
@@ -71,19 +73,8 @@ std::vector<TScanSplit> BuildScanSplits(
         return {};
     }
 
-    auto totalRows = int64_t{0};
-    for (const auto& rowGroup : rowGroups) {
-        totalRows += rowGroup.RowCount;
-    }
-
     const auto maxTasks = std::max<size_t>(settings.MaxScanTasks, 1);
-    if (
-        settings.Strategy == EScanSplitStrategy::SerialRead ||
-        maxTasks == 1 ||
-        (
-            settings.TinyInputRowsThreshold &&
-            totalRows <= static_cast<int64_t>(settings.TinyInputRowsThreshold)))
-    {
+    if (settings.Strategy == EScanSplitStrategy::SerialRead || maxTasks == 1) {
         return {MakeSingleSplit(rowGroups, true)};
     }
 

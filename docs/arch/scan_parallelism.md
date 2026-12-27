@@ -20,10 +20,10 @@ budget = W if the source feeds a join, otherwise 2 * W
 max_tasks = min(size_tasks, G, budget)
 ```
 
-The grain settings are `ScanSplit.TargetRowsPerTask` and `TargetBytesPerTask`;
-zero disables that size dimension. Missing size estimates leave the source
-serial. An empty pruned scan produces an empty source task. Join detection
-follows shared CTE materializations as well as ordinary operator inputs.
+The row grain is the setting `ScanSplit.TargetRowsPerTask`; zero disables it.
+Missing size estimates leave the source serial. An empty pruned scan produces
+an empty source task. Join detection follows shared CTE materializations as
+well as ordinary operator inputs.
 
 The worker cap for join inputs limits fan-in and queue overhead. Large scans
 without joins can use additional lanes to overlap scan and downstream work.

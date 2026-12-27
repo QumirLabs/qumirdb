@@ -100,9 +100,7 @@ TEST(EngineSettings, EveryDefaultSurvivesApplyingTheWholeDump) {
     const TEngineSettings defaults;
     EXPECT_EQ(settings.Scheduler.Scheduler.WorkerCount, defaults.Scheduler.Scheduler.WorkerCount);
     EXPECT_EQ(settings.Scheduler.Scheduler.Mode, defaults.Scheduler.Scheduler.Mode);
-    EXPECT_EQ(settings.Scheduler.ScanSplit.TargetBytesPerTask, defaults.Scheduler.ScanSplit.TargetBytesPerTask);
     EXPECT_EQ(settings.Scheduler.HashShuffle.TargetOutputBatchRows, defaults.Scheduler.HashShuffle.TargetOutputBatchRows);
-    EXPECT_EQ(settings.Scheduler.Join.RowJoinProbeHoldBytes, defaults.Scheduler.Join.RowJoinProbeHoldBytes);
     EXPECT_EQ(settings.Scheduler.Aggregate.PartialMinInputRows, defaults.Scheduler.Aggregate.PartialMinInputRows);
     EXPECT_EQ(settings.Scheduler.Aggregate.CascadeGlobal, defaults.Scheduler.Aggregate.CascadeGlobal);
     EXPECT_EQ(settings.Scheduler.Aggregate.Table, defaults.Scheduler.Aggregate.Table);
@@ -221,7 +219,7 @@ std::filesystem::path WriteIni(const std::string& name, const std::string& text)
 TEST(EngineSettings, SourcesApplyInOrder) {
     // defaults < default file < --config file < overrides
     const auto defaultFile = WriteIni(
-        "qdb_test_default.ini", "[scan]\nmax_tasks = 1\n[queue]\ndepth = 2\n[shuffle]\nqueue = 3\n");
+        "qdb_test_default.ini", "[scan]\nmax_tasks = 1\n[queue]\ndepth = 2\n[shuffle]\npartitions = 3\n");
     const auto configFile = WriteIni("qdb_test_config.ini", "[scan]\nmax_tasks = 5\n[queue]\ndepth = 6\n");
     auto config = MakeConfig();
     const std::vector<std::string> overrides = { "scan:max_tasks=9" };
@@ -229,7 +227,7 @@ TEST(EngineSettings, SourcesApplyInOrder) {
     ASSERT_TRUE(loaded.has_value()) << loaded.error();
     EXPECT_EQ(config.GetInt("scan", "max_tasks"), 9);
     EXPECT_EQ(config.GetInt("queue", "depth"), 6);
-    EXPECT_EQ(config.GetInt("shuffle", "queue"), 3);
+    EXPECT_EQ(config.GetInt("shuffle", "partitions"), 3);
     EXPECT_EQ(config.GetInt("shuffle", "target_rows"), 16 * 1024);
     std::filesystem::remove(defaultFile);
     std::filesystem::remove(configFile);

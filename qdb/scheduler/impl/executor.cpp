@@ -27,7 +27,6 @@ std::expected<void, NQumir::TError> TSchedulerExecutor::Run() {
             Graph_,
             Workers_,
             std::max<size_t>(Settings_.Scheduler.WorkerCount, 1),
-            Settings_.Scheduler.ReadyQueueCapacity,
             Settings_.Scheduler.MemoryAllocator);
         auto result = scheduler.Run();
         Stats_ = scheduler.Stats();

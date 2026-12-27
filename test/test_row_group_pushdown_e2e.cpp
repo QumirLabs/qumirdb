@@ -203,7 +203,6 @@ TRunResult RunQuery(
         settings.Scheduler.WorkerCount = 4;
         settings.ScanSplit.MaxScanTasks = 0;
         settings.ScanSplit.TargetRowsPerTask = 1;
-        settings.ScanSplit.TargetBytesPerTask = 0;
     }
     settings.Instrumentation.RowGroupPredicate = enablePruning;
     settings.Instrumentation.Output = &diagnostics;
@@ -385,7 +384,6 @@ TEST(RowGroupPushdownE2E, AutoJoinRunsWithUnequalSourceWidths) {
     settings.Scheduler.Mode = NScheduler::EExecutionMode::ThreadedScheduler;
     settings.Scheduler.WorkerCount = 2;
     settings.ScanSplit.TargetRowsPerTask = 1;
-    settings.ScanSplit.TargetBytesPerTask = 0;
     settings.HashShuffle.PartitionCount = 2;
     auto lowered = NScheduler::LowerPlanToGraph(plan, SharedTestTypes(), settings, nullptr, TestAnnotation());
     std::unordered_map<std::string, size_t> lanes;
@@ -458,7 +456,6 @@ TEST(RowGroupPushdownE2E, RuntimeFilterKeyRangeBindsProbeScan) {
     settings.Scheduler.Mode = NScheduler::EExecutionMode::ThreadedScheduler;
     settings.Scheduler.WorkerCount = 2;
     settings.ScanSplit.TargetRowsPerTask = 1;
-    settings.ScanSplit.TargetBytesPerTask = 0;
     auto lowered = NScheduler::LowerPlanToGraph(plan, SharedTestTypes(), settings, nullptr, TestAnnotation());
     size_t filteredLanes = 0;
     size_t rangeLanes = 0;

@@ -380,8 +380,7 @@ struct TComputeActor : public IBehaviorActor {
             });
         }
         Scheduler = std::make_unique<NScheduler::TThreadedScheduler>(
-            Graph, Resources->Workers, SchedulerSettings.WorkerCount, SchedulerSettings.ReadyQueueCapacity,
-            SchedulerSettings.MemoryAllocator
+            Graph, Resources->Workers, SchedulerSettings.WorkerCount, SchedulerSettings.MemoryAllocator
         );
         Scheduler->BindFailureNotifier([channel = ActorChannel] {
             channel->NotifyFailure();

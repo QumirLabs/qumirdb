@@ -58,18 +58,6 @@ TEST(SchedulerScanSplit, SplitsEvenlyAndCapsAtMaxTasks) {
     EXPECT_EQ(splits[1].RowCount, 70);
 }
 
-TEST(SchedulerScanSplit, KeepsTinyInputsSerial) {
-    TScanSplitSettings settings;
-    settings.Strategy = EScanSplitStrategy::Auto;
-    settings.MaxScanTasks = 8;
-    settings.TinyInputRowsThreshold = 100;
-
-    auto splits = BuildScanSplits(RowGroups(), settings);
-
-    ASSERT_EQ(splits.size(), 1u);
-    EXPECT_TRUE(splits[0].SerialRead);
-}
-
 TEST(SchedulerScanSplit, SplitsContiguousRangesEvenly) {
     TScanSplitSettings settings;
     settings.MaxScanTasks = 2;
