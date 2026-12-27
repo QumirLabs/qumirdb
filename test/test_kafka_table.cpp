@@ -286,12 +286,14 @@ TEST(KafkaTable, RefusesAReadThatStartsAndEndsAtTheEnd) {
         std::string::npos) << error;
 }
 
-TEST(KafkaTable, RefusesABadLateness) {
+TEST(KafkaTable, RefusesBadEventTimeKeys) {
     const std::pair<std::string_view, std::string_view> cases[] = {
         {"lateness = -1", "invalid value '-1' for 'lateness'"},
         {"lateness = 1.5", "invalid value '1.5' for 'lateness'"},
         {"late = keep", "invalid value 'keep' for 'late': expected one of: drop, fail"},
         {"idle_timeout = -1", "invalid value '-1' for 'idle_timeout'"},
+        {"end = latest\nidle_timeout = 100",
+            "'idle_timeout' with 'end = latest' in [kafka]: a read that ends at its end offset is never idle"},
     };
     for (const auto& [line, expected] : cases) {
         const auto error = LoadError(std::format("{}{}\n", EventsFile, line));
@@ -441,6 +443,33 @@ TEST(KafkaSource, WaitsForAnEmptyInbox) {
     EXPECT_EQ(*wakes, 2);
     EXPECT_FALSE(source->Next(rows));
     EXPECT_FALSE(source->Waiting());
+}
+
+// The scan is idle once it has taken the messages up to the end MarkIdle named, and not while a
+// message that came since waits in the inbox: an idle mark before its rows would let the merges
+// raise W past them.
+TEST(KafkaSource, IsIdleOnlyWithNoMessageWaiting) {
+    auto inbox = MakeInbox();
+    auto source = MakeSource(EventsSchema, {inbox});
+    TRowSet rows;
+    EXPECT_FALSE(source->Next(rows));
+    EXPECT_FALSE(source->Idle());
+    inbox->MarkIdle(0);
+    EXPECT_TRUE(source->Idle());
+
+    inbox->Push({{.Offset = 0, .Value = Pack({{1, 7, 1.5, 20000}})}});
+    EXPECT_FALSE(source->Idle());
+    inbox->MarkIdle(1);
+    EXPECT_FALSE(source->Idle());
+    ASSERT_TRUE(source->Next(rows));
+    Release(&rows);
+    EXPECT_TRUE(source->Idle());
+
+    inbox->Push({{.Offset = 1, .Value = Pack({{2, 7, 1.5, 20000}})}});
+    EXPECT_FALSE(source->Idle());
+    ASSERT_TRUE(source->Next(rows));
+    Release(&rows);
+    EXPECT_FALSE(source->Idle());
 }
 
 // The partitions of a lane are read one after another; a batch holds one of them.

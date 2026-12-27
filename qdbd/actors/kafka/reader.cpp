@@ -198,10 +198,11 @@ private:
         std::vector<TKafkaMessage> Batch;
         bool Started = false;
         bool Paused = false;
-        // When the read began or got its last message, and whether it has taken all the partition
-        // has since.
+        // When the read began or got its last message, whether it has taken all the partition has
+        // since, and whether a TIdleCheck is on its way.
         NNet::TTime LastMessage;
         bool AtEnd = false;
+        bool CheckPending = false;
     };
 
     using TPartitionKey = std::tuple<const TClient*, std::string, int32_t>;
@@ -346,24 +347,35 @@ private:
         } else {
             auto& read = Reads_.at(id);
             read.AtEnd = true;
-            if (read.Mode.IdleTimeout > std::chrono::milliseconds::zero()) {
-                Runtime_.Schedule<TIdleCheck>(
-                    read.LastMessage + read.Mode.IdleTimeout, Self_, Self_, TIdleCheck{.Id = id});
+            if (read.Mode.IdleTimeout > std::chrono::milliseconds::zero() && !read.CheckPending) {
+                ScheduleIdleCheck(id, read);
             }
         }
     }
 
+    void ScheduleIdleCheck(uint64_t id, TRead& read) {
+        read.CheckPending = true;
+        Runtime_.Schedule<TIdleCheck>(read.LastMessage + read.Mode.IdleTimeout, Self_, Self_, TIdleCheck{.Id = id});
+    }
+
     // A read is idle once it has taken all its partition has and had no message for its idle
-    // timeout. A message since the check was set leaves it to the check of the next end.
+    // timeout. A message since the check was set moves the check on; one not yet at the end
+    // leaves it to the next end.
     void OnIdleCheck(uint64_t id) {
         auto found = Reads_.find(id);
         if (found == Reads_.end()) {
             return;
         }
         auto& read = found->second;
-        if (read.AtEnd && NNet::TClock::now() >= read.LastMessage + read.Mode.IdleTimeout) {
-            read.Inbox->MarkIdle(read.Next);
+        read.CheckPending = false;
+        if (!read.AtEnd) {
+            return;
         }
+        if (NNet::TClock::now() < read.LastMessage + read.Mode.IdleTimeout) {
+            ScheduleIdleCheck(id, read);
+            return;
+        }
+        read.Inbox->MarkIdle(read.Next);
     }
 
     void OnEndOffset(rd_kafka_event_t* event) {

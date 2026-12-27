@@ -414,16 +414,18 @@ TEST(SchedulerRuntimeAdapter, SourceTaskWaitsAfterADroppedBatch) {
 }
 
 // A stream source: each call hands out a batch of `Rows` rows, or waits for none, and
-// then vouches for the times below `Watermark`.
+// then vouches for the times below `Watermark`, idle or not.
 struct TStreamCall {
     int64_t Rows = 0;
     uint64_t Watermark = 0;
+    bool Idle = false;
 };
 
 struct TStreamState {
     std::vector<TStreamCall> Calls;
     size_t Next = 0;
     uint64_t Watermark = 0;
+    bool Idle = false;
 };
 
 std::shared_ptr<TSourceCode> StreamCode() {
@@ -434,6 +436,7 @@ std::shared_ptr<TSourceCode> StreamCode() {
         }
         const auto call = stream.Calls[stream.Next++];
         stream.Watermark = call.Watermark;
+        stream.Idle = call.Idle;
         if (!call.Rows) {
             return ETaskResult::WAITING;
         }
@@ -441,7 +444,8 @@ std::shared_ptr<TSourceCode> StreamCode() {
         return ETaskResult::OK;
     });
     code->Watermark = [](void* raw) {
-        return TWatermark{.Time = static_cast<TStreamState*>(raw)->Watermark};
+        const auto& stream = *static_cast<TStreamState*>(raw);
+        return TWatermark{.Tag = stream.Idle ? TWatermark::IdleTag : TWatermark::ActiveTag, .Time = stream.Watermark};
     };
     return code;
 }
@@ -461,6 +465,23 @@ TEST(SchedulerRuntimeAdapter, SourceTaskSendsItsWatermarkAfterTheRowsAndBeforeAW
     EXPECT_EQ(source.Execute(), ETaskResult::OK);
     EXPECT_EQ(source.Execute(), ETaskResult::FINISHED);
     EXPECT_EQ(LaneItems(connection), (std::vector<std::string>{"r2", "w10", "w20", "r3", "w30"}));
+}
+
+// Rows end an idle mark at the consumer, so the source sends the next one though its time has
+// not moved: the source went idle again before its next run.
+TEST(SchedulerRuntimeAdapter, SourceTaskSendsAnIdleMarkAgainAfterRows) {
+    auto stream = std::make_shared<TStreamState>(TStreamState{
+        .Calls = {{.Watermark = 10, .Idle = true}, {.Rows = 1, .Watermark = 10, .Idle = true},
+            {.Watermark = 10, .Idle = true}},
+    });
+    TOneToOneConnection connection(8);
+    TSourceTask source(StreamCode(), stream, TOutputPort{.Connection = &connection});
+
+    EXPECT_EQ(source.Execute(), ETaskResult::OK);
+    EXPECT_EQ(source.Execute(), ETaskResult::OK);
+    EXPECT_EQ(source.Execute(), ETaskResult::OK);
+    EXPECT_EQ(source.Execute(), ETaskResult::FINISHED);
+    EXPECT_EQ(LaneItems(connection), (std::vector<std::string>{"i10", "r1", "i10"}));
 }
 
 // A blocked source sends the watermark it vouches for when the lane frees, not the ones

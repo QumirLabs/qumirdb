@@ -37,7 +37,7 @@ const NUtils::TConfigSchema& FileSchema() {
         AddLatenessKeys(result)
             .Int("idle_timeout", 0,
                 "milliseconds without a message after which a partition read up to its end is idle and holds "
-                "the windows of the others no longer; 0: never");
+                "the windows of the others no longer; 0: never; only with 'end = none'");
         return result;
     }();
     return schema;
@@ -68,6 +68,9 @@ std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> TKafkaTable::L
     };
     if (mode.FromLatest && mode.Bounded) {
         return fail("'start = latest' with 'end = latest' in [kafka]: a read would always be empty");
+    }
+    if (mode.Bounded && mode.IdleTimeout > std::chrono::milliseconds::zero()) {
+        return fail("'idle_timeout' with 'end = latest' in [kafka]: a read that ends at its end offset is never idle");
     }
 
     NQumir::NAst::TTypeFactory types;

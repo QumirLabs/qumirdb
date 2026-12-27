@@ -1046,6 +1046,25 @@ TEST_F(HopExec, WatermarkBecomesAWindowStartBound) {
     EXPECT_EQ(items, (std::vector<std::string>{"r2", "w5", "w15", "w25"}));
 }
 
+// Rows end an idle mark at the consumer, so the next idle mark goes on though its window start
+// bound has not moved.
+TEST_F(HopExec, SendsAnIdleMarkAgainAfterRows) {
+    THopHarness harness(HopCode(TimeI64, 10, 10), 8, 8);
+    ASSERT_TRUE(harness.Input.PushWatermark(0, {.Tag = TWatermark::IdleTag, .Time = 23}));
+    ASSERT_TRUE(harness.Input.Push(0, MakeBatch(RowsAt({25}), {})));
+    ASSERT_TRUE(harness.Input.PushWatermark(0, {.Tag = TWatermark::IdleTag, .Time = 25}));
+    std::vector<std::string> items;
+    for (int step = 0; step < 10; ++step) {
+        const auto result = harness.Task->Execute();
+        auto taken = LaneItems(harness.Output);
+        items.insert(items.end(), taken.begin(), taken.end());
+        if (result == ETaskResult::NEED_DATA) {
+            break;
+        }
+    }
+    EXPECT_EQ(items, (std::vector<std::string>{"i20", "r1", "i20"}));
+}
+
 TEST_F(HopExec, UnsupportedColumnsFailWhenPrepared) {
     auto& types = TestTypes();
     const auto i64 = types.MakeInteger();

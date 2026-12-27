@@ -259,6 +259,8 @@ EFetchResult TRemoteSourceState::Take() {
             ActorChannel.Notify(this);
         }
         if (chunk) {
+            // Its rows end an idle mark: the sender's next one is new even at the same time.
+            LastWatermark.Tag = TWatermark::ActiveTag;
             continue;
         }
         if (Cte) {

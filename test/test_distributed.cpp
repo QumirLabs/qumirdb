@@ -3390,6 +3390,27 @@ TEST(DistributedScheduler, RemoteSourceHandsOutWatermarksInSeqOrder) {
     EXPECT_EQ(destroyed.load(), 4);
 }
 
+// A chunk ends an idle mark, so the sender's next one goes out though its time has not moved;
+// the source task, which cannot tell whether the rows reached its consumer, sends W between.
+TEST(DistributedScheduler, RemoteSourceSendsAnIdleMarkAgainAfterAChunk) {
+    using namespace NQdb::NScheduler;
+    std::atomic<int> destroyed = 0;
+    TNotifyCounter wakeups;
+    TActorNotificationChannel channel(wakeups, TNotifyCounter::Actor, 2, 2);
+    auto [code, state] = MakeRemoteSource(2, TActorId{}, 1, channel, 8);
+    EXPECT_TRUE(state->Push(TWatermarkMessage{.DstTaskId = 2, .Seq = 1, .Time = 20, .Idle = true}));
+    EXPECT_TRUE(state->Push(TDataChunk(2, 2, {CountedRows(1, &destroyed)})));
+    EXPECT_TRUE(state->Push(TWatermarkMessage{.DstTaskId = 2, .Seq = 3, .Time = 20, .Idle = true}));
+
+    TOneToOneConnection lane(8);
+    TSourceTask task(code, state, TOutputPort{.Connection = &lane});
+    for (int run = 0; run < 4; ++run) {
+        task.Execute();
+    }
+    EXPECT_EQ(LaneItems(lane), (std::vector<std::string>{"i20", "r1", "w20", "i20"}));
+    EXPECT_EQ(destroyed.load(), 1);
+}
+
 // A CTE stream takes no watermark, as its sink task takes none.
 TEST(DistributedScheduler, RemoteCteSourceFailsOnAWatermark) {
     using namespace NQdb::NScheduler;

@@ -412,6 +412,9 @@ ETaskResult TSourceTask::Read(const TSourceCode::TNext& next, TRowSet& rowSet) {
         rowSet = TRowSet{};
         result = next(State_.get(), rowSet);
     }
+    if (result == ETaskResult::OK && SentWatermark_ && SentWatermark_->Idle()) {
+        SentWatermark_.reset();
+    }
     Finished_ = result == ETaskResult::FINISHED;
     return result;
 }
@@ -455,7 +458,7 @@ std::optional<TWatermark> TSourceTask::RisenWatermark() const {
         return std::nullopt;
     }
     const auto watermark = Code_->Watermark(State_.get());
-    if (watermark.Time > SentWatermark_.Time || watermark.Idle() != SentWatermark_.Idle()) {
+    if (!SentWatermark_ || watermark.Time > SentWatermark_->Time || watermark.Idle() != SentWatermark_->Idle()) {
         return watermark;
     }
     return std::nullopt;

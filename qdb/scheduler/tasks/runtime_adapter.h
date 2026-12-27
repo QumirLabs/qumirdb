@@ -280,7 +280,10 @@ private:
     std::shared_ptr<void> State_;
     TOutputPort Output_;
     std::shared_ptr<TScanFilter> Filter_;
-    TWatermark SentWatermark_;
+    // The last mark sent; none after rows that followed an idle mark, which may or may not have
+    // ended the idleness at the consumer (a fused kernel may emit nothing), so the next mark goes
+    // out even at the same time.
+    std::optional<TWatermark> SentWatermark_ = TWatermark{};
     bool Finished_ = false;
     std::atomic<bool> DependencyNotified_ = false;
 };

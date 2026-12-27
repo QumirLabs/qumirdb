@@ -371,10 +371,10 @@ struct TRemoteSourceState {
     uint64_t TakeApplied();
     void SendConfirm(NNet::NActors::TActorContext::TPtr& ctx);
 
-    // TSourceCode::TNext and TCteSourceCode::TNext. A watermark that rises, an idle mark and
-    // the watermark that ends it end the run with WAITING: TSourceTask then pushes Watermark()
-    // in its place and answers OK. One that goes down, or any in a CTE stream, throws
-    // std::logic_error.
+    // TSourceCode::TNext and TCteSourceCode::TNext. A watermark that rises, an idle mark (also
+    // one at the same time after a chunk) and the watermark that ends it end the run with
+    // WAITING: TSourceTask then pushes Watermark() in its place and answers OK. One that goes
+    // down, or any in a CTE stream, throws std::logic_error.
     ETaskResult Next(TRowSet& rowSet, uint32_t& segment);
     // TSourceCode::TGetWatermark: the last watermark Next took.
     TWatermark Watermark() const;

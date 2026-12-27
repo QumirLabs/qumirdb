@@ -100,7 +100,10 @@ void TKafkaInbox::Close() {
 }
 
 bool TKafkaInbox::Idle() const {
-    return IdleAt_.load(std::memory_order_acquire) == Taken_;
+    // A message pushed since must not follow an idle mark: the merges would pass its rows by.
+    // Bytes_ counts a batch before it is queued.
+    return IdleAt_.load(std::memory_order_acquire) == Taken_ && CurrentPos_ == Current_.size()
+        && Bytes_.load() == 0;
 }
 
 bool TKafkaInbox::Take() {

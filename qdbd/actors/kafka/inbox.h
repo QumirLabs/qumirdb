@@ -59,7 +59,8 @@ public:
     EWait Wait();
     // The scan is gone: the actor drops the partition.
     void Close();
-    // Whether the scan has taken the messages up to the end that MarkIdle named, and no other.
+    // Whether the scan has taken the messages up to the end that MarkIdle named, and no other
+    // has come.
     bool Idle() const;
 
 private:

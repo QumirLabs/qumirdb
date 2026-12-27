@@ -303,12 +303,15 @@ ETaskResult THopTask::Execute() {
                 // The bound moves once per slide.
                 const TWatermark bound{
                     .Tag = watermark.Tag, .Time = WindowStartBound(Code_->Plan, watermark.Time)};
-                if (bound.Time > SentBound_.Time || bound.Idle() != SentBound_.Idle()) {
+                if (!SentBound_ || bound.Time > SentBound_->Time || bound.Idle() != SentBound_->Idle()) {
                     SentBound_ = bound;
                     Watermark_.Mark = bound;
                     return Watermark_.Push(Output_);
                 }
                 continue;
+            }
+            if (SentBound_ && SentBound_->Idle()) {
+                SentBound_.reset();
             }
             OpenBatch(batch);
         }
