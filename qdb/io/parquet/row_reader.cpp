@@ -143,7 +143,7 @@ TCompiledColumn CompileColumn(
             }
             break;
         case parquet::Type::FIXED_LEN_BYTE_ARRAY:
-            // Decimal128 holds at most 16 bytes; wider storage falls back.
+            // Decimal128 holds at most 16 bytes.
             if (type == arrow::Type::DECIMAL128 &&
                 descriptor->type_length() <= 16)
             {
@@ -236,14 +236,9 @@ struct TPageSelection {
     }
 
     bool Skip(const parquet::DataPageStats& stats) {
-        const int64_t pageRows = stats.num_rows
-            ? static_cast<int64_t>(*stats.num_rows)
-            : static_cast<int64_t>(stats.num_values);
-        if (pageRows < 0) {
-            Invalid = true;
-            return false;
-        }
-
+        // The columns are flat: a page has a row per value. The num_rows of a
+        // v2 page only repeats that, and the scan does not check it.
+        const int64_t pageRows = stats.num_values;
         const int64_t pageBegin = SourceRows;
         const int64_t pageEnd = pageBegin + pageRows;
         SourceRows = pageEnd;
@@ -306,7 +301,9 @@ arrow::Result<std::shared_ptr<arrow::Array>> ReadPageSelectedColumn(
         false,
         readerType);
     recordReader->SetPageReader(std::move(pageReader));
-    const int64_t recordsRead = recordReader->ReadRecords(rowGroupRows);
+    // The reader stops at the count, and the filter must also see the pages
+    // that a damaged chunk has past its rows. A valid chunk has none to read.
+    const int64_t recordsRead = recordReader->ReadRecords(rowGroupRows + 1);
 
     if (selection.Invalid || selection.NextRow != rows.size() ||
         selection.SourceRows != rowGroupRows ||
@@ -360,10 +357,12 @@ arrow::Result<std::shared_ptr<arrow::Array>> ReadPageSelectedColumn(
                 retained->data()->buffers,
                 nullCount));
         } else if (column.CastStorage) {
+            // A value outside a narrow integer type is truncated, as in the scan.
             ARROW_ASSIGN_OR_RAISE(
                 auto casted,
                 arrow::compute::Cast(
-                    arrow::Datum(retained), column.Field->type()));
+                    arrow::Datum(retained),
+                    arrow::compute::CastOptions::Unsafe(column.Field->type())));
             retained = casted.make_array();
         }
     }
@@ -400,6 +399,8 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> ReadPageSelectedRows(
     auto metadata = parquetReader->metadata();
     std::vector<std::vector<std::shared_ptr<arrow::Array>>> chunks(
         columns.size());
+    // What is being read, for the error.
+    std::string place;
     try {
         size_t groupBegin = 0;
         while (groupBegin < locators.size()) {
@@ -422,21 +423,25 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> ReadPageSelectedRows(
             }
 
             for (size_t column = 0; column < columns.size(); ++column) {
+                place = "row group " + std::to_string(rowGroupIndex) +
+                    ", column '" + columns[column].Field->name() + "': ";
                 auto rowGroup = parquetReader->RowGroup(rowGroupIndex);
-                ARROW_ASSIGN_OR_RAISE(
-                    auto selected,
-                    ReadPageSelectedColumn(
-                        *rowGroup,
-                        rowGroupRows,
-                        columns[column],
-                        rows,
-                        memoryPool));
-                chunks[column].push_back(std::move(selected));
+                auto selected = ReadPageSelectedColumn(
+                    *rowGroup,
+                    rowGroupRows,
+                    columns[column],
+                    rows,
+                    memoryPool);
+                if (!selected.ok()) {
+                    return selected.status().WithMessage(
+                        place, selected.status().message());
+                }
+                chunks[column].push_back(std::move(*selected));
             }
             groupBegin = groupEnd;
         }
     } catch (const std::exception& e) {
-        return arrow::Status::IOError(e.what());
+        return arrow::Status::IOError(place, e.what());
     }
 
     std::vector<std::shared_ptr<arrow::Array>> arrays;
@@ -494,73 +499,6 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> ReadPageSelectedRows(
         std::move(outputArrays));
 }
 
-arrow::Result<std::shared_ptr<arrow::RecordBatch>> ReadWholeRowGroups(
-    parquet::arrow::FileReader& reader,
-    const parquet::FileMetaData& metadata,
-    std::span<const TLocator> locators,
-    const std::vector<int>& fileColumnIndexes,
-    std::span<const size_t> outputToReadColumn,
-    const std::shared_ptr<arrow::Schema>& outputSchema,
-    arrow::MemoryPool* memoryPool)
-{
-    std::vector<int> rowGroups;
-    std::vector<int64_t> takePositions(locators.size());
-    int64_t prefix = 0;
-    size_t groupBegin = 0;
-    while (groupBegin < locators.size()) {
-        size_t groupEnd = groupBegin + 1;
-        while (
-            groupEnd < locators.size() &&
-            locators[groupEnd].RowGroup == locators[groupBegin].RowGroup)
-        {
-            ++groupEnd;
-        }
-
-        const int rowGroup = static_cast<int>(locators[groupBegin].RowGroup);
-        rowGroups.push_back(rowGroup);
-        for (size_t i = groupBegin; i < groupEnd; ++i) {
-            takePositions[locators[i].OriginalIndex] =
-                prefix + locators[i].RowOffset;
-        }
-        prefix += metadata.RowGroup(rowGroup)->num_rows();
-        groupBegin = groupEnd;
-    }
-
-    auto readerResult = reader.GetRecordBatchReader(
-        rowGroups, fileColumnIndexes);
-    if (!readerResult.ok()) {
-        return readerResult.status();
-    }
-    auto batchReader = std::move(*readerResult);
-    ARROW_ASSIGN_OR_RAISE(
-        auto table,
-        arrow::Table::FromRecordBatchReader(batchReader.get()));
-
-    arrow::Int64Builder takeBuilder(memoryPool);
-    ARROW_RETURN_NOT_OK(takeBuilder.AppendValues(takePositions));
-    ARROW_ASSIGN_OR_RAISE(auto takeIndexes, takeBuilder.Finish());
-    ARROW_ASSIGN_OR_RAISE(
-        auto taken,
-        arrow::compute::Take(
-            arrow::Datum(table), arrow::Datum(takeIndexes)));
-    ARROW_ASSIGN_OR_RAISE(
-        auto uniqueBatch,
-        taken.table()->CombineChunksToBatch(memoryPool));
-    if (outputToReadColumn.empty()) {
-        return uniqueBatch;
-    }
-    std::vector<std::shared_ptr<arrow::Array>> outputArrays;
-    outputArrays.reserve(outputToReadColumn.size());
-    for (size_t readColumn : outputToReadColumn) {
-        outputArrays.push_back(uniqueBatch->column(
-            static_cast<int>(readColumn)));
-    }
-    return arrow::RecordBatch::Make(
-        outputSchema,
-        uniqueBatch->num_rows(),
-        std::move(outputArrays));
-}
-
 } // namespace
 
 struct TParquetRowReader::TImpl {
@@ -603,14 +541,12 @@ struct TParquetRowReader::TImpl {
             }
         }
 
-        FileColumnIndexes.reserve(columnNames.size());
         Columns.reserve(columnNames.size());
         OutputToReadColumn.reserve(columnNames.size());
         std::unordered_map<int, size_t> uniqueColumns;
         uniqueColumns.reserve(columnNames.size());
         std::vector<std::shared_ptr<arrow::Field>> outputFields;
         outputFields.reserve(columnNames.size());
-        SupportsPageLookup = true;
         for (const auto& columnName : columnNames) {
             auto found = fieldsByName.find(columnName);
             if (found == fieldsByName.end()) {
@@ -625,15 +561,17 @@ struct TParquetRowReader::TImpl {
                     "parquet schema manifest has an invalid column index");
             }
             auto [uniqueColumn, inserted] = uniqueColumns.emplace(
-                fileIndex, FileColumnIndexes.size());
+                fileIndex, Columns.size());
             if (inserted) {
-                FileColumnIndexes.push_back(fileIndex);
                 const parquet::ColumnDescriptor* descriptor =
                     Metadata->schema()->Column(fileIndex);
                 auto column = CompileColumn(
                     fileIndex, schemaField->field, descriptor);
-                SupportsPageLookup &=
-                    column.Read != EColumnRead::Unsupported;
+                if (column.Read == EColumnRead::Unsupported) {
+                    throw NQumir::TError(
+                        "parquet column '" + columnName +
+                        "' is stored in an unsupported layout");
+                }
                 Columns.push_back(std::move(column));
             }
             OutputToReadColumn.push_back(uniqueColumn->second);
@@ -648,11 +586,9 @@ struct TParquetRowReader::TImpl {
     arrow::MemoryPool* MemoryPool;
     std::shared_ptr<parquet::arrow::FileReader> Reader;
     std::shared_ptr<parquet::FileMetaData> Metadata;
-    std::vector<int> FileColumnIndexes;
     std::vector<TCompiledColumn> Columns;
     std::vector<size_t> OutputToReadColumn;
     std::shared_ptr<arrow::Schema> OutputSchema;
-    bool SupportsPageLookup = false;
 };
 
 TParquetRowReader::TParquetRowReader(
@@ -666,10 +602,6 @@ TParquetRowReader::TParquetRowReader(
 {}
 
 TParquetRowReader::~TParquetRowReader() = default;
-
-bool TParquetRowReader::SupportsPageLookup() const {
-    return Impl_->SupportsPageLookup;
-}
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> TParquetRowReader::ReadRows(std::span<const TPhysicalRowId> rowIds) const
 {
@@ -720,28 +652,10 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> TParquetRowReader::ReadRows(s
         groupBegin = groupEnd;
     }
 
-    if (Impl_->SupportsPageLookup) {
-        auto selected = ReadPageSelectedRows(
-            *Impl_->Reader,
-            locators,
-            Impl_->Columns,
-            Impl_->OutputToReadColumn,
-            Impl_->OutputSchema,
-            Impl_->MemoryPool);
-        if (selected.ok()) {
-            return selected;
-        }
-        if (!selected.status().IsInvalid() &&
-            !selected.status().IsNotImplemented())
-        {
-            return selected.status();
-        }
-    }
-    return ReadWholeRowGroups(
+    return ReadPageSelectedRows(
         *Impl_->Reader,
-        *metadata,
         locators,
-        Impl_->FileColumnIndexes,
+        Impl_->Columns,
         Impl_->OutputToReadColumn,
         Impl_->OutputSchema,
         Impl_->MemoryPool);
