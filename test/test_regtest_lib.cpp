@@ -333,7 +333,7 @@ TEST(RegResultComparison, RejectsMalformedResultsAndInvalidTolerances) {
         (NRegTest::TFloatTolerance{0, std::numeric_limits<double>::infinity()})), std::runtime_error);
 }
 
-TEST(RegSuiteInfrastructure, ToleranceDefaultsAndPartialCaseOverrides) {
+TEST(RegSuiteInfrastructure, ToleranceDefaultsAndSuiteOverride) {
     TCaseDirectory dir;
     const auto defaults = dir.Collect();
     ASSERT_EQ(defaults.size(), 1);
@@ -344,12 +344,12 @@ TEST(RegSuiteInfrastructure, ToleranceDefaultsAndPartialCaseOverrides) {
         "version":1,"tol":{"abs":1e-4,"rel":1e-6},
         "fixtures":{"data":{"json":"table.json"}},"tables":{"t":"data"},
         "variants":["single","threaded"],
-        "cases":{"query.sql":{"tol":{"abs":0}},"other.sql":{}}
+        "cases":{"query.sql":{},"other.sql":{}}
     })");
     const auto tests = dir.Collect();
     ASSERT_EQ(tests.size(), 4);
     for (const auto& test : tests) {
-        EXPECT_DOUBLE_EQ(test.Tol.Absolute, test.Base.filename() == "query" ? 0 : 1e-4);
+        EXPECT_DOUBLE_EQ(test.Tol.Absolute, 1e-4);
         EXPECT_DOUBLE_EQ(test.Tol.Relative, 1e-6);
     }
 }
@@ -363,20 +363,16 @@ TEST(RegSuiteInfrastructure, RejectsInvalidToleranceOptions) {
         manifest.insert(1, "\"tol\":" + value + ',');
         dir.Write("suite.json", manifest);
         EXPECT_THROW(dir.Collect(), std::runtime_error);
-        manifest = TCaseDirectory::Manifest;
-        manifest.insert(manifest.find("\"order\":\"ordered\""), "\"tol\":" + value + ',');
-        dir.Write("suite.json", manifest);
-        EXPECT_THROW(dir.Collect(), std::runtime_error);
     }
 }
 
-TEST(RegSuiteInfrastructure, GoldenCheckingUsesCaseTolerance) {
+TEST(RegSuiteInfrastructure, GoldenCheckingUsesSuiteTolerance) {
     TCaseDirectory dir;
     dir.Write("table.json", R"({"version":1,"schema":"<struct (v f64)>","rows":[[1],[2]]})");
     dir.WriteGolden(FloatResult("[[2.0000000000000004],[1.0000000000000002]]"));
     EXPECT_TRUE(dir.Run().Matches);
     auto manifest = std::string(TCaseDirectory::Manifest);
-    manifest.insert(manifest.find("\"order\":\"ordered\""), R"("tol":{"abs":0,"rel":0},)");
+    manifest.insert(1, R"("tol":{"abs":0,"rel":0},)");
     dir.Write("suite.json", manifest);
     EXPECT_FALSE(dir.Run().Matches);
 }
