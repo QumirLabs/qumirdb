@@ -237,6 +237,12 @@ few rows for each output spends its time on the calls. A portion with few
 selected rows therefore takes in more of the batch. The rows of each output keep
 their order.
 
+An output rowset allocates its buffers at once for all the rows it will take,
+because growing a buffer copies its rows again. Their number and the size of the
+string buffers are estimated from the first rows that the rowset gets. When later
+strings are longer, a buffer grows. When they are shorter, the unused room is at
+most about the byte target.
+
 Aggregate tasks own separate hash table state; compiled aggregate kernels are
 shared.
 

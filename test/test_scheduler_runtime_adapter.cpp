@@ -27,6 +27,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -3777,6 +3778,93 @@ TEST(SchedulerRuntimeAdapter, HashShuffleEmitsAtTheByteTargetOfItsStrings) {
     Release(&result);
     input.Finish(0);
     EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
+}
+
+// The first strings of an output need not be like the next ones: nulls and empty
+// strings come before long ones, or one very long string before short ones.
+TEST(SchedulerRuntimeAdapter, HashShuffleCopiesStringsUnlikeTheFirstOnes) {
+    constexpr size_t partitions = 2;
+    auto check = [&](int64_t rows, bool longFirst, bool sparse, size_t targetBytes) {
+        SCOPED_TRACE(testing::Message() << "rows " << rows << " long first " << longFirst
+            << " sparse " << sparse << " target bytes " << targetBytes);
+        auto stringOf = [&](int64_t row) -> std::optional<std::string> {
+            const char fill = static_cast<char>('a' + row % 26);
+            if (longFirst) {
+                return std::string(row == 0 ? 3 << 20 : row % 20, fill);
+            }
+            if (row < rows / 2) {
+                return row % 3 == 0 ? std::nullopt : std::optional<std::string>("");
+            }
+            return std::string(100 + row % 300, fill);
+        };
+        // The same strings in two columns, with 32- and with 64-bit offsets.
+        std::string data;
+        std::vector<int32_t> offsets32 = {0};
+        std::vector<int64_t> offsets64 = {0};
+        std::vector<uint8_t> mask((rows + 7) / 8, 0xff);
+        std::vector<uint8_t> selection(rows, sparse ? 0 : 0xff);
+        std::vector<std::vector<std::optional<std::string>>> expected(partitions);
+        for (int64_t row = 0; row < rows; ++row) {
+            const auto value = stringOf(row);
+            if (!value) {
+                mask[row / 8] &= ~(uint8_t(1) << (row % 8));
+            }
+            data += value.value_or("null");
+            offsets32.push_back(static_cast<int32_t>(data.size()));
+            offsets64.push_back(static_cast<int64_t>(data.size()));
+            if (row % 50 < 2) {
+                selection[row] = 0xff;
+            }
+            if (selection[row] != 0) {
+                expected[row % partitions].push_back(value);
+            }
+        }
+        TColumn columns[] = {
+            {.Data = data.data(), .Mask = mask.data(), .Offsets = offsets32.data(), .OffsetWidth = 4},
+            {.Data = data.data(), .Mask = mask.data(), .Offsets = offsets64.data(), .OffsetWidth = 8}};
+        TOneToOneConnection input(1);
+        TShuffleOutputs output(1024, partitions);
+        ASSERT_TRUE(input.Push(0, TRowSet{.ColumnCount = 2, .RowCount = rows, .Columns = columns,
+            .Selection = sparse ? selection.data() : nullptr, .RefCount = 1}));
+        input.Finish(0);
+        auto code = std::make_shared<THashShuffleCode>(
+            [](TRowSet* batch, uint64_t* hashes) {
+                std::iota(hashes, hashes + batch->RowCount, uint64_t{0});
+                return true;
+            }, std::vector<TValueLayout>(2), 16384, 65536, targetBytes);
+        THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
+        EXPECT_EQ(task.Execute(), ETaskResult::OK);
+        EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
+        for (size_t dst = 0; dst < partitions; ++dst) {
+            std::vector<std::optional<std::string>> strings[2];
+            TRowSet result{};
+            while (output[dst].Fetch(0, result) == EFetchResult::OK) {
+                for (size_t column = 0; column < 2; ++column) {
+                    const TColumn& col = result.Columns[column];
+                    const auto* offsets = static_cast<const int64_t*>(col.Offsets);
+                    for (int64_t i = 0; i < result.RowCount; ++i) {
+                        const bool valid = !col.Mask || ((col.Mask[i / 8] >> (i % 8)) & 1) != 0;
+                        strings[column].push_back(valid
+                            ? std::optional(std::string(col.Data + offsets[i], offsets[i + 1] - offsets[i]))
+                            : std::nullopt);
+                    }
+                }
+                Release(&result);
+                result = {};
+            }
+            EXPECT_TRUE(strings[0] == expected[dst]) << "partition " << dst;
+            EXPECT_TRUE(strings[1] == expected[dst]) << "partition " << dst;
+        }
+    };
+    for (int64_t rows : {500, 20000}) {
+        for (bool longFirst : {false, true}) {
+            for (bool sparse : {false, true}) {
+                for (size_t targetBytes : {1 << 20, 0}) {
+                    check(rows, longFirst, sparse, targetBytes);
+                }
+            }
+        }
+    }
 }
 
 // The row counts of the batches a state hands out, in claim order.
