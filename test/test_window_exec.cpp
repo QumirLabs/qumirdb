@@ -476,30 +476,59 @@ TEST(WindowExec, AvgDecimalKeepsFractionalPrecision) {
     Release(&result);
 }
 
-TEST(WindowExec, Q47LikeStackedAvgThenRank) {
-    std::array<int64_t, 4> cat = {1, 1, 1, 1};
-    std::array<int64_t, 4> brand = {1, 1, 1, 1};
-    std::array<int64_t, 4> store = {1, 1, 1, 1};
-    std::array<int64_t, 4> year = {2000, 1999, 2001, 2000};
-    std::array<int64_t, 4> month = {2, 12, 1, 1};
-    std::array<int64_t, 4> sales = {30, 5, 50, 10};
+namespace {
 
-    std::vector<TColumn> columns = {
-        TColumn{.Data = reinterpret_cast<char*>(cat.data())},
-        TColumn{.Data = reinterpret_cast<char*>(brand.data())},
-        TColumn{.Data = reinterpret_cast<char*>(store.data())},
-        TColumn{.Data = reinterpret_cast<char*>(year.data())},
-        TColumn{.Data = reinterpret_cast<char*>(month.data())},
-        TColumn{.Data = reinterpret_cast<char*>(sales.data())},
-    };
-    std::vector<TRowSet> batches = {TRowSet{
-        .ColumnCount = 6,
-        .RowCount = static_cast<int64_t>(sales.size()),
-        .Columns = columns.data(),
-        .Selection = nullptr,
-        .RefCount = 1,
-    }};
-    TMockSource source({"c", "b", "s", "y", "m", "sales"}, std::move(batches));
+// The columns c, b, s, y, m, sales of a four-row store sales series, which the Q47Like tests rank.
+struct TQ47Columns {
+    std::array<int64_t, 4> Cat = {1, 1, 1, 1};
+    std::array<int64_t, 4> Brand = {1, 1, 1, 1};
+    std::array<int64_t, 4> Store = {1, 1, 1, 1};
+    std::array<int64_t, 4> Year = {2000, 1999, 2001, 2000};
+    std::array<int64_t, 4> Month = {2, 12, 1, 1};
+    std::array<int64_t, 4> Sales;
+    std::vector<TColumn> Columns;
+
+    explicit TQ47Columns(bool decimalSales)
+        : Sales(decimalSales ? std::array<int64_t, 4>{3000, 500, 5000, 1000} : std::array<int64_t, 4>{30, 5, 50, 10})
+        , Columns{
+            TColumn{.Data = reinterpret_cast<char*>(Cat.data())},
+            TColumn{.Data = reinterpret_cast<char*>(Brand.data())},
+            TColumn{.Data = reinterpret_cast<char*>(Store.data())},
+            TColumn{.Data = reinterpret_cast<char*>(Year.data())},
+            TColumn{.Data = reinterpret_cast<char*>(Month.data())},
+            TColumn{.Data = reinterpret_cast<char*>(Sales.data())},
+        }
+    {}
+
+    TQ47Columns(const TQ47Columns&) = delete;
+    TQ47Columns& operator=(const TQ47Columns&) = delete;
+};
+
+// The series as a table; its sales are DECIMAL(15, 2) cents when `decimalSales`, else plain i64.
+struct TQ47Source : TQ47Columns, TMockSource {
+    explicit TQ47Source(bool decimalSales)
+        : TQ47Columns(decimalSales)
+        , TMockSource(
+            {"c", "b", "s", "y", "m", "sales"},
+            {TRowSet{
+                .ColumnCount = 6,
+                .RowCount = static_cast<int64_t>(Sales.size()),
+                .Columns = Columns.data(),
+                .Selection = nullptr,
+                .RefCount = 1,
+            }},
+            decimalSales
+                ? std::vector<NQumir::NAst::TTypePtr>{
+                    TestTypes().MakeInteger(), TestTypes().MakeInteger(), TestTypes().MakeInteger(),
+                    TestTypes().MakeInteger(), TestTypes().MakeInteger(), MakeDecimalType(TestTypes(), {15, 2})}
+                : std::vector<NQumir::NAst::TTypePtr>{})
+    {}
+};
+
+} // namespace
+
+TEST(WindowExec, Q47LikeStackedAvgThenRank) {
+    TQ47Source source(false);
 
     auto root = ParsePlan(R"qdb(
 (rel window
@@ -546,29 +575,7 @@ TEST(WindowExec, Q47LikeStackedAvgThenRank) {
 }
 
 TEST(WindowExec, Q47LikeCteSelfJoinUsesWindowRankNeighbors) {
-    std::array<int64_t, 4> cat = {1, 1, 1, 1};
-    std::array<int64_t, 4> brand = {1, 1, 1, 1};
-    std::array<int64_t, 4> store = {1, 1, 1, 1};
-    std::array<int64_t, 4> year = {2000, 1999, 2001, 2000};
-    std::array<int64_t, 4> month = {2, 12, 1, 1};
-    std::array<int64_t, 4> sales = {30, 5, 50, 10};
-
-    std::vector<TColumn> columns = {
-        TColumn{.Data = reinterpret_cast<char*>(cat.data())},
-        TColumn{.Data = reinterpret_cast<char*>(brand.data())},
-        TColumn{.Data = reinterpret_cast<char*>(store.data())},
-        TColumn{.Data = reinterpret_cast<char*>(year.data())},
-        TColumn{.Data = reinterpret_cast<char*>(month.data())},
-        TColumn{.Data = reinterpret_cast<char*>(sales.data())},
-    };
-    std::vector<TRowSet> batches = {TRowSet{
-        .ColumnCount = 6,
-        .RowCount = static_cast<int64_t>(sales.size()),
-        .Columns = columns.data(),
-        .Selection = nullptr,
-        .RefCount = 1,
-    }};
-    TMockSource source({"c", "b", "s", "y", "m", "sales"}, std::move(batches));
+    TQ47Source source(false);
 
     auto root = ParsePlan(R"qdb(
 (query
@@ -659,44 +666,7 @@ TEST(WindowExec, Q47LikeCteSelfJoinUsesWindowRankNeighbors) {
 }
 
 TEST(WindowExec, Q47LikeCteSelfJoinKeepsDecimalWindowAvg) {
-    std::array<int64_t, 4> cat = {1, 1, 1, 1};
-    std::array<int64_t, 4> brand = {1, 1, 1, 1};
-    std::array<int64_t, 4> store = {1, 1, 1, 1};
-    std::array<int64_t, 4> year = {2000, 1999, 2001, 2000};
-    std::array<int64_t, 4> month = {2, 12, 1, 1};
-    std::array<int64_t, 4> sales = {
-        3000, // 30.00
-        500, // 5.00
-        5000, // 50.00
-        1000, // 10.00
-    };
-
-    std::vector<TColumn> columns = {
-        TColumn{.Data = reinterpret_cast<char*>(cat.data())},
-        TColumn{.Data = reinterpret_cast<char*>(brand.data())},
-        TColumn{.Data = reinterpret_cast<char*>(store.data())},
-        TColumn{.Data = reinterpret_cast<char*>(year.data())},
-        TColumn{.Data = reinterpret_cast<char*>(month.data())},
-        TColumn{.Data = reinterpret_cast<char*>(sales.data())},
-    };
-    std::vector<TRowSet> batches = {TRowSet{
-        .ColumnCount = 6,
-        .RowCount = static_cast<int64_t>(sales.size()),
-        .Columns = columns.data(),
-        .Selection = nullptr,
-        .RefCount = 1,
-    }};
-    TMockSource source(
-        {"c", "b", "s", "y", "m", "sales"},
-        std::move(batches),
-        {
-            TestTypes().MakeInteger(),
-            TestTypes().MakeInteger(),
-            TestTypes().MakeInteger(),
-            TestTypes().MakeInteger(),
-            TestTypes().MakeInteger(),
-            MakeDecimalType(TestTypes(), {15, 2}),
-        });
+    TQ47Source source(true);
 
     auto root = ParsePlan(R"qdb(
 (query
@@ -779,44 +749,7 @@ TEST(WindowExec, Q47LikeCteSelfJoinKeepsDecimalWindowAvg) {
 }
 
 TEST(WindowExec, Q47LikeCteConsumerAppliesDecimalOutlierFilter) {
-    std::array<int64_t, 4> cat = {1, 1, 1, 1};
-    std::array<int64_t, 4> brand = {1, 1, 1, 1};
-    std::array<int64_t, 4> store = {1, 1, 1, 1};
-    std::array<int64_t, 4> year = {2000, 1999, 2001, 2000};
-    std::array<int64_t, 4> month = {2, 12, 1, 1};
-    std::array<int64_t, 4> sales = {
-        3000, // 30.00
-        500, // 5.00
-        5000, // 50.00
-        1000, // 10.00
-    };
-
-    std::vector<TColumn> columns = {
-        TColumn{.Data = reinterpret_cast<char*>(cat.data())},
-        TColumn{.Data = reinterpret_cast<char*>(brand.data())},
-        TColumn{.Data = reinterpret_cast<char*>(store.data())},
-        TColumn{.Data = reinterpret_cast<char*>(year.data())},
-        TColumn{.Data = reinterpret_cast<char*>(month.data())},
-        TColumn{.Data = reinterpret_cast<char*>(sales.data())},
-    };
-    std::vector<TRowSet> batches = {TRowSet{
-        .ColumnCount = 6,
-        .RowCount = static_cast<int64_t>(sales.size()),
-        .Columns = columns.data(),
-        .Selection = nullptr,
-        .RefCount = 1,
-    }};
-    TMockSource source(
-        {"c", "b", "s", "y", "m", "sales"},
-        std::move(batches),
-        {
-            TestTypes().MakeInteger(),
-            TestTypes().MakeInteger(),
-            TestTypes().MakeInteger(),
-            TestTypes().MakeInteger(),
-            TestTypes().MakeInteger(),
-            MakeDecimalType(TestTypes(), {15, 2}),
-        });
+    TQ47Source source(true);
 
     auto root = ParsePlan(R"qdb(
 (query
@@ -873,44 +806,7 @@ TEST(WindowExec, Q47LikeCteConsumerAppliesDecimalOutlierFilter) {
 }
 
 TEST(WindowExec, Q47LikeCteSelfJoinAppliesDecimalOutlierFilter) {
-    std::array<int64_t, 4> cat = {1, 1, 1, 1};
-    std::array<int64_t, 4> brand = {1, 1, 1, 1};
-    std::array<int64_t, 4> store = {1, 1, 1, 1};
-    std::array<int64_t, 4> year = {2000, 1999, 2001, 2000};
-    std::array<int64_t, 4> month = {2, 12, 1, 1};
-    std::array<int64_t, 4> sales = {
-        3000, // 30.00
-        500, // 5.00
-        5000, // 50.00
-        1000, // 10.00
-    };
-
-    std::vector<TColumn> columns = {
-        TColumn{.Data = reinterpret_cast<char*>(cat.data())},
-        TColumn{.Data = reinterpret_cast<char*>(brand.data())},
-        TColumn{.Data = reinterpret_cast<char*>(store.data())},
-        TColumn{.Data = reinterpret_cast<char*>(year.data())},
-        TColumn{.Data = reinterpret_cast<char*>(month.data())},
-        TColumn{.Data = reinterpret_cast<char*>(sales.data())},
-    };
-    std::vector<TRowSet> batches = {TRowSet{
-        .ColumnCount = 6,
-        .RowCount = static_cast<int64_t>(sales.size()),
-        .Columns = columns.data(),
-        .Selection = nullptr,
-        .RefCount = 1,
-    }};
-    TMockSource source(
-        {"c", "b", "s", "y", "m", "sales"},
-        std::move(batches),
-        {
-            TestTypes().MakeInteger(),
-            TestTypes().MakeInteger(),
-            TestTypes().MakeInteger(),
-            TestTypes().MakeInteger(),
-            TestTypes().MakeInteger(),
-            MakeDecimalType(TestTypes(), {15, 2}),
-        });
+    TQ47Source source(true);
 
     auto root = ParsePlan(R"qdb(
 (query
