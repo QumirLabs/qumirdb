@@ -145,6 +145,9 @@ inline std::filesystem::path DefaultConfigPath() {
     return {};
 }
 
+// `text` without the blanks around it, as the reader takes keys and values.
+std::string_view Trim(std::string_view text);
+
 // An engine setting on the command line: --section:key=value.
 inline bool IsConfigOverride(std::string_view argument) {
     if (!argument.starts_with("--")) {

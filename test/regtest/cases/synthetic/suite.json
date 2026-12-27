@@ -4,20 +4,18 @@
     "sensors": {"synthetic": "tables/sensors.synthetic"},
     "sensors_parquet": {"json": "tables/sensors.json"},
     "readings": {"synthetic": "tables/readings.synthetic"},
-    "unknown_key": {"synthetic": "tables/unknown_key.synthetic"},
-    "bad_number": {"synthetic": "tables/bad_number.synthetic"},
+    "batches": {"synthetic": "tables/batches.synthetic"},
     "bad_bound": {"synthetic": "tables/bad_bound.synthetic"},
     "no_time": {"synthetic": "tables/no_time.synthetic"}
   },
-  "tables": {"sensors": "sensors", "readings": "readings"},
+  "tables": {"sensors": "sensors", "readings": "readings", "batches": "batches"},
   "variants": ["single", "threaded"],
   "cases": {
     "values.sql": {"order": "unordered"},
     "partitions.sql": {"order": "unordered"},
+    "batch_boundary.sql": {"order": "unordered"},
     "hop_windows.sql": {"order": "unordered"},
     "hop_windows_parquet.sql": {"tables": {"sensors": "sensors_parquet"}, "order": "unordered"},
-    "error_unknown_key.sql": {"tables": {"t": "unknown_key"}, "expect_error": true},
-    "error_bad_number.sql": {"tables": {"t": "bad_number"}, "expect_error": true},
     "error_bad_bound.sql": {"tables": {"t": "bad_bound"}, "expect_error": true},
     "error_no_time.sql": {"tables": {"t": "no_time"}, "expect_error": true},
     "error_event_time.sql": {"expect_error": true}

@@ -14,6 +14,16 @@
 
 namespace NQdb::NUtils {
 
+std::string_view Trim(std::string_view text) {
+    constexpr std::string_view blanks = " \t\r\n";
+    const size_t begin = text.find_first_not_of(blanks);
+    if (begin == std::string_view::npos) {
+        return {};
+    }
+    const size_t end = text.find_last_not_of(blanks);
+    return text.substr(begin, end - begin + 1);
+}
+
 namespace {
 
 std::string Join(const std::vector<std::string>& items) {
@@ -25,16 +35,6 @@ std::string Join(const std::vector<std::string>& items) {
         out += item;
     }
     return out;
-}
-
-std::string_view Trim(std::string_view text) {
-    constexpr std::string_view blanks = " \t\r\n";
-    const size_t begin = text.find_first_not_of(blanks);
-    if (begin == std::string_view::npos) {
-        return {};
-    }
-    const size_t end = text.find_last_not_of(blanks);
-    return text.substr(begin, end - begin + 1);
 }
 
 std::string MapKey(std::string_view section, std::string_view key) {

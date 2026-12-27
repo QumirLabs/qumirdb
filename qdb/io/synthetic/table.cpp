@@ -20,7 +20,7 @@ const NUtils::TConfigSchema& FileSchema() {
     static const NUtils::TConfigSchema schema = [] {
         NUtils::TConfigSchema result;
         result.Section("synthetic")
-            .Int("seed", 0, "the seed of every value")
+            .String("seed", "0", "the seed of every value: an unsigned 64-bit integer")
             .Int("partitions", 1, "the partitions, each a stream of its own", 1, 1024)
             // Bounded so that row * 10^6 never overflows.
             .Int("rows", 0, "the rows of each partition", 0, std::numeric_limits<int64_t>::max() / 1'000'000)
@@ -34,27 +34,21 @@ const NUtils::TConfigSchema& FileSchema() {
     return schema;
 }
 
-constexpr std::string_view Blanks = " \t";
-
-// `text` without the blanks around it.
-std::string_view Trim(std::string_view text) {
-    const size_t begin = std::min(text.find_first_not_of(Blanks), text.size());
-    return text.substr(begin, text.find_last_not_of(Blanks) + 1 - begin);
-}
-
 // The words of `text`, split at blanks.
 std::vector<std::string_view> Words(std::string_view text) {
+    constexpr std::string_view blanks = " \t";
     std::vector<std::string_view> words;
-    for (size_t begin = text.find_first_not_of(Blanks); begin != std::string_view::npos;) {
-        const size_t end = std::min(text.find_first_of(Blanks, begin), text.size());
+    for (size_t begin = text.find_first_not_of(blanks); begin != std::string_view::npos;) {
+        const size_t end = std::min(text.find_first_of(blanks, begin), text.size());
         words.push_back(text.substr(begin, end - begin));
-        begin = text.find_first_not_of(Blanks, end);
+        begin = text.find_first_not_of(blanks, end);
     }
     return words;
 }
 
-std::optional<int64_t> ParseInteger(std::string_view text) {
-    int64_t value = 0;
+template <typename T>
+std::optional<T> ParseInteger(std::string_view text) {
+    T value = 0;
     const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
     if (ec != std::errc() || end != text.data() + text.size()) {
         return std::nullopt;
@@ -83,8 +77,8 @@ std::expected<TSyntheticColumn, std::string> ParseColumn(std::string_view text) 
     if (words.size() != 4 || (words[1] != "i64" && words[1] != "f64")) {
         return std::unexpected("expected '<name> partition', '<name> i64 <min> <max>' or '<name> f64 <min> <max>'");
     }
-    const auto min = ParseInteger(words[2]);
-    const auto max = ParseInteger(words[3]);
+    const auto min = ParseInteger<int64_t>(words[2]);
+    const auto max = ParseInteger<int64_t>(words[3]);
     if (!min || !max) {
         return std::unexpected(std::format("'{}' is not an integer", min ? words[3] : words[2]));
     }
@@ -113,7 +107,7 @@ std::expected<int64_t, std::string> ParseStart(std::string_view text, TSynthetic
         return 0;
     }
     if (time == TSyntheticColumn::EKind::Micros) {
-        if (const auto micros = ParseInteger(text)) {
+        if (const auto micros = ParseInteger<int64_t>(text)) {
             return *micros;
         }
         return std::unexpected("expected an integer of microseconds");
@@ -146,6 +140,12 @@ std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> TSynthetic
             return fail(std::format("no value for '{}' in [synthetic]", key));
         }
     }
+    const auto& seedText = config.GetString("synthetic", "seed");
+    const auto seed = ParseInteger<uint64_t>(seedText);
+    if (!seed) {
+        return invalid("seed", seedText,
+            std::format("expected an integer in 0..{}", std::numeric_limits<uint64_t>::max()));
+    }
     const auto& timeText = config.GetString("synthetic", "time");
     const auto time = ParseTime(timeText);
     if (!time) {
@@ -157,7 +157,7 @@ std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> TSynthetic
         return invalid("start", startText, start.error());
     }
     auto spec = std::make_shared<TSyntheticSpec>(TSyntheticSpec{
-        .Seed = static_cast<uint64_t>(config.GetInt("synthetic", "seed")),
+        .Seed = *seed,
         .Partitions = config.GetInt("synthetic", "partitions"),
         .Rows = config.GetInt("synthetic", "rows"),
         .Start = *start,
@@ -166,7 +166,7 @@ std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> TSynthetic
     });
     if (const auto& columns = config.GetString("synthetic", "columns"); !columns.empty()) {
         for (const auto item : std::views::split(std::string_view(columns), ',')) {
-            const auto text = Trim(std::string_view(item.begin(), item.end()));
+            const auto text = NUtils::Trim(std::string_view(item.begin(), item.end()));
             const auto column = ParseColumn(text);
             if (!column) {
                 return invalid("columns", text, column.error());

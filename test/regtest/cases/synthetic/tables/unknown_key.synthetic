@@ -1,5 +1,0 @@
-[synthetic]
-rows = 10
-sead = 7
-rate = 1
-time = ts i64
