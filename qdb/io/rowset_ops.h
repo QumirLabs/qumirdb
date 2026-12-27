@@ -3,7 +3,6 @@
 #include <qdb/io/io_fwd.h>
 
 #include <cstdint>
-#include <span>
 
 namespace NQdb {
 
@@ -27,13 +26,5 @@ struct TValueLayout {
         v(self.Dictionary);
     }
 };
-
-// Moves the rows with Selection[i] != 0 down in place (values, validity, strings,
-// Hash), sets RowCount to the kept count and resets Selection, which is not owned.
-// layouts has one entry per column; throws before any change if it is invalid.
-// The caller must own all column buffers, including Mask (written despite const).
-// Views over another row set's buffers must not be compacted. RefCount != 1 is
-// only a cheap guard.
-int64_t CompactRowSet(TRowSet& rowSet, std::span<const TValueLayout> layouts);
 
 } // namespace NQdb
