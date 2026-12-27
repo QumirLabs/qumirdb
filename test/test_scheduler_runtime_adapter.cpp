@@ -935,28 +935,22 @@ TPipeline MakePipeline() {
     return out;
 }
 
-TEST(SchedulerRuntimeAdapter, RunsSourceFilterProjectSinkSingleThreaded) {
-    auto pipeline = MakePipeline();
-    TSingleThreadedScheduler scheduler(Unwrap(pipeline.Graph->Seal()));
+TEST(SchedulerRuntimeAdapter, RunsSourceFilterProjectSink) {
+    for (const bool threaded : {false, true}) {
+        SCOPED_TRACE(threaded);
+        auto pipeline = MakePipeline();
+        const auto sealed = Unwrap(pipeline.Graph->Seal());
+        const auto run = threaded
+            ? TThreadedScheduler(sealed, TestWorkerPool(), 4).Run()
+            : TSingleThreadedScheduler(sealed).Run();
 
-    ASSERT_TRUE(Succeeded(scheduler.Run()));
-    EXPECT_EQ(pipeline.FilterState->Calls, 4);
-    EXPECT_EQ(pipeline.ProjectState->Calls, 4);
-    EXPECT_EQ(pipeline.SinkState->Batches, 4);
-    EXPECT_EQ(pipeline.SinkState->Rows, 450);
-    EXPECT_EQ(pipeline.DestroyCount->load(std::memory_order_relaxed), 4);
-}
-
-TEST(SchedulerRuntimeAdapter, RunsSourceFilterProjectSinkThreaded) {
-    auto pipeline = MakePipeline();
-    TThreadedScheduler scheduler(Unwrap(pipeline.Graph->Seal()), TestWorkerPool(), 4);
-
-    ASSERT_TRUE(Succeeded(scheduler.Run()));
-    EXPECT_EQ(pipeline.FilterState->Calls, 4);
-    EXPECT_EQ(pipeline.ProjectState->Calls, 4);
-    EXPECT_EQ(pipeline.SinkState->Batches, 4);
-    EXPECT_EQ(pipeline.SinkState->Rows, 450);
-    EXPECT_EQ(pipeline.DestroyCount->load(std::memory_order_relaxed), 4);
+        ASSERT_TRUE(Succeeded(run));
+        EXPECT_EQ(pipeline.FilterState->Calls, 4);
+        EXPECT_EQ(pipeline.ProjectState->Calls, 4);
+        EXPECT_EQ(pipeline.SinkState->Batches, 4);
+        EXPECT_EQ(pipeline.SinkState->Rows, 450);
+        EXPECT_EQ(pipeline.DestroyCount->load(std::memory_order_relaxed), 4);
+    }
 }
 
 namespace {
@@ -1009,12 +1003,10 @@ void RunWaitingGraph(
     *stats = scheduler.Stats();
 }
 
-} // namespace
-
-TEST(SchedulerRuntimeAdapter, SourceWaitsForExternalSchedule) {
-    auto destroyCount = std::make_shared<std::atomic<int>>(0);
-    auto state = std::make_shared<TWaitingState>();
-    auto sourceCode = std::make_shared<TSourceCode>(
+// A source that waits once, then gives one row set of 5 rows.
+std::shared_ptr<TSourceCode> WaitsThenOneRowSetSource(const std::shared_ptr<std::atomic<int>>& destroyCount)
+{
+    return std::make_shared<TSourceCode>(
         [destroyCount](void* raw, TRowSet& rowSet) {
             auto* s = static_cast<TWaitingState*>(raw);
             switch (s->Calls++) {
@@ -1028,6 +1020,28 @@ TEST(SchedulerRuntimeAdapter, SourceWaitsForExternalSchedule) {
                     return ETaskResult::FINISHED;
             }
         });
+}
+
+// A source of two row sets, of 1 and 2 rows.
+std::shared_ptr<TSourceCode> TwoRowSetsSource(const std::shared_ptr<std::atomic<int>>& destroyCount)
+{
+    return std::make_shared<TSourceCode>(
+        [destroyCount](void* raw, TRowSet& rowSet) {
+            auto* s = static_cast<TWaitingState*>(raw);
+            if (s->Calls >= 2) {
+                return ETaskResult::FINISHED;
+            }
+            rowSet = MakeRowSet(++s->Calls, destroyCount.get());
+            return ETaskResult::OK;
+        });
+}
+
+} // namespace
+
+TEST(SchedulerRuntimeAdapter, SourceWaitsForExternalSchedule) {
+    auto destroyCount = std::make_shared<std::atomic<int>>(0);
+    auto state = std::make_shared<TWaitingState>();
+    auto sourceCode = WaitsThenOneRowSetSource(destroyCount);
     auto sinkCode = std::make_shared<TSinkCode>(
         [](void* raw, const TRowSet& rowSet) {
             auto* s = static_cast<TWaitingState*>(raw);
@@ -1048,20 +1062,7 @@ TEST(SchedulerRuntimeAdapter, SourceWaitsForExternalSchedule) {
 TEST(SchedulerRuntimeAdapter, SourceWokenByExternalIdThroughChannel) {
     auto destroyCount = std::make_shared<std::atomic<int>>(0);
     auto state = std::make_shared<TWaitingState>();
-    auto sourceCode = std::make_shared<TSourceCode>(
-        [destroyCount](void* raw, TRowSet& rowSet) {
-            auto* s = static_cast<TWaitingState*>(raw);
-            switch (s->Calls++) {
-                case 0:
-                    s->Waited.store(true, std::memory_order_release);
-                    return ETaskResult::WAITING;
-                case 1:
-                    rowSet = MakeRowSet(5, destroyCount.get());
-                    return ETaskResult::OK;
-                default:
-                    return ETaskResult::FINISHED;
-            }
-        });
+    auto sourceCode = WaitsThenOneRowSetSource(destroyCount);
     auto sinkCode = std::make_shared<TSinkCode>(
         [](void* raw, const TRowSet& rowSet) {
             auto* s = static_cast<TWaitingState*>(raw);
@@ -1080,15 +1081,7 @@ TEST(SchedulerRuntimeAdapter, SourceWokenByExternalIdThroughChannel) {
 TEST(SchedulerRuntimeAdapter, SinkRetriesPendingRowSetAfterWaiting) {
     auto destroyCount = std::make_shared<std::atomic<int>>(0);
     auto state = std::make_shared<TWaitingState>();
-    auto sourceCode = std::make_shared<TSourceCode>(
-        [destroyCount](void* raw, TRowSet& rowSet) {
-            auto* s = static_cast<TWaitingState*>(raw);
-            if (s->Calls >= 2) {
-                return ETaskResult::FINISHED;
-            }
-            rowSet = MakeRowSet(++s->Calls, destroyCount.get());
-            return ETaskResult::OK;
-        });
+    auto sourceCode = TwoRowSetsSource(destroyCount);
     // Rejects the first row set once; destroyCount stays 0 until it is written.
     auto attempts = std::make_shared<int>(0);
     auto sinkCode = std::make_shared<TSinkCode>(
@@ -1120,15 +1113,7 @@ TEST(SchedulerRuntimeAdapter, SinkRetriesPendingRowSetAfterWaiting) {
 TEST(SchedulerRuntimeAdapter, SinkRetriesFinishAfterWaiting) {
     auto destroyCount = std::make_shared<std::atomic<int>>(0);
     auto state = std::make_shared<TWaitingState>();
-    auto sourceCode = std::make_shared<TSourceCode>(
-        [destroyCount](void* raw, TRowSet& rowSet) {
-            auto* s = static_cast<TWaitingState*>(raw);
-            if (s->Calls >= 2) {
-                return ETaskResult::FINISHED;
-            }
-            rowSet = MakeRowSet(++s->Calls, destroyCount.get());
-            return ETaskResult::OK;
-        });
+    auto sourceCode = TwoRowSetsSource(destroyCount);
     auto finishes = std::make_shared<int>(0);
     auto sinkCode = std::make_shared<TSinkCode>(
         [](void* raw, const TRowSet& rowSet) {
@@ -1693,6 +1678,33 @@ struct TShuffleOutputs {
     std::vector<std::unique_ptr<TGatherConnection>> Partitions;
 };
 
+// The hash of a row is its value in column 0, selected or not.
+bool HashAllValues(TRowSet* batch, uint64_t* hashes) {
+    auto* values = reinterpret_cast<int64_t*>(batch->Columns[0].Data);
+    for (int64_t row = 0; row < batch->RowCount; ++row) {
+        hashes[row] = static_cast<uint64_t>(values[row]);
+    }
+    return true;
+}
+
+// A shuffle of rows of one i64 column, with the bounds of its output batches.
+std::shared_ptr<THashShuffleCode> I64ShuffleCode(
+    THashShuffleCode::THash hash, size_t targetRows, size_t maxRows, size_t targetBytes)
+{
+    return std::make_shared<THashShuffleCode>(
+        std::move(hash), std::vector<TValueLayout>{{.Width = 8}}, targetRows, maxRows, targetBytes);
+}
+
+// A shuffle to one partition, which must not compute any hash.
+std::shared_ptr<THashShuffleCode> NoHashShuffleCode(
+    TValueLayout layout, size_t targetRows, size_t maxRows, size_t targetBytes)
+{
+    return std::make_shared<THashShuffleCode>([](TRowSet*, uint64_t*) {
+        ADD_FAILURE() << "a one-partition shuffle does not need hashes";
+        return false;
+    }, std::vector<TValueLayout>{layout}, targetRows, maxRows, targetBytes);
+}
+
 TEST(SchedulerRuntimeAdapter, HashShuffleTaskScattersSelectedRows) {
     std::atomic<int> destroyCount = 0;
     TOneToOneConnection input(1);
@@ -1821,19 +1833,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleTaskBatchesRowsUntilFinish) {
     ASSERT_TRUE(input.Push(0, MakeInt64RowSet({2, 3}, &destroyCount)));
     input.Finish(0);
 
-    const std::vector<TValueLayout> layouts = {{.Width = 8}};
-    auto code = std::make_shared<THashShuffleCode>(
-        [](TRowSet* batch, uint64_t* hashes) {
-            auto* values = reinterpret_cast<int64_t*>(batch->Columns[0].Data);
-            for (int64_t row = 0; row < batch->RowCount; ++row) {
-                hashes[row] = static_cast<uint64_t>(values[row]);
-            }
-            return true;
-        },
-        layouts,
-        16,
-        64,
-        1024 * 1024);
+    auto code = I64ShuffleCode(HashAllValues, 16, 64, 1024 * 1024);
     THashShuffleTask task(
         code,
         TInputPort{.Connection = &input},
@@ -1888,19 +1888,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleSendsAWatermarkOncePerLane) {
     ASSERT_TRUE(input.Push(0, MakeInt64RowSet({3, 4}, &destroyCount)));
     input.Finish(0);
 
-    const std::vector<TValueLayout> layouts = {{.Width = 8}};
-    auto code = std::make_shared<THashShuffleCode>(
-        [](TRowSet* batch, uint64_t* hashes) {
-            auto* values = reinterpret_cast<int64_t*>(batch->Columns[0].Data);
-            for (int64_t row = 0; row < batch->RowCount; ++row) {
-                hashes[row] = static_cast<uint64_t>(values[row]);
-            }
-            return true;
-        },
-        layouts,
-        16,
-        64,
-        1024 * 1024);
+    auto code = I64ShuffleCode(HashAllValues, 16, 64, 1024 * 1024);
     THashShuffleTask task(
         code,
         TInputPort{.Connection = &input},
@@ -1928,19 +1916,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleSendsAWatermarkBeforeItsFirstBatch) {
     ASSERT_TRUE(input.Push(0, MakeInt64RowSet({0, 1}, &destroyCount)));
     input.Finish(0);
 
-    const std::vector<TValueLayout> layouts = {{.Width = 8}};
-    auto code = std::make_shared<THashShuffleCode>(
-        [](TRowSet* batch, uint64_t* hashes) {
-            auto* values = reinterpret_cast<int64_t*>(batch->Columns[0].Data);
-            for (int64_t row = 0; row < batch->RowCount; ++row) {
-                hashes[row] = static_cast<uint64_t>(values[row]);
-            }
-            return true;
-        },
-        layouts,
-        16,
-        64,
-        1024 * 1024);
+    auto code = I64ShuffleCode(HashAllValues, 16, 64, 1024 * 1024);
     THashShuffleTask task(
         code,
         TInputPort{.Connection = &input},
@@ -2215,8 +2191,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleCopiesReleaseTheirInputsAtOnce) {
     std::atomic<int> destroyed = 0;
     TOneToOneConnection input(1);
     TShuffleOutputs output(1, 1);
-    const std::vector<TValueLayout> layouts = {{.Width = 8}};
-    auto code = std::make_shared<THashShuffleCode>(HashSelectedValues, layouts, 16, 64, 800);
+    auto code = I64ShuffleCode(HashSelectedValues, 16, 64, 800);
     THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
     std::vector<uint8_t> selection(64, 0);
     selection[7] = 1;
@@ -2250,8 +2225,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleHonorsBackpressure) {
     std::atomic<int> dummyDestroyed = 0;
     TOneToOneConnection input(1);
     TShuffleOutputs output(1, 2);
-    const std::vector<TValueLayout> layouts = {{.Width = 8}};
-    auto code = std::make_shared<THashShuffleCode>(HashSelectedValues, layouts, 2, 64, 1 << 20);
+    auto code = I64ShuffleCode(HashSelectedValues, 2, 64, 1 << 20);
     THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
     auto push = [&](std::vector<int64_t> values) {
         ASSERT_TRUE(input.Push(0, MakeInt64RowSet(std::move(values), &destroyed)));
@@ -2310,12 +2284,7 @@ TEST(SchedulerRuntimeAdapter, HashShufflePreservesNullableBitmapOffsets) {
     std::atomic<int> destroyed = 0;
     TOneToOneConnection input(1);
     TShuffleOutputs output(1, 1);
-    const std::vector<TValueLayout> layouts = {{.Bitmap = true}};
-    auto code = std::make_shared<THashShuffleCode>(
-        [](TRowSet*, uint64_t*) {
-            ADD_FAILURE() << "a one-partition shuffle does not need hashes";
-            return false;
-        }, layouts, 16, 64, 70);
+    auto code = NoHashShuffleCode(TValueLayout{.Bitmap = true}, 16, 64, 70);
     THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
     std::vector<uint8_t> selection(32, 0);
     selection[16] = 1;
@@ -2353,12 +2322,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleForwardsADenseInputThatFillsAnOutput) {
             std::atomic<int> destroyed = 0;
             TOneToOneConnection input(1);
             TShuffleOutputs output(1, 1);
-            const std::vector<TValueLayout> layouts = {TValueLayout{}};
-            auto code = std::make_shared<THashShuffleCode>(
-                [](TRowSet*, uint64_t*) {
-                    ADD_FAILURE() << "a one-partition shuffle does not need hashes";
-                    return false;
-                }, layouts, 16, 64, 128);
+            auto code = NoHashShuffleCode(TValueLayout{}, 16, 64, 128);
             THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
             auto data = std::make_unique<TShufflePayload>();
             data->Destroyed = &destroyed;
@@ -2408,9 +2372,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleEmitsAnOutputAtItsByteTarget) {
         std::atomic<int> destroyed = 0;
         TOneToOneConnection input(1);
         TShuffleOutputs output(1, 4);
-        const std::vector<TValueLayout> layouts = {{.Width = 8}};
-        auto code = std::make_shared<THashShuffleCode>(
-            HashSelectedValues, layouts, 64, 64, reached ? 128 : 1 << 20);
+        auto code = I64ShuffleCode(HashSelectedValues, 64, 64, reached ? 128 : 1 << 20);
         THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
         std::vector<int64_t> values(64);
         for (int64_t i = 0; i < 64; ++i) {
@@ -2450,8 +2412,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleZeroByteTargetKeepsRowBatching) {
     std::atomic<int> destroyed = 0;
     TOneToOneConnection input(1);
     TShuffleOutputs output(1, 1);
-    const std::vector<TValueLayout> layouts = {{.Width = 8}};
-    auto code = std::make_shared<THashShuffleCode>(HashSelectedValues, layouts, 4, 64, 0);
+    auto code = I64ShuffleCode(HashSelectedValues, 4, 64, 0);
     THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
     std::vector<uint8_t> selection(64, 0);
     selection[7] = 1;
@@ -2497,9 +2458,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleCancellationReleasesInputOwners) {
         std::atomic<int> dummyDestroyed = 0;
         TOneToOneConnection input(1);
         TShuffleOutputs output(1, 1);
-        const std::vector<TValueLayout> layouts = {{.Width = 8}};
-        auto code = std::make_shared<THashShuffleCode>(
-            HashSelectedValues, layouts, 16, 64, pending ? 32 : 1024);
+        auto code = I64ShuffleCode(HashSelectedValues, 16, 64, pending ? 32 : 1024);
         if (pending) {
             ASSERT_TRUE(output[0].Push(0, MakeRowSet(1, &dummyDestroyed)));
         }
@@ -2537,9 +2496,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleReadsHashesOfSelectedRowsOnly) {
     ASSERT_TRUE(input.Push(0, std::move(second)));
     input.Finish(0);
 
-    const std::vector<TValueLayout> layouts = {{.Width = 8}};
-    auto code = std::make_shared<THashShuffleCode>(
-        HashSelectedValues, layouts, 16, 64, 1024 * 1024);
+    auto code = I64ShuffleCode(HashSelectedValues, 16, 64, 1024 * 1024);
     THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
 
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
@@ -3780,12 +3737,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleEmitsAtTheByteTargetOfItsStrings) {
     std::atomic<int> destroyed = 0;
     TOneToOneConnection input(1);
     TShuffleOutputs output(1, 1);
-    const std::vector<TValueLayout> layouts = {TValueLayout{}};
-    auto code = std::make_shared<THashShuffleCode>(
-        [](TRowSet*, uint64_t*) {
-            ADD_FAILURE() << "a one-partition shuffle does not need hashes";
-            return false;
-        }, layouts, 64, 64, 100);
+    auto code = NoHashShuffleCode(TValueLayout{}, 64, 64, 100);
     THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
     auto data = std::make_unique<TShufflePayload>();
     data->Destroyed = &destroyed;
