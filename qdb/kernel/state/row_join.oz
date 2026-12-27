@@ -12,10 +12,11 @@
   ;;
   ;; Its slots are the query's entry points: Init makes an empty arena; Append adds
   ;; the build rows with a valid key to it, AppendNullKeys those with a NULL key to
-  ;; the arena no table indexes; Build makes the table; Probe looks a batch up and
-  ;; appends its pairs; EmitByMark appends the rows of an arena that the marks
-  ;; select; Materialize gathers the output rows of the pairs; Measure sizes a
-  ;; batch. EmitByMark is null unless the join emits by mark, AppendNullKeys unless
+  ;; the arena no table indexes; Build makes the table; Probe looks up the rows
+  ;; [first, end) of a batch and appends their pairs; EmitByMark appends the rows of
+  ;; an arena that the marks select; Materialize gathers the output rows of the
+  ;; pairs; Measure sizes a batch.
+  ;; EmitByMark is null unless the join emits by mark, AppendNullKeys unless
   ;; it is an ANTI join that does. The appends copy the strings of the rows to the
   ;; owned arena, so every build batch is given back once it is appended.
   ;;
@@ -36,7 +37,7 @@
     (AppendNullKeys <fnptr bool (<ref RowArena> <ref TRowSet> <ptr i64>
                                  <ref <ptr <ptr u8>>> <ref i64> <ref i64>)>)
     (Build <fnptr bool (<ref RowTable> <ref RowArena>)>)
-    (Probe <fnptr bool (<ref RowTable> <ref RowScratch> <ref TRowSet> <ptr i64> <ref PairBuffer> <ptr i8>)>)
+    (Probe <fnptr bool (<ref RowTable> <ref RowScratch> <ref TRowSet> i64 i64 <ptr i64> <ref PairBuffer> <ptr i8>)>)
     (EmitByMark <fnptr bool (<ref RowArena> <ref PairBuffer>)>)
     (Materialize <fnptr i64 (<ref PairBuffer> <ref TRowSet> i64 i64 <ref TRowSet>)>)
     (Measure <fnptr void (<ref TRowSet> <ptr i64> <ptr i64>)>)
@@ -77,7 +78,7 @@
         (var append_null_keys <fnptr bool (<ref RowArena> <ref TRowSet> <ptr i64>
                                            <ref <ptr <ptr u8>>> <ref i64> <ref i64>)>)
         (var build <fnptr bool (<ref RowTable> <ref RowArena>)>)
-        (var probe <fnptr bool (<ref RowTable> <ref RowScratch> <ref TRowSet> <ptr i64> <ref PairBuffer> <ptr i8>)>)
+        (var probe <fnptr bool (<ref RowTable> <ref RowScratch> <ref TRowSet> i64 i64 <ptr i64> <ref PairBuffer> <ptr i8>)>)
         (var emit_by_mark <fnptr bool (<ref RowArena> <ref PairBuffer>)>)
         (var materialize <fnptr i64 (<ref PairBuffer> <ref TRowSet> i64 i64 <ref TRowSet>)>)
         (var measure <fnptr void (<ref TRowSet> <ptr i64> <ptr i64>)>)) -> <ptr u8>
@@ -157,8 +158,21 @@
       (field_assign st Probed batch)
       (field_assign st ProbedKept kept)
       (var params = (field st Params))
-      (return (call (field st Probe) (field st Table) (field st Scratch) (index batch 0)
-                (field st ProbeKeys) (field st Pairs) (field (index params 0) Strings)))))
+      ;; A chunk of rows at a time: the scratch of a chunk, 48 bytes and a key per row, has
+      ;; to stay in the core's own cache from pass to pass and leave most of it to the table.
+      ;; A call itself costs the time of a few rows. The loop is here and not in the generated
+      ;; function, where its variables would push those of the passes out of the registers.
+      (var rows = (field (index batch 0) RowCount))
+      (var first = 0)
+      (while (< first rows)
+        (block
+          (var end = (+ first 1024))
+          (if (< rows end) (block (= end rows)))
+          (if (! (call (field st Probe) (field st Table) (field st Scratch) (index batch 0) first end
+                   (field st ProbeKeys) (field st Pairs) (field (index params 0) Strings)))
+            (block (return #f)))
+          (= first end)))
+      (return #t)))
 
   ;; Takes the next batch of port, or its end: false when a slot fails.
   (fun qdb_row_join_read ((var st <ref RowJoinState>) (var port i64) (var input <ptr TRowSet>)) -> bool

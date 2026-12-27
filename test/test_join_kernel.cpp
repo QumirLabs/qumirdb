@@ -2300,6 +2300,58 @@ TEST_P(RowJoinStage, SemiAntiManyBlocks) {
     }
 }
 
+// A probe batch is looked up in chunks: NULL keys, unselected rows and a residual on both
+// sides of the chunk borders. Build row b matches only probe row 8 * b, and the residual
+// accepts it for each third b. The left join pads probe rows, the semi join marks build rows.
+TEST_P(RowJoinStage, ProbeBatchOfSeveralChunks) {
+    using namespace NQumir::NAst;
+    constexpr int64_t probeRows = 5000;
+    constexpr int64_t buildRows = 600;
+    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
+    const auto& probeType = *TestTypes().MakeStruct({{"pk", MakeNullableType(TestTypes(), i64)}, {"pv", i64}});
+    const auto& buildType = *TestTypes().MakeStruct({{"bk", i64}, {"bv", i64}});
+
+    std::vector<std::optional<int64_t>> pk;
+    std::vector<int64_t> pv, bk, bv;
+    std::vector<uint8_t> selection;
+    for (int64_t j = 0; j < probeRows; ++j) {
+        pk.push_back(j % 11 == 5 ? std::nullopt : std::optional(j));
+        pv.push_back(j);
+        selection.push_back(j % 7 != 3);
+    }
+    for (int64_t b = 0; b < buildRows; ++b) {
+        bk.push_back(8 * b);
+        bv.push_back(8 * b + 1 - b % 3); // below pv = 8 * b when b % 3 == 2
+    }
+    std::vector<TOptionalPair> padded, marked;
+    for (int64_t j = 0; j < probeRows; ++j) {
+        const int64_t b = j / 8;
+        const bool matches = pk[j] && j % 8 == 0 && b < buildRows && b % 3 == 2;
+        if (selection[j]) {
+            padded.emplace_back(j, matches ? std::optional(bv[b]) : std::nullopt);
+        }
+        if (selection[j] && matches) {
+            marked.emplace_back(bv[b], std::nullopt);
+        }
+    }
+
+    TNullableColumn<int64_t> keys(pk);
+    TColumn probeColumns[] = {keys.Column(), {.Data = reinterpret_cast<char*>(pv.data())}};
+    TColumn buildColumns[] = {{.Data = reinterpret_cast<char*>(bk.data())}, {.Data = reinterpret_cast<char*>(bv.data())}};
+    TRowSet probe{.ColumnCount = 2, .RowCount = probeRows, .Columns = probeColumns, .Selection = selection.data(), .RefCount = 1};
+    TRowSet build{.ColumnCount = 2, .RowCount = buildRows, .Columns = buildColumns, .RefCount = 1};
+
+    auto left = NKernel::BuildJoinKernelSpec(TestTypes(), probeType, buildType, {{"pk", "bk"}}, EJoinType::Left, ParseExpr("(< bv pv)"));
+    EXPECT_EQ(OutputRows(RunRowJoin(GetParam(), left, EJoinBuildSide::Right, {probe}, {build}), [](const TRowSet& out, int64_t row) {
+        return TOptionalPair{ValueAt<int64_t>(out.Columns[1], row), ValueAt<int64_t>(out.Columns[3], row)};
+    }), padded);
+    probe.RefCount = build.RefCount = 1;
+    auto semi = NKernel::BuildJoinKernelSpec(TestTypes(), buildType, probeType, {{"bk", "pk"}}, EJoinType::LeftSemi, ParseExpr("(< bv pv)"));
+    EXPECT_EQ(OutputRows(RunRowJoin(GetParam(), semi, EJoinBuildSide::Left, {build}, {probe}), [](const TRowSet& out, int64_t row) {
+        return TOptionalPair{ValueAt<int64_t>(out.Columns[1], row), std::nullopt};
+    }), marked);
+}
+
 // Build rows own their strings (#1065): the build batch is given back once its
 // rows are appended, before any probe, and its destroy callback overwrites the
 // strings. Its selection drops two rows that would match, as a filter does. The

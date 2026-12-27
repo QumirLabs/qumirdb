@@ -1878,9 +1878,7 @@ void GenBatchPrologue(
     auto boolType = types.Make<TBoolType>();
     auto ptrColumnType = ColumnPointerType(types, joinTypes.Column, joinTypes.RowSet);
     auto columnValueType = PointerPointeeOr(types, ptrColumnType, joinTypes.Column);
-    builder.Var("n", i64Type)
-        .Assign("n", Oz::Field("batch", "RowCount"))
-        .Var("selection", types.MakePointer(u8Type))
+    builder.Var("selection", types.MakePointer(u8Type))
         .Assign("selection", Oz::Field("batch", "Selection"))
         .Var("cols", ptrColumnType)
         .Assign("cols", Oz::Field("batch", "Columns"))
@@ -2042,6 +2040,8 @@ NQumir::NAst::TExprPtr GenRowJoinAppendAst(
         .Param("owned_capacity", types.MakeReference(i64Type))
         .Return(boolType);
     GenBatchPrologue(types, builder, key, joinTypes, hasPrecomputedHash);
+    builder.Var("n", i64Type)
+        .Assign("n", Oz::Field("batch", "RowCount"));
 
     auto keyRead = GenKeyReadAst(types, key, "i", "key_value_", joinTypes.StringView);
     std::vector<TExprPtr> store = std::move(keyRead.Setup);
@@ -2192,6 +2192,8 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
     builder.Param("table", RefType(types, "RowTable", joinTypes.Table))
         .Param("scratch", RefType(types, "RowScratch", joinTypes.Scratch))
         .Param("batch", RefType(types, "TRowSet", joinTypes.RowSet))
+        .Param("first", i64Type)
+        .Param("end", i64Type)
         .Param("key_columns", types.MakePointer(i64Type))
         .Param("pairs", RefType(types, "PairBuffer", joinTypes.PairBuffer))
         .Param("strings", types.MakePointer(types.MakeInteger(TIntegerType::I8)))
@@ -2206,7 +2208,7 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
                         "rt_scratch_reserve",
                         {
                             Oz::Ident("scratch"),
-                            Oz::Ident("n"),
+                            Oz::Sub(Oz::Ident("end"), Oz::Ident("first")),
                             number(static_cast<int64_t>(key.Size)),
                         })),
                 Oz::Block({Oz::Return(Oz::Bool(types, false))})))
@@ -2220,7 +2222,7 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
         .Assign("cnt", number(0));
 
     // Pass 1, the only one that reads the batch: the key and hash of every
-    // selected row with a valid key. The pointer and key passes are
+    // selected row of [first, end) with a valid key. The pointer and key passes are
     // rt_seek_all of the row table and jr_probe_candidates of join_rows.oz.
     auto keyRead = GenKeyReadAst(types, key, "i", "key_value_", joinTypes.StringView);
     std::vector<TExprPtr> collect = std::move(keyRead.Setup);
@@ -2254,10 +2256,10 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
             Oz::Block(std::move(valid)),
             std::move(nullKey)));
     builder.Var("i", i64Type)
-        .Assign("i", number(0))
+        .Assign("i", Oz::Ident("first"))
         .Stmt(
             Oz::While(
-                Oz::Bin(TOperator("<"), Oz::Ident("i"), Oz::Ident("n")),
+                Oz::Bin(TOperator("<"), Oz::Ident("i"), Oz::Ident("end")),
                 Oz::Block({
                     Oz::If(RowSelected(types, "i"), Oz::Block(std::move(collect))),
                     Oz::Assign("i", Oz::Add(Oz::Ident("i"), number(1))),
