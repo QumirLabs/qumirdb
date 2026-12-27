@@ -38,7 +38,6 @@
     "timestamp_sliding.sql": {"order": "unordered"},
     "timestamp_offset.sql": {"order": "unordered"},
     "timestamp_before_offset.sql": {"order": "unordered"},
-    "folded_constants.sql": {"order": "unordered"},
     "error_timestamp_integer_size.sql": {"expect_error": true},
     "error_integer_interval_slide.sql": {"expect_error": true},
     "error_date_hour_slide.sql": {"expect_error": true},

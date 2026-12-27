@@ -1278,7 +1278,7 @@ TEST_F(KafkaQuery, HopWindowsOfATimestampCloseWhileTailing) {
     // [0.25 s, 2.25 s) closes, [1.25 s, 3.25 s) holds 1.5 s, 2.5 s and 3.2 s.
     const auto sliding = std::make_shared<TAnswerText>();
     auto slidingSent = Node.Send("SELECT window_start, count(*), max(ts) FROM HOP(stamps, ts, "
-        "INTERVAL '1' SECOND, 2 * INTERVAL '1' SECOND, INTERVAL '250' MILLISECOND) GROUP BY window_start", sliding);
+        "INTERVAL '1' SECOND, INTERVAL '2' SECOND, INTERVAL '250' MILLISECOND) GROUP BY window_start", sliding);
     expected = {"1970-01-01T00:00:00.250000Z,3,1970-01-01T00:00:01.500000Z"};
     ASSERT_TRUE(AwaitRows(*sliding, expected)) << testing::PrintToString(RowsSoFar(*sliding));
     EXPECT_TRUE(NoMoreRows(*sliding, expected)) << testing::PrintToString(RowsSoFar(*sliding));

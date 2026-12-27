@@ -16,7 +16,6 @@
 #include <qdb/plan/clone_expr.h>
 #include <qdb/plan/internal_names.h>
 #include <qdb/plan/sql_lowering.h>
-#include <qdb/plan/passes/const_fold.h>
 #include <qdb/plan/passes/flatten_conjuncts.h>
 #include <qdb/plan/passes/flatten_disjuncts.h>
 #include <qdb/plan/passes/hop_windows.h>
@@ -1097,22 +1096,19 @@ std::expected<TRelation, TError> SubqueryRelation(const TRelation& outer, std::e
     return relation;
 }
 
-// A HOP slide, size or offset: a constant (TConstFolder) in the units of `time`, the time
-// column's type. An integer time takes an integer, a DATE an integer or an INTERVAL of whole
-// days, a TIMESTAMP an INTERVAL, in microseconds. A month or year INTERVAL is not a constant.
-std::expected<uint64_t, TError> HopConstant(
-    TConstFolder& folder, const NAst::TExprPtr& expr, std::string_view name, const NAst::TTypePtr& time)
+// A HOP slide, size or offset: a literal in the units of `time`, the time column's type. An
+// integer time takes an integer, a DATE an integer or an INTERVAL of whole days, a TIMESTAMP an
+// INTERVAL, in microseconds. A month or year INTERVAL is a call, not a literal.
+std::expected<uint64_t, TError> HopConstant(const NAst::TExprPtr& expr, std::string_view name, const NAst::TTypePtr& time)
 {
     const auto fail = [&](std::string_view what) {
         return std::unexpected(TError(expr->Location, "HOP " + std::string(name) + " " + std::string(what)));
     };
-    // A literal needs no VM compilation.
-    const NAst::TExprPtr constant = NAst::TMaybeNode<NAst::TNumberExpr>(expr) ? expr : folder.Fold(expr);
-    auto number = NAst::TMaybeNode<NAst::TNumberExpr>(constant);
+    auto number = NAst::TMaybeNode<NAst::TNumberExpr>(expr);
     const auto type = number ? number.Cast()->Type : nullptr;
     const bool interval = IsIntervalType(type);
     if (!number || number.Cast()->IsFloat() || (type && !interval && !NAst::TMaybeType<NAst::TIntegerType>(type))) {
-        return fail("must be a constant integer or INTERVAL");
+        return fail("must be an integer or INTERVAL literal");
     }
     int64_t value = number.Cast()->IntValue;
     if (interval && !IsDateType(time) && !IsTimestampType(time)) {
@@ -1162,12 +1158,11 @@ std::expected<TRelation, TError> BuildHop(
         return std::unexpected(TError("HOP time column " + timeName + " must be an integer, a DATE or a TIMESTAMP"));
     }
 
-    TConstFolder folder(types, context.Annotation);
-    auto slide = HopConstant(folder, hop.Slide(), "slide", bare);
+    auto slide = HopConstant(hop.Slide(), "slide", bare);
     if (!slide) {
         return std::unexpected(slide.error());
     }
-    auto size = HopConstant(folder, hop.Size(), "size", bare);
+    auto size = HopConstant(hop.Size(), "size", bare);
     if (!size) {
         return std::unexpected(size.error());
     }
@@ -1183,7 +1178,7 @@ std::expected<TRelation, TError> BuildHop(
     }
     std::optional<uint64_t> offset;
     if (hop.Offset()) {
-        auto value = HopConstant(folder, hop.Offset(), "offset", bare);
+        auto value = HopConstant(hop.Offset(), "offset", bare);
         if (!value) {
             return std::unexpected(value.error());
         }

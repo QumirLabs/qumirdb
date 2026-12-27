@@ -1,2 +1,2 @@
-Error: HOP slide must be a constant integer or INTERVAL @ Line: 2, Byte: 34, Column: 34
+Error: HOP slide must be an integer or INTERVAL literal @ Line: 2, Byte: 34, Column: 34
 
