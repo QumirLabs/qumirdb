@@ -62,7 +62,7 @@ add_library(qumirdb
     plan/passes/cbo/dpccp.cpp
     plan/passes/top_sort.cpp
     plan/passes/push_limit.cpp
-    plan/passes/push_outer_join_count.cpp
+    plan/passes/eager_aggregation.cpp
     plan/passes/window_top_k.cpp
     plan/passes/predicate_requirements.cpp
     plan/passes/row_group_predicate.cpp

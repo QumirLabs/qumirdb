@@ -2092,4 +2092,13 @@ TStatsPtr EstimateStats(TOperatorPtr op, TConstEvaluator& evaluator) {
     return op->Stats_ = std::move(stats);
 }
 
+void ReestimateStats(const TOperatorPtr& op, TConstEvaluator& evaluator) {
+    for (const auto& input : op->Inputs()) {
+        ReestimateStats(input, evaluator);
+    }
+    if (auto stats = ComputeStatsFor(op, evaluator)) {
+        op->Stats_ = op->AtMostOneRow ? BoundToOneRow(*stats) : std::move(stats);
+    }
+}
+
 } // namespace NQdb

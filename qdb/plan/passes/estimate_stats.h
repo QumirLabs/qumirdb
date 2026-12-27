@@ -20,6 +20,10 @@ class TConstEvaluator;
 // one query share it.
 TStatsPtr EstimateStats(TOperatorPtr op, TConstEvaluator& evaluator);
 
+// EstimateStats after a rewrite late in the pipeline. An operator that cannot be
+// estimated any more, such as a join above a CTE consumer, keeps its estimate.
+void ReestimateStats(const TOperatorPtr& op, TConstEvaluator& evaluator);
+
 class TJoinOperator;
 struct TJoinKey;
 

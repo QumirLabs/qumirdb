@@ -2,6 +2,7 @@
 
 #include <qdb/plan/passes/column_pruning.h>
 #include <qdb/plan/passes/const_eval.h>
+#include <qdb/plan/passes/eager_aggregation.h>
 #include <qdb/plan/passes/equijoin.h>
 #include <qdb/plan/passes/estimate_stats.h>
 #include <qdb/plan/passes/flatten_joins.h>
@@ -11,7 +12,6 @@
 #include <qdb/plan/passes/cte_reuse.h>
 #include <qdb/plan/passes/top_sort.h>
 #include <qdb/plan/passes/push_limit.h>
-#include <qdb/plan/passes/push_outer_join_count.h>
 #include <qdb/plan/passes/window_top_k.h>
 #include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/passes/row_group_predicate.h>
@@ -102,12 +102,6 @@ void OptimizeOne(
     }
 
     EstimateStats(plan, evaluator);
-    if (PushOuterJoinCount(types, plan)) {
-        stage("PushOuterJoinCount");
-        AnnotateTypes(types, plan, options.Annotation);
-        ApplyColumnPruning(types, plan);
-        EstimateStats(plan, evaluator);
-    }
 }
 
 template <class TFn>
@@ -183,6 +177,22 @@ void ApplyPlanPasses(NQumir::NAst::TTypeFactory& types, TOperatorPtr& plan, TPla
     auto decisions = ChooseCteReuse(plan, usage, options.EnableRuntimeFilters);
     plan = ApplyCteReuse(types, std::move(plan), decisions);
     stage("ApplyCteReuse");
+    // After the reuse decision, which weighs the filters that reach the scans of
+    // a copy: a preaggregate would hide the join they save from it.
+    auto aggregateEagerly = [&](TOperatorPtr& current) {
+        if (ApplyEagerAggregation(types, current, options.Annotation)) {
+            AnnotateTypes(types, current, options.Annotation);
+            ApplyColumnPruning(types, current);
+            ReestimateStats(current, evaluator);
+        }
+    };
+    for (const auto& materialization : CollectMaterializations(plan)) {
+        aggregateEagerly(materialization.Materialization->Plan);
+    }
+    ForEachPlan(plan, [&](TOperatorPtr& current, TCteDefinition*) {
+        aggregateEagerly(current);
+    });
+    stage("ApplyEagerAggregation");
     ForEachPlan(plan, [](TOperatorPtr& current, TCteDefinition*) {
         AttachRowGroupPredicates(current);
     });
