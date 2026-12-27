@@ -519,25 +519,16 @@ struct TParquetRowReader::TImpl {
 
         Metadata = Reader->parquet_reader()->metadata();
         const auto& manifest = Reader->manifest();
-        if (manifest.schema_fields.size() !=
-            static_cast<size_t>(Metadata->num_columns()))
-        {
-            throw NQumir::TError(
-                "parquet row reader requires a flat file schema");
-        }
-
         std::unordered_map<
             std::string_view,
             const parquet::arrow::SchemaField*> fieldsByName;
         fieldsByName.reserve(manifest.schema_fields.size());
         for (const auto& field : manifest.schema_fields) {
-            if (!field.is_leaf()) {
-                throw NQumir::TError(
-                    "parquet row reader requires a flat file schema");
-            }
-            if (!fieldsByName.emplace(field.field->name(), &field).second) {
-                throw NQumir::TError(
-                    "parquet row reader requires unique column names");
+            const auto [entry, inserted] =
+                fieldsByName.emplace(field.field->name(), &field);
+            if (!inserted) {
+                // The name does not tell which of its columns SELECT * wants.
+                entry->second = nullptr;
             }
         }
 
@@ -555,6 +546,16 @@ struct TParquetRowReader::TImpl {
                     columnName + "'");
             }
             const auto* schemaField = found->second;
+            if (!schemaField) {
+                throw NQumir::TError(
+                    "parquet row reader cannot read the repeated column '" +
+                    columnName + "'");
+            }
+            if (!schemaField->is_leaf()) {
+                throw NQumir::TError(
+                    "parquet row reader cannot read the nested column '" +
+                    columnName + "'");
+            }
             const int fileIndex = schemaField->column_index;
             if (fileIndex < 0 || fileIndex >= Metadata->num_columns()) {
                 throw std::logic_error(

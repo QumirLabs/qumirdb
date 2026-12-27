@@ -393,7 +393,8 @@ TEST(ParquetRowReaderTest, RejectsWideFixedLengthDecimal) {
         NQumir::TError);
 }
 
-TEST(ParquetRowReaderTest, RejectsNestedFileSchema) {
+// A nested column or a repeated name is refused only when it is requested.
+TEST(ParquetRowReaderTest, RejectsNestedAndRepeatedColumns) {
     const std::string path = "/tmp/test_parquet_row_reader_nested_qdb.parquet";
 
     arrow::Int64Builder values;
@@ -403,15 +404,26 @@ TEST(ParquetRowReaderTest, RejectsNestedFileSchema) {
     auto nested = arrow::StructArray::Make(
         {valueArray}, {valueField}).ValueOrDie();
     auto batch = arrow::RecordBatch::Make(
-        arrow::schema({arrow::field("nested", nested->type(), false)}),
+        arrow::schema({
+            arrow::field("nested", nested->type(), false),
+            arrow::field("twice", arrow::int64(), false),
+            arrow::field("twice", arrow::int64(), false),
+            arrow::field("flat", arrow::int64(), false),
+        }),
         2,
-        {nested});
+        {nested, valueArray, valueArray, valueArray});
     WriteParquet(path, batch, 2);
 
-    EXPECT_THROW(
-        TParquetRowReader(
-            OpenParquet(path), std::vector<std::string>{"nested"}),
-        NQumir::TError);
+    for (const std::string column : {"nested", "twice"}) {
+        EXPECT_THROW(
+            TParquetRowReader(OpenParquet(path), std::vector<std::string>{column}),
+            NQumir::TError);
+    }
+    TParquetRowReader reader(OpenParquet(path), std::vector<std::string>{"flat"});
+    const auto rows = reader.ReadRows(
+        std::vector<TPhysicalRowId>{MakeParquetRowId(0, 1)});
+    ASSERT_TRUE(rows.ok()) << rows.status().ToString();
+    EXPECT_TRUE((*rows)->column(0)->Equals(valueArray->Slice(1)));
 }
 
 int main(int argc, char** argv) {

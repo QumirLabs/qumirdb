@@ -1,0 +1,5 @@
+late-materialize [4 columns]
+└─ top-sort [__sort_0 asc] limit 1
+   └─ project (__sort_0, $row_id)
+      └─ filter (>= |t.g| 3)
+         └─ source t AS t row-groups (>= |t.g| 3)

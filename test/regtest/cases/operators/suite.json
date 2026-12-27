@@ -15,6 +15,7 @@
     "words": {"json": "tables/words.json", "parquet": {"row_group_rows": 4}},
     "modes": {"json": "tables/modes.json", "parquet": {"row_group_rows": 200}},
     "dict_windows": {"parquet_file": "tables/dict_windows.parquet"},
+    "nested_columns": {"parquet_file": "tables/nested_columns.parquet"},
     "outer_short": {"json": "tables/outer_short.json", "parquet": {"row_group_rows": 2}},
     "outer_long": {"json": "tables/outer_long.json", "parquet": {"row_group_rows": 2}}
   },
@@ -30,6 +31,7 @@
     "dict_runtime_filter_key.sql": {"tables": {"t": "modes"}, "order": "ordered"},
     "runtime_filter_below_joins.sql": {"tables": {"t": "modes"}, "order": "unordered"},
     "dict_predicate_windows.sql": {"tables": {"t": "dict_windows"}, "order": "ordered", "variants": ["single", "threaded"]},
+    "nested_columns.sql": {"tables": {"t": "nested_columns"}, "order": "ordered", "variants": ["single", "threaded"]},
     "string_min_max.sql": {"tables": {"t": "words"}, "order": "unordered"},
     "join.sql": {"order": "unordered"},
     "cross_join.sql": {"tables": {"r": "bounds"}, "order": "unordered"},
