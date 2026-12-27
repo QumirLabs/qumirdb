@@ -1,0 +1,2 @@
+Error: tables/bad_number.synthetic:2: [synthetic] invalid value '1O' for 'rows': expected an integer in 0..9223372036854
+

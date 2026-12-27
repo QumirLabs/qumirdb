@@ -1,0 +1,8 @@
+[synthetic]
+seed = 1
+partitions = 2
+rows = 3
+start = 2026-01-01T00:00:00Z
+rate = 4
+time = ts timestamp
+columns = part partition, level i64 -5 5, value f64 -1 1

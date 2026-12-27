@@ -20,12 +20,15 @@ add_library(qumirdb
     io/parquet/column_scan.cpp
     io/parquet/decimal_storage.cpp
     io/parquet/source.cpp
-    io/parquet/table_cache.cpp
     io/parquet/row_reader.cpp
     io/parquet/row_group_predicate.cpp
+    io/synthetic/source.cpp
+    io/synthetic/table.cpp
     io/row_layouts.cpp
     io/rowset_ops.cpp
     io/string_codes.cpp
+    io/table_cache.cpp
+    io/table_files.cpp
     io/text/sink.cpp
     plan/ops/source.cpp
     plan/ops/filter.cpp

@@ -1,0 +1,2 @@
+Error: tables/sensors.synthetic: the event time of a synthetic table is its time column ts, not sensor
+

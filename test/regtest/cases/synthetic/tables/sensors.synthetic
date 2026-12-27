@@ -1,0 +1,8 @@
+# Two partitions of 20 rows, 10 rows per virtual second each.
+[synthetic]
+seed = 7
+partitions = 2
+rows = 20
+rate = 10
+time = ts i64
+columns = part partition, sensor i64 1 4, value f64 0 100

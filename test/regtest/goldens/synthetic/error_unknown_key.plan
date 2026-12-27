@@ -1,0 +1,2 @@
+Error: tables/unknown_key.synthetic:3: unknown key 'sead' in [synthetic]; accepted keys: seed, partitions, rows, start, rate, time, columns
+

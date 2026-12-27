@@ -1,0 +1,4 @@
+project (window_start, sensor, n, lo, hi, total)
+└─ aggregate keys=[$window_start, sensors.sensor] aggs=[count_0=count, min_0=min, max_0=max, sum_0=sum]
+   └─ hop
+      └─ source sensors AS sensors

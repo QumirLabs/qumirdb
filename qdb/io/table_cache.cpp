@@ -5,7 +5,7 @@
 
 #include <sys/stat.h>
 
-#include "source.h"
+#include "table_files.h"
 
 namespace NQdb {
 
@@ -31,7 +31,7 @@ std::shared_ptr<const ITable> TTableCache::Open(const std::string& path)
         }
     }
     // Opened outside the lock; of two racing opens the first stored one wins.
-    auto table = std::make_shared<TParquetFile>(path);
+    auto table = OpenTable(path);
     std::lock_guard lock(Mutex_);
     auto& entry = Tables_[path];
     if (entry.Table && entry.Identity == identity) {
