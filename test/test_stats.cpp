@@ -405,24 +405,21 @@ TEST(StatsTest, AggregateInitialCapacityUsesNdvAndPartitionCount) {
     // Four disjoint partition-local tables each expect 25 groups.
     EXPECT_EQ(NQdb::EstimateAggregateInitialCapacity(aggregate, 4), 32);
 
-    NQdb::TAggregateOperator missingStats(NQdb::TestTypes(), input, {"unknown"}, {});
-    EXPECT_EQ(NQdb::EstimateAggregateInitialCapacity(missingStats, 1), 8);
-
     // A task's groups round up, so that no task is planned below its share.
     const auto task = NQdb::EstimateAggregateTask(aggregate, 3);
     EXPECT_EQ(task.InitialCapacity, NQdb::EstimateAggregateInitialCapacity(aggregate, 3));
     EXPECT_EQ(task.Groups, 34u);
-    EXPECT_FALSE(NQdb::EstimateAggregateTask(missingStats, 3).Groups.has_value());
 
     // A key without statistics, such as an expression, leaves the group count
-    // unknown to the plan decisions, but the tables are sized by the
-    // optimizer's row estimate of the aggregate.
-    missingStats.Stats_ = std::make_shared<NQdb::TStats>();
-    missingStats.Stats_->RowCount = 600;
+    // unknown to the plan decisions, but the tables are sized by a guess of
+    // 100 values for it.
+    NQdb::TAggregateOperator missingStats(NQdb::TestTypes(), input, {"x", "unknown"}, {});
     EXPECT_FALSE(NQdb::EstimateAggregateGroupCount(missingStats).has_value());
-    EXPECT_EQ(NQdb::EstimateAggregateGroupsForSizing(missingStats), 600u);
-    EXPECT_EQ(NQdb::EstimateAggregateTask(missingStats, 3).Groups, 200u);
-    EXPECT_EQ(NQdb::EstimateAggregateInitialCapacity(missingStats, 1), 1024);
+    EXPECT_EQ(NQdb::EstimateAggregateGroupsForSizing(missingStats), 1000u);
+    EXPECT_EQ(NQdb::EstimateAggregateInitialCapacity(missingStats, 1), 2048);
+    input->Stats_ = nullptr;
+    EXPECT_FALSE(NQdb::EstimateAggregateTask(missingStats, 3).Groups.has_value());
+    EXPECT_EQ(NQdb::EstimateAggregateInitialCapacity(missingStats, 1), 8);
 
     // A grouping without aggregates has no state words, so under auto its
     // kernels have no row layout; row still forces one.
@@ -560,6 +557,24 @@ TEST(StatsTest, PartialAggregateRequiresLargeEstimatedReduction) {
     settings.Aggregate.EnablePartial = false;
     EXPECT_FALSE(NQdb::NScheduler::ShouldUsePartialAggregate(
         usefulAggregate, settings));
+}
+
+// A fact joined to a dimension: the keys are two columns of the dimension, whose
+// NDVs multiply to far more than its rows.
+TEST(StatsTest, PartialAggregateCountsKeysOfOneTableByItsRows) {
+    TStatsSource fact({{"k", 1'000'000}}, 100'000'000);
+    TStatsSource dimension({{"id", 1'000'000}, {"x", 900'000}, {"y", 900'000}}, 1'000'000);
+    auto left = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(fact), "f");
+    left->SetAlias(NQdb::TestTypes(), "f");
+    auto right = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(dimension), "d");
+    right->SetAlias(NQdb::TestTypes(), "d");
+    auto join = NQumir::MakeIntrusive<NQdb::TJoinOperator>(NQdb::TestTypes(),
+        left, right, std::vector<NQdb::TJoinKey>{{.Left = "f.k", .Right = "d.id"}}, NQdb::EJoinType::Inner, nullptr);
+    NQdb::TAggregateOperator aggregate(NQdb::TestTypes(), join, {"d.x", "d.y"}, {});
+    ASSERT_TRUE(Estimate(join));
+
+    EXPECT_EQ(NQdb::EstimateAggregateGroupCount(aggregate), 1'000'000u);
+    EXPECT_TRUE(NQdb::NScheduler::ShouldUsePartialAggregate(aggregate, {}));
 }
 
 TEST(StatsTest, PartialAggregateWithoutUsableEstimateDecidesAtRunTime) {

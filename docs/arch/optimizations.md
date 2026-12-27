@@ -1185,3 +1185,49 @@ which would count the conditions of each branch twice. In TPC-DS q48,
 113K rows against 123K actual, where counting both gave 2.6K. Join ordering
 estimates its joins before pushdown derives the side filters, so the residual
 keeps `P(R)` there and the two estimates agree.
+
+### Group count
+
+An aggregate has a group for each combination of values its keys hold. With the
+keys taken as independent, as Selinger et al. (cited above) take predicates,
+that is the product of their NDVs. The keys of one table are rarely independent:
+the names, cities and numbers of the customers have no more combinations than
+there are customers, while their NDVs multiply to far more. A bound corrects
+this without statistics on column groups. The rows of an operator hold at most
+one combination each, and the operators above it drop, repeat and combine these
+rows, which adds no combination of its columns.
+
+`EstimateGroups` counts the combinations down the plan, from the input of the
+aggregate to the tables. An operator holds at most the combinations that its
+inputs hold and at most as many as its estimated rows:
+
+- A join multiplies the counts of its two sides, each over the keys that come
+  from it. The keys of one table thus count at most the rows its filters leave,
+  and the two copies of a table in a self-join count separately.
+- Columns that an inner join equates are one key, counted on the side with fewer
+  rows.
+- `UNION ALL` adds the counts of its branches. An aggregate passes on the keys
+  it groups by, so its own groups bound the ones above it.
+
+```sql
+SELECT c.name, c.city, count(*)
+FROM sales s JOIN customer c ON s.customer_id = c.id
+WHERE c.country = 'NL'
+GROUP BY c.name, c.city;
+-- NDV(name) * NDV(city) = 90,000 * 5,000; customer keeps 1,000 rows: 1,000 groups
+```
+
+A filter also leaves its own column fewer values: `col = c` one, an `IN` list as
+many as it has constants, a range the fraction of the rows it keeps. An OR
+restricts a column that every branch constrains. These values count for groups
+only. A join still divides by the NDV of the table, as explained above. The
+groups of an aggregate are a relation of their own with the values that are
+left, so a condition that a CTE's definition and its consumer both apply is not
+counted twice.
+
+A key without an NDV, such as an expression, is guessed to have 100 values. The
+guess orders joins and sizes hash tables. The choice of a
+[partial aggregate](aggregation.md#partial-aggregate-plan) asks for evidence
+instead, the count of the keys that have an NDV, to which other keys can only
+add. An NDV does not count NULL, so the estimate leaves out the group of NULL
+keys, which an outer join can add.

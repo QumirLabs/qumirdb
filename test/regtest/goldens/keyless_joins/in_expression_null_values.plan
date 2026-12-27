@@ -23,7 +23,7 @@ project (id, null_operand, null_in_list, empty_list, not_in_case) (rows≈3 cost
    │  │  │  │  │  │  │  │     └─ aggregate aggs=[$in_list_rows=count, $in_list_values=count] (rows≈1 cost≈96)
    │  │  │  │  │  │  │  │        └─ project (x) (rows≈3 cost≈48)
    │  │  │  │  │  │  │  │           └─ source u AS u (rows≈3 cost≈24)
-   │  │  │  │  │  │  │  └─ aggregate keys=[$in_mark_1] (rows≈3 cost≈152)
+   │  │  │  │  │  │  │  └─ aggregate keys=[$in_mark_1] (rows≈2 cost≈152)
    │  │  │  │  │  │  │     └─ project ($in_mark_1) (rows≈3 cost≈128)
    │  │  │  │  │  │  │        └─ cte-consumer #1 (×2)
    │  │  │  │  │  │  └─ project (__scope_0, __scope_1) (rows≈1 cost≈168)

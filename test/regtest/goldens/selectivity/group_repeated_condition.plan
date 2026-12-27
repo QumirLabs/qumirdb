@@ -1,0 +1,15 @@
+cte #0 (materialized, ×2):
+project (grp, tag, cnt) (rows≈8 cost≈2.3K)
+└─ aggregate keys=[t.grp, t.tag] aggs=[count_0=count] (rows≈8 cost≈2.1K)
+   └─ filter (|| (== |t.grp| 2) (== |t.grp| 1)) (rows≈16 cost≈1.6K)
+      └─ source t AS t (rows≈41 cost≈820)
+main:
+sort [tag asc]
+└─ project (tag, cnt_1, cnt_2) (rows≈4 cost≈9.8K)
+   └─ join inner [b.tag = a.tag] build=right (rows≈4 cost≈9.7K)
+      ├─ project (b.tag, b.cnt) (rows≈4 cost≈2.6K)
+      │  └─ filter (== grp 2) (rows≈4 cost≈2.5K)
+      │     └─ cte-consumer #0 (×2)
+      └─ project (a.tag, a.cnt) (rows≈4 cost≈2.6K)
+         └─ filter (== grp 1) (rows≈4 cost≈2.5K)
+            └─ cte-consumer #0 (×2)

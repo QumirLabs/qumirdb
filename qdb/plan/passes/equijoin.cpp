@@ -176,9 +176,8 @@ bool SingleRelation(const TConjuct& conj) {
     return !first;
 }
 
-// Weakens a disjunction into a single-side necessary condition: per disjunct,
-// keep only the atoms over `side`; if a disjunct constrains no `side` column,
-// nothing can be derived. Returns null when there is nothing to push.
+} // namespace
+
 TExprPtr DeriveSideFilter(const TExprPtr& expr, const std::unordered_set<std::string>& side) {
     std::vector<TExprPtr> disjuncts;
     FlattenDisjuncts(expr, disjuncts);
@@ -204,6 +203,8 @@ TExprPtr DeriveSideFilter(const TExprPtr& expr, const std::unordered_set<std::st
     }
     return Combine(parts, TOperator("||"));
 }
+
+namespace {
 
 struct TRemapTarget {
     std::string Name;

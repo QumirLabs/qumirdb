@@ -1,5 +1,5 @@
 project (x, y)
-└─ join inner [t.x = $corr_0_0] build=left residual (< |t.y| $scalar_0)
+└─ join inner [t.x = $corr_0_0] build=right residual (< |t.y| $scalar_0)
    ├─ source t AS t
    └─ project ($corr_0_0, $scalar_0)
       └─ aggregate keys=[d.k] aggs=[max_0=max]

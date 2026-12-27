@@ -27,6 +27,7 @@
 #include <qdb/plan/ops/union.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/window.h>
+#include <qdb/plan/passes/estimate_stats.h>
 #include <qdb/plan/passes/hop_windows.h>
 #include <qdb/plan/passes/runtime_filters.h>
 #include <qdb/plan/plan_print.h>
@@ -4309,28 +4310,14 @@ bool ShouldUsePartialAggregate(
     // Statistics only rule the partial out; a partial phase that finds too
     // little reduction at run time still costs its sample and wider exchange
     // rows. The groups of a key are at least those of any part of it, so the
-    // estimate for the keys that have statistics (their NDVs multiplied under
-    // independence, at most the rows) argues against the partial on its own;
-    // a key without statistics can only add groups. With statistics for every
-    // key this is the estimate of the groups; with none the partial aggregate
-    // judges its reduction at run time (kernel/state/aggregate.oz).
-    const uint64_t rows = inputStats->RowCount;
-    uint64_t knownGroups = 1;
-    bool anyKnown = false;
-    for (const auto& key : aggregate.GroupKeys()) {
-        auto it = inputStats->ColumnStats.find(key);
-        if (it == inputStats->ColumnStats.end() || !it->second || !it->second->Ndv
-            || *it->second->Ndv == 0)
-        {
-            continue;
-        }
-        anyKnown = true;
-        const uint64_t ndv = *it->second->Ndv;
-        knownGroups = knownGroups > rows / ndv ? rows : std::min(knownGroups * ndv, rows);
-    }
+    // estimate for the keys that have statistics argues against the partial on
+    // its own; a key without statistics can only add groups. When none has any,
+    // the known part is one group, and the partial aggregate judges its
+    // reduction at run time (kernel/state/aggregate.oz).
+    const auto groups = EstimateGroups(aggregate.Input(), aggregate.GroupKeys());
     const uint64_t reduction = std::max<size_t>(
         settings.Aggregate.PartialMinReductionFactor, 1);
-    return !anyKnown || knownGroups <= rows / reduction;
+    return groups.Known <= std::max<uint64_t>(inputStats->RowCount / reduction, 1);
 }
 
 bool ShouldCascadeGlobalAggregate(

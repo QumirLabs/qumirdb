@@ -10,6 +10,7 @@
 #include <qdb/plan/ops/limit.h>
 #include <qdb/plan/ops/late_materialize.h>
 #include <qdb/plan/ops/one_row.h>
+#include <qdb/plan/passes/estimate_stats.h>
 #include <qdb/plan/passes/hop_windows.h>
 #include <qdb/kernel/column_value.h>
 #include <qdb/kernel/compiler.h>
@@ -216,47 +217,28 @@ void PrintKernelSpec(std::ostream* out, const NKernel::TOperatorKernelSpec& spec
 std::optional<uint64_t> EstimateAggregateGroupCount(
     const TAggregateOperator& aggregate)
 {
-    const auto inputStats = aggregate.Input()->Stats_;
-    if (!inputStats || aggregate.GroupKeys().empty()) {
+    if (!aggregate.Input()->Stats_ || aggregate.GroupKeys().empty()) {
         return std::nullopt;
     }
-
-    uint64_t groups = 1;
-    for (const auto& key : aggregate.GroupKeys()) {
-        auto it = inputStats->ColumnStats.find(key);
-        if (it == inputStats->ColumnStats.end() ||
-            !it->second || !it->second->Ndv)
-        {
-            return std::nullopt;
-        }
-        const uint64_t ndv = *it->second->Ndv;
-        if (ndv == 0) {
-            return std::nullopt;
-        }
-        if (groups > inputStats->RowCount / ndv) {
-            groups = inputStats->RowCount;
-        } else {
-            groups *= ndv;
-        }
-    }
-    return std::min(groups, inputStats->RowCount);
+    const auto groups = EstimateGroups(aggregate.Input(), aggregate.GroupKeys());
+    // Equal when no guess took part, or when the keys with statistics alone
+    // reach the rows that bound the groups.
+    return groups.Known == groups.Guessed
+        ? std::optional(static_cast<uint64_t>(groups.Known))
+        : std::nullopt;
 }
 
 std::optional<uint64_t> EstimateAggregateGroupsForSizing(
     const TAggregateOperator& aggregate)
 {
-    if (const auto groups = EstimateAggregateGroupCount(aggregate)) {
-        return groups;
+    if (!aggregate.Input()->Stats_ || aggregate.GroupKeys().empty()) {
+        return std::nullopt;
     }
-    // The optimizer's row estimate of the aggregate guesses the NDV of a key
-    // without statistics, such as an expression (EstimateStats). A plan
-    // decision must not rest on that guess, but a table may be sized by it:
-    // a guess too high costs a bounded allocation (the byte budget below), a
+    // A plan decision must not rest on the guessed NDV of a key without
+    // statistics, such as an expression, but a table may be sized by it: a
+    // guess too high costs a bounded allocation (the byte budget below), a
     // guess too low a few doublings, where no estimate costs them all.
-    if (aggregate.Stats_ && !aggregate.GroupKeys().empty()) {
-        return aggregate.Stats_->RowCount;
-    }
-    return std::nullopt;
+    return static_cast<uint64_t>(EstimateGroups(aggregate.Input(), aggregate.GroupKeys()).Guessed);
 }
 
 NQumir::TIntrusivePtr<TAggregateOperator> BuildAggregateCombineOperator(

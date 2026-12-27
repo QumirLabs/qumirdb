@@ -32,11 +32,21 @@ struct TStats {
         // NdvIsExact tells whether it is exact or an estimate (e.g. HyperLogLog).
         std::optional<uint64_t> Ndv;
         bool NdvIsExact = false;
+        // The distinct values that filters on the column itself leave. Ndv does
+        // not follow them: it stays the key domain, which a join divides by.
+        std::optional<uint64_t> FilteredNdv;
         // Equi-depth histogram: bucket boundaries (quantiles). With N+1 entries there
         // are N buckets, each holding ~RowCount/N rows, so entry i is the value at
         // the i/N quantile (entry 0 = min, last = max). Used to estimate range-
         // predicate selectivity. Empty when unavailable (e.g. string columns).
         std::vector<uint64_t> Histogram;
+
+        // The distinct values in the rows, for counting the groups of a key.
+        std::optional<uint64_t> DistinctValues() const {
+            return Ndv && FilteredNdv
+                ? std::min(*Ndv, *FilteredNdv)
+                : Ndv;
+        }
 
         template<typename T>
         std::optional<T> GetMinValue() const {

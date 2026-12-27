@@ -51,6 +51,16 @@
     "or_ndv_zero.sql": {"order": "ordered"},
     "join_composite_key_filtered.sql": {"order": "ordered"},
     "outer_join_key.sql": {"order": "ordered"},
-    "anti_join_key.sql": {"order": "ordered"}
+    "anti_join_key.sql": {"order": "ordered"},
+    "group_one_table.sql": {"order": "ordered"},
+    "group_filtered_table.sql": {"order": "ordered"},
+    "group_filtered_column.sql": {"order": "ordered"},
+    "group_filtered_nullable.sql": {"order": "ordered"},
+    "group_equal_keys.sql": {"order": "ordered"},
+    "group_outer_join.sql": {"order": "ordered"},
+    "group_expression.sql": {"order": "ordered"},
+    "group_union_all.sql": {"order": "ordered"},
+    "group_rollup.sql": {"order": "ordered"},
+    "group_repeated_condition.sql": {"order": "ordered"}
   }
 }

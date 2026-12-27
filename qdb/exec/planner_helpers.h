@@ -43,13 +43,13 @@ int64_t EstimateAggregateInitialCapacity(
     const TAggregateOperator& aggregate,
     size_t partitionCount = 1);
 
-// Estimate the number of output groups from input row count and group-key
-// NDVs. Returns nullopt when any key lacks usable statistics.
+// EstimateGroups of the aggregate's keys, or nullopt when it rests on the
+// guessed NDV of a key without statistics.
 std::optional<uint64_t> EstimateAggregateGroupCount(
     const TAggregateOperator& aggregate);
 
-// The groups the tables of an aggregate are sized for: the estimate above, or
-// the optimizer's row estimate of the aggregate when a key has no statistics.
+// The groups the tables of an aggregate are sized for: EstimateGroups, guesses
+// included.
 std::optional<uint64_t> EstimateAggregateGroupsForSizing(
     const TAggregateOperator& aggregate);
 

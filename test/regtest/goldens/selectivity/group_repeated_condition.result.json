@@ -1,0 +1,9 @@
+{
+  "schema": "<struct (tag string) (cnt_1 i64) (cnt_2 i64)>",
+  "rows": [
+    ["blue", "3", "2"],
+    ["green", "2", "3"],
+    ["grey", "3", "2"],
+    ["red", "2", "3"]
+  ]
+}

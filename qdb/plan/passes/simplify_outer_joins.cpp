@@ -57,8 +57,8 @@ bool YieldsNull(const TExprPtr& expr, const TColumns& columns) {
     return false;
 }
 
-// The operand of IS NOT NULL, which reaches the planner as !qdb_is_null(x),
-// or null for any other predicate.
+} // namespace
+
 TExprPtr IsNotNullOperand(const TExprPtr& predicate) {
     auto maybeUnary = TMaybeNode<TUnaryExpr>(predicate);
     if (!maybeUnary) {
@@ -79,8 +79,6 @@ TExprPtr IsNotNullOperand(const TExprPtr& predicate) {
     }
     return call->Args().front();
 }
-
-} // namespace
 
 bool RejectsNulls(const TExprPtr& predicate, const TColumns& columns) {
     if (auto maybeBinary = TMaybeNode<TBinaryExpr>(predicate)) {
