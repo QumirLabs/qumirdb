@@ -8,81 +8,62 @@
           "name": "k",
           "nullable": false,
           "type": "i64"
-        },
-        {
-          "name": "v",
-          "nullable": false,
-          "type": "i64"
         }
       ],
       "id": 0,
       "kind": "source",
-      "stageId": 3,
+      "stageId": 7,
       "table": "t"
     },
     {
       "entrypoints": {},
       "id": 1,
       "kind": "kernel",
-      "label": "project",
+      "label": "filter (>= |t.k| 2)",
       "output": [
         {
           "name": "k",
           "nullable": false,
           "type": "i64"
-        },
-        {
-          "name": "v",
-          "nullable": false,
-          "type": "i64"
         }
       ],
-      "stageId": 2,
-      "words": [
-        2048,
-        2,
-        8,
-        8,
-        2,
-        8,
-        8,
-        1,
-        4,
-        2,
-        0,
-        0,
-        1
-      ]
+      "stageId": 6
+    },
+    {
+      "id": 2,
+      "kind": "limit",
+      "label": "limit 2",
+      "limit": 2,
+      "offset": 1,
+      "stageId": 5
     },
     {
       "entrypoints": {},
-      "id": 2,
+      "id": 5,
       "kind": "kernel",
-      "label": "top-sort [v desc, k asc] limit 3",
+      "label": "project -> project -> aggregate aggs=[count_0=count]",
       "output": [
         {
-          "name": "k",
-          "nullable": false,
-          "type": "i64"
-        },
-        {
-          "name": "v",
+          "name": "count_0",
           "nullable": false,
           "type": "i64"
         }
       ],
-      "stageId": 1,
-      "words": [
-        3,
-        1024,
-        3,
-        0,
-        2,
-        1,
-        0,
-        1,
-        0
-      ]
+      "stageId": 2
+    },
+    {
+      "entrypoints": {},
+      "id": 6,
+      "kind": "kernel",
+      "label": "project",
+      "output": [
+        {
+          "name": "n",
+          "nullable": false,
+          "type": "i64"
+        }
+      ],
+      "stageId": 1
     }
   ],
   "edges": [
@@ -97,17 +78,24 @@
       "input": 0,
       "kind": "one-to-one",
       "to": 2
-    }
-  ],
-  "root": 2,
-  "output": [
-    {
-      "name": "k",
-      "nullable": false,
-      "type": "i64"
     },
     {
-      "name": "v",
+      "from": 2,
+      "input": 0,
+      "kind": "one-to-one",
+      "to": 5
+    },
+    {
+      "from": 5,
+      "input": 0,
+      "kind": "one-to-one",
+      "to": 6
+    }
+  ],
+  "root": 6,
+  "output": [
+    {
+      "name": "n",
       "nullable": false,
       "type": "i64"
     }

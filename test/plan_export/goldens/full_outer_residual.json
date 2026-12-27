@@ -5,12 +5,12 @@
     {
       "columns": [
         {
-          "name": "rk",
+          "name": "k",
           "nullable": false,
           "type": "i64"
         },
         {
-          "name": "w",
+          "name": "v",
           "nullable": false,
           "type": "i64"
         }
@@ -18,32 +18,10 @@
       "id": 0,
       "kind": "source",
       "stageId": 2,
-      "table": "r"
-    },
-    {
-      "columns": [
-        {
-          "name": "k",
-          "nullable": false,
-          "type": "i64"
-        },
-        {
-          "name": "v",
-          "nullable": false,
-          "type": "i64"
-        }
-      ],
-      "id": 1,
-      "kind": "source",
-      "stageId": 3,
       "table": "l"
     },
     {
-      "entrypoints": {},
-      "id": 2,
-      "kind": "kernel",
-      "label": "join inner [r.rk = l.k]",
-      "output": [
+      "columns": [
         {
           "name": "rk",
           "nullable": false,
@@ -53,26 +31,41 @@
           "name": "w",
           "nullable": false,
           "type": "i64"
-        },
+        }
+      ],
+      "id": 1,
+      "kind": "source",
+      "stageId": 3,
+      "table": "r"
+    },
+    {
+      "entrypoints": {},
+      "id": 2,
+      "kind": "kernel",
+      "label": "join full [l.k = r.rk] residual (< |l.v| |r.w|)",
+      "output": [
         {
           "name": "k",
-          "nullable": false,
+          "nullable": true,
           "type": "i64"
         },
         {
           "name": "v",
-          "nullable": false,
+          "nullable": true,
+          "type": "i64"
+        },
+        {
+          "name": "rk",
+          "nullable": true,
+          "type": "i64"
+        },
+        {
+          "name": "w",
+          "nullable": true,
           "type": "i64"
         }
       ],
-      "stageId": 4,
-      "words": [
-        0,
-        0,
-        1,
-        0,
-        0
-      ]
+      "stageId": 4
     },
     {
       "entrypoints": {},
@@ -82,35 +75,26 @@
       "output": [
         {
           "name": "k",
-          "nullable": false,
+          "nullable": true,
           "type": "i64"
         },
         {
-          "name": "total",
-          "nullable": false,
+          "name": "v",
+          "nullable": true,
+          "type": "i64"
+        },
+        {
+          "name": "rk",
+          "nullable": true,
+          "type": "i64"
+        },
+        {
+          "name": "w",
+          "nullable": true,
           "type": "i64"
         }
       ],
-      "stageId": 1,
-      "words": [
-        2048,
-        4,
-        8,
-        8,
-        8,
-        8,
-        2,
-        8,
-        8,
-        1,
-        6,
-        2,
-        1,
-        2,
-        -1,
-        8,
-        0
-      ]
+      "stageId": 1
     }
   ],
   "edges": [
@@ -137,12 +121,22 @@
   "output": [
     {
       "name": "k",
-      "nullable": false,
+      "nullable": true,
       "type": "i64"
     },
     {
-      "name": "total",
-      "nullable": false,
+      "name": "v",
+      "nullable": true,
+      "type": "i64"
+    },
+    {
+      "name": "rk",
+      "nullable": true,
+      "type": "i64"
+    },
+    {
+      "name": "w",
+      "nullable": true,
       "type": "i64"
     }
   ]

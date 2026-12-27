@@ -42,16 +42,16 @@
       "entrypoints": {},
       "id": 2,
       "kind": "kernel",
-      "label": "join full [l.k = r.rk] residual (< |l.v| |r.w|)",
+      "label": "join left [l.k = r.rk] residual (< |l.v| |r.w|)",
       "output": [
         {
           "name": "k",
-          "nullable": true,
+          "nullable": false,
           "type": "i64"
         },
         {
           "name": "v",
-          "nullable": true,
+          "nullable": false,
           "type": "i64"
         },
         {
@@ -65,14 +65,7 @@
           "type": "i64"
         }
       ],
-      "stageId": 4,
-      "words": [
-        1,
-        0,
-        1,
-        0,
-        0
-      ]
+      "stageId": 4
     },
     {
       "entrypoints": {},
@@ -82,12 +75,12 @@
       "output": [
         {
           "name": "k",
-          "nullable": true,
+          "nullable": false,
           "type": "i64"
         },
         {
           "name": "v",
-          "nullable": true,
+          "nullable": false,
           "type": "i64"
         },
         {
@@ -101,28 +94,7 @@
           "type": "i64"
         }
       ],
-      "stageId": 1,
-      "words": [
-        2048,
-        4,
-        8,
-        8,
-        8,
-        8,
-        4,
-        8,
-        8,
-        8,
-        8,
-        1,
-        6,
-        4,
-        0,
-        0,
-        1,
-        2,
-        3
-      ]
+      "stageId": 1
     }
   ],
   "edges": [
@@ -149,12 +121,12 @@
   "output": [
     {
       "name": "k",
-      "nullable": true,
+      "nullable": false,
       "type": "i64"
     },
     {
       "name": "v",
-      "nullable": true,
+      "nullable": false,
       "type": "i64"
     },
     {
