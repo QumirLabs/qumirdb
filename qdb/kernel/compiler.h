@@ -335,10 +335,10 @@ public:
     // batch cannot share.
     struct THopDispatch {
         void FillWindowStart(char* out, int64_t rows, uint64_t start) const;
-        // Returns the number of rows that are selected and have a time. Only when
-        // that drops some rows and keeps others, `output` becomes a kernel-owned
-        // rowset of the kept ones, without Selection; otherwise it is untouched.
-        int64_t Compact(TRowSet* input, TRowSet* output) const;
+        // Returns the number of rows that are selected and have a time. When there are
+        // some and they are not the whole batch in time order, `output` becomes a kernel-owned
+        // rowset of them, stably sorted by time, without Selection; otherwise it is untouched.
+        int64_t Sort(TRowSet* input, TRowSet* output) const;
         void RebaseStringOffsets(const void* offsets, int64_t width, int64_t rows, char* out) const;
 
         explicit operator bool() const

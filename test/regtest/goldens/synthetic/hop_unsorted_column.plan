@@ -1,0 +1,4 @@
+project (window_start, part, ts, value)
+└─ hop
+   └─ filter (== |sensors.sensor| 2)
+      └─ source sensors AS sensors row-groups (== |sensors.sensor| 2)

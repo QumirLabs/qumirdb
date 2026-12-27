@@ -11,6 +11,7 @@
     "values.sql": {"order": "unordered"},
     "batch_boundary.sql": {"order": "unordered"},
     "hop_windows.sql": {"order": "unordered"},
+    "hop_unsorted_column.sql": {"order": "unordered"},
     "error_event_time.sql": {"expect_error": true}
   }
 }

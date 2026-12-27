@@ -23,11 +23,11 @@ namespace NScheduler {
 // is absolute, so the windows of every batch and of every lane agree.
 struct THopCode {
     using TFillWindowStart = std::function<void(char* out, int64_t rows, uint64_t start)>;
-    using TCompact = std::function<int64_t(TRowSet* input, TRowSet* output)>;
+    using TSort = std::function<int64_t(TRowSet* input, TRowSet* output)>;
     using TRebaseStringOffsets = std::function<void(const void* offsets, int64_t width, int64_t rows, char* out)>;
 
     TFillWindowStart FillWindowStart;
-    TCompact Compact;
+    TSort Sort;
     TRebaseStringOffsets RebaseStringOffsets;
     THopPlanData Plan;
 };
@@ -67,8 +67,9 @@ std::shared_ptr<const THopCode> MakeHopCode(TKernelCompiler::THopDispatch kernel
 // The output has the input columns of the plan's Outputs and then, when the plan says
 // so, $window_start, the start of the row's window.
 //
-// Precondition: the selected rows with a time of every input batch are sorted by
-// the time, ascending. The task neither checks nor sorts.
+// Input batches may come in any time order. A batch whose rows are all selected and
+// have a time, in time order, is windowed as it is; any other is first gathered into
+// a copy of its selected rows with a time, stably sorted by time (hop_sort).
 //
 // A window is a view of its batch: it copies no value and writes only its own
 // $window_start and, past the first row of the batch, its string offsets. Each
@@ -76,7 +77,7 @@ std::shared_ptr<const THopCode> MakeHopCode(TKernelCompiler::THopDispatch kernel
 // buffers all at once.
 // A window that spans batches comes out as one piece per batch; the task carries
 // nothing from one batch to the next. Rows with a NULL time and unselected rows
-// are in no window: a batch that has them is compacted first (hop_compact).
+// are in no window.
 //
 // A watermark W of the input becomes W', the start of the first window that holds W,
 // sent when it rises. It bounds the window grid, not an output column: every later row

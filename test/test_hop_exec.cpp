@@ -303,7 +303,8 @@ TWindowRows ReadWindow(const TRowSet& window, const TTimeType& time, const std::
 }
 
 // The windows of one batch by brute force: every window of the grid up to the last
-// time, and of each the rows that it holds by a scan.
+// time, and of each the rows that it holds by a scan, in time order and then in the
+// order of the batch.
 std::vector<TWindowRows> Oracle(
     const std::vector<TRow>& rows, const TTimeType& time, uint64_t slide, uint64_t size, uint64_t offset)
 {
@@ -316,6 +317,7 @@ std::vector<TWindowRows> Oracle(
         timed.emplace_back(static_cast<uint64_t>(*row.Time), row.Id);
         last = std::max(last, timed.back().first);
     }
+    std::ranges::stable_sort(timed, {}, &std::pair<uint64_t, int64_t>::first);
     std::vector<TWindowRows> windows;
     if (timed.empty()) {
         return windows;
@@ -552,6 +554,14 @@ TEST_F(HopExec, RandomAgainstOracle) {
         }
         TBatchOptions options{.OffsetWidth = round % 2 ? 4 : 8};
         CheckHop(batches, options, slide, size, offset);
+        // The same rows out of time order, some of them unselected (#1271).
+        for (auto& batch : batches) {
+            std::ranges::shuffle(batch, rng);
+            for (auto& row : batch) {
+                row.Selected = rng() % 8 != 0;
+            }
+        }
+        CheckHop(batches, {.OffsetWidth = options.OffsetWidth, .ForceSelection = true}, slide, size, offset);
         if (HasFailure()) {
             FAIL() << "round " << round;
         }
@@ -714,6 +724,9 @@ TEST_F(HopExec, TimeTypes) {
         }
         auto rows = RowsAt(times);
         CheckHop({rows}, {.Time = type}, 5, 15, 2);
+        // The radix sort of a batch out of time order reads keys of the time's width.
+        const std::vector<TRow> reversed(rows.rbegin(), rows.rend());
+        CheckHop({reversed}, {.Time = type}, 5, 15, 2);
         if (type.Nullable) {
             rows[3].Time.reset();
             CheckHop({rows}, {.Time = type}, 5, 15, 2);
