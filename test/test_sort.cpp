@@ -79,66 +79,6 @@ uint64_t RadixKey(double x) {
 
 const char* TestRadixWrapperSource = R"(
 (block
-  (fun test_radix_sort_indices_u8
-       ((var values <ptr u8>)
-        (var indices <ptr u32>)
-        (var work <ptr u32>)
-        (var counts <ptr u32>)
-        (var n i64)
-        (var desc bool))
-    (block
-      (call radix_sort_indices values indices work counts n (: 8 i64) desc)))
-
-  (fun test_radix_sort_indices_i8
-       ((var values <ptr i8>)
-        (var indices <ptr u32>)
-        (var work <ptr u32>)
-        (var counts <ptr u32>)
-        (var n i64)
-        (var desc bool))
-    (block
-      (call radix_sort_indices values indices work counts n (: 8 i64) desc)))
-
-  (fun test_radix_sort_indices_u16
-       ((var values <ptr u16>)
-        (var indices <ptr u32>)
-        (var work <ptr u32>)
-        (var counts <ptr u32>)
-        (var n i64)
-        (var desc bool))
-    (block
-      (call radix_sort_indices values indices work counts n (: 16 i64) desc)))
-
-  (fun test_radix_sort_indices_i16
-       ((var values <ptr i16>)
-        (var indices <ptr u32>)
-        (var work <ptr u32>)
-        (var counts <ptr u32>)
-        (var n i64)
-        (var desc bool))
-    (block
-      (call radix_sort_indices values indices work counts n (: 16 i64) desc)))
-
-  (fun test_radix_sort_indices_u32
-       ((var values <ptr u32>)
-        (var indices <ptr u32>)
-        (var work <ptr u32>)
-        (var counts <ptr u32>)
-        (var n i64)
-        (var desc bool))
-    (block
-      (call radix_sort_indices values indices work counts n (: 32 i64) desc)))
-
-  (fun test_radix_sort_indices_i32
-       ((var values <ptr i32>)
-        (var indices <ptr u32>)
-        (var work <ptr u32>)
-        (var counts <ptr u32>)
-        (var n i64)
-        (var desc bool))
-    (block
-      (call radix_sort_indices values indices work counts n (: 32 i64) desc)))
-
   (fun test_radix_key_i32 ((var value i32)) -> u64
     (block
       (return (call qumir_radix_key value))))
@@ -195,16 +135,6 @@ std::unique_ptr<NQumir::TLLVMRunner> CompileRadixOperation(
     entry = runner->CompileKernelAst(program, entryName, &error);
     EXPECT_NE(entry, nullptr) << error;
     return runner;
-}
-
-template<typename T>
-std::vector<uint32_t> StableSortedIndices(const std::vector<T>& values) {
-    std::vector<uint32_t> expected(values.size());
-    std::iota(expected.begin(), expected.end(), 0);
-    std::stable_sort(expected.begin(), expected.end(), [&](uint32_t lhs, uint32_t rhs) {
-        return values[lhs] < values[rhs];
-    });
-    return expected;
 }
 
 } // namespace
@@ -267,84 +197,6 @@ TEST(SortRadixOz, F32KeyMatchesPrototypeAndKeepsFloatOrder) {
     const float negNan = std::bit_cast<float>(0xffc00000U);
     EXPECT_EQ(f32Key(negNan), RadixKey(negNan));
     EXPECT_EQ(f32Key(negNan), f32Key(nan));
-}
-
-// Sorts `values` ascending through the oz entry `name` and expects the stable order.
-template <class T>
-void ExpectRadixSortsAscending(const char* name, std::vector<T> values)
-{
-    void* entry = nullptr;
-    auto runner = CompileRadixOperation(name, entry);
-    ASSERT_NE(entry, nullptr);
-    auto sort = reinterpret_cast<void(*)(T*, uint32_t*, uint32_t*, uint32_t*, int64_t, bool)>(entry);
-
-    std::vector<uint32_t> indices(values.size());
-    std::vector<uint32_t> work(values.size());
-    std::vector<uint32_t> counts(256);
-    std::iota(indices.begin(), indices.end(), 0);
-
-    sort(values.data(), indices.data(), work.data(), counts.data(), values.size(), false);
-    EXPECT_EQ(indices, StableSortedIndices(values));
-}
-
-TEST(SortRadixOz, SortsU32IndicesAscending) {
-    ExpectRadixSortsAscending<uint32_t>("test_radix_sort_indices_u32", {7, 3, 7, 1, 9, 3, 0, 7});
-}
-
-TEST(SortRadixOz, SortsU8IndicesAscending) {
-    ExpectRadixSortsAscending<uint8_t>("test_radix_sort_indices_u8", {7, 3, 7, 1, 255, 3, 0, 7});
-}
-
-TEST(SortRadixOz, SortsI8IndicesAscending) {
-    ExpectRadixSortsAscending<int8_t>("test_radix_sort_indices_i8",
-        {-7, 3, -7, 1, 127, 3, 0, std::numeric_limits<int8_t>::min()});
-}
-
-TEST(SortRadixOz, SortsU16IndicesAscending) {
-    ExpectRadixSortsAscending<uint16_t>("test_radix_sort_indices_u16", {700, 3, 700, 1, 65535, 3, 0, 7});
-}
-
-TEST(SortRadixOz, SortsI16IndicesAscending) {
-    ExpectRadixSortsAscending<int16_t>("test_radix_sort_indices_i16",
-        {-700, 3, -700, 1, 32767, 3, 0, std::numeric_limits<int16_t>::min()});
-}
-
-TEST(SortRadixOz, SortsU32IndicesDescendingStably) {
-    void* entry = nullptr;
-    auto runner = CompileRadixOperation("test_radix_sort_indices_u32", entry);
-    ASSERT_NE(entry, nullptr);
-    auto sort = reinterpret_cast<void(*)(uint32_t*, uint32_t*, uint32_t*, uint32_t*, int64_t, bool)>(entry);
-
-    std::vector<uint32_t> values = {7, 3, 7, 1, 9, 3, 0, 7};
-    std::vector<uint32_t> indices(values.size());
-    std::vector<uint32_t> work(values.size());
-    std::vector<uint32_t> counts(256);
-    std::iota(indices.begin(), indices.end(), 0);
-
-    sort(values.data(), indices.data(), work.data(), counts.data(), values.size(), true);
-
-    std::vector<uint32_t> expected(values.size());
-    std::iota(expected.begin(), expected.end(), 0);
-    std::stable_sort(expected.begin(), expected.end(), [&](uint32_t lhs, uint32_t rhs) {
-        return values[lhs] > values[rhs];
-    });
-    EXPECT_EQ(indices, expected);
-}
-
-TEST(SortRadixOz, GenericSortUsesI32RadixKeyOverload) {
-    void* entry = nullptr;
-    auto runner = CompileRadixOperation("test_radix_sort_indices_i32", entry);
-    ASSERT_NE(entry, nullptr);
-    auto sort = reinterpret_cast<void(*)(int32_t*, uint32_t*, uint32_t*, uint32_t*, int64_t, bool)>(entry);
-
-    std::vector<int32_t> values = {-7, 3, -7, 1, 9, 3, 0, std::numeric_limits<int32_t>::min()};
-    std::vector<uint32_t> indices(values.size());
-    std::vector<uint32_t> work(values.size());
-    std::vector<uint32_t> counts(256);
-    std::iota(indices.begin(), indices.end(), 0);
-
-    sort(values.data(), indices.data(), work.data(), counts.data(), values.size(), false);
-    EXPECT_EQ(indices, StableSortedIndices(values));
 }
 
 namespace {

@@ -73,8 +73,7 @@
         (var work <ptr u32>)
         (var counts <ptr u32>)
         (var n i64)
-        (var digit i64)
-        (var desc bool))
+        (var digit i64))
     (block
       (var i i64)
       (= i (: 0 i64))
@@ -89,9 +88,6 @@
           (var row = (index indices i))
           (var bucket = (call qumir_radix_digit
             (call qumir_radix_key (index values (cast row i64))) digit))
-          (if desc
-            (block
-              (= bucket (- (: 255 u32) bucket))))
           (= counts [(cast bucket i64)] (+ (index counts (cast bucket i64)) (: 1 u32)))
           (= i (+ i (: 1 i64)))))
 
@@ -108,9 +104,6 @@
           (var row = (index indices i))
           (var bucket = (call qumir_radix_digit
             (call qumir_radix_key (index values (cast row i64))) digit))
-          (if desc
-            (block
-              (= bucket (- (: 255 u32) bucket))))
           (var bucket_index = (cast bucket i64))
           (var place = (- (index counts bucket_index) (: 1 u32)))
           (= work [(cast place i64)] row)
@@ -127,15 +120,13 @@
         (var indices <ptr u32>)
         (var work <ptr u32>)
         (var counts <ptr u32>)
-        (var n i64)
-        (var key_bits i64)
-        (var desc bool))
+        (var n i64))
     (block
       (var digit i64)
       (= digit (: 0 i64))
-      (while (< digit key_bits)
+      (while (< digit (: 64 i64))
         (block
-          (call radix_count_sort_indices values indices work counts n digit desc)
+          (call radix_count_sort_indices values indices work counts n digit)
           (= digit (+ digit (: 8 i64)))))))
 
 ) ; global block
