@@ -38,6 +38,26 @@ std::string PrintGraph(const TTaskGraph& graph)
     return out.str();
 }
 
+// Every proper prefix of `bytes` is refused.
+void ExpectPrefixesRefused(const std::string& bytes)
+{
+    for (size_t size = 0; size < bytes.size(); ++size) {
+        EXPECT_THROW(DeserializeGraphSpec(std::string_view(bytes).substr(0, size)),
+            std::runtime_error) << size;
+    }
+}
+
+// Serializes `spec`, checks that it decodes to the same bytes and that every proper prefix is
+// refused, and returns the decoded spec.
+TGraphSpec RoundTripRefusingPrefixes(const TGraphSpec& spec)
+{
+    const auto bytes = SerializeGraphSpec(spec);
+    auto back = DeserializeGraphSpec(bytes);
+    EXPECT_EQ(SerializeGraphSpec(back), bytes);
+    ExpectPrefixesRefused(bytes);
+    return back;
+}
+
 TNodeSpec Node(std::string kind, std::string label, TNodeBody body)
 {
     return TNodeSpec{
@@ -190,10 +210,7 @@ TEST(GraphSpec, RowLayoutWidthKeepsInt32)
 TEST(GraphSpec, RejectsTruncatedInput)
 {
     const auto bytes = SerializeGraphSpec(FanOutSpec());
-    for (size_t size = 0; size < bytes.size(); ++size) {
-        EXPECT_THROW(DeserializeGraphSpec(std::string_view(bytes).substr(0, size)),
-            std::runtime_error) << size;
-    }
+    ExpectPrefixesRefused(bytes);
     EXPECT_THROW(DeserializeGraphSpec(bytes + "x"), std::runtime_error);
 }
 
@@ -232,13 +249,7 @@ TEST(GraphSpec, ScanPipelineRecordsRoundTrip)
     spec.Nodes.back().FusedStages = {{.ExecStageId = 3, .DebugKind = "filter", .Widths = {8, -1, 1}}};
     spec.Regexes = {{.Pattern = "a+", .Replacement = "b"}, {.Pattern = "^x", .Replacement = ""}};
 
-    const auto bytes = SerializeGraphSpec(spec);
-    const auto back = DeserializeGraphSpec(bytes);
-    EXPECT_EQ(SerializeGraphSpec(back), bytes);
-    for (size_t size = 0; size < bytes.size(); ++size) {
-        EXPECT_THROW(DeserializeGraphSpec(std::string_view(bytes).substr(0, size)),
-            std::runtime_error) << size;
-    }
+    const auto back = RoundTripRefusingPrefixes(spec);
 
     ASSERT_EQ(back.Nodes.size(), 7u);
     EXPECT_FALSE(std::get<TParquetScanNode>(back.Nodes[0].Body).RowGroups);
@@ -324,13 +335,7 @@ TEST(GraphSpec, SortMergeWindowRecordsRoundTrip)
     spec.Nodes.push_back(Node("window", "window", TWindowNode{.In = {4, 0}, .Out = {5, 0}, .Plan = {
         .Kernel = 9, .Words = {1, 0, 0, 3, 100, 0}}}));
 
-    const auto bytes = SerializeGraphSpec(spec);
-    const auto back = DeserializeGraphSpec(bytes);
-    EXPECT_EQ(SerializeGraphSpec(back), bytes);
-    for (size_t size = 0; size < bytes.size(); ++size) {
-        EXPECT_THROW(DeserializeGraphSpec(std::string_view(bytes).substr(0, size)),
-            std::runtime_error) << size;
-    }
+    const auto back = RoundTripRefusingPrefixes(spec);
 
     ASSERT_EQ(back.Nodes.size(), 4u);
     const auto& sort = std::get<TSortNode>(back.Nodes[0].Body);
@@ -398,13 +403,7 @@ TEST(GraphSpec, PipelineAggregateAndHashShuffleRecordsRoundTrip)
         },
     }));
 
-    const auto bytes = SerializeGraphSpec(spec);
-    const auto back = DeserializeGraphSpec(bytes);
-    EXPECT_EQ(SerializeGraphSpec(back), bytes);
-    for (size_t size = 0; size < bytes.size(); ++size) {
-        EXPECT_THROW(DeserializeGraphSpec(std::string_view(bytes).substr(0, size)),
-            std::runtime_error) << size;
-    }
+    const auto back = RoundTripRefusingPrefixes(spec);
 
     ASSERT_EQ(back.Nodes.size(), 2u);
     const auto& shuffle = std::get<THashShuffleNode>(back.Nodes[0].Body);
@@ -487,13 +486,7 @@ TEST(GraphSpec, PartialWindowedAndGroupingSetsAggregateRecordsRoundTrip)
         .NumKeys = 2,
     }));
 
-    const auto bytes = SerializeGraphSpec(spec);
-    const auto back = DeserializeGraphSpec(bytes);
-    EXPECT_EQ(SerializeGraphSpec(back), bytes);
-    for (size_t size = 0; size < bytes.size(); ++size) {
-        EXPECT_THROW(DeserializeGraphSpec(std::string_view(bytes).substr(0, size)),
-            std::runtime_error) << size;
-    }
+    const auto back = RoundTripRefusingPrefixes(spec);
 
     ASSERT_EQ(back.Nodes.size(), 4u);
     const auto& node = std::get<TPipelineNode>(back.Nodes[0].Body);
@@ -581,13 +574,7 @@ TEST(GraphSpec, JoinAndJoinHashShuffleRecordsRoundTrip)
         .JoinType = EJoinType::Full,
     }));
 
-    const auto bytes = SerializeGraphSpec(spec);
-    const auto back = DeserializeGraphSpec(bytes);
-    EXPECT_EQ(SerializeGraphSpec(back), bytes);
-    for (size_t size = 0; size < bytes.size(); ++size) {
-        EXPECT_THROW(DeserializeGraphSpec(std::string_view(bytes).substr(0, size)),
-            std::runtime_error) << size;
-    }
+    const auto back = RoundTripRefusingPrefixes(spec);
 
     ASSERT_EQ(back.Nodes.size(), 4u);
     const auto& shuffle = std::get<THashShuffleNode>(back.Nodes[0].Body);
@@ -651,13 +638,7 @@ TEST(GraphSpec, LimitAndLateMaterializeRecordsRoundTrip)
         .Out = {3, 5},
     }));
 
-    const auto bytes = SerializeGraphSpec(spec);
-    const auto back = DeserializeGraphSpec(bytes);
-    EXPECT_EQ(SerializeGraphSpec(back), bytes);
-    for (size_t size = 0; size < bytes.size(); ++size) {
-        EXPECT_THROW(DeserializeGraphSpec(std::string_view(bytes).substr(0, size)),
-            std::runtime_error) << size;
-    }
+    const auto back = RoundTripRefusingPrefixes(spec);
 
     ASSERT_EQ(back.Nodes.size(), 3u);
     const auto& limit = std::get<TLimitNode>(back.Nodes[0].Body);
@@ -717,13 +698,7 @@ TEST(GraphSpec, CteRecordsAndTablesRoundTrip)
         .Seal = true,
     }));
 
-    const auto bytes = SerializeGraphSpec(spec);
-    const auto back = DeserializeGraphSpec(bytes);
-    EXPECT_EQ(SerializeGraphSpec(back), bytes);
-    for (size_t size = 0; size < bytes.size(); ++size) {
-        EXPECT_THROW(DeserializeGraphSpec(std::string_view(bytes).substr(0, size)),
-            std::runtime_error) << size;
-    }
+    const auto back = RoundTripRefusingPrefixes(spec);
 
     ASSERT_EQ(back.CteSpools.size(), 2u);
     EXPECT_EQ(back.CteSpools[0].Segments, 4u);
@@ -788,13 +763,7 @@ TEST(GraphSpec, RuntimeFilterRecordsAndTableRoundTrip)
     spec.Nodes.push_back(Node("runtime-filter-sink", "", TRuntimeFilterSinkNode{.Filter = 1}));
     spec.Nodes.push_back(Node("runtime-filter-source", "", TRuntimeFilterSourceNode{.Filter = 0}));
 
-    const auto bytes = SerializeGraphSpec(spec);
-    const auto back = DeserializeGraphSpec(bytes);
-    EXPECT_EQ(SerializeGraphSpec(back), bytes);
-    for (size_t size = 0; size < bytes.size(); ++size) {
-        EXPECT_THROW(DeserializeGraphSpec(std::string_view(bytes).substr(0, size)),
-            std::runtime_error) << size;
-    }
+    const auto back = RoundTripRefusingPrefixes(spec);
 
     ASSERT_TRUE(back.RuntimeFilterKernel);
     EXPECT_EQ(*back.RuntimeFilterKernel, 11u);
