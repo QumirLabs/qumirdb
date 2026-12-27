@@ -545,7 +545,6 @@ TEST(JoinPlanner, LeftOuterRuntimeFilterPreservesUnmatchedRows) {
         settings.Scheduler.Mode = mode;
         settings.Scheduler.WorkerCount = 2;
         settings.Queue.RowsetCapacityPerLane = 1;
-        settings.HashShuffle.MaxQueuedRowsetsPerLane = 1;
         settings.HashShuffle.PartitionCount = 2;
         settings.HashShuffle.MaxPartitionCount = 2;
 
@@ -598,7 +597,6 @@ TEST(JoinPlanner, OneRuntimeFilterServesTwoLeftJoinInputs) {
         settings.Scheduler.Mode = mode;
         settings.Scheduler.WorkerCount = 2;
         settings.Queue.RowsetCapacityPerLane = 1;
-        settings.HashShuffle.MaxQueuedRowsetsPerLane = 1;
         settings.HashShuffle.PartitionCount = 2;
         settings.HashShuffle.MaxPartitionCount = 2;
 
@@ -660,7 +658,6 @@ TEST(JoinPlanner, LeftOuterRuntimeFilterRunsBeforeGroupedAggregate) {
         settings.Scheduler.Mode = mode;
         settings.Scheduler.WorkerCount = 2;
         settings.Queue.RowsetCapacityPerLane = 1;
-        settings.HashShuffle.MaxQueuedRowsetsPerLane = 1;
         settings.HashShuffle.PartitionCount = 2;
         settings.HashShuffle.MaxPartitionCount = 2;
 

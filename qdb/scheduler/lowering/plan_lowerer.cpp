@@ -2093,12 +2093,6 @@ private:
         return result;
     }
 
-    size_t ShuffleQueueCapacity() const {
-        return std::max<size_t>(
-            Settings_.HashShuffle.MaxQueuedRowsetsPerLane,
-            1);
-    }
-
     // Create a connection of the given type, size it, name it for diagnostics,
     // register it in the graph, and return a reference to the stored object.
     template <class TConn, class... TArgs>
@@ -4110,7 +4104,7 @@ private:
         side.Partitions.reserve(partitions);
         for (size_t m = 0; m < partitions; ++m) {
             side.Partitions.push_back(&AddConn<NScheduler::TGatherConnection>(
-                inputLanes, 1, label, ShuffleQueueCapacity()));
+                inputLanes, 1, label, /*capacity=*/1));
             side.Partitions.back()->SetRowLayouts(layouts);
         }
         side.Nodes.reserve(inputLanes);
@@ -4132,7 +4126,7 @@ private:
                     .InputLayouts = layouts,
                     .TargetOutputBatchRows = Settings_.HashShuffle.TargetOutputBatchRows,
                     .MaxOutputBatchRows = Settings_.HashShuffle.MaxOutputBatchRows,
-                    .TargetOutputBatchBytes = Settings_.HashShuffle.TargetOutputBatchBytes,
+                    .TargetOutputBatchBytes = 1u << 20,
                     .UseInputHash = useInputHash,
                     .StreamInput = streamInput,
                 },
@@ -4459,10 +4453,8 @@ void PrintGraphDiagnostics(
     } else {
         out << " shuffle_parts=" << settings.HashShuffle.PartitionCount;
     }
-    out << " shuffle_queue=" << settings.HashShuffle.MaxQueuedRowsetsPerLane
-        << " shuffle_target_rows=" << settings.HashShuffle.TargetOutputBatchRows
+    out << " shuffle_target_rows=" << settings.HashShuffle.TargetOutputBatchRows
         << " shuffle_max_rows=" << settings.HashShuffle.MaxOutputBatchRows
-        << " shuffle_target_bytes=" << settings.HashShuffle.TargetOutputBatchBytes
         << " partial_aggregate="
         << (settings.Aggregate.EnablePartial ? "auto" : "off")
         << " aggregate_table=" << AggregateTableKindName(settings.Aggregate.Table)

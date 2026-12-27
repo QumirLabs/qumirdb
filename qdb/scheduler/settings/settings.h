@@ -118,10 +118,8 @@ struct TJoinSettings {
 struct THashShuffleSettings {
     size_t PartitionCount = 0;
     size_t MaxPartitionCount = 0;
-    size_t MaxQueuedRowsetsPerLane = 1;
     size_t TargetOutputBatchRows = 16 * 1024;
     size_t MaxOutputBatchRows = 64 * 1024;
-    size_t TargetOutputBatchBytes = 1024 * 1024;
 };
 
 // Which layout the hash table of a grouped aggregate task has. Swiss is the

@@ -170,14 +170,10 @@ TEngineConfigBuilder BuildEngineConfig() {
         "Partition count of a hash shuffle; 0 chooses from the input lanes, the estimated rows and the workers.");
     b.Size("max_partitions", [](auto& s) -> auto& { return s.Scheduler.HashShuffle.MaxPartitionCount; },
         "Upper bound of the partition count; 0 means no bound beyond partitions.");
-    b.Size("queue", [](auto& s) -> auto& { return s.Scheduler.HashShuffle.MaxQueuedRowsetsPerLane; },
-        "Rowset queue capacity per shuffle lane.", 1);
     b.Size("target_rows", [](auto& s) -> auto& { return s.Scheduler.HashShuffle.TargetOutputBatchRows; },
         "Target rows per materialized shuffle batch.", 1);
     b.Size("max_rows", [](auto& s) -> auto& { return s.Scheduler.HashShuffle.MaxOutputBatchRows; },
         "Maximum rows per materialized shuffle batch.", 1);
-    b.Size("target_bytes", [](auto& s) -> auto& { return s.Scheduler.HashShuffle.TargetOutputBatchBytes; },
-        "Byte target per materialized shuffle batch.", 1);
 
     b.Section("aggregate");
     b.Enum("cascade_global", NScheduler::GlobalCascadeModeNames, NScheduler::ParseGlobalCascadeMode,
