@@ -778,7 +778,7 @@ TEST_F(HopExec, WindowEndPastTheTimeTypeFails) {
 }
 
 // The same program on the Qumir VM, the backend of a browser: the window column,
-// the rebased offsets and a compaction.
+// the rebased offsets, a compaction and a sort.
 TEST_F(HopExec, RunsOnTheVm) {
     TKernelCompiler compiler({
         .Types = SharedTestTypes(),
@@ -797,6 +797,9 @@ TEST_F(HopExec, RunsOnTheVm) {
     rows[6].Time.reset();
     const std::vector<std::vector<TRow>> sparse = {rows};
     EXPECT_EQ(RunHop(code, sparse, {.Time = date}), OracleOf(sparse, date, 10, 30, 5));
+    const std::vector<TRow> reversed(rows.rbegin(), rows.rend());
+    const std::vector<std::vector<TRow>> unsorted = {reversed};
+    EXPECT_EQ(RunHop(code, unsorted, {.Time = date}), OracleOf(unsorted, date, 10, 30, 5));
 }
 
 // The batch lives until its last window is released, in any order of release.

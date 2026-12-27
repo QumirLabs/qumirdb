@@ -2571,12 +2571,19 @@ NQumir::NAst::TExprPtr BuildHopProgramAst(
     const TSortRadixKeyInput timeKey{.ColumnIndex = timeColumn, .Type = inputType.Fields[timeColumn].second};
     const auto workSlots = RowIdSortOf(*ValueTypeOf(timeKey.Type)).WorkSlots;
     // A batch of only selected rows with a time, in time order, is windowed as it is; the
-    // host drops an empty one.
-    auto asIs = Oz::Bin("||"_op,
-        Oz::Bin("=="_op, Oz::Ident("n"), Int64Literal(types, 0)),
-        Oz::Bin("&&"_op,
-            Oz::Ident("sorted"),
-            Oz::Bin("=="_op, Oz::Ident("n"), Oz::Field(Oz::Index("input", Int64Literal(types, 0)), "RowCount"))));
+    // host drops an empty one. Eager | and & of bytes, as every side is total.
+    const auto u8Type = types.MakeInteger(TIntegerType::U8);
+    const auto byte = [&](TExprPtr flag) {
+        return Oz::Cast(std::move(flag), u8Type);
+    };
+    auto asIs = Oz::Bin("!="_op,
+        Oz::Bin("|"_op,
+            byte(Oz::Bin("=="_op, Oz::Ident("n"), Int64Literal(types, 0))),
+            Oz::Bin("&"_op,
+                byte(Oz::Ident("sorted")),
+                byte(Oz::Bin("=="_op,
+                    Oz::Ident("n"), Oz::Field(Oz::Index("input", Int64Literal(types, 0)), "RowCount"))))),
+        Oz::TypedInt(types, 0, u8Type));
     // The radix sort is stable, so rows of equal times keep their order.
     auto sortIds = Oz::Block({
         Oz::Var("work", ptrI64Type),

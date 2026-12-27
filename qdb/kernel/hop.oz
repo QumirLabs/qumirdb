@@ -43,7 +43,8 @@
       (if (!= (cast selection i64) 0)
         (block (= keep (!= (index selection r) (: 0 u8)))))
       ;; The mask bit of an unselected row is undefined: read it only for a selected one.
-      (if (&& keep (!= (cast mask i64) 0))
+      ;; Eager & of bytes, as both sides are total.
+      (if (!= (& (cast keep u8) (cast (!= (cast mask i64) 0) u8)) (: 0 u8))
         (block (= keep (call bitoff mask r mask_offset))))
       (return keep)))
 
@@ -62,19 +63,20 @@
       (var mask_offset = (cast (field time MaskBitOffset) i64))
       (var times = (cast (cast (field time Data) i64) <ptr Value>))
       (var last = (cast 0 Value))
+      (var down = (: 0 u8))
       (var kept = 0)
       (var r = 0)
-      (= sorted #t)
       (while (< r rows)
         (block
           (if (call hop_row_kept selection mask mask_offset r)
             (block
               (var at = (index times r))
-              (if (&& (> kept 0) (< at last))
-                (block (= sorted #f)))
+              ;; Eager & of bytes, as both comparisons are total.
+              (= down (| down (& (cast (> kept 0) u8) (cast (< at last) u8))))
               (= last at)
               (= kept (+ kept 1))))
           (= r (+ r 1))))
+      (= sorted (== down (: 0 u8)))
       (return kept)))
 
   ;; The ids are those of batch 0 of a store (sort_rowids.oz), which the sort's
