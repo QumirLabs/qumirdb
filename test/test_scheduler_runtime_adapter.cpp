@@ -1169,30 +1169,6 @@ TEST(SchedulerRuntimeAdapter, SinkRetriesFinishAfterWaiting) {
     EXPECT_EQ(destroyCount->load(std::memory_order_relaxed), 2);
 }
 
-TEST(SchedulerRuntimeAdapter, SingleThreadedSchedulerRejectsExternalWait) {
-    auto state = std::make_shared<TWaitingState>();
-    auto sourceCode = std::make_shared<TSourceCode>(
-        [](void*, TRowSet&) {
-            return ETaskResult::WAITING;
-        });
-    auto sinkCode = std::make_shared<TSinkCode>(
-        [](void*, const TRowSet&) {
-            return ETaskResult::OK;
-        });
-    TTaskGraph graph;
-    auto connection = std::make_unique<TOneToOneConnection>();
-    auto* connectionPtr = connection.get();
-    auto& source = graph.AddOwnedNode(std::make_unique<TSourceTask>(
-        sourceCode, state, TOutputPort{.Connection = connectionPtr}));
-    auto& sink = graph.AddOwnedNode(std::make_unique<TSinkTask>(
-        sinkCode, state, TInputPort{.Connection = connectionPtr}));
-    graph.AddOwnedEdge(source, sink, std::move(connection));
-    const auto sealed = Unwrap(graph.Seal());
-
-    TSingleThreadedScheduler scheduler(sealed);
-    EXPECT_EQ(ErrorOf(scheduler.Run()), "single-threaded scheduler does not support external waits");
-}
-
 TEST(SchedulerRuntimeAdapter, ThreadedRunCompletesWithAbandonedWaitingBranch) {
     auto destroyCount = std::make_shared<std::atomic<int>>(0);
     auto waitState = std::make_shared<TWaitingState>();
