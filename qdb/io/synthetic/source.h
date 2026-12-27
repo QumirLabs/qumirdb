@@ -30,7 +30,7 @@ struct TSyntheticColumn {
     int64_t Max = 0;
 };
 
-// A synthetic table file: its rows follow from it alone.
+// The spec of a synthetic table: its rows follow from it alone.
 struct TSyntheticSpec {
     uint64_t Seed = 0;
     int64_t Partitions = 1;

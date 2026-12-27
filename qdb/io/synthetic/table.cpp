@@ -16,7 +16,7 @@ namespace NQdb {
 
 namespace {
 
-const NUtils::TConfigSchema& FileSchema() {
+const NUtils::TConfigSchema& SpecSchema() {
     static const NUtils::TConfigSchema schema = [] {
         NUtils::TConfigSchema result;
         result.Section("synthetic")
@@ -90,7 +90,7 @@ std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> TSynthetic
     auto invalid = [&](std::string_view key, std::string_view value, const std::string& why) {
         return fail(std::format("[synthetic] invalid value '{}' for '{}': {}", value, key, why));
     };
-    NUtils::TConfig config(FileSchema());
+    NUtils::TConfig config(SpecSchema());
     // The errors of the reader name the table and the line.
     if (auto loaded = config.LoadString(text, path); !loaded) {
         return std::unexpected(NQumir::TError(loaded.error()));
