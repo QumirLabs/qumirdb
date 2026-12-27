@@ -3434,6 +3434,7 @@ std::expected<TRelation, TError> BuildSelect(
             }
             const auto expanded = projections.size();
             const TNameScope scope({from});
+            std::unordered_set<std::string_view> physicalNames;
             for (size_t column = 0; column < schema->Fields.size(); ++column) {
                 const auto& label = from.Labels[column];
                 if (label.empty() || (!prefix.empty() && label.rfind(prefix, 0) != 0)
@@ -3445,6 +3446,11 @@ std::expected<TRelation, TError> BuildSelect(
                     !checked)
                 {
                     return std::unexpected(checked.error());
+                }
+                // SQL names may repeat, as over a join. A physical name repeats only when a table has
+                // two columns of one name, and a reference to either of them reads the first.
+                if (!physicalNames.insert(schema->Fields[column].first).second) {
+                    return std::unexpected(TError("'*' over a table with several columns named " + label));
                 }
                 projections.push_back({
                     .Name = BareColumnName(label), .Expression = Ident({}, schema->Fields[column].first) });
