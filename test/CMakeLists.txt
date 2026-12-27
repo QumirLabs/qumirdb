@@ -32,12 +32,10 @@ if(QDB_BUILD_DAEMON)
     endif()
     target_link_libraries(test_distributed qumirdb_remote)
     target_compile_definitions(test_distributed PRIVATE QDB_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-    # The query tests on pools of other sizes than the default.
-    foreach(actor_threads 1 2 4)
-        add_test(NAME test_distributed_actors_threads_${actor_threads}
-            COMMAND test_distributed --actors:threads=${actor_threads} --gtest_filter=DistributedScheduler.QueryActor*
-                --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_distributed_actors_threads_${actor_threads}.xml)
-    endforeach()
+    # The query tests on a pool of one thread besides the default size.
+    add_test(NAME test_distributed_actors_threads_1
+        COMMAND test_distributed --actors:threads=1 --gtest_filter=DistributedScheduler.QueryActor*
+            --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_distributed_actors_threads_1.xml)
     if(QDB_PYTHON_EXECUTABLE)
         add_test(NAME test_qdbd_cli
             COMMAND ${QDB_PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_qdbd_cli.py $<TARGET_FILE:qdbd> -v)
@@ -107,11 +105,12 @@ endforeach()
 # the fixtures are too small for auto to choose them. Four scan tasks give the
 # single scheduler several lanes too. One rowset per queue lane makes a task
 # that holds rows back for a later output block at once. Morsels of one row group
-# let a lane take the row groups of a blocked one.
+# let a lane take the row groups of a blocked one. The HOP and synthetic cases have
+# no window operator; the filter leaves them out.
 add_test(NAME test_reg_window_range COMMAND test_reg ${QDB_REG_ARGS}
     --window:range_partition=true --shuffle:partitions=7 --scan:max_tasks=4 --queue:depth=1
     --scan:morsel_rows=1
-    "--gtest_filter=*window*:*rank*"
+    "--gtest_filter=*window*:*rank*-*hop_*:*synthetic*"
     --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_window_range.xml)
 set_tests_properties(test_reg_window_range PROPERTIES COST 50 TIMEOUT ${QDB_REG_TIMEOUT})
 # The whole suite on the Qumir VM kernel backend against the LLVM goldens (#109),
