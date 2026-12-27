@@ -111,11 +111,11 @@ struct TStats {
             double frac = 0.0;
             if (hi != lo) {
                 if constexpr (std::is_floating_point_v<T>) {
-                    frac = (c - lo) / (hi - lo);
                     // An infinite width does not tell where c lies.
-                    if (std::isnan(frac)) {
-                        frac = 0.5;
-                    }
+                    const double width = hi - lo;
+                    frac = std::isinf(width)
+                        ? 0.5
+                        : (c - lo) / width;
                 } else {
                     // Unsigned: the difference of two int64 values can overflow,
                     // and doubles beyond 2^53 lose it.

@@ -138,6 +138,7 @@ TEST(StatsTest, FractionBelowAcceptsAnyBound) {
     const double max = std::numeric_limits<double>::max();
     cs.Histogram = Hist<double>({-max, max});
     EXPECT_DOUBLE_EQ(cs.FractionBelow(max / 2).value(), 0.5);
+    EXPECT_DOUBLE_EQ(cs.FractionBelow(-max / 2).value(), 0.5);
 }
 
 TEST(StatsTest, FractionBelowEmptyHistogram) {
