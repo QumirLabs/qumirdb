@@ -1275,7 +1275,7 @@ TEST_F(KafkaQuery, HopWindowsOfATimestampCloseWhileTailing) {
     ASSERT_NO_FATAL_FAILURE(CancelTailing(Node, sent));
 
     // Sliding windows of 2 s from 250 ms over the same times. The least last time is 2.5 s:
-    // [0.25 s, 2.25 s) closes, [1.25 s, 3.25 s) holds 1.5 s and 2.5 s.
+    // [0.25 s, 2.25 s) closes, [1.25 s, 3.25 s) holds 1.5 s, 2.5 s and 3.2 s.
     const auto sliding = std::make_shared<TAnswerText>();
     auto slidingSent = Node.Send("SELECT window_start, count(*), max(ts) FROM HOP(stamps, ts, "
         "INTERVAL '1' SECOND, 2 * INTERVAL '1' SECOND, INTERVAL '250' MILLISECOND) GROUP BY window_start", sliding);
