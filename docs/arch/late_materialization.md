@@ -69,11 +69,12 @@ The source resolves column names and types once for each lookup task. Each task
 gets a read-only physical row reader. The readers share the `FileReader` that
 the source has already opened. QDB does not open the file again.
 
-The reader decodes only pages that contain requested rows. It finds them by the
-row counts of the page headers. If these counts do not add up to the rows of the
-row group, the file is damaged and the query stops with an error: a guess would
-return values of other rows. The output keeps column order and duplicate column
-names.
+The reader decodes only pages that contain requested rows. The columns are flat,
+so a page has one row for each value or NULL that its header counts, and the
+reader finds the rows by these counts. It counts every page of the chunk. If the
+sum is not the number of rows in the row group, the file is damaged and the query
+stops with an error: a guess would return values of other rows. The output keeps
+column order and duplicate column names.
 
 The shared `FileReader` depends on three current rules:
 

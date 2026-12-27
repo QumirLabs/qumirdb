@@ -236,14 +236,9 @@ struct TPageSelection {
     }
 
     bool Skip(const parquet::DataPageStats& stats) {
-        const int64_t pageRows = stats.num_rows
-            ? static_cast<int64_t>(*stats.num_rows)
-            : static_cast<int64_t>(stats.num_values);
-        if (pageRows < 0) {
-            Invalid = true;
-            return false;
-        }
-
+        // The columns are flat: a page has a row per value. The num_rows of a
+        // v2 page only repeats that, and the scan does not check it.
+        const int64_t pageRows = stats.num_values;
         const int64_t pageBegin = SourceRows;
         const int64_t pageEnd = pageBegin + pageRows;
         SourceRows = pageEnd;
@@ -306,7 +301,9 @@ arrow::Result<std::shared_ptr<arrow::Array>> ReadPageSelectedColumn(
         false,
         readerType);
     recordReader->SetPageReader(std::move(pageReader));
-    const int64_t recordsRead = recordReader->ReadRecords(rowGroupRows);
+    // The reader stops at the count, and the filter must also see the pages
+    // that a damaged chunk has past its rows. A valid chunk has none to read.
+    const int64_t recordsRead = recordReader->ReadRecords(rowGroupRows + 1);
 
     if (selection.Invalid || selection.NextRow != rows.size() ||
         selection.SourceRows != rowGroupRows ||
