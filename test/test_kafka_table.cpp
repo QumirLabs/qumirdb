@@ -244,7 +244,8 @@ TEST(KafkaTable, LoadsTheTableFile) {
 
 TEST(KafkaTable, RefusesColumnsThatAreNotFixedWidth) {
     for (const std::string_view type : {
-        "<named Nullable [i64]>", "string", "bool", "<named DECIMAL [12 2]>", "<named DATE [i64]>", "i128"})
+        "<named Nullable [i64]>", "string", "bool", "<named DECIMAL [12 2]>", "<named DATE [i64]>", "i128",
+        "<named INTERVAL [i64]>", "<named Nullable [<named TIMESTAMP [i64]>]>"})
     {
         const auto error = LoadError(std::format(
             "[kafka]\nbrokers = b:9092\ntopic = t\ncodec = raw\nschema = <struct (ts i64) (bad {})>\n", type));
@@ -1241,7 +1242,8 @@ TEST_F(KafkaQuery, ADecreasingTimeFailsTheHopAggregate) {
 }
 
 // A TIMESTAMP event time: HOP takes INTERVALs, and the least time over the partitions closes its
-// windows in microseconds while the stream tails. A time before 1970 is in no window.
+// tumbling and sliding windows in microseconds while the stream tails. A time before 1970 is in
+// no window.
 TEST_F(KafkaQuery, HopWindowsOfATimestampCloseWhileTailing) {
     constexpr int64_t Second = 1'000'000;
     Kafka.CreateTopic("stamps", 2);
@@ -1271,6 +1273,24 @@ TEST_F(KafkaQuery, HopWindowsOfATimestampCloseWhileTailing) {
     ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
     EXPECT_TRUE(NoMoreRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
     ASSERT_NO_FATAL_FAILURE(CancelTailing(Node, sent));
+
+    // Sliding windows of 2 s from 250 ms over the same times. The least last time is 2.5 s:
+    // [0.25 s, 2.25 s) closes, [1.25 s, 3.25 s) holds 1.5 s and 2.5 s.
+    const auto sliding = std::make_shared<TAnswerText>();
+    auto slidingSent = Node.Send("SELECT window_start, count(*), max(ts) FROM HOP(stamps, ts, "
+        "INTERVAL '1' SECOND, 2 * INTERVAL '1' SECOND, INTERVAL '250' MILLISECOND) GROUP BY window_start", sliding);
+    expected = {"1970-01-01T00:00:00.250000Z,3,1970-01-01T00:00:01.500000Z"};
+    ASSERT_TRUE(AwaitRows(*sliding, expected)) << testing::PrintToString(RowsSoFar(*sliding));
+    EXPECT_TRUE(NoMoreRows(*sliding, expected)) << testing::PrintToString(RowsSoFar(*sliding));
+    // The least last time 3.2 s is before the end 3.25 s: the window stays open.
+    produce(1, {4 * Second});
+    EXPECT_TRUE(NoMoreRows(*sliding, expected)) << testing::PrintToString(RowsSoFar(*sliding));
+    // At 4 s it closes with 1.5 s, 2.5 s and 3.2 s.
+    produce(0, {4 * Second});
+    expected.push_back("1970-01-01T00:00:01.250000Z,3,1970-01-01T00:00:03.200000Z");
+    ASSERT_TRUE(AwaitRows(*sliding, expected)) << testing::PrintToString(RowsSoFar(*sliding));
+    EXPECT_TRUE(NoMoreRows(*sliding, expected)) << testing::PrintToString(RowsSoFar(*sliding));
+    ASSERT_NO_FATAL_FAILURE(CancelTailing(Node, slidingSent));
 }
 
 // The windows of a stream that probes a join with a Parquet table close while it tails: the
