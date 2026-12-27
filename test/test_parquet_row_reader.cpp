@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include "test_util.h"
+
 #include <qdb/io/parquet/row_reader.h>
 
 #include <qumir/error.h>
@@ -23,7 +25,7 @@ using namespace NQdb;
 
 namespace {
 
-void WriteParquet(
+void WritePagedParquet(
     const std::string& path,
     const std::shared_ptr<arrow::RecordBatch>& batch,
     int64_t rowGroupSize,
@@ -140,7 +142,8 @@ TEST(ParquetRowReaderTest, LocatorUsesHighAndLow32Bits) {
 }
 
 TEST(ParquetRowReaderTest, ReadsSelectedPagesInLocatorOrder) {
-    const std::string path = "/tmp/test_parquet_row_reader_qdb.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_parquet_row_reader_qdb.parquet").string();
     constexpr int64_t rowGroupSize = 256;
     constexpr int64_t rowCount = rowGroupSize * 2;
 
@@ -179,7 +182,7 @@ TEST(ParquetRowReaderTest, ReadsSelectedPagesInLocatorOrder) {
         booleans.Finish().ValueOrDie(),
         binary.Finish().ValueOrDie(),
     });
-    WriteParquet(path, batch, rowGroupSize);
+    WritePagedParquet(path, batch, rowGroupSize);
 
     const std::vector<TPhysicalRowId> locators{
         MakeParquetRowId(1, 200),
@@ -322,10 +325,11 @@ TEST(ParquetRowReaderTest, ReadsDecimalColumnsFromEveryStorage) {
             {4, 7, 8, 16}},
     };
     for (const auto& storage : storages) {
-        const std::string path = storage.AsInteger
-            ? "/tmp/test_parquet_row_reader_decimal_int_qdb.parquet"
-            : "/tmp/test_parquet_row_reader_decimal_flba_qdb.parquet";
-        WriteParquet(path, batch, rowGroupSize, storage.AsInteger);
+        const TTempDir dir;
+        const std::string path = (dir.Path() / (storage.AsInteger
+            ? "test_parquet_row_reader_decimal_int_qdb.parquet"
+            : "test_parquet_row_reader_decimal_flba_qdb.parquet")).string();
+        WritePagedParquet(path, batch, rowGroupSize, storage.AsInteger);
         auto fileReader = OpenParquet(path);
         const auto* fileSchema =
             fileReader->parquet_reader()->metadata()->schema();
@@ -358,7 +362,8 @@ TEST(ParquetRowReaderTest, ReadsDecimalFromVariableLengthByteArray) {
         values.push_back(value);
         ASSERT_TRUE(builder.Append(value).ok());
     }
-    const std::string path = "/tmp/test_parquet_row_reader_decimal_ba_qdb.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_parquet_row_reader_decimal_ba_qdb.parquet").string();
     WriteRawDecimal(path, parquet::Type::BYTE_ARRAY, -1, values);
     auto fileReader = OpenParquet(path);
 
@@ -384,7 +389,8 @@ TEST(ParquetRowReaderTest, ReadsDecimalFromVariableLengthByteArray) {
 // Decimal128 cannot hold a FIXED_LEN_BYTE_ARRAY wider than 16 bytes, and the
 // scan refuses it too.
 TEST(ParquetRowReaderTest, RejectsWideFixedLengthDecimal) {
-    const std::string path = "/tmp/test_parquet_row_reader_decimal_wide_qdb.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_parquet_row_reader_decimal_wide_qdb.parquet").string();
     WriteRawDecimal(
         path, parquet::Type::FIXED_LEN_BYTE_ARRAY, 20,
         {arrow::Decimal128(1), arrow::Decimal128(-2)});
@@ -395,7 +401,8 @@ TEST(ParquetRowReaderTest, RejectsWideFixedLengthDecimal) {
 
 // A nested column or a repeated name is refused only when it is requested.
 TEST(ParquetRowReaderTest, RejectsNestedAndRepeatedColumns) {
-    const std::string path = "/tmp/test_parquet_row_reader_nested_qdb.parquet";
+    const TTempDir dir;
+    const std::string path = (dir.Path() / "test_parquet_row_reader_nested_qdb.parquet").string();
 
     arrow::Int64Builder values;
     ASSERT_TRUE(values.AppendValues({10, 20}).ok());
@@ -412,7 +419,7 @@ TEST(ParquetRowReaderTest, RejectsNestedAndRepeatedColumns) {
         }),
         2,
         {nested, valueArray, valueArray, valueArray});
-    WriteParquet(path, batch, 2);
+    WritePagedParquet(path, batch, 2);
 
     for (const std::string column : {"nested", "twice"}) {
         EXPECT_THROW(

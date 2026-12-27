@@ -167,11 +167,23 @@ std::map<int64_t, int64_t> RunAggregate(std::shared_ptr<TKernelSlot> slot, const
 
 const std::map<int64_t, int64_t> ExpectedSums = {{1, 40}, {2, 23}, {3, 41}, {4, 2}};
 
+// A compiler that binds its kernels at once.
+TKernelCompiler JitCompiler()
+{
+    return TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+}
+
+// The options of a compiler that records its kernels in `kernels` for an image, unbound.
+TKernelCompilerOptions RecordingOptions(std::vector<TGeneratedKernel>& kernels)
+{
+    return {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false};
+}
+
 // Compiles the aggregate kernels into an image without binding them.
 std::string CompileAggregateImage()
 {
     std::vector<TGeneratedKernel> kernels;
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
+    TKernelCompiler compiler(RecordingOptions(kernels));
     NTest::CompileAggregateKernel(compiler, AggregateSpec());
     NKernel::TQueryModules modules(TestTypes(), TestModuleBase());
     return SerializeKernelImage(CompileKernelImage(kernels, modules));
@@ -181,7 +193,7 @@ std::string CompileAggregateImage()
 std::map<int64_t, int64_t> LoadAndRunAggregate(const std::string& bytes)
 {
     std::vector<TGeneratedKernel> kernels;
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
+    TKernelCompiler compiler(RecordingOptions(kernels));
     auto aggregate = NTest::CompileAggregateKernel(compiler, AggregateSpec());
     std::vector<std::shared_ptr<TKernelSlot>> slots;
     for (const auto& kernel : kernels) {
@@ -253,6 +265,37 @@ std::vector<std::shared_ptr<TKernelSlot>> LoadImageSlots(std::vector<TGeneratedK
     LoadKernelImage(DeserializeKernelImage(bytes), slots, perf);
     return slots;
 }
+
+// A compiler that records its kernels for an image instead of binding them. A filter is compiled
+// first, which shifts the index of the next kernel to 1.
+struct TShiftedCompiler {
+    std::vector<TGeneratedKernel> Kernels;
+    TKernelCompiler Compiler;
+
+    TShiftedCompiler()
+        : Compiler(RecordingOptions(Kernels))
+    {
+        NTest::CompileFilterKernel(Compiler, FilterSpec());
+    }
+
+    TShiftedCompiler(const TShiftedCompiler&) = delete;
+    TShiftedCompiler& operator=(const TShiftedCompiler&) = delete;
+
+    // The kernel compiled after the filter is the second recorded one, and its slot is the compiled slot.
+    bool ExpectSecond(size_t index, const std::shared_ptr<TKernelSlot>& slot) const
+    {
+        if (Kernels.size() != 2u) {
+            ADD_FAILURE() << Kernels.size() << " kernels recorded";
+            return false;
+        }
+        if (index != 1u) {
+            ADD_FAILURE() << "kernel index " << index << ", expected 1";
+            return false;
+        }
+        EXPECT_EQ(Kernels[index].Slot, slot);
+        return true;
+    }
+};
 
 // The jitdumps of this process mapped as markers for perf record.
 std::set<std::string> MappedJitdumps()
@@ -361,11 +404,11 @@ TGeneratedKernel CompileWindowKernel(TKernelCompiler& compiler)
 
 TEST(KernelImage, FilterRoundTrip)
 {
-    TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    auto jit = JitCompiler();
     auto expected = NTest::CompileFilterKernel(jit, FilterSpec());
 
     std::vector<TGeneratedKernel> kernels;
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
+    TKernelCompiler compiler(RecordingOptions(kernels));
     auto kernel = NTest::CompileFilterKernel(compiler, FilterSpec());
     NKernel::TQueryModules modules(TestTypes(), TestModuleBase());
     const auto bytes = SerializeKernelImage(CompileKernelImage(kernels, modules));
@@ -384,7 +427,7 @@ TEST(KernelImage, FilterRoundTrip)
 TEST(KernelImage, FilterDispatchRecordsKernelIndex)
 {
     std::vector<TGeneratedKernel> kernels;
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
+    TKernelCompiler compiler(RecordingOptions(kernels));
     auto first = NTest::CompileFilterKernel(compiler, FilterSpec());
     auto second = NTest::CompileFilterKernel(compiler, FilterSpec());
 
@@ -394,18 +437,18 @@ TEST(KernelImage, FilterDispatchRecordsKernelIndex)
     EXPECT_EQ(kernels[first.Index].Slot, first.Slot);
     EXPECT_EQ(kernels[second.Index].Slot, second.Slot);
 
-    TKernelCompiler unsunk({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    auto unsunk = JitCompiler();
     EXPECT_EQ(NTest::CompileFilterKernel(unsunk, FilterSpec()).Index, 0u);
 }
 
 TEST(KernelImage, ProjectAndAggregateHashBindFromImageSlots)
 {
-    TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    auto jit = JitCompiler();
     const auto expectedProject = RunProject(NTest::CompileProjectKernel(jit, ProjectSpec()));
     const auto expectedHash = RunAggregateHash(jit.CompileAggregateHash(KeyValueType(), {"k"}));
 
     std::vector<TGeneratedKernel> kernels;
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
+    TKernelCompiler compiler(RecordingOptions(kernels));
     auto project = NTest::CompileProjectKernel(compiler, ProjectSpec());
     auto hash = compiler.CompileAggregateHash(KeyValueType(), {"k"});
     ASSERT_EQ(kernels.size(), 2u);
@@ -429,7 +472,7 @@ TEST(KernelImage, ProjectAndAggregateHashBindFromImageSlots)
 
 TEST(KernelImage, AggregateRoundTrip)
 {
-    TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    auto jit = JitCompiler();
     const auto aggregate = NTest::CompileAggregateKernel(jit, AggregateSpec());
     const auto expected = RunAggregate(aggregate.Slot, aggregate);
     EXPECT_EQ(expected, ExpectedSums);
@@ -438,26 +481,15 @@ TEST(KernelImage, AggregateRoundTrip)
 
 TEST(KernelImage, AggregateBindsFromImageSlot)
 {
-    TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    auto jit = JitCompiler();
     const auto jitted = NTest::CompileAggregateKernel(jit, AggregateSpec());
     const auto expected = RunAggregate(jitted.Slot, jitted);
 
-    std::vector<TGeneratedKernel> kernels;
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
-    // A leading filter shifts the aggregate kernel index.
-    NTest::CompileFilterKernel(compiler, FilterSpec());
-    auto aggregate = NTest::CompileAggregateKernel(compiler, AggregateSpec());
-    ASSERT_EQ(kernels.size(), 2u);
-    EXPECT_EQ(aggregate.Kernel, 1u);
-    EXPECT_EQ(kernels[aggregate.Kernel].Slot, aggregate.Slot);
+    TShiftedCompiler shifted;
+    auto aggregate = NTest::CompileAggregateKernel(shifted.Compiler, AggregateSpec());
+    ASSERT_TRUE(shifted.ExpectSecond(aggregate.Kernel, aggregate.Slot));
 
-    NKernel::TQueryModules modules(TestTypes(), TestModuleBase());
-    const auto bytes = SerializeKernelImage(CompileKernelImage(kernels, modules));
-    std::vector<std::shared_ptr<TKernelSlot>> slots;
-    for (const auto& kernel : kernels) {
-        slots.push_back(kernel.Slot);
-    }
-    LoadKernelImage(DeserializeKernelImage(bytes), slots);
+    auto slots = LoadImageSlots(shifted.Kernels);
 
     EXPECT_EQ(RunAggregate(slots[aggregate.Kernel], aggregate), expected);
     EXPECT_EQ(expected, ExpectedSums);
@@ -472,7 +504,7 @@ TEST(KernelImage, DefaultLinkWritesNoPerfJitdump)
 #endif
     auto link = [](bool perf) {
         std::vector<TGeneratedKernel> kernels;
-        TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
+        TKernelCompiler compiler(RecordingOptions(kernels));
         auto aggregate = NTest::CompileAggregateKernel(compiler, AggregateSpec());
         auto slots = LoadImageSlots(kernels, perf);
         EXPECT_EQ(RunAggregate(aggregate.Slot, aggregate), ExpectedSums);
@@ -496,19 +528,15 @@ TEST(KernelImage, DefaultLinkWritesNoPerfJitdump)
 
 TEST(KernelImage, JoinBindsFromImageSlot)
 {
-    TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    auto jit = JitCompiler();
     const auto bound = jit.CompileJoin(JoinSpec());
     const auto expected = RunJoinStage(bound.Slot, bound);
 
-    std::vector<TGeneratedKernel> kernels;
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
-    NTest::CompileFilterKernel(compiler, FilterSpec());
-    auto join = compiler.CompileJoin(JoinSpec());
-    ASSERT_EQ(kernels.size(), 2u);
-    EXPECT_EQ(join.Kernel, 1u);
-    EXPECT_EQ(kernels[join.Kernel].Slot, join.Slot);
+    TShiftedCompiler shifted;
+    auto join = shifted.Compiler.CompileJoin(JoinSpec());
+    ASSERT_TRUE(shifted.ExpectSecond(join.Kernel, join.Slot));
 
-    auto slots = LoadImageSlots(kernels);
+    auto slots = LoadImageSlots(shifted.Kernels);
     EXPECT_EQ(RunJoinStage(slots[join.Kernel], join), expected);
     EXPECT_EQ(expected, ExpectedJoinPairs);
 }
@@ -518,19 +546,15 @@ TEST(KernelImage, RowJoinBindsFromImageSlot)
     auto words = [](const TRowJoinKernelMeta& kernels) {
         return RowJoinStageWords(kernels, EJoinBuildSide::Right, /*probeHoldBytes=*/1 << 20);
     };
-    TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    auto jit = JitCompiler();
     const auto bound = jit.CompileRowJoin(JoinSpec(), /*buildIsLeft=*/false);
     const auto expected = RunJoinStage(bound.Slot, words(bound));
 
-    std::vector<TGeneratedKernel> kernels;
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
-    NTest::CompileFilterKernel(compiler, FilterSpec());
-    auto join = compiler.CompileRowJoin(JoinSpec(), /*buildIsLeft=*/false);
-    ASSERT_EQ(kernels.size(), 2u);
-    EXPECT_EQ(join.Kernel, 1u);
-    EXPECT_EQ(kernels[join.Kernel].Slot, join.Slot);
+    TShiftedCompiler shifted;
+    auto join = shifted.Compiler.CompileRowJoin(JoinSpec(), /*buildIsLeft=*/false);
+    ASSERT_TRUE(shifted.ExpectSecond(join.Kernel, join.Slot));
 
-    auto slots = LoadImageSlots(kernels);
+    auto slots = LoadImageSlots(shifted.Kernels);
     EXPECT_EQ(RunJoinStage(slots[join.Kernel], words(join)), expected);
     EXPECT_EQ(expected, ExpectedJoinPairs);
 }
@@ -538,37 +562,29 @@ TEST(KernelImage, RowJoinBindsFromImageSlot)
 TEST(KernelImage, CrossJoinBindsFromImageSlot)
 {
     const auto spec = NKernel::BuildCrossJoinKernelSpec(TestTypes(), LeftJoinType(), RightJoinType());
-    TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    auto jit = JitCompiler();
     const auto words = CrossJoinStageWords(EJoinType::Inner, /*streamRight*/ false, JoinOutputBatchRows);
     const auto expected = RunJoinStage(jit.CompileCrossJoin(spec).Slot, words);
 
-    std::vector<TGeneratedKernel> kernels;
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
-    NTest::CompileFilterKernel(compiler, FilterSpec());
-    auto join = compiler.CompileCrossJoin(spec);
-    ASSERT_EQ(kernels.size(), 2u);
-    EXPECT_EQ(join.Index, 1u);
-    EXPECT_EQ(kernels[join.Index].Slot, join.Slot);
+    TShiftedCompiler shifted;
+    auto join = shifted.Compiler.CompileCrossJoin(spec);
+    ASSERT_TRUE(shifted.ExpectSecond(join.Index, join.Slot));
 
-    auto slots = LoadImageSlots(kernels);
+    auto slots = LoadImageSlots(shifted.Kernels);
     EXPECT_EQ(RunJoinStage(slots[join.Index], words), expected);
     EXPECT_EQ(expected.size(), 9u);
 }
 
 TEST(KernelImage, JoinHashBindsFromImageSlot)
 {
-    TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    auto jit = JitCompiler();
     const auto expected = RunJoinHash(jit.CompileJoinHash(JoinSpec()));
 
-    std::vector<TGeneratedKernel> kernels;
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
-    NTest::CompileFilterKernel(compiler, FilterSpec());
-    auto hash = compiler.CompileJoinHash(JoinSpec());
-    ASSERT_EQ(kernels.size(), 2u);
-    EXPECT_EQ(hash.Kernel, 1u);
-    EXPECT_EQ(kernels[hash.Kernel].Slot, hash.Slot);
+    TShiftedCompiler shifted;
+    auto hash = shifted.Compiler.CompileJoinHash(JoinSpec());
+    ASSERT_TRUE(shifted.ExpectSecond(hash.Kernel, hash.Slot));
 
-    auto slots = LoadImageSlots(kernels);
+    auto slots = LoadImageSlots(shifted.Kernels);
     const auto bound = RunJoinHash(BindJoinHashKernels(slots[hash.Kernel], hash));
     EXPECT_EQ(bound, expected);
     // Equal keys hash alike on both sides: left 1 = right 1.
@@ -582,9 +598,9 @@ TEST(KernelImage, SortBindsFromPlanDataAndImageSlot)
     const std::vector<TSortKey> keys = {{.Column = "v"}};
     std::vector<TGeneratedKernel> kernels;
     // A leading filter shifts the kernel index.
-    NTest::CompileFilterKernel(TKernelCompiler(TKernelCompilerOptions{.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false}), FilterSpec());
+    NTest::CompileFilterKernel(TKernelCompiler(RecordingOptions(kernels)), FilterSpec());
     const auto plan = BuildSortPlanData(TestTypes(),
-        inputType, keys, "top-sort", 3, {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
+        inputType, keys, "top-sort", 3, RecordingOptions(kernels));
     ASSERT_EQ(kernels.size(), 2u);
     EXPECT_EQ(plan.Kernel, 1u);
     // Keep 3 rows, 1024 per output, 3 work slots per row, no nullable key, one ascending key.
@@ -596,21 +612,17 @@ TEST(KernelImage, SortBindsFromPlanDataAndImageSlot)
 
 TEST(KernelImage, WindowBindsFromImageSlot)
 {
-    TKernelCompiler jit({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
+    auto jit = JitCompiler();
     TMockSource source({"k", "v"});
     const auto words = WindowStageWords(
         *MakeWindowOperator(source), StructTypeFromSchema(TestTypes(), source.Schema(TestTypes())), false);
     const auto expected = RunWindow(CompileWindowKernel(jit).Slot, words);
 
-    std::vector<TGeneratedKernel> kernels;
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
-    NTest::CompileFilterKernel(compiler, FilterSpec());
-    auto window = CompileWindowKernel(compiler);
-    ASSERT_EQ(kernels.size(), 2u);
-    EXPECT_EQ(window.Index, 1u);
-    EXPECT_EQ(kernels[window.Index].Slot, window.Slot);
+    TShiftedCompiler shifted;
+    auto window = CompileWindowKernel(shifted.Compiler);
+    ASSERT_TRUE(shifted.ExpectSecond(window.Index, window.Slot));
 
-    auto slots = LoadImageSlots(kernels);
+    auto slots = LoadImageSlots(shifted.Kernels);
     EXPECT_EQ(RunWindow(slots[window.Index], words), expected);
     // Sorted by (k, v): (1,2) (1,5) (2,3) (2,4).
     EXPECT_EQ(expected, (std::vector<int64_t>{2, 7, 3, 7}));
@@ -627,8 +639,8 @@ TEST(KernelImage, WindowBindsFromPlanDataAndImageSlot)
 
     std::vector<TGeneratedKernel> kernels;
     // A leading filter shifts the kernel indexes.
-    NTest::CompileFilterKernel(TKernelCompiler(TKernelCompilerOptions{.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false}), FilterSpec());
-    const auto plan = BuildWindowPlanData(TestTypes(), *window, inputType, {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
+    NTest::CompileFilterKernel(TKernelCompiler(RecordingOptions(kernels)), FilterSpec());
+    const auto plan = BuildWindowPlanData(TestTypes(), *window, inputType, RecordingOptions(kernels));
     ASSERT_EQ(kernels.size(), 2u);
     EXPECT_EQ(plan.Kernel, 1u);
     EXPECT_EQ(plan.Words, direct.Words);
@@ -640,15 +652,11 @@ TEST(KernelImage, WindowBindsFromPlanDataAndImageSlot)
 
 TEST(KernelImage, RuntimeFilterKernelBindsFromImageSlot)
 {
-    std::vector<TGeneratedKernel> kernels;
-    TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .BindNow = false});
-    NTest::CompileFilterKernel(compiler, FilterSpec());
-    auto filter = compiler.CompileRuntimeFilter();
-    ASSERT_EQ(kernels.size(), 2u);
-    EXPECT_EQ(filter.Index, 1u);
-    EXPECT_EQ(kernels[filter.Index].Slot, filter.Slot);
+    TShiftedCompiler shifted;
+    auto filter = shifted.Compiler.CompileRuntimeFilter();
+    ASSERT_TRUE(shifted.ExpectSecond(filter.Index, filter.Slot));
 
-    auto slots = LoadImageSlots(kernels);
+    auto slots = LoadImageSlots(shifted.Kernels);
     auto context = MakeRuntimeContext({}, slots[filter.Index]);
     EXPECT_EQ(context->RuntimeFilterKernels, slots[filter.Index]);
     EXPECT_EQ(context->RuntimeFilterKernels->Fns.size(), RuntimeFilterKernelEntrypoints.size());

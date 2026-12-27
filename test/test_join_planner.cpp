@@ -149,6 +149,59 @@ std::unique_ptr<TTestRuntime> PlanJoinMany(
         }, settings, std::move(filterBindings), std::move(configure));
 }
 
+template<size_t N>
+struct TI64RowOf {
+    using TType = decltype(std::tuple_cat(std::declval<typename TI64RowOf<N - 1>::TType>(), std::tuple<int64_t>{}));
+};
+
+template<>
+struct TI64RowOf<0> {
+    using TType = std::tuple<>;
+};
+
+// A tuple of N i64 values.
+template<size_t N>
+using TI64Row = typename TI64RowOf<N>::TType;
+
+// Every row the plan produces, as a tuple of its N i64 columns. A batch of another width is a
+// failure and is skipped.
+template<size_t N>
+std::vector<TI64Row<N>> DrainI64Rows(TTestRuntime& plan)
+{
+    std::vector<TI64Row<N>> rows;
+    TRowSet out{};
+    while (plan.Next(out)) {
+        if (out.ColumnCount != static_cast<int64_t>(N)) {
+            ADD_FAILURE() << "unexpected column count " << out.ColumnCount;
+        } else {
+            for (int64_t i = 0; i < out.RowCount; ++i) {
+                rows.push_back([&]<size_t... I>(std::index_sequence<I...>) {
+                    return TI64Row<N>{reinterpret_cast<const int64_t*>(out.Columns[I].Data)[i]...};
+                }(std::make_index_sequence<N>{}));
+            }
+        }
+        Release(&out);
+    }
+    return rows;
+}
+
+// The values of one i64 column of every row the plan produces; with `honorSelection` the rows a
+// selection vector drops are skipped.
+std::vector<int64_t> DrainI64Column(TTestRuntime& plan, size_t column, bool honorSelection)
+{
+    std::vector<int64_t> values;
+    TRowSet out{};
+    while (plan.Next(out)) {
+        for (int64_t i = 0; i < out.RowCount; ++i) {
+            if (!honorSelection || !out.Selection || out.Selection[i]) {
+                values.push_back(reinterpret_cast<const int64_t*>(out.Columns[column].Data)[i]);
+            }
+        }
+        Release(&out);
+    }
+    return values;
+}
+
 } // namespace
 
 TEST(JoinPlanner, InnerJoinE2E) {
@@ -162,19 +215,7 @@ TEST(JoinPlanner, InnerJoinE2E) {
         "(rel join (rel source \"L\") (rel source \"R\") ((lk rk)) (inner))",
         left, right);
 
-    std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> got;
-    TRowSet out{};
-    while (plan->Next(out)) {
-        ASSERT_EQ(out.ColumnCount, 4);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            got.emplace_back(
-                reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[1].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[2].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[3].Data)[i]);
-        }
-        Release(&out);
-    }
+    auto got = DrainI64Rows<4>(*plan);
 
     std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> expected = {
         {1, 10, 1, 100}, {1, 10, 1, 200}, {1, 30, 1, 100}, {1, 30, 1, 200}};
@@ -197,19 +238,7 @@ TEST(JoinPlanner, InnerJoinHonorsLeftSelection) {
 (rel join (rel source "L") (rel source "R") ((lk rk)) (inner))
 )qdb", left, right);
 
-    std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> got;
-    TRowSet out{};
-    while (plan->Next(out)) {
-        ASSERT_EQ(out.ColumnCount, 4);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            got.emplace_back(
-                reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[1].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[2].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[3].Data)[i]);
-        }
-        Release(&out);
-    }
+    auto got = DrainI64Rows<4>(*plan);
 
     std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> expected = {
         {1, 10, 1, 100}, {3, 30, 3, 300}};
@@ -230,19 +259,7 @@ TEST(JoinPlanner, InnerJoinResidualHonorsLeftSelection) {
 (rel join (rel source "L") (rel source "R") ((lk rk)) (inner) (residual (== lv (+ rv 1))))
 )qdb", left, right);
 
-    std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> got;
-    TRowSet out{};
-    while (plan->Next(out)) {
-        ASSERT_EQ(out.ColumnCount, 4);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            got.emplace_back(
-                reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[1].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[2].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[3].Data)[i]);
-        }
-        Release(&out);
-    }
+    auto got = DrainI64Rows<4>(*plan);
 
     std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> expected = {
         {1, 2, 1, 1}, {1, 3, 1, 2}};
@@ -270,21 +287,7 @@ TEST(JoinPlanner, ChainedInnerJoinResidualHonorsLeftSelection) {
   (residual (== lv (- sv 1))))
 )qdb", left, right, third);
 
-    std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>> got;
-    TRowSet out{};
-    while (plan->Next(out)) {
-        ASSERT_EQ(out.ColumnCount, 6);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            got.emplace_back(
-                reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[1].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[2].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[3].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[4].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[5].Data)[i]);
-        }
-        Release(&out);
-    }
+    auto got = DrainI64Rows<6>(*plan);
 
     std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>> expected = {
         {1, 2, 1, 1, 1, 3}, {1, 3, 1, 2, 1, 4}};
@@ -304,19 +307,7 @@ TEST(JoinPlanner, CrossJoinE2E) {
         "(rel join (rel source \"L\") (rel source \"R\") () (inner))",
         left, right);
 
-    std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> got;
-    TRowSet out{};
-    while (plan->Next(out)) {
-        ASSERT_EQ(out.ColumnCount, 4);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            got.emplace_back(
-                reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[1].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[2].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[3].Data)[i]);
-        }
-        Release(&out);
-    }
+    auto got = DrainI64Rows<4>(*plan);
 
     std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> expected = {
         {1, 10, 7, 70}, {1, 10, 8, 80},
@@ -348,18 +339,7 @@ TEST(JoinPlanner, CrossJoinResidualSupportsRightGroupKeys) {
   (keys rv) (agg n count) (agg total sum lv))
 )qdb", left, right, settings);
 
-        std::vector<std::tuple<int64_t, int64_t, int64_t>> got;
-        TRowSet out{};
-        while (plan->Next(out)) {
-            EXPECT_EQ(out.ColumnCount, 3);
-            for (int64_t i = 0; i < out.RowCount; ++i) {
-                got.emplace_back(
-                    reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i],
-                    reinterpret_cast<const int64_t*>(out.Columns[1].Data)[i],
-                    reinterpret_cast<const int64_t*>(out.Columns[2].Data)[i]);
-            }
-            Release(&out);
-        }
+        auto got = DrainI64Rows<3>(*plan);
         std::sort(got.begin(), got.end());
         EXPECT_EQ(got, (std::vector<std::tuple<int64_t, int64_t, int64_t>>{
             {15, 1, 10}, {25, 4, 60}}));
@@ -382,19 +362,7 @@ TEST(JoinPlanner, SchedulerThreadedInnerJoinE2E) {
         right,
         settings);
 
-    std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> got;
-    TRowSet out{};
-    while (plan->Next(out)) {
-        ASSERT_EQ(out.ColumnCount, 4);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            got.emplace_back(
-                reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[1].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[2].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[3].Data)[i]);
-        }
-        Release(&out);
-    }
+    auto got = DrainI64Rows<4>(*plan);
 
     std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> expected = {
         {1, 10, 1, 100},
@@ -425,18 +393,7 @@ TEST(JoinPlanner, RuntimeFilterBindingKeepsThreadedJoinResult) {
         "((lk rk)) (inner) (emit-filter 7 right))",
         left, right, settings);
 
-    std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> got;
-    TRowSet out{};
-    while (plan->Next(out)) {
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            got.emplace_back(
-                reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[1].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[2].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[3].Data)[i]);
-        }
-        Release(&out);
-    }
+    auto got = DrainI64Rows<4>(*plan);
     EXPECT_EQ(got,
         (std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>>{
             {1, 10, 1, 100}}));
@@ -461,15 +418,7 @@ TEST(JoinPlanner, RuntimeFilterRejectsRowsWithOneLanePerSide) {
             "((lk rk)) (inner) (emit-filter 7 right))",
             left, right, settings, bindings);
 
-        std::vector<int64_t> keys;
-        TRowSet out{};
-        while (plan->Next(out)) {
-            for (int64_t i = 0; i < out.RowCount; ++i) {
-                keys.push_back(
-                    reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i]);
-            }
-            Release(&out);
-        }
+        auto keys = DrainI64Column(*plan, 0, false);
         EXPECT_EQ(keys, (std::vector<int64_t>{1}));
         ASSERT_EQ(bindings->Created, 1u);
         ASSERT_TRUE(bindings->Filter);
@@ -509,16 +458,7 @@ TEST(JoinPlanner, LeftBuildRuntimeFilterPreservesSemiAndAntiMatches) {
                 + std::string(clauses) + " (emit-filter 7 left))",
             left, right, settings, bindings);
 
-        std::vector<int64_t> values;
-        TRowSet out{};
-        while (plan->Next(out)) {
-            for (int64_t row = 0; row < out.RowCount; ++row) {
-                if (!out.Selection || out.Selection[row]) {
-                    values.push_back(reinterpret_cast<const int64_t*>(out.Columns[1].Data)[row]);
-                }
-            }
-            Release(&out);
-        }
+        auto values = DrainI64Column(*plan, 1, true);
         std::sort(values.begin(), values.end());
         EXPECT_EQ(values, expected);
         ASSERT_TRUE(bindings->Filter);
@@ -711,17 +651,7 @@ TEST(JoinPlanner, RuntimeFilterAtSourceComposesWithStaticFilter) {
         "(rel source \"R\") ((lk rk)) (inner) (emit-filter 7 right))",
         left, right, settings, bindings);
 
-    std::vector<int64_t> keys;
-    TRowSet out{};
-    while (plan->Next(out)) {
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            if (!out.Selection || out.Selection[i]) {
-                keys.push_back(
-                    reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i]);
-            }
-        }
-        Release(&out);
-    }
+    auto keys = DrainI64Column(*plan, 0, true);
     EXPECT_EQ(keys, (std::vector<int64_t>{1}));
     ASSERT_TRUE(bindings->Filter);
     EXPECT_EQ(bindings->Filter->StatsSnapshot().ProbeRows, 3u);
@@ -764,17 +694,7 @@ TEST(JoinPlanner, RuntimeFilterCrossesOnlyDirectProjectKeyLineage) {
 
         auto bindings = std::make_shared<TCountingFilterBindingFactory>();
         auto plan = RunPlan(root, {}, nullptr, bindings);
-        std::vector<int64_t> keys;
-        TRowSet out{};
-        while (plan->Next(out)) {
-            for (int64_t row = 0; row < out.RowCount; ++row) {
-                if (!out.Selection || out.Selection[row]) {
-                    keys.push_back(reinterpret_cast<const int64_t*>(
-                        out.Columns[1].Data)[row]);
-                }
-            }
-            Release(&out);
-        }
+        auto keys = DrainI64Column(*plan, 1, true);
         EXPECT_EQ(keys, (std::vector<int64_t>{1}));
         ASSERT_TRUE(bindings->Filter);
         EXPECT_EQ(bindings->Filter->StatsSnapshot().ProbeRows, 3u);
@@ -837,15 +757,7 @@ TEST(JoinPlanner, RuntimeFilterMergesTwoBuildLanesBeforeProbing) {
         "((lk rk)) (inner) (emit-filter 7 right))",
         sources, settings, bindings);
 
-    std::vector<int64_t> keys;
-    TRowSet out{};
-    while (plan->Next(out)) {
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            keys.push_back(
-                reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i]);
-        }
-        Release(&out);
-    }
+    auto keys = DrainI64Column(*plan, 0, false);
     std::sort(keys.begin(), keys.end());
     EXPECT_EQ(keys, (std::vector<int64_t>{1, 3}));
     EXPECT_EQ(bindings->Created, 1u);
@@ -956,17 +868,7 @@ TEST(JoinPlanner, RuntimeFilterUsesEachUnionBranchKeyName) {
     settings.HashShuffle.MaxPartitionCount = 2;
     auto bindings = std::make_shared<TCountingFilterBindingFactory>();
     auto plan = RunPlan(root, settings, nullptr, bindings);
-    std::vector<int64_t> keys;
-    TRowSet out{};
-    while (plan->Next(out)) {
-        for (int64_t row = 0; row < out.RowCount; ++row) {
-            if (!out.Selection || out.Selection[row]) {
-                keys.push_back(reinterpret_cast<const int64_t*>(
-                    out.Columns[1].Data)[row]);
-            }
-        }
-        Release(&out);
-    }
+    auto keys = DrainI64Column(*plan, 1, true);
     std::sort(keys.begin(), keys.end());
     EXPECT_EQ(keys, (std::vector<int64_t>{1, 3, 5}));
     ASSERT_TRUE(bindings->Filter);
@@ -1057,17 +959,7 @@ TEST(JoinPlanner, RuntimeFilterCrossesJoinsIntoPreservedKeyInput) {
         settings.HashShuffle.MaxPartitionCount = 4;
         auto bindings = std::make_shared<TCountingFilterBindingFactory>();
         auto plan = RunPlan(root, settings, nullptr, bindings);
-        std::vector<int64_t> keys;
-        TRowSet out{};
-        while (plan->Next(out)) {
-            for (int64_t row = 0; row < out.RowCount; ++row) {
-                if (!out.Selection || out.Selection[row]) {
-                    keys.push_back(reinterpret_cast<const int64_t*>(
-                        out.Columns[0].Data)[row]);
-                }
-            }
-            Release(&out);
-        }
+        auto keys = DrainI64Column(*plan, 0, true);
         EXPECT_EQ(keys, (std::vector<int64_t>{1}));
         EXPECT_EQ(bindings->Created,
             nestedType == EJoinType::Inner ? 2u : 1u);
@@ -1114,17 +1006,7 @@ TEST(JoinPlanner, ProjectOnTopPrunesJoinInputs) {
         "((lk rk)) (inner)) (a lk) (b rv))",
         left, right);
 
-    std::vector<std::tuple<int64_t, int64_t>> got;
-    TRowSet out{};
-    while (plan->Next(out)) {
-        ASSERT_EQ(out.ColumnCount, 2);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            got.emplace_back(
-                reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[1].Data)[i]);
-        }
-        Release(&out);
-    }
+    auto got = DrainI64Rows<2>(*plan);
 
     // lk==rk matches: l0(5),l2(5) x r0(5),r1(5) -> 4 rows, each (lk=5, rv in {100,200}).
     std::vector<std::tuple<int64_t, int64_t>> expected = {
@@ -1225,17 +1107,7 @@ TEST(JoinPlanner, ResidualLeftSemiMarksInKernel) {
         "((lk rk)) (left_semi) (residual (!= lv rv)))",
         left, right);
 
-    std::vector<std::tuple<int64_t, int64_t>> got;
-    TRowSet out{};
-    while (plan->Next(out)) {
-        ASSERT_EQ(out.ColumnCount, 2);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            got.emplace_back(
-                reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[1].Data)[i]);
-        }
-        Release(&out);
-    }
+    auto got = DrainI64Rows<2>(*plan);
 
     std::vector<std::tuple<int64_t, int64_t>> expected = {{1, 20}};
     EXPECT_EQ(got, expected);
@@ -1257,17 +1129,7 @@ TEST(JoinPlanner, ResidualLeftAntiHonorsLeftSelection) {
         "((lk rk)) (left_anti) (residual (!= lv rv)))",
         left, right);
 
-    std::vector<std::tuple<int64_t, int64_t>> got;
-    TRowSet out{};
-    while (plan->Next(out)) {
-        ASSERT_EQ(out.ColumnCount, 2);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            got.emplace_back(
-                reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i],
-                reinterpret_cast<const int64_t*>(out.Columns[1].Data)[i]);
-        }
-        Release(&out);
-    }
+    auto got = DrainI64Rows<2>(*plan);
 
     std::vector<std::tuple<int64_t, int64_t>> expected = {
         {1, 10},

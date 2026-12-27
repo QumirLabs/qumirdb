@@ -11,6 +11,8 @@
 #include <qdb/scheduler/pipeline_window.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
 
+#include <gtest/gtest.h>
+
 #include <cstdint>
 #include <memory>
 #include <numeric>
@@ -20,6 +22,18 @@
 #include <vector>
 
 namespace NQdb::NTest {
+
+// The backends a kernel suite runs on: the matrix every TEST_P of a kernel stage covers.
+inline std::vector<EKernelBackend> KernelBackends()
+{
+    return {
+        EKernelBackend::Llvm,
+#ifdef QUMIR_ENABLE_TPDE
+        EKernelBackend::Tpde,
+#endif
+        EKernelBackend::Vm,
+    };
+}
 
 // A pipeline kernel of one filter or project step, with the layout codes of
 // the rows it reads.
@@ -405,3 +419,7 @@ inline std::vector<TRowSet> RunKernelTask(
 }
 
 } // namespace NQdb::NTest
+
+// Runs `suite` (a TestWithParam<EKernelBackend>) on every backend of KernelBackends().
+#define QDB_INSTANTIATE_BACKEND_TESTS(suite) \
+    INSTANTIATE_TEST_SUITE_P(Backends, suite, testing::ValuesIn(::NQdb::NTest::KernelBackends()))

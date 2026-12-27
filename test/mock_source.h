@@ -5,8 +5,15 @@
 #include <qdb/io/io.h>
 #include <qdb/io/schema.h>
 #include <qdb/io/table.h>
+#include <qdb/plan/ops/operator.h>
+#include <qdb/plan/ops/source.h>
+#include <qdb/plan/passes/column_pruning.h>
+#include <qdb/plan/passes/typing.h>
 #include <qdb/plan/types/type_text.h>
+#include <qdb/sexp/parser.h>
 
+#include <qumir/parser/core/lexer.h>
+#include <qumir/parser/core/parser.h>
 #include <qumir/parser/type.h>
 
 #include <algorithm>
@@ -15,8 +22,10 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -220,6 +229,62 @@ private:
         }
     }
 };
+
+// Minimal operator carrying a fixed output schema, used to wire plan nodes without real sources.
+class TFakeSource : public IOperator {
+public:
+    static constexpr const char* OpId = "fake_source";
+
+    explicit TFakeSource(std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>> fields)
+    {
+        auto schema = TestTypes().MakeStruct(std::move(fields));
+        Type = TestTypes().MakeFunction(std::vector<NQumir::NAst::TTypePtr>{}, schema);
+    }
+
+    std::string_view RelName() const override
+    {
+        return OpId;
+    }
+
+    std::vector<TColumnReference> ColumnReferences() const override
+    {
+        return {};
+    }
+
+    const std::string ToString() const override
+    {
+        return "(rel fake_source)";
+    }
+};
+
+// Parses `sexp` as a plan whose (rel source "...") leaf is backed by `source`, runs
+// AnnotateTypes + ApplyColumnPruning, and returns the resulting logical plan root.
+inline TOperatorPtr ParsePlan(const std::string& sexp, ITable& source)
+{
+    NSexp::TRelParserOptions opts;
+    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
+        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(source), std::string(path));
+    };
+    opts.CteRegistry =
+        std::make_shared<std::unordered_map<uint32_t, TCteDefinitionPtr>>();
+
+    NQumir::NAst::NCore::TParser parser(TestTypes());
+    for (auto& [name, fn] : NSexp::MakeRelParsers(std::move(opts))) {
+        parser.NodeParsers[name] = std::move(fn);
+    }
+
+    std::istringstream in(sexp);
+    NQumir::NAst::NCore::TTokenStream ts(in);
+    auto result = parser.Parse(ts);
+    if (!result.has_value()) {
+        throw std::runtime_error(result.error().ToString());
+    }
+
+    auto root = NQumir::StaticPointerCast<IOperator>(result.value());
+    AnnotateTypes(TestTypes(), root, TestAnnotation());
+    ApplyColumnPruning(TestTypes(), root);
+    return root;
+}
 
 // A mock table whose statistics give the planner a row count and per-column NDVs.
 class TNdvMockSource final : public TMockSource {

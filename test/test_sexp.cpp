@@ -53,6 +53,15 @@ TParser MakeParser(TRelParserOptions opts = {}) {
     return p;
 }
 
+// A parser whose (rel source "...") leaves read `table`.
+TParser MakeSourceParser(ITable& table) {
+    TRelParserOptions opts;
+    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
+        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(table), std::string(path));
+    };
+    return MakeParser(std::move(opts));
+}
+
 TExprPtr Parse(TParser& p, const std::string& src) {
     std::istringstream in(src);
     TTokenStream ts(in);
@@ -227,14 +236,8 @@ TEST(SexpParser, Filter) {
 
 TEST(SexpParser, Project) {
     NQdb::TMockSource src({"x", "y"});
-    auto sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src));
 
-    TRelParserOptions opts;
-    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
-    sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src), std::string(path));
-    return sourceOp;
-};
-    auto p = MakeParser(std::move(opts));
+    auto p = MakeSourceParser(src);
 
     auto expr = Parse(p, "(rel project (rel source \"data.parquet\") (a x) (b y))");
     ASSERT_NE(expr, nullptr);
@@ -247,11 +250,7 @@ TEST(SexpParser, Project) {
 
 TEST(SexpParser, ProjectColumnAliasesPrintRoundtrip) {
     NQdb::TMockSource src({"pair"});
-    TRelParserOptions opts;
-    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
-        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src), std::string(path));
-    };
-    auto parser = MakeParser(std::move(opts));
+    auto parser = MakeSourceParser(src);
     const std::string input =
         "(rel project (rel source \"data.parquet\") (first pair (column-aliases first second)))";
 
@@ -265,11 +264,7 @@ TEST(SexpParser, ProjectColumnAliasesPrintRoundtrip) {
 
 TEST(SexpParser, ProjectRejectsMalformedColumnAliases) {
     NQdb::TMockSource src({"pair"});
-    TRelParserOptions opts;
-    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
-        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src), std::string(path));
-    };
-    auto parser = MakeParser(std::move(opts));
+    auto parser = MakeSourceParser(src);
     for (const auto& [input, message] : std::vector<std::pair<std::string, std::string>>{
         {"(rel project (rel source \"data.parquet\") (first pair (aliases first)))",
             "unknown projection attribute 'aliases'"},
@@ -291,12 +286,7 @@ TEST(SexpParser, ProjectRejectsMalformedColumnAliases) {
 
 TEST(SexpParser, LateMaterializePrintRoundtrip) {
     NQdb::TMockSource src({"x"});
-    TRelParserOptions opts;
-    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr
-    {
-        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src), std::string(path));
-    };
-    auto parser = MakeParser(std::move(opts));
+    auto parser = MakeSourceParser(src);
     const std::string input = R"((rel late-materialize (rel source "data.parquet") (locator __row_id__) (column url URL string) (column event_time EventTime i64)))";
 
     auto expr = Parse(parser, input);
@@ -317,16 +307,10 @@ TEST(SexpParser, LateMaterializePrintRoundtrip) {
 
 TEST(SexpParser, FilterPrintRoundtrip) {
     NQdb::TMockSource src({"x"});
-    auto sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src));
 
     const std::string input = "(rel filter (rel source \"data.parquet\") (> x 5))";
 
-    TRelParserOptions opts;
-    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
-    sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src), std::string(path));
-    return sourceOp;
-};
-    auto p = MakeParser(std::move(opts));
+    auto p = MakeSourceParser(src);
 
     auto expr = Parse(p, input);
     ASSERT_NE(expr, nullptr);
@@ -337,16 +321,10 @@ TEST(SexpParser, FilterPrintRoundtrip) {
 
 TEST(SexpParser, AggregatePrintRoundtrip) {
     NQdb::TMockSource src({"x", "y"});
-    auto sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src));
 
     const std::string input = "(rel aggregate (rel source \"data.parquet\") (keys x) (agg cnt count) (agg s sum y))";
 
-    TRelParserOptions opts;
-    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
-    sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src), std::string(path));
-    return sourceOp;
-};
-    auto p = MakeParser(std::move(opts));
+    auto p = MakeSourceParser(src);
 
     auto expr = Parse(p, input);
     ASSERT_NE(expr, nullptr);
@@ -368,7 +346,6 @@ TEST(SexpParser, AggregatePrintRoundtrip) {
 
 TEST(SexpParser, WindowPrintRoundtrip) {
     NQdb::TMockSource src({"a", "b", "c", "y"});
-    auto sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src));
 
     const std::string input =
         "(rel window (rel source \"data.parquet\") (partition a b) "
@@ -376,12 +353,7 @@ TEST(SexpParser, WindowPrintRoundtrip) {
         "(frame range (start unbounded-preceding) (end current-row)) "
         "(fn w_0 rank) (fn w_1 sum y))";
 
-    TRelParserOptions opts;
-    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
-    sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src), std::string(path));
-    return sourceOp;
-};
-    auto p = MakeParser(std::move(opts));
+    auto p = MakeSourceParser(src);
 
     auto expr = Parse(p, input);
     ASSERT_NE(expr, nullptr);
@@ -410,16 +382,10 @@ TEST(SexpParser, WindowPrintRoundtrip) {
 
 TEST(SexpParser, WindowNoFrameRoundtrip) {
     NQdb::TMockSource src({"a"});
-    auto sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src));
 
     const std::string input = "(rel window (rel source \"data.parquet\") (fn w_0 rank))";
 
-    TRelParserOptions opts;
-    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
-    sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src), std::string(path));
-    return sourceOp;
-};
-    auto p = MakeParser(std::move(opts));
+    auto p = MakeSourceParser(src);
 
     auto expr = Parse(p, input);
     ASSERT_NE(expr, nullptr);
@@ -434,18 +400,12 @@ TEST(SexpParser, WindowNoFrameRoundtrip) {
 
 TEST(SexpParser, WindowTopRoundtrip) {
     NQdb::TMockSource src({"a", "b"});
-    auto sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src));
 
     const std::string input =
         "(rel window (rel source \"data.parquet\") (top row_number 3) (partition a) "
         "(order (b asc nulls-default)) (fn w_0 row_number))";
 
-    TRelParserOptions opts;
-    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
-        sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src), std::string(path));
-        return sourceOp;
-    };
-    auto p = MakeParser(std::move(opts));
+    auto p = MakeSourceParser(src);
 
     auto expr = Parse(p, input);
     ASSERT_NE(expr, nullptr);
@@ -470,11 +430,7 @@ TEST(SexpParser, SortPrintRoundtrip) {
     const std::string input =
         "(rel sort (rel source \"data.parquet\") (x desc nulls-default) (y asc nulls-last))";
 
-    TRelParserOptions opts;
-    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
-        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src), std::string(path));
-    };
-    auto p = MakeParser(std::move(opts));
+    auto p = MakeSourceParser(src);
 
     auto expr = Parse(p, input);
     ASSERT_NE(expr, nullptr);
@@ -494,11 +450,7 @@ TEST(SexpParser, TopSortPrintRoundtrip) {
     const std::string input =
         "(rel top-sort (rel source \"data.parquet\") (x desc nulls-default) (limit 10))";
 
-    TRelParserOptions opts;
-    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
-        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src), std::string(path));
-    };
-    auto p = MakeParser(std::move(opts));
+    auto p = MakeSourceParser(src);
 
     auto expr = Parse(p, input);
     ASSERT_NE(expr, nullptr);
@@ -517,11 +469,7 @@ TEST(SexpParser, LimitPrintRoundtrip) {
     const std::string input =
         "(rel limit (rel source \"data.parquet\") (limit 10) (offset 2))";
 
-    TRelParserOptions opts;
-    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
-        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src), std::string(path));
-    };
-    auto p = MakeParser(std::move(opts));
+    auto p = MakeSourceParser(src);
 
     auto expr = Parse(p, input);
     ASSERT_NE(expr, nullptr);
@@ -539,11 +487,7 @@ TEST(SexpParser, HopPrintRoundtrip) {
     const std::string input =
         "(rel hop (rel source \"data.parquet\") (time ts) (slide 5) (size 10) (offset 1))";
 
-    TRelParserOptions opts;
-    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
-        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src), std::string(path));
-    };
-    auto p = MakeParser(std::move(opts));
+    auto p = MakeSourceParser(src);
 
     auto expr = Parse(p, input);
     ASSERT_NE(expr, nullptr);
@@ -874,11 +818,7 @@ TEST(SexpParser, JoinRejectsLeftMark) {
 TEST(SexpParser, JoinRejectsDuplicateColumnNames) {
     NQdb::TMockSource src({"a", "b"});
 
-    TRelParserOptions opts;
-    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
-        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(src), std::string(path));
-    };
-    auto p = MakeParser(std::move(opts));
+    auto p = MakeSourceParser(src);
 
     std::istringstream in(
         "(rel join (rel source \"t.parquet\") (rel source \"t.parquet\") () (inner))");

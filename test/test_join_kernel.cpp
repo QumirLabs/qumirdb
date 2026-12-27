@@ -14,6 +14,7 @@
 
 #include "stage_kernel_test_util.h"
 #include "test_types.h"
+#include "test_util.h"
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 #include <qumir/parser/core/lexer.h>
@@ -53,10 +54,6 @@ NQumir::NAst::TExprPtr ParseExpr(const std::string& src) {
         throw std::runtime_error(parsed.error().ToString());
     }
     return *parsed;
-}
-
-bool MaskBit(const TColumn& col, int64_t row) {
-    return ((col.Mask[row / 8] >> (row % 8)) & 1) != 0;
 }
 
 // Every build side a plan gives the join stage: Auto runs it symmetric, Left
@@ -882,12 +879,7 @@ TEST_P(JoinKernelTask, FailsOnAWatermarkOfTheBuildInput) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, JoinKernelTask, testing::Values(
-    EKernelBackend::Llvm,
-#ifdef QUMIR_ENABLE_TPDE
-    EKernelBackend::Tpde,
-#endif
-    EKernelBackend::Vm));
+QDB_INSTANTIATE_BACKEND_TESTS(JoinKernelTask);
 
 TEST_F(JoinMaterialize, GathersFixedAndStringColumnsWithNullPadding) {
     using namespace NQumir::NAst;
@@ -1471,12 +1463,7 @@ constexpr size_t TestProbeHoldBytes = 1 << 20;
 // TKernelTask.
 class RowJoinStage : public NTest::TKernelHeapTest, public testing::WithParamInterface<EKernelBackend> {};
 
-INSTANTIATE_TEST_SUITE_P(Backends, RowJoinStage, testing::Values(
-    EKernelBackend::Llvm,
-#ifdef QUMIR_ENABLE_TPDE
-    EKernelBackend::Tpde,
-#endif
-    EKernelBackend::Vm));
+QDB_INSTANTIATE_BACKEND_TESTS(RowJoinStage);
 
 namespace {
 

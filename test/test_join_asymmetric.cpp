@@ -329,19 +329,6 @@ std::vector<TOut4> ExpectedInner() {
 const auto DefaultTable = NScheduler::TJoinSettings{}.Table;
 constexpr auto SymmetricTable = NScheduler::EJoinTableKind::Symmetric;
 
-// Minimal operator carrying a schema and Stats_, to exercise ChooseJoinBuildSide.
-class TFakeSource : public IOperator {
-public:
-    static constexpr const char* OpId = "fake_source";
-    explicit TFakeSource(std::vector<std::pair<std::string, TTypePtr>> fields) {
-        auto schema = TestTypes().MakeStruct(std::move(fields));
-        Type = TestTypes().MakeFunction(std::vector<TTypePtr>{}, schema);
-    }
-    std::string_view RelName() const override { return OpId; }
-    std::vector<TColumnReference> ColumnReferences() const override { return {}; }
-    const std::string ToString() const override { return "(rel fake_source)"; }
-};
-
 TStatsPtr Rows(uint64_t n) {
     auto s = std::make_shared<TStats>();
     s->RowCount = n;

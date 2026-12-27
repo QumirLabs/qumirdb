@@ -10,28 +10,13 @@
 #include <utility>
 #include <vector>
 
+#include "mock_source.h"
 #include "test_types.h"
 
 namespace {
 
 using namespace NQdb;
 using namespace NQumir::NAst;
-
-// Minimal operator carrying a fixed output schema, used to wire join inputs
-// without depending on real sources.
-class TFakeSource : public IOperator {
-public:
-    static constexpr const char* OpId = "fake_source";
-
-    explicit TFakeSource(std::vector<std::pair<std::string, TTypePtr>> fields) {
-        auto schema = TestTypes().MakeStruct(std::move(fields));
-        Type = TestTypes().MakeFunction(std::vector<TTypePtr>{}, schema);
-    }
-
-    std::string_view RelName() const override { return OpId; }
-    std::vector<TColumnReference> ColumnReferences() const override { return {}; }
-    const std::string ToString() const override { return "(rel fake_source)"; }
-};
 
 TOperatorPtr Source(std::vector<std::pair<std::string, TTypePtr>> fields) {
     return NQumir::MakeIntrusive<TFakeSource>(std::move(fields));

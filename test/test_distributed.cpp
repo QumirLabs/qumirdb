@@ -112,6 +112,18 @@ void Decode(T& message, const std::string& bytes) {
     DeserializeFrom(message, blob);
 }
 
+// Every proper prefix of `bytes` and `bytes` with a trailing byte are refused.
+template<class T>
+void ExpectPrefixesAndTrailingByteRefused(const std::string& bytes) {
+    for (size_t size = 0; size < bytes.size(); ++size) {
+        SCOPED_TRACE(size);
+        T decoded;
+        EXPECT_THROW(Decode(decoded, bytes.substr(0, size)), std::runtime_error);
+    }
+    T decoded;
+    EXPECT_THROW(Decode(decoded, bytes + 'x'), std::runtime_error);
+}
+
 struct TDecodedChunk {
     TDataChunk Message;
 
@@ -264,13 +276,8 @@ TEST(DistributedSerialization, ActorIds) {
 TEST(DistributedSerialization, ActorListRejectsTruncationAndTrailingBytes) {
     TSpawnComputeActorResponse original{{TActorId(2, 123, 4), TActorId(5, 0, 6)}};
     const auto bytes = Encode(original);
-    for (size_t size = 0; size < bytes.size(); ++size) {
-        SCOPED_TRACE(size);
-        TSpawnComputeActorResponse decoded;
-        EXPECT_THROW(Decode(decoded, bytes.substr(0, size)), std::runtime_error);
-    }
+    ExpectPrefixesAndTrailingByteRefused<TSpawnComputeActorResponse>(bytes);
     TSpawnComputeActorResponse decoded;
-    EXPECT_THROW(Decode(decoded, bytes + 'x'), std::runtime_error);
     auto invalid = bytes;
     Replace(invalid, 0, std::numeric_limits<uint32_t>::max());
     EXPECT_THROW(Decode(decoded, invalid), std::runtime_error);
@@ -1129,6 +1136,12 @@ struct TTestCluster : TProbePump {
         resources.Compile = &Compile;
     }
 
+    // A compute actor on `node` over `resources`, attached to the node's runtime first.
+    TActorId SpawnComputeActor(const std::shared_ptr<TRuntimeResources>& resources, TTestNode& node) {
+        Attach(*resources, node);
+        return node.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    }
+
     // Pumps until `count` responses have come.
     void AwaitResponses(size_t count) {
         PumpUntil([&] {
@@ -1429,11 +1442,7 @@ TEST(DistributedSerialization, ComputeErrorRoundTrip) {
     TComputeError decoded;
     Decode(decoded, bytes);
     EXPECT_EQ(decoded.Message, original.Message);
-    for (size_t size = 0; size < bytes.size(); ++size) {
-        SCOPED_TRACE(size);
-        EXPECT_THROW(Decode(decoded, bytes.substr(0, size)), std::runtime_error);
-    }
-    EXPECT_THROW(Decode(decoded, bytes + 'x'), std::runtime_error);
+    ExpectPrefixesAndTrailingByteRefused<TComputeError>(bytes);
 }
 
 TEST(DistributedSerialization, TaskGraphMessageRoundTrip) {
@@ -1463,11 +1472,7 @@ TEST(DistributedSerialization, TaskGraphMessageRoundTrip) {
         EXPECT_EQ(decoded.Endpoints[i].PeerActor, original.Endpoints[i].PeerActor);
         EXPECT_EQ(decoded.Endpoints[i].PeerTaskId, original.Endpoints[i].PeerTaskId);
     }
-    for (size_t size = 0; size < bytes.size(); ++size) {
-        SCOPED_TRACE(size);
-        EXPECT_THROW(Decode(decoded, bytes.substr(0, size)), std::runtime_error);
-    }
-    EXPECT_THROW(Decode(decoded, bytes + 'x'), std::runtime_error);
+    ExpectPrefixesAndTrailingByteRefused<TTaskGraphMessage>(bytes);
     // The kind of the first endpoint follows the spec, the image, the endpoint count and its id.
     auto invalid = bytes;
     invalid[4 + original.Spec.size() + 4 + original.KernelImage.size() + 4 + 8] = 6;
@@ -1501,11 +1506,7 @@ TEST(DistributedSerialization, FilterPartialRoundTrip) {
         EXPECT_EQ(decoded.Partial.ExactSetOverflowed, bloom);
         EXPECT_EQ(decoded.Partial.BuildRows, 1000u);
         EXPECT_EQ(decoded.Partial.Producers, 3u);
-        for (size_t size = 0; size < bytes.size(); ++size) {
-            SCOPED_TRACE(size);
-            EXPECT_THROW(Decode(decoded, bytes.substr(0, size)), std::runtime_error);
-        }
-        EXPECT_THROW(Decode(decoded, bytes + 'x'), std::runtime_error);
+        ExpectPrefixesAndTrailingByteRefused<TFilterPartial>(bytes);
         // The overflow flag follows the task id, the producers and the build rows.
         auto invalid = bytes;
         invalid[8 + 4 + 8] = 2;
@@ -1824,10 +1825,6 @@ TEST(DistributedAllocation, LocalSchedulerAllowsOversubscription) {
 
 namespace {
 
-void CountDestroy(TRowSet* rowSet) {
-    static_cast<std::atomic<int>*>(rowSet->Private)->fetch_add(1, std::memory_order_relaxed);
-}
-
 // One column, like the row layouts of the sink input connections in these tests.
 TRowSet CountedRows(int64_t rows, std::atomic<int>* destroyed) {
     static TColumn column{};
@@ -1996,8 +1993,7 @@ TEST(DistributedAllocation, ComputeActorSendsPeriodicStatus) {
     int statuses = 0;
     std::vector<std::string> errors;
     const auto probe = cluster.Follower.Register(std::make_unique<TOrchestratorProbe>(statuses, errors));
-    cluster.Attach(*resources, cluster.Follower);
-    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
     for (int i = 0; i < 8; ++i) {
         cluster.Pump();
     }
@@ -2058,8 +2054,7 @@ TEST(DistributedAllocation, ComputeActorUsesTheTransportSettings) {
     int chunks = 0;
     int confirms = 0;
     const auto peer = cluster.Follower.Register(std::make_unique<TTransportProbe>(chunks, confirms));
-    cluster.Attach(*resources, cluster.Follower);
-    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
     cluster.Follower.Send<TTaskGraphMessage>(peer, actor, GraphMessage(RelaySpec(), RelayEndpoints(peer, peer)));
     auto pumpUntil = [&](auto done) {
         const auto deadline = NNet::TClock::now() + std::chrono::seconds(5);
@@ -2092,8 +2087,7 @@ TEST(DistributedAllocation, ComputeActorReportsErrorsToTheQueryActor) {
     int statuses = 0;
     std::vector<std::string> errors;
     const auto probe = cluster.Follower.Register(std::make_unique<TOrchestratorProbe>(statuses, errors));
-    cluster.Attach(*resources, cluster.Follower);
-    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
 
     auto bad = RelayEndpoints();
     bad.push_back({.Id = 7, .Kind = ERemoteEndpointKind::Sink});
@@ -2137,8 +2131,7 @@ TEST(DistributedAllocation, ComputeActorRejectsASecondGraph) {
     int statuses = 0;
     std::vector<std::string> errors;
     const auto probe = cluster.Follower.Register(std::make_unique<TOrchestratorProbe>(statuses, errors));
-    cluster.Attach(*resources, cluster.Follower);
-    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
     cluster.Follower.Send<TTaskGraphMessage>(probe, actor, GraphMessage(RelaySpec(), RelayEndpoints()));
     cluster.Pump();
     cluster.Follower.Send<TTaskGraphMessage>(probe, actor, GraphMessage(RelaySpec(), RelayEndpoints()));
@@ -2160,8 +2153,7 @@ TEST(DistributedAllocation, ComputeActorReportsGraphsItCannotBuild) {
     int statuses = 0;
     std::vector<std::string> errors;
     const auto probe = cluster.Follower.Register(std::make_unique<TOrchestratorProbe>(statuses, errors));
-    cluster.Attach(*resources, cluster.Follower);
-    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
 
     auto truncated = GraphMessage(RelaySpec(), RelayEndpoints());
     truncated.Spec.pop_back();
@@ -3724,8 +3716,7 @@ TEST(DistributedScheduler, ComputeActorReportsKernelImagesItCannotLoad) {
     std::map<std::string, int> statuses;
     std::vector<std::string> errors;
     const auto query = cluster.Follower.Register(std::make_unique<TReportProbe>(statuses, errors));
-    cluster.Attach(*resources, cluster.Follower);
-    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
     // The last image has no kernels for the filter.
     for (const auto& image : {truncated, SerializeKernelImage(unknownEntry), SerializeKernelImage({})}) {
         const auto before = errors.size();
@@ -3784,8 +3775,7 @@ TEST(DistributedScheduler, ComputeActorReportsAFailedSendAndReleasesTheRowSet) {
         std::vector<std::string> errors;
         const auto query = cluster.Follower.Register(std::make_unique<TReportProbe>(statuses, errors));
         const auto peer = cluster.Leader.Register(std::make_unique<TBlackHole>());
-        cluster.Attach(*resources, cluster.Follower);
-        const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+        const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
         cluster.Follower.Send<TTaskGraphMessage>(query, actor, GraphMessage(
             RelaySpec(std::vector(c.Layouts, TValueLayout{.Width = 8})), RelayEndpoints(peer, peer)));
         cluster.Follower.Send<TDataChunk>(query, actor,
@@ -3816,8 +3806,7 @@ TEST(DistributedScheduler, RemoteSinkReleasesItsOutboxOnTeardown) {
         std::vector<std::string> errors;
         const auto query = cluster.Follower.Register(std::make_unique<TReportProbe>(statuses, errors));
         const auto peer = cluster.Follower.Register(std::make_unique<TBlackHole>());
-        cluster.Attach(*resources, cluster.Follower);
-        const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+        const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
         cluster.Follower.Send<TTaskGraphMessage>(query, actor, GraphMessage(RelaySpec(), RelayEndpoints(peer, peer)));
         for (uint64_t seq = 1; seq <= produced; ++seq) {
             cluster.Follower.Send<TDataChunk>(query, actor, TDataChunk(2, seq, {CountedRows(1 << 20, &destroyed)}));
@@ -3883,8 +3872,7 @@ TEST(DistributedScheduler, SelectedRowsCrossNodesCompacted) {
         received.insert(received.end(), data, data + rowSet.RowCount);
     }, finished));
     const auto peer = cluster.Follower.Register(std::make_unique<TBlackHole>());
-    cluster.Attach(*resources, cluster.Follower);
-    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
     cluster.Follower.Send<TTaskGraphMessage>(query, actor, GraphMessage(RelaySpec(), RelayEndpoints(result, peer)));
     cluster.Follower.Send<TDataChunk>(query, actor,
         TDataChunk(2, 1, {SelectedInts({10, 20, 30, 40}, {1, 0, 1, 0}, &senderIntact)}));
@@ -4209,8 +4197,7 @@ TEST(DistributedScheduler, RemoteSinkHandsItsRowsToAPeerOnItsNode) {
         }
     }, finished));
     const auto peer = cluster.Follower.Register(std::make_unique<TBlackHole>());
-    cluster.Attach(*resources, cluster.Follower);
-    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
     cluster.Follower.Send<TTaskGraphMessage>(query, actor, GraphMessage(RelaySpec(), RelayEndpoints(result, peer)));
     cluster.Follower.Send<TDataChunk>(query, actor,
         TDataChunk(2, 1, {SelectedInts({10, 20, 30, 40}, {1, 0, 1, 0}, &senderIntact)}));
@@ -4270,8 +4257,7 @@ TEST(DistributedScheduler, RemoteSinkReleasesEachDeliveredChunkOnce) {
             rows += rowSet.RowCount;
         }, finished));
         const auto peer = cluster.Follower.Register(std::make_unique<TBlackHole>());
-        cluster.Attach(*resources, cluster.Follower);
-        const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+        const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
         cluster.Follower.Send<TTaskGraphMessage>(query, actor, GraphMessage(RelaySpec(), RelayEndpoints(result, peer)));
         for (uint64_t seq = 1; seq <= 3; ++seq) {
             cluster.Follower.Send<TDataChunk>(query, actor, TDataChunk(2, seq, {CountedRows(seq, &destroyed)}));
@@ -4309,8 +4295,7 @@ TEST(DistributedScheduler, RemoteSinkChunkToAStoppedActorIsReleased) {
     });
     ASSERT_EQ(cluster.Follower.ActorsSize(), alive - 1) << "the peer did not stop";
     const auto confirms = cluster.Follower.Register(std::make_unique<TBlackHole>());
-    cluster.Attach(*resources, cluster.Follower);
-    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
     cluster.Follower.Send<TTaskGraphMessage>(query, actor, GraphMessage(RelaySpec(), RelayEndpoints(dead, confirms)));
     cluster.Follower.Send<TDataChunk>(query, actor,
         TDataChunk(2, 1, {SelectedInts({10, 20, 30, 40}, {1, 0, 1, 0}, &intact)}));
@@ -4347,8 +4332,7 @@ TEST(DistributedScheduler, ComputeActorKeepsWhatArrivesBeforeItsGraph) {
         received.push_back("w" + std::to_string(watermark.Time));
     }));
     const auto peer = cluster.Follower.Register(std::make_unique<TBlackHole>());
-    cluster.Attach(*resources, cluster.Follower);
-    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
     cluster.Follower.Send<TDataChunk>(peer, actor,
         TDataChunk(2, 1, {SelectedInts({10, 20, 30, 40}, {1, 0, 1, 0}, &senderIntact)}));
     cluster.Follower.Send<TWatermarkMessage>(peer, actor, TWatermarkMessage{.DstTaskId = 2, .Seq = 2, .Time = 15});
@@ -4386,8 +4370,7 @@ TEST(DistributedScheduler, ComputeActorReportsAWatermarkOutOfOrder) {
     const auto result = cluster.Follower.Register(std::make_unique<TResultProbe>(1, [](const TRowSet&) {
     }, finished));
     const auto peer = cluster.Follower.Register(std::make_unique<TBlackHole>());
-    cluster.Attach(*resources, cluster.Follower);
-    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
     cluster.Follower.Send<TTaskGraphMessage>(query, actor, GraphMessage(RelaySpec(), RelayEndpoints(result, peer)));
     cluster.Follower.Send<TWatermarkMessage>(peer, actor, TWatermarkMessage{.DstTaskId = 2, .Seq = 2, .Time = 15});
     cluster.PumpUntil([&] {
@@ -4411,8 +4394,7 @@ TEST(DistributedScheduler, ResultSinkFailsOnAWatermarkItsQueryActorWouldNeverCon
     std::vector<std::string> errors;
     const auto query = cluster.Follower.Register(std::make_unique<TReportProbe>(statuses, errors));
     const auto peer = cluster.Follower.Register(std::make_unique<TBlackHole>());
-    cluster.Attach(*resources, cluster.Follower);
-    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
     cluster.Follower.Send<TTaskGraphMessage>(query, actor, GraphMessage(RelaySpec(), RelayEndpoints(query, peer)));
     cluster.Follower.Send<TWatermarkMessage>(peer, actor, TWatermarkMessage{.DstTaskId = 2, .Seq = 1, .Time = 15});
     cluster.PumpUntil([&] {
@@ -4582,8 +4564,7 @@ TEST(DistributedScheduler, WatermarksCrossNodesThroughAShuffleToAGather) {
     }));
     auto sinks = std::make_shared<TSenderSinks>();
     const auto driver = cluster.Follower.Register(std::make_unique<TSinkDriver>(sinks));
-    cluster.Attach(*resources, cluster.Leader);
-    const auto actor = cluster.Leader.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    const auto actor = cluster.SpawnComputeActor(resources, cluster.Leader);
     std::vector<TRemoteEndpoint> endpoints{{.Id = 1, .Kind = ERemoteEndpointKind::Sink, .PeerActor = result,
         .PeerTaskId = 2}};
     for (uint64_t id = 2; id <= 4; ++id) {
@@ -4722,8 +4703,7 @@ TEST(DistributedScheduler, ComputeActorReleasesWhatItKeptForAGraphThatFailedToSt
     const auto query = cluster.Follower.Register(std::make_unique<TReportProbe>(statuses, errors));
     const auto peer = cluster.Follower.Register(std::make_unique<TBlackHole>());
     auto resources = std::make_shared<TRuntimeResources>();
-    cluster.Attach(*resources, cluster.Follower);
-    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
     cluster.Follower.Send<TDataChunk>(peer, actor, TDataChunk(2, 1, {CountedRows(3, &destroyed)}));
     cluster.Pump();
     // The relay's source has no endpoint, so the graph cannot start.
@@ -4774,8 +4754,7 @@ TEST(DistributedScheduler, ComputeActorRunsAFragmentWithTwoRemoteSinks) {
         }, finished[i]));
         endpoints.push_back({.Id = sinkId, .Kind = ERemoteEndpointKind::Sink, .PeerActor = result});
     }
-    cluster.Attach(*resources, cluster.Follower);
-    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
     cluster.Follower.Send<TTaskGraphMessage>(query, actor, GraphMessage(spec, endpoints));
     cluster.Follower.Send<TDataChunk>(query, actor,
         TDataChunk(2, 1, {SelectedInts({10, 20, 30, 40}, {1, 0, 1, 0}, &senderIntact)}));
@@ -4832,8 +4811,7 @@ TEST(DistributedScheduler, ComputeActorFinishesARootWhileAnotherWaitsOnItsSource
         endpoints.push_back({.Id = sinkId + 1, .Kind = ERemoteEndpointKind::Source, .PeerActor = peer});
         endpoints.push_back({.Id = sinkId, .Kind = ERemoteEndpointKind::Sink, .PeerActor = result});
     }
-    cluster.Attach(*resources, cluster.Follower);
-    const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+    const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
     cluster.Follower.Send<TTaskGraphMessage>(query, actor, GraphMessage(spec, endpoints));
     auto deliver = [&](size_t relay, std::vector<int64_t> values) {
         const uint64_t source = 2 + 2 * relay;
@@ -5747,8 +5725,7 @@ TEST(DistributedScheduler, CleanerTakesAGraphStoppedWhileItRuns) {
         std::vector<std::string> errors;
         const auto query = cluster.Follower.Register(std::make_unique<TReportProbe>(statuses, errors));
         const auto peer = cluster.Follower.Register(std::make_unique<TBlackHole>());
-        cluster.Attach(*resources, cluster.Follower);
-        const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
+        const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
         cluster.Follower.Send<TTaskGraphMessage>(query, actor, GraphMessage(RelaySpec(), RelayEndpoints(peer, peer)));
         for (uint64_t seq = 1; seq <= produced; ++seq) {
             cluster.Follower.Send<TDataChunk>(query, actor, TDataChunk(2, seq, {CountedRows(1 << 20, &destroyed)}));

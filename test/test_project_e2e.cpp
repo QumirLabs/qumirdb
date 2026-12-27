@@ -201,52 +201,58 @@ std::vector<std::vector<int64_t>> RunStep(EPipelineStepKind kind, const TPlanned
 } // namespace
 
 TEST(ProjectE2E, FilterRebuildsFromPlanDataAndSlot) {
-    TTwoColumns data;
-    NQdb::TMockSource src({"x", "y"});
-    // Only y is output, so the plan keeps a column subset.
-    auto root = ParseRel("(rel project (rel filter (rel source \"L\") (> x (: 2 i64))) (y y))", src);
-    auto project = TMaybeOp<TProjectOperator>(root);
-    ASSERT_TRUE(project);
-    auto filter = TMaybeOp<TFilterOperator>(project.Cast()->Input());
-    ASSERT_TRUE(filter);
+    struct TCase {
+        const char* Sql;
+        bool KeptInputColumns;
+        std::vector<std::vector<int64_t>> Rows;
+    };
+    const std::vector<TCase> cases = {
+        // Only y is output, so the plan keeps a column subset.
+        {"(rel project (rel filter (rel source \"L\") (> x (: 2 i64))) (y y))", true, {{20}, {30}}},
+        {"(rel filter (rel source \"L\") (> x (: 2 i64)))", false, {{3, 20}, {5, 30}}},
+    };
+    for (const auto& testCase : cases) {
+        SCOPED_TRACE(testCase.Sql);
+        TTwoColumns data;
+        NQdb::TMockSource src({"x", "y"});
+        auto root = ParseRel(testCase.Sql, src);
+        if (auto project = TMaybeOp<TProjectOperator>(root)) {
+            root = project.Cast()->Input();
+        }
+        auto filter = TMaybeOp<TFilterOperator>(root);
+        ASSERT_TRUE(filter);
 
-    auto planned = PlanFilterStage(
-        TestTypes(), *filter.Cast(), RowType(filter.Cast()->Input()), TestAnnotation(), nullptr);
-    EXPECT_TRUE(planned.Plan.KeptInputColumns);
+        auto planned = PlanFilterStage(
+            TestTypes(), *filter.Cast(), RowType(filter.Cast()->Input()), TestAnnotation(), nullptr);
+        EXPECT_EQ(static_cast<bool>(planned.Plan.KeptInputColumns), testCase.KeptInputColumns);
 
-    EXPECT_EQ(RunStep(EPipelineStepKind::Filter, planned, data.Batch()),
-        (std::vector<std::vector<int64_t>>{{20}, {30}}));
+        EXPECT_EQ(RunStep(EPipelineStepKind::Filter, planned, data.Batch()), testCase.Rows);
+    }
 }
 
 TEST(ProjectE2E, ProjectRebuildsFromPlanDataAndSlot) {
-    TTwoColumns data;
-    NQdb::TMockSource src({"x", "y"});
-    auto root = ParseRel("(rel project (rel source \"L\") (y y) (c (+ x y)))", src);
-    auto project = TMaybeOp<TProjectOperator>(root);
-    ASSERT_TRUE(project);
+    struct TCase {
+        const char* Sql;
+        std::vector<std::vector<int64_t>> Rows;
+    };
+    const std::vector<TCase> cases = {
+        {"(rel project (rel source \"L\") (y y) (c (+ x y)))", {{10, 11}, {20, 23}, {30, 35}, {40, 42}}},
+        {"(rel project (rel source \"L\") (y y) (x x))", {{10, 1}, {20, 3}, {30, 5}, {40, 2}}},
+    };
+    for (const auto& testCase : cases) {
+        SCOPED_TRACE(testCase.Sql);
+        TTwoColumns data;
+        NQdb::TMockSource src({"x", "y"});
+        auto root = ParseRel(testCase.Sql, src);
+        auto project = TMaybeOp<TProjectOperator>(root);
+        ASSERT_TRUE(project);
 
-    auto planned = PlanProjectStage(
-        TestTypes(), *project.Cast(), RowType(project.Cast()->Input()), TestAnnotation(), nullptr, false);
-    EXPECT_EQ(planned.Plan.Columns.size(), 2u);
+        auto planned = PlanProjectStage(
+            TestTypes(), *project.Cast(), RowType(project.Cast()->Input()), TestAnnotation(), nullptr, false);
+        EXPECT_EQ(planned.Plan.Columns.size(), 2u);
 
-    EXPECT_EQ(RunStep(EPipelineStepKind::Project, planned, data.Batch()),
-        (std::vector<std::vector<int64_t>>{
-        {10, 11}, {20, 23}, {30, 35}, {40, 42}}));
-}
-
-TEST(ProjectE2E, FilterKeepAllRebuildsFromPlanDataAndSlot) {
-    TTwoColumns data;
-    NQdb::TMockSource src({"x", "y"});
-    auto root = ParseRel("(rel filter (rel source \"L\") (> x (: 2 i64)))", src);
-    auto filter = TMaybeOp<TFilterOperator>(root);
-    ASSERT_TRUE(filter);
-
-    auto planned = PlanFilterStage(
-        TestTypes(), *filter.Cast(), RowType(filter.Cast()->Input()), TestAnnotation(), nullptr);
-    EXPECT_FALSE(planned.Plan.KeptInputColumns);
-
-    EXPECT_EQ(RunStep(EPipelineStepKind::Filter, planned, data.Batch()),
-        (std::vector<std::vector<int64_t>>{{3, 20}, {5, 30}}));
+        EXPECT_EQ(RunStep(EPipelineStepKind::Project, planned, data.Batch()), testCase.Rows);
+    }
 }
 
 // A decode copies the entries of the rows the batch selects: the others become empty
@@ -288,20 +294,6 @@ TEST(ProjectE2E, DictDecodeCopiesOnlyTheSelectedRows) {
     const auto* kept = reinterpret_cast<const int64_t*>(batch.Columns[1].Data);
     EXPECT_EQ((std::vector<int64_t>{kept, kept + 2}), (std::vector<int64_t>{8, 9}));
     Release(&batch);
-}
-
-TEST(ProjectE2E, ProjectWithoutComputedColumnsRebuildsFromPlanData) {
-    TTwoColumns data;
-    NQdb::TMockSource src({"x", "y"});
-    auto root = ParseRel("(rel project (rel source \"L\") (y y) (x x))", src);
-    auto project = TMaybeOp<TProjectOperator>(root);
-    ASSERT_TRUE(project);
-
-    auto planned = PlanProjectStage(
-        TestTypes(), *project.Cast(), RowType(project.Cast()->Input()), TestAnnotation(), nullptr, false);
-
-    EXPECT_EQ(RunStep(EPipelineStepKind::Project, planned, data.Batch()),
-        (std::vector<std::vector<int64_t>>{{10, 1}, {20, 3}, {30, 5}, {40, 2}}));
 }
 
 TEST(ProjectE2E, IdentPlusComputed) {
