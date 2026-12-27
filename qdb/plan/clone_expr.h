@@ -2,6 +2,7 @@
 
 #include <qumir/parser/ast.h>
 
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -31,5 +32,14 @@ private:
     std::unordered_map<const NQumir::NAst::TExpr*,
         std::pair<NQumir::NAst::TExprPtr, NQumir::NAst::TExprPtr>> Results_;
 };
+
+// What RemapIdents puts in place of a column: another column name, or a clone of Expr.
+struct TRemapTarget {
+    std::string Name;
+    NQumir::NAst::TExprPtr Expr;
+};
+
+// Replaces every identifier of `expr` that `renameFromTo` names, in place.
+void RemapIdents(NQumir::NAst::TExprPtr& expr, const std::unordered_map<std::string, TRemapTarget>& renameFromTo);
 
 } // namespace NQdb
