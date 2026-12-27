@@ -245,6 +245,12 @@ public:
         return TakeOutputs();
     }
 
+    // The late rows the kernel dropped (TKernelTask::LateRows).
+    uint64_t LateRows() const
+    {
+        return Task_.LateRows();
+    }
+
     // What the kernel holds in the task's heap, its outputs not included.
     size_t HeapBytes()
     {

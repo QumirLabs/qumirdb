@@ -50,6 +50,7 @@ public:
     const std::string& Path() const override;
     std::unique_ptr<IRowLookupSource> MakeLookupSource() const override;
     bool IsStream() const override;
+    TLateness Lateness() const override;
     // Asks the brokers for the partition count through the reader.
     void Prepare(std::function<void(std::expected<void, NQumir::TError>)> done) const override;
     // One per partition, with unknown rows; the count is the one Prepare got.

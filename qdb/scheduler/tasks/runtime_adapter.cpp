@@ -1130,7 +1130,7 @@ ETaskResult TKernelTask::Execute() {
         }
         TRowSet output = {};
         {
-            TKeptInputsScope kept(Kept_);
+            TKernelTaskScope kept(Kept_, LateRows_);
             Kept_.Lend(lent.get());
             if (!State_) {
                 // Lowering still registers regexes while tasks exist: take the array only now.
@@ -1187,11 +1187,15 @@ ETaskResult TKernelTask::Execute() {
     return ETaskResult::FINISHED;
 }
 
+uint64_t TKernelTask::LateRows() const {
+    return LateRows_.load(std::memory_order_relaxed);
+}
+
 void TKernelTask::Flush(int64_t port, TWatermark watermark) {
     TRowSet output = {};
     int64_t answer = KernelFlushHeld;
     {
-        TKeptInputsScope kept(Kept_);
+        TKernelTaskScope kept(Kept_, LateRows_);
         Kept_.Lend(nullptr);
         try {
             answer = Code_->Slot->Call<TKernelFlushFn>(2, State_, port, watermark.Time, &output);

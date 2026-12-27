@@ -1299,7 +1299,8 @@ TEST_F(KafkaQuery, ASilentPartitionHoldsTheHopWindows) {
 
 // With `idle_timeout`, partitions 1 and 2, read to their end and without a message for that long,
 // are idle and hold the windows of partition 0 no longer; with every partition idle, W stays. A row
-// of a window that closed while its partition was idle fails the query.
+// of a window that closed while its partition was idle fails the query: with lateness 0, late is
+// fail unless set.
 TEST_F(KafkaQuery, IdlePartitionsHoldNoHopWindows) {
     ASSERT_TRUE(Node.Run("SELECT ts FROM events"));
     Node.AddKafkaTable("stream", Kafka.Brokers(), "events", "idle_timeout = 100");
@@ -1323,9 +1324,36 @@ TEST_F(KafkaQuery, IdlePartitionsHoldNoHopWindows) {
     const auto answer = sent.second.get();
     ASSERT_FALSE(answer.Response);
     EXPECT_NE(std::string(answer.Response.error().what()).find(
-        "windowed aggregate: a row of a closed window: a partition that was idle came back below the watermark"),
-        std::string::npos) << answer.Response.error().what();
+        "windowed aggregate: a row of a closed window: a partition that was idle came back below the watermark; "
+        "late = fail of its table fails the query on a late row"), std::string::npos)
+        << answer.Response.error().what();
     Node.AwaitGraphs();
+}
+
+// With late = drop the row of the closed window is dropped, and the windows close on: once partition
+// 2 is idle again, partition 0's 30 closes window 16, which holds only the rows of time 19.
+TEST_F(KafkaQuery, IdlePartitionsDropTheirLateRowsWithLateDrop) {
+    ASSERT_TRUE(Node.Run("SELECT ts FROM events"));
+    Node.AddKafkaTable("stream", Kafka.Brokers(), "events", "idle_timeout = 100\nlate = drop");
+    const auto text = std::make_shared<TAnswerText>();
+    auto sent = Node.Send("SELECT window_start, count(*) FROM HOP(stream, ts, 4, 4) GROUP BY window_start", text);
+    std::vector<std::string> expected = {"0,4", "4,4", "8,4", "12,4"};
+    int64_t nineteens = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (RowsSoFar(*text) != Sorted(expected) && std::chrono::steady_clock::now() < deadline) {
+        Kafka.Produce("events", 0, Value(std::vector{MakeRow(19)}));
+        Kafka.Flush();
+        ++nineteens;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_EQ(RowsSoFar(*text), Sorted(expected));
+    Kafka.Produce("events", 2, Value(std::vector{MakeRow(5)}));
+    Kafka.Produce("events", 0, Value(std::vector{MakeRow(30)}));
+    Kafka.Flush();
+    expected.push_back(std::format("16,{}", nineteens));
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    EXPECT_TRUE(NoMoreRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    ASSERT_NO_FATAL_FAILURE(CancelTailing(Node, sent));
 }
 
 // Each row that raises the least time over the partitions closes the windows before its own.
@@ -1761,10 +1789,11 @@ struct TClosedWindows {
 };
 
 // Two partitions with times in column ts, each read by its lane of a gather, through HOP (tumbling
-// windows of 10) and the windowed aggregate of count(*) and sum(ts) by the window start.
+// windows of 10) and the windowed aggregate of count(*) and sum(ts) by the window start, which
+// drops or fails on a late row by `late`.
 class TPartitionWindows {
 public:
-    TPartitionWindows() {
+    explicit TPartitionWindows(ELateRows late = ELateRows::Fail) {
         using namespace NQdb::NScheduler;
         auto& types = TestTypes();
         const auto& rowType = *types.MakeStruct({{"ts", types.MakeInteger()}});
@@ -1783,7 +1812,7 @@ public:
         auto aggregateCode = std::make_shared<TKernelCode>(TKernelCode{
             .Slot = kernel.Slot,
             .Words = NTest::AggregateWords(kernel, {}, FallbackPipelineWindowRows,
-                TAggregateWindow{.Column = 1, .Width = 8}),
+                TAggregateWindow{.Column = 1, .Width = 8, .Late = late}),
         });
         auto sinkCode = std::make_shared<TSinkCode>([](void* raw, const TRowSet& rows) {
             auto& windows = *static_cast<TClosedWindows*>(raw);
@@ -1818,6 +1847,7 @@ public:
             TInputPort{.Connection = &gather}, TOutputPort{.Connection = &hopToAggregate}));
         auto& aggregate = Graph_.AddOwnedNode(std::make_unique<TKernelTask>(aggregateCode,
             std::vector{TInputPort{.Connection = &hopToAggregate}}, TOutputPort{.Connection = &aggregateToSink}));
+        Aggregate_ = static_cast<const TKernelTask*>(aggregate.Task);
         auto& sink = Graph_.AddOwnedNode(std::make_unique<TSinkTask>(
             sinkCode, Closed_, TInputPort{.Connection = &aggregateToSink}));
         for (size_t p = 0; p < 2; ++p) {
@@ -1866,12 +1896,17 @@ public:
         return Scheduler_->Run();
     }
 
+    uint64_t LateRows() const {
+        return Aggregate_->LateRows();
+    }
+
 private:
     TKernelCompiler Compiler_{{.Types = SharedTestTypes(), .Annotation = TestAnnotation()}};
     std::shared_ptr<TClosedWindows> Closed_ = std::make_shared<TClosedWindows>();
     std::array<std::shared_ptr<TKafkaInbox>, 2> Inboxes_;
     std::array<std::function<void()>, 2> Wakes_;
     NScheduler::TTaskGraph Graph_;
+    const NScheduler::TKernelTask* Aggregate_ = nullptr;
     std::unique_ptr<NScheduler::TThreadedScheduler> Scheduler_;
     std::unique_ptr<NScheduler::TSchedulerChannel> Channel_;
 };
@@ -1916,7 +1951,7 @@ TEST(KafkaEventTime, PartitionLanesCloseWindowsAtTheirMinimum) {
 
 // An idle partition leaves the minimum: the other closes windows alone, and with both idle W
 // stays. A partition back with rows holds the minimum at its own W again; a row of a window that
-// closed while its partition was idle fails the query.
+// closed while its partition was idle fails the query with late = fail.
 TEST(KafkaEventTime, AnIdlePartitionLeavesTheMinimum) {
     TPartitionWindows windows;
     std::vector<TWindows> seen;
@@ -1946,8 +1981,8 @@ TEST(KafkaEventTime, AnIdlePartitionLeavesTheMinimum) {
     driver.join();
     ASSERT_FALSE(run);
     EXPECT_NE(std::string(run.error().what()).find(
-        "windowed aggregate: a row of a closed window: a partition that was idle came back below the watermark"),
-        std::string::npos) << run.error().what();
+        "windowed aggregate: a row of a closed window: a partition that was idle came back below the watermark; "
+        "late = fail of its table fails the query on a late row"), std::string::npos) << run.error().what();
     const TWindows closed = {{0, 2, 5}, {10, 2, 27}, {20, 1, 23}, {30, 1, 31}};
     ASSERT_EQ(seen.size(), 6u);
     EXPECT_EQ(seen[0], TWindows{});
@@ -1956,4 +1991,38 @@ TEST(KafkaEventTime, AnIdlePartitionLeavesTheMinimum) {
     EXPECT_EQ(seen[3], TWindows(closed.begin(), closed.begin() + 3));
     EXPECT_EQ(seen[4], seen[3]);
     EXPECT_EQ(seen[5], closed);
+}
+
+// With late = drop the rows of the closed window are dropped and counted, and the query goes on:
+// the other row of the batch is in an open window, and the end emits it.
+TEST(KafkaEventTime, AnIdlePartitionBackBelowTheWatermarkLosesItsLateRows) {
+    TPartitionWindows windows(ELateRows::Drop);
+    std::vector<TWindows> seen;
+    std::thread driver([&] {
+        // The steps of AnIdlePartitionLeavesTheMinimum up to the late rows.
+        windows.Push(0, 0, {1, 4, 12});
+        windows.Push(0, 1, {15, 23});
+        windows.Inbox(1).MarkIdle(0);
+        seen.push_back(windows.Settle(2));
+        windows.Inbox(0).MarkIdle(2);
+        windows.Push(1, 0, {31});
+        seen.push_back(windows.Settle(3));
+        windows.Push(0, 2, {45});
+        windows.Inbox(1).MarkIdle(1);
+        seen.push_back(windows.Settle(4));
+        // 35 and 38 are of window 30, which 45 closed; 47 is of window 40, which 45 holds open.
+        windows.Push(1, 1, {35, 38, 47});
+        windows.Inbox(0).Finish();
+        windows.Inbox(1).Finish();
+    });
+    const auto run = windows.Run();
+    driver.join();
+    ASSERT_TRUE(Succeeded(run));
+    const TWindows closed = {{0, 2, 5}, {10, 2, 27}, {20, 1, 23}, {30, 1, 31}};
+    ASSERT_EQ(seen.size(), 3u);
+    EXPECT_EQ(seen[0], TWindows(closed.begin(), closed.begin() + 2));
+    EXPECT_EQ(seen[1], TWindows(closed.begin(), closed.begin() + 3));
+    EXPECT_EQ(seen[2], closed);
+    EXPECT_EQ(windows.Closed(), (TWindows{{0, 2, 5}, {10, 2, 27}, {20, 1, 23}, {30, 1, 31}, {40, 2, 92}}));
+    EXPECT_EQ(windows.LateRows(), 2u);
 }

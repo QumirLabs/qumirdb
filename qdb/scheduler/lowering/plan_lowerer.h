@@ -146,7 +146,8 @@ std::expected<void, NQumir::TError> RunPlanIntoSink(
     TWorkerPool& workers,
     std::ostream* diagnostics);
 
-// The late rows the event-time scans of `lowered` dropped (ISource::LateRows), as of now.
+// The late rows the event-time scans (ISource::LateRows) and the windowed aggregates
+// (TKernelTask::LateRows) of `lowered` dropped, as of now.
 uint64_t LateRows(const TLoweredPlan& lowered);
 
 } // namespace NScheduler

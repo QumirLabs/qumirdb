@@ -77,9 +77,12 @@ TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableRes
         built.Graph = NScheduler::MaterializeGraph(spec, nullptr, std::move(slots), nullptr, tableResolver);
         // Node i is the task of spec node i.
         for (size_t i = 0; i < spec.Nodes.size(); ++i) {
+            auto& node = *built.Graph->Nodes()[i];
             if (const auto* scan = std::get_if<NScheduler::TParquetScanNode>(&spec.Nodes[i].Body)) {
-                auto& node = *built.Graph->Nodes()[i];
                 built.Scans.push_back({.Node = &node, .Task = &NScheduler::ScanTask(*scan, node)});
+            }
+            if (const auto* aggregate = NScheduler::WindowedAggregateTask(spec.Nodes[i], node)) {
+                built.WindowedAggregates.push_back(aggregate);
             }
         }
         if (auto sealed = built.Graph->Seal(); sealed) {
@@ -372,6 +375,7 @@ struct TComputeActor : public IBehaviorActor {
                 }
             }
         }
+        WindowedAggregates = built.WindowedAggregates;
         // Every scan gets the wake; a source that never waits ignores it.
         Scans = built.Scans;
         for (size_t scan = 0; scan < Scans.size(); ++scan) {
@@ -456,12 +460,16 @@ struct TComputeActor : public IBehaviorActor {
         Scheduler->Schedule(node);
     }
 
-    // The late rows of its scans and of the finishes it got that no finish of its own has carried yet.
-    // A sink finishes after the scans and remote sources it reads, so the last one carries the rest.
+    // The late rows of its scans, of its windowed aggregates and of the finishes it got that no finish
+    // of its own has carried yet. A sink finishes after the tasks and remote sources it reads, so the
+    // last one carries the rest.
     uint64_t TakeLateRows() {
         uint64_t total = LateRowsGot;
         for (const auto& scan : Scans) {
             total += scan.Task->LateRows();
+        }
+        for (const auto* aggregate : WindowedAggregates) {
+            total += aggregate->LateRows();
         }
         return total - std::exchange(LateRowsSent, total);
     }
@@ -578,6 +586,7 @@ struct TComputeActor : public IBehaviorActor {
     std::unique_ptr<NScheduler::TTaskGraph> OwnedGraph;
     NScheduler::TSealedTaskGraph Graph;
     std::vector<TGraphBuilt::TScan> Scans;
+    std::vector<const NScheduler::TKernelTask*> WindowedAggregates;
     std::unique_ptr<NScheduler::TSchedulerChannel> SchedulerChannel;
     std::unique_ptr<NScheduler::TThreadedScheduler> Scheduler;
     TStates<NScheduler::TRemoteSourceState> SourceStates;

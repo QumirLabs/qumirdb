@@ -292,18 +292,21 @@ TTaskExecutionGuard::~TTaskExecutionGuard() {
     CurrentContext = Previous_;
 }
 
-TKeptInputsScope::TKeptInputsScope(TKeptInputs& inputs) noexcept
+TKernelTaskScope::TKernelTaskScope(TKeptInputs& inputs, std::atomic<uint64_t>& lateRows) noexcept
     : Previous_(CurrentContext)
 {
     if (!CurrentContext) {
         CurrentContext = &Context_;
     }
     PreviousInputs_ = CurrentContext->KeptInputs;
+    PreviousLateRows_ = CurrentContext->LateRows;
     CurrentContext->KeptInputs = &inputs;
+    CurrentContext->LateRows = &lateRows;
 }
 
-TKeptInputsScope::~TKeptInputsScope() {
+TKernelTaskScope::~TKernelTaskScope() {
     CurrentContext->KeptInputs = PreviousInputs_;
+    CurrentContext->LateRows = PreviousLateRows_;
     CurrentContext = Previous_;
 }
 

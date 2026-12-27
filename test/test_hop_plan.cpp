@@ -3,6 +3,7 @@
 #include "sql_plan.h"
 
 #include <qdb/exec/planner_helpers.h>
+#include <qdb/io/synthetic/table.h>
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/hop.h>
@@ -541,6 +542,37 @@ TEST(StreamPlan, WindowedAggregateTakesTheEventTime) {
             }
         }
         EXPECT_GT(sinks, 0u) << sql;
+    }
+}
+
+// The windowed aggregate takes `late` from the stream that HOP's time traces to, the one rule for
+// every late row of the table: unset, fail with lateness 0 and drop above it.
+TEST(StreamPlan, WindowedAggregateTakesTheLateOfItsStream) {
+    const std::string sql = "SELECT window_start, count(*) FROM "
+        "HOP((SELECT ts AS time FROM s), time, INTERVAL '1' SECOND, INTERVAL '1' SECOND) GROUP BY window_start";
+    for (const auto& [keys, late] : std::vector<std::pair<std::string, ELateRows>>{
+             {"", ELateRows::Fail},
+             {"lateness = 5\n", ELateRows::Drop},
+             {"late = drop\n", ELateRows::Drop},
+             {"lateness = 5\nlate = fail\n", ELateRows::Fail},
+         }) {
+        const auto table = TSyntheticTable::Load(
+            "[synthetic]\nrows = 10\nrate = 10\ntime = ts\ncolumns = k i64 0 9\n" + keys, "s").value();
+        auto plan = BuildSqlPlan(sql, [&](NQumir::NAst::TTypeFactory& types, std::string_view)
+            -> std::expected<TOperatorPtr, NQumir::TError>
+        {
+            return NQumir::MakeIntrusive<TSourceOperator>(types, table, "s");
+        });
+        ApplyPlanPasses(TestTypes(), plan, {.Annotation = TestAnnotation()});
+        size_t sinks = 0;
+        for (const auto& node : LoweredNodes<NScheduler::TPipelineNode>(plan, NScheduler::EJoinTableKind::Row)) {
+            if (const auto& sink = node.Plan.Sink) {
+                ++sinks;
+                ASSERT_TRUE(sink->Window) << keys;
+                EXPECT_EQ(sink->Window->Late, late) << keys;
+            }
+        }
+        EXPECT_GT(sinks, 0u) << keys;
     }
 }
 

@@ -16,7 +16,8 @@ class TConfig;
 class TConfigSchema;
 } // namespace NUtils
 
-// What the scan of a stream does with a late row (wiki Stream-correctness-plan, stage 1).
+// What a late row of a stream does, at its scan and at a windowed aggregate over it (wiki
+// Stream-correctness-plan, stages 1 and 3).
 enum class ELateRows {
     Drop,
     Fail,

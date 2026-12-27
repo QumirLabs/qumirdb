@@ -699,6 +699,20 @@ TSourceTask& ScanTask(const TParquetScanNode& node, TTaskNode& task)
     return node.Pipeline ? *static_cast<TKernelTask*>(task.Task)->Scan() : *static_cast<TSourceTask*>(task.Task);
 }
 
+const TKernelTask* WindowedAggregateTask(const TNodeSpec& node, const TTaskNode& task)
+{
+    const TPipelinePlan* plan = nullptr;
+    if (const auto* pipeline = std::get_if<TPipelineNode>(&node.Body)) {
+        plan = &pipeline->Plan;
+    } else if (const auto* scan = std::get_if<TParquetScanNode>(&node.Body); scan && scan->Pipeline) {
+        plan = &scan->Pipeline->Plan;
+    }
+    if (!plan || !plan->Sink || !plan->Sink->Window) {
+        return nullptr;
+    }
+    return static_cast<const TKernelTask*>(task.Task);
+}
+
 void BindScanProbe(
     const TParquetScanNode& node, size_t index, TTaskNode& task, const TNodeTaskContext& context)
 {

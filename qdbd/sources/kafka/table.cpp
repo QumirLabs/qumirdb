@@ -37,7 +37,8 @@ const NUtils::TConfigSchema& FileSchema() {
         AddLatenessKeys(result)
             .Int("idle_timeout", 0,
                 "milliseconds without a message after which a partition read up to its end is idle and holds "
-                "the windows of the others no longer; 0: never; only with 'end = none'");
+                "the windows of the others no longer; 0: never; only with 'end = none'; with lateness 0 set "
+                "late = drop, or a row of a window closed while its partition was idle fails the query");
         return result;
     }();
     return schema;
@@ -169,6 +170,10 @@ std::unique_ptr<IRowLookupSource> TKafkaTable::MakeLookupSource() const {
 
 bool TKafkaTable::IsStream() const {
     return true;
+}
+
+TLateness TKafkaTable::Lateness() const {
+    return Lateness_;
 }
 
 void TKafkaTable::Prepare(std::function<void(std::expected<void, NQumir::TError>)> done) const {

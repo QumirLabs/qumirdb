@@ -60,6 +60,8 @@ void qdb_free(void* ptr);
 NQdb::TRowSet* qdb_kernel_keep(NQdb::TRowSet* input);
 void qdb_kernel_release(NQdb::TRowSet* kept);
 void qdb_kernel_forget(NQdb::TRowSet* kept);
+// The running kernel task counts the late rows its kernel dropped (TKernelTask::LateRows).
+void qdb_kernel_late_rows(int64_t rows);
 
 // The running task's operator instrumentation (exec/instrumentation/operator.h);
 // no-ops when the query is not instrumented.

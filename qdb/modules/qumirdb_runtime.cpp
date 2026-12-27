@@ -242,6 +242,14 @@ void qdb_kernel_fail(const char* message) {
     throw std::logic_error(message);
 }
 
+void qdb_kernel_late_rows(int64_t rows) {
+    auto* context = NQdb::TryExecutionContext();
+    if (!context || !context->LateRows) {
+        throw std::logic_error("qdb_kernel_late_rows outside a kernel task");
+    }
+    context->LateRows->fetch_add(static_cast<uint64_t>(rows), std::memory_order_relaxed);
+}
+
 int64_t qdb_batch_windowed(const NQdb::TRowSet* batch) {
     return batch->Destroy == NQdb::DestroyBatchWindows ? 1 : 0;
 }
