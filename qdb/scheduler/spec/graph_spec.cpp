@@ -2,8 +2,8 @@
 
 #include <qdb/exec/kernel_rowset.h>
 #include <qdb/exec/runtime_context.h>
-#include <qdb/io/parquet/source.h>
 #include <qdb/io/string_codes.h>
+#include <qdb/io/table_files.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/lowering/task_factory.h>
@@ -103,7 +103,7 @@ const std::shared_ptr<const ITable>& ResolveTable(TNodeTaskContext& context, con
 {
     auto& table = context.Tables[path];
     if (!table) {
-        table = context.TableResolver ? context.TableResolver(path) : std::make_shared<TParquetFile>(path);
+        table = context.TableResolver ? context.TableResolver(path) : OpenTable(path);
     }
     return table;
 }

@@ -7,6 +7,7 @@
 #include <qdb/io/parquet/row_id.h>
 #include <qdb/io/row_layouts.h>
 #include <qdb/io/synthetic/table.h>
+#include <qdb/io/table_files.h>
 #include <qdb/io/text/sink.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/types/date.h>
@@ -2531,6 +2532,35 @@ TEST(IOTest, DictionaryIndexPastTheDictionaryFailsTheScan) {
             NQdb::Release(&rowSet);
         },
         NQumir::TError);
+}
+
+// A table is the file of the one extension that exists, Parquet when none does; two files fail.
+// OpenTable opens a .synthetic file as a stream and refuses a directory of that name.
+TEST(IOTest, TableFilePathFindsTheOneFileOfATable) {
+    TTempDir dir;
+    const auto data = dir.Path().string();
+    for (const auto* file : {"s.synthetic", "both.parquet", "both.synthetic"}) {
+        std::ofstream(dir.Path() / file) << "[synthetic]\nrows = 1\nrate = 1\ntime = ts\n";
+    }
+    std::filesystem::create_directory(dir.Path() / "d.synthetic");
+    EXPECT_EQ(NQdb::TableFilePath(data, "s", NQdb::TableExtensions), data + "/s.synthetic");
+    EXPECT_TRUE(NQdb::OpenTable(data + "/s.synthetic")->IsStream());
+    EXPECT_EQ(NQdb::TableFilePath(data, "missing", NQdb::TableExtensions), data + "/missing.parquet");
+    EXPECT_EQ(NQdb::TableFilePath(data, "other/t.synthetic", NQdb::TableExtensions), "other/t.synthetic");
+    auto expectError = [](auto&& open, const std::string& expected) {
+        try {
+            open();
+            ADD_FAILURE() << "no error, expected: " << expected;
+        } catch (const NQumir::TError& error) {
+            EXPECT_EQ(std::string(error.what()), expected);
+        }
+    };
+    expectError([&] {
+        NQdb::TableFilePath(data, "both", NQdb::TableExtensions);
+    }, "ambiguous table: both " + data + "/both.parquet and " + data + "/both.synthetic exist");
+    expectError([&] {
+        NQdb::OpenTable(data + "/d.synthetic");
+    }, "cannot read table file " + data + "/d.synthetic: not a regular file");
 }
 
 // An event-time scan of a synthetic partition reports the time of the last row it read, across

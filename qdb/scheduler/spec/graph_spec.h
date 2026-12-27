@@ -830,7 +830,7 @@ struct TNodeTaskContext {
     std::vector<std::shared_ptr<TKernelSlot>> Slots;
     std::shared_ptr<TRuntimeContext> Runtime;
     // The plan's tables by path; a node resolves a path it lacks with `TableResolver`,
-    // else opens it as a Parquet file.
+    // else opens it with OpenTable.
     std::unordered_map<std::string, std::shared_ptr<const ITable>> Tables;
     TTableResolver TableResolver;
     // Required for SinkWriter nodes.
@@ -902,7 +902,7 @@ std::unique_ptr<ITask> MakeScanPipelineTask(
 // query's kernel slots by kernel index. The runtime context is rebuilt from the
 // spec's regexes and runtime-filter kernel, the CTE objects from its CTE tables,
 // and the runtime filters through `filterBindings` (local filters by default).
-// Scanned files the spec's tables lack are opened through `tableCache`, if any.
+// Scanned files the spec's tables lack are opened through `tableResolver`, if any.
 // Throws std::runtime_error on an invalid spec.
 std::unique_ptr<TTaskGraph> MaterializeGraph(
     const TGraphSpec& spec, ISink* sink = nullptr,
