@@ -1101,19 +1101,15 @@ std::expected<TRelation, TError> SubqueryRelation(const TRelation& outer, std::e
 
 // A HOP slide, size or offset: a constant (TConstFolder) in the units of `time`, the time
 // column's type. An integer time takes an integer, a DATE an integer or an INTERVAL of whole
-// days, a TIMESTAMP an INTERVAL, in microseconds. A month or year INTERVAL fails to type (#622).
+// days, a TIMESTAMP an INTERVAL, in microseconds. A month or year INTERVAL is not a constant.
 std::expected<uint64_t, TError> HopConstant(
     TConstFolder& folder, const NAst::TExprPtr& expr, std::string_view name, const NAst::TTypePtr& time)
 {
     const auto fail = [&](std::string_view what) {
         return std::unexpected(TError(expr->Location, "HOP " + std::string(name) + " " + std::string(what)));
     };
-    // A closed expression that fails to type or evaluate fails as it would in SELECT.
-    auto constant = folder.TryFold(expr);
-    if (!constant) {
-        return std::unexpected(TError(expr->Location, "HOP " + std::string(name) + ": " + constant.error().what()));
-    }
-    auto number = NAst::TMaybeNode<NAst::TNumberExpr>(*constant);
+    const NAst::TExprPtr constant = folder.Fold(expr);
+    auto number = NAst::TMaybeNode<NAst::TNumberExpr>(constant);
     const auto type = number ? number.Cast()->Type : nullptr;
     const bool interval = IsIntervalType(type);
     if (!number || number.Cast()->IsFloat() || (type && !interval && !NAst::TMaybeType<NAst::TIntegerType>(type))) {
