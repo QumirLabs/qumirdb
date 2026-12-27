@@ -4446,7 +4446,6 @@ void PrintGraphDiagnostics(
     out << "\n========== SCHEDULER GRAPH ==========\n";
     out << "mode=" << static_cast<int>(settings.Scheduler.Mode)
         << " workers=" << settings.Scheduler.WorkerCount
-        << " ready_queue=" << settings.Scheduler.ReadyQueueCapacity
         << " rowset_queue=" << settings.Queue.RowsetCapacityPerLane
         << " scan_tasks=";
     if (settings.ScanSplit.MaxScanTasks == 0) {

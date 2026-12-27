@@ -12,19 +12,22 @@
 
 namespace NQdb {
 namespace NScheduler {
+
+namespace {
+
+constexpr size_t ReadyQueueMinCapacity = 1024;
+
+} // namespace
+
 TThreadedScheduler::TThreadedScheduler(
     TSealedTaskGraph graph,
     TWorkerPool& workers,
     size_t workerCount,
-    size_t readyQueueCapacity,
     EMemoryAllocator allocator)
     : Graph_(graph)
     , Workers_(workers)
     , Execution_(graph.TaskCount())
-    , Ready_(std::max({
-        readyQueueCapacity,
-        graph.TaskCount(),
-        size_t{2}}))
+    , Ready_(std::max(ReadyQueueMinCapacity, graph.TaskCount()))
     , WorkerCount_(std::max<size_t>(workerCount, 1))
     , Allocator_(allocator)
 {}

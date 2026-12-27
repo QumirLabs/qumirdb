@@ -881,7 +881,8 @@ TEST(SchedulerThreaded, DoesNotExecuteSameTaskConcurrently) {
 }
 
 TEST(SchedulerThreaded, ReadyQueueCapacityIsAtLeastNodeCount) {
-    constexpr size_t inputCount = 128;
+    // More tasks than the least capacity of the ready queue, 1024.
+    constexpr size_t inputCount = 2048;
 
     TTaskGraph graph;
     std::vector<TTaskNode*> inputs;
@@ -898,20 +899,7 @@ TEST(SchedulerThreaded, ReadyQueueCapacityIsAtLeastNodeCount) {
     }
     const auto sealed = Unwrap(graph.Seal());
 
-    TThreadedScheduler scheduler(
-        sealed,
-        NQdb::TestWorkerPool(),
-        4,
-        /*readyQueueCapacity=*/1);
-    ASSERT_TRUE(Succeeded(scheduler.Run()));
-}
-
-TEST(SchedulerThreaded, SingleTaskWithReadyQueueCapacityOne) {
-    TTaskGraph graph;
-    graph.AddOwnedNode(std::make_unique<TFinishTask>());
-    const auto sealed = Unwrap(graph.Seal());
-
-    TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), 2, /*readyQueueCapacity=*/1);
+    TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), 4);
     ASSERT_TRUE(Succeeded(scheduler.Run()));
 }
 

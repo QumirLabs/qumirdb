@@ -32,7 +32,6 @@ public:
         TSealedTaskGraph graph,
         TWorkerPool& workers,
         size_t workerCount,
-        size_t readyQueueCapacity = 0,
         EMemoryAllocator allocator = EMemoryAllocator::System);
     // Stops and waits for a run that was started, so no worker outlives the graph.
     ~TThreadedScheduler() override;
