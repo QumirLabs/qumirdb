@@ -78,8 +78,8 @@ auto BigEndianUnscaled(const uint8_t* bytes) {
 }
 
 // Calls `func` with std::integral_constant<int, length> for a FIXED_LEN_BYTE_ARRAY length.
-// ReadRows is instantiated per length (32 instantiations) so the byte swap has a
-// compile-time size; accepted for the measured gain over a runtime-length loop.
+// ReadRows is instantiated per length (32 instantiations) so that a value takes whole
+// loads and a byte swap, not a loop over its bytes.
 template <int Length = 1, typename TFunc>
 void WithLength(int length, TFunc&& func) {
     if constexpr (Length > 16) {
@@ -238,7 +238,7 @@ int64_t ReadIndices(
     const int64_t levels = static_cast<parquet::TypedColumnReader<TDType>&>(column).ReadBatchWithDictionary(
         batch, defLevels, nullptr, indices, valuesRead, &entries, &size);
     // An OR of compares, not an unsigned max: baseline x86-64 lacks that max (SSE4.1), and its
-    // emulation was 4x slower and 10% of single-threaded TPC-H q12 on a Zen 5 core.
+    // emulation takes several instructions a vector, chained through the running maximum.
     const auto limit = static_cast<uint32_t>(size);
     uint32_t outside = 0;
     for (int64_t i = 0; i < *valuesRead; ++i) {
@@ -355,8 +355,8 @@ void ReadRows(
         });
 }
 
-// Copies a value of up to 16 bytes with fixed-size loads inside it: a memcpy call per value was
-// 19% of a single-threaded scan of the one-byte l_returnflag.
+// Copies a value of up to 16 bytes with fixed-size loads inside it: a memcpy of its length would
+// be a libc call per value, which costs more than the copy of a few bytes.
 void CopyValue(uint8_t* to, const parquet::ByteArray& value) {
     const uint8_t* from = value.ptr;
     const uint32_t length = value.len;
@@ -383,7 +383,7 @@ void CopyValue(uint8_t* to, const parquet::ByteArray& value) {
 
 // Stores the strings of a chunk of `levels` rows after offsets[0], the end of the rows before; a
 // NULL row is empty. The chunk's bytes are reserved before, so a value is one copy and one store:
-// Arrow's builder reserved and checked every value, 31% of single-threaded TPC-H q1 (#811).
+// Arrow's builder checks and reserves the room of every value.
 template <typename TOffset>
 void StoreStrings(
     const parquet::ByteArray* values,

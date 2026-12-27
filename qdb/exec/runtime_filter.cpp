@@ -18,7 +18,7 @@ constexpr size_t MinBloomBytes = 8 * sizeof(uint64_t);
 
 // A lane queues up to 128 hashes for each of up to 128 stripes, 128 KiB: the
 // stripe locks stay uncontended and an insert stays within 1/128 of the
-// words. Relaxed atomic ORs into the shared words cost twice as much per key.
+// words. Without queues every key would be an atomic OR into a random word.
 constexpr size_t BloomStripes = 128;
 constexpr size_t BloomQueueRows = 128;
 
@@ -549,9 +549,8 @@ TRuntimeFilterBinding TLocalRuntimeFilterBindingFactory::Create(
     std::shared_ptr<TRuntimeContext> runtimeContext)
 {
     (void)id;
-    // Folding stops at a core's L2 share, or at 2 MiB where it is unknown. On an M5,
-    // folding Q17's 2 MiB filter (20K keys) on to 32 KiB passed 4.6M more rows: +4% CPU,
-    // +86% peak RSS (SF100).
+    // Folding stops at a core's L2 share, or at 2 MiB where it is unknown: a filter that
+    // fits the cache probes little faster smaller, and every fold passes more rows.
     auto filter = std::make_shared<TRuntimeFilter>(std::move(runtimeContext),
         NScheduler::L2CacheBytesPerCore().value_or(TRuntimeFilter::DefaultBloomBytes),
         TRuntimeFilter::DefaultMaxKeys, bloomBytes);

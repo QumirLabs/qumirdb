@@ -1705,8 +1705,8 @@ std::expected<void, TError> CollectLocalColumns(
         }
         return CollectLocalColumns(join.Cast()->Right(), tables, out);
     }
-    // The alias (or the name) distinguishes a local column of `item j`
-    // (`j.i_category`) from an outer column of another alias of the same table.
+    // The alias (or the name) distinguishes a local column of `t b` (`b.x`)
+    // from an outer column of another alias of the same table.
     if (auto qualifier = ItemQualifier(ref)) {
         out.Qualifiers.insert(*qualifier);
     }

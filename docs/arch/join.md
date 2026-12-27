@@ -110,7 +110,7 @@ schemas.
 ## Residual predicates
 
 A residual predicate is a non-key predicate over the joined row, for example
-`l1.l_suppkey != l2.l_suppkey` in TPC-H Q21.
+`l1.l_suppkey != l2.l_suppkey`.
 
 Residual filtering happens inside the join kernel before a pair is emitted.
 Generated code materializes only referenced columns and accepts the pair only
@@ -133,8 +133,8 @@ batch it reads and inserts its rows into that side's hash table.
 
 The automatic input policy tracks retained row counts and recent batch sizes,
 and prefers the side with fewer stored rows unless pulling one more batch of
-that side would likely catch up to or exceed the other side. This matters for
-TPC-H because Parquet batches can be large and join output batches can be
+that side would likely catch up to or exceed the other side. This matters
+because Parquet batches can be large and join output batches can be
 small. A naive batch round-robin can materialize most of a large fact table
 before the small side reaches EOF. Row-balanced scheduling lets the small side
 finish, then switches the large side to probe-only streaming.

@@ -153,8 +153,8 @@ bool IsRealArgument(NQumir::NAst::TTypeFactory& types, const NAst::TExprPtr& arg
 
 // TODO(#129): Move the affine coefficient arithmetic below to the common VM pipeline
 // once planning-time evaluation is fast: TConstFolder compiles a fresh TVmFunction per
-// call (~4 ms). The move must keep rejecting coefficients that overflow i64, which
-// the VM would wrap.
+// call. The move must keep rejecting coefficients that overflow i64, which the VM
+// would wrap.
 struct TAffineForm {
     NAst::TExprPtr Base;
     int64_t Scale = 1;

@@ -119,7 +119,7 @@ void ClearBit(uint8_t* mask, size_t i) {
 }
 
 // A constant width makes each copy one load and store. memcpy with a runtime
-// width was a libc call per value: 27% of TPC-H q3 cycles on x86.
+// width is a libc call per value.
 template <size_t Width>
 char* GatherValues(char* dst, const char* src, std::span<const int32_t> rows) {
     for (const int32_t row : rows) {
@@ -1596,8 +1596,8 @@ void THashShuffleTask::RouteRows(const TRowSet& input, size_t firstRow, std::spa
     const auto& router = *Router_;
     const size_t outputs = Outputs_.size();
     const uint8_t* selection = input.Selection;
-    // Routing and handing over a row in one pass: a separate pass that stored
-    // each output first cost 0.4 ns per row more on Apple M5.
+    // Routing and handing over a row in one pass: storing each output first
+    // would take a second pass over the rows.
     auto route = [&](auto partitionOf) {
         for (size_t i = 0; i < hashes.size(); ++i) {
             const size_t row = firstRow + i;

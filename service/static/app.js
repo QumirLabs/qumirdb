@@ -3101,7 +3101,7 @@ function compactBundleForStorage(bundle) {
   // Note: `exec` and `artifacts` are intentionally NOT stored. They are the
   // largest part of a bundle (per-node plans, wasm) and are never read back on
   // restore — only graph/plans are used to redraw. Keeping them here is what
-  // blew past the localStorage quota for heavy queries (e.g. TPC-H q13).
+  // blew past the localStorage quota for heavy queries.
   return {
     ok: bundle.ok,
     format: bundle.format,

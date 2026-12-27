@@ -63,8 +63,8 @@
                   (= length (+ (cast (& next (- (<< (: 1 u64) (cast (* bytes 8) u64)) (: 1 u64))) i64) 1))
                   (= ip (+ ip bytes))))
               (if (|| (> length (- src_size ip)) (> length (- dst_size op))) (block (return -1)))
-              ;; one word for a short literal and the unrolled copies above
-              ;; take 5% off the native decode time of TPC-H lineitem
+              ;; one word for a short literal, without the loop of
+              ;; pq_copy_bytes; pq_snappy_match is unrolled to avoid one too
               (if (<= length 16)
                 (block
                   (var to = (cast (call pq_at dst op) <ptr <vec u8 16>>))

@@ -180,8 +180,7 @@ the `WHERE` makes the upper join inner, and its `ON` then rejects the NULLs of
 `b`. Projections, aggregates, windows, limits and unions stop the walk, so a
 predicate above a derived table does not narrow a join inside it. The usual
 case is decorrelation (§1.4): the comparison with a scalar subquery value
-rejects its NULL, and the decorrelation LEFT join becomes inner (TPC-H q2, q17,
-q20; TPC-DS q1, q6, q81).
+rejects its NULL, and the decorrelation LEFT join becomes inner.
 
 The null-rejection test follows the NULL semantics of the kernels, which
 evaluate an operator, a cast or a function on a NULL argument as NULL, except
@@ -303,7 +302,7 @@ filter (== |s.k| 1)                 join left [s.k = r.k]
 names, substitutes *closed* projections — a branch column whose expression
 references no input, such as a constant tag — and const-folds the result. A
 conjunct folding to `false` kills the branch outright; one folding to `true`
-needs no filter in that branch. This is the TPC-DS `UNION ALL` over
+needs no filter in that branch. An example is a `UNION ALL` over
 store/catalog/web sales with a `sale_type` tag:
 
 ```sql
@@ -405,7 +404,7 @@ filter (&& (== t.a u.a)                           join inner [t.a = u.a] residua
                                                      └─ source u.parquet AS u
 ```
 
-This is the TPC-H Q7 shape:
+A pair of nations in either order has this shape:
 
 ```sql
 AND ((n1.n_name = 'FRANCE' AND n2.n_name = 'UNITED KINGDOM')
@@ -420,7 +419,7 @@ join, while the pairing condition is still enforced by the residual above.
 least one through an expression, is a key too. A projection below the join
 computes the expression on its own input as a new column, and the join hashes
 that column like any key. Without the key, the residual compares every pair of
-rows: TPC-DS q08 joins zip prefixes this way.
+rows. A join on zip prefixes is an example.
 
 ```sql
 SELECT s_store_sk FROM store, v1 WHERE substr(s_zip, 1, 2) = substr(v1.ca_zip, 1, 2);

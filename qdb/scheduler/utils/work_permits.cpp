@@ -29,7 +29,7 @@ bool TWorkPermits::TryAcquire() {
 
 void TWorkPermits::Acquire() {
     // While no worker is parked, picks up a burst of scheduling without a kernel wakeup.
-    // A pause takes far longer on x86 than a yield on Apple cores (64 polls: about 16 ns).
+    // The polls take far longer with an x86 pause than with an AArch64 yield.
     constexpr int spinPolls = 64;
     for (int i = 0; i < spinPolls; ++i) {
         if (TryAcquire()) {

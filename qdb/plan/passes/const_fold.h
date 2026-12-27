@@ -47,15 +47,14 @@ private:
         const NQumir::NAst::TExprPtr& expr,
         const NQumir::NAst::TTypePtr& type);
 
-    // Without source modules: an expression over Qumir's own types compiles
-    // here in about 0.05 ms.
+    // Without source modules, for an expression over Qumir's own types.
     NQumir::NAst::TTypeFactory& Types_;
     NKernel::TAnnotationContext Annotation_;
     std::unique_ptr<TVmFrontendContext> Builtin_;
     // With the qumirdb module, for an expression with a qdb type, function or
-    // operator. Each compilation composes the whole module, about 8 ms. Once
-    // the module is loaded, every compilation in a frontend composes it, so
-    // the expressions that do not need it compile in the other one.
+    // operator. Once the module is loaded, every compilation in a frontend
+    // composes all of it, which costs far more than a small expression, so the
+    // expressions that do not need it compile in the other one.
     std::unique_ptr<TVmFrontendContext> Qumirdb_;
     std::unordered_map<std::string, NQumir::TIntrusivePtr<NQumir::NAst::TNumberExpr>> Numbers_;
 };

@@ -213,9 +213,9 @@
               (if filled
                 (block (return (call qdb_kernel_has_output))))
               ;; One output batch per call, so the consumer reads it while it is
-              ;; cache-warm: gathering all the matches of a multi-million-row probe
-              ;; batch at once cost TPC-DS q78 SF100 2-5% (M5 Pro). Pairs of marked
-              ;; rows read no probed batch.
+              ;; cache-warm: all the matches of a large probe batch, gathered at
+              ;; once, would evict each other. Pairs of marked rows read no probed
+              ;; batch.
               (var probed = (field st Probed))
               (var produced =
                 (call (field st Materialize) (field st Pairs) (index probed 0) (field st Cursor) 16384 output))

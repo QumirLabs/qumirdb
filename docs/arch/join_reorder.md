@@ -128,7 +128,7 @@ that share no edge are concatenated (an unavoidable cross).
 
 ## Examples
 
-### Comma join (q9)
+### Comma join
 
 ```
 FROM part, supplier, lineitem, partsupp, orders, nation
@@ -147,11 +147,11 @@ part, lineitem, supplier, partsupp, orders, nation
 Every join now has a direct equality; equijoin lifts a key on each. `supplier`
 attaches via `s_suppkey=l_suppkey`, `nation` via `s_nationkey=n_nationkey`, etc.
 
-### Chain under an outer join (q72)
+### Chain under an outer join
 
 A `WHERE` filter above an outer join can hold edges of the inner chain under the
-join's preserved input. TPC-DS q72 joins nine relations with `JOIN ... ON`,
-then LEFT-joins `promotion` and `catalog_returns`; its `WHERE` compares
+join's preserved input. For example, a query joins nine relations with
+`JOIN ... ON`, then LEFT-joins `promotion` and `catalog_returns`; its `WHERE` compares
 `d1.d_week_seq = d2.d_week_seq`. No `WHERE` conjunct rejects the NULLs of the
 two outer inputs, so both joins stay LEFT:
 
@@ -169,7 +169,7 @@ into the inner chain. Ordering uses it as an edge between `d1` and `d2`, and
 equi-key extraction lifts it into a key of the join that brings in `d1`.
 
 When a `WHERE` conjunct does reject the NULLs of an outer input, as the
-comparison with a scalar subquery value does after decorrelation (TPC-H q2),
+comparison with a scalar subquery value does after decorrelation,
 outer-join simplification has already made that join inner, and its input is one
 more relation of the region.
 

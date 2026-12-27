@@ -403,7 +403,7 @@ int64_t qdb_like_suffix(qdb_string_view str, qdb_string_view lit) {
 }
 
 // memchr is vectorised where memmem is not, so scan for the first byte and
-// verify the rest: 3.7x faster than memmem on ClickBench URLs.
+// verify the rest.
 int64_t qdb_like_contains(qdb_string_view str, qdb_string_view lit) {
     if (lit.Size == 0) {
         return 1;
