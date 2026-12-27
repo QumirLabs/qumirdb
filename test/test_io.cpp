@@ -7,6 +7,7 @@
 #include <qdb/io/parquet/row_id.h>
 #include <qdb/io/row_layouts.h>
 #include <qdb/io/synthetic/table.h>
+#include <qdb/io/table_files.h>
 #include <qdb/io/text/sink.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/types/date.h>
@@ -2531,6 +2532,19 @@ TEST(IOTest, DictionaryIndexPastTheDictionaryFailsTheScan) {
             NQdb::Release(&rowSet);
         },
         NQumir::TError);
+}
+
+// A table is the file of the one extension that exists, Parquet when none does; two files fail.
+TEST(IOTest, TableFilePathFindsTheOneFileOfATable) {
+    TTempDir dir;
+    const auto data = dir.Path().string();
+    for (const auto* file : {"s.synthetic", "both.parquet", "both.synthetic"}) {
+        std::ofstream(dir.Path() / file) << '\n';
+    }
+    EXPECT_EQ(NQdb::TableFilePath(data, "s", NQdb::TableExtensions), data + "/s.synthetic");
+    EXPECT_EQ(NQdb::TableFilePath(data, "missing", NQdb::TableExtensions), data + "/missing.parquet");
+    EXPECT_EQ(NQdb::TableFilePath(data, "other/t.synthetic", NQdb::TableExtensions), "other/t.synthetic");
+    EXPECT_THROW(NQdb::TableFilePath(data, "both", NQdb::TableExtensions), NQumir::TError);
 }
 
 // An event-time scan of a synthetic partition reports the time of the last row it read, across

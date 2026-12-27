@@ -3,6 +3,7 @@
 #include <qdb/compiler/query.h>
 #include <qdb/exec/planner_helpers.h>
 #include <qdb/io/parquet/source.h>
+#include <qdb/io/table_files.h>
 #include <qdb/io/text/sink.h>
 #include <qdb/kernel/finalize.h>
 #include <qdb/kernel/query_modules.h>
@@ -128,13 +129,6 @@ struct TCliOptions {
     EExplainMode ExplainMode = EExplainMode::Text;
     NQdb::TEngineSettings Engine;
 };
-
-std::string ResolveTablePath(const std::string& dataDir, std::string_view table) {
-    if (table.ends_with(".parquet")) {
-        return std::string(table);
-    }
-    return dataDir + "/" + std::string(table) + ".parquet";
-}
 
 // Wraps the output sink to count the total number of result rows.
 class TCountingSink : public NQdb::ISink {
@@ -273,12 +267,11 @@ int RunQuery(
     auto factory = [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<NQdb::TOperatorPtr, NQumir::TError>
     {
-        const auto path = syntax == ESyntax::Sql
-            ? ResolveTablePath(config.DataDir, table)
-            : std::string(table);
         try {
-            auto source = std::make_shared<NQdb::TParquetFile>(path);
-            return NQumir::MakeIntrusive<NQdb::TSourceOperator>(types, source, path);
+            const auto path = syntax == ESyntax::Sql
+                ? NQdb::TableFilePath(config.DataDir, table, NQdb::TableExtensions)
+                : std::string(table);
+            return NQumir::MakeIntrusive<NQdb::TSourceOperator>(types, NQdb::OpenTable(path), path);
         } catch (const std::exception& e) {
             return std::unexpected(NQumir::TError(
                 "cannot open table '" + std::string(table) + "': " + e.what()));
@@ -381,11 +374,12 @@ void DescribeTable(std::string_view table, const TCliOptions& config) {
         std::cerr << "usage: \\d <table>\n";
         return;
     }
-    const std::string path = ResolveTablePath(config.DataDir, table);
     try {
-        NQdb::TParquetFile source(path);
+        const auto path = NQdb::TableFilePath(config.DataDir, table, NQdb::TableExtensions);
+        const auto opened = NQdb::OpenTable(path);
         NQumir::NAst::TTypeFactory types;
-        const auto schema = source.Schema(types);
+        // The schema's names view the table, so the table must outlive it.
+        const auto schema = opened->Schema(types);
         std::cout << "Table \"" << table << "\" (" << path << ")\n";
         for (const auto& column : schema.Columns) {
             std::cout << "  " << column.Name << "  "
@@ -504,7 +498,7 @@ void PrintHelp() {
         "  -i <file>                    Input query file; without it, interactive mode\n"
         "  --sexpr                      Input is an s-expression plan\n"
         "  --sql                        Input is SQL (default)\n"
-        "  --data <dir>                 Directory of <table>.parquet files for SQL (default: .)\n"
+        "  --data <dir>                 Directory of <table>.parquet and <table>.synthetic files for SQL (default: .)\n"
         "  --format <spec>              Output format (default: console)\n"
         "    console                    Aligned table (PostgreSQL style)\n"
         "    csv                        CSV without escaping\n"
