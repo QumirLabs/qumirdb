@@ -3148,8 +3148,8 @@ TEST_P(WindowedAggregateKernelTask, AnswersOutputForEachClosedWindowThenTaken) {
 }
 
 // A row of a window that has closed is late: a partition that was idle came back below the
-// bound. With late = fail of its stream the aggregate fails the query (std::logic_error
-// natively), also for a window that never opened.
+// bound. With late = fail of its stream the aggregate fails the query with a query error
+// (NQumir::TError), also for a window that never opened.
 TEST_P(WindowedAggregateKernelTask, FailsOnALateRow) {
     const auto kernel = Compile();
     for (const uint64_t late : {0, 5}) {
@@ -3163,19 +3163,19 @@ TEST_P(WindowedAggregateKernelTask, FailsOnALateRow) {
         try {
             run.Add(second.RowSet());
             FAIL() << "the aggregate took a row of window " << late;
-        } catch (const std::exception& e) {
+        } catch (const NQumir::TError& e) {
             EXPECT_NE(std::string(e.what()).find("windowed aggregate: a row of a closed window: a partition that was "
                 "idle came back below the watermark; late = fail of its table fails the query on a late row"),
                 std::string::npos) << e.what();
         }
-        EXPECT_EQ(run.LateRows(), 0u);
+        EXPECT_EQ(run.LateWindowRows(), 0u);
     }
 }
 
-// With late = drop the aggregate drops the late rows, of a closed window or of one that never
-// opened, and its task counts them; a row the selection drops is not counted. The open windows
-// take their rows as before.
-TEST_P(WindowedAggregateKernelTask, DropsAndCountsTheLateRows) {
+// With late = drop the aggregate drops the late window rows, of a closed window or of one that
+// never opened, and its task counts them; a row the selection drops is not counted. The open
+// windows take their rows as before.
+TEST_P(WindowedAggregateKernelTask, DropsAndCountsTheLateWindowRows) {
     const auto kernel = Compile();
     NTest::TStageKernelRun run(kernel.Slot, Words(kernel, 8, {}, ELateRows::Drop));
     TWindowedBatch first({{0, 1, 1}, {10, 1, 2}});
@@ -3185,12 +3185,12 @@ TEST_P(WindowedAggregateKernelTask, DropsAndCountsTheLateRows) {
     EXPECT_EQ(WindowsOf(run.TakeOutputs()), (TWindows{{0, {{1, 1}}}}));
     TWindowedBatch second({{0, 1, 3}, {10, 2, 4}, {5, 1, 5}, {5, 2, 6, false}, {5, 1, 7}, {20, 1, 8}});
     run.Add(second.RowSet());
-    EXPECT_EQ(run.LateRows(), 3u);
+    EXPECT_EQ(run.LateWindowRows(), 3u);
     TWindowedBatch third({{0, 2, 9}});
     run.Add(third.RowSet());
-    EXPECT_EQ(run.LateRows(), 4u);
+    EXPECT_EQ(run.LateWindowRows(), 4u);
     EXPECT_EQ(WindowsOf(run.Finish()), (TWindows{{10, {{1, 2}, {2, 4}}}, {20, {{1, 8}}}}));
-    EXPECT_EQ(run.LateRows(), 4u);
+    EXPECT_EQ(run.LateWindowRows(), 4u);
 }
 
 // Without a bound every window stays open, and the end of the input emits them in start

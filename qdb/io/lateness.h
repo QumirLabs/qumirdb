@@ -30,6 +30,22 @@ struct TLateness {
     ELateRows Late = ELateRows::Fail;
 };
 
+// The late rows a query dropped by `late = drop`. Rows: rows of its stream tables, which their scans
+// dropped (ISource::LateRows). WindowRows: copies of rows into closed windows, which its windowed
+// aggregates dropped (TKernelTask::LateWindowRows); HOP copies a row into each of its windows, so a
+// row of overlapping windows can give several, and one in a window still open is in the answer too.
+struct TLateCounts {
+    uint64_t Rows = 0;
+    uint64_t WindowRows = 0;
+
+    TLateCounts& operator+=(const TLateCounts& other)
+    {
+        Rows += other.Rows;
+        WindowRows += other.WindowRows;
+        return *this;
+    }
+};
+
 // Adds `lateness` and `late` to the section that `schema` declares last.
 NUtils::TConfigSchema& AddLatenessKeys(NUtils::TConfigSchema& schema);
 

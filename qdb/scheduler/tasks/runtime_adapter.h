@@ -456,8 +456,8 @@ public:
     bool RebindPort(const TPortRebind& rebind) override;
 
     TSourceTask* Scan() const;
-    // The late rows its kernel dropped (qdb_kernel_late_rows); any thread may call it.
-    uint64_t LateRows() const;
+    // The late window rows its kernel dropped (qdb_kernel_late_window_rows); any thread may call it.
+    uint64_t LateWindowRows() const;
 
 private:
     // Fetches what Status_ asks for; port gets the input that answered. Every call
@@ -475,7 +475,7 @@ private:
     // The inputs the kernel keeps (qdb_kernel_keep), released here if the task
     // goes first.
     TKeptInputs Kept_;
-    std::atomic<uint64_t> LateRows_ = 0;
+    std::atomic<uint64_t> LateWindowRows_ = 0;
     // Opaque: the kernel's create made it.
     void* State_ = nullptr;
     // What the last execute asked for. The first call has no input, as after

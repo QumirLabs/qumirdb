@@ -1896,8 +1896,8 @@ public:
         return Scheduler_->Run();
     }
 
-    uint64_t LateRows() const {
-        return Aggregate_->LateRows();
+    uint64_t LateWindowRows() const {
+        return Aggregate_->LateWindowRows();
     }
 
 private:
@@ -2024,5 +2024,5 @@ TEST(KafkaEventTime, AnIdlePartitionBackBelowTheWatermarkLosesItsLateRows) {
     EXPECT_EQ(seen[1], TWindows(closed.begin(), closed.begin() + 3));
     EXPECT_EQ(seen[2], closed);
     EXPECT_EQ(windows.Closed(), (TWindows{{0, 2, 5}, {10, 2, 27}, {20, 1, 23}, {30, 1, 31}, {40, 2, 92}}));
-    EXPECT_EQ(windows.LateRows(), 2u);
+    EXPECT_EQ(windows.LateWindowRows(), 2u);
 }

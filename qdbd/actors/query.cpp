@@ -528,7 +528,7 @@ struct TQueryActor : public IBehaviorActor {
         void Take(TFinish&& finish, TActorContext::TPtr& ctx) {
             State->Sink->Flush();
             auto& timing = State->Build->Timing;
-            timing.LateRows = finish.LateRows;
+            timing.Late = finish.Late;
             timing.Execute = Seconds(State->ExecuteStart);
             Complete(State->TakeOut(), ctx, false, timing);
         }

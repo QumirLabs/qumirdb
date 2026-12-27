@@ -4920,9 +4920,9 @@ std::expected<void, NQumir::TError> RunPlanIntoSink(
     return {};
 }
 
-uint64_t LateRows(const TLoweredPlan& lowered)
+TLateCounts LateRows(const TLoweredPlan& lowered)
 {
-    uint64_t rows = 0;
+    TLateCounts late;
     for (size_t i = 0; i < lowered.NodeSpecs.size(); ++i) {
         const auto& record = lowered.NodeSpecs[i];
         if (!record) {
@@ -4931,13 +4931,13 @@ uint64_t LateRows(const TLoweredPlan& lowered)
         auto& node = *lowered.Graph->Nodes()[i];
         const auto* scan = std::get_if<TParquetScanNode>(&record->Body);
         if (scan && scan->EventTimeColumn) {
-            rows += ScanTask(*scan, node).LateRows();
+            late.Rows += ScanTask(*scan, node).LateRows();
         }
         if (const auto* aggregate = WindowedAggregateTask(*record, node)) {
-            rows += aggregate->LateRows();
+            late.WindowRows += aggregate->LateWindowRows();
         }
     }
-    return rows;
+    return late;
 }
 
 } // namespace NScheduler

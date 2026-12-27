@@ -2397,7 +2397,8 @@ public:
             ctx->Send<TExecuteQueryResponse>(ctx->Sender(), TExecuteQueryResponse{
                 .Response = "2\n",
                 .Timing = TQueryTiming{
-                    .Rows = 2, .LateRows = 3, .Planning = 0.1, .KernelBuild = 0.2, .JitLLVM = 0.3, .Execute = 0.5},
+                    .Rows = 2, .Late = {.Rows = 3, .WindowRows = 4}, .Planning = 0.1, .KernelBuild = 0.2,
+                    .JitLLVM = 0.3, .Execute = 0.5},
             });
         }
     }
@@ -2423,7 +2424,7 @@ TEST(DistributedHttp, AnswerPartsAreChunksAndALateErrorAbortsTheBody) {
         "X-Qdb-Planning-Seconds: 0.100000\r\n"
         "\r\n";
     const std::string headers = status +
-        "Trailer: X-Qdb-Rows, X-Qdb-Execute-Seconds, X-Qdb-Late-Rows\r\n"
+        "Trailer: X-Qdb-Rows, X-Qdb-Execute-Seconds, X-Qdb-Late-Rows, X-Qdb-Late-Window-Rows\r\n"
         "Transfer-Encoding: chunked\r\n" + compileTimes +
         "4\r\nx\n1\n\r\n";
     const auto error = NQumir::TError("query failed").ToString();
@@ -2464,7 +2465,7 @@ TEST(DistributedHttp, AnswerPartsAreChunksAndALateErrorAbortsTheBody) {
             EXPECT_EQ(output, headers + std::string(size.data(), sizeEnd) + "\r\n" + error + "\r\n");
         } else {
             EXPECT_EQ(output, headers + "2\r\n2\n\r\n0\r\nX-Qdb-Execute-Seconds: 0.500000\r\nX-Qdb-Late-Rows: 3\r\n"
-                "X-Qdb-Rows: 2\r\n\r\n");
+                "X-Qdb-Late-Window-Rows: 4\r\nX-Qdb-Rows: 2\r\n\r\n");
         }
         // An unended chunked body closes the connection.
         EXPECT_EQ(response.IsComplete(), http10 || !failLate);
@@ -5143,10 +5144,10 @@ NCompiler::TPreparedQuery PlanQuery(NCompiler::TQueryCompiler& compiler, const s
     return std::move(**prepared);
 }
 
-// The CSV rows of `sql` planned by `compiler` and run in this process, as the CLI runs it; `lateRows`
-// gets the late rows its stream scans dropped.
+// The CSV rows of `sql` planned by `compiler` and run in this process, as the CLI runs it; `late`
+// gets the late rows its stream scans dropped and the late window rows of its windowed aggregates.
 std::string RunLocally(NCompiler::TQueryCompiler& compiler, const std::string& sql,
-    const NQdb::NScheduler::TSettings& settings, uint64_t* lateRows = nullptr)
+    const NQdb::NScheduler::TSettings& settings, TLateCounts* late = nullptr)
 {
     using namespace NQdb::NScheduler;
     const auto prepared = PlanQuery(compiler, sql);
@@ -5162,8 +5163,8 @@ std::string RunLocally(NCompiler::TQueryCompiler& compiler, const std::string& s
     if (auto run = RunPlanIntoSink(lowered, sink, settings, TestWorkerPool(), nullptr); !run) {
         throw std::runtime_error(run.error().what());
     }
-    if (lateRows) {
-        *lateRows = LateRows(lowered);
+    if (late) {
+        *late = LateRows(lowered);
     }
     return out.str();
 }
@@ -6840,34 +6841,42 @@ TEST(DistributedScheduler, QueryActorCountsTheLateRowsOfEveryLane) {
     EXPECT_TRUE(std::ranges::contains(log, std::string("Query: started 2 fragments")));
     EXPECT_EQ(SortedRows(*answer->Response), rows);
     ASSERT_TRUE(answer->Timing);
-    EXPECT_EQ(answer->Timing->LateRows, late[0] + late[1]);
+    EXPECT_EQ(answer->Timing->Late.Rows, late[0] + late[1]);
+    EXPECT_EQ(answer->Timing->Late.WindowRows, 0u);
 
     // The CLI runs it in its process.
-    uint64_t localLate = 0;
-    EXPECT_EQ(SortedRows(RunLocally(*compilers(), sql, cluster.Settings, &localLate)), rows);
-    EXPECT_EQ(localLate, late[0] + late[1]);
+    TLateCounts local;
+    EXPECT_EQ(SortedRows(RunLocally(*compilers(), sql, cluster.Settings, &local)), rows);
+    EXPECT_EQ(local.Rows, late[0] + late[1]);
+    EXPECT_EQ(local.WindowRows, 0u);
 }
 
 // A stream whose watermark is the last time of its batch, unchecked (TMockSource): its second batch
 // brings rows of windows that its first closed, as a partition back from idle does. With late = drop
-// the windowed aggregate drops them and counts them, and the count crosses from the leader, which
-// runs the aggregate, to the query actor's total on the follower, and reaches the CLI's in a local run.
-TEST(DistributedScheduler, QueryActorCountsTheLateRowsOfAWindowedAggregate) {
-    std::vector<int64_t> first = {1, 4, 12, 23};
-    std::vector<int64_t> second = {5, 7, 25};
+// the windowed aggregate drops their copies into closed windows and counts them as late window rows,
+// apart from the late rows of the scan; a copy into a window still open is in the answer. The count
+// crosses from the leader, which runs the aggregate, to the query actor on the follower, and reaches
+// the CLI's in a local run.
+TEST(DistributedScheduler, QueryActorCountsTheLateWindowRowsOfAWindowedAggregate) {
+    std::vector<int64_t> first = {21, 24, 32, 53};
+    std::vector<int64_t> second = {35, 37, 55};
     std::vector<TColumn> columns = {
         TColumn{.Data = reinterpret_cast<char*>(first.data())},
         TColumn{.Data = reinterpret_cast<char*>(second.data())},
     };
-    const auto stream = std::make_shared<TMockSource>(std::vector<std::string>{"ts"}, std::vector<TRowSet>{
-        TRowSet{.ColumnCount = 1, .RowCount = 4, .Columns = &columns[0], .RefCount = 1},
-        TRowSet{.ColumnCount = 1, .RowCount = 3, .Columns = &columns[1], .RefCount = 1},
-    });
-    stream->Stream = true;
-    stream->Lateness_ = {.Late = ELateRows::Drop};
+    // A new stream for each run, read from its start.
+    std::shared_ptr<TMockSource> stream;
+    const auto open = [&] {
+        stream = std::make_shared<TMockSource>(std::vector<std::string>{"ts"}, std::vector<TRowSet>{
+            TRowSet{.ColumnCount = 1, .RowCount = 4, .Columns = &columns[0], .RefCount = 1},
+            TRowSet{.ColumnCount = 1, .RowCount = 3, .Columns = &columns[1], .RefCount = 1},
+        });
+        stream->Stream = true;
+        stream->Lateness_ = {.Late = ELateRows::Drop};
+    };
 
     TQueryCluster cluster;
-    cluster.TableResolver = [stream](const std::string&) {
+    cluster.TableResolver = [&stream](const std::string&) {
         return stream;
     };
     cluster.FollowerComputes = false;
@@ -6875,28 +6884,45 @@ TEST(DistributedScheduler, QueryActorCountsTheLateRowsOfAWindowedAggregate) {
     TExternalModuleCatalog catalog;
     const TCompilerFactory compilers = [&] {
         return std::make_unique<NCompiler::TQueryCompiler>(TestModuleBase(), catalog,
-            [stream](NQumir::NAst::TTypeFactory& types, std::string_view) -> std::expected<TOperatorPtr, NQumir::TError> {
+            [&stream](NQumir::NAst::TTypeFactory& types, std::string_view) -> std::expected<TOperatorPtr, NQumir::TError> {
                 return NQumir::MakeIntrusive<TSourceOperator>(types, stream, stream->Path());
             });
     };
-    // W 23 closes windows 0 and 10 before 5 and 7 come; 25 is of window 20, which the end emits.
-    const std::string sql = "SELECT window_start, count(*) AS n FROM HOP(s, ts, 10, 10) GROUP BY window_start";
-    const std::vector<std::string> rows = {"0,2", "10,1", "20,2"};
-    std::vector<std::string> log;
-    const auto answer = cluster.RunAtOnce(compilers, {sql}, std::nullopt, log).front();
-    ASSERT_TRUE(answer);
-    ASSERT_TRUE(answer->Response) << answer->Response.error().ToString();
-    EXPECT_TRUE(std::ranges::contains(log, std::string("Query: started 1 fragments")));
-    EXPECT_EQ(SortedRows(*answer->Response), rows);
-    ASSERT_TRUE(answer->Timing);
-    EXPECT_EQ(answer->Timing->LateRows, 2u);
+    // W 53 closes the windows that start before W', the start of the first window that holds 53.
+    struct TCase {
+        std::string Hop;
+        std::vector<std::string> Rows;
+        uint64_t WindowRows = 0;
+    };
+    for (const auto& [hop, rows, windowRows] : std::vector<TCase>{
+             // W' 50: 35 and 37 are in window 30 alone.
+             {"10, 10", {"20,2", "30,1", "50,2"}, 2},
+             // W' 40: 35 and 37 are in windows 20 and 30.
+             {"10, 20", {"10,2", "20,3", "30,1", "40,2", "50,2"}, 4},
+             // W' 35: 35 and 37 are in windows 20, 25 and 30, closed, and in window 35, open, whose count
+             // has them.
+             {"5, 20", {"10,2", "15,3", "20,3", "25,1", "30,1", "35,3", "40,2", "45,2", "5,2", "50,2", "55,1"}, 6},
+         }) {
+        const std::string sql = "SELECT window_start, count(*) AS n FROM HOP(s, ts, " + hop + ") GROUP BY window_start";
+        SCOPED_TRACE(sql);
+        open();
+        std::vector<std::string> log;
+        const auto answer = cluster.RunAtOnce(compilers, {sql}, std::nullopt, log).front();
+        ASSERT_TRUE(answer);
+        ASSERT_TRUE(answer->Response) << answer->Response.error().ToString();
+        EXPECT_TRUE(std::ranges::contains(log, std::string("Query: started 1 fragments")));
+        EXPECT_EQ(SortedRows(*answer->Response), rows);
+        ASSERT_TRUE(answer->Timing);
+        EXPECT_EQ(answer->Timing->Late.Rows, 0u);
+        EXPECT_EQ(answer->Timing->Late.WindowRows, windowRows);
 
-    // The CLI runs it in its process, from the start of the stream.
-    stream->Index = 0;
-    stream->LastTime = 0;
-    uint64_t localLate = 0;
-    EXPECT_EQ(SortedRows(RunLocally(*compilers(), sql, cluster.Settings, &localLate)), rows);
-    EXPECT_EQ(localLate, 2u);
+        // The CLI runs it in its process.
+        open();
+        TLateCounts local;
+        EXPECT_EQ(SortedRows(RunLocally(*compilers(), sql, cluster.Settings, &local)), rows);
+        EXPECT_EQ(local.Rows, 0u);
+        EXPECT_EQ(local.WindowRows, windowRows);
+    }
 }
 
 int main(int argc, char** argv) {

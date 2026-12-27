@@ -245,10 +245,10 @@ public:
         return TakeOutputs();
     }
 
-    // The late rows the kernel dropped (TKernelTask::LateRows).
-    uint64_t LateRows() const
+    // The late window rows the kernel dropped (TKernelTask::LateWindowRows).
+    uint64_t LateWindowRows() const
     {
-        return Task_.LateRows();
+        return Task_.LateWindowRows();
     }
 
     // What the kernel holds in the task's heap, its outputs not included.

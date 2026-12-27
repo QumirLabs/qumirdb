@@ -87,8 +87,9 @@
     (Finalize <fnptr i64 (<ref HashTable> <ref TRowSet>)>)
     (Column i64)
     (Width i64)
-    ;; The `late` of the stream: drop drops a row of a closed window and counts it, fail fails.
-    (DropLate bool)
+    ;; The `late` of the stream, 1 for drop: qdb_kernel_late_window_rows counts the rows of closed
+    ;; windows dropped, or fails the query.
+    (Drop i64)
     ;; The open windows by start. The first Emitted went out in this flush, or since the end.
     (Windows <ptr OpenWindow>)
     (Count i64)
@@ -525,7 +526,7 @@
       (= state [0] (: (struct ((Params (call qdb_aggregate_params params 3))
                                (Dispatch dispatch) (Finalize finalize)
                                (Column (index words 0)) (Width (index words 1))
-                               (DropLate (!= (index words 2) 0))
+                               (Drop (index words 2))
                                (Windows windows) (Count 0) (Capacity capacity) (Emitted 0)
                                (Bound (: 0 u64)) (Ended #f)
                                (Free free) (FreeCount 0) (Ids 0)))
@@ -635,13 +636,9 @@
 
   ;; The rows of [first, end) that `selection` keeps, a run of a closed window, which are late: the
   ;; merges left their partition out of the minimum while it was idle, and it came back below their
-  ;; watermark. The stream's `late` rules them as it does the scan's late rows: fail fails the query.
-  (fun qdb_windowed_aggregate_late
-       ((var states <ptr WindowedAggregateState>) (var selection <ptr u8>) (var first i64) (var end i64)) -> i64
+  ;; watermark.
+  (fun qdb_windowed_aggregate_late ((var selection <ptr u8>) (var first i64) (var end i64)) -> i64
     (block
-      (if (! (field (index states 0) DropLate))
-        (block (call qdb_kernel_fail
-          "windowed aggregate: a row of a closed window: a partition that was idle came back below the watermark; late = fail of its table fails the query on a late row")))
       (if (== (cast selection i64) 0)
         (block (return (- end first))))
       (var late = 0)
@@ -654,8 +651,8 @@
       (return late)))
 
   ;; Folds each run of rows of one window into that window's table, and drops the runs of closed
-  ;; windows (qdb_windowed_aggregate_late). HOP's batches hold one window each, so a row costs one
-  ;; compare with the start of its run.
+  ;; windows (qdb_windowed_aggregate_late), which the stream's `late` rules as it does the scan's late
+  ;; rows. HOP's batches hold one window each, so a row costs one compare with the start of its run.
   (fun qdb_windowed_aggregate_fold ((var states <ptr WindowedAggregateState>) (var batch <ptr TRowSet>)) -> bool
     (block
       (var windowed = (index states 0))
@@ -675,7 +672,7 @@
           (var end = (call qdb_windowed_aggregate_run_end data width selection r rows))
           (var start = (call qdb_window_start data width r))
           (if (< start (field windowed Bound))
-            (block (= late (+ late (call qdb_windowed_aggregate_late states selection r end))))
+            (block (= late (+ late (call qdb_windowed_aggregate_late selection r end))))
             (block
               (var aggregates = (call qdb_windowed_aggregate_window states start (index batch 0)))
               (if (== (cast aggregates i64) 0)
@@ -691,7 +688,7 @@
               (call qdb_aggregate_observe aggregate)))
           (= r end)))
       (if (> late 0)
-        (block (call qdb_kernel_late_rows late)))
+        (block (call qdb_kernel_late_window_rows late (field windowed Drop))))
       (return #t)))
 
   ;; Fills output with the groups of the next window, Emitted, and frees it. False when the table
