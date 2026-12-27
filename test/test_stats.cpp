@@ -731,6 +731,54 @@ TEST(StatsTest, JoinKeyNdvCollapse) {
     EXPECT_EQ(right.Stats_->ColumnStats.at("y")->Ndv.value_or(0), 10u);
 }
 
+// A side whose unmatched rows the join returns keeps the NDV and the histogram
+// of its key. Matched rows alone hold the values of the smaller NDV.
+TEST(StatsTest, JoinKeyNdvOfUnmatchedRows) {
+    using enum NQdb::EJoinType;
+    struct TCase {
+        NQdb::EJoinType Type;
+        uint64_t Left;
+        uint64_t Right;
+        uint64_t LeftAfter; // 0: no statistics of the side after the join
+        uint64_t RightAfter;
+    };
+    const std::vector<TCase> cases = {
+        {Left, 100, 10, 100, 0},
+        {Right, 10, 100, 0, 100},
+        {Full, 100, 10, 100, 10},
+        {Full, 10, 100, 10, 100},
+        {LeftSemi, 100, 10, 10, 0},
+        {RightSemi, 10, 100, 0, 10},
+        {LeftAnti, 100, 10, 100, 0},
+        {RightAnti, 10, 100, 0, 100},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(std::string(NQdb::JoinTypeName(c.Type)) + " " + std::to_string(c.Left) + " " + std::to_string(c.Right));
+        TStatsSource left({{"x", c.Left}});
+        TStatsSource right({{"y", c.Right}});
+        auto l = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(left), "l");
+        auto r = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(right), "r");
+        auto join = NQdb::MakeJoin(NQdb::TestTypes(), l, r, {{"x", "y"}}, c.Type);
+        ASSERT_TRUE(join.has_value()) << join.error().ToString();
+        NQdb::TOperatorPtr plan = *join;
+        NQdb::ApplyPlanPasses(NQdb::TestTypes(), plan, {.Annotation = NQdb::TestAnnotation()});
+        ASSERT_TRUE(plan->Stats_ != nullptr);
+
+        auto expectKey = [&](const std::string& name, uint64_t before, uint64_t after) {
+            auto it = plan->Stats_->ColumnStats.find(name);
+            if (after == 0) {
+                EXPECT_EQ(it, plan->Stats_->ColumnStats.end());
+                return;
+            }
+            ASSERT_NE(it, plan->Stats_->ColumnStats.end());
+            EXPECT_EQ(it->second->Ndv, after);
+            EXPECT_EQ(it->second->Histogram.empty(), after < before);
+        };
+        expectKey("l.x", c.Left, c.LeftAfter);
+        expectKey("r.y", c.Right, c.RightAfter);
+    }
+}
+
 namespace {
 
 // A dimension with keys x in [0, 1000) and a fact of 100000 rows whose key k

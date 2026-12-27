@@ -1,0 +1,1 @@
+SELECT count(*) AS groups FROM (SELECT DISTINCT a.id FROM t AS a WHERE NOT EXISTS (SELECT 1 FROM t AS b WHERE b.grp = a.id)) AS q;
