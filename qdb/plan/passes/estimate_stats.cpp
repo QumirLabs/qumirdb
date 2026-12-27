@@ -103,7 +103,7 @@ double JoinCostPerLeftRow(double share, double outputRowWidth, double keyWidth) 
   +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
   | Project     | без изменений                                       | прямые ссылки - pass-through; производные (a*b, func) - stats теряются                                 |
   +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-  | Join (equi) | |L|*|R| / max(ndv) в общем диапазоне ключей         | ключ: ndv=min; прочее pass-through, ndv<=RowCount; урезанный ndv - без гистограммы. Semi/anti - по |L| |
+  | Join (equi) | |L|*|R| / max(ndv) в общем диапазоне ключей         | ключ inner/semi: ndv=min; прочее pass-through, ndv<=RowCount; урезанный ndv - без гистограммы          |
   +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
   | Aggregate   | prod ndv(group-key), cap на вход; без group by -> 1 | group-key: ndv/min/max сохраняются; агрегаты - min/max неизвестны (кроме min()/max()/count)            |
   +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
@@ -1614,12 +1614,17 @@ TStatsPtr ComputeJoinStats(
     for (auto& [name, slot] : outputStats->ColumnStats) {
         capNdv(slot, rowCount);
     }
-    // Equi-join keys collapse to their matched distinct count ~ min(ndvL, ndvR).
     auto ndvOf = [](const TStatsPtr& s, const std::string& col) {
         auto it = s->ColumnStats.find(col);
         return (it != s->ColumnStats.end() && it->second->Ndv)
             ? *it->second->Ndv : std::numeric_limits<uint64_t>::max();
     };
+    // The matched rows hold ~ min(ndvL, ndvR) values of an equi-join key. A join
+    // that also returns the unmatched rows of a side keeps the values of its key;
+    // for an anti join, which drops the matched ones, they are an upper bound.
+    if (jt != EJoinType::Inner && jt != EJoinType::LeftSemi && jt != EJoinType::RightSemi) {
+        return outputStats;
+    }
     for (const auto& key : join->Keys()) {
         uint64_t keyNdv = std::min(ndvOf(leftStats, key.Left), ndvOf(rightStats, key.Right));
         if (auto it = outputStats->ColumnStats.find(key.Left); it != outputStats->ColumnStats.end()) {

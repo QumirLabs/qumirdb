@@ -1,0 +1,7 @@
+sort [quad asc]
+└─ project (quad, cnt) (rows≈11 cost≈6.9K)
+   └─ aggregate keys=[a.quad] aggs=[count_0=count] (rows≈11 cost≈6.7K)
+      └─ join left [a.quad = b.grp] build=right (rows≈65 cost≈5.9K)
+         ├─ source t AS a (rows≈41 cost≈164)
+         └─ filter (< |b.id| 20) (rows≈20 cost≈656)
+            └─ source t AS b row-groups (< |b.id| 20) (rows≈41 cost≈328)

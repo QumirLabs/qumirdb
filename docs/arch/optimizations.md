@@ -1126,11 +1126,17 @@ far larger than estimated.
 
 When the ranges coincide, as for most dimension keys, the estimate is the
 one of Selinger et al. Without a histogram, min/max only bound a column and the
-estimate makes no claim beyond an empty intersection. A join that lowers a
-column's NDV, to the matched keys or to its output rows, keeps a selection of
-the values its histogram described, without saying where they lie, so the
-column keeps its min/max and drops the histogram. Otherwise a date column that
-a join cut to one year's rows would still look spread over two centuries.
+estimate makes no claim beyond an empty intersection.
+
+The matched rows hold the values of the key with the smaller NDV, so the keys
+of an inner or semi join take that NDV. An input that the join preserves
+([Preserved inputs](predicate_pushdown.md#preserved-inputs)) also returns its
+unmatched rows and keeps the NDV of its key; for an anti join, which drops the
+matched values, it is an upper bound. A join that lowers a column's NDV, to the
+matched keys or to its output rows, keeps a selection of the values its
+histogram described, without saying where they lie, so the column keeps its
+min/max and drops the histogram. Otherwise a date column that a join cut to one
+year's rows would still look spread over two centuries.
 
 A key of several pairs multiplies the NDVs of its columns. That is right for
 separate keys, but the columns of a composite key are correlated: TPC-H
