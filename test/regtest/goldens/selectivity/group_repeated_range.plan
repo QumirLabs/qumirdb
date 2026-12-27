@@ -1,0 +1,22 @@
+cte #0 (materialized, ×2):
+project (id, w) (rows≈102 cost≈12.3K)
+└─ join inner [b.tag = a.tag] build=right (rows≈102 cost≈11.5K)
+   ├─ source t AS b (rows≈41 cost≈820)
+   └─ filter (< |a.id| 10) (rows≈10 cost≈1.6K)
+      └─ source t AS a (rows≈41 cost≈820)
+main:
+sort [id asc]
+└─ project (id, cnt, w) (rows≈10 cost≈32.2K)
+   └─ join inner [y.id = x.id] build=right (rows≈10 cost≈32K)
+      ├─ project (y.id, y.w) (rows≈10 cost≈13.8K)
+      │  └─ project (id, w) (rows≈10 cost≈13.7K)
+      │     └─ aggregate keys=[q.id] aggs=[max_0=max] (rows≈10 cost≈13.6K)
+      │        └─ project (q.id, q.w) (rows≈25 cost≈13.3K)
+      │           └─ filter (< id 10) (rows≈25 cost≈13.1K)
+      │              └─ cte-consumer #0 (×2)
+      └─ project (x.id, x.cnt) (rows≈10 cost≈13.7K)
+         └─ project (id, cnt) (rows≈10 cost≈13.6K)
+            └─ aggregate keys=[q.id] aggs=[count_0=count] (rows≈10 cost≈13.5K)
+               └─ project (q.id) (rows≈25 cost≈13.2K)
+                  └─ filter (< id 10) (rows≈25 cost≈13.1K)
+                     └─ cte-consumer #0 (×2)

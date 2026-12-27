@@ -1185,3 +1185,53 @@ which would count the conditions of each branch twice. In TPC-DS q48,
 113K rows against 123K actual, where counting both gave 2.6K. Join ordering
 estimates its joins before pushdown derives the side filters, so the residual
 keeps `P(R)` there and the two estimates agree.
+
+### Group count
+
+An aggregate has a group for each combination of values its keys hold. With the
+keys taken as independent, as Selinger et al. (cited above) take predicates,
+that is the product of their NDVs. The keys of one table are rarely independent:
+the names, cities and numbers of the customers have no more combinations than
+there are customers, while their NDVs multiply to far more. A bound corrects
+this without statistics on column groups. The rows of an operator hold at most
+one combination each, and the operators above it drop, repeat and combine these
+rows, which adds no combination of its columns.
+
+`EstimateGroups` counts the combinations down the plan, from the input of the
+aggregate to the tables and the references to CTEs. An operator holds at most
+the combinations that its inputs hold and at most as many as its estimated rows.
+A key has the smallest NDV found on the way down.
+
+- A join multiplies the counts of its two sides, each over the keys that come
+  from it. The keys of one table thus count at most the rows its filters leave,
+  and the two copies of a table in a self-join count separately.
+- Columns that an inner join equates are one key, counted on the side with fewer
+  rows. The rows of the other side then do not bound it together with the other
+  keys of that side, which can only raise the estimate.
+- `UNION ALL` adds the counts of its branches. An aggregate passes on the keys
+  it groups by, so its own groups bound the ones above it.
+
+```sql
+SELECT c.name, c.city, count(*)
+FROM sales s JOIN customer c ON s.customer_id = c.id
+WHERE c.country = 'NL'
+GROUP BY c.name, c.city;
+-- NDV(name) * NDV(city) = 90,000 * 5,000; customer keeps 1,000 rows: 1,000 groups
+```
+
+A filter lowers the NDV of its own column where its constants bound the values:
+`col = c` leaves one, an `IN` list as many as it has constants, a range of an
+integer column as many as it spans integers, an OR the sum of its branches if
+each bounds the column. The fraction of the rows that a filter keeps is no such
+bound. When most rows hold one default value, a range without it keeps few rows
+and nearly all values. The rows then bound the groups, and the estimate errs on
+the high side. A condition repeated higher up, as by the consumers of a CTE,
+leaves the same values. The lower NDV counts for groups only: a join still
+divides by the NDV of the table, as explained above.
+
+A key without an NDV, such as an expression, is guessed to have 100 values. The
+guess orders joins and sizes hash tables. The choice of a
+[partial aggregate](aggregation.md#partial-aggregate-plan) asks for evidence
+instead, the count of the keys that have an NDV, to which other keys can only
+add. An NDV does not count NULL, so the estimate leaves out the group of NULL
+keys, which an outer join can add.

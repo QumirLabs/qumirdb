@@ -2,9 +2,11 @@
   "version": 1,
   "estimates": true,
   "fixtures": {
-    "numbers": {"json": "tables/numbers.json"}
+    "numbers": {"json": "tables/numbers.json"},
+    "skewed": {"json": "tables/skewed.json"},
+    "wide": {"json": "tables/wide.json"}
   },
-  "tables": {"t": "numbers"},
+  "tables": {"t": "numbers", "skewed": "skewed", "wide": "wide"},
   "variants": ["single", "threaded", "js"],
   "cases": {
     "bound_date_interval.sql": {"order": "ordered"},
@@ -51,6 +53,22 @@
     "or_ndv_zero.sql": {"order": "ordered"},
     "join_composite_key_filtered.sql": {"order": "ordered"},
     "outer_join_key.sql": {"order": "ordered"},
-    "anti_join_key.sql": {"order": "ordered"}
+    "anti_join_key.sql": {"order": "ordered"},
+    "group_one_table.sql": {"order": "ordered"},
+    "group_filtered_table.sql": {"order": "ordered"},
+    "group_filtered_column.sql": {"order": "ordered"},
+    "group_filtered_nullable.sql": {"order": "ordered"},
+    "group_equal_keys.sql": {"order": "ordered"},
+    "group_outer_join.sql": {"order": "ordered"},
+    "group_expression.sql": {"order": "ordered"},
+    "group_union_all.sql": {"order": "ordered"},
+    "group_rollup.sql": {"order": "ordered"},
+    "group_repeated_condition.sql": {"order": "ordered"},
+    "group_empty_disjunct.sql": {"order": "ordered"},
+    "group_wide_integers.sql": {"order": "ordered"},
+    "group_equated_expression.sql": {"order": "ordered"},
+    "group_skewed_range.sql": {"order": "ordered"},
+    "group_repeated_range.sql": {"order": "ordered"},
+    "group_union_all_semi_join.sql": {"order": "ordered"}
   }
 }

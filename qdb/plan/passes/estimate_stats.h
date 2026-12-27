@@ -42,6 +42,19 @@ uint64_t EstimateInnerJoinRows(
     const NQumir::NAst::TExprPtr& residual,
     TConstEvaluator& evaluator);
 
+// The combinations of values a set of columns holds, the groups of an
+// aggregate over them. See "Group count" in docs/arch/optimizations.md.
+struct TGroupCount {
+    // Of the columns with an NDV in `input` or below; the others can only add
+    // groups.
+    double Known = 1.0;
+    // Of all columns, with a default NDV for those without one.
+    double Guessed = 1.0;
+};
+
+// `input` carries its estimated stats.
+TGroupCount EstimateGroups(const TOperatorPtr& input, const std::vector<std::string>& keys);
+
 // Width estimate used by the CBO cost model. Strings are costed as the
 // materialized StringView (ptr + size), not as their payload bytes.
 double EstimateTypeWidth(const NQumir::NAst::TTypePtr& type);

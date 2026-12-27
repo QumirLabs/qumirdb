@@ -43,13 +43,13 @@ int64_t EstimateAggregateInitialCapacity(
     const TAggregateOperator& aggregate,
     size_t partitionCount = 1);
 
-// Estimate the number of output groups from input row count and group-key
-// NDVs. Returns nullopt when any key lacks usable statistics.
+// EstimateGroups of the aggregate's keys, or nullopt when it rests on the
+// guessed NDV of a key without statistics.
 std::optional<uint64_t> EstimateAggregateGroupCount(
     const TAggregateOperator& aggregate);
 
-// The groups the tables of an aggregate are sized for: the estimate above, or
-// the optimizer's row estimate of the aggregate when a key has no statistics.
+// The groups the tables of an aggregate are sized for: EstimateGroups, guesses
+// included.
 std::optional<uint64_t> EstimateAggregateGroupsForSizing(
     const TAggregateOperator& aggregate);
 
@@ -289,8 +289,8 @@ TWindowPlanData BuildWindowPlanData(
     TKernelCompilerOptions options,
     bool rangeEntries = false);
 
-// The partitions of a window from the NDVs of its PARTITION BY keys, as
-// EstimateAggregateGroupCount; 1 without PARTITION BY.
+// EstimateGroups of the PARTITION BY keys, or nullopt when it rests on a guess;
+// 1 without PARTITION BY.
 std::optional<uint64_t> EstimateWindowPartitionCount(const TWindowOperator& window);
 
 // Whether the range scheme has carries for every function of the window.

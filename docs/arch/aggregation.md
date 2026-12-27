@@ -365,8 +365,8 @@ the final aggregate. It changes `count` to `sum`. It keeps `sum`, `min`, and
 The scheduler uses the second plan whenever statistics do not rule it out. It
 needs a parallel input, a normal `GROUP BY` and at least 1,048,576 estimated
 input rows. Statistics then only argue against the plan. The groups of a key
-are at least those of any part of it, so the estimate for the keys that have
-statistics (their NDVs multiplied under independence, at most the row count)
+are at least those of any part of it, so the
+[group count](optimizations.md#group-count) of the keys that have statistics
 keeps the first plan on its own when it promises fewer than 8x fewer groups
 than rows; a key without statistics, such as a computed expression, can only
 add groups. With statistics for every key this is the usual group estimate.

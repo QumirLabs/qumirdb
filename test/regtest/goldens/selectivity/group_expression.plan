@@ -1,0 +1,8 @@
+project (groups) (rows≈1 cost≈17.7K)
+└─ aggregate aggs=[count_0=count] (rows≈1 cost≈17.7K)
+   └─ project (q.col0) (rows≈152 cost≈16.5K)
+      └─ aggregate keys=[col0, tag] (rows≈152 cost≈15.9K)
+         └─ project (col0, tag) (rows≈152 cost≈12.9K)
+            └─ join inner [b.quad = a.quad] build=right (rows≈152 cost≈9.8K)
+               ├─ source t AS b (rows≈41 cost≈164)
+               └─ source t AS a (rows≈41 cost≈984)

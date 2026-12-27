@@ -1,0 +1,7 @@
+project (groups) (rows≈1 cost≈568)
+└─ aggregate aggs=[count_0=count] (rows≈1 cost≈560)
+   └─ project (q.u) (rows≈10 cost≈480)
+      └─ aggregate keys=[u] (rows≈10 cost≈440)
+         └─ project (u) (rows≈15 cost≈380)
+            └─ filter (> |skewed.u| 0) (rows≈15 cost≈320)
+               └─ source skewed AS skewed row-groups (> |skewed.u| 0) (rows≈40 cost≈160)

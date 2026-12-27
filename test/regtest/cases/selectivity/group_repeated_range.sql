@@ -1,0 +1,1 @@
+WITH q AS (SELECT a.id, b.w FROM t AS a, t AS b WHERE a.tag = b.tag), x AS (SELECT id, count(*) AS cnt FROM q WHERE id < 10 GROUP BY id), y AS (SELECT id, max(w) AS w FROM q WHERE id < 10 GROUP BY id) SELECT x.id, x.cnt, y.w FROM x, y WHERE x.id = y.id ORDER BY x.id;
