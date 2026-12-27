@@ -115,10 +115,9 @@ add_test(NAME test_reg_window_range COMMAND test_reg ${QDB_REG_ARGS}
     --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_reg_window_range.xml)
 set_tests_properties(test_reg_window_range PROPERTIES COST 50 TIMEOUT ${QDB_REG_TIMEOUT})
 # The whole suite on the Qumir VM kernel backend against the LLVM goldens (#109),
-# except external modules (LLVM only) and runtime error texts (QumirLabs/qumir#192).
+# except the cases with external modules, which run on LLVM only.
 # Disabled: VM coverage will be enabled per suite.
-# set(QDB_REG_VM_EXCLUDED external_modules decimal_result_storage_overflow
-#     decimal_result_storage_unsigned float_sql_cast_nan_error runtime_errors_abs_overflow)
+# set(QDB_REG_VM_EXCLUDED external_modules shared_operand_evaluated_once)
 # list(TRANSFORM QDB_REG_VM_EXCLUDED PREPEND "RegQuery.")
 # list(TRANSFORM QDB_REG_VM_EXCLUDED APPEND "_*")
 # list(JOIN QDB_REG_VM_EXCLUDED ":" QDB_REG_VM_EXCLUDED_FILTER)

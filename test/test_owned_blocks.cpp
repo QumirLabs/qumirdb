@@ -354,7 +354,7 @@ TEST(OwnedBlocks, RowSetBeginHandsOutColumnsWithoutDictionaries) {
 }
 
 // qdb_kernel_fail throws through the frames of every backend: a logic_error
-// natively, a runtime_error from the VM.
+// natively, a TError from the VM.
 TEST(OwnedBlocks, RowSetFreeFailsOnATakenInput) {
     for (auto backend : {
              NQdb::EKernelBackend::Llvm,
