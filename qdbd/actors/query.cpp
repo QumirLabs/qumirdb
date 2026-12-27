@@ -525,9 +525,10 @@ struct TQueryActor : public IBehaviorActor {
                 TDataConfirm{.SinkId = ResultSinkId, .LastApplied = confirm.LastApplied});
         }
 
-        void Take(TFinish&&, TActorContext::TPtr& ctx) {
+        void Take(TFinish&& finish, TActorContext::TPtr& ctx) {
             State->Sink->Flush();
             auto& timing = State->Build->Timing;
+            timing.LateRows = finish.LateRows;
             timing.Execute = Seconds(State->ExecuteStart);
             Complete(State->TakeOut(), ctx, false, timing);
         }

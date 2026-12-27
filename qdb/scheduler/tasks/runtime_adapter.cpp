@@ -466,6 +466,10 @@ uint64_t TSourceTask::TakeWatermark() {
     return time;
 }
 
+uint64_t TSourceTask::LateRows() const {
+    return Code_->LateRows ? Code_->LateRows(State_.get()) : 0;
+}
+
 bool TSourceTask::PushWatermark() {
     const auto time = RisenWatermark();
     if (!time) {

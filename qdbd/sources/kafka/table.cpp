@@ -33,6 +33,7 @@ const NUtils::TConfigSchema& FileSchema() {
             .Enum("end", {"none", "latest"}, "none",
                 "none: a read takes new messages until the query is cancelled; latest: it stops at the end "
                 "offset when it starts");
+        AddLatenessKeys(result);
         return result;
     }();
     return schema;
@@ -95,6 +96,7 @@ std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> TKafkaTable::L
         KafkaColumns(fields),
         std::move(*codec),
         mode,
+        LatenessOf(config, "kafka"),
         std::move(reader)));
 }
 
@@ -105,6 +107,7 @@ TKafkaTable::TKafkaTable(
     std::vector<TKafkaColumn> columns,
     TRawCodec codec,
     TKafkaReadMode mode,
+    TLateness lateness,
     std::shared_ptr<TKafkaReader> reader)
     : Path_(std::move(path))
     , Brokers_(std::move(brokers))
@@ -112,6 +115,7 @@ TKafkaTable::TKafkaTable(
     , Columns_(std::move(columns))
     , Codec_(std::make_shared<const TRawCodec>(std::move(codec)))
     , Mode_(mode)
+    , Lateness_(lateness)
     , Reader_(std::move(reader))
 {}
 
@@ -136,7 +140,7 @@ std::unique_ptr<ISource> TKafkaTable::MakeSource(
     return std::make_unique<TKafkaSource>(Path_, Topic_, Columns_, restrictedColumns, Codec_, std::move(partitions),
         [reader = Reader_, brokers = Brokers_, topic = Topic_, mode = Mode_](int32_t partition, TSourceWake wake) {
             return reader->Read(brokers, topic, partition, mode, std::move(wake));
-        });
+        }, Lateness_);
 }
 
 TSchema TKafkaTable::Schema(NQumir::NAst::TTypeFactory& types) const {

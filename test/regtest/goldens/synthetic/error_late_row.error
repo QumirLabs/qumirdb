@@ -1,0 +1,1 @@
+Runtime error: strict: partition 0 row 262147: event time 2026-01-01T00:04:22.128426Z in column ts is before 2026-01-01T00:04:22.130753Z, the latest time of the earlier batches of the partition less the lateness 5000; late = fail fails the query on a late row

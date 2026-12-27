@@ -21,6 +21,8 @@ struct TBatch {
     // Every column is 8 bytes wide: an i64 or a TIMESTAMP.
     std::vector<std::unique_ptr<uint64_t[]>> Values;
     std::vector<TColumn> Columns;
+    // Unselects the late rows an event-time scan drops; null without them.
+    std::unique_ptr<uint8_t[]> Selection;
 };
 
 void DestroyBatch(TRowSet* rowSet) {
@@ -47,27 +49,28 @@ int64_t Uniform(uint64_t draw, int64_t min, int64_t max) {
 }
 
 // Rows [first, first + rows) of column `position` of `partition`. The seed's generator gives each
-// partition a seed, a partition's generator each column one, and a column's generator each row a draw.
+// partition a seed, a partition's generator each column one, and a column's generator each row a draw:
+// the time column's, at position 0, draws the jitter.
 void Generate(const TSyntheticSpec& spec, size_t position, uint64_t partition, int64_t first, int64_t rows,
     uint64_t* values)
 {
     const auto& column = spec.Columns[position];
+    const uint64_t seed = SplitMix64(SplitMix64(spec.Seed, partition), position);
     switch (column.Kind) {
         case TSyntheticColumn::EKind::Time:
-            for (int64_t row = 0; row < rows; ++row) {
-                values[row] = static_cast<uint64_t>(spec.Time(first + row));
+            for (int64_t row = first; row < first + rows; ++row) {
+                const int64_t jitter = spec.Jitter == 0 ? 0 : Uniform(SplitMix64(seed, row), 0, spec.Jitter);
+                values[row - first] = static_cast<uint64_t>(spec.Start + row * 1'000'000 / spec.Rate - jitter);
             }
             return;
         case TSyntheticColumn::EKind::Partition:
             std::fill_n(values, rows, partition);
             return;
-        case TSyntheticColumn::EKind::Integer: {
-            const uint64_t seed = SplitMix64(SplitMix64(spec.Seed, partition), position);
+        case TSyntheticColumn::EKind::Integer:
             for (int64_t row = 0; row < rows; ++row) {
                 values[row] = static_cast<uint64_t>(Uniform(SplitMix64(seed, first + row), column.Min, column.Max));
             }
             return;
-        }
     }
     throw std::logic_error("a synthetic column of an unknown kind");
 }
@@ -137,21 +140,33 @@ bool TSyntheticSource::Next(TRowSet& rowSet) {
         .Columns = std::vector<TColumn>(Columns_.size()),
     });
     auto* batch = owner.get();
+    const auto partition = static_cast<uint64_t>(Partitions_[Partition_]);
     for (size_t column = 0; column < Columns_.size(); ++column) {
         auto& values = batch->Values[column];
         values = std::make_unique_for_overwrite<uint64_t[]>(static_cast<size_t>(rows));
-        Generate(*Spec_, Columns_[column], static_cast<uint64_t>(Partitions_[Partition_]), first, rows, values.get());
+        Generate(*Spec_, Columns_[column], partition, first, rows, values.get());
         batch->Columns[column].Data = reinterpret_cast<char*>(values.get());
     }
-    if (TracksEventTime_) {
-        // A time below 0 is before every window of HOP, so W stays 0.
-        Watermark_ = static_cast<uint64_t>(std::max<int64_t>(0, Spec_->Time(Row_ - 1)));
+    if (EventTime_) {
+        const auto* times = batch->Values[EventTimeColumn_].get();
+        const auto timeKey = [times](size_t row) {
+            return TimeKey(static_cast<int64_t>(times[row]));
+        };
+        const auto error = [&](const TPartitionWatermark::TLateRow& late) {
+            return NQumir::TError(std::format("{}: partition {} row {}: event time {} in column {} is before {}{}",
+                Path_, partition, first + static_cast<int64_t>(late.Row), FormatTimestamp(SignedTime(late.TimeKey)),
+                Spec_->Columns.front().Name, FormatTimestamp(SignedTime(late.BoundKey)), EventTime_->Rule()));
+        };
+        if (!EventTime_->Check(static_cast<size_t>(rows), timeKey, batch->Selection, error)) {
+            rowSet = TRowSet{};
+            return true;
+        }
     }
     rowSet = TRowSet{
         .ColumnCount = static_cast<int64_t>(Columns_.size()),
         .RowCount = rows,
         .Columns = batch->Columns.data(),
-        .Selection = nullptr,
+        .Selection = batch->Selection.get(),
         .Hash = nullptr,
         .Destroy = DestroyBatch,
         .Private = owner.release(),
@@ -177,11 +192,20 @@ void TSyntheticSource::TrackEventTime(const std::string& column) {
         throw NQumir::TError(std::format(
             "{}: the event time of a synthetic table is its time column {}, not {}", Path_, time, column));
     }
-    TracksEventTime_ = true;
+    const auto found = std::ranges::find(Columns_, size_t{0});
+    if (found == Columns_.end()) {
+        throw std::logic_error(std::format("{}: the scan reads no column {}", Path_, column));
+    }
+    EventTimeColumn_ = static_cast<size_t>(found - Columns_.begin());
+    EventTime_.emplace(Spec_->Lateness, true);
 }
 
 uint64_t TSyntheticSource::Watermark() const {
-    return Watermark_;
+    return EventTime_ ? EventTime_->Watermark() : 0;
+}
+
+uint64_t TSyntheticSource::LateRows() const {
+    return EventTime_ ? EventTime_->Dropped() : 0;
 }
 
 } // namespace NQdb

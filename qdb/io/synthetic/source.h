@@ -1,6 +1,7 @@
 #pragma once
 
 #include <qdb/io/io.h>
+#include <qdb/io/lateness.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -40,13 +41,13 @@ struct TSyntheticSpec {
     int64_t Start = 0;
     // Rows of each partition per virtual second.
     int64_t Rate = 1;
+    // The most the time of a row goes back from the clock, in microseconds: row i has the time
+    // Start + floor(i * 10^6 / Rate) - u_i, with u_i uniform in [0, Jitter].
+    int64_t Jitter = 0;
+    // What an event-time scan does with a late row.
+    TLateness Lateness;
     // The time column first.
     std::vector<TSyntheticColumn> Columns;
-
-    // The event time of row `row` of a partition: exact integer arithmetic.
-    int64_t Time(int64_t row) const {
-        return Start + row * 1'000'000 / Rate;
-    }
 };
 
 // The schema of the columns of `spec` at `positions`, whose names it views.
@@ -68,9 +69,10 @@ public:
     bool Next(TRowSet& rowSet) override;
     bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override;
     // Event time restarts in each partition, so only a lane of one partition tracks it, as the
-    // lowering gives each partition a lane; and only the time column is in order.
+    // lowering gives each partition a lane; and only the time column follows the clock.
     void TrackEventTime(const std::string& column) override;
     uint64_t Watermark() const override;
+    uint64_t LateRows() const override;
 
 private:
     const std::string Path_;
@@ -81,8 +83,9 @@ private:
     // The index in Partitions_ of the partition it reads, and the next row of that partition.
     size_t Partition_ = 0;
     int64_t Row_ = 0;
-    bool TracksEventTime_ = false;
-    uint64_t Watermark_ = 0;
+    // The index in Columns_ of the time column, and W of the partition once event time is tracked.
+    size_t EventTimeColumn_ = 0;
+    std::optional<TPartitionWatermark> EventTime_;
 };
 
 } // namespace NQdb

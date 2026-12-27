@@ -155,6 +155,9 @@ using TStreamItem = std::variant<TDataChunk, TWatermarkMessage>;
 struct TFinish {
     static constexpr NNet::NActors::TMessageId MessageId = 201;
     uint64_t DstTaskId = 0;
+    // The late rows the sender's scans dropped and those of the finishes it got, which no finish of
+    // its own carried before: the result's finish brings the query actor all of them.
+    uint64_t LateRows = 0;
 };
 
 // The consumer's source task has taken every chunk up to LastApplied; SinkId
@@ -258,6 +261,8 @@ struct TExecuteQuery {
 // Parsing and the wait for the compute actors are in no phase.
 struct TQueryTiming {
     uint64_t Rows = 0;
+    // The late rows the stream scans dropped (wiki Stream-correctness-plan).
+    uint64_t LateRows = 0;
     double Planning = 0;
     double KernelBuild = 0;
     double JitLLVM = 0;
@@ -272,7 +277,7 @@ struct TExecuteQueryResponse {
     std::expected<std::string, NQumir::TError> Response;
     // The error is a lack of compute nodes, not a bad query: the client may retry.
     bool Unavailable = false;
-    // Set for an executed query only; Rows and Execute are final in the last part.
+    // Set for an executed query only; Rows, LateRows and Execute are final in the last part.
     std::optional<TQueryTiming> Timing;
     // More parts follow: the client asks for the next one with TFetchQueryResult, and
     // confirms this one with TDataConfirm of Seq once written, which lets the rows flow.

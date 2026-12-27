@@ -5,6 +5,7 @@
 #include <qdbd/actors/kafka/inbox.h>
 
 #include <qdb/io/io.h>
+#include <qdb/io/lateness.h>
 #include <qdb/io/value_type.h>
 
 #include <cstddef>
@@ -40,7 +41,8 @@ using TKafkaAttach = std::function<std::shared_ptr<TKafkaInbox>(int32_t partitio
 
 // Decodes the values of its `partitions` of `topic`, one after another, with `codec` into batches of
 // the `restrictedColumns` of `columns` (nullopt: all of them), in table order. It attaches each
-// partition when it gets to it; a batch holds the values of one partition.
+// partition when it gets to it; a batch holds the values of one partition. An event-time scan treats
+// late rows by `lateness`.
 class TKafkaSource final : public ISource {
 public:
     TKafkaSource(
@@ -50,7 +52,8 @@ public:
         const std::optional<std::unordered_set<std::string>>& restrictedColumns,
         std::shared_ptr<const TRawCodec> codec,
         std::optional<std::vector<int32_t>> partitions,
-        TKafkaAttach attach);
+        TKafkaAttach attach,
+        TLateness lateness = {});
 
     TSchema Schema(NQumir::NAst::TTypeFactory& types) const override;
     const TStatsPtr Stats() const override;
@@ -60,25 +63,27 @@ public:
     bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override;
     bool Waiting() const override;
     void BindWake(TSourceWake wake) override;
-    // Event time is assumed not to go down within a partition, so only a lane of one partition can
-    // check it; the lowering gives each partition a lane, so any other lane is a bug. `column` is an
-    // integer, a DATE or a TIMESTAMP, as HOP's time; the raw codec has no NULLs.
+    // Event time is bounded within a partition, so only a lane of one partition can check it; the
+    // lowering gives each partition a lane, so any other lane is a bug. `column` is an integer, a DATE
+    // or a TIMESTAMP, as HOP's time; the raw codec has no NULLs.
     void TrackEventTime(const std::string& column) override;
     uint64_t Watermark() const override;
+    uint64_t LateRows() const override;
 
 private:
     struct TEventTime {
+        TEventTime(size_t column, TValueType type, TLateness lateness);
+
         size_t Column = 0;
         TValueType Type;
-        // The last time read as a key that orders as the times do; 0, below every key, before any.
-        uint64_t Last = 0;
+        TPartitionWatermark Watermark;
     };
 
     bool Read(TRowSet& rowSet, IScanFilter* filter);
-    // Fails the query at the first time of `times`, the event-time column of `values`, that is below
-    // the one before it.
-    void CheckEventTime(const std::vector<std::string>& values, const std::vector<int64_t>& offsets,
-        const uint8_t* times, size_t rows);
+    // Checks `times`, the event-time column of `values`: fails the query at the first late row, or
+    // unselects the late rows in `selection`. False when no row is kept.
+    bool CheckEventTime(const std::vector<std::string>& values, const std::vector<int64_t>& offsets,
+        const uint8_t* times, size_t rows, std::unique_ptr<uint8_t[]>& selection);
 
     const std::string Path_;
     const std::string Topic_;
@@ -86,6 +91,7 @@ private:
     const std::shared_ptr<const TRawCodec> Codec_;
     const std::optional<std::vector<int32_t>> Partitions_;
     const TKafkaAttach Attach_;
+    const TLateness Lateness_;
     // The next partition to attach and the inbox of the one it reads.
     size_t NextPartition_ = 0;
     std::shared_ptr<TKafkaInbox> Inbox_;

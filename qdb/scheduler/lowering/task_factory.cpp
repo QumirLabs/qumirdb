@@ -24,6 +24,9 @@ std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode(bool watermark)
         code->Watermark = [](void* state) {
             return static_cast<TSchedulerSourceState*>(state)->Source->Watermark();
         };
+        code->LateRows = [](void* state) {
+            return static_cast<TSchedulerSourceState*>(state)->Source->LateRows();
+        };
     }
     return code;
 }

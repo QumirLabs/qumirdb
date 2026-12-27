@@ -117,8 +117,8 @@ struct TRouter final : public IRouter {
         Runtime->Send<TCancelQuery>(TActorId{}, query, TCancelQuery{});
     }
 
-    // Each part is a chunk as soon as it comes; the row count and the execution time are known
-    // only at the end, so they are trailers. A late error omits the last chunk to abort the body.
+    // Each part is a chunk as soon as it comes; the row count, the execution time and the late rows
+    // are known only at the end, so they are trailers. A late error omits the last chunk to abort the body.
     // HTTP/1.0 has no chunks (RFC 9112, section 6.1): its body ends with the connection.
     TFuture<void> SendAnswer(TResponse& response, TActorId query, TExecuteQueryResponse part, bool chunked) {
         response.SetStatus(200);
@@ -132,7 +132,7 @@ struct TRouter final : public IRouter {
             response.SetHeader("X-Qdb-KernelBuild-Seconds", std::to_string(part.Timing->KernelBuild));
             response.SetHeader("X-Qdb-JitLLVM-Seconds", std::to_string(part.Timing->JitLLVM));
             if (chunked) {
-                response.SetHeader("Trailer", "X-Qdb-Rows, X-Qdb-Execute-Seconds");
+                response.SetHeader("Trailer", "X-Qdb-Rows, X-Qdb-Execute-Seconds, X-Qdb-Late-Rows");
             }
         }
         bool clientReads = true;
@@ -162,6 +162,7 @@ struct TRouter final : public IRouter {
             if (part.Timing) {
                 trailers["X-Qdb-Rows"] = std::to_string(part.Timing->Rows);
                 trailers["X-Qdb-Execute-Seconds"] = std::to_string(part.Timing->Execute);
+                trailers["X-Qdb-Late-Rows"] = std::to_string(part.Timing->LateRows);
             }
             co_await response.WriteLastChunk(trailers);
         }

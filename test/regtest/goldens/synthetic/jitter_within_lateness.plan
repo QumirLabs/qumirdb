@@ -1,0 +1,4 @@
+project (window_start, part, n, first_ts, last_ts, total)
+└─ aggregate keys=[$window_start, jittered.part] aggs=[count_0=count, min_0=min, max_0=max, sum_0=sum]
+   └─ hop
+      └─ source jittered AS jittered

@@ -57,6 +57,8 @@ struct TSourceCode {
     using TBindWake = std::function<void(void*, TSourceWake)>;
     // Optional: the event-time watermark of the rows handed out so far, 0 for none.
     using TGetWatermark = std::function<uint64_t(void*)>;
+    // Optional: the late rows its source dropped (ISource::LateRows); any thread may call it.
+    using TGetLateRows = std::function<uint64_t(void*)>;
 
     explicit TSourceCode(TNext next, TNext nextWindowed = nullptr, TBindWake bindWake = {});
 
@@ -66,6 +68,7 @@ struct TSourceCode {
     TNext NextWindowed;
     TBindWake BindWake;
     TGetWatermark Watermark;
+    TGetLateRows LateRows;
 };
 
 struct TUnaryCode {
@@ -260,6 +263,8 @@ public:
     ETaskResult ReadWindowed(TRowSet& rowSet);
     // For that task too: the source's watermark once it rose above the last one taken, else 0.
     uint64_t TakeWatermark();
+    // TSourceCode::LateRows, 0 without it.
+    uint64_t LateRows() const;
 
 private:
     // The next batch of `next` with rows.
