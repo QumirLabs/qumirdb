@@ -672,11 +672,12 @@ Attach decides the copy's own joins after it places the enclosing join's filter,
 so a copy's join that publishes a filter from the input the first one reaches
 carries it into its other input. The operators above a filter's target do their
 work only for the rows the filter keeps. Every copy still reads its scans in
-full, and measured per cost unit a scan that tests a runtime filter takes three
-to seven times the CPU of an aggregate, so the copy keeps the share of the
-definition's cost with the scans weighted three times. A filter that stays on
-the copy's output saves
-nothing inside it. A spool gets no such filter, because it is complete before
+full. Costs count bytes, and a scan decompresses, decodes and tests a byte that an
+aggregate whose groups fit the cache only adds to a state, so the copy keeps the
+share of the definition's cost with the scans weighted higher. An aggregate with
+more groups costs more than its scan; the weight then overrates the copy, which
+favors the spool. A filter that stays on the copy's output saves nothing inside
+it. A spool gets no such filter, because it is complete before
 any reference reads it. This extends the per-reference costing of
 [El-Helw et al., "Optimization of Common Table Expressions in MPP Database
 Systems" (PVLDB 8(12), 2015)](https://doi.org/10.14778/2824032.2824068), where
@@ -921,12 +922,14 @@ FROM hits GROUP BY host;   -- the key has no NDV: partial[N] -> repartition -> f
 ### 4.11 Long constant IN lists
 
 Kernel expansion turns `x IN (c1, ..., cn)` into an OR of `x = ci`, and LLVM takes
-time superlinear in n to compile the chain. From 16 constants on, the expansion
+time superlinear in n to compile the chain. For a long list, the expansion
 sorts the distinct constants into a table written into a string literal of the
 kernel, and the predicate becomes a branch-free binary search over it
 (`qdb_in_sorted_*` in `qumirdb.oz`): compilation no longer depends on n, and a row
-costs O(log n) comparisons. At 16 constants the search already runs no slower than
-the switch LLVM makes of the chain; shorter lists keep the comparisons.
+costs O(log n) comparisons. A step of the search costs more than a comparison with
+a constant, above all for strings, which the search compares in order. So shorter
+lists keep the comparisons, and the bound on their length trades the time per row
+for the time to compile them.
 
 A constant enters the table only when `=` with `x` compares values: integers and
 dates, INT64 decimals rescaled exactly to the scale of `x`, floats in the type `=`

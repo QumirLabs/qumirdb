@@ -393,13 +393,10 @@ TAggregateTaskEstimate EstimateAggregateTask(
 
 int64_t AggregateRowLayoutMinGroups(int64_t rowBytes, size_t stateWords)
 {
-    // The swiss table reads one array per state word, so the more words a
-    // group has, the smaller the table from which the row layout is faster.
-    // AggregateTable.DISABLED_LayoutMicrobenchmark measured the crossover
-    // with one task per worker (18), as a parallel aggregate runs: the row
-    // table holds about 8 MiB there with one state word, 3 MiB with two,
-    // 1-1.5 MiB with four, and rows are faster at every size with eight, for
-    // i64 and (i64, i32) keys alike. 8 MiB / words^1.5 follows those points.
+    // A swiss update reads one array per state word, a row update about two cache lines, but
+    // it costs more while the table is cached. So rows pay once the table outgrows the cache
+    // a task has when every worker runs one, the sooner the more words there are. The formula
+    // fits the crossovers of AggregateTable.DISABLED_LayoutMicrobenchmark with such tasks.
     constexpr double OneWordBytes = 8 << 20;
     const double words = static_cast<double>(std::max<size_t>(stateWords, 1));
     const double bytes = OneWordBytes / (words * std::sqrt(words));

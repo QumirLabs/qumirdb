@@ -1853,8 +1853,8 @@ TTypePtr Expand(
     uint64_t& counter);
 
 // An IN list with this many constants is one lookup in a sorted table: LLVM compiles a
-// comparison per item in time superlinear in their number, and from 16 constants on the
-// lookup also runs no slower than the comparisons (measured in #606).
+// comparison per item in time superlinear in their number, the lookup in constant time.
+// Per row the lookup overtakes the comparisons no sooner, and for strings much later.
 constexpr size_t InTableMinItems = 16;
 
 using TNumericConstant = std::variant<int64_t, float, double>;

@@ -30,9 +30,9 @@ TKernelExtentCache* CurrentExtentCache() noexcept {
         : nullptr;
 }
 
-// Room to move the payload of a big block to the start of a page. On macOS a scanned
-// column starts there too, and with the payload right behind the header, at page + 48,
-// the column loop of the projection in TPC-H q6 took 5% more cycles (M5 Pro).
+// Room to move the payload of a big block to the start of a page, where a scanned column starts
+// too. Right behind the header, wide vector stores cross a cache line, and a store a few lines
+// ahead of the loads of a loop in the low address bits can hold them up (4 KiB aliasing).
 size_t PageSlack(size_t size) noexcept {
     constexpr size_t bigBlock = size_t{64} << 10;
     static const auto page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
