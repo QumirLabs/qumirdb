@@ -1,0 +1,27 @@
+(query
+  (select
+    (select-list
+      (item
+        k
+      )
+    )
+    (from
+      (table t)
+    )
+    (where
+      (subquery in k (query
+        (select
+          (select-list
+            (item
+              k
+            )
+          )
+          (from
+            (table events)
+          )
+        )
+      )
+      )
+    )
+  )
+)

@@ -1,0 +1,27 @@
+(query
+  (select
+    (select-list
+      (item
+        k
+      )
+      (item
+        (subquery scalar (query
+          (select
+            (select-list
+              (item
+                (call max k)
+              )
+            )
+            (from
+              (table events)
+            )
+          )
+        )
+        )
+      )
+    )
+    (from
+      (table t)
+    )
+  )
+)

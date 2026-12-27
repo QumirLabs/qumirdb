@@ -1,0 +1,17 @@
+(query
+  (select
+    (select-list
+      (item
+        k
+      )
+    )
+    (from
+      (unknown-table)
+    )
+  )
+  (order-by
+    (order asc
+      k
+    )
+  )
+)

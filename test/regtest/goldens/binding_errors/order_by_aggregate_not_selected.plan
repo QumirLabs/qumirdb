@@ -1,0 +1,2 @@
+Error: ORDER BY on an aggregate not in the select list is not supported @ Line: 1, Byte: 37, Column: 37
+

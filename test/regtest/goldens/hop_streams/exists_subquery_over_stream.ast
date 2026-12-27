@@ -1,0 +1,30 @@
+(query
+  (select
+    (select-list
+      (item
+        k
+      )
+    )
+    (from
+      (table t)
+    )
+    (where
+      (subquery exists (query
+        (select
+          (select-list
+            (item
+              1
+            )
+          )
+          (from
+            (table events as s)
+          )
+          (where
+            (== |s.k| |t.k|)
+          )
+        )
+      )
+      )
+    )
+  )
+)

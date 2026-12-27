@@ -1,0 +1,1 @@
+SELECT k FROM t WHERE EXISTS (SELECT 1 FROM events s WHERE s.k = t.k);

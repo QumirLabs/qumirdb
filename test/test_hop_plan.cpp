@@ -86,11 +86,6 @@ std::vector<std::string> ColumnNames(const IOperator& op) {
     return names;
 }
 
-std::string BuildError(const std::string& sql, std::map<std::string, ITable*>& tables) {
-    auto plan = TryBuildSqlPlan(sql, tables);
-    return plan ? "" : plan.error().ToString();
-}
-
 // The records of the `T` tasks of `plan` lowered on `table`.
 template <class T>
 std::vector<T> LoweredNodes(const TOperatorPtr& plan, NScheduler::EJoinTableKind table) {
@@ -150,28 +145,6 @@ TEST(HopPlan, TableNamedHop) {
     auto plan = TryBuildSqlPlan("SELECT x FROM hop", tables);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
     EXPECT_FALSE(Find<THopOperator>(*plan));
-}
-
-TEST(HopPlan, Errors) {
-    NQdb::TMockSource t({"ts", "x"});
-    std::map<std::string, ITable*> tables = {{"t", &t}};
-
-    EXPECT_NE(BuildError("SELECT x FROM HOP(t, nope, 5, 10)", tables).find("not found"), std::string::npos);
-    EXPECT_NE(BuildError("SELECT x FROM HOP(t, ts, 0, 10)", tables).find("slide must be positive"), std::string::npos);
-    EXPECT_NE(BuildError("SELECT x FROM HOP(t, ts, 10, 5)", tables).find("not be less than the slide"), std::string::npos);
-    EXPECT_NE(BuildError("SELECT x FROM HOP(t, ts, 5, 10, 5)", tables).find("offset must be less"), std::string::npos);
-    EXPECT_NE(BuildError("SELECT x FROM HOP(t, ts, 1, 5000)", tables).find("more than"), std::string::npos);
-    EXPECT_NE(BuildError("SELECT x FROM HOP((SELECT ts, x AS window_start FROM t), ts, 5, 10)", tables)
-        .find("HOP input column window_start clashes with the window column"), std::string::npos);
-    EXPECT_NE(BuildError("SELECT x FROM HOP((SELECT ts, x AS window_end FROM t), ts, 5, 10)", tables)
-        .find("HOP input column window_end clashes with the window column"), std::string::npos);
-    // The window columns belong to the HOP relation, not to its input.
-    EXPECT_NE(BuildError("SELECT t.window_start FROM HOP(t, ts, 5, 10)", tables)
-        .find("unknown input column: t.window_start"), std::string::npos);
-    EXPECT_NE(BuildError("SELECT hop.window_end FROM HOP(t, ts, 5, 10) AS h", tables)
-        .find("unknown input column: hop.window_end"), std::string::npos);
-    EXPECT_NE(BuildError("SELECT window_start FROM HOP(t, ts, 5, 10), (SELECT x AS window_start FROM t) s", tables)
-        .find("ambiguous"), std::string::npos);
 }
 
 TEST(HopPlan, PredicateOnInputColumnsGoesBelowHop) {
@@ -355,46 +328,6 @@ TEST(HopPlan, RuntimeFilterReachesTheScanBelowHop) {
     EXPECT_EQ(scan->RuntimeFilterUses.front().ProbeKeys, std::vector<std::string>{"f.k"});
 }
 
-TEST(HopPlan, RefusedOverHop) {
-    NQdb::TMockSource t({"ts", "x"});
-    NQdb::TMockSource u({"ts", "y"});
-    std::map<std::string, ITable*> tables = {{"t", &t}, {"u", &u}};
-
-    const std::vector<std::pair<std::string, std::string>> cases = {
-        {"SELECT x FROM HOP(t, ts, 5, 10) ORDER BY x", "ORDER BY over HOP"},
-        {"SELECT x, count(*) AS c FROM HOP(t, ts, 5, 10) GROUP BY x ORDER BY c", "ORDER BY over HOP"},
-        {"SELECT x FROM HOP(t, ts, 5, 10) LIMIT 3", "LIMIT over HOP"},
-        {"SELECT DISTINCT x FROM HOP(t, ts, 5, 10)", "SELECT DISTINCT over HOP"},
-        {"SELECT x, rank() OVER (ORDER BY ts) FROM HOP(t, ts, 5, 10)", "a window function over HOP"},
-        {"SELECT x FROM HOP(t, ts, 5, 10) UNION ALL SELECT x FROM t", "UNION, INTERSECT or EXCEPT over HOP"},
-        {"SELECT x FROM HOP(t, ts, 5, 10) INTERSECT SELECT x FROM t", "UNION, INTERSECT or EXCEPT over HOP"},
-        {"SELECT x FROM t EXCEPT SELECT y FROM HOP(u, ts, 5, 10)", "UNION, INTERSECT or EXCEPT over HOP"},
-        {"SELECT x FROM t WHERE x IN (SELECT y FROM HOP(u, ts, 5, 10))", "a subquery over HOP"},
-        {"SELECT x FROM t WHERE EXISTS (SELECT 1 FROM HOP(u, ts, 5, 10) h WHERE h.y = t.x)", "a subquery over HOP"},
-        {"SELECT x, (SELECT count(*) FROM HOP(u, ts, 5, 10)) FROM t", "a subquery over HOP"},
-        {"SELECT x FROM t WHERE x > (SELECT max(y) FROM HOP(u, ts, 5, 10) h WHERE h.y = t.x)", "a subquery over HOP"},
-        {"WITH w AS (SELECT y FROM HOP(u, ts, 5, 10)) SELECT x FROM t WHERE x IN (SELECT y FROM w)",
-            "a subquery over HOP"},
-        {"SELECT max(c) FROM (SELECT x, count(*) AS c FROM HOP(t, ts, 5, 10) GROUP BY x) s",
-            "an aggregate over an aggregate over HOP"},
-        {"SELECT x, count(*) FROM HOP(t, ts, 5, 10) GROUP BY ROLLUP(x)", "GROUPING SETS, ROLLUP or CUBE over HOP"},
-        {"SELECT x FROM HOP((SELECT ts, x FROM HOP(t, ts, 5, 10)), ts, 5, 10)", "HOP over HOP"},
-        {"WITH w AS (SELECT ts, x FROM HOP(t, ts, 5, 10)) SELECT a.x FROM w a JOIN w b ON a.x = b.x", "both sides"},
-        {"SELECT a.x FROM HOP(t, ts, 5, 10) a JOIN HOP(u, ts, 5, 10) b ON a.x = b.y", "both sides"},
-        {"SELECT count(*) FROM HOP(t, ts, 5, 10) a, HOP(u, ts, 5, 10) b WHERE a.x = b.y", "both sides"},
-        {"WITH w AS (SELECT ts, x FROM HOP(t, ts, 5, 10)) SELECT count(*) FROM w a, w b WHERE a.x = b.x", "both sides"},
-        {"WITH s AS (SELECT x, count(*) AS c FROM HOP(t, ts, 5, 10) GROUP BY x) "
-            "SELECT s.c FROM s, HOP(u, ts, 5, 10) h WHERE s.x = h.y", "both sides"},
-        {"SELECT count(*) FROM u LEFT JOIN HOP(t, ts, 5, 10) h ON h.x = u.y", "null-supplying side"},
-        {"SELECT count(*) FROM HOP(t, ts, 5, 10) h RIGHT JOIN u ON h.x = u.y", "null-supplying side"},
-        {"SELECT count(*) FROM HOP(t, ts, 5, 10) h FULL JOIN u ON h.x = u.y", "null-supplying side"},
-        {"SELECT count(*) FROM u FULL JOIN HOP(t, ts, 5, 10) h ON h.x = u.y", "null-supplying side"},
-    };
-    for (const auto& [sql, error] : cases) {
-        EXPECT_NE(BuildError(sql, tables).find(error), std::string::npos) << sql << ": " << BuildError(sql, tables);
-    }
-}
-
 TEST(StreamPlan, Windowing) {
     NQdb::TMockSource s({"ts", "k"});
     s.Stream = true;
@@ -515,14 +448,6 @@ TEST(StreamPlan, OuterJoinPreservesTheStream) {
         ASSERT_NE(build, EJoinBuildSide::Auto) << sql;
         EXPECT_FALSE(Reads(build == EJoinBuildSide::Left ? join->Left() : join->Right(), s)) << sql;
     }
-    for (const std::string sql : {
-        "SELECT t.v FROM t LEFT JOIN s ON s.k = t.k",
-        "SELECT t.v FROM s RIGHT JOIN t ON s.k = t.k",
-        "SELECT t.v FROM s FULL JOIN t ON s.k = t.k",
-    }) {
-        EXPECT_NE(BuildError(sql, tables).find("a stream on the null-supplying side"), std::string::npos)
-            << sql << ": " << BuildError(sql, tables);
-    }
 }
 
 // A keyless inner join streams the stream and broadcasts the table, even the far larger one;
@@ -616,39 +541,6 @@ TEST(StreamPlan, WindowedAggregateTakesTheEventTime) {
             }
         }
         EXPECT_GT(sinks, 0u) << sql;
-    }
-}
-
-TEST(StreamPlan, RefusedOverStream) {
-    NQdb::TMockSource s({"ts", "k"});
-    s.Stream = true;
-    NQdb::TMockSource r({"ts", "k"});
-    r.Stream = true;
-    NQdb::TMockSource t({"ts", "k"});
-    std::map<std::string, ITable*> tables = {{"s", &s}, {"r", &r}, {"t", &t}};
-
-    const std::vector<std::pair<std::string, std::string>> cases = {
-        {"SELECT count(*) FROM s", "an aggregate over a stream"},
-        {"SELECT t.k, count(*) FROM s JOIN t ON s.k = t.k GROUP BY t.k", "an aggregate over a stream"},
-        {"SELECT count(DISTINCT k) FROM HOP(s, ts, 5, 10)", "COUNT(DISTINCT) over a stream"},
-        {"SELECT k, count(*) FROM HOP(s, ts, 5, 10) GROUP BY ROLLUP(k)", "GROUPING SETS, ROLLUP or CUBE over HOP"},
-        {"SELECT k FROM s ORDER BY k", "ORDER BY over a stream"},
-        {"SELECT k FROM s LIMIT 3", "LIMIT over a stream"},
-        {"SELECT DISTINCT k FROM s", "SELECT DISTINCT over a stream"},
-        {"SELECT k, rank() OVER (ORDER BY ts) FROM s", "a window function over a stream"},
-        {"SELECT k FROM s UNION ALL SELECT k FROM t", "UNION, INTERSECT or EXCEPT over a stream"},
-        {"SELECT k FROM t WHERE k IN (SELECT k FROM s)", "a subquery over a stream"},
-        {"SELECT k FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.k)", "a subquery over a stream"},
-        {"SELECT k, (SELECT max(k) FROM s) FROM t", "a subquery over a stream"},
-        {"SELECT s.k FROM s JOIN r ON s.k = r.k", "two streams"},
-        {"SELECT count(*) FROM HOP(s, ts, 5, 10) a, r WHERE a.k = r.k", "two streams"},
-        {"WITH w AS (SELECT k FROM s) SELECT a.k FROM w a JOIN w b ON a.k = b.k", "two streams"},
-        {"SELECT s.k FROM s JOIN HOP(t, ts, 5, 10) h ON s.k = h.k", "a stream with HOP over a table"},
-        {"SELECT k FROM HOP((SELECT ts, k FROM HOP(s, ts, 5, 10)), ts, 5, 10)", "HOP over HOP"},
-        {"SELECT k FROM HOP(s, ts, 5, 10) ORDER BY k", "ORDER BY over HOP"},
-    };
-    for (const auto& [sql, error] : cases) {
-        EXPECT_NE(BuildError(sql, tables).find(error), std::string::npos) << sql << ": " << BuildError(sql, tables);
     }
 }
 

@@ -155,6 +155,7 @@ TEST(SqlLexer, BacktickIdentifier) {
 }
 
 TEST(SqlLexer, QuotedIdentifierCannotSpellAnInternalName) {
+    // An internal name holds U+0001, which check_text.py forbids in a regtest SQL file.
     EXPECT_THROW(Tokenize("\"" + NQdb::InternalName("window_start") + "\""), NQumir::TError);
     EXPECT_THROW(Tokenize("`a" + NQdb::InternalName("b") + "`"), NQumir::TError);
     EXPECT_EQ(Tokenize("\"$window_start\"").at(0).Name, "$window_start");
@@ -172,18 +173,6 @@ TEST(SqlLexer, BlockComment) {
         RawTokens("select /* comment */ a"),
         (std::vector<std::string>{"select", "a"})
     );
-}
-
-TEST(SqlLexer, UnterminatedStringThrows) {
-    EXPECT_THROW(Tokenize("'abc"), std::runtime_error);
-}
-
-TEST(SqlLexer, UnterminatedDollarQuotedStringThrows) {
-    EXPECT_THROW(Tokenize("$$abc"), std::runtime_error);
-}
-
-TEST(SqlLexer, UnterminatedBlockCommentThrows) {
-    EXPECT_THROW(Tokenize("select /* abc"), std::runtime_error);
 }
 
 TEST(SqlParser, CreateOrReplaceModule) {

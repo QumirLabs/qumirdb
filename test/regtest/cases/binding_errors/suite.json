@@ -55,6 +55,13 @@
     "ungrouped_column_in_having.sql": {},
     "ungrouped_column_qualified.sql": {},
     "ungrouped_expression.sql": {},
+    "order_by_aggregate_not_selected.sql": {},
+    "order_by_distinct_aggregate_not_selected.sql": {},
+    "unterminated_block_comment.sql": {},
+    "unterminated_dollar_quoted_string.sql": {},
+    "unterminated_string.sql": {},
+    "window_in_having.sql": {},
+    "window_in_where.sql": {},
     "window_in_join_on.sql": {}
   }
 }

@@ -1,0 +1,1 @@
+WITH c AS (SELECT w FROM HOP(s, ts, 5, 10)) SELECT v FROM e WHERE v IN (SELECT w FROM c);

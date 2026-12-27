@@ -1,0 +1,12 @@
+(query
+  (select
+    (select-list
+      (item
+        k
+      )
+    )
+    (from
+      (unknown-table)
+    )
+  )
+)
