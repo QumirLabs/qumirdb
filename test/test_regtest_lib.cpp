@@ -516,7 +516,7 @@ TEST(RegSuiteInfrastructure, RuntimeErrorIsCanonizedInErrorGolden) {
     EXPECT_NE(canonized.Plan.Actual.find("source t"), std::string::npos);
     EXPECT_FALSE(canonized.Result);
     ASSERT_TRUE(canonized.Error);
-    // An exception that is not a TError has no location.
+    // A runtime error has no source location.
     EXPECT_EQ(canonized.Error->Actual, "Runtime error: abs overflow for i64\n");
     NRegTest::CommitGoldens(tests);
     EXPECT_TRUE(fs::is_regular_file(tests[0].ErrorGolden));

@@ -116,7 +116,7 @@ using TOptionalPair = std::tuple<std::optional<int64_t>, std::optional<int64_t>>
 using TWatermarks = std::vector<std::pair<size_t, uint64_t>>;
 
 // Runs `run`, which must fail the join with `error`: qdb_kernel_fail throws a logic_error
-// natively, a runtime_error from the VM.
+// natively, a TError from the VM.
 template <class TRun>
 void ExpectKernelFailure(TRun&& run, const std::string& error) {
     try {
