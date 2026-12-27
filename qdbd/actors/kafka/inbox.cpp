@@ -60,6 +60,11 @@ bool TKafkaInbox::Full() const {
     return Full_.load();
 }
 
+void TKafkaInbox::MarkIdle(int64_t next) {
+    IdleAt_.store(next, std::memory_order_release);
+    WakeScan();
+}
+
 std::optional<TKafkaMessage> TKafkaInbox::Pop() {
     if (Failed_.load(std::memory_order_acquire)) {
         throw std::runtime_error(Error_);
@@ -67,7 +72,9 @@ std::optional<TKafkaMessage> TKafkaInbox::Pop() {
     if (CurrentPos_ == Current_.size() && !Take()) {
         return std::nullopt;
     }
-    return std::move(Current_[CurrentPos_++]);
+    auto& message = Current_[CurrentPos_++];
+    Taken_ = message.Offset + 1;
+    return std::move(message);
 }
 
 TKafkaInbox::EWait TKafkaInbox::Wait() {
@@ -90,6 +97,13 @@ TKafkaInbox::EWait TKafkaInbox::Wait() {
 void TKafkaInbox::Close() {
     Closed_.store(true, std::memory_order_release);
     Changed_();
+}
+
+bool TKafkaInbox::Idle() const {
+    // A message pushed since must not follow an idle mark: the merges would pass its rows by.
+    // Bytes_ counts a batch before it is queued.
+    return IdleAt_.load(std::memory_order_acquire) == Taken_ && CurrentPos_ == Current_.size()
+        && Bytes_.load() == 0;
 }
 
 bool TKafkaInbox::Take() {

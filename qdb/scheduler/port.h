@@ -20,8 +20,8 @@ struct TInputPort {
 
     // For a task that takes no watermark: one on its lane is a bug (std::logic_error).
     EFetchResult Fetch(TRowSet& rowSet) const;
-    // OK with a row set, or WATERMARK with its time in `watermark`.
-    EFetchResult Fetch(TRowSet& rowSet, uint64_t& watermark) const;
+    // OK with a row set, or WATERMARK with a watermark or an idle mark in `watermark`.
+    EFetchResult Fetch(TRowSet& rowSet, TWatermark& watermark) const;
 };
 
 struct TOutputPort {
@@ -32,15 +32,15 @@ struct TOutputPort {
     bool CanPush() const;
     bool Push(TRowSet&& rowSet) const;
     // A watermark counts no rows or bytes.
-    bool PushWatermark(uint64_t time) const;
+    bool PushWatermark(TWatermark watermark) const;
     void Finish() const;
 };
 
-// A watermark a task passes on. A run that holds one only pushes it, before the task
-// reads on, so it never overtakes a row set. The run then answers OK, which wakes the
-// consumer; NEED_DATA would not.
+// A watermark or an idle mark a task passes on. A run that holds one only pushes it,
+// before the task reads on, so it never overtakes a row set. The run then answers OK,
+// which wakes the consumer; NEED_DATA would not.
 struct TPendingWatermark {
-    std::optional<uint64_t> Time;
+    std::optional<TWatermark> Mark;
 
     // OK once pushed; BLOCKED_OUTPUT while the output is full, and it stays pending.
     ETaskResult Push(const TOutputPort& output);

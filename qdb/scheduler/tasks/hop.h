@@ -13,6 +13,7 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -81,7 +82,9 @@ std::shared_ptr<const THopCode> MakeHopCode(TKernelCompiler::THopDispatch kernel
 //
 // A watermark W of the input becomes W', the start of the first window that holds W,
 // sent when it rises. It bounds the window grid, not an output column: every later row
-// belongs to windows that start at or after W', so its time is >= W' too.
+// belongs to windows that start at or after W', so its time is >= W' too. An idle mark,
+// and the watermark that ends it, go on at once with the W' of their time; after rows, the
+// next mark goes on even when W' has not moved.
 class THopTask final : public ITask {
 public:
     THopTask(std::shared_ptr<const THopCode> code, TInputPort input, TOutputPort output);
@@ -117,7 +120,8 @@ private:
     TRowSet Pending_ = {};
     bool HasPending_ = false;
     TPendingWatermark Watermark_;
-    uint64_t SentBound_ = 0;
+    // As TSourceTask::SentWatermark_: none after a batch that followed an idle mark.
+    std::optional<TWatermark> SentBound_ = TWatermark{};
     bool OutputFinished_ = false;
 };
 

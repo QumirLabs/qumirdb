@@ -3194,8 +3194,8 @@ TEST_P(WindowedAggregateKernelTask, FailsOnALateRow) {
             run.Add(second.RowSet());
             FAIL() << "the aggregate took a row of window " << late;
         } catch (const std::exception& e) {
-            EXPECT_NE(std::string(e.what()).find("windowed aggregate: a row of a window that has closed"),
-                std::string::npos) << e.what();
+            EXPECT_NE(std::string(e.what()).find("windowed aggregate: a row of a closed window: a partition that was "
+                "idle came back below the watermark"), std::string::npos) << e.what();
         }
     }
 }

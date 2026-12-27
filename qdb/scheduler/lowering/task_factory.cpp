@@ -22,7 +22,11 @@ std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode(bool watermark)
     auto code = std::make_shared<NScheduler::TSourceCode>(next(false), next(true), bindWake);
     if (watermark) {
         code->Watermark = [](void* state) {
-            return static_cast<TSchedulerSourceState*>(state)->Source->Watermark();
+            const auto& source = *static_cast<TSchedulerSourceState*>(state)->Source;
+            return TWatermark{
+                .Tag = source.Idle() ? TWatermark::IdleTag : TWatermark::ActiveTag,
+                .Time = source.Watermark(),
+            };
         };
         code->LateRows = [](void* state) {
             return static_cast<TSchedulerSourceState*>(state)->Source->LateRows();

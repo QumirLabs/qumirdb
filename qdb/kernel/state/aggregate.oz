@@ -530,15 +530,16 @@
       (return (cast state <ptr u8>))))
 
   ;; The aggregate of the window that starts at `start`, opened when it is new; null when its table
-  ;; cannot be initialized. A row of a closed window is late: HOP's bound promised none, so it is a
-  ;; broken invariant that fails the query.
+  ;; cannot be initialized. A row of a closed window is late: the merges left its partition out of
+  ;; their minimum while it was idle, and it came back below their watermark. It fails the query.
   (fun qdb_windowed_aggregate_window
        ((var states <ptr WindowedAggregateState>) (var start u64) (var batch <ref TRowSet>))
        -> <ptr AggregateState>
     (block
       (var windowed = (index states 0))
       (if (< start (field windowed Bound))
-        (block (call qdb_kernel_fail "windowed aggregate: a row of a window that has closed")))
+        (block (call qdb_kernel_fail
+          "windowed aggregate: a row of a closed window: a partition that was idle came back below the watermark")))
       (var windows = (field windowed Windows))
       (var count = (field windowed Count))
       ;; The first window that starts at or after `start`. Windows mostly open in start order, so

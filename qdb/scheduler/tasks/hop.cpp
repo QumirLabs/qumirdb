@@ -282,14 +282,14 @@ ETaskResult THopTask::Execute() {
     if (!Output_.CanPush()) {
         return ETaskResult::BLOCKED_OUTPUT;
     }
-    if (Watermark_.Time) {
+    if (Watermark_.Mark) {
         return Watermark_.Push(Output_);
     }
     if (!HasPending_) {
         // A batch without a window costs no trip through the ready queue.
         while (!NextWindow(Pending_)) {
             TRowSet batch = {};
-            uint64_t watermark = 0;
+            TWatermark watermark;
             const auto fetch = Input_.Fetch(batch, watermark);
             if (fetch == EFetchResult::NO_DATA) {
                 return ETaskResult::NEED_DATA;
@@ -301,13 +301,17 @@ ETaskResult THopTask::Execute() {
             }
             if (fetch == EFetchResult::WATERMARK) {
                 // The bound moves once per slide.
-                const auto bound = WindowStartBound(Code_->Plan, watermark);
-                if (bound > SentBound_) {
+                const TWatermark bound{
+                    .Tag = watermark.Tag, .Time = WindowStartBound(Code_->Plan, watermark.Time)};
+                if (!SentBound_ || bound.Time > SentBound_->Time || bound.Idle() != SentBound_->Idle()) {
                     SentBound_ = bound;
-                    Watermark_.Time = bound;
+                    Watermark_.Mark = bound;
                     return Watermark_.Push(Output_);
                 }
                 continue;
+            }
+            if (SentBound_ && SentBound_->Idle()) {
+                SentBound_.reset();
             }
             OpenBatch(batch);
         }

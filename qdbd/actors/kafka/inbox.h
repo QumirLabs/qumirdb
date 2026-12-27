@@ -46,6 +46,10 @@ public:
     bool Closed() const;
     // The actor has paused the partition, or is about to, until the scan takes the inbox to half.
     bool Full() const;
+    // The read has had no message for the idle timeout of its table, and `next`, the offset after
+    // the last message it pushed (0 for none), is the end of the partition: the scan is idle once
+    // it has taken that message, until it takes another.
+    void MarkIdle(int64_t next);
 
     // The scan's side. The oldest message; none while the inbox is empty. Throws
     // std::runtime_error once the read failed.
@@ -55,6 +59,9 @@ public:
     EWait Wait();
     // The scan is gone: the actor drops the partition.
     void Close();
+    // Whether the scan has taken the messages up to the end that MarkIdle named, and no other
+    // has come.
+    bool Idle() const;
 
 private:
     void WakeScan();
@@ -73,11 +80,15 @@ private:
     std::atomic<bool> Ended_ = false;
     std::atomic<bool> Failed_ = false;
     std::atomic<bool> Closed_ = false;
+    // The offset MarkIdle named, -1 before the first.
+    std::atomic<int64_t> IdleAt_ = -1;
     // Set once, before Failed_.
     std::string Error_;
-    // The scan's only: the batch it hands out and its next message.
+    // The scan's only: the batch it hands out, its next message, and the offset after the last
+    // message taken.
     std::vector<TKafkaMessage> Current_;
     size_t CurrentPos_ = 0;
+    int64_t Taken_ = 0;
 };
 
 } // namespace NKafka

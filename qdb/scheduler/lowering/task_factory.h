@@ -33,8 +33,8 @@ struct TSchedulerSourceState {
 };
 
 // Source code that reads TSchedulerSourceState::Source until it ends; it waits while the source does.
-// With `watermark` it reports the source's Watermark() and LateRows(): only an event-time scan has
-// them, so the others make no call for them.
+// With `watermark` it reports the source's Watermark(), Idle() and LateRows(): only an event-time
+// scan has them, so the others make no call for them.
 std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode(bool watermark);
 
 struct TLimitBlockingState : TProcessorTaskState<TLimitBlockingState> {

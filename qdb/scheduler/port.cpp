@@ -17,7 +17,7 @@ EFetchResult TInputPort::Fetch(TRowSet& rowSet) const {
     return result;
 }
 
-EFetchResult TInputPort::Fetch(TRowSet& rowSet, uint64_t& watermark) const {
+EFetchResult TInputPort::Fetch(TRowSet& rowSet, TWatermark& watermark) const {
     const auto result = Connection
         ? Connection->Fetch(Lane, rowSet, &watermark)
         : EFetchResult::FINISHED;
@@ -45,8 +45,8 @@ bool TOutputPort::Push(TRowSet&& rowSet) const {
     return pushed;
 }
 
-bool TOutputPort::PushWatermark(uint64_t time) const {
-    return !Connection || Connection->PushWatermark(Lane, time);
+bool TOutputPort::PushWatermark(TWatermark watermark) const {
+    return !Connection || Connection->PushWatermark(Lane, watermark);
 }
 
 void TOutputPort::Finish() const {
@@ -56,10 +56,10 @@ void TOutputPort::Finish() const {
 }
 
 ETaskResult TPendingWatermark::Push(const TOutputPort& output) {
-    if (!output.PushWatermark(*Time)) {
+    if (!output.PushWatermark(*Mark)) {
         return ETaskResult::BLOCKED_OUTPUT;
     }
-    Time.reset();
+    Mark.reset();
     return ETaskResult::OK;
 }
 

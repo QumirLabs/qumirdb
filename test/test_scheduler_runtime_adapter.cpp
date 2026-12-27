@@ -414,16 +414,18 @@ TEST(SchedulerRuntimeAdapter, SourceTaskWaitsAfterADroppedBatch) {
 }
 
 // A stream source: each call hands out a batch of `Rows` rows, or waits for none, and
-// then vouches for the times below `Watermark`.
+// then vouches for the times below `Watermark`, idle or not.
 struct TStreamCall {
     int64_t Rows = 0;
     uint64_t Watermark = 0;
+    bool Idle = false;
 };
 
 struct TStreamState {
     std::vector<TStreamCall> Calls;
     size_t Next = 0;
     uint64_t Watermark = 0;
+    bool Idle = false;
 };
 
 std::shared_ptr<TSourceCode> StreamCode() {
@@ -434,6 +436,7 @@ std::shared_ptr<TSourceCode> StreamCode() {
         }
         const auto call = stream.Calls[stream.Next++];
         stream.Watermark = call.Watermark;
+        stream.Idle = call.Idle;
         if (!call.Rows) {
             return ETaskResult::WAITING;
         }
@@ -441,7 +444,8 @@ std::shared_ptr<TSourceCode> StreamCode() {
         return ETaskResult::OK;
     });
     code->Watermark = [](void* raw) {
-        return static_cast<TStreamState*>(raw)->Watermark;
+        const auto& stream = *static_cast<TStreamState*>(raw);
+        return TWatermark{.Tag = stream.Idle ? TWatermark::IdleTag : TWatermark::ActiveTag, .Time = stream.Watermark};
     };
     return code;
 }
@@ -461,6 +465,23 @@ TEST(SchedulerRuntimeAdapter, SourceTaskSendsItsWatermarkAfterTheRowsAndBeforeAW
     EXPECT_EQ(source.Execute(), ETaskResult::OK);
     EXPECT_EQ(source.Execute(), ETaskResult::FINISHED);
     EXPECT_EQ(LaneItems(connection), (std::vector<std::string>{"r2", "w10", "w20", "r3", "w30"}));
+}
+
+// Rows end an idle mark at the consumer, so the source sends the next one though its time has
+// not moved: the source went idle again before its next run.
+TEST(SchedulerRuntimeAdapter, SourceTaskSendsAnIdleMarkAgainAfterRows) {
+    auto stream = std::make_shared<TStreamState>(TStreamState{
+        .Calls = {{.Watermark = 10, .Idle = true}, {.Rows = 1, .Watermark = 10, .Idle = true},
+            {.Watermark = 10, .Idle = true}},
+    });
+    TOneToOneConnection connection(8);
+    TSourceTask source(StreamCode(), stream, TOutputPort{.Connection = &connection});
+
+    EXPECT_EQ(source.Execute(), ETaskResult::OK);
+    EXPECT_EQ(source.Execute(), ETaskResult::OK);
+    EXPECT_EQ(source.Execute(), ETaskResult::OK);
+    EXPECT_EQ(source.Execute(), ETaskResult::FINISHED);
+    EXPECT_EQ(LaneItems(connection), (std::vector<std::string>{"i10", "r1", "i10"}));
 }
 
 // A blocked source sends the watermark it vouches for when the lane frees, not the ones
@@ -680,7 +701,7 @@ TEST(SchedulerRuntimeAdapter, UnaryTaskPassesWatermarksInOrder) {
     });
     TUnaryTask task(code, nullptr, TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
     ASSERT_TRUE(input.Push(0, MakeRowSet(1, &destroyCount)));
-    ASSERT_TRUE(input.PushWatermark(0, 5));
+    ASSERT_TRUE(input.PushWatermark(0, {.Time = 5}));
     ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
     input.Finish(0);
 
@@ -706,7 +727,7 @@ TEST(SchedulerRuntimeAdapter, UnaryTaskAnswersOkAfterARetriedWatermark) {
     auto code = std::make_shared<TUnaryCode>([](void*, TRowSet&) {});
     TUnaryTask task(code, nullptr, TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
     ASSERT_TRUE(input.Push(0, MakeRowSet(1, &destroyCount)));
-    ASSERT_TRUE(input.PushWatermark(0, 5));
+    ASSERT_TRUE(input.PushWatermark(0, {.Time = 5}));
 
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(task.Execute(), ETaskResult::BLOCKED_OUTPUT);
@@ -738,14 +759,14 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
         TRowSet rowSet{};
-        uint64_t watermark = 0;
+        TWatermark watermark;
         const auto fetch = Input_.Fetch(rowSet, watermark);
         if (fetch == EFetchResult::OK) {
             Release(&rowSet);
             return ETaskResult::OK;
         }
         if (fetch == EFetchResult::WATERMARK) {
-            Seen_.store(watermark, std::memory_order_release);
+            Seen_.store(watermark.Time, std::memory_order_release);
             return ETaskResult::FINISHED;
         }
         return fetch == EFetchResult::FINISHED ? ETaskResult::FINISHED : ETaskResult::NEED_DATA;
@@ -781,7 +802,7 @@ void ExpectWatermarkWhileTheSourceWaits(EWatermarkHead head, std::shared_ptr<con
     };
     auto sourceCode = std::make_shared<TSourceCode>(next, next);
     sourceCode->Watermark = [](void* raw) {
-        return static_cast<TWaitingStream*>(raw)->Watermark;
+        return TWatermark{.Time = static_cast<TWaitingStream*>(raw)->Watermark};
     };
 
     TTaskGraph graph;
@@ -1880,7 +1901,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleSendsAWatermarkOncePerLane) {
     TOneToOneConnection left(8);
     TOneToOneConnection right(8);
     ASSERT_TRUE(input.Push(0, MakeInt64RowSet({0, 1, 2}, &destroyCount)));
-    ASSERT_TRUE(input.PushWatermark(0, 40));
+    ASSERT_TRUE(input.PushWatermark(0, {.Time = 40}));
     ASSERT_TRUE(input.Push(0, MakeInt64RowSet({3, 4}, &destroyCount)));
     input.Finish(0);
 
@@ -1920,7 +1941,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleSendsAWatermarkBeforeItsFirstBatch) {
     TOneToOneConnection input(4);
     TOneToOneConnection left(8);
     TOneToOneConnection right(8);
-    ASSERT_TRUE(input.PushWatermark(0, 7));
+    ASSERT_TRUE(input.PushWatermark(0, {.Time = 7}));
     ASSERT_TRUE(input.Push(0, MakeInt64RowSet({0, 1}, &destroyCount)));
     input.Finish(0);
 
@@ -2828,7 +2849,7 @@ TEST(SchedulerRuntimeAdapter, KernelTaskResumesAFlushThatFilledAnOutput) {
     auto task = MakeFlushingKernelTask(
         {{KernelFlushOutput, 1}, {KernelFlushOutput, 2}, {KernelFlushPassed, 0}}, input, output);
     EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
-    ASSERT_TRUE(input.PushWatermark(0, 10));
+    ASSERT_TRUE(input.PushWatermark(0, {.Time = 10}));
 
     EXPECT_EQ(task->Execute(), ETaskResult::OK);
     EXPECT_EQ(task->Execute(), ETaskResult::BLOCKED_OUTPUT);
@@ -2852,7 +2873,7 @@ TEST(SchedulerRuntimeAdapter, KernelTaskRetriesAHeldBoundAfterEachNeedInput) {
         {{KernelFlushHeld, 0}, {KernelFlushHeld, 0}, {KernelFlushHeld, 0}, {KernelFlushPassed, 0},
             {KernelFlushHeld, 0}},
         input, output);
-    ASSERT_TRUE(input.PushWatermark(0, 10));
+    ASSERT_TRUE(input.PushWatermark(0, {.Time = 10}));
     EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
     EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
     EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}}));
@@ -2860,14 +2881,14 @@ TEST(SchedulerRuntimeAdapter, KernelTaskRetriesAHeldBoundAfterEachNeedInput) {
     ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
     EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
     EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}, {0, 10}}));
-    ASSERT_TRUE(input.PushWatermark(0, 20));
+    ASSERT_TRUE(input.PushWatermark(0, {.Time = 20}));
     EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
     ASSERT_TRUE(input.Push(0, MakeRowSet(3, &destroyCount)));
     EXPECT_EQ(task->Execute(), ETaskResult::OK);
     EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"w20"}));
     EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}, {0, 10}, {0, 20}, {0, 20}}));
 
-    ASSERT_TRUE(input.PushWatermark(0, 30));
+    ASSERT_TRUE(input.PushWatermark(0, {.Time = 30}));
     input.Finish(0);
     EXPECT_EQ(task->Execute(), ETaskResult::FINISHED);
     EXPECT_EQ(LaneItems(output), (std::vector<std::string>{}));
@@ -2875,12 +2896,34 @@ TEST(SchedulerRuntimeAdapter, KernelTaskRetriesAHeldBoundAfterEachNeedInput) {
     EXPECT_EQ(destroyCount.load(), 2);
 }
 
+// An idle mark flushes its time and goes on as one. Held, it goes on as a watermark once a
+// batch of its port came: the port is no longer idle.
+TEST(SchedulerRuntimeAdapter, KernelTaskEndsAHeldIdleMarkWithABatch) {
+    std::atomic<int> destroyCount = 0;
+    TOneToOneConnection input(2);
+    TOneToOneConnection output(2);
+    auto task = MakeFlushingKernelTask(
+        {{KernelFlushPassed, 0}, {KernelFlushHeld, 0}, {KernelFlushPassed, 0}}, input, output);
+    ASSERT_TRUE(input.PushWatermark(0, {.Tag = TWatermark::IdleTag, .Time = 10}));
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"i10"}));
+    ASSERT_TRUE(input.PushWatermark(0, {.Tag = TWatermark::IdleTag, .Time = 20}));
+    EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
+    ASSERT_TRUE(input.Push(0, MakeRowSet(1, &destroyCount)));
+    EXPECT_EQ(task->Execute(), ETaskResult::OK);
+    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"w20"}));
+    EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}, {0, 20}, {0, 20}}));
+    input.Finish(0);
+    EXPECT_EQ(task->Execute(), ETaskResult::FINISHED);
+    EXPECT_EQ(destroyCount.load(), 1);
+}
+
 // An answer outside EKernelFlush fails the task.
 TEST(SchedulerRuntimeAdapter, KernelTaskRejectsAFlushAnswerOutsideTheEnum) {
     TOneToOneConnection input(1);
     TOneToOneConnection output(1);
     auto task = MakeFlushingKernelTask({{KernelFlushHeld + 1, 0}}, input, output);
-    ASSERT_TRUE(input.PushWatermark(0, 10));
+    ASSERT_TRUE(input.PushWatermark(0, {.Time = 10}));
     try {
         task->Execute();
         FAIL() << "the task took the answer";
@@ -2900,8 +2943,8 @@ TEST(SchedulerRuntimeAdapter, KernelTaskRetriesHeldBoundsUntilOnePasses) {
     auto task = MakeFlushingKernelTask(
         {{KernelFlushHeld, 0}, {KernelFlushHeld, 0}, {KernelFlushPassed, 0}, {KernelFlushPassed, 0}},
         {&left, &right}, output, &DroppingTwoPortKernelExecute);
-    ASSERT_TRUE(left.PushWatermark(0, 10));
-    ASSERT_TRUE(right.PushWatermark(0, 20));
+    ASSERT_TRUE(left.PushWatermark(0, {.Time = 10}));
+    ASSERT_TRUE(right.PushWatermark(0, {.Time = 20}));
     EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
     EXPECT_EQ(FlushCalls, (TFlushCalls{{0, 10}, {1, 20}}));
 
@@ -2928,7 +2971,7 @@ TEST(SchedulerRuntimeAdapter, KernelTaskPassesNoBoundTheKernelTakes) {
     TOneToOneConnection input(2);
     TOneToOneConnection output(2);
     auto task = MakeFlushingKernelTask({{KernelFlushOutput, 2}, {KernelFlushTaken, 0}}, input, output);
-    ASSERT_TRUE(input.PushWatermark(0, 10));
+    ASSERT_TRUE(input.PushWatermark(0, {.Time = 10}));
     EXPECT_EQ(task->Execute(), ETaskResult::OK);
     EXPECT_EQ(task->Execute(), ETaskResult::NEED_DATA);
     ASSERT_TRUE(input.Push(0, MakeRowSet(1, &destroyCount)));
@@ -4458,7 +4501,7 @@ TEST(SchedulerRuntimeAdapter, CtePlaceholdersBindTheirPortsInTurn) {
 TEST_F(RuntimeFilterTask, PassesAWatermarkInOrder) {
     Push({11, 22}, {});
     EXPECT_EQ(Task_->Execute(), ETaskResult::OK);
-    ASSERT_TRUE(Input_.PushWatermark(0, 7));
+    ASSERT_TRUE(Input_.PushWatermark(0, {.Time = 7}));
     EXPECT_EQ(Task_->Execute(), ETaskResult::BLOCKED_OUTPUT);
     EXPECT_EQ(LaneItems(Output_), (std::vector<std::string>{"r2"}));
     EXPECT_EQ(Task_->Execute(), ETaskResult::OK);

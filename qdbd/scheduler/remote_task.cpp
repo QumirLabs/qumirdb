@@ -94,8 +94,8 @@ ETaskResult TRemoteSinkState::Write(const TRowSet& rowSet, uint32_t segment) {
     return pushed ? ETaskResult::OK : ETaskResult::WAITING;
 }
 
-ETaskResult TRemoteSinkState::WriteWatermark(uint64_t time) {
-    if (!Outbox.TryPush(TQueued{.Item = {.Watermark = {.Time = time}}})) {
+ETaskResult TRemoteSinkState::WriteWatermark(TWatermark watermark) {
+    if (!Outbox.TryPush(TQueued{.Item = {.Watermark = watermark}})) {
         return ETaskResult::WAITING;
     }
     ++Written;
@@ -231,7 +231,7 @@ ETaskResult TRemoteSourceState::Next(TRowSet& rowSet, uint32_t& segment) {
     return ETaskResult::OK;
 }
 
-uint64_t TRemoteSourceState::Watermark() const {
+TWatermark TRemoteSourceState::Watermark() const {
     return LastWatermark;
 }
 
@@ -245,9 +245,12 @@ EFetchResult TRemoteSourceState::Take() {
         }
         // The chunk moves straight out of its cell.
         auto* chunk = std::get_if<TDataChunk>(item);
-        const auto time = chunk ? 0 : std::get<TWatermarkMessage>(*item).Time;
+        TWatermark watermark;
         if (chunk) {
             Current = std::move(*chunk);
+        } else {
+            const auto& message = std::get<TWatermarkMessage>(*item);
+            watermark = {.Tag = message.Idle ? TWatermark::IdleTag : TWatermark::ActiveTag, .Time = message.Time};
         }
         Inbox.Pop();
         // Seqs arrive without gaps, so the pop count is the Seq of this item.
@@ -256,6 +259,8 @@ EFetchResult TRemoteSourceState::Take() {
             ActorChannel.Notify(this);
         }
         if (chunk) {
+            // Its rows end an idle mark: the sender's next one is new even at the same time.
+            LastWatermark.Tag = TWatermark::ActiveTag;
             continue;
         }
         if (Cte) {
@@ -263,13 +268,13 @@ EFetchResult TRemoteSourceState::Take() {
                 + ": a watermark reached a stream that takes none");
         }
         // The sender's lane refuses a lower one, so one here means a broken stream.
-        if (time < LastWatermark) {
+        if (watermark.Time < LastWatermark.Time) {
             throw std::logic_error("remote source " + std::to_string(Id) + ": the watermark went down from "
-                + std::to_string(LastWatermark) + " to " + std::to_string(time));
+                + std::to_string(LastWatermark.Time) + " to " + std::to_string(watermark.Time));
         }
         // An equal one says nothing new, and Next must not wait while the inbox holds more.
-        if (time > LastWatermark) {
-            LastWatermark = time;
+        if (watermark.Time > LastWatermark.Time || watermark.Idle() != LastWatermark.Idle()) {
+            LastWatermark = watermark;
             return EFetchResult::WATERMARK;
         }
     }
@@ -441,8 +446,8 @@ std::pair<std::shared_ptr<const TSinkCode>, std::shared_ptr<TRemoteSinkState>> M
             return static_cast<TRemoteSinkState*>(state)->Finish();
         });
     if (watermarks) {
-        code->WriteWatermark = [](void* state, uint64_t time) {
-            return static_cast<TRemoteSinkState*>(state)->WriteWatermark(time);
+        code->WriteWatermark = [](void* state, TWatermark watermark) {
+            return static_cast<TRemoteSinkState*>(state)->WriteWatermark(watermark);
         };
     }
     auto state = std::make_shared<TRemoteSinkState>(id, actorId, dstTaskId, descriptor, actorChannel, limits);

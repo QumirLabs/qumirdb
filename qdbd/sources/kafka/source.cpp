@@ -180,6 +180,10 @@ uint64_t TKafkaSource::Watermark() const {
     return EventTime_ ? EventTime_->Watermark.Watermark() : 0;
 }
 
+bool TKafkaSource::Idle() const {
+    return Inbox_ && Inbox_->Idle();
+}
+
 uint64_t TKafkaSource::LateRows() const {
     return EventTime_ ? EventTime_->Watermark.Dropped() : 0;
 }

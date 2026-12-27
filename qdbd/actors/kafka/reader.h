@@ -28,12 +28,15 @@ struct TRuntimeResources;
 
 namespace NKafka {
 
-// Where a read of a partition starts and whether it ends.
+// Where a read of a partition starts, whether it ends, and when it is idle.
 struct TKafkaReadMode {
     // At the end offset when the read starts, not at the earliest offset; only without an end.
     bool FromLatest = false;
     // Up to the end offset when the read starts; otherwise until the scan closes its inbox.
     bool Bounded = false;
+    // A read that has taken all the partition has and has had no message for this long is idle
+    // (TKafkaInbox::MarkIdle); zero: never.
+    std::chrono::milliseconds IdleTimeout{0};
 };
 
 // The partition count of a topic, or the error naming the topic and the brokers.

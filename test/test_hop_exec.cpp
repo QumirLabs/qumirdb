@@ -1029,10 +1029,10 @@ TEST_F(HopExec, FinishesAfterTheInput) {
 // offset, then one per slide, after the windows of the rows before it.
 TEST_F(HopExec, WatermarkBecomesAWindowStartBound) {
     THopHarness harness(HopCode(TimeI64, 10, 30, 5), 8, 8);
-    ASSERT_TRUE(harness.Input.PushWatermark(0, 3));
+    ASSERT_TRUE(harness.Input.PushWatermark(0, {.Time = 3}));
     ASSERT_TRUE(harness.Input.Push(0, MakeBatch(RowsAt({7, 8}), {})));
     for (const uint64_t time : {7, 20, 34, 35, 44, 45}) {
-        ASSERT_TRUE(harness.Input.PushWatermark(0, time));
+        ASSERT_TRUE(harness.Input.PushWatermark(0, {.Time = time}));
     }
     std::vector<std::string> items;
     for (int step = 0; step < 20; ++step) {
@@ -1044,6 +1044,25 @@ TEST_F(HopExec, WatermarkBecomesAWindowStartBound) {
         }
     }
     EXPECT_EQ(items, (std::vector<std::string>{"r2", "w5", "w15", "w25"}));
+}
+
+// Rows end an idle mark at the consumer, so the next idle mark goes on though its window start
+// bound has not moved.
+TEST_F(HopExec, SendsAnIdleMarkAgainAfterRows) {
+    THopHarness harness(HopCode(TimeI64, 10, 10), 8, 8);
+    ASSERT_TRUE(harness.Input.PushWatermark(0, {.Tag = TWatermark::IdleTag, .Time = 23}));
+    ASSERT_TRUE(harness.Input.Push(0, MakeBatch(RowsAt({25}), {})));
+    ASSERT_TRUE(harness.Input.PushWatermark(0, {.Tag = TWatermark::IdleTag, .Time = 25}));
+    std::vector<std::string> items;
+    for (int step = 0; step < 10; ++step) {
+        const auto result = harness.Task->Execute();
+        auto taken = LaneItems(harness.Output);
+        items.insert(items.end(), taken.begin(), taken.end());
+        if (result == ETaskResult::NEED_DATA) {
+            break;
+        }
+    }
+    EXPECT_EQ(items, (std::vector<std::string>{"i20", "r1", "i20"}));
 }
 
 TEST_F(HopExec, UnsupportedColumnsFailWhenPrepared) {
@@ -1153,7 +1172,7 @@ TEST_F(HopExec, WindowedAggregateClosesTheWindowsBeforeTheHopBound) {
         return ETaskResult::OK;
     });
     sourceCode->Watermark = [](void* raw) {
-        return static_cast<TTimedStream*>(raw)->Watermark;
+        return TWatermark{.Time = static_cast<TTimedStream*>(raw)->Watermark};
     };
 
     // count(*) and sum(id) by the window start, the HOP column after the input columns.

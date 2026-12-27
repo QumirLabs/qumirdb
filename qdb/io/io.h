@@ -116,6 +116,13 @@ struct ISource {
     {
         return 0;
     }
+    // Whether the source is idle: it has read all its input has for now and had no row for the
+    // idle timeout of its table. Its lane then sends an idle mark, and the merges leave it out of
+    // their minimum watermark until it reads a row (wiki Stream-correctness-plan, stage 4).
+    virtual bool Idle() const
+    {
+        return false;
+    }
     // The late rows it dropped; any thread may read it while the scan runs.
     virtual uint64_t LateRows() const
     {
