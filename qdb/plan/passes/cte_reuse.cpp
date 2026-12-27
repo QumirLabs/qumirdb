@@ -163,8 +163,9 @@ struct TFilteredCost {
     double Pass = 1.0; // the share of the operator's output rows left
 };
 
-// CPU per unit of these costs (TPC-DS SF10, --instrumentation:operators=true): 1.5-2.0 ns
-// for a scan that tests a runtime filter, 0.3-0.7 ns for an aggregate; 3 is the low end.
+// These costs count bytes. A scan decompresses, decodes and tests a byte that an aggregate
+// whose groups fit the cache only adds to a state: up to a few times the work. With more
+// groups the aggregate costs more than the scan, and the weight errs towards the spool.
 constexpr double ScanWeight = 3.0;
 
 struct TScanCosts {

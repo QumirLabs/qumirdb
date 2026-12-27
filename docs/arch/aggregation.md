@@ -278,11 +278,11 @@ rows to pay. An estimate never starts a task in rows, because an estimate that i
 too high would leave a small table in a layout that costs up to twice as much per
 row while it fits in the cache.
 
-- With S state words per group and rows of R bytes, rows are faster from a table
-  of about 8 MiB / S^1.5 bytes (groups * R >= 8 MiB / S^1.5). The bound G is that
-  number of groups. The initial Swiss capacity is capped at the smallest power
-  of two whose 7/8 load can hold G groups. The actual switch occurs at that
-  capacity's growth boundary, which can be above G.
+- Rows are faster from some table size on, and that size falls faster than the
+  number of state words per group grows. The bound G is the number of groups at
+  that size. The initial Swiss capacity is capped at the smallest power of two
+  whose 7/8 load can hold G groups. The actual switch occurs at that capacity's
+  growth boundary, which can be above G.
 - At that rehash the table moves to rows. The rehash would rewrite the table
   anyway, so the move costs about as much: the groups move in their dense order
   and the rest of the batch continues in rows. There is no move back.
@@ -295,13 +295,13 @@ row while it fits in the cache.
   COUNT(DISTINCT x), stays in the swiss table: it has no state arrays whose reads
   the row would save.
 
-The bound comes from a microbenchmark of both layouts with one task per
-worker, as a parallel aggregate runs: the row layout became faster at about
-8 MiB of rows with one state word, 3 MiB with two and 1 to 1.5 MiB with four,
-and at every size with eight, for one- and two-column integer keys alike. The
-swiss table reads one more array for every state word, and its cost per row
-grows the fastest as the table leaves the cache. A table that stays below the
-bound never pays for the row layout.
+While the table is cached, an update in the row layout costs more; it pays off
+with the cache misses it saves. The swiss table reads one more array for every
+state word, so the more words a group has, the faster its cost per row grows as
+the table leaves the cache, and the smaller the table from which rows win. The
+cache here is the share a task has when every worker runs one, as in a parallel
+aggregate. A task that runs alone has the whole shared cache and could stay swiss
+for longer. A table that stays below the bound never pays for the row layout.
 
 Partial and final aggregates and the hash shuffle between them work as before;
 each task owns one table and chooses its layout by itself. The settings that
