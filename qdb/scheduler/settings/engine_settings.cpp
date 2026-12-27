@@ -187,8 +187,8 @@ TEngineConfigBuilder BuildEngineConfig() {
     b.Size("partial_min_reduction_factor", [](auto& s) -> auto& { return s.Scheduler.Aggregate.PartialMinReductionFactor; },
         "Row reduction a partial aggregate must reach: estimated by the planner, and observed by each lane at run time.", 1);
     b.Size("partial_sample_rows", [](auto& s) -> auto& { return s.Scheduler.Aggregate.PartialSampleRows; },
-        "Least rows a lane of a partial aggregate is judged by: it stops hashing at more than one group per "
-        "partial_min_reduction_factor of them, or of its rows once they are more.", 1);
+        "A lane of a partial aggregate stops hashing once it has more groups than "
+        "max(its rows so far, partial_sample_rows) / partial_min_reduction_factor.", 1);
     b.Size("partial_max_groups", [](auto& s) -> auto& { return s.Scheduler.Aggregate.PartialMaxGroups; },
         "Groups at which a partial aggregate emits its table and restarts it empty.", 1);
     b.Enum("table", NScheduler::AggregateTableKindNames, NScheduler::ParseAggregateTableKind,
