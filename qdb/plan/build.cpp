@@ -1096,26 +1096,35 @@ std::expected<TRelation, TError> SubqueryRelation(const TRelation& outer, std::e
     return relation;
 }
 
-// A HOP slide, size or offset: an integer literal in the units of the time column, or for
-// a DATE time column an INTERVAL of whole days. A month or year INTERVAL is a call, not a
-// literal.
-std::expected<uint64_t, TError> HopConstant(const NAst::TExprPtr& expr, std::string_view name, bool dateTime) {
+// A HOP slide, size or offset: a literal in the units of `time`, the time column's type. An
+// integer time takes an integer, a DATE an integer or an INTERVAL of whole days, a TIMESTAMP an
+// INTERVAL, in microseconds. A month or year INTERVAL is a call, not a literal.
+std::expected<uint64_t, TError> HopConstant(const NAst::TExprPtr& expr, std::string_view name, const NAst::TTypePtr& time)
+{
+    const auto fail = [&](std::string_view what) {
+        return std::unexpected(TError(expr->Location, "HOP " + std::string(name) + " " + std::string(what)));
+    };
     auto number = NAst::TMaybeNode<NAst::TNumberExpr>(expr);
-    if (!number || number.Cast()->IsFloat()) {
-        return std::unexpected(TError(expr->Location,
-            "HOP " + std::string(name) + " must be an integer literal or a day INTERVAL"));
+    const auto type = number ? number.Cast()->Type : nullptr;
+    const bool interval = IsIntervalType(type);
+    if (!number || number.Cast()->IsFloat() || (type && !interval && !NAst::TMaybeType<NAst::TIntegerType>(type))) {
+        return fail("must be an integer or INTERVAL literal");
     }
     int64_t value = number.Cast()->IntValue;
-    if (IsIntervalType(number.Cast()->Type)) {
-        if (!dateTime || value % MicrosPerDay != 0) {
-            return std::unexpected(TError(expr->Location,
-                "HOP " + std::string(name) + " INTERVAL needs a DATE time column and whole days"));
+    if (interval && !IsDateType(time) && !IsTimestampType(time)) {
+        return fail("INTERVAL needs a DATE or TIMESTAMP time column");
+    }
+    if (!interval && IsTimestampType(time)) {
+        return fail("over a TIMESTAMP time column must be an INTERVAL");
+    }
+    if (interval && IsDateType(time)) {
+        if (value % MicrosPerDay != 0) {
+            return fail("INTERVAL over a DATE time column must be whole days");
         }
         value /= MicrosPerDay;
     }
     if (value < 0) {
-        return std::unexpected(TError(expr->Location,
-            "HOP " + std::string(name) + " must be non-negative"));
+        return fail("must be non-negative");
     }
     return static_cast<uint64_t>(value);
 }
@@ -1145,16 +1154,15 @@ std::expected<TRelation, TError> BuildHop(
     }
     const auto timeType = FieldType(input->Plan->OutputColumns(), **physical);
     const auto bare = timeType ? UnwrapNullableType(timeType) : timeType;
-    if (!bare || (bare->Kind != NAst::TIntegerType::TypeId && !IsDateType(bare))) {
-        return std::unexpected(TError("HOP time column " + timeName + " must be an integer or a date"));
+    if (!bare || (bare->Kind != NAst::TIntegerType::TypeId && !IsDateType(bare) && !IsTimestampType(bare))) {
+        return std::unexpected(TError("HOP time column " + timeName + " must be an integer, a DATE or a TIMESTAMP"));
     }
 
-    const bool dateTime = IsDateType(bare);
-    auto slide = HopConstant(hop.Slide(), "slide", dateTime);
+    auto slide = HopConstant(hop.Slide(), "slide", bare);
     if (!slide) {
         return std::unexpected(slide.error());
     }
-    auto size = HopConstant(hop.Size(), "size", dateTime);
+    auto size = HopConstant(hop.Size(), "size", bare);
     if (!size) {
         return std::unexpected(size.error());
     }
@@ -1170,7 +1178,7 @@ std::expected<TRelation, TError> BuildHop(
     }
     std::optional<uint64_t> offset;
     if (hop.Offset()) {
-        auto value = HopConstant(hop.Offset(), "offset", dateTime);
+        auto value = HopConstant(hop.Offset(), "offset", bare);
         if (!value) {
             return std::unexpected(value.error());
         }
@@ -1203,12 +1211,15 @@ std::expected<TRelation, TError> BuildHop(
     labels.push_back(qualifier + ".window_start");
     labels.push_back(qualifier + ".window_end");
     auto projections = PassThroughProjections(*windows->OutputColumns());
-    // The size literal takes the time type, which it fits for every window THopTask makes.
+    // The size literal takes the time type, which it fits for every window THopTask makes; beside a
+    // TIMESTAMP it is an INTERVAL.
+    auto sizeLiteral = IsTimestampType(bare)
+        ? MakeIntervalLiteral(types, TLocation{}, static_cast<int64_t>(*size))
+        : NQumir::MakeIntrusive<NAst::TNumberExpr>(TLocation{}, static_cast<int64_t>(*size), types);
     projections.push_back({
         .Name = THopOperator::WindowEndColumn,
         .Expression = NQumir::MakeIntrusive<NAst::TBinaryExpr>(TLocation{}, "+"_op,
-            Ident({}, THopOperator::WindowStartColumn),
-            NQumir::MakeIntrusive<NAst::TNumberExpr>(TLocation{}, static_cast<int64_t>(*size), types)),
+            Ident({}, THopOperator::WindowStartColumn), std::move(sizeLiteral)),
     });
     TOperatorPtr plan = NQumir::MakeIntrusive<TProjectOperator>(types, std::move(windows), std::move(projections));
     if (auto annotated = Annotate(types, plan, context); !annotated) {

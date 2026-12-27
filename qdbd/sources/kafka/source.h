@@ -62,7 +62,7 @@ public:
     void BindWake(TSourceWake wake) override;
     // Event time is assumed not to go down within a partition, so only a lane of one partition can
     // check it; the lowering gives each partition a lane, so any other lane is a bug. `column` is an
-    // integer or a DATE, as HOP's time; the raw codec has no NULLs.
+    // integer, a DATE or a TIMESTAMP, as HOP's time; the raw codec has no NULLs.
     void TrackEventTime(const std::string& column) override;
     uint64_t Watermark() const override;
 

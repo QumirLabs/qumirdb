@@ -2,6 +2,7 @@
 
 #include <qdb/exec/kernel_rowset.h>
 #include <qdb/io/row_layouts.h>
+#include <qdb/plan/types/date.h>
 #include <qdb/plan/types/type_text.h>
 #include <qdb/scheduler/instrumentation/task.h>
 
@@ -99,6 +100,18 @@ uint64_t TimeAt(const char* times, const TValueType& time, int64_t row) {
         : LoadUnsigned(times, time.Width, row);
 }
 
+// A time of the time column as SQL prints its type, for errors.
+std::string TimeText(const TValueType& time, uint64_t value) {
+    switch (time.Kind) {
+        case EValueKind::Date:
+            return FormatDate(static_cast<int64_t>(value));
+        case EValueKind::Timestamp:
+            return FormatTimestamp(static_cast<int64_t>(value));
+        default:
+            return std::to_string(value);
+    }
+}
+
 uint64_t MaxTime(const TValueType& time) {
     const int bits = time.Width * 8 - (IsSigned(time) ? 1 : 0);
     return bits == 64
@@ -179,11 +192,11 @@ std::expected<THopPlanData, NQumir::TError> PlanHop(
         }
         if (name == timeColumn) {
             const bool integer = value->Kind == EValueKind::Signed || value->Kind == EValueKind::Unsigned
-                || value->Kind == EValueKind::Date;
+                || value->Kind == EValueKind::Date || value->Kind == EValueKind::Timestamp;
             // The bounds of the windows are uint64.
             if (!integer || value->Width > 8) {
-                return std::unexpected(NQumir::TError(
-                    "HOP time column " + name + " must be an integer or a date, not " + SqlTypeName(type)));
+                return std::unexpected(NQumir::TError("HOP time column " + name
+                    + " must be an integer, a DATE or a TIMESTAMP, not " + SqlTypeName(type)));
             }
             plan.TimeColumn = static_cast<int64_t>(c);
             plan.Time = *value;
@@ -415,8 +428,11 @@ bool THopTask::NextWindow(TRowSet& window) {
         // in the time type, and a wrapped end would put the rows into a window
         // that does not hold them.
         if (plan.Size > MaxTime(plan.Time) - start) {
-            throw NQumir::TError("HOP window starting at " + std::to_string(start) + " of size "
-                + std::to_string(plan.Size) + " ends past the range of the time column");
+            const auto size = plan.Time.Kind == EValueKind::Timestamp
+                ? FormatInterval(static_cast<int64_t>(plan.Size))
+                : std::to_string(plan.Size);
+            throw NQumir::TError("HOP window starting at " + TimeText(plan.Time, start) + " of size " + size
+                + " ends past the range of the time column");
         }
         const int64_t end = LowerBound(std::max(begin + 1, End_), start + plan.Size);
         End_ = end;

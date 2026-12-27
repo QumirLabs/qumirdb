@@ -244,7 +244,8 @@ TEST(KafkaTable, LoadsTheTableFile) {
 
 TEST(KafkaTable, RefusesColumnsThatAreNotFixedWidth) {
     for (const std::string_view type : {
-        "<named Nullable [i64]>", "string", "bool", "<named DECIMAL [12 2]>", "<named DATE [i64]>", "i128"})
+        "<named Nullable [i64]>", "string", "bool", "<named DECIMAL [12 2]>", "<named DATE [i64]>", "i128",
+        "<named INTERVAL [i64]>", "<named Nullable [<named TIMESTAMP [i64]>]>"})
     {
         const auto error = LoadError(std::format(
             "[kafka]\nbrokers = b:9092\ntopic = t\ncodec = raw\nschema = <struct (ts i64) (bad {})>\n", type));
@@ -520,6 +521,24 @@ TEST(KafkaSource, FailsOnAnEventTimeThatGoesDown) {
             "is before 2024-10-04" + rule);
     }
     {
+        // A TIMESTAMP before 1970 keeps W at 0, and the error prints the instants.
+        auto inbox = MakeInbox();
+        auto source = MakeSource("<struct (t <named TIMESTAMP [i64]>)>", {inbox});
+        source->TrackEventTime("t");
+        std::string value;
+        Append(value, int64_t{-1}, int64_t{1'500'000});
+        inbox->Push({{.Offset = 0, .Value = value}});
+        TRowSet rows;
+        ASSERT_TRUE(source->Next(rows));
+        Release(&rows);
+        EXPECT_EQ(source->Watermark(), 1'500'000u);
+        value.clear();
+        Append(value, int64_t{-1});
+        inbox->Push({{.Offset = 1, .Value = value}});
+        expectError(*source, "t.kafka: Kafka topic 'events' partition 0 offset 1: event time "
+            "1969-12-31T23:59:59.999999Z in column t is before 1970-01-01T00:00:01.500000Z" + rule);
+    }
+    {
         // An unsigned time goes on up past the sign bit of its width.
         auto inbox = MakeInbox();
         auto source = MakeSource("<struct (t u8)>", {inbox});
@@ -540,7 +559,7 @@ TEST(KafkaSource, FailsOnAnEventTimeThatGoesDown) {
 }
 
 // Event time is checked within a partition: a lane of two partitions, or a time column that is
-// not an integer or a DATE, is a bug of the lowering.
+// not an integer, a DATE or a TIMESTAMP, is a bug of the lowering.
 TEST(KafkaSource, TracksEventTimeOnlyOnALaneOfOnePartition) {
     EXPECT_THROW(MakeSource(EventsSchema, {MakeInbox(), MakeInbox()})->TrackEventTime("ts"), std::logic_error);
     EXPECT_THROW(MakeSource(EventsSchema, {MakeInbox()})->TrackEventTime("amount"), std::logic_error);
@@ -726,10 +745,10 @@ public:
 
     // `keys` are more lines of [kafka], such as "end = latest".
     void AddKafkaTable(const std::string& name, const std::string& brokers, const std::string& topic,
-        std::string_view keys)
+        std::string_view keys, std::string_view schema = RowSchema)
     {
         std::ofstream(Dir() / (name + ".kafka")) << std::format(
-            "[kafka]\nbrokers = {}\ntopic = {}\ncodec = raw\nschema = {}\n{}\n", brokers, topic, RowSchema, keys);
+            "[kafka]\nbrokers = {}\ntopic = {}\ncodec = raw\nschema = {}\n{}\n", brokers, topic, schema, keys);
     }
 
     // Sends `sql` and returns its query actor and the future answer, whose parts a non-null
@@ -1220,6 +1239,58 @@ TEST_F(KafkaQuery, ADecreasingTimeFailsTheHopAggregate) {
     ASSERT_FALSE(answer);
     EXPECT_NE(std::string(answer.error().what()).find("partition 0 offset 5: event time 3 in column ts is before 9"),
         std::string::npos) << answer.error().what();
+}
+
+// A TIMESTAMP event time: HOP takes INTERVALs, and the least time over the partitions closes its
+// tumbling and sliding windows in microseconds while the stream tails. A time before 1970 is in
+// no window.
+TEST_F(KafkaQuery, HopWindowsOfATimestampCloseWhileTailing) {
+    constexpr int64_t Second = 1'000'000;
+    Kafka.CreateTopic("stamps", 2);
+    const auto produce = [&](int32_t partition, std::initializer_list<int64_t> times) {
+        std::vector<TRow> rows;
+        for (const auto time : times) {
+            rows.push_back(MakeRow(time));
+        }
+        Kafka.Produce("stamps", partition, Value(rows));
+        Kafka.Flush();
+    };
+    produce(0, {-Second, Second / 2, 3 * Second / 2});
+    produce(1, {Second / 4, 5 * Second / 2});
+    ASSERT_TRUE(Node.Run("SELECT ts FROM events"));
+    Node.AddKafkaTable("stamps", Kafka.Brokers(), "stamps", "",
+        "<struct (ts <named TIMESTAMP [i64]>) (kind i32) (side i32) (qty f64)>");
+    const auto text = std::make_shared<TAnswerText>();
+    auto sent = Node.Send("SELECT window_start, count(*), max(ts) "
+        "FROM HOP(stamps, ts, INTERVAL '1' SECOND, INTERVAL '1' SECOND) GROUP BY window_start", text);
+    // Times 1.5 s and 2.5 s last: window 0 closes, window 1 holds 1.5 s.
+    std::vector<std::string> expected = {"1970-01-01T00:00:00.000000Z,2,1970-01-01T00:00:00.500000Z"};
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    EXPECT_TRUE(NoMoreRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    // Times 3.2 s and 2.5 s: window 1 closes, window 2 holds 2.5 s.
+    produce(0, {16 * Second / 5});
+    expected.push_back("1970-01-01T00:00:01.000000Z,1,1970-01-01T00:00:01.500000Z");
+    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    EXPECT_TRUE(NoMoreRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    ASSERT_NO_FATAL_FAILURE(CancelTailing(Node, sent));
+
+    // Sliding windows of 2 s from 250 ms over the same times. The least last time is 2.5 s:
+    // [0.25 s, 2.25 s) closes, [1.25 s, 3.25 s) holds 1.5 s, 2.5 s and 3.2 s.
+    const auto sliding = std::make_shared<TAnswerText>();
+    auto slidingSent = Node.Send("SELECT window_start, count(*), max(ts) FROM HOP(stamps, ts, "
+        "INTERVAL '1' SECOND, INTERVAL '2' SECOND, INTERVAL '250' MILLISECOND) GROUP BY window_start", sliding);
+    expected = {"1970-01-01T00:00:00.250000Z,3,1970-01-01T00:00:01.500000Z"};
+    ASSERT_TRUE(AwaitRows(*sliding, expected)) << testing::PrintToString(RowsSoFar(*sliding));
+    EXPECT_TRUE(NoMoreRows(*sliding, expected)) << testing::PrintToString(RowsSoFar(*sliding));
+    // The least last time 3.2 s is before the end 3.25 s: the window stays open.
+    produce(1, {4 * Second});
+    EXPECT_TRUE(NoMoreRows(*sliding, expected)) << testing::PrintToString(RowsSoFar(*sliding));
+    // At 4 s it closes with 1.5 s, 2.5 s and 3.2 s.
+    produce(0, {4 * Second});
+    expected.push_back("1970-01-01T00:00:01.250000Z,3,1970-01-01T00:00:03.200000Z");
+    ASSERT_TRUE(AwaitRows(*sliding, expected)) << testing::PrintToString(RowsSoFar(*sliding));
+    EXPECT_TRUE(NoMoreRows(*sliding, expected)) << testing::PrintToString(RowsSoFar(*sliding));
+    ASSERT_NO_FATAL_FAILURE(CancelTailing(Node, slidingSent));
 }
 
 // The windows of a stream that probes a join with a Parquet table close while it tails: the

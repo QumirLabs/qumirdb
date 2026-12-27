@@ -34,7 +34,8 @@ struct THopCode {
 
 // Checks that HOP can window rows of `inputType` by `timeColumn`, whose windows carry
 // the input columns named in `outputs` and then $window_start when `windowStart`; the
-// plan's Kernel is left 0. The time must be an integer or a DATE, slide and size positive.
+// plan's Kernel is left 0. The time must be an integer, a DATE or a TIMESTAMP, slide and size
+// positive.
 // A window shares the buffers of its batch from its first row on, so every column needs
 // a layout whose rows start at a byte: a bool column (bit-packed) and a DictString column
 // are refused here.

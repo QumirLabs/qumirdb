@@ -4,9 +4,10 @@
     "e": {"json": "tables/e.json", "parquet": {"row_group_rows": 4}},
     "empty": {"json": "tables/empty.json"},
     "d": {"json": "tables/d.json"},
-    "s": {"json": "tables/s.json"}
+    "s": {"json": "tables/s.json"},
+    "stamps": {"parquet_file": "tables/stamps.parquet"}
   },
-  "tables": {"e": "e", "d": "d", "s": "s"},
+  "tables": {"e": "e", "d": "d", "s": "s", "stamps": "stamps"},
   "variants": ["single", "threaded"],
   "cases": {
     "window_aggregate.sql": {"order": "unordered"},
@@ -32,6 +33,17 @@
     "no_hop_window_start_column.sql": {"order": "unordered"},
     "name_only.sql": {"order": "unordered"},
     "user_window_start_join.sql": {"order": "unordered"},
-    "user_window_start_input.sql": {"order": "unordered"}
+    "user_window_start_input.sql": {"order": "unordered"},
+    "timestamp_tumbling.sql": {"order": "unordered"},
+    "timestamp_sliding.sql": {"order": "unordered"},
+    "timestamp_offset.sql": {"order": "unordered"},
+    "timestamp_before_offset.sql": {"order": "unordered"},
+    "error_timestamp_integer_size.sql": {"expect_error": true},
+    "error_integer_interval_slide.sql": {"expect_error": true},
+    "error_date_hour_slide.sql": {"expect_error": true},
+    "error_column_slide.sql": {"expect_error": true},
+    "error_negative_offset.sql": {"expect_error": true},
+    "error_window_end_timestamp.sql": {"expect_error": true},
+    "error_window_end_integer.sql": {"expect_error": true}
   }
 }

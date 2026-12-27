@@ -157,7 +157,7 @@ struct THopPlanData {
     // Index of the HOP kernel in the sink (0 without a sink).
     uint32_t Kernel = 0;
     int64_t TimeColumn = 0;
-    // Signed, Unsigned or Date; $window_start has this type, never NULL.
+    // Signed, Unsigned, Date or Timestamp; $window_start has this type, never NULL.
     TValueType Time;
     // One per input column: a fixed-width value or a plain string.
     std::vector<TValueLayout> Layouts;
