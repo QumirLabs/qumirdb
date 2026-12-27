@@ -235,7 +235,7 @@
         (block
           (= order [i] (cast i u32))
           (= i (+ i 1))))
-      (call radix_sort_indices keys order order_work counts count (: 64 i64) #f)
+      (call radix_sort_indices keys order order_work counts count)
       (= i 0)
       (while (< i count)
         (block

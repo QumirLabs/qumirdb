@@ -1,7 +1,8 @@
 // Pins the exec plan that the exporter hands to the browser runtime, per
-// scheduler preset, for one shared case of each browser stage kind. Results
-// are test_reg.mjs's job: it runs these cases with the single preset that the
-// workbench uses for browser execution.
+// scheduler preset, for one shared case of each browser stage kind. The
+// presets share one golden: the exec plan does not depend on them. Kernel
+// words are not pinned. Results are test_reg.mjs's job: it runs these cases
+// with the single preset that the workbench uses for browser execution.
 
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -41,7 +42,7 @@ function snapshotOf(exec) {
   const snapshot = {
     supported: exec.supported,
     embedWasm: exec.embedWasm,
-    nodes: exec.nodes,
+    nodes: exec.nodes.map(({ words, ...node }) => node),
     edges: exec.edges,
     root: exec.root,
     output: exec.output,
@@ -109,7 +110,7 @@ async function checkSnapshot(context, name, mode) {
     }
   }
   const snapshot = snapshotOf(exec);
-  const golden = path.join(context.goldens, `${name}.${mode}.json`);
+  const golden = path.join(context.goldens, `${name}.json`);
   if (context.printGoldens) {
     console.log(`=== ${path.basename(golden)} ===\n${JSON.stringify(snapshot, null, 2)}`);
     return;

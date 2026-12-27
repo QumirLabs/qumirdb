@@ -903,7 +903,7 @@ std::vector<TQueryCase> CollectCases(const fs::path& root, const fs::path& golde
             const bool suiteExpectError = BoolOption(object, "expect_error", false);
             Version(object);
             const auto suiteExecute = ExecuteOption(object, {}, "suite");
-            const auto suiteTol = ToleranceOption(object, {});
+            const auto tol = ToleranceOption(object, {});
             auto suite = std::make_shared<TSuite>();
             suite->Manifest = manifest;
             suite->Estimates = BoolOption(object, "estimates", false);
@@ -951,9 +951,8 @@ std::vector<TQueryCase> CollectCases(const fs::path& root, const fs::path& golde
             std::set<fs::path> queries;
             for (const auto& [name, value] : Object(Required(object, "cases"))) {
                 const auto& definition = Object(value);
-                Fields(definition, {"tables", "order", "execute", "tol", "variants", "expect_error"});
+                Fields(definition, {"tables", "order", "execute", "variants", "expect_error"});
                 const auto execute = ExecuteOption(definition, suiteExecute, "case '" + name.str() + "'");
-                const auto tol = ToleranceOption(definition, suiteTol);
                 const bool expectError = BoolOption(definition, "expect_error", suiteExpectError);
                 const auto* caseVariants = definition.get("variants");
                 const auto executed = caseVariants ? NativeVariants(*caseVariants) : variants;

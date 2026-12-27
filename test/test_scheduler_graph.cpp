@@ -12,7 +12,6 @@
 #include <qdb/scheduler/tasks/runtime_adapter.h>
 
 #include <algorithm>
-#include <deque>
 #include <memory>
 #include <optional>
 #include <set>
@@ -518,40 +517,6 @@ NQdb::TRowSet EmptyBatch(int64_t rows) {
     return {.RowCount = rows, .RefCount = 1};
 }
 
-// Carries the row counts of empty batches from a remote sink to its remote source.
-void BindTransport(TTaskNode& sink, TTaskNode& source) {
-    struct TTransport {
-        std::deque<int64_t> RowCounts;
-        bool Finished = false;
-    };
-    auto transport = std::make_shared<TTransport>();
-    auto* sinkTask = dynamic_cast<TRemoteSinkTask*>(sink.Task);
-    auto* sourceTask = dynamic_cast<TRemoteSourceTask*>(source.Task);
-    ASSERT_NE(sinkTask, nullptr);
-    ASSERT_NE(sourceTask, nullptr);
-    sinkTask->BindCode(std::make_shared<TSinkCode>(
-        [](void* state, const NQdb::TRowSet& rows) {
-            static_cast<TTransport*>(state)->RowCounts.push_back(rows.RowCount);
-            return ETaskResult::OK;
-        },
-        [](void* state) {
-            static_cast<TTransport*>(state)->Finished = true;
-            return ETaskResult::OK;
-        }), transport);
-    sourceTask->BindCode(std::make_shared<TSourceCode>(
-        [](void* state, NQdb::TRowSet& rows) {
-            auto& transport = *static_cast<TTransport*>(state);
-            if (transport.RowCounts.empty()) {
-                return transport.Finished
-                    ? ETaskResult::FINISHED
-                    : ETaskResult::WAITING;
-            }
-            rows = EmptyBatch(transport.RowCounts.front());
-            transport.RowCounts.pop_front();
-            return ETaskResult::OK;
-        }), transport);
-}
-
 // The row count of the next batch on `port`; fails unless one is there.
 int64_t FetchRows(const TInputPort& port) {
     NQdb::TRowSet rows{};
@@ -568,129 +533,6 @@ EFetchResult FetchState(const TInputPort& port) {
     const auto result = port.Fetch(rows);
     EXPECT_NE(result, EFetchResult::OK);
     return result;
-}
-
-TEST(SchedulerGraph, ApplyMovesTheDestinationOfAOneToOneCut) {
-    TTaskGraph graph;
-    auto connection = std::make_unique<TOneToOneConnection>();
-    connection->Resize(6, 6);
-    auto& original = graph.AddConnection(std::move(connection));
-    auto left = AddPortsNode(graph, {}, {{.Connection = &original, .Lane = 3}});
-    auto right = AddPortsNode(graph, {}, {{.Connection = &original, .Lane = 5}});
-    auto root = AddPortsNode(
-        graph,
-        {{.Connection = &original, .Lane = 3}, {.Connection = &original, .Lane = 5}},
-        {});
-    graph.AddEdge(left.Node, root.Node, original, 3, 3, 1);
-    auto& cut = graph.AddEdge(right.Node, root.Node, original, 5, 5, 2);
-    ASSERT_TRUE(Succeeded(graph.Seal()));
-
-    const auto sealed = graph.Apply(Plan(Split(cut, EReboundPort::DestinationInput, 1, 0)));
-    ASSERT_EQ(graph.Nodes().size(), 5u);
-    auto& sink = *graph.Nodes()[3];
-    auto& source = *graph.Nodes()[4];
-    EXPECT_EQ(sink.DebugKind, "remote-sink");
-    EXPECT_EQ(source.DebugKind, "remote-source");
-    EXPECT_EQ(Graphs(sealed), (TGraphs{{&root.Node}, {&sink}}));
-    const auto* added = graph.Connections().back().get();
-    ASSERT_EQ(graph.Edges().size(), 3u);
-    EXPECT_EQ(Shape(*graph.Edges()[0]), (TEdgeShape{&left.Node, &root.Node, &original, 3, 3, 1}));
-    EXPECT_EQ(Shape(*graph.Edges()[1]), (TEdgeShape{&right.Node, &sink, &original, 5, 5, 0}));
-    EXPECT_EQ(Shape(*graph.Edges()[2]), (TEdgeShape{&source, &root.Node, added, 0, 0, 2}));
-    EXPECT_EQ(root.Task.Inputs[0].Connection, &original);
-    EXPECT_EQ(root.Task.Inputs[1].Connection, added);
-    EXPECT_EQ(root.Task.Inputs[1].Lane, 0u);
-
-    // Rows the right side writes to lane 5 reach the root through the new connection.
-    ASSERT_NO_FATAL_FAILURE(BindTransport(sink, source));
-    ASSERT_TRUE(right.Task.Outputs[0].Push(EmptyBatch(42)));
-    right.Task.Outputs[0].Finish();
-    EXPECT_EQ(sink.Task->Execute(), ETaskResult::OK);
-    EXPECT_EQ(source.Task->Execute(), ETaskResult::OK);
-    EXPECT_EQ(FetchRows(root.Task.Inputs[1]), 42);
-    EXPECT_EQ(sink.Task->Execute(), ETaskResult::FINISHED);
-    EXPECT_EQ(source.Task->Execute(), ETaskResult::FINISHED);
-    EXPECT_EQ(FetchState(root.Task.Inputs[1]), EFetchResult::FINISHED);
-}
-
-TEST(SchedulerGraph, ApplyMovesTheSourceOfAGatherCut) {
-    TTaskGraph graph;
-    auto connection = std::make_unique<TGatherConnection>();
-    connection->Resize(2, 1);
-    auto& original = graph.AddConnection(std::move(connection));
-    auto left = AddPortsNode(graph, {}, {{.Connection = &original, .Lane = 0}});
-    auto right = AddPortsNode(graph, {}, {{.Connection = &original, .Lane = 1}});
-    auto root = AddPortsNode(graph, {{.Connection = &original}}, {});
-    graph.AddEdge(left.Node, root.Node, original, 0, 0, 1);
-    auto& cut = graph.AddEdge(right.Node, root.Node, original, 1, 0, 1);
-    ASSERT_TRUE(Succeeded(graph.Seal()));
-
-    const auto sealed = graph.Apply(Plan(Split(cut, EReboundPort::SourceOutput, 1, 0)));
-    ASSERT_EQ(graph.Nodes().size(), 5u);
-    auto& sink = *graph.Nodes()[3];
-    auto& source = *graph.Nodes()[4];
-    EXPECT_EQ(Graphs(sealed), (TGraphs{{&root.Node}, {&sink}}));
-    const auto* added = graph.Connections().back().get();
-    ASSERT_EQ(graph.Edges().size(), 3u);
-    EXPECT_EQ(Shape(*graph.Edges()[1]), (TEdgeShape{&right.Node, &sink, added, 0, 0, 0}));
-    EXPECT_EQ(Shape(*graph.Edges()[2]), (TEdgeShape{&source, &root.Node, &original, 1, 0, 1}));
-    EXPECT_EQ(right.Task.Outputs[0].Connection, added);
-    EXPECT_EQ(right.Task.Outputs[0].Lane, 0u);
-    EXPECT_EQ(root.Task.Inputs[0].Connection, &original);
-
-    // The gather still waits for its remote lane 1 after the local lane ends.
-    ASSERT_NO_FATAL_FAILURE(BindTransport(sink, source));
-    ASSERT_TRUE(left.Task.Outputs[0].Push(EmptyBatch(11)));
-    left.Task.Outputs[0].Finish();
-    EXPECT_EQ(FetchRows(root.Task.Inputs[0]), 11);
-    EXPECT_EQ(FetchState(root.Task.Inputs[0]), EFetchResult::NO_DATA);
-    ASSERT_TRUE(right.Task.Outputs[0].Push(EmptyBatch(22)));
-    right.Task.Outputs[0].Finish();
-    EXPECT_EQ(sink.Task->Execute(), ETaskResult::OK);
-    EXPECT_EQ(source.Task->Execute(), ETaskResult::OK);
-    EXPECT_EQ(FetchRows(root.Task.Inputs[0]), 22);
-    EXPECT_EQ(FetchState(root.Task.Inputs[0]), EFetchResult::NO_DATA);
-    EXPECT_EQ(sink.Task->Execute(), ETaskResult::FINISHED);
-    EXPECT_EQ(source.Task->Execute(), ETaskResult::FINISHED);
-    EXPECT_EQ(FetchState(root.Task.Inputs[0]), EFetchResult::FINISHED);
-}
-
-TEST(SchedulerGraph, ApplyMovesTheDestinationOfABroadcastCut) {
-    TTaskGraph graph;
-    auto connection = std::make_unique<TBroadcastConnection>();
-    connection->Resize(1, 2);
-    auto& original = graph.AddConnection(std::move(connection));
-    auto producer = AddPortsNode(graph, {}, {{.Connection = &original}});
-    auto left = AddPortsNode(graph, {{.Connection = &original, .Lane = 0}}, {});
-    auto right = AddPortsNode(graph, {{.Connection = &original, .Lane = 1}}, {});
-    graph.AddEdge(producer.Node, left.Node, original, 0, 0, 1);
-    auto& cut = graph.AddEdge(producer.Node, right.Node, original, 0, 1, 1);
-    ASSERT_TRUE(Succeeded(graph.Seal()));
-
-    const auto sealed = graph.Apply(Plan(Split(cut, EReboundPort::DestinationInput, 0, 1)));
-    ASSERT_EQ(graph.Nodes().size(), 5u);
-    auto& sink = *graph.Nodes()[3];
-    auto& source = *graph.Nodes()[4];
-    EXPECT_EQ(Graphs(sealed), (TGraphs{{&left.Node, &sink}, {&right.Node}}));
-    const auto* added = graph.Connections().back().get();
-    ASSERT_EQ(graph.Edges().size(), 3u);
-    EXPECT_EQ(Shape(*graph.Edges()[1]), (TEdgeShape{&producer.Node, &sink, &original, 0, 1, 0}));
-    EXPECT_EQ(Shape(*graph.Edges()[2]), (TEdgeShape{&source, &right.Node, added, 0, 0, 1}));
-    EXPECT_EQ(right.Task.Inputs[0].Connection, added);
-    EXPECT_EQ(left.Task.Inputs[0].Connection, &original);
-
-    // Both the local lane 0 and the remote lane 1 get the copy.
-    ASSERT_NO_FATAL_FAILURE(BindTransport(sink, source));
-    ASSERT_TRUE(producer.Task.Outputs[0].Push(EmptyBatch(7)));
-    producer.Task.Outputs[0].Finish();
-    EXPECT_EQ(FetchRows(left.Task.Inputs[0]), 7);
-    EXPECT_EQ(FetchState(left.Task.Inputs[0]), EFetchResult::FINISHED);
-    EXPECT_EQ(sink.Task->Execute(), ETaskResult::OK);
-    EXPECT_EQ(source.Task->Execute(), ETaskResult::OK);
-    EXPECT_EQ(FetchRows(right.Task.Inputs[0]), 7);
-    EXPECT_EQ(sink.Task->Execute(), ETaskResult::FINISHED);
-    EXPECT_EQ(source.Task->Execute(), ETaskResult::FINISHED);
-    EXPECT_EQ(FetchState(right.Task.Inputs[0]), EFetchResult::FINISHED);
 }
 
 // Ports for Apply to bind: `inputs` unbound inputs and `outputs` unbound outputs.

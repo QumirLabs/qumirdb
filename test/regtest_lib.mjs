@@ -300,7 +300,7 @@ export function collectCases(root) {
         suite,
         tables,
         ordered: (options.order ?? 'ordered') === 'ordered',
-        tol: { ...DEFAULT_TOLERANCE, ...(json.tol ?? {}), ...(options.tol ?? {}) },
+        tol: { ...DEFAULT_TOLERANCE, ...(json.tol ?? {}) },
       });
     }
   }

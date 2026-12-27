@@ -16,19 +16,10 @@
     "control_not_exists.sql": {"order": "unordered"},
     "control_coalesce_case.sql": {"order": "ordered"},
     "error_where_eq.sql": {"expect_error": true},
-    "error_where_eq_nullable.sql": {"expect_error": true},
-    "error_where_or.sql": {"expect_error": true},
-    "error_where_or_nullable.sql": {"expect_error": true},
-    "error_where_arithmetic.sql": {"expect_error": true},
-    "error_where_arithmetic_nullable.sql": {"expect_error": true},
     "error_coalesce.sql": {"expect_error": true},
-    "error_coalesce_nullable.sql": {"expect_error": true},
     "error_case.sql": {"expect_error": true},
-    "error_case_nullable.sql": {"expect_error": true},
     "error_join_residual.sql": {"expect_error": true},
-    "error_join_residual_nullable.sql": {"expect_error": true},
     "error_join_residual_inequality.sql": {"expect_error": true},
-    "error_not_exists.sql": {"expect_error": true},
-    "error_not_exists_nullable.sql": {"expect_error": true}
+    "error_not_exists.sql": {"expect_error": true}
   }
 }

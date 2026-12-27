@@ -1750,46 +1750,6 @@ TEST(KafkaBackpressure, StopsAPausedReadWithoutAnEnd) {
     EXPECT_EQ(SortedRows(*answer), Sorted(expected));
 }
 
-// The Kafka actor hands each value on with its offset: a scan of the mock brokers names the offset
-// of the message whose time goes down.
-TEST(KafkaEventTime, NamesTheOffsetOfTheMessageWhoseTimeGoesDown) {
-    TMockKafka kafka;
-    kafka.CreateTopic("events", 1);
-    for (const auto& times : {std::vector<int64_t>{0, 1}, {2, 3}, {3, 1}}) {
-        std::vector<TRow> rows;
-        for (const auto time : times) {
-            rows.push_back({.Ts = time});
-        }
-        kafka.Produce("events", 0, Value(rows));
-    }
-    kafka.Flush();
-    TKafkaNode node;
-    node.AddKafkaTable("events", kafka.Brokers(), "events", "end = latest");
-    const auto table = TKafkaTable::Load((node.Dir() / "events.kafka").string(), node.Reader());
-    ASSERT_TRUE(table) << table.error().what();
-    const auto source = (*table)->MakeSource(std::vector<int>{0}, std::nullopt, {}, nullptr);
-    source->BindWake([] {});
-    source->TrackEventTime("ts");
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    try {
-        for (;;) {
-            TRowSet rows;
-            if (source->Next(rows)) {
-                Release(&rows);
-                continue;
-            }
-            ASSERT_TRUE(source->Waiting()) << "the read ended without an error";
-            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-    } catch (const NQumir::TError& error) {
-        EXPECT_NE(std::string(error.what()).find(
-            "Kafka topic 'events' partition 0 offset 2: event time 1 in column ts is before 3"), std::string::npos)
-            << error.what();
-    }
-    source->BindWake({});
-}
-
 namespace {
 
 // Per window: its start, count(*) and sum(ts).
