@@ -49,6 +49,10 @@ struct TSyntheticSpec {
     }
 };
 
+// The schema of the columns of `spec` at `positions`, whose names it views.
+TSchema SyntheticSchema(
+    NQumir::NAst::TTypeFactory& types, const TSyntheticSpec& spec, const std::vector<size_t>& positions);
+
 // Generates the rows of its `partitions`, one after another, in batches of the `restrictedColumns`
 // of `spec` (nullopt: all of them), in table order. A batch holds rows of one partition.
 class TSyntheticSource final : public ISource {

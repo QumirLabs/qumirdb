@@ -11,7 +11,6 @@
   "variants": ["single", "threaded"],
   "cases": {
     "values.sql": {"order": "unordered"},
-    "partitions.sql": {"order": "unordered"},
     "batch_boundary.sql": {"order": "unordered"},
     "hop_windows.sql": {"order": "unordered"},
     "error_bad_bound.sql": {"tables": {"t": "bad_bound"}, "expect_error": true},

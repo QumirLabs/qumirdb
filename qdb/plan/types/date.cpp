@@ -53,15 +53,23 @@ NQumir::NAst::TExprPtr MakeIntervalLiteral(NQumir::NAst::TTypeFactory& types, NQ
     return literal;
 }
 
-std::expected<NQumir::NAst::TExprPtr, std::string> ParseTimestampLiteral(
-    NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, std::string_view text)
-{
+std::expected<int64_t, std::string> ParseTimestamp(std::string_view text) {
     int64_t micros = 0;
     const qdb_string_view view{reinterpret_cast<const uint8_t*>(text.data()), static_cast<int64_t>(text.size())};
     if (const int32_t status = qdb_try_parse_timestamp(view, &micros); status != 0) {
         return std::unexpected(TimestampInputError(status, text));
     }
-    return MakeTimestampLiteral(types, loc, micros);
+    return micros;
+}
+
+std::expected<NQumir::NAst::TExprPtr, std::string> ParseTimestampLiteral(
+    NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, std::string_view text)
+{
+    const auto micros = ParseTimestamp(text);
+    if (!micros) {
+        return std::unexpected(micros.error());
+    }
+    return MakeTimestampLiteral(types, loc, *micros);
 }
 
 std::expected<NQumir::NAst::TExprPtr, std::string> ParseBoolLiteral(

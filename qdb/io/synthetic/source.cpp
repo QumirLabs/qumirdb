@@ -52,7 +52,6 @@ void Generate(const TSyntheticSpec& spec, size_t position, uint64_t partition, i
     uint64_t* values)
 {
     const auto& column = spec.Columns[position];
-    const uint64_t seed = SplitMix64(SplitMix64(spec.Seed, partition), position);
     switch (column.Kind) {
         case TSyntheticColumn::EKind::Time:
             for (int64_t row = 0; row < rows; ++row) {
@@ -62,11 +61,13 @@ void Generate(const TSyntheticSpec& spec, size_t position, uint64_t partition, i
         case TSyntheticColumn::EKind::Partition:
             std::fill_n(values, rows, partition);
             return;
-        case TSyntheticColumn::EKind::Integer:
+        case TSyntheticColumn::EKind::Integer: {
+            const uint64_t seed = SplitMix64(SplitMix64(spec.Seed, partition), position);
             for (int64_t row = 0; row < rows; ++row) {
                 values[row] = static_cast<uint64_t>(Uniform(SplitMix64(seed, first + row), column.Min, column.Max));
             }
             return;
+        }
     }
     throw std::logic_error("a synthetic column of an unknown kind");
 }
@@ -83,6 +84,18 @@ NQumir::NAst::TTypePtr ColumnType(NQumir::NAst::TTypeFactory& types, TSyntheticC
 }
 
 } // namespace
+
+TSchema SyntheticSchema(
+    NQumir::NAst::TTypeFactory& types, const TSyntheticSpec& spec, const std::vector<size_t>& positions)
+{
+    TSchema schema;
+    schema.Columns.reserve(positions.size());
+    for (const auto position : positions) {
+        const auto& column = spec.Columns[position];
+        schema.Columns.push_back({.Name = column.Name, .Type = ColumnType(types, column.Kind)});
+    }
+    return schema;
+}
 
 TSyntheticSource::TSyntheticSource(
     std::string path,
@@ -101,13 +114,7 @@ TSyntheticSource::TSyntheticSource(
 }
 
 TSchema TSyntheticSource::Schema(NQumir::NAst::TTypeFactory& types) const {
-    TSchema schema;
-    schema.Columns.reserve(Columns_.size());
-    for (const auto position : Columns_) {
-        const auto& column = Spec_->Columns[position];
-        schema.Columns.push_back({.Name = column.Name, .Type = ColumnType(types, column.Kind)});
-    }
-    return schema;
+    return SyntheticSchema(types, *Spec_, Columns_);
 }
 
 const TStatsPtr TSyntheticSource::Stats() const {

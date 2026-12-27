@@ -1,6 +1,6 @@
 #include "table.h"
 
-#include <qdb/modules/qumirdb_runtime.h>
+#include <qdb/plan/types/date.h>
 #include <qdb/utils/config.h>
 
 #include <algorithm>
@@ -20,7 +20,7 @@ const NUtils::TConfigSchema& FileSchema() {
     static const NUtils::TConfigSchema schema = [] {
         NUtils::TConfigSchema result;
         result.Section("synthetic")
-            .String("seed", "0", "the seed of every value: an unsigned 64-bit integer")
+            .Int("seed", 0, "the seed of every value")
             .Int("partitions", 1, "the partitions, each a stream of its own", 1, 1024)
             // Bounded so that row * 10^6 never overflows.
             .Int("rows", 0, "the rows of each partition", 0, std::numeric_limits<int64_t>::max() / 1'000'000)
@@ -46,9 +46,8 @@ std::vector<std::string_view> Words(std::string_view text) {
     return words;
 }
 
-template <typename T>
-std::optional<T> ParseInteger(std::string_view text) {
-    T value = 0;
+std::optional<int64_t> ParseInteger(std::string_view text) {
+    int64_t value = 0;
     const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
     if (ec != std::errc() || end != text.data() + text.size()) {
         return std::nullopt;
@@ -64,8 +63,8 @@ std::expected<TSyntheticColumn, std::string> ParseColumn(std::string_view text) 
     if (words.size() != 4 || words[1] != "i64") {
         return std::unexpected("expected '<name> partition' or '<name> i64 <min> <max>'");
     }
-    const auto min = ParseInteger<int64_t>(words[2]);
-    const auto max = ParseInteger<int64_t>(words[3]);
+    const auto min = ParseInteger(words[2]);
+    const auto max = ParseInteger(words[3]);
     if (!min || !max) {
         return std::unexpected(std::format("'{}' is not an integer", min ? words[3] : words[2]));
     }
@@ -82,8 +81,7 @@ std::expected<TSyntheticColumn, std::string> ParseColumn(std::string_view text) 
 
 } // namespace
 
-std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> TSyntheticTable::Load(const std::string& path)
-{
+std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> TSyntheticTable::Load(const std::string& path) {
     auto fail = [&](const std::string& message) {
         return std::unexpected(NQumir::TError(path + ": " + message));
     };
@@ -95,42 +93,33 @@ std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> TSynthetic
     if (auto loaded = config.LoadFile(path); !loaded) {
         return std::unexpected(NQumir::TError(loaded.error()));
     }
-    for (const auto* key : {"rows", "rate", "time"}) {
+    for (const auto* key : {"rows", "rate"}) {
         if (!config.IsSet("synthetic", key)) {
             return fail(std::format("no value for '{}' in [synthetic]", key));
         }
-    }
-    const auto& seedText = config.GetString("synthetic", "seed");
-    const auto seed = ParseInteger<uint64_t>(seedText);
-    if (!seed) {
-        return invalid("seed", seedText,
-            std::format("expected an integer in 0..{}", std::numeric_limits<uint64_t>::max()));
     }
     const auto& time = config.GetString("synthetic", "time");
     if (Words(time).size() != 1) {
         return invalid("time", time, "expected the name of the time column");
     }
     const auto& startText = config.GetString("synthetic", "start");
-    int64_t start = 0;
-    const qdb_string_view view{
-        reinterpret_cast<const uint8_t*>(startText.data()), static_cast<int64_t>(startText.size())};
-    if (const int32_t status = qdb_try_parse_timestamp(view, &start); status != 0) {
-        return invalid("start", startText, TimestampInputError(status, startText));
+    const auto start = ParseTimestamp(startText);
+    if (!start) {
+        return invalid("start", startText, start.error());
     }
     auto spec = std::make_shared<TSyntheticSpec>(TSyntheticSpec{
-        .Seed = *seed,
+        .Seed = static_cast<uint64_t>(config.GetInt("synthetic", "seed")),
         .Partitions = config.GetInt("synthetic", "partitions"),
         .Rows = config.GetInt("synthetic", "rows"),
-        .Start = start,
+        .Start = *start,
         .Rate = config.GetInt("synthetic", "rate"),
         .Columns = {TSyntheticColumn{.Name = time, .Kind = TSyntheticColumn::EKind::Time}},
     });
     if (const auto& columns = config.GetString("synthetic", "columns"); !columns.empty()) {
         for (const auto item : std::views::split(std::string_view(columns), ',')) {
-            const auto text = NUtils::Trim(std::string_view(item.begin(), item.end()));
-            const auto column = ParseColumn(text);
+            const auto column = ParseColumn(std::string_view(item.begin(), item.end()));
             if (!column) {
-                return invalid("columns", text, column.error());
+                return invalid("columns", columns, column.error());
             }
             spec->Columns.push_back(*column);
         }
@@ -170,7 +159,9 @@ std::unique_ptr<ISource> TSyntheticTable::MakeSource(
 }
 
 TSchema TSyntheticTable::Schema(NQumir::NAst::TTypeFactory& types) const {
-    return TSyntheticSource(Path_, Spec_, {}, std::nullopt).Schema(types);
+    std::vector<size_t> positions(Spec_->Columns.size());
+    std::iota(positions.begin(), positions.end(), 0);
+    return SyntheticSchema(types, *Spec_, positions);
 }
 
 const TStatsPtr TSyntheticTable::Stats() const {

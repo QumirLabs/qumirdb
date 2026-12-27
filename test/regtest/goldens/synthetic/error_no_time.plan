@@ -1,2 +1,2 @@
-Error: tables/no_time.synthetic: no value for 'time' in [synthetic]
+Error: tables/no_time.synthetic: [synthetic] invalid value '' for 'time': expected the name of the time column
 

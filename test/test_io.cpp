@@ -6,6 +6,7 @@
 #include <qdb/io/parquet/source.h>
 #include <qdb/io/parquet/row_id.h>
 #include <qdb/io/row_layouts.h>
+#include <qdb/io/synthetic/table.h>
 #include <qdb/io/table_files.h>
 #include <qdb/io/text/sink.h>
 #include <qdb/plan/ops/source.h>
@@ -2526,4 +2527,35 @@ TEST(IOTest, TableFilePathFindsTheOneFileOfATable) {
     EXPECT_EQ(NQdb::TableFilePath(data, "missing", NQdb::TableExtensions), data + "/missing.parquet");
     EXPECT_EQ(NQdb::TableFilePath(data, "other/t.synthetic", NQdb::TableExtensions), "other/t.synthetic");
     EXPECT_THROW(NQdb::TableFilePath(data, "both", NQdb::TableExtensions), NQumir::TError);
+}
+
+// An event-time scan of a synthetic partition reports the time of the last row it read, across
+// batches of 2^18 rows; a time below zero leaves it at 0.
+TEST(SyntheticSource, ReportsTheEventTimeOfTheLastRow) {
+    TTempDir dir;
+    auto open = [&](const std::string& name, const std::string& start) {
+        const auto path = (dir.Path() / name).string();
+        std::ofstream(path) << "[synthetic]\nrows = 300000\nrate = 1000\nstart = " << start << "\ntime = ts\n";
+        const auto table = TSyntheticTable::Load(path).value();
+        auto source = table->MakeSource(std::vector<int>{0}, std::nullopt, {}, nullptr);
+        source->TrackEventTime("ts");
+        return source;
+    };
+    auto source = open("epoch.synthetic", "1970-01-01T00:00:00Z");
+    EXPECT_EQ(source->Watermark(), 0u);
+    TRowSet rows;
+    ASSERT_TRUE(source->Next(rows));
+    EXPECT_EQ(rows.RowCount, 262144);
+    EXPECT_EQ(source->Watermark(), 262143000u);
+    Release(&rows);
+    ASSERT_TRUE(source->Next(rows));
+    EXPECT_EQ(rows.RowCount, 300000 - 262144);
+    EXPECT_EQ(source->Watermark(), 299999000u);
+    Release(&rows);
+    EXPECT_FALSE(source->Next(rows));
+
+    auto before = open("before.synthetic", "1969-12-31T23:00:00Z");
+    ASSERT_TRUE(before->Next(rows));
+    EXPECT_EQ(before->Watermark(), 0u);
+    Release(&rows);
 }

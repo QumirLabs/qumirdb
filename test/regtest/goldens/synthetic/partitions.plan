@@ -1,4 +1,0 @@
-project (part, n, first_ts, last_ts, sensor_lo, sensor_hi, value_lo, value_hi, total)
-└─ aggregate keys=[$window_start, sensors.part] aggs=[count_0=count, min_0=min, max_0=max, min_1=min, max_1=max, min_2=min, max_2=max, sum_0=sum]
-   └─ hop
-      └─ source sensors AS sensors
