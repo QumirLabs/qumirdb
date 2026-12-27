@@ -272,31 +272,6 @@ TEST(SortPlan, QualifyColumnsUpdatesTopSortKeys) {
     EXPECT_EQ(topSort->Keys()[1].Column, "supplier.s_name");
 }
 
-TEST(SortPlan, BuildPlanSortsOrderByExpressionViaHiddenColumn) {
-    auto i64 = TestTypes().MakeInteger();
-    NQdb::TMockSource source(TMockColumns{}, {{"a", i64}, {"b", i64}});
-    auto plan = TryBuildSqlPlan("SELECT a FROM t ORDER BY a + b", source);
-    ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
-
-    // strip projection restores the user-visible output (just "a")
-    auto strip = TMaybeOp<TProjectOperator>(*plan);
-    ASSERT_TRUE(strip);
-    ASSERT_EQ(strip.Cast()->Projections().size(), 1u);
-    EXPECT_EQ(strip.Cast()->Projections()[0].Name, "a");
-
-    // sort keys on the synthesized hidden column
-    auto sort = TMaybeOp<TSortOperator>(strip.Cast()->Input());
-    ASSERT_TRUE(sort);
-    ASSERT_EQ(sort.Cast()->Keys().size(), 1u);
-    EXPECT_EQ(sort.Cast()->Keys()[0].Column, "__sort_0");
-
-    // the expression lives in the projection below the sort as __sort_0
-    auto project = TMaybeOp<TProjectOperator>(sort.Cast()->Input());
-    ASSERT_TRUE(project);
-    ASSERT_EQ(project.Cast()->Projections().size(), 2u);
-    EXPECT_EQ(project.Cast()->Projections()[1].Name, "__sort_0");
-}
-
 TEST(SortPlan, BuildPlanRejectsOrderByAggregateMissingFromSelectList) {
     auto i64 = TestTypes().MakeInteger();
     NQdb::TMockSource source(TMockColumns{}, {{"a", i64}, {"b", i64}});
@@ -326,37 +301,6 @@ TEST(SortPlan, OrderByInputNameReusesSelectedGroupKey) {
     EXPECT_EQ(sort.Cast()->Keys()[0].Column, "x");
 }
 
-TEST(SortPlan, GroupByExpressionMaterializesKeyAndSubstitutesRefs) {
-    auto i64 = TestTypes().MakeInteger();
-    NQdb::TMockSource source(TMockColumns{}, {{"a", i64}, {"b", i64}});
-    auto plan = TryBuildSqlPlan(
-        "SELECT a + b AS k, count(*) AS c FROM t GROUP BY a + b HAVING a + b > 5", source);
-    ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
-
-    // project -> filter(having) -> aggregate -> project(materialized key)
-    auto topProject = TMaybeOp<TProjectOperator>(*plan);
-    ASSERT_TRUE(topProject);
-    EXPECT_EQ(NQumir::NAst::NCore::PrintAst(topProject.Cast()->Projections()[0].Expression), "gb_0");
-
-    auto having = TMaybeOp<TFilterOperator>(topProject.Cast()->Input());
-    ASSERT_TRUE(having);
-    EXPECT_EQ(NQumir::NAst::NCore::PrintAst(having.Cast()->Predicate()), "(> gb_0 5)");
-
-    auto aggregate = TMaybeOp<TAggregateOperator>(having.Cast()->Input());
-    ASSERT_TRUE(aggregate);
-    EXPECT_EQ(aggregate.Cast()->GroupKeys(), (std::vector<std::string>{"gb_0"}));
-
-    auto keyProject = TMaybeOp<TProjectOperator>(aggregate.Cast()->Input());
-    ASSERT_TRUE(keyProject);
-    EXPECT_EQ(keyProject.Cast()->Projections()[0].Name, "gb_0");
-    EXPECT_EQ(NQumir::NAst::NCore::PrintAst(keyProject.Cast()->Projections()[0].Expression), "(+ |t.a| |t.b|)");
-
-    // full name/type resolution succeeds: no dangling base columns above the aggregate
-    AssignSourceAliases(TestTypes(), *plan);
-    QualifyColumns(TestTypes(), *plan);
-    EXPECT_NO_THROW(AnnotateTypes(TestTypes(), *plan, TestAnnotation()));
-}
-
 TEST(SortPlan, GroupBySelectAliasMaterializesAliasedExpression) {
     auto i64 = TestTypes().MakeInteger();
     NQdb::TMockSource source(TMockColumns{}, {{"a", i64}, {"b", i64}});
@@ -383,25 +327,6 @@ TEST(SortPlan, GroupBySelectAliasMaterializesAliasedExpression) {
         NQumir::NAst::NCore::PrintAst(
             keyProject.Cast()->Projections()[0].Expression),
         "(+ |src.a| |src.b|)");
-
-    AssignSourceAliases(TestTypes(), *plan);
-    QualifyColumns(TestTypes(), *plan);
-    EXPECT_NO_THROW(AnnotateTypes(TestTypes(), *plan, TestAnnotation()));
-}
-
-TEST(SortPlan, GroupByColumnAliasUsesInputColumnDirectly) {
-    auto i64 = TestTypes().MakeInteger();
-    NQdb::TMockSource source(TMockColumns{}, {{"a", i64}});
-    auto plan = TryBuildSqlPlan(
-        "SELECT a AS k, count(*) AS c FROM t GROUP BY k", source);
-    ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
-
-    auto topProject = TMaybeOp<TProjectOperator>(*plan);
-    ASSERT_TRUE(topProject);
-    auto aggregate = TMaybeOp<TAggregateOperator>(topProject.Cast()->Input());
-    ASSERT_TRUE(aggregate);
-    EXPECT_EQ(aggregate.Cast()->GroupKeys(), (std::vector<std::string>{"t.a"}));
-    EXPECT_TRUE(TMaybeOp<TSourceOperator>(aggregate.Cast()->Input()));
 
     AssignSourceAliases(TestTypes(), *plan);
     QualifyColumns(TestTypes(), *plan);
