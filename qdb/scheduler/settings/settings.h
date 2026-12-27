@@ -212,9 +212,9 @@ struct TAggregateSettings {
     size_t PartialMinReductionFactor = 8;
 
     // Every partial aggregate judges its own reduction at run time, per lane,
-    // whatever statistics the planner had: once a lane has hashed
-    // PartialSampleRows rows and holds more than one group per
-    // PartialMinReductionFactor rows, it stops hashing and hands its rows
+    // whatever statistics the planner had: once a lane has produced more than
+    // one group per PartialMinReductionFactor rows, of its rows so far or of
+    // PartialSampleRows if they are fewer, it stops hashing and hands its rows
     // through as single-row partial states. Statistics only decide whether the
     // planner inserts the partial stage. Its table emits its groups and
     // restarts empty at PartialMaxGroups groups, so one lane's table stays

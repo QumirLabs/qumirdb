@@ -423,10 +423,10 @@
   ;; rows into single-row partial states, which the final phase merges like any
   ;; other partial output. Without a pass-through it only bounds the table.
   ;;
-  ;; Its words (PartialAggregateStageWords): the input rows the table absorbs
-  ;; before its reduction is judged, the rows per group below which hashing does
-  ;; not pay, the groups at which the table emits its groups and restarts empty,
-  ;; 1 when the pipeline can hand rows through, then the aggregate's words.
+  ;; Its words (PartialAggregateStageWords): the rows of the sample, the rows per
+  ;; group below which hashing does not pay, the groups at which the table emits
+  ;; its groups and restarts empty, 1 when the pipeline can hand rows through,
+  ;; then the aggregate's words.
   (fun qdb_partial_aggregate_create
        ((var params <ptr KernelParams>)
         (var dispatch <fnptr i64 (<ref HashTable> <ref TRowSet> i64 i64)>)
@@ -485,12 +485,17 @@
         (block (return status)))
       (var table = (field (index aggregates 0) Table))
       (var groups = (field (index table 0) Size))
-      (var rows = (+ (field partial HashedRows) (field (index input 0) RowCount)))
+      (var rows = (+ (field partial HashedRows)
+                     (call qdb_selected_rows (field (index input 0) Selection) (field (index input 0) RowCount))))
       (field_assign (index partials 0) HashedRows rows)
       ;; The reduction counts every group the lane produced, emitted or held: a
       ;; table that is emptied often has not reduced its rows.
-      (if (&& (field partial PassThrough) (>= rows (field partial SampleRows)))
+      (if (field partial PassThrough)
         (block
+          ;; Too many groups for the whole sample are too many before it ends, so
+          ;; a lane shorter than the sample can stop too.
+          (if (< rows (field partial SampleRows))
+            (block (= rows (field partial SampleRows))))
           (if (< (// rows (field partial MinReduction)) (+ (field partial EmittedGroups) groups))
             (block
               (field_assign (index partials 0) PassingThrough #t)

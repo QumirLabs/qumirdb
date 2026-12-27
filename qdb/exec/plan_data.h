@@ -301,7 +301,7 @@ inline std::vector<int64_t> GroupingSetsStageWords(
 
 // When a partial aggregate stops hashing and when it empties its table.
 struct TPartialAggregatePolicy {
-    // Input rows the table absorbs before its reduction is judged.
+    // The least rows the reduction of a lane is judged by.
     uint64_t SampleRows = 128 * 1024;
     // Rows per group below which hashing does not pay for itself: the
     // remaining rows pass through as single-row partial states.

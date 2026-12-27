@@ -1759,6 +1759,20 @@
   (fun qdb_decimal_ge ((var left BinInt) (var right BinInt)) -> bool
     (attrs (operator ">=")) (block (return (>= (field left V) (field right V)))))
 
+  ;; The rows of n a selection keeps; a null one keeps all.
+  (fun qdb_selected_rows ((var selection <ptr u8>) (var n i64)) -> i64
+    (block
+      (if (== (cast selection i64) 0)
+        (block (return n)))
+      (var selected = 0)
+      (var r = 0)
+      (while (< r n)
+        (block
+          (if (!= (index selection r) (: 0 u8))
+            (block (= selected (+ selected 1))))
+          (= r (+ r 1))))
+      (return selected)))
+
   ;; The bytes of a validity mask of n rows.
   (fun qdb_mask_bytes ((var n i64)) -> i64
     (attrs cacheable)

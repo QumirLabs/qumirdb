@@ -405,9 +405,9 @@ follows the bounded-memory partial preaggregation of Larson
 bounded size that absorbs what it can and emits the rest, and the final phase
 completes the groups whatever the partial phase emitted.
 
-Each lane watches its own reduction. After `[aggregate] partial_sample_rows`
-input rows it compares the rows it hashed with the groups it produced, the
-emitted groups included. A group holds `rows / groups` rows on average; when
+Each lane watches its own reduction: it compares the rows it hashed with the
+groups it produced, the emitted groups included. Rows that a filter below the
+aggregate dropped do not count. A group holds `rows / groups` rows on average; when
 that falls below `[aggregate] partial_min_reduction_factor`, the same 8x the
 plan asks of an estimate, hashing does not pay for itself: the exchange moves
 the group anyway and the final table hashes it again, and with string keys the
@@ -422,6 +422,18 @@ observed ratio of distinct keys to rows follows the hybrid aggregation of Mülle
 et al. ([SIGMOD 2015](https://doi.org/10.1145/2723372.2747644)), who switch
 between hashing and partitioning on the same signal. The decision is one-way:
 a lane that passes rows through never hashes again.
+
+A key with many groups repeats only after many rows, so a lane is judged by at
+least `[aggregate] partial_sample_rows` rows. It does not have to wait for them.
+Groups never become fewer, so once there are more than `partial_sample_rows /
+partial_min_reduction_factor` of them, the rest of the sample cannot bring the
+reduction any more, and the lane stops at once. So a key without repetitions costs a
+lane no more than that many inserts, even when the lane is shorter than the sample.
+The result could be predicted earlier still from the repetitions seen so far, but
+such estimates need a random sample (Haas et al.,
+[VLDB 1995](https://www.vldb.org/conf/1995/P311.PDF)). The first rows of a lane
+are not one: in a table with a row per device for every minute, no device repeats
+within the first minute.
 
 When the table reaches `[aggregate] partial_max_groups` groups it emits them and
 restarts empty, so a lane's memory is bounded however many groups its input
