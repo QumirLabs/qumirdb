@@ -59,10 +59,14 @@ SQL → logical plan → typed rewrite passes → physical task graph and kernel
    scan and join-filter hints after plan restructuring.
    **DropIdentityProjections** then removes the projections that pass their
    input on unchanged.
-9. **Lower / compile / execute** — select scan lanes and exchanges, generate
-   kernels, finalize their code, and schedule tasks.
+9. **Lower / compile** — select scan lanes and exchanges, generate kernels,
+   and finalize their code.
    [scheduler_runtime.md](scheduler_runtime.md),
    [kernel-compilation-phases.md](kernel-compilation-phases.md).
+10. **Split / execute** — in `qdbd`, cut the task graph into one fragment per
+    compute actor, then schedule the tasks of each fragment.
+    [scheduler_runtime.md](scheduler_runtime.md#border-for-a-distributed-scheduler),
+    [distributed_placement.md](distributed_placement.md).
 
 Engine settings come from one validated config: an ini file and
 `--section:key=value` overrides checked against a single table of known
@@ -105,6 +109,8 @@ Physical execution:
 - [Dispatch](dispatch.md) - stage kernels, the driver that calls them, and who
   owns batches and state.
 - [String values](string_values.md) - borrowed/owned string representations for
-  filtering and aggregation, including dual lookup/storage key types.
+  filtering and aggregation, including dual lookup/storage key types. SQL
+  strings read from dictionary-encoded Parquet columns are `DictString` by
+  default (`scan:dictionary_strings`).
 - [SQL expression pseudo-calls](sql_pseudo_calls.md) - call-shaped parser and
   typing markers for `IN`, concatenation, and SQL NULL semantics.

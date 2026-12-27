@@ -38,8 +38,11 @@ SQL → logical plan → typed rewrite passes → physical task graph and kernel
    ([scheduled execution](arch/scheduler_runtime.md)).
 
 Compiling the kernels together preserves the graph's data dependencies and task
-state. The [architecture docs](arch/README.md) describe
-the passes in order.
+state. Every stage of the plan is one kernel behind a fixed ABI: `create`
+builds the stage's state and `execute` takes at most one input batch and fills
+at most one output batch, so the scheduler never looks into a stage
+(`qdb/kernel/abi.h`, [dispatch](arch/dispatch.md)). The
+[architecture docs](arch/README.md) describe the passes in order.
 
 ## Compilation targets
 
@@ -60,6 +63,11 @@ plans it, compiles the kernels once, splits the task graph into one fragment
 per node, and sends the fragments and the compiled code to the nodes. Edges
 between two fragments become sink/source pairs, and rows stream between the
 nodes through them.
+
+Within a node, the actors, their sockets, and the HTTP server run on the loops
+of one thread pool, whose size is `actors:threads`. The same loops serialize
+and parse the data chunks that cross the network, so there is no separate I/O
+thread setting.
 
 To try it on one machine, build `qdbd` (see [Building and running](building.md))
 and point `DATA_DIR` at a directory with `<table>.parquet` files:
