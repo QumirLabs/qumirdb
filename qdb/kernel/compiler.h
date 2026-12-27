@@ -354,8 +354,8 @@ public:
     std::shared_ptr<TKernelSlot> CompileInstrumentation();
 
     // Compiles the HOP program of rows of `inputType` whose time is column
-    // `timeColumn`, an integer or a DATE. Raises TError on another time type or
-    // on a column the row-id materializer cannot gather.
+    // `timeColumn`, an integer, a DATE or a TIMESTAMP. Raises TError on another
+    // time type or on a column the row-id materializer cannot gather.
     THopDispatch CompileHop(const NQumir::NAst::TStructType& inputType, int32_t timeColumn);
 
     // Compiles a pipeline kernel (kernel/state/pipeline.oz): the steps in order,
