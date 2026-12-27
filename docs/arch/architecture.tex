@@ -98,13 +98,13 @@
 \draw[link] (jit.east)    -- (226, -70);
 \draw[link] (wasm.east)   -- (226, -88);
 \draw[link] (226, -88) -- (226, -34);
-\draw[linkarrow] (226, -34) |- (graph.south west);
+\draw[linkarrow] (226, -34) -| (graph.south);
 
 %% ------------------------------------------------------------------ execution
 \node[run] (single) at ( 24, -156)
   {Single-threaded scheduler\sub{run to completion}};
 \node[run] (threaded) at ( 96, -156)
-  {Threaded scheduler\sub{task scheduling,\\workers from a process pool}};
+  {Threaded scheduler\sub{task scheduling,\\workers from a thread pool}};
 \node[run] (browser) at (168, -156)
   {Browser runtime\sub{single-threaded, WASM}};
 \node[run] (distrib) at (240, -156)
@@ -115,9 +115,7 @@
   \draw[flow] (\n.north |- 0,-132) -- (\n.north);
 
 %% ---------------------------------------------------------------------- sources
-\node[src] (parquet) at ( 60, -196) {Parquet tables\sub{strings as DictString codes}};
-\node[src] (stream)  at ( 132, -196) {Streams\sub{synthetic tables;\\Kafka in qdbd}};
-\node[src] (hop)     at (204, -196) {HOP windows\sub{closed by event-time\\watermarks}};
+\node[src] (parquet) at ( 132, -196) {Parquet tables\sub{strings as DictString codes}};
 
 %% ---------------------------------------------------------------------- bands
 \begin{scope}[on background layer]
@@ -125,16 +123,15 @@
   \node[band, fit=(ksrc)(vmcode)(vmexec)(tpde)(wasm)(rustudf), inner sep=7mm]
     (band2) {};
   \node[band, fit=(single)(distrib), inner sep=7mm] (band3) {};
-  \node[band, fit=(parquet)(hop), inner sep=7mm] (band4) {};
+  \node[band, fit=(parquet), inner sep=7mm] (band4) {};
 \end{scope}
 
-\foreach \n in {parquet, stream, hop}
-  \draw[flow] (\n.north) -- (\n.north |- band3.south);
+\draw[flow] (parquet.north) -- (parquet.north |- band3.south);
 
 \node[bandlabel] at ([yshift=2mm]band1.north west) {Query pipeline};
 \node[bandlabel] at ([yshift=2mm]band2.north west) {Kernel compilation};
 \node[bandlabel] at ([yshift=2mm]band3.north west) {Execution};
-\node[bandlabel] at ([yshift=2mm]band4.north west) {Sources and streams};
+\node[bandlabel] at ([yshift=2mm]band4.north west) {Sources};
 
 %% ---------------------------------------------------------------------- title
 \node[anchor=south west, font=\sffamily\bfseries\Large]
