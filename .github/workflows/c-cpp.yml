@@ -35,7 +35,8 @@ jobs:
     - name: Test
       env:
         RUSTUP_TOOLCHAIN: 1.98.1
-      run: ctest --test-dir build -j "$(nproc)"
+      # Pull requests skip the tests labelled nightly; pushes to master run every test.
+      run: ctest --test-dir build -j "$(nproc)" ${{ github.event_name == 'pull_request' && '-LE nightly' || '' }}
     - name: Test log on failure
       if: failure()
       run: cat build/Testing/Temporary/LastTest.log
