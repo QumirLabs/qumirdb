@@ -6,6 +6,7 @@
 #include <qdb/io/parquet/source.h>
 #include <qdb/io/parquet/row_id.h>
 #include <qdb/io/row_layouts.h>
+#include <qdb/io/synthetic/table.h>
 #include <qdb/io/text/sink.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/types/date.h>
@@ -2530,4 +2531,58 @@ TEST(IOTest, DictionaryIndexPastTheDictionaryFailsTheScan) {
             NQdb::Release(&rowSet);
         },
         NQumir::TError);
+}
+
+// An event-time scan of a synthetic partition reports the time of the last row it read, across
+// batches of 2^18 rows; a time below zero leaves it at 0.
+TEST(SyntheticSource, ReportsTheEventTimeOfTheLastRow) {
+    auto open = [](const std::string& start) {
+        const auto table = TSyntheticTable::Load(
+            "[synthetic]\nrows = 300000\nrate = 1000\nstart = " + start + "\ntime = ts\n", "t").value();
+        auto source = table->MakeSource(std::vector<int>{0}, std::nullopt, {}, nullptr);
+        source->TrackEventTime("ts");
+        return source;
+    };
+    auto source = open("1970-01-01T00:00:00Z");
+    EXPECT_EQ(source->Watermark(), 0u);
+    TRowSet rows;
+    ASSERT_TRUE(source->Next(rows));
+    EXPECT_EQ(rows.RowCount, 262144);
+    EXPECT_EQ(source->Watermark(), 262143000u);
+    Release(&rows);
+    ASSERT_TRUE(source->Next(rows));
+    EXPECT_EQ(rows.RowCount, 300000 - 262144);
+    EXPECT_EQ(source->Watermark(), 299999000u);
+    Release(&rows);
+    EXPECT_FALSE(source->Next(rows));
+
+    auto before = open("1969-12-31T23:00:00Z");
+    ASSERT_TRUE(before->Next(rows));
+    EXPECT_EQ(before->Watermark(), 0u);
+    Release(&rows);
+}
+
+// Each check of a [synthetic] text fails the load, naming the table and the key at fault.
+TEST(SyntheticTable, RefusesABadSpec) {
+    const std::string base = "[synthetic]\nrows = 3\nrate = 1\n";
+    const std::pair<std::string, std::string> cases[] = {
+        {base + "time = ts\nsead = 7\n", "t:5: unknown key 'sead' in [synthetic]"},
+        {"[synthetic]\nrate = 1\ntime = ts\n", "t: no value for 'rows' in [synthetic]"},
+        {base, "t: [synthetic] invalid value '' for 'time': expected the name of the time column"},
+        {base + "time = ts i64\n", "t: [synthetic] invalid value 'ts i64' for 'time'"},
+        {base + "time = ts\nstart = 2026-13-01T00:00:00Z\n",
+            "t: [synthetic] invalid value '2026-13-01T00:00:00Z' for 'start': invalid input syntax for type timestamp"},
+        {base + "time = ts\ncolumns = v f64 0 1\n", "expected '<name> partition' or '<name> i64 <min> <max>'"},
+        {base + "time = ts\ncolumns = v i64 1 four\n", "for 'columns': 'four' is not an integer"},
+        {base + "time = ts\ncolumns = v i64 2 1\n", "for 'columns': the min is above the max"},
+        {base + "time = ts\ncolumns = part partition, ts partition\n", "t: [synthetic] column 'ts' appears twice"},
+        {"[synthetic]\nrows = 9223372036854\nrate = 1\nstart = 1970-01-01T00:00:02Z\ntime = ts\n",
+            "t: [synthetic] the event time of the last row is past the i64 range"},
+    };
+    for (const auto& [text, expected] : cases) {
+        const auto table = TSyntheticTable::Load(text, "t");
+        ASSERT_FALSE(table) << text;
+        const std::string error = table.error().what();
+        EXPECT_NE(error.find(expected), std::string::npos) << error;
+    }
 }

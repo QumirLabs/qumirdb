@@ -5,6 +5,7 @@
 
 #include <qdb/catalog/external_module.h>
 #include <qdb/io/parquet/source.h>
+#include <qdb/io/synthetic/table.h>
 #include <qdb/kernel/query_modules.h>
 #include <qdb/plan/build.h>
 #include <qdb/plan/ops/source.h>
@@ -642,6 +643,21 @@ fs::path File(const fs::path& dir, const TValue& value) {
     return path;
 }
 
+// The synthetic table `name` of a manifest: `spec` holds the keys of a [synthetic] text, as strings or
+// integers, and the text goes to the one parser of the format.
+std::shared_ptr<const ITable> SyntheticTable(const std::string& name, const TObject& spec) {
+    std::string text = "[synthetic]\n";
+    for (const auto& [key, value] : spec) {
+        const auto integer = value.getAsInteger();
+        text += key.str() + " = " + (integer ? std::to_string(*integer) : String(value)) + "\n";
+    }
+    auto table = TSyntheticTable::Load(text, name);
+    if (!table) {
+        throw std::runtime_error(table.error().what());
+    }
+    return *table;
+}
+
 } // namespace
 
 std::string TestName(const fs::path& path) {
@@ -779,6 +795,8 @@ struct TSuite {
     struct TFixture {
         fs::path Json;
         fs::path Parquet;
+        // A table declared in the manifest by the keys of the [synthetic] format.
+        std::shared_ptr<const ITable> Synthetic;
         fs::path PreparedPath;
         int64_t RowGroupRows = 128;
         bool DecimalAsInteger = false;
@@ -804,7 +822,7 @@ struct TSuite {
     void Prepare(const std::string& name, const TRegTestOptions& options) {
         const bool traceFixtures = options.TraceFixtures;
         auto& fixture = Fixtures.at(name);
-        if (fixture.File || !fixture.Error.empty()) return;
+        if (fixture.File || fixture.Synthetic || !fixture.Error.empty()) return;
         try {
             if (!fixture.Parquet.empty()) {
                 fixture.File = std::make_shared<TParquetFile>(fixture.Parquet.string());
@@ -892,17 +910,22 @@ std::vector<TQueryCase> CollectCases(const fs::path& root, const fs::path& golde
             const auto dir = manifest.parent_path();
             for (const auto& [name, value] : Object(Required(object, "fixtures"))) {
                 const auto& fixture = Object(value);
-                Fields(fixture, {"json", "parquet", "parquet_file"});
+                Fields(fixture, {"json", "parquet", "parquet_file", "synthetic"});
                 TSuite::TFixture definition;
                 const auto* jsonFile = fixture.get("json");
                 const auto* parquetFile = fixture.get("parquet_file");
-                if (static_cast<bool>(jsonFile) == static_cast<bool>(parquetFile)) {
-                    throw std::runtime_error("fixture needs exactly one of json or parquet_file");
+                const auto* synthetic = fixture.get("synthetic");
+                if ((jsonFile != nullptr) + (parquetFile != nullptr) + (synthetic != nullptr) != 1) {
+                    throw std::runtime_error("fixture needs exactly one of json, parquet_file or synthetic");
                 }
                 if (jsonFile) definition.Json = File(dir, *jsonFile);
                 else {
-                    if (fixture.get("parquet")) throw std::runtime_error("parquet_file fixtures cannot have writer options");
-                    definition.Parquet = File(dir, *parquetFile);
+                    if (fixture.get("parquet")) throw std::runtime_error("only json fixtures can have writer options");
+                    if (parquetFile) {
+                        definition.Parquet = File(dir, *parquetFile);
+                    } else {
+                        definition.Synthetic = SyntheticTable(name.str(), Object(*synthetic));
+                    }
                 }
                 if (auto* options = fixture.getObject("parquet")) {
                     Fields(*options, {"row_group_rows", "decimal_as_integer"});
@@ -1407,6 +1430,9 @@ TCaseResult CheckCase(const TQueryCase& test, bool canonize, const TRegTestOptio
                 throw THarnessError("unknown suite table '" + std::string(table) + "'");
             }
             auto& fixture = test.Suite->Fixtures.at(binding->second);
+            if (fixture.Synthetic) {
+                return NQumir::MakeIntrusive<TSourceOperator>(queryTypes, fixture.Synthetic, std::string(table));
+            }
             if (!fixture.Error.empty()) throw THarnessError(fixture.Error);
             if (!fixture.File) throw THarnessError("fixture was not prepared");
             return NQumir::MakeIntrusive<TSourceOperator>(queryTypes, fixture.File, std::string(table));

@@ -23,6 +23,8 @@ add_library(qumirdb
     io/parquet/table_cache.cpp
     io/parquet/row_reader.cpp
     io/parquet/row_group_predicate.cpp
+    io/synthetic/source.cpp
+    io/synthetic/table.cpp
     io/row_layouts.cpp
     io/rowset_ops.cpp
     io/string_codes.cpp

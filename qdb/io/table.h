@@ -70,7 +70,7 @@ struct ITable {
     // Random access by physical row locator; null if the table has none.
     virtual std::unique_ptr<IRowLookupSource> MakeLookupSource() const = 0;
 
-    // A stream is an unbounded source: its rows never end.
+    // A stream may never end, so a plan over it must not wait for its end.
     virtual bool IsStream() const {
         return false;
     }

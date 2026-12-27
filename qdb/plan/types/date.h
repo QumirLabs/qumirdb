@@ -188,7 +188,10 @@ NQumir::NAst::TExprPtr MakeDateLiteral(NQumir::NAst::TTypeFactory& types, NQumir
 NQumir::NAst::TExprPtr MakeTimestampLiteral(NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, int64_t micros);
 NQumir::NAst::TExprPtr MakeIntervalLiteral(NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, int64_t micros);
 
-// The TIMESTAMP constant of a timestamp string (qdb_try_parse_timestamp), or the error.
+// The microseconds of a timestamp string (qdb_try_parse_timestamp), or the error.
+std::expected<int64_t, std::string> ParseTimestamp(std::string_view text);
+
+// The TIMESTAMP constant of a timestamp string, or the error.
 std::expected<NQumir::NAst::TExprPtr, std::string> ParseTimestampLiteral(
     NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, std::string_view text);
 
