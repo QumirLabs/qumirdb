@@ -23,7 +23,7 @@ jobs:
     - name: Test
       env:
         RUSTUP_TOOLCHAIN: 1.98.1
-      run: ctest --test-dir build -L variant -j "$(nproc)" --output-on-failure
+      run: ctest --test-dir build -L 'variant|nightly' -j "$(nproc)" --output-on-failure
     - name: List failed tests
       id: failed
       if: failure()

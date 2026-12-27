@@ -36,6 +36,8 @@ if(QDB_BUILD_DAEMON)
     add_test(NAME test_distributed_actors_threads_1
         COMMAND test_distributed --actors:threads=1 --gtest_filter=DistributedScheduler.QueryActor*
             --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_distributed_actors_threads_1.xml)
+    # Pull requests skip it (ctest -LE nightly); pushes to master and the nightly run it.
+    set_tests_properties(test_distributed_actors_threads_1 PROPERTIES LABELS nightly)
     if(QDB_PYTHON_EXECUTABLE)
         add_test(NAME test_qdbd_cli
             COMMAND ${QDB_PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_qdbd_cli.py $<TARGET_FILE:qdbd> -v)
@@ -232,6 +234,12 @@ if(QDB_NODE_EXECUTABLE)
                 --xml ${CMAKE_CURRENT_BINARY_DIR}/${js_name}.xml
             WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
         )
-        set_tests_properties(${js_name} PROPERTIES COST 100 TIMEOUT ${QDB_REG_TIMEOUT})
+        if(bits EQUAL 64)
+            # The longest test: start it first so it does not end the run.
+            set_tests_properties(${js_name} PROPERTIES COST 200 TIMEOUT ${QDB_REG_TIMEOUT})
+        else()
+            # Pull requests skip it (ctest -LE nightly); pushes to master and the nightly run it.
+            set_tests_properties(${js_name} PROPERTIES COST 100 TIMEOUT ${QDB_REG_TIMEOUT} LABELS nightly)
+        endif()
     endforeach()
 endif()
