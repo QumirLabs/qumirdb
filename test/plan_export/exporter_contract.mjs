@@ -67,16 +67,17 @@ async function nestedColumns({ qdb, parquet }) {
   const request = singleColumnRequest('SELECT key FROM t WHERE value > 1', 'i64');
   const [table] = request.dataset.tables;
   table.columns = parquet.schemaFields({ schema: [
-    group('schema', 6),
+    group('schema', 8),
     group('st', 2), leaf('key'), group('inner', 1), leaf('value'),
     leaf('key'),
     group('m', 1, 'MAP'), group('key_value', 2), leaf('key'), leaf('value'),
     leaf('value'),
+    group('empty', 0), leaf(''),
     { ...leaf('repeated'), repetition_type: 'REPEATED' },
     group('l', 1, 'LIST'), group('list', 1), leaf('element'),
   ] });
   assert.deepEqual(table.columns.map(({ name, type }) => `${name} ${type}`),
-    ['st STRUCT', 'key i64', 'm MAP', 'value i64', 'repeated LIST', 'l LIST']);
+    ['st STRUCT', 'key i64', 'm MAP', 'value i64', 'empty STRUCT', ' i64', 'repeated LIST', 'l LIST']);
 
   const bundle = await runExporter(qdb, request);
   assert.equal(bundle.ok, true, bundle.error?.message);
