@@ -2300,6 +2300,124 @@ TEST_P(RowJoinStage, SemiAntiManyBlocks) {
     }
 }
 
+// Probe batches larger than the chunks they are looked up in: every row takes part once,
+// whichever chunk it is in. The key of build row j is j % 700 and each third key is only on
+// the probe side, so rows with several matches, with none and with a NULL key lie on both
+// sides of every chunk border. Both sides have unselected rows. A string key comes with a
+// residual, which rejects some pairs of a key and every pair of others.
+TEST_P(RowJoinStage, ProbeBatchesOfSeveralChunks) {
+    using namespace NQumir::NAst;
+    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
+    constexpr int64_t buildRows = 1500;
+    constexpr int64_t probeRows = 9000;
+
+    // Row j of a side has the key j % 700, or NULL, and the value j.
+    struct TSide {
+        std::vector<std::optional<int64_t>> Keys;
+        std::vector<uint8_t> Selection;
+        std::vector<uint8_t> Mask;
+        std::optional<TStringColumn> Strings;
+        std::optional<TNullableColumn<int64_t>> Integers;
+        std::vector<int64_t> Values;
+        std::vector<TColumn> Columns;
+
+        TSide(int64_t rows, bool build, bool stringKey) {
+            std::vector<bool> valid;
+            std::vector<std::string> strings;
+            for (int64_t j = 0; j < rows; ++j) {
+                const int64_t key = j % 700;
+                const bool isNull = j % 11 == 5 || (build && key % 3 == 0);
+                Keys.push_back(isNull ? std::nullopt : std::optional(key));
+                valid.push_back(!isNull);
+                strings.push_back("a key of " + std::to_string(key));
+                Selection.push_back(j % 7 != 3);
+                Values.push_back(j);
+            }
+            Mask = ValidityMask(valid);
+            if (stringKey) {
+                Strings.emplace(strings);
+                Columns.push_back(Strings->Column());
+                Columns.back().Mask = Mask.data();
+            } else {
+                Integers.emplace(Keys);
+                Columns.push_back(Integers->Column());
+            }
+            Columns.push_back(TColumn{.Data = reinterpret_cast<char*>(Values.data())});
+        }
+
+        TRowSet Batch() {
+            return TRowSet{
+                .ColumnCount = 2,
+                .RowCount = static_cast<int64_t>(Keys.size()),
+                .Columns = Columns.data(),
+                .Selection = Selection.data(),
+                .RefCount = 1,
+            };
+        }
+    };
+
+    for (const bool stringKey : {false, true}) {
+        auto key = MakeNullableType(TestTypes(), stringKey ? TTypePtr(TestTypes().Make<TStringType>()) : TTypePtr(i64));
+        const auto& leftType = *TestTypes().MakeStruct({{"lk", key}, {"lv", i64}});
+        const auto& rightType = *TestTypes().MakeStruct({{"rk", key}, {"rv", i64}});
+        for (const auto& [type, buildSide] : {
+                 std::pair{EJoinType::Inner, EJoinBuildSide::Left},
+                 {EJoinType::Inner, EJoinBuildSide::Right},
+                 {EJoinType::Left, EJoinBuildSide::Right},
+                 {EJoinType::Right, EJoinBuildSide::Left},
+                 {EJoinType::LeftSemi, EJoinBuildSide::Left},
+                 {EJoinType::LeftSemi, EJoinBuildSide::Right},
+                 {EJoinType::LeftAnti, EJoinBuildSide::Left},
+                 {EJoinType::LeftAnti, EJoinBuildSide::Right}})
+        {
+            const bool buildLeft = buildSide == EJoinBuildSide::Left;
+            SCOPED_TRACE(testing::Message() << JoinTypeName(type) << (buildLeft ? " build left" : " build right")
+                << (stringKey ? ", string key, residual" : ""));
+            TSide left(buildLeft ? buildRows : probeRows, buildLeft, stringKey);
+            TSide right(buildLeft ? probeRows : buildRows, !buildLeft, stringKey);
+            const bool leftOnly = type == EJoinType::LeftSemi || type == EJoinType::LeftAnti;
+
+            std::vector<TOptionalPair> expected;
+            std::vector<bool> rightMatched(right.Keys.size());
+            for (size_t l = 0; l < left.Keys.size(); ++l) {
+                bool matched = false;
+                for (size_t r = l % 700; left.Selection[l] && left.Keys[l] && r < right.Keys.size(); r += 700) {
+                    if (!right.Selection[r] || !right.Keys[r] || (stringKey && left.Values[l] >= right.Values[r])) {
+                        continue;
+                    }
+                    matched = true;
+                    rightMatched[r] = true;
+                    if (!leftOnly) {
+                        expected.emplace_back(left.Values[l], right.Values[r]);
+                    }
+                }
+                if (left.Selection[l]
+                    && ((!matched && type == EJoinType::Left)
+                        || type == (matched ? EJoinType::LeftSemi : EJoinType::LeftAnti)))
+                {
+                    expected.emplace_back(left.Values[l], std::nullopt);
+                }
+            }
+            for (size_t r = 0; r < right.Keys.size(); ++r) {
+                if (type == EJoinType::Right && right.Selection[r] && !rightMatched[r]) {
+                    expected.emplace_back(std::nullopt, right.Values[r]);
+                }
+            }
+            std::ranges::sort(expected);
+
+            auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, type,
+                stringKey ? ParseExpr("(< lv rv)") : nullptr);
+            const auto rows = OutputRows(RunRowJoin(GetParam(), spec, buildSide, {left.Batch()}, {right.Batch()}),
+                [leftOnly](const TRowSet& out, int64_t row) {
+                    return TOptionalPair{
+                        ValueAt<int64_t>(out.Columns[1], row),
+                        leftOnly ? std::nullopt : ValueAt<int64_t>(out.Columns[3], row)};
+                });
+            EXPECT_EQ(rows, expected);
+        }
+    }
+}
+
 // Build rows own their strings (#1065): the build batch is given back once its
 // rows are appended, before any probe, and its destroy callback overwrites the
 // strings. Its selection drops two rows that would match, as a filter does. The

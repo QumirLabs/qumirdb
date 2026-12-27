@@ -2167,6 +2167,15 @@ NQumir::NAst::TExprPtr GenRowJoinAppendAst(
     return std::move(builder).Build();
 }
 
+namespace {
+
+// Rows of a batch that one round of the probe's passes takes. Each pass reads the scratch
+// of these rows again, 48 bytes and a key each, so it has to stay in the core's own cache
+// and leave most of that to the table. A round itself costs the time of a few rows.
+constexpr int64_t ProbeChunkRows = 1024;
+
+} // namespace
+
 NQumir::NAst::TExprPtr GenRowJoinProbeAst(
     NQumir::NAst::TTypeFactory& types,
     const TJoinKeyDescriptor& key,
@@ -2206,7 +2215,7 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
                         "rt_scratch_reserve",
                         {
                             Oz::Ident("scratch"),
-                            Oz::Ident("n"),
+                            number(ProbeChunkRows),
                             number(static_cast<int64_t>(key.Size)),
                         })),
                 Oz::Block({Oz::Return(Oz::Bool(types, false))})))
@@ -2215,12 +2224,10 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
         .Var("rows", types.MakePointer(i64Type))
         .Assign("rows", Oz::Field("scratch", "Rows"))
         .Var("keys", ptrKeyType)
-        .Assign("keys", Oz::Cast(Oz::Field("scratch", "Keys"), ptrKeyType))
-        .Var("cnt", i64Type)
-        .Assign("cnt", number(0));
+        .Assign("keys", Oz::Cast(Oz::Field("scratch", "Keys"), ptrKeyType));
 
     // Pass 1, the only one that reads the batch: the key and hash of every
-    // selected row with a valid key. The pointer and key passes are
+    // selected row of the chunk with a valid key. The pointer and key passes are
     // rt_seek_all of the row table and jr_probe_candidates of join_rows.oz.
     auto keyRead = GenKeyReadAst(types, key, "i", "key_value_", joinTypes.StringView);
     std::vector<TExprPtr> collect = std::move(keyRead.Setup);
@@ -2253,36 +2260,48 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
             Oz::Call("jt_key_valid", {Oz::Ident("key_value")}),
             Oz::Block(std::move(valid)),
             std::move(nullKey)));
+    auto less = [](const char* left, const char* right) {
+        return Oz::Bin(TOperator("<"), Oz::Ident(left), Oz::Ident(right));
+    };
+    auto probed = Oz::Call(
+        "jr_probe_candidates",
+        {
+            Oz::Ident("table"),
+            Oz::Ident("scratch"),
+            Oz::Ident("pairs"),
+            Oz::Ident("batch"),
+            Oz::Ident("cnt"),
+            number(layout.KeyOffset),
+            Oz::Bool(types, probeIsLeft),
+            Oz::Bool(types, emitUnmatched),
+            number(static_cast<int64_t>(onMatch)),
+            number(layout.MarkOffset),
+            Oz::Bool(types, hasResidual),
+            Oz::Ident("strings"),
+            Oz::Cast(number(0), types.MakePointer(key.StoredType)),
+            Oz::Cast(number(0), ptrKeyType),
+        });
+    auto chunk = Oz::Block({
+        Oz::Var("cnt", i64Type),
+        Oz::Assign("cnt", number(0)),
+        Oz::Var("end", i64Type),
+        Oz::Assign("end", Oz::Add(Oz::Ident("i"), number(ProbeChunkRows))),
+        Oz::If(less("n", "end"), Oz::Block({Oz::Assign("end", Oz::Ident("n"))})),
+        Oz::While(
+            less("i", "end"),
+            Oz::Block({
+                Oz::If(RowSelected(types, "i"), Oz::Block(std::move(collect))),
+                Oz::Assign("i", Oz::Add(Oz::Ident("i"), number(1))),
+            })),
+        Oz::Call("rt_seek_all", {Oz::Ident("table"), Oz::Ident("scratch"), Oz::Ident("cnt")}),
+        Oz::If(
+            Oz::Unary(TOperator("!"), std::move(probed)),
+            Oz::Block({Oz::Return(Oz::Bool(types, false))})),
+    });
     builder.Var("i", i64Type)
         .Assign("i", number(0))
-        .Stmt(
-            Oz::While(
-                Oz::Bin(TOperator("<"), Oz::Ident("i"), Oz::Ident("n")),
-                Oz::Block({
-                    Oz::If(RowSelected(types, "i"), Oz::Block(std::move(collect))),
-                    Oz::Assign("i", Oz::Add(Oz::Ident("i"), number(1))),
-                })))
-        .Stmt(Oz::Call("rt_seek_all", {Oz::Ident("table"), Oz::Ident("scratch"), Oz::Ident("cnt")}))
-        .Stmt(
-            Oz::Return(
-                Oz::Call(
-                    "jr_probe_candidates",
-                    {
-                        Oz::Ident("table"),
-                        Oz::Ident("scratch"),
-                        Oz::Ident("pairs"),
-                        Oz::Ident("batch"),
-                        Oz::Ident("cnt"),
-                        number(layout.KeyOffset),
-                        Oz::Bool(types, probeIsLeft),
-                        Oz::Bool(types, emitUnmatched),
-                        number(static_cast<int64_t>(onMatch)),
-                        number(layout.MarkOffset),
-                        Oz::Bool(types, hasResidual),
-                        Oz::Ident("strings"),
-                        Oz::Cast(number(0), types.MakePointer(key.StoredType)),
-                        Oz::Cast(number(0), ptrKeyType),
-                    })));
+        .Stmt(Oz::While(less("i", "n"), std::move(chunk)))
+        .Stmt(Oz::Return(Oz::Bool(types, true)));
     return std::move(builder).Build();
 }
 
