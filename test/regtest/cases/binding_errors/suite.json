@@ -2,7 +2,8 @@
   "version": 1,
   "expect_error": true,
   "fixtures": {
-    "xy": {"json": "tables/xy.json"}
+    "xy": {"json": "tables/xy.json"},
+    "repeated_column": {"parquet_file": "tables/repeated_column.parquet"}
   },
   "tables": {"t": "xy", "u": "xy"},
   "variants": ["single", "threaded", "js"],
@@ -48,6 +49,7 @@
     "order_by_repeated_label.sql": {},
     "quoted_date_invalid.sql": {},
     "scalar_subquery_distinct_two_columns.sql": {},
+    "star_repeated_column.sql": {"tables": {"t": "repeated_column"}, "variants": ["single", "threaded"]},
     "string_arithmetic_join_key.sql": {},
     "ungrouped_column.sql": {},
     "ungrouped_column_in_having.sql": {},

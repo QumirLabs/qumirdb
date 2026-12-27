@@ -527,7 +527,7 @@ struct TParquetRowReader::TImpl {
             const auto [entry, inserted] =
                 fieldsByName.emplace(field.field->name(), &field);
             if (!inserted) {
-                // The name does not tell which of its columns SELECT * wants.
+                // The name does not tell which of its columns is wanted.
                 entry->second = nullptr;
             }
         }
