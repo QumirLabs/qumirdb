@@ -5,7 +5,6 @@
 #include <qumir/error.h>
 
 #include <algorithm>
-#include <bit>
 #include <format>
 #include <limits>
 #include <stdexcept>
@@ -19,7 +18,7 @@ namespace {
 constexpr int64_t BatchRows = 1 << 18;
 
 struct TBatch {
-    // Every column is 8 bytes wide: an i64, a TIMESTAMP or the bits of an f64.
+    // Every column is 8 bytes wide: an i64 or a TIMESTAMP.
     std::vector<std::unique_ptr<uint64_t[]>> Values;
     std::vector<TColumn> Columns;
 };
@@ -69,14 +68,6 @@ void Generate(const TSyntheticSpec& spec, size_t position, uint64_t partition, i
                 values[row] = static_cast<uint64_t>(Uniform(SplitMix64(seed, first + row), column.Min, column.Max));
             }
             return;
-        case TSyntheticColumn::EKind::Float:
-            for (int64_t row = 0; row < rows; ++row) {
-                // Load keeps the steps within 2^53, so the conversion and the division are exact.
-                const int64_t steps = Uniform(SplitMix64(seed, first + row),
-                    column.Min * TSyntheticColumn::FloatSteps, column.Max * TSyntheticColumn::FloatSteps);
-                values[row] = std::bit_cast<uint64_t>(static_cast<double>(steps) / TSyntheticColumn::FloatSteps);
-            }
-            return;
     }
     throw std::logic_error("a synthetic column of an unknown kind");
 }
@@ -89,8 +80,6 @@ NQumir::NAst::TTypePtr ColumnType(NQumir::NAst::TTypeFactory& types, TSyntheticC
         case TSyntheticColumn::EKind::Partition:
         case TSyntheticColumn::EKind::Integer:
             return types.MakeInteger(NQumir::NAst::TIntegerType::I64);
-        case TSyntheticColumn::EKind::Float:
-            return types.MakeFloat();
     }
     throw std::logic_error("a synthetic column of an unknown kind");
 }

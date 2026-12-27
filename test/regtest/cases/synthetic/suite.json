@@ -2,7 +2,6 @@
   "version": 1,
   "fixtures": {
     "sensors": {"synthetic": "tables/sensors.synthetic"},
-    "sensors_parquet": {"json": "tables/sensors.json"},
     "readings": {"synthetic": "tables/readings.synthetic"},
     "batches": {"synthetic": "tables/batches.synthetic"},
     "bad_bound": {"synthetic": "tables/bad_bound.synthetic"},
@@ -15,7 +14,6 @@
     "partitions.sql": {"order": "unordered"},
     "batch_boundary.sql": {"order": "unordered"},
     "hop_windows.sql": {"order": "unordered"},
-    "hop_windows_parquet.sql": {"tables": {"sensors": "sensors_parquet"}, "order": "unordered"},
     "error_bad_bound.sql": {"tables": {"t": "bad_bound"}, "expect_error": true},
     "error_no_time.sql": {"tables": {"t": "no_time"}, "expect_error": true},
     "error_event_time.sql": {"expect_error": true}

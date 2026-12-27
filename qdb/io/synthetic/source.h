@@ -21,14 +21,9 @@ struct TSyntheticColumn {
         Micros,
         // The index of the row's partition, an i64.
         Partition,
-        // An i64, or an f64 that is a multiple of 1/1024: exact in binary, so its sums do not
-        // depend on the order of the rows.
+        // An i64.
         Integer,
-        Float,
     };
-
-    // A Float column holds multiples of 1/FloatSteps.
-    static constexpr int64_t FloatSteps = 1024;
 
     std::string Name;
     EKind Kind = EKind::Integer;

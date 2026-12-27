@@ -28,7 +28,7 @@ const NUtils::TConfigSchema& FileSchema() {
             .Int("rate", 1, "the rows of each partition per virtual second", 1)
             .String("time", "", "the time column: <name> timestamp, or <name> i64 of microseconds")
             .String("columns", "",
-                "the other columns, comma-separated: <name> partition, or <name> i64|f64 <min> <max>");
+                "the other columns, comma-separated: <name> partition, or <name> i64 <min> <max>");
         return result;
     }();
     return schema;
@@ -74,8 +74,8 @@ std::expected<TSyntheticColumn, std::string> ParseColumn(std::string_view text) 
     if (words.size() == 2 && words[1] == "partition") {
         return TSyntheticColumn{.Name = std::string(words[0]), .Kind = TSyntheticColumn::EKind::Partition};
     }
-    if (words.size() != 4 || (words[1] != "i64" && words[1] != "f64")) {
-        return std::unexpected("expected '<name> partition', '<name> i64 <min> <max>' or '<name> f64 <min> <max>'");
+    if (words.size() != 4 || words[1] != "i64") {
+        return std::unexpected("expected '<name> partition' or '<name> i64 <min> <max>'");
     }
     const auto min = ParseInteger<int64_t>(words[2]);
     const auto max = ParseInteger<int64_t>(words[3]);
@@ -85,17 +85,9 @@ std::expected<TSyntheticColumn, std::string> ParseColumn(std::string_view text) 
     if (*min > *max) {
         return std::unexpected("the min is above the max");
     }
-    const bool isFloat = words[1] == "f64";
-    // Steps within 2^53 are exact in an f64.
-    constexpr int64_t floatBound = (int64_t{1} << 53) / TSyntheticColumn::FloatSteps;
-    if (isFloat && (*min < -floatBound || *max > floatBound)) {
-        return std::unexpected(std::format("an f64 bound must be within -{} .. {}", floatBound, floatBound));
-    }
     return TSyntheticColumn{
         .Name = std::string(words[0]),
-        .Kind = isFloat
-            ? TSyntheticColumn::EKind::Float
-            : TSyntheticColumn::EKind::Integer,
+        .Kind = TSyntheticColumn::EKind::Integer,
         .Min = *min,
         .Max = *max,
     };

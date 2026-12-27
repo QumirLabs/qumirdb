@@ -1,2 +1,2 @@
-project (ts, part, level, value)
+project (ts, part, level)
 └─ source readings AS readings
