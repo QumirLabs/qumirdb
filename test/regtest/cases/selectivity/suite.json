@@ -2,9 +2,10 @@
   "version": 1,
   "estimates": true,
   "fixtures": {
-    "numbers": {"json": "tables/numbers.json"}
+    "numbers": {"json": "tables/numbers.json"},
+    "skewed": {"json": "tables/skewed.json"}
   },
-  "tables": {"t": "numbers"},
+  "tables": {"t": "numbers", "skewed": "skewed"},
   "variants": ["single", "threaded", "js"],
   "cases": {
     "bound_date_interval.sql": {"order": "ordered"},
@@ -61,6 +62,10 @@
     "group_expression.sql": {"order": "ordered"},
     "group_union_all.sql": {"order": "ordered"},
     "group_rollup.sql": {"order": "ordered"},
-    "group_repeated_condition.sql": {"order": "ordered"}
+    "group_repeated_condition.sql": {"order": "ordered"},
+    "group_equated_expression.sql": {"order": "ordered"},
+    "group_skewed_range.sql": {"order": "ordered"},
+    "group_repeated_range.sql": {"order": "ordered"},
+    "group_union_all_semi_join.sql": {"order": "ordered"}
   }
 }

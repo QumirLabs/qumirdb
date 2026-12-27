@@ -214,18 +214,29 @@ void PrintKernelSpec(std::ostream* out, const NKernel::TOperatorKernelSpec& spec
 
 } // namespace
 
-std::optional<uint64_t> EstimateAggregateGroupCount(
-    const TAggregateOperator& aggregate)
-{
-    if (!aggregate.Input()->Stats_ || aggregate.GroupKeys().empty()) {
+namespace {
+
+// EstimateGroups, or nullopt when it rests on the guessed NDV of a key.
+std::optional<uint64_t> EstimateKnownGroups(const TOperatorPtr& input, const std::vector<std::string>& keys) {
+    if (!input->Stats_) {
         return std::nullopt;
     }
-    const auto groups = EstimateGroups(aggregate.Input(), aggregate.GroupKeys());
+    const auto groups = EstimateGroups(input, keys);
     // Equal when no guess took part, or when the keys with statistics alone
     // reach the rows that bound the groups.
     return groups.Known == groups.Guessed
         ? std::optional(static_cast<uint64_t>(groups.Known))
         : std::nullopt;
+}
+
+} // namespace
+
+std::optional<uint64_t> EstimateAggregateGroupCount(
+    const TAggregateOperator& aggregate)
+{
+    return aggregate.GroupKeys().empty()
+        ? std::nullopt
+        : EstimateKnownGroups(aggregate.Input(), aggregate.GroupKeys());
 }
 
 std::optional<uint64_t> EstimateAggregateGroupsForSizing(
@@ -1101,25 +1112,7 @@ TWindowPlanData BuildWindowPlanData(
 
 std::optional<uint64_t> EstimateWindowPartitionCount(const TWindowOperator& window)
 {
-    const auto inputStats = window.Input()->Stats_;
-    if (!inputStats) {
-        return std::nullopt;
-    }
-    uint64_t partitions = 1;
-    for (const auto& key : window.PartitionKeys()) {
-        auto it = inputStats->ColumnStats.find(key);
-        if (it == inputStats->ColumnStats.end() ||
-            !it->second || !it->second->Ndv || *it->second->Ndv == 0)
-        {
-            return std::nullopt;
-        }
-        const uint64_t ndv = *it->second->Ndv;
-        if (partitions > inputStats->RowCount / ndv) {
-            return inputStats->RowCount;
-        }
-        partitions *= ndv;
-    }
-    return std::min(partitions, std::max<uint64_t>(inputStats->RowCount, 1));
+    return EstimateKnownGroups(window.Input(), window.PartitionKeys());
 }
 
 bool WindowSupportsRanges(const TWindowOperator& window)

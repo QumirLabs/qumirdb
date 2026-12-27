@@ -1,9 +1,7 @@
 #include "estimate_stats.h"
 #include "const_eval.h"
-#include "equijoin.h"
 #include "flatten_conjuncts.h"
 #include "flatten_disjuncts.h"
-#include "simplify_outer_joins.h"
 #include "unbound_vars.h"
 
 #include <qdb/io/table.h>
@@ -299,13 +297,39 @@ public:
         return 0.5;
     }
 
-    // The fraction of a column's values that a predicate on it alone keeps:
-    // its fraction of the non-NULL rows, over which the values are uniform.
-    double ValuesKept(const std::string& column, const TExprPtr& predicate) {
-        const double nonNull = NonNullFraction(column);
-        return nonNull > 0.0
-            ? std::clamp(Estimate(predicate) / nonNull, 0.0, 1.0)
-            : 1.0;
+    // The most distinct values a predicate leaves a column, as far as its
+    // constants bound them: those of `=` and IN, the integers of a range. The
+    // fraction of the rows it keeps bounds nothing: values differ in their rows.
+    double ValuesLeft(const std::string& column, const TExprPtr& predicate) {
+        constexpr double unbounded = std::numeric_limits<double>::infinity();
+        std::vector<TExprPtr> conjuncts;
+        FlattenConjuncts(predicate, conjuncts);
+        double values = unbounded;
+        auto [first, last] = Limits(column).value_or(std::pair(-unbounded, unbounded));
+        for (const auto& conjunct : conjuncts) {
+            std::vector<TExprPtr> disjuncts;
+            FlattenDisjuncts(conjunct, disjuncts);
+            if (auto set = ValueSet(conjunct)) {
+                if (set->Column == column) {
+                    values = std::min(values, set->Size());
+                }
+            } else if (disjuncts.size() > 1) {
+                double sum = 0.0;
+                for (const auto& disjunct : disjuncts) {
+                    sum += ValuesLeft(column, disjunct);
+                }
+                values = std::min(values, sum);
+            } else if (auto bound = RangeBound(conjunct); bound && bound->Column == column) {
+                if (bound->Upper) {
+                    last = std::min(last, LastInteger(bound->End));
+                } else {
+                    first = std::max(first, FirstInteger(bound->End));
+                }
+            }
+        }
+        return MaybeIntegerType(ColumnType(column))
+            ? std::min(values, last - first + 1.0)
+            : values;
     }
 
 private:
@@ -739,32 +763,49 @@ private:
         return std::nullopt;
     }
 
-    bool RangeCanHoldValue(const std::string& colName, TRangeEnd lower, TRangeEnd upper) const {
+    // The smallest and the largest value of a numeric column.
+    std::optional<std::pair<double, double>> Limits(const std::string& colName) const {
         const auto& colStats = InputStats_.ColumnStats.at(colName);
         if (!colStats->MinValue || !colStats->MaxValue) {
+            return std::nullopt;
+        }
+        auto as = [&]<class TValue>(TValue) {
+            return std::pair(
+                static_cast<double>(*colStats->GetMinValue<TValue>()),
+                static_cast<double>(*colStats->GetMaxValue<TValue>()));
+        };
+        auto integer = MaybeIntegerType(ColumnType(colName));
+        if (!integer) {
+            return as(double{});
+        }
+        return integer.Cast()->IsSigned()
+            ? as(int64_t{})
+            : as(uint64_t{});
+    }
+
+    // The smallest integer above a lower end of a range.
+    static double FirstInteger(const TRangeEnd& lower) {
+        return lower.Inclusive
+            ? std::ceil(lower.Value)
+            : std::floor(lower.Value) + 1.0;
+    }
+
+    // The largest integer below an upper end of a range.
+    static double LastInteger(const TRangeEnd& upper) {
+        return upper.Inclusive
+            ? std::floor(upper.Value)
+            : std::ceil(upper.Value) - 1.0;
+    }
+
+    bool RangeCanHoldValue(const std::string& colName, TRangeEnd lower, TRangeEnd upper) const {
+        const auto limits = Limits(colName);
+        if (!limits) {
             return false; // the statistics cannot show it
         }
-        double min = 0.0;
-        double max = 0.0;
-        if (auto integer = MaybeIntegerType(ColumnType(colName))) {
-            // The smallest and the largest integer between the ends.
-            lower.Value = lower.Inclusive
-                ? std::ceil(lower.Value)
-                : std::floor(lower.Value) + 1.0;
-            upper.Value = upper.Inclusive
-                ? std::floor(upper.Value)
-                : std::ceil(upper.Value) - 1.0;
-            lower.Inclusive = upper.Inclusive = true;
-            const bool isSigned = integer.Cast()->IsSigned();
-            min = isSigned
-                ? static_cast<double>(*colStats->GetMinValue<int64_t>())
-                : static_cast<double>(*colStats->GetMinValue<uint64_t>());
-            max = isSigned
-                ? static_cast<double>(*colStats->GetMaxValue<int64_t>())
-                : static_cast<double>(*colStats->GetMaxValue<uint64_t>());
-        } else {
-            min = *colStats->GetMinValue<double>();
-            max = *colStats->GetMaxValue<double>();
+        const auto [min, max] = *limits;
+        if (MaybeIntegerType(ColumnType(colName))) {
+            lower = {.Value = FirstInteger(lower), .Inclusive = true};
+            upper = {.Value = LastInteger(upper), .Inclusive = true};
         }
         auto below = [](double a, bool aInclusive, double b, bool bInclusive) {
             return a < b || (a == b && !(aInclusive && bInclusive));
@@ -966,33 +1007,19 @@ double EstimateResidual(
     return std::clamp(selectivity, 0.0, 1.0);
 }
 
-// Sets the distinct values that the conditions on one column alone leave it:
-// conjuncts, and what an OR demands of the column in every branch. IS NOT NULL
-// leaves all values.
+// Lowers the distinct values of the columns whose values the predicate bounds.
 void NarrowFilteredColumns(TStats& stats, const TExprPtr& predicate, TSelectivityEstimator& estimator) {
-    std::vector<TExprPtr> conjuncts;
-    FlattenConjuncts(predicate, conjuncts);
-    std::map<std::string, std::vector<TExprPtr>> byColumn;
-    for (const auto& conjunct : conjuncts) {
-        const auto columns = FindUnboundVars(conjunct);
-        for (const auto& column : columns) {
-            auto condition = columns.size() == 1
-                ? conjunct
-                : DeriveSideFilter(conjunct, {column});
-            if (condition && !IsNotNullOperand(condition)) {
-                byColumn[column].push_back(std::move(condition));
-            }
-        }
-    }
-    for (const auto& [name, parts] : byColumn) {
+    for (const auto& name : FindUnboundVars(predicate)) {
         auto it = stats.ColumnStats.find(name);
         if (it == stats.ColumnStats.end() || !it->second->Ndv) {
             continue;
         }
-        const double kept = estimator.ValuesKept(name, Combine(parts, "&&"_op));
-        auto column = std::make_shared<TStats::TColumnStats>(*it->second);
-        column->FilteredNdv = std::max<uint64_t>(1, std::llround(*column->DistinctValues() * kept));
-        it->second = std::move(column);
+        const double left = std::max(1.0, estimator.ValuesLeft(name, predicate));
+        if (left < static_cast<double>(*it->second->DistinctValues())) {
+            auto column = std::make_shared<TStats::TColumnStats>(*it->second);
+            column->FilteredNdv = static_cast<uint64_t>(left);
+            it->second = std::move(column);
+        }
     }
 }
 
@@ -1262,6 +1289,32 @@ TJoinCardinality EstimateEquiJoin(
     return {rows, ndvL, ndvR};
 }
 
+// The input column that an operator passes on as `column`, or null when it
+// computes or reads the column itself.
+const std::string* PassedColumn(const TOperatorPtr& op, const std::string& column) {
+    if (op->Inputs().empty()) {
+        return nullptr;
+    }
+    if (auto maybeProject = TMaybeOp<TProjectOperator>(op)) {
+        for (const auto& projection : maybeProject.Cast()->Projections()) {
+            if (projection.Name == column) {
+                auto maybeIdent = TMaybeNode<TIdentExpr>(projection.Expression);
+                return maybeIdent
+                    ? &maybeIdent.Cast()->Name
+                    : nullptr;
+            }
+        }
+        return nullptr;
+    }
+    auto maybeAggregate = TMaybeOp<TAggregateOperator>(op);
+    const bool passed = maybeAggregate
+        ? std::ranges::contains(maybeAggregate.Cast()->GroupKeys(), column)
+        : FieldType(op->Inputs().front()->OutputColumns(), column) != nullptr;
+    return passed
+        ? &column
+        : nullptr;
+}
+
 // The relation that produces `column` in the rows of `op`, the operator that
 // computes it, reached through the joins, filters and renaming projections
 // that pass it on, and the column's name there.
@@ -1272,19 +1325,9 @@ TColumnOrigin ColumnOrigin(const TOperatorPtr& op, const std::string& column) {
             FieldType(join->Left()->OutputColumns(), column) ? join->Left() : join->Right(),
             column);
     }
-    if (auto maybeFilter = TMaybeOp<TFilterOperator>(op)) {
-        return ColumnOrigin(maybeFilter.Cast()->Input(), column);
-    }
-    if (auto maybeProject = TMaybeOp<TProjectOperator>(op)) {
-        auto project = maybeProject.Cast();
-        for (const auto& projection : project->Projections()) {
-            if (projection.Name != column) {
-                continue;
-            }
-            if (auto maybeIdent = TMaybeNode<TIdentExpr>(projection.Expression)) {
-                return ColumnOrigin(project->Input(), maybeIdent.Cast()->Name);
-            }
-            break;
+    if (TMaybeOp<TFilterOperator>(op) || TMaybeOp<TProjectOperator>(op)) {
+        if (const auto* passed = PassedColumn(op, column)) {
+            return ColumnOrigin(op->Inputs().front(), *passed);
         }
     }
     return {op.Get(), column};
@@ -1833,62 +1876,48 @@ TStatsPtr ComputeAggregateStats(const NQumir::TIntrusivePtr<TAggregateOperator>&
     return outputStats;
 }
 
-// A group key as the operator below names it, with the distinct values it has
-// in the grouped rows.
+// A group key as the operator below names it, with the fewest distinct values
+// that an operator above has for it; infinite while none has any.
 struct TGroupKey {
     std::string Column;
-    double Ndv = UnknownNdv;
+    double Ndv = std::numeric_limits<double>::infinity();
+
+    double Values() const {
+        return std::isinf(Ndv)
+            ? UnknownNdv
+            : Ndv;
+    }
 };
 
 void AddGroupKey(std::vector<TGroupKey>& keys, TGroupKey key) {
-    if (std::ranges::find(keys, key.Column, &TGroupKey::Column) == keys.end()) {
+    auto it = std::ranges::find(keys, key.Column, &TGroupKey::Column);
+    if (it == keys.end()) {
         keys.push_back(std::move(key));
+    } else {
+        it->Ndv = std::min(it->Ndv, key.Ndv);
     }
 }
 
-std::optional<double> DistinctValues(const TOperatorPtr& op, const std::string& column) {
+// Infinite when not known. An NDV of 0 counts as unknown, as for a predicate.
+double DistinctValues(const TOperatorPtr& op, const std::string& column) {
     const auto stats = ColumnStatsOf(op, column);
     const auto ndv = stats
         ? stats->DistinctValues()
         : std::nullopt;
-    // An NDV of 0 counts as unknown, as for a predicate.
     return ndv && *ndv > 0
-        ? std::optional(static_cast<double>(*ndv))
-        : std::nullopt;
-}
-
-// The input column that an operator passes on as `column`, or null when it
-// computes or reads the column itself.
-const std::string* PassedColumn(const TOperatorPtr& op, const std::string& column) {
-    if (op->Inputs().empty()) {
-        return nullptr;
-    }
-    if (auto maybeProject = TMaybeOp<TProjectOperator>(op)) {
-        for (const auto& projection : maybeProject.Cast()->Projections()) {
-            if (projection.Name == column) {
-                auto maybeIdent = TMaybeNode<TIdentExpr>(projection.Expression);
-                return maybeIdent
-                    ? &maybeIdent.Cast()->Name
-                    : nullptr;
-            }
-        }
-        return nullptr;
-    }
-    auto maybeAggregate = TMaybeOp<TAggregateOperator>(op);
-    const bool passed = maybeAggregate
-        ? std::ranges::contains(maybeAggregate.Cast()->GroupKeys(), column)
-        : FieldType(op->Inputs().front()->OutputColumns(), column) != nullptr;
-    return passed
-        ? &column
-        : nullptr;
+        ? static_cast<double>(*ndv)
+        : std::numeric_limits<double>::infinity();
 }
 
 // The combinations of `keys` in the rows of `op`: at most the product of those
 // its inputs hold, and at most its rows. So the columns of one table count at
 // most its filtered rows, however many of them are keys.
-double CountGroups(const TOperatorPtr& op, const std::vector<TGroupKey>& keys) {
+double CountGroups(const TOperatorPtr& op, std::vector<TGroupKey> keys) {
     if (keys.empty()) {
         return 1.0;
+    }
+    for (auto& key : keys) {
+        key.Ndv = std::min(key.Ndv, DistinctValues(op, key.Column));
     }
     double groups = 1.0;
     if (auto maybeJoin = TMaybeOp<TJoinOperator>(op)) {
@@ -1901,12 +1930,16 @@ double CountGroups(const TOperatorPtr& op, const std::vector<TGroupKey>& keys) {
         const bool leftIsSmaller = rowsOf(join->Left()) <= rowsOf(join->Right());
         std::vector<TGroupKey> left;
         std::vector<TGroupKey> right;
-        for (auto key : keys) {
+        for (auto& key : keys) {
             // The columns an inner join equates are one key. The smaller side
             // holds fewer of its values.
             if (join->JoinType() == EJoinType::Inner) {
                 for (const auto& pair : join->Keys()) {
                     if (key.Column == pair.Left || key.Column == pair.Right) {
+                        key.Ndv = std::min({
+                            key.Ndv,
+                            DistinctValues(join->Left(), pair.Left),
+                            DistinctValues(join->Right(), pair.Right)});
                         key.Column = leftIsSmaller ? pair.Left : pair.Right;
                         break;
                     }
@@ -1917,10 +1950,10 @@ double CountGroups(const TOperatorPtr& op, const std::vector<TGroupKey>& keys) {
             } else if (FieldType(join->Right()->OutputColumns(), key.Column)) {
                 AddGroupKey(right, std::move(key));
             } else {
-                groups *= key.Ndv; // the mark of a mark join
+                groups *= key.Values(); // the mark of a mark join
             }
         }
-        groups *= CountGroups(join->Left(), left) * CountGroups(join->Right(), right);
+        groups *= CountGroups(join->Left(), std::move(left)) * CountGroups(join->Right(), std::move(right));
     } else if (auto maybeUnion = TMaybeOp<TUnionAllOperator>(op)) {
         // The NDV of a union's column is the sum of its branches', so the
         // product is taken in each branch and summed.
@@ -1931,9 +1964,9 @@ double CountGroups(const TOperatorPtr& op, const std::vector<TGroupKey>& keys) {
             for (const auto& key : keys) {
                 const auto it = std::ranges::find(fields, key.Column, [](const auto& field) { return field.first; });
                 const auto& column = branch->OutputColumns()->Fields[it - fields.begin()].first;
-                AddGroupKey(inner, {column, DistinctValues(branch, column).value_or(key.Ndv)});
+                AddGroupKey(inner, {column, key.Ndv});
             }
-            groups += CountGroups(branch, inner);
+            groups += CountGroups(branch, std::move(inner));
         }
     } else {
         std::vector<TGroupKey> inner;
@@ -1941,11 +1974,11 @@ double CountGroups(const TOperatorPtr& op, const std::vector<TGroupKey>& keys) {
             if (const auto* column = PassedColumn(op, key.Column)) {
                 AddGroupKey(inner, {*column, key.Ndv});
             } else {
-                groups *= key.Ndv;
+                groups *= key.Values();
             }
         }
         if (!inner.empty()) {
-            groups *= CountGroups(op->Inputs().front(), inner);
+            groups *= CountGroups(op->Inputs().front(), std::move(inner));
         }
     }
     return op->Stats_
@@ -2020,13 +2053,12 @@ TGroupCount EstimateGroups(const TOperatorPtr& input, const std::vector<std::str
     std::vector<TGroupKey> known;
     std::vector<TGroupKey> all;
     for (const auto& key : keys) {
-        const auto ndv = DistinctValues(input, key);
-        if (ndv) {
-            AddGroupKey(known, {key, *ndv});
+        if (!std::isinf(DistinctValues(input, key))) {
+            AddGroupKey(known, {key});
         }
-        AddGroupKey(all, {key, ndv.value_or(UnknownNdv)});
+        AddGroupKey(all, {key});
     }
-    return {.Known = CountGroups(input, known), .Guessed = CountGroups(input, all)};
+    return {.Known = CountGroups(input, std::move(known)), .Guessed = CountGroups(input, std::move(all))};
 }
 
 TStatsPtr EstimateJoinStats(

@@ -7,10 +7,6 @@
 
 namespace NQdb {
 
-// The operand of IS NOT NULL, which reaches the planner as !qdb_is_null(x),
-// or null for any other predicate.
-NQumir::NAst::TExprPtr IsNotNullOperand(const NQumir::NAst::TExprPtr& predicate);
-
 // Whether `predicate` cannot be TRUE on a row whose `columns` are all NULL,
 // whatever the other columns hold: the predicate is null-rejecting for them.
 // Conservative: false whenever the analysis cannot prove it.

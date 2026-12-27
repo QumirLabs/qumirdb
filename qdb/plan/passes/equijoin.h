@@ -2,9 +2,6 @@
 
 #include <qdb/plan/ops/operator.h>
 
-#include <string>
-#include <unordered_set>
-
 namespace NQdb {
 
 class TConstEvaluator;
@@ -19,13 +16,6 @@ TOperatorPtr ExtractEquiJoins(TOperatorPtr root, TConstEvaluator& evaluator);
 // Both passes push predicates into UNION ALL branches; `evaluator` folds a
 // predicate over a branch's constant columns to drop the branch it rejects.
 TOperatorPtr PushDownPredicates(TOperatorPtr root, TConstEvaluator& evaluator);
-
-// Weakens a disjunction into a single-side necessary condition: per disjunct,
-// keep only the atoms over `side`; if a disjunct constrains no `side` column,
-// nothing can be derived. Returns null when there is nothing to push.
-NQumir::NAst::TExprPtr DeriveSideFilter(
-    const NQumir::NAst::TExprPtr& expr,
-    const std::unordered_set<std::string>& side);
 
 // Removes LEFT/RIGHT JOIN + IS NULL on a null-extended equijoin key when that
 // side's columns are not needed above the filter. RIGHT is swapped to LeftAnti.

@@ -289,8 +289,8 @@ TWindowPlanData BuildWindowPlanData(
     TKernelCompilerOptions options,
     bool rangeEntries = false);
 
-// The partitions of a window from the NDVs of its PARTITION BY keys, as
-// EstimateAggregateGroupCount; 1 without PARTITION BY.
+// EstimateGroups of the PARTITION BY keys, or nullopt when it rests on a guess;
+// 1 without PARTITION BY.
 std::optional<uint64_t> EstimateWindowPartitionCount(const TWindowOperator& window);
 
 // Whether the range scheme has carries for every function of the window.
