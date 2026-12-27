@@ -7,6 +7,7 @@
 #include <qdb/io/parquet/source.h>
 #include <qdb/plan/build.h>
 #include <qdb/plan/clone_expr.h>
+#include <qdb/plan/passes/const_fold.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/source.h>
@@ -41,7 +42,8 @@ std::expected<TOperatorPtr, NQumir::TError> Build(
     if (!query) {
         return std::unexpected(query.error());
     }
-    return BuildPlan(TestTypes(), annotation, *query, [&](NQumir::NAst::TTypeFactory& types, std::string_view name)
+    TConstFolder folder(TestTypes(), annotation);
+    return BuildPlan(TestTypes(), annotation, folder, *query, [&](NQumir::NAst::TTypeFactory& types, std::string_view name)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
         return NQumir::MakeIntrusive<TSourceOperator>(types, Borrow(source), std::string(name));

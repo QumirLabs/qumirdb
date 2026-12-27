@@ -18,6 +18,7 @@
 #include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/window.h>
+#include <qdb/plan/passes/const_fold.h>
 #include <qdb/plan/pipeline.h>
 #include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/plan_print.h>
@@ -177,7 +178,9 @@ TOperatorPtr BuildSqlPlan(
     if (!parsed) {
         throw std::runtime_error(parsed.error().ToString());
     }
-    auto plan = BuildPlan(TestTypes(), TestAnnotation(), *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
+    const auto annotation = TestAnnotation();
+    TConstFolder folder(TestTypes(), annotation);
+    auto plan = BuildPlan(TestTypes(), annotation, folder, *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
         auto it = sources.find(std::string(table));

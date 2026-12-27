@@ -18,6 +18,7 @@
 #include <qdb/plan/ops/project.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/passes/column_pruning.h>
+#include <qdb/plan/passes/const_fold.h>
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/pipeline.h>
 #include <qdb/plan/types/decimal.h>
@@ -96,7 +97,9 @@ std::unique_ptr<TTestRuntime> SqlPlan(
     if (!parsed) {
         throw std::runtime_error(parsed.error().ToString());
     }
-    auto root = BuildPlan(TestTypes(), TestAnnotation(), *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
+    const auto annotation = TestAnnotation();
+    TConstFolder folder(TestTypes(), annotation);
+    auto root = BuildPlan(TestTypes(), annotation, folder, *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
         auto it = sources.find(std::string(table));

@@ -17,6 +17,7 @@
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/union.h>
 #include <qdb/plan/passes/column_pruning.h>
+#include <qdb/plan/passes/const_fold.h>
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
@@ -55,7 +56,9 @@ TOperatorPtr SqlPlan(const std::string& sql, ITable& source, ITable* second = nu
     if (!parsed) {
         throw parsed.error();
     }
-    auto plan = BuildPlan(TestTypes(), TestAnnotation(), *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
+    const auto annotation = TestAnnotation();
+    TConstFolder folder(TestTypes(), annotation);
+    auto plan = BuildPlan(TestTypes(), annotation, folder, *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
         return NQumir::MakeIntrusive<TSourceOperator>(

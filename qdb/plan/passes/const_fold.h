@@ -29,8 +29,8 @@ public:
     TConstFolder(const TConstFolder&) = delete;
     TConstFolder& operator=(const TConstFolder&) = delete;
 
-    // `expr` folded to a number literal, or `expr` itself when it is open or
-    // cannot be typed or evaluated, so that folding never fails a query.
+    // `expr` folded to a number literal, or `expr` itself when it is a literal, is
+    // open or cannot be typed or evaluated, so that folding never fails a query.
     NQumir::NAst::TExprPtr Fold(NQumir::NAst::TExprPtr expr);
 
     NQumir::NAst::TTypeFactory& Types() const {

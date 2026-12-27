@@ -5,6 +5,7 @@
 #include <qdb/plan/build.h>
 #include <qdb/plan/ops/cte_ref.h>
 #include <qdb/plan/ops/source.h>
+#include <qdb/plan/passes/const_fold.h>
 #include <qdb/sql/parser.h>
 
 #include <expected>
@@ -28,7 +29,9 @@ std::string PlanningError(std::string_view sql) {
     if (!parsed) {
         return parsed.error().ToString();
     }
-    auto plan = BuildPlan(TestTypes(), TestAnnotation(), parsed.value(), [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
+    const auto annotation = TestAnnotation();
+    TConstFolder folder(TestTypes(), annotation);
+    auto plan = BuildPlan(TestTypes(), annotation, folder, parsed.value(), [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
         if (table == "t") {

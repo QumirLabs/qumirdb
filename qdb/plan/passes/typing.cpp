@@ -840,8 +840,7 @@ void CoerceDayInterval(
     {
         return;
     }
-    // A literal needs no VM compilation.
-    const TExprPtr constant = TMaybeNode<TNumberExpr>(interval) ? interval : folder.Fold(interval);
+    const TExprPtr constant = folder.Fold(interval);
     auto folded = TMaybeNode<TNumberExpr>(constant);
     const int64_t micros = folded ? folded.Cast()->IntValue : 0;
     if (!folded || micros % MicrosPerDay != 0) {

@@ -8,6 +8,7 @@
 #include <qdb/plan/build.h>
 #include <qdb/plan/ops/sort.h>
 #include <qdb/plan/ops/source.h>
+#include <qdb/plan/passes/const_fold.h>
 #include <qdb/plan/pipeline.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/sql/parser.h>
@@ -189,7 +190,8 @@ TEST(ExternalModuleCatalog, RustFunctionRunsThroughSqlPlan) {
         {"x"}, {TestTypes().MakeFloat()}, {batch});
     auto snapshot = catalog.Snapshot(SharedTestTypes());
     auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot, DefaultMaxNesting);
-    auto plan = BuildPlan(TestTypes(), annotation, statements[3], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
+    TConstFolder folder(TestTypes(), annotation);
+    auto plan = BuildPlan(TestTypes(), annotation, folder, statements[3], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
         if (table != "points") {
@@ -291,7 +293,8 @@ TEST(ExternalModuleCatalog, DerivedTableQualifiesStructAliasGroup) {
         };
         TMockSource source(
             {"x"}, {TestTypes().MakeFloat()}, {batch});
-        auto plan = BuildPlan(TestTypes(), annotation, statement, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
+        TConstFolder folder(TestTypes(), annotation);
+        auto plan = BuildPlan(TestTypes(), annotation, folder, statement, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
             -> std::expected<TOperatorPtr, NQumir::TError>
         {
             return NQumir::MakeIntrusive<TSourceOperator>(types, Borrow(source), std::string(table));
@@ -361,7 +364,8 @@ TEST(ExternalModuleCatalog, KumirFunctionsAreExportedAndRunWithoutCreateFunction
     TMockSource source(
         {"x"}, {TestTypes().MakeFloat()}, {batch});
     auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot, DefaultMaxNesting);
-    auto plan = BuildPlan(TestTypes(), annotation, statements[1], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
+    TConstFolder folder(TestTypes(), annotation);
+    auto plan = BuildPlan(TestTypes(), annotation, folder, statements[1], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
         if (table != "points") {
@@ -414,7 +418,8 @@ TEST(ExternalModuleCatalog, OzlangFunctionsAreExportedAndRunWithoutCreateFunctio
         {"x"}, {TestTypes().MakeFloat()}, {batch});
     auto snapshot = catalog.Snapshot(SharedTestTypes());
     auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot, DefaultMaxNesting);
-    auto plan = BuildPlan(TestTypes(), annotation, statements[1], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
+    TConstFolder folder(TestTypes(), annotation);
+    auto plan = BuildPlan(TestTypes(), annotation, folder, statements[1], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
         return NQumir::MakeIntrusive<TSourceOperator>(types, Borrow(source), std::string(table));
@@ -463,7 +468,8 @@ TEST(ExternalModuleCatalog, VmBackendRejectsExternalModules) {
         {"x"}, {TestTypes().MakeFloat()}, {batch});
     auto snapshot = catalog.Snapshot(SharedTestTypes());
     auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot, DefaultMaxNesting);
-    auto plan = BuildPlan(TestTypes(), annotation, statements[2], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
+    TConstFolder folder(TestTypes(), annotation);
+    auto plan = BuildPlan(TestTypes(), annotation, folder, statements[2], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
         return NQumir::MakeIntrusive<TSourceOperator>(types, Borrow(source), std::string(table));
@@ -511,7 +517,8 @@ TEST(ExternalModuleCatalog, StddevArgumentTypesExternalFunctions) {
     TMockSource source(
         {"x"}, {TestTypes().MakeFloat()}, {batch});
     auto build = [&](const NKernel::TAnnotationContext& annotation) {
-        return BuildPlan(TestTypes(), annotation, statements[1], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
+        TConstFolder folder(TestTypes(), annotation);
+        return BuildPlan(TestTypes(), annotation, folder, statements[1], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
             -> std::expected<TOperatorPtr, NQumir::TError>
         {
             return NQumir::MakeIntrusive<TSourceOperator>(types, Borrow(source), std::string(table));
@@ -561,7 +568,8 @@ TEST(ExternalModuleCatalog, DistinctStructProjectionNamesFieldsByColumnAliases) 
     auto build = [&](const TSqlNodePtr& statement) {
         const auto annotation = NKernel::MakeAnnotationContext(
             TestTypes(), TestModuleBase(), catalog.Snapshot(SharedTestTypes()), DefaultMaxNesting);
-        return BuildPlan(TestTypes(), annotation, statement, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
+        TConstFolder folder(TestTypes(), annotation);
+        return BuildPlan(TestTypes(), annotation, folder, statement, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
             -> std::expected<TOperatorPtr, NQumir::TError>
         {
             if (table != "points") {
@@ -617,7 +625,8 @@ TEST(ExternalModuleCatalog, RustFunctionRunsInFilter) {
         {batch});
     const auto annotation = NKernel::MakeAnnotationContext(
         TestTypes(), TestModuleBase(), catalog.Snapshot(SharedTestTypes()), DefaultMaxNesting);
-    auto plan = BuildPlan(TestTypes(), annotation, statements[2], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
+    TConstFolder folder(TestTypes(), annotation);
+    auto plan = BuildPlan(TestTypes(), annotation, folder, statements[2], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
         if (table != "points") {

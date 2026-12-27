@@ -477,6 +477,8 @@ using TRelationSources = std::function<std::expected<TRelation, TError>(std::str
 struct TBuildContext {
     TRelationSources Sources;
     const NKernel::TAnnotationContext& Annotation;
+    // The query's folder, which the plan passes use after the build.
+    TConstFolder& Folder;
     // Source aliases taken in the CTE definition or main query being built.
     std::unordered_set<std::string>& SourceAliases;
 };
@@ -1106,8 +1108,7 @@ std::expected<uint64_t, TError> HopConstant(
     const auto fail = [&](std::string_view what) {
         return std::unexpected(TError(expr->Location, "HOP " + std::string(name) + " " + std::string(what)));
     };
-    // A literal needs no VM compilation.
-    const NAst::TExprPtr constant = NAst::TMaybeNode<NAst::TNumberExpr>(expr) ? expr : folder.Fold(expr);
+    const NAst::TExprPtr constant = folder.Fold(expr);
     auto number = NAst::TMaybeNode<NAst::TNumberExpr>(constant);
     const auto type = number ? number.Cast()->Type : nullptr;
     const bool interval = IsIntervalType(type);
@@ -1162,12 +1163,11 @@ std::expected<TRelation, TError> BuildHop(
         return std::unexpected(TError("HOP time column " + timeName + " must be an integer, a DATE or a TIMESTAMP"));
     }
 
-    TConstFolder folder(types, context.Annotation);
-    auto slide = HopConstant(folder, hop.Slide(), "slide", bare);
+    auto slide = HopConstant(context.Folder, hop.Slide(), "slide", bare);
     if (!slide) {
         return std::unexpected(slide.error());
     }
-    auto size = HopConstant(folder, hop.Size(), "size", bare);
+    auto size = HopConstant(context.Folder, hop.Size(), "size", bare);
     if (!size) {
         return std::unexpected(size.error());
     }
@@ -1183,7 +1183,7 @@ std::expected<TRelation, TError> BuildHop(
     }
     std::optional<uint64_t> offset;
     if (hop.Offset()) {
-        auto value = HopConstant(folder, hop.Offset(), "offset", bare);
+        auto value = HopConstant(context.Folder, hop.Offset(), "offset", bare);
         if (!value) {
             return std::unexpected(value.error());
         }
@@ -4252,7 +4252,8 @@ std::expected<TRelation, TError> BuildQuery(
         positions[ToLower(definitions[i]->Name)] = i;
     }
     size_t visible = definitions.size();
-    TBuildContext inner{.Annotation = context.Annotation, .SourceAliases = context.SourceAliases};
+    TBuildContext inner{
+        .Annotation = context.Annotation, .Folder = context.Folder, .SourceAliases = context.SourceAliases};
     inner.Sources = [&](std::string_view name) -> std::expected<TRelation, TError> {
         const std::string lower = ToLower(std::string(name));
         auto it = ctes.find(lower);
@@ -4294,6 +4295,7 @@ std::expected<TRelation, TError> BuildQuery(
 std::expected<TOperatorPtr, TError> BuildPlan(
     NQumir::NAst::TTypeFactory& types,
     const NKernel::TAnnotationContext& annotation,
+    TConstFolder& folder,
     const NQdb::NSql::TSqlNodePtr& query,
     const TTableSourceFactory& sources)
 {
@@ -4321,6 +4323,7 @@ std::expected<TOperatorPtr, TError> BuildPlan(
             return Relation(std::move(*plan));
         },
         .Annotation = annotation,
+        .Folder = folder,
         .SourceAliases = sourceAliases,
     };
     auto relation = BuildQuery(types, *root.Cast(), context);

@@ -22,6 +22,7 @@
 #include <qdb/plan/plan_print.h>
 
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 
 namespace NQdb {
@@ -123,7 +124,8 @@ void ForEachPlan(TOperatorPtr& main, TFn&& fn, bool includeMain = true) {
 } // namespace
 
 void ApplyPlanPasses(NQumir::NAst::TTypeFactory& types, TOperatorPtr& plan, TPlanPassOptions options) {
-    TConstFolder folder(types, options.Annotation); // one per query: see TConstFolder
+    std::optional<TConstFolder> own;
+    TConstFolder& folder = options.Folder ? *options.Folder : own.emplace(types, options.Annotation);
     ForEachPlan(plan, [&](TOperatorPtr& current, TCteDefinition* def) {
         OptimizeOne(types, current, options, folder);
         if (def) {

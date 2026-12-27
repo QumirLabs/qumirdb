@@ -23,6 +23,7 @@
 #include <qdb/plan/ops/union.h>
 #include <qdb/plan/ops/window.h>
 #include <qdb/plan/passes/column_pruning.h>
+#include <qdb/plan/passes/const_fold.h>
 #include <qdb/plan/passes/equijoin.h>
 #include <qdb/plan/passes/join_order.h>
 #include <qdb/plan/passes/qualify_columns.h>
@@ -344,8 +345,10 @@ struct TExportRequest {
 
 struct TParsedSql {
     NQdb::TOperatorPtr Plan;
-    // Plan construction and the optimizer passes type against the same catalog snapshot.
+    // Plan construction and the optimizer passes type against the same catalog snapshot
+    // and fold with the same folder.
     NQdb::NKernel::TAnnotationContext Annotation;
+    std::unique_ptr<NQdb::TConstFolder> Folder;
 };
 
 struct TKernelArtifacts {
@@ -1133,13 +1136,15 @@ std::expected<TParsedSql, NQumir::TError> ParseSql(
 
     auto annotation = NQdb::NKernel::MakeAnnotationContext(
         *types, base, hasExternalDefinitions ? externalCatalog.Snapshot(types) : nullptr, maxNesting);
-    auto plan = NQdb::BuildPlan(*types, annotation, query, sources);
+    auto folder = std::make_unique<NQdb::TConstFolder>(*types, annotation);
+    auto plan = NQdb::BuildPlan(*types, annotation, *folder, query, sources);
     if (!plan) {
         return std::unexpected(plan.error());
     }
     return TParsedSql{
         .Plan = std::move(*plan),
         .Annotation = std::move(annotation),
+        .Folder = std::move(folder),
     };
 }
 
@@ -2619,6 +2624,7 @@ llvm::json::Object BuildBundle(
             .LateMaterialization = {.Enabled = false},
             .Diagnostics = &planDiagnostics,
             .Annotation = annotation,
+            .Folder = plan->Folder.get(),
         });
     } catch (const NQumir::TError& e) {
         return ErrorObject("logical", e.ToString());

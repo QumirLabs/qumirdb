@@ -8,6 +8,7 @@
 #include <qdb/kernel/query_modules.h>
 #include <qdb/plan/build.h>
 #include <qdb/plan/ops/source.h>
+#include <qdb/plan/passes/const_fold.h>
 #include <qdb/plan/pipeline.h>
 #include <qdb/plan/plan_print.h>
 #include <qdb/plan/types/date.h>
@@ -123,7 +124,9 @@ std::expected<std::string, std::string> BuildPlanText(std::istream& input) {
         return NQumir::MakeIntrusive<TSourceOperator>(types, Borrow(*source), std::string(table));
     };
     // The mock tables are typed in TestTypes().
-    auto plan = BuildPlan(TestTypes(), TestAnnotation(), *parsed, factory);
+    const auto annotation = TestAnnotation();
+    TConstFolder folder(TestTypes(), annotation);
+    auto plan = BuildPlan(TestTypes(), annotation, folder, *parsed, factory);
     if (!plan) return std::unexpected(plan.error().ToString() + "\n");
     std::ostringstream output;
     NSexp::PrintRelPlan(output, *plan);
@@ -1399,7 +1402,8 @@ TCaseResult CheckCase(const TQueryCase& test, bool canonize, const TRegTestOptio
     const auto planError = CaptureError([&] {
         parsed.emplace(ParseQuery(types, test.Sql, engine.Optimizer.MaxNesting));
         parseMs = mark();
-        auto built = BuildPlan(*types, parsed->Annotation, parsed->Query, [&](TTypeFactory& queryTypes, std::string_view table)
+        TConstFolder folder(*types, parsed->Annotation);
+        auto built = BuildPlan(*types, parsed->Annotation, folder, parsed->Query, [&](TTypeFactory& queryTypes, std::string_view table)
             -> std::expected<TOperatorPtr, NQumir::TError>
         {
             const auto binding = test.Tables.find(std::string(table));
@@ -1416,6 +1420,7 @@ TCaseResult CheckCase(const TQueryCase& test, bool canonize, const TRegTestOptio
         plan = std::move(*built);
         auto passOptions = engine.Optimizer;
         passOptions.Annotation = parsed->Annotation;
+        passOptions.Folder = &folder;
         ApplyPlanPasses(*types, plan, std::move(passOptions));
         optimizeMs = mark();
     });
