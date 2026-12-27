@@ -150,8 +150,13 @@ inline constexpr int64_t MicrosPerDay = 86'400'000'000;
 // outside 0000..9999 has a sign and at least five digits (ISO 8601 expanded years).
 inline std::string FormatTimestamp(int64_t micros) {
     // Floor division: an instant before 1970 belongs to the day that starts before it.
-    const int64_t days = micros / MicrosPerDay - (micros % MicrosPerDay < 0);
-    const int64_t time = micros - days * MicrosPerDay;
+    // The remainder is adjusted, not multiplied back: days * MicrosPerDay overflows near INT64_MIN.
+    int64_t days = micros / MicrosPerDay;
+    int64_t time = micros % MicrosPerDay;
+    if (time < 0) {
+        time += MicrosPerDay;
+        --days;
+    }
     char buf[32];
     const int size = std::snprintf(buf, sizeof(buf), "T%02d:%02d:%02d.%06dZ",
         static_cast<int>(time / 3'600'000'000), static_cast<int>(time / 60'000'000 % 60),

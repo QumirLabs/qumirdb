@@ -12,6 +12,7 @@
   "variants": ["single", "threaded"],
   "cases": {
     "literals.sql": {"order": "ordered"},
+    "min_instant.sql": {"order": "ordered"},
     "intervals.sql": {"order": "ordered"},
     "parquet_units.sql": {"order": "ordered"},
     "arithmetic.sql": {"order": "ordered"},
