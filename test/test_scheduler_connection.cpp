@@ -20,23 +20,6 @@ using namespace NQdb::NScheduler;
 
 namespace {
 
-void CountDestroy(TRowSet* rowSet) {
-    auto* counter = static_cast<std::atomic<int>*>(rowSet->Private);
-    counter->fetch_add(1, std::memory_order_relaxed);
-}
-
-TRowSet MakeRowSet(int64_t rows, std::atomic<int>* destroyCount = nullptr) {
-    return TRowSet{
-        .ColumnCount = 0,
-        .RowCount = rows,
-        .Columns = nullptr,
-        .Selection = nullptr,
-        .Destroy = destroyCount ? CountDestroy : nullptr,
-        .Private = destroyCount,
-        .RefCount = 1,
-    };
-}
-
 TEST(SchedulerConnection, OneToOneTransfersRowSets) {
     TOneToOneConnection conn(1);
     conn.Resize(2, 2);

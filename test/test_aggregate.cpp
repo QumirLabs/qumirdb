@@ -65,28 +65,6 @@ using namespace NQumir::NAst;
 
 namespace {
 
-// Parses `sexp` as a (rel aggregate ...) plan whose (rel source "...") leaf is
-// backed by `source`, runs AnnotateTypes + ApplyColumnPruning, and returns the
-// resulting logical plan root.
-TOperatorPtr ParsePlan(const std::string& sexp, ITable& source) {
-    TRelParserOptions opts;
-    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
-        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(source), std::string(path));
-    };
-
-    NQumir::NAst::NCore::TParser parser(TestTypes());
-    for (auto& [name, fn] : MakeRelParsers(std::move(opts))) {
-        parser.NodeParsers[name] = std::move(fn);
-    }
-
-    std::istringstream in(sexp);
-    NQumir::NAst::NCore::TTokenStream ts(in);
-    auto root = NQumir::StaticPointerCast<IOperator>(NQdb::Unwrap(parser.Parse(ts)));
-    AnnotateTypes(TestTypes(), root, TestAnnotation());
-    ApplyColumnPruning(TestTypes(), root);
-    return root;
-}
-
 NQumir::TIntrusivePtr<TAggregateOperator> FindAggregate(const TOperatorPtr& op) {
     if (auto aggregate = TMaybeOp<TAggregateOperator>(op)) {
         return aggregate.Cast();
@@ -2666,10 +2644,6 @@ TEST(AggregateE2E, MixedStringAndNumericReducersSurviveRepeatedGrowth) {
 
 namespace {
 
-void CountRelease(TRowSet* rowSet) {
-    ++*static_cast<int*>(rowSet->Private);
-}
-
 // The aggregate on the kernel ABI (#298): its real kernel, built for each
 // backend, driven by TKernelTask through the status loop.
 class AggregateKernelTask : public testing::TestWithParam<EKernelBackend> {
@@ -2974,12 +2948,7 @@ TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, AggregateKernelTask, testing::Values(
-    EKernelBackend::Llvm,
-#ifdef QUMIR_ENABLE_TPDE
-    EKernelBackend::Tpde,
-#endif
-    EKernelBackend::Vm));
+QDB_INSTANTIATE_BACKEND_TESTS(AggregateKernelTask);
 
 namespace {
 
@@ -3311,12 +3280,7 @@ TEST_P(WindowedAggregateKernelTask, FreesEachWindowWhenItCloses) {
     EXPECT_TRUE(run.Finish().empty());
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, WindowedAggregateKernelTask, testing::Values(
-    EKernelBackend::Llvm,
-#ifdef QUMIR_ENABLE_TPDE
-    EKernelBackend::Tpde,
-#endif
-    EKernelBackend::Vm));
+QDB_INSTANTIATE_BACKEND_TESTS(WindowedAggregateKernelTask);
 
 // ROLLUP(k) on the kernel ABI (#298): set 0 groups by k and folds the input,
 // set 1 is the empty set, seeded, that folds the groups of set 0.
@@ -3418,12 +3382,7 @@ TEST_P(GroupingSetsKernelTask, EmitsTheEmptySetOverAnEmptyInput) {
     EXPECT_EQ(Run({}, {}), (std::vector<std::string>{"1|-|-"}));
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, GroupingSetsKernelTask, testing::Values(
-    EKernelBackend::Llvm,
-#ifdef QUMIR_ENABLE_TPDE
-    EKernelBackend::Tpde,
-#endif
-    EKernelBackend::Vm));
+QDB_INSTANTIATE_BACKEND_TESTS(GroupingSetsKernelTask);
 
 } // namespace
 

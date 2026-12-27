@@ -4,6 +4,7 @@
 #include <qdb/io/schema.h>
 #include "plan_runner.h"
 #include "test_types.h"
+#include "test_util.h"
 #include "sql_plan.h"
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/plan/build.h>
@@ -81,10 +82,6 @@ TRowSet MakeI64I64Batch(int64_t* left, int64_t* right, int64_t rows,
 std::string StringCell(const TColumn& column, int64_t row) {
     const auto* offsets = static_cast<const int64_t*>(column.Offsets);
     return std::string(column.Data + offsets[row], column.Data + offsets[row + 1]);
-}
-
-bool MaskBit(const TColumn& column, int64_t row) {
-    return ((column.Mask[row / 8] >> (row % 8)) & 1) != 0;
 }
 
 NQumir::NAst::TExprPtr Ident(std::string name) {

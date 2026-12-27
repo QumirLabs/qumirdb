@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "stage_kernel_test_util.h"
 #include "test_types.h"
+#include "test_util.h"
 
 #include <stdint.h>
 
@@ -350,10 +351,6 @@ TEST(SortRadixOz, GenericSortUsesI32RadixKeyOverload) {
 namespace {
 
 using namespace NQdb;
-
-void CountRelease(TRowSet* rowSet) {
-    ++*static_cast<int*>(rowSet->Private);
-}
 
 // A batch of (k, v) i64 rows; KMask, when set, is the validity of k.
 struct TSortBatch {
@@ -714,12 +711,7 @@ TEST_P(SortKernelTask, ObservesRetainedInputsFromInsideTheKernel) {
     EXPECT_EQ(counters.RetainedInputPeakBytes, 2 * 3 * 2 * 8u);
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, SortKernelTask, testing::Values(
-    EKernelBackend::Llvm,
-#ifdef QUMIR_ENABLE_TPDE
-    EKernelBackend::Tpde,
-#endif
-    EKernelBackend::Vm));
+QDB_INSTANTIATE_BACKEND_TESTS(SortKernelTask);
 
 } // namespace
 

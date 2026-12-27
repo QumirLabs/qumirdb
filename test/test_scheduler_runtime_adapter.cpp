@@ -640,11 +640,6 @@ struct TLeftOnlyState : ITaskState {
     bool LeftDone = false;
 };
 
-void CountDestroy(TRowSet* rowSet) {
-    auto* counter = static_cast<std::atomic<int>*>(rowSet->Private);
-    counter->fetch_add(1, std::memory_order_relaxed);
-}
-
 struct TInt64RowSetData {
     std::vector<int64_t> Values;
     std::vector<TColumn> Columns;
@@ -655,18 +650,6 @@ void DestroyInt64RowSet(TRowSet* rowSet) {
     auto* data = static_cast<TInt64RowSetData*>(rowSet->Private);
     data->DestroyCount->fetch_add(1, std::memory_order_relaxed);
     delete data;
-}
-
-TRowSet MakeRowSet(int64_t rows, std::atomic<int>* destroyCount) {
-    return TRowSet{
-        .ColumnCount = 0,
-        .RowCount = rows,
-        .Columns = nullptr,
-        .Selection = nullptr,
-        .Destroy = CountDestroy,
-        .Private = destroyCount,
-        .RefCount = 1,
-    };
 }
 
 TRowSet MakeInt64RowSet(std::vector<int64_t> values,

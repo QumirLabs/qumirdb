@@ -28,6 +28,7 @@
 
 #include "stage_kernel_test_util.h"
 #include "test_types.h"
+#include "test_util.h"
 
 using namespace NQdb;
 using namespace NQumir::NAst;
@@ -214,10 +215,6 @@ TEST(ProjectKernel, PcreUsesExplicitMatchContexts) {
 
 namespace {
 
-void CountRelease(TRowSet* rowSet) {
-    ++*static_cast<int*>(rowSet->Private);
-}
-
 // The project stage of #298 over a column "value": output column 0 passes it on,
 // column 1 is the computed expression of width 8.
 class ProjectKernelTask : public testing::TestWithParam<EKernelBackend> {
@@ -379,12 +376,7 @@ TEST_P(ProjectKernelTask, RaisesRowErrorsOfSelectedRowsOnly) {
     EXPECT_THROW(run(selected.data()), std::exception);
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, ProjectKernelTask, testing::Values(
-    EKernelBackend::Llvm,
-#ifdef QUMIR_ENABLE_TPDE
-    EKernelBackend::Tpde,
-#endif
-    EKernelBackend::Vm));
+QDB_INSTANTIATE_BACKEND_TESTS(ProjectKernelTask);
 
 } // namespace
 

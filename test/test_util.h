@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 #include <parquet/arrow/writer.h>
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -27,6 +28,38 @@ inline bool IsValid(const TColumn& column, int64_t row)
     }
     const int64_t bit = column.MaskBitOffset + row;
     return ((column.Mask[bit / 8] >> (bit % 8)) & 1) != 0;
+}
+
+// Bit `row` of a validity mask that starts at bit 0.
+inline bool MaskBit(const TColumn& column, int64_t row)
+{
+    return ((column.Mask[row / 8] >> (row % 8)) & 1) != 0;
+}
+
+// Destroy of a row set whose Private is a std::atomic<int>* counting destroys.
+inline void CountDestroy(TRowSet* rowSet)
+{
+    static_cast<std::atomic<int>*>(rowSet->Private)->fetch_add(1, std::memory_order_relaxed);
+}
+
+// Destroy of a row set whose Private is an int* counting releases.
+inline void CountRelease(TRowSet* rowSet)
+{
+    ++*static_cast<int*>(rowSet->Private);
+}
+
+// A row set without columns; `destroyCount`, when set, counts its destroys.
+inline TRowSet MakeRowSet(int64_t rows, std::atomic<int>* destroyCount = nullptr)
+{
+    return TRowSet{
+        .ColumnCount = 0,
+        .RowCount = rows,
+        .Columns = nullptr,
+        .Selection = nullptr,
+        .Destroy = destroyCount ? CountDestroy : nullptr,
+        .Private = destroyCount,
+        .RefCount = 1,
+    };
 }
 
 // What a reader takes from a lane until it has nothing: "r<rows>" for a row set, which it

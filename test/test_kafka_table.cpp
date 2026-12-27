@@ -756,9 +756,9 @@ struct TAnswerText {
 
 // Takes the whole answer of a query actor once its last part comes; a non-null `text` gets the
 // parts before.
-class TAnswerProbe final : public IActor {
+class TKafkaAnswerProbe final : public IActor {
 public:
-    TAnswerProbe(std::promise<TExecuteQueryResponse> answer, std::shared_ptr<TAnswerText> text)
+    TKafkaAnswerProbe(std::promise<TExecuteQueryResponse> answer, std::shared_ptr<TAnswerText> text)
         : Answer_(std::move(answer))
         , Text_(std::move(text))
     {}
@@ -850,7 +850,7 @@ public:
     {
         std::promise<TExecuteQueryResponse> promise;
         auto answer = promise.get_future();
-        const auto client = System_.Register(std::make_unique<TAnswerProbe>(std::move(promise), std::move(text)));
+        const auto client = System_.Register(std::make_unique<TKafkaAnswerProbe>(std::move(promise), std::move(text)));
         const auto query = System_.Register(std::unique_ptr<IActor>(CreateQueryActor(
             [this] { return MakeCompiler(); }, Settings_, Compile_, [](const std::string&) {})));
         System_.Send<TExecuteQuery>(client, query, TExecuteQuery{.Query = sql});

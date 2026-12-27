@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "mock_source.h"
 #include "plan_runner.h"
+#include "stage_kernel_test_util.h"
 #include "test_types.h"
 #include "test_util.h"
 
@@ -40,36 +41,6 @@
 #include <vector>
 
 using namespace NQdb;
-
-namespace {
-
-TOperatorPtr ParsePlan(const std::string& sexp, ITable& source) {
-    NSexp::TRelParserOptions opts;
-    opts.SourceFactory = [&](std::string_view path, NQumir::TLocation) -> TOperatorPtr {
-        return NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(source), std::string(path));
-    };
-    opts.CteRegistry =
-        std::make_shared<std::unordered_map<uint32_t, TCteDefinitionPtr>>();
-
-    NQumir::NAst::NCore::TParser parser(TestTypes());
-    for (auto& [name, fn] : NSexp::MakeRelParsers(std::move(opts))) {
-        parser.NodeParsers[name] = std::move(fn);
-    }
-
-    std::istringstream in(sexp);
-    NQumir::NAst::NCore::TTokenStream ts(in);
-    auto result = parser.Parse(ts);
-    if (!result.has_value()) {
-        throw std::runtime_error(result.error().ToString());
-    }
-
-    auto root = NQumir::StaticPointerCast<IOperator>(result.value());
-    AnnotateTypes(TestTypes(), root, TestAnnotation());
-    ApplyColumnPruning(TestTypes(), root);
-    return root;
-}
-
-} // namespace
 
 TEST(WindowExec, PrefixSumI64ResetsPerPartition) {
     std::array<int64_t, 6> keys = {2, 1, 1, 2, 1, 2};
@@ -1601,10 +1572,6 @@ namespace {
 
 using namespace NQdb::NScheduler;
 
-void CountRelease(TRowSet* rowSet) {
-    ++*static_cast<int*>(rowSet->Private);
-}
-
 // The window stage on the kernel ABI (#298): its real kernel, built for each
 // backend, driven by TKernelTask through the status loop.
 class WindowKernelTask : public testing::TestWithParam<EKernelBackend> {
@@ -1763,12 +1730,7 @@ TEST_P(WindowKernelTask, AnswersTheCallWithoutInputWithNeedInput) {
     EXPECT_EQ(output.Private, nullptr);
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, WindowKernelTask, testing::Values(
-    EKernelBackend::Llvm,
-#ifdef QUMIR_ENABLE_TPDE
-    EKernelBackend::Tpde,
-#endif
-    EKernelBackend::Vm));
+QDB_INSTANTIATE_BACKEND_TESTS(WindowKernelTask);
 
 } // namespace
 

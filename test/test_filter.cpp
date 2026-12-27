@@ -416,10 +416,6 @@ TEST(FilterKernel, SkipsThreeValuedLogicForNonNullablePredicate) {
     EXPECT_EQ(diagnostics.str().find("filter_truth_state"), std::string::npos);
 }
 
-void CountRelease(TRowSet* rowSet) {
-    ++*static_cast<int*>(rowSet->Private);
-}
-
 // The template of an operator on the kernel ABI (#298): its real kernel, built
 // for each backend, driven by TKernelTask through the status loop.
 class FilterKernelTask : public testing::TestWithParam<EKernelBackend> {
@@ -630,12 +626,7 @@ TEST_P(FilterKernelTask, FlushesTheScanWatermarkAfterTheLastWindowOfABatch) {
         ETaskResult::OK, ETaskResult::FINISHED}));
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, FilterKernelTask, testing::Values(
-    EKernelBackend::Llvm,
-#ifdef QUMIR_ENABLE_TPDE
-    EKernelBackend::Tpde,
-#endif
-    EKernelBackend::Vm));
+QDB_INSTANTIATE_BACKEND_TESTS(FilterKernelTask);
 
 } // namespace
 

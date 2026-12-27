@@ -1824,10 +1824,6 @@ TEST(DistributedAllocation, LocalSchedulerAllowsOversubscription) {
 
 namespace {
 
-void CountDestroy(TRowSet* rowSet) {
-    static_cast<std::atomic<int>*>(rowSet->Private)->fetch_add(1, std::memory_order_relaxed);
-}
-
 // One column, like the row layouts of the sink input connections in these tests.
 TRowSet CountedRows(int64_t rows, std::atomic<int>* destroyed) {
     static TColumn column{};
