@@ -1222,10 +1222,9 @@ std::expected<TRelation, TError> BuildHop(
     auto projections = PassThroughProjections(*windows->OutputColumns());
     // The size literal takes the time type, which it fits for every window THopTask makes; beside a
     // TIMESTAMP it is an INTERVAL.
-    auto sizeLiteral = NQumir::MakeIntrusive<NAst::TNumberExpr>(TLocation{}, static_cast<int64_t>(*size), types);
-    if (IsTimestampType(bare)) {
-        sizeLiteral->Type = MakeIntervalType(types);
-    }
+    auto sizeLiteral = IsTimestampType(bare)
+        ? MakeIntervalLiteral(types, TLocation{}, static_cast<int64_t>(*size))
+        : NQumir::MakeIntrusive<NAst::TNumberExpr>(TLocation{}, static_cast<int64_t>(*size), types);
     projections.push_back({
         .Name = THopOperator::WindowEndColumn,
         .Expression = NQumir::MakeIntrusive<NAst::TBinaryExpr>(TLocation{}, "+"_op,
