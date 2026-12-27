@@ -21,7 +21,6 @@
 \definecolor{rundraw}{HTML}{7A57A0}
 \definecolor{bandfill}{HTML}{F7F7F7}
 \definecolor{banddraw}{HTML}{D0D0D0}
-\definecolor{muted}{HTML}{8A8A8A}
 
 % Second line inside a box: the approach or the qualifier, not a repeat.
 \newcommand{\sub}[1]{\\[0.6mm]{\footnotesize\color{black!55}#1}}
@@ -39,7 +38,7 @@
   udf/.style={box, fill=udffill, draw=udfdraw, minimum height=11mm},
   run/.style={box, fill=runfill, draw=rundraw,
               text width=40mm, minimum height=19mm},
-  planned/.style={run, dashed, draw=muted, text=muted},
+  src/.style={box, fill=white, draw=black!55, minimum height=13mm},
   flow/.style={-{Stealth[length=2.6mm]}, thick, draw=black!65},
   feed/.style={flow, draw=udfdraw, dashed},
   link/.style={thick, draw=kerneldraw},
@@ -56,7 +55,7 @@
 \node[plan] (logical)   at ( 96, 0) {Logical plan};
 \node[plan] (optimized) at (144, 0) {Optimized\\logical plan};
 \node[plan] (physical)  at (192, 0) {Physical plan};
-\node[plan] (graph)     at (240, 0) {Task graph\\of kernels};
+\node[plan] (graph)     at (240, 0) {Task graph\\of stage kernels};
 
 \foreach \a/\b in {parser/ast, ast/logical, logical/optimized,
                    optimized/physical, physical/graph}
@@ -64,65 +63,75 @@
 
 
 %% --------------------------------------------------------- kernel compilation
-\node[kernel] (ksrc)   at (  0, -58) {Kernel\\\texttt{.oz} source};
+\node[kernel] (ksrc)   at (  0, -58) {Stage kernels\sub{generated oz-lang,\\one kernel ABI}};
 \node[kernel] (oz)     at ( 48, -58) {Oz language\\front end};
-\node[kernel] (ir)     at ( 96, -58) {Qumir IR};
-\node[kernel] (vmcode) at (148, -40) {VM bytecode};
-\node[planned] (vmexec) at (200, -40) {Qumir VM\sub{QDB integration planned}};
-\node[kernel] (llvm)   at (148, -78) {LLVM IR};
-\node[kernel] (jit)    at (200, -64) {JIT native code};
-\node[kernel] (wasm)   at (200, -92) {WASM code};
+\node[kernel] (ir)     at ( 96, -58) {Qumir IR\sub{one fused module\\per query}};
+\node[kernel] (vmcode) at (148, -34) {VM bytecode};
+\node[kernel] (vmexec) at (200, -34) {Qumir VM\sub{experimental}};
+\node[kernel] (tpde)   at (200, -52) {TPDE native code\sub{experimental}};
+\node[kernel] (llvm)   at (148, -79) {LLVM IR};
+\node[kernel] (jit)    at (200, -70) {JIT native code};
+\node[kernel] (wasm)   at (200, -88) {WASM code};
 
 \draw[flow] (ksrc) -- (oz);
 \draw[flow] (oz)   -- (ir);
 \draw[flow] (ir.east) -- ++(8,0) |- (vmcode.west);
+\draw[flow] (ir.east) -- ++(8,0) |- (tpde.west);
 \draw[flow] (ir.east) -- ++(8,0) |- (llvm.west);
-\draw[flow, dashed, draw=muted] (vmcode) -- (vmexec);
+\draw[flow] (vmcode) -- (vmexec);
 \draw[flow] (llvm.east) -- ++(8,0) |- (jit.west);
 \draw[flow] (llvm.east) -- ++(8,0) |- (wasm.west);
 
 
 %% --------------------------------------------------------------- user modules
-\node[udf] (kumirudf) at (  0, -116) {Kumir UDF};
-\node[udf] (ozudf)    at ( 48, -116) {Oz UDF};
-\node[udf] (rustudf)  at ( 96, -116) {Rust UDF};
+\node[udf] (kumirudf) at (  0, -112) {Kumir UDF};
+\node[udf] (ozudf)    at ( 48, -112) {Oz UDF};
+\node[udf] (rustudf)  at ( 96, -112) {Rust UDF};
 
 \draw[feed] (kumirudf.north) -- ++(0,14) -| (oz.south west);
 \draw[feed] (ozudf.north) -- (oz.south);
 \draw[feed] (rustudf.east) -| (llvm.south);
 
 %% ----------------------------------------------------- kernels join the graph
-\draw[link, dashed, draw=muted] (vmexec.east) -- (226, -40);
-\draw[link] (jit.east)    -- (226, -64);
-\draw[link] (wasm.east)   -- (226, -92);
-\draw[link] (226, -92) -- (226, -40);
-\draw[linkarrow] (226, -40) |- (graph.south west);
+\draw[link] (vmexec.east) -- (226, -34);
+\draw[link] (tpde.east)   -- (226, -52);
+\draw[link] (jit.east)    -- (226, -70);
+\draw[link] (wasm.east)   -- (226, -88);
+\draw[link] (226, -88) -- (226, -34);
+\draw[linkarrow] (226, -34) -| (graph.south);
 
 %% ------------------------------------------------------------------ execution
-\node[run] (single) at ( 24, -158)
+\node[run] (single) at ( 24, -156)
   {Single-threaded scheduler\sub{run to completion}};
-\node[run] (threaded) at ( 96, -158)
-  {Threaded scheduler\sub{task scheduling\\static scan ranges}};
-\node[run] (browser) at (168, -158)
+\node[run] (threaded) at ( 96, -156)
+  {Threaded scheduler\sub{task scheduling,\\workers from a thread pool}};
+\node[run] (browser) at (168, -156)
   {Browser runtime\sub{single-threaded, WASM}};
-\node[planned] (distrib) at (240, -158)
-  {Distributed\sub{not implemented}};
+\node[run] (distrib) at (240, -156)
+  {Distributed (qdbd)\sub{graph fragment per node,\\rows over sink/source pairs}};
 
-\draw[bus] (graph.south east) |- (24, -136);
+\draw[bus] (graph.south east) |- (24, -132);
 \foreach \n in {single, threaded, browser, distrib}
-  \draw[flow] (\n.north |- 0,-136) -- (\n.north);
+  \draw[flow] (\n.north |- 0,-132) -- (\n.north);
+
+%% ---------------------------------------------------------------------- sources
+\node[src] (parquet) at ( 132, -196) {Parquet tables\sub{strings as DictString codes}};
 
 %% ---------------------------------------------------------------------- bands
 \begin{scope}[on background layer]
   \node[band, fit=(parser)(graph), inner sep=7mm] (band1) {};
-  \node[band, fit=(ksrc)(vmcode)(vmexec)(wasm)(rustudf), inner sep=7mm]
+  \node[band, fit=(ksrc)(vmcode)(vmexec)(tpde)(wasm)(rustudf), inner sep=7mm]
     (band2) {};
   \node[band, fit=(single)(distrib), inner sep=7mm] (band3) {};
+  \node[band, fit=(parquet), inner sep=7mm] (band4) {};
 \end{scope}
+
+\draw[flow] (parquet.north) -- (parquet.north |- band3.south);
 
 \node[bandlabel] at ([yshift=2mm]band1.north west) {Query pipeline};
 \node[bandlabel] at ([yshift=2mm]band2.north west) {Kernel compilation};
 \node[bandlabel] at ([yshift=2mm]band3.north west) {Execution};
+\node[bandlabel] at ([yshift=2mm]band4.north west) {Sources};
 
 %% ---------------------------------------------------------------------- title
 \node[anchor=south west, font=\sffamily\bfseries\Large]
@@ -132,15 +141,13 @@
   {SQL to compiled kernels to a scheduled task graph};
 
 %% --------------------------------------------------------------------- legend
-\begin{scope}[shift={(0,-192)}]
+\begin{scope}[shift={(0,-224)}]
   \draw[flow]      (0,0)  -- (12,0);  \node[anchor=west, font=\footnotesize]
     at (14,0) {data / compile flow};
   \draw[feed]      (70,0) -- (82,0);  \node[anchor=west, font=\footnotesize]
     at (84,0) {user module};
   \draw[linkarrow] (134,0) -- (146,0); \node[anchor=west, font=\footnotesize]
     at (148,0) {compiled kernel};
-  \draw[dashed, thick, draw=muted] (200,0) -- (212,0);
-  \node[anchor=west, font=\footnotesize, text=muted] at (214,0) {planned};
 \end{scope}
 
 \end{tikzpicture}
