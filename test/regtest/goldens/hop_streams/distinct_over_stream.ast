@@ -1,0 +1,12 @@
+(query
+  (select distinct
+    (select-list
+      (item
+        k
+      )
+    )
+    (from
+      (table events)
+    )
+  )
+)

@@ -1,0 +1,2 @@
+Error: COUNT(DISTINCT) over a stream is not supported
+

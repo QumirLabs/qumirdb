@@ -1,0 +1,21 @@
+(query
+  (select
+    (select-list
+      (item
+        k
+      )
+      (item
+        (call count *)
+      )
+    )
+    (from
+      (unknown-table)
+    )
+    (group-by
+      (rollup
+        (block
+          k)
+      )
+    )
+  )
+)

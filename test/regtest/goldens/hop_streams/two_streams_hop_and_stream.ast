@@ -1,0 +1,16 @@
+(query
+  (select
+    (select-list
+      (item
+        (call count *)
+      )
+    )
+    (from
+      (unknown-table)
+      (table events as b)
+    )
+    (where
+      (== |a.k| |b.k|)
+    )
+  )
+)

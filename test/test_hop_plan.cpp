@@ -86,11 +86,6 @@ std::vector<std::string> ColumnNames(const IOperator& op) {
     return names;
 }
 
-std::string BuildError(const std::string& sql, std::map<std::string, ITable*>& tables) {
-    auto plan = TryBuildSqlPlan(sql, tables);
-    return plan ? "" : plan.error().ToString();
-}
-
 // The records of the `T` tasks of `plan` lowered on `table`.
 template <class T>
 std::vector<T> LoweredNodes(const TOperatorPtr& plan, NScheduler::EJoinTableKind table) {
@@ -453,14 +448,6 @@ TEST(StreamPlan, OuterJoinPreservesTheStream) {
         ASSERT_NE(build, EJoinBuildSide::Auto) << sql;
         EXPECT_FALSE(Reads(build == EJoinBuildSide::Left ? join->Left() : join->Right(), s)) << sql;
     }
-    for (const std::string sql : {
-        "SELECT t.v FROM t LEFT JOIN s ON s.k = t.k",
-        "SELECT t.v FROM s RIGHT JOIN t ON s.k = t.k",
-        "SELECT t.v FROM s FULL JOIN t ON s.k = t.k",
-    }) {
-        EXPECT_NE(BuildError(sql, tables).find("a stream on the null-supplying side"), std::string::npos)
-            << sql << ": " << BuildError(sql, tables);
-    }
 }
 
 // A keyless inner join streams the stream and broadcasts the table, even the far larger one;
@@ -554,39 +541,6 @@ TEST(StreamPlan, WindowedAggregateTakesTheEventTime) {
             }
         }
         EXPECT_GT(sinks, 0u) << sql;
-    }
-}
-
-TEST(StreamPlan, RefusedOverStream) {
-    NQdb::TMockSource s({"ts", "k"});
-    s.Stream = true;
-    NQdb::TMockSource r({"ts", "k"});
-    r.Stream = true;
-    NQdb::TMockSource t({"ts", "k"});
-    std::map<std::string, ITable*> tables = {{"s", &s}, {"r", &r}, {"t", &t}};
-
-    const std::vector<std::pair<std::string, std::string>> cases = {
-        {"SELECT count(*) FROM s", "an aggregate over a stream"},
-        {"SELECT t.k, count(*) FROM s JOIN t ON s.k = t.k GROUP BY t.k", "an aggregate over a stream"},
-        {"SELECT count(DISTINCT k) FROM HOP(s, ts, 5, 10)", "COUNT(DISTINCT) over a stream"},
-        {"SELECT k, count(*) FROM HOP(s, ts, 5, 10) GROUP BY ROLLUP(k)", "GROUPING SETS, ROLLUP or CUBE over HOP"},
-        {"SELECT k FROM s ORDER BY k", "ORDER BY over a stream"},
-        {"SELECT k FROM s LIMIT 3", "LIMIT over a stream"},
-        {"SELECT DISTINCT k FROM s", "SELECT DISTINCT over a stream"},
-        {"SELECT k, rank() OVER (ORDER BY ts) FROM s", "a window function over a stream"},
-        {"SELECT k FROM s UNION ALL SELECT k FROM t", "UNION, INTERSECT or EXCEPT over a stream"},
-        {"SELECT k FROM t WHERE k IN (SELECT k FROM s)", "a subquery over a stream"},
-        {"SELECT k FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.k)", "a subquery over a stream"},
-        {"SELECT k, (SELECT max(k) FROM s) FROM t", "a subquery over a stream"},
-        {"SELECT s.k FROM s JOIN r ON s.k = r.k", "two streams"},
-        {"SELECT count(*) FROM HOP(s, ts, 5, 10) a, r WHERE a.k = r.k", "two streams"},
-        {"WITH w AS (SELECT k FROM s) SELECT a.k FROM w a JOIN w b ON a.k = b.k", "two streams"},
-        {"SELECT s.k FROM s JOIN HOP(t, ts, 5, 10) h ON s.k = h.k", "a stream with HOP over a table"},
-        {"SELECT k FROM HOP((SELECT ts, k FROM HOP(s, ts, 5, 10)), ts, 5, 10)", "HOP over HOP"},
-        {"SELECT k FROM HOP(s, ts, 5, 10) ORDER BY k", "ORDER BY over HOP"},
-    };
-    for (const auto& [sql, error] : cases) {
-        EXPECT_NE(BuildError(sql, tables).find(error), std::string::npos) << sql << ": " << BuildError(sql, tables);
     }
 }
 

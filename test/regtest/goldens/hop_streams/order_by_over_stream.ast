@@ -1,0 +1,17 @@
+(query
+  (select
+    (select-list
+      (item
+        k
+      )
+    )
+    (from
+      (table events)
+    )
+  )
+  (order-by
+    (order asc
+      k
+    )
+  )
+)

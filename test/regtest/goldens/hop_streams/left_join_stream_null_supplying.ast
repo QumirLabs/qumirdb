@@ -1,0 +1,18 @@
+(query
+  (select
+    (select-list
+      (item
+        |t.v|
+      )
+    )
+    (from
+      (join left
+        (table t)
+        (table events as s)
+        (on
+          (== |s.k| |t.k|)
+        )
+      )
+    )
+  )
+)

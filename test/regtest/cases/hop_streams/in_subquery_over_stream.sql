@@ -1,0 +1,1 @@
+SELECT k FROM t WHERE k IN (SELECT k FROM events);

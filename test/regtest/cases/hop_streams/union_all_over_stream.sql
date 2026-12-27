@@ -1,0 +1,1 @@
+SELECT k FROM events UNION ALL SELECT k FROM t;
