@@ -651,9 +651,7 @@ TWidthPlan PlanWithPayload(size_t payloadColumns, bool demandPayload) {
     if (!parsed) {
         throw std::runtime_error(parsed.error().ToString());
     }
-    const auto annotation = TestAnnotation();
-    TConstFolder folder(TestTypes(), annotation);
-    auto built = BuildPlan(TestTypes(), annotation, folder, *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
+    auto built = BuildPlan(TestTypes(), TestAnnotation(), *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
         return NQumir::MakeIntrusive<TSourceOperator>(types,

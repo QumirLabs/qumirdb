@@ -125,7 +125,7 @@ TExprPtr TConstFolder::Eval(const TExprPtr& expr, const TTypePtr& type) {
 
 TExprPtr TConstFolder::Fold(TExprPtr expr) {
     auto& types = Types_;
-    if (!expr || TMaybeNode<TNumberExpr>(expr) || !FindUnboundVars(expr).empty()) {
+    if (!expr || !FindUnboundVars(expr).empty()) {
         return expr;
     }
     // A closed expression can be typed against an empty input schema; expansion

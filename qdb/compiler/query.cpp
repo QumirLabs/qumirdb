@@ -2,7 +2,6 @@
 
 #include <qdb/kernel/query_modules.h>
 #include <qdb/plan/ops/cte_consumer.h>
-#include <qdb/plan/passes/const_fold.h>
 #include <qdb/plan/plan_print.h>
 #include <qdb/sexp/parser.h>
 #include <qdb/sexp/printer.h>
@@ -154,9 +153,8 @@ std::expected<std::optional<TPreparedQuery>, NQumir::TError> TQueryCompiler::Pre
         .Annotation = NKernel::MakeAnnotationContext(
             *Types_, Base_, Catalog_.Snapshot(Types_), Options_.MaxNesting),
     };
-    TConstFolder folder(*Types_, prepared.Annotation);
     if (sql) {
-        auto plan = BuildPlan(*Types_, prepared.Annotation, folder, *sql, Sources_);
+        auto plan = BuildPlan(*Types_, prepared.Annotation, *sql, Sources_);
         if (!plan) {
             return std::unexpected(plan.error());
         }
@@ -167,7 +165,6 @@ std::expected<std::optional<TPreparedQuery>, NQumir::TError> TQueryCompiler::Pre
     auto options = Options_;
     options.Annotation = prepared.Annotation;
     options.Diagnostics = &prepared.Diagnostics;
-    options.Folder = &folder;
     ApplyPlanPasses(*Types_, prepared.Plan, std::move(options));
     return prepared;
 }

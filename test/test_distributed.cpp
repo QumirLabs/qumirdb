@@ -27,7 +27,6 @@
 #include <qdb/kernel/image.h>
 #include <qdb/plan/build.h>
 #include <qdb/plan/ops/source.h>
-#include <qdb/plan/passes/const_fold.h>
 #include <qdb/plan/pipeline.h>
 #include <qdb/scheduler/impl/threaded_scheduler.h>
 #include <qdb/scheduler/channel.h>
@@ -1897,9 +1896,7 @@ NQdb::NScheduler::TLoweredPlan LowerSql(
     if (!parsed) {
         throw std::runtime_error(parsed.error().ToString());
     }
-    const auto annotation = TestAnnotation();
-    TConstFolder folder(TestTypes(), annotation);
-    auto plan = BuildPlan(TestTypes(), annotation, folder, *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view) -> std::expected<TOperatorPtr, NQumir::TError> {
+    auto plan = BuildPlan(TestTypes(), TestAnnotation(), *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view) -> std::expected<TOperatorPtr, NQumir::TError> {
         return NQumir::MakeIntrusive<TSourceOperator>(types, Borrow(source), "t");
     });
     if (!plan) {

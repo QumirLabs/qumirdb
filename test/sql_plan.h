@@ -6,7 +6,6 @@
 #include <qdb/io/rowset.h>
 #include <qdb/plan/build.h>
 #include <qdb/plan/ops/source.h>
-#include <qdb/plan/passes/const_fold.h>
 #include <qdb/sql/lexer.h>
 #include <qdb/sql/parser.h>
 
@@ -30,9 +29,7 @@ inline std::expected<TOperatorPtr, NQumir::TError> TryBuildSqlPlan(
     if (!parsed) {
         return std::unexpected(parsed.error());
     }
-    const auto annotation = TestAnnotation();
-    TConstFolder folder(TestTypes(), annotation);
-    return BuildPlan(TestTypes(), annotation, folder, *parsed, sources);
+    return BuildPlan(TestTypes(), TestAnnotation(), *parsed, sources);
 }
 
 // Every table of `sql` is `source`.

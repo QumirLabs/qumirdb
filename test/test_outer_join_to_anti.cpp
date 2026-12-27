@@ -94,9 +94,7 @@ TOperatorPtr PlanSql(
     const std::map<std::string, ITable*> tables = {
         {"sales", &sales.Source}, {"returns", &returns.Source},
     };
-    const auto annotation = TestAnnotation();
-    TConstFolder folder(TestTypes(), annotation);
-    auto plan = BuildPlan(TestTypes(), annotation, folder, *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view name)
+    auto plan = BuildPlan(TestTypes(), TestAnnotation(), *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view name)
         -> std::expected<TOperatorPtr, NQumir::TError>
     {
         return NQumir::MakeIntrusive<TSourceOperator>(types,
