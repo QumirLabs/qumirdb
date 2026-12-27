@@ -304,7 +304,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // radix_sort_indices loses its key_bits and desc parameters.
 // The windowed aggregate takes the stream's `late` as word 2 and drops the rows of a closed window;
 // qumirdb.oz gains qdb_kernel_late_window_rows, which counts them with drop and raises a query error with fail.
-constexpr const char* KernelLibVersion = "121";
+// A row table entry holds the row pointer above the salt, not below it.
+constexpr const char* KernelLibVersion = "122";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

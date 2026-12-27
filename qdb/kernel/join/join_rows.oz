@@ -3,7 +3,7 @@
 
   ;; Row join table: the build side of an equi-join stored as rows of the
   ;; row table (kernel/row_table.oz), an arena indexed by a table of 8-byte
-  ;; entries (16-bit salt, 48-bit row pointer). A probe touches one entry and,
+  ;; entries (48-bit row pointer, 16-bit salt). A probe touches one entry and,
   ;; on a salt match, one row, so a hit costs about two cache lines and a miss
   ;; one.
   ;;

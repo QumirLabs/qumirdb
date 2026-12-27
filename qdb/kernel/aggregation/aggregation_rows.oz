@@ -194,7 +194,7 @@
                 (block
                   (var row = (call rt_entry_row e))
                   (var matched = #f)
-                  (if (== (>> e (: 48 u64)) (index salts j))
+                  (if (== (& e (: 0xFFFF u64)) (index salts j))
                     (block
                       (var row_key = (cast (+ (cast row i64) key_offset) <ptr StoredKey>))
                       (= matched (call rh_key_equal (index row_key 0) (index key 0)))))
