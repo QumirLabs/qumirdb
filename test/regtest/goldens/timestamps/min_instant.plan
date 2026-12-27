@@ -1,0 +1,3 @@
+project (min, min2, min20h, round_trip, parsed)
+└─ filter (== |stamps.id| 1)
+   └─ source stamps AS stamps row-groups (== |stamps.id| 1)
