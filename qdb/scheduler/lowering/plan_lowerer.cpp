@@ -3602,7 +3602,8 @@ private:
                 return NScheduler::TRowJoinNode{
                     .Kernels = compiler.CompileRowJoin(kernelSpec, buildSide == EJoinBuildSide::Left),
                     .BuildSide = buildSide,
-                    .ProbeHoldBytes = Settings_.Join.RowJoinProbeHoldBytes,
+                    // Per task: a join over 16 partitions holds about 256 MiB of probe rows.
+                    .ProbeHoldBytes = 16u << 20,
                 };
             }
             return NScheduler::THashJoinNode{

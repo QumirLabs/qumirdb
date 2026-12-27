@@ -160,8 +160,6 @@ TEngineConfigBuilder BuildEngineConfig() {
     b.Enum("table", NScheduler::JoinTableKindNames, NScheduler::ParseJoinTableKind,
         [](auto& s) -> auto& { return s.Scheduler.Join.Table; },
         "Hash table of equi-joins with a fixed build side: row serves inner, outer, SEMI and ANTI joins.");
-    b.Size("row_probe_hold_bytes", [](auto& s) -> auto& { return s.Scheduler.Join.RowJoinProbeHoldBytes; },
-        "Probe bytes a row join task holds while its build runs; 0 disables the hold.");
     b.Bool("runtime_filters", [](auto& s) -> auto& { return s.Optimizer.EnableRuntimeFilters; },
         "Push join runtime filters to the probe side scans.");
     b.Bool("force_runtime_filters", [](auto& s) -> auto& { return s.Optimizer.ForceRuntimeFilters; },
