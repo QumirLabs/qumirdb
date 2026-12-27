@@ -1,0 +1,1 @@
+SELECT count(*) AS cnt FROM wide WHERE id < 4611686018427387906;

@@ -1,0 +1,4 @@
+project (cnt) (rows≈1 cost≈808)
+└─ aggregate aggs=[count_0=count] (rows≈1 cost≈800)
+   └─ filter (< |wide.id| 4611686018427387906) (rows≈20 cost≈640)
+      └─ source wide AS wide row-groups (< |wide.id| 4611686018427387906) (rows≈40 cost≈320)
