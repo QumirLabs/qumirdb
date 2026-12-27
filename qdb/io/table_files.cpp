@@ -1,10 +1,11 @@
 #include "table_files.h"
 
 #include <qdb/io/parquet/source.h>
-#include <qdb/io/synthetic/table.h>
 
 #include <qumir/error.h>
 
+#include <cerrno>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -42,13 +43,17 @@ std::string TableFilePath(
 
 std::shared_ptr<const ITable> OpenTable(const std::string& path)
 {
-    if (path.ends_with(TableExtensions[1])) {
+    if (path.ends_with(SyntheticTableExtension)) {
         std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            throw NQumir::TError("cannot read table file " + path + ": " + std::strerror(errno));
+        }
+        // A directory opens as a stream with no text.
+        if (std::error_code error; !std::filesystem::is_regular_file(path, error)) {
+            throw NQumir::TError("cannot read table file " + path + ": not a regular file");
+        }
         std::ostringstream text;
         text << in.rdbuf();
-        if (!in) {
-            throw NQumir::TError("cannot read table file " + path);
-        }
         auto table = TSyntheticTable::Load(text.str(), path);
         if (!table) {
             throw table.error();

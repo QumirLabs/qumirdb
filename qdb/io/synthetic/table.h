@@ -16,6 +16,9 @@
 
 namespace NQdb {
 
+// The extension of a synthetic table file in a data directory.
+inline constexpr std::string_view SyntheticTableExtension = ".synthetic";
+
 // A stream generated on a virtual clock from its [synthetic] ini text (wiki Synthetic-tables): the
 // same text gives the same rows on every platform. Its row groups are its partitions, each of
 // which ends after its rows.
