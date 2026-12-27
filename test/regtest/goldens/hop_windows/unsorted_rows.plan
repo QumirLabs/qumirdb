@@ -1,0 +1,4 @@
+project (window_start, window_end, id, t, name)
+└─ project (u.id, u.t, u.name, $window_start, $window_end)
+   └─ hop
+      └─ source u AS u

@@ -22,8 +22,8 @@
 //
 //   THopTask::Batch_ --------------------+
 //   window 0: Private -> THopWindowData -+--> shared_ptr --> TRowSet: the batch
-//   window 1: Private -> THopWindowData -+    (atomic        (the compacted one,
-//   window 2: Private -> THopWindowData -+     count)         if OpenBatch compacted)
+//   window 1: Private -> THopWindowData -+    (atomic        (the sorted one,
+//   window 2: Private -> THopWindowData -+     count)         if OpenBatch sorted it)
 //
 //   OpenBatch          references: task
 //   MakeWindow x 3     references: task, window 0, window 1, window 2
@@ -251,8 +251,8 @@ std::shared_ptr<const THopCode> MakeHopCode(TKernelCompiler::THopDispatch kernel
     code->FillWindowStart = [kernels](char* out, int64_t rows, uint64_t start) {
         kernels.FillWindowStart(out, rows, start);
     };
-    code->Compact = [kernels](TRowSet* input, TRowSet* output) {
-        return kernels.Compact(input, output);
+    code->Sort = [kernels](TRowSet* input, TRowSet* output) {
+        return kernels.Sort(input, output);
     };
     code->RebaseStringOffsets = [kernels](const void* offsets, int64_t width, int64_t rows, char* out) {
         kernels.RebaseStringOffsets(offsets, width, rows, out);
@@ -330,31 +330,29 @@ void THopTask::OpenBatch(TRowSet& batch) {
     }
     CheckBatchLayout(plan, *dense);
 
-    // The time of an unselected row and of a NULL is undefined, so a search over
-    // such a batch would be wrong: its rows are gathered into a batch without them.
-    if (dense->Selection || dense->Columns[plan.TimeColumn].Mask) {
-        TRowSet compacted = {};
-        int64_t kept = 0;
-        try {
-            kept = Code_->Compact(dense.get(), &compacted);
-        } catch (...) {
-            DestroyKernelOwnedRowSet(&compacted);
-            throw;
-        }
-        // Left untouched when nothing is dropped: the batch is windowed as it is.
-        if (compacted.Private) {
-            // The windows outlive the task and are released on other workers.
-            AdoptKernelOwnedRowSet(compacted);
-            Release(dense.get());
-            *dense = compacted;
-        }
-        if (kept == 0) {
-            return;
-        }
-        if (kept != dense->RowCount) {
-            throw std::logic_error("hop: the compaction kept " + std::to_string(kept)
-                + " rows and left " + std::to_string(dense->RowCount));
-        }
+    // The windows are found by binary search over the times, which needs every row
+    // to have one and the rows in time order (#1271).
+    TRowSet sorted = {};
+    int64_t kept = 0;
+    try {
+        kept = Code_->Sort(dense.get(), &sorted);
+    } catch (...) {
+        DestroyKernelOwnedRowSet(&sorted);
+        throw;
+    }
+    // Left untouched when the batch is windowed as it is.
+    if (sorted.Private) {
+        // The windows outlive the task and are released on other workers.
+        AdoptKernelOwnedRowSet(sorted);
+        Release(dense.get());
+        *dense = sorted;
+    }
+    if (kept == 0) {
+        return;
+    }
+    if (kept != dense->RowCount) {
+        throw std::logic_error("hop: the sort kept " + std::to_string(kept)
+            + " rows and left " + std::to_string(dense->RowCount));
     }
 
     const char* times = dense->Columns[plan.TimeColumn].Data;
@@ -408,11 +406,6 @@ bool THopTask::NextWindow(TRowSet& window) {
         const uint64_t start = plan.Offset + Window_ * plan.Slide;
         // Windows start later and later, so the search goes on from the last bounds.
         const int64_t begin = LowerBound(Begin_, start);
-        if (begin == Rows_) {
-            // Only an unsorted batch gets here; its rows must not be read past the end.
-            CloseBatch();
-            continue;
-        }
         Begin_ = begin;
         const uint64_t first = TimeAt(Times_, plan.Time, begin);
         if (first - start >= plan.Size) {

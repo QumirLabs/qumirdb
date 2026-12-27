@@ -272,15 +272,15 @@ std::expected<TEventTime, NQumir::TError> TraceEventTime(const THopOperator& hop
             column = ident.Cast()->Name;
             op = project->Input();
         } else if (auto maybeJoin = TMaybeOp<TJoinOperator>(op)) {
-            // A table carries no event time, and a join gives the pairs of a probe batch out of its
-            // row order (kernel/join/join_rows.oz), while HOP needs each batch in time order.
+            // A table carries no event time. The trace stops at the probe side too: nothing checks
+            // that a join sends every row of a probe batch before the watermark after it (#1310).
             auto join = maybeJoin.Cast();
             const auto side = HasColumn(join->Left(), column) ? join->Left() : join->Right();
             if (!IsStream(Windowing(side))) {
                 return std::unexpected(NQumir::TError(name + " comes from a table joined with the stream"));
             }
-            return std::unexpected(NQumir::TError("the rows of the stream pass a join before HOP, which does not "
-                "keep their time order; join the windows of HOP instead"));
+            return std::unexpected(NQumir::TError(
+                "the rows of the stream pass a join before HOP; join the windows of HOP instead"));
         } else if (auto maybeSource = TMaybeOp<TSourceOperator>(op); maybeSource
             && maybeSource.Cast()->GetTable()->IsStream())
         {

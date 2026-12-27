@@ -34,31 +34,68 @@
         (block
           (call hop_rebase_offsets (cast offsets <ptr i64>) rows (cast out <ptr i64>))))))
 
+  ;; Whether row r is selected and has a time, by the Selection of its batch and the
+  ;; Mask of its time column, either of them null.
+  (fun hop_row_kept
+       ((var selection <ptr u8>) (var mask <ptr u8>) (var mask_offset i64) (var r i64)) -> bool
+    (block
+      (var keep = #t)
+      (if (!= (cast selection i64) 0)
+        (block (= keep (!= (index selection r) (: 0 u8)))))
+      ;; The mask bit of an unselected row is undefined: read it only for a selected one.
+      ;; Eager & of bytes, as both sides are total.
+      (if (!= (& (cast keep u8) (cast (!= (cast mask i64) 0) u8)) (: 0 u8))
+        (block (= keep (call bitoff mask r mask_offset))))
+      (return keep)))
+
+  ;; One pass over the rows HOP windows: their count, and in `sorted` whether their
+  ;; times never go down.
+  (fun hop_scan_rows [Value]
+       ((var batch <ptr TRowSet>) (var time_column i64) (var sorted <ref bool>)
+        (var type_witness <ptr Value>)) -> i64
+    (block
+      (var rs = (index batch 0))
+      (var rows = (field rs RowCount))
+      (var selection = (field rs Selection))
+      (var columns = (field rs Columns))
+      (var time = (index columns time_column))
+      (var mask = (field time Mask))
+      (var mask_offset = (cast (field time MaskBitOffset) i64))
+      (var times = (cast (cast (field time Data) i64) <ptr Value>))
+      (var last = (cast 0 Value))
+      (var down = (: 0 u8))
+      (var kept = 0)
+      (var r = 0)
+      (while (< r rows)
+        (block
+          (if (call hop_row_kept selection mask mask_offset r)
+            (block
+              (var at = (index times r))
+              ;; Eager & of bytes, as both comparisons are total.
+              (= down (| down (& (cast (> kept 0) u8) (cast (< at last) u8))))
+              (= last at)
+              (= kept (+ kept 1))))
+          (= r (+ r 1))))
+      (= sorted (== down (: 0 u8)))
+      (return kept)))
+
   ;; The ids are those of batch 0 of a store (sort_rowids.oz), which the sort's
-  ;; row-id materializer gathers by.
+  ;; row-id sort and materializer read.
   (fun hop_select_rows
        ((var batch <ptr TRowSet>) (var time_column i64) (var row_ids <ptr i64>)) -> i64
     (block
       (var rs = (index batch 0))
       (var rows = (field rs RowCount))
       (var selection = (field rs Selection))
-      (var has_selection = (!= (cast selection i64) 0))
       (var columns = (field rs Columns))
       (var time = (index columns time_column))
       (var mask = (field time Mask))
-      (var has_mask = (!= (cast mask i64) 0))
       (var mask_offset = (cast (field time MaskBitOffset) i64))
       (var kept = 0)
       (var r = 0)
       (while (< r rows)
         (block
-          (var keep = #t)
-          (if has_selection
-            (block (= keep (!= (index selection r) (: 0 u8)))))
-          ;; The mask bit of an unselected row is undefined: read it only for a selected one.
-          (if (&& keep has_mask)
-            (block (= keep (call bitoff mask r mask_offset))))
-          (if keep
+          (if (call hop_row_kept selection mask mask_offset r)
             (block
               (= row_ids [kept] r)
               (= kept (+ kept 1))))

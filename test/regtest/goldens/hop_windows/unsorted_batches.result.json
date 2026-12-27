@@ -1,0 +1,10 @@
+{
+  "schema": "<struct (window_start i64) (c i64) (lo <named Nullable [i64]>) (hi <named Nullable [i64]>) (lo_name string)>",
+  "rows": [
+    ["0", "4", "0", "3", "bb"],
+    ["2", "2", "3", "3", "bb"],
+    ["4", "2", "6", "6", "c"],
+    ["6", "4", "6", "9", "a"],
+    ["8", "2", "9", "9", "a"]
+  ]
+}
