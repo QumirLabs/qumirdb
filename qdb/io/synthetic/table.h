@@ -16,16 +16,15 @@
 
 namespace NQdb {
 
-// The extension of a synthetic table file in a data directory.
-inline constexpr std::string_view SyntheticTableExtension = ".synthetic";
-
-// A stream generated on a virtual clock from its ini file (wiki Stream-correctness-plan, stage 0):
-// the same file gives the same rows on every platform. Its row groups are its partitions, each of
+// A stream generated on a virtual clock from its [synthetic] ini text (wiki Synthetic-tables): the
+// same text gives the same rows on every platform. Its row groups are its partitions, each of
 // which ends after its rows.
 class TSyntheticTable final : public ITable {
 public:
-    // Reads the table file at `path`; an error names the file and the key at fault.
-    static std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> Load(const std::string& path);
+    // Parses the text of a table; `path` names the table in errors and in scan specs. An error names
+    // the key at fault.
+    static std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> Load(
+        std::string_view text, std::string path);
 
     std::unique_ptr<ISource> MakeSource(
         std::optional<std::vector<int>> rowGroups,

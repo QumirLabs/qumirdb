@@ -643,6 +643,21 @@ fs::path File(const fs::path& dir, const TValue& value) {
     return path;
 }
 
+// The synthetic table `name` of a manifest: `spec` holds the keys of a [synthetic] text, as strings or
+// integers, and the text goes to the one parser of the format.
+std::shared_ptr<const ITable> SyntheticTable(const std::string& name, const TObject& spec) {
+    std::string text = "[synthetic]\n";
+    for (const auto& [key, value] : spec) {
+        const auto integer = value.getAsInteger();
+        text += key.str() + " = " + (integer ? std::to_string(*integer) : String(value)) + "\n";
+    }
+    auto table = TSyntheticTable::Load(text, name);
+    if (!table) {
+        throw std::runtime_error(table.error().what());
+    }
+    return *table;
+}
+
 } // namespace
 
 std::string TestName(const fs::path& path) {
@@ -780,8 +795,8 @@ struct TSuite {
     struct TFixture {
         fs::path Json;
         fs::path Parquet;
-        // Loaded by each query, so that an error of the file is the case's.
-        fs::path Synthetic;
+        // A table declared in the manifest by the keys of the [synthetic] format.
+        std::shared_ptr<const ITable> Synthetic;
         fs::path PreparedPath;
         int64_t RowGroupRows = 128;
         bool DecimalAsInteger = false;
@@ -807,7 +822,7 @@ struct TSuite {
     void Prepare(const std::string& name, const TRegTestOptions& options) {
         const bool traceFixtures = options.TraceFixtures;
         auto& fixture = Fixtures.at(name);
-        if (fixture.File || !fixture.Error.empty() || !fixture.Synthetic.empty()) return;
+        if (fixture.File || fixture.Synthetic || !fixture.Error.empty()) return;
         try {
             if (!fixture.Parquet.empty()) {
                 fixture.File = std::make_shared<TParquetFile>(fixture.Parquet.string());
@@ -899,8 +914,8 @@ std::vector<TQueryCase> CollectCases(const fs::path& root, const fs::path& golde
                 TSuite::TFixture definition;
                 const auto* jsonFile = fixture.get("json");
                 const auto* parquetFile = fixture.get("parquet_file");
-                const auto* syntheticFile = fixture.get("synthetic");
-                if ((jsonFile != nullptr) + (parquetFile != nullptr) + (syntheticFile != nullptr) != 1) {
+                const auto* synthetic = fixture.get("synthetic");
+                if ((jsonFile != nullptr) + (parquetFile != nullptr) + (synthetic != nullptr) != 1) {
                     throw std::runtime_error("fixture needs exactly one of json, parquet_file or synthetic");
                 }
                 if (jsonFile) definition.Json = File(dir, *jsonFile);
@@ -909,7 +924,7 @@ std::vector<TQueryCase> CollectCases(const fs::path& root, const fs::path& golde
                     if (parquetFile) {
                         definition.Parquet = File(dir, *parquetFile);
                     } else {
-                        definition.Synthetic = File(dir, *syntheticFile);
+                        definition.Synthetic = SyntheticTable(name.str(), Object(*synthetic));
                     }
                 }
                 if (auto* options = fixture.getObject("parquet")) {
@@ -1089,29 +1104,22 @@ class THarnessError : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// Runs a stage of a case of `suite` and returns the text of its error, if any. A TError
+// Runs a stage of a case and returns the text of its error, if any. A TError
 // renders as `Error: <message> @ Line: L, Byte: B, Column: C`, like Qumir's
 // regression tests. Any other exception has no location and renders as
 // `Runtime error: <message>`.
 template<typename TFunc>
-std::optional<std::string> CaptureError(const TSuite& suite, TFunc&& stage) {
-    std::string text;
+std::optional<std::string> CaptureError(TFunc&& stage) {
     try {
         stage();
-        return std::nullopt;
     } catch (const THarnessError&) {
         throw;
     } catch (const NQumir::TError& error) {
-        text = error.ToString() + "\n";
+        return error.ToString() + "\n";
     } catch (const std::exception& error) {
-        text = std::string("Runtime error: ") + error.what() + "\n";
+        return std::string("Runtime error: ") + error.what() + "\n";
     }
-    // The golden names the files of the suite from its directory, wherever the checkout is.
-    const auto dir = suite.Manifest.parent_path().string() + "/";
-    for (size_t at = text.find(dir); at != std::string::npos; at = text.find(dir, at)) {
-        text.erase(at, dir.size());
-    }
-    return text;
+    return std::nullopt;
 }
 
 } // namespace
@@ -1411,7 +1419,7 @@ TCaseResult CheckCase(const TQueryCase& test, bool canonize, const TRegTestOptio
     double parseMs = 0;
     double buildMs = 0;
     double optimizeMs = 0;
-    const auto planError = CaptureError(*test.Suite, [&] {
+    const auto planError = CaptureError([&] {
         parsed.emplace(ParseQuery(types, test.Sql, engine.Optimizer.MaxNesting));
         parseMs = mark();
         auto built = BuildPlan(*types, parsed->Annotation, parsed->Query, [&](TTypeFactory& queryTypes, std::string_view table)
@@ -1422,12 +1430,8 @@ TCaseResult CheckCase(const TQueryCase& test, bool canonize, const TRegTestOptio
                 throw THarnessError("unknown suite table '" + std::string(table) + "'");
             }
             auto& fixture = test.Suite->Fixtures.at(binding->second);
-            if (!fixture.Synthetic.empty()) {
-                auto synthetic = TSyntheticTable::Load(fixture.Synthetic.string());
-                if (!synthetic) {
-                    return std::unexpected(synthetic.error());
-                }
-                return NQumir::MakeIntrusive<TSourceOperator>(queryTypes, *synthetic, std::string(table));
+            if (fixture.Synthetic) {
+                return NQumir::MakeIntrusive<TSourceOperator>(queryTypes, fixture.Synthetic, std::string(table));
             }
             if (!fixture.Error.empty()) throw THarnessError(fixture.Error);
             if (!fixture.File) throw THarnessError("fixture was not prepared");
@@ -1484,7 +1488,7 @@ TCaseResult CheckCase(const TQueryCase& test, bool canonize, const TRegTestOptio
     TPlanRunTimings runTimings;
     TValue actual = nullptr;
     // Lowering, JIT compilation and the run itself.
-    const auto runError = CaptureError(*test.Suite, [&] {
+    const auto runError = CaptureError([&] {
         auto runtime = RunPlan(
             plan, settings, &parsed->Annotation, nullptr, timing ? &runTimings : nullptr, types);
         mark();

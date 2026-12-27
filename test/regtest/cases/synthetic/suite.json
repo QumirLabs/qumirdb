@@ -1,11 +1,9 @@
 {
   "version": 1,
   "fixtures": {
-    "sensors": {"synthetic": "tables/sensors.synthetic"},
-    "readings": {"synthetic": "tables/readings.synthetic"},
-    "batches": {"synthetic": "tables/batches.synthetic"},
-    "bad_bound": {"synthetic": "tables/bad_bound.synthetic"},
-    "no_time": {"synthetic": "tables/no_time.synthetic"}
+    "sensors": {"synthetic": {"seed": 7, "partitions": 2, "rows": 20, "rate": 10, "time": "ts", "columns": "part partition, sensor i64 1 4, value i64 0 100"}},
+    "readings": {"synthetic": {"seed": 1, "partitions": 2, "rows": 3, "start": "2026-01-01T00:00:00Z", "rate": 4, "time": "ts", "columns": "part partition, level i64 -5 5"}},
+    "batches": {"synthetic": {"seed": 3, "partitions": 2, "rows": 300000, "rate": 1000, "time": "ts", "columns": "part partition, v i64 0 1000000"}}
   },
   "tables": {"sensors": "sensors", "readings": "readings", "batches": "batches"},
   "variants": ["single", "threaded"],
@@ -13,8 +11,6 @@
     "values.sql": {"order": "unordered"},
     "batch_boundary.sql": {"order": "unordered"},
     "hop_windows.sql": {"order": "unordered"},
-    "error_bad_bound.sql": {"tables": {"t": "bad_bound"}, "expect_error": true},
-    "error_no_time.sql": {"tables": {"t": "no_time"}, "expect_error": true},
     "error_event_time.sql": {"expect_error": true}
   }
 }

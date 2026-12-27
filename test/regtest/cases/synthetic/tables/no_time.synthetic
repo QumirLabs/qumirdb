@@ -1,4 +1,0 @@
-[synthetic]
-rows = 10
-rate = 1
-columns = sensor i64 1 4

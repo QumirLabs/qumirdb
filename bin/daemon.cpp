@@ -3,6 +3,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <filesystem>
 #include <functional>
 
 #include <coroio/all.hpp>
@@ -26,8 +27,7 @@
 #include <qdb/utils/config.h>
 #include <qdb/compiler/query.h>
 #include <qdb/io/parquet/source.h>
-#include <qdb/io/table_cache.h>
-#include <qdb/io/table_files.h>
+#include <qdb/io/parquet/table_cache.h>
 #include <qdb/kernel/query_modules.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/catalog/external_module.h>
@@ -44,15 +44,27 @@ using namespace NQdb::NRemote;
 
 namespace {
 
-// The file of `table` among the engine's tables and, when Kafka is on, <table>.kafka. Throws when two
-// exist.
+// The file of `table`: <table>.parquet, or <table>.kafka when Kafka is on and that file exists.
+// Throws when both exist.
 std::string ResolveTablePath(const std::string& dataDir, std::string_view table)
 {
-    std::vector<std::string_view> extensions(TableExtensions.begin(), TableExtensions.end());
+    if (table.ends_with(".parquet")) {
+        return std::string(table);
+    }
+    const auto base = dataDir.empty()
+        ? std::string(table)
+        : dataDir + "/" + std::string(table);
+    const auto parquet = base + ".parquet";
 #ifdef QDB_ENABLE_KAFKA
-    extensions.push_back(NKafka::KafkaTableExtension);
+    const auto kafka = base + std::string(NKafka::KafkaTableExtension);
+    if (std::error_code error; std::filesystem::is_regular_file(kafka, error)) {
+        if (std::filesystem::is_regular_file(parquet, error)) {
+            throw NQumir::TError("ambiguous table: both " + kafka + " and " + parquet + " exist");
+        }
+        return kafka;
+    }
 #endif
-    return TableFilePath(dataDir, table, extensions);
+    return parquet;
 }
 
 std::optional<int> ParseNumber(std::string_view flag, const std::string& text, int min, int max)
@@ -90,9 +102,9 @@ void PrintUsage(std::ostream& out, const char* program)
         << "  --leader-id n         id of the leader node (default 1)\n"
         << "  --node host:port:id   cluster node, repeat for every node; required, one entry must have this node's id\n"
 #ifdef QDB_ENABLE_KAFKA
-        << "  --data dir            directory with <table>.parquet, <table>.synthetic and <table>.kafka files\n"
+        << "  --data dir            directory with <table>.parquet and <table>.kafka files\n"
 #else
-        << "  --data dir            directory with <table>.parquet and <table>.synthetic files\n"
+        << "  --data dir            directory with <table>.parquet files\n"
 #endif
         << "  --config path         engine config file\n"
         << "  --section:key=value   engine config override\n"

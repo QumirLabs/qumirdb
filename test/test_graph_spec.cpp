@@ -1,7 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <qdb/io/parquet/source.h>
-#include <qdb/io/table_cache.h>
+#include <qdb/io/parquet/table_cache.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/impl/single_threaded_scheduler.h>

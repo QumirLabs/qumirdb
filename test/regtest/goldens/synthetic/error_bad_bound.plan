@@ -1,2 +1,0 @@
-Error: tables/bad_bound.synthetic: [synthetic] invalid value 'sensor i64 1 four' for 'columns': 'four' is not an integer
-

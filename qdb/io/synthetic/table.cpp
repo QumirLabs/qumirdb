@@ -81,7 +81,9 @@ std::expected<TSyntheticColumn, std::string> ParseColumn(std::string_view text) 
 
 } // namespace
 
-std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> TSyntheticTable::Load(const std::string& path) {
+std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> TSyntheticTable::Load(
+    std::string_view text, std::string path)
+{
     auto fail = [&](const std::string& message) {
         return std::unexpected(NQumir::TError(path + ": " + message));
     };
@@ -89,8 +91,8 @@ std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> TSynthetic
         return fail(std::format("[synthetic] invalid value '{}' for '{}': {}", value, key, why));
     };
     NUtils::TConfig config(FileSchema());
-    // The errors of the reader name the file and the line.
-    if (auto loaded = config.LoadFile(path); !loaded) {
+    // The errors of the reader name the table and the line.
+    if (auto loaded = config.LoadString(text, path); !loaded) {
         return std::unexpected(NQumir::TError(loaded.error()));
     }
     for (const auto* key : {"rows", "rate"}) {
@@ -134,7 +136,7 @@ std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> TSynthetic
     {
         return fail("[synthetic] the event time of the last row is past the i64 range");
     }
-    return std::shared_ptr<const TSyntheticTable>(new TSyntheticTable(path, std::move(spec)));
+    return std::shared_ptr<const TSyntheticTable>(new TSyntheticTable(std::move(path), std::move(spec)));
 }
 
 TSyntheticTable::TSyntheticTable(std::string path, std::shared_ptr<const TSyntheticSpec> spec)

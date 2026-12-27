@@ -1,8 +1,0 @@
-# More rows per partition than one 2^18-row batch, so W closes windows before the end.
-[synthetic]
-seed = 3
-partitions = 2
-rows = 300000
-rate = 1000
-time = ts
-columns = part partition, v i64 0 1000000

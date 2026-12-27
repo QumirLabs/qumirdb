@@ -13,7 +13,7 @@
 
 namespace NQdb {
 
-// Tables opened by path (OpenTable), shared by planning and by the graphs a node
+// Opened parquet tables by path, shared by planning and by the graphs a node
 // materializes. An entry is reused while the file's identity is unchanged.
 // Thread-safe: the map is under a mutex, which is not held while a file is opened.
 class TTableCache {

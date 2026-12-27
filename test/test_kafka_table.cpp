@@ -18,7 +18,7 @@
 
 #include <qdb/catalog/external_module.h>
 #include <qdb/compiler/query.h>
-#include <qdb/io/table_cache.h>
+#include <qdb/io/parquet/table_cache.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/spec.h>
 #include <qdb/plan/ops/source.h>
