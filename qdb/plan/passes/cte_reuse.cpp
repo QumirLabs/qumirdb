@@ -369,7 +369,7 @@ void PushConsumerPredicatesIntoDefinitions(
     NQumir::NAst::TTypeFactory& types,
     TOperatorPtr& main,
     const NKernel::TAnnotationContext& context,
-    TConstFolder& folder)
+    TConstEvaluator& evaluator)
 {
     auto defs = CollectCteDefinitions(main); // dependency-first
     // Consumers first: a predicate pushed into a definition can reach the
@@ -386,9 +386,9 @@ void PushConsumerPredicatesIntoDefinitions(
             continue;
         }
         def.Plan = PushDownPredicates(
-            NQumir::MakeIntrusive<TFilterOperator>(types, def.Plan, std::move(pushable)), folder);
+            NQumir::MakeIntrusive<TFilterOperator>(types, def.Plan, std::move(pushable)), evaluator);
         AnnotateTypes(types, def.Plan, context);
-        EstimateStats(def.Plan, folder);
+        EstimateStats(def.Plan, evaluator);
     }
 }
 

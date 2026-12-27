@@ -1,7 +1,7 @@
 #include <qdb/plan/pipeline.h>
 
 #include <qdb/plan/passes/column_pruning.h>
-#include <qdb/plan/passes/const_fold.h>
+#include <qdb/plan/passes/const_eval.h>
 #include <qdb/plan/passes/equijoin.h>
 #include <qdb/plan/passes/estimate_stats.h>
 #include <qdb/plan/passes/flatten_joins.h>
@@ -32,7 +32,7 @@ void OptimizeOne(
     NQumir::NAst::TTypeFactory& types,
     TOperatorPtr& plan,
     TPlanPassOptions& options,
-    TConstFolder& folder)
+    TConstEvaluator& evaluator)
 {
     std::ostream* const dump = options.DumpPasses;
     auto stage = [&](const char* name) {
@@ -47,7 +47,7 @@ void OptimizeOne(
     AssignSourceAliases(types, plan); stage("AssignSourceAliases");
     QualifyColumns(types, plan); stage("QualifyColumns");
     AnnotateTypes(types, plan, options.Annotation);
-    CoerceStringLiterals(types, plan, options.Annotation, folder); stage("CoerceStringLiterals");
+    CoerceStringLiterals(types, plan, options.Annotation, evaluator); stage("CoerceStringLiterals");
     // Before inner-join flattening, so that a join narrowed to INNER joins its
     // inner region, where join ordering, pushdown and runtime filters apply.
     if (SimplifyOuterJoins(types, plan)) {
@@ -61,32 +61,32 @@ void OptimizeOne(
     // Before pushdown and the first EstimateStats: a self-equality left by
     // decorrelation would otherwise be costed as a selective predicate.
     plan = SimplifySelfEquality(plan); stage("SimplifySelfEquality");
-    plan = PushDownPredicates(plan, folder); stage("PushDownPredicates");
+    plan = PushDownPredicates(plan, evaluator); stage("PushDownPredicates");
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: pushdown moved filters onto leaves
     if (options.EnableCbo) {
         // Join widths must describe demanded scan/filter outputs. Unused source
         // payload would otherwise bias the choice before final column pruning.
         ApplyColumnPruning(types, plan); stage("PruneBeforeJoinOrder");
     }
-    EstimateStats(plan, folder); // leaf cardinalities for cost-based ReorderJoins
+    EstimateStats(plan, evaluator); // leaf cardinalities for cost-based ReorderJoins
     plan = ReorderJoins(
         types, plan,
-        folder,
+        evaluator,
         options.EnableCbo,
         options.Diagnostics ? &options.Diagnostics->JoinReorder : nullptr);
     stage("ReorderJoins");
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: reordering rebuilt the join tree
-    plan = ExtractEquiJoins(plan, folder); stage("ExtractEquiJoins");
+    plan = ExtractEquiJoins(plan, evaluator); stage("ExtractEquiJoins");
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: equi-join extraction adds/removes nodes
     CoerceJoinKeys(types, plan); stage("CoerceJoinKeys");
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: key casts add projections below joins
-    plan = PushDownSemiJoins(types, plan, folder); stage("PushDownSemiJoins");
+    plan = PushDownSemiJoins(types, plan, evaluator); stage("PushDownSemiJoins");
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: semi pushdown restructured joins
     plan = PushDownLimits(types, plan);
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: limit moved below strip projections
     plan = ApplyTopSort(types, plan);
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: top-sort replaces limit(sort(...))
-    ApplyWindowTopK(plan, folder); stage("ApplyWindowTopK");
+    ApplyWindowTopK(plan, evaluator); stage("ApplyWindowTopK");
     CoerceSetOpBranches(types, plan, options.Annotation); stage("CoerceSetOpBranches");
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: coercion added cast projections on union branches
     ApplyColumnPruning(types, plan); stage("ApplyColumnPruning");
@@ -96,17 +96,17 @@ void OptimizeOne(
     if (RewriteOuterJoinAsAnti(types, plan)) {
         stage("RewriteOuterJoinAsAnti");
         AnnotateTypes(types, plan, options.Annotation);
-        plan = PushDownSemiJoins(types, plan, folder);
+        plan = PushDownSemiJoins(types, plan, evaluator);
         AnnotateTypes(types, plan, options.Annotation);
         ApplyColumnPruning(types, plan);
     }
 
-    EstimateStats(plan, folder);
+    EstimateStats(plan, evaluator);
     if (PushOuterJoinCount(types, plan)) {
         stage("PushOuterJoinCount");
         AnnotateTypes(types, plan, options.Annotation);
         ApplyColumnPruning(types, plan);
-        EstimateStats(plan, folder);
+        EstimateStats(plan, evaluator);
     }
 }
 
@@ -123,14 +123,14 @@ void ForEachPlan(TOperatorPtr& main, TFn&& fn, bool includeMain = true) {
 } // namespace
 
 void ApplyPlanPasses(NQumir::NAst::TTypeFactory& types, TOperatorPtr& plan, TPlanPassOptions options) {
-    TConstFolder folder(types, options.Annotation); // one per query: see TConstFolder
+    TConstEvaluator evaluator(types, options.Annotation); // one per query: see TConstEvaluator
     ForEachPlan(plan, [&](TOperatorPtr& current, TCteDefinition* def) {
-        OptimizeOne(types, current, options, folder);
+        OptimizeOne(types, current, options, evaluator);
         if (def) {
             def->OutputType = current->OutputColumns();
         }
     });
-    PushConsumerPredicatesIntoDefinitions(types, plan, options.Annotation, folder);
+    PushConsumerPredicatesIntoDefinitions(types, plan, options.Annotation, evaluator);
     auto usage = PropagateCteDemands(types, plan);
 
     // CTE output demand is only known after PropagateCteDemands. Apply the
@@ -160,7 +160,7 @@ void ApplyPlanPasses(NQumir::NAst::TTypeFactory& types, TOperatorPtr& plan, TPla
         if (def) {
             def->OutputType = current->OutputColumns();
         }
-        EstimateStats(current, folder);
+        EstimateStats(current, evaluator);
 
         const int rank = local.Applied ? 3
             : local.Considered ? 2

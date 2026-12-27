@@ -31,12 +31,12 @@ struct TJoinReorderDiagnostics {
 //
 // Runs after QualifyColumns, AnnotateTypes and EstimateStats (it needs leaf
 // output schemas to map columns to relations, and leaf statistics) and before
-// ExtractEquiJoins. `folder` folds the query's constants.
+// ExtractEquiJoins. `evaluator` folds the query's constants.
 // Returns the new root.
 TOperatorPtr ReorderJoins(
     NQumir::NAst::TTypeFactory& types,
     TOperatorPtr root,
-    TConstFolder& folder,
+    TConstEvaluator& evaluator,
     bool enableCbo = true,
     TJoinReorderDiagnostics* diagnostics = nullptr);
 
@@ -57,6 +57,6 @@ TOperatorPtr ReorderJoins(
 //
 // Runs after ExtractEquiJoins and AnnotateTypes (needs join keys and output
 // schemas); re-annotate afterwards since it restructures the join tree.
-TOperatorPtr PushDownSemiJoins(NQumir::NAst::TTypeFactory& types, TOperatorPtr root, TConstFolder& folder);
+TOperatorPtr PushDownSemiJoins(NQumir::NAst::TTypeFactory& types, TOperatorPtr root, TConstEvaluator& evaluator);
 
 } // namespace NQdb

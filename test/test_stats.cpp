@@ -13,7 +13,7 @@
 #include <qdb/plan/ops/stats.h>
 #include <qdb/plan/pipeline.h>
 #include <qdb/plan/passes/cbo/dpccp.h>
-#include <qdb/plan/passes/const_fold.h>
+#include <qdb/plan/passes/const_eval.h>
 #include <qdb/plan/passes/estimate_stats.h>
 #include <qdb/plan/passes/qualify_columns.h>
 #include <qdb/plan/passes/row_group_predicate.h>
@@ -42,10 +42,10 @@ using TColumnStats = NQdb::TStats::TColumnStats;
 
 namespace {
 
-// The estimates of `plan`, with a folder of their own, as one query has.
+// The estimates of `plan`, with a evaluator of their own, as one query has.
 NQdb::TStatsPtr Estimate(NQdb::TOperatorPtr plan) {
-    NQdb::TConstFolder folder(NQdb::TestTypes(), NQdb::TestAnnotation());
-    return NQdb::EstimateStats(std::move(plan), folder);
+    NQdb::TConstEvaluator evaluator(NQdb::TestTypes(), NQdb::TestAnnotation());
+    return NQdb::EstimateStats(std::move(plan), evaluator);
 }
 
 // Build a histogram (raw uint64 bit patterns) from typed boundary values.
@@ -846,9 +846,9 @@ TEST_F(SharedKeyRangeStats, JoinOrderEstimatesKeysAnotherJoinSelected) {
         NQdb::AnnotateTypes(NQdb::TestTypes(), leaf, NQdb::TestAnnotation());
         Estimate(leaf);
     }
-    NQdb::TConstFolder folder(NQdb::TestTypes(), NQdb::TestAnnotation());
+    NQdb::TConstEvaluator evaluator(NQdb::TestTypes(), NQdb::TestAnnotation());
     auto tree = NQdb::NCbo::DpccpJoinOrder(
-        NQdb::TestTypes(), leaves, {{"d.y", "s.z"}, {"d.x", "f.k"}}, {}, folder);
+        NQdb::TestTypes(), leaves, {{"d.y", "s.z"}, {"d.x", "f.k"}}, {}, evaluator);
     ASSERT_TRUE(tree && tree->Stats_);
     auto join = NQdb::TMaybeOp<NQdb::TJoinOperator>(tree);
     ASSERT_TRUE(join);

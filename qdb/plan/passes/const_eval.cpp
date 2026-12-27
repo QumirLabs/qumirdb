@@ -1,4 +1,4 @@
-#include "const_fold.h"
+#include "const_eval.h"
 
 #include <qdb/kernel/annotate_type.h>
 #include <qdb/kernel/vm_function.h>
@@ -25,7 +25,7 @@ using namespace NQumir::NAst;
 
 namespace {
 
-constexpr const char* EvalFn = "__const_fold_eval__";
+constexpr const char* EvalFn = "__const_eval__";
 
 TExprPtr LiteralFromResult(NQumir::NAst::TTypeFactory& types, const std::string& s) {
     NQumir::TLocation loc{};
@@ -93,14 +93,14 @@ TExprPtr EvalClosed(
 
 } // namespace
 
-TConstFolder::TConstFolder(
+TConstEvaluator::TConstEvaluator(
     NQumir::NAst::TTypeFactory& types,
     const NKernel::TAnnotationContext& annotation)
     : Types_(types)
     , Annotation_(annotation)
 {}
 
-TConstFolder::~TConstFolder() = default;
+TConstEvaluator::~TConstEvaluator() = default;
 
 // Integer, float and boolean arithmetic, comparisons and casts, date
 // arithmetic on folded date literals among them, need no qdb module. An
@@ -108,7 +108,7 @@ TConstFolder::~TConstFolder() = default;
 // the module and is compiled with it. The module defines operators only for
 // its own types and `%` on doubles, which Qumir does not accept, so an
 // expression that compiles without the module means the same as with it.
-TExprPtr TConstFolder::Eval(const TExprPtr& expr, const TTypePtr& type) {
+TExprPtr TConstEvaluator::Eval(const TExprPtr& expr, const TTypePtr& type) {
     auto& types = Types_;
     if (!Builtin_) {
         Builtin_ = std::make_unique<TVmFrontendContext>(types);
@@ -123,25 +123,32 @@ TExprPtr TConstFolder::Eval(const TExprPtr& expr, const TTypePtr& type) {
     return EvalClosed(types, *Qumirdb_, {"qumirdb"}, expr, type);
 }
 
-TExprPtr TConstFolder::Fold(TExprPtr expr) {
-    auto& types = Types_;
-    if (!expr || !FindUnboundVars(expr).empty()) {
-        return expr;
+NQumir::TIntrusivePtr<TNumberExpr> TConstEvaluator::Evaluate(const TExprPtr& expr) {
+    if (auto number = TMaybeNode<TNumberExpr>(expr)) {
+        return NQumir::TIntrusivePtr<TNumberExpr>(number.Cast());
     }
+    if (!expr || !FindUnboundVars(expr).empty()) {
+        return nullptr;
+    }
+    auto [it, inserted] = Numbers_.try_emplace(NCore::PrintAst(expr));
+    if (!inserted) {
+        return it->second;
+    }
+    auto& types = Types_;
     // A closed expression can be typed against an empty input schema; expansion
     // rewrites SQL nullability/Decimal and yields the result type used to wrap it.
-    // It throws for what it cannot type, such as a decimal product: the caller
-    // then keeps the expression, as after any other failure to fold.
+    // It throws for what it cannot type, such as a decimal product: the result
+    // is then null, as after any other failure to evaluate.
     TExprPtr rewritten;
     TTypePtr rewrittenType = nullptr;
     try {
         std::tie(rewritten, rewrittenType) =
             NKernel::ExpandKernelExpr(types, CloneExpr(expr), *types.MakeStruct({}), Annotation_);
     } catch (const NQumir::TError&) {
-        return expr;
+        return nullptr;
     }
     if (!rewrittenType) {
-        return expr;
+        return nullptr;
     }
     auto literal = Eval(rewritten, rewrittenType);
     if (literal && IsDateType(rewrittenType)) {
@@ -149,16 +156,8 @@ TExprPtr TConstFolder::Fold(TExprPtr expr) {
     } else if (literal && IsTemporalType(rewrittenType)) {
         literal->Type = UnwrapNullableType(rewrittenType);
     }
-    return literal ? literal : expr;
-}
-
-NQumir::TIntrusivePtr<TNumberExpr> TConstFolder::FoldNumber(const TExprPtr& expr) {
-    auto [it, inserted] = Numbers_.try_emplace(NCore::PrintAst(expr));
-    if (inserted) {
-        auto folded = Fold(expr);
-        if (auto number = TMaybeNode<TNumberExpr>(folded)) {
-            it->second = NQumir::TIntrusivePtr<TNumberExpr>(number.Cast());
-        }
+    if (auto number = TMaybeNode<TNumberExpr>(literal)) {
+        it->second = NQumir::TIntrusivePtr<TNumberExpr>(number.Cast());
     }
     return it->second;
 }

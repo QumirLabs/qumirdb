@@ -13,34 +13,29 @@ namespace NQdb {
 
 class TVmFrontendContext;
 
-// Constant folding for the planning of one query. A closed expression is
-// evaluated in the Qumir VM, as the kernels compute it. The folder owns the VM
+// Constant evaluation for the planning of one query. A closed expression is
+// evaluated in the Qumir VM, as the kernels compute it. The evaluator owns the VM
 // frontends it compiles in, each created on its first use, so the frontends
 // and their compiler state are never shared between queries.
-class TConstFolder {
+class TConstEvaluator {
 public:
-    // Folds in the query's `types` with the query's `annotation`, which types the
-    // folded expressions and holds the modules.
-    TConstFolder(
+    // Evaluates in the query's `types` with the query's `annotation`, which types the
+    // expressions and holds the modules.
+    TConstEvaluator(
         NQumir::NAst::TTypeFactory& types,
         const NKernel::TAnnotationContext& annotation);
-    ~TConstFolder();
+    ~TConstEvaluator();
 
-    TConstFolder(const TConstFolder&) = delete;
-    TConstFolder& operator=(const TConstFolder&) = delete;
+    TConstEvaluator(const TConstEvaluator&) = delete;
+    TConstEvaluator& operator=(const TConstEvaluator&) = delete;
 
-    // `expr` folded to a number literal, or `expr` itself when it is open or
-    // cannot be typed or evaluated, so that folding never fails a query.
-    NQumir::NAst::TExprPtr Fold(NQumir::NAst::TExprPtr expr);
+    // The literal a closed expression evaluates to, or null when it is not a constant;
+    // each expression is evaluated once per query.
+    NQumir::TIntrusivePtr<NQumir::NAst::TNumberExpr> Evaluate(const NQumir::NAst::TExprPtr& expr);
 
     NQumir::NAst::TTypeFactory& Types() const {
         return Types_;
     }
-
-    // The number a closed expression folds to, or null. The planner estimates
-    // a plan several times, so the estimates of a query fold each constant
-    // once, by printed expression.
-    NQumir::TIntrusivePtr<NQumir::NAst::TNumberExpr> FoldNumber(const NQumir::NAst::TExprPtr& expr);
 
 private:
     NQumir::NAst::TExprPtr Eval(

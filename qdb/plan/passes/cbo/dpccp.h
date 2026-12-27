@@ -50,7 +50,7 @@ TOperatorPtr DpccpJoinOrder(
     const std::vector<TOperatorPtr>& leaves,
     const std::vector<TJoinEdge>& edges,
     const std::vector<NQumir::NAst::TExprPtr>& residuals,
-    TConstFolder& folder,
+    TConstEvaluator& evaluator,
     TDpccpStats* stats = nullptr);
 
 } // namespace NCbo

@@ -19,7 +19,7 @@
 #include "factor_conjuncts.h"
 #include "flatten_conjuncts.h"
 #include "flatten_disjuncts.h"
-#include "const_fold.h"
+#include "const_eval.h"
 
 #include <algorithm>
 #include <iterator>
@@ -254,14 +254,14 @@ void RemapIdents(NQumir::NAst::TExprPtr& expr, const std::unordered_map<std::str
 struct TContext {
     std::vector<TConjuct> Conjucts;
     EMode Mode = EMode::ExtractKeys;
-    TConstFolder& Folder;
+    TConstEvaluator& Evaluator;
 };
 
 TOperatorPtr Process(NQumir::NAst::TTypeFactory& types, TOperatorPtr node, TContext ctx);
 
 TOperatorPtr ProcessAggregate(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePtr<TAggregateOperator> aggregate, TContext ctx) {
     if (!aggregate->GroupingSets().empty()) {
-        aggregate->MutableInput() = Process(types, aggregate->Input(), {{}, ctx.Mode, ctx.Folder});
+        aggregate->MutableInput() = Process(types, aggregate->Input(), {{}, ctx.Mode, ctx.Evaluator});
         return Materialize(types, aggregate, ctx.Conjucts);
     }
 
@@ -280,12 +280,12 @@ TOperatorPtr ProcessAggregate(NQumir::NAst::TTypeFactory& types, NQumir::TIntrus
         }
     }
 
-    aggregate->MutableInput() = Process(types, aggregate->Input(), {pushable, ctx.Mode, ctx.Folder});
+    aggregate->MutableInput() = Process(types, aggregate->Input(), {pushable, ctx.Mode, ctx.Evaluator});
     return Materialize(types, aggregate, keep);
 }
 
 TOperatorPtr ProcessLimit(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePtr<TLimitOperator> limit, TContext ctx) {
-    limit->MutableInput() = Process(types, limit->Input(), {{}, ctx.Mode, ctx.Folder});
+    limit->MutableInput() = Process(types, limit->Input(), {{}, ctx.Mode, ctx.Evaluator});
     return Materialize(types, limit, ctx.Conjucts);
 }
 
@@ -297,7 +297,7 @@ TOperatorPtr ProcessProject(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusiv
     // `equiv` flag lifted into join keys downstream); rewriting `col == col`
     // through the projection would flatten it to a plain predicate and lose keys.
     if (ctx.Mode != EMode::PushOnly) {
-        project->MutableInput() = Process(types, project->Input(), {{}, ctx.Mode, ctx.Folder});
+        project->MutableInput() = Process(types, project->Input(), {{}, ctx.Mode, ctx.Evaluator});
         return Materialize(types, project, ctx.Conjucts);
     }
 
@@ -325,17 +325,17 @@ TOperatorPtr ProcessProject(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusiv
         pushable.push_back(TConjuct{std::move(rewritten)});
     }
 
-    project->MutableInput() = Process(types, project->Input(), {std::move(pushable), ctx.Mode, ctx.Folder});
+    project->MutableInput() = Process(types, project->Input(), {std::move(pushable), ctx.Mode, ctx.Evaluator});
     return Materialize(types, project, keep);
 }
 
 TOperatorPtr ProcessSort(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePtr<TSortOperator> sort, TContext ctx) {
-    sort->MutableInput() = Process(types, sort->Input(), {{}, ctx.Mode, ctx.Folder});
+    sort->MutableInput() = Process(types, sort->Input(), {{}, ctx.Mode, ctx.Evaluator});
     return Materialize(types, sort, ctx.Conjucts);
 }
 
 TOperatorPtr ProcessTopSort(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePtr<TTopSortOperator> topSort, TContext ctx) {
-    topSort->MutableInput() = Process(types, topSort->Input(), {{}, ctx.Mode, ctx.Folder});
+    topSort->MutableInput() = Process(types, topSort->Input(), {{}, ctx.Mode, ctx.Evaluator});
     return Materialize(types, topSort, ctx.Conjucts);
 }
 
@@ -357,7 +357,7 @@ TOperatorPtr ProcessWindow(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusive
         }
     }
 
-    window->MutableInput() = Process(types, window->Input(), {std::move(pushable), ctx.Mode, ctx.Folder});
+    window->MutableInput() = Process(types, window->Input(), {std::move(pushable), ctx.Mode, ctx.Evaluator});
     return Materialize(types, window, keep);
 }
 
@@ -379,7 +379,7 @@ TOperatorPtr ProcessHop(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePtr
         }
     }
 
-    hop->MutableInput() = Process(types, hop->Input(), {std::move(pushable), ctx.Mode, ctx.Folder});
+    hop->MutableInput() = Process(types, hop->Input(), {std::move(pushable), ctx.Mode, ctx.Evaluator});
     return Materialize(types, hop, keep);
 }
 
@@ -444,10 +444,8 @@ TOperatorPtr ProcessUnion(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusiveP
 
             auto cloned = CloneExpr(conj.Expr);
             RemapIdents(cloned, remapFromTo);
-            cloned = ctx.Folder.Fold(cloned);
             std::optional<bool> branchValue;
-            if (auto maybeNumber = TMaybeNode<TNumberExpr>(cloned)) {
-                auto number = maybeNumber.Cast();
+            if (auto number = ctx.Evaluator.Evaluate(cloned)) {
                 if (number->IsFloat()) {
                     branchValue = number->FloatValue != 0.0;
                 } else {
@@ -467,7 +465,7 @@ TOperatorPtr ProcessUnion(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusiveP
         }
 
         if (!branchIsDead) {
-            newInputs.emplace_back(Process(types, branch, {std::move(branchConjucts), ctx.Mode, ctx.Folder}));
+            newInputs.emplace_back(Process(types, branch, {std::move(branchConjucts), ctx.Mode, ctx.Evaluator}));
         }
     }
 
@@ -507,8 +505,8 @@ TOperatorPtr ProcessJoin(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePt
                 keep.emplace_back(conj);
             }
         }
-        join->MutableLeft() = Process(types, join->Left(), {std::move(leftConjucts), ctx.Mode, ctx.Folder});
-        join->MutableRight() = Process(types, join->Right(), {std::move(rightConjucts), ctx.Mode, ctx.Folder});
+        join->MutableLeft() = Process(types, join->Left(), {std::move(leftConjucts), ctx.Mode, ctx.Evaluator});
+        join->MutableRight() = Process(types, join->Right(), {std::move(rightConjucts), ctx.Mode, ctx.Evaluator});
         return Materialize(types, join, keep);
     }
 
@@ -658,8 +656,8 @@ TOperatorPtr ProcessJoin(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePt
         join->MutableDerivedSideFilters() = std::move(derivedFilters);
     }
 
-    join->MutableLeft() = Process(types, join->Left(), {std::move(leftConjucts), ctx.Mode, ctx.Folder});
-    join->MutableRight() = Process(types, join->Right(), {std::move(rightConjucts), ctx.Mode, ctx.Folder});
+    join->MutableLeft() = Process(types, join->Left(), {std::move(leftConjucts), ctx.Mode, ctx.Evaluator});
+    join->MutableRight() = Process(types, join->Right(), {std::move(rightConjucts), ctx.Mode, ctx.Evaluator});
     return join;
 }
 
@@ -810,8 +808,8 @@ TOperatorPtr ProcessOuterJoin(NQumir::NAst::TTypeFactory& types, NQumir::TIntrus
         }
     }
 
-    join->MutableLeft() = Process(types, join->Left(), {std::move(leftConjucts), ctx.Mode, ctx.Folder});
-    join->MutableRight() = Process(types, join->Right(), {std::move(rightConjucts), ctx.Mode, ctx.Folder});
+    join->MutableLeft() = Process(types, join->Left(), {std::move(leftConjucts), ctx.Mode, ctx.Evaluator});
+    join->MutableRight() = Process(types, join->Right(), {std::move(rightConjucts), ctx.Mode, ctx.Evaluator});
     return Materialize(types, join, keep);
 }
 
@@ -1068,14 +1066,14 @@ TOperatorPtr RewriteAntiJoins(
 
 } // namespace
 
-TOperatorPtr PushDownPredicates(TOperatorPtr root, TConstFolder& folder) {
-    return Process(folder.Types(), root, {{}, EMode::PushOnly, folder});
+TOperatorPtr PushDownPredicates(TOperatorPtr root, TConstEvaluator& evaluator) {
+    return Process(evaluator.Types(), root, {{}, EMode::PushOnly, evaluator});
 }
 
-TOperatorPtr ExtractEquiJoins(TOperatorPtr root, TConstFolder& folder) {
-    root = Process(folder.Types(), root, {{}, EMode::ExtractKeys, folder});
+TOperatorPtr ExtractEquiJoins(TOperatorPtr root, TConstEvaluator& evaluator) {
+    root = Process(evaluator.Types(), root, {{}, EMode::ExtractKeys, evaluator});
     size_t aliasCounter = 0;
-    KeyExpressionEqualities(folder.Types(), root, aliasCounter);
+    KeyExpressionEqualities(evaluator.Types(), root, aliasCounter);
     return root;
 }
 

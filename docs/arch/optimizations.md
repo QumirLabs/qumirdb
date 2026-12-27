@@ -995,18 +995,18 @@ per 7 shared bytes instead of a comparison sort of all the rows that share them.
 
 ## 5. Helpers that are not optimizations
 
-- `TConstFolder` is a helper, not a pipeline pass. UNION ALL pushdown uses it
+- `TConstEvaluator` is a helper, not a pipeline pass. UNION ALL pushdown uses it
   after substituting closed projections to decide whether a branch is dead,
   needs the filter, or trivially satisfies it. `EstimateStats` uses it for
   constant comparison bounds. An expression it cannot type or evaluate is
-  returned unfolded, so folding never fails a query. It evaluates through the
+  left as it is, so evaluating never fails a query. It evaluates through the
   Qumir VM, as the kernels compute: an expression over Qumir's own types, such
   as integer arithmetic on a date literal already folded to a number, is
   compiled alone, while one that uses a qdb type, function or operator is
   compiled with the qumirdb module, whose composition costs most of a
-  compilation (about 13 ms against 0.05 ms). The planner creates one folder
-  per query and passes it to these passes; the folder owns the VM frontends
-  it compiles in and folds each constant of the estimates once.
+  compilation (about 13 ms against 0.05 ms). The planner creates one evaluator
+  per query and passes it to these passes; the evaluator owns the VM frontends
+  it compiles in and evaluates each constant once.
 - `AssignSourceAliases`, `QualifyColumns`, `AnnotateTypes`,
   `CoerceSetOpBranches`, `unbound_vars`, `typing` — normalization and checking.
 - `CoerceStringLiterals` runs once after the first `AnnotateTypes`. The parser
