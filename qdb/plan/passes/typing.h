@@ -5,7 +5,7 @@
 
 namespace NQdb {
 
-class TConstFolder;
+class TConstEvaluator;
 
 // Bottom-up pass: assigns TFunctionType([required], output) to every operator.
 //   Source : fun()          -> struct(all columns from schema)
@@ -52,6 +52,6 @@ void CoerceStringLiterals(
     NQumir::NAst::TTypeFactory& types,
     const TOperatorPtr& root,
     const NKernel::TAnnotationContext& context,
-    TConstFolder& folder);
+    TConstEvaluator& evaluator);
 
 } // namespace NQdb

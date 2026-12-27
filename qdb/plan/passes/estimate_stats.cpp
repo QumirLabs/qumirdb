@@ -1,5 +1,5 @@
 #include "estimate_stats.h"
-#include "const_fold.h"
+#include "const_eval.h"
 #include "flatten_conjuncts.h"
 #include "flatten_disjuncts.h"
 #include "unbound_vars.h"
@@ -268,18 +268,18 @@ bool MayBeNull(const TExprPtr& expr, const TStructType& input) {
     });
 }
 
-// One filter's statistics and schema, with the constant folder shared by the query.
+// One filter's statistics and schema, with the constant evaluator shared by the query.
 class TSelectivityEstimator {
 public:
     TSelectivityEstimator(
         const TStats& inputStats,
         const TStructType& operatorType,
         bool overSource,
-        TConstFolder& folder)
+        TConstEvaluator& evaluator)
         : InputStats_(inputStats)
         , OperatorType_(operatorType)
         , OverSource_(overSource)
-        , Folder_(folder) {}
+        , Evaluator_(evaluator) {}
 
     double Estimate(const TExprPtr& atom) {
         if (auto maybeUnary = TMaybeNode<TUnaryExpr>(atom)) {
@@ -584,16 +584,6 @@ private:
             static_cast<double>(*it->second->NullCount) / static_cast<double>(InputStats_.RowCount));
     }
 
-    NQumir::TIntrusivePtr<TNumberExpr> ConstNumber(const TExprPtr& expr) {
-        if (auto number = TMaybeNode<TNumberExpr>(expr)) {
-            return NQumir::TIntrusivePtr<TNumberExpr>(number.Cast());
-        }
-        if (!IsConstExpr(expr)) {
-            return nullptr;
-        }
-        return Folder_.FoldNumber(expr);
-    }
-
     std::optional<double> FractionBelow(
         const std::string& colName,
         const TExprPtr& bound,
@@ -608,7 +598,7 @@ private:
         {
             return std::nullopt;
         }
-        auto num = ConstNumber(bound);
+        auto num = Evaluator_.Evaluate(bound);
         if (!num) {
             return std::nullopt;
         }
@@ -716,7 +706,7 @@ private:
         const bool inclusive = binary->Operator == "<="_op || binary->Operator == ">="_op;
         // The bound folded already when the fraction was found.
         auto value = [&](const TExprPtr& bound) {
-            auto number = ConstNumber(bound);
+            auto number = Evaluator_.Evaluate(bound);
             return number->IsFloat()
                 ? number->FloatValue
                 : static_cast<double>(number->IntValue);
@@ -786,7 +776,7 @@ private:
         if (type && !integerType && !TMaybeType<TFloatType>(type)) {
             return std::nullopt;
         }
-        auto number = ConstNumber(expr);
+        auto number = Evaluator_.Evaluate(expr);
         if (!number) {
             return std::nullopt;
         }
@@ -911,7 +901,7 @@ private:
                     continue;
                 }
             }
-            auto number = ConstNumber(item);
+            auto number = Evaluator_.Evaluate(item);
             if (!number) {
                 return std::nullopt;
             }
@@ -929,7 +919,7 @@ private:
     const TStats& InputStats_;
     const TStructType& OperatorType_;
     const bool OverSource_;
-    TConstFolder& Folder_;
+    TConstEvaluator& Evaluator_;
 };
 
 // Selectivity of a join's residual over the joined rows: the columns of both
@@ -939,7 +929,7 @@ double EstimateResidual(
     const TOperatorPtr& left,
     const TOperatorPtr& right,
     const TExprPtr& residual,
-    TConstFolder& folder)
+    TConstEvaluator& evaluator)
 {
     if (!left->Stats_ || !right->Stats_) {
         return 0.5;
@@ -960,8 +950,8 @@ double EstimateResidual(
     const double rows = static_cast<double>(left->Stats_->RowCount)
         * static_cast<double>(right->Stats_->RowCount);
     stats.RowCount = static_cast<uint64_t>(std::min(rows, 0x1p63));
-    const TStructType& type = *folder.Types().MakeStruct(std::move(fields));
-    const double selectivity = TSelectivityEstimator(stats, type, false, folder).Estimate(residual);
+    const TStructType& type = *evaluator.Types().MakeStruct(std::move(fields));
+    const double selectivity = TSelectivityEstimator(stats, type, false, evaluator).Estimate(residual);
     return std::clamp(selectivity, 0.0, 1.0);
 }
 
@@ -971,22 +961,22 @@ double EstimateSelectivity(
     const TStatsPtr& inputStats,
     const TStructType* operatorType,
     bool overSource,
-    TConstFolder& folder)
+    TConstEvaluator& evaluator)
 {
     if (!operatorType) {
         return 0.5;
     }
-    return TSelectivityEstimator(*inputStats, *operatorType, overSource, folder).Estimate(atom);
+    return TSelectivityEstimator(*inputStats, *operatorType, overSource, evaluator).Estimate(atom);
 }
 
-TStatsPtr ComputeFilterStats(const NQumir::TIntrusivePtr<TFilterOperator>& filter, TConstFolder& folder) {
+TStatsPtr ComputeFilterStats(const NQumir::TIntrusivePtr<TFilterOperator>& filter, TConstEvaluator& evaluator) {
     auto inputStats = filter->Input()->Stats_;
     if (!inputStats) {
         return nullptr;
     }
     double selectivity = EstimateSelectivity(filter->Predicate(), inputStats,
         TMaybeType<TStructType>(filter->Input()->OutputColumns()).Cast(),
-        TMaybeOp<TSourceOperator>(filter->Input()), folder);
+        TMaybeOp<TSourceOperator>(filter->Input()), evaluator);
     selectivity = std::clamp(selectivity, 0.0, 1.0);
     auto outputStats = std::make_shared<TStats>();
     outputStats->ColumnStats = inputStats->ColumnStats;
@@ -1467,14 +1457,14 @@ double ResidualSelectivity(
     const TOperatorPtr& right,
     const TExprPtr& residual,
     const std::vector<TExprPtr>& derivedSideFilters,
-    TConstFolder& folder)
+    TConstEvaluator& evaluator)
 {
     if (!residual) {
         return 1.0;
     }
-    double selectivity = EstimateResidual(left, right, residual, folder);
+    double selectivity = EstimateResidual(left, right, residual, evaluator);
     for (const auto& filter : derivedSideFilters) {
-        const double implied = EstimateResidual(left, right, filter, folder);
+        const double implied = EstimateResidual(left, right, filter, evaluator);
         if (implied > 0.0) {
             selectivity /= implied;
         }
@@ -1490,7 +1480,7 @@ uint64_t JoinRows(
     EJoinType type,
     const TExprPtr& residualPredicate,
     const std::vector<TExprPtr>& derivedSideFilters,
-    TConstFolder& folder)
+    TConstEvaluator& evaluator)
 {
     const auto& leftStats = *left->Stats_;
     const auto& rightStats = *right->Stats_;
@@ -1511,7 +1501,7 @@ uint64_t JoinRows(
         right,
         residualPredicate,
         derivedSideFilters,
-        folder);
+        evaluator);
     const double ndvL = card.NdvL;
     const double ndvR = card.NdvR;
     uint64_t rowCount = std::max<uint64_t>(1, (uint64_t)(card.Rows * residual));
@@ -1557,7 +1547,7 @@ uint64_t JoinRows(
 
 TStatsPtr ComputeJoinStats(
     const NQumir::TIntrusivePtr<TJoinOperator>& join,
-    TConstFolder& folder,
+    TConstEvaluator& evaluator,
     const std::unordered_set<std::string>* columns = nullptr)
 {
     auto leftStats = join->Left()->Stats_;
@@ -1572,7 +1562,7 @@ TStatsPtr ComputeJoinStats(
         join->JoinType(),
         join->Filter(),
         join->DerivedSideFilters(),
-        folder);
+        evaluator);
     auto outputStats = std::make_shared<TStats>();
 
     auto keep = [&](const std::string& column) {
@@ -1839,7 +1829,7 @@ TStatsPtr BoundToOneRow(const TStats& stats) {
     return bounded;
 }
 
-TStatsPtr ComputeStatsFor(TOperatorPtr op, TConstFolder& folder) {
+TStatsPtr ComputeStatsFor(TOperatorPtr op, TConstEvaluator& evaluator) {
     if (auto source = TMaybeOp<TSourceOperator>(op)) {
         return ComputeSourceStats(source.Cast());
     }
@@ -1857,13 +1847,13 @@ TStatsPtr ComputeStatsFor(TOperatorPtr op, TConstFolder& folder) {
     }
 
     if (auto maybeFilter = TMaybeOp<TFilterOperator>(op)) {
-        return ComputeFilterStats(maybeFilter.Cast(), folder);
+        return ComputeFilterStats(maybeFilter.Cast(), evaluator);
     }
     if (auto maybeProject = TMaybeOp<TProjectOperator>(op)) {
         return ComputeProjectStats(maybeProject.Cast());
     }
     if (auto maybeJoin = TMaybeOp<TJoinOperator>(op)) {
-        return ComputeJoinStats(maybeJoin.Cast(), folder);
+        return ComputeJoinStats(maybeJoin.Cast(), evaluator);
     }
     if (auto maybeAggregate = TMaybeOp<TAggregateOperator>(op)) {
         return ComputeAggregateStats(maybeAggregate.Cast());
@@ -1887,10 +1877,10 @@ TStatsPtr ComputeStatsFor(TOperatorPtr op, TConstFolder& folder) {
 
 TStatsPtr EstimateJoinStats(
     const NQumir::TIntrusivePtr<TJoinOperator>& join,
-    TConstFolder& folder,
+    TConstEvaluator& evaluator,
     const std::unordered_set<std::string>* columns)
 {
-    return ComputeJoinStats(join, folder, columns);
+    return ComputeJoinStats(join, evaluator, columns);
 }
 
 uint64_t EstimateInnerJoinRows(
@@ -1898,16 +1888,16 @@ uint64_t EstimateInnerJoinRows(
     const TOperatorPtr& right,
     const std::vector<TJoinKey>& keys,
     const TExprPtr& residual,
-    TConstFolder& folder)
+    TConstEvaluator& evaluator)
 {
-    return JoinRows(left, right, keys, EJoinType::Inner, residual, {}, folder);
+    return JoinRows(left, right, keys, EJoinType::Inner, residual, {}, evaluator);
 }
 
-TStatsPtr EstimateStats(TOperatorPtr op, TConstFolder& folder) {
+TStatsPtr EstimateStats(TOperatorPtr op, TConstEvaluator& evaluator) {
     for (const auto& input : op->Inputs()) {
-        input->Stats_ = EstimateStats(input, folder);
+        input->Stats_ = EstimateStats(input, evaluator);
     }
-    auto stats = ComputeStatsFor(op, folder);
+    auto stats = ComputeStatsFor(op, evaluator);
     if (stats && op->AtMostOneRow) {
         stats = BoundToOneRow(*stats);
     }

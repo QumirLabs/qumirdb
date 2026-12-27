@@ -22,7 +22,7 @@ namespace {
 std::optional<int64_t> RankBound(
     const TExprPtr& conjunct,
     const std::string& rank,
-    TConstFolder& folder)
+    TConstEvaluator& evaluator)
 {
     auto maybeBinary = TMaybeNode<TBinaryExpr>(conjunct);
     if (!maybeBinary) {
@@ -45,7 +45,7 @@ std::optional<int64_t> RankBound(
     } else if (op == "=="_op && (isRank(binary->Left()) || isRank(binary->Right()))) {
         bound = isRank(binary->Left()) ? binary->Right() : binary->Left();
     }
-    auto number = bound ? folder.FoldNumber(bound) : nullptr;
+    auto number = bound ? evaluator.Evaluate(bound) : nullptr;
     if (!number) {
         return std::nullopt;
     }
@@ -70,7 +70,7 @@ std::optional<int64_t> RankBound(
 void Rewrite(
     TFilterOperator& filter,
     TWindowOperator& window,
-    TConstFolder& folder)
+    TConstEvaluator& evaluator)
 {
     // Any other function (sum, max, ...) reads rows the bound drops. A plan
     // optimized before (a sexpr query pasted from EXPLAIN) is bounded already.
@@ -95,7 +95,7 @@ void Rewrite(
             {
                 continue;
             }
-            const auto bound = RankBound(conjunct, func.Name, folder);
+            const auto bound = RankBound(conjunct, func.Name, evaluator);
             if (bound && (!top || *bound < top->K)) {
                 top = TWindowTopK{.Func = func.Func, .K = *bound};
             }
@@ -106,13 +106,13 @@ void Rewrite(
 
 } // namespace
 
-void ApplyWindowTopK(const TOperatorPtr& root, TConstFolder& folder)
+void ApplyWindowTopK(const TOperatorPtr& root, TConstEvaluator& evaluator)
 {
     if (!root) {
         return;
     }
     for (const auto& input : root->Inputs()) {
-        ApplyWindowTopK(input, folder);
+        ApplyWindowTopK(input, evaluator);
     }
     auto maybeFilter = TMaybeOp<TFilterOperator>(root);
     if (!maybeFilter) {
@@ -124,7 +124,7 @@ void ApplyWindowTopK(const TOperatorPtr& root, TConstFolder& folder)
         return;
     }
     auto window = maybeWindow.Cast();
-    Rewrite(*filter, *window, folder);
+    Rewrite(*filter, *window, evaluator);
 }
 
 } // namespace NQdb

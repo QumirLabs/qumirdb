@@ -14,11 +14,11 @@
 
 namespace NQdb {
 
-class TConstFolder;
+class TConstEvaluator;
 
-// `folder` folds the constants of the estimated predicates; the estimates of
+// `evaluator` folds the constants of the estimated predicates; the estimates of
 // one query share it.
-TStatsPtr EstimateStats(TOperatorPtr op, TConstFolder& folder);
+TStatsPtr EstimateStats(TOperatorPtr op, TConstEvaluator& evaluator);
 
 class TJoinOperator;
 struct TJoinKey;
@@ -29,7 +29,7 @@ struct TJoinKey;
 // residuals.
 TStatsPtr EstimateJoinStats(
     const NQumir::TIntrusivePtr<TJoinOperator>& join,
-    TConstFolder& folder,
+    TConstEvaluator& evaluator,
     const std::unordered_set<std::string>* columns = nullptr);
 
 // The row count EstimateJoinStats gives an inner join of `left` and `right`
@@ -40,7 +40,7 @@ uint64_t EstimateInnerJoinRows(
     const TOperatorPtr& right,
     const std::vector<TJoinKey>& keys,
     const NQumir::NAst::TExprPtr& residual,
-    TConstFolder& folder);
+    TConstEvaluator& evaluator);
 
 // Width estimate used by the CBO cost model. Strings are costed as the
 // materialized StringView (ptr + size), not as their payload bytes.

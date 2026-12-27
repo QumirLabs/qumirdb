@@ -1,4 +1,4 @@
-#include <qdb/plan/passes/const_fold.h>
+#include <qdb/plan/passes/const_eval.h>
 #include <qdb/kernel/annotate_type.h>
 #include <qdb/kernel/query_modules.h>
 #include <qdb/kernel/vm_function.h>
@@ -24,7 +24,7 @@ using namespace NQumir::NAst::NLiterals;
 
 namespace {
 
-// TConstFolder takes untyped expressions (it types closed ones itself), so no
+// TConstEvaluator takes untyped expressions (it types closed ones itself), so no
 // annotation here - parse and hand the raw AST straight to it.
 TExprPtr Parse(const std::string& src) {
     std::istringstream in(src);
@@ -37,48 +37,50 @@ TExprPtr Parse(const std::string& src) {
     return *parsed;
 }
 
-TExprPtr Fold(TExprPtr expr) {
-    NQdb::TConstFolder folder(NQdb::TestTypes(), NQdb::TestAnnotation());
-    return folder.Fold(std::move(expr));
+// The literal `expr` evaluates to, or `expr` itself when it is not a constant.
+TExprPtr Evaluate(TExprPtr expr) {
+    NQdb::TConstEvaluator evaluator(NQdb::TestTypes(), NQdb::TestAnnotation());
+    auto number = evaluator.Evaluate(expr);
+    return number ? TExprPtr(number) : expr;
 }
 
-int64_t FoldToInt(const std::string& src) {
-    auto folded = Fold(Parse(src));
-    auto number = TMaybeNode<TNumberExpr>(folded);
-    EXPECT_TRUE(number) << "not folded to a number: " << NCore::PrintAst(folded);
+int64_t EvaluateToInt(const std::string& src) {
+    auto evaluated = Evaluate(Parse(src));
+    auto number = TMaybeNode<TNumberExpr>(evaluated);
+    EXPECT_TRUE(number) << "not evaluated to a number: " << NCore::PrintAst(evaluated);
     return number ? number.Cast()->IntValue : -999;
 }
 
 } // namespace
 
-TEST(ConstFold, FoldsArithmetic) {
-    EXPECT_EQ(FoldToInt("(+ 1 (* 2 3))"), 7);
-    EXPECT_EQ(FoldToInt("(- (* 4 5) 2)"), 18);
+TEST(ConstEval, EvaluatesArithmetic) {
+    EXPECT_EQ(EvaluateToInt("(+ 1 (* 2 3))"), 7);
+    EXPECT_EQ(EvaluateToInt("(- (* 4 5) 2)"), 18);
 }
 
-TEST(ConstFold, FoldsUnary) {
-    EXPECT_EQ(FoldToInt("(- (+ 2 3))"), -5);
-    EXPECT_NE(FoldToInt("(! (== 2 3))"), 0); // not false -> true
-    EXPECT_EQ(FoldToInt("(! (== 2 2))"), 0); // not true -> false
+TEST(ConstEval, EvaluatesUnary) {
+    EXPECT_EQ(EvaluateToInt("(- (+ 2 3))"), -5);
+    EXPECT_NE(EvaluateToInt("(! (== 2 3))"), 0); // not false -> true
+    EXPECT_EQ(EvaluateToInt("(! (== 2 2))"), 0); // not true -> false
 }
 
-TEST(ConstFold, FoldsNumericComparison) {
-    EXPECT_NE(FoldToInt("(== 2 2)"), 0);
-    EXPECT_EQ(FoldToInt("(== 2 3)"), 0);
-    EXPECT_NE(FoldToInt("(> 5 3)"), 0);
-    EXPECT_EQ(FoldToInt("(< 5 3)"), 0);
+TEST(ConstEval, EvaluatesNumericComparison) {
+    EXPECT_NE(EvaluateToInt("(== 2 2)"), 0);
+    EXPECT_EQ(EvaluateToInt("(== 2 3)"), 0);
+    EXPECT_NE(EvaluateToInt("(> 5 3)"), 0);
+    EXPECT_EQ(EvaluateToInt("(< 5 3)"), 0);
 }
 
-TEST(ConstFold, FoldsStringViewComparison) {
-    EXPECT_NE(FoldToInt("(== (cast \"s\" StringView) (cast \"s\" StringView))"), 0);
-    EXPECT_EQ(FoldToInt("(== (cast \"s\" StringView) (cast \"c\" StringView))"), 0);
+TEST(ConstEval, EvaluatesStringViewComparison) {
+    EXPECT_NE(EvaluateToInt("(== (cast \"s\" StringView) (cast \"s\" StringView))"), 0);
+    EXPECT_EQ(EvaluateToInt("(== (cast \"s\" StringView) (cast \"c\" StringView))"), 0);
 }
 
-TEST(ConstFold, FoldsStringViewLength) {
-    EXPECT_EQ(FoldToInt("(call strlen (cast \"hello\" StringView))"), 5);
+TEST(ConstEval, EvaluatesStringViewLength) {
+    EXPECT_EQ(EvaluateToInt("(call strlen (cast \"hello\" StringView))"), 5);
 }
 
-TEST(ConstFold, FoldsDecimalComparison) {
+TEST(ConstEval, EvaluatesDecimalComparison) {
     NQumir::TLocation loc{};
     auto decLit = [&](int64_t v) -> TExprPtr {
         return NQumir::MakeIntrusive<TCastExpr>(
@@ -87,27 +89,27 @@ TEST(ConstFold, FoldsDecimalComparison) {
     };
     auto eq = [&](int64_t l, int64_t r) {
         auto cmp = NQumir::MakeIntrusive<TBinaryExpr>(loc, "=="_op, decLit(l), decLit(r));
-        auto folded = Fold(cmp);
-        auto number = TMaybeNode<TNumberExpr>(folded);
-        EXPECT_TRUE(number) << "not folded: " << NCore::PrintAst(folded);
+        auto evaluated = Evaluate(cmp);
+        auto number = TMaybeNode<TNumberExpr>(evaluated);
+        EXPECT_TRUE(number) << "not evaluated: " << NCore::PrintAst(evaluated);
         return number ? number.Cast()->IntValue : -999;
     };
     EXPECT_NE(eq(5, 5), 0);
     EXPECT_EQ(eq(5, 7), 0);
 }
 
-TEST(ConstFold, FoldsNullableIsNull) {
-    EXPECT_EQ(FoldToInt("(call qdb_is_null (call nullable_from_value 5))"), 0);
+TEST(ConstEval, EvaluatesNullableIsNull) {
+    EXPECT_EQ(EvaluateToInt("(call qdb_is_null (call nullable_from_value 5))"), 0);
 }
 
-TEST(ConstFold, LeavesNamedTypesOfTheArgumentUnresolved) {
+TEST(ConstEval, LeavesNamedTypesOfTheArgumentUnresolved) {
     auto expr = Parse("(call strlen (cast \"hello\" StringView))");
     const std::string before = NCore::PrintAst(expr);
-    Fold(expr);
+    Evaluate(expr);
     EXPECT_EQ(NCore::PrintAst(expr), before);
 }
 
-TEST(ConstFold, LeavesExpressionItCannotTypeUnfolded) {
+TEST(ConstEval, DoesNotEvaluateExpressionItCannotType) {
     // The kernel expander rejects a decimal product.
     NQumir::TLocation loc{};
     auto decLit = [&](int64_t v) -> TExprPtr {
@@ -116,12 +118,12 @@ TEST(ConstFold, LeavesExpressionItCannotTypeUnfolded) {
             NQdb::MakeDecimalType(NQdb::TestTypes(), {10, 2}));
     };
     auto product = NQumir::MakeIntrusive<TBinaryExpr>(loc, "*"_op, decLit(5), decLit(2));
-    EXPECT_EQ(Fold(product), product);
+    EXPECT_EQ(Evaluate(product), product);
 }
 
 // Arithmetic over Qumir's own types compiles without the qumirdb module; the
-// fold must give what the module's compilation gives.
-TEST(ConstFold, BuiltinArithmeticFoldsAsWithTheModule) {
+// evaluation must give what the module's compilation gives.
+TEST(ConstEval, BuiltinArithmeticEvaluatesAsWithTheModule) {
     NQdb::NKernel::TQueryModules modules(NQdb::TestTypes(), NQdb::TestModuleBase());
     NQdb::TVmFrontendContext module(modules, {NQdb::NUtils::ModuleFile("qumirdb.oz")});
     for (const char* src : {
@@ -142,10 +144,10 @@ TEST(ConstFold, BuiltinArithmeticFoldsAsWithTheModule) {
         ASSERT_TRUE(compiled) << src << ": " << compiled.error();
         auto expected = (*compiled)->Eval({});
         ASSERT_TRUE(expected) << src;
-        auto foldedExpr = Fold(Parse(src));
-    auto folded = TMaybeNode<TNumberExpr>(foldedExpr);
-        ASSERT_TRUE(folded) << src;
-        const auto& number = *folded.Cast();
+        auto evaluatedExpr = Evaluate(Parse(src));
+        auto evaluated = TMaybeNode<TNumberExpr>(evaluatedExpr);
+        ASSERT_TRUE(evaluated) << src;
+        const auto& number = *evaluated.Cast();
         if (number.IsFloat()) {
             EXPECT_DOUBLE_EQ(number.FloatValue, std::stod(*expected)) << src;
         } else if (*expected == "true" || *expected == "false") {
@@ -157,42 +159,42 @@ TEST(ConstFold, BuiltinArithmeticFoldsAsWithTheModule) {
 }
 
 // SQL `%` on doubles is the qumirdb module's operator; Qumir takes integers
-// only, so the fold compiles it with the module.
-TEST(ConstFold, FoldsDoubleRemainderWithTheModule) {
-    auto foldedExpr = Fold(Parse("(% 7.5 2.0)"));
-    auto folded = TMaybeNode<TNumberExpr>(foldedExpr);
-    ASSERT_TRUE(folded);
-    EXPECT_DOUBLE_EQ(folded.Cast()->FloatValue, 1.5);
+// only, so the evaluation compiles it with the module.
+TEST(ConstEval, EvaluatesDoubleRemainderWithTheModule) {
+    auto evaluatedExpr = Evaluate(Parse("(% 7.5 2.0)"));
+    auto evaluated = TMaybeNode<TNumberExpr>(evaluatedExpr);
+    ASSERT_TRUE(evaluated);
+    EXPECT_DOUBLE_EQ(evaluated.Cast()->FloatValue, 1.5);
 }
 
 // A REAL result stays a REAL literal with its exact value: the text form would
 // make it a DOUBLE rounded to 15 decimals.
-TEST(ConstFold, KeepsRealResultAsRealLiteral) {
-    auto foldedExpr = Fold(Parse("(+ (cast 0.1 f32) (cast 0.2 f32))"));
-    auto folded = TMaybeNode<TNumberExpr>(foldedExpr);
-    ASSERT_TRUE(folded);
-    auto type = TMaybeType<TFloatType>(folded.Cast()->Type);
+TEST(ConstEval, KeepsRealResultAsRealLiteral) {
+    auto evaluatedExpr = Evaluate(Parse("(+ (cast 0.1 f32) (cast 0.2 f32))"));
+    auto evaluated = TMaybeNode<TNumberExpr>(evaluatedExpr);
+    ASSERT_TRUE(evaluated);
+    auto type = TMaybeType<TFloatType>(evaluated.Cast()->Type);
     ASSERT_TRUE(type);
     EXPECT_EQ(type.Cast()->Width, TFloatType::F32);
-    EXPECT_EQ(folded.Cast()->FloatValue, static_cast<double>(0.1f + 0.2f));
+    EXPECT_EQ(evaluated.Cast()->FloatValue, static_cast<double>(0.1f + 0.2f));
 }
 
 // The estimates of a query read the same constants for every plan the join
-// order search considers; the query's folder folds each of them once.
-TEST(ConstFold, FoldsEachNumberOnce) {
-    NQdb::TConstFolder folder(NQdb::TestTypes(), NQdb::TestAnnotation());
-    auto first = folder.FoldNumber(Parse("(+ 1212 11)"));
+// order search considers; the query's evaluator evaluates each of them once.
+TEST(ConstEval, EvaluatesEachNumberOnce) {
+    NQdb::TConstEvaluator evaluator(NQdb::TestTypes(), NQdb::TestAnnotation());
+    auto first = evaluator.Evaluate(Parse("(+ 1212 11)"));
     ASSERT_TRUE(first);
     EXPECT_EQ(first->IntValue, 1223);
-    EXPECT_EQ(folder.FoldNumber(Parse("(+ 1212 11)")), first);
-    EXPECT_EQ(folder.FoldNumber(Parse("(+ a 1)")), nullptr);
+    EXPECT_EQ(evaluator.Evaluate(Parse("(+ 1212 11)")), first);
+    EXPECT_EQ(evaluator.Evaluate(Parse("(+ a 1)")), nullptr);
 }
 
-TEST(ConstFold, LeavesOpenExpressionUntouched) {
+TEST(ConstEval, LeavesOpenExpressionUntouched) {
     auto expr = Parse("(+ a 1)"); // free variable `a` -> not closed, left as-is
-    auto folded = Fold(expr);
-    EXPECT_EQ(folded, expr);
-    EXPECT_TRUE(TMaybeNode<TBinaryExpr>(folded));
+    auto evaluated = Evaluate(expr);
+    EXPECT_EQ(evaluated, expr);
+    EXPECT_TRUE(TMaybeNode<TBinaryExpr>(evaluated));
 }
 
 int main(int argc, char** argv) {

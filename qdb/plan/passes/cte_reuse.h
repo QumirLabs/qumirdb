@@ -39,7 +39,7 @@ void PushConsumerPredicatesIntoDefinitions(
     NQumir::NAst::TTypeFactory& types,
     TOperatorPtr& main,
     const NKernel::TAnnotationContext& context,
-    TConstFolder& folder);
+    TConstEvaluator& evaluator);
 
 // Cost-based: a definition referenced once is inlined; a shared one is
 // materialized unless re-running it per reference is cheaper. With

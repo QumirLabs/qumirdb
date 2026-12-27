@@ -13,7 +13,7 @@
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/union.h>
 #include <qdb/plan/ops/window.h>
-#include <qdb/plan/passes/const_fold.h>
+#include <qdb/plan/passes/const_eval.h>
 #include <qdb/plan/passes/equijoin.h>
 #include <qdb/plan/passes/join_order.h>
 #include <qdb/plan/passes/qualify_columns.h>
@@ -68,8 +68,8 @@ TOperatorPtr BuildAnnotated(const std::string& sexp, const std::map<std::string,
 }
 
 TOperatorPtr Optimize(const std::string& sexp, const std::map<std::string, ITable*>& tables) {
-    TConstFolder folder(TestTypes(), TestAnnotation());
-    return ExtractEquiJoins(BuildAnnotated(sexp, tables), folder);
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
+    return ExtractEquiJoins(BuildAnnotated(sexp, tables), evaluator);
 }
 
 void CollectKeys(const TOperatorPtr& op, std::vector<std::pair<std::string, std::string>>& out) {
@@ -207,8 +207,8 @@ TEST(EquiJoin, ExtractsKeysThroughLimitAndSort) {
 
     QualifyColumns(TestTypes(), root);
     AnnotateTypes(TestTypes(), root, TestAnnotation());
-    TConstFolder folder(TestTypes(), TestAnnotation());
-    root = ExtractEquiJoins(root, folder);
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
+    root = ExtractEquiJoins(root, evaluator);
 
     EXPECT_EQ(Keys(root), (TKeys{{"a.aid", "b.bid"}}));
 }
@@ -241,8 +241,8 @@ TEST(JoinOrder, ReordersThroughLimitAndSort) {
 
     QualifyColumns(TestTypes(), root);
     AnnotateTypes(TestTypes(), root, TestAnnotation());
-    TConstFolder folder(TestTypes(), TestAnnotation());
-    root = ReorderJoins(TestTypes(), root, folder);
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
+    root = ReorderJoins(TestTypes(), root, evaluator);
 
     auto limit = AsLimit(root);
     ASSERT_NE(limit, nullptr);
@@ -270,12 +270,12 @@ TEST(PushDown, SingleTableToLeafEqualityStaysAbove) {
     NQdb::TMockSource b({"bid", "bval"});
     std::map<std::string, ITable*> tables = {{"A", &a}, {"B", &b}};
 
-    TConstFolder folder(TestTypes(), TestAnnotation());
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
     auto root = PushDownPredicates(BuildAnnotated(
         "(rel filter"
         "  (rel join (rel source \"A\" \"a\") (rel source \"B\" \"b\") () (inner))"
         "  (&& (== aid bid) (< aval 5)))",
-        tables), folder);
+        tables), evaluator);
 
     // equality stays materialized above the join (edge source for ReorderJoins)
     auto topFilter = AsFilter(root);
@@ -302,12 +302,12 @@ TEST(PushDown, PartitionPredicateThroughWindow) {
     NQdb::TMockSource t({"a", "b"});
     std::map<std::string, ITable*> tables = {{"T", &t}};
 
-    TConstFolder folder(TestTypes(), TestAnnotation());
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
     auto root = PushDownPredicates(BuildAnnotated(
         "(rel filter"
         "  (rel window (rel source \"T\" \"t\") (partition a) (fn w_0 rank))"
         "  (&& (== a 5) (== w_0 1)))",
-        tables), folder);
+        tables), evaluator);
 
     auto topFilter = AsFilter(root);
     ASSERT_NE(topFilter, nullptr);
@@ -344,12 +344,12 @@ TEST(PushDown, ProjectRewritesAndPushesPredicate) {
     NQdb::TMockSource a({"aid"});
     std::map<std::string, ITable*> tables = {{"A", &a}};
 
-    TConstFolder folder(TestTypes(), TestAnnotation());
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
     auto root = PushDownPredicates(BuildAnnotated(
         "(rel filter"
         "  (rel project (rel source \"A\" \"a\") (x aid))"
         "  (< x 5))",
-        tables), folder);
+        tables), evaluator);
 
     ASSERT_EQ(AsFilter(root), nullptr);
     auto project = dynamic_cast<const TProjectOperator*>(root.Get());
@@ -372,14 +372,14 @@ TEST(PushDown, UnionAllPrunesConstantBranch) {
     NQdb::TMockSource b({"bid"});
     std::map<std::string, ITable*> tables = {{"A", &a}, {"B", &b}};
 
-    TConstFolder folder(TestTypes(), TestAnnotation());
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
     auto root = PushDownPredicates(BuildAnnotated(
         "(rel filter"
         "  (rel union-all"
         "    (rel project (rel source \"A\" \"a\") (tag 1))"
         "    (rel project (rel source \"B\" \"b\") (tag 2)))"
         "  (== tag 1))",
-        tables), folder);
+        tables), evaluator);
 
     // Only the first branch matches tag==1; the union collapses to it, with no
     // residual filter and no union node left.
@@ -397,7 +397,7 @@ TEST(PushDown, UnionAllShrinksToMultipleSurvivingBranches) {
     NQdb::TMockSource c({"cid"});
     std::map<std::string, ITable*> tables = {{"A", &a}, {"B", &b}, {"C", &c}};
 
-    TConstFolder folder(TestTypes(), TestAnnotation());
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
     auto root = PushDownPredicates(BuildAnnotated(
         "(rel filter"
         "  (rel union-all"
@@ -405,7 +405,7 @@ TEST(PushDown, UnionAllShrinksToMultipleSurvivingBranches) {
         "    (rel project (rel source \"B\" \"b\") (tag 2))"
         "    (rel project (rel source \"C\" \"c\") (tag 1)))"
         "  (== tag 1))",
-        tables), folder);
+        tables), evaluator);
 
     auto unionAll = TMaybeOp<TUnionAllOperator>(root);
     ASSERT_TRUE(unionAll);
@@ -428,14 +428,14 @@ TEST(PushDown, UnionAllPrunesAllBranchesToEmpty) {
     NQdb::TMockSource b({"bid"});
     std::map<std::string, ITable*> tables = {{"A", &a}, {"B", &b}};
 
-    TConstFolder folder(TestTypes(), TestAnnotation());
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
     auto root = PushDownPredicates(BuildAnnotated(
         "(rel filter"
         "  (rel union-all"
         "    (rel project (rel source \"A\" \"a\") (tag 1))"
         "    (rel project (rel source \"B\" \"b\") (tag 2)))"
         "  (== tag 3))",
-        tables), folder);
+        tables), evaluator);
 
     auto limit = AsLimit(root);
     ASSERT_NE(limit, nullptr);

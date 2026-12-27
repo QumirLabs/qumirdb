@@ -7,7 +7,7 @@
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/stats.h>
 #include <qdb/plan/passes/cbo/dpccp.h>
-#include <qdb/plan/passes/const_fold.h>
+#include <qdb/plan/passes/const_eval.h>
 #include <qdb/plan/passes/estimate_stats.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/build.h>
@@ -117,7 +117,7 @@ struct TModel {
     std::vector<TResidual> Residuals;
     // A join tree of each connected set, carrying the set's statistics.
     mutable std::map<TSubset, TOperatorPtr> Sets;
-    mutable TConstFolder Folder{TestTypes(), TestAnnotation()};
+    mutable TConstEvaluator Evaluator{TestTypes(), TestAnnotation()};
 
     TModel(
         const std::vector<TOperatorPtr>& leaves,
@@ -251,7 +251,7 @@ struct TModel {
             }
             auto join = NQumir::MakeIntrusive<TJoinOperator>(TestTypes(),
                 Set(s1), Set(s2), std::move(keys), EJoinType::Inner, CrossingResidual(s1, s2));
-            join->Stats_ = NQdb::EstimateJoinStats(join, Folder);
+            join->Stats_ = NQdb::EstimateJoinStats(join, Evaluator);
             if (!largest || join->Stats_->RowCount > largest->Stats_->RowCount) {
                 largest = join;
             }
@@ -354,8 +354,8 @@ void ExpectOptimal(
     const std::vector<NCbo::TJoinEdge>& edges,
     const std::vector<NQumir::NAst::TExprPtr>& residuals = {})
 {
-    TConstFolder folder(TestTypes(), TestAnnotation());
-    auto tree = NCbo::DpccpJoinOrder(TestTypes(), fx.Leaves, edges, residuals, folder);
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
+    auto tree = NCbo::DpccpJoinOrder(TestTypes(), fx.Leaves, edges, residuals, evaluator);
     ASSERT_NE(tree, nullptr);
 
     TModel model(fx.Leaves, edges, residuals);
@@ -389,9 +389,9 @@ TEST(Cbo, JoinsSmallInputsThroughAnImpliedEquality) {
     fx.Add({100, {{"a_id", 100}}});
     const auto fact = fx.Add({1'000'000, {{"b_id", 100'000}}});
     fx.Add({50, {{"c_id", 50}}});
-    TConstFolder folder(TestTypes(), TestAnnotation());
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
     const auto plan = NCbo::DpccpJoinOrder(TestTypes(), fx.Leaves,
-        {{"a_id", "b_id"}, {"b_id", "c_id"}}, {}, folder);
+        {{"a_id", "b_id"}, {"b_id", "c_id"}}, {}, evaluator);
     const auto join = TMaybeOp<TJoinOperator>(plan);
     ASSERT_TRUE(join);
     EXPECT_TRUE(join.Cast()->Left() == fact || join.Cast()->Right() == fact)
@@ -403,10 +403,10 @@ TEST(Cbo, ImpliedConnectivityStaysUnderTheBudget) {
     fx.Add({100, {{"a_id", 100}}});
     fx.Add({1'000'000, {{"b_id", 100'000}}});
     fx.Add({50, {{"c_id", 50}}});
-    TConstFolder folder(TestTypes(), TestAnnotation());
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
     NCbo::TDpccpStats stats;
     ASSERT_NE(NCbo::DpccpJoinOrder(TestTypes(), fx.Leaves,
-        {{"a_id", "b_id"}, {"b_id", "c_id"}}, {}, folder, &stats), nullptr);
+        {{"a_id", "b_id"}, {"b_id", "c_id"}}, {}, evaluator, &stats), nullptr);
     EXPECT_FALSE(stats.FellBack);
     EXPECT_GT(stats.CsgCmpPairs, 0u);
     EXPECT_LE(stats.CsgCmpPairs, NCbo::CsgCmpPairBudget);
@@ -426,9 +426,9 @@ TEST(Cbo, FallsBackToWrittenEdgesPastTheBudget) {
             edges.push_back({"j" + prev, "j" + id});
         }
     }
-    TConstFolder folder(TestTypes(), TestAnnotation());
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
     NCbo::TDpccpStats stats;
-    const auto tree = NCbo::DpccpJoinOrder(TestTypes(), fx.Leaves, edges, {}, folder, &stats);
+    const auto tree = NCbo::DpccpJoinOrder(TestTypes(), fx.Leaves, edges, {}, evaluator, &stats);
     EXPECT_TRUE(stats.FellBack);
     EXPECT_EQ(stats.CsgCmpPairs, NCbo::CsgCmpPairBudget + 1);
     ASSERT_NE(tree, nullptr);
@@ -478,9 +478,9 @@ TEST(Cbo, ResidualScalesTheJoinItCompletes) {
         NQumir::TLocation{}, NQumir::NAst::TOperator("!="),
         NQumir::MakeIntrusive<NQumir::NAst::TIdentExpr>(NQumir::TLocation{}, "a_x"),
         NQumir::MakeIntrusive<NQumir::NAst::TIdentExpr>(NQumir::TLocation{}, "c_y"));
-    TConstFolder folder(TestTypes(), TestAnnotation());
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
     auto tree = NCbo::DpccpJoinOrder(TestTypes(),
-        fx.Leaves, {{"a_b", "b_id"}, {"b_c", "c_id"}}, {residual}, folder);
+        fx.Leaves, {{"a_b", "b_id"}, {"b_c", "c_id"}}, {residual}, evaluator);
     ASSERT_TRUE(tree && tree->Stats_);
     // 1000 rows find their b and their c; a_x != c_y keeps half of them.
     EXPECT_EQ(tree->Stats_->RowCount, 500u);
@@ -488,7 +488,7 @@ TEST(Cbo, ResidualScalesTheJoinItCompletes) {
     TFixture pair;
     pair.Add({1000, {{"a_x", 2}}});
     pair.Add({10, {{"c_y", 2}}});
-    EXPECT_EQ(NCbo::DpccpJoinOrder(TestTypes(), pair.Leaves, {}, {residual}, folder), nullptr);
+    EXPECT_EQ(NCbo::DpccpJoinOrder(TestTypes(), pair.Leaves, {}, {residual}, evaluator), nullptr);
 }
 
 TEST(Cbo, DisconnectedReturnsNull) {
@@ -496,15 +496,15 @@ TEST(Cbo, DisconnectedReturnsNull) {
     fx.Add({100, {{"a_id", 100}}});
     fx.Add({100, {{"b_id", 100}}}); // isolated
     fx.Add({100, {{"c_a", 100}}});
-    TConstFolder folder(TestTypes(), TestAnnotation());
-    EXPECT_EQ(NCbo::DpccpJoinOrder(TestTypes(), fx.Leaves, {{"a_id", "c_a"}}, {}, folder), nullptr);
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
+    EXPECT_EQ(NCbo::DpccpJoinOrder(TestTypes(), fx.Leaves, {{"a_id", "c_a"}}, {}, evaluator), nullptr);
 }
 
 TEST(Cbo, SingleLeafReturnsLeaf) {
     TFixture fx;
     auto leaf = fx.Add({100, {{"a_id", 100}}});
-    TConstFolder folder(TestTypes(), TestAnnotation());
-    EXPECT_EQ(NCbo::DpccpJoinOrder(TestTypes(), fx.Leaves, {}, {}, folder), leaf);
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
+    EXPECT_EQ(NCbo::DpccpJoinOrder(TestTypes(), fx.Leaves, {}, {}, evaluator), leaf);
 }
 
 TEST(Cbo, FallbackAboveMaxRelations) {
@@ -512,8 +512,8 @@ TEST(Cbo, FallbackAboveMaxRelations) {
     for (size_t i = 0; i < NCbo::MaxRelations + 1; ++i) {
         fx.Add({100, {{"c" + std::to_string(i), 100}}});
     }
-    TConstFolder folder(TestTypes(), TestAnnotation());
-    EXPECT_EQ(NCbo::DpccpJoinOrder(TestTypes(), fx.Leaves, {}, {}, folder), nullptr);
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
+    EXPECT_EQ(NCbo::DpccpJoinOrder(TestTypes(), fx.Leaves, {}, {}, evaluator), nullptr);
 }
 
 // Random connected graphs (spanning tree + extra edges) must all be optimal.
@@ -600,16 +600,16 @@ TEST(Cbo, CompositeKeyThroughAnEquatedColumn) {
         {"s_suppkey", "l_suppkey"}, {"ps_suppkey", "l_suppkey"}, {"ps_partkey", "l_partkey"}};
     ExpectOptimal(fx, edges);
 
-    TConstFolder folder(TestTypes(), TestAnnotation());
+    TConstEvaluator evaluator(TestTypes(), TestAnnotation());
     auto lineitemSupplier = NQumir::MakeIntrusive<TJoinOperator>(TestTypes(),
         fx.Leaves[0], fx.Leaves[1], std::vector<TJoinKey>{{"l_suppkey", "s_suppkey"}},
         EJoinType::Inner, nullptr);
-    lineitemSupplier->Stats_ = EstimateJoinStats(lineitemSupplier, folder);
+    lineitemSupplier->Stats_ = EstimateJoinStats(lineitemSupplier, evaluator);
     // Every lineitem row has its partsupp row: the composite key keeps the
     // larger input, whichever supplier key column is the key.
     for (const auto* suppkey : {"l_suppkey", "s_suppkey"}) {
         const std::vector<TJoinKey> keys{{suppkey, "ps_suppkey"}, {"l_partkey", "ps_partkey"}};
-        EXPECT_EQ(EstimateInnerJoinRows(lineitemSupplier, fx.Leaves[2], keys, nullptr, folder), 60000u)
+        EXPECT_EQ(EstimateInnerJoinRows(lineitemSupplier, fx.Leaves[2], keys, nullptr, evaluator), 60000u)
             << suppkey;
     }
 }

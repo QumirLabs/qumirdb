@@ -6,7 +6,7 @@
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/passes/column_pruning.h>
-#include <qdb/plan/passes/const_fold.h>
+#include <qdb/plan/passes/const_eval.h>
 #include <qdb/plan/passes/equijoin.h>
 #include <qdb/plan/passes/qualify_columns.h>
 #include <qdb/plan/passes/typing.h>
@@ -110,8 +110,8 @@ TOperatorPtr PlanSql(
         AssignSourceAliases(TestTypes(), root);
         QualifyColumns(TestTypes(), root);
         AnnotateTypes(TestTypes(), root, TestAnnotation());
-        TConstFolder folder(TestTypes(), TestAnnotation());
-        root = ExtractEquiJoins(root, folder);
+        TConstEvaluator evaluator(TestTypes(), TestAnnotation());
+        root = ExtractEquiJoins(root, evaluator);
         AnnotateTypes(TestTypes(), root, TestAnnotation());
         ApplyColumnPruning(TestTypes(), root);
     }

@@ -54,14 +54,14 @@ public:
         const std::vector<TOperatorPtr>& leaves,
         const std::vector<TJoinEdge>& edges,
         const std::vector<NQumir::NAst::TExprPtr>& residuals,
-        TConstFolder& folder,
+        TConstEvaluator& evaluator,
         bool impliedEdges,
         size_t pairBudget)
         : Types_(types)
         , Leaves_(leaves)
         , N_(leaves.size())
         , Neighbors_(leaves.size(), 0)
-        , Folder_(folder)
+        , Evaluator_(evaluator)
         , PairBudget_(pairBudget)
     {
         BuildGraph(edges, residuals, impliedEdges);
@@ -103,7 +103,7 @@ public:
             // Only the rows of each split were estimated; the statistics of
             // the set are those of the largest split.
             auto largestJoin = Join(largest, s ^ largest, dp);
-            auto stats = EstimateJoinStats(largestJoin, Folder_, &EstimatedColumns_);
+            auto stats = EstimateJoinStats(largestJoin, Evaluator_, &EstimatedColumns_);
             const double jc = static_cast<double>(stats->RowCount);
             TSubset best = 0;
             double bestCost = 0.0;
@@ -249,7 +249,7 @@ private:
                 dp[s2].Tree,
                 CrossingKeys(s1, s2),
                 CrossingResidual(s1, s2),
-                Folder_);
+                Evaluator_);
             if (!largest || rows > largestRows) {
                 largest = s1;
                 largestRows = rows;
@@ -359,7 +359,7 @@ private:
     // The columns whose statistics the estimates of joins read: those of the
     // classes and of the residuals. A subset's statistics keep only them.
     std::unordered_set<std::string> EstimatedColumns_;
-    TConstFolder& Folder_;
+    TConstEvaluator& Evaluator_;
     size_t PairBudget_;
     size_t CsgCmpPairs_ = 0;
     bool OverBudget_ = false;
@@ -372,7 +372,7 @@ TOperatorPtr DpccpJoinOrder(
     const std::vector<TOperatorPtr>& leaves,
     const std::vector<TJoinEdge>& edges,
     const std::vector<NQumir::NAst::TExprPtr>& residuals,
-    TConstFolder& folder,
+    TConstEvaluator& evaluator,
     TDpccpStats* stats)
 {
     if (leaves.empty()) {
@@ -384,7 +384,7 @@ TOperatorPtr DpccpJoinOrder(
     if (leaves.size() > MaxRelations) {
         return nullptr;
     }
-    TDpccp implied(types, leaves, edges, residuals, folder, true, CsgCmpPairBudget);
+    TDpccp implied(types, leaves, edges, residuals, evaluator, true, CsgCmpPairBudget);
     auto tree = implied.Solve();
     if (stats) {
         *stats = {.CsgCmpPairs = implied.CsgCmpPairs(), .FellBack = implied.OverBudget()};
@@ -392,7 +392,7 @@ TOperatorPtr DpccpJoinOrder(
     if (!implied.OverBudget()) {
         return tree;
     }
-    return TDpccp(types, leaves, edges, residuals, folder, false, std::numeric_limits<size_t>::max()).Solve();
+    return TDpccp(types, leaves, edges, residuals, evaluator, false, std::numeric_limits<size_t>::max()).Solve();
 }
 
 } // namespace NCbo

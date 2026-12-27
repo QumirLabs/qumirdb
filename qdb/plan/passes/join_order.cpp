@@ -43,7 +43,7 @@ struct TOwnedEdge {
 struct TContext {
     bool EnableCbo = true;
     TJoinReorderDiagnostics* Diagnostics = nullptr;
-    TConstFolder& Folder;
+    TConstEvaluator& Evaluator;
 };
 
 void CollectJoinPredicates(const TExprPtr& predicate, TJoinPredicates& out) {
@@ -321,7 +321,7 @@ TOperatorPtr BuildChain(
         TOperatorPtr tree = compLeaves[c].size() == 1
             ? compLeaves[c].front()
             : NCbo::DpccpJoinOrder(
-                types, compLeaves[c], compEdges[c], predicates.Residuals, ctx.Folder, &stats);
+                types, compLeaves[c], compEdges[c], predicates.Residuals, ctx.Evaluator, &stats);
         csgCmpPairs += stats.CsgCmpPairs;
         fellBack = fellBack || stats.FellBack;
         if (!tree) {
@@ -486,13 +486,13 @@ bool IsRankable(const TJoinOperator& join) {
 // (s - 1) / c for the share s of `base` rows that `join` keeps and its cost c per
 // row it reads in EstimateJoinCost, both taken against `base`, which has rows.
 double StackRank(
-    NQumir::NAst::TTypeFactory& types, TConstFolder& folder, const TOperatorPtr& base, const TJoinOperator& join)
+    NQumir::NAst::TTypeFactory& types, TConstEvaluator& evaluator, const TOperatorPtr& base, const TJoinOperator& join)
 {
     auto alone = NQumir::MakeIntrusive<TJoinOperator>(
         types, base, join.Right(), join.Keys(), join.JoinType(), join.Filter());
     alone->MutableDerivedSideFilters() = join.DerivedSideFilters();
     const std::unordered_set<std::string> noColumns;
-    const auto stats = EstimateJoinStats(alone, folder, &noColumns);
+    const auto stats = EstimateJoinStats(alone, evaluator, &noColumns);
     const double share = static_cast<double>(stats->RowCount) / static_cast<double>(base->Stats_->RowCount);
     const double rowCost = JoinCostPerLeftRow(
         share, EstimateTypeWidth(alone->OutputColumns()), JoinKeyWidth(base, join.Right(), join.Keys()));
@@ -503,13 +503,13 @@ double StackRank(
 // for independent shares, ascending rank minimizes their EstimateJoinCost (Ibaraki, Kameda 1984,
 // doi:10.1145/1270.1498; Hellerstein, Stonebraker 1993, doi:10.1145/170035.170078). Ties keep the WHERE order.
 // TODO(#1111): this local order goes away when the CBO enumerates semi and anti joins.
-TOperatorPtr OrderStackedSemis(NQumir::NAst::TTypeFactory& types, TConstFolder& folder, const TOperatorPtr& top)
+TOperatorPtr OrderStackedSemis(NQumir::NAst::TTypeFactory& types, TConstEvaluator& evaluator, const TOperatorPtr& top)
 {
     const auto* first = AsSemiOrAnti(top);
     if (!first || !AsSemiOrAnti(first->Left())) {
         return top;
     }
-    EstimateStats(top, folder);
+    EstimateStats(top, evaluator);
     // A join the model cannot rank ends the stack: the joins above it are ordered
     // over it, and PushDown orders the ones below it when it reaches them.
     std::vector<const TJoinOperator*> chain;
@@ -524,7 +524,7 @@ TOperatorPtr OrderStackedSemis(NQumir::NAst::TTypeFactory& types, TConstFolder& 
     // Bottom first, as they apply.
     std::vector<std::pair<double, const TJoinOperator*>> order;
     for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-        order.emplace_back(StackRank(types, folder, base, **it), *it);
+        order.emplace_back(StackRank(types, evaluator, base, **it), *it);
     }
     std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
         return a.first < b.first;
@@ -545,7 +545,7 @@ TOperatorPtr OrderStackedSemis(NQumir::NAst::TTypeFactory& types, TConstFolder& 
     return result;
 }
 
-TOperatorPtr PushDown(NQumir::NAst::TTypeFactory& types, TConstFolder& folder, TOperatorPtr node) {
+TOperatorPtr PushDown(NQumir::NAst::TTypeFactory& types, TConstEvaluator& evaluator, TOperatorPtr node) {
     if (!node) {
         return node;
     }
@@ -556,18 +556,18 @@ TOperatorPtr PushDown(NQumir::NAst::TTypeFactory& types, TConstFolder& folder, T
         // current; both preserve output column names, so recursing into the
         // restructured result stays valid before the pipeline re-annotates.
         if (type == EJoinType::LeftSemi || type == EJoinType::LeftAnti) {
-            auto ordered = OrderStackedSemis(types, folder, j);
+            auto ordered = OrderStackedSemis(types, evaluator, j);
             if (ordered.Get() != j.Get()) {
-                return PushDown(types, folder, std::move(ordered));
+                return PushDown(types, evaluator, std::move(ordered));
             }
             auto sunk = SinkSemi(types, j);
             if (sunk.Get() != j.Get()) {
-                return PushDown(types, folder, std::move(sunk));
+                return PushDown(types, evaluator, std::move(sunk));
             }
         }
     }
     for (auto& input : node->MutableInputs()) {
-        input = PushDown(types, folder, input);
+        input = PushDown(types, evaluator, input);
     }
     return node;
 }
@@ -577,7 +577,7 @@ TOperatorPtr PushDown(NQumir::NAst::TTypeFactory& types, TConstFolder& folder, T
 TOperatorPtr ReorderJoins(
     NQumir::NAst::TTypeFactory& types,
     TOperatorPtr root,
-    TConstFolder& folder,
+    TConstEvaluator& evaluator,
     bool enableCbo,
     TJoinReorderDiagnostics* diagnostics)
 {
@@ -588,13 +588,13 @@ TOperatorPtr ReorderJoins(
     TContext ctx{
         .EnableCbo = enableCbo,
         .Diagnostics = diagnostics,
-        .Folder = folder,
+        .Evaluator = evaluator,
     };
     return Reorder(types, std::move(root), {}, ctx);
 }
 
-TOperatorPtr PushDownSemiJoins(NQumir::NAst::TTypeFactory& types, TOperatorPtr root, TConstFolder& folder) {
-    return PushDown(types, folder, std::move(root));
+TOperatorPtr PushDownSemiJoins(NQumir::NAst::TTypeFactory& types, TOperatorPtr root, TConstEvaluator& evaluator) {
+    return PushDown(types, evaluator, std::move(root));
 }
 
 } // namespace NQdb
