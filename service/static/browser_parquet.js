@@ -151,11 +151,12 @@ function parquetConvertedType(type) {
 
 // The type of a field with a value per row, else the name of a type the engine lacks: as in native
 // qdb, the column is listed and a query that reads it is refused.
-function fieldType(field, children) {
+function fieldType(field) {
   if (field.repetition_type === 'REPEATED') {
     return 'LIST';
   }
-  if (children > 0) {
+  // Only a leaf has a physical type; a group may have no children.
+  if (!field.type) {
     return field.logical_type?.type ?? field.converted_type ?? 'STRUCT';
   }
   const type = parquetType(field);
@@ -173,8 +174,8 @@ export function schemaFields(metadata) {
   let nested = 0;
   for (const field of schema.slice(1)) {
     const children = field.num_children ?? field.numChildren ?? 0;
-    if (nested === 0 && field.name) {
-      fields.push({ name: field.name, type: fieldType(field, children) });
+    if (nested === 0) {
+      fields.push({ name: field.name, type: fieldType(field) });
     }
     nested = Math.max(nested - 1, 0) + children;
   }
