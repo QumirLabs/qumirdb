@@ -1,0 +1,7 @@
+project (groups) (rows≈1 cost≈536)
+└─ aggregate aggs=[count_0=count] (rows≈1 cost≈528)
+   └─ project (q.id) (rows≈10 cost≈448)
+      └─ aggregate keys=[id] (rows≈10 cost≈408)
+         └─ project (id) (rows≈10 cost≈368)
+            └─ filter (|| (< |t.id| 10) (> |t.id| 1000)) (rows≈10 cost≈328)
+               └─ source t AS t row-groups (|| (< |t.id| 10) (> |t.id| 1000)) (rows≈41 cost≈164)

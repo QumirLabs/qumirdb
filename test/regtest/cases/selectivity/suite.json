@@ -63,6 +63,7 @@
     "group_union_all.sql": {"order": "ordered"},
     "group_rollup.sql": {"order": "ordered"},
     "group_repeated_condition.sql": {"order": "ordered"},
+    "group_empty_disjunct.sql": {"order": "ordered"},
     "group_equated_expression.sql": {"order": "ordered"},
     "group_skewed_range.sql": {"order": "ordered"},
     "group_repeated_range.sql": {"order": "ordered"},

@@ -328,7 +328,7 @@ public:
             }
         }
         return MaybeIntegerType(ColumnType(column))
-            ? std::min(values, last - first + 1.0)
+            ? std::min(values, std::max(0.0, last - first + 1.0))
             : values;
     }
 
