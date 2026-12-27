@@ -275,8 +275,8 @@ their group. The browser runtime uses the swiss table only.
 
 A task starts as a swiss table and moves to rows once it is large enough for
 rows to pay. An estimate never starts a task in rows, because an estimate that is
-too high would leave a small table in a layout that costs up to twice as much per
-row while it fits in the cache.
+too high would leave a small table in a layout that costs more per row while it
+fits in the cache.
 
 - Rows are faster from some table size on, and that size falls faster than the
   number of state words per group grows. The bound G is the number of groups at
@@ -412,8 +412,7 @@ that falls below `[aggregate] partial_min_reduction_factor`, the same 8x the
 plan asks of an estimate, hashing does not pay for itself: the exchange moves
 the group anyway and the final table hashes it again, and with string keys the
 partial insert and its emission copy every new key twice more, so a group has to
-absorb several rows to pay for them (ClickBench q17 loses a third of its time
-to a partial phase that reduces 4x per lane). The lane then emits its table and
+absorb several rows to pay for them. The lane then emits its table and
 hands the remaining batches through as single-row partial states, which a
 generated projection produces: the keys as they are, `1` for `count(*)`, `1` or
 `0` by `qdb_is_null` for `count(x)`, and

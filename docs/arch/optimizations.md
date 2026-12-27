@@ -1006,8 +1006,8 @@ per 7 shared bytes instead of a comparison sort of all the rows that share them.
   Qumir VM, as the kernels compute: an expression over Qumir's own types, such
   as integer arithmetic on a date literal already folded to a number, is
   compiled alone, while one that uses a qdb type, function or operator is
-  compiled with the qumirdb module, whose composition costs most of a
-  compilation (about 13 ms against 0.05 ms). The planner creates one evaluator
+  compiled with the whole qumirdb module, whose composition costs far more than
+  a small expression. The planner creates one evaluator
   per query and passes it to these passes; the evaluator owns the VM frontends
   it compiles in and evaluates each constant once.
 - `AssignSourceAliases`, `QualifyColumns`, `AnnotateTypes`,
