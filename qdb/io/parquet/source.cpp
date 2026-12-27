@@ -326,8 +326,7 @@ struct TParquetFileData {
     std::shared_ptr<arrow::Schema> FileSchema;
     std::vector<std::string> FileNames;
     // Per field: the leaf column TParquetColumnScan reads, else -1: the column comes without values.
-    // The footer describes leaves. After a nested field their numbers differ from those of the
-    // fields, and a leaf inside it may have the name of another field.
+    // The footer is by leaf: a nested field shifts the numbers, and its leaf may have a field's name.
     std::vector<int> ColumnScanColumns;
     std::vector<NScheduler::TScanRowGroup> RowGroups;
     std::vector<std::vector<TRowGroupColumnRange>> RowGroupRanges;

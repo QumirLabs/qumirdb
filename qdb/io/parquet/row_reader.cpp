@@ -524,8 +524,12 @@ struct TParquetRowReader::TImpl {
             const parquet::arrow::SchemaField*> fieldsByName;
         fieldsByName.reserve(manifest.schema_fields.size());
         for (const auto& field : manifest.schema_fields) {
-            // A repeated name is ambiguous in SQL, so no query asks for it.
-            fieldsByName.emplace(field.field->name(), &field);
+            const auto [entry, inserted] =
+                fieldsByName.emplace(field.field->name(), &field);
+            if (!inserted) {
+                // The name does not tell which of its columns SELECT * wants.
+                entry->second = nullptr;
+            }
         }
 
         Columns.reserve(columnNames.size());
@@ -542,6 +546,11 @@ struct TParquetRowReader::TImpl {
                     columnName + "'");
             }
             const auto* schemaField = found->second;
+            if (!schemaField) {
+                throw NQumir::TError(
+                    "parquet row reader cannot read the repeated column '" +
+                    columnName + "'");
+            }
             if (!schemaField->is_leaf()) {
                 throw NQumir::TError(
                     "parquet row reader cannot read the nested column '" +
