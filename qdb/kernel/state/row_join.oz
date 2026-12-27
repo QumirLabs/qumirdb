@@ -12,10 +12,11 @@
   ;;
   ;; Its slots are the query's entry points: Init makes an empty arena; Append adds
   ;; the build rows with a valid key to it, AppendNullKeys those with a NULL key to
-  ;; the arena no table indexes; Build makes the table; Probe looks a batch up and
-  ;; appends its pairs; EmitByMark appends the rows of an arena that the marks
-  ;; select; Materialize gathers the output rows of the pairs; Measure sizes a
-  ;; batch. EmitByMark is null unless the join emits by mark, AppendNullKeys unless
+  ;; the arena no table indexes; Build makes the table; Probe looks up the rows
+  ;; [first, end) of a batch and appends their pairs; EmitByMark appends the rows of
+  ;; an arena that the marks select; Materialize gathers the output rows of the
+  ;; pairs; Measure sizes a batch.
+  ;; EmitByMark is null unless the join emits by mark, AppendNullKeys unless
   ;; it is an ANTI join that does. The appends copy the strings of the rows to the
   ;; owned arena, so every build batch is given back once it is appended.
   ;;
