@@ -29,10 +29,11 @@ NUtils::TConfigSchema& AddDedupKeys(NUtils::TConfigSchema& schema)
 {
     return schema
         .String("dedup_key", "",
-            "the column whose repeated values are dropped: a row whose key its partition kept within "
-            "dedup_ttl is a duplicate; only with dedup_ttl")
+            "the column whose repeated values are dropped: a row is a duplicate when its partition kept a "
+            "row of its key at a time at or above its own less dedup_ttl; only with dedup_ttl")
         .Int("dedup_ttl", 1,
-            "how long a partition keeps a key, in the units of the time column, as lateness; only with dedup_key",
+            "how far in event time a repeat of a key is dropped, in the units of the time column, as "
+            "lateness; only with dedup_key",
             1);
 }
 
@@ -85,21 +86,29 @@ void TPartitionWatermark::EvictKeys(uint64_t floor)
 {
     const uint64_t evicted = floor > DedupTtl_ ? floor - DedupTtl_ : 0;
     while (!Expiry_.empty() && Expiry_.top().first < evicted) {
-        Keys_.erase(Expiry_.top().second);
+        const auto [time, key] = Expiry_.top();
         Expiry_.pop();
+        if (const auto found = Keys_.find(key); found != Keys_.end() && found->second == time) {
+            Keys_.erase(found);
+        }
     }
 }
 
-bool TPartitionWatermark::KeepKey(TDedupKeys keys, size_t row, uint64_t timeKey)
+bool TPartitionWatermark::IsDuplicate(TDedupKeys keys, size_t row, uint64_t timeKey)
 {
     // The bytes of a narrower key fill the low addresses of the word: one key, one word.
     uint64_t key = 0;
     std::memcpy(&key, keys.Data + row * keys.Width, keys.Width);
-    if (!Keys_.insert(key).second) {
-        return false;
+    const auto [found, inserted] = Keys_.try_emplace(key, timeKey);
+    if (!inserted) {
+        // A kept time above the row's is a duplicate too; the kept time only goes up.
+        if (timeKey <= found->second || timeKey - found->second <= DedupTtl_) {
+            return true;
+        }
+        found->second = timeKey;
     }
     Expiry_.emplace(timeKey, key);
-    return true;
+    return false;
 }
 
 void TPartitionWatermark::Unselect(std::unique_ptr<uint8_t[]>& selection, size_t rows, size_t row)

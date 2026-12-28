@@ -1,4 +1,0 @@
-project (part, k, n, first_ts, last_ts)
-└─ aggregate keys=[$window_start, evicted.part, evicted.k] aggs=[count_0=count, min_0=min, max_0=max]
-   └─ hop
-      └─ source evicted AS evicted

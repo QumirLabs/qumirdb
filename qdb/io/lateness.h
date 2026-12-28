@@ -12,7 +12,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
-#include <unordered_set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -38,7 +38,7 @@ struct TLateness {
 };
 
 // The options `dedup_key` and `dedup_ttl` of a stream table: the column whose repeated values its
-// scan lanes drop, and how long a lane keeps a value, in the units of the time column, as B.
+// scan lanes drop, and how far in event time a repeat is dropped, in the units of the time column, as B.
 struct TDedup {
     std::string Key;
     uint64_t Ttl = 0;
@@ -107,8 +107,9 @@ struct TDedupKeys {
 // The event time of the scan lane of one partition, over the keys of its times. A row below the max
 // time of the earlier batches less B is late, as W, that value clamped at 0, may have closed its
 // windows; a row below the max of its own batch less B is not. With B = 0 and fail each row is checked
-// against the one before it, the order rule of #1254. With a dedup TTL it keeps the dedup key of each
-// row it keeps with its time, and drops a row whose key it keeps.
+// against the one before it, the order rule of #1254. With a dedup TTL a row that is not late is a
+// duplicate when the lane kept a row of its key at a time at or above its own less the TTL; a later
+// kept row counts too, as rows within B come out of order.
 class TPartitionWatermark {
 public:
     // A late row that fails the query: the key of its time and the key it is below.
@@ -123,17 +124,17 @@ public:
 
     // Checks the keys `time(row)` of a batch of `rows`, in order. Fail: throws `error(the first late
     // row)`. Drop: clears the byte of each late row in `selection`, made with every row selected at
-    // the first one, and counts the row. With a dedup TTL a row that is not late and whose key in
-    // `keys` it keeps is dropped and counted too; a late row keeps no key. Returns false when no row is
-    // kept: the source drops the batch whole.
+    // the first one, and counts the row. With a dedup TTL a duplicate by its key in `keys` is dropped
+    // and counted too; a late row is no duplicate and keeps no key. Returns false when no row is kept:
+    // the source drops the batch whole.
     template <class TTimeOf, class TErrorOf>
     bool Check(size_t rows, TTimeOf&& time, TDedupKeys keys, std::unique_ptr<uint8_t[]>& selection,
         TErrorOf&& error)
     {
         const bool strict = Lateness_.Bound == 0 && Lateness_.Late == ELateRows::Fail;
         const uint64_t floor = FloorKey();
-        // Once a batch, on the floor of the late rows: a row that is not late still finds each key
-        // kept within the TTL before its time.
+        // Frees memory only: a row that is not late has a time at or above the floor, so a key kept
+        // below the floor less the TTL is no duplicate of it.
         if (DedupTtl_ > 0) {
             EvictKeys(floor);
         }
@@ -144,7 +145,7 @@ public:
             const uint64_t bound = strict ? Max_ : floor;
             if (timeKey >= bound) {
                 Max_ = std::max(Max_, timeKey);
-                if (DedupTtl_ > 0 && !KeepKey(keys, row, timeKey)) {
+                if (DedupTtl_ > 0 && IsDuplicate(keys, row, timeKey)) {
                     Unselect(selection, rows, row);
                     ++duplicates;
                 }
@@ -172,10 +173,10 @@ public:
 private:
     // The max time read less B as a key, 0 before any row: a row of the next batch below it is late.
     uint64_t FloorKey() const;
-    // Forgets the keys kept at a time below `floor` less the TTL.
+    // Forgets the keys whose latest kept time is below `floor` less the TTL.
     void EvictKeys(uint64_t floor);
-    // Keeps the key of `row` with the key of its time unless it keeps that key already.
-    bool KeepKey(TDedupKeys keys, size_t row, uint64_t timeKey);
+    // Whether `row` at the time key `timeKey` is a duplicate; if not, its key is kept at that time.
+    bool IsDuplicate(TDedupKeys keys, size_t row, uint64_t timeKey);
     // Clears the byte of `row` in `selection`, made with all `rows` selected at the first one.
     static void Unselect(std::unique_ptr<uint8_t[]>& selection, size_t rows, size_t row);
 
@@ -185,8 +186,9 @@ private:
     uint64_t Max_ = 0;
     std::atomic<uint64_t> Late_ = 0;
     std::atomic<uint64_t> Duplicates_ = 0;
-    // The keys kept, and each one's time first in time order: the next to evict.
-    std::unordered_set<uint64_t> Keys_;
+    // The latest time key each key was kept at, and the (time, key) of every keep in time order; an
+    // entry whose time is not the key's latest is stale.
+    std::unordered_map<uint64_t, uint64_t> Keys_;
     std::priority_queue<std::pair<uint64_t, uint64_t>, std::vector<std::pair<uint64_t, uint64_t>>, std::greater<>>
         Expiry_;
 };

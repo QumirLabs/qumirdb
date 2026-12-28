@@ -674,28 +674,56 @@ TEST(KafkaSource, DropsTheRepeatsOfAKeyWithinTheTtl) {
     EXPECT_EQ(selected(rows), (std::vector<uint8_t>{1, 1, 0}));
     Release(&rows);
 
-    // W 1: 0 is late; 8, kept at 2, is not evicted below 1 - 5.
-    inbox->Push({{.Offset = 1, .Value = Pack({{0, 9, 1.0, 20000}, {4, 9, 1.0, 20000}, {9, 8, 1.0, 20000}})}});
+    // 0 is late, not a duplicate, and keeps no key; 7 is within 5 of 8 kept at 2, 8 past it.
+    inbox->Push({{.Offset = 1, .Value = Pack({{0, 9, 1.0, 20000}, {4, 9, 1.0, 20000}, {7, 8, 1.0, 20000},
+        {8, 8, 1.0, 20000}})}});
     ASSERT_TRUE(source->Next(rows));
     ASSERT_NE(rows.Selection, nullptr);
-    EXPECT_EQ(selected(rows), (std::vector<uint8_t>{0, 1, 0}));
+    EXPECT_EQ(selected(rows), (std::vector<uint8_t>{0, 1, 0, 1}));
     EXPECT_EQ(source->DroppedRows().Late, 1u);
     EXPECT_EQ(source->DroppedRows().Duplicate, 2u);
     Release(&rows);
 
-    // W 7 evicts 7, kept at 1, below 2; 8, kept at 2, stays.
-    inbox->Push({{.Offset = 2, .Value = Pack({{10, 8, 1.0, 20000}, {10, 7, 1.0, 20000}})}});
+    // 6 is exactly 5 after 7 kept at 1; 10 is past 9 kept at 4.
+    inbox->Push({{.Offset = 2, .Value = Pack({{6, 7, 1.0, 20000}, {10, 9, 1.0, 20000}})}});
     ASSERT_TRUE(source->Next(rows));
     ASSERT_NE(rows.Selection, nullptr);
     EXPECT_EQ(selected(rows), (std::vector<uint8_t>{0, 1}));
     Release(&rows);
 
-    inbox->Push({{.Offset = 3, .Value = Pack({{11, 9, 1.0, 20000}})}});
+    // 8 is within 5 of its latest kept time, 8, not of the first, 2.
+    inbox->Push({{.Offset = 3, .Value = Pack({{12, 8, 1.0, 20000}})}});
     ASSERT_TRUE(source->Next(rows));
     EXPECT_EQ(rows.RowCount, 0);
     EXPECT_EQ(source->DroppedRows().Late, 1u);
     EXPECT_EQ(source->DroppedRows().Duplicate, 4u);
-    EXPECT_EQ(source->Watermark(), 9u);
+    EXPECT_EQ(source->Watermark(), 10u);
+}
+
+// The TTL is in event time: where the batches break does not change which repeats are kept.
+TEST(KafkaSource, KeepsARepeatPastTheTtlInAnyBatches) {
+    const std::vector<std::vector<int64_t>> batchings[] = {{{0}, {300}, {600}, {900}}, {{0, 300, 600, 900}}};
+    for (const auto& batches : batchings) {
+        auto inbox = MakeInbox();
+        auto source = MakeSource(EventsSchema, {inbox}, std::unordered_set<std::string>{"ts"}, TLateness{},
+            TDedup{.Key = "user", .Ttl = 10});
+        source->TrackEventTime("ts");
+        size_t kept = 0;
+        for (size_t i = 0; i < batches.size(); ++i) {
+            std::string value;
+            for (const auto time : batches[i]) {
+                value += Pack({{time, 7, 1.0, 20000}});
+            }
+            inbox->Push({{.Offset = static_cast<int64_t>(i), .Value = std::move(value)}});
+            TRowSet rows;
+            ASSERT_TRUE(source->Next(rows));
+            EXPECT_EQ(rows.Selection, nullptr);
+            kept += rows.RowCount;
+            Release(&rows);
+        }
+        EXPECT_EQ(kept, 4u);
+        EXPECT_EQ(source->DroppedRows().Duplicate, 0u);
+    }
 }
 
 // Event time is checked within a partition: a lane of two partitions, or a time column that is

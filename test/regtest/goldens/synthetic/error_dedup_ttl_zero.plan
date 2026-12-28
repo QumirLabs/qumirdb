@@ -1,2 +1,0 @@
-Error: zero_ttl:6: [synthetic] invalid value '0' for 'dedup_ttl': expected an integer >= 1
-

@@ -2703,6 +2703,14 @@ TEST(SyntheticTable, RefusesABadSpec) {
         {base + "time = ts\nlateness = 5 ms\n", "t:5: [synthetic] invalid value '5 ms' for 'lateness'"},
         {base + "time = ts\nlate = keep\n",
             "t:5: [synthetic] invalid value 'keep' for 'late': expected one of: drop, fail"},
+        {base + "time = ts\ncolumns = k i64 0 9\ndedup_key = k\n",
+            "t: 'dedup_key' without 'dedup_ttl' in [synthetic]: set both or neither"},
+        {base + "time = ts\ncolumns = k i64 0 9\ndedup_ttl = 5\n",
+            "t: 'dedup_ttl' without 'dedup_key' in [synthetic]: set both or neither"},
+        {base + "time = ts\ncolumns = k i64 0 9\ndedup_key = k\ndedup_ttl = 0\n",
+            "t:7: [synthetic] invalid value '0' for 'dedup_ttl': expected an integer >= 1"},
+        {base + "time = ts\ncolumns = k i64 0 9\ndedup_key = user\ndedup_ttl = 5\n",
+            "t: 'dedup_key = user' in [synthetic]: the table has no such column"},
     };
     for (const auto& [text, expected] : cases) {
         const auto table = TSyntheticTable::Load(text, "t");
