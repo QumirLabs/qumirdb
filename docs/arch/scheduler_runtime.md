@@ -463,7 +463,12 @@ cost of building and probing the filter, including a penalty when attaching the
 filter forces a build-first join below the usual 10:1 asymmetry threshold.
 Approximate NDVs, including products of column NDVs for composite keys, get a
 safety margin; missing NDVs or a nonpositive estimated benefit leave the join
-unfiltered. These work weights are heuristics and need
+unfiltered. A build input that itself tests a runtime filter on the join keys
+counts with the key values that filter is estimated to keep, so a filter can
+pass along a chain of joins. In `d JOIN (SELECT g.k, sum(x.s) FROM g JOIN (SELECT
+k, sum(v) AS s FROM t GROUP BY k) x ON g.k = x.k GROUP BY g.k) y ON d.k = y.k`
+with a selective `d`, `g` tests the filter of `d` and publishes its own to the
+scan of `t`. These work weights are heuristics and need
 calibration against representative queries before relying on them for precise
 latency predictions.
 

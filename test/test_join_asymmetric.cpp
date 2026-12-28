@@ -942,6 +942,161 @@ TEST(AttachRuntimeFilters, RuntimeFilteredBuildChainsAnotherFilter) {
     EXPECT_FALSE(j->Left()->RuntimeFilterUses.empty());
 }
 
+// g tests the filter of the outer join, which its statistics ignore. The estimate
+// of that filter decides whether g publishes one to the scans below the aggregates.
+TEST(AttachRuntimeFilters, ChainedFilterReachesTheScansBelowAggregates) {
+    enum class EShape { One, TwoInARow, UnionAll };
+    for (const auto shape : {EShape::One, EShape::TwoInARow, EShape::UnionAll}) {
+        for (const uint64_t dimRows : {1'000u, 50'000u}) {
+            SCOPED_TRACE(std::to_string(static_cast<int>(shape)) + " " + std::to_string(dimRows));
+            std::vector<NQumir::TIntrusivePtr<TFakeSource>> scans;
+            auto grouped = [&]() -> TOperatorPtr {
+                auto scan = NQumir::MakeIntrusive<TFakeSource>(
+                    std::vector<std::pair<std::string, TTypePtr>>{
+                        {"tk", I64Type()}, {"tv", I64Type()}});
+                scan->Stats_ = RowsWithKeyNdv(100'000'000, "tk", 100'000, true);
+                scans.push_back(scan);
+                auto aggregate = MakeAggregate(TestTypes(), scan, {"tk"}, {{"tv", "sum", "tv"}});
+                EXPECT_TRUE(aggregate.has_value());
+                (*aggregate)->Stats_ = RowsWithKeyNdv(100'000, "tk", 100'000, true);
+                return *aggregate;
+            };
+            TOperatorPtr probe = grouped();
+            if (shape == EShape::TwoInARow) {
+                auto second = MakeAggregate(TestTypes(), probe, {"tk"}, {{"tv", "sum", "tv"}});
+                ASSERT_TRUE(second.has_value());
+                probe = *second;
+            } else if (shape == EShape::UnionAll) {
+                probe = NQumir::MakeIntrusive<TUnionAllOperator>(TestTypes(),
+                    std::vector<TOperatorPtr>{probe, grouped()});
+            }
+            probe->Stats_ = RowsWithKeyNdv(100'000, "tk", 100'000, true);
+
+            auto g = NQumir::MakeIntrusive<TFakeSource>(
+                std::vector<std::pair<std::string, TTypePtr>>{{"gk", I64Type()}});
+            g->Stats_ = RowsWithKeyNdv(100'000, "gk", 100'000, true);
+            auto inner = MakeJoin(TestTypes(), g, probe, {{"gk", "tk"}}, EJoinType::Inner);
+            ASSERT_TRUE(inner.has_value());
+            (*inner)->Stats_ = RowsWithKeyNdv(100'000, "gk", 100'000, true);
+
+            auto dim = NQumir::MakeIntrusive<TFakeSource>(
+                std::vector<std::pair<std::string, TTypePtr>>{{"dk", I64Type()}});
+            dim->Stats_ = RowsWithKeyNdv(100'000, "dk", 100'000, true);
+            auto filteredDim = MakeFilter(TestTypes(), dim, "(> dk 0)");
+            ASSERT_TRUE(filteredDim.has_value());
+            (*filteredDim)->Stats_ = RowsWithKeyNdv(dimRows, "dk", dimRows, true);
+            auto outer = MakeJoin(TestTypes(), *inner, *filteredDim, {{"gk", "dk"}}, EJoinType::Inner);
+            ASSERT_TRUE(outer.has_value());
+
+            uint32_t nextId = 1;
+            AttachRuntimeFilters(*outer, nextId);
+            ASSERT_EQ(g->RuntimeFilterUses.size(), 1u);
+            for (const auto& scan : scans) {
+                EXPECT_EQ(scan->RuntimeFilterUses.size(), dimRows == 1'000 ? 1u : 0u);
+            }
+        }
+    }
+}
+
+// The filter that g tests keeps 0.7 of its keys with the margin of an inexact
+// estimate. Taking 0.7 of an exact NDV as inexact would add the margin again and
+// make g a weaker build than it is without the filter.
+TEST(AttachRuntimeFilters, FilterOnTheBuildNeverWeakensItsEstimate) {
+    auto scan = NQumir::MakeIntrusive<TFakeSource>(
+        std::vector<std::pair<std::string, TTypePtr>>{{"tk", I64Type()}, {"tv", I64Type()}});
+    scan->Stats_ = RowsWithKeyNdv(100'000'000, "tk", 1'000'000, true);
+    auto grouped = MakeAggregate(TestTypes(), scan, {"tk"}, {{"tv", "sum", "tv"}});
+    ASSERT_TRUE(grouped.has_value());
+    (*grouped)->Stats_ = RowsWithKeyNdv(1'000'000, "tk", 1'000'000, true);
+    auto g = NQumir::MakeIntrusive<TFakeSource>(
+        std::vector<std::pair<std::string, TTypePtr>>{{"gk", I64Type()}});
+    g->Stats_ = RowsWithKeyNdv(200'000, "gk", 200'000, true);
+    auto inner = MakeJoin(TestTypes(), g, *grouped, {{"gk", "tk"}}, EJoinType::Inner);
+    ASSERT_TRUE(inner.has_value());
+    (*inner)->Stats_ = RowsWithKeyNdv(200'000, "gk", 200'000, true);
+
+    auto dim = NQumir::MakeIntrusive<TFakeSource>(
+        std::vector<std::pair<std::string, TTypePtr>>{{"dk", I64Type()}});
+    dim->Stats_ = RowsWithKeyNdv(1'000'000, "dk", 1'000'000, true);
+    auto filteredDim = MakeFilter(TestTypes(), dim, "(> dk 0)");
+    ASSERT_TRUE(filteredDim.has_value());
+    (*filteredDim)->Stats_ = RowsWithKeyNdv(70'000, "dk", 70'000);
+    auto outer = MakeJoin(TestTypes(), *inner, *filteredDim, {{"gk", "dk"}}, EJoinType::Inner);
+    ASSERT_TRUE(outer.has_value());
+
+    uint32_t nextId = 1;
+    AttachRuntimeFilters(*outer, nextId);
+    ASSERT_EQ(g->RuntimeFilterUses.size(), 1u);
+    EXPECT_EQ(scan->RuntimeFilterUses.size(), 1u);
+}
+
+// The scan of t tests the filter of the outer join. g keeps the same tenth of
+// the rows that are left as of all rows, so its own filter still goes to the scan.
+TEST(AttachRuntimeFilters, FilterOnTheProbeKeepsTheFilterOfItsJoin) {
+    auto scan = NQumir::MakeIntrusive<TFakeSource>(
+        std::vector<std::pair<std::string, TTypePtr>>{{"tk", I64Type()}, {"tv", I64Type()}});
+    scan->Stats_ = RowsWithKeyNdv(100'000'000, "tk", 1'000'000, true);
+    auto g = NQumir::MakeIntrusive<TFakeSource>(
+        std::vector<std::pair<std::string, TTypePtr>>{{"gk", I64Type()}});
+    g->Stats_ = RowsWithKeyNdv(100'000, "gk", 100'000, true);
+    auto inner = MakeJoin(TestTypes(), g, scan, {{"gk", "tk"}}, EJoinType::Inner);
+    ASSERT_TRUE(inner.has_value());
+    (*inner)->Stats_ = RowsWithKeyNdv(10'000'000, "tk", 100'000, true);
+    auto grouped = MakeAggregate(TestTypes(), *inner, {"tk"}, {{"tv", "sum", "tv"}});
+    ASSERT_TRUE(grouped.has_value());
+    (*grouped)->Stats_ = RowsWithKeyNdv(100'000, "tk", 100'000, true);
+
+    auto dim = NQumir::MakeIntrusive<TFakeSource>(
+        std::vector<std::pair<std::string, TTypePtr>>{{"dk", I64Type()}});
+    dim->Stats_ = RowsWithKeyNdv(1'000'000, "dk", 1'000'000, true);
+    auto filteredDim = MakeFilter(TestTypes(), dim, "(> dk 0)");
+    ASSERT_TRUE(filteredDim.has_value());
+    (*filteredDim)->Stats_ = RowsWithKeyNdv(5'000, "dk", 5'000, true);
+    auto outer = MakeJoin(TestTypes(), *grouped, *filteredDim, {{"tk", "dk"}}, EJoinType::Inner);
+    ASSERT_TRUE(outer.has_value());
+
+    uint32_t nextId = 1;
+    AttachRuntimeFilters(*outer, nextId);
+    EXPECT_EQ(scan->RuntimeFilterUses.size(), 2u);
+}
+
+// The statistics of the inner join already count its filter on g, so the LEFT
+// JOINs above compare their own filters with a shared one as if g tested none.
+TEST(AttachRuntimeFilters, LeftJoinsAboveAFilteredJoinShareOneFilter) {
+    auto g = NQumir::MakeIntrusive<TFakeSource>(
+        std::vector<std::pair<std::string, TTypePtr>>{{"gk", I64Type()}});
+    g->Stats_ = RowsWithKeyNdv(900'000, "gk", 900'000, true);
+    auto dim = NQumir::MakeIntrusive<TFakeSource>(
+        std::vector<std::pair<std::string, TTypePtr>>{{"dk", I64Type()}});
+    dim->Stats_ = RowsWithKeyNdv(1'000'000, "dk", 1'000'000, true);
+    auto filteredDim = MakeFilter(TestTypes(), dim, "(> dk 0)");
+    ASSERT_TRUE(filteredDim.has_value());
+    (*filteredDim)->Stats_ = RowsWithKeyNdv(50'000, "dk", 50'000, true);
+    auto inner = MakeJoin(TestTypes(), g, *filteredDim, {{"gk", "dk"}}, EJoinType::Inner);
+    ASSERT_TRUE(inner.has_value());
+    (*inner)->Stats_ = RowsWithKeyNdv(45'000, "gk", 45'000, true);
+
+    TOperatorPtr star = *inner;
+    std::vector<NQumir::TIntrusivePtr<TFakeSource>> scans;
+    for (const std::string key : {"ak", "bk", "ck"}) {
+        auto scan = NQumir::MakeIntrusive<TFakeSource>(
+            std::vector<std::pair<std::string, TTypePtr>>{{key, I64Type()}});
+        scan->Stats_ = RowsWithKeyNdv(1'000'000, key, 1'000'000, true);
+        auto join = MakeJoin(TestTypes(), star, scan, {{"gk", key}}, EJoinType::Left);
+        ASSERT_TRUE(join.has_value());
+        (*join)->Stats_ = RowsWithKeyNdv(45'000, "gk", 45'000, true);
+        star = *join;
+        scans.push_back(scan);
+    }
+
+    uint32_t nextId = 1;
+    AttachRuntimeFilters(star, nextId);
+    for (const auto& scan : scans) {
+        ASSERT_EQ(scan->RuntimeFilterUses.size(), 1u);
+        EXPECT_EQ(scan->RuntimeFilterUses[0].Id, scans[0]->RuntimeFilterUses[0].Id);
+    }
+}
+
 TEST(AttachRuntimeFilters, FilterBelowABuildJoinCountsWhenItDropsRows) {
     struct TCase { EJoinType Type; bool Left; bool Right; };
     for (const auto& [type, left, right] : {

@@ -400,9 +400,8 @@ TEST(CteReuse, RuntimeFilterBelowWeakJoinFavorsInline) {
     EXPECT_EQ(FilteredSources(plan), 2u) << text.str(); // t in each copy
 }
 
-// The filter saves a copy little: the join's own filter already drops 99% of t (the first
-// two), or the filter is on the dimension under a GROUP BY of its key, and t is below
-// FilteredBuildMinProbeRows, so none chains into t. Each copy still scans all of t.
+// The filter saves a copy little: the join's own filter already drops 99% of t.
+// Each copy still scans all of t.
 TEST(CteReuse, RuntimeFilterSparingNoFactWorkKeepsSpool) {
     auto integer = TestTypes().MakeInteger();
     NQdb::TNdvMockSource t({"o", "w"}, {integer, integer}, 999'999, {100'000, 1'000});
@@ -413,8 +412,7 @@ TEST(CteReuse, RuntimeFilterSparingNoFactWorkKeepsSpool) {
     for (const std::string definition : {
             "SELECT t.o FROM t JOIN g ON t.w = g.w WHERE g.f = 1",
             "SELECT x1.o FROM (SELECT t.o, t.w FROM t LEFT JOIN g l ON t.o = l.w) x1 "
-            "JOIN g ON x1.w = g.w WHERE g.f = 1",
-            "SELECT g.w AS o, count(*) AS n FROM t JOIN g ON t.w = g.w GROUP BY g.w"}) {
+            "JOIN g ON x1.w = g.w WHERE g.f = 1"}) {
         auto plan = BuildSqlPlan("WITH x AS (" + definition + ") "
             "SELECT d.k FROM d WHERE d.f = 1 "
             "AND d.k IN (SELECT o FROM x) AND d.k IN (SELECT o FROM x)", tables);
@@ -428,8 +426,8 @@ TEST(CteReuse, RuntimeFilterSparingNoFactWorkKeepsSpool) {
     }
 }
 
-// With a million rows in t, the copy's join publishes the filter that reaches g
-// into t, so the copies read t's matching rows only up from the scan.
+// The copy's join publishes the filter that reaches g into t, so the copies
+// read t's matching rows only up from the scan.
 TEST(CteReuse, RuntimeFilterChainedIntoFactFavorsInline) {
     auto integer = TestTypes().MakeInteger();
     NQdb::TNdvMockSource t({"o", "w"}, {integer, integer}, 1'000'000, {100'000, 1'000});
