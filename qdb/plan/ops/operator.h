@@ -4,6 +4,7 @@
 #include <qumir/parser/type.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <span>
@@ -27,6 +28,8 @@ struct TColumnReference {
 struct TRuntimeFilterUseSpec {
     uint32_t Id = 0;
     std::vector<std::string> ProbeKeys;
+    // Share of the key values that pass, by the estimate of the publishing join.
+    std::optional<double> PassFraction;
 };
 
 struct IOperator : NQumir::NAst::TExpr {

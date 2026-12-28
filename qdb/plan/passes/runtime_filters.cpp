@@ -79,7 +79,8 @@ std::vector<TConsumerPlacement> PlacementCandidates(
     TOperatorPtr target, std::vector<std::string> probeKeys,
     std::optional<TKeyEstimate> buildKey = std::nullopt,
     bool inReference = false);
-void AttachPlacement(const TConsumerPlacement& placement, uint32_t id);
+void AttachPlacement(const TConsumerPlacement& placement, uint32_t id,
+    std::optional<double> passFraction = std::nullopt);
 void RemoveFilterUse(const TOperatorPtr& root, uint32_t id);
 void ReuseRuntimeFilters(const TOperatorPtr& root);
 
@@ -291,6 +292,29 @@ std::optional<TScoredPlacement> BestReusePlacement(
     return BestScoredPlacement(probe, probeKeys, buildKey, saved - waitCost);
 }
 
+// The key NDV of a build input that tests a runtime filter on these keys. Its
+// statistics ignore the filter, so the share its publisher expects to pass stands
+// in. The result is inexact, and it replaces the NDV only where it is the smaller
+// one with the margin of an inexact NDV: a filter cannot add key values.
+TKeyEstimate FilteredBuildNdv(const TOperatorPtr& build,
+    const std::vector<std::string>& keys, TKeyEstimate ndv)
+{
+    double pass = 1.0;
+    for (const auto& placement : PlacementCandidates(build, keys)) {
+        for (const auto& target : placement) {
+            for (const auto& use : target.Operator->RuntimeFilterUses) {
+                if (use.PassFraction && use.ProbeKeys == target.ProbeKeys) {
+                    pass = std::min(pass, *use.PassFraction);
+                }
+            }
+        }
+    }
+    if (pass * (ndv.Exact ? InexactNdvSafetyFactor : 1.0) < 1.0) {
+        return {.Ndv = std::max(1.0, ndv.Ndv * pass), .Exact = false};
+    }
+    return ndv;
+}
+
 bool CanPublishRuntimeFilter(const TJoinOperator& join, EJoinFilterSide side) {
     // The producer becomes the build side, which a stream never is.
     if (const auto build = StreamJoinBuildSide(join); build && *build != side) {
@@ -315,8 +339,10 @@ bool CanPublishRuntimeFilter(const TJoinOperator& join, EJoinFilterSide side) {
     }
 }
 
+// `tested` asks to count the filters that the build inputs test. Attach leaves
+// it false where no join above has sent one, which spares the search.
 std::optional<TFilterDecision> ChooseRuntimeFilter(
-    const TJoinOperator& join, bool force)
+    const TJoinOperator& join, bool force, bool tested)
 {
     const bool allowLeft = CanPublishRuntimeFilter(join, EJoinFilterSide::Left);
     const bool allowRight = CanPublishRuntimeFilter(join, EJoinFilterSide::Right);
@@ -340,10 +366,10 @@ std::optional<TFilterDecision> ChooseRuntimeFilter(
             .BuildSide = side, .Targets = std::move(placements.back())};
     }
 
-    const auto leftNdv = KeyNdv(leftStats,
-        JoinSideKeys(join, EJoinFilterSide::Left));
-    const auto rightNdv = KeyNdv(rightStats,
-        JoinSideKeys(join, EJoinFilterSide::Right));
+    const auto leftKeys = JoinSideKeys(join, EJoinFilterSide::Left);
+    const auto rightKeys = JoinSideKeys(join, EJoinFilterSide::Right);
+    const auto leftNdv = KeyNdv(leftStats, leftKeys);
+    const auto rightNdv = KeyNdv(rightStats, rightKeys);
 
     std::optional<TFilterDecision> decision;
     auto consider = [&](EJoinFilterSide side,
@@ -363,17 +389,23 @@ std::optional<TFilterDecision> ChooseRuntimeFilter(
                 .PassFraction = buildKey ? passFraction : std::nullopt};
         }
     };
+    // A filter that the probe tests leaves the share this build keeps of it as it
+    // was, so only the build counts the filters it tests.
     if (allowRight && leftNdv && rightNdv) {
+        const auto buildNdv = tested
+            ? FilteredBuildNdv(join.Right(), rightKeys, *rightNdv) : *rightNdv;
         consider(EJoinFilterSide::Right, EstimatedPassFraction(
             static_cast<double>(rightStats->RowCount),
             static_cast<double>(leftStats->RowCount),
-            *rightNdv, *leftNdv), rightNdv);
+            buildNdv, *leftNdv), buildNdv);
     }
     if (allowLeft && leftNdv && rightNdv) {
+        const auto buildNdv = tested
+            ? FilteredBuildNdv(join.Left(), leftKeys, *leftNdv) : *leftNdv;
         consider(EJoinFilterSide::Left, EstimatedPassFraction(
             static_cast<double>(leftStats->RowCount),
             static_cast<double>(rightStats->RowCount),
-            *leftNdv, *rightNdv), leftNdv);
+            buildNdv, *rightNdv), buildNdv);
     }
     if (!decision) {
         const double leftRows = static_cast<double>(leftStats->RowCount);
@@ -395,23 +427,27 @@ std::optional<TFilterDecision> ChooseRuntimeFilter(
     return decision;
 }
 
-void Attach(const TOperatorPtr& node, uint32_t& nextId, bool force) {
+void Attach(const TOperatorPtr& node, uint32_t& nextId, bool force, bool tested = false) {
     if (!node) {
         return;
     }
+    const IOperator* probe = nullptr;
     if (auto join = TMaybeOp<TJoinOperator>(node)) {
-        auto decision = ChooseRuntimeFilter(*join.Cast(), force);
+        auto decision = ChooseRuntimeFilter(*join.Cast(), force, tested);
         if (decision) {
+            if (decision->PassFraction) {
+                probe = ProbeInput(*join.Cast(), decision->BuildSide).Get();
+            }
             const uint32_t id = nextId++;
             join.Cast()->MutableRuntimeFilter() = TRuntimeFilterSpec{
                 .Id = id, .BuildSide = decision->BuildSide};
-            AttachPlacement(decision->Targets, id);
+            AttachPlacement(decision->Targets, id, decision->PassFraction);
         } else {
             join.Cast()->MutableRuntimeFilter() = std::nullopt;
         }
     }
     for (const auto& input : node->Inputs()) {
-        Attach(input, nextId, force);
+        Attach(input, nextId, force, tested || input.Get() == probe);
     }
 }
 
@@ -711,14 +747,16 @@ std::vector<TConsumerPlacement> PlacementCandidates(
     return candidates;
 }
 
-void AttachPlacement(const TConsumerPlacement& placement, uint32_t id) {
+void AttachPlacement(const TConsumerPlacement& placement, uint32_t id,
+    std::optional<double> passFraction)
+{
     for (const auto& target : placement) {
         if (!std::any_of(target.Operator->RuntimeFilterUses.begin(),
                 target.Operator->RuntimeFilterUses.end(),
                 [id](const auto& existing) { return existing.Id == id; })) {
             target.Operator->RuntimeFilterUses.push_back(
                 TRuntimeFilterUseSpec{
-                    .Id = id, .ProbeKeys = target.ProbeKeys});
+                    .Id = id, .ProbeKeys = target.ProbeKeys, .PassFraction = passFraction});
         }
     }
 }
@@ -844,7 +882,9 @@ void ReuseRuntimeFilters(const TOperatorPtr& root) {
     FindReusableFilter(join.Cast()->Left(), leftKeys, *join.Cast(), best);
     if (best) {
         if (const auto& own = join.Cast()->RuntimeFilter()) {
-            auto ownDecision = ChooseRuntimeFilter(*join.Cast(), false);
+            // The own filter is compared with one that is placed already, so the
+            // share of that one must not make the own filter look better.
+            auto ownDecision = ChooseRuntimeFilter(*join.Cast(), false, false);
             if (ownDecision && ownDecision->Benefit >= best->Placement.Benefit) {
                 return;
             }
@@ -906,7 +946,7 @@ void ChainRuntimeFilters(const TOperatorPtr& op,
     if (auto join = TMaybeOp<TJoinOperator>(op)) {
         const bool left = filtered.contains(join.Cast()->Left().Get());
         if (left != filtered.contains(join.Cast()->Right().Get())) {
-            const auto decision = ChooseRuntimeFilter(*join.Cast(), false);
+            const auto decision = ChooseRuntimeFilter(*join.Cast(), false, true);
             if (decision && (decision->BuildSide == EJoinFilterSide::Left) == left) {
                 for (const auto& target : decision->Targets) {
                     const auto ref = std::ranges::find_if(target.UpstreamStages,
@@ -929,7 +969,7 @@ void CollectReferenceRuntimeFilters(const TOperatorPtr& node,
 {
     if (auto join = TMaybeOp<TJoinOperator>(node)) {
         // The decision sees through references, as Attach sees the copies.
-        const auto decision = ChooseRuntimeFilter(*join.Cast(), false);
+        const auto decision = ChooseRuntimeFilter(*join.Cast(), false, false);
         if (decision && decision->PassFraction) {
             std::unordered_map<const TCteRef*, TConsumerPlacement> placements;
             for (const auto& target : decision->Targets) {
@@ -949,7 +989,7 @@ void CollectReferenceRuntimeFilters(const TOperatorPtr& node,
                 std::unordered_set<const IOperator*> filtered;
                 MarkFiltered(plan, reach.Targets, filtered);
                 // Id 0 is never published: the uses only inform the decisions.
-                AttachPlacement(placement, 0);
+                AttachPlacement(placement, 0, decision->PassFraction);
                 ChainRuntimeFilters(plan, filtered, reach.Targets);
                 RemoveFilterUse(plan, 0);
                 out[ref].push_back(std::move(reach));
