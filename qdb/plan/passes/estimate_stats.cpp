@@ -17,6 +17,7 @@
 #include <qdb/plan/ops/late_materialize.h>
 #include <qdb/plan/ops/union.h>
 #include <qdb/plan/types/date.h>
+#include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
 
 #include <algorithm>
@@ -585,14 +586,51 @@ private:
         return FindUnboundVars(expr).empty();
     }
 
-    // The type of a column's values; a nullable column's NULLs have no value.
+    // The type of a column's statistics; a nullable column's NULLs have none. Those of a
+    // DECIMAL are its unscaled integers, where 64 bits hold them.
     TTypePtr ColumnType(const std::string& colName) const {
-        for (const auto& [col, type] : OperatorType_.Fields) {
-            if (col == colName) {
-                return UnwrapNullableType(type);
-            }
+        const auto type = FieldType(&OperatorType_, colName);
+        const auto decimal = DecimalSpecOf(type);
+        return decimal && DecimalStorageOf(*decimal) == EDecimalStorage::I64
+            ? Evaluator_.Types().MakeInteger()
+            : UnwrapNullableType(type);
+    }
+
+    // The scale of a DECIMAL column's unscaled integers; 0 for any other type.
+    int32_t ColumnScale(const std::string& colName) const {
+        const auto decimal = DecimalSpecOf(FieldType(&OperatorType_, colName));
+        return decimal
+            ? decimal->Scale
+            : 0;
+    }
+
+    // The constant `expr` in the units of a column's statistics, or null when it is not one.
+    // An unscaled integer k is the value k / 10^scale; a constant between two such values
+    // becomes k + 0.5, because rounding would move it across one of them.
+    NQumir::TIntrusivePtr<TNumberExpr> ColumnConstant(const std::string& colName, const TExprPtr& expr) {
+        const auto decimal = DecimalSpecOf(FieldType(&OperatorType_, colName));
+        if (!decimal) {
+            return Evaluator_.Evaluate(expr);
         }
-        return nullptr;
+        // A literal has no scale, so a DECIMAL expression is evaluated as a DOUBLE.
+        auto& types = Evaluator_.Types();
+        const auto number = Evaluator_.Evaluate(TMaybeNode<TNumberExpr>(expr)
+            ? expr
+            : NQumir::MakeIntrusive<TCastExpr>(expr->Location, expr, types.MakeFloat()));
+        if (!number) {
+            return nullptr;
+        }
+        const double value = number->IsFloat()
+            ? number->FloatValue
+            : static_cast<double>(number->IntValue);
+        const double unit = std::pow(10.0, decimal->Scale);
+        double unscaled = std::round(value * unit);
+        if (unscaled / unit < value) {
+            unscaled += 0.5;
+        } else if (unscaled / unit > value) {
+            unscaled -= 0.5;
+        }
+        return NQumir::MakeIntrusive<TNumberExpr>(expr->Location, unscaled, types);
     }
 
     // The NDV a column's non-NULL rows are divided among, when the statistics
@@ -635,7 +673,7 @@ private:
         {
             return std::nullopt;
         }
-        auto num = Evaluator_.Evaluate(bound);
+        auto num = ColumnConstant(colName, bound);
         if (!num) {
             return std::nullopt;
         }
@@ -700,6 +738,10 @@ private:
         if (lowerIt == InputStats_.ColumnStats.end() || upperIt == InputStats_.ColumnStats.end()) {
             return std::nullopt;
         }
+        // The boundaries of the two histograms compare only in one unit.
+        if (ColumnScale(lowerName) != ColumnScale(upperName)) {
+            return std::nullopt;
+        }
         const auto& lower = *lowerIt->second;
         const auto& upper = *upperIt->second;
         const auto lowerType = ColumnType(lowerName);
@@ -742,8 +784,8 @@ private:
         // them, so `<` and `>=` count the rows strictly below the constant.
         const bool inclusive = binary->Operator == "<="_op || binary->Operator == ">="_op;
         // The bound folded already when the fraction was found.
-        auto value = [&](const TExprPtr& bound) {
-            auto number = Evaluator_.Evaluate(bound);
+        auto value = [&](const std::string& column, const TExprPtr& bound) {
+            auto number = ColumnConstant(column, bound);
             return number->IsFloat()
                 ? number->FloatValue
                 : static_cast<double>(number->IntValue);
@@ -752,14 +794,14 @@ private:
         if (auto leftIdent = TMaybeNode<TIdentExpr>(binary->Left())) {
             const auto& name = leftIdent.Cast()->Name;
             if (auto f = FractionBelow(name, binary->Right(), less != inclusive)) {
-                return TRangeBound{name, less, {value(binary->Right()), inclusive, *f}};
+                return TRangeBound{name, less, {value(name, binary->Right()), inclusive, *f}};
             }
         }
         // `const OP col`  ==  `col (flip OP) const`
         if (auto rightIdent = TMaybeNode<TIdentExpr>(binary->Right())) {
             const auto& name = rightIdent.Cast()->Name;
             if (auto f = FractionBelow(name, binary->Left(), greater != inclusive)) {
-                return TRangeBound{name, greater, {value(binary->Left()), inclusive, *f}};
+                return TRangeBound{name, greater, {value(name, binary->Left()), inclusive, *f}};
             }
         }
         return std::nullopt;
@@ -830,7 +872,7 @@ private:
         if (type && !integerType && !TMaybeType<TFloatType>(type)) {
             return std::nullopt;
         }
-        auto number = Evaluator_.Evaluate(expr);
+        auto number = ColumnConstant(colName, expr);
         if (!number) {
             return std::nullopt;
         }
@@ -955,7 +997,7 @@ private:
                     continue;
                 }
             }
-            auto number = Evaluator_.Evaluate(item);
+            auto number = ColumnConstant(name, item);
             if (!number) {
                 return std::nullopt;
             }
