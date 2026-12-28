@@ -963,6 +963,10 @@ conn join-right-input  one-to-one   src=1 dst=1     -- u: 1 lane
 All kernels of one query are compiled as a single fused module, with shared
 helpers deduplicated. The persistent JIT object cache reuses eligible objects, but
 planning, frontend work, query-specific emission, and linking still remain.
+The cache finds an object by the name of its function, not by its body, so its key
+also holds a fingerprint of every source that decides the body: the oz libraries,
+the C++ kernel generators and the Qumir compiler. The build computes the
+fingerprint into a constant; nothing is hashed at run time.
 See [kernel-compilation-phases.md](kernel-compilation-phases.md).
 
 ### 4.8 Arena allocation for string aggregation keys

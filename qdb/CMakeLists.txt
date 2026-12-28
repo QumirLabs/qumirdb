@@ -158,7 +158,7 @@ target_link_libraries(qumirdb PUBLIC
 )
 
 # Modules and kernel libraries written in oz. The binaries read them when they compile
-# kernels, so they ship next to them.
+# kernels, so they ship next to them, and the kernel fingerprint covers them.
 set(QDB_MODULES
     modules/qumirdb.oz
     modules/row_group_interval.oz
@@ -205,7 +205,7 @@ set(QDB_KERNEL_LIBRARIES
     state/window.oz
 )
 # The rows of KernelLibraryFiles in kernel/query_modules.cpp: a library missing here does not
-# load at all, so it cannot escape the package.
+# load at all, so it cannot escape the fingerprint or the package.
 set(QDB_KERNEL_LIBRARY_ROWS)
 foreach(library IN LISTS QDB_KERNEL_LIBRARIES)
     cmake_path(GET library PARENT_PATH kind)
@@ -269,3 +269,32 @@ set_source_files_properties(${QDB_STATE_OBJECTS} PROPERTIES EXTERNAL_OBJECT TRUE
 target_sources(qumirdb PRIVATE ${QDB_STATE_OBJECTS})
 file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/kernel_state_anchors.inc CONTENT "${QDB_STATE_ANCHORS}" @ONLY)
 target_include_directories(qumirdb PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+
+# The cache of kernel objects finds a function by its name, so its key needs a fingerprint of
+# everything that decides the body behind a name: the oz libraries, the C++ that generates
+# kernels and their types, and the Qumir compiler. The build computes it into a constant.
+get_target_property(sources qumirdb SOURCES)
+list(FILTER sources INCLUDE REGEX "^(kernel|modules|plan/types)/")
+set(libraries ${QDB_KERNEL_LIBRARIES})
+list(TRANSFORM libraries PREPEND kernel/)
+list(APPEND sources ${QDB_MODULES} ${libraries})
+list(TRANSFORM sources PREPEND qdb/)
+foreach(target qumir qumir_codegen_llvm)
+    get_target_property(directory ${target} SOURCE_DIR)
+    cmake_path(RELATIVE_PATH directory BASE_DIRECTORY ${CMAKE_SOURCE_DIR})
+    get_target_property(compiler ${target} SOURCES)
+    list(TRANSFORM compiler PREPEND ${directory}/)
+    list(APPEND sources ${compiler})
+endforeach()
+list(JOIN sources "\n" sources)
+set(fingerprint ${CMAKE_CURRENT_BINARY_DIR}/kernel_fingerprint)
+file(CONFIGURE OUTPUT ${fingerprint}.txt CONTENT "${sources}\n" @ONLY)
+add_custom_command(
+    OUTPUT ${fingerprint}.cpp
+    COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_SOURCE_DIR} -DSOURCES=${fingerprint}.txt
+        -DOUTPUT=${fingerprint}.cpp -P ${CMAKE_SOURCE_DIR}/cmake/KernelFingerprint.cmake
+    DEPENDS ${fingerprint}.txt ${CMAKE_SOURCE_DIR}/cmake/KernelFingerprint.cmake
+    DEPFILE ${fingerprint}.cpp.d
+    COMMENT "Fingerprinting the kernel sources"
+    VERBATIM)
+target_sources(qumirdb PRIVATE ${fingerprint}.cpp)

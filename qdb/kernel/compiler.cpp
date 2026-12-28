@@ -222,95 +222,11 @@ std::expected<std::unordered_map<std::string, void*>, NQumir::TError> CompileKer
 
 namespace {
 constexpr const char* CacheSchemaVersion = "v1";
-// Bump when the generated key helpers or the .oz kernel libraries change.
-// The row join table adds join_rows.oz and the lookup-key equality overload.
-// Join dispatch entrypoints take the residual's string arena.
-// qumirdb.oz gains upper and lower, which map strings in blocks of 16 bytes.
-// The row join table pads the unmatched probe rows of an outer join.
-// Semi and anti joins can build their left side and mark its rows.
-// The row table moves to kernel/row_table.oz under row names.
-// The aggregate table gains the row layout; HashTable embeds it.
-// HashTable counts the rebuilds of the row layout for instrumentation.
-// Decimal and i128 keys are aligned to 16 bytes in key layouts.
-// qumirdb.oz gains qdb_decimal_mul (decimal * decimal).
-// qumir aligns a struct field that holds an i128 to 16 (QumirLabs/qumir#169).
-// qumirdb.oz stores DECIMAL(p <= 18) in i64 and checks its range (qdb_decimal64_*).
-// Hash and compare f32 keys by their canonical 32-bit bits.
-// radix.oz gains qumir_radix_key(f32).
-// row_group_interval.oz gains f32 operand intervals.
-// qumirdb.oz gains the sorted-table lookups of long IN lists (qdb_in_sorted_*).
-// qdb_decimal_from_f32 returns right after an overflow, which returns while row errors are deferred.
-// qumir_radix_key maps every NaN above +inf and -0 to +0; sort comparators order NaN the same way.
-// sort_rowids.oz gains sort_float_rowids, which sorts (key, row id) pairs.
-// sort_fixed_rowids sorts (key, row id) arrays for every fixed-width key; sort_float_rowids goes.
-// sort_fixed_rowids keeps keys of at most 32 bits in u32 arrays.
-// join_rows.oz: jr_probe_candidates takes an on_match action (ERowJoinMatch).
-// TColumn grows to 56 bytes with the dictionary of a DictString column.
-// qumirdb.oz gains qdb_dict_hash and qdb_dict_eq; aggregate keys read DictString codes.
-// join_rows.oz: jr_match_chain decides a key match by the residual (jr_residual).
-// filter.oz builds the filter view; owner records end with the taken inputs.
-// qumirdb.oz gains the owner-record helpers (qdb_rowset_*) and qdb_mask_bytes; buffer
-// indices count from 0.
-// qdb_rowset_init nulls the buffers of the owner record until qdb_rowset_own sets them.
-// filter.oz decodes its words once, at create (FilterState.Kept, Indices).
-// state/sum_runs.oz runs the partial sums over adjacent keys; their entry is sum_runs_entry.
-// state/project.oz runs the project stage; qumirdb.oz gains qdb_row_errors_begin/end and
-// qdb_string_copy_bytes.
-// The window stage runs on kernel/state/window.oz; its run and top entries are slots.
-// qumirdb.oz gains qdb_rowset_free, which fails on a rowset with taken inputs (qdb_kernel_fail).
-// state/join.oz drives the hash join; join_mark.oz goes.
-// qumirdb.oz gains qdb_alloc_zeroed, which replaces the zeroing allocators of project.oz and join.oz.
-// state/aggregate.oz runs the plain, grouping-sets and partial aggregates over their table programs.
-// qumirdb.oz gains qdb_kernel_prefer_input; state/join.oz asks with it while it builds both sides.
-// heap.oz and radix.oz lose the functions only tests called; sort_strings.oz and top_sort.oz go.
-// state/join.oz gives back a side's batches once no unmatched row to come reads them.
-// state/cross_join.oz drives the nested-loop join; qumirdb.oz gains JoinStore and the qdb_join_*
-// helpers of the batches a join keeps.
-// state/row_join.oz drives the row join.
-// qdb_sv_sv_eq compares the sizes before the bytes.
-// Row join build rows own their strings in the owned arena; row_join.oz keeps no build batch.
-// state/pipeline.oz runs filters, projects and an aggregate sink in one kernel; filter.oz and
-// project.oz go; the partial aggregate's pass-through becomes the pipeline's tail;
-// qumirdb.oz gains qdb_observe_step.
-// A project step evaluates only the selected rows; its words lose the selected-only flag,
-// and the filter entry returns the rows it keeps.
-// The project step leaves the slots of dropped rows unset instead of zeroed.
-// aht_init takes the empty key of an aggregate without keys.
-// A pipeline rebases the string offsets of the rows it hands through mid-batch.
-// The hash batch kernels run a loop of their own for a batch without a selection.
-// qumirdb.oz gains qdb_dict_entry, qdb_dict_size and qdb_dict_test (dictionary tables).
-// StringDictionary trades Unique for the interned Codes; qumirdb.oz gains DictKey and
-// qdb_dict_code, string_ops.oz the DictKey qdb_string_hash.
-// qumirdb.oz gains qdb_dict_byte.
-// A pipeline step fills its dictionary tables once per input batch (Prepare, Tables).
-// runtime_filter.oz: one register-blocked Bloom filter; rf_exact_* and the vector probe go.
-// rf_publish folds the Bloom down to its keys (rf_bloom_fold) while it is larger than CacheWords,
-// and leaves its size in BloomWords.
-// sort_string_rowids sorts by 7-byte chunk keys, the first chunk first; the prefix pairs and their
-// merge tie-break go, and sr_sort_compare starts past the bytes known equal.
-// A pipeline always runs in windows into an aggregate or the output, which packs the rows of a
-// batch; qumirdb.oz loses OwnedBuffers and qdb_rowset_from_view.
-// A pipeline reads the windows of a batch of the scan its task runs (qdb_batch_windowed,
-// qdb_batch_window); qdb_observe_step counts the scan as step -1.
-// qdb_rowset_begin zeroes the columns it hands out; qdb_alloc_zeroed is cacheable.
-// TRowSet starts with ColumnCount and RowCount, then Columns.
-// Stage kernels gain entry 2, <op>_flush, which takes a watermark (EKernelFlush), and the window
-// range entries move to 3-5; qdb_partial_aggregate_flush becomes qdb_partial_aggregate_emit.
-// Op 1 of aggregate_dispatch folds the rows from its arg on; state/aggregate.oz gains the windowed
-// final aggregate (qdb_windowed_aggregate_*), whose flush takes a watermark.
-// The windowed aggregate reports the table of each window, by an id a closed window hands on.
-// hop_compact becomes hop_sort, which also sorts a batch out of time order; hop.oz gains hop_scan_rows.
-// The windowed aggregate's late row is no longer a broken invariant: its error names an idle partition.
-// radix_sort_indices loses its key_bits and desc parameters.
-// The windowed aggregate takes the stream's `late` as word 2 and drops the rows of a closed window;
-// qumirdb.oz gains qdb_kernel_late_window_rows, which counts them with drop and raises a query error with fail.
-// A row table entry holds the row pointer above the salt, not below it.
-// The windowed aggregate passes its bound on after the windows it closes, and reports each one to
-// qdb_kernel_window_closed, which qumirdb.oz gains.
-// A lane of a partial aggregate stops as soon as its groups are too many for the whole sample, and
-// counts the rows a filter kept; qumirdb.oz takes qdb_selected_rows from state/pipeline.oz.
-constexpr const char* KernelLibVersion = "124";
 } // namespace
+
+// The fingerprint of the sources that decide the body of a cached function; the build
+// computes it (qdb/CMakeLists.txt).
+extern const char* const KernelFingerprint;
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
     NQumir::TLLVMRunner& runner,
@@ -329,7 +245,7 @@ std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> Comp
                 entryNames,
                 cacheDir,
                 CacheSchemaVersion,
-                KernelLibVersion,
+                KernelFingerprint,
                 &error);
             if (linked.Entries.empty() && !error.empty()) {
                 return std::unexpected(NQumir::TError(error));
@@ -427,7 +343,7 @@ CompileKernelAstToObjectsCached(
                 entryNames,
                 cacheDir,
                 CacheSchemaVersion,
-                KernelLibVersion,
+                KernelFingerprint,
                 &error);
             if (!object) {
                 return std::unexpected(NQumir::TError(error));

@@ -162,6 +162,10 @@ file with phase timings:
   --jit:cache_dir="$PWD/build/jit-cache"
 ```
 
+Rebuild after editing an oz library, even though `qdb` reads it from the source
+tree: the build computes the fingerprint that separates the objects of different
+sources in the cache.
+
 Omit `-i` for the interactive SQL prompt; terminate statements with `;`. Use
 `EXPLAIN` in SQL to inspect the optimized plan. For execution diagnostics use
 `--verbose`, which prints the effective settings, and, when needed,
