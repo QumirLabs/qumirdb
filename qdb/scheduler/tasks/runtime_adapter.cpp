@@ -1130,7 +1130,7 @@ ETaskResult TKernelTask::Execute() {
         }
         TRowSet output = {};
         {
-            TKernelTaskScope kept(Kept_, LateWindowRows_);
+            TKernelTaskScope kept(Kept_, LateWindowRows_, ClosedWindows_.get());
             Kept_.Lend(lent.get());
             if (!State_) {
                 // Lowering still registers regexes while tasks exist: take the array only now.
@@ -1191,11 +1191,19 @@ uint64_t TKernelTask::LateWindowRows() const {
     return LateWindowRows_.load(std::memory_order_relaxed);
 }
 
+void TKernelTask::RecordClosedWindows() {
+    ClosedWindows_ = std::make_unique<TClosedWindows>();
+}
+
+std::vector<TClosedWindows::TWindow> TKernelTask::TakeClosedWindows() {
+    return ClosedWindows_ ? ClosedWindows_->Take() : std::vector<TClosedWindows::TWindow>{};
+}
+
 void TKernelTask::Flush(int64_t port, TWatermark watermark) {
     TRowSet output = {};
     int64_t answer = KernelFlushHeld;
     {
-        TKernelTaskScope kept(Kept_, LateWindowRows_);
+        TKernelTaskScope kept(Kept_, LateWindowRows_, ClosedWindows_.get());
         Kept_.Lend(nullptr);
         try {
             answer = Code_->Slot->Call<TKernelFlushFn>(2, State_, port, watermark.Time, &output);

@@ -171,8 +171,8 @@ std::expected<EWindowing, NQumir::TError> GroupByWindows(TOperatorPtr& op, TGrou
         }
         inputs.push_back(*windowing);
     }
-    // The windowed aggregate of a stream takes the watermarks (Watermarks-plan), so only
-    // row-by-row operators may read its windows.
+    // The windowed aggregate of a stream passes its watermarks on after its windows, and only
+    // row-by-row operators pass them on (Watermarks-plan), so only they may read its windows.
     if (std::ranges::contains(inputs, EWindowing::AggregatedStream)
         && !TMaybeOp<TFilterOperator>(op) && !TMaybeOp<TProjectOperator>(op))
     {

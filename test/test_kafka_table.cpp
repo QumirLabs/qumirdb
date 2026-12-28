@@ -1921,6 +1921,10 @@ public:
             }
             return ETaskResult::OK;
         });
+        // The aggregate passes its bound on after the windows it closes.
+        sinkCode->WriteWatermark = [](void*, TWatermark) {
+            return ETaskResult::OK;
+        };
 
         // Partition p is read by lane p of the gather; its inbox wakes the lane once the scheduler is there.
         auto& gather = Graph_.AddConnection(std::make_unique<TGatherConnection>(4));

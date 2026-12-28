@@ -630,6 +630,11 @@ std::unique_ptr<ITask> MakeNodeTask(
                 static_cast<ISink*>(state)->Write(rowSet);
                 return ETaskResult::OK;
             });
+            // A windowed aggregate passes its bound on after the windows it closes; the answer here has
+            // no use for it.
+            code->WriteWatermark = [](void*, TWatermark) {
+                return ETaskResult::OK;
+            };
             // Aliasing shared_ptr: the task's state points at the caller's sink.
             std::shared_ptr<void> state(std::shared_ptr<void>{}, sink);
             return std::make_unique<TSinkTask>(
@@ -699,7 +704,7 @@ TSourceTask& ScanTask(const TParquetScanNode& node, TTaskNode& task)
     return node.Pipeline ? *static_cast<TKernelTask*>(task.Task)->Scan() : *static_cast<TSourceTask*>(task.Task);
 }
 
-const TKernelTask* WindowedAggregateTask(const TNodeSpec& node, const TTaskNode& task)
+TKernelTask* WindowedAggregateTask(const TNodeSpec& node, const TTaskNode& task)
 {
     const TPipelinePlan* plan = nullptr;
     if (const auto* pipeline = std::get_if<TPipelineNode>(&node.Body)) {
@@ -710,7 +715,7 @@ const TKernelTask* WindowedAggregateTask(const TNodeSpec& node, const TTaskNode&
     if (!plan || !plan->Sink || !plan->Sink->Window) {
         return nullptr;
     }
-    return static_cast<const TKernelTask*>(task.Task);
+    return static_cast<TKernelTask*>(task.Task);
 }
 
 void BindScanProbe(

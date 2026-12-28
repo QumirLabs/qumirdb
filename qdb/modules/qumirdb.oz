@@ -289,6 +289,10 @@
   ;; with fail (0) they fail the query, a query error.
   (fun qdb_kernel_late_window_rows ((var rows i64) (var drop i64)) -> void (attrs extern) (block))
 
+  ;; The running task's windowed aggregate closed the window that starts at `start` on a watermark:
+  ;; a task that records closed windows keeps it with the time (TKernelTask::RecordClosedWindows).
+  (fun qdb_kernel_window_closed ((var start u64)) -> void (attrs extern) (block))
+
   ;; The running task's operator instrumentation (EXPLAIN ANALYZE); no-ops when
   ;; the query is not instrumented. `side` numbers the operator's hash tables,
   ;; `input` its input ports; join is 1 for a join table.

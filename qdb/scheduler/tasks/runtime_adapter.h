@@ -5,6 +5,7 @@
 #include <qdb/io/io.h>
 #include <qdb/io/rowset_ops.h>
 #include <qdb/kernel/abi.h>
+#include <qdb/kernel/execution_context.h>
 #include <qdb/kernel/generated_fwd.h>
 #include <qdb/kernel/kept_inputs.h>
 #include <qdb/modules/qumirdb_runtime.h>
@@ -459,6 +460,11 @@ public:
     TSourceTask* Scan() const;
     // The late window rows its kernel dropped (qdb_kernel_late_window_rows); any thread may call it.
     uint64_t LateWindowRows() const;
+    // Before the task is scheduled: from then on it keeps the windows its kernel closes on watermarks
+    // (qdb_kernel_window_closed) until TakeClosedWindows. Off by default, as a local run takes none.
+    void RecordClosedWindows();
+    // The windows closed since the last call, with when; any thread may call it.
+    std::vector<TClosedWindows::TWindow> TakeClosedWindows();
 
 private:
     // Fetches what Status_ asks for; port gets the input that answered. Every call
@@ -477,6 +483,8 @@ private:
     // goes first.
     TKeptInputs Kept_;
     std::atomic<uint64_t> LateWindowRows_ = 0;
+    // Null unless RecordClosedWindows.
+    std::unique_ptr<TClosedWindows> ClosedWindows_;
     // Opaque: the kernel's create made it.
     void* State_ = nullptr;
     // What the last execute asked for. The first call has no input, as after

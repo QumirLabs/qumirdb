@@ -29,6 +29,7 @@
 #include <qdb/plan/build.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/pipeline.h>
+#include <qdb/plan/types/date.h>
 #include <qdb/scheduler/impl/threaded_scheduler.h>
 #include <qdb/scheduler/channel.h>
 #include <qdb/scheduler/connections/local.h>
@@ -39,6 +40,8 @@
 #include <qdb/sql/parser.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
+
+#include <llvm/Support/JSON.h>
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>
@@ -1479,6 +1482,34 @@ TEST(DistributedSerialization, TaskGraphMessageRoundTrip) {
     EXPECT_THROW(Decode(decoded, invalid), std::runtime_error);
 }
 
+TEST(DistributedSerialization, WatermarkMessageRoundTrip) {
+    EXPECT_FALSE(is_local_message_v<TWatermarkMessage>);
+    TWatermarkMessage original{
+        .DstTaskId = 17,
+        .Seq = 3,
+        .Time = std::numeric_limits<uint64_t>::max(),
+        .Idle = true,
+        .Dropped = {.Late = 1, .LateWindow = 2, .Duplicate = 3},
+        .Closed = {{.Start = 0, .Micros = 5}, {.Start = 10, .Micros = std::numeric_limits<uint64_t>::max()}},
+    };
+    const auto bytes = Encode(original);
+    TWatermarkMessage decoded;
+    Decode(decoded, bytes);
+    EXPECT_EQ(decoded.DstTaskId, original.DstTaskId);
+    EXPECT_EQ(decoded.Seq, original.Seq);
+    EXPECT_EQ(decoded.Time, original.Time);
+    EXPECT_EQ(decoded.Idle, original.Idle);
+    EXPECT_EQ(decoded.Dropped.Late, original.Dropped.Late);
+    EXPECT_EQ(decoded.Dropped.LateWindow, original.Dropped.LateWindow);
+    EXPECT_EQ(decoded.Dropped.Duplicate, original.Dropped.Duplicate);
+    EXPECT_EQ(decoded.Closed, original.Closed);
+    ExpectPrefixesAndTrailingByteRefused<TWatermarkMessage>(bytes);
+    // Idle follows the task id, the seq and the time.
+    auto invalid = bytes;
+    invalid[24] = 2;
+    EXPECT_THROW(Decode(decoded, invalid), std::runtime_error);
+}
+
 TEST(DistributedSerialization, FilterPartialRoundTrip) {
     EXPECT_FALSE(is_local_message_v<TFilterPartial>);
     for (const bool bloom : {false, true}) {
@@ -2359,12 +2390,13 @@ TEST(DistributedHttp, QueryResultAndErrorKeepTheirStatusCodes) {
 
 namespace {
 
-// Plays the gateway and its query actor: answers in two parts, the second rows or an error,
-// and keeps the confirms of its client.
+// Plays the gateway and its query actor: answers in two parts, the second `last`, rows or an
+// error, and keeps the confirms of its client. A client that takes the progress gets it with the
+// parts, and a part of progress alone between them.
 class TPartsProbe : public IActor {
 public:
-    TPartsProbe(bool failLate, std::vector<uint64_t>& confirms)
-        : FailLate_(failLate)
+    TPartsProbe(std::expected<std::string, NQumir::TError> last, std::vector<uint64_t>& confirms)
+        : Last_(std::move(last))
         , Confirms_(confirms)
     {}
 
@@ -2380,32 +2412,51 @@ public:
             return;
         }
         if (messageId == TExecuteQuery::MessageId) {
+            Progress_ = DeserializeNear<TExecuteQuery>(blob).Progress;
             ctx->Send<TExecuteQueryResponse>(ctx->Sender(), TExecuteQueryResponse{
                 .Response = "x\n1\n",
                 .Timing = TQueryTiming{.Rows = 1, .Planning = 0.1, .KernelBuild = 0.2, .JitLLVM = 0.3},
+                .Progress = Progress({
+                    .Watermark = 10, .Dropped = {.Late = 1}, .Closed = {{.Start = 0, .Micros = 1500}}}),
                 .More = true,
                 .Seq = 1,
             });
             return;
         }
         ASSERT_EQ(messageId, TFetchQueryResult::MessageId);
-        if (FailLate_) {
+        if (Progress_ && !ProgressSent_) {
+            ProgressSent_ = true;
             ctx->Send<TExecuteQueryResponse>(ctx->Sender(), TExecuteQueryResponse{
-                .Response = std::unexpected(NQumir::TError("query failed")),
+                .Response = "",
+                .Timing = TQueryTiming{.Rows = 1, .Planning = 0.1, .KernelBuild = 0.2, .JitLLVM = 0.3},
+                .Progress = Progress({.Watermark = 20, .Dropped = {.Late = 2, .Duplicate = 1},
+                    .Closed = {{.Start = 10, .Micros = 2}, {.Start = 15, .Micros = 12345678}}}),
+                .More = true,
             });
+            return;
+        }
+        if (!Last_) {
+            ctx->Send<TExecuteQueryResponse>(ctx->Sender(), TExecuteQueryResponse{.Response = Last_});
         } else {
             ctx->Send<TExecuteQueryResponse>(ctx->Sender(), TExecuteQueryResponse{
-                .Response = "2\n",
+                .Response = Last_,
                 .Timing = TQueryTiming{
                     .Rows = 2, .Dropped = {.Late = 3, .LateWindow = 4, .Duplicate = 5}, .Planning = 0.1,
                     .KernelBuild = 0.2, .JitLLVM = 0.3, .Execute = 0.5},
+                .Progress = Progress({.Watermark = 30, .Dropped = {.Late = 3, .LateWindow = 4, .Duplicate = 5}}),
             });
         }
     }
 
 private:
-    bool FailLate_;
+    std::optional<TQueryProgress> Progress(TQueryProgress progress) const {
+        return Progress_ ? std::optional(std::move(progress)) : std::nullopt;
+    }
+
+    std::expected<std::string, NQumir::TError> Last_;
     std::vector<uint64_t>& Confirms_;
+    bool Progress_ = false;
+    bool ProgressSent_ = false;
 };
 
 } // namespace
@@ -2438,7 +2489,11 @@ TEST(DistributedHttp, AnswerPartsAreChunksAndALateErrorAbortsTheBody) {
         NNet::TFuture<void> serving;
         TTestCluster cluster;
         std::vector<uint64_t> confirms;
-        const auto gateway = cluster.Follower.Register(std::make_unique<TPartsProbe>(failLate, confirms));
+        std::expected<std::string, NQumir::TError> last = "2\n";
+        if (failLate) {
+            last = std::unexpected(NQumir::TError("query failed"));
+        }
+        const auto gateway = cluster.Follower.Register(std::make_unique<TPartsProbe>(last, confirms));
         auto router = NHttp::CreateRouter(&cluster.Follower.Runtime(), gateway, {}, {});
         NNet::TRequest request(std::string("POST /api/run ") + (http10 ? "HTTP/1.0" : "HTTP/1.1")
                 + "\r\nContent-Length: 0\r\n\r\n",
@@ -2470,6 +2525,84 @@ TEST(DistributedHttp, AnswerPartsAreChunksAndALateErrorAbortsTheBody) {
         }
         // An unended chunked body closes the connection.
         EXPECT_EQ(response.IsComplete(), http10 || !failLate);
+    }
+}
+
+// Accept: text/event-stream asks for the answer as server-sent events: a `rows` event with each
+// part's rows as they are, data line by data line, and a `progress` event with the JSON of each
+// part that has W, also of a part without rows; the totals of the trailers are the `end` event.
+// A late error is an `error` event, and the body has no last chunk, as the plain one; so are rows
+// with a CR, which an event would end a line at.
+TEST(DistributedHttp, EventStreamAnswersRowsProgressAndTheEnd) {
+    const auto chunk = [](const std::string& data) {
+        std::array<char, 16> size{};
+        const auto end = std::to_chars(size.data(), size.data() + size.size(), data.size(), 16).ptr;
+        return std::string(size.data(), end) + "\r\n" + data + "\r\n";
+    };
+    const std::string parts =
+        "HTTP/1.1 200 OK\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Content-Type: text/event-stream; charset=utf-8\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "X-Qdb-JitLLVM-Seconds: 0.300000\r\n"
+        "X-Qdb-KernelBuild-Seconds: 0.200000\r\n"
+        "X-Qdb-Planning-Seconds: 0.100000\r\n"
+        "\r\n"
+        + chunk("event: rows\ndata: x\ndata: 1\ndata: \n\n"
+            "event: progress\ndata: {\"watermark\":10,\"late_rows\":1,\"late_window_rows\":0,\"duplicate_rows\":0,"
+            "\"closed_windows\":[{\"window_start\":0,\"delay_ms\":1.500}]}\n\n")
+        + chunk("event: progress\ndata: {\"watermark\":20,\"late_rows\":2,\"late_window_rows\":0,\"duplicate_rows\":1,"
+            "\"closed_windows\":[{\"window_start\":10,\"delay_ms\":0.002},"
+            "{\"window_start\":15,\"delay_ms\":12345.678}]}\n\n");
+    // A data line for each line of the error.
+    auto error = NQumir::TError("query failed").ToString();
+    for (auto pos = error.find('\n'); pos != std::string::npos; pos = error.find('\n', pos + 1)) {
+        error.insert(pos + 1, "data: ");
+    }
+    struct TCase {
+        std::expected<std::string, NQumir::TError> Last;
+        std::string End;
+    };
+    for (const auto& [last, end] : std::vector<TCase>{
+             {"2\n", chunk("event: rows\ndata: 2\ndata: \n\n"
+                 "event: progress\ndata: {\"watermark\":30,\"late_rows\":3,\"late_window_rows\":4,\"duplicate_rows\":5,"
+                 "\"closed_windows\":[]}\n\n"
+                 "event: end\ndata: {\"rows\":2,\"execute_seconds\":0.500000,\"late_rows\":3,\"late_window_rows\":4,"
+                 "\"duplicate_rows\":5}\n\n") + "0\r\n\r\n"},
+             {std::unexpected(NQumir::TError("query failed")), chunk("event: error\ndata: " + error + "\n\n")},
+             {"2\r\n", chunk("event: error\ndata: the answer has a carriage return, which an event stream cannot "
+                 "carry; ask without Accept: text/event-stream\n\n")},
+         }) {
+        SCOPED_TRACE(end);
+        // Declared before the cluster: it goes once the loops are joined.
+        NNet::TFuture<void> serving;
+        TTestCluster cluster;
+        std::vector<uint64_t> confirms;
+        const auto gateway = cluster.Follower.Register(std::make_unique<TPartsProbe>(last, confirms));
+        auto router = NHttp::CreateRouter(&cluster.Follower.Runtime(), gateway, {}, {});
+        NNet::TRequest request("POST /api/run HTTP/1.1\r\nAccept: text/html, Text/Event-Stream; q=0.9\r\n"
+                "Content-Length: 0\r\n\r\n",
+            [](char*, size_t) -> NNet::TFuture<ssize_t> { co_return 0; });
+        std::string output;
+        NNet::TResponse response([&](const void* data, size_t size) -> NNet::TFuture<ssize_t> {
+            output.append(static_cast<const char*>(data), size);
+            co_return size;
+        });
+        bool handled = false;
+        std::exception_ptr failure;
+        cluster.Follower.RunOnHome([&] {
+            serving = HandleAndNote(*router, request, response, handled, failure);
+        });
+        cluster.PumpUntil([&] {
+            return handled && confirms.size() == 2;
+        });
+        ASSERT_TRUE(handled);
+        ASSERT_FALSE(failure);
+        // The part without rows confirms no chunk.
+        EXPECT_EQ(confirms, (std::vector<uint64_t>{1, 0}));
+        EXPECT_EQ(output, parts + end);
+        EXPECT_EQ(response.IsComplete(), last.has_value() && last->find('\r') == std::string::npos);
     }
 }
 
@@ -4384,30 +4517,6 @@ TEST(DistributedScheduler, ComputeActorReportsAWatermarkOutOfOrder) {
     cluster.Pump();
 }
 
-// The query actor confirms chunks only, so watermarks would close the result sink's window and
-// stall the query. The sink whose peer is the query actor takes none: a watermark fails the
-// query, as at a local reader that takes none.
-TEST(DistributedScheduler, ResultSinkFailsOnAWatermarkItsQueryActorWouldNeverConfirm) {
-    using namespace NQdb::NScheduler;
-    auto resources = std::make_shared<TRuntimeResources>();
-    resources->Scheduler.WorkerCount = 2;
-    TTestCluster cluster;
-    std::map<std::string, int> statuses;
-    std::vector<std::string> errors;
-    const auto query = cluster.Follower.Register(std::make_unique<TReportProbe>(statuses, errors));
-    const auto peer = cluster.Follower.Register(std::make_unique<TBlackHole>());
-    const auto actor = cluster.SpawnComputeActor(resources, cluster.Follower);
-    cluster.Follower.Send<TTaskGraphMessage>(query, actor, GraphMessage(RelaySpec(), RelayEndpoints(query, peer)));
-    cluster.Follower.Send<TWatermarkMessage>(peer, actor, TWatermarkMessage{.DstTaskId = 2, .Seq = 1, .Time = 15});
-    cluster.PumpUntil([&] {
-        return !errors.empty();
-    });
-    ASSERT_EQ(errors.size(), 1u);
-    EXPECT_NE(errors[0].find("a watermark reached a reader that takes none"), std::string::npos) << errors[0];
-    cluster.Follower.Send<TPoison>(query, actor, TPoison{});
-    cluster.Pump();
-}
-
 namespace {
 
 // Event times First, First + Step, ... up to Last, in batches of Batch rows. Its watermark is
@@ -6002,8 +6111,11 @@ TChunkedBody DecodeChunked(std::string_view response)
 // bytes, as a client that reads that far; once Gone they fail, as after a hang-up. Declared
 // before the cluster: the request goes once the loops are joined.
 struct TStreamedRun {
-    TStreamedRun()
-        : Request("POST /api/run HTTP/1.1\r\nContent-Length: " + std::to_string(Body.size()) + "\r\n\r\n",
+    // `headers` are header lines, each with its CRLF.
+    explicit TStreamedRun(std::string sql = StreamedSql, const std::string& headers = {})
+        : Sql(std::move(sql))
+        , Request("POST /api/run HTTP/1.1\r\n" + headers + "Content-Length: " + std::to_string(Body.size())
+                + "\r\n\r\n",
             [this](char* buffer, size_t size) -> NNet::TFuture<ssize_t> {
                 const auto copied = std::min(size, Body.size());
                 std::memcpy(buffer, Body.data(), copied);
@@ -6124,7 +6236,7 @@ struct TStreamedRun {
         }
     }
 
-    std::string Sql = StreamedSql;
+    std::string Sql;
     std::string_view Body = Sql;
     std::chrono::milliseconds WriteTimeout{0};
     THangUp HangUp;
@@ -6860,6 +6972,184 @@ TEST(DistributedScheduler, QueryActorCountsTheLateAndDuplicateRowsOfEveryLane) {
     EXPECT_EQ(local.Late, total.Late);
     EXPECT_EQ(local.LateWindow, 0u);
     EXPECT_EQ(local.Duplicate, total.Duplicate);
+}
+
+namespace {
+
+// The events of a text/event-stream body (WHATWG HTML, "Server-sent events"): the name of each and
+// its data lines joined with LF.
+std::vector<std::pair<std::string, std::string>> ParseEvents(std::string_view body)
+{
+    std::vector<std::pair<std::string, std::string>> events;
+    std::string name;
+    std::optional<std::string> data;
+    while (!body.empty()) {
+        const auto end = std::min(body.find('\n'), body.size());
+        const auto line = body.substr(0, end);
+        body.remove_prefix(std::min(end + 1, body.size()));
+        if (line.empty()) {
+            events.emplace_back(std::exchange(name, {}), std::exchange(data, std::nullopt).value_or(""));
+        } else if (line.starts_with("event: ")) {
+            name = line.substr(7);
+        } else if (line.starts_with("data: ")) {
+            data = (data ? *data + "\n" : std::string()) + std::string(line.substr(6));
+        }
+    }
+    return events;
+}
+
+uint64_t JsonCount(const llvm::json::Object& object, llvm::StringRef key)
+{
+    const auto value = object.getInteger(key);
+    EXPECT_TRUE(value && *value >= 0) << key.str();
+    return value ? static_cast<uint64_t>(*value) : 0;
+}
+
+TDroppedRows JsonDropped(const llvm::json::Object& object)
+{
+    return {
+        .Late = JsonCount(object, "late_rows"),
+        .LateWindow = JsonCount(object, "late_window_rows"),
+        .Duplicate = JsonCount(object, "duplicate_rows"),
+    };
+}
+
+// The value of trailer `name` of a chunked body.
+uint64_t TrailerCount(const std::string& trailers, const std::string& name)
+{
+    const auto start = trailers.find(name + ": ");
+    EXPECT_NE(start, std::string::npos) << name;
+    uint64_t count = 0;
+    if (start != std::string::npos) {
+        const auto* first = trailers.data() + start + name.size() + 2;
+        std::from_chars(first, trailers.data() + trailers.size(), count);
+    }
+    return count;
+}
+
+} // namespace
+
+// Two partitions of 10^6 rows of a stream, whose W rises with each batch of 2^18 rows; their times go
+// back by up to 20 ms, past a lateness of 5 ms, and repeat keys within 10 s. Asked for text/event-stream,
+// a windowed aggregate over them answers its plain answer as `rows` events, and `progress` events as W
+// at the result sink rises: the counts grow to the totals that the plain answer sends as trailers and
+// that the `end` event repeats, and each window that W closed at the result sink, those that start
+// before the last W, has its close delay once. With no row through the WHERE no window opens, and W
+// rises all the same.
+TEST(DistributedScheduler, QueryActorSendsTheProgressOfAStream) {
+    const auto table = TSyntheticTable::Load("[synthetic]\nseed = 5\npartitions = 2\nrows = 1000000\nrate = 1000\n"
+        "start = 2026-01-01T00:00:00Z\njitter = 20000\nlateness = 5000\ntime = ts\n"
+        "columns = part partition, k i64 0 99999\ndedup_key = k\ndedup_ttl = 10000000\n", "late").value();
+    TQueryCluster cluster;
+    cluster.TableResolver = [table](const std::string&) {
+        return table;
+    };
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TExternalModuleCatalog catalog;
+    const TCompilerFactory compilers = [&] {
+        return std::make_unique<NCompiler::TQueryCompiler>(TestModuleBase(), catalog,
+            [table](NQumir::NAst::TTypeFactory& types, std::string_view) -> std::expected<TOperatorPtr, NQumir::TError> {
+                return NQumir::MakeIntrusive<TSourceOperator>(types, table, table->Path());
+            });
+    };
+    const auto answer = [&](TStreamedRun& run) {
+        run.Start(cluster, cluster.Cluster.Follower.Register(std::unique_ptr<IActor>(CreateGatewayActor(
+            compilers, cluster.Settings, cluster.Cluster.Compile, ProbeLog(run.Log)))));
+        run.Read(cluster);
+        cluster.Cluster.PumpUntil([&] {
+            return run.Handled;
+        });
+        EXPECT_TRUE(run.Handled);
+        EXPECT_FALSE(run.Failure);
+        EXPECT_TRUE(run.Output.starts_with("HTTP/1.1 200 OK\r\n")) << run.Output.substr(0, 1000);
+        return DecodeChunked(run.Output);
+    };
+    const std::string hop = " FROM HOP(late, ts, INTERVAL '10' SECOND, INTERVAL '10' SECOND)";
+    for (const std::string sql : {
+             "SELECT window_start, count(*) AS n" + hop + " GROUP BY window_start",
+             "SELECT window_start, count(*) AS n" + hop + " WHERE k < 0 GROUP BY window_start",
+         }) {
+        SCOPED_TRACE(sql);
+        TStreamedRun plainRun(sql);
+        const auto plain = answer(plainRun);
+        ASSERT_TRUE(plain.Ended);
+        TStreamedRun eventsRun(sql, "Accept: text/event-stream\r\n");
+        const auto body = answer(eventsRun);
+        ASSERT_TRUE(body.Ended);
+        EXPECT_NE(eventsRun.Output.find("\r\nContent-Type: text/event-stream; charset=utf-8\r\n"), std::string::npos);
+
+        const auto events = ParseEvents(body.Data);
+        ASSERT_FALSE(events.empty());
+        EXPECT_EQ(events.back().first, "end");
+        std::string rows;
+        uint64_t watermark = 0;
+        size_t progress = 0;
+        TDroppedRows dropped;
+        std::vector<uint64_t> closed;
+        for (size_t i = 0; i + 1 < events.size(); ++i) {
+            const auto& [name, data] = events[i];
+            if (name == "rows") {
+                rows += data;
+                continue;
+            }
+            ASSERT_EQ(name, "progress");
+            auto json = llvm::json::parse(data);
+            ASSERT_TRUE(static_cast<bool>(json)) << llvm::toString(json.takeError());
+            const auto* object = json->getAsObject();
+            ASSERT_TRUE(object);
+            // A progress event goes out only when W rose.
+            const auto time = JsonCount(*object, "watermark");
+            EXPECT_GT(time, watermark);
+            watermark = time;
+            ++progress;
+            const auto counts = JsonDropped(*object);
+            EXPECT_GE(counts.Late, dropped.Late);
+            EXPECT_GE(counts.LateWindow, dropped.LateWindow);
+            EXPECT_GE(counts.Duplicate, dropped.Duplicate);
+            dropped = counts;
+            const auto* windows = object->getArray("closed_windows");
+            ASSERT_TRUE(windows);
+            for (const auto& window : *windows) {
+                const auto* entry = window.getAsObject();
+                ASSERT_TRUE(entry);
+                closed.push_back(JsonCount(*entry, "window_start"));
+                EXPECT_TRUE(entry->getNumber("delay_ms"));
+            }
+        }
+        EXPECT_GT(progress, 0u);
+        EXPECT_EQ(rows.substr(0, rows.find('\n')), plain.Data.substr(0, plain.Data.find('\n')));
+        EXPECT_EQ(SortedRows(rows), SortedRows(plain.Data));
+
+        auto end = llvm::json::parse(events.back().second);
+        ASSERT_TRUE(static_cast<bool>(end)) << llvm::toString(end.takeError());
+        const auto* totals = end->getAsObject();
+        ASSERT_TRUE(totals);
+        const auto total = JsonDropped(*totals);
+        EXPECT_EQ(JsonCount(*totals, "rows"), TrailerCount(plain.Trailers, "X-Qdb-Rows"));
+        EXPECT_EQ(total.Late, TrailerCount(plain.Trailers, "X-Qdb-Late-Rows"));
+        EXPECT_EQ(total.LateWindow, TrailerCount(plain.Trailers, "X-Qdb-Late-Window-Rows"));
+        EXPECT_EQ(total.Duplicate, TrailerCount(plain.Trailers, "X-Qdb-Duplicate-Rows"));
+        EXPECT_GT(total.Late, 0u);
+        EXPECT_GT(total.Duplicate, 0u);
+        EXPECT_LE(dropped.Late, total.Late);
+        EXPECT_LE(dropped.Duplicate, total.Duplicate);
+
+        std::set<std::string> before;
+        for (const auto& row : SortedRows(plain.Data)) {
+            const auto start = row.substr(0, row.find(','));
+            const auto micros = ParseTimestamp(start);
+            ASSERT_TRUE(micros) << start;
+            if (static_cast<uint64_t>(*micros) < watermark) {
+                before.insert(start);
+            }
+        }
+        std::set<std::string> delayed;
+        for (const auto start : closed) {
+            EXPECT_TRUE(delayed.insert(FormatTimestamp(static_cast<int64_t>(start))).second) << start;
+        }
+        EXPECT_EQ(delayed, before);
+        EXPECT_EQ(before.empty(), sql.find("WHERE") != std::string::npos);
+    }
 }
 
 // A stream whose watermark is the last time of its batch, unchecked (TMockSource): its second batch

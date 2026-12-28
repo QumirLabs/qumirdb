@@ -251,6 +251,22 @@ public:
         return Task_.LateWindowRows();
     }
 
+    // Before the first run: keep the windows the kernel closes (TKernelTask::RecordClosedWindows).
+    void RecordClosedWindows()
+    {
+        Task_.RecordClosedWindows();
+    }
+
+    // The starts of the windows closed since the last call.
+    std::vector<uint64_t> TakeClosedWindows()
+    {
+        std::vector<uint64_t> starts;
+        for (const auto& window : Task_.TakeClosedWindows()) {
+            starts.push_back(window.Start);
+        }
+        return starts;
+    }
+
     // What the kernel holds in the task's heap, its outputs not included.
     size_t HeapBytes()
     {
