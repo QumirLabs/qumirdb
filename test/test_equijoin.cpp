@@ -19,7 +19,7 @@
 #include <qdb/plan/passes/qualify_columns.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/passes/typing.h>
-#include <qdb/sexp/parser.h>
+#include <qdb/lang/sexp/parser.h>
 
 #include <qumir/parser/ast.h>
 #include <qumir/parser/core/lexer.h>

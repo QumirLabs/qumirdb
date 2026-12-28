@@ -15,7 +15,7 @@
 #include <qdb/plan/pipeline.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
-#include <qdb/sexp/parser.h>
+#include <qdb/lang/sexp/parser.h>
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>

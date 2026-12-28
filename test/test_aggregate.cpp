@@ -25,7 +25,7 @@
 #include <qdb/plan/passes/column_pruning.h>
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/pipeline.h>
-#include <qdb/sexp/parser.h>
+#include <qdb/lang/sexp/parser.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>

@@ -3,8 +3,8 @@
 #include <qdb/kernel/query_modules.h>
 #include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/plan_print.h>
-#include <qdb/sexp/parser.h>
-#include <qdb/sexp/printer.h>
+#include <qdb/lang/sexp/parser.h>
+#include <qdb/lang/sexp/printer.h>
 #include <qdb/lang/sql/parser.h>
 
 #include <qumir/parser/core/lexer.h>

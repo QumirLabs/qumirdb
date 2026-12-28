@@ -45,8 +45,8 @@ add_library(qumirdb
     plan/ops/cte_ref.cpp
     plan/ops/cte_consumer.cpp
     plan/ops/hop.cpp
-    sexp/printer.cpp
-    sexp/parser.cpp
+    lang/sexp/printer.cpp
+    lang/sexp/parser.cpp
     lang/sql/ast.cpp
     lang/sql/lexer.cpp
     lang/sql/parser.cpp
