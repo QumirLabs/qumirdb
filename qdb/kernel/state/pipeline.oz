@@ -431,20 +431,6 @@
           (= r (+ r 1))))
       (= out [at] bytes)))
 
-  ;; The rows of n a selection keeps; a null one keeps all.
-  (fun qdb_selected_rows ((var selection <ptr u8>) (var n i64)) -> i64
-    (block
-      (if (== (cast selection i64) 0)
-        (block (return n)))
-      (var selected = 0)
-      (var r = 0)
-      (while (< r n)
-        (block
-          (if (!= (index selection r) (: 0 u8))
-            (block (= selected (+ selected 1))))
-          (= r (+ r 1))))
-      (return selected)))
-
   ;; `selected` is the rows the view selects, or -1 when no step has counted
   ;; them; returns them, counted if the step needed them.
   (fun qdb_project_step

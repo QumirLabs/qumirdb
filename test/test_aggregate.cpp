@@ -2914,6 +2914,43 @@ TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {
         EXPECT_TRUE(run.Finish().empty());
     }
 
+    // A lane shorter than the sample stops once it has too many groups for all of it.
+    {
+        const TPartialAggregatePolicy sixGroups{.SampleRows = 12, .MinReduction = 2, .MaxGroups = 1 << 20};
+        NTest::TStageKernelRun run(passing.Kernel.Slot, words(passing, sixGroups));
+        TBatch first{{1, 2, 3, 4, 5, 6}, {10, 20, 30, 40, 50, 60}};
+        run.Add(first.RowSet());
+        EXPECT_TRUE(run.TakeOutputs().empty());
+        TBatch second{{7}, {70}};
+        run.Add(second.RowSet());
+        EXPECT_EQ(sums(run.TakeOutputs()), (TOutputs{{7, 280}}));
+        TBatch third{{7, 7}, {80, 90}};
+        run.Add(third.RowSet());
+        EXPECT_EQ(sums(run.TakeOutputs()), (TOutputs{{2, 170}}));
+        EXPECT_TRUE(run.Finish().empty());
+
+        // The same groups in cycles: no key of the first batch repeats, but they are
+        // few enough for the sample, so the table keeps hashing to the end.
+        NTest::TStageKernelRun cycles(passing.Kernel.Slot, words(passing, sixGroups));
+        for (int cycle = 0; cycle < 3; ++cycle) {
+            cycles.Add(first.RowSet());
+        }
+        EXPECT_TRUE(cycles.TakeOutputs().empty());
+        EXPECT_EQ(sums(cycles.Finish()), (TOutputs{{6, 630}}));
+    }
+
+    // The rows a selection drops do not count: the four groups have one row each.
+    {
+        NTest::TStageKernelRun run(passing.Kernel.Slot, words(passing, judgeAfterFour));
+        TBatch sample{{1, 9, 2, 9, 3, 9, 4, 9}, {10, 0, 20, 0, 30, 0, 40, 0}};
+        std::vector<uint8_t> selection{1, 0, 1, 0, 1, 0, 1, 0};
+        auto rows = sample.RowSet();
+        rows.Selection = selection.data();
+        run.Add(rows);
+        EXPECT_EQ(sums(run.TakeOutputs()), (TOutputs{{4, 100}}));
+        EXPECT_TRUE(run.Finish().empty());
+    }
+
     // Repeated keys: the sample reduces, so the table keeps hashing to the end.
     {
         NTest::TStageKernelRun run(passing.Kernel.Slot, words(passing, judgeAfterFour));

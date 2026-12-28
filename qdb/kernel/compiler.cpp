@@ -307,7 +307,9 @@ constexpr const char* CacheSchemaVersion = "v1";
 // A row table entry holds the row pointer above the salt, not below it.
 // The windowed aggregate passes its bound on after the windows it closes, and reports each one to
 // qdb_kernel_window_closed, which qumirdb.oz gains.
-constexpr const char* KernelLibVersion = "123";
+// A lane of a partial aggregate stops as soon as its groups are too many for the whole sample, and
+// counts the rows a filter kept; qumirdb.oz takes qdb_selected_rows from state/pipeline.oz.
+constexpr const char* KernelLibVersion = "124";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(
