@@ -140,15 +140,29 @@ private:
     }
 };
 
+// A window that a windowed aggregate closed on a watermark, by its start, and a time in
+// microseconds of the sender's clock: between compute actors, how long ago it closed; from the
+// result sink to the query actor, its close delay (wiki Stream-correctness-plan, stage 6).
+struct TWindowClose {
+    uint64_t Start = 0;
+    uint64_t Micros = 0;
+
+    bool operator==(const TWindowClose&) const = default;
+};
+
 // An event-time watermark of a sink's input lane (NScheduler::TWatermark), or with Idle its
 // idle mark. It takes the next Seq of its DstTaskId, between the chunks it came between, so the
-// gap check and TDataConfirm treat it as a chunk of 0 bytes.
+// gap check and TDataConfirm treat it as a chunk of 0 bytes. It carries the query's progress
+// while it runs, as TFinish does at the end: the dropped rows that no message of the sender
+// carried before, and the windows closed upstream of the sink.
 struct TWatermarkMessage {
     static constexpr NNet::NActors::TMessageId MessageId = 208;
     uint64_t DstTaskId = 0;
     uint64_t Seq = 0;
     uint64_t Time = 0;
     bool Idle = false;
+    TDroppedRows Dropped;
+    std::vector<TWindowClose> Closed;
 };
 
 // What a sink sends its source, in Seq order.
@@ -159,8 +173,8 @@ struct TFinish {
     static constexpr NNet::NActors::TMessageId MessageId = 201;
     uint64_t DstTaskId = 0;
     // The late and the duplicate rows the sender's scans dropped and the late window rows its windowed
-    // aggregates dropped, and those of the finishes it got, which no finish of its own carried before:
-    // the result's finish brings the query actor all of them.
+    // aggregates dropped, and those of the finishes and watermarks it got, which no finish or watermark
+    // of its own carried before: the result sink's watermarks and finish bring the query actor all of them.
     TDroppedRows Dropped;
 };
 
@@ -224,6 +238,9 @@ struct TTaskGraphMessage {
     // SerializeKernelImage bytes of the query's kernels, which the spec's records index.
     std::string KernelImage;
     std::vector<TRemoteEndpoint> Endpoints;
+    // Its windowed aggregates report the windows they close, for a client that takes the
+    // progress (TExecuteQuery::Progress); a plain answer keeps none.
+    bool ClosedWindows = false;
 };
 
 // TODO: Fetch is local, do we need a message for it ?
@@ -256,6 +273,9 @@ struct TExecuteQuery {
     // The scheduler workers to lower the plan for, e.g. those of the whole
     // cluster; without it the query actor's own settings decide.
     std::optional<size_t> PlanWidth;
+    // The client takes the query's progress (TExecuteQueryResponse::Progress), also in parts
+    // without rows.
+    bool Progress = false;
 };
 
 // What a distributed run spent, like the local run: Planning is prepare after
@@ -274,6 +294,16 @@ struct TQueryTiming {
     double Execute = 0;
 };
 
+// The query's progress since the last part (wiki Stream-correctness-plan, stage 6): the window
+// bound at the result sink's input, the output of the last merge before it (HOP's W', the start of
+// the first window that holds the event-time W, in the units of the stream's time column); the
+// dropped rows so far; the windows closed below it since the last part, with their close delays.
+struct TQueryProgress {
+    uint64_t WindowBound = 0;
+    TDroppedRows Dropped;
+    std::vector<TWindowClose> Closed;
+};
+
 // Query actor -> client: the next part of the answer, sent as soon as the rows come.
 // An error ends the answer, also after parts with rows.
 struct TExecuteQueryResponse {
@@ -284,6 +314,8 @@ struct TExecuteQueryResponse {
     bool Unavailable = false;
     // Set for an executed query only; Rows, Dropped and Execute are final in the last part.
     std::optional<TQueryTiming> Timing;
+    // For a client that takes progress: set when W rose since the last part, the last part too.
+    std::optional<TQueryProgress> Progress;
     // More parts follow: the client asks for the next one with TFetchQueryResult, and
     // confirms this one with TDataConfirm of Seq once written, which lets the rows flow.
     bool More = false;
@@ -327,8 +359,13 @@ struct TGraphBuilt {
     };
     // Their sources may wait for rows from outside: the actor binds their wakes.
     std::vector<TScan> Scans;
-    // They drop the late rows of closed windows (TKernelTask::LateWindowRows).
-    std::vector<const NScheduler::TKernelTask*> WindowedAggregates;
+    // They drop the late rows of closed windows (TKernelTask::LateWindowRows) and record the windows
+    // they close (TKernelTask::RecordClosedWindows).
+    struct TWindowedAggregate {
+        NScheduler::TTaskNode* Node = nullptr;
+        NScheduler::TKernelTask* Task = nullptr;
+    };
+    std::vector<TWindowedAggregate> WindowedAggregates;
     std::string Error;
 };
 

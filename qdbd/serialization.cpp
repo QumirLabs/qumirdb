@@ -27,6 +27,8 @@ using NQdb::NRemote::TFilterPartial;
 using NQdb::NRemote::TRemoteEndpoint;
 using NQdb::NRemote::TSpawnComputeActorResponse;
 using NQdb::NRemote::TTaskGraphMessage;
+using NQdb::NRemote::TWatermarkMessage;
+using NQdb::NRemote::TWindowClose;
 
 static_assert(std::endian::native == std::endian::little, "the chunk layout on the wire is little-endian");
 
@@ -186,6 +188,7 @@ void Write(TWriter& writer, const TTaskGraphMessage& message) {
         writer.Value<uint16_t>(endpoint.PeerActor.Cookie());
         writer.Value<uint64_t>(endpoint.PeerTaskId);
     }
+    writer.Value<uint8_t>(message.ClosedWindows);
 }
 
 // The partial's counts, then the hashes, the Bloom words and the key ranges,
@@ -205,6 +208,22 @@ void Write(TWriter& writer, const TFilterPartial& message) {
     for (const auto& range : partial.KeyRanges) {
         writer.Value(std::bit_cast<uint64_t>(range.Min));
         writer.Value(std::bit_cast<uint64_t>(range.Max));
+    }
+}
+
+// The watermark, the dropped rows, then the closed windows after their count.
+void Write(TWriter& writer, const TWatermarkMessage& message) {
+    writer.Value<uint64_t>(message.DstTaskId);
+    writer.Value<uint64_t>(message.Seq);
+    writer.Value<uint64_t>(message.Time);
+    writer.Value<uint8_t>(message.Idle);
+    writer.Value<uint64_t>(message.Dropped.Late);
+    writer.Value<uint64_t>(message.Dropped.LateWindow);
+    writer.Value<uint64_t>(message.Dropped.Duplicate);
+    writer.Value<uint32_t>(message.Closed.size());
+    for (const auto& window : message.Closed) {
+        writer.Value<uint64_t>(window.Start);
+        writer.Value<uint64_t>(window.Micros);
     }
 }
 
@@ -829,6 +848,42 @@ void DeserializeFrom(TTaskGraphMessage& message, TBlob& blob) {
         endpoint.PeerActor = TActorId(node, actor, cookie);
         endpoint.PeerTaskId = reader.Value<uint64_t>();
         result.Endpoints.push_back(endpoint);
+    }
+    result.ClosedWindows = Flag(reader.Value<uint8_t>());
+    reader.Finish();
+    message = std::move(result);
+}
+
+template<>
+size_t SerializedSize(const TWatermarkMessage& message) {
+    return CountedSize(message);
+}
+
+template<>
+void SerializeTo(const TWatermarkMessage& message, std::span<char> out) {
+    WriteExactly(message, out);
+}
+
+template<>
+void DeserializeFrom(TWatermarkMessage& message, TBlob& blob) {
+    TReader reader(blob);
+    TWatermarkMessage result{
+        .DstTaskId = reader.Value<uint64_t>(),
+        .Seq = reader.Value<uint64_t>(),
+        .Time = reader.Value<uint64_t>(),
+        .Idle = Flag(reader.Value<uint8_t>()),
+    };
+    result.Dropped.Late = reader.Value<uint64_t>();
+    result.Dropped.LateWindow = reader.Value<uint64_t>();
+    result.Dropped.Duplicate = reader.Value<uint64_t>();
+    const auto count = reader.Value<uint32_t>();
+    if (count > reader.Remaining() / sizeof(TWindowClose)) {
+        Invalid("truncated closed windows");
+    }
+    result.Closed.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto start = reader.Value<uint64_t>();
+        result.Closed.push_back({.Start = start, .Micros = reader.Value<uint64_t>()});
     }
     reader.Finish();
     message = std::move(result);

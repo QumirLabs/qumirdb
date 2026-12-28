@@ -29,7 +29,7 @@ enum class EWindowing {
     // Stream only by HOP over it, which is refused.
     WindowedStream,
     // The windows of an aggregate over a windowed stream, through filters and projections:
-    // the aggregate takes the watermarks, so nothing else reads its windows.
+    // its watermarks pass only row-by-row operators, so nothing else reads its windows.
     AggregatedStream,
 };
 

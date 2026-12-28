@@ -7,8 +7,11 @@
 
 #include "router.h"
 
+#include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -31,6 +34,69 @@ constexpr size_t MaxPlanWidth = 4096;
 // A part (up to the sink's window) goes out in chunks of this size, each with its own write
 // timeout: the clock then counts the client's progress, so a slow but steady reader keeps its query.
 constexpr size_t WriteSliceBytes = 64 << 10;
+
+// Whether an Accept header names text/event-stream; media types are case-insensitive.
+bool AcceptsEventStream(std::string_view accept) {
+    std::string lower(accept);
+    std::ranges::transform(lower, lower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return lower.find("text/event-stream") != std::string::npos;
+}
+
+// An event of a text/event-stream (WHATWG HTML, "Server-sent events"): a data line per line of
+// `data`, which ends at CR, LF or CRLF as a line of the stream does. The client joins them with LF,
+// so `data` without a CR comes back as it is.
+std::string Event(std::string_view name, std::string_view data) {
+    std::string event = "event: ";
+    event += name;
+    event += '\n';
+    for (;;) {
+        const auto end = data.find_first_of("\r\n");
+        event += "data: ";
+        event += data.substr(0, end);
+        event += '\n';
+        if (end == std::string_view::npos) {
+            break;
+        }
+        data.remove_prefix(data.substr(end, 2) == "\r\n" ? end + 2 : end + 1);
+    }
+    event += '\n';
+    return event;
+}
+
+// Microseconds as milliseconds with three decimals.
+std::string Milliseconds(uint64_t micros) {
+    auto fraction = std::to_string(micros % 1000);
+    fraction.insert(0, 3 - fraction.size(), '0');
+    return std::to_string(micros / 1000) + "." + fraction;
+}
+
+std::string DroppedJson(const TDroppedRows& dropped) {
+    return "\"late_rows\":" + std::to_string(dropped.Late)
+        + ",\"late_window_rows\":" + std::to_string(dropped.LateWindow)
+        + ",\"duplicate_rows\":" + std::to_string(dropped.Duplicate);
+}
+
+std::string ProgressJson(const TQueryProgress& progress) {
+    std::string json = "{\"window_bound\":" + std::to_string(progress.WindowBound) + ","
+        + DroppedJson(progress.Dropped) + ",\"closed_windows\":[";
+    for (size_t i = 0; i < progress.Closed.size(); ++i) {
+        json += i ? ",{" : "{";
+        json += "\"window_start\":" + std::to_string(progress.Closed[i].Start)
+            + ",\"delay_ms\":" + Milliseconds(progress.Closed[i].Micros) + "}";
+    }
+    return json + "]}";
+}
+
+// The totals the plain answer sends as trailers; an answer without execution has none.
+std::string EndJson(const std::optional<TQueryTiming>& timing) {
+    if (!timing) {
+        return "{}";
+    }
+    return "{\"rows\":" + std::to_string(timing->Rows) + ",\"execute_seconds\":" + std::to_string(timing->Execute)
+        + "," + DroppedJson(timing->Dropped) + "}";
+}
 
 std::optional<size_t> ParsePlanWidth(std::string_view text) {
     while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) {
@@ -87,11 +153,15 @@ struct TRouter final : public IRouter {
                 }
             }
 
+            const auto accept = request.Headers().find("Accept");
+            const bool events = accept != request.Headers().end() && AcceptsEventStream(accept->second);
+
             const auto query = (co_await Runtime->Ask<TSpawnQueryActorResponse>(
                 GatewayId, TSpawnQueryActor{})).ActorId;
             auto reply = Runtime->Ask<TExecuteQueryResponse>(query, TExecuteQuery {
                 .Query = std::move(body),
                 .PlanWidth = planWidth,
+                .Progress = events,
             });
             const auto cancel = CancelOnHangUp(request, query);
             auto part = co_await reply;
@@ -100,7 +170,7 @@ struct TRouter final : public IRouter {
                 co_return co_await SendText(response, part.Response.error().ToString(), "text/plain; charset=utf-8",
                     part.Unavailable ? 503 : 400);
             }
-            co_return co_await SendAnswer(response, query, std::move(part), request.Version() != "HTTP/1.0");
+            co_return co_await SendAnswer(response, query, std::move(part), request.Version() != "HTTP/1.0", events);
         }
 
         co_await SendText(response, "Not Found", "text/plain; charset=utf-8", 404);
@@ -119,11 +189,17 @@ struct TRouter final : public IRouter {
 
     // Each part is a chunk as soon as it comes; the row count, the execution time and the dropped rows
     // are known only at the end, so they are trailers. A late error omits the last chunk to abort the body.
-    // HTTP/1.0 has no chunks (RFC 9112, section 6.1): its body ends with the connection.
-    TFuture<void> SendAnswer(TResponse& response, TActorId query, TExecuteQueryResponse part, bool chunked) {
+    // HTTP/1.0 has no chunks (RFC 9112, section 6.1): its body ends with the connection. With `events`
+    // the body is server-sent events (WritePart), and the totals are its `end` event.
+    TFuture<void> SendAnswer(TResponse& response, TActorId query, TExecuteQueryResponse part, bool chunked,
+        bool events)
+    {
         response.SetStatus(200);
         response.SetHeader("Access-Control-Allow-Origin", "*");
-        response.SetHeader("Content-Type", "text/plain; charset=utf-8");
+        response.SetHeader("Content-Type", events ? "text/event-stream; charset=utf-8" : "text/plain; charset=utf-8");
+        if (events) {
+            response.SetHeader("Cache-Control", "no-cache");
+        }
         if (chunked) {
             response.SetHeader("Transfer-Encoding", "chunked");
         }
@@ -131,7 +207,7 @@ struct TRouter final : public IRouter {
             response.SetHeader("X-Qdb-Planning-Seconds", std::to_string(part.Timing->Planning));
             response.SetHeader("X-Qdb-KernelBuild-Seconds", std::to_string(part.Timing->KernelBuild));
             response.SetHeader("X-Qdb-JitLLVM-Seconds", std::to_string(part.Timing->JitLLVM));
-            if (chunked) {
+            if (chunked && !events) {
                 response.SetHeader("Trailer", "X-Qdb-Rows, X-Qdb-Execute-Seconds, X-Qdb-Late-Rows, "
                     "X-Qdb-Late-Window-Rows, X-Qdb-Duplicate-Rows");
             }
@@ -141,7 +217,7 @@ struct TRouter final : public IRouter {
             // Asked before the write: the query answers it even when the write fails.
             auto next = Runtime->Ask<TExecuteQueryResponse>(query, TFetchQueryResult{});
             if (clientReads) {
-                clientReads = co_await WriteChunk(response, *part.Response);
+                clientReads = co_await WritePart(response, part, events, false);
                 // The written rows let the sink send more; a client that is gone or stalls stops the query.
                 if (clientReads) {
                     Runtime->Send<TDataConfirm>(TActorId{}, query, TDataConfirm{.LastApplied = part.Seq});
@@ -155,12 +231,13 @@ struct TRouter final : public IRouter {
             co_return;
         }
         if (!part.Response) {
-            co_await WriteChunk(response, part.Response.error().ToString());
+            const auto error = part.Response.error().ToString();
+            co_await WriteChunk(response, events ? Event("error", error) : error);
             co_return;
         }
-        if (co_await WriteChunk(response, *part.Response) && chunked) {
+        if (co_await WritePart(response, part, events, true) && chunked) {
             TResponseHeaders trailers;
-            if (part.Timing) {
+            if (part.Timing && !events) {
                 trailers["X-Qdb-Rows"] = std::to_string(part.Timing->Rows);
                 trailers["X-Qdb-Execute-Seconds"] = std::to_string(part.Timing->Execute);
                 trailers["X-Qdb-Late-Rows"] = std::to_string(part.Timing->Dropped.Late);
@@ -169,6 +246,31 @@ struct TRouter final : public IRouter {
             }
             co_await response.WriteLastChunk(trailers);
         }
+    }
+
+    // The rows of a part as they are, or as server-sent events: a `rows` event with them, a `progress`
+    // event when the window bound rose, and after the last part an `end` event. False if the client is
+    // gone or stalls, or after an `error` event for rows with a CR, which the client would read as LF.
+    TFuture<bool> WritePart(TResponse& response, const TExecuteQueryResponse& part, bool events, bool last) {
+        if (!events) {
+            co_return co_await WriteChunk(response, *part.Response);
+        }
+        if (part.Response->find('\r') != std::string::npos) {
+            co_await WriteChunk(response, Event("error", "the answer has a carriage return, which an event stream "
+                "cannot carry; ask without Accept: text/event-stream"));
+            co_return false;
+        }
+        std::string body;
+        if (!part.Response->empty()) {
+            body += Event("rows", *part.Response);
+        }
+        if (part.Progress) {
+            body += Event("progress", ProgressJson(*part.Progress));
+        }
+        if (last) {
+            body += Event("end", EndJson(part.Timing));
+        }
+        co_return co_await WriteChunk(response, body);
     }
 
     // Sends the headers once and `text` in chunks of WriteSliceBytes; false if the client is gone, or

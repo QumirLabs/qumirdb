@@ -1143,14 +1143,16 @@ struct TTimedStream {
 struct TCollectedWindows {
     std::mutex Lock;
     std::vector<std::tuple<uint64_t, int64_t, int64_t>> Windows;
+    std::vector<uint64_t> Bounds;
 };
 
 } // namespace
 
 // HOP and the windowed final aggregate on the threaded scheduler, over a stream that reports
 // event time. HOP turns the source's W into W', the start of the first window that holds W, and
-// the aggregate emits exactly the windows that start before W' while the source waits; the
-// end of the stream emits the rest. Sliding windows, slide 10 and size 30, on a grid shifted by 5.
+// the aggregate emits exactly the windows that start before W' while the source waits, then
+// passes W' on; the end of the stream emits the rest. Sliding windows, slide 10 and size 30, on
+// a grid shifted by 5.
 TEST_F(HopExec, WindowedAggregateClosesTheWindowsBeforeTheHopBound) {
     // Ids 1-3 at 5, 12, 17 with W 17, ids 4-6 at 26, 34, 38 with W 38, then a wait with W 45.
     // W' is 5 (nothing closes), 15 (window 5 closes) and 25 (window 15 closes; window 25 holds
@@ -1192,7 +1194,6 @@ TEST_F(HopExec, WindowedAggregateClosesTheWindowsBeforeTheHopBound) {
             TAggregateWindow{.Column = WindowStartColumn, .Width = 8}),
     });
     auto collected = std::make_shared<TCollectedWindows>();
-    // Its plain fetch fails on a watermark: the bound stops at the aggregate.
     auto sinkCode = std::make_shared<TSinkCode>([](void* raw, const TRowSet& rows) {
         auto& windows = *static_cast<TCollectedWindows*>(raw);
         std::lock_guard lock(windows.Lock);
@@ -1204,6 +1205,12 @@ TEST_F(HopExec, WindowedAggregateClosesTheWindowsBeforeTheHopBound) {
         }
         return ETaskResult::OK;
     });
+    sinkCode->WriteWatermark = [](void* raw, TWatermark watermark) {
+        auto& windows = *static_cast<TCollectedWindows*>(raw);
+        std::lock_guard lock(windows.Lock);
+        windows.Bounds.push_back(watermark.Time);
+        return ETaskResult::OK;
+    };
 
     TTaskGraph graph;
     auto sourceToHop = std::make_unique<TOneToOneConnection>(1);
@@ -1249,6 +1256,7 @@ TEST_F(HopExec, WindowedAggregateClosesTheWindowsBeforeTheHopBound) {
     ASSERT_TRUE(Succeeded(run));
     EXPECT_EQ(whileWaiting, (TWindows{{5, 5, 15}, {15, 4, 18}}));
     EXPECT_EQ(collected->Windows, (TWindows{{5, 5, 15}, {15, 4, 18}, {25, 3, 15}, {35, 1, 6}}));
+    EXPECT_EQ(collected->Bounds, (std::vector<uint64_t>{5, 15, 25}));
 }
 
 int main(int argc, char** argv) {

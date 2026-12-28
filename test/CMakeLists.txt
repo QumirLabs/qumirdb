@@ -1,4 +1,5 @@
 find_package(PkgConfig REQUIRED)
+find_package(LLVM REQUIRED CONFIG)
 
 pkg_check_modules(GTEST gtest REQUIRED)
 
@@ -31,6 +32,8 @@ if(QDB_BUILD_DAEMON)
         target_sources(test_distributed PRIVATE test_kafka_table.cpp)
     endif()
     target_link_libraries(test_distributed qumirdb_remote)
+    # llvm/Support/JSON.h reads the progress events of the answer.
+    target_include_directories(test_distributed PRIVATE ${LLVM_INCLUDE_DIRS})
     target_compile_definitions(test_distributed PRIVATE QDB_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     # The query tests on a pool of one thread besides the default size.
     add_test(NAME test_distributed_actors_threads_1
@@ -78,7 +81,6 @@ ut(test_join_planner test_join_planner.cpp)
 ut(test_join_asymmetric test_join_asymmetric.cpp)
 ut(test_runtime_filter test_runtime_filter.cpp)
 ut(test_lexer test_lexer.cpp)
-find_package(LLVM REQUIRED CONFIG)
 add_library(regtest_lib STATIC regtest_lib.cpp)
 target_link_libraries(regtest_lib PUBLIC qumirdb)
 target_include_directories(regtest_lib PRIVATE ${LLVM_INCLUDE_DIRS})

@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <deque>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -40,8 +42,9 @@ constexpr uint64_t ResultSinkId = 0;
 
 // What a query actor takes only from its own compute actors.
 template <class TMessage>
-constexpr bool FromComputeActors = std::is_same_v<TMessage, TDataChunk> || std::is_same_v<TMessage, TFinish>
-    || std::is_same_v<TMessage, TComputeStatus> || std::is_same_v<TMessage, TComputeError>;
+constexpr bool FromComputeActors = std::is_same_v<TMessage, TDataChunk> || std::is_same_v<TMessage, TWatermarkMessage>
+    || std::is_same_v<TMessage, TFinish> || std::is_same_v<TMessage, TComputeStatus>
+    || std::is_same_v<TMessage, TComputeError>;
 
 using TClock = std::chrono::steady_clock;
 
@@ -286,6 +289,19 @@ struct TQueryState {
     uint64_t OutSeq = 0;
     // The peer of the client's confirms.
     TActorId ResultSink;
+    // The result sink's chunks the client has not confirmed, and the last Seq the sink sent and the
+    // last one confirmed to it: the actor confirms the watermarks itself, once the chunks before
+    // them are confirmed.
+    std::deque<uint64_t> UnconfirmedChunks;
+    uint64_t ReceivedSeq = 0;
+    uint64_t ConfirmedSeq = 0;
+    // The client takes the progress (TExecuteQuery::Progress): the window bound of the result sink,
+    // due once it rose since the last part, and the windows closed below it since then. A bound of 0
+    // closes no window, so it is never due.
+    bool Progress = false;
+    uint64_t WindowBound = 0;
+    bool ProgressDue = false;
+    std::vector<TWindowClose> Closed;
     std::unique_ptr<TCsvSink> Sink;
     TClock::time_point ExecuteStart;
     // Set by a cancel that comes while the collector gathers the compute actors.
@@ -300,6 +316,19 @@ struct TQueryState {
         auto text = std::move(Out).str();
         Out.str({});
         return text;
+    }
+
+    std::optional<TQueryProgress> TakeProgress()
+    {
+        if (!Progress || !ProgressDue) {
+            return std::nullopt;
+        }
+        ProgressDue = false;
+        return TQueryProgress{
+            .WindowBound = WindowBound,
+            .Dropped = Build->Timing.Dropped,
+            .Closed = std::exchange(Closed, {}),
+        };
     }
 };
 
@@ -347,6 +376,7 @@ struct TBaseBehavior {
         State->ComputeActors.resize(messages.size());
         State->ExecuteStart = TClock::now();
         for (size_t i = 0; i < messages.size(); ++i) {
+            messages[i].ClosedWindows = State->Progress;
             ctx->Send<TTaskGraphMessage>(State->ComputeActors[i], std::move(messages[i]));
         }
         Logger("Query: started " + std::to_string(messages.size()) + " fragments");
@@ -481,8 +511,8 @@ struct TQueryActor : public IBehaviorActor {
     // client as parts of the answer. The client confirms a part once it has written it, so a
     // client that does not read stops the sink at its window.
     struct TMonitorQuery : public TBaseBehavior,
-        public TBehavior<TMonitorQuery, TDataChunk, TFetchQueryResult, TDataConfirm, TFinish, TComputeStatus,
-            TComputeError, TCancelQuery>
+        public TBehavior<TMonitorQuery, TDataChunk, TWatermarkMessage, TFetchQueryResult, TDataConfirm, TFinish,
+            TComputeStatus, TComputeError, TCancelQuery>
     {
         TMonitorQuery(TQueryState* state, IBehaviorActor* parent, std::function<void(const std::string&)> logger)
             : TBaseBehavior(state, parent, logger)
@@ -511,6 +541,24 @@ struct TQueryActor : public IBehaviorActor {
             }
             State->ResultSink = ctx->Sender();
             State->OutSeq = chunk.Seq;
+            State->ReceivedSeq = chunk.Seq;
+            State->UnconfirmedChunks.push_back(chunk.Seq);
+            SendPart(ctx);
+        }
+
+        // The progress of the query, which the counts of its finish complete. An idle mark keeps
+        // the bound or raises it, as W does; the closed windows come only to a client that takes
+        // the progress (TTaskGraphMessage::ClosedWindows).
+        void Take(TWatermarkMessage&& watermark, TActorContext::TPtr& ctx) {
+            State->ResultSink = ctx->Sender();
+            State->ReceivedSeq = watermark.Seq;
+            State->Build->Timing.Dropped += watermark.Dropped;
+            std::ranges::move(watermark.Closed, std::back_inserter(State->Closed));
+            if (watermark.Time > State->WindowBound) {
+                State->WindowBound = watermark.Time;
+                State->ProgressDue = true;
+            }
+            Confirm(ctx);
             SendPart(ctx);
         }
 
@@ -521,14 +569,28 @@ struct TQueryActor : public IBehaviorActor {
         }
 
         void Receive(TDataConfirm&& confirm, TBlob, TActorContext::TPtr ctx) {
-            ctx->Send<TDataConfirm>(State->ResultSink,
-                TDataConfirm{.SinkId = ResultSinkId, .LastApplied = confirm.LastApplied});
+            auto& chunks = State->UnconfirmedChunks;
+            while (!chunks.empty() && chunks.front() <= confirm.LastApplied) {
+                chunks.pop_front();
+            }
+            Confirm(ctx);
+        }
+
+        // Up to the first chunk the client has not confirmed.
+        void Confirm(TActorContext::TPtr& ctx) {
+            const auto& chunks = State->UnconfirmedChunks;
+            const auto applied = chunks.empty() ? State->ReceivedSeq : chunks.front() - 1;
+            if (applied > State->ConfirmedSeq) {
+                State->ConfirmedSeq = applied;
+                ctx->Send<TDataConfirm>(State->ResultSink,
+                    TDataConfirm{.SinkId = ResultSinkId, .LastApplied = applied});
+            }
         }
 
         void Take(TFinish&& finish, TActorContext::TPtr& ctx) {
             State->Sink->Flush();
             auto& timing = State->Build->Timing;
-            timing.Dropped = finish.Dropped;
+            timing.Dropped += finish.Dropped;
             timing.Execute = Seconds(State->ExecuteStart);
             Complete(State->TakeOut(), ctx, false, timing);
         }
@@ -548,14 +610,16 @@ struct TQueryActor : public IBehaviorActor {
             Cancel(ctx);
         }
 
-        // The rows that came since the last part, to a client that waits for them.
+        // The rows that came since the last part, and the progress if the client takes it and W
+        // rose, to a client that waits for them: W rising between two fetches makes one part.
         void SendPart(TActorContext::TPtr& ctx) {
-            if (!State->RespondTo || State->OutSeq == 0) {
+            if (!State->RespondTo || (State->OutSeq == 0 && !(State->Progress && State->ProgressDue))) {
                 return;
             }
             ctx->Send<TExecuteQueryResponse>(std::exchange(State->RespondTo, TActorId{}), TExecuteQueryResponse{
                 .Response = State->TakeOut(),
                 .Timing = State->Build->Timing,
+                .Progress = State->TakeProgress(),
                 .More = true,
                 .Seq = std::exchange(State->OutSeq, 0),
             });
@@ -630,6 +694,7 @@ void TBaseBehavior::Execute(TExecuteQuery&& req, TActorContext::TPtr& ctx)
 {
     Logger("Query: compiling");
     State->RespondTo = ctx->Sender();
+    State->Progress = req.Progress;
     if (req.PlanWidth) {
         State->Build->Settings.Scheduler.WorkerCount = *req.PlanWidth;
     }
@@ -679,6 +744,9 @@ void TBaseBehavior::Complete(std::expected<std::string, NQumir::TError> res, TAc
         .Unavailable = unavailable,
         .Timing = timing,
     };
+    if (last.Response) {
+        last.Progress = State->TakeProgress();
+    }
     // The reply goes first; the stops to other nodes leave with the network drain after this pass.
     if (State->FetchDue) {
         State->End = std::move(last);

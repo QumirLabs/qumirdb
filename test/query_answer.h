@@ -21,6 +21,9 @@ public:
         const NNet::NActors::TActorContext::TPtr& ctx)
     {
         auto part = NNet::NActors::DeserializeNear<TExecuteQueryResponse>(blob);
+        if (part.Progress) {
+            Progress_.push_back(*part.Progress);
+        }
         if (part.More) {
             Text_ += *part.Response;
             ctx->Send<TFetchQueryResult>(ctx->Sender(), TFetchQueryResult{});
@@ -38,8 +41,14 @@ public:
         return Text_;
     }
 
+    // The progress of the parts so far, for a query that asked for it.
+    const std::vector<TQueryProgress>& Progress() const {
+        return Progress_;
+    }
+
 private:
     std::string Text_;
+    std::vector<TQueryProgress> Progress_;
 };
 
 // The lines of an answer's CSV after its header, sorted: a stream or a HOP has no order.

@@ -156,8 +156,8 @@ void TRemoteSinkState::Send(NNet::NActors::TActorContext::TPtr& ctx, TDataChunk&
     ctx->Send(ActorId, TDataChunk::MessageId, std::move(blob));
 }
 
-void TRemoteSinkState::Send(NNet::NActors::TActorContext::TPtr& ctx, const TWatermarkMessage& watermark) {
-    ctx->Send<TWatermarkMessage>(ActorId, watermark);
+void TRemoteSinkState::Send(NNet::NActors::TActorContext::TPtr& ctx, TWatermarkMessage&& watermark) {
+    ctx->Send<TWatermarkMessage>(ActorId, std::move(watermark));
 }
 
 void TRemoteSinkState::SendFinish(NNet::NActors::TActorContext::TPtr& ctx) {
@@ -435,8 +435,7 @@ std::pair<std::shared_ptr<const TSinkCode>, std::shared_ptr<TRemoteSinkState>> M
     uint64_t dstTaskId,
     std::span<const TValueLayout> descriptor,
     TActorNotificationChannel& actorChannel,
-    TRemoteStreamLimits limits,
-    bool watermarks)
+    TRemoteStreamLimits limits)
 {
     auto code = std::make_shared<TSinkCode>(
         [](void* state, const TRowSet& rowSet) {
@@ -445,11 +444,9 @@ std::pair<std::shared_ptr<const TSinkCode>, std::shared_ptr<TRemoteSinkState>> M
         [](void* state) {
             return static_cast<TRemoteSinkState*>(state)->Finish();
         });
-    if (watermarks) {
-        code->WriteWatermark = [](void* state, TWatermark watermark) {
-            return static_cast<TRemoteSinkState*>(state)->WriteWatermark(watermark);
-        };
-    }
+    code->WriteWatermark = [](void* state, TWatermark watermark) {
+        return static_cast<TRemoteSinkState*>(state)->WriteWatermark(watermark);
+    };
     auto state = std::make_shared<TRemoteSinkState>(id, actorId, dstTaskId, descriptor, actorChannel, limits);
     return {std::move(code), std::move(state)};
 }

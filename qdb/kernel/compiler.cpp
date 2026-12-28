@@ -305,7 +305,9 @@ constexpr const char* CacheSchemaVersion = "v1";
 // The windowed aggregate takes the stream's `late` as word 2 and drops the rows of a closed window;
 // qumirdb.oz gains qdb_kernel_late_window_rows, which counts them with drop and raises a query error with fail.
 // A row table entry holds the row pointer above the salt, not below it.
-constexpr const char* KernelLibVersion = "122";
+// The windowed aggregate passes its bound on after the windows it closes, and reports each one to
+// qdb_kernel_window_closed, which qumirdb.oz gains.
+constexpr const char* KernelLibVersion = "123";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

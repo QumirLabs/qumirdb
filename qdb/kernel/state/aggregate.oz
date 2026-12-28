@@ -506,8 +506,8 @@
   ;; so a window that closes leaves whole and the tables never delete a group. A watermark of bound b
   ;; closes the windows that start before b: HOP's bound promises that every later row belongs to
   ;; windows that start at or after it (Akidau et al., PVLDB 8(12) 2015). Each flush call emits one
-  ;; such window, the earliest first, and frees it; then the bound stops here. The end of the input
-  ;; emits the windows left, in start order.
+  ;; such window, the earliest first, and frees it; then the bound passes on, as no later output row
+  ;; has a window that starts before it. The end of the input emits the windows left, in start order.
   ;;
   ;; Its words (WindowedAggregateStageWords): the input column of the window start and its width in
   ;; bytes, 1 when it drops a late row, then the words of the aggregate of a window.
@@ -749,8 +749,10 @@
       (return (call qdb_kernel_need_input 0))))
 
   ;; Takes a watermark of input 0 (EKernelFlush): each call emits the next window that starts before
-  ;; the bound and answers Output; once none is left it drops the windows that went out and takes
-  ;; the bound. The host calls it only between batches, so no row arrives within a flush.
+  ;; the bound, reports its close (qdb_kernel_window_closed) and answers Output; once none is left it
+  ;; drops the windows that went out and passes the bound on, which the query's progress reports
+  ;; (wiki Stream-correctness-plan, stage 6). The host calls it only between batches, so no row
+  ;; arrives within a flush.
   (fun qdb_windowed_aggregate_flush
        ((var state <ptr u8>)
         (var port i64)
@@ -765,6 +767,7 @@
       (var next = (field windowed Emitted))
       (if (&& (< next (field windowed Count)) (< (field (index windows next) Start) (field windowed Bound)))
         (block
+          (call qdb_kernel_window_closed (field (index windows next) Start))
           (if (! (call qdb_windowed_aggregate_emit states output))
             (block (call qdb_kernel_fail "windowed aggregate: a window failed to finalize")))
           (return (call qdb_kernel_flush_output))))
@@ -778,4 +781,4 @@
               (= i (+ i 1))))))
       (field_assign (index states 0) Count left)
       (field_assign (index states 0) Emitted 0)
-      (return (call qdb_kernel_flush_taken)))))
+      (return (call qdb_kernel_flush_passed)))))

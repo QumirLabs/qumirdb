@@ -254,6 +254,13 @@ void qdb_kernel_late_window_rows(int64_t rows, int64_t drop) {
     context->LateWindowRows->fetch_add(static_cast<uint64_t>(rows), std::memory_order_relaxed);
 }
 
+void qdb_kernel_window_closed(uint64_t start) {
+    auto* context = NQdb::TryExecutionContext();
+    if (context && context->ClosedWindows) {
+        context->ClosedWindows->Add(start);
+    }
+}
+
 int64_t qdb_batch_windowed(const NQdb::TRowSet* batch) {
     return batch->Destroy == NQdb::DestroyBatchWindows ? 1 : 0;
 }

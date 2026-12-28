@@ -252,8 +252,11 @@ struct TRemoteSinkState {
     std::span<const TValueLayout> Descriptor;
     TActorNotificationChannel& ActorChannel;
     const TRemoteStreamLimits Limits;
-    // Actor only, set by the compute actor: the dropped rows its finish carries (TFinish::Dropped).
+    // Actor only, set by the compute actor: the dropped rows its watermarks and finish carry
+    // (TWatermarkMessage::Dropped, TFinish::Dropped), and the closed windows a watermark of a time
+    // carries (TWatermarkMessage::Closed).
     std::function<TDroppedRows()> TakeDropped;
+    std::function<std::vector<NRemote::TWindowClose>(uint64_t time)> TakeClosed;
     // A row set and its bytes, counted once by the worker, or a watermark of 0 bytes.
     struct TQueued {
         TSlot Item{};
@@ -313,8 +316,15 @@ private:
             ++Popped;
             if (queued.Item.IsWatermark()) {
                 InFlight.push_back(0);
-                send(NRemote::TWatermarkMessage{.DstTaskId = DstTaskId, .Seq = ++Sent,
-                    .Time = queued.Item.Watermark.Time, .Idle = queued.Item.Watermark.Idle()});
+                NRemote::TWatermarkMessage watermark{.DstTaskId = DstTaskId, .Seq = ++Sent,
+                    .Time = queued.Item.Watermark.Time, .Idle = queued.Item.Watermark.Idle()};
+                if (TakeDropped) {
+                    watermark.Dropped = TakeDropped();
+                }
+                if (TakeClosed) {
+                    watermark.Closed = TakeClosed(watermark.Time);
+                }
+                send(std::move(watermark));
                 return true;
             }
             QueuedBytes.fetch_sub(queued.Bytes);
@@ -332,7 +342,7 @@ private:
     }
 
     void Send(NNet::NActors::TActorContext::TPtr& ctx, NRemote::TDataChunk&& chunk);
-    void Send(NNet::NActors::TActorContext::TPtr& ctx, const NRemote::TWatermarkMessage& watermark);
+    void Send(NNet::NActors::TActorContext::TPtr& ctx, NRemote::TWatermarkMessage&& watermark);
     void SendFinish(NNet::NActors::TActorContext::TPtr& ctx);
 };
 
@@ -455,16 +465,14 @@ std::string ValidateEndpoints(
     const TSealedTaskGraph& graph,
     std::span<const NRemote::TRemoteEndpoint> endpoints);
 
-// Code and state for TSinkTask / TSourceTask. A sink without `watermarks` takes
-// none: a watermark on its input then throws, as at a local reader that takes none.
+// Code and state for TSinkTask / TSourceTask.
 std::pair<std::shared_ptr<const TSinkCode>, std::shared_ptr<TRemoteSinkState>> MakeRemoteSink(
     uint64_t id,
     NNet::NActors::TActorId actorId,
     uint64_t dstTaskId,
     std::span<const TValueLayout> descriptor,
     TActorNotificationChannel& actorChannel,
-    TRemoteStreamLimits limits = {},
-    bool watermarks = true);
+    TRemoteStreamLimits limits = {});
 
 std::pair<std::shared_ptr<const TSourceCode>, std::shared_ptr<TRemoteSourceState>> MakeRemoteSource(
     uint64_t id,

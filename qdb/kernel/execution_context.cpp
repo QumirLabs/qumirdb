@@ -12,6 +12,7 @@
 #include <limits>
 #include <new>
 #include <stdexcept>
+#include <utility>
 
 namespace NQdb {
 namespace {
@@ -292,7 +293,8 @@ TTaskExecutionGuard::~TTaskExecutionGuard() {
     CurrentContext = Previous_;
 }
 
-TKernelTaskScope::TKernelTaskScope(TKeptInputs& inputs, std::atomic<uint64_t>& lateWindowRows) noexcept
+TKernelTaskScope::TKernelTaskScope(
+    TKeptInputs& inputs, std::atomic<uint64_t>& lateWindowRows, TClosedWindows* closedWindows) noexcept
     : Previous_(CurrentContext)
 {
     if (!CurrentContext) {
@@ -300,14 +302,28 @@ TKernelTaskScope::TKernelTaskScope(TKeptInputs& inputs, std::atomic<uint64_t>& l
     }
     PreviousInputs_ = CurrentContext->KeptInputs;
     PreviousLateWindowRows_ = CurrentContext->LateWindowRows;
+    PreviousClosedWindows_ = CurrentContext->ClosedWindows;
     CurrentContext->KeptInputs = &inputs;
     CurrentContext->LateWindowRows = &lateWindowRows;
+    CurrentContext->ClosedWindows = closedWindows;
 }
 
 TKernelTaskScope::~TKernelTaskScope() {
     CurrentContext->KeptInputs = PreviousInputs_;
     CurrentContext->LateWindowRows = PreviousLateWindowRows_;
+    CurrentContext->ClosedWindows = PreviousClosedWindows_;
     CurrentContext = Previous_;
+}
+
+void TClosedWindows::Add(uint64_t start) {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard lock(Mutex_);
+    Windows_.push_back({.Start = start, .Time = now});
+}
+
+std::vector<TClosedWindows::TWindow> TClosedWindows::Take() {
+    std::lock_guard lock(Mutex_);
+    return std::exchange(Windows_, {});
 }
 
 TKernelHeapScope::TKernelHeapScope(TKernelHeap& heap) noexcept
