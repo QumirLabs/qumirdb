@@ -1349,9 +1349,9 @@ function createQdbEnv(getMemory, holder) {
     qdb_kernel_forget: () => {
       throw new Error('qdb_kernel_forget: the browser has no dictionary codes');
     },
-    // Only a windowed aggregate over a stream drops late rows, and the browser reads no streams.
-    qdb_kernel_late_window_rows: () => {
-      throw new Error('qdb_kernel_late_window_rows: the browser has no streams');
+    // Only a windowed aggregate over a stream gets late rows, and the browser reads no streams.
+    qdb_kernel_late_window_row: () => {
+      throw new Error('qdb_kernel_late_window_row: the browser has no streams');
     },
     qdb_kernel_window_groups_exceeded: () => {
       throw new Error('qdb_kernel_window_groups_exceeded: the browser has no streams');
@@ -2296,6 +2296,8 @@ class KernelTask {
     // No string arena: string scratch is freed after every call.
     writePointer(view, paramsPtr + params.strings, 0);
     writePointer(view, paramsPtr + params.words, wordsPtr);
+    // No counters: only a windowed aggregate over a stream writes them.
+    writePointer(view, paramsPtr + params.counters, 0);
     const create = kernelExport(kernel, this.stage, 'create');
     this.state = this.pinned(kernel, () => create(toWasmPtr(paramsPtr)));
     this.run = kernelExport(kernel, this.stage, 'execute');

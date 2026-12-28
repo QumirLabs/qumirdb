@@ -103,10 +103,8 @@ struct TExecutionContext {
     // TTaskExecutionGuard: the kernel's qdb_observe_* calls report to them.
     TOperatorInstrumentation* Instrumentation = nullptr;
     // Set by TKernelTaskScope for a driver's kernel calls: qdb_kernel_keep
-    // registers there, qdb_kernel_late_window_rows counts there, and
-    // qdb_kernel_window_closed adds there unless it is null.
+    // registers there, and qdb_kernel_window_closed adds there unless it is null.
     TKeptInputs* KeptInputs = nullptr;
-    std::atomic<uint64_t>* LateWindowRows = nullptr;
     TClosedWindows* ClosedWindows = nullptr;
 
     int64_t Invoke(
@@ -144,12 +142,11 @@ private:
     TOperatorInstrumentation* PreviousInstrumentation_;
 };
 
-// Pins a driver's kept inputs, its count of late window rows and its closed windows (null when
-// it records none) for the kernel calls in its scope, on a context of its own outside a scheduler.
+// Pins a driver's kept inputs and its closed windows (null when it records none) for the kernel
+// calls in its scope, on a context of its own outside a scheduler.
 class TKernelTaskScope {
 public:
-    TKernelTaskScope(
-        TKeptInputs& inputs, std::atomic<uint64_t>& lateWindowRows, TClosedWindows* closedWindows) noexcept;
+    TKernelTaskScope(TKeptInputs& inputs, TClosedWindows* closedWindows) noexcept;
     ~TKernelTaskScope();
     TKernelTaskScope(const TKernelTaskScope&) = delete;
     TKernelTaskScope& operator=(const TKernelTaskScope&) = delete;
@@ -158,7 +155,6 @@ private:
     TExecutionContext Context_;
     TExecutionContext* Previous_;
     TKeptInputs* PreviousInputs_;
-    std::atomic<uint64_t>* PreviousLateWindowRows_;
     TClosedWindows* PreviousClosedWindows_;
 };
 

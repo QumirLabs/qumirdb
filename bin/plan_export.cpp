@@ -1947,10 +1947,11 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
                 {"private", 32},
             }},
             {"kernelParams", llvm::json::Object{
-                {"size", 12},
+                {"size", 16},
                 {"regexes", 0},
                 {"strings", 4},
                 {"words", 8},
+                {"counters", 12},
             }},
             {"stringView", llvm::json::Object{
                 {"size", 16},
@@ -1986,10 +1987,11 @@ llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
             }},
             // TKernelParams, the parameters the host creates every kernel with.
             {"kernelParams", llvm::json::Object{
-                {"size", 24},
+                {"size", 32},
                 {"regexes", 0},
                 {"strings", 8},
                 {"words", 16},
+                {"counters", 24},
             }},
             {"stringView", llvm::json::Object{
                 {"size", 16},

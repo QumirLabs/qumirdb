@@ -60,9 +60,9 @@ void qdb_free(void* ptr);
 NQdb::TRowSet* qdb_kernel_keep(NQdb::TRowSet* input);
 void qdb_kernel_release(NQdb::TRowSet* kept);
 void qdb_kernel_forget(NQdb::TRowSet* kept);
-// The late window rows of the running kernel task, by the stream's `late`: counted with drop
-// (TKernelTask::LateWindowRows), a query error with fail.
-void qdb_kernel_late_window_rows(int64_t rows, int64_t drop);
+// A windowed aggregate got a row of a closed window, and `late` of its stream is fail: throws the
+// query error. With drop the kernel counts the row (TKernelCounters).
+[[noreturn]] void qdb_kernel_late_window_row();
 // A windowed aggregate holds more groups in its open windows than stream:max_window_groups: throws
 // the query error, with the bound as a time of EValueKind `time`.
 [[noreturn]] void qdb_kernel_window_groups_exceeded(int64_t groups, int64_t limit, uint64_t bound, int64_t time);

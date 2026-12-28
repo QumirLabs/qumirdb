@@ -87,8 +87,8 @@
     (Finalize <fnptr i64 (<ref HashTable> <ref TRowSet>)>)
     (Column i64)
     (Width i64)
-    ;; The `late` of the stream, 1 for drop: qdb_kernel_late_window_rows counts the rows of closed
-    ;; windows dropped, or fails the query.
+    ;; The `late` of the stream, 1 for drop: the rows of closed windows dropped count in the task's
+    ;; LateWindowRows (KernelCounters); with fail they fail the query (qdb_kernel_late_window_row).
     (Drop i64)
     ;; stream:max_window_groups, and the groups of the tables of the open windows: more fail the
     ;; query (qdb_kernel_window_groups_exceeded), which prints the bound by the EValueKind Time.
@@ -706,7 +706,12 @@
           (= r end)))
       (field_assign (index states 0) Groups groups)
       (if (> late 0)
-        (block (call qdb_kernel_late_window_rows late (field windowed Drop))))
+        (block
+          (if (== (field windowed Drop) 0)
+            (block (call qdb_kernel_late_window_row)))
+          (var params = (field windowed Params))
+          (var counters = (field (index params 0) Counters))
+          (field_assign (index counters 0) LateWindowRows (+ (field (index counters 0) LateWindowRows) late))))
       (if (> groups (field windowed MaxGroups))
         (block (call qdb_kernel_window_groups_exceeded groups (field windowed MaxGroups) (field windowed Bound)
                      (field windowed Time))))

@@ -293,24 +293,20 @@ TTaskExecutionGuard::~TTaskExecutionGuard() {
     CurrentContext = Previous_;
 }
 
-TKernelTaskScope::TKernelTaskScope(
-    TKeptInputs& inputs, std::atomic<uint64_t>& lateWindowRows, TClosedWindows* closedWindows) noexcept
+TKernelTaskScope::TKernelTaskScope(TKeptInputs& inputs, TClosedWindows* closedWindows) noexcept
     : Previous_(CurrentContext)
 {
     if (!CurrentContext) {
         CurrentContext = &Context_;
     }
     PreviousInputs_ = CurrentContext->KeptInputs;
-    PreviousLateWindowRows_ = CurrentContext->LateWindowRows;
     PreviousClosedWindows_ = CurrentContext->ClosedWindows;
     CurrentContext->KeptInputs = &inputs;
-    CurrentContext->LateWindowRows = &lateWindowRows;
     CurrentContext->ClosedWindows = closedWindows;
 }
 
 TKernelTaskScope::~TKernelTaskScope() {
     CurrentContext->KeptInputs = PreviousInputs_;
-    CurrentContext->LateWindowRows = PreviousLateWindowRows_;
     CurrentContext->ClosedWindows = PreviousClosedWindows_;
     CurrentContext = Previous_;
 }

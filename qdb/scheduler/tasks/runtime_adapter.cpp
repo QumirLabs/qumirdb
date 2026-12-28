@@ -992,6 +992,7 @@ TKernelTask::TKernelTask(
     , Params_{
           .Strings = &Strings_,
           .Words = Code_->Words.data(),
+          .Counters = &Counters_,
       }
     , Inputs_(std::move(inputs))
     , InputEnded_(Inputs_.size(), false)
@@ -1130,7 +1131,7 @@ ETaskResult TKernelTask::Execute() {
         }
         TRowSet output = {};
         {
-            TKernelTaskScope kept(Kept_, LateWindowRows_, ClosedWindows_.get());
+            TKernelTaskScope kept(Kept_, ClosedWindows_.get());
             Kept_.Lend(lent.get());
             if (!State_) {
                 // Lowering still registers regexes while tasks exist: take the array only now.
@@ -1145,6 +1146,7 @@ ETaskResult TKernelTask::Execute() {
                 throw;
             }
         }
+        LateWindowRows_.store(static_cast<uint64_t>(Counters_.LateWindowRows), std::memory_order_relaxed);
         lent.reset();
         // Released here unless it has rows to push: also when the status is bad.
         std::unique_ptr<TRowSet, void (*)(TRowSet*)> adopted(nullptr, Release);
@@ -1203,7 +1205,7 @@ void TKernelTask::Flush(int64_t port, TWatermark watermark) {
     TRowSet output = {};
     int64_t answer = KernelFlushHeld;
     {
-        TKernelTaskScope kept(Kept_, LateWindowRows_, ClosedWindows_.get());
+        TKernelTaskScope kept(Kept_, ClosedWindows_.get());
         Kept_.Lend(nullptr);
         try {
             answer = Code_->Slot->Call<TKernelFlushFn>(2, State_, port, watermark.Time, &output);
