@@ -274,14 +274,16 @@ target_include_directories(qumirdb PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 # everything that decides the body behind a name: the oz libraries, the C++ that generates
 # kernels and their types, and the Qumir compiler. The build computes it into a constant.
 get_target_property(sources qumirdb SOURCES)
-list(FILTER sources INCLUDE REGEX "^(kernel|modules|plan/types)/")
+string(REPLACE "${CMAKE_CURRENT_SOURCE_DIR}/" "" sources "${sources}")
+# A path in a generator expression follows : or , and stops the build as an unreadable file.
+list(FILTER sources INCLUDE REGEX "(^|[:,])(kernel|modules|plan/types)/")
 set(libraries ${QDB_KERNEL_LIBRARIES})
 list(TRANSFORM libraries PREPEND kernel/)
 list(APPEND sources ${QDB_MODULES} ${libraries})
 list(TRANSFORM sources PREPEND qdb/)
 foreach(target qumir qumir_codegen_llvm)
     get_target_property(directory ${target} SOURCE_DIR)
-    cmake_path(RELATIVE_PATH directory BASE_DIRECTORY ${CMAKE_SOURCE_DIR})
+    cmake_path(RELATIVE_PATH directory BASE_DIRECTORY ${PROJECT_SOURCE_DIR})
     get_target_property(compiler ${target} SOURCES)
     list(TRANSFORM compiler PREPEND ${directory}/)
     list(APPEND sources ${compiler})
@@ -291,9 +293,9 @@ set(fingerprint ${CMAKE_CURRENT_BINARY_DIR}/kernel_fingerprint)
 file(CONFIGURE OUTPUT ${fingerprint}.txt CONTENT "${sources}\n" @ONLY)
 add_custom_command(
     OUTPUT ${fingerprint}.cpp
-    COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_SOURCE_DIR} -DSOURCES=${fingerprint}.txt
-        -DOUTPUT=${fingerprint}.cpp -P ${CMAKE_SOURCE_DIR}/cmake/KernelFingerprint.cmake
-    DEPENDS ${fingerprint}.txt ${CMAKE_SOURCE_DIR}/cmake/KernelFingerprint.cmake
+    COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR} -DSOURCES=${fingerprint}.txt
+        -DOUTPUT=${fingerprint}.cpp -P ${PROJECT_SOURCE_DIR}/cmake/KernelFingerprint.cmake
+    DEPENDS ${fingerprint}.txt ${PROJECT_SOURCE_DIR}/cmake/KernelFingerprint.cmake
     DEPFILE ${fingerprint}.cpp.d
     COMMENT "Fingerprinting the kernel sources"
     VERBATIM)

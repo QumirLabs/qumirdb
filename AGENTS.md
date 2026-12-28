@@ -164,7 +164,8 @@ file with phase timings:
 
 Rebuild after editing an oz library, even though `qdb` reads it from the source
 tree: the build computes the fingerprint that separates the objects of different
-sources in the cache.
+sources in the cache. After a run without the rebuild delete the cache: it holds
+the new code under the old fingerprint.
 
 Omit `-i` for the interactive SQL prompt; terminate statements with `;`. Use
 `EXPLAIN` in SQL to inspect the optimized plan. For execution diagnostics use

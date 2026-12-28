@@ -44,6 +44,7 @@ const char* const KernelFingerprint = \"@fingerprint@\";
 " @ONLY)
 
 list(TRANSFORM files PREPEND "${ROOT}/")
-list(TRANSFORM files REPLACE " " "\\\\ ")
-list(JOIN files " " files)
-file(WRITE ${OUTPUT}.d "${OUTPUT}: ${files}\n")
+set(paths ${OUTPUT}: ${files})
+list(TRANSFORM paths REPLACE " " "\\\\ ")
+list(JOIN paths " " paths)
+file(WRITE ${OUTPUT}.d "${paths}\n")
