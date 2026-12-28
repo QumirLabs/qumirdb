@@ -247,6 +247,8 @@ class TestQdbdCli(unittest.TestCase):
             (["stray"], "Unknown argument: stray"),
             (["--http-port", "x"], "Invalid value 'x' for --http-port"),
             (["--port", "31337"], "Unknown argument: --port"),
+            (["--http-host", "localhost"], "Invalid value 'localhost' for --http-host"),
+            (["--actor-host", "x"], "Invalid value 'x' for --actor-host"),
             (["--http-port", "70000"], "Invalid value '70000' for --http-port"),
             (["--node", "127.0.0.1:1"], "Invalid node format"),
             (["--data"], "--data requires a value"),
@@ -276,10 +278,20 @@ class TestQdbdCli(unittest.TestCase):
                     self.assertEqual(r.returncode, 1, r.stderr)
                     self.assertIn("Cannot listen", r.stderr)
 
+    def test_listen_hosts_bind_the_given_address(self):
+        ports = [free_port() for _ in range(2)]
+        node = Node("--node", f"127.0.0.1:{ports[0]}:1", "--http-port", str(ports[1]),
+                    "--http-host", "127.0.0.1", "--actor-host", "127.0.0.1")
+        try:
+            self.assertTrue(node.listens(ports[1]) and node.listens(ports[0]), str(node))
+            self.assertIn(f"listening on 127.0.0.1:{ports[1]}, 127.0.0.1:{ports[0]}", node.stderr())
+        finally:
+            node.stop()
+
     def test_help_lists_every_option(self):
         r = run("--help")
         self.assertEqual(r.returncode, 0)
-        for flag in ("--http-port", "--node-id", "--leader-id", "--node", "--data", "--config"):
+        for flag in ("--http-port", "--http-host", "--actor-host", "--node-id", "--leader-id", "--node", "--data", "--config"):
             with self.subTest(flag=flag):
                 self.assertRegex(r.stdout, rf"(?m)^\s*{flag}(\s|$)")
         self.assertIn("required", r.stdout)
