@@ -1,0 +1,7 @@
+sort [h asc]
+└─ project (h, n, nx, sx, mn, mx, av)
+   └─ aggregate keys=[d.h] aggs=[count_0=sum, count_1=sum, sum_0=sum, min_0=min, max_0=max]
+      └─ join inner [d.k = s.k] build=right
+         ├─ source dim AS d
+         └─ aggregate keys=[s.k] aggs=[$preagg_0=count, $preagg_1=count, $preagg_2=sum, $preagg_3=min, $preagg_4=max]
+            └─ source sales AS s

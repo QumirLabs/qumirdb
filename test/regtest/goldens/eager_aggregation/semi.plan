@@ -1,0 +1,9 @@
+sort [d asc]
+└─ project (d, n, sx)
+   └─ aggregate keys=[s.d] aggs=[count_0=sum, sum_0=sum]
+      └─ join inner [days.d = s.d] build=right
+         ├─ source days AS days
+         └─ aggregate keys=[s.d] aggs=[$preagg_0=count, $preagg_1=sum]
+            └─ join left_semi [s.k = d.k] build=right residual (> |d.lim| |s.r|)
+               ├─ source sales AS s
+               └─ source dim AS d

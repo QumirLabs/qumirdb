@@ -205,52 +205,6 @@ TExprPtr DeriveSideFilter(const TExprPtr& expr, const std::unordered_set<std::st
     return Combine(parts, TOperator("||"));
 }
 
-struct TRemapTarget {
-    std::string Name;
-    NQumir::NAst::TExprPtr Expr;
-};
-
-void RemapIdents(
-    NQumir::NAst::TExprPtr& expr,
-    const std::unordered_map<std::string, TRemapTarget>& renameFromTo,
-    TSharedNodes& remapped)
-{
-    // A shared node is remapped once, as a second rename could map it again.
-    auto* result = remapped.Result(expr);
-    if (result && *result) {
-        expr = *result;
-        return;
-    }
-    if (auto maybeIdent = TMaybeNode<NQumir::NAst::TIdentExpr>(expr)) {
-        auto ident = maybeIdent.Cast();
-        auto name = ident->Name;
-        auto maybeRename = renameFromTo.find(name);
-        if (maybeRename != renameFromTo.end()) {
-            auto target = maybeRename->second;
-            if (target.Expr) {
-                // Clone: the substituted expression is shared with its source
-                // (a projection spec / branch constant) and must stay independent
-                // of further in-place rewrites of the pushed predicate.
-                expr = CloneExpr(target.Expr);
-            } else {
-                ident->Name = target.Name;
-            }
-        }
-    } else {
-        for (auto& child : expr->MutableChildren()) {
-            RemapIdents(child, renameFromTo, remapped);
-        }
-    }
-    if (result) {
-        *result = expr;
-    }
-}
-
-void RemapIdents(NQumir::NAst::TExprPtr& expr, const std::unordered_map<std::string, TRemapTarget>& renameFromTo) {
-    TSharedNodes remapped;
-    RemapIdents(expr, renameFromTo, remapped);
-}
-
 struct TContext {
     std::vector<TConjuct> Conjucts;
     EMode Mode = EMode::ExtractKeys;

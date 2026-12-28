@@ -1,6 +1,6 @@
 {
-  "schema": "<struct (groups i64)>",
+  "schema": "<struct (groups i64) (m <named Nullable [i64]>)>",
   "rows": [
-    ["41"]
+    ["41", "80"]
   ]
 }

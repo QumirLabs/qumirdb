@@ -147,6 +147,11 @@ std::vector<NQumir::NAst::TExprPtr> GenStageEntriesAst(
     std::vector<NQumir::NAst::TExprPtr> slots,
     bool watermarks);
 
+// Whether `expr` cannot fail on any input: values, local bindings, the operators and runtime
+// functions listed in gen.cpp, total casts, and / or % by a literal other than 0 and -1 (no
+// MIN / -1). It reads an expanded kernel expression (ExpandKernelExpr).
+bool IsTotal(const NQumir::NAst::TExprPtr& expr);
+
 // Builds the entry point of a filter step (kernel/state/pipeline.oz):
 // i64 filter_entry(rowSet, selection, arena, regexHandles, tables), which writes
 // the mask of the rows of rowSet that pass into selection and returns their

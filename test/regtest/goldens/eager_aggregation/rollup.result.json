@@ -1,0 +1,12 @@
+{
+  "schema": "<struct (h <named Nullable [string]>) (y <named Nullable [i64]>) (n i64) (sx <named Nullable [i64]>) (mx <named Nullable [i64]>)>",
+  "rows": [
+    ["a", "2000", "48", "120", "14"],
+    ["a", "2001", "24", "30", "12"],
+    ["a", null, "72", "150", "14"],
+    ["b", "2000", "40", "91", "14"],
+    ["b", "2001", "20", "40", "14"],
+    ["b", null, "60", "131", "14"],
+    [null, null, "132", "281", "14"]
+  ]
+}

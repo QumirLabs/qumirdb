@@ -1061,8 +1061,8 @@ bool IsTotalCastTarget(const NQumir::NAst::TTypePtr& type)
         integer.Cast()->Width == TIntegerType::I128);
 }
 
-// Whether `expr` cannot fail on any input: values, local bindings, TotalOperators,
-// TotalFunctions, total casts, and / or % by a literal other than 0 and -1 (no MIN / -1).
+} // namespace
+
 bool IsTotal(const NQumir::NAst::TExprPtr& expr)
 {
     using namespace NQumir::NAst;
@@ -1099,6 +1099,8 @@ bool IsTotal(const NQumir::NAst::TExprPtr& expr)
         return !child || IsTotal(child);
     });
 }
+
+namespace {
 
 // Whether the filter may compute `conjunct` for every row its input selects, whatever the
 // other conjuncts decide: it is total and reads only fixed-width columns. A string conjunct

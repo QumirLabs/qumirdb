@@ -1,0 +1,4 @@
+{
+  "schema": "<struct (h string) (sx <named Nullable [i64]>)>",
+  "rows": []
+}

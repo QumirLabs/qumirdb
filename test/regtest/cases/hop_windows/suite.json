@@ -21,6 +21,7 @@
     "join_probe.sql": {"order": "unordered"},
     "join_build.sql": {"order": "unordered"},
     "left_join.sql": {"order": "unordered"},
+    "join_aggregated_table.sql": {"order": "unordered"},
     "partitioned_input.sql": {"order": "unordered"},
     "empty_input.sql": {"tables": {"e": "empty"}, "order": "unordered"},
     "window_names_alias.sql": {"order": "unordered"},

@@ -1,0 +1,7 @@
+sort [k asc, r asc]
+└─ project (k, r, n, sx)
+   └─ aggregate keys=[s.k, s.r] aggs=[count_0=sum, sum_0=sum]
+      └─ join inner [b.k = s.k] build=right residual (< |s.r| |b.a|)
+         ├─ source sales AS b
+         └─ aggregate keys=[s.k, s.r] aggs=[$preagg_0=count, $preagg_1=sum]
+            └─ source sales AS s

@@ -448,6 +448,37 @@ TEST(CteReuse, RuntimeFilterChainedIntoFactFavorsInline) {
     EXPECT_EQ(FilteredSources(plan), 4u) << text.str(); // g and t in each copy
 }
 
+// The preaggregate of the first branch makes the pipeline estimate the plan
+// again. The join with the consumer in the second branch keeps its estimate, and
+// with it the runtime filter.
+TEST(CteReuse, EagerAggregationKeepsEstimatesAboveConsumers) {
+    auto integer = TestTypes().MakeInteger();
+    NQdb::TNdvMockSource t({"k1", "k2", "c", "x"}, {integer, integer, integer, integer},
+        100'000'000, {200, 200, 1'000'000, 100'000});
+    NQdb::TNdvMockSource d({"k"}, {integer}, 200, {200});
+    std::map<std::string, ITable*> tables = {{"t", &t}, {"d", &d}};
+    auto plan = BuildSqlPlan("WITH v AS (SELECT c, sum(x) AS s FROM t GROUP BY c) "
+        "SELECT t.k1 AS k, sum(t.x) AS s FROM t JOIN d ON t.k1 = d.k GROUP BY t.k1 "
+        "UNION ALL "
+        "SELECT t.k2, sum(t.x) FROM t JOIN v ON t.c = v.c WHERE v.s > 5 GROUP BY t.k2 "
+        "UNION ALL "
+        "SELECT count(*), sum(s) FROM v", tables);
+    ApplyPlanPasses(TestTypes(), plan, {
+        .EnableRuntimeFilters = true,
+        .Annotation = TestAnnotation(),
+    });
+    std::ostringstream out;
+    PrintPlanTreeWithCtes(out, plan);
+    const std::string text = out.str();
+    EXPECT_EQ(FindConsumers(plan).size(), 2u) << text;
+    EXPECT_NE(text.find("$preagg"), std::string::npos) << text;
+    const size_t join = text.find("join inner [v.c = ");
+    ASSERT_NE(join, std::string::npos) << text;
+    const std::string line = text.substr(join, text.find('\n', join) - join);
+    EXPECT_NE(line.find("emit-filter"), std::string::npos) << text;
+    EXPECT_NE(line.find("rows"), std::string::npos) << text;
+}
+
 // The filter reaches each copy's scan of t, but the copy still reads all of t
 // while the aggregate above it is what the filter saves (TPC-DS n4 of the #904
 // review: 1.38x master at SF10 when inlined). A spool reads t once. The same
