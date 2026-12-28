@@ -31,7 +31,7 @@
 #include <qdb/plan/types/nullable.h>
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
-#include <qdb/sql/parser.h>
+#include <qdb/lang/sql/parser.h>
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>

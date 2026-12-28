@@ -13,7 +13,7 @@
 #include <qdb/plan/ops/project.h>
 #include <qdb/plan/ops/sort.h>
 #include <qdb/plan/pipeline.h>
-#include <qdb/sql/parser.h>
+#include <qdb/lang/sql/parser.h>
 
 #include <qumir/parser/type.h>
 

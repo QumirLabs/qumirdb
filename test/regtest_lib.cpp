@@ -14,8 +14,8 @@
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
-#include <qdb/sql/parser.h>
-#include <qdb/sql/printer.h>
+#include <qdb/lang/sql/parser.h>
+#include <qdb/lang/sql/printer.h>
 #include <qdb/sexp/printer.h>
 #include <qumir/error.h>
 #include <qumir/parser/core/parser.h>

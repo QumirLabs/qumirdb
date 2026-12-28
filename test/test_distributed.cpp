@@ -37,7 +37,7 @@
 #include <qdb/scheduler/spec/graph_spec.h>
 #include <qdb/scheduler/settings/engine_settings.h>
 #include <qdb/scheduler/tasks/cte_spool.h>
-#include <qdb/sql/parser.h>
+#include <qdb/lang/sql/parser.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 

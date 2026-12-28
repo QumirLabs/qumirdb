@@ -4,7 +4,7 @@
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/type_text.h>
-#include <qdb/sql/ast.h>
+#include <qdb/lang/sql/ast.h>
 #include <qdb/utils/rust_std_loader.h>
 #include <qdb/utils/sha1.h>
 

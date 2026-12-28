@@ -1,6 +1,6 @@
 #include <qdb/plan/clone_expr.h>
 
-#include <qdb/sql/ast.h>
+#include <qdb/lang/sql/ast.h>
 
 #include <qumir/error.h>
 

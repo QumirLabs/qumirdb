@@ -13,7 +13,7 @@
 #include <qdb/plan/build.h>
 #include <qdb/plan/pipeline.h>
 #include <qdb/plan/plan_print.h>
-#include <qdb/sql/parser.h>
+#include <qdb/lang/sql/parser.h>
 
 #include <qumir/parser/type.h>
 

@@ -2,8 +2,8 @@
 #include "test_types.h"
 
 #include <qdb/plan/internal_names.h>
-#include <qdb/sql/lexer.h>
-#include <qdb/sql/parser.h>
+#include <qdb/lang/sql/lexer.h>
+#include <qdb/lang/sql/parser.h>
 
 #include <sstream>
 #include <vector>

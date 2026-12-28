@@ -10,7 +10,7 @@
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/scheduler/settings/engine_settings.h>
-#include <qdb/sql/parser.h>
+#include <qdb/lang/sql/parser.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 #include <qumir/parser/core/printer.h>

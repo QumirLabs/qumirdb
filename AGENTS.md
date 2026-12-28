@@ -77,7 +77,7 @@ changes.
 
 The main areas are:
 
-- `qdb/sql/`, `qdb/plan/`: SQL parsing, logical plans, optimizer passes, and costs.
+- `qdb/lang/sql/`, `qdb/plan/`: SQL parsing, logical plans, optimizer passes, and costs.
 - `qdb/kernel/`, `qdb/modules/`: generated kernels, oz-lang implementations, and
   runtime bindings.
 - `qdb/exec/`, `qdb/scheduler/`: operator state, tasks, connections, and execution.

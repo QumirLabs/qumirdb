@@ -6,8 +6,8 @@
 #include <qdb/io/rowset.h>
 #include <qdb/plan/build.h>
 #include <qdb/plan/ops/source.h>
-#include <qdb/sql/lexer.h>
-#include <qdb/sql/parser.h>
+#include <qdb/lang/sql/lexer.h>
+#include <qdb/lang/sql/parser.h>
 
 #include <expected>
 #include <sstream>
