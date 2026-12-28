@@ -2,7 +2,7 @@
   (pragma language overloads)
 
   ;; Row table: rows in an arena of fixed-size blocks, indexed by a table of
-  ;; 8-byte entries, each a 16-bit salt above a 48-bit row pointer. A lookup
+  ;; 8-byte entries, each a 48-bit row pointer above a 16-bit salt. A lookup
   ;; touches one entry and, on a salt match, one row. The row join table
   ;; (join/join_rows.oz) and the row layout of the aggregate table
   ;; (aggregation/aggregation_rows.oz) are built on it; each lays out its own
@@ -179,19 +179,21 @@
   ;; Fibonacci multiply spreads every bit of the hash over the top bits.
   (fun rt_mix ((var hash u64)) -> u64
     (attrs inline)
-    (block (return (* hash (: -7046029254386353131 u64)))))
+    (block (return (* hash (: 0x9E3779B97F4A7C15 u64)))))
 
   (fun rt_salt ((var hash u64)) -> u64
     (attrs inline)
-    (block (return (& (>> hash (: 16 u64)) (: 65535 u64)))))
+    (block (return (& (>> hash (: 16 u64)) (: 0xFFFF u64)))))
 
+  ;; The pointer sits on top so that one shift yields it: no instruction of the
+  ;; extraction can wait for a register that the previous row's lookup wrote.
   (fun rt_entry ((var salt u64) (var row <ptr u8>)) -> u64
     (attrs inline)
-    (block (return (| (<< salt (: 48 u64)) (cast (cast row i64) u64)))))
+    (block (return (| salt (<< (cast (cast row i64) u64) (: 16 u64))))))
 
   (fun rt_entry_row ((var entry u64)) -> <ptr u8>
     (attrs inline)
-    (block (return (cast (cast (& entry (: 281474976710655 u64)) i64) <ptr u8>))))
+    (block (return (cast (cast (>> entry (: 16 u64)) i64) <ptr u8>))))
 
   ;; Walks from `off` to the first entry that is empty or carries `salt`.
   ;; Returns that entry (0 when empty) and leaves its offset in out_off.
@@ -201,7 +203,7 @@
       (var entries = (field table Entries))
       (var mask = (field table Mask))
       (var e = (index entries (cast off i64)))
-      (while (&& (!= e (: 0 u64)) (!= (>> e (: 48 u64)) salt))
+      (while (&& (!= e (: 0 u64)) (!= (& e (: 0xFFFF u64)) salt))
         (block
           (= off (& (+ off (: 1 u64)) mask))
           (= e (index entries (cast off i64)))))

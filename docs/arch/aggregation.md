@@ -226,13 +226,13 @@ regime: its entries stay at most half full, and every lookup finds its group or
 inserts it.
 
 QDB builds the layout on the row table that the row join also uses: rows in an
-arena of fixed-size blocks, indexed by 8-byte entries that hold a 16-bit salt
-from the key's hash above a 48-bit row pointer, with linear probing at a load
+arena of fixed-size blocks, indexed by 8-byte entries that hold a 48-bit row
+pointer above a 16-bit salt from the key's hash, with linear probing at a load
 of at most one half.
 
 ```text
 row:   hash | key | state words, in the order of the swiss table's arrays
-entry: salt (16 bits) | row pointer (48 bits)
+entry: row pointer (48 bits) | salt (16 bits)
 ```
 
 A string key is a fixed-size handle in the row, a pointer and a size, with

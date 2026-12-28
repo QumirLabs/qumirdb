@@ -119,7 +119,7 @@
     (Rows i64)
     (CurRows i64)>)
 
-  ;; Entries hold a 16-bit salt above a 48-bit row pointer; index = hash >> Shift.
+  ;; Entries hold a 48-bit row pointer above a 16-bit salt; index = hash >> Shift.
   (type RowTable <struct
     (Entries <ptr u64>)
     (Capacity i64)
