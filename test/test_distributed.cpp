@@ -6178,7 +6178,7 @@ TEST(DistributedScheduler, QueryActorStreamsTheAnswerAsItsClientReads) {
     const auto body = DecodeChunked(run.Output);
     ASSERT_TRUE(body.Ended);
     EXPECT_EQ(body.Data, RunLocally(StreamedSql, cluster.Settings));
-    EXPECT_TRUE(body.Trailers.starts_with("X-Qdb-Execute-Seconds: "));
+    EXPECT_TRUE(body.Trailers.starts_with("X-Qdb-Duplicate-Rows: 0\r\nX-Qdb-Execute-Seconds: "));
     EXPECT_TRUE(body.Trailers.ends_with("\r\nX-Qdb-Rows: 65536\r\n\r\n"));
     EXPECT_TRUE(run.Response.IsComplete());
     run.ExpectStopped(cluster);
