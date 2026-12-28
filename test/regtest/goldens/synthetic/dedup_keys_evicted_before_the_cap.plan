@@ -1,0 +1,5 @@
+project (window_start, n)
+└─ filter (|| (!= count_0 10) (< $window_start (: 1767225630000000 <named TIMESTAMP [i64]>)))
+   └─ aggregate keys=[$window_start] aggs=[count_0=count]
+      └─ hop
+         └─ source advancing_keys AS advancing_keys

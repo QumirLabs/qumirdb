@@ -366,7 +366,8 @@ TEST(RegSuiteInfrastructure, RejectsInvalidToleranceOptions) {
     }
 }
 
-// A case's engine settings are checked when the manifest is read, as the command line's are.
+// A case's engine settings are checked when the manifest is read, as the command line's are; the
+// browser runner does not apply them, so such a case cannot list js.
 TEST(RegSuiteInfrastructure, CaseSettingsAreCheckedWhenTheManifestIsRead) {
     TCaseDirectory dir;
     auto withSettings = [&](const std::string& settings) {
@@ -379,7 +380,8 @@ TEST(RegSuiteInfrastructure, CaseSettingsAreCheckedWhenTheManifestIsRead) {
     const auto tests = dir.Collect();
     ASSERT_EQ(tests.size(), 1);
     EXPECT_EQ(tests[0].Settings, (std::vector<std::string>{"stream:max_dedup_keys=5", "scan:max_tasks=2"}));
-    for (const std::string settings : {R"(["stream:max_keys=5"])", R"(["stream:max_dedup_keys=0"])", R"("a")"}) {
+    for (const std::string settings : {R"(["stream:max_keys=5"])", R"(["stream:max_dedup_keys=0"])", R"("a")",
+             R"(["stream:max_dedup_keys=5"],"variants":["single","js"])"}) {
         withSettings(settings);
         EXPECT_THROW(dir.Collect(), std::runtime_error) << settings;
     }

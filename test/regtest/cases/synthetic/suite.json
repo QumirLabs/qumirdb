@@ -13,9 +13,10 @@
     "late_repeats": {"synthetic": {"seed": 21, "partitions": 2, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000, "jitter": 20000, "lateness": 5000, "time": "ts", "columns": "part partition, k i64 0 9", "dedup_key": "k", "dedup_ttl": 262137000}},
     "one_key": {"synthetic": {"seed": 1, "partitions": 1, "rows": 100, "start": "2026-01-01T00:00:00Z", "rate": 1, "time": "ts", "columns": "k i64 0 0", "dedup_key": "k", "dedup_ttl": 10000000}},
     "stalled": {"synthetic": {"seed": 31, "partitions": 1, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000000000000, "time": "ts", "columns": "k i64 0 999999"}},
-    "stalled_keys": {"synthetic": {"seed": 31, "partitions": 1, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000000000000, "time": "ts", "columns": "k i64 0 999999", "dedup_key": "k", "dedup_ttl": 1000000}}
+    "stalled_keys": {"synthetic": {"seed": 31, "partitions": 1, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000000000000, "time": "ts", "columns": "k i64 0 999999", "dedup_key": "k", "dedup_ttl": 1000000}},
+    "advancing_keys": {"synthetic": {"seed": 5, "partitions": 1, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1, "time": "ts", "columns": "k i64 0 999999999999", "dedup_key": "k", "dedup_ttl": 10000000}}
   },
-  "tables": {"sensors": "sensors", "readings": "readings", "batches": "batches", "jittered": "jittered", "late": "late", "unbounded": "unbounded", "strict": "strict", "repeats": "repeats", "past_ttl": "past_ttl", "late_repeats": "late_repeats", "one_key": "one_key", "stalled": "stalled", "stalled_keys": "stalled_keys"},
+  "tables": {"sensors": "sensors", "readings": "readings", "batches": "batches", "jittered": "jittered", "late": "late", "unbounded": "unbounded", "strict": "strict", "repeats": "repeats", "past_ttl": "past_ttl", "late_repeats": "late_repeats", "one_key": "one_key", "stalled": "stalled", "stalled_keys": "stalled_keys", "advancing_keys": "advancing_keys"},
   "variants": ["single", "threaded"],
   "cases": {
     "values.sql": {"order": "unordered"},
@@ -36,6 +37,7 @@
     "error_dedup_without_event_time.sql": {"expect_error": true},
     "dedup_keys_at_the_cap.sql": {"order": "unordered", "settings": ["stream:max_dedup_keys=259243"]},
     "error_dedup_keys_past_the_cap.sql": {"expect_error": true, "settings": ["stream:max_dedup_keys=259242"]},
+    "dedup_keys_evicted_before_the_cap.sql": {"order": "unordered", "settings": ["stream:max_dedup_keys=11"]},
     "window_groups_at_the_cap.sql": {"order": "unordered", "settings": ["stream:max_window_groups=259243"]},
     "error_window_groups_past_the_cap.sql": {"expect_error": true, "settings": ["stream:max_window_groups=259242"]}
   }

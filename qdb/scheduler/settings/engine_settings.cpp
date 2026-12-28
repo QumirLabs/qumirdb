@@ -205,7 +205,9 @@ TEngineConfigBuilder BuildEngineConfig() {
 
     b.Section("stream");
     b.Size("max_window_groups", [](auto& s) -> auto& { return s.Scheduler.Stream.MaxWindowGroups; },
-        "Groups in all open windows of one windowed aggregate task; past it the query fails.", 1);
+        "Groups in all open windows of one windowed aggregate task, where each window an input batch touches "
+        "stays open until the watermark after that batch; past it the query fails. A window also costs about "
+        "1.1 KB of its own against about 170 B a group, so many windows of few groups take more per group.", 1);
     b.Size("max_dedup_keys", [](auto& s) -> auto& { return s.Scheduler.Stream.MaxDedupKeys; },
         "Keys one scan lane of a stream table with dedup_key keeps; past it the query fails.", 1);
 

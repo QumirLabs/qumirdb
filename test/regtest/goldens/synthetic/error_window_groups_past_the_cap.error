@@ -1,1 +1,1 @@
-Runtime error: windowed aggregate: 259243 open groups exceed stream:max_window_groups (259242) at window bound W'=1767225600000000; event time stalls or the windows are too wide
+Runtime error: windowed aggregate: 259243 open groups exceed stream:max_window_groups (259242) at window bound W'=2026-01-01T00:00:00.000000Z; event time stalls, the windows are too wide, or one batch spans too many windows

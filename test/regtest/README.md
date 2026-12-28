@@ -66,8 +66,8 @@ example a small cap of stream state:
 
 They apply over what the variant sets, and `--section:key=value` of the run
 applies over them. The manifest is rejected when a key is unknown or a value is
-out of range. The browser runner does not apply them, so such a case must not list
-`js`.
+out of range. The browser runner does not apply them, so the manifest is rejected
+too when such a case lists `js`.
 
 ## Expected errors
 

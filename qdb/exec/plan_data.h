@@ -341,12 +341,14 @@ inline std::vector<int64_t> PartialAggregateStageWords(
 // holds the HOP window start, and the width of that column in bytes. A start is never
 // negative, so the kernel reads a signed column as unsigned. Late is the `late` of the
 // stream that HOP's time comes from: what a row of a closed window does. MaxGroups is
-// stream:max_window_groups, the groups its open windows may hold together.
+// stream:max_window_groups, the groups its open windows may hold together. Time is the kind
+// of HOP's time column, by which the error of MaxGroups prints the window bound.
 struct TAggregateWindow {
     int64_t Column = 0;
     int64_t Width = 8;
     ELateRows Late = ELateRows::Fail;
     int64_t MaxGroups = std::numeric_limits<int64_t>::max();
+    EValueKind Time = EValueKind::Signed;
 
     void Fields(this auto& self, auto& v)
     {
@@ -354,18 +356,20 @@ struct TAggregateWindow {
         v(self.Width);
         v(self.Late);
         v(self.MaxGroups);
+        v(self.Time);
     }
 };
 
 // The words of a windowed aggregate (kernel/state/aggregate.oz): its window, 1 when it
-// drops a late row, its most groups, then the words of the aggregate of a window.
+// drops a late row, its most groups, the kind of its time, then the words of the aggregate
+// of a window.
 inline std::vector<int64_t> WindowedAggregateStageWords(
     const TAggregateWindow& window,
     const TAggregateTablePlan& plan,
     const std::vector<int64_t>& stringBuffers)
 {
-    std::vector<int64_t> words{
-        window.Column, window.Width, window.Late == ELateRows::Drop ? 1 : 0, window.MaxGroups};
+    std::vector<int64_t> words{window.Column, window.Width, window.Late == ELateRows::Drop ? 1 : 0,
+        window.MaxGroups, static_cast<int64_t>(window.Time)};
     const auto aggregate = AggregateStageWords(plan, stringBuffers);
     words.insert(words.end(), aggregate.begin(), aggregate.end());
     return words;

@@ -974,6 +974,15 @@ std::vector<TQueryCase> CollectCases(const fs::path& root, const fs::path& golde
                 const auto settings = SettingsOption(definition);
                 const auto* caseVariants = definition.get("variants");
                 const auto executed = caseVariants ? NativeVariants(*caseVariants) : variants;
+                // The browser runner would run the case without them, against goldens made with them.
+                const auto& listed = caseVariants ? *caseVariants : Required(object, "variants");
+                if (!settings.empty() && std::ranges::any_of(Array(listed), [](const TValue& item) {
+                        return String(item) == "js";
+                    }))
+                {
+                    throw std::runtime_error("case '" + name.str() + "' has settings, which the browser runner does "
+                        "not apply: its variants must not list js");
+                }
                 const auto sql = File(dir, TValue(name.str()));
                 if (sql.extension() != ".sql" || sql.parent_path() != dir) {
                     throw std::runtime_error("suite SQL cases must be .sql files in the manifest directory");

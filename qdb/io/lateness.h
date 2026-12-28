@@ -142,11 +142,6 @@ public:
     {
         const bool strict = Lateness_.Bound == 0 && Lateness_.Late == ELateRows::Fail;
         const uint64_t floor = FloorKey();
-        // Frees memory only: a row that is not late has a time at or above the floor, so a key kept
-        // below the floor less the TTL is no duplicate of it.
-        if (DedupTtl_ > 0) {
-            EvictKeys(floor);
-        }
         uint64_t late = 0;
         uint64_t duplicates = 0;
         for (size_t row = 0; row < rows; ++row) {
@@ -168,9 +163,15 @@ public:
         }
         Late_.fetch_add(late, std::memory_order_relaxed);
         Duplicates_.fetch_add(duplicates, std::memory_order_relaxed);
-        // Once a batch, not per row: the lane holds at most one batch of keys past the cap.
-        if (Keys_.size() > MaxDedupKeys_) {
-            throw error(TTooManyKeys{.Keys = Keys_.size(), .WatermarkKey = FloorKey()});
+        if (DedupTtl_ > 0) {
+            // A row of a later batch that is not late has a time at or above the floor, so a key kept
+            // below it less the TTL is no duplicate of it: the cap counts only the keys that can be.
+            const uint64_t next = FloorKey();
+            EvictKeys(next);
+            // Once a batch, not per row: the lane holds at most one batch of keys past the cap.
+            if (Keys_.size() > MaxDedupKeys_) {
+                throw error(TTooManyKeys{.Keys = Keys_.size(), .WatermarkKey = next});
+            }
         }
         return late + duplicates < rows;
     }

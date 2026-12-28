@@ -3270,9 +3270,20 @@ TEST_P(WindowedAggregateKernelTask, FailsPastTheGroupsOfItsOpenWindows) {
             FAIL() << "the aggregate took a 42nd group";
         } catch (const NQumir::TError& e) {
             EXPECT_NE(std::string(e.what()).find("windowed aggregate: 42 open groups exceed stream:max_window_groups "
-                "(41) at window bound W'=10; event time stalls or the windows are too wide"), std::string::npos)
+                "(41) at window bound W'=10; event time stalls, the windows are too wide, or one batch spans too "
+                "many windows"), std::string::npos)
                 << e.what();
         }
+    }
+    // Before any watermark every window a batch touches is open, and no bound has come yet.
+    NTest::TStageKernelRun run(kernel.Slot, Words(kernel, 8, {}, ELateRows::Fail, 1));
+    TWindowedBatch batch({{0, 1, 1}, {10, 1, 1}});
+    try {
+        run.Add(batch.RowSet());
+        FAIL() << "the aggregate took a second group";
+    } catch (const NQumir::TError& e) {
+        EXPECT_NE(std::string(e.what()).find("2 open groups exceed stream:max_window_groups (1) before the first "
+            "window bound;"), std::string::npos) << e.what();
     }
 }
 

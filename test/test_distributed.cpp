@@ -7362,7 +7362,7 @@ TEST(DistributedScheduler, WindowGroupsPastTheCapEndTheAnswerWithTheError) {
         EXPECT_FALSE(body.Ended);
         EXPECT_FALSE(run.Response.IsComplete());
         const std::string error = "open groups exceed stream:max_window_groups (10000) at window bound W'=9999; "
-            "event time stalls or the windows are too wide";
+            "event time stalls, the windows are too wide, or one batch spans too many windows";
         if (headers.empty()) {
             // The rows of the closed windows, more than the result sink's window, then the error.
             const auto at = body.Data.find(error);
