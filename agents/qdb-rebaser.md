@@ -8,7 +8,6 @@ Follow AGENTS.md in the repository root (project principles, code style, and the
 
 Rebase onto `origin/master`, keep the intent of both sides in each conflict, and
 rebuild and rerun the checks before pushing with `git push --force-with-lease`.
-When two PRs change `KernelLibVersion`, the one merged second must bump it again.
 A stacked PR is moved with `git rebase --onto` once its base has been merged.
 
 Push only with `git push --force-with-lease=<branch>:<old head>`, and only when the request allows force-pushing.

@@ -65,48 +65,11 @@ std::optional<NQumir::TError> ResolveInBase(
     return resolver.Resolve(composed->Ast);
 }
 
-// The libraries the kernel generators compose, as (kind, name). The base parses all of them:
-// once frozen, it cannot take the types of a library a query asks for later.
+// The libraries the kernel generators compose, as (kind, name): QDB_KERNEL_LIBRARIES of
+// qdb/CMakeLists.txt. The base parses all of them: once frozen, it cannot take the types of a
+// library a query asks for later.
 constexpr std::pair<const char*, const char*> KernelLibraryFiles[] = {
-    {".", "hop.oz"},
-    {".", "instrumentation.oz"},
-    {".", "row_table.oz"},
-    {"aggregation", "aggregation_finalize_states.oz"},
-    {"aggregation", "aggregation_hashtable_generic.oz"},
-    {"aggregation", "aggregation_rows.oz"},
-    {"aggregation", "aggregation_string_reducer.oz"},
-    {"aggregation", "key_ops_i64.oz"},
-    {"aggregation", "owned_arena_lifecycle.oz"},
-    {"aggregation", "owned_blocks.oz"},
-    {"aggregation", "robin_hood_dual_key.oz"},
-    {"aggregation", "robin_hood_rehash_generic.oz"},
-    {"aggregation", "string_ops.oz"},
-    {"aggregation", "sum_runs.oz"},
-    {"aggregation", "swiss_group.oz"},
-    {"join", "join_cross.oz"},
-    {"join", "join_residual_default.oz"},
-    {"join", "join_rows.oz"},
-    {"join", "join_semi_anti.oz"},
-    {"join", "join_table.oz"},
-    {"join", "join_update.oz"},
-    {"join", "key_range.oz"},
-    {"join", "materialize.oz"},
-    {"join", "runtime_filter.oz"},
-    {"sort", "heap.oz"},
-    {"sort", "materialize.oz"},
-    {"sort", "radix.oz"},
-    {"sort", "sort_rowids.oz"},
-    {"sort", "window.oz"},
-    {"sort", "window_carry.oz"},
-    {"sort", "window_range.oz"},
-    {"state", "aggregate.oz"},
-    {"state", "pipeline.oz"},
-    {"state", "sum_runs.oz"},
-    {"state", "window.oz"},
-    {"state", "sort.oz"},
-    {"state", "join.oz"},
-    {"state", "cross_join.oz"},
-    {"state", "row_join.oz"},
+#include "kernel_libraries.inc"
 };
 
 } // namespace
