@@ -122,7 +122,7 @@ TEST(ProjectType, ZeroDivisorMakesExactDivisionNullable) {
     // A non-zero literal divisor cannot make the result NULL, and float division
     // has NaN and infinity for a zero divisor.
     EXPECT_TRUE(IsI32(AnnotateExprType(NQdb::TestTypes(), Parse("(% k 3)"), sc, NQdb::TestAnnotation())));
-    EXPECT_TRUE(IsDecimal(AnnotateExprType(NQdb::TestTypes(), Parse("(/ amount 2)"), sc, NQdb::TestAnnotation()), 7, 2));
+    EXPECT_TRUE(IsDecimal(AnnotateExprType(NQdb::TestTypes(), Parse("(/ amount 2)"), sc, NQdb::TestAnnotation()), 11, 6));
     EXPECT_FALSE(IsNullable(AnnotateExprType(NQdb::TestTypes(), Parse("(/ amount 2)"), sc, NQdb::TestAnnotation())));
     EXPECT_TRUE(IsF64(AnnotateExprType(NQdb::TestTypes(), Parse("(/ k k)"), sc, NQdb::TestAnnotation())));
     EXPECT_TRUE(IsF64(AnnotateExprType(NQdb::TestTypes(), Parse("(% p p)"), sc, NQdb::TestAnnotation())));
@@ -307,7 +307,7 @@ TEST(ProjectType, DecimalArithmeticAnnotates) {
     EXPECT_TRUE(IsDecimal(AnnotateExprType(NQdb::TestTypes(), Parse("(+ amount qty)"), sc, NQdb::TestAnnotation()), 22, 2));
     EXPECT_TRUE(IsDecimal(AnnotateExprType(NQdb::TestTypes(), Parse("(* amount qty)"), sc, NQdb::TestAnnotation()), 26, 2));
     EXPECT_TRUE(IsDecimal(AnnotateExprType(NQdb::TestTypes(), Parse("(* amount 100)"), sc, NQdb::TestAnnotation()), 10, 2));
-    EXPECT_TRUE(IsDecimal(AnnotateExprType(NQdb::TestTypes(), Parse("(/ amount qty)"), sc, NQdb::TestAnnotation()), 7, 2));
+    EXPECT_TRUE(IsDecimal(AnnotateExprType(NQdb::TestTypes(), Parse("(/ amount qty)"), sc, NQdb::TestAnnotation()), 27, 22));
     EXPECT_TRUE(IsDecimal(AnnotateExprType(NQdb::TestTypes(), Parse("(/ amount tax)"), sc, NQdb::TestAnnotation()), 17, 9));
     EXPECT_TRUE(IsDecimal(AnnotateExprType(NQdb::TestTypes(), Parse("(/ sales prev)"), sc, NQdb::TestAnnotation()), 37, 20));
     EXPECT_TRUE(TMaybeType<TFloatType>(AnnotateExprType(NQdb::TestTypes(), Parse("(/ wide wide2)"), sc, NQdb::TestAnnotation())));

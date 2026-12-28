@@ -532,7 +532,7 @@
           (var avg = zero)
           (if (> count (: 0 i64))
             (block
-              (= avg (/ (call qdb_decimal_scale_up acc scale_delta) count))))
+              (= avg (/ (call qdb_decimal_scale_up acc scale_delta) (call qdb_decimal_wide count)))))
           (= j i)
           (while (< j run_end)
             (block
