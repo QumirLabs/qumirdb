@@ -6365,38 +6365,42 @@ TEST(DistributedScheduler, QueryActorStreamsTheAnswerAsItsClientReads) {
 }
 
 // A client that stops reading and then hangs up in the middle of the answer cancels the
-// query: the compute actors of both nodes stop, and the body has no last chunk.
+// query: the compute actors of both nodes stop, and the body has no last chunk. So does one
+// that reads server-sent events.
 TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUpMidStream) {
-    TStreamedRun run;
-    TQueryCluster cluster;
-    cluster.Settings.Transport.ChunkBytes = 4 << 10;
-    cluster.Settings.Transport.WindowChunks = 2;
-    ASSERT_NO_FATAL_FAILURE(cluster.Start());
-    TDecimalsCompiler compiler;
-    run.Start(cluster, compiler);
-    // The client reads a part of the answer, then stops.
-    run.Read(cluster, 16 << 10);
-    cluster.Cluster.PumpUntil([&] {
-        return static_cast<bool>(run.Waiter);
-    });
-    ASSERT_TRUE(run.Waiter);
-    ASSERT_FALSE(run.Handled);
-    EXPECT_FALSE(DecodeChunked(run.Output).Data.empty());
-    ASSERT_TRUE(run.HangUp.Waiter);
-    run.Gone = true;
-    cluster.Cluster.Follower.RunOnHome([&run] {
-        std::exchange(run.HangUp.Waiter, {}).resume();
-    });
-    run.Read(cluster);
-    cluster.Cluster.PumpUntil([&] {
-        return run.Handled;
-    });
-    ASSERT_TRUE(run.Handled);
-    ASSERT_FALSE(run.Failure);
-    EXPECT_TRUE(std::ranges::contains(run.Log, std::string("Query: cancelled")));
-    EXPECT_FALSE(DecodeChunked(run.Output).Ended);
-    EXPECT_FALSE(run.Response.IsComplete());
-    run.ExpectStopped(cluster);
+    for (const std::string headers : {"", "Accept: text/event-stream\r\n"}) {
+        SCOPED_TRACE(headers);
+        TStreamedRun run(StreamedSql, headers);
+        TQueryCluster cluster;
+        cluster.Settings.Transport.ChunkBytes = 4 << 10;
+        cluster.Settings.Transport.WindowChunks = 2;
+        ASSERT_NO_FATAL_FAILURE(cluster.Start());
+        TDecimalsCompiler compiler;
+        run.Start(cluster, compiler);
+        // The client reads a part of the answer, then stops.
+        run.Read(cluster, 16 << 10);
+        cluster.Cluster.PumpUntil([&] {
+            return static_cast<bool>(run.Waiter);
+        });
+        ASSERT_TRUE(run.Waiter);
+        ASSERT_FALSE(run.Handled);
+        EXPECT_FALSE(DecodeChunked(run.Output).Data.empty());
+        ASSERT_TRUE(run.HangUp.Waiter);
+        run.Gone = true;
+        cluster.Cluster.Follower.RunOnHome([&run] {
+            std::exchange(run.HangUp.Waiter, {}).resume();
+        });
+        run.Read(cluster);
+        cluster.Cluster.PumpUntil([&] {
+            return run.Handled;
+        });
+        ASSERT_TRUE(run.Handled);
+        ASSERT_FALSE(run.Failure);
+        EXPECT_TRUE(std::ranges::contains(run.Log, std::string("Query: cancelled")));
+        EXPECT_FALSE(DecodeChunked(run.Output).Ended);
+        EXPECT_FALSE(run.Response.IsComplete());
+        run.ExpectStopped(cluster);
+    }
 }
 
 // A client that stops reading in the middle of the answer and stays connected cancels the
@@ -7232,6 +7236,70 @@ TEST(DistributedScheduler, QueryActorSendsTheProgressOfAStream) {
         }
         EXPECT_EQ(delayed, before);
     }
+}
+
+// A query that fails after its first windows went out, as a row of a closed window does with
+// late = fail, ends its server-sent events with an `error` event and no last chunk. Its 9999
+// windows of the first batch take more than the result sink's window, so they reach the client
+// before the aggregate reads the late row.
+TEST(DistributedScheduler, EventStreamOfAQueryThatFailsLateEndsWithAnErrorEvent) {
+    std::vector<int64_t> first(10000);
+    std::iota(first.begin(), first.end(), 0);
+    std::vector<int64_t> late = {5};
+    std::vector<TColumn> columns = {
+        TColumn{.Data = reinterpret_cast<char*>(first.data())},
+        TColumn{.Data = reinterpret_cast<char*>(late.data())},
+    };
+    const auto stream = std::make_shared<TMockSource>(std::vector<std::string>{"ts"}, std::vector<TRowSet>{
+        TRowSet{.ColumnCount = 1, .RowCount = 10000, .Columns = &columns[0], .RefCount = 1},
+        TRowSet{.ColumnCount = 1, .RowCount = 1, .Columns = &columns[1], .RefCount = 1},
+    });
+    stream->Stream = true;
+    stream->Lateness_ = {.Late = ELateRows::Fail};
+
+    TQueryCluster cluster;
+    cluster.Settings.Transport.ChunkBytes = 4 << 10;
+    cluster.Settings.Transport.WindowChunks = 2;
+    cluster.TableResolver = [stream](const std::string&) {
+        return stream;
+    };
+    cluster.FollowerComputes = false;
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TExternalModuleCatalog catalog;
+    const TCompilerFactory compilers = [&] {
+        return std::make_unique<NCompiler::TQueryCompiler>(TestModuleBase(), catalog,
+            [stream](NQumir::NAst::TTypeFactory& types, std::string_view) -> std::expected<TOperatorPtr, NQumir::TError> {
+                return NQumir::MakeIntrusive<TSourceOperator>(types, stream, stream->Path());
+            });
+    };
+    TStreamedRun run("SELECT window_start, count(*) AS n FROM HOP(s, ts, 1, 1) GROUP BY window_start",
+        "Accept: text/event-stream\r\n");
+    run.Start(cluster, cluster.Cluster.Follower.Register(std::unique_ptr<IActor>(CreateGatewayActor(
+        compilers, cluster.Settings, cluster.Cluster.Compile, ProbeLog(run.Log)))));
+    run.Read(cluster);
+    cluster.Cluster.PumpUntil([&] {
+        return run.Handled;
+    });
+    ASSERT_TRUE(run.Handled);
+    ASSERT_FALSE(run.Failure);
+    EXPECT_TRUE(run.Output.starts_with("HTTP/1.1 200 OK\r\n")) << run.Output.substr(0, 1000);
+    const auto body = DecodeChunked(run.Output);
+    EXPECT_FALSE(body.Ended);
+    EXPECT_FALSE(run.Response.IsComplete());
+    const auto events = ParseEvents(body.Data);
+    ASSERT_FALSE(events.empty());
+    std::string rows;
+    for (size_t i = 0; i + 1 < events.size(); ++i) {
+        EXPECT_TRUE(events[i].first == "rows" || events[i].first == "progress") << events[i].first;
+        if (events[i].first == "rows") {
+            rows += events[i].second;
+        }
+    }
+    EXPECT_GT(rows.size(), size_t{2 * (4 << 10)});
+    EXPECT_EQ(events.back().first, "error");
+    EXPECT_NE(events.back().second.find("windowed aggregate: a row of a closed window"), std::string::npos)
+        << events.back().second;
+    run.ExpectStopped(cluster);
 }
 
 // A stream whose watermark is the last time of its batch, unchecked (TMockSource): its second batch
