@@ -45,20 +45,21 @@ bool AcceptsEventStream(std::string_view accept) {
 }
 
 // An event of a text/event-stream (WHATWG HTML, "Server-sent events"): a data line per line of
-// `data`, which the client joins with LF, so `data` comes back as it is.
+// `data`, which ends at CR, LF or CRLF as a line of the stream does. The client joins them with LF,
+// so `data` without a CR comes back as it is.
 std::string Event(std::string_view name, std::string_view data) {
     std::string event = "event: ";
     event += name;
     event += '\n';
     for (;;) {
-        const auto end = data.find('\n');
+        const auto end = data.find_first_of("\r\n");
         event += "data: ";
         event += data.substr(0, end);
         event += '\n';
         if (end == std::string_view::npos) {
             break;
         }
-        data.remove_prefix(end + 1);
+        data.remove_prefix(data.substr(end, 2) == "\r\n" ? end + 2 : end + 1);
     }
     event += '\n';
     return event;
@@ -78,8 +79,8 @@ std::string DroppedJson(const TDroppedRows& dropped) {
 }
 
 std::string ProgressJson(const TQueryProgress& progress) {
-    std::string json = "{\"watermark\":" + std::to_string(progress.Watermark) + "," + DroppedJson(progress.Dropped)
-        + ",\"closed_windows\":[";
+    std::string json = "{\"window_bound\":" + std::to_string(progress.WindowBound) + ","
+        + DroppedJson(progress.Dropped) + ",\"closed_windows\":[";
     for (size_t i = 0; i < progress.Closed.size(); ++i) {
         json += i ? ",{" : "{";
         json += "\"window_start\":" + std::to_string(progress.Closed[i].Start)
@@ -248,8 +249,8 @@ struct TRouter final : public IRouter {
     }
 
     // The rows of a part as they are, or as server-sent events: a `rows` event with them, a `progress`
-    // event when W rose, and after the last part an `end` event. False if the client is gone or stalls,
-    // or after an `error` event for rows with a CR, at which an event ends its lines too.
+    // event when the window bound rose, and after the last part an `end` event. False if the client is
+    // gone or stalls, or after an `error` event for rows with a CR, which the client would read as LF.
     TFuture<bool> WritePart(TResponse& response, const TExecuteQueryResponse& part, bool events, bool last) {
         if (!events) {
             co_return co_await WriteChunk(response, *part.Response);

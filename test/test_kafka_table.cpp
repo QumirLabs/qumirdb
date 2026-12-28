@@ -825,10 +825,11 @@ private:
     rd_kafka_mock_cluster_t* Cluster_ = nullptr;
 };
 
-// The answer of a query that has not ended, as its parts come.
+// The answer of a query that has not ended, as its parts come, and their progress.
 struct TAnswerText {
     std::mutex Mutex;
     std::string Text;
+    std::vector<TQueryProgress> Progress;
 };
 
 // Takes the whole answer of a query actor once its last part comes; a non-null `text` gets the
@@ -849,6 +850,7 @@ public:
         } else if (Text_) {
             std::lock_guard lock(Text_->Mutex);
             Text_->Text = Parts_.Text();
+            Text_->Progress = Parts_.Progress();
         }
     }
 
@@ -920,17 +922,17 @@ public:
     }
 
     // Sends `sql` and returns its query actor and the future answer, whose parts a non-null
-    // `text` gets as they come; the client retries while the node's scheduler has not seen the
-    // node yet.
+    // `text` gets as they come, with their progress if `progress` asks for it; the client retries
+    // while the node's scheduler has not seen the node yet.
     std::pair<TActorId, std::future<TExecuteQueryResponse>> Send(const std::string& sql,
-        std::shared_ptr<TAnswerText> text = nullptr)
+        std::shared_ptr<TAnswerText> text = nullptr, bool progress = false)
     {
         std::promise<TExecuteQueryResponse> promise;
         auto answer = promise.get_future();
         const auto client = System_.Register(std::make_unique<TKafkaAnswerProbe>(std::move(promise), std::move(text)));
         const auto query = System_.Register(std::unique_ptr<IActor>(CreateQueryActor(
             [this] { return MakeCompiler(); }, Settings_, Compile_, [](const std::string&) {})));
-        System_.Send<TExecuteQuery>(client, query, TExecuteQuery{.Query = sql});
+        System_.Send<TExecuteQuery>(client, query, TExecuteQuery{.Query = sql, .Progress = progress});
         return {query, std::move(answer)};
     }
 
@@ -1379,14 +1381,15 @@ TEST_F(KafkaQuery, ASilentPartitionHoldsTheHopWindows) {
 }
 
 // With `idle_timeout`, partitions 1 and 2, read to their end and without a message for that long,
-// are idle and hold the windows of partition 0 no longer; with every partition idle, W stays. A row
-// of a window that closed while its partition was idle fails the query: with lateness 0, late is
-// fail unless set.
+// are idle and hold the windows of partition 0 no longer; with every partition idle, W stays, and so
+// does the window bound of the progress. A row of a window that closed while its partition was idle
+// fails the query: with lateness 0, late is fail unless set.
 TEST_F(KafkaQuery, IdlePartitionsHoldNoHopWindows) {
     ASSERT_TRUE(Node.Run("SELECT ts FROM events"));
     Node.AddKafkaTable("stream", Kafka.Brokers(), "events", "idle_timeout = 100");
     const auto text = std::make_shared<TAnswerText>();
-    auto sent = Node.Send("SELECT window_start, count(*) FROM HOP(stream, ts, 4, 4) GROUP BY window_start", text);
+    auto sent = Node.Send("SELECT window_start, count(*) FROM HOP(stream, ts, 4, 4) GROUP BY window_start", text,
+        true);
     // Each message of time 19 makes partition 0 active, and once the others are idle W is 19,
     // whichever partitions went idle first: the windows before 16 close, window 16 stays open.
     const std::vector<std::string> expected = {"0,4", "4,4", "8,4", "12,4"};
@@ -1398,6 +1401,30 @@ TEST_F(KafkaQuery, IdlePartitionsHoldNoHopWindows) {
     }
     ASSERT_EQ(RowsSoFar(*text), Sorted(expected));
     EXPECT_TRUE(NoMoreRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    // The bound rose to 16, W' of 19, and stays there; the windows below it closed once each.
+    const auto lastBound = [&] {
+        std::lock_guard lock(text->Mutex);
+        return text->Progress.empty() ? 0 : text->Progress.back().WindowBound;
+    };
+    const auto boundDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (lastBound() != 16 && std::chrono::steady_clock::now() < boundDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    {
+        std::lock_guard lock(text->Mutex);
+        uint64_t bound = 0;
+        std::vector<uint64_t> closed;
+        for (const auto& progress : text->Progress) {
+            EXPECT_GT(progress.WindowBound, bound);
+            bound = progress.WindowBound;
+            for (const auto& window : progress.Closed) {
+                closed.push_back(window.Start);
+            }
+        }
+        EXPECT_EQ(bound, 16u);
+        std::ranges::sort(closed);
+        EXPECT_EQ(closed, (std::vector<uint64_t>{0, 4, 8, 12}));
+    }
     // Partition 2 back with 5, below W.
     Kafka.Produce("events", 2, Value(std::vector{MakeRow(5)}));
     Kafka.Flush();

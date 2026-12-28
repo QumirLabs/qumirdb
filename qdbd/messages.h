@@ -238,6 +238,9 @@ struct TTaskGraphMessage {
     // SerializeKernelImage bytes of the query's kernels, which the spec's records index.
     std::string KernelImage;
     std::vector<TRemoteEndpoint> Endpoints;
+    // Its windowed aggregates report the windows they close, for a client that takes the
+    // progress (TExecuteQuery::Progress); a plain answer keeps none.
+    bool ClosedWindows = false;
 };
 
 // TODO: Fetch is local, do we need a message for it ?
@@ -291,12 +294,12 @@ struct TQueryTiming {
     double Execute = 0;
 };
 
-// The query's progress since the last part (wiki Stream-correctness-plan, stage 6): W of the
-// result sink's input, the output of the last merge before it, in the units of the stream's time
-// column; the dropped rows so far; the windows whose rows left the result sink since the last
-// part, with their close delays.
+// The query's progress since the last part (wiki Stream-correctness-plan, stage 6): the window
+// bound at the result sink's input, the output of the last merge before it (HOP's W', the start of
+// the first window that holds the event-time W, in the units of the stream's time column); the
+// dropped rows so far; the windows closed below it since the last part, with their close delays.
 struct TQueryProgress {
-    uint64_t Watermark = 0;
+    uint64_t WindowBound = 0;
     TDroppedRows Dropped;
     std::vector<TWindowClose> Closed;
 };

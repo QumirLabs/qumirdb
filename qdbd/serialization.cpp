@@ -188,6 +188,7 @@ void Write(TWriter& writer, const TTaskGraphMessage& message) {
         writer.Value<uint16_t>(endpoint.PeerActor.Cookie());
         writer.Value<uint64_t>(endpoint.PeerTaskId);
     }
+    writer.Value<uint8_t>(message.ClosedWindows);
 }
 
 // The partial's counts, then the hashes, the Bloom words and the key ranges,
@@ -848,6 +849,7 @@ void DeserializeFrom(TTaskGraphMessage& message, TBlob& blob) {
         endpoint.PeerTaskId = reader.Value<uint64_t>();
         result.Endpoints.push_back(endpoint);
     }
+    result.ClosedWindows = Flag(reader.Value<uint8_t>());
     reader.Finish();
     message = std::move(result);
 }

@@ -295,10 +295,11 @@ struct TQueryState {
     std::deque<uint64_t> UnconfirmedChunks;
     uint64_t ReceivedSeq = 0;
     uint64_t ConfirmedSeq = 0;
-    // The client takes the progress (TExecuteQuery::Progress): W of the result sink, due once it
-    // rose since the last part, and the windows that left the sink since then.
+    // The client takes the progress (TExecuteQuery::Progress): the window bound of the result sink,
+    // due once it rose since the last part, and the windows closed below it since then. A bound of 0
+    // closes no window, so it is never due.
     bool Progress = false;
-    std::optional<uint64_t> Watermark;
+    uint64_t WindowBound = 0;
     bool ProgressDue = false;
     std::vector<TWindowClose> Closed;
     std::unique_ptr<TCsvSink> Sink;
@@ -324,7 +325,7 @@ struct TQueryState {
         }
         ProgressDue = false;
         return TQueryProgress{
-            .Watermark = *Watermark,
+            .WindowBound = WindowBound,
             .Dropped = Build->Timing.Dropped,
             .Closed = std::exchange(Closed, {}),
         };
@@ -375,6 +376,7 @@ struct TBaseBehavior {
         State->ComputeActors.resize(messages.size());
         State->ExecuteStart = TClock::now();
         for (size_t i = 0; i < messages.size(); ++i) {
+            messages[i].ClosedWindows = State->Progress;
             ctx->Send<TTaskGraphMessage>(State->ComputeActors[i], std::move(messages[i]));
         }
         Logger("Query: started " + std::to_string(messages.size()) + " fragments");
@@ -545,14 +547,15 @@ struct TQueryActor : public IBehaviorActor {
         }
 
         // The progress of the query, which the counts of its finish complete. An idle mark keeps
-        // W or raises it, as W.
+        // the bound or raises it, as W does; the closed windows come only to a client that takes
+        // the progress (TTaskGraphMessage::ClosedWindows).
         void Take(TWatermarkMessage&& watermark, TActorContext::TPtr& ctx) {
             State->ResultSink = ctx->Sender();
             State->ReceivedSeq = watermark.Seq;
             State->Build->Timing.Dropped += watermark.Dropped;
             std::ranges::move(watermark.Closed, std::back_inserter(State->Closed));
-            if (!State->Watermark || watermark.Time > *State->Watermark) {
-                State->Watermark = watermark.Time;
+            if (watermark.Time > State->WindowBound) {
+                State->WindowBound = watermark.Time;
                 State->ProgressDue = true;
             }
             Confirm(ctx);

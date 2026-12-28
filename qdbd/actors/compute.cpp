@@ -320,6 +320,7 @@ struct TComputeActor : public IBehaviorActor {
             return;
         }
         QueryActorId = ctx->Sender();
+        ClosedWindows = message.ClosedWindows;
         Building = true;
         Resources->Compile->Run<TGraphBuilt>(ctx->Self(),
             [message = std::move(message), tableResolver = Resources->TableResolver, perf = Resources->PerfJit, stopped = Stopped]()
@@ -382,7 +383,9 @@ struct TComputeActor : public IBehaviorActor {
             }
         }
         WindowedAggregates = built.WindowedAggregates;
-        RouteClosedWindows(built.Endpoints);
+        if (ClosedWindows) {
+            RouteClosedWindows(built.Endpoints);
+        }
         // Every scan gets the wake; a source that never waits ignores it.
         Scans = built.Scans;
         for (size_t scan = 0; scan < Scans.size(); ++scan) {
@@ -719,6 +722,8 @@ struct TComputeActor : public IBehaviorActor {
     TStates<NScheduler::TRemoteSinkState> SinkStates;
     TStates<NScheduler::TRuntimeFilterSourceState> FilterSourceStates;
     TActorId QueryActorId;
+    // TTaskGraphMessage::ClosedWindows: without it nothing records the windows that close.
+    bool ClosedWindows = false;
     // Between the graph message and its build from the compile thread.
     bool Building = false;
     // Tells the build that the actor is gone.
