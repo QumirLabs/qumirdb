@@ -529,6 +529,16 @@ std::unordered_map<const IOperator*, uint64_t> RowsOnJoinLanes(const TOperatorPt
     return joins;
 }
 
+// The event time of a plan over a windowed aggregate of a stream, of which a plan has one scan at
+// most: the windowed aggregate closes its windows on the watermark of that scan.
+std::optional<TEventTime> PlanEventTime(const TOperatorPtr& root) {
+    const auto& stream = Windowing(root);
+    if (!stream.Unbounded || stream.Windows != TStreamProperty::EWindows::Aggregated) {
+        return std::nullopt;
+    }
+    return *stream.EventTime;
+}
+
 class TSchedulerGraphLowerer {
 public:
     // A scan whose morsels may skip the row groups that a filter's key range
@@ -589,6 +599,7 @@ public:
             ? SourcesFeedingJoins(root)
             : std::unordered_set<const TSourceOperator*>{})
         , RowsOnJoinLanes_(RowsOnJoinLanes(root))
+        , EventTime_(PlanEventTime(root))
     {}
 
     // Kernel options for one stage: generation only (deferred finalization),
@@ -1352,7 +1363,9 @@ public:
         }
         // Over HOP over a stream it closes the windows that the event time passes (wiki
         // Watermarks-plan). A window holds a slice of the groups: its tables start small and grow.
-        if (Windowing(aggregate.Input()) == EWindowing::WindowedStream) {
+        if (const auto& stream = Windowing(aggregate.Input());
+            stream.Unbounded && stream.Windows == TStreamProperty::EWindows::Windowed)
+        {
             const auto start = std::ranges::find(
                 input.Fields, THopOperator::WindowStartColumn, &std::pair<std::string, NQumir::NAst::TTypePtr>::first);
             if (policy || start == input.Fields.end()) {
@@ -1362,7 +1375,7 @@ public:
             sink.Window = TAggregateWindow{
                 .Column = start - input.Fields.begin(),
                 .Width = NKernel::FixedValueWidth(start->second),
-                .Late = WindowEventTime(aggregate).Scan->GetTable()->Lateness().Late,
+                .Late = stream.EventTime->Table->Lateness().Late,
                 .MaxGroups = static_cast<int64_t>(Settings_.Stream.MaxWindowGroups),
                 .Time = ValueTypeOf(start->second)->Kind,
             };
@@ -2213,8 +2226,9 @@ private:
         }
         const auto scanOut = StageOutput(outputType, codes, lanes, outConn, outLaneOffset);
         const auto morselQueue = ScanMorselQueues_++;
-        const auto found = EventTimeColumns_.find(&src);
-        const auto eventTime = found == EventTimeColumns_.end() ? std::nullopt : std::optional(found->second);
+        const auto eventTime = EventTime_ && EventTime_->Table == table.get()
+            ? std::optional(EventTime_->Column)
+            : std::nullopt;
         // W evicts the keys, and only the scan of a windowed aggregate tracks it.
         if (!eventTime && table->Dedup()) {
             throw NQumir::TError(std::format("{}: dedup_key needs the event time of an aggregate over HOP of "
@@ -2882,15 +2896,6 @@ private:
             outConn, outLaneOffset);
     }
 
-    // The event time of an aggregate over HOP over a stream; the plan checked that it traces.
-    static TEventTime WindowEventTime(const TAggregateOperator& aggregate) {
-        auto traced = TraceEventTime(StreamHop(aggregate.Input()));
-        if (!traced) {
-            throw std::logic_error(std::string("scheduler lowering: ") + traced.error().what());
-        }
-        return *std::move(traced);
-    }
-
     // An aggregate reads codes on a one-to-one input; it hashes its keys.
     static TCodeUse AggregateInputCodes(const TAggregateOperator& aggregate) {
         return {
@@ -2906,11 +2911,8 @@ private:
     {
         // Over HOP over a stream it ends in the windowed sink (AggregateSink), which closes windows on
         // the event time of the stream's scan; no partial phase, whose groups would wait for the end.
-        const bool windowed = Windowing(aggregate.Input()) == EWindowing::WindowedStream;
-        if (windowed) {
-            auto traced = WindowEventTime(aggregate);
-            EventTimeColumns_.emplace(traced.Scan, std::move(traced.Column));
-        }
+        const auto& stream = Windowing(aggregate.Input());
+        const bool windowed = stream.Unbounded && stream.Windows == TStreamProperty::EWindows::Windowed;
         const size_t childLanes = OutputLanes(aggregate.Input());
         // Non-parallel input: single aggregate, nothing to parallelize.
         if (childLanes <= 1) {
@@ -4273,8 +4275,8 @@ private:
     NScheduler::TNodeTaskContext TaskContext_;
     std::unordered_set<const TSourceOperator*> SourcesFeedingJoins_;
     std::unordered_map<const IOperator*, uint64_t> RowsOnJoinLanes_;
-    // The stream column whose event time a scan reports as its watermark (LowerAggregate).
-    std::unordered_map<const TSourceOperator*, std::string> EventTimeColumns_;
+    // The stream column whose event time its scan reports as its watermark.
+    const std::optional<TEventTime> EventTime_;
     // Split planning includes Parquet predicate compilation and evaluation;
     // OutputLanes and LowerSource both query it. nullopt means "use the original
     // source", while an engaged empty vector is a proven empty scan.

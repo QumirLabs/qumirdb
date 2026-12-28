@@ -1074,9 +1074,10 @@ constexpr uint64_t MaxHopWindowsPerRow = 1000;
 
 // Support over streams and HOP windows grows step by step; the rest is refused
 // (wiki HOP-windows).
-TError NotSupportedOver(std::string_view construct, EWindowing windowing) {
-    const auto* over = windowing == EWindowing::Stream ? "a stream"
-        : windowing == EWindowing::AggregatedStream ? "a windowed aggregate of a stream"
+TError NotSupportedOver(std::string_view construct, const TStreamProperty& windowing) {
+    using EWindows = TStreamProperty::EWindows;
+    const auto* over = windowing.Unbounded && windowing.Windows == EWindows::Rows ? "a stream"
+        : windowing.Unbounded && windowing.Windows == EWindows::Aggregated ? "a windowed aggregate of a stream"
         : "HOP";
     return TError(std::string(construct) + " over " + over + " is not supported");
 }
@@ -1087,10 +1088,12 @@ std::expected<TRelation, TError> SubqueryRelation(const TRelation& outer, std::e
     if (!relation) {
         return relation;
     }
-    if (Windowing(outer.Plan) == EWindowing::AggregatedStream) {
-        return std::unexpected(NotSupportedOver("a subquery", EWindowing::AggregatedStream));
+    if (const auto& windowing = Windowing(outer.Plan);
+        windowing.Unbounded && windowing.Windows == TStreamProperty::EWindows::Aggregated)
+    {
+        return std::unexpected(NotSupportedOver("a subquery", windowing));
     }
-    if (const auto windowing = Windowing(relation->Plan); windowing != EWindowing::None) {
+    if (const auto& windowing = Windowing(relation->Plan); !windowing.Plain()) {
         return std::unexpected(NotSupportedOver("a subquery", windowing));
     }
     return relation;
@@ -1138,9 +1141,7 @@ std::expected<TRelation, TError> BuildHop(
     if (!input) {
         return input;
     }
-    if (const auto windowing = Windowing(input->Plan);
-        windowing != EWindowing::None && windowing != EWindowing::Stream)
-    {
+    if (const auto& windowing = Windowing(input->Plan); windowing.Windows != TStreamProperty::EWindows::Rows) {
         return std::unexpected(NotSupportedOver("HOP", windowing));
     }
 
@@ -2839,7 +2840,7 @@ std::expected<void, TError> ExtractAggregateArgumentSubqueries(
 std::expected<TRelation, TError> BuildAggregate(
     NQumir::NAst::TTypeFactory& types,
     TRelation node,
-    EWindowing windowing,
+    const TStreamProperty& windowing,
     TAggCollector& collector,
     TFreshNames& names,
     std::optional<TGroupingParse> grouping,
@@ -2950,7 +2951,7 @@ std::expected<TRelation, TError> BuildAggregate(
     // An aggregate over HOP groups by the window start first (wiki HOP-windows), and
     // GROUP BY window_start names the same key. GroupByHopWindows adds one not shown here.
     if (const auto& start = THopOperator::WindowStartColumn;
-        windowing != EWindowing::None && physicalColumns.contains(start))
+        !windowing.Plain() && physicalColumns.contains(start))
     {
         groupKeys.insert(groupKeys.begin(), TGroupKey{.Name = start, .Expression = Ident({}, start)});
         for (auto& set : groupingSets) {
@@ -3016,7 +3017,7 @@ std::expected<TRelation, TError> BuildAggregate(
             TError("GROUPING SETS with COUNT(DISTINCT) is not supported yet"));
     }
     // Its inner aggregate would take the watermarks that the outer one needs.
-    if (windowing == EWindowing::WindowedStream && collector.DistinctColumn()) {
+    if (windowing.Unbounded && windowing.Windows == TStreamProperty::EWindows::Windowed && collector.DistinctColumn()) {
         return std::unexpected(TError("COUNT(DISTINCT) over a stream is not supported"));
     }
 
@@ -3511,7 +3512,7 @@ std::expected<TRelation, TError> BuildSelect(
         if (windows.Empty()) {
             return n;
         }
-        if (const auto windowing = Windowing(n.Plan); windowing != EWindowing::None) {
+        if (const auto& windowing = Windowing(n.Plan); !windowing.Plain()) {
             return std::unexpected(NotSupportedOver("a window function", windowing));
         }
         auto windowed = windows.Build(types, n.Plan);
@@ -3611,7 +3612,7 @@ std::expected<TRelation, TError> BuildSelect(
         if (!distinct) {
             return projected;
         }
-        if (const auto windowing = Windowing(n.Plan); windowing != EWindowing::None) {
+        if (const auto& windowing = Windowing(n.Plan); !windowing.Plain()) {
             return std::unexpected(NotSupportedOver("SELECT DISTINCT", windowing));
         }
         const auto columns = ColumnNames(projected->Plan);
@@ -3643,13 +3644,11 @@ std::expected<TRelation, TError> BuildSelect(
     // An aggregate over windowed rows groups per window (GroupByHopWindows); nothing
     // groups its groups yet.
     const auto windowing = Windowing(node.Plan);
-    if (windowing == EWindowing::Aggregated) {
-        return std::unexpected(NotSupportedOver("an aggregate over an aggregate", windowing));
+    if (windowing.Windows == TStreamProperty::EWindows::Aggregated) {
+        return std::unexpected(
+            NotSupportedOver(windowing.Unbounded ? "an aggregate" : "an aggregate over an aggregate", windowing));
     }
-    if (windowing == EWindowing::AggregatedStream) {
-        return std::unexpected(NotSupportedOver("an aggregate", windowing));
-    }
-    if ((windowing == EWindowing::Windowed || windowing == EWindowing::WindowedStream) && multiSet) {
+    if (windowing.Windows == TStreamProperty::EWindows::Windowed && multiSet) {
         return std::unexpected(NotSupportedOver("GROUPING SETS, ROLLUP or CUBE", windowing));
     }
     // Above the aggregate, window_end comes from the window start key.
@@ -4058,7 +4057,7 @@ std::expected<TRelation, TError> BuildQueryBody(
         if (!relation) {
             return relation;
         }
-        if (const auto windowing = Windowing(relation->Plan); windowing != EWindowing::None) {
+        if (const auto& windowing = Windowing(relation->Plan); !windowing.Plain()) {
             return std::unexpected(NotSupportedOver("UNION, INTERSECT or EXCEPT", windowing));
         }
         return relation;
@@ -4211,7 +4210,7 @@ std::expected<TRelation, TError> BuildQuery(
             return plan;
         }
         if (query.OrderBy() || query.Limit() || query.Offset()) {
-            if (const auto windowing = Windowing(plan->Plan); windowing != EWindowing::None) {
+            if (const auto& windowing = Windowing(plan->Plan); !windowing.Plain()) {
                 return std::unexpected(NotSupportedOver(query.OrderBy() ? "ORDER BY" : "LIMIT", windowing));
             }
         }

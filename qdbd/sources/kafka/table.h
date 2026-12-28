@@ -50,6 +50,7 @@ public:
     const std::string& Path() const override;
     std::unique_ptr<IRowLookupSource> MakeLookupSource() const override;
     bool IsStream() const override;
+    std::optional<std::string> TimeColumn() const override;
     TLateness Lateness() const override;
     std::optional<TDedup> Dedup() const override;
     // Asks the brokers for the partition count through the reader.
@@ -71,6 +72,7 @@ private:
         std::vector<TKafkaColumn> columns,
         TRawCodec codec,
         TKafkaReadMode mode,
+        std::optional<std::string> time,
         TLateness lateness,
         std::optional<TDedup> dedup,
         std::shared_ptr<TKafkaReader> reader);
@@ -81,6 +83,7 @@ private:
     const std::vector<TKafkaColumn> Columns_;
     const std::shared_ptr<const TRawCodec> Codec_;
     const TKafkaReadMode Mode_;
+    const std::optional<std::string> Time_;
     const TLateness Lateness_;
     const std::optional<TDedup> Dedup_;
     const std::shared_ptr<TKafkaReader> Reader_;

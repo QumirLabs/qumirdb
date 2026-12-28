@@ -1,8 +1,12 @@
 #pragma once
 
+#include <qdb/io/io_fwd.h>
+
+#include <qumir/error.h>
 #include <qumir/parser/ast.h>
 #include <qumir/parser/type.h>
 
+#include <expected>
 #include <memory>
 #include <optional>
 #include <string>
@@ -32,6 +36,35 @@ struct TRuntimeFilterUseSpec {
     std::optional<double> PassFraction;
 };
 
+// The stream column that the event time of HOP's windows comes from, which its scan tracks.
+struct TEventTime {
+    const ITable* Table = nullptr;
+    std::string Column;
+};
+
+// How the rows of an operator come from streams and HOP windows (wiki HOP-windows).
+struct TStreamProperty {
+    enum class EWindows {
+        // No windows.
+        Rows,
+        // The rows of HOP's windows, through filters, projections and joins with a table.
+        Windowed,
+        // The groups of an aggregate over windowed rows, through the same operators.
+        Aggregated,
+    };
+
+    // The rows come from a stream, which never ends.
+    bool Unbounded = false;
+    EWindows Windows = EWindows::Rows;
+    // Of the windows of a stream: their event time, or why HOP's time column has none.
+    std::expected<TEventTime, NQumir::TError> EventTime = std::unexpected(NQumir::TError("no windows of a stream"));
+
+    // The rows of tables alone: no stream or HOP below.
+    bool Plain() const {
+        return !Unbounded && Windows == EWindows::Rows;
+    }
+};
+
 struct IOperator : NQumir::NAst::TExpr {
     // Type of Source: TFunctionType : () -> TStructType
     // Type: TFunctionType : (TStructType) -> TStructType
@@ -46,6 +79,9 @@ struct IOperator : NQumir::NAst::TExpr {
     // Query-local, approximate consumer bindings placed after optimization.
     // They do not change SQL semantics or row-count estimates.
     std::vector<TRuntimeFilterUseSpec> RuntimeFilterUses;
+    // Set by the first Windowing call (passes/hop_windows.h). Rewrites keep the meaning of a node,
+    // and with it the property.
+    std::optional<TStreamProperty> Stream;
 
     virtual std::string_view RelName() const = 0;
 

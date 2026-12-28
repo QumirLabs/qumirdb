@@ -25,6 +25,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -335,19 +336,21 @@ TEST(StreamPlan, Windowing) {
     NQdb::TMockSource t({"ts", "k", "v"});
     std::map<std::string, ITable*> tables = {{"s", &s}, {"t", &t}};
 
-    const std::vector<std::pair<std::string, EWindowing>> cases = {
-        {"SELECT v FROM t", EWindowing::None},
-        {"SELECT k FROM s WHERE k > 1", EWindowing::Stream},
-        {"SELECT t.v FROM s JOIN t ON s.k = t.k", EWindowing::Stream},
-        {"SELECT k FROM HOP(s, ts, 5, 10)", EWindowing::WindowedStream},
-        {"SELECT t.v FROM HOP(s, ts, 5, 10) h JOIN t ON h.k = t.k", EWindowing::WindowedStream},
+    using EWindows = TStreamProperty::EWindows;
+    const std::vector<std::tuple<std::string, bool, EWindows>> cases = {
+        {"SELECT v FROM t", false, EWindows::Rows},
+        {"SELECT k FROM s WHERE k > 1", true, EWindows::Rows},
+        {"SELECT t.v FROM s JOIN t ON s.k = t.k", true, EWindows::Rows},
+        {"SELECT k FROM HOP(s, ts, 5, 10)", true, EWindows::Windowed},
+        {"SELECT t.v FROM HOP(s, ts, 5, 10) h JOIN t ON h.k = t.k", true, EWindows::Windowed},
         {"SELECT window_start, count(*) FROM HOP(s, ts, 5, 10) GROUP BY window_start HAVING count(*) > 1",
-            EWindowing::AggregatedStream},
+            true, EWindows::Aggregated},
     };
-    for (const auto& [sql, windowing] : cases) {
+    for (const auto& [sql, unbounded, windows] : cases) {
         auto plan = TryBuildSqlPlan(sql, tables);
         ASSERT_TRUE(plan.has_value()) << sql << ": " << plan.error().ToString();
-        EXPECT_EQ(Windowing(*plan), windowing) << sql;
+        EXPECT_EQ(Windowing(*plan).Unbounded, unbounded) << sql;
+        EXPECT_EQ(Windowing(*plan).Windows, windows) << sql;
     }
 }
 

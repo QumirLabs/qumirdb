@@ -1,4 +1,2 @@
-project (window_start, n)
-└─ aggregate keys=[$window_start] aggs=[count_0=count]
-   └─ hop
-      └─ source sensors AS sensors
+Error: an aggregate over a stream is not supported: HOP's time column sensor is not ts, the time column of sensors
+

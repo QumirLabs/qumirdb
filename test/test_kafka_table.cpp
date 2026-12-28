@@ -303,6 +303,8 @@ TEST(KafkaTable, RefusesBadEventTimeKeys) {
         {"dedup_key = name\ndedup_ttl = 5", "'dedup_key = name' in [kafka]: the schema has no such column"},
         {"dedup_key = amount\ndedup_ttl = 5",
             "'dedup_key = amount' in [kafka]: the column is f64, not an integer, a DATE or a TIMESTAMP"},
+        {"lateness = 2", "no value for 'time' in [kafka]: 'lateness' and 'dedup_ttl' are in the units of its column"},
+        {"time = amount", "'time = amount' in [kafka]: the column is f64, not an integer, a DATE or a TIMESTAMP"},
     };
     for (const auto& [line, expected] : cases) {
         const auto error = LoadError(std::format("{}{}\n", EventsFile, line));
@@ -1531,7 +1533,8 @@ TEST_F(KafkaQuery, HopWindowsCloseWhileTailing) {
 // its times: partition 0 keeps times 0 to 4 of 0 to 9, partition 1 times 10 to 14 of 10 to 15. A kind
 // of the other partition is kept. The answer counts the 6 repeats.
 TEST_F(KafkaQuery, DropsTheRepeatsOfAKeyInEachPartition) {
-    Node.AddKafkaTable("repeats", Kafka.Brokers(), "events", "end = latest\ndedup_key = kind\ndedup_ttl = 100");
+    Node.AddKafkaTable("repeats", Kafka.Brokers(), "events",
+        "end = latest\ntime = ts\ndedup_key = kind\ndedup_ttl = 100");
     TQueryTiming timing;
     const auto answer = Node.Run(
         "SELECT kind, count(*), min(ts), max(ts) FROM HOP(repeats, ts, 100, 100) GROUP BY window_start, kind",
@@ -1557,7 +1560,7 @@ TEST_F(KafkaQuery, ADecreasingTimeFailsTheHopAggregate) {
 TEST_F(KafkaQuery, ALateRowLeavesTheHopAggregate) {
     ASSERT_TRUE(Node.Run("SELECT ts FROM events"));
     Kafka.CreateTopic("late", 1);
-    Node.AddKafkaTable("late", Kafka.Brokers(), "late", "lateness = 2");
+    Node.AddKafkaTable("late", Kafka.Brokers(), "late", "time = ts\nlateness = 2");
     const auto produce = [&](std::initializer_list<int64_t> times) {
         std::vector<TRow> value;
         for (const auto ts : times) {

@@ -197,6 +197,10 @@ bool TSyntheticTable::IsStream() const {
     return true;
 }
 
+std::optional<std::string> TSyntheticTable::TimeColumn() const {
+    return Spec_->Columns.front().Name;
+}
+
 TLateness TSyntheticTable::Lateness() const {
     return Spec_->Lateness;
 }
