@@ -1,17 +1,19 @@
 # Query languages
 
 qdb accepts more than one query language. Each one turns its text into the
-engine's plan.
+engine's plan. There are three parts:
 
-- `sql/`: SQL. The lexer, parser, AST and printer live here. Binding and
-  lowering to plan operators are still in `qdb/plan/` (`build.cpp`,
-  `sql_lowering.cpp`).
+- A language: its lexer, parser, AST and printer, under `qdb/lang/<name>/`.
+- A translation layer that maps the language's AST to the plan.
+- The plan (`qdb/plan/`).
+
+Neither the language nor the plan knows the other; the translation layer sits
+between them. The layer is thick for SQL and thin for the s-expression notation.
+
+- `sql/`: SQL. Today its translation (binding and lowering) lives in
+  `qdb/plan/` (`build.cpp`, `sql_lowering.cpp`).
 - `sexp/`: the s-expression notation of the plan itself. It parses straight into
   plan operators, and the same printer prints EXPLAIN output.
 
 The directory names the category that `ESyntax` already names in the code, and
 leaves room for more languages.
-
-The intended direction of dependencies is that languages depend on the plan and
-the plan does not depend on any language. This is a goal, not the current state:
-`qdb/plan/` still includes the SQL AST.
