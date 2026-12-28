@@ -46,6 +46,8 @@ struct TSyntheticSpec {
     int64_t Jitter = 0;
     // What an event-time scan does with a late row.
     TLateness Lateness;
+    // The repeated keys an event-time scan drops.
+    std::optional<TDedup> Dedup;
     // The time column first.
     std::vector<TSyntheticColumn> Columns;
 };
@@ -72,7 +74,7 @@ public:
     // lowering gives each partition a lane; and only the time column follows the clock.
     void TrackEventTime(const std::string& column) override;
     uint64_t Watermark() const override;
-    uint64_t LateRows() const override;
+    TDroppedRows DroppedRows() const override;
 
 private:
     const std::string Path_;
@@ -86,6 +88,8 @@ private:
     // The index in Columns_ of the time column, and W of the partition once event time is tracked.
     size_t EventTimeColumn_ = 0;
     std::optional<TPartitionWatermark> EventTime_;
+    // The position in the spec of the dedup key column, which the scan may not read.
+    size_t DedupColumn_ = 0;
 };
 
 } // namespace NQdb

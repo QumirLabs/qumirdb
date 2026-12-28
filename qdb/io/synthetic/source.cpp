@@ -152,12 +152,27 @@ bool TSyntheticSource::Next(TRowSet& rowSet) {
         const auto timeKey = [times](size_t row) {
             return TimeKey(static_cast<int64_t>(times[row]));
         };
+        // The key column, generated apart when the scan does not read it.
+        std::unique_ptr<uint64_t[]> unread;
+        TDedupKeys keys;
+        if (Spec_->Dedup) {
+            const auto read = std::ranges::find(Columns_, DedupColumn_);
+            const uint64_t* values = nullptr;
+            if (read != Columns_.end()) {
+                values = batch->Values[static_cast<size_t>(read - Columns_.begin())].get();
+            } else {
+                unread = std::make_unique_for_overwrite<uint64_t[]>(static_cast<size_t>(rows));
+                Generate(*Spec_, DedupColumn_, partition, first, rows, unread.get());
+                values = unread.get();
+            }
+            keys = {.Data = reinterpret_cast<const uint8_t*>(values), .Width = sizeof(uint64_t)};
+        }
         const auto error = [&](const TPartitionWatermark::TLateRow& late) {
             return NQumir::TError(std::format("{}: partition {} row {}: event time {} in column {} is before {}{}",
                 Path_, partition, first + static_cast<int64_t>(late.Row), FormatTimestamp(SignedTime(late.TimeKey)),
                 Spec_->Columns.front().Name, FormatTimestamp(SignedTime(late.BoundKey)), EventTime_->Rule()));
         };
-        if (!EventTime_->Check(static_cast<size_t>(rows), timeKey, batch->Selection, error)) {
+        if (!EventTime_->Check(static_cast<size_t>(rows), timeKey, keys, batch->Selection, error)) {
             rowSet = TRowSet{};
             return true;
         }
@@ -197,15 +212,19 @@ void TSyntheticSource::TrackEventTime(const std::string& column) {
         throw std::logic_error(std::format("{}: the scan reads no column {}", Path_, column));
     }
     EventTimeColumn_ = static_cast<size_t>(found - Columns_.begin());
-    EventTime_.emplace(Spec_->Lateness, true);
+    EventTime_.emplace(Spec_->Lateness, true, Spec_->Dedup ? Spec_->Dedup->Ttl : 0);
+    if (Spec_->Dedup) {
+        DedupColumn_ = static_cast<size_t>(
+            std::ranges::find(Spec_->Columns, Spec_->Dedup->Key, &TSyntheticColumn::Name) - Spec_->Columns.begin());
+    }
 }
 
 uint64_t TSyntheticSource::Watermark() const {
     return EventTime_ ? EventTime_->Watermark() : 0;
 }
 
-uint64_t TSyntheticSource::LateRows() const {
-    return EventTime_ ? EventTime_->Dropped() : 0;
+TDroppedRows TSyntheticSource::DroppedRows() const {
+    return EventTime_ ? EventTime_->Dropped() : TDroppedRows{};
 }
 
 } // namespace NQdb

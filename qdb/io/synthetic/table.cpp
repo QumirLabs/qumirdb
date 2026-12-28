@@ -30,7 +30,7 @@ const NUtils::TConfigSchema& SpecSchema() {
             .String("time", "", "the name of the time column, a TIMESTAMP")
             .String("columns", "",
                 "the other columns, comma-separated: <name> partition, or <name> i64 <min> <max>");
-        AddLatenessKeys(result);
+        AddDedupKeys(AddLatenessKeys(result));
         return result;
     }();
     return schema;
@@ -135,6 +135,14 @@ std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> TSynthetic
             return fail(std::format("[synthetic] column '{}' appears twice", column->Name));
         }
     }
+    auto dedup = DedupOf(config, "synthetic");
+    if (!dedup) {
+        return fail(dedup.error());
+    }
+    if (*dedup && !std::ranges::contains(spec->Columns, (*dedup)->Key, &TSyntheticColumn::Name)) {
+        return fail(std::format("'dedup_key = {}' in [synthetic]: the table has no such column", (*dedup)->Key));
+    }
+    spec->Dedup = std::move(*dedup);
     if (spec->Rows > 0
         && spec->Start > std::numeric_limits<int64_t>::max() - (spec->Rows - 1) * 1'000'000 / spec->Rate)
     {
@@ -191,6 +199,10 @@ bool TSyntheticTable::IsStream() const {
 
 TLateness TSyntheticTable::Lateness() const {
     return Spec_->Lateness;
+}
+
+std::optional<TDedup> TSyntheticTable::Dedup() const {
+    return Spec_->Dedup;
 }
 
 std::vector<NScheduler::TScanRowGroup> TSyntheticTable::PruneRowGroups(

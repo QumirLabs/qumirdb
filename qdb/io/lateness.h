@@ -4,10 +4,17 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
+#include <functional>
 #include <memory>
+#include <optional>
+#include <queue>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace NQdb {
 
@@ -30,18 +37,28 @@ struct TLateness {
     ELateRows Late = ELateRows::Fail;
 };
 
-// The late rows a query dropped by `late = drop`. Rows: rows of its stream tables, which their scans
-// dropped (ISource::LateRows). WindowRows: copies of rows into closed windows, which its windowed
-// aggregates dropped (TKernelTask::LateWindowRows); HOP copies a row into each of its windows, so a
-// row of overlapping windows can give several, and one in a window still open is in the answer too.
-struct TLateCounts {
-    uint64_t Rows = 0;
-    uint64_t WindowRows = 0;
+// The options `dedup_key` and `dedup_ttl` of a stream table: the column whose repeated values its
+// scan lanes drop, and how long a lane keeps a value, in the units of the time column, as B.
+struct TDedup {
+    std::string Key;
+    uint64_t Ttl = 0;
+};
 
-    TLateCounts& operator+=(const TLateCounts& other)
+// The rows a query dropped. Late: rows of its stream tables below the watermark of their partition,
+// which their scans dropped by `late = drop` (ISource::DroppedRows). LateWindow: copies of rows into
+// closed windows, which its windowed aggregates dropped (TKernelTask::LateWindowRows); HOP copies a
+// row into each of its windows, so a row of overlapping windows can give several, and one in a window
+// still open is in the answer too. Duplicate: rows whose dedup key their scan lane kept.
+struct TDroppedRows {
+    uint64_t Late = 0;
+    uint64_t LateWindow = 0;
+    uint64_t Duplicate = 0;
+
+    TDroppedRows& operator+=(const TDroppedRows& other)
     {
-        Rows += other.Rows;
-        WindowRows += other.WindowRows;
+        Late += other.Late;
+        LateWindow += other.LateWindow;
+        Duplicate += other.Duplicate;
         return *this;
     }
 };
@@ -52,6 +69,13 @@ NUtils::TConfigSchema& AddLatenessKeys(NUtils::TConfigSchema& schema);
 // The lateness of a table whose `section` has the keys of AddLatenessKeys; `late` defaults to drop
 // when lateness > 0, else to fail.
 TLateness LatenessOf(const NUtils::TConfig& config, std::string_view section);
+
+// Adds `dedup_key` and `dedup_ttl` to the section that `schema` declares last.
+NUtils::TConfigSchema& AddDedupKeys(NUtils::TConfigSchema& schema);
+
+// The dedup of a table whose `section` has the keys of AddDedupKeys, nullopt without them; an error
+// when only one is set. The table checks that the key is a column of its own.
+std::expected<std::optional<TDedup>, std::string> DedupOf(const NUtils::TConfig& config, std::string_view section);
 
 inline constexpr uint64_t TimeSignBit = uint64_t{1} << 63;
 
@@ -74,10 +98,17 @@ inline int64_t SignedTime(uint64_t key)
     return static_cast<int64_t>(key ^ TimeSignBit);
 }
 
+// The dedup key column of a batch: `Width` bytes a row. Rows of one key have equal bytes.
+struct TDedupKeys {
+    const uint8_t* Data = nullptr;
+    size_t Width = 0;
+};
+
 // The event time of the scan lane of one partition, over the keys of its times. A row below the max
 // time of the earlier batches less B is late, as W, that value clamped at 0, may have closed its
 // windows; a row below the max of its own batch less B is not. With B = 0 and fail each row is checked
-// against the one before it, the order rule of #1254.
+// against the one before it, the order rule of #1254. With a dedup TTL it keeps the dedup key of each
+// row it keeps with its time, and drops a row whose key it keeps.
 class TPartitionWatermark {
 public:
     // A late row that fails the query: the key of its time and the key it is below.
@@ -87,56 +118,77 @@ public:
         uint64_t BoundKey = 0;
     };
 
-    // `isSigned`: the keys are of signed times.
-    TPartitionWatermark(TLateness lateness, bool isSigned);
+    // `isSigned`: the keys are of signed times. `dedupTtl`: above 0, the TTL of the dedup keys.
+    TPartitionWatermark(TLateness lateness, bool isSigned, uint64_t dedupTtl = 0);
 
     // Checks the keys `time(row)` of a batch of `rows`, in order. Fail: throws `error(the first late
     // row)`. Drop: clears the byte of each late row in `selection`, made with every row selected at
-    // the first one, and counts the row. Returns false when no row is kept: the source drops the
-    // batch whole.
+    // the first one, and counts the row. With a dedup TTL a row that is not late and whose key in
+    // `keys` it keeps is dropped and counted too; a late row keeps no key. Returns false when no row is
+    // kept: the source drops the batch whole.
     template <class TTimeOf, class TErrorOf>
-    bool Check(size_t rows, TTimeOf&& time, std::unique_ptr<uint8_t[]>& selection, TErrorOf&& error)
+    bool Check(size_t rows, TTimeOf&& time, TDedupKeys keys, std::unique_ptr<uint8_t[]>& selection,
+        TErrorOf&& error)
     {
         const bool strict = Lateness_.Bound == 0 && Lateness_.Late == ELateRows::Fail;
         const uint64_t floor = FloorKey();
-        uint64_t dropped = 0;
+        // Once a batch, on the floor of the late rows: a row that is not late still finds each key
+        // kept within the TTL before its time.
+        if (DedupTtl_ > 0) {
+            EvictKeys(floor);
+        }
+        uint64_t late = 0;
+        uint64_t duplicates = 0;
         for (size_t row = 0; row < rows; ++row) {
-            const uint64_t key = time(row);
+            const uint64_t timeKey = time(row);
             const uint64_t bound = strict ? Max_ : floor;
-            if (key >= bound) {
-                Max_ = std::max(Max_, key);
+            if (timeKey >= bound) {
+                Max_ = std::max(Max_, timeKey);
+                if (DedupTtl_ > 0 && !KeepKey(keys, row, timeKey)) {
+                    Unselect(selection, rows, row);
+                    ++duplicates;
+                }
                 continue;
             }
             if (Lateness_.Late == ELateRows::Fail) {
-                throw error(TLateRow{.Row = row, .TimeKey = key, .BoundKey = bound});
+                throw error(TLateRow{.Row = row, .TimeKey = timeKey, .BoundKey = bound});
             }
-            if (!selection) {
-                selection = std::make_unique_for_overwrite<uint8_t[]>(rows);
-                std::fill_n(selection.get(), rows, uint8_t{1});
-            }
-            selection[row] = 0;
-            ++dropped;
+            Unselect(selection, rows, row);
+            ++late;
         }
-        Dropped_.fetch_add(dropped, std::memory_order_relaxed);
-        return dropped < rows;
+        Late_.fetch_add(late, std::memory_order_relaxed);
+        Duplicates_.fetch_add(duplicates, std::memory_order_relaxed);
+        return late + duplicates < rows;
     }
 
     // W on HOP's time order: max(0, the max time read - B), 0 before any row. A time below 0 is
     // before every window of HOP.
     uint64_t Watermark() const;
-    // The late rows dropped; any thread may read it while the scan runs.
-    uint64_t Dropped() const;
+    // The late and the duplicate rows dropped; any thread may read them while the scan runs.
+    TDroppedRows Dropped() const;
     // Why a late row fails the query, after "is before <its TLateRow::BoundKey>".
     std::string Rule() const;
 
 private:
     // The max time read less B as a key, 0 before any row: a row of the next batch below it is late.
     uint64_t FloorKey() const;
+    // Forgets the keys kept at a time below `floor` less the TTL.
+    void EvictKeys(uint64_t floor);
+    // Keeps the key of `row` with the key of its time unless it keeps that key already.
+    bool KeepKey(TDedupKeys keys, size_t row, uint64_t timeKey);
+    // Clears the byte of `row` in `selection`, made with all `rows` selected at the first one.
+    static void Unselect(std::unique_ptr<uint8_t[]>& selection, size_t rows, size_t row);
 
     const TLateness Lateness_;
     const bool Signed_;
+    const uint64_t DedupTtl_;
     uint64_t Max_ = 0;
-    std::atomic<uint64_t> Dropped_ = 0;
+    std::atomic<uint64_t> Late_ = 0;
+    std::atomic<uint64_t> Duplicates_ = 0;
+    // The keys kept, and each one's time first in time order: the next to evict.
+    std::unordered_set<uint64_t> Keys_;
+    std::priority_queue<std::pair<uint64_t, uint64_t>, std::vector<std::pair<uint64_t, uint64_t>>, std::greater<>>
+        Expiry_;
 };
 
 } // namespace NQdb

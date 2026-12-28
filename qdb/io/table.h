@@ -82,6 +82,11 @@ struct ITable {
         return {};
     }
 
+    // The dedup of a stream, which its event-time scans apply (wiki Stream-correctness-plan, stage 5).
+    virtual std::optional<TDedup> Dedup() const {
+        return std::nullopt;
+    }
+
     // Gets what PruneRowGroups needs from outside the process without blocking. Only qdbd calls
     // it, once per table of a query before lowering; `done` runs once, on any thread.
     virtual void Prepare(std::function<void(std::expected<void, NQumir::TError>)> done) const {

@@ -2213,6 +2213,11 @@ private:
         const auto morselQueue = ScanMorselQueues_++;
         const auto found = EventTimeColumns_.find(&src);
         const auto eventTime = found == EventTimeColumns_.end() ? std::nullopt : std::optional(found->second);
+        // W evicts the keys, and only the scan of a windowed aggregate tracks it.
+        if (!eventTime && table->Dedup()) {
+            throw NQumir::TError(std::format("{}: dedup_key needs the event time of an aggregate over HOP of "
+                "the table, whose watermark evicts the keys", table->Path()));
+        }
         std::vector<NScheduler::TTaskNode*> morselLanes;
         TLoweredOutput result;
         result.OutputType = std::move(outputType);
@@ -4920,9 +4925,9 @@ std::expected<void, NQumir::TError> RunPlanIntoSink(
     return {};
 }
 
-TLateCounts LateRows(const TLoweredPlan& lowered)
+TDroppedRows DroppedRows(const TLoweredPlan& lowered)
 {
-    TLateCounts late;
+    TDroppedRows dropped;
     for (size_t i = 0; i < lowered.NodeSpecs.size(); ++i) {
         const auto& record = lowered.NodeSpecs[i];
         if (!record) {
@@ -4931,13 +4936,13 @@ TLateCounts LateRows(const TLoweredPlan& lowered)
         auto& node = *lowered.Graph->Nodes()[i];
         const auto* scan = std::get_if<TParquetScanNode>(&record->Body);
         if (scan && scan->EventTimeColumn) {
-            late.Rows += ScanTask(*scan, node).LateRows();
+            dropped += ScanTask(*scan, node).DroppedRows();
         }
         if (const auto* aggregate = WindowedAggregateTask(*record, node)) {
-            late.WindowRows += aggregate->LateWindowRows();
+            dropped.LateWindow += aggregate->LateWindowRows();
         }
     }
-    return late;
+    return dropped;
 }
 
 } // namespace NScheduler

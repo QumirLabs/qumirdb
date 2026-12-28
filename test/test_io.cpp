@@ -2659,7 +2659,7 @@ TEST(SyntheticSource, DropsTheRowsBelowTheWatermarkOfTheirBatch) {
         late += rows.Selection[row] == 0;
     }
     EXPECT_GT(late, 0u);
-    EXPECT_EQ(source->LateRows(), late);
+    EXPECT_EQ(source->DroppedRows().Late, late);
     EXPECT_EQ(source->Watermark(), static_cast<uint64_t>(std::max(first, std::ranges::max(times(rows))) - 5000));
     Release(&rows);
     EXPECT_FALSE(source->Next(rows));

@@ -645,17 +645,15 @@ fs::path File(const fs::path& dir, const TValue& value) {
 
 // The synthetic table `name` of a manifest: `spec` holds the keys of a [synthetic] text, as strings or
 // integers, and the text goes to the one parser of the format.
-std::shared_ptr<const ITable> SyntheticTable(const std::string& name, const TObject& spec) {
+std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> SyntheticTable(
+    const std::string& name, const TObject& spec)
+{
     std::string text = "[synthetic]\n";
     for (const auto& [key, value] : spec) {
         const auto integer = value.getAsInteger();
         text += key.str() + " = " + (integer ? std::to_string(*integer) : String(value)) + "\n";
     }
-    auto table = TSyntheticTable::Load(text, name);
-    if (!table) {
-        throw std::runtime_error(table.error().what());
-    }
-    return *table;
+    return TSyntheticTable::Load(text, name);
 }
 
 } // namespace
@@ -795,8 +793,10 @@ struct TSuite {
     struct TFixture {
         fs::path Json;
         fs::path Parquet;
-        // A table declared in the manifest by the keys of the [synthetic] format.
+        // A table declared in the manifest by the keys of the [synthetic] format, or the error of its
+        // keys, which fails the cases that read it as a bad .synthetic file fails a query.
         std::shared_ptr<const ITable> Synthetic;
+        std::optional<NQumir::TError> SyntheticError;
         fs::path PreparedPath;
         int64_t RowGroupRows = 128;
         bool DecimalAsInteger = false;
@@ -822,7 +822,7 @@ struct TSuite {
     void Prepare(const std::string& name, const TRegTestOptions& options) {
         const bool traceFixtures = options.TraceFixtures;
         auto& fixture = Fixtures.at(name);
-        if (fixture.File || fixture.Synthetic || !fixture.Error.empty()) return;
+        if (fixture.File || fixture.Synthetic || fixture.SyntheticError || !fixture.Error.empty()) return;
         try {
             if (!fixture.Parquet.empty()) {
                 fixture.File = std::make_shared<TParquetFile>(fixture.Parquet.string());
@@ -924,7 +924,12 @@ std::vector<TQueryCase> CollectCases(const fs::path& root, const fs::path& golde
                     if (parquetFile) {
                         definition.Parquet = File(dir, *parquetFile);
                     } else {
-                        definition.Synthetic = SyntheticTable(name.str(), Object(*synthetic));
+                        auto table = SyntheticTable(name.str(), Object(*synthetic));
+                        if (table) {
+                            definition.Synthetic = *table;
+                        } else {
+                            definition.SyntheticError = table.error();
+                        }
                     }
                 }
                 if (auto* options = fixture.getObject("parquet")) {
@@ -1431,6 +1436,9 @@ TCaseResult CheckCase(const TQueryCase& test, bool canonize, const TRegTestOptio
             auto& fixture = test.Suite->Fixtures.at(binding->second);
             if (fixture.Synthetic) {
                 return NQumir::MakeIntrusive<TSourceOperator>(queryTypes, fixture.Synthetic, std::string(table));
+            }
+            if (fixture.SyntheticError) {
+                return std::unexpected(*fixture.SyntheticError);
             }
             if (!fixture.Error.empty()) throw THarnessError(fixture.Error);
             if (!fixture.File) throw THarnessError("fixture was not prepared");

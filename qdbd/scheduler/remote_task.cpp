@@ -163,7 +163,7 @@ void TRemoteSinkState::Send(NNet::NActors::TActorContext::TPtr& ctx, const TWate
 void TRemoteSinkState::SendFinish(NNet::NActors::TActorContext::TPtr& ctx) {
     ctx->Send<TFinish>(ActorId, TFinish {
         .DstTaskId = DstTaskId,
-        .Late = TakeLate ? TakeLate() : TLateCounts{},
+        .Dropped = TakeDropped ? TakeDropped() : TDroppedRows{},
     });
 }
 
