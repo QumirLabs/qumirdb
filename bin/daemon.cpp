@@ -187,8 +187,8 @@ int RunOnPool(const TDaemonOptions& options, const char* pollerName, TMessagesFa
         actorSysListenSocket->Bind(actorSysAddress);
         actorSysListenSocket->Listen();
     } catch (const std::exception& e) {
-        std::cerr << "Cannot listen on http port " << options.HttpPort << " and actor port " << *port << ": "
-                  << e.what() << "\n";
+        std::cerr << "Cannot listen on http [" << options.HttpHost << "]:" << options.HttpPort
+                  << " and actor [" << options.ActorHost << "]:" << *port << ": " << e.what() << "\n";
         return 1;
     }
     const auto httpListenAddress = httpListenSocket->LocalAddr()->ToString();
