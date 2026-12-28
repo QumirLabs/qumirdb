@@ -1660,9 +1660,6 @@
       (if (|| (>= wide limit) (<= wide (- (: 0 i128) limit)))
         (block (return (call qdb_decimal64_overflow precision))))
       (return (cast wide i64))))
-  ;; Integer division of the scaled value, truncated toward zero like SQL.
-  (fun qdb_decimal64_div_i64 ((var left i64) (var right i64)) -> i64
-    (block (return (// left right))))
   ;; A decimal's unscaled value in i128 from either storage, and back into the
   ;; storage the witness points to; the decimal's type guarantees the value fits.
   (fun qdb_decimal_wide ((var value BinInt)) -> BinInt
@@ -1729,9 +1726,6 @@
   (fun qdb_decimal_mul ((var left BinInt) (var right BinInt)) -> BinInt
     (attrs (operator "*"))
     (block (return (cast (struct ((V (* (field left V) (field right V))))) BinInt))))
-  (fun qdb_decimal_div_i64 ((var left BinInt) (var right i64)) -> BinInt
-    (attrs (operator "/"))
-    (block (return (cast (struct ((V (// (field left V) (cast right i128))))) BinInt))))
   (fun qdb_decimal_div ((var left BinInt) (var right BinInt)) -> BinInt
     (attrs (operator "/"))
     (block (return (cast (struct ((V (// (field left V) (field right V))))) BinInt))))

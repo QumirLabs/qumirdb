@@ -457,9 +457,10 @@ TEST(ProjectE2E, DecimalProjectComputesWithI64Storage) {
     EXPECT_EQ(twice[0], 2000);
     EXPECT_EQ(twice[1], 2500);
     EXPECT_EQ(twice[2], 5000);
-    EXPECT_EQ(half[0], 500);
-    EXPECT_EQ(half[1], 625);
-    EXPECT_EQ(half[2], 1250);
+    // DECIMAL(11,6)
+    EXPECT_EQ(half[0], 5000000);
+    EXPECT_EQ(half[1], 6250000);
+    EXPECT_EQ(half[2], 12500000);
     Release(&out);
     EXPECT_FALSE(plan->Next(out));
 }
@@ -491,20 +492,18 @@ TEST(ProjectE2E, Decimal64KernelsConvertI64Storage) {
         "(f (call qdb_decimal64_to_f64 v (: 2 i64))) "
         "(i (call qdb_decimal64_to_i64 v (: 2 i64))) "
         "(n (call qdb_decimal64_to_i32 v (: 2 i64))) "
-        "(w (call qdb_decimal64_narrow big)) "
-        "(d (call qdb_decimal64_div_i64 v (: 4 i64))))",
+        "(w (call qdb_decimal64_narrow big)))",
         src);
 
     TRowSet out{};
     ASSERT_TRUE(plan->Next(out));
-    ASSERT_EQ(out.ColumnCount, 6);
+    ASSERT_EQ(out.ColumnCount, 5);
     ASSERT_EQ(out.RowCount, 5);
     const auto* up = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
     const auto* f = reinterpret_cast<const double*>(out.Columns[1].Data);
     const auto* i = reinterpret_cast<const int64_t*>(out.Columns[2].Data);
     const auto* n = reinterpret_cast<const int32_t*>(out.Columns[3].Data);
     const auto* w = reinterpret_cast<const int64_t*>(out.Columns[4].Data);
-    const auto* d = reinterpret_cast<const int64_t*>(out.Columns[5].Data);
     const std::array<double, 5> expectedF = {
         10.5, -1.5, std::strtod("90071992547409.93", nullptr),
         std::strtod("-90071992547409.93", nullptr), 0.0,
@@ -513,14 +512,12 @@ TEST(ProjectE2E, Decimal64KernelsConvertI64Storage) {
     const std::array<int32_t, 5> expectedN = {
         11, -2, std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::min(), 0,
     };
-    const std::array<int64_t, 5> expectedD = {262, -37, 2251799813685248, -2251799813685248, 0};
     for (int r = 0; r < 5; ++r) {
         EXPECT_EQ(up[r], values[r] * 100) << r;
         EXPECT_EQ(f[r], expectedF[r]) << r;
         EXPECT_EQ(i[r], expectedI[r]) << r;
         EXPECT_EQ(n[r], expectedN[r]) << r;
         EXPECT_EQ(w[r], values[r]) << r;
-        EXPECT_EQ(d[r], expectedD[r]) << r;
     }
     Release(&out);
     EXPECT_FALSE(plan->Next(out));
@@ -718,7 +715,7 @@ TEST(ProjectE2E, NullableDecimalProjectPropagatesValidity) {
 TEST(ProjectE2E, DecimalDivisionByZeroIsNull) {
     std::array<int64_t, 3> amount = {1000, 1250, 2500}; // 10.00, 12.50, 25.00
     std::array<int64_t, 3> divisor = {0, 250, 500}; // 0.00, 2.50, 5.00
-    std::array<int64_t, 3> count = {2, 0, 5};
+    std::array<int32_t, 3> count = {2, 0, 5};
     std::array<TColumn, 3> cols = {
         TColumn{.Data = reinterpret_cast<char*>(amount.data())},
         TColumn{.Data = reinterpret_cast<char*>(divisor.data())},
@@ -729,7 +726,7 @@ TEST(ProjectE2E, DecimalDivisionByZeroIsNull) {
         {"amount", "divisor", "cnt"},
         {MakeDecimalType(TestTypes(), {7, 2}),
          MakeDecimalType(TestTypes(), {7, 2}),
-         TestTypes().MakeInteger()},
+         TestTypes().MakeInteger(TIntegerType::I32)},
         {batch});
 
     auto plan = Plan(
@@ -757,8 +754,8 @@ TEST(ProjectE2E, DecimalDivisionByZeroIsNull) {
     EXPECT_TRUE(IsValid(out.Columns[1], 0));
     EXPECT_FALSE(IsValid(out.Columns[1], 1));
     EXPECT_TRUE(IsValid(out.Columns[1], 2));
-    EXPECT_EQ(share[0], 500); // 5.00
-    EXPECT_EQ(share[2], 500);
+    EXPECT_EQ(share[0], 50000000000000); // 5.0000000000000
+    EXPECT_EQ(share[2], 50000000000000);
     Release(&out);
     EXPECT_FALSE(plan->Next(out));
 }

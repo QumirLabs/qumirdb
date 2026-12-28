@@ -304,7 +304,8 @@ constexpr const char* CacheSchemaVersion = "v1";
 // radix_sort_indices loses its key_bits and desc parameters.
 // The windowed aggregate takes the stream's `late` as word 2 and drops the rows of a closed window;
 // qumirdb.oz gains qdb_kernel_late_window_rows, which counts them with drop and raises a query error with fail.
-constexpr const char* KernelLibVersion = "121";
+// qdb_decimal_div_i64 and qdb_decimal64_div_i64 are gone: an integer divisor is a DECIMAL.
+constexpr const char* KernelLibVersion = "124";
 } // namespace
 
 std::expected<NQumir::NCodeGen::TLlvmRunner::TLinkedModule, NQumir::TError> CompileKernelAstCached(

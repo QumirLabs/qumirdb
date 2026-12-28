@@ -1,0 +1,3 @@
+sort [id asc]
+└─ project (id, c, n, i, l, d, r)
+   └─ source t AS t

@@ -863,16 +863,20 @@ bool IsDecimalQuotientDouble(const TDecimalSpec& left, const TDecimalSpec& right
     return DecimalDivisionSpec(left, right).Scale < left.Scale;
 }
 
+// The numeric literal `e` is, negated or not; null for any other expression. A literal
+// beside a decimal is typed by its digits, a local by its width: a rewrite that binds
+// operands to locals leaves literals in place, or the kernel's type is not the plan's.
+TMaybeNode<TNumberExpr> NumericLiteral(const TExprPtr& e) {
+    if (auto un = TMaybeNode<TUnaryExpr>(e); un && un.Cast()->Operator == "-") {
+        return un.Cast()->Operand;
+    }
+    return e;
+}
+
 } // namespace
 
 std::optional<TDecimalLiteral> DecimalLiteralOf(const TExprPtr& e) {
-    bool negative = false;
-    TExprPtr inner = e;
-    if (auto un = TMaybeNode<TUnaryExpr>(e); un && un.Cast()->Operator == "-") {
-        negative = true;
-        inner = un.Cast()->Operand;
-    }
-    auto num = TMaybeNode<TNumberExpr>(inner);
+    auto num = NumericLiteral(e);
     if (!num || !num.Cast()->IsFloat() || IsReal(num.Cast()->Type)
         || !std::isfinite(num.Cast()->FloatValue))
     {
@@ -901,20 +905,18 @@ std::optional<TDecimalLiteral> DecimalLiteralOf(const TExprPtr& e) {
             unscaled = unscaled * 10 + (c - '0');
         }
     }
+    const bool negative = !TMaybeNode<TNumberExpr>(e);
     return TDecimalLiteral{negative ? -unscaled : unscaled, {.Precision = precision, .Scale = scale}};
 }
 
 namespace {
 
-// An integer beside a decimal (an operand of + - * %, a CASE branch, a COALESCE argument)
-// counts as DECIMAL(w, 0), w being the digits of its SQL integer type (INTEGER is
+// An integer beside a decimal (an operand of + - * %, a divisor, a CASE branch, a COALESCE
+// argument) counts as DECIMAL(w, 0), w being the digits of its SQL integer type (INTEGER is
 // DECIMAL(10, 0)). An integer literal is a decimal of its own digits, like a fractional
 // literal (TDecimalLiteral): 100 is DECIMAL(3, 0).
-TDecimalSpec IntegerDecimalSpec(TExprPtr e, const TTypePtr& type) {
-    if (auto un = TMaybeNode<TUnaryExpr>(e); un && un.Cast()->Operator == "-") {
-        e = un.Cast()->Operand;
-    }
-    if (auto n = TMaybeNode<TNumberExpr>(e); n && !n.Cast()->IsFloat()) {
+TDecimalSpec IntegerDecimalSpec(const TExprPtr& e, const TTypePtr& type) {
+    if (auto n = NumericLiteral(e); n && !n.Cast()->IsFloat()) {
         const int64_t value = n.Cast()->IntValue;
         uint64_t magnitude = value < 0
             ? uint64_t{0} - static_cast<uint64_t>(value)
@@ -950,11 +952,8 @@ bool IsDecimalBesideFloat(const std::optional<TDecimalSpec>& dl, const std::opti
 }
 
 // A typed REAL literal (a folded constant) is a value, not a literal the query wrote.
-bool IsFloatLiteral(TExprPtr e) {
-    if (auto un = TMaybeNode<TUnaryExpr>(e); un && un.Cast()->Operator == "-") {
-        e = un.Cast()->Operand;
-    }
-    auto num = TMaybeNode<TNumberExpr>(e);
+bool IsFloatLiteral(const TExprPtr& e) {
+    auto num = NumericLiteral(e);
     return num && num.Cast()->IsFloat() && !IsReal(num.Cast()->Type);
 }
 
@@ -994,16 +993,14 @@ TTypePtr DecimalBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op,
         return types.MakeFloat();
     }
     if (op == "/") {
-        if (dl && dr) {
-            if (IsDecimalQuotientDouble(*dl, *dr)) {
-                return types.MakeFloat();
-            }
-            return MakeDecimalType(types, DecimalDivisionSpec(*dl, *dr));
+        if (!dl || (!dr && !IsInt(vr))) {
+            ThrowDecimalUnsupported(op, "only decimal / decimal and decimal / integer are implemented in qdb v1");
         }
-        if (dl && !dr && IsInt(vr)) {
-            return MakeDecimalType(types, *dl);
+        const TDecimalSpec r = dr ? *dr : IntegerDecimalSpec(re, vr);
+        if (IsDecimalQuotientDouble(*dl, r)) {
+            return types.MakeFloat();
         }
-        ThrowDecimalUnsupported(op, "only decimal / decimal and decimal / integer are implemented in qdb v1");
+        return MakeDecimalType(types, DecimalDivisionSpec(*dl, r));
     }
     if (op == "%") {
         if ((!dl && !IsInt(vl)) || (!dr && !IsInt(vr))) {
@@ -1497,7 +1494,7 @@ bool IsNullOnZeroDivisor(TOperator op, const TTypePtr& result) {
 
 // Anything but a non-zero numeric literal can be a zero divisor.
 bool MayBeZero(const TExprPtr& divisor) {
-    auto n = TMaybeNode<TNumberExpr>(divisor);
+    auto n = NumericLiteral(divisor);
     if (!n) {
         return true;
     }
@@ -2413,7 +2410,7 @@ TTypePtr Expand(
         if (lt && rt && MayBeZero(node->Right())) {
             TTypePtr R = BinaryValueType(types, op, node->Left(), node->Right(), lt, rt);
             if (IsNullOnZeroDivisor(op, R)) {
-                if (TMaybeNode<TNumberExpr>(node->Right())) {
+                if (NumericLiteral(node->Right())) {
                     // `x % 0`: NULL on every row.
                     e = NQumir::MakeIntrusive<TCastExpr>(node->Location, MakeNull(node->Location), NullableQ(types, R));
                     return MakeNullableType(types, R);
@@ -2906,6 +2903,9 @@ TTypePtr ExpandDecimalNode(
                 : floatType;
             dl = dr = std::nullopt;
         }
+        if (node->Operator == "/"_op && dl && !dr && IsInt(ValueType(rt))) {
+            dr = DecimalOperandSpec(node->Right(), rt);
+        }
         if (node->Operator == "/"_op && dl && dr && IsDecimalQuotientDouble(*dl, *dr)) {
             // Both operands convert like CAST(... AS DOUBLE); nullability is kept.
             TTypePtr floatType = types.MakeFloat();
@@ -2970,41 +2970,30 @@ TTypePtr ExpandDecimalNode(
             return Propagate(types, {lt, rt}, result);
         }
         if (node->Operator == "/") {
-            if (dl && dr) {
-                // The dividend is scaled up past both scales, which needs i128 whatever
-                // the operands are; an i64 result is narrowed back.
-                node->Left() = DecimalValueAs(types, node->Left(), lt, Wide(*dl), node->Location);
-                node->Right() = DecimalValueAs(types, node->Right(), rt, Wide(*dr), node->Location);
-                const int32_t dividendScaleDelta =
-                    resultDecimal->Scale + dr->Scale - dl->Scale;
-                if (dividendScaleDelta < 0) {
-                    throw NQumir::TError(
-                        "decimal / decimal produced negative dividend scale delta");
-                }
-                if (dividendScaleDelta > 0) {
-                    node->Left() = Call("qdb_decimal_scale_up", {
-                        std::move(node->Left()),
-                        DecimalScaleLiteral(types, node->Location, dividendScaleDelta),
-                    }, node->Location);
-                }
-                e = Call("qdb_decimal_div", {
-                    std::move(node->Left()),
-                    std::move(node->Right()),
-                }, node->Location);
-                if (IsDecimal64(*resultDecimal)) {
-                    e = Call("qdb_decimal64_narrow", {std::move(e)}, node->Location);
-                }
-                return Propagate(types, {lt, rt}, result);
+            // The dividend is scaled up past both scales, which needs i128 whatever
+            // the operands are; an i64 result is narrowed back.
+            node->Left() = DecimalValueAs(types, node->Left(), lt, Wide(*dl), node->Location);
+            node->Right() = DecimalValueAs(types, node->Right(), rt, Wide(*dr), node->Location);
+            const int32_t dividendScaleDelta =
+                resultDecimal->Scale + dr->Scale - dl->Scale;
+            if (dividendScaleDelta < 0) {
+                throw NQumir::TError(
+                    "decimal / decimal produced negative dividend scale delta");
             }
-            if (dl && !dr) {
-                node->Left() = DecimalValueAs(types, node->Left(), lt, *dl, node->Location);
-                node->Right() = CastToI64(types, node->Right(), node->Location);
-                e = Call(IsDecimal64(*dl) ? "qdb_decimal64_div_i64" : "qdb_decimal_div_i64", {
+            if (dividendScaleDelta > 0) {
+                node->Left() = Call("qdb_decimal_scale_up", {
                     std::move(node->Left()),
-                    std::move(node->Right()),
+                    DecimalScaleLiteral(types, node->Location, dividendScaleDelta),
                 }, node->Location);
-                return Propagate(types, {lt, rt}, result);
             }
+            e = Call("qdb_decimal_div", {
+                std::move(node->Left()),
+                std::move(node->Right()),
+            }, node->Location);
+            if (IsDecimal64(*resultDecimal)) {
+                e = Call("qdb_decimal64_narrow", {std::move(e)}, node->Location);
+            }
+            return Propagate(types, {lt, rt}, result);
         }
         return Propagate(types, {lt, rt}, result);
     }
