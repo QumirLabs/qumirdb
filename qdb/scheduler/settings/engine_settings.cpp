@@ -203,6 +203,12 @@ TEngineConfigBuilder BuildEngineConfig() {
     b.Size("range_min_rows", [](auto& s) -> auto& { return s.Scheduler.Window.RangeMinRows; },
         "Estimated input rows from which auto partitions a window by key ranges.");
 
+    b.Section("stream");
+    b.Size("max_window_groups", [](auto& s) -> auto& { return s.Scheduler.Stream.MaxWindowGroups; },
+        "Groups in all open windows of one windowed aggregate task; past it the query fails.", 1);
+    b.Size("max_dedup_keys", [](auto& s) -> auto& { return s.Scheduler.Stream.MaxDedupKeys; },
+        "Keys one scan lane of a stream table with dedup_key keeps; past it the query fails.", 1);
+
     b.Section("instrumentation");
     b.Bool("operators", [](auto& s) -> auto& { return s.Scheduler.Instrumentation.Operators; },
         "Report per-operator statistics to stderr.");

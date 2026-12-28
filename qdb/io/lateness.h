@@ -109,7 +109,8 @@ struct TDedupKeys {
 // windows; a row below the max of its own batch less B is not. With B = 0 and fail each row is checked
 // against the one before it, the order rule of #1254. With a dedup TTL a row that is not late is a
 // duplicate when the lane kept a row of its key at a time at or above its own less the TTL; a later
-// kept row counts too, as rows within B come out of order.
+// kept row counts too, as rows within B come out of order. The keys kept are capped
+// (stream:max_dedup_keys): when event time stalls, none is evicted.
 class TPartitionWatermark {
 public:
     // A late row that fails the query: the key of its time and the key it is below.
@@ -119,14 +120,22 @@ public:
         uint64_t BoundKey = 0;
     };
 
-    // `isSigned`: the keys are of signed times. `dedupTtl`: above 0, the TTL of the dedup keys.
-    TPartitionWatermark(TLateness lateness, bool isSigned, uint64_t dedupTtl = 0);
+    // More dedup keys than the lane may keep, after a batch: their count and W of the lane as a key.
+    struct TTooManyKeys {
+        size_t Keys = 0;
+        uint64_t WatermarkKey = 0;
+    };
+
+    // `isSigned`: the keys are of signed times. `dedupTtl`: above 0, the TTL of the dedup keys, of
+    // which the lane keeps at most `maxDedupKeys`.
+    TPartitionWatermark(TLateness lateness, bool isSigned, uint64_t dedupTtl, uint64_t maxDedupKeys);
 
     // Checks the keys `time(row)` of a batch of `rows`, in order. Fail: throws `error(the first late
     // row)`. Drop: clears the byte of each late row in `selection`, made with every row selected at
     // the first one, and counts the row. With a dedup TTL a duplicate by its key in `keys` is dropped
-    // and counted too; a late row is no duplicate and keeps no key. Returns false when no row is kept:
-    // the source drops the batch whole.
+    // and counted too; a late row is no duplicate and keeps no key. More keys kept than the lane may
+    // keep throw `error(TTooManyKeys)`. Returns false when no row is kept: the source drops the batch
+    // whole.
     template <class TTimeOf, class TErrorOf>
     bool Check(size_t rows, TTimeOf&& time, TDedupKeys keys, std::unique_ptr<uint8_t[]>& selection,
         TErrorOf&& error)
@@ -159,6 +168,10 @@ public:
         }
         Late_.fetch_add(late, std::memory_order_relaxed);
         Duplicates_.fetch_add(duplicates, std::memory_order_relaxed);
+        // Once a batch, not per row: the lane holds at most one batch of keys past the cap.
+        if (Keys_.size() > MaxDedupKeys_) {
+            throw error(TTooManyKeys{.Keys = Keys_.size(), .WatermarkKey = FloorKey()});
+        }
         return late + duplicates < rows;
     }
 
@@ -169,6 +182,8 @@ public:
     TDroppedRows Dropped() const;
     // Why a late row fails the query, after "is before <its TLateRow::BoundKey>".
     std::string Rule() const;
+    // Why too many dedup keys fail the query, after the lane; `watermark` is its W as text.
+    std::string KeysRule(const TTooManyKeys& keys, std::string_view watermark) const;
 
 private:
     // The max time read less B as a key, 0 before any row: a row of the next batch below it is late.
@@ -183,6 +198,7 @@ private:
     const TLateness Lateness_;
     const bool Signed_;
     const uint64_t DedupTtl_;
+    const uint64_t MaxDedupKeys_;
     uint64_t Max_ = 0;
     std::atomic<uint64_t> Late_ = 0;
     std::atomic<uint64_t> Duplicates_ = 0;

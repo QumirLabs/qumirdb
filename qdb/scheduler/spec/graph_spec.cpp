@@ -171,7 +171,7 @@ std::unique_ptr<TSourceTask> MakeParquetScanTask(
     state->Source = state->OwnedSource.get();
     state->Filter = filter;
     if (node.EventTimeColumn) {
-        state->Source->TrackEventTime(*node.EventTimeColumn);
+        state->Source->TrackEventTime(*node.EventTimeColumn, node.MaxDedupKeys);
     }
     return std::make_unique<TSourceTask>(
         NLowering::MakeSourceCode(node.EventTimeColumn.has_value()), std::move(state), output, std::move(filter));

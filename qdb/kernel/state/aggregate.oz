@@ -90,6 +90,10 @@
     ;; The `late` of the stream, 1 for drop: qdb_kernel_late_window_rows counts the rows of closed
     ;; windows dropped, or fails the query.
     (Drop i64)
+    ;; stream:max_window_groups, and the groups of the tables of the open windows: more fail the
+    ;; query (qdb_kernel_window_groups_exceeded).
+    (MaxGroups i64)
+    (Groups i64)
     ;; The open windows by start. The first Emitted went out in this flush, or since the end.
     (Windows <ptr OpenWindow>)
     (Count i64)
@@ -515,7 +519,8 @@
   ;; has a window that starts before it. The end of the input emits the windows left, in start order.
   ;;
   ;; Its words (WindowedAggregateStageWords): the input column of the window start and its width in
-  ;; bytes, 1 when it drops a late row, then the words of the aggregate of a window.
+  ;; bytes, 1 when it drops a late row, the most groups of its open windows, then the words of the
+  ;; aggregate of a window.
   (fun qdb_windowed_aggregate_create
        ((var params <ptr KernelParams>)
         (var dispatch <fnptr i64 (<ref HashTable> <ref TRowSet> i64 i64)>)
@@ -528,10 +533,11 @@
       (var free = (cast (call qdb_alloc (* capacity (call builtin::sizeof (cast 0 <ptr i64>)))) <ptr i64>))
       (var state = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr WindowedAggregateState>)))
                          <ptr WindowedAggregateState>))
-      (= state [0] (: (struct ((Params (call qdb_aggregate_params params 3))
+      (= state [0] (: (struct ((Params (call qdb_aggregate_params params 4))
                                (Dispatch dispatch) (Finalize finalize)
                                (Column (index words 0)) (Width (index words 1))
                                (Drop (index words 2))
+                               (MaxGroups (index words 3)) (Groups 0)
                                (Windows windows) (Count 0) (Capacity capacity) (Emitted 0)
                                (Bound (: 0 u64)) (Ended #f)
                                (Free free) (FreeCount 0) (Ids 0)))
@@ -658,6 +664,7 @@
   ;; Folds each run of rows of one window into that window's table, and drops the runs of closed
   ;; windows (qdb_windowed_aggregate_late), which the stream's `late` rules as it does the scan's late
   ;; rows. HOP's batches hold one window each, so a row costs one compare with the start of its run.
+  ;; The groups the runs add come from the table sizes, and are checked once a batch.
   (fun qdb_windowed_aggregate_fold ((var states <ptr WindowedAggregateState>) (var batch <ptr TRowSet>)) -> bool
     (block
       (var windowed = (index states 0))
@@ -667,6 +674,7 @@
       (var rows = (field (index batch 0) RowCount))
       (var selection = (field (index batch 0) Selection))
       (var late = 0)
+      (var groups = (field windowed Groups))
       (var r = 0)
       (if (!= (cast selection i64) 0)
         (block
@@ -684,16 +692,21 @@
                 (block (return #f)))
               (var aggregate = (index aggregates 0))
               (var table = (field aggregate Table))
+              (var before = (field (index table 0) Size))
               ;; The table folds the rows from its arg up to RowCount: those of the run.
               (field_assign (index batch 0) RowCount end)
               (var folded = (call (field aggregate Dispatch) (index table 0) (index batch 0) r 1))
               (field_assign (index batch 0) RowCount rows)
               (if (< folded 0)
                 (block (return #f)))
+              (= groups (+ groups (- (field (index table 0) Size) before)))
               (call qdb_aggregate_observe aggregate)))
           (= r end)))
+      (field_assign (index states 0) Groups groups)
       (if (> late 0)
         (block (call qdb_kernel_late_window_rows late (field windowed Drop))))
+      (if (> groups (field windowed MaxGroups))
+        (block (call qdb_kernel_window_groups_exceeded groups (field windowed MaxGroups) (field windowed Bound))))
       (return #t)))
 
   ;; Fills output with the groups of the next window, Emitted, and frees it. False when the table
@@ -707,6 +720,7 @@
       (var aggregates = (field (index windows at) Aggregate))
       (var aggregate = (index aggregates 0))
       (var table = (field aggregate Table))
+      (field_assign (index states 0) Groups (- (field windowed Groups) (field (index table 0) Size)))
       ;; Finalize destroys the table, also when it fails: its records are left.
       (var finalized = (call (field aggregate Finalize) (index table 0) output))
       (call qdb_free (cast table <ptr i8>))

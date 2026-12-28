@@ -72,7 +72,7 @@ public:
     bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override;
     // Event time restarts in each partition, so only a lane of one partition tracks it, as the
     // lowering gives each partition a lane; and only the time column follows the clock.
-    void TrackEventTime(const std::string& column) override;
+    void TrackEventTime(const std::string& column, uint64_t maxDedupKeys) override;
     uint64_t Watermark() const override;
     TDroppedRows DroppedRows() const override;
 

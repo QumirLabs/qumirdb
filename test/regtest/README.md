@@ -55,6 +55,20 @@ runner has no backends and runs a listed case once, as with `true`.
 `--kernel:backend=...` on the command line overrides the manifest: every case
 then runs on the forced backend, whatever it lists.
 
+## Engine settings
+
+A case may set engine settings, `section:key=value` as on the command line, for
+example a small cap of stream state:
+
+```json
+"error_dedup_keys_past_the_cap.sql": {"expect_error": true, "settings": ["stream:max_dedup_keys=259242"]}
+```
+
+They apply over what the variant sets, and `--section:key=value` of the run
+applies over them. The manifest is rejected when a key is unknown or a value is
+out of range. The browser runner does not apply them, so such a case must not list
+`js`.
+
 ## Expected errors
 
 An invalid query is a regular result. A case that must fail sets

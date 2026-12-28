@@ -8,6 +8,7 @@
 #include <format>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace NQdb {
@@ -167,10 +168,15 @@ bool TSyntheticSource::Next(TRowSet& rowSet) {
             }
             keys = {.Data = reinterpret_cast<const uint8_t*>(values), .Width = sizeof(uint64_t)};
         }
-        const auto error = [&](const TPartitionWatermark::TLateRow& late) {
-            return NQumir::TError(std::format("{}: partition {} row {}: event time {} in column {} is before {}{}",
-                Path_, partition, first + static_cast<int64_t>(late.Row), FormatTimestamp(SignedTime(late.TimeKey)),
-                Spec_->Columns.front().Name, FormatTimestamp(SignedTime(late.BoundKey)), EventTime_->Rule()));
+        const auto error = [&]<class TWhy>(const TWhy& why) {
+            if constexpr (std::is_same_v<TWhy, TPartitionWatermark::TTooManyKeys>) {
+                return NQumir::TError(std::format("{}: partition {}: {}", Path_, partition,
+                    EventTime_->KeysRule(why, FormatTimestamp(SignedTime(why.WatermarkKey)))));
+            } else {
+                return NQumir::TError(std::format("{}: partition {} row {}: event time {} in column {} is before {}{}",
+                    Path_, partition, first + static_cast<int64_t>(why.Row), FormatTimestamp(SignedTime(why.TimeKey)),
+                    Spec_->Columns.front().Name, FormatTimestamp(SignedTime(why.BoundKey)), EventTime_->Rule()));
+            }
         };
         if (!EventTime_->Check(static_cast<size_t>(rows), timeKey, keys, batch->Selection, error)) {
             rowSet = TRowSet{};
@@ -198,7 +204,7 @@ bool TSyntheticSource::NextFiltered(TRowSet& rowSet, IScanFilter& filter) {
     return true;
 }
 
-void TSyntheticSource::TrackEventTime(const std::string& column) {
+void TSyntheticSource::TrackEventTime(const std::string& column, uint64_t maxDedupKeys) {
     if (Partitions_.size() != 1) {
         throw std::logic_error(Path_ + ": a synthetic scan tracks event time only on a lane of one partition");
     }
@@ -212,7 +218,7 @@ void TSyntheticSource::TrackEventTime(const std::string& column) {
         throw std::logic_error(std::format("{}: the scan reads no column {}", Path_, column));
     }
     EventTimeColumn_ = static_cast<size_t>(found - Columns_.begin());
-    EventTime_.emplace(Spec_->Lateness, true, Spec_->Dedup ? Spec_->Dedup->Ttl : 0);
+    EventTime_.emplace(Spec_->Lateness, true, Spec_->Dedup ? Spec_->Dedup->Ttl : 0, maxDedupKeys);
     if (Spec_->Dedup) {
         DedupColumn_ = static_cast<size_t>(
             std::ranges::find(Spec_->Columns, Spec_->Dedup->Key, &TSyntheticColumn::Name) - Spec_->Columns.begin());

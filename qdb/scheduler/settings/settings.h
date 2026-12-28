@@ -266,6 +266,16 @@ struct TWindowSettings {
     size_t RangeMinRows = 1024 * 1024;
 };
 
+// Caps on the state a stream query keeps, in entries per task; past one the query
+// fails (wiki Stream-correctness-plan, stage 7). Event time that stalls while new
+// groups or keys arrive would grow them without bound.
+struct TStreamSettings {
+    // Groups in all open windows of one windowed aggregate task.
+    size_t MaxWindowGroups = 1 << 24;
+    // Dedup keys of one scan lane (TPartitionWatermark).
+    size_t MaxDedupKeys = 1 << 22;
+};
+
 struct TJitSettings {
     // Persistent cache of compiled kernel dependencies; empty disables it.
     std::string CacheDir;
@@ -295,6 +305,7 @@ struct TSettings {
     TJoinSettings Join;
     TAggregateSettings Aggregate;
     TWindowSettings Window;
+    TStreamSettings Stream;
     TJitSettings Jit;
     TKernelSettings Kernel;
     TInstrumentationSettings Instrumentation;

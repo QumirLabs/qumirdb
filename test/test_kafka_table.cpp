@@ -58,6 +58,7 @@
 #include <fstream>
 #include <future>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -82,6 +83,9 @@ using NQumir::NAst::TIntegerType;
 namespace {
 
 constexpr std::string_view EventsSchema = "<struct (ts i64) (user i32) (amount f64) (day <named DATE [i32]>)>";
+
+// No cap on the dedup keys of a lane (stream:max_dedup_keys) but where a test sets one.
+constexpr uint64_t AnyDedupKeys = std::numeric_limits<uint64_t>::max();
 
 const std::string EventsFile = std::format(
     "[kafka]\n"
@@ -501,7 +505,7 @@ TEST(KafkaSource, KeepsPartitionsApart) {
 TEST(KafkaSource, ReportsTheEventTimeOfTheLastRow) {
     auto inbox = MakeInbox();
     auto source = MakeSource(EventsSchema, {inbox});
-    source->TrackEventTime("ts");
+    source->TrackEventTime("ts", AnyDedupKeys);
     EXPECT_EQ(source->Watermark(), 0u);
     TUserFilter filter;
 
@@ -545,7 +549,7 @@ TEST(KafkaSource, FailsOnAnEventTimeThatGoesDown) {
     {
         auto inbox = MakeInbox();
         auto source = MakeSource(EventsSchema, {inbox});
-        source->TrackEventTime("ts");
+        source->TrackEventTime("ts", AnyDedupKeys);
         inbox->Push({{.Offset = 3, .Value = Pack({{1, 7, 1.0, 20000}, {5, 7, 1.0, 20000}})}});
         TRowSet rows;
         ASSERT_TRUE(source->Next(rows));
@@ -559,7 +563,7 @@ TEST(KafkaSource, FailsOnAnEventTimeThatGoesDown) {
     {
         auto inbox = MakeInbox();
         auto source = MakeSource(EventsSchema, {inbox});
-        source->TrackEventTime("day");
+        source->TrackEventTime("day", AnyDedupKeys);
         inbox->Push({{.Offset = 0, .Value = Pack({{1, 7, 1.0, 20000}})}});
         TRowSet rows;
         ASSERT_TRUE(source->Next(rows));
@@ -573,7 +577,7 @@ TEST(KafkaSource, FailsOnAnEventTimeThatGoesDown) {
         // A TIMESTAMP before 1970 keeps W at 0, and the error prints the instants.
         auto inbox = MakeInbox();
         auto source = MakeSource("<struct (t <named TIMESTAMP [i64]>)>", {inbox});
-        source->TrackEventTime("t");
+        source->TrackEventTime("t", AnyDedupKeys);
         std::string value;
         Append(value, int64_t{-1}, int64_t{1'500'000});
         inbox->Push({{.Offset = 0, .Value = value}});
@@ -591,7 +595,7 @@ TEST(KafkaSource, FailsOnAnEventTimeThatGoesDown) {
         // With a lateness, only a row below the watermark fails: the max time read less the lateness.
         auto inbox = MakeInbox();
         auto source = MakeSource(EventsSchema, {inbox}, std::nullopt, TLateness{.Bound = 3, .Late = ELateRows::Fail});
-        source->TrackEventTime("ts");
+        source->TrackEventTime("ts", AnyDedupKeys);
         inbox->Push({{.Offset = 0, .Value = Pack({{1, 7, 1.0, 20000}, {8, 7, 1.0, 20000}, {2, 7, 1.0, 20000}})}});
         TRowSet rows;
         ASSERT_TRUE(source->Next(rows));
@@ -606,7 +610,7 @@ TEST(KafkaSource, FailsOnAnEventTimeThatGoesDown) {
         // An unsigned time goes on up past the sign bit of its width.
         auto inbox = MakeInbox();
         auto source = MakeSource("<struct (t u8)>", {inbox});
-        source->TrackEventTime("t");
+        source->TrackEventTime("t", AnyDedupKeys);
         std::string value;
         Append(value, uint8_t{127}, uint8_t{128});
         inbox->Push({{.Offset = 0, .Value = value}});
@@ -628,7 +632,7 @@ TEST(KafkaSource, FailsOnAnEventTimeThatGoesDown) {
 TEST(KafkaSource, DropsTheRowsBelowTheWatermarkOfTheirBatch) {
     auto inbox = MakeInbox();
     auto source = MakeSource(EventsSchema, {inbox}, std::nullopt, TLateness{.Bound = 2, .Late = ELateRows::Drop});
-    source->TrackEventTime("ts");
+    source->TrackEventTime("ts", AnyDedupKeys);
     inbox->Push({{.Offset = 0, .Value = Pack({{1, 7, 1.0, 20000}, {5, 7, 1.0, 20000}, {3, 7, 1.0, 20000}})}});
     TRowSet rows;
     ASSERT_TRUE(source->Next(rows));
@@ -662,7 +666,7 @@ TEST(KafkaSource, DropsTheRepeatsOfAKeyWithinTheTtl) {
     auto inbox = MakeInbox();
     auto source = MakeSource(EventsSchema, {inbox}, std::unordered_set<std::string>{"ts"},
         TLateness{.Bound = 2, .Late = ELateRows::Drop}, TDedup{.Key = "user", .Ttl = 5});
-    source->TrackEventTime("ts");
+    source->TrackEventTime("ts", AnyDedupKeys);
     auto selected = [](const TRowSet& rows) {
         return std::vector<uint8_t>(rows.Selection, rows.Selection + rows.RowCount);
     };
@@ -707,7 +711,7 @@ TEST(KafkaSource, KeepsARepeatPastTheTtlInAnyBatches) {
         auto inbox = MakeInbox();
         auto source = MakeSource(EventsSchema, {inbox}, std::unordered_set<std::string>{"ts"}, TLateness{},
             TDedup{.Key = "user", .Ttl = 10});
-        source->TrackEventTime("ts");
+        source->TrackEventTime("ts", AnyDedupKeys);
         size_t kept = 0;
         for (size_t i = 0; i < batches.size(); ++i) {
             std::string value;
@@ -726,13 +730,47 @@ TEST(KafkaSource, KeepsARepeatPastTheTtlInAnyBatches) {
     }
 }
 
+// A lane keeps at most stream:max_dedup_keys keys, here 3, checked after each batch: the keys it
+// evicted below W - 5 make room, and a batch past the cap fails the query with an error that names the
+// lane, the count, the cap, W and the TTL.
+TEST(KafkaSource, FailsPastTheDedupKeysALaneMayKeep) {
+    auto inbox = MakeInbox();
+    auto source = MakeSource(EventsSchema, {inbox}, std::unordered_set<std::string>{"ts"}, TLateness{},
+        TDedup{.Key = "user", .Ttl = 5});
+    source->TrackEventTime("ts", 3);
+    const std::vector<std::vector<std::pair<int64_t, int32_t>>> batches = {
+        {{1, 7}, {2, 8}}, {{20, 9}}, {{21, 10}}, {{22, 11}, {22, 12}}};
+    for (size_t i = 0; i < batches.size(); ++i) {
+        std::string value;
+        for (const auto [time, user] : batches[i]) {
+            value += Pack({{time, user, 1.0, 20000}});
+        }
+        inbox->Push({{.Offset = static_cast<int64_t>(i), .Value = std::move(value)}});
+        TRowSet rows;
+        if (i + 1 < batches.size()) {
+            ASSERT_TRUE(source->Next(rows));
+            Release(&rows);
+            continue;
+        }
+        try {
+            source->Next(rows);
+            FAIL() << "the lane kept a fourth key";
+        } catch (const NQumir::TError& e) {
+            EXPECT_NE(std::string(e.what()).find("t.kafka: Kafka topic 'events' partition 0: 4 dedup keys exceed "
+                "stream:max_dedup_keys (3) at W_p=22, dedup_ttl 5; event time stalls or the keys within dedup_ttl "
+                "are too many"), std::string::npos) << e.what();
+        }
+    }
+}
+
 // Event time is checked within a partition: a lane of two partitions, or a time column that is
 // not an integer, a DATE or a TIMESTAMP, is a bug of the lowering.
 TEST(KafkaSource, TracksEventTimeOnlyOnALaneOfOnePartition) {
-    EXPECT_THROW(MakeSource(EventsSchema, {MakeInbox(), MakeInbox()})->TrackEventTime("ts"), std::logic_error);
-    EXPECT_THROW(MakeSource(EventsSchema, {MakeInbox()})->TrackEventTime("amount"), std::logic_error);
-    EXPECT_THROW(MakeSource(EventsSchema, {MakeInbox()}, std::unordered_set<std::string>{"user"})->TrackEventTime("ts"),
+    EXPECT_THROW(MakeSource(EventsSchema, {MakeInbox(), MakeInbox()})->TrackEventTime("ts", AnyDedupKeys),
         std::logic_error);
+    EXPECT_THROW(MakeSource(EventsSchema, {MakeInbox()})->TrackEventTime("amount", AnyDedupKeys), std::logic_error);
+    EXPECT_THROW(MakeSource(EventsSchema, {MakeInbox()}, std::unordered_set<std::string>{"user"})
+        ->TrackEventTime("ts", AnyDedupKeys), std::logic_error);
 }
 
 namespace {
@@ -1966,7 +2004,7 @@ public:
             auto state = std::make_shared<NLowering::TSchedulerSourceState>();
             state->OwnedSource = MakeSource("<struct (ts i64)>", {Inboxes_[p]});
             state->Source = state->OwnedSource.get();
-            state->Source->TrackEventTime("ts");
+            state->Source->TrackEventTime("ts", AnyDedupKeys);
             scans[p] = &Graph_.AddOwnedNode(std::make_unique<TSourceTask>(
                 NLowering::MakeSourceCode(true), std::move(state), TOutputPort{.Connection = &gather, .Lane = p}));
         }

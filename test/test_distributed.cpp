@@ -6997,7 +6997,7 @@ TEST(DistributedScheduler, QueryActorCountsTheLateAndDuplicateRowsOfEveryLane) {
     TDroppedRows total;
     for (const int partition : {0, 1}) {
         const auto source = table->MakeSource(std::vector<int>{partition}, std::nullopt, {}, nullptr);
-        source->TrackEventTime("ts");
+        source->TrackEventTime("ts", std::numeric_limits<uint64_t>::max());
         TRowSet rows;
         while (source->Next(rows)) {
             Release(&rows);
@@ -7300,6 +7300,83 @@ TEST(DistributedScheduler, EventStreamOfAQueryThatFailsLateEndsWithAnErrorEvent)
     EXPECT_NE(events.back().second.find("windowed aggregate: a row of a closed window"), std::string::npos)
         << events.back().second;
     run.ExpectStopped(cluster);
+}
+
+// Past stream:max_window_groups the windowed aggregate fails the query. The first batch opens 10000
+// windows of a group each, as many as the cap allows, and its watermark closes all but the last; the
+// second stalls at that window with new keys. The closed windows reach the client first, then the error
+// ends the plain answer, without its last chunk, and the server-sent events as an `error` event. The
+// aggregate runs on the leader, so the cap crosses with its graph to the node that runs it.
+TEST(DistributedScheduler, WindowGroupsPastTheCapEndTheAnswerWithTheError) {
+    std::vector<int64_t> firstTimes(10000);
+    std::iota(firstTimes.begin(), firstTimes.end(), 0);
+    std::vector<int64_t> firstKeys(firstTimes.size(), 0);
+    std::vector<int64_t> stalledTimes(10001, 9999);
+    std::vector<int64_t> newKeys(stalledTimes.size());
+    std::iota(newKeys.begin(), newKeys.end(), 1);
+    std::vector<TColumn> first = {
+        TColumn{.Data = reinterpret_cast<char*>(firstTimes.data())},
+        TColumn{.Data = reinterpret_cast<char*>(firstKeys.data())},
+    };
+    std::vector<TColumn> stalled = {
+        TColumn{.Data = reinterpret_cast<char*>(stalledTimes.data())},
+        TColumn{.Data = reinterpret_cast<char*>(newKeys.data())},
+    };
+    for (const std::string headers : {"", "Accept: text/event-stream\r\n"}) {
+        SCOPED_TRACE(headers);
+        const auto stream = std::make_shared<TMockSource>(std::vector<std::string>{"ts", "k"}, std::vector<TRowSet>{
+            TRowSet{.ColumnCount = 2, .RowCount = 10000, .Columns = first.data(), .RefCount = 1},
+            TRowSet{.ColumnCount = 2, .RowCount = 10001, .Columns = stalled.data(), .RefCount = 1},
+        });
+        stream->Stream = true;
+        TQueryCluster cluster;
+        cluster.Settings.Transport.ChunkBytes = 4 << 10;
+        cluster.Settings.Transport.WindowChunks = 2;
+        cluster.Settings.Stream.MaxWindowGroups = 10000;
+        cluster.TableResolver = [stream](const std::string&) {
+            return stream;
+        };
+        cluster.FollowerComputes = false;
+        ASSERT_NO_FATAL_FAILURE(cluster.Start());
+        TExternalModuleCatalog catalog;
+        const TCompilerFactory compilers = [&] {
+            return std::make_unique<NCompiler::TQueryCompiler>(TestModuleBase(), catalog,
+                [stream](NQumir::NAst::TTypeFactory& types, std::string_view)
+                    -> std::expected<TOperatorPtr, NQumir::TError>
+                {
+                    return NQumir::MakeIntrusive<TSourceOperator>(types, stream, stream->Path());
+                });
+        };
+        TStreamedRun run("SELECT window_start, k, count(*) AS n FROM HOP(s, ts, 1, 1) GROUP BY window_start, k",
+            headers);
+        run.Start(cluster, cluster.Cluster.Follower.Register(std::unique_ptr<IActor>(CreateGatewayActor(
+            compilers, cluster.Settings, cluster.Cluster.Compile, ProbeLog(run.Log)))));
+        run.Read(cluster);
+        cluster.Cluster.PumpUntil([&] {
+            return run.Handled;
+        });
+        ASSERT_TRUE(run.Handled);
+        ASSERT_FALSE(run.Failure);
+        EXPECT_TRUE(run.Output.starts_with("HTTP/1.1 200 OK\r\n")) << run.Output.substr(0, 1000);
+        const auto body = DecodeChunked(run.Output);
+        EXPECT_FALSE(body.Ended);
+        EXPECT_FALSE(run.Response.IsComplete());
+        const std::string error = "open groups exceed stream:max_window_groups (10000) at window bound W'=9999; "
+            "event time stalls or the windows are too wide";
+        if (headers.empty()) {
+            // The rows of the closed windows, more than the result sink's window, then the error.
+            const auto at = body.Data.find(error);
+            ASSERT_NE(at, std::string::npos) << body.Data.substr(0, 300);
+            EXPECT_GT(at, size_t{2 * (4 << 10)});
+        } else {
+            const auto events = ParseEvents(body.Data);
+            ASSERT_FALSE(events.empty());
+            EXPECT_EQ(events.front().first, "rows");
+            EXPECT_EQ(events.back().first, "error");
+            EXPECT_NE(events.back().second.find(error), std::string::npos) << events.back().second;
+        }
+        run.ExpectStopped(cluster);
+    }
 }
 
 // A stream whose watermark is the last time of its batch, unchecked (TMockSource): its second batch

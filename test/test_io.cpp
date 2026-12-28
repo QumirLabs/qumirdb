@@ -2597,7 +2597,7 @@ TEST(SyntheticSource, ReportsTheEventTimeOfTheLastRow) {
         const auto table = TSyntheticTable::Load(
             "[synthetic]\nrows = 300000\nrate = 1000\nstart = " + start + "\ntime = ts\n", "t").value();
         auto source = table->MakeSource(std::vector<int>{0}, std::nullopt, {}, nullptr);
-        source->TrackEventTime("ts");
+        source->TrackEventTime("ts", std::numeric_limits<uint64_t>::max());
         return source;
     };
     auto source = open("1970-01-01T00:00:00Z");
@@ -2629,7 +2629,7 @@ TEST(SyntheticSource, DropsTheRowsBelowTheWatermarkOfTheirBatch) {
     auto open = [&](const std::string& keys) {
         auto source = TSyntheticTable::Load(spec + keys, "t").value()->MakeSource(std::vector<int>{0}, std::nullopt, {},
             nullptr);
-        source->TrackEventTime("ts");
+        source->TrackEventTime("ts", std::numeric_limits<uint64_t>::max());
         return source;
     };
     auto times = [](const TRowSet& rows) {

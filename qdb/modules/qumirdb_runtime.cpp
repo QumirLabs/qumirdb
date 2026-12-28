@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -252,6 +253,11 @@ void qdb_kernel_late_window_rows(int64_t rows, int64_t drop) {
         throw std::logic_error("qdb_kernel_late_window_rows outside a kernel task");
     }
     context->LateWindowRows->fetch_add(static_cast<uint64_t>(rows), std::memory_order_relaxed);
+}
+
+void qdb_kernel_window_groups_exceeded(int64_t groups, int64_t limit, uint64_t bound) {
+    throw NQumir::TError(std::format("windowed aggregate: {} open groups exceed stream:max_window_groups ({}) at "
+        "window bound W'={}; event time stalls or the windows are too wide", groups, limit, bound));
 }
 
 void qdb_kernel_window_closed(uint64_t start) {
