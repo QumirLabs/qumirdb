@@ -86,6 +86,8 @@ void PrintUsage(std::ostream& out, const char* program)
 {
     out << "Usage: " << program << " [options]\n"
         << "  --http-port n         HTTP port (default 8080)\n"
+        << "  --http-host addr      address of the HTTP listener, IPv4 or IPv6 (default ::, all interfaces)\n"
+        << "  --actor-host addr     address of the actor listener, IPv4 or IPv6 (default ::, all interfaces)\n"
         << "  --node-id n           id of this node (default 1)\n"
         << "  --leader-id n         id of the leader node (default 1)\n"
         << "  --node host:port:id   cluster node, repeat for every node; required, one entry must have this node's id\n"
@@ -108,6 +110,8 @@ struct TDaemonOptions {
     TNodeId MyNodeId;
     TNodeId LeaderId;
     int HttpPort;
+    std::string HttpHost;
+    std::string ActorHost;
     std::vector<std::tuple<std::string,int,int>> AllHosts;
     std::string DataDir;
     TEngineSettings Engine;
@@ -171,8 +175,8 @@ int RunOnPool(const TDaemonOptions& options, const char* pollerName, TMessagesFa
     }
 
     // The listeners and the HTTP server are on loop 0; like the rest, they are set up before the pool starts.
-    const TAddress httpAddress{"::", options.HttpPort};
-    const TAddress actorSysAddress{"::", *port};
+    const TAddress httpAddress{options.HttpHost, options.HttpPort};
+    const TAddress actorSysAddress{options.ActorHost, *port};
     std::optional<TSocket> httpListenSocket;
     std::optional<TSocket> actorSysListenSocket;
     try {
@@ -316,6 +320,8 @@ int main(int argc, char** argv)
     TNodeId myNodeId = 1;
     TNodeId leaderId = 1;
     int httpPort = 8080;
+    std::string httpHost = "::";
+    std::string actorHost = "::";
     std::vector<std::tuple<std::string,int,int>> allHosts;
     std::optional<std::string> configPath;
     std::string dataDir;
@@ -331,7 +337,7 @@ int main(int argc, char** argv)
             overrides.emplace_back(argv[i] + 2);
             continue;
         }
-        const bool known = arg == "--http-port" || arg == "--node-id"
+        const bool known = arg == "--http-port" || arg == "--http-host" || arg == "--actor-host" || arg == "--node-id"
             || arg == "--leader-id" || arg == "--node" || arg == "--data" || arg == "--config";
         if (!known) {
             std::cerr << "Unknown argument: " << arg << "\n";
@@ -349,6 +355,14 @@ int main(int argc, char** argv)
                 return 1;
             }
             httpPort = *parsed;
+        } else if (arg == "--http-host" || arg == "--actor-host") {
+            try {
+                TAddress check(value, 0);
+            } catch (const std::exception&) {
+                std::cerr << "Invalid value '" << value << "' for " << arg << ": expected an IPv4 or IPv6 address\n";
+                return 1;
+            }
+            (arg == "--http-host" ? httpHost : actorHost) = value;
         } else if (arg == "--node-id" || arg == "--leader-id") {
             const auto parsed = ParseNumber(arg, value, 0, std::numeric_limits<int>::max());
             if (!parsed) {
@@ -385,7 +399,7 @@ int main(int argc, char** argv)
     TEngineSettings engineSettings;
     ApplyEngineConfig(engineConfig, engineSettings);
     SetArrowMemoryPool(engineSettings.Scheduler.Scheduler.MemoryAllocator);
-    const TDaemonOptions options{myNodeId, leaderId, httpPort, std::move(allHosts), std::move(dataDir), std::move(engineSettings)};
+    const TDaemonOptions options{myNodeId, leaderId, httpPort, std::move(httpHost), std::move(actorHost), std::move(allHosts), std::move(dataDir), std::move(engineSettings)};
 
     switch (options.Engine.Poller) {
     case EPollerBackend::Auto:
