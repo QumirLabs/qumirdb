@@ -11,6 +11,7 @@
 #include <cstring>
 #include <format>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace NQdb {
@@ -32,7 +33,7 @@ void DestroyBatch(TRowSet* rowSet) {
     delete static_cast<TBatch*>(rowSet->Private);
 }
 
-using TLateRow = TPartitionWatermark::TLateRow;
+using TTooManyKeys = TPartitionWatermark::TTooManyKeys;
 
 template <typename T, typename TErrorOf>
 bool CheckTimes(TPartitionWatermark& watermark, const uint8_t* times, TDedupKeys keys, size_t rows,
@@ -156,7 +157,7 @@ void TKafkaSource::BindWake(TSourceWake wake) {
     }
 }
 
-void TKafkaSource::TrackEventTime(const std::string& column) {
+void TKafkaSource::TrackEventTime(const std::string& column, uint64_t maxDedupKeys) {
     if (!Partitions_ || Partitions_->size() != 1) {
         throw std::logic_error(Path_ + ": a Kafka scan checks event time only on a lane of one partition");
     }
@@ -172,13 +173,14 @@ void TKafkaSource::TrackEventTime(const std::string& column) {
         throw std::logic_error(std::format("{}: event time column {} is {}, not an integer, a DATE or a TIMESTAMP",
             Path_, column, found->Type));
     }
-    EventTime_.emplace(static_cast<size_t>(found - Columns_.begin()), *type, Lateness_, DedupTtl_);
+    EventTime_.emplace(static_cast<size_t>(found - Columns_.begin()), *type, Lateness_, DedupTtl_, maxDedupKeys);
 }
 
-TKafkaSource::TEventTime::TEventTime(size_t column, TValueType type, TLateness lateness, uint64_t dedupTtl)
+TKafkaSource::TEventTime::TEventTime(size_t column, TValueType type, TLateness lateness, uint64_t dedupTtl,
+    uint64_t maxDedupKeys)
     : Column(column)
     , Type(type)
-    , Watermark(lateness, type.Kind != EValueKind::Unsigned, dedupTtl)
+    , Watermark(lateness, type.Kind != EValueKind::Unsigned, dedupTtl, maxDedupKeys)
 {}
 
 uint64_t TKafkaSource::Watermark() const {
@@ -197,18 +199,24 @@ bool TKafkaSource::CheckEventTime(const std::vector<std::string>& values, const 
     const uint8_t* times, TDedupKeys keys, size_t rows, std::unique_ptr<uint8_t[]>& selection)
 {
     auto& eventTime = *EventTime_;
-    return CheckTimes(eventTime.Type, eventTime.Watermark, times, keys, rows, selection, [&](const TLateRow& late) {
-        // The value that holds the row names its offset.
-        size_t value = 0;
-        size_t end = *Codec_->Rows(values[0]);
-        while (end <= late.Row) {
-            end += *Codec_->Rows(values[++value]);
+    const auto error = [&]<class TWhy>(const TWhy& why) {
+        if constexpr (std::is_same_v<TWhy, TTooManyKeys>) {
+            return NQumir::TError(std::format("{}: Kafka topic '{}' partition {}: {}", Path_, Topic_,
+                (*Partitions_)[0], eventTime.Watermark.KeysRule(why, TimeText(eventTime.Type, why.WatermarkKey))));
+        } else {
+            // The value that holds the row names its offset.
+            size_t value = 0;
+            size_t end = *Codec_->Rows(values[0]);
+            while (end <= why.Row) {
+                end += *Codec_->Rows(values[++value]);
+            }
+            return NQumir::TError(std::format(
+                "{}: Kafka topic '{}' partition {} offset {}: event time {} in column {} is before {}{}",
+                Path_, Topic_, (*Partitions_)[0], offsets[value], TimeText(eventTime.Type, why.TimeKey),
+                Columns_[eventTime.Column].Name, TimeText(eventTime.Type, why.BoundKey), eventTime.Watermark.Rule()));
         }
-        return NQumir::TError(std::format(
-            "{}: Kafka topic '{}' partition {} offset {}: event time {} in column {} is before {}{}",
-            Path_, Topic_, (*Partitions_)[0], offsets[value], TimeText(eventTime.Type, late.TimeKey),
-            Columns_[eventTime.Column].Name, TimeText(eventTime.Type, late.BoundKey), eventTime.Watermark.Rule()));
-    });
+    };
+    return CheckTimes(eventTime.Type, eventTime.Watermark, times, keys, rows, selection, error);
 }
 
 bool TKafkaSource::Read(TRowSet& rowSet, IScanFilter* filter) {

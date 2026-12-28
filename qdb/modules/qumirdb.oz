@@ -289,6 +289,12 @@
   ;; with fail (0) they fail the query, a query error.
   (fun qdb_kernel_late_window_rows ((var rows i64) (var drop i64)) -> void (attrs extern) (block))
 
+  ;; The running task's windowed aggregate holds `groups` in its open windows, more than `limit`
+  ;; (stream:max_window_groups), at the window bound `bound` of a time of EValueKind `time`: a query
+  ;; error.
+  (fun qdb_kernel_window_groups_exceeded ((var groups i64) (var limit i64) (var bound u64) (var time i64))
+       -> void (attrs extern) (block))
+
   ;; The running task's windowed aggregate closed the window that starts at `start` on a watermark:
   ;; a task that records closed windows keeps it with the time (TKernelTask::RecordClosedWindows).
   (fun qdb_kernel_window_closed ((var start u64)) -> void (attrs extern) (block))

@@ -193,6 +193,8 @@ struct TParquetScanNode {
     // A stream scan's column whose event time it checks and sends as its watermark
     // (ISource::TrackEventTime). Its lane reads its row groups in order, without morsels.
     std::optional<std::string> EventTimeColumn;
+    // stream:max_dedup_keys: the dedup keys the lane may keep, with event time.
+    uint64_t MaxDedupKeys = std::numeric_limits<uint64_t>::max();
 
     void Fields(this auto& self, auto& v)
     {
@@ -205,6 +207,7 @@ struct TParquetScanNode {
         v(self.Probes);
         v(self.Pipeline);
         v(self.EventTimeColumn);
+        v(self.MaxDedupKeys);
     }
 };
 

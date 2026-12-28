@@ -226,7 +226,8 @@ TEST(GraphSpec, ScanPipelineRecordsRoundTrip)
             .Out = {0, 2}, .Path = "/data/t.parquet",
             .Columns = std::vector<std::string>{"a", "b"}, .RowGroups = rowGroups}));
     }
-    spec.Nodes.push_back(Node("source", "u", TParquetScanNode{.Path = "/data/u.parquet", .EventTimeColumn = "ts"}));
+    spec.Nodes.push_back(Node("source", "u", TParquetScanNode{
+        .Path = "/data/u.parquet", .EventTimeColumn = "ts", .MaxDedupKeys = 9}));
     spec.Nodes.push_back(Node("source", "t", TParquetScanNode{
         .Path = "/data/t.parquet", .RowGroups = std::vector<int32_t>{4, 5, 6},
         .Morsels = TScanMorselsSpec{
@@ -266,6 +267,7 @@ TEST(GraphSpec, ScanPipelineRecordsRoundTrip)
     EXPECT_FALSE(scan.EventTimeColumn);
     EXPECT_FALSE(std::get<TParquetScanNode>(back.Nodes[3].Body).Columns);
     EXPECT_EQ(std::get<TParquetScanNode>(back.Nodes[3].Body).EventTimeColumn, "ts");
+    EXPECT_EQ(std::get<TParquetScanNode>(back.Nodes[3].Body).MaxDedupKeys, 9u);
     const auto& morsels = std::get<TParquetScanNode>(back.Nodes[4].Body).Morsels;
     ASSERT_TRUE(morsels);
     EXPECT_EQ(morsels->Queue, 7u);
@@ -475,7 +477,8 @@ TEST(GraphSpec, PartialWindowedAndGroupingSetsAggregateRecordsRoundTrip)
         .In = {0, 2},
         .Out = {1, 2},
         .Kernel = 6,
-        .Plan = {.WindowRows = 1024, .Sink = TPipelineSink{.Window = TAggregateWindow{.Column = 4, .Width = 2, .Late = ELateRows::Drop}}},
+        .Plan = {.WindowRows = 1024, .Sink = TPipelineSink{.Window = TAggregateWindow{
+            .Column = 4, .Width = 2, .Late = ELateRows::Drop, .MaxGroups = 11, .Time = EValueKind::Timestamp}}},
     }));
     spec.Nodes.push_back(Node("aggregate", "aggregate", TGroupingSetsAggregateNode{
         .In = {1, 0},
@@ -526,6 +529,8 @@ TEST(GraphSpec, PartialWindowedAndGroupingSetsAggregateRecordsRoundTrip)
     EXPECT_EQ(windowed->Window->Column, 4);
     EXPECT_EQ(windowed->Window->Width, 2);
     EXPECT_EQ(windowed->Window->Late, ELateRows::Drop);
+    EXPECT_EQ(windowed->Window->MaxGroups, 11);
+    EXPECT_EQ(windowed->Window->Time, EValueKind::Timestamp);
 
     const auto& sets = std::get<TGroupingSetsAggregateNode>(back.Nodes[3].Body);
     EXPECT_EQ(sets.Out.Connection, 2u);

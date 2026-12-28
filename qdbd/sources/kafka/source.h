@@ -67,7 +67,7 @@ public:
     // Event time is bounded within a partition, so only a lane of one partition can check it; the
     // lowering gives each partition a lane, so any other lane is a bug. `column` is an integer, a DATE
     // or a TIMESTAMP, as HOP's time; the raw codec has no NULLs.
-    void TrackEventTime(const std::string& column) override;
+    void TrackEventTime(const std::string& column, uint64_t maxDedupKeys) override;
     uint64_t Watermark() const override;
     // The partition's read is idle (TKafkaReadMode::IdleTimeout) and the scan has taken all it read.
     bool Idle() const override;
@@ -75,7 +75,7 @@ public:
 
 private:
     struct TEventTime {
-        TEventTime(size_t column, TValueType type, TLateness lateness, uint64_t dedupTtl);
+        TEventTime(size_t column, TValueType type, TLateness lateness, uint64_t dedupTtl, uint64_t maxDedupKeys);
 
         size_t Column = 0;
         TValueType Type;
@@ -84,7 +84,8 @@ private:
 
     bool Read(TRowSet& rowSet, IScanFilter* filter);
     // Checks `times`, the event-time column of `values`: fails the query at the first late row, or
-    // unselects the late rows in `selection`, and the rows of repeated `keys`. False when no row is kept.
+    // unselects the late rows in `selection`, and the rows of repeated `keys`; fails it past the keys
+    // the lane may keep. False when no row is kept.
     bool CheckEventTime(const std::vector<std::string>& values, const std::vector<int64_t>& offsets,
         const uint8_t* times, TDedupKeys keys, size_t rows, std::unique_ptr<uint8_t[]>& selection);
 

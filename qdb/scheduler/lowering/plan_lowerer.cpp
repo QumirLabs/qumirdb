@@ -1363,6 +1363,8 @@ public:
                 .Column = start - input.Fields.begin(),
                 .Width = NKernel::FixedValueWidth(start->second),
                 .Late = WindowEventTime(aggregate).Scan->GetTable()->Lateness().Late,
+                .MaxGroups = static_cast<int64_t>(Settings_.Stream.MaxWindowGroups),
+                .Time = ValueTypeOf(start->second)->Kind,
             };
             sink.Estimate = {};
         }
@@ -2253,6 +2255,7 @@ private:
                     .DictionaryColumns = dictionaryColumns,
                     .Probes = std::vector<NScheduler::TScanProbeSpec>(probes),
                     .EventTimeColumn = eventTime,
+                    .MaxDedupKeys = Settings_.Stream.MaxDedupKeys,
                 },
             });
             result.Producers.push_back(&node);

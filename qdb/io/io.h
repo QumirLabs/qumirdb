@@ -107,8 +107,9 @@ struct ISource {
     // Event time (Watermarks-plan), before the first read: the source reports Watermark() of
     // `column` and checks its rows by the lateness of its table (TLateness): a late row fails the
     // query or is dropped and counted; with the dedup of its table (TDedup) a repeated key is dropped
-    // and counted too. Only stream scans are asked, so a source that cannot is a bug.
-    virtual void TrackEventTime(const std::string& column)
+    // and counted too, and more than `maxDedupKeys` keys kept fail the query. Only stream scans are
+    // asked, so a source that cannot is a bug.
+    virtual void TrackEventTime(const std::string& column, uint64_t maxDedupKeys)
     {
         throw std::logic_error("the source cannot track the event time of column " + column);
     }

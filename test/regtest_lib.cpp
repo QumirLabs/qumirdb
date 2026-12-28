@@ -176,6 +176,23 @@ void Fields(const TObject& object, std::initializer_list<llvm::StringRef> allowe
     }
 }
 
+// The engine settings of a case, `section:key=value` as on the command line; checked at once.
+std::vector<std::string> SettingsOption(const TObject& object) {
+    std::vector<std::string> settings;
+    const auto* value = object.get("settings");
+    if (!value) {
+        return settings;
+    }
+    NUtils::TConfig config(EngineConfigSchema());
+    for (const auto& item : Array(*value)) {
+        settings.push_back(String(item));
+        if (auto applied = config.Override(settings.back()); !applied) {
+            throw std::runtime_error(applied.error());
+        }
+    }
+    return settings;
+}
+
 void Version(const TObject& object) {
     if (Required(object, "version").getAsInteger() != 1) {
         throw std::runtime_error("expected version 1");
@@ -951,11 +968,21 @@ std::vector<TQueryCase> CollectCases(const fs::path& root, const fs::path& golde
             std::set<fs::path> queries;
             for (const auto& [name, value] : Object(Required(object, "cases"))) {
                 const auto& definition = Object(value);
-                Fields(definition, {"tables", "order", "execute", "variants", "expect_error"});
+                Fields(definition, {"tables", "order", "execute", "variants", "expect_error", "settings"});
                 const auto execute = ExecuteOption(definition, suiteExecute, "case '" + name.str() + "'");
                 const bool expectError = BoolOption(definition, "expect_error", suiteExpectError);
+                const auto settings = SettingsOption(definition);
                 const auto* caseVariants = definition.get("variants");
                 const auto executed = caseVariants ? NativeVariants(*caseVariants) : variants;
+                // The browser runner would run the case without them, against goldens made with them.
+                const auto& listed = caseVariants ? *caseVariants : Required(object, "variants");
+                if (!settings.empty() && std::ranges::any_of(Array(listed), [](const TValue& item) {
+                        return String(item) == "js";
+                    }))
+                {
+                    throw std::runtime_error("case '" + name.str() + "' has settings, which the browser runner does "
+                        "not apply: its variants must not list js");
+                }
                 const auto sql = File(dir, TValue(name.str()));
                 if (sql.extension() != ".sql" || sql.parent_path() != dir) {
                     throw std::runtime_error("suite SQL cases must be .sql files in the manifest directory");
@@ -975,13 +1002,13 @@ std::vector<TQueryCase> CollectCases(const fs::path& root, const fs::path& golde
                 const auto errorGolden = fs::path(goldenRoot / relativeSql).replace_extension(".error");
                 if (bindings.empty() || !execute.Run) {
                     result.push_back({base, sql, planGolden, golden, errorGolden,
-                        suite, bindings, "plan", order == "ordered", execute.Run, tol, expectError});
+                        suite, bindings, "plan", order == "ordered", execute.Run, tol, expectError, "llvm", settings});
                     continue;
                 }
                 for (const auto& variant : executed) {
                     for (const auto& backend : execute.Backends) {
                         result.push_back({base, sql, planGolden, golden, errorGolden,
-                            suite, bindings, variant, order == "ordered", true, tol, expectError, backend});
+                            suite, bindings, variant, order == "ordered", true, tol, expectError, backend, settings});
                     }
                 }
             }
@@ -1398,7 +1425,7 @@ TCaseResult CheckCase(const TQueryCase& test, bool canonize, const TRegTestOptio
         point = now;
         return elapsed;
     };
-    // The variant sets the scheduler; the keys of the run override it.
+    // The variant sets the scheduler; the keys of the case, then of the run override it.
     TEngineSettings engine;
     auto& variant = engine.Scheduler;
     variant.Scheduler.Mode = test.Variant == "single"
@@ -1408,6 +1435,13 @@ TCaseResult CheckCase(const TQueryCase& test, bool canonize, const TRegTestOptio
     variant.ScanSplit.MaxScanTasks = test.Variant == "single" ? 1 : 4;
     variant.Kernel.Backend = *ParseKernelBackend(test.Backend);
     engine.Optimizer.MaxNesting = TestMaxNesting;
+    NUtils::TConfig caseConfig(EngineConfigSchema());
+    for (const auto& setting : test.Settings) {
+        if (auto applied = caseConfig.Override(setting); !applied) {
+            throw std::logic_error(applied.error());
+        }
+    }
+    ApplyEngineConfig(caseConfig, engine);
     ApplyEngineConfig(options.Engine, engine);
     // The query's type factory: its plan, kernels and result schema are its types.
     const auto types = NKernel::MakeQueryTypes(*TestModuleBase());

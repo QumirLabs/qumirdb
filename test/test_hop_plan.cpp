@@ -513,7 +513,8 @@ TEST(StreamPlan, OuterOrResidualJoinTakesTheRowTable) {
 }
 
 // An aggregate over HOP over a stream ends in the windowed sink, with no partial phase and tables
-// that start small whatever the estimates, and the scan reports the event time of HOP's column.
+// that start small whatever the estimates, and the scan reports the event time of HOP's column. Both
+// take their caps of stream state from the settings.
 TEST(StreamPlan, WindowedAggregateTakesTheEventTime) {
     NQdb::TNdvMockSource s({"ts", "k"}, {}, 100000000, {100000000, 100000000});
     s.Stream = true;
@@ -530,6 +531,7 @@ TEST(StreamPlan, WindowedAggregateTakesTheEventTime) {
         ASSERT_FALSE(scans.empty()) << sql;
         for (const auto& scan : scans) {
             EXPECT_EQ(scan.EventTimeColumn, std::optional<std::string>("ts")) << sql;
+            EXPECT_EQ(scan.MaxDedupKeys, NScheduler::TStreamSettings{}.MaxDedupKeys) << sql;
         }
         size_t sinks = 0;
         for (const auto& node : LoweredNodes<NScheduler::TPipelineNode>(plan, NScheduler::EJoinTableKind::Row)) {
@@ -539,6 +541,8 @@ TEST(StreamPlan, WindowedAggregateTakesTheEventTime) {
                 EXPECT_EQ(sink->Window->Width, 8) << sql;
                 EXPECT_FALSE(sink->Partial) << sql;
                 EXPECT_EQ(sink->Table.InitialCapacity, 8) << sql;
+                EXPECT_EQ(sink->Window->MaxGroups, static_cast<int64_t>(NScheduler::TStreamSettings{}.MaxWindowGroups))
+                    << sql;
             }
         }
         EXPECT_GT(sinks, 0u) << sql;

@@ -127,6 +127,8 @@ TEST(EngineSettings, OverridesReachTheirFields) {
              "aggregate:cascade_global=true",
              "aggregate:partial=false",
              "aggregate:table=row",
+             "stream:max_window_groups=5",
+             "stream:max_dedup_keys=6",
              "instrumentation:operators=true",
              "instrumentation:actor_handlers=true",
              "late_materialization:enabled=false",
@@ -165,6 +167,8 @@ TEST(EngineSettings, OverridesReachTheirFields) {
     EXPECT_EQ(settings.Scheduler.Aggregate.CascadeGlobal, NScheduler::EGlobalCascadeMode::On);
     EXPECT_FALSE(settings.Scheduler.Aggregate.EnablePartial);
     EXPECT_EQ(settings.Scheduler.Aggregate.Table, NScheduler::EAggregateTableKind::Row);
+    EXPECT_EQ(settings.Scheduler.Stream.MaxWindowGroups, 5u);
+    EXPECT_EQ(settings.Scheduler.Stream.MaxDedupKeys, 6u);
     EXPECT_TRUE(settings.Scheduler.Instrumentation.Operators);
     EXPECT_EQ(settings.Scheduler.Instrumentation.Output, &std::cerr);
     EXPECT_TRUE(settings.ActorHandlerTimes);

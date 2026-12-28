@@ -1,0 +1,5 @@
+project (window_start, k, n)
+└─ filter (>= count_0 5)
+   └─ aggregate keys=[$window_start, stalled.k] aggs=[count_0=count]
+      └─ hop
+         └─ source stalled AS stalled

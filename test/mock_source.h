@@ -66,8 +66,8 @@ struct TMockReader final : ISource {
         return Table.NextFiltered(rowSet, filter);
     }
 
-    void TrackEventTime(const std::string& column) override {
-        Table.TrackEventTime(column);
+    void TrackEventTime(const std::string& column, uint64_t maxDedupKeys) override {
+        Table.TrackEventTime(column, maxDedupKeys);
     }
 
     uint64_t Watermark() const override {
@@ -178,7 +178,7 @@ struct TMockSource : ISource, ITable {
         return NextFilteredBatch(*this, rowSet, filter);
     }
 
-    void TrackEventTime(const std::string& column) override {
+    void TrackEventTime(const std::string& column, uint64_t /*maxDedupKeys*/) override {
         const auto found = std::ranges::find(Names, column);
         if (found == Names.end()) {
             throw std::logic_error("mock source: no column " + column);

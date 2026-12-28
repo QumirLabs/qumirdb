@@ -60,6 +60,8 @@ struct TQueryCase {
     bool ExpectError = false;
     // The kernel backend the case runs with: "llvm" or "vm".
     std::string Backend = "llvm";
+    // Engine settings of the case, `section:key=value`, over its variant's and under the run's.
+    std::vector<std::string> Settings;
 
     // The variant, with the backend unless it is the default one.
     std::string Label() const {

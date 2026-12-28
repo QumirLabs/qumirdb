@@ -54,10 +54,12 @@ std::expected<std::optional<TDedup>, std::string> DedupOf(const NUtils::TConfig&
     };
 }
 
-TPartitionWatermark::TPartitionWatermark(TLateness lateness, bool isSigned, uint64_t dedupTtl)
+TPartitionWatermark::TPartitionWatermark(TLateness lateness, bool isSigned, uint64_t dedupTtl,
+    uint64_t maxDedupKeys)
     : Lateness_(lateness)
     , Signed_(isSigned)
     , DedupTtl_(dedupTtl)
+    , MaxDedupKeys_(maxDedupKeys)
 {}
 
 uint64_t TPartitionWatermark::FloorKey() const
@@ -127,6 +129,12 @@ std::string TPartitionWatermark::Rule() const
     }
     return std::format(", the latest time of the earlier batches of the partition less the lateness {}; "
         "late = fail fails the query on a late row", Lateness_.Bound);
+}
+
+std::string TPartitionWatermark::KeysRule(const TTooManyKeys& keys, std::string_view watermark) const
+{
+    return std::format("{} dedup keys exceed stream:max_dedup_keys ({}) at W_p={}, dedup_ttl {}; event time "
+        "stalls or the keys within dedup_ttl are too many", keys.Keys, MaxDedupKeys_, watermark, DedupTtl_);
 }
 
 } // namespace NQdb

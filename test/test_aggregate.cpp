@@ -3104,10 +3104,11 @@ protected:
     }
 
     static std::vector<int64_t> Words(const NTest::TAggregateKernel& kernel, int64_t width = 8,
-        const TAggregateTablePlan& table = {}, ELateRows late = ELateRows::Fail)
+        const TAggregateTablePlan& table = {}, ELateRows late = ELateRows::Fail,
+        int64_t maxGroups = std::numeric_limits<int64_t>::max())
     {
         return NTest::AggregateWords(kernel, table, NScheduler::FallbackPipelineWindowRows,
-            TAggregateWindow{.Column = 1, .Width = width, .Late = late});
+            TAggregateWindow{.Column = 1, .Width = width, .Late = late, .MaxGroups = maxGroups});
     }
 };
 
@@ -3233,6 +3234,57 @@ TEST_P(WindowedAggregateKernelTask, DropsAndCountsTheLateWindowRows) {
     EXPECT_EQ(run.LateWindowRows(), 4u);
     EXPECT_EQ(WindowsOf(run.Finish()), (TWindows{{10, {{1, 2}, {2, 4}}}, {20, {{1, 8}}}}));
     EXPECT_EQ(run.LateWindowRows(), 4u);
+}
+
+// The groups of the open windows add up from the sizes of their tables, in each table layout, and a
+// window that closes gives its groups back. Past stream:max_window_groups, checked once a batch, the
+// query fails with a query error that names the count, the limit and the bound; at the limit it goes on.
+TEST_P(WindowedAggregateKernelTask, FailsPastTheGroupsOfItsOpenWindows) {
+    const auto kernel = Compile();
+    for (const auto& table : {
+             TAggregateTablePlan{},
+             TAggregateTablePlan{.Layout = EAggregateTableLayout::Row, .InitialGroups = 4},
+             TAggregateTablePlan{.RowSwitchGroups = 4, .RowExpectedGroups = 64}})
+    {
+        NTest::TStageKernelRun run(kernel.Slot, Words(kernel, 8, table, ELateRows::Fail, 41));
+        std::vector<TWindowedRow> rows;
+        for (int64_t key = 0; key < 40; ++key) {
+            rows.push_back({0, key, 1});
+        }
+        rows.push_back({10, 1, 1});
+        TWindowedBatch first(rows);
+        run.Add(first.RowSet());
+        run.PushWatermark(10);
+        run.Run();
+        EXPECT_EQ(WindowsOf(run.TakeOutputs()).size(), 1u);
+        // 41 groups again: 2 of window 10 and 39 of window 20.
+        rows = {{10, 2, 1}};
+        for (int64_t key = 0; key < 39; ++key) {
+            rows.push_back({20, key, 1});
+        }
+        TWindowedBatch second(rows);
+        run.Add(second.RowSet());
+        TWindowedBatch third({{20, 39, 1}});
+        try {
+            run.Add(third.RowSet());
+            FAIL() << "the aggregate took a 42nd group";
+        } catch (const NQumir::TError& e) {
+            EXPECT_NE(std::string(e.what()).find("windowed aggregate: 42 open groups exceed stream:max_window_groups "
+                "(41) at window bound W'=10; event time stalls, the windows are too wide, or one batch spans too "
+                "many windows"), std::string::npos)
+                << e.what();
+        }
+    }
+    // Before any watermark every window a batch touches is open, and no bound has come yet.
+    NTest::TStageKernelRun run(kernel.Slot, Words(kernel, 8, {}, ELateRows::Fail, 1));
+    TWindowedBatch batch({{0, 1, 1}, {10, 1, 1}});
+    try {
+        run.Add(batch.RowSet());
+        FAIL() << "the aggregate took a second group";
+    } catch (const NQumir::TError& e) {
+        EXPECT_NE(std::string(e.what()).find("2 open groups exceed stream:max_window_groups (1) before the first "
+            "window bound;"), std::string::npos) << e.what();
+    }
 }
 
 // Without a bound every window stays open, and the end of the input emits them in start

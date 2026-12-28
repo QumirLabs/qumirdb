@@ -366,6 +366,27 @@ TEST(RegSuiteInfrastructure, RejectsInvalidToleranceOptions) {
     }
 }
 
+// A case's engine settings are checked when the manifest is read, as the command line's are; the
+// browser runner does not apply them, so such a case cannot list js.
+TEST(RegSuiteInfrastructure, CaseSettingsAreCheckedWhenTheManifestIsRead) {
+    TCaseDirectory dir;
+    auto withSettings = [&](const std::string& settings) {
+        auto manifest = std::string(TCaseDirectory::Manifest);
+        const std::string order = R"("order":"ordered")";
+        manifest.replace(manifest.find(order), order.size(), order + R"(,"settings":)" + settings);
+        dir.Write("suite.json", manifest);
+    };
+    withSettings(R"(["stream:max_dedup_keys=5","scan:max_tasks=2"])");
+    const auto tests = dir.Collect();
+    ASSERT_EQ(tests.size(), 1);
+    EXPECT_EQ(tests[0].Settings, (std::vector<std::string>{"stream:max_dedup_keys=5", "scan:max_tasks=2"}));
+    for (const std::string settings : {R"(["stream:max_keys=5"])", R"(["stream:max_dedup_keys=0"])", R"("a")",
+             R"(["stream:max_dedup_keys=5"],"variants":["single","js"])"}) {
+        withSettings(settings);
+        EXPECT_THROW(dir.Collect(), std::runtime_error) << settings;
+    }
+}
+
 TEST(RegSuiteInfrastructure, GoldenCheckingUsesSuiteTolerance) {
     TCaseDirectory dir;
     dir.Write("table.json", R"({"version":1,"schema":"<struct (v f64)>","rows":[[1],[2]]})");
