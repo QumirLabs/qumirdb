@@ -136,7 +136,8 @@ std::unique_ptr<ISource> MakeSource(
     std::string_view schema,
     std::vector<std::shared_ptr<TKafkaInbox>> partitions,
     std::optional<std::unordered_set<std::string>> restrictedColumns = std::nullopt,
-    TLateness lateness = {})
+    TLateness lateness = {},
+    const std::optional<TDedup>& dedup = std::nullopt)
 {
     const auto& fields = NQumir::NAst::TMaybeType<NQumir::NAst::TStructType>(
         ParseTypeText(TestTypes(), schema)).Cast()->Fields;
@@ -156,7 +157,7 @@ std::unique_ptr<ISource> MakeSource(
         [partitions](int32_t partition, TSourceWake) {
             return partitions.at(static_cast<size_t>(partition));
         },
-        lateness);
+        lateness, dedup);
     source->BindWake([] {});
     return source;
 }
@@ -294,6 +295,10 @@ TEST(KafkaTable, RefusesBadEventTimeKeys) {
         {"idle_timeout = -1", "invalid value '-1' for 'idle_timeout'"},
         {"end = latest\nidle_timeout = 100",
             "'idle_timeout' with 'end = latest' in [kafka]: a read that ends at its end offset is never idle"},
+        {"dedup_ttl = 5", "'dedup_ttl' without 'dedup_key' in [kafka]: set both or neither"},
+        {"dedup_key = name\ndedup_ttl = 5", "'dedup_key = name' in [kafka]: the schema has no such column"},
+        {"dedup_key = amount\ndedup_ttl = 5",
+            "'dedup_key = amount' in [kafka]: the column is f64, not an integer, a DATE or a TIMESTAMP"},
     };
     for (const auto& [line, expected] : cases) {
         const auto error = LoadError(std::format("{}{}\n", EventsFile, line));
@@ -639,14 +644,86 @@ TEST(KafkaSource, DropsTheRowsBelowTheWatermarkOfTheirBatch) {
     ASSERT_NE(rows.Selection, nullptr);
     EXPECT_EQ(std::vector<uint8_t>(rows.Selection, rows.Selection + 4), (std::vector<uint8_t>{0, 1, 1, 1}));
     EXPECT_EQ(source->Watermark(), 7u);
-    EXPECT_EQ(source->LateRows(), 1u);
+    EXPECT_EQ(source->DroppedRows().Late, 1u);
     Release(&rows);
 
     inbox->Push({{.Offset = 3, .Value = Pack({{6, 7, 1.0, 20000}, {1, 7, 1.0, 20000}})}});
     ASSERT_TRUE(source->Next(rows));
     EXPECT_EQ(rows.RowCount, 0);
     EXPECT_EQ(source->Watermark(), 7u);
-    EXPECT_EQ(source->LateRows(), 3u);
+    EXPECT_EQ(source->DroppedRows().Late, 3u);
+}
+
+// With a dedup TTL of 5 a row whose key the partition kept is dropped and counted; the first row of a
+// key in a batch is kept. A late row is dropped as late and keeps no key. Before a batch the keys kept
+// below W - 5 are evicted, so a key comes back; within a batch none is. A batch of repeats only comes
+// back empty. The key, an i32, is decoded apart, as the scan reads only the time.
+TEST(KafkaSource, DropsTheRepeatsOfAKeyWithinTheTtl) {
+    auto inbox = MakeInbox();
+    auto source = MakeSource(EventsSchema, {inbox}, std::unordered_set<std::string>{"ts"},
+        TLateness{.Bound = 2, .Late = ELateRows::Drop}, TDedup{.Key = "user", .Ttl = 5});
+    source->TrackEventTime("ts");
+    auto selected = [](const TRowSet& rows) {
+        return std::vector<uint8_t>(rows.Selection, rows.Selection + rows.RowCount);
+    };
+    inbox->Push({{.Offset = 0, .Value = Pack({{1, 7, 1.0, 20000}, {2, 8, 1.0, 20000}, {3, 7, 1.0, 20000}})}});
+    TRowSet rows;
+    ASSERT_TRUE(source->Next(rows));
+    ASSERT_EQ(rows.ColumnCount, 1);
+    ASSERT_NE(rows.Selection, nullptr);
+    EXPECT_EQ(selected(rows), (std::vector<uint8_t>{1, 1, 0}));
+    Release(&rows);
+
+    // 0 is late, not a duplicate, and keeps no key; 7 is within 5 of 8 kept at 2, 8 past it.
+    inbox->Push({{.Offset = 1, .Value = Pack({{0, 9, 1.0, 20000}, {4, 9, 1.0, 20000}, {7, 8, 1.0, 20000},
+        {8, 8, 1.0, 20000}})}});
+    ASSERT_TRUE(source->Next(rows));
+    ASSERT_NE(rows.Selection, nullptr);
+    EXPECT_EQ(selected(rows), (std::vector<uint8_t>{0, 1, 0, 1}));
+    EXPECT_EQ(source->DroppedRows().Late, 1u);
+    EXPECT_EQ(source->DroppedRows().Duplicate, 2u);
+    Release(&rows);
+
+    // 6 is exactly 5 after 7 kept at 1; 10 is past 9 kept at 4.
+    inbox->Push({{.Offset = 2, .Value = Pack({{6, 7, 1.0, 20000}, {10, 9, 1.0, 20000}})}});
+    ASSERT_TRUE(source->Next(rows));
+    ASSERT_NE(rows.Selection, nullptr);
+    EXPECT_EQ(selected(rows), (std::vector<uint8_t>{0, 1}));
+    Release(&rows);
+
+    // 8 is within 5 of its latest kept time, 8, not of the first, 2.
+    inbox->Push({{.Offset = 3, .Value = Pack({{12, 8, 1.0, 20000}})}});
+    ASSERT_TRUE(source->Next(rows));
+    EXPECT_EQ(rows.RowCount, 0);
+    EXPECT_EQ(source->DroppedRows().Late, 1u);
+    EXPECT_EQ(source->DroppedRows().Duplicate, 4u);
+    EXPECT_EQ(source->Watermark(), 10u);
+}
+
+// The TTL is in event time: where the batches break does not change which repeats are kept.
+TEST(KafkaSource, KeepsARepeatPastTheTtlInAnyBatches) {
+    const std::vector<std::vector<int64_t>> batchings[] = {{{0}, {300}, {600}, {900}}, {{0, 300, 600, 900}}};
+    for (const auto& batches : batchings) {
+        auto inbox = MakeInbox();
+        auto source = MakeSource(EventsSchema, {inbox}, std::unordered_set<std::string>{"ts"}, TLateness{},
+            TDedup{.Key = "user", .Ttl = 10});
+        source->TrackEventTime("ts");
+        size_t kept = 0;
+        for (size_t i = 0; i < batches.size(); ++i) {
+            std::string value;
+            for (const auto time : batches[i]) {
+                value += Pack({{time, 7, 1.0, 20000}});
+            }
+            inbox->Push({{.Offset = static_cast<int64_t>(i), .Value = std::move(value)}});
+            TRowSet rows;
+            ASSERT_TRUE(source->Next(rows));
+            EXPECT_EQ(rows.Selection, nullptr);
+            kept += rows.RowCount;
+            Release(&rows);
+        }
+        EXPECT_EQ(kept, 4u);
+        EXPECT_EQ(source->DroppedRows().Duplicate, 0u);
+    }
 }
 
 // Event time is checked within a partition: a lane of two partitions, or a time column that is
@@ -857,8 +934,9 @@ public:
         return {query, std::move(answer)};
     }
 
-    // The answer to `sql`, CSV with a header; its graph is destroyed on return.
-    std::expected<std::string, NQumir::TError> Run(const std::string& sql) {
+    // The answer to `sql`, CSV with a header, and its timing in a non-null `timing`; its graph is
+    // destroyed on return.
+    std::expected<std::string, NQumir::TError> Run(const std::string& sql, TQueryTiming* timing = nullptr) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         for (;;) {
             auto [query, answer] = Send(sql);
@@ -871,6 +949,9 @@ public:
                 continue;
             }
             AwaitGraphs();
+            if (timing && response.Timing) {
+                *timing = *response.Timing;
+            }
             return std::move(response.Response);
         }
     }
@@ -1379,6 +1460,21 @@ TEST_F(KafkaQuery, HopWindowsCloseWhileTailing) {
     ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
     EXPECT_TRUE(NoMoreRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
     ASSERT_NO_FATAL_FAILURE(CancelTailing(Node, sent));
+}
+
+// With `dedup_key = kind` each partition keeps the first row of each kind within the TTL, longer than
+// its times: partition 0 keeps times 0 to 4 of 0 to 9, partition 1 times 10 to 14 of 10 to 15. A kind
+// of the other partition is kept. The answer counts the 6 repeats.
+TEST_F(KafkaQuery, DropsTheRepeatsOfAKeyInEachPartition) {
+    Node.AddKafkaTable("repeats", Kafka.Brokers(), "events", "end = latest\ndedup_key = kind\ndedup_ttl = 100");
+    TQueryTiming timing;
+    const auto answer = Node.Run(
+        "SELECT kind, count(*), min(ts), max(ts) FROM HOP(repeats, ts, 100, 100) GROUP BY window_start, kind",
+        &timing);
+    ASSERT_TRUE(answer) << answer.error().what();
+    EXPECT_EQ(SortedRows(*answer), Sorted({"0,2,0,10", "1,2,1,11", "2,2,2,12", "3,2,3,13", "4,2,4,14"}));
+    EXPECT_EQ(timing.Dropped.Duplicate, 6u);
+    EXPECT_EQ(timing.Dropped.Late, 0u);
 }
 
 // The scan of HOP's time checks that it never decreases within a partition (#1254).

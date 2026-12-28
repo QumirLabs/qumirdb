@@ -1,0 +1,4 @@
+project (part, k, n, first_ts, last_ts)
+└─ aggregate keys=[$window_start, past_ttl.part, past_ttl.k] aggs=[count_0=count, min_0=min, max_0=max]
+   └─ hop
+      └─ source past_ttl AS past_ttl

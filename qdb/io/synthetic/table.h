@@ -40,6 +40,7 @@ public:
     std::unique_ptr<IRowLookupSource> MakeLookupSource() const override;
     bool IsStream() const override;
     TLateness Lateness() const override;
+    std::optional<TDedup> Dedup() const override;
     std::vector<NScheduler::TScanRowGroup> PruneRowGroups(
         NQumir::NAst::TTypeFactory& types,
         const NQumir::NAst::TExprPtr& predicate,

@@ -454,25 +454,29 @@ struct TComputeActor : public IBehaviorActor {
             SendError(ctx, "dropped finish for unknown task " + std::to_string(finish.DstTaskId));
             return;
         }
-        LateGot += finish.Late;
+        DroppedGot += finish.Dropped;
         auto& [state, node] = it->second;
         state->Finish();
         Scheduler->Schedule(node);
     }
 
-    // The late rows of its scans, the late window rows of its windowed aggregates, and those of the
-    // finishes it got, that no finish of its own has carried yet. A sink finishes after the tasks and
-    // remote sources it reads, so the last one carries the rest.
-    TLateCounts TakeLate() {
-        TLateCounts total = LateGot;
+    // The late and the duplicate rows of its scans, the late window rows of its windowed aggregates,
+    // and those of the finishes it got, that no finish of its own has carried yet. A sink finishes
+    // after the tasks and remote sources it reads, so the last one carries the rest.
+    TDroppedRows TakeDropped() {
+        TDroppedRows total = DroppedGot;
         for (const auto& scan : Scans) {
-            total.Rows += scan.Task->LateRows();
+            total += scan.Task->DroppedRows();
         }
         for (const auto* aggregate : WindowedAggregates) {
-            total.WindowRows += aggregate->LateWindowRows();
+            total.LateWindow += aggregate->LateWindowRows();
         }
-        const auto sent = std::exchange(LateSent, total);
-        return {.Rows = total.Rows - sent.Rows, .WindowRows = total.WindowRows - sent.WindowRows};
+        const auto sent = std::exchange(DroppedSent, total);
+        return {
+            .Late = total.Late - sent.Late,
+            .LateWindow = total.LateWindow - sent.LateWindow,
+            .Duplicate = total.Duplicate - sent.Duplicate,
+        };
     }
 
     void OnFilterPartial(TFilterPartial&& message, TActorContext::TPtr& ctx) {
@@ -542,8 +546,8 @@ struct TComputeActor : public IBehaviorActor {
             sinkTask.BindCode(std::move(code), state, [this, node] {
                 SchedulerChannel->Notify(node);
             });
-            state->TakeLate = [this] {
-                return TakeLate();
+            state->TakeDropped = [this] {
+                return TakeDropped();
             };
             SinkStates.emplace(endpoint.Id, std::tuple{std::move(state), node});
         } else {
@@ -552,8 +556,8 @@ struct TComputeActor : public IBehaviorActor {
             auto [code, state] = NScheduler::MakeRemoteSink(endpoint.Id, endpoint.PeerActor,
                 endpoint.PeerTaskId, layouts, *ActorChannel, Limits, endpoint.PeerActor != QueryActorId);
             sinkTask.BindCode(std::move(code), state);
-            state->TakeLate = [this] {
-                return TakeLate();
+            state->TakeDropped = [this] {
+                return TakeDropped();
             };
             SinkStates.emplace(endpoint.Id, std::tuple{std::move(state), node});
         }
@@ -604,9 +608,9 @@ struct TComputeActor : public IBehaviorActor {
     std::vector<TFinish> EarlyFinishes;
     std::vector<TFilterPartial> EarlyFilterPartials;
     bool Failed = false;
-    // See TakeLate.
-    TLateCounts LateGot;
-    TLateCounts LateSent;
+    // See TakeDropped.
+    TDroppedRows DroppedGot;
+    TDroppedRows DroppedSent;
     std::optional<NNet::NActors::TEvent> StatusEvent;
     // Sent since the last answer of a query actor on another node.
     size_t UnansweredStatuses = 0;

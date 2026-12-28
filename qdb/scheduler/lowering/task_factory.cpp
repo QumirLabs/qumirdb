@@ -28,8 +28,8 @@ std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode(bool watermark)
                 .Time = source.Watermark(),
             };
         };
-        code->LateRows = [](void* state) {
-            return static_cast<TSchedulerSourceState*>(state)->Source->LateRows();
+        code->DroppedRows = [](void* state) {
+            return static_cast<TSchedulerSourceState*>(state)->Source->DroppedRows();
         };
     }
     return code;

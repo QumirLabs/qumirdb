@@ -472,8 +472,8 @@ std::optional<TWatermark> TSourceTask::TakeWatermark() {
     return watermark;
 }
 
-uint64_t TSourceTask::LateRows() const {
-    return Code_->LateRows ? Code_->LateRows(State_.get()) : 0;
+TDroppedRows TSourceTask::DroppedRows() const {
+    return Code_->DroppedRows ? Code_->DroppedRows(State_.get()) : TDroppedRows{};
 }
 
 bool TSourceTask::PushWatermark() {

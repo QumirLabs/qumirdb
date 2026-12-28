@@ -1,0 +1,3 @@
+project (part, k)
+└─ filter (== |repeats.k| 3)
+   └─ source repeats AS repeats row-groups (== |repeats.k| 3)

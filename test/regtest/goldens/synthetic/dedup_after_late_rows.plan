@@ -1,0 +1,4 @@
+project (part, k, n, first_ts, last_ts)
+└─ aggregate keys=[$window_start, late_repeats.part, late_repeats.k] aggs=[count_0=count, min_0=min, max_0=max]
+   └─ hop
+      └─ source late_repeats AS late_repeats

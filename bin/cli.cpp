@@ -253,13 +253,16 @@ int ExecutePlan(
     }
     std::cerr << "Returned " << counting.Rows() << " rows in "
               << std::chrono::duration<double>(elapsed).count() << " seconds\n";
-    // A query without a late row says nothing of them: a Parquet one has none.
-    const auto late = NQdb::NScheduler::LateRows(lowered);
-    if (late.Rows > 0) {
-        std::cerr << "Dropped " << late.Rows << " late rows\n";
+    // A query without a dropped row says nothing of them: a Parquet one has none.
+    const auto dropped = NQdb::NScheduler::DroppedRows(lowered);
+    if (dropped.Late > 0) {
+        std::cerr << "Dropped " << dropped.Late << " late rows\n";
     }
-    if (late.WindowRows > 0) {
-        std::cerr << "Dropped " << late.WindowRows << " late window rows at the windowed aggregate\n";
+    if (dropped.LateWindow > 0) {
+        std::cerr << "Dropped " << dropped.LateWindow << " late window rows at the windowed aggregate\n";
+    }
+    if (dropped.Duplicate > 0) {
+        std::cerr << "Dropped " << dropped.Duplicate << " duplicate rows\n";
     }
     return 0;
 }

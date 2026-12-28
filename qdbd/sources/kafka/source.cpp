@@ -35,34 +35,34 @@ void DestroyBatch(TRowSet* rowSet) {
 using TLateRow = TPartitionWatermark::TLateRow;
 
 template <typename T, typename TErrorOf>
-bool CheckTimes(TPartitionWatermark& watermark, const uint8_t* times, size_t rows,
+bool CheckTimes(TPartitionWatermark& watermark, const uint8_t* times, TDedupKeys keys, size_t rows,
     std::unique_ptr<uint8_t[]>& selection, const TErrorOf& error)
 {
     return watermark.Check(rows, [times](size_t row) {
         T time;
         std::memcpy(&time, times + row * sizeof(T), sizeof(T));
         return TimeKey(time);
-    }, selection, error);
+    }, keys, selection, error);
 }
 
 template <typename TErrorOf>
-bool CheckTimes(const TValueType& type, TPartitionWatermark& watermark, const uint8_t* times, size_t rows,
-    std::unique_ptr<uint8_t[]>& selection, const TErrorOf& error)
+bool CheckTimes(const TValueType& type, TPartitionWatermark& watermark, const uint8_t* times, TDedupKeys keys,
+    size_t rows, std::unique_ptr<uint8_t[]>& selection, const TErrorOf& error)
 {
     const bool isUnsigned = type.Kind == EValueKind::Unsigned;
     switch (type.Width) {
         case 1:
-            return isUnsigned ? CheckTimes<uint8_t>(watermark, times, rows, selection, error)
-                : CheckTimes<int8_t>(watermark, times, rows, selection, error);
+            return isUnsigned ? CheckTimes<uint8_t>(watermark, times, keys, rows, selection, error)
+                : CheckTimes<int8_t>(watermark, times, keys, rows, selection, error);
         case 2:
-            return isUnsigned ? CheckTimes<uint16_t>(watermark, times, rows, selection, error)
-                : CheckTimes<int16_t>(watermark, times, rows, selection, error);
+            return isUnsigned ? CheckTimes<uint16_t>(watermark, times, keys, rows, selection, error)
+                : CheckTimes<int16_t>(watermark, times, keys, rows, selection, error);
         case 4:
-            return isUnsigned ? CheckTimes<uint32_t>(watermark, times, rows, selection, error)
-                : CheckTimes<int32_t>(watermark, times, rows, selection, error);
+            return isUnsigned ? CheckTimes<uint32_t>(watermark, times, keys, rows, selection, error)
+                : CheckTimes<int32_t>(watermark, times, keys, rows, selection, error);
         case 8:
-            return isUnsigned ? CheckTimes<uint64_t>(watermark, times, rows, selection, error)
-                : CheckTimes<int64_t>(watermark, times, rows, selection, error);
+            return isUnsigned ? CheckTimes<uint64_t>(watermark, times, keys, rows, selection, error)
+                : CheckTimes<int64_t>(watermark, times, keys, rows, selection, error);
         default:
             throw std::logic_error(std::format("Kafka scan: an event time of {} bytes", type.Width));
     }
@@ -107,17 +107,22 @@ TKafkaSource::TKafkaSource(
     std::shared_ptr<const TRawCodec> codec,
     std::optional<std::vector<int32_t>> partitions,
     TKafkaAttach attach,
-    TLateness lateness)
+    TLateness lateness,
+    const std::optional<TDedup>& dedup)
     : Path_(std::move(path))
     , Topic_(std::move(topic))
     , Codec_(std::move(codec))
     , Partitions_(std::move(partitions))
     , Attach_(std::move(attach))
     , Lateness_(lateness)
+    , DedupTtl_(dedup ? dedup->Ttl : 0)
 {
     for (const auto& column : columns) {
         if (!restrictedColumns || restrictedColumns->contains(column.Name)) {
             Columns_.push_back(column);
+        }
+        if (dedup && column.Name == dedup->Key) {
+            DedupColumn_ = column;
         }
     }
 }
@@ -167,13 +172,13 @@ void TKafkaSource::TrackEventTime(const std::string& column) {
         throw std::logic_error(std::format("{}: event time column {} is {}, not an integer, a DATE or a TIMESTAMP",
             Path_, column, found->Type));
     }
-    EventTime_.emplace(static_cast<size_t>(found - Columns_.begin()), *type, Lateness_);
+    EventTime_.emplace(static_cast<size_t>(found - Columns_.begin()), *type, Lateness_, DedupTtl_);
 }
 
-TKafkaSource::TEventTime::TEventTime(size_t column, TValueType type, TLateness lateness)
+TKafkaSource::TEventTime::TEventTime(size_t column, TValueType type, TLateness lateness, uint64_t dedupTtl)
     : Column(column)
     , Type(type)
-    , Watermark(lateness, type.Kind != EValueKind::Unsigned)
+    , Watermark(lateness, type.Kind != EValueKind::Unsigned, dedupTtl)
 {}
 
 uint64_t TKafkaSource::Watermark() const {
@@ -184,15 +189,15 @@ bool TKafkaSource::Idle() const {
     return Inbox_ && Inbox_->Idle();
 }
 
-uint64_t TKafkaSource::LateRows() const {
-    return EventTime_ ? EventTime_->Watermark.Dropped() : 0;
+TDroppedRows TKafkaSource::DroppedRows() const {
+    return EventTime_ ? EventTime_->Watermark.Dropped() : TDroppedRows{};
 }
 
 bool TKafkaSource::CheckEventTime(const std::vector<std::string>& values, const std::vector<int64_t>& offsets,
-    const uint8_t* times, size_t rows, std::unique_ptr<uint8_t[]>& selection)
+    const uint8_t* times, TDedupKeys keys, size_t rows, std::unique_ptr<uint8_t[]>& selection)
 {
     auto& eventTime = *EventTime_;
-    return CheckTimes(eventTime.Type, eventTime.Watermark, times, rows, selection, [&](const TLateRow& late) {
+    return CheckTimes(eventTime.Type, eventTime.Watermark, times, keys, rows, selection, [&](const TLateRow& late) {
         // The value that holds the row names its offset.
         size_t value = 0;
         size_t end = *Codec_->Rows(values[0]);
@@ -274,10 +279,28 @@ bool TKafkaSource::Read(TRowSet& rowSet, IScanFilter* filter) {
         Codec_->Decode(field, values, data.get());
         batch->Columns[column].Data = reinterpret_cast<char*>(data.get());
     };
-    // Before the filter: the rows it drops are checked too, and their times move W.
+    // Before the filter: the rows it drops are checked too, their times move W and their keys repeat.
     if (EventTime_) {
         decode(EventTime_->Column);
-        if (!CheckEventTime(values, offsets, batch->Values[EventTime_->Column].get(), rows, batch->Selection)) {
+        // The key column, decoded apart when the scan does not read it.
+        std::unique_ptr<uint8_t[]> unread;
+        TDedupKeys keys;
+        if (DedupColumn_) {
+            const auto field = DedupColumn_->Field;
+            const auto read = std::ranges::find(Columns_, field, &TKafkaColumn::Field);
+            if (read != Columns_.end()) {
+                const auto column = static_cast<size_t>(read - Columns_.begin());
+                decode(column);
+                keys.Data = batch->Values[column].get();
+            } else {
+                unread = std::make_unique_for_overwrite<uint8_t[]>(rows * Codec_->Width(field));
+                Codec_->Decode(field, values, unread.get());
+                keys.Data = unread.get();
+            }
+            keys.Width = Codec_->Width(field);
+        }
+        const auto* times = batch->Values[EventTime_->Column].get();
+        if (!CheckEventTime(values, offsets, times, keys, rows, batch->Selection)) {
             rowSet = TRowSet{};
             return true;
         }

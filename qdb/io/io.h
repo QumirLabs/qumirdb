@@ -1,6 +1,7 @@
 #pragma once
 
 #include <qdb/io/io_fwd.h>
+#include <qdb/io/lateness.h>
 #include <qdb/io/physical_row_id.h>
 #include <qdb/io/rowset.h>
 
@@ -105,7 +106,8 @@ struct ISource {
     virtual void BindWake(TSourceWake) {}
     // Event time (Watermarks-plan), before the first read: the source reports Watermark() of
     // `column` and checks its rows by the lateness of its table (TLateness): a late row fails the
-    // query or is dropped and counted. Only stream scans are asked, so a source that cannot is a bug.
+    // query or is dropped and counted; with the dedup of its table (TDedup) a repeated key is dropped
+    // and counted too. Only stream scans are asked, so a source that cannot is a bug.
     virtual void TrackEventTime(const std::string& column)
     {
         throw std::logic_error("the source cannot track the event time of column " + column);
@@ -123,10 +125,10 @@ struct ISource {
     {
         return false;
     }
-    // The late rows it dropped; any thread may read it while the scan runs.
-    virtual uint64_t LateRows() const
+    // The late and the duplicate rows it dropped; any thread may read them while the scan runs.
+    virtual TDroppedRows DroppedRows() const
     {
-        return 0;
+        return {};
     }
     // For a pipeline that reads the batches in its own task: a source that decodes its columns
     // itself hands out IBatchWindows batches and runs `filter` per window; others, as test

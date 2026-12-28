@@ -252,8 +252,8 @@ struct TRemoteSinkState {
     std::span<const TValueLayout> Descriptor;
     TActorNotificationChannel& ActorChannel;
     const TRemoteStreamLimits Limits;
-    // Actor only, set by the compute actor: the late rows its finish carries (TFinish::Late).
-    std::function<TLateCounts()> TakeLate;
+    // Actor only, set by the compute actor: the dropped rows its finish carries (TFinish::Dropped).
+    std::function<TDroppedRows()> TakeDropped;
     // A row set and its bytes, counted once by the worker, or a watermark of 0 bytes.
     struct TQueued {
         TSlot Item{};

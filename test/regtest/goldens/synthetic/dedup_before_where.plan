@@ -1,0 +1,5 @@
+project (window_start, n)
+└─ aggregate keys=[$window_start] aggs=[count_0=count]
+   └─ hop
+      └─ filter (> |one_key.ts| (: 1767225600000000 <named TIMESTAMP [i64]>))
+         └─ source one_key AS one_key row-groups (> |one_key.ts| (: 1767225600000000 <named TIMESTAMP [i64]>))

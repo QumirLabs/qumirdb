@@ -58,8 +58,9 @@ struct TSourceCode {
     // Optional: the event-time watermark of the rows handed out so far, of time 0 for none; an
     // idle mark while the source has no rows for now (ISource::Idle).
     using TGetWatermark = std::function<TWatermark(void*)>;
-    // Optional: the late rows its source dropped (ISource::LateRows); any thread may call it.
-    using TGetLateRows = std::function<uint64_t(void*)>;
+    // Optional: the late and the duplicate rows its source dropped (ISource::DroppedRows); any
+    // thread may call it.
+    using TGetDroppedRows = std::function<TDroppedRows(void*)>;
 
     explicit TSourceCode(TNext next, TNext nextWindowed = nullptr, TBindWake bindWake = {});
 
@@ -69,7 +70,7 @@ struct TSourceCode {
     TNext NextWindowed;
     TBindWake BindWake;
     TGetWatermark Watermark;
-    TGetLateRows LateRows;
+    TGetDroppedRows DroppedRows;
 };
 
 struct TUnaryCode {
@@ -265,8 +266,8 @@ public:
     // For that task too: the source's watermark once it rose above the last one taken or turned
     // idle or back, else none.
     std::optional<TWatermark> TakeWatermark();
-    // TSourceCode::LateRows, 0 without it.
-    uint64_t LateRows() const;
+    // TSourceCode::DroppedRows, none without it.
+    TDroppedRows DroppedRows() const;
 
 private:
     // The next batch of `next` with rows.

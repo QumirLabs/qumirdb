@@ -42,7 +42,7 @@ using TKafkaAttach = std::function<std::shared_ptr<TKafkaInbox>(int32_t partitio
 // Decodes the values of its `partitions` of `topic`, one after another, with `codec` into batches of
 // the `restrictedColumns` of `columns` (nullopt: all of them), in table order. It attaches each
 // partition when it gets to it; a batch holds the values of one partition. An event-time scan treats
-// late rows by `lateness`.
+// late rows by `lateness` and drops the repeated keys of `dedup`.
 class TKafkaSource final : public ISource {
 public:
     TKafkaSource(
@@ -53,7 +53,8 @@ public:
         std::shared_ptr<const TRawCodec> codec,
         std::optional<std::vector<int32_t>> partitions,
         TKafkaAttach attach,
-        TLateness lateness = {});
+        TLateness lateness = {},
+        const std::optional<TDedup>& dedup = std::nullopt);
 
     TSchema Schema(NQumir::NAst::TTypeFactory& types) const override;
     const TStatsPtr Stats() const override;
@@ -70,11 +71,11 @@ public:
     uint64_t Watermark() const override;
     // The partition's read is idle (TKafkaReadMode::IdleTimeout) and the scan has taken all it read.
     bool Idle() const override;
-    uint64_t LateRows() const override;
+    TDroppedRows DroppedRows() const override;
 
 private:
     struct TEventTime {
-        TEventTime(size_t column, TValueType type, TLateness lateness);
+        TEventTime(size_t column, TValueType type, TLateness lateness, uint64_t dedupTtl);
 
         size_t Column = 0;
         TValueType Type;
@@ -83,9 +84,9 @@ private:
 
     bool Read(TRowSet& rowSet, IScanFilter* filter);
     // Checks `times`, the event-time column of `values`: fails the query at the first late row, or
-    // unselects the late rows in `selection`. False when no row is kept.
+    // unselects the late rows in `selection`, and the rows of repeated `keys`. False when no row is kept.
     bool CheckEventTime(const std::vector<std::string>& values, const std::vector<int64_t>& offsets,
-        const uint8_t* times, size_t rows, std::unique_ptr<uint8_t[]>& selection);
+        const uint8_t* times, TDedupKeys keys, size_t rows, std::unique_ptr<uint8_t[]>& selection);
 
     const std::string Path_;
     const std::string Topic_;
@@ -94,6 +95,9 @@ private:
     const std::optional<std::vector<int32_t>> Partitions_;
     const TKafkaAttach Attach_;
     const TLateness Lateness_;
+    // The dedup key column, which the scan may not read, and its TTL; 0 without dedup.
+    std::optional<TKafkaColumn> DedupColumn_;
+    const uint64_t DedupTtl_;
     // The next partition to attach and the inbox of the one it reads.
     size_t NextPartition_ = 0;
     std::shared_ptr<TKafkaInbox> Inbox_;

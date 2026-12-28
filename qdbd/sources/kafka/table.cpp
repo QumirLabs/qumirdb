@@ -1,5 +1,6 @@
 #include "table.h"
 
+#include <qdb/io/row_layouts.h>
 #include <qdb/plan/types/type_text.h>
 #include <qdb/utils/config.h>
 
@@ -34,7 +35,7 @@ const NUtils::TConfigSchema& FileSchema() {
             .Enum("end", {"none", "latest"}, "none",
                 "none: a read takes new messages until the query is cancelled; latest: it stops at the end "
                 "offset when it starts");
-        AddLatenessKeys(result)
+        AddDedupKeys(AddLatenessKeys(result))
             .Int("idle_timeout", 0,
                 "milliseconds without a message after which a partition read up to its end is idle and holds "
                 "the windows of the others no longer; 0: never; only with 'end = none'; with lateness 0 set "
@@ -98,6 +99,23 @@ std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> TKafkaTable::L
     if (!codec) {
         return fail(codec.error());
     }
+    auto dedup = DedupOf(config, "kafka");
+    if (!dedup) {
+        return fail(dedup.error());
+    }
+    if (*dedup) {
+        const auto& key = (*dedup)->Key;
+        const auto field = std::ranges::find(fields, key, &TSchemaField::first);
+        if (field == fields.end()) {
+            return fail(std::format("'dedup_key = {}' in [kafka]: the schema has no such column", key));
+        }
+        // Equal floats can differ in their bits (0 and -0), and NaN equals nothing; the codec took
+        // the other types, all integers.
+        if (ValueTypeOf(field->second)->Kind == EValueKind::Float) {
+            return fail(std::format("'dedup_key = {}' in [kafka]: the column is {}, not an integer, a DATE or a "
+                "TIMESTAMP", key, PrintTypeText(field->second)));
+        }
+    }
     return std::shared_ptr<const TKafkaTable>(new TKafkaTable(
         path,
         config.GetString("kafka", "brokers"),
@@ -106,6 +124,7 @@ std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> TKafkaTable::L
         std::move(*codec),
         mode,
         LatenessOf(config, "kafka"),
+        std::move(*dedup),
         std::move(reader)));
 }
 
@@ -117,6 +136,7 @@ TKafkaTable::TKafkaTable(
     TRawCodec codec,
     TKafkaReadMode mode,
     TLateness lateness,
+    std::optional<TDedup> dedup,
     std::shared_ptr<TKafkaReader> reader)
     : Path_(std::move(path))
     , Brokers_(std::move(brokers))
@@ -125,6 +145,7 @@ TKafkaTable::TKafkaTable(
     , Codec_(std::make_shared<const TRawCodec>(std::move(codec)))
     , Mode_(mode)
     , Lateness_(lateness)
+    , Dedup_(std::move(dedup))
     , Reader_(std::move(reader))
 {}
 
@@ -149,7 +170,7 @@ std::unique_ptr<ISource> TKafkaTable::MakeSource(
     return std::make_unique<TKafkaSource>(Path_, Topic_, Columns_, restrictedColumns, Codec_, std::move(partitions),
         [reader = Reader_, brokers = Brokers_, topic = Topic_, mode = Mode_](int32_t partition, TSourceWake wake) {
             return reader->Read(brokers, topic, partition, mode, std::move(wake));
-        }, Lateness_);
+        }, Lateness_, Dedup_);
 }
 
 TSchema TKafkaTable::Schema(NQumir::NAst::TTypeFactory& types) const {
@@ -174,6 +195,10 @@ bool TKafkaTable::IsStream() const {
 
 TLateness TKafkaTable::Lateness() const {
     return Lateness_;
+}
+
+std::optional<TDedup> TKafkaTable::Dedup() const {
+    return Dedup_;
 }
 
 void TKafkaTable::Prepare(std::function<void(std::expected<void, NQumir::TError>)> done) const {
