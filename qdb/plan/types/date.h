@@ -2,6 +2,7 @@
 
 #include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
+#include <qdb/utils/time_text.h>
 
 #include <qumir/location.h>
 #include <qumir/parser/ast.h>
@@ -9,7 +10,6 @@
 #include <qumir/parser/type_factory.h>
 
 #include <cstdint>
-#include <cstdio>
 #include <expected>
 #include <optional>
 #include <string>
@@ -122,68 +122,6 @@ inline int64_t DateCellDays(const char* data, int64_t row, const NQumir::NAst::T
     return DateStorageType(UnwrapNullableType(type))->Width == NQumir::NAst::TIntegerType::I64
         ? reinterpret_cast<const int64_t*>(data)[row]
         : reinterpret_cast<const int32_t*>(data)[row];
-}
-
-// The ISO 8601 date of a day count since 1970-01-01 in the proleptic Gregorian calendar,
-// as qdb_string_from_date prints it: at least four year digits and a minus sign when
-// negative. Howard Hinnant's civil_from_days ("chrono-Compatible Low-Level Date
-// Algorithms").
-inline std::string FormatDate(int64_t days) {
-    const int64_t z = days + 719468;
-    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-    const int64_t doe = z - era * 146097;
-    const int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    const int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    const int64_t mp = (5 * doy + 2) / 153;
-    const int day = static_cast<int>(doy - (153 * mp + 2) / 5 + 1);
-    const int month = static_cast<int>(mp < 10 ? mp + 3 : mp - 9);
-    const int64_t year = yoe + era * 400 + (month <= 2);
-    char buf[40];
-    const int size = std::snprintf(buf, sizeof(buf), year < 0 ? "-%04lld-%02d-%02d" : "%04lld-%02d-%02d",
-        static_cast<long long>(year < 0 ? -year : year), month, day);
-    return std::string(buf, static_cast<size_t>(size));
-}
-
-inline constexpr int64_t MicrosPerDay = 86'400'000'000;
-
-// The ISO 8601 UTC text of a TIMESTAMP, as qdb_string_from_timestamp prints it. A year
-// outside 0000..9999 has a sign and at least five digits (ISO 8601 expanded years).
-inline std::string FormatTimestamp(int64_t micros) {
-    // Floor division: an instant before 1970 belongs to the day that starts before it.
-    // The remainder is adjusted, not multiplied back: days * MicrosPerDay overflows near INT64_MIN.
-    int64_t days = micros / MicrosPerDay;
-    int64_t time = micros % MicrosPerDay;
-    if (time < 0) {
-        time += MicrosPerDay;
-        --days;
-    }
-    char buf[32];
-    const int size = std::snprintf(buf, sizeof(buf), "T%02d:%02d:%02d.%06dZ",
-        static_cast<int>(time / 3'600'000'000), static_cast<int>(time / 60'000'000 % 60),
-        static_cast<int>(time / 1'000'000 % 60), static_cast<int>(time % 1'000'000));
-    std::string date = FormatDate(days);
-    if (date[0] != '-' && date.size() > 10) {
-        date.insert(0, "+");
-    } else if (date[0] == '-' && date.size() == 11) {
-        date.insert(1, "0");
-    }
-    return date + std::string(buf, static_cast<size_t>(size));
-}
-
-// The text of an INTERVAL in results: an XML Schema xs:dayTimeDuration with every field
-// and six fraction digits, [-]PnDTnHnMn.nnnnnnS.
-// Hours stay below 24 and minutes and seconds below 60; a day is exactly 86400 s.
-inline std::string FormatInterval(int64_t micros) {
-    const uint64_t magnitude = micros < 0 ? 0 - static_cast<uint64_t>(micros) : static_cast<uint64_t>(micros);
-    const uint64_t time = magnitude % MicrosPerDay;
-    char buf[64];
-    const int size = std::snprintf(buf, sizeof(buf), "%sP%lluDT%lluH%lluM%llu.%06lluS", micros < 0 ? "-" : "",
-        static_cast<unsigned long long>(magnitude / MicrosPerDay),
-        static_cast<unsigned long long>(time / 3'600'000'000),
-        static_cast<unsigned long long>(time / 60'000'000 % 60),
-        static_cast<unsigned long long>(time / 1'000'000 % 60),
-        static_cast<unsigned long long>(time % 1'000'000));
-    return std::string(buf, static_cast<size_t>(size));
 }
 
 // A DATE constant: its day count, typed DATE.
