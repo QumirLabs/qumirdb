@@ -8,6 +8,11 @@ target_link_libraries(qdb PUBLIC qumirdb PkgConfig::READLINE)
 target_include_directories(qdb PRIVATE ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(qdb PRIVATE ${LLVM_DEFINITIONS}
     QDB_VERSION_STRING="${QDB_VERSION_STRING}")
+if(QDB_BUILD_CLIENT)
+    # qdb --connect runs the statements on qdbd.
+    target_link_libraries(qdb PRIVATE qdbc)
+    target_compile_definitions(qdb PRIVATE QDB_CLIENT)
+endif()
 
 if(QDB_BUILD_DAEMON)
     add_executable(qdbd daemon.cpp)
