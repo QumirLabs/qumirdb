@@ -90,7 +90,8 @@ private:
     EFetchResult PopAny(TRowSet& rowSet, TWatermark* watermark);
     // The consumer's next watermark, if the lanes not drained give one: their minimum over the
     // lanes not idle once it rose, an idle mark once all are idle, and the end of that mark.
-    bool MergeWatermark(TWatermark& watermark);
+    // `popped`, the mark that a lane just brought, raised the minimum if it rose.
+    bool MergeWatermark(TWatermark& watermark, const TWatermark* popped = nullptr);
 
     size_t Capacity_;
     size_t Size_ = 0;

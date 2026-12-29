@@ -291,7 +291,7 @@ EFetchResult TGatherConnection::PopAny(TRowSet& rowSet, TWatermark* watermark) {
             lane.Idle = watermark->Idle();
             SawIdle_ = SawIdle_ || lane.Idle;
             HighestWatermark_ = std::max(HighestWatermark_, watermark->Time);
-            if (MergeWatermark(*watermark)) {
+            if (MergeWatermark(*watermark, &lane.Watermark)) {
                 return EFetchResult::WATERMARK;
             }
             result = LanePop(lane, rowSet, watermark);
@@ -306,7 +306,7 @@ EFetchResult TGatherConnection::PopAny(TRowSet& rowSet, TWatermark* watermark) {
     return EFetchResult::NO_DATA;
 }
 
-bool TGatherConnection::MergeWatermark(TWatermark& watermark) {
+bool TGatherConnection::MergeWatermark(TWatermark& watermark, const TWatermark* popped) {
     const TWatermark* minimum = nullptr;
     bool open = false;
     for (const auto& lane : Lanes_) {
@@ -339,9 +339,11 @@ bool TGatherConnection::MergeWatermark(TWatermark& watermark) {
     if (minimum->Time <= SentWatermark_.Time && !SentIdle_) {
         return false;
     }
-    // A lane back from idle may be below the watermark sent, which stays.
+    // A lane back from idle may be below the watermark sent, which stays. The minimum holds once
+    // the lane that raised it passed it too.
     if (minimum->Time > SentWatermark_.Time) {
-        SentWatermark_ = {.Time = minimum->Time, .Reached = minimum->Reached};
+        SentWatermark_ = {.Time = minimum->Time,
+            .Reached = popped ? std::max(minimum->Reached, popped->Reached) : minimum->Reached};
     }
     SentIdle_ = false;
     watermark = SentWatermark_;

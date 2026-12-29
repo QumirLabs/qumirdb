@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -242,7 +243,7 @@ TEST(SchedulerConnection, FetchWithoutAWatermarkThrowsOnOne) {
 }
 
 // Lane 0 brings 180, lane 1 then 150: the gather sends min = 150 once both are known,
-// after the row sets before them, and later only a rise.
+// after the row sets before them, and later only a rise, dated when its last lane passed it.
 TEST(SchedulerConnection, GatherSendsTheMinimumWatermarkWhenItRises) {
     TGatherConnection conn(4);
     conn.Resize(2, 1);
@@ -267,6 +268,19 @@ TEST(SchedulerConnection, GatherSendsTheMinimumWatermarkWhenItRises) {
     ASSERT_TRUE(conn.PushWatermark(0, {.Time = 190}));
     ASSERT_TRUE(conn.PushWatermark(1, {.Time = 210}));
     EXPECT_EQ(LaneItems(conn), std::vector<std::string>{});
+
+    using namespace std::chrono_literals;
+    const std::chrono::steady_clock::time_point t;
+    TRowSet out{};
+    TWatermark watermark;
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 250, .Reached = t + 5s}));
+    ASSERT_EQ(conn.Fetch(0, out, &watermark), EFetchResult::WATERMARK);
+    EXPECT_EQ(watermark.Time, 210u);
+    EXPECT_EQ(watermark.Reached, t + 5s);
+    ASSERT_TRUE(conn.PushWatermark(1, {.Time = 260, .Reached = t + 10s}));
+    ASSERT_EQ(conn.Fetch(0, out, &watermark), EFetchResult::WATERMARK);
+    EXPECT_EQ(watermark.Time, 250u);
+    EXPECT_EQ(watermark.Reached, t + 10s);
 }
 
 // A lane that finished leaves the minimum once its consumer drained it.
