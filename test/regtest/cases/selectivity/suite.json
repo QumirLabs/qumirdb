@@ -70,6 +70,7 @@
     "group_equated_expression.sql": {"order": "ordered"},
     "group_skewed_range.sql": {"order": "ordered"},
     "group_repeated_range.sql": {"order": "ordered"},
-    "group_union_all_semi_join.sql": {"order": "ordered"}
+    "group_union_all_semi_join.sql": {"order": "ordered"},
+    "operator_rows.sql": {"order": "ordered"}
   }
 }

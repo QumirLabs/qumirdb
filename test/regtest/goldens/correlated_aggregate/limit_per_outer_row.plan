@@ -1,17 +1,17 @@
 project (a, c, max_e, matches, skipped, top_e)
-└─ join left [t.a = $corr_3_0] build=auto
-   ├─ join left [t.a = $corr_2_0] build=auto
+└─ join left [t.a = $corr_3_0] build=left
+   ├─ join left [t.a = $corr_2_0] build=right
    │  ├─ join left [t.a = $corr_1_0] build=left
-   │  │  ├─ join left [t.a = $corr_0_0] build=left emit-filter 2 from left
+   │  │  ├─ join left [t.a = $corr_0_0] build=left emit-filter 3 from left
    │  │  │  ├─ source t AS t
    │  │  │  └─ project ($corr_0_0, $scalar_0)
    │  │  │     └─ aggregate keys=[v.a] aggs=[max_0=max]
    │  │  │        └─ filter (! (call qdb_is_null |v.a|))
-   │  │  │           └─ source v AS v row-groups (! (call qdb_is_null |v.a|)) use-filter 2 keys=[v.a]
+   │  │  │           └─ source v AS v row-groups (! (call qdb_is_null |v.a|)) use-filter 3 keys=[v.a]
    │  │  └─ project ($corr_1_0, $scalar_1_state_0)
    │  │     └─ aggregate keys=[v_1.a] aggs=[count_0=count]
    │  │        └─ filter (! (call qdb_is_null |v_1.a|))
-   │  │           └─ source v AS v_1 row-groups (! (call qdb_is_null |v_1.a|)) use-filter 2 keys=[v_1.a]
+   │  │           └─ source v AS v_1 row-groups (! (call qdb_is_null |v_1.a|)) use-filter 3 keys=[v_1.a]
    │  └─ project ($corr_2_0, $scalar_2)
    │     └─ project ($corr_2_0, col1)
    │        └─ limit
@@ -20,7 +20,7 @@ project (a, c, max_e, matches, skipped, top_e)
    │                 └─ source v AS v_2 row-groups (! (call qdb_is_null |v_2.a|))
    └─ project ($corr_3_0, $scalar_3)
       └─ filter (<= __row_number_0 1)
-         └─ window row_number top=1 partition=[$corr_3_0] order=[e desc] fns=[__row_number_0=row_number]
+         └─ window row_number top=1 partition=[$corr_3_0] order=[e desc] fns=[__row_number_0=row_number] use-filter 3 keys=[$corr_3_0]
             └─ project ($corr_3_0, e)
                └─ aggregate keys=[v_3.e, v_3.a]
                   └─ filter (! (call qdb_is_null |v_3.a|))

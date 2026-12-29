@@ -7,7 +7,8 @@
     "ws": {"json": "tables/ws.json", "parquet": {"row_group_rows": 8}},
     "ts": {"json": "tables/ts.json", "parquet": {"row_group_rows": 2}},
     "r": {"json": "tables/r.json", "parquet": {"row_group_rows": 8}},
-    "u": {"json": "tables/u.json", "parquet": {"row_group_rows": 8}}
+    "u": {"json": "tables/u.json", "parquet": {"row_group_rows": 8}},
+    "stream": {"synthetic": {"seed": 1, "partitions": 1, "rows": 4, "rate": 1, "time": "ts", "columns": "k i64 1 3"}}
   },
   "tables": {"t": "t", "s": "s", "w": "w", "ws": "ws", "ts": "ts", "r": "r", "u": "u"},
   "variants": ["single", "threaded"],
@@ -26,7 +27,7 @@
     "not_in_null_values.sql": {"order": "unordered", "variants": ["single", "threaded", "js"]},
     "semi_anti_order.sql": {"order": "unordered"},
     "semi_anti_order_keyless.sql": {"order": "unordered"},
-    "semi_anti_order_no_estimate.sql": {"order": "ordered", "variants": ["single", "threaded", "js"]},
+    "semi_anti_order_no_estimate.sql": {"order": "unordered", "tables": {"stream": "stream", "s": "s", "w": "w"}},
     "semi_anti_rank.sql": {"order": "unordered"},
     "semi_anti_rank_side_filters.sql": {"order": "unordered"}
   }

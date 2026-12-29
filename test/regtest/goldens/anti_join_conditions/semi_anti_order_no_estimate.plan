@@ -1,10 +1,7 @@
-sort [id asc]
-└─ project (id)
-   └─ join left_anti [t.id = w.k] build=auto
-      ├─ join left_semi [t.id = $in_k] build=auto
-      │  ├─ source t AS t
-      │  └─ project ($in_k)
-      │     └─ project (k)
-      │        └─ limit
-      │           └─ source s AS s
-      └─ source w AS w
+project (k)
+└─ join left_anti [stream.k = w.k] build=right
+   ├─ join left_semi [stream.k = $in_k] build=right
+   │  ├─ source stream AS stream
+   │  └─ project ($in_k)
+   │     └─ source s AS s
+   └─ source w AS w

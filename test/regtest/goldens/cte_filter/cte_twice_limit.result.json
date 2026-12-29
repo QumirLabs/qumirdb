@@ -1,0 +1,7 @@
+{
+  "schema": "<struct (definition string) (missing i64)>",
+  "rows": [
+    ["limit", "0"],
+    ["nested limit", "0"]
+  ]
+}

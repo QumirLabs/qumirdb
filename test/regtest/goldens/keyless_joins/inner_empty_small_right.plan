@@ -1,4 +1,4 @@
-project (id, x) (rows≈1 cost≈4.2K)
-└─ join inner (rows≈1 cost≈4.2K)
+project (id, x) (rows≈12 cost≈4.6K)
+└─ join inner (rows≈12 cost≈4.4K)
    ├─ source w AS w (rows≈12 cost≈96)
-   └─ source e AS e (rows≈0 cost≈0)
+   └─ source e AS e (rows≈1 cost≈8)
