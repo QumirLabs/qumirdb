@@ -60,6 +60,7 @@
     "error_window_function_over_hop.sql": {"expect_error": true},
     "error_union_all_over_hop.sql": {"expect_error": true},
     "intersect_over_hop.sql": {"order": "unordered"},
+    "except_over_hop.sql": {"order": "unordered"},
     "error_except_over_hop.sql": {"expect_error": true},
     "error_in_subquery_over_hop.sql": {"expect_error": true},
     "error_not_in_subquery_over_hop.sql": {"expect_error": true},
