@@ -23,6 +23,9 @@ namespace {
 // The largest body read; qdbd writes an answer in chunks of up to 64 KiB.
 constexpr size_t ReadBytes = 64 << 10;
 
+// qdbd sends the timing headers with an executed answer only.
+constexpr std::string_view PlanningHeader = "X-Qdb-Planning-Seconds";
+
 // An HTTP exchange over a connected socket of the client's poller.
 class IConnection {
 public:
@@ -236,7 +239,7 @@ private:
             Close();
             co_return std::unexpected(Fail(EErrorKind::Protocol, "the answer is not an event stream"));
         }
-        const auto planning = HeaderSeconds(headers, "X-Qdb-Planning-Seconds");
+        const auto planning = HeaderSeconds(headers, PlanningHeader);
         const auto kernelBuild = HeaderSeconds(headers, "X-Qdb-KernelBuild-Seconds");
         const auto jit = HeaderSeconds(headers, "X-Qdb-JitLLVM-Seconds");
         if (!planning || !kernelBuild || !jit) {
@@ -257,13 +260,15 @@ private:
                 co_return std::unexpected(Fail(EErrorKind::Protocol, "the schema event: " + columns.error()));
             }
             Batches_ = TBatchReader::Csv(std::move(*columns));
+        } else if (!first || first->Name == "error") {
+            co_return co_await Last(std::move(first));
+        } else if (headers.contains(PlanningHeader)) {
+            Close();
+            co_return std::unexpected(Fail(EErrorKind::Protocol, "an executed answer without a schema event"));
         } else {
-            // Only an answer without execution (EXPLAIN) has no schema; its rows are plan text.
+            // An answer without execution (EXPLAIN) has neither a schema nor timings; its rows are plan text.
             start.Executed = false;
             Batches_ = TBatchReader::Plan();
-            if (!first || first->Name == "error") {
-                co_return co_await Last(std::move(first));
-            }
             Deferred_ = std::move(first);
         }
         start.Columns = Batches_->Columns();
@@ -313,7 +318,10 @@ private:
     // that write if the connection has closed.
     NNet::TFuture<void> Drain() {
         try {
-            while (co_await Response_->ReadBodySome(Buffer_.data(), Buffer_.size()) > 0) { }
+            ssize_t size = 0;
+            do {
+                size = co_await Response_->ReadBodySome(Buffer_.data(), Buffer_.size());
+            } while (size > 0);
         } catch (const std::exception&) {
             // The answer is whole once its end event has come.
         }

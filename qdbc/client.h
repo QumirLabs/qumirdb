@@ -35,7 +35,8 @@ struct TClientOptions {
     std::vector<TEndpoint> Endpoints = {TEndpoint{}};
     // Not implemented: qdbd has no authentication yet, so every query fails with Unsupported.
     std::optional<TCredentials> Credentials;
-    // Resolve and TCP connect, per endpoint attempt.
+    // Per endpoint attempt, from the start of name resolution to the TCP connect; its expiry is
+    // EErrorKind::Timeout. It does not cut a resolution short: coroio's resolver ends one in 2 s.
     std::chrono::milliseconds ConnectTimeout{10'000};
 };
 

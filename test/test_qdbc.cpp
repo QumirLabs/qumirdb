@@ -203,14 +203,20 @@ std::string EndpointName(const TEndpoint& endpoint) {
     return endpoint.Host + ":" + std::to_string(endpoint.Port);
 }
 
+sockaddr_in LoopbackAddress(uint16_t port) {
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(port);
+    return address;
+}
+
 // A loopback port that the system has just given and taken back, so a connect to it is refused.
 // A socket that holds the port without listening would not do: macOS drops the SYN, and the
 // connect times out.
 uint16_t UnusedPort() {
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sockaddr_in address = LoopbackAddress(0);
     if (fd < 0 || bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
         throw std::system_error(errno, std::generic_category(), "bind");
     }
@@ -218,6 +224,53 @@ uint16_t UnusedPort() {
     close(fd);
     return port;
 }
+
+// A loopback listener with a backlog of 1 (0 is the system's default on macOS) and connections it
+// never accepts: its accept queue is full, so the system drops a new SYN, and a connect to it times
+// out.
+class TFullListener {
+public:
+    TFullListener()
+        : Listener_(socket(AF_INET, SOCK_STREAM, 0))
+    {
+        sockaddr_in address = LoopbackAddress(0);
+        if (Listener_ < 0 || bind(Listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0
+            || listen(Listener_, 1) != 0)
+        {
+            throw std::system_error(errno, std::generic_category(), "listen");
+        }
+        // More than a queue of one takes on any system; the SYNs past it wait unanswered.
+        address = LoopbackAddress(LocalPort(Listener_));
+        for (int i = 0; i < 4; ++i) {
+            const int fd = socket(AF_INET, SOCK_STREAM, 0);
+            if (fd < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+                throw std::system_error(errno, std::generic_category(), "socket");
+            }
+            Queued_.push_back(fd);
+            if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 && errno != EINPROGRESS) {
+                throw std::system_error(errno, std::generic_category(), "connect");
+            }
+        }
+    }
+
+    TFullListener(const TFullListener&) = delete;
+    TFullListener& operator=(const TFullListener&) = delete;
+
+    ~TFullListener() {
+        for (const int fd : Queued_) {
+            close(fd);
+        }
+        close(Listener_);
+    }
+
+    TEndpoint Endpoint() const {
+        return Loopback(LocalPort(Listener_));
+    }
+
+private:
+    int Listener_;
+    std::vector<int> Queued_;
+};
 
 // What a scripted server answers to every request.
 struct TScript {
@@ -282,6 +335,7 @@ public:
             co_await response.WriteLastChunk();
         }
         if (Script_.WaitHangUp) {
+            Waiting = true;
             co_await request.WaitHangUp();
             HungUp = true;
         }
@@ -291,6 +345,8 @@ public:
     std::string Body;
     // "Name: value|" in name order.
     std::string Headers;
+    // The answer is written, and the server waits for the hang-up.
+    bool Waiting = false;
     bool HungUp = false;
 
 private:
@@ -330,7 +386,10 @@ private:
         // Reads up to the client's close, so the unread request body turns into no reset.
         shutdown(client->Fd(), SHUT_WR);
         char buffer[1024];
-        while (co_await client->ReadSome(buffer, sizeof(buffer)) > 0) { }
+        ssize_t size = 0;
+        do {
+            size = co_await client->ReadSome(buffer, sizeof(buffer));
+        } while (size > 0);
     }
 
     TSocket Listener_;
@@ -834,6 +893,9 @@ TEST(QdbcClient, ReportsEachFailure) {
             EErrorKind::Protocol, 200, "a schema event after the first event"},
         {"bad timing", {.Chunks = {schema}, .PlanningSeconds = "fast"}, "",
             EErrorKind::Protocol, 200, "a timing header is not a number"},
+        // The timing headers mark an executed answer, which begins with its schema.
+        {"no schema", {.Chunks = {"event: rows\ndata: x\ndata: 1\ndata: \n\n"}, .PlanningSeconds = "0.25"}, "",
+            EErrorKind::Protocol, 200, "an executed answer without a schema event"},
     };
     for (const auto& c : cases) {
         TLoop loop;
@@ -903,6 +965,40 @@ TEST(QdbcClient, ADestroyedNextCancelsTheQuery) {
     EXPECT_THROW(query->Next(), std::logic_error);
 }
 
+// A query owns its connection, so it reads on after its client has gone.
+TEST(QdbcClient, AQueryOutlivesItsClient) {
+    TLoop loop;
+    TScriptedServer server(loop, {.Chunks = {Sample}});
+    std::optional<TQuery> query;
+    {
+        TClient client(loop.Poller(), {.Endpoints = {server.Endpoint()}});
+        auto connected = Await(loop, client.Query("SELECT 1"));
+        ASSERT_TRUE(connected.has_value()) << ToString(connected.error());
+        query.emplace(std::move(*connected));
+    }
+    const auto start = Await(loop, query->Next());
+    ASSERT_TRUE(start.has_value()) << ToString(start.error());
+    EXPECT_EQ(Rest(loop, *query), "batch:\n1|a\nb|150\n2|x,\"y\"|<null>\nbatch:\n3|<null>|-5\n4|NULL|<null>\nend:4\n");
+}
+
+// A query destroyed before its first Next() hangs up too, so qdbd cancels it.
+TEST(QdbcClient, AQueryDestroyedBeforeItsFirstNextHangsUp) {
+    TLoop loop;
+    TScriptedServer server(loop, {.Chunks = {"event: schema\ndata: <struct (x i64)>\n\n"}, .LastChunk = false,
+        .WaitHangUp = true});
+    TClient client(loop.Poller(), {.Endpoints = {server.Endpoint()}});
+    {
+        const auto query = Await(loop, client.Query("SELECT x"));
+        ASSERT_TRUE(query.has_value()) << ToString(query.error());
+        RunUntil(loop, [&] {
+            return server.Waiting;
+        });
+    }
+    RunUntil(loop, [&] {
+        return server.HungUp;
+    });
+}
+
 // A query takes the next endpoint only when it cannot connect; once connected, the answer is the
 // answer, a 503 too.
 TEST(QdbcClient, TakesTheNextEndpointOnlyWhenAConnectFails) {
@@ -940,6 +1036,31 @@ TEST(QdbcClient, TakesTheNextEndpointOnlyWhenAConnectFails) {
     }
 }
 
+// A connect that does not complete within ConnectTimeout is a Timeout, and the query takes the next
+// endpoint.
+TEST(QdbcClient, ReportsAConnectTimeout) {
+    TLoop loop;
+    const TFullListener full;
+    TScriptedServer server(loop, {.Chunks = {Sample}});
+    const std::chrono::milliseconds timeout{100};
+
+    TClient client(loop.Poller(), {.Endpoints = {full.Endpoint()}, .ConnectTimeout = timeout});
+    const auto failed = Await(loop, client.Query("SELECT 1"));
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error().Kind, EErrorKind::Timeout) << ToString(failed.error());
+    EXPECT_EQ(failed.error().Code, std::errc::timed_out);
+    EXPECT_EQ(failed.error().Endpoint, EndpointName(full.Endpoint()));
+    EXPECT_EQ(failed.error().Message,
+        "no endpoint connects: " + EndpointName(full.Endpoint()) + ": the connect timeout of 100 ms ran out");
+
+    TClient fallback(loop.Poller(), {.Endpoints = {full.Endpoint(), server.Endpoint()}, .ConnectTimeout = timeout});
+    auto query = Await(loop, fallback.Query("SELECT 1"));
+    ASSERT_TRUE(query.has_value()) << ToString(query.error());
+    const auto start = Await(loop, query->Next());
+    ASSERT_TRUE(start.has_value()) << ToString(start.error());
+    EXPECT_EQ(std::get<TStart>(*start).Endpoint, EndpointName(server));
+}
+
 #ifdef QDB_TEST_QDBD
 
 namespace {
@@ -949,9 +1070,44 @@ namespace {
 class TQdbd {
 public:
     TQdbd()
-        : Http_(Loopback(UnusedPort()))
-        , Log_(std::filesystem::temp_directory_path() / ("test_qdbc_qdbd_" + std::to_string(getpid()) + ".log"))
+        : Log_(std::filesystem::temp_directory_path() / ("test_qdbc_qdbd_" + std::to_string(getpid()) + ".log"))
     {
+        Start();
+    }
+
+    TQdbd(const TQdbd&) = delete;
+    TQdbd& operator=(const TQdbd&) = delete;
+
+    ~TQdbd() {
+        Stop();
+        std::filesystem::remove(Log_);
+    }
+
+    // Starts it on other ports: another process may take a probed port before qdbd binds it.
+    void Restart() {
+        Stop();
+        Start();
+    }
+
+    const TEndpoint& Endpoint() const {
+        return Http_;
+    }
+
+    std::string Log() const {
+        std::ifstream in(Log_);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    }
+
+    bool Exited() {
+        if (Pid_ != 0 && waitpid(Pid_, nullptr, WNOHANG) == Pid_) {
+            Pid_ = 0;
+        }
+        return Pid_ == 0;
+    }
+
+private:
+    void Start() {
+        Http_ = Loopback(UnusedPort());
         const std::string actor = "127.0.0.1:" + std::to_string(UnusedPort()) + ":1";
         std::vector<std::string> args{QDB_TEST_QDBD, "--http-host", "127.0.0.1", "--http-port",
             std::to_string(Http_.Port), "--actor-host", "127.0.0.1", "--node", actor, "--node-id", "1",
@@ -968,42 +1124,38 @@ public:
         const int error = posix_spawn(&Pid_, argv[0], &actions, nullptr, argv.data(), environ);
         posix_spawn_file_actions_destroy(&actions);
         if (error != 0) {
+            Pid_ = 0;
             throw std::system_error(error, std::generic_category(), "posix_spawn qdbd");
         }
     }
 
-    TQdbd(const TQdbd&) = delete;
-    TQdbd& operator=(const TQdbd&) = delete;
-
-    ~TQdbd() {
-        kill(Pid_, SIGTERM);
-        waitpid(Pid_, nullptr, 0);
-        std::filesystem::remove(Log_);
+    void Stop() {
+        if (Pid_ != 0) {
+            kill(Pid_, SIGTERM);
+            waitpid(Pid_, nullptr, 0);
+            Pid_ = 0;
+        }
     }
 
-    const TEndpoint& Endpoint() const {
-        return Http_;
-    }
-
-    std::string Log() const {
-        std::ifstream in(Log_);
-        return std::string(std::istreambuf_iterator<char>(in), {});
-    }
-
-    bool Exited() {
-        return waitpid(Pid_, nullptr, WNOHANG) == Pid_;
-    }
-
-private:
     TEndpoint Http_;
     std::filesystem::path Log_;
     pid_t Pid_ = 0;
 };
 
-// Waits until qdbd listens and has its compute node, as a query sees them.
-bool WaitReady(TLoop& loop, TClient& client, TQdbd& qdbd) {
+// Waits until qdbd listens and has its compute node, as a query sees them; starts it once more if
+// it has lost a port.
+bool WaitReady(TLoop& loop, TQdbd& qdbd) {
+    bool restarted = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    while (std::chrono::steady_clock::now() < deadline && !qdbd.Exited()) {
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (qdbd.Exited()) {
+            if (restarted || qdbd.Log().find("Cannot listen") == std::string::npos) {
+                return false;
+            }
+            restarted = true;
+            qdbd.Restart();
+        }
+        TClient client(loop.Poller(), {.Endpoints = {qdbd.Endpoint()}});
         auto query = Await(loop, client.Query("SELECT 1 AS x"));
         if (query) {
             const auto start = Await(loop, query->Next());
@@ -1030,8 +1182,8 @@ bool WaitReady(TLoop& loop, TClient& client, TQdbd& qdbd) {
 TEST(QdbcQdbd, AnswersQueries) {
     TQdbd qdbd;
     TLoop loop;
+    ASSERT_TRUE(WaitReady(loop, qdbd)) << qdbd.Log();
     TClient client(loop.Poller(), {.Endpoints = {Loopback(UnusedPort()), qdbd.Endpoint()}});
-    ASSERT_TRUE(WaitReady(loop, client, qdbd)) << qdbd.Log();
 
     auto query = Await(loop, client.Query("SELECT id, d9, d38, s FROM decimals ORDER BY id LIMIT 4"));
     ASSERT_TRUE(query.has_value()) << ToString(query.error());
