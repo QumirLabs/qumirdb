@@ -70,29 +70,37 @@ order of the rows within a batch.
 Each plan operator gets a stream property once, from the leaves up: whether its
 rows come from a stream, whether they are plain rows, the rows of HOP windows or
 the groups of an aggregate over such rows, and, for windows of a stream, the
-stream column whose event time they carry. The builder and one plan check
-refuse what cannot run, so every route to a construct (JOIN, comma FROM, CTEs,
-decorrelation) meets the same rule:
+stream column whose event time they carry. One plan check, in
+`qdb/plan/passes/hop_windows.cpp` after decorrelation, refuses what cannot run,
+so every route to a construct (JOIN, comma FROM, CTEs, decorrelation, `IN`,
+`EXISTS`) meets the same rule. Only the scalar subquery is refused in the
+builder:
 
 | Construct | Over a stream | Over HOP of a stream | Over a windowed aggregate of a stream |
 |---|---|---|---|
 | Filter, projection | yes | yes | yes |
 | HOP | yes | no | no |
-| Aggregate | no: it would never finish | yes, when its event time traces | no |
+| Aggregate, `DISTINCT` | no: it would never finish | yes, when its event time traces | no |
+| `COUNT(DISTINCT)`, grouping sets | no | no | no |
 | Join with a table | yes | yes | no |
-| `ORDER BY`, `LIMIT`, `DISTINCT`, window functions, set operations, subqueries, `COUNT(DISTINCT)`, grouping sets | no | no | no |
+| `ORDER BY`, `LIMIT`, window functions, `UNION [ALL]` | no | no | no |
+| `IN`, `EXISTS`, `INTERSECT`, `EXCEPT` | the stream on the kept side only | the same | no |
+| Scalar subquery over it | no | no | no |
 
 The event time of HOP's windows is HOP's time argument, traced down through
 filters, plain renames and CTE references to a column of the stream. When the
 table names its time column, HOP must use it. The trace stops at an expression
 and at a join (tracing through a join is #1310). The aggregate is then refused
-with an error that says where the trace stopped. To combine a stream with a table, join
+with an error that says where the trace stopped: "an aggregate or DISTINCT over
+a stream is not supported: ...". To combine a stream with a table, join
 the windows: HOP over the stream, then the join, then the aggregate. Only the
 scans of the stream below such an aggregate track event time; any other query
 over a stream sends no watermarks and needs no order.
 
 A join meets at most one stream or HOP, and neither may be on the
-null-supplying side of an outer join. The table is the build side whatever the
+null-supplying side of an outer join. A stream or windows of HOP on the
+filtering side of `IN`, `EXISTS`, a SEMI or ANTI join, `INTERSECT` or `EXCEPT`
+are refused, because that side is stored whole. The table is the build side whatever the
 estimates, and a runtime filter may go only from the table to the stream scan;
 stream tables carry no statistics, so none is chosen today. Join order is free
 among the tables. A keyless inner join streams the stream and
