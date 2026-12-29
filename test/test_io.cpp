@@ -1097,6 +1097,25 @@ TEST(IOTest, SinkPrintsF32AtFloatPrecision) {
     EXPECT_EQ(console.str().find("0.10000000149"), std::string::npos);
 }
 
+// A string whose text is NULL is quoted, so a bare NULL stays SQL NULL (#1382).
+// A NULL string is still an empty field (#711).
+TEST(IOTest, CsvSinkQuotesStringNull) {
+    using namespace NQumir::NAst;
+    std::vector<int32_t> offsets{0, 4, 4, 8};
+    char text[] = "NULLNULL";
+    const uint8_t valid = 0b101;
+    std::vector<TColumn> columns{{.Data = text, .Mask = &valid, .Offsets = offsets.data(), .OffsetWidth = 4}};
+    TRowSet rowSet{.ColumnCount = 1, .RowCount = 3, .Columns = columns.data(), .RefCount = 1};
+    const std::vector<TColumnSchema> schemaColumns{
+        {"s", MakeNullableType(TestTypes(), TestTypes().Make<TStringType>())},
+    };
+    const TSchema schema{schemaColumns};
+    std::ostringstream csv;
+    TCsvSink sink(schema, csv);
+    sink.Write(rowSet);
+    EXPECT_EQ(csv.str(), "s\n\"NULL\"\n\n\"NULL\"\n");
+}
+
 // One column per value kind and width, then a column without a descriptor. The last
 // row is NULL; a NULL string is an empty CSV field for now (#711).
 TEST(IOTest, SinksPrintEveryValueKind) {

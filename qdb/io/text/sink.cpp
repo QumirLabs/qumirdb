@@ -42,7 +42,9 @@ template <typename TOffset>
 void CsvWriteEscapedView(std::ostream& out, std::string_view view, char sep) {
     bool needsQuoting = view.find(sep) != std::string_view::npos
         || view.find('"') != std::string_view::npos
-        || view.find('\n') != std::string_view::npos;
+        || view.find('\n') != std::string_view::npos
+        // A bare NULL is SQL NULL only (#1382).
+        || view == "NULL";
     if (!needsQuoting) {
         out.write(view.data(), static_cast<std::streamsize>(view.size()));
         return;
@@ -295,7 +297,9 @@ void WriteCsvString(std::ostream& out, const TColumn& col, int32_t row, char sep
     const auto view = StringViewValue<TOffset>(col, row);
     bool needsQuoting = view.find(sep) != std::string_view::npos
         || view.find('"') != std::string_view::npos
-        || view.find('\n') != std::string_view::npos;
+        || view.find('\n') != std::string_view::npos
+        // A bare NULL is SQL NULL only (#1382).
+        || view == "NULL";
     if (!needsQuoting) {
         out.write(view.data(), static_cast<std::streamsize>(view.size()));
         return;
