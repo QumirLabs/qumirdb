@@ -23,13 +23,14 @@ std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode(bool watermark)
     auto code = std::make_shared<NScheduler::TSourceCode>(next(false), next(true), bindWake);
     if (watermark) {
         code->Watermark = [](void* state) {
-            const auto& source = *static_cast<TSchedulerSourceState*>(state)->Source;
-            // TSourceTask keeps the first one that rises, as the scan reached it.
-            return TWatermark{
-                .Tag = source.Idle() ? TWatermark::IdleTag : TWatermark::ActiveTag,
-                .Time = source.Watermark(),
-                .Reached = std::chrono::steady_clock::now(),
-            };
+            auto& scan = *static_cast<TSchedulerSourceState*>(state);
+            const auto tag = scan.Source->Idle() ? TWatermark::IdleTag : TWatermark::ActiveTag;
+            const auto time = scan.Source->Watermark();
+            // Dated once: a watermark that the output refused keeps the time the scan reached it.
+            if (tag != scan.Watermark.Tag || time != scan.Watermark.Time) {
+                scan.Watermark = {.Tag = tag, .Time = time, .Reached = std::chrono::steady_clock::now()};
+            }
+            return scan.Watermark;
         };
         code->DroppedRows = [](void* state) {
             return static_cast<TSchedulerSourceState*>(state)->Source->DroppedRows();
