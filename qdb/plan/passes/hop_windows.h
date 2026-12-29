@@ -24,10 +24,9 @@ NQumir::NAst::TExprPtr WindowEnd(const TOperatorPtr& plan);
 // a stream, which never ends; nullopt without a stream.
 std::optional<EJoinFilterSide> StreamJoinBuildSide(const TJoinOperator& join);
 
-// Makes an aggregate over windowed rows group by $window_start first and retypes the
-// plan; refuses the joins that would give a row two windows or none, or wait for a
-// stream to end (wiki HOP-windows). Over a stream it allows only an aggregate over HOP
-// whose time traces to the stream, and only filters and projections above it.
+// Checks every operator of `plan` against the rules for streams and HOP windows (wiki
+// Stream-breakers-plan), and makes an aggregate over windowed rows group by $window_start
+// first, retyping the plan.
 std::expected<void, NQumir::TError> GroupByHopWindows(
     NQumir::NAst::TTypeFactory& types,
     TOperatorPtr& plan,

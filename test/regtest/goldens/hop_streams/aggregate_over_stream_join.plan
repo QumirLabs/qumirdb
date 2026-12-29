@@ -1,2 +1,2 @@
-Error: an aggregate over a stream is not supported
+Error: an aggregate or DISTINCT over a stream is not supported: a stream never ends; use the windows of HOP
 
