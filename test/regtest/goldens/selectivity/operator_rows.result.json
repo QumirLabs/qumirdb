@@ -1,0 +1,11 @@
+{
+  "schema": "<struct (input string) (cnt i64)>",
+  "rows": [
+    ["cte", "4"],
+    ["limit", "11"],
+    ["offset past the end", "0"],
+    ["top-sort", "6"],
+    ["window", "41"],
+    ["window top-k", "10"]
+  ]
+}

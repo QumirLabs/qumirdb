@@ -17,12 +17,9 @@ namespace NQdb {
 class TConstEvaluator;
 
 // `evaluator` folds the constants of the estimated predicates; the estimates of
-// one query share it.
+// one query share it. Every operator has a rule. Null means unknown: a table
+// without statistics, and every operator that reads one.
 TStatsPtr EstimateStats(TOperatorPtr op, TConstEvaluator& evaluator);
-
-// EstimateStats after a rewrite late in the pipeline. An operator that cannot be
-// estimated any more, such as a join above a CTE consumer, keeps its estimate.
-void ReestimateStats(const TOperatorPtr& op, TConstEvaluator& evaluator);
 
 class TJoinOperator;
 struct TJoinKey;

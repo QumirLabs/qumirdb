@@ -1,14 +1,14 @@
 project (a, b, low_e, high_e)
-└─ join left [t.a = $corr_1_0, t.b = $corr_1_1] build=auto
-   ├─ join left [t.a = $corr_0_0, t.b = $corr_0_1] build=auto
+└─ join left [t.a = $corr_1_0, t.b = $corr_1_1] build=left
+   ├─ join left [t.a = $corr_0_0, t.b = $corr_0_1] build=left emit-filter 2 from left
    │  ├─ source t AS t
    │  └─ project ($corr_0_0, $corr_0_1, $scalar_0)
    │     └─ filter (<= __row_number_0 1)
-   │        └─ window row_number top=1 partition=[$corr_0_0, $corr_0_1] order=[e asc] fns=[__row_number_0=row_number]
+   │        └─ window row_number top=1 partition=[$corr_0_0, $corr_0_1] order=[e asc] fns=[__row_number_0=row_number] use-filter 2 keys=[$corr_0_0, $corr_0_1]
    │           └─ project ($corr_0_0, $corr_0_1, e)
    │              └─ source v AS v
    └─ project ($corr_1_0, $corr_1_1, $scalar_1)
       └─ filter (<= __row_number_0 1)
-         └─ window row_number top=1 partition=[$corr_1_0, $corr_1_1] order=[e desc] fns=[__row_number_0=row_number]
+         └─ window row_number top=1 partition=[$corr_1_0, $corr_1_1] order=[e desc] fns=[__row_number_0=row_number] use-filter 2 keys=[$corr_1_0, $corr_1_1]
             └─ project ($corr_1_0, $corr_1_1, e)
                └─ source v AS v_1

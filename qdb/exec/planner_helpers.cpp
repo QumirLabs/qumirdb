@@ -573,8 +573,7 @@ EJoinBuildSide ChooseJoinBuildSide(
     }
     auto leftStats = join.Left()->Stats_;
     auto rightStats = join.Right()->Stats_;
-    if (!leftStats || !rightStats
-        || leftStats->RowCount == 0 || rightStats->RowCount == 0) {
+    if (!leftStats || !rightStats) {
         return residualDecides ? preserved : EJoinBuildSide::Auto;
     }
     // Every join type above can build either input and stream the other, or

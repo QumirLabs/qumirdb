@@ -180,10 +180,11 @@ void ApplyPlanPasses(NQumir::NAst::TTypeFactory& types, TOperatorPtr& plan, TPla
     // After the reuse decision, which weighs the filters that reach the scans of
     // a copy: a preaggregate would hide the join they save from it.
     auto aggregateEagerly = [&](TOperatorPtr& current) {
+        EstimateStats(current, evaluator); // the reuse decision replaced the CTE references
         if (ApplyEagerAggregation(types, current, options.Annotation)) {
             AnnotateTypes(types, current, options.Annotation);
             ApplyColumnPruning(types, current);
-            ReestimateStats(current, evaluator);
+            EstimateStats(current, evaluator);
         }
     };
     for (const auto& materialization : CollectMaterializations(plan)) {

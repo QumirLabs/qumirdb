@@ -1,4 +1,4 @@
-sort [k asc]
+sort [k asc] (rows≈10 cost≈7.5K)
 └─ project (k, cnt) (rows≈10 cost≈7.1K)
    └─ aggregate keys=[u.k] aggs=[count_0=count] (rows≈10 cost≈7K)
       └─ join left_semi [u.k = $in_grp] build=right (rows≈25 cost≈6.7K)

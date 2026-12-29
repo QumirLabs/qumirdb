@@ -1,0 +1,26 @@
+cte #0 (materialized, ×2):
+project (v)
+└─ limit
+   └─ source r AS r
+cte #2 (materialized, ×2):
+project (v, w)
+└─ project (b.v)
+   └─ project (v)
+      └─ limit
+         └─ source r AS r
+main:
+union-all
+├─ project (definition, missing)
+│  └─ aggregate aggs=[count_0=count]
+│     └─ join left_anti [x.v = y.v] build=right
+│        ├─ project (x.v)
+│        │  └─ cte-consumer #0 (×2)
+│        └─ project (y.v)
+│           └─ cte-consumer #0 (×2)
+└─ project (col0, col1)
+   └─ aggregate aggs=[count_0=count]
+      └─ join left_anti [x.v = y.v, x.w = y.w] build=right
+         ├─ project (x.v, x.w)
+         │  └─ cte-consumer #2 (×2)
+         └─ project (y.v, y.w)
+            └─ cte-consumer #2 (×2)

@@ -650,6 +650,11 @@ estimate. See [late_materialization.md](late_materialization.md).
 Cost-based: a definition used once (or cheap enough to recompute) is inlined,
 otherwise it stays a materialized `cte-ref` shared by consumers.
 
+The references to a shared definition read the same rows, so one that can give
+other rows in a second run is materialized at any cost: its plan, or that of a
+definition it reads, has a limit, a top-sort or a window. Which rows a limit
+takes, or a sort puts first among ties, depends on the order its input arrives in.
+
 With runtime filters on, each inlined copy is costed under the filters that
 `AttachRuntimeFilters` would place inside it: its placement choice sees the
 reference as its definition's plan, but not the references inside that plan.
@@ -1109,9 +1114,44 @@ per 7 shared bytes instead of a comparison sort of all the rows that share them.
   does in the parser. Estimates and pruning then see a constant bound, and
   kernels do not parse the string on every row. An invalid date is a planning
   error, as in PostgreSQL.
-- `EstimateStats` — produces the row counts,
-  NDVs and selectivities that ReorderJoins and ChooseCteReuse consume. Parquet
+- `EstimateStats` — produces the row counts, NDVs and selectivities that join
+  ordering, CTE reuse, runtime filters and lowering consume. Parquet
   files may carry NDV and equi-depth histograms in a custom footer key.
+
+### Rows of an operator
+
+Every operator has a rule, so that an operator in the middle of a plan does not
+take the estimates of everything above it; one without a rule is a planning
+error. The estimates are recomputed after a rewrite and never carried over.
+
+| Operator | Rows | Columns |
+|---|---|---|
+| scan | the table's | the table's |
+| filter | [the fraction the predicate keeps](#filter-selectivity) | the input's |
+| project | the input's | the plain references |
+| join | [Join cardinality](#join-cardinality) | the inputs', NDV at most the rows |
+| aggregate | [Group count](#group-count) | the keys, NDV at most the rows |
+| `UNION ALL` | the sum of the branches | the sum of the NDVs |
+| HOP | the input's, times size / slide | the input's |
+| sort | the input's | the input's |
+| top-sort | the input's, at most its limit, which counts the rows of the offset too | the input's, NDV at most the rows |
+| limit | the input's less the offset, at most the limit | the input's, NDV at most the rows |
+| window | the input's; with a [bound K on the rank](#210-applywindowtopk), partitions × (K − 1 + t), t rows in a group of peers | the input's; a computed column has none |
+| inlined CTE | the definition's | the definition's |
+| reference to a spool | those of the plan the spool runs | the same plan's |
+| late materialization | the input's | the input's |
+| one row (`SELECT` without `FROM`) | 1 | none |
+
+At most K − 1 rows of a partition rank before the last group of peers, which a
+bound on `rank` keeps whole. So t is 1 for `row_number` and, for `rank`, the
+input's rows over the groups of the partition and order keys together. An order
+key without an NDV counts as one value; when none has an NDV, all rows of a
+partition are peers and nothing is bounded.
+
+An estimate is at least one row, and no estimate means unknown. A table without
+statistics, such as a stream, has none, and neither has any operator that reads
+one. Each decision then keeps its shape for an unknown input, such as a
+symmetric join.
 
 ### Filter selectivity
 
