@@ -34,8 +34,8 @@ A stage kernel has three entries ([#298](https://github.com/QumirLabs/qumirdb/is
   batch and fills at most one output batch. A null input ends its port.
 - `flush(state, port, bound, output) -> answer`. It takes a watermark of input
   `port` on a stream ([streaming](streaming.md#through-the-graph)): the kernel
-  fills an output and is called again, passes the bound on, or holds it until a
-  later call.
+  fills an output and is called again, passes the bound on, holds it until a
+  later call, or keeps it for itself.
 
 | Status | Meaning |
 |---|---|

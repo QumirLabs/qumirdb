@@ -48,9 +48,11 @@ once per window that holds its time. Window n covers
 `[offset + n*slide, offset + n*slide + size)` for n >= 0, so the grid is fixed
 and every batch, lane and node agrees on it. The time column is an integer, a
 DATE or a TIMESTAMP; slide, size and offset are literals in its units, INTERVALs
-for a TIMESTAMP. The size is at least the slide, a row falls into at most 1000
-windows, and a row before the offset falls into none. The table-function form
-follows [Begoli et al., "One SQL to Rule Them All", SIGMOD 2019](https://doi.org/10.1145/3299869.3314040).
+for a TIMESTAMP. The size is at least the slide, the offset is less than the
+slide, and a row falls into at most 1000 windows. A row before the offset, a row
+with a NULL time and a row that its batch's selection dropped fall into no
+window. The table-function form follows
+[Begoli et al., "One SQL to Rule Them All", SIGMOD 2019](https://doi.org/10.1145/3299869.3314040).
 
 The HOP relation adds `window_start` and `window_end = window_start + size`,
 qualified like its other columns (`HOP(...) AS h` gives `h.window_start`). An
@@ -135,11 +137,11 @@ window.
 
 A stage kernel takes a watermark through its flush entry
 ([dispatch](dispatch.md)): it fills an output and is called again, passes the
-bound on, or holds it until a later call. With lanes in FIFO order a row that
-passes its scan is late nowhere else, unless its partition was
-[idle](#idle-partitions): a sender's W is at most the times of its later rows,
-and a merge takes the minimum. Beyond the bound at the scans no operator needs
-its rows in time order, as in out-of-order processing
+bound on, holds it until a later call, or keeps it for itself. With lanes in
+FIFO order a row that passes its scan is late nowhere else, unless its
+partition was [idle](#idle-partitions): a sender's W is at most the times of its
+later rows, and a merge takes the minimum. Beyond the bound at the scans no
+operator needs its rows in time order, as in out-of-order processing
 ([Li et al., "Out-of-Order Processing", PVLDB 1(1), 2008](https://doi.org/10.14778/1453856.1453890)):
 rows pass as they come, and the watermark alone tells the windowed aggregate
 that a window is complete.
