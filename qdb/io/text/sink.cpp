@@ -472,7 +472,8 @@ std::string ColumnsJson(const TSchema& schema)
         for (size_t c = 0; c < values.size(); ++c) {
             json.object([&] {
                 json.attribute("name", llvm::json::fixUTF8(schema.Columns[c].Name));
-                json.attribute("type", llvm::StringRef(ColumnTypeName(values[c]).data(), ColumnTypeName(values[c]).size()));
+                const auto type = ColumnTypeName(values[c]);
+                json.attribute("type", llvm::StringRef(type.data(), type.size()));
                 if (values[c] && values[c]->Kind == EValueKind::Decimal) {
                     json.attribute("scale", values[c]->Scale);
                 }
