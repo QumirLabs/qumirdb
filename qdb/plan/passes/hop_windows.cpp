@@ -313,12 +313,29 @@ std::expected<void, NQumir::TError> GroupByWindows(TOperatorPtr& op, TGrouping& 
     {
         return {};
     }
+    const auto& start = THopOperator::WindowStartColumn;
+    auto sets = aggregate->GroupingSets();
+    if (!sets.empty()) {
+        // The grouping-sets driver reads its input as [keys..., arguments...], which the builder's
+        // projection below gives it, so the key goes first there too.
+        auto& projections = TMaybeOp<TProjectOperator>(aggregate->Input()).Cast()->MutableProjections();
+        projections.insert(projections.begin(),
+            {.Name = start, .Expression = NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, start)});
+        for (auto& set : sets) {
+            for (auto& key : set) {
+                ++key;
+            }
+            set.insert(set.begin(), 0);
+        }
+    }
     PassWindowStart(aggregate->Input());
-    std::vector<std::string> keys{THopOperator::WindowStartColumn};
+    std::vector<std::string> keys{start};
     keys.insert(keys.end(), aggregate->GroupKeys().begin(), aggregate->GroupKeys().end());
     // Rebuilt: an aggregate without GROUP BY is global, and it no longer is.
-    op = NQumir::MakeIntrusive<TAggregateOperator>(
+    auto rebuilt = NQumir::MakeIntrusive<TAggregateOperator>(
         grouping.Types, aggregate->Input(), std::move(keys), aggregate->Aggs());
+    rebuilt->MutableGroupingSets() = std::move(sets);
+    op = std::move(rebuilt);
     grouping.Changed = true;
     return {};
 }
