@@ -197,8 +197,8 @@ struct TRouter final : public IRouter {
         if (chunked) {
             response.SetHeader("Transfer-Encoding", "chunked");
         }
-        if (!part.Columns.empty()) {
-            response.SetHeader("X-Qdb-Columns", part.Columns);
+        if (!part.Schema.empty()) {
+            response.SetHeader("X-Qdb-Schema", part.Schema);
         }
         if (part.Timing) {
             response.SetHeader("X-Qdb-Planning-Seconds", std::to_string(part.Timing->Planning));

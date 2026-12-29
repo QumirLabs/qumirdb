@@ -1,9 +1,6 @@
 #include <qdb/io/text/sink.h>
 #include <qdb/io/row_layouts.h>
 #include <qdb/plan/types/date.h>
-#include <qdb/plan/types/nullable.h>
-
-#include <llvm/Support/JSON.h>
 
 #include <algorithm>
 #include <charconv>
@@ -415,73 +412,6 @@ void TCsvSink::Write(const TRowSet& rowSet) {
         }
         Out_ << "\n";
     }
-}
-
-namespace {
-
-std::string_view ColumnTypeName(const std::optional<TValueType>& value) {
-    if (!value) {
-        return "unknown";
-    }
-    const bool signedKind = value->Kind == EValueKind::Signed;
-    switch (value->Kind) {
-        case EValueKind::Signed:
-        case EValueKind::Unsigned:
-            switch (value->Width) {
-                case 1:
-                    return signedKind ? "i8" : "u8";
-                case 2:
-                    return signedKind ? "i16" : "u16";
-                case 4:
-                    return signedKind ? "i32" : "u32";
-                case 8:
-                    return signedKind ? "i64" : "u64";
-                case 16:
-                    return signedKind ? "i128" : "u128";
-            }
-            break;
-        case EValueKind::Float:
-            return value->Width == sizeof(float) ? "f32" : "f64";
-        case EValueKind::Bool:
-            return "bool";
-        case EValueKind::String:
-            return "string";
-        case EValueKind::Date:
-            return "date";
-        case EValueKind::Decimal:
-            return value->Width == sizeof(int64_t) ? "decimal64" : "decimal128";
-        case EValueKind::Timestamp:
-            return "timestamp";
-        case EValueKind::Interval:
-            return "interval";
-        case EValueKind::DictString:
-            break;
-    }
-    return "unknown";
-}
-
-} // namespace
-
-std::string ColumnsJson(const TSchema& schema)
-{
-    const auto values = ColumnValueTypes(schema);
-    std::string text;
-    llvm::raw_string_ostream stream(text);
-    llvm::json::OStream json(stream);
-    json.array([&] {
-        for (size_t c = 0; c < values.size(); ++c) {
-            json.object([&] {
-                json.attribute("name", llvm::json::fixUTF8(schema.Columns[c].Name));
-                const auto type = ColumnTypeName(values[c]);
-                json.attribute("type", llvm::StringRef(type.data(), type.size()));
-                if (values[c] && values[c]->Kind == EValueKind::Decimal) {
-                    json.attribute("scale", values[c]->Scale);
-                }
-                json.attribute("nullable", IsNullableType(schema.Columns[c].Type));
-            });
-        }
-    });
-    return text;
 }
 
 void TNullSink::Write(const TRowSet& rowSet) {
