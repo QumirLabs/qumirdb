@@ -1,5 +1,8 @@
 #include <qdbc/csv.h>
 
+#include <qdbc/events.h>
+
+#include <qdb/io/row_layouts.h>
 #include <qdb/utils/time_text.h>
 
 #include <algorithm>
@@ -14,10 +17,6 @@ namespace NClient {
 namespace {
 
 constexpr unsigned __int128 One128 = 1;
-
-bool IsText(EType type) {
-    return type == EType::String || type == EType::Unknown;
-}
 
 template <class T>
 std::optional<T> ParseChars(std::string_view text) {
@@ -88,131 +87,144 @@ std::optional<__int128> ParseDecimal(std::string_view text, int32_t scale, int b
     return SignedValue(negative, magnitude, bits);
 }
 
-std::optional<uint8_t> ParseBool(std::string_view text) {
-    if (text == "true") {
-        return 1;
+std::optional<int32_t> ParseDate32(std::string_view text) {
+    const auto days = ParseDateText(text);
+    if (!days || *days < INT32_MIN || *days > INT32_MAX) {
+        return std::nullopt;
     }
-    if (text == "false") {
-        return 0;
+    return static_cast<int32_t>(*days);
+}
+
+// Bit `index` of a bitmap that grows a byte at a time, as Arrow numbers its bits.
+void AppendBit(std::vector<uint8_t>& bits, size_t index, bool value) {
+    if (index % 8 == 0) {
+        bits.push_back(0);
     }
-    return std::nullopt;
+    bits.back() |= static_cast<uint8_t>(value ? 1u << (index % 8) : 0u);
 }
 
 template <class T>
-void AppendValue(std::vector<std::byte>& values, T value) {
-    const size_t size = values.size();
-    values.resize(size + sizeof(T));
-    std::memcpy(values.data() + size, &value, sizeof(T));
+void AppendValue(std::vector<uint8_t>& data, T value) {
+    const size_t size = data.size();
+    data.resize(size + sizeof(T));
+    std::memcpy(data.data() + size, &value, sizeof(T));
 }
 
 // Appends the value that `parse` reads from `text`, or 0 for NULL; false if it reads none.
 template <class T, class TParse>
-bool Append(std::vector<std::byte>& values, std::string_view text, bool isNull, TParse parse) {
+bool Append(std::vector<uint8_t>& data, std::string_view text, bool isNull, TParse parse) {
     if (isNull) {
-        AppendValue(values, T{});
+        AppendValue(data, T{});
         return true;
     }
     const std::optional<T> value = parse(text);
     if (!value) {
         return false;
     }
-    AppendValue(values, *value);
+    AppendValue(data, *value);
     return true;
 }
 
-// Appends a value of a fixed-width column at its storage width.
-bool AppendFixed(std::vector<std::byte>& values, const TColumnType& type, std::string_view text, bool isNull) {
-    switch (type.Type) {
-        case EType::Bool:
-            return Append<uint8_t>(values, text, isNull, ParseBool);
-        case EType::Int8:
-            return Append<int8_t>(values, text, isNull, ParseChars<int8_t>);
-        case EType::Int16:
-            return Append<int16_t>(values, text, isNull, ParseChars<int16_t>);
-        case EType::Int32:
-            return Append<int32_t>(values, text, isNull, ParseChars<int32_t>);
-        case EType::Int64:
-            return Append<int64_t>(values, text, isNull, ParseChars<int64_t>);
-        case EType::Int128:
-            return Append<__int128>(values, text, isNull, [](std::string_view value) {
-                return ParseDecimal(value, 0, 128);
+bool AppendInteger(std::vector<uint8_t>& data, int32_t width, bool isSigned, std::string_view text, bool isNull) {
+    switch (width) {
+        case 1:
+            return isSigned
+                ? Append<int8_t>(data, text, isNull, ParseChars<int8_t>)
+                : Append<uint8_t>(data, text, isNull, ParseChars<uint8_t>);
+        case 2:
+            return isSigned
+                ? Append<int16_t>(data, text, isNull, ParseChars<int16_t>)
+                : Append<uint16_t>(data, text, isNull, ParseChars<uint16_t>);
+        case 4:
+            return isSigned
+                ? Append<int32_t>(data, text, isNull, ParseChars<int32_t>)
+                : Append<uint32_t>(data, text, isNull, ParseChars<uint32_t>);
+        case 8:
+            return isSigned
+                ? Append<int64_t>(data, text, isNull, ParseChars<int64_t>)
+                : Append<uint64_t>(data, text, isNull, ParseChars<uint64_t>);
+        case 16:
+            return isSigned
+                ? Append<__int128>(data, text, isNull, [](std::string_view value) {
+                    return ParseDecimal(value, 0, 128);
+                })
+                : Append<unsigned __int128>(data, text, isNull, ParseUInt128);
+    }
+    throw std::logic_error("AppendInteger: an integer of " + std::to_string(width) + " bytes");
+}
+
+// Appends a value of a fixed-width column at the width of its value type.
+bool AppendFixed(std::vector<uint8_t>& data, const TValueType& value, std::string_view text, bool isNull) {
+    switch (value.Kind) {
+        case EValueKind::Signed:
+        case EValueKind::Unsigned:
+            return AppendInteger(data, value.Width, value.Kind == EValueKind::Signed, text, isNull);
+        case EValueKind::Float:
+            return value.Width == sizeof(float)
+                ? Append<float>(data, text, isNull, ParseChars<float>)
+                : Append<double>(data, text, isNull, ParseChars<double>);
+        case EValueKind::Decimal:
+            if (value.Width == sizeof(int64_t)) {
+                return Append<int64_t>(data, text, isNull, [&](std::string_view field) -> std::optional<int64_t> {
+                    return ParseDecimal(field, value.Scale, 64);
+                });
+            }
+            return Append<__int128>(data, text, isNull, [&](std::string_view field) {
+                return ParseDecimal(field, value.Scale, 128);
             });
-        case EType::UInt8:
-            return Append<uint8_t>(values, text, isNull, ParseChars<uint8_t>);
-        case EType::UInt16:
-            return Append<uint16_t>(values, text, isNull, ParseChars<uint16_t>);
-        case EType::UInt32:
-            return Append<uint32_t>(values, text, isNull, ParseChars<uint32_t>);
-        case EType::UInt64:
-            return Append<uint64_t>(values, text, isNull, ParseChars<uint64_t>);
-        case EType::UInt128:
-            return Append<unsigned __int128>(values, text, isNull, ParseUInt128);
-        case EType::Float32:
-            return Append<float>(values, text, isNull, ParseChars<float>);
-        case EType::Float64:
-            return Append<double>(values, text, isNull, ParseChars<double>);
-        case EType::Decimal64:
-            return Append<int64_t>(values, text, isNull, [&](std::string_view value) -> std::optional<int64_t> {
-                return ParseDecimal(value, type.Scale, 64);
-            });
-        case EType::Decimal128:
-            return Append<__int128>(values, text, isNull, [&](std::string_view value) {
-                return ParseDecimal(value, type.Scale, 128);
-            });
-        case EType::Date:
-            return Append<int32_t>(values, text, isNull, [](std::string_view value) -> std::optional<int32_t> {
-                const auto days = ParseDateText(value);
-                if (!days || *days < INT32_MIN || *days > INT32_MAX) {
-                    return std::nullopt;
-                }
-                return static_cast<int32_t>(*days);
-            });
-        case EType::Timestamp:
-            return Append<int64_t>(values, text, isNull, ParseTimestampText);
-        case EType::Interval:
-            return Append<int64_t>(values, text, isNull, ParseIntervalText);
-        case EType::String:
-        case EType::Unknown:
+        case EValueKind::Date:
+            return value.Width == sizeof(int64_t)
+                ? Append<int64_t>(data, text, isNull, ParseDateText)
+                : Append<int32_t>(data, text, isNull, ParseDate32);
+        case EValueKind::Timestamp:
+            return Append<int64_t>(data, text, isNull, ParseTimestampText);
+        case EValueKind::Interval:
+            return Append<int64_t>(data, text, isNull, ParseIntervalText);
+        case EValueKind::Bool:
+        case EValueKind::String:
+        case EValueKind::DictString:
             break;
     }
-    throw std::logic_error("AppendFixed: a text column");
+    throw std::logic_error("AppendFixed: not a fixed-width column");
 }
 
 } // namespace
 
-TBatchReader::TBatchReader(std::vector<TColumnInfo> columns, bool csv)
-    : Csv_(csv)
+TBatchReader::TBatchReader(std::shared_ptr<const NQdb::TSchema> schema, bool csv)
+    : Schema_(std::move(schema))
+    , Csv_(csv)
 {
     std::string header;
-    for (auto& column : columns) {
-        if (!Columns_.empty()) {
+    for (const auto& column : Schema_->Columns) {
+        if (!Values_.empty()) {
             header += ',';
         }
         header += column.Name;
-        Columns_.push_back(std::make_shared<const TColumnInfo>(std::move(column)));
+        auto value = ValueTypeOf(column.Type);
+        // The sinks print "?" for dictionary codes too; no answer has them.
+        if (value && value->Kind == EValueKind::DictString) {
+            value.reset();
+        }
+        Values_.push_back(value);
     }
     if (csv) {
         Header_ = header + "\n";
     }
 }
 
-TBatchReader TBatchReader::Csv(std::vector<TColumnInfo> columns) {
-    if (columns.empty()) {
+TBatchReader TBatchReader::Csv(std::shared_ptr<const NQdb::TSchema> schema) {
+    if (schema->Columns.empty()) {
         throw std::logic_error("TBatchReader::Csv: no columns");
     }
-    return TBatchReader(std::move(columns), true);
+    return TBatchReader(std::move(schema), true);
 }
 
 TBatchReader TBatchReader::Plan() {
-    return TBatchReader({{.Name = "plan", .Type = {.Type = EType::String}}}, false);
+    return TBatchReader(PlanSchema(), false);
 }
 
-std::vector<TColumnInfo> TBatchReader::Columns() const {
-    std::vector<TColumnInfo> columns;
-    for (const auto& column : Columns_) {
-        columns.push_back(*column);
-    }
-    return columns;
+const std::shared_ptr<const NQdb::TSchema>& TBatchReader::Schema() const {
+    return Schema_;
 }
 
 std::expected<TBatch, std::string> TBatchReader::Read(std::string_view text) {
@@ -224,40 +236,53 @@ std::expected<TBatch, std::string> TBatchReader::Read(std::string_view text) {
         text.remove_prefix(Header_->size());
         Header_.reset();
     }
-    TBatch batch = NewBatch();
+    TBatch batch(Schema_);
+    batch.Buffers_.resize(Values_.size());
+    for (size_t c = 0; c < Values_.size(); ++c) {
+        if (Values_[c] && Values_[c]->Kind == EValueKind::String) {
+            batch.Buffers_[c].Offsets.push_back(0);
+        }
+    }
+    size_t rows = 0;
+    std::vector<bool> nulls(Values_.size());
     if (!Csv_) {
-        ReadLines(text, batch);
-    } else if (auto read = ReadCsv(text, batch); !read) {
+        ReadLines(text, batch, rows);
+    } else if (auto read = ReadCsv(text, batch, rows, nulls); !read) {
         return std::unexpected(read.error());
     }
-    RowsBefore_ += batch.RowCount_;
-    for (auto& column : batch.Columns_) {
-        column.Size_ = batch.RowCount_;
+    RowsBefore_ += rows;
+    for (size_t c = 0; c < Values_.size(); ++c) {
+        auto& buffers = batch.Buffers_[c];
+        const bool strings = !buffers.Offsets.empty();
+        batch.Columns_.push_back(NQdb::TColumn{
+            .Data = reinterpret_cast<char*>(buffers.Data.data()),
+            .Mask = nulls[c] ? buffers.Mask.data() : nullptr,
+            .Offsets = strings ? buffers.Offsets.data() : nullptr,
+            .OffsetWidth = static_cast<uint8_t>(strings ? sizeof(int64_t) : 0),
+        });
     }
-    return batch;
-}
-
-TBatch TBatchReader::NewBatch() const {
-    TBatch batch;
-    for (const auto& info : Columns_) {
-        TColumn column;
-        column.Info_ = info;
-        if (IsText(info->Type.Type)) {
-            column.Offsets_.push_back(0);
-        }
-        batch.Columns_.push_back(std::move(column));
-    }
+    batch.RowSet_ = NQdb::TRowSet{
+        .ColumnCount = static_cast<int64_t>(Values_.size()),
+        .RowCount = static_cast<int64_t>(rows),
+        .Columns = batch.Columns_.data(),
+        .Selection = nullptr,
+        .Hash = nullptr,
+        .Destroy = nullptr,
+        .Private = nullptr,
+        .RefCount = 1,
+    };
     return batch;
 }
 
 // Rows end at LF outside quotes and fields at a comma; a bare NULL is SQL NULL, and only a string
 // is quoted, its quotes doubled.
-std::expected<void, std::string> TBatchReader::ReadCsv(std::string_view text, TBatch& batch) {
+std::expected<void, std::string> TBatchReader::ReadCsv(std::string_view text, TBatch& batch, size_t& rows,
+    std::vector<bool>& nulls) const
+{
     std::string unquoted;
     size_t pos = 0;
     while (pos < text.size()) {
-        for (size_t c = 0; c < batch.Columns_.size(); ++c) {
-            auto& column = batch.Columns_[c];
+        for (size_t c = 0; c < Values_.size(); ++c) {
             std::string_view field;
             bool quoted = false;
             if (text[pos] == '"') {
@@ -267,7 +292,7 @@ std::expected<void, std::string> TBatchReader::ReadCsv(std::string_view text, TB
                 while (true) {
                     const size_t quote = text.find('"', pos);
                     if (quote == std::string_view::npos) {
-                        return std::unexpected(Where(batch, c) + "a quoted field does not end");
+                        return std::unexpected(Where(rows, c) + "a quoted field does not end");
                     }
                     unquoted.append(text.substr(pos, quote - pos));
                     pos = quote + 1;
@@ -283,51 +308,61 @@ std::expected<void, std::string> TBatchReader::ReadCsv(std::string_view text, TB
                 field = text.substr(pos, end - pos);
                 pos = end;
             }
-            const bool last = c + 1 == batch.Columns_.size();
+            const bool last = c + 1 == Values_.size();
             if (pos == text.size()) {
-                return std::unexpected(Where(batch, c) + "the row has no line end");
+                return std::unexpected(Where(rows, c) + "the row has no line end");
             }
             if (text[pos] != (last ? '\n' : ',')) {
-                return std::unexpected(Where(batch, c) + "the row has " + (last ? "more" : "fewer")
+                return std::unexpected(Where(rows, c) + "the row has " + (last ? "more" : "fewer")
                     + " fields than columns");
             }
             ++pos;
             const bool isNull = !quoted && field == "NULL";
-            if (isNull || !column.Nulls_.empty()) {
-                column.Nulls_.resize(batch.RowCount_, 0);
-                column.Nulls_.push_back(isNull ? 1 : 0);
-            }
-            if (IsText(column.Info().Type.Type)) {
+            auto& buffers = batch.Buffers_[c];
+            AppendBit(buffers.Mask, rows, !isNull);
+            nulls[c] = nulls[c] || isNull;
+            const auto& value = Values_[c];
+            bool read = true;
+            if (!value) {
+                read = isNull || field == "?";
+            } else if (value->Kind == EValueKind::String) {
                 if (!isNull) {
-                    column.Chars_.append(field);
+                    buffers.Data.insert(buffers.Data.end(), field.begin(), field.end());
                 }
-                column.Offsets_.push_back(column.Chars_.size());
-            } else if (!AppendFixed(column.Values_, column.Info().Type, field, isNull)) {
+                buffers.Offsets.push_back(static_cast<int64_t>(buffers.Data.size()));
+            } else if (value->Kind == EValueKind::Bool) {
+                read = isNull || field == "true" || field == "false";
+                AppendBit(buffers.Data, rows, !isNull && field == "true");
+            } else {
+                read = AppendFixed(buffers.Data, *value, field, isNull);
+            }
+            if (!read) {
                 constexpr size_t shown = 40;
-                const std::string value = field.size() > shown
+                const std::string shownValue = field.size() > shown
                     ? std::string(field.substr(0, shown)) + "..."
                     : std::string(field);
-                return std::unexpected(Where(batch, c) + "cannot read '" + value + "'");
+                return std::unexpected(Where(rows, c) + "cannot read '" + shownValue + "'");
             }
         }
-        ++batch.RowCount_;
+        ++rows;
     }
     return {};
 }
 
-void TBatchReader::ReadLines(std::string_view text, TBatch& batch) {
-    auto& column = batch.Columns_.front();
+void TBatchReader::ReadLines(std::string_view text, TBatch& batch, size_t& rows) {
+    auto& buffers = batch.Buffers_.front();
     while (!text.empty()) {
         const size_t end = std::min(text.find('\n'), text.size());
-        column.Chars_.append(text.substr(0, end));
-        column.Offsets_.push_back(column.Chars_.size());
-        ++batch.RowCount_;
+        buffers.Data.insert(buffers.Data.end(), text.begin(), text.begin() + end);
+        buffers.Offsets.push_back(static_cast<int64_t>(buffers.Data.size()));
+        ++rows;
         text.remove_prefix(std::min(end + 1, text.size()));
     }
 }
 
-std::string TBatchReader::Where(const TBatch& batch, size_t column) const {
-    return "row " + std::to_string(RowsBefore_ + batch.RowCount_ + 1) + ", column '" + Columns_[column]->Name + "': ";
+std::string TBatchReader::Where(size_t row, size_t column) const {
+    return "row " + std::to_string(RowsBefore_ + row + 1) + ", column '" + std::string(Schema_->Columns[column].Name)
+        + "': ";
 }
 
 } // namespace NClient

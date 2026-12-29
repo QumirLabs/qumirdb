@@ -1,100 +1,47 @@
 #pragma once
 
-#include <cstddef>
+#include <qdb/io/rowset.h>
+#include <qdb/io/schema.h>
+
 #include <cstdint>
 #include <memory>
-#include <span>
-#include <string>
-#include <string_view>
 #include <vector>
 
 namespace NQdb {
 namespace NClient {
 
-// The value kinds of an answer's columns, as qdbd's CSV sink formats them (TValueType).
-enum class EType : uint8_t {
-    Bool,
-    Int8,
-    Int16,
-    Int32,
-    Int64,
-    Int128,
-    UInt8,
-    UInt16,
-    UInt32,
-    UInt64,
-    UInt128,
-    Float32,
-    Float64,
-    // The unscaled value; TColumnType::Scale digits after the point.
-    Decimal64,
-    Decimal128,
-    // Days since 1970-01-01.
-    Date,
-    // Microseconds since 1970-01-01T00:00:00Z.
-    Timestamp,
-    // Microseconds.
-    Interval,
-    String,
-    // A value the server prints as "?"; the column keeps its text.
-    Unknown,
-};
-
-struct TColumnType {
-    EType Type = EType::Int64;
-    int32_t Scale = 0;
-    bool Nullable = false;
-};
-
-struct TColumnInfo {
-    std::string Name;
-    TColumnType Type;
-};
-
-class TBatchReader;
-
-// One column of a batch. A NULL row holds 0 in a fixed-width column and "" in a string column.
-class TColumn {
-public:
-    const TColumnInfo& Info() const;
-    size_t Size() const;
-    bool IsNull(size_t row) const;
-
-    // The values at their storage width: int8_t..int64_t, __int128, uint8_t..uint64_t,
-    // unsigned __int128, float, double; uint8_t 0/1 for Bool; int32_t for Date; int64_t for
-    // Decimal64, Timestamp and Interval; __int128 for Decimal128. Another T is a std::logic_error.
-    template <class T>
-    std::span<const T> Values() const;
-
-    // String and Unknown columns; another column is a std::logic_error.
-    std::string_view String(size_t row) const;
-
-private:
-    friend class TBatchReader;
-
-    std::shared_ptr<const TColumnInfo> Info_;
-    size_t Size_ = 0;
-    std::vector<std::byte> Values_;
-    // Empty when no row is NULL; else one byte per row, 1 for NULL.
-    std::vector<uint8_t> Nulls_;
-    // Of String and Unknown columns: row i is Chars_[Offsets_[i], Offsets_[i + 1]).
-    std::vector<uint64_t> Offsets_;
-    std::string Chars_;
-};
-
-// The rows of one part of the answer. Owns its memory; may move to any thread.
+// The rows of one part of the answer in the engine's layout, which its sinks and host code read.
+// Owns its buffers and shares the answer's schema; may move to any thread.
 class TBatch {
 public:
-    size_t RowCount() const;
-    std::span<const TColumn> Columns() const;
-    // A std::out_of_range past the last column.
-    const TColumn& Column(size_t index) const;
+    TBatch(TBatch&& other) noexcept = default;
+    TBatch& operator=(TBatch&& other) noexcept = default;
+    TBatch(const TBatch&) = delete;
+    TBatch& operator=(const TBatch&) = delete;
+
+    // A column at the width of ValueTypeOf of its type, bools bit-packed, strings as int64
+    // offsets from 0 into their chars. Mask is the Arrow validity bitmap, null when the batch has
+    // no NULL in the column; a NULL holds 0 or "". A column without a value type, which the sinks
+    // print as "?", holds no data.
+    const NQdb::TRowSet& RowSet() const;
+    // The columns with the server's types; the query and its batches share them.
+    const NQdb::TSchema& Schema() const;
 
 private:
     friend class TBatchReader;
 
-    std::vector<TColumn> Columns_;
-    size_t RowCount_ = 0;
+    explicit TBatch(std::shared_ptr<const NQdb::TSchema> schema);
+
+    struct TBuffers {
+        std::vector<uint8_t> Data;
+        std::vector<uint8_t> Mask;
+        std::vector<int64_t> Offsets;
+    };
+
+    std::shared_ptr<const NQdb::TSchema> Schema_;
+    std::vector<TBuffers> Buffers_;
+    std::vector<NQdb::TColumn> Columns_;
+    NQdb::TRowSet RowSet_{};
 };
 
 } // namespace NClient

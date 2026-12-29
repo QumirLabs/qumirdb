@@ -6,8 +6,9 @@ add_library(qdbc
 )
 target_compile_features(qdbc PUBLIC cxx_std_23)
 target_include_directories(qdbc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
-# Nothing of the engine: no qumirdb, no LLVM; qumir_parser reads the schema and the JSON events.
+# The engine's data model and nothing of its runtime: no qumirdb, no LLVM. qumir_parser reads
+# the JSON events.
 target_link_libraries(qdbc
-    PUBLIC coroio
+    PUBLIC coroio qumirdb_data
     PRIVATE coroio_dns qumir_parser
 )

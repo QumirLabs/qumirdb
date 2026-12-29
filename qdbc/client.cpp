@@ -254,12 +254,12 @@ private:
         };
         auto first = co_await ReadEvent();
         if (first && first->Name == "schema") {
-            auto columns = ParseSchema(first->Data);
-            if (!columns) {
+            auto schema = ParseSchema(first->Data);
+            if (!schema) {
                 Close();
-                co_return std::unexpected(Fail(EErrorKind::Protocol, "the schema event: " + columns.error()));
+                co_return std::unexpected(Fail(EErrorKind::Protocol, "the schema event: " + schema.error()));
             }
-            Batches_ = TBatchReader::Csv(std::move(*columns));
+            Batches_ = TBatchReader::Csv(std::move(*schema));
         } else if (!first || first->Name == "error") {
             co_return co_await Last(std::move(first));
         } else if (headers.contains(PlanningHeader)) {
@@ -271,7 +271,7 @@ private:
             Batches_ = TBatchReader::Plan();
             Deferred_ = std::move(first);
         }
-        start.Columns = Batches_->Columns();
+        start.Schema = Batches_->Schema();
         co_return TEvent(std::move(start));
     }
 

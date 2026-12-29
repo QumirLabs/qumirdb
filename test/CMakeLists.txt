@@ -52,9 +52,12 @@ if(QDB_BUILD_DAEMON)
     endif()
 endif()
 if(QDB_BUILD_CLIENT)
-    # qumirdb only for the sink that writes the CSV the client reads.
-    ut(test_qdbc test_qdbc.cpp)
-    target_link_libraries(test_qdbc qdbc)
+    # Without qumirdb: the client and the sinks that write what it reads need qumirdb_data only.
+    add_executable(test_qdbc test_qdbc.cpp)
+    target_link_libraries(test_qdbc qdbc ${GTEST_LIBRARIES})
+    target_include_directories(test_qdbc PRIVATE ${GTEST_INCLUDE_DIRS})
+    target_link_directories(test_qdbc PRIVATE ${GTEST_LIBRARY_DIRS})
+    add_test(NAME test_qdbc COMMAND test_qdbc --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_qdbc.xml)
     if(QDB_BUILD_DAEMON)
         add_dependencies(test_qdbc qdbd)
         target_compile_definitions(test_qdbc PRIVATE

@@ -1,14 +1,15 @@
 #pragma once
 
-#include <qdbc/batch.h>
 #include <qdbc/client.h>
+
+#include <qdb/io/schema.h>
 
 #include <cstddef>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace NQdb {
 namespace NClient {
@@ -40,8 +41,12 @@ private:
     bool HasData_ = false;
 };
 
-// The columns of the `schema` event: the result row type in the qumir core syntax.
-std::expected<std::vector<TColumnInfo>, std::string> ParseSchema(std::string_view text);
+// The columns of the `schema` event, the result row type that PrintTypeText writes, with the
+// types that the engine's TypeParsers build. The schema owns their factory and its names.
+std::expected<std::shared_ptr<const NQdb::TSchema>, std::string> ParseSchema(std::string_view text);
+
+// The schema of an answer without execution: one string column "plan".
+std::shared_ptr<const NQdb::TSchema> PlanSchema();
 
 // The `end` event: the totals as JSON, `{}` for an answer without execution.
 std::expected<TEnd, std::string> ParseEnd(std::string_view json);

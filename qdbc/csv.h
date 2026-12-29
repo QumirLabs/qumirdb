@@ -2,6 +2,9 @@
 
 #include <qdbc/batch.h>
 
+#include <qdb/io/schema.h>
+#include <qdb/io/value_type.h>
+
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -16,26 +19,28 @@ namespace NClient {
 // Reads the `rows` events of one answer, a batch per event.
 class TBatchReader {
 public:
-    // CSV rows of `columns` as qdbd's TCsvSink writes them; the first event begins with the header
-    // line. `columns` must not be empty.
-    static TBatchReader Csv(std::vector<TColumnInfo> columns);
-    // The plan text of an answer without execution: one String column "plan", a row per line.
+    // CSV rows of the columns of `schema` (ParseSchema) as qdbd's TCsvSink writes them; the first
+    // event begins with the header line.
+    static TBatchReader Csv(std::shared_ptr<const NQdb::TSchema> schema);
+    // The plan text of an answer without execution: one string column "plan", a row per line.
     static TBatchReader Plan();
 
-    std::vector<TColumnInfo> Columns() const;
+    const std::shared_ptr<const NQdb::TSchema>& Schema() const;
 
     // The batch of the text of one `rows` event; an error names the row and the column.
     std::expected<TBatch, std::string> Read(std::string_view text);
 
 private:
-    TBatchReader(std::vector<TColumnInfo> columns, bool csv);
+    TBatchReader(std::shared_ptr<const NQdb::TSchema> schema, bool csv);
 
-    TBatch NewBatch() const;
-    std::expected<void, std::string> ReadCsv(std::string_view text, TBatch& batch);
-    static void ReadLines(std::string_view text, TBatch& batch);
-    std::string Where(const TBatch& batch, size_t column) const;
+    std::expected<void, std::string> ReadCsv(std::string_view text, TBatch& batch, size_t& rows,
+        std::vector<bool>& nulls) const;
+    static void ReadLines(std::string_view text, TBatch& batch, size_t& rows);
+    std::string Where(size_t row, size_t column) const;
 
-    std::vector<std::shared_ptr<const TColumnInfo>> Columns_;
+    std::shared_ptr<const NQdb::TSchema> Schema_;
+    // ValueTypeOf of each column; nullopt for one that the sinks print as "?".
+    std::vector<std::optional<NQdb::TValueType>> Values_;
     bool Csv_ = true;
     // The column names the first CSV event begins with, until it has come.
     std::optional<std::string> Header_;
