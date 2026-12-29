@@ -30,6 +30,7 @@
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/pipeline.h>
 #include <qdb/plan/types/date.h>
+#include <qdb/plan/types/type_text.h>
 #include <qdb/scheduler/impl/threaded_scheduler.h>
 #include <qdb/scheduler/channel.h>
 #include <qdb/scheduler/connections/local.h>
@@ -40,6 +41,9 @@
 #include <qdb/lang/sql/parser.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
+#include <qumir/parser/core/lexer.h>
+#include <qumir/parser/core/parser.h>
+#include <qumir/parser/core/printer.h>
 
 #include <llvm/Support/JSON.h>
 
@@ -2397,6 +2401,9 @@ TEST(DistributedHttp, QueryResultAndErrorKeepTheirStatusCodes) {
 
 namespace {
 
+// The row type that the first part of TPartsProbe carries.
+constexpr const char* ProbeSchema = "<struct (x i64)>";
+
 // Plays the gateway and its query actor: answers in two parts, the second `last`, rows or an
 // error, and keeps the confirms of its client. A client that takes the progress gets it with the
 // parts, and a part of progress alone between them.
@@ -2424,6 +2431,7 @@ public:
                 .Response = "x\n1\n",
                 .Timing = TQueryTiming{.Rows = 1, .Planning = 0.1, .KernelBuild = 0.2, .JitLLVM = 0.3},
                 .Progress = Progress({.WindowBound = 10, .CloseDelay = 1500, .Dropped = {.Late = 1}}),
+                .Schema = ProbeSchema,
                 .More = true,
                 .Seq = 1,
             });
@@ -2556,7 +2564,8 @@ TEST(DistributedHttp, EventStreamAnswersRowsProgressAndTheEnd) {
         "X-Qdb-KernelBuild-Seconds: 0.200000\r\n"
         "X-Qdb-Planning-Seconds: 0.100000\r\n"
         "\r\n"
-        + chunk("event: rows\ndata: x\ndata: 1\ndata: \n\n"
+        + chunk(std::string("event: schema\ndata: ") + ProbeSchema + "\n\n"
+            "event: rows\ndata: x\ndata: 1\ndata: \n\n"
             "event: progress\ndata: {\"window_bound\":10,\"close_delay_ms\":1.500,\"late_rows\":1,"
             "\"late_window_rows\":0,\"duplicate_rows\":0}\n\n")
         + chunk("event: progress\ndata: {\"window_bound\":20,\"close_delay_ms\":12345.678,\"late_rows\":2,"
@@ -7101,7 +7110,9 @@ TEST(DistributedScheduler, QueryActorSendsTheProgressOfAStream) {
         uint64_t bound = 0;
         size_t progress = 0;
         TDroppedRows dropped;
-        for (size_t i = 0; i + 1 < events.size(); ++i) {
+        // The row type comes first.
+        EXPECT_EQ(events.front().first, "schema");
+        for (size_t i = 1; i + 1 < events.size(); ++i) {
             const auto& [name, data] = events[i];
             if (name == "rows") {
                 rows += data;
@@ -7215,7 +7226,8 @@ TEST(DistributedScheduler, EventStreamOfAQueryThatFailsLateEndsWithAnErrorEvent)
     ASSERT_FALSE(events.empty());
     std::string rows;
     for (size_t i = 0; i + 1 < events.size(); ++i) {
-        EXPECT_TRUE(events[i].first == "rows" || events[i].first == "progress") << events[i].first;
+        EXPECT_TRUE(events[i].first == "schema" || events[i].first == "rows" || events[i].first == "progress")
+            << events[i].first;
         if (events[i].first == "rows") {
             rows += events[i].second;
         }
@@ -7296,11 +7308,89 @@ TEST(DistributedScheduler, WindowGroupsPastTheCapEndTheAnswerWithTheError) {
         } else {
             const auto events = ParseEvents(body.Data);
             ASSERT_FALSE(events.empty());
-            EXPECT_EQ(events.front().first, "rows");
+            EXPECT_EQ(events.front().first, "schema");
             EXPECT_EQ(events.back().first, "error");
             EXPECT_NE(events.back().second.find(error), std::string::npos) << events.back().second;
         }
         run.ExpectStopped(cluster);
+    }
+}
+
+// The event-stream answer starts with a `schema` event: the result row type in qumir core syntax, one
+// data line that the plain qumir parser reads back, also for an empty result. The plain answer, the
+// HTTP/1.0 one and EXPLAIN have none.
+TEST(DistributedHttp, SchemaEventCarriesTheResultRowType) {
+    TQueryCluster cluster;
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TDecimalsCompiler compiler;
+    const auto answer = [&](const std::string& sql, const std::string& headers, const char* status = "200 OK") {
+        TStreamedRun run(sql, headers);
+        run.Start(cluster, compiler);
+        run.Read(cluster);
+        cluster.Cluster.PumpUntil([&] {
+            return run.Handled;
+        });
+        EXPECT_TRUE(run.Handled);
+        EXPECT_FALSE(run.Failure);
+        EXPECT_TRUE(run.Output.starts_with(std::string("HTTP/1.1 ") + status + "\r\n")) << run.Output.substr(0, 1000);
+        return run.Output;
+    };
+    // The text reads back with the plain qumir parser and prints the same.
+    const auto reprint = [](const std::string& text) {
+        std::istringstream input(text);
+        NQumir::NAst::NCore::TTokenStream tokens(input);
+        NQumir::NAst::TTypeFactory types;
+        auto parsed = NQumir::NAst::NCore::ParseType(tokens, types);
+        EXPECT_TRUE(parsed.has_value()) << text;
+        EXPECT_TRUE(tokens.Next().IsEof()) << text;
+        return parsed ? NQumir::NAst::NCore::PrintType(*parsed) : std::string();
+    };
+    const auto events = [&](const std::string& output) {
+        return ParseEvents(DecodeChunked(output).Data);
+    };
+    const std::string sse = "Accept: text/event-stream\r\n";
+
+    const std::string wide = "SELECT id, d9, d38, s, CAST('2026-01-01T00:00:00Z' AS TIMESTAMP) AS ts, "
+        "CAST(id AS BIGINT) AS n FROM t LIMIT 3";
+    const auto output = answer(wide, sse);
+    const auto parts = events(output);
+    ASSERT_GE(parts.size(), 3u);
+    EXPECT_EQ(parts[0].first, "schema");
+    EXPECT_EQ(parts[0].second, R"(<struct (id i32) (d9 <named Nullable [<named DECIMAL [9 2]>]>) )"
+        R"((d38 <named Nullable [<named DECIMAL [38 6]>]>) (s string) (ts <named TIMESTAMP [i64]>) (n i64)>)");
+    EXPECT_EQ(reprint(parts[0].second), parts[0].second);
+    EXPECT_EQ(parts[1].first, "rows");
+    EXPECT_EQ(parts.back().first, "end");
+    EXPECT_EQ(output.find("X-Qdb-Schema"), std::string::npos);
+
+    // No row, and the type all the same; names that need |...|, a tab among them. The data is one line
+    // with no raw control byte, so a header or an event line cannot be broken by a name.
+    const auto empty = events(answer("SELECT id AS \"a\"\"b,c\\d\t\", sum(d9) AS total FROM t WHERE id < 0 GROUP BY id",
+        sse));
+    ASSERT_EQ(empty.size(), 2u);
+    EXPECT_EQ(empty[0].first, "schema");
+    EXPECT_EQ(empty[0].second, R"(<struct (|a"b,c\\d\t| i32) (total <named Nullable [<named DECIMAL [38 2]>]>)>)");
+    EXPECT_EQ(reprint(empty[0].second), empty[0].second);
+    EXPECT_TRUE(std::ranges::none_of(empty[0].second, [](unsigned char c) {
+        return c < 0x20 || c == 0x7f;
+    }));
+    EXPECT_EQ(empty[1].first, "end");
+
+    // The plain answer is as it was: no schema anywhere.
+    const auto plain = answer(wide, "");
+    EXPECT_EQ(plain.find("X-Qdb-Schema"), std::string::npos);
+    EXPECT_EQ(plain.find("<struct"), std::string::npos);
+
+    for (const auto& event : events(answer("EXPLAIN SELECT id FROM t", sse))) {
+        EXPECT_NE(event.first, "schema");
+    }
+
+    // A column without a name has no text: the query fails at once instead of hanging.
+    for (const std::string& headers : {std::string(), sse}) {
+        const auto nameless = answer("SELECT id AS \"\" FROM t", headers, "400 Bad Request");
+        EXPECT_NE(nameless.find("the result schema cannot be printed: cannot print an empty identifier\n"),
+            std::string::npos) << nameless;
+        EXPECT_EQ(nameless.find("@ Line"), std::string::npos);
     }
 }
 

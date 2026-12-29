@@ -9,6 +9,7 @@
 #include <qdb/kernel/image.h>
 #include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/ops/source.h>
+#include <qdb/plan/types/type_text.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/scheduler/spec/graph_spec.h>
 
@@ -302,6 +303,8 @@ struct TQueryState {
     uint64_t CloseDelay = 0;
     bool ProgressDue = false;
     std::unique_ptr<TCsvSink> Sink;
+    // The X-Qdb-Schema text, until the first part takes it.
+    std::string SchemaText;
     TClock::time_point ExecuteStart;
     // Set by a cancel that comes while the collector gathers the compute actors.
     bool Cancelled = false;
@@ -417,6 +420,13 @@ struct TQueryActor : public IBehaviorActor {
             const auto& build = *State->Build;
             Logger("Query: lowered for " + std::to_string(build.Settings.Scheduler.WorkerCount) + " workers");
             State->Sink = std::make_unique<TCsvSink>(build.Schema, State->Out);
+            // The printer throws on an empty column name, which SQL here still accepts.
+            try {
+                State->SchemaText = PrintTypeText(build.Lowered->OutputType);
+            } catch (const std::invalid_argument& e) {
+                Complete(std::unexpected(NQumir::TError(std::string("the result schema cannot be printed: ") + e.what())), ctx);
+                return;
+            }
             // One compute actor per live node: the scheduler caps the count at the node count.
             ctx->Send<TSpawnComputeActor>(
                 WellKnownActorId(EWellKnownActors::Scheduler, ctx->Self().NodeId()),
@@ -617,6 +627,7 @@ struct TQueryActor : public IBehaviorActor {
                 .Response = State->TakeOut(),
                 .Timing = State->Build->Timing,
                 .Progress = State->TakeProgress(),
+                .Schema = std::exchange(State->SchemaText, {}),
                 .More = true,
                 .Seq = std::exchange(State->OutSeq, 0),
             });
@@ -743,6 +754,7 @@ void TBaseBehavior::Complete(std::expected<std::string, NQumir::TError> res, TAc
     };
     if (last.Response) {
         last.Progress = State->TakeProgress();
+        last.Schema = std::exchange(State->SchemaText, {});
     }
     // The reply goes first; the stops to other nodes leave with the network drain after this pass.
     if (State->FetchDue) {

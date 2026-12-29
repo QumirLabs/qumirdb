@@ -305,6 +305,8 @@ struct TExecuteQueryResponse {
     std::optional<TQueryTiming> Timing;
     // For a client that takes progress: set when W rose since the last part, the last part too.
     std::optional<TQueryProgress> Progress;
+    // The result row type in qumir core syntax, for X-Qdb-Schema: in the first part of an executed query only.
+    std::string Schema;
     // More parts follow: the client asks for the next one with TFetchQueryResult, and
     // confirms this one with TDataConfirm of Seq once written, which lets the rows flow.
     bool More = false;
