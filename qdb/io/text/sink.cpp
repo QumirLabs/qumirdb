@@ -38,26 +38,6 @@ std::string_view StringViewValue(const TColumn& col, int32_t row) {
     return std::string_view(col.Data + start, static_cast<size_t>(end - start));
 }
 
-template <typename TOffset>
-void CsvWriteEscapedView(std::ostream& out, std::string_view view, char sep) {
-    bool needsQuoting = view.find(sep) != std::string_view::npos
-        || view.find('"') != std::string_view::npos
-        || view.find('\n') != std::string_view::npos;
-    if (!needsQuoting) {
-        out.write(view.data(), static_cast<std::streamsize>(view.size()));
-        return;
-    }
-    out.put('"');
-    for (char c : view) {
-        if (c == '"') {
-            out.write("\"\"", 2);
-        } else {
-            out.put(c);
-        }
-    }
-    out.put('"');
-}
-
 template <typename T>
 std::string_view ToCharsView(std::ostream& out, T value, char* buffer, size_t size) {
     auto [ptr, ec] = std::to_chars(buffer, buffer + size, value);
@@ -225,7 +205,6 @@ void WriteText(std::ostream& out, std::string_view text) {
     out.write(text.data(), static_cast<std::streamsize>(text.size()));
 }
 
-template <typename TOffset>
 void WriteValue(std::ostream& out, const TColumn& col, int32_t row, const std::optional<TValueType>& value) {
     if (IsMasked(col, row)) {
         out << "NULL";
@@ -268,9 +247,7 @@ void WriteValue(std::ostream& out, const TColumn& col, int32_t row, const std::o
         case EValueKind::Bool:
             out << (IsBitSet(col, row) ? "true" : "false");
             return;
-        case EValueKind::String:
-            CsvWriteEscapedView<TOffset>(out, StringViewValue<TOffset>(col, row), ',');
-            return;
+        case EValueKind::String: // Written by WriteCsvString.
         case EValueKind::DictString:
             break;
     }
@@ -295,7 +272,9 @@ void WriteCsvString(std::ostream& out, const TColumn& col, int32_t row, char sep
     const auto view = StringViewValue<TOffset>(col, row);
     bool needsQuoting = view.find(sep) != std::string_view::npos
         || view.find('"') != std::string_view::npos
-        || view.find('\n') != std::string_view::npos;
+        || view.find('\n') != std::string_view::npos
+        // A bare NULL is SQL NULL only (#1382).
+        || view == "NULL";
     if (!needsQuoting) {
         out.write(view.data(), static_cast<std::streamsize>(view.size()));
         return;
@@ -428,7 +407,7 @@ void TCsvSink::Write(const TRowSet& rowSet) {
                     WriteCsvString<int64_t>(Out_, col, row, Separator_);
                 }
             } else {
-                WriteValue<int64_t>(Out_, col, row, value);
+                WriteValue(Out_, col, row, value);
             }
         }
         Out_ << "\n";
