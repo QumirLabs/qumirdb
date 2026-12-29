@@ -68,7 +68,6 @@ These are plans, not features yet.
 ### Next
 
 - Queries over object storage such as S3
-- Streaming
 - Hybrid execution that mixes the WebAssembly, TPDE and LLVM tiers
 
 ### Later
