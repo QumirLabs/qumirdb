@@ -110,6 +110,8 @@ Physical execution:
   and ownership of allocation failures.
 - [Dispatch](dispatch.md) - stage kernels, the driver that calls them, and who
   owns batches and state.
+- [Streaming](streaming.md) - stream tables, HOP windows, event-time
+  watermarks, late and duplicate rows, and the progress of a streamed answer.
 - [String values](string_values.md) - borrowed/owned string representations for
   filtering and aggregation, including dual lookup/storage key types. SQL
   strings read from dictionary-encoded Parquet columns are `DictString` by

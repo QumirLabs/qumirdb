@@ -22,15 +22,20 @@ batches and calls the kernel.
 
 ## The stage kernel
 
-A stage kernel has two entries ([#298](https://github.com/QumirLabs/qumirdb/issues/298),
+A stage kernel has three entries ([#298](https://github.com/QumirLabs/qumirdb/issues/298),
 `qdb/kernel/abi.h`):
 
 - `create(params) -> state`. The params hold the query's regular expressions, the
-  string arena of the task (none in the browser) and the words of the stage:
-  numbers from the plan such as key columns or a limit. The host never looks into
-  the state.
+  string arena of the task (none in the browser), the words of the stage:
+  numbers from the plan such as key columns or a limit, and the task's counters
+  (none in the browser either), where the kernel reports numbers and a query
+  error. The host never looks into the state.
 - `execute(state, port, input, output) -> status`. It takes at most one input
   batch and fills at most one output batch. A null input ends its port.
+- `flush(state, port, bound, output) -> answer`. It takes a watermark of input
+  `port` on a stream ([streaming](streaming.md#through-the-graph)): the kernel
+  fills an output and is called again, passes the bound on, or holds it until a
+  later call.
 
 | Status | Meaning |
 |---|---|
