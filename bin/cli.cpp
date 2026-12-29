@@ -137,7 +137,8 @@ std::optional<EExplainMode> ParseExplainMode(std::string_view value) {
 
 struct TCliOptions {
     ESyntax Syntax = ESyntax::Sql;
-    std::string DataDir = ".";
+    // --data; the current directory without it.
+    std::optional<std::string> DataDir;
     TFormatSpec Format;
     bool Verbose = false;
     bool Timing = false;
@@ -308,7 +309,7 @@ int RunQuery(
     {
         try {
             const auto path = syntax == ESyntax::Sql
-                ? NQdb::TableFilePath(config.DataDir, table, NQdb::TableExtensions)
+                ? NQdb::TableFilePath(config.DataDir.value_or("."), table, NQdb::TableExtensions)
                 : std::string(table);
             return NQumir::MakeIntrusive<NQdb::TSourceOperator>(types, NQdb::OpenTable(path), path);
         } catch (const std::exception& e) {
@@ -414,7 +415,7 @@ void DescribeTable(std::string_view table, const TCliOptions& config) {
         return;
     }
     try {
-        const auto path = NQdb::TableFilePath(config.DataDir, table, NQdb::TableExtensions);
+        const auto path = NQdb::TableFilePath(config.DataDir.value_or("."), table, NQdb::TableExtensions);
         const auto opened = NQdb::OpenTable(path);
         NQumir::NAst::TTypeFactory types;
         // The schema's names view the table, so the table must outlive it.
@@ -556,7 +557,7 @@ int RunInput(const std::string& queryFile, const TCliOptions& config, TRun run) 
 using NQdb::NClient::EType;
 using TLoop = NNet::TLoop<NNet::TDefaultPoller>;
 
-// "host:port[,host:port...]"; the port follows the last ':', so a host may be an IPv6 literal.
+// "host:port[,host:port...]"; the port follows the last ':', so an IPv6 host is [::1] or ::1.
 std::optional<std::vector<NQdb::NClient::TEndpoint>> ParseEndpoints(std::string_view text) {
     std::vector<NQdb::NClient::TEndpoint> endpoints;
     while (true) {
@@ -571,7 +572,11 @@ std::optional<std::vector<NQdb::NClient::TEndpoint>> ParseEndpoints(std::string_
         if (ec != std::errc() || end != digits.data() + digits.size() || port == 0) {
             return std::nullopt;
         }
-        endpoints.push_back({.Host = std::string(item.substr(0, colon)), .Port = port});
+        auto host = item.substr(0, colon);
+        if (host.size() > 2 && host.front() == '[' && host.back() == ']') {
+            host = host.substr(1, host.size() - 2);
+        }
+        endpoints.push_back({.Host = std::string(host), .Port = port});
         if (item.size() == text.size()) {
             return endpoints;
         }
@@ -706,6 +711,18 @@ T Await(TLoop& loop, NNet::TFuture<T> future) {
     return future.await_resume();
 }
 
+// Whether `text` has no token, as an empty or comment-only input, which runs nothing locally.
+bool IsBlank(const std::string& text) {
+    std::istringstream in(text);
+    NQdb::NSql::TTokenStream tokens(in);
+    try {
+        return tokens.Next().IsEof();
+    } catch (const std::runtime_error&) {
+        // qdbd reports the lexer error.
+        return false;
+    }
+}
+
 // Runs the statement of `in` on qdbd and prints its answer as a local run does; 1 on an error.
 int RunRemote(NQdb::NClient::TClient& client, TLoop& loop, std::istream& in, const TCliOptions& config) {
     using namespace NQdb::NClient;
@@ -713,13 +730,21 @@ int RunRemote(NQdb::NClient::TClient& client, TLoop& loop, std::istream& in, con
         std::cerr << ToString(error) << "\n";
         return 1;
     };
-    auto query = Await(loop, client.Query(std::string(std::istreambuf_iterator<char>(in), {})));
+    std::string sql(std::istreambuf_iterator<char>(in), {});
+    if (IsBlank(sql)) {
+        return 0;
+    }
+    auto query = Await(loop, client.Query(std::move(sql)));
     if (!query) {
         return fail(query.error());
     }
     auto event = Await(loop, query->Next());
     if (!event) {
         return fail(event.error());
+    }
+    if (!std::holds_alternative<TStart>(*event)) {
+        std::cerr << "the answer of qdbd does not begin with its columns\n";
+        return 1;
     }
     // The sink schema's names view the columns of `start`.
     const auto start = std::get<TStart>(std::move(*event));
@@ -768,7 +793,7 @@ int RunRemote(NQdb::NClient::TClient& client, TLoop& loop, std::istream& in, con
 
 // The setting of the local engine that a run on qdbd cannot take, if one is given.
 std::optional<std::string_view> LocalOnlyOption(const TCliOptions& config, bool engineSettings) {
-    if (config.DataDir != ".") {
+    if (config.DataDir) {
         return "--data";
     }
     if (engineSettings) {
@@ -801,9 +826,14 @@ int RunConnected(const std::string& queryFile, const TCliOptions& config, bool e
     NNet::TInitializer init;
     TLoop loop;
     NQdb::NClient::TClient client(loop.Poller(), {.Endpoints = std::move(*endpoints)});
-    return RunInput(queryFile, config, [&](std::istream& in, const TCliOptions& current) {
-        return RunRemote(client, loop, in, current);
-    });
+    try {
+        return RunInput(queryFile, config, [&](std::istream& in, const TCliOptions& current) {
+            return RunRemote(client, loop, in, current);
+        });
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << "\n";
+        return 1;
+    }
 }
 #endif
 

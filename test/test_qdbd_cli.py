@@ -347,6 +347,10 @@ class TestQdbConnect(unittest.TestCase):
                     self.assertEqual(re.sub(r"[\d.e-]+ seconds", "", remote.stderr),
                                      re.sub(r"[\d.e-]+ seconds", "", local.stderr))
 
+    def test_input_without_a_statement_runs_nothing(self):
+        r = self.remote("-- no statement\n")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
     def test_server_error_exits_with_one(self):
         r = self.remote("SELECT * FROM missing")
         self.assertEqual(r.returncode, 1, r.stderr)
