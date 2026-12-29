@@ -529,6 +529,14 @@ std::unordered_map<const IOperator*, uint64_t> RowsOnJoinLanes(const TOperatorPt
     return joins;
 }
 
+// The event time of HOP over a stream; the plan checked that it traces.
+const TEventTime& EventTimeOf(const TStreamProperty& stream) {
+    if (!stream.EventTime) {
+        throw std::logic_error(std::string("scheduler lowering: ") + stream.EventTime.error().what());
+    }
+    return *stream.EventTime;
+}
+
 // The event time of a plan over a windowed aggregate of a stream, of which a plan has one scan at
 // most: the windowed aggregate closes its windows on the watermark of that scan.
 std::optional<TEventTime> PlanEventTime(const TOperatorPtr& root) {
@@ -536,7 +544,7 @@ std::optional<TEventTime> PlanEventTime(const TOperatorPtr& root) {
     if (!stream.Unbounded || stream.Windows != TStreamProperty::EWindows::Aggregated) {
         return std::nullopt;
     }
-    return *stream.EventTime;
+    return EventTimeOf(stream);
 }
 
 class TSchedulerGraphLowerer {
@@ -1375,7 +1383,7 @@ public:
             sink.Window = TAggregateWindow{
                 .Column = start - input.Fields.begin(),
                 .Width = NKernel::FixedValueWidth(start->second),
-                .Late = stream.EventTime->Table->Lateness().Late,
+                .Late = EventTimeOf(stream).Table->Lateness().Late,
                 .MaxGroups = static_cast<int64_t>(Settings_.Stream.MaxWindowGroups),
                 .Time = ValueTypeOf(start->second)->Kind,
             };
