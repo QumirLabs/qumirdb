@@ -29,7 +29,7 @@
 #include <qdb/plan/build.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/pipeline.h>
-#include <qdb/plan/types/date.h>
+#include <qdb/plan/types/literals.h>
 #include <qdb/plan/types/type_text.h>
 #include <qdb/scheduler/impl/threaded_scheduler.h>
 #include <qdb/scheduler/channel.h>

@@ -4,6 +4,19 @@ pkg_check_modules(PARQUET REQUIRED IMPORTED_TARGET parquet)
 pkg_check_modules(PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
 find_package(LLVM REQUIRED CONFIG)
 
+# The data model without the runtime: row sets, schemas, the qdb types with their text,
+# and the text sinks. The client library links it, so it needs nothing but qumir_parser.
+add_library(qumirdb_data STATIC
+    io/row_layouts.cpp
+    io/rowset_ops.cpp
+    io/text/sink.cpp
+    plan/types/date.cpp
+    plan/types/type_text.cpp
+)
+target_include_directories(qumirdb_data PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_compile_features(qumirdb_data PUBLIC cxx_std_23)
+target_link_libraries(qumirdb_data PUBLIC qumir_parser)
+
 add_library(qumirdb
     compiler/query.cpp
     utils/sha1.cpp
@@ -25,12 +38,9 @@ add_library(qumirdb
     io/synthetic/source.cpp
     io/synthetic/table.cpp
     io/lateness.cpp
-    io/row_layouts.cpp
-    io/rowset_ops.cpp
     io/string_codes.cpp
     io/table_cache.cpp
     io/table_files.cpp
-    io/text/sink.cpp
     plan/ops/source.cpp
     plan/ops/filter.cpp
     plan/ops/project.cpp
@@ -80,8 +90,7 @@ add_library(qumirdb
     plan/passes/cte_reuse.cpp
     plan/pipeline.cpp
     plan/plan_print.cpp
-    plan/types/date.cpp
-    plan/types/type_text.cpp
+    plan/types/literals.cpp
     plan/build.cpp
     plan/sql_lowering.cpp
     kernel/query_modules.cpp
@@ -151,6 +160,7 @@ else()
     )
 endif()
 target_link_libraries(qumirdb PUBLIC
+    qumirdb_data
     PkgConfig::ARROW
     PkgConfig::PARQUET
     PkgConfig::PCRE2
@@ -274,6 +284,8 @@ target_include_directories(qumirdb PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 # everything that decides the body behind a name: the oz libraries, the C++ that generates
 # kernels and their types, and the Qumir compiler. The build computes it into a constant.
 get_target_property(sources qumirdb SOURCES)
+get_target_property(dataSources qumirdb_data SOURCES)
+list(APPEND sources ${dataSources})
 string(REPLACE "${CMAKE_CURRENT_SOURCE_DIR}/" "" sources "${sources}")
 # A path in a generator expression follows : or , and stops the build as an unreadable file.
 list(FILTER sources INCLUDE REGEX "(^|[:,])(kernel|modules|plan/types)/")

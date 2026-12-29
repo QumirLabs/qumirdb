@@ -4,6 +4,7 @@
 #include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
+#include <qdb/plan/types/literals.h>
 #include <qdb/utils/nesting.h>
 
 #include <qumir/optional.h>

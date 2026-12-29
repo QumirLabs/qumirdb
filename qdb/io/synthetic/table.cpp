@@ -1,6 +1,6 @@
 #include "table.h"
 
-#include <qdb/plan/types/date.h>
+#include <qdb/plan/types/literals.h>
 #include <qdb/utils/config.h>
 
 #include <algorithm>
