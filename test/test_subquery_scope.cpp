@@ -5,7 +5,7 @@
 #include <qdb/plan/build.h>
 #include <qdb/plan/ops/cte_ref.h>
 #include <qdb/plan/ops/source.h>
-#include <qdb/sql/parser.h>
+#include <qdb/lang/sql/parser.h>
 
 #include <expected>
 #include <memory>

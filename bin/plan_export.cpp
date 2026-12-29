@@ -43,8 +43,8 @@
 #include <qdb/scheduler/lowering/scan_split.h>
 #include <qdb/scheduler/pipeline_window.h>
 #include <qdb/scheduler/settings/settings.h>
-#include <qdb/sexp/printer.h>
-#include <qdb/sql/parser.h>
+#include <qdb/lang/sexp/printer.h>
+#include <qdb/lang/sql/parser.h>
 
 #include <qumir/codegen/llvm/llvm_codegen.h>
 #include <qumir/codegen/llvm/llvm_initializer.h>

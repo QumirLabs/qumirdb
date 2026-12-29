@@ -2,7 +2,7 @@
 
 #include <qdb/kernel/annotate_type.h>
 #include <qdb/plan/ops/operator.h>
-#include <qdb/sql/ast.h>
+#include <qdb/lang/sql/ast.h>
 
 #include <qumir/error.h>
 

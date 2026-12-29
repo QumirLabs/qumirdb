@@ -9,9 +9,9 @@
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/window.h>
 #include <qdb/plan/pipeline.h>
-#include <qdb/sexp/parser.h>
-#include <qdb/sexp/printer.h>
-#include <qdb/sql/parser.h>
+#include <qdb/lang/sexp/parser.h>
+#include <qdb/lang/sexp/printer.h>
+#include <qdb/lang/sql/parser.h>
 
 #include <qumir/parser/ast.h>
 #include <qumir/parser/core/lexer.h>

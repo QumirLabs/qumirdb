@@ -12,7 +12,7 @@
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/pipeline.h>
 #include <qdb/plan/types/nullable.h>
-#include <qdb/sql/parser.h>
+#include <qdb/lang/sql/parser.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 

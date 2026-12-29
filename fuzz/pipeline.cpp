@@ -8,7 +8,7 @@
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/type_text.h>
-#include <qdb/sql/ast.h>
+#include <qdb/lang/sql/ast.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 #include <qumir/error.h>

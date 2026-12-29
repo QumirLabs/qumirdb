@@ -27,7 +27,7 @@
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
 #include <qdb/scheduler/lowering/scan_split.h>
-#include <qdb/sql/parser.h>
+#include <qdb/lang/sql/parser.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 

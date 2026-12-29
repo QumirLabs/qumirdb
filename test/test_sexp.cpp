@@ -17,8 +17,8 @@
 #include <qdb/plan/plan_print.h>
 #include <qdb/plan/clone_operator.h>
 #include <qdb/plan/passes/flatten_joins.h>
-#include <qdb/sexp/parser.h>
-#include <qdb/sexp/printer.h>
+#include <qdb/lang/sexp/parser.h>
+#include <qdb/lang/sexp/printer.h>
 
 #include <qumir/parser/core/lexer.h>
 #include <qumir/parser/core/parser.h>

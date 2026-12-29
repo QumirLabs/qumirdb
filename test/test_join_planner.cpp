@@ -19,7 +19,7 @@
 #include <qdb/plan/passes/runtime_filters.h>
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/types/nullable.h>
-#include <qdb/sexp/parser.h>
+#include <qdb/lang/sexp/parser.h>
 
 #include <algorithm>
 #include <functional>

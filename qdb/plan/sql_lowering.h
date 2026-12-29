@@ -5,7 +5,7 @@
 #include <qdb/plan/ops/operator.h>
 #include <qdb/plan/ops/sort.h>
 #include <qdb/plan/ops/window.h>
-#include <qdb/sql/ast.h>
+#include <qdb/lang/sql/ast.h>
 
 #include <qumir/error.h>
 #include <qumir/parser/ast.h>

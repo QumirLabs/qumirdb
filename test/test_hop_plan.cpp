@@ -15,7 +15,7 @@
 #include <qdb/plan/plan_print.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/scheduler/settings/settings.h>
-#include <qdb/sexp/parser.h>
+#include <qdb/lang/sexp/parser.h>
 
 #include <qumir/parser/core/lexer.h>
 #include <qumir/parser/core/parser.h>

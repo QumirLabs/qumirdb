@@ -10,7 +10,7 @@
 #include <qdb/plan/passes/column_pruning.h>
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/types/type_text.h>
-#include <qdb/sexp/parser.h>
+#include <qdb/lang/sexp/parser.h>
 
 #include <qumir/parser/core/lexer.h>
 #include <qumir/parser/core/parser.h>

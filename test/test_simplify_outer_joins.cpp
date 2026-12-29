@@ -1,5 +1,5 @@
 #include <qdb/plan/passes/simplify_outer_joins.h>
-#include <qdb/sql/parser.h>
+#include <qdb/lang/sql/parser.h>
 
 #include <gtest/gtest.h>
 

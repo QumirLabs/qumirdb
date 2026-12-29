@@ -17,9 +17,9 @@
 #include <qdb/plan/ops/sort.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/pipeline.h>
-#include <qdb/sexp/parser.h>
-#include <qdb/sexp/printer.h>
-#include <qdb/sql/parser.h>
+#include <qdb/lang/sexp/parser.h>
+#include <qdb/lang/sexp/printer.h>
+#include <qdb/lang/sql/parser.h>
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>

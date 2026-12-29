@@ -25,13 +25,13 @@
 #include <qdb/plan/passes/column_pruning.h>
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/pipeline.h>
-#include <qdb/sexp/parser.h>
+#include <qdb/lang/sexp/parser.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
-#include <qdb/sql/parser.h>
+#include <qdb/lang/sql/parser.h>
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>

@@ -45,12 +45,12 @@ add_library(qumirdb
     plan/ops/cte_ref.cpp
     plan/ops/cte_consumer.cpp
     plan/ops/hop.cpp
-    sexp/printer.cpp
-    sexp/parser.cpp
-    sql/ast.cpp
-    sql/lexer.cpp
-    sql/parser.cpp
-    sql/printer.cpp
+    lang/sexp/printer.cpp
+    lang/sexp/parser.cpp
+    lang/sql/ast.cpp
+    lang/sql/lexer.cpp
+    lang/sql/parser.cpp
+    lang/sql/printer.cpp
     plan/passes/const_eval.cpp
     plan/passes/unbound_vars.cpp
     plan/passes/typing.cpp
