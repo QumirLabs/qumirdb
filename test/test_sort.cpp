@@ -490,7 +490,7 @@ TEST_P(SortKernelTask, KeepsEachBatchUntilItsLastRowIsOutput) {
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
     TKeptInputs kept;
-    TKernelTaskScope keptScope(kept, nullptr);
+    TKernelTaskScope keptScope(kept);
     TStringArena strings;
     const TKernelParams params{.Strings = &strings, .Words = plan.Words.data()};
     auto* state = slot.Call<TKernelCreateFn>(0, &params);

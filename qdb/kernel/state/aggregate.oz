@@ -776,10 +776,9 @@
       (return (call qdb_kernel_need_input 0))))
 
   ;; Takes a watermark of input 0 (EKernelFlush): each call emits the next window that starts before
-  ;; the bound, reports its close (qdb_kernel_window_closed) and answers Output; once none is left it
-  ;; drops the windows that went out and passes the bound on, which the query's progress reports
-  ;; (wiki Stream-correctness-plan, stage 6). The host calls it only between batches, so no row
-  ;; arrives within a flush.
+  ;; the bound and answers Output; once none is left it drops the windows that went out and passes
+  ;; the bound on, which the query's progress reports (wiki Stream-correctness-plan, stage 6). The
+  ;; host calls it only between batches, so no row arrives within a flush.
   (fun qdb_windowed_aggregate_flush
        ((var state <ptr u8>)
         (var port i64)
@@ -794,7 +793,6 @@
       (var next = (field windowed Emitted))
       (if (&& (< next (field windowed Count)) (< (field (index windows next) Start) (field windowed Bound)))
         (block
-          (call qdb_kernel_window_closed (field (index windows next) Start))
           (if (! (call qdb_windowed_aggregate_emit states output))
             (block (call qdb_kernel_fail "windowed aggregate: a window failed to finalize")))
           (return (call qdb_kernel_flush_output))))

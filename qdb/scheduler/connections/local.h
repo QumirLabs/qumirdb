@@ -97,7 +97,7 @@ private:
     size_t FetchId_ = 0;
     // The consumer's: the last watermark it sent, whether that was an idle mark, the highest
     // time a lane brought, and whether a lane ever sent an idle mark.
-    uint64_t SentWatermark_ = 0;
+    TWatermark SentWatermark_;
     bool SentIdle_ = false;
     uint64_t HighestWatermark_ = 0;
     bool SawIdle_ = false;

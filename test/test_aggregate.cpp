@@ -3119,12 +3119,10 @@ using TWindows = std::vector<TWindowGroups>;
 // HOP's bound promises that every later row belongs to windows that start at or after it,
 // so a bound closes exactly the windows that start before it: not the one that starts at
 // it, which later rows still reach, and a bound between two starts closes the earlier
-// one. The windows go out in start order, a batch each, and the bound after them. Each
-// window a bound closes is reported once; those the end of the input emits are not.
+// one. The windows go out in start order, a batch each, and the bound after them.
 TEST_P(WindowedAggregateKernelTask, ClosesTheWindowsThatStartBeforeTheBound) {
     const auto kernel = Compile();
     NTest::TStageKernelRun run(kernel.Slot, Words(kernel));
-    run.RecordClosedWindows();
     TWindowedBatch first({{0, 1, 1}, {0, 2, 2}, {0, 1, 3}, {10, 1, 4}});
     run.Add(first.RowSet());
     // Window 0 opened in the batch before.
@@ -3133,16 +3131,13 @@ TEST_P(WindowedAggregateKernelTask, ClosesTheWindowsThatStartBeforeTheBound) {
     run.PushWatermark(10);
     run.Run();
     EXPECT_EQ(WindowsOf(run.TakeOutputs()), (TWindows{{0, {{1, 4}, {2, 9}}}}));
-    EXPECT_EQ(run.TakeClosedWindows(), (std::vector<uint64_t>{0}));
 
     TWindowedBatch third({{10, 1, 8}, {30, 1, 9}});
     run.Add(third.RowSet());
     run.PushWatermark(25);
     run.Run();
     EXPECT_EQ(WindowsOf(run.TakeOutputs()), (TWindows{{10, {{1, 12}, {2, 5}}}, {20, {{1, 6}}}}));
-    EXPECT_EQ(run.TakeClosedWindows(), (std::vector<uint64_t>{10, 20}));
     EXPECT_EQ(WindowsOf(run.Finish()), (TWindows{{30, {{1, 9}}}}));
-    EXPECT_TRUE(run.TakeClosedWindows().empty());
     EXPECT_EQ(run.Watermarks(), (std::vector<std::pair<size_t, uint64_t>>{{1, 10}, {3, 25}}));
 }
 

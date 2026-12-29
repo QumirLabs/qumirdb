@@ -66,9 +66,6 @@ void qdb_kernel_forget(NQdb::TRowSet* kept);
 // A windowed aggregate holds more groups in its open windows than stream:max_window_groups: throws
 // the query error, with the bound as a time of EValueKind `time`.
 [[noreturn]] void qdb_kernel_window_groups_exceeded(int64_t groups, int64_t limit, uint64_t bound, int64_t time);
-// A windowed aggregate closed the window that starts at `start` on a watermark: the running kernel
-// task keeps it with the time when it records closed windows (TKernelTask::RecordClosedWindows).
-void qdb_kernel_window_closed(uint64_t start);
 
 // The running task's operator instrumentation (exec/instrumentation/operator.h);
 // no-ops when the query is not instrumented.

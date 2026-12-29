@@ -460,11 +460,6 @@ public:
     TSourceTask* Scan() const;
     // The late window rows its kernel dropped (TKernelCounters); any thread may call it.
     uint64_t LateWindowRows() const;
-    // Before the task is scheduled: from then on it keeps the windows its kernel closes on watermarks
-    // (qdb_kernel_window_closed) until TakeClosedWindows. Off by default, as a local run takes none.
-    void RecordClosedWindows();
-    // The windows closed since the last call, with when; any thread may call it.
-    std::vector<TClosedWindows::TWindow> TakeClosedWindows();
 
 private:
     // Fetches what Status_ asks for; port gets the input that answered. Every call
@@ -486,8 +481,6 @@ private:
     TKeptInputs Kept_;
     // Counters_.LateWindowRows as of the last execute.
     std::atomic<uint64_t> LateWindowRows_ = 0;
-    // Null unless RecordClosedWindows.
-    std::unique_ptr<TClosedWindows> ClosedWindows_;
     // Opaque: the kernel's create made it.
     void* State_ = nullptr;
     // What the last execute asked for. The first call has no input, as after

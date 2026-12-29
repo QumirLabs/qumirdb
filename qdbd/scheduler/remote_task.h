@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -253,10 +254,8 @@ struct TRemoteSinkState {
     TActorNotificationChannel& ActorChannel;
     const TRemoteStreamLimits Limits;
     // Actor only, set by the compute actor: the dropped rows its watermarks and finish carry
-    // (TWatermarkMessage::Dropped, TFinish::Dropped), and the closed windows a watermark of a time
-    // carries (TWatermarkMessage::Closed).
+    // (TWatermarkMessage::Dropped, TFinish::Dropped).
     std::function<TDroppedRows()> TakeDropped;
-    std::function<std::vector<NRemote::TWindowClose>(uint64_t time)> TakeClosed;
     // A row set and its bytes, counted once by the worker, or a watermark of 0 bytes.
     struct TQueued {
         TSlot Item{};
@@ -316,13 +315,13 @@ private:
             ++Popped;
             if (queued.Item.IsWatermark()) {
                 InFlight.push_back(0);
-                NRemote::TWatermarkMessage watermark{.DstTaskId = DstTaskId, .Seq = ++Sent,
-                    .Time = queued.Item.Watermark.Time, .Idle = queued.Item.Watermark.Idle()};
+                const auto& mark = queued.Item.Watermark;
+                const auto age = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - mark.Reached);
+                NRemote::TWatermarkMessage watermark{.DstTaskId = DstTaskId, .Seq = ++Sent, .Time = mark.Time,
+                    .Idle = mark.Idle(), .Age = static_cast<uint64_t>(age.count())};
                 if (TakeDropped) {
                     watermark.Dropped = TakeDropped();
-                }
-                if (TakeClosed) {
-                    watermark.Closed = TakeClosed(watermark.Time);
                 }
                 send(std::move(watermark));
                 return true;

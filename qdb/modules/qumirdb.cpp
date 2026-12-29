@@ -51,7 +51,6 @@ const void* const QumirDbRuntimeSymbolAnchors[] __attribute__((used)) = {
     reinterpret_cast<const void*>(&qdb_kernel_forget),
     reinterpret_cast<const void*>(&qdb_kernel_late_window_row),
     reinterpret_cast<const void*>(&qdb_kernel_window_groups_exceeded),
-    reinterpret_cast<const void*>(&qdb_kernel_window_closed),
     reinterpret_cast<const void*>(&qdb_observe_hash),
     reinterpret_cast<const void*>(&qdb_observe_hash_released),
     reinterpret_cast<const void*>(&qdb_observe_build_table),

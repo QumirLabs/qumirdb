@@ -1427,6 +1427,7 @@ TEST_F(KafkaQuery, ASilentPartitionHoldsTheHopWindows) {
 TEST_F(KafkaQuery, IdlePartitionsHoldNoHopWindows) {
     ASSERT_TRUE(Node.Run("SELECT ts FROM events"));
     Node.AddKafkaTable("stream", Kafka.Brokers(), "events", "idle_timeout = 100");
+    const auto started = std::chrono::steady_clock::now();
     const auto text = std::make_shared<TAnswerText>();
     auto sent = Node.Send("SELECT window_start, count(*) FROM HOP(stream, ts, 4, 4) GROUP BY window_start", text,
         true);
@@ -1441,7 +1442,7 @@ TEST_F(KafkaQuery, IdlePartitionsHoldNoHopWindows) {
     }
     ASSERT_EQ(RowsSoFar(*text), Sorted(expected));
     EXPECT_TRUE(NoMoreRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
-    // The bound rose to 16, W' of 19, and stays there; the windows below it closed once each.
+    // The bound rose to 16, W' of 19, and stays there; the scans reached each bound in the query's run.
     const auto lastBound = [&] {
         std::lock_guard lock(text->Mutex);
         return text->Progress.empty() ? 0 : text->Progress.back().WindowBound;
@@ -1452,18 +1453,15 @@ TEST_F(KafkaQuery, IdlePartitionsHoldNoHopWindows) {
     }
     {
         std::lock_guard lock(text->Mutex);
+        const auto run = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count();
         uint64_t bound = 0;
-        std::vector<uint64_t> closed;
         for (const auto& progress : text->Progress) {
             EXPECT_GT(progress.WindowBound, bound);
             bound = progress.WindowBound;
-            for (const auto& window : progress.Closed) {
-                closed.push_back(window.Start);
-            }
+            EXPECT_LE(progress.CloseDelay, static_cast<uint64_t>(run));
         }
         EXPECT_EQ(bound, 16u);
-        std::ranges::sort(closed);
-        EXPECT_EQ(closed, (std::vector<uint64_t>{0, 4, 8, 12}));
     }
     // Partition 2 back with 5, below W.
     Kafka.Produce("events", 2, Value(std::vector{MakeRow(5)}));

@@ -892,8 +892,7 @@ void BindScanRuntimeFilters(const TParquetScanNode& node, const TNodeTaskContext
 TSourceTask& ScanTask(const TParquetScanNode& node, TTaskNode& task);
 
 // The kernel task MakeNodeTask built for `node`, held by `task`, when its pipeline ends in a windowed
-// aggregate, which drops the late rows of closed windows (TKernelTask::LateWindowRows) and may record
-// the windows it closes (TKernelTask::RecordClosedWindows); null otherwise.
+// aggregate, which drops the late rows of closed windows (TKernelTask::LateWindowRows); null otherwise.
 TKernelTask* WindowedAggregateTask(const TNodeSpec& node, const TTaskNode& task);
 
 // Binds probe `index` of the scan task MakeNodeTask built for `node`, held by `task`.

@@ -1,6 +1,7 @@
 #include <qdb/scheduler/lowering/task_factory.h>
 
 #include <algorithm>
+#include <chrono>
 #include <stdexcept>
 
 namespace NQdb::NScheduler::NLowering {
@@ -23,9 +24,11 @@ std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode(bool watermark)
     if (watermark) {
         code->Watermark = [](void* state) {
             const auto& source = *static_cast<TSchedulerSourceState*>(state)->Source;
+            // TSourceTask keeps the first one that rises, as the scan reached it.
             return TWatermark{
                 .Tag = source.Idle() ? TWatermark::IdleTag : TWatermark::ActiveTag,
                 .Time = source.Watermark(),
+                .Reached = std::chrono::steady_clock::now(),
             };
         };
         code->DroppedRows = [](void* state) {

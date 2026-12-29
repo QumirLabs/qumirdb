@@ -3,11 +3,9 @@
 #include <qdb/kernel/allocator.h>
 
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 namespace NQumir {
@@ -56,24 +54,6 @@ private:
     size_t Bytes_ = 0;
 };
 
-// The windows a windowed aggregate closed on watermarks (qdb_kernel_window_closed), each with the
-// steady-clock time of its close: its kernel task adds them, a reader on another thread takes them
-// (wiki Stream-correctness-plan, stage 6).
-class TClosedWindows {
-public:
-    struct TWindow {
-        uint64_t Start = 0;
-        std::chrono::steady_clock::time_point Time;
-    };
-
-    void Add(uint64_t start);
-    std::vector<TWindow> Take();
-
-private:
-    std::mutex Mutex_;
-    std::vector<TWindow> Windows_;
-};
-
 // Sized once before scheduling. A task keeps its slot when it changes workers.
 class TExecutionState {
 public:
@@ -103,9 +83,8 @@ struct TExecutionContext {
     // TTaskExecutionGuard: the kernel's qdb_observe_* calls report to them.
     TOperatorInstrumentation* Instrumentation = nullptr;
     // Set by TKernelTaskScope for a driver's kernel calls: qdb_kernel_keep
-    // registers there, and qdb_kernel_window_closed adds there unless it is null.
+    // registers there.
     TKeptInputs* KeptInputs = nullptr;
-    TClosedWindows* ClosedWindows = nullptr;
 
     int64_t Invoke(
         const std::shared_ptr<TVmProgram>& program,
@@ -142,11 +121,11 @@ private:
     TOperatorInstrumentation* PreviousInstrumentation_;
 };
 
-// Pins a driver's kept inputs and its closed windows (null when it records none) for the kernel
-// calls in its scope, on a context of its own outside a scheduler.
+// Pins a driver's kept inputs for the kernel calls in its scope, on a context of its own outside a
+// scheduler.
 class TKernelTaskScope {
 public:
-    TKernelTaskScope(TKeptInputs& inputs, TClosedWindows* closedWindows) noexcept;
+    explicit TKernelTaskScope(TKeptInputs& inputs) noexcept;
     ~TKernelTaskScope();
     TKernelTaskScope(const TKernelTaskScope&) = delete;
     TKernelTaskScope& operator=(const TKernelTaskScope&) = delete;
@@ -155,7 +134,6 @@ private:
     TExecutionContext Context_;
     TExecutionContext* Previous_;
     TKeptInputs* PreviousInputs_;
-    TClosedWindows* PreviousClosedWindows_;
 };
 
 // Standalone processor calls have no scheduler. They use their own heap,

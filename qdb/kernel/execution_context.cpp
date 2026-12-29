@@ -293,34 +293,21 @@ TTaskExecutionGuard::~TTaskExecutionGuard() {
     CurrentContext = Previous_;
 }
 
-TKernelTaskScope::TKernelTaskScope(TKeptInputs& inputs, TClosedWindows* closedWindows) noexcept
+TKernelTaskScope::TKernelTaskScope(TKeptInputs& inputs) noexcept
     : Previous_(CurrentContext)
 {
     if (!CurrentContext) {
         CurrentContext = &Context_;
     }
     PreviousInputs_ = CurrentContext->KeptInputs;
-    PreviousClosedWindows_ = CurrentContext->ClosedWindows;
     CurrentContext->KeptInputs = &inputs;
-    CurrentContext->ClosedWindows = closedWindows;
 }
 
 TKernelTaskScope::~TKernelTaskScope() {
     CurrentContext->KeptInputs = PreviousInputs_;
-    CurrentContext->ClosedWindows = PreviousClosedWindows_;
     CurrentContext = Previous_;
 }
 
-void TClosedWindows::Add(uint64_t start) {
-    const auto now = std::chrono::steady_clock::now();
-    std::lock_guard lock(Mutex_);
-    Windows_.push_back({.Start = start, .Time = now});
-}
-
-std::vector<TClosedWindows::TWindow> TClosedWindows::Take() {
-    std::lock_guard lock(Mutex_);
-    return std::exchange(Windows_, {});
-}
 
 TKernelHeapScope::TKernelHeapScope(TKernelHeap& heap) noexcept
     : Previous_(CurrentContext)

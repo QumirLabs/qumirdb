@@ -2,14 +2,11 @@
 #include <atomic>
 #include <iostream>
 #include <chrono>
-#include <iterator>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -38,8 +35,6 @@ namespace {
 // The remote state of each external task by its id, with the task's node.
 template <class TState>
 using TStates = std::unordered_map<uint64_t, std::tuple<std::shared_ptr<TState>, NScheduler::TTaskNode*>>;
-
-using TClock = std::chrono::steady_clock;
 
 // Statuses in a row that a query actor on another node leaves unanswered before it counts as lost,
 // as the scheduler counts a node lost after 10 s without its pings.
@@ -88,7 +83,7 @@ TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableRes
                 built.Scans.push_back({.Node = &node, .Task = &NScheduler::ScanTask(*scan, node)});
             }
             if (auto* aggregate = NScheduler::WindowedAggregateTask(spec.Nodes[i], node)) {
-                built.WindowedAggregates.push_back({.Node = &node, .Task = aggregate});
+                built.WindowedAggregates.push_back(aggregate);
             }
         }
         if (auto sealed = built.Graph->Seal(); sealed) {
@@ -320,7 +315,6 @@ struct TComputeActor : public IBehaviorActor {
             return;
         }
         QueryActorId = ctx->Sender();
-        ClosedWindows = message.ClosedWindows;
         Building = true;
         Resources->Compile->Run<TGraphBuilt>(ctx->Self(),
             [message = std::move(message), tableResolver = Resources->TableResolver, perf = Resources->PerfJit, stopped = Stopped]()
@@ -383,9 +377,6 @@ struct TComputeActor : public IBehaviorActor {
             }
         }
         WindowedAggregates = built.WindowedAggregates;
-        if (ClosedWindows) {
-            RouteClosedWindows(built.Endpoints);
-        }
         // Every scan gets the wake; a source that never waits ignores it.
         Scans = built.Scans;
         for (size_t scan = 0; scan < Scans.size(); ++scan) {
@@ -446,7 +437,6 @@ struct TComputeActor : public IBehaviorActor {
         }
         if constexpr (std::is_same_v<std::decay_t<TItem>, TWatermarkMessage>) {
             DroppedGot += item.Dropped;
-            KeepClosed(dstTaskId, std::move(item.Closed));
         }
         auto& [state, node] = it->second;
         // An item the inbox refuses stays here, and a chunk releases its rows.
@@ -483,8 +473,8 @@ struct TComputeActor : public IBehaviorActor {
         for (const auto& scan : Scans) {
             total += scan.Task->DroppedRows();
         }
-        for (const auto& aggregate : WindowedAggregates) {
-            total.LateWindow += aggregate.Task->LateWindowRows();
+        for (const auto* aggregate : WindowedAggregates) {
+            total.LateWindow += aggregate->LateWindowRows();
         }
         const auto sent = std::exchange(DroppedSent, total);
         return {
@@ -492,117 +482,6 @@ struct TComputeActor : public IBehaviorActor {
             .LateWindow = total.LateWindow - sent.LateWindow,
             .Duplicate = total.Duplicate - sent.Duplicate,
         };
-    }
-
-    // The windowed aggregates and remote sources whose closed windows a sink with watermarks carries:
-    // those it reads through local tasks, up to the first of them on each path. A window then reaches
-    // the result sink before the watermark past it, on the path of its rows.
-    struct TClosedRoute {
-        std::vector<NScheduler::TKernelTask*> Aggregates;
-        std::vector<uint64_t> Sources;
-    };
-
-    void RouteClosedWindows(const std::vector<TRemoteEndpoint>& endpoints) {
-        std::unordered_map<const NScheduler::TTaskNode*, NScheduler::TKernelTask*> aggregates;
-        for (const auto& aggregate : WindowedAggregates) {
-            aggregates.emplace(aggregate.Node, aggregate.Task);
-        }
-        std::unordered_map<const NScheduler::TTaskNode*, uint64_t> sources;
-        for (const auto& endpoint : endpoints) {
-            if (endpoint.Kind == ERemoteEndpointKind::Source) {
-                sources.emplace(std::get<1>(SourceStates.at(endpoint.Id)), endpoint.Id);
-            }
-        }
-        for (const auto& endpoint : endpoints) {
-            if (endpoint.Kind != ERemoteEndpointKind::Sink) {
-                continue;
-            }
-            auto& [state, sinkNode] = SinkStates.at(endpoint.Id);
-            TClosedRoute route;
-            std::vector<const NScheduler::TTaskNode*> pending{sinkNode};
-            std::unordered_set<const NScheduler::TTaskNode*> seen{sinkNode};
-            while (!pending.empty()) {
-                const auto* node = pending.back();
-                pending.pop_back();
-                for (const auto* edge : node->Inbound) {
-                    const auto* input = edge->Src;
-                    if (edge->Kind != NScheduler::ETaskEdgeKind::Rowset || !seen.insert(input).second) {
-                        continue;
-                    }
-                    if (const auto aggregate = aggregates.find(input); aggregate != aggregates.end()) {
-                        aggregate->second->RecordClosedWindows();
-                        route.Aggregates.push_back(aggregate->second);
-                    } else if (const auto source = sources.find(input); source != sources.end()) {
-                        ReceivedClosed.try_emplace(source->second);
-                        route.Sources.push_back(source->second);
-                    } else {
-                        pending.push_back(input);
-                    }
-                }
-            }
-            if (route.Aggregates.empty() && route.Sources.empty()) {
-                continue;
-            }
-            const bool result = endpoint.PeerActor == QueryActorId;
-            state->TakeClosed = [this, route = std::move(route), result](uint64_t time) {
-                return TakeClosed(route, time, result);
-            };
-        }
-    }
-
-    // A watermark brought the windows closed upstream of a source: each closed `Micros` before
-    // it came, by the sender's clock, as the clocks of two nodes are not compared.
-    void KeepClosed(uint64_t sourceId, std::vector<TWindowClose> closed) {
-        auto it = ReceivedClosed.find(sourceId);
-        if (it == ReceivedClosed.end()) {
-            return;
-        }
-        const auto now = TClock::now();
-        for (const auto& window : closed) {
-            it->second.push_back({.Start = window.Start, .Time = now - std::chrono::microseconds(window.Micros)});
-        }
-    }
-
-    // The windows of `route` closed since its last watermark, for the watermark at `time` of a sink.
-    // A sink to another actor sends each with how long ago it closed. The result sink sends, once
-    // per start, the windows whose rows have all left before this watermark, those that start
-    // before it, with the delay from their earliest close.
-    std::vector<TWindowClose> TakeClosed(const TClosedRoute& route, uint64_t time, bool result) {
-        std::vector<NQdb::TClosedWindows::TWindow> closed;
-        for (auto* aggregate : route.Aggregates) {
-            std::ranges::move(aggregate->TakeClosedWindows(), std::back_inserter(closed));
-        }
-        for (const auto source : route.Sources) {
-            std::ranges::move(std::exchange(ReceivedClosed.at(source), {}), std::back_inserter(closed));
-        }
-        const auto now = TClock::now();
-        const auto micros = [&](TClock::time_point from) {
-            return static_cast<uint64_t>(
-                std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(now - from).count()));
-        };
-        std::vector<TWindowClose> sent;
-        if (!result) {
-            for (const auto& window : closed) {
-                sent.push_back({.Start = window.Start, .Micros = micros(window.Time)});
-            }
-            return sent;
-        }
-        // A later close of a start the result sink has sent is of another instance of its window.
-        for (const auto& window : closed) {
-            if (window.Start < ResultBound) {
-                continue;
-            }
-            auto [it, added] = ResultClosed.try_emplace(window.Start, window.Time);
-            if (!added) {
-                it->second = std::min(it->second, window.Time);
-            }
-        }
-        ResultBound = std::max(ResultBound, time);
-        for (auto it = ResultClosed.begin(); it != ResultClosed.end() && it->first < ResultBound;) {
-            sent.push_back({.Start = it->first, .Micros = micros(it->second)});
-            it = ResultClosed.erase(it);
-        }
-        return sent;
     }
 
     void OnFilterPartial(TFilterPartial&& message, TActorContext::TPtr& ctx) {
@@ -715,15 +594,13 @@ struct TComputeActor : public IBehaviorActor {
     std::unique_ptr<NScheduler::TTaskGraph> OwnedGraph;
     NScheduler::TSealedTaskGraph Graph;
     std::vector<TGraphBuilt::TScan> Scans;
-    std::vector<TGraphBuilt::TWindowedAggregate> WindowedAggregates;
+    std::vector<NScheduler::TKernelTask*> WindowedAggregates;
     std::unique_ptr<NScheduler::TSchedulerChannel> SchedulerChannel;
     std::unique_ptr<NScheduler::TThreadedScheduler> Scheduler;
     TStates<NScheduler::TRemoteSourceState> SourceStates;
     TStates<NScheduler::TRemoteSinkState> SinkStates;
     TStates<NScheduler::TRuntimeFilterSourceState> FilterSourceStates;
     TActorId QueryActorId;
-    // TTaskGraphMessage::ClosedWindows: without it nothing records the windows that close.
-    bool ClosedWindows = false;
     // Between the graph message and its build from the compile thread.
     bool Building = false;
     // Tells the build that the actor is gone.
@@ -737,11 +614,6 @@ struct TComputeActor : public IBehaviorActor {
     // See TakeDropped.
     TDroppedRows DroppedGot;
     TDroppedRows DroppedSent;
-    // See KeepClosed and TakeClosed: the windows that the watermarks of each routed remote source brought, and
-    // those the result sink holds until its watermark passes their start, by the earliest close.
-    std::unordered_map<uint64_t, std::vector<NQdb::TClosedWindows::TWindow>> ReceivedClosed;
-    std::map<uint64_t, TClock::time_point> ResultClosed;
-    uint64_t ResultBound = 0;
     std::optional<NNet::NActors::TEvent> StatusEvent;
     // Sent since the last answer of a query actor on another node.
     size_t UnansweredStatuses = 0;

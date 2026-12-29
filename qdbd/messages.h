@@ -140,21 +140,12 @@ private:
     }
 };
 
-// A window that a windowed aggregate closed on a watermark, by its start, and a time in
-// microseconds of the sender's clock: between compute actors, how long ago it closed; from the
-// result sink to the query actor, its close delay (wiki Stream-correctness-plan, stage 6).
-struct TWindowClose {
-    uint64_t Start = 0;
-    uint64_t Micros = 0;
-
-    bool operator==(const TWindowClose&) const = default;
-};
-
 // An event-time watermark of a sink's input lane (NScheduler::TWatermark), or with Idle its
 // idle mark. It takes the next Seq of its DstTaskId, between the chunks it came between, so the
 // gap check and TDataConfirm treat it as a chunk of 0 bytes. It carries the query's progress
 // while it runs, as TFinish does at the end: the dropped rows that no message of the sender
-// carried before, and the windows closed upstream of the sink.
+// carried before, and Age, the microseconds since the stream scans reached Time on the sender's
+// clock when it sent the watermark; the clocks of two nodes are never compared.
 struct TWatermarkMessage {
     static constexpr NNet::NActors::TMessageId MessageId = 208;
     uint64_t DstTaskId = 0;
@@ -162,7 +153,7 @@ struct TWatermarkMessage {
     uint64_t Time = 0;
     bool Idle = false;
     TDroppedRows Dropped;
-    std::vector<TWindowClose> Closed;
+    uint64_t Age = 0;
 };
 
 // What a sink sends its source, in Seq order.
@@ -238,9 +229,6 @@ struct TTaskGraphMessage {
     // SerializeKernelImage bytes of the query's kernels, which the spec's records index.
     std::string KernelImage;
     std::vector<TRemoteEndpoint> Endpoints;
-    // Its windowed aggregates report the windows they close, for a client that takes the
-    // progress (TExecuteQuery::Progress); a plain answer keeps none.
-    bool ClosedWindows = false;
 };
 
 // TODO: Fetch is local, do we need a message for it ?
@@ -296,12 +284,13 @@ struct TQueryTiming {
 
 // The query's progress since the last part (wiki Stream-correctness-plan, stage 6): the window
 // bound at the result sink's input, the output of the last merge before it (HOP's W', the start of
-// the first window that holds the event-time W, in the units of the stream's time column); the
-// dropped rows so far; the windows closed below it since the last part, with their close delays.
+// the first window that holds the event-time W, in the units of the stream's time column); its close
+// delay, the microseconds from the stream scans reaching W to the result sink sending the bound after
+// the rows of the windows before it; the dropped rows so far.
 struct TQueryProgress {
     uint64_t WindowBound = 0;
+    uint64_t CloseDelay = 0;
     TDroppedRows Dropped;
-    std::vector<TWindowClose> Closed;
 };
 
 // Query actor -> client: the next part of the answer, sent as soon as the rows come.
@@ -359,13 +348,8 @@ struct TGraphBuilt {
     };
     // Their sources may wait for rows from outside: the actor binds their wakes.
     std::vector<TScan> Scans;
-    // They drop the late rows of closed windows (TKernelTask::LateWindowRows) and record the windows
-    // they close (TKernelTask::RecordClosedWindows).
-    struct TWindowedAggregate {
-        NScheduler::TTaskNode* Node = nullptr;
-        NScheduler::TKernelTask* Task = nullptr;
-    };
-    std::vector<TWindowedAggregate> WindowedAggregates;
+    // They drop the late rows of closed windows (TKernelTask::LateWindowRows).
+    std::vector<NScheduler::TKernelTask*> WindowedAggregates;
     std::string Error;
 };
 

@@ -16,7 +16,6 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
-#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -295,13 +294,13 @@ struct TQueryState {
     std::deque<uint64_t> UnconfirmedChunks;
     uint64_t ReceivedSeq = 0;
     uint64_t ConfirmedSeq = 0;
-    // The client takes the progress (TExecuteQuery::Progress): the window bound of the result sink,
-    // due once it rose since the last part, and the windows closed below it since then. A bound of 0
-    // closes no window, so it is never due.
+    // The client takes the progress (TExecuteQuery::Progress): the window bound of the result sink
+    // and its close delay, due once it rose since the last part. A bound of 0 closes no window, so it
+    // is never due.
     bool Progress = false;
     uint64_t WindowBound = 0;
+    uint64_t CloseDelay = 0;
     bool ProgressDue = false;
-    std::vector<TWindowClose> Closed;
     std::unique_ptr<TCsvSink> Sink;
     TClock::time_point ExecuteStart;
     // Set by a cancel that comes while the collector gathers the compute actors.
@@ -326,8 +325,8 @@ struct TQueryState {
         ProgressDue = false;
         return TQueryProgress{
             .WindowBound = WindowBound,
+            .CloseDelay = CloseDelay,
             .Dropped = Build->Timing.Dropped,
-            .Closed = std::exchange(Closed, {}),
         };
     }
 };
@@ -376,7 +375,6 @@ struct TBaseBehavior {
         State->ComputeActors.resize(messages.size());
         State->ExecuteStart = TClock::now();
         for (size_t i = 0; i < messages.size(); ++i) {
-            messages[i].ClosedWindows = State->Progress;
             ctx->Send<TTaskGraphMessage>(State->ComputeActors[i], std::move(messages[i]));
         }
         Logger("Query: started " + std::to_string(messages.size()) + " fragments");
@@ -547,15 +545,14 @@ struct TQueryActor : public IBehaviorActor {
         }
 
         // The progress of the query, which the counts of its finish complete. An idle mark keeps
-        // the bound or raises it, as W does; the closed windows come only to a client that takes
-        // the progress (TTaskGraphMessage::ClosedWindows).
+        // the bound or raises it, as W does.
         void Take(TWatermarkMessage&& watermark, TActorContext::TPtr& ctx) {
             State->ResultSink = ctx->Sender();
             State->ReceivedSeq = watermark.Seq;
             State->Build->Timing.Dropped += watermark.Dropped;
-            std::ranges::move(watermark.Closed, std::back_inserter(State->Closed));
             if (watermark.Time > State->WindowBound) {
                 State->WindowBound = watermark.Time;
+                State->CloseDelay = watermark.Age;
                 State->ProgressDue = true;
             }
             Confirm(ctx);

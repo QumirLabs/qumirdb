@@ -261,13 +261,6 @@ void qdb_kernel_window_groups_exceeded(int64_t groups, int64_t limit, uint64_t b
         "event time stalls, the windows are too wide, or one batch spans too many windows", groups, limit, at));
 }
 
-void qdb_kernel_window_closed(uint64_t start) {
-    auto* context = NQdb::TryExecutionContext();
-    if (context && context->ClosedWindows) {
-        context->ClosedWindows->Add(start);
-    }
-}
-
 int64_t qdb_batch_windowed(const NQdb::TRowSet* batch) {
     return batch->Destroy == NQdb::DestroyBatchWindows ? 1 : 0;
 }

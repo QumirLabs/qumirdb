@@ -8,7 +8,6 @@
 #include <atomic>
 #include <cassert>
 #include <format>
-#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -49,7 +48,7 @@ struct TConnectionLane {
     std::atomic<bool> Closed = false;
     // The consumer's: the last watermark it took and, in a gather, whether the lane's sender
     // is idle since.
-    uint64_t Watermark = 0;
+    TWatermark Watermark;
     bool Idle = false;
 };
 
@@ -96,11 +95,11 @@ EFetchResult TLocalConnection::LanePop(TConnectionLane& lane, TRowSet& rowSet, T
         throw std::logic_error(std::format("connection {}: a watermark reached a reader that takes none",
             DebugName()));
     }
-    if (slot.Watermark.Time < lane.Watermark) {
+    if (slot.Watermark.Time < lane.Watermark.Time) {
         throw std::logic_error(std::format("connection {}: a lane's watermark went down from {} to {}",
-            DebugName(), lane.Watermark, slot.Watermark.Time));
+            DebugName(), lane.Watermark.Time, slot.Watermark.Time));
     }
-    lane.Watermark = slot.Watermark.Time;
+    lane.Watermark = slot.Watermark;
     *watermark = slot.Watermark;
     return EFetchResult::WATERMARK;
 }
@@ -212,7 +211,7 @@ void TGatherConnection::Resize(size_t srcCount, size_t dstCount) {
     assert(dstCount == 1);
     Size_ = srcCount;
     FetchId_ = 0;
-    SentWatermark_ = 0;
+    SentWatermark_ = {};
     SentIdle_ = false;
     HighestWatermark_ = 0;
     SawIdle_ = false;
@@ -268,7 +267,7 @@ EFetchResult TGatherConnection::Fetch(size_t dstId, TRowSet& rowSet, TWatermark*
 
     if (FinishedCount_.load(std::memory_order_acquire) != Size_) {
         // A lane that has drained since leaves the minimum.
-        if (watermark && (HighestWatermark_ > SentWatermark_ || SawIdle_) && MergeWatermark(*watermark)) {
+        if (watermark && (HighestWatermark_ > SentWatermark_.Time || SawIdle_) && MergeWatermark(*watermark)) {
             return EFetchResult::WATERMARK;
         }
         CountEmptyFetch();
@@ -308,39 +307,44 @@ EFetchResult TGatherConnection::PopAny(TRowSet& rowSet, TWatermark* watermark) {
 }
 
 bool TGatherConnection::MergeWatermark(TWatermark& watermark) {
-    auto minimum = std::numeric_limits<uint64_t>::max();
+    const TWatermark* minimum = nullptr;
     bool open = false;
-    bool active = false;
     for (const auto& lane : Lanes_) {
         // Finished first: the queue then holds all that the lane will ever bring.
         if (lane->Finished.load(std::memory_order_acquire) && lane->Queue.Empty()) {
             continue;
         }
         open = true;
-        if (!lane->Idle) {
-            active = true;
-            minimum = std::min(minimum, lane->Watermark);
+        // Of equal times the one reached last: the minimum holds only once every lane reached it.
+        const auto& mark = lane->Watermark;
+        const bool lower = !minimum || mark.Time < minimum->Time
+            || (mark.Time == minimum->Time && mark.Reached > minimum->Reached);
+        if (!lane->Idle && lower) {
+            minimum = &mark;
         }
     }
     if (!open) {
         return false;
     }
     // With every lane idle there are no rows to close windows by: the watermark stays.
-    if (!active) {
+    if (!minimum) {
         if (SentIdle_) {
             return false;
         }
         SentIdle_ = true;
-        watermark = {.Tag = TWatermark::IdleTag, .Time = SentWatermark_};
+        watermark = SentWatermark_;
+        watermark.Tag = TWatermark::IdleTag;
         return true;
     }
-    if (minimum <= SentWatermark_ && !SentIdle_) {
+    if (minimum->Time <= SentWatermark_.Time && !SentIdle_) {
         return false;
     }
     // A lane back from idle may be below the watermark sent, which stays.
-    SentWatermark_ = std::max(SentWatermark_, minimum);
+    if (minimum->Time > SentWatermark_.Time) {
+        SentWatermark_ = {.Time = minimum->Time, .Reached = minimum->Reached};
+    }
     SentIdle_ = false;
-    watermark = {.Time = SentWatermark_};
+    watermark = SentWatermark_;
     return true;
 }
 
