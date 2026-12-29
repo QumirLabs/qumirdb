@@ -281,6 +281,19 @@ TEST(SchedulerConnection, GatherSendsTheMinimumWatermarkWhenItRises) {
     ASSERT_EQ(conn.Fetch(0, out, &watermark), EFetchResult::WATERMARK);
     EXPECT_EQ(watermark.Time, 250u);
     EXPECT_EQ(watermark.Reached, t + 10s);
+
+    // Lane 0 passes 120 at t + 8s, though its mark comes before lane 1's of t + 6s.
+    conn.Resize(3, 1);
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 50, .Reached = t + 1s}));
+    ASSERT_TRUE(conn.PushWatermark(1, {.Time = 50, .Reached = t + 1s}));
+    ASSERT_TRUE(conn.PushWatermark(2, {.Time = 120, .Reached = t + 2s}));
+    EXPECT_EQ(LaneItems(conn), (std::vector<std::string>{"w50"}));
+    ASSERT_TRUE(conn.PushWatermark(0, {.Time = 300, .Reached = t + 8s}));
+    EXPECT_EQ(LaneItems(conn), std::vector<std::string>{});
+    ASSERT_TRUE(conn.PushWatermark(1, {.Time = 150, .Reached = t + 6s}));
+    ASSERT_EQ(conn.Fetch(0, out, &watermark), EFetchResult::WATERMARK);
+    EXPECT_EQ(watermark.Time, 120u);
+    EXPECT_EQ(watermark.Reached, t + 8s);
 }
 
 // A lane that finished leaves the minimum once its consumer drained it.

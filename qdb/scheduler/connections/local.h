@@ -3,6 +3,7 @@
 #include <qdb/scheduler/connection.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -90,8 +91,10 @@ private:
     EFetchResult PopAny(TRowSet& rowSet, TWatermark* watermark);
     // The consumer's next watermark, if the lanes not drained give one: their minimum over the
     // lanes not idle once it rose, an idle mark once all are idle, and the end of that mark.
-    // `popped`, the mark that a lane just brought, raised the minimum if it rose.
-    bool MergeWatermark(TWatermark& watermark, const TWatermark* popped = nullptr);
+    bool MergeWatermark(TWatermark& watermark);
+    // When the last lane passed `bound`, the minimum that the watermark sent rises to; drops
+    // the marks below it.
+    std::chrono::steady_clock::time_point PassedAt(uint64_t bound);
 
     size_t Capacity_;
     size_t Size_ = 0;
