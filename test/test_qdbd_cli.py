@@ -12,6 +12,8 @@ import unittest
 import urllib.request
 
 QDBD = sys.argv.pop(1)
+# qdb of a build with the client library, for its --connect mode.
+QDB = sys.argv.pop(1) if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]) else None
 
 
 def free_port():
@@ -305,6 +307,70 @@ class TestQdbdCli(unittest.TestCase):
                 r = run(*args)
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertIn("is not registered", r.stderr)
+
+
+@unittest.skipIf(QDB is None, "qdb is built without the client library")
+class TestQdbConnect(unittest.TestCase):
+    """qdb --connect against one node prints its answers as qdb prints them on the same data."""
+
+    @classmethod
+    def setUpClass(cls):
+        ports, _ = cls.enterClassContext(cluster(1, "--data", TABLES))
+        cls.endpoint = f"127.0.0.1:{ports[1]}"
+        for _ in range(20):  # the compute actors may still be joining
+            if query(ports[1], "SELECT 1")[0] != 503:
+                break
+            time.sleep(0.25)
+
+    def qdb(self, sql, *args):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "query.sql")
+            with open(path, "w") as f:
+                f.write(sql)
+            return subprocess.run([QDB, "-i", path, *args], capture_output=True, text=True, timeout=60)
+
+    def remote(self, sql, *args):
+        return self.qdb(sql, "--connect", self.endpoint, *args)
+
+    def test_answers_print_as_in_local_mode(self):
+        for sql in (
+            "SELECT id, d9, d38, s, id % 2 = 0 AS even, DATE '2026-01-02' AS day FROM decimals ORDER BY id LIMIT 4",
+            "SELECT id, s FROM decimals WHERE id < 0",
+            "EXPLAIN SELECT id % 7 AS k, SUM(d15) AS total FROM decimals GROUP BY id % 7",
+        ):
+            for fmt in ("console", "csv"):
+                with self.subTest(sql=sql, format=fmt):
+                    local = self.qdb(sql, "--data", TABLES, "--format", fmt)
+                    remote = self.remote(sql, "--format", fmt)
+                    self.assertEqual(remote.returncode, 0, remote.stderr)
+                    self.assertEqual(remote.stdout, local.stdout)
+                    self.assertEqual(re.sub(r"[\d.e-]+ seconds", "", remote.stderr),
+                                     re.sub(r"[\d.e-]+ seconds", "", local.stderr))
+
+    def test_input_without_a_statement_runs_nothing(self):
+        r = self.remote("-- no statement\n")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+    def test_server_error_exits_with_one(self):
+        r = self.remote("SELECT * FROM missing")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("Server 400: Error: cannot open table 'missing'", r.stderr)
+
+    def test_local_only_option_is_an_error(self):
+        r = self.remote("SELECT 1", "--data", TABLES)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("--data cannot be used with --connect", r.stderr)
+
+    def test_timing_prints_the_phases_of_the_server(self):
+        r = self.remote("SELECT COUNT(*) FROM decimals", "--timing")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stderr, r"^Planning: .*\nKernelBuild: .*\nJitLLVM: .*\nReturned 1 rows in ")
+
+    def test_refused_endpoint_is_passed_over(self):
+        r = self.qdb("SELECT COUNT(*) AS n FROM decimals", "--connect", f"127.0.0.1:{free_port()},{self.endpoint}",
+                     "--format", "csv")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "n\n256\n")
 
 
 if __name__ == "__main__":
