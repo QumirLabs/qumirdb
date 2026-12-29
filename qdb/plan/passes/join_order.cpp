@@ -168,14 +168,7 @@ TOperatorPtr HeuristicChain(
     return result;
 }
 
-bool HasRowStats(const TOperatorPtr& leaf) {
-    return leaf && leaf->Stats_ && leaf->Stats_->RowCount > 0;
-}
-
 bool HasColumnNdv(const TOperatorPtr& leaf, const std::string& col) {
-    if (!HasRowStats(leaf)) {
-        return false;
-    }
     auto it = leaf->Stats_->ColumnStats.find(col);
     return it != leaf->Stats_->ColumnStats.end()
         && it->second
@@ -191,7 +184,7 @@ std::optional<std::string> CboStatsFallbackReason(
         return "no equi-join edges";
     }
     for (const auto& leaf : leaves) {
-        if (!HasRowStats(leaf)) {
+        if (!leaf->Stats_) {
             return "missing row stats";
         }
     }
@@ -477,14 +470,8 @@ const TJoinOperator* AsSemiOrAnti(const TOperatorPtr& node) {
     return join.Get();
 }
 
-// EstimateJoinCost ranks a join with keys and an estimated build side: it does
-// not charge a nested loop (no keys) per row.
-bool IsRankable(const TJoinOperator& join) {
-    return !join.Keys().empty() && join.Right()->Stats_ != nullptr;
-}
-
 // (s - 1) / c for the share s of `base` rows that `join` keeps and its cost c per
-// row it reads in EstimateJoinCost, both taken against `base`, which has rows.
+// row it reads in EstimateJoinCost, both taken against `base`.
 double StackRank(
     NQumir::NAst::TTypeFactory& types, TConstEvaluator& evaluator, const TOperatorPtr& base, const TJoinOperator& join)
 {
@@ -509,16 +496,19 @@ TOperatorPtr OrderStackedSemis(NQumir::NAst::TTypeFactory& types, TConstEvaluato
     if (!first || !AsSemiOrAnti(first->Left())) {
         return top;
     }
-    EstimateStats(top, evaluator);
-    // A join the model cannot rank ends the stack: the joins above it are ordered
-    // over it, and PushDown orders the ones below it when it reaches them.
+    if (!EstimateStats(top, evaluator)) {
+        return top;
+    }
+    // EstimateJoinCost does not charge a nested loop per row, so a join without keys
+    // ends the stack: the joins above it are ordered over it, and PushDown orders the
+    // ones below it when it reaches them.
     std::vector<const TJoinOperator*> chain;
     TOperatorPtr base = top;
-    for (auto* join = AsSemiOrAnti(base); join && IsRankable(*join); join = AsSemiOrAnti(base)) {
+    for (auto* join = AsSemiOrAnti(base); join && !join->Keys().empty(); join = AsSemiOrAnti(base)) {
         chain.push_back(join);
         base = join->Left();
     }
-    if (chain.size() < 2 || !base->Stats_ || base->Stats_->RowCount == 0) {
+    if (chain.size() < 2) {
         return top;
     }
     // Bottom first, as they apply.

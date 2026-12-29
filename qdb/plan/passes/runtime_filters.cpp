@@ -195,27 +195,13 @@ TOperatorPtr ProbeInput(
         ? join.Right() : join.Left();
 }
 
-std::optional<double> PlacementRows(const TConsumerPlacement& placement) {
-    double rows = 0.0;
-    for (const auto& target : placement) {
-        if (!target.Operator->Stats_) {
-            return std::nullopt;
-        }
-        rows += static_cast<double>(target.Operator->Stats_->RowCount);
-    }
-    return rows;
-}
-
-std::optional<double> PlacementVariableBenefit(
+double PlacementVariableBenefit(
     const TConsumerPlacement& placement,
     std::optional<TKeyEstimate> buildKey)
 {
     double benefit = 0.0;
     std::unordered_set<const IOperator*> creditedStages;
     for (const auto& target : placement) {
-        if (!target.Operator->Stats_) {
-            return std::nullopt;
-        }
         benefit -= static_cast<double>(target.Operator->Stats_->RowCount)
             * FilterProbeWork;
         if (!buildKey) {
@@ -225,8 +211,7 @@ std::optional<double> PlacementVariableBenefit(
         // for rows rejected at its input. Use the key NDV at each input: the
         // join input can have a different key distribution after filtering.
         for (const auto& stage : target.UpstreamStages) {
-            if (!creditedStages.insert(stage.Operator.Get()).second
-                || !stage.Input->Stats_) {
+            if (!creditedStages.insert(stage.Operator.Get()).second) {
                 continue;
             }
             auto key = KeyNdv(stage.Input->Stats_, stage.ProbeKeys);
@@ -247,11 +232,7 @@ std::optional<TScoredPlacement> BestScoredPlacement(
 {
     std::optional<TScoredPlacement> best;
     for (auto& placement : PlacementCandidates(probe, probeKeys, buildKey)) {
-        const auto variableBenefit = PlacementVariableBenefit(placement, buildKey);
-        if (!variableBenefit) {
-            continue;
-        }
-        const double benefit = baseBenefit + *variableBenefit;
+        const double benefit = baseBenefit + PlacementVariableBenefit(placement, buildKey);
         // Prefer the earlier consumer when its estimated cost is equal.
         if (benefit > 0.0 && (!best || benefit >= best->Benefit)) {
             best = TScoredPlacement{
@@ -352,8 +333,7 @@ std::optional<TFilterDecision> ChooseRuntimeFilter(
 
     const auto& leftStats = join.Left()->Stats_;
     const auto& rightStats = join.Right()->Stats_;
-    if (!leftStats || !rightStats
-        || leftStats->RowCount == 0 || rightStats->RowCount == 0) {
+    if (!leftStats || !rightStats) {
         return std::nullopt;
     }
     // Measurement mode retains the structural rules but bypasses estimates.
@@ -706,12 +686,10 @@ std::vector<TConsumerPlacement> PlacementCandidates(
                     std::move((*branches)[i]), buildKey, inReference);
                 size_t bestIndex = 0;
                 std::optional<double> bestScore;
-                for (size_t candidate = 0; candidate < branch.size(); ++candidate) {
-                    const auto score = buildKey
-                        ? PlacementVariableBenefit(branch[candidate], buildKey)
-                        : PlacementRows(branch[candidate]).transform(
-                            [](double rows) { return -rows; });
-                    if (score && (!bestScore || *score >= *bestScore)) {
+                // Lowering may place a hand-written filter without estimates; it takes the fanout.
+                for (size_t candidate = 0; target->Stats_ && candidate < branch.size(); ++candidate) {
+                    const double score = PlacementVariableBenefit(branch[candidate], buildKey);
+                    if (!bestScore || score >= *bestScore) {
                         bestScore = score;
                         bestIndex = candidate;
                     }
@@ -815,9 +793,7 @@ void FindReusableFilter(const TOperatorPtr& node,
 
     const auto& producer = ancestor.Cast()->RuntimeFilter();
     if (producer && producer->BuildSide == EJoinFilterSide::Left
-        && ancestor.Cast()->Keys().size() == inheritedKeys.size()
-        && left->Stats_ && consumerJoin.Right()->Stats_
-        && left->Stats_->RowCount && consumerJoin.Right()->Stats_->RowCount) {
+        && ancestor.Cast()->Keys().size() == inheritedKeys.size()) {
         std::vector<std::string> probeKeys;
         std::vector<bool> matched(inheritedKeys.size(), false);
         bool compatible = true;

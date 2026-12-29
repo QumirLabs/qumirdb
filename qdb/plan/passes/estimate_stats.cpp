@@ -8,6 +8,7 @@
 #include <qdb/kernel/column_value.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/one_row.h>
+#include <qdb/plan/ops/cte_consumer.h>
 #include <qdb/plan/ops/cte_ref.h>
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/filter.h>
@@ -15,7 +16,10 @@
 #include <qdb/plan/ops/project.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/late_materialize.h>
+#include <qdb/plan/ops/limit.h>
+#include <qdb/plan/ops/sort.h>
 #include <qdb/plan/ops/union.h>
+#include <qdb/plan/ops/window.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/nullable.h>
 
@@ -24,6 +28,7 @@
 #include <limits>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <unordered_set>
 
 namespace NQdb {
@@ -109,7 +114,13 @@ double JoinCostPerLeftRow(double share, double outputRowWidth, double keyWidth) 
   +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
   | Sort        | pass-through                                        | pass-through                                                                                           |
   +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-  | Limit       | min(RowCount, N)                                    | pass-through                                                                                           |
+  | Top-sort    | min(RowCount, N)                                    | pass-through, ndv<=RowCount                                                                            |
+  +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
+  | Limit       | min(RowCount - offset, N)                           | pass-through, ndv<=RowCount                                                                            |
+  +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
+  | Window      | без изменений; с top-K партиций * (K - 1 + пиры)    | pass-through; вычисленные - без stats                                                                  |
+  +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
+  | CTE         | ref - оценка определения, consumer - плана спула    | оттуда же                                                                                              |
   +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
 */
 
@@ -362,7 +373,7 @@ private:
         // A source's null count and row count describe the same rows.
         if (
             callee->Name == "qdb_is_null" && call.Args().size() == 1 &&
-            OverSource_ && InputStats_.RowCount > 0)
+            OverSource_)
         {
             if (auto column = TMaybeNode<TIdentExpr>(call.Args()[0])) {
                 auto colIt = InputStats_.ColumnStats.find(column.Cast()->Name);
@@ -612,8 +623,7 @@ private:
     double NonNullFraction(const std::string& colName) const {
         auto it = InputStats_.ColumnStats.find(colName);
         if (
-            !OverSource_ || InputStats_.RowCount == 0 ||
-            it == InputStats_.ColumnStats.end() || !it->second->NullCount)
+            !OverSource_ || it == InputStats_.ColumnStats.end() || !it->second->NullCount)
         {
             return 1.0;
         }
@@ -985,9 +995,6 @@ double EstimateResidual(
     const TExprPtr& residual,
     TConstEvaluator& evaluator)
 {
-    if (!left->Stats_ || !right->Stats_) {
-        return 0.5;
-    }
     TStats stats;
     std::vector<std::pair<std::string, TTypePtr>> fields;
     for (const auto& column : FindUnboundVars(residual)) {
@@ -1027,9 +1034,6 @@ void NarrowFilteredColumns(TStats& stats, const TExprPtr& predicate, TSelectivit
 
 TStatsPtr ComputeFilterStats(const NQumir::TIntrusivePtr<TFilterOperator>& filter, TConstEvaluator& evaluator) {
     auto inputStats = filter->Input()->Stats_;
-    if (!inputStats) {
-        return nullptr;
-    }
     double selectivity = 0.5;
     auto outputStats = std::make_shared<TStats>();
     outputStats->ColumnStats = inputStats->ColumnStats;
@@ -1049,9 +1053,6 @@ TStatsPtr ComputeFilterStats(const NQumir::TIntrusivePtr<TFilterOperator>& filte
 
 TStatsPtr ComputeProjectStats(const NQumir::TIntrusivePtr<TProjectOperator>& project) {
     auto inputStats = project->Input()->Stats_;
-    if (!inputStats) {
-        return nullptr;
-    }
     auto outputStats = std::make_shared<TStats>();
     outputStats->RowCount = inputStats->RowCount;
     outputStats->Cost = inputStats->Cost
@@ -1621,6 +1622,31 @@ uint64_t JoinRows(
     return rowCount;
 }
 
+// Copy-on-write: operators share the column statistics of the source.
+void CapNdv(TStats::TColumnStatsPtr& slot, uint64_t cap) {
+    if (!slot || !slot->Ndv || *slot->Ndv <= cap) {
+        return; // only shrink a known, too-large ndv
+    }
+    auto copy = std::make_shared<TStats::TColumnStats>(*slot);
+    copy->Ndv = cap;
+    // The values left are a selection of those the histogram describes,
+    // and the statistics do not say where in the range they lie. Min/max
+    // still bound them.
+    copy->Histogram.clear();
+    slot = std::move(copy);
+}
+
+// The statistics of at most `rows` of the rows that `stats` describes, at least
+// one as in every estimate: a column has no more distinct values than rows.
+TStatsPtr BoundRows(const TStats& stats, uint64_t rows) {
+    auto bounded = std::make_shared<TStats>(stats);
+    bounded->RowCount = std::max<uint64_t>(1, std::min(bounded->RowCount, rows));
+    for (auto& [name, slot] : bounded->ColumnStats) {
+        CapNdv(slot, bounded->RowCount);
+    }
+    return bounded;
+}
+
 TStatsPtr ComputeJoinStats(
     const NQumir::TIntrusivePtr<TJoinOperator>& join,
     TConstEvaluator& evaluator,
@@ -1628,9 +1654,6 @@ TStatsPtr ComputeJoinStats(
 {
     auto leftStats = join->Left()->Stats_;
     auto rightStats = join->Right()->Stats_;
-    if (!leftStats || !rightStats) {
-        return nullptr;
-    }
     const uint64_t rowCount = JoinRows(
         join->Left(),
         join->Right(),
@@ -1671,24 +1694,9 @@ TStatsPtr ComputeJoinStats(
         OutputRowWidth(join),
         JoinKeyWidth(join->Left(), join->Right(), join->Keys()));
 
-    // Post-join ndv fixup. ColumnStats are shared_ptr aliased with the child
-    // (and ultimately the source) stats, so copy-on-write before touching Ndv -
-    // never mutate the shared objects in place.
-    auto capNdv = [](TStats::TColumnStatsPtr& slot, uint64_t cap) {
-        if (!slot || !slot->Ndv || *slot->Ndv <= cap) {
-            return; // only shrink a known, too-large ndv
-        }
-        auto copy = std::make_shared<TStats::TColumnStats>(*slot);
-        copy->Ndv = cap;
-        // The values left are a selection of those the histogram describes,
-        // and the statistics do not say where in the range they lie. Min/max
-        // still bound them.
-        copy->Histogram.clear();
-        slot = std::move(copy);
-    };
     // A column can't have more distinct values than the surviving rows.
     for (auto& [name, slot] : outputStats->ColumnStats) {
-        capNdv(slot, rowCount);
+        CapNdv(slot, rowCount);
     }
     auto ndvOf = [](const TStatsPtr& s, const std::string& col) {
         auto it = s->ColumnStats.find(col);
@@ -1704,10 +1712,10 @@ TStatsPtr ComputeJoinStats(
     for (const auto& key : join->Keys()) {
         uint64_t keyNdv = std::min(ndvOf(leftStats, key.Left), ndvOf(rightStats, key.Right));
         if (auto it = outputStats->ColumnStats.find(key.Left); it != outputStats->ColumnStats.end()) {
-            capNdv(it->second, keyNdv);
+            CapNdv(it->second, keyNdv);
         }
         if (auto it = outputStats->ColumnStats.find(key.Right); it != outputStats->ColumnStats.end()) {
-            capNdv(it->second, keyNdv);
+            CapNdv(it->second, keyNdv);
         }
     }
     return outputStats;
@@ -1720,7 +1728,7 @@ TStatsPtr ComputeSourceStats(const NQumir::TIntrusivePtr<TSourceOperator>& sourc
     }
     const std::string& alias = source->GetAlias();
     auto out = std::make_shared<TStats>();
-    out->RowCount = raw->RowCount;
+    out->RowCount = std::max<uint64_t>(1, raw->RowCount);
     out->Cost = static_cast<double>(out->RowCount)
         * std::max(OutputRowWidth(source), 1.0);
     for (const auto& col : source->TableSchema().Columns) {
@@ -1736,9 +1744,6 @@ TStatsPtr ComputeSourceStats(const NQumir::TIntrusivePtr<TSourceOperator>& sourc
 // of the row, so the input's column statistics stay; the window column has none.
 TStatsPtr ComputeHopStats(const NQumir::TIntrusivePtr<THopOperator>& hop) {
     auto inputStats = hop->Input()->Stats_;
-    if (!inputStats) {
-        return nullptr;
-    }
     const double rows = static_cast<double>(inputStats->RowCount)
         * static_cast<double>(hop->Size()) / static_cast<double>(hop->Slide());
     auto outputStats = std::make_shared<TStats>();
@@ -1767,7 +1772,7 @@ TStatsPtr ComputeUnionStats(const NQumir::TIntrusivePtr<TUnionAllOperator>& un) 
     for (const auto& branch : un->Inputs()) {
         auto bs = branch->Stats_;
         auto&& bStruct = branch->OutputColumns();
-        if (!bs || !bStruct || bStruct->Fields.size() != numCols) {
+        if (!bStruct || bStruct->Fields.size() != numCols) {
             return nullptr;
         }
         rows += bs->RowCount;
@@ -1807,10 +1812,6 @@ TStatsPtr ComputeUnionStats(const NQumir::TIntrusivePtr<TUnionAllOperator>& un) 
 TStatsPtr ComputeAggregateStats(const NQumir::TIntrusivePtr<TAggregateOperator>& aggregate)
 {
     auto inputStats = aggregate->Input()->Stats_;
-    if (!inputStats) {
-        return nullptr;
-    }
-
     const auto& keys = aggregate->GroupKeys();
     const double inputRows = std::max<double>(1.0, static_cast<double>(inputStats->RowCount));
 
@@ -1990,29 +1991,91 @@ double CountGroups(const TOperatorPtr& op, std::vector<TGroupKey> keys, double u
         : groups;
 }
 
-// The statistics of a relation that yields at most one row, such as a scalar
-// subquery: however many rows its operators would produce, each column holds
-// at most one value.
-TStatsPtr BoundToOneRow(const TStats& stats) {
-    auto bounded = std::make_shared<TStats>(stats);
-    bounded->RowCount = std::min<uint64_t>(bounded->RowCount, 1);
-    for (auto& [name, column] : bounded->ColumnStats) {
-        if (column && column->Ndv && *column->Ndv > 1) {
-            auto copy = std::make_shared<TStats::TColumnStats>(*column);
-            copy->Ndv = 1;
-            copy->Histogram.clear();
-            column = std::move(copy);
-        }
+// The work of sorting the rows of `input` by `keys` and writing them with the
+// columns of `op`. A radix sort moves every row id once per byte of the keys.
+double SortWork(const TOperatorPtr& op, const TOperatorPtr& input, const std::vector<std::string>& keys) {
+    double keyWidth = 0.0;
+    for (const auto& key : keys) {
+        keyWidth += ColumnWidth(input, key);
     }
-    return bounded;
+    return static_cast<double>(input->Stats_->RowCount)
+        * (keyWidth * sizeof(int64_t) + std::max(OutputRowWidth(op), 1.0));
 }
 
+std::vector<std::string> KeyColumns(const std::vector<TSortKey>& keys) {
+    std::vector<std::string> columns;
+    columns.reserve(keys.size());
+    for (const auto& key : keys) {
+        columns.push_back(key.Column);
+    }
+    return columns;
+}
+
+TStatsPtr ComputeSortStats(const NQumir::TIntrusivePtr<TSortOperator>& sort) {
+    auto stats = std::make_shared<TStats>(*sort->Input()->Stats_);
+    stats->Cost += SortWork(sort, sort->Input(), KeyColumns(sort->Keys()));
+    return stats;
+}
+
+// A heap of the first rows compares every input row by its keys.
+TStatsPtr ComputeTopSortStats(const NQumir::TIntrusivePtr<TTopSortOperator>& top) {
+    const auto& inputStats = top->Input()->Stats_;
+    auto stats = BoundRows(*inputStats, static_cast<uint64_t>(top->Limit()));
+    for (const auto& key : top->Keys()) {
+        stats->Cost += static_cast<double>(inputStats->RowCount) * ColumnWidth(top->Input(), key.Column);
+    }
+    return stats;
+}
+
+TStatsPtr ComputeLimitStats(const NQumir::TIntrusivePtr<TLimitOperator>& limit) {
+    const auto& inputStats = limit->Input()->Stats_;
+    const uint64_t skipped = std::min(inputStats->RowCount, static_cast<uint64_t>(limit->Offset()));
+    return BoundRows(
+        *inputStats, std::min(inputStats->RowCount - skipped, static_cast<uint64_t>(limit->Limit())));
+}
+
+// A window keeps the rows and columns of its input; the columns it computes have
+// no statistics. With a bound K a partition keeps K - 1 + t rows: at most K - 1
+// before the last group of peers, and its t rows. A row_number has no ties, so t
+// is 1; for a rank it is the rows over the groups of the partition and order keys.
+// A key without an NDV bounds nothing.
+TStatsPtr ComputeWindowStats(const NQumir::TIntrusivePtr<TWindowOperator>& window) {
+    const auto& inputStats = window->Input()->Stats_;
+    auto stats = std::make_shared<TStats>(*inputStats);
+    if (const auto& top = window->TopK()) {
+        const double rows = static_cast<double>(inputStats->RowCount);
+        std::vector<TGroupKey> keys;
+        for (const auto& key : window->PartitionKeys()) {
+            AddGroupKey(keys, {key});
+        }
+        const double partitions = CountGroups(
+            window->Input(), keys, std::numeric_limits<double>::infinity());
+        double peers = 1.0;
+        if (top->Func == "rank") {
+            for (const auto& key : window->OrderKeys()) {
+                AddGroupKey(keys, {key.Column});
+            }
+            peers = rows / CountGroups(window->Input(), std::move(keys), 1.0);
+        }
+        const double kept = std::max(1.0, static_cast<double>(top->K) - 1.0 + peers);
+        stats = BoundRows(*inputStats, static_cast<uint64_t>(std::min(rows, partitions * kept)));
+    }
+    auto keys = KeyColumns(window->OrderKeys());
+    keys.insert(keys.end(), window->PartitionKeys().begin(), window->PartitionKeys().end());
+    stats->Cost += SortWork(window, window->Input(), keys);
+    return stats;
+}
+
+// The rule of each operator; its inputs have estimates.
 TStatsPtr ComputeStatsFor(TOperatorPtr op, TConstEvaluator& evaluator) {
     if (auto source = TMaybeOp<TSourceOperator>(op)) {
         return ComputeSourceStats(source.Cast());
     }
     if (auto ref = TMaybeOp<TCteRef>(op)) {
         return ref.Cast()->Def()->Plan->Stats_;
+    }
+    if (auto consumer = TMaybeOp<TCteConsumer>(op)) {
+        return consumer.Cast()->Materialization()->Plan->Stats_;
     }
     if (TMaybeOp<TOneRowOperator>(op)) {
         auto stats = std::make_shared<TStats>();
@@ -2039,16 +2102,23 @@ TStatsPtr ComputeStatsFor(TOperatorPtr op, TConstEvaluator& evaluator) {
     if (auto maybeHop = TMaybeOp<THopOperator>(op)) {
         return ComputeHopStats(maybeHop.Cast());
     }
-    if (auto maybeLate = TMaybeOp<TLateMaterializeOperator>(op)) {
-        auto result = std::make_shared<TStats>();
-        if (maybeLate.Cast()->Input()->Stats_) {
-            result->RowCount = maybeLate.Cast()->Input()->Stats_->RowCount;
-            result->Cost = maybeLate.Cast()->Input()->Stats_->Cost;
-        }
-        return result;
+    if (auto maybeSort = TMaybeOp<TSortOperator>(op)) {
+        return ComputeSortStats(maybeSort.Cast());
     }
-
-    return nullptr; // TODO: sort / limit
+    if (auto maybeTop = TMaybeOp<TTopSortOperator>(op)) {
+        return ComputeTopSortStats(maybeTop.Cast());
+    }
+    if (auto maybeLimit = TMaybeOp<TLimitOperator>(op)) {
+        return ComputeLimitStats(maybeLimit.Cast());
+    }
+    if (auto maybeWindow = TMaybeOp<TWindowOperator>(op)) {
+        return ComputeWindowStats(maybeWindow.Cast());
+    }
+    if (auto maybeLate = TMaybeOp<TLateMaterializeOperator>(op)) {
+        return maybeLate.Cast()->Input()->Stats_;
+    }
+    // Without its estimate the operators above would silently lose theirs.
+    throw std::logic_error("EstimateStats: unsupported operator: " + std::string(op->RelName()));
 }
 
 } // namespace
@@ -2082,23 +2152,17 @@ uint64_t EstimateInnerJoinRows(
 }
 
 TStatsPtr EstimateStats(TOperatorPtr op, TConstEvaluator& evaluator) {
+    bool known = true;
     for (const auto& input : op->Inputs()) {
-        input->Stats_ = EstimateStats(input, evaluator);
+        known &= EstimateStats(input, evaluator) != nullptr;
     }
-    auto stats = ComputeStatsFor(op, evaluator);
+    auto stats = known
+        ? ComputeStatsFor(op, evaluator)
+        : nullptr;
     if (stats && op->AtMostOneRow) {
-        stats = BoundToOneRow(*stats);
+        stats = BoundRows(*stats, 1);
     }
     return op->Stats_ = std::move(stats);
-}
-
-void ReestimateStats(const TOperatorPtr& op, TConstEvaluator& evaluator) {
-    for (const auto& input : op->Inputs()) {
-        ReestimateStats(input, evaluator);
-    }
-    if (auto stats = ComputeStatsFor(op, evaluator)) {
-        op->Stats_ = op->AtMostOneRow ? BoundToOneRow(*stats) : std::move(stats);
-    }
 }
 
 } // namespace NQdb

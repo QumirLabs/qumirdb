@@ -84,11 +84,11 @@ public:
 
         for (size_t i = 0; i < N_; ++i) {
             const TSubset s = TSubset{1} << i;
-            card[s] = Leaves_[i]->Stats_ ? static_cast<double>(Leaves_[i]->Stats_->RowCount) : 0.0;
+            card[s] = static_cast<double>(Leaves_[i]->Stats_->RowCount);
             width[s] = EstimateTypeWidth(Leaves_[i]->OutputColumns());
             dp[s] = {
                 .Tree = Leaves_[i],
-                .Cost = Leaves_[i]->Stats_ ? Leaves_[i]->Stats_->Cost : 0.0,
+                .Cost = Leaves_[i]->Stats_->Cost,
             };
         }
 

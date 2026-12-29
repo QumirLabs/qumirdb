@@ -9,8 +9,11 @@
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/join.h>
+#include <qdb/plan/ops/limit.h>
 #include <qdb/plan/ops/project.h>
+#include <qdb/plan/ops/sort.h>
 #include <qdb/plan/ops/source.h>
+#include <qdb/plan/ops/window.h>
 
 #include <algorithm>
 #include <cassert>
@@ -188,7 +191,7 @@ double ScanCost(const TOperatorPtr& op, TScanCosts& scans) {
         return it->second;
     }
     if (TMaybeOp<TSourceOperator>(op)) {
-        return op->Stats_ ? op->Stats_->Cost : 0.0;
+        return op->Stats_->Cost;
     }
     double cost = 0.0;
     for (const auto& input : op->Inputs()) {
@@ -198,7 +201,7 @@ double ScanCost(const TOperatorPtr& op, TScanCosts& scans) {
 }
 
 double WeightedCost(const TOperatorPtr& op, TScanCosts& scans) {
-    return (op->Stats_ ? op->Stats_->Cost : 0.0) + (ScanWeight - 1.0) * ScanCost(op, scans);
+    return op->Stats_->Cost + (ScanWeight - 1.0) * ScanCost(op, scans);
 }
 
 // The cost of `op`, scans weighted, when a runtime filter keeps `pass` of the
@@ -207,9 +210,6 @@ double WeightedCost(const TOperatorPtr& op, TScanCosts& scans) {
 std::optional<TFilteredCost> FilteredCost(const TOperatorPtr& op,
     const std::vector<TOperatorPtr>& targets, double pass, TScanCosts& scans)
 {
-    if (!op->Stats_) {
-        return std::nullopt;
-    }
     if (std::ranges::find(targets, op) != targets.end()) {
         return TFilteredCost{.Cost = WeightedCost(op, scans), .Pass = pass};
     }
@@ -221,11 +221,11 @@ std::optional<TFilteredCost> FilteredCost(const TOperatorPtr& op,
     std::vector<double> rows;
     bool reached = false;
     for (const auto& input : op->Inputs()) {
-        rows.push_back(input->Stats_ ? static_cast<double>(input->Stats_->RowCount) : 0.0);
+        rows.push_back(static_cast<double>(input->Stats_->RowCount));
         auto cost = FilteredCost(input, targets, pass, scans);
         reached |= cost.has_value();
         filtered.push_back(cost ? *cost : TFilteredCost{.Cost = WeightedCost(input, scans)});
-        inputs += input->Stats_ ? input->Stats_->Cost : 0.0;
+        inputs += input->Stats_->Cost;
         filteredInputs += filtered.back().Cost;
         inputRows += rows.back();
         filteredRows += filtered.back().Pass * rows.back();
@@ -273,9 +273,25 @@ double InlinedCopyCost(const TCteDefinition& def,
     return share * def.Plan->Stats_->Cost;
 }
 
+// Which rows a limit takes, or a sort puts first among ties, depends on the order
+// its input arrives in, so another run of the operator may give other rows.
+bool DependsOnInputOrder(const TOperatorPtr& op) {
+    return TMaybeOp<TLimitOperator>(op) || TMaybeOp<TTopSortOperator>(op) || TMaybeOp<TWindowOperator>(op)
+        || std::ranges::any_of(op->Inputs(), DependsOnInputOrder);
+}
+
+// All references to a definition must read the same rows, whatever a second run
+// costs. The definitions that its plan reads may be inlined into every copy.
+bool MustRunOnce(const TCteDefinition& def) {
+    return DependsOnInputOrder(def.Plan)
+        || std::ranges::any_of(CollectCteDefinitions(def.Plan),
+            [](const auto& nested) { return DependsOnInputOrder(nested->Plan); });
+}
+
 // Inline re-executes the definition per reference; materialize runs it once and
 // pays spool traffic (one write + one read per consumer). Pick whichever is
-// cheaper. Without a cost estimate keep the safe reuse rule (materialize).
+// cheaper when both give the same rows. Without a cost estimate keep the safe
+// reuse rule (materialize).
 //
 // StaticRefCount is the *syntactic* reference count, and decisions are made
 // independently on pre-reuse costs. Not modeled yet: nested inline multiplicity
@@ -289,7 +305,7 @@ ECteReuseMode ChooseMode(const TCteDefinition& def, const TCteUsageInfo& usage,
         return ECteReuseMode::Inline;
     }
     const TStatsPtr stats = def.Plan ? def.Plan->Stats_ : nullptr;
-    if (!stats) {
+    if (!stats || MustRunOnce(def)) {
         return ECteReuseMode::Materialize;
     }
     const double n = static_cast<double>(usage.StaticRefCount);
