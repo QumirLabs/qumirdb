@@ -7308,7 +7308,7 @@ TEST(DistributedScheduler, WindowGroupsPastTheCapEndTheAnswerWithTheError) {
         } else {
             const auto events = ParseEvents(body.Data);
             ASSERT_FALSE(events.empty());
-            EXPECT_EQ(events.front().first, "rows");
+            EXPECT_EQ(events.front().first, "schema");
             EXPECT_EQ(events.back().first, "error");
             EXPECT_NE(events.back().second.find(error), std::string::npos) << events.back().second;
         }
