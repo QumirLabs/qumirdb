@@ -1,0 +1,6 @@
+project (cnt) (rows≈1 cost≈5.1K)
+└─ aggregate aggs=[count_0=count] (rows≈1 cost≈5.1K)
+   └─ join left_anti [c.id = o.customer] build=left (rows≈2 cost≈5.1K)
+      ├─ filter (== |c.city| 1) (rows≈6 cost≈480)
+      │  └─ source customers AS c row-groups (== |c.city| 1) (rows≈30 cost≈240)
+      └─ source orders AS o (rows≈60 cost≈240)

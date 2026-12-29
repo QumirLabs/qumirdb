@@ -1,6 +1,6 @@
 project (id)
-└─ join left_semi [t.id = s.k] build=left
-   ├─ join left_anti [t.id = w.k] build=left
-   │  ├─ source t AS t
-   │  └─ source w AS w
-   └─ source s AS s
+└─ join left_anti [r.id = w.k] build=left
+   ├─ join left_semi [r.id = s.k] build=right emit-filter 1 from right
+   │  ├─ source r AS r use-filter 1 keys=[r.id]
+   │  └─ source s AS s
+   └─ source w AS w

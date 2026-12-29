@@ -1256,6 +1256,50 @@ joins below equate with it, whichever column `ExtractEquiJoins` chose as the
 key. Pairs whose classes share no relation on one side, as a join of a join
 can have, are separate keys.
 
+A semi join keeps the rows of one input whose key has a match in the other, and
+an anti join keeps the rest. The matched share is that of the inner join with
+the distinct keys of the other input:
+
+```text
+matched share of L = keys_R(left by its filters and joins) / max(domain_L, domain_R)
+```
+
+The domains are those of the tables, even when the key reaches the join through
+other joins, aggregates or CTEs. The domain of a composite key is the relation
+it references, as above. If its columns come from several tables, the columns of
+each table are taken together, with at most as many combinations as the table
+has rows. A filter on `L` leaves fewer keys, but does not make them more likely
+to have a match. TPC-H `orders` references two thirds of the customers, so a
+third of the customers of one country have no orders, as a third of all
+customers do. Divided by the keys left in `L`, the share would be 1 once `L`
+keeps fewer keys than `R` has, and nothing would remain for the anti join.
+
+A filter on `R` loses a key only with all of its rows. If it keeps a share `s`
+of the rows and a key has `m` of them, the key stays with probability
+`1 - (1 - s)^m`, close to the estimate of Yao in [Approximating Block Accesses
+in Database Organizations (CACM 1977)](https://doi.org/10.1145/359461.359475)
+for a block that holds a selected record. A filter on the key itself bounds the
+keys by the values it allows. When both inputs have one, the two are taken to
+allow the same part of the domain.
+
+Statistics do not say where the filtered keys lie. Take 30,000 customers with
+ids from 1. Almost all customers up to 20,000 have orders, the others have none.
+One country has 1,200 customers, and the query asks for those without orders.
+There are two ways to place them:
+
+- Containment puts all 1,200 among the first 20,000 ids. 8 customers without
+  orders are left.
+- Independence spreads them over all ids, so a third of them is above 20,000.
+  406 customers are left. The actual number is 414.
+
+An anti join takes independence. A semi join takes containment, as the inner
+join does. Each choice keeps more rows, which is the safer error.
+
+The same question comes up when both inputs filter the same table. The branches
+of an `INTERSECT` usually select the same dates. A semi join therefore takes
+both filters to keep the same rows, and its domain is what the wider filter
+leaves. An anti join takes the filters as independent.
+
 A join's residual, the part of its condition other than key equalities, keeps
 the share of the key matches it accepts. It is estimated by the filter rules
 over the joined row and taken as independent of the keys. In TPC-DS SF10,
