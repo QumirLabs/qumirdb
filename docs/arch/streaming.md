@@ -84,7 +84,8 @@ builder:
 | `COUNT(DISTINCT)`, grouping sets | no | no | no |
 | Join with a table | yes | yes | no |
 | `ORDER BY`, `LIMIT`, window functions, `UNION [ALL]` | no | no | no |
-| `IN`, `EXISTS`, `INTERSECT`, `EXCEPT` | the stream on the kept side only | the same | no |
+| `IN`, `EXISTS` | the stream on the kept side only | the same | no |
+| `INTERSECT`, `EXCEPT` | no: each side is a `DISTINCT` | no | no |
 | Scalar subquery over it | no | no | no |
 
 The event time of HOP's windows is HOP's time argument, traced down through
@@ -100,10 +101,10 @@ over a stream sends no watermarks and needs no order.
 A join meets at most one stream or HOP, and neither may be on the
 null-supplying side of an outer join. A stream or windows of HOP on the
 filtering side of `IN`, `EXISTS`, a SEMI or ANTI join, `INTERSECT` or `EXCEPT`
-are refused, because that side is stored whole. The table is the build side whatever the
-estimates, and a runtime filter may go only from the table to the stream scan;
-stream tables carry no statistics, so none is chosen today. Join order is free
-among the tables. A keyless inner join streams the stream and
+are refused, because that side is stored whole. The table is the build side
+whatever the estimates, and a runtime filter may go only from the table to the
+stream scan; stream tables carry no statistics, so none is chosen today. Join
+order is free among the tables. A keyless inner join streams the stream and
 broadcasts the table. The other keyless joins store their right input, so a
 stream there is refused. Outer joins with a stream, and SEMI or ANTI joins
 with a stream and a residual, run on the row join table ([join](join.md)),
