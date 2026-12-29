@@ -22,6 +22,7 @@
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/passes/unbound_vars.h>
 #include <qdb/plan/types/date.h>
+#include <qdb/plan/types/literals.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/type_text.h>
 

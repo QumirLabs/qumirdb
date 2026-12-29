@@ -15,6 +15,7 @@
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/dict_string.h>
+#include <qdb/plan/types/literals.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/scheduler/slot.h>
 

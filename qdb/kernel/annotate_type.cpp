@@ -14,6 +14,7 @@
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/dict_string.h>
+#include <qdb/plan/types/literals.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/type_text.h>
 #include <qdb/utils/module_path.h>

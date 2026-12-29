@@ -81,6 +81,7 @@ add_library(qumirdb
     plan/pipeline.cpp
     plan/plan_print.cpp
     plan/types/date.cpp
+    plan/types/literals.cpp
     plan/types/type_text.cpp
     plan/build.cpp
     plan/sql_lowering.cpp
