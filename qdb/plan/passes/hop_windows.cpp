@@ -90,6 +90,18 @@ std::expected<TEventTime, NQumir::TError> TraceEventTime(const THopOperator& hop
     }
 }
 
+// The input of a SEMI, ANTI or mark join that only filters the rows of the other; nullopt for the
+// joins that output the rows of both.
+std::optional<size_t> FilteringInput(EJoinType type) {
+    if (type == EJoinType::RightSemi || type == EJoinType::RightAnti) {
+        return 0;
+    }
+    if (type == EJoinType::LeftSemi || type == EJoinType::LeftAnti || type == EJoinType::LeftMark) {
+        return 1;
+    }
+    return std::nullopt;
+}
+
 // The property of `op` from those of its inputs. Two inputs other than tables are refused here,
 // so the first such one decides.
 TStreamProperty OwnStream(const TOperatorPtr& op) {
@@ -100,6 +112,13 @@ TStreamProperty OwnStream(const TOperatorPtr& op) {
         return {.Unbounded = source.Cast()->GetTable()->IsStream()};
     }
     const auto inputs = op->Inputs();
+    // The rows of a SEMI or ANTI join are those of its kept input; the walk refuses anything but
+    // tables on the other.
+    if (auto join = TMaybeOp<TJoinOperator>(op)) {
+        if (const auto filtering = FilteringInput(join.Cast()->JoinType())) {
+            return Windowing(inputs[1 - *filtering]);
+        }
+    }
     const auto found = std::ranges::find_if(inputs, [](const TOperatorPtr& input) {
         return !Windowing(input).Plain();
     });
@@ -123,12 +142,6 @@ NQumir::TError NotSupported(std::string_view construct, const TStreamProperty& i
         : "a windowed aggregate of a stream";
     auto text = std::string(construct) + " over " + std::string(over) + " is not supported";
     return NQumir::TError(why.empty() ? text : text + ": " + std::string(why));
-}
-
-// A SEMI, ANTI or mark join outputs the rows of one input, which the other only filters.
-bool IsFilteringJoin(EJoinType type) {
-    return type == EJoinType::LeftSemi || type == EJoinType::LeftAnti || type == EJoinType::LeftMark
-        || type == EJoinType::RightSemi || type == EJoinType::RightAnti;
 }
 
 // A windowed row keeps the $window_start of exactly one HOP, never a NULL one. A stream joins only
@@ -156,12 +169,10 @@ std::expected<void, NQumir::TError> CheckJoin(const TJoinOperator& join) {
             ? "a stream on the null-supplying side of an outer join is not supported"
             : "HOP on the null-supplying side of an outer join is not supported"));
     }
-    const auto* filtering = !IsFilteringJoin(type) ? nullptr
-        : type == EJoinType::RightSemi || type == EJoinType::RightAnti ? &left
-        : &right;
-    if (filtering && !filtering->Plain()) {
+    if (const auto side = FilteringInput(type); side && !Windowing(join.Inputs()[*side]).Plain()) {
+        const auto& filtering = Windowing(join.Inputs()[*side]);
         const std::string forms = " on the filtering side of [NOT] IN, [NOT] EXISTS, a SEMI join, INTERSECT or EXCEPT";
-        return std::unexpected(NQumir::TError(filtering->Windows == EWindows::Rows
+        return std::unexpected(NQumir::TError(filtering.Windows == EWindows::Rows
             ? "a stream" + forms + " is not supported: a stream never ends; filter by the windows of HOP over it"
             : "windows of HOP" + forms + " are not supported"));
     }
@@ -278,11 +289,11 @@ std::expected<void, NQumir::TError> GroupByWindows(TOperatorPtr& op, TGrouping& 
         return GroupByWindows(def.Plan, grouping);
     }
     // A SEMI or ANTI join is checked before its inputs, so that it names the stream on its filtering
-    // side whatever that side does with it. Other joins come after their inputs, since a SEMI or
-    // ANTI join below passes the property of its filtering side up.
+    // side whatever that side does with it. Other joins come after their inputs, like every operator,
+    // so that the ANTI join of NOT IN reports before the join with its list's counts above it.
     auto maybeJoin = TMaybeOp<TJoinOperator>(op);
     const auto* join = maybeJoin ? maybeJoin.Cast().Get() : nullptr;
-    const bool joinFirst = join && IsFilteringJoin(join->JoinType());
+    const bool joinFirst = join && FilteringInput(join->JoinType()).has_value();
     if (joinFirst) {
         if (auto checked = CheckJoin(*join); !checked) {
             return checked;
