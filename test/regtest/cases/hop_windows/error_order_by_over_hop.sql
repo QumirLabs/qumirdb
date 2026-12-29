@@ -1,1 +1,0 @@
-SELECT v FROM HOP(e, ts, 5, 10) ORDER BY v;

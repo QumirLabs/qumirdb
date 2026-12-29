@@ -1,2 +1,2 @@
-Error: UNION, INTERSECT or EXCEPT over HOP is not supported
+Error: UNION [ALL] over windows of HOP is not supported
 

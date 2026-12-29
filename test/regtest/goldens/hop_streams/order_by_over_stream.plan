@@ -1,2 +1,2 @@
-Error: ORDER BY over a stream is not supported
+Error: ORDER BY over a stream is not supported: a stream never ends; use the windows of HOP
 

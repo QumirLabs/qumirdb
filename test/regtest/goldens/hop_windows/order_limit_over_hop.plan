@@ -1,0 +1,5 @@
+limit
+└─ top-sort [window_start desc, name asc] limit 5
+   └─ project (window_start, name)
+      └─ hop
+         └─ source e AS e

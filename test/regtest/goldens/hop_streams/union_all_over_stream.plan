@@ -1,2 +1,2 @@
-Error: UNION, INTERSECT or EXCEPT over a stream is not supported
+Error: UNION [ALL] over a stream is not supported
 

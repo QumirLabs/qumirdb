@@ -1,0 +1,5 @@
+sort [c desc, v asc]
+└─ project (v, c)
+   └─ aggregate keys=[$window_start, e.v] aggs=[count_0=count]
+      └─ hop
+         └─ source e AS e

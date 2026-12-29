@@ -47,7 +47,8 @@ struct TStreamProperty {
     enum class EWindows {
         // No windows.
         Rows,
-        // The rows of HOP's windows, through filters, projections and joins with a table.
+        // The rows of HOP's windows, through filters, projections, joins with a table and, over
+        // tables, ORDER BY and LIMIT.
         Windowed,
         // The groups of an aggregate over windowed rows, through the same operators.
         Aggregated,

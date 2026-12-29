@@ -1,2 +1,2 @@
-Error: GROUPING SETS, ROLLUP or CUBE over HOP is not supported
+Error: GROUPING SETS, ROLLUP or CUBE over windows of a stream is not supported
 

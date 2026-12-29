@@ -1,0 +1,9 @@
+{
+  "schema": "<struct (window_start i64) (name string)>",
+  "rows": [
+    ["65", "w"],
+    ["45", "v"],
+    ["40", "t"],
+    ["40", "uu"]
+  ]
+}

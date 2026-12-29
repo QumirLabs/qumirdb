@@ -1,0 +1,6 @@
+project (name)
+└─ project (e.name)
+   └─ limit
+      └─ hop
+         └─ filter (&& (== |e.k| 3) (call qdb_is_null |e.v|))
+            └─ source e AS e row-groups (&& (== |e.k| 3) (call qdb_is_null |e.v|))
