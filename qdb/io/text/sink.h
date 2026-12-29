@@ -45,6 +45,10 @@ private:
     bool HeaderPrinted_ = false;
 };
 
+// The schema as the JSON array of the X-Qdb-Columns header: name, type, nullable, and scale of a
+// decimal. The type is the value type TCsvSink formats by; "unknown" where it prints "?".
+std::string ColumnsJson(const TSchema& schema);
+
 class TNullSink : public ISink {
 public:
     explicit TNullSink(const TSchema& schema) : Schema_(schema) {}

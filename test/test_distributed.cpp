@@ -30,6 +30,8 @@
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/pipeline.h>
 #include <qdb/plan/types/date.h>
+#include <qdb/plan/types/decimal.h>
+#include <qdb/plan/types/nullable.h>
 #include <qdb/scheduler/impl/threaded_scheduler.h>
 #include <qdb/scheduler/channel.h>
 #include <qdb/scheduler/connections/local.h>
@@ -2397,6 +2399,9 @@ TEST(DistributedHttp, QueryResultAndErrorKeepTheirStatusCodes) {
 
 namespace {
 
+// The schema that the first part of TPartsProbe carries.
+constexpr const char* ProbeColumns = R"([{"name":"x","type":"i64","nullable":false}])";
+
 // Plays the gateway and its query actor: answers in two parts, the second `last`, rows or an
 // error, and keeps the confirms of its client. A client that takes the progress gets it with the
 // parts, and a part of progress alone between them.
@@ -2424,6 +2429,7 @@ public:
                 .Response = "x\n1\n",
                 .Timing = TQueryTiming{.Rows = 1, .Planning = 0.1, .KernelBuild = 0.2, .JitLLVM = 0.3},
                 .Progress = Progress({.WindowBound = 10, .CloseDelay = 1500, .Dropped = {.Late = 1}}),
+                .Columns = ProbeColumns,
                 .More = true,
                 .Seq = 1,
             });
@@ -2476,6 +2482,7 @@ TEST(DistributedHttp, AnswerPartsAreChunksAndALateErrorAbortsTheBody) {
         "Access-Control-Allow-Origin: *\r\n"
         "Content-Type: text/plain; charset=utf-8\r\n";
     const std::string compileTimes =
+        std::string("X-Qdb-Columns: ") + ProbeColumns + "\r\n"
         "X-Qdb-JitLLVM-Seconds: 0.300000\r\n"
         "X-Qdb-KernelBuild-Seconds: 0.200000\r\n"
         "X-Qdb-Planning-Seconds: 0.100000\r\n"
@@ -2552,6 +2559,7 @@ TEST(DistributedHttp, EventStreamAnswersRowsProgressAndTheEnd) {
         "Cache-Control: no-cache\r\n"
         "Content-Type: text/event-stream; charset=utf-8\r\n"
         "Transfer-Encoding: chunked\r\n"
+        "X-Qdb-Columns: " + std::string(ProbeColumns) + "\r\n"
         "X-Qdb-JitLLVM-Seconds: 0.300000\r\n"
         "X-Qdb-KernelBuild-Seconds: 0.200000\r\n"
         "X-Qdb-Planning-Seconds: 0.100000\r\n"
@@ -7302,6 +7310,109 @@ TEST(DistributedScheduler, WindowGroupsPastTheCapEndTheAnswerWithTheError) {
         }
         run.ExpectStopped(cluster);
     }
+}
+
+namespace {
+
+// The value of X-Qdb-Columns in the headers of `output`, empty without it.
+std::string ColumnsHeader(const std::string& output)
+{
+    const std::string name = "\r\nX-Qdb-Columns: ";
+    auto begin = output.find(name);
+    if (begin == std::string::npos || begin > output.find("\r\n\r\n")) {
+        return {};
+    }
+    begin += name.size();
+    return output.substr(begin, output.find("\r\n", begin) - begin);
+}
+
+} // namespace
+
+// The result schema goes out in X-Qdb-Columns with the headers, in both kinds of answer, also for an
+// empty one; the names are JSON strings, and an answer without execution has no schema.
+TEST(DistributedHttp, ColumnsHeaderCarriesTheResultSchema) {
+    TQueryCluster cluster;
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TDecimalsCompiler compiler;
+    const auto answer = [&](const std::string& sql, const std::string& headers) {
+        TStreamedRun run(sql, headers);
+        run.Start(cluster, compiler);
+        run.Read(cluster);
+        cluster.Cluster.PumpUntil([&] {
+            return run.Handled;
+        });
+        EXPECT_TRUE(run.Handled);
+        EXPECT_FALSE(run.Failure);
+        EXPECT_TRUE(run.Output.starts_with("HTTP/1.1 200 OK\r\n")) << run.Output.substr(0, 1000);
+        return run.Output;
+    };
+    const std::string wide = "SELECT id, d9, d15, d18, d38, s FROM t LIMIT 3";
+    const std::string columns =
+        R"([{"name":"id","type":"i32","nullable":false},{"name":"d9","type":"decimal64","scale":2,"nullable":true},)"
+        R"({"name":"d15","type":"decimal64","scale":2,"nullable":true},)"
+        R"({"name":"d18","type":"decimal64","scale":4,"nullable":true},)"
+        R"({"name":"d38","type":"decimal128","scale":6,"nullable":true},{"name":"s","type":"string","nullable":false}])";
+    for (const std::string headers : {"", "Accept: text/event-stream\r\n"}) {
+        SCOPED_TRACE(headers);
+        const auto output = answer(wide, headers);
+        EXPECT_EQ(ColumnsHeader(output), columns);
+        // Before the compile times, in the headers.
+        EXPECT_LT(output.find("X-Qdb-Columns: "), output.find("X-Qdb-JitLLVM-Seconds: "));
+        // The CSV header line carries the same names.
+        EXPECT_NE(DecodeChunked(output).Data.find("id,d9,d15,d18,d38,s"), std::string::npos);
+
+        // No row, and the schema all the same; a name that needs escaping.
+        const auto empty = answer("SELECT id AS \"a\"\"b,c\\d\", sum(d9) AS total FROM t WHERE id < 0 GROUP BY id",
+            headers);
+        const auto schema = ColumnsHeader(empty);
+        auto json = llvm::json::parse(schema);
+        ASSERT_TRUE(static_cast<bool>(json)) << llvm::toString(json.takeError());
+        EXPECT_EQ(*json->getAsArray()->front().getAsObject()->getString("name"), "a\"b,c\\d");
+        EXPECT_EQ(schema, R"([{"name":"a\"b,c\\d","type":"i32","nullable":false},)"
+            R"({"name":"total","type":"decimal128","scale":2,"nullable":true}])");
+
+        const auto explain = answer("EXPLAIN SELECT id FROM t", headers);
+        EXPECT_EQ(explain.find("X-Qdb-Columns"), std::string::npos);
+        EXPECT_EQ(explain.find("X-Qdb-Planning-Seconds"), std::string::npos);
+    }
+}
+
+// The type of each column is the value type of the CSV sink, by name.
+TEST(DistributedHttp, ColumnsJsonNamesTheValueTypeOfEachColumn) {
+    using namespace NQumir::NAst;
+    auto& types = TestTypes();
+    const auto integer = [&](TIntegerType::EKind kind) {
+        return types.MakeInteger(kind);
+    };
+    TSchema schema{.Columns = {
+        {"b", types.Make<TBoolType>()},
+        {"i8", integer(TIntegerType::I8)}, {"i16", integer(TIntegerType::I16)},
+        {"i32", integer(TIntegerType::I32)}, {"i64", integer(TIntegerType::I64)},
+        {"i128", integer(TIntegerType::I128)},
+        {"u8", integer(TIntegerType::U8)}, {"u16", integer(TIntegerType::U16)},
+        {"u32", integer(TIntegerType::U32)}, {"u64", integer(TIntegerType::U64)},
+        {"u128", integer(TIntegerType::U128)},
+        {"f32", types.MakeFloat(TFloatType::F32)}, {"f64", types.MakeFloat(TFloatType::F64)},
+        {"d64", MakeDecimalType(types, {.Precision = 18, .Scale = 3})},
+        {"d128", MakeNullableType(types, MakeDecimalType(types, {.Precision = 38, .Scale = 10}))},
+        {"date", MakeDateType(types)}, {"ts", MakeTimestampType(types)}, {"iv", MakeIntervalType(types)},
+        {"s", types.Make<TStringType>()}, {"n", MakeNullableType(types, types.Make<TStringType>())},
+        {"tab\t\"q\"\n", types.MakeInteger()},
+    }};
+    const std::string expected =
+        R"([{"name":"b","type":"bool","nullable":false},{"name":"i8","type":"i8","nullable":false},)"
+        R"({"name":"i16","type":"i16","nullable":false},{"name":"i32","type":"i32","nullable":false},)"
+        R"({"name":"i64","type":"i64","nullable":false},{"name":"i128","type":"i128","nullable":false},)"
+        R"({"name":"u8","type":"u8","nullable":false},{"name":"u16","type":"u16","nullable":false},)"
+        R"({"name":"u32","type":"u32","nullable":false},{"name":"u64","type":"u64","nullable":false},)"
+        R"({"name":"u128","type":"u128","nullable":false},{"name":"f32","type":"f32","nullable":false},)"
+        R"({"name":"f64","type":"f64","nullable":false},)"
+        R"({"name":"d64","type":"decimal64","scale":3,"nullable":false},)"
+        R"({"name":"d128","type":"decimal128","scale":10,"nullable":true},)"
+        R"({"name":"date","type":"date","nullable":false},{"name":"ts","type":"timestamp","nullable":false},)"
+        R"({"name":"iv","type":"interval","nullable":false},{"name":"s","type":"string","nullable":false},)"
+        R"({"name":"n","type":"string","nullable":true},{"name":"tab\t\"q\"\n","type":"i64","nullable":false}])";
+    EXPECT_EQ(ColumnsJson(schema), expected);
 }
 
 // A stream whose watermark is the last time of its batch, unchecked (TMockSource): its second batch

@@ -302,6 +302,8 @@ struct TQueryState {
     uint64_t CloseDelay = 0;
     bool ProgressDue = false;
     std::unique_ptr<TCsvSink> Sink;
+    // The X-Qdb-Columns JSON, until the first part takes it.
+    std::string Columns;
     TClock::time_point ExecuteStart;
     // Set by a cancel that comes while the collector gathers the compute actors.
     bool Cancelled = false;
@@ -417,6 +419,7 @@ struct TQueryActor : public IBehaviorActor {
             const auto& build = *State->Build;
             Logger("Query: lowered for " + std::to_string(build.Settings.Scheduler.WorkerCount) + " workers");
             State->Sink = std::make_unique<TCsvSink>(build.Schema, State->Out);
+            State->Columns = ColumnsJson(build.Schema);
             // One compute actor per live node: the scheduler caps the count at the node count.
             ctx->Send<TSpawnComputeActor>(
                 WellKnownActorId(EWellKnownActors::Scheduler, ctx->Self().NodeId()),
@@ -617,6 +620,7 @@ struct TQueryActor : public IBehaviorActor {
                 .Response = State->TakeOut(),
                 .Timing = State->Build->Timing,
                 .Progress = State->TakeProgress(),
+                .Columns = std::exchange(State->Columns, {}),
                 .More = true,
                 .Seq = std::exchange(State->OutSeq, 0),
             });
@@ -743,6 +747,7 @@ void TBaseBehavior::Complete(std::expected<std::string, NQumir::TError> res, TAc
     };
     if (last.Response) {
         last.Progress = State->TakeProgress();
+        last.Columns = std::exchange(State->Columns, {});
     }
     // The reply goes first; the stops to other nodes leave with the network drain after this pass.
     if (State->FetchDue) {
