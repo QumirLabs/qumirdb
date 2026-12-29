@@ -398,20 +398,20 @@ void TCsvSink::Write(const TRowSet& rowSet) {
             const auto& col = rowSet.Columns[c];
             const auto& value = Values_[c];
             const bool isString = value && value->Kind == EValueKind::String;
-            if (NoEscape_ && isString) {
+            if (!isString || IsMasked(col, row)) {
+                WriteValue(Out_, col, row, value);
+            } else if (NoEscape_) {
                 if (col.OffsetWidth == 4) {
                     WriteCsvStringRaw<int32_t>(Out_, col, row);
                 } else {
                     WriteCsvStringRaw<int64_t>(Out_, col, row);
                 }
-            } else if (isString) {
+            } else {
                 if (col.OffsetWidth == 4) {
                     WriteCsvString<int32_t>(Out_, col, row, Separator_);
                 } else {
                     WriteCsvString<int64_t>(Out_, col, row, Separator_);
                 }
-            } else {
-                WriteValue(Out_, col, row, value);
             }
         }
         Out_ << "\n";

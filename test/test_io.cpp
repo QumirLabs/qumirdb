@@ -1117,7 +1117,7 @@ TEST(IOTest, ConsoleSinkPrintsTheHeaderAgainWhenAColumnWidens) {
 }
 
 // A string whose text is NULL is quoted, so a bare NULL stays SQL NULL (#1382).
-// A NULL string is still an empty field (#711).
+// A NULL string is a bare NULL (#711).
 TEST(IOTest, CsvSinkQuotesStringNull) {
     using namespace NQumir::NAst;
     std::vector<int32_t> offsets{0, 4, 4, 8};
@@ -1132,11 +1132,11 @@ TEST(IOTest, CsvSinkQuotesStringNull) {
     std::ostringstream csv;
     TCsvSink sink(schema, csv);
     sink.Write(rowSet);
-    EXPECT_EQ(csv.str(), "s\n\"NULL\"\n\n\"NULL\"\n");
+    EXPECT_EQ(csv.str(), "s\n\"NULL\"\nNULL\n\"NULL\"\n");
 }
 
 // One column per value kind and width, then a column without a descriptor. The last
-// row is NULL; a NULL string is an empty CSV field for now (#711).
+// row is NULL; a NULL string is a bare NULL (#711).
 TEST(IOTest, SinksPrintEveryValueKind) {
     using namespace NQumir::NAst;
     const __int128 big = static_cast<__int128>(1) << 100;
@@ -1189,7 +1189,7 @@ TEST(IOTest, SinksPrintEveryValueKind) {
         "i8,u64,i128,f64,d32,d64,dec15,dec38,b,s,q\n"
         "127,18446744073709551615,1267650600228229401496703205376,0.1,1970-01-01,1969-12-31,123.45,126765060022822940149670320.5376,true,\"a,\"\"b\"\"\",?\n"
         "-128,0,-1,-1e+300,2022-01-08,9999-12-31,-0.05,-0.0001,false,x,?\n"
-        "NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,,?\n");
+        "NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,?\n");
 
     std::ostringstream raw;
     TCsvSink rawSink(schema, raw, '|', true);
@@ -1198,7 +1198,7 @@ TEST(IOTest, SinksPrintEveryValueKind) {
         "i8|u64|i128|f64|d32|d64|dec15|dec38|b|s|q\n"
         "127|18446744073709551615|1267650600228229401496703205376|0.1|1970-01-01|1969-12-31|123.45|126765060022822940149670320.5376|true|a,\"b\"|?\n"
         "-128|0|-1|-1e+300|2022-01-08|9999-12-31|-0.05|-0.0001|false|x|?\n"
-        "NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL||?\n");
+        "NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|?\n");
 
     std::ostringstream console;
     TConsoleSink consoleSink(schema, console);
