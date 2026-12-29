@@ -7226,7 +7226,8 @@ TEST(DistributedScheduler, EventStreamOfAQueryThatFailsLateEndsWithAnErrorEvent)
     ASSERT_FALSE(events.empty());
     std::string rows;
     for (size_t i = 0; i + 1 < events.size(); ++i) {
-        EXPECT_TRUE(events[i].first == "rows" || events[i].first == "progress") << events[i].first;
+        EXPECT_TRUE(events[i].first == "schema" || events[i].first == "rows" || events[i].first == "progress")
+            << events[i].first;
         if (events[i].first == "rows") {
             rows += events[i].second;
         }
