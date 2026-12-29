@@ -85,17 +85,17 @@ decorrelation) meets the same rule:
 The event time of HOP's windows is HOP's time argument, traced down through
 filters, plain renames and CTE references to a column of the stream. When the
 table names its time column, HOP must use it. The trace stops at an expression
-and at a join, since nothing makes a join send every row of a probe batch before
-the watermark that follows the batch. The aggregate is then refused with an
-error that says where the trace stopped. To combine a stream with a table, join
+and at a join (tracing through a join is #1310). The aggregate is then refused
+with an error that says where the trace stopped. To combine a stream with a table, join
 the windows: HOP over the stream, then the join, then the aggregate. Only the
 scans of the stream below such an aggregate track event time; any other query
 over a stream sends no watermarks and needs no order.
 
 A join meets at most one stream or HOP, and neither may be on the
 null-supplying side of an outer join. The table is the build side whatever the
-estimates, and runtime filters go from the table to the stream scan; join
-order is free among the tables. A keyless inner join streams the stream and
+estimates, and a runtime filter may go only from the table to the stream scan;
+stream tables carry no statistics, so none is chosen today. Join order is free
+among the tables. A keyless inner join streams the stream and
 broadcasts the table. The other keyless joins store their right input, so a
 stream there is refused. Outer joins with a stream, and SEMI or ANTI joins
 with a stream and a residual, run on the row join table ([join](join.md)),
