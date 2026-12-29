@@ -4,6 +4,7 @@
 #include <qdb/io/rowset_ops.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -39,6 +40,9 @@ struct TWatermark {
 
     int64_t Tag = ActiveTag;
     uint64_t Time = 0;
+    // When the stream scans reached Time, on this node's clock: the query's progress reports how
+    // long before the result sink sends it (wiki Stream-correctness-plan, stage 6).
+    std::chrono::steady_clock::time_point Reached;
 
     bool Idle() const
     {

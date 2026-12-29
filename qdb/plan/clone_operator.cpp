@@ -67,8 +67,8 @@ namespace {
 
 TOperatorPtr Reconstruct(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& op);
 
-// Carries over Type/Stats too: resolve runs after the passes, so lowering needs
-// the annotated node, not a freshly-constructed one.
+// Carries over Type/Stats and the stream property too: resolve runs after the passes, so
+// lowering needs the annotated node, not a freshly-constructed one.
 TOperatorPtr StructuralClone(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& op) {
     if (!op) {
         return op;
@@ -78,6 +78,7 @@ TOperatorPtr StructuralClone(NQumir::NAst::TTypeFactory& types, const TOperatorP
     clone->Stats_ = op->Stats_;
     clone->AtMostOneRow = op->AtMostOneRow;
     clone->RuntimeFilterUses = op->RuntimeFilterUses;
+    clone->Stream = op->Stream;
     return clone;
 }
 

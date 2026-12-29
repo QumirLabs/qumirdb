@@ -2,21 +2,27 @@
 
 #include <qdb/exec/kernel_rowset.h>
 #include <qdb/exec/runtime_context.h>
+#include <qdb/io/value_type.h>
 #include <qdb/kernel/generated.h>
+#include <qdb/plan/types/date.h>
 
 #include <qdb/scheduler/graph.h>
 #include <qdb/scheduler/instrumentation/task.h>
 #include <qdb/scheduler/pipeline_window.h>
 #include <qdb/scheduler/slot.h>
 
+#include <qumir/error.h>
+
 #include <algorithm>
 #include <bit>
 #include <cassert>
 #include <cstring>
+#include <format>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <unordered_map>
 #include <unordered_set>
@@ -984,6 +990,23 @@ int64_t AskedPort(int64_t status) {
     return status >= KernelNeedInput ? status - KernelNeedInput : KernelPreferInput - status;
 }
 
+// The query error that a kernel stopped on.
+[[noreturn]] void ThrowKernelFailure(const TKernelCounters& counters) {
+    if (counters.Failure == KernelFailureLateWindowRow) {
+        throw NQumir::TError("windowed aggregate: a row of a closed window: a partition that was idle came back "
+            "below the watermark; late = fail of its table fails the query on a late row");
+    }
+    // The bound as the dedup error prints W_p: a time as its column holds it, never negative.
+    const auto kind = static_cast<EValueKind>(counters.Time);
+    const auto key = static_cast<int64_t>(counters.Bound);
+    const auto at = counters.Bound == 0 ? std::string("before the first window bound")
+        : "at window bound W'=" + (kind == EValueKind::Timestamp ? FormatTimestamp(key)
+            : kind == EValueKind::Date ? FormatDate(key) : std::to_string(counters.Bound));
+    throw NQumir::TError(std::format("windowed aggregate: {} open groups exceed stream:max_window_groups ({}) {}; "
+        "event time stalls, the windows are too wide, or one batch spans too many windows",
+        counters.Groups, counters.MaxGroups, at));
+}
+
 } // namespace
 
 TKernelTask::TKernelTask(
@@ -992,6 +1015,7 @@ TKernelTask::TKernelTask(
     , Params_{
           .Strings = &Strings_,
           .Words = Code_->Words.data(),
+          .Counters = &Counters_,
       }
     , Inputs_(std::move(inputs))
     , InputEnded_(Inputs_.size(), false)
@@ -1130,7 +1154,7 @@ ETaskResult TKernelTask::Execute() {
         }
         TRowSet output = {};
         {
-            TKernelTaskScope kept(Kept_, LateWindowRows_, ClosedWindows_.get());
+            TKernelTaskScope kept(Kept_);
             Kept_.Lend(lent.get());
             if (!State_) {
                 // Lowering still registers regexes while tasks exist: take the array only now.
@@ -1145,6 +1169,7 @@ ETaskResult TKernelTask::Execute() {
                 throw;
             }
         }
+        LateWindowRows_.store(static_cast<uint64_t>(Counters_.LateWindowRows), std::memory_order_relaxed);
         lent.reset();
         // Released here unless it has rows to push: also when the status is bad.
         std::unique_ptr<TRowSet, void (*)(TRowSet*)> adopted(nullptr, Release);
@@ -1155,6 +1180,9 @@ ETaskResult TKernelTask::Execute() {
         if (Status_ == KernelFinished) {
             Finished_ = true;
         } else if (Status_ == KernelError) {
+            if (Counters_.Failure != KernelFailureNone) {
+                ThrowKernelFailure(Counters_);
+            }
             throw std::logic_error("kernel task: the kernel failed with status ERROR");
         } else if (Status_ != KernelHasOutput) {
             const auto asked = AskedPort(Status_);
@@ -1191,19 +1219,11 @@ uint64_t TKernelTask::LateWindowRows() const {
     return LateWindowRows_.load(std::memory_order_relaxed);
 }
 
-void TKernelTask::RecordClosedWindows() {
-    ClosedWindows_ = std::make_unique<TClosedWindows>();
-}
-
-std::vector<TClosedWindows::TWindow> TKernelTask::TakeClosedWindows() {
-    return ClosedWindows_ ? ClosedWindows_->Take() : std::vector<TClosedWindows::TWindow>{};
-}
-
 void TKernelTask::Flush(int64_t port, TWatermark watermark) {
     TRowSet output = {};
     int64_t answer = KernelFlushHeld;
     {
-        TKernelTaskScope kept(Kept_, LateWindowRows_, ClosedWindows_.get());
+        TKernelTaskScope kept(Kept_);
         Kept_.Lend(nullptr);
         try {
             answer = Code_->Slot->Call<TKernelFlushFn>(2, State_, port, watermark.Time, &output);

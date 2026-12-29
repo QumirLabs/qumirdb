@@ -49,13 +49,24 @@
     (Private <ptr i64>)
     (RefCount i64)>)
 
+  ;; The numbers a kernel reports to its task (TKernelCounters): memory of the task,
+  ;; which it reads between the calls.
+  (type KernelCounters <struct
+    (LateWindowRows i64)
+    (Failure i64)
+    (Groups i64)
+    (MaxGroups i64)
+    (Bound u64)
+    (Time i64)>)
+
   ;; The parameters the host creates every kernel with (TKernelParams): the
   ;; query's regex handles, the task's string arena to allocate strings in, the
-  ;; stage's words; one instance per task, fixed between calls.
+  ;; stage's words, the task's counters; one instance per task, fixed between calls.
   (type KernelParams <struct
     (Regexes <ptr <ptr i8>>)
     (Strings <ptr i8>)
-    (Words <ptr i64>)>)
+    (Words <ptr i64>)
+    (Counters <ptr KernelCounters>)>)
 
   (type HashTable <struct
     (Keys <ptr u8>)
@@ -165,6 +176,9 @@
   (fun qdb_kernel_has_output () -> i64 (block (return -2)))
   (fun qdb_kernel_finished () -> i64 (block (return -3)))
   (fun qdb_kernel_error () -> i64 (block (return -1)))
+  ;; The query errors a kernel stops on with ERROR (EKernelFailure, qdb/kernel/abi.h).
+  (fun qdb_kernel_failure_late_window_row () -> i64 (block (return 1)))
+  (fun qdb_kernel_failure_window_groups () -> i64 (block (return 2)))
   ;; The port of the call without input that asks for the next output (KernelNoInput).
   (fun qdb_kernel_no_input () -> i64 (block (return -1)))
   ;; The answers of a stage kernel's flush (EKernelFlush, qdb/kernel/abi.h).
@@ -283,21 +297,6 @@
   (fun qdb_kernel_keep ((var input <ptr TRowSet>)) -> <ptr TRowSet> (attrs extern) (block))
   (fun qdb_kernel_release ((var kept <ptr TRowSet>)) -> void (attrs extern) (block))
   (fun qdb_kernel_forget ((var kept <ptr TRowSet>)) -> void (attrs extern) (block))
-
-  ;; The late window rows of the running task's kernel, rows of windows that closed before they came,
-  ;; by the `late` of their stream: with drop (1) the task counts them (TKernelTask::LateWindowRows),
-  ;; with fail (0) they fail the query, a query error.
-  (fun qdb_kernel_late_window_rows ((var rows i64) (var drop i64)) -> void (attrs extern) (block))
-
-  ;; The running task's windowed aggregate holds `groups` in its open windows, more than `limit`
-  ;; (stream:max_window_groups), at the window bound `bound` of a time of EValueKind `time`: a query
-  ;; error.
-  (fun qdb_kernel_window_groups_exceeded ((var groups i64) (var limit i64) (var bound u64) (var time i64))
-       -> void (attrs extern) (block))
-
-  ;; The running task's windowed aggregate closed the window that starts at `start` on a watermark:
-  ;; a task that records closed windows keeps it with the time (TKernelTask::RecordClosedWindows).
-  (fun qdb_kernel_window_closed ((var start u64)) -> void (attrs extern) (block))
 
   ;; The running task's operator instrumentation (EXPLAIN ANALYZE); no-ops when
   ;; the query is not instrumented. `side` numbers the operator's hash tables,

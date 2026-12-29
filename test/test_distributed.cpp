@@ -1462,12 +1462,10 @@ TEST(DistributedSerialization, TaskGraphMessageRoundTrip) {
             {.Id = 5, .Kind = ERemoteEndpointKind::CteSink, .PeerActor = TActorId(2, 9, 4), .PeerTaskId = 6},
             {.Id = 6, .Kind = ERemoteEndpointKind::CteSource, .PeerActor = TActorId(1, 9, 4), .PeerTaskId = 5},
         },
-        .ClosedWindows = true,
     };
     const auto bytes = Encode(original);
     TTaskGraphMessage decoded;
     Decode(decoded, bytes);
-    EXPECT_TRUE(decoded.ClosedWindows);
     EXPECT_EQ(decoded.Spec, original.Spec);
     EXPECT_EQ(decoded.KernelImage, original.KernelImage);
     ASSERT_EQ(decoded.Endpoints.size(), original.Endpoints.size());
@@ -1492,7 +1490,7 @@ TEST(DistributedSerialization, WatermarkMessageRoundTrip) {
         .Time = std::numeric_limits<uint64_t>::max(),
         .Idle = true,
         .Dropped = {.Late = 1, .LateWindow = 2, .Duplicate = 3},
-        .Closed = {{.Start = 0, .Micros = 5}, {.Start = 10, .Micros = std::numeric_limits<uint64_t>::max()}},
+        .Age = std::numeric_limits<uint64_t>::max(),
     };
     const auto bytes = Encode(original);
     TWatermarkMessage decoded;
@@ -1504,7 +1502,7 @@ TEST(DistributedSerialization, WatermarkMessageRoundTrip) {
     EXPECT_EQ(decoded.Dropped.Late, original.Dropped.Late);
     EXPECT_EQ(decoded.Dropped.LateWindow, original.Dropped.LateWindow);
     EXPECT_EQ(decoded.Dropped.Duplicate, original.Dropped.Duplicate);
-    EXPECT_EQ(decoded.Closed, original.Closed);
+    EXPECT_EQ(decoded.Age, original.Age);
     ExpectPrefixesAndTrailingByteRefused<TWatermarkMessage>(bytes);
     // Idle follows the task id, the seq and the time.
     auto invalid = bytes;
@@ -2425,8 +2423,7 @@ public:
             ctx->Send<TExecuteQueryResponse>(ctx->Sender(), TExecuteQueryResponse{
                 .Response = "x\n1\n",
                 .Timing = TQueryTiming{.Rows = 1, .Planning = 0.1, .KernelBuild = 0.2, .JitLLVM = 0.3},
-                .Progress = Progress({
-                    .WindowBound = 10, .Dropped = {.Late = 1}, .Closed = {{.Start = 0, .Micros = 1500}}}),
+                .Progress = Progress({.WindowBound = 10, .CloseDelay = 1500, .Dropped = {.Late = 1}}),
                 .More = true,
                 .Seq = 1,
             });
@@ -2438,8 +2435,8 @@ public:
             ctx->Send<TExecuteQueryResponse>(ctx->Sender(), TExecuteQueryResponse{
                 .Response = "",
                 .Timing = TQueryTiming{.Rows = 1, .Planning = 0.1, .KernelBuild = 0.2, .JitLLVM = 0.3},
-                .Progress = Progress({.WindowBound = 20, .Dropped = {.Late = 2, .Duplicate = 1},
-                    .Closed = {{.Start = 10, .Micros = 2}, {.Start = 15, .Micros = 12345678}}}),
+                .Progress = Progress({
+                    .WindowBound = 20, .CloseDelay = 12345678, .Dropped = {.Late = 2, .Duplicate = 1}}),
                 .More = true,
             });
             return;
@@ -2560,12 +2557,10 @@ TEST(DistributedHttp, EventStreamAnswersRowsProgressAndTheEnd) {
         "X-Qdb-Planning-Seconds: 0.100000\r\n"
         "\r\n"
         + chunk("event: rows\ndata: x\ndata: 1\ndata: \n\n"
-            "event: progress\ndata: {\"window_bound\":10,\"late_rows\":1,\"late_window_rows\":0,\"duplicate_rows\":0,"
-            "\"closed_windows\":[{\"window_start\":0,\"delay_ms\":1.500}]}\n\n")
-        + chunk("event: progress\ndata: {\"window_bound\":20,\"late_rows\":2,\"late_window_rows\":0,"
-            "\"duplicate_rows\":1,"
-            "\"closed_windows\":[{\"window_start\":10,\"delay_ms\":0.002},"
-            "{\"window_start\":15,\"delay_ms\":12345.678}]}\n\n");
+            "event: progress\ndata: {\"window_bound\":10,\"close_delay_ms\":1.500,\"late_rows\":1,"
+            "\"late_window_rows\":0,\"duplicate_rows\":0}\n\n")
+        + chunk("event: progress\ndata: {\"window_bound\":20,\"close_delay_ms\":12345.678,\"late_rows\":2,"
+            "\"late_window_rows\":0,\"duplicate_rows\":1}\n\n");
     // A data line for each line of the error.
     auto error = NQumir::TError("query failed").ToString();
     for (auto pos = error.find('\n'); pos != std::string::npos; pos = error.find('\n', pos + 1)) {
@@ -2577,9 +2572,8 @@ TEST(DistributedHttp, EventStreamAnswersRowsProgressAndTheEnd) {
     };
     for (const auto& [last, end] : std::vector<TCase>{
              {"2\n", chunk("event: rows\ndata: 2\ndata: \n\n"
-                 "event: progress\ndata: {\"window_bound\":30,\"late_rows\":3,\"late_window_rows\":4,"
-                 "\"duplicate_rows\":5,"
-                 "\"closed_windows\":[]}\n\n"
+                 "event: progress\ndata: {\"window_bound\":30,\"close_delay_ms\":0.000,\"late_rows\":3,"
+                 "\"late_window_rows\":4,\"duplicate_rows\":5}\n\n"
                  "event: end\ndata: {\"rows\":2,\"execute_seconds\":0.500000,\"late_rows\":3,\"late_window_rows\":4,"
                  "\"duplicate_rows\":5}\n\n") + "0\r\n\r\n"},
              {std::unexpected(NQumir::TError("query failed")), chunk("event: error\ndata: " + error + "\n\n")},
@@ -3851,60 +3845,6 @@ TEST(DistributedScheduler, TwoComputeActorsMoveRowsThroughRemoteTasks) {
         }
     }
     EXPECT_EQ(ids, expected);
-}
-
-// A windowed aggregate over a stream records the windows it closes only for a graph that asks
-// (TTaskGraphMessage::ClosedWindows, set for a client that takes the progress): its sink then
-// sends each once, and a plain answer over an endless stream keeps none.
-TEST(DistributedScheduler, ComputeActorRecordsClosedWindowsOnlyWhenAsked) {
-    const auto table = TSyntheticTable::Load("[synthetic]\nseed = 5\npartitions = 1\nrows = 1000000\nrate = 1000\n"
-        "start = 2026-01-01T00:00:00Z\ntime = ts\ncolumns = k i64 0 99\n", "s").value();
-    const auto fragment = LowerFragment("SELECT window_start, count(*) AS n FROM HOP(t, ts, INTERVAL '10' SECOND, "
-        "INTERVAL '10' SECOND) GROUP BY window_start", *table);
-    for (const bool asked : {false, true}) {
-        SCOPED_TRACE(asked ? "asked" : "plain");
-        auto resources = std::make_shared<TRuntimeResources>();
-        resources->Scheduler.WorkerCount = 2;
-        resources->TableResolver = [table](const std::string&) {
-            return table;
-        };
-        TTestCluster cluster;
-        std::map<std::string, int> statuses;
-        std::vector<std::string> errors;
-        std::atomic<bool> finished = false;
-        size_t watermarks = 0;
-        std::vector<uint64_t> closed;
-        const auto query = cluster.Follower.Register(std::make_unique<TReportProbe>(statuses, errors));
-        const auto result = cluster.Follower.Register(std::make_unique<TStageProbe>(1, [](const TRowSet&) {},
-            finished, [&](const TWatermarkMessage& watermark) {
-                ++watermarks;
-                for (const auto& window : watermark.Closed) {
-                    closed.push_back(window.Start);
-                }
-            }));
-        cluster.Attach(*resources, cluster.Follower);
-        const auto actor = cluster.Follower.Register(std::unique_ptr<IActor>(CreateComputeActor(resources)));
-        auto message = GraphMessage(fragment.Spec,
-            {{.Id = 1, .Kind = ERemoteEndpointKind::Sink, .PeerActor = result, .PeerTaskId = 2}}, fragment.KernelImage);
-        message.ClosedWindows = asked;
-        cluster.Follower.Send<TTaskGraphMessage>(query, actor, std::move(message));
-        cluster.PumpUntil([&] {
-            return finished.load() || !errors.empty();
-        });
-        EXPECT_TRUE(finished.load());
-        EXPECT_EQ(errors, std::vector<std::string>{});
-        // A batch of 2^18 rows spans 262 s: its watermark closes about 26 windows.
-        EXPECT_GT(watermarks, 2u);
-        if (asked) {
-            EXPECT_GT(closed.size(), 50u);
-            EXPECT_TRUE(std::ranges::is_sorted(closed));
-            EXPECT_EQ(std::ranges::adjacent_find(closed), closed.end());
-        } else {
-            EXPECT_EQ(closed, std::vector<uint64_t>{});
-        }
-        cluster.Follower.Send<TPoison>(query, actor, TPoison{});
-        cluster.Pump();
-    }
 }
 
 TEST(DistributedScheduler, ComputeActorReportsKernelImagesItCannotLoad) {
@@ -7104,10 +7044,9 @@ uint64_t TrailerCount(const std::string& trailers, const std::string& name)
 // Two partitions of 10^6 rows of a stream, whose W rises with each batch of 2^18 rows; their times go
 // back by up to 20 ms, past a lateness of 5 ms, and repeat keys within 10 s. Asked for text/event-stream,
 // a windowed aggregate over them answers its plain answer as `rows` events, and `progress` events as the
-// window bound at the result sink rises: the counts grow to the totals that the plain answer sends as
-// trailers and that the `end` event repeats, and each window that the aggregate closed, those that start
-// below the last bound, has its close delay once, also when HAVING drops its row. With no row through
-// the WHERE no window opens, and the bound rises all the same.
+// window bound at the result sink rises, each with its close delay, which the run of the query bounds:
+// the counts grow to the totals that the plain answer sends as trailers and that the `end` event
+// repeats. With no row through the WHERE no window opens, and the bound rises all the same.
 TEST(DistributedScheduler, QueryActorSendsTheProgressOfAStream) {
     const auto table = TSyntheticTable::Load("[synthetic]\nseed = 5\npartitions = 2\nrows = 1000000\nrate = 1000\n"
         "start = 2026-01-01T00:00:00Z\njitter = 20000\nlateness = 5000\ntime = ts\n"
@@ -7149,7 +7088,9 @@ TEST(DistributedScheduler, QueryActorSendsTheProgressOfAStream) {
         const auto plain = answer(plainRun);
         ASSERT_TRUE(plain.Ended);
         TStreamedRun eventsRun(sql, "Accept: text/event-stream\r\n");
+        const auto started = std::chrono::steady_clock::now();
         const auto body = answer(eventsRun);
+        const auto run = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started);
         ASSERT_TRUE(body.Ended);
         EXPECT_NE(eventsRun.Output.find("\r\nContent-Type: text/event-stream; charset=utf-8\r\n"), std::string::npos);
 
@@ -7160,7 +7101,6 @@ TEST(DistributedScheduler, QueryActorSendsTheProgressOfAStream) {
         uint64_t bound = 0;
         size_t progress = 0;
         TDroppedRows dropped;
-        std::vector<uint64_t> closed;
         for (size_t i = 0; i + 1 < events.size(); ++i) {
             const auto& [name, data] = events[i];
             if (name == "rows") {
@@ -7182,14 +7122,9 @@ TEST(DistributedScheduler, QueryActorSendsTheProgressOfAStream) {
             EXPECT_GE(counts.LateWindow, dropped.LateWindow);
             EXPECT_GE(counts.Duplicate, dropped.Duplicate);
             dropped = counts;
-            const auto* windows = object->getArray("closed_windows");
-            ASSERT_TRUE(windows);
-            for (const auto& window : *windows) {
-                const auto* entry = window.getAsObject();
-                ASSERT_TRUE(entry);
-                closed.push_back(JsonCount(*entry, "window_start"));
-                EXPECT_TRUE(entry->getNumber("delay_ms"));
-            }
+            const auto delay = object->getNumber("close_delay_ms");
+            ASSERT_TRUE(delay);
+            EXPECT_LE(*delay, run.count());
         }
         EXPECT_GT(progress, 0u);
         EXPECT_EQ(rows.substr(0, rows.find('\n')), plain.Data.substr(0, plain.Data.find('\n')));
@@ -7215,26 +7150,16 @@ TEST(DistributedScheduler, QueryActorSendsTheProgressOfAStream) {
                 windows.push_back(row.substr(0, row.find(',')));
             }
         }
-        std::set<std::string> before;
+        // The last bound passed a window of the answer.
         if (sql.find("WHERE") == std::string::npos) {
-            for (const auto& start : windows) {
-                const auto micros = ParseTimestamp(start);
-                ASSERT_TRUE(micros) << start;
-                if (static_cast<uint64_t>(*micros) < bound) {
-                    before.insert(start);
-                }
-            }
-            EXPECT_FALSE(before.empty());
+            const auto first = ParseTimestamp(windows.front());
+            ASSERT_TRUE(first) << windows.front();
+            EXPECT_LT(static_cast<uint64_t>(*first), bound);
         }
         if (sql.find("HAVING") != std::string::npos) {
             EXPECT_GT(answered.size(), 0u);
             EXPECT_LT(answered.size(), windows.size());
         }
-        std::set<std::string> delayed;
-        for (const auto start : closed) {
-            EXPECT_TRUE(delayed.insert(FormatTimestamp(static_cast<int64_t>(start))).second) << start;
-        }
-        EXPECT_EQ(delayed, before);
     }
 }
 

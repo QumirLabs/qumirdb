@@ -49,9 +49,6 @@ const void* const QumirDbRuntimeSymbolAnchors[] __attribute__((used)) = {
     reinterpret_cast<const void*>(&qdb_kernel_keep),
     reinterpret_cast<const void*>(&qdb_kernel_release),
     reinterpret_cast<const void*>(&qdb_kernel_forget),
-    reinterpret_cast<const void*>(&qdb_kernel_late_window_rows),
-    reinterpret_cast<const void*>(&qdb_kernel_window_groups_exceeded),
-    reinterpret_cast<const void*>(&qdb_kernel_window_closed),
     reinterpret_cast<const void*>(&qdb_observe_hash),
     reinterpret_cast<const void*>(&qdb_observe_hash_released),
     reinterpret_cast<const void*>(&qdb_observe_build_table),
@@ -138,12 +135,24 @@ TTypePtr RowSetType(TTypeFactory& types) {
     });
 }
 
+TTypePtr KernelCountersType(TTypeFactory& types) {
+    return types.MakeStruct(TFields{
+        {"LateWindowRows", types.MakeInteger()},
+        {"Failure", types.MakeInteger()},
+        {"Groups", types.MakeInteger()},
+        {"MaxGroups", types.MakeInteger()},
+        {"Bound", types.MakeInteger(TIntegerType::U64)},
+        {"Time", types.MakeInteger()},
+    });
+}
+
 TTypePtr KernelParamsType(TTypeFactory& types) {
     auto ptrI8Type = types.MakePointer(types.MakeInteger(TIntegerType::I8));
     return types.MakeStruct(TFields{
         {"Regexes", types.MakePointer(ptrI8Type)},
         {"Strings", ptrI8Type},
         {"Words", types.MakePointer(types.MakeInteger())},
+        {"Counters", types.MakePointer(types.MakeNamed("KernelCounters", KernelCountersType(types)))},
     });
 }
 
@@ -245,6 +254,7 @@ struct TTypeBuilder {
 constexpr TTypeBuilder QumirDbTypeBuilders[] = {
     {"TColumn", ColumnType},
     {"TRowSet", RowSetType},
+    {"KernelCounters", KernelCountersType},
     {"KernelParams", KernelParamsType},
     {"HashTable", HashTableType},
     {"PairBuffer", PairBufferType},

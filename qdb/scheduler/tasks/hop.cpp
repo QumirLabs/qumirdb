@@ -301,8 +301,8 @@ ETaskResult THopTask::Execute() {
             }
             if (fetch == EFetchResult::WATERMARK) {
                 // The bound moves once per slide.
-                const TWatermark bound{
-                    .Tag = watermark.Tag, .Time = WindowStartBound(Code_->Plan, watermark.Time)};
+                const TWatermark bound{.Tag = watermark.Tag,
+                    .Time = WindowStartBound(Code_->Plan, watermark.Time), .Reached = watermark.Reached};
                 if (!SentBound_ || bound.Time > SentBound_->Time || bound.Idle() != SentBound_->Idle()) {
                     SentBound_ = bound;
                     Watermark_.Mark = bound;

@@ -39,6 +39,7 @@ public:
     const std::string& Path() const override;
     std::unique_ptr<IRowLookupSource> MakeLookupSource() const override;
     bool IsStream() const override;
+    std::optional<std::string> TimeColumn() const override;
     TLateness Lateness() const override;
     std::optional<TDedup> Dedup() const override;
     std::vector<NScheduler::TScanRowGroup> PruneRowGroups(

@@ -396,7 +396,7 @@ bool ApplyEagerAggregation(
     auto aggregate = maybeAggregate.Cast();
     // The aggregate of a stream or of HOP windows closes its groups by
     // watermarks, which a preaggregate would have to take from it.
-    if (Windowing(aggregate->Input()) != EWindowing::None) {
+    if (!Windowing(aggregate->Input()).Plain()) {
         return changed;
     }
     TDemand demand;

@@ -34,7 +34,10 @@ const NUtils::TConfigSchema& FileSchema() {
                 "where a read starts: the earliest offset, or the end offset when it starts")
             .Enum("end", {"none", "latest"}, "none",
                 "none: a read takes new messages until the query is cancelled; latest: it stops at the end "
-                "offset when it starts");
+                "offset when it starts")
+            .String("time", "",
+                "the event-time column, an integer, a DATE or a TIMESTAMP: the column of HOP of a windowed "
+                "aggregate, and the units of lateness and dedup_ttl; required with either");
         AddDedupKeys(AddLatenessKeys(result))
             .Int("idle_timeout", 0,
                 "milliseconds without a message after which a partition read up to its end is idle and holds "
@@ -103,18 +106,32 @@ std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> TKafkaTable::L
     if (!dedup) {
         return fail(dedup.error());
     }
-    if (*dedup) {
-        const auto& key = (*dedup)->Key;
-        const auto field = std::ranges::find(fields, key, &TSchemaField::first);
+    // A float is no key: equal ones can differ in their bits (0 and -0), and NaN equals nothing. The
+    // codec took the other types, all integers.
+    const auto checkColumn = [&](std::string_view key, const std::string& name) -> std::optional<std::string> {
+        const auto field = std::ranges::find(fields, name, &TSchemaField::first);
         if (field == fields.end()) {
-            return fail(std::format("'dedup_key = {}' in [kafka]: the schema has no such column", key));
+            return std::format("'{} = {}' in [kafka]: the schema has no such column", key, name);
         }
-        // Equal floats can differ in their bits (0 and -0), and NaN equals nothing; the codec took
-        // the other types, all integers.
         if (ValueTypeOf(field->second)->Kind == EValueKind::Float) {
-            return fail(std::format("'dedup_key = {}' in [kafka]: the column is {}, not an integer, a DATE or a "
-                "TIMESTAMP", key, PrintTypeText(field->second)));
+            return std::format("'{} = {}' in [kafka]: the column is {}, not an integer, a DATE or a TIMESTAMP",
+                key, name, PrintTypeText(field->second));
         }
+        return std::nullopt;
+    };
+    if (*dedup) {
+        if (auto error = checkColumn("dedup_key", (*dedup)->Key)) {
+            return fail(*error);
+        }
+    }
+    std::optional<std::string> time;
+    if (config.IsSet("kafka", "time")) {
+        time = config.GetString("kafka", "time");
+        if (auto error = checkColumn("time", *time)) {
+            return fail(*error);
+        }
+    } else if (config.IsSet("kafka", "lateness") || *dedup) {
+        return fail("no value for 'time' in [kafka]: 'lateness' and 'dedup_ttl' are in the units of its column");
     }
     return std::shared_ptr<const TKafkaTable>(new TKafkaTable(
         path,
@@ -123,6 +140,7 @@ std::expected<std::shared_ptr<const TKafkaTable>, NQumir::TError> TKafkaTable::L
         KafkaColumns(fields),
         std::move(*codec),
         mode,
+        std::move(time),
         LatenessOf(config, "kafka"),
         std::move(*dedup),
         std::move(reader)));
@@ -135,6 +153,7 @@ TKafkaTable::TKafkaTable(
     std::vector<TKafkaColumn> columns,
     TRawCodec codec,
     TKafkaReadMode mode,
+    std::optional<std::string> time,
     TLateness lateness,
     std::optional<TDedup> dedup,
     std::shared_ptr<TKafkaReader> reader)
@@ -144,6 +163,7 @@ TKafkaTable::TKafkaTable(
     , Columns_(std::move(columns))
     , Codec_(std::make_shared<const TRawCodec>(std::move(codec)))
     , Mode_(mode)
+    , Time_(std::move(time))
     , Lateness_(lateness)
     , Dedup_(std::move(dedup))
     , Reader_(std::move(reader))
@@ -191,6 +211,10 @@ std::unique_ptr<IRowLookupSource> TKafkaTable::MakeLookupSource() const {
 
 bool TKafkaTable::IsStream() const {
     return true;
+}
+
+std::optional<std::string> TKafkaTable::TimeColumn() const {
+    return Time_;
 }
 
 TLateness TKafkaTable::Lateness() const {

@@ -30,6 +30,8 @@ struct TSchedulerSourceState {
     std::unique_ptr<ISource> OwnedSource;
     // The runtime filters the scan probes as it decodes their keys, if any.
     std::shared_ptr<IScanFilter> Filter;
+    // The source's last watermark, dated when the task first saw it.
+    TWatermark Watermark;
 };
 
 // Source code that reads TSchedulerSourceState::Source until it ends; it waits while the source does.

@@ -76,6 +76,12 @@ struct ITable {
         return false;
     }
 
+    // The column of a stream whose event time its lateness and dedup TTL are in: the only one
+    // that HOP of a windowed aggregate may read the time of.
+    virtual std::optional<std::string> TimeColumn() const {
+        return std::nullopt;
+    }
+
     // The lateness of a stream's time column. Its `late` rules every late row of the table: at
     // the scan and at a windowed aggregate over it (wiki Stream-correctness-plan, stage 3).
     virtual TLateness Lateness() const {

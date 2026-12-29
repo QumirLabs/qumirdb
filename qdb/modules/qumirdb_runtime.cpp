@@ -1,8 +1,6 @@
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/io/io.h>
-#include <qdb/io/value_type.h>
 #include <qdb/kernel/execution_context.h>
-#include <qdb/plan/types/date.h>
 #include <qdb/utils/regex.h>
 
 #include <qumir/error.h>
@@ -17,7 +15,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <format>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -243,36 +240,6 @@ int64_t qdb_row_errors_end(int64_t saved) {
 
 void qdb_kernel_fail(const char* message) {
     throw std::logic_error(message);
-}
-
-void qdb_kernel_late_window_rows(int64_t rows, int64_t drop) {
-    if (!drop) {
-        throw NQumir::TError("windowed aggregate: a row of a closed window: a partition that was idle came back "
-            "below the watermark; late = fail of its table fails the query on a late row");
-    }
-    auto* context = NQdb::TryExecutionContext();
-    if (!context || !context->LateWindowRows) {
-        throw std::logic_error("qdb_kernel_late_window_rows outside a kernel task");
-    }
-    context->LateWindowRows->fetch_add(static_cast<uint64_t>(rows), std::memory_order_relaxed);
-}
-
-void qdb_kernel_window_groups_exceeded(int64_t groups, int64_t limit, uint64_t bound, int64_t time) {
-    // The bound as the dedup error prints W_p: a time as its column holds it, never negative.
-    const auto kind = static_cast<NQdb::EValueKind>(time);
-    const auto key = static_cast<int64_t>(bound);
-    const auto at = bound == 0 ? std::string("before the first window bound")
-        : "at window bound W'=" + (kind == NQdb::EValueKind::Timestamp ? NQdb::FormatTimestamp(key)
-            : kind == NQdb::EValueKind::Date ? NQdb::FormatDate(key) : std::to_string(bound));
-    throw NQumir::TError(std::format("windowed aggregate: {} open groups exceed stream:max_window_groups ({}) {}; "
-        "event time stalls, the windows are too wide, or one batch spans too many windows", groups, limit, at));
-}
-
-void qdb_kernel_window_closed(uint64_t start) {
-    auto* context = NQdb::TryExecutionContext();
-    if (context && context->ClosedWindows) {
-        context->ClosedWindows->Add(start);
-    }
 }
 
 int64_t qdb_batch_windowed(const NQdb::TRowSet* batch) {

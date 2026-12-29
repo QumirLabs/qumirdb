@@ -208,10 +208,8 @@ void TSyntheticSource::TrackEventTime(const std::string& column, uint64_t maxDed
     if (Partitions_.size() != 1) {
         throw std::logic_error(Path_ + ": a synthetic scan tracks event time only on a lane of one partition");
     }
-    const auto& time = Spec_->Columns.front().Name;
-    if (column != time) {
-        throw NQumir::TError(std::format(
-            "{}: the event time of a synthetic table is its time column {}, not {}", Path_, time, column));
+    if (column != Spec_->Columns.front().Name) {
+        throw std::logic_error(std::format("{}: the event time is in the time column, not in {}", Path_, column));
     }
     const auto found = std::ranges::find(Columns_, size_t{0});
     if (found == Columns_.end()) {

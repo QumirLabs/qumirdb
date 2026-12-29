@@ -79,14 +79,8 @@ std::string DroppedJson(const TDroppedRows& dropped) {
 }
 
 std::string ProgressJson(const TQueryProgress& progress) {
-    std::string json = "{\"window_bound\":" + std::to_string(progress.WindowBound) + ","
-        + DroppedJson(progress.Dropped) + ",\"closed_windows\":[";
-    for (size_t i = 0; i < progress.Closed.size(); ++i) {
-        json += i ? ",{" : "{";
-        json += "\"window_start\":" + std::to_string(progress.Closed[i].Start)
-            + ",\"delay_ms\":" + Milliseconds(progress.Closed[i].Micros) + "}";
-    }
-    return json + "]}";
+    return "{\"window_bound\":" + std::to_string(progress.WindowBound) + ",\"close_delay_ms\":"
+        + Milliseconds(progress.CloseDelay) + "," + DroppedJson(progress.Dropped) + "}";
 }
 
 // The totals the plain answer sends as trailers; an answer without execution has none.

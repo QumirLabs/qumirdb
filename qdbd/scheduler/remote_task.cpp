@@ -6,6 +6,7 @@
 
 #include <coroio/actors/actorsystem.hpp>
 
+#include <chrono>
 #include <optional>
 #include <stdexcept>
 #include <unordered_set>
@@ -235,6 +236,11 @@ TWatermark TRemoteSourceState::Watermark() const {
     return LastWatermark;
 }
 
+TWatermark TRemoteSourceState::Arrived(const TWatermarkMessage& message) {
+    return {.Tag = message.Idle ? TWatermark::IdleTag : TWatermark::ActiveTag, .Time = message.Time,
+        .Reached = std::chrono::steady_clock::now() - std::chrono::microseconds(message.Age)};
+}
+
 EFetchResult TRemoteSourceState::Take() {
     while (CurrentPos == Current.RowSets.size()) {
         Current = {};
@@ -249,8 +255,7 @@ EFetchResult TRemoteSourceState::Take() {
         if (chunk) {
             Current = std::move(*chunk);
         } else {
-            const auto& message = std::get<TWatermarkMessage>(*item);
-            watermark = {.Tag = message.Idle ? TWatermark::IdleTag : TWatermark::ActiveTag, .Time = message.Time};
+            watermark = std::get<TWatermark>(*item);
         }
         Inbox.Pop();
         // Seqs arrive without gaps, so the pop count is the Seq of this item.

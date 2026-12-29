@@ -303,6 +303,8 @@ TEST(KafkaTable, RefusesBadEventTimeKeys) {
         {"dedup_key = name\ndedup_ttl = 5", "'dedup_key = name' in [kafka]: the schema has no such column"},
         {"dedup_key = amount\ndedup_ttl = 5",
             "'dedup_key = amount' in [kafka]: the column is f64, not an integer, a DATE or a TIMESTAMP"},
+        {"lateness = 2", "no value for 'time' in [kafka]: 'lateness' and 'dedup_ttl' are in the units of its column"},
+        {"time = amount", "'time = amount' in [kafka]: the column is f64, not an integer, a DATE or a TIMESTAMP"},
     };
     for (const auto& [line, expected] : cases) {
         const auto error = LoadError(std::format("{}{}\n", EventsFile, line));
@@ -1425,6 +1427,7 @@ TEST_F(KafkaQuery, ASilentPartitionHoldsTheHopWindows) {
 TEST_F(KafkaQuery, IdlePartitionsHoldNoHopWindows) {
     ASSERT_TRUE(Node.Run("SELECT ts FROM events"));
     Node.AddKafkaTable("stream", Kafka.Brokers(), "events", "idle_timeout = 100");
+    const auto started = std::chrono::steady_clock::now();
     const auto text = std::make_shared<TAnswerText>();
     auto sent = Node.Send("SELECT window_start, count(*) FROM HOP(stream, ts, 4, 4) GROUP BY window_start", text,
         true);
@@ -1439,7 +1442,7 @@ TEST_F(KafkaQuery, IdlePartitionsHoldNoHopWindows) {
     }
     ASSERT_EQ(RowsSoFar(*text), Sorted(expected));
     EXPECT_TRUE(NoMoreRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
-    // The bound rose to 16, W' of 19, and stays there; the windows below it closed once each.
+    // The bound rose to 16, W' of 19, and stays there; the scans reached each bound in the query's run.
     const auto lastBound = [&] {
         std::lock_guard lock(text->Mutex);
         return text->Progress.empty() ? 0 : text->Progress.back().WindowBound;
@@ -1450,18 +1453,15 @@ TEST_F(KafkaQuery, IdlePartitionsHoldNoHopWindows) {
     }
     {
         std::lock_guard lock(text->Mutex);
+        const auto run = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count();
         uint64_t bound = 0;
-        std::vector<uint64_t> closed;
         for (const auto& progress : text->Progress) {
             EXPECT_GT(progress.WindowBound, bound);
             bound = progress.WindowBound;
-            for (const auto& window : progress.Closed) {
-                closed.push_back(window.Start);
-            }
+            EXPECT_LE(progress.CloseDelay, static_cast<uint64_t>(run));
         }
         EXPECT_EQ(bound, 16u);
-        std::ranges::sort(closed);
-        EXPECT_EQ(closed, (std::vector<uint64_t>{0, 4, 8, 12}));
     }
     // Partition 2 back with 5, below W.
     Kafka.Produce("events", 2, Value(std::vector{MakeRow(5)}));
@@ -1531,7 +1531,8 @@ TEST_F(KafkaQuery, HopWindowsCloseWhileTailing) {
 // its times: partition 0 keeps times 0 to 4 of 0 to 9, partition 1 times 10 to 14 of 10 to 15. A kind
 // of the other partition is kept. The answer counts the 6 repeats.
 TEST_F(KafkaQuery, DropsTheRepeatsOfAKeyInEachPartition) {
-    Node.AddKafkaTable("repeats", Kafka.Brokers(), "events", "end = latest\ndedup_key = kind\ndedup_ttl = 100");
+    Node.AddKafkaTable("repeats", Kafka.Brokers(), "events",
+        "end = latest\ntime = ts\ndedup_key = kind\ndedup_ttl = 100");
     TQueryTiming timing;
     const auto answer = Node.Run(
         "SELECT kind, count(*), min(ts), max(ts) FROM HOP(repeats, ts, 100, 100) GROUP BY window_start, kind",
@@ -1557,7 +1558,7 @@ TEST_F(KafkaQuery, ADecreasingTimeFailsTheHopAggregate) {
 TEST_F(KafkaQuery, ALateRowLeavesTheHopAggregate) {
     ASSERT_TRUE(Node.Run("SELECT ts FROM events"));
     Kafka.CreateTopic("late", 1);
-    Node.AddKafkaTable("late", Kafka.Brokers(), "late", "lateness = 2");
+    Node.AddKafkaTable("late", Kafka.Brokers(), "late", "time = ts\nlateness = 2");
     const auto produce = [&](std::initializer_list<int64_t> times) {
         std::vector<TRow> value;
         for (const auto ts : times) {

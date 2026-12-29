@@ -15,11 +15,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <span>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include <coroio/actors/actor.hpp>
@@ -253,10 +255,8 @@ struct TRemoteSinkState {
     TActorNotificationChannel& ActorChannel;
     const TRemoteStreamLimits Limits;
     // Actor only, set by the compute actor: the dropped rows its watermarks and finish carry
-    // (TWatermarkMessage::Dropped, TFinish::Dropped), and the closed windows a watermark of a time
-    // carries (TWatermarkMessage::Closed).
+    // (TWatermarkMessage::Dropped, TFinish::Dropped).
     std::function<TDroppedRows()> TakeDropped;
-    std::function<std::vector<NRemote::TWindowClose>(uint64_t time)> TakeClosed;
     // A row set and its bytes, counted once by the worker, or a watermark of 0 bytes.
     struct TQueued {
         TSlot Item{};
@@ -316,13 +316,13 @@ private:
             ++Popped;
             if (queued.Item.IsWatermark()) {
                 InFlight.push_back(0);
-                NRemote::TWatermarkMessage watermark{.DstTaskId = DstTaskId, .Seq = ++Sent,
-                    .Time = queued.Item.Watermark.Time, .Idle = queued.Item.Watermark.Idle()};
+                const auto& mark = queued.Item.Watermark;
+                const auto age = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - mark.Reached);
+                NRemote::TWatermarkMessage watermark{.DstTaskId = DstTaskId, .Seq = ++Sent, .Time = mark.Time,
+                    .Idle = mark.Idle(), .Age = static_cast<uint64_t>(age.count())};
                 if (TakeDropped) {
                     watermark.Dropped = TakeDropped();
-                }
-                if (TakeClosed) {
-                    watermark.Closed = TakeClosed(watermark.Time);
                 }
                 send(std::move(watermark));
                 return true;
@@ -361,14 +361,14 @@ struct TRemoteSourceState {
         size_t inboxCapacity = TRemoteStreamLimits{}.WindowChunks,
         bool cte = false);
 
-    // ComputeActor side: a TDataChunk or a TWatermarkMessage, built in its inbox
-    // cell. False if its Seq is not the next one or the inbox is full; it is then
-    // left untouched. The peer keeps at most its window of items unconfirmed, so
+    // ComputeActor side: a TDataChunk, built in its inbox cell, or a TWatermarkMessage, dated
+    // back by its Age as it arrives. False if its Seq is not the next one or the inbox is full;
+    // it is then left untouched. The peer keeps at most its window of items unconfirmed, so
     // an inbox that holds the window never fills up.
     template <class TItem>
     bool Push(TItem&& item) {
         const auto seq = item.Seq;
-        if (seq != Received + 1 || !Inbox.TryPush(std::move(item))) {
+        if (seq != Received + 1 || !Inbox.TryPush(Arrived(std::move(item)))) {
             return false;
         }
         Received = seq;
@@ -394,7 +394,7 @@ struct TRemoteSourceState {
     uint64_t PeerTaskId;
     TActorNotificationChannel& ActorChannel;
     // The chunks release the rows they still hold.
-    TMPSCQueue<NRemote::TStreamItem> Inbox;
+    TMPSCQueue<std::variant<NRemote::TDataChunk, TWatermark>> Inbox;
     std::atomic<bool> Finished = false;
     std::atomic<uint64_t> Applied = 0; // worker: the Seq of the last item taken from the inbox
     std::atomic<bool> Queued = false;
@@ -403,6 +403,10 @@ struct TRemoteSourceState {
     uint64_t Confirmed = 0;
 
 private:
+    static NRemote::TDataChunk&& Arrived(NRemote::TDataChunk&& chunk) {
+        return std::move(chunk);
+    }
+    static TWatermark Arrived(const NRemote::TWatermarkMessage& message);
     // Takes inbox items until Current holds a row set (OK), a watermark rises or turns idle
     // or back (WATERMARK), or the inbox is empty (NO_DATA).
     EFetchResult Take();
