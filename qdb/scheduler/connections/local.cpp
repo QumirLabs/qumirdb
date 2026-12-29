@@ -9,6 +9,7 @@
 #include <cassert>
 #include <deque>
 #include <format>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -50,19 +51,39 @@ struct TConnectionLane {
     std::atomic<bool> Closed = false;
     // The consumer's: the last watermark it took.
     TWatermark Watermark;
-    // In a gather: the marks it took that the bound sent may still reach, in order. Times never
-    // fall, so the first that passes a bound dates when the lane passed it. Idle marks pass any
-    // bound until a row set or an active mark ends them.
+    // In a gather: the first mark of each time it took that the bound sent may still reach, in
+    // order. Times never fall, so the first that passes a bound dates when the lane passed it.
+    // Idle marks pass any bound until a row set or an active mark ends them.
     std::deque<TWatermark> Marks;
 
     bool Idle() const {
         return !Marks.empty() && Marks.back().Idle();
     }
 
-    void EndIdle() {
-        for (auto mark = Marks.rbegin(); mark != Marks.rend() && mark->Idle(); ++mark) {
-            mark->Tag = TWatermark::ActiveTag;
+    void Take(const TWatermark& mark) {
+        if (!mark.Idle()) {
+            EndIdle();
         }
+        if (mark.Idle() || Marks.empty() || mark.Time > Marks.back().Time) {
+            Marks.push_back(mark);
+        }
+    }
+
+    // The idle marks at the back pass only their times from now on.
+    void EndIdle() {
+        auto idle = Marks.end();
+        while (idle != Marks.begin() && std::prev(idle)->Idle()) {
+            --idle;
+        }
+        auto kept = idle;
+        for (auto mark = idle; mark != Marks.end(); ++mark) {
+            if (kept == Marks.begin() || mark->Time > std::prev(kept)->Time) {
+                *kept = *mark;
+                kept->Tag = TWatermark::ActiveTag;
+                ++kept;
+            }
+        }
+        Marks.erase(kept, Marks.end());
     }
 };
 
@@ -302,10 +323,7 @@ EFetchResult TGatherConnection::PopAny(TRowSet& rowSet, TWatermark* watermark) {
         auto& lane = *Lanes_[(from + i) % Size_];
         auto result = LanePop(lane, rowSet, watermark);
         while (result == EFetchResult::WATERMARK) {
-            if (!watermark->Idle()) {
-                lane.EndIdle();
-            }
-            lane.Marks.push_back(*watermark);
+            lane.Take(*watermark);
             SawIdle_ = SawIdle_ || watermark->Idle();
             HighestWatermark_ = std::max(HighestWatermark_, watermark->Time);
             if (MergeWatermark(*watermark)) {
