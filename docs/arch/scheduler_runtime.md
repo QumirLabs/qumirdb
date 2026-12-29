@@ -398,10 +398,24 @@ off a `TRuntimeFilterPartial` with its exact hashes. Exact sets are used up to
 one per process that all its build lanes share. Partials
 merge into one partial that stands for all their producers, and a filter
 publishes once its partials cover every producer. Consumer tasks wait for
-publication before reading rows. When a split puts build lanes and consumers in
+publication before testing rows. When a split puts build lanes and consumers in
 different fragments, the filter crosses them as explicit sink and source tasks
 in the task graph, like rowsets. Every worker must
 use the same join-key hash representation for filter publication and probing.
+
+A scan that tests the filter itself reads nothing before publication, because the
+filter spares it the other columns of the rejected rows. The input of a filter
+task runs while the filter is built. The task tests what comes out of its input,
+so a wait would run the two sides of the join one after the other. In `(SELECT k
+FROM a ORDER BY v LIMIT 100) x JOIN (SELECT k, sum(w) FROM b GROUP BY k) y`, a
+filter from `y` is tested above the LIMIT, so `a` is sorted while `b` is grouped.
+The rows that come out before publication stay in the bounded lane to the filter
+task, which then stops its producer, as any full lane does.
+
+A scan below the filter task skips row groups by the filter's
+[key range](optimizations.md#41-parquet-row-group-pruning) only in the morsels
+it takes after publication. What it reads before that, it may read in vain. The
+time of the build limits this work, and so does the lane when most rows reach it.
 
 Locally, each producer moves its contribution into a separate slot at input
 EOF. The last producer

@@ -671,7 +671,12 @@ TScanFilter& TRuntimeFilterTask::Filter() {
     return Filter_;
 }
 
+// The input runs while the filter is built, as the task tests only what comes out of it. The lane
+// bounds the rows that wait.
 bool TRuntimeFilterTask::WantsInput(const TTaskEdge& edge) const noexcept {
+    if (edge.Kind == ETaskEdgeKind::Rowset) {
+        return !edge.Connection->Readable(edge.SrcLane, edge.DstLane);
+    }
     return WantsAuxInput(Filter_.AuxInput(), edge);
 }
 
