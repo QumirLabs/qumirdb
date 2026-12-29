@@ -1,0 +1,1 @@
+SELECT v FROM e WHERE v NOT IN (SELECT w FROM HOP(s, ts, 5, 10));

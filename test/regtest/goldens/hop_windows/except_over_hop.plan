@@ -1,0 +1,10 @@
+join left_anti [v IS NOT DISTINCT FROM v] build=right
+├─ project (v)
+│  └─ aggregate keys=[$window_start, v]
+│     └─ project (v, $window_start)
+│        └─ hop
+│           └─ source e AS e
+└─ aggregate keys=[v]
+   └─ project (v)
+      └─ filter (== |e_1.k| 1)
+         └─ source e AS e_1 row-groups (== |e_1.k| 1)

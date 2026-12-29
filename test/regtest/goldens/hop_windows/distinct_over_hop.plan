@@ -1,0 +1,5 @@
+project (v)
+└─ aggregate keys=[$window_start, v]
+   └─ project (v, $window_start)
+      └─ hop
+         └─ source e AS e

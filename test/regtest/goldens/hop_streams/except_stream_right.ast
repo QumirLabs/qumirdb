@@ -1,0 +1,24 @@
+(query
+  (except distinct
+    (select
+      (select-list
+        (item
+          k
+        )
+      )
+      (from
+        (table t)
+      )
+    )
+    (select
+      (select-list
+        (item
+          k
+        )
+      )
+      (from
+        (table events)
+      )
+    )
+  )
+)

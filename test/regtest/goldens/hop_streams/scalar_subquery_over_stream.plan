@@ -1,2 +1,2 @@
-Error: a subquery over a stream is not supported
+Error: a scalar subquery over a stream or over windows of HOP is not supported: it has a value per window
 

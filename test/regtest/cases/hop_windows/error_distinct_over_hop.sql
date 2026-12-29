@@ -1,1 +1,0 @@
-SELECT DISTINCT v FROM HOP(e, ts, 5, 10);

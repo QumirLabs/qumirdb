@@ -1,0 +1,1 @@
+SELECT k FROM t EXCEPT SELECT k FROM events;

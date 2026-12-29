@@ -1,0 +1,16 @@
+(query
+  (select
+    (select-list
+      (star t.*)
+    )
+    (from
+      (join left-semi
+        (table t)
+        (table events as s)
+        (on
+          (== |t.k| |s.k|)
+        )
+      )
+    )
+  )
+)

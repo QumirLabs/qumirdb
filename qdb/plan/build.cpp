@@ -1072,29 +1072,12 @@ std::expected<TRelation, TError> BuildTableRef(
 // A HOP row is repeated once per window, so the number of windows per row is bounded.
 constexpr uint64_t MaxHopWindowsPerRow = 1000;
 
-// Support over streams and HOP windows grows step by step; the rest is refused
-// (wiki HOP-windows).
-TError NotSupportedOver(std::string_view construct, const TStreamProperty& windowing) {
-    using EWindows = TStreamProperty::EWindows;
-    const auto* over = windowing.Unbounded && windowing.Windows == EWindows::Rows ? "a stream"
-        : windowing.Unbounded && windowing.Windows == EWindows::Aggregated ? "a windowed aggregate of a stream"
-        : "HOP";
-    return TError(std::string(construct) + " over " + over + " is not supported");
-}
-
-// The relation of an expression subquery over `outer`, which may not read a stream or HOP yet.
-// Only filters and projections may read the windows of an aggregate of a stream.
-std::expected<TRelation, TError> SubqueryRelation(const TRelation& outer, std::expected<TRelation, TError> relation) {
-    if (!relation) {
-        return relation;
-    }
-    if (const auto& windowing = Windowing(outer.Plan);
-        windowing.Unbounded && windowing.Windows == TStreamProperty::EWindows::Aggregated)
-    {
-        return std::unexpected(NotSupportedOver("a subquery", windowing));
-    }
-    if (const auto& windowing = Windowing(relation->Plan); !windowing.Plain()) {
-        return std::unexpected(NotSupportedOver("a subquery", windowing));
+// The relation of a scalar subquery, which has one row; over a stream or windows it would have one
+// per window, which only the builder can tell (wiki Stream-breakers-plan, rule 10).
+std::expected<TRelation, TError> ScalarRelation(std::expected<TRelation, TError> relation) {
+    if (relation && !Windowing(relation->Plan).Plain()) {
+        return std::unexpected(TError(
+            "a scalar subquery over a stream or over windows of HOP is not supported: it has a value per window"));
     }
     return relation;
 }
@@ -1140,9 +1123,6 @@ std::expected<TRelation, TError> BuildHop(
     auto input = BuildTableRef(types, hop.Input(), context);
     if (!input) {
         return input;
-    }
-    if (const auto& windowing = Windowing(input->Plan); windowing.Windows != TStreamProperty::EWindows::Rows) {
-        return std::unexpected(NotSupportedOver("HOP", windowing));
     }
 
     const auto timeName = TableName(hop.TimeColumn);
@@ -1427,7 +1407,7 @@ std::expected<TRelation, TError> BuildExistsFrom(
     const TRelation& left,
     TBuildContext& context)
 {
-    auto right = SubqueryRelation(left, BuildFrom(types, *select.From(), context));
+    auto right = BuildFrom(types, *select.From(), context);
     if (!right) {
         return std::unexpected(right.error());
     }
@@ -1557,7 +1537,7 @@ std::expected<TRelation, TError> DecorrelateIn(
     if (!subquery.Operand || HasSubquery(subquery.Operand)) {
         return std::unexpected(TError("unsupported IN operand"));
     }
-    auto right = SubqueryRelation(left, BuildQuery(types, *subquery.Query, context));
+    auto right = BuildQuery(types, *subquery.Query, context);
     if (!right) {
         return std::unexpected(right.error());
     }
@@ -2274,7 +2254,7 @@ std::expected<std::optional<TRelation>, TError> DecorrelateExistsOr(
         } else if (*outerKey != outer) {
             return std::optional<TRelation>{}; // branches must share the outer key
         }
-        auto body = SubqueryRelation(left, BuildFrom(types, *select->From(), context));
+        auto body = BuildFrom(types, *select->From(), context);
         if (!body) {
             return std::unexpected(body.error());
         }
@@ -2510,7 +2490,7 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
                         "correlated IN subquery in a boolean expression is not supported"));
                 }
             }
-            auto plan = SubqueryRelation(node, BuildQuery(types, *scalar->Query, context));
+            auto plan = BuildQuery(types, *scalar->Query, context);
             if (!plan) {
                 return std::unexpected(plan.error());
             }
@@ -2678,8 +2658,7 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
                         unsupported("unsupported correlated subquery (outer column outside an equality)"));
                 }
 
-                auto plan = SubqueryRelation(
-                    node, BuildQuery(types, *scalar->Query, context, nullptr, correlation.size()));
+                auto plan = ScalarRelation(BuildQuery(types, *scalar->Query, context, nullptr, correlation.size()));
                 if (!plan) {
                     return std::unexpected(plan.error());
                 }
@@ -2741,7 +2720,7 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
         }
 
         // Uncorrelated: the subquery's row is broadcast to every row of `node`.
-        auto plan = SubqueryRelation(node, BuildQuery(types, *scalar->Query, context));
+        auto plan = ScalarRelation(BuildQuery(types, *scalar->Query, context));
         if (!plan) {
             return std::unexpected(plan.error());
         }
@@ -3015,10 +2994,6 @@ std::expected<TRelation, TError> BuildAggregate(
     if (multiSet && collector.DistinctColumn()) {
         return std::unexpected(
             TError("GROUPING SETS with COUNT(DISTINCT) is not supported yet"));
-    }
-    // Its inner aggregate would take the watermarks that the outer one needs.
-    if (windowing.Unbounded && windowing.Windows == TStreamProperty::EWindows::Windowed && collector.DistinctColumn()) {
-        return std::unexpected(TError("COUNT(DISTINCT) over a stream is not supported"));
     }
 
     if (auto distinctColumn = collector.DistinctColumn()) {
@@ -3512,9 +3487,6 @@ std::expected<TRelation, TError> BuildSelect(
         if (windows.Empty()) {
             return n;
         }
-        if (const auto& windowing = Windowing(n.Plan); !windowing.Plain()) {
-            return std::unexpected(NotSupportedOver("a window function", windowing));
-        }
         auto windowed = windows.Build(types, n.Plan);
         if (!windowed) {
             return std::unexpected(windowed.error());
@@ -3612,9 +3584,6 @@ std::expected<TRelation, TError> BuildSelect(
         if (!distinct) {
             return projected;
         }
-        if (const auto& windowing = Windowing(n.Plan); !windowing.Plain()) {
-            return std::unexpected(NotSupportedOver("SELECT DISTINCT", windowing));
-        }
         const auto columns = ColumnNames(projected->Plan);
         return ApplyDistinct(types, std::move(*projected), columns, context);
     };
@@ -3641,16 +3610,8 @@ std::expected<TRelation, TError> BuildSelect(
         return project(node);
     }
 
-    // An aggregate over windowed rows groups per window (GroupByHopWindows); nothing
-    // groups its groups yet.
+    // An aggregate over windows groups per window (GroupByHopWindows).
     const auto windowing = Windowing(node.Plan);
-    if (windowing.Windows == TStreamProperty::EWindows::Aggregated) {
-        return std::unexpected(
-            NotSupportedOver(windowing.Unbounded ? "an aggregate" : "an aggregate over an aggregate", windowing));
-    }
-    if (windowing.Windows == TStreamProperty::EWindows::Windowed && multiSet) {
-        return std::unexpected(NotSupportedOver("GROUPING SETS, ROLLUP or CUBE", windowing));
-    }
     // Above the aggregate, window_end comes from the window start key.
     if (auto end = WindowEnd(node.Plan)) {
         const std::unordered_map<std::string, NAst::TExprPtr> ends{{THopOperator::WindowEndColumn, end}};
@@ -4053,14 +4014,7 @@ std::expected<TRelation, TError> BuildQueryBody(
         return BuildSelect(types, *select.Cast(), context, output);
     }
     if (auto setOp = NSql::TMaybeNode<NSql::TSqlSetOp>(body)) {
-        auto relation = BuildSetOp(types, *setOp.Cast(), context, output);
-        if (!relation) {
-            return relation;
-        }
-        if (const auto& windowing = Windowing(relation->Plan); !windowing.Plain()) {
-            return std::unexpected(NotSupportedOver("UNION, INTERSECT or EXCEPT", windowing));
-        }
-        return relation;
+        return BuildSetOp(types, *setOp.Cast(), context, output);
     }
     if (auto sub = NSql::TMaybeNode<NSql::TSqlQuery>(body)) {
         return BuildQuery(types, *sub.Cast(), context, output);
@@ -4208,11 +4162,6 @@ std::expected<TRelation, TError> BuildQuery(
         if (output && !query.OrderBy() && !query.Limit() && !query.Offset()) {
             *output = std::move(select);
             return plan;
-        }
-        if (query.OrderBy() || query.Limit() || query.Offset()) {
-            if (const auto& windowing = Windowing(plan->Plan); !windowing.Plain()) {
-                return std::unexpected(NotSupportedOver(query.OrderBy() ? "ORDER BY" : "LIMIT", windowing));
-            }
         }
         if (bindingColumns > 0) {
             return ApplyBindingLimit(

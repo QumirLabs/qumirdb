@@ -1,0 +1,9 @@
+join left_semi [v IS NOT DISTINCT FROM v] build=right
+├─ project (v)
+│  └─ aggregate keys=[$window_start, v]
+│     └─ project (v, $window_start)
+│        └─ hop
+│           └─ source e AS e
+└─ aggregate keys=[v]
+   └─ project (v)
+      └─ source e AS e_1

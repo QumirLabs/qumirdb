@@ -1,0 +1,2 @@
+Error: windows of HOP on the filtering side of [NOT] IN, [NOT] EXISTS, a SEMI join, INTERSECT or EXCEPT are not supported
+

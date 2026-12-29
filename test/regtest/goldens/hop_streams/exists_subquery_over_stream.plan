@@ -1,2 +1,2 @@
-Error: a subquery over a stream is not supported
+Error: a stream on the filtering side of [NOT] IN, [NOT] EXISTS, a SEMI join, INTERSECT or EXCEPT is not supported: a stream never ends; filter by the windows of HOP over it
 
