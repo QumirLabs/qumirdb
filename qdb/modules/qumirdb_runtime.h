@@ -60,12 +60,6 @@ void qdb_free(void* ptr);
 NQdb::TRowSet* qdb_kernel_keep(NQdb::TRowSet* input);
 void qdb_kernel_release(NQdb::TRowSet* kept);
 void qdb_kernel_forget(NQdb::TRowSet* kept);
-// A windowed aggregate got a row of a closed window, and `late` of its stream is fail: throws the
-// query error. With drop the kernel counts the row (TKernelCounters).
-[[noreturn]] void qdb_kernel_late_window_row();
-// A windowed aggregate holds more groups in its open windows than stream:max_window_groups: throws
-// the query error, with the bound as a time of EValueKind `time`.
-[[noreturn]] void qdb_kernel_window_groups_exceeded(int64_t groups, int64_t limit, uint64_t bound, int64_t time);
 
 // The running task's operator instrumentation (exec/instrumentation/operator.h);
 // no-ops when the query is not instrumented.

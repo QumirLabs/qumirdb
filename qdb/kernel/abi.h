@@ -8,11 +8,28 @@ class TStringArena;
 
 namespace NQdb {
 
+// A query error that a kernel stops on: it sets Failure in its counters and returns
+// KernelError, and the task throws the error.
+enum EKernelFailure : int64_t {
+    KernelFailureNone = 0,
+    // A windowed aggregate got a row of a closed window, and `late` of its stream is fail.
+    KernelFailureLateWindowRow = 1,
+    // A windowed aggregate holds more groups in its open windows than stream:max_window_groups.
+    KernelFailureWindowGroups = 2,
+};
+
 // The numbers a kernel reports: memory of its task, which the kernel writes in its calls
 // and the task reads between them.
 struct TKernelCounters {
     // Copies of rows into closed windows that a windowed aggregate dropped (late = drop).
     int64_t LateWindowRows = 0;
+    // An EKernelFailure, and those of KernelFailureWindowGroups: the open groups, the cap, the
+    // window bound and the EValueKind of its time.
+    int64_t Failure = 0;
+    int64_t Groups = 0;
+    int64_t MaxGroups = 0;
+    uint64_t Bound = 0;
+    int64_t Time = 0;
 };
 
 // The parameters the host creates every kernel with: the query's regex handles,

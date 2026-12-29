@@ -88,10 +88,10 @@
     (Column i64)
     (Width i64)
     ;; The `late` of the stream, 1 for drop: the rows of closed windows dropped count in the task's
-    ;; LateWindowRows (KernelCounters); with fail they fail the query (qdb_kernel_late_window_row).
+    ;; LateWindowRows (KernelCounters); with fail they fail the query (its Failure).
     (Drop i64)
     ;; stream:max_window_groups, and the groups of the tables of the open windows: more fail the
-    ;; query (qdb_kernel_window_groups_exceeded), which prints the bound by the EValueKind Time.
+    ;; query (its Failure), which prints the bound by the EValueKind Time.
     (MaxGroups i64)
     (Groups i64)
     (Time i64)
@@ -666,7 +666,8 @@
   ;; windows (qdb_windowed_aggregate_late), which the stream's `late` rules as it does the scan's late
   ;; rows. HOP's batches hold one window each, so a row costs one compare with the start of its run.
   ;; The groups the runs add come from the table sizes, and are checked once a batch: the windows
-  ;; it touched count until the watermark after it closes them.
+  ;; it touched count until the watermark after it closes them. False when a table operation fails
+  ;; or the query does (Failure in the task's counters).
   (fun qdb_windowed_aggregate_fold ((var states <ptr WindowedAggregateState>) (var batch <ptr TRowSet>)) -> bool
     (block
       (var windowed = (index states 0))
@@ -705,16 +706,23 @@
               (call qdb_aggregate_observe aggregate)))
           (= r end)))
       (field_assign (index states 0) Groups groups)
+      (var params = (field windowed Params))
+      (var counters = (field (index params 0) Counters))
       (if (> late 0)
         (block
           (if (== (field windowed Drop) 0)
-            (block (call qdb_kernel_late_window_row)))
-          (var params = (field windowed Params))
-          (var counters = (field (index params 0) Counters))
+            (block
+              (field_assign (index counters 0) Failure (call qdb_kernel_failure_late_window_row))
+              (return #f)))
           (field_assign (index counters 0) LateWindowRows (+ (field (index counters 0) LateWindowRows) late))))
       (if (> groups (field windowed MaxGroups))
-        (block (call qdb_kernel_window_groups_exceeded groups (field windowed MaxGroups) (field windowed Bound)
-                     (field windowed Time))))
+        (block
+          (field_assign (index counters 0) Failure (call qdb_kernel_failure_window_groups))
+          (field_assign (index counters 0) Groups groups)
+          (field_assign (index counters 0) MaxGroups (field windowed MaxGroups))
+          (field_assign (index counters 0) Bound (field windowed Bound))
+          (field_assign (index counters 0) Time (field windowed Time))
+          (return #f)))
       (return #t)))
 
   ;; Fills output with the groups of the next window, Emitted, and frees it. False when the table
@@ -754,7 +762,7 @@
       (return (call qdb_kernel_has_output))))
 
   ;; Folds each batch of input 0 into the tables of its windows; at the end of the input emits the
-  ;; windows left, one per call. A table operation that fails returns ERROR.
+  ;; windows left, one per call. A table operation that fails, or the query, returns ERROR.
   (fun qdb_windowed_aggregate_execute
        ((var state <ptr u8>)
         (var port i64)
