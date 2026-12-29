@@ -197,9 +197,6 @@ struct TRouter final : public IRouter {
         if (chunked) {
             response.SetHeader("Transfer-Encoding", "chunked");
         }
-        if (!part.Schema.empty()) {
-            response.SetHeader("X-Qdb-Schema", part.Schema);
-        }
         if (part.Timing) {
             response.SetHeader("X-Qdb-Planning-Seconds", std::to_string(part.Timing->Planning));
             response.SetHeader("X-Qdb-KernelBuild-Seconds", std::to_string(part.Timing->KernelBuild));
@@ -245,8 +242,9 @@ struct TRouter final : public IRouter {
         }
     }
 
-    // The rows of a part as they are, or as server-sent events: a `rows` event with them, a `progress`
-    // event when the window bound rose, and after the last part an `end` event. False if the client is
+    // The rows of a part as they are, or as server-sent events: a `schema` event in the first part, a
+    // `rows` event with the rows, a `progress` event when the window bound rose, and after the last part
+    // an `end` event. False if the client is
     // gone or stalls, or after an `error` event for rows with a CR, which the client would read as LF.
     TFuture<bool> WritePart(TResponse& response, const TExecuteQueryResponse& part, bool events, bool last) {
         if (!events) {
@@ -257,7 +255,8 @@ struct TRouter final : public IRouter {
                 "cannot carry; ask without Accept: text/event-stream"));
             co_return false;
         }
-        std::string body;
+        // The row type comes first, in the first part of an executed query; its text holds no line end.
+        std::string body = part.Schema.empty() ? std::string() : Event("schema", part.Schema);
         if (!part.Response->empty()) {
             body += Event("rows", *part.Response);
         }

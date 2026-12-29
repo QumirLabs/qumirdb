@@ -2487,7 +2487,6 @@ TEST(DistributedHttp, AnswerPartsAreChunksAndALateErrorAbortsTheBody) {
         "X-Qdb-JitLLVM-Seconds: 0.300000\r\n"
         "X-Qdb-KernelBuild-Seconds: 0.200000\r\n"
         "X-Qdb-Planning-Seconds: 0.100000\r\n"
-        "X-Qdb-Schema: " + std::string(ProbeSchema) + "\r\n"
         "\r\n";
     const std::string headers = status +
         "Trailer: X-Qdb-Rows, X-Qdb-Execute-Seconds, X-Qdb-Late-Rows, X-Qdb-Late-Window-Rows, "
@@ -2564,9 +2563,9 @@ TEST(DistributedHttp, EventStreamAnswersRowsProgressAndTheEnd) {
         "X-Qdb-JitLLVM-Seconds: 0.300000\r\n"
         "X-Qdb-KernelBuild-Seconds: 0.200000\r\n"
         "X-Qdb-Planning-Seconds: 0.100000\r\n"
-        "X-Qdb-Schema: " + std::string(ProbeSchema) + "\r\n"
         "\r\n"
-        + chunk("event: rows\ndata: x\ndata: 1\ndata: \n\n"
+        + chunk(std::string("event: schema\ndata: ") + ProbeSchema + "\n\n"
+            "event: rows\ndata: x\ndata: 1\ndata: \n\n"
             "event: progress\ndata: {\"window_bound\":10,\"close_delay_ms\":1.500,\"late_rows\":1,"
             "\"late_window_rows\":0,\"duplicate_rows\":0}\n\n")
         + chunk("event: progress\ndata: {\"window_bound\":20,\"close_delay_ms\":12345.678,\"late_rows\":2,"
@@ -7111,7 +7110,9 @@ TEST(DistributedScheduler, QueryActorSendsTheProgressOfAStream) {
         uint64_t bound = 0;
         size_t progress = 0;
         TDroppedRows dropped;
-        for (size_t i = 0; i + 1 < events.size(); ++i) {
+        // The row type comes first.
+        EXPECT_EQ(events.front().first, "schema");
+        for (size_t i = 1; i + 1 < events.size(); ++i) {
             const auto& [name, data] = events[i];
             if (name == "rows") {
                 rows += data;
@@ -7314,40 +7315,14 @@ TEST(DistributedScheduler, WindowGroupsPastTheCapEndTheAnswerWithTheError) {
     }
 }
 
-namespace {
-
-// The value of X-Qdb-Schema in the headers of `output`, empty without it.
-std::string SchemaHeader(const std::string& output)
-{
-    const std::string name = "\r\nX-Qdb-Schema: ";
-    auto begin = output.find(name);
-    if (begin == std::string::npos || begin > output.find("\r\n\r\n")) {
-        return {};
-    }
-    begin += name.size();
-    return output.substr(begin, output.find("\r\n", begin) - begin);
-}
-
-} // namespace
-
-// A name is printed without a raw control byte, so the header holds none.
-TEST(DistributedHttp, SchemaTextEscapesControlBytesOfANames) {
-    NQumir::NAst::TTypeFactory types;
-    const auto row = types.MakeStruct({{std::string("a\r\nb\0c\x01\x7f d", 10), types.MakeInteger()}});
-    const auto text = PrintTypeText(row);
-    EXPECT_EQ(text, "<struct (|a\\r\\nb\\x00c\\x01\\x7f d| i64)>");
-    EXPECT_TRUE(std::ranges::none_of(text, [](unsigned char c) {
-        return c < 0x20 || c == 0x7f;
-    }));
-}
-
-// The result row type goes out in X-Qdb-Schema with the headers, in both kinds of answer, also for an
-// empty one, in qumir core syntax that the plain parser reads back; an answer without execution has none.
-TEST(DistributedHttp, SchemaHeaderCarriesTheResultRowType) {
+// The event-stream answer starts with a `schema` event: the result row type in qumir core syntax, one
+// data line that the plain qumir parser reads back, also for an empty result. The plain answer, the
+// HTTP/1.0 one and EXPLAIN have none.
+TEST(DistributedHttp, SchemaEventCarriesTheResultRowType) {
     TQueryCluster cluster;
     ASSERT_NO_FATAL_FAILURE(cluster.Start());
     TDecimalsCompiler compiler;
-    const auto answer = [&](const std::string& sql, const std::string& headers) {
+    const auto answer = [&](const std::string& sql, const std::string& headers, const char* status = "200 OK") {
         TStreamedRun run(sql, headers);
         run.Start(cluster, compiler);
         run.Read(cluster);
@@ -7356,7 +7331,7 @@ TEST(DistributedHttp, SchemaHeaderCarriesTheResultRowType) {
         });
         EXPECT_TRUE(run.Handled);
         EXPECT_FALSE(run.Failure);
-        EXPECT_TRUE(run.Output.starts_with("HTTP/1.1 200 OK\r\n")) << run.Output.substr(0, 1000);
+        EXPECT_TRUE(run.Output.starts_with(std::string("HTTP/1.1 ") + status + "\r\n")) << run.Output.substr(0, 1000);
         return run.Output;
     };
     // The text reads back with the plain qumir parser and prints the same.
@@ -7369,33 +7344,52 @@ TEST(DistributedHttp, SchemaHeaderCarriesTheResultRowType) {
         EXPECT_TRUE(tokens.Next().IsEof()) << text;
         return parsed ? NQumir::NAst::NCore::PrintType(*parsed) : std::string();
     };
-    const std::string wide = "SELECT id, d9, d38, s, CAST('2026-01-01T00:00:00Z' AS TIMESTAMP) AS ts, CAST(id AS BIGINT) AS n FROM t LIMIT 3";
-    for (const std::string headers : {"", "Accept: text/event-stream\r\n"}) {
-        SCOPED_TRACE(headers);
-        const auto output = answer(wide, headers);
-        EXPECT_EQ(SchemaHeader(output), R"(<struct (id i32) (d9 <named Nullable [<named DECIMAL [9 2]>]>) )"
-            R"((d38 <named Nullable [<named DECIMAL [38 6]>]>) (s string) (ts <named TIMESTAMP [i64]>) (n i64)>)");
-        EXPECT_EQ(reprint(SchemaHeader(output)), SchemaHeader(output));
+    const auto events = [&](const std::string& output) {
+        return ParseEvents(DecodeChunked(output).Data);
+    };
+    const std::string sse = "Accept: text/event-stream\r\n";
 
-        // No row, and the type all the same; a name that needs |...|.
-        const auto empty = answer("SELECT id AS \"a\"\"b,c\\d\", sum(d9) AS total FROM t WHERE id < 0 GROUP BY id",
-            headers);
-        EXPECT_EQ(SchemaHeader(empty), R"(<struct (|a"b,c\\d| i32) (total <named Nullable [<named DECIMAL [38 2]>]>)>)");
-        EXPECT_EQ(reprint(SchemaHeader(empty)), SchemaHeader(empty));
+    const std::string wide = "SELECT id, d9, d38, s, CAST('2026-01-01T00:00:00Z' AS TIMESTAMP) AS ts, "
+        "CAST(id AS BIGINT) AS n FROM t LIMIT 3";
+    const auto output = answer(wide, sse);
+    const auto parts = events(output);
+    ASSERT_GE(parts.size(), 3u);
+    EXPECT_EQ(parts[0].first, "schema");
+    EXPECT_EQ(parts[0].second, R"(<struct (id i32) (d9 <named Nullable [<named DECIMAL [9 2]>]>) )"
+        R"((d38 <named Nullable [<named DECIMAL [38 6]>]>) (s string) (ts <named TIMESTAMP [i64]>) (n i64)>)");
+    EXPECT_EQ(reprint(parts[0].second), parts[0].second);
+    EXPECT_EQ(parts[1].first, "rows");
+    EXPECT_EQ(parts.back().first, "end");
+    EXPECT_EQ(output.find("X-Qdb-Schema"), std::string::npos);
 
-        // A column without a name has no text: the query fails at once instead of hanging.
-        TStreamedRun nameless("SELECT id AS \"\" FROM t", headers);
-        nameless.Start(cluster, compiler);
-        nameless.Read(cluster);
-        cluster.Cluster.PumpUntil([&] {
-            return nameless.Handled;
-        });
-        EXPECT_TRUE(nameless.Output.starts_with("HTTP/1.1 400 Bad Request\r\n")) << nameless.Output;
-        EXPECT_NE(nameless.Output.find("empty identifier"), std::string::npos);
+    // No row, and the type all the same; names that need |...|, a tab among them. The data is one line
+    // with no raw control byte, so a header or an event line cannot be broken by a name.
+    const auto empty = events(answer("SELECT id AS \"a\"\"b,c\\d\t\", sum(d9) AS total FROM t WHERE id < 0 GROUP BY id",
+        sse));
+    ASSERT_EQ(empty.size(), 2u);
+    EXPECT_EQ(empty[0].first, "schema");
+    EXPECT_EQ(empty[0].second, R"(<struct (|a"b,c\\d\t| i32) (total <named Nullable [<named DECIMAL [38 2]>]>)>)");
+    EXPECT_EQ(reprint(empty[0].second), empty[0].second);
+    EXPECT_TRUE(std::ranges::none_of(empty[0].second, [](unsigned char c) {
+        return c < 0x20 || c == 0x7f;
+    }));
+    EXPECT_EQ(empty[1].first, "end");
 
-        const auto explain = answer("EXPLAIN SELECT id FROM t", headers);
-        EXPECT_EQ(explain.find("X-Qdb-Schema"), std::string::npos);
-        EXPECT_EQ(explain.find("X-Qdb-Planning-Seconds"), std::string::npos);
+    // The plain answer is as it was: no schema anywhere.
+    const auto plain = answer(wide, "");
+    EXPECT_EQ(plain.find("X-Qdb-Schema"), std::string::npos);
+    EXPECT_EQ(plain.find("<struct"), std::string::npos);
+
+    for (const auto& event : events(answer("EXPLAIN SELECT id FROM t", sse))) {
+        EXPECT_NE(event.first, "schema");
+    }
+
+    // A column without a name has no text: the query fails at once instead of hanging.
+    for (const std::string& headers : {std::string(), sse}) {
+        const auto nameless = answer("SELECT id AS \"\" FROM t", headers, "400 Bad Request");
+        EXPECT_NE(nameless.find("the result schema cannot be printed: cannot print an empty identifier\n"),
+            std::string::npos) << nameless;
+        EXPECT_EQ(nameless.find("@ Line"), std::string::npos);
     }
 }
 

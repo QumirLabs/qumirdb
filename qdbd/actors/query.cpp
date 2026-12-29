@@ -424,7 +424,7 @@ struct TQueryActor : public IBehaviorActor {
             try {
                 State->SchemaText = PrintTypeText(build.Lowered->OutputType);
             } catch (const std::invalid_argument& e) {
-                Fail(std::string("the result schema cannot be printed: ") + e.what(), ctx);
+                Complete(std::unexpected(NQumir::TError(std::string("the result schema cannot be printed: ") + e.what())), ctx);
                 return;
             }
             // One compute actor per live node: the scheduler caps the count at the node count.
