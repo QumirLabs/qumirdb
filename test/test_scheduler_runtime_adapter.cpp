@@ -3982,6 +3982,101 @@ protected:
     std::unique_ptr<TRuntimeFilterTask> Task_;
 };
 
+// A build lane that publishes `filter` once `input` has finished, or after 100 runs if it does not.
+class TLateFilterBuild final : public ITask {
+public:
+    TLateFilterBuild(std::shared_ptr<TRuntimeFilter> filter, const TTaskNode& input)
+        : Filter_(std::move(filter))
+        , Input_(input)
+    {}
+
+    ETaskResult Execute() override {
+        InputFinished = Input_.State.load() == ETaskState::Finished;
+        if (!InputFinished && ++Runs_ < 100) {
+            return ETaskResult::OK;
+        }
+        auto builder = Filter_->MakeBuilder();
+        builder.Add(std::vector<uint64_t>{11, 22});
+        Filter_->FinishProducer(std::move(builder).TakePartial());
+        return ETaskResult::FINISHED;
+    }
+
+    bool InputFinished = false;
+
+private:
+    std::shared_ptr<TRuntimeFilter> Filter_;
+    const TTaskNode& Input_;
+    size_t Runs_ = 0;
+};
+
+struct TFilteredRun {
+    // The input ended before the filter was published.
+    bool InputFinished = false;
+    size_t ReadBeforeFilter = 0;
+    std::vector<int64_t> Values;
+    uint64_t NeedData = 0;
+};
+
+// Runs `batches` batches of {11, 33} through a filter task that waits for a TLateFilterBuild.
+TFilteredRun RunWhileFilterIsBuilt(const std::shared_ptr<TRuntimeContext>& context, size_t batches) {
+    std::atomic<int> destroyCount = 0;
+    size_t read = 0;
+    TFilteredRun run;
+    auto filter = std::make_shared<TRuntimeFilter>(context, UnknownL2CacheBytes);
+    TTaskGraph graph;
+    auto& input = graph.AddConnection(std::make_unique<TOneToOneConnection>(2));
+    auto& output = graph.AddConnection(std::make_unique<TOneToOneConnection>(2));
+    auto& source = graph.AddOwnedNode(std::make_unique<TSourceTask>(
+        std::make_shared<const TSourceCode>([&](void*, TRowSet& rowSet) {
+            if (read == batches) {
+                return ETaskResult::FINISHED;
+            }
+            ++read;
+            run.ReadBeforeFilter += !filter->Ready();
+            rowSet = MakeInt64RowSet({11, 33}, &destroyCount);
+            return ETaskResult::OK;
+        }), nullptr, TOutputPort{.Connection = &input}));
+    auto task = std::make_unique<TRuntimeFilterTask>(TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
+    auto& filterTask = *task;
+    auto& probe = graph.AddOwnedNode(std::move(task));
+    auto buildTask = std::make_unique<TLateFilterBuild>(filter, source);
+    const auto& late = *buildTask;
+    auto& build = graph.AddOwnedNode(std::move(buildTask));
+    auto& sink = graph.AddOwnedNode(std::make_unique<TSinkTask>(
+        std::make_shared<const TSinkCode>([&](void*, const TRowSet& rowSet) {
+            for (int64_t row = 0; row < rowSet.RowCount; ++row) {
+                if (!rowSet.Selection || rowSet.Selection[row]) {
+                    run.Values.push_back(reinterpret_cast<const int64_t*>(rowSet.Columns[0].Data)[row]);
+                }
+            }
+            return ETaskResult::OK;
+        }), nullptr, TInputPort{.Connection = &output}));
+    graph.AddEdge(source, probe, input, 0, 0);
+    graph.AddEdge(probe, sink, output, 0, 0);
+    graph.AddDependencyEdge(build, probe);
+    filterTask.Filter().Bind(0, {.Hash = HashSelectedValues, .Probe = filter}, probe);
+    const auto sealed = Unwrap(graph.Seal());
+    TSingleThreadedScheduler scheduler(sealed);
+    EXPECT_TRUE(Succeeded(scheduler.Run()));
+    run.InputFinished = late.InputFinished;
+    run.NeedData = scheduler.Stats().NeedData;
+    return run;
+}
+
+// The input of a filter task runs while the filter is built: what an operator below collects
+// does not wait. Its rows do, in the lane, which bounds them and the wakes they cause (#328).
+TEST_F(SchedulerRuntimeFilter, InputRunsWhileTheFilterIsBuilt) {
+    const auto collected = RunWhileFilterIsBuilt(Context_, 1);
+    EXPECT_TRUE(collected.InputFinished);
+    EXPECT_EQ(collected.Values, (std::vector<int64_t>{11}));
+
+    const auto streamed = RunWhileFilterIsBuilt(Context_, 8);
+    EXPECT_FALSE(streamed.InputFinished);
+    EXPECT_EQ(streamed.ReadBeforeFilter, 2u);
+    EXPECT_EQ(streamed.Values, std::vector<int64_t>(8, 11));
+    EXPECT_LT(streamed.NeedData, 20u);
+}
+
 // What a CTE sink's code got: each batch's segment and rows, then the finish.
 struct TCteSent {
     std::vector<std::pair<uint32_t, int64_t>> Batches;
