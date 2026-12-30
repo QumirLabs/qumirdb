@@ -50,6 +50,11 @@ struct TAsRead {
 // Values per ReadBatch: the levels and raw values of a chunk stay in cache until stored.
 constexpr int64_t ChunkRows = 4096;
 
+// Up to this size a string buffer is taken at once for all its rows, by the length of the first ones, as
+// a hash shuffle output is up to its byte target. One huge string can put that estimate off by any factor,
+// and a kept batch keeps the room, so a larger buffer grows by doubling.
+constexpr int64_t StringBufferTargetBytes = 32 << 20;
+
 // Big-endian two's complement bytes, sign-extended.
 template <typename TInt, typename TUInt>
 TInt BigEndianUnscaled(const uint8_t* bytes, int32_t length) {
@@ -851,8 +856,8 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadStrings(int64_t rows, arro
         : sizeof(int32_t);
     auto offsets = Allocate((rows + 1) * offsetWidth, pool);
     std::memset(offsets->mutable_data(), 0, offsetWidth);
-    // A byte per row to start; doubled when a chunk does not fit.
-    auto data = AllocateResizable(rows, pool);
+    // Sized by the first chunk with bytes.
+    auto data = AllocateResizable(0, pool);
     int64_t bytes = 0;
     TNulls nulls{.Rows = rows, .MemoryPool = pool};
     std::vector<parquet::ByteArray> values(ChunkRows);
@@ -877,7 +882,14 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadStrings(int64_t rows, arro
                 wide = true;
             }
             if (bytes + chunkBytes > data->capacity()) {
-                if (auto status = data->Reserve(std::max(bytes + chunkBytes, 2 * data->capacity())); !status.ok()) {
+                // Room for all the rows at the length seen so far, as every growth copies the strings
+                // read. An eighth more, so that slightly longer strings do not cost another copy.
+                const int64_t needed = bytes + chunkBytes;
+                const double seen = static_cast<double>(row + levels) / static_cast<double>(rows);
+                const auto expected = static_cast<int64_t>(1.125 * static_cast<double>(needed) / seen);
+                const int64_t capacity = std::max(
+                    {needed, 2 * data->capacity(), std::min(expected, StringBufferTargetBytes)});
+                if (auto status = data->Reserve(capacity); !status.ok()) {
                     throw std::runtime_error(status.ToString());
                 }
             }

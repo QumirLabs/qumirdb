@@ -1478,7 +1478,8 @@ TEST(IOTest, ScanDecimalPagesOfEveryPhysicalType) {
 // pages, and DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY pages (whose decoder hands out pointers
 // into its own buffer). Values are empty, 1 to 23 bytes long and longer than a page; a row group
 // is all NULL (all empty when REQUIRED). A batch of 2^18 rows crosses row groups and ends inside a
-// page. Read as dictionary codes, the chunks that are not all dictionary-encoded give batch
+// page. Halfway through the second batch the strings get longer, so that its buffer has to grow.
+// Read as dictionary codes, the chunks that are not all dictionary-encoded give batch
 // dictionaries of their values.
 TEST(IOTest, ScanStringPagesOfEveryLayout) {
     constexpr int64_t rows = 300007;
@@ -1505,7 +1506,7 @@ TEST(IOTest, ScanStringPagesOfEveryLayout) {
                 }
                 return row % 5 == 0
                     ? "row-" + std::to_string(row)
-                    : std::string(1 + row % 23, static_cast<char>('a' + row % 7));
+                    : std::string((row < 280000 ? 1 : 60) + row % 23, static_cast<char>('a' + row % 7));
             };
             for (const auto& encoding : std::vector<TEncoding>{
                 {"dictionary", true, parquet::Encoding::PLAIN, parquet::ParquetDataPageVersion::V1},
