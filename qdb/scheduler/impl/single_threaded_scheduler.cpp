@@ -44,6 +44,9 @@ std::expected<void, NQumir::TError> TSingleThreadedScheduler::Run() {
     const size_t roots = unfinishedRoots;
 
     while (unfinishedRoots != 0 && !Ready_.empty()) {
+        if (Cancelled_.load(std::memory_order_relaxed)) {
+            return std::unexpected(NQumir::TError("scheduler cancelled"));
+        }
         auto* node = Ready_.front();
         Ready_.pop_front();
         Scheduled_.erase(node);
@@ -100,6 +103,10 @@ std::expected<void, NQumir::TError> TSingleThreadedScheduler::Run() {
             "single-threaded scheduler stalled with {} of {} roots unfinished", unfinishedRoots, roots)));
     }
     return {};
+}
+
+void TSingleThreadedScheduler::Cancel() {
+    Cancelled_.store(true, std::memory_order_relaxed);
 }
 
 void TSingleThreadedScheduler::Schedule(TTaskNode* node) {

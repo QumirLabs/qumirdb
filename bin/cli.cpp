@@ -18,7 +18,10 @@
 #include <readline/history.h>
 #include <readline/readline.h>
 
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 #ifdef QDB_CLIENT
 #include <qdbc/client.h>
@@ -29,10 +32,13 @@
 #include <charconv>
 #include <iterator>
 #include <span>
+#include <system_error>
 #endif
 
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <expected>
@@ -41,6 +47,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -277,12 +284,97 @@ void PrintReturned(uint64_t rows, double executeSeconds, const TDropped& dropped
     }
 }
 
+// The pipe {read, write} that SIGINT writes to while a statement runs: all that a signal handler may
+// touch. Both ends are non-blocking, so the handler never waits and a drain stops when it is empty.
+int InterruptPipe[2] = {-1, -1};
+
+// False when the process has no descriptor left.
+bool MakeInterruptPipe() {
+    if (pipe(InterruptPipe) != 0) {
+        return false;
+    }
+    for (int fd : InterruptPipe) {
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    return true;
+}
+
+// Async-signal-safe; a full pipe holds an interrupt already.
+void WriteInterrupt() {
+    const int error = errno;
+    const char byte = 0;
+    [[maybe_unused]] const auto written = write(InterruptPipe[1], &byte, 1);
+    errno = error;
+}
+
+// While it lives, SIGINT writes to the interrupt pipe instead of ending the process. Outside it SIGINT
+// keeps its previous action: the default at a run's end, readline's own at the prompt.
+class TInterruptScope {
+public:
+    TInterruptScope() {
+        // A SIGINT that came after the previous run must not interrupt this one.
+        char bytes[64];
+        while (read(InterruptPipe[0], bytes, sizeof(bytes)) > 0) {
+        }
+        struct sigaction action {};
+        action.sa_handler = [](int) {
+            WriteInterrupt();
+        };
+        // The reads and writes that the handler interrupts in other threads restart instead of
+        // failing with EINTR.
+        action.sa_flags = SA_RESTART;
+        sigemptyset(&action.sa_mask);
+        sigaction(SIGINT, &action, &Previous_);
+    }
+
+    ~TInterruptScope() {
+        sigaction(SIGINT, &Previous_, nullptr);
+    }
+
+    TInterruptScope(const TInterruptScope&) = delete;
+    TInterruptScope& operator=(const TInterruptScope&) = delete;
+
+private:
+    struct sigaction Previous_ {};
+};
+
+// A stop request on SIGINT while it lives. Its thread waits for the interrupt pipe, as a signal
+// handler cannot cancel a scheduler.
+class TInterruptStop {
+public:
+    TInterruptStop()
+        : Thread_([this] {
+            pollfd readEnd{.fd = InterruptPipe[0], .events = POLLIN, .revents = 0};
+            while (poll(&readEnd, 1, -1) < 0 && errno == EINTR) {
+            }
+            Stop_.request_stop();
+        })
+    {}
+
+    ~TInterruptStop() {
+        // Wakes the thread when no SIGINT came; the next scope drains the byte.
+        WriteInterrupt();
+        Thread_.join();
+    }
+
+    std::stop_token Token() const {
+        return Stop_.get_token();
+    }
+
+private:
+    TInterruptScope Scope_;
+    std::stop_source Stop_;
+    std::thread Thread_;
+};
+
 int ExecutePlan(
     const NQdb::NCompiler::TPreparedQuery& prepared,
     const TCliOptions& config,
     NQdb::NScheduler::TWorkerPool& workers,
     bool explain,
-    std::chrono::steady_clock::time_point planStart)
+    std::chrono::steady_clock::time_point planStart,
+    std::stop_token stop)
 {
     const auto& plan = prepared.Plan;
     const auto& annotation = prepared.Annotation;
@@ -338,7 +430,7 @@ int ExecutePlan(
     auto cpuStart = ProcessCpuTime();
     // `lowered` outlives the timing: freeing the compiled kernels is not execution.
     if (auto run = NQdb::NScheduler::RunPlanIntoSink(
-            lowered, counting, config.Engine.Scheduler, workers, diagnostics); !run) {
+            lowered, counting, config.Engine.Scheduler, workers, diagnostics, stop); !run) {
         std::cerr << run.error().what() << "\n";
         return 1;
     }
@@ -365,7 +457,8 @@ int RunQuery(
     const TCliOptions& config,
     NQdb::NScheduler::TWorkerPool& workers,
     const std::shared_ptr<const NQdb::NKernel::TModuleBase>& base,
-    NQdb::TExternalModuleCatalog& catalog)
+    NQdb::TExternalModuleCatalog& catalog,
+    std::stop_token stop)
 {
     auto factory = [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<NQdb::TOperatorPtr, NQumir::TError>
@@ -397,7 +490,7 @@ int RunQuery(
             return 1;
         }
         if (*prepared) {
-            if (int status = ExecutePlan(**prepared, config, workers, query->Explain, planStart)) {
+            if (int status = ExecutePlan(**prepared, config, workers, query->Explain, planStart, stop)) {
                 return status;
             }
         }
@@ -646,11 +739,42 @@ std::optional<std::vector<NQdb::NClient::TEndpoint>> ParseEndpoints(std::string_
     }
 }
 
-// Steps the loop on this thread until `future` is done; qdbc's sync layer will replace it.
+// Thrown by Await on a SIGINT. The unwinding drops the pending future and the query, which closes the
+// query's connection, so qdbd cancels the query.
+struct TInterrupted {};
+
+// Done once SIGINT writes to the interrupt pipe.
+NNet::TFuture<void> WaitInterrupt(NNet::TPollerBase& poller) {
+    // The handle closes its descriptor, so it reads through a copy of the pipe's.
+    NNet::TFileHandle readEnd(dup(InterruptPipe[0]), poller);
+    char byte = 0;
+    while (co_await readEnd.ReadSome(&byte, 1) < 0) {
+    }
+}
+
+// The EINTR of a SIGINT is no error: the interrupt pipe has the SIGINT. But coroio's kqueue, poll and
+// select backends throw on it (resetius/coroio#226).
+void Step(TLoop& loop) {
+    try {
+        loop.Step();
+    } catch (const std::system_error& e) {
+        if (e.code() != std::errc::interrupted) {
+            throw;
+        }
+    }
+}
+
+// Steps the loop on this thread until `future` is done, or throws TInterrupted on a SIGINT; qdbc's
+// sync layer will replace it.
 template <class T>
 T Await(TLoop& loop, NNet::TFuture<T> future) {
-    while (!future.done()) {
-        loop.Step();
+    const auto interrupt = WaitInterrupt(loop.Poller());
+    while (!future.done() && !interrupt.done()) {
+        Step(loop);
+    }
+    // Also when `future` is done: a stream whose next batch is always ready stops too.
+    if (interrupt.done()) {
+        throw TInterrupted{};
     }
     return future.await_resume();
 }
@@ -769,7 +893,15 @@ int RunConnected(const std::string& queryFile, const TCliOptions& config, bool e
     NQdb::NClient::TClient client(loop.Poller(), {.Endpoints = std::move(*endpoints)});
     try {
         return RunInput(queryFile, config, [&](std::istream& in, const TCliOptions& current) {
-            return RunRemote(client, loop, in, current);
+            const TInterruptScope interruptible;
+            try {
+                return RunRemote(client, loop, in, current);
+            } catch (const TInterrupted&) {
+                // Closes the socket of the dropped query now, so qdbd cancels the query at once.
+                Step(loop);
+                std::cerr << "query cancelled\n";
+                return 1;
+            }
         });
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";
@@ -809,6 +941,8 @@ void PrintHelp() {
         "Without -i, qdb starts an interactive SQL prompt (statements end with ';').\n"
         "  \\d [table]                   Describe a table\n"
         "  \\explain <text|sexpr|both>   Set the explain output format\n"
+        "\n"
+        "Ctrl-C cancels the running statement; with -i the run then ends with exit code 1.\n"
         "\n"
         "Engine settings come from, in order, the built-in defaults, the file\n"
         "$XDG_CONFIG_HOME/qdb/qdb.ini (else ~/.config/qdb/qdb.ini) if it exists,\n"
@@ -919,6 +1053,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!MakeInterruptPipe()) {
+        std::cerr << "Cannot create a pipe: " << std::strerror(errno) << "\n";
+        return 1;
+    }
 #ifdef QDB_CLIENT
     if (config.Connect) {
         return RunConnected(queryFile, config, configPath.has_value() || !overrides.empty());
@@ -939,7 +1077,8 @@ int main(int argc, char** argv) {
     try {
         const auto base = std::make_shared<const NQdb::NKernel::TModuleBase>();
         return RunInput(queryFile, config, [&](std::istream& in, const TCliOptions& current) {
-            return RunQuery(current.Syntax, in, current, workers, base, catalog);
+            const TInterruptStop interrupt;
+            return RunQuery(current.Syntax, in, current, workers, base, catalog, interrupt.Token());
         });
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

@@ -4876,7 +4876,8 @@ std::expected<void, NQumir::TError> RunPlanIntoSink(
     ISink& sink,
     TSettings settings,
     TWorkerPool& workers,
-    std::ostream* diagnostics)
+    std::ostream* diagnostics,
+    std::stop_token stop)
 {
     AttachSink(lowered, sink);
     const auto sealed = lowered.Graph->Seal();
@@ -4904,7 +4905,7 @@ std::expected<void, NQumir::TError> RunPlanIntoSink(
     }
 
     TSchedulerExecutor executor(*sealed, settings, workers);
-    if (auto run = executor.Run(); !run) {
+    if (auto run = executor.Run(stop); !run) {
         return run;
     }
     if (settings.Instrumentation.Operators && settings.Instrumentation.Output) {

@@ -2,6 +2,7 @@ import contextlib
 import itertools
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -14,8 +15,9 @@ import unittest
 import urllib.request
 
 QDBD = sys.argv.pop(1)
-# qdb of a build with the client library, for its --connect mode.
 QDB = sys.argv.pop(1) if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]) else None
+# Whether qdb is built with the client library, for its --connect mode.
+CONNECT = QDB is not None and "--connect" in subprocess.run([QDB, "--help"], capture_output=True, text=True).stdout
 
 
 def free_port():
@@ -109,6 +111,49 @@ def cluster(count, *args):
 
 TABLES = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                       "regtest", "cases", "decimal_parquet", "tables")
+
+
+# A stream of no end in practice, and a statement over it that never returns a row.
+ENDLESS = "[synthetic]\nrows = 9000000000000\nrate = 1000000\ntime = ts\ncolumns = v i64 0 9\n"
+ENDLESS_QUERY = "SELECT v FROM endless WHERE v < 0;"
+
+
+def endless_data(test):
+    """A data directory with the table endless, for the life of `test`."""
+    data = test.enterContext(tempfile.TemporaryDirectory())
+    with open(os.path.join(data, "endless.synthetic"), "w") as f:
+        f.write(ENDLESS)
+    return data
+
+
+def start_qdb(test, *args):
+    """qdb with pipes; HOME is a new directory, so that the prompt keeps its history there."""
+    home = test.enterContext(tempfile.TemporaryDirectory())
+    proc = subprocess.Popen([QDB, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, env={**os.environ, "HOME": home})
+    test.addCleanup(proc.kill)
+    return proc
+
+
+def read_until(stream, text, timeout=60):
+    """Reads the pipe `stream` until `text` comes, past the file object's buffer."""
+    data = b""
+    deadline = time.time() + timeout
+    while text.encode() not in data:
+        ready, _, _ = select.select([stream], [], [], max(0.0, deadline - time.time()))
+        chunk = os.read(stream.fileno(), 4096) if ready else b""
+        if not chunk:
+            raise AssertionError(f"no {text!r} in {data.decode(errors='replace')!r}")
+        data += chunk
+
+
+def wait_for(condition, timeout=20):
+    deadline = time.time() + timeout
+    while not condition():
+        if time.time() > deadline:
+            return False
+        time.sleep(0.1)
+    return True
 
 
 def query(http_port, sql):
@@ -311,7 +356,50 @@ class TestQdbdCli(unittest.TestCase):
                 self.assertIn("is not registered", r.stderr)
 
 
-@unittest.skipIf(QDB is None, "qdb is built without the client library")
+@unittest.skipIf(QDB is None, "no qdb")
+class TestQdbInterrupt(unittest.TestCase):
+    """SIGINT cancels the statement that qdb runs and ends qdb at the prompt."""
+
+    def test_sigint_cancels_the_running_statement(self):
+        data = endless_data(self)
+        for mode in ("threaded", "single"):
+            with self.subTest(mode=mode):
+                proc = start_qdb(self, "--data", data, f"--scheduler:mode={mode}")
+                proc.stdin.write("SELECT 1 AS a; " + ENDLESS_QUERY + "\n")
+                proc.stdin.flush()
+                # The endless statement compiles or runs once the first one has returned.
+                read_until(proc.stderr, "Returned 1 rows")
+                proc.send_signal(signal.SIGINT)
+                read_until(proc.stderr, "scheduler cancelled")
+                out, err = proc.communicate("SELECT 6 * 7 AS answer;\n", timeout=60)
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertIn("42", out)
+
+    def test_sigint_ends_an_input_file_with_one(self):
+        data = endless_data(self)
+        path = os.path.join(data, "query.sql")
+        with open(path, "w") as f:
+            f.write("SELECT 1 AS a;\n" + ENDLESS_QUERY + "\nSELECT 2 AS b;\n")
+        proc = start_qdb(self, "--data", data, "-i", path)
+        read_until(proc.stderr, "Returned 1 rows")
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 1, err)
+        self.assertIn("scheduler cancelled", err)
+        self.assertNotIn("Returned", err)
+
+    def test_sigint_at_the_prompt_ends_qdb(self):
+        proc = start_qdb(self)
+        proc.stdin.write("SELECT 1 AS a;\n")
+        proc.stdin.flush()
+        # The prompt after the answer: the statement has left its SIGINT handler.
+        read_until(proc.stdout, "1\nqdb> ")
+        proc.send_signal(signal.SIGINT)
+        proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, -signal.SIGINT)
+
+
+@unittest.skipIf(not CONNECT, "qdb is built without the client library")
 class TestQdbConnect(unittest.TestCase):
     """qdb --connect against one node prints its answers as qdb prints them on the same data."""
 
@@ -422,6 +510,25 @@ class TestQdbConnect(unittest.TestCase):
                                                      "----------------------------+--\n"])
                         self.assertTrue(all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z \| 0\n", line)
                                             for line in lines[2:]), "".join(lines))
+
+    def test_sigint_cancels_the_query_on_qdbd(self):
+        with cluster(1, "--data", endless_data(self)) as (ports, nodes):
+            for _ in range(20):  # the compute actors may still be joining
+                if query(ports[1], "SELECT 1")[0] != 503:
+                    break
+                time.sleep(0.25)
+            started = nodes[0].stderr().count("Query: started")
+            proc = start_qdb(self, "--connect", f"127.0.0.1:{ports[1]}")
+            proc.stdin.write(ENDLESS_QUERY + "\n")
+            proc.stdin.flush()
+            self.assertTrue(wait_for(lambda: nodes[0].stderr().count("Query: started") > started), str(nodes[0]))
+            proc.send_signal(signal.SIGINT)
+            read_until(proc.stderr, "query cancelled")
+            # Before the next statement: qdb closed the connection at once.
+            self.assertTrue(wait_for(lambda: "Query: cancelled" in nodes[0].stderr()), str(nodes[0]))
+            out, err = proc.communicate("SELECT 6 * 7 AS answer;\n", timeout=60)
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertIn("42", out)
 
     def test_refused_endpoint_is_passed_over(self):
         r = self.qdb("SELECT COUNT(*) AS n FROM decimals", "--connect", f"127.0.0.1:{free_port()},{self.endpoint}",
