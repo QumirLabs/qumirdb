@@ -114,9 +114,11 @@ TABLES = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                       "regtest", "cases", "decimal_parquet", "tables")
 
 
-# A stream of no end in practice, and a statement over it that never returns a row.
-ENDLESS = "[synthetic]\nrows = 9000000000000\nrate = 1000000\ntime = ts\ncolumns = v i64 0 9\n"
+# A stream of no end in practice, a statement over it that never returns a row, and one whose rows,
+# one in a thousand, come faster than a slow reader takes them.
+ENDLESS = "[synthetic]\nrows = 9000000000000\nrate = 1000000\ntime = ts\ncolumns = v i64 0 999\n"
 ENDLESS_QUERY = "SELECT v FROM endless WHERE v < 0;"
+FLOOD_QUERY = "SELECT ts, v FROM endless WHERE v = 0;"
 
 
 def endless_data(test):
@@ -157,6 +159,33 @@ def wait_for(condition, timeout=20):
             return False
         time.sleep(0.1)
     return True
+
+
+def interrupt_slow_reader(test, message, *args):
+    """SIGINT once qdb prints FLOOD_QUERY to a reader of 4 KB per 10 ms: `message` and the answer of the
+    next statement come within seconds, not once the answer buffered so far has printed."""
+    proc = start_qdb(test, *args)
+    out = bytearray()
+
+    def read():
+        with proc.stdout:
+            while chunk := os.read(proc.stdout.fileno(), 4096):
+                out.extend(chunk)
+                time.sleep(0.01)
+
+    threading.Thread(target=read, daemon=True).start()
+    proc.stdin.write(FLOOD_QUERY + "\n")
+    proc.stdin.flush()
+    test.assertTrue(wait_for(lambda: b" | 0\n" in out), out[-200:])
+    proc.send_signal(signal.SIGINT)
+    read_until(proc.stderr, message, timeout=10)
+    printed = len(out)
+    proc.stdin.write("SELECT 6 * 7 AS answer;\n")
+    proc.stdin.flush()
+    test.assertTrue(wait_for(lambda: b"answer" in out[printed:], timeout=10), out[-200:])
+    proc.stdin.close()
+    test.assertEqual(proc.wait(timeout=60), 0)
+    proc.stderr.close()
 
 
 def query(http_port, sql):
@@ -391,6 +420,9 @@ class TestQdbInterrupt(unittest.TestCase):
         self.assertIn("scheduler cancelled", err)
         self.assertNotIn("Returned", err)
 
+    def test_sigint_stops_the_output_to_a_slow_reader(self):
+        interrupt_slow_reader(self, "scheduler cancelled", "--data", endless_data(self))
+
     def test_an_ignored_sigint_stays_ignored(self):
         data = self.enterContext(tempfile.TemporaryDirectory())
         with open(os.path.join(data, "rows.synthetic"), "w") as f:
@@ -546,6 +578,14 @@ class TestQdbConnect(unittest.TestCase):
             out, err = proc.communicate("SELECT 6 * 7 AS answer;\n", timeout=60)
             self.assertEqual(proc.returncode, 0, err)
             self.assertIn("42", out)
+
+    def test_sigint_stops_the_output_to_a_slow_reader(self):
+        with cluster(1, "--data", endless_data(self)) as (ports, _):
+            for _ in range(20):  # the compute actors may still be joining
+                if query(ports[1], "SELECT 1")[0] != 503:
+                    break
+                time.sleep(0.25)
+            interrupt_slow_reader(self, "query cancelled", "--connect", f"127.0.0.1:{ports[1]}")
 
     def test_a_long_answer_needs_few_descriptors(self):
         # Each batch that came at once kept a descriptor open, so the result once ended at the limit.

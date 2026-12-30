@@ -35,6 +35,7 @@
 #include <system_error>
 #endif
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -48,6 +49,7 @@
 #include <mutex>
 #include <sstream>
 #include <stop_token>
+#include <streambuf>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -288,6 +290,11 @@ void PrintReturned(uint64_t rows, double executeSeconds, const TDropped& dropped
 // touch. Both ends are non-blocking, so the handler never waits and a drain stops when it is empty.
 int InterruptPipe[2] = {-1, -1};
 
+// Set by SIGINT with the pipe's byte, so that the run's output stops at once. A store to a lock-free
+// atomic is async-signal-safe.
+std::atomic<bool> RunInterrupted = false;
+static_assert(std::atomic<bool>::is_always_lock_free);
+
 // False when the process has no descriptor left.
 bool MakeInterruptPipe() {
     if (pipe(InterruptPipe) != 0) {
@@ -308,12 +315,47 @@ void WriteInterrupt() {
     errno = error;
 }
 
-// While it lives, SIGINT writes to the interrupt pipe instead of ending the process. Outside it SIGINT
-// keeps its previous action: the default at a run's end, readline's own at the prompt.
+// Stdout of a run: drops what the run writes after a SIGINT. A sink that prints a long answer to a
+// slow terminal then ends at memory speed and frees its lock, so the run sees the interrupt; only the
+// stdio buffer in flight still prints.
+class TInterruptibleStdout : public std::streambuf {
+public:
+    TInterruptibleStdout()
+        : Stdout_(std::cout.rdbuf(this))
+    {}
+
+    ~TInterruptibleStdout() override {
+        std::cout.rdbuf(Stdout_);
+    }
+
+protected:
+    int_type overflow(int_type c) override {
+        if (RunInterrupted || traits_type::eq_int_type(c, traits_type::eof())) {
+            return traits_type::not_eof(c);
+        }
+        return Stdout_->sputc(traits_type::to_char_type(c));
+    }
+
+    std::streamsize xsputn(const char* data, std::streamsize size) override {
+        return RunInterrupted ? size : Stdout_->sputn(data, size);
+    }
+
+    int sync() override {
+        return Stdout_->pubsync();
+    }
+
+private:
+    std::streambuf* Stdout_;
+};
+
+// While it lives, SIGINT stops the output and writes to the interrupt pipe instead of ending the
+// process. Outside it SIGINT keeps its previous action: the default at a run's end, readline's own at
+// the prompt.
 class TInterruptScope {
 public:
     TInterruptScope() {
         // A SIGINT that came after the previous run must not interrupt this one.
+        RunInterrupted = false;
         char bytes[64];
         while (read(InterruptPipe[0], bytes, sizeof(bytes)) > 0) {
         }
@@ -324,6 +366,7 @@ public:
         }
         struct sigaction action {};
         action.sa_handler = [](int) {
+            RunInterrupted = true;
             WriteInterrupt();
         };
         // The reads and writes that the handler interrupts in other threads restart instead of
@@ -342,6 +385,7 @@ public:
 
 private:
     struct sigaction Previous_ {};
+    TInterruptibleStdout Stdout_;
 };
 
 // A stop request on SIGINT while it lives. Its thread waits for the interrupt pipe, as a signal
@@ -440,6 +484,11 @@ int ExecutePlan(
         return 1;
     }
     counting.Flush();
+    // A SIGINT as the run ended dropped the rest of its answer.
+    if (RunInterrupted) {
+        std::cerr << "scheduler cancelled\n";
+        return 1;
+    }
     auto elapsed = std::chrono::steady_clock::now() - start;
     auto cpuElapsed = ProcessCpuTime() - cpuStart;
     if (config.Timing) {
@@ -886,6 +935,10 @@ int RunRemote(
         }
         const auto& end = std::get<TEnd>(*event);
         paced.Flush();
+        // A SIGINT as the answer ended dropped the rest of it.
+        if (RunInterrupted) {
+            throw TInterrupted{};
+        }
         if (config.Timing) {
             PrintCompileTimes(start.PlanningSeconds, start.KernelBuildSeconds, "JitLLVM", start.JitLLVMSeconds);
         }
