@@ -793,8 +793,8 @@ std::optional<std::vector<NQdb::NClient::TEndpoint>> ParseEndpoints(std::string_
     }
 }
 
-// Thrown by Await on a SIGINT. The unwinding drops the pending future and the query, which closes the
-// query's connection, so qdbd cancels the query.
+// Thrown by Await on a SIGINT, and by RunRemote once stdout fails. The unwinding drops the pending
+// future and the query, which closes the query's connection, so qdbd cancels the query.
 struct TInterrupted {};
 
 // The SIGINTs of one --connect run: its scope, and one wait for the interrupt pipe on the loop. A
@@ -926,8 +926,12 @@ int RunRemote(
                     std::cout << std::string_view(plan.Data + offsets[row], size) << "\n";
                 }
             }
-            // An endless query prints as it goes.
+            // An endless query prints as it goes. SIGPIPE is ignored for the sockets, so a reader of
+            // stdout that is gone shows only as a failed stream.
             std::cout.flush();
+            if (!std::cout) {
+                throw TInterrupted{};
+            }
             continue;
         }
         if (!start.Executed) {
@@ -935,8 +939,9 @@ int RunRemote(
         }
         const auto& end = std::get<TEnd>(*event);
         paced.Flush();
-        // A SIGINT as the answer ended dropped the rest of it.
-        if (RunInterrupted) {
+        std::cout.flush();
+        // A SIGINT as the answer ended dropped the rest of it, and a failed stdout lost it.
+        if (RunInterrupted || !std::cout) {
             throw TInterrupted{};
         }
         if (config.Timing) {
@@ -990,6 +995,12 @@ int RunConnected(const std::string& queryFile, const TCliOptions& config, bool e
             } catch (const TInterrupted&) {
                 // Closes the socket of the dropped query now, so qdbd cancels the query at once.
                 loop.Step();
+                // A failed stdout ends qdb by SIGPIPE, without a message, as a local run ends once the
+                // reader of its stdout is gone.
+                if (!std::cout) {
+                    std::signal(SIGPIPE, SIG_DFL);
+                    std::raise(SIGPIPE);
+                }
                 std::cerr << "query cancelled\n";
                 return 1;
             }

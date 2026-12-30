@@ -587,6 +587,24 @@ class TestQdbConnect(unittest.TestCase):
                 time.sleep(0.25)
             interrupt_slow_reader(self, "query cancelled", "--connect", f"127.0.0.1:{ports[1]}")
 
+    def test_a_closed_stdout_cancels_the_query_on_qdbd(self):
+        data = endless_data(self)
+        path = os.path.join(data, "query.sql")
+        with open(path, "w") as f:
+            f.write(FLOOD_QUERY)
+        with cluster(1, "--data", data) as (ports, nodes):
+            for _ in range(20):  # the compute actors may still be joining
+                if query(ports[1], "SELECT 1")[0] != 503:
+                    break
+                time.sleep(0.25)
+            proc = start_qdb(self, "--connect", f"127.0.0.1:{ports[1]}", "-i", path)
+            read_until(proc.stdout, "\n")
+            proc.stdout.close()
+            # As a local run ends once the reader of its stdout is gone: by SIGPIPE, without a message.
+            _, err = proc.communicate(timeout=20)
+            self.assertEqual((proc.returncode, err), (-signal.SIGPIPE, ""))
+            self.assertTrue(wait_for(lambda: "Query: cancelled" in nodes[0].stderr()), str(nodes[0]))
+
     def test_a_long_answer_needs_few_descriptors(self):
         # Each batch that came at once kept a descriptor open, so the result once ended at the limit.
         data = self.enterContext(tempfile.TemporaryDirectory())
