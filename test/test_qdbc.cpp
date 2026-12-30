@@ -83,10 +83,9 @@ const std::string Sample =
     "\"duplicate_rows\":181108}\n"
     "\n";
 
-// The events of Sample after TStart, as Rest() prints them. The sink writes the NULL string of
-// row 3 as an empty field (#711).
+// The events of Sample after TStart, as Rest() prints them.
 const std::string SampleRest = "batch:\n1|\"a\nb\"|1.50\n2|\"x,\"\"y\"\"\"|NULL\nprogress:1767225860000000\n"
-    "batch:\n3||-0.05\n4|\"NULL\"|NULL\nend:4\n";
+    "batch:\n3|NULL|-0.05\n4|\"NULL\"|NULL\nend:4\n";
 
 // The rows of a batch as the engine's CSV sink writes them, by '|', without the header line.
 std::string BatchText(const TBatch& batch) {
@@ -479,7 +478,7 @@ TEST(QdbcEvents, AStreamCutAnywhereDecodesAlike) {
         "schema:3 columns\n"
         "rows:\n1|\"a\nb\"|1.50\n2|\"x,\"\"y\"\"\"|NULL\n"
         "progress:1767225860000000 46 46727\n"
-        "rows:\n3||-0.05\n4|\"NULL\"|NULL\n"
+        "rows:\n3|NULL|-0.05\n4|\"NULL\"|NULL\n"
         "end:4 0.055932 13 181108\n");
     const std::string_view sample = Sample;
     for (size_t cut = 0; cut <= sample.size(); ++cut) {
@@ -683,8 +682,7 @@ TEST(QdbcCsv, ReadsQuotesAndNulls) {
     EXPECT_TRUE(IsNull(u, 1));
     EXPECT_EQ(rows.Columns[3].Mask, nullptr);
     EXPECT_EQ(Value<int64_t>(rows.Columns[3], 3), 8);
-    // The sink writes the NULL string as an empty field (#711).
-    EXPECT_EQ(BatchText(*batch), "\"a,\"\"b\"\"\nc\"|1|?|5\n|NULL|NULL|6\n\"NULL\"|-2|?|7\n|3|?|8\n");
+    EXPECT_EQ(BatchText(*batch), "\"a,\"\"b\"\"\nc\"|1|?|5\nNULL|NULL|NULL|6\n\"NULL\"|-2|?|7\n|3|?|8\n");
 
     // Rows 8 and 9 start the second byte of both bitmaps of a nullable bool.
     const std::string bools = "true\nfalse\ntrue\nfalse\ntrue\nfalse\ntrue\nfalse\nNULL\ntrue\n";
@@ -762,8 +760,7 @@ TEST(QdbcCsv, ReadsBackWhatTheSinkWrites) {
     std::vector<int64_t> intervals{INT64_MIN, INT64_MAX, -NQdb::MicrosPerDay - 1, 0};
     std::vector<int32_t> offsets{0, 3, 14, 18, 18};
     char text[] = "a,bq\"uote\nlineNULL";
-    // The last row is NULL. A NULL string would be an empty field, as an empty one is (#711), so the
-    // string column has none.
+    // The last row is NULL, in the string column too.
     const uint8_t valid = 0b0111;
     auto fixed = [&](auto& values) {
         return NQdb::TColumn{.Data = reinterpret_cast<char*>(values.data()), .Mask = &valid};
@@ -772,7 +769,7 @@ TEST(QdbcCsv, ReadsBackWhatTheSinkWrites) {
         fixed(i8), fixed(i16), fixed(i32), fixed(i64), fixed(i128), fixed(u8), fixed(u16), fixed(u32), fixed(u64),
         fixed(u128), fixed(f32), fixed(f64), fixed(bools), fixed(dec15), fixed(dec18), fixed(dec38), fixed(dec38s0),
         fixed(date32), fixed(date64), fixed(timestamps), fixed(intervals),
-        {.Data = text, .Mask = nullptr, .Offsets = offsets.data(), .OffsetWidth = 4},
+        {.Data = text, .Mask = &valid, .Offsets = offsets.data(), .OffsetWidth = 4},
         {},
     };
     const auto nullable = [&](TTypePtr type) {
@@ -800,7 +797,7 @@ TEST(QdbcCsv, ReadsBackWhatTheSinkWrites) {
         {"date64", nullable(NQdb::MakeDateType(types, TIntegerType::I64))},
         {"ts", nullable(NQdb::MakeTimestampType(types))},
         {"iv", nullable(NQdb::MakeIntervalType(types))},
-        {"s", types.Make<TStringType>()},
+        {"s", nullable(types.Make<TStringType>())},
         // No value type: the sink prints "?".
         {"p", types.MakePointer(types.MakeInteger(TIntegerType::I8))},
     };
@@ -880,8 +877,7 @@ TEST(QdbcCsv, ReadsBackWhatTheSinkWrites) {
     EXPECT_EQ(String(strings, 1), "q\"uote\nline");
     EXPECT_EQ(String(strings, 2), "NULL");
     EXPECT_FALSE(IsNull(strings, 2));
-    EXPECT_EQ(strings.Mask, nullptr);
-    EXPECT_EQ(String(strings, 3), "");
+    EXPECT_TRUE(IsNull(strings, 3));
     const auto& unknown = read.Columns[index++];
     EXPECT_EQ(unknown.Data, nullptr);
     EXPECT_EQ(unknown.Mask, nullptr);
@@ -1534,7 +1530,7 @@ TEST(QdbcQdbd, AnswersQueries) {
     EXPECT_EQ(Value<double>(values.Columns[7], 0), 2.5);
     ASSERT_TRUE(Await(loop, query->Next()).has_value());
 
-    // A DATE aggregate keeps its days in an i64. qdbd writes the NULL string as an empty field (#711).
+    // A DATE aggregate keeps its days in an i64.
     query = Await(loop, client.Query("SELECT MAX(DATE '2026-01-02') AS day, MAX(CASE WHEN id < 0 THEN s END) AS ns "
         "FROM decimals"));
     ASSERT_TRUE(query.has_value()) << ToString(query.error());
@@ -1547,8 +1543,7 @@ TEST(QdbcQdbd, AnswersQueries) {
     const auto& aggregates = std::get<TBatch>(*batch).RowSet();
     ASSERT_EQ(aggregates.RowCount, 1);
     EXPECT_EQ(Value<int64_t>(aggregates.Columns[0], 0), 20455);
-    EXPECT_FALSE(IsNull(aggregates.Columns[1], 0));
-    EXPECT_EQ(String(aggregates.Columns[1], 0), "");
+    EXPECT_TRUE(IsNull(aggregates.Columns[1], 0));
     ASSERT_TRUE(Await(loop, query->Next()).has_value());
 
     // 65536 rows come in several batches.
