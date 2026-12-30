@@ -9,7 +9,6 @@
 
 #include <sstream>
 #include <utility>
-#include <vector>
 
 namespace NQdb {
 namespace NClient {
@@ -18,10 +17,9 @@ namespace {
 
 using namespace NQumir::NAst;
 
-// The schema of an answer and what it views: the factory of its types and the column names.
+// The schema of an answer and the factory of its types; the columns view the names in the row type.
 struct TOwnedSchema {
     TTypeFactory Types;
-    std::vector<std::string> Names;
     NQdb::TSchema Schema;
 };
 
@@ -111,21 +109,15 @@ std::expected<std::shared_ptr<const NQdb::TSchema>, std::string> ParseSchema(std
     if (!row || row.Cast()->Fields.empty()) {
         return std::unexpected("the row type is not a struct of columns");
     }
-    // The names go in first: a column views its name, which then no longer moves.
-    const auto& fields = row.Cast()->Fields;
-    for (const auto& [name, field] : fields) {
-        owned->Names.push_back(name);
-    }
-    for (size_t i = 0; i < fields.size(); ++i) {
-        owned->Schema.Columns.push_back({.Name = owned->Names[i], .Type = fields[i].second});
+    for (const auto& [name, field] : row.Cast()->Fields) {
+        owned->Schema.Columns.push_back({.Name = name, .Type = field});
     }
     return std::shared_ptr<const NQdb::TSchema>(owned, &owned->Schema);
 }
 
 std::shared_ptr<const NQdb::TSchema> PlanSchema() {
     auto owned = std::make_shared<TOwnedSchema>();
-    owned->Names.push_back("plan");
-    owned->Schema.Columns.push_back({.Name = owned->Names.front(), .Type = owned->Types.Make<TStringType>()});
+    owned->Schema.Columns.push_back({.Name = "plan", .Type = owned->Types.Make<TStringType>()});
     return std::shared_ptr<const NQdb::TSchema>(owned, &owned->Schema);
 }
 
