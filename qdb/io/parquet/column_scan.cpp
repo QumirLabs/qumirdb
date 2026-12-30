@@ -50,9 +50,10 @@ struct TAsRead {
 // Values per ReadBatch: the levels and raw values of a chunk stay in cache until stored.
 constexpr int64_t ChunkRows = 4096;
 
-// The most the bytes of the strings read so far are multiplied to size the buffer of the whole read:
-// a page of a few long strings says little of the other rows. A batch of 2^18 rows is 64 full chunks.
-constexpr double MaxExtrapolation = 64;
+// Up to this size a string buffer is taken at once for all its rows, by the length of the first ones, as
+// a hash shuffle output is up to its byte target. One huge string can put that estimate off by any factor,
+// and a kept batch keeps the room, so a larger buffer grows by doubling.
+constexpr int64_t StringBufferTargetBytes = 32 << 20;
 
 // Big-endian two's complement bytes, sign-extended.
 template <typename TInt, typename TUInt>
@@ -883,10 +884,12 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadStrings(int64_t rows, arro
             if (bytes + chunkBytes > data->capacity()) {
                 // Room for all the rows at the length seen so far, as every growth copies the strings
                 // read. An eighth more, so that slightly longer strings do not cost another copy.
-                const double scale = std::min(
-                    static_cast<double>(rows) / static_cast<double>(row + levels), MaxExtrapolation);
-                const auto expected = static_cast<int64_t>(1.125 * scale * static_cast<double>(bytes + chunkBytes));
-                if (auto status = data->Reserve(std::max(expected, 2 * data->capacity())); !status.ok()) {
+                const int64_t needed = bytes + chunkBytes;
+                const double seen = static_cast<double>(row + levels) / static_cast<double>(rows);
+                const auto expected = static_cast<int64_t>(1.125 * static_cast<double>(needed) / seen);
+                const int64_t capacity = std::max(
+                    {needed, 2 * data->capacity(), std::min(expected, StringBufferTargetBytes)});
+                if (auto status = data->Reserve(capacity); !status.ok()) {
                     throw std::runtime_error(status.ToString());
                 }
             }
