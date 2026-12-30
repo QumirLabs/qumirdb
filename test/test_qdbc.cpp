@@ -637,6 +637,19 @@ TEST(QdbcCsv, ReadsQuotesAndNulls) {
     EXPECT_EQ(Value<int64_t>(rows.Columns[3], 3), 8);
     // The sink writes the NULL string as an empty field (#711).
     EXPECT_EQ(BatchText(*batch), "\"a,\"\"b\"\"\nc\"|1|?|5\n|NULL|NULL|6\n\"NULL\"|-2|?|7\n|3|?|8\n");
+
+    // Rows 8 and 9 start the second byte of both bitmaps of a nullable bool.
+    const std::string bools = "true\nfalse\ntrue\nfalse\ntrue\nfalse\ntrue\nfalse\nNULL\ntrue\n";
+    const auto many = ReadCsv("<struct (b <named Nullable [bool]>)>", "b\n" + bools);
+    ASSERT_TRUE(many.has_value()) << many.error();
+    const auto& b = many->RowSet().Columns[0];
+    ASSERT_EQ(many->RowSet().RowCount, 10);
+    ASSERT_NE(b.Mask, nullptr);
+    EXPECT_EQ(static_cast<uint8_t>(b.Data[0]), 0b01010101);
+    EXPECT_EQ(static_cast<uint8_t>(b.Data[1]), 0b10);
+    EXPECT_EQ(b.Mask[0], 0xFF);
+    EXPECT_EQ(b.Mask[1], 0b10);
+    EXPECT_EQ(BatchText(*many), bools);
 }
 
 TEST(QdbcCsv, NamesTheRowAndTheColumnOfABadField) {
