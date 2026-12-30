@@ -6,6 +6,7 @@
 #include <qdb/io/rowset.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -65,8 +66,10 @@ inline void FilterBatch(TRowSet& batch, IScanFilter& filter) {
     filter.Attach(batch);
 }
 
-// Wakes the task of a source that waits for its rows; any thread may call it.
-using TSourceWake = std::function<void()>;
+// Wakes the task of a source that waits for its rows, at `time`: at once for a time that has
+// come, as the default one has. The wake comes no earlier than `time`; a source asks once per
+// due time. Any thread may call it.
+using TSourceWake = std::function<void(std::chrono::steady_clock::time_point time)>;
 
 // A batch whose columns its source decodes a window at a time, as a pipeline asks for them
 // (kernel/state/pipeline.oz): a window stays in cache from its decode to the pipeline's sink.
@@ -98,8 +101,9 @@ struct ISource {
     // its columns itself runs it before it decodes the others.
     virtual bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) = 0;
     // For a source fed from outside: after a false Next, whether its rows have not come yet
-    // rather than ended. It then calls the wake it was bound once they or their end come. An
-    // empty wake, bound once its graph stops, makes it let go of its feed.
+    // rather than ended. It then calls the wake it was bound once they or their end come, or
+    // with the time they are due. An empty wake, bound once its graph stops, makes it let go
+    // of its feed.
     virtual bool Waiting() const {
         return false;
     }

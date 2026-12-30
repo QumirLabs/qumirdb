@@ -5,6 +5,8 @@
 #include <qumir/error.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <format>
 #include <limits>
 #include <stdexcept>
@@ -17,6 +19,12 @@ namespace {
 
 // Rows per batch, as a Parquet scan reads them.
 constexpr int64_t BatchRows = 1 << 18;
+
+// The wall clock of a paced scan moves in ticks, and so it reads at most once a tick: read whenever
+// its task runs, a fast stream would be read a row or two at a time, as fast as the task can run.
+constexpr auto PaceTick = std::chrono::milliseconds(1);
+// In the unit of the virtual clock.
+constexpr double PaceTickMicros = std::chrono::duration<double, std::micro>(PaceTick).count();
 
 struct TBatch {
     // Every column is 8 bytes wide: an i64 or a TIMESTAMP.
@@ -76,6 +84,27 @@ void Generate(const TSyntheticSpec& spec, size_t position, uint64_t partition, i
     throw std::logic_error("a synthetic column of an unknown kind");
 }
 
+// The rows of a partition due at tick `tick` of a paced scan: row i once the virtual clock, which runs
+// at the spec's speed from the first read, reaches floor(i * 10^6 / Rate).
+int64_t DueRows(const TSyntheticSpec& spec, int64_t tick)
+{
+    const double clock = static_cast<double>(tick) * PaceTickMicros * *spec.Speed;
+    const int64_t last = (spec.Rows - 1) * 1'000'000 / spec.Rate;
+    if (clock >= static_cast<double>(last)) {
+        return spec.Rows;
+    }
+    // floor(i * 10^6 / Rate) <= c for i * 10^6 < (c + 1) * Rate; c < last keeps it in range.
+    const auto c = static_cast<int64_t>(clock);
+    return ((c + 1) * spec.Rate + 999'999) / 1'000'000;
+}
+
+// The first tick of a paced scan at which row `row` of a partition is due.
+int64_t DueTick(const TSyntheticSpec& spec, int64_t row)
+{
+    const auto clock = static_cast<double>(row * 1'000'000 / spec.Rate);
+    return static_cast<int64_t>(std::ceil(clock / *spec.Speed / PaceTickMicros));
+}
+
 NQumir::NAst::TTypePtr ColumnType(NQumir::NAst::TTypeFactory& types, TSyntheticColumn::EKind kind) {
     switch (kind) {
         case TSyntheticColumn::EKind::Time:
@@ -126,6 +155,7 @@ const TStatsPtr TSyntheticSource::Stats() const {
 }
 
 bool TSyntheticSource::Next(TRowSet& rowSet) {
+    Waiting_ = false;
     while (Partition_ < Partitions_.size() && Row_ == Spec_->Rows) {
         ++Partition_;
         Row_ = 0;
@@ -134,7 +164,29 @@ bool TSyntheticSource::Next(TRowSet& rowSet) {
         return false;
     }
     const int64_t first = Row_;
-    const int64_t rows = std::min(BatchRows, Spec_->Rows - first);
+    int64_t due = Spec_->Rows;
+    // One clock read per batch: the unpaced scan reads none.
+    if (Spec_->Speed) {
+        if (!Wake_) {
+            throw std::logic_error(Path_ + ": a paced synthetic scan runs only where its task can wait");
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!Started_) {
+            Started_ = now;
+        }
+        const int64_t tick = (now - *Started_) / PaceTick;
+        due = DueRows(*Spec_, tick);
+        if (due == first) {
+            const auto time = *Started_ + std::max(tick + 1, DueTick(*Spec_, first)) * PaceTick;
+            Waiting_ = true;
+            if (WakeTime_ != time) {
+                WakeTime_ = time;
+                Wake_(time);
+            }
+            return false;
+        }
+    }
+    const int64_t rows = std::min(BatchRows, due - first);
     Row_ += rows;
     auto owner = std::make_unique<TBatch>(TBatch{
         .Values = std::vector<std::unique_ptr<uint64_t[]>>(Columns_.size()),
@@ -202,6 +254,14 @@ bool TSyntheticSource::NextFiltered(TRowSet& rowSet, IScanFilter& filter) {
     }
     FilterBatch(rowSet, filter);
     return true;
+}
+
+bool TSyntheticSource::Waiting() const {
+    return Waiting_;
+}
+
+void TSyntheticSource::BindWake(TSourceWake wake) {
+    Wake_ = std::move(wake);
 }
 
 void TSyntheticSource::TrackEventTime(const std::string& column, uint64_t maxDedupKeys) {

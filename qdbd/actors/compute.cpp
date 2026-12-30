@@ -107,7 +107,7 @@ TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableRes
 
 struct TComputeActor : public IBehaviorActor {
     struct TDefaultBehavior : public TBehavior<TDefaultBehavior, TTaskGraphMessage, TGraphBuilt, TDataChunk,
-        TWatermarkMessage, TDataConfirm, TFinish, TFilterPartial, TWakeUp, TNotify, TQueryStatus>
+        TWatermarkMessage, TDataConfirm, TFinish, TFilterPartial, TWakeUp, TNotify, TScanDue, TQueryStatus>
     {
         TDefaultBehavior(TComputeActor* parent)
             : Parent(parent)
@@ -147,6 +147,12 @@ struct TComputeActor : public IBehaviorActor {
 
         void Receive(TNotify&&, TBlob, TActorContext::TPtr ctx) {
             Parent->ProcessNotifications(ctx);
+        }
+
+        void Receive(TScanDue&& due, TBlob, TActorContext::TPtr) {
+            if (!Parent->Failed) {
+                Parent->SchedulerChannel->Notify(Parent->Scans[due.Scan].Node);
+            }
         }
 
         void Receive(TQueryStatus&&, TBlob, TActorContext::TPtr) {
@@ -380,8 +386,12 @@ struct TComputeActor : public IBehaviorActor {
         // Every scan gets the wake; a source that never waits ignores it.
         Scans = built.Scans;
         for (size_t scan = 0; scan < Scans.size(); ++scan) {
-            Scans[scan].Task->BindWake([channel = ActorChannel, scan] {
-                channel->NotifyScan(scan);
+            Scans[scan].Task->BindWake([channel = ActorChannel, scan](TTime time) {
+                if (time <= TClock::now()) {
+                    channel->NotifyScan(scan);
+                } else {
+                    channel->NotifyScanAt(scan, time);
+                }
             });
         }
         Scheduler = std::make_unique<NScheduler::TThreadedScheduler>(
