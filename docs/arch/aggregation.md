@@ -250,8 +250,13 @@ prefetching of Chen, Ailamaki, Gibbons and Mowry
 overlaps them without prefetch instructions:
 
 1. Compute the key and hash of every selected row.
-2. Walk every row from its home entry to the first entry that is empty or
-   carries its salt.
+2. Read the home entry of every row, then walk the rows that met another salt on
+   to the first entry that is empty or carries theirs. The loop over the home
+   entries does not branch on what it reads: a branch that waits for a missing
+   entry and was guessed wrong discards the reads already started for the rows
+   after it. Kersten et al. explain by the same effect why simple probe loops hide
+   the latency of memory better
+   ([PVLDB 11(13), 2018, Section 4.1](https://doi.org/10.14778/3275366.3284966)).
 3. Read that entry again and compare keys there, or insert at an empty entry.
    An earlier row of the chunk may have inserted there since the walk. Rows
    with equal keys walk the same entries, so the first of them inserts the
