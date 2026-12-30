@@ -50,6 +50,10 @@ struct TAsRead {
 // Values per ReadBatch: the levels and raw values of a chunk stay in cache until stored.
 constexpr int64_t ChunkRows = 4096;
 
+// The most the bytes of the strings read so far are multiplied to size the buffer of the whole read:
+// a page of a few long strings says little of the other rows. A batch of 2^18 rows is 64 full chunks.
+constexpr double MaxExtrapolation = 64;
+
 // Big-endian two's complement bytes, sign-extended.
 template <typename TInt, typename TUInt>
 TInt BigEndianUnscaled(const uint8_t* bytes, int32_t length) {
@@ -851,8 +855,8 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadStrings(int64_t rows, arro
         : sizeof(int32_t);
     auto offsets = Allocate((rows + 1) * offsetWidth, pool);
     std::memset(offsets->mutable_data(), 0, offsetWidth);
-    // A byte per row to start; doubled when a chunk does not fit.
-    auto data = AllocateResizable(rows, pool);
+    // Sized by the first chunk with bytes.
+    auto data = AllocateResizable(0, pool);
     int64_t bytes = 0;
     TNulls nulls{.Rows = rows, .MemoryPool = pool};
     std::vector<parquet::ByteArray> values(ChunkRows);
@@ -877,7 +881,12 @@ std::shared_ptr<arrow::Array> TParquetColumnScan::ReadStrings(int64_t rows, arro
                 wide = true;
             }
             if (bytes + chunkBytes > data->capacity()) {
-                if (auto status = data->Reserve(std::max(bytes + chunkBytes, 2 * data->capacity())); !status.ok()) {
+                // Room for all the rows at the length seen so far, as every growth copies the strings
+                // read. An eighth more, so that slightly longer strings do not cost another copy.
+                const double scale = std::min(
+                    static_cast<double>(rows) / static_cast<double>(row + levels), MaxExtrapolation);
+                const auto expected = static_cast<int64_t>(1.125 * scale * static_cast<double>(bytes + chunkBytes));
+                if (auto status = data->Reserve(std::max(expected, 2 * data->capacity())); !status.ok()) {
                     throw std::runtime_error(status.ToString());
                 }
             }
