@@ -175,17 +175,17 @@ private:
     int64_t Rows_ = 0;
 };
 
-// How often the output sink prints the rows it buffered: the console prints them as a block.
-constexpr std::chrono::seconds BlockPeriod{1};
+// How long the output sink buffers rows after the first one: the console takes its column
+// widths from this sample.
+constexpr std::chrono::seconds FirstBlockDelay{1};
 
-// Flushes the output sink every BlockPeriod from its construction if rows came since the last
-// flush, so that an endless answer prints as it goes, also while no row comes. Its own thread
-// flushes, so writes and flushes take its lock.
+// Buffers rows for FirstBlockDelay from the first row and prints them then, also while no
+// row comes. After that every write prints its rows at once, so an endless answer prints as it
+// goes. Its own thread prints the first block, so writes and flushes take its lock.
 class TPacedSink : public NQdb::ISink {
 public:
     explicit TPacedSink(NQdb::ISink& inner)
         : Inner_(inner)
-        , Thread_([this] { Tick(); })
     {}
 
     ~TPacedSink() override {
@@ -194,30 +194,34 @@ public:
             Stopped_ = true;
         }
         Wake_.notify_one();
-        Thread_.join();
+        if (Thread_.joinable()) {
+            Thread_.join();
+        }
     }
 
     void Write(const NQdb::TRowSet& rowSet) override {
         std::lock_guard lock(Mutex_);
         Inner_.Write(rowSet);
-        Buffered_ = Buffered_ || SelectedRows(rowSet) > 0;
+        if (PassThrough_) {
+            Inner_.Flush();
+            std::cout.flush();
+        } else if (!Thread_.joinable() && SelectedRows(rowSet) > 0) {
+            Thread_ = std::thread([this] { WaitFirstBlock(); });
+        }
     }
 
     void Flush() override {
         std::lock_guard lock(Mutex_);
         Inner_.Flush();
-        Buffered_ = false;
     }
 
 private:
-    void Tick() {
+    void WaitFirstBlock() {
         std::unique_lock lock(Mutex_);
-        while (!Wake_.wait_for(lock, BlockPeriod, [this] { return Stopped_; })) {
-            if (Buffered_) {
-                Inner_.Flush();
-                std::cout.flush();
-                Buffered_ = false;
-            }
+        if (!Wake_.wait_for(lock, FirstBlockDelay, [this] { return Stopped_; })) {
+            Inner_.Flush();
+            std::cout.flush();
+            PassThrough_ = true;
         }
     }
 
@@ -225,8 +229,7 @@ private:
     std::mutex Mutex_;
     std::condition_variable Wake_;
     bool Stopped_ = false;
-    bool Buffered_ = false;
-    // Last: it starts once the members above are built.
+    bool PassThrough_ = false;
     std::thread Thread_;
 };
 
