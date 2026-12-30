@@ -86,8 +86,7 @@ void Generate(const TSyntheticSpec& spec, size_t position, uint64_t partition, i
 
 // The rows of a partition due at tick `tick` of a paced scan: row i once the virtual clock, which runs
 // at the spec's speed from the first read, reaches floor(i * 10^6 / Rate).
-int64_t DueRows(const TSyntheticSpec& spec, int64_t tick)
-{
+int64_t DueRows(const TSyntheticSpec& spec, int64_t tick) {
     const double clock = static_cast<double>(tick) * PaceTickMicros * *spec.Speed;
     const int64_t last = (spec.Rows - 1) * 1'000'000 / spec.Rate;
     if (clock >= static_cast<double>(last)) {
@@ -99,8 +98,7 @@ int64_t DueRows(const TSyntheticSpec& spec, int64_t tick)
 }
 
 // The first tick of a paced scan at which row `row` of a partition is due.
-int64_t DueTick(const TSyntheticSpec& spec, int64_t row)
-{
+int64_t DueTick(const TSyntheticSpec& spec, int64_t row) {
     const auto clock = static_cast<double>(row * 1'000'000 / spec.Rate);
     return static_cast<int64_t>(std::ceil(clock / *spec.Speed / PaceTickMicros));
 }
@@ -168,7 +166,7 @@ bool TSyntheticSource::Next(TRowSet& rowSet) {
     // One clock read per batch: the unpaced scan reads none.
     if (Spec_->Speed) {
         if (!Wake_) {
-            throw std::logic_error(Path_ + ": a paced synthetic scan runs only where its task can wait");
+            throw NQumir::TError(Path_ + ": a paced synthetic scan runs only where its task can wait");
         }
         const auto now = std::chrono::steady_clock::now();
         if (!Started_) {

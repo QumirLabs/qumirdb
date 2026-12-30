@@ -102,8 +102,7 @@ struct ISource {
     virtual bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) = 0;
     // For a source fed from outside: after a false Next, whether its rows have not come yet
     // rather than ended. It then calls the wake it was bound once they or their end come, or
-    // with the time they are due. An empty wake, bound once its graph stops, makes it let go
-    // of its feed.
+    // with the time they are due. An empty wake, bound once its graph stops, lets it go.
     virtual bool Waiting() const {
         return false;
     }

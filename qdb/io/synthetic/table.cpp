@@ -32,7 +32,7 @@ const NUtils::TConfigSchema& SpecSchema() {
             .String("start", "1970-01-01T00:00:00Z", "the event time of the first row, a timestamp")
             .Int("rate", 1, "the rows of each partition per virtual second", 1)
             .Int("jitter", 0, "the most the time of a row goes back from the clock, in microseconds")
-            .String("speed", "", std::format("virtual seconds per second of wall clock from the start of a scan, "
+            .String("speed", "", std::format("virtual seconds per second of wall clock from the first read of a scan, "
                 "a number >= {}; without it a scan reads as fast as the query takes its rows", MinSpeed))
             .String("time", "", "the name of the time column, a TIMESTAMP")
             .String("columns", "",
