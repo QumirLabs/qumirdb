@@ -797,24 +797,12 @@ private:
     NNet::TFuture<void> Wait_;
 };
 
-// The EINTR of a SIGINT is no error: the interrupt pipe has the SIGINT. But coroio's kqueue, poll and
-// select backends throw on it (resetius/coroio#226).
-void Step(TLoop& loop) {
-    try {
-        loop.Step();
-    } catch (const std::system_error& e) {
-        if (e.code() != std::errc::interrupted) {
-            throw;
-        }
-    }
-}
-
 // Steps the loop on this thread until `future` is done, or throws TInterrupted on a SIGINT; qdbc's
 // sync layer will replace it.
 template <class T>
 T Await(TLoop& loop, TRemoteInterrupt& interrupt, NNet::TFuture<T> future) {
     while (!future.done() && !interrupt.Waited()) {
-        Step(loop);
+        loop.Step();
     }
     // Also when `future` is done: a stream whose next batch is always ready stops too.
     if (interrupt.Interrupted()) {
@@ -948,7 +936,7 @@ int RunConnected(const std::string& queryFile, const TCliOptions& config, bool e
                 return RunRemote(client, loop, interrupt, in, current);
             } catch (const TInterrupted&) {
                 // Closes the socket of the dropped query now, so qdbd cancels the query at once.
-                Step(loop);
+                loop.Step();
                 std::cerr << "query cancelled\n";
                 return 1;
             }
