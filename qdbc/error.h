@@ -16,9 +16,10 @@ enum class EErrorKind : uint8_t {
     Transport,
     // An answer this client cannot read: another status, bad HTTP, events, CSV, JSON or the schema.
     Protocol,
-    // A pending Next() was destroyed.
+    // Cancel(), or a pending Next() was destroyed.
     Cancelled,
-    // TClientOptions::ConnectTimeout ran out.
+    // TClientOptions::ConnectTimeout, TQueryOptions::Timeout or IdleTimeout ran out; the query was
+    // cancelled.
     Timeout,
     // A part of this API that the version does not implement yet: credentials, s-expressions.
     Unsupported,

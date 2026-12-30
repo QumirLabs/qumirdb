@@ -32,15 +32,18 @@
 #endif
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <expected>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -144,19 +147,24 @@ struct TCliOptions {
     std::optional<std::string> Connect;
 };
 
+int64_t SelectedRows(const NQdb::TRowSet& rowSet) {
+    if (!rowSet.Selection) {
+        return rowSet.RowCount;
+    }
+    int64_t rows = 0;
+    for (int64_t i = 0; i < rowSet.RowCount; ++i) {
+        rows += rowSet.Selection[i] != 0;
+    }
+    return rows;
+}
+
 // Wraps the output sink to count the total number of result rows.
 class TCountingSink : public NQdb::ISink {
 public:
     explicit TCountingSink(NQdb::ISink& inner) : Inner_(inner) {}
 
     void Write(const NQdb::TRowSet& rowSet) override {
-        if (rowSet.Selection) {
-            for (int64_t i = 0; i < rowSet.RowCount; ++i) {
-                Rows_ += rowSet.Selection[i] != 0;
-            }
-        } else {
-            Rows_ += rowSet.RowCount;
-        }
+        Rows_ += SelectedRows(rowSet);
         Inner_.Write(rowSet);
     }
     void Flush() override { Inner_.Flush(); }
@@ -165,6 +173,61 @@ public:
 private:
     NQdb::ISink& Inner_;
     int64_t Rows_ = 0;
+};
+
+// How often the output sink prints the rows it buffered: the console prints them as a block.
+constexpr std::chrono::seconds BlockPeriod{1};
+
+// Flushes the output sink every BlockPeriod from its construction if rows came since the last
+// flush, so that an endless answer prints as it goes, also while no row comes. Its own thread
+// flushes, so writes and flushes take its lock.
+class TPacedSink : public NQdb::ISink {
+public:
+    explicit TPacedSink(NQdb::ISink& inner)
+        : Inner_(inner)
+        , Thread_([this] { Tick(); })
+    {}
+
+    ~TPacedSink() override {
+        {
+            std::lock_guard lock(Mutex_);
+            Stopped_ = true;
+        }
+        Wake_.notify_one();
+        Thread_.join();
+    }
+
+    void Write(const NQdb::TRowSet& rowSet) override {
+        std::lock_guard lock(Mutex_);
+        Inner_.Write(rowSet);
+        Buffered_ = Buffered_ || SelectedRows(rowSet) > 0;
+    }
+
+    void Flush() override {
+        std::lock_guard lock(Mutex_);
+        Inner_.Flush();
+        Buffered_ = false;
+    }
+
+private:
+    void Tick() {
+        std::unique_lock lock(Mutex_);
+        while (!Wake_.wait_for(lock, BlockPeriod, [this] { return Stopped_; })) {
+            if (Buffered_) {
+                Inner_.Flush();
+                std::cout.flush();
+                Buffered_ = false;
+            }
+        }
+    }
+
+    NQdb::ISink& Inner_;
+    std::mutex Mutex_;
+    std::condition_variable Wake_;
+    bool Stopped_ = false;
+    bool Buffered_ = false;
+    // Last: it starts once the members above are built.
+    std::thread Thread_;
 };
 
 // User + system CPU time consumed by the process across all threads.
@@ -266,7 +329,8 @@ int ExecutePlan(
     const auto schema = SchemaFromType(lowered.OutputType);
     const auto sink = MakeSink(schema, config.Format);
 
-    TCountingSink counting(*sink);
+    TPacedSink paced(*sink);
+    TCountingSink counting(paced);
     auto start = std::chrono::steady_clock::now();
     auto cpuStart = ProcessCpuTime();
     // `lowered` outlives the timing: freeing the compiled kernels is not execution.
@@ -626,15 +690,19 @@ int RunRemote(NQdb::NClient::TClient& client, TLoop& loop, std::istream& in, con
     // The sink keeps a reference to the schema of `start`.
     const auto start = std::get<TStart>(std::move(*event));
     const auto sink = MakeSink(*start.Schema, config.Format);
+    TPacedSink paced(*sink);
     while (true) {
         event = Await(loop, query->Next());
         if (!event) {
             return fail(event.error());
         }
+        if (std::holds_alternative<TProgress>(*event)) {
+            continue;
+        }
         if (const auto* batch = std::get_if<TBatch>(&*event)) {
             const auto& rows = batch->RowSet();
             if (start.Executed) {
-                sink->Write(rows);
+                paced.Write(rows);
             } else {
                 // EXPLAIN: the plan text, a row per line of its string column.
                 const auto& plan = rows.Columns[0];
@@ -652,7 +720,7 @@ int RunRemote(NQdb::NClient::TClient& client, TLoop& loop, std::istream& in, con
             return 0;
         }
         const auto& end = std::get<TEnd>(*event);
-        sink->Flush();
+        paced.Flush();
         if (config.Timing) {
             PrintCompileTimes(start.PlanningSeconds, start.KernelBuildSeconds, "JitLLVM", start.JitLLVMSeconds);
         }

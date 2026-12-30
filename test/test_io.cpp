@@ -1098,6 +1098,24 @@ TEST(IOTest, SinkPrintsF32AtFloatPrecision) {
     EXPECT_EQ(console.str().find("0.10000000149"), std::string::npos);
 }
 
+// Each Flush prints the rows written since the last one; the header goes before them the first
+// time and again only when a column has widened, as an endless answer prints.
+TEST(IOTest, ConsoleSinkPrintsTheHeaderAgainWhenAColumnWidens) {
+    using NQumir::NAst::TIntegerType;
+    const std::vector<TColumnSchema> columns{{"v", TestTypes().MakeInteger(TIntegerType::I64)}};
+    const TSchema schema{columns};
+    std::ostringstream console;
+    TConsoleSink sink(schema, console);
+    for (int64_t value : {1, 2, 33, 4}) {
+        TColumn column{.Data = reinterpret_cast<char*>(&value)};
+        const TRowSet rowSet{.ColumnCount = 1, .RowCount = 1, .Columns = &column, .RefCount = 1};
+        sink.Write(rowSet);
+        sink.Flush();
+    }
+    sink.Flush();
+    EXPECT_EQ(console.str(), "v\n-\n1\n2\nv \n--\n33\n 4\n");
+}
+
 // A string whose text is NULL is quoted, so a bare NULL stays SQL NULL (#1382).
 // A NULL string is still an empty field (#711).
 TEST(IOTest, CsvSinkQuotesStringNull) {

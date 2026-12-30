@@ -17,6 +17,9 @@ public:
     TConsoleSink(const TSchema& schema, std::ostream& out);
 
     void Write(const TRowSet& rowSet) override;
+    // Prints the rows written since the last Flush, aligned over every row written so far, so
+    // that an endless answer prints as it goes. The header goes before them the first time and
+    // again when a column has widened since; the widths never shrink.
     void Flush() override;
 
 private:
@@ -26,6 +29,8 @@ private:
     std::ostream& Out_;
     std::vector<std::vector<std::string>> Rows_;
     std::vector<size_t> Widths_;
+    // The widths of the last header printed.
+    std::optional<std::vector<size_t>> HeaderWidths_;
 };
 
 // CSV output with configurable separator.

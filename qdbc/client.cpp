@@ -9,7 +9,9 @@
 
 #include <arpa/inet.h>
 
+#include <algorithm>
 #include <charconv>
+#include <coroutine>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -55,6 +57,8 @@ public:
     virtual ~ISockets() = default;
     virtual NNet::TFuture<std::unique_ptr<IConnection>> Connect(NNet::TAddress address, NNet::TTime deadline) = 0;
     virtual std::unique_ptr<NNet::TResolver> MakeResolver() = 0;
+    // For the timers of the queries.
+    virtual NNet::TPollerBase& Poller() = 0;
 };
 
 template <class TPoller>
@@ -73,6 +77,10 @@ public:
 
     std::unique_ptr<NNet::TResolver> MakeResolver() override {
         return std::make_unique<NNet::TResolver>(Poller_);
+    }
+
+    NNet::TPollerBase& Poller() override {
+        return Poller_;
     }
 
 private:
@@ -117,6 +125,13 @@ std::optional<double> HeaderSeconds(const NNet::TResponseHeaders& headers, std::
     return seconds;
 }
 
+std::string Milliseconds(std::chrono::milliseconds duration) {
+    return std::to_string(duration.count()) + " ms";
+}
+
+// Thrown by a read that Cancel() or a timeout of the query has ended.
+struct TInterrupted {};
+
 std::string_view KindName(EErrorKind kind) {
     switch (kind) {
         case EErrorKind::Server:
@@ -149,17 +164,30 @@ std::string ToString(const TError& error) {
 
 class TQuery::TImpl {
 public:
-    TImpl(std::string endpoint, std::unique_ptr<IConnection> connection, const NNet::TRequest& request)
-        : Endpoint_(std::move(endpoint))
+    TImpl(NNet::TPollerBase& poller, std::string endpoint, std::unique_ptr<IConnection> connection,
+        const NNet::TRequest& request, const TQueryOptions& options, std::optional<NNet::TTime> deadline)
+        : Poller_(poller)
+        , Endpoint_(std::move(endpoint))
         , Connection_(std::move(connection))
         , Head_(Connection_->Do(request))
-    {}
+    {
+        if (deadline) {
+            Expiry_ = Expire(*deadline, *options.Timeout);
+        }
+        if (options.IdleTimeout) {
+            Idle_ = WatchIdle(*options.IdleTimeout);
+        }
+    }
 
     NNet::TFuture<std::expected<TEvent, TError>> Next() {
         TPending pending(*this);
         auto event = co_await Read();
         pending.Finish(event);
         co_return event;
+    }
+
+    void Cancel() {
+        Interrupt(TError{.Kind = EErrorKind::Cancelled, .Message = "the query was cancelled"});
     }
 
     bool Busy = false;
@@ -180,7 +208,9 @@ private:
             Query_.Busy = false;
             if (!Finished_) {
                 Query_.Close();
-                Query_.Abandoned_ = true;
+                if (!Query_.Interrupt_) {
+                    Query_.Interrupt_ = TError{.Kind = EErrorKind::Cancelled, .Message = "a pending Next() was destroyed"};
+                }
             }
         }
 
@@ -194,22 +224,141 @@ private:
         bool Finished_ = false;
     };
 
+    // The wait of a pending Next() for Interrupt(), which resumes it from a timer of the poller, not
+    // inline: Cancel() and the watchdogs never run under the Next() that they end.
+    class TWait {
+    public:
+        explicit TWait(TImpl& query)
+            : Query_(query)
+        {}
+
+        TWait(const TWait&) = delete;
+        TWait& operator=(const TWait&) = delete;
+
+        ~TWait() {
+            if (Query_.Waiter_ == this) {
+                Query_.Waiter_ = nullptr;
+            }
+            if (Timer_) {
+                Query_.Poller_.RemoveTimer(*Timer_, NNet::TTime{});
+            }
+        }
+
+        bool await_ready() const {
+            return Query_.Interrupt_.has_value();
+        }
+
+        void await_suspend(std::coroutine_handle<> handle) {
+            Handle_ = handle;
+            Query_.Waiter_ = this;
+        }
+
+        void await_resume() {
+            Timer_.reset();
+        }
+
+        void Wake() {
+            Query_.Waiter_ = nullptr;
+            Timer_ = Query_.Poller_.AddTimer(NNet::TTime{}, Handle_);
+        }
+
+    private:
+        TImpl& Query_;
+        std::coroutine_handle<> Handle_;
+        std::optional<unsigned> Timer_;
+    };
+
+    // Ends the query with `error`: a pending Next() at the next loop step, which then closes the
+    // connection; without one, the connection closes now and the next Next() gets the error.
+    void Interrupt(TError error) {
+        if (Ended || Interrupt_) {
+            return;
+        }
+        Interrupt_ = std::move(error);
+        if (Waiter_) {
+            Waiter_->Wake();
+        } else if (!Busy) {
+            Close();
+        }
+    }
+
+    // The total timeout, which counts from Query().
+    NNet::TFuture<void> Expire(NNet::TTime deadline, std::chrono::milliseconds timeout) {
+        co_await Poller_.Sleep(deadline);
+        Interrupt(Fail(EErrorKind::Timeout, "the timeout of " + Milliseconds(timeout) + " ran out"));
+    }
+
+    // Ends a Next() whose read waits longer than `idle`. One timer per idle period, not per read:
+    // coroio keeps a removed timer until its deadline.
+    NNet::TFuture<void> WatchIdle(std::chrono::milliseconds idle) {
+        while (Connection_) {
+            const auto now = NNet::TClock::now();
+            if (Busy && ReadStart_ + idle <= now) {
+                Interrupt(Fail(EErrorKind::Timeout, "the idle timeout of " + Milliseconds(idle) + " ran out"));
+                co_return;
+            }
+            co_await Poller_.Sleep((Busy ? ReadStart_ : now) + idle);
+        }
+    }
+
+    // Awaits `read` unless Interrupt() comes first, which throws TInterrupted; the read's own
+    // exception passes on (coroio's Any over TFuture<void> would drop it). A lost read is destroyed,
+    // which leaves the connection unusable.
+    template <class T>
+    NNet::TFuture<T> Race(NNet::TFuture<T> read) {
+        ReadStart_ = NNet::TClock::now();
+        std::optional<T> result;
+        std::vector<NNet::TFuture<bool>> race;
+        race.push_back(Keep(std::move(read), result));
+        if (!race.front().done()) {
+            race.push_back(Interrupted());
+        }
+        bool won = false;
+        try {
+            won = co_await NNet::Any(std::move(race));
+        } catch (...) {
+            if (!Interrupt_) {
+                throw;
+            }
+        }
+        // A read that ends or fails in the same loop step as the interrupt is dropped too.
+        if (!won || Interrupt_) {
+            throw TInterrupted{};
+        }
+        co_return std::move(*result);
+    }
+
+    template <class T>
+    static NNet::TFuture<bool> Keep(NNet::TFuture<T> read, std::optional<T>& result) {
+        result.emplace(co_await read);
+        co_return true;
+    }
+
+    NNet::TFuture<bool> Interrupted() {
+        co_await TWait(*this);
+        co_return false;
+    }
+
     NNet::TFuture<std::expected<TEvent, TError>> Read() {
-        if (Abandoned_) {
-            co_return std::unexpected(TError{.Kind = EErrorKind::Cancelled, .Message = "a pending Next() was destroyed"});
+        if (Interrupt_) {
+            Close();
+            co_return std::unexpected(*Interrupt_);
         }
         try {
             if (Head_) {
                 co_return co_await Start();
             }
             co_return co_await Continue();
+        } catch (const TInterrupted&) {
+            Close();
+            co_return std::unexpected(*Interrupt_);
         } catch (const std::system_error& error) {
             Close();
             co_return std::unexpected(Fail(EErrorKind::Transport, error.what(), error.code()));
         } catch (const std::exception& error) {
             // coroio reports both a connection that closed too early and bad HTTP as std::runtime_error.
             const bool closed = std::string_view(error.what()).starts_with("Connection closed");
-            const bool head = static_cast<bool>(Head_);
+            const bool head = !Response_;
             Close();
             if (!closed) {
                 co_return std::unexpected(Fail(EErrorKind::Protocol, std::string("bad HTTP: ") + error.what()));
@@ -222,8 +371,9 @@ private:
 
     // The headers and the first event: the schema of an executed query.
     NNet::TFuture<std::expected<TEvent, TError>> Start() {
-        Response_.emplace(co_await *Head_);
+        auto head = std::move(*Head_);
         Head_.reset();
+        Response_.emplace(co_await Race(std::move(head)));
         Status_ = Response_->StatusCode();
         if (Status_ != 200) {
             auto body = co_await ReadBody();
@@ -288,6 +438,14 @@ private:
             }
             co_return TEvent(std::move(*batch));
         }
+        if (event && event->Name == "progress") {
+            auto progress = ParseProgress(event->Data);
+            if (!progress) {
+                Close();
+                co_return std::unexpected(Fail(EErrorKind::Protocol, "a progress event: " + progress.error()));
+            }
+            co_return TEvent(*progress);
+        }
         co_return co_await Last(std::move(event));
     }
 
@@ -320,23 +478,24 @@ private:
         try {
             ssize_t size = 0;
             do {
-                size = co_await Response_->ReadBodySome(Buffer_.data(), Buffer_.size());
+                size = co_await Race(Response_->ReadBodySome(Buffer_.data(), Buffer_.size()));
             } while (size > 0);
         } catch (const std::exception&) {
             // The answer is whole once its end event has come.
+        } catch (const TInterrupted&) {
         }
     }
 
-    // The next event of a kind this client reads; others, such as `progress`, pass.
+    // The next event of a kind this client reads; others pass.
     NNet::TFuture<std::optional<TStreamEvent>> ReadEvent() {
         while (true) {
             while (auto event = Events_.Next()) {
                 const auto& name = event->Name;
-                if (name == "schema" || name == "rows" || name == "end" || name == "error") {
+                if (name == "schema" || name == "rows" || name == "progress" || name == "end" || name == "error") {
                     co_return std::move(event);
                 }
             }
-            const ssize_t size = co_await Response_->ReadBodySome(Buffer_.data(), Buffer_.size());
+            const ssize_t size = co_await Race(Response_->ReadBodySome(Buffer_.data(), Buffer_.size()));
             if (size == 0) {
                 co_return std::nullopt;
             }
@@ -347,7 +506,7 @@ private:
     // The text of an answer other than 200.
     NNet::TFuture<std::string> ReadBody() {
         std::string body;
-        while (const ssize_t size = co_await Response_->ReadBodySome(Buffer_.data(), Buffer_.size())) {
+        while (const ssize_t size = co_await Race(Response_->ReadBodySome(Buffer_.data(), Buffer_.size()))) {
             body.append(Buffer_.data(), static_cast<size_t>(size));
         }
         co_return body;
@@ -369,6 +528,7 @@ private:
         Connection_.reset();
     }
 
+    NNet::TPollerBase& Poller_;
     const std::string Endpoint_;
     // Declared first, so that it goes last: the exchange and the response read through it.
     std::unique_ptr<IConnection> Connection_;
@@ -376,12 +536,20 @@ private:
     // The exchange that Query() started, until its headers have come.
     std::optional<NNet::TFuture<NNet::TResponse>> Head_;
     int Status_ = 0;
-    bool Abandoned_ = false;
     std::vector<char> Buffer_ = std::vector<char>(ReadBytes);
     TEventReader Events_;
     std::optional<TBatchReader> Batches_;
     // The first event of an answer without a schema, for the Next() after TStart.
     std::optional<TStreamEvent> Deferred_;
+    // What ended the query other than its answer: Cancel(), a timeout or a destroyed Next().
+    std::optional<TError> Interrupt_;
+    // The wait of the pending Next() for Interrupt().
+    TWait* Waiter_ = nullptr;
+    // The start of the pending read, for the idle timeout.
+    NNet::TTime ReadStart_;
+    // Declared last, so that they go first: they read the members above.
+    std::optional<NNet::TFuture<void>> Expiry_;
+    std::optional<NNet::TFuture<void>> Idle_;
 };
 
 TQuery::TQuery(std::unique_ptr<TImpl> impl)
@@ -393,6 +561,12 @@ TQuery::TQuery(TQuery&& other) noexcept = default;
 TQuery& TQuery::operator=(TQuery&& other) noexcept = default;
 
 TQuery::~TQuery() = default;
+
+void TQuery::Cancel() {
+    if (Impl_) {
+        Impl_->Cancel();
+    }
+}
 
 NNet::TFuture<std::expected<TEvent, TError>> TQuery::Next() {
     if (!Impl_) {
@@ -418,10 +592,18 @@ public:
         }
     }
 
-    NNet::TFuture<std::unique_ptr<IConnection>> Connect(const TEndpoint& endpoint) {
-        const auto deadline = NNet::TClock::now() + Options.ConnectTimeout;
+    // Bounded by ConnectTimeout, and by `limit`, the deadline of the query, if it has one.
+    NNet::TFuture<std::unique_ptr<IConnection>> Connect(const TEndpoint& endpoint, std::optional<NNet::TTime> limit) {
+        auto deadline = NNet::TClock::now() + Options.ConnectTimeout;
+        if (limit) {
+            deadline = std::min(deadline, *limit);
+        }
         auto address = co_await Resolve(endpoint);
         co_return co_await Sockets_->Connect(std::move(address), deadline);
+    }
+
+    NNet::TPollerBase& Poller() {
+        return Sockets_->Poller();
     }
 
     const TClientOptions Options;
@@ -476,19 +658,24 @@ NNet::TFuture<std::expected<TQuery, TError>> TClient::Query(std::string sql, TQu
             .Message = "s-expressions: qdbd parses SQL only; nothing was sent",
         });
     }
+    std::optional<NNet::TTime> deadline;
+    if (options.Timeout) {
+        deadline = NNet::TClock::now() + *options.Timeout;
+    }
     TError error;
     std::string tried;
     for (const auto& endpoint : impl->Options.Endpoints) {
         const auto name = EndpointName(endpoint);
         try {
-            auto connection = co_await impl->Connect(endpoint);
-            co_return TQuery(std::make_unique<TQuery::TImpl>(name, std::move(connection), Request(name, sql, options)));
+            auto connection = co_await impl->Connect(endpoint, deadline);
+            co_return TQuery(std::make_unique<TQuery::TImpl>(impl->Poller(), name, std::move(connection),
+                Request(name, sql, options), options, deadline));
         } catch (const std::system_error& e) {
             const bool timedOut = e.code() == std::errc::timed_out;
             error = TError{
                 .Kind = timedOut ? EErrorKind::Timeout : EErrorKind::Transport,
                 .Message = timedOut
-                    ? "the connect timeout of " + std::to_string(impl->Options.ConnectTimeout.count()) + " ms ran out"
+                    ? "the connect timeout of " + Milliseconds(impl->Options.ConnectTimeout) + " ran out"
                     : e.what(),
                 .Code = e.code(),
                 .Endpoint = name,
@@ -497,6 +684,15 @@ NNet::TFuture<std::expected<TQuery, TError>> TClient::Query(std::string sql, TQu
             error = TError{.Kind = EErrorKind::Transport, .Message = e.what(), .Endpoint = name};
         }
         tried += (tried.empty() ? "" : "; ") + name + ": " + error.Message;
+        // Past the query's deadline no further endpoint is tried, whatever the connect failed with.
+        if (deadline && NNet::TClock::now() >= *deadline) {
+            co_return std::unexpected(TError{
+                .Kind = EErrorKind::Timeout,
+                .Message = "the timeout of " + Milliseconds(*options.Timeout) + " ran out",
+                .Code = error.Code,
+                .Endpoint = name,
+            });
+        }
     }
     error.Message = "no endpoint connects: " + tried;
     co_return std::unexpected(std::move(error));

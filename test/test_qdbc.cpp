@@ -12,6 +12,8 @@
 #include <qdb/plan/types/type_text.h>
 #include <qdb/utils/time_text.h>
 
+#include <qumir/parser/json/lexer.h>
+#include <qumir/parser/json/parser.h>
 #include <qumir/parser/type_factory.h>
 
 #include <coroio/all.hpp>
@@ -28,12 +30,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -41,6 +45,7 @@
 extern char** environ;
 
 using namespace NQdb::NClient;
+namespace NJson = NQumir::NAst::NJson;
 
 namespace {
 
@@ -52,7 +57,7 @@ constexpr unsigned __int128 One128 = 1;
 constexpr __int128 Int128Max = static_cast<__int128>((One128 << 127) - 1);
 
 // The SSE sample of the wiki page "Chunked results" with a schema, a quoted LF, doubled quotes,
-// a bare NULL and the string 'NULL', and a progress event, which this client passes over.
+// a bare NULL and the string 'NULL', and a progress event.
 const std::string Sample =
     "event: schema\n"
     "data: <struct (id i32) (s <named Nullable [string]>) (d <named Nullable [<named DECIMAL [9 2]>]>)>\n"
@@ -80,8 +85,8 @@ const std::string Sample =
 
 // The events of Sample after TStart, as Rest() prints them. The sink writes the NULL string of
 // row 3 as an empty field (#711).
-const std::string SampleRest =
-    "batch:\n1|\"a\nb\"|1.50\n2|\"x,\"\"y\"\"\"|NULL\nbatch:\n3||-0.05\n4|\"NULL\"|NULL\nend:4\n";
+const std::string SampleRest = "batch:\n1|\"a\nb\"|1.50\n2|\"x,\"\"y\"\"\"|NULL\nprogress:1767225860000000\n"
+    "batch:\n3||-0.05\n4|\"NULL\"|NULL\nend:4\n";
 
 // The rows of a batch as the engine's CSV sink writes them, by '|', without the header line.
 std::string BatchText(const TBatch& batch) {
@@ -139,6 +144,11 @@ std::string Decode(const std::vector<std::string_view>& pieces) {
                 EXPECT_TRUE(batch.has_value()) << batch.error();
                 text += "\n" + BatchText(*batch);
                 continue;
+            } else if (event->Name == "progress") {
+                auto progress = ParseProgress(event->Data);
+                EXPECT_TRUE(progress.has_value()) << progress.error();
+                text += std::to_string(progress->WindowBound) + " " + std::to_string(progress->CloseDelay.count()) + " "
+                    + std::to_string(progress->Dropped.Duplicate);
             } else if (event->Name == "end") {
                 auto end = ParseEnd(event->Data);
                 EXPECT_TRUE(end.has_value()) << end.error();
@@ -181,7 +191,8 @@ void RunUntil(TLoop& loop, TDone done) {
     }
 }
 
-// The events after TStart up to TEnd: "batch:" and its rows, then "end:" and the row count.
+// The events after TStart up to TEnd: "batch:" and its rows, "progress:" and the bound, then
+// "end:" and the row count.
 std::string Rest(TLoop& loop, TQuery& query) {
     std::string text;
     while (true) {
@@ -191,6 +202,10 @@ std::string Rest(TLoop& loop, TQuery& query) {
         }
         if (const auto* end = std::get_if<TEnd>(&*event)) {
             return text + "end:" + std::to_string(end->Rows) + "\n";
+        }
+        if (const auto* progress = std::get_if<TProgress>(&*event)) {
+            text += "progress:" + std::to_string(progress->WindowBound) + "\n";
+            continue;
         }
         text += "batch:\n" + BatchText(std::get<TBatch>(*event));
     }
@@ -369,10 +384,11 @@ std::string EndpointName(const TScriptedServer& server) {
     return EndpointName(server.Endpoint());
 }
 
-// A server that writes `reply` for the first request, whatever it is, and then closes.
+// A server that writes `reply` for the first request, whatever it is, and then closes. Without a
+// reply it reads and never answers, as the actor port of qdbd.
 class TRawServer {
 public:
-    TRawServer(TLoop& loop, std::string reply)
+    TRawServer(TLoop& loop, std::optional<std::string> reply)
         : Listener_(loop.Poller(), AF_INET)
         , Reply_(std::move(reply))
     {
@@ -391,19 +407,27 @@ private:
         if (!client) {
             co_return;
         }
-        co_await NNet::TByteReader(*client).ReadUntil("\r\n\r\n");
-        co_await NNet::TByteWriter(*client).Write(Reply_.data(), Reply_.size());
+        if (Reply_) {
+            co_await NNet::TByteReader(*client).ReadUntil("\r\n\r\n");
+            co_await NNet::TByteWriter(*client).Write(Reply_->data(), Reply_->size());
+            shutdown(client->Fd(), SHUT_WR);
+        }
         // Reads up to the client's close, so the unread request body turns into no reset.
-        shutdown(client->Fd(), SHUT_WR);
         char buffer[1024];
         ssize_t size = 0;
         do {
             size = co_await client->ReadSome(buffer, sizeof(buffer));
         } while (size > 0);
+        Closed = true;
     }
 
+public:
+    // The client has closed the connection.
+    bool Closed = false;
+
+private:
     TSocket Listener_;
-    std::string Reply_;
+    std::optional<std::string> Reply_;
 };
 
 } // namespace
@@ -454,7 +478,7 @@ TEST(QdbcEvents, AStreamCutAnywhereDecodesAlike) {
     EXPECT_EQ(whole,
         "schema:3 columns\n"
         "rows:\n1|\"a\nb\"|1.50\n2|\"x,\"\"y\"\"\"|NULL\n"
-        "progress:\n"
+        "progress:1767225860000000 46 46727\n"
         "rows:\n3||-0.05\n4|\"NULL\"|NULL\n"
         "end:4 0.055932 13 181108\n");
     const std::string_view sample = Sample;
@@ -583,6 +607,30 @@ TEST(QdbcEnd, ReadsTheTotals) {
         R"({"rows":tru})"})
     {
         EXPECT_FALSE(ParseEnd(text).has_value()) << text;
+    }
+}
+
+TEST(QdbcProgress, ReadsTheBoundTheDelayAndTheTotals) {
+    const auto progress = ParseProgress(R"({"window_bound":1767225860000000,"close_delay_ms":12.345,"late_rows":13,)"
+        R"("late_window_rows":2,"duplicate_rows":46727})");
+    ASSERT_TRUE(progress.has_value()) << progress.error();
+    EXPECT_EQ(progress->WindowBound, 1767225860000000);
+    EXPECT_EQ(progress->CloseDelay, std::chrono::microseconds(12345));
+    EXPECT_EQ(progress->Dropped.Late, 13u);
+    EXPECT_EQ(progress->Dropped.LateWindow, 2u);
+    EXPECT_EQ(progress->Dropped.Duplicate, 46727u);
+
+    // A bound may be negative: an integer time column before its zero.
+    const auto least = ParseProgress(R"({"window_bound":-5,"close_delay_ms":0})");
+    ASSERT_TRUE(least.has_value()) << least.error();
+    EXPECT_EQ(least->WindowBound, -5);
+    EXPECT_EQ(least->CloseDelay.count(), 0);
+
+    for (const auto text : {"", "{}", "[1]", R"({"window_bound":0})", R"({"window_bound":1.5})",
+        R"({"window_bound":"1"})", R"({"window_bound":1,"close_delay_ms":-1})",
+        R"({"window_bound":1,"close_delay_ms":"0"})", R"({"window_bound":1,"duplicate_rows":-1})"})
+    {
+        EXPECT_FALSE(ParseProgress(text).has_value()) << text;
     }
 }
 
@@ -934,6 +982,8 @@ TEST(QdbcClient, ReportsEachFailure) {
             "start ", EErrorKind::Protocol, 200, "a rows event: the rows do not begin with the column names of the schema"},
         {"bad end", {.Chunks = {schema, "event: end\ndata: {\"rows\":-1}\n\n"}}, "start batch ",
             EErrorKind::Protocol, 200, "the end event: \"rows\" is not a count"},
+        {"bad progress", {.Chunks = {schema, "event: progress\ndata: {\"window_bound\":0}\n\n"}}, "start batch ",
+            EErrorKind::Protocol, 200, "a progress event: \"window_bound\" is not a bound"},
         {"second schema", {.Chunks = {schema, "event: schema\ndata: <struct (x i64)>\n\n"}}, "start batch ",
             EErrorKind::Protocol, 200, "a schema event after the first event"},
         {"bad timing", {.Chunks = {schema}, .PlanningSeconds = "fast"}, "",
@@ -1081,6 +1131,155 @@ TEST(QdbcClient, TakesTheNextEndpointOnlyWhenAConnectFails) {
     }
 }
 
+// An answer that has sent its schema and then nothing more, until the client hangs up.
+const TScript Stalled{.Chunks = {"event: schema\ndata: <struct (x i64)>\n\n"}, .LastChunk = false, .WaitHangUp = true};
+
+// Cancel() closes the connection at once without a pending Next(), else a step later, when the
+// pending Next() has ended; qdbd cancels a query whose client hangs up. After the end it does nothing.
+TEST(QdbcClient, CancelEndsTheQuery) {
+    for (const bool pending : {false, true}) {
+        TLoop loop;
+        TScriptedServer server(loop, Stalled);
+        TClient client(loop.Poller(), {.Endpoints = {server.Endpoint()}});
+        auto query = Await(loop, client.Query("SELECT x"));
+        ASSERT_TRUE(query.has_value()) << ToString(query.error());
+        RunUntil(loop, [&] {
+            return server.Waiting;
+        });
+        std::expected<TEvent, TError> cancelled;
+        if (pending) {
+            ASSERT_TRUE(Await(loop, query->Next()).has_value());
+            auto next = query->Next();
+            query->Cancel();
+            // Not resumed inside Cancel().
+            EXPECT_FALSE(next.done());
+            cancelled = Await(loop, std::move(next));
+        } else {
+            query->Cancel();
+            cancelled = Await(loop, query->Next());
+        }
+        RunUntil(loop, [&] {
+            return server.HungUp;
+        });
+        ASSERT_FALSE(cancelled.has_value()) << pending;
+        EXPECT_EQ(ToString(cancelled.error()), "Cancelled: the query was cancelled");
+        EXPECT_THROW(query->Next(), std::logic_error);
+        query->Cancel();
+    }
+
+    {
+        TLoop loop;
+        TScriptedServer server(loop, {.Chunks = {Sample}});
+        TClient client(loop.Poller(), {.Endpoints = {server.Endpoint()}});
+        auto query = Await(loop, client.Query("SELECT 1"));
+        ASSERT_TRUE(query.has_value()) << ToString(query.error());
+        ASSERT_TRUE(Await(loop, query->Next()).has_value());
+        EXPECT_EQ(Rest(loop, *query), SampleRest);
+        query->Cancel();
+        EXPECT_THROW(query->Next(), std::logic_error);
+    }
+
+    // A read that fails in the loop step of the Cancel() still gives Cancelled: the poll runs the
+    // timer that cancels, and then the read wakes to the peer's close.
+    TLoop loop;
+    const int listener = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in address = LoopbackAddress(0);
+    ASSERT_EQ(bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+    ASSERT_EQ(listen(listener, 1), 0);
+    TClient client(loop.Poller(), {.Endpoints = {Loopback(LocalPort(listener))}});
+    auto query = Await(loop, client.Query("SELECT x"));
+    ASSERT_TRUE(query.has_value()) << ToString(query.error());
+    const int peer = accept(listener, nullptr, nullptr);
+    const std::string schema = "event: schema\ndata: <struct (x i64)>\n\n";
+    std::ostringstream answer;
+    answer << "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+        << std::hex << schema.size() << "\r\n" << schema << "\r\n";
+    ASSERT_EQ(write(peer, answer.str().data(), answer.str().size()), static_cast<ssize_t>(answer.str().size()));
+    ASSERT_TRUE(Await(loop, query->Next()).has_value());
+    auto next = query->Next();
+    shutdown(peer, SHUT_WR);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    auto cancel = [](NNet::TPollerBase& poller, TQuery& query) -> NNet::TFuture<void> {
+        co_await poller.Sleep(NNet::TTime{});
+        query.Cancel();
+    }(loop.Poller(), *query);
+    loop.Step();
+    ASSERT_TRUE(cancel.done());
+    const auto cancelled = Await(loop, std::move(next));
+    ASSERT_FALSE(cancelled.has_value());
+    EXPECT_EQ(ToString(cancelled.error()), "Cancelled: the query was cancelled");
+    close(peer);
+    close(listener);
+}
+
+// Timeout counts from Query() and bounds its connects too; its expiry cancels the query.
+TEST(QdbcClient, ReportsATimeout) {
+    TLoop loop;
+    TScriptedServer server(loop, Stalled);
+    TClient client(loop.Poller(), {.Endpoints = {server.Endpoint()}});
+    const auto begin = std::chrono::steady_clock::now();
+    auto query = Await(loop, client.Query("SELECT x", {.Timeout = std::chrono::milliseconds(200)}));
+    ASSERT_TRUE(query.has_value()) << ToString(query.error());
+    ASSERT_TRUE(Await(loop, query->Next()).has_value());
+    const auto timedOut = Await(loop, query->Next());
+    EXPECT_GE(std::chrono::steady_clock::now() - begin, std::chrono::milliseconds(200));
+    ASSERT_FALSE(timedOut.has_value());
+    EXPECT_EQ(timedOut.error().Kind, EErrorKind::Timeout);
+    EXPECT_EQ(timedOut.error().Status, 200);
+    EXPECT_EQ(timedOut.error().Message, "the timeout of 200 ms ran out");
+    EXPECT_EQ(timedOut.error().Endpoint, EndpointName(server));
+    RunUntil(loop, [&] {
+        return server.HungUp;
+    });
+
+    // The connect to a full listener would take the default ConnectTimeout of 10 s; the next
+    // endpoint is not tried.
+    const TFullListener full;
+    TClient fallback(loop.Poller(), {.Endpoints = {full.Endpoint(), server.Endpoint()}});
+    const auto connectBegin = std::chrono::steady_clock::now();
+    const auto failed = Await(loop, fallback.Query("SELECT 1", {.Timeout = std::chrono::milliseconds(100)}));
+    EXPECT_LT(std::chrono::steady_clock::now() - connectBegin, std::chrono::seconds(5));
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(ToString(failed.error()), "Timeout: the timeout of 100 ms ran out");
+    EXPECT_EQ(failed.error().Endpoint, EndpointName(full.Endpoint()));
+    EXPECT_EQ(server.Requests, 1);
+}
+
+// IdleTimeout bounds each wait of a Next(): a peer that is not HTTP, as the actor port of qdbd,
+// never answers. The clock does not run between the Next() calls.
+TEST(QdbcClient, ReportsAnIdleTimeout) {
+    TLoop loop;
+    const std::chrono::milliseconds idle{100};
+    TRawServer silent(loop, std::nullopt);
+    TClient client(loop.Poller(), {.Endpoints = {silent.Endpoint()}});
+    auto query = Await(loop, client.Query("SELECT 1", {.IdleTimeout = idle}));
+    ASSERT_TRUE(query.has_value()) << ToString(query.error());
+    const auto timedOut = Await(loop, query->Next());
+    ASSERT_FALSE(timedOut.has_value());
+    EXPECT_EQ(timedOut.error().Kind, EErrorKind::Timeout);
+    EXPECT_EQ(timedOut.error().Status, 0);
+    EXPECT_EQ(timedOut.error().Message, "the idle timeout of 100 ms ran out");
+    EXPECT_EQ(timedOut.error().Endpoint, EndpointName(silent.Endpoint()));
+    RunUntil(loop, [&] {
+        return silent.Closed;
+    });
+
+    TScriptedServer server(loop, Stalled);
+    TClient stalled(loop.Poller(), {.Endpoints = {server.Endpoint()}});
+    query = Await(loop, stalled.Query("SELECT x", {.IdleTimeout = idle}));
+    ASSERT_TRUE(query.has_value()) << ToString(query.error());
+    ASSERT_TRUE(Await(loop, query->Next()).has_value());
+    const auto held = std::chrono::steady_clock::now() + 3 * idle;
+    RunUntil(loop, [&] {
+        return std::chrono::steady_clock::now() >= held;
+    });
+    const auto begin = std::chrono::steady_clock::now();
+    const auto later = Await(loop, query->Next());
+    EXPECT_GE(std::chrono::steady_clock::now() - begin, idle);
+    ASSERT_FALSE(later.has_value());
+    EXPECT_EQ(ToString(later.error()), "Timeout 200: the idle timeout of 100 ms ran out");
+}
+
 // A connect that does not complete within ConnectTimeout is a Timeout, and the query takes the next
 // endpoint.
 TEST(QdbcClient, ReportsAConnectTimeout) {
@@ -1114,8 +1313,9 @@ namespace {
 // a log file, which a failed test prints.
 class TQdbd {
 public:
-    TQdbd()
-        : Log_(std::filesystem::temp_directory_path() / ("test_qdbc_qdbd_" + std::to_string(getpid()) + ".log"))
+    explicit TQdbd(std::string data = QDB_TEST_DATA_DIR "/regtest/cases/decimal_parquet/tables")
+        : Data_(std::move(data))
+        , Log_(std::filesystem::temp_directory_path() / ("test_qdbc_qdbd_" + std::to_string(getpid()) + ".log"))
     {
         Start();
     }
@@ -1138,6 +1338,10 @@ public:
         return Http_;
     }
 
+    const TEndpoint& ActorEndpoint() const {
+        return Actor_;
+    }
+
     std::string Log() const {
         std::ifstream in(Log_);
         return std::string(std::istreambuf_iterator<char>(in), {});
@@ -1153,10 +1357,10 @@ public:
 private:
     void Start() {
         Http_ = Loopback(UnusedPort());
-        const std::string actor = "127.0.0.1:" + std::to_string(UnusedPort()) + ":1";
+        Actor_ = Loopback(UnusedPort());
         std::vector<std::string> args{QDB_TEST_QDBD, "--http-host", "127.0.0.1", "--http-port",
-            std::to_string(Http_.Port), "--actor-host", "127.0.0.1", "--node", actor, "--node-id", "1",
-            "--leader-id", "1", "--data", QDB_TEST_DATA_DIR "/regtest/cases/decimal_parquet/tables"};
+            std::to_string(Http_.Port), "--actor-host", "127.0.0.1", "--node", EndpointName(Actor_) + ":1",
+            "--node-id", "1", "--leader-id", "1", "--data", Data_};
         std::vector<char*> argv;
         for (auto& arg : args) {
             argv.push_back(arg.data());
@@ -1182,7 +1386,9 @@ private:
         }
     }
 
+    const std::string Data_;
     TEndpoint Http_;
+    TEndpoint Actor_;
     std::filesystem::path Log_;
     pid_t Pid_ = 0;
 };
@@ -1219,6 +1425,61 @@ bool WaitReady(TLoop& loop, TQdbd& qdbd) {
     }
     return false;
 }
+
+// A JSON file of the regression suites.
+NJson::TJson ReadJson(const std::string& path) {
+    std::ifstream in(path);
+    NJson::TTokenStream tokens(in);
+    auto json = NJson::TParser().Parse(tokens);
+    if (!json) {
+        throw std::runtime_error(path + ": " + json.error().ToString());
+    }
+    return std::move(*json);
+}
+
+NJson::IValue& Member(NJson::IValue& object, const std::string& key) {
+    auto* value = object.As<NJson::TObject>()->Get(key);
+    if (!value) {
+        throw std::runtime_error("no member " + key);
+    }
+    return *value;
+}
+
+// A directory of stream tables, removed with it: `sensors` of the synthetic suite, written as its
+// runner reads the fixture, and `endless`, two partitions of 1000 rows per second of event time.
+class TStreamTables {
+public:
+    TStreamTables()
+        : Dir_(std::filesystem::temp_directory_path() / ("test_qdbc_streams_" + std::to_string(getpid())))
+    {
+        std::filesystem::create_directories(Dir_);
+        auto suite = ReadJson(QDB_TEST_DATA_DIR "/regtest/cases/synthetic/suite.json");
+        std::string sensors = "[synthetic]\n";
+        for (const auto& [key, value] : Member(Member(Member(*suite.Root(), "fixtures"), "sensors"), "synthetic")
+            .As<NJson::TObject>()->Members)
+        {
+            const auto* integer = value->As<NJson::TInteger>();
+            sensors += key + " = " + (integer ? std::to_string(integer->Value) : value->As<NJson::TString>()->Value) + "\n";
+        }
+        std::ofstream(Dir_ / "sensors.synthetic") << sensors;
+        std::ofstream(Dir_ / "endless.synthetic") << "[synthetic]\npartitions = 2\nrows = 1000000000000\nrate = 1000\n"
+            "time = ts\ncolumns = part partition, v i64 0 9\n";
+    }
+
+    TStreamTables(const TStreamTables&) = delete;
+    TStreamTables& operator=(const TStreamTables&) = delete;
+
+    ~TStreamTables() {
+        std::filesystem::remove_all(Dir_);
+    }
+
+    std::string Dir() const {
+        return Dir_.string();
+    }
+
+private:
+    std::filesystem::path Dir_;
+};
 
 } // namespace
 
@@ -1343,6 +1604,124 @@ TEST(QdbcQdbd, AnswersQueries) {
     EXPECT_EQ(start.error().Kind, EErrorKind::Server);
     EXPECT_EQ(start.error().Status, 200);
     EXPECT_NE(start.error().Message.find("carriage return"), std::string::npos) << start.error().Message;
+}
+
+// A HOP query over a stream: its windows equal the golden of the synthetic suite, and each progress
+// event comes after every window below its bound. An endless stream is cancelled after three
+// progress events, and qdbd frees its query.
+TEST(QdbcQdbd, FollowsAndCancelsAStream) {
+    const TStreamTables tables;
+    TQdbd qdbd(tables.Dir());
+    TLoop loop;
+    ASSERT_TRUE(WaitReady(loop, qdbd)) << qdbd.Log();
+    TClient client(loop.Poller(), {.Endpoints = {qdbd.Endpoint()}});
+
+    std::ifstream sqlFile(QDB_TEST_DATA_DIR "/regtest/cases/synthetic/hop_windows.sql");
+    std::string sql(std::istreambuf_iterator<char>(sqlFile), {});
+    auto golden = ReadJson(QDB_TEST_DATA_DIR "/regtest/goldens/synthetic/hop_windows.result.json");
+    std::vector<std::string> expected;
+    for (auto* row : Member(*golden.Root(), "rows").As<NJson::TArray>()->Elements) {
+        std::string line;
+        for (auto* value : row->As<NJson::TArray>()->Elements) {
+            line += (line.empty() ? "" : "|") + value->As<NJson::TString>()->Value;
+        }
+        expected.push_back(line);
+    }
+    // The rows of the windows that start below a bound, in the timestamp text of window_start.
+    const auto below = [](const std::vector<std::string>& rows, int64_t bound) {
+        const auto text = NQdb::FormatTimestamp(bound);
+        return std::ranges::count_if(rows, [&](const std::string& row) {
+            return row.substr(0, row.find('|')) < text;
+        });
+    };
+    auto query = Await(loop, client.Query(sql));
+    ASSERT_TRUE(query.has_value()) << ToString(query.error());
+    ASSERT_TRUE(Await(loop, query->Next()).has_value());
+    std::vector<std::string> rows;
+    int64_t bound = 0;
+    while (true) {
+        auto event = Await(loop, query->Next());
+        ASSERT_TRUE(event.has_value()) << ToString(event.error());
+        if (const auto* batch = std::get_if<TBatch>(&*event)) {
+            std::istringstream lines(BatchText(*batch));
+            for (std::string line; std::getline(lines, line);) {
+                rows.push_back(line);
+            }
+        } else if (const auto* progress = std::get_if<TProgress>(&*event)) {
+            EXPECT_GT(progress->WindowBound, bound);
+            bound = progress->WindowBound;
+            EXPECT_EQ(below(rows, bound), below(expected, bound)) << bound;
+        } else {
+            break;
+        }
+    }
+    std::ranges::sort(rows);
+    std::ranges::sort(expected);
+    EXPECT_EQ(rows, expected);
+
+    const auto cancels = [&] {
+        const auto log = qdbd.Log();
+        size_t count = 0;
+        for (size_t at = log.find("Query: cancelled"); at != std::string::npos; at = log.find("Query: cancelled", at + 1)) {
+            ++count;
+        }
+        return count;
+    };
+    const size_t cancelsBefore = cancels();
+    query = Await(loop, client.Query("SELECT window_start, count(*) AS n "
+        "FROM HOP(endless, ts, INTERVAL '1' SECOND, INTERVAL '1' SECOND) GROUP BY window_start"));
+    ASSERT_TRUE(query.has_value()) << ToString(query.error());
+    ASSERT_TRUE(Await(loop, query->Next()).has_value());
+    // The count of each window start, in microseconds.
+    std::map<int64_t, int64_t> windows;
+    bound = 0;
+    for (int progressCount = 0; progressCount < 3;) {
+        auto event = Await(loop, query->Next());
+        ASSERT_TRUE(event.has_value()) << ToString(event.error());
+        if (const auto* batch = std::get_if<TBatch>(&*event)) {
+            const auto& part = batch->RowSet();
+            for (int64_t row = 0; row < part.RowCount; ++row) {
+                windows[Value<int64_t>(part.Columns[0], row)] += Value<int64_t>(part.Columns[1], row);
+            }
+            continue;
+        }
+        const auto& progress = std::get<TProgress>(*event);
+        ASSERT_GT(progress.WindowBound, bound);
+        bound = progress.WindowBound;
+        ++progressCount;
+        // Each second below the bound has closed with the rows of both partitions.
+        ASSERT_EQ(bound % 1'000'000, 0);
+        for (int64_t start = 0; start < bound; start += 1'000'000) {
+            ASSERT_EQ(windows[start], 2000) << start;
+        }
+    }
+    query->Cancel();
+    const auto cancelled = Await(loop, query->Next());
+    ASSERT_FALSE(cancelled.has_value());
+    EXPECT_EQ(cancelled.error().Kind, EErrorKind::Cancelled);
+    // The loop closes the socket.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    RunUntil(loop, [&] {
+        return cancels() > cancelsBefore || std::chrono::steady_clock::now() >= deadline;
+    });
+    EXPECT_EQ(cancels(), cancelsBefore + 1) << qdbd.Log();
+    query = Await(loop, client.Query("SELECT 1 AS x"));
+    ASSERT_TRUE(query.has_value()) << ToString(query.error());
+    ASSERT_TRUE(Await(loop, query->Next()).has_value());
+    EXPECT_EQ(Rest(loop, *query), "batch:\n1\nend:1\n");
+}
+
+// The actor port of qdbd takes the request and never answers: the idle timeout ends the wait.
+TEST(QdbcQdbd, TimesOutOnTheActorPort) {
+    TQdbd qdbd;
+    TLoop loop;
+    ASSERT_TRUE(WaitReady(loop, qdbd)) << qdbd.Log();
+    TClient client(loop.Poller(), {.Endpoints = {qdbd.ActorEndpoint()}});
+    auto query = Await(loop, client.Query("SELECT 1", {.IdleTimeout = std::chrono::milliseconds(200)}));
+    ASSERT_TRUE(query.has_value()) << ToString(query.error());
+    const auto timedOut = Await(loop, query->Next());
+    ASSERT_FALSE(timedOut.has_value());
+    EXPECT_EQ(ToString(timedOut.error()), "Timeout: the idle timeout of 200 ms ran out");
 }
 
 #endif
