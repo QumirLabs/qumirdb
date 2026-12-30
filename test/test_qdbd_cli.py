@@ -127,11 +127,13 @@ def endless_data(test):
     return data
 
 
-def start_qdb(test, *args):
-    """qdb with pipes; HOME is a new directory, so that the prompt keeps its history there."""
+def start_qdb(test, *args, sigint=signal.SIG_DFL):
+    """qdb with pipes and the SIGINT action `sigint`, whatever the runner's; HOME is a new directory, so
+    that the prompt keeps its history there."""
     home = test.enterContext(tempfile.TemporaryDirectory())
     proc = subprocess.Popen([QDB, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, env={**os.environ, "HOME": home})
+                            stderr=subprocess.PIPE, text=True, env={**os.environ, "HOME": home},
+                            preexec_fn=lambda: signal.signal(signal.SIGINT, sigint))
     test.addCleanup(proc.kill)
     return proc
 
@@ -388,6 +390,20 @@ class TestQdbInterrupt(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, err)
         self.assertIn("scheduler cancelled", err)
         self.assertNotIn("Returned", err)
+
+    def test_an_ignored_sigint_stays_ignored(self):
+        data = self.enterContext(tempfile.TemporaryDirectory())
+        with open(os.path.join(data, "rows.synthetic"), "w") as f:
+            f.write("[synthetic]\nrows = 600000000\nrate = 1000000000\ntime = ts\ncolumns = v i64 0 9\n")
+        path = os.path.join(data, "query.sql")
+        with open(path, "w") as f:
+            f.write("SELECT 1 AS a;\nSELECT v FROM rows WHERE v < 0;\n")
+        proc = start_qdb(self, "--data", data, "-i", path, sigint=signal.SIG_IGN)
+        read_until(proc.stderr, "Returned 1 rows")
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertIn("Returned 0 rows", err)
 
     def test_sigint_at_the_prompt_ends_qdb(self):
         proc = start_qdb(self)

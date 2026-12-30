@@ -317,6 +317,11 @@ public:
         char bytes[64];
         while (read(InterruptPipe[0], bytes, sizeof(bytes)) > 0) {
         }
+        sigaction(SIGINT, nullptr, &Previous_);
+        // An ignored SIGINT stays ignored, as readline leaves it at the prompt.
+        if (Previous_.sa_handler == SIG_IGN) {
+            return;
+        }
         struct sigaction action {};
         action.sa_handler = [](int) {
             WriteInterrupt();
@@ -325,7 +330,7 @@ public:
         // failing with EINTR.
         action.sa_flags = SA_RESTART;
         sigemptyset(&action.sa_mask);
-        sigaction(SIGINT, &action, &Previous_);
+        sigaction(SIGINT, &action, nullptr);
     }
 
     ~TInterruptScope() {
