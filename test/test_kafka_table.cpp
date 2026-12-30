@@ -1227,7 +1227,7 @@ TEST_F(KafkaQuery, TailsALeftJoinOnTheSymmetricTable) {
         "SELECT e.ts, s.name FROM stream e LEFT JOIN (SELECT id, name FROM syms WHERE id < 3) s ON e.kind = s.id", text);
     std::vector<std::string> expected;
     for (const auto& row : Rows) {
-        expected.push_back(row.Kind < 3 ? std::format("{},k{}", row.Ts, row.Kind) : std::format("{},", row.Ts));
+        expected.push_back(row.Kind < 3 ? std::format("{},k{}", row.Ts, row.Kind) : std::format("{},NULL", row.Ts));
     }
     ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
     ASSERT_NO_FATAL_FAILURE(CancelTailing(Node, sent));
