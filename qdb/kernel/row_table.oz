@@ -256,30 +256,44 @@
       (field_assign s Capacity n)
       (return #t)))
 
-  ;; Pointer pass over Hashes[0, count): the entry for every looked-up row,
-  ;; its salt and the offset it was found at. The rows are independent, so the
-  ;; loop overlaps their cache misses.
+  ;; Pointer pass over Hashes[0, count): the entry for every looked-up row, its
+  ;; salt and the offset it was found at. The first loop only loads the home
+  ;; entries: the shorter it is, the more rows fit into the out-of-order window
+  ;; and the more of their misses overlap. The second one tests them without a
+  ;; branch, since it is hard to predict which rows walk on.
   (fun rt_seek_all ((var table <ref RowTable>) (var s <ref RowScratch>) (var count i64))
     (block
+      (var entries = (field table Entries))
       (var hashes = (field s Hashes))
       (var salts = (field s Salts))
       (var offsets = (field s Offsets))
       (var found = (field s Entries))
+      (var work = (field s Work))
       (var shift = (cast (field table Shift) u64))
       (var j = 0)
       (while (< j count)
         (block
           (var h = (call rt_mix (index hashes j)))
-          (var salt = (call rt_salt h))
-          (var off = (: 0 u64))
-          (var e = (call rt_seek table (>> h shift) salt off))
-          (= salts [j] salt)
+          (var off = (>> h shift))
+          (= salts [j] (call rt_salt h))
           (= offsets [j] off)
-          (= found [j] e)
-          (= j (+ j 1))))))
+          (= found [j] (index entries (cast off i64)))
+          (= j (+ j 1))))
+      (var k = 0)
+      (= j 0)
+      (while (< j count)
+        (block
+          (var e = (index found j))
+          (var used = (cast (!= e (: 0 u64)) i64))
+          (var other = (cast (!= (& e (: 0xFFFF u64)) (index salts j)) i64))
+          (= work [k] j)
+          ;; A true comparison is -1.
+          (= k (- k (& used other)))
+          (= j (+ j 1))))
+      (call rt_seek_work table s k)))
 
-  ;; Same for the rows in Work[0, count) whose keys did not match the entry
-  ;; they were at; their Offsets were already advanced past it.
+  ;; Walks the rows in Work[0, count) on from their Offsets: at an entry with
+  ;; another salt, or already past the entry whose key did not match.
   (fun rt_seek_work ((var table <ref RowTable>) (var s <ref RowScratch>) (var count i64))
     (block
       (var salts = (field s Salts))
