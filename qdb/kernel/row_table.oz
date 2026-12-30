@@ -256,12 +256,11 @@
       (field_assign s Capacity n)
       (return #t)))
 
-  ;; Pointer pass over Hashes[0, count): the entry for every looked-up row,
-  ;; its salt and the offset it was found at. The home entries are read in a
-  ;; loop that does not branch on them: a branch that waits for a missing entry
-  ;; and was guessed wrong discards the reads of the rows after it, and with them
-  ;; the overlap of the misses. The rows that have to walk on go to Work, and find
-  ;; their entries cached.
+  ;; Pointer pass over Hashes[0, count): the entry for every looked-up row, its
+  ;; salt and the offset it was found at. The first loop only loads the home
+  ;; entries: the shorter it is, the more rows fit into the out-of-order window
+  ;; and the more of their misses overlap. The second one tests them without a
+  ;; branch, since it is hard to predict which rows walk on.
   (fun rt_seek_all ((var table <ref RowTable>) (var s <ref RowScratch>) (var count i64))
     (block
       (var entries = (field table Entries))
