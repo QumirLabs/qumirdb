@@ -743,14 +743,54 @@ std::optional<std::vector<NQdb::NClient::TEndpoint>> ParseEndpoints(std::string_
 // query's connection, so qdbd cancels the query.
 struct TInterrupted {};
 
-// Done once SIGINT writes to the interrupt pipe.
-NNet::TFuture<void> WaitInterrupt(NNet::TPollerBase& poller) {
-    // The handle closes its descriptor, so it reads through a copy of the pipe's.
-    NNet::TFileHandle readEnd(dup(InterruptPipe[0]), poller);
-    char byte = 0;
-    while (co_await readEnd.ReadSome(&byte, 1) < 0) {
+// The SIGINTs of one --connect run: its scope, and one wait for the interrupt pipe on the loop. A
+// failure of either is an error, never an interrupt.
+class TRemoteInterrupt {
+public:
+    explicit TRemoteInterrupt(NNet::TPollerBase& poller)
+        : ReadEnd_(DupReadEnd(), poller)
+        , Wait_(Wait(ReadEnd_))
+    {}
+
+    // A step of the loop ends the wait on a SIGINT.
+    bool Waited() const {
+        return Wait_.done();
     }
-}
+
+    // Reads the pipe itself when the wait has not ended: a future done at once takes no step.
+    bool Interrupted() {
+        if (Wait_.done()) {
+            Wait_.await_resume();
+            return true;
+        }
+        char byte = 0;
+        const auto size = read(InterruptPipe[0], &byte, 1);
+        if (size < 0 && errno != EAGAIN && errno != EINTR) {
+            throw std::system_error(errno, std::generic_category(), "read of the interrupt pipe");
+        }
+        return size == 1;
+    }
+
+private:
+    // The handle closes its descriptor, so it reads through a copy of the pipe's.
+    static int DupReadEnd() {
+        const int fd = dup(InterruptPipe[0]);
+        if (fd < 0) {
+            throw std::system_error(errno, std::generic_category(), "dup of the interrupt pipe");
+        }
+        return fd;
+    }
+
+    static NNet::TFuture<void> Wait(NNet::TFileHandle& readEnd) {
+        char byte = 0;
+        while (co_await readEnd.ReadSome(&byte, 1) < 0) {
+        }
+    }
+
+    TInterruptScope Scope_;
+    NNet::TFileHandle ReadEnd_;
+    NNet::TFuture<void> Wait_;
+};
 
 // The EINTR of a SIGINT is no error: the interrupt pipe has the SIGINT. But coroio's kqueue, poll and
 // select backends throw on it (resetius/coroio#226).
@@ -767,13 +807,12 @@ void Step(TLoop& loop) {
 // Steps the loop on this thread until `future` is done, or throws TInterrupted on a SIGINT; qdbc's
 // sync layer will replace it.
 template <class T>
-T Await(TLoop& loop, NNet::TFuture<T> future) {
-    const auto interrupt = WaitInterrupt(loop.Poller());
-    while (!future.done() && !interrupt.done()) {
+T Await(TLoop& loop, TRemoteInterrupt& interrupt, NNet::TFuture<T> future) {
+    while (!future.done() && !interrupt.Waited()) {
         Step(loop);
     }
     // Also when `future` is done: a stream whose next batch is always ready stops too.
-    if (interrupt.done()) {
+    if (interrupt.Interrupted()) {
         throw TInterrupted{};
     }
     return future.await_resume();
@@ -792,7 +831,13 @@ bool IsBlank(const std::string& text) {
 }
 
 // Runs the statement of `in` on qdbd and prints its answer as a local run does; 1 on an error.
-int RunRemote(NQdb::NClient::TClient& client, TLoop& loop, std::istream& in, const TCliOptions& config) {
+int RunRemote(
+    NQdb::NClient::TClient& client,
+    TLoop& loop,
+    TRemoteInterrupt& interrupt,
+    std::istream& in,
+    const TCliOptions& config)
+{
     using namespace NQdb::NClient;
     const auto fail = [](const TError& error) {
         std::cerr << ToString(error) << "\n";
@@ -802,11 +847,11 @@ int RunRemote(NQdb::NClient::TClient& client, TLoop& loop, std::istream& in, con
     if (IsBlank(sql)) {
         return 0;
     }
-    auto query = Await(loop, client.Query(std::move(sql)));
+    auto query = Await(loop, interrupt, client.Query(std::move(sql)));
     if (!query) {
         return fail(query.error());
     }
-    auto event = Await(loop, query->Next());
+    auto event = Await(loop, interrupt, query->Next());
     if (!event) {
         return fail(event.error());
     }
@@ -819,7 +864,7 @@ int RunRemote(NQdb::NClient::TClient& client, TLoop& loop, std::istream& in, con
     const auto sink = MakeSink(*start.Schema, config.Format);
     TPacedSink paced(*sink);
     while (true) {
-        event = Await(loop, query->Next());
+        event = Await(loop, interrupt, query->Next());
         if (!event) {
             return fail(event.error());
         }
@@ -893,9 +938,9 @@ int RunConnected(const std::string& queryFile, const TCliOptions& config, bool e
     NQdb::NClient::TClient client(loop.Poller(), {.Endpoints = std::move(*endpoints)});
     try {
         return RunInput(queryFile, config, [&](std::istream& in, const TCliOptions& current) {
-            const TInterruptScope interruptible;
+            TRemoteInterrupt interrupt(loop.Poller());
             try {
-                return RunRemote(client, loop, in, current);
+                return RunRemote(client, loop, interrupt, in, current);
             } catch (const TInterrupted&) {
                 // Closes the socket of the dropped query now, so qdbd cancels the query at once.
                 Step(loop);

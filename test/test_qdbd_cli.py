@@ -2,6 +2,7 @@ import contextlib
 import itertools
 import os
 import re
+import resource
 import select
 import shutil
 import signal
@@ -529,6 +530,25 @@ class TestQdbConnect(unittest.TestCase):
             out, err = proc.communicate("SELECT 6 * 7 AS answer;\n", timeout=60)
             self.assertEqual(proc.returncode, 0, err)
             self.assertIn("42", out)
+
+    def test_a_long_answer_needs_few_descriptors(self):
+        # Each batch that came at once kept a descriptor open, so the result once ended at the limit.
+        data = self.enterContext(tempfile.TemporaryDirectory())
+        with open(os.path.join(data, "big.synthetic"), "w") as f:
+            f.write("[synthetic]\nrows = 20000000\nrate = 1000000000\ntime = ts\ncolumns = v i64 0 9\n")
+        with cluster(1, "--data", data) as (ports, _):
+            for _ in range(20):  # the compute actors may still be joining
+                if query(ports[1], "SELECT 1")[0] != 503:
+                    break
+                time.sleep(0.25)
+            path = os.path.join(data, "query.sql")
+            with open(path, "w") as f:
+                f.write("SELECT v FROM big;")
+            r = subprocess.run([QDB, "--connect", f"127.0.0.1:{ports[1]}", "-i", path, "--format", "csv"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=60,
+                               preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64)))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("Returned 20000000 rows", r.stderr)
 
     def test_refused_endpoint_is_passed_over(self):
         r = self.qdb("SELECT COUNT(*) AS n FROM decimals", "--connect", f"127.0.0.1:{free_port()},{self.endpoint}",
