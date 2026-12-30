@@ -598,7 +598,7 @@ public:
         if (limit) {
             deadline = std::min(deadline, *limit);
         }
-        auto address = co_await Resolve(endpoint);
+        auto address = co_await Resolve(endpoint, deadline);
         co_return co_await Sockets_->Connect(std::move(address), deadline);
     }
 
@@ -609,7 +609,7 @@ public:
     const TClientOptions Options;
 
 private:
-    NNet::TFuture<NNet::TAddress> Resolve(const TEndpoint& endpoint) {
+    NNet::TFuture<NNet::TAddress> Resolve(const TEndpoint& endpoint, NNet::TTime deadline) {
         if (IsIpLiteral(endpoint.Host)) {
             co_return NNet::TAddress(endpoint.Host, endpoint.Port);
         }
@@ -617,7 +617,16 @@ private:
         if (!Resolver_) {
             Resolver_ = Sockets_->MakeResolver();
         }
-        co_return co_await NNet::THostPort(endpoint.Host, endpoint.Port).Resolve(*Resolver_);
+        try {
+            co_return co_await NNet::THostPort(endpoint.Host, endpoint.Port).Resolve(*Resolver_, deadline);
+        } catch (const std::system_error& e) {
+            // Before the deadline this is coroio's resolver giving up by itself after 2 s, not a
+            // client timeout.
+            if (e.code() == std::errc::timed_out && NNet::TClock::now() < deadline) {
+                throw std::runtime_error("no answer to the DNS lookup of " + endpoint.Host);
+            }
+            throw;
+        }
     }
 
     std::unique_ptr<ISockets> Sockets_;

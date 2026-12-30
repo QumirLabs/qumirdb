@@ -37,8 +37,9 @@ struct TClientOptions {
     std::vector<TEndpoint> Endpoints = {TEndpoint{}};
     // Not implemented: qdbd has no authentication yet, so every query fails with Unsupported.
     std::optional<TCredentials> Credentials;
-    // Per endpoint attempt, from the start of name resolution to the TCP connect; its expiry is
-    // EErrorKind::Timeout. It does not cut a resolution short: coroio's resolver ends one in 2 s.
+    // Per endpoint attempt, the DNS lookup and the TCP connect together; its expiry is
+    // EErrorKind::Timeout. coroio's resolver gives up on a lookup by itself after 2 s; that is
+    // EErrorKind::Transport.
     std::chrono::milliseconds ConnectTimeout{10'000};
 };
 
@@ -52,9 +53,8 @@ struct TQueryOptions {
     ELanguage Language = ELanguage::Sql;
     // X-Qdb-Plan-Width: the workers to plan for, 1..4096; the server's setting without it.
     std::optional<size_t> PlanWidth;
-    // From Query() to the end event, connects included; none by default, as a stream has no end.
-    // Its expiry is EErrorKind::Timeout, and the query is cancelled. It does not cut a name
-    // resolution short, as ConnectTimeout does not.
+    // From Query() to the end event, DNS lookups and connects included; none by default, as a
+    // stream has no end. Its expiry is EErrorKind::Timeout, and the query is cancelled.
     std::optional<std::chrono::milliseconds> Timeout;
     // The longest wait of a Next() for the headers or for the next bytes; none by default: qdbd
     // sends nothing while it runs a query up to its first rows, nor while a stream is quiet. Its
