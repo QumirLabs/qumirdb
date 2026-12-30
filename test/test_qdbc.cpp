@@ -393,7 +393,7 @@ public:
     {
         Listener_.Bind(NNet::TAddress("127.0.0.1", 0));
         Listener_.Listen();
-        Serve();
+        Serving_ = Serve();
     }
 
     TEndpoint Endpoint() const {
@@ -401,7 +401,7 @@ public:
     }
 
 private:
-    NNet::TVoidTask Serve() {
+    NNet::TFuture<void> Serve() {
         auto client = co_await Listener_.Accept();
         if (!client) {
             co_return;
@@ -427,6 +427,8 @@ public:
 private:
     TSocket Listener_;
     std::optional<std::string> Reply_;
+    // Last: a frame that still waits goes with the server, before the listener.
+    NNet::TFuture<void> Serving_;
 };
 
 } // namespace
