@@ -3,6 +3,8 @@
 #include <qdbc/batch.h>
 #include <qdbc/error.h>
 
+#include <qdb/io/schema.h>
+
 #include <coroio/corochain.hpp>
 
 #include <chrono>
@@ -56,8 +58,9 @@ struct TQueryOptions {
 struct TStart {
     // "host:port" of the endpoint that serves the query.
     std::string Endpoint;
-    std::vector<TColumnInfo> Columns;
-    // False for an answer without execution (EXPLAIN): one String column "plan", a row per line.
+    // The columns with the server's types; the query and its batches share them.
+    std::shared_ptr<const NQdb::TSchema> Schema;
+    // False for an answer without execution (EXPLAIN): one string column "plan", a row per line.
     bool Executed = true;
     double PlanningSeconds = 0;
     double KernelBuildSeconds = 0;

@@ -1,9 +1,8 @@
-#include "test_types.h"
-
 #include <qdbc/client.h>
 #include <qdbc/csv.h>
 #include <qdbc/events.h>
 
+#include <qdb/io/row_layouts.h>
 #include <qdb/io/rowset.h>
 #include <qdb/io/schema.h>
 #include <qdb/io/text/sink.h>
@@ -12,6 +11,8 @@
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/type_text.h>
 #include <qdb/utils/time_text.h>
+
+#include <qumir/parser/type_factory.h>
 
 #include <coroio/all.hpp>
 #include <coroio/http/httpd.hpp>
@@ -29,6 +30,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -76,38 +78,46 @@ const std::string Sample =
     "\"duplicate_rows\":181108}\n"
     "\n";
 
-// A row per line, values by '|'; a decimal as its unscaled integer.
+// The events of Sample after TStart, as Rest() prints them. The sink writes the NULL string of
+// row 3 as an empty field (#711).
+const std::string SampleRest =
+    "batch:\n1|\"a\nb\"|1.50\n2|\"x,\"\"y\"\"\"|NULL\nbatch:\n3||-0.05\n4|\"NULL\"|NULL\nend:4\n";
+
+// The rows of a batch as the engine's CSV sink writes them, by '|', without the header line.
 std::string BatchText(const TBatch& batch) {
-    std::string text;
-    for (size_t row = 0; row < batch.RowCount(); ++row) {
-        for (size_t c = 0; c < batch.Columns().size(); ++c) {
-            const auto& column = batch.Column(c);
-            if (c > 0) {
-                text += "|";
-            }
-            if (column.IsNull(row)) {
-                text += "<null>";
-                continue;
-            }
-            switch (column.Info().Type.Type) {
-                case EType::Int32:
-                    text += std::to_string(column.Values<int32_t>()[row]);
-                    break;
-                case EType::Int64:
-                case EType::Decimal64:
-                    text += std::to_string(column.Values<int64_t>()[row]);
-                    break;
-                case EType::String:
-                case EType::Unknown:
-                    text += column.String(row);
-                    break;
-                default:
-                    ADD_FAILURE() << "BatchText has no text for column " << column.Info().Name;
-            }
-        }
-        text += "\n";
+    std::ostringstream out;
+    NQdb::TCsvSink sink(batch.Schema(), out, '|');
+    sink.Write(batch.RowSet());
+    // The names as they are, a line end too, a separator between them and a line end after them.
+    size_t header = batch.Schema().Columns.size();
+    for (const auto& column : batch.Schema().Columns) {
+        header += column.Name.size();
     }
-    return text;
+    return out.str().substr(header);
+}
+
+bool IsNull(const NQdb::TColumn& column, size_t row) {
+    return column.Mask && (column.Mask[row / 8] >> (row % 8) & 1) == 0;
+}
+
+template <class T>
+T Value(const NQdb::TColumn& column, size_t row) {
+    T value;
+    std::memcpy(&value, column.Data + row * sizeof(T), sizeof(T));
+    return value;
+}
+
+std::string_view String(const NQdb::TColumn& column, size_t row) {
+    const auto* offsets = static_cast<const int64_t*>(column.Offsets);
+    return std::string_view(column.Data + offsets[row], static_cast<size_t>(offsets[row + 1] - offsets[row]));
+}
+
+std::shared_ptr<const NQdb::TSchema> Schema(std::string_view text) {
+    auto schema = ParseSchema(text);
+    if (!schema) {
+        throw std::logic_error(schema.error());
+    }
+    return *schema;
 }
 
 // The events of a stream fed in `pieces`, decoded as the client decodes them.
@@ -120,10 +130,10 @@ std::string Decode(const std::vector<std::string_view>& pieces) {
         while (auto event = events.Next()) {
             text += event->Name + ":";
             if (event->Name == "schema") {
-                auto columns = ParseSchema(event->Data);
-                EXPECT_TRUE(columns.has_value()) << columns.error();
-                batches = TBatchReader::Csv(*columns);
-                text += std::to_string(columns->size()) + " columns";
+                auto schema = ParseSchema(event->Data);
+                EXPECT_TRUE(schema.has_value()) << schema.error();
+                batches = TBatchReader::Csv(*schema);
+                text += std::to_string((*schema)->Columns.size()) + " columns";
             } else if (event->Name == "rows") {
                 auto batch = batches->Read(event->Data);
                 EXPECT_TRUE(batch.has_value()) << batch.error();
@@ -151,8 +161,8 @@ std::vector<TStreamEvent> Events(std::string_view stream) {
     return events;
 }
 
-std::expected<TBatch, std::string> ReadCsv(std::vector<TColumnInfo> columns, std::string_view text) {
-    auto reader = TBatchReader::Csv(std::move(columns));
+std::expected<TBatch, std::string> ReadCsv(std::string_view schema, std::string_view text) {
+    auto reader = TBatchReader::Csv(Schema(schema));
     return reader.Read(text);
 }
 
@@ -443,9 +453,9 @@ TEST(QdbcEvents, AStreamCutAnywhereDecodesAlike) {
     const std::string whole = Decode({Sample});
     EXPECT_EQ(whole,
         "schema:3 columns\n"
-        "rows:\n1|a\nb|150\n2|x,\"y\"|<null>\n"
+        "rows:\n1|\"a\nb\"|1.50\n2|\"x,\"\"y\"\"\"|NULL\n"
         "progress:\n"
-        "rows:\n3|<null>|-5\n4|NULL|<null>\n"
+        "rows:\n3||-0.05\n4|\"NULL\"|NULL\n"
         "end:4 0.055932 13 181108\n");
     const std::string_view sample = Sample;
     for (size_t cut = 0; cut <= sample.size(); ++cut) {
@@ -489,52 +499,66 @@ TEST(QdbcEvents, FollowsTheEventStreamRules) {
     EXPECT_EQ(events[1].Data, "{}");
 }
 
-TEST(QdbcSchema, MapsTheRowTypeToColumns) {
-    const auto columns = ParseSchema("<struct (id i32) (d9 <named Nullable [<named DECIMAL [9 2]>]>) (s string) "
-        "(ts <named TIMESTAMP [i64]>) (n i64) (|a\"b,c\\\\d\\t| <named Nullable [<named DECIMAL [38 2]>]>) "
+// The engine's types of the server, as it prints them, and the value types the sinks read.
+TEST(QdbcSchema, BuildsTheServersTypes) {
+    using NQdb::EValueKind;
+    const std::vector<std::tuple<std::string, std::string, std::optional<NQdb::TValueType>>> columns{
+        {"id", "i32", NQdb::TValueType{.Kind = EValueKind::Signed, .Width = 4}},
+        {"d9", "<named Nullable [<named DECIMAL [9 2]>]>",
+            NQdb::TValueType{.Kind = EValueKind::Decimal, .Width = 8, .Scale = 2, .Nullable = true}},
+        {"s", "string", NQdb::TValueType{.Kind = EValueKind::String}},
+        {"ts", "<named TIMESTAMP [i64]>", NQdb::TValueType{.Kind = EValueKind::Timestamp, .Width = 8}},
+        {"a\"b,c\\d\t", "<named Nullable [<named DECIMAL [38 2]>]>",
+            NQdb::TValueType{.Kind = EValueKind::Decimal, .Width = 16, .Scale = 2, .Nullable = true}},
+        {"d18", "<named DECIMAL [18 0]>", NQdb::TValueType{.Kind = EValueKind::Decimal, .Width = 8}},
+        {"d19", "<named DECIMAL [19 4]>", NQdb::TValueType{.Kind = EValueKind::Decimal, .Width = 16, .Scale = 4}},
+        {"day", "<named DATE [i32]>", NQdb::TValueType{.Kind = EValueKind::Date, .Width = 4}},
+        {"day64", "<named Nullable [<named DATE [i64]>]>",
+            NQdb::TValueType{.Kind = EValueKind::Date, .Width = 8, .Nullable = true}},
+        {"iv", "<named INTERVAL [i64]>", NQdb::TValueType{.Kind = EValueKind::Interval, .Width = 8}},
+        {"b", "bool", NQdb::TValueType{.Kind = EValueKind::Bool}},
+        {"f", "f32", NQdb::TValueType{.Kind = EValueKind::Float, .Width = 4}},
+        {"g", "f64", NQdb::TValueType{.Kind = EValueKind::Float, .Width = 8}},
+        {"i8", "i8", NQdb::TValueType{.Kind = EValueKind::Signed, .Width = 1}},
+        {"i16", "i16", NQdb::TValueType{.Kind = EValueKind::Signed, .Width = 2}},
+        {"i128", "i128", NQdb::TValueType{.Kind = EValueKind::Signed, .Width = 16}},
+        {"u8", "u8", NQdb::TValueType{.Kind = EValueKind::Unsigned, .Width = 1}},
+        {"u16", "u16", NQdb::TValueType{.Kind = EValueKind::Unsigned, .Width = 2}},
+        {"u32", "u32", NQdb::TValueType{.Kind = EValueKind::Unsigned, .Width = 4}},
+        {"u64", "u64", NQdb::TValueType{.Kind = EValueKind::Unsigned, .Width = 8}},
+        {"u128", "u128", NQdb::TValueType{.Kind = EValueKind::Unsigned, .Width = 16}},
+        {"p", "<ptr i8>", std::nullopt},
+    };
+    const auto schema = Schema("<struct (id i32) (d9 <named Nullable [<named DECIMAL [9 2]>]>) (s string) "
+        "(ts <named TIMESTAMP [i64]>) (|a\"b,c\\\\d\\t| <named Nullable [<named DECIMAL [38 2]>]>) "
         "(d18 <named DECIMAL [18 0]>) (d19 <named DECIMAL [19 4]>) (day <named DATE [i32]>) "
         "(day64 <named Nullable [<named DATE [i64]>]>) (iv <named INTERVAL [i64]>) (b bool) (f f32) (g f64) "
         "(i8 i8) (i16 i16) (i128 i128) (u8 u8) (u16 u16) (u32 u32) (u64 u64) (u128 u128) (p <ptr i8>)>");
-    ASSERT_TRUE(columns.has_value()) << columns.error();
-    const std::vector<std::tuple<std::string, EType, int32_t, bool>> expected{
-        {"id", EType::Int32, 0, false},
-        {"d9", EType::Decimal64, 2, true},
-        {"s", EType::String, 0, false},
-        {"ts", EType::Timestamp, 0, false},
-        {"n", EType::Int64, 0, false},
-        {"a\"b,c\\d\t", EType::Decimal128, 2, true},
-        {"d18", EType::Decimal64, 0, false},
-        {"d19", EType::Decimal128, 4, false},
-        {"day", EType::Date, 0, false},
-        {"day64", EType::Date, 0, true},
-        {"iv", EType::Interval, 0, false},
-        {"b", EType::Bool, 0, false},
-        {"f", EType::Float32, 0, false},
-        {"g", EType::Float64, 0, false},
-        {"i8", EType::Int8, 0, false},
-        {"i16", EType::Int16, 0, false},
-        {"i128", EType::Int128, 0, false},
-        {"u8", EType::UInt8, 0, false},
-        {"u16", EType::UInt16, 0, false},
-        {"u32", EType::UInt32, 0, false},
-        {"u64", EType::UInt64, 0, false},
-        {"u128", EType::UInt128, 0, false},
-        {"p", EType::Unknown, 0, false},
-    };
-    ASSERT_EQ(columns->size(), expected.size());
-    for (size_t i = 0; i < expected.size(); ++i) {
-        const auto& [name, type, scale, nullable] = expected[i];
-        EXPECT_EQ((*columns)[i].Name, name);
-        EXPECT_EQ((*columns)[i].Type.Type, type) << name;
-        EXPECT_EQ((*columns)[i].Type.Scale, scale) << name;
-        EXPECT_EQ((*columns)[i].Type.Nullable, nullable) << name;
+    ASSERT_EQ(schema->Columns.size(), columns.size());
+    for (size_t i = 0; i < columns.size(); ++i) {
+        const auto& [name, type, value] = columns[i];
+        const auto& column = schema->Columns[i];
+        EXPECT_EQ(column.Name, name);
+        EXPECT_EQ(NQdb::PrintTypeText(column.Type), type) << name;
+        const auto read = NQdb::ValueTypeOf(column.Type);
+        ASSERT_EQ(read.has_value(), value.has_value()) << name;
+        if (value) {
+            EXPECT_EQ(read->Kind, value->Kind) << name;
+            EXPECT_EQ(read->Width, value->Width) << name;
+            EXPECT_EQ(read->Scale, value->Scale) << name;
+            EXPECT_EQ(read->Nullable, value->Nullable) << name;
+        }
     }
+    // Complete types, as the engine builds them.
+    EXPECT_EQ(NQdb::SqlTypeName(schema->Columns[1].Type), "DECIMAL(9,2)");
+    EXPECT_EQ(NQdb::DateStorageType(NQdb::UnwrapNullableType(schema->Columns[8].Type))->Width,
+        NQumir::NAst::TIntegerType::I64);
 }
 
 TEST(QdbcSchema, RejectsWhatIsNotARowType) {
     for (const auto text : {"i64", "<struct>", "<struct (a i64)> x", "<struct (a i64)", "", "<struct (|a i64)>",
-        "<struct (a <named DECIMAL [40 2]>)>", "<struct (a <named DECIMAL [9 10]>)>", "<struct (a <named DECIMAL>)>",
-        "<struct (a <named Nullable>)>"})
+        "<struct (a <named DECIMAL [40 2]>)>", "<struct (a <named DECIMAL [9 10]>)>", "<struct (a <named Nullable>)>",
+        "<struct (a <named DATE [i16]>)>", "<struct (a <named TIMESTAMP [i32]>)>"})
     {
         EXPECT_FALSE(ParseSchema(text).has_value()) << text;
     }
@@ -563,8 +587,8 @@ TEST(QdbcEnd, ReadsTheTotals) {
 }
 
 TEST(QdbcCsv, ChecksTheHeaderLineOnce) {
-    const std::vector<TColumnInfo> columns{{.Name = "a,b"}, {.Name = "c\nd"}};
-    auto reader = TBatchReader::Csv(columns);
+    const std::string_view schema = "<struct (|a,b| i64) (|c\\nd| i64)>";
+    auto reader = TBatchReader::Csv(Schema(schema));
     // Names with a comma or a line end compare as text.
     const auto first = reader.Read("a,b,c\nd\n1,2\n");
     ASSERT_TRUE(first.has_value()) << first.error();
@@ -573,56 +597,73 @@ TEST(QdbcCsv, ChecksTheHeaderLineOnce) {
     ASSERT_TRUE(second.has_value()) << second.error();
     EXPECT_EQ(BatchText(*second), "3|4\n");
 
-    EXPECT_FALSE(ReadCsv(columns, "a,b\n1,2\n").has_value());
-    const auto empty = ReadCsv(columns, "a,b,c\nd\n");
+    EXPECT_FALSE(ReadCsv(schema, "a,b\n1,2\n").has_value());
+    const auto empty = ReadCsv(schema, "a,b,c\nd\n");
     ASSERT_TRUE(empty.has_value()) << empty.error();
-    EXPECT_EQ(empty->RowCount(), 0u);
+    EXPECT_EQ(empty->RowSet().RowCount, 0);
 }
 
+// The engine's layout: int64 string offsets from 0, a validity bitmap only where a NULL is, and
+// no data in a column the sinks print as "?".
 TEST(QdbcCsv, ReadsQuotesAndNulls) {
-    const std::vector<TColumnInfo> columns{
-        {.Name = "s", .Type = {.Type = EType::String, .Nullable = true}},
-        {.Name = "n", .Type = {.Type = EType::Int64, .Nullable = true}},
-        {.Name = "u", .Type = {.Type = EType::Unknown}},
-    };
-    const auto batch = ReadCsv(columns, "s,n,u\n\"a,\"\"b\"\"\nc\",1,?\nNULL,NULL,NULL\n\"NULL\",-2,?\n,3,?\n");
+    const auto batch = ReadCsv("<struct (s <named Nullable [string]>) (n <named Nullable [i64]>) (u <ptr i8>) (m i64)>",
+        "s,n,u,m\n\"a,\"\"b\"\"\nc\",1,?,5\nNULL,NULL,NULL,6\n\"NULL\",-2,?,7\n,3,?,8\n");
     ASSERT_TRUE(batch.has_value()) << batch.error();
-    ASSERT_EQ(batch->RowCount(), 4u);
-    const auto& s = batch->Column(0);
-    EXPECT_EQ(s.String(0), "a,\"b\"\nc");
-    EXPECT_TRUE(s.IsNull(1));
-    EXPECT_EQ(s.String(1), "");
-    EXPECT_FALSE(s.IsNull(2));
-    EXPECT_EQ(s.String(2), "NULL");
-    EXPECT_FALSE(s.IsNull(3));
-    EXPECT_EQ(s.String(3), "");
-    const auto& n = batch->Column(1);
-    EXPECT_EQ(n.Values<int64_t>()[0], 1);
-    EXPECT_TRUE(n.IsNull(1));
-    EXPECT_EQ(n.Values<int64_t>()[1], 0);
-    EXPECT_EQ(n.Values<int64_t>()[2], -2);
-    EXPECT_EQ(batch->Column(2).String(0), "?");
-    EXPECT_TRUE(batch->Column(2).IsNull(1));
-    EXPECT_THROW(n.Values<int32_t>(), std::logic_error);
-    EXPECT_THROW(n.String(0), std::logic_error);
-    EXPECT_THROW(batch->Column(3), std::out_of_range);
+    const auto& rows = batch->RowSet();
+    ASSERT_EQ(rows.ColumnCount, 4);
+    ASSERT_EQ(rows.RowCount, 4);
+    EXPECT_EQ(rows.RefCount, 1);
+    EXPECT_EQ(rows.Selection, nullptr);
+    const auto& s = rows.Columns[0];
+    EXPECT_EQ(s.OffsetWidth, sizeof(int64_t));
+    const auto* offsets = static_cast<const int64_t*>(s.Offsets);
+    EXPECT_EQ(std::vector<int64_t>(offsets, offsets + 5), (std::vector<int64_t>{0, 7, 7, 11, 11}));
+    EXPECT_EQ(String(s, 0), "a,\"b\"\nc");
+    EXPECT_TRUE(IsNull(s, 1));
+    EXPECT_EQ(String(s, 2), "NULL");
+    EXPECT_FALSE(IsNull(s, 2));
+    EXPECT_EQ(String(s, 3), "");
+    EXPECT_FALSE(IsNull(s, 3));
+    const auto& n = rows.Columns[1];
+    ASSERT_NE(n.Mask, nullptr);
+    EXPECT_EQ(n.Mask[0], 0b1101);
+    EXPECT_EQ(Value<int64_t>(n, 0), 1);
+    EXPECT_EQ(Value<int64_t>(n, 1), 0);
+    EXPECT_EQ(Value<int64_t>(n, 2), -2);
+    const auto& u = rows.Columns[2];
+    EXPECT_EQ(u.Data, nullptr);
+    EXPECT_TRUE(IsNull(u, 1));
+    EXPECT_EQ(rows.Columns[3].Mask, nullptr);
+    EXPECT_EQ(Value<int64_t>(rows.Columns[3], 3), 8);
+    // The sink writes the NULL string as an empty field (#711).
+    EXPECT_EQ(BatchText(*batch), "\"a,\"\"b\"\"\nc\"|1|?|5\n|NULL|NULL|6\n\"NULL\"|-2|?|7\n|3|?|8\n");
+
+    // Rows 8 and 9 start the second byte of both bitmaps of a nullable bool.
+    const std::string bools = "true\nfalse\ntrue\nfalse\ntrue\nfalse\ntrue\nfalse\nNULL\ntrue\n";
+    const auto many = ReadCsv("<struct (b <named Nullable [bool]>)>", "b\n" + bools);
+    ASSERT_TRUE(many.has_value()) << many.error();
+    const auto& b = many->RowSet().Columns[0];
+    ASSERT_EQ(many->RowSet().RowCount, 10);
+    ASSERT_NE(b.Mask, nullptr);
+    EXPECT_EQ(static_cast<uint8_t>(b.Data[0]), 0b01010101);
+    EXPECT_EQ(static_cast<uint8_t>(b.Data[1]), 0b10);
+    EXPECT_EQ(b.Mask[0], 0xFF);
+    EXPECT_EQ(b.Mask[1], 0b10);
+    EXPECT_EQ(BatchText(*many), bools);
 }
 
 TEST(QdbcCsv, NamesTheRowAndTheColumnOfABadField) {
-    const std::vector<TColumnInfo> columns{
-        {.Name = "a", .Type = {.Type = EType::Int32}},
-        {.Name = "b", .Type = {.Type = EType::Decimal64, .Scale = 2}},
-    };
-    auto reader = TBatchReader::Csv(columns);
-    ASSERT_TRUE(reader.Read("a,b\n1,1.00\n").has_value());
+    auto reader = TBatchReader::Csv(Schema("<struct (a i32) (b <named DECIMAL [9 2]>) (c <ptr i8>)>"));
+    ASSERT_TRUE(reader.Read("a,b,c\n1,1.00,?\n").has_value());
     const std::vector<std::pair<std::string, std::string>> cases{
-        {"2,1.0\n", "row 2, column 'b': cannot read '1.0'"},
-        {"x,1.00\n", "row 2, column 'a': cannot read 'x'"},
-        {"2147483648,1.00\n", "row 2, column 'a': cannot read '2147483648'"},
-        {"1,1.00\n2\n", "row 3, column 'a': the row has fewer fields than columns"},
-        {"1,1.00,3\n", "row 2, column 'b': the row has more fields than columns"},
-        {"1,1.00", "row 2, column 'b': the row has no line end"},
-        {"\"1,1.00\n", "row 2, column 'a': a quoted field does not end"},
+        {"2,1.0,?\n", "row 2, column 'b': cannot read '1.0'"},
+        {"x,1.00,?\n", "row 2, column 'a': cannot read 'x'"},
+        {"2147483648,1.00,?\n", "row 2, column 'a': cannot read '2147483648'"},
+        {"1,1.00,x\n", "row 2, column 'c': cannot read 'x'"},
+        {"1,1.00,?\n2\n", "row 3, column 'a': the row has fewer fields than columns"},
+        {"1,1.00,?,3\n", "row 2, column 'c': the row has more fields than columns"},
+        {"1,1.00,?", "row 2, column 'c': the row has no line end"},
+        {"\"1,1.00,?\n", "row 2, column 'a': a quoted field does not end"},
     };
     for (const auto& [text, error] : cases) {
         auto copy = reader;
@@ -634,17 +675,19 @@ TEST(QdbcCsv, NamesTheRowAndTheColumnOfABadField) {
 
 TEST(QdbcCsv, ReadsAPlanLineByLine) {
     auto reader = TBatchReader::Plan();
-    ASSERT_EQ(reader.Columns().size(), 1u);
-    EXPECT_EQ(reader.Columns()[0].Name, "plan");
+    ASSERT_EQ(reader.Schema()->Columns.size(), 1u);
+    EXPECT_EQ(reader.Schema()->Columns[0].Name, "plan");
+    EXPECT_EQ(NQdb::SqlTypeName(reader.Schema()->Columns[0].Type), "VARCHAR");
     const auto batch = reader.Read("Project a, b\n  Scan t\n\nlast");
     ASSERT_TRUE(batch.has_value()) << batch.error();
     EXPECT_EQ(BatchText(*batch), "Project a, b\n  Scan t\n\nlast\n");
 }
 
-// Every value kind through the server's sink and its schema printer, read back value by value.
+// Every value kind through the server's sink and its schema printer: the batch holds the values
+// at the widths of the server's types, and the sink writes it back as the server wrote it.
 TEST(QdbcCsv, ReadsBackWhatTheSinkWrites) {
     using namespace NQumir::NAst;
-    auto& types = NQdb::TestTypes();
+    TTypeFactory types;
     std::vector<int8_t> i8{INT8_MIN, INT8_MAX, -1, 0};
     std::vector<int16_t> i16{INT16_MIN, INT16_MAX, 7, 0};
     std::vector<int32_t> i32{INT32_MIN, INT32_MAX, -7, 0};
@@ -659,7 +702,7 @@ TEST(QdbcCsv, ReadsBackWhatTheSinkWrites) {
         std::numeric_limits<float>::denorm_min(), -std::numeric_limits<float>::infinity(),
         std::numeric_limits<float>::quiet_NaN(), 0};
     std::vector<double> f64{0.1, std::numeric_limits<double>::max(), -0.0, 0};
-    uint8_t bools = 0b0101;
+    std::vector<uint8_t> bools{0b0101};
     std::vector<int64_t> dec15{-999999999999999, 12345, -5, 0};
     std::vector<int64_t> dec18{999999999999999999, -999999999999999999, 0, 0};
     const __int128 big = Int128Max / 2;
@@ -679,10 +722,8 @@ TEST(QdbcCsv, ReadsBackWhatTheSinkWrites) {
     };
     std::vector<NQdb::TColumn> rows{
         fixed(i8), fixed(i16), fixed(i32), fixed(i64), fixed(i128), fixed(u8), fixed(u16), fixed(u32), fixed(u64),
-        fixed(u128), fixed(f32), fixed(f64),
-        {.Data = reinterpret_cast<char*>(&bools), .Mask = &valid},
-        fixed(dec15), fixed(dec18), fixed(dec38), fixed(dec38s0), fixed(date32), fixed(date64), fixed(timestamps),
-        fixed(intervals),
+        fixed(u128), fixed(f32), fixed(f64), fixed(bools), fixed(dec15), fixed(dec18), fixed(dec38), fixed(dec38s0),
+        fixed(date32), fixed(date64), fixed(timestamps), fixed(intervals),
         {.Data = text, .Mask = nullptr, .Offsets = offsets.data(), .OffsetWidth = 4},
         {},
     };
@@ -729,69 +770,73 @@ TEST(QdbcCsv, ReadsBackWhatTheSinkWrites) {
         .RefCount = 1,
     });
 
-    const auto columns = ParseSchema(NQdb::PrintTypeText(types.MakeStruct(std::move(fields))));
-    ASSERT_TRUE(columns.has_value()) << columns.error();
-    const auto batch = ReadCsv(*columns, csv.str());
+    auto reader = TBatchReader::Csv(Schema(NQdb::PrintTypeText(types.MakeStruct(std::vector(fields)))));
+    const auto batch = reader.Read(csv.str());
     ASSERT_TRUE(batch.has_value()) << batch.error() << "\n" << csv.str();
-    ASSERT_EQ(batch->RowCount(), 4u);
+    std::ostringstream back;
+    NQdb::TCsvSink backSink(batch->Schema(), back);
+    backSink.Write(batch->RowSet());
+    EXPECT_EQ(back.str(), csv.str());
+
+    const auto& read = batch->RowSet();
+    ASSERT_EQ(read.RowCount, 4);
     size_t index = 0;
-    const auto expect = [&](const auto& values, EType type, int32_t scale = 0) {
+    const auto expect = [&](const auto& values) {
         using T = std::decay_t<decltype(values[0])>;
-        const auto& column = batch->Column(index++);
-        const auto& name = column.Info().Name;
-        EXPECT_EQ(column.Info().Type.Type, type) << name;
-        EXPECT_EQ(column.Info().Type.Scale, scale) << name;
-        EXPECT_TRUE(column.Info().Type.Nullable) << name;
-        const auto read = column.template Values<T>();
+        const auto& [name, type] = fields[index];
+        EXPECT_EQ(NQdb::PrintTypeText(batch->Schema().Columns[index].Type), NQdb::PrintTypeText(type)) << name;
+        const auto& column = read.Columns[index++];
+        ASSERT_NE(column.Mask, nullptr) << name;
+        EXPECT_EQ(column.Mask[0], valid) << name;
         for (size_t row = 0; row < 3; ++row) {
-            EXPECT_FALSE(column.IsNull(row)) << name << " " << row;
+            const T value = Value<T>(column, row);
             if constexpr (std::is_floating_point_v<T>) {
-                EXPECT_EQ(std::isnan(read[row]), std::isnan(values[row])) << name << " " << row;
+                EXPECT_EQ(std::isnan(value), std::isnan(values[row])) << name << " " << row;
                 if (!std::isnan(values[row])) {
-                    EXPECT_EQ(read[row], values[row]) << name << " " << row;
-                    EXPECT_EQ(std::signbit(read[row]), std::signbit(values[row])) << name << " " << row;
+                    EXPECT_EQ(value, values[row]) << name << " " << row;
+                    EXPECT_EQ(std::signbit(value), std::signbit(values[row])) << name << " " << row;
                 }
             } else {
-                EXPECT_TRUE(read[row] == values[row]) << name << " " << row;
+                EXPECT_TRUE(value == values[row]) << name << " " << row;
             }
         }
-        EXPECT_TRUE(column.IsNull(3)) << name;
-        EXPECT_TRUE(read[3] == T{}) << name;
+        EXPECT_TRUE(Value<T>(column, 3) == T{}) << name;
     };
-    expect(i8, EType::Int8);
-    expect(i16, EType::Int16);
-    expect(i32, EType::Int32);
-    expect(i64, EType::Int64);
-    expect(i128, EType::Int128);
-    expect(u8, EType::UInt8);
-    expect(u16, EType::UInt16);
-    expect(u32, EType::UInt32);
-    expect(u64, EType::UInt64);
-    expect(u128, EType::UInt128);
-    expect(f32, EType::Float32);
-    expect(f64, EType::Float64);
-    expect(std::vector<uint8_t>{1, 0, 1, 0}, EType::Bool);
-    expect(dec15, EType::Decimal64, 2);
-    expect(dec18, EType::Decimal64);
-    expect(dec38, EType::Decimal128, 6);
-    expect(dec38s0, EType::Decimal128);
-    expect(date32, EType::Date);
-    expect(std::vector<int32_t>{-1, INT32_MAX, 0, 0}, EType::Date);
-    expect(timestamps, EType::Timestamp);
-    expect(intervals, EType::Interval);
-    const auto& strings = batch->Column(index++);
-    EXPECT_EQ(strings.Info().Type.Type, EType::String);
-    EXPECT_FALSE(strings.Info().Type.Nullable);
-    EXPECT_EQ(strings.String(0), "a,b");
-    EXPECT_EQ(strings.String(1), "q\"uote\nline");
-    EXPECT_EQ(strings.String(2), "NULL");
-    EXPECT_FALSE(strings.IsNull(2));
-    EXPECT_EQ(strings.String(3), "");
-    const auto& unknown = batch->Column(index++);
-    EXPECT_EQ(unknown.Info().Type.Type, EType::Unknown);
-    for (size_t row = 0; row < 4; ++row) {
-        EXPECT_EQ(unknown.String(row), "?");
-    }
+    expect(i8);
+    expect(i16);
+    expect(i32);
+    expect(i64);
+    expect(i128);
+    expect(u8);
+    expect(u16);
+    expect(u32);
+    expect(u64);
+    expect(u128);
+    expect(f32);
+    expect(f64);
+    // Bit-packed; the NULL row's bit is 0.
+    const auto& b = read.Columns[index++];
+    EXPECT_EQ(static_cast<uint8_t>(b.Data[0]), bools[0]);
+    EXPECT_EQ(b.Mask[0], valid);
+    expect(dec15);
+    expect(dec18);
+    expect(dec38);
+    expect(dec38s0);
+    expect(date32);
+    expect(date64);
+    expect(timestamps);
+    expect(intervals);
+    const auto& strings = read.Columns[index++];
+    EXPECT_EQ(strings.OffsetWidth, sizeof(int64_t));
+    EXPECT_EQ(String(strings, 0), "a,b");
+    EXPECT_EQ(String(strings, 1), "q\"uote\nline");
+    EXPECT_EQ(String(strings, 2), "NULL");
+    EXPECT_FALSE(IsNull(strings, 2));
+    EXPECT_EQ(strings.Mask, nullptr);
+    EXPECT_EQ(String(strings, 3), "");
+    const auto& unknown = read.Columns[index++];
+    EXPECT_EQ(unknown.Data, nullptr);
+    EXPECT_EQ(unknown.Mask, nullptr);
 }
 
 TEST(QdbcClient, NeedsAnEndpoint) {
@@ -825,13 +870,13 @@ TEST(QdbcClient, ReadsAnAnswer) {
     const auto& info = std::get<TStart>(*start);
     EXPECT_EQ(info.Endpoint, EndpointName(server));
     EXPECT_TRUE(info.Executed);
-    ASSERT_EQ(info.Columns.size(), 3u);
-    EXPECT_EQ(info.Columns[2].Name, "d");
-    EXPECT_EQ(info.Columns[2].Type.Type, EType::Decimal64);
+    ASSERT_EQ(info.Schema->Columns.size(), 3u);
+    EXPECT_EQ(info.Schema->Columns[2].Name, "d");
+    EXPECT_EQ(NQdb::PrintTypeText(info.Schema->Columns[2].Type), "<named Nullable [<named DECIMAL [9 2]>]>");
     EXPECT_DOUBLE_EQ(info.PlanningSeconds, 0.25);
     EXPECT_DOUBLE_EQ(info.KernelBuildSeconds, 0.125);
     EXPECT_DOUBLE_EQ(info.JitLLVMSeconds, 0.5);
-    EXPECT_EQ(Rest(loop, *query), "batch:\n1|a\nb|150\n2|x,\"y\"|<null>\nbatch:\n3|<null>|-5\n4|NULL|<null>\nend:4\n");
+    EXPECT_EQ(Rest(loop, *query), SampleRest);
     EXPECT_THROW(query->Next(), std::logic_error);
     EXPECT_EQ(server.Body, "SELECT 1");
     EXPECT_EQ(server.Headers, "Accept: text/event-stream|Connection: close|Content-Length: 8|Host: "
@@ -849,8 +894,8 @@ TEST(QdbcClient, ReadsAnAnswerWithoutExecution) {
     ASSERT_TRUE(start.has_value()) << ToString(start.error());
     const auto& info = std::get<TStart>(*start);
     EXPECT_FALSE(info.Executed);
-    ASSERT_EQ(info.Columns.size(), 1u);
-    EXPECT_EQ(info.Columns[0].Name, "plan");
+    ASSERT_EQ(info.Schema->Columns.size(), 1u);
+    EXPECT_EQ(info.Schema->Columns[0].Name, "plan");
     EXPECT_EQ(Rest(loop, *query), "batch:\nProject x\n  Scan t\nend:0\n");
 }
 
@@ -978,7 +1023,7 @@ TEST(QdbcClient, AQueryOutlivesItsClient) {
     }
     const auto start = Await(loop, query->Next());
     ASSERT_TRUE(start.has_value()) << ToString(start.error());
-    EXPECT_EQ(Rest(loop, *query), "batch:\n1|a\nb|150\n2|x,\"y\"|<null>\nbatch:\n3|<null>|-5\n4|NULL|<null>\nend:4\n");
+    EXPECT_EQ(Rest(loop, *query), SampleRest);
 }
 
 // A query destroyed before its first Next() hangs up too, so qdbd cancels it.
@@ -1189,22 +1234,22 @@ TEST(QdbcQdbd, AnswersQueries) {
     ASSERT_TRUE(query.has_value()) << ToString(query.error());
     auto start = Await(loop, query->Next());
     ASSERT_TRUE(start.has_value()) << ToString(start.error());
-    std::vector<std::tuple<std::string, EType, int32_t, bool>> columns;
-    for (const auto& column : std::get<TStart>(*start).Columns) {
-        columns.emplace_back(column.Name, column.Type.Type, column.Type.Scale, column.Type.Nullable);
+    std::vector<std::pair<std::string, std::string>> columns;
+    for (const auto& column : std::get<TStart>(*start).Schema->Columns) {
+        columns.emplace_back(column.Name, NQdb::PrintTypeText(column.Type));
     }
-    EXPECT_EQ(columns, (std::vector<std::tuple<std::string, EType, int32_t, bool>>{
-        {"id", EType::Int32, 0, false}, {"d9", EType::Decimal64, 2, true}, {"d38", EType::Decimal128, 6, true},
-        {"s", EType::String, 0, false}}));
+    EXPECT_EQ(columns, (std::vector<std::pair<std::string, std::string>>{{"id", "i32"},
+        {"d9", "<named Nullable [<named DECIMAL [9 2]>]>"}, {"d38", "<named Nullable [<named DECIMAL [38 6]>]>"},
+        {"s", "string"}}));
     auto batch = Await(loop, query->Next());
     ASSERT_TRUE(batch.has_value()) << ToString(batch.error());
-    const auto& rows = std::get<TBatch>(*batch);
-    ASSERT_EQ(rows.RowCount(), 4u);
-    EXPECT_TRUE(rows.Column(1).IsNull(0));
-    EXPECT_EQ(rows.Column(1).Values<int64_t>()[3], -304);
+    const auto& rows = std::get<TBatch>(*batch).RowSet();
+    ASSERT_EQ(rows.RowCount, 4);
+    EXPECT_TRUE(IsNull(rows.Columns[1], 0));
+    EXPECT_EQ(Value<int64_t>(rows.Columns[1], 3), -304);
     const __int128 d38 = static_cast<__int128>(123456789012345678) * 1'000'000'000'000 + 901234567893;
-    EXPECT_TRUE(rows.Column(2).Values<__int128>()[3] == -d38);
-    EXPECT_EQ(rows.Column(3).String(1), "item-1-bbbbbbbbbbbbbbbb");
+    EXPECT_TRUE(Value<__int128>(rows.Columns[2], 3) == -d38);
+    EXPECT_EQ(String(rows.Columns[3], 1), "item-1-bbbbbbbbbbbbbbbb");
     auto end = Await(loop, query->Next());
     ASSERT_TRUE(end.has_value()) << ToString(end.error());
     EXPECT_EQ(std::get<TEnd>(*end).Rows, 4u);
@@ -1215,17 +1260,34 @@ TEST(QdbcQdbd, AnswersQueries) {
     ASSERT_TRUE(Await(loop, query->Next()).has_value());
     batch = Await(loop, query->Next());
     ASSERT_TRUE(batch.has_value()) << ToString(batch.error());
-    const auto& values = std::get<TBatch>(*batch);
-    ASSERT_EQ(values.RowCount(), 1u);
-    EXPECT_EQ(values.Column(0).Values<int32_t>()[0], 20455);
-    EXPECT_EQ(values.Column(1).Values<int64_t>()[0], 1767323045123456);
-    EXPECT_EQ(values.Column(2).Values<int64_t>()[0], NQdb::MicrosPerDay);
-    EXPECT_EQ(values.Column(3).String(0), "a,\"b\"");
-    EXPECT_EQ(values.Column(4).String(0), "NULL");
-    EXPECT_FALSE(values.Column(4).IsNull(0));
-    EXPECT_TRUE(values.Column(5).IsNull(0));
-    EXPECT_EQ(values.Column(6).Values<uint8_t>()[0], 1);
-    EXPECT_EQ(values.Column(7).Values<double>()[0], 2.5);
+    const auto& values = std::get<TBatch>(*batch).RowSet();
+    ASSERT_EQ(values.RowCount, 1);
+    EXPECT_EQ(Value<int32_t>(values.Columns[0], 0), 20455);
+    EXPECT_EQ(Value<int64_t>(values.Columns[1], 0), 1767323045123456);
+    EXPECT_EQ(Value<int64_t>(values.Columns[2], 0), NQdb::MicrosPerDay);
+    EXPECT_EQ(String(values.Columns[3], 0), "a,\"b\"");
+    EXPECT_EQ(String(values.Columns[4], 0), "NULL");
+    EXPECT_FALSE(IsNull(values.Columns[4], 0));
+    EXPECT_TRUE(IsNull(values.Columns[5], 0));
+    EXPECT_EQ(values.Columns[6].Data[0] & 1, 1);
+    EXPECT_EQ(Value<double>(values.Columns[7], 0), 2.5);
+    ASSERT_TRUE(Await(loop, query->Next()).has_value());
+
+    // A DATE aggregate keeps its days in an i64. qdbd writes the NULL string as an empty field (#711).
+    query = Await(loop, client.Query("SELECT MAX(DATE '2026-01-02') AS day, MAX(CASE WHEN id < 0 THEN s END) AS ns "
+        "FROM decimals"));
+    ASSERT_TRUE(query.has_value()) << ToString(query.error());
+    start = Await(loop, query->Next());
+    ASSERT_TRUE(start.has_value()) << ToString(start.error());
+    EXPECT_EQ(NQdb::PrintTypeText(std::get<TStart>(*start).Schema->Columns[0].Type),
+        "<named Nullable [<named DATE [i64]>]>");
+    batch = Await(loop, query->Next());
+    ASSERT_TRUE(batch.has_value()) << ToString(batch.error());
+    const auto& aggregates = std::get<TBatch>(*batch).RowSet();
+    ASSERT_EQ(aggregates.RowCount, 1);
+    EXPECT_EQ(Value<int64_t>(aggregates.Columns[0], 0), 20455);
+    EXPECT_FALSE(IsNull(aggregates.Columns[1], 0));
+    EXPECT_EQ(String(aggregates.Columns[1], 0), "");
     ASSERT_TRUE(Await(loop, query->Next()).has_value());
 
     // 65536 rows come in several batches.
@@ -1242,11 +1304,11 @@ TEST(QdbcQdbd, AnswersQueries) {
             EXPECT_EQ(last->Rows, rowCount);
             break;
         }
-        const auto& part = std::get<TBatch>(*event);
+        const auto& part = std::get<TBatch>(*event).RowSet();
         ++batches;
-        rowCount += part.RowCount();
-        for (const int32_t x : part.Column(0).Values<int32_t>()) {
-            sum += x;
+        rowCount += static_cast<uint64_t>(part.RowCount);
+        for (int64_t row = 0; row < part.RowCount; ++row) {
+            sum += Value<int32_t>(part.Columns[0], static_cast<size_t>(row));
         }
     }
     EXPECT_EQ(rowCount, 65536u);
@@ -1260,7 +1322,7 @@ TEST(QdbcQdbd, AnswersQueries) {
     EXPECT_FALSE(std::get<TStart>(*start).Executed);
     batch = Await(loop, query->Next());
     ASSERT_TRUE(batch.has_value()) << ToString(batch.error());
-    EXPECT_NE(std::get<TBatch>(*batch).Column(0).String(0).find("project"), std::string_view::npos);
+    EXPECT_NE(String(std::get<TBatch>(*batch).RowSet().Columns[0], 0).find("project"), std::string_view::npos);
     end = Await(loop, query->Next());
     ASSERT_TRUE(end.has_value()) << ToString(end.error());
     EXPECT_EQ(std::get<TEnd>(*end).Rows, 0u);

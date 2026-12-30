@@ -3,16 +3,16 @@ find_package(LLVM REQUIRED CONFIG)
 
 pkg_check_modules(GTEST gtest REQUIRED)
 
-macro(ut_executable name source)
+macro(ut_executable name source library)
     add_executable(${name} ${source})
-    target_link_libraries(${name} qumirdb ${GTEST_LIBRARIES})
+    target_link_libraries(${name} ${library} ${GTEST_LIBRARIES})
     target_include_directories(${name} PRIVATE ${GTEST_INCLUDE_DIRS})
     target_link_directories(${name} PRIVATE ${GTEST_LIBRARY_DIRS})
     target_compile_options(${name} PRIVATE -Wno-character-conversion)
 endmacro()
 
 macro(ut name source)
-    ut_executable(${name} ${source})
+    ut_executable(${name} ${source} qumirdb)
     add_test(NAME ${name} COMMAND ${name} ${ARGN} --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/${name}.xml)
 endmacro()
 
@@ -52,9 +52,9 @@ if(QDB_BUILD_DAEMON)
     endif()
 endif()
 if(QDB_BUILD_CLIENT)
-    # qumirdb only for the sink that writes the CSV the client reads.
-    ut(test_qdbc test_qdbc.cpp)
-    target_link_libraries(test_qdbc qdbc)
+    # Without qumirdb: the client and the sinks that write what it reads need qumirdb_data only.
+    ut_executable(test_qdbc test_qdbc.cpp qdbc)
+    add_test(NAME test_qdbc COMMAND test_qdbc --gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_qdbc.xml)
     if(QDB_BUILD_DAEMON)
         add_dependencies(test_qdbc qdbd)
         target_compile_definitions(test_qdbc PRIVATE
@@ -101,7 +101,7 @@ target_link_libraries(regtest_lib PUBLIC qumirdb)
 target_include_directories(regtest_lib PRIVATE ${LLVM_INCLUDE_DIRS})
 target_compile_options(regtest_lib PRIVATE -Wno-character-conversion)
 ut(test_parquet_decode test_parquet_decode.cpp)
-ut_executable(test_reg test_reg.cpp)
+ut_executable(test_reg test_reg.cpp qumirdb)
 target_sources(test_reg PRIVATE test_regtest_lib.cpp)
 target_link_libraries(test_reg regtest_lib)
 # The JIT cache of the regression runs; empty runs test_reg with its own default.

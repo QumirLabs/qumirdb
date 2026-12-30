@@ -21,10 +21,6 @@
 #include <sys/resource.h>
 
 #ifdef QDB_CLIENT
-#include <qdb/plan/types/date.h>
-#include <qdb/plan/types/decimal.h>
-#include <qdb/plan/types/nullable.h>
-
 #include <qdbc/client.h>
 
 #include <coroio/all.hpp>
@@ -554,7 +550,6 @@ int RunInput(const std::string& queryFile, const TCliOptions& config, TRun run) 
 }
 
 #ifdef QDB_CLIENT
-using NQdb::NClient::EType;
 using TLoop = NNet::TLoop<NNet::TDefaultPoller>;
 
 // "host:port[,host:port...]"; the port follows the last ':', so an IPv6 host is [::1] or ::1.
@@ -582,124 +577,6 @@ std::optional<std::vector<NQdb::NClient::TEndpoint>> ParseEndpoints(std::string_
         }
         text.remove_prefix(item.size() + 1);
     }
-}
-
-// The sinks' view of a qdbc column: a qumir type with the column's TValueType, and the reader of
-// its fixed-width values. A DECIMAL keeps its storage width and scale, all that the sinks read.
-struct TSinkColumn {
-    NQumir::NAst::TTypePtr Type = nullptr;
-    const void* (*Values)(const NQdb::NClient::TColumn&) = nullptr;
-};
-
-template <class T>
-const void* ValuesOf(const NQdb::NClient::TColumn& column) {
-    return column.Values<T>().data();
-}
-
-TSinkColumn SinkColumn(NQumir::NAst::TTypeFactory& types, const NQdb::NClient::TColumnType& column) {
-    using namespace NQumir::NAst;
-    switch (column.Type) {
-        case EType::Bool:
-            return {types.Make<TBoolType>()};
-        case EType::Int8:
-            return {types.MakeInteger(TIntegerType::I8), ValuesOf<int8_t>};
-        case EType::Int16:
-            return {types.MakeInteger(TIntegerType::I16), ValuesOf<int16_t>};
-        case EType::Int32:
-            return {types.MakeInteger(TIntegerType::I32), ValuesOf<int32_t>};
-        case EType::Int64:
-            return {types.MakeInteger(TIntegerType::I64), ValuesOf<int64_t>};
-        case EType::Int128:
-            return {types.MakeInteger(TIntegerType::I128), ValuesOf<__int128>};
-        case EType::UInt8:
-            return {types.MakeInteger(TIntegerType::U8), ValuesOf<uint8_t>};
-        case EType::UInt16:
-            return {types.MakeInteger(TIntegerType::U16), ValuesOf<uint16_t>};
-        case EType::UInt32:
-            return {types.MakeInteger(TIntegerType::U32), ValuesOf<uint32_t>};
-        case EType::UInt64:
-            return {types.MakeInteger(TIntegerType::U64), ValuesOf<uint64_t>};
-        case EType::UInt128:
-            return {types.MakeInteger(TIntegerType::U128), ValuesOf<unsigned __int128>};
-        case EType::Float32:
-            return {types.MakeFloat(TFloatType::F32), ValuesOf<float>};
-        case EType::Float64:
-            return {types.MakeFloat(TFloatType::F64), ValuesOf<double>};
-        case EType::Decimal64:
-            return {
-                NQdb::MakeDecimalType(types, {.Precision = NQdb::MaxDecimal64Precision, .Scale = column.Scale}),
-                ValuesOf<int64_t>};
-        case EType::Decimal128:
-            return {
-                NQdb::MakeDecimalType(types, {.Precision = NQdb::MaxDecimalPrecision, .Scale = column.Scale}),
-                ValuesOf<__int128>};
-        case EType::Date:
-            return {NQdb::MakeDateType(types), ValuesOf<int32_t>};
-        case EType::Timestamp:
-            return {NQdb::MakeTimestampType(types), ValuesOf<int64_t>};
-        case EType::Interval:
-            return {NQdb::MakeIntervalType(types), ValuesOf<int64_t>};
-        case EType::String:
-        case EType::Unknown:
-            // An Unknown column holds the server's text, "?".
-            return {types.Make<TStringType>()};
-    }
-    throw std::logic_error("unknown qdbc column type");
-}
-
-// Writes a qdbc batch to a sink: fixed-width values in place; bools, NULLs and strings copied
-// into the engine's layouts (bitmaps, int64 offsets).
-void WriteBatch(const NQdb::NClient::TBatch& batch, std::span<const TSinkColumn> sinkColumns, NQdb::ISink& sink) {
-    const size_t rows = batch.RowCount();
-    const size_t count = batch.Columns().size();
-    std::vector<NQdb::TColumn> columns(count);
-    std::vector<std::vector<uint8_t>> bools(count);
-    std::vector<std::vector<uint8_t>> masks(count);
-    std::vector<std::vector<int64_t>> offsets(count);
-    std::vector<std::string> chars(count);
-    for (size_t c = 0; c < count; ++c) {
-        const auto& column = batch.Column(c);
-        const auto type = column.Info().Type.Type;
-        auto& out = columns[c];
-        if (type == EType::String || type == EType::Unknown) {
-            offsets[c].push_back(0);
-            for (size_t row = 0; row < rows; ++row) {
-                chars[c] += column.String(row);
-                offsets[c].push_back(static_cast<int64_t>(chars[c].size()));
-            }
-            out.Data = chars[c].data();
-            out.Offsets = offsets[c].data();
-            out.OffsetWidth = sizeof(int64_t);
-        } else if (type == EType::Bool) {
-            const auto values = column.Values<uint8_t>();
-            bools[c].assign((rows + 7) / 8, 0);
-            for (size_t row = 0; row < rows; ++row) {
-                bools[c][row / 8] |= static_cast<uint8_t>(values[row] << (row % 8));
-            }
-            out.Data = reinterpret_cast<char*>(bools[c].data());
-        } else {
-            // The sinks only read the values.
-            out.Data = const_cast<char*>(static_cast<const char*>(sinkColumns[c].Values(column)));
-        }
-        if (column.Info().Type.Nullable) {
-            masks[c].assign((rows + 7) / 8, 0);
-            for (size_t row = 0; row < rows; ++row) {
-                masks[c][row / 8] |= static_cast<uint8_t>(!column.IsNull(row) << (row % 8));
-            }
-            out.Mask = masks[c].data();
-        }
-    }
-    NQdb::TRowSet rowSet{
-        .ColumnCount = static_cast<int64_t>(count),
-        .RowCount = static_cast<int64_t>(rows),
-        .Columns = columns.data(),
-        .Selection = nullptr,
-        .Hash = nullptr,
-        .Destroy = nullptr,
-        .Private = nullptr,
-        .RefCount = 1,
-    };
-    sink.Write(rowSet);
 }
 
 // Steps the loop on this thread until `future` is done; qdbc's sync layer will replace it.
@@ -746,32 +623,25 @@ int RunRemote(NQdb::NClient::TClient& client, TLoop& loop, std::istream& in, con
         std::cerr << "the answer of qdbd does not begin with its columns\n";
         return 1;
     }
-    // The sink schema's names view the columns of `start`.
+    // The sink keeps a reference to the schema of `start`.
     const auto start = std::get<TStart>(std::move(*event));
-    NQumir::NAst::TTypeFactory types;
-    NQdb::TSchema schema;
-    std::vector<TSinkColumn> columns;
-    for (const auto& column : start.Columns) {
-        auto sinkColumn = SinkColumn(types, column.Type);
-        if (column.Type.Nullable) {
-            sinkColumn.Type = NQdb::MakeNullableType(types, sinkColumn.Type);
-        }
-        schema.Columns.push_back({.Name = column.Name, .Type = sinkColumn.Type});
-        columns.push_back(sinkColumn);
-    }
-    const auto sink = MakeSink(schema, config.Format);
+    const auto sink = MakeSink(*start.Schema, config.Format);
     while (true) {
         event = Await(loop, query->Next());
         if (!event) {
             return fail(event.error());
         }
         if (const auto* batch = std::get_if<TBatch>(&*event)) {
+            const auto& rows = batch->RowSet();
             if (start.Executed) {
-                WriteBatch(*batch, columns, *sink);
+                sink->Write(rows);
             } else {
-                // EXPLAIN: the plan text, a row per line.
-                for (size_t row = 0; row < batch->RowCount(); ++row) {
-                    std::cout << batch->Column(0).String(row) << "\n";
+                // EXPLAIN: the plan text, a row per line of its string column.
+                const auto& plan = rows.Columns[0];
+                const auto* offsets = static_cast<const int64_t*>(plan.Offsets);
+                for (int64_t row = 0; row < rows.RowCount; ++row) {
+                    const auto size = static_cast<size_t>(offsets[row + 1] - offsets[row]);
+                    std::cout << std::string_view(plan.Data + offsets[row], size) << "\n";
                 }
             }
             // An endless query prints as it goes.

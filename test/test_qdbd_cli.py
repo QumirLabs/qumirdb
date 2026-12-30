@@ -336,6 +336,8 @@ class TestQdbConnect(unittest.TestCase):
         for sql in (
             "SELECT id, d9, d38, s, id % 2 = 0 AS even, DATE '2026-01-02' AS day FROM decimals ORDER BY id LIMIT 4",
             "SELECT id, s FROM decimals WHERE id < 0",
+            # A DATE aggregate is a DATE [i64].
+            "SELECT MAX(DATE '2026-01-02') AS day, MIN(d9) AS d9 FROM decimals",
             "EXPLAIN SELECT id % 7 AS k, SUM(d15) AS total FROM decimals GROUP BY id % 7",
         ):
             for fmt in ("console", "csv"):
