@@ -322,6 +322,7 @@ struct TParquetFileData {
     void LoadRowGroupRanges();
 
     std::string Path;
+    std::shared_ptr<arrow::io::RandomAccessFile> Input;
     std::shared_ptr<parquet::arrow::FileReader> FileReader;
     std::shared_ptr<arrow::Schema> FileSchema;
     std::vector<std::string> FileNames;
@@ -387,7 +388,7 @@ void TParquetFileData::Open()
     if (!infileResult.ok()) {
         throw std::runtime_error(infileResult.status().ToString());
     }
-    auto infile = infileResult.ValueOrDie();
+    Input = infileResult.ValueOrDie();
 
     parquet::ArrowReaderProperties arrowProps;
     arrowProps.set_batch_size(1 << 18);
@@ -400,7 +401,7 @@ void TParquetFileData::Open()
     auto status = builder
         .memory_pool(GetMemoryPool())
         ->properties(arrowProps)
-        ->Open(infile, parquet::ReaderProperties(GetMemoryPool()));
+        ->Open(Input, parquet::ReaderProperties(GetMemoryPool()));
     if (!status.ok()) {
         ThrowOpenFailure(status);
     }
@@ -931,7 +932,7 @@ void TParquetSource::SelectColumns() {
             .Position = position,
             .Codes = strings == TParquetColumnScan::EStrings::Codes,
             .Scan = std::make_unique<TParquetColumnScan>(
-                *File_->FileReader->parquet_reader(), leaf, File_->FileSchema->field(field)->type(),
+                *File_->FileReader->parquet_reader(), File_->Input, leaf, File_->FileSchema->field(field)->type(),
                 rowGroups, GetMemoryPool(), strings, std::move(interned)),
         });
     }

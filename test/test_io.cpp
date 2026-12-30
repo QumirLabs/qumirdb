@@ -176,28 +176,31 @@ TEST(IOTest, ParquetCorruptPageIsAnError) {
     }
     auto table = arrow::Table::FromRecordBatches({arrow::RecordBatch::Make(
         arrow::schema({arrow::field("a", arrow::int64(), false)}), 1000, {ids.Finish().ValueOrDie()})}).ValueOrDie();
-    auto properties = parquet::WriterProperties::Builder()
-        .compression(arrow::Compression::ZSTD)
-        ->disable_dictionary()
-        ->build();
-    {
-        auto outfile = arrow::io::FileOutputStream::Open(path).ValueOrDie();
-        ASSERT_TRUE(parquet::arrow::WriteTable(
-            *table, arrow::default_memory_pool(), outfile, 1000, properties).ok());
-    }
+    // Arrow decompresses ZSTD pages, snappy.oz SNAPPY pages.
+    for (const auto codec : {arrow::Compression::ZSTD, arrow::Compression::SNAPPY}) {
+        auto properties = parquet::WriterProperties::Builder()
+            .compression(codec)
+            ->disable_dictionary()
+            ->build();
+        {
+            auto outfile = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+            ASSERT_TRUE(parquet::arrow::WriteTable(
+                *table, arrow::default_memory_pool(), outfile, 1000, properties).ok());
+        }
 
-    // Overwrite the ZSTD frame header that starts the first data page body; the footer stays intact.
-    {
-        std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
-        file.seekp(24);
-        const std::string garbage(16, '\xFF');
-        file.write(garbage.data(), garbage.size());
-    }
+        // Overwrite the start of the first data page body; the footer stays intact.
+        {
+            std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+            file.seekp(24);
+            const std::string garbage(16, '\xFF');
+            file.write(garbage.data(), garbage.size());
+        }
 
-    NQdb::TParquetFile file(path);
-    auto source = file.MakeSource();
-    TRowSet rowSet = {};
-    EXPECT_THROW(source->Next(rowSet), NQumir::TError);
+        NQdb::TParquetFile file(path);
+        auto source = file.MakeSource();
+        TRowSet rowSet = {};
+        EXPECT_THROW(source->Next(rowSet), NQumir::TError) << codec;
+    }
 }
 
 // A row group whose chunk yields more or fewer values than its rows is refused by the path and
@@ -1477,10 +1480,10 @@ TEST(IOTest, ScanDecimalPagesOfEveryPhysicalType) {
 // offsets, REQUIRED and with NULLs, from dictionary pages that fall back to PLAIN, PLAIN v1 and v2
 // pages, and DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY pages (whose decoder hands out pointers
 // into its own buffer). Values are empty, 1 to 23 bytes long and longer than a page; a row group
-// is all NULL (all empty when REQUIRED). A batch of 2^18 rows crosses row groups and ends inside a
-// page. Halfway through the second batch the strings get longer, so that its buffer has to grow.
-// Read as dictionary codes, the chunks that are not all dictionary-encoded give batch
-// dictionaries of their values.
+// is all NULL (all empty when REQUIRED). The pages are compressed with SNAPPY. A batch of 2^18 rows
+// crosses row groups and ends inside a page. Halfway through the second batch the strings get longer,
+// so that its buffer has to grow. Read as dictionary codes, the chunks that are not all
+// dictionary-encoded give batch dictionaries of their values.
 TEST(IOTest, ScanStringPagesOfEveryLayout) {
     constexpr int64_t rows = 300007;
     const std::vector<int64_t> rowGroupEnds = {120000, 150000, rows};
@@ -1525,6 +1528,7 @@ TEST(IOTest, ScanStringPagesOfEveryLayout) {
                     });
                     parquet::WriterProperties::Builder properties;
                     properties.data_pagesize(1000)->write_batch_size(128)->data_page_version(encoding.Version);
+                    properties.compression(parquet::Compression::SNAPPY);
                     if (encoding.Dictionary) {
                         properties.enable_dictionary()->dictionary_pagesize_limit(2000);
                     } else {
@@ -1861,13 +1865,14 @@ TEST(IOTest, ScanNullRowsAtEveryOffset) {
             ASSERT_TRUE(parquet::arrow::WriteTable(*arrow::Table::Make(arrow::schema(fields), arrays),
                 arrow::default_memory_pool(), output, 9001, properties.build()).ok());
             ASSERT_TRUE(output->Close().ok());
-            auto file = parquet::ParquetFileReader::OpenFile(path);
+            auto input = arrow::io::ReadableFile::Open(path).ValueOrDie();
+            auto file = parquet::ParquetFileReader::Open(input);
             for (size_t column = 0; column < types.size(); ++column) {
                 for (const bool selected : {false, true}) {
                     const std::string label = types[column]->ToString() + (dictionary ? " dictionary" : " plain") +
                         " pages of " + std::to_string(pageRows) + (selected ? " selected" : "");
                     const auto width = static_cast<size_t>(types[column]->byte_width());
-                    TParquetColumnScan scan(*file, static_cast<int>(column), types[column], {0, 1, 2}, arrow::default_memory_pool());
+                    TParquetColumnScan scan(*file, input, static_cast<int>(column), types[column], {0, 1, 2}, arrow::default_memory_pool());
                     int64_t mismatches = 0;
                     int64_t begin = 0;
                     for (size_t read = 0; begin < rows; ++read) {
@@ -1961,8 +1966,7 @@ TEST(IOTest, ScanReadsPastEmptyPages) {
         writer->Close(dictionary, false);
         rowGroup->Finish(output->Tell().ValueOrDie() - 4, 0);
         parquet::WriteFileMetaData(*footer->Finish(), output.get());
-        return parquet::ParquetFileReader::Open(
-            std::make_shared<arrow::io::BufferReader>(output->Finish().ValueOrDie()));
+        return std::make_shared<arrow::io::BufferReader>(output->Finish().ValueOrDie());
     };
     for (const bool v1 : {true, false}) {
         for (const bool dictionary : {true, false}) {
@@ -1971,8 +1975,9 @@ TEST(IOTest, ScanReadsPastEmptyPages) {
                     << (strings == EStrings::Codes ? " as codes" : " as values"));
                 // The strings of a row group of `rows` rows without its first `skipped`, joined.
                 auto read = [&](int64_t rows, int64_t skipped) {
-                    auto file = fileOf(v1, dictionary, rows);
-                    TParquetColumnScan scan(*file, 0, arrow::utf8(), {0}, arrow::default_memory_pool(), strings);
+                    auto input = fileOf(v1, dictionary, rows);
+                    auto file = parquet::ParquetFileReader::Open(input);
+                    TParquetColumnScan scan(*file, input, 0, arrow::utf8(), {0}, arrow::default_memory_pool(), strings);
                     scan.Skip(skipped);
                     const auto [values, entries] = scan.Read(rows - skipped);
                     std::string joined;

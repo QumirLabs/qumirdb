@@ -399,11 +399,13 @@ int64_t DecimalWidth(const parquet::ColumnDescriptor& descr) {
 
 // A FIXED_LEN_BYTE_ARRAY decimal as the native engine reads it: the reference
 // for the decoder is TParquetColumnScan, not a second copy of its conversion.
-void ReadNativeDecimals(parquet::ParquetFileReader& file, int rowGroup, int column, TExpectedChunk& out) {
+void ReadNativeDecimals(
+    const std::string& path, parquet::ParquetFileReader& file, int rowGroup, int column, TExpectedChunk& out)
+{
     const auto* descr = file.metadata()->schema()->Column(column);
     const int64_t rows = file.metadata()->RowGroup(rowGroup)->num_rows();
-    NQdb::TParquetColumnScan scan(file, column, arrow::decimal128(descr->type_precision(), descr->type_scale()),
-        {rowGroup}, arrow::default_memory_pool());
+    NQdb::TParquetColumnScan scan(file, arrow::io::ReadableFile::Open(path).ValueOrDie(), column,
+        arrow::decimal128(descr->type_precision(), descr->type_scale()), {rowGroup}, arrow::default_memory_pool());
     const auto values = scan.Read(rows).Values;
     const int64_t width = DecimalWidth(*descr);
     const uint8_t* data = values->data()->buffers[1]->data();
@@ -415,10 +417,10 @@ void ReadNativeDecimals(parquet::ParquetFileReader& file, int rowGroup, int colu
     }
 }
 
-TExpectedChunk ReadExpected(parquet::ParquetFileReader& file, int rowGroup, int column) {
+TExpectedChunk ReadExpected(const std::string& path, parquet::ParquetFileReader& file, int rowGroup, int column) {
     TExpectedChunk out;
     if (file.metadata()->schema()->Column(column)->physical_type() == parquet::Type::FIXED_LEN_BYTE_ARRAY) {
-        ReadNativeDecimals(file, rowGroup, column, out);
+        ReadNativeDecimals(path, file, rowGroup, column, out);
         return out;
     }
     auto reader = file.RowGroup(rowGroup)->Column(column);
@@ -637,7 +639,7 @@ TFileReport CheckFile(const std::string& path, int64_t batchRows) {
             const bool supported = SupportedType(*descr) && SupportedEncodings(*chunk);
             TExpectedChunk expected;
             if (SupportedType(*descr)) {
-                expected = ReadExpected(*file, rowGroup, c);
+                expected = ReadExpected(path, *file, rowGroup, c);
             } else {
                 expected.Valid.resize(static_cast<size_t>(group->num_rows()));
             }
@@ -1499,7 +1501,7 @@ TEST(ParquetDecodeAllocation, FailuresGiveTheAllocationCode) {
         for (int c = 0; c < metadata->num_columns(); ++c) {
             const auto* descr = metadata->schema()->Column(c);
             const auto chunk = ReadChunk(file.Path, *metadata->RowGroup(0)->ColumnChunk(c));
-            const auto expected = ReadExpected(*file.File, 0, c);
+            const auto expected = ReadExpected(file.Path, *file.File, 0, c);
             for (int64_t failAt = 1; failAt <= 12; ++failAt) {
                 const auto result = DecodeAndCompare(chunk, codecs, file.Codec, *descr, expected, 100, failAt);
                 EXPECT_TRUE(result.Status == 0 || result.Status == ErrorAllocation)
@@ -1610,11 +1612,11 @@ struct TSnappyResult {
     std::string Values;
 };
 
-// Decodes rows INT64 values of a chunk of SNAPPY pages. Snappy touches at most
-// 15 bytes past either end, so an inaccessible page follows the chunk at +16
-// and the page buffer's padding past +16 must keep the heap's fill.
+// Decodes rows INT64 values of a chunk of SNAPPY pages. Snappy touches nothing
+// past either end: an inaccessible page follows the chunk, and the page
+// buffer's padding must keep the heap's fill.
 TSnappyResult DecodeSnappyChunk(const std::string& bytes, int64_t rows) {
-    TGuardedBuffer chunk(bytes.size() + 16);
+    TGuardedBuffer chunk(bytes.size());
     std::memcpy(chunk.Data(), bytes.data(), bytes.size());
     TCodecs codecs;
     TPqColumn column{
@@ -1639,7 +1641,7 @@ TSnappyResult DecodeSnappyChunk(const std::string& bytes, int64_t rows) {
     }
     if (column.PageBuf) {
         const uint8_t* padding = column.PageBuf + column.PageCap;
-        EXPECT_TRUE(std::all_of(padding + 16, padding + Padding,
+        EXPECT_TRUE(std::all_of(padding, padding + Padding,
             [](uint8_t byte) { return byte == TGuardedHeap::Fill; }));
     }
     decoder.Release(&column);

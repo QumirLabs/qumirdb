@@ -2,107 +2,184 @@
   ;; Snappy decompression of one raw block, the format of Parquet's SNAPPY
   ;; pages (not the framing format): a varint of the uncompressed length, then
   ;; elements, each a literal of stream bytes or a copy of earlier output.
-  ;; The stream is untrusted: every read stays within the stream, a copy
-  ;; starts 1 to op bytes back and every write stays within the declared
-  ;; length. Literals and copies from at least 16 bytes back move 16-byte
-  ;; words, so up to 15 bytes past either end are touched: the chunk and the
-  ;; decoder's page buffers have 64 padding bytes.
+  ;; The stream is untrusted: a copy starts 1 to op bytes back, and nothing
+  ;; outside the two buffers is read or written, so neither needs padding.
 
-  ;; Copies length (at most 64) bytes from offset >= 16 bytes back. Each word
-  ;; reads only bytes written before it, so overlapping copies repeat their
-  ;; pattern. Both ends come from one pointer: pointer parameters are noalias.
-  (fun pq_snappy_match ((var out <ptr u8>) (var at i64) (var offset i64) (var length i64))
+  (fun pq_load64 ((var base <ptr u8>) (var offset i64)) -> u64 (attrs inline)
+    (block
+      (var word = (cast (+ (cast base i64) offset) <ptr <vec u8 8>>))
+      (return (bitcast (index word 0) u64))))
+
+  (fun pq_at ((var base <ptr u8>) (var offset i64)) -> <ptr u8> (attrs inline)
+    (block
+      (return (cast (+ (cast base i64) offset) <ptr u8>))))
+
+  (fun pq_move8 ((var to i64) (var from i64)) (attrs inline)
+    (block
+      (var target = (cast to <ptr <vec u8 8>>))
+      (var source = (cast from <ptr <vec u8 8>>))
+      (= target [0] (index source 0))))
+
+  (fun pq_move16 ((var to i64) (var from i64)) (attrs inline)
+    (block
+      (var target = (cast to <ptr <vec u8 16>>))
+      (var source = (cast from <ptr <vec u8 16>>))
+      (= target [0] (index source 0))))
+
+  ;; Copies exactly size bytes from the address `from` to `to`: bytes from less
+  ;; than 16 bytes back, which may repeat, one by one.
+  (fun pq_snappy_copy ((var to i64) (var from i64) (var size i64)) (attrs inline)
+    (block
+      (var at = 0)
+      (if (&& (>= size 16) (|| (< to from) (>= (- to from) 16)))
+        (block
+          (while (< at (- size 16))
+            (block
+              (call pq_move16 (+ to at) (+ from at))
+              (= at (+ at 16))))
+          (call pq_move16 (+ to (- size 16)) (+ from (- size 16))))
+        (block
+          (var target = (cast to <ptr u8>))
+          (var source = (cast from <ptr u8>))
+          (while (< at size)
+            (block
+              (= target [at] (index source at))
+              (= at (+ at 1))))))))
+
+  ;; Decodes one element away from the ends: it reads up to 65 bytes of the
+  ;; stream and writes up to 72 of the output. The kind and the length of an
+  ;; element are hard to predict, so one that is neither long nor repeats itself
+  ;; is decoded without a branch on them. Returns false, having done nothing,
+  ;; for the rest: literals over 60 bytes, 4-byte offsets and corrupt copies.
+  (fun pq_snappy_common ((var src <ptr u8>) (var in <ref i64>) (var dst <ptr u8>) (var out <ref i64>)) -> bool
        (attrs inline)
     (block
-      (var to = (cast (call pq_at out at) <ptr <vec u8 16>>))
-      (var from = (cast (call pq_at out (- at offset)) <ptr <vec u8 16>>))
-      (= to [0] (index from 0))
-      (if (> length 16)
+      (var ip = (+ in 0))
+      (var op = (+ out 0))
+      (var tag = (cast (index src ip) i64))
+      (var kind = (& tag 3))
+      (var is_literal = (== kind 0))
+      (var is_short = (== kind 1))
+      (var length = (if is_short (+ (& (>> tag 2) 7) 4) (+ (>> tag 2) 1)))
+      ;; the offset: the `kind` bytes after the tag, and three bits of a short copy's tag
+      (var next = (cast (call pq_load64 src (+ ip 1)) i64))
+      (var offset = (+ (& next (- (<< 1 (* kind 8)) 1)) (if is_short (& (<< tag 3) 0x700) 0)))
+      (var limit = (if is_literal 60 offset))
+      (var to = (+ (cast dst i64) op))
+      (if (|| (== kind 3) (|| (< limit length) (> offset op)))
         (block
-          (= to [1] (index from 1))
-          (if (> length 32)
+          (if (|| (|| (== kind 3) is_literal) (|| (== offset 0) (> offset op))) (block (return #f)))
+          ;; The copy repeats its last `offset` bytes. Each step doubles them until a word holds no
+          ;; byte that it writes itself.
+          (var left = length)
+          (while (< offset 8)
             (block
-              (= to [2] (index from 2))
-              (if (> length 48) (block (= to [3] (index from 3))))))))))
+              (call pq_move8 to (- to offset))
+              (= to (+ to offset))
+              (= left (- left offset))
+              (= offset (* offset 2))))
+          (while (> left 0)
+            (block
+              (call pq_move8 to (- to offset))
+              (= to (+ to 8))
+              (= left (- left 8)))))
+        (block
+          (var from = (if is_literal (+ (+ (cast src i64) ip) 1) (- to offset)))
+          (var target = (cast to <ptr <vec u8 32>>))
+          (var source = (cast from <ptr <vec u8 32>>))
+          (= target [0] (index source 0))
+          (if (> length 32) (block (= target [1] (index source 1))))))
+      (= in (+ (+ ip 1) (if is_literal length kind)))
+      (= out (+ op length))
+      (return #t)))
+
+  ;; The uncompressed length of a block, a varint of at most five bytes, or -1.
+  ;; `begin` gets the position after it.
+  (fun pq_snappy_length ((var src <ptr u8>) (var src_size i64) (var begin <ref i64>)) -> i64
+    (block
+      (var length = 0)
+      (var ip = 0)
+      (while (&& (< ip src_size) (< ip 5))
+        (block
+          (var byte = (cast (index src ip) i64))
+          (= length (| length (<< (& byte 0x7F) (* ip 7))))
+          (= ip (+ ip 1))
+          (if (< byte 128)
+            (block
+              (= begin ip)
+              (return length)))))
+      (return -1)))
 
   ;; Decompresses src_size bytes of src into exactly dst_size bytes of dst.
   ;; Returns dst_size, or -1 for a corrupt stream or another length.
   (fun pq_snappy ((var src <ptr u8>) (var src_size i64) (var dst <ptr u8>) (var dst_size i64)) -> i64
     (block
-      ;; the uncompressed length: a varint of at most five bytes
       (var ip = 0)
-      (var declared = 0)
-      (var shift = 0)
-      (var more = #t)
-      (while more
-        (block
-          (if (|| (>= ip src_size) (> shift 28)) (block (return -1)))
-          (var b = (cast (index src ip) i64))
-          (= declared (| declared (<< (& b 127) shift)))
-          (= ip (+ ip 1))
-          (= shift (+ shift 7))
-          (= more (>= b 128))))
-      (if (!= declared dst_size) (block (return -1)))
+      (if (!= (call pq_snappy_length src src_size ip) dst_size) (block (return -1)))
       (var op = 0)
+      ;; the last positions where pq_snappy_common stays within both buffers
+      (var ip_far = (- src_size 65))
+      (var op_far = (- dst_size 72))
       (while (< ip src_size)
         (block
+          (if (&& (<= ip ip_far) (<= op op_far))
+            (block
+              (if (call pq_snappy_common src ip dst op) (block continue))))
+          ;; any element, exactly
           (var tag = (cast (index src ip) i64))
-          ;; the up to four bytes after the tag; ip < src_size keeps the
-          ;; load within the padding
-          (var next = (call pq_load64 src (+ ip 1)))
           (= ip (+ ip 1))
-          (var length = (+ (>> tag 2) 1))
           (var kind = (& tag 3))
+          (var length = (+ (>> tag 2) 1))
+          ;; A literal over 60 bytes has its length less one in the 1 to 4 bytes after the tag, a copy
+          ;; has its offset there. Read from the last byte: LLVM would vectorize a loop from the first.
+          (var bytes = (if (== kind 0) (if (> length 60) (- length 60) 0) (if (== kind 3) 4 kind)))
+          (if (> bytes (- src_size ip)) (block (return -1)))
+          (var value = 0)
+          (var i = bytes)
+          (while (> i 0)
+            (block
+              (= i (- i 1))
+              (= value (| (<< value 8) (cast (index src (+ ip i)) i64)))))
+          (= ip (+ ip bytes))
+          (var from = 0)
           (if (== kind 0)
             (block
-              ;; a literal; lengths above 60 follow the tag in 1 to 4 bytes
-              (if (> length 60)
+              (if (> bytes 0) (block (= length (+ value 1))))
+              (if (> length (- src_size ip)) (block (return -1)))
+              (= from (+ (cast src i64) ip))
+              (= ip (+ ip length)))
+            (block
+              ;; a one-byte offset has 3 more bits in the tag, next to a length of 4 to 11
+              (if (== kind 1)
                 (block
-                  (var bytes = (- length 60))
-                  (if (< (- src_size ip) bytes) (block (return -1)))
-                  (= length (+ (cast (& next (- (<< (: 1 u64) (cast (* bytes 8) u64)) (: 1 u64))) i64) 1))
-                  (= ip (+ ip bytes))))
-              (if (|| (> length (- src_size ip)) (> length (- dst_size op))) (block (return -1)))
-              ;; one word for a short literal, without the loop of
-              ;; pq_copy_bytes; pq_snappy_match is unrolled to avoid one too
-              (if (<= length 16)
-                (block
-                  (var to = (cast (call pq_at dst op) <ptr <vec u8 16>>))
-                  (var from = (cast (call pq_at src ip) <ptr <vec u8 16>>))
-                  (= to [0] (index from 0)))
-                (block (call pq_copy_bytes (call pq_at dst op) (call pq_at src ip) length)))
-              (= ip (+ ip length))
-              (= op (+ op length))
-              continue))
-          ;; copies: 1 byte of offset with 3 more bits and the length 4..11
-          ;; in the tag, or 2 or 4 bytes of offset and the length 1..64
-          (var offset = 0)
-          (if (== kind 1)
-            (block
-              (if (>= ip src_size) (block (return -1)))
-              (= length (+ (& (>> tag 2) 7) 4))
-              (= offset (| (<< (>> tag 5) 8) (cast (& next (: 255 u64)) i64)))
-              (= ip (+ ip 1))))
-          (if (== kind 2)
-            (block
-              (if (< (- src_size ip) 2) (block (return -1)))
-              (= offset (cast (& next (: 65535 u64)) i64))
-              (= ip (+ ip 2))))
-          (if (== kind 3)
-            (block
-              (if (< (- src_size ip) 4) (block (return -1)))
-              (= offset (cast (& next (: 4294967295 u64)) i64))
-              (= ip (+ ip 4))))
-          (if (|| (|| (== offset 0) (> offset op)) (> length (- dst_size op))) (block (return -1)))
-          (if (>= offset 16)
-            (block (call pq_snappy_match dst op offset length))
-            (block
-              (var at = op)
-              (var end = (+ op length))
-              (while (< at end)
-                (block
-                  (= dst [at] (index dst (- at offset)))
-                  (= at (+ at 1))))))
+                  (= length (+ (& (>> tag 2) 7) 4))
+                  (= value (| value (<< (>> tag 5) 8)))))
+              (if (|| (== value 0) (> value op)) (block (return -1)))
+              (= from (+ (cast dst i64) (- op value)))))
+          (if (> length (- dst_size op)) (block (return -1)))
+          (call pq_snappy_copy (+ (cast dst i64) op) from length)
           (= op (+ op length))))
       (if (!= op dst_size) (block (return -1)))
-      (return op))))
+      (return op)))
+
+  ;; Entry points of the native scan, called from C++. They take a page as it
+  ;; is in the file.
+
+  ;; The uncompressed length of a block, or -1 for a corrupt one. A page
+  ;; without values may have no block at all.
+  (fun qdb_parquet_snappy_length ((var src <ptr u8>) (var src_size i64)) -> i64
+    (block
+      (if (== src_size 0) (block (return 0)))
+      (var begin = 0)
+      (var length = (call pq_snappy_length src src_size begin))
+      (if (> length 0x7FFFFFFF) (block (return -1)))
+      (return length)))
+
+  ;; Writes the dst_size bytes of a page: its `levels` bytes as they are, then
+  ;; those of the block after them. Returns a negative number for a corrupt page.
+  (fun qdb_parquet_snappy_page ((var src <ptr u8>) (var src_size i64) (var levels i64) (var dst <ptr u8>) (var dst_size i64)) -> i64
+    (block
+      (if (|| (> levels src_size) (> levels dst_size)) (block (return -1)))
+      (call pq_snappy_copy (cast dst i64) (cast src i64) levels)
+      (if (== levels dst_size) (block (return 0)))
+      (return (call pq_snappy (call pq_at src levels) (- src_size levels) (call pq_at dst levels) (- dst_size levels))))))

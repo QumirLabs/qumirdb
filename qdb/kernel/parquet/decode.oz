@@ -104,14 +104,9 @@
         (var dst <ptr u8>) (var dst_size i64)) -> i64
        (attrs extern) (block))
 
-  (fun pq_load64 ((var base <ptr u8>) (var offset i64)) -> u64 (attrs inline)
-    (block
-      (var word = (cast (+ (cast base i64) offset) <ptr <vec u8 8>>))
-      (return (bitcast (index word 0) u64))))
-
   (fun pq_load32 ((var base <ptr u8>) (var offset i64)) -> i64 (attrs inline)
     (block
-      (return (cast (& (call pq_load64 base offset) (: 4294967295 u64)) i64))))
+      (return (cast (& (call pq_load64 base offset) (: 0xFFFFFFFF u64)) i64))))
 
   ;; Copies size bytes in 16-byte pieces: both ranges need 15 spare bytes.
   (fun pq_copy_bytes ((var dst <ptr u8>) (var src <ptr u8>) (var size i64))
@@ -124,10 +119,6 @@
         (block
           (= to [k] (index from k))
           (= k (+ k 1))))))
-
-  (fun pq_at ((var base <ptr u8>) (var offset i64)) -> <ptr u8> (attrs inline)
-    (block
-      (return (cast (+ (cast base i64) offset) <ptr u8>))))
 
   (fun pq_free ((var buffer <ptr i8>))
     (block
@@ -242,9 +233,9 @@
       (while more
         (block
           (var b = (cast (call pq_read_byte r) u64))
-          (= result (| result (<< (& b (: 127 u64)) shift)))
+          (= result (| result (<< (& b (: 0x7F u64)) shift)))
           (= shift (+ shift (: 7 u64)))
-          (= more (&& (!= (& b (: 128 u64)) (: 0 u64)) (< shift (: 64 u64))))))
+          (= more (&& (!= (& b (: 0x80 u64)) (: 0 u64)) (< shift (: 64 u64))))))
       (return result)))
 
   (fun pq_zigzag ((var v u64)) -> i64 (attrs inline)
@@ -444,9 +435,9 @@
           (if (>= pos end) (block (return 0)))
           (var b = (cast (index base pos) u64))
           (= pos (+ pos 1))
-          (= header (| header (<< (& b (: 127 u64)) shift)))
+          (= header (| header (<< (& b (: 0x7F u64)) shift)))
           (= shift (+ shift (: 7 u64)))
-          (= more (&& (!= (& b (: 128 u64)) (: 0 u64)) (< shift (: 64 u64))))))
+          (= more (&& (!= (& b (: 0x80 u64)) (: 0 u64)) (< shift (: 64 u64))))))
       (var width = (field rle Width))
       (var count = (bitcast (>> header (: 1 u64)) i64))
       (if (!= (& header (: 1 u64)) (: 0 u64))
@@ -890,7 +881,7 @@
           (var from = (cast (+ base (bitcast (>> entry (: 32 u64)) i64)) <ptr <vec u8 16>>))
           (var to = (cast (+ target pos) <ptr <vec u8 16>>))
           (= to [0] (index from 0))
-          (= pos (+ pos (bitcast (& entry (: 4294967295 u64)) i64)))
+          (= pos (+ pos (bitcast (& entry (: 0xFFFFFFFF u64)) i64)))
           (= offsets [(+ first i)] (cast pos i32))
           (= i (+ i 1))))
       (return pos)))
@@ -903,7 +894,7 @@
       (while (< i n)
         (block
           (var entry = (index entries (cast (index indices i) i64)))
-          (= total (+ total (bitcast (& entry (: 4294967295 u64)) i64)))
+          (= total (+ total (bitcast (& entry (: 0xFFFFFFFF u64)) i64)))
           (= i (+ i 1))))
       (return total)))
 
@@ -915,7 +906,7 @@
       (while (< i n)
         (block
           (var entry = (index entries (cast (index indices i) i64)))
-          (var length = (bitcast (& entry (: 4294967295 u64)) i64))
+          (var length = (bitcast (& entry (: 0xFFFFFFFF u64)) i64))
           (call pq_copy_bytes (call pq_at data pos)
             (call pq_at dict (bitcast (>> entry (: 32 u64)) i64)) length)
           (= pos (+ pos length))
