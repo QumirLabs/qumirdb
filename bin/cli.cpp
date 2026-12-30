@@ -175,18 +175,17 @@ private:
     int64_t Rows_ = 0;
 };
 
-// How long the output sink buffers rows before the first block: the console takes its column
+// How long the output sink buffers rows after the first one: the console takes its column
 // widths from this sample.
 constexpr std::chrono::seconds FirstBlockDelay{1};
 
-// Buffers rows for FirstBlockDelay from its construction and prints them then, also while no
+// Buffers rows for FirstBlockDelay from the first row and prints them then, also while no
 // row comes. After that every write prints its rows at once, so an endless answer prints as it
 // goes. Its own thread prints the first block, so writes and flushes take its lock.
 class TPacedSink : public NQdb::ISink {
 public:
     explicit TPacedSink(NQdb::ISink& inner)
         : Inner_(inner)
-        , Thread_([this] { WaitFirstBlock(); })
     {}
 
     ~TPacedSink() override {
@@ -195,7 +194,9 @@ public:
             Stopped_ = true;
         }
         Wake_.notify_one();
-        Thread_.join();
+        if (Thread_.joinable()) {
+            Thread_.join();
+        }
     }
 
     void Write(const NQdb::TRowSet& rowSet) override {
@@ -204,6 +205,8 @@ public:
         if (PassThrough_) {
             Inner_.Flush();
             std::cout.flush();
+        } else if (!Thread_.joinable() && SelectedRows(rowSet) > 0) {
+            Thread_ = std::thread([this] { WaitFirstBlock(); });
         }
     }
 
@@ -227,7 +230,6 @@ private:
     std::condition_variable Wake_;
     bool Stopped_ = false;
     bool PassThrough_ = false;
-    // Last: it starts once the members above are built.
     std::thread Thread_;
 };
 
