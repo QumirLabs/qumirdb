@@ -53,7 +53,8 @@ struct TQueryOptions {
     // X-Qdb-Plan-Width: the workers to plan for, 1..4096; the server's setting without it.
     std::optional<size_t> PlanWidth;
     // From Query() to the end event, connects included; none by default, as a stream has no end.
-    // Its expiry is EErrorKind::Timeout, and the query is cancelled.
+    // Its expiry is EErrorKind::Timeout, and the query is cancelled. It does not cut a name
+    // resolution short, as ConnectTimeout does not.
     std::optional<std::chrono::milliseconds> Timeout;
     // The longest wait of a Next() for the headers or for the next bytes; none by default: qdbd
     // sends nothing while it runs a query up to its first rows, nor while a stream is quiet. Its
@@ -85,8 +86,8 @@ struct TDroppedRows {
 // the batches of the windows that it closes.
 struct TProgress {
     // HOP's W' at the result sink, in the units of the stream's time column (microseconds for a
-    // TIMESTAMP); never 0, and it only rises. Every window that starts below it is in the batches
-    // before this event.
+    // TIMESTAMP); never 0, and qdbd sends rising bounds. Every window that starts below it is in
+    // the batches before this event.
     int64_t WindowBound = 0;
     // From the stream scans reaching the bound's event time to the result sink sending the bound.
     std::chrono::microseconds CloseDelay{0};

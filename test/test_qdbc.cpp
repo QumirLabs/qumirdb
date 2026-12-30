@@ -1167,15 +1167,49 @@ TEST(QdbcClient, CancelEndsTheQuery) {
         query->Cancel();
     }
 
+    {
+        TLoop loop;
+        TScriptedServer server(loop, {.Chunks = {Sample}});
+        TClient client(loop.Poller(), {.Endpoints = {server.Endpoint()}});
+        auto query = Await(loop, client.Query("SELECT 1"));
+        ASSERT_TRUE(query.has_value()) << ToString(query.error());
+        ASSERT_TRUE(Await(loop, query->Next()).has_value());
+        EXPECT_EQ(Rest(loop, *query), SampleRest);
+        query->Cancel();
+        EXPECT_THROW(query->Next(), std::logic_error);
+    }
+
+    // A read that fails in the loop step of the Cancel() still gives Cancelled: the poll runs the
+    // timer that cancels, and then the read wakes to the peer's close.
     TLoop loop;
-    TScriptedServer server(loop, {.Chunks = {Sample}});
-    TClient client(loop.Poller(), {.Endpoints = {server.Endpoint()}});
-    auto query = Await(loop, client.Query("SELECT 1"));
+    const int listener = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in address = LoopbackAddress(0);
+    ASSERT_EQ(bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+    ASSERT_EQ(listen(listener, 1), 0);
+    TClient client(loop.Poller(), {.Endpoints = {Loopback(LocalPort(listener))}});
+    auto query = Await(loop, client.Query("SELECT x"));
     ASSERT_TRUE(query.has_value()) << ToString(query.error());
+    const int peer = accept(listener, nullptr, nullptr);
+    const std::string schema = "event: schema\ndata: <struct (x i64)>\n\n";
+    std::ostringstream answer;
+    answer << "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+        << std::hex << schema.size() << "\r\n" << schema << "\r\n";
+    ASSERT_EQ(write(peer, answer.str().data(), answer.str().size()), static_cast<ssize_t>(answer.str().size()));
     ASSERT_TRUE(Await(loop, query->Next()).has_value());
-    EXPECT_EQ(Rest(loop, *query), SampleRest);
-    query->Cancel();
-    EXPECT_THROW(query->Next(), std::logic_error);
+    auto next = query->Next();
+    shutdown(peer, SHUT_WR);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    auto cancel = [](NNet::TPollerBase& poller, TQuery& query) -> NNet::TFuture<void> {
+        co_await poller.Sleep(NNet::TTime{});
+        query.Cancel();
+    }(loop.Poller(), *query);
+    loop.Step();
+    ASSERT_TRUE(cancel.done());
+    const auto cancelled = Await(loop, std::move(next));
+    ASSERT_FALSE(cancelled.has_value());
+    EXPECT_EQ(ToString(cancelled.error()), "Cancelled: the query was cancelled");
+    close(peer);
+    close(listener);
 }
 
 // Timeout counts from Query() and bounds its connects too; its expiry cancels the query.

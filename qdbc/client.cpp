@@ -313,8 +313,16 @@ private:
         if (!race.front().done()) {
             race.push_back(Interrupted());
         }
-        // A read that ends in the same loop step as the interrupt is dropped too.
-        if (!co_await NNet::Any(std::move(race)) || Interrupt_) {
+        bool won = false;
+        try {
+            won = co_await NNet::Any(std::move(race));
+        } catch (...) {
+            if (!Interrupt_) {
+                throw;
+            }
+        }
+        // A read that ends or fails in the same loop step as the interrupt is dropped too.
+        if (!won || Interrupt_) {
             throw TInterrupted{};
         }
         co_return std::move(*result);
@@ -664,14 +672,6 @@ NNet::TFuture<std::expected<TQuery, TError>> TClient::Query(std::string sql, TQu
                 Request(name, sql, options), options, deadline));
         } catch (const std::system_error& e) {
             const bool timedOut = e.code() == std::errc::timed_out;
-            if (timedOut && deadline && NNet::TClock::now() >= *deadline) {
-                co_return std::unexpected(TError{
-                    .Kind = EErrorKind::Timeout,
-                    .Message = "the timeout of " + Milliseconds(*options.Timeout) + " ran out",
-                    .Code = e.code(),
-                    .Endpoint = name,
-                });
-            }
             error = TError{
                 .Kind = timedOut ? EErrorKind::Timeout : EErrorKind::Transport,
                 .Message = timedOut
@@ -684,6 +684,15 @@ NNet::TFuture<std::expected<TQuery, TError>> TClient::Query(std::string sql, TQu
             error = TError{.Kind = EErrorKind::Transport, .Message = e.what(), .Endpoint = name};
         }
         tried += (tried.empty() ? "" : "; ") + name + ": " + error.Message;
+        // Past the query's deadline no further endpoint is tried, whatever the connect failed with.
+        if (deadline && NNet::TClock::now() >= *deadline) {
+            co_return std::unexpected(TError{
+                .Kind = EErrorKind::Timeout,
+                .Message = "the timeout of " + Milliseconds(*options.Timeout) + " ran out",
+                .Code = error.Code,
+                .Endpoint = name,
+            });
+        }
     }
     error.Message = "no endpoint connects: " + tried;
     co_return std::unexpected(std::move(error));
