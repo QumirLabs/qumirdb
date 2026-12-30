@@ -4,6 +4,7 @@
 #include <qdb/scheduler/impl/worker_pool.h>
 #include <qdb/scheduler/settings/settings.h>
 
+#include <stop_token>
 #include <string>
 
 namespace NQdb {
@@ -19,7 +20,8 @@ public:
     // slots the tasks share before Run(). The threaded scheduler takes its workers from `workers`.
     TSchedulerExecutor(TSealedTaskGraph graph, TSettings settings, TWorkerPool& workers);
 
-    std::expected<void, NQumir::TError> Run();
+    // A stop request on `stop` cancels the run, as the scheduler's Cancel() does.
+    std::expected<void, NQumir::TError> Run(std::stop_token stop = {});
     TSchedulerRunStats Stats() const;
 
 private:

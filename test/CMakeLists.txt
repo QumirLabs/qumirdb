@@ -42,13 +42,10 @@ if(QDB_BUILD_DAEMON)
     # Pull requests skip it (ctest -LE nightly); pushes to master and the nightly run it.
     set_tests_properties(test_distributed_actors_threads_1 PROPERTIES LABELS nightly)
     if(QDB_PYTHON_EXECUTABLE)
-        set(qdbd_cli_binaries $<TARGET_FILE:qdbd>)
-        if(QDB_BUILD_CLIENT)
-            # qdb --connect runs against the nodes too.
-            list(APPEND qdbd_cli_binaries $<TARGET_FILE:qdb>)
-        endif()
+        # qdb too: its local runs, and with the client library its --connect mode against the nodes.
         add_test(NAME test_qdbd_cli
-            COMMAND ${QDB_PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_qdbd_cli.py ${qdbd_cli_binaries} -v)
+            COMMAND ${QDB_PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_qdbd_cli.py
+                $<TARGET_FILE:qdbd> $<TARGET_FILE:qdb> -v)
     endif()
 endif()
 if(QDB_BUILD_CLIENT)

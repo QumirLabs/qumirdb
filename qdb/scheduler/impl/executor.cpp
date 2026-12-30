@@ -14,9 +14,12 @@ TSchedulerExecutor::TSchedulerExecutor(TSealedTaskGraph graph, TSettings setting
     , Workers_(workers)
 {}
 
-std::expected<void, NQumir::TError> TSchedulerExecutor::Run() {
+std::expected<void, NQumir::TError> TSchedulerExecutor::Run(std::stop_token stop) {
     if (Settings_.Scheduler.Mode == EExecutionMode::SingleThreadedScheduler) {
         TSingleThreadedScheduler scheduler(Graph_, Settings_.Scheduler.MemoryAllocator);
+        const std::stop_callback cancel(stop, [&scheduler] {
+            scheduler.Cancel();
+        });
         auto result = scheduler.Run();
         Stats_ = scheduler.Stats();
         return result;
@@ -28,6 +31,9 @@ std::expected<void, NQumir::TError> TSchedulerExecutor::Run() {
             Workers_,
             std::max<size_t>(Settings_.Scheduler.WorkerCount, 1),
             Settings_.Scheduler.MemoryAllocator);
+        const std::stop_callback cancel(stop, [&scheduler] {
+            scheduler.Cancel();
+        });
         auto result = scheduler.Run();
         Stats_ = scheduler.Stats();
         return result;

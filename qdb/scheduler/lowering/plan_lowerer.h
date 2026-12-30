@@ -15,6 +15,7 @@
 #include <iosfwd>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -137,14 +138,16 @@ TSealedTaskGraph ApplySplit(TLoweredPlan& lowered, TSplitPlan&& plan);
 std::vector<TGraphSpec> ExtractFragmentSpecs(const TLoweredPlan& lowered);
 
 // Attach a terminal sink that writes every output rowset to `sink`, then run the
-// graph on the configured scheduler, whose workers come from `workers`. The caller
-// keeps `lowered`: freeing its compiled kernels is not part of the run.
+// graph on the configured scheduler, whose workers come from `workers`. A stop
+// request on `stop` cancels the run, which then fails. The caller keeps `lowered`:
+// freeing its compiled kernels is not part of the run.
 std::expected<void, NQumir::TError> RunPlanIntoSink(
     TLoweredPlan& lowered,
     ISink& sink,
     TSettings settings,
     TWorkerPool& workers,
-    std::ostream* diagnostics);
+    std::ostream* diagnostics,
+    std::stop_token stop = {});
 
 // The late and the duplicate rows the event-time scans (ISource::DroppedRows) and the late window rows
 // the windowed aggregates (TKernelTask::LateWindowRows) of `lowered` dropped, as of now.
