@@ -48,6 +48,9 @@ std::expected<std::shared_ptr<const NQdb::TSchema>, std::string> ParseSchema(std
 // The schema of an answer without execution: one string column "plan".
 std::shared_ptr<const NQdb::TSchema> PlanSchema();
 
+// The `progress` event: the window bound, the close delay and the totals so far, as JSON.
+std::expected<TProgress, std::string> ParseProgress(std::string_view json);
+
 // The `end` event: the totals as JSON, `{}` for an answer without execution.
 std::expected<TEnd, std::string> ParseEnd(std::string_view json);
 

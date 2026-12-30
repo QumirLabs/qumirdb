@@ -52,6 +52,13 @@ struct TQueryOptions {
     ELanguage Language = ELanguage::Sql;
     // X-Qdb-Plan-Width: the workers to plan for, 1..4096; the server's setting without it.
     std::optional<size_t> PlanWidth;
+    // From Query() to the end event, connects included; none by default, as a stream has no end.
+    // Its expiry is EErrorKind::Timeout, and the query is cancelled.
+    std::optional<std::chrono::milliseconds> Timeout;
+    // The longest wait of a Next() for the headers or for the next bytes; none by default: qdbd
+    // sends nothing while it runs a query up to its first rows, nor while a stream is quiet. Its
+    // expiry is EErrorKind::Timeout, and the query is cancelled.
+    std::optional<std::chrono::milliseconds> IdleTimeout;
 };
 
 // The answer's headers and columns: the first event of a query that runs.
@@ -74,6 +81,19 @@ struct TDroppedRows {
     uint64_t Duplicate = 0;
 };
 
+// A `progress` event, which only a query with an aggregate over HOP of a stream has. It follows
+// the batches of the windows that it closes.
+struct TProgress {
+    // HOP's W' at the result sink, in the units of the stream's time column (microseconds for a
+    // TIMESTAMP); never 0, and it only rises. Every window that starts below it is in the batches
+    // before this event.
+    int64_t WindowBound = 0;
+    // From the stream scans reaching the bound's event time to the result sink sending the bound.
+    std::chrono::microseconds CloseDelay{0};
+    // The totals so far.
+    TDroppedRows Dropped;
+};
+
 // The `end` event; zeros for EXPLAIN.
 struct TEnd {
     uint64_t Rows = 0;
@@ -81,7 +101,7 @@ struct TEnd {
     TDroppedRows Dropped;
 };
 
-using TEvent = std::variant<TStart, TBatch, TEnd>;
+using TEvent = std::variant<TStart, TBatch, TProgress, TEnd>;
 
 // One query and its connection. Move-only.
 class TQuery {
@@ -92,10 +112,16 @@ public:
     // must be done or destroyed first.
     ~TQuery();
 
-    // The next event in the server's order: TStart, the batches, TEnd. An error ends the query.
-    // One Next() at a time; a Next() after TEnd or an error is a std::logic_error. Destroying a
-    // pending Next() cancels the query, and the next Next() gets EErrorKind::Cancelled.
+    // The next event in the server's order: TStart, then the batches and the progress, then TEnd.
+    // An error ends the query. One Next() at a time; a Next() after TEnd or an error is a
+    // std::logic_error. Destroying a pending Next() cancels the query, and the next Next() gets
+    // EErrorKind::Cancelled.
     NNet::TFuture<std::expected<TEvent, TError>> Next();
+
+    // Cancels the query: the connection closes, so qdbd frees it, and the pending or the next
+    // Next() gets EErrorKind::Cancelled. A pending Next() ends at the next step of the loop and
+    // closes the connection then. Does nothing after the end or an error.
+    void Cancel();
 
 private:
     friend class TClient;

@@ -626,15 +626,27 @@ int RunRemote(NQdb::NClient::TClient& client, TLoop& loop, std::istream& in, con
     // The sink keeps a reference to the schema of `start`.
     const auto start = std::get<TStart>(std::move(*event));
     const auto sink = MakeSink(*start.Schema, config.Format);
+    // At a progress event after new rows the console sink prints them; an answer without progress
+    // prints at its end, as locally.
+    bool unflushed = false;
     while (true) {
         event = Await(loop, query->Next());
         if (!event) {
             return fail(event.error());
         }
+        if (std::holds_alternative<TProgress>(*event)) {
+            if (unflushed) {
+                sink->Flush();
+                std::cout.flush();
+                unflushed = false;
+            }
+            continue;
+        }
         if (const auto* batch = std::get_if<TBatch>(&*event)) {
             const auto& rows = batch->RowSet();
             if (start.Executed) {
                 sink->Write(rows);
+                unflushed = unflushed || rows.RowCount > 0;
             } else {
                 // EXPLAIN: the plan text, a row per line of its string column.
                 const auto& plan = rows.Columns[0];

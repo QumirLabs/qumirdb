@@ -330,21 +330,24 @@ void TConsoleSink::Write(const TRowSet& rowSet) {
 void TConsoleSink::Flush() {
     size_t numCols = Schema_.Columns.size();
 
-    for (size_t c = 0; c < numCols; ++c) {
-        if (c > 0) {
-            Out_ << " | ";
+    if (HeaderWidths_ != Widths_) {
+        for (size_t c = 0; c < numCols; ++c) {
+            if (c > 0) {
+                Out_ << " | ";
+            }
+            Out_ << std::left << std::setw(static_cast<int>(Widths_[c])) << Schema_.Columns[c].Name;
         }
-        Out_ << std::left << std::setw(static_cast<int>(Widths_[c])) << Schema_.Columns[c].Name;
-    }
-    Out_ << "\n";
+        Out_ << "\n";
 
-    for (size_t c = 0; c < numCols; ++c) {
-        if (c > 0) {
-            Out_ << "-+-";
+        for (size_t c = 0; c < numCols; ++c) {
+            if (c > 0) {
+                Out_ << "-+-";
+            }
+            Out_ << std::string(Widths_[c], '-');
         }
-        Out_ << std::string(Widths_[c], '-');
+        Out_ << "\n";
+        HeaderWidths_ = Widths_;
     }
-    Out_ << "\n";
 
     for (const auto& row : Rows_) {
         for (size_t c = 0; c < numCols; ++c) {
@@ -359,6 +362,7 @@ void TConsoleSink::Flush() {
         }
         Out_ << "\n";
     }
+    Rows_.clear();
 }
 
 // TCsvSink

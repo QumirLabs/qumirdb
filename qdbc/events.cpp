@@ -7,6 +7,7 @@
 #include <qumir/parser/type.h>
 #include <qumir/parser/type_factory.h>
 
+#include <cmath>
 #include <sstream>
 #include <utility>
 
@@ -23,7 +24,7 @@ struct TOwnedSchema {
     NQdb::TSchema Schema;
 };
 
-// A count of the `end` event; 0 when it is absent.
+// A count of the `progress` or the `end` event; 0 when it is absent.
 std::expected<uint64_t, std::string> Count(const NJson::TObject& object, const std::string& key) {
     auto* value = object.Get(key);
     if (!value) {
@@ -34,6 +35,59 @@ std::expected<uint64_t, std::string> Count(const NJson::TObject& object, const s
         return std::unexpected("\"" + key + "\" is not a count");
     }
     return static_cast<uint64_t>(integer->Value);
+}
+
+// A number of an event; 0 when it is absent.
+std::expected<double, std::string> Number(const NJson::TObject& object, const std::string& key) {
+    auto* value = object.Get(key);
+    if (!value) {
+        return 0.0;
+    }
+    if (const auto* real = value->As<NJson::TFloat>()) {
+        return real->Value;
+    }
+    if (const auto* integer = value->As<NJson::TInteger>()) {
+        return static_cast<double>(integer->Value);
+    }
+    return std::unexpected("\"" + key + "\" is not a number");
+}
+
+// The JSON object of an event's data.
+std::expected<NJson::TJson, std::string> ParseObject(std::string_view text) {
+    std::istringstream input{std::string(text)};
+    NJson::TTokenStream tokens(input);
+    std::expected<NJson::TJson, NQumir::TError> parsed;
+    // The lexer throws on a bad token.
+    try {
+        parsed = NJson::TParser().Parse(tokens);
+    } catch (const std::exception& error) {
+        return std::unexpected(error.what());
+    }
+    if (!parsed) {
+        return std::unexpected(parsed.error().ToString());
+    }
+    auto* root = parsed->Root();
+    if (!root || !root->As<NJson::TObject>()) {
+        return std::unexpected("not a JSON object");
+    }
+    return std::move(*parsed);
+}
+
+// The dropped-row totals of a `progress` or an `end` event.
+std::expected<TDroppedRows, std::string> Dropped(const NJson::TObject& object) {
+    TDroppedRows dropped;
+    for (auto [key, count] : {
+        std::pair{"late_rows", &dropped.Late},
+        std::pair{"late_window_rows", &dropped.LateWindow},
+        std::pair{"duplicate_rows", &dropped.Duplicate},
+    }) {
+        auto value = Count(object, key);
+        if (!value) {
+            return std::unexpected(value.error());
+        }
+        *count = *value;
+    }
+    return dropped;
 }
 
 } // namespace
@@ -121,47 +175,46 @@ std::shared_ptr<const NQdb::TSchema> PlanSchema() {
     return std::shared_ptr<const NQdb::TSchema>(owned, &owned->Schema);
 }
 
-std::expected<TEnd, std::string> ParseEnd(std::string_view json) {
-    std::istringstream input{std::string(json)};
-    NJson::TTokenStream tokens(input);
-    std::expected<NJson::TJson, NQumir::TError> parsed;
-    // The lexer throws on a bad token.
-    try {
-        parsed = NJson::TParser().Parse(tokens);
-    } catch (const std::exception& error) {
-        return std::unexpected(error.what());
-    }
+std::expected<TProgress, std::string> ParseProgress(std::string_view json) {
+    auto parsed = ParseObject(json);
     if (!parsed) {
-        return std::unexpected(parsed.error().ToString());
+        return std::unexpected(parsed.error());
     }
-    auto* root = parsed->Root();
-    const auto* object = root ? root->As<NJson::TObject>() : nullptr;
-    if (!object) {
-        return std::unexpected("not a JSON object");
+    const auto& object = *parsed->Root()->As<NJson::TObject>();
+    auto* bound = object.Get("window_bound");
+    const auto* integer = bound ? bound->As<NJson::TInteger>() : nullptr;
+    if (!integer || integer->Value == 0) {
+        return std::unexpected("\"window_bound\" is not a bound");
     }
-    TEnd end;
-    if (auto* seconds = object->Get("execute_seconds")) {
-        if (const auto* real = seconds->As<NJson::TFloat>()) {
-            end.ExecuteSeconds = real->Value;
-        } else if (const auto* integer = seconds->As<NJson::TInteger>()) {
-            end.ExecuteSeconds = static_cast<double>(integer->Value);
-        } else {
-            return std::unexpected("\"execute_seconds\" is not a number");
-        }
+    const auto delay = Number(object, "close_delay_ms");
+    if (!delay || *delay < 0) {
+        return std::unexpected("\"close_delay_ms\" is not a delay");
     }
-    for (auto [key, count] : {
-        std::pair{"rows", &end.Rows},
-        std::pair{"late_rows", &end.Dropped.Late},
-        std::pair{"late_window_rows", &end.Dropped.LateWindow},
-        std::pair{"duplicate_rows", &end.Dropped.Duplicate},
-    }) {
-        auto value = Count(*object, key);
-        if (!value) {
-            return std::unexpected(value.error());
-        }
-        *count = *value;
+    auto dropped = Dropped(object);
+    if (!dropped) {
+        return std::unexpected(dropped.error());
     }
-    return end;
+    return TProgress{
+        .WindowBound = integer->Value,
+        // The server writes milliseconds with three decimals.
+        .CloseDelay = std::chrono::microseconds(std::llround(*delay * 1000)),
+        .Dropped = *dropped,
+    };
+}
+
+std::expected<TEnd, std::string> ParseEnd(std::string_view json) {
+    auto parsed = ParseObject(json);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
+    }
+    const auto& object = *parsed->Root()->As<NJson::TObject>();
+    const auto seconds = Number(object, "execute_seconds");
+    const auto rows = Count(object, "rows");
+    auto dropped = Dropped(object);
+    if (!seconds || !rows || !dropped) {
+        return std::unexpected(!seconds ? seconds.error() : !rows ? rows.error() : dropped.error());
+    }
+    return TEnd{.Rows = *rows, .ExecuteSeconds = *seconds, .Dropped = *dropped};
 }
 
 } // namespace NClient

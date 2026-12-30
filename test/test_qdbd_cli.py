@@ -3,10 +3,12 @@ import itertools
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
@@ -367,6 +369,43 @@ class TestQdbConnect(unittest.TestCase):
         r = self.remote("SELECT COUNT(*) FROM decimals", "--timing")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(r.stderr, r"^Planning: .*\nKernelBuild: .*\nJitLLVM: .*\nReturned 1 rows in ")
+
+    def test_endless_query_prints_rows_as_progress_comes(self):
+        # Two partitions of 1000 rows per second of event time; each second is a window of 2000.
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "endless.synthetic"), "w") as f:
+                f.write("[synthetic]\npartitions = 2\nrows = 1000000000000\nrate = 1000\ntime = ts\n"
+                        "columns = part partition, v i64 0 9\n")
+            path = os.path.join(tmp, "query.sql")
+            with open(path, "w") as f:
+                f.write("SELECT window_start, count(*) AS n "
+                        "FROM HOP(endless, ts, INTERVAL '1' SECOND, INTERVAL '1' SECOND) GROUP BY window_start")
+            with cluster(1, "--data", tmp) as (ports, _):
+                for _ in range(20):  # the compute actors may still be joining
+                    if query(ports[1], "SELECT 1")[0] != 503:
+                        break
+                    time.sleep(0.25)
+                proc = subprocess.Popen([QDB, "-i", path, "--connect", f"127.0.0.1:{ports[1]}"],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                timer = threading.Timer(60, proc.kill)
+                timer.start()
+                lines = []
+                try:
+                    # The rows of the closed windows come while the query runs, so this does not wait for an end.
+                    for line in proc.stdout:
+                        lines.append(line)
+                        if len(lines) == 1000:
+                            break
+                finally:
+                    proc.send_signal(signal.SIGINT)
+                    proc.communicate()
+                    timer.cancel()
+        self.assertEqual(len(lines), 1000, "".join(lines))
+        # The header comes once, with widths that fit the rows after it.
+        self.assertEqual(lines[:2], ["window_start                | n   \n",
+                                     "----------------------------+-----\n"])
+        self.assertTrue(all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000000Z \| 2000\n", line)
+                            for line in lines[2:]), "".join(lines[:20]))
 
     def test_refused_endpoint_is_passed_over(self):
         r = self.qdb("SELECT COUNT(*) AS n FROM decimals", "--connect", f"127.0.0.1:{free_port()},{self.endpoint}",
