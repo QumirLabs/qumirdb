@@ -1,0 +1,7 @@
+{
+  "schema": "<struct (square f64) (tag i64)>",
+  "rows": [
+    [9, "1"],
+    [9, "10"]
+  ]
+}
