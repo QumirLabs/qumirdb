@@ -1,4 +1,3 @@
-top-sort [f desc, id asc] limit 6
+top-sort [f desc, id desc] limit 12
 └─ project (id, f)
-   └─ filter (! (call qdb_in_list |r.id| 7 12))
-      └─ source r AS r row-groups (! (call qdb_in_list |r.id| 7 12))
+   └─ source r AS r
