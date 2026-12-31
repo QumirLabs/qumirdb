@@ -45,6 +45,13 @@ List `js` only where the case passes in the browser; the browser runner fails a
 `js` case whose plan the exporter cannot run in the browser, and reports every
 executed case without `js` as skipped together with the list that excludes it.
 
+## Values under NULLs
+
+The value under a NULL is unspecified (`qdb/io/rowset.h`). The Parquet reader
+leaves a zero there, which hides an operator that reads it. So a native run puts
+other values under the NULLs of its tables, in turn: the last value before the
+NULL, a very large one and a very small one. The browser run scans zeros.
+
 ## Kernel backends
 
 `"execute"` is `true` (the `llvm` kernel backend), `false` (plan only) or a list
