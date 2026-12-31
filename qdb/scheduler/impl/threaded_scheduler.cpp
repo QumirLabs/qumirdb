@@ -271,14 +271,9 @@ void TThreadedScheduler::Work() {
         }
         // Before the end of the run, as another worker may run the node again after it.
         CollectWakes(*node, result, wakes);
-        if (result == ETaskResult::NEED_DATA) {
-            NeedData_.fetch_add(1, std::memory_order_relaxed);
-            if (FinishRun(node) != ETaskState::Running) {
-                Rescheduled_.fetch_add(1, std::memory_order_relaxed);
-                Wake(node, EWake::Neighbour);
-            }
-        } else if (result == ETaskResult::BLOCKED_OUTPUT) {
-            BlockedOutput_.fetch_add(1, std::memory_order_relaxed);
+        if (result == ETaskResult::NEED_DATA || result == ETaskResult::BLOCKED_OUTPUT) {
+            auto& count = result == ETaskResult::NEED_DATA ? NeedData_ : BlockedOutput_;
+            count.fetch_add(1, std::memory_order_relaxed);
             if (FinishRun(node) != ETaskState::Running) {
                 Rescheduled_.fetch_add(1, std::memory_order_relaxed);
                 Wake(node, EWake::Neighbour);

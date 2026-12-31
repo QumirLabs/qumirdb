@@ -69,7 +69,9 @@ shuffles, and the query would hang.
 
 A task wakes every producer that waits for room in a queue the task has emptied, not
 only that of the input it asks for. An input that the kernel doesn't read yet fills
-its queue, and its producer stops there.
+its queue, and its producer stops there. It goes on only when the queue is empty, so a
+kernel that stops reading an input with batches left in its queue must not wait for
+anything that needs the producer of that queue.
 
 ## Ownership
 

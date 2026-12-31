@@ -1038,7 +1038,7 @@ public:
             case EFetchResult::OK:
                 Rows += rowSet.RowCount;
                 NQdb::Release(&rowSet);
-                return ETaskResult::OK;
+                return Rows == Limit ? ETaskResult::FINISHED : ETaskResult::OK;
             case EFetchResult::NO_DATA:
                 return ETaskResult::NEED_DATA;
             case EFetchResult::WATERMARK:
@@ -1051,6 +1051,8 @@ public:
     }
 
     TInputPort Input;
+    // Finishes in the run that has taken this many rows.
+    int64_t Limit = -1;
     int64_t Rows = 0;
     int Calls = 0;
 };
@@ -1256,25 +1258,65 @@ TEST(SchedulerWakeups, TasksThatCannotMoveDoNotRunInACircle) {
     }
 }
 
-// The first consumer of the broadcast never reads, and finishes while the producer waits for room
-// in its lane: only the close of the lane can wake the producer for the other consumer.
+// The first consumer of a broadcast never reads and finishes after `runs` runs. The second one gets all rows.
+void BroadcastToOneThatNeverReads(int rows, int runs, size_t workers) {
+    TTaskGraph graph;
+    auto producerTask = std::make_unique<TPushTask>(rows);
+    auto countTask = std::make_unique<TCountTask>();
+    auto& count = *countTask;
+    auto& broadcast = graph.AddConnection(std::make_unique<TBroadcastConnection>(1));
+    broadcast.Resize(1, 2);
+    producerTask->Output = {.Connection = &broadcast};
+    count.Input = {.Connection = &broadcast, .Lane = 1};
+    auto& producer = graph.AddOwnedNode(std::move(producerTask));
+    graph.AddEdge(producer, graph.AddOwnedNode(std::make_unique<TRepeatTask>(runs)), broadcast, 0, 0);
+    graph.AddEdge(producer, graph.AddOwnedNode(std::move(countTask)), broadcast, 0, 1);
+    ASSERT_TRUE(Succeeded(RunGraph(graph, workers)));
+    ASSERT_EQ(count.Rows, rows);
+}
+
+// The first consumer finishes while the producer waits for room in its lane: only the close of the
+// lane can wake the producer for the other one.
 TEST(SchedulerWakeups, ClosedLaneWakesTheProducerThatWaitsThere) {
-    constexpr int rows = 100;
     for (size_t workers : {0, 1, 4}) {
         SCOPED_TRACE(workers);
-        TTaskGraph graph;
-        auto producerTask = std::make_unique<TPushTask>(rows);
-        auto countTask = std::make_unique<TCountTask>();
-        auto& count = *countTask;
-        auto& broadcast = graph.AddConnection(std::make_unique<TBroadcastConnection>(1));
-        broadcast.Resize(1, 2);
-        producerTask->Output = {.Connection = &broadcast};
-        count.Input = {.Connection = &broadcast, .Lane = 1};
-        auto& producer = graph.AddOwnedNode(std::move(producerTask));
-        graph.AddEdge(producer, graph.AddOwnedNode(std::make_unique<TRepeatTask>(10000)), broadcast, 0, 0);
-        graph.AddEdge(producer, graph.AddOwnedNode(std::move(countTask)), broadcast, 0, 1);
-        ASSERT_TRUE(Succeeded(RunGraph(graph, workers)));
-        EXPECT_EQ(count.Rows, rows);
+        ASSERT_NO_FATAL_FAILURE(BroadcastToOneThatNeverReads(/*rows=*/100, /*runs=*/10000, workers));
+    }
+}
+
+// The first consumer finishes at about the time when the producer finds its lane full: either the
+// producer sees the close at its second look, or the close sees the mark.
+TEST(SchedulerWakeups, ConsumerThatClosesAFullLane) {
+    for (int round = 0; round < 20000; ++round) {
+        SCOPED_TRACE(testing::Message() << "round " << round);
+        ASSERT_NO_FATAL_FAILURE(BroadcastToOneThatNeverReads(/*rows=*/5, /*runs=*/round % 32, /*workers=*/2));
+    }
+}
+
+// The first consumer finishes in the run that empties its lane, while the producer may wait for room
+// there.
+TEST(SchedulerWakeups, ConsumerThatStopsEarlyWakesTheProducer) {
+    constexpr int rows = 20;
+    for (size_t workers : {0, 1, 4}) {
+        for (int round = 0; round < 300; ++round) {
+            SCOPED_TRACE(testing::Message() << "workers " << workers << " round " << round);
+            TTaskGraph graph;
+            auto producerTask = std::make_unique<TPushTask>(rows);
+            auto& broadcast = graph.AddConnection(std::make_unique<TBroadcastConnection>(1));
+            broadcast.Resize(1, 2);
+            producerTask->Output = {.Connection = &broadcast};
+            auto& producer = graph.AddOwnedNode(std::move(producerTask));
+            TCountTask* counts[2];
+            for (size_t lane = 0; lane < 2; ++lane) {
+                auto count = std::make_unique<TCountTask>();
+                counts[lane] = count.get();
+                count->Input = {.Connection = &broadcast, .Lane = lane};
+                graph.AddEdge(producer, graph.AddOwnedNode(std::move(count)), broadcast, 0, lane);
+            }
+            counts[0]->Limit = 1 + round % 5;
+            ASSERT_TRUE(Succeeded(RunGraph(graph, workers)));
+            ASSERT_EQ(counts[1]->Rows, rows);
+        }
     }
 }
 

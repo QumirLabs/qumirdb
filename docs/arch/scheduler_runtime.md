@@ -114,7 +114,7 @@ state machine and returns:
 | Result | Meaning | Scheduler reaction |
 |---|---|---|
 | `OK` | The task made progress and may have more work immediately. | Schedule the same task and the neighbours it has brought rows or room ([Connections](#connections)). |
-| `NEED_DATA` | The task cannot proceed until an input produces or finishes. | Schedule the producers that have never run and those it has brought room. |
+| `NEED_DATA` | The task cannot proceed until an input produces or finishes. | Schedule the producers that have never run, those it has brought room, and the tasks behind the dependency edges it waits on. |
 | `BLOCKED_OUTPUT` | The task has output but the downstream queue is full. | Schedule the neighbours it has brought rows or room. |
 | `FINISHED` | The task is done and has signalled output finish if it has output. | Mark done and schedule downstream tasks. |
 | `WAITING` | The task waits for an event: rows or a confirm from another fragment, a spool append, or a producer's finish. | Schedule the producers it has brought room, and park it: only the event schedules it again, not its neighbours. |
@@ -151,8 +151,8 @@ stores edges with `(connection, srcLane, dstLane)` so diagnostics can print the
 same logical connection between multiple task pairs.
 
 A run wakes a neighbour only if it has brought it something. So tasks that cannot
-move do not run each other in circles, the rowsets bound the number of runs, and a
-query ends in whatever order the workers take the ready tasks.
+move do not run each other in circles. If the inputs are finite, the rowsets bound the
+number of runs, and the query ends in whatever order the workers take the ready tasks.
 
 - **Rows.** A run wakes the consumer of a lane if it has pushed into that lane or
   finished it. A hash shuffle that pushes to a few of its lanes, or blocks on one

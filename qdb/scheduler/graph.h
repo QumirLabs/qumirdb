@@ -90,12 +90,6 @@ struct TWakeup {
 // Adds the neighbours of `node` to wake after a run that answered `result`, the same ones in every
 // scheduler (docs/arch/scheduler_runtime.md, Connections). For the worker that ran the node, before
 // another run of the node can start.
-//
-// Consumers: of the lanes that the run pushed into or finished; all of them after FINISHED, as an
-// event. Behind a dependency edge, ITask::TryNotifyDependency decides.
-// Producers: those that waited for room in a lane that the run has emptied. After NEED_DATA, of the
-// inputs that the node wants (ITask::WantsInput), also those that nobody has woken yet, and all behind
-// a dependency edge.
 void CollectWakes(const TTaskNode& node, ETaskResult result, std::vector<TWakeup>& wakes);
 
 // Retires a finished node and closes its input lanes (IConnection::Close), which
