@@ -6,7 +6,6 @@
 #include <charconv>
 #include <cstring>
 #include <iomanip>
-#include <cstdio>
 #include <string_view>
 #include <string>
 
@@ -36,19 +35,6 @@ std::string_view StringViewValue(const TColumn& col, int32_t row) {
     const TOffset start = offsets[row] - base;
     const TOffset end = offsets[row + 1] - base;
     return std::string_view(col.Data + start, static_cast<size_t>(end - start));
-}
-
-template <typename T>
-std::string_view ToCharsView(std::ostream& out, T value, char* buffer, size_t size) {
-    auto [ptr, ec] = std::to_chars(buffer, buffer + size, value);
-    if (ec == std::errc{}) {
-        return std::string_view(buffer, static_cast<size_t>(ptr - buffer));
-    }
-    auto tmp = std::snprintf(buffer, size, "%g", static_cast<double>(value));
-    if (tmp < 0) {
-        return {};
-    }
-    return std::string_view(buffer, static_cast<size_t>(tmp));
 }
 
 // Shortest text that reads back as the same value in the column's float width.
@@ -156,102 +142,76 @@ std::string FormatInt128Cell(const TColumn& col, int32_t row, const TValueType& 
     return FormatInt128(col.Data + static_cast<int64_t>(row) * value.Width, value.Kind == EValueKind::Signed);
 }
 
-std::string FormatCell(const TColumn& col, int32_t row, const std::optional<TValueType>& value) {
+// Calls `write` with the text of a cell, which lives only for the call.
+template <typename TWrite>
+void VisitCellText(const TColumn& col, int32_t row, const std::optional<TValueType>& value, TWrite&& write) {
     if (IsMasked(col, row)) {
-        return "NULL";
-    }
-    if (!value) {
-        return "?";
-    }
-    char buf[64];
-    switch (value->Kind) {
-        case EValueKind::Decimal:
-            return FormatDecimalCell(col, row, *value);
-        case EValueKind::Date:
-            return FormatDate(SignedCell(col, row, value->Width));
-        case EValueKind::Timestamp:
-            return FormatTimestamp(SignedCell(col, row, value->Width));
-        case EValueKind::Interval:
-            return FormatInterval(SignedCell(col, row, value->Width));
-        case EValueKind::Signed:
-        case EValueKind::Unsigned: {
-            if (value->Width == 16) {
-                return FormatInt128Cell(col, row, *value);
-            }
-            const auto r = value->Kind == EValueKind::Signed
-                ? std::to_chars(buf, buf + sizeof(buf), SignedCell(col, row, value->Width))
-                : std::to_chars(buf, buf + sizeof(buf), UnsignedCell(col, row, value->Width));
-            return std::string(buf, r.ptr);
-        }
-        case EValueKind::Float: {
-            const auto r = FloatToChars(buf, buf + sizeof(buf), col, row, value->Width);
-            return std::string(buf, r.ptr);
-        }
-        case EValueKind::Bool:
-            return IsBitSet(col, row) ? "true" : "false";
-        case EValueKind::String:
-            if (col.OffsetWidth == 4) {
-                return std::string(StringViewValue<int32_t>(col, row));
-            }
-            return std::string(StringViewValue<int64_t>(col, row));
-        case EValueKind::DictString:
-            // Dictionary codes are decoded before the sink.
-            break;
-    }
-    return "?";
-}
-
-void WriteText(std::ostream& out, std::string_view text) {
-    out.write(text.data(), static_cast<std::streamsize>(text.size()));
-}
-
-void WriteValue(std::ostream& out, const TColumn& col, int32_t row, const std::optional<TValueType>& value) {
-    if (IsMasked(col, row)) {
-        out << "NULL";
+        write("NULL");
         return;
     }
     if (!value) {
-        out << '?';
+        write("?");
         return;
     }
 
     char buffer[64];
+    auto writeChars = [&](std::to_chars_result result) {
+        write(std::string_view(buffer, static_cast<size_t>(result.ptr - buffer)));
+    };
     switch (value->Kind) {
         case EValueKind::Decimal:
-            WriteText(out, FormatDecimalCell(col, row, *value));
+            write(FormatDecimalCell(col, row, *value));
             return;
         case EValueKind::Date:
-            WriteText(out, FormatDate(SignedCell(col, row, value->Width)));
+            write(FormatDate(SignedCell(col, row, value->Width)));
             return;
         case EValueKind::Timestamp:
-            WriteText(out, FormatTimestamp(SignedCell(col, row, value->Width)));
+            write(FormatTimestamp(SignedCell(col, row, value->Width)));
             return;
         case EValueKind::Interval:
-            WriteText(out, FormatInterval(SignedCell(col, row, value->Width)));
+            write(FormatInterval(SignedCell(col, row, value->Width)));
             return;
         case EValueKind::Signed:
         case EValueKind::Unsigned:
             if (value->Width == 16) {
-                WriteText(out, FormatInt128Cell(col, row, *value));
+                write(FormatInt128Cell(col, row, *value));
             } else if (value->Kind == EValueKind::Signed) {
-                WriteText(out, ToCharsView(out, SignedCell(col, row, value->Width), buffer, sizeof(buffer)));
+                writeChars(std::to_chars(buffer, buffer + sizeof(buffer), SignedCell(col, row, value->Width)));
             } else {
-                WriteText(out, ToCharsView(out, UnsignedCell(col, row, value->Width), buffer, sizeof(buffer)));
+                writeChars(std::to_chars(buffer, buffer + sizeof(buffer), UnsignedCell(col, row, value->Width)));
             }
             return;
-        case EValueKind::Float: {
-            const auto result = FloatToChars(buffer, buffer + sizeof(buffer), col, row, value->Width);
-            out.write(buffer, result.ptr - buffer);
+        case EValueKind::Float:
+            writeChars(FloatToChars(buffer, buffer + sizeof(buffer), col, row, value->Width));
             return;
-        }
         case EValueKind::Bool:
-            out << (IsBitSet(col, row) ? "true" : "false");
+            write(IsBitSet(col, row) ? "true" : "false");
             return;
-        case EValueKind::String: // Written by WriteCsvString.
+        case EValueKind::String:
+            // CSV output quotes strings in WriteCsvString instead.
+            write(col.OffsetWidth == 4
+                ? StringViewValue<int32_t>(col, row)
+                : StringViewValue<int64_t>(col, row));
+            return;
         case EValueKind::DictString:
+            // Dictionary codes are decoded before the sink.
             break;
     }
-    out << '?';
+    write("?");
+}
+
+std::string FormatCell(const TColumn& col, int32_t row, const std::optional<TValueType>& value) {
+    std::string result;
+    VisitCellText(col, row, value, [&](std::string_view text) {
+        result = text;
+    });
+    return result;
+}
+
+void WriteValue(std::ostream& out, const TColumn& col, int32_t row, const std::optional<TValueType>& value) {
+    VisitCellText(col, row, value, [&](std::string_view text) {
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    });
 }
 
 bool IsNumeric(const std::optional<TValueType>& value) {
