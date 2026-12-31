@@ -16,6 +16,7 @@
     "grouping_sets_repeated_empty_set.sql": {"order": "unordered"},
     "rollup_having_zero.sql": {"order": "unordered"},
     "rollup_filtered_to_empty.sql": {"order": "unordered", "tables": {"t": "values"}},
+    "rollup_total_not_in.sql": {"order": "unordered", "tables": {"t": "empty", "w": "values"}},
     "rollup_one_key_values.sql": {"order": "unordered", "tables": {"t": "values"}},
     "rollup_string_key_values.sql": {"order": "unordered", "tables": {"t": "values"}},
     "cube_two_keys_values.sql": {"order": "unordered", "tables": {"t": "values"}},
