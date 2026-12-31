@@ -496,11 +496,11 @@ TEST(AggregateLogical, ReusesSumAndCountForAffineIntegerSums) {
     EXPECT_EQ(aggregate->Aggs()[0].Func, "sum");
     EXPECT_EQ(aggregate->Aggs()[1].Func, "count");
     ASSERT_TRUE(aggregate->Aggs()[0].Arg);
-    ASSERT_TRUE(aggregate->Aggs()[1].Arg);
     EXPECT_EQ(PrintAst(aggregate->Aggs()[0].Arg), "|hits.ResolutionWidth|");
-    EXPECT_EQ(PrintAst(aggregate->Aggs()[1].Arg), "|hits.ResolutionWidth|");
+    // The column cannot be NULL, so its count is count(*).
+    EXPECT_FALSE(aggregate->Aggs()[1].Arg);
 
-    // Both arguments are the column itself, so no project materializes them.
+    // The argument is the column itself, so no project materializes it.
     // Without the rewrite one would hold 90 independently computed arguments.
     EXPECT_FALSE(TMaybeOp<TProjectOperator>(aggregate->Input()));
 

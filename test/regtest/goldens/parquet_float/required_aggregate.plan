@@ -1,4 +1,4 @@
 project (c, cf, lo, hi)
-└─ aggregate aggs=[count_0=count, count_1=count, min_0=min, max_0=max]
+└─ aggregate aggs=[count_0=count, min_0=min, max_0=max]
    └─ filter (! (call qdb_in_list |r.id| 7 12))
       └─ source r AS r row-groups (! (call qdb_in_list |r.id| 7 12))

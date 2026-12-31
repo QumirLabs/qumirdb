@@ -1,4 +1,4 @@
 project (count_1, a, sd)
-└─ aggregate keys=[t.count_1] aggs=[sum_1=sum, count_0=count, sum_2=sum, sum_3=sum, count_2=count]
+└─ aggregate keys=[t.count_1] aggs=[sum_1=sum, count_0=count, sum_2=sum, sum_3=sum]
    └─ project (t.count_1, t.y, arg_1, arg_2)
       └─ source t AS t

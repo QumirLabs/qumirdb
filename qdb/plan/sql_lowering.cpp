@@ -519,20 +519,13 @@ std::expected<NAst::TExprPtr, TError> TAggCollector::Rewrite(NQumir::NAst::TType
     return expr;
 }
 
-bool TAggCollector::IsIntegerColumn(const NAst::TExprPtr& expr) const {
+NAst::TTypePtr TAggCollector::ColumnType(const NAst::TExprPtr& expr) const {
     auto ident = NAst::TMaybeNode<NAst::TIdentExpr>(expr);
-    if (!ident || !InputSchema_) {
-        return false;
-    }
-    NAst::TTypePtr type = nullptr;
-    for (const auto& [name, candidate] : InputSchema_->Fields) {
-        if (name == ident.Cast()->Name) {
-            type = candidate;
-            break;
-        }
-    }
-    type = UnwrapNamedValueType(UnwrapNullableType(type));
-    return static_cast<bool>(MaybeIntegerType(type));
+    return ident ? FieldType(InputSchema_, ident.Cast()->Name) : nullptr;
+}
+
+bool TAggCollector::IsIntegerColumn(const NAst::TExprPtr& expr) const {
+    return static_cast<bool>(MaybeIntegerType(UnwrapNamedValueType(UnwrapNullableType(ColumnType(expr)))));
 }
 
 NAst::TExprPtr TAggCollector::EmitPlain(
@@ -540,6 +533,12 @@ NAst::TExprPtr TAggCollector::EmitPlain(
     NAst::TExprPtr arg,
     TLocation loc)
 {
+    if (func == "count") {
+        // A column that cannot be NULL has a value in every row.
+        if (const auto type = ColumnType(arg); type && !IsNullableType(type)) {
+            arg = nullptr;
+        }
+    }
     TPlainAggKey key{
         .Func = func,
         .Arg = arg ? NAst::NCore::PrintAst(arg) : std::string("*"),
@@ -667,35 +666,15 @@ std::expected<NAst::TExprPtr, TError> TAggCollector::EmitStddevSamp(NQumir::NAst
         return needsCast ? CastF64(types, std::move(argLoc), std::move(arg)) : arg;
     };
 
-    std::string sumName = Names_.Next("sum");
-    Specs_.push_back({
-        .Name = sumName,
-        .Func = "sum",
-        .Arg = valueArg(loc),
-    });
-
-    std::string sumSqName = Names_.Next("sum");
-    auto squared = Binary(loc, "*", valueArg(loc), valueArg(loc));
-    Specs_.push_back({
-        .Name = sumSqName,
-        .Func = "sum",
-        .Arg = std::move(squared),
-    });
-
-    std::string countName = Names_.Next("count");
-    Specs_.push_back({
-        .Name = countName,
-        .Func = "count",
-        .Arg = CloneExpr(agg.Arg),
-    });
-
-    auto count = Ident(loc, countName);
-    auto countF = CastF64(types, loc, Ident(loc, countName));
+    auto sum = EmitPlain("sum", valueArg(loc), loc);
+    auto sumSq = EmitPlain("sum", Binary(loc, "*", valueArg(loc), valueArg(loc)), loc);
+    auto count = EmitPlain("count", CloneExpr(agg.Arg), loc);
+    auto countF = CastF64(types, loc, CloneExpr(count));
     auto numerator = Binary(loc, "-",
-        Ident(loc, sumSqName),
+        std::move(sumSq),
         Binary(loc, "/",
-            Binary(loc, "*", Ident(loc, sumName), Ident(loc, sumName)),
-            CastF64(types, loc, Ident(loc, countName))));
+            Binary(loc, "*", CloneExpr(sum), CloneExpr(sum)),
+            CastF64(types, loc, CloneExpr(count))));
     auto variance = Binary(loc, "/",
         std::move(numerator),
         Binary(loc, "-", std::move(countF), F64Literal(types, loc, 1.0)));
@@ -796,18 +775,14 @@ std::expected<NAst::TExprPtr, TError> TAggCollector::Emit(NQumir::NAst::TTypeFac
     // avg has no aggregate kernel; express it as sum / count. The count is over the
     // argument (not count(*)): SQL avg(x) ignores rows where x IS NULL.
     if (agg.Func == "avg") {
-        std::string sumName = Names_.Next("sum");
-        Specs_.push_back({ .Name = sumName, .Func = "sum", .Arg = agg.Arg });
-        std::string countName = Names_.Next("count");
-        Specs_.push_back({ .Name = countName, .Func = "count", .Arg = CloneExpr(agg.Arg) });
-
-        NAst::TExprPtr count = Ident(loc, countName);
+        auto sum = EmitPlain("sum", agg.Arg, loc);
+        auto count = EmitPlain("count", CloneExpr(agg.Arg), loc);
         if (!IsDecimalExprHint(agg.Arg)) {
             count = NQumir::MakeIntrusive<NAst::TCastExpr>(
                 loc, std::move(count), types.MakeFloat());
         }
         return NQumir::MakeIntrusive<NAst::TBinaryExpr>(
-            loc, NAst::TOperator('/'), Ident(loc, sumName), std::move(count));
+            loc, NAst::TOperator('/'), std::move(sum), std::move(count));
     }
 
     if (arg && (agg.Func == "sum" || agg.Func == "min" || agg.Func == "max")

@@ -120,6 +120,8 @@ public:
     SlotTypes(NQumir::NAst::TTypeFactory& types) const;
 
 private:
+    // The type of an input column; null for any other expression.
+    NQumir::NAst::TTypePtr ColumnType(const NQumir::NAst::TExprPtr& expr) const;
     bool IsIntegerColumn(const NQumir::NAst::TExprPtr& expr) const;
     NQumir::NAst::TExprPtr EmitPlain(
         const std::string& func,

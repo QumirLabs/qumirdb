@@ -7,6 +7,7 @@
   "variants": ["single", "threaded", "js"],
   "cases": {
     "avg_computed.sql": {"order": "unordered"},
+    "count_of_not_null.sql": {"order": "unordered"},
     "global_equal_arguments.sql": {"order": "ordered"}
   }
 }
