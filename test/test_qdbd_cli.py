@@ -404,7 +404,7 @@ class TestQdbdCli(unittest.TestCase):
 
 @unittest.skipIf(QDB is None, "no qdb")
 class TestQdbInterrupt(unittest.TestCase):
-    """SIGINT cancels the statement that qdb runs and ends qdb at the prompt."""
+    """SIGINT cancels the statement that qdb runs and clears the typed lines at the prompt."""
 
     def test_sigint_cancels_the_running_statement(self):
         data = endless_data(self)
@@ -451,15 +451,17 @@ class TestQdbInterrupt(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, err)
         self.assertIn("Returned 0 rows", err)
 
-    def test_sigint_at_the_prompt_ends_qdb(self):
+    def test_sigint_at_the_prompt_clears_the_typed_lines(self):
         proc = start_qdb(self)
-        proc.stdin.write("SELECT 1 AS a;\n")
+        proc.stdin.write("SELECT 1 AS a;\nSELECT 2\n")
         proc.stdin.flush()
-        # The prompt after the answer: the statement has left its SIGINT handler.
-        read_until(proc.stdout, "1\nqdb> ")
+        # The prompt of a statement's second line: the first statement has left its SIGINT handler.
+        read_until(proc.stdout, "SELECT 2\n  ..> ")
         proc.send_signal(signal.SIGINT)
-        proc.communicate(timeout=60)
-        self.assertEqual(proc.returncode, -signal.SIGINT)
+        read_until(proc.stdout, "qdb> ")
+        out, err = proc.communicate("SELECT 6 * 7 AS answer;\n", timeout=60)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertIn("42", out)
 
 
 @unittest.skipIf(not CONNECT, "qdb is built without the client library")
