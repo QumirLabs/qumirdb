@@ -166,6 +166,10 @@ TEST(SchedulerScanSplit, AutoRespectsSerialExecutionAndExplicitOverrides) {
     EXPECT_EQ(ChooseScanTaskCount(RowGroups(), settings, false), 4u);
     settings.Scheduler.WorkerCount = 1;
     EXPECT_EQ(ChooseScanTaskCount(RowGroups(), settings, false), 1u);
+    // The plan width, not the threads, sizes the split.
+    settings.Scheduler.PlanWidth = 4;
+    EXPECT_EQ(ChooseScanTaskCount(RowGroups(), settings, false), 4u);
+    settings.Scheduler.PlanWidth = 0;
     settings.Scheduler.WorkerCount = 4;
     settings.ScanSplit.Strategy = EScanSplitStrategy::SerialRead;
     EXPECT_EQ(ChooseScanTaskCount(RowGroups(), settings, false), 1u);

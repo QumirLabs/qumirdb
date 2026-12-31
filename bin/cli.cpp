@@ -466,11 +466,11 @@ int ExecutePlan(
         plan, prepared.Types, config.Engine.Scheduler, diagnostics, annotation);
     auto buildElapsed = std::chrono::steady_clock::now() - buildStart;
     const auto backend = config.Engine.Scheduler.Kernel.Backend;
-    auto llvmStart = std::chrono::steady_clock::now();
+    auto jitStart = std::chrono::steady_clock::now();
     NQdb::FinalizeKernels(
         lowered.Kernels, lowered.Types, lowered.Annotation, backend, diagnostics,
         config.Engine.Scheduler.Jit.CacheDir, config.Engine.Scheduler.Jit.Perf);
-    auto llvmElapsed = std::chrono::steady_clock::now() - llvmStart;
+    auto jitElapsed = std::chrono::steady_clock::now() - jitStart;
 
     const auto schema = SchemaFromType(lowered.OutputType);
     const auto sink = MakeSink(schema, config.Format);
@@ -498,7 +498,7 @@ int ExecutePlan(
             std::chrono::duration<double>(planElapsed).count(),
             std::chrono::duration<double>(buildElapsed).count(),
             backend == NQdb::EKernelBackend::Vm ? "VmPrepare" : "Jit",
-            std::chrono::duration<double>(llvmElapsed).count());
+            std::chrono::duration<double>(jitElapsed).count());
         std::cerr << "Cpu: " << cpuElapsed.count() << " seconds\n";
     }
     PrintReturned(
@@ -1014,8 +1014,8 @@ void PrintHelp() {
         "  --connect <host:port>[,...]  Run the statements on qdbd, at the first endpoint that connects\n"
         "                               (not with --data, --config, --section:key=value, --verbose,\n"
         "                               --sexpr, --explain-mode sexpr|both, --plan-export or \\d)\n"
-        "  --plan-width <n>             With --connect: the workers qdbd plans for, 1..4096\n"
-        "                               (default: its setting; a local run uses --scheduler:workers)\n"
+        "  --plan-width <n>             With --connect: the workers qdbd plans for\n"
+        "                               (default: its setting; a local run uses --scheduler:plan_width)\n"
 #endif
         "  --format <spec>              Output format (default: console)\n"
         "    console                    Aligned table (PostgreSQL style)\n"
@@ -1119,9 +1119,8 @@ int main(int argc, char** argv) {
             const std::string_view text = argv[++i];
             size_t width = 0;
             const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), width);
-            // The range of qdbd: it answers 400 outside of it.
-            if (ec != std::errc() || end != text.data() + text.size() || width < 1 || width > 4096) {
-                std::cerr << "Invalid --plan-width '" << text << "' (an integer in [1, 4096])\n";
+            if (ec != std::errc() || end != text.data() + text.size()) {
+                std::cerr << "Invalid --plan-width '" << text << "' (a positive integer)\n";
                 return 1;
             }
             config.PlanWidth = width;
@@ -1170,7 +1169,7 @@ int main(int argc, char** argv) {
         return RunConnected(queryFile, config, configPath.has_value() || !overrides.empty());
     }
     if (config.PlanWidth) {
-        std::cerr << "--plan-width requires --connect (a local run sets its workers with --scheduler:workers)\n";
+        std::cerr << "--plan-width requires --connect (a local run uses --scheduler:plan_width)\n";
         return 1;
     }
 #endif
