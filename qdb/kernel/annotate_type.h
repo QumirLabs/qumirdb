@@ -9,7 +9,9 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace NQdb {
@@ -75,24 +77,59 @@ TAnnotationContext MakeAnnotationContext(
 // planning-time function.
 void EraseTemporalTypes(NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TExprPtr& ast);
 
-// Lightweight SQL type inference for a Project/filter/aggregate expression over
-// `inputType`. Operators use local promotion rules; catalog calls use the reusable
-// resolver in TAnnotationContext. No AST rewrite is performed, and NULL propagates as
-// if ExpandNullable had already run. The logical AST therefore stays clean for passes
-// such as equi-join extraction. An untyped NULL value (`SELECT NULL AS x`) is
-// NULL[INTEGER], as in ExpandKernelValue. Throws on a null expression.
-NQumir::NAst::TTypePtr AnnotateExprType(
-    NQumir::NAst::TTypeFactory& types,
-    const NQumir::NAst::TExprPtr& expr,
-    const NQumir::NAst::TStructType& inputType,
-    const TAnnotationContext& annotation);
+// The SQL types of the expressions over one schema: the upper of the two type levels, which
+// knows Nullable, DECIMAL, REAL and dates (docs/arch/kernel-compilation-phases.md). A node is
+// typed once, by local promotion rules, a call by the resolver of the context.
+//
+// The types stay beside the tree, not on its nodes: plans share a node between schemas, and
+// Qumir reads the type of an operation as a conversion. A node is known by its address, so
+// the expressions must outlive the table.
+class TExprTypes {
+public:
+    TExprTypes(
+        NQumir::NAst::TTypeFactory& types,
+        const NQumir::NAst::TStructType& schema,
+        const TAnnotationContext& annotation);
 
-// Annotates every node in an expression tree with the same rule-based type
-// inference used by kernels. Integer literals adopt the adjacent integer
-// operand type when their value fits it, matching Qumir overload resolution. A
-// node that cannot be typed, such as a call to a function outside the catalog,
-// keeps its type.
-NQumir::NAst::TTypePtr AnnotateExprTreeTypes(
+    // Null for an untyped NULL and for a column outside the schema. Throws a TError for an
+    // operation SQL does not have.
+    NQumir::NAst::TTypePtr Of(const NQumir::NAst::TExprPtr& expr);
+
+    // Whether `values` (the branches of a CASE, the arguments of a COALESCE, the constants of an
+    // IN list) meet in REAL: one of them is a REAL and PostgreSQL converts the others to it.
+    bool MeetInReal(std::span<const NQumir::NAst::TExprPtr> values);
+
+    // The type in which a kernel compares two integers or floats, null for any other pair.
+    NQumir::NAst::TTypePtr CommonNumber(const NQumir::NAst::TExprPtr& left, const NQumir::NAst::TExprPtr& right);
+
+private:
+    NQumir::NAst::TTypePtr Infer(const NQumir::NAst::TExprPtr& expr);
+    NQumir::NAst::TTypePtr InferUnary(const NQumir::NAst::TUnaryExpr& node);
+    NQumir::NAst::TTypePtr InferBinary(const NQumir::NAst::TBinaryExpr& node);
+    NQumir::NAst::TTypePtr InferCast(const NQumir::NAst::TCastExpr& node);
+    NQumir::NAst::TTypePtr InferCall(const NQumir::NAst::TExprPtr& expr);
+    NQumir::NAst::TTypePtr InferIf(const NQumir::NAst::TIfExpr& node);
+
+    // The value type `values` meet in, null when all of them are untyped NULLs.
+    NQumir::NAst::TTypePtr CommonType(std::span<const NQumir::NAst::TExprPtr> values);
+
+    // Whether PostgreSQL converts the value to REAL beside a REAL: a NULL, an integer, a decimal,
+    // a REAL, IsNumericArithmetic, or a CASE of such values.
+    bool AbsorbedByReal(const NQumir::NAst::TExprPtr& expr);
+
+    // Arithmetic of fractional literals, integers and decimals: PostgreSQL types it NUMERIC, qdb
+    // DOUBLE. A REAL or DOUBLE operand makes it a float in both, so it is not NUMERIC.
+    bool IsNumericArithmetic(const NQumir::NAst::TExprPtr& expr);
+
+    NQumir::NAst::TTypeFactory& Types_;
+    const NQumir::NAst::TStructType& Schema_;
+    const TAnnotationContext& Annotation_;
+    std::unordered_map<const NQumir::NAst::TExpr*, NQumir::NAst::TTypePtr> Table_;
+};
+
+// The type of a projected, filter or aggregate expression over `inputType`. An untyped NULL
+// (`SELECT NULL AS x`) is NULL[INTEGER], as in ExpandKernelValue. Throws on a null expression.
+NQumir::NAst::TTypePtr AnnotateExprType(
     NQumir::NAst::TTypeFactory& types,
     const NQumir::NAst::TExprPtr& expr,
     const NQumir::NAst::TStructType& inputType,
@@ -110,12 +147,6 @@ struct TDecimalLiteral {
 
 std::optional<TDecimalLiteral> DecimalLiteralOf(const NQumir::NAst::TExprPtr& e);
 
-// Effective common type used by a numeric binary operator/comparison after
-// AnnotateExprTreeTypes. Returns nullptr for a non-numeric or incompatible pair.
-NQumir::NAst::TTypePtr EffectiveBinaryNumericType(
-    const NQumir::NAst::TExprPtr& left,
-    const NQumir::NAst::TExprPtr& right);
-
 // Heavy rewrite, run once per kernel just before compilation (never during logical
 // planning). Rewrites null-strict ops/calls/casts, AND/OR (SQL 3VL) and CASE/`if`
 // branches so nullability is explicit in the AST (guards on `.Valid`, results wrapped
@@ -127,7 +158,7 @@ std::pair<NQumir::NAst::TExprPtr, NQumir::NAst::TTypePtr> ExpandNullable(
     const NQumir::NAst::TStructType& inputType,
     const TAnnotationContext& annotation);
 
-// Whether ExpandNullable makes a call NULL whenever its argument `index` is NULL.
+// Whether a kernel makes a call NULL whenever its argument `index` is NULL.
 // Calls with their own NULL semantics (`qdb_is_null`, `coalesce`, ...) are not
 // strict; an IN list is NULL for a NULL operand, but a NULL item does not decide it.
 bool IsNullStrictCallArgument(const std::string& name, size_t index);
@@ -143,8 +174,10 @@ struct TDictTable {
     NQumir::NAst::TExprPtr Predicate;
 };
 
-// Final expression rewrite for kernel compilation. Applies the existing nullable
-// normalization and then qdb-only decimal erasure (Decimal -> qumirdb.oz BinInt).
+// The rewrite of an expression for a kernel, run just before the compilation, never during
+// planning: the plan stays clean for passes such as equi-join extraction. Its result has no
+// SQL type: NULLs are guards on `.Valid`, DECIMALs scaled integers, dates integers. Returns
+// it with its SQL type; `expr` is not changed, and is the result when nothing in it is to be.
 // With `tables`, the predicates over one dictionary column move into dictionary tables.
 std::pair<NQumir::NAst::TExprPtr, NQumir::NAst::TTypePtr> ExpandKernelExpr(
     NQumir::NAst::TTypeFactory& types,

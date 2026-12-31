@@ -8,6 +8,7 @@
 #include <qdb/kernel/vm_function.h>
 #include <qdb/plan/clone_expr.h>
 #include <qdb/plan/internal_names.h>
+#include <qdb/plan/ops/operator.h>
 #include <qdb/plan/passes/flatten_conjuncts.h>
 #include <qdb/plan/passes/flatten_disjuncts.h>
 #include <qdb/modules/qumirdb.h>
@@ -28,16 +29,21 @@
 #include <bit>
 #include <charconv>
 #include <cmath>
+#include <expected>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -47,14 +53,6 @@ using namespace NQumir::NAst;
 using namespace NQumir::NAst::NLiterals;
 
 namespace {
-
-// TError carries its text in Location/Children, not Msg, so what() is empty for the
-// generic std::exception catch. Re-throw with the full ToString() flattened into Msg
-// so both what() and ToString() are informative wherever the error is caught.
-[[noreturn]] void ThrowTyping(std::string_view stage, const NQumir::TError& cause) {
-    throw NQumir::TError(
-        "project type inference [" + std::string(stage) + "]: " + cause.ToString());
-}
 
 [[noreturn]] void ThrowTyping(std::string_view stage, const std::string& cause) {
     throw NQumir::TError(
@@ -466,6 +464,14 @@ TAnnotationContext MakeAnnotationContext(
 
 namespace {
 
+// The name of the function that a call names, empty for any other node.
+const std::string& CalleeName(const TExprPtr& e) {
+    static const std::string none;
+    auto call = TMaybeNode<TCallExpr>(e);
+    auto callee = TMaybeNode<TIdentExpr>(call ? call.Cast()->Callee().Get() : nullptr);
+    return callee ? callee.Cast()->Name : none;
+}
+
 // Remembered and exact catalog declarations first; otherwise the Qumir annotator
 // resolves the overload, as for a coercion.
 TTypePtr ExternalReturnType(
@@ -591,15 +597,7 @@ TExprPtr MakeNull(TLocation loc) {
 
 // A bare SQL NULL desugars to `qdb_sql_null()`; a missing CASE ELSE is a null child.
 bool IsNullLiteral(const TExprPtr& e) {
-    if (!e) {
-        return true;
-    }
-    if (auto call = TMaybeNode<TCallExpr>(e)) {
-        if (auto id = TMaybeNode<TIdentExpr>(call.Cast()->Callee())) {
-            return id.Cast()->Name == "qdb_sql_null";
-        }
-    }
-    return false;
+    return !e || CalleeName(e) == "qdb_sql_null";
 }
 
 } // namespace
@@ -618,12 +616,7 @@ bool IsNullOnly(const TExprPtr& e) {
     if (auto bin = TMaybeNode<TBinaryExpr>(e)) {
         return IsNullOnly(bin.Cast()->Left()) && IsNullOnly(bin.Cast()->Right());
     }
-    if (auto call = TMaybeNode<TCallExpr>(e)) {
-        auto id = TMaybeNode<TIdentExpr>(call.Cast()->Callee());
-        return id && id.Cast()->Name == "coalesce" &&
-            std::ranges::all_of(call.Cast()->Args(), IsNullOnly);
-    }
-    return false;
+    return CalleeName(e) == "coalesce" && std::ranges::all_of(TMaybeNode<TCallExpr>(e).Cast()->Args(), IsNullOnly);
 }
 
 namespace {
@@ -639,16 +632,6 @@ bool IsUntypedNull(const TExprPtr& e, const TTypePtr& type) {
 // fixed-width column composes with the operators and outputs downstream.
 TTypePtr UntypedNullValueType(NQumir::NAst::TTypeFactory& types) {
     return types.MakeInteger(TIntegerType::I32);
-}
-
-// Calls whose result is NOT null-strict (never wrapped by the pass): they return a
-// non-null bool or have bespoke NULL semantics handled in qumirdb.oz / elsewhere.
-// SimplifyOuterJoins relies on this list: every call outside it is assumed null-strict.
-// A future non-strict function (one that can return non-NULL on a NULL argument, such as
-// concat, greatest, least) must be added here, or the pass will drop rows.
-bool IsExcludedCall(const std::string& name) {
-    return name == "qdb_is_null" || name == "qdb_is_true" ||
-           name == "coalesce" || name == "nullif" || name == "nvl" || name == "ifnull";
 }
 
 // SQL string functions that produce new bytes: `strcat` (the parser's `a || b`),
@@ -672,6 +655,17 @@ bool IsComparison(TOperator op) {
 bool IsLogical(TOperator op) { return op == "&&" || op == "||"; }
 
 TTypePtr ValueType(const TTypePtr& t) { return t ? UnwrapNullableType(t) : t; }
+
+// Whether a value of the planner type may be NULL; an untyped NULL has no type.
+bool MayBeNull(const TTypePtr& type) {
+    return !type || IsNullableType(type);
+}
+
+// SQL NULL propagation: an operand that may be NULL makes the result Nullable.
+TTypePtr WithNulls(NQumir::NAst::TTypeFactory& types, const TTypePtr& type, bool nulls) {
+    return type && nulls ? MakeNullableType(types, UnwrapNullableType(type)) : type;
+}
+
 // The type a value cast targets before ExpandDecimal runs. A decimal keeps its precision
 // and scale: its erased storage type could not tell the decimal pass which scale to
 // convert the operand to.
@@ -704,38 +698,12 @@ std::pair<TExprPtr, TTypePtr> TypeUntypedNull(
     };
 }
 
-std::string PlanTypeKey(const TTypePtr& type) {
-    if (!type) {
-        return "unknown";
-    }
-    if (auto decimal = DecimalSpecOfValueType(type)) {
-        return "Decimal::" + std::to_string(decimal->Precision) + "," +
-            std::to_string(decimal->Scale);
-    }
-    if (IsNullableType(type)) {
-        return "Nullable::" + PlanTypeKey(UnwrapNullableType(type));
-    }
-    return TypeKey(type);
-}
-
-// SQL null propagation: any nullable (or bare-NULL) operand makes the result Nullable.
-TTypePtr Propagate(NQumir::NAst::TTypeFactory& types, std::initializer_list<TTypePtr> operands, const TTypePtr& R) {
-    if (!R) {
-        return R;
-    }
-    bool nullable = IsNullableType(R);
-    for (const auto& t : operands) {
-        nullable = nullable || !t || IsNullableType(t);
-    }
-    TTypePtr base = UnwrapNullableType(R);
-    return nullable ? MakeNullableType(types, base) : base;
-}
-
+// Of value types, through the names of qumirdb.oz.
 bool IsInt(const TTypePtr& t) {
-    return static_cast<bool>(MaybeIntegerType(t));
+    return static_cast<bool>(MaybeIntegerType(UnwrapNamedValueType(t)));
 }
 bool IsFloat(const TTypePtr& t) {
-    return static_cast<bool>(TMaybeType<TFloatType>(t));
+    return static_cast<bool>(TMaybeType<TFloatType>(UnwrapNamedValueType(t)));
 }
 
 // A TIMESTAMP or an INTERVAL: microseconds, with operators of their own.
@@ -744,18 +712,22 @@ bool IsMicros(const TTypePtr& type) {
 }
 
 bool IsReal(const TTypePtr& t) {
-    auto floating = TMaybeType<TFloatType>(t);
+    auto floating = TMaybeType<TFloatType>(UnwrapNamedValueType(t));
     return floating && floating.Cast()->Width == TFloatType::F32;
+}
+
+// A number PostgreSQL computes exactly: an integer or a decimal.
+bool IsExactNumber(const TTypePtr& t) {
+    return IsDecimalType(t) || (IsInt(t) && !IsTemporalType(t));
 }
 
 // One operand REAL and the other another number (value types). PostgreSQL has REAL
 // operators only for two REAL operands and widens REAL to DOUBLE PRECISION otherwise.
 bool MixesReal(const TTypePtr& a, const TTypePtr& b) {
     auto isNumber = [](const TTypePtr& t) {
-        return t && (DecimalSpecOfValueType(t) || IsInt(UnwrapNamedValueType(t))
-            || IsFloat(UnwrapNamedValueType(t)));
+        return IsDecimalType(t) || IsInt(t) || IsFloat(t);
     };
-    return isNumber(a) && isNumber(b) && IsReal(UnwrapNamedValueType(a)) != IsReal(UnwrapNamedValueType(b));
+    return isNumber(a) && isNumber(b) && IsReal(a) != IsReal(b);
 }
 
 // Whether `e` is an integer literal whose value `type` can represent (Qumir's
@@ -783,18 +755,11 @@ TTypePtr NumericPreservingUnaryCall(
     if (name != "abs" || argTypes.size() != 1) {
         return nullptr;
     }
-    TTypePtr value = ValueType(argTypes[0]);
-    if (!value) {
-        return nullptr;
-    }
-    if (DecimalSpecOfValueType(value)) {
+    const TTypePtr value = ValueType(argTypes[0]);
+    if (IsDecimalType(value)) {
         return value;
     }
-    value = UnwrapNamedValueType(value);
-    if (IsInt(value) || IsFloat(value)) {
-        return value;
-    }
-    return nullptr;
+    return IsInt(value) || IsFloat(value) ? UnwrapNamedValueType(value) : nullptr;
 }
 
 // Mirrors qumir NTypeAnnotation::CommonNumericType + WideningIntOK for the types qdb sees
@@ -864,6 +829,14 @@ bool IsDecimalQuotientDouble(const TDecimalSpec& left, const TDecimalSpec& right
     return DecimalDivisionSpec(left, right).Scale < left.Scale;
 }
 
+// The DECIMAL that holds the values of both operands: the larger scale and the larger integer
+// part, with `carry` digits more for a sum.
+TDecimalSpec CommonDecimalSpec(const TDecimalSpec& l, const TDecimalSpec& r, int32_t carry = 0) {
+    const int32_t scale = std::max(l.Scale, r.Scale);
+    const int32_t intDigits = std::max(l.Precision - l.Scale, r.Precision - r.Scale);
+    return {.Precision = std::min(MaxDecimalPrecision, intDigits + scale + carry), .Scale = scale};
+}
+
 } // namespace
 
 std::optional<TDecimalLiteral> DecimalLiteralOf(const TExprPtr& e) {
@@ -930,6 +903,15 @@ TDecimalSpec IntegerDecimalSpec(TExprPtr e, const TTypePtr& type) {
     return {.Precision = IntegerDecimalDigits(*MaybeIntegerType(type).Cast()), .Scale = 0};
 }
 
+// The digits an operand of a decimal operation brings: its own spec, DECIMAL(w, 0) for an
+// integer, and the widest precision for a float literal no decimal holds.
+TDecimalSpec DecimalOperandSpec(const TExprPtr& e, const TTypePtr& value) {
+    if (auto decimal = DecimalSpecOfValueType(value)) {
+        return *decimal;
+    }
+    return IsInt(value) ? IntegerDecimalSpec(e, value) : TDecimalSpec{.Precision = MaxDecimalPrecision, .Scale = 0};
+}
+
 // A DECIMAL beside a non-literal DOUBLE is an approximate-number operation: as in DuckDB, the
 // decimal is converted to DOUBLE and the result is DOUBLE, instead of rounding the DOUBLE to
 // the decimal's scale. A fractional literal is not such an operand: it is a decimal of its
@@ -937,7 +919,7 @@ TDecimalSpec IntegerDecimalSpec(TExprPtr e, const TTypePtr& type) {
 bool IsDecimalBesideFloat(const std::optional<TDecimalSpec>& dl, const std::optional<TDecimalSpec>& dr,
     const TTypePtr& vl, const TTypePtr& vr)
 {
-    return (dl && !dr && IsFloat(UnwrapNamedValueType(vr))) || (dr && !dl && IsFloat(UnwrapNamedValueType(vl)));
+    return (dl && !dr && IsFloat(vr)) || (dr && !dl && IsFloat(vl));
 }
 
 // A typed REAL literal (a folded constant) is a value, not a literal the query wrote.
@@ -963,12 +945,12 @@ TTypePtr DecimalBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op,
 {
     auto dl = DecimalSpecOfValueType(vl);
     auto dr = DecimalSpecOfValueType(vr);
-    if (dl && !dr && IsFloat(UnwrapNamedValueType(vr))) {
+    if (dl && !dr && IsFloat(vr)) {
         if (auto lit = DecimalLiteralOf(re)) {
             dr = lit->Spec;
             vr = MakeDecimalType(types, lit->Spec);
         }
-    } else if (dr && !dl && IsFloat(UnwrapNamedValueType(vl))) {
+    } else if (dr && !dl && IsFloat(vl)) {
         if (auto lit = DecimalLiteralOf(le)) {
             dl = lit->Spec;
             vl = MakeDecimalType(types, lit->Spec);
@@ -1001,22 +983,13 @@ TTypePtr DecimalBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op,
             ThrowDecimalUnsupported(op, "only decimal % decimal and decimal % integer are implemented");
         }
         // DuckDB's rule: the common scale and the larger integer part of the operands.
-        const TDecimalSpec l = dl ? *dl : IntegerDecimalSpec(le, vl);
-        const TDecimalSpec r = dr ? *dr : IntegerDecimalSpec(re, vr);
-        const int32_t scale = std::max(l.Scale, r.Scale);
-        const int32_t intDigits = std::max(l.Precision - l.Scale, r.Precision - r.Scale);
-        return MakeDecimalType(types, {
-            .Precision = std::min(MaxDecimalPrecision, intDigits + scale),
-            .Scale = scale,
-        });
+        return MakeDecimalType(types, CommonDecimalSpec(DecimalOperandSpec(le, vl), DecimalOperandSpec(re, vr)));
     }
     if (op == "*") {
         if ((!dl && !IsInt(vl)) || (!dr && !IsInt(vr))) {
             ThrowDecimalUnsupported(op, "only decimal * decimal and decimal * integer are implemented");
         }
-        const TDecimalSpec l = dl ? *dl : IntegerDecimalSpec(le, vl);
-        const TDecimalSpec r = dr ? *dr : IntegerDecimalSpec(re, vr);
-        return MakeDecimalType(types, DecimalProductSpec(op, l, r));
+        return MakeDecimalType(types, DecimalProductSpec(op, DecimalOperandSpec(le, vl), DecimalOperandSpec(re, vr)));
     }
     if (op == "+" || op == "-") {
         if (!dl && !IsInt(vl) && !IsFloat(vl)) {
@@ -1027,26 +1000,563 @@ TTypePtr DecimalBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op,
         }
         // A float literal that no decimal holds is converted at the decimal's scale and
         // counts as the decimal's own type.
-        auto operandSpec = [](const std::optional<TDecimalSpec>& spec, const TExprPtr& e,
-            const TTypePtr& v, const TDecimalSpec& other) -> TDecimalSpec
-        {
-            if (spec) {
-                return *spec;
-            }
-            return IsInt(v)
-                ? IntegerDecimalSpec(e, v)
-                : other;
-        };
-        const TDecimalSpec l = operandSpec(dl, le, vl, dr ? *dr : *dl);
-        const TDecimalSpec r = operandSpec(dr, re, vr, dl ? *dl : *dr);
-        const int32_t scale = std::max(l.Scale, r.Scale);
-        const int32_t intDigits = std::max(
-            l.Precision - l.Scale,
-            r.Precision - r.Scale);
-        const int32_t precision = std::min(MaxDecimalPrecision, intDigits + scale + 1);
-        return MakeDecimalType(types, {.Precision = precision, .Scale = scale});
+        const TDecimalSpec l = IsFloat(vl) ? *dr : DecimalOperandSpec(le, vl);
+        const TDecimalSpec r = IsFloat(vr) ? *dl : DecimalOperandSpec(re, vr);
+        return MakeDecimalType(types, CommonDecimalSpec(l, r, /*carry=*/1));
     }
     ThrowDecimalUnsupported(op, "operator is not implemented for decimal values");
+}
+
+bool IsStringValue(const TTypePtr& value) {
+    return TMaybeType<TStringType>(value) || IsDictStringValueType(value);
+}
+
+// PostgreSQL has no operator between a string, a BOOLEAN and a number (or a DATE).
+enum class EOperandClass { String, Boolean, Other };
+
+EOperandClass OperandClass(const TTypePtr& value) {
+    if (IsStringValue(value)) {
+        return EOperandClass::String;
+    }
+    return TMaybeType<TBoolType>(value) ? EOperandClass::Boolean : EOperandClass::Other;
+}
+
+// The type two values of a CASE or COALESCE meet in. The expressions tell an integer literal
+// beside a decimal, which counts by its digits (IntegerDecimalSpec).
+TTypePtr CommonValueType(NQumir::NAst::TTypeFactory& types, const TExprPtr& ea, const TTypePtr& a, const TExprPtr& eb,
+    const TTypePtr& b)
+{
+    if (auto same = CommonTemporalType(types, a, b)) {
+        return same;
+    }
+    if (IsTemporalType(a) || IsTemporalType(b)
+        || OperandClass(UnwrapNamedValueType(a)) != OperandClass(UnwrapNamedValueType(b)))
+    {
+        throw NQumir::TError(eb->Location, "types " + SqlTypeName(a) + " and " + SqlTypeName(b) + " cannot be matched");
+    }
+    const auto da = DecimalSpecOfValueType(a);
+    const auto db = DecimalSpecOfValueType(b);
+    if (IsDecimalBesideFloat(da, db, a, b)) {
+        return UnwrapNamedValueType(da ? b : a);
+    }
+    return da || db
+        ? MakeDecimalType(types, CommonDecimalSpec(DecimalOperandSpec(ea, a), DecimalOperandSpec(eb, b)))
+        : CommonNumeric(a, b);
+}
+
+[[noreturn]] void ThrowNoOperator(TOperator op, const TExprPtr& le, const TTypePtr& vl, const TTypePtr& vr) {
+    const std::string name = op == "=="_op ? "=" : op == "!="_op ? "<>" : op.ToString();
+    throw NQumir::TError(le->Location,
+        "operator does not exist: " + SqlTypeName(vl) + " " + name + " " + SqlTypeName(vr));
+}
+
+// The text of a quoted literal read as a typed constant must be one, as PostgreSQL
+// reports when it types the literal; `at` is where the literal becomes the constant.
+void CheckLiteralText(TLocation at, const std::expected<TExprPtr, std::string>& constant) {
+    if (!constant) {
+        throw NQumir::TError(at, constant.error());
+    }
+}
+
+bool HoldsUntypedNull(const TAnnotationContext& context, const TExprPtr& e) {
+    auto ident = TMaybeNode<TIdentExpr>(e);
+    return ident && context.IsNullColumn && context.IsNullColumn(ident.Cast()->Name);
+}
+
+// A TIMESTAMP compares with a TIMESTAMP, a DATE (cast to TIMESTAMP by CoerceStringLiterals)
+// and a quoted literal, read as a timestamp; an INTERVAL with an INTERVAL only.
+void CheckMicrosComparable(NQumir::NAst::TTypeFactory& types, const TAnnotationContext& context, TOperator op,
+    const TExprPtr& le, const TExprPtr& re, const TTypePtr& vl, const TTypePtr& vr)
+{
+    if (CommonTemporalType(types, vl, vr)) {
+        return;
+    }
+    const bool quotedLeft = IsStringValue(vl);
+    const auto& quoted = quotedLeft ? le : re;
+    const auto* literal = QuotedLiteral(quoted);
+    if (literal && IsTimestampType(quotedLeft ? vr : vl)) {
+        if (!HoldsUntypedNull(context, quotedLeft ? re : le)) {
+            CheckLiteralText(quoted->Location, ParseTimestampLiteral(types, quoted->Location, literal->Value));
+        }
+        return;
+    }
+    ThrowNoOperator(op, le, vl, vr);
+}
+
+// Operands of different classes do not compare. A quoted literal is read as a BOOLEAN
+// beside a BOOLEAN, as a date beside a DATE (both CoerceStringLiterals) and beside an
+// INTEGER, which kernels compare as a day count.
+void CheckComparable(NQumir::NAst::TTypeFactory& types, const TAnnotationContext& context, TOperator op,
+    const TExprPtr& le, const TExprPtr& re, const TTypePtr& lt, const TTypePtr& rt)
+{
+    const TTypePtr vl = UnwrapNamedValueType(ValueType(lt));
+    const TTypePtr vr = UnwrapNamedValueType(ValueType(rt));
+    if (vl && vr && (IsMicros(vl) || IsMicros(vr))) {
+        CheckMicrosComparable(types, context, op, le, re, vl, vr);
+        return;
+    }
+    if (!vl || !vr || OperandClass(vl) == OperandClass(vr)) {
+        return;
+    }
+    const bool quotedLeft = IsStringValue(vl);
+    const auto& quoted = quotedLeft ? le : re;
+    const auto& other = quotedLeft ? vr : vl;
+    auto integer = TMaybeType<TIntegerType>(other);
+    const auto* literal = QuotedLiteral(quoted);
+    if (literal && TMaybeType<TBoolType>(other)) {
+        CheckLiteralText(quoted->Location, ParseBoolLiteral(types, quoted->Location, literal->Value));
+        return;
+    }
+    if (literal && (IsDateType(other) || (integer && integer.Cast()->BitWidth() == 32))) {
+        if (!HoldsUntypedNull(context, quotedLeft ? re : le)) {
+            CheckLiteralText(quoted->Location, ParseDateLiteral(types, quoted->Location, literal->Value));
+        }
+        return;
+    }
+    ThrowNoOperator(op, le, vl, vr);
+}
+
+// PostgreSQL has only date + integer, integer + date, date - integer (a date) and
+// date - date (an integer number of days) for a date operand; the width of a min/max
+// DATE (an i64) carries over to the result. Deliberate deviation: any integer width is a
+// day count, because qdb types integer literals and integer arithmetic as BIGINT.
+TTypePtr DateBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, const TExprPtr& le, const TExprPtr& re,
+    TTypePtr vl, TTypePtr vr)
+{
+    // A literal that fits an INTEGER is one, not a BIGINT.
+    const TTypePtr integer = types.MakeInteger(TIntegerType::I32);
+    if (!IsDateType(vl) && IntLiteralFits(le, integer)) {
+        vl = integer;
+    }
+    if (!IsDateType(vr) && IntLiteralFits(re, integer)) {
+        vr = integer;
+    }
+    auto leftMaybe = MaybeIntegerType(vl);
+    auto rightMaybe = MaybeIntegerType(vr);
+    if (leftMaybe && rightMaybe) {
+        const auto left = leftMaybe.Cast();
+        const auto right = rightMaybe.Cast();
+        const bool leftDate = IsDateType(vl);
+        const bool rightDate = IsDateType(vr);
+        const auto wider = left->BitWidth() > right->BitWidth() ? left->Width : right->Width;
+        if (leftDate && rightDate && op == "-") {
+            return types.MakeInteger(wider);
+        }
+        if (leftDate != rightDate && (op == "+" || (op == "-" && leftDate))) {
+            return MakeDateType(types, wider);
+        }
+    }
+    ThrowNoOperator(op, le, vl, vr);
+}
+
+// TIMESTAMP +- INTERVAL is a TIMESTAMP; TIMESTAMP - TIMESTAMP, INTERVAL +- INTERVAL and
+// INTERVAL * integer an INTERVAL. A day count takes only a constant INTERVAL of whole days,
+// which CoerceStringLiterals checks and turns into its days.
+TTypePtr MicrosBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, const TExprPtr& le, const TExprPtr& re,
+    const TTypePtr& vl, const TTypePtr& vr)
+{
+    const bool plus = op == "+";
+    const bool minus = op == "-";
+    if (IsTimestampType(vl) && IsIntervalType(vr) && (plus || minus)) {
+        return vl;
+    }
+    if (IsIntervalType(vl) && IsTimestampType(vr) && plus) {
+        return vr;
+    }
+    if ((IsTimestampType(vl) && IsTimestampType(vr) && minus) || (IsIntervalType(vl) && IsIntervalType(vr) && (plus || minus))) {
+        return MakeIntervalType(types);
+    }
+    if (op == "*" && ((IsIntervalType(vl) && IsBigintRange(vr)) || (IsBigintRange(vl) && IsIntervalType(vr)))) {
+        return MakeIntervalType(types);
+    }
+    const bool dateLeft = IsDayCountType(vl) && IsIntervalType(vr) && (plus || minus);
+    if (dateLeft || (IsIntervalType(vl) && IsDayCountType(vr) && plus)) {
+        return dateLeft ? vl : vr;
+    }
+    ThrowNoOperator(op, le, vl, vr);
+}
+
+// TIMESTAMP and INTERVAL arithmetic of plain operands `a` and `b`: a checked qumirdb.oz call,
+// as an overflow raises instead of wrapping in i64; nullptr for any other operation.
+TExprPtr MicrosArithmetic(NQumir::NAst::TTypeFactory& types, TOperator op, const TTypePtr& vl, const TTypePtr& vr,
+    TExprPtr a, TExprPtr b, TLocation loc)
+{
+    if (!IsMicros(vl) && !IsMicros(vr)) {
+        return nullptr;
+    }
+    if (op != "*" && (IsDayCountType(vl) || IsDayCountType(vr))) {
+        throw std::logic_error("a day count +- INTERVAL is turned into days by CoerceStringLiterals");
+    }
+    // The result is a TIMESTAMP (overflow kind 0) when exactly one operand is one.
+    const int64_t kind = IsTimestampType(vl) != IsTimestampType(vr) ? 0 : 1;
+    const char* name = op == "+" ? "qdb_temporal_add" : op == "-" ? "qdb_temporal_sub" : "qdb_temporal_mul";
+    const auto wide = [&types, loc](TExprPtr operand, const TTypePtr& type) -> TExprPtr {
+        return IsMicros(type) ? operand : NQumir::MakeIntrusive<TCastExpr>(loc, std::move(operand), types.MakeInteger());
+    };
+    auto literal = NQumir::MakeIntrusive<TNumberExpr>(loc, kind, types);
+    return NQumir::MakeIntrusive<TCallExpr>(loc, NQumir::MakeIntrusive<TIdentExpr>(loc, name),
+        std::vector<TExprPtr>{wide(std::move(a), vl), wide(std::move(b), vr), std::move(literal)});
+}
+
+// `-a` of an INTERVAL `a`: 0 - a, checked, as -INT64_MIN does not exist; nullptr for any other.
+TExprPtr NegatedInterval(NQumir::NAst::TTypeFactory& types, TOperator op, const TTypePtr& type, TExprPtr a,
+    TLocation loc)
+{
+    if (op != "-" || !IsIntervalType(type)) {
+        return nullptr;
+    }
+    auto zero = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types);
+    return MicrosArithmetic(types, op, types.MakeInteger(), type, std::move(zero), std::move(a), loc);
+}
+
+// The type in which a kernel computes two numbers. An integer literal adopts the other
+// operand's integer type when its value fits it (qumir's RetypeIntegerLiteralOperands), and
+// REAL beside another number is computed in DOUBLE PRECISION.
+TTypePtr CommonNumberType(NQumir::NAst::TTypeFactory& types, const TExprPtr& le, const TExprPtr& re, const TTypePtr& vl,
+    const TTypePtr& vr)
+{
+    if (IsInt(vl) && IsInt(vr)) {
+        if (IntLiteralFits(re, vl)) {
+            return vl;
+        }
+        if (IntLiteralFits(le, vr)) {
+            return vr;
+        }
+    }
+    return MixesReal(vl, vr) ? types.MakeFloat() : CommonNumeric(vl, vr);
+}
+
+// The plain (non-null-propagated) result value type of a binary op, matching qumir's
+// AnnotateBinary: `/` -> a float (the common one, else DOUBLE), `+ - * %`/bitwise ->
+// CommonNumberType, comparisons/logical -> bool.
+TTypePtr BinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, const TExprPtr& le, const TExprPtr& re,
+    const TTypePtr& lt, const TTypePtr& rt)
+{
+    if (IsComparison(op) || IsLogical(op)) {
+        return types.Make<TBoolType>();
+    }
+    TTypePtr vl = UnwrapNamedValueType(ValueType(lt));
+    TTypePtr vr = UnwrapNamedValueType(ValueType(rt));
+    if (IsMicros(vl) || IsMicros(vr)) {
+        return MicrosBinaryValueType(types, op, le, re, vl, vr);
+    }
+    if (vl && vr && (OperandClass(vl) != OperandClass(vr) || OperandClass(vl) == EOperandClass::Boolean)) {
+        ThrowNoOperator(op, le, vl, vr);
+    }
+    if (IsDateType(vl) || IsDateType(vr)) {
+        return DateBinaryValueType(types, op, le, re, vl, vr);
+    }
+    if (auto decimal = DecimalBinaryValueType(types, op, le, re, ValueType(lt), ValueType(rt))) {
+        return decimal;
+    }
+    if (op == "+" && (TMaybeType<TStringType>(vl) || TMaybeType<TStringType>(vr))) {
+        return types.Make<TStringType>(); // string concatenation
+    }
+    const TTypePtr common = CommonNumberType(types, le, re, vl, vr);
+    return op != "/" || IsFloat(common) ? common : types.MakeFloat();
+}
+
+// BinaryValueType of an operation with a bare-NULL operand (null type). A null-strict
+// operator turns it into NULL whatever the NULL stands for, so the operand only has to give
+// the operation a result type. It takes the other operand's type, except next to a decimal
+// in `*`: a decimal there would double the precision and scale, so such a NULL is an
+// integer, as SQL types a bare NULL.
+TTypePtr BinaryValueTypeWithNull(NQumir::NAst::TTypeFactory& types, TOperator op, const TExprPtr& le, const TExprPtr& re,
+    const TTypePtr& lt, const TTypePtr& rt)
+{
+    TTypePtr nullType = lt ? lt : rt;
+    // Beside a DATE or TIMESTAMP the NULL is what may be added to it or subtracted from it.
+    const bool added = op == "+" || (op == "-" && !rt);
+    if (op == "*" && nullType && DecimalSpecOfValueType(ValueType(nullType))) {
+        nullType = types.MakeInteger(TIntegerType::I32);
+    } else if ((added && IsDateType(nullType)) || (op == "*" && IsIntervalType(nullType))) {
+        nullType = types.MakeInteger(TIntegerType::I32);
+    } else if (added && IsTimestampType(nullType)) {
+        nullType = MakeIntervalType(types);
+    }
+    return BinaryValueType(types, op, le, re, lt ? lt : nullType, rt ? rt : nullType);
+}
+
+// SQL `%` on exact numbers and decimal `/` have no value for a zero divisor, and unlike
+// DOUBLE (NaN, infinity) their result types cannot stand for one. They yield NULL, as in
+// DuckDB. PostgreSQL raises "division by zero"; qdb has no runtime error channel yet.
+bool IsNullOnZeroDivisor(TOperator op, const TTypePtr& value) {
+    return op == "%" ? IsExactNumber(value) : op == "/" && IsDecimalType(value);
+}
+
+// Anything but a non-zero numeric literal can be a zero divisor.
+bool MayBeZero(const TExprPtr& divisor) {
+    auto n = TMaybeNode<TNumberExpr>(divisor);
+    if (!n) {
+        return true;
+    }
+    return n.Cast()->IsFloat()
+        ? n.Cast()->FloatValue == 0.0
+        : n.Cast()->IntValue == 0;
+}
+
+} // namespace
+
+TExprTypes::TExprTypes(
+    NQumir::NAst::TTypeFactory& types,
+    const TStructType& schema,
+    const TAnnotationContext& annotation)
+    : Types_(types)
+    , Schema_(schema)
+    , Annotation_(annotation)
+{}
+
+TTypePtr TExprTypes::Of(const TExprPtr& expr) {
+    // A NULL is not in the table: the enclosing node supplies its type.
+    if (IsNullLiteral(expr)) {
+        return nullptr;
+    }
+    if (auto found = Table_.find(expr.Get()); found != Table_.end()) {
+        return found->second;
+    }
+    const TTypePtr type = Infer(expr);
+    Table_.emplace(expr.Get(), type);
+    return type;
+}
+
+TTypePtr TExprTypes::Infer(const TExprPtr& expr) {
+    if (auto ident = TMaybeNode<TIdentExpr>(expr)) {
+        // Null for an unknown column, which is tolerated when nested (NULL propagates).
+        return SqlValueType(Types_, FieldType(&Schema_, ident.Cast()->Name));
+    }
+    if (TMaybeNode<TStringLiteralExpr>(expr)) {
+        return Types_.Make<TStringType>();
+    }
+    if (TMaybeNode<TNumberExpr>(expr)) {
+        return expr->Type;
+    }
+    if (auto unary = TMaybeNode<TUnaryExpr>(expr)) {
+        return InferUnary(*unary.Cast());
+    }
+    if (auto binary = TMaybeNode<TBinaryExpr>(expr)) {
+        return InferBinary(*binary.Cast());
+    }
+    if (auto cast = TMaybeNode<TCastExpr>(expr)) {
+        return InferCast(*cast.Cast());
+    }
+    if (TMaybeNode<TCallExpr>(expr)) {
+        return InferCall(expr);
+    }
+    if (auto branch = TMaybeNode<TIfExpr>(expr)) {
+        return InferIf(*branch.Cast());
+    }
+    return nullptr;
+}
+
+TTypePtr TExprTypes::InferUnary(const TUnaryExpr& node) {
+    const TTypePtr operand = Of(node.Operand);
+    const TTypePtr value = UnwrapNamedValueType(ValueType(operand));
+    const bool intervalMinus = node.Operator == "-"_op && IsIntervalType(value);
+    if ((IsTemporalType(value) && !intervalMinus)
+        || (value && node.Operator != "!"_op && OperandClass(value) != EOperandClass::Other))
+    {
+        throw NQumir::TError(node.Location,
+            "operator does not exist: " + node.Operator.ToString() + " " + SqlTypeName(operand));
+    }
+    const TTypePtr type = node.Operator == "!"_op ? Types_.Make<TBoolType>() : ValueType(operand);
+    return WithNulls(Types_, type, MayBeNull(operand));
+}
+
+TTypePtr TExprTypes::InferBinary(const TBinaryExpr& node) {
+    const TOperator op = node.Operator;
+    const TTypePtr left = Of(node.Left());
+    const TTypePtr right = Of(node.Right());
+    if (IsComparison(op)) {
+        CheckComparable(Types_, Annotation_, op, node.Left(), node.Right(), left, right);
+    }
+    const TTypePtr value = BinaryValueTypeWithNull(Types_, op, node.Left(), node.Right(), left, right);
+    const bool zeroDivisor = IsNullOnZeroDivisor(op, value) && MayBeZero(node.Right());
+    return WithNulls(Types_, value, MayBeNull(left) || MayBeNull(right) || zeroDivisor);
+}
+
+TTypePtr TExprTypes::InferCast(const TCastExpr& node) {
+    const TTypePtr operand = Of(node.Operand);
+    if (const auto* literal = QuotedLiteral(node.Operand)) {
+        auto target = TMaybeType<TNamedType>(node.Type);
+        if (target && target.Cast()->Name == "DATE") {
+            CheckLiteralText(node.Location, ParseDateLiteral(Types_, node.Location, literal->Value));
+        } else if (IsTimestampType(node.Type)) {
+            CheckLiteralText(node.Location, ParseTimestampLiteral(Types_, node.Location, literal->Value));
+        }
+    }
+    // A cast to a Nullable (the UNION-branch coercion `cast(i32, Nullable[i32])`) stays one.
+    return WithNulls(Types_, FromQumirType(Types_, node.Type), MayBeNull(operand));
+}
+
+TTypePtr TExprTypes::InferCall(const TExprPtr& expr) {
+    const auto& node = *TMaybeNode<TCallExpr>(expr).Cast();
+    const std::string& name = CalleeName(expr);
+    const auto args = node.Args();
+    std::vector<TTypePtr> argTypes;
+    for (const auto& arg : args) {
+        argTypes.push_back(Of(arg));
+    }
+    const bool nulls = std::ranges::any_of(argTypes, MayBeNull);
+    if (name == "qdb_is_null" || name == "qdb_is_true") {
+        return Types_.Make<TBoolType>(); // non-null bool regardless of args
+    }
+    if (name == "coalesce") {
+        // One argument that is never NULL makes the whole COALESCE such.
+        return WithNulls(Types_, CommonType(args), std::ranges::all_of(argTypes, MayBeNull));
+    }
+    if (name == "qdb_in_list") {
+        for (size_t i = 1; i < args.size(); ++i) {
+            CheckComparable(Types_, Annotation_, "=="_op, args[0], args[i], argTypes[0], argTypes[i]);
+        }
+        return WithNulls(Types_, Types_.Make<TBoolType>(), nulls);
+    }
+    if (ArenaStringFunction(name)) {
+        if (name != "strcat"
+            && (args.size() != 1 || (argTypes[0] && !TMaybeType<TStringType>(ValueType(argTypes[0])))))
+        {
+            throw NQumir::TError(name + " expects one string argument");
+        }
+        return WithNulls(Types_, Types_.Make<TStringType>(), nulls);
+    }
+    const TTypePtr value = NumericPreservingUnaryCall(name, argTypes);
+    return WithNulls(Types_, value ? value : CallReturnType(Types_, Annotation_, node, name, argTypes), nulls);
+}
+
+TTypePtr TExprTypes::InferIf(const TIfExpr& node) {
+    // The condition does not shape the result type, but it is typed too: it may
+    // call an unknown function.
+    Of(node.Cond());
+    return WithNulls(Types_, CommonType(std::span(node.Branches).subspan(1)),
+        MayBeNull(Of(node.Then())) || MayBeNull(Of(node.Else())));
+}
+
+TTypePtr TExprTypes::CommonType(std::span<const TExprPtr> values) {
+    if (MeetInReal(values)) {
+        return Types_.MakeFloat(TFloatType::F32);
+    }
+    TTypePtr common = nullptr;
+    TExprPtr first; // the expression of `common` while it is the type of one value
+    for (const auto& value : values) {
+        const TTypePtr type = ValueType(Of(value));
+        if (!type) {
+            continue; // a bare NULL
+        }
+        if (common) {
+            common = CommonValueType(Types_, first, common, value, type);
+            first = nullptr;
+        } else {
+            common = type;
+            first = value;
+        }
+    }
+    return common;
+}
+
+bool TExprTypes::MeetInReal(std::span<const TExprPtr> values) {
+    return std::ranges::any_of(values, [this](const TExprPtr& value) { return IsReal(ValueType(Of(value))); })
+        && std::ranges::all_of(values, [this](const TExprPtr& value) { return AbsorbedByReal(value); });
+}
+
+bool TExprTypes::AbsorbedByReal(const TExprPtr& expr) {
+    const TTypePtr value = ValueType(Of(expr));
+    if (!value || IsReal(value) || IsExactNumber(value)) {
+        return true;
+    }
+    if (auto branch = TMaybeNode<TIfExpr>(expr)) {
+        return AbsorbedByReal(branch.Cast()->Then()) && AbsorbedByReal(branch.Cast()->Else());
+    }
+    return IsNumericArithmetic(expr);
+}
+
+bool TExprTypes::IsNumericArithmetic(const TExprPtr& expr) {
+    if (IsFloatLiteral(expr)) {
+        return true;
+    }
+    if (auto unary = TMaybeNode<TUnaryExpr>(expr)) {
+        return unary.Cast()->Operator == "-"_op && IsNumericArithmetic(unary.Cast()->Operand);
+    }
+    if (auto binary = TMaybeNode<TBinaryExpr>(expr)) {
+        const TOperator op = binary.Cast()->Operator;
+        return (op == "+"_op || op == "-"_op || op == "*"_op || op == "/"_op || op == "%"_op)
+            && IsNumericArithmetic(binary.Cast()->Left()) && IsNumericArithmetic(binary.Cast()->Right());
+    }
+    return IsExactNumber(ValueType(Of(expr)));
+}
+
+TTypePtr TExprTypes::CommonNumber(const TExprPtr& left, const TExprPtr& right) {
+    const TTypePtr l = UnwrapNamedValueType(ValueType(Of(left)));
+    const TTypePtr r = UnwrapNamedValueType(ValueType(Of(right)));
+    return (IsInt(l) || IsFloat(l)) && (IsInt(r) || IsFloat(r))
+        ? CommonNumberType(Types_, left, right, l, r)
+        : nullptr;
+}
+
+TTypePtr AnnotateExprType(
+    NQumir::NAst::TTypeFactory& types,
+    const TExprPtr& expr,
+    const TStructType& inputType,
+    const TAnnotationContext& annotation)
+{
+    if (!expr) {
+        throw NQumir::TError("project type inference: null expression");
+    }
+    const TTypePtr type = TExprTypes(types, inputType, annotation).Of(expr);
+    if (IsUntypedNull(expr, type)) {
+        return MakeNullableType(types, UntypedNullValueType(types));
+    }
+    if (!type) {
+        throw NQumir::TError("project type inference: could not infer type of '" +
+            NQumir::NAst::NCore::PrintAst(expr) + "'");
+    }
+    return type;
+}
+
+bool IsUntypedNullValue(
+    NQumir::NAst::TTypeFactory& types,
+    const TExprPtr& expr,
+    const TStructType& inputType,
+    const TAnnotationContext& annotation)
+{
+    return expr && IsUntypedNull(expr, TExprTypes(types, inputType, annotation).Of(expr));
+}
+
+namespace {
+
+// Calls whose result is NOT null-strict (never wrapped by the pass): they return a
+// non-null bool or have bespoke NULL semantics handled in qumirdb.oz / elsewhere.
+// SimplifyOuterJoins relies on this list: every call outside it is assumed null-strict.
+// A future non-strict function (one that can return non-NULL on a NULL argument, such as
+// concat, greatest, least) must be added here, or the pass will drop rows.
+bool IsExcludedCall(const std::string& name) {
+    return name == "qdb_is_null" || name == "qdb_is_true" ||
+           name == "coalesce" || name == "nullif" || name == "nvl" || name == "ifnull";
+}
+
+std::string PlanTypeKey(const TTypePtr& type) {
+    if (!type) {
+        return "unknown";
+    }
+    if (auto decimal = DecimalSpecOfValueType(type)) {
+        return "Decimal::" + std::to_string(decimal->Precision) + "," +
+            std::to_string(decimal->Scale);
+    }
+    if (IsNullableType(type)) {
+        return "Nullable::" + PlanTypeKey(UnwrapNullableType(type));
+    }
+    return TypeKey(type);
+}
+
+// SQL null propagation: any nullable (or bare-NULL) operand makes the result Nullable.
+TTypePtr Propagate(NQumir::NAst::TTypeFactory& types, std::initializer_list<TTypePtr> operands, const TTypePtr& R) {
+    if (!R) {
+        return R;
+    }
+    bool nullable = IsNullableType(R);
+    for (const auto& t : operands) {
+        nullable = nullable || !t || IsNullableType(t);
+    }
+    TTypePtr base = UnwrapNullableType(R);
+    return nullable ? MakeNullableType(types, base) : base;
 }
 
 TTypePtr InferType(
@@ -1130,20 +1640,6 @@ bool IsRealCommonType(
         }
     }
     return real;
-}
-
-bool IsStringValue(const TTypePtr& value) {
-    return TMaybeType<TStringType>(value) || IsDictStringValueType(value);
-}
-
-// PostgreSQL has no operator between a string, a BOOLEAN and a number (or a DATE).
-enum class EOperandClass { String, Boolean, Other };
-
-EOperandClass OperandClass(const TTypePtr& value) {
-    if (IsStringValue(value)) {
-        return EOperandClass::String;
-    }
-    return TMaybeType<TBoolType>(value) ? EOperandClass::Boolean : EOperandClass::Other;
 }
 
 // Common value type of two CASE/`if` branches (SQL branch unification): numeric promotion
@@ -1247,256 +1743,6 @@ std::pair<TTypePtr, bool> CoalesceValueType(
     return {v, allNullable};
 }
 
-[[noreturn]] void ThrowNoOperator(TOperator op, const TExprPtr& le, const TTypePtr& vl, const TTypePtr& vr) {
-    const std::string name = op == "=="_op ? "=" : op == "!="_op ? "<>" : op.ToString();
-    throw NQumir::TError(le->Location,
-        "operator does not exist: " + SqlTypeName(vl) + " " + name + " " + SqlTypeName(vr));
-}
-
-// The text of a quoted literal read as a typed constant must be one, as PostgreSQL
-// reports when it types the literal; `at` is where the literal becomes the constant.
-void CheckLiteralText(const TExprPtr& at, const std::expected<TExprPtr, std::string>& constant) {
-    if (!constant) {
-        throw NQumir::TError(at->Location, constant.error());
-    }
-}
-
-bool HoldsUntypedNull(const TAnnotationContext& context, const TExprPtr& e) {
-    auto ident = TMaybeNode<TIdentExpr>(e);
-    return ident && context.IsNullColumn && context.IsNullColumn(ident.Cast()->Name);
-}
-
-// A TIMESTAMP compares with a TIMESTAMP, a DATE (cast to TIMESTAMP by CoerceStringLiterals)
-// and a quoted literal, read as a timestamp; an INTERVAL with an INTERVAL only.
-void CheckMicrosComparable(NQumir::NAst::TTypeFactory& types, const TAnnotationContext& context, TOperator op,
-    const TExprPtr& le, const TExprPtr& re, const TTypePtr& vl, const TTypePtr& vr)
-{
-    if (CommonTemporalType(types, vl, vr)) {
-        return;
-    }
-    const bool quotedLeft = IsStringValue(vl);
-    const auto& quoted = quotedLeft ? le : re;
-    const auto* literal = QuotedLiteral(quoted);
-    if (literal && IsTimestampType(quotedLeft ? vr : vl)) {
-        if (!HoldsUntypedNull(context, quotedLeft ? re : le)) {
-            CheckLiteralText(quoted, ParseTimestampLiteral(types, quoted->Location, literal->Value));
-        }
-        return;
-    }
-    ThrowNoOperator(op, le, vl, vr);
-}
-
-// Operands of different classes do not compare. A quoted literal is read as a BOOLEAN
-// beside a BOOLEAN, as a date beside a DATE (both CoerceStringLiterals) and beside an
-// INTEGER, which kernels compare as a day count.
-void CheckComparable(NQumir::NAst::TTypeFactory& types, const TAnnotationContext& context, TOperator op,
-    const TExprPtr& le, const TExprPtr& re, const TTypePtr& lt, const TTypePtr& rt)
-{
-    const TTypePtr vl = UnwrapNamedValueType(ValueType(lt));
-    const TTypePtr vr = UnwrapNamedValueType(ValueType(rt));
-    if (vl && vr && (IsMicros(vl) || IsMicros(vr))) {
-        CheckMicrosComparable(types, context, op, le, re, vl, vr);
-        return;
-    }
-    if (!vl || !vr || OperandClass(vl) == OperandClass(vr)) {
-        return;
-    }
-    const bool quotedLeft = IsStringValue(vl);
-    const auto& quoted = quotedLeft ? le : re;
-    const auto& other = quotedLeft ? vr : vl;
-    auto integer = TMaybeType<TIntegerType>(other);
-    const auto* literal = QuotedLiteral(quoted);
-    if (literal && TMaybeType<TBoolType>(other)) {
-        CheckLiteralText(quoted, ParseBoolLiteral(types, quoted->Location, literal->Value));
-        return;
-    }
-    if (literal && (IsDateType(other) || (integer && integer.Cast()->BitWidth() == 32))) {
-        if (!HoldsUntypedNull(context, quotedLeft ? re : le)) {
-            CheckLiteralText(quoted, ParseDateLiteral(types, quoted->Location, literal->Value));
-        }
-        return;
-    }
-    ThrowNoOperator(op, le, vl, vr);
-}
-
-// PostgreSQL has only date + integer, integer + date, date - integer (a date) and
-// date - date (an integer number of days) for a date operand; the width of a min/max
-// DATE (an i64) carries over to the result. Deliberate deviation: any integer width is a
-// day count, because qdb types integer literals and integer arithmetic as BIGINT.
-TTypePtr DateBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, const TExprPtr& le, const TExprPtr& re,
-    TTypePtr vl, TTypePtr vr)
-{
-    // A literal that fits an INTEGER is one, not a BIGINT.
-    const TTypePtr integer = types.MakeInteger(TIntegerType::I32);
-    if (!IsDateType(vl) && IntLiteralFits(le, integer)) {
-        vl = integer;
-    }
-    if (!IsDateType(vr) && IntLiteralFits(re, integer)) {
-        vr = integer;
-    }
-    auto leftMaybe = MaybeIntegerType(vl);
-    auto rightMaybe = MaybeIntegerType(vr);
-    if (leftMaybe && rightMaybe) {
-        const auto left = leftMaybe.Cast();
-        const auto right = rightMaybe.Cast();
-        const bool leftDate = IsDateType(vl);
-        const bool rightDate = IsDateType(vr);
-        const auto wider = left->BitWidth() > right->BitWidth() ? left->Width : right->Width;
-        if (leftDate && rightDate && op == "-") {
-            return types.MakeInteger(wider);
-        }
-        if (leftDate != rightDate && (op == "+" || (op == "-" && leftDate))) {
-            return MakeDateType(types, wider);
-        }
-    }
-    ThrowNoOperator(op, le, vl, vr);
-}
-
-// TIMESTAMP +- INTERVAL is a TIMESTAMP; TIMESTAMP - TIMESTAMP, INTERVAL +- INTERVAL and
-// INTERVAL * integer an INTERVAL. A day count takes only a constant INTERVAL of whole days,
-// which CoerceStringLiterals checks and turns into its days.
-TTypePtr MicrosBinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, const TExprPtr& le, const TExprPtr& re,
-    const TTypePtr& vl, const TTypePtr& vr)
-{
-    const bool plus = op == "+";
-    const bool minus = op == "-";
-    if (IsTimestampType(vl) && IsIntervalType(vr) && (plus || minus)) {
-        return vl;
-    }
-    if (IsIntervalType(vl) && IsTimestampType(vr) && plus) {
-        return vr;
-    }
-    if ((IsTimestampType(vl) && IsTimestampType(vr) && minus) || (IsIntervalType(vl) && IsIntervalType(vr) && (plus || minus))) {
-        return MakeIntervalType(types);
-    }
-    if (op == "*" && ((IsIntervalType(vl) && IsBigintRange(vr)) || (IsBigintRange(vl) && IsIntervalType(vr)))) {
-        return MakeIntervalType(types);
-    }
-    const bool dateLeft = IsDayCountType(vl) && IsIntervalType(vr) && (plus || minus);
-    if (dateLeft || (IsIntervalType(vl) && IsDayCountType(vr) && plus)) {
-        return dateLeft ? vl : vr;
-    }
-    ThrowNoOperator(op, le, vl, vr);
-}
-
-// TIMESTAMP and INTERVAL arithmetic of plain operands `a` and `b`: a checked qumirdb.oz call,
-// as an overflow raises instead of wrapping in i64; nullptr for any other operation.
-TExprPtr MicrosArithmetic(NQumir::NAst::TTypeFactory& types, TOperator op, const TTypePtr& vl, const TTypePtr& vr,
-    TExprPtr a, TExprPtr b, TLocation loc)
-{
-    if (!IsMicros(vl) && !IsMicros(vr)) {
-        return nullptr;
-    }
-    if (op != "*" && (IsDayCountType(vl) || IsDayCountType(vr))) {
-        throw std::logic_error("a day count +- INTERVAL is turned into days by CoerceStringLiterals");
-    }
-    // The result is a TIMESTAMP (overflow kind 0) when exactly one operand is one.
-    const int64_t kind = IsTimestampType(vl) != IsTimestampType(vr) ? 0 : 1;
-    const char* name = op == "+" ? "qdb_temporal_add" : op == "-" ? "qdb_temporal_sub" : "qdb_temporal_mul";
-    const auto wide = [&types, loc](TExprPtr operand, const TTypePtr& type) -> TExprPtr {
-        return IsMicros(type) ? operand : NQumir::MakeIntrusive<TCastExpr>(loc, std::move(operand), types.MakeInteger());
-    };
-    auto literal = NQumir::MakeIntrusive<TNumberExpr>(loc, kind, types);
-    return NQumir::MakeIntrusive<TCallExpr>(loc, NQumir::MakeIntrusive<TIdentExpr>(loc, name),
-        std::vector<TExprPtr>{wide(std::move(a), vl), wide(std::move(b), vr), std::move(literal)});
-}
-
-// `-a` of an INTERVAL `a`: 0 - a, checked, as -INT64_MIN does not exist; nullptr for any other.
-TExprPtr NegatedInterval(NQumir::NAst::TTypeFactory& types, TOperator op, const TTypePtr& type, TExprPtr a,
-    TLocation loc)
-{
-    if (op != "-" || !IsIntervalType(type)) {
-        return nullptr;
-    }
-    auto zero = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types);
-    return MicrosArithmetic(types, op, types.MakeInteger(), type, std::move(zero), std::move(a), loc);
-}
-
-// The plain (non-null-propagated) result value type of a binary op, matching qumir's
-// AnnotateBinary: `/` -> a float (the common one, else DOUBLE), `+ - * %`/bitwise ->
-// CommonNumeric, comparisons/logical -> bool. An integer-literal operand adopts the other
-// operand's int type when its value fits it (qumir's RetypeIntegerLiteralOperands).
-TTypePtr BinaryValueType(NQumir::NAst::TTypeFactory& types, TOperator op, const TExprPtr& le, const TExprPtr& re,
-    const TTypePtr& lt, const TTypePtr& rt)
-{
-    if (IsComparison(op) || IsLogical(op)) {
-        return types.Make<TBoolType>();
-    }
-    TTypePtr vl = UnwrapNamedValueType(ValueType(lt));
-    TTypePtr vr = UnwrapNamedValueType(ValueType(rt));
-    if (IsMicros(vl) || IsMicros(vr)) {
-        return MicrosBinaryValueType(types, op, le, re, vl, vr);
-    }
-    if (vl && vr && (OperandClass(vl) != OperandClass(vr) || OperandClass(vl) == EOperandClass::Boolean)) {
-        ThrowNoOperator(op, le, vl, vr);
-    }
-    if (IsDateType(vl) || IsDateType(vr)) {
-        return DateBinaryValueType(types, op, le, re, vl, vr);
-    }
-    if (auto decimal = DecimalBinaryValueType(types, op, le, re, ValueType(lt), ValueType(rt))) {
-        return decimal;
-    }
-    if (op == "+" && (TMaybeType<TStringType>(vl) || TMaybeType<TStringType>(vr))) {
-        return types.Make<TStringType>(); // string concatenation
-    }
-    if (IsInt(vl) && IsInt(vr)) {
-        if (IntLiteralFits(re, vl)) vr = vl;
-        else if (IntLiteralFits(le, vr)) vl = vr;
-    }
-    // REAL beside another number computes in DOUBLE PRECISION (CoerceRealOperands).
-    if (MixesReal(vl, vr)) {
-        return types.MakeFloat(TFloatType::F64);
-    }
-    if (op == "/") {
-        auto common = CommonNumeric(vl, vr);
-        return IsFloat(common) ? common : types.MakeFloat();
-    }
-    return CommonNumeric(vl, vr);
-}
-
-// BinaryValueType of an operation with a bare-NULL operand (null type). A null-strict
-// operator turns it into NULL whatever the NULL stands for, so the operand only has to give
-// the operation a result type. It takes the other operand's type, except next to a decimal
-// in `*`: a decimal there would double the precision and scale, so such a NULL is an
-// integer, as SQL types a bare NULL.
-TTypePtr BinaryValueTypeWithNull(NQumir::NAst::TTypeFactory& types, TOperator op, const TExprPtr& le, const TExprPtr& re,
-    const TTypePtr& lt, const TTypePtr& rt)
-{
-    TTypePtr nullType = lt ? lt : rt;
-    // Beside a DATE or TIMESTAMP the NULL is what may be added to it or subtracted from it.
-    const bool added = op == "+" || (op == "-" && !rt);
-    if (op == "*" && nullType && DecimalSpecOfValueType(ValueType(nullType))) {
-        nullType = types.MakeInteger(TIntegerType::I32);
-    } else if ((added && IsDateType(nullType)) || (op == "*" && IsIntervalType(nullType))) {
-        nullType = types.MakeInteger(TIntegerType::I32);
-    } else if (added && IsTimestampType(nullType)) {
-        nullType = MakeIntervalType(types);
-    }
-    return BinaryValueType(types, op, le, re, lt ? lt : nullType, rt ? rt : nullType);
-}
-
-// SQL `%` on exact numbers and decimal `/` have no value for a zero divisor, and unlike
-// DOUBLE (NaN, infinity) their result types cannot stand for one. They yield NULL, as in
-// DuckDB. PostgreSQL raises "division by zero"; qdb has no runtime error channel yet.
-bool IsNullOnZeroDivisor(TOperator op, const TTypePtr& result) {
-    const TTypePtr value = ValueType(result);
-    if (DecimalSpecOfValueType(value)) {
-        return op == "%" || op == "/";
-    }
-    return op == "%" && IsInt(UnwrapNamedValueType(value));
-}
-
-// Anything but a non-zero numeric literal can be a zero divisor.
-bool MayBeZero(const TExprPtr& divisor) {
-    auto n = TMaybeNode<TNumberExpr>(divisor);
-    if (!n) {
-        return true;
-    }
-    return n.Cast()->IsFloat()
-        ? n.Cast()->FloatValue == 0.0
-        : n.Cast()->IntValue == 0;
-}
-
 // Lightweight, rule-based SQL type inference - no AST rewrite and no per-node qumirdb.oz
 // compose. Types operators/calls "as if" ExpandNullable had run: a nullable operand makes
 // the result Nullable[R]. Extern-call returns come from the resolver (ExternReturnType).
@@ -1566,10 +1812,10 @@ TTypePtr InferType(
         TTypePtr ot = InferType(types, context, node->Operand, schema);
         auto target = TMaybeType<TNamedType>(node->Type);
         if (const auto* literal = QuotedLiteral(node->Operand); literal && target && target.Cast()->Name == "DATE") {
-            CheckLiteralText(e, ParseDateLiteral(types, e->Location, literal->Value));
+            CheckLiteralText(e->Location, ParseDateLiteral(types, e->Location, literal->Value));
         }
         if (const auto* literal = QuotedLiteral(node->Operand); literal && IsTimestampType(node->Type)) {
-            CheckLiteralText(e, ParseTimestampLiteral(types, e->Location, literal->Value));
+            CheckLiteralText(e->Location, ParseTimestampLiteral(types, e->Location, literal->Value));
         }
         // A cast whose target is itself nullable (e.g. the UNION-branch coercion
         // `cast(i32, Nullable[i32])`) is Nullable[base] regardless of the operand.
@@ -2703,26 +2949,13 @@ TExprPtr DecimalValueAs(NQumir::NAst::TTypeFactory& types, TExprPtr expr, const 
         "' to decimal");
 }
 
-// The digits an operand of a decimal operation brings: its own spec, DECIMAL(w, 0) for an
-// integer, and the widest precision for a float literal no decimal holds.
-TDecimalSpec DecimalOperandSpec(const TExprPtr& e, const TTypePtr& type) {
-    const TTypePtr value = ValueType(type);
-    if (auto decimal = DecimalSpecOfValueType(value)) {
-        return *decimal;
-    }
-    if (IsInt(value)) {
-        return IntegerDecimalSpec(e, value);
-    }
-    return {.Precision = MaxDecimalPrecision, .Scale = 0};
-}
-
 // The spec both operands of a comparison take: the common scale and the wider integer
 // part, so the storage holds either side.
 TDecimalSpec DecimalComparisonSpec(const TExprPtr& le, const TTypePtr& lt,
     const TExprPtr& re, const TTypePtr& rt)
 {
-    const TDecimalSpec l = DecimalOperandSpec(le, lt);
-    const TDecimalSpec r = DecimalOperandSpec(re, rt);
+    const TDecimalSpec l = DecimalOperandSpec(le, ValueType(lt));
+    const TDecimalSpec r = DecimalOperandSpec(re, ValueType(rt));
     const int32_t scale = std::max(l.Scale, r.Scale);
     const int32_t intDigits = std::max(l.Precision - l.Scale, r.Precision - r.Scale);
     return {.Precision = std::min(MaxDecimalPrecision, intDigits + scale), .Scale = scale};
@@ -3133,106 +3366,6 @@ std::pair<TExprPtr, TTypePtr> ExpandDecimal(
     return {e, t ? t : InferType(types, context, e, inputType)};
 }
 
-} // namespace
-
-TTypePtr AnnotateExprType(
-    NQumir::NAst::TTypeFactory& types,
-    const TExprPtr& expr,
-    const TStructType& inputType,
-    const TAnnotationContext& annotation)
-{
-    if (!expr) {
-        throw NQumir::TError("project type inference: null expression");
-    }
-    TTypePtr t = InferType(types, annotation, expr, inputType);
-    if (IsUntypedNull(expr, t)) {
-        t = MakeNullableType(types, UntypedNullValueType(types));
-    }
-    if (!t) {
-        throw NQumir::TError("project type inference: could not infer type of '" +
-            NQumir::NAst::NCore::PrintAst(expr) + "'");
-    }
-    return t;
-}
-
-bool IsUntypedNullValue(
-    NQumir::NAst::TTypeFactory& types,
-    const TExprPtr& expr,
-    const TStructType& inputType,
-    const TAnnotationContext& annotation)
-{
-    return expr && IsUntypedNull(expr, InferType(types, annotation, expr, inputType));
-}
-
-TTypePtr EffectiveBinaryNumericType(
-    const TExprPtr& left,
-    const TExprPtr& right)
-{
-    if (!left || !right) {
-        return nullptr;
-    }
-    TTypePtr leftType = UnwrapNamedValueType(ValueType(left->Type));
-    TTypePtr rightType = UnwrapNamedValueType(ValueType(right->Type));
-    if (IsInt(leftType) && IsInt(rightType)) {
-        if (IntLiteralFits(right, leftType)) {
-            rightType = leftType;
-        } else if (IntLiteralFits(left, rightType)) {
-            leftType = rightType;
-        }
-    }
-    const bool leftNumeric = IsInt(leftType) || IsFloat(leftType);
-    const bool rightNumeric = IsInt(rightType) || IsFloat(rightType);
-    return leftNumeric && rightNumeric
-        ? CommonNumeric(leftType, rightType)
-        : nullptr;
-}
-
-TTypePtr AnnotateExprTreeTypes(
-    NQumir::NAst::TTypeFactory& types,
-    const TExprPtr& expr,
-    const TStructType& inputType,
-    const TAnnotationContext& annotation)
-{
-    if (!expr) {
-        throw NQumir::TError("expression type inference: null expression");
-    }
-
-    std::function<TTypePtr(const TExprPtr&)> annotate =
-        [&](const TExprPtr& node) -> TTypePtr
-    {
-        for (auto& child : node->MutableChildren()) {
-            if (child) {
-                annotate(child);
-            }
-        }
-        if (auto binary = TMaybeNode<TBinaryExpr>(node)) {
-            auto leftType = UnwrapNamedValueType(ValueType(binary.Cast()->Left()->Type));
-            auto rightType = UnwrapNamedValueType(ValueType(binary.Cast()->Right()->Type));
-            if (IsInt(leftType) && IsInt(rightType)) {
-                if (IntLiteralFits(binary.Cast()->Right(), leftType)) {
-                    binary.Cast()->Right()->Type = leftType;
-                } else if (IntLiteralFits(binary.Cast()->Left(), rightType)) {
-                    binary.Cast()->Left()->Type = rightType;
-                }
-            }
-        }
-        TTypePtr type = nullptr;
-        try {
-            type = InferType(types, annotation, node, inputType);
-        } catch (const NQumir::TError&) {
-            // Row-group pruning types its predicate without the external catalog,
-            // where a compiled-module call is unknown. Such a node keeps its type,
-            // and pruning treats what it cannot type as unknown.
-        }
-        if (type) {
-            node->Type = type;
-        }
-        return type ? type : node->Type;
-    };
-    return annotate(expr);
-}
-
-namespace {
 // Structural check for a bare NULL (qdb_sql_null) anywhere in the tree.
 bool ContainsNull(const TExprPtr& e) {
     if (IsNullLiteral(e)) {
@@ -3290,7 +3423,9 @@ bool ContainsMustExpandCall(
     if (bin) {
         const TOperator op = bin.Cast()->Operator;
         if ((op == "%" || op == "/") && MayBeZero(bin.Cast()->Right())) {
-            if (TTypePtr type = InferType(types, context, e, inputType); type && IsNullOnZeroDivisor(op, type)) {
+            if (TTypePtr type = InferType(types, context, e, inputType);
+                type && IsNullOnZeroDivisor(op, ValueType(type)))
+            {
                 return true;
             }
         }
