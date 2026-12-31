@@ -786,7 +786,6 @@ int ClearInterruptedLine() {
 template <class TRun>
 int RunInteractive(TCliOptions config, TRun run)
 {
-    config.Syntax = ESyntax::Sql;
     const std::string historyPath = HistoryPath();
     if (!historyPath.empty()) {
         LoadHistory(historyPath);
@@ -1310,6 +1309,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (config.Syntax == ESyntax::Sexpr && queryFile.empty()) {
+        std::cerr << "--sexpr requires -i <file>\n";
+        return 1;
+    }
     if (!MakeInterruptPipe()) {
         std::cerr << "Cannot create a pipe: " << std::strerror(errno) << "\n";
         return 1;
