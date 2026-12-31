@@ -399,6 +399,10 @@ int main(int argc, char** argv)
     TEngineSettings engineSettings;
     ApplyEngineConfig(engineConfig, engineSettings);
     SetArrowMemoryPool(engineSettings.Scheduler.Scheduler.MemoryAllocator);
+    // A cluster query is cut for every worker of every node unless the setting says otherwise.
+    if (auto& scheduler = engineSettings.Scheduler.Scheduler; scheduler.PlanWidth == 0) {
+        scheduler.PlanWidth = allHosts.size() * scheduler.WorkerCount;
+    }
     const TDaemonOptions options{myNodeId, leaderId, httpPort, std::move(httpHost), std::move(actorHost), std::move(allHosts), std::move(dataDir), std::move(engineSettings)};
 
     switch (options.Engine.Poller) {

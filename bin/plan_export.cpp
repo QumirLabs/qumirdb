@@ -2721,7 +2721,7 @@ llvm::json::Object BuildBundle(
         schedulerText << lowerDiagnostics.str();
         schedulerText << "\n========== SCHEDULER GRAPH ==========\n";
         schedulerText << "mode=" << static_cast<int>(request.Scheduler.Scheduler.Mode)
-                      << " workers=" << request.Scheduler.Scheduler.WorkerCount
+                      << " plan_width=" << request.Scheduler.Scheduler.EffectivePlanWidth()
                       << " scan_tasks=";
         if (request.Scheduler.ScanSplit.MaxScanTasks == 0) {
             schedulerText << "auto";

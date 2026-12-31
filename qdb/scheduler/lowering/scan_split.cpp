@@ -35,7 +35,7 @@ size_t ChooseScanTaskCount(
     if (settings.ScanSplit.MaxScanTasks != 0) {
         return settings.ScanSplit.MaxScanTasks;
     }
-    const size_t workers = std::max<size_t>(settings.Scheduler.WorkerCount, 1);
+    const size_t workers = settings.Scheduler.EffectivePlanWidth();
     if (rowGroups.empty() || workers == 1 ||
         settings.Scheduler.Mode == EExecutionMode::SingleThreadedScheduler ||
         settings.ScanSplit.Strategy == EScanSplitStrategy::SerialRead)

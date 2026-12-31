@@ -236,7 +236,7 @@ std::vector<TTaskGraphMessage> SplitGraph(TQueryBuild& build, const std::vector<
     const auto image = SerializeKernelImage(CompileKernelImage(
         lowered.Kernels, *lowered.Annotation.Modules, build.Settings.Kernel.Backend,
         build.Settings.Jit.CacheDir));
-    build.Timing.JitLLVM = Seconds(jitStart);
+    build.Timing.Jit = Seconds(jitStart);
     std::vector<TTaskGraphMessage> messages(fragments.size());
     for (size_t i = 0; i < fragments.size(); ++i) {
         messages[i].Spec = NScheduler::SerializeGraphSpec(fragments[i]);
@@ -418,7 +418,7 @@ struct TQueryActor : public IBehaviorActor {
                 return;
             }
             const auto& build = *State->Build;
-            Logger("Query: lowered for " + std::to_string(build.Settings.Scheduler.WorkerCount) + " workers");
+            Logger("Query: lowered for plan width " + std::to_string(build.Settings.Scheduler.EffectivePlanWidth()));
             State->Sink = std::make_unique<TCsvSink>(build.Schema, State->Out);
             // The printer throws on an empty column name, which SQL here still accepts.
             try {
@@ -704,7 +704,7 @@ void TBaseBehavior::Execute(TExecuteQuery&& req, TActorContext::TPtr& ctx)
     State->RespondTo = ctx->Sender();
     State->Progress = req.Progress;
     if (req.PlanWidth) {
-        State->Build->Settings.Scheduler.WorkerCount = *req.PlanWidth;
+        State->Build->Settings.Scheduler.PlanWidth = *req.PlanWidth;
     }
     State->Compile->Run<TQueryLowered>(ctx->Self(),
         [build = State->Build, text = std::move(req.Query), compile = State->Compile, self = ctx->Self()]()

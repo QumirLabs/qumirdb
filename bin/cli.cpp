@@ -154,6 +154,8 @@ struct TCliOptions {
     NQdb::TEngineSettings Engine;
     // --connect: the qdbd endpoints that run the statements instead of this process.
     std::optional<std::string> Connect;
+    // --plan-width: the workers qdbd plans for; only with --connect.
+    std::optional<size_t> PlanWidth;
 };
 
 int64_t SelectedRows(const NQdb::TRowSet& rowSet) {
@@ -495,8 +497,7 @@ int ExecutePlan(
         PrintCompileTimes(
             std::chrono::duration<double>(planElapsed).count(),
             std::chrono::duration<double>(buildElapsed).count(),
-            backend == NQdb::EKernelBackend::Vm ? "VmPrepare"
-                : backend == NQdb::EKernelBackend::Llvm ? "JitLLVM" : "JitTpde",
+            backend == NQdb::EKernelBackend::Vm ? "VmPrepare" : "Jit",
             std::chrono::duration<double>(llvmElapsed).count());
         std::cerr << "Cpu: " << cpuElapsed.count() << " seconds\n";
     }
@@ -889,7 +890,7 @@ int RunRemote(
     if (IsBlank(sql)) {
         return 0;
     }
-    auto query = Await(loop, interrupt, client.Query(std::move(sql)));
+    auto query = Await(loop, interrupt, client.Query(std::move(sql), {.PlanWidth = config.PlanWidth}));
     if (!query) {
         return fail(query.error());
     }
@@ -940,7 +941,7 @@ int RunRemote(
             throw TInterrupted{};
         }
         if (config.Timing) {
-            PrintCompileTimes(start.PlanningSeconds, start.KernelBuildSeconds, "JitLLVM", start.JitLLVMSeconds);
+            PrintCompileTimes(start.PlanningSeconds, start.KernelBuildSeconds, "Jit", start.JitSeconds);
         }
         PrintReturned(end.Rows, end.ExecuteSeconds, end.Dropped);
         return 0;
@@ -1013,6 +1014,8 @@ void PrintHelp() {
         "  --connect <host:port>[,...]  Run the statements on qdbd, at the first endpoint that connects\n"
         "                               (not with --data, --config, --section:key=value, --verbose,\n"
         "                               --sexpr, --explain-mode sexpr|both, --plan-export or \\d)\n"
+        "  --plan-width <n>             With --connect: the workers qdbd plans for, 1..4096\n"
+        "                               (default: its setting; a local run uses --scheduler:workers)\n"
 #endif
         "  --format <spec>              Output format (default: console)\n"
         "    console                    Aligned table (PostgreSQL style)\n"
@@ -1022,7 +1025,7 @@ void PrintHelp() {
         "    null                       Consume rows without output\n"
         "  --explain-mode <mode>        explain output: text (default), sexpr, both\n"
         "  --verbose                    Print the logical and runtime plans and the effective settings\n"
-        "  --timing                     Print per-phase timings (planning, kernel build, JIT LLVM or VM, CPU)\n"
+        "  --timing                     Print per-phase timings (planning, kernel build, JIT or VM, CPU)\n"
         "  --config <path>              Ini file with engine settings\n"
         "  --help|-h                    Show this help message\n"
         "  --version|-v                 Show version information\n"
@@ -1108,6 +1111,20 @@ int main(int argc, char** argv) {
                 return 1;
             }
             config.Connect = argv[++i];
+        } else if (!std::strcmp(argv[i], "--plan-width")) {
+            if (i + 1 >= argc) {
+                std::cerr << "--plan-width requires a number\n";
+                return 1;
+            }
+            const std::string_view text = argv[++i];
+            size_t width = 0;
+            const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), width);
+            // The range of qdbd: it answers 400 outside of it.
+            if (ec != std::errc() || end != text.data() + text.size() || width < 1 || width > 4096) {
+                std::cerr << "Invalid --plan-width '" << text << "' (an integer in [1, 4096])\n";
+                return 1;
+            }
+            config.PlanWidth = width;
 #endif
         } else if (!std::strcmp(argv[i], "--format")) {
             if (i + 1 >= argc) {
@@ -1151,6 +1168,10 @@ int main(int argc, char** argv) {
 #ifdef QDB_CLIENT
     if (config.Connect) {
         return RunConnected(queryFile, config, configPath.has_value() || !overrides.empty());
+    }
+    if (config.PlanWidth) {
+        std::cerr << "--plan-width requires --connect (a local run sets its workers with --scheduler:workers)\n";
+        return 1;
     }
 #endif
     NQdb::NUtils::TConfig engineConfig(NQdb::EngineConfigSchema());

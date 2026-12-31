@@ -46,6 +46,11 @@ struct TSchedulerSettings {
     EExecutionMode Mode = EExecutionMode::ThreadedScheduler;
     // hardware_concurrency may be unknown (zero); always keep one worker.
     size_t WorkerCount = std::max(1u, std::thread::hardware_concurrency());
+    // The width that lowering and scan splitting cut a plan for; 0 means WorkerCount.
+    size_t PlanWidth = 0;
+    size_t EffectivePlanWidth() const {
+        return std::max<size_t>(PlanWidth != 0 ? PlanWidth : WorkerCount, 1);
+    }
     // Period of the compute actor's TComputeStatus to the query actor. A query actor on another
     // node that answers none of 10 in a row is lost: the compute actor stops its graph.
     size_t StatusPeriodMs = 1000;

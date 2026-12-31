@@ -3102,8 +3102,7 @@ private:
         // per worker let work stealing smooth that skew while keeping all I/O
         // in the scheduler pool. With one worker oversubscription cannot help.
         constexpr size_t lookupTasksPerWorker = 4;
-        const size_t workers = std::max<size_t>(
-            Settings_.Scheduler.WorkerCount, 1);
+        const size_t workers = Settings_.Scheduler.EffectivePlanWidth();
         size_t maxThreadedLookupTasks = 1;
         if (workers > 1) {
             maxThreadedLookupTasks = workers >
@@ -4380,7 +4379,7 @@ size_t ChooseShufflePartitionCount(
 {
     size_t partitions = settings.HashShuffle.PartitionCount;
     if (partitions == 0) {
-        const size_t workers = std::max<size_t>(settings.Scheduler.WorkerCount, 1);
+        const size_t workers = settings.Scheduler.EffectivePlanWidth();
         // The input lanes, a size proxy, give the count without an estimate.
         partitions = std::min(inputLanes, std::max<size_t>(workers / 2, 1));
         if (rows) {
@@ -4441,7 +4440,7 @@ std::optional<uint64_t> AggregateWideningGroups(
     // On smaller/filtered inputs the extra tasks and hash-shuffle fanout cost
     // more than the added aggregate parallelism saves. Require at least two
     // target-sized chunks of input per worker before widening.
-    const size_t workers = std::max<size_t>(settings.Scheduler.WorkerCount, 1);
+    const size_t workers = settings.Scheduler.EffectivePlanWidth();
     if (inputStats->RowCount / ShuffleRowsPerPartition < 2 * workers) {
         return std::nullopt;
     }
@@ -4467,7 +4466,7 @@ void PrintGraphDiagnostics(
 {
     out << "\n========== SCHEDULER GRAPH ==========\n";
     out << "mode=" << static_cast<int>(settings.Scheduler.Mode)
-        << " workers=" << settings.Scheduler.WorkerCount
+        << " plan_width=" << settings.Scheduler.EffectivePlanWidth()
         << " rowset_queue=" << settings.Queue.RowsetCapacityPerLane
         << " scan_tasks=";
     if (settings.ScanSplit.MaxScanTasks == 0) {

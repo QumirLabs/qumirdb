@@ -206,6 +206,26 @@ class TestQdbdCli(unittest.TestCase):
             for node in nodes:
                 self.assertIsNone(node.proc.poll(), f"a node exited: {node}")
 
+    def test_plan_width_defaults_to_the_nodes_times_workers(self):
+        sql = "SELECT COUNT(*) FROM decimals"
+        for args, headers, width in (
+            (("--scheduler:workers=3",), {}, 6),
+            (("--scheduler:workers=3",), {"X-Qdb-Plan-Width": "5"}, 5),
+            (("--scheduler:workers=3", "--scheduler:plan_width=7"), {}, 7),
+            (("--scheduler:workers=3", "--scheduler:plan_width=7"), {"X-Qdb-Plan-Width": "5"}, 5),
+        ):
+            with self.subTest(args=args, headers=headers), cluster(2, "--data", TABLES, *args) as (ports, nodes):
+                for _ in range(20):  # the compute actors may still be joining
+                    request = urllib.request.Request(f"http://127.0.0.1:{ports[2]}/api/run", data=sql.encode(),
+                                                     headers=headers)
+                    try:
+                        with urllib.request.urlopen(request, timeout=10):
+                            break
+                    except urllib.error.HTTPError as e:
+                        self.assertEqual(e.code, 503)
+                        time.sleep(0.25)
+                self.assertIn(f"Query: lowered for plan width {width}", nodes[0].stderr())
+
     def test_jit_cache_dir_is_filled_by_the_first_query_and_hit_by_the_second(self):
         sql = "SELECT id % 7 AS k, SUM(d15) AS total FROM decimals GROUP BY id % 7"
         with tempfile.TemporaryDirectory() as tmp:
@@ -502,10 +522,22 @@ class TestQdbConnect(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("--data cannot be used with --connect", r.stderr)
 
+    def test_plan_width_is_taken_from_the_command_line(self):
+        r = self.remote("SELECT COUNT(*) FROM decimals", "--plan-width", "4096")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for width in ("0", "4097", "-1", "3x", ""):
+            with self.subTest(width=width):
+                r = self.remote("SELECT 1", "--plan-width", width)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn(f"Invalid --plan-width '{width}' (an integer in [1, 4096])", r.stderr)
+        r = self.qdb("SELECT 1", "--data", TABLES, "--plan-width", "4")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("--plan-width requires --connect", r.stderr)
+
     def test_timing_prints_the_phases_of_the_server(self):
         r = self.remote("SELECT COUNT(*) FROM decimals", "--timing")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertRegex(r.stderr, r"^Planning: .*\nKernelBuild: .*\nJitLLVM: .*\nReturned 1 rows in ")
+        self.assertRegex(r.stderr, r"^Planning: .*\nKernelBuild: .*\nJit: .*\nReturned 1 rows in ")
 
     def follow(self, sql, count, *args):
         """The first `count` lines that qdb prints for an endless `sql` as it runs; then it is stopped."""

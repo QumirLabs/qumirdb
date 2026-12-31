@@ -112,7 +112,9 @@ max_tasks = 8
 Execution defaults to the threaded scheduler with one worker per logical CPU
 reported by the system (at least one if the count is unknown). Scheduler settings
 can be omitted; `[scheduler] mode = single` and `workers = N` override these
-defaults.
+defaults. `[scheduler] plan_width` is the number of workers a query plan is cut for: by default
+`workers` in `qdb`, and the nodes times `workers` in `qdbd`, where the `X-Qdb-Plan-Width` header of a
+query (`--plan-width` of `qdb --connect`) overrides it.
 
 When `[scan] max_tasks` is not set (it is 0), the threaded scheduler chooses a limit for each
 Parquet source using its surviving row groups, row count and uncompressed bytes

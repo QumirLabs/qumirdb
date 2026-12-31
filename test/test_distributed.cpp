@@ -2392,7 +2392,7 @@ TEST(DistributedHttp, QueryResultAndErrorKeepTheirStatusCodes) {
         EXPECT_TRUE(output.starts_with(lines[index]));
         EXPECT_NE(output.find(mode == EReply::Result ? "query result" : "query failed"), std::string::npos);
         EXPECT_NE(output.find("Access-Control-Allow-Origin: *\r\n"), std::string::npos);
-        for (const char* name : {"Planning", "KernelBuild", "JitLLVM"}) {
+        for (const char* name : {"Planning", "KernelBuild", "Jit"}) {
             EXPECT_EQ(output.find(std::string("X-Qdb-") + name + "-Seconds: ") != std::string::npos,
                 mode == EReply::Result);
         }
@@ -2429,7 +2429,7 @@ public:
             Progress_ = DeserializeNear<TExecuteQuery>(blob).Progress;
             ctx->Send<TExecuteQueryResponse>(ctx->Sender(), TExecuteQueryResponse{
                 .Response = "x\n1\n",
-                .Timing = TQueryTiming{.Rows = 1, .Planning = 0.1, .KernelBuild = 0.2, .JitLLVM = 0.3},
+                .Timing = TQueryTiming{.Rows = 1, .Planning = 0.1, .KernelBuild = 0.2, .Jit = 0.3},
                 .Progress = Progress({.WindowBound = 10, .CloseDelay = 1500, .Dropped = {.Late = 1}}),
                 .Schema = ProbeSchema,
                 .More = true,
@@ -2442,7 +2442,7 @@ public:
             ProgressSent_ = true;
             ctx->Send<TExecuteQueryResponse>(ctx->Sender(), TExecuteQueryResponse{
                 .Response = "",
-                .Timing = TQueryTiming{.Rows = 1, .Planning = 0.1, .KernelBuild = 0.2, .JitLLVM = 0.3},
+                .Timing = TQueryTiming{.Rows = 1, .Planning = 0.1, .KernelBuild = 0.2, .Jit = 0.3},
                 .Progress = Progress({
                     .WindowBound = 20, .CloseDelay = 12345678, .Dropped = {.Late = 2, .Duplicate = 1}}),
                 .More = true,
@@ -2456,7 +2456,7 @@ public:
                 .Response = Last_,
                 .Timing = TQueryTiming{
                     .Rows = 2, .Dropped = {.Late = 3, .LateWindow = 4, .Duplicate = 5}, .Planning = 0.1,
-                    .KernelBuild = 0.2, .JitLLVM = 0.3, .Execute = 0.5},
+                    .KernelBuild = 0.2, .Jit = 0.3, .Execute = 0.5},
                 .Progress = Progress({.WindowBound = 30, .Dropped = {.Late = 3, .LateWindow = 4, .Duplicate = 5}}),
             });
         }
@@ -2484,7 +2484,7 @@ TEST(DistributedHttp, AnswerPartsAreChunksAndALateErrorAbortsTheBody) {
         "Access-Control-Allow-Origin: *\r\n"
         "Content-Type: text/plain; charset=utf-8\r\n";
     const std::string compileTimes =
-        "X-Qdb-JitLLVM-Seconds: 0.300000\r\n"
+        "X-Qdb-Jit-Seconds: 0.300000\r\n"
         "X-Qdb-KernelBuild-Seconds: 0.200000\r\n"
         "X-Qdb-Planning-Seconds: 0.100000\r\n"
         "\r\n";
@@ -2560,7 +2560,7 @@ TEST(DistributedHttp, EventStreamAnswersRowsProgressAndTheEnd) {
         "Cache-Control: no-cache\r\n"
         "Content-Type: text/event-stream; charset=utf-8\r\n"
         "Transfer-Encoding: chunked\r\n"
-        "X-Qdb-JitLLVM-Seconds: 0.300000\r\n"
+        "X-Qdb-Jit-Seconds: 0.300000\r\n"
         "X-Qdb-KernelBuild-Seconds: 0.200000\r\n"
         "X-Qdb-Planning-Seconds: 0.100000\r\n"
         "\r\n"
@@ -5310,7 +5310,7 @@ size_t RelayCuts(TDecimalsCompiler& compiler, const std::string& sql,
     NQdb::NScheduler::TSettings settings, size_t width)
 {
     using namespace NQdb::NScheduler;
-    settings.Scheduler.WorkerCount = width;
+    settings.Scheduler.PlanWidth = width;
     const auto prepared = PlanQuery(compiler.Compiler, sql);
     auto lowered = LowerPlanToGraph(prepared.Plan, prepared.Types, settings, nullptr, prepared.Annotation);
     AttachRemoteSink(lowered);
@@ -5761,7 +5761,7 @@ TEST(DistributedScheduler, QueryActorRunsAQueryOnEveryNode) {
         const auto answer = cluster.Run(compiler, sql, width, log);
         ASSERT_TRUE(answer);
         ASSERT_TRUE(answer->Response) << answer->Response.error().ToString();
-        const auto lowered = "Query: lowered for " + std::to_string(width.value_or(2)) + " workers";
+        const auto lowered = "Query: lowered for plan width " + std::to_string(width.value_or(2));
         EXPECT_TRUE(std::ranges::contains(log, lowered));
         EXPECT_TRUE(std::ranges::contains(log, std::string("Query: started 2 fragments")));
         const auto expected = RunLocally(sql, cluster.Settings);

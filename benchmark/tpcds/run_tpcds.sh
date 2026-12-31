@@ -112,7 +112,7 @@ run_query() {
     # Per-phase compile timings (--timing), excluded from the processing total.
     plan=$(sed -nE 's/.*Planning: ([0-9]+([.][0-9]+)?) seconds.*/\1/p' "$err_file" | tail -n 1)
     build=$(sed -nE 's/.*KernelBuild: ([0-9]+([.][0-9]+)?) seconds.*/\1/p' "$err_file" | tail -n 1)
-    jit=$(sed -nE 's/.*Jit(LLVM|Tpde): ([0-9]+([.][0-9]+)?) seconds.*/\2/p' "$err_file" | tail -n 1)
+    jit=$(sed -nE 's/.*Jit: ([0-9]+([.][0-9]+)?) seconds.*/\2/p' "$err_file" | tail -n 1)
     seconds="${seconds:-0}"; cpu="${cpu:-0}"
     plan="${plan:-0}"; build="${build:-0}"; jit="${jit:-0}"
     echo "$seconds $cpu $plan $build $jit $rc"
