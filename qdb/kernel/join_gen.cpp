@@ -954,7 +954,6 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
                 }));
     };
 
-
     // The roles of kernel/state/join.oz and the slots it gets them through, in
     // the order of qdb_join_create. A role the library never calls for the join
     // type has a null slot.
@@ -1220,7 +1219,8 @@ NQumir::NAst::TExprPtr GenJoinKeyRangeAst(
     const std::string& funcName,
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType)
-{    auto ptrI64Type = types.MakePointer(types.MakeInteger());
+{
+    auto ptrI64Type = types.MakePointer(types.MakeInteger());
     auto ptrColumnType = ColumnPointerType(types, columnType, rowSetType);
     Oz::TFunBuilder builder(funcName);
     builder
