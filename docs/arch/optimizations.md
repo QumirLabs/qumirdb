@@ -1114,9 +1114,10 @@ per 7 shared bytes instead of a comparison sort of all the rows that share them.
   does in the parser. Estimates and pruning then see a constant bound, and
   kernels do not parse the string on every row. An invalid date is a planning
   error, as in PostgreSQL.
-- `EstimateStats` — produces the row counts, NDVs and selectivities that join
-  ordering, CTE reuse, runtime filters and lowering consume. Parquet
-  files may carry NDV and equi-depth histograms in a custom footer key.
+- `EstimateStats` — produces the row counts, distinct-value counts and
+  selectivities that join ordering, CTE reuse, runtime filters and lowering
+  consume. Parquet files may carry the number of distinct values (NDV) and
+  equi-depth histograms in a custom footer key.
 
 ### Rows of an operator
 
@@ -1124,23 +1125,31 @@ Every operator has a rule, so that an operator in the middle of a plan does not
 take the estimates of everything above it; one without a rule is a planning
 error. The estimates are recomputed after a rewrite and never carried over.
 
-| Operator | Rows | Columns |
-|---|---|---|
-| scan | the table's | the table's |
-| filter | [the fraction the predicate keeps](#filter-selectivity) | the input's |
-| project | the input's | the plain references |
-| join | [Join cardinality](#join-cardinality) | the inputs', NDV at most the rows |
-| aggregate | [Group count](#group-count) | the keys, NDV at most the rows |
-| `UNION ALL` | the sum of the branches | the sum of the NDVs |
-| HOP | the input's, times size / slide | the input's |
-| sort | the input's | the input's |
-| top-sort | the input's, at most its limit, which counts the rows of the offset too | the input's, NDV at most the rows |
-| limit | the input's less the offset, at most the limit | the input's, NDV at most the rows |
-| window | the input's; with a [bound K on the rank](#210-applywindowtopk), partitions × (K − 1 + t), t rows in a group of peers | the input's; a computed column has none |
-| inlined CTE | the definition's | the definition's |
-| reference to a spool | those of the plan the spool runs | the same plan's |
-| late materialization | the input's | the input's |
-| one row (`SELECT` without `FROM`) | 1 | none |
+A column has two counts of distinct values. The *domain* is the number of values in
+its table. An equi-join and a comparison with a constant divide by it, and a filter
+does not change it. The *distinct count*, at most the domain, is the number of values
+left in the rows, from which the groups of a key are estimated. A filter lowers it
+only for the columns whose values it bounds, so for the others it can be more than
+the rows. An aggregate produces a relation of its own, so there both are the values
+of its groups.
+
+| Operator | Rows | Domain | Distinct count |
+|---|---|---|---|
+| scan | the table's | the NDV of the table | the domain |
+| filter | [the fraction the predicate keeps](#filter-selectivity) | the input's | the input's, at most [the values the predicate allows](#group-count) |
+| project | the input's | the input's for a plain reference, else none | the same as for the domain |
+| join | [Join cardinality](#join-cardinality) | the input's, at most the rows; a key of an inner or semi join has at most the smaller domain of its pair | the input's, at most the new domain |
+| aggregate | [Group count](#group-count) | the distinct count of a key; an aggregate has none | the input's, at most the rows |
+| `UNION ALL` | the sum of the branches | the sum of the branches, at most the rows | the domain |
+| HOP | the input's, times size / slide | the input's | the input's |
+| sort | the input's | the input's | the input's |
+| top-sort | the input's, at most its limit, which counts the rows of the offset too | the input's, at most the rows | the input's, at most the new domain |
+| limit | the input's less the offset, at most the limit | the input's, at most the rows | the input's, at most the new domain |
+| window | the input's; with a [bound K on the rank](#210-applywindowtopk), partitions × (K − 1 + t), t rows in a group of peers | the input's, with a bound at most the rows; a computed column has none | the input's, at most the new domain |
+| inlined CTE | the definition's | the definition's | the definition's |
+| reference to a spool | those of the plan the spool runs | the same plan's | the same plan's |
+| late materialization | the input's | the input's | the input's |
+| one row (`SELECT` without `FROM`) | 1 | none | none |
 
 At most K − 1 rows of a partition rank before the last group of peers, which a
 bound on `rank` keeps whole. So t is 1 for `row_number` and, for `rank`, the
@@ -1157,7 +1166,7 @@ symmetric join.
 
 A filter keeps the input rows for which its predicate is TRUE. `EstimateStats`
 estimates that fraction from the statistics of the filter's input: row count,
-min/max, null count, NDV, and an equi-depth histogram, as introduced by
+min/max, null count, domain (NDV below), and an equi-depth histogram, as introduced by
 Piatetsky-Shapiro and Connell in [Accurate Estimation of the Number of Tuples
 Satisfying a Condition (SIGMOD 1984)](https://doi.org/10.1145/602259.602294).
 The assumptions are those of System R, Selinger et al. in [Access Path Selection
@@ -1208,16 +1217,16 @@ bucket, and a predicate the statistics cannot answer gets a default, 0.5 here.
 
 ### Join cardinality
 
-An equi-join is estimated from each input's row count and the NDV, min/max and
+An equi-join is estimated from each input's row count and the domain, min/max and
 histogram of its key. Selinger et al. (cited above) divide the cross product
-by the larger NDV of the two keys. That division rests on the containment
+by the larger domain of the two keys. That division rests on the containment
 assumption, which Swami and Schiefer state and analyze in [On the Estimation
 of Join Result Sizes (EDBT 1994)](https://doi.org/10.1007/3-540-57818-8_58):
 every value of the key with fewer distinct values occurs in the other key, so
-each of its rows meets `rows / NDV` rows of the other side. QDB takes the NDVs
-of the tables, not of the filtered rows: a filter reduces a side's rows but not
-its key domain. Otherwise a filtered dimension that keeps more keys than the
-fact references would look like a join that keeps every fact row.
+each of its rows meets `rows / domain` rows of the other side. The divisor is the
+domain, not the distinct count of the filtered rows: a filter reduces a side's
+rows but not its key domain. Otherwise a filtered dimension that keeps more keys
+than the fact references would look like a join that keeps every fact row.
 
 The two keys rarely span the same values. A TPC-DS sales table references five
 years of a date dimension that spans two centuries. Only keys inside the range
@@ -1226,8 +1235,8 @@ the parts of the histograms that cover the same values; Ioannidis and
 Christodoulakis analyze such estimates in [On the Propagation of Errors in the
 Size of Join Results (SIGMOD 1991)](https://doi.org/10.1145/115790.115835).
 QDB aligns the two keys on one part, the intersection of their min/max ranges,
-and restricts each side to it. A side's domain is its NDV times the fraction of
-its rows inside the intersection, read from its histogram:
+and restricts each side to it. A side's domain shrinks to the fraction of its
+rows inside the intersection, read from its histogram:
 
 ```text
 rows = rows_L(inside) * rows_R(inside) / max(domain_L, domain_R)
@@ -1258,20 +1267,20 @@ When the ranges coincide, as for most dimension keys, the estimate is the
 one of Selinger et al. Without a histogram, min/max only bound a column and the
 estimate makes no claim beyond an empty intersection.
 
-The matched rows hold the values of the key with the smaller NDV, so the keys
-of an inner or semi join take that NDV. An input that the join preserves
+The matched rows hold the values of the key with the smaller domain, so the keys
+of an inner or semi join take that domain. An input that the join preserves
 ([Preserved inputs](predicate_pushdown.md#preserved-inputs)) also returns its
-unmatched rows and keeps the NDV of its key; for an anti join, which drops the
-matched values, it is an upper bound. A join that lowers a column's NDV, to the
+unmatched rows and keeps the domain of its key; for an anti join, which drops the
+matched values, it is an upper bound. A join that lowers a column's domain, to the
 matched keys or to its output rows, keeps a selection of the values its
 histogram described, without saying where they lie, so the column keeps its
 min/max and drops the histogram. Otherwise a date column that a join cut to one
 year's rows would still look spread over two centuries.
 
-A key of several pairs multiplies the NDVs of its columns. That is right for
+A key of several pairs multiplies the domains of its columns. That is right for
 separate keys, but the columns of a composite key are correlated: TPC-H
 `(ps_partkey, ps_suppkey)` has 8M combinations, not 2M × 100K. When all pairs
-join the same two relations and their NDVs agree within 4x, the key is taken
+join the same two relations and their domains agree within 4x, the key is taken
 as a foreign key: every row of the referencing relation has its match in the
 referenced one. The filters and joins below the join keep each input's share
 of those matches, taken as independent, so the join keeps at least
@@ -1283,10 +1292,10 @@ The direction is read from the statistics of the two relations. A
 referencing key holds a subset of the referenced key's values, which are
 unique. Uniqueness shows when a key column has about as many values as its
 relation has rows. A composite key is rarely unique by one column, and then
-containment shows the direction: the referencing side's NDVs are no larger on
+containment shows the direction: the referencing side's domains are no larger on
 any pair, and smaller on some. `store_returns` references `store_sales` on
 `(item, ticket)` with 1.7M tickets against 2.4M, though it has a tenth of the
-rows. Only when the NDVs agree, as for `lineitem` and `partsupp`, is the
+rows. Only when the domains agree, as for `lineitem` and `partsupp`, is the
 smaller relation taken as the referenced one, which can over-estimate but not
 under-estimate.
 
@@ -1320,9 +1329,9 @@ keeps `P(R)` there and the two estimates agree.
 
 An aggregate has a group for each combination of values its keys hold. With the
 keys taken as independent, as Selinger et al. (cited above) take predicates,
-that is the product of their NDVs. The keys of one table are rarely independent:
-the names, cities and numbers of the customers have no more combinations than
-there are customers, while their NDVs multiply to far more. A bound corrects
+that is the product of their distinct counts. The keys of one table are rarely
+independent: the names, cities and numbers of the customers have no more combinations
+than there are customers, while their NDVs multiply to far more. A bound corrects
 this without statistics on column groups. The rows of an operator hold at most
 one combination each, and the operators above it drop, repeat and combine these
 rows, which adds no combination of its columns.
@@ -1330,7 +1339,7 @@ rows, which adds no combination of its columns.
 `EstimateGroups` counts the combinations down the plan, from the input of the
 aggregate to the tables and the references to CTEs. An operator holds at most
 the combinations that its inputs hold and at most as many as its estimated rows.
-A key has the smallest NDV found on the way down.
+A key has the smallest distinct count found on the way down.
 
 - A join multiplies the counts of its two sides, each over the keys that come
   from it. The keys of one table thus count at most the rows its filters leave,
@@ -1349,15 +1358,14 @@ GROUP BY c.name, c.city;
 -- NDV(name) * NDV(city) = 90,000 * 5,000; customer keeps 1,000 rows: 1,000 groups
 ```
 
-A filter lowers the NDV of its own column where its constants bound the values:
-`col = c` leaves one, an `IN` list as many as it has constants, a range of an
+A filter lowers the distinct count of its own column where its constants bound the
+values: `col = c` leaves one, an `IN` list as many as it has constants, a range of an
 integer column as many as it spans integers, an OR the sum of its branches if
 each bounds the column. The fraction of the rows that a filter keeps is no such
 bound. When most rows hold one default value, a range without it keeps few rows
 and nearly all values. The rows then bound the groups, and the estimate errs on
 the high side. A condition repeated higher up, as by the consumers of a CTE,
-leaves the same values. The lower NDV counts for groups only: a join still
-divides by the NDV of the table, as explained above.
+leaves the same values. A join still divides by the domain, as explained above.
 
 A key without an NDV, such as an expression, is guessed to have 100 values. The
 guess orders joins and sizes hash tables. The choice of a

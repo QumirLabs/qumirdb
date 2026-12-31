@@ -168,12 +168,11 @@ TOperatorPtr HeuristicChain(
     return result;
 }
 
-bool HasColumnNdv(const TOperatorPtr& leaf, const std::string& col) {
+bool HasDomain(const TOperatorPtr& leaf, const std::string& col) {
     auto it = leaf->Stats_->ColumnStats.find(col);
     return it != leaf->Stats_->ColumnStats.end()
         && it->second
-        && it->second->Ndv
-        && *it->second->Ndv > 0;
+        && it->second->Domain > 0;
 }
 
 std::optional<std::string> CboStatsFallbackReason(
@@ -189,8 +188,8 @@ std::optional<std::string> CboStatsFallbackReason(
         }
     }
     for (const auto& edge : edges) {
-        if (!HasColumnNdv(leaves[edge.LeftLeaf], edge.Edge.LeftCol) ||
-            !HasColumnNdv(leaves[edge.RightLeaf], edge.Edge.RightCol)) {
+        if (!HasDomain(leaves[edge.LeftLeaf], edge.Edge.LeftCol) ||
+            !HasDomain(leaves[edge.RightLeaf], edge.Edge.RightCol)) {
             return "missing column NDV stats";
         }
     }

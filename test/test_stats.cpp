@@ -280,7 +280,7 @@ struct TStatsSource : NQdb::TMockSource {
         Stats_->RowCount = rowCount;
         for (size_t i = 0; i < cols.size(); ++i) {
             auto cs = std::make_shared<TColumnStats>();
-            cs->Ndv = cols[i].second;
+            cs->Domain = cs->Distinct = cols[i].second;
             cs->MinValue = std::bit_cast<uint64_t>(int64_t{0});
             cs->MaxValue = std::bit_cast<uint64_t>(int64_t{999});
             for (int64_t v = 0; v <= 1000; v += 10) {       // uniform, 100 buckets
@@ -717,7 +717,7 @@ TEST(StatsTest, ProjectStatsPropagation) {
     // The renamed column carries x's stats (ndv=100) under the output name.
     bool carried = false;
     for (const auto& [name, cs] : plan->Stats_->ColumnStats) {
-        if (cs && cs->Ndv && *cs->Ndv == 100) {
+        if (cs && cs->Domain && *cs->Domain == 100) {
             carried = true;
         }
     }
@@ -743,15 +743,15 @@ TEST(StatsTest, JoinKeyNdvCollapse) {
     const auto& cols = plan->Stats_->ColumnStats;
     auto ndv = [&](const std::string& n) -> uint64_t {
         auto it = cols.find(n);
-        return (it != cols.end() && it->second && it->second->Ndv) ? *it->second->Ndv : 0;
+        return (it != cols.end() && it->second && it->second->Domain) ? *it->second->Domain : 0;
     };
     // key collapses to min(100, 10) = 10 on both sides
     EXPECT_EQ(ndv("l.x"), 10u);
     EXPECT_EQ(ndv("r.y"), 10u);
 
     // copy-on-write: the source's own (shared) stats must NOT have been mutated
-    EXPECT_EQ(left.Stats_->ColumnStats.at("x")->Ndv.value_or(0), 100u);
-    EXPECT_EQ(right.Stats_->ColumnStats.at("y")->Ndv.value_or(0), 10u);
+    EXPECT_EQ(left.Stats_->ColumnStats.at("x")->Domain.value_or(0), 100u);
+    EXPECT_EQ(right.Stats_->ColumnStats.at("y")->Domain.value_or(0), 10u);
 }
 
 // A side whose unmatched rows the join returns keeps the NDV and the histogram
@@ -794,7 +794,7 @@ TEST(StatsTest, JoinKeyNdvOfUnmatchedRows) {
                 return;
             }
             ASSERT_NE(it, plan->Stats_->ColumnStats.end());
-            EXPECT_EQ(it->second->Ndv, after);
+            EXPECT_EQ(it->second->Domain, after);
             EXPECT_EQ(it->second->Histogram.empty(), after < before);
         };
         expectKey("l.x", c.Left, c.LeftAfter);
@@ -867,7 +867,7 @@ TEST_F(SharedKeyRangeStats, CappedKeyDropsItsHistogram) {
     auto stats = Join();
     ASSERT_TRUE(stats);
     const auto& key = *stats->ColumnStats.at("d.x");
-    EXPECT_EQ(key.Ndv, 101u);
+    EXPECT_EQ(key.Domain, 101u);
     EXPECT_TRUE(key.Histogram.empty());
     EXPECT_EQ(key.GetMinValue<int64_t>(), 0);
     EXPECT_EQ(key.GetMaxValue<int64_t>(), 999);

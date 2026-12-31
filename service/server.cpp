@@ -532,9 +532,9 @@ llvm::json::Array ColumnStatsJson(const NQdb::TParquetFile& source) {
         llvm::json::Object out{
             {"name", name},
         };
-        if (columnStats.Ndv) {
-            out["ndv"] = static_cast<int64_t>(*columnStats.Ndv);
-            out["ndv_exact"] = columnStats.NdvIsExact;
+        if (columnStats.Domain) {
+            out["ndv"] = static_cast<int64_t>(*columnStats.Domain);
+            out["ndv_exact"] = columnStats.DomainIsExact;
         }
         if (columnStats.NullCount) {
             out["null_count"] = static_cast<int64_t>(*columnStats.NullCount);

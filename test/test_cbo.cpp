@@ -68,7 +68,7 @@ struct TFixture {
         stats->RowCount = spec.Rows;
         for (const auto& col : spec.Cols) {
             auto cs = std::make_shared<TStats::TColumnStats>();
-            cs->Ndv = col.Ndv;
+            cs->Domain = cs->Distinct = col.Ndv;
             if (col.Buckets > 0) {
                 cs->MinValue = std::bit_cast<uint64_t>(col.Min);
                 cs->MaxValue = std::bit_cast<uint64_t>(col.Max);

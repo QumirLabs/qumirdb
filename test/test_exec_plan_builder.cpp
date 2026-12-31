@@ -95,7 +95,7 @@ public:
     {
         Stats_->RowCount = rows;
         auto column = std::make_shared<TStats::TColumnStats>();
-        column->Ndv = ndv;
+        column->Domain = ndv;
         Stats_->ColumnStats["k"] = std::move(column);
     }
 
@@ -1119,7 +1119,7 @@ size_t WindowRoutes(
         auto stats = std::make_shared<TStats>(*window->Input()->Stats_);
         for (const auto& key : window->PartitionKeys()) {
             auto column = std::make_shared<TStats::TColumnStats>();
-            column->Ndv = *ndv;
+            column->Domain = column->Distinct = *ndv;
             stats->ColumnStats[key] = std::move(column);
         }
         window->MutableInput()->Stats_ = std::move(stats);
@@ -1154,9 +1154,9 @@ void ScaleEstimates(const TOperatorPtr& plan, uint64_t rows)
         const double scale = static_cast<double>(rows) / static_cast<double>(stats->RowCount);
         stats->RowCount = rows;
         for (auto& [name, column] : stats->ColumnStats) {
-            if (column && column->Ndv) {
+            if (column && column->Domain) {
                 auto scaled = std::make_shared<TStats::TColumnStats>(*column);
-                scaled->Ndv = std::min<uint64_t>(rows, static_cast<uint64_t>(static_cast<double>(*column->Ndv) * scale));
+                scaled->Domain = scaled->Distinct = std::min<uint64_t>(rows, static_cast<uint64_t>(static_cast<double>(*column->Domain) * scale));
                 column = std::move(scaled);
             }
         }

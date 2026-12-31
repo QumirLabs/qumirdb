@@ -108,15 +108,15 @@ double JoinCostPerLeftRow(double share, double outputRowWidth, double keyWidth) 
   +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
   | Project     | без изменений                                       | прямые ссылки - pass-through; производные (a*b, func) - stats теряются                                 |
   +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-  | Join (equi) | |L|*|R| / max(ndv) в общем диапазоне ключей         | ключ inner/semi: ndv=min; прочее pass-through, ndv<=RowCount; урезанный ndv - без гистограммы          |
+  | Join (equi) | |L|*|R| / max(ndv) в общем диапазоне ключей         | ключ inner/semi: Domain = min; прочее pass-through, Domain<=RowCount; урезанный - без гистограммы      |
   +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-  | Aggregate   | EstimateGroups; без group by -> 1                   | group-key: ndv/min/max сохраняются; агрегаты - min/max неизвестны (кроме min()/max()/count)            |
+  | Aggregate   | EstimateGroups; без group by -> 1                   | group-key: Domain = Distinct, min/max сохраняются; агрегаты неизвестны (кроме min()/max()/count)       |
   +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
   | Sort        | pass-through                                        | pass-through                                                                                           |
   +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-  | Top-sort    | min(RowCount, N)                                    | pass-through, ndv<=RowCount                                                                            |
+  | Top-sort    | min(RowCount, N)                                    | pass-through, Domain<=RowCount                                                                         |
   +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-  | Limit       | min(RowCount - offset, N)                           | pass-through, ndv<=RowCount                                                                            |
+  | Limit       | min(RowCount - offset, N)                           | pass-through, Domain<=RowCount                                                                         |
   +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
   | Window      | без изменений; с top-K партиций * (K - 1 + пиры)    | pass-through; вычисленные - без stats                                                                  |
   +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
@@ -483,7 +483,7 @@ private:
             // The histogram cannot resolve a range narrower than a bucket,
             // but a range that can hold a value of the column keeps one
             // distinct value. It never keeps more than either end alone.
-            auto ndv = KnownNdv(column);
+            auto ndv = KnownDomain(column);
             if (
                 range.Lower && range.Upper && ndv &&
                 RangeCanHoldValue(column, *range.Lower, *range.Upper))
@@ -568,8 +568,8 @@ private:
                 : NonNullFraction(leftName);
         }
         double selectivity = 0.5;
-        auto leftNdv = KnownNdv(leftName);
-        auto rightNdv = KnownNdv(rightName);
+        auto leftNdv = KnownDomain(leftName);
+        auto rightNdv = KnownDomain(rightName);
         if (leftNdv && rightNdv) {
             selectivity = 1.0 / std::max(*leftNdv, *rightNdv);
         }
@@ -586,7 +586,7 @@ private:
         if (inRangeResult.has_value() && !*inRangeResult) {
             return 0.0;
         }
-        auto ndv = KnownNdv(colName);
+        auto ndv = KnownDomain(colName);
         return ndv
             ? 1.0 / *ndv
             : 0.5;
@@ -609,12 +609,12 @@ private:
     // The NDV a column's non-NULL rows are divided among, when the statistics
     // have one. An NDV of 0 divides nothing and counts as unknown: an all-NULL
     // column keeps no rows through its null count instead.
-    std::optional<double> KnownNdv(const std::string& colName) const {
+    std::optional<double> KnownDomain(const std::string& colName) const {
         auto it = InputStats_.ColumnStats.find(colName);
-        if (it == InputStats_.ColumnStats.end() || !it->second->Ndv || *it->second->Ndv == 0) {
+        if (it == InputStats_.ColumnStats.end() || !it->second->Domain || *it->second->Domain == 0) {
             return std::nullopt;
         }
-        return static_cast<double>(*it->second->Ndv);
+        return static_cast<double>(*it->second->Domain);
     }
 
     // Fraction of the rows where a column is not NULL. A source's null count
@@ -942,7 +942,7 @@ private:
     }
 
     std::optional<TValueSet> ColumnValues(const std::string& name, std::span<const TExprPtr> items) {
-        auto ndv = KnownNdv(name);
+        auto ndv = KnownDomain(name);
         if (!ndv) {
             return std::nullopt;
         }
@@ -1020,13 +1020,13 @@ double EstimateResidual(
 void NarrowFilteredColumns(TStats& stats, const TExprPtr& predicate, TSelectivityEstimator& estimator) {
     for (const auto& name : FindUnboundVars(predicate)) {
         auto it = stats.ColumnStats.find(name);
-        if (it == stats.ColumnStats.end() || !it->second->Ndv) {
+        if (it == stats.ColumnStats.end() || !it->second->Distinct) {
             continue;
         }
         const double left = std::max(1.0, estimator.ValuesLeft(name, predicate));
-        if (left < static_cast<double>(*it->second->DistinctValues())) {
+        if (left < static_cast<double>(*it->second->Distinct)) {
             auto column = std::make_shared<TStats::TColumnStats>(*it->second);
-            column->FilteredNdv = static_cast<uint64_t>(left);
+            column->Distinct = static_cast<uint64_t>(left);
             it->second = std::move(column);
         }
     }
@@ -1075,13 +1075,13 @@ constexpr double UnknownNdv = 100.0;
 
 struct TJoinCardinality {
     double Rows = 0.0;
-    double NdvL = 1.0; // \prod ndv over left key columns, clamped to leftRows
-    double NdvR = 1.0;
+    double DistinctL = 1.0; // \prod domain over left key columns, clamped to leftRows
+    double DistinctR = 1.0;
 };
 
 // One side of an equi-join key pair.
 struct TJoinKeySide {
-    double Ndv = UnknownNdv;
+    double Domain = UnknownNdv;
     // Fraction of the side's rows whose key lies in the range of values both
     // sides' keys span; 1 when a range is unknown.
     double SharedFraction = 1.0;
@@ -1196,11 +1196,11 @@ TJoinKeyStats EstimateJoinKey(
     TJoinKeyStats key;
     auto leftStats = ColumnStatsOf(left, leftColumn);
     auto rightStats = ColumnStatsOf(right, rightColumn);
-    if (leftStats && leftStats->Ndv) {
-        key.Left.Ndv = static_cast<double>(*leftStats->Ndv);
+    if (leftStats && leftStats->Domain) {
+        key.Left.Domain = static_cast<double>(*leftStats->Domain);
     }
-    if (rightStats && rightStats->Ndv) {
-        key.Right.Ndv = static_cast<double>(*rightStats->Ndv);
+    if (rightStats && rightStats->Domain) {
+        key.Right.Domain = static_cast<double>(*rightStats->Domain);
     }
     auto leftRange = ValueRange(left, leftColumn);
     auto rightRange = ValueRange(right, rightColumn);
@@ -1230,17 +1230,14 @@ TJoinCardinality EstimateEquiJoin(
     double sharedL = 1.0;
     double sharedR = 1.0;
     for (const auto& key : keys) {
-        ndvL *= key.Left.Ndv;
-        ndvR *= key.Right.Ndv;
+        ndvL *= key.Left.Domain;
+        ndvR *= key.Right.Domain;
         sharedL *= key.Left.SharedFraction;
         sharedR *= key.Right.SharedFraction;
     }
-    // The inner-join denominator uses the key DOMAIN (uncapped ndv). A filter
-    // reduces a side's row count but not its key domain (ColumnStats ndv is not
-    // rescaled), so capping ndv to the filtered row count would collapse the
-    // domain and make a PK-FK join look non-reducing - e.g. a filtered dimension
-    // whose surviving rows exceed the fact-side FK ndv. For an unfiltered base
-    // table ndv <= rows already, so this leaves it unchanged.
+    // The inner-join denominator is the key Domain, not the values the rows hold:
+    // with those a filtered dimension whose surviving rows exceed the fact-side
+    // FK ndv would make a PK-FK join look non-reducing.
     //
     // Only keys inside the range both sides span can match, so each side's
     // domain is restricted to that range: a fact references a few years of a
@@ -1253,14 +1250,15 @@ TJoinCardinality EstimateEquiJoin(
     // filtered input keeps fewer keys, which are taken to fit: a query filters
     // a dimension for the rows it joins, so a filter on the date dimension is
     // judged against the dates the fact references, not against all of them.
-    auto sharedRows = [](double rows, double ndv, double domain) {
-        const double distinct = std::min(ndv, rows);
+    const double distinctL = std::min(ndvL, leftRows);
+    const double distinctR = std::min(ndvR, rightRows);
+    auto sharedRows = [](double rows, double distinct, double domain) {
         return distinct > domain
             ? rows * domain / distinct
             : rows;
     };
-    const double sharedRowsL = sharedRows(leftRows, ndvL, domainL);
-    const double sharedRowsR = sharedRows(rightRows, ndvR, domainR);
+    const double sharedRowsL = sharedRows(leftRows, distinctL, domainL);
+    const double sharedRowsR = sharedRows(rightRows, distinctR, domainR);
     double rows = sharedRowsL * sharedRowsR / std::max({domainL, domainR, 1.0});
     // Several pairs between two relations whose NDVs match can be a composite
     // key, whose columns are not independent. Pairs from different relations
@@ -1268,8 +1266,8 @@ TJoinCardinality EstimateEquiJoin(
     if (keys.size() > 1 && referencedRows) {
         bool sameCompositeDomain = true;
         for (const auto& key : keys) {
-            const double lo = std::max(1.0, std::min(key.Left.Ndv, key.Right.Ndv));
-            const double hi = std::max(key.Left.Ndv, key.Right.Ndv);
+            const double lo = std::max(1.0, std::min(key.Left.Domain, key.Right.Domain));
+            const double hi = std::max(key.Left.Domain, key.Right.Domain);
             if (hi / lo > 4.0) {
                 sameCompositeDomain = false;
                 break;
@@ -1285,11 +1283,7 @@ TJoinCardinality EstimateEquiJoin(
             rows = std::max(rows, sharedRowsL * sharedRowsR / std::max(*referencedRows, 1.0));
         }
     }
-    // Returned distinct counts are clamped to input rows (distinct-in-input) for
-    // semi/anti fractions and output column stats.
-    ndvL = std::min(ndvL, leftRows);
-    ndvR = std::min(ndvR, rightRows);
-    return {rows, ndvL, ndvR};
+    return {rows, distinctL, distinctR};
 }
 
 // The input column that an operator passes on as `column`, or null when it
@@ -1345,15 +1339,15 @@ double RelationRows(const TKeyRelation& key) {
 }
 
 // The NDV of a key's column of the pair `i` in its relation.
-std::optional<double> RelationNdv(const TKeyRelation& key, size_t i) {
+std::optional<double> RelationDomain(const TKeyRelation& key, size_t i) {
     if (!key.Relation->Stats_) {
         return std::nullopt;
     }
     auto it = key.Relation->Stats_->ColumnStats.find(key.Columns[i]);
-    if (it == key.Relation->Stats_->ColumnStats.end() || !it->second->Ndv) {
+    if (it == key.Relation->Stats_->ColumnStats.end() || !it->second->Domain) {
         return std::nullopt;
     }
-    return static_cast<double>(*it->second->Ndv);
+    return static_cast<double>(*it->second->Domain);
 }
 
 // The key equalities that hold in the rows of `op`: the keys of the inner
@@ -1475,8 +1469,8 @@ std::optional<double> ReferencedRows(
     const double rowsR = rowsOf(*keyRight, right);
     std::vector<std::pair<double, double>> ndvs;
     for (size_t i = 0; i < keys.size(); ++i) {
-        auto ndvL = RelationNdv(*keyLeft, i);
-        auto ndvR = RelationNdv(*keyRight, i);
+        auto ndvL = RelationDomain(*keyLeft, i);
+        auto ndvR = RelationDomain(*keyRight, i);
         if (!ndvL || !ndvR) {
             return std::min(rowsL, rowsR);
         }
@@ -1579,13 +1573,13 @@ uint64_t JoinRows(
         residualPredicate,
         derivedSideFilters,
         evaluator);
-    const double ndvL = card.NdvL;
-    const double ndvR = card.NdvR;
+    const double distinctL = card.DistinctL;
+    const double distinctR = card.DistinctR;
     uint64_t rowCount = std::max<uint64_t>(1, (uint64_t)(card.Rows * residual));
     switch (type) {
         case EJoinType::LeftSemi:
         case EJoinType::LeftAnti: {
-            double semiFrac = std::min(1.0, ndvR / std::max(ndvL, 1.0));
+            double semiFrac = std::min(1.0, distinctR / std::max(distinctL, 1.0));
             semiFrac *= MatchAccepted(residual, card.Rows, semiFrac * (double)leftStats.RowCount);
             if (type == EJoinType::LeftAnti) {
                 semiFrac = 1.0 - semiFrac;
@@ -1595,7 +1589,7 @@ uint64_t JoinRows(
         }
         case EJoinType::RightSemi:
         case EJoinType::RightAnti: {
-            double semiFrac = std::min(1.0, ndvL / std::max(ndvR, 1.0));
+            double semiFrac = std::min(1.0, distinctL / std::max(distinctR, 1.0));
             semiFrac *= MatchAccepted(residual, card.Rows, semiFrac * (double)rightStats.RowCount);
             if (type == EJoinType::RightAnti) {
                 semiFrac = 1.0 - semiFrac;
@@ -1622,13 +1616,14 @@ uint64_t JoinRows(
     return rowCount;
 }
 
-// Copy-on-write: operators share the column statistics of the source.
-void CapNdv(TStats::TColumnStatsPtr& slot, uint64_t cap) {
-    if (!slot || !slot->Ndv || *slot->Ndv <= cap) {
-        return; // only shrink a known, too-large ndv
+// Copy-on-write: operators share the column statistics of their inputs.
+void CapDomain(TStats::TColumnStatsPtr& slot, uint64_t cap) {
+    if (!slot || !slot->Domain || *slot->Domain <= cap) {
+        return; // only shrink a known, too-large domain
     }
     auto copy = std::make_shared<TStats::TColumnStats>(*slot);
-    copy->Ndv = cap;
+    copy->Domain = cap;
+    copy->Distinct = std::min(copy->Distinct, copy->Domain);
     // The values left are a selection of those the histogram describes,
     // and the statistics do not say where in the range they lie. Min/max
     // still bound them.
@@ -1642,7 +1637,7 @@ TStatsPtr BoundRows(const TStats& stats, uint64_t rows) {
     auto bounded = std::make_shared<TStats>(stats);
     bounded->RowCount = std::max<uint64_t>(1, std::min(bounded->RowCount, rows));
     for (auto& [name, slot] : bounded->ColumnStats) {
-        CapNdv(slot, bounded->RowCount);
+        CapDomain(slot, bounded->RowCount);
     }
     return bounded;
 }
@@ -1696,26 +1691,26 @@ TStatsPtr ComputeJoinStats(
 
     // A column can't have more distinct values than the surviving rows.
     for (auto& [name, slot] : outputStats->ColumnStats) {
-        CapNdv(slot, rowCount);
+        CapDomain(slot, rowCount);
     }
-    auto ndvOf = [](const TStatsPtr& s, const std::string& col) {
+    auto domainOf = [](const TStatsPtr& s, const std::string& col) {
         auto it = s->ColumnStats.find(col);
-        return (it != s->ColumnStats.end() && it->second->Ndv)
-            ? *it->second->Ndv : std::numeric_limits<uint64_t>::max();
+        return (it != s->ColumnStats.end() && it->second->Domain)
+            ? *it->second->Domain : std::numeric_limits<uint64_t>::max();
     };
-    // The matched rows hold ~ min(ndvL, ndvR) values of an equi-join key. A join
+    // The matched rows hold ~ the smaller domain of an equi-join key. A join
     // that also returns the unmatched rows of a side keeps the values of its key;
     // for an anti join, which drops the matched ones, they are an upper bound.
     if (jt != EJoinType::Inner && jt != EJoinType::LeftSemi && jt != EJoinType::RightSemi) {
         return outputStats;
     }
     for (const auto& key : join->Keys()) {
-        uint64_t keyNdv = std::min(ndvOf(leftStats, key.Left), ndvOf(rightStats, key.Right));
+        const uint64_t domain = std::min(domainOf(leftStats, key.Left), domainOf(rightStats, key.Right));
         if (auto it = outputStats->ColumnStats.find(key.Left); it != outputStats->ColumnStats.end()) {
-            CapNdv(it->second, keyNdv);
+            CapDomain(it->second, domain);
         }
         if (auto it = outputStats->ColumnStats.find(key.Right); it != outputStats->ColumnStats.end()) {
-            CapNdv(it->second, keyNdv);
+            CapDomain(it->second, domain);
         }
     }
     return outputStats;
@@ -1734,7 +1729,9 @@ TStatsPtr ComputeSourceStats(const NQumir::TIntrusivePtr<TSourceOperator>& sourc
     for (const auto& col : source->TableSchema().Columns) {
         auto it = raw->ColumnStats.find(std::string(col.Name));
         if (it != raw->ColumnStats.end()) {
-            out->ColumnStats[alias + "." + std::string(col.Name)] = it->second;
+            auto column = std::make_shared<TStats::TColumnStats>(*it->second);
+            column->Distinct = column->Domain;
+            out->ColumnStats[alias + "." + std::string(col.Name)] = std::move(column);
         }
     }
     return out;
@@ -1762,11 +1759,11 @@ TStatsPtr ComputeUnionStats(const NQumir::TIntrusivePtr<TUnionAllOperator>& un) 
 
     uint64_t rows = 0;
     double cost = 0.0;
-    // Per output column: summed ndv / null count, dropped to unknown as soon as any
+    // Per output column: summed domain / null count, dropped to unknown as soon as any
     // branch lacks it. min/max are left unknown (raw-bit ranges don't merge safely).
-    std::vector<uint64_t> ndv(numCols, 0);
+    std::vector<uint64_t> domain(numCols, 0);
     std::vector<uint64_t> nulls(numCols, 0);
-    std::vector<bool> ndvLive(numCols, true);
+    std::vector<bool> domainLive(numCols, true);
     std::vector<bool> nullLive(numCols, true);
 
     for (const auto& branch : un->Inputs()) {
@@ -1780,10 +1777,10 @@ TStatsPtr ComputeUnionStats(const NQumir::TIntrusivePtr<TUnionAllOperator>& un) 
         for (size_t j = 0; j < numCols; ++j) {
             auto it = bs->ColumnStats.find(bStruct->Fields[j].first);
             auto src = it != bs->ColumnStats.end() ? it->second : nullptr;
-            if (src && src->Ndv) {
-                ndv[j] += *src->Ndv;
+            if (src && src->Domain) {
+                domain[j] += *src->Domain;
             } else {
-                ndvLive[j] = false;
+                domainLive[j] = false;
             }
             if (src && src->NullCount) {
                 nulls[j] += *src->NullCount;
@@ -1798,8 +1795,9 @@ TStatsPtr ComputeUnionStats(const NQumir::TIntrusivePtr<TUnionAllOperator>& un) 
     out->Cost = cost;
     for (size_t j = 0; j < numCols; ++j) {
         auto col = std::make_shared<TStats::TColumnStats>();
-        if (ndvLive[j]) {
-            col->Ndv = std::min(ndv[j], out->RowCount); // upper bound: branches may overlap
+        if (domainLive[j]) {
+            // An upper bound: branches may overlap.
+            col->Domain = col->Distinct = std::min(domain[j], out->RowCount);
         }
         if (nullLive[j]) {
             col->NullCount = nulls[j];
@@ -1868,9 +1866,8 @@ TStatsPtr ComputeAggregateStats(const NQumir::TIntrusivePtr<TAggregateOperator>&
         auto column = std::make_shared<TStats::TColumnStats>(*it->second);
         // The groups are a relation of their own, which holds only the values
         // left: a condition repeated above it, as over a CTE, drops nothing more.
-        if (column->Ndv) {
-            column->Ndv = std::min<uint64_t>(*column->DistinctValues(), outputStats->RowCount);
-            column->FilteredNdv.reset();
+        if (column->Distinct) {
+            column->Domain = column->Distinct = std::min(*column->Distinct, outputStats->RowCount);
         }
         column->NullCount = std::nullopt;
         column->Histogram.clear();
@@ -1883,12 +1880,12 @@ TStatsPtr ComputeAggregateStats(const NQumir::TIntrusivePtr<TAggregateOperator>&
 // that an operator above has for it; infinite while none has any.
 struct TGroupKey {
     std::string Column;
-    double Ndv = std::numeric_limits<double>::infinity();
+    double Distinct = std::numeric_limits<double>::infinity();
 
     double Values(double unknown) const {
-        return std::isinf(Ndv)
+        return std::isinf(Distinct)
             ? unknown
-            : Ndv;
+            : Distinct;
     }
 };
 
@@ -1897,18 +1894,15 @@ void AddGroupKey(std::vector<TGroupKey>& keys, TGroupKey key) {
     if (it == keys.end()) {
         keys.push_back(std::move(key));
     } else {
-        it->Ndv = std::min(it->Ndv, key.Ndv);
+        it->Distinct = std::min(it->Distinct, key.Distinct);
     }
 }
 
-// Infinite when not known. An NDV of 0 counts as unknown, as for a predicate.
+// Infinite when not known. No values count as unknown, as for a predicate.
 double DistinctValues(const TOperatorPtr& op, const std::string& column) {
     const auto stats = ColumnStatsOf(op, column);
-    const auto ndv = stats
-        ? stats->DistinctValues()
-        : std::nullopt;
-    return ndv && *ndv > 0
-        ? static_cast<double>(*ndv)
+    return stats && stats->Distinct > 0
+        ? static_cast<double>(*stats->Distinct)
         : std::numeric_limits<double>::infinity();
 }
 
@@ -1921,7 +1915,7 @@ double CountGroups(const TOperatorPtr& op, std::vector<TGroupKey> keys, double u
         return 1.0;
     }
     for (auto& key : keys) {
-        key.Ndv = std::min(key.Ndv, DistinctValues(op, key.Column));
+        key.Distinct = std::min(key.Distinct, DistinctValues(op, key.Column));
     }
     double groups = 1.0;
     if (auto maybeJoin = TMaybeOp<TJoinOperator>(op)) {
@@ -1940,8 +1934,8 @@ double CountGroups(const TOperatorPtr& op, std::vector<TGroupKey> keys, double u
             if (join->JoinType() == EJoinType::Inner) {
                 for (const auto& pair : join->Keys()) {
                     if (key.Column == pair.Left || key.Column == pair.Right) {
-                        key.Ndv = std::min({
-                            key.Ndv,
+                        key.Distinct = std::min({
+                            key.Distinct,
                             DistinctValues(join->Left(), pair.Left),
                             DistinctValues(join->Right(), pair.Right)});
                         key.Column = leftIsSmaller ? pair.Left : pair.Right;
@@ -1969,7 +1963,7 @@ double CountGroups(const TOperatorPtr& op, std::vector<TGroupKey> keys, double u
             for (const auto& key : keys) {
                 const auto it = std::ranges::find(fields, key.Column, [](const auto& field) { return field.first; });
                 const auto& column = branch->OutputColumns()->Fields[it - fields.begin()].first;
-                AddGroupKey(inner, {column, key.Ndv});
+                AddGroupKey(inner, {column, key.Distinct});
             }
             groups += CountGroups(branch, std::move(inner), unknown);
         }
@@ -1977,7 +1971,7 @@ double CountGroups(const TOperatorPtr& op, std::vector<TGroupKey> keys, double u
         std::vector<TGroupKey> inner;
         for (const auto& key : keys) {
             if (const auto* column = PassedColumn(op, key.Column)) {
-                AddGroupKey(inner, {*column, key.Ndv});
+                AddGroupKey(inner, {*column, key.Distinct});
             } else {
                 groups *= key.Values(unknown);
             }

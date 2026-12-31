@@ -27,26 +27,21 @@ struct TStats {
         std::optional<uint64_t> MinValue;
         std::optional<uint64_t> MaxValue;
         std::optional<uint64_t> NullCount;
-        // Number of Distinct Values (column cardinality) over the whole file.
-        // Drives hash-table sizing and join/group-by cardinality estimation.
-        // NdvIsExact tells whether it is exact or an estimate (e.g. HyperLogLog).
-        std::optional<uint64_t> Ndv;
-        bool NdvIsExact = false;
-        // The distinct values that filters on the column itself leave. Ndv does
-        // not follow them: it stays the key domain, which a join divides by.
-        std::optional<uint64_t> FilteredNdv;
+        // The distinct values of the column in its table: what a join divides
+        // by. A filter does not change it. A join and a LIMIT cap it by their
+        // rows, and an inner or semi join takes the smaller one of a key pair.
+        std::optional<uint64_t> Domain;
+        // Whether the table's values were counted, not estimated (e.g. by HyperLogLog).
+        bool DomainIsExact = false;
+        // The distinct values in the rows, at most Domain. A filter lowers it only
+        // for the columns whose values it bounds, so it can exceed RowCount.
+        // EstimateStats sets it wherever Domain is known; a table has none.
+        std::optional<uint64_t> Distinct;
         // Equi-depth histogram: bucket boundaries (quantiles). With N+1 entries there
         // are N buckets, each holding ~RowCount/N rows, so entry i is the value at
         // the i/N quantile (entry 0 = min, last = max). Used to estimate range-
         // predicate selectivity. Empty when unavailable (e.g. string columns).
         std::vector<uint64_t> Histogram;
-
-        // The distinct values in the rows, for counting the groups of a key.
-        std::optional<uint64_t> DistinctValues() const {
-            return Ndv && FilteredNdv
-                ? std::min(*Ndv, *FilteredNdv)
-                : Ndv;
-        }
 
         template<typename T>
         std::optional<T> GetMinValue() const {

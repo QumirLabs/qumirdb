@@ -352,7 +352,7 @@ int64_t EstimateAggregateInitialCapacity(
         ? std::numeric_limits<uint64_t>::max()
         : (groupsPerPartition * 8 + 6) / 7;
 
-    // NDV may be a HyperLogLog estimate (TStats::NdvIsExact) and a filter
+    // NDV may be a HyperLogLog estimate (TStats::DomainIsExact) and a filter
     // below the aggregate can cut the real group count by orders of magnitude
     // Cap the up-front allocation so a wrong guess costs a few doublings
     // instead of gigabytes: aht_init allocates keys and group_keys of
