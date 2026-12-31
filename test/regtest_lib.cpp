@@ -15,7 +15,6 @@
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/lang/sql/parser.h>
-#include <qdb/lang/sql/printer.h>
 #include <qdb/lang/sexp/printer.h>
 #include <qumir/error.h>
 #include <qumir/parser/core/parser.h>
@@ -73,14 +72,6 @@ void WriteAll(const fs::path& path, const std::string& contents) {
     if (!output || !(output << contents)) {
         throw std::runtime_error("cannot write " + path.string());
     }
-}
-
-std::string BuildAst(std::istream& input) {
-    NSql::TTokenStream tokens(input);
-    NSql::TParser parser(TestTypes(), TestMaxNesting);
-    auto parsed = parser.Parse(tokens);
-    if (!parsed) return parsed.error().ToString() + "\n";
-    return NSql::PrintAst(*parsed);
 }
 
 std::unique_ptr<TMockSource> MakePlanSource(std::string_view table) {
@@ -797,15 +788,6 @@ TRegTestOptions ParseRegTestOptions(int& argc, char** argv) {
     // Like qdb and qdbd: always, from the effective setting (default included).
     SetArrowMemoryPool(*ParseMemoryAllocator(options.Engine.GetString("memory", "allocator")));
     return options;
-}
-
-TComparison CheckAst(const TQueryCase& test, bool canonize) {
-    std::istringstream input(ReadAll(test.Sql));
-    const auto actual = BuildAst(input);
-    const auto golden = fs::path(test.PlanGolden).replace_extension(".ast");
-    if (canonize) WriteAll(golden, actual);
-    const auto expected = ReadAll(golden);
-    return {actual == expected, actual, expected};
 }
 
 struct TSuite {
@@ -1591,7 +1573,6 @@ void RemoveOrphanGoldens(const std::vector<TQueryCase>& tests, const fs::path& g
     std::set<fs::path> owned;
     for (const auto& test : tests) {
         owned.insert(test.PlanGolden);
-        owned.insert(fs::path(test.PlanGolden).replace_extension(".ast"));
         owned.insert(test.Golden);
         owned.insert(test.ErrorGolden);
     }

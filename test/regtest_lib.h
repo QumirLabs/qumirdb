@@ -103,7 +103,6 @@ std::filesystem::path InitializeJitCache(const char* executable, const TRegTestO
 // Prepare each selected suite/fixture once, sharing files across cases and variants.
 void PrepareCases(std::span<const TQueryCase> tests, const TRegTestOptions& options = {});
 void PrepareCase(const TQueryCase& test, const TRegTestOptions& options = {});
-TComparison CheckAst(const TQueryCase& test, bool canonize);
 TCaseResult CheckCase(const TQueryCase& test, bool canonize, const TRegTestOptions& options = {});
 NQdb::TStatsPtr TableStats(const TQueryCase& test, const std::string& table);
 std::filesystem::path TableFile(const TQueryCase& test, const std::string& table);

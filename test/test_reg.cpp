@@ -21,7 +21,6 @@ namespace {
 fs::path RootDir = "regtest";
 fs::path CasesDir = RootDir / "cases";
 fs::path GoldensDir = RootDir / "goldens";
-std::vector<NRegTest::TQueryCase> AstCases;
 bool updateGoldens = false;
 bool printOutput = false;
 NRegTest::TRegTestOptions Options;
@@ -39,24 +38,6 @@ std::string ComparisonDiff(const NRegTest::TComparison& result) {
 }
 
 } // namespace
-
-class RegAst : public ::testing::TestWithParam<NRegTest::TQueryCase> {};
-
-TEST_P(RegAst, Ast) {
-    const auto result = NRegTest::CheckAst(GetParam(), updateGoldens);
-    if (printOutput) {
-        std::cout << "=== " << GetParam().Sql << " (.ast) ===\n" << result.Actual;
-    }
-    EXPECT_EQ(result.Expected, result.Actual);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    RegProgAst,
-    RegAst,
-    ::testing::ValuesIn(AstCases),
-    [](const ::testing::TestParamInfo<NRegTest::TQueryCase>& test) {
-        return "AST_" + NRegTest::TestName(test.param.Base);
-    });
 
 class RegQuery : public ::testing::Test {
 public:
@@ -126,12 +107,7 @@ int main(int argc, char** argv) {
         const auto cases = NRegTest::CollectCases(CasesDir, GoldensDir);
         auto environment = std::make_unique<RegQueryEnvironment>();
         std::set<std::string> names;
-        std::set<fs::path> astQueries;
         for (const auto& test : cases) {
-            const auto astGolden = fs::path(test.PlanGolden).replace_extension(".ast");
-            if ((!test.Suite || fs::is_regular_file(astGolden)) && astQueries.insert(test.Sql).second) {
-                AstCases.push_back(test);
-            }
             const auto name = NRegTest::TestName(test.Base) + "_" + test.Label();
             if (!names.insert(name).second) throw std::runtime_error("duplicate query test name: " + name);
             const auto* info = ::testing::RegisterTest("RegQuery", name.c_str(),

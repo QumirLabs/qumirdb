@@ -1,10 +1,10 @@
 # SQL regression suites
 
 `cases/` holds SQL files, `suite.json` manifests and JSON table fixtures;
-`goldens/` holds the expected AST, plan, `.result.json` and `.error` files. Two runners
+`goldens/` holds the expected `.plan`, `.result.json` and `.error` files. Two runners
 read them:
 
-- `test/test_reg.cpp` (`build/test/test_reg`) checks ASTs, optimized plans and
+- `test/test_reg.cpp` (`build/test/test_reg`) checks optimized plans and
   results through the native Parquet source and scheduler. It is the only
   runner that canonizes goldens.
 - `test/test_reg.mjs` checks results through `qdb --plan-export` and the browser
@@ -130,7 +130,7 @@ tolerance settings. Source batches are cut at the fixture's `row_group_rows`,
 like the row groups of the Parquet file that `test_reg` generates. A case also
 fails when the run leaves WASM memory allocated.
 
-Plan and AST goldens stay native: the browser runs the exported plan, whose
+Plan goldens stay native: the browser runs the exported plan, whose
 shape can differ because the runner does not reproduce Parquet footer
 statistics or histograms. Plan-only cases (`"execute": false` or no tables)
 have no result golden and are not part of the browser run. The runner never
