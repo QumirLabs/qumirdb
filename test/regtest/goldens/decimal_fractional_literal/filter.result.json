@@ -1,7 +1,9 @@
 {
-  "schema": "<struct (id i32)>",
+  "schema": "<struct (p string) (id i32)>",
   "rows": [
-    [2],
-    [4]
+    ["literal", 2],
+    ["literal", 4],
+    ["quotient", 1],
+    ["quotient", 3]
   ]
 }

@@ -1,9 +1,9 @@
 {
-  "schema": "<struct (id i32) (d <named Nullable [bool]>) (n bool) (z bool) (m <named Nullable [bool]>) (o <named Nullable [bool]>)>",
+  "schema": "<struct (id i32) (d <named Nullable [bool]>) (n bool) (z bool) (m <named Nullable [bool]>) (o <named Nullable [bool]>) (q <named Nullable [<named DECIMAL [17 10]>]>)>",
   "rows": [
-    [1, null, true, true, null, true],
-    [2, true, true, true, true, true],
-    [3, null, true, true, null, true],
-    [4, false, true, true, null, null]
+    [1, null, true, true, null, true, null],
+    [2, true, true, true, true, true, "3.5000000000"],
+    [3, null, true, true, null, true, null],
+    [4, false, true, true, null, null, "-2.3333333333"]
   ]
 }

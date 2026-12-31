@@ -1,4 +1,7 @@
 {
-  "schema": "<struct (id i64)>",
-  "rows": []
+  "schema": "<struct (p string) (id i64)>",
+  "rows": [
+    ["true", "1"],
+    ["true", "2"]
+  ]
 }
