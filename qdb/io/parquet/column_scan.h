@@ -4,6 +4,7 @@
 #include <qdb/io/string_codes.h>
 
 #include <arrow/api.h>
+#include <arrow/io/interfaces.h>
 #include <parquet/file_reader.h>
 
 #include <cstdint>
@@ -77,9 +78,11 @@ public:
         Codes,
     };
 
+    // `input` is the file `file` reads: Arrow does not give it back, and the scan opens SNAPPY chunks itself.
     // A column read as Codes with `interned` interns its dictionaries there.
     TParquetColumnScan(
         parquet::ParquetFileReader& file,
+        std::shared_ptr<arrow::io::RandomAccessFile> input,
         int column,
         const std::shared_ptr<arrow::DataType>& fieldType,
         std::vector<int> rowGroups,
@@ -138,6 +141,7 @@ private:
     TColumnRead ReadCodes(int64_t rows, arrow::MemoryPool* pool);
 
     parquet::ParquetFileReader& File_;
+    const std::shared_ptr<arrow::io::RandomAccessFile> Input_;
     const int Column_;
     const std::vector<int> RowGroups_;
     size_t NextRowGroup_ = 0;

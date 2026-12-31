@@ -349,6 +349,11 @@ extern "C" void pq_test_free(void* ptr)
     DecoderHeap.Free(ptr);
 }
 
+// The native scan's entry points of snappy.oz.
+extern "C" int64_t qdb_parquet_snappy_length(const uint8_t* block, int64_t size);
+extern "C" int64_t qdb_parquet_snappy_page(
+    const uint8_t* page, int64_t size, int64_t levels, uint8_t* out, int64_t outSize);
+
 namespace {
 
 bool Bit(const uint8_t* bitmap, int64_t index) {
@@ -399,11 +404,13 @@ int64_t DecimalWidth(const parquet::ColumnDescriptor& descr) {
 
 // A FIXED_LEN_BYTE_ARRAY decimal as the native engine reads it: the reference
 // for the decoder is TParquetColumnScan, not a second copy of its conversion.
-void ReadNativeDecimals(parquet::ParquetFileReader& file, int rowGroup, int column, TExpectedChunk& out) {
+void ReadNativeDecimals(
+    const std::string& path, parquet::ParquetFileReader& file, int rowGroup, int column, TExpectedChunk& out)
+{
     const auto* descr = file.metadata()->schema()->Column(column);
     const int64_t rows = file.metadata()->RowGroup(rowGroup)->num_rows();
-    NQdb::TParquetColumnScan scan(file, column, arrow::decimal128(descr->type_precision(), descr->type_scale()),
-        {rowGroup}, arrow::default_memory_pool());
+    NQdb::TParquetColumnScan scan(file, arrow::io::ReadableFile::Open(path).ValueOrDie(), column,
+        arrow::decimal128(descr->type_precision(), descr->type_scale()), {rowGroup}, arrow::default_memory_pool());
     const auto values = scan.Read(rows).Values;
     const int64_t width = DecimalWidth(*descr);
     const uint8_t* data = values->data()->buffers[1]->data();
@@ -415,10 +422,10 @@ void ReadNativeDecimals(parquet::ParquetFileReader& file, int rowGroup, int colu
     }
 }
 
-TExpectedChunk ReadExpected(parquet::ParquetFileReader& file, int rowGroup, int column) {
+TExpectedChunk ReadExpected(const std::string& path, parquet::ParquetFileReader& file, int rowGroup, int column) {
     TExpectedChunk out;
     if (file.metadata()->schema()->Column(column)->physical_type() == parquet::Type::FIXED_LEN_BYTE_ARRAY) {
-        ReadNativeDecimals(file, rowGroup, column, out);
+        ReadNativeDecimals(path, file, rowGroup, column, out);
         return out;
     }
     auto reader = file.RowGroup(rowGroup)->Column(column);
@@ -637,7 +644,7 @@ TFileReport CheckFile(const std::string& path, int64_t batchRows) {
             const bool supported = SupportedType(*descr) && SupportedEncodings(*chunk);
             TExpectedChunk expected;
             if (SupportedType(*descr)) {
-                expected = ReadExpected(*file, rowGroup, c);
+                expected = ReadExpected(path, *file, rowGroup, c);
             } else {
                 expected.Valid.resize(static_cast<size_t>(group->num_rows()));
             }
@@ -1499,7 +1506,7 @@ TEST(ParquetDecodeAllocation, FailuresGiveTheAllocationCode) {
         for (int c = 0; c < metadata->num_columns(); ++c) {
             const auto* descr = metadata->schema()->Column(c);
             const auto chunk = ReadChunk(file.Path, *metadata->RowGroup(0)->ColumnChunk(c));
-            const auto expected = ReadExpected(*file.File, 0, c);
+            const auto expected = ReadExpected(file.Path, *file.File, 0, c);
             for (int64_t failAt = 1; failAt <= 12; ++failAt) {
                 const auto result = DecodeAndCompare(chunk, codecs, file.Codec, *descr, expected, 100, failAt);
                 EXPECT_TRUE(result.Status == 0 || result.Status == ErrorAllocation)
@@ -1610,11 +1617,11 @@ struct TSnappyResult {
     std::string Values;
 };
 
-// Decodes rows INT64 values of a chunk of SNAPPY pages. Snappy touches at most
-// 15 bytes past either end, so an inaccessible page follows the chunk at +16
-// and the page buffer's padding past +16 must keep the heap's fill.
+// Decodes rows INT64 values of a chunk of SNAPPY pages. Snappy touches nothing
+// past either end: an inaccessible page follows the chunk, and the page
+// buffer's padding must keep the heap's fill.
 TSnappyResult DecodeSnappyChunk(const std::string& bytes, int64_t rows) {
-    TGuardedBuffer chunk(bytes.size() + 16);
+    TGuardedBuffer chunk(bytes.size());
     std::memcpy(chunk.Data(), bytes.data(), bytes.size());
     TCodecs codecs;
     TPqColumn column{
@@ -1639,7 +1646,7 @@ TSnappyResult DecodeSnappyChunk(const std::string& bytes, int64_t rows) {
     }
     if (column.PageBuf) {
         const uint8_t* padding = column.PageBuf + column.PageCap;
-        EXPECT_TRUE(std::all_of(padding + 16, padding + Padding,
+        EXPECT_TRUE(std::all_of(padding, padding + Padding,
             [](uint8_t byte) { return byte == TGuardedHeap::Fill; }));
     }
     decoder.Release(&column);
@@ -1722,6 +1729,10 @@ TEST(ParquetDecodeSnappy, Copies) {
     // The whole output so far, from its first byte.
     writer.Copy(4, static_cast<int64_t>(writer.Output().size()), 64);
     ExpectSnappyDecodes(writer);
+    // At the end of a page other code decodes a copy, which writes nothing past it.
+    for (int64_t offset : {1, 2, 5, 8, 15, 16, 17, 40}) {
+        ExpectSnappyDecodes(TSnappyWriter().Literal(RandomBytes(random, 72), 1).Copy(2, offset, 64));
+    }
 }
 
 // An empty SNAPPY page, then one with a value.
@@ -1746,7 +1757,7 @@ TEST(ParquetDecodeSnappy, CorruptStreamsFail) {
         std::string Stream;
         size_t Size = 16;
     };
-    const std::vector<TCorrupt> streams = {
+    std::vector<TCorrupt> streams = {
         {"truncated varint", "\x90"},
         {"six-byte varint before a full page", std::string("\x90\x80\x80\x80\x80\x00", 6) + "\x3c" + eight + eight},
         {"declared length below the page", full.Stream(8)},
@@ -1763,6 +1774,8 @@ TEST(ParquetDecodeSnappy, CorruptStreamsFail) {
         {"copy-2 offset 0", TSnappyWriter(half).Raw(std::string("\x1e\x00\x00", 3)).Stream(16)},
         {"copy-4 offset 0", TSnappyWriter(half).Raw(std::string("\x1f\x00\x00\x00\x00", 5)).Stream(16)},
         {"copy from before the output", TSnappyWriter(half).Raw(std::string("\x1e\x09\x00", 3)).Stream(16)},
+        {"copy from before the output, far from the end of the page",
+            TSnappyWriter(half).Raw(std::string("\x1e\x09\x00", 3)).Literal(std::string(104, 'q'), 1).Stream(120), 120},
         {"copy-4 offset 2^32 - 1", TSnappyWriter(half).Raw("\x1f\xff\xff\xff\xff").Stream(16)},
         {"copy past the page", TSnappyWriter(half).Raw(std::string("\x3e\x08\x00", 3)).Stream(16)},
         {"copies past the page and its padding", TSnappyWriter(half).Raw(std::string("\xfe\x08\x00\xfe\x08\x00", 6)).Stream(16)},
@@ -1771,6 +1784,19 @@ TEST(ParquetDecodeSnappy, CorruptStreamsFail) {
         {"truncated copy-2", TSnappyWriter(half).Raw("\x1e\x08").Stream(16)},
         {"truncated copy-4", TSnappyWriter(half).Raw(std::string("\x1f\x08\x00\x00", 4)).Stream(16)},
     };
+    // The longest literal and copies of the fast loop near the end of a page whose stream goes on. A copy that
+    // repeats itself writes the most past its own end.
+    for (size_t left = 1; left <= 80; ++left) {
+        const auto at = " " + std::to_string(left) + " bytes before the end of the page";
+        const auto start = TSnappyWriter().Literal(std::string(160 - left, 'q'), 1);
+        const std::string next(100, 'x');
+        streams.push_back({"literal" + at,
+            TSnappyWriter(start).Literal(std::string(60, 'r')).Literal(next, 1).Stream(160), 160});
+        for (int64_t offset : {1, 2, 3, 7, 8, 64}) {
+            streams.push_back({"copy from " + std::to_string(offset) + " back" + at,
+                TSnappyWriter(start).Copy(2, offset, 64).Literal(next, 1).Stream(160), 160});
+        }
+    }
     for (const auto& [name, stream, size] : streams) {
         SCOPED_TRACE(name);
         EXPECT_FALSE(SnappyLibrary(stream, size).has_value());
@@ -1782,6 +1808,17 @@ TEST(ParquetDecodeSnappy, CorruptStreamsFail) {
     ExpectSnappyDecodes(TSnappyWriter(half).Copy(1, 8, 8));
     ExpectSnappyDecodes(TSnappyWriter(half).Copy(2, 8, 8));
     ExpectSnappyDecodes(TSnappyWriter(half).Copy(4, 8, 8));
+}
+
+// Sizes that the scan takes from a file: levels longer than their page or its output, and a dictionary
+// block of more than 2^31 - 1 bytes.
+TEST(ParquetDecodeSnappy, ScanRefusesFalseSizes) {
+    TGuardedBuffer eight(8);
+    TGuardedBuffer sixteen(16);
+    EXPECT_LT(qdb_parquet_snappy_page(eight.Data(), 8, 9, sixteen.Data(), 16), 0);
+    EXPECT_LT(qdb_parquet_snappy_page(sixteen.Data(), 16, 9, eight.Data(), 8), 0);
+    const uint8_t huge[] = {0x80, 0x80, 0x80, 0x80, 0x08};
+    EXPECT_LT(qdb_parquet_snappy_length(huge, sizeof(huge)), 0);
 }
 
 // Bytes with repeats at every distance, as the snappy library compresses

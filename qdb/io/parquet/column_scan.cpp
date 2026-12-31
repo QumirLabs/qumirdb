@@ -4,6 +4,7 @@
 
 #include <qumir/error.h>
 
+#include <parquet/column_page.h>
 #include <parquet/column_reader.h>
 #include <parquet/exception.h>
 #include <parquet/schema.h>
@@ -33,6 +34,11 @@ void qdb_parquet_store_indexed(
     int64_t maxDef,
     const uint8_t* selection,
     void* out);
+// SNAPPY pages, qdb/kernel/parquet/snappy.oz. The first gives the uncompressed length of a block, the second
+// writes the `outSize` bytes of a page: its `levels` bytes as they are, then those of its block. Both give -1
+// for a corrupt block.
+int64_t qdb_parquet_snappy_length(const uint8_t* block, int64_t size);
+int64_t qdb_parquet_snappy_page(const uint8_t* page, int64_t size, int64_t levels, uint8_t* out, int64_t outSize);
 }
 
 namespace NQdb {
@@ -112,17 +118,92 @@ std::shared_ptr<arrow::ResizableBuffer> AllocateResizable(int64_t bytes, arrow::
     return std::move(*allocated);
 }
 
-// A row group read without its empty data pages. They are valid, but Arrow before 28 takes one for the
-// end of the chunk: HasNext() is false at a page without values (apache/arrow#54533).
-class TNonEmptyPages : public parquet::RowGroupReader::Contents {
+// The pages of a SNAPPY chunk decompressed by snappy.oz. `stored` reads the chunk as if it were not compressed:
+// Arrow checks the pages and gives them as they are in the file.
+class TSnappyPages : public parquet::PageReader {
 public:
-    TNonEmptyPages(std::shared_ptr<parquet::RowGroupReader> rowGroup, arrow::MemoryPool* memoryPool)
-        : RowGroup_(std::move(rowGroup))
+    TSnappyPages(std::unique_ptr<parquet::PageReader> stored, arrow::MemoryPool* memoryPool)
+        : Stored_(std::move(stored))
+        , Buffer_(AllocateResizable(0, memoryPool))
+    {}
+
+    std::shared_ptr<parquet::Page> NextPage() override {
+        Stored_->set_data_page_filter(data_page_filter_);
+        auto page = Stored_->NextPage();
+        if (!page) {
+            return nullptr;
+        }
+        if (page->type() == parquet::PageType::DICTIONARY_PAGE) {
+            const auto& dictionary = static_cast<const parquet::DictionaryPage&>(*page);
+            // Arrow does not keep the uncompressed size from the header of this page, so nothing compares it
+            // with the block.
+            const int64_t size = qdb_parquet_snappy_length(page->data(), page->size());
+            return std::make_shared<parquet::DictionaryPage>(
+                Decompress(*page, 0, size), dictionary.num_values(), dictionary.encoding(), dictionary.is_sorted());
+        }
+        if (page->type() == parquet::PageType::DATA_PAGE) {
+            const auto& data = static_cast<const parquet::DataPageV1&>(*page);
+            return std::make_shared<parquet::DataPageV1>(
+                Decompress(*page, 0, data.uncompressed_size()), data.num_values(), data.encoding(),
+                data.definition_level_encoding(), data.repetition_level_encoding(), data.uncompressed_size());
+        }
+        const auto& data = static_cast<const parquet::DataPageV2&>(*page);
+        if (!data.is_compressed()) {
+            return page;
+        }
+        const int64_t levels = data.definition_levels_byte_length() + data.repetition_levels_byte_length();
+        return std::make_shared<parquet::DataPageV2>(
+            Decompress(*page, levels, data.uncompressed_size()), data.num_values(), data.num_nulls(), data.num_rows(),
+            data.encoding(), data.definition_levels_byte_length(), data.repetition_levels_byte_length(),
+            data.uncompressed_size());
+    }
+
+    void set_max_page_header_size(uint32_t size) override {
+        Stored_->set_max_page_header_size(size);
+    }
+
+private:
+    // The page's `size` bytes: its `levels` bytes as they are, then the block after them. The next page
+    // overwrites them, as in Arrow's reader.
+    std::shared_ptr<arrow::Buffer> Decompress(const parquet::Page& page, int64_t levels, int64_t size) {
+        if (size >= 0) {
+            PARQUET_THROW_NOT_OK(Buffer_->Resize(size, /*shrink_to_fit=*/false));
+            size = qdb_parquet_snappy_page(page.data(), page.size(), levels, Buffer_->mutable_data(), size);
+        }
+        if (size < 0) {
+            throw parquet::ParquetException("corrupt SNAPPY page");
+        }
+        return Buffer_;
+    }
+
+    std::unique_ptr<parquet::PageReader> Stored_;
+    std::shared_ptr<arrow::ResizableBuffer> Buffer_;
+};
+
+// A row group whose SNAPPY pages qdb decompresses, and without its empty data pages. Those are valid, but Arrow
+// before 28 takes one for the end of the chunk: HasNext() is false at a page without values (apache/arrow#54533).
+class TRowGroupPages : public parquet::RowGroupReader::Contents {
+public:
+    TRowGroupPages(
+        parquet::ParquetFileReader& file,
+        std::shared_ptr<arrow::io::RandomAccessFile> input,
+        int index,
+        arrow::MemoryPool* memoryPool)
+        : File_(file)
+        , Input_(std::move(input))
+        , Index_(index)
+        , RowGroup_(file.RowGroup(index))
         , Properties_(memoryPool)
     {}
 
     std::unique_ptr<parquet::PageReader> GetColumnPageReader(int column) override {
-        auto pages = RowGroup_->GetColumnPageReader(column);
+        const auto chunk = metadata()->ColumnChunk(column);
+        // An encrypted chunk is left to Arrow, and so is one without bytes, which has no range to read.
+        const bool snappy = chunk->compression() == arrow::Compression::SNAPPY &&
+            !chunk->crypto_metadata() && chunk->total_compressed_size() > 0;
+        auto pages = snappy
+            ? SnappyPages(column, chunk->num_values())
+            : RowGroup_->GetColumnPageReader(column);
         pages->set_data_page_filter([](const parquet::DataPageStats& page) {
             return page.num_values == 0;
         });
@@ -138,6 +219,22 @@ public:
     }
 
 private:
+    std::unique_ptr<parquet::PageReader> SnappyPages(int column, int64_t values) {
+        const auto file = File_.metadata();
+        // One chunk is one range.
+        PARQUET_ASSIGN_OR_THROW(const auto ranges, File_.GetReadRanges({Index_}, {column}));
+        // Arrow before 3.0 marked its compressed v2 pages as not compressed.
+        const bool alwaysCompressed = file->writer_version().VersionLt(
+            parquet::ApplicationVersion::PARQUET_CPP_10353_FIXED_VERSION());
+        auto stored = parquet::PageReader::Open(
+            Properties_.GetStream(Input_, ranges[0].offset, ranges[0].length), values,
+            arrow::Compression::UNCOMPRESSED, Properties_, *file->schema()->Column(column), alwaysCompressed);
+        return std::make_unique<TSnappyPages>(std::move(stored), Properties_.memory_pool());
+    }
+
+    parquet::ParquetFileReader& File_;
+    std::shared_ptr<arrow::io::RandomAccessFile> Input_;
+    const int Index_;
     std::shared_ptr<parquet::RowGroupReader> RowGroup_;
     parquet::ReaderProperties Properties_;
 };
@@ -545,6 +642,7 @@ std::shared_ptr<const TScanDictionary> CopyChunkDictionary(
 
 TParquetColumnScan::TParquetColumnScan(
     parquet::ParquetFileReader& file,
+    std::shared_ptr<arrow::io::RandomAccessFile> input,
     int column,
     const std::shared_ptr<arrow::DataType>& fieldType,
     std::vector<int> rowGroups,
@@ -552,6 +650,7 @@ TParquetColumnScan::TParquetColumnScan(
     EStrings strings,
     std::shared_ptr<TStringCodes> interned)
     : File_(file)
+    , Input_(std::move(input))
     , Column_(column)
     , RowGroups_(std::move(rowGroups))
     , MemoryPool_(memoryPool)
@@ -647,7 +746,7 @@ void TParquetColumnScan::TChunk::Yielded(int64_t levels) {
 
 void TParquetColumnScan::OpenNextChunk() {
     const int index = RowGroups_[NextRowGroup_++];
-    parquet::RowGroupReader rowGroup(std::make_unique<TNonEmptyPages>(File_.RowGroup(index), MemoryPool_));
+    parquet::RowGroupReader rowGroup(std::make_unique<TRowGroupPages>(File_, Input_, index, MemoryPool_));
     ChunkDictionary_.reset();
     DecodedDictionary_.reset();
     // Arrow exposes the dictionary only when the encoding stats prove every data page uses it.

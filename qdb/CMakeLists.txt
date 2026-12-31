@@ -1,6 +1,6 @@
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(ARROW REQUIRED IMPORTED_TARGET arrow)
-pkg_check_modules(PARQUET REQUIRED IMPORTED_TARGET parquet)
+pkg_check_modules(ARROW REQUIRED IMPORTED_TARGET arrow>=25)
+pkg_check_modules(PARQUET REQUIRED IMPORTED_TARGET parquet>=25)
 pkg_check_modules(PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
 find_package(LLVM REQUIRED CONFIG)
 
@@ -232,10 +232,10 @@ install(FILES ${QDB_MODULES} DESTINATION ${QDB_MODULES_DIR} COMPONENT engine)
 # The kernel/state libraries are host code on the native path: qumirc compiles them
 # with LLVM -O3 whatever backend the query JIT uses, and native kernels call them as
 # extern functions. Wasm kernels still compile them in. The Parquet scan calls
-# kernel/parquet/nulls.oz the same way.
+# kernel/parquet/nulls.oz and snappy.oz the same way.
 set(QDB_STATE_LIBRARIES ${QDB_KERNEL_LIBRARIES})
 list(FILTER QDB_STATE_LIBRARIES INCLUDE REGEX "^state/")
-list(APPEND QDB_STATE_LIBRARIES parquet/nulls.oz)
+list(APPEND QDB_STATE_LIBRARIES parquet/nulls.oz parquet/snappy.oz)
 list(TRANSFORM QDB_STATE_LIBRARIES PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/kernel/)
 set(QDB_STATE_OBJECTS)
 set(QDB_STATE_ANCHORS)
