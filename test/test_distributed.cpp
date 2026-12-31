@@ -5618,6 +5618,8 @@ namespace {
 
 // Query actors over the two nodes of a test cluster, one compute actor on each.
 struct TQueryCluster {
+    // The TStreamedRuns. Before Cluster: loop 0 and the actors may use one until the loops are joined.
+    std::vector<std::shared_ptr<void>> Runs;
     NQdb::NScheduler::TSettings Settings;
     TTestCluster Cluster;
     size_t LeaderActors = 0;
@@ -6125,11 +6127,18 @@ TChunkedBody DecodeChunked(std::string_view response)
 }
 
 // A request to /api/run through a router on the follower. Its client takes writes up to ReadUpTo
-// bytes, as a client that reads that far; once Gone they fail, as after a hang-up. Declared
-// before the cluster: the request goes once the loops are joined.
+// bytes, as a client that reads that far; once Gone they fail, as after a hang-up.
 struct TStreamedRun {
-    // `headers` are header lines, each with its CRLF.
-    explicit TStreamedRun(std::string sql = StreamedSql, const std::string& headers = {})
+    // The cluster owns the run. `headers` are header lines, each with its CRLF.
+    static TStreamedRun& Make(TQueryCluster& cluster, std::string sql = StreamedSql, const std::string& headers = {})
+    {
+        std::shared_ptr<TStreamedRun> run(new TStreamedRun(std::move(sql), headers));
+        cluster.Runs.push_back(run);
+        return *run;
+    }
+
+private:
+    TStreamedRun(std::string sql, const std::string& headers)
         : Sql(std::move(sql))
         , Request("POST /api/run HTTP/1.1\r\n" + headers + "Content-Length: " + std::to_string(Body.size())
                 + "\r\n\r\n",
@@ -6156,6 +6165,7 @@ struct TStreamedRun {
         })
     { }
 
+public:
     // What a write waits on while the client does not read.
     struct TGate {
         TStreamedRun& Run;
@@ -6278,8 +6288,8 @@ struct TStreamedRun {
 // no more than the result sink's window reaches the query actor, and nothing finishes.
 // Once the client reads, the whole answer comes, with the row count as a trailer.
 TEST(DistributedScheduler, QueryActorStreamsTheAnswerAsItsClientReads) {
-    TStreamedRun run;
     TQueryCluster cluster;
+    auto& run = TStreamedRun::Make(cluster);
     cluster.Settings.Transport.ChunkBytes = 4 << 10;
     cluster.Settings.Transport.WindowChunks = 2;
     ASSERT_NO_FATAL_FAILURE(cluster.Start());
@@ -6319,8 +6329,8 @@ TEST(DistributedScheduler, QueryActorStreamsTheAnswerAsItsClientReads) {
 TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUpMidStream) {
     for (const std::string headers : {"", "Accept: text/event-stream\r\n"}) {
         SCOPED_TRACE(headers);
-        TStreamedRun run(StreamedSql, headers);
         TQueryCluster cluster;
+        auto& run = TStreamedRun::Make(cluster, StreamedSql, headers);
         cluster.Settings.Transport.ChunkBytes = 4 << 10;
         cluster.Settings.Transport.WindowChunks = 2;
         ASSERT_NO_FATAL_FAILURE(cluster.Start());
@@ -6355,9 +6365,9 @@ TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientHangsUpMidStream
 // A client that stops reading in the middle of the answer and stays connected cancels the
 // query once a part has waited the write timeout for it, as a hang-up does.
 TEST(DistributedScheduler, QueryActorStopsEveryNodeWhenItsClientStopsReading) {
-    TStreamedRun run;
-    run.WriteTimeout = std::chrono::milliseconds(100);
     TQueryCluster cluster;
+    auto& run = TStreamedRun::Make(cluster);
+    run.WriteTimeout = std::chrono::milliseconds(100);
     cluster.Settings.Transport.ChunkBytes = 4 << 10;
     cluster.Settings.Transport.WindowChunks = 2;
     ASSERT_NO_FATAL_FAILURE(cluster.Start());
@@ -6419,10 +6429,10 @@ private:
 // A write that waits for its client but wins its race against the write timeout leaves no clock
 // behind: the query may then be silent for longer than the timeout, as one that waits for Kafka.
 TEST(DistributedScheduler, QuerySilentLongerThanTheWriteTimeoutAfterAWinningWriteIsNotCancelled) {
-    TStreamedRun run;
-    run.WriteTimeout = std::chrono::milliseconds(300);
     std::atomic<bool> cancelled = false;
     TQueryCluster cluster;
+    auto& run = TStreamedRun::Make(cluster);
+    run.WriteTimeout = std::chrono::milliseconds(300);
     ASSERT_NO_FATAL_FAILURE(cluster.Start());
     auto& follower = cluster.Cluster.Follower;
     const auto probe = follower.Register(std::make_unique<TSilentQueryProbe>(cancelled));
@@ -6456,10 +6466,10 @@ TEST(DistributedScheduler, QuerySilentLongerThanTheWriteTimeoutAfterAWinningWrit
 // A client that reads steadily, though slower than a whole part per write timeout, keeps its
 // query: the clock counts the chunks of a part, not the part.
 TEST(DistributedScheduler, QueryWhoseClientReadsSlowlyButSteadilyIsNotCancelled) {
-    TStreamedRun run;
-    run.WriteTimeout = std::chrono::milliseconds(250);
     std::atomic<bool> cancelled = false;
     TQueryCluster cluster;
+    auto& run = TStreamedRun::Make(cluster);
+    run.WriteTimeout = std::chrono::milliseconds(250);
     ASSERT_NO_FATAL_FAILURE(cluster.Start());
     auto& follower = cluster.Cluster.Follower;
     const std::string first(512 << 10, 'x');
@@ -7093,10 +7103,10 @@ TEST(DistributedScheduler, QueryActorSendsTheProgressOfAStream) {
              "SELECT window_start, count(*) AS n" + hop + " WHERE k < 0 GROUP BY window_start",
          }) {
         SCOPED_TRACE(sql);
-        TStreamedRun plainRun(sql);
+        auto& plainRun = TStreamedRun::Make(cluster, sql);
         const auto plain = answer(plainRun);
         ASSERT_TRUE(plain.Ended);
-        TStreamedRun eventsRun(sql, "Accept: text/event-stream\r\n");
+        auto& eventsRun = TStreamedRun::Make(cluster, sql, "Accept: text/event-stream\r\n");
         const auto started = std::chrono::steady_clock::now();
         const auto body = answer(eventsRun);
         const auto run = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started);
@@ -7208,7 +7218,8 @@ TEST(DistributedScheduler, EventStreamOfAQueryThatFailsLateEndsWithAnErrorEvent)
                 return NQumir::MakeIntrusive<TSourceOperator>(types, stream, stream->Path());
             });
     };
-    TStreamedRun run("SELECT window_start, count(*) AS n FROM HOP(s, ts, 1, 1) GROUP BY window_start",
+    auto& run = TStreamedRun::Make(cluster,
+        "SELECT window_start, count(*) AS n FROM HOP(s, ts, 1, 1) GROUP BY window_start",
         "Accept: text/event-stream\r\n");
     run.Start(cluster, cluster.Cluster.Follower.Register(std::unique_ptr<IActor>(CreateGatewayActor(
         compilers, cluster.Settings, cluster.Cluster.Compile, ProbeLog(run.Log)))));
@@ -7284,8 +7295,8 @@ TEST(DistributedScheduler, WindowGroupsPastTheCapEndTheAnswerWithTheError) {
                     return NQumir::MakeIntrusive<TSourceOperator>(types, stream, stream->Path());
                 });
         };
-        TStreamedRun run("SELECT window_start, k, count(*) AS n FROM HOP(s, ts, 1, 1) GROUP BY window_start, k",
-            headers);
+        auto& run = TStreamedRun::Make(cluster,
+            "SELECT window_start, k, count(*) AS n FROM HOP(s, ts, 1, 1) GROUP BY window_start, k", headers);
         run.Start(cluster, cluster.Cluster.Follower.Register(std::unique_ptr<IActor>(CreateGatewayActor(
             compilers, cluster.Settings, cluster.Cluster.Compile, ProbeLog(run.Log)))));
         run.Read(cluster);
@@ -7324,7 +7335,7 @@ TEST(DistributedHttp, SchemaEventCarriesTheResultRowType) {
     ASSERT_NO_FATAL_FAILURE(cluster.Start());
     TDecimalsCompiler compiler;
     const auto answer = [&](const std::string& sql, const std::string& headers, const char* status = "200 OK") {
-        TStreamedRun run(sql, headers);
+        auto& run = TStreamedRun::Make(cluster, sql, headers);
         run.Start(cluster, compiler);
         run.Read(cluster);
         cluster.Cluster.PumpUntil([&] {
