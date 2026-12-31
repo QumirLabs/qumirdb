@@ -132,8 +132,10 @@ aggregate aggs=[sum_0=sum, sum_1=sum,             project (col0, col1, col2)
 
 The type of the column decides. A nullable column of a table, any column of the
 padded side of an outer join and a sum over an input that may be empty can be
-NULL, so their counts stay apart from `count(*)`. An expression keeps a count of
-its own too: leaving it out could hide an error that it raises.
+NULL, so their counts stay apart from `count(*)`. An expression written as the
+argument keeps a count of its own too: leaving it out could hide an error that
+it raises. A column that a subquery computes counts as a column, so its
+expression is not computed if nothing else reads it.
 
 ## 2. Pipeline passes
 
