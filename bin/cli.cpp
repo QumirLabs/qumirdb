@@ -54,6 +54,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -170,6 +171,11 @@ int64_t SelectedRows(const NQdb::TRowSet& rowSet) {
     return rows;
 }
 
+// Set by SIGINT along with a byte to InterruptPipe, so that the run's output and its status line stop
+// at once. A store to a lock-free atomic is async-signal-safe.
+std::atomic<bool> RunInterrupted = false;
+static_assert(std::atomic<bool>::is_always_lock_free);
+
 // While a statement runs, a status line on the terminal of stdout shows a spinner and the seconds
 // since the statement began. Rows print under a TPrintGuard; Stop() erases the status for good, so
 // call it before the statement's last output.
@@ -233,7 +239,9 @@ private:
         if (Wake_.wait_for(lock, std::chrono::milliseconds(300), stopped)) {
             return;
         }
-        for (size_t frame = 0; ; ++frame) {
+        // No frame after a Ctrl-C: the next one would wipe the terminal's ^C echo, which shows the
+        // user that the press was seen.
+        for (size_t frame = 0; !RunInterrupted; ++frame) {
             const auto tenths = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - Start_).count() / 100;
             Write(std::format("\r{} {}.{} s", glyphs[frame % glyphs.size()], tenths / 10, tenths % 10));
@@ -242,6 +250,7 @@ private:
                 break;
             }
         }
+        Wake_.wait(lock, stopped);
         Erase();
     }
 
@@ -401,11 +410,6 @@ void PrintReturned(uint64_t rows, double executeSeconds, const TDropped& dropped
 // touch. Both ends are non-blocking, so the handler never waits and a drain stops when it is empty.
 int InterruptPipe[2] = {-1, -1};
 
-// Set by SIGINT with the pipe's byte, so that the run's output stops at once. A store to a lock-free
-// atomic is async-signal-safe.
-std::atomic<bool> RunInterrupted = false;
-static_assert(std::atomic<bool>::is_always_lock_free);
-
 // False when the process has no descriptor left.
 bool MakeInterruptPipe() {
     if (pipe(InterruptPipe) != 0) {
@@ -460,8 +464,8 @@ private:
 };
 
 // While it lives, SIGINT stops the output and writes to the interrupt pipe instead of ending the
-// process. Outside it SIGINT keeps its previous action: the default at a run's end, readline's own at
-// the prompt.
+// process. Outside it SIGINT keeps its previous action: the default with -i, the one that clears the
+// line at the prompt.
 class TInterruptScope {
 public:
     TInterruptScope() {
@@ -780,6 +784,33 @@ bool HasCompleteSqlStatement(const std::string& text) {
     }
 }
 
+// Set by SIGINT at the prompt. readline catches the signal, echoes ^C, restores the terminal and then
+// raises it again for the action that it replaced, which sets this flag for ClearInterruptedLine.
+std::atomic<bool> PromptInterrupted = false;
+
+// Set once ClearInterruptedLine has cleared the line, so that the loop drops the statement's lines too.
+bool PromptCleared = false;
+
+// readline calls it in normal context, not in a signal handler, when a signal has interrupted its
+// read: after a Ctrl-C it clears the typed line and shows a fresh prompt.
+int ClearInterruptedLine() {
+    if (!PromptInterrupted.exchange(false)) {
+        return 0;
+    }
+    PromptCleared = true;
+    // Back to the end of the history, as a new readline() call starts: this also drops the line
+    // saved when Up began to browse it. At the end there is no saved line, and the call would ring.
+    if (where_history() != history_length) {
+        rl_end_of_history(0, 0);
+    }
+    rl_replace_line("", 1);
+    rl_set_prompt("qdb> ");
+    rl_crlf();
+    rl_on_new_line();
+    rl_redisplay();
+    return 0;
+}
+
 // Reads SQL statements from readline and runs complete batches terminated by ';' through
 // `run(in, config)`; an error does not end the loop.
 template <class TRun>
@@ -789,6 +820,21 @@ int RunInteractive(TCliOptions config, TRun run)
     const std::string historyPath = HistoryPath();
     if (!historyPath.empty()) {
         LoadHistory(historyPath);
+    }
+
+    // At the prompt SIGINT clears the typed lines instead of ending qdb; an ignored one stays ignored.
+    // A statement's TInterruptScope takes SIGINT over while the statement runs.
+    struct sigaction previous {};
+    sigaction(SIGINT, nullptr, &previous);
+    if (previous.sa_handler != SIG_IGN) {
+        struct sigaction action {};
+        action.sa_handler = [](int) {
+            PromptInterrupted = true;
+        };
+        action.sa_flags = SA_RESTART;
+        sigemptyset(&action.sa_mask);
+        sigaction(SIGINT, &action, nullptr);
+        rl_signal_event_hook = ClearInterruptedLine;
     }
 
     // Strip trailing newlines but keep the statement multi-line for recall.
@@ -801,7 +847,12 @@ int RunInteractive(TCliOptions config, TRun run)
 
     std::string buffer;
     while (true) {
+        // A Ctrl-C between statements leaves no line to clear.
+        PromptInterrupted = false;
         char* line = readline(buffer.empty() ? "qdb> " : "  ..> ");
+        if (std::exchange(PromptCleared, false)) {
+            buffer.clear();
+        }
         if (!line) {
             std::cout << "\n";
             break;
@@ -1154,7 +1205,8 @@ void PrintHelp() {
         "  \\d [table]                   Describe a table\n"
         "  \\explain <text|sexpr|both>   Set the explain output format\n"
         "\n"
-        "Ctrl-C cancels the running statement; with -i the run then ends with exit code 1.\n"
+        "Ctrl-C cancels the running statement, and at the prompt clears the typed lines;\n"
+        "with -i the run then ends with exit code 1.\n"
         "\n"
         "Engine settings come from, in order, the built-in defaults, the file\n"
         "$XDG_CONFIG_HOME/qdb/qdb.ini (else ~/.config/qdb/qdb.ini) if it exists,\n"
