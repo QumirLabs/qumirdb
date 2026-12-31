@@ -291,6 +291,12 @@ uint64_t MixHash(uint64_t multiplier, uint64_t h) {
     return std::byteswap(multiplier * h);
 }
 
+// The top byte of a byte-swapped product depends on one byte of the string. The
+// multiply brings the whole hash to the top bits, where the swiss tables take their tags.
+int64_t FinishShortHash(uint64_t h) {
+    return static_cast<int64_t>(h * 0x9E3779B97F4A7C15ULL);
+}
+
 int64_t qdb_string_hash_bytes(const uint8_t* data, int64_t size) {
     static constexpr uint64_t Mul0 = 11400714785074694791ULL;
     static constexpr uint64_t Mul1 = 14029467366897019727ULL;
@@ -304,19 +310,17 @@ int64_t qdb_string_hash_bytes(const uint8_t* data, int64_t size) {
                 }
                 const uint32_t x = (n << 24) ^ (data[0] << 16) ^
                     (data[n / 2] << 8) ^ data[n - 1];
-                return static_cast<int64_t>(MixHash(Mul0, x));
+                return FinishShortHash(MixHash(Mul0, x));
             }
             uint32_t x, y;
             std::memcpy(&x, data + n - 4, sizeof(x));
             std::memcpy(&y, data, sizeof(y));
-            return static_cast<int64_t>(
-                uint64_t{n} ^ MixHash(Mul0, x) ^ MixHash(Mul1, y));
+            return FinishShortHash(uint64_t{n} ^ MixHash(Mul0, x) ^ MixHash(Mul1, y));
         }
         uint64_t x, y;
         std::memcpy(&x, data + n - 8, sizeof(x));
         std::memcpy(&y, data, sizeof(y));
-        return static_cast<int64_t>(
-            uint64_t{n} ^ MixHash(Mul0, x) ^ MixHash(Mul1, y));
+        return FinishShortHash(uint64_t{n} ^ MixHash(Mul0, x) ^ MixHash(Mul1, y));
     }
 
     return static_cast<int64_t>(XXH3_64bits_withSecret(

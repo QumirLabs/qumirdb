@@ -11,6 +11,13 @@
   ;; aht_init/aht_destroy are width-agnostic (pure byte allocation); only
   ;; aht_update/aht_rehash are generic over Key.
 
+  ;; The control byte of a key: the top bits of its hash. The low bits choose the
+  ;; partition in the hash shuffle, and bits with two uses filter worse (Kuiper et al.,
+  ;; "Saving Private Hash Join", PVLDB 18(8), 2025, doi:10.14778/3742728.3742762).
+  (fun swiss_tag ((var hash u64)) -> u64
+    (attrs inline)
+    (block (return (>> hash (: 57 u64)))))
+
   ;; ---- pure generic probe leaves (no scalar pointers) ----
 
   ;; SwissTable probing; the Ctrl encoding and group walk match
@@ -25,7 +32,7 @@
       (var group_shift = (call swiss_group_shift))
       (var num_groups = (>> capacity group_shift))
       (var group_mask = (- num_groups (: 1 i64)))
-      (var h2 = (& hash (: 127 u64)))
+      (var h2 = (call swiss_tag hash))
       (var g = (& (cast (>> hash (: 7 u64)) i64) group_mask))
       (var step i64)
       (= step (: 0 i64))
@@ -62,7 +69,7 @@
       (var group_shift = (call swiss_group_shift))
       (var num_groups = (>> capacity group_shift))
       (var group_mask = (- num_groups (: 1 i64)))
-      (var h2 = (& hash (: 127 u64)))
+      (var h2 = (call swiss_tag hash))
       (var g = (& (cast (>> hash (: 7 u64)) i64) group_mask))
       (var step i64)
       (= step (: 0 i64))

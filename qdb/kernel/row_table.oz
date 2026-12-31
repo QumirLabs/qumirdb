@@ -173,10 +173,8 @@
       (field_assign table Capacity 0)
       (field_assign table Rows 0)))
 
-  ;; The table takes its index and salt from the top half of the hash, where a
-  ;; key hash may carry little entropy: a string of up to 16 bytes hashes to
-  ;; byte-swapped products, whose top 16 bits depend on four of its bytes. A
-  ;; Fibonacci multiply spreads every bit of the hash over the top bits.
+  ;; A Fibonacci multiply: every bit of the hash reaches the top bits, from
+  ;; which the table takes its index.
   (fun rt_mix ((var hash u64)) -> u64
     (attrs inline)
     (block (return (* hash (: 0x9E3779B97F4A7C15 u64)))))

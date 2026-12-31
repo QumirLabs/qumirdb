@@ -13,7 +13,9 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -362,6 +364,19 @@ TEST(QumirDbStringOps, HashIsDeterministicAndContentSensitive) {
             reinterpret_cast<const uint8_t*>(padded.data()) + padding,
             static_cast<int64_t>(url.size()));
         EXPECT_EQ(padHash, hashOf(url)) << "padding=" << padding;
+    }
+}
+
+// The hash tables of a shuffle partition tag their keys by the top bits.
+TEST(QumirDbStringOps, HashOfShortStringsVariesInItsTopBits) {
+    for (const char* format : {"%03d", "%08d", "Clerk#%09d"}) {
+        std::set<uint64_t> tops;
+        for (int i = 0; i < 1000; ++i) {
+            char text[32];
+            const int size = std::snprintf(text, sizeof(text), format, i);
+            tops.insert(static_cast<uint64_t>(qdb_string_hash_bytes(reinterpret_cast<const uint8_t*>(text), size)) >> 57);
+        }
+        EXPECT_GT(tops.size(), 100u) << format;
     }
 }
 

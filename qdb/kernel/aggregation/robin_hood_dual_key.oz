@@ -2,7 +2,7 @@
   (pragma language overloads)
 
   ;; SwissTable probing (absl flat_hash_map) over the dual lookup/stored key
-  ;; pair. Ctrl holds one byte per slot: 0x80 empty, otherwise H2 = hash & 0x7F.
+  ;; pair. Ctrl holds one byte per slot: 0x80 empty, otherwise swiss_tag of the hash.
   ;; Deletion is unsupported, so there are no tombstones and a probe stops at
   ;; the first group containing an empty slot. Target-selected groups are
   ;; 8 slots wide on ARM/portable and 16 on SSE2 (swiss_group.oz). Capacity is
@@ -24,7 +24,7 @@
       (var group_shift = (call swiss_group_shift))
       (var num_groups = (>> capacity group_shift))
       (var group_mask = (- num_groups (: 1 i64)))
-      (var h2 = (& hash (: 127 u64)))
+      (var h2 = (call swiss_tag hash))
       (var g = (& (cast (>> hash (: 7 u64)) i64) group_mask))
       (var step i64)
       (= step (: 0 i64))
@@ -116,7 +116,7 @@
       (if (< slot (: 0 i64)) (block (return #f)))
       (= keys [slot] key)
       (= slot_ids [slot] dense_slot)
-      (= ctrl [slot] (cast (& hash (: 127 u64)) u8))
+      (= ctrl [slot] (cast (call swiss_tag hash) u8))
       (return #t)))
 
   (fun aht_upsert_dual [LookupKey StoredKey]
@@ -207,7 +207,7 @@
         (block (= slot_ids [empty_slot] dense_slot)))
       (var state_slot = dense_slot)
       (if physical_states (block (= state_slot empty_slot)))
-      (= ctrl [empty_slot] (cast (& hash (: 127 u64)) u8))
+      (= ctrl [empty_slot] (cast (call swiss_tag hash) u8))
       (var group_keys = (cast (field ht GroupKeys)
         <ptr StoredKey>))
       (= group_keys [dense_slot] stored_key)
@@ -282,7 +282,7 @@
           (var slot = (call rh_find_empty_slot new_ctrl new_capacity hash))
           (if (< slot 0) (block (return #f)))
           (= new_keys [slot] key)
-          (= new_ctrl [slot] (cast (& hash (: 127 u64)) u8))
+          (= new_ctrl [slot] (cast (call swiss_tag hash) u8))
           (= new_slot_ids [i] slot)
           (= i (+ i 1))))
       (return #t)))
