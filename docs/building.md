@@ -65,7 +65,8 @@ Run SQL against a directory of `<table>.parquet` files:
 ./build/bin/qdb --sql --data /path/to/pq1 -i query.sql
 ```
 
-Without `-i`, `qdb` starts an interactive SQL prompt. Statements end with `;`.
+Without `-i`, `qdb` reads stdin: a terminal gets an interactive SQL prompt, other
+stdin runs as an input file does. Statements end with `;`.
 The prompt supports `\d <table>` for table description.
 
 Common options:

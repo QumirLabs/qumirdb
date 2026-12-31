@@ -129,14 +129,28 @@ def endless_data(test):
     return data
 
 
+def drain(fd):
+    """Reads `fd` until it ends, then closes it."""
+    with contextlib.suppress(OSError):
+        while os.read(fd, 4096):
+            pass
+    os.close(fd)
+
+
 def start_qdb(test, *args, sigint=signal.SIG_DFL):
-    """qdb with pipes and the SIGINT action `sigint`, whatever the runner's; HOME is a new directory, so
-    that the prompt keeps its history there."""
+    """qdb with a terminal for stdin, as only a terminal gets the prompt, pipes for stdout and stderr, and
+    the SIGINT action `sigint`, whatever the runner's; HOME is a new directory, so that the prompt keeps
+    its history there. proc.type(text) types to the terminal."""
     home = test.enterContext(tempfile.TemporaryDirectory())
-    proc = subprocess.Popen([QDB, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    terminal, stdin = os.openpty()
+    proc = subprocess.Popen([QDB, *args], stdin=stdin, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, env={**os.environ, "HOME": home},
                             preexec_fn=lambda: signal.signal(signal.SIGINT, sigint))
+    os.close(stdin)
+    # Reads the terminal's echo away: readline sets the terminal up only once it has no output left.
+    threading.Thread(target=drain, args=(terminal,), daemon=True).start()
     test.addCleanup(proc.kill)
+    proc.type = lambda text: os.write(terminal, text.encode())
     return proc
 
 
@@ -174,16 +188,14 @@ def interrupt_slow_reader(test, message, *args):
                 time.sleep(0.01)
 
     threading.Thread(target=read, daemon=True).start()
-    proc.stdin.write(FLOOD_QUERY + "\n")
-    proc.stdin.flush()
+    proc.type(FLOOD_QUERY + "\n")
     test.assertTrue(wait_for(lambda: b" | 0\n" in out), out[-200:])
     proc.send_signal(signal.SIGINT)
     read_until(proc.stderr, message, timeout=10)
     printed = len(out)
-    proc.stdin.write("SELECT 6 * 7 AS answer;\n")
-    proc.stdin.flush()
+    proc.type("SELECT 6 * 7 AS answer;\n")
     test.assertTrue(wait_for(lambda: b"answer" in out[printed:], timeout=10), out[-200:])
-    proc.stdin.close()
+    proc.type("exit\n")
     test.assertEqual(proc.wait(timeout=60), 0)
     proc.stderr.close()
 
@@ -411,13 +423,13 @@ class TestQdbInterrupt(unittest.TestCase):
         for mode in ("threaded", "single"):
             with self.subTest(mode=mode):
                 proc = start_qdb(self, "--data", data, f"--scheduler:mode={mode}")
-                proc.stdin.write("SELECT 1 AS a; " + ENDLESS_QUERY + "\n")
-                proc.stdin.flush()
+                proc.type("SELECT 1 AS a; " + ENDLESS_QUERY + "\n")
                 # The endless statement compiles or runs once the first one has returned.
                 read_until(proc.stderr, "Returned 1 rows")
                 proc.send_signal(signal.SIGINT)
                 read_until(proc.stderr, "scheduler cancelled")
-                out, err = proc.communicate("SELECT 6 * 7 AS answer;\n", timeout=60)
+                proc.type("SELECT 6 * 7 AS answer;\nexit\n")
+                out, err = proc.communicate(timeout=60)
                 self.assertEqual(proc.returncode, 0, err)
                 self.assertIn("42", out)
 
@@ -453,13 +465,13 @@ class TestQdbInterrupt(unittest.TestCase):
 
     def test_sigint_at_the_prompt_clears_the_typed_lines(self):
         proc = start_qdb(self)
-        proc.stdin.write("SELECT 1 AS a;\nSELECT 2\n")
-        proc.stdin.flush()
-        # The prompt of a statement's second line: the first statement has left its SIGINT handler.
-        read_until(proc.stdout, "SELECT 2\n  ..> ")
+        proc.type("SELECT 1 AS a;\nSELECT 2\n")
+        # The prompt of a statement's second line.
+        read_until(proc.stdout, "  ..> ")
         proc.send_signal(signal.SIGINT)
         read_until(proc.stdout, "qdb> ")
-        out, err = proc.communicate("SELECT 6 * 7 AS answer;\n", timeout=60)
+        proc.type("SELECT 6 * 7 AS answer;\nexit\n")
+        out, err = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 0, err)
         self.assertIn("42", out)
 
@@ -584,14 +596,14 @@ class TestQdbConnect(unittest.TestCase):
                 time.sleep(0.25)
             started = nodes[0].stderr().count("Query: started")
             proc = start_qdb(self, "--connect", f"127.0.0.1:{ports[1]}")
-            proc.stdin.write(ENDLESS_QUERY + "\n")
-            proc.stdin.flush()
+            proc.type(ENDLESS_QUERY + "\n")
             self.assertTrue(wait_for(lambda: nodes[0].stderr().count("Query: started") > started), str(nodes[0]))
             proc.send_signal(signal.SIGINT)
             read_until(proc.stderr, "query cancelled")
             # Before the next statement: qdb closed the connection at once.
             self.assertTrue(wait_for(lambda: "Query: cancelled" in nodes[0].stderr()), str(nodes[0]))
-            out, err = proc.communicate("SELECT 6 * 7 AS answer;\n", timeout=60)
+            proc.type("SELECT 6 * 7 AS answer;\nexit\n")
+            out, err = proc.communicate(timeout=60)
             self.assertEqual(proc.returncode, 0, err)
             self.assertIn("42", out)
 

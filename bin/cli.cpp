@@ -172,7 +172,7 @@ int64_t SelectedRows(const NQdb::TRowSet& rowSet) {
 }
 
 // Set by SIGINT along with a byte to InterruptPipe, so that the run's output and its status line stop
-// at once. A store to a lock-free atomic is async-signal-safe.
+// at once; cleared only at the prompt. A lock-free atomic is async-signal-safe.
 std::atomic<bool> RunInterrupted = false;
 static_assert(std::atomic<bool>::is_always_lock_free);
 
@@ -430,7 +430,28 @@ void WriteInterrupt() {
     errno = error;
 }
 
-// Stdout of a run: drops what the run writes after a SIGINT. A sink that prints a long answer to a
+// At the prompt: a Ctrl-C there, or one after a run, must not cancel the next statement.
+void ResetInterrupt() {
+    RunInterrupted = false;
+    char bytes[64];
+    while (read(InterruptPipe[0], bytes, sizeof(bytes)) > 0) {
+    }
+}
+
+// True while readline() reads a line, where a Ctrl-C clears the line.
+std::atomic<bool> AtPrompt = false;
+
+// The SIGINT action of qdb. A second SIGINT before the prompt ends qdb: the first one may wait for a
+// long compile.
+void Interrupt(int) {
+    if (RunInterrupted.exchange(true) && !AtPrompt) {
+        std::signal(SIGINT, SIG_DFL);
+        std::raise(SIGINT);
+    }
+    WriteInterrupt();
+}
+
+// Stdout of qdb: drops what a run writes after a SIGINT. A sink that prints a long answer to a
 // slow terminal then ends at memory speed and frees its lock, so the run sees the interrupt; only the
 // stdio buffer in flight still prints.
 class TInterruptibleStdout : public std::streambuf {
@@ -463,61 +484,23 @@ private:
     std::streambuf* Stdout_;
 };
 
-// While it lives, SIGINT stops the output and writes to the interrupt pipe instead of ending the
-// process. Outside it SIGINT keeps its previous action: the default with -i, the one that clears the
-// line at the prompt.
-class TInterruptScope {
-public:
-    TInterruptScope() {
-        // A SIGINT that came after the previous run must not interrupt this one.
-        RunInterrupted = false;
-        char bytes[64];
-        while (read(InterruptPipe[0], bytes, sizeof(bytes)) > 0) {
-        }
-        sigaction(SIGINT, nullptr, &Previous_);
-        // An ignored SIGINT stays ignored, as readline leaves it at the prompt.
-        if (Previous_.sa_handler == SIG_IGN) {
-            return;
-        }
-        struct sigaction action {};
-        action.sa_handler = [](int) {
-            RunInterrupted = true;
-            WriteInterrupt();
-        };
-        // The reads and writes that the handler interrupts in other threads restart instead of
-        // failing with EINTR.
-        action.sa_flags = SA_RESTART;
-        sigemptyset(&action.sa_mask);
-        sigaction(SIGINT, &action, nullptr);
-    }
-
-    ~TInterruptScope() {
-        sigaction(SIGINT, &Previous_, nullptr);
-    }
-
-    TInterruptScope(const TInterruptScope&) = delete;
-    TInterruptScope& operator=(const TInterruptScope&) = delete;
-
-private:
-    struct sigaction Previous_ {};
-    TInterruptibleStdout Stdout_;
-};
-
-// A stop request on SIGINT while it lives. Its thread waits for the interrupt pipe, as a signal
-// handler cannot cancel a scheduler.
+// A stop request on SIGINT while it lives, at once for one that came before it. Its thread waits for
+// the interrupt pipe, as a signal handler cannot cancel a scheduler.
 class TInterruptStop {
 public:
     TInterruptStop()
         : Thread_([this] {
             pollfd readEnd{.fd = InterruptPipe[0], .events = POLLIN, .revents = 0};
-            while (poll(&readEnd, 1, -1) < 0 && errno == EINTR) {
+            while (!RunInterrupted && poll(&readEnd, 1, -1) < 0 && errno == EINTR) {
             }
-            Stop_.request_stop();
+            if (RunInterrupted) {
+                Stop_.request_stop();
+            }
         })
     {}
 
     ~TInterruptStop() {
-        // Wakes the thread when no SIGINT came; the next scope drains the byte.
+        // Wakes the thread when no SIGINT came; the prompt drains the byte.
         WriteInterrupt();
         Thread_.join();
     }
@@ -527,7 +510,6 @@ public:
     }
 
 private:
-    TInterruptScope Scope_;
     std::stop_source Stop_;
     std::thread Thread_;
 };
@@ -717,15 +699,6 @@ void LoadHistory(const std::string& path) {
     }
 }
 
-void SaveHistory(const std::string& path) {
-    std::ofstream out(path);
-    if (HIST_ENTRY** list = history_list()) {
-        for (size_t i = 0; list[i]; ++i) {
-            out << EscapeHistory(list[i]->line) << '\n';
-        }
-    }
-}
-
 std::string_view Trim(std::string_view s) {
     auto isSpace = [](char c) { return c == ' ' || c == '\t' || c == ';'; };
     while (!s.empty() && isSpace(s.front())) {
@@ -784,19 +757,16 @@ bool HasCompleteSqlStatement(const std::string& text) {
     }
 }
 
-// Set by SIGINT at the prompt. readline catches the signal, echoes ^C, restores the terminal and then
-// raises it again for the action that it replaced, which sets this flag for ClearInterruptedLine.
-std::atomic<bool> PromptInterrupted = false;
-
 // Set once ClearInterruptedLine has cleared the line, so that the loop drops the statement's lines too.
 bool PromptCleared = false;
 
-// readline calls it in normal context, not in a signal handler, when a signal has interrupted its
-// read: after a Ctrl-C it clears the typed line and shows a fresh prompt.
+// At the prompt readline catches SIGINT, echoes ^C and raises it again for Interrupt; then it calls
+// this in normal context, which clears the typed line and shows a fresh prompt.
 int ClearInterruptedLine() {
-    if (!PromptInterrupted.exchange(false)) {
+    if (!RunInterrupted) {
         return 0;
     }
+    ResetInterrupt();
     PromptCleared = true;
     // Back to the end of the history, as a new readline() call starts: this also drops the line
     // saved when Up began to browse it. At the end there is no saved line, and the call would ring.
@@ -822,20 +792,7 @@ int RunInteractive(TCliOptions config, TRun run)
         LoadHistory(historyPath);
     }
 
-    // At the prompt SIGINT clears the typed lines instead of ending qdb; an ignored one stays ignored.
-    // A statement's TInterruptScope takes SIGINT over while the statement runs.
-    struct sigaction previous {};
-    sigaction(SIGINT, nullptr, &previous);
-    if (previous.sa_handler != SIG_IGN) {
-        struct sigaction action {};
-        action.sa_handler = [](int) {
-            PromptInterrupted = true;
-        };
-        action.sa_flags = SA_RESTART;
-        sigemptyset(&action.sa_mask);
-        sigaction(SIGINT, &action, nullptr);
-        rl_signal_event_hook = ClearInterruptedLine;
-    }
+    rl_signal_event_hook = ClearInterruptedLine;
 
     // Strip trailing newlines but keep the statement multi-line for recall.
     auto trim = [](std::string buffer) {
@@ -847,9 +804,10 @@ int RunInteractive(TCliOptions config, TRun run)
 
     std::string buffer;
     while (true) {
-        // A Ctrl-C between statements leaves no line to clear.
-        PromptInterrupted = false;
+        AtPrompt = true;
+        ResetInterrupt();
         char* line = readline(buffer.empty() ? "qdb> " : "  ..> ");
+        AtPrompt = false;
         if (std::exchange(PromptCleared, false)) {
             buffer.clear();
         }
@@ -900,9 +858,10 @@ int RunInteractive(TCliOptions config, TRun run)
             continue;
         }
 
-        add_history(trim(buffer).c_str());
+        const auto entry = trim(buffer);
+        add_history(entry.c_str());
         if (!historyPath.empty()) {
-            SaveHistory(historyPath);
+            std::ofstream(historyPath, std::ios::app) << EscapeHistory(entry) << '\n';
         }
         try {
             std::istringstream in(buffer);
@@ -915,11 +874,12 @@ int RunInteractive(TCliOptions config, TRun run)
     return 0;
 }
 
-// Runs the statements of `queryFile`, or of the prompt without one, through `run(in, config)`.
+// Runs the statements of `queryFile`, or of stdin without one, through `run(in, config)`. Only a
+// terminal gets the prompt: other stdin runs as an input file.
 template <class TRun>
 int RunInput(const std::string& queryFile, const TCliOptions& config, TRun run) {
     if (queryFile.empty()) {
-        return RunInteractive(config, run);
+        return isatty(STDIN_FILENO) ? RunInteractive(config, run) : run(std::cin, config);
     }
     std::ifstream ifs(queryFile);
     if (!ifs) {
@@ -963,8 +923,8 @@ std::optional<std::vector<NQdb::NClient::TEndpoint>> ParseEndpoints(std::string_
 // query's connection, so qdbd cancels the query.
 struct TInterrupted {};
 
-// The SIGINTs of one --connect run: its scope, and one wait for the interrupt pipe on the loop. A
-// failure of either is an error, never an interrupt.
+// The SIGINTs of one --connect run: one wait for the interrupt pipe on the loop. A failure of the
+// wait is an error, never an interrupt.
 class TRemoteInterrupt {
 public:
     explicit TRemoteInterrupt(NNet::TPollerBase& poller)
@@ -1007,7 +967,6 @@ private:
         }
     }
 
-    TInterruptScope Scope_;
     NNet::TFileHandle ReadEnd_;
     NNet::TFuture<void> Wait_;
 };
@@ -1137,7 +1096,7 @@ std::optional<std::string_view> LocalOnlyOption(const TCliOptions& config, bool 
     return std::nullopt;
 }
 
-// The statements of `queryFile`, or of the prompt without one, run on qdbd through qdbc.
+// The statements of `queryFile`, or of stdin without one, run on qdbd through qdbc.
 int RunConnected(const std::string& queryFile, const TCliOptions& config, bool engineSettings) {
     if (const auto option = LocalOnlyOption(config, engineSettings)) {
         std::cerr << *option << " cannot be used with --connect\n";
@@ -1175,7 +1134,7 @@ void PrintHelp() {
     std::cout <<
         "qdb [options] [--section:key=value ...]\n"
         "Options:\n"
-        "  -i <file>                    Input query file; without it, interactive mode\n"
+        "  -i <file>                    Input query file; without it, stdin (a prompt on a terminal)\n"
         "  --sexpr                      Input is an s-expression plan\n"
         "  --sql                        Input is SQL (default)\n"
         "  --data <dir>                 Directory of <table>.parquet and <table>.synthetic files for SQL (default: .)\n"
@@ -1201,12 +1160,13 @@ void PrintHelp() {
         "  --plan-export                Plan/runtime bundle export mode for the web UI\n"
         "                               (--stdin-json --stdout-json [--cache <dir>])\n"
         "\n"
-        "Without -i, qdb starts an interactive SQL prompt (statements end with ';').\n"
+        "On a terminal without -i, qdb starts an interactive SQL prompt (statements end with ';').\n"
         "  \\d [table]                   Describe a table\n"
         "  \\explain <text|sexpr|both>   Set the explain output format\n"
         "\n"
         "Ctrl-C cancels the running statement, and at the prompt clears the typed lines;\n"
-        "with -i the run then ends with exit code 1.\n"
+        "without the prompt the run then ends with exit code 1. A second Ctrl-C before the\n"
+        "statement stops ends qdb.\n"
         "\n"
         "Engine settings come from, in order, the built-in defaults, the file\n"
         "$XDG_CONFIG_HOME/qdb/qdb.ini (else ~/.config/qdb/qdb.ini) if it exists,\n"
@@ -1334,6 +1294,16 @@ int main(int argc, char** argv) {
         std::cerr << "Cannot create a pipe: " << std::strerror(errno) << "\n";
         return 1;
     }
+    // An ignored SIGINT stays ignored. The reads and writes it interrupts in other threads restart.
+    struct sigaction action {};
+    sigaction(SIGINT, nullptr, &action);
+    if (action.sa_handler != SIG_IGN) {
+        action.sa_handler = Interrupt;
+        action.sa_flags = SA_RESTART;
+        sigemptyset(&action.sa_mask);
+        sigaction(SIGINT, &action, nullptr);
+    }
+    TInterruptibleStdout interruptibleStdout;
 #ifdef QDB_CLIENT
     if (config.Connect) {
         return RunConnected(queryFile, config, configPath.has_value() || !overrides.empty());
