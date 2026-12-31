@@ -43,6 +43,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <expected>
+#include <format>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -167,12 +168,83 @@ int64_t SelectedRows(const NQdb::TRowSet& rowSet) {
     return rows;
 }
 
-// Wraps the output sink to count the total number of result rows.
+// While a statement has printed nothing, a status line on the terminal of stdout shows a spinner and
+// the seconds since the statement began. Stop() erases it, so call it before the statement prints.
+class TSpinner {
+public:
+    // Diagnostics on stderr would share its line, so a run that prints them shows no status.
+    explicit TSpinner(const TCliOptions& config) {
+        const auto& engine = config.Engine;
+        if (!isatty(STDOUT_FILENO) || config.Verbose || engine.Optimizer.DumpPasses
+            || engine.Scheduler.Instrumentation.Output)
+        {
+            return;
+        }
+        Thread_ = std::thread([this] { Spin(); });
+    }
+
+    ~TSpinner() {
+        Stop();
+    }
+
+    TSpinner(const TSpinner&) = delete;
+    TSpinner& operator=(const TSpinner&) = delete;
+
+    void Stop() {
+        if (!Thread_.joinable()) {
+            return;
+        }
+        {
+            std::lock_guard lock(Mutex_);
+            Stopped_ = true;
+        }
+        Wake_.notify_one();
+        Thread_.join();
+    }
+
+private:
+    void Spin() {
+        constexpr std::string_view glyphs = "|/-\\";
+        const auto stopped = [this] { return Stopped_; };
+        std::unique_lock lock(Mutex_);
+        // A fast statement shows nothing.
+        if (Wake_.wait_for(lock, std::chrono::milliseconds(300), stopped)) {
+            return;
+        }
+        for (size_t frame = 0; ; ++frame) {
+            const auto tenths = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - Start_).count() / 100;
+            Write(std::format("\r{} {}.{} s", glyphs[frame % glyphs.size()], tenths / 10, tenths % 10));
+            if (Wake_.wait_for(lock, std::chrono::milliseconds(100), stopped)) {
+                break;
+            }
+        }
+        Write("\r\033[K");
+    }
+
+    // Past std::cout, which drops what it gets after a SIGINT: the erase must still reach the terminal.
+    static void Write(std::string_view text) {
+        [[maybe_unused]] const auto written = write(STDOUT_FILENO, text.data(), text.size());
+    }
+
+    const std::chrono::steady_clock::time_point Start_ = std::chrono::steady_clock::now();
+    std::mutex Mutex_;
+    std::condition_variable Wake_;
+    bool Stopped_ = false;
+    std::thread Thread_;
+};
+
+// Wraps the output sink to count the total number of result rows. A sink may print on any write, so
+// the first one stops the spinner.
 class TCountingSink : public NQdb::ISink {
 public:
-    explicit TCountingSink(NQdb::ISink& inner) : Inner_(inner) {}
+    TCountingSink(NQdb::ISink& inner, TSpinner& spinner)
+        : Inner_(inner)
+        , Spinner_(spinner)
+    {}
 
     void Write(const NQdb::TRowSet& rowSet) override {
+        Spinner_.Stop();
         Rows_ += SelectedRows(rowSet);
         Inner_.Write(rowSet);
     }
@@ -181,6 +253,7 @@ public:
 
 private:
     NQdb::ISink& Inner_;
+    TSpinner& Spinner_;
     int64_t Rows_ = 0;
 };
 
@@ -423,6 +496,7 @@ int ExecutePlan(
     NQdb::NScheduler::TWorkerPool& workers,
     bool explain,
     std::chrono::steady_clock::time_point planStart,
+    TSpinner& spinner,
     std::stop_token stop)
 {
     const auto& plan = prepared.Plan;
@@ -450,6 +524,7 @@ int ExecutePlan(
     }
 
     if (explain) {
+        spinner.Stop();
         NQdb::NCompiler::Explain(std::cout, plan, config.ExplainMode, config.Engine.Scheduler.Join.Table);
         return 0;
     }
@@ -474,15 +549,17 @@ int ExecutePlan(
     const auto sink = MakeSink(schema, config.Format);
 
     TPacedSink paced(*sink);
-    TCountingSink counting(paced);
+    TCountingSink counting(paced, spinner);
     auto start = std::chrono::steady_clock::now();
     auto cpuStart = ProcessCpuTime();
     // `lowered` outlives the timing: freeing the compiled kernels is not execution.
     if (auto run = NQdb::NScheduler::RunPlanIntoSink(
             lowered, counting, config.Engine.Scheduler, workers, diagnostics, stop); !run) {
+        spinner.Stop();
         std::cerr << run.error().what() << "\n";
         return 1;
     }
+    spinner.Stop();
     counting.Flush();
     // A SIGINT as the run ended dropped the rest of its answer.
     if (RunInterrupted) {
@@ -538,13 +615,15 @@ int RunQuery(
         auto planStart = syntax == ESyntax::Sql
             ? std::chrono::steady_clock::now()
             : parseStart;
+        TSpinner spinner(config);
         auto prepared = compiler.Prepare(statement, query->Explain);
         if (!prepared) {
+            spinner.Stop();
             std::cerr << prepared.error().ToString() << "\n";
             return 1;
         }
         if (*prepared) {
-            if (int status = ExecutePlan(**prepared, config, workers, query->Explain, planStart, stop)) {
+            if (int status = ExecutePlan(**prepared, config, workers, query->Explain, planStart, spinner, stop)) {
                 return status;
             }
         }
@@ -881,7 +960,9 @@ int RunRemote(
     const TCliOptions& config)
 {
     using namespace NQdb::NClient;
-    const auto fail = [](const TError& error) {
+    TSpinner spinner(config);
+    const auto fail = [&spinner](const TError& error) {
+        spinner.Stop();
         std::cerr << ToString(error) << "\n";
         return 1;
     };
@@ -898,6 +979,7 @@ int RunRemote(
         return fail(event.error());
     }
     if (!std::holds_alternative<TStart>(*event)) {
+        spinner.Stop();
         std::cerr << "the answer of qdbd does not begin with its columns\n";
         return 1;
     }
@@ -913,6 +995,7 @@ int RunRemote(
         if (std::holds_alternative<TProgress>(*event)) {
             continue;
         }
+        spinner.Stop();
         if (const auto* batch = std::get_if<TBatch>(&*event)) {
             const auto& rows = batch->RowSet();
             if (start.Executed) {
