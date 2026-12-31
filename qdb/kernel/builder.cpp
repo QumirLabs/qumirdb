@@ -104,7 +104,6 @@ TExprPtr Bin(TOperator op, TExprPtr l, TExprPtr r) {
 TExprPtr Add(TExprPtr l, TExprPtr r) { return Bin("+"_op, std::move(l), std::move(r)); }
 TExprPtr Sub(TExprPtr l, TExprPtr r) { return Bin("-"_op, std::move(l), std::move(r)); }
 TExprPtr Mul(TExprPtr l, TExprPtr r) { return Bin("*"_op, std::move(l), std::move(r)); }
-TExprPtr Div(TExprPtr l, TExprPtr r) { return Bin("/"_op, std::move(l), std::move(r)); }
 
 TExprPtr Call(std::string name, std::vector<TExprPtr> args) {
     return NQumir::MakeIntrusive<TCallExpr>(

@@ -177,7 +177,6 @@ set(QDB_KERNEL_LIBRARIES
     hop.oz
     instrumentation.oz
     row_table.oz
-    aggregation/aggregation_finalize_states.oz
     aggregation/aggregation_hashtable_generic.oz
     aggregation/aggregation_rows.oz
     aggregation/aggregation_string_reducer.oz

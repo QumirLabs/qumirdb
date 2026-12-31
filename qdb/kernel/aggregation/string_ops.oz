@@ -75,13 +75,6 @@
         (field left Data) (field left Size)
         (field right Data) (field right Size)))))
 
-  (fun qdb_string_compare ((var left StringView)
-                           (var right StringView)) -> i64
-    (block
-      (return (call qdb_string_compare_bytes
-        (field left Data) (field left Size)
-        (field right Data) (field right Size)))))
-
   (fun aggregation_string_hash_view ((var value StringView)) -> i64
     (block
       (return (call qdb_string_hash value))))

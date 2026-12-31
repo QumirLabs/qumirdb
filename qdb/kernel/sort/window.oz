@@ -23,24 +23,6 @@
       (field_assign out_col OffsetWidth (: 0 u8))
       (return data)))
 
-  (fun window_init_fixed_output [Value]
-       ((var n i64)
-        (var value_bytes i64)
-        (var out_col <ref TColumn>)
-        (var out <ref TRowSet>)
-        (var data_owner_idx i64)
-        (var witness <ptr Value>)) -> <ptr Value>
-    (block
-      (var data = (cast (call qdb_alloc (* n value_bytes)) <ptr Value>))
-      (call qdb_rowset_own out data_owner_idx (cast data <ptr i8>))
-      (field_assign out_col Data (cast data <ptr i8>))
-      (field_assign out_col DataBitOffset (: 0 i32))
-      (field_assign out_col Mask (cast (: 0 i64) <ptr u8>))
-      (field_assign out_col MaskBitOffset (: 0 i32))
-      (field_assign out_col Offsets (cast (: 0 i64) <ptr i64>))
-      (field_assign out_col OffsetWidth (: 0 u8))
-      (return data)))
-
   (fun window_init_masked_fixed_output [Value]
        ((var n i64)
         (var value_bytes i64)

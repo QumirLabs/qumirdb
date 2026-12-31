@@ -316,8 +316,7 @@ BuildGenericAggregateFusedProgramAst(
         return std::unexpected(*error);
     }
     for (const char* name :
-         {"owned_blocks.oz", "robin_hood_dual_key.oz",
-          "aggregation_finalize_states.oz"}) {
+         {"owned_blocks.oz", "robin_hood_dual_key.oz"}) {
         if (auto error = AddParsedKernel(modules, stmts, "aggregation", name)) {
             return std::unexpected(*error);
         }

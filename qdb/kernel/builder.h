@@ -47,7 +47,6 @@ NQumir::NAst::TExprPtr Bin(NQumir::NAst::TOperator op, NQumir::NAst::TExprPtr l,
 NQumir::NAst::TExprPtr Add(NQumir::NAst::TExprPtr l, NQumir::NAst::TExprPtr r);
 NQumir::NAst::TExprPtr Sub(NQumir::NAst::TExprPtr l, NQumir::NAst::TExprPtr r);
 NQumir::NAst::TExprPtr Mul(NQumir::NAst::TExprPtr l, NQumir::NAst::TExprPtr r);
-NQumir::NAst::TExprPtr Div(NQumir::NAst::TExprPtr l, NQumir::NAst::TExprPtr r);
 
 NQumir::NAst::TExprPtr Call(std::string name, std::vector<NQumir::NAst::TExprPtr> args = {});
 NQumir::NAst::TExprPtr Cast(NQumir::NAst::TExprPtr expr, NQumir::NAst::TTypePtr type);
