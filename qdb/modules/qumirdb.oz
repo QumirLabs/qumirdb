@@ -690,7 +690,7 @@
       (return (call qdb_string_equal_bytes (field a Data) (field a Size) (field b Data) (field b Size)))))
 
   ;; x IN a long list of constants: a binary search in the sorted table of the
-  ;; distinct values that ExpandInList writes into a string literal. The table
+  ;; distinct values that ExpandKernelExpr writes into a string literal. The table
   ;; holds n little-endian i64 (an f64 by its bits); a literal is not aligned,
   ;; so a value is loaded as a vector of bytes.
   (fun qdb_in_table_i64 ((var table <ptr u8>) (var i i64)) -> i64
@@ -755,7 +755,7 @@
        (attrs extern) (block))
 
   ;; SQL `l || r` string concatenation. arena is an opaque TStringArena* the executor
-  ;; passes into the kernel; ExpandNullable inserts it as the first argument.
+  ;; passes into the kernel; ExpandKernelExpr inserts it as the first argument.
   (fun qdb_string_concat ((var arena <ptr i8>) (var l StringView) (var r StringView)) -> StringView
        (attrs extern) (block))
 
@@ -931,8 +931,8 @@
   ;; kept: Latin Extended-B, the rest of Greek and Coptic, Greek Extended,
   ;; Armenian, Georgian, fullwidth Latin and others. DuckDB maps some of them
   ;; (Latin Extended-B, IPA, U+0345, Greek U+0370-U+0385 and U+03CF-U+03FF,
-  ;; Armenian), so there the results differ. ExpandNullable passes the kernel's
-  ;; scratch arena as for `||`.
+  ;; Armenian), so there the results differ. ExpandKernelExpr passes the
+  ;; kernel's scratch arena as for `||`.
   (fun qdb_string_upper ((var arena <ptr i8>) (var str StringView)) -> StringView
     (block (return (call qdb_string_case arena str #t))))
 

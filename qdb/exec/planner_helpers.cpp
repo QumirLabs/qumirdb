@@ -885,7 +885,7 @@ TProjectStagePlan PlanDictDecodeStage(
         }
         const auto decoded = SqlValueType(types, type);
         plan.Plan.Columns.push_back({.Computed = true, .Index = static_cast<int32_t>(views.size())});
-        // ExpandDictString reads the column through qdb_dict_view.
+        // ExpandKernelExpr reads the column through qdb_dict_view.
         views.push_back(NQumir::MakeIntrusive<TIdentExpr>(loc, name));
         viewTypes.push_back(ProjectJitType(types, decoded));
         plan.Plan.ComputedWidths.push_back(ProjectColumnWidth(decoded));

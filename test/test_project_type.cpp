@@ -128,21 +128,6 @@ TEST(ProjectType, ZeroDivisorMakesExactDivisionNullable) {
     EXPECT_TRUE(IsF64(AnnotateExprType(NQdb::TestTypes(), Parse("(% p p)"), sc, NQdb::TestAnnotation())));
 }
 
-// The fast path returns the expression itself. Only a division that Expand guards
-// with NULLIF leaves it; float division by a column has no such rewrite.
-TEST(ProjectType, OnlyGuardedDivisionLeavesExpandFastPath) {
-    const auto& sc = *NQdb::TestTypes().MakeStruct({
-        {"k", NQdb::TestTypes().MakeInteger(TIntegerType::I32)},
-        {"p", NQdb::TestTypes().MakeFloat()},
-    });
-    for (const char* src : {"(/ p p)", "(/ k k)", "(% p p)"}) {
-        auto input = Parse(src);
-        EXPECT_EQ(ExpandNullable(NQdb::TestTypes(), input, sc, NQdb::TestAnnotation()).first, input) << src;
-    }
-    auto input = Parse("(% k k)");
-    EXPECT_NE(ExpandNullable(NQdb::TestTypes(), input, sc, NQdb::TestAnnotation()).first, input);
-}
-
 TEST(ProjectType, ComparisonIsBool) {
     EXPECT_TRUE(IsBool(AnnotateExprType(NQdb::TestTypes(), Parse("(< p 5.0)"), Schema(), NQdb::TestAnnotation())));
 }
@@ -252,7 +237,7 @@ TEST(ProjectType, InListResultTracksOperandNullability) {
 }
 
 TEST(ProjectType, InListExpansionUsesOneNullableLhsGuard) {
-    auto [expr, type] = ExpandNullable(NQdb::TestTypes(),
+    auto [expr, type] = ExpandKernelExpr(NQdb::TestTypes(),
         Parse("(call qdb_in_list a 1 2 3)"), NullableSchema(), NQdb::TestAnnotation());
 
     ASSERT_TRUE(IsNullable(type));
@@ -274,14 +259,14 @@ TEST(ProjectType, LongInListIsOneTableLookup) {
         }
         return src + " (call qdb_sql_null) b)";
     };
-    auto [expr, type] = ExpandNullable(NQdb::TestTypes(), Parse(list(100000)), NullableSchema(), NQdb::TestAnnotation());
+    auto [expr, type] = ExpandKernelExpr(NQdb::TestTypes(), Parse(list(100000)), NullableSchema(), NQdb::TestAnnotation());
     ASSERT_TRUE(IsNullable(type));
     EXPECT_TRUE(IsBool(NullableInner(type)));
     std::string printed = NQumir::NAst::NCore::PrintAst(expr);
     EXPECT_EQ(CountOccurrences(printed, "qdb_in_sorted_i64"), 1u);
     EXPECT_EQ(CountOccurrences(printed, "(=="), 1u);
 
-    std::tie(expr, type) = ExpandNullable(NQdb::TestTypes(), Parse(list(15)), NullableSchema(), NQdb::TestAnnotation());
+    std::tie(expr, type) = ExpandKernelExpr(NQdb::TestTypes(), Parse(list(15)), NullableSchema(), NQdb::TestAnnotation());
     printed = NQumir::NAst::NCore::PrintAst(expr);
     EXPECT_EQ(CountOccurrences(printed, "qdb_in_sorted_i64"), 0u);
     EXPECT_EQ(CountOccurrences(printed, "(=="), 16u);
@@ -405,13 +390,13 @@ TEST(ProjectType, ExpandKernelExprPreservesNullableDecimalComparisonWithFloat) {
     EXPECT_EQ(printed.find("DECIMAL"), std::string::npos);
 }
 
-TEST(ProjectType, ExpandNullableWrapsPlainSiblingOfNullableBranch) {
+TEST(ProjectType, CaseWrapsPlainSiblingOfNullableBranch) {
     const auto& sc = *NQdb::TestTypes().MakeStruct({
         {"p", NQdb::TestTypes().MakeFloat()},
         {"maybe_p", NQdb::MakeNullableType(NQdb::TestTypes(), NQdb::TestTypes().MakeFloat())},
     });
 
-    auto [expr, type] = ExpandNullable(NQdb::TestTypes(),
+    auto [expr, type] = ExpandKernelExpr(NQdb::TestTypes(),
         Parse("(if (< p (: 10.0 f64)) p maybe_p)"), sc, NQdb::TestAnnotation());
 
     ASSERT_TRUE(IsNullable(type));
@@ -423,7 +408,7 @@ TEST(ProjectType, CaseMappingCallsTakeTheStringArena) {
     const auto& nullable = *NQdb::TestTypes().MakeStruct({
         {"n", NQdb::MakeNullableType(NQdb::TestTypes(), NQdb::TestTypes().Make<TStringType>())},
     });
-    auto [expr, type] = ExpandNullable(NQdb::TestTypes(), Parse("(call lower n)"), nullable, NQdb::TestAnnotation());
+    auto [expr, type] = ExpandKernelExpr(NQdb::TestTypes(), Parse("(call lower n)"), nullable, NQdb::TestAnnotation());
     ASSERT_TRUE(IsNullable(type));
     EXPECT_TRUE(TMaybeType<TStringType>(NullableInner(type)));
     const std::string printed = NQumir::NAst::NCore::PrintAst(expr);

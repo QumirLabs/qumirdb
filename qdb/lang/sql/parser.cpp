@@ -1954,7 +1954,7 @@ TAstExprTask comparison_expr(TParserContext& ctx) {
 
 // `a || b` is string concatenation. It shares the `||` token with logical OR, so
 // instead of a binary op (which collides with OR's operator string) it lowers to a
-// `strcat(a, b)` pseudo-call: the typer types it as StringView and ExpandNullable
+// `strcat(a, b)` pseudo-call: the typer types it as VARCHAR and ExpandKernelExpr
 // rewrites it into the real qdb_string_concat runtime call.
 TAstExprTask concat_expr(TParserContext& ctx) {
     TChainDepth chain(ctx);

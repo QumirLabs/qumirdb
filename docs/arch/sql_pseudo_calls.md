@@ -6,7 +6,7 @@ rewrites, then `qdb/kernel/annotate_type.cpp` expands them once operand types an
 nullability are known.
 
 Keep this list updated when adding another call name handled specially by
-`InferType`, `ExpandNullable`, or kernel generation.
+`TExprTypes`, `TKernelExpander`, or kernel generation.
 
 ## Expansion-only calls
 

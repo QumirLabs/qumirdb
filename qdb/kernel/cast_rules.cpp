@@ -292,10 +292,8 @@ struct TCastRule {
 // of the types. VARCHAR -> DATE is an operator (qdb_sql_date), the row only survives the
 // planner's erasure of DATE to i32. Boolean -> number is a row because Qumir forbids a
 // `cast` operator between its own types. A cast a plain operator can express (boolean ->
-// VARCHAR) belongs in qumirdb.oz instead; ExpandNullable spells the target of a cast to
-// VARCHAR as StringView so that such an operator is a candidate.
-// The rows with a DECIMAL side are applied by ExpandDecimal, the others by
-// ExpandNullable (see cast_rules.h).
+// VARCHAR) belongs in qumirdb.oz instead: a kernel spells VARCHAR as StringView, so that
+// such an operator is a candidate.
 const TCastRule CastRules[] = {
     {EKind::Bool, EKind::Integer, BoolToNumber},
     {EKind::Bool, EKind::Float, BoolToNumber},
@@ -313,10 +311,6 @@ const TCastRule CastRules[] = {
     {EKind::Decimal, EKind::Integer, DecimalToInteger},
     {EKind::Float, EKind::Integer, FloatToInteger},
 };
-
-bool HasDecimalSide(EKind from, EKind to) {
-    return from == EKind::Decimal || to == EKind::Decimal;
-}
 
 const TCastRule* FindCastRule(EKind from, EKind to) {
     for (const auto& rule : CastRules) {
@@ -357,10 +351,8 @@ TExprPtr ApplyCastRule(
 {
     const EKind fromKind = KindOf(from);
     const EKind toKind = KindOf(to);
-    if (!HasDecimalSide(fromKind, toKind)) {
-        if (const TCastRule* rule = FindCastRule(fromKind, toKind)) {
-            return rule->Build(types, operand, from, to, loc);
-        }
+    if (const TCastRule* rule = FindCastRule(fromKind, toKind)) {
+        return rule->Build(types, operand, from, to, loc);
     }
     if (IsUnsupportedToString(fromKind, toKind)) {
         throw NQumir::TError(loc,
@@ -370,32 +362,10 @@ TExprPtr ApplyCastRule(
         throw NQumir::TError(loc,
             "cannot cast type " + SqlTypeName(from) + " to " + SqlTypeName(to));
     }
-    return nullptr;
-}
-
-TExprPtr ApplyDecimalCastRule(
-    NQumir::NAst::TTypeFactory& types,
-    const TTypePtr& from,
-    const TTypePtr& to,
-    const TExprPtr& operand,
-    TLocation loc)
-{
-    const EKind fromKind = KindOf(from);
-    const EKind toKind = KindOf(to);
-    if (!HasDecimalSide(fromKind, toKind)) {
-        return nullptr;
-    }
-    if (const TCastRule* rule = FindCastRule(fromKind, toKind)) {
-        return rule->Build(types, operand, from, to, loc);
+    if (toKind == EKind::Decimal) {
+        throw NQumir::TError("cannot convert type '" + TypeDiagnosticName(from) + "' to decimal");
     }
     return nullptr;
-}
-
-bool HasCastRule(const TTypePtr& from, const TTypePtr& to) {
-    const EKind fromKind = KindOf(from);
-    const EKind toKind = KindOf(to);
-    return (!HasDecimalSide(fromKind, toKind) && FindCastRule(fromKind, toKind))
-        || IsUnsupportedToString(fromKind, toKind) || IsUnsupportedTemporalCast(fromKind, toKind);
 }
 
 } // namespace NKernel

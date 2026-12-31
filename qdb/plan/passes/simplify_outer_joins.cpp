@@ -19,7 +19,7 @@ namespace {
 using TColumns = std::unordered_set<std::string>;
 
 // Whether `expr` is NULL on every row whose `columns` are all NULL. Operators,
-// casts and calls are strict as ExpandNullable evaluates them. AND and OR follow
+// casts and calls are strict as ExpandKernelExpr evaluates them. AND and OR follow
 // three-valued logic: FALSE AND NULL is FALSE, TRUE OR NULL is TRUE.
 bool YieldsNull(const TExprPtr& expr, const TColumns& columns) {
     if (auto maybeIdent = TMaybeNode<TIdentExpr>(expr)) {

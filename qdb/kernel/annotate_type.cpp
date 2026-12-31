@@ -42,7 +42,6 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -92,28 +91,6 @@ public:
         for (auto& child : expr->MutableChildren()) {
             Erase(child);
         }
-    }
-
-    // Whether erasing would change a type of `expr`.
-    bool Holds(const TExprPtr& expr) {
-        if (!expr) {
-            return false;
-        }
-        if (Erase(expr->Type) != expr->Type) {
-            return true;
-        }
-        if (auto maybeFun = TMaybeNode<TFunDecl>(expr)) {
-            auto fun = maybeFun.Cast();
-            if (Erase(fun->RetType) != fun->RetType) {
-                return true;
-            }
-        }
-        for (auto& child : expr->MutableChildren()) {
-            if (Holds(child)) {
-                return true;
-            }
-        }
-        return false;
     }
 
 private:
@@ -666,18 +643,17 @@ TTypePtr WithNulls(NQumir::NAst::TTypeFactory& types, const TTypePtr& type, bool
     return type && nulls ? MakeNullableType(types, UnwrapNullableType(type)) : type;
 }
 
-// The type a value cast targets before ExpandDecimal runs. A decimal keeps its precision
-// and scale: its erased storage type could not tell the decimal pass which scale to
-// convert the operand to.
-TTypePtr CastTargetQ(NQumir::NAst::TTypeFactory& types, const TTypePtr& value) {
-    return IsDecimalType(value) ? value : ToQumirType(types, value);
+// The kernel type of a Nullable `value`.
+TTypePtr NullableQ(NQumir::NAst::TTypeFactory& types, const TTypePtr& value) {
+    return ToQumirType(types, MakeNullableType(types, value));
 }
 
-TTypePtr NullableQ(NQumir::NAst::TTypeFactory& types, const TTypePtr& value) {
-    auto nullable = MakeNullableType(types, value);
-    return IsDecimalType(value)
-        ? nullable
-        : ToQumirType(types, nullable);
+// The NULL of a value type and its planner type.
+std::pair<TExprPtr, TTypePtr> TypedNull(NQumir::NAst::TTypeFactory& types, const TTypePtr& value, TLocation loc) {
+    return {
+        NQumir::MakeIntrusive<TCastExpr>(loc, MakeNull(loc), NullableQ(types, value)),
+        MakeNullableType(types, value),
+    };
 }
 
 // An expanded untyped NULL becomes the NULL of the value type its context gives it. A
@@ -688,14 +664,9 @@ std::pair<TExprPtr, TTypePtr> TypeUntypedNull(
     std::pair<TExprPtr, TTypePtr> expanded,
     const TTypePtr& value)
 {
-    if (!IsUntypedNull(expanded.first, expanded.second)) {
-        return expanded;
-    }
-    const TLocation loc = expanded.first->Location;
-    return {
-        NQumir::MakeIntrusive<TCastExpr>(loc, MakeNull(loc), NullableQ(types, value)),
-        MakeNullableType(types, value),
-    };
+    return IsUntypedNull(expanded.first, expanded.second)
+        ? TypedNull(types, value, expanded.first->Location)
+        : expanded;
 }
 
 // Of value types, through the names of qumirdb.oz.
@@ -1522,573 +1493,6 @@ bool IsUntypedNullValue(
 
 namespace {
 
-// Calls whose result is NOT null-strict (never wrapped by the pass): they return a
-// non-null bool or have bespoke NULL semantics handled in qumirdb.oz / elsewhere.
-// SimplifyOuterJoins relies on this list: every call outside it is assumed null-strict.
-// A future non-strict function (one that can return non-NULL on a NULL argument, such as
-// concat, greatest, least) must be added here, or the pass will drop rows.
-bool IsExcludedCall(const std::string& name) {
-    return name == "qdb_is_null" || name == "qdb_is_true" ||
-           name == "coalesce" || name == "nullif" || name == "nvl" || name == "ifnull";
-}
-
-std::string PlanTypeKey(const TTypePtr& type) {
-    if (!type) {
-        return "unknown";
-    }
-    if (auto decimal = DecimalSpecOfValueType(type)) {
-        return "Decimal::" + std::to_string(decimal->Precision) + "," +
-            std::to_string(decimal->Scale);
-    }
-    if (IsNullableType(type)) {
-        return "Nullable::" + PlanTypeKey(UnwrapNullableType(type));
-    }
-    return TypeKey(type);
-}
-
-// SQL null propagation: any nullable (or bare-NULL) operand makes the result Nullable.
-TTypePtr Propagate(NQumir::NAst::TTypeFactory& types, std::initializer_list<TTypePtr> operands, const TTypePtr& R) {
-    if (!R) {
-        return R;
-    }
-    bool nullable = IsNullableType(R);
-    for (const auto& t : operands) {
-        nullable = nullable || !t || IsNullableType(t);
-    }
-    TTypePtr base = UnwrapNullableType(R);
-    return nullable ? MakeNullableType(types, base) : base;
-}
-
-TTypePtr InferType(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    const TExprPtr& e,
-    const TStructType& schema);
-
-// Arithmetic of fractional literals, integers and decimals: PostgreSQL types it NUMERIC, qdb
-// DOUBLE. A REAL or DOUBLE operand makes it a float in both, so it is not NUMERIC.
-bool IsNumericArithmetic(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    const TExprPtr& e,
-    const TStructType& schema)
-{
-    if (IsFloatLiteral(e)) {
-        return true;
-    }
-    if (auto un = TMaybeNode<TUnaryExpr>(e)) {
-        return un.Cast()->Operator == "-" && IsNumericArithmetic(types, context, un.Cast()->Operand, schema);
-    }
-    if (auto bin = TMaybeNode<TBinaryExpr>(e)) {
-        const TOperator op = bin.Cast()->Operator;
-        return (op == "+" || op == "-" || op == "*" || op == "/" || op == "%")
-            && IsNumericArithmetic(types, context, bin.Cast()->Left(), schema)
-            && IsNumericArithmetic(types, context, bin.Cast()->Right(), schema);
-    }
-    const TTypePtr value = ValueType(InferType(types, context, e, schema));
-    return value && (DecimalSpecOfValueType(value) || IsInt(UnwrapNamedValueType(value)));
-}
-
-// Whether PostgreSQL converts the value to REAL in a common type (CASE, COALESCE, IN list):
-// a NULL, an integer, a decimal, a REAL, a fractional literal or arithmetic of
-// them (qdb types it DOUBLE, PostgreSQL NUMERIC), or a CASE of such values. Without the
-// schema only literals are told.
-bool AbsorbedByReal(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    const TExprPtr& e,
-    const TStructType* schema)
-{
-    if (!e || IsNullLiteral(e) || IsFloatLiteral(e)) {
-        return true;
-    }
-    if (!schema) {
-        return false;
-    }
-    if (IsNumericArithmetic(types, context, e, *schema)) {
-        return true;
-    }
-    if (auto ifp = TMaybeNode<TIfExpr>(e)) {
-        return AbsorbedByReal(types, context, ifp.Cast()->Then(), schema)
-            && AbsorbedByReal(types, context, ifp.Cast()->Else(), schema);
-    }
-    const TTypePtr value = ValueType(InferType(types, context, e, *schema));
-    return !value || DecimalSpecOfValueType(value) || IsInt(UnwrapNamedValueType(value))
-        || IsReal(UnwrapNamedValueType(value));
-}
-
-// PostgreSQL's common type of REAL with values it converts to REAL is REAL.
-bool IsRealCommonType(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    const std::vector<TTypePtr>& argTypes,
-    std::span<const TExprPtr> exprs,
-    const TStructType* schema)
-{
-    bool real = false;
-    for (size_t i = 0; i < argTypes.size(); ++i) {
-        const TTypePtr value = ValueType(argTypes[i]);
-        if (!value) {
-            continue;
-        }
-        const bool isReal = IsReal(UnwrapNamedValueType(value));
-        real = real || isReal;
-        if (!isReal && !DecimalSpecOfValueType(value) && !IsInt(UnwrapNamedValueType(value))
-            && !AbsorbedByReal(types, context, exprs[i], schema))
-        {
-            return false;
-        }
-    }
-    return real;
-}
-
-// Common value type of two CASE/`if` branches (SQL branch unification): numeric promotion
-// (i32 then, i64 else -> i64), otherwise assume the branches already agree. The branch
-// expressions, when given, tell an integer literal beside a decimal (IntegerDecimalSpec)
-// and a value REAL absorbs (AbsorbedByReal, which sees CASE chains with the schema).
-TTypePtr UnifyBranchTypes(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    const TTypePtr& a,
-    const TTypePtr& b,
-    const TExprPtr& ea = nullptr,
-    const TExprPtr& eb = nullptr,
-    const TStructType* schema = nullptr)
-{
-    if (!a) return b ? UnwrapNullableType(b) : nullptr;
-    if (!b) return UnwrapNullableType(a);
-    TTypePtr va = UnwrapNullableType(a), vb = UnwrapNullableType(b);
-    if (((IsTemporalType(va) || IsTemporalType(vb)) && !CommonTemporalType(types, va, vb))
-        || OperandClass(UnwrapNamedValueType(va)) != OperandClass(UnwrapNamedValueType(vb)))
-    {
-        const std::string message =
-            "types " + SqlTypeName(va) + " and " + SqlTypeName(vb) + " cannot be matched";
-        if (eb) {
-            throw NQumir::TError(eb->Location, message);
-        }
-        throw NQumir::TError(message);
-    }
-    auto da = DecimalSpecOfValueType(va);
-    auto db = DecimalSpecOfValueType(vb);
-    if (da || db) {
-        // The float keeps its width: REAL absorbs NUMERIC, as in PostgreSQL.
-        if (IsDecimalBesideFloat(da, db, va, vb)) {
-            return UnwrapNamedValueType(da ? vb : va);
-        }
-        if (!da && IsInt(va)) {
-            da = IntegerDecimalSpec(ea, va);
-        }
-        if (!db && IsInt(vb)) {
-            db = IntegerDecimalSpec(eb, vb);
-        }
-        if (da && db) {
-            const int32_t scale = std::max(da->Scale, db->Scale);
-            const int32_t intDigits = std::max(
-                da->Precision - da->Scale,
-                db->Precision - db->Scale);
-            return MakeDecimalType(types, {
-                .Precision = std::min(MaxDecimalPrecision, intDigits + scale),
-                .Scale = scale,
-            });
-        }
-        return MakeDecimalType(types, da ? *da : *db);
-    }
-    if (IsTemporalType(va)) {
-        return CommonTemporalType(types, va, vb);
-    }
-    if ((IsInt(va) || IsFloat(va)) && (IsInt(vb) || IsFloat(vb))) {
-        if (IsReal(va) && AbsorbedByReal(types, context, eb, schema)) {
-            return va;
-        }
-        if (IsReal(vb) && AbsorbedByReal(types, context, ea, schema)) {
-            return vb;
-        }
-        return CommonNumeric(va, vb);
-    }
-    return va;
-}
-
-// COALESCE result: value type (unified over non-NULL args) and whether every arg is
-// nullable (a bare NULL arg is ignored). Non-nullable arg => the whole COALESCE is
-// non-nullable (it is guaranteed to return that arg's value at worst).
-std::pair<TTypePtr, bool> CoalesceValueType(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    const std::vector<TTypePtr>& argTypes,
-    std::span<const TExprPtr> args,
-    const TStructType* schema = nullptr)
-{
-    if (IsRealCommonType(types, context, argTypes, args, schema)) {
-        bool allNullable = true;
-        for (const auto& t : argTypes) {
-            allNullable = allNullable && (!t || IsNullableType(t));
-        }
-        return {types.MakeFloat(TFloatType::F32), allNullable};
-    }
-    TTypePtr v = nullptr;
-    TExprPtr first;
-    bool allNullable = true;
-    for (size_t i = 0; i < argTypes.size(); ++i) {
-        const auto& t = argTypes[i];
-        if (!t) continue; // bare NULL - never chosen
-        if (v) {
-            v = UnifyBranchTypes(types, context, v, t, first, args[i]);
-            first = nullptr;
-        } else {
-            v = UnwrapNullableType(t);
-            first = args[i];
-        }
-        if (!IsNullableType(t)) allNullable = false;
-    }
-    return {v, allNullable};
-}
-
-// Lightweight, rule-based SQL type inference - no AST rewrite and no per-node qumirdb.oz
-// compose. Types operators/calls "as if" ExpandNullable had run: a nullable operand makes
-// the result Nullable[R]. Extern-call returns come from the resolver (ExternReturnType).
-TTypePtr InferType(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    const TExprPtr& e,
-    const TStructType& schema)
-{
-    if (!e || IsNullLiteral(e)) {
-        return nullptr; // bare/typed NULL - the enclosing node supplies the value type
-    }
-    if (TMaybeNode<TStringLiteralExpr>(e)) {
-        return types.Make<TStringType>();
-    }
-    if (auto bitcast = TMaybeNode<TBitcastExpr>(e)) {
-        return bitcast.Cast()->Type;
-    }
-    if (auto num = TMaybeNode<TNumberExpr>(e)) {
-        // The ctor sets ->Type (bool / i64 / float); i32_literal overrides to i32.
-        return num.Cast()->Type ? num.Cast()->Type
-            : types.MakeInteger();
-    }
-    if (auto id = TMaybeNode<TIdentExpr>(e)) {
-        if (IsKernelParamIdent(*id.Cast())) {
-            return id.Cast()->Type;
-        }
-        const std::string& n = id.Cast()->Name;
-        for (const auto& [fn, ft] : schema.Fields) {
-            if (fn == n) return ft;
-        }
-        return nullptr; // unknown here - tolerated when nested (null propagates)
-    }
-    if (auto bin = TMaybeNode<TBinaryExpr>(e)) {
-        auto node =bin.Cast();
-        TTypePtr lt = InferType(types, context, node->Left(), schema);
-        TTypePtr rt = InferType(types, context, node->Right(), schema);
-        if (IsComparison(node->Operator)) {
-            CheckComparable(types, context, node->Operator, node->Left(), node->Right(), lt, rt);
-        }
-        // A bare-NULL operand is typed as Expand types it.
-        TTypePtr R = BinaryValueTypeWithNull(types, node->Operator, node->Left(), node->Right(), lt, rt);
-        TTypePtr type = Propagate(types, {lt, rt}, R);
-        if (type && IsNullOnZeroDivisor(node->Operator, R) && MayBeZero(node->Right())) {
-            return MakeNullableType(types, UnwrapNullableType(type));
-        }
-        return type;
-    }
-    if (auto un = TMaybeNode<TUnaryExpr>(e)) {
-        auto node =un.Cast();
-        TTypePtr ot = InferType(types, context, node->Operand, schema);
-        const TTypePtr value = UnwrapNamedValueType(ValueType(ot));
-        const bool intervalMinus = node->Operator == "-" && IsIntervalType(ot);
-        if ((IsTemporalType(ot) && !intervalMinus)
-            || (value && node->Operator != "!" && OperandClass(value) != EOperandClass::Other))
-        {
-            throw NQumir::TError(node->Location,
-                "operator does not exist: " + node->Operator.ToString() + " " + SqlTypeName(ot));
-        }
-        TTypePtr R = node->Operator == "!"
-            ? types.Make<TBoolType>()
-            : ValueType(ot);
-        return Propagate(types, {ot}, R);
-    }
-    if (auto cst = TMaybeNode<TCastExpr>(e)) {
-        auto node =cst.Cast();
-        TTypePtr ot = InferType(types, context, node->Operand, schema);
-        auto target = TMaybeType<TNamedType>(node->Type);
-        if (const auto* literal = QuotedLiteral(node->Operand); literal && target && target.Cast()->Name == "DATE") {
-            CheckLiteralText(e->Location, ParseDateLiteral(types, e->Location, literal->Value));
-        }
-        if (const auto* literal = QuotedLiteral(node->Operand); literal && IsTimestampType(node->Type)) {
-            CheckLiteralText(e->Location, ParseTimestampLiteral(types, e->Location, literal->Value));
-        }
-        // A cast whose target is itself nullable (e.g. the UNION-branch coercion
-        // `cast(i32, Nullable[i32])`) is Nullable[base] regardless of the operand.
-        if (IsNullableType(node->Type)) {
-            return MakeNullableType(types, UnwrapNullableType(node->Type));
-        }
-        return Propagate(types, {ot}, FromQumirType(types, node->Type));
-    }
-    if (auto call = TMaybeNode<TCallExpr>(e)) {
-        auto node =call.Cast();
-        std::string name;
-        if (auto cid = TMaybeNode<TIdentExpr>(node->Callee())) {
-            name = cid.Cast()->Name;
-        }
-        std::vector<TTypePtr> at;
-        for (const auto& a : node->Args()) {
-            at.push_back(InferType(types, context, a, schema));
-        }
-        if (name == "qdb_is_null" || name == "qdb_is_true") {
-            return types.Make<TBoolType>(); // non-null bool regardless of args
-        }
-        if (name == "coalesce") {
-            auto [v, allNullable] = CoalesceValueType(types, context, at, node->Args(), &schema);
-            if (!v) return nullptr;
-            return allNullable
-                ? MakeNullableType(types, v) : v;
-        }
-        if (name == "qdb_in_list") {
-            for (size_t i = 1; i < at.size(); ++i) {
-                CheckComparable(types, context, "=="_op, node->Args()[0], node->Args()[i], at[0], at[i]);
-            }
-            bool nullable = false;
-            for (const auto& t : at) {
-                nullable = nullable || !t || IsNullableType(t);
-            }
-            auto result = types.Make<TBoolType>();
-            return nullable
-                ? MakeNullableType(types, result)
-                : result;
-        }
-        if (ArenaStringFunction(name)) {
-            if (name != "strcat" &&
-                (at.size() != 1 || (at[0] && !TMaybeType<TStringType>(ValueType(at[0])))))
-            {
-                throw NQumir::TError(name + " expects one string argument");
-            }
-            bool nullable = false;
-            for (const auto& t : at) nullable = nullable || !t || IsNullableType(t);
-            TTypePtr s = types.Make<TStringType>();
-            return nullable
-                ? MakeNullableType(types, s) : s;
-        }
-        if (auto value = NumericPreservingUnaryCall(name, at)) {
-            return Propagate(types, {at[0]}, value);
-        }
-        TTypePtr ret = CallReturnType(types, context, *node, name, at);
-        bool nullable = false;
-        for (const auto& t : at) nullable = nullable || !t || IsNullableType(t);
-        TTypePtr base = UnwrapNullableType(ret);
-        return (nullable || IsNullableType(ret))
-            ? MakeNullableType(types, base) : base;
-    }
-    if (auto ifp = TMaybeNode<TIfExpr>(e)) {
-        auto node =ifp.Cast();
-        // The condition does not shape the result type, but it is typed too: it may
-        // call an unknown function.
-        InferType(types, context, node->Cond(), schema);
-        TTypePtr tt = InferType(types, context, node->Then(), schema);
-        TTypePtr et = node->Else() ? InferType(types, context, node->Else(), schema) : nullptr;
-        TTypePtr base = UnifyBranchTypes(types, context, tt, et, node->Then(), node->Else(), &schema);
-        if (!base) {
-            return nullptr;
-        }
-        bool nullable = !tt || !et || IsNullableType(tt) || IsNullableType(et);
-        return nullable ? MakeNullableType(types, base) : base;
-    }
-    if (auto fa = TMaybeNode<TFieldAccessExpr>(e)) {
-        auto node =fa.Cast();
-        TTypePtr ot = InferType(types, context, node->Object, schema);
-        if (ot && IsNullableType(ot)) {
-            if (node->FieldName == "Value") return UnwrapNullableType(ot);
-            if (node->FieldName == "Valid") return types.Make<TBoolType>();
-        }
-        return nullptr;
-    }
-    if (auto blk = TMaybeNode<TBlockExpr>(e)) {
-        const auto& s = blk.Cast()->Stmts;
-        return s.empty() ? nullptr : InferType(types, context, s.back(), schema);
-    }
-    return nullptr;
-}
-
-TTypePtr ResultTypeUnary(NQumir::NAst::TTypeFactory& types, TOperator op, const TTypePtr& ot) {
-    return op == "!" ? types.Make<TBoolType>()
-                     : ValueType(ot);
-}
-
-// Build `if(all-valid) cast(<apply unwrapped>, Nullable[R]) else null[R]`, guarding on
-// every nullable operand's `.Valid` and applying the op to their `.Value`s. `R` is the
-// plain result value type. Uses only `if`/`cast` (no block-local vars) - the shape the
-// annotator and kernel lowering already handle; operands are cloned per reference.
-// Bind `expr` to a fresh temp var (appended to `stmts`) and return an ident referencing
-// it. `counter` is per-query (owned by the ExpandNullable call) - names must be unique
-// within one expansion. Reading a temp's fields many times can't re-expand a compound
-// operand, so this keeps the rewrite linear instead of 2^depth.
-TExprPtr BindTemp(const TExprPtr& expr, std::vector<TExprPtr>& stmts, uint64_t& counter,
-    TLocation loc)
-{
-    std::string name = InternalName("nx" + std::to_string(counter++));
-    auto var = NQumir::MakeIntrusive<TVarStmt>(loc, name, nullptr);
-    var->Init() = expr;
-    stmts.push_back(var);
-    return Ident(name, loc);
-}
-
-TExprPtr BuildNullStrict(NQumir::NAst::TTypeFactory& types, const std::vector<std::pair<TExprPtr, bool>>& operands,
-    const std::function<TExprPtr(std::vector<TExprPtr>)>& apply,
-    const TTypePtr& R, uint64_t& counter, TLocation loc)
-{
-    std::vector<TExprPtr> stmts;
-    std::vector<TExprPtr> unwrapped;
-    std::vector<TExprPtr> valids;
-    for (const auto& [expr, nullable] : operands) {
-        if (nullable) {
-            auto ref = BindTemp(expr, stmts, counter, loc);
-            unwrapped.push_back(FieldOf(ref, "Value", loc));
-            valids.push_back(FieldOf(ref, "Valid", loc));
-        } else {
-            unwrapped.push_back(CloneExpr(expr));
-        }
-    }
-    auto nq = NullableQ(types, R);
-    TExprPtr guard = valids.front();
-    for (size_t i = 1; i < valids.size(); ++i) {
-        guard = Bin("&&", guard, valids[i], loc);
-    }
-    TExprPtr thenE = NQumir::MakeIntrusive<TCastExpr>(loc, apply(unwrapped), nq);
-    TExprPtr elseE = NQumir::MakeIntrusive<TCastExpr>(loc, MakeNull(loc), nq);
-    stmts.push_back(NQumir::MakeIntrusive<TIfExpr>(loc, guard, thenE, elseE));
-    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts));
-}
-
-// SQL 3VL for AND/OR: evaluates both operands; a valid dominating value (FALSE for AND,
-// TRUE for OR) wins over NULL. Each operand contributes (Valid, Value) plain bools;
-// `ref == nullptr` is a bare NULL, non-nullable is always valid.
-TExprPtr OpValid(NQumir::NAst::TTypeFactory& types, const TExprPtr& ref, const TTypePtr& t, TLocation loc) {
-    if (!t) return BoolLit(types, false, loc);
-    if (IsNullableType(t)) return FieldOf(ref, "Valid", loc);
-    return BoolLit(types, true, loc);
-}
-TExprPtr OpValue(NQumir::NAst::TTypeFactory& types, const TExprPtr& ref, const TTypePtr& t, TLocation loc) {
-    if (!t) return BoolLit(types, false, loc);
-    if (IsNullableType(t)) return FieldOf(ref, "Value", loc);
-    return CloneExpr(ref);
-}
-TExprPtr Build3VL(NQumir::NAst::TTypeFactory& types, bool isAnd, const TExprPtr& a, const TTypePtr& at,
-    const TExprPtr& b, const TTypePtr& bt, uint64_t& counter, TLocation loc)
-{
-    std::vector<TExprPtr> stmts;
-    // Bind nullable operands to temps (read .Valid/.Value repeatedly below).
-    TExprPtr ra = (at && IsNullableType(at)) ? BindTemp(a, stmts, counter, loc) : a;
-    TExprPtr rb = (bt && IsNullableType(bt)) ? BindTemp(b, stmts, counter, loc) : b;
-    auto boolN = NullableQ(types, types.Make<TBoolType>());
-    auto nTrue = NQumir::MakeIntrusive<TCastExpr>(loc, BoolLit(types, true, loc), boolN);
-    auto nFalse = NQumir::MakeIntrusive<TCastExpr>(loc, BoolLit(types, false, loc), boolN);
-    auto nNull = NQumir::MakeIntrusive<TCastExpr>(loc, MakeNull(loc), boolN);
-    auto bothValid = Bin("&&", OpValid(types, ra, at, loc), OpValid(types, rb, bt, loc), loc);
-    TExprPtr result;
-    if (isAnd) {
-        auto dominant = Bin("||",
-            Bin("&&", OpValid(types, ra, at, loc), Not(OpValue(types, ra, at, loc), loc), loc),
-            Bin("&&", OpValid(types, rb, bt, loc), Not(OpValue(types, rb, bt, loc), loc), loc), loc);
-        result = NQumir::MakeIntrusive<TIfExpr>(loc, dominant, nFalse,
-            NQumir::MakeIntrusive<TIfExpr>(loc, bothValid, nTrue, nNull));
-    } else {
-        auto dominant = Bin("||",
-            Bin("&&", OpValid(types, ra, at, loc), OpValue(types, ra, at, loc), loc),
-            Bin("&&", OpValid(types, rb, bt, loc), OpValue(types, rb, bt, loc), loc), loc);
-        result = NQumir::MakeIntrusive<TIfExpr>(loc, dominant, nTrue,
-            NQumir::MakeIntrusive<TIfExpr>(loc, bothValid, nFalse, nNull));
-    }
-    stmts.push_back(result);
-    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts));
-}
-
-// The conversion of a plain `value` of type `from` to a cast target: a row of the cast
-// table when one covers it, else a Qumir `cast`. `castTarget` is the target as the
-// query wrote it (it still tells DATE from i32); `valueType` is the planner value type
-// the plain cast targets. CastTargetQ keeps a DECIMAL planner-typed so ExpandDecimal can
-// still lower it and spells VARCHAR as StringView: the planner's `string` is not the
-// type the `cast` operators of qumirdb.oz produce, so none would be a candidate.
-TExprPtr ConvertValue(NQumir::NAst::TTypeFactory& types, const TExprPtr& value, const TTypePtr& from, const TTypePtr& castTarget,
-    const TTypePtr& valueType, TLocation loc)
-{
-    if (auto converted = ApplyCastRule(types, ValueType(from), castTarget, value, loc)) {
-        return converted;
-    }
-    return NQumir::MakeIntrusive<TCastExpr>(loc, value, CastTargetQ(types, valueType));
-}
-
-// The type of a cast operand as the query wrote it, when that says more than the planner
-// type: the target of an inner cast to DATE, which FromQumirType erases to i32 before an
-// outer cast could choose the DATE rule (`CAST(CAST(d AS DATE) AS VARCHAR)`). Taken before
-// the operand is expanded, since the expansion replaces the inner cast node. A DATE column
-// or literal is a plain i32 to the planner (issue #226) and has no such spelling.
-TTypePtr NominalCastType(const TExprPtr& operand) {
-    auto cast = TMaybeNode<TCastExpr>(operand);
-    if (!cast) {
-        return nullptr;
-    }
-    const TTypePtr target = UnwrapNullableType(cast.Cast()->Type);
-    if (auto named = TMaybeType<TNamedType>(target); named && named.Cast()->Name == "DATE") {
-        return target;
-    }
-    return nullptr;
-}
-
-// NULLIF(divisor, 0) as Nullable[value]: a zero divisor becomes one more NULL operand of
-// the division, so the null-strict guard skips computing it.
-TExprPtr NullIfZero(NQumir::NAst::TTypeFactory& types, const TExprPtr& divisor, const TTypePtr& type, uint64_t& counter,
-    TLocation loc)
-{
-    std::vector<TExprPtr> stmts;
-    TExprPtr ref = BindTemp(divisor, stmts, counter, loc);
-    auto nq = NullableQ(types, ValueType(type));
-    TExprPtr nonZero = Bin("!=", OpValue(types, ref, type, loc),
-        NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types), loc);
-    TExprPtr kept = CloneExpr(ref);
-    if (IsNullableType(type)) {
-        nonZero = Bin("&&", FieldOf(ref, "Valid", loc), nonZero, loc);
-    } else {
-        kept = NQumir::MakeIntrusive<TCastExpr>(loc, kept, nq);
-    }
-    stmts.push_back(NQumir::MakeIntrusive<TIfExpr>(loc, nonZero, kept,
-        NQumir::MakeIntrusive<TCastExpr>(loc, MakeNull(loc), nq)));
-    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts));
-}
-
-// Coerce an `if`/CASE branch to Nullable[value] so all branches share one type: NULL ->
-// null[value]; a plain branch is widened if needed, then wrapped via nullable_from_value;
-// an already-nullable branch of a narrower type is widened through a null-strict cast.
-TExprPtr CoerceBranch(NQumir::NAst::TTypeFactory& types, const TExprPtr& branch, const TTypePtr& branchType, bool isNull,
-    const TTypePtr& value, uint64_t& counter, TLocation loc)
-{
-    auto nq = NullableQ(types, value);
-    if (isNull) {
-        return NQumir::MakeIntrusive<TCastExpr>(loc, branch ? branch : MakeNull(loc), nq);
-    }
-    auto tv = CastTargetQ(types, value);
-    if (!branchType || !IsNullableType(branchType)) {
-        TExprPtr v = branch;
-        if (branchType && PlanTypeKey(branchType) != PlanTypeKey(value)) {
-            v = NQumir::MakeIntrusive<TCastExpr>(loc, branch, tv); // widen plain value
-        }
-        return NQumir::MakeIntrusive<TCastExpr>(v->Location, v, nq); // nullable_from_value
-    }
-    if (PlanTypeKey(UnwrapNullableType(branchType)) == PlanTypeKey(value)) {
-        return branch; // already Nullable[value]
-    }
-    TExprPtr b = branch; // Nullable but narrower: widen the value under the validity guard
-    return BuildNullStrict(types, {{b, true}},
-        [tv, loc](std::vector<TExprPtr> a) {
-            return NQumir::MakeIntrusive<TCastExpr>(loc, a[0], tv);
-        }, value, counter, loc);
-}
-
-TTypePtr Expand(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    TExprPtr& e,
-    const TStructType& inputType,
-    uint64_t& counter);
-
 // An IN list with this many constants is one lookup in a sorted table: LLVM compiles a
 // comparison per item in time superlinear in their number, the lookup in constant time.
 // Per row the lookup overtakes the comparisons no sooner, and for strings much later.
@@ -2096,8 +1500,8 @@ constexpr size_t InTableMinItems = 16;
 
 using TNumericConstant = std::variant<int64_t, float, double>;
 
-// A number literal in its own type, through a unary minus and the float casts that
-// CoerceRealOperands writes.
+// A number literal in its own type, through a unary minus and the float casts of an item
+// that meets a REAL.
 std::optional<TNumericConstant> NumericConstant(const TExprPtr& e) {
     if (auto num = TMaybeNode<TNumberExpr>(e)) {
         const TTypePtr type = UnwrapNamedValueType(num.Cast()->Type);
@@ -2284,10 +1688,11 @@ public:
                     append(static_cast<uint64_t>(v));
                 }
                 count = Integers_.size();
-                // A DECIMAL is passed as its digits at the scale of the table.
-                x = NQumir::MakeIntrusive<TCastExpr>(loc, CloneExpr(lhsValue), Kind_ == EKind::Decimal
-                    ? MakeDecimalType(Types_, Decimal_)
-                    : Types_.MakeInteger());
+                // A DECIMAL is its digits at the scale of the table already.
+                x = CloneExpr(lhsValue);
+                if (Kind_ == EKind::Integer) {
+                    x = NQumir::MakeIntrusive<TCastExpr>(loc, std::move(x), Types_.MakeInteger());
+                }
                 break;
             }
             case EKind::Float: {
@@ -2352,122 +1757,6 @@ private:
     size_t Taken_ = 0;
 };
 
-// qdb_in_list(lhs, item...) preserves the SQL IN boundary until operand types are
-// known. Hoist lhs validity once, compare its plain value to every item, and only
-// retain per-item 3VL when an item itself can be NULL.
-std::pair<TExprPtr, TTypePtr> ExpandInList(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    const TCallExpr& node,
-    const TStructType& inputType,
-    uint64_t& counter)
-{
-    const TLocation loc = node.Location;
-    auto boolType = types.Make<TBoolType>();
-    auto nullableBool = MakeNullableType(types, boolType);
-    if (node.Args().size() < 2) {
-        throw NQumir::TError("qdb_in_list expects an lhs and at least one item");
-    }
-
-    TExprPtr lhs = node.Args().front();
-    TTypePtr lhsType = Expand(types, context, lhs, inputType, counter);
-    if (!lhsType) {
-        return {
-            NQumir::MakeIntrusive<TCastExpr>(loc, MakeNull(loc), NullableQ(types, boolType)),
-            nullableBool,
-        };
-    }
-
-    std::vector<TExprPtr> stmts;
-    TExprPtr lhsRef = BindTemp(lhs, stmts, counter, loc);
-    TExprPtr lhsValue = IsNullableType(lhsType)
-        ? FieldOf(lhsRef, "Value", loc)
-        : lhsRef;
-
-    std::vector<std::pair<TExprPtr, TTypePtr>> items;
-    items.reserve(node.Args().size() - 1);
-    for (size_t i = 1; i < node.Args().size(); ++i) {
-        TExprPtr item = node.Args()[i];
-        TTypePtr itemType = Expand(types, context, item, inputType, counter);
-        items.emplace_back(std::move(item), std::move(itemType));
-    }
-
-    // The OR of the comparisons is commutative in 3VL: the constants of a long list go
-    // to one lookup, the other items (NULL, columns) stay comparisons beside it.
-    std::vector<std::pair<TExprPtr, TTypePtr>> terms;
-    if (items.size() >= InTableMinItems) {
-        TInTable table(types, ValueType(lhsType));
-        std::vector<std::pair<TExprPtr, TTypePtr>> compared;
-        for (const auto& item : items) {
-            if (!table.Take(item.first)) {
-                compared.push_back(item);
-            }
-        }
-        if (table.Taken() >= InTableMinItems) {
-            terms.emplace_back(table.Lookup(lhsValue, loc), boolType);
-            items = std::move(compared);
-        }
-    }
-    for (auto& [item, itemType] : items) {
-        TExprPtr equal;
-        TTypePtr equalType = nullptr;
-        if (!itemType) {
-            equal = NQumir::MakeIntrusive<TCastExpr>(
-                loc, MakeNull(loc), NullableQ(types, boolType));
-            equalType = nullableBool;
-        } else if (IsNullableType(itemType)) {
-            equal = BuildNullStrict(types, {{item, true}},
-                [lhsValue, loc](std::vector<TExprPtr> args) {
-                    return Bin("==", CloneExpr(lhsValue), std::move(args[0]), loc);
-                }, boolType, counter, loc);
-            equalType = nullableBool;
-        } else {
-            equal = Bin("==", CloneExpr(lhsValue), std::move(item), loc);
-            equalType = boolType;
-        }
-
-        terms.emplace_back(std::move(equal), equalType);
-    }
-
-    // OR the comparisons as a balanced tree: a left-deep chain is as deep as the
-    // list and overflows the stack in the recursive passes. Leaf order is kept.
-    while (terms.size() > 1) {
-        std::vector<std::pair<TExprPtr, TTypePtr>> next;
-        next.reserve((terms.size() + 1) / 2);
-        for (size_t i = 0; i + 1 < terms.size(); i += 2) {
-            auto& [l, lt] = terms[i];
-            auto& [r, rt] = terms[i + 1];
-            if (IsNullableType(lt) || IsNullableType(rt)) {
-                next.emplace_back(Build3VL(types, /*isAnd=*/false, l, lt, r, rt, counter, loc),
-                    nullableBool);
-            } else {
-                next.emplace_back(Bin("||", std::move(l), std::move(r), loc), boolType);
-            }
-        }
-        if (terms.size() % 2 == 1) {
-            next.push_back(std::move(terms.back()));
-        }
-        terms = std::move(next);
-    }
-    TExprPtr result = std::move(terms.front().first);
-    TTypePtr resultType = terms.front().second;
-
-    if (IsNullableType(lhsType)) {
-        result = NQumir::MakeIntrusive<TIfExpr>(
-            loc,
-            FieldOf(lhsRef, "Valid", loc),
-            CoerceBranch(types, result, resultType, /*isNull=*/false, boolType, counter, loc),
-            NQumir::MakeIntrusive<TCastExpr>(loc, MakeNull(loc), NullableQ(types, boolType)));
-        resultType = nullableBool;
-    }
-
-    stmts.push_back(std::move(result));
-    return {
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts)),
-        resultType,
-    };
-}
-
 size_t TreeDepth(const TExprPtr& e)
 {
     size_t depth = 0;
@@ -2479,89 +1768,10 @@ size_t TreeDepth(const TExprPtr& e)
     return depth + 1;
 }
 
-// COALESCE(a, b, ...) -> an `if`-chain: return the first arg with `.Valid`; once a
-// non-nullable arg is reached it is returned directly (result becomes non-nullable).
-// Bare-NULL args are dropped. Args are bound to temps (referenced for both `.Valid` and
-// value). Returns {rewritten expr, planner type}.
-std::pair<TExprPtr, TTypePtr> ExpandCoalesce(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    const TCallExpr& node,
-    const TStructType& inputType,
-    uint64_t& counter)
-{
-    const TLocation loc = node.Location;
-    std::vector<std::pair<TExprPtr, TTypePtr>> args; // (expr, type); bare NULLs dropped
-    std::vector<TTypePtr> argTypes;
-    std::vector<TExprPtr> exprs;
-    for (const auto& a : node.Args()) {
-        TExprPtr arg = a;
-        TTypePtr t = Expand(types, context, arg, inputType, counter);
-        if (t) { args.emplace_back(arg, t); argTypes.push_back(t); exprs.push_back(arg); }
-    }
-    auto [T, allNullable] = CoalesceValueType(types, context, argTypes, exprs);
-    if (args.empty() || !T) {
-        return {MakeNull(loc), nullptr}; // degenerate (all NULL) - untyped
-    }
-    const bool resultNullable = allNullable;
-    auto tq = CastTargetQ(types, T);
-
-    // Terminator = first non-nullable arg (guaranteed value), else the last arg.
-    size_t m = args.size() - 1;
-    for (size_t i = 0; i < args.size(); ++i) {
-        if (!IsNullableType(args[i].second)) { m = i; break; }
-    }
-
-    // The value contributed by a (temp-bound) arg when it is the chosen one.
-    auto pick = [&](const TExprPtr& ref, const TTypePtr& t) -> TExprPtr {
-        if (resultNullable) {
-            return CoerceBranch(types, ref, t, /*isNull*/false, T, counter, loc); // -> Nullable[T]
-        }
-        TExprPtr val = IsNullableType(t) ? FieldOf(ref, "Value", loc) : CloneExpr(ref);
-        if (PlanTypeKey(UnwrapNullableType(t)) != PlanTypeKey(T)) {
-            val = NQumir::MakeIntrusive<TCastExpr>(loc, val, tq); // widen to T
-        }
-        return val;
-    };
-
-    // One `if` per argument is nested, argument i sits i levels down; the parser
-    // sees only the flat list. Every argument is shallower than the limit already.
-    for (size_t i = 0; i <= m; ++i) {
-        if (i + TreeDepth(args[i].first) > context.MaxNesting) {
-            throw NQumir::TError(loc, NestingTooDeepMessage(context.MaxNesting));
-        }
-    }
-
-    std::vector<TExprPtr> stmts;
-    // Terminator is returned unconditionally (no `.Valid` guard).
-    TExprPtr acc = pick(args[m].first, args[m].second);
-    // Chain args[0..m-1] (all nullable) from the inside out.
-    for (int i = static_cast<int>(m) - 1; i >= 0; --i) {
-        TExprPtr ref = BindTemp(args[i].first, stmts, counter, loc);
-        acc = NQumir::MakeIntrusive<TIfExpr>(loc,
-            FieldOf(ref, "Valid", loc), pick(ref, args[i].second), acc);
-    }
-    if (stmts.empty()) {
-        return {acc, resultNullable ? MakeNullableType(types, T) : T};
-    }
-    stmts.push_back(acc);
-    return {NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts)),
-        resultNullable ? MakeNullableType(types, T) : T};
-}
-
 struct TLikeFastPath {
     const char* Func;
     std::string Literal;
 };
-
-TStringLiteralExpr* MutableStringLiteral(const TExprPtr& expr) {
-    TExprPtr current = expr;
-    while (auto cast = TMaybeNode<TCastExpr>(current)) {
-        current = cast.Cast()->Operand;
-    }
-    auto literal = TMaybeNode<TStringLiteralExpr>(current);
-    return literal ? literal.Cast() : nullptr;
-}
 
 std::optional<TLikeFastPath> ClassifyLikePattern(const std::string& pattern) {
     if (pattern.find('_') != std::string::npos) {
@@ -2591,334 +1801,6 @@ std::optional<TLikeFastPath> ClassifyLikePattern(const std::string& pattern) {
         std::move(middle)};
 }
 
-// Bottom-up rewrite. Mutates `e` in place, returns its planner type (Nullable-aware),
-// or nullptr for a bare NULL leaf (the enclosing `if`/op supplies the type).
-TTypePtr Expand(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    TExprPtr& e,
-    const TStructType& inputType,
-    uint64_t& counter)
-{
-    if (IsNullLiteral(e)) {
-        return nullptr;
-    }
-    // A string literal is a non-null `string` leaf. It is always the operand of a
-    // parser-emitted `cast(lit, StringView)`; annotating the bare literal would wrap it in
-    // a var (owned storage) and fail the lifetime validator, so type it directly.
-    if (TMaybeNode<TStringLiteralExpr>(e)) {
-        return types.Make<TStringType>();
-    }
-
-    if (auto ifp = TMaybeNode<TIfExpr>(e)) {
-        auto node = ifp.Cast();
-        Expand(types, context, node->Cond(), inputType, counter);
-        if (!node->Then()) node->Then() = MakeNull(node->Location);
-        if (!node->Else()) node->Else() = MakeNull(node->Location);
-        TTypePtr thenT = Expand(types, context, node->Then(), inputType, counter);
-        TTypePtr elseT = Expand(types, context, node->Else(), inputType, counter);
-        const bool thenNull = !thenT, elseNull = !elseT;
-        const bool thenNullable = thenNull || IsNullableType(thenT);
-        const bool elseNullable = elseNull || IsNullableType(elseT);
-        if (!thenNullable && !elseNullable) {
-            // no null - unify (i32/i64 -> i64)
-            return UnifyBranchTypes(types, context, thenT, elseT, node->Then(), node->Else());
-        }
-        TTypePtr value = UnifyBranchTypes(types, context, thenT, elseT, node->Then(), node->Else());
-        if (!value) {
-            return nullptr; // both branches NULL - untyped, leave for the parent
-        }
-        node->Then() = CoerceBranch(types, node->Then(), thenT, thenNull, value, counter, node->Location);
-        node->Else() = CoerceBranch(types, node->Else(), elseT, elseNull, value, counter, node->Location);
-        return MakeNullableType(types, value);
-    }
-
-    if (auto bp = TMaybeNode<TBinaryExpr>(e)) {
-        auto node = bp.Cast();
-        TTypePtr lt = Expand(types, context, node->Left(), inputType, counter);
-        TTypePtr rt = Expand(types, context, node->Right(), inputType, counter);
-        TOperator op = node->Operator;
-        const bool lNull = !lt || IsNullableType(lt);
-        bool rNull = !rt || IsNullableType(rt);
-        if (IsLogical(op)) {
-            if (!lNull && !rNull) {
-                return types.Make<TBoolType>();
-            }
-            e = Build3VL(types, op == "&&", node->Left(), lt, node->Right(), rt, counter, node->Location);
-            return MakeNullableType(types, types.Make<TBoolType>());
-        }
-        if (lt && rt && MayBeZero(node->Right())) {
-            TTypePtr R = BinaryValueType(types, op, node->Left(), node->Right(), lt, rt);
-            if (IsNullOnZeroDivisor(op, R)) {
-                if (TMaybeNode<TNumberExpr>(node->Right())) {
-                    // `x % 0`: NULL on every row.
-                    e = NQumir::MakeIntrusive<TCastExpr>(node->Location, MakeNull(node->Location), NullableQ(types, R));
-                    return MakeNullableType(types, R);
-                }
-                node->Right() = NullIfZero(types, node->Right(), rt, counter, node->Location);
-                rt = MakeNullableType(types, ValueType(rt));
-                rNull = true;
-            }
-        }
-        if (!lNull && !rNull) {
-            TTypePtr R = BinaryValueType(types, op, node->Left(), node->Right(), lt, rt);
-            if (!IsComparison(op)) {
-                if (auto call = MicrosArithmetic(types, op, lt, rt, node->Left(), node->Right(), node->Location)) {
-                    e = call;
-                }
-            }
-            return R;
-        }
-        // Bare-NULL operand => the whole op is unconditionally NULL[R].
-        if (!lt || !rt) {
-            TTypePtr R = BinaryValueTypeWithNull(types, op, node->Left(), node->Right(), lt, rt);
-            if (!R) {
-                // No operand has a type (`NULL + NULL`): the result is an untyped NULL.
-                e = MakeNull(node->Location);
-                return nullptr;
-            }
-            e = NQumir::MakeIntrusive<TCastExpr>(node->Location, MakeNull(node->Location), NullableQ(types, R));
-            return MakeNullableType(types, R);
-        }
-        TTypePtr R = BinaryValueType(types, op, node->Left(), node->Right(), lt, rt);
-        TExprPtr l = node->Left(), r = node->Right();
-        const TTypePtr vl = IsComparison(op) ? nullptr : ValueType(lt);
-        const TTypePtr vr = IsComparison(op) ? nullptr : ValueType(rt);
-        e = BuildNullStrict(types, {{l, lNull}, {r, rNull}},
-            [op, node, vl, vr, &types](std::vector<TExprPtr> a) -> TExprPtr {
-                if (auto call = MicrosArithmetic(types, op, vl, vr, a[0], a[1], node->Location)) {
-                    return call;
-                }
-                return NQumir::MakeIntrusive<TBinaryExpr>(node->Location, op, a[0], a[1]);
-            }, R, counter, node->Location);
-        return MakeNullableType(types, R);
-    }
-
-    if (auto up = TMaybeNode<TUnaryExpr>(e)) {
-        auto node = up.Cast();
-        TTypePtr ot = Expand(types, context, node->Operand, inputType, counter);
-        TOperator op = node->Operator;
-        TTypePtr R = ResultTypeUnary(types, op, ot);
-        if (IsUntypedNull(node->Operand, ot)) {
-            // `!` fixes the type of an untyped-NULL operand: NOT NULL is NULL[bool], while
-            // `-NULL` stays untyped.
-            if (!R) {
-                e = MakeNull(node->Location);
-                return nullptr;
-            }
-            e = NQumir::MakeIntrusive<TCastExpr>(node->Location, MakeNull(node->Location), NullableQ(types, R));
-            return MakeNullableType(types, R);
-        }
-        if (!ot || !IsNullableType(ot)) {
-            if (auto negated = NegatedInterval(types, op, R, node->Operand, node->Location)) {
-                e = negated;
-            }
-            return ot ? R : nullptr;
-        }
-        TExprPtr operand = node->Operand;
-        e = BuildNullStrict(types, {{operand, true}},
-            [&types, op, node, R](std::vector<TExprPtr> a) -> TExprPtr {
-                if (auto negated = NegatedInterval(types, op, R, a[0], node->Location)) {
-                    return negated;
-                }
-                return NQumir::MakeIntrusive<TUnaryExpr>(node->Location, op, a[0]);
-            }, R, counter, node->Location);
-        return MakeNullableType(types, R);
-    }
-
-    if (auto cp = TMaybeNode<TCastExpr>(e)) {
-        auto node = cp.Cast();
-        const TTypePtr nominal = NominalCastType(node->Operand);
-        TTypePtr ot = Expand(types, context, node->Operand, inputType, counter);
-        // `target` is the (non-nullable) value type; a nullable cast target contributes
-        // nullability separately (BuildNullStrict / nullable_from_value wrap it once).
-        TTypePtr target = IsNullableType(node->Type)
-            ? UnwrapNullableType(node->Type)
-            : FromQumirType(types, node->Type);
-        const TTypePtr castTarget = UnwrapNullableType(node->Type);
-        // The operand type the cast table sees; `ot` keeps deciding the nullability.
-        const TTypePtr from = nominal ? nominal : ot;
-        if (IsUntypedNull(node->Operand, ot)) {
-            // CAST(NULL AS T) is the NULL of T.
-            e = NQumir::MakeIntrusive<TCastExpr>(node->Location, MakeNull(node->Location), NullableQ(types, target));
-            return MakeNullableType(types, target);
-        }
-        if (!ot || !IsNullableType(ot)) {
-            // Non-nullable operand cast to a nullable target (e.g. a UNION-branch
-            // coercion `cast(i32, Nullable[i32])`): emit nullable_from_value. NullableQ
-            // gives the qumir Nullable (a raw planner one does not compile) but keeps a
-            // DECIMAL for ExpandDecimal, to which its i64 storage would be a BIGINT. The
-            // value is widened to the target base if needed. (Checked on the raw
-            // node->Type: FromQumirType strips the planner Nullable.)
-            if (ot && IsNullableType(node->Type)) {
-                TTypePtr base = UnwrapNullableType(node->Type);
-                TExprPtr val = node->Operand;
-                if (PlanTypeKey(UnwrapNullableType(ot)) != PlanTypeKey(base)) {
-                    // Base conversion targets the planner base type so ExpandDecimal can
-                    // still turn a float/int -> decimal cast into qdb_decimal_from_*.
-                    val = ConvertValue(types, val, from, base, base, node->Location);
-                }
-                e = NQumir::MakeIntrusive<TCastExpr>(node->Location, val, NullableQ(types, base));
-                return MakeNullableType(types, base);
-            }
-            // Without a rule the plain cast stays as written: its target may be a type
-            // only qumirdb.oz knows, like `DATE` for a date literal. A cast to VARCHAR
-            // is spelled with the StringView target so that a `cast` operator of
-            // qumirdb.oz (boolean -> VARCHAR) is a candidate.
-            if (auto converted = ot
-                ? ApplyCastRule(types, from, castTarget, node->Operand, node->Location)
-                : nullptr)
-            {
-                e = converted;
-            } else if (TMaybeType<TStringType>(castTarget)) {
-                e = NQumir::MakeIntrusive<TCastExpr>(node->Location, node->Operand,
-                    CastTargetQ(types, castTarget));
-            }
-            return ot ? target : nullptr;
-        }
-        TExprPtr operand = node->Operand;
-        // BuildNullStrict already re-wraps the result in Nullable[target], so the inner
-        // conversion targets the plain value type.
-        e = BuildNullStrict(types, {{operand, true}},
-            [from, castTarget, target, node, &types](std::vector<TExprPtr> a) -> TExprPtr {
-                return ConvertValue(types, a[0], from, castTarget, target, node->Location);
-            }, target, counter, node->Location);
-        return MakeNullableType(types, target);
-    }
-
-    if (auto cl = TMaybeNode<TCallExpr>(e)) {
-        auto node = cl.Cast();
-        std::string name;
-        if (auto id = TMaybeNode<TIdentExpr>(node->Callee())) {
-            name = id.Cast()->Name;
-        }
-        if (name == "qdb_string_view_sql_like" && node->Args().size() == 2) {
-            if (auto* literal = MutableStringLiteral(node->Args()[1])) {
-                if (auto fast = ClassifyLikePattern(literal->Value)) {
-                    literal->Value = std::move(fast->Literal);
-                    node->Callee() = NQumir::MakeIntrusive<TIdentExpr>(
-                        node->Location, fast->Func);
-                    name = fast->Func;
-                }
-            }
-        }
-        if (name == "coalesce") {
-            auto [expr, type] = ExpandCoalesce(types, context, *node, inputType, counter);
-            e = expr;
-            return type;
-        }
-        if (name == "qdb_in_list") {
-            auto [expr, type] = ExpandInList(types, context, *node, inputType, counter);
-            e = expr;
-            return type;
-        }
-        if (const char* runtimeName = ArenaStringFunction(name)) {
-            // E.g. `strcat(a, b)` -> the runtime call `qdb_string_concat(__arena__, a, b)`.
-            // __arena__ is a placeholder the codegen binds to the kernel's scratch
-            // arena. Null-strict: NULL if any operand is NULL (SQL `NULL || x = NULL`).
-            std::vector<std::pair<TExprPtr, bool>> ops;
-            for (auto& arg : node->Args()) {
-                auto t = Expand(types, context, arg, inputType, counter);
-                ops.emplace_back(arg, !t || IsNullableType(t));
-            }
-            TLocation loc = node->Location;
-            auto apply = [&types, loc, runtimeName](std::vector<TExprPtr> a) -> TExprPtr {
-                std::vector<TExprPtr> callArgs = { KernelParamIdent(types, "__arena__", loc) };
-                for (auto& x : a) callArgs.push_back(std::move(x));
-                return NQumir::MakeIntrusive<TCallExpr>(loc,
-                    NQumir::MakeIntrusive<TIdentExpr>(loc, runtimeName), std::move(callArgs));
-            };
-            TTypePtr R = types.Make<TStringType>();
-            bool anyNull = false;
-            for (const auto& [expr, nullable] : ops) anyNull = anyNull || nullable;
-            if (!anyNull) {
-                e = apply({node->Args().begin(), node->Args().end()});
-                return R;
-            }
-            e = BuildNullStrict(types, ops, apply, R, counter, loc);
-            return MakeNullableType(types, R);
-        }
-        std::vector<TTypePtr> argTypes;
-        for (auto& arg : node->Args()) {
-            argTypes.push_back(Expand(types, context, arg, inputType, counter));
-        }
-        if (name == "qdb_is_true" && node->Args().size() == 1) {
-            node->Args()[0] = TypeUntypedNull(
-                types, {node->Args()[0], argTypes[0]}, types.Make<TBoolType>()).first;
-        }
-        if (name == "qdb_is_null" || name == "qdb_is_true") {
-            // Non-null bool. The arguments are expanded already: typing them again with
-            // InferType would not see the temporaries the expansion introduced.
-            return types.Make<TBoolType>();
-        }
-        if (IsExcludedCall(name)) {
-            return InferType(types, context, e, inputType);
-        }
-        bool anyNull = false;
-        for (const auto& t : argTypes) {
-            anyNull = anyNull || !t || IsNullableType(t);
-        }
-        if (auto value = NumericPreservingUnaryCall(name, argTypes)) {
-            if (!anyNull) {
-                return value;
-            }
-            std::vector<std::pair<TExprPtr, bool>> operands;
-            for (size_t i = 0; i < node->Args().size(); ++i) {
-                operands.emplace_back(node->Args()[i], !argTypes[i] || IsNullableType(argTypes[i]));
-            }
-            e = BuildNullStrict(types, operands,
-                [node](std::vector<TExprPtr> a) {
-                    return NQumir::MakeIntrusive<TCallExpr>(
-                        node->Location, node->Callee(), std::move(a));
-                }, value, counter, node->Location);
-            return MakeNullableType(types, value);
-        }
-        TTypePtr ret = CallReturnType(types, context, *node, name, argTypes);
-        TTypePtr R = UnwrapNullableType(ret);
-        if (!anyNull) {
-            return ret;
-        }
-        std::vector<std::pair<TExprPtr, bool>> operands;
-        for (size_t i = 0; i < node->Args().size(); ++i) {
-            operands.emplace_back(node->Args()[i], !argTypes[i] || IsNullableType(argTypes[i]));
-        }
-        e = BuildNullStrict(types, operands,
-            [node](std::vector<TExprPtr> a) {
-                return NQumir::MakeIntrusive<TCallExpr>(node->Location, node->Callee(), std::move(a));
-            }, R, counter, node->Location);
-        return MakeNullableType(types, R);
-    }
-
-    if (TMaybeNode<TIdentExpr>(e) || TMaybeNode<TNumberExpr>(e) ||
-        TMaybeNode<TStringLiteralExpr>(e))
-    {
-        return InferType(types, context, e, inputType); // leaves - no rewrite
-    }
-
-    // Anything else (field access already produced by this pass, etc.): recurse into
-    // children to rewrite nested nullables, then type by rule.
-    for (auto& child : e->MutableChildren()) {
-        Expand(types, context, child, inputType, counter);
-    }
-    return InferType(types, context, e, inputType);
-}
-
-using TTypeEnv = std::unordered_map<std::string, TTypePtr>;
-
-TTypePtr LookupIdentType(const std::string& name, const TStructType& schema,
-    const TTypeEnv& env)
-{
-    if (auto it = env.find(name); it != env.end()) {
-        return it->second;
-    }
-    for (const auto& [fieldName, type] : schema.Fields) {
-        if (fieldName == name) {
-            return type;
-        }
-    }
-    return nullptr;
-}
-
 TExprPtr Int64(NQumir::NAst::TTypeFactory& types, TLocation loc, int64_t value) {
     auto n = NQumir::MakeIntrusive<TNumberExpr>(loc, value, types);
     n->Type = types.MakeInteger();
@@ -2934,694 +1816,13 @@ TExprPtr CastToI64(NQumir::NAst::TTypeFactory& types, TExprPtr expr, TLocation l
         types.MakeInteger());
 }
 
-TExprPtr DecimalScaleLiteral(NQumir::NAst::TTypeFactory& types, TLocation loc, int32_t scale) {
-    return Int64(types, loc, static_cast<int64_t>(scale));
-}
-
-// The expression as a DECIMAL of `target`: the cast-table row from its value type. The
-// target's precision picks the storage the value is converted to.
-TExprPtr DecimalValueAs(NQumir::NAst::TTypeFactory& types, TExprPtr expr, const TTypePtr& type, TDecimalSpec target, TLocation loc) {
-    if (auto converted = ApplyDecimalCastRule(types, ValueType(type), MakeDecimalType(types, target), expr, loc)) {
-        return converted;
-    }
-    throw NQumir::TError(
-        "cannot convert type '" + (type ? TypeDiagnosticName(type) : std::string("unknown")) +
-        "' to decimal");
-}
-
-// The spec both operands of a comparison take: the common scale and the wider integer
-// part, so the storage holds either side.
-TDecimalSpec DecimalComparisonSpec(const TExprPtr& le, const TTypePtr& lt,
-    const TExprPtr& re, const TTypePtr& rt)
-{
-    const TDecimalSpec l = DecimalOperandSpec(le, ValueType(lt));
-    const TDecimalSpec r = DecimalOperandSpec(re, ValueType(rt));
-    const int32_t scale = std::max(l.Scale, r.Scale);
-    const int32_t intDigits = std::max(l.Precision - l.Scale, r.Precision - r.Scale);
-    return {.Precision = std::min(MaxDecimalPrecision, intDigits + scale), .Scale = scale};
-}
-
 bool IsDecimal64(const TDecimalSpec& spec) {
     return DecimalStorageOf(spec) == EDecimalStorage::I64;
 }
 
-// A decimal operand widened to i128 at its own scale.
-TDecimalSpec Wide(const TDecimalSpec& spec) {
-    return {.Precision = MaxDecimalPrecision, .Scale = spec.Scale};
-}
-
-// The expression as the float `target`: a decimal is converted like CAST(... AS target),
-// anything else already is one or is converted by the caller's cast.
-TExprPtr DecimalValueAsFloat(NQumir::NAst::TTypeFactory& types, TExprPtr expr, const TTypePtr& type, const TTypePtr& target,
-    TLocation loc)
-{
-    if (auto converted = ApplyDecimalCastRule(types, ValueType(type), target, expr, loc)) {
-        return converted;
-    }
-    return expr;
-}
-
-TExprPtr DecimalValueAsDouble(NQumir::NAst::TTypeFactory& types, TExprPtr expr, const TTypePtr& type, TLocation loc) {
-    return DecimalValueAsFloat(types, std::move(expr), type, types.MakeFloat(), loc);
-}
-
-TTypePtr ExpandDecimalNode(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    TExprPtr& e,
-    const TStructType& inputType,
-    TTypeEnv& env);
-
-TTypePtr ExpandDecimalBlock(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    TBlockExpr& node,
-    const TStructType& inputType,
-    TTypeEnv& env)
-{
-    TTypePtr last = nullptr;
-    TTypeEnv local = env;
-    for (auto& stmt : node.Stmts) {
-        if (auto var = TMaybeNode<TVarStmt>(stmt)) {
-            TTypePtr initType = nullptr;
-            if (var.Cast()->Init()) {
-                initType = ExpandDecimalNode(types, context, var.Cast()->Init(), inputType, local);
-            }
-            TTypePtr varType = var.Cast()->Type ? FromQumirType(types, var.Cast()->Type) : initType;
-            if (varType) {
-                local[var.Cast()->Name] = varType;
-            }
-            last = varType;
-            continue;
-        }
-        if (auto assign = TMaybeNode<TAssignExpr>(stmt)) {
-            last = ExpandDecimalNode(types, context, assign.Cast()->Value, inputType, local);
-            if (last) {
-                local[assign.Cast()->Name] = last;
-            }
-            continue;
-        }
-        last = ExpandDecimalNode(types, context, stmt, inputType, local);
-    }
-    return last;
-}
-
-// A literal has at most 18 digits (DecimalLiteralOf), so its storage is a plain i64.
-TExprPtr DecimalConstant(NQumir::NAst::TTypeFactory& types, const TDecimalLiteral& lit, TLocation loc) {
-    return Int64(types, loc, lit.Unscaled);
-}
-
-TTypePtr ExpandDecimalNode(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    TExprPtr& e,
-    const TStructType& inputType,
-    TTypeEnv& env)
-{
-    if (!e || IsNullLiteral(e)) {
-        return nullptr;
-    }
-    // A rewrite replaces `e` and may still read the node through its TMaybeNode view, so
-    // the node stays owned here until the rewrite returns.
-    const TExprPtr owner = e;
-    if (TMaybeNode<TStringLiteralExpr>(e)) {
-        return types.Make<TStringType>();
-    }
-    if (auto num = TMaybeNode<TNumberExpr>(e)) {
-        return num.Cast()->Type ? num.Cast()->Type
-            : types.MakeInteger();
-    }
-    if (auto id = TMaybeNode<TIdentExpr>(e)) {
-        if (IsKernelParamIdent(*id.Cast())) {
-            return id.Cast()->Type;
-        }
-        return LookupIdentType(id.Cast()->Name, inputType, env);
-    }
-    if (auto fa = TMaybeNode<TFieldAccessExpr>(e)) {
-        auto node = fa.Cast();
-        TTypePtr objectType = ExpandDecimalNode(types, context, node->Object, inputType, env);
-        if (objectType && IsNullableType(objectType)) {
-            if (node->FieldName == "Value") {
-                return UnwrapNullableType(objectType);
-            }
-            if (node->FieldName == "Valid") {
-                return types.Make<TBoolType>();
-            }
-        }
-        auto structType = TMaybeType<TStructType>(UnwrapNamedValueType(objectType));
-        if (structType) {
-            for (const auto& [name, type] : structType.Cast()->Fields) {
-                if (name == node->FieldName) {
-                    return type;
-                }
-            }
-        }
-        return nullptr;
-    }
-    if (auto ifp = TMaybeNode<TIfExpr>(e)) {
-        auto node = ifp.Cast();
-        ExpandDecimalNode(types, context, node->Cond(), inputType, env);
-        TTypePtr thenT = ExpandDecimalNode(types, context, node->Then(), inputType, env);
-        TTypePtr elseT = node->Else() ? ExpandDecimalNode(types, context, node->Else(), inputType, env) : nullptr;
-        TTypePtr result = UnifyBranchTypes(types, context, thenT, elseT, node->Then(), node->Else());
-        if (auto decimal = DecimalSpecOfValueType(result)) {
-            node->Then() = DecimalValueAs(types, node->Then(), thenT, *decimal, node->Location);
-            if (node->Else()) {
-                node->Else() = DecimalValueAs(types, node->Else(), elseT, *decimal, node->Location);
-            }
-        } else if (result && IsFloat(result)) {
-            node->Then() = DecimalValueAsFloat(types, node->Then(), thenT, result, node->Location);
-            if (node->Else()) {
-                node->Else() = DecimalValueAsFloat(types, node->Else(), elseT, result, node->Location);
-            }
-        }
-        bool nullable = !thenT || !elseT || IsNullableType(thenT) || IsNullableType(elseT);
-        return result && nullable
-            ? MakeNullableType(types, result)
-            : result;
-    }
-    if (auto bp = TMaybeNode<TBinaryExpr>(e)) {
-        auto node = bp.Cast();
-        TTypePtr lt = ExpandDecimalNode(types, context, node->Left(), inputType, env);
-        TTypePtr rt = ExpandDecimalNode(types, context, node->Right(), inputType, env);
-        if (DecimalSpecOfValueType(ValueType(lt)) && IsFloat(UnwrapNamedValueType(ValueType(rt)))) {
-            if (auto lit = DecimalLiteralOf(node->Right())) {
-                node->Right() = DecimalConstant(types, *lit, node->Location);
-                rt = MakeDecimalType(types, lit->Spec);
-            }
-        } else if (DecimalSpecOfValueType(ValueType(rt)) && IsFloat(UnwrapNamedValueType(ValueType(lt)))) {
-            if (auto lit = DecimalLiteralOf(node->Left())) {
-                node->Left() = DecimalConstant(types, *lit, node->Location);
-                lt = MakeDecimalType(types, lit->Spec);
-            }
-        }
-        auto dl = DecimalSpecOfValueType(ValueType(lt));
-        auto dr = DecimalSpecOfValueType(ValueType(rt));
-        if (node->Operator != "%"_op &&
-            IsDecimalBesideFloat(dl, dr, ValueType(lt), ValueType(rt), node->Left(), node->Right())) {
-            // The comparison or arithmetic then runs on DOUBLEs, with the decimal converted
-            // like CAST(... AS DOUBLE). The converted operand keeps its nullability.
-            auto& decimalOperand = dl ? node->Left() : node->Right();
-            auto& decimalType = dl ? lt : rt;
-            decimalOperand = DecimalValueAsDouble(types, std::move(decimalOperand), decimalType, node->Location);
-            TTypePtr floatType = types.MakeFloat();
-            decimalType = IsNullableType(decimalType)
-                ? MakeNullableType(types, floatType)
-                : floatType;
-            dl = dr = std::nullopt;
-        }
-        if (node->Operator == "/"_op && dl && dr && IsDecimalQuotientDouble(*dl, *dr)) {
-            // Both operands convert like CAST(... AS DOUBLE); nullability is kept.
-            TTypePtr floatType = types.MakeFloat();
-            for (auto [operand, type] : {std::pair{&node->Left(), &lt}, std::pair{&node->Right(), &rt}}) {
-                *operand = DecimalValueAsDouble(types, std::move(*operand), *type, node->Location);
-                *type = IsNullableType(*type)
-                    ? MakeNullableType(types, floatType)
-                    : floatType;
-            }
-            dl = dr = std::nullopt;
-        }
-        if (!dl && !dr) {
-            return Propagate(types, {lt, rt},
-                BinaryValueType(types, node->Operator, node->Left(), node->Right(), lt, rt));
-        }
-        TTypePtr result = BinaryValueType(types, node->Operator, node->Left(), node->Right(), lt, rt);
-        if (IsComparison(node->Operator)) {
-            const TDecimalSpec spec = DecimalComparisonSpec(node->Left(), lt, node->Right(), rt);
-            node->Left() = DecimalValueAs(types, node->Left(), lt, spec, node->Location);
-            node->Right() = DecimalValueAs(types, node->Right(), rt, spec, node->Location);
-            return Propagate(types, {lt, rt}, result);
-        }
-        auto resultDecimal = DecimalSpecOfValueType(result);
-        if (!resultDecimal) {
-            return Propagate(types, {lt, rt}, result);
-        }
-        // Operands of + - % take the result's spec: it holds either of them, and an i64
-        // result computes with the i64 operators.
-        if (node->Operator == "+"_op || node->Operator == "-"_op || node->Operator == "%"_op) {
-            node->Left() = DecimalValueAs(types, node->Left(), lt, *resultDecimal, node->Location);
-            node->Right() = DecimalValueAs(types, node->Right(), rt, *resultDecimal, node->Location);
-            return Propagate(types, {lt, rt}, result);
-        }
-        // The unscaled product is at scale s1 + s2, the result's scale. An i64 result has at
-        // most 18 digits, so its i64 operands multiply without overflow; a wider one is
-        // computed in i128.
-        if (node->Operator == "*") {
-            const bool narrow = IsDecimal64(*resultDecimal);
-            if (dl && dr) {
-                node->Left() = DecimalValueAs(types, node->Left(), lt, narrow ? *dl : Wide(*dl), node->Location);
-                node->Right() = DecimalValueAs(types, node->Right(), rt, narrow ? *dr : Wide(*dr), node->Location);
-                if (!narrow) {
-                    e = Call("qdb_decimal_mul", {
-                        std::move(node->Left()),
-                        std::move(node->Right()),
-                    }, node->Location);
-                }
-                return Propagate(types, {lt, rt}, result);
-            }
-            auto& decimalOperand = dl ? node->Left() : node->Right();
-            auto& integerOperand = dl ? node->Right() : node->Left();
-            const TDecimalSpec decimal = dl ? *dl : *dr;
-            decimalOperand = DecimalValueAs(types, decimalOperand, dl ? lt : rt,
-                narrow ? decimal : Wide(decimal), node->Location);
-            integerOperand = CastToI64(types, integerOperand, node->Location);
-            if (!narrow) {
-                e = Call("qdb_decimal_mul_i64", {
-                    std::move(decimalOperand),
-                    std::move(integerOperand),
-                }, node->Location);
-            }
-            return Propagate(types, {lt, rt}, result);
-        }
-        if (node->Operator == "/") {
-            if (dl && dr) {
-                // The dividend is scaled up past both scales, which needs i128 whatever
-                // the operands are; an i64 result is narrowed back.
-                node->Left() = DecimalValueAs(types, node->Left(), lt, Wide(*dl), node->Location);
-                node->Right() = DecimalValueAs(types, node->Right(), rt, Wide(*dr), node->Location);
-                const int32_t dividendScaleDelta =
-                    resultDecimal->Scale + dr->Scale - dl->Scale;
-                if (dividendScaleDelta < 0) {
-                    throw NQumir::TError(
-                        "decimal / decimal produced negative dividend scale delta");
-                }
-                if (dividendScaleDelta > 0) {
-                    node->Left() = Call("qdb_decimal_scale_up", {
-                        std::move(node->Left()),
-                        DecimalScaleLiteral(types, node->Location, dividendScaleDelta),
-                    }, node->Location);
-                }
-                e = Call("qdb_decimal_div", {
-                    std::move(node->Left()),
-                    std::move(node->Right()),
-                }, node->Location);
-                if (IsDecimal64(*resultDecimal)) {
-                    e = Call("qdb_decimal64_narrow", {std::move(e)}, node->Location);
-                }
-                return Propagate(types, {lt, rt}, result);
-            }
-            if (dl && !dr) {
-                node->Left() = DecimalValueAs(types, node->Left(), lt, *dl, node->Location);
-                node->Right() = CastToI64(types, node->Right(), node->Location);
-                e = Call(IsDecimal64(*dl) ? "qdb_decimal64_div_i64" : "qdb_decimal_div_i64", {
-                    std::move(node->Left()),
-                    std::move(node->Right()),
-                }, node->Location);
-                return Propagate(types, {lt, rt}, result);
-            }
-        }
-        return Propagate(types, {lt, rt}, result);
-    }
-    if (auto up = TMaybeNode<TUnaryExpr>(e)) {
-        auto node = up.Cast();
-        TTypePtr ot = ExpandDecimalNode(types, context, node->Operand, inputType, env);
-        if (auto decimal = DecimalSpecOfValueType(ValueType(ot))) {
-            if (node->Operator == "-") {
-                node->Operand = DecimalValueAs(types, node->Operand, ot, *decimal, node->Location);
-                if (!IsDecimal64(*decimal)) {
-                    e = Call("qdb_decimal_neg", {std::move(node->Operand)}, node->Location);
-                }
-                return Propagate(types, {ot}, MakeDecimalType(types, *decimal));
-            }
-            ThrowDecimalUnsupported(node->Operator, "unary operator is not implemented");
-        }
-        return Propagate(types, {ot}, ResultTypeUnary(types, node->Operator, ot));
-    }
-    if (auto cp = TMaybeNode<TCastExpr>(e)) {
-        auto node = cp.Cast();
-        TTypePtr ot = ExpandDecimalNode(types, context, node->Operand, inputType, env);
-        TTypePtr target = FromQumirType(types, node->Type);
-        if (IsNullableType(target)) {
-            if (auto decimal = DecimalSpecOfValueType(UnwrapNullableType(target))) {
-                if (ot && !IsBinIntStorageType(ot)) {
-                    node->Operand = DecimalValueAs(types, node->Operand, ot, *decimal, node->Location);
-                }
-                node->Type = ToQumirType(types, target);
-                return target;
-            }
-        }
-        if (auto decimal = DecimalSpecOfValueType(target)) {
-            e = DecimalValueAs(types, node->Operand, ot, *decimal, node->Location);
-            return MakeDecimalType(types, *decimal);
-        }
-        // DECIMAL -> DOUBLE / INTEGER: the cast-table row from the operand's value type.
-        if (auto converted = ot
-            ? ApplyDecimalCastRule(types, ValueType(ot), ValueType(target), node->Operand, node->Location)
-            : nullptr)
-        {
-            e = converted;
-        }
-        return Propagate(types, {ot}, target);
-    }
-    if (auto cl = TMaybeNode<TCallExpr>(e)) {
-        auto node = cl.Cast();
-        std::vector<TTypePtr> argTypes;
-        argTypes.reserve(node->Args().size());
-        for (auto& arg : node->Args()) {
-            argTypes.push_back(ExpandDecimalNode(types, context, arg, inputType, env));
-        }
-        if (auto cid = TMaybeNode<TIdentExpr>(node->Callee())) {
-            if (cid.Cast()->Name == "qdb_is_null" || cid.Cast()->Name == "qdb_is_true") {
-                return types.Make<TBoolType>();
-            }
-            // ExpandInList passes a DECIMAL lhs to its table as the digits at the table's scale.
-            if (cid.Cast()->Name == "qdb_in_sorted_i64") {
-                return types.Make<TBoolType>();
-            }
-            if (cid.Cast()->Name == "coalesce") {
-                auto [value, allNullable] = CoalesceValueType(types, context, argTypes, node->Args());
-                return value && allNullable
-                    ? MakeNullableType(types, value)
-                    : value;
-            }
-            if (auto value = NumericPreservingUnaryCall(cid.Cast()->Name, argTypes)) {
-                if (auto decimal = DecimalSpecOfValueType(value)) {
-                    node->Args()[0] = DecimalValueAs(
-                        types, std::move(node->Args()[0]), argTypes[0], *decimal, node->Location);
-                    e = Call(cid.Cast()->Name, {std::move(node->Args()[0])}, node->Location);
-                }
-                return Propagate(types, {argTypes[0]}, value);
-            }
-            if (cid.Cast()->Name.rfind("qdb_decimal_", 0) == 0) {
-                if (cid.Cast()->Name == "qdb_decimal_lt" ||
-                    cid.Cast()->Name == "qdb_decimal_le" ||
-                    cid.Cast()->Name == "qdb_decimal_gt" ||
-                    cid.Cast()->Name == "qdb_decimal_ge" ||
-                    cid.Cast()->Name == "qdb_decimal_eq" ||
-                    cid.Cast()->Name == "qdb_decimal_ne")
-                {
-                    return types.Make<TBoolType>();
-                }
-                return BinIntStorageType(types);
-            }
-            // To kernels a decimal stored in i64 is a plain i64: a call this pass does not
-            // lower would take the unscaled digits for the number.
-            for (const auto& argType : argTypes) {
-                auto decimal = DecimalSpecOfValueType(ValueType(argType));
-                if (decimal && IsDecimal64(*decimal)) {
-                    throw NQumir::TError(node->Location,
-                        "function '" + cid.Cast()->Name + "' does not take DECIMAL arguments");
-                }
-            }
-        }
-        TTypePtr ret = InferType(types, context, e, inputType);
-        return ret;
-    }
-    if (auto blk = TMaybeNode<TBlockExpr>(e)) {
-        return ExpandDecimalBlock(types, context, *blk.Cast(), inputType, env);
-    }
-    if (auto var = TMaybeNode<TVarStmt>(e)) {
-        TTypePtr initType = nullptr;
-        if (var.Cast()->Init()) {
-            initType = ExpandDecimalNode(types, context, var.Cast()->Init(), inputType, env);
-        }
-        TTypePtr varType = var.Cast()->Type ? FromQumirType(types, var.Cast()->Type) : initType;
-        if (varType) {
-            env[var.Cast()->Name] = varType;
-        }
-        return varType;
-    }
-    if (auto assign = TMaybeNode<TAssignExpr>(e)) {
-        TTypePtr valueType = ExpandDecimalNode(types, context, assign.Cast()->Value, inputType, env);
-        if (valueType) {
-            env[assign.Cast()->Name] = valueType;
-        }
-        return valueType;
-    }
-    for (auto& child : e->MutableChildren()) {
-        ExpandDecimalNode(types, context, child, inputType, env);
-    }
-    return InferType(types, context, e, inputType);
-}
-
-std::pair<TExprPtr, TTypePtr> ExpandDecimal(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    const TExprPtr& expr,
-    const TStructType& inputType)
-{
-    TExprPtr e = CloneExpr(expr);
-    TTypeEnv env;
-    TTypePtr t = ExpandDecimalNode(types, context, e, inputType, env);
-    return {e, t ? t : InferType(types, context, e, inputType)};
-}
-
-// Structural check for a bare NULL (qdb_sql_null) anywhere in the tree.
-bool ContainsNull(const TExprPtr& e) {
-    if (IsNullLiteral(e)) {
-        return true;
-    }
-    for (const auto& child : e->Children()) {
-        if (ContainsNull(child)) return true;
-    }
-    return false;
-}
-
-// Constructs Expand always rewrites regardless of nullability - the fast path must not
-// skip Expand when one is present: coalesce -> if-chain, qdb_in_list -> typed
-// comparisons, strcat/upper/lower -> their arena calls, qdb_string_view_sql_like -> a
-// constant-pattern fast path, a cast to a nullable target -> nullable_from_value (the raw
-// planner Nullable won't compile), a cast the cast table rewrites or rejects (integer ->
-// VARCHAR, VARCHAR -> DATE), a cast to VARCHAR -> its StringView spelling, and a `%` or
-// decimal `/` by what may be zero -> a NULLIF guard. Float division keeps the fast path:
-// it has no such rewrite.
-bool ContainsMustExpandCall(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    const TExprPtr& e,
-    const TStructType& inputType)
-{
-    if (!e) return false;
-    if (auto call = TMaybeNode<TCallExpr>(e)) {
-        if (auto id = TMaybeNode<TIdentExpr>(call.Cast()->Callee())) {
-            const std::string& name = id.Cast()->Name;
-            if (name == "coalesce" || name == "qdb_in_list" || ArenaStringFunction(name) ||
-                name == "qdb_string_view_sql_like")
-            {
-                return true;
-            }
-        }
-    }
-    if (auto cast = TMaybeNode<TCastExpr>(e)) {
-        if (IsNullableType(cast.Cast()->Type)) return true;
-        if (TMaybeType<TStringType>(cast.Cast()->Type)) return true;
-        if (HasCastRule(ValueType(InferType(types, context, cast.Cast()->Operand, inputType)),
-                UnwrapNullableType(cast.Cast()->Type)))
-        {
-            return true;
-        }
-    }
-    // TIMESTAMP and INTERVAL arithmetic is a checked call that only Expand writes.
-    auto bin = TMaybeNode<TBinaryExpr>(e);
-    if (((bin && !IsComparison(bin.Cast()->Operator)) || TMaybeNode<TUnaryExpr>(e))
-        && std::ranges::any_of(e->Children(), [&](const TExprPtr& operand) {
-            return IsMicros(InferType(types, context, operand, inputType));
-        }))
-    {
-        return true;
-    }
-    if (bin) {
-        const TOperator op = bin.Cast()->Operator;
-        if ((op == "%" || op == "/") && MayBeZero(bin.Cast()->Right())) {
-            if (TTypePtr type = InferType(types, context, e, inputType);
-                type && IsNullOnZeroDivisor(op, ValueType(type)))
-            {
-                return true;
-            }
-        }
-    }
-    for (const auto& child : e->Children()) {
-        if (ContainsMustExpandCall(types, context, child, inputType)) return true;
-    }
-    return false;
-}
-
-bool ContainsDecimalTypeRef(const TExprPtr& e) {
-    if (!e) {
-        return false;
-    }
-    if (IsDecimalType(e->Type)) {
-        return true;
-    }
-    if (auto cast = TMaybeNode<TCastExpr>(e); cast && IsDecimalType(cast.Cast()->Type)) {
-        return true;
-    }
-    for (const auto& child : e->Children()) {
-        if (ContainsDecimalTypeRef(child)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// Whether the expression reads a REAL value: a REAL column, a cast to REAL, a REAL literal.
-bool InvolvesReal(NQumir::NAst::TTypeFactory& types, const TExprPtr& e, const TStructType& inputType) {
-    if (!e) {
-        return false;
-    }
-    if (auto id = TMaybeNode<TIdentExpr>(e)) {
-        for (const auto& [name, type] : inputType.Fields) {
-            if (name == id.Cast()->Name) {
-                return IsReal(UnwrapNamedValueType(ValueType(type)));
-            }
-        }
-        return false;
-    }
-    if (TMaybeNode<TCastExpr>(e) || TMaybeNode<TNumberExpr>(e)) {
-        if (IsReal(UnwrapNamedValueType(ValueType(FromQumirType(types, e->Type))))) {
-            return true;
-        }
-    }
-    for (const auto& child : e->Children()) {
-        if (InvolvesReal(types, child, inputType)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool ReadsColumn(const TExprPtr& e, const TStructType& inputType) {
-    if (auto id = TMaybeNode<TIdentExpr>(e)) {
-        for (const auto& [name, _] : inputType.Fields) {
-            if (name == id.Cast()->Name) {
-                return true;
-            }
-        }
-    }
-    for (const auto& child : e->Children()) {
-        if (child && ReadsColumn(child, inputType)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-TExprPtr CastTo(NQumir::NAst::TTypeFactory& types, TExprPtr e, TFloatType::EKind kind) {
-    auto loc = e->Location;
-    return NQumir::MakeIntrusive<TCastExpr>(loc, std::move(e), types.MakeFloat(kind));
-}
-
-// Qumir computes a float beside an integer or a float literal at the float's width; the
-// planner types REAL as PostgreSQL does. Writes the casts that make the kernel compute the
-// planner's types: a REAL operand beside another number is widened (BinaryValueType), and a
-// CASE branch, a COALESCE argument or an IN-list constant that REAL absorbs is narrowed.
-void CoerceRealOperands(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& context,
-    TExprPtr& e,
-    const TStructType& inputType)
-{
-    for (auto& child : e->MutableChildren()) {
-        if (child) {
-            CoerceRealOperands(types, context, child, inputType);
-        }
-    }
-    auto typeOf = [&](const TExprPtr& operand) {
-        return operand ? ValueType(InferType(types, context, operand, inputType)) : nullptr;
-    };
-    auto narrow = [&](TExprPtr& operand) {
-        const auto type = typeOf(operand);
-        if (type && !IsReal(UnwrapNamedValueType(type))) {
-            operand = CastTo(types, operand, TFloatType::F32);
-        }
-    };
-    if (auto bin = TMaybeNode<TBinaryExpr>(e); bin && !IsLogical(bin.Cast()->Operator)) {
-        auto node = bin.Cast();
-        const auto lt = typeOf(node->Left());
-        if (MixesReal(lt, typeOf(node->Right()))) {
-            auto& real = IsReal(UnwrapNamedValueType(lt)) ? node->Left() : node->Right();
-            real = CastTo(types, real, TFloatType::F64);
-        }
-        return;
-    }
-    if (auto ifp = TMaybeNode<TIfExpr>(e)) {
-        auto node = ifp.Cast();
-        const auto value = UnifyBranchTypes(types, context, typeOf(node->Then()), typeOf(node->Else()),
-            node->Then(), node->Else(), &inputType);
-        if (IsReal(UnwrapNamedValueType(ValueType(value)))) {
-            narrow(node->Then());
-            if (node->Else()) {
-                narrow(node->Else());
-            }
-        }
-        return;
-    }
-    auto call = TMaybeNode<TCallExpr>(e);
-    if (!call) {
-        return;
-    }
-    auto callee = TMaybeNode<TIdentExpr>(call.Cast()->Callee());
-    if (!callee) {
-        return;
-    }
-    auto args = call.Cast()->Args();
-    if (callee.Cast()->Name == "coalesce") {
-        std::vector<TTypePtr> argTypes;
-        for (const auto& arg : args) {
-            argTypes.push_back(typeOf(arg));
-        }
-        if (IsRealCommonType(types, context, argTypes, args, &inputType)) {
-            for (auto& arg : args) {
-                narrow(arg);
-            }
-        }
-        return;
-    }
-    if (callee.Cast()->Name != "qdb_in_list" || args.size() < 2) {
-        return;
-    }
-    // PostgreSQL compares a list of two or more constants in the common type of the list
-    // and its left operand; every other item is a separate `=`.
-    const auto lhs = typeOf(args[0]);
-    std::vector<TExprPtr*> constants;
-    std::vector<TTypePtr> argTypes{lhs};
-    std::vector<TExprPtr> exprs{args[0]};
-    for (size_t i = 1; i < args.size(); ++i) {
-        if (!ReadsColumn(args[i], inputType)) {
-            constants.push_back(&args[i]);
-            argTypes.push_back(typeOf(args[i]));
-            exprs.push_back(args[i]);
-        }
-    }
-    if (lhs && IsReal(UnwrapNamedValueType(lhs)) && constants.size() >= 2
-        && IsRealCommonType(types, context, argTypes, exprs, &inputType))
-    {
-        for (auto* item : constants) {
-            narrow(*item);
-        }
-    }
-    // The item of a mixed `=` is cast to DOUBLE, which widens a REAL left operand too.
-    for (size_t i = 1; i < args.size(); ++i) {
-        if (MixesReal(lhs, typeOf(args[i]))) {
-            args[i] = CastTo(types, args[i], TFloatType::F64);
-        }
-    }
-}
-
-bool SchemaHasDecimal(const TStructType& inputType) {
-    for (const auto& [_, type] : inputType.Fields) {
-        if (IsDecimalType(type)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool IsDictStringColumn(const TExprPtr& e, const TStructType& inputType) {
     auto id = TMaybeNode<TIdentExpr>(e);
-    if (!id) {
-        return false;
-    }
-    for (const auto& [name, type] : inputType.Fields) {
-        if (name == id.Cast()->Name) {
-            return IsDictStringType(type);
-        }
-    }
-    return false;
-}
-
-TExprPtr DictCall(const char* name, std::vector<TExprPtr> args, TLocation loc) {
-    return NQumir::MakeIntrusive<TCallExpr>(loc, Ident(name, loc), std::move(args));
+    return id && IsDictStringType(FieldType(&inputType, id.Cast()->Name));
 }
 
 // What an operand of a dictionary-entry predicate depends on.
@@ -3672,20 +1873,11 @@ EEntryTerm EntryTerm(const TExprPtr& e, const TStructType& inputType, std::strin
         const auto operand = EntryTerm(un.Cast()->Operand, inputType, column);
         return un.Cast()->Operator == "!" && operand == EEntryTerm::Entry ? operand : EEntryTerm::Invalid;
     }
-    auto call = TMaybeNode<TCallExpr>(e);
-    if (!call) {
+    const auto& name = CalleeName(e);
+    if (name != "qdb_string_view_sql_like" && name != "qdb_in_list" && !ArenaStringFunction(name)) {
         return EEntryTerm::Invalid;
     }
-    auto callee = TMaybeNode<TIdentExpr>(call.Cast()->Callee());
-    if (!callee) {
-        return EEntryTerm::Invalid;
-    }
-    const auto& name = callee.Cast()->Name;
-    const auto& args = call.Cast()->Args();
-    const bool like = name == "qdb_string_view_sql_like";
-    if (!like && name != "qdb_in_list" && !ArenaStringFunction(name)) {
-        return EEntryTerm::Invalid;
-    }
+    const auto args = TMaybeNode<TCallExpr>(e).Cast()->Args();
     auto result = args.empty() ? EEntryTerm::Invalid : EEntryTerm::Constant;
     for (size_t i = 0; i < args.size(); ++i) {
         const auto term = EntryTerm(args[i], inputType, column);
@@ -3700,14 +1892,12 @@ EEntryTerm EntryTerm(const TExprPtr& e, const TStructType& inputType, std::strin
 
 // The column of a boolean predicate over the entries of one DictString column, or none.
 std::optional<std::string> EntryPredicateColumn(const TExprPtr& e, const TStructType& inputType) {
-    bool boolean = false;
+    const auto& name = CalleeName(e);
+    bool boolean = name == "qdb_string_view_sql_like" || name == "qdb_in_list";
     if (auto bin = TMaybeNode<TBinaryExpr>(e)) {
         boolean = IsComparison(bin.Cast()->Operator) || IsLogical(bin.Cast()->Operator);
     } else if (auto un = TMaybeNode<TUnaryExpr>(e)) {
         boolean = un.Cast()->Operator == "!";
-    } else if (auto call = TMaybeNode<TCallExpr>(e)) {
-        auto callee = TMaybeNode<TIdentExpr>(call.Cast()->Callee());
-        boolean = callee && (callee.Cast()->Name == "qdb_string_view_sql_like" || callee.Cast()->Name == "qdb_in_list");
     }
     std::string column;
     if (!boolean || EntryTerm(e, inputType, column) != EEntryTerm::Entry) {
@@ -3736,210 +1926,58 @@ void RenameIdent(TExprPtr& e, const std::string& from, const std::string& to) {
     }
 }
 
-// Moves the predicate `e` over the entries of `column` into a new dictionary table; false
-// when its expansion over a non-NULL entry is not a plain truth value.
-bool HoistEntryPredicate(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& annotation,
-    TExprPtr& e,
-    const std::string& column,
-    std::vector<TDictTable>& tables)
-{
-    const auto index = std::to_string(tables.size());
-    TDictTable table{
-        .Name = "__dict_table_" + index + "__",
-        .Column = column,
-        .Entry = "__dict_entry_" + index + "__",
-    };
-    auto predicate = CloneExpr(e);
-    RenameIdent(predicate, column, table.Entry);
-    const auto* entryType = static_cast<const TStructType*>(
-        types.MakeStruct({{table.Entry, types.Make<TStringType>()}}));
-    auto [expanded, type] = ExpandKernelExpr(types, predicate, *entryType, annotation);
-    if (!type) {
-        return false;
+// `node` with `operands` as its last children: the node itself when it has them already, so
+// that an expression with nothing to rewrite stays the plan's own.
+TExprPtr WithOperands(const TExprPtr& node, const std::vector<TExprPtr>& operands) {
+    if (std::ranges::equal(node->Children().last(operands.size()), operands)) {
+        return node;
     }
-    const bool boolean = static_cast<bool>(TMaybeType<TBoolType>(type));
-    // The only integer predicate is LIKE, an i64 0 or 1: its byte reads back as that type.
-    if (!boolean && !MaybeIntegerType(type)) {
-        return false;
-    }
-    table.Predicate = std::move(expanded);
-    const auto loc = e->Location;
-    auto handle = Ident(table.Name, loc);
-    handle->Type = types.MakePointer(types.MakeInteger(TIntegerType::U8));
-    if (boolean) {
-        e = DictCall("qdb_dict_test", {Ident(column, loc), std::move(handle)}, loc);
-    } else {
-        e = NQumir::MakeIntrusive<TCastExpr>(
-            loc, DictCall("qdb_dict_byte", {Ident(column, loc), std::move(handle)}, loc), type);
-    }
-    tables.push_back(std::move(table));
-    return true;
+    auto copy = ShallowCloneNode(node);
+    std::ranges::copy(operands, copy->MutableChildren().last(operands.size()).begin());
+    return copy;
 }
 
-// Every operation reads a DictString column through the view of its entry, so the later
-// passes see VARCHAR; only equality of two such columns compares their codes first. With
-// `tables`, a predicate over the entries of one column becomes a lookup of its table.
-void ExpandDictString(
-    NQumir::NAst::TTypeFactory& types,
-    const TAnnotationContext& annotation,
-    TExprPtr& e,
-    const TStructType& inputType,
-    std::vector<TDictTable>* tables)
-{
-    if (tables) {
-        if (auto column = EntryPredicateColumn(e, inputType);
-            column && HoistEntryPredicate(types, annotation, e, *column, *tables))
-        {
-            return;
-        }
-    }
-    if (auto bin = TMaybeNode<TBinaryExpr>(e)) {
-        auto node = bin.Cast();
-        const TOperator op = node->Operator;
-        if ((op == "==" || op == "!=") && IsDictStringColumn(node->Left(), inputType)
-            && IsDictStringColumn(node->Right(), inputType))
-        {
-            const auto loc = e->Location;
-            auto eq = DictCall("qdb_dict_eq", {node->Left(), node->Right()}, loc);
-            e = op == "==" ? eq : Not(std::move(eq), loc);
-            return;
-        }
-    }
-    if (IsDictStringColumn(e, inputType)) {
-        const auto loc = e->Location;
-        e = DictCall("qdb_dict_view", {e}, loc);
-        return;
-    }
-    if (auto call = TMaybeNode<TCallExpr>(e)) {
-        for (auto& arg : call.Cast()->Args()) {
-            if (arg) {
-                ExpandDictString(types, annotation, arg, inputType, tables);
-            }
-        }
-        return;
-    }
-    for (auto& child : e->MutableChildren()) {
-        if (child) {
-            ExpandDictString(types, annotation, child, inputType, tables);
-        }
-    }
-}
-
-bool SchemaHasDictString(const TStructType& inputType) {
-    return std::ranges::any_of(inputType.Fields, [](const auto& field) {
-        return IsDictStringType(field.second);
-    });
-}
-} // namespace
-
-std::pair<TExprPtr, TTypePtr> ExpandNullable(
-    NQumir::NAst::TTypeFactory& types,
-    const TExprPtr& expr,
-    const TStructType& inputType,
-    const TAnnotationContext& annotation)
-{
-    // Fast path: with no nullable column and no bare NULL there is nothing to propagate,
-    // so leave the expression untouched (non-nullable path stays ordinary).
-    bool anyNullable = false;
-    for (const auto& [name, type] : inputType.Fields) {
-        if (IsNullableType(type)) { anyNullable = true; break; }
-    }
-    if (!anyNullable && !ContainsNull(expr) && !ContainsMustExpandCall(types, annotation, expr, inputType)) {
-        return {expr, InferType(types, annotation, expr, inputType)};
-    }
-    // Rewrite a clone - this runs at kernel build on the plan's shared expression, which
-    // must stay intact (a node may be lowered into more than one kernel).
-    TExprPtr e = CloneExpr(expr);
-    uint64_t counter = 0; // per-query temp-name counter (unique within this expansion)
-    TTypePtr t = Expand(types, annotation, e, inputType, counter);
-    return {e, t};
-}
-
-bool IsNullStrictCallArgument(const std::string& name, size_t index) {
-    if (IsExcludedCall(name)) {
-        return false;
-    }
-    return name != "qdb_in_list" || index == 0;
-}
-
-namespace {
-
-bool ReachesNodeTwice(const TExprPtr& expr, std::unordered_set<const TExpr*>& seen) {
-    // Only a node with more than one owner can be reached again.
-    if (expr->Count > 1 && !seen.insert(expr.Get()).second) {
-        return true;
-    }
-    for (const auto& child : expr->Children()) {
-        if (child && ReachesNodeTwice(child, seen)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// ExpandKernelExpr of a tree: the passes rewrite it in place.
-std::pair<TExprPtr, TTypePtr> ExpandTree(NQumir::NAst::TTypeFactory& types, const TExprPtr& expr,
-    const TStructType& inputType,
-    const TAnnotationContext& annotation,
-    std::vector<TDictTable>* tables)
-{
-    TExprPtr coerced = expr;
-    if (SchemaHasDictString(inputType)) {
-        coerced = CloneExpr(expr);
-        ExpandDictString(types, annotation, coerced, inputType, tables);
-    }
-    if (InvolvesReal(types, coerced, inputType)) {
-        coerced = coerced == expr ? CloneExpr(expr) : coerced;
-        CoerceRealOperands(types, annotation, coerced, inputType);
-    }
-    auto nullable = ExpandNullable(types, coerced, inputType, annotation);
-    auto expanded = !SchemaHasDecimal(inputType) && !ContainsDecimalTypeRef(nullable.first)
-        ? std::move(nullable)
-        : ExpandDecimal(types, annotation, nullable.first, inputType);
-    // The plan's own nodes keep their DATE types: a node may be lowered into more than one kernel.
-    if (expanded.first == expr && TTemporalEraser(types).Holds(expr)) {
-        expanded.first = CloneExpr(expr);
-    }
-    EraseTemporalTypes(types, expanded.first);
-    return expanded;
-}
-
-// ExpandKernelExpr of the expressions of one kernel. A node they share, like the operand
-// of BETWEEN, a simple CASE or NULLIF, is expanded once into a local that the construct
-// declares before the rest of it: the kernel evaluates it once and first, as PostgreSQL.
-class TSharedNodeExpander {
+// Rewrites the expressions of one kernel from the SQL type level into the one Qumir infers: a
+// Nullable operand is guarded by its `.Valid`, a DECIMAL is its storage integer and its scale an
+// argument of the calls, REAL beside another number is cast, a DATE is an integer. The SQL types
+// are read from TExprTypes, never inferred from the rewritten tree. The plan's nodes are not
+// changed: one without anything to rewrite is returned itself.
+//
+// A node the expressions share, like the operand of BETWEEN, a simple CASE or NULLIF, is
+// rewritten once into a local that the construct declares before the rest of it: the kernel
+// evaluates it once and first, as PostgreSQL.
+class TKernelExpander {
 public:
     using TExpanded = std::pair<TExprPtr, TTypePtr>;
 
-    TSharedNodeExpander(NQumir::NAst::TTypeFactory& types,
-        const TStructType& inputType,
+    TKernelExpander(NQumir::NAst::TTypeFactory& types,
+        const TStructType& schema,
         const TAnnotationContext& annotation,
         std::vector<TDictTable>* tables)
         : Types_(types)
-        , InputType_(inputType)
+        , Schema_(schema)
         , Annotation_(annotation)
+        , ExprTypes_(types, schema, Annotation_)
         , Tables_(tables)
-        , Fields_(inputType.Fields)
-    {}
+        , HasDictStrings_(std::ranges::any_of(schema.Fields, [](const auto& field) {
+            return IsDictStringType(field.second);
+        }))
+    {
+        // The plan is typed: its literals are checked, and no column is known as a NULL here.
+        Annotation_.IsNullColumn = [](const std::string&) {
+            return true;
+        };
+    }
 
     std::vector<TExpanded> Expand(const std::vector<TExprPtr>& exprs) {
-        std::unordered_set<const TExpr*> seen;
-        const bool shares = std::ranges::any_of(exprs, [&seen](const TExprPtr& expr) {
-            return ReachesNodeTwice(expr, seen);
-        });
-        // Without a shared node the passes copy what they rewrite.
-        auto roots = shares ? CloneExprs(exprs) : exprs;
-        if (shares) {
-            for (auto& root : roots) {
-                Extract(root);
-            }
+        for (const auto& expr : exprs) {
+            Visit(expr);
         }
-        const auto* input = Locals_.empty() ? &InputType_ : Types_.MakeStruct(std::vector(Fields_));
         std::vector<TExpanded> expanded;
-        for (const auto& root : roots) {
-            expanded.push_back(ExpandTree(Types_, root, *input, Annotation_, Tables_));
+        for (const auto& expr : exprs) {
+            Counter_ = 0;
+            auto value = Rewrite(expr);
+            expanded.emplace_back(std::move(value.Expr), value.Type);
         }
         if (Locals_.empty()) {
             return expanded;
@@ -3955,7 +1993,7 @@ public:
             expr = Combine(conjuncts, "&&"_op);
             type = Types_.Make<TBoolType>();
         }
-        // Outer locals first: the value of one holds the uses of the locals inside it. Extract
+        // Outer locals first: the value of one holds the uses of the locals inside it. Rewrite
         // numbers siblings in tree order, so of two interleaved locals the earlier wraps the later
         // and each value runs at its first use. An untyped NULL stays bare, the caller replaces it.
         for (size_t i = Locals_.size(); i-- > 0;) {
@@ -3976,54 +2014,694 @@ public:
     }
 
 private:
-    struct TLocal {
-        std::string Name;
+    // A rewritten expression and its planner type, null for an untyped NULL.
+    struct TValue {
+        TExprPtr Expr;
         TTypePtr Type;
-        TExprPtr Value;
     };
 
-    // Whether `node` reads the row; `dict` is set when it reads a DictString column.
-    bool ReadsRow(const TExprPtr& node, bool& dict) const {
-        if (auto maybeIdent = TMaybeNode<TIdentExpr>(node)) {
-            dict = dict || IsDictStringColumn(node, InputType_);
-            const auto& name = maybeIdent.Cast()->Name;
-            return std::ranges::any_of(Fields_, [&name](const auto& field) {
-                return field.first == name;
-            });
-        }
-        bool reads = false;
-        for (const auto& child : node->Children()) {
-            reads = (child && ReadsRow(child, dict)) || reads;
-        }
-        return reads;
-    }
+    // Whether an expression node reads the row, a DictString column of it, and whether the
+    // expressions share the node; then the name of its local.
+    struct TNode {
+        bool Row = false;
+        bool Dict = false;
+        bool Shared = false;
+        std::string Local;
+    };
 
-    // Inner nodes first: a shared node inside another is a column of the outer one. A node
-    // over a DictString column stays a copy per use: its predicate runs per dictionary entry.
-    void Extract(TExprPtr& node) {
-        auto* result = Extracted_.Result(node);
-        if (result && *result) {
-            node = DeepCloneExpr(*result);
-            return;
+    struct TLocal {
+        std::string Name;
+        TValue Value;
+    };
+
+    using TApply = std::function<TExprPtr(const std::vector<TValue>&)>;
+
+    const TNode& Visit(const TExprPtr& expr) {
+        const auto [found, inserted] = Nodes_.try_emplace(expr.Get());
+        TNode& node = found->second;
+        node.Shared = !inserted;
+        if (node.Shared) {
+            return node;
         }
-        for (auto& child : node->MutableChildren()) {
+        if (auto ident = TMaybeNode<TIdentExpr>(expr)) {
+            node.Row = FieldType(&Schema_, ident.Cast()->Name) != nullptr;
+            node.Dict = IsDictStringColumn(expr, Schema_);
+        }
+        for (const auto& child : expr->Children()) {
             if (child) {
-                Extract(child);
+                const TNode& read = Visit(child);
+                node.Row = node.Row || read.Row;
+                node.Dict = node.Dict || read.Dict;
             }
         }
-        bool dict = false;
-        if (result && !TMaybeNode<TIdentExpr>(node) && ReadsRow(node, dict) && !dict) {
-            auto [value, type] = TypeUntypedNull(Types_,
-                ExpandTree(Types_, node, *Types_.MakeStruct(std::vector(Fields_)), Annotation_, Tables_),
-                UntypedNullValueType(Types_));
-            const auto name = InternalName("shared" + std::to_string(Locals_.size()));
-            Fields_.emplace_back(name, type);
-            Locals_.push_back({name, type, value});
-            node = Ident(name, node->Location);
+        return node;
+    }
+
+    // Inner nodes first: a shared node inside another is a local of its own. A node over a
+    // DictString column is rewritten per use: its predicate runs per dictionary entry.
+    TValue Rewrite(const TExprPtr& expr) {
+        TNode& node = Nodes_.at(expr.Get());
+        if (!node.Shared) {
+            return RewriteNode(expr);
         }
-        if (result) {
-            *result = node;
+        const TTypePtr type = ExprTypes_.Of(expr);
+        if (!type || !node.Row || node.Dict || TMaybeNode<TIdentExpr>(expr)) {
+            auto value = RewriteNode(expr);
+            return {CloneExpr(value.Expr), value.Type};
         }
+        if (node.Local.empty()) {
+            const uint64_t counter = std::exchange(Counter_, 0);
+            auto value = RewriteNode(expr);
+            Counter_ = counter;
+            node.Local = InternalName("shared" + std::to_string(Locals_.size()));
+            Locals_.push_back({node.Local, std::move(value)});
+        }
+        return {Ident(node.Local, expr->Location), type};
+    }
+
+    TValue RewriteNode(const TExprPtr& expr) {
+        if (IsNullLiteral(expr)) {
+            return {expr, nullptr};
+        }
+        if (HasDictStrings_) {
+            if (auto value = RewriteDictString(expr)) {
+                return *value;
+            }
+        }
+        if (auto unary = TMaybeNode<TUnaryExpr>(expr)) {
+            return RewriteUnary(expr, *unary.Cast());
+        }
+        if (auto binary = TMaybeNode<TBinaryExpr>(expr)) {
+            return RewriteBinary(expr, *binary.Cast());
+        }
+        if (auto cast = TMaybeNode<TCastExpr>(expr)) {
+            return RewriteCast(expr, *cast.Cast());
+        }
+        if (auto call = TMaybeNode<TCallExpr>(expr)) {
+            return RewriteCall(expr, *call.Cast());
+        }
+        if (auto branch = TMaybeNode<TIfExpr>(expr)) {
+            return RewriteIf(expr, *branch.Cast());
+        }
+        return {TMaybeNode<TNumberExpr>(expr) ? Stored(expr) : expr, ExprTypes_.Of(expr)};
+    }
+
+    // A literal or a cast with its type as kernels store it.
+    TExprPtr Stored(const TExprPtr& expr) {
+        const TTypePtr type = ToQumirType(Types_, expr->Type);
+        if (type == expr->Type) {
+            return expr;
+        }
+        auto copy = ShallowCloneNode(expr);
+        copy->Type = type;
+        return copy;
+    }
+
+    // Binds `value` to a temporary declared in `stmts` and returns a reference to it: an operand
+    // is read several times, and a copy of it per read would grow the tree as 2^depth.
+    TExprPtr Bind(const TExprPtr& value, std::vector<TExprPtr>& stmts, TLocation loc) {
+        const std::string name = InternalName("nx" + std::to_string(Counter_++));
+        auto var = NQumir::MakeIntrusive<TVarStmt>(loc, name, nullptr);
+        var->Init() = value;
+        stmts.push_back(var);
+        return Ident(name, loc);
+    }
+
+    // What the bound operand `ref` of `type` holds when it is valid.
+    static TValue Held(const TExprPtr& ref, const TTypePtr& type, TLocation loc) {
+        return {IsNullableType(type) ? FieldOf(ref, "Value", loc) : ref, ValueType(type)};
+    }
+
+    TValue Null(const TTypePtr& value, TLocation loc) {
+        auto [expr, type] = TypedNull(Types_, value, loc);
+        return {expr, type};
+    }
+
+    // `apply` to the plain values of `operands`, a value of `type`. With operands that may be
+    // NULL it is guarded: `if (all of them are valid) cast(apply, Nullable) else NULL`.
+    TValue Strict(std::vector<TValue> operands, const TTypePtr& type, TLocation loc, const TApply& apply) {
+        std::vector<TExprPtr> stmts;
+        TExprPtr guard;
+        for (auto& operand : operands) {
+            if (MayBeNull(operand.Type)) {
+                const auto ref = Bind(operand.Expr, stmts, loc);
+                auto valid = FieldOf(ref, "Valid", loc);
+                guard = guard ? Bin("&&", guard, valid, loc) : valid;
+                operand = {FieldOf(ref, "Value", loc), ValueType(operand.Type)};
+            }
+        }
+        const auto value = apply(operands);
+        if (!guard) {
+            return {value, type};
+        }
+        const auto null = Null(type, loc);
+        stmts.push_back(NQumir::MakeIntrusive<TIfExpr>(loc, guard,
+            NQumir::MakeIntrusive<TCastExpr>(loc, value, null.Expr->Type), null.Expr));
+        return {NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts)), null.Type};
+    }
+
+    // A plain value converted to `type`: by a row of the cast table, else by a Qumir `cast`.
+    TExprPtr Convert(const TValue& value, const TTypePtr& type, TLocation loc) {
+        auto converted = ApplyCastRule(Types_, value.Type, type, value.Expr, loc);
+        return converted
+            ? converted
+            : NQumir::MakeIntrusive<TCastExpr>(loc, value.Expr, ToQumirType(Types_, type));
+    }
+
+    TValue CastTo(const TValue& value, const TTypePtr& type, TLocation loc) {
+        return Strict({value}, type, loc, [&](const std::vector<TValue>& operands) {
+            return Convert(operands[0], type, loc);
+        });
+    }
+
+    // The value as the Nullable `type`, the type of all branches of an `if`.
+    TExprPtr AsNullable(const TValue& value, const TTypePtr& type, TLocation loc) {
+        const TTypePtr base = UnwrapNullableType(type);
+        if (value.Type && IsNullableType(value.Type)) {
+            return value.Type == type ? value.Expr : CastTo(value, base, loc).Expr;
+        }
+        const auto plain = !value.Type || value.Type == base ? value.Expr : Convert(value, base, loc);
+        return NQumir::MakeIntrusive<TCastExpr>(loc, plain, ToQumirType(Types_, type));
+    }
+
+    // A value that meets others in the type `common` (CASE, COALESCE, the constants of an IN
+    // list): a REAL one is computed as REAL.
+    TValue RewriteAbsorbed(const TExprPtr& expr, const TTypePtr& common) {
+        const auto value = Rewrite(expr);
+        return IsReal(ValueType(common)) && value.Type && !IsReal(ValueType(value.Type))
+            ? CastTo(value, ValueType(common), expr->Location)
+            : value;
+    }
+
+    TValue RewriteUnary(const TExprPtr& expr, const TUnaryExpr& node) {
+        const TLocation loc = node.Location;
+        const TOperator op = node.Operator;
+        const auto operand = Rewrite(node.Operand);
+        const TTypePtr type = ExprTypes_.Of(expr);
+        if (!type) {
+            return {MakeNull(loc), nullptr};
+        }
+        if (!operand.Type) {
+            return Null(ValueType(type), loc); // NOT NULL is NULL[bool]
+        }
+        return Strict({operand}, ValueType(type), loc, [&](const std::vector<TValue>& operands) {
+            const auto& [value, valueType] = operands[0];
+            if (auto negated = NegatedInterval(Types_, op, valueType, value, loc)) {
+                return negated;
+            }
+            if (auto decimal = DecimalSpecOfValueType(valueType)) {
+                if (op != "-"_op) {
+                    ThrowDecimalUnsupported(op, "unary operator is not implemented");
+                }
+                if (!IsDecimal64(*decimal)) {
+                    return Call("qdb_decimal_neg", {value}, loc);
+                }
+            }
+            return WithOperands(expr, {value});
+        });
+    }
+
+    TValue RewriteBinary(const TExprPtr& expr, const TBinaryExpr& node) {
+        const TLocation loc = node.Location;
+        const TOperator op = node.Operator;
+        // Qumir would compute REAL beside another number as REAL.
+        const bool mixed = !IsLogical(op)
+            && MixesReal(ValueType(ExprTypes_.Of(node.Left())), ValueType(ExprTypes_.Of(node.Right())));
+        const auto rewrite = [&](const TExprPtr& operand) {
+            const auto value = Rewrite(operand);
+            return mixed && IsReal(ValueType(value.Type))
+                ? CastTo(value, Types_.MakeFloat(), operand->Location)
+                : value;
+        };
+        const auto left = rewrite(node.Left());
+        auto right = rewrite(node.Right());
+        const TTypePtr type = ExprTypes_.Of(expr);
+        if (IsLogical(op)) {
+            return IsNullableType(type)
+                ? ThreeValued(op, left, right, loc)
+                : TValue{WithOperands(expr, {left.Expr, right.Expr}), type};
+        }
+        if (!type) {
+            return {MakeNull(loc), nullptr}; // `NULL + NULL`
+        }
+        const TTypePtr value = ValueType(type);
+        const bool zeroDivisor = IsNullOnZeroDivisor(op, value) && MayBeZero(node.Right());
+        if (!left.Type || !right.Type || (zeroDivisor && TMaybeNode<TNumberExpr>(node.Right()))) {
+            return Null(value, loc);
+        }
+        if (zeroDivisor) {
+            right = NullIfZero(right, loc);
+        }
+        return Strict({left, right}, value, loc, [&](const std::vector<TValue>& operands) {
+            return Operation(expr, operands[0], operands[1], value);
+        });
+    }
+
+    // SQL 3VL of AND and OR: evaluates both operands; a valid dominating value (FALSE for AND,
+    // TRUE for OR) wins over NULL.
+    TValue ThreeValued(TOperator op, TValue left, TValue right, TLocation loc) {
+        const bool conjunction = op == "&&"_op;
+        std::vector<TExprPtr> stmts;
+        for (auto* operand : {&left, &right}) {
+            if (IsNullableType(operand->Type)) {
+                operand->Expr = Bind(operand->Expr, stmts, loc);
+            }
+        }
+        const auto null = Null(Types_.Make<TBoolType>(), loc);
+        const auto constant = [&](bool value) {
+            return NQumir::MakeIntrusive<TCastExpr>(loc, BoolLit(Types_, value, loc), null.Expr->Type);
+        };
+        const auto valid = [&](const TValue& operand) {
+            return IsNullableType(operand.Type)
+                ? FieldOf(operand.Expr, "Valid", loc)
+                : BoolLit(Types_, operand.Type != nullptr, loc);
+        };
+        const auto dominates = [&](const TValue& operand) {
+            auto value = operand.Type ? Held(operand.Expr, operand.Type, loc).Expr : BoolLit(Types_, false, loc);
+            return Bin("&&", valid(operand), conjunction ? Not(value, loc) : value, loc);
+        };
+        const auto otherwise = NQumir::MakeIntrusive<TIfExpr>(
+            loc, Bin("&&", valid(left), valid(right), loc), constant(conjunction), null.Expr);
+        stmts.push_back(NQumir::MakeIntrusive<TIfExpr>(
+            loc, Bin("||", dominates(left), dominates(right), loc), constant(!conjunction), otherwise));
+        return {NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts)), null.Type};
+    }
+
+    // NULLIF(divisor, 0): a zero divisor becomes one more NULL operand of the division, so the
+    // null-strict guard skips computing it.
+    TValue NullIfZero(const TValue& divisor, TLocation loc) {
+        std::vector<TExprPtr> stmts;
+        const auto ref = Bind(divisor.Expr, stmts, loc);
+        const auto value = Held(ref, divisor.Type, loc);
+        const TValue zero{Int64(Types_, loc, 0), Types_.MakeInteger()};
+        auto nonZero = Operation(Bin("!=", value.Expr, zero.Expr, loc), value, zero, Types_.Make<TBoolType>());
+        if (IsNullableType(divisor.Type)) {
+            nonZero = Bin("&&", FieldOf(ref, "Valid", loc), nonZero, loc);
+        }
+        const auto null = Null(value.Type, loc);
+        const auto kept = AsNullable({CloneExpr(ref), divisor.Type}, null.Type, loc);
+        stmts.push_back(NQumir::MakeIntrusive<TIfExpr>(loc, nonZero, kept, null.Expr));
+        return {NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts)), null.Type};
+    }
+
+    // The binary operation `expr` on plain operands. A literal is recognized in `expr`.
+    TExprPtr Operation(const TExprPtr& expr, const TValue& left, const TValue& right, const TTypePtr& type) {
+        const auto& node = *TMaybeNode<TBinaryExpr>(expr).Cast();
+        if (!IsComparison(node.Operator)) {
+            if (auto call = MicrosArithmetic(
+                Types_, node.Operator, left.Type, right.Type, left.Expr, right.Expr, node.Location))
+            {
+                return call;
+            }
+        }
+        return IsDecimalType(left.Type) || IsDecimalType(right.Type)
+            ? DecimalOperation(expr, left, right, type)
+            : WithOperands(expr, {left.Expr, right.Expr});
+    }
+
+    // An operation with a DECIMAL operand.
+    TExprPtr DecimalOperation(const TExprPtr& expr, TValue left, TValue right, const TTypePtr& type) {
+        const auto& node = *TMaybeNode<TBinaryExpr>(expr).Cast();
+        const TLocation loc = node.Location;
+        const TOperator op = node.Operator;
+        for (auto [side, written] : {std::pair{&left, &node.Left()}, std::pair{&right, &node.Right()}}) {
+            if (auto literal = IsFloat(side->Type) ? DecimalLiteralOf(*written) : std::nullopt) {
+                // At most 18 digits, so its storage is a plain i64.
+                *side = {Int64(Types_, loc, literal->Unscaled), MakeDecimalType(Types_, literal->Spec)};
+            }
+        }
+        const auto dl = DecimalSpecOfValueType(left.Type);
+        const auto dr = DecimalSpecOfValueType(right.Type);
+        const auto as = [&](const TValue& value, const TTypePtr& to) {
+            return Convert(value, to, loc);
+        };
+        const auto asWide = [&](const TValue& value, const TDecimalSpec& spec) {
+            const TDecimalSpec wide{.Precision = MaxDecimalPrecision, .Scale = spec.Scale};
+            return Convert(value, MakeDecimalType(Types_, wide), loc);
+        };
+        const bool approximate = IsComparison(op)
+            ? IsDecimalBesideFloat(dl, dr, left.Type, right.Type, node.Left(), node.Right())
+            : IsFloat(type);
+        if (approximate) {
+            const TTypePtr f64 = Types_.MakeFloat();
+            return WithOperands(expr, {dl ? as(left, f64) : left.Expr, dr ? as(right, f64) : right.Expr});
+        }
+        // Both operands of a comparison take the spec that holds either of them, those of
+        // + - % the result's: an i64 result computes with the i64 operators.
+        if (IsComparison(op) || op == "+"_op || op == "-"_op || op == "%"_op) {
+            const TTypePtr common = IsComparison(op)
+                ? MakeDecimalType(Types_, CommonDecimalSpec(
+                    DecimalOperandSpec(node.Left(), left.Type), DecimalOperandSpec(node.Right(), right.Type)))
+                : type;
+            return WithOperands(expr, {as(left, common), as(right, common)});
+        }
+        const TDecimalSpec result = *DecimalSpecOfValueType(type);
+        if (op == "*"_op) {
+            // The unscaled product is at scale s1 + s2, the result's scale. An i64 result has at
+            // most 18 digits, so its i64 operands multiply without overflow; a wider one is
+            // computed in i128.
+            const bool narrow = IsDecimal64(result);
+            const auto factor = [&](const TValue& value, const std::optional<TDecimalSpec>& spec) {
+                return !spec ? CastToI64(Types_, value.Expr, loc) : narrow ? value.Expr : asWide(value, *spec);
+            };
+            const auto l = factor(left, dl);
+            const auto r = factor(right, dr);
+            if (narrow) {
+                return WithOperands(expr, {l, r});
+            }
+            return dl && dr ? Call("qdb_decimal_mul", {l, r}, loc)
+                : dl ? Call("qdb_decimal_mul_i64", {l, r}, loc)
+                : Call("qdb_decimal_mul_i64", {r, l}, loc);
+        }
+        // `/` by an integer keeps the scale of the dividend.
+        if (!dr) {
+            return Call(IsDecimal64(*dl) ? "qdb_decimal64_div_i64" : "qdb_decimal_div_i64",
+                {left.Expr, CastToI64(Types_, right.Expr, loc)}, loc);
+        }
+        // The dividend is scaled up past both scales, which needs i128 whatever the operands
+        // are; an i64 result is narrowed back.
+        auto dividend = asWide(left, *dl);
+        if (const int32_t delta = result.Scale + dr->Scale - dl->Scale; delta > 0) {
+            dividend = Call("qdb_decimal_scale_up", {dividend, Int64(Types_, loc, delta)}, loc);
+        }
+        auto quotient = Call("qdb_decimal_div", {dividend, asWide(right, *dr)}, loc);
+        return IsDecimal64(result) ? Call("qdb_decimal64_narrow", {quotient}, loc) : quotient;
+    }
+
+    TValue RewriteCast(const TExprPtr& expr, const TCastExpr& node) {
+        const TLocation loc = node.Location;
+        const auto operand = Rewrite(node.Operand);
+        const TTypePtr type = ExprTypes_.Of(expr);
+        const TTypePtr target = ValueType(type);
+        if (!operand.Type) {
+            return Null(target, loc); // CAST(NULL AS T) is the NULL of T
+        }
+        if (IsNullableType(operand.Type)) {
+            return CastTo(operand, target, loc);
+        }
+        if (IsNullableType(type)) {
+            return {AsNullable(operand, type, loc), type};
+        }
+        // Without a rule the cast stays as written: its target may be a type only qumirdb.oz
+        // knows, like `DATE`.
+        auto converted = ApplyCastRule(Types_, operand.Type, target, operand.Expr, loc);
+        return {converted ? converted : Stored(WithOperands(expr, {operand.Expr})), type};
+    }
+
+    TValue RewriteIf(const TExprPtr& expr, const TIfExpr& node) {
+        const TLocation loc = node.Location;
+        const TTypePtr type = ExprTypes_.Of(expr);
+        const auto cond = Rewrite(node.Cond()).Expr;
+        const auto branch = [&](const TExprPtr& written) {
+            return written ? RewriteAbsorbed(written, type) : TValue{MakeNull(loc), nullptr};
+        };
+        TValue branches[] = {branch(node.Then()), branch(node.Else())};
+        for (auto& [value, valueType] : branches) {
+            if (type && IsNullableType(type)) {
+                value = AsNullable({value, valueType}, type, loc);
+            } else if (type && (IsDecimalType(type) || IsDecimalType(valueType))) {
+                // Qumir itself meets any other two branches.
+                value = Convert({value, valueType}, type, loc);
+            }
+        }
+        const auto& [thenValue, elseValue] = branches;
+        const bool same = cond == node.Cond() && thenValue.Expr == node.Then() && elseValue.Expr == node.Else();
+        return {same ? expr : NQumir::MakeIntrusive<TIfExpr>(loc, cond, thenValue.Expr, elseValue.Expr), type};
+    }
+
+    TValue RewriteCall(const TExprPtr& expr, const TCallExpr& node) {
+        const TLocation loc = node.Location;
+        const std::string& name = CalleeName(expr);
+        if (name == "coalesce") {
+            return RewriteCoalesce(expr, node);
+        }
+        if (name == "qdb_in_list") {
+            return RewriteInList(node);
+        }
+        std::vector<TValue> args;
+        for (const auto& arg : node.Args()) {
+            args.push_back(Rewrite(arg));
+        }
+        const TTypePtr type = ExprTypes_.Of(expr);
+        if (name == "qdb_is_null" || name == "qdb_is_true") {
+            if (name == "qdb_is_true" && args.size() == 1 && !args[0].Type) {
+                args[0] = Null(Types_.Make<TBoolType>(), args[0].Expr->Location);
+            }
+            return {WithOperands(expr, Exprs(args)), type};
+        }
+        return Strict(std::move(args), ValueType(type), loc, [&](const std::vector<TValue>& operands) {
+            return PlainCall(expr, node, operands);
+        });
+    }
+
+    static std::vector<TExprPtr> Exprs(const std::vector<TValue>& values) {
+        std::vector<TExprPtr> exprs;
+        for (const auto& value : values) {
+            exprs.push_back(value.Expr);
+        }
+        return exprs;
+    }
+
+    TExprPtr PlainCall(const TExprPtr& expr, const TCallExpr& node, const std::vector<TValue>& operands) {
+        const TLocation loc = node.Location;
+        const std::string& name = CalleeName(expr);
+        const char* arenaFunction = ArenaStringFunction(name);
+        auto args = Exprs(operands);
+        // To kernels a decimal stored in i64 is a plain i64: a function that is not written for
+        // decimals would take the unscaled digits for the number.
+        if (name != "abs" && std::ranges::any_of(operands, [](const TValue& operand) {
+            auto decimal = DecimalSpecOfValueType(operand.Type);
+            return decimal && IsDecimal64(*decimal);
+        })) {
+            throw NQumir::TError(loc,
+                "function '" + (arenaFunction ? arenaFunction : name) + "' does not take DECIMAL arguments");
+        }
+        if (arenaFunction) {
+            // __arena__ is a placeholder the codegen binds to the kernel's scratch arena.
+            args.insert(args.begin(), KernelParamIdent(Types_, "__arena__", loc));
+            return Call(arenaFunction, std::move(args), loc);
+        }
+        const auto* pattern = name == "qdb_string_view_sql_like" ? StringConstant(Types_, node.Args().back()) : nullptr;
+        if (auto fast = pattern ? ClassifyLikePattern(pattern->Value) : std::nullopt) {
+            const TExprPtr literal = NQumir::MakeIntrusive<TStringLiteralExpr>(loc, std::move(fast->Literal), Types_);
+            args.back() = NQumir::MakeIntrusive<TCastExpr>(loc, literal, ToQumirType(Types_, literal->Type));
+            return Call(fast->Func, std::move(args), loc);
+        }
+        return WithOperands(expr, args);
+    }
+
+    // COALESCE(a, b, ...) -> an `if`-chain: return the first arg with `.Valid`; once a
+    // non-nullable arg is reached it is returned directly (result becomes non-nullable).
+    // Bare-NULL args are dropped. Args are bound to temps (referenced for both `.Valid` and value).
+    TValue RewriteCoalesce(const TExprPtr& expr, const TCallExpr& node) {
+        const TLocation loc = node.Location;
+        const TTypePtr type = ExprTypes_.Of(expr);
+        std::vector<TValue> args;
+        for (const auto& arg : node.Args()) {
+            if (auto value = RewriteAbsorbed(arg, type); value.Type) {
+                args.push_back(std::move(value));
+            }
+        }
+        if (args.empty()) {
+            return {MakeNull(loc), nullptr};
+        }
+        // Terminator = first non-nullable arg (guaranteed value), else the last arg.
+        size_t last = 0;
+        while (last + 1 < args.size() && IsNullableType(args[last].Type)) {
+            ++last;
+        }
+        // One `if` per argument is nested, argument i sits i levels down; the parser
+        // sees only the flat list. Every argument is shallower than the limit already.
+        for (size_t i = 0; i <= last; ++i) {
+            if (i + TreeDepth(args[i].Expr) > Annotation_.MaxNesting) {
+                throw NQumir::TError(loc, NestingTooDeepMessage(Annotation_.MaxNesting));
+            }
+        }
+        // The value contributed by a (temp-bound) arg when it is the chosen one.
+        const auto pick = [&](const TExprPtr& ref, const TTypePtr& argType) {
+            if (IsNullableType(type)) {
+                return AsNullable({ref, argType}, type, loc);
+            }
+            const auto value = Held(ref, argType, loc);
+            return value.Type == type ? value.Expr : Convert(value, type, loc);
+        };
+        std::vector<TExprPtr> stmts;
+        auto result = pick(args[last].Expr, args[last].Type);
+        for (size_t i = last; i-- > 0;) {
+            const auto ref = Bind(args[i].Expr, stmts, loc);
+            auto valid = FieldOf(ref, "Valid", loc);
+            result = NQumir::MakeIntrusive<TIfExpr>(loc, valid, pick(ref, args[i].Type), result);
+        }
+        if (!stmts.empty()) {
+            stmts.push_back(result);
+            result = NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts));
+        } else if (TMaybeNode<TNumberExpr>(result)) {
+            // A bare literal would adopt the integer type of its neighbour in Qumir.
+            result = NQumir::MakeIntrusive<TCastExpr>(loc, result, ToQumirType(Types_, type));
+        }
+        return {result, type};
+    }
+
+    // qdb_in_list(lhs, item...): hoist lhs validity once, compare its plain value to every item,
+    // and only retain per-item 3VL when an item itself can be NULL.
+    TValue RewriteInList(const TCallExpr& node) {
+        const TLocation loc = node.Location;
+        const TTypePtr boolean = Types_.Make<TBoolType>();
+        const auto args = node.Args();
+        if (args.size() < 2) {
+            throw NQumir::TError("qdb_in_list expects an lhs and at least one item");
+        }
+        const auto lhs = Rewrite(args[0]);
+        if (!lhs.Type) {
+            return Null(boolean, loc);
+        }
+        std::vector<TExprPtr> stmts;
+        const auto ref = Bind(lhs.Expr, stmts, loc);
+        const auto value = Held(ref, lhs.Type, loc);
+
+        // PostgreSQL compares a list of two or more constants in the common type of the list
+        // and its left operand; every other item is a separate `=`.
+        const auto isConstant = [&](const TExprPtr& item) {
+            return !Nodes_.at(item.Get()).Row;
+        };
+        std::vector<TExprPtr> constants{args[0]};
+        std::ranges::copy_if(args.subspan(1), std::back_inserter(constants), isConstant);
+        const bool real = IsReal(value.Type) && constants.size() > 2 && ExprTypes_.MeetInReal(constants);
+
+        struct TItem {
+            TExprPtr Written;
+            TValue Value;
+        };
+        std::vector<TItem> items;
+        for (const auto& arg : args.subspan(1)) {
+            auto item = RewriteAbsorbed(arg, real && isConstant(arg) ? value.Type : nullptr);
+            // The item of a mixed `=` is cast to DOUBLE, which widens a REAL left operand too.
+            if (MixesReal(value.Type, ValueType(item.Type))) {
+                item = CastTo(item, Types_.MakeFloat(), arg->Location);
+            }
+            items.push_back({arg, std::move(item)});
+        }
+
+        // The OR of the comparisons is commutative in 3VL: the constants of a long list go
+        // to one lookup, the other items (NULL, columns) stay comparisons beside it.
+        std::vector<TValue> terms;
+        if (items.size() >= InTableMinItems) {
+            TInTable table(Types_, value.Type);
+            std::vector<TItem> compared;
+            for (const auto& item : items) {
+                if (!table.Take(item.Value.Expr)) {
+                    compared.push_back(item);
+                }
+            }
+            if (table.Taken() >= InTableMinItems) {
+                terms.push_back({table.Lookup(value.Expr, loc), boolean});
+                items = std::move(compared);
+            }
+        }
+        for (const auto& [written, item] : items) {
+            const auto equal = [&](const std::vector<TValue>& operands) {
+                const auto lhsValue = CloneExpr(value.Expr);
+                return Operation(Bin("==", lhsValue, written, loc), {lhsValue, value.Type}, operands[0], boolean);
+            };
+            terms.push_back(item.Type ? Strict({item}, boolean, loc, equal) : Null(boolean, loc));
+        }
+
+        // OR the comparisons as a balanced tree: a left-deep chain is as deep as the
+        // list and overflows the stack in the recursive passes. Leaf order is kept.
+        while (terms.size() > 1) {
+            std::vector<TValue> next;
+            for (size_t i = 0; i + 1 < terms.size(); i += 2) {
+                const auto& left = terms[i];
+                const auto& right = terms[i + 1];
+                next.push_back(IsNullableType(left.Type) || IsNullableType(right.Type)
+                    ? ThreeValued("||"_op, left, right, loc)
+                    : TValue{Bin("||", left.Expr, right.Expr, loc), boolean});
+            }
+            if (terms.size() % 2 == 1) {
+                next.push_back(std::move(terms.back()));
+            }
+            terms = std::move(next);
+        }
+        auto result = std::move(terms.front());
+        if (IsNullableType(lhs.Type)) {
+            const auto null = Null(boolean, loc);
+            result = {NQumir::MakeIntrusive<TIfExpr>(
+                loc, FieldOf(ref, "Valid", loc), AsNullable(result, null.Type, loc), null.Expr), null.Type};
+        }
+        stmts.push_back(result.Expr);
+        return {NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts)), result.Type};
+    }
+
+    // Every operation reads a DictString column through the view of its entry; only equality of
+    // two such columns compares their codes first. With tables, a predicate over the entries of
+    // one column becomes a lookup of its table.
+    std::optional<TValue> RewriteDictString(const TExprPtr& expr) {
+        const TLocation loc = expr->Location;
+        const TTypePtr boolean = Types_.Make<TBoolType>();
+        const auto call = [&](const char* name) {
+            return [name, loc](const std::vector<TValue>& operands) {
+                return Call(name, Exprs(operands), loc);
+            };
+        };
+        if (Tables_) {
+            if (auto column = EntryPredicateColumn(expr, Schema_)) {
+                if (auto value = HoistEntryPredicate(expr, *column)) {
+                    return value;
+                }
+            }
+        }
+        if (IsDictStringColumn(expr, Schema_)) {
+            return Strict({DictColumn(expr)}, Types_.Make<TStringType>(), loc, call("qdb_dict_view"));
+        }
+        const auto* binary = TMaybeNode<TBinaryExpr>(expr).Cast();
+        if (!binary || (binary->Operator != "=="_op && binary->Operator != "!="_op)
+            || !IsDictStringColumn(binary->Left(), Schema_) || !IsDictStringColumn(binary->Right(), Schema_))
+        {
+            return std::nullopt;
+        }
+        const auto equal = Strict({DictColumn(binary->Left()), DictColumn(binary->Right())}, boolean, loc,
+            call("qdb_dict_eq"));
+        if (binary->Operator == "=="_op) {
+            return equal;
+        }
+        return Strict({equal}, boolean, loc, [&](const std::vector<TValue>& operands) {
+            return Not(operands[0].Expr, loc);
+        });
+    }
+
+    TValue DictColumn(const TExprPtr& column) {
+        return {CloneExpr(column), FieldType(&Schema_, TMaybeNode<TIdentExpr>(column).Cast()->Name)};
+    }
+
+    // Moves the predicate `expr` over the entries of `column` into a new dictionary table; none
+    // when its expansion over a non-NULL entry is not a plain truth value.
+    std::optional<TValue> HoistEntryPredicate(const TExprPtr& expr, const std::string& column) {
+        const TLocation loc = expr->Location;
+        const auto index = std::to_string(Tables_->size());
+        TDictTable table{
+            .Name = "__dict_table_" + index + "__",
+            .Column = column,
+            .Entry = "__dict_entry_" + index + "__",
+        };
+        auto predicate = DeepCloneExpr(expr);
+        RenameIdent(predicate, column, table.Entry);
+        const auto* entry = Types_.MakeStruct({{table.Entry, Types_.Make<TStringType>()}});
+        TTypePtr type = nullptr;
+        std::tie(table.Predicate, type) = ExpandKernelExpr(Types_, predicate, *entry, Annotation_);
+        // The only integer predicate is LIKE, an i64 0 or 1: its byte reads back as that type.
+        const bool boolean = static_cast<bool>(TMaybeType<TBoolType>(type));
+        if (!boolean && !MaybeIntegerType(type)) {
+            return std::nullopt;
+        }
+        const TTypePtr byte = Types_.MakeInteger(TIntegerType::U8);
+        auto handle = Ident(table.Name, loc);
+        handle->Type = Types_.MakePointer(byte);
+        const auto value = Strict({DictColumn(Ident(column, loc)), {handle, handle->Type}}, boolean ? type : byte, loc,
+            [&](const std::vector<TValue>& operands) {
+                return Call(boolean ? "qdb_dict_test" : "qdb_dict_byte", Exprs(operands), loc);
+            });
+        Tables_->push_back(std::move(table));
+        return boolean ? value : CastTo(value, type, loc);
     }
 
     static size_t Uses(const TExprPtr& node, const std::string& name) {
@@ -4072,8 +2750,8 @@ private:
             }
         }
         auto run = NOz::Block({
-            NOz::Var(local.Name, ToQumirType(Types_, local.Type)),
-            NOz::Assign(local.Name, local.Value),
+            NOz::Var(local.Name, ToQumirType(Types_, local.Value.Type)),
+            NOz::Assign(local.Name, local.Value.Expr),
             Combine(std::vector(operands.begin() + first, operands.begin() + last + 1), op)});
         operands.erase(operands.begin() + first + 1, operands.begin() + last + 1);
         operands[first] = std::move(run);
@@ -4086,23 +2764,38 @@ private:
     }
 
     NQumir::NAst::TTypeFactory& Types_;
-    const TStructType& InputType_;
-    const TAnnotationContext& Annotation_;
+    const TStructType& Schema_;
+    TAnnotationContext Annotation_;
+    TExprTypes ExprTypes_;
     std::vector<TDictTable>* Tables_;
-    // The input fields and then the locals, as columns.
-    std::vector<std::pair<std::string, TTypePtr>> Fields_;
-    TSharedNodes Extracted_;
+    const bool HasDictStrings_;
+    std::unordered_map<const TExpr*, TNode> Nodes_;
     std::vector<TLocal> Locals_;
+    // Numbers the temporaries of one root or local: their names are unique in one block tree.
+    uint64_t Counter_ = 0;
 };
 
 } // namespace
+
+// Calls that are not null-strict return a non-null bool or have NULL semantics of their own.
+// SimplifyOuterJoins relies on this list: every call outside it is assumed null-strict.
+// A future non-strict function (one that can return non-NULL on a NULL argument, such as
+// concat, greatest, least) must be added here, or the pass will drop rows.
+bool IsNullStrictCallArgument(const std::string& name, size_t index) {
+    if (name == "qdb_is_null" || name == "qdb_is_true" || name == "coalesce" || name == "nullif" || name == "nvl"
+        || name == "ifnull")
+    {
+        return false;
+    }
+    return name != "qdb_in_list" || index == 0;
+}
 
 std::pair<TExprPtr, TTypePtr> ExpandKernelExpr(NQumir::NAst::TTypeFactory& types, const TExprPtr& expr,
     const TStructType& inputType,
     const TAnnotationContext& annotation,
     std::vector<TDictTable>* tables)
 {
-    return TSharedNodeExpander(types, inputType, annotation, tables).Expand({expr}).front();
+    return TKernelExpander(types, inputType, annotation, tables).Expand({expr}).front();
 }
 
 std::pair<TExprPtr, TTypePtr> ExpandKernelPredicate(NQumir::NAst::TTypeFactory& types, const TExprPtr& expr,
@@ -4122,7 +2815,7 @@ std::vector<TExprPtr> ExpandKernelPredicates(NQumir::NAst::TTypeFactory& types,
     std::vector<TDictTable>* tables)
 {
     std::vector<TExprPtr> predicates;
-    for (auto& expanded : TSharedNodeExpander(types, inputType, annotation, tables).Expand(exprs)) {
+    for (auto& expanded : TKernelExpander(types, inputType, annotation, tables).Expand(exprs)) {
         predicates.push_back(TypeUntypedNull(types, std::move(expanded), types.Make<TBoolType>()).first);
     }
     return predicates;
