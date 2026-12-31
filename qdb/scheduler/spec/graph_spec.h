@@ -296,6 +296,8 @@ struct THashShuffleNode {
     uint64_t TargetOutputBatchBytes = 0;
     // Reuses the hashes a runtime filter task left on the input for this key.
     bool UseInputHash = false;
+    // The outputs carry the hashes of their rows.
+    bool OutputHash = false;
     // The input is a stream (ITable::IsStream), which may never end or fill a batch.
     bool StreamInput = false;
 
@@ -310,6 +312,7 @@ struct THashShuffleNode {
         v(self.MaxOutputBatchRows);
         v(self.TargetOutputBatchBytes);
         v(self.UseInputHash);
+        v(self.OutputHash);
         v(self.StreamInput);
     }
 };

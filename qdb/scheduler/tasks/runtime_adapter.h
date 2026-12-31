@@ -111,6 +111,8 @@ struct THashShuffleCode {
     size_t TargetOutputBatchBytes = 0;
     // Reuse hashes produced by a preceding runtime-filter task for this key.
     bool UseInputHash = false;
+    // The outputs carry the hashes of their rows.
+    bool OutputHash = false;
     // A stream may never end or fill a batch: the open rowsets go on whenever it has no data.
     bool StreamInput = false;
     // Partition p = hash mod Routes.size() goes to output Routes[p]; without

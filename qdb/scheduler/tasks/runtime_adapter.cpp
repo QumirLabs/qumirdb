@@ -1626,7 +1626,7 @@ void THashShuffleTask::ScatterCopies(const std::shared_ptr<TRowSet>& input) {
             ++routed;
         });
         if (routed >= enough || end == rows) {
-            GatherRows(*input, hashes);
+            GatherRows(*input, Code_->OutputHash ? hashes : nullptr);
             routed = 0;
         }
     }
@@ -1871,7 +1871,7 @@ void THashShuffleTask::ScatterViews(const std::shared_ptr<TRowSet>& input) {
         auto* data = new THashShuffleRowSetData;
         data->Input = input;
         data->Selection = std::move(selections[dst]);
-        data->Hashes = hashes;
+        data->Hashes = Code_->OutputHash ? hashes : nullptr;
         Pending_.push_back(TPendingOutput{
             .Destination = dst,
             .Item = {.RowSet = TRowSet{

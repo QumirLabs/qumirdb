@@ -1589,12 +1589,14 @@ bool HashAllValues(TRowSet* batch, uint64_t* hashes) {
     return true;
 }
 
-// A shuffle of rows of one i64 column, with the bounds of its output batches.
+// A shuffle of rows of one i64 column and their hashes, with the bounds of its output batches.
 std::shared_ptr<THashShuffleCode> I64ShuffleCode(
     THashShuffleCode::THash hash, size_t targetRows, size_t maxRows, size_t targetBytes)
 {
-    return std::make_shared<THashShuffleCode>(
+    auto code = std::make_shared<THashShuffleCode>(
         std::move(hash), std::vector<TValueLayout>{{.Width = 8}}, targetRows, maxRows, targetBytes);
+    code->OutputHash = true;
+    return code;
 }
 
 // A shuffle to one partition, which must not compute any hash.
@@ -1626,6 +1628,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleTaskScattersSelectedRows) {
             return false;
         });
     code->UseInputHash = true;
+    code->OutputHash = true;
     THashShuffleTask task(
         code,
         TInputPort{.Connection = &input},
@@ -3264,6 +3267,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleTreatsFullSelectionAsNoSelection) {
         input.Finish(0);
 
         auto code = std::make_shared<THashShuffleCode>(HashSelectedValues);
+        code->OutputHash = true;
         THashShuffleTask task(
             code, TInputPort{.Connection = &input}, output.Ports());
         EXPECT_EQ(task.Execute(), ETaskResult::OK);
@@ -3523,8 +3527,9 @@ uint64_t WideKeyOf(const TRowSet& rowSet, int64_t row) {
 }
 
 // Every value of every layout arrives unchanged and in order in the partition of
-// its key, a copied null as zeros, also from batches of several portions. A
-// many-to-one shuffle forwards a dense batch that fills an output alone.
+// its key, a copied null as zeros, also from batches of several portions, and with
+// its hash unless the consumer reads none. A many-to-one shuffle forwards a dense
+// batch that fills an output alone.
 TEST(SchedulerRuntimeAdapter, HashShuffleCopiesEveryValueLayout) {
     const std::vector<std::pair<EWideSelection, bool>> batches = {
         {EWideSelection::Dense, true}, {EWideSelection::Sparse, true},
@@ -3537,9 +3542,10 @@ TEST(SchedulerRuntimeAdapter, HashShuffleCopiesEveryValueLayout) {
         int64_t BatchRows = 300;
     };
     // In both orders, so that a mask can also start after rows without nulls.
-    auto check = [&](TTargets targets, bool reversed, size_t partitions) {
+    auto check = [&](TTargets targets, bool reversed, size_t partitions, bool outputHash = true) {
         SCOPED_TRACE(testing::Message() << "rows " << targets.Rows << " bytes " << targets.Bytes
-            << " batch rows " << targets.BatchRows << " reversed " << reversed << " partitions " << partitions);
+            << " batch rows " << targets.BatchRows << " reversed " << reversed << " partitions " << partitions
+            << " output hash " << outputHash);
         std::atomic<int> destroyed = 0;
         TOneToOneConnection input(batches.size());
         TShuffleOutputs output(1024, partitions);
@@ -3555,7 +3561,9 @@ TEST(SchedulerRuntimeAdapter, HashShuffleCopiesEveryValueLayout) {
                 }
                 const uint64_t key = WideKeyOf(rowSet, row);
                 expected[key % partitions].push_back(WideRow(rowSet, row));
-                expectedHashes[key % partitions].push_back(key);
+                if (outputHash) {
+                    expectedHashes[key % partitions].push_back(key);
+                }
             }
             inputColumns.push_back(rowSet.Columns);
             ASSERT_TRUE(input.Push(0, std::move(rowSet)));
@@ -3572,6 +3580,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleCopiesEveryValueLayout) {
                 return true;
             },
             WideLayouts, targets.Rows, targets.Rows, targets.Bytes);
+        code->OutputHash = outputHash;
         THashShuffleTask task(code, TInputPort{.Connection = &input}, output.Ports());
         for (size_t i = 0; i < batches.size(); ++i) {
             EXPECT_EQ(task.Execute(), ETaskResult::OK);
@@ -3629,6 +3638,7 @@ TEST(SchedulerRuntimeAdapter, HashShuffleCopiesEveryValueLayout) {
             }
         }
     }
+    check({64, 1000}, false, 16, /*outputHash=*/false);
 }
 
 // String payload counts against the byte target: three 40-byte strings fill a

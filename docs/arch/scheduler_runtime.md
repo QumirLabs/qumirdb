@@ -240,6 +240,12 @@ and emits an output rowset when it reaches the configured row or byte
 threshold, and at EOF. Pending output is drained before reading another input,
 so backpressure does not grow the buffered set.
 
+The rows bring their hashes along only to a consumer that reads them: a join, or an
+aggregate by a string or by more than two columns. An aggregate by one or two numbers
+hashes them again: a hash that comes along is eight more bytes per row to copy, to keep
+in the queues and to send between nodes, whatever the key, while the work to compute it
+grows with every column.
+
 The outputs copy their rows column by column, so each of them reads all the
 columns of the batch. The shuffle therefore works through a batch in portions
 that stay in the cache of the core until the last output has read them; the size

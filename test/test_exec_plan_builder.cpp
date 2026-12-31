@@ -1492,6 +1492,31 @@ TEST(ExecPlanBuilder, AggregateReusesAggregatePartitions) {
         "0,32,1", "1,32,1", "2,32,1", "3,32,1", "4,32,1", "5,32,1", "6,32,1", "7,32,1", "ak,n,m"}));
 }
 
+// A join reads the hashes of a shuffle, and an aggregate by a string or by more than two columns does.
+TEST(ExecPlanBuilder, ShufflesCarryTheHashesTheirConsumersRead) {
+    auto check = [](const std::string& sql, bool carried) {
+        SCOPED_TRACE(sql);
+        ExpectPartitionedQuery(sql, [carried](const NScheduler::TGraphSpec& spec) {
+            EXPECT_GT(CountNodes<NScheduler::THashShuffleNode>(spec), 0u);
+            for (const auto& node : spec.Nodes) {
+                if (const auto* shuffle = std::get_if<NScheduler::THashShuffleNode>(&node.Body)) {
+                    EXPECT_EQ(shuffle->OutputHash, carried);
+                }
+            }
+        });
+    };
+    // NULL, 0.0 and -0.0 are two groups, also when both sides of the shuffle hash them.
+    for (const std::string key : {"f", "f, k"}) {
+        check("SELECT COUNT(*) AS n, SUM(c) AS total FROM (SELECT " + key + ", COUNT(*) AS c FROM (SELECT id % 8 AS k, "
+            "CASE WHEN id % 3 = 0 THEN NULL ELSE CAST(id % 3 - 2 AS DOUBLE) * CAST(0 AS DOUBLE) END AS f FROM t) v "
+            "GROUP BY " + key + ") g", false);
+    }
+    check("SELECT s, COUNT(*) AS n FROM t GROUP BY s", true);
+    check("SELECT id % 8 AS k, d9, id, COUNT(*) AS n FROM t GROUP BY id % 8, d9, id", true);
+    check("SELECT id, SUM(id) OVER (PARTITION BY s) AS total FROM t", false);
+    check("SELECT COUNT(*) AS n FROM t a JOIN t b ON a.id = b.id", true);
+}
+
 TEST(ExecPlanBuilder, WindowReusesJoinPartitions) {
     const auto rows = ExpectPartitionedQuery(
         PartitionedSql("SELECT COUNT(*) AS n, MAX(r) AS top FROM (SELECT SUM(bk) OVER (PARTITION BY ak) AS r FROM", {
