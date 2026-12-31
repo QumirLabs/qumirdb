@@ -1096,10 +1096,11 @@ TEST(QdbcClient, AQueryDestroyedBeforeItsFirstNextHangsUp) {
 // answer, a 503 too.
 TEST(QdbcClient, TakesTheNextEndpointOnlyWhenAConnectFails) {
     TLoop loop;
-    const TEndpoint closed = Loopback(UnusedPort());
-    const TEndpoint closedToo = Loopback(UnusedPort());
     TScriptedServer server(loop, {.Chunks = {Sample}});
     TScriptedServer unavailable(loop, {.Status = 503, .ContentType = "text/plain", .Chunks = {"no compute nodes"}});
+    // After the servers listen, so that neither is given a closed port.
+    const TEndpoint closed = Loopback(UnusedPort());
+    const TEndpoint closedToo = Loopback(UnusedPort());
 
     TClient fallback(loop.Poller(), {.Endpoints = {closed, server.Endpoint()}});
     auto query = Await(loop, fallback.Query("SELECT 1"));
