@@ -1924,15 +1924,48 @@ uint64_t EntryHash(const TStringDictionary& dictionary, int64_t index) {
         reinterpret_cast<const uint8_t*>(entry.data()), static_cast<int64_t>(entry.size())));
 }
 
+// A file of one row group and one string column, whose chunk `write` writes page by page.
+std::shared_ptr<arrow::io::BufferReader> FileOfStringPages(
+    parquet::Repetition::type repetition,
+    const std::shared_ptr<parquet::WriterProperties>& properties,
+    int64_t rows,
+    const std::function<void(const std::shared_ptr<arrow::io::OutputStream>&, parquet::ColumnChunkMetaDataBuilder*)>& write)
+{
+    parquet::SchemaDescriptor schema;
+    schema.Init(parquet::schema::GroupNode::Make("schema", parquet::Repetition::REQUIRED,
+        {parquet::schema::ByteArray("s", repetition)}));
+    auto output = arrow::io::BufferOutputStream::Create().ValueOrDie();
+    EXPECT_TRUE(output->Write("PAR1", 4).ok());
+    auto footer = parquet::FileMetaDataBuilder::Make(&schema, properties);
+    auto* rowGroup = footer->AppendRowGroup();
+    rowGroup->set_num_rows(rows);
+    write(output, rowGroup->NextColumnChunk());
+    rowGroup->Finish(output->Tell().ValueOrDie() - 4, 0);
+    parquet::WriteFileMetaData(*footer->Finish(), output.get());
+    return std::make_shared<arrow::io::BufferReader>(output->Finish().ValueOrDie());
+}
+
 } // namespace
 
 // A data page may hold no values at all. The scan reads and skips past such pages, and still refuses a
 // chunk with fewer or more values than rows.
 TEST(IOTest, ScanReadsPastEmptyPages) {
     using EStrings = TParquetColumnScan::EStrings;
-    parquet::SchemaDescriptor schema;
-    schema.Init(parquet::schema::GroupNode::Make("schema", parquet::Repetition::REQUIRED,
-        {parquet::schema::ByteArray("s", parquet::Repetition::REQUIRED)}));
+    struct TLayout {
+        std::string Name;
+        bool V1;
+        parquet::Compression::type Codec = parquet::Compression::UNCOMPRESSED;
+        // The flag in a v2 page, which Arrow before 3.0 did not set.
+        bool IsCompressed = false;
+        std::string CreatedBy = parquet::DEFAULT_CREATED_BY;
+    };
+    const std::vector<TLayout> layouts = {
+        {"v1", true},
+        {"v2", false},
+        {"SNAPPY v1", true, parquet::Compression::SNAPPY},
+        {"SNAPPY v2", false, parquet::Compression::SNAPPY, true},
+        {"SNAPPY v2 of Arrow 2", false, parquet::Compression::SNAPPY, false, "parquet-cpp version 1.5.1-SNAPSHOT"},
+    };
     // The pages of the rows a, a, b. A PLAIN string is its length and bytes; dictionary indices are
     // their bit width and a run: twice its length and the index.
     struct TPage {
@@ -1943,39 +1976,42 @@ TEST(IOTest, ScanReadsPastEmptyPages) {
     const std::string b("\1\0\0\0b", 5);
     const std::vector<TPage> plain = {{0, ""}, {2, a + a}, {0, ""}, {0, ""}, {1, b}, {0, ""}};
     const std::vector<TPage> indices = {{0, {1}}, {2, {1, 4, 0}}, {0, {1}}, {0, {1}}, {1, {1, 2, 1}}, {0, {1}}};
-    auto fileOf = [&](bool v1, bool dictionary, int64_t rows) {
-        auto output = arrow::io::BufferOutputStream::Create().ValueOrDie();
-        EXPECT_TRUE(output->Write("PAR1", 4).ok());
-        auto footer = parquet::FileMetaDataBuilder::Make(&schema, parquet::default_writer_properties());
-        auto* rowGroup = footer->AppendRowGroup();
-        rowGroup->set_num_rows(rows);
-        auto writer = parquet::PageWriter::Open(output, parquet::Compression::UNCOMPRESSED, rowGroup->NextColumnChunk());
-        if (dictionary) {
-            writer->WriteDictionaryPage({arrow::Buffer::FromString(a + b), 2, parquet::Encoding::PLAIN});
-        }
-        const auto encoding = dictionary ? parquet::Encoding::RLE_DICTIONARY : parquet::Encoding::PLAIN;
-        for (const auto& [values, body] : dictionary ? indices : plain) {
-            const auto buffer = arrow::Buffer::FromString(body);
-            if (v1) {
-                writer->WriteDataPage(parquet::DataPageV1(
-                    buffer, values, encoding, parquet::Encoding::RLE, parquet::Encoding::RLE, buffer->size()));
-            } else {
-                writer->WriteDataPage(parquet::DataPageV2(buffer, values, 0, values, encoding, 0, 0, buffer->size()));
+    auto fileOf = [&](const TLayout& layout, bool dictionary, int64_t rows) {
+        const auto properties = parquet::WriterProperties::Builder()
+            .compression(layout.Codec)->created_by(layout.CreatedBy)->build();
+        return FileOfStringPages(parquet::Repetition::REQUIRED, properties, rows, [&](const auto& output, auto* chunk) {
+            auto writer = parquet::PageWriter::Open(output, layout.Codec, chunk);
+            if (dictionary) {
+                writer->WriteDictionaryPage({arrow::Buffer::FromString(a + b), 2, parquet::Encoding::PLAIN});
             }
-        }
-        writer->Close(dictionary, false);
-        rowGroup->Finish(output->Tell().ValueOrDie() - 4, 0);
-        parquet::WriteFileMetaData(*footer->Finish(), output.get());
-        return std::make_shared<arrow::io::BufferReader>(output->Finish().ValueOrDie());
+            const auto encoding = dictionary ? parquet::Encoding::RLE_DICTIONARY : parquet::Encoding::PLAIN;
+            for (const auto& [values, body] : dictionary ? indices : plain) {
+                auto buffer = arrow::Buffer::FromString(body);
+                if (writer->has_compressor()) {
+                    std::shared_ptr<arrow::ResizableBuffer> block = arrow::AllocateResizableBuffer(0).ValueOrDie();
+                    writer->Compress(*buffer, block.get());
+                    buffer = block;
+                }
+                const auto size = static_cast<int64_t>(body.size());
+                if (layout.V1) {
+                    writer->WriteDataPage(parquet::DataPageV1(
+                        buffer, values, encoding, parquet::Encoding::RLE, parquet::Encoding::RLE, size));
+                } else {
+                    writer->WriteDataPage(parquet::DataPageV2(
+                        buffer, values, 0, values, encoding, 0, 0, size, layout.IsCompressed));
+                }
+            }
+            writer->Close(dictionary, false);
+        });
     };
-    for (const bool v1 : {true, false}) {
+    for (const auto& layout : layouts) {
         for (const bool dictionary : {true, false}) {
             for (const auto strings : {EStrings::Values, EStrings::Codes}) {
-                SCOPED_TRACE(testing::Message() << (v1 ? "v1" : "v2") << (dictionary ? " dictionary" : " plain")
+                SCOPED_TRACE(testing::Message() << layout.Name << (dictionary ? " dictionary" : " plain")
                     << (strings == EStrings::Codes ? " as codes" : " as values"));
                 // The strings of a row group of `rows` rows without its first `skipped`, joined.
                 auto read = [&](int64_t rows, int64_t skipped) {
-                    auto input = fileOf(v1, dictionary, rows);
+                    auto input = fileOf(layout, dictionary, rows);
                     auto file = parquet::ParquetFileReader::Open(input);
                     TParquetColumnScan scan(*file, input, 0, arrow::utf8(), {0}, arrow::default_memory_pool(), strings);
                     scan.Skip(skipped);
@@ -1995,6 +2031,34 @@ TEST(IOTest, ScanReadsPastEmptyPages) {
             }
         }
     }
+}
+
+// A SNAPPY page without values may have no block: here a dictionary without entries, and a v2 page of NULLs,
+// which is only its levels. A block that ends before its page is an error.
+TEST(IOTest, ScanOfSnappyPagesWithoutAWholeBlock) {
+    const auto properties = parquet::WriterProperties::Builder().compression(parquet::Compression::SNAPPY)->build();
+    // Three rows in a v2 page after an empty dictionary: a run of three levels, and a block of `size` bytes.
+    auto read = [&](bool null, const std::string& block, int64_t size) {
+        auto write = [&](const auto& output, auto* chunk) {
+            // This writer stores the pages as they are given.
+            auto writer = parquet::PageWriter::Open(output, parquet::Compression::UNCOMPRESSED, chunk);
+            writer->WriteDictionaryPage({arrow::Buffer::FromString(""), 0, parquet::Encoding::PLAIN});
+            const std::string levels = {6, null ? '\0' : '\1'};
+            writer->WriteDataPage(parquet::DataPageV2(arrow::Buffer::FromString(levels + block), 3, null ? 3 : 0, 3,
+                parquet::Encoding::PLAIN, 2, 0, 2 + size, true));
+            writer->Close(true, false);
+        };
+        auto input = FileOfStringPages(parquet::Repetition::OPTIONAL, properties, 3, write);
+        auto file = parquet::ParquetFileReader::Open(input);
+        TParquetColumnScan scan(*file, input, 0, arrow::utf8(), {0}, arrow::default_memory_pool());
+        return scan.Read(3).Values;
+    };
+    EXPECT_EQ(read(true, "", 0)->null_count(), 3);
+    // The PLAIN strings a, b and c in one literal, then without the last byte.
+    const std::string values("\1\0\0\0a\1\0\0\0b\1\0\0\0c", 15);
+    const auto strings = read(false, "\x0f\x38" + values, 15);
+    EXPECT_EQ(static_cast<const arrow::StringArray&>(*strings).GetString(2), "c");
+    EXPECT_THROW(read(false, "\x0f\x34" + values.substr(0, 14), 15), parquet::ParquetException);
 }
 
 // The scan, the kernels (qumirdb.oz) and the browser layout agree on one TColumn.

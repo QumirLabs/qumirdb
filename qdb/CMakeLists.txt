@@ -1,6 +1,6 @@
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(ARROW REQUIRED IMPORTED_TARGET arrow)
-pkg_check_modules(PARQUET REQUIRED IMPORTED_TARGET parquet)
+pkg_check_modules(ARROW REQUIRED IMPORTED_TARGET arrow>=25)
+pkg_check_modules(PARQUET REQUIRED IMPORTED_TARGET parquet>=25)
 pkg_check_modules(PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
 find_package(LLVM REQUIRED CONFIG)
 

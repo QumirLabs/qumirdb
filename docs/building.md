@@ -8,7 +8,7 @@ Requirements:
 - CMake 3.30+
 - C++23 compiler
 - LLVM
-- Apache Arrow and Parquet development packages discoverable via `pkg-config`
+- Apache Arrow and Parquet 25+ development packages discoverable via `pkg-config`
 - Readline
 - liburing (optional, Linux): enables the `uring` poller in coroio; the Debian packages are built with it
 - GoogleTest

@@ -1724,6 +1724,10 @@ TEST(ParquetDecodeSnappy, Copies) {
     // The whole output so far, from its first byte.
     writer.Copy(4, static_cast<int64_t>(writer.Output().size()), 64);
     ExpectSnappyDecodes(writer);
+    // At the end of a page other code decodes a copy, which writes nothing past it.
+    for (int64_t offset : {1, 2, 5, 8, 15, 16, 17, 40}) {
+        ExpectSnappyDecodes(TSnappyWriter().Literal(RandomBytes(random, 72), 1).Copy(2, offset, 64));
+    }
 }
 
 // An empty SNAPPY page, then one with a value.
@@ -1748,7 +1752,7 @@ TEST(ParquetDecodeSnappy, CorruptStreamsFail) {
         std::string Stream;
         size_t Size = 16;
     };
-    const std::vector<TCorrupt> streams = {
+    std::vector<TCorrupt> streams = {
         {"truncated varint", "\x90"},
         {"six-byte varint before a full page", std::string("\x90\x80\x80\x80\x80\x00", 6) + "\x3c" + eight + eight},
         {"declared length below the page", full.Stream(8)},
@@ -1765,6 +1769,8 @@ TEST(ParquetDecodeSnappy, CorruptStreamsFail) {
         {"copy-2 offset 0", TSnappyWriter(half).Raw(std::string("\x1e\x00\x00", 3)).Stream(16)},
         {"copy-4 offset 0", TSnappyWriter(half).Raw(std::string("\x1f\x00\x00\x00\x00", 5)).Stream(16)},
         {"copy from before the output", TSnappyWriter(half).Raw(std::string("\x1e\x09\x00", 3)).Stream(16)},
+        {"copy from before the output, far from the end of the page",
+            TSnappyWriter(half).Raw(std::string("\x1e\x09\x00", 3)).Literal(std::string(104, 'q'), 1).Stream(120), 120},
         {"copy-4 offset 2^32 - 1", TSnappyWriter(half).Raw("\x1f\xff\xff\xff\xff").Stream(16)},
         {"copy past the page", TSnappyWriter(half).Raw(std::string("\x3e\x08\x00", 3)).Stream(16)},
         {"copies past the page and its padding", TSnappyWriter(half).Raw(std::string("\xfe\x08\x00\xfe\x08\x00", 6)).Stream(16)},
@@ -1773,6 +1779,19 @@ TEST(ParquetDecodeSnappy, CorruptStreamsFail) {
         {"truncated copy-2", TSnappyWriter(half).Raw("\x1e\x08").Stream(16)},
         {"truncated copy-4", TSnappyWriter(half).Raw(std::string("\x1f\x08\x00\x00", 4)).Stream(16)},
     };
+    // The longest literal and copies of the fast loop near the end of a page whose stream goes on. A copy that
+    // repeats itself writes the most past its own end.
+    for (size_t left = 1; left <= 80; ++left) {
+        const auto at = " " + std::to_string(left) + " bytes before the end of the page";
+        const auto start = TSnappyWriter().Literal(std::string(160 - left, 'q'), 1);
+        const std::string next(100, 'x');
+        streams.push_back({"literal" + at,
+            TSnappyWriter(start).Literal(std::string(60, 'r')).Literal(next, 1).Stream(160), 160});
+        for (int64_t offset : {1, 2, 3, 7, 8, 64}) {
+            streams.push_back({"copy from " + std::to_string(offset) + " back" + at,
+                TSnappyWriter(start).Copy(2, offset, 64).Literal(next, 1).Stream(160), 160});
+        }
+    }
     for (const auto& [name, stream, size] : streams) {
         SCOPED_TRACE(name);
         EXPECT_FALSE(SnappyLibrary(stream, size).has_value());

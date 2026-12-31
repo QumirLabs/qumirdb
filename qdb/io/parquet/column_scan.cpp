@@ -135,7 +135,8 @@ public:
         }
         if (page->type() == parquet::PageType::DICTIONARY_PAGE) {
             const auto& dictionary = static_cast<const parquet::DictionaryPage&>(*page);
-            // Arrow does not keep the uncompressed size of this page.
+            // Arrow does not keep the uncompressed size from the header of this page, so nothing compares it
+            // with the block.
             const int64_t size = qdb_parquet_snappy_length(page->data(), page->size());
             return std::make_shared<parquet::DictionaryPage>(
                 Decompress(*page, 0, size), dictionary.num_values(), dictionary.encoding(), dictionary.is_sorted());
