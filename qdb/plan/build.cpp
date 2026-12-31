@@ -3110,11 +3110,9 @@ std::expected<TRelation, TError> BuildAggregate(
         types, std::move(node.Plan), std::move(keys), std::move(specs), global);
     if (multiSet) {
         aggregate->MutableGroupingSets() = std::move(groupingSets);
-        auto aggregateInput = aggregate->Input()->OutputColumns();
-        aggregate->Type = types.MakeFunction(
-            std::vector<NAst::TTypePtr>{aggregateInput},
-            ComputeAggregateOutputType(types, aggregateInput, aggregate->GroupKeys(), aggregate->Aggs(),
-                !aggregate->GroupingSets().empty()));
+        if (auto annotated = Annotate(types, aggregate, context); !annotated) {
+            return std::unexpected(annotated.error());
+        }
     }
     // Plain group keys keep their input labels: correlated subqueries above the
     // aggregate refer to them by SQL name.
