@@ -519,20 +519,13 @@ std::expected<NAst::TExprPtr, TError> TAggCollector::Rewrite(NQumir::NAst::TType
     return expr;
 }
 
-bool TAggCollector::IsIntegerColumn(const NAst::TExprPtr& expr) const {
+NAst::TTypePtr TAggCollector::ColumnType(const NAst::TExprPtr& expr) const {
     auto ident = NAst::TMaybeNode<NAst::TIdentExpr>(expr);
-    if (!ident || !InputSchema_) {
-        return false;
-    }
-    NAst::TTypePtr type = nullptr;
-    for (const auto& [name, candidate] : InputSchema_->Fields) {
-        if (name == ident.Cast()->Name) {
-            type = candidate;
-            break;
-        }
-    }
-    type = UnwrapNamedValueType(UnwrapNullableType(type));
-    return static_cast<bool>(MaybeIntegerType(type));
+    return ident ? FieldType(InputSchema_, ident.Cast()->Name) : nullptr;
+}
+
+bool TAggCollector::IsIntegerColumn(const NAst::TExprPtr& expr) const {
+    return static_cast<bool>(MaybeIntegerType(UnwrapNamedValueType(UnwrapNullableType(ColumnType(expr)))));
 }
 
 NAst::TExprPtr TAggCollector::EmitPlain(
@@ -540,6 +533,12 @@ NAst::TExprPtr TAggCollector::EmitPlain(
     NAst::TExprPtr arg,
     TLocation loc)
 {
+    if (func == "count") {
+        // A column that cannot be NULL has a value in every row.
+        if (const auto type = ColumnType(arg); type && !IsNullableType(type)) {
+            arg = nullptr;
+        }
+    }
     TPlainAggKey key{
         .Func = func,
         .Arg = arg ? NAst::NCore::PrintAst(arg) : std::string("*"),

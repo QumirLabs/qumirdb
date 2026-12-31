@@ -100,8 +100,10 @@ project   (final SELECT list; drops helper columns)
          └─ <WHERE tree>
 ```
 
-`avg(x)` has no kernel; it is rewritten to `sum(x) / cast(count(x) as f64)` —
-two specs plus a projection expression.
+`avg(x)` has no kernel; it is rewritten to `sum(x) / cast(count(x) as f64)`.
+Aggregates with the same function over the same argument are one spec, so next
+to `sum(x)` and `count(x)` an `avg(x)` adds only a projection expression.
+`count(x)` over a column that cannot be NULL is `count(*)`.
 
 ### Aggregate argument materialization
 
@@ -232,12 +234,12 @@ max(a * x + b)  =>  a * max(x) + b
 For a negative `a`, `min` and `max` exchange places. The collector deduplicates
 the resulting base slots, so a wide select list such as `sum(x + 10),
 sum(x + 11), avg(x + 123), avg(x + 1234)` uses only `sum(x)` and `count(x)`
-reducers. (`avg` already has no native reducer in qdb.) `count(x)`, not
-`count(*)`, preserves SQL NULL semantics; an all-NULL group remains NULL because
-the derived value still depends on the nullable base aggregate. The rewrite is
-intentionally limited to integer columns. Floating-point aggregates keep their
-original row-wise expressions because changing the evaluation or accumulation
-order can change rounding.
+reducers. (`avg` already has no native reducer in qdb.) For a nullable `x`,
+`count(x)`, not `count(*)`, preserves SQL NULL semantics; an all-NULL group
+remains NULL because the derived value still depends on the nullable base
+aggregate. The rewrite is intentionally limited to integer columns.
+Floating-point aggregates keep their original row-wise expressions because
+changing the evaluation or accumulation order can change rounding.
 
 The rewrite is disabled when a `GROUPING SETS`, `ROLLUP`, or `CUBE` expansion
 produces multiple sets. Those kernels mask omitted grouping-key columns; a

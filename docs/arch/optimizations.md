@@ -112,6 +112,29 @@ so the subquery is evaluated once per distinct value instead of once per row.
 What is left of it inside the subquery is `v.a = v.a`: the outer column was
 renamed onto the subquery's own one. `SimplifySelfEquality` (§2.3) removes it.
 
+### 1.5 Aggregates that share a state
+
+Aggregates with the same function over the same argument are computed once.
+`avg` is a sum divided by a count, and it shares both with the aggregates next
+to it; `stddev_samp` does the same. `count(x)` over a column that cannot be NULL
+is `count(*)`.
+
+```sql
+SELECT sum(t.x), avg(t.x), count(*) FROM t;   -- x is DOUBLE NOT NULL
+```
+
+```
+before                                            after (===== initial =====)
+aggregate aggs=[sum_0=sum, sum_1=sum,             project (col0, col1, col2)
+                count_0=count, count_1=count]     └─ aggregate aggs=[sum_0=sum, count_0=count]
+└─ source t.parquet                                  └─ source t.parquet
+```
+
+The type of the column decides. A nullable column of a table, any column of the
+padded side of an outer join and a sum over an input that may be empty can be
+NULL, so their counts stay apart from `count(*)`. An expression keeps a count of
+its own too: leaving it out could hide an error that it raises.
+
 ## 2. Pipeline passes
 
 The pass order below is the per-plan optimizer sequence. Passes are
