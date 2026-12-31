@@ -1,8 +1,10 @@
 sort [id asc]
-└─ project (id, run_sum, run_max, part_avg, part_sum)
-   └─ window partition=[wk_0] fns=[w_2=avg, w_3=sum]
-      └─ window order=[q.id asc] fns=[w_0=sum, w_1=max]
-         └─ project (q.id, q.g, wk_0)
-            └─ project (q.id, q.g)
-               └─ filter (> |t.id| 1)
-                  └─ source t AS t row-groups (> |t.id| 1)
+└─ project (id, run_sum, run_max, part_avg, part_sum, run_n, run_max_h, sum_f, avg_f, avg_n, tenths)
+   └─ window partition=[wk_1] fns=[w_6=sum, w_7=avg, w_8=avg, w_9=sum]
+      └─ window order=[q.id desc] fns=[w_5=max]
+         └─ window partition=[wk_0] fns=[w_2=avg, w_3=sum]
+            └─ window order=[q.id asc] fns=[w_0=sum, w_1=max, w_4=sum]
+               └─ project (q.id, q.g, q.f, q.n, q.h, wk_0, wk_1, wk_2)
+                  └─ project (q.id, q.g, q.f, q.n, q.h)
+                     └─ filter (> |t.id| 1)
+                        └─ source t AS t row-groups (> |t.id| 1)

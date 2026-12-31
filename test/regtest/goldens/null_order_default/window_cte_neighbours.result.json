@@ -1,0 +1,9 @@
+{
+  "schema": "<struct (kind string) (id i64) (x <named DECIMAL [15 2]>) (mean_x <named DECIMAL [19 6]>) (mean_f <named Nullable [f64]>) (before <named Nullable [<named DECIMAL [15 2]>]>) (after <named Nullable [<named DECIMAL [15 2]>]>)>",
+  "rows": [
+    ["decimal", "3", "9.00", "5.000000", -0.25, "4.00", "16.00"],
+    ["decimal", "7", "49.00", "37.000000", 3, "36.00", "64.00"],
+    ["double", "5", "25.00", "37.000000", 3, null, null],
+    ["double", "7", "49.00", "37.000000", 3, null, null]
+  ]
+}
