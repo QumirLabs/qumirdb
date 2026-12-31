@@ -349,6 +349,11 @@ extern "C" void pq_test_free(void* ptr)
     DecoderHeap.Free(ptr);
 }
 
+// The native scan's entry points of snappy.oz.
+extern "C" int64_t qdb_parquet_snappy_length(const uint8_t* block, int64_t size);
+extern "C" int64_t qdb_parquet_snappy_page(
+    const uint8_t* page, int64_t size, int64_t levels, uint8_t* out, int64_t outSize);
+
 namespace {
 
 bool Bit(const uint8_t* bitmap, int64_t index) {
@@ -1803,6 +1808,17 @@ TEST(ParquetDecodeSnappy, CorruptStreamsFail) {
     ExpectSnappyDecodes(TSnappyWriter(half).Copy(1, 8, 8));
     ExpectSnappyDecodes(TSnappyWriter(half).Copy(2, 8, 8));
     ExpectSnappyDecodes(TSnappyWriter(half).Copy(4, 8, 8));
+}
+
+// Sizes that the scan takes from a file: levels longer than their page or its output, and a dictionary
+// block of more than 2^31 - 1 bytes.
+TEST(ParquetDecodeSnappy, ScanRefusesFalseSizes) {
+    TGuardedBuffer eight(8);
+    TGuardedBuffer sixteen(16);
+    EXPECT_LT(qdb_parquet_snappy_page(eight.Data(), 8, 9, sixteen.Data(), 16), 0);
+    EXPECT_LT(qdb_parquet_snappy_page(sixteen.Data(), 16, 9, eight.Data(), 8), 0);
+    const uint8_t huge[] = {0x80, 0x80, 0x80, 0x80, 0x08};
+    EXPECT_LT(qdb_parquet_snappy_length(huge, sizeof(huge)), 0);
 }
 
 // Bytes with repeats at every distance, as the snappy library compresses
