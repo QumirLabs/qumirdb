@@ -34,26 +34,6 @@ std::string Key(const TExprPtr& expr) {
     return NCore::PrintAst(expr);
 }
 
-TExprPtr Conjoin(const std::vector<TExprPtr>& atoms) {
-    TExprPtr result;
-    for (const auto& atom : atoms) {
-        result = result
-            ? NQumir::MakeIntrusive<TBinaryExpr>(atom->Location, TOperator("&&"), result, atom)
-            : atom;
-    }
-    return result;
-}
-
-TExprPtr Disjoin(const std::vector<TExprPtr>& parts) {
-    TExprPtr result;
-    for (const auto& part : parts) {
-        result = result
-            ? NQumir::MakeIntrusive<TBinaryExpr>(part->Location, TOperator("||"), result, part)
-            : part;
-    }
-    return result;
-}
-
 } // namespace
 
 void FactorConjuncts(const TExprPtr& expr, std::vector<TExprPtr>& out) {
@@ -127,10 +107,10 @@ void FactorConjuncts(const TExprPtr& expr, std::vector<TExprPtr>& out) {
                 implied = true;
                 break;
             }
-            reducedParts.push_back(Conjoin(rest));
+            reducedParts.push_back(Combine(rest, TOperator("&&")));
         }
         if (!implied) {
-            out.push_back(Disjoin(reducedParts));
+            out.push_back(Combine(reducedParts, TOperator("||")));
         }
     }
 }

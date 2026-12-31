@@ -2,6 +2,7 @@
 
 #include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/join.h>
+#include <qdb/plan/passes/flatten_conjuncts.h>
 
 #include <algorithm>
 
@@ -15,16 +16,6 @@ TExprPtr Eq(const std::string& l, const std::string& r) {
     return NQumir::MakeIntrusive<TBinaryExpr>(NQumir::TLocation{}, TOperator("=="),
         NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, l),
         NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, r));
-}
-
-TExprPtr Conjoin(const std::vector<TExprPtr>& parts) {
-    TExprPtr result;
-    for (const auto& p : parts) {
-        result = result
-            ? NQumir::MakeIntrusive<TBinaryExpr>(p->Location, TOperator("&&"), result, p)
-            : p;
-    }
-    return result;
 }
 
 // Flattening would discard the annotation with its join node.
@@ -76,7 +67,7 @@ TOperatorPtr FlattenInnerJoins(NQumir::NAst::TTypeFactory& types, TOperatorPtr r
         }
         return conds.empty()
             ? chain
-            : NQumir::MakeIntrusive<TFilterOperator>(types, chain, Conjoin(conds));
+            : NQumir::MakeIntrusive<TFilterOperator>(types, chain, Combine(conds, TOperator("&&")));
     }
     for (auto& input : root->MutableInputs()) {
         input = FlattenInnerJoins(types, input);
