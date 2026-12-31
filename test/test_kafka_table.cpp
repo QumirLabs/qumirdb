@@ -1486,15 +1486,15 @@ TEST_F(KafkaQuery, IdlePartitionsDropTheirLateRowsWithLateDrop) {
     std::vector<std::string> expected = {"0,4", "4,4", "8,4", "12,4"};
     // Sends time `ts` to partition 0 until the rows are the expected ones; returns the messages sent.
     const auto sendUntilExpected = [&](int64_t ts) {
-        int64_t sent = 0;
+        int64_t messages = 0;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         while (RowsSoFar(*text) != Sorted(expected) && std::chrono::steady_clock::now() < deadline) {
             Kafka.Produce("events", 0, Value(std::vector{MakeRow(ts)}));
             Kafka.Flush();
-            ++sent;
+            ++messages;
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        return sent;
+        return messages;
     };
     const int64_t nineteens = sendUntilExpected(19);
     ASSERT_EQ(RowsSoFar(*text), Sorted(expected));
