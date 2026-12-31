@@ -1126,8 +1126,6 @@ int RunConnected(const std::string& queryFile, const TCliOptions& config, bool e
         std::cerr << "Invalid --connect endpoints '" << *config.Connect << "' (host:port[,host:port...])\n";
         return 1;
     }
-    // Ignores SIGPIPE, as qdbd does.
-    NNet::TInitializer init;
     TLoop loop;
     NQdb::NClient::TClient client(loop.Poller(), {.Endpoints = std::move(*endpoints)});
     try {
