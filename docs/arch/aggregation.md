@@ -39,8 +39,8 @@ Compilation performs these steps:
 
 1. Validate group columns and aggregate specifications.
 2. Build a `TAggregateKeyDescriptor` for the concrete group key.
-3. Obtain the external `TColumn`, `TRowSet`, and `HashTable` types from
-   `QumirDbModule`.
+3. Obtain the external `TColumn`, `TRowSet`, and `HashTable` types from the
+   `qumirdb` module.
 4. Generate key hash/equality and ownership helpers, plus typed reducers.
 5. Compose update, lifecycle, and finalization in one program with explicit
    named entrypoints.
