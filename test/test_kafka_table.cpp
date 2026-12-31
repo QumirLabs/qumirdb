@@ -1484,20 +1484,27 @@ TEST_F(KafkaQuery, IdlePartitionsDropTheirLateRowsWithLateDrop) {
     const auto text = std::make_shared<TAnswerText>();
     auto sent = Node.Send("SELECT window_start, count(*) FROM HOP(stream, ts, 4, 4) GROUP BY window_start", text);
     std::vector<std::string> expected = {"0,4", "4,4", "8,4", "12,4"};
-    int64_t nineteens = 0;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (RowsSoFar(*text) != Sorted(expected) && std::chrono::steady_clock::now() < deadline) {
-        Kafka.Produce("events", 0, Value(std::vector{MakeRow(19)}));
-        Kafka.Flush();
-        ++nineteens;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    // Sends time `ts` to partition 0 until the rows are the expected ones; returns the messages sent.
+    const auto sendUntilExpected = [&](int64_t ts) {
+        int64_t sent = 0;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (RowsSoFar(*text) != Sorted(expected) && std::chrono::steady_clock::now() < deadline) {
+            Kafka.Produce("events", 0, Value(std::vector{MakeRow(ts)}));
+            Kafka.Flush();
+            ++sent;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return sent;
+    };
+    const int64_t nineteens = sendUntilExpected(19);
     ASSERT_EQ(RowsSoFar(*text), Sorted(expected));
     Kafka.Produce("events", 2, Value(std::vector{MakeRow(5)}));
-    Kafka.Produce("events", 0, Value(std::vector{MakeRow(30)}));
     Kafka.Flush();
     expected.push_back(std::format("16,{}", nineteens));
-    ASSERT_TRUE(AwaitRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
+    // Each 30 makes partition 0 active again: it may go idle before partition 2, and W stays then.
+    // Window 28 holds the rows of time 30 and stays open.
+    sendUntilExpected(30);
+    ASSERT_EQ(RowsSoFar(*text), Sorted(expected));
     EXPECT_TRUE(NoMoreRows(*text, expected)) << testing::PrintToString(RowsSoFar(*text));
     ASSERT_NO_FATAL_FAILURE(CancelTailing(Node, sent));
 }
