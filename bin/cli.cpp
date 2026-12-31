@@ -170,10 +170,30 @@ int64_t SelectedRows(const NQdb::TRowSet& rowSet) {
     return rows;
 }
 
-// While a statement has printed nothing, a status line on the terminal of stdout shows a spinner and
-// the seconds since the statement began. Stop() erases it, so call it before the statement prints.
+// While a statement runs, a status line on the terminal of stdout shows a spinner and the seconds
+// since the statement began. Rows print under a TPrintGuard; Stop() erases the status for good, so
+// call it before the statement's last output.
 class TSpinner {
 public:
+    // Erases the status, so that rows print from the start of its line, and holds the next frame
+    // back until std::cout has flushed them: that frame comes below the rows. A sink takes it under
+    // its own lock; the status thread takes no other lock.
+    class TPrintGuard {
+    public:
+        explicit TPrintGuard(TSpinner& spinner)
+            : Lock_(spinner.Mutex_)
+        {
+            spinner.Erase();
+        }
+
+        ~TPrintGuard() {
+            std::cout.flush();
+        }
+
+    private:
+        std::lock_guard<std::mutex> Lock_;
+    };
+
     // Diagnostics on stderr would share its line, so a run that prints them shows no status.
     explicit TSpinner(const TCliOptions& config) {
         const auto& engine = config.Engine;
@@ -217,11 +237,20 @@ private:
             const auto tenths = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - Start_).count() / 100;
             Write(std::format("\r{} {}.{} s", glyphs[frame % glyphs.size()], tenths / 10, tenths % 10));
+            Drawn_ = true;
             if (Wake_.wait_for(lock, std::chrono::milliseconds(100), stopped)) {
                 break;
             }
         }
-        Write("\r\033[K");
+        Erase();
+    }
+
+    // Under Mutex_.
+    void Erase() {
+        if (Drawn_) {
+            Write("\r\033[K");
+            Drawn_ = false;
+        }
     }
 
     // Past std::cout, which drops what it gets after a SIGINT: the erase must still reach the terminal.
@@ -233,20 +262,18 @@ private:
     std::mutex Mutex_;
     std::condition_variable Wake_;
     bool Stopped_ = false;
+    bool Drawn_ = false;
     std::thread Thread_;
 };
 
-// Wraps the output sink to count the total number of result rows. A sink may print on any write, so
-// the first one stops the spinner.
+// Wraps the output sink to count the total number of result rows.
 class TCountingSink : public NQdb::ISink {
 public:
-    TCountingSink(NQdb::ISink& inner, TSpinner& spinner)
+    explicit TCountingSink(NQdb::ISink& inner)
         : Inner_(inner)
-        , Spinner_(spinner)
     {}
 
     void Write(const NQdb::TRowSet& rowSet) override {
-        Spinner_.Stop();
         Rows_ += SelectedRows(rowSet);
         Inner_.Write(rowSet);
     }
@@ -255,7 +282,6 @@ public:
 
 private:
     NQdb::ISink& Inner_;
-    TSpinner& Spinner_;
     int64_t Rows_ = 0;
 };
 
@@ -268,8 +294,11 @@ constexpr std::chrono::seconds FirstBlockDelay{1};
 // goes. Its own thread prints the first block, so writes and flushes take its lock.
 class TPacedSink : public NQdb::ISink {
 public:
-    explicit TPacedSink(NQdb::ISink& inner)
-        : Inner_(inner)
+    // Without `firstBlock`, for a sink that prints on every write, it prints at once from the start.
+    TPacedSink(std::unique_ptr<NQdb::ISink> inner, TSpinner& spinner, bool firstBlock)
+        : Inner_(std::move(inner))
+        , Spinner_(spinner)
+        , PassThrough_(!firstBlock)
     {}
 
     ~TPacedSink() override {
@@ -285,31 +314,35 @@ public:
 
     void Write(const NQdb::TRowSet& rowSet) override {
         std::lock_guard lock(Mutex_);
-        Inner_.Write(rowSet);
         if (PassThrough_) {
-            Inner_.Flush();
-            std::cout.flush();
-        } else if (!Thread_.joinable() && SelectedRows(rowSet) > 0) {
+            const TSpinner::TPrintGuard print(Spinner_);
+            Inner_->Write(rowSet);
+            Inner_->Flush();
+            return;
+        }
+        Inner_->Write(rowSet);
+        if (!Thread_.joinable() && SelectedRows(rowSet) > 0) {
             Thread_ = std::thread([this] { WaitFirstBlock(); });
         }
     }
 
     void Flush() override {
         std::lock_guard lock(Mutex_);
-        Inner_.Flush();
+        Inner_->Flush();
     }
 
 private:
     void WaitFirstBlock() {
         std::unique_lock lock(Mutex_);
         if (!Wake_.wait_for(lock, FirstBlockDelay, [this] { return Stopped_; })) {
-            Inner_.Flush();
-            std::cout.flush();
+            const TSpinner::TPrintGuard print(Spinner_);
+            Inner_->Flush();
             PassThrough_ = true;
         }
     }
 
-    NQdb::ISink& Inner_;
+    const std::unique_ptr<NQdb::ISink> Inner_;
+    TSpinner& Spinner_;
     std::mutex Mutex_;
     std::condition_variable Wake_;
     bool Stopped_ = false;
@@ -329,14 +362,17 @@ std::chrono::duration<double> ProcessCpuTime() {
     return std::chrono::duration<double>(seconds(usage.ru_utime) + seconds(usage.ru_stime));
 }
 
-std::unique_ptr<NQdb::ISink> MakeSink(const NQdb::TSchema& schema, const TFormatSpec& format) {
+// A status frame starts with '\r', so each print of rows must end a line, as those of the console
+// and csv sinks do; the null sink prints nothing and leaves the status alone.
+std::unique_ptr<NQdb::ISink> MakeSink(const NQdb::TSchema& schema, const TFormatSpec& format, TSpinner& spinner) {
     if (format.Name == "csv") {
-        return std::make_unique<NQdb::TCsvSink>(schema, std::cout, format.Separator, format.NoEscape);
+        return std::make_unique<TPacedSink>(
+            std::make_unique<NQdb::TCsvSink>(schema, std::cout, format.Separator, format.NoEscape), spinner, false);
     }
     if (format.Name == "null") {
         return std::make_unique<NQdb::TNullSink>(schema);
     }
-    return std::make_unique<NQdb::TConsoleSink>(schema, std::cout);
+    return std::make_unique<TPacedSink>(std::make_unique<NQdb::TConsoleSink>(schema, std::cout), spinner, true);
 }
 
 // The compile phases of --timing, with the same labels for a local and a remote run.
@@ -548,10 +584,9 @@ int ExecutePlan(
     auto jitElapsed = std::chrono::steady_clock::now() - jitStart;
 
     const auto schema = SchemaFromType(lowered.OutputType);
-    const auto sink = MakeSink(schema, config.Format);
+    const auto sink = MakeSink(schema, config.Format, spinner);
 
-    TPacedSink paced(*sink);
-    TCountingSink counting(paced, spinner);
+    TCountingSink counting(*sink);
     auto start = std::chrono::steady_clock::now();
     auto cpuStart = ProcessCpuTime();
     // `lowered` outlives the timing: freeing the compiled kernels is not execution.
@@ -986,8 +1021,7 @@ int RunRemote(
     }
     // The sink keeps a reference to the schema of `start`.
     const auto start = std::get<TStart>(std::move(*event));
-    const auto sink = MakeSink(*start.Schema, config.Format);
-    TPacedSink paced(*sink);
+    const auto sink = MakeSink(*start.Schema, config.Format, spinner);
     while (true) {
         event = Await(loop, interrupt, query->Next());
         if (!event) {
@@ -996,12 +1030,12 @@ int RunRemote(
         if (std::holds_alternative<TProgress>(*event)) {
             continue;
         }
-        spinner.Stop();
         if (const auto* batch = std::get_if<TBatch>(&*event)) {
             const auto& rows = batch->RowSet();
             if (start.Executed) {
-                paced.Write(rows);
+                sink->Write(rows);
             } else {
+                spinner.Stop();
                 // EXPLAIN: the plan text, a row per line of its string column.
                 const auto& plan = rows.Columns[0];
                 const auto* offsets = static_cast<const int64_t*>(plan.Offsets);
@@ -1018,7 +1052,8 @@ int RunRemote(
             return 0;
         }
         const auto& end = std::get<TEnd>(*event);
-        paced.Flush();
+        spinner.Stop();
+        sink->Flush();
         // A SIGINT as the answer ended dropped the rest of it.
         if (RunInterrupted) {
             throw TInterrupted{};
