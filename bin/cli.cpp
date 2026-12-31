@@ -798,6 +798,11 @@ int ClearInterruptedLine() {
         return 0;
     }
     PromptCleared = true;
+    // Back to the end of the history, as a new readline() call starts: this also drops the line
+    // saved when Up began to browse it. At the end there is no saved line, and the call would ring.
+    if (where_history() != history_length) {
+        rl_end_of_history(0, 0);
+    }
     rl_replace_line("", 1);
     rl_set_prompt("qdb> ");
     rl_crlf();
