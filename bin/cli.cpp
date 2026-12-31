@@ -28,10 +28,8 @@
 
 #include <coroio/all.hpp>
 
-#include <algorithm>
 #include <charconv>
 #include <iterator>
-#include <span>
 #include <system_error>
 #endif
 
@@ -68,17 +66,7 @@ struct TFormatSpec {
     bool NoEscape = false;
 };
 
-// Format spec grammar:
-//   csv                       CSV, no escaping
-//   console                   aligned table
-//   null                      no output
-//   <attrs>format             format with attributes
-//
-// Attributes (comma-separated inside <>):
-//   separator=X               use X as CSV separator
-//   escape                    enable CSV quoting/escaping
-//
-// Examples: <escape>csv   <separator=|>csv   <separator=|,escape>csv
+// Format spec: csv, console, null, or <attr,...>format; see --help.
 std::expected<TFormatSpec, NQumir::TError> ParseFormat(const std::string& spec) {
     TFormatSpec result;
     bool explicitEscape = false;
@@ -127,9 +115,6 @@ std::expected<TFormatSpec, NQumir::TError> ParseFormat(const std::string& spec) 
 
 NQdb::TSchema SchemaFromType(const NQumir::NAst::TTypePtr& type) {
     auto* structType = static_cast<const NQumir::NAst::TStructType*>(type);
-    if (!structType) {
-        throw std::logic_error("executor output type must be TStructType");
-    }
     NQdb::TSchema schema;
     schema.Columns.reserve(structType->Fields.size());
     for (const auto& [name, fieldType] : structType->Fields) {
@@ -139,9 +124,15 @@ NQdb::TSchema SchemaFromType(const NQumir::NAst::TTypePtr& type) {
 }
 
 std::optional<EExplainMode> ParseExplainMode(std::string_view value) {
-    if (value == "text") return EExplainMode::Text;
-    if (value == "sexpr" || value == "s-expr") return EExplainMode::Sexpr;
-    if (value == "both") return EExplainMode::Both;
+    if (value == "text") {
+        return EExplainMode::Text;
+    }
+    if (value == "sexpr" || value == "s-expr") {
+        return EExplainMode::Sexpr;
+    }
+    if (value == "both") {
+        return EExplainMode::Both;
+    }
     return std::nullopt;
 }
 
@@ -286,8 +277,15 @@ public:
         Rows_ += SelectedRows(rowSet);
         Inner_.Write(rowSet);
     }
-    void Flush() override { Inner_.Flush(); }
-    int64_t Rows() const { return Rows_; }
+    void Flush() override
+    {
+        Inner_.Flush();
+    }
+
+    int64_t Rows() const
+    {
+        return Rows_;
+    }
 
 private:
     NQdb::ISink& Inner_;
@@ -605,7 +603,6 @@ int ExecutePlan(
 }
 
 int RunQuery(
-    ESyntax syntax,
     std::istream& in,
     const TCliOptions& config,
     NQdb::NScheduler::TWorkerPool& workers,
@@ -617,7 +614,7 @@ int RunQuery(
         -> std::expected<NQdb::TOperatorPtr, NQumir::TError>
     {
         try {
-            const auto path = syntax == ESyntax::Sql
+            const auto path = config.Syntax == ESyntax::Sql
                 ? NQdb::TableFilePath(config.DataDir.value_or("."), table, NQdb::TableExtensions)
                 : std::string(table);
             return NQumir::MakeIntrusive<NQdb::TSourceOperator>(types, NQdb::OpenTable(path), path);
@@ -628,13 +625,13 @@ int RunQuery(
     };
     NQdb::NCompiler::TQueryCompiler compiler(base, catalog, factory, config.Engine.Optimizer);
     const auto parseStart = std::chrono::steady_clock::now();
-    auto query = compiler.Parse(in, syntax);
+    auto query = compiler.Parse(in, config.Syntax);
     if (!query) {
         std::cerr << query.error().ToString() << "\n";
         return 1;
     }
     for (const auto& statement : query->Statements) {
-        auto planStart = syntax == ESyntax::Sql
+        auto planStart = config.Syntax == ESyntax::Sql
             ? std::chrono::steady_clock::now()
             : parseStart;
         TSpinner spinner(config);
@@ -786,7 +783,6 @@ int ClearInterruptedLine() {
 template <class TRun>
 int RunInteractive(TCliOptions config, TRun run)
 {
-    config.Syntax = ESyntax::Sql;
     const std::string historyPath = HistoryPath();
     if (!historyPath.empty()) {
         LoadHistory(historyPath);
@@ -1152,13 +1148,13 @@ void PrintHelp() {
         "qdb [options] [--section:key=value ...]\n"
         "Options:\n"
         "  -i <file>                    Input query file; without it, stdin (a prompt on a terminal)\n"
-        "  --sexpr                      Input is an s-expression plan\n"
+        "  --sexpr                      Input is an s-expression plan (requires -i or piped input)\n"
         "  --sql                        Input is SQL (default)\n"
         "  --data <dir>                 Directory of <table>.parquet and <table>.synthetic files for SQL (default: .)\n"
 #ifdef QDB_CLIENT
         "  --connect <host:port>[,...]  Run the statements on qdbd, at the first endpoint that connects\n"
         "                               (not with --data, --config, --section:key=value, --verbose,\n"
-        "                               --sexpr, --explain-mode sexpr|both, --plan-export or \\d)\n"
+        "                               --sexpr, --explain-mode sexpr|both or \\d)\n"
         "  --plan-width <n>             With --connect: the workers qdbd plans for\n"
         "                               (default: its setting; a local run uses --scheduler:plan_width)\n"
 #endif
@@ -1201,22 +1197,9 @@ void PrintHelp() {
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--plan-export")) {
-#ifdef QDB_CLIENT
-            const auto connect = [](std::string_view arg) {
-                return arg == "--connect";
-            };
-            if (std::ranges::any_of(std::span(argv + 1, static_cast<size_t>(argc - 1)), connect)) {
-                std::cerr << "--plan-export cannot be used with --connect\n";
-                return 1;
-            }
-#endif
             return NQdb::RunPlanExport(argc, argv);
         }
     }
-
-    NQumir::NCodeGen::TLLVMInitializer llvmInit;
-    // The statements of this process share the scheduler's threads; joined when main returns.
-    NQdb::NScheduler::TWorkerPool workers;
 
     TCliOptions config;
     NQdb::TExternalModuleCatalog catalog;
@@ -1225,21 +1208,19 @@ int main(int argc, char** argv) {
     std::vector<std::string> overrides;
 
     for (int i = 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "-i")) {
-            if (i + 1 >= argc) {
-                std::cerr << "-i requires a filename argument\n";
+        for (const char* option : {"-i", "--explain-mode", "--data", "--connect", "--plan-width", "--format", "--config"}) {
+            if (i + 1 == argc && !std::strcmp(argv[i], option)) {
+                std::cerr << option << " requires an argument\n";
                 return 1;
             }
+        }
+        if (!std::strcmp(argv[i], "-i")) {
             queryFile = argv[++i];
         } else if (!std::strcmp(argv[i], "--sexpr")) {
             config.Syntax = ESyntax::Sexpr;
         } else if (!std::strcmp(argv[i], "--sql")) {
             config.Syntax = ESyntax::Sql;
         } else if (!std::strcmp(argv[i], "--explain-mode")) {
-            if (i + 1 >= argc) {
-                std::cerr << "--explain-mode requires an argument\n";
-                return 1;
-            }
             auto mode = ParseExplainMode(argv[++i]);
             if (!mode) {
                 std::cerr << "Invalid explain mode (text|sexpr|both)\n";
@@ -1247,37 +1228,21 @@ int main(int argc, char** argv) {
             }
             config.ExplainMode = *mode;
         } else if (!std::strcmp(argv[i], "--data")) {
-            if (i + 1 >= argc) {
-                std::cerr << "--data requires a directory argument\n";
-                return 1;
-            }
             config.DataDir = argv[++i];
 #ifdef QDB_CLIENT
         } else if (!std::strcmp(argv[i], "--connect")) {
-            if (i + 1 >= argc) {
-                std::cerr << "--connect requires host:port[,host:port...]\n";
-                return 1;
-            }
             config.Connect = argv[++i];
         } else if (!std::strcmp(argv[i], "--plan-width")) {
-            if (i + 1 >= argc) {
-                std::cerr << "--plan-width requires a number\n";
-                return 1;
-            }
             const std::string_view text = argv[++i];
             size_t width = 0;
             const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), width);
-            if (ec != std::errc() || end != text.data() + text.size()) {
+            if (ec != std::errc() || end != text.data() + text.size() || width == 0) {
                 std::cerr << "Invalid --plan-width '" << text << "' (a positive integer)\n";
                 return 1;
             }
             config.PlanWidth = width;
 #endif
         } else if (!std::strcmp(argv[i], "--format")) {
-            if (i + 1 >= argc) {
-                std::cerr << "--format requires an argument\n";
-                return 1;
-            }
             auto format = ParseFormat(argv[++i]);
             if (!format) {
                 std::cerr << "Invalid format spec: " << format.error().what() << "\n";
@@ -1285,10 +1250,6 @@ int main(int argc, char** argv) {
             }
             config.Format = std::move(*format);
         } else if (!std::strcmp(argv[i], "--config")) {
-            if (i + 1 >= argc) {
-                std::cerr << "--config requires a path\n";
-                return 1;
-            }
             configPath = argv[++i];
         } else if (NQdb::NUtils::IsConfigOverride(argv[i])) {
             overrides.emplace_back(argv[i] + 2);
@@ -1308,6 +1269,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (config.Syntax == ESyntax::Sexpr && queryFile.empty() && isatty(STDIN_FILENO)) {
+        std::cerr << "--sexpr requires -i <file> or piped input\n";
+        return 1;
+    }
     if (!MakeInterruptPipe()) {
         std::cerr << "Cannot create a pipe: " << std::strerror(errno) << "\n";
         return 1;
@@ -1343,11 +1308,14 @@ int main(int argc, char** argv) {
             << "==============================\n";
     }
 
+    NQumir::NCodeGen::TLLVMInitializer llvmInit;
+    // The statements of this process share the scheduler's threads; joined when main returns.
+    NQdb::NScheduler::TWorkerPool workers;
     try {
         const auto base = std::make_shared<const NQdb::NKernel::TModuleBase>();
         return RunInput(queryFile, config, [&](std::istream& in, const TCliOptions& current) {
             const TInterruptStop interrupt;
-            return RunQuery(current.Syntax, in, current, workers, base, catalog, interrupt.Token());
+            return RunQuery(in, current, workers, base, catalog, interrupt.Token());
         });
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";
