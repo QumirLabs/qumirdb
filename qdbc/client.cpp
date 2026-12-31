@@ -391,7 +391,7 @@ private:
         }
         const auto planning = HeaderSeconds(headers, PlanningHeader);
         const auto kernelBuild = HeaderSeconds(headers, "X-Qdb-KernelBuild-Seconds");
-        const auto jit = HeaderSeconds(headers, "X-Qdb-JitLLVM-Seconds");
+        const auto jit = HeaderSeconds(headers, "X-Qdb-Jit-Seconds");
         if (!planning || !kernelBuild || !jit) {
             Close();
             co_return std::unexpected(Fail(EErrorKind::Protocol, "a timing header is not a number"));
@@ -400,7 +400,7 @@ private:
             .Endpoint = Endpoint_,
             .PlanningSeconds = *planning,
             .KernelBuildSeconds = *kernelBuild,
-            .JitLLVMSeconds = *jit,
+            .JitSeconds = *jit,
         };
         auto first = co_await ReadEvent();
         if (first && first->Name == "schema") {

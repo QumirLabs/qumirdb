@@ -86,7 +86,7 @@ run_query() {
     cpu=$(sed -nE 's/.*Cpu: ([0-9]+([.][0-9]+)?) seconds.*/\1/p' "$err_file" | tail -n 1)
     plan=$(sed -nE 's/.*Planning: ([0-9]+([.][0-9]+)?) seconds.*/\1/p' "$err_file" | tail -n 1)
     build=$(sed -nE 's/.*KernelBuild: ([0-9]+([.][0-9]+)?) seconds.*/\1/p' "$err_file" | tail -n 1)
-    jit=$(sed -nE 's/.*Jit(LLVM|Tpde): ([0-9]+([.][0-9]+)?) seconds.*/\2/p' "$err_file" | tail -n 1)
+    jit=$(sed -nE 's/.*Jit: ([0-9]+([.][0-9]+)?) seconds.*/\1/p' "$err_file" | tail -n 1)
     echo "${seconds:-0} ${cpu:-0} ${plan:-0} ${build:-0} ${jit:-0} $rc"
 }
 

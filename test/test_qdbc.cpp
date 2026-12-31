@@ -304,7 +304,7 @@ struct TScript {
     std::vector<std::string> Chunks;
     // Without the last chunk the body is cut, as qdbd ends an answer after an `error` event.
     bool LastChunk = true;
-    // X-Qdb-Planning-Seconds; with it come KernelBuild 0.125 and JitLLVM 0.5.
+    // X-Qdb-Planning-Seconds; with it come KernelBuild 0.125 and Jit 0.5.
     std::string PlanningSeconds;
     // After the body, waits for the client to hang up.
     bool WaitHangUp = false;
@@ -348,7 +348,7 @@ public:
         if (!Script_.PlanningSeconds.empty()) {
             response.SetHeader("X-Qdb-Planning-Seconds", Script_.PlanningSeconds);
             response.SetHeader("X-Qdb-KernelBuild-Seconds", "0.125");
-            response.SetHeader("X-Qdb-JitLLVM-Seconds", "0.5");
+            response.SetHeader("X-Qdb-Jit-Seconds", "0.5");
         }
         response.SetHeader("Transfer-Encoding", "chunked");
         co_await response.SendHeaders();
@@ -921,7 +921,7 @@ TEST(QdbcClient, ReadsAnAnswer) {
     EXPECT_EQ(NQdb::PrintTypeText(info.Schema->Columns[2].Type), "<named Nullable [<named DECIMAL [9 2]>]>");
     EXPECT_DOUBLE_EQ(info.PlanningSeconds, 0.25);
     EXPECT_DOUBLE_EQ(info.KernelBuildSeconds, 0.125);
-    EXPECT_DOUBLE_EQ(info.JitLLVMSeconds, 0.5);
+    EXPECT_DOUBLE_EQ(info.JitSeconds, 0.5);
     EXPECT_EQ(Rest(loop, *query), SampleRest);
     EXPECT_THROW(query->Next(), std::logic_error);
     EXPECT_EQ(server.Body, "SELECT 1");

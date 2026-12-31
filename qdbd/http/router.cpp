@@ -200,7 +200,7 @@ struct TRouter final : public IRouter {
         if (part.Timing) {
             response.SetHeader("X-Qdb-Planning-Seconds", std::to_string(part.Timing->Planning));
             response.SetHeader("X-Qdb-KernelBuild-Seconds", std::to_string(part.Timing->KernelBuild));
-            response.SetHeader("X-Qdb-JitLLVM-Seconds", std::to_string(part.Timing->JitLLVM));
+            response.SetHeader("X-Qdb-Jit-Seconds", std::to_string(part.Timing->Jit));
             if (chunked && !events) {
                 response.SetHeader("Trailer", "X-Qdb-Rows, X-Qdb-Execute-Seconds, X-Qdb-Late-Rows, "
                     "X-Qdb-Late-Window-Rows, X-Qdb-Duplicate-Rows");

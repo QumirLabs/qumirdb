@@ -206,6 +206,20 @@ class TestQdbdCli(unittest.TestCase):
             for node in nodes:
                 self.assertIsNone(node.proc.poll(), f"a node exited: {node}")
 
+    def test_plan_width_defaults_to_the_nodes_times_workers(self):
+        for args, width in (
+            (("--scheduler:workers=3",), 6),
+            (("--scheduler:workers=3", "--scheduler:plan_width=7"), 7),
+        ):
+            with self.subTest(args=args), cluster(2, "--data", TABLES, *args) as (ports, nodes):
+                for _ in range(20):  # the compute actors may still be joining
+                    status, body = query(ports[2], "SELECT COUNT(*) FROM decimals")
+                    if status != 503:
+                        break
+                    time.sleep(0.25)
+                self.assertEqual(status, 200, body)
+                self.assertIn(f"Query: lowered for plan width {width}", nodes[0].stderr())
+
     def test_jit_cache_dir_is_filled_by_the_first_query_and_hit_by_the_second(self):
         sql = "SELECT id % 7 AS k, SUM(d15) AS total FROM decimals GROUP BY id % 7"
         with tempfile.TemporaryDirectory() as tmp:
@@ -505,7 +519,7 @@ class TestQdbConnect(unittest.TestCase):
     def test_timing_prints_the_phases_of_the_server(self):
         r = self.remote("SELECT COUNT(*) FROM decimals", "--timing")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertRegex(r.stderr, r"^Planning: .*\nKernelBuild: .*\nJitLLVM: .*\nReturned 1 rows in ")
+        self.assertRegex(r.stderr, r"^Planning: .*\nKernelBuild: .*\nJit: .*\nReturned 1 rows in ")
 
     def follow(self, sql, count, *args):
         """The first `count` lines that qdb prints for an endless `sql` as it runs; then it is stopped."""

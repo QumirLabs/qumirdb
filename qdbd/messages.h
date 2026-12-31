@@ -268,7 +268,7 @@ struct TExecuteQuery {
 
 // What a distributed run spent, like the local run: Planning is prepare after
 // parsing, KernelBuild waits for the tables' Prepare, then lowers, seals and
-// splits the graph, JitLLVM builds the kernel image. Execute runs from sending the fragments to the last chunk, so it
+// splits the graph, Jit builds the kernel image. Execute runs from sending the fragments to the last chunk, so it
 // includes the compute actors' image load and the waits for a slow client.
 // Parsing and the wait for the compute actors are in no phase.
 struct TQueryTiming {
@@ -278,7 +278,7 @@ struct TQueryTiming {
     TDroppedRows Dropped;
     double Planning = 0;
     double KernelBuild = 0;
-    double JitLLVM = 0;
+    double Jit = 0;
     double Execute = 0;
 };
 

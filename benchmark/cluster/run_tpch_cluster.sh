@@ -4,7 +4,7 @@
 # 1node = 1 node x 16 threads, 4node = 4 nodes x 4 threads. The cluster is stopped on exit.
 # Env: SF (scale factor, default 10; needs <tpch_base_dir>/pq$SF and params/sf$SF.sh), QDB_BIN, QDBD_BIN, OUT_DIR, HOSTS (see cluster.sh);
 #      PLAN_WIDTH (default nodes x threads) is sent as X-Qdb-Plan-Width; times.tsv columns: query, curl wall,
-#      planning, kernel build, jit llvm (server headers), execute (a trailer, also in curl -D), status;
+#      planning, kernel build, jit (server headers), execute (a trailer, also in curl -D), status;
 #      EXPLAIN=1 sends "EXPLAIN <query>" and skips the result check.
 set -euo pipefail
 
@@ -56,7 +56,7 @@ for q in $(seq 1 22); do
     read -r code wall <<< "${code_time:-000 0}"
     # Server-side timings from the response headers and trailers; "-" when one is absent.
     server=""
-    for h in Planning KernelBuild JitLLVM Execute; do
+    for h in Planning KernelBuild Jit Execute; do
         server+="$(tr -d '\r' < "$headers" 2>/dev/null | awk -F': ' -v h="X-Qdb-$h-Seconds" 'tolower($1) == tolower(h) {print $2; f=1} END {if (!f) print "-"}')"$'\t'
     done
     status=OK

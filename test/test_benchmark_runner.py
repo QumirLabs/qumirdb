@@ -33,7 +33,7 @@ if "--missing-timings" not in sys.argv:
     print("Cpu: 0.075 seconds.", file=sys.stderr)
     print("Planning: 0.001 seconds.", file=sys.stderr)
     print("KernelBuild: 0.002 seconds.", file=sys.stderr)
-    print("JitLLVM: 0.003 seconds.", file=sys.stderr)
+    print("Jit: 0.003 seconds.", file=sys.stderr)
 '''
 
 
@@ -120,9 +120,6 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(record["processing_seconds"], 2e-5)
         self.assertEqual(record["execution_cpu_seconds"], 3.5e-5)
         self.assertIsNone(record["jit_seconds"])
-
-    def test_jit_time_of_the_tpde_backend(self):
-        self.assertEqual(parse_timings("JitTpde: 0.5 seconds.")["jit_seconds"], 0.5)
 
     def test_result_multiset_preserves_duplicates(self):
         header = ["number", "text"]

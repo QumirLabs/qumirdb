@@ -3,7 +3,8 @@
 The default execution mode is threaded, with one worker per logical CPU reported
 by `std::thread::hardware_concurrency()` (at least one if unknown). CLI execution
 and native plan-export requests share these defaults. No scheduler settings are
-needed; `[scheduler] mode` and `workers` remain explicit overrides.
+needed; `[scheduler] mode` and `workers` remain explicit overrides. Lowering and scan splitting use
+`[scheduler] plan_width` (default: `workers`; in `qdbd` the nodes times `workers`), the threads use `workers`.
 
 Leaving `[scan] max_tasks` at 0 enables per-source sizing in the threaded scheduler.
 An explicit positive value is a cap for every source, including `1` to keep

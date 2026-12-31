@@ -72,7 +72,7 @@ struct TStart {
     bool Executed = true;
     double PlanningSeconds = 0;
     double KernelBuildSeconds = 0;
-    double JitLLVMSeconds = 0;
+    double JitSeconds = 0;
 };
 
 // Rows that the stream scans and the windowed aggregates dropped.
