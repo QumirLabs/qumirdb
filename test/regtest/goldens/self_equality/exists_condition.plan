@@ -1,0 +1,11 @@
+union-all
+├─ project (kind, value)
+│  └─ join left_semi [t.value = u.value] build=right
+│     ├─ source t AS t
+│     └─ filter (== |u.key| |u.key|)
+│        └─ source u AS u row-groups (== |u.key| |u.key|)
+└─ project (col0, value)
+   └─ join left_anti [t_1.value = u_1.value] build=right
+      ├─ source t AS t_1
+      └─ filter (== |u_1.key| |u_1.key|)
+         └─ source u AS u_1 row-groups (== |u_1.key| |u_1.key|)

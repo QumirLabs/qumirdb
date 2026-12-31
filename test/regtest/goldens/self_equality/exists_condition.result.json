@@ -1,0 +1,9 @@
+{
+  "schema": "<struct (kind string) (value i64)>",
+  "rows": [
+    ["exists", "10"],
+    ["exists", "30"],
+    ["not exists", "20"],
+    ["not exists", "21"]
+  ]
+}
