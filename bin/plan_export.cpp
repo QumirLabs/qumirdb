@@ -230,10 +230,10 @@ public:
             auto columnStats = std::make_shared<NQdb::TStats::TColumnStats>();
             bool hasStats = false;
             if (column.Ndv) {
-                columnStats->Ndv = *column.Ndv;
+                columnStats->Domain = *column.Ndv;
                 hasStats = true;
             }
-            columnStats->NdvIsExact = column.NdvIsExact;
+            columnStats->DomainIsExact = column.NdvIsExact;
             if (column.NullCount) {
                 columnStats->NullCount = *column.NullCount;
                 hasStats = true;

@@ -305,7 +305,7 @@ public:
         Stats_->RowCount = rows;
         for (size_t i = 0; i < Names.size(); ++i) {
             auto column = std::make_shared<TStats::TColumnStats>();
-            column->Ndv = ndvs[i];
+            column->Domain = ndvs[i];
             Stats_->ColumnStats[Names[i]] = std::move(column);
         }
     }

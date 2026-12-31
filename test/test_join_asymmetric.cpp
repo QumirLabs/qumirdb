@@ -370,8 +370,8 @@ TStatsPtr RowsWithKeyNdv(uint64_t rows, const std::string& column,
     auto s = std::make_shared<TStats>();
     s->RowCount = rows;
     auto col = std::make_shared<TStats::TColumnStats>();
-    col->Ndv = ndv;
-    col->NdvIsExact = exact;
+    col->Domain = col->Distinct = ndv;
+    col->DomainIsExact = exact;
     s->ColumnStats[column] = std::move(col);
     return s;
 }

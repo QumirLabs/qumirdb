@@ -1194,9 +1194,9 @@ void TParquetFileData::LoadColumnStats()
             columnStats = std::make_shared<TStats::TColumnStats>();
         }
         if (auto ndv = col->getInteger("ndv")) {
-            columnStats->Ndv = static_cast<uint64_t>(*ndv);
+            columnStats->Domain = static_cast<uint64_t>(*ndv);
         }
-        columnStats->NdvIsExact = col->getBoolean("ndv_exact").value_or(false);
+        columnStats->DomainIsExact = col->getBoolean("ndv_exact").value_or(false);
         if (!columnStats->NullCount) {
             if (auto nullCount = col->getInteger("null_count")) {
                 columnStats->NullCount = static_cast<uint64_t>(*nullCount);

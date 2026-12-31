@@ -30,6 +30,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <arrow/api.h>
@@ -46,6 +47,12 @@ namespace {
 NQdb::TStatsPtr Estimate(NQdb::TOperatorPtr plan) {
     NQdb::TConstEvaluator evaluator(NQdb::TestTypes(), NQdb::TestAnnotation());
     return NQdb::EstimateStats(std::move(plan), evaluator);
+}
+
+// The domain and the distinct values of a column in the rows of `op`.
+std::pair<uint64_t, uint64_t> Counts(const NQdb::TOperatorPtr& op, const std::string& column) {
+    const auto& stats = *op->Stats_->ColumnStats.at(column);
+    return {stats.Domain.value(), stats.Distinct.value()};
 }
 
 // Build a histogram (raw uint64 bit patterns) from typed boundary values.
@@ -280,7 +287,7 @@ struct TStatsSource : NQdb::TMockSource {
         Stats_->RowCount = rowCount;
         for (size_t i = 0; i < cols.size(); ++i) {
             auto cs = std::make_shared<TColumnStats>();
-            cs->Ndv = cols[i].second;
+            cs->Domain = cs->Distinct = cols[i].second;
             cs->MinValue = std::bit_cast<uint64_t>(int64_t{0});
             cs->MaxValue = std::bit_cast<uint64_t>(int64_t{999});
             for (int64_t v = 0; v <= 1000; v += 10) {       // uniform, 100 buckets
@@ -307,7 +314,10 @@ private:
 } // namespace
 
 TEST(StatsTest, FilterSelectivityPropagation) {
-    TStatsSource src;
+    TStatsSource src({{"x", 500}, {"y", 900}});
+    // A source tells only the domain.
+    src.Stats_->ColumnStats.at("x")->Distinct.reset();
+    src.Stats_->ColumnStats.at("y")->Distinct.reset();
     auto sourceOp = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(src), "t");
     NQdb::TOperatorPtr plan = sourceOp;
 
@@ -323,6 +333,17 @@ TEST(StatsTest, FilterSelectivityPropagation) {
     EXPECT_LE(plan->Stats_->RowCount, 300u);
     EXPECT_TRUE(sourceOp->RowGroupPredicate());
     EXPECT_TRUE(NQdb::TMaybeOp<NQdb::TFilterOperator>(plan));
+
+    using TCounts = std::pair<uint64_t, uint64_t>;
+    EXPECT_EQ(Counts(sourceOp, "t.x"), TCounts(500, 500));
+    // The filter bounds the values of x only, so y has more of them than rows.
+    EXPECT_EQ(Counts(plan, "t.x"), TCounts(500, 250));
+    EXPECT_EQ(Counts(plan, "t.y"), TCounts(900, 900));
+    // The groups are a relation of their own.
+    NQdb::TOperatorPtr groups = NQumir::MakeIntrusive<NQdb::TAggregateOperator>(
+        NQdb::TestTypes(), plan, std::vector<std::string>{"t.x"}, std::vector<NQdb::TAggregateSpec>{});
+    ASSERT_TRUE(Estimate(groups));
+    EXPECT_EQ(Counts(groups, "t.x"), TCounts(250, 250));
 }
 
 namespace {
@@ -717,7 +738,7 @@ TEST(StatsTest, ProjectStatsPropagation) {
     // The renamed column carries x's stats (ndv=100) under the output name.
     bool carried = false;
     for (const auto& [name, cs] : plan->Stats_->ColumnStats) {
-        if (cs && cs->Ndv && *cs->Ndv == 100) {
+        if (cs && cs->Domain && *cs->Domain == 100) {
             carried = true;
         }
     }
@@ -725,9 +746,9 @@ TEST(StatsTest, ProjectStatsPropagation) {
 }
 
 // Inner join on x=y where the two sides have different key cardinalities.
-// The equi-join key collapses to min(ndvL, ndvR), and - critically - this must
+// The equi-join key collapses to the smaller domain, and - critically - this must
 // happen copy-on-write: the shared source column stats stay untouched.
-TEST(StatsTest, JoinKeyNdvCollapse) {
+TEST(StatsTest, JoinKeyDomainCollapse) {
     TStatsSource left({{"x", 100}});
     TStatsSource right({{"y", 10}});
     auto l = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(left), "l");
@@ -740,23 +761,19 @@ TEST(StatsTest, JoinKeyNdvCollapse) {
     NQdb::ApplyPlanPasses(NQdb::TestTypes(), plan, {.Annotation = NQdb::TestAnnotation()});
 
     ASSERT_TRUE(plan->Stats_ != nullptr) << "join got no propagated stats";
-    const auto& cols = plan->Stats_->ColumnStats;
-    auto ndv = [&](const std::string& n) -> uint64_t {
-        auto it = cols.find(n);
-        return (it != cols.end() && it->second && it->second->Ndv) ? *it->second->Ndv : 0;
-    };
     // key collapses to min(100, 10) = 10 on both sides
-    EXPECT_EQ(ndv("l.x"), 10u);
-    EXPECT_EQ(ndv("r.y"), 10u);
+    using TCounts = std::pair<uint64_t, uint64_t>;
+    EXPECT_EQ(Counts(plan, "l.x"), TCounts(10, 10));
+    EXPECT_EQ(Counts(plan, "r.y"), TCounts(10, 10));
 
     // copy-on-write: the source's own (shared) stats must NOT have been mutated
-    EXPECT_EQ(left.Stats_->ColumnStats.at("x")->Ndv.value_or(0), 100u);
-    EXPECT_EQ(right.Stats_->ColumnStats.at("y")->Ndv.value_or(0), 10u);
+    EXPECT_EQ(left.Stats_->ColumnStats.at("x")->Domain.value_or(0), 100u);
+    EXPECT_EQ(right.Stats_->ColumnStats.at("y")->Domain.value_or(0), 10u);
 }
 
-// A side whose unmatched rows the join returns keeps the NDV and the histogram
-// of its key. Matched rows alone hold the values of the smaller NDV.
-TEST(StatsTest, JoinKeyNdvOfUnmatchedRows) {
+// A side whose unmatched rows the join returns keeps the domain and the histogram
+// of its key. Matched rows alone hold the values of the smaller domain.
+TEST(StatsTest, JoinKeyDomainOfUnmatchedRows) {
     using enum NQdb::EJoinType;
     struct TCase {
         NQdb::EJoinType Type;
@@ -794,7 +811,7 @@ TEST(StatsTest, JoinKeyNdvOfUnmatchedRows) {
                 return;
             }
             ASSERT_NE(it, plan->Stats_->ColumnStats.end());
-            EXPECT_EQ(it->second->Ndv, after);
+            EXPECT_EQ(it->second->Domain, after);
             EXPECT_EQ(it->second->Histogram.empty(), after < before);
         };
         expectKey("l.x", c.Left, c.LeftAfter);
@@ -867,7 +884,7 @@ TEST_F(SharedKeyRangeStats, CappedKeyDropsItsHistogram) {
     auto stats = Join();
     ASSERT_TRUE(stats);
     const auto& key = *stats->ColumnStats.at("d.x");
-    EXPECT_EQ(key.Ndv, 101u);
+    EXPECT_EQ(key.Domain, 101u);
     EXPECT_TRUE(key.Histogram.empty());
     EXPECT_EQ(key.GetMinValue<int64_t>(), 0);
     EXPECT_EQ(key.GetMaxValue<int64_t>(), 999);

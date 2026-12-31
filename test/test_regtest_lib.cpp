@@ -1046,8 +1046,8 @@ TEST(RegSuiteInfrastructure, GeneratedParquetCarriesCostMetadata) {
     EXPECT_EQ(column->NullCount, 0);
     EXPECT_EQ(column->GetMinValue<int64_t>(), 1);
     EXPECT_EQ(column->GetMaxValue<int64_t>(), 2);
-    EXPECT_EQ(column->Ndv, 99);
-    EXPECT_FALSE(column->NdvIsExact);
+    EXPECT_EQ(column->Domain, 99);
+    EXPECT_FALSE(column->DomainIsExact);
     EXPECT_EQ(column->Histogram, (std::vector<uint64_t>{0, 100}));
     fs::copy_file(NRegTest::TableFile(tests[0], "t"), dir.SuiteDir / "embedded.parquet");
     dir.Write("suite.json", R"({
@@ -1057,7 +1057,7 @@ TEST(RegSuiteInfrastructure, GeneratedParquetCarriesCostMetadata) {
     })");
     auto embedded = dir.Collect();
     NRegTest::PrepareCase(embedded[0]);
-    EXPECT_EQ(NRegTest::TableStats(embedded[0], "t")->ColumnStats.at("v")->Ndv, 99);
+    EXPECT_EQ(NRegTest::TableStats(embedded[0], "t")->ColumnStats.at("v")->Domain, 99);
     dir.Write("suite.json", TCaseDirectory::Manifest);
     dir.Write("table.json", R"({
         "version":1,"schema":"<struct (v i64)>","rows":[["1"]],
@@ -1071,8 +1071,8 @@ TEST(RegSuiteInfrastructure, ComputesStatsOrUsesFooterOnly) {
     auto tests = dir.Collect();
     NRegTest::PrepareCase(tests[0]);
     auto column = NRegTest::TableStats(tests[0], "t")->ColumnStats.at("v");
-    EXPECT_EQ(column->Ndv, 2);
-    EXPECT_TRUE(column->NdvIsExact);
+    EXPECT_EQ(column->Domain, 2);
+    EXPECT_TRUE(column->DomainIsExact);
     EXPECT_EQ(column->Histogram, (std::vector<uint64_t>{1, 2}));
     dir.Write("table.json", R"({
         "version":1,"schema":"<struct (v i64)>","rows":[["1"],["2"]],"stats":"footer"
@@ -1080,7 +1080,7 @@ TEST(RegSuiteInfrastructure, ComputesStatsOrUsesFooterOnly) {
     tests = dir.Collect();
     NRegTest::PrepareCase(tests[0]);
     column = NRegTest::TableStats(tests[0], "t")->ColumnStats.at("v");
-    EXPECT_FALSE(column->Ndv.has_value());
+    EXPECT_FALSE(column->Domain.has_value());
     EXPECT_TRUE(column->Histogram.empty());
     EXPECT_EQ(column->GetMinValue<int64_t>(), 1);
     EXPECT_EQ(column->GetMaxValue<int64_t>(), 2);
