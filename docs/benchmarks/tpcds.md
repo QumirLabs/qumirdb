@@ -377,29 +377,32 @@ Answers were compared with DuckDB 2.0.1 on the same Parquet and the same query t
 
 ## Distributed runs (4 nodes)
 
-Distributed runs on a 4-node cluster were made on 2026-12-20 at scale 10. They
+Distributed runs on a 4-node cluster were made on 2026-12-31 at scale 10. They
 are separate from the single-machine results above and are not included in the
 benchmark index summary. ClickHouse was not rerun: its columns come from the
 2026-11-14/15 run with ClickHouse 26.8.37 (the LTS series), and the ratios are
-recomputed from the new qdb values.
+recomputed from the new qdb values. ClickHouse ran the scale-1 query texts; for
+q01, q09, q16, q27, q34, q36, q44, q46, q68 and q73 the SF10 texts that qdb ran
+have other substitution parameters, so their ratios compare different queries.
 
 ### Cluster
 
 - **Hardware:** 4 × Hetzner Cloud CCX13 (2 dedicated vCPU, 8 GB RAM, about
   75 GB usable local disk each), location fsn1, private network between the
-  nodes (MTU 1450, iperf3 about 8.9 Gbit/s per stream), image ubuntu-26.04.
+  nodes (MTU 1450, iperf3 about 8.7 Gbit/s per stream), image ubuntu-26.04.
   The 2 vCPU are one AMD EPYC Milan core with 2 SMT threads (`lscpu`:
   `AMD EPYC-Milan Processor` on all four nodes); Ubuntu 26.04.1 LTS, kernel
-  7.0.0-44-generic.
+  7.0.0-56-generic.
 - **Data:** TPC-DS SF10 Parquet with decimals stored as double, a full copy on
   every node.
-- **qdb:** `qdbd` from master `78b25a3e`, Debian packages 0.6.0-66 from
-  Actions run 50622819455, one 4-node cluster, network poller epoll
+- **qdb:** `qdbd` from master `5bf1ce76`, Debian packages 0.6.1-76 from
+  Actions run 53012420363, one 4-node cluster, network poller epoll
   (`--net:poller=epoll`), four actor threads
   (`--actors:threads=4`), extent memory allocator
-  (`--memory:allocator=extent`). Queries are the `benchmark/tpcds` templates
-  with the SF10 parameters. qdb runs the original TPC-DS SQL. This run used
-  the scale-1 query texts at every scale, as before #1162.
+  (`--memory:allocator=extent`). The queries go through `qdb --connect` with
+  `--plan-width 8` (4 nodes × 2 vCPU). Queries are the per-scale
+  `benchmark/tpcds` texts with the SF10 parameters (#1162). qdb runs the
+  original TPC-DS SQL.
 - **ClickHouse:** 26.8.37, MergeTree tables, set up following the
   [ClickHouse TPC-DS guide](https://clickhouse.com/docs/getting-started/example-datasets/tpcds),
   with the DDL from ClickHouse's `tests/benchmarks/tpc-ds` and the guide's
@@ -414,130 +417,130 @@ recomputed from the new qdb values.
   - 18 queries (marked \*) are decorrelated or otherwise rewritten for
     ClickHouse only. The mechanical `+ 30 days` to `INTERVAL 30 DAY`
     substitution is not counted as a rewrite.
-- **Measurement:** execution time only: qdb `X-Qdb-Execute-Seconds`,
-  ClickHouse `clickhouse-client --time`. Each query value is the mean of two
-  passes, each the best of 3 hot runs after 1 cold run; the page cache is
-  dropped before the cold run. Loading into MergeTree (about 96 s for SF10, plus `OPTIMIZE TABLE ... FINAL`),
+- **Measurement:** execution time only: qdb the server-side execute time that
+  `qdb --connect --timing` prints, ClickHouse `clickhouse-client --time`. Each
+  query is the best of 3 hot runs after 1 cold run; the page cache is dropped
+  before the cold run. Loading into MergeTree (about 96 s for SF10, plus `OPTIMIZE TABLE ... FINAL`),
   planning, JIT compilation and wall time are excluded. Totals are the sums
   of the per-query values. Ratios use the rounded values shown.
 
 ### Scale 10
 
 103 query executions (99 queries; q14, q23, q24 and q39 have two parts, shown
-separately). qdb completed all of them; ClickHouse completed 102. 98 of 103
+separately). qdb completed all of them; ClickHouse completed 102. 96 of 103
 qdb answers match DuckDB 2.0.1 on the same Parquet and rendered queries; q31,
-q65, q71, q77 and q78 differ as noted under the table. Peak `qdbd` RSS per
-node: 1.7-1.9 GiB.
+q34, q65, q71, q73, q77 and q78 differ as noted under the table. Peak `qdbd`
+RSS per node: 1.6-1.8 GiB.
 
 | Query | qdb (s) | ClickHouse (s) | qdb ÷ ClickHouse |
 | --- | --- | --- | --- |
-| q01\* | 0.104 | 0.227 | 0.46× |
-| q02 | 0.234 | 0.633 | 0.37× |
-| q03 | 0.145 | 0.196 | 0.74× |
-| q04 | 2.484 | 5.180 | 0.48× |
-| q05 | 0.389 | 0.947 | 0.41× |
-| q06\* | 0.139 | 0.391 | 0.36× |
-| q07 | 0.338 | 0.257 | 1.32× |
-| q08 | 0.230 | 0.123 | 1.87× |
-| q09 | 1.200 | 0.754 | 1.59× |
-| q10\* | 0.179 | 0.232 | 0.77× |
-| q11\* | 1.559 | 4.580 | 0.34× |
-| q12 | 0.042 | 0.060 | 0.70× |
-| q13 | 0.662 | 0.424 | 1.56× |
-| q14_1 | 1.415 | 3.101 | 0.46× |
-| q14_2 | 1.528 | 2.145 | 0.71× |
-| q15 | 0.041 | 0.111 | 0.37× |
-| q16\* | 0.103 | 0.603 | 0.17× |
-| q17 | 0.319 | 0.273 | 1.17× |
-| q18 | 0.210 | 0.317 | 0.66× |
-| q19 | 0.258 | 0.556 | 0.46× |
-| q20 | 0.031 | 0.074 | 0.42× |
-| q21 | 0.128 | 0.178 | 0.72× |
-| q22 | 1.190 | 0.868 | 1.37× |
-| q23_1 | 2.541 | 8.211 | 0.31× |
-| q23_2 | 2.632 | 7.984 | 0.33× |
-| q24_1 | 0.231 | 0.478 | 0.48× |
-| q24_2 | 0.226 | 0.477 | 0.47× |
-| q25 | 0.361 | 0.267 | 1.35× |
-| q26 | 0.081 | 0.151 | 0.54× |
-| q27 | 0.349 | 0.264 | 1.32× |
-| q28 | 1.409 | 0.555 | 2.54× |
-| q29 | 0.314 | 0.295 | 1.06× |
-| q30\* | 0.087 | 0.163 | 0.53× |
-| q31\* | 0.382† | 3.743 | 0.10× |
-| q32\* | 0.042 | 0.095 | 0.44× |
-| q33 | 0.259 | 0.238 | 1.09× |
-| q34 | 0.292 | 0.220 | 1.33× |
-| q35\* | 0.282 | 0.279 | 1.01× |
-| q36 | 0.419 | 0.188 | 2.23× |
-| q37 | 0.063 | 0.653 | 0.10× |
-| q38 | 0.517 | 1.114 | 0.46× |
-| q39_1 | 0.221 | 2.732 | 0.08× |
-| q39_2 | 0.230 | 2.644 | 0.09× |
-| q40 | 0.060 | 0.088 | 0.68× |
-| q41 | 0.009 | 0.031 | 0.29× |
-| q42 | 0.159 | 0.286 | 0.56× |
-| q43 | 0.246 | 1.009 | 0.24× |
-| q44 | 0.569 | 0.241 | 2.36× |
-| q45 | 0.067 | 0.093 | 0.72× |
-| q46 | 0.548 | 0.329 | 1.67× |
-| q47\* | 1.026 | 5.746 | 0.18× |
-| q48 | 0.496 | 0.338 | 1.47× |
-| q49 | 0.421 | 0.348 | 1.21× |
-| q50 | 0.231 | 0.221 | 1.05× |
-| q51 | 0.879 | 3.380 | 0.26× |
-| q52 | 0.160 | 0.268 | 0.60× |
-| q53 | 0.182 | 0.530 | 0.34× |
-| q54 | 0.063 | 0.718 | 0.09× |
-| q55 | 0.167 | 0.270 | 0.62× |
-| q56 | 0.253 | 0.221 | 1.14× |
-| q57\* | 0.452 | 5.246 | 0.09× |
-| q58\* | 0.184 | 0.150 | 1.23× |
-| q59 | 0.486 | 1.091 | 0.45× |
-| q60 | 0.272 | 0.249 | 1.09× |
-| q61 | 0.017 | 0.054 | 0.31× |
-| q62 | 0.137 | 0.097 | 1.41× |
-| q63 | 0.180 | 0.559 | 0.32× |
-| q64 | 1.625 | 0.672 | 2.42× |
-| q65 | 0.658† | 1.269 | 0.52× |
-| q66\* | 0.246 | 0.222 | 1.11× |
-| q67 | 1.745 | 11.417 | 0.15× |
-| q68 | 0.497 | 0.335 | 1.48× |
-| q69\* | 0.181 | 0.217 | 0.83× |
-| q70 | 0.835 | 0.366 | 2.28× |
-| q71 | 0.276† | 0.184 | 1.50× |
-| q72 | 1.401 | `MEMORY_LIMIT_EXCEEDED`‡ | - |
-| q73 | 0.254 | 0.215 | 1.18× |
-| q74 | 1.033 | 3.311 | 0.31× |
-| q75\* | 0.725 | 1.573 | 0.46× |
-| q76 | 0.316 | 0.223 | 1.42× |
-| q77 | 0.368† | 0.241 | 1.53× |
-| q78 | 1.570§ | 6.983 | 0.22× |
-| q79 | 0.518 | 0.372 | 1.39× |
-| q80 | 0.579 | 0.383 | 1.51× |
-| q81\* | 0.075 | 0.164 | 0.46× |
-| q82 | 0.091 | 0.816 | 0.11× |
-| q83 | 0.036 | 0.089 | 0.40× |
-| q84 | 0.052 | 0.115 | 0.45× |
-| q85 | 0.197 | 0.324 | 0.61× |
-| q86 | 0.079 | 0.068 | 1.16× |
-| q87 | 0.599 | 1.206 | 0.50× |
-| q88 | 1.303 | 0.763 | 1.71× |
-| q89 | 0.247 | 8.104 | 0.03× |
-| q90 | 0.053 | 0.084 | 0.63× |
-| q91 | 0.054 | 0.093 | 0.58× |
-| q92\* | 0.074 | 0.081 | 0.91× |
-| q93 | 0.191 | 0.466 | 0.41× |
-| q94\* | 0.098 | 0.281 | 0.35× |
-| q95 | 0.175 | 3.768 | 0.05× |
-| q96 | 0.168 | 0.093 | 1.81× |
-| q97 | 1.019 | 1.199 | 0.85× |
-| q98 | 0.191 | 0.105 | 1.82× |
-| q99 | 0.256 | 0.164 | 1.56× |
-| **total (102 queries)** | **47.51** | **120.51** | **0.39×** |
+| q01\* | 0.149 | 0.227 | 0.66× |
+| q02 | 0.268 | 0.633 | 0.42× |
+| q03 | 0.191 | 0.196 | 0.97× |
+| q04 | 2.082 | 5.180 | 0.40× |
+| q05 | 0.463 | 0.947 | 0.49× |
+| q06\* | 0.165 | 0.391 | 0.42× |
+| q07 | 0.332 | 0.257 | 1.29× |
+| q08 | 0.271 | 0.123 | 2.20× |
+| q09 | 1.212 | 0.754 | 1.61× |
+| q10\* | 0.217 | 0.232 | 0.94× |
+| q11\* | 1.049 | 4.580 | 0.23× |
+| q12 | 0.083 | 0.060 | 1.38× |
+| q13 | 0.696 | 0.424 | 1.64× |
+| q14_1 | 1.093 | 3.101 | 0.35× |
+| q14_2 | 1.184 | 2.145 | 0.55× |
+| q15 | 0.078 | 0.111 | 0.70× |
+| q16\* | 0.136 | 0.603 | 0.23× |
+| q17 | 0.399 | 0.273 | 1.46× |
+| q18 | 0.205 | 0.317 | 0.65× |
+| q19 | 0.275 | 0.556 | 0.49× |
+| q20 | 0.064 | 0.074 | 0.86× |
+| q21 | 0.107 | 0.178 | 0.60× |
+| q22 | 0.415 | 0.868 | 0.48× |
+| q23_1 | 1.869 | 8.211 | 0.23× |
+| q23_2 | 1.868 | 7.984 | 0.23× |
+| q24_1 | 0.283 | 0.478 | 0.59× |
+| q24_2 | 0.297 | 0.477 | 0.62× |
+| q25 | 0.405 | 0.267 | 1.52× |
+| q26 | 0.112 | 0.151 | 0.74× |
+| q27 | 0.333 | 0.264 | 1.26× |
+| q28 | 1.427 | 0.555 | 2.57× |
+| q29 | 0.337 | 0.295 | 1.14× |
+| q30\* | 0.086 | 0.163 | 0.53× |
+| q31\* | 0.379† | 3.743 | 0.10× |
+| q32\* | 0.074 | 0.095 | 0.78× |
+| q33 | 0.267 | 0.238 | 1.12× |
+| q34 | 0.286¶ | 0.220 | 1.30× |
+| q35\* | 0.298 | 0.279 | 1.07× |
+| q36 | 0.626 | 0.188 | 3.33× |
+| q37 | 0.123 | 0.653 | 0.19× |
+| q38 | 0.554 | 1.114 | 0.50× |
+| q39_1 | 0.273 | 2.732 | 0.10× |
+| q39_2 | 0.269 | 2.644 | 0.10× |
+| q40 | 0.086 | 0.088 | 0.98× |
+| q41 | 0.012 | 0.031 | 0.39× |
+| q42 | 0.185 | 0.286 | 0.65× |
+| q43 | 0.263 | 1.009 | 0.26× |
+| q44 | 0.520 | 0.241 | 2.16× |
+| q45 | 0.107 | 0.093 | 1.15× |
+| q46 | 0.510 | 0.329 | 1.55× |
+| q47\* | 0.998 | 5.746 | 0.17× |
+| q48 | 0.506 | 0.338 | 1.50× |
+| q49 | 0.502 | 0.348 | 1.44× |
+| q50 | 0.278 | 0.221 | 1.26× |
+| q51 | 1.026 | 3.380 | 0.30× |
+| q52 | 0.186 | 0.268 | 0.69× |
+| q53 | 0.176 | 0.530 | 0.33× |
+| q54 | 0.097 | 0.718 | 0.14× |
+| q55 | 0.193 | 0.270 | 0.71× |
+| q56 | 0.263 | 0.221 | 1.19× |
+| q57\* | 0.481 | 5.246 | 0.09× |
+| q58\* | 0.232 | 0.150 | 1.55× |
+| q59 | 0.474 | 1.091 | 0.43× |
+| q60 | 0.308 | 0.249 | 1.24× |
+| q61 | 0.024 | 0.054 | 0.44× |
+| q62 | 0.169 | 0.097 | 1.74× |
+| q63 | 0.177 | 0.559 | 0.32× |
+| q64 | 0.679 | 0.672 | 1.01× |
+| q65 | 0.653† | 1.269 | 0.51× |
+| q66\* | 0.182 | 0.222 | 0.82× |
+| q67 | 1.723 | 11.417 | 0.15× |
+| q68 | 0.514 | 0.335 | 1.53× |
+| q69\* | 0.252 | 0.217 | 1.16× |
+| q70 | 0.923 | 0.366 | 2.52× |
+| q71 | 0.310† | 0.184 | 1.68× |
+| q72 | 1.407 | `MEMORY_LIMIT_EXCEEDED`‡ | - |
+| q73 | 0.256† | 0.215 | 1.19× |
+| q74 | 0.710 | 3.311 | 0.21× |
+| q75\* | 0.710 | 1.573 | 0.45× |
+| q76 | 0.326 | 0.223 | 1.46× |
+| q77 | 0.419† | 0.241 | 1.74× |
+| q78 | 0.951§ | 6.983 | 0.14× |
+| q79 | 0.531 | 0.372 | 1.43× |
+| q80 | 0.516 | 0.383 | 1.35× |
+| q81\* | 0.104 | 0.164 | 0.63× |
+| q82 | 0.127 | 0.816 | 0.16× |
+| q83 | 0.057 | 0.089 | 0.64× |
+| q84 | 0.078 | 0.115 | 0.68× |
+| q85 | 0.228 | 0.324 | 0.70× |
+| q86 | 0.118 | 0.068 | 1.74× |
+| q87 | 0.674 | 1.206 | 0.56× |
+| q88 | 1.034 | 0.763 | 1.36× |
+| q89 | 0.244 | 8.104 | 0.03× |
+| q90 | 0.075 | 0.084 | 0.89× |
+| q91 | 0.081 | 0.093 | 0.87× |
+| q92\* | 0.106 | 0.081 | 1.31× |
+| q93 | 0.204 | 0.466 | 0.44× |
+| q94\* | 0.137 | 0.281 | 0.49× |
+| q95 | 0.232 | 3.768 | 0.06× |
+| q96 | 0.165 | 0.093 | 1.77× |
+| q97 | 0.927 | 1.199 | 0.77× |
+| q98 | 0.262 | 0.105 | 2.50× |
+| q99 | 0.294 | 0.164 | 1.79× |
+| **total (102 queries)** | **43.88** | **120.51** | **0.36×** |
 
 The total covers the 102 queries both systems completed (q72 excluded); qdb
-over all 103 executions: 48.92 s.
+over all 103 executions: 45.28 s.
 
 \* Rewritten for ClickHouse; qdb runs the original SQL.
 
@@ -550,9 +553,12 @@ while broadcasting `inventory` under `distributed_product_mode=global`.
 halfway (78/80 = 0.975, 71/40 = 1.775): qdb prints 0.98 and 1.78, DuckDB 0.97
 and 1.77.
 
+¶ Same rows as DuckDB; `ORDER BY ... c_preferred_cust_flag DESC` puts NULL
+first in qdb and last in DuckDB.
+
 ## Distributed runs, TPDE (1, 2 and 4 × CCX53)
 
-Runs on 1, 2 and 4 Hetzner CCX53 nodes were made on 2026-12-19
+Runs on 1, 2 and 4 Hetzner CCX53 nodes were made on 2026-12-31
 at scale 100, qdb only. They are separate from the single-machine results above
 and are not included in the benchmark index summary.
 
@@ -563,18 +569,20 @@ and are not included in the benchmark index summary.
   same stand ran 4 nodes, then 2 (nodes 3 and 4 removed), then 1.
 - **CPU and OS:** AMD EPYC Milan (`lscpu`: `AMD EPYC-Milan Processor`) on all
   nodes. The 32 vCPU are 16 cores with 2 SMT threads each, with 512 KiB L2 per
-  core and 32 MiB L3; no AVX-512. Ubuntu 26.04.1 LTS, kernel 7.0.0-44-generic.
+  core and 32 MiB L3; no AVX-512. Ubuntu 26.04.1 LTS, kernel 7.0.0-56-generic.
 - **Data:** TPC-DS SF100 Parquet with decimals stored as double, a full copy on
   every node.
-- **qdb:** `qdbd` from master `00539211`, Debian packages 0.6.0-65 from
-  Actions run 50535298934, flags `--kernel:backend=tpde --actors:threads=4
+- **qdb:** `qdbd` from master `5bf1ce76`, Debian packages 0.6.1-76 from
+  Actions run 53012420363, flags `--kernel:backend=tpde --actors:threads=4
   --memory:allocator=extent` (kernels built by TPDE, four actor threads,
-  extent memory allocator). The plan width is
-  nodes × 32. The 1-node runs use the same `qdbd` cluster with one node.
-  Queries are the `benchmark/tpcds` templates; qdb runs the original TPC-DS SQL. This run used the
-  scale-1 query texts at every scale, as before #1162.
-- **Measurement:** execution time only (`X-Qdb-Execute-Seconds`). Each query
-  is the best of 3 hot runs after 1 cold run; the page cache is dropped on all
+  extent memory allocator). The queries go through `qdb --connect` with
+  `--plan-width` nodes × 32: 32 on 1 node, 64 on 2, 128 on 4. The 1-node runs
+  use the same `qdbd` cluster with one node. Queries are the per-scale
+  `benchmark/tpcds` texts with the SF100 parameters (#1162); qdb runs the
+  original TPC-DS SQL.
+- **Measurement:** execution time only (the server-side execute time that
+  `qdb --connect --timing` prints). Each query is the best of 3 hot runs after
+  1 cold run; the page cache is dropped on all
   nodes before the cold run. Planning, kernel build and wall time are
   excluded. Totals are the sums of the per-query values; the last column is
   the 1-node time divided by the 4-node time. Ratios use the rounded values
@@ -584,128 +592,130 @@ and are not included in the benchmark index summary.
 
 103 query executions (99 queries; q14, q23, q24 and q39 have two parts, shown
 separately), all completed in all three configurations. The answers were
-compared with an earlier qdb run on the same data (no DuckDB check at scale
-100): all equal, except q31, q44, q65, q71, q73 and q77, as noted under the
-table. Peak `qdbd` RSS per node: 28.2 GiB on 1 node, 23.3 GiB on 2, 18.2 GiB
-on 4; the extent allocator does not return memory to the system.
+compared with DuckDB 2.0.1 on the same queries at scale 100: all equal, except
+q31, q34, q49, q65, q71 and q73, as noted under the table. Peak `qdbd` RSS per
+node: 30.1 GiB on 1 node, 17.8 GiB on 2, 13.3 GiB on 4; the extent allocator
+does not return memory to the system.
 
 | Query | 1 node (s) | 2 nodes (s) | 4 nodes (s) | 1 node ÷ 4 nodes |
 | --- | --- | --- | --- | --- |
-| q01 | 0.308 | 0.326 | 0.491 | 0.63× |
-| q02 | 2.157 | 1.176 | 0.741 | 2.91× |
-| q03 | 0.474 | 0.281 | 0.240 | 1.97× |
-| q04 | 11.330 | 12.108 | 11.248 | 1.01× |
-| q05 | 1.313 | 0.824 | 0.597 | 2.20× |
-| q06 | 0.589 | 0.437 | 0.403 | 1.46× |
-| q07 | 1.001 | 0.663 | 0.525 | 1.91× |
-| q08 | 1.075 | 0.531 | 0.574 | 1.87× |
-| q09 | 9.130 | 4.978 | 2.536 | 3.60× |
-| q10 | 0.746 | 0.405 | 0.362 | 2.06× |
-| q11 | 7.136 | 7.115 | 7.213 | 0.99× |
-| q12 | 0.202 | 0.117 | 0.197 | 1.03× |
-| q13 | 5.160 | 3.055 | 2.208 | 2.34× |
-| q14_1 | 7.795 | 5.527 | 4.783 | 1.63× |
-| q14_2 | 8.304 | 5.169 | 4.603 | 1.80× |
-| q15 | 0.539 | 0.490 | 0.553 | 0.97× |
-| q16 | 0.197 | 0.169 | 0.283 | 0.70× |
-| q17 | 1.173 | 0.671 | 0.473 | 2.48× |
-| q18 | 0.501 | 0.332 | 0.434 | 1.15× |
-| q19 | 0.874 | 0.525 | 0.413 | 2.12× |
-| q20 | 0.125 | 0.097 | 0.185 | 0.68× |
-| q21 | 0.359 | 0.352 | 0.432 | 0.83× |
-| q22 | 2.013 | 1.136 | 0.990 | 2.03× |
-| q23_1 | 14.972 | 8.334 | 7.001 | 2.14× |
-| q23_2 | 15.146 | 8.274 | 7.407 | 2.04× |
-| q24_1 | 0.858 | 0.560 | 0.540 | 1.59× |
-| q24_2 | 0.849 | 0.557 | 0.532 | 1.60× |
-| q25 | 1.087 | 0.624 | 0.449 | 2.42× |
-| q26 | 0.198 | 0.176 | 0.471 | 0.42× |
-| q27 | 1.025 | 0.655 | 0.650 | 1.58× |
-| q28 | 16.007 | 8.559 | 4.321 | 3.70× |
-| q29 | 1.077 | 0.612 | 0.452 | 2.38× |
-| q30 | 0.244 | 0.225 | 0.412 | 0.59× |
-| q31† | 1.525 | 0.878 | 0.795 | 1.92× |
-| q32 | 0.112 | 0.098 | 0.192 | 0.58× |
-| q33 | 0.881 | 0.480 | 0.340 | 2.59× |
-| q34 | 1.136 | 0.750 | 0.726 | 1.56× |
-| q35 | 1.193 | 0.720 | 0.626 | 1.91× |
-| q36 | 1.269 | 0.824 | 0.693 | 1.83× |
-| q37 | 0.189 | 0.137 | 0.188 | 1.01× |
-| q38 | 2.819 | 2.201 | 2.121 | 1.33× |
-| q39_1 | 0.572 | 0.478 | 0.800 | 0.71× |
-| q39_2 | 0.614 | 0.475 | 0.811 | 0.76× |
-| q40 | 0.274 | 0.202 | 0.205 | 1.34× |
-| q41 | 0.197 | 0.194 | 0.186 | 1.06× |
-| q42 | 0.538 | 0.299 | 0.249 | 2.16× |
-| q43 | 1.816 | 1.124 | 1.056 | 1.72× |
-| q44¶ | 2.541 | 1.282 | 0.727 | 3.50× |
-| q45 | 0.702 | 0.626 | 0.841 | 0.83× |
-| q46 | 1.827 | 1.200 | 0.882 | 2.07× |
-| q47 | 3.994 | 4.031 | 3.678 | 1.09× |
-| q48 | 4.933 | 3.038 | 2.189 | 2.25× |
-| q49 | 1.903 | 1.046 | 0.593 | 3.21× |
-| q50 | 0.806 | 0.499 | 0.497 | 1.62× |
-| q51 | 5.319 | 3.093 | 2.194 | 2.42× |
-| q52 | 0.542 | 0.299 | 0.252 | 2.15× |
-| q53 | 0.644 | 0.380 | 0.291 | 2.21× |
-| q54 | 0.819 | 0.517 | 0.510 | 1.61× |
-| q55 | 0.590 | 0.333 | 0.242 | 2.44× |
-| q56 | 0.817 | 0.447 | 0.318 | 2.57× |
-| q57 | 1.876 | 1.987 | 1.886 | 0.99× |
-| q58 | 0.660 | 0.369 | 0.280 | 2.36× |
-| q59 | 3.482 | 1.872 | 1.106 | 3.15× |
-| q60 | 0.942 | 0.511 | 0.359 | 2.62× |
-| q61 | 0.047 | 0.055 | 0.121 | 0.39× |
-| q62 | 0.948 | 0.838 | 0.914 | 1.04× |
-| q63 | 0.644 | 0.377 | 0.289 | 2.23× |
-| q64 | 6.846 | 8.086 | 7.889 | 0.87× |
-| q65§ | 3.026 | 1.813 | 1.863 | 1.62× |
-| q66 | 0.875 | 0.846 | 2.403 | 0.36× |
-| q67 | 10.620 | 7.253 | 5.111 | 2.08× |
-| q68 | 1.443 | 0.893 | 0.714 | 2.02× |
-| q69 | 0.715 | 0.410 | 0.347 | 2.06× |
-| q70 | 4.772 | 3.605 | 4.049 | 1.18× |
-| q71‡ | 0.897 | 0.513 | 0.376 | 2.39× |
-| q72 | 0.884 | 0.708 | 0.629 | 1.41× |
-| q73† | 0.819 | 0.490 | 0.379 | 2.16× |
-| q74 | 4.708 | 4.643 | 4.804 | 0.98× |
-| q75 | 3.151 | 2.015 | 1.836 | 1.72× |
-| q76 | 1.151 | 0.654 | 0.419 | 2.75× |
-| q77† | 1.127 | 0.628 | 0.401 | 2.81× |
-| q78 | 8.345 | 8.712 | 7.936 | 1.05× |
-| q79 | 1.740 | 1.224 | 1.121 | 1.55× |
-| q80 | 1.811 | 1.046 | 0.817 | 2.22× |
-| q81 | 0.265 | 0.242 | 0.520 | 0.51× |
-| q82 | 0.353 | 0.241 | 0.289 | 1.22× |
-| q83 | 0.088 | 0.085 | 0.151 | 0.58× |
-| q84 | 0.174 | 0.178 | 0.301 | 0.58× |
-| q85 | 1.822 | 1.382 | 1.715 | 1.06× |
-| q86 | 0.405 | 0.248 | 0.223 | 1.82× |
-| q87 | 3.081 | 2.107 | 1.844 | 1.67× |
-| q88 | 4.790 | 2.543 | 1.471 | 3.26× |
-| q89 | 1.010 | 0.673 | 0.537 | 1.88× |
-| q90 | 0.235 | 0.138 | 0.121 | 1.94× |
-| q91 | 0.232 | 0.287 | 0.358 | 0.65× |
-| q92 | 0.269 | 0.169 | 0.260 | 1.03× |
-| q93 | 0.648 | 0.398 | 0.379 | 1.71× |
-| q94 | 0.384 | 0.259 | 0.375 | 1.02× |
-| q95 | 0.904 | 0.909 | 0.857 | 1.05× |
-| q96 | 0.564 | 0.324 | 0.251 | 2.25× |
-| q97 | 5.662 | 2.688 | 1.844 | 3.07× |
-| q98 | 0.672 | 0.396 | 0.353 | 1.90× |
-| q99 | 1.710 | 1.592 | 1.547 | 1.11× |
-| **total** | **237.33** | **165.12** | **144.37** | **1.64×** |
+| q01 | 0.393 | 0.472 | 0.480 | 0.82× |
+| q02 | 2.533 | 1.303 | 0.734 | 3.45× |
+| q03 | 0.511 | 0.295 | 0.203 | 2.52× |
+| q04 | 6.779 | 7.178 | 5.198 | 1.30× |
+| q05 | 1.469 | 1.018 | 0.628 | 2.34× |
+| q06 | 0.651 | 0.495 | 0.396 | 1.64× |
+| q07 | 0.974 | 0.658 | 0.471 | 2.07× |
+| q08 | 0.867 | 0.563 | 0.450 | 1.93× |
+| q09 | 9.196 | 4.738 | 2.376 | 3.87× |
+| q10 | 0.988 | 0.615 | 0.483 | 2.05× |
+| q11 | 4.341 | 4.931 | 3.195 | 1.36× |
+| q12 | 0.195 | 0.162 | 0.163 | 1.20× |
+| q13 | 5.168 | 3.139 | 1.889 | 2.74× |
+| q14_1 | 7.779 | 7.790 | 3.872 | 2.01× |
+| q14_2 | 9.085 | 8.574 | 4.713 | 1.93× |
+| q15 | 0.678 | 0.658 | 0.532 | 1.27× |
+| q16 | 0.322 | 0.295 | 0.256 | 1.26× |
+| q17 | 1.164 | 0.696 | 0.438 | 2.66× |
+| q18 | 0.521 | 0.560 | 0.489 | 1.07× |
+| q19 | 0.909 | 0.587 | 0.396 | 2.30× |
+| q20 | 0.162 | 0.170 | 0.129 | 1.26× |
+| q21 | 0.173 | 0.182 | 0.188 | 0.92× |
+| q22 | 0.855 | 0.728 | 0.484 | 1.77× |
+| q23_1 | 10.867 | 6.873 | 3.597 | 3.02× |
+| q23_2 | 10.886 | 6.924 | 3.628 | 3.00× |
+| q24_1 | 1.009 | 0.638 | 0.529 | 1.91× |
+| q24_2 | 0.976 | 0.638 | 0.508 | 1.92× |
+| q25 | 1.089 | 0.630 | 0.436 | 2.50× |
+| q26 | 0.267 | 0.319 | 0.305 | 0.88× |
+| q27 | 1.037 | 0.708 | 0.463 | 2.24× |
+| q28 | 16.518 | 8.554 | 4.304 | 3.84× |
+| q29 | 1.060 | 0.605 | 0.403 | 2.63× |
+| q30 | 0.357 | 0.310 | 0.287 | 1.24× |
+| q31† | 1.521 | 0.951 | 0.585 | 2.60× |
+| q32 | 0.166 | 0.162 | 0.164 | 1.01× |
+| q33 | 0.898 | 0.513 | 0.314 | 2.86× |
+| q34‖ | 1.089 | 0.769 | 0.503 | 2.17× |
+| q35 | 1.232 | 0.888 | 0.533 | 2.31× |
+| q36 | 2.304 | 2.256 | 1.176 | 1.96× |
+| q37 | 0.278 | 0.220 | 0.195 | 1.43× |
+| q38 | 2.732 | 2.986 | 1.939 | 1.41× |
+| q39_1 | 0.720 | 0.681 | 0.794 | 0.91× |
+| q39_2 | 0.685 | 0.651 | 0.774 | 0.89× |
+| q40 | 0.241 | 0.248 | 0.165 | 1.46× |
+| q41 | 0.248 | 0.218 | 0.247 | 1.00× |
+| q42 | 0.564 | 0.320 | 0.210 | 2.69× |
+| q43 | 1.608 | 1.198 | 0.850 | 1.89× |
+| q44 | 2.558 | 1.330 | 0.695 | 3.68× |
+| q45 | 0.728 | 0.649 | 0.619 | 1.18× |
+| q46 | 1.568 | 1.043 | 0.590 | 2.66× |
+| q47 | 3.745 | 3.453 | 1.983 | 1.89× |
+| q48 | 4.839 | 2.794 | 1.657 | 2.92× |
+| q49¶ | 1.923 | 1.086 | 0.619 | 3.11× |
+| q50 | 0.865 | 0.595 | 0.410 | 2.11× |
+| q51 | 4.823 | 3.491 | 2.148 | 2.25× |
+| q52 | 0.567 | 0.316 | 0.219 | 2.59× |
+| q53 | 0.624 | 0.369 | 0.258 | 2.42× |
+| q54 | 0.896 | 0.571 | 0.447 | 2.00× |
+| q55 | 0.632 | 0.351 | 0.231 | 2.74× |
+| q56 | 0.850 | 0.467 | 0.294 | 2.89× |
+| q57 | 1.749 | 1.851 | 1.150 | 1.52× |
+| q58 | 0.746 | 0.402 | 0.271 | 2.75× |
+| q59 | 3.655 | 1.937 | 1.068 | 3.42× |
+| q60 | 0.951 | 0.557 | 0.343 | 2.77× |
+| q61 | 0.083 | 0.075 | 0.092 | 0.90× |
+| q62 | 0.961 | 0.951 | 0.861 | 1.12× |
+| q63 | 0.625 | 0.373 | 0.251 | 2.49× |
+| q64 | 2.401 | 2.375 | 1.343 | 1.79× |
+| q65§ | 2.738 | 2.640 | 1.573 | 1.74× |
+| q66 | 0.614 | 0.487 | 0.345 | 1.78× |
+| q67 | 8.584 | 7.560 | 4.523 | 1.90× |
+| q68 | 1.436 | 0.915 | 0.597 | 2.41× |
+| q69 | 0.954 | 0.643 | 0.497 | 1.92× |
+| q70 | 4.354 | 3.223 | 3.032 | 1.44× |
+| q71‡ | 0.960 | 0.537 | 0.341 | 2.82× |
+| q72 | 0.919 | 1.042 | 0.689 | 1.33× |
+| q73† | 0.813 | 0.487 | 0.319 | 2.55× |
+| q74 | 3.141 | 3.259 | 2.319 | 1.35× |
+| q75 | 3.122 | 2.171 | 1.598 | 1.95× |
+| q76 | 1.089 | 0.691 | 0.380 | 2.87× |
+| q77 | 1.127 | 0.647 | 0.375 | 3.01× |
+| q78 | 5.330 | 5.378 | 3.101 | 1.72× |
+| q79 | 1.731 | 1.420 | 0.882 | 1.96× |
+| q80 | 1.739 | 0.990 | 0.535 | 3.25× |
+| q81 | 0.374 | 0.330 | 0.294 | 1.27× |
+| q82 | 0.473 | 0.389 | 0.268 | 1.76× |
+| q83 | 0.119 | 0.119 | 0.120 | 0.99× |
+| q84 | 0.303 | 0.315 | 0.275 | 1.10× |
+| q85 | 1.536 | 1.151 | 1.015 | 1.51× |
+| q86 | 0.432 | 0.305 | 0.250 | 1.73× |
+| q87 | 3.114 | 2.963 | 1.779 | 1.75× |
+| q88 | 4.684 | 2.477 | 1.338 | 3.50× |
+| q89 | 0.966 | 0.755 | 0.497 | 1.94× |
+| q90 | 0.249 | 0.162 | 0.134 | 1.86× |
+| q91 | 0.280 | 0.310 | 0.282 | 0.99× |
+| q92 | 0.353 | 0.221 | 0.247 | 1.43× |
+| q93 | 0.658 | 0.441 | 0.314 | 2.10× |
+| q94 | 0.431 | 0.301 | 0.283 | 1.52× |
+| q95 | 0.862 | 1.033 | 0.688 | 1.25× |
+| q96 | 0.566 | 0.312 | 0.218 | 2.60× |
+| q97 | 5.097 | 2.393 | 1.287 | 3.96× |
+| q98 | 0.683 | 0.398 | 0.278 | 2.46× |
+| q99 | 1.689 | 1.999 | 1.467 | 1.15× |
+| **total** | **211.37** | **157.57** | **98.76** | **2.14×** |
 
-† Same rows as the reference; rows that tie in `ORDER BY` come in a different
-order (q31 on 1, 2 and 4 nodes, q73 on 1 and 2 nodes, q77 on 1 node).
+† Same rows as DuckDB; rows that tie in `ORDER BY` come in a different order
+(q31 and q73 on 1, 2 and 4 nodes).
 
-‡ Same rows as the reference; the order follows `ext_price` values that differ
-only in the last digits of the double (for example 8077.44 and
-8077.4400000000005).
+‡ Same rows as DuckDB; the order follows `ext_price` values that differ only in
+the last digits of the double (for example 8077.44 and 8077.4400000000005).
 
 § The `LIMIT 100` cuts a group of rows that tie in `ORDER BY`; the 100th row
-differs from the reference.
+differs from DuckDB's (in every run on 1 and 2 nodes, in one of four runs on 4
+nodes).
 
-¶ The two items at rank 10 tie in exact arithmetic, but their double averages
-differ in the last digits; depending on the run, the `rnk < 11` filter keeps
-10 or 11 rows.
+¶ 26 rows differ in `currency_rank`, by 1 to 4. qdb ranks the exact decimal
+quotients; DuckDB divides DOUBLE values, which splits some equal quotients.
+
+‖ Same rows as DuckDB; `ORDER BY ... c_preferred_cust_flag DESC` puts NULL
+first in qdb and last in DuckDB.
