@@ -1,5 +1,5 @@
 project (c, s, a, lo, hi, sd)
-└─ aggregate aggs=[count_0=count, sum_0=sum, sum_1=sum, count_1=count, min_0=min, max_0=max, sum_2=sum, sum_3=sum, count_2=count]
+└─ aggregate aggs=[count_0=count, sum_0=sum, min_0=min, max_0=max, sum_1=sum, sum_2=sum]
    └─ project (q.g, arg_0, arg_1)
       └─ project (q.g)
          └─ filter (> |t.id| 1)
