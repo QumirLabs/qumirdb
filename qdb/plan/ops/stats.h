@@ -32,6 +32,7 @@ struct TStats {
         // rows, and an inner or semi join takes the smaller one of a key pair.
         std::optional<uint64_t> Domain;
         // Whether the table's values were counted, not estimated (e.g. by HyperLogLog).
+        // It stays set when Domain is capped or is a group count, an estimate by then.
         bool DomainIsExact = false;
         // The distinct values in the rows, at most Domain. A filter lowers it only
         // for the columns whose values it bounds, so it can exceed RowCount.

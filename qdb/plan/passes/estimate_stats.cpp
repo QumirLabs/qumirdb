@@ -89,40 +89,8 @@ double JoinCostPerLeftRow(double share, double outputRowWidth, double keyWidth) 
         + std::max(share, 0.0) * (std::max(outputRowWidth, 1.0) + JoinOutputBatchPenalty / JoinOutputBatchRows);
 }
 
-/*
-
-  Селективность одного конъюнкта (тут окупается гистограмма):
-  - col = const -> 1/ndv; если const вне [min,max] -> 0. Точнее - по бакету гистограммы.
-  - col < / <= / > / >= диапазон -> equi-depth гистограмма: доля = (кол-во границ по нужную сторону)/N с интерполяцией в "граничном" бакете. Нет гистограммы -> линейно по (const-min)/(max-min).
-  - col BETWEEN a AND b (или два range-конъюнкта на одну колонку) -> доля гистограммы в [a,b].
-  - col IS NULL -> null_count/RowCount; IS NOT NULL -> 1 - null_count/RowCount.
-  - col IN (...) -> min(1, |list|/ndv).
-  - col1 = col2 (residual) -> 1/max(ndv1, ndv2).
-  min(ndv, RowCount).
-
-
-  +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-  |  Оператор   |                       RowCount                      |                                                колонки                                                 |
-  +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-  | Source      | из футера (TParquetFile::Stats())                   | min/max/null/ndv/hist                                                                                  |
-  +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-  | Project     | без изменений                                       | прямые ссылки - pass-through; производные (a*b, func) - stats теряются                                 |
-  +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-  | Join (equi) | |L|*|R| / max(ndv) в общем диапазоне ключей         | ключ inner/semi: Domain = min; прочее pass-through, Domain<=RowCount; урезанный - без гистограммы      |
-  +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-  | Aggregate   | EstimateGroups; без group by -> 1                   | group-key: Domain = Distinct, min/max сохраняются; агрегаты неизвестны (кроме min()/max()/count)       |
-  +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-  | Sort        | pass-through                                        | pass-through                                                                                           |
-  +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-  | Top-sort    | min(RowCount, N)                                    | pass-through, Domain<=RowCount                                                                         |
-  +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-  | Limit       | min(RowCount - offset, N)                           | pass-through, Domain<=RowCount                                                                         |
-  +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-  | Window      | без изменений; с top-K партиций * (K - 1 + пиры)    | pass-through; вычисленные - без stats                                                                  |
-  +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-  | CTE         | ref - оценка определения, consumer - плана спула    | оттуда же                                                                                              |
-  +-------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------------------+
-*/
+// The rules of every operator and of a filter: docs/arch/optimizations.md, "Rows of an
+// operator" and "Filter selectivity".
 
 namespace {
 
@@ -606,8 +574,8 @@ private:
         return nullptr;
     }
 
-    // The NDV a column's non-NULL rows are divided among, when the statistics
-    // have one. An NDV of 0 divides nothing and counts as unknown: an all-NULL
+    // The domain a column's non-NULL rows are divided among, when the statistics
+    // have one. A domain of 0 divides nothing and counts as unknown: an all-NULL
     // column keeps no rows through its null count instead.
     std::optional<double> KnownDomain(const std::string& colName) const {
         auto it = InputStats_.ColumnStats.find(colName);
@@ -1338,7 +1306,7 @@ double RelationRows(const TKeyRelation& key) {
         : 0.0;
 }
 
-// The NDV of a key's column of the pair `i` in its relation.
+// The domain of a key's column of the pair `i` in its relation.
 std::optional<double> RelationDomain(const TKeyRelation& key, size_t i) {
     if (!key.Relation->Stats_) {
         return std::nullopt;
@@ -1623,7 +1591,9 @@ void CapDomain(TStats::TColumnStatsPtr& slot, uint64_t cap) {
     }
     auto copy = std::make_shared<TStats::TColumnStats>(*slot);
     copy->Domain = cap;
-    copy->Distinct = std::min(copy->Distinct, copy->Domain);
+    if (copy->Distinct) {
+        copy->Distinct = std::min(*copy->Distinct, cap);
+    }
     // The values left are a selection of those the histogram describes,
     // and the statistics do not say where in the range they lie. Min/max
     // still bound them.
@@ -1901,7 +1871,7 @@ void AddGroupKey(std::vector<TGroupKey>& keys, TGroupKey key) {
 // Infinite when not known. No values count as unknown, as for a predicate.
 double DistinctValues(const TOperatorPtr& op, const std::string& column) {
     const auto stats = ColumnStatsOf(op, column);
-    return stats && stats->Distinct > 0
+    return stats && stats->Distinct && *stats->Distinct > 0
         ? static_cast<double>(*stats->Distinct)
         : std::numeric_limits<double>::infinity();
 }

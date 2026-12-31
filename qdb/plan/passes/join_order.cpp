@@ -172,7 +172,8 @@ bool HasDomain(const TOperatorPtr& leaf, const std::string& col) {
     auto it = leaf->Stats_->ColumnStats.find(col);
     return it != leaf->Stats_->ColumnStats.end()
         && it->second
-        && it->second->Domain > 0;
+        && it->second->Domain
+        && *it->second->Domain > 0;
 }
 
 std::optional<std::string> CboStatsFallbackReason(

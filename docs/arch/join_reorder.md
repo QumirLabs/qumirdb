@@ -18,7 +18,8 @@ ordering because the tree is rebuilt.
 
 ## Cost-based order and fallback
 
-With input row counts and positive NDVs on both endpoints of every join edge,
+With input row counts and a positive [domain](optimizations.md#rows-of-an-operator)
+on both endpoints of every join edge,
 QDB searches connected relation subsets for the cheapest bushy tree under its
 cost model. Each larger candidate combines two disjoint connected subplans
 linked by an equality. It retains the cheapest candidate for that subset:
@@ -72,7 +73,7 @@ problem size in Neumann and Radke,
 2018)](https://doi.org/10.1145/3183713.3183733).
 
 The greedy connected-order algorithm below remains the fallback when CBO is
-disabled, rows or key NDVs are missing, there are no equality edges, a component
+disabled, rows or key domains are missing, there are no equality edges, a component
 exceeds the current 12-relation bound, or search produces no tree. Its examples
 illustrate connectivity; the cost-based path can choose a different tree.
 

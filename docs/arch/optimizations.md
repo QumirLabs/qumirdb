@@ -1210,6 +1210,8 @@ bucket, and a predicate the statistics cannot answer gets a default, 0.5 here.
 - `NOT p` keeps the rows where `p` is FALSE. That is the complement of TRUE only
   when `p` cannot be NULL; otherwise the UNKNOWN rows are not known, and
   `NOT p` gets the default.
+- `x = y` for two columns is 1 over the larger of their NDVs, the rule of Selinger
+  et al. (cited above) that a join key pair follows too. `x <> y` is the rest.
 - `x < y` for two columns takes them as independent. The fraction is the mean,
   over the rows of `y`, of the fraction of `x` below them: each equi-depth
   bucket of `y` holds an equal share of its rows and contributes the mean of
