@@ -406,8 +406,8 @@ void PrintReturned(uint64_t rows, double executeSeconds, const TDropped& dropped
     }
 }
 
-// The pipe {read, write} that SIGINT writes to while a statement runs: all that a signal handler may
-// touch. Both ends are non-blocking, so the handler never waits and a drain stops when it is empty.
+// The pipe {read, write} that SIGINT writes to, so that a thread can wait for it. Both ends are
+// non-blocking, so the handler never waits and a drain stops when it is empty.
 int InterruptPipe[2] = {-1, -1};
 
 // False when the process has no descriptor left.
@@ -808,6 +808,7 @@ int RunInteractive(TCliOptions config, TRun run)
         ResetInterrupt();
         char* line = readline(buffer.empty() ? "qdb> " : "  ..> ");
         AtPrompt = false;
+        ResetInterrupt();
         if (std::exchange(PromptCleared, false)) {
             buffer.clear();
         }
