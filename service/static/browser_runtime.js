@@ -1105,19 +1105,6 @@ function likeSuffix(str, lit) {
   return 1;
 }
 
-// TypedArray.indexOf is native, so scan for the first byte and verify the rest.
-function likeContains(str, lit) {
-  if (lit.length === 0) return 1;
-  if (str.length < lit.length) return 0;
-  const last = str.length - lit.length;
-  for (let i = str.indexOf(lit[0]); i >= 0 && i <= last; i = str.indexOf(lit[0], i + 1)) {
-    let hit = 1;
-    for (let j = 1; j < lit.length; ++j) if (str[i + j] !== lit[j]) { hit = 0; break; }
-    if (hit) return 1;
-  }
-  return 0;
-}
-
 function divTrunc(n, d) {
   return Math.trunc(n / d);
 }
@@ -1425,8 +1412,6 @@ function createQdbEnv(getMemory, holder) {
       BigInt(likePrefix(svBytes(str), svBytes(lit))),
     qdb_like_suffix: (str, lit) =>
       BigInt(likeSuffix(svBytes(str), svBytes(lit))),
-    qdb_like_contains: (str, lit) =>
-      BigInt(likeContains(svBytes(str), svBytes(lit))),
     qdb_substring: substring,
     qdb_string_concat: stringConcat,
     // Frees the strings of the current kernel call, as releasing its string

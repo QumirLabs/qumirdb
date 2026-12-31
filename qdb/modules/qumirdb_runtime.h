@@ -103,7 +103,6 @@ int64_t qdb_string_view_sql_like(qdb_string_view str, qdb_string_view pattern);
 int64_t qdb_like_equals(qdb_string_view str, qdb_string_view lit);
 int64_t qdb_like_prefix(qdb_string_view str, qdb_string_view lit);
 int64_t qdb_like_suffix(qdb_string_view str, qdb_string_view lit);
-int64_t qdb_like_contains(qdb_string_view str, qdb_string_view lit);
 
 // TODO: needs qumir changes - temporary cast so string literals reach nullable
 // StringView operators without str_from_lit (not linked in JIT kernels).
@@ -171,21 +170,8 @@ double qdb_fabs(double value);
 // kernels call it after an inline range check.
 int64_t qdb_decimal64_overflow(int64_t precision);
 
-qdb_bin_int qdb_decimal_from_i64(int64_t value, int64_t scale);
-qdb_bin_int qdb_decimal_from_f64(double value, int64_t scale);
-qdb_bin_int qdb_decimal_scale_up(qdb_bin_int value, int64_t delta);
-qdb_bin_int qdb_decimal_add(qdb_bin_int left, qdb_bin_int right);
-qdb_bin_int qdb_decimal_sub(qdb_bin_int left, qdb_bin_int right);
-qdb_bin_int qdb_decimal_neg(qdb_bin_int value);
-qdb_bin_int qdb_decimal_mul_i64(qdb_bin_int left, int64_t right);
-qdb_bin_int qdb_decimal_div_i64(qdb_bin_int left, int64_t right);
-qdb_bin_int qdb_decimal_div(qdb_bin_int left, qdb_bin_int right);
-bool qdb_decimal_eq(qdb_bin_int left, qdb_bin_int right);
-bool qdb_decimal_ne(qdb_bin_int left, qdb_bin_int right);
 bool qdb_decimal_lt(qdb_bin_int left, qdb_bin_int right);
-bool qdb_decimal_le(qdb_bin_int left, qdb_bin_int right);
 bool qdb_decimal_gt(qdb_bin_int left, qdb_bin_int right);
-bool qdb_decimal_ge(qdb_bin_int left, qdb_bin_int right);
 
 } // extern "C"
 

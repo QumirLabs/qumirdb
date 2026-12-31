@@ -33,29 +33,6 @@ __int128 ToI128(qdb_bin_int value) {
     return static_cast<__int128>(raw);
 }
 
-qdb_bin_int FromI128(__int128 value) {
-    const auto raw = static_cast<unsigned __int128>(value);
-    return {
-        .Lo = static_cast<uint64_t>(raw),
-        .Hi = static_cast<uint64_t>(raw >> 64),
-    };
-}
-
-bool IsI128Min(qdb_bin_int value) {
-    return value.Lo == 0 && value.Hi == (uint64_t{1} << 63);
-}
-
-__int128 Pow10I128(int64_t scale) {
-    if (scale < 0) {
-        return 0;
-    }
-    __int128 value = 1;
-    for (int64_t i = 0; i < scale; ++i) {
-        value *= 10;
-    }
-    return value;
-}
-
 } // namespace
 
 namespace {
@@ -404,34 +381,6 @@ int64_t qdb_like_suffix(qdb_string_view str, qdb_string_view lit) {
     return lit.Size == 0 ||
         std::memcmp(str.Data + str.Size - lit.Size, lit.Data,
             static_cast<size_t>(lit.Size)) == 0;
-}
-
-// memchr is vectorised where memmem is not, so scan for the first byte and
-// verify the rest.
-int64_t qdb_like_contains(qdb_string_view str, qdb_string_view lit) {
-    if (lit.Size == 0) {
-        return 1;
-    }
-    if (str.Size < lit.Size) {
-        return 0;
-    }
-    const uint8_t* p = str.Data;
-    int64_t left = str.Size - lit.Size + 1;
-    while (left > 0) {
-        const auto* hit = static_cast<const uint8_t*>(
-            std::memchr(p, lit.Data[0], static_cast<size_t>(left)));
-        if (!hit) {
-            return 0;
-        }
-        if (std::memcmp(hit + 1, lit.Data + 1,
-                static_cast<size_t>(lit.Size) - 1) == 0)
-        {
-            return 1;
-        }
-        left -= hit - p + 1;
-        p = hit + 1;
-    }
-    return 0;
 }
 
 // TODO: needs qumir changes. A string literal passed by value into a generic
@@ -906,69 +855,12 @@ int64_t qdb_decimal64_overflow(int64_t precision) {
     return 0;
 }
 
-qdb_bin_int qdb_decimal_from_i64(int64_t value, int64_t scale) {
-    return FromI128(static_cast<__int128>(value) * Pow10I128(scale));
-}
-
-qdb_bin_int qdb_decimal_from_f64(double value, int64_t scale) {
-    const long double factor = std::powl(10.0L, static_cast<long double>(scale));
-    const long double rounded = std::roundl(static_cast<long double>(value) * factor);
-    return FromI128(static_cast<__int128>(rounded));
-}
-
-qdb_bin_int qdb_decimal_scale_up(qdb_bin_int value, int64_t delta) {
-    return FromI128(ToI128(value) * Pow10I128(delta));
-}
-
-qdb_bin_int qdb_decimal_add(qdb_bin_int left, qdb_bin_int right) {
-    return FromI128(ToI128(left) + ToI128(right));
-}
-
-qdb_bin_int qdb_decimal_sub(qdb_bin_int left, qdb_bin_int right) {
-    return FromI128(ToI128(left) - ToI128(right));
-}
-
-qdb_bin_int qdb_decimal_neg(qdb_bin_int value) {
-    if (IsI128Min(value)) {
-        throw NQumir::TError("decimal negation overflow");
-    }
-    return FromI128(-ToI128(value));
-}
-
-qdb_bin_int qdb_decimal_mul_i64(qdb_bin_int left, int64_t right) {
-    return FromI128(ToI128(left) * static_cast<__int128>(right));
-}
-
-qdb_bin_int qdb_decimal_div_i64(qdb_bin_int left, int64_t right) {
-    return FromI128(ToI128(left) / static_cast<__int128>(right));
-}
-
-qdb_bin_int qdb_decimal_div(qdb_bin_int left, qdb_bin_int right) {
-    return FromI128(ToI128(left) / ToI128(right));
-}
-
-bool qdb_decimal_eq(qdb_bin_int left, qdb_bin_int right) {
-    return ToI128(left) == ToI128(right);
-}
-
-bool qdb_decimal_ne(qdb_bin_int left, qdb_bin_int right) {
-    return ToI128(left) != ToI128(right);
-}
-
 bool qdb_decimal_lt(qdb_bin_int left, qdb_bin_int right) {
     return ToI128(left) < ToI128(right);
 }
 
-bool qdb_decimal_le(qdb_bin_int left, qdb_bin_int right) {
-    return ToI128(left) <= ToI128(right);
-}
-
 bool qdb_decimal_gt(qdb_bin_int left, qdb_bin_int right) {
     return ToI128(left) > ToI128(right);
-}
-
-bool qdb_decimal_ge(qdb_bin_int left, qdb_bin_int right) {
-    return ToI128(left) >= ToI128(right);
 }
 
 } // extern "C"
