@@ -1150,13 +1150,13 @@ void PrintHelp() {
         "qdb [options] [--section:key=value ...]\n"
         "Options:\n"
         "  -i <file>                    Input query file; without it, stdin (a prompt on a terminal)\n"
-        "  --sexpr                      Input is an s-expression plan\n"
+        "  --sexpr                      Input is an s-expression plan (requires -i or piped input)\n"
         "  --sql                        Input is SQL (default)\n"
         "  --data <dir>                 Directory of <table>.parquet and <table>.synthetic files for SQL (default: .)\n"
 #ifdef QDB_CLIENT
         "  --connect <host:port>[,...]  Run the statements on qdbd, at the first endpoint that connects\n"
         "                               (not with --data, --config, --section:key=value, --verbose,\n"
-        "                               --sexpr, --explain-mode sexpr|both, --plan-export or \\d)\n"
+        "                               --sexpr, --explain-mode sexpr|both or \\d)\n"
         "  --plan-width <n>             With --connect: the workers qdbd plans for\n"
         "                               (default: its setting; a local run uses --scheduler:plan_width)\n"
 #endif
@@ -1209,56 +1209,33 @@ int main(int argc, char** argv) {
     std::optional<std::string> configPath;
     std::vector<std::string> overrides;
 
-    // The value of the option argv[i], or null (after a message) when it is missing.
-    auto value = [&](int& i, const char* what) -> const char* {
-        if (i + 1 >= argc) {
-            std::cerr << argv[i] << " requires " << what << "\n";
-            return nullptr;
-        }
-        return argv[++i];
-    };
-
     for (int i = 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "-i")) {
-            const char* arg = value(i, "a filename argument");
-            if (!arg) {
+        for (const char* option : {"-i", "--explain-mode", "--data", "--connect", "--plan-width", "--format", "--config"}) {
+            if (i + 1 == argc && !std::strcmp(argv[i], option)) {
+                std::cerr << option << " requires an argument\n";
                 return 1;
             }
-            queryFile = arg;
+        }
+        if (!std::strcmp(argv[i], "-i")) {
+            queryFile = argv[++i];
         } else if (!std::strcmp(argv[i], "--sexpr")) {
             config.Syntax = ESyntax::Sexpr;
         } else if (!std::strcmp(argv[i], "--sql")) {
             config.Syntax = ESyntax::Sql;
         } else if (!std::strcmp(argv[i], "--explain-mode")) {
-            const char* arg = value(i, "an argument");
-            if (!arg) {
-                return 1;
-            }
-            auto mode = ParseExplainMode(arg);
+            auto mode = ParseExplainMode(argv[++i]);
             if (!mode) {
                 std::cerr << "Invalid explain mode (text|sexpr|both)\n";
                 return 1;
             }
             config.ExplainMode = *mode;
         } else if (!std::strcmp(argv[i], "--data")) {
-            const char* arg = value(i, "a directory argument");
-            if (!arg) {
-                return 1;
-            }
-            config.DataDir = arg;
+            config.DataDir = argv[++i];
 #ifdef QDB_CLIENT
         } else if (!std::strcmp(argv[i], "--connect")) {
-            const char* arg = value(i, "host:port[,host:port...]");
-            if (!arg) {
-                return 1;
-            }
-            config.Connect = arg;
+            config.Connect = argv[++i];
         } else if (!std::strcmp(argv[i], "--plan-width")) {
-            const char* arg = value(i, "a number");
-            if (!arg) {
-                return 1;
-            }
-            const std::string_view text = arg;
+            const std::string_view text = argv[++i];
             size_t width = 0;
             const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), width);
             if (ec != std::errc() || end != text.data() + text.size() || width == 0) {
@@ -1268,22 +1245,14 @@ int main(int argc, char** argv) {
             config.PlanWidth = width;
 #endif
         } else if (!std::strcmp(argv[i], "--format")) {
-            const char* arg = value(i, "an argument");
-            if (!arg) {
-                return 1;
-            }
-            auto format = ParseFormat(arg);
+            auto format = ParseFormat(argv[++i]);
             if (!format) {
                 std::cerr << "Invalid format spec: " << format.error().what() << "\n";
                 return 1;
             }
             config.Format = std::move(*format);
         } else if (!std::strcmp(argv[i], "--config")) {
-            const char* arg = value(i, "a path");
-            if (!arg) {
-                return 1;
-            }
-            configPath = arg;
+            configPath = argv[++i];
         } else if (NQdb::NUtils::IsConfigOverride(argv[i])) {
             overrides.emplace_back(argv[i] + 2);
         } else if (!std::strcmp(argv[i], "--verbose")) {
@@ -1302,8 +1271,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (config.Syntax == ESyntax::Sexpr && queryFile.empty()) {
-        std::cerr << "--sexpr requires -i <file>\n";
+    if (config.Syntax == ESyntax::Sexpr && queryFile.empty() && isatty(STDIN_FILENO)) {
+        std::cerr << "--sexpr requires -i <file> or piped input\n";
         return 1;
     }
     if (!MakeInterruptPipe()) {
