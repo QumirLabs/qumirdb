@@ -113,11 +113,11 @@ state machine and returns:
 
 | Result | Meaning | Scheduler reaction |
 |---|---|---|
-| `OK` | The task made progress and may have more work immediately. | Schedule the same task and the downstream tasks whose lane holds rows. |
-| `NEED_DATA` | The task cannot proceed until an input produces or finishes. | Schedule upstream tasks. |
-| `BLOCKED_OUTPUT` | The task has output but the downstream queue is full. | Schedule the downstream tasks whose lane holds rows. |
+| `OK` | The task made progress and may have more work immediately. | Schedule the same task and the neighbours it has brought rows or room ([Connections](#connections)). |
+| `NEED_DATA` | The task cannot proceed until an input produces or finishes. | Schedule the producers that have never run and those it has brought room. |
+| `BLOCKED_OUTPUT` | The task has output but the downstream queue is full. | Schedule the neighbours it has brought rows or room. |
 | `FINISHED` | The task is done and has signalled output finish if it has output. | Mark done and schedule downstream tasks. |
-| `WAITING` | The task waits for an event: rows or a confirm from another fragment, a spool append, or a producer's finish. | Park it: only the event schedules it again, not the data or demand of its neighbours. |
+| `WAITING` | The task waits for an event: rows or a confirm from another fragment, a spool append, or a producer's finish. | Schedule the producers it has brought room, and park it: only the event schedules it again, not its neighbours. |
 
 ### Single-threaded One-to-one Subset
 
@@ -150,16 +150,31 @@ Every connection is made of bounded rowset queues plus finish state. The graph
 stores edges with `(connection, srcLane, dstLane)` so diagnostics can print the
 same logical connection between multiple task pairs.
 
-A producer wakes the consumer of a lane only while that lane holds a rowset or
-its finish. A consumer that has emptied its lane has nothing to do there, and
-the producer's next push wakes it again. A hash shuffle that pushes to a few of
-its lanes, or blocks on one full lane, therefore does not run the consumers of
-its other lanes; those would only ask for data again and wake the shuffle back.
+A run wakes a neighbour only if it has brought it something. So tasks that cannot
+move do not run each other in circles, the rowsets bound the number of runs, and a
+query ends in whatever order the workers take the ready tasks.
 
-The same holds the other way: a stage kernel's task that needs data wakes the
-producer of a lane only once it has emptied that lane. A join that builds one
-side first therefore lets the other input fill its lane and stop there, instead
-of waking its blocked producer until the build has data.
+- **Rows.** A run wakes the consumer of a lane if it has pushed into that lane or
+  finished it. A hash shuffle that pushes to a few of its lanes, or blocks on one
+  full lane, does not run the consumers of its other lanes.
+- **Room.** A producer that finds a lane full leaves a mark on it, and the run that
+  empties a marked lane wakes the producer. A join that builds one side first lets
+  the other input fill its lane and stop there.
+- **Start.** Only the roots are scheduled when a query starts. A task that needs data
+  wakes the producers that have never run.
+
+A wake must not get lost when both sides of a lane act at the same time, so
+whoever is about to wait looks once more. The producer sets the mark and then looks
+for room again; the consumer empties the lane and then takes the mark. Whichever
+comes second sees what the other did. In the same way a wake always updates the
+state of the woken task, even if it is already in the ready queue: the run that
+takes the task from there then sees the push. The lane holds these facts, and
+`CollectWakes` (`qdb/scheduler/graph.h`) is the one rule of both native schedulers.
+
+A consumer that finishes early closes its lanes, and a producer that waits for room
+in a closed lane of a broadcast is woken to feed the others. Dependency edges, which
+carry no rowsets, wake as their task decides: a runtime filter wakes its probe once,
+when it is complete.
 
 ## Compiled Kernels
 

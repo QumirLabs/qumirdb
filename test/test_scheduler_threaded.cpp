@@ -167,24 +167,6 @@ private:
     bool Requested_ = false;
 };
 
-class TNeedFinishedReplayTask : public ITask {
-public:
-    ETaskResult Execute() override {
-        ++Calls_;
-        if (Calls_ < 3) {
-            return ETaskResult::NEED_DATA;
-        }
-        return ETaskResult::FINISHED;
-    }
-
-    int Calls() const {
-        return Calls_;
-    }
-
-private:
-    int Calls_ = 0;
-};
-
 std::unique_ptr<TTaskGraph> MakeRepeatGraph(TRepeatTask*& task, int repeats) {
     auto graph = std::make_unique<TTaskGraph>();
     auto repeat = std::make_unique<TRepeatTask>(repeats);
@@ -903,25 +885,6 @@ TEST(SchedulerThreaded, ReadyQueueCapacityIsAtLeastNodeCount) {
     ASSERT_TRUE(Succeeded(scheduler.Run()));
 }
 
-TEST(SchedulerThreaded, RechecksConsumerWhenInputsAlreadyFinished) {
-    auto sourceTask = std::make_unique<TFinishTask>();
-    auto sinkTask = std::make_unique<TNeedFinishedReplayTask>();
-    auto* sinkPtr = sinkTask.get();
-
-    TTaskGraph graph;
-    auto& source = graph.AddOwnedNode(std::move(sourceTask));
-    auto& sink = graph.AddOwnedNode(std::move(sinkTask));
-    graph.AddOwnedEdge(
-        source,
-        sink,
-        std::make_unique<TOneToOneConnection>());
-    const auto sealed = Unwrap(graph.Seal());
-
-    TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), 1);
-    ASSERT_TRUE(Succeeded(scheduler.Run()));
-    EXPECT_EQ(sinkPtr->Calls(), 3);
-}
-
 TEST(SchedulerThreaded, CannotRunTwice) {
     TRepeatTask* task = nullptr;
     auto graph = MakeRepeatGraph(task, 1);
@@ -1037,6 +1000,7 @@ public:
     {}
 
     ETaskResult Execute() override {
+        ++Calls;
         for (int pushed = 0; pushed < Burst_; ++pushed) {
             if (Sent_ == Rows_) {
                 for (const auto& output : Outputs) {
@@ -1054,6 +1018,7 @@ public:
     }
 
     std::vector<TOutputPort> Outputs;
+    int Calls = 0;
 
 private:
     int Rows_;
@@ -1166,18 +1131,13 @@ TEST(SchedulerWakeups, PushesToOtherLanesDoNotRunAConsumer) {
 }
 
 // Reads its left input to the end before its right one, as a hash join reads
-// its build side first, and asks only for the side it reads. It returns
-// NEED_DATA while its right lane holds rows.
+// its build side first. It returns NEED_DATA while its right lanes hold rows.
 class TBuildThenProbeTask : public ITask {
 public:
     ETaskResult Execute() override {
-        PullBoth_.store(!Started_, std::memory_order_relaxed);
-        if (!Started_) {
-            Started_ = true;
-            return ETaskResult::NEED_DATA;
-        }
+        ++Calls;
         NQdb::TRowSet rowSet{};
-        switch (Input().Fetch(rowSet)) {
+        switch ((LeftDone_ ? Right : Left).Fetch(rowSet)) {
             case EFetchResult::OK:
                 Rows += rowSet.RowCount;
                 NQdb::Release(&rowSet);
@@ -1190,31 +1150,16 @@ public:
             case EFetchResult::FINISHED:
                 break;
         }
-        if (LeftDone_.load(std::memory_order_relaxed)) {
-            return ETaskResult::FINISHED;
-        }
-        LeftDone_.store(true, std::memory_order_relaxed);
-        return ETaskResult::OK;
-    }
-
-    // The first run pulls both sides, so the right producer fills its lane early.
-    // The scheduler may ask while the task runs again on another worker.
-    bool WantsInput(const TTaskEdge& edge) const noexcept override {
-        return PullBoth_.load(std::memory_order_relaxed) || edge.Connection == Input().Connection;
+        return std::exchange(LeftDone_, true) ? ETaskResult::FINISHED : ETaskResult::OK;
     }
 
     TInputPort Left;
     TInputPort Right;
     int64_t Rows = 0;
+    int Calls = 0;
 
 private:
-    const TInputPort& Input() const {
-        return LeftDone_.load(std::memory_order_relaxed) ? Right : Left;
-    }
-
-    bool Started_ = false;
-    std::atomic<bool> PullBoth_ = false;
-    std::atomic<bool> LeftDone_ = false;
+    bool LeftDone_ = false;
 };
 
 TEST(SchedulerWakeups, ConsumerThatSkipsAFullLaneGetsEveryRow) {
@@ -1237,6 +1182,99 @@ TEST(SchedulerWakeups, ConsumerThatSkipsAFullLaneGetsEveryRow) {
             ASSERT_TRUE(Succeeded(RunGraph(graph, workers)));
             EXPECT_EQ(consumer.Rows, 2 * rows);
         }
+    }
+}
+
+// Computes for `runs` runs, then sends one row to each output.
+class TSlowBuildTask : public ITask {
+public:
+    explicit TSlowBuildTask(int runs)
+        : Runs_(runs)
+    {}
+
+    ETaskResult Execute() override {
+        if (Runs_-- > 0) {
+            return ETaskResult::OK;
+        }
+        for (const auto& output : Outputs) {
+            output.Push(OneRow());
+            output.Finish();
+        }
+        return ETaskResult::FINISHED;
+    }
+
+    std::vector<TOutputPort> Outputs;
+
+private:
+    int Runs_;
+};
+
+// Circle of the model in qumirdb-lean (QumirDB/SchedulerWakes.lean). Two joins wait for one slow
+// build, and each probe producer waits for room at one join while its lane to the other is empty.
+// If a join woke the producer of any empty lane, and that one the join whose lane it finds full,
+// the four would run in a circle until the build ends.
+TEST(SchedulerWakeups, TasksThatCannotMoveDoNotRunInACircle) {
+    for (size_t workers : {0, 1, 4}) {
+        SCOPED_TRACE(workers);
+        TTaskGraph graph;
+        auto buildTask = std::make_unique<TSlowBuildTask>(/*runs=*/10000);
+        auto& build = *buildTask;
+        auto& buildNode = graph.AddOwnedNode(std::move(buildTask));
+        TFanOutTask* probes[2];
+        TTaskNode* probeNodes[2];
+        for (size_t i = 0; i < 2; ++i) {
+            auto probe = std::make_unique<TFanOutTask>(/*rows=*/2, /*burst=*/1, /*seed=*/1, /*lanes=*/1);
+            probes[i] = probe.get();
+            probeNodes[i] = &graph.AddOwnedNode(std::move(probe));
+        }
+        TBuildThenProbeTask* joins[2];
+        for (size_t i = 0; i < 2; ++i) {
+            auto join = std::make_unique<TBuildThenProbeTask>();
+            joins[i] = join.get();
+            auto& node = graph.AddOwnedNode(std::move(join));
+            auto& left = graph.AddOwnedEdge(buildNode, node, std::make_unique<TOneToOneConnection>(1));
+            build.Outputs.push_back({.Connection = left.Connection});
+            joins[i]->Left = {.Connection = left.Connection};
+            auto& right = graph.AddConnection(std::make_unique<TGatherConnection>(1));
+            right.Resize(2, 1);
+            joins[i]->Right = {.Connection = &right};
+            for (size_t j = 0; j < 2; ++j) {
+                graph.AddEdge(*probeNodes[j], node, right, j, 0);
+                // Both rows of a producer go to its first output: producer 0 fills join 0, 1 join 1.
+                auto& outputs = probes[j]->Outputs;
+                outputs.insert(i == j ? outputs.begin() : outputs.end(), {.Connection = &right, .Lane = j});
+            }
+        }
+        ASSERT_TRUE(Succeeded(RunGraph(graph, workers)));
+        for (size_t i = 0; i < 2; ++i) {
+            EXPECT_EQ(joins[i]->Rows, 3);
+            // Exec.useful_le and Exec.empty_le of the model, for three rows from three lanes and
+            // for two rows into two lanes.
+            EXPECT_LE(joins[i]->Calls, 7 + 7);
+            EXPECT_LE(probes[i]->Calls, 5 + 3);
+        }
+    }
+}
+
+// The first consumer of the broadcast never reads, and finishes while the producer waits for room
+// in its lane: only the close of the lane can wake the producer for the other consumer.
+TEST(SchedulerWakeups, ClosedLaneWakesTheProducerThatWaitsThere) {
+    constexpr int rows = 100;
+    for (size_t workers : {0, 1, 4}) {
+        SCOPED_TRACE(workers);
+        TTaskGraph graph;
+        auto producerTask = std::make_unique<TPushTask>(rows);
+        auto countTask = std::make_unique<TCountTask>();
+        auto& count = *countTask;
+        auto& broadcast = graph.AddConnection(std::make_unique<TBroadcastConnection>(1));
+        broadcast.Resize(1, 2);
+        producerTask->Output = {.Connection = &broadcast};
+        count.Input = {.Connection = &broadcast, .Lane = 1};
+        auto& producer = graph.AddOwnedNode(std::move(producerTask));
+        graph.AddEdge(producer, graph.AddOwnedNode(std::make_unique<TRepeatTask>(10000)), broadcast, 0, 0);
+        graph.AddEdge(producer, graph.AddOwnedNode(std::move(countTask)), broadcast, 0, 1);
+        ASSERT_TRUE(Succeeded(RunGraph(graph, workers)));
+        EXPECT_EQ(count.Rows, rows);
     }
 }
 

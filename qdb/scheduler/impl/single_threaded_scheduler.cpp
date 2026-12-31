@@ -7,6 +7,7 @@
 #include <format>
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace NQdb {
 namespace NScheduler {
@@ -42,6 +43,7 @@ std::expected<void, NQumir::TError> TSingleThreadedScheduler::Run() {
         }
     }
     const size_t roots = unfinishedRoots;
+    std::vector<TWakeup> wakes;
 
     while (unfinishedRoots != 0 && !Ready_.empty()) {
         if (Cancelled_.load(std::memory_order_relaxed)) {
@@ -56,6 +58,7 @@ std::expected<void, NQumir::TError> TSingleThreadedScheduler::Run() {
             continue;
         }
 
+        node->State.store(ETaskState::Idle, std::memory_order_release);
         ETaskResult state;
         try {
             state = ExecuteTask(*node, context);
@@ -65,35 +68,27 @@ std::expected<void, NQumir::TError> TSingleThreadedScheduler::Run() {
             return std::unexpected(NQumir::TError("scheduler task failed with an unknown exception"));
         }
         ++Stats_.Executed;
+        wakes.clear();
         if (state == ETaskResult::NEED_DATA) {
             ++Stats_.NeedData;
-            ScheduleInput(node);
-        } else if (
-            state == ETaskResult::BLOCKED_OUTPUT ||
-            state == ETaskResult::FINISHED)
-        {
-            if (state == ETaskResult::BLOCKED_OUTPUT) {
-                ++Stats_.BlockedOutput;
-            } else {
-                ++Stats_.Finished;
-                node->State.store(
-                    ETaskState::Finished, std::memory_order_release);
-                // Wake the roots on an abandoned producer's dependency edges,
-                // as its finish would.
-                Retire(*node, [this](TTaskNode& abandoned) {
-                    ScheduleOutput(&abandoned, /*finished=*/true);
-                });
-                if (IsRoot(*node)) {
-                    --unfinishedRoots;
-                }
+        } else if (state == ETaskResult::BLOCKED_OUTPUT) {
+            ++Stats_.BlockedOutput;
+        } else if (state == ETaskResult::FINISHED) {
+            ++Stats_.Finished;
+            node->State.store(ETaskState::Finished, std::memory_order_release);
+            Retire(*node, wakes);
+            if (IsRoot(*node)) {
+                --unfinishedRoots;
             }
-            ScheduleOutput(node, state == ETaskResult::FINISHED);
         } else if (state == ETaskResult::WAITING) {
             return std::unexpected(NQumir::TError("single-threaded scheduler does not support external waits"));
         } else if (state == ETaskResult::OK) {
             ++Stats_.Ok;
             Schedule(node);
-            ScheduleOutput(node, /*finished=*/false);
+        }
+        CollectWakes(*node, state, wakes);
+        for (const auto& wakeup : wakes) {
+            Schedule(wakeup.Node);
         }
     }
 
@@ -118,40 +113,6 @@ void TSingleThreadedScheduler::Schedule(TTaskNode* node) {
     Ready_.push_back(node);
     Scheduled_.insert(node);
     ++Stats_.Scheduled;
-}
-
-void TSingleThreadedScheduler::ScheduleInput(TTaskNode* node) {
-    bool hasWantedInput = false;
-    bool allFinished = true;
-    for (auto* edge : node->Inbound) {
-        if (!node->Task->WantsInput(*edge)) {
-            continue;
-        }
-        hasWantedInput = true;
-        if (edge->Src->State.load(std::memory_order_acquire)
-            == ETaskState::Finished) {
-            continue;
-        }
-        allFinished = false;
-        Schedule(edge->Src);
-    }
-    if (hasWantedInput && allFinished) {
-        Schedule(node);
-    }
-}
-
-void TSingleThreadedScheduler::ScheduleOutput(TTaskNode* node, bool finished) {
-    for (auto* edge : node->Outbound) {
-        if (edge->Kind == ETaskEdgeKind::Dependency) {
-            if (!edge->Dst->Task->TryNotifyDependency()) {
-                continue;
-            }
-        } else if (!finished && !edge->Connection->Readable(edge->SrcLane, edge->DstLane)) {
-            // The consumer has fetched all of this lane: the next push wakes it.
-            continue;
-        }
-        Schedule(edge->Dst);
-    }
 }
 
 TSchedulerRunStats TSingleThreadedScheduler::Stats() const {

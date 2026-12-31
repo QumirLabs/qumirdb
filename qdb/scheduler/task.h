@@ -19,6 +19,7 @@ enum class ETaskResult {
 };
 
 enum class ETaskState {
+    // Has run and was not woken since.
     Idle = 0,
     Queued = 1,
     Running = 2,
@@ -29,6 +30,8 @@ enum class ETaskState {
     Waiting = 5,
     // Woken by an event while running.
     Notified = 6,
+    // Not woken yet: a consumer that needs data starts it.
+    Fresh = 7,
 };
 
 class ITask {

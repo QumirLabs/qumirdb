@@ -67,9 +67,9 @@ read from the same shuffles. If each task waited for one side only, two of them
 could wait for different sides while the full queues of the other sides block both
 shuffles, and the query would hang.
 
-A task that needs data wakes the producers of all inputs whose queues it has
-emptied, not only of the one it asks for. An input that the kernel doesn't read yet
-fills its queue, and its producer stops there.
+A task wakes every producer that waits for room in a queue the task has emptied, not
+only that of the input it asks for. An input that the kernel doesn't read yet fills
+its queue, and its producer stops there.
 
 ## Ownership
 

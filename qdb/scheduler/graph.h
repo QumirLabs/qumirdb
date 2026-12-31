@@ -57,7 +57,7 @@ struct TTaskNode {
     std::vector<TFusedStage> FusedStages;
     std::vector<TTaskEdge*> Inbound;
     std::vector<TTaskEdge*> Outbound;
-    std::atomic<ETaskState> State = ETaskState::Idle;
+    std::atomic<ETaskState> State = ETaskState::Fresh;
     // Outbound edges that keep the node alive (see Retire) and whose consumer is
     // not retired yet; set when the graph is sealed.
     std::atomic<size_t> LiveConsumers = 0;
@@ -80,12 +80,30 @@ struct TTaskEdge {
 // A root has no rowset output; Graphs() lists the roots of each subgraph.
 bool IsRoot(const TTaskNode& node);
 
-// Retires a finished node and closes its input lanes (IConnection::Close). A
-// producer that is not a root and whose consumers are all retired is abandoned
-// and retired the same way, and so on upstream: nobody needs its output. A
-// dependency edge into a root does not count, and `abandoned` gets each abandoned
-// producer, so that the scheduler wakes the roots waiting on it.
-void Retire(TTaskNode& node, const std::function<void(TTaskNode&)>& abandoned = {});
+// The wake of a neighbour, or an event: an external wake or a producer's finish.
+enum class EWake { Neighbour, Event };
+struct TWakeup {
+    TTaskNode* Node;
+    EWake Kind;
+};
+
+// Adds the neighbours of `node` to wake after a run that answered `result`, the same ones in every
+// scheduler (docs/arch/scheduler_runtime.md, Connections). For the worker that ran the node, before
+// another run of the node can start.
+//
+// Consumers: of the lanes that the run pushed into or finished; all of them after FINISHED, as an
+// event. Behind a dependency edge, ITask::TryNotifyDependency decides.
+// Producers: those that waited for room in a lane that the run has emptied. After NEED_DATA, of the
+// inputs that the node wants (ITask::WantsInput), also those that nobody has woken yet, and all behind
+// a dependency edge.
+void CollectWakes(const TTaskNode& node, ETaskResult result, std::vector<TWakeup>& wakes);
+
+// Retires a finished node and closes its input lanes (IConnection::Close), which
+// wakes a producer that waits for room in one. A producer that is not a root and
+// whose consumers are all retired is abandoned and retired the same way, and so on
+// upstream: nobody needs its output. A dependency edge into a root does not count:
+// the root that waits on an abandoned producer is woken as by its finish.
+void Retire(TTaskNode& node, std::vector<TWakeup>& wakes);
 
 // A node woken from outside the graph (e.g. by a remote channel) under `Id`.
 struct TExternalNode {

@@ -438,10 +438,8 @@ struct TKernelCode {
 // or null at that port's end, calls it without input while it has output, and
 // pushes each output batch it fills. A watermark of a port it reads goes to the
 // kernel's flush (EKernelFlush), which passes it on, takes it or holds it.
-// It wakes the producers whose lane it has emptied, asked for or not: waking only
-// the asked port's would run the two pipelines of a symmetric join one after the
-// other. A producer blocked on an unread batch would wake the task back, and the
-// two would spin until the asked port has data (#320).
+// It wants every input, asked for or not: waking only the producers of the asked
+// port would run the two pipelines of a symmetric join one after the other.
 class TKernelTask final : public ITask {
 public:
     // Input port p of the kernel is inputs[p].

@@ -895,7 +895,12 @@ struct TForeignConnection : IConnection {
         return EFetchResult::NO_DATA;
     }
 
-    bool Readable(size_t, size_t) const override
+    bool TakeNews(size_t, size_t) override
+    {
+        return false;
+    }
+
+    bool TakeRoom(size_t, size_t) override
     {
         return false;
     }

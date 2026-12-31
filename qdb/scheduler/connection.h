@@ -70,6 +70,8 @@ public:
     virtual size_t SrcCount() const = 0;
     virtual size_t DstCount() const = 0;
 
+    // A refusal, here or by a push, leaves a mark on the full lane: its producer waits for
+    // room there (TakeRoom).
     virtual bool CanPush(size_t srcId) const = 0;
     virtual bool Push(size_t srcId, TRowSet&& rowSet) = 0;
     // A watermark or an idle mark of lane `srcId`, after the row sets pushed before it.
@@ -82,14 +84,18 @@ public:
     // bug (std::logic_error), one a gather would absorb included.
     virtual EFetchResult Fetch(size_t dstId, TRowSet& rowSet, TWatermark* watermark) = 0;
     EFetchResult Fetch(size_t dstId, TRowSet& rowSet);
-    // Whether the lane from producer `srcId` to consumer `dstId` holds a rowset
-    // or has finished. Read by the producer after its run: a lane its consumer
-    // has emptied gives that consumer nothing to wake for.
-    virtual bool Readable(size_t srcId, size_t dstId) const = 0;
+    // Whom to wake after a run (CollectWakes), by the lane from producer `srcId` to consumer
+    // `dstId`. A true answer is given once.
+    // For the worker that ran the producer: whether it pushed into the lane or finished it.
+    virtual bool TakeNews(size_t srcId, size_t dstId) = 0;
+    // For the worker that ran the consumer: whether it has emptied the lane while the producer
+    // waited for room there.
+    virtual bool TakeRoom(size_t srcId, size_t dstId) = 0;
     // The consumer of lane `dstId` reads no more: it finished or was abandoned,
     // maybe while it still runs on another thread. A broadcast then feeds only its
-    // open lanes; other connections keep the lane as it is.
-    virtual void Close(size_t dstId);
+    // open lanes; other connections keep the lane as it is. True if the producer
+    // waits for room in the lane, which no longer holds it up.
+    virtual bool Close(size_t dstId);
 
     void SetDebugName(std::string name);
     const std::string& DebugName() const;
