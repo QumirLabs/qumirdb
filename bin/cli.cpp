@@ -834,6 +834,24 @@ int RunInteractive(TCliOptions config, TRun run)
                 }
                 continue;
             }
+            if (input.starts_with("\\i")) {
+                const std::string path(Trim(std::string_view(input).substr(2)));
+                if (path.empty()) {
+                    std::cerr << "usage: \\i <file>\n";
+                    continue;
+                }
+                std::ifstream file(path);
+                if (!file) {
+                    std::cerr << "\\i: cannot open '" << path << "': " << std::strerror(errno) << "\n";
+                    continue;
+                }
+                try {
+                    run(file, config);
+                } catch (const std::exception& e) {
+                    std::cerr << e.what() << "\n";
+                }
+                continue;
+            }
             if (input.starts_with("\\explain")) {
                 auto arg = Trim(std::string_view(input).substr(8));
                 if (arg.empty()) {
@@ -1164,6 +1182,7 @@ void PrintHelp() {
         "On a terminal without -i, qdb starts an interactive SQL prompt (statements end with ';').\n"
         "  \\d [table]                   Describe a table\n"
         "  \\explain <text|sexpr|both>   Set the explain output format\n"
+        "  \\i <file>                    Run the statements of a file\n"
         "\n"
         "Ctrl-C cancels the running statement, and at the prompt clears the typed lines;\n"
         "without the prompt the run then ends with exit code 1. A second Ctrl-C before the\n"
